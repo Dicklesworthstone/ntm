@@ -119,11 +119,15 @@ func SnapshotContext(ctx context.Context) (map[int]SnapshotProcess, error) {
 	}
 	root := procRoot()
 	if useProcFSSnapshot(root) {
-		if table, err := snapshotFromProcFS(ctx, root); err == nil {
-			return table, nil
-		} else if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		// /proc was selected as the authoritative process table. An
+		// unreadable or malformed row makes its apparent absence uncertain;
+		// falling through to a ps snapshot must not turn that unknown into
+		// permission to act on a missing process identity.
+		table, err := snapshotFromProcFS(ctx, root)
+		if err != nil {
 			return nil, fmt.Errorf("process snapshot: %w", err)
 		}
+		return table, nil
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, processSnapshotTimeout)
 	defer cancel()
@@ -165,16 +169,24 @@ func SnapshotPIDContext(ctx context.Context, pid int) (SnapshotProcess, bool, er
 	root := procRoot()
 	if useProcFSSnapshot(root) {
 		btime, err := procBootTime(root)
-		if err == nil {
-			data, rerr := os.ReadFile(filepath.Join(root, strconv.Itoa(pid), "stat"))
-			if rerr != nil {
-				if isProcGoneErr(rerr) {
-					return SnapshotProcess{}, false, nil
-				}
-			} else if proc, ok := parseProcStatSnapshot(pid, data, btime); ok {
-				return proc, true, nil
-			}
+		if err != nil {
+			return SnapshotProcess{}, false, fmt.Errorf("inspect process %d boot time: %w", pid, err)
 		}
+		data, err := os.ReadFile(filepath.Join(root, strconv.Itoa(pid), "stat"))
+		if err != nil {
+			if isProcGoneErr(err) {
+				// A process that disappeared before its stat was opened is
+				// genuinely absent from this observation. Other read errors
+				// (e.g. hidepid) are unknown, never absence.
+				return SnapshotProcess{}, false, nil
+			}
+			return SnapshotProcess{}, false, fmt.Errorf("inspect process %d: %w", pid, err)
+		}
+		proc, ok := parseProcStatSnapshot(pid, data, btime)
+		if !ok {
+			return SnapshotProcess{}, false, fmt.Errorf("inspect process %d: malformed procfs stat", pid)
+		}
+		return proc, true, nil
 	}
 	snapshot, err := SnapshotContext(ctx)
 	if err != nil {
@@ -261,6 +273,14 @@ func parseProcStatSnapshot(pid int, data []byte, btime int64) (SnapshotProcess, 
 }
 
 func snapshotFromProcFS(ctx context.Context, root string) (map[int]SnapshotProcess, error) {
+	return snapshotFromProcFSWithReader(ctx, root, os.ReadFile)
+}
+
+// The reader seam exercises disappearing, unreadable and malformed procfs
+// entries without replacing the host's process namespace. A successful table
+// must be complete: skipping a forbidden or invalid live PID could falsely
+// certify its absence during agent/pane lifecycle recovery.
+func snapshotFromProcFSWithReader(ctx context.Context, root string, readFile func(string) ([]byte, error)) (map[int]SnapshotProcess, error) {
 	btime, err := procBootTime(root)
 	if err != nil {
 		return nil, err
@@ -287,13 +307,20 @@ func snapshotFromProcFS(ctx context.Context, root string) (map[int]SnapshotProce
 		if perr != nil || pid <= 0 {
 			continue
 		}
-		data, rerr := os.ReadFile(filepath.Join(root, name, "stat"))
+		data, rerr := readFile(filepath.Join(root, name, "stat"))
 		if rerr != nil {
-			continue
+			if isProcGoneErr(rerr) {
+				// The process exited between getdents and open; it cannot
+				// be a missing live member of the completed observation.
+				continue
+			}
+			return nil, fmt.Errorf("inspect process %d: %w", pid, rerr)
 		}
-		if proc, ok := parseProcStatSnapshot(pid, data, btime); ok {
-			result[pid] = proc
+		proc, ok := parseProcStatSnapshot(pid, data, btime)
+		if !ok {
+			return nil, fmt.Errorf("inspect process %d: malformed procfs stat", pid)
 		}
+		result[pid] = proc
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
