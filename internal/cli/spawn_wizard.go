@@ -162,7 +162,7 @@ func runSpawnWizard(sessionName string) (SpawnWizardResult, error) {
 func runManualWizard(sessionName string) (SpawnWizardResult, error) {
 	var result SpawnWizardResult
 
-	var ccStr, codStr, gmiStr, agyStr, grokStr, ompStr, piStr string
+	var ccStr, codStr, gmiStr, agyStr, grokStr, ompStr, piStr, ocStr, cursorStr, windsurfStr, aiderStr, ollamaStr string
 	var autoRestart bool
 
 	agentForm := huh.NewForm(
@@ -209,6 +209,36 @@ func runManualWizard(sessionName string) (SpawnWizardResult, error) {
 				Placeholder("0").
 				Value(&piStr).
 				Validate(validateAgentCount),
+			huh.NewInput().
+				Title("OpenCode agents (oc)").
+				Description("Number of OpenCode agents to launch").
+				Placeholder("0").
+				Value(&ocStr).
+				Validate(validateAgentCount),
+			huh.NewInput().
+				Title("Cursor agents (cursor)").
+				Description("Number of Cursor Agent CLI agents to launch").
+				Placeholder("0").
+				Value(&cursorStr).
+				Validate(validateAgentCount),
+			huh.NewInput().
+				Title("Windsurf agents (windsurf)").
+				Description("Number of Windsurf agents to launch").
+				Placeholder("0").
+				Value(&windsurfStr).
+				Validate(validateAgentCount),
+			huh.NewInput().
+				Title("Aider agents (aider)").
+				Description("Number of Aider agents to launch").
+				Placeholder("0").
+				Value(&aiderStr).
+				Validate(validateAgentCount),
+			huh.NewInput().
+				Title("Ollama agents (ollama)").
+				Description("Number of local Ollama agents to launch").
+				Placeholder("0").
+				Value(&ollamaStr).
+				Validate(validateAgentCount),
 		).Title("Agent Configuration"),
 		huh.NewGroup(
 			huh.NewConfirm().
@@ -229,16 +259,26 @@ func runManualWizard(sessionName string) (SpawnWizardResult, error) {
 	result.GrokCount = parseCount(grokStr)
 	result.OmpCount = parseCount(ompStr)
 	result.PiCount = parseCount(piStr)
+	result.OpencodeCount = parseCount(ocStr)
+	result.CursorCount = parseCount(cursorStr)
+	result.WindsurfCount = parseCount(windsurfStr)
+	result.AiderCount = parseCount(aiderStr)
+	result.OllamaCount = parseCount(ollamaStr)
 	result.AutoRestart = autoRestart
 
-	total := result.CCCount + result.CodCount + result.GmiCount + result.AgyCount + result.GrokCount + result.OmpCount + result.PiCount
+	total := result.CCCount + result.CodCount + result.GmiCount + result.AgyCount +
+		result.GrokCount + result.OmpCount + result.PiCount + result.OpencodeCount +
+		result.CursorCount + result.WindsurfCount + result.AiderCount + result.OllamaCount
 	if total == 0 {
 		return result, fmt.Errorf("no agents specified — at least one agent is required")
 	}
 
 	// Confirmation
-	summary := fmt.Sprintf("Spawn %d agent(s) in session %q:\n  Claude: %d, Codex: %d, Gemini: %d, Antigravity: %d, Grok Build: %d, Oh My Pi: %d, Pi: %d",
-		total, sessionName, result.CCCount, result.CodCount, result.GmiCount, result.AgyCount, result.GrokCount, result.OmpCount, result.PiCount)
+	summary := fmt.Sprintf("Spawn %d agent(s) in session %q:\n  Claude: %d, Codex: %d, Gemini: %d, Antigravity: %d, Grok Build: %d, Oh My Pi: %d, Pi: %d, OpenCode: %d, Cursor: %d, Windsurf: %d, Aider: %d, Ollama: %d",
+		total, sessionName,
+		result.CCCount, result.CodCount, result.GmiCount, result.AgyCount,
+		result.GrokCount, result.OmpCount, result.PiCount, result.OpencodeCount,
+		result.CursorCount, result.WindsurfCount, result.AiderCount, result.OllamaCount)
 	if result.AutoRestart {
 		summary += "\n  Auto-restart: enabled"
 	}

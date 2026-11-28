@@ -60,7 +60,7 @@ func TestContextConfirmCommandExecutesPersistedChoice(t *testing.T) {
 			oldNumStr, newNumStr = strconv.Itoa(oldNum), strconv.Itoa(newNum)
 			oldPane, newPane = "%"+oldNumStr, "%"+newNumStr
 			agentID = session + "__cc_1"
-			pendingPath = filepath.Join(sharedRoot, "pending.jsonl")
+			pendingPath = filepath.Join(root, "pending.jsonl")
 		}
 		if err := os.MkdirAll(filepath.Join(stageDir, "project"), 0700); err != nil {
 			t.Fatal(err)
@@ -159,8 +159,18 @@ func TestContextConfirmCommandExecutesPersistedChoice(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+		caseStore := ctxmon.DefaultPendingRotationStore
+		if parallel {
+			caseStore = ctxmon.NewPendingRotationStoreWithPath(pendingPath)
+		}
+		withCaseStore := func(ctx context.Context) context.Context {
+			if !parallel {
+				return ctx
+			}
+			return context.WithValue(ctx, ctxmon.PendingRotationStoreContextKey{}, caseStore)
+		}
 		pending := &ctxmon.PendingRotation{AgentID: agentID, SessionName: session, PaneID: oldPane, PanePID: 123, PaneType: "cc", WorkDir: workDir, ContextPercent: 75, CreatedAt: time.Now(), TimeoutAt: time.Now().Add(time.Hour)}
-		if err := ctxmon.AddPendingRotation(pending); err != nil {
+		if err := caseStore.Add(pending); err != nil {
 			t.Fatal(err)
 		}
 		tracked := mode == "rotate-assigned" || mode == "rotate-unregistered" || mode == "manifest-race" || mode == "handoff-unknown" || recovery
@@ -292,7 +302,7 @@ func TestContextConfirmCommandExecutesPersistedChoice(t *testing.T) {
 			command.SetOut(&out)
 			command.SetErr(new(bytes.Buffer))
 			command.SetArgs(append([]string{pending.AgentID, "--action=" + action}, extra...))
-			err := command.ExecuteContext(ctx)
+			err := command.ExecuteContext(withCaseStore(ctx))
 			var result ConfirmRotationResult
 			if decodeErr := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &result); decodeErr != nil {
 				t.Fatalf("confirmation did not emit structured outcome: %v, command error=%v, output=%q", decodeErr, err, out.String())
@@ -314,7 +324,7 @@ func TestContextConfirmCommandExecutesPersistedChoice(t *testing.T) {
 		if wantSuccess != result.Success || wantSuccess && err != nil || !wantSuccess && err == nil {
 			t.Fatalf("confirmation success=%v, err=%v, result=%+v\n%s", wantSuccess, err, result, log)
 		}
-		stored, getErr := ctxmon.GetPendingRotationByID(pending.AgentID)
+		stored, getErr := caseStore.Get(pending.AgentID)
 		if getErr != nil {
 			t.Fatal(getErr)
 		}
@@ -405,7 +415,7 @@ func TestContextConfirmCommandExecutesPersistedChoice(t *testing.T) {
 						t.Fatalf("unknown handoff retry performed more tmux operations:\n%s", after)
 					}
 					if recovery {
-						accepted := exerciseContextRotationRecovery(t, mode, parallel, root, pendingPath, session, oldPane, newPane, oldNumStr, newNumStr, stored, originalAssignment, originalManifest)
+						accepted := exerciseContextRotationRecovery(t, mode, parallel, root, pendingPath, caseStore, session, oldPane, newPane, oldNumStr, newNumStr, stored, originalAssignment, originalManifest)
 						if accepted {
 							assertCommittedOwnership()
 						} else {
@@ -482,7 +492,7 @@ func TestContextConfirmCommandExecutesPersistedChoice(t *testing.T) {
 
 // Drive recovery through the registered public subcommand, after a real
 // confirmation has reached an uncertain transport boundary.
-func exerciseContextRotationRecovery(t *testing.T, mode string, parallel bool, root, pendingPath, session, oldPane, newPane, oldNumStr, newNumStr string, pending *ctxmon.PendingRotation, original *assignment.Assignment, manifest *resilience.SpawnManifest) bool {
+func exerciseContextRotationRecovery(t *testing.T, mode string, parallel bool, root, pendingPath string, caseStore *ctxmon.PendingRotationStore, session, oldPane, newPane, oldNumStr, newNumStr string, pending *ctxmon.PendingRotation, original *assignment.Assignment, manifest *resilience.SpawnManifest) bool {
 	t.Helper()
 	const reason = "Inspected both panes and chose the recorded recovery action"
 	executionID := pending.ExecutionID
@@ -497,6 +507,9 @@ func exerciseContextRotationRecovery(t *testing.T, mode string, parallel bool, r
 		command.SetOut(&out)
 		command.SetErr(new(bytes.Buffer))
 		command.SetArgs([]string{"recover", pending.AgentID, "--execution-id=" + token, "--action=" + action, "--reason=" + explanation})
+		if parallel && caseStore != nil {
+			ctx = context.WithValue(ctx, ctxmon.PendingRotationStoreContextKey{}, caseStore)
+		}
 		err := command.ExecuteContext(ctx)
 		var result RecoverRotationResult
 		if decodeErr := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &result); decodeErr != nil {
@@ -848,8 +861,9 @@ func TestContextConfirmCommandUsesBoundTranscriptSummary(t *testing.T) {
 				t.Fatalf("unbound fixture unexpectedly discovered a session: %+v", binding)
 			}
 
+			caseStore := ctxmon.NewPendingRotationStoreWithPath(filepath.Join(caseDir, "pending.jsonl"))
 			pending := &ctxmon.PendingRotation{AgentID: agentID, SessionName: session, PaneID: oldPane, PanePID: pid, PaneType: "cc", WorkDir: workDir, ContextPercent: 75, CreatedAt: time.Now(), TimeoutAt: time.Now().Add(time.Hour)}
-			if err := ctxmon.AddPendingRotation(pending); err != nil {
+			if err := caseStore.Add(pending); err != nil {
 				t.Fatal(err)
 			}
 			command := newRotateContextConfirmCmd()
@@ -897,7 +911,7 @@ func TestContextConfirmCommandUsesBoundTranscriptSummary(t *testing.T) {
 					<-cancelWatcherDone
 				}
 			}()
-			err := command.ExecuteContext(ctx)
+			err := command.ExecuteContext(context.WithValue(ctx, ctxmon.PendingRotationStoreContextKey{}, caseStore))
 			var result ConfirmRotationResult
 			if decodeErr := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &result); decodeErr != nil {
 				t.Fatalf("invalid command outcome: %v, error=%v, output=%q", decodeErr, err, out.String())
@@ -907,7 +921,7 @@ func TestContextConfirmCommandUsesBoundTranscriptSummary(t *testing.T) {
 			if !strings.Contains(log, "TRANSCRIPT_SUMMARY_WRITTEN") {
 				t.Fatalf("command never requested a fresh transcript-only summary: %+v, %v\n%s", result, err, log)
 			}
-			stored, getErr := ctxmon.GetPendingRotationByID(pending.AgentID)
+			stored, getErr := caseStore.Get(pending.AgentID)
 			if getErr != nil {
 				t.Fatal(getErr)
 			}

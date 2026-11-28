@@ -1615,15 +1615,31 @@ func runStatusOnce(ctx context.Context, w io.Writer, session string, opts status
 
 					// Agent type color
 					var agentColor string
-					switch a.AgentType {
-					case "claude":
+					switch agentpkg.AgentType(a.AgentType).Canonical() {
+					case agentpkg.AgentTypeClaudeCode:
 						agentColor = claude
-					case "codex":
+					case agentpkg.AgentTypeCodex:
 						agentColor = codex
-					case "gemini":
+					case agentpkg.AgentTypeGemini:
 						agentColor = gemini
-					case "antigravity":
+					case agentpkg.AgentTypeAntigravity:
 						agentColor = antigravity
+					case agentpkg.AgentTypeGrok:
+						agentColor = color(t.Peach)
+					case agentpkg.AgentTypeCursor:
+						agentColor = color(t.Cursor)
+					case agentpkg.AgentTypeWindsurf:
+						agentColor = color(t.Windsurf)
+					case agentpkg.AgentTypeAider:
+						agentColor = color(t.Aider)
+					case agentpkg.AgentTypeOpencode:
+						agentColor = color(t.Opencode)
+					case agentpkg.AgentTypeOmp:
+						agentColor = color(t.Sky)
+					case agentpkg.AgentTypePi:
+						agentColor = color(t.Teal)
+					case agentpkg.AgentTypeOllama:
+						agentColor = color(t.Ollama)
 					default:
 						agentColor = text
 					}
@@ -1897,6 +1913,10 @@ func modelNameForPane(p tmux.Pane) string {
 			if cfg.Models.DefaultOmp != "" {
 				return cfg.Models.DefaultOmp
 			}
+		case tmux.AgentPi:
+			if cfg.Models.DefaultPi != "" {
+				return cfg.Models.DefaultPi
+			}
 		}
 	}
 	// Fall back to compiled-in defaults from config.DefaultModels() so the
@@ -1922,6 +1942,8 @@ func modelNameForPane(p tmux.Pane) string {
 		return defaults.DefaultOpencode
 	case tmux.AgentOmp:
 		return defaults.DefaultOmp
+	case tmux.AgentPi:
+		return defaults.DefaultPi
 	case tmux.AgentOllama:
 		return defaults.DefaultOllama
 	default:

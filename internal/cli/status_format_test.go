@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -267,5 +268,62 @@ func TestTranscriptContextUsage(t *testing.T) {
 	// Over 100% means the window is wrong, not that the context overflowed.
 	if got := transcriptContextUsage(&ntmctx.TranscriptUsage{Tokens: 500_000, ContextWindow: 200_000}, ""); got.Percent != 100 {
 		t.Errorf("over-full reading = %v%%, want capped at 100", got.Percent)
+	}
+}
+
+func TestResolveZoomTargetPaneMultiWindow(t *testing.T) {
+	t.Parallel()
+	panes := []tmux.Pane{
+		{ID: "%10", WindowIndex: 0, Index: 0, Type: tmux.AgentUser},
+		{ID: "%11", WindowIndex: 0, Index: 1, Type: tmux.AgentCodex},
+		{ID: "%20", WindowIndex: 1, Index: 0, Type: tmux.AgentClaude},
+		{ID: "%21", WindowIndex: 1, Index: 2, Type: tmux.AgentPi},
+	}
+
+	// Exact window.pane selector selects window 1 pane 2.
+	got, label, err := resolveZoomTargetPane("proj", panes, nil, "1.2")
+	if err != nil || got.ID != "%21" || label != "1.2" {
+		t.Fatalf("resolveZoomTargetPane(1.2) = (%+v, %q, %v), want %%21", got, label, err)
+	}
+
+	// Physical pane ID %20 selects window 1 pane 0 unambiguously.
+	got, label, err = resolveZoomTargetPane("proj", panes, nil, "%20")
+	if err != nil || got.ID != "%20" || label != "%20" {
+		t.Fatalf("resolveZoomTargetPane(%%20) = (%+v, %q, %v), want %%20", got, label, err)
+	}
+
+	// Bare index 0 repeats across window 0 and window 1 -> ambiguous error.
+	zero := 0
+	_, _, err = resolveZoomTargetPane("proj", panes, &zero, "")
+	var selErr *tmux.PaneSelectorError
+	if !errors.As(err, &selErr) || selErr.Kind != tmux.PaneSelectorAmbiguous {
+		t.Fatalf("resolveZoomTargetPane(bare 0) err = %v, want PaneSelectorAmbiguous", err)
+	}
+
+	// Unique bare index 2 resolves unambiguously even in window 1.
+	two := 2
+	got, _, err = resolveZoomTargetPane("proj", panes, &two, "")
+	if err != nil || got.ID != "%21" {
+		t.Fatalf("resolveZoomTargetPane(bare 2) = (%+v, %v), want %%21", got, err)
+	}
+
+	// Agent type selector "cc" resolves Claude pane in window 1 by physical ID.
+	got, _, err = resolveZoomTargetPane("proj", panes, nil, "cc")
+	if err != nil || got.ID != "%20" {
+		t.Fatalf("resolveZoomTargetPane(cc) = (%+v, %v), want %%20", got, err)
+	}
+
+	// Negative pane indices and malformed selector-shaped targets must return
+	// PaneSelectorInvalid (HTTP 400) rather than falling through to 404.
+	neg := -1
+	_, _, err = resolveZoomTargetPane("proj", panes, &neg, "")
+	if !errors.As(err, &selErr) || selErr.Kind != tmux.PaneSelectorInvalid {
+		t.Fatalf("resolveZoomTargetPane(pane=-1) err = %v, want PaneSelectorInvalid", err)
+	}
+	for _, malformed := range []string{"-1", "%", "%abc", "1.abc", "1abc"} {
+		_, _, err = resolveZoomTargetPane("proj", panes, nil, malformed)
+		if !errors.As(err, &selErr) || selErr.Kind != tmux.PaneSelectorInvalid {
+			t.Fatalf("resolveZoomTargetPane(%q) err = %v, want PaneSelectorInvalid", malformed, err)
+		}
 	}
 }

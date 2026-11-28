@@ -586,15 +586,60 @@ func TestRotationChecker_NoInventedPiOrAntigravityUsage(t *testing.T) {
 		{ID: "%31", Title: "rotsess__agy_1", Type: tmux.AgentAntigravity, PID: 102, Width: 120},
 	}
 	env := newRotationTestEnv(t, 80, true, panes, nil, map[string]string{
-		"%30": piNudgeCapture("", false),
+		"%30": piNoGaugeCapture("", false),
 		"%31": antigravityNudgeCapture("", false),
 	}, nil)
-	env.rc.processUsage = func(string, int) (*ntmctx.TranscriptUsage, bool) {
-		t.Fatal("harness without native context accounting consulted another source")
+	env.rc.processUsage = func(agentType string, _ int) (*ntmctx.TranscriptUsage, bool) {
+		if agentType != "pi" {
+			t.Fatalf("harness without native context accounting consulted process usage: %q", agentType)
+		}
+		return nil, false
+	}
+	env.rc.transcriptUsage = func(agentType, _ string) (*ntmctx.TranscriptUsage, bool) {
+		if agentType != "pi" {
+			t.Fatalf("harness without native context accounting consulted transcript usage: %q", agentType)
+		}
 		return nil, false
 	}
 	if decisions := env.rc.runOnce(t.Context()); len(decisions) != 0 || len(env.confirmed) != 0 || len(env.published) != 0 {
 		t.Fatalf("unknown native usage triggered rotation: decisions=%+v confirmed=%v published=%+v", decisions, env.confirmed, env.published)
+	}
+}
+
+func TestRotationChecker_PiStatusBarGauge(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	redirectPendingStore(t)
+
+	panes := []tmux.Pane{
+		{ID: "%32", Title: "rotsess__pi_idle", Type: tmux.AgentPi, Width: 120},
+		{ID: "%33", Title: "rotsess__pi_busy", Type: tmux.AgentPi, Width: 120},
+		{ID: "%34", Title: "rotsess__pi_unknown", Type: tmux.AgentPi, Width: 120},
+	}
+	env := newRotationTestEnv(t, 80, false, panes, nil, map[string]string{
+		"%32": piNudgeCapture("", false),
+		"%33": piNudgeCapture("", true),
+		"%34": piNoGaugeCapture("", false),
+	}, nil)
+	env.rc.processUsage = func(string, int) (*ntmctx.TranscriptUsage, bool) { return nil, false }
+	env.rc.transcriptUsage = func(string, string) (*ntmctx.TranscriptUsage, bool) { return nil, false }
+
+	decisions := env.rc.runOnce(t.Context())
+	if len(decisions) != 2 {
+		t.Fatalf("decisions = %+v, want idle 90%% pane enqueued and busy 90%% pane skipped", decisions)
+	}
+	got := map[string]rotationDecision{}
+	for _, d := range decisions {
+		got[d.PaneID] = d
+	}
+	if idle := got["%32"]; idle.Action != "enqueued" || idle.Tokens != 180000 || idle.Limit != 200000 || idle.Source != "status_bar" {
+		t.Errorf("idle 90%% Pi decision = %+v, want enqueued tokens=180000 limit=200000 source=status_bar", idle)
+	}
+	if busy := got["%33"]; busy.Action != "skipped" || busy.SkipReason != "working" {
+		t.Errorf("busy Pi decision = %+v, want skipped:working", busy)
+	}
+	if _, ok := got["%34"]; ok {
+		t.Errorf("no-gauge Pi pane must not trigger rotation: %+v", got["%34"])
 	}
 }
 
@@ -1036,5 +1081,61 @@ func TestRotationTranscriptObservationsHonorCancellation(t *testing.T) {
 				t.Fatal("rotation observation detached from caller cancellation")
 			}
 		})
+	}
+}
+
+func TestRotationChecker_UsageThresholdDoesNotLeakDisabledThresholdsAndSessionAgeResetsAfterRotation(t *testing.T) {
+	// 1. Setting UsagePercentThreshold alone with Rotation.Enabled=false must NOT
+	// activate DefaultRotationConfig's 100k-token or 8h session-age defaults.
+	cfg := config.Default()
+	cfg.Rotation.Enabled = false
+	coordCfg := CoordinatorConfig{RotationUsageThreshold: 85}
+	checker := newRotationChecker("sess", t.TempDir(), coordCfg, cfg)
+	if checker == nil {
+		t.Fatal("expected rotation checker when RotationUsageThreshold > 0")
+	}
+	if checker.restartTokensAbove != 0 || checker.restartSessionAge != 0 {
+		t.Fatalf("disabled Rotation.Thresholds leaked into usage-threshold checker: tokens=%v age=%v",
+			checker.restartTokensAbove, checker.restartSessionAge)
+	}
+
+	// 2. Rotating a pane on session_age must reset that pane's age baseline so
+	// subsequent cycles do not enter an infinite rotation thrash loop.
+	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+	sessionCreated := now.Add(-10 * time.Hour)
+	confirmCalls := 0
+	pane := ccPane("%11", "sess__cc_1")
+	rc := &rotationChecker{
+		session:           "sess",
+		restartSessionAge: 8 * time.Hour,
+		autoConfirm:       true,
+		getPanes:          func(context.Context, string) ([]tmux.Pane, error) { return []tmux.Pane{pane}, nil },
+		paneCwd:           func(string) (string, bool) { return "/tmp/proj", true },
+		sessionCreated:    func(context.Context, string) (time.Time, bool) { return sessionCreated, true },
+		transcriptUsage: func(_, _ string) (*ntmctx.TranscriptUsage, bool) {
+			return &ntmctx.TranscriptUsage{Tokens: 1000, ContextWindow: 200000, UpdatedAt: now}, true
+		},
+		capturePane:   func(context.Context, string, int) (string, error) { return "claude> ", nil },
+		storedPending: func(string) (*ntmctx.PendingRotation, error) { return nil, nil },
+		enqueue: func(agentID, paneID string, usagePct float64) *ntmctx.PendingRotation {
+			return &ntmctx.PendingRotation{AgentID: agentID, PaneID: paneID, ContextPercent: usagePct}
+		},
+		confirm: func(context.Context, string) ntmctx.RotationResult {
+			confirmCalls++
+			return ntmctx.RotationResult{Success: true, NewAgentID: pane.Title, NewPaneID: pane.ID}
+		},
+		now: func() time.Time { return now },
+	}
+
+	// Cycle 1: pane is >8h old -> rotates once.
+	first := rc.runOnce(context.Background())
+	if len(first) != 1 || first[0].Action != "auto_confirmed" || first[0].TriggerReason != "session_age" {
+		t.Fatalf("cycle 1 decisions = %+v, want 1 auto_confirmed session_age", first)
+	}
+	// Cycle 2 (5 minutes later): session_created is still >8h old, but pane just rotated -> MUST NOT re-rotate.
+	now = now.Add(5 * time.Minute)
+	second := rc.runOnce(context.Background())
+	if len(second) != 0 || confirmCalls != 1 {
+		t.Fatalf("cycle 2 re-triggered session_age loop: decisions=%+v confirmCalls=%d", second, confirmCalls)
 	}
 }

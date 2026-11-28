@@ -256,3 +256,56 @@ esac
 		t.Fatalf("expected error for empty --pane=, got output: %s", emptyOut.String())
 	}
 }
+
+func TestContextStatusCmd_MultiWindowDuplicateTitlesPreserveBothAndDisplayAgentID(t *testing.T) {
+	deps := &contextStatusDeps{
+		resolve: func(_ context.Context, name string) (string, error) { return name, nil },
+		panes: func(session string) ([]tmux.Pane, error) {
+			return []tmux.Pane{
+				{ID: "%10", WindowIndex: 0, Index: 1, Title: "demo__cc_1", Type: tmux.AgentClaude, Variant: "claude-opus-4"},
+				{ID: "%20", WindowIndex: 1, Index: 1, Title: "demo__cc_1", Type: tmux.AgentClaude, Variant: "claude-opus-4"},
+			}, nil
+		},
+		capture: func(_ context.Context, target string, _ int) (string, error) {
+			switch target {
+			case "%10":
+				return `status line {"context_used": 170000, "context_limit": 200000}`, nil
+			case "%20":
+				return `status line {"context_used": 150000, "context_limit": 200000}`, nil
+			default:
+				return "", nil
+			}
+		},
+	}
+
+	prevJSON := jsonOutput
+	jsonOutput = true
+	t.Cleanup(func() { jsonOutput = prevJSON })
+
+	var out bytes.Buffer
+	cmd := newContextStatusCmdWithDeps(deps)
+	cmd.SetOut(&out)
+	cmd.SetArgs([]string{"demo", "--warn-threshold=70", "--rotate-threshold=80"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("context status failed: %v", err)
+	}
+
+	var result ContextStatusResult
+	if err := json.Unmarshal(out.Bytes(), &result); err != nil {
+		t.Fatalf("unmarshal ContextStatusResult: %v\n%s", err, out.String())
+	}
+	if result.MonitoredCount != 2 || len(result.Agents) != 2 {
+		t.Fatalf("MonitoredCount=%d len(Agents)=%d, want 2/2 (duplicate titles must not collide)", result.MonitoredCount, len(result.Agents))
+	}
+	if len(result.AboveThreshold) != 2 {
+		t.Fatalf("len(AboveThreshold)=%d, want 2: %+v", len(result.AboveThreshold), result.AboveThreshold)
+	}
+	for i, info := range result.AboveThreshold {
+		if info.AgentID != "demo__cc_1" {
+			t.Errorf("AboveThreshold[%d].AgentID = %q, want %q (must not leak monitor key)", i, info.AgentID, "demo__cc_1")
+		}
+	}
+	if result.AboveThreshold[0].PaneID != "%10" || result.AboveThreshold[1].PaneID != "%20" {
+		t.Errorf("AboveThreshold pane order = [%s, %s], want [%%10, %%20]", result.AboveThreshold[0].PaneID, result.AboveThreshold[1].PaneID)
+	}
+}

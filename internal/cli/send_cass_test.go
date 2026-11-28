@@ -307,27 +307,34 @@ func runCASSFixtureSend(t *testing.T, ctx context.Context, extra ...string) (Sen
 
 // Two real transport identities deliberately share the same window-local
 // index. Only the selected physical pane's live gauge can affect enrichment.
+// Self-contained single-hop tmux script avoids double-exec wrapping overhead.
 func sendCASSCapacityFixture(t *testing.T, mode string) (projectRoot, tmuxLog, cassDir string) {
 	t.Helper()
 	projectRoot, tmuxLog, cassDir = sendCASSCommandFixture(t, "")
-	t.Setenv("NTM_SEND_CASS_BASE_TMUX", os.Getenv("NTM_TMUX_BINARY"))
 	t.Setenv("NTM_SEND_CASS_CAPACITY_MODE", mode)
 	const script = `#!/bin/sh
+printf '%s\n' "$*" >> "$NTM_WORKFLOW_TEST_ROOT/tmux-calls"
 case "$1" in
+  -V) echo 'tmux 3.4' ;;
+  list-sessions) echo 'evidence-run_NTM_SEP_1_NTM_SEP_0_NTM_SEP_1700000000' ;;
   list-panes)
-    printf '%s\n' "$*" >> "$NTM_WORKFLOW_TEST_ROOT/tmux-calls"
     echo '%91_NTM_SEP_1_NTM_SEP_evidence-run__gmi_1_NTM_SEP_gemini_NTM_SEP_120_NTM_SEP_40_NTM_SEP_1_NTM_SEP_0_NTM_SEP_0_NTM_SEP_gmi_NTM_SEP__NTM_SEP__NTM_SEP_0'
     echo '%92_NTM_SEP_1_NTM_SEP_evidence-run__gmi_2_NTM_SEP_gemini_NTM_SEP_120_NTM_SEP_40_NTM_SEP_0_NTM_SEP_0_NTM_SEP_1_NTM_SEP_gmi_NTM_SEP__NTM_SEP__NTM_SEP_0'
     ;;
   capture-pane)
-    printf '%s\n' "$*" >> "$NTM_WORKFLOW_TEST_ROOT/tmux-calls"
     if [ "$NTM_SEND_CASS_CAPACITY_MODE" = wait ] && [ ! -f "$NTM_WORKFLOW_TEST_ROOT/capacity-started" ]; then
       : > "$NTM_WORKFLOW_TEST_ROOT/capacity-started"
       exec sleep 30
     fi
     case "$*" in *'%92'*) cat "$NTM_WORKFLOW_TEST_ROOT/hot-frame" ;; *) cat "$NTM_WORKFLOW_TEST_ROOT/cool-frame" ;; esac
     ;;
-  *) exec "$NTM_SEND_CASS_BASE_TMUX" "$@" ;;
+  display-message)
+    case "$*" in
+      *"@ntm_rotation_token"*) printf '[]\n' ;;
+      *) printf '%s\n' "$NTM_WORKFLOW_TEST_ROOT" ;;
+    esac
+    ;;
+  load-buffer) cat > "$NTM_WORKFLOW_TEST_ROOT/delivered-prompt" ;;
 esac
 `
 	for name, content := range map[string]string{
@@ -405,7 +412,7 @@ func TestSendCASSCommandCapacityMeasurementLifecycle(t *testing.T) {
 				ntmctx.MaxPaneContextUsageTimeout = 80 * time.Millisecond
 			} else {
 				// Keep the internal optional probe timeout strictly longer than
-				// the caller deadline (350ms) so caller cancellation/deadline
+				// the caller deadline (200ms) so caller cancellation/deadline
 				// fires first rather than degrading to an optional probe skip.
 				ntmctx.MaxPaneContextUsageTimeout = 5 * time.Second
 			}
@@ -415,7 +422,7 @@ func TestSendCASSCommandCapacityMeasurementLifecycle(t *testing.T) {
 			var watcherDone chan struct{}
 			if mode == "deadline" {
 				var stop context.CancelFunc
-				ctx, stop = context.WithTimeout(ctx, 350*time.Millisecond)
+				ctx, stop = context.WithTimeout(ctx, 200*time.Millisecond)
 				defer stop()
 			} else if mode == "cancel" {
 				watcherDone = make(chan struct{})
@@ -541,13 +548,13 @@ func TestSendCASSCommandStopsRetrievalWithoutDelivery(t *testing.T) {
 			var watcherDone chan struct{}
 			if mode == "deadline" {
 				var deadlineCancel context.CancelFunc
-				ctx, deadlineCancel = context.WithTimeout(ctx, 350*time.Millisecond)
+				ctx, deadlineCancel = context.WithTimeout(ctx, 200*time.Millisecond)
 				defer deadlineCancel()
 			} else {
 				watcherDone = make(chan struct{})
 				go func() {
 					defer close(watcherDone)
-					ticker := time.NewTicker(10 * time.Millisecond)
+					ticker := time.NewTicker(2 * time.Millisecond)
 					defer ticker.Stop()
 					for {
 						select {

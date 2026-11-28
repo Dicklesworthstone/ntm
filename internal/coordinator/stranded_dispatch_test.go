@@ -56,7 +56,6 @@ func strandedDispatchLedger(t *testing.T, session, beadID, target, agentName str
 
 func newStrandedDispatchCoordinator(t *testing.T, session string) *SessionCoordinator {
 	t.Helper()
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	c := New(session, t.TempDir(), &agentmail.Client{}, "CoordinatorAgent")
 	c.config.AutoAssign = true
 	c.config.AssignOnlyIdle = true
@@ -116,8 +115,8 @@ func newStrandedDispatchCoordinator(t *testing.T, session string) *SessionCoordi
 // recovery: the pane named by the row is gone from live topology and the probe
 // proves the message never landed, so the row is retired and its pane freed.
 func TestStrandedDispatchTerminalizesWhenPaneIsGoneAndNothingLanded(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	const session = "coordinator-stranded-terminalize"
+	t.Parallel()
+	session := testSessionName(t, "coordinator-stranded-terminalize")
 	store, request := strandedDispatchLedger(t, session, "ntm-stranded", "%993", "BlueLake")
 	before := store.Get(request.BeadID)
 
@@ -181,6 +180,7 @@ func TestStrandedDispatchTerminalizesWhenPaneIsGoneAndNothingLanded(t *testing.T
 // busy, unhealthy, or simply not a candidate must never be terminalized on a
 // negative mailbox probe.
 func TestStrandedDispatchStaysFailClosedForALiveTarget(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name    string
 		prepare func(*SessionCoordinator)
@@ -206,8 +206,8 @@ func TestStrandedDispatchStaysFailClosedForALiveTarget(t *testing.T) {
 
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
-			t.Setenv("HOME", t.TempDir())
-			session := "coordinator-stranded-live-" + strings.ReplaceAll(test.name, " ", "-")
+			t.Parallel()
+			session := testSessionName(t, "coordinator-stranded-live-"+test.name)
 			store, request := strandedDispatchLedger(t, session, "ntm-stranded-live", "%993", "BlueLake")
 
 			c := newStrandedDispatchCoordinator(t, session)
@@ -233,6 +233,7 @@ func TestStrandedDispatchStaysFailClosedForALiveTarget(t *testing.T) {
 // TestStrandedDispatchStaysFailClosedWithoutUsableEvidence walks every way the
 // evidence can be missing. Each one must leave the barrier exactly as it was.
 func TestStrandedDispatchStaysFailClosedWithoutUsableEvidence(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name    string
 		prepare func(*testing.T, *SessionCoordinator)
@@ -290,8 +291,8 @@ func TestStrandedDispatchStaysFailClosedWithoutUsableEvidence(t *testing.T) {
 
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
-			t.Setenv("HOME", t.TempDir())
-			session := "coordinator-stranded-" + strings.ReplaceAll(test.name, " ", "-")
+			t.Parallel()
+			session := testSessionName(t, "coordinator-stranded-"+test.name)
 			store, request := strandedDispatchLedger(t, session, "ntm-stranded-evidence", "%993", "BlueLake")
 
 			c := newStrandedDispatchCoordinator(t, session)
@@ -319,8 +320,8 @@ func TestStrandedDispatchStaysFailClosedWithoutUsableEvidence(t *testing.T) {
 // must converge to "sent" — never to a non-delivery — so the assignment can
 // never be handed to a second agent.
 func TestStrandedDispatchAdoptsAMessageThatActuallyLanded(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	const session = "coordinator-stranded-landed"
+	t.Parallel()
+	session := testSessionName(t, "coordinator-stranded-landed")
 	store, request := strandedDispatchLedger(t, session, "ntm-stranded-landed", "%993", "BlueLake")
 	before := store.Get(request.BeadID)
 
@@ -384,8 +385,8 @@ func TestStrandedDispatchAdoptsAMessageThatActuallyLanded(t *testing.T) {
 // actually cleared: once dead A is retired, ready B lands on the free pane
 // without waiting for the next poll.
 func TestStrandedDispatchLetsAReadyBeadThroughInTheSameCycle(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	const session = "coordinator-stranded-unblocks"
+	t.Parallel()
+	session := testSessionName(t, "coordinator-stranded-unblocks")
 	_, request := strandedDispatchLedger(t, session, "ntm-stranded-blocker", "%993", "BlueLake")
 
 	c := newStrandedDispatchCoordinator(t, session)
@@ -441,6 +442,7 @@ func TestStrandedDispatchLetsAReadyBeadThroughInTheSameCycle(t *testing.T) {
 }
 
 func TestStrandedDispatchRequiresFreshServerWideOwnershipProof(t *testing.T) {
+	t.Parallel()
 	for _, failure := range []string{
 		"pane moved to another session", "recipient rebound in another session",
 		"owner returned during probe", "recipient rebound during probe", "topology failed during probe",
@@ -448,8 +450,8 @@ func TestStrandedDispatchRequiresFreshServerWideOwnershipProof(t *testing.T) {
 		"registry changed during server query", "server topology unavailable", "claim owner changed",
 	} {
 		t.Run(failure, func(t *testing.T) {
-			t.Setenv("HOME", t.TempDir())
-			const session = "stranded-owner-proof"
+			t.Parallel()
+			session := testSessionName(t, "stranded-owner-proof")
 			store, request := strandedDispatchLedger(t, session, "ntm-stranded-owner", "%993", "BlueLake")
 			c := newStrandedDispatchCoordinator(t, session)
 			setCoordinatorLivePanes(c, "%77")
@@ -487,17 +489,19 @@ func TestStrandedDispatchRequiresFreshServerWideOwnershipProof(t *testing.T) {
 			}
 			switch failure {
 			case "pane moved to another session":
+				destSession := testSessionName(t, "destination")
 				c.allPanesForRecoveryFn = func(context.Context) (map[string][]tmux.Pane, error) {
-					return map[string][]tmux.Pane{session: {{ID: "%77"}}, "destination": {{ID: request.Target}}}, nil
+					return map[string][]tmux.Pane{session: {{ID: "%77"}}, destSession: {{ID: request.Target}}}, nil
 				}
 			case "recipient rebound in another session":
-				registry := agentmail.NewSessionAgentRegistry("destination", c.projectKey)
+				destSession := testSessionName(t, "destination")
+				registry := agentmail.NewSessionAgentRegistry(destSession, c.projectKey)
 				registry.AddAgent("shell", "%88", request.AgentName)
 				if err := agentmail.SaveSessionAgentRegistry(registry); err != nil {
 					t.Fatal(err)
 				}
 				c.allPanesForRecoveryFn = func(context.Context) (map[string][]tmux.Pane, error) {
-					return map[string][]tmux.Pane{session: {{ID: "%77"}}, "destination": {{ID: "%88", Type: tmux.AgentUser}}}, nil
+					return map[string][]tmux.Pane{session: {{ID: "%77"}}, destSession: {{ID: "%88", Type: tmux.AgentUser}}}, nil
 				}
 			case "recipient rebound during server query":
 				c.allPanesForRecoveryFn = func(context.Context) (map[string][]tmux.Pane, error) {
@@ -541,10 +545,11 @@ func TestStrandedDispatchRequiresFreshServerWideOwnershipProof(t *testing.T) {
 }
 
 func TestStrandedDispatchRecoversDeliveredMessageAcrossCoordinatorRestart(t *testing.T) {
+	t.Parallel()
 	for _, topology := range []string{"live owner", "moved owner", "unavailable"} {
 		t.Run(topology, func(t *testing.T) {
-			t.Setenv("HOME", t.TempDir())
-			const session = "stranded-delivered-restart"
+			t.Parallel()
+			session := testSessionName(t, "stranded-delivered-restart")
 			store, request := strandedDispatchLedger(t, session, "ntm-delivered-restart", "%993", "BlueLake")
 			c := newStrandedDispatchCoordinator(t, session)
 			c.agentName = "NewCoordinator"
@@ -552,7 +557,8 @@ func TestStrandedDispatchRecoversDeliveredMessageAcrossCoordinatorRestart(t *tes
 				setCoordinatorLivePanes(c, request.Target)
 			} else if topology == "moved owner" {
 				setCoordinatorLivePanes(c, "%77")
-				registry := agentmail.NewSessionAgentRegistry("destination", c.projectKey)
+				destSession := testSessionName(t, "destination")
+				registry := agentmail.NewSessionAgentRegistry(destSession, c.projectKey)
 				registry.AddAgent("worker", request.Target, request.AgentName)
 				if err := agentmail.SaveSessionAgentRegistry(registry); err != nil {
 					t.Fatal(err)
@@ -591,10 +597,11 @@ func TestStrandedDispatchRecoversDeliveredMessageAcrossCoordinatorRestart(t *tes
 }
 
 func TestStrandedDispatchDoesNotInferNonDeliveryFromMalformedOrSaturatedInbox(t *testing.T) {
+	t.Parallel()
 	for _, shape := range []string{"null row", "empty row", "invalid ID", "missing subject", "full page"} {
 		t.Run(shape, func(t *testing.T) {
-			t.Setenv("HOME", t.TempDir())
-			const session = "stranded-mailbox-proof"
+			t.Parallel()
+			session := testSessionName(t, "stranded-mailbox-proof")
 			store, request := strandedDispatchLedger(t, session, "ntm-mailbox-proof", "%993", "BlueLake")
 			c := newStrandedDispatchCoordinator(t, session)
 			setCoordinatorLivePanes(c, "%77")
@@ -630,8 +637,8 @@ func TestStrandedDispatchDoesNotInferNonDeliveryFromMalformedOrSaturatedInbox(t 
 }
 
 func TestStrandedDispatchWaitsForActiveSenderBeforeProbing(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	const session = "stranded-active-sender"
+	t.Parallel()
+	session := testSessionName(t, "stranded-active-sender")
 	store, request := strandedDispatchLedger(t, session, "ntm-active-sender", "%993", "BlueLake")
 	current := store.Get(request.BeadID)
 	c := newStrandedDispatchCoordinator(t, session)

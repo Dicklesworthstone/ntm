@@ -657,3 +657,27 @@ func TestPreflight_KernelMapInputAndRobotSubprocess(t *testing.T) {
 		t.Fatalf("unexpected empty --robot-preflight output: %+v", emptyOut)
 	}
 }
+
+func TestReadBoundedPromptReaderAndPreflightStdinCap(t *testing.T) {
+	t.Parallel()
+
+	got, err := readBoundedPromptReader(strings.NewReader("hello"), "stdin", 5)
+	if err != nil || string(got) != "hello" {
+		t.Fatalf("exact-limit read = (%q, %v), want (hello, nil)", string(got), err)
+	}
+	if _, err := readBoundedPromptReader(strings.NewReader("hello!"), "stdin", 5); err == nil || !strings.Contains(err.Error(), "too large") {
+		t.Fatalf("oversized read err = %v, want too large error", err)
+	}
+	if _, err := readPromptFileOrStdin(t.TempDir()); err == nil || !strings.Contains(err.Error(), "directory") {
+		t.Fatalf("directory prompt path err = %v, want directory error", err)
+	}
+
+	// Verify ntm preflight - enforces the 10MB stdin cap cleanly without OOM.
+	cmd := newPreflightCmd()
+	cmd.SetIn(strings.NewReader(strings.Repeat("a", maxPromptInputBytes+1)))
+	cmd.SetArgs([]string{"-"})
+	err = cmd.Execute()
+	if err == nil || !strings.Contains(err.Error(), "too large") {
+		t.Fatalf("preflight oversized stdin err = %v, want too large error", err)
+	}
+}

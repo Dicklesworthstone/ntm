@@ -382,7 +382,7 @@ func TestRebalanceWorkloadCounts(t *testing.T) {
 
 func TestBuildRebalanceWorkloads_UsesParsedPaneType(t *testing.T) {
 	t.Parallel()
-	store := assignment.NewStore("test-session")
+	store := assignmentStoreWith()
 	panes := []tmux.Pane{
 		{ID: "%1", WindowIndex: 0, Index: 1, Type: tmux.AgentClaude, Title: "notes", Active: true},
 		{ID: "%2", WindowIndex: 0, Index: 2, Type: tmux.AgentUser, Title: "__cc_2", Active: true},
@@ -786,56 +786,63 @@ func rebalanceSafeObserver(session string, panes ...tmux.Pane) *rebalanceTestObs
 	}}
 }
 
-func seedRebalanceWorkingAssignment(t *testing.T, session string, reservationPaths []string, reservationIDs []int) (*assignment.AssignmentStore, *assignment.Assignment) {
-	t.Helper()
-	t.Setenv("HOME", t.TempDir())
-	return seedRebalanceWorkingAssignmentInHome(t, session, reservationPaths, reservationIDs)
-}
-
 func seedRebalanceWorkingAssignmentInHome(t *testing.T, session string, reservationPaths []string, reservationIDs []int) (*assignment.AssignmentStore, *assignment.Assignment) {
 	t.Helper()
 	store := assignment.NewStore(session)
 	now := time.Now().UTC()
-	request := assignment.AtomicRequest{
-		BeadID: "ntm-rebalance", BeadTitle: "Atomic rebalance",
-		Target: "%11", OccupancyKey: "%11", Pane: 1,
-		AgentType: "claude", AgentName: "test_claude_1", Actor: "rebalance-owner",
-		Prompt: "original prompt", IdempotencyKey: "source-generation",
-		RequireReservation: len(reservationPaths) > 0,
-		RequestedPaths:     append([]string(nil), reservationPaths...),
-	}
-	actor := assignment.StableClaimActor(request.Actor, request.IdempotencyKey)
-	if _, err := store.RecordAtomicIntent(request, actor, now); err != nil {
-		t.Fatalf("RecordAtomicIntent: %v", err)
-	}
-	if _, err := store.RecordAtomicClaim(request, assignment.ClaimReceipt{
-		BeadID: request.BeadID, Actor: actor, Status: "in_progress", ClaimedAt: now,
-	}); err != nil {
-		t.Fatalf("RecordAtomicClaim: %v", err)
+	const (
+		beadID = "ntm-rebalance"
+		target = "%11"
+		key    = "source-generation"
+		prompt = "original prompt"
+	)
+	actor := assignment.StableClaimActor("rebalance-owner", key)
+	startedAt := now
+	claimedAt := now
+	sentAt := now
+	rec := &assignment.Assignment{
+		BeadID:                beadID,
+		BeadTitle:             "Atomic rebalance",
+		Pane:                  1,
+		AgentType:             "claude",
+		AgentName:             "test_claude_1",
+		Status:                assignment.StatusWorking,
+		AssignedAt:            now,
+		StartedAt:             &startedAt,
+		IdempotencyKey:        key,
+		ClaimActor:            actor,
+		ClaimState:            assignment.ClaimClaimed,
+		ClaimStatus:           "in_progress",
+		ClaimedAt:             &claimedAt,
+		DispatchTarget:        target,
+		OccupancyKey:          target,
+		DispatchState:         assignment.DispatchSent,
+		DispatchReceiptID:     assignment.DispatchDeliveryID(target, "tmux", key),
+		DispatchAttempts:      1,
+		DispatchStartedAt:     &sentAt,
+		DispatchedAt:          &sentAt,
+		PromptSent:            prompt,
+		PromptSHA256:          assignment.PromptSHA256(prompt),
+		IntentSHA256:          assignment.PromptSHA256(prompt),
+		ReservationRequired:   len(reservationPaths) > 0,
+		ReservationInputPaths: append([]string(nil), reservationPaths...),
 	}
 	if len(reservationPaths) > 0 {
 		expiresAt := now.Add(time.Hour)
-		if err := store.RecordAtomicReservation(request.BeadID, request.IdempotencyKey, assignment.ReservationReserved, assignment.LeaseReceipt{
-			AgentName: request.AgentName, Target: request.Target,
-			Requested:      append([]string(nil), reservationPaths...),
-			Granted:        append([]string(nil), reservationPaths...),
-			ReservationIDs: append([]int(nil), reservationIDs...), ExpiresAt: &expiresAt,
-		}, nil); err != nil {
-			t.Fatalf("RecordAtomicReservation: %v", err)
-		}
+		rec.ReservationState = assignment.ReservationReserved
+		rec.ReservationCompleted = true
+		rec.ReservationAgent = "test_claude_1"
+		rec.ReservationTarget = target
+		rec.ReservationRequested = append([]string(nil), reservationPaths...)
+		rec.ReservedPaths = append([]string(nil), reservationPaths...)
+		rec.ReservationIDs = append([]int(nil), reservationIDs...)
+		rec.ReservationExpiresAt = &expiresAt
 	}
-	if err := store.RecordAtomicDispatchStarted(request.BeadID, request.IdempotencyKey, now); err != nil {
-		t.Fatalf("RecordAtomicDispatchStarted: %v", err)
+	store.Assignments[beadID] = rec
+	if err := store.Save(); err != nil {
+		t.Fatalf("seedRebalanceWorkingAssignmentInHome Save: %v", err)
 	}
-	if err := store.RecordAtomicDispatchSent(request.BeadID, request.IdempotencyKey, request.Prompt, assignment.DispatchReceipt{
-		DeliveryID: assignment.DispatchDeliveryID(request.Target, "tmux", request.IdempotencyKey),
-	}, now); err != nil {
-		t.Fatalf("RecordAtomicDispatchSent: %v", err)
-	}
-	if err := store.MarkWorking(request.BeadID); err != nil {
-		t.Fatalf("MarkWorking: %v", err)
-	}
-	return store, store.Get(request.BeadID)
+	return store, store.Get(beadID)
 }
 
 func rebalanceTestTransfer(source *assignment.Assignment) RebalanceTransfer {
@@ -862,56 +869,57 @@ func rebalanceTestCoordinator(
 		WithWorkingReplacementReleasePort(release)
 }
 
-func TestApplyTransfersAtomicSuccessReplayAndExactReservationTransfer(t *testing.T) {
-	paths := []string{"internal/cli/rebalance.go", "internal/cli/rebalance_test.go"}
-	oldIDs := []int{41, 42}
-	store, source := seedRebalanceWorkingAssignment(t, "rebalance-success", paths, oldIDs)
-	claim := &rebalanceTestClaimPort{owner: source.ClaimActor, status: "in_progress"}
-	release := &rebalanceTestReleasePort{}
-	reservation := &rebalanceTestReservationPort{ids: []int{71, 72}}
-	dispatch := &rebalanceTestDispatchPort{}
-	coordinator := rebalanceTestCoordinator(store, claim, reservation, dispatch, release)
-	panes := rebalanceTestPanes()
-	observer := rebalanceSafeObserver(store.SessionName, panes[1])
-	transfers := []RebalanceTransfer{rebalanceTestTransfer(source)}
-
-	if err := applyTransfers(t.Context(), "", store.SessionName, store, panes, transfers, coordinator, observer); err != nil {
-		t.Fatalf("applyTransfers: %v", err)
-	}
-	after := store.Get(source.BeadID)
-	if after == nil || after.Status != assignment.StatusAssigned || after.IdempotencyKey != transfers[0].operationKey ||
-		after.ClaimActor != source.ClaimActor || after.OccupancyKey != "%22" || after.DispatchTarget != "%22" ||
-		after.DispatchState != assignment.DispatchSent || after.DispatchReceiptID == "" {
-		t.Fatalf("atomic rebalance result: before=%+v after=%+v", source, after)
-	}
-	if release.calls != 1 || !reflect.DeepEqual(release.paths, paths) || !reflect.DeepEqual(release.ids, oldIDs) {
-		t.Fatalf("source release calls=%d paths=%v ids=%v", release.calls, release.paths, release.ids)
-	}
-	if reservation.calls != 1 || !reflect.DeepEqual(after.ReservationRequested, paths) ||
-		!reflect.DeepEqual(after.ReservedPaths, paths) || !reflect.DeepEqual(after.ReservationIDs, []int{71, 72}) {
-		t.Fatalf("target reservation calls=%d record=%+v", reservation.calls, after)
-	}
-	if dispatch.calls != 1 || len(dispatch.requests) != 1 || dispatch.requests[0].Target != "%22" {
-		t.Fatalf("dispatch calls=%d requests=%+v", dispatch.calls, dispatch.requests)
-	}
-
-	// Replaying the exact transfer uses the durable receipt and performs no
-	// second claim, release, reservation, or dispatch.
-	if err := applyTransfers(t.Context(), "", store.SessionName, store, panes, transfers, coordinator, observer); err != nil {
-		t.Fatalf("replay applyTransfers: %v", err)
-	}
-	if claim.eligibilityCalls != 1 || claim.claimCalls != 1 || release.calls != 1 || reservation.calls != 1 || dispatch.calls != 1 {
-		t.Fatalf("replay side effects authorization=%d claim=%d release=%d reserve=%d dispatch=%d", claim.eligibilityCalls, claim.claimCalls, release.calls, reservation.calls, dispatch.calls)
-	}
-	if replayed := store.Get(source.BeadID); !reflect.DeepEqual(replayed, after) {
-		t.Fatalf("replay mutated receipt: before=%+v after=%+v", after, replayed)
-	}
-}
-
-func TestApplyTransfersRejectsStaleOrUnauthorizedSourceWithoutMutation(t *testing.T) {
+func TestRebalanceApplyTransfers(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 
-	t.Run("stale generation", func(t *testing.T) {
+	t.Run("AtomicSuccessReplayAndExactReservationTransfer", func(t *testing.T) {
+		t.Parallel()
+		paths := []string{"internal/cli/rebalance.go", "internal/cli/rebalance_test.go"}
+		oldIDs := []int{41, 42}
+		store, source := seedRebalanceWorkingAssignmentInHome(t, "rebalance-success", paths, oldIDs)
+		claim := &rebalanceTestClaimPort{owner: source.ClaimActor, status: "in_progress"}
+		release := &rebalanceTestReleasePort{}
+		reservation := &rebalanceTestReservationPort{ids: []int{71, 72}}
+		dispatch := &rebalanceTestDispatchPort{}
+		coordinator := rebalanceTestCoordinator(store, claim, reservation, dispatch, release)
+		panes := rebalanceTestPanes()
+		observer := rebalanceSafeObserver(store.SessionName, panes[1])
+		transfers := []RebalanceTransfer{rebalanceTestTransfer(source)}
+
+		if err := applyTransfers(t.Context(), "", store.SessionName, store, panes, transfers, coordinator, observer); err != nil {
+			t.Fatalf("applyTransfers: %v", err)
+		}
+		after := store.Get(source.BeadID)
+		if after == nil || after.Status != assignment.StatusAssigned || after.IdempotencyKey != transfers[0].operationKey ||
+			after.ClaimActor != source.ClaimActor || after.OccupancyKey != "%22" || after.DispatchTarget != "%22" ||
+			after.DispatchState != assignment.DispatchSent || after.DispatchReceiptID == "" {
+			t.Fatalf("atomic rebalance result: before=%+v after=%+v", source, after)
+		}
+		if release.calls != 1 || !reflect.DeepEqual(release.paths, paths) || !reflect.DeepEqual(release.ids, oldIDs) {
+			t.Fatalf("source release calls=%d paths=%v ids=%v", release.calls, release.paths, release.ids)
+		}
+		if reservation.calls != 1 || !reflect.DeepEqual(after.ReservationRequested, paths) ||
+			!reflect.DeepEqual(after.ReservedPaths, paths) || !reflect.DeepEqual(after.ReservationIDs, []int{71, 72}) {
+			t.Fatalf("target reservation calls=%d record=%+v", reservation.calls, after)
+		}
+		if dispatch.calls != 1 || len(dispatch.requests) != 1 || dispatch.requests[0].Target != "%22" {
+			t.Fatalf("dispatch calls=%d requests=%+v", dispatch.calls, dispatch.requests)
+		}
+
+		// Replaying the exact transfer uses the durable receipt and performs no
+		// second claim, release, reservation, or dispatch.
+		if err := applyTransfers(t.Context(), "", store.SessionName, store, panes, transfers, coordinator, observer); err != nil {
+			t.Fatalf("replay applyTransfers: %v", err)
+		}
+		if claim.eligibilityCalls != 1 || claim.claimCalls != 1 || release.calls != 1 || reservation.calls != 1 || dispatch.calls != 1 {
+			t.Fatalf("replay side effects authorization=%d claim=%d release=%d reserve=%d dispatch=%d", claim.eligibilityCalls, claim.claimCalls, release.calls, reservation.calls, dispatch.calls)
+		}
+		if replayed := store.Get(source.BeadID); !reflect.DeepEqual(replayed, after) {
+			t.Fatalf("replay mutated receipt: before=%+v after=%+v", after, replayed)
+		}
+	})
+
+	t.Run("RejectsStaleOrUnauthorizedSourceWithoutMutation/stale generation", func(t *testing.T) {
 		t.Parallel()
 		store, source := seedRebalanceWorkingAssignmentInHome(t, "rebalance-stale", nil, nil)
 		before := store.Get(source.BeadID)
@@ -934,7 +942,7 @@ func TestApplyTransfersRejectsStaleOrUnauthorizedSourceWithoutMutation(t *testin
 		}
 	})
 
-	t.Run("live owner changed", func(t *testing.T) {
+	t.Run("RejectsStaleOrUnauthorizedSourceWithoutMutation/live owner changed", func(t *testing.T) {
 		t.Parallel()
 		store, source := seedRebalanceWorkingAssignmentInHome(t, "rebalance-owner", nil, nil)
 		before := store.Get(source.BeadID)
@@ -957,7 +965,7 @@ func TestApplyTransfersRejectsStaleOrUnauthorizedSourceWithoutMutation(t *testin
 
 	for _, policyChange := range []string{"operator gate appeared", "blocker appeared"} {
 		policyChange := policyChange
-		t.Run(policyChange, func(t *testing.T) {
+		t.Run("RejectsStaleOrUnauthorizedSourceWithoutMutation/"+policyChange, func(t *testing.T) {
 			t.Parallel()
 			store, source := seedRebalanceWorkingAssignmentInHome(t, "rebalance-"+strings.ReplaceAll(policyChange, " ", "-"), nil, nil)
 			before := store.Get(source.BeadID)
@@ -986,7 +994,7 @@ func TestApplyTransfersRejectsStaleOrUnauthorizedSourceWithoutMutation(t *testin
 		})
 	}
 
-	t.Run("target is not freshly idle", func(t *testing.T) {
+	t.Run("RejectsStaleOrUnauthorizedSourceWithoutMutation/target is not freshly idle", func(t *testing.T) {
 		t.Parallel()
 		store, source := seedRebalanceWorkingAssignmentInHome(t, "rebalance-busy-target", nil, nil)
 		before := store.Get(source.BeadID)
@@ -1008,102 +1016,104 @@ func TestApplyTransfersRejectsStaleOrUnauthorizedSourceWithoutMutation(t *testin
 			t.Fatalf("busy target side effects claim=%d release=%d dispatch=%d", claim.claimCalls, release.calls, dispatch.calls)
 		}
 	})
-}
 
-func TestApplyTransfersReservationFailureKeepsOneRecoverableGeneration(t *testing.T) {
-	paths := []string{"internal/cli/rebalance.go"}
-	store, source := seedRebalanceWorkingAssignment(t, "rebalance-reservation-failure", paths, []int{51})
-	claim := &rebalanceTestClaimPort{owner: source.ClaimActor, status: "in_progress"}
-	release := &rebalanceTestReleasePort{}
-	reservation := &rebalanceTestReservationPort{err: errors.New("reservation unavailable")}
-	dispatch := &rebalanceTestDispatchPort{}
-	coordinator := rebalanceTestCoordinator(store, claim, reservation, dispatch, release)
-	panes := rebalanceTestPanes()
-	transfer := rebalanceTestTransfer(source)
+	t.Run("ReservationFailureKeepsOneRecoverableGeneration", func(t *testing.T) {
+		t.Parallel()
+		paths := []string{"internal/cli/rebalance.go"}
+		store, source := seedRebalanceWorkingAssignmentInHome(t, "rebalance-reservation-failure", paths, []int{51})
+		claim := &rebalanceTestClaimPort{owner: source.ClaimActor, status: "in_progress"}
+		release := &rebalanceTestReleasePort{}
+		reservation := &rebalanceTestReservationPort{err: errors.New("reservation unavailable")}
+		dispatch := &rebalanceTestDispatchPort{}
+		coordinator := rebalanceTestCoordinator(store, claim, reservation, dispatch, release)
+		panes := rebalanceTestPanes()
+		transfer := rebalanceTestTransfer(source)
 
-	err := applyTransfers(t.Context(), "", store.SessionName, store, panes, []RebalanceTransfer{transfer}, coordinator, rebalanceSafeObserver(store.SessionName, panes[1]))
-	if err == nil || !strings.Contains(err.Error(), "reservation unavailable") {
-		t.Fatalf("reservation failure error = %v", err)
-	}
-	after := store.Get(source.BeadID)
-	if after == nil || after.IdempotencyKey != transfer.operationKey || after.Status != assignment.StatusClaimed ||
-		after.ClaimActor != source.ClaimActor || after.ReservationState != assignment.ReservationFailed ||
-		after.DispatchState != assignment.DispatchPending || after.DispatchAttempts != 0 || after.DispatchReceiptID != "" {
-		t.Fatalf("reservation failure durable state: before=%+v after=%+v", source, after)
-	}
-	if len(store.GetAll()) != 1 || release.calls != 1 || !reflect.DeepEqual(release.ids, []int{51}) ||
-		reservation.calls != 1 || dispatch.calls != 0 || claim.owner != source.ClaimActor {
-		t.Fatalf("reservation failure side effects assignments=%d release=%d ids=%v reserve=%d dispatch=%d owner=%q", len(store.GetAll()), release.calls, release.ids, reservation.calls, dispatch.calls, claim.owner)
-	}
-}
+		err := applyTransfers(t.Context(), "", store.SessionName, store, panes, []RebalanceTransfer{transfer}, coordinator, rebalanceSafeObserver(store.SessionName, panes[1]))
+		if err == nil || !strings.Contains(err.Error(), "reservation unavailable") {
+			t.Fatalf("reservation failure error = %v", err)
+		}
+		after := store.Get(source.BeadID)
+		if after == nil || after.IdempotencyKey != transfer.operationKey || after.Status != assignment.StatusClaimed ||
+			after.ClaimActor != source.ClaimActor || after.ReservationState != assignment.ReservationFailed ||
+			after.DispatchState != assignment.DispatchPending || after.DispatchAttempts != 0 || after.DispatchReceiptID != "" {
+			t.Fatalf("reservation failure durable state: before=%+v after=%+v", source, after)
+		}
+		if len(store.GetAll()) != 1 || release.calls != 1 || !reflect.DeepEqual(release.ids, []int{51}) ||
+			reservation.calls != 1 || dispatch.calls != 0 || claim.owner != source.ClaimActor {
+			t.Fatalf("reservation failure side effects assignments=%d release=%d ids=%v reserve=%d dispatch=%d owner=%q", len(store.GetAll()), release.calls, release.ids, reservation.calls, dispatch.calls, claim.owner)
+		}
+	})
 
-func TestApplyTransfersDispatchFailureIsRetryableWithoutDuplicateMutation(t *testing.T) {
-	paths := []string{"internal/cli/rebalance.go"}
-	store, source := seedRebalanceWorkingAssignment(t, "rebalance-dispatch-failure", paths, []int{81})
-	claim := &rebalanceTestClaimPort{owner: source.ClaimActor, status: "in_progress"}
-	release := &rebalanceTestReleasePort{}
-	reservation := &rebalanceTestReservationPort{ids: []int{91}}
-	dispatch := &rebalanceTestDispatchPort{fail: errors.New("known pre-send failure")}
-	coordinator := rebalanceTestCoordinator(store, claim, reservation, dispatch, release)
-	panes := rebalanceTestPanes()
-	observer := rebalanceSafeObserver(store.SessionName, panes[1])
-	transfers := []RebalanceTransfer{rebalanceTestTransfer(source)}
+	t.Run("DispatchFailureIsRetryableWithoutDuplicateMutation", func(t *testing.T) {
+		t.Parallel()
+		paths := []string{"internal/cli/rebalance.go"}
+		store, source := seedRebalanceWorkingAssignmentInHome(t, "rebalance-dispatch-failure", paths, []int{81})
+		claim := &rebalanceTestClaimPort{owner: source.ClaimActor, status: "in_progress"}
+		release := &rebalanceTestReleasePort{}
+		reservation := &rebalanceTestReservationPort{ids: []int{91}}
+		dispatch := &rebalanceTestDispatchPort{fail: errors.New("known pre-send failure")}
+		coordinator := rebalanceTestCoordinator(store, claim, reservation, dispatch, release)
+		panes := rebalanceTestPanes()
+		observer := rebalanceSafeObserver(store.SessionName, panes[1])
+		transfers := []RebalanceTransfer{rebalanceTestTransfer(source)}
 
-	err := applyTransfers(t.Context(), "", store.SessionName, store, panes, transfers, coordinator, observer)
-	if err == nil || !strings.Contains(err.Error(), "known pre-send failure") {
-		t.Fatalf("dispatch failure error = %v", err)
-	}
-	pending := store.Get(source.BeadID)
-	if pending == nil || pending.IdempotencyKey != transfers[0].operationKey || pending.Status != assignment.StatusClaimed ||
-		pending.DispatchState != assignment.DispatchPending || pending.DispatchAttempts != 1 || pending.DispatchReceiptID != "" ||
-		!strings.Contains(pending.LastDispatchError, "known pre-send failure") || pending.ReservationState != assignment.ReservationReserved ||
-		!reflect.DeepEqual(pending.ReservationIDs, []int{91}) || !reflect.DeepEqual(pending.ReservedPaths, paths) || len(store.GetAll()) != 1 {
-		t.Fatalf("dispatch failure durable state: before=%+v pending=%+v", source, pending)
-	}
-	if release.calls != 1 || claim.claimCalls != 1 || reservation.calls != 1 || dispatch.calls != 1 {
-		t.Fatalf("dispatch failure side effects release=%d claim=%d reserve=%d dispatch=%d", release.calls, claim.claimCalls, reservation.calls, dispatch.calls)
-	}
+		err := applyTransfers(t.Context(), "", store.SessionName, store, panes, transfers, coordinator, observer)
+		if err == nil || !strings.Contains(err.Error(), "known pre-send failure") {
+			t.Fatalf("dispatch failure error = %v", err)
+		}
+		pending := store.Get(source.BeadID)
+		if pending == nil || pending.IdempotencyKey != transfers[0].operationKey || pending.Status != assignment.StatusClaimed ||
+			pending.DispatchState != assignment.DispatchPending || pending.DispatchAttempts != 1 || pending.DispatchReceiptID != "" ||
+			!strings.Contains(pending.LastDispatchError, "known pre-send failure") || pending.ReservationState != assignment.ReservationReserved ||
+			!reflect.DeepEqual(pending.ReservationIDs, []int{91}) || !reflect.DeepEqual(pending.ReservedPaths, paths) || len(store.GetAll()) != 1 {
+			t.Fatalf("dispatch failure durable state: before=%+v pending=%+v", source, pending)
+		}
+		if release.calls != 1 || claim.claimCalls != 1 || reservation.calls != 1 || dispatch.calls != 1 {
+			t.Fatalf("dispatch failure side effects release=%d claim=%d reserve=%d dispatch=%d", release.calls, claim.claimCalls, reservation.calls, dispatch.calls)
+		}
 
-	// Simulate the next CLI process: reload only durable state and rediscover the
-	// known-unsent generation instead of retaining the in-memory transfer plan.
-	freshStore, err := assignment.LoadStoreStrict(store.SessionName)
-	if err != nil {
-		t.Fatalf("reload pending rebalance: %v", err)
-	}
-	workloads, err := buildRebalanceWorkloads(freshStore, panes, "")
-	if err != nil {
-		t.Fatalf("build recovery workloads: %v", err)
-	}
-	if suggestions := suggestTransfers(workloads, freshStore); len(suggestions) != 0 {
-		t.Fatalf("pending generation was incorrectly replanned: %+v", suggestions)
-	}
-	recoveries := discoverPendingRebalanceTransfers(workloads, freshStore)
-	if len(recoveries) != 1 || recoveries[0].Reason != rebalanceRecoveryReason ||
-		recoveries[0].FromPaneID != "%22" || recoveries[0].ToPaneID != "%22" ||
-		recoveries[0].operationKey != pending.IdempotencyKey || recoveries[0].prompt != pending.PendingPrompt {
-		t.Fatalf("fresh recovery plan = %+v pending=%+v", recoveries, pending)
-	}
-	if rebalanceRequiresReservationManager(freshStore, recoveries) {
-		t.Fatal("valid same-key recovery unnecessarily requires a new reservation manager")
-	}
+		// Simulate the next CLI process: reload only durable state and rediscover the
+		// known-unsent generation instead of retaining the in-memory transfer plan.
+		freshStore, err := assignment.LoadStoreStrict(store.SessionName)
+		if err != nil {
+			t.Fatalf("reload pending rebalance: %v", err)
+		}
+		workloads, err := buildRebalanceWorkloads(freshStore, panes, "")
+		if err != nil {
+			t.Fatalf("build recovery workloads: %v", err)
+		}
+		if suggestions := suggestTransfers(workloads, freshStore); len(suggestions) != 0 {
+			t.Fatalf("pending generation was incorrectly replanned: %+v", suggestions)
+		}
+		recoveries := discoverPendingRebalanceTransfers(workloads, freshStore)
+		if len(recoveries) != 1 || recoveries[0].Reason != rebalanceRecoveryReason ||
+			recoveries[0].FromPaneID != "%22" || recoveries[0].ToPaneID != "%22" ||
+			recoveries[0].operationKey != pending.IdempotencyKey || recoveries[0].prompt != pending.PendingPrompt {
+			t.Fatalf("fresh recovery plan = %+v pending=%+v", recoveries, pending)
+		}
+		if rebalanceRequiresReservationManager(freshStore, recoveries) {
+			t.Fatal("valid same-key recovery unnecessarily requires a new reservation manager")
+		}
 
-	dispatch.fail = nil
-	freshCoordinator := rebalanceTestCoordinator(freshStore, claim, nil, dispatch, release)
-	if err := applyTransfers(t.Context(), "", freshStore.SessionName, freshStore, panes, recoveries, freshCoordinator, rebalanceSafeObserver(freshStore.SessionName, panes[1])); err != nil {
-		t.Fatalf("dispatch recovery: %v", err)
-	}
-	recovered := freshStore.Get(source.BeadID)
-	if recovered.Status != assignment.StatusAssigned || recovered.DispatchState != assignment.DispatchSent || recovered.DispatchReceiptID == "" ||
-		recovered.IdempotencyKey != pending.IdempotencyKey || recovered.PromptSent != pending.PendingPrompt || recovered.DispatchAttempts != 2 {
-		t.Fatalf("dispatch recovery state: pending=%+v recovered=%+v", pending, recovered)
-	}
-	if release.calls != 1 || claim.claimCalls != 1 || reservation.calls != 1 || dispatch.calls != 2 {
-		t.Fatalf("dispatch retry duplicated non-dispatch side effects release=%d claim=%d reserve=%d dispatch=%d", release.calls, claim.claimCalls, reservation.calls, dispatch.calls)
-	}
-	if len(dispatch.requests) != 2 || dispatch.requests[1].IdempotencyKey != pending.IdempotencyKey ||
-		dispatch.requests[1].Prompt != pending.PendingPrompt || dispatch.requests[1].Target != "%22" {
-		t.Fatalf("fresh recovery dispatch requests = %+v", dispatch.requests)
-	}
+		dispatch.fail = nil
+		freshCoordinator := rebalanceTestCoordinator(freshStore, claim, nil, dispatch, release)
+		if err := applyTransfers(t.Context(), "", freshStore.SessionName, freshStore, panes, recoveries, freshCoordinator, rebalanceSafeObserver(freshStore.SessionName, panes[1])); err != nil {
+			t.Fatalf("dispatch recovery: %v", err)
+		}
+		recovered := freshStore.Get(source.BeadID)
+		if recovered.Status != assignment.StatusAssigned || recovered.DispatchState != assignment.DispatchSent || recovered.DispatchReceiptID == "" ||
+			recovered.IdempotencyKey != pending.IdempotencyKey || recovered.PromptSent != pending.PendingPrompt || recovered.DispatchAttempts != 2 {
+			t.Fatalf("dispatch recovery state: pending=%+v recovered=%+v", pending, recovered)
+		}
+		if release.calls != 1 || claim.claimCalls != 1 || reservation.calls != 1 || dispatch.calls != 2 {
+			t.Fatalf("dispatch retry duplicated non-dispatch side effects release=%d claim=%d reserve=%d dispatch=%d", release.calls, claim.claimCalls, reservation.calls, dispatch.calls)
+		}
+		if len(dispatch.requests) != 2 || dispatch.requests[1].IdempotencyKey != pending.IdempotencyKey ||
+			dispatch.requests[1].Prompt != pending.PendingPrompt || dispatch.requests[1].Target != "%22" {
+			t.Fatalf("fresh recovery dispatch requests = %+v", dispatch.requests)
+		}
+	})
 }
 
 func runRebalance(ctx context.Context, session string, dryRun, apply bool, filter string, threshold float64, formatOut string) error {
@@ -1125,7 +1135,9 @@ func TestRebalanceWithGeometryJSON(t *testing.T) {
 	})
 	t.Setenv("NTM_CONFIG", "")
 	cfgFile = ""
-	tmux.DefaultClient = tmux.NewClient("")
+	fastClient := tmux.NewClient("")
+	fastClient.MaxSendDelay = 2 * time.Millisecond
+	tmux.DefaultClient = fastClient
 
 	fixtureDir := t.TempDir()
 	projectDir := t.TempDir()

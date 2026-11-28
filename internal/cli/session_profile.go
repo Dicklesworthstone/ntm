@@ -502,7 +502,7 @@ func ApplySessionProfileToSpawnOptions(opts *SpawnOptions, profile *SessionProfi
 		opts.Prompt = profile.Prompt
 	}
 	if opts.InitPrompt == "" && profile.InitFile != "" {
-		data, err := os.ReadFile(config.ExpandHome(profile.InitFile))
+		data, err := readBoundedPromptFile(config.ExpandHome(profile.InitFile), "init file")
 		if err == nil {
 			opts.InitPrompt = strings.TrimSpace(string(data))
 		}

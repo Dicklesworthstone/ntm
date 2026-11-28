@@ -157,7 +157,7 @@ var (
 	robotDiagnose      string // session name for comprehensive diagnosis
 	robotDiagnoseFix   bool   // attempt auto-fix
 	robotDiagnoseBrief bool   // minimal output mode
-	robotDiagnosePane  int    // specific pane to diagnose (-1 = all)
+	robotDiagnosePane  string // specific pane selector to diagnose (empty = all)
 
 	// Robot-recipes flag
 	robotRecipes bool // list available recipes as JSON
@@ -734,7 +734,7 @@ func registerRobotFlags() {
 	rootCmd.Flags().StringVar(&robotWatchBeadID, "bead", "", "Bead ID for --robot-watch-bead. Example: --bead=bd-abc123")
 	rootCmd.Flags().StringVar(&robotErrors, "robot-errors", "", "Filter pane output to show only errors. Required: SESSION. Example: ntm --robot-errors=myproject --lines=100")
 	rootCmd.Flags().IntVar(&robotLines, "lines", 20, "Lines to capture per pane. Optional with --robot-tail, --robot-errors, --robot-watch-bead, --robot-is-working, --robot-agent-health, --robot-smart-restart, and --robot-monitor. Example: --lines=100")
-	rootCmd.Flags().StringVar(&robotPanes, "panes", "", "Filter with comma-separated N, W.P, or %N pane selectors. Optional with --robot-tail, --robot-watch-bead, --robot-errors, --robot-send, --robot-ack, --robot-interrupt, --robot-wait, --robot-is-working, --robot-agent-health, --robot-smart-restart, --robot-restart-pane, --robot-probe, and --robot-monitor. Example: --panes=1,2.0,%7")
+	rootCmd.Flags().StringVar(&robotPanes, "panes", "", "Filter with comma-separated N, W.P, or %N pane selectors. Optional with --robot-tail, --robot-watch-bead, --robot-errors, --robot-send, --robot-ack, --robot-interrupt, --robot-wait, --robot-is-working, --robot-agent-health, --robot-smart-restart, --robot-restart-pane, --robot-probe, --robot-monitor, and --robot-rano-stats. Example: --panes=1,2.0,%7")
 	rootCmd.Flags().StringVar(&robotIsWorking, "robot-is-working", "", "Check if agents are working. Returns work state with recommendations. Required: SESSION. Example: ntm --robot-is-working=myproject --panes=2,3")
 	rootCmd.Flags().BoolVar(&robotIsWorkingVerbose, "is-working-verbose", false, "Include raw sample output in --robot-is-working response. Example: --is-working-verbose")
 	rootCmd.Flags().BoolVar(&robotSemantic, "semantic", false, "Add an optional ground-truth semantic_progress field to --robot-is-working (token-attributed git commits / bead claims). Advisory only; never flips is_working. Off by default (no git/br calls). Example: ntm --robot-is-working=myproject --semantic")
@@ -864,7 +864,7 @@ func registerRobotFlags() {
 	var robotNoCassCheckCompat bool
 	rootCmd.Flags().BoolVar(&robotNoCassCheckCompat, "no-cass-check", false, "Accepted for parity with 'ntm send'; robot commands never run the interactive CASS duplicate check (no-op)")
 	rootCmd.Flags().StringVar(&robotSendType, "type", "", "Filter by agent type: claude|cc, codex|cod, antigravity|agy, gemini|gmi (legacy), grok, omp, pi, opencode|oc, cursor, windsurf, aider, ollama. Works with --robot-history, --robot-wait, --robot-route, --robot-send, --robot-ack, --robot-interrupt, --robot-errors, and --robot-restart-pane")
-	rootCmd.Flags().StringVar(&robotSendExclude, "exclude", "", "Exclude pane indices (comma-separated). Optional with --robot-send and --robot-route. Example: --exclude=0,3")
+	rootCmd.Flags().StringVar(&robotSendExclude, "exclude", "", "Exclude panes with comma-separated N, W.P, or %N selectors. Optional with --robot-send and --robot-route. Example: --exclude=0,1.0,%7")
 	rootCmd.Flags().IntVar(&robotSendDelay, "delay-ms", 0, "Delay between sends (ms). Optional with --robot-send. Example: --delay-ms=500 for 0.5s between panes")
 	rootCmd.Flags().BoolVar(&robotSendClearInput, "clear-input", false, "Clear residual composer text (agent-specific keys, verified) before typing. Optional with --robot-send; recommended after interrupts on codex panes")
 	rootCmd.Flags().BoolVar(&robotSendVerifyRender, "verify-render", false, "Capture bounded before/after pane output and require rendered delivery evidence. Optional with --robot-send")
@@ -911,14 +911,14 @@ func registerRobotFlags() {
 
 	// Robot-logs flags for aggregated agent logs
 	rootCmd.Flags().StringVar(&robotLogs, "robot-logs", "", "Get aggregated logs from all agent panes (JSON). Required: SESSION. Example: ntm --robot-logs=myproject")
-	rootCmd.Flags().StringVar(&robotLogsPanes, "logs-panes", "", "Filter to specific pane indices (comma-separated). Use with --robot-logs. Example: --logs-panes=1,2,3")
+	rootCmd.Flags().StringVar(&robotLogsPanes, "logs-panes", "", "Filter to specific panes (comma-separated N, W.P, or %N). Use with --robot-logs. Example: --logs-panes=1,2,3")
 	rootCmd.Flags().IntVar(&robotLogsLimit, "logs-limit", 100, "Max lines per pane. Use with --robot-logs. Example: --logs-limit=50")
 
 	// Robot-diagnose flags for comprehensive health diagnosis
 	rootCmd.Flags().StringVar(&robotDiagnose, "robot-diagnose", "", "Comprehensive health check with fix recommendations. Required: SESSION. Example: ntm --robot-diagnose=myproject")
 	rootCmd.Flags().BoolVar(&robotDiagnoseFix, "diagnose-fix", false, "Attempt auto-fix for fixable issues. Use with --robot-diagnose. Example: --robot-diagnose=proj --diagnose-fix")
 	rootCmd.Flags().BoolVar(&robotDiagnoseBrief, "diagnose-brief", false, "Minimal output (summary only). Use with --robot-diagnose")
-	rootCmd.Flags().IntVar(&robotDiagnosePane, "diagnose-pane", -1, "Diagnose specific pane only. Use with --robot-diagnose. Example: --diagnose-pane=2")
+	rootCmd.Flags().StringVar(&robotDiagnosePane, "diagnose-pane", "", "Diagnose specific pane only (N, W.P, or %N). Use with --robot-diagnose. Example: --diagnose-pane=2")
 
 	// Robot-recipes flag for recipe listing
 	rootCmd.Flags().BoolVar(&robotRecipes, "robot-recipes", false, "List available spawn recipes/presets (JSON). Use with --robot-spawn --spawn-preset")
@@ -983,7 +983,7 @@ func registerRobotFlags() {
 
 	// Robot-controller-spawn flags for launching controller agent
 	rootCmd.Flags().StringVar(&robotControllerSpawn, "robot-controller-spawn", "", "Launch controller agent in session. Required: SESSION. Example: ntm --robot-controller-spawn=proj")
-	rootCmd.Flags().StringVar(&robotControllerAgentType, "controller-agent-type", "cc", "Agent type for controller: cc, cod, gmi, agy, cursor, windsurf|ws, aider, or ollama. Use with --robot-controller-spawn")
+	rootCmd.Flags().StringVar(&robotControllerAgentType, "controller-agent-type", "cc", "Agent type for controller: cc, cod, gmi, agy, grok, omp, pi, oc, cursor, windsurf|ws, aider, or ollama. Use with --robot-controller-spawn")
 	rootCmd.Flags().StringVar(&robotControllerPrompt, "controller-prompt", "", "Custom prompt file. Use with --robot-controller-spawn")
 	rootCmd.Flags().BoolVar(&robotControllerNoPrompt, "controller-no-prompt", false, "Skip initial prompt. Use with --robot-controller-spawn")
 
@@ -1121,7 +1121,7 @@ func registerRobotFlags() {
 	rootCmd.Flags().StringVar(&robotPreflight, "robot-preflight", "", "Validate and lint a prompt before sending (JSON). Pass prompt directly or use --preflight-file. Example: ntm --robot-preflight='fix auth.go'")
 	rootCmd.Flags().Lookup("robot-preflight").NoOptDefVal = "__present__"
 	rootCmd.Flags().BoolVar(&robotPreflightStrict, "preflight-strict", false, "Escalate all preflight warnings to blocking errors (use with --robot-preflight)")
-	rootCmd.Flags().StringVar(&robotPreflightFile, "preflight-file", "", "Read prompt text from file path (use with --robot-preflight)")
+	rootCmd.Flags().StringVar(&robotPreflightFile, "preflight-file", "", "Read prompt text from file path, or '-' for stdin (use with --robot-preflight)")
 
 	// Robot-doctor flags for ecosystem health and contention inspection
 	rootCmd.Flags().BoolVar(&robotDoctor, "robot-doctor", false, "Validate NTM ecosystem health, tools, daemons, configuration, invariants, and optional contention (JSON)")
@@ -1215,7 +1215,7 @@ func registerRobotFlags() {
 	rootCmd.Flags().StringVar(&robotRouteStrategy, "route-strategy", "least-loaded", "Routing strategy: least-loaded, first-available, round-robin, round-robin-available, random, sticky, explicit, affinity (needs --msg). Optional with --robot-route")
 	rootCmd.Flags().StringVar(&robotRouteLastAgent, "last-agent", "", "Pane ID (%N) of the previously routed agent; anchors sticky and round-robin rotation across stateless CLI invocations. Optional with --robot-route")
 	rootCmd.Flags().StringVar(&robotRouteType, "route-type", "", "Deprecated alias for --type. Filter by agent type with --robot-route. Example: --type=claude")
-	rootCmd.Flags().StringVar(&robotRouteExclude, "route-exclude", "", "Exclude pane indices (comma-separated). Optional with --robot-route. Example: --route-exclude=0,3")
+	rootCmd.Flags().StringVar(&robotRouteExclude, "route-exclude", "", "Exclude panes with comma-separated N, W.P, or %N selectors. Optional with --robot-route. Example: --route-exclude=0,1.0,%7")
 
 	// Robot-sequence flags for durable per-pane prompt progress.
 	rootCmd.Flags().StringVar(&robotSequence, "robot-sequence", "", "Manage a durable per-pane prompt sequence. Required: NAME. Example: ntm --robot-sequence=review --sequence-action=create --sequence-steps='[\"inspect\",\"challenge\"]'")
@@ -1241,7 +1241,7 @@ func registerRobotFlags() {
 	rootCmd.Flags().StringVar(&robotFilesWindow, "files-window", "15m", "Time window: 5m, 15m, 1h, all. Optional with --robot-files. Example: --files-window=1h")
 	rootCmd.Flags().IntVar(&robotFilesLimit, "files-limit", 100, "Max changes to return. Optional with --robot-files. Example: --files-limit=50")
 
-	rootCmd.Flags().StringVar(&robotInspectPane, "robot-inspect-pane", "", "Detailed pane inspection. Required: SESSION. Example: ntm --robot-inspect-pane=myproject --index=1")
+	rootCmd.Flags().StringVar(&robotInspectPane, "robot-inspect-pane", "", "Detailed pane inspection. Required: SESSION[:SELECTOR]. Optional: --pane=W.P|%N or --index=N. Example: ntm --robot-inspect-pane=myproject --pane=1.1")
 	rootCmd.Flags().IntVar(&robotInspectIndex, "inspect-index", 0, "Pane index to inspect. Optional with --robot-inspect-pane. Example: --inspect-index=2")
 	rootCmd.Flags().IntVar(&robotInspectLines, "inspect-lines", 100, "Lines to capture. Optional with --robot-inspect-pane. Example: --inspect-lines=200")
 	rootCmd.Flags().BoolVar(&robotInspectCode, "inspect-code", false, "Parse code blocks from output. Optional with --robot-inspect-pane")
@@ -1434,7 +1434,7 @@ func registerRobotFlags() {
 
 	// --pane and --last, --stats for history
 	// Note: --type already defined at line 1689 for robotSendType (used by --robot-send)
-	rootCmd.Flags().StringVar(&robotHistoryPane, "pane", "", "Singular N, W.P, or %N pane selector. Optional with --robot-send (exactly one pane) and --robot-history")
+	rootCmd.Flags().StringVar(&robotHistoryPane, "pane", "", "Singular N, W.P, or %N pane selector. Optional with --robot-send (exactly one pane), --robot-history, --robot-inspect-pane, and --robot-context-inject")
 	rootCmd.Flags().IntVar(&robotHistoryLast, "last", 0, "Show last N entries")
 	rootCmd.Flags().BoolVar(&robotHistoryStats, "stats", false, "Show statistics instead of entries")
 

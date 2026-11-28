@@ -838,12 +838,16 @@ func dispatchRobotInspectionAndOps(cmd *cobra.Command, args []string) bool {
 				)
 				return true
 			}
-			data, err := os.ReadFile(util.ExpandPath(robotPreflightFile))
+			preflightPath := strings.TrimSpace(robotPreflightFile)
+			if preflightPath != "-" {
+				preflightPath = util.ExpandPath(preflightPath)
+			}
+			data, err := readPromptFileOrStdin(preflightPath)
 			if err != nil {
 				failRobotCommand(
 					fmt.Errorf("failed to read --preflight-file %q: %w", robotPreflightFile, err),
 					robot.ErrCodeInvalidFlag,
-					"Ensure --preflight-file points to a readable prompt file",
+					"Ensure --preflight-file points to a readable prompt file (max 10MB) or '-' for stdin",
 					"robot-preflight",
 				)
 				return true
@@ -1055,15 +1059,26 @@ func dispatchRobotInspectionAndOps(cmd *cobra.Command, args []string) bool {
 		return true
 	}
 	if robotRoute != "" {
+		// Parse exclude panes (shared N, W.P, or %N selector grammar) before
+		// touching tmux so invalid flag syntax fails closed with INVALID_FLAG.
+		excludeFlagChanged := cmd != nil && (cmd.Flags().Changed("exclude") || cmd.Flags().Changed("route-exclude"))
+		rawExclude := strings.TrimSpace(resolveRobotRouteExclude(cmd))
+		if excludeFlagChanged && rawExclude == "" {
+			failRobotCommand(errors.New("--exclude requires a non-empty comma-separated list of N, W.P, or %N pane selectors"), robot.ErrCodeInvalidFlag, "Use comma-separated N, W.P, or %N pane selectors (e.g., --exclude=0,1.0,%7)", "robot-route")
+			return true
+		}
+		if strings.EqualFold(rawExclude, "all") {
+			failRobotCommand(errors.New("cannot exclude 'all'; specify individual pane selectors"), robot.ErrCodeInvalidFlag, "Use comma-separated N, W.P, or %N pane selectors (e.g., --exclude=0,1.0,%7)", "robot-route")
+			return true
+		}
+		excludeSelectors, err := robot.ParsePaneSelectorsArg(rawExclude)
+		if err != nil {
+			failRobotCommand(err, robot.ErrCodeInvalidFlag, "Use comma-separated N, W.P, or %N pane selectors (e.g., --exclude=0,1.0,%7)", "robot-route")
+			return true
+		}
 		session, err := resolveRobotLiveSession(cmd.Context(), robotRoute)
 		if err != nil {
 			failRobotCommand(err, robot.ErrCodeSessionNotFound, "Use 'ntm list' to see available sessions", "robot-route")
-			return true
-		}
-		// Parse exclude panes
-		excludePanes, err := robot.ParseExcludePanes(resolveRobotRouteExclude(cmd))
-		if err != nil {
-			failRobotCommand(err, robot.ErrCodeInvalidFlag, "Use comma-separated numeric pane indices", "robot-route")
 			return true
 		}
 		// The message being routed (--msg/--msg-file) feeds reservation
@@ -1075,15 +1090,15 @@ func dispatchRobotInspectionAndOps(cmd *cobra.Command, args []string) bool {
 			return true
 		}
 		opts := robot.RouteOptions{
-			Session:      session,
-			Strategy:     robot.StrategyName(resolveRobotRouteStrategy(cmd)),
-			AgentType:    resolveRobotRouteType(cmd),
-			ExcludePanes: excludePanes,
-			Prompt:       routedMsg,
-			LastAgent:    strings.TrimSpace(robotRouteLastAgent),
-			Config:       loadSelectedConfigOrDefault(),
-			Relax:        robotAssignRelax,
-			Store:        currentRobotRuntime().ProjectionStore(),
+			Session:              session,
+			Strategy:             robot.StrategyName(resolveRobotRouteStrategy(cmd)),
+			AgentType:            resolveRobotRouteType(cmd),
+			ExcludePaneSelectors: excludeSelectors,
+			Prompt:               routedMsg,
+			LastAgent:            strings.TrimSpace(robotRouteLastAgent),
+			Config:               loadSelectedConfigOrDefault(),
+			Relax:                robotAssignRelax,
+			Store:                currentRobotRuntime().ProjectionStore(),
 		}
 		exitCode := robot.PrintRoute(opts)
 		recordLegacyRobotExit(exitCode)
@@ -1646,11 +1661,14 @@ func resolveRobotSessionProjectScope(ctx context.Context, sessionName string) (s
 
 // DefaultPromptsOutput is the robot response for --robot-default-prompts.
 type DefaultPromptsOutput struct {
-	Success    bool   `json:"success"`
-	CCDefault  string `json:"cc_default"`
-	CodDefault string `json:"cod_default"`
-	GmiDefault string `json:"gmi_default"`
-	AgyDefault string `json:"agy_default"`
+	Success     bool   `json:"success"`
+	CCDefault   string `json:"cc_default"`
+	CodDefault  string `json:"cod_default"`
+	GmiDefault  string `json:"gmi_default"`
+	AgyDefault  string `json:"agy_default"`
+	OmpDefault  string `json:"omp_default,omitempty"`
+	GrokDefault string `json:"grok_default,omitempty"`
+	OcDefault   string `json:"oc_default,omitempty"`
 }
 
 // printDefaultPrompts outputs per-agent-type default prompts as JSON (bd-2ywo).
@@ -1669,6 +1687,15 @@ func printDefaultPrompts() error {
 		}
 		if v, err := p.ResolveForType("agy"); err == nil {
 			r.AgyDefault = v
+		}
+		if v, err := p.ResolveForType("omp"); err == nil {
+			r.OmpDefault = v
+		}
+		if v, err := p.ResolveForType("grok"); err == nil {
+			r.GrokDefault = v
+		}
+		if v, err := p.ResolveForType("oc"); err == nil {
+			r.OcDefault = v
 		}
 	}
 	data, err := json.MarshalIndent(r, "", "  ")

@@ -34,7 +34,7 @@ func swarmCommandFixture(t *testing.T) (string, string) {
 	cfg.Swarm.Tier3Allocation = config.AllocationSpec{CC: 1, Cod: 1}
 	jsonOutput = false
 	fastClient := tmux.NewClient("")
-	fastClient.MaxSendDelay = 2 * time.Millisecond
+	fastClient.MaxSendDelay = 1 * time.Millisecond
 	tmux.DefaultClient = fastClient
 	dir := t.TempDir()
 	project := filepath.Join(dir, "project")
@@ -342,7 +342,7 @@ func TestSwarmCommandJSONCancellationPreservesPartialProgress(t *testing.T) {
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
-				ticker := time.NewTicker(10 * time.Millisecond)
+				ticker := time.NewTicker(2 * time.Millisecond)
 				defer ticker.Stop()
 				for {
 					select {
@@ -378,7 +378,7 @@ func TestSwarmCommandJSONCancellationPreservesPartialProgress(t *testing.T) {
 func TestSwarmCommandJSONReadinessTimeoutIsFailure(t *testing.T) {
 	project, _ := swarmCommandFixture(t)
 	oldOverride := swarmReadyTimeoutOverride
-	swarmReadyTimeoutOverride = 120 * time.Millisecond
+	swarmReadyTimeoutOverride = 40 * time.Millisecond
 	t.Cleanup(func() { swarmReadyTimeoutOverride = oldOverride })
 	t.Setenv("NTM_SWARM_NOT_READY", "true")
 	out, err := executeSwarmCommandJSON(t, context.Background(), "--projects", project, "--wait-ready", "--ready-timeout", "1")
@@ -603,7 +603,9 @@ func TestGlobToRegex(t *testing.T) {
 	}
 
 	for _, tc := range tests {
+		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			got := globToRegex(tc.glob)
 			if got != tc.want {
 				t.Errorf("globToRegex(%q) = %q, want %q", tc.glob, got, tc.want)

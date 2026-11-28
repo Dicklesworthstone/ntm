@@ -1043,11 +1043,24 @@ func (s *Server) handleExportCheckpoint(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	// Return base64-encoded data in JSON response
+	// Return base64-encoded data in JSON response (bounded to avoid OOM; larger
+	// archives should stream via ?download=true).
 	data := admitted
 	if !protectArchive {
-		data, err = os.ReadFile(tmpPath)
-		if err != nil {
+		f, openErr := os.Open(tmpPath)
+		if openErr != nil {
+			writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError,
+				"failed to read export file", nil, reqID)
+			return
+		}
+		data, err = io.ReadAll(io.LimitReader(f, checkpointDisclosureArchiveBytes+1))
+		closeErr := f.Close()
+		if len(data) > checkpointDisclosureArchiveBytes {
+			writeErrorResponse(w, http.StatusRequestEntityTooLarge, "REQUEST_TOO_LARGE",
+				"checkpoint export exceeds inline JSON size limit; retry with ?download=true to stream", nil, reqID)
+			return
+		}
+		if err != nil || closeErr != nil {
 			writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError,
 				"failed to read export file", nil, reqID)
 			return

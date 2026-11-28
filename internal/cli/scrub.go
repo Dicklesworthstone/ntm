@@ -2,7 +2,9 @@ package cli
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -201,23 +203,62 @@ func runScrub(roots []string, cutoff *time.Time, cfg redaction.Config) scrubResu
 	return res
 }
 
+const (
+	maxScrubFileBytes  = 10 << 20 // 10 MiB cap per scanned file
+	scrubBinarySniffSz = 8192
+)
+
 func (r *scrubResult) scanFile(path string, cutoff *time.Time, cfg redaction.Config) {
 	info, err := os.Stat(path)
 	if err != nil {
 		r.Warnings = append(r.Warnings, fmt.Sprintf("stat %s: %v", path, err))
 		return
 	}
+	if !info.Mode().IsRegular() {
+		return
+	}
 	if cutoff != nil && info.ModTime().Before(*cutoff) {
 		return
 	}
+	if info.Size() > maxScrubFileBytes {
+		r.Warnings = append(r.Warnings, fmt.Sprintf("skip %s: file size %d exceeds %d-byte limit", path, info.Size(), maxScrubFileBytes))
+		return
+	}
 
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		r.Warnings = append(r.Warnings, fmt.Sprintf("read %s: %v", path, err))
 		return
 	}
-	if looksBinary(data) {
+	defer f.Close()
+
+	prefix := make([]byte, scrubBinarySniffSz)
+	n, readErr := io.ReadFull(f, prefix)
+	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+		r.Warnings = append(r.Warnings, fmt.Sprintf("read %s: %v", path, readErr))
 		return
+	}
+	prefix = prefix[:n]
+	if looksBinary(prefix) {
+		return
+	}
+
+	var data []byte
+	if readErr == nil {
+		rest, err := io.ReadAll(io.LimitReader(f, maxScrubFileBytes-int64(n)+1))
+		if err != nil {
+			r.Warnings = append(r.Warnings, fmt.Sprintf("read %s: %v", path, err))
+			return
+		}
+		if int64(n)+int64(len(rest)) > maxScrubFileBytes {
+			r.Warnings = append(r.Warnings, fmt.Sprintf("skip %s: exceeds %d-byte limit", path, maxScrubFileBytes))
+			return
+		}
+		data = make([]byte, 0, n+len(rest))
+		data = append(data, prefix...)
+		data = append(data, rest...)
+	} else {
+		data = prefix
 	}
 
 	r.FilesScanned++

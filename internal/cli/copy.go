@@ -420,12 +420,14 @@ func runCopy(w io.Writer, session string, filter AgentFilter, opts CopyOptions) 
 	}
 
 	// Capture output from all target panes
+	multiWindow := tmux.PanesSpanMultipleWindows(panes)
 	var outputs []string
 	var paneLabels []string
 	for _, p := range targetPanes {
+		paneKey := tmux.PaneTargetKey(p, multiWindow)
 		output, err := tmux.CapturePaneOutput(p.ID, opts.Last)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Warning: failed to capture pane %d: %v\n", p.Index, err)
+			fmt.Fprintf(os.Stderr, "Warning: failed to capture pane %s: %v\n", paneKey, err)
 			continue
 		}
 
@@ -441,12 +443,16 @@ func runCopy(w io.Writer, session string, filter AgentFilter, opts CopyOptions) 
 			includeHeaders = opts.Headers
 		}
 		if includeHeaders {
-			header := fmt.Sprintf("═══ %s (pane %d) ═══", p.Title, p.Index)
+			header := fmt.Sprintf("═══ %s (pane %s) ═══", p.Title, paneKey)
 			outputs = append(outputs, header, output, "")
 		} else {
 			outputs = append(outputs, output)
 		}
-		paneLabels = append(paneLabels, fmt.Sprintf("%s:.%d", session, p.Index))
+		if multiWindow {
+			paneLabels = append(paneLabels, fmt.Sprintf("%s:%s", session, paneKey))
+		} else {
+			paneLabels = append(paneLabels, fmt.Sprintf("%s:.%d", session, p.Index))
+		}
 	}
 
 	if len(outputs) == 0 {

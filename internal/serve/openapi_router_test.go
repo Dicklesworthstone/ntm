@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/go-chi/chi/v5"
@@ -15,12 +16,26 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/robot"
 )
 
+var (
+	sharedRouterOpenAPISpecOnce sync.Once
+	sharedRouterOpenAPISpec     *OpenAPISpec
+	sharedRouterOpenAPISpecErr  error
+)
+
+func getSharedRouterOpenAPISpec(t *testing.T) *OpenAPISpec {
+	t.Helper()
+	sharedRouterOpenAPISpecOnce.Do(func() {
+		sharedRouterOpenAPISpec, sharedRouterOpenAPISpecErr = GenerateOpenAPISpecFromRouter("test", "http://localhost:8080")
+	})
+	if sharedRouterOpenAPISpecErr != nil {
+		t.Fatalf("generate shared OpenAPI spec: %v", sharedRouterOpenAPISpecErr)
+	}
+	return sharedRouterOpenAPISpec
+}
+
 func TestRouterSpecAgentMailProjectSelector(t *testing.T) {
 	t.Parallel()
-	spec, err := GenerateOpenAPISpecFromRouter("test", "http://localhost:7337")
-	if err != nil {
-		t.Fatal(err)
-	}
+	spec := getSharedRouterOpenAPISpec(t)
 	for path, item := range spec.Paths {
 		for _, op := range []*Operation{item.Get, item.Post, item.Put, item.Patch, item.Delete} {
 			if op == nil {
@@ -51,10 +66,7 @@ func TestRouterSpecAgentMailProjectSelector(t *testing.T) {
 
 func TestRouterSpecPipelineDetachedResumeContract(t *testing.T) {
 	t.Parallel()
-	spec, err := GenerateOpenAPISpecFromRouter("test", "http://localhost:7337")
-	if err != nil {
-		t.Fatal(err)
-	}
+	spec := getSharedRouterOpenAPISpec(t)
 	op := spec.Paths["/api/v1/pipelines/{id}/resume"].Post
 	if op == nil || op.RequestBody == nil {
 		t.Fatal("served resume route has no request contract")
@@ -209,10 +221,7 @@ func TestRouterSpecCoversEveryServedRoute(t *testing.T) {
 // and the component must expose a known field of the real Go type.
 func TestRouterSpecRobotSchemaJoin(t *testing.T) {
 	t.Parallel()
-	spec, err := GenerateOpenAPISpecFromRouter("test", "http://localhost:8080")
-	if err != nil {
-		t.Fatalf("generate spec: %v", err)
-	}
+	spec := getSharedRouterOpenAPISpec(t)
 
 	cases := []struct {
 		method    string
@@ -274,10 +283,7 @@ func TestRouterSpecRobotSchemaJoin(t *testing.T) {
 // reference the generic envelope, never a fabricated specific schema.
 func TestRouterSpecUnjoinedRoutesGetHonestGenerics(t *testing.T) {
 	t.Parallel()
-	spec, err := GenerateOpenAPISpecFromRouter("test", "http://localhost:8080")
-	if err != nil {
-		t.Fatalf("generate spec: %v", err)
-	}
+	spec := getSharedRouterOpenAPISpec(t)
 
 	// /api/v1/version returns a hand-built map, NOT robot.VersionOutput, so it
 	// must NOT join to the robot "version" schema despite the name similarity.
@@ -326,10 +332,7 @@ func TestRouterSpecUnjoinedRoutesGetHonestGenerics(t *testing.T) {
 // a defined component, so validators and client generators never break.
 func TestRouterSpecAllRefsResolve(t *testing.T) {
 	t.Parallel()
-	spec, err := GenerateOpenAPISpecFromRouter("test", "http://localhost:8080")
-	if err != nil {
-		t.Fatalf("generate spec: %v", err)
-	}
+	spec := getSharedRouterOpenAPISpec(t)
 
 	valid := make(map[string]bool)
 	for name := range spec.Components.Schemas {
@@ -455,10 +458,7 @@ func TestParityMatrixGeneratedFromRouter(t *testing.T) {
 // operationIds are unique.
 func TestRouterSpecOperationBasics(t *testing.T) {
 	t.Parallel()
-	spec, err := GenerateOpenAPISpecFromRouter("test", "http://localhost:8080")
-	if err != nil {
-		t.Fatalf("generate spec: %v", err)
-	}
+	spec := getSharedRouterOpenAPISpec(t)
 
 	seen := make(map[string]string)
 	for path, item := range spec.Paths {
@@ -655,13 +655,13 @@ func TestServedSpecCarriesRobotSchemaEnums(t *testing.T) {
 		t.Fatal(err)
 	}
 	health := spec.Components.Schemas["HealthSummary"]
-	if health == nil || health.Properties["DriftStatus"] == nil {
-		t.Fatal("HealthSummary.DriftStatus missing from the served spec")
+	if health == nil || health.Properties["drift_status"] == nil {
+		t.Fatal("HealthSummary.drift_status missing from the served spec")
 	}
-	drift := health.Properties["DriftStatus"]
+	drift := health.Properties["drift_status"]
 	wantLabels := []any{"OK", "critical", "warning", "no baseline", "unknown"}
 	if drift.Type != "string" || !reflect.DeepEqual(drift.Enum, wantLabels) {
-		t.Errorf("served HealthSummary.DriftStatus = type %q enum %v, want string enum %v", drift.Type, drift.Enum, wantLabels)
+		t.Errorf("served HealthSummary.drift_status = type %q enum %v, want string enum %v", drift.Type, drift.Enum, wantLabels)
 	}
 
 	enums := 0

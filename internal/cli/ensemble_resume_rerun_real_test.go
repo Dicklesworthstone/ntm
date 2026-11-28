@@ -51,11 +51,16 @@ func setupIsolatedEnsembleTmuxEnv(t *testing.T, logger *testutil.TestLogger) *is
 		t.Skip("tmux not installed")
 	}
 
-	isolateSessionAgentStorage(t)
+	isolateSessionAgentStorageWithStateDB(t)
 	ensemble.CloseDefaultStateStore()
 
-	tmuxDir := testutil.ShortTmuxTempDir(t)
-	t.Setenv("TMUX_TMPDIR", tmuxDir)
+	tmuxDir := os.Getenv("TMUX_TMPDIR")
+	ownedServer := false
+	if tmuxDir == "" {
+		tmuxDir = testutil.ShortTmuxTempDir(t)
+		t.Setenv("TMUX_TMPDIR", tmuxDir)
+		ownedServer = true
+	}
 	t.Setenv("TMUX", "")
 	t.Setenv("TMUX_PANE", "")
 	t.Setenv("SHELL", "/bin/sh")
@@ -101,7 +106,7 @@ func setupIsolatedEnsembleTmuxEnv(t *testing.T, logger *testutil.TestLogger) *is
 		"      seen_mode=\"${clean#\"**ID**: \"}\"",
 		"      seen_mode=\"${seen_mode#\"${seen_mode%%[![:space:]]*}\"}\"",
 		"      seen_mode=\"${seen_mode%\"${seen_mode##*[![:space:]]}\"}\"",
-		"      while IFS= read -r -t 0.05 _; do :; done",
+		"      while IFS= read -r -t 0.01 _; do :; done",
 		"      if [ -n \"$seen_mode\" ]; then",
 		"        printf '{\"mode_id\":\"%s\",\"pane\":\"%s\"}\\n' \"$seen_mode\" \"${TMUX_PANE:-}\" >> \"$EVENT_DIR/invocations.jsonl\"",
 		"        printf '%s\\n' \"$seen_mode\" >> \"$EVENT_DIR/$seen_mode.runs\"",
@@ -125,7 +130,7 @@ func setupIsolatedEnsembleTmuxEnv(t *testing.T, logger *testutil.TestLogger) *is
 		"    \"You are the SYNTHESIZER for a reasoning ensemble.\"*) ",
 		"      synth_findings=()",
 		"      in_task=0",
-		"      while IFS= read -r -t 0.05 sline; do",
+		"      while IFS= read -r -t 0.01 sline; do",
 		"        sclean=\"${sline%$'\\r'}\"",
 		"        case \"$sclean\" in",
 		"          \"## Your Task\"*) in_task=1 ;;",
@@ -168,15 +173,17 @@ func setupIsolatedEnsembleTmuxEnv(t *testing.T, logger *testutil.TestLogger) *is
 	}
 
 	t.Cleanup(func() {
-		kill := exec.Command("tmux", "kill-server")
-		_ = kill.Run()
-		deadline := time.Now().Add(5 * time.Second)
-		for time.Now().Before(deadline) {
-			probe := exec.Command("tmux", "list-sessions")
-			if err := probe.Run(); err != nil {
-				break
+		if ownedServer {
+			kill := exec.Command("tmux", "kill-server")
+			_ = kill.Run()
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				probe := exec.Command("tmux", "list-sessions")
+				if err := probe.Run(); err != nil {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
 			}
-			time.Sleep(10 * time.Millisecond)
 		}
 		ensemble.CloseDefaultStateStore()
 	})
@@ -314,10 +321,9 @@ func TestEnsembleResumeAndRerunModeRealTmux(t *testing.T) {
 		t.Fatalf("newEnsembleCheckpointStoreForProject() error = %v", err)
 	}
 
-	const (
-		runID       = "run-real-3mode"
-		sessionName = "ens-real-resume"
-	)
+	const runID = "run-real-3mode"
+	sessionName := fmt.Sprintf("ens-real-resume-%d", time.Now().UnixNano())
+	t.Cleanup(func() { _ = tmux.KillSession(sessionName) })
 	seedTime := time.Now().UTC().Add(-2 * time.Minute).Truncate(time.Millisecond)
 
 	logger.LogSection("1. Seed 3-mode ensemble run (2 completed, 1 pending)")
@@ -682,7 +688,7 @@ func TestEnsembleTOMLConfigKeys_AllSixAndCLIOverrides(t *testing.T) {
 	})
 
 	t.Run("SynthesizeAndContextPack_EnforcesAllSixTOMLKeysAndCLIOverrides", func(t *testing.T) {
-		isolateSessionAgentStorage(t)
+		isolateSessionAgentStorageWithStateDB(t)
 		ensemble.CloseDefaultStateStore()
 		t.Cleanup(ensemble.CloseDefaultStateStore)
 

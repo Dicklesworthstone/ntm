@@ -359,7 +359,7 @@ steps:
 	resume.SetOut(&resumeOut)
 	resume.SetErr(io.Discard)
 	resume.SetArgs([]string{runID, "--background", "--mode=restart-failed"})
-	ctx, cancel = context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel = context.WithTimeout(pipelineTestContext(context.Background(), root, false, "delivery-session"), 15*time.Second)
 	err = resume.ExecuteContext(ctx)
 	cancel()
 	if err != nil {

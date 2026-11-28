@@ -18,6 +18,7 @@ import (
 
 	"github.com/Dicklesworthstone/ntm/internal/claudeconfig"
 	"github.com/Dicklesworthstone/ntm/internal/health"
+	"github.com/Dicklesworthstone/ntm/internal/hooks"
 	"github.com/Dicklesworthstone/ntm/internal/output"
 	"github.com/Dicklesworthstone/ntm/internal/policy"
 	"github.com/Dicklesworthstone/ntm/internal/ratelimit"
@@ -826,7 +827,7 @@ func resolveSwarmInitialPrompt(prompt, promptFile string) (resolved string, sour
 		return "", "", "", fmt.Errorf("--prompt and --prompt-file are mutually exclusive")
 	}
 	if promptFile != "" {
-		data, readErr := os.ReadFile(promptFile)
+		data, readErr := readBoundedPromptFile(promptFile, "prompt file")
 		if readErr != nil {
 			return "", "", "", fmt.Errorf("read prompt file %q: %w", promptFile, readErr)
 		}
@@ -1342,12 +1343,12 @@ Otherwise, matching live swarm sessions are discovered and all non-user agent pa
 			}
 
 			if strings.TrimSpace(planPath) != "" {
-				data, err := os.ReadFile(planPath)
+				rawPlan, err := readBoundedPromptFile(planPath, "--plan")
 				if err != nil {
 					return fmt.Errorf("read swarm plan %q: %w", planPath, err)
 				}
 				var plan swarm.SwarmPlan
-				if err := json.Unmarshal(data, &plan); err != nil {
+				if err := json.Unmarshal([]byte(rawPlan), &plan); err != nil {
 					return fmt.Errorf("decode swarm plan %q: %w", planPath, err)
 				}
 				out.PlanPath = planPath
@@ -1548,6 +1549,29 @@ Examples:
 				cfg.GracefulTimeout = timeout
 			}
 
+			// Run pre-shutdown command hooks (best-effort hook config load; failing
+			// pre-shutdown hook without continue_on_error aborts shutdown).
+			hookExec, hookLoadErr := hooks.NewExecutorFromMainConfig(cfgFile)
+			if hookLoadErr != nil {
+				slog.Warn("loading shutdown hooks failed", "error", hookLoadErr)
+				hookExec = hooks.NewExecutor(nil)
+			}
+			shutdownHookCtx := hooks.ExecutionContext{
+				SessionName: strings.Join(sessions, ","),
+				AdditionalEnv: map[string]string{
+					"NTM_SWARM_SESSIONS": strings.Join(sessions, ","),
+				},
+			}
+			if hookExec.HasHooksForEvent(hooks.EventPreShutdown) {
+				results, err := hookExec.RunHooksForEvent(ctx, hooks.EventPreShutdown, shutdownHookCtx)
+				if err != nil {
+					return fmt.Errorf("pre-shutdown hook failed: %w", err)
+				}
+				if hooks.AnyFailed(results) {
+					slog.Warn("pre-shutdown hook failed with continue_on_error=true", "error", hooks.AllErrors(results))
+				}
+			}
+
 			// Execute shutdown
 			// Quiesce the resident owner before interrupting agents. Its stop
 			// acknowledgment joins any in-flight failover, so shutdown cannot
@@ -1566,6 +1590,15 @@ Examples:
 			result, err := orchestrator.GracefulShutdown(ctx, sessions, cfg)
 			if err != nil {
 				return fmt.Errorf("shutdown failed: %w", err)
+			}
+
+			// Run post-shutdown command hooks (warnings only; shutdown already completed).
+			if hookExec.HasHooksForEvent(hooks.EventPostShutdown) {
+				if results, hookErr := hookExec.RunHooksForEvent(ctx, hooks.EventPostShutdown, shutdownHookCtx); hookErr != nil {
+					slog.Warn("post-shutdown hook failed", "error", hookErr)
+				} else if hooks.AnyFailed(results) {
+					slog.Warn("post-shutdown hook returned non-zero exit", "error", hooks.AllErrors(results))
+				}
 			}
 
 			// Restore the user's pre-launch Claude Code model if no CC swarm

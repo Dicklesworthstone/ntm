@@ -629,3 +629,25 @@ func TestModelNameForPane_OpencodeFallbackAndOverride(t *testing.T) {
 		}
 	}
 }
+
+func TestModelNameForPane_PiFallbackAndOverride(t *testing.T) {
+	prevCfg := cfg
+	t.Cleanup(func() { cfg = prevCfg })
+
+	defaults := config.DefaultModels()
+
+	cfg = nil
+	for _, paneType := range []tmux.AgentType{tmux.AgentPi, tmux.AgentType("pi-agent")} {
+		if got := modelNameForPane(tmux.Pane{Type: paneType}); got != defaults.DefaultPi {
+			t.Fatalf("modelNameForPane(%q) with nil cfg = %q, want default %q", paneType, got, defaults.DefaultPi)
+		}
+	}
+
+	cfg = config.Default()
+	cfg.Models.DefaultPi = "claude-sonnet-4-6"
+	for _, paneType := range []tmux.AgentType{tmux.AgentPi, tmux.AgentType("pi-agent")} {
+		if got := modelNameForPane(tmux.Pane{Type: paneType}); got != "claude-sonnet-4-6" {
+			t.Fatalf("modelNameForPane(%q) with configured DefaultPi = %q, want claude-sonnet-4-6", paneType, got)
+		}
+	}
+}

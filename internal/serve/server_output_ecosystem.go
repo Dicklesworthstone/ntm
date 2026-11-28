@@ -405,9 +405,10 @@ func (s *Server) handleConfigValidateGetV1(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	s.executeAndWriteConfigValidation(w, robot.ValidationOptions{
-		ProjectDir: projectDir,
-		All:        allFlag,
-		Fix:        false,
+		MainConfigPath: s.mainConfigPath,
+		ProjectDir:     projectDir,
+		All:            allFlag,
+		Fix:            false,
 	}, reqID)
 }
 
@@ -432,9 +433,10 @@ func (s *Server) handleConfigValidatePostV1(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	s.executeAndWriteConfigValidation(w, robot.ValidationOptions{
-		ProjectDir: projectDir,
-		All:        req.All,
-		Fix:        req.Fix,
+		MainConfigPath: s.mainConfigPath,
+		ProjectDir:     projectDir,
+		All:            req.All,
+		Fix:            req.Fix,
 	}, reqID)
 }
 

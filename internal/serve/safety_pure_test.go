@@ -1,6 +1,13 @@
 package serve
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -163,3 +170,107 @@ func TestGeneratePolicyYAMLFromPolicy(t *testing.T) {
 // ---------------------------------------------------------------------------
 // safetyEscapeYAMLSingleQuote / safetyEscapeYAMLDoubleQuote already at 100%
 // ---------------------------------------------------------------------------
+
+func TestReadBoundedPolicyFile(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	if _, err := readBoundedPolicyFile(dir); err == nil {
+		t.Fatal("expected error reading directory as policy file")
+	}
+	okPath := filepath.Join(dir, "policy.yaml")
+	if err := os.WriteFile(okPath, []byte("version: 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := readBoundedPolicyFile(okPath)
+	if err != nil || string(got) != "version: 1\n" {
+		t.Fatalf("readBoundedPolicyFile(ok) = (%q, %v), want version: 1", string(got), err)
+	}
+	bigPath := filepath.Join(dir, "big.yaml")
+	if err := os.WriteFile(bigPath, bytes.Repeat([]byte("a"), maxSafetyPolicyFileBytes+1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readBoundedPolicyFile(bigPath); err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("readBoundedPolicyFile(oversized) = %v, want exceeds limit error", err)
+	}
+}
+
+func TestPolicyAutomationConfigJSONSnakeCase(t *testing.T) {
+	t.Parallel()
+	raw, err := json.Marshal(policy.AutomationConfig{
+		AutoPush:     true,
+		AutoCommit:   false,
+		ForceRelease: "never",
+	})
+	if err != nil {
+		t.Fatalf("marshal AutomationConfig: %v", err)
+	}
+	s := string(raw)
+	for _, want := range []string{`"auto_push":true`, `"auto_commit":false`, `"force_release":"never"`} {
+		if !strings.Contains(s, want) {
+			t.Errorf("AutomationConfig JSON = %s, want %s", s, want)
+		}
+	}
+	for _, bad := range []string{`"AutoPush"`, `"AutoCommit"`, `"ForceRelease"`} {
+		if strings.Contains(s, bad) {
+			t.Errorf("AutomationConfig JSON leaked PascalCase key %s: %s", bad, s)
+		}
+	}
+}
+
+func TestFetchJWKSKeys_BlocksSSRFAndRedirects(t *testing.T) {
+	t.Parallel()
+
+	if _, err := fetchJWKSKeys(context.Background(), "http://169.254.169.254/latest/meta-data"); err == nil || !strings.Contains(err.Error(), "SSRF") {
+		t.Fatalf("expected SSRF error for cloud metadata URL, got %v", err)
+	}
+
+	redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://169.254.169.254/jwks.json", http.StatusFound)
+	}))
+	defer redirectSrv.Close()
+
+	if _, err := fetchJWKSKeys(context.Background(), redirectSrv.URL); err == nil || !strings.Contains(err.Error(), "redirect") {
+		t.Fatalf("expected redirect block error from fetchJWKSKeys, got %v", err)
+	}
+}
+
+func TestSafetyWritersRejectSymlinksAndNormalizePrivacyPayload(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	outside := filepath.Join(dir, "outside.txt")
+	if err := os.WriteFile(outside, []byte("original"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linkPath := filepath.Join(dir, "policy.yaml")
+	if err := os.Symlink(outside, linkPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeDefaultPolicyFile(linkPath); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("expected symlink rejection from writeDefaultPolicyFile, got %v", err)
+	}
+	if err := installWrapperFile(linkPath, "#!/bin/sh\n", true); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("expected symlink rejection from installWrapperFile, got %v", err)
+	}
+	gotOutside, err := os.ReadFile(outside)
+	if err != nil || string(gotOutside) != "original" {
+		t.Fatalf("symlink target was modified: %q, err=%v", string(gotOutside), err)
+	}
+
+	normalized := normalizeMemoryPrivacyPayload(map[string]interface{}{
+		"success": true,
+		"data": map[string]interface{}{
+			"crossAgent": map[string]interface{}{
+				"enabled":      false,
+				"agents":       []interface{}{"claude", "codex"},
+				"consentGiven": true,
+				"auditLog":     true,
+			},
+		},
+	})
+	if enabled, ok := normalized["enabled"].(bool); !ok || enabled {
+		t.Fatalf("normalized enabled = (%v, %v), want (false, true)", enabled, ok)
+	}
+	if agents, ok := normalized["agents"].([]interface{}); !ok || len(agents) != 2 {
+		t.Fatalf("normalized agents = %#v, want 2 entries", normalized["agents"])
+	}
+}

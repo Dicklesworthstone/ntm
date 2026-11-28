@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -45,7 +46,64 @@ Examples:
 	return cmd
 }
 
-// resolveCodexPane resolves (session, pane) to a live tmux pane and captures its
+// resolveCodexTargetPane validates (session, paneSelector) and resolves the
+// target tmux pane using multi-window-aware selector semantics (N, W.P, or %N).
+// A non-nil error is already wrapped as a robot error.
+func resolveCodexTargetPane(session, paneSelector string) (*tmux.Pane, error) {
+	if session == "" {
+		return nil, robot.RobotError(
+			fmt.Errorf("session is required"),
+			robot.ErrCodeInvalidFlag,
+			"Pass the session positionally or via --session; use 'ntm list' to see sessions",
+		)
+	}
+	selector := strings.TrimSpace(paneSelector)
+	if selector == "" {
+		return nil, robot.RobotError(
+			fmt.Errorf("--pane is required"),
+			robot.ErrCodeInvalidFlag,
+			"Pass a pane selector such as 1, 1.0, or %5",
+		)
+	}
+	if _, err := tmux.ParsePaneSelector(selector); err != nil {
+		return nil, robot.RobotError(
+			fmt.Errorf("invalid --pane %q: %w", paneSelector, err),
+			robot.ErrCodeInvalidFlag,
+			"Pass a valid pane selector: N, W.P, or %N (e.g. --pane 1 or --pane %5)",
+		)
+	}
+	if !tmux.SessionExists(session) {
+		return nil, robot.RobotError(
+			fmt.Errorf("session '%s' not found", session),
+			robot.ErrCodeSessionNotFound,
+			"Use 'ntm list' to see available sessions",
+		)
+	}
+	panes, err := tmux.GetPanes(session)
+	if err != nil {
+		return nil, robot.RobotError(err, robot.ErrCodeInternalError, "Could not enumerate panes for the session")
+	}
+	selected, err := tmux.ResolvePaneSelectors(panes, []string{selector}, true)
+	if err != nil {
+		var paneSelErr *tmux.PaneSelectorError
+		if errors.As(err, &paneSelErr) && paneSelErr.Kind == tmux.PaneSelectorNotFound {
+			return nil, robot.RobotError(
+				fmt.Errorf("pane %q not found in session '%s'", selector, session),
+				robot.ErrCodePaneNotFound,
+				"Use 'ntm status <session>' to see available panes (N, W.P, or %N)",
+			)
+		}
+		return nil, robot.RobotError(
+			fmt.Errorf("pane selector %q in session '%s': %w", selector, session, err),
+			robot.ErrCodeInvalidFlag,
+			"Use window.pane (e.g. 1.0) or %pane_id to disambiguate panes across multiple windows",
+		)
+	}
+	target := selected[0]
+	return &target, nil
+}
+
+// resolveCodexPane resolves (session, paneSelector) to a live tmux pane and captures its
 // VISIBLE screen, returning the pane plus a fresh capture. It centralizes the
 // session/pane validation shared by every goal-lifecycle codex subcommand.
 //
@@ -58,45 +116,10 @@ Examples:
 // equal to the full-context default, the visible-screen capture is used.
 //
 // A non-nil error is already wrapped as a robot error (its JSON envelope emitted).
-func resolveCodexPane(session string, pane, lines int) (*tmux.Pane, string, error) {
-	if session == "" {
-		return nil, "", robot.RobotError(
-			fmt.Errorf("session is required"),
-			robot.ErrCodeInvalidFlag,
-			"Pass the session positionally or via --session; use 'ntm list' to see sessions",
-		)
-	}
-	if pane < 0 {
-		return nil, "", robot.RobotError(
-			fmt.Errorf("--pane must be >= 0, got %d", pane),
-			robot.ErrCodeInvalidFlag,
-			"Pass a non-negative pane index, e.g. --pane 1",
-		)
-	}
-	if !tmux.SessionExists(session) {
-		return nil, "", robot.RobotError(
-			fmt.Errorf("session '%s' not found", session),
-			robot.ErrCodeSessionNotFound,
-			"Use 'ntm list' to see available sessions",
-		)
-	}
-	panes, err := tmux.GetPanes(session)
+func resolveCodexPane(session, paneSelector string, lines int) (*tmux.Pane, string, error) {
+	target, err := resolveCodexTargetPane(session, paneSelector)
 	if err != nil {
-		return nil, "", robot.RobotError(err, robot.ErrCodeInternalError, "Could not enumerate panes for the session")
-	}
-	var target *tmux.Pane
-	for i := range panes {
-		if panes[i].Index == pane {
-			target = &panes[i]
-			break
-		}
-	}
-	if target == nil {
-		return nil, "", robot.RobotError(
-			fmt.Errorf("pane %d not found in session '%s'", pane, session),
-			robot.ErrCodePaneNotFound,
-			"Use 'ntm status <session>' to see available pane indices",
-		)
+		return nil, "", err
 	}
 	var content string
 	if lines <= 0 || lines >= tmux.LinesFullContext {
@@ -134,6 +157,9 @@ type CodexPreflightResult struct {
 	// Pane is the pane index that was inspected.
 	Pane int `json:"pane"`
 
+	// PaneID is the stable physical tmux pane ID (e.g. %5).
+	PaneID string `json:"pane_id,omitempty"`
+
 	// ProvenanceHash is the sha256 (hex) of the exact captured content classified.
 	ProvenanceHash string `json:"provenance_hash"`
 
@@ -151,7 +177,7 @@ type CodexPreflightResult struct {
 func newCodexPreflightCmd() *cobra.Command {
 	var (
 		session string
-		pane    int
+		pane    string
 		lines   int
 	)
 
@@ -205,13 +231,6 @@ Examples:
 					"Pass the session positionally ('ntm codex preflight <session>') or via --session; use 'ntm list' to see sessions",
 				)
 			}
-			if pane < 0 {
-				return robot.RobotError(
-					fmt.Errorf("--pane must be >= 0, got %d", pane),
-					robot.ErrCodeInvalidFlag,
-					"Pass a non-negative pane index, e.g. --pane 1",
-				)
-			}
 
 			// Resolve the pane and capture its VISIBLE screen (not deep
 			// scrollback). Using the shared resolveCodexPane helper keeps preflight
@@ -221,10 +240,8 @@ Examples:
 			// on an otherwise-idle pane, yielding a false-positive goal-in-progress
 			// verdict. The visible-only capture reflects the pane's real on-screen
 			// state. The `lines` flag is still honored for non-default explicit
-			// values (see resolveCodexPane). resolveCodexPane also re-validates the
-			// session/pane, so the explicit session-required / pane>=0 checks above
-			// remain only to surface preflight-specific hints early.
-			_, content, err := resolveCodexPane(session, pane, lines)
+			// values (see resolveCodexPane).
+			target, content, err := resolveCodexPane(session, pane, lines)
 			if err != nil {
 				return err
 			}
@@ -247,7 +264,8 @@ Examples:
 				RecommendedAction: verdict.Action.String(),
 				Reason:            verdict.Reason,
 				Session:           session,
-				Pane:              pane,
+				Pane:              target.Index,
+				PaneID:            target.ID,
 				ProvenanceHash:    provenanceHash,
 				CapturedLines:     countCapturedLines(content),
 				MarkersMatched:    markers,
@@ -278,7 +296,7 @@ Examples:
 	}
 
 	cmd.Flags().StringVar(&session, "session", "", "Target tmux session name (or pass positionally)")
-	cmd.Flags().IntVar(&pane, "pane", 0, "Target pane index within the session")
+	cmd.Flags().StringVar(&pane, "pane", "0", "Target pane selector within the session (N, W.P, or %N)")
 	cmd.Flags().IntVar(&lines, "lines", tmux.LinesFullContext, "Number of pane lines to capture for classification")
 
 	return cmd
@@ -301,6 +319,9 @@ type PaletteStateResult struct {
 	// Pane is the pane index that was inspected.
 	Pane int `json:"pane"`
 
+	// PaneID is the stable physical tmux pane ID (e.g. %5).
+	PaneID string `json:"pane_id,omitempty"`
+
 	// ProvenanceHash is the sha256 (hex) of the exact captured content that was
 	// classified. It lets a caller verify the classification was made over the
 	// same bytes they captured.
@@ -322,7 +343,7 @@ type PaletteStateResult struct {
 func newCodexPaletteStateCmd() *cobra.Command {
 	var (
 		session string
-		pane    int
+		pane    string
 		lines   int
 	)
 
@@ -360,40 +381,10 @@ Examples:
 					"Pass --session <name>; use 'ntm list' to see available sessions",
 				)
 			}
-			if pane < 0 {
-				return robot.RobotError(
-					fmt.Errorf("--pane must be >= 0, got %d", pane),
-					robot.ErrCodeInvalidFlag,
-					"Pass a non-negative pane index, e.g. --pane 1",
-				)
-			}
 
-			if !tmux.SessionExists(session) {
-				return robot.RobotError(
-					fmt.Errorf("session '%s' not found", session),
-					robot.ErrCodeSessionNotFound,
-					"Use 'ntm list' to see available sessions",
-				)
-			}
-
-			panes, err := tmux.GetPanes(session)
+			target, err := resolveCodexTargetPane(session, pane)
 			if err != nil {
-				return robot.RobotError(err, robot.ErrCodeInternalError, "Could not enumerate panes for the session")
-			}
-
-			var target *tmux.Pane
-			for i := range panes {
-				if panes[i].Index == pane {
-					target = &panes[i]
-					break
-				}
-			}
-			if target == nil {
-				return robot.RobotError(
-					fmt.Errorf("pane %d not found in session '%s'", pane, session),
-					robot.ErrCodePaneNotFound,
-					"Use 'ntm status <session>' to see available pane indices",
-				)
+				return err
 			}
 
 			content, err := tmux.CapturePaneOutput(target.ID, lines)
@@ -416,7 +407,8 @@ Examples:
 				RobotResponse:   robot.NewRobotResponse(true),
 				State:           classification.State.String(),
 				Session:         session,
-				Pane:            pane,
+				Pane:            target.Index,
+				PaneID:          target.ID,
 				ProvenanceHash:  provenanceHash,
 				CapturedLines:   countCapturedLines(content),
 				MarkersMatched:  markers,
@@ -446,7 +438,7 @@ Examples:
 	}
 
 	cmd.Flags().StringVar(&session, "session", "", "Target tmux session name (required)")
-	cmd.Flags().IntVar(&pane, "pane", 0, "Target pane index within the session")
+	cmd.Flags().StringVar(&pane, "pane", "0", "Target pane selector within the session (N, W.P, or %N)")
 	cmd.Flags().IntVar(&lines, "lines", tmux.LinesFullContext, "Number of pane lines to capture for classification")
 
 	return cmd
@@ -458,6 +450,7 @@ type CodexReplaceGoalResult struct {
 
 	Session string `json:"session"`
 	Pane    int    `json:"pane"`
+	PaneID  string `json:"pane_id,omitempty"`
 
 	// SelectedOption is the option actually selected: "replace", "cancel", or
 	// "none" when the command refused to act.
@@ -482,7 +475,7 @@ type CodexReplaceGoalResult struct {
 func newCodexReplaceGoalCmd() *cobra.Command {
 	var (
 		session   string
-		pane      int
+		pane      string
 		selectArg string
 		lines     int
 	)
@@ -549,7 +542,8 @@ Examples:
 			res := CodexReplaceGoalResult{
 				RobotResponse:      robot.NewRobotResponse(false),
 				Session:            session,
-				Pane:               pane,
+				Pane:               target.Index,
+				PaneID:             target.ID,
 				SelectedOption:     "none",
 				DialogBefore:       replaceDialogStateLabel(dlg),
 				DialogAfter:        replaceDialogStateLabel(dlg),
@@ -649,7 +643,7 @@ Examples:
 	}
 
 	cmd.Flags().StringVar(&session, "session", "", "Target tmux session name (or pass positionally)")
-	cmd.Flags().IntVar(&pane, "pane", 0, "Target pane index within the session")
+	cmd.Flags().StringVar(&pane, "pane", "0", "Target pane selector within the session (N, W.P, or %N)")
 	cmd.Flags().StringVar(&selectArg, "select", "replace", "Dialog choice: 'replace' (option 1) or 'cancel' (option 2)")
 	cmd.Flags().IntVar(&lines, "lines", tmux.LinesFullContext, "Number of pane lines to capture for classification")
 
@@ -684,6 +678,7 @@ type CodexWaitGoalEngagedResult struct {
 
 	Session string `json:"session"`
 	Pane    int    `json:"pane"`
+	PaneID  string `json:"pane_id,omitempty"`
 
 	// Outcome is the engagement outcome: engaged / engaging / dialog_stuck /
 	// unconfirmed / respawn_required.
@@ -709,7 +704,7 @@ type CodexWaitGoalEngagedResult struct {
 func newCodexWaitGoalEngagedCmd() *cobra.Command {
 	var (
 		session      string
-		pane         int
+		pane         string
 		lines        int
 		timeoutSec   float64
 		intervalMs   int
@@ -797,7 +792,8 @@ Examples:
 			res := CodexWaitGoalEngagedResult{
 				RobotResponse:        robot.NewRobotResponse(!nonEngaged),
 				Session:              session,
-				Pane:                 pane,
+				Pane:                 target.Index,
+				PaneID:               target.ID,
 				Outcome:              cls.Outcome.String(),
 				Reason:               cls.Reason,
 				CounterInit:          cls.CounterInit,
@@ -838,7 +834,7 @@ Examples:
 	}
 
 	cmd.Flags().StringVar(&session, "session", "", "Target tmux session name (or pass positionally)")
-	cmd.Flags().IntVar(&pane, "pane", 0, "Target pane index within the session")
+	cmd.Flags().StringVar(&pane, "pane", "0", "Target pane selector within the session (N, W.P, or %N)")
 	cmd.Flags().IntVar(&lines, "lines", tmux.LinesFullContext, "Number of pane lines to capture for classification")
 	cmd.Flags().Float64Var(&timeoutSec, "timeout", 10, "Bounded wait timeout in seconds")
 	cmd.Flags().IntVar(&intervalMs, "interval-ms", 500, "Poll interval in milliseconds")

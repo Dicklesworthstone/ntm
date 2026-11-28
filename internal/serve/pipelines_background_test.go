@@ -32,6 +32,7 @@ func TestRESTBackgroundPipelineSurvivesServerExit(t *testing.T) {
 	t.Parallel()
 	for _, mode := range []string{"file", "inline"} {
 		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
 			root := t.TempDir()
 			id := launchAPIDetachedFixture(t, root, mode)
 			if err := os.WriteFile(filepath.Join(root, "release"), []byte("ready"), 0600); err != nil {
@@ -713,6 +714,7 @@ func TestRESTBackgroundResumeResetReexecutesCompletedPrefix(t *testing.T) {
 }
 
 func TestRESTBackgroundResumeCompletedReplayAndRefusal(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, body, wantError      string
 		wantPrefix, wantIterations string
@@ -735,6 +737,7 @@ func TestRESTBackgroundResumeCompletedReplayAndRefusal(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			root := t.TempDir()
 			workflow := &pipeline.Workflow{
 				SchemaVersion: pipeline.SchemaVersion, Name: "completed-detached-replay",
@@ -920,11 +923,16 @@ func TestRESTBackgroundResumeRejectsInvalidInputsBeforeLaunch(t *testing.T) {
 }
 
 func TestRESTBackgroundResumeRefusesUnacceptedStartup(t *testing.T) {
-	for _, failure := range []string{"live owner", "cancelled request", "launcher failure", "outside workflow", "unconfigured project"} {
+	// Run the two process-mutating cases (BackgroundWorkerFlags and Chdir)
+	// serially first so their cleanups finish before the three clean subtests
+	// execute in parallel.
+	for _, failure := range []string{"launcher failure", "unconfigured project", "live owner", "cancelled request", "outside workflow"} {
 		t.Run(failure, func(t *testing.T) {
+			if failure == "live owner" || failure == "cancelled request" || failure == "outside workflow" {
+				t.Parallel()
+			}
 			root := t.TempDir()
 			prior := interruptedAPIDetachedResume(t, root)
-			useAPIDetachedResumeWorker(t)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			wantStatus, wantCode := http.StatusBadRequest, ErrCodePipelineFailed
@@ -942,6 +950,7 @@ func TestRESTBackgroundResumeRefusesUnacceptedStartup(t *testing.T) {
 				cancel()
 				wantStatus, wantCode = http.StatusGatewayTimeout, ErrCodeTimeout
 			case "launcher failure":
+				useAPIDetachedResumeWorker(t)
 				pipeline.BackgroundWorkerFlags = func() ([]string, error) { return nil, errors.New("worker configuration unavailable") }
 			case "outside workflow":
 				foreign := filepath.Join(t.TempDir(), "outside.yaml")

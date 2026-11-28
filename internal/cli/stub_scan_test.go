@@ -41,12 +41,6 @@ var placeholderPatterns = []placeholderPattern{
 //
 // Each entry MUST include a brief justification.
 var placeholderAllowlist = map[string]map[string]string{
-	// hooks.go returns a typed error for unknown hook types — this is a proper
-	// error path, not placeholder code.
-	"internal/hooks/hooks.go": {
-		"not yet implemented (case-insensitive)": "error return for unrecognized hook type in switch default",
-	},
-
 	// robot_dashboard.go emits a markdown note listing unsupported attention
 	// signals. This is informational output, not placeholder code.
 	"internal/robot/robot_dashboard.go": {
@@ -70,11 +64,6 @@ var placeholderAllowlist = map[string]map[string]string{
 		"placeholder (case-insensitive, standalone word)": "config documentation for redaction mode",
 	},
 
-	// Checkpoint export expands ${WORKING_DIR} placeholder — domain term.
-	"internal/checkpoint/export.go": {
-		"placeholder (case-insensitive, standalone word)": "working dir placeholder expansion is domain terminology",
-	},
-
 	// Pipeline variables uses "placeholder" for escaped sequence substitution —
 	// domain term for variable expansion.
 	"internal/pipeline/variables.go": {
@@ -85,11 +74,6 @@ var placeholderAllowlist = map[string]map[string]string{
 	// declaredPlaceholders extractor — domain term for the template renderer.
 	"internal/pipeline/template_render.go": {
 		"placeholder (case-insensitive, standalone word)": "template renderer placeholder is domain terminology (<KEY> substitution)",
-	},
-
-	// Windows process attribute stub — documents that Setpgid is a no-op on Windows.
-	"internal/supervisor/procattr_windows.go": {
-		"placeholder (case-insensitive, standalone word)": "documents Windows no-op for process group attribute",
 	},
 
 	// TUI components use "placeholder" as the standard Bubble Tea/Lip Gloss term
@@ -133,11 +117,6 @@ var placeholderAllowlist = map[string]map[string]string{
 	// syntax ({{.Model}} placeholder).
 	"internal/config/templates.go": {
 		"placeholder (case-insensitive, standalone word)": "error message about missing template syntax placeholder",
-	},
-
-	// integrations/dcg/hooks.go documents a command placeholder for Claude Code tool input.
-	"internal/integrations/dcg/hooks.go": {
-		"placeholder (case-insensitive, standalone word)": "comment documenting Claude Code tool input placeholder",
 	},
 
 	// CLI mail.go uses "placeholder" in a comment about subject field being unchanged

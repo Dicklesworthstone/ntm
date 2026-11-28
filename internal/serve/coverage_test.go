@@ -1,9 +1,15 @@
 package serve
 
 import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/Dicklesworthstone/ntm/internal/redaction"
 	"github.com/Dicklesworthstone/ntm/internal/scanner"
 )
 
@@ -45,10 +51,10 @@ func TestScannerStore_GetScans_Pagination(t *testing.T) {
 		t.Errorf("expected 3 scans, got %d", len(scans))
 	}
 
-	// Offset beyond available
+	// Offset beyond available returns a non-nil empty slice (JSON [] instead of null)
 	scans = store.GetScans(10, 100)
-	if scans != nil {
-		t.Errorf("expected nil for offset beyond range, got %d items", len(scans))
+	if scans == nil || len(scans) != 0 {
+		t.Errorf("expected non-nil empty slice for offset beyond range, got %#v", scans)
 	}
 
 	// Offset + limit = partial result
@@ -149,10 +155,10 @@ func TestScannerStore_GetFindings_Filtering(t *testing.T) {
 		t.Errorf("expected 2 critical severity findings, got %d", len(findings))
 	}
 
-	// Pagination: offset beyond range
+	// Pagination: offset beyond range returns a non-nil empty slice (JSON [] instead of null)
 	findings = store.GetFindings("", true, "", 10, 100)
-	if findings != nil {
-		t.Errorf("expected nil for offset beyond range, got %d", len(findings))
+	if findings == nil || len(findings) != 0 {
+		t.Errorf("expected non-nil empty slice for offset beyond range, got %#v", findings)
 	}
 
 	// Pagination: limit 1
@@ -266,5 +272,244 @@ func TestWSClient_CanSubscribe(t *testing.T) {
 	}
 	if !client.canSubscribe("anything") {
 		t.Error("expected canSubscribe to return true for any topic")
+	}
+}
+
+func TestWSClient_TopicLimitAndWildcardIndex(t *testing.T) {
+	t.Parallel()
+	client := &WSClient{
+		id:               "capped-client",
+		topics:           make(map[string]struct{}),
+		wildcardTopics:   make(map[string]struct{}),
+		wildcardsTracked: true,
+		send:             make(chan []byte, 16),
+	}
+	batch := make([]string, 0, maxTopicsPerClient)
+	for i := 0; i < maxTopicsPerClient; i++ {
+		batch = append(batch, fmt.Sprintf("sessions:s%d", i))
+	}
+	if !client.canAddTopics(batch) {
+		t.Fatal("expected exact maxTopicsPerClient batch to be allowed")
+	}
+	client.Subscribe(batch)
+	if client.canAddTopics([]string{"sessions:overflow"}) {
+		t.Fatal("expected topic beyond maxTopicsPerClient to be rejected")
+	}
+	// Re-subscribing an existing topic must still be allowed.
+	if !client.canAddTopics([]string{"sessions:s0"}) {
+		t.Fatal("expected duplicate subscription to existing topic to be allowed")
+	}
+	client.Unsubscribe([]string{"sessions:s0"})
+	client.Subscribe([]string{"panes:*"})
+	if !client.isSubscribed("panes:demo:1") {
+		t.Fatal("expected tracked wildcard panes:* to match panes:demo:1")
+	}
+	if client.isSubscribed("mail:demo") {
+		t.Fatal("unexpected match for unsubscribed topic mail:demo")
+	}
+}
+
+func TestScannerStore_EvictsOldScansAndFindings(t *testing.T) {
+	t.Parallel()
+	store := NewScannerStore()
+	total := maxRetainedScans + 5
+	for i := 0; i < total; i++ {
+		scanID := fmt.Sprintf("scan-%03d", i)
+		if conflict, ok := store.TryStartScan(&ScanRecord{
+			ID:        scanID,
+			State:     ScanStateCompleted,
+			StartedAt: time.Now(),
+		}); !ok || conflict != nil {
+			t.Fatalf("TryStartScan(%s) failed: conflict=%v ok=%v", scanID, conflict, ok)
+		}
+		store.AddFinding(&FindingRecord{
+			ID:     fmt.Sprintf("finding-%03d", i),
+			ScanID: scanID,
+		})
+	}
+	scans := store.GetScans(total, 0)
+	if len(scans) != maxRetainedScans {
+		t.Fatalf("retained scans = %d, want %d", len(scans), maxRetainedScans)
+	}
+	if _, ok := store.GetFinding("finding-000"); ok {
+		t.Fatal("expected evicted scan's finding-000 to be removed")
+	}
+	if _, ok := store.GetFinding(fmt.Sprintf("finding-%03d", total-1)); !ok {
+		t.Fatal("expected newest scan's finding to be retained")
+	}
+}
+
+func TestSanitizeWebhookEndpointAndErrorForLog(t *testing.T) {
+	t.Parallel()
+	secretURL := "https://user:pass@hooks.slack.com/services/T000/B000/SECRET_TOKEN?token=xyz"
+	if got := sanitizeWebhookEndpointForLog(secretURL); got != "https://hooks.slack.com" {
+		t.Fatalf("sanitizeWebhookEndpointForLog = %q, want https://hooks.slack.com", got)
+	}
+	uErr := &url.Error{Op: "Post", URL: secretURL, Err: errors.New("connection refused")}
+	sanitized := sanitizeWebhookErrorForLog(uErr)
+	if strings.Contains(sanitized, "SECRET_TOKEN") || strings.Contains(sanitized, "pass") || strings.Contains(sanitized, "token=xyz") {
+		t.Fatalf("sanitizeWebhookErrorForLog leaked secret: %q", sanitized)
+	}
+	if !strings.Contains(sanitized, "https://hooks.slack.com") || !strings.Contains(sanitized, "connection refused") {
+		t.Fatalf("sanitizeWebhookErrorForLog lost host/cause: %q", sanitized)
+	}
+}
+
+func TestWSClient_SubscriptionOptionsThrottleMaxLinesAndRawMode(t *testing.T) {
+	t.Parallel()
+
+	hub := NewWSHub()
+	hub.setRedactionCfgForTest(&RedactionConfig{
+		Enabled: true,
+		Config:  redaction.Config{Mode: redaction.ModeRedact},
+	})
+
+	client := &WSClient{
+		id:               "opts-client",
+		topics:           make(map[string]struct{}),
+		wildcardTopics:   make(map[string]struct{}),
+		wildcardsTracked: true,
+		send:             make(chan []byte, 16),
+	}
+	hub.clients[client] = struct{}{}
+	client.Subscribe([]string{"*", "panes:*", "panes:proj:*"})
+	// Most specific wildcard ("panes:proj:*") must win deterministically over "panes:*" and "*".
+	client.setTopicOptions([]string{"*"}, WSSubscriptionOptions{ThrottleMS: 50, MaxLinesPerMsg: 10})
+	client.setTopicOptions([]string{"panes:*"}, WSSubscriptionOptions{ThrottleMS: 100, MaxLinesPerMsg: 5})
+	client.setTopicOptions([]string{"panes:proj:*"}, WSSubscriptionOptions{
+		ThrottleMS:     500,
+		MaxLinesPerMsg: 2,
+		Mode:           "raw",
+	})
+	for i := 0; i < 20; i++ {
+		opts, ok := client.effectiveTopicOptions("panes:proj:1")
+		if !ok || opts.ThrottleMS != 500 || opts.MaxLinesPerMsg != 2 || opts.Mode != "raw" {
+			t.Fatalf("effectiveTopicOptions non-deterministic or wrong: ok=%v opts=%+v", ok, opts)
+		}
+	}
+
+	// Broadcast with redaction enabled: event.Data becomes json.RawMessage, and
+	// max_lines_per_msg + mode:"raw" must still apply without breaking redaction.
+	secretLine := "OPENAI_API_KEY=sk-proj-abcdefghijklmnopqrstuvwxyz0123456789ABCDEF"
+	hub.broadcastEvent(&WSEvent{
+		Type:      WSMsgEvent,
+		Topic:     "panes:proj:1",
+		EventType: "pane.output",
+		Data: map[string]interface{}{
+			"lines":   []string{"line1", secretLine, "line3"},
+			"is_full": false,
+		},
+	})
+	select {
+	case rawFrame := <-client.send:
+		frameStr := string(rawFrame)
+		if !strings.Contains(frameStr, `"truncated":true`) || !strings.Contains(frameStr, `"mode":"raw"`) || !strings.Contains(frameStr, `"data":`) {
+			t.Fatalf("redacted broadcast frame missing max_lines_per_msg/raw formatting: %s", frameStr)
+		}
+		if strings.Contains(frameStr, "sk-proj-abcdefghijklmnopqrstuvwxyz") {
+			t.Fatalf("redacted broadcast frame leaked raw secret: %s", frameStr)
+		}
+		if strings.Contains(frameStr, "line1") {
+			t.Fatalf("expected line1 to be truncated by max_lines_per_msg=2: %s", frameStr)
+		}
+	default:
+		t.Fatal("expected first event to be delivered to client")
+	}
+
+	// Immediate second event within 500ms must be throttled WITHOUT recording
+	// slow_client drops or emitting pane.output.dropped frames.
+	hub.broadcastEvent(&WSEvent{
+		Type:      WSMsgEvent,
+		Topic:     "panes:proj:1",
+		EventType: "pane.output",
+		Data: map[string]interface{}{
+			"lines": []string{"line4"},
+		},
+	})
+	select {
+	case unexpected := <-client.send:
+		t.Fatalf("expected second immediate event to be throttled, got: %s", string(unexpected))
+	default:
+	}
+	if len(hub.pendingDrops[client]) != 0 {
+		t.Fatalf("throttled event must not record slow_client pendingDrops: %+v", hub.pendingDrops[client])
+	}
+
+	// Failed send on a full buffer must NOT consume the throttle window.
+	fullClient := &WSClient{
+		id:               "full-client",
+		topics:           make(map[string]struct{}),
+		wildcardTopics:   make(map[string]struct{}),
+		wildcardsTracked: true,
+		send:             make(chan []byte, 1),
+	}
+	fullClient.send <- []byte(`{"filler":true}`)
+	fullClient.Subscribe([]string{"panes:proj:2"})
+	fullClient.setTopicOptions([]string{"panes:proj:2"}, WSSubscriptionOptions{ThrottleMS: 5000})
+	hub.clients[fullClient] = struct{}{}
+	hub.broadcastEvent(&WSEvent{
+		Type:      WSMsgEvent,
+		Topic:     "panes:proj:2",
+		EventType: "pane.output",
+		Data:      map[string]interface{}{"lines": []string{"dropped-while-full"}},
+	})
+	<-fullClient.send // drain filler
+	hub.broadcastEvent(&WSEvent{
+		Type:      WSMsgEvent,
+		Topic:     "panes:proj:2",
+		EventType: "pane.output",
+		Data:      map[string]interface{}{"lines": []string{"delivered-after-drain"}},
+	})
+	select {
+	case frame := <-fullClient.send:
+		if !strings.Contains(string(frame), "delivered-after-drain") {
+			t.Fatalf("expected immediate delivery after buffer drain, got: %s", string(frame))
+		}
+	default:
+		t.Fatal("failed send on full buffer must not have consumed throttle window")
+	}
+
+	// Wildcard Unsubscribe must clear matching concrete lastTopicSent keys
+	// UNLESS a strictly more specific active throttled subscription governs them,
+	// and high-churn concrete topics must stay bounded <= maxTopicsPerClient.
+	client.Subscribe([]string{"panes:proj:pinned"})
+	client.setTopicOptions([]string{"panes:proj:pinned"}, WSSubscriptionOptions{ThrottleMS: 5000})
+	now := time.Now()
+	client.recordTopicSent("panes:proj:pinned", now, 5000*time.Millisecond)
+	for i := 0; i < maxTopicsPerClient+40; i++ {
+		client.recordTopicSent(fmt.Sprintf("panes:proj:%d", i), now.Add(time.Duration(i)*time.Millisecond), 500*time.Millisecond)
+	}
+	if len(client.lastTopicSent) > maxTopicsPerClient {
+		t.Fatalf("lastTopicSent grew to %d, want <= %d", len(client.lastTopicSent), maxTopicsPerClient)
+	}
+	// Refresh pinned entry after eviction churn, then unsubscribe the broader wildcard.
+	client.recordTopicSent("panes:proj:pinned", now.Add(time.Second), 5000*time.Millisecond)
+	client.Unsubscribe([]string{"panes:proj:*"})
+	if _, kept := client.lastTopicSent["panes:proj:pinned"]; !kept {
+		t.Fatal("Unsubscribe(panes:proj:*) wiped throttle state of more-specific active subscription panes:proj:pinned")
+	}
+	for k := range client.lastTopicSent {
+		if strings.HasPrefix(k, "panes:proj:") && k != "panes:proj:pinned" {
+			t.Fatalf("Unsubscribe(panes:proj:*) left stale concrete key %q in lastTopicSent", k)
+		}
+	}
+
+	// Replay path (json.RawMessage) must also apply max_lines_per_msg and mode:"raw" without throttling.
+	rawData, _ := json.Marshal(map[string]interface{}{
+		"lines": []string{"r1", "r2", "r3"},
+		"seq":   42,
+	})
+	replayFrame := &WSEvent{
+		Type:      WSMsgEvent,
+		Topic:     "panes:other:1",
+		EventType: "pane.output",
+		Seq:       9,
+		Data:      json.RawMessage(rawData),
+		Replay:    true,
+	}
+	defaultReplay, _ := json.Marshal(replayFrame)
+	formatted := formatPaneOutputEvent(replayFrame, WSSubscriptionOptions{MaxLinesPerMsg: 2, Mode: "raw"}, defaultReplay)
+	if !strings.Contains(string(formatted), `"truncated":true`) || !strings.Contains(string(formatted), `"data":"r2\nr3"`) || !strings.Contains(string(formatted), `"seq":42`) {
+		t.Fatalf("replay formatPaneOutputEvent failed: %s", string(formatted))
 	}
 }

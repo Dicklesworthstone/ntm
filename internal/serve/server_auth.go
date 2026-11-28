@@ -30,6 +30,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Dicklesworthstone/ntm/internal/webhook"
 )
 
 // AuthMode configures authentication for the server.
@@ -851,22 +853,36 @@ type jwk struct {
 }
 
 func fetchJWKSKeys(ctx context.Context, jwksURL string) (map[string]*jwksKey, error) {
+	jwksURL = strings.TrimSpace(jwksURL)
 	if jwksURL == "" {
 		return nil, fmt.Errorf("jwks url missing")
+	}
+	if err := webhook.ValidateWebhookTargetURL(jwksURL, true); err != nil {
+		return nil, fmt.Errorf("invalid jwks url: %w", err)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, jwksURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("build jwks request: %w", err)
 	}
-	client := &http.Client{Timeout: 5 * time.Second}
+	tr := webhook.NewSafeTransport(true)
+	defer tr.CloseIdleConnections()
+	client := &http.Client{
+		Timeout:   5 * time.Second,
+		Transport: tr,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("fetch jwks: %w", err)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return nil, fmt.Errorf("fetch jwks: unexpected redirect status %d", resp.StatusCode)
+	}
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024)) // Read small error snippet
-		return nil, fmt.Errorf("fetch jwks: status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return nil, fmt.Errorf("fetch jwks: status %d", resp.StatusCode)
 	}
 	// Limit JWKS to 1MB to prevent memory exhaustion DoS
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1024*1024+1))

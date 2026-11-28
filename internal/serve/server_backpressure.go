@@ -12,6 +12,7 @@ import (
 
 	"github.com/Dicklesworthstone/ntm/internal/backpressure"
 	"github.com/Dicklesworthstone/ntm/internal/robot"
+	"github.com/Dicklesworthstone/ntm/internal/swarm"
 )
 
 // defaultSSEClientChannelCapacity matches the buffered channel capacity used by
@@ -233,6 +234,21 @@ func (s *Server) handleSwarmLabRunV1(w http.ResponseWriter, r *http.Request) {
 
 	if req.PaneCount < 0 || req.CommandCount < 0 {
 		writeErrorResponse(w, http.StatusBadRequest, ErrCodeInvalidRequest, "pane_count and command_count must be non-negative", nil, reqID)
+		return
+	}
+	if req.PaneCount > swarm.MaxSyntheticPaneCount {
+		writeErrorResponse(w, http.StatusBadRequest, ErrCodeInvalidRequest,
+			fmt.Sprintf("pane_count %d exceeds maximum %d", req.PaneCount, swarm.MaxSyntheticPaneCount), nil, reqID)
+		return
+	}
+	if req.CommandCount > swarm.MaxSyntheticCommandCount {
+		writeErrorResponse(w, http.StatusBadRequest, ErrCodeInvalidRequest,
+			fmt.Sprintf("command_count %d exceeds maximum %d", req.CommandCount, swarm.MaxSyntheticCommandCount), nil, reqID)
+		return
+	}
+	if req.PaneCount > 0 && req.CommandCount > 0 && req.PaneCount > swarm.MaxSyntheticEventCount/req.CommandCount {
+		writeErrorResponse(w, http.StatusBadRequest, ErrCodeInvalidRequest,
+			fmt.Sprintf("pane_count * command_count exceeds maximum %d events", swarm.MaxSyntheticEventCount), nil, reqID)
 		return
 	}
 

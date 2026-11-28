@@ -105,3 +105,24 @@ func TestPaletteStateResult_EmptyMarkersIsArray(t *testing.T) {
 		t.Fatalf("expected empty markers array, got %v", arr)
 	}
 }
+
+func TestCodexSubcommandsAcceptStringPaneSelector(t *testing.T) {
+	t.Parallel()
+	root := newCodexCmd()
+	for _, sub := range root.Commands() {
+		flag := sub.Flags().Lookup("pane")
+		if flag == nil {
+			t.Errorf("codex %s missing --pane flag", sub.Name())
+			continue
+		}
+		if flag.Value.Type() != "string" {
+			t.Errorf("codex %s --pane type = %q, want string", sub.Name(), flag.Value.Type())
+		}
+	}
+	if _, err := resolveCodexTargetPane("demo", "-1"); err == nil {
+		t.Fatal("resolveCodexTargetPane(-1) succeeded, want error")
+	}
+	if _, err := resolveCodexTargetPane("demo", ""); err == nil {
+		t.Fatal("resolveCodexTargetPane('') succeeded, want error")
+	}
+}

@@ -42,18 +42,22 @@ func acquireFailoverProviderLock(ctx context.Context, provider string) (func(), 
 	for {
 		err = syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 		if err == nil {
-			if err := ctx.Err(); err != nil {
+			unlockAndClose := func() {
+				_ = syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
 				_ = file.Close()
+			}
+			if err := ctx.Err(); err != nil {
+				unlockAndClose()
 				return nil, err
 			}
 			held, heldErr := file.Stat()
 			current, currentErr := os.Stat(path)
 			if heldErr != nil || currentErr != nil || !held.Mode().IsRegular() || !os.SameFile(held, current) {
-				_ = file.Close()
+				unlockAndClose()
 				return nil, errors.New("provider lock file changed during acquisition")
 			}
 			var once sync.Once
-			return func() { once.Do(func() { _ = file.Close() }) }, nil
+			return func() { once.Do(unlockAndClose) }, nil
 		}
 		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
 			_ = file.Close()

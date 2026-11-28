@@ -155,6 +155,13 @@ func runHealth(cmd *cobra.Command, args []string) error {
 		return runHealthBackpressure(cmd, session, healthHeatmap)
 	}
 
+	if cmd.Flags().Changed("pane") && strings.TrimSpace(healthPane) == "" {
+		return &tmux.PaneSelectorError{
+			Kind:     tmux.PaneSelectorInvalid,
+			Selector: healthPane,
+		}
+	}
+
 	if err := tmux.EnsureInstalled(); err != nil {
 		return err
 	}
@@ -383,6 +390,40 @@ func resolveHealthPaneIDs(session, selector string) (map[string]struct{}, error)
 	return map[string]struct{}{selected[0].ID: {}}, nil
 }
 
+func resolveHealthPaneIDsByIndex(session string, paneIdx int) (map[string]struct{}, error) {
+	if paneIdx < 0 {
+		return nil, fmt.Errorf("invalid pane index %d: must be non-negative", paneIdx)
+	}
+	panes, err := tmux.GetPanes(session)
+	if err != nil {
+		return nil, fmt.Errorf("getting panes: %w", err)
+	}
+	ordered := tmux.SortPanesByTopology(panes)
+	multiWindow := tmux.PanesSpanMultipleWindows(ordered)
+	var matches []tmux.Pane
+	for _, p := range ordered {
+		if p.Index == paneIdx {
+			matches = append(matches, p)
+		}
+	}
+	if len(matches) == 0 {
+		return nil, &tmux.PaneSelectorError{
+			Kind:      tmux.PaneSelectorNotFound,
+			Selector:  fmt.Sprintf("%d", paneIdx),
+			Available: tmux.PaneSelectorRefs(ordered, multiWindow),
+		}
+	}
+	if len(matches) > 1 {
+		return nil, &tmux.PaneSelectorError{
+			Kind:      tmux.PaneSelectorAmbiguous,
+			Selector:  fmt.Sprintf("%d", paneIdx),
+			Matches:   len(matches),
+			Available: tmux.PaneSelectorRefs(matches, true),
+		}
+	}
+	return map[string]struct{}{matches[0].ID: {}}, nil
+}
+
 func filterHealthResultWithPaneIDs(result *health.SessionHealth, paneIDs map[string]struct{}, statusFilter string) *health.SessionHealth {
 	if len(paneIDs) == 0 {
 		return filterHealthResultWithOptions(result, -1, statusFilter)
@@ -538,14 +579,25 @@ func buildHealthOutput(ctx context.Context, input SessionHealthInput) (HealthOut
 		return HealthOutput{}, fmt.Errorf("invalid status filter '%s': must be ok, warning, or error", statusFilter)
 	}
 
-	paneFilter := -1
-	if input.Pane != nil {
-		paneFilter = *input.Pane
+	paneSelector := strings.TrimSpace(input.PaneSelector)
+	if input.PaneSelector != "" && paneSelector == "" {
+		return HealthOutput{}, &tmux.PaneSelectorError{
+			Kind:     tmux.PaneSelectorInvalid,
+			Selector: input.PaneSelector,
+		}
 	}
-
-	result = filterHealthResultWithOptions(result, paneFilter, statusFilter)
-	if input.PaneSelector != "" {
-		paneIDs, err := resolveHealthPaneIDs(input.Session, input.PaneSelector)
+	if paneSelector != "" && input.Pane != nil {
+		return HealthOutput{}, fmt.Errorf("conflicting pane filters: PaneSelector=%q and Pane=%d", paneSelector, *input.Pane)
+	}
+	result = filterHealthResultWithOptions(result, -1, statusFilter)
+	if paneSelector != "" {
+		paneIDs, err := resolveHealthPaneIDs(input.Session, paneSelector)
+		if err != nil {
+			return HealthOutput{}, err
+		}
+		result = filterHealthResultWithPaneIDs(result, paneIDs, statusFilter)
+	} else if input.Pane != nil {
+		paneIDs, err := resolveHealthPaneIDsByIndex(input.Session, *input.Pane)
 		if err != nil {
 			return HealthOutput{}, err
 		}

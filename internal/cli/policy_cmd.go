@@ -11,6 +11,7 @@ import (
 
 	"github.com/Dicklesworthstone/ntm/internal/output"
 	"github.com/Dicklesworthstone/ntm/internal/policy"
+	"github.com/Dicklesworthstone/ntm/internal/util"
 )
 
 func newPolicyCmd() *cobra.Command {
@@ -417,13 +418,13 @@ func runPolicyReset(force bool) error {
 	}
 
 	// Create directory if needed
-	if err := os.MkdirAll(filepath.Dir(policyPath), 0755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(policyPath), 0700); err != nil {
 		return fmt.Errorf("creating directory: %w", err)
 	}
 
 	// Write default policy with new automation section
 	content := generateDefaultPolicyYAML()
-	if err := os.WriteFile(policyPath, []byte(content), 0644); err != nil {
+	if err := util.AtomicWriteFile(policyPath, []byte(content), 0600); err != nil {
 		return fmt.Errorf("writing policy file: %w", err)
 	}
 
@@ -467,11 +468,11 @@ func runPolicyEdit(cmd *cobra.Command, args []string) error {
 
 	// Create default if doesn't exist
 	if !fileExists(policyPath) {
-		if err := os.MkdirAll(filepath.Dir(policyPath), 0755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(policyPath), 0700); err != nil {
 			return fmt.Errorf("creating directory: %w", err)
 		}
 		content := generateDefaultPolicyYAML()
-		if err := os.WriteFile(policyPath, []byte(content), 0644); err != nil {
+		if err := util.AtomicWriteFile(policyPath, []byte(content), 0600); err != nil {
 			return fmt.Errorf("writing default policy: %w", err)
 		}
 	}
@@ -652,11 +653,11 @@ func updateAutomationSettings(policyPath string, autoCommit, noAutoCommit, autoP
 	}
 
 	// Ensure directory exists
-	if err := os.MkdirAll(filepath.Dir(policyPath), 0755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(policyPath), 0700); err != nil {
 		return fmt.Errorf("creating directory: %w", err)
 	}
 
-	if err := os.WriteFile(policyPath, []byte(content), 0644); err != nil {
+	if err := util.AtomicWriteFile(policyPath, []byte(content), 0600); err != nil {
 		return fmt.Errorf("writing policy: %w", err)
 	}
 

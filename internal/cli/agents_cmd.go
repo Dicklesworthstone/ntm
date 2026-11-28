@@ -366,14 +366,21 @@ func runAgentsRecommend(task agents.TaskInfo) error {
 	}
 	var scores []agentScore
 
-	for _, t := range []agents.AgentType{agents.AgentTypeClaude, agents.AgentTypeCodex, agents.AgentTypeGemini, agents.AgentTypeAntigravity} {
-		result := pm.ScoreAssignment(t, task)
-		scores = append(scores, agentScore{Agent: t, Result: result})
+	profiles := pm.AllProfiles()
+	sort.Slice(profiles, func(i, j int) bool {
+		return profiles[i].Type < profiles[j].Type
+	})
+	for _, profile := range profiles {
+		result := pm.ScoreAssignment(profile.Type, task)
+		scores = append(scores, agentScore{Agent: profile.Type, Result: result})
 	}
 
-	// Sort by score descending
+	// Sort by score descending, breaking ties deterministically by agent type.
 	sort.Slice(scores, func(i, j int) bool {
-		return scores[i].Result.Score > scores[j].Result.Score
+		if scores[i].Result.Score != scores[j].Result.Score {
+			return scores[i].Result.Score > scores[j].Result.Score
+		}
+		return scores[i].Agent < scores[j].Agent
 	})
 
 	recommended, recommendedResult := pm.RecommendAgent(task)

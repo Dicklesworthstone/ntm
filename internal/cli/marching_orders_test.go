@@ -3,6 +3,7 @@ package cli
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -152,6 +153,18 @@ pane:1 Check the API endpoint /api/v1/users?limit=10&offset=0
 	}
 	if orders[1] != "Check the API endpoint /api/v1/users?limit=10&offset=0" {
 		t.Errorf("pane 1: got %q", orders[1])
+	}
+}
+
+func TestParseMarchingOrders_LongLineOver64KB(t *testing.T) {
+	longPrompt := strings.Repeat("a", 100*1024)
+	path := writeTempFile(t, "pane:0 "+longPrompt+"\n")
+	orders, err := ParseMarchingOrders(path)
+	if err != nil {
+		t.Fatalf("ParseMarchingOrders(100KB line) failed: %v", err)
+	}
+	if orders[0] != longPrompt {
+		t.Fatalf("pane 0 length = %d, want %d", len(orders[0]), len(longPrompt))
 	}
 }
 

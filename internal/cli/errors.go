@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"strconv"
 	"strings"
 	"time"
 
@@ -18,15 +17,18 @@ import (
 
 // ErrorEntry represents a single error detected in pane output
 type ErrorEntry struct {
-	Timestamp time.Time `json:"timestamp"`
-	Session   string    `json:"session"`
-	Pane      string    `json:"pane"`
-	PaneIndex int       `json:"pane_index"`
-	Line      int       `json:"line"`
-	Content   string    `json:"content"`
-	MatchType string    `json:"match_type"`
-	Context   []string  `json:"context,omitempty"`
-	AgentType string    `json:"agent_type,omitempty"`
+	Timestamp        time.Time `json:"timestamp"`
+	Session          string    `json:"session"`
+	Pane             string    `json:"pane"`
+	PaneIndex        int       `json:"pane_index"`
+	PaneID           string    `json:"pane_id,omitempty"`
+	Line             int       `json:"line"`
+	Content          string    `json:"content"`
+	MatchType        string    `json:"match_type"`
+	Context          []string  `json:"context,omitempty"`
+	AgentType        string    `json:"agent_type,omitempty"`
+	contextBefore    int
+	contextBeforeSet bool
 }
 
 // ErrorsResult contains all errors found in a session
@@ -67,6 +69,15 @@ func (r *ErrorsResult) Text(w io.Writer) error {
 
 		// Print context before (if any)
 		contextBefore := len(e.Context) / 2
+		if e.contextBeforeSet {
+			contextBefore = e.contextBefore
+			if contextBefore < 0 {
+				contextBefore = 0
+			}
+			if contextBefore > len(e.Context) {
+				contextBefore = len(e.Context)
+			}
+		}
 		for j := 0; j < contextBefore && j < len(e.Context); j++ {
 			lineNum := e.Line - contextBefore + j
 			if lineNum > 0 {
@@ -117,7 +128,7 @@ func isErrorLine(line string) (bool, string) {
 
 // ErrorsOptions contains options for the errors operation
 type ErrorsOptions struct {
-	Panes        []int
+	Panes        []string
 	ContextLines int
 	MaxLines     int
 	Filter       AgentFilter
@@ -155,24 +166,14 @@ Examples:
 				session = args[0]
 			}
 
-			// Parse pane indices
-			var paneIndices []int
-			if panes != "" {
-				for _, p := range strings.Split(panes, ",") {
-					p = strings.TrimSpace(p)
-					if p == "" {
-						continue
-					}
-					idx, err := strconv.Atoi(p)
-					if err != nil {
-						return fmt.Errorf("invalid pane index '%s': %w", p, err)
-					}
-					paneIndices = append(paneIndices, idx)
-				}
+			// Parse pane selectors (N, W.P, or %N)
+			paneSelectors, err := robot.ParsePaneSelectorsArg(panes)
+			if err != nil {
+				return fmt.Errorf("invalid --panes value %q: %w", panes, err)
 			}
 
 			opts := ErrorsOptions{
-				Panes:        paneIndices,
+				Panes:        paneSelectors,
 				ContextLines: contextLines,
 				MaxLines:     maxLines,
 				Filter:       filter,
@@ -182,7 +183,7 @@ Examples:
 		},
 	}
 
-	cmd.Flags().StringVar(&panes, "panes", "", "Comma-separated pane indices to filter")
+	cmd.Flags().StringVar(&panes, "panes", "", "Comma-separated pane selectors to filter (N, W.P, or %N)")
 	cmd.Flags().IntVarP(&contextLines, "context", "C", 2, "Lines of context before and after each error")
 	cmd.Flags().IntVarP(&maxLines, "max-lines", "n", 1000, "Search last N lines per pane")
 	bindAgentFilterFlags(cmd, &filter, "Show %s pane errors only")
@@ -216,26 +217,21 @@ func runErrors(session string, opts ErrorsOptions) error {
 		return fmt.Errorf("failed to get panes: %w", err)
 	}
 
+	// Resolve explicit pane selectors fail-closed before iterating panes.
+	if len(opts.Panes) > 0 {
+		selected, err := tmux.ResolvePaneSelectors(panes, opts.Panes, false)
+		if err != nil {
+			return err
+		}
+		panes = selected
+	}
+
 	// Collect errors from all matching panes
 	var allErrors []ErrorEntry
 	totalLines := 0
 	panesSearched := 0
 
 	for _, pane := range panes {
-		// Apply pane index filter
-		if len(opts.Panes) > 0 {
-			found := false
-			for _, idx := range opts.Panes {
-				if pane.Index == idx {
-					found = true
-					break
-				}
-			}
-			if !found {
-				continue
-			}
-		}
-
 		// A tagged service pane is not an agent; its scrollback is service
 		// logging, not agent failure (ntm#305).
 		if pane.IsServicePane() {
@@ -273,27 +269,39 @@ func runErrors(session string, opts ErrorsOptions) error {
 			// Build context
 			var context []string
 			beforeCount := opts.ContextLines
-			afterCount := opts.ContextLines
+			if beforeCount < 0 {
+				beforeCount = 0
+			}
+			afterCount := beforeCount
 
-			// Get lines before
-			for j := i - beforeCount; j < i && j >= 0; j++ {
+			// Get lines before (clamp start to 0 so lines near the top of the
+			// capture still include their preceding context lines).
+			start := i - beforeCount
+			if start < 0 {
+				start = 0
+			}
+			for j := start; j < i; j++ {
 				context = append(context, lines[j])
 			}
+			actualBefore := len(context)
 			// Get lines after
 			for j := i + 1; j <= i+afterCount && j < len(lines); j++ {
 				context = append(context, lines[j])
 			}
 
 			allErrors = append(allErrors, ErrorEntry{
-				Timestamp: time.Now(),
-				Session:   session,
-				Pane:      pane.Title,
-				PaneIndex: pane.Index,
-				Line:      i + 1, // 1-indexed
-				Content:   line,
-				MatchType: matchType,
-				Context:   context,
-				AgentType: detectAgentTypeFromPane(pane),
+				Timestamp:        time.Now(),
+				Session:          session,
+				Pane:             pane.Title,
+				PaneIndex:        pane.Index,
+				PaneID:           pane.ID,
+				Line:             i + 1, // 1-indexed
+				Content:          line,
+				MatchType:        matchType,
+				Context:          context,
+				AgentType:        detectAgentTypeFromPane(pane),
+				contextBefore:    actualBefore,
+				contextBeforeSet: true,
 			})
 		}
 	}

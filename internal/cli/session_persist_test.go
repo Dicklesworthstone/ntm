@@ -158,11 +158,12 @@ func TestApplyModelCommandsPreservesRecordedLaunches(t *testing.T) {
 	}
 }
 
-func TestSessionsCommandRestoresDurableSettingsAndNativeContext(t *testing.T) {
+func TestSessionPersistRecoveryKeyedBatch(t *testing.T) {
 	sharedDir := installKeyedSessionRecoveryFixture(t)
+
 	for i, operation := range []string{"restore", "resume"} {
 		i, operation := i, operation
-		t.Run(operation, func(t *testing.T) {
+		t.Run("RestoresDurableSettingsAndNativeContext/"+operation, func(t *testing.T) {
 			t.Parallel()
 			sessionName := "fidelity-" + operation
 			pane0 := fmt.Sprintf("%%%d", 10+2*i)
@@ -213,17 +214,14 @@ func TestSessionsCommandRestoresDurableSettingsAndNativeContext(t *testing.T) {
 			}
 		})
 	}
-}
 
-func TestSessionsCommandRestoresLegacyPiAndPreservesRecordedLaunch(t *testing.T) {
-	sharedDir := installKeyedSessionRecoveryFixture(t)
-	caseIdx := 0
+	piCaseIdx := 0
 	for _, operation := range []string{"restore", "resume"} {
 		for _, source := range []string{"default", "saved model", "saved command", "launch specification"} {
-			idx := caseIdx
-			caseIdx++
+			idx := piCaseIdx
+			piCaseIdx++
 			operation, source := operation, source
-			t.Run(operation+"/"+source, func(t *testing.T) {
+			t.Run("RestoresLegacyPiAndPreservesRecordedLaunch/"+operation+"/"+source, func(t *testing.T) {
 				t.Parallel()
 				sessionName := fmt.Sprintf("pi-recovery-%s-%d", operation, idx)
 				pane0 := fmt.Sprintf("%%%d", 20+2*idx)
@@ -286,6 +284,232 @@ func TestSessionsCommandRestoresLegacyPiAndPreservesRecordedLaunch(t *testing.T)
 				payload := "send-keys -t " + pane0 + " -l -- cd " + tmux.ShellQuote(state.WorkDir) + " && " + expected
 				if !strings.Contains(string(calls), payload) || strings.Contains(string(calls), "send-keys -t "+pane1) || strings.Contains(string(calls), "stale-title") {
 					t.Fatalf("Pi command/settings were lost or user pane was launched; want %q; calls=%s", payload, calls)
+				}
+			})
+		}
+	}
+
+	preflightIdx := 0
+	for _, command := range []string{"restore", "resume"} {
+		for _, malformed := range []string{"command", "directory"} {
+			idx := preflightIdx
+			preflightIdx++
+			command, malformed := command, malformed
+			t.Run("PreflightPreservesLiveSession/"+command+"_"+malformed, func(t *testing.T) {
+				t.Parallel()
+				sessionName := fmt.Sprintf("recovery-preflight-%s-%s", command, malformed)
+				pane0 := fmt.Sprintf("%%%d", 40+2*idx)
+				pane1 := fmt.Sprintf("%%%d", 41+2*idx)
+				logPath := registerKeyedSessionRecoveryCase(t, sharedDir, sessionName, pane0, pane1, "cod", "", "", "")
+				state := &session.SessionState{Name: sessionName, WorkDir: t.TempDir(), Panes: []session.PaneState{
+					{Index: 0, AgentType: "cod", Command: "codex"},
+					{Index: 1, AgentType: "cod", Command: "codex"},
+				}}
+				if malformed == "command" {
+					state.Panes[1].Command = "codex\ninvalid"
+				} else {
+					state.WorkDir = filepath.Join(t.TempDir(), "file")
+					if err := os.WriteFile(state.WorkDir, []byte("not a directory"), 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if _, err := session.Save(state, session.SaveOptions{}); err != nil {
+					t.Fatal(err)
+				}
+				cmd := newSessionPersistCmd()
+				cmd.SilenceUsage, cmd.SilenceErrors = true, true
+				args := []string{command, sessionName, "--force"}
+				if command == "restore" {
+					args = append(args, "--launch")
+				}
+				var stdoutBuf bytes.Buffer
+				cmd.SetArgs(args)
+				cmd.SetOut(&stdoutBuf)
+				cmd.SetErr(io.Discard)
+				err := cmd.Execute()
+				stdout := stdoutBuf.String()
+				if !errors.Is(err, errJSONFailure) {
+					t.Fatalf("invalid forced %s did not exit with failure: %v; %s", command, err, stdout)
+				}
+				var envelope struct {
+					Success bool   `json:"success"`
+					Error   string `json:"error"`
+				}
+				if err := json.Unmarshal([]byte(stdout), &envelope); err != nil || envelope.Success || envelope.Error == "" {
+					t.Fatalf("invalid recovery response: %s; %v", stdout, err)
+				}
+				data, err := os.ReadFile(logPath)
+				if err != nil && !os.IsNotExist(err) {
+					t.Fatal(err)
+				}
+				if strings.Contains(string(data), "kill-session") || strings.Contains(string(data), "new-session") || strings.Contains(string(data), "send-keys") {
+					t.Fatalf("failed preflight changed the live session: %s", data)
+				}
+			})
+		}
+	}
+
+	for i, command := range []string{"restore", "resume"} {
+		i, command := i, command
+		t.Run("ReportsPartialLaunchFailure/"+command, func(t *testing.T) {
+			t.Parallel()
+			sessionName := "recovery-partial-" + command
+			pane0 := fmt.Sprintf("%%%d", 50+2*i)
+			pane1 := fmt.Sprintf("%%%d", 51+2*i)
+			logPath := registerKeyedSessionRecoveryCase(t, sharedDir, sessionName, pane0, pane1, "cod", pane1, "", "")
+			state := &session.SessionState{Name: sessionName, WorkDir: t.TempDir(), Agents: session.AgentConfig{Codex: 2}, Panes: []session.PaneState{
+				{Index: 0, AgentType: "cod", Command: "codex"},
+				{Index: 1, AgentType: "cod", Command: "codex"},
+			}}
+			if _, err := session.Save(state, session.SaveOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			cmd := newSessionPersistCmd()
+			cmd.SilenceUsage, cmd.SilenceErrors = true, true
+			args := []string{command, sessionName, "--force"}
+			if command == "restore" {
+				args = append(args, "--launch")
+			}
+			var stdoutBuf bytes.Buffer
+			cmd.SetArgs(args)
+			cmd.SetOut(&stdoutBuf)
+			cmd.SetErr(io.Discard)
+			err := cmd.Execute()
+			stdout := stdoutBuf.String()
+			if !errors.Is(err, errJSONFailure) {
+				t.Fatalf("partial %s reported success: %v; %s", command, err, stdout)
+			}
+			var envelope SessionsResumeResult
+			if err := json.Unmarshal([]byte(stdout), &envelope); err != nil || envelope.Success || !strings.Contains(envelope.Error, "0.1") {
+				t.Fatalf("partial recovery response lost its failure: %s; %v", stdout, err)
+			}
+			if command == "resume" {
+				if envelope.ResumedAs != sessionName || envelope.Launched != 1 || envelope.Failed != 1 || envelope.Skipped != 0 || len(envelope.Panes) != 2 {
+					t.Fatalf("partial resume lost pane outcomes: %+v", envelope)
+				}
+				var text bytes.Buffer
+				if err := envelope.Text(&text); err != nil || !strings.Contains(text.String(), "1 launched fresh") || !strings.Contains(text.String(), "1 failed") || !strings.Contains(text.String(), "available for inspection") {
+					t.Fatalf("partial resume text lost recovery progress: %s; %v", text.String(), err)
+				}
+			}
+			data, err := os.ReadFile(logPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Count(string(data), "kill-session") != 1 || !strings.Contains(string(data), "send-keys -t "+pane0) {
+				t.Fatalf("partial failure destroyed successful panes: %s", data)
+			}
+		})
+	}
+
+	raceIdx := 0
+	for _, command := range []string{"restore", "resume"} {
+		for _, phase := range []string{"metadata", "input", "enter"} {
+			idx := raceIdx
+			raceIdx++
+			command, phase := command, phase
+			t.Run("FencesMetadataInputEnterRacesAndPartialOutcomes/"+command+"/"+phase, func(t *testing.T) {
+				t.Parallel()
+				sessionName := fmt.Sprintf("cli_race_%s_%s", command, phase)
+				pane0 := fmt.Sprintf("%%%d", 60+2*idx)
+				pane1 := fmt.Sprintf("%%%d", 61+2*idx)
+				logPath := registerKeyedSessionRecoveryCase(t, sharedDir, sessionName, pane0, pane1, "cod", "", pane1, phase)
+				state := &session.SessionState{
+					Name:    sessionName,
+					WorkDir: t.TempDir(),
+					Agents:  session.AgentConfig{Codex: 2},
+					Panes: []session.PaneState{
+						{
+							Index:     0,
+							Title:     sessionName + "__cod_1",
+							AgentType: "cod",
+							LaunchSpec: &tmux.AgentLaunchSpec{
+								Version:   tmux.AgentLaunchSpecVersion,
+								AgentType: tmux.AgentCodex,
+								Command:   "codex --model first",
+							},
+						},
+						{
+							Index:     1,
+							Title:     sessionName + "__cod_2",
+							AgentType: "cod",
+							LaunchSpec: &tmux.AgentLaunchSpec{
+								Version:   tmux.AgentLaunchSpecVersion,
+								AgentType: tmux.AgentCodex,
+								Command:   "codex --model second",
+							},
+						},
+					},
+				}
+				if _, err := session.Save(state, session.SaveOptions{}); err != nil {
+					t.Fatal(err)
+				}
+				cmd := newSessionPersistCmd()
+				cmd.SilenceUsage, cmd.SilenceErrors = true, true
+				args := []string{command, sessionName, "--force"}
+				if command == "restore" {
+					args = append(args, "--launch")
+				}
+				var stdoutBuf bytes.Buffer
+				cmd.SetArgs(args)
+				cmd.SetOut(&stdoutBuf)
+				cmd.SetErr(io.Discard)
+				err := cmd.Execute()
+				stdout := stdoutBuf.String()
+				if !errors.Is(err, errJSONFailure) {
+					t.Fatalf("%s %s race did not fail with errJSONFailure: err=%v stdout=%s", command, phase, err, stdout)
+				}
+				if command == "restore" {
+					var env SessionsRestoreResult
+					if uErr := json.Unmarshal([]byte(stdout), &env); uErr != nil || env.Success {
+						t.Fatalf("restore %s envelope invalid: err=%v stdout=%s", phase, uErr, stdout)
+					}
+					if env.RestoredAs != sessionName || env.AgentCount != 1 || env.Launched != 1 || env.Failed != 1 || len(env.Panes) != 2 {
+						t.Fatalf("restore %s lost partial pane outcomes: %+v", phase, env)
+					}
+					if env.Panes[0].Action != "launched" || env.Panes[1].Action != "failed" || !strings.Contains(env.Panes[1].Error, tmux.ErrPaneIdentityChanged.Error()) {
+						t.Fatalf("restore %s pane details wrong: %+v", phase, env.Panes)
+					}
+					var text bytes.Buffer
+					if tErr := env.Text(&text); tErr != nil || !strings.Contains(text.String(), "available for inspection") || !strings.Contains(text.String(), "1 agent(s) launched, 0 skipped, 1 failed") {
+						t.Fatalf("restore %s text lost partial outcomes: err=%v text=%s", phase, tErr, text.String())
+					}
+				} else {
+					var env SessionsResumeResult
+					if uErr := json.Unmarshal([]byte(stdout), &env); uErr != nil || env.Success {
+						t.Fatalf("resume %s envelope invalid: err=%v stdout=%s", phase, uErr, stdout)
+					}
+					if env.ResumedAs != sessionName || env.Launched != 1 || env.Failed != 1 || len(env.Panes) != 2 {
+						t.Fatalf("resume %s lost partial pane outcomes: %+v", phase, env)
+					}
+					if env.Panes[0].Action != "launched" || env.Panes[1].Action != "failed" || !strings.Contains(env.Panes[1].Error, tmux.ErrPaneIdentityChanged.Error()) {
+						t.Fatalf("resume %s pane details wrong: %+v", phase, env.Panes)
+					}
+				}
+				data, rErr := os.ReadFile(logPath)
+				if rErr != nil {
+					t.Fatal(rErr)
+				}
+				calls := string(data)
+				if !strings.Contains(calls, "if-shell -F -t "+pane1) {
+					t.Fatalf("CLI %s did not guard pane %s with if-shell: %s", command, pane1, calls)
+				}
+				if !strings.Contains(calls, "send-keys -t "+pane0+" -l -- ") || !strings.Contains(calls, "send-keys -t "+pane0+" Enter") {
+					t.Fatalf("CLI %s did not preserve pane %s launch: %s", command, pane0, calls)
+				}
+				switch phase {
+				case "metadata":
+					if strings.Contains(calls, "set-option -p -t "+pane1+" @ntm_agent_launch") || strings.Contains(calls, "send-keys -t "+pane1) {
+						t.Fatalf("CLI %s metadata race still mutated %s: %s", command, pane1, calls)
+					}
+				case "input":
+					if strings.Contains(calls, "send-keys -t "+pane1) {
+						t.Fatalf("CLI %s input race still sent input to %s: %s", command, pane1, calls)
+					}
+				case "enter":
+					if !strings.Contains(calls, "send-keys -t "+pane1+" -l -- ") || strings.Contains(calls, "send-keys -t "+pane1+" Enter") {
+						t.Fatalf("CLI %s enter race misbehaved on %s: %s", command, pane1, calls)
+					}
 				}
 			})
 		}
@@ -576,9 +800,9 @@ func registerKeyedSessionRecoveryCase(t *testing.T, sharedDir, sessionName, pane
 	return filepath.Join(caseDir, "tmux-calls")
 }
 
-func TestSessionsRecoveryCommandPreflightPreservesLiveSession(t *testing.T) {
-	// Missing-command cases mutate cfg.Agents.Codex; run them first before
-	// launching the parallel preflight cases against the shared default config.
+func TestSessionsRecoveryCommandPreflightMissingCommand(t *testing.T) {
+	// Missing-command cases mutate cfg.Agents.Codex, so they stay serial and
+	// separate from TestSessionPersistRecoveryKeyedBatch's shared default config.
 	for _, command := range []string{"restore", "resume"} {
 		t.Run(command+"_missing command", func(t *testing.T) {
 			logPath := sessionRecoveryCommandFixture(t)
@@ -618,123 +842,6 @@ func TestSessionsRecoveryCommandPreflightPreservesLiveSession(t *testing.T) {
 			}
 			if strings.Contains(string(data), "kill-session") || strings.Contains(string(data), "new-session") || strings.Contains(string(data), "send-keys") {
 				t.Fatalf("failed preflight changed the live session: %s", data)
-			}
-		})
-	}
-
-	sharedDir := installKeyedSessionRecoveryFixture(t)
-	caseIdx := 0
-	for _, command := range []string{"restore", "resume"} {
-		for _, malformed := range []string{"command", "directory"} {
-			idx := caseIdx
-			caseIdx++
-			command, malformed := command, malformed
-			t.Run(command+"_"+malformed, func(t *testing.T) {
-				t.Parallel()
-				sessionName := fmt.Sprintf("recovery-preflight-%s-%s", command, malformed)
-				pane0 := fmt.Sprintf("%%%d", 40+2*idx)
-				pane1 := fmt.Sprintf("%%%d", 41+2*idx)
-				logPath := registerKeyedSessionRecoveryCase(t, sharedDir, sessionName, pane0, pane1, "cod", "", "", "")
-				state := &session.SessionState{Name: sessionName, WorkDir: t.TempDir(), Panes: []session.PaneState{
-					{Index: 0, AgentType: "cod", Command: "codex"},
-					{Index: 1, AgentType: "cod", Command: "codex"},
-				}}
-				if malformed == "command" {
-					state.Panes[1].Command = "codex\ninvalid"
-				} else {
-					state.WorkDir = filepath.Join(t.TempDir(), "file")
-					if err := os.WriteFile(state.WorkDir, []byte("not a directory"), 0600); err != nil {
-						t.Fatal(err)
-					}
-				}
-				if _, err := session.Save(state, session.SaveOptions{}); err != nil {
-					t.Fatal(err)
-				}
-				cmd := newSessionPersistCmd()
-				cmd.SilenceUsage, cmd.SilenceErrors = true, true
-				args := []string{command, sessionName, "--force"}
-				if command == "restore" {
-					args = append(args, "--launch")
-				}
-				var stdoutBuf bytes.Buffer
-				cmd.SetArgs(args)
-				cmd.SetOut(&stdoutBuf)
-				cmd.SetErr(io.Discard)
-				err := cmd.Execute()
-				stdout := stdoutBuf.String()
-				if !errors.Is(err, errJSONFailure) {
-					t.Fatalf("invalid forced %s did not exit with failure: %v; %s", command, err, stdout)
-				}
-				var envelope struct {
-					Success bool   `json:"success"`
-					Error   string `json:"error"`
-				}
-				if err := json.Unmarshal([]byte(stdout), &envelope); err != nil || envelope.Success || envelope.Error == "" {
-					t.Fatalf("invalid recovery response: %s; %v", stdout, err)
-				}
-				data, err := os.ReadFile(logPath)
-				if err != nil && !os.IsNotExist(err) {
-					t.Fatal(err)
-				}
-				if strings.Contains(string(data), "kill-session") || strings.Contains(string(data), "new-session") || strings.Contains(string(data), "send-keys") {
-					t.Fatalf("failed preflight changed the live session: %s", data)
-				}
-			})
-		}
-	}
-}
-
-func TestSessionsRecoveryCommandReportsPartialLaunchFailure(t *testing.T) {
-	sharedDir := installKeyedSessionRecoveryFixture(t)
-	for i, command := range []string{"restore", "resume"} {
-		i, command := i, command
-		t.Run(command, func(t *testing.T) {
-			t.Parallel()
-			sessionName := "recovery-partial-" + command
-			pane0 := fmt.Sprintf("%%%d", 50+2*i)
-			pane1 := fmt.Sprintf("%%%d", 51+2*i)
-			logPath := registerKeyedSessionRecoveryCase(t, sharedDir, sessionName, pane0, pane1, "cod", pane1, "", "")
-			state := &session.SessionState{Name: sessionName, WorkDir: t.TempDir(), Agents: session.AgentConfig{Codex: 2}, Panes: []session.PaneState{
-				{Index: 0, AgentType: "cod", Command: "codex"},
-				{Index: 1, AgentType: "cod", Command: "codex"},
-			}}
-			if _, err := session.Save(state, session.SaveOptions{}); err != nil {
-				t.Fatal(err)
-			}
-			cmd := newSessionPersistCmd()
-			cmd.SilenceUsage, cmd.SilenceErrors = true, true
-			args := []string{command, sessionName, "--force"}
-			if command == "restore" {
-				args = append(args, "--launch")
-			}
-			var stdoutBuf bytes.Buffer
-			cmd.SetArgs(args)
-			cmd.SetOut(&stdoutBuf)
-			cmd.SetErr(io.Discard)
-			err := cmd.Execute()
-			stdout := stdoutBuf.String()
-			if !errors.Is(err, errJSONFailure) {
-				t.Fatalf("partial %s reported success: %v; %s", command, err, stdout)
-			}
-			var envelope SessionsResumeResult
-			if err := json.Unmarshal([]byte(stdout), &envelope); err != nil || envelope.Success || !strings.Contains(envelope.Error, "0.1") {
-				t.Fatalf("partial recovery response lost its failure: %s; %v", stdout, err)
-			}
-			if command == "resume" {
-				if envelope.ResumedAs != sessionName || envelope.Launched != 1 || envelope.Failed != 1 || envelope.Skipped != 0 || len(envelope.Panes) != 2 {
-					t.Fatalf("partial resume lost pane outcomes: %+v", envelope)
-				}
-				var text bytes.Buffer
-				if err := envelope.Text(&text); err != nil || !strings.Contains(text.String(), "1 launched fresh") || !strings.Contains(text.String(), "1 failed") || !strings.Contains(text.String(), "available for inspection") {
-					t.Fatalf("partial resume text lost recovery progress: %s; %v", text.String(), err)
-				}
-			}
-			data, err := os.ReadFile(logPath)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if strings.Count(string(data), "kill-session") != 1 || !strings.Contains(string(data), "send-keys -t "+pane0) {
-				t.Fatalf("partial failure destroyed successful panes: %s", data)
 			}
 		})
 	}
@@ -859,122 +966,6 @@ func TestApplyModelCommands_GrokRoundTrip(t *testing.T) {
 	}
 }
 
-func TestSessionsRecoveryCommandFencesMetadataInputEnterRacesAndPartialOutcomes(t *testing.T) {
-	sharedDir := installKeyedSessionRecoveryFixture(t)
-	caseIdx := 0
-	for _, command := range []string{"restore", "resume"} {
-		for _, phase := range []string{"metadata", "input", "enter"} {
-			idx := caseIdx
-			caseIdx++
-			command, phase := command, phase
-			t.Run(command+"/"+phase, func(t *testing.T) {
-				t.Parallel()
-				sessionName := fmt.Sprintf("cli_race_%s_%s", command, phase)
-				pane0 := fmt.Sprintf("%%%d", 60+2*idx)
-				pane1 := fmt.Sprintf("%%%d", 61+2*idx)
-				logPath := registerKeyedSessionRecoveryCase(t, sharedDir, sessionName, pane0, pane1, "cod", "", pane1, phase)
-				state := &session.SessionState{
-					Name:    sessionName,
-					WorkDir: t.TempDir(),
-					Agents:  session.AgentConfig{Codex: 2},
-					Panes: []session.PaneState{
-						{
-							Index:     0,
-							Title:     sessionName + "__cod_1",
-							AgentType: "cod",
-							LaunchSpec: &tmux.AgentLaunchSpec{
-								Version:   tmux.AgentLaunchSpecVersion,
-								AgentType: tmux.AgentCodex,
-								Command:   "codex --model first",
-							},
-						},
-						{
-							Index:     1,
-							Title:     sessionName + "__cod_2",
-							AgentType: "cod",
-							LaunchSpec: &tmux.AgentLaunchSpec{
-								Version:   tmux.AgentLaunchSpecVersion,
-								AgentType: tmux.AgentCodex,
-								Command:   "codex --model second",
-							},
-						},
-					},
-				}
-				if _, err := session.Save(state, session.SaveOptions{}); err != nil {
-					t.Fatal(err)
-				}
-				cmd := newSessionPersistCmd()
-				cmd.SilenceUsage, cmd.SilenceErrors = true, true
-				args := []string{command, sessionName, "--force"}
-				if command == "restore" {
-					args = append(args, "--launch")
-				}
-				var stdoutBuf bytes.Buffer
-				cmd.SetArgs(args)
-				cmd.SetOut(&stdoutBuf)
-				cmd.SetErr(io.Discard)
-				err := cmd.Execute()
-				stdout := stdoutBuf.String()
-				if !errors.Is(err, errJSONFailure) {
-					t.Fatalf("%s %s race did not fail with errJSONFailure: err=%v stdout=%s", command, phase, err, stdout)
-				}
-				if command == "restore" {
-					var env SessionsRestoreResult
-					if uErr := json.Unmarshal([]byte(stdout), &env); uErr != nil || env.Success {
-						t.Fatalf("restore %s envelope invalid: err=%v stdout=%s", phase, uErr, stdout)
-					}
-					if env.RestoredAs != sessionName || env.AgentCount != 1 || env.Launched != 1 || env.Failed != 1 || len(env.Panes) != 2 {
-						t.Fatalf("restore %s lost partial pane outcomes: %+v", phase, env)
-					}
-					if env.Panes[0].Action != "launched" || env.Panes[1].Action != "failed" || !strings.Contains(env.Panes[1].Error, tmux.ErrPaneIdentityChanged.Error()) {
-						t.Fatalf("restore %s pane details wrong: %+v", phase, env.Panes)
-					}
-					var text bytes.Buffer
-					if tErr := env.Text(&text); tErr != nil || !strings.Contains(text.String(), "available for inspection") || !strings.Contains(text.String(), "1 agent(s) launched, 0 skipped, 1 failed") {
-						t.Fatalf("restore %s text lost partial outcomes: err=%v text=%s", phase, tErr, text.String())
-					}
-				} else {
-					var env SessionsResumeResult
-					if uErr := json.Unmarshal([]byte(stdout), &env); uErr != nil || env.Success {
-						t.Fatalf("resume %s envelope invalid: err=%v stdout=%s", phase, uErr, stdout)
-					}
-					if env.ResumedAs != sessionName || env.Launched != 1 || env.Failed != 1 || len(env.Panes) != 2 {
-						t.Fatalf("resume %s lost partial pane outcomes: %+v", phase, env)
-					}
-					if env.Panes[0].Action != "launched" || env.Panes[1].Action != "failed" || !strings.Contains(env.Panes[1].Error, tmux.ErrPaneIdentityChanged.Error()) {
-						t.Fatalf("resume %s pane details wrong: %+v", phase, env.Panes)
-					}
-				}
-				data, rErr := os.ReadFile(logPath)
-				if rErr != nil {
-					t.Fatal(rErr)
-				}
-				calls := string(data)
-				if !strings.Contains(calls, "if-shell -F -t "+pane1) {
-					t.Fatalf("CLI %s did not guard pane %s with if-shell: %s", command, pane1, calls)
-				}
-				if !strings.Contains(calls, "send-keys -t "+pane0+" -l -- ") || !strings.Contains(calls, "send-keys -t "+pane0+" Enter") {
-					t.Fatalf("CLI %s did not preserve pane %s launch: %s", command, pane0, calls)
-				}
-				switch phase {
-				case "metadata":
-					if strings.Contains(calls, "set-option -p -t "+pane1+" @ntm_agent_launch") || strings.Contains(calls, "send-keys -t "+pane1) {
-						t.Fatalf("CLI %s metadata race still mutated %s: %s", command, pane1, calls)
-					}
-				case "input":
-					if strings.Contains(calls, "send-keys -t "+pane1) {
-						t.Fatalf("CLI %s input race still sent input to %s: %s", command, pane1, calls)
-					}
-				case "enter":
-					if !strings.Contains(calls, "send-keys -t "+pane1+" -l -- ") || strings.Contains(calls, "send-keys -t "+pane1+" Enter") {
-						t.Fatalf("CLI %s enter race misbehaved on %s: %s", command, pane1, calls)
-					}
-				}
-			})
-		}
-	}
-}
-
 func TestSessionsRecoveryCommandPreflightsLongCommandBeforeForce(t *testing.T) {
 	longArg := strings.Repeat("y", tmux.MaxTypedLaunchCommandBytes+256)
 	longCmd := "codex --model long --custom=" + longArg
@@ -1068,7 +1059,7 @@ func TestSessionsRecoveryCommandPreflightsLongCommandBeforeForce(t *testing.T) {
 				if time.Now().After(deadline) {
 					t.Fatalf("CLI %s private handoff lost long command: err=%v", command, readErr)
 				}
-				time.Sleep(10 * time.Millisecond)
+				time.Sleep(2 * time.Millisecond)
 			}
 			if !strings.Contains(string(payload), longArg) {
 				t.Fatalf("CLI %s private handoff truncated long command: len=%d", command, len(payload))

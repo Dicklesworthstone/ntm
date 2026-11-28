@@ -164,7 +164,7 @@ func TestNewEnsembleStopCmd(t *testing.T) {
 func TestEnsembleStopCommandPreservesPartialOutputFromLiveSessions(t *testing.T) {
 	for _, status := range []ensemble.EnsembleStatus{ensemble.EnsembleActive, ensemble.EnsembleError} {
 		t.Run(status.String(), func(t *testing.T) {
-			isolateSessionAgentStorage(t)
+			isolateSessionAgentStorageWithStateDB(t)
 			ensemble.CloseDefaultStateStore()
 			t.Cleanup(ensemble.CloseDefaultStateStore)
 			oldJSON := jsonOutput
@@ -282,7 +282,7 @@ func TestEnsembleSynthesizeCommandReconcilesFinishedLiveModes(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			isolateSessionAgentStorage(t)
+			isolateSessionAgentStorageWithStateDB(t)
 			ensemble.CloseDefaultStateStore()
 			t.Cleanup(ensemble.CloseDefaultStateStore)
 			oldJSON, oldConfig := jsonOutput, cfg
@@ -368,7 +368,7 @@ func TestEnsembleSynthesizeCommandReconcilesFinishedLiveModes(t *testing.T) {
 }
 
 func TestEnsembleSynthesizeCommandUsesPersistedSettings(t *testing.T) {
-	isolateSessionAgentStorage(t)
+	isolateSessionAgentStorageWithStateDB(t)
 	ensemble.CloseDefaultStateStore()
 	t.Cleanup(ensemble.CloseDefaultStateStore)
 	oldJSON, oldConfig := jsonOutput, cfg

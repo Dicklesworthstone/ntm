@@ -406,7 +406,8 @@ func TestNoFalseSpawnAutoStartAdvice(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			if !bytes.Contains(bytes.ToLower(data), []byte("auto")) {
+			lower := bytes.ToLower(data)
+			if !bytes.Contains(lower, []byte("auto-start")) && !bytes.Contains(lower, []byte("autostart")) {
 				return nil
 			}
 			if falseAdvice.Match(data) {

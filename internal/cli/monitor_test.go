@@ -61,7 +61,9 @@ func TestAccountRotationMonitorRealTmux(t *testing.T) {
 	}
 	t.Setenv("NTM_TMUX_BINARY", wrapper)
 	oldClient, oldRunner, oldPreflight, oldPoll := tmux.DefaultClient, newAccountRotationRunner, swarmPreflightAccountRotation, accountRotationPollIntervalOverride
-	tmux.DefaultClient = tmux.NewClient("")
+	fastClient := tmux.NewClient("")
+	fastClient.MaxSendDelay = 2 * time.Millisecond
+	tmux.DefaultClient = fastClient
 	accountRotationPollIntervalOverride = 25 * time.Millisecond
 	t.Cleanup(func() {
 		_, _ = tmux.DefaultClient.Run("kill-server")

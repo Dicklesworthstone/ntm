@@ -353,13 +353,13 @@ func TestRunUpgradeCheckStrictRequiresReleaseAndExactPlatformAsset(t *testing.T)
 		return nil, errors.New("release service unavailable")
 	}
 	_, err := captureStdout(t, func() error {
-		return runUpgrade(true, false, false, true, false, "")
+		return runUpgradeWithOptions(true, false, false, true, false, false, "")
 	})
 	if err == nil || !strings.Contains(err.Error(), "release service unavailable") {
 		t.Fatalf("strict fetch error = %v, want propagated release-service failure", err)
 	}
 	_, err = captureStdout(t, func() error {
-		return runUpgrade(true, false, false, false, false, "v-does-not-exist")
+		return runUpgradeWithOptions(true, false, false, false, false, false, "v-does-not-exist")
 	})
 	if err == nil || !strings.Contains(err.Error(), "release service unavailable") {
 		t.Fatalf("explicit-tag fetch error = %v, want propagated release-service failure", err)
@@ -376,7 +376,7 @@ func TestRunUpgradeCheckStrictRequiresReleaseAndExactPlatformAsset(t *testing.T)
 		}, nil
 	}
 	output, err := captureStdout(t, func() error {
-		return runUpgrade(true, false, false, true, false, "v"+latest)
+		return runUpgradeWithOptions(true, false, false, true, false, false, "v"+latest)
 	})
 	if err != nil {
 		t.Fatalf("strict exact-asset check: %v", err)
@@ -392,7 +392,7 @@ func TestRunUpgradeCheckStrictRequiresReleaseAndExactPlatformAsset(t *testing.T)
 		return &GitHubRelease{TagName: "v" + latest}, nil
 	}
 	_, err = captureStdout(t, func() error {
-		return runUpgrade(true, false, false, true, false, "")
+		return runUpgradeWithOptions(true, false, false, true, false, false, "")
 	})
 	var assetErr *upgradeError
 	if !errors.As(err, &assetErr) {

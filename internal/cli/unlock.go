@@ -127,7 +127,10 @@ func runUnlock(ctx context.Context, session string, patterns []string, all bool,
 		return agentMailUnavailableCLIError(client)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
 	var pathsToRelease []string
@@ -135,7 +138,7 @@ func runUnlock(ctx context.Context, session string, patterns []string, all bool,
 		pathsToRelease = patterns
 	}
 
-	releaseResult, err := client.ReleaseReservations(ctx, projectKey, sessionAgent.AgentName, pathsToRelease, nil)
+	releaseResult, err := client.ReleaseReservations(reqCtx, projectKey, sessionAgent.AgentName, pathsToRelease, nil)
 	result := UnlockResult{Session: session, Agent: sessionAgent.AgentName}
 	if releaseResult != nil && releaseResult.ReleasedAt != nil {
 		t := releaseResult.ReleasedAt.Time

@@ -29,14 +29,9 @@ func fenceGit(t *testing.T, dir string, args ...string) string {
 
 func fenceFixture(t *testing.T) *MergePreview {
 	t.Helper()
-	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
-	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	root := t.TempDir()
 	target, source := filepath.Join(root, "target"), filepath.Join(root, "agent")
-	fenceGit(t, root, "init", "-b", "main", target)
-	fenceGit(t, target, "config", "user.name", "NTM Test")
-	fenceGit(t, target, "config", "user.email", "ntm@example.invalid")
-	fenceGit(t, target, "commit", "--allow-empty", "-m", "base")
+	cloneBaseGitRepoTemplate(t, target)
 	branch := "ntm/fenced/agent"
 	fenceGit(t, target, "worktree", "add", "-b", branch, source)
 	if err := os.WriteFile(filepath.Join(source, "delivered.txt"), []byte("agent work\n"), 0o600); err != nil {
@@ -128,6 +123,7 @@ func startFenceChild(t *testing.T, plan *MergePreview, mode string) (*exec.Cmd, 
 }
 
 func TestMergeFenceSharedAcrossLinkedWorktreesAndReleasedOnExit(t *testing.T) {
+	t.Parallel()
 	plan := fenceFixture(t)
 	child, path := startFenceChild(t, plan, "hold")
 	awaitFenceMarker(t, path+".ready")
@@ -156,6 +152,7 @@ func TestMergeFenceSharedAcrossLinkedWorktreesAndReleasedOnExit(t *testing.T) {
 }
 
 func TestMergeFenceApplicationOwnsChecksThroughHookAndPostconditions(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("fixture uses a POSIX Git hook")
 	}
@@ -191,6 +188,7 @@ func TestMergeFenceApplicationOwnsChecksThroughHookAndPostconditions(t *testing.
 }
 
 func TestMergeFenceCancellationAndIndependentRepositories(t *testing.T) {
+	t.Parallel()
 	plan := fenceFixture(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -217,6 +215,7 @@ func TestMergeFenceCancellationAndIndependentRepositories(t *testing.T) {
 }
 
 func TestMergeFenceRefusesSubstitutedControlFile(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("symlink creation may require privileges")
 	}

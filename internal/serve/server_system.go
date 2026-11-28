@@ -1102,6 +1102,9 @@ func (s *Server) handlePatchConfigV1(w http.ResponseWriter, r *http.Request) {
 		s.corsAllowedOrigins = originsPatch
 	}
 	if updateProject {
+		if projectDir != s.projectDir {
+			s.projectDirGen++
+		}
 		s.projectDir = projectDir
 		// Reset mail client so it picks up new project dir
 		s.mailClient = nil

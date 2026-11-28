@@ -599,3 +599,98 @@ func TestAccountsInvalidFlagReturns400AndCAAMConfigSeeding(t *testing.T) {
 		t.Fatalf("list invalid provider status=%d, want 400; body=%s", listRec.Code, listRec.Body.String())
 	}
 }
+
+func TestAccountsAutoRotateReseedsOnProjectDirPatch(t *testing.T) {
+	t.Parallel()
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	s := &Server{
+		auth:              AuthConfig{Mode: AuthModeLocal},
+		wsHub:             NewWSHub(),
+		projectDir:        dirA,
+		startupProjectDir: dirA,
+		recoveryConfig: func(dir string) (*config.Config, error) {
+			cfg := config.Default()
+			cfg.Integrations.CAAM.AutoFailover = (dir == dirB)
+			return cfg, nil
+		},
+	}
+
+	r := chi.NewRouter()
+	r.Use(s.requestIDMiddlewareFunc)
+	r.Use(s.rbacMiddleware)
+	r.Route("/api/v1", func(r chi.Router) {
+		s.registerAccountsRoutes(r)
+		r.Patch("/config", s.handlePatchConfigV1)
+	})
+
+	getAutoRotate := func() bool {
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/accounts/auto-rotate", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET auto-rotate status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var resp struct {
+			Config AccountsConfig `json:"config"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode auto-rotate: %v", err)
+		}
+		return resp.Config.AutoRotateEnabled
+	}
+
+	if getAutoRotate() {
+		t.Fatal("expected AutoRotateEnabled=false for dirA")
+	}
+
+	// Switch server project_dir via PATCH /api/v1/config to dirB where AutoFailover=true.
+	patchBody, _ := json.Marshal(map[string]string{"project_dir": dirB})
+	patchRec := httptest.NewRecorder()
+	patchReq := httptest.NewRequest(http.MethodPatch, "/api/v1/config", bytes.NewReader(patchBody))
+	patchReq.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(patchRec, patchReq)
+	if patchRec.Code != http.StatusOK {
+		t.Fatalf("PATCH /api/v1/config status=%d body=%s", patchRec.Code, patchRec.Body.String())
+	}
+
+	if !getAutoRotate() {
+		t.Fatal("expected AutoRotateEnabled=true after PATCH /api/v1/config switched to dirB")
+	}
+
+	// An explicit operator PATCH /api/v1/accounts/auto-rotate must stick for dirB,
+	// and a subsequent PATCH /api/v1/config back to dirA must cleanly re-seed.
+	overrideRec := httptest.NewRecorder()
+	overrideReq := httptest.NewRequest(http.MethodPatch, "/api/v1/accounts/auto-rotate", bytes.NewReader([]byte(`{"auto_rotate_enabled":false}`)))
+	overrideReq.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(overrideRec, overrideReq)
+	if overrideRec.Code != http.StatusOK {
+		t.Fatalf("PATCH auto-rotate status=%d body=%s", overrideRec.Code, overrideRec.Body.String())
+	}
+	if getAutoRotate() {
+		t.Fatal("expected operator override AutoRotateEnabled=false to persist for dirB")
+	}
+
+	// Concurrent config switches and auto-rotate reads/patches must be race-free.
+	done := make(chan struct{}, 4)
+	for i := 0; i < 2; i++ {
+		go func(dir string) {
+			defer func() { done <- struct{}{} }()
+			body, _ := json.Marshal(map[string]string{"project_dir": dir})
+			for j := 0; j < 10; j++ {
+				rec := httptest.NewRecorder()
+				req := httptest.NewRequest(http.MethodPatch, "/api/v1/config", bytes.NewReader(body))
+				req.Header.Set("Content-Type", "application/json")
+				r.ServeHTTP(rec, req)
+			}
+		}([]string{dirA, dirB}[i])
+		go func() {
+			defer func() { done <- struct{}{} }()
+			for j := 0; j < 10; j++ {
+				_ = getAutoRotate()
+			}
+		}()
+	}
+	for i := 0; i < 4; i++ {
+		<-done
+	}
+}

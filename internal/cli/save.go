@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -12,6 +13,7 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/redaction"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 	"github.com/Dicklesworthstone/ntm/internal/tui/theme"
+	"github.com/Dicklesworthstone/ntm/internal/util"
 )
 
 func newSaveCmd() *cobra.Command {
@@ -116,6 +118,16 @@ func runSave(w io.Writer, session, outputDir string, lines int, filter AgentFilt
 	}
 
 	captured := make([]capturedOutput, 0, len(targetPanes))
+	multiWindow := tmux.PanesSpanMultipleWindows(panes)
+	titleCounts := make(map[string]int, len(targetPanes))
+	for _, p := range targetPanes {
+		title := SanitizeFilename(p.Title)
+		if title == "" {
+			title = fmt.Sprintf("pane_%d", p.Index)
+		}
+		titleCounts[title]++
+	}
+	usedPaths := make(map[string]int, len(targetPanes))
 
 	for _, p := range targetPanes {
 		output, err := tmux.CapturePaneOutput(p.ID, lines)
@@ -124,13 +136,30 @@ func runSave(w io.Writer, session, outputDir string, lines int, filter AgentFilt
 			continue
 		}
 
-		// Sanitize title for filename
+		// Sanitize title for filename and disambiguate colliding/multi-window panes.
 		title := SanitizeFilename(p.Title)
 		if title == "" {
 			title = fmt.Sprintf("pane_%d", p.Index)
 		}
+		filePart := title
+		if multiWindow || titleCounts[title] > 1 {
+			filePart = fmt.Sprintf("w%d_p%d_%s", p.WindowIndex, p.Index, title)
+		}
 
-		filename := fmt.Sprintf("%s_%s_%s.txt", session, title, timestamp)
+		filename := fmt.Sprintf("%s_%s_%s.txt", session, filePart, timestamp)
+		if usedPaths[filename] > 0 {
+			idPart := SanitizeFilename(strings.TrimPrefix(p.ID, "%"))
+			if idPart != "" {
+				candidate := fmt.Sprintf("%s_%s_id%s_%s.txt", session, filePart, idPart, timestamp)
+				if usedPaths[candidate] == 0 {
+					filename = candidate
+				}
+			}
+			for suffix := 2; usedPaths[filename] > 0; suffix++ {
+				filename = fmt.Sprintf("%s_%s_dup%d_%s.txt", session, filePart, suffix, timestamp)
+			}
+		}
+		usedPaths[filename]++
 		outputPath := filepath.Join(outputDir, filename)
 
 		// Add header to file
@@ -172,7 +201,7 @@ func runSave(w io.Writer, session, outputDir string, lines int, filter AgentFilt
 			}
 		}
 
-		if err := os.WriteFile(c.path, []byte(c.content), 0o644); err != nil {
+		if err := util.AtomicWriteFile(c.path, []byte(c.content), 0o644); err != nil {
 			fmt.Fprintf(os.Stderr, "Warning: failed to write %s: %v\n", c.path, err)
 			continue
 		}

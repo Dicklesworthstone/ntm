@@ -180,7 +180,7 @@ func assertWorkflowCommandDoesNotTrustOldVerdict(t *testing.T, scenario string) 
 	watcherDone := make(chan struct{})
 	go func() {
 		defer close(watcherDone)
-		ticker := time.NewTicker(10 * time.Millisecond)
+		ticker := time.NewTicker(3 * time.Millisecond)
 		defer ticker.Stop()
 		for {
 			select {

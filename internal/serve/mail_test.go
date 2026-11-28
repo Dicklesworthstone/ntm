@@ -1302,3 +1302,107 @@ func TestForceReleaseHTTPApprovalCannotChangeRequesterOrMailActor(t *testing.T) 
 		t.Fatalf("foreign attempts spent original approval: %+v", record)
 	}
 }
+
+func TestHandleMailHealth_RespectsReportedStatusAndHealthLevel(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name          string
+		payload       string
+		statusCode    int
+		wantStatus    string
+		wantAvailable bool
+		wantErrField  bool
+	}{
+		{
+			name:          "healthy ok",
+			payload:       `{"status":"ok","health_level":"green"}`,
+			statusCode:    http.StatusOK,
+			wantStatus:    "ok",
+			wantAvailable: true,
+		},
+		{
+			name:          "server error red health",
+			payload:       `{"status":"error","health_level":"red"}`,
+			statusCode:    http.StatusOK,
+			wantStatus:    "error",
+			wantAvailable: false,
+		},
+		{
+			name:          "ok status with red health level",
+			payload:       `{"status":"ok","health_level":"red"}`,
+			statusCode:    http.StatusOK,
+			wantStatus:    "ok",
+			wantAvailable: false,
+		},
+		{
+			name:          "empty status fails closed",
+			payload:       `{}`,
+			statusCode:    http.StatusOK,
+			wantStatus:    "unknown",
+			wantAvailable: false,
+		},
+		{
+			name:          "rpc transport failure",
+			payload:       `internal server error`,
+			statusCode:    http.StatusInternalServerError,
+			wantStatus:    "error",
+			wantAvailable: false,
+			wantErrField:  true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.statusCode != http.StatusOK {
+					http.Error(w, tc.payload, tc.statusCode)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      "1",
+					"result": map[string]any{
+						"content": []map[string]any{
+							{"type": "text", "text": tc.payload},
+						},
+					},
+				})
+			}))
+			t.Cleanup(ts.Close)
+
+			s, _ := setupTestServer(t)
+			s.projectDir = t.TempDir()
+			s.mailClient = agentmail.NewClient(agentmail.WithBaseURL(ts.URL))
+
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/mail/health", nil)
+			s.handleMailHealth(rec, req)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+			}
+			var got struct {
+				Success   bool   `json:"success"`
+				Status    string `json:"status"`
+				Available bool   `json:"available"`
+				Error     string `json:"error"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+				t.Fatalf("decode response: %v (body=%s)", err, rec.Body.String())
+			}
+			if !got.Success {
+				t.Fatalf("success = false, want true (body=%s)", rec.Body.String())
+			}
+			if got.Status != tc.wantStatus || got.Available != tc.wantAvailable {
+				t.Fatalf("got status=%q available=%v, want status=%q available=%v (body=%s)",
+					got.Status, got.Available, tc.wantStatus, tc.wantAvailable, rec.Body.String())
+			}
+			if tc.wantErrField && got.Error == "" {
+				t.Fatalf("expected non-empty error field (body=%s)", rec.Body.String())
+			}
+		})
+	}
+}

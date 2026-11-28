@@ -2141,6 +2141,8 @@ func TestAssignDryRunRejectsExecutionOnlyRoutesBeforeExternalWork(t *testing.T) 
 // claim can repair it. Exercise those callers through real br subprocesses,
 // while proving that the corresponding preview paths never request repair.
 func TestAssignmentPlanningRepairsCorruptionOnlyForExecution(t *testing.T) {
+	isolateSessionAgentStorage(t)
+	installKeyedAssignmentRecoveryBR(t)
 	previousAssign := getActionableRecommendationsForAssign
 	previousWatch := getActionableRecommendationsForWatch
 	previousIdle := getIdleAgentsForWatchStop
@@ -2164,7 +2166,7 @@ func TestAssignmentPlanningRepairsCorruptionOnlyForExecution(t *testing.T) {
 		return nil, nil
 	}
 
-	for _, tc := range []struct {
+	for idx, tc := range []struct {
 		name    string
 		watch   bool
 		execute bool
@@ -2174,14 +2176,16 @@ func TestAssignmentPlanningRepairsCorruptionOnlyForExecution(t *testing.T) {
 		{name: "executing watch", watch: true, execute: true},
 		{name: "dry-run watch", watch: true},
 	} {
+		idx, tc := idx, tc
 		t.Run(tc.name, func(t *testing.T) {
-			isolateSessionAgentStorage(t)
-			projectDir, logPath := writeAssignmentRecoveryBR(t, true)
+			t.Parallel()
+			projectDir, logPath := seedKeyedAssignmentRecoveryProject(t, true)
 			var err error
 			if tc.watch {
-				loop := NewWatchLoop("recovery-watch", assignment.NewStore("recovery-watch"), &AutoReassignOptions{
-					Session: "recovery-watch", ProjectDir: projectDir, DryRun: !tc.execute,
-					Quiet: true, policyProject: projectDir,
+				session := fmt.Sprintf("recovery-watch-%d", idx)
+				loop := NewWatchLoop(session, assignment.NewStore(session), &AutoReassignOptions{
+					Session: session, ProjectDir: projectDir, DryRun: !tc.execute,
+					Quiet: true, policyProject: filepath.Clean(projectDir),
 				})
 				if loop.scanOpts.Auto != tc.execute {
 					t.Fatalf("watch scan execution=%v, want %v", loop.scanOpts.Auto, tc.execute)
@@ -2250,7 +2254,49 @@ func TestAutoReassignmentDryRunDoesNotRepairDependencyRead(t *testing.T) {
 	}
 }
 
-func writeAssignmentRecoveryBR(t *testing.T, verified bool) (string, string) {
+func installKeyedAssignmentRecoveryBR(t *testing.T) {
+	t.Helper()
+	binDir := t.TempDir()
+	const script = `#!/bin/sh
+state_dir="$PWD/.ntm-test-repair"
+if [ ! -d "$state_dir" ]; then
+  echo "missing keyed repair fixture dir: $state_dir" >&2
+  exit 65
+fi
+printf '%s\n' "$*" >> "$state_dir/calls"
+case "$*" in
+  '--lock-timeout 5000 ready --json'|'--lock-timeout 5000 show ntm-recovery --json')
+    if [ ! -f "$state_dir/repaired" ]; then
+      printf '%s\n' '{"error":{"code":"DATABASE_ERROR","message":"database disk image is malformed"}}'
+      exit 2
+    fi
+    printf '%s\n' '[]'
+    ;;
+  '--lock-timeout 5000 info --json --no-auto-import --no-auto-flush')
+    printf '{"database_path":"%s/.beads/beads.db","jsonl_path":"%s/.beads/issues.jsonl"}\n' "$PWD" "$PWD"
+    ;;
+  '--lock-timeout 5000 sync --import-only --rebuild --json')
+    printf '%s\n' '{"error":{"code":"SYNC_CONFLICT","message":"Sync conflict: Automatic database recovery refused because unflushed-state preservation could not be established:\n- the tombstone issue IDs could not be read before the rebuild (Database error: database disk image is malformed); preservation of unflushed local state could not be established\nThe database was not replaced. Run br doctor --repair to inspect retained evidence."}}'
+    exit 6
+    ;;
+  '--lock-timeout 5000 doctor --repair --json')
+    if [ -f "$state_dir/verified" ]; then
+      : > "$state_dir/repaired"
+    fi
+    cat "$state_dir/doctor.json"
+    printf '\n'
+    exit 2
+    ;;
+  *) exit 64 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(binDir, "br"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+func seedKeyedAssignmentRecoveryProject(t *testing.T, verified bool) (string, string) {
 	t.Helper()
 	projectDir := t.TempDir()
 	if err := os.Mkdir(filepath.Join(projectDir, ".beads"), 0o755); err != nil {
@@ -2282,11 +2328,10 @@ func writeAssignmentRecoveryBR(t *testing.T, verified bool) (string, string) {
 	if err := database.Close(); err != nil {
 		t.Fatal(err)
 	}
-	binDir := t.TempDir()
-	logPath := filepath.Join(binDir, "calls")
-	t.Setenv("NTM_TEST_REPAIR_CALLS", logPath)
-	t.Setenv("NTM_TEST_REPAIRED", filepath.Join(binDir, "repaired"))
-	t.Setenv("NTM_TEST_DATABASE_VERIFIED", fmt.Sprint(verified))
+	stateDir := filepath.Join(projectDir, ".ntm-test-repair")
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	doctorJSON, err := json.Marshal(map[string]any{
 		"ok": false, "exit_code": 2, "code": "fix_partial", "repaired": true,
 		"database_verified": verified, "preservation_verified": false, "verified": false,
@@ -2299,45 +2344,27 @@ func writeAssignmentRecoveryBR(t *testing.T, verified bool) (string, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("NTM_TEST_REPAIR_DOCTOR", string(doctorJSON))
-	script := `#!/bin/sh
-printf '%s\n' "$*" >> "$NTM_TEST_REPAIR_CALLS"
-case "$*" in
-  '--lock-timeout 5000 ready --json'|'--lock-timeout 5000 show ntm-recovery --json')
-    if [ ! -f "$NTM_TEST_REPAIRED" ]; then
-      printf '%s\n' '{"error":{"code":"DATABASE_ERROR","message":"database disk image is malformed"}}'
-      exit 2
-    fi
-    printf '%s\n' '[]'
-    ;;
-  '--lock-timeout 5000 info --json --no-auto-import --no-auto-flush')
-    printf '{"database_path":"%s/.beads/beads.db","jsonl_path":"%s/.beads/issues.jsonl"}\n' "$PWD" "$PWD"
-    ;;
-  '--lock-timeout 5000 sync --import-only --rebuild --json')
-    printf '%s\n' '{"error":{"code":"SYNC_CONFLICT","message":"Sync conflict: Automatic database recovery refused because unflushed-state preservation could not be established:\n- the tombstone issue IDs could not be read before the rebuild (Database error: database disk image is malformed); preservation of unflushed local state could not be established\nThe database was not replaced. Run br doctor --repair to inspect retained evidence."}}'
-    exit 6
-    ;;
-  '--lock-timeout 5000 doctor --repair --json')
-    if [ "$NTM_TEST_DATABASE_VERIFIED" = true ]; then
-      : > "$NTM_TEST_REPAIRED"
-    fi
-    printf '%s\n' "$NTM_TEST_REPAIR_DOCTOR"
-    exit 2
-    ;;
-  *) exit 64 ;;
-esac
-`
-	if err := os.WriteFile(filepath.Join(binDir, "br"), []byte(script), 0o755); err != nil {
+	if err := os.WriteFile(filepath.Join(stateDir, "doctor.json"), doctorJSON, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if verified {
+		if err := os.WriteFile(filepath.Join(stateDir, "verified"), []byte("1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	t.Cleanup(func() {
 		contents, err := os.ReadFile(jsonlPath)
 		if err != nil || string(contents) != authoritative {
 			t.Errorf("authoritative JSONL changed: %q, error=%v", contents, err)
 		}
 	})
-	return projectDir, logPath
+	return projectDir, filepath.Join(stateDir, "calls")
+}
+
+func writeAssignmentRecoveryBR(t *testing.T, verified bool) (string, string) {
+	t.Helper()
+	installKeyedAssignmentRecoveryBR(t)
+	return seedKeyedAssignmentRecoveryProject(t, verified)
 }
 
 func TestWatchLoopRunStopsOnAutomatedAssignmentSafetyErrors(t *testing.T) {
@@ -2862,92 +2889,244 @@ func TestAssignSessionObserverIgnoresStaleThinking(t *testing.T) {
 // TestLoadActiveAssignmentPanes_ExcludesBetweenTurnsPane verifies that a pane
 // holding an active assignment (StatusAssigned or StatusWorking) is reported by
 // loadActiveAssignmentPanes even when it would momentarily look idle between
-// turns. The idle-collection paths exclude these panes so a pane mid-flight on
-// bead A is never handed bead B (double-dispatch) just because it briefly shows
-// an idle prompt.
-func TestLoadActiveAssignmentPanes_ExcludesBetweenTurnsPane(t *testing.T) {
+func TestAssignIsolatedStorageBatch(t *testing.T) {
 	isolateSessionAgentStorage(t)
 
-	const session = "fixc"
-	store := assignment.NewStore(session)
+	// turns. The idle-collection paths exclude these panes so a pane mid-flight on
+	// bead A is never handed bead B (double-dispatch) just because it briefly shows
+	// an idle prompt.
+	t.Run("LoadActiveAssignmentPanes_ExcludesBetweenTurnsPane", func(t *testing.T) {
+		t.Parallel()
+		const session = "fixc"
+		store := assignment.NewStore(session)
 
-	// Pane 1: mid-flight on bead A, status Working — the "between turns" pane.
-	if _, err := store.Assign("bd-A", "Task A", 1, "claude", "fixc_claude_1", "do A"); err != nil {
-		t.Fatalf("assign bd-A: %v", err)
-	}
-	if err := store.MarkWorking("bd-A"); err != nil {
-		t.Fatalf("mark working bd-A: %v", err)
-	}
-	store.Assignments["bd-A"].OccupancyKey = "%41"
-	store.Assignments["bd-A"].DispatchTarget = "%41"
-	// Pane 2: freshly assigned, status Assigned.
-	if _, err := store.Assign("bd-B", "Task B", 2, "codex", "fixc_codex_2", "do B"); err != nil {
-		t.Fatalf("assign bd-B: %v", err)
-	}
-	store.Assignments["bd-B"].OccupancyKey = "%42"
-	store.Assignments["bd-B"].DispatchTarget = "%42"
-	// Pane 3: a completed assignment — NOT active, must NOT be excluded.
-	if _, err := store.Assign("bd-C", "Task C", 3, "claude", "fixc_claude_3", "do C"); err != nil {
-		t.Fatalf("assign bd-C: %v", err)
-	}
-	if err := store.MarkCompleted("bd-C"); err != nil {
-		t.Fatalf("mark completed bd-C: %v", err)
-	}
-	if err := store.Save(); err != nil {
-		t.Fatalf("save store: %v", err)
-	}
+		// Pane 1: mid-flight on bead A, status Working — the "between turns" pane.
+		if _, err := store.Assign("bd-A", "Task A", 1, "claude", "fixc_claude_1", "do A"); err != nil {
+			t.Fatalf("assign bd-A: %v", err)
+		}
+		if err := store.MarkWorking("bd-A"); err != nil {
+			t.Fatalf("mark working bd-A: %v", err)
+		}
+		store.Assignments["bd-A"].OccupancyKey = "%41"
+		store.Assignments["bd-A"].DispatchTarget = "%41"
+		// Pane 2: freshly assigned, status Assigned.
+		if _, err := store.Assign("bd-B", "Task B", 2, "codex", "fixc_codex_2", "do B"); err != nil {
+			t.Fatalf("assign bd-B: %v", err)
+		}
+		store.Assignments["bd-B"].OccupancyKey = "%42"
+		store.Assignments["bd-B"].DispatchTarget = "%42"
+		// Pane 3: a completed assignment — NOT active, must NOT be excluded.
+		if _, err := store.Assign("bd-C", "Task C", 3, "claude", "fixc_claude_3", "do C"); err != nil {
+			t.Fatalf("assign bd-C: %v", err)
+		}
+		if err := store.MarkCompleted("bd-C"); err != nil {
+			t.Fatalf("mark completed bd-C: %v", err)
+		}
+		if err := store.Save(); err != nil {
+			t.Fatalf("save store: %v", err)
+		}
 
-	active, err := loadActiveAssignmentPanes(session)
-	if err != nil {
-		t.Fatalf("load active panes: %v", err)
-	}
+		active, err := loadActiveAssignmentPanes(session)
+		if err != nil {
+			t.Fatalf("load active panes: %v", err)
+		}
 
-	if _, ok := active["%41"]; !ok {
-		t.Errorf("pane 1 (StatusWorking) must be in the active set — it is mid-flight and not dispatchable")
-	}
-	if _, ok := active["%42"]; !ok {
-		t.Errorf("pane 2 (StatusAssigned) must be in the active set — it holds an active assignment")
-	}
-	if _, ok := active["%43"]; ok {
-		t.Errorf("pane 3 (StatusCompleted) must NOT be in the active set — completed work frees the pane")
-	}
-	if len(active) != 2 {
-		t.Errorf("active pane count = %d, want 2", len(active))
-	}
-}
+		if _, ok := active["%41"]; !ok {
+			t.Errorf("pane 1 (StatusWorking) must be in the active set — it is mid-flight and not dispatchable")
+		}
+		if _, ok := active["%42"]; !ok {
+			t.Errorf("pane 2 (StatusAssigned) must be in the active set — it holds an active assignment")
+		}
+		if _, ok := active["%43"]; ok {
+			t.Errorf("pane 3 (StatusCompleted) must NOT be in the active set — completed work frees the pane")
+		}
+		if len(active) != 2 {
+			t.Errorf("active pane count = %d, want 2", len(active))
+		}
+	})
 
-// TestLoadActiveAssignmentPanes_EmptyStore returns an empty set (and never
-// errors) when no store exists for the session — idle collection then proceeds
-// with no exclusions.
-func TestLoadActiveAssignmentPanes_EmptyStore(t *testing.T) {
-	isolateSessionAgentStorage(t)
-	active, err := loadActiveAssignmentPanes("no-such-session")
-	if err != nil {
-		t.Fatalf("load empty active panes: %v", err)
-	}
-	if len(active) != 0 {
-		t.Errorf("expected empty active set for missing store, got %d entries", len(active))
-	}
-}
+	// returns an empty set (and never errors) when no store exists for the session.
+	t.Run("LoadActiveAssignmentPanes_EmptyStore", func(t *testing.T) {
+		t.Parallel()
+		active, err := loadActiveAssignmentPanes("no-such-session")
+		if err != nil {
+			t.Fatalf("load empty active panes: %v", err)
+		}
+		if len(active) != 0 {
+			t.Errorf("expected empty active set for missing store, got %d entries", len(active))
+		}
+	})
 
-func TestLoadActiveAssignmentPanesRejectsLegacyIndexOnlyRow(t *testing.T) {
-	isolateSessionAgentStorage(t)
-	const session = "legacy-active-pane"
-	store := assignment.NewStore(session)
-	legacy, err := store.Assign("bd-legacy", "Legacy", 1, "codex", "LegacyAgent", "work")
-	if err != nil {
-		t.Fatalf("seed legacy assignment: %v", err)
-	}
-	before := store.Get(legacy.BeadID)
+	t.Run("LoadActiveAssignmentPanesRejectsLegacyIndexOnlyRow", func(t *testing.T) {
+		t.Parallel()
+		const session = "legacy-active-pane"
+		store := assignment.NewStore(session)
+		legacy, err := store.Assign("bd-legacy", "Legacy", 1, "codex", "LegacyAgent", "work")
+		if err != nil {
+			t.Fatalf("seed legacy assignment: %v", err)
+		}
+		before := store.Get(legacy.BeadID)
 
-	active, err := loadActiveAssignmentPanes(session)
-	var migrationErr *assignment.PaneIdentityMigrationError
-	if !errors.Is(err, assignment.ErrPaneIdentityMigrationRequired) || !errors.As(err, &migrationErr) {
-		t.Fatalf("active=%v error=%v, want typed migration error", active, err)
-	}
-	if len(active) != 0 || migrationErr.BeadID != legacy.BeadID || !reflect.DeepEqual(store.Get(legacy.BeadID), before) {
-		t.Fatalf("migration rejection changed state: active=%v migration=%+v stored=%+v", active, migrationErr, store.Get(legacy.BeadID))
-	}
+		active, err := loadActiveAssignmentPanes(session)
+		var migrationErr *assignment.PaneIdentityMigrationError
+		if !errors.Is(err, assignment.ErrPaneIdentityMigrationRequired) || !errors.As(err, &migrationErr) {
+			t.Fatalf("active=%v error=%v, want typed migration error", active, err)
+		}
+		if len(active) != 0 || migrationErr.BeadID != legacy.BeadID || !reflect.DeepEqual(store.Get(legacy.BeadID), before) {
+			t.Fatalf("migration rejection changed state: active=%v migration=%+v stored=%+v", active, migrationErr, store.Get(legacy.BeadID))
+		}
+	})
+
+	t.Run("TerminalReconciliationTreatsRemovedGenerationAsFinished", func(t *testing.T) {
+		t.Parallel()
+		const (
+			session = "terminal-reconciliation-removed"
+			beadID  = "ntm-terminal-reconciliation-removed"
+		)
+		store := assignment.NewStore(session)
+		observed, err := store.Assign(beadID, "Removed terminal", 1, "codex", "CodexOne", "work")
+		if err != nil {
+			t.Fatalf("assign removed terminal: %v", err)
+		}
+		barrier, applied, err := store.BeginTerminalReconciliationIfCurrent(t.Context(), observed, assignment.StatusCompleted, "")
+		if err != nil || !applied || barrier == nil {
+			t.Fatalf("begin removed terminal barrier=%+v applied=%v error=%v", barrier, applied, err)
+		}
+		if err := store.Remove(beadID); err != nil {
+			t.Fatalf("remove terminal generation: %v", err)
+		}
+		waiter, err := assignment.LoadStoreStrict(session)
+		if err != nil {
+			t.Fatalf("load removed terminal waiter: %v", err)
+		}
+		if applied, err := reconcilePendingTerminalAssignment(t.Context(), waiter, session, barrier); err != nil || !applied {
+			t.Fatalf("removed terminal reconciliation applied=%v error=%v", applied, err)
+		}
+	})
+
+	t.Run("WatchLoopRejectsExpiredQueuedEventAfterTakeoverBeforeSideEffects", func(t *testing.T) {
+		t.Parallel()
+		const (
+			session       = "watch-completion-queued-takeover"
+			firstBead     = "ntm-completion-queued-first"
+			firstEvent    = "completion-queued-first-event"
+			secondBead    = "ntm-completion-queued-second"
+			secondEvent   = "completion-queued-second-event"
+			originalToken = "completion-queued-original"
+			takeoverToken = "completion-queued-takeover"
+			activeLease   = 5 * time.Second
+			queuedLease   = 80 * time.Millisecond
+		)
+		detectedAt := time.Now().UTC()
+		store := assignment.NewStore(session)
+		store.Assignments[firstBead] = &assignment.Assignment{
+			BeadID: firstBead, Status: assignment.StatusCompleted, AssignedAt: detectedAt,
+			DispatchTarget: "%101", OccupancyKey: "%101",
+			PendingCompletionEventID: firstEvent, CompletionDetectedAt: &detectedAt,
+		}
+		store.Assignments[secondBead] = &assignment.Assignment{
+			BeadID: secondBead, Status: assignment.StatusCompleted, AssignedAt: detectedAt,
+			DispatchTarget: "%102", OccupancyKey: "%102",
+			PendingCompletionEventID: secondEvent, CompletionDetectedAt: &detectedAt,
+		}
+		if err := store.Save(); err != nil {
+			t.Fatalf("seed queued completion events: %v", err)
+		}
+		for _, event := range []struct {
+			beadID, eventID string
+			leaseDuration   time.Duration
+		}{{firstBead, firstEvent, activeLease}, {secondBead, secondEvent, queuedLease}} {
+			if _, acquired, err := store.ClaimPendingCompletionEvent(t.Context(), event.beadID, event.eventID, originalToken, event.leaseDuration); err != nil || !acquired {
+				t.Fatalf("claim queued completion event %s acquired=%v error=%v", event.eventID, acquired, err)
+			}
+		}
+
+		firstHandlerStarted := make(chan struct{})
+		releaseFirstHandler := make(chan struct{})
+		originalHandleCalls := 0
+		originalAckCalls := 0
+		original := &WatchLoop{store: store, handledCompletionEvents: make(map[string]struct{})}
+		original.handleCompletionFn = func(ctx context.Context, event completion.CompletionEvent) error {
+			originalHandleCalls++
+			if event.EventID != firstEvent {
+				return fmt.Errorf("stale queued consumer handled event %q", event.EventID)
+			}
+			close(firstHandlerStarted)
+			select {
+			case <-releaseFirstHandler:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		original.ackCompletionEventFn = func(ctx context.Context, beadID, eventID, token string) (bool, error) {
+			originalAckCalls++
+			return store.AcknowledgeCompletionEvent(ctx, beadID, eventID, token)
+		}
+		firstResult := make(chan error, 1)
+		go func() {
+			firstResult <- original.consumeCompletionEvent(t.Context(), completion.CompletionEvent{
+				EventID: firstEvent, ConsumerToken: originalToken, LeaseDuration: activeLease, BeadID: firstBead,
+			})
+		}()
+		select {
+		case <-firstHandlerStarted:
+		case err := <-firstResult:
+			t.Fatalf("first queued completion handler returned before starting: %v", err)
+		case <-time.After(4 * time.Second):
+			t.Fatal("first queued completion handler did not start")
+		}
+
+		time.Sleep(2 * queuedLease)
+		takeoverStore, err := assignment.LoadStoreStrict(session)
+		if err != nil {
+			t.Fatalf("load takeover completion consumer: %v", err)
+		}
+		if _, acquired, err := takeoverStore.ClaimPendingCompletionEvent(t.Context(), secondBead, secondEvent, takeoverToken, activeLease); err != nil || !acquired {
+			t.Fatalf("take over expired queued completion event acquired=%v error=%v", acquired, err)
+		}
+
+		close(releaseFirstHandler)
+		select {
+		case err := <-firstResult:
+			if err != nil {
+				t.Fatalf("complete first queued event: %v", err)
+			}
+		case <-time.After(4 * time.Second):
+			t.Fatal("first queued completion handler did not finish")
+		}
+		staleErr := original.consumeCompletionEvent(t.Context(), completion.CompletionEvent{
+			EventID: secondEvent, ConsumerToken: originalToken, LeaseDuration: queuedLease, BeadID: secondBead,
+		})
+		if staleErr == nil || !strings.Contains(staleErr.Error(), "lost before handling") {
+			t.Fatalf("stale queued consume error=%v", staleErr)
+		}
+		if originalHandleCalls != 1 || originalAckCalls != 1 {
+			t.Fatalf("original consumer handlers=%d acknowledgements=%d, want 1/1", originalHandleCalls, originalAckCalls)
+		}
+		current := takeoverStore.Get(secondBead)
+		if current == nil || current.PendingCompletionEventID != secondEvent || current.CompletionConsumerToken != takeoverToken {
+			t.Fatalf("stale consumer changed takeover event: %+v", current)
+		}
+
+		takeoverHandleCalls := 0
+		takeover := &WatchLoop{store: takeoverStore, handledCompletionEvents: make(map[string]struct{})}
+		takeover.handleCompletionFn = func(context.Context, completion.CompletionEvent) error {
+			takeoverHandleCalls++
+			return nil
+		}
+		if err := takeover.consumeCompletionEvent(t.Context(), completion.CompletionEvent{
+			EventID: secondEvent, ConsumerToken: takeoverToken, LeaseDuration: activeLease, BeadID: secondBead,
+		}); err != nil {
+			t.Fatalf("takeover consume queued event: %v", err)
+		}
+		if takeoverHandleCalls != 1 {
+			t.Fatalf("takeover handler calls=%d, want 1", takeoverHandleCalls)
+		}
+		if current := takeoverStore.Get(secondBead); current == nil || current.PendingCompletionEventID != "" || current.CompletionConsumerToken != "" || current.CompletionLeaseExpiresAt != nil {
+			t.Fatalf("takeover completion event was not acknowledged: %+v", current)
+		}
+	})
 }
 
 func TestResolveAssignmentItemPaneCanonicalMultiWindow(t *testing.T) {
@@ -3395,33 +3574,6 @@ func TestClearAndTerminalReconciliationShareExternalCleanupLock(t *testing.T) {
 	}
 }
 
-func TestTerminalReconciliationTreatsRemovedGenerationAsFinished(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	const (
-		session = "terminal-reconciliation-removed"
-		beadID  = "ntm-terminal-reconciliation-removed"
-	)
-	store := assignment.NewStore(session)
-	observed, err := store.Assign(beadID, "Removed terminal", 1, "codex", "CodexOne", "work")
-	if err != nil {
-		t.Fatalf("assign removed terminal: %v", err)
-	}
-	barrier, applied, err := store.BeginTerminalReconciliationIfCurrent(t.Context(), observed, assignment.StatusCompleted, "")
-	if err != nil || !applied || barrier == nil {
-		t.Fatalf("begin removed terminal barrier=%+v applied=%v error=%v", barrier, applied, err)
-	}
-	if err := store.Remove(beadID); err != nil {
-		t.Fatalf("remove terminal generation: %v", err)
-	}
-	waiter, err := assignment.LoadStoreStrict(session)
-	if err != nil {
-		t.Fatalf("load removed terminal waiter: %v", err)
-	}
-	if applied, err := reconcilePendingTerminalAssignment(t.Context(), waiter, session, barrier); err != nil || !applied {
-		t.Fatalf("removed terminal reconciliation applied=%v error=%v", applied, err)
-	}
-}
-
 func TestWatchLoopCompletionAckRetryDoesNotRepeatConsumerEffects(t *testing.T) {
 	t.Parallel()
 	loop := &WatchLoop{handledCompletionEvents: make(map[string]struct{})}
@@ -3742,128 +3894,6 @@ func TestEmitContextAwareReassignFailureOverridesFallbackWithCancellation(t *tes
 				t.Fatalf("context-aware reassign envelope = %+v", envelope)
 			}
 		})
-	}
-}
-
-func TestWatchLoopRejectsExpiredQueuedEventAfterTakeoverBeforeSideEffects(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	const (
-		session       = "watch-completion-queued-takeover"
-		firstBead     = "ntm-completion-queued-first"
-		firstEvent    = "completion-queued-first-event"
-		secondBead    = "ntm-completion-queued-second"
-		secondEvent   = "completion-queued-second-event"
-		originalToken = "completion-queued-original"
-		takeoverToken = "completion-queued-takeover"
-		activeLease   = 5 * time.Second
-		queuedLease   = 80 * time.Millisecond
-	)
-	detectedAt := time.Now().UTC()
-	store := assignment.NewStore(session)
-	store.Assignments[firstBead] = &assignment.Assignment{
-		BeadID: firstBead, Status: assignment.StatusCompleted, AssignedAt: detectedAt,
-		DispatchTarget: "%101", OccupancyKey: "%101",
-		PendingCompletionEventID: firstEvent, CompletionDetectedAt: &detectedAt,
-	}
-	store.Assignments[secondBead] = &assignment.Assignment{
-		BeadID: secondBead, Status: assignment.StatusCompleted, AssignedAt: detectedAt,
-		DispatchTarget: "%102", OccupancyKey: "%102",
-		PendingCompletionEventID: secondEvent, CompletionDetectedAt: &detectedAt,
-	}
-	if err := store.Save(); err != nil {
-		t.Fatalf("seed queued completion events: %v", err)
-	}
-	for _, event := range []struct {
-		beadID, eventID string
-		leaseDuration   time.Duration
-	}{{firstBead, firstEvent, activeLease}, {secondBead, secondEvent, queuedLease}} {
-		if _, acquired, err := store.ClaimPendingCompletionEvent(t.Context(), event.beadID, event.eventID, originalToken, event.leaseDuration); err != nil || !acquired {
-			t.Fatalf("claim queued completion event %s acquired=%v error=%v", event.eventID, acquired, err)
-		}
-	}
-
-	firstHandlerStarted := make(chan struct{})
-	releaseFirstHandler := make(chan struct{})
-	originalHandleCalls := 0
-	originalAckCalls := 0
-	original := &WatchLoop{store: store, handledCompletionEvents: make(map[string]struct{})}
-	original.handleCompletionFn = func(ctx context.Context, event completion.CompletionEvent) error {
-		originalHandleCalls++
-		if event.EventID != firstEvent {
-			return fmt.Errorf("stale queued consumer handled event %q", event.EventID)
-		}
-		close(firstHandlerStarted)
-		select {
-		case <-releaseFirstHandler:
-			return nil
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
-	original.ackCompletionEventFn = func(ctx context.Context, beadID, eventID, token string) (bool, error) {
-		originalAckCalls++
-		return store.AcknowledgeCompletionEvent(ctx, beadID, eventID, token)
-	}
-	firstResult := make(chan error, 1)
-	go func() {
-		firstResult <- original.consumeCompletionEvent(t.Context(), completion.CompletionEvent{
-			EventID: firstEvent, ConsumerToken: originalToken, LeaseDuration: activeLease, BeadID: firstBead,
-		})
-	}()
-	select {
-	case <-firstHandlerStarted:
-	case <-time.After(time.Second):
-		t.Fatal("first queued completion handler did not start")
-	}
-
-	time.Sleep(2 * queuedLease)
-	takeoverStore, err := assignment.LoadStoreStrict(session)
-	if err != nil {
-		t.Fatalf("load takeover completion consumer: %v", err)
-	}
-	if _, acquired, err := takeoverStore.ClaimPendingCompletionEvent(t.Context(), secondBead, secondEvent, takeoverToken, activeLease); err != nil || !acquired {
-		t.Fatalf("take over expired queued completion event acquired=%v error=%v", acquired, err)
-	}
-
-	close(releaseFirstHandler)
-	select {
-	case err := <-firstResult:
-		if err != nil {
-			t.Fatalf("complete first queued event: %v", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("first queued completion handler did not finish")
-	}
-	staleErr := original.consumeCompletionEvent(t.Context(), completion.CompletionEvent{
-		EventID: secondEvent, ConsumerToken: originalToken, LeaseDuration: queuedLease, BeadID: secondBead,
-	})
-	if staleErr == nil || !strings.Contains(staleErr.Error(), "lost before handling") {
-		t.Fatalf("stale queued consume error=%v", staleErr)
-	}
-	if originalHandleCalls != 1 || originalAckCalls != 1 {
-		t.Fatalf("original consumer handlers=%d acknowledgements=%d, want 1/1", originalHandleCalls, originalAckCalls)
-	}
-	current := takeoverStore.Get(secondBead)
-	if current == nil || current.PendingCompletionEventID != secondEvent || current.CompletionConsumerToken != takeoverToken {
-		t.Fatalf("stale consumer changed takeover event: %+v", current)
-	}
-
-	takeoverHandleCalls := 0
-	takeover := &WatchLoop{store: takeoverStore, handledCompletionEvents: make(map[string]struct{})}
-	takeover.handleCompletionFn = func(context.Context, completion.CompletionEvent) error {
-		takeoverHandleCalls++
-		return nil
-	}
-	if err := takeover.consumeCompletionEvent(t.Context(), completion.CompletionEvent{
-		EventID: secondEvent, ConsumerToken: takeoverToken, LeaseDuration: activeLease, BeadID: secondBead,
-	}); err != nil {
-		t.Fatalf("takeover consume queued event: %v", err)
-	}
-	if takeoverHandleCalls != 1 {
-		t.Fatalf("takeover handler calls=%d, want 1", takeoverHandleCalls)
-	}
-	if current := takeoverStore.Get(secondBead); current == nil || current.PendingCompletionEventID != "" || current.CompletionConsumerToken != "" || current.CompletionLeaseExpiresAt != nil {
-		t.Fatalf("takeover completion event was not acknowledged: %+v", current)
 	}
 }
 

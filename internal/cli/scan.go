@@ -118,6 +118,16 @@ Examples:
 				analyzeImpact = false
 				showHotspots = false
 				priorityReport = false
+				for _, name := range []string{
+					"only", "exclude", "ci", "fail-on-warning", "verbose", "timeout",
+					"staged", "diff", "file", "severity", "filter-file", "watch", "notify",
+					"create-beads", "update-beads", "min-severity", "dry-run",
+					"analyze-impact", "hotspots", "priority-report",
+				} {
+					if f := cmd.Flags().Lookup(name); f != nil {
+						f.Changed = false
+					}
+				}
 			}()
 
 			if stagedOnly && diffOnly {
@@ -175,6 +185,22 @@ Examples:
 				timeout = scanCfg.Defaults.GetTimeout()
 			}
 
+			// Apply project .ntm.yaml scanner defaults when flags were not explicitly passed.
+			if !cmd.Flags().Changed("min-severity") && strings.TrimSpace(scanCfg.Beads.MinSeverity) != "" {
+				minSeverity = strings.TrimSpace(scanCfg.Beads.MinSeverity)
+			}
+			if !cmd.Flags().Changed("create-beads") && scanCfg.Beads.AutoCreate {
+				createBeads = true
+			}
+			if !cmd.Flags().Changed("update-beads") && createBeads && scanCfg.ProjectExplicitBeadsAutoClose && scanCfg.Beads.AutoClose {
+				updateBeads = true
+			}
+			if cmd.Flags().Changed("notify") && !notifyAgents {
+				// Explicit --notify=false overrides project .ntm.yaml notifications.
+				scanCfg.ProjectExplicitNotifications = false
+				scanCfg.Notifications.Enabled = false
+			}
+
 			opts := scanner.ScanOptions{
 				Languages:        languages,
 				ExcludeLanguages: exclude,
@@ -189,6 +215,7 @@ Examples:
 
 			bridgeCfg := scanner.BridgeConfig{
 				MinSeverity: parseSeverity(minSeverity),
+				Labels:      append([]string(nil), scanCfg.Beads.Labels...),
 				DryRun:      dryRun,
 				Verbose:     verbose,
 			}
@@ -241,7 +268,7 @@ type scanOutputFilters struct {
 
 func isValidScanSeverity(s string) bool {
 	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "critical", "warning", "info":
+	case "critical", "error", "warning", "info":
 		return true
 	default:
 		return false
@@ -352,8 +379,8 @@ func applyScanFindingFilters(result *scanner.ScanResult, scanCfg *config.Scanner
 
 // parseSeverity converts a string severity to scanner.Severity.
 func parseSeverity(s string) scanner.Severity {
-	switch strings.ToLower(s) {
-	case "critical":
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "critical", "error":
 		return scanner.SeverityCritical
 	case "warning":
 		return scanner.SeverityWarning
@@ -392,8 +419,14 @@ func executeScanWithRunner(ctx context.Context, s scanRunner, path string, opts 
 func runScanWithConfig(path string, opts scanner.ScanOptions, scanCfg *config.ScannerConfig, filters scanOutputFilters, createBeads, updateBeads, notifyAgents bool, bridgeCfg scanner.BridgeConfig, analyzeImpact, showHotspots, priorityReport bool) error {
 	t := theme.Current()
 
-	// Check if UBS is available
-	if !scanIsAvailable() {
+	// Check if UBS is available (honoring project-merged ubs_path when set).
+	var ubsAvailable bool
+	if scanCfg != nil && strings.TrimSpace(scanCfg.UBSPath) != "" {
+		ubsAvailable = scanner.IsAvailableWithConfig(scanCfg)
+	} else {
+		ubsAvailable = scanIsAvailable()
+	}
+	if !ubsAvailable {
 		cause := scanner.ErrNotInstalled
 		if jsonOutput {
 			return emitJSONFailureEnvelopeWithCause(map[string]interface{}{
@@ -408,8 +441,15 @@ func runScanWithConfig(path string, opts scanner.ScanOptions, scanCfg *config.Sc
 		return cause
 	}
 
-	// Create scanner
-	s, err := newScanRunner()
+	// Create scanner (prefer project-merged ubs_path when set; otherwise use
+	// the package hook so unit tests can stub newScanRunner).
+	var s scanRunner
+	var err error
+	if scanCfg != nil && strings.TrimSpace(scanCfg.UBSPath) != "" {
+		s, err = scanner.NewScannerWithConfig(scanCfg)
+	} else {
+		s, err = newScanRunner()
+	}
 	if err != nil {
 		cause := fmt.Errorf("creating scanner: %w", err)
 		if jsonOutput {
@@ -471,8 +511,18 @@ func runScanWithConfig(path string, opts scanner.ScanOptions, scanCfg *config.Sc
 		}
 	}
 
-	// Notify agents if requested
-	if notifyAgents && (result.HasCritical() || result.HasWarning()) {
+	// Notify agents if requested via --notify or explicitly opted into in .ntm.yaml.
+	shouldNotify := false
+	if notifyAgents {
+		shouldNotify = result.HasCritical() || result.HasWarning()
+	} else if scanCfg != nil && scanCfg.ProjectExplicitNotifications && scanCfg.Notifications.Enabled {
+		if scanCfg.Notifications.SummaryAfterScan {
+			shouldNotify = true
+		} else if scanCfg.Notifications.OnNewCritical && result.HasCritical() {
+			shouldNotify = true
+		}
+	}
+	if shouldNotify {
 		if err := notifyScanResults(ctx, result, path); err != nil {
 			terminalFailures = append(terminalFailures, fmt.Errorf("notifying agents: %w", err))
 			if !jsonOutput {

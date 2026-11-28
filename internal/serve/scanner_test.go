@@ -308,6 +308,16 @@ func TestHandleDismissFinding(t *testing.T) {
 	if finding.DismissedBy != "tester" {
 		t.Fatalf("dismissed_by=%q, want tester", finding.DismissedBy)
 	}
+	if finding.DismissedReason != "noise" {
+		t.Fatalf("dismissed_reason=%q, want noise", finding.DismissedReason)
+	}
+	var resp map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode dismiss response: %v", err)
+	}
+	if resp["dismissed_reason"] != "noise" {
+		t.Fatalf("response dismissed_reason=%v, want noise", resp["dismissed_reason"])
+	}
 }
 
 func TestHandleCreateBeadFromFindingConflict(t *testing.T) {
@@ -571,6 +581,18 @@ func TestHandleBugsNotify(t *testing.T) {
 		t.Fatalf("ssrf status=%d, want %d", ssrfRec.Code, http.StatusBadRequest)
 	}
 
+	// Loopback targets must be rejected by default to prevent loopback SSRF.
+	loopbackReq := httptest.NewRequest(http.MethodPost, "/api/v1/bugs/notify",
+		strings.NewReader(`{"channel":"webhook","endpoint":"`+receiver.URL+`","min_severity":"warning"}`))
+	loopbackRec := httptest.NewRecorder()
+	srv.handleBugsNotify(loopbackRec, loopbackReq)
+	if loopbackRec.Code != http.StatusBadRequest {
+		t.Fatalf("loopback status=%d, want %d (body=%s)", loopbackRec.Code, http.StatusBadRequest, loopbackRec.Body.String())
+	}
+
+	// With test-only loopback opt-in, real delivery succeeds and downstream error
+	// bodies are never reflected back to API callers.
+	srv.allowLoopbackBugsNotify = true
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/bugs/notify",
 		strings.NewReader(`{"channel":"webhook","endpoint":"`+receiver.URL+`","min_severity":"warning"}`))
 	rec := httptest.NewRecorder()
@@ -590,6 +612,23 @@ func TestHandleBugsNotify(t *testing.T) {
 	}
 	if receivedPayload == nil || int(receivedPayload["findings_count"].(float64)) != 1 {
 		t.Fatalf("webhook receiver did not get expected payload: %#v", receivedPayload)
+	}
+
+	failingReceiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte("INTERNAL_SECRET_TOKEN_SHOULD_NOT_LEAK"))
+	}))
+	defer failingReceiver.Close()
+
+	failReq := httptest.NewRequest(http.MethodPost, "/api/v1/bugs/notify",
+		strings.NewReader(`{"channel":"webhook","endpoint":"`+failingReceiver.URL+`","min_severity":"warning"}`))
+	failRec := httptest.NewRecorder()
+	srv.handleBugsNotify(failRec, failReq)
+	if failRec.Code != http.StatusBadGateway {
+		t.Fatalf("failing receiver status=%d, want %d", failRec.Code, http.StatusBadGateway)
+	}
+	if strings.Contains(failRec.Body.String(), "INTERNAL_SECRET_TOKEN_SHOULD_NOT_LEAK") {
+		t.Fatalf("handleBugsNotify reflected downstream body in 502 error: %s", failRec.Body.String())
 	}
 }
 

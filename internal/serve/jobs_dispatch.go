@@ -371,6 +371,9 @@ func (s *Server) jobSwarmSpawn(ctx context.Context, params map[string]interface{
 	if !req.hasAgentCountOrPreset() {
 		return nil, errors.New(agentSpawnCountRequiredMessage)
 	}
+	if err := req.validateCounts(); err != nil {
+		return nil, err
+	}
 	var readyTimeout time.Duration
 	if req.ReadyTimeout != "" {
 		var err error
@@ -464,7 +467,7 @@ func (s *Server) jobSwarmSpawn(ctx context.Context, params map[string]interface{
 		RequireReservation:  req.RequireReservation,
 		ReservationPaths:    req.ReservationPaths,
 	}
-	if req.PiCount != 0 {
+	if req.PiCount != 0 || strings.TrimSpace(req.PiModel) != "" || strings.TrimSpace(req.PiReasoningEffort) != "" {
 		opts.PluginAgents = map[string]robot.PluginSpawnSpec{
 			"pi": {
 				Count:           req.PiCount,

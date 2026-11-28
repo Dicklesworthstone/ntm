@@ -118,8 +118,8 @@ func (f *fakeCoordinatorReservationClient) RenewReservations(ctx context.Context
 
 func newAssignmentHeartbeatTestCoordinator(t *testing.T) (*SessionCoordinator, *assignmentstore.AssignmentStore, *fakeCoordinatorReservationClient) {
 	t.Helper()
-	t.Setenv("HOME", t.TempDir())
-	const session, beadID, owner, paneID = "lease-heartbeat", "ntm-heartbeat", "BlueLake", "%94"
+	session := testSessionName(t, "lease-heartbeat")
+	const beadID, owner, paneID = "ntm-heartbeat", "BlueLake", "%94"
 	projectDir := t.TempDir()
 	expiresAt := time.Now().UTC().Add(2 * time.Minute)
 	store := assignmentstore.NewStore(session)

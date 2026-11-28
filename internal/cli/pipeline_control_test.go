@@ -360,107 +360,353 @@ func registerKeyedPipelineRecoveryCase(t *testing.T, sharedRoot, subRoot, sessio
 	return logPath
 }
 
-func TestPipelineRecoverAcceptsUncertainDeliveryThenResumesWithoutResending(t *testing.T) {
+func TestPipelineRecoveryKeyedTmux(t *testing.T) {
 	sharedRoot := installKeyedPipelineRecoveryTmux(t)
-	for i, kind := range []string{"prompt", "template"} {
-		i, kind := i, kind
-		t.Run(kind, func(t *testing.T) {
-			t.Parallel()
-			root := t.TempDir()
-			session := "delivery-accept-" + kind
-			paneID := fmt.Sprintf("%%%d", 170+i)
-			prior := pipelineAgentDeliveryCheckpointIn(t, root, session, paneID, kind, true)
-			receipt := prior.AgentDeliveries["agent"]
-			logPath := registerKeyedPipelineRecoveryCase(t, sharedRoot, root, session, paneID, "2718", receipt.BeforeOutput+"\nFRESH-ANSWER\n")
-			path := filepath.Join(root, ".ntm", "pipelines", prior.RunID+".json")
-			before, err := os.ReadFile(path)
-			if err != nil {
-				t.Fatal(err)
-			}
-			raw, err := executePipelineRecoveryCommandIn(t, root, true, prior.RunID)
-			if err != nil {
-				t.Fatalf("inspect: %v %s", err, raw)
-			}
-			var inspection struct {
-				Success    bool                                  `json:"success"`
-				Deliveries []pipeline.AgentDeliveryRecoveryEntry `json:"deliveries"`
-			}
-			if err := json.Unmarshal([]byte(raw), &inspection); err != nil || !inspection.Success || len(inspection.Deliveries) != 1 {
-				t.Fatalf("invalid inspection: %s %v", raw, err)
-			}
-			entry := inspection.Deliveries[0]
-			if entry.StepID != "agent" || entry.Status != "sending" || entry.PaneID != paneID || entry.PanePID != 2718 || entry.ReceiptToken == "" {
-				t.Fatalf("inspection lost exact delivery identity: %+v", entry)
-			}
-			if strings.Contains(raw, "OLD-ANSWER") || strings.Contains(raw, "FRESH-ANSWER") || strings.Contains(raw, "Work on this") {
-				t.Fatalf("inspection exposed prompt/transcript: %s", raw)
-			}
-			if after, err := os.ReadFile(path); err != nil || !bytes.Equal(before, after) {
-				t.Fatal("inspection changed execution state")
-			}
-			args := []string{prior.RunID, "--step-id", "agent", "--receipt", entry.ReceiptToken, "--accept-delivery", "--reason", "Observed the original agent answer the submitted request"}
-			raw, err = executePipelineRecoveryCommandIn(t, root, true, args...)
-			if err != nil {
-				t.Fatalf("accept: %v %s", err, raw)
-			}
-			var accepted struct {
-				Success  bool                                `json:"success"`
-				Replayed bool                                `json:"replayed"`
-				Delivery pipeline.AgentDeliveryRecoveryEntry `json:"delivery"`
-			}
-			if err := json.Unmarshal([]byte(raw), &accepted); err != nil || !accepted.Success || accepted.Replayed || accepted.Delivery.Status != "delivered" {
-				t.Fatalf("invalid acceptance: %s %v", raw, err)
-			}
-			if accepted.Delivery.ResolutionReason != args[len(args)-1] || accepted.Delivery.ResolutionAction != "accept" || accepted.Delivery.ResolvedAt.IsZero() {
-				t.Fatalf("acceptance lacks operator evidence: %+v", accepted)
-			}
-			afterAcceptance, err := pipeline.LoadState(root, prior.RunID)
-			if err != nil || afterAcceptance.Status != prior.Status || afterAcceptance.Steps["consume"].Status == pipeline.StatusCompleted {
-				t.Fatalf("acceptance ran the pipeline: %+v %v", afterAcceptance, err)
-			}
-			if got := afterAcceptance.AgentDeliveries["agent"]; got.BeforeOutput != receipt.BeforeOutput || got.Output != receipt.Output || got.StartedAt != receipt.StartedAt {
-				t.Fatalf("acceptance changed original response evidence: %+v", got)
-			}
-			raw, err = executePipelineRecoveryCommandIn(t, root, true, args...)
-			if err != nil || json.Unmarshal([]byte(raw), &accepted) != nil || !accepted.Replayed {
-				t.Fatalf("same decision did not replay: %v %s", err, raw)
-			}
-			cmd := newPipelineResumeCmd()
-			var resumeOut bytes.Buffer
-			cmd.SetArgs([]string{prior.RunID})
-			cmd.SetOut(&resumeOut)
-			cmd.SetErr(io.Discard)
-			ctx, cancel := context.WithTimeout(pipelineTestContext(context.Background(), root, true, ""), 15*time.Second)
-			defer cancel()
-			err = cmd.ExecuteContext(ctx)
-			raw = resumeOut.String()
-			if err != nil {
-				t.Fatalf("resume accepted delivery: %v %s", err, raw)
-			}
-			final, err := pipeline.LoadState(root, prior.RunID)
-			if err != nil || final.Status != pipeline.StatusCompleted {
-				t.Fatalf("resume did not complete: %+v %v", final, err)
-			}
-			for _, step := range []string{"agent", "consume"} {
-				if got := strings.TrimSpace(final.Steps[step].Output); got != "FRESH-ANSWER" {
-					t.Fatalf("step %s lost original response or reused stale output: %q", step, got)
+
+	t.Run("RecoverAcceptsUncertainDeliveryThenResumesWithoutResending", func(t *testing.T) {
+		t.Parallel()
+		for i, kind := range []string{"prompt", "template"} {
+			i, kind := i, kind
+			t.Run(kind, func(t *testing.T) {
+				t.Parallel()
+				root := t.TempDir()
+				session := "delivery-accept-" + kind
+				paneID := fmt.Sprintf("%%%d", 170+i)
+				prior := pipelineAgentDeliveryCheckpointIn(t, root, session, paneID, kind, true)
+				receipt := prior.AgentDeliveries["agent"]
+				logPath := registerKeyedPipelineRecoveryCase(t, sharedRoot, root, session, paneID, "2718", receipt.BeforeOutput+"\nFRESH-ANSWER\n")
+				path := filepath.Join(root, ".ntm", "pipelines", prior.RunID+".json")
+				before, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
 				}
-			}
-			raw, err = executePipelineRecoveryCommandIn(t, root, true, args...)
-			if err != nil || json.Unmarshal([]byte(raw), &accepted) != nil || !accepted.Replayed || accepted.Delivery.Status != "completed" {
-				t.Fatalf("completed decision did not replay: %v %s", err, raw)
-			}
-			calls, err := os.ReadFile(logPath)
-			if err != nil || !strings.Contains(string(calls), "capture-pane") {
-				t.Fatalf("original pane was not observed: %s %v", calls, err)
-			}
-			for _, transport := range []string{"load-buffer", "paste-buffer", "send-keys"} {
-				if strings.Contains(string(calls), transport) {
-					t.Fatalf("recovery repeated %s: %s", transport, calls)
+				raw, err := executePipelineRecoveryCommandIn(t, root, true, prior.RunID)
+				if err != nil {
+					t.Fatalf("inspect: %v %s", err, raw)
 				}
+				var inspection struct {
+					Success    bool                                  `json:"success"`
+					Deliveries []pipeline.AgentDeliveryRecoveryEntry `json:"deliveries"`
+				}
+				if err := json.Unmarshal([]byte(raw), &inspection); err != nil || !inspection.Success || len(inspection.Deliveries) != 1 {
+					t.Fatalf("invalid inspection: %s %v", raw, err)
+				}
+				entry := inspection.Deliveries[0]
+				if entry.StepID != "agent" || entry.Status != "sending" || entry.PaneID != paneID || entry.PanePID != 2718 || entry.ReceiptToken == "" {
+					t.Fatalf("inspection lost exact delivery identity: %+v", entry)
+				}
+				if strings.Contains(raw, "OLD-ANSWER") || strings.Contains(raw, "FRESH-ANSWER") || strings.Contains(raw, "Work on this") {
+					t.Fatalf("inspection exposed prompt/transcript: %s", raw)
+				}
+				if after, err := os.ReadFile(path); err != nil || !bytes.Equal(before, after) {
+					t.Fatal("inspection changed execution state")
+				}
+				args := []string{prior.RunID, "--step-id", "agent", "--receipt", entry.ReceiptToken, "--accept-delivery", "--reason", "Observed the original agent answer the submitted request"}
+				raw, err = executePipelineRecoveryCommandIn(t, root, true, args...)
+				if err != nil {
+					t.Fatalf("accept: %v %s", err, raw)
+				}
+				var accepted struct {
+					Success  bool                                `json:"success"`
+					Replayed bool                                `json:"replayed"`
+					Delivery pipeline.AgentDeliveryRecoveryEntry `json:"delivery"`
+				}
+				if err := json.Unmarshal([]byte(raw), &accepted); err != nil || !accepted.Success || accepted.Replayed || accepted.Delivery.Status != "delivered" {
+					t.Fatalf("invalid acceptance: %s %v", raw, err)
+				}
+				if accepted.Delivery.ResolutionReason != args[len(args)-1] || accepted.Delivery.ResolutionAction != "accept" || accepted.Delivery.ResolvedAt.IsZero() {
+					t.Fatalf("acceptance lacks operator evidence: %+v", accepted)
+				}
+				afterAcceptance, err := pipeline.LoadState(root, prior.RunID)
+				if err != nil || afterAcceptance.Status != prior.Status || afterAcceptance.Steps["consume"].Status == pipeline.StatusCompleted {
+					t.Fatalf("acceptance ran the pipeline: %+v %v", afterAcceptance, err)
+				}
+				if got := afterAcceptance.AgentDeliveries["agent"]; got.BeforeOutput != receipt.BeforeOutput || got.Output != receipt.Output || got.StartedAt != receipt.StartedAt {
+					t.Fatalf("acceptance changed original response evidence: %+v", got)
+				}
+				raw, err = executePipelineRecoveryCommandIn(t, root, true, args...)
+				if err != nil || json.Unmarshal([]byte(raw), &accepted) != nil || !accepted.Replayed {
+					t.Fatalf("same decision did not replay: %v %s", err, raw)
+				}
+				cmd := newPipelineResumeCmd()
+				var resumeOut bytes.Buffer
+				cmd.SetArgs([]string{prior.RunID})
+				cmd.SetOut(&resumeOut)
+				cmd.SetErr(io.Discard)
+				ctx, cancel := context.WithTimeout(pipelineTestContext(context.Background(), root, true, ""), 15*time.Second)
+				defer cancel()
+				err = cmd.ExecuteContext(ctx)
+				raw = resumeOut.String()
+				if err != nil {
+					t.Fatalf("resume accepted delivery: %v %s", err, raw)
+				}
+				final, err := pipeline.LoadState(root, prior.RunID)
+				if err != nil || final.Status != pipeline.StatusCompleted {
+					t.Fatalf("resume did not complete: %+v %v", final, err)
+				}
+				for _, step := range []string{"agent", "consume"} {
+					if got := strings.TrimSpace(final.Steps[step].Output); got != "FRESH-ANSWER" {
+						t.Fatalf("step %s lost original response or reused stale output: %q", step, got)
+					}
+				}
+				raw, err = executePipelineRecoveryCommandIn(t, root, true, args...)
+				if err != nil || json.Unmarshal([]byte(raw), &accepted) != nil || !accepted.Replayed || accepted.Delivery.Status != "completed" {
+					t.Fatalf("completed decision did not replay: %v %s", err, raw)
+				}
+				calls, err := os.ReadFile(logPath)
+				if err != nil || !strings.Contains(string(calls), "capture-pane") {
+					t.Fatalf("original pane was not observed: %s %v", calls, err)
+				}
+				for _, transport := range []string{"load-buffer", "paste-buffer", "send-keys"} {
+					if strings.Contains(string(calls), transport) {
+						t.Fatalf("recovery repeated %s: %s", transport, calls)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("RecoverFailureFallbackResumesWithoutRepeatingEffects", func(t *testing.T) {
+		t.Parallel()
+		for i, nested := range []bool{false, true} {
+			i, nested := i, nested
+			t.Run(fmt.Sprintf("nested_branch=%t", nested), func(t *testing.T) {
+				t.Parallel()
+				root := t.TempDir()
+				session := fmt.Sprintf("delivery-fallback-%t", nested)
+				paneID := fmt.Sprintf("%%%d", 210+i)
+				template := filepath.Join(root, "fallback.md")
+				if err := os.WriteFile(template, []byte("Recover the original failed request"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				work := pipeline.Step{ID: "work", Command: "printf 'once\\n' >> work-effects; exit 7",
+					OnFailure: pipeline.OnFailureSpec{Fallback: map[string]interface{}{
+						"pane": 1, "template": template, "wait": "none", "suppress_failure": true,
+					}},
+				}
+				body, commandID := work, "work"
+				if nested {
+					body = pipeline.Step{ID: "choose", Branch: "selected", Branches: map[string]interface{}{"selected": []pipeline.Step{work}}}
+					commandID = "choose_work"
+				}
+				body.DependsOn = []string{"prefix"}
+				workflow := &pipeline.Workflow{SchemaVersion: pipeline.SchemaVersion, Name: "fallback-recovery", Steps: []pipeline.Step{
+					{ID: "prefix", Command: "printf 'once\\n' >> prefix-effects"}, body,
+					{ID: "consume", Command: "printf 'once\\n' >> dependent-effects", DependsOn: []string{body.ID}},
+				}}
+				frozen, snapshot, err := pipeline.SnapshotWorkflow(context.Background(), root, workflow)
+				if err != nil {
+					t.Fatal(err)
+				}
+				mock := pipeline.NewMockTmuxClient(tmux.Pane{ID: paneID, Index: 1, NTMIndex: 1, PID: 2718, Type: tmux.AgentClaude, Width: 120, Height: 40})
+				t.Cleanup(mock.Reset)
+				if err := mock.SetPaneOutput(paneID, "ORIGINAL-BOUNDARY\n"); err != nil {
+					t.Fatal(err)
+				}
+				mock.SetSubmissionVerifier(func(_, _, _ string) error { return errors.New("fallback acknowledgment was lost") })
+				cfg := pipeline.DefaultExecutorConfig(session)
+				cfg.ProjectDir, cfg.WorkflowFile, cfg.RunID = root, snapshot, pipeline.GenerateRunID()
+				executor := pipeline.NewExecutor(cfg)
+				executor.SetTmuxClient(mock)
+				ctx, cancel := context.WithTimeout(pipelineTestContext(context.Background(), root, true, ""), 15*time.Second)
+				defer cancel()
+				initial, runErr := executor.Run(ctx, frozen, nil, nil)
+				if runErr == nil || initial == nil || initial.Status != pipeline.StatusFailed {
+					t.Fatalf("ambiguous fallback did not fail the original attempt: %+v %v", initial, runErr)
+				}
+				fallbackID := commandID + ".on_failure"
+				prior, err := pipeline.LoadState(root, cfg.RunID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				delivery := prior.AgentDeliveries[fallbackID]
+				if delivery.Status != "sending" || prior.CommandExecutions[commandID].Status != "settled" || prior.CommandExecutions[commandID].Result.Status != pipeline.StatusFailed {
+					t.Fatalf("fixture lacks native failure and ambiguous fallback evidence: command=%+v delivery=%+v", prior.CommandExecutions[commandID], delivery)
+				}
+				history, err := mock.PasteHistory(paneID)
+				if err != nil || len(history) != 1 || len(mock.VerificationHistory()) != 1 {
+					t.Fatalf("fallback was not submitted once: pastes=%+v verifications=%+v error=%v", history, mock.VerificationHistory(), err)
+				}
+				commandBefore, err := json.Marshal(prior.CommandExecutions[commandID])
+				if err != nil {
+					t.Fatal(err)
+				}
+				prefixBefore, err := json.Marshal(prior.CommandExecutions["prefix"])
+				if err != nil {
+					t.Fatal(err)
+				}
+				logPath := registerKeyedPipelineRecoveryCase(t, sharedRoot, root, session, paneID, "2718", delivery.BeforeOutput+"\nRECOVERY-ANSWER\n")
+				statePath := filepath.Join(root, ".ntm", "pipelines", cfg.RunID+".json")
+				before, err := os.ReadFile(statePath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				resume := func() (string, error) {
+					cmd := newPipelineResumeCmd()
+					var resumeOut bytes.Buffer
+					cmd.SetArgs([]string{cfg.RunID})
+					cmd.SetOut(&resumeOut)
+					cmd.SetErr(io.Discard)
+					err := cmd.ExecuteContext(ctx)
+					return resumeOut.String(), err
+				}
+				if raw, err := resume(); err == nil {
+					t.Fatalf("ordinary resume accepted an ambiguous fallback: %s", raw)
+				}
+				if after, err := os.ReadFile(statePath); err != nil || !bytes.Equal(before, after) {
+					effects, _ := os.ReadFile(filepath.Join(root, "work-effects"))
+					t.Fatalf("refused resume changed the original recovery evidence; native effects=%q", effects)
+				}
+				raw, err := executePipelineRecoveryCommandIn(t, root, true, cfg.RunID)
+				var inspection struct {
+					Success    bool                                  `json:"success"`
+					Deliveries []pipeline.AgentDeliveryRecoveryEntry `json:"deliveries"`
+				}
+				if err != nil || json.Unmarshal([]byte(raw), &inspection) != nil || !inspection.Success || len(inspection.Deliveries) != 1 || inspection.Deliveries[0].StepID != fallbackID {
+					t.Fatalf("fallback inspection lost its runtime owner: %s %v", raw, err)
+				}
+				entry := inspection.Deliveries[0]
+				args := []string{cfg.RunID, "--accept-delivery", "--step-id", fallbackID, "--receipt", entry.ReceiptToken, "--reason", "Observed the original fallback request reach its recorded agent"}
+				raw, err = executePipelineRecoveryCommandIn(t, root, true, args...)
+				var accepted struct {
+					Success  bool                                `json:"success"`
+					Replayed bool                                `json:"replayed"`
+					Delivery pipeline.AgentDeliveryRecoveryEntry `json:"delivery"`
+				}
+				if err != nil || json.Unmarshal([]byte(raw), &accepted) != nil || !accepted.Success || accepted.Replayed || accepted.Delivery.Status != "delivered" {
+					t.Fatalf("public recovery refused the owned fallback: %s %v", raw, err)
+				}
+				if _, err := os.Stat(filepath.Join(root, "dependent-effects")); !os.IsNotExist(err) {
+					t.Fatalf("acceptance dispatched dependent work: %v", err)
+				}
+				if raw, err := resume(); err != nil {
+					t.Fatalf("accepted fallback did not resume: %s %v", raw, err)
+				}
+				final, err := pipeline.LoadState(root, cfg.RunID)
+				if err != nil || final.Status != pipeline.StatusCompleted || final.Steps["consume"].Status != pipeline.StatusCompleted || final.AgentDeliveries[fallbackID].Status != "completed" {
+					t.Fatalf("accepted fallback did not complete original work: %+v %v", final, err)
+				}
+				commandAfter, err := json.Marshal(final.CommandExecutions[commandID])
+				if err != nil || !bytes.Equal(commandBefore, commandAfter) {
+					t.Fatal("resuming the fallback replaced its original native command receipt")
+				}
+				prefixAfter, err := json.Marshal(final.CommandExecutions["prefix"])
+				if err != nil || !bytes.Equal(prefixBefore, prefixAfter) {
+					t.Fatal("resuming the fallback replaced its completed predecessor receipt")
+				}
+				for _, name := range []string{"work-effects", "prefix-effects", "dependent-effects"} {
+					if data, err := os.ReadFile(filepath.Join(root, name)); err != nil || string(data) != "once\n" {
+						t.Fatalf("%s was lost or repeated: %q %v", name, data, err)
+					}
+				}
+				raw, err = executePipelineRecoveryCommandIn(t, root, true, args...)
+				if err != nil || json.Unmarshal([]byte(raw), &accepted) != nil || !accepted.Replayed || accepted.Delivery.Status != "completed" {
+					t.Fatalf("completed fallback decision did not replay: %s %v", raw, err)
+				}
+				calls, err := os.ReadFile(logPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, transport := range []string{"load-buffer", "paste-buffer", "send-keys"} {
+					if strings.Contains(string(calls), transport) {
+						t.Fatalf("fallback recovery repeated %s: %s", transport, calls)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("ResumeRecoversConfirmedAgentDeliveryWithoutResending", func(t *testing.T) {
+		t.Parallel()
+		for i, kind := range []string{"prompt", "template"} {
+			i, kind := i, kind
+			t.Run(kind, func(t *testing.T) {
+				t.Parallel()
+				root := t.TempDir()
+				session := "delivery-confirmed-" + kind
+				paneID := fmt.Sprintf("%%%d", 190+i)
+				prior := pipelineAgentDeliveryCheckpointIn(t, root, session, paneID, kind, false)
+				logPath := registerKeyedPipelineRecoveryCase(t, sharedRoot, root, session, paneID, "2718", prior.AgentDeliveries["agent"].BeforeOutput+"\nFRESH-ANSWER\n")
+				cmd := newPipelineResumeCmd()
+				var resumeOut bytes.Buffer
+				cmd.SetArgs([]string{prior.RunID})
+				cmd.SetOut(&resumeOut)
+				cmd.SetErr(io.Discard)
+				ctx, cancel := context.WithTimeout(pipelineTestContext(context.Background(), root, true, ""), 15*time.Second)
+				defer cancel()
+				err := cmd.ExecuteContext(ctx)
+				raw := resumeOut.String()
+				if err != nil {
+					t.Fatalf("public resume failed: %v %s", err, raw)
+				}
+				var response struct {
+					Success bool   `json:"success"`
+					Status  string `json:"status"`
+				}
+				if err := json.Unmarshal([]byte(raw), &response); err != nil || !response.Success || response.Status != "completed" {
+					t.Fatalf("public resume result = %s, %v", raw, err)
+				}
+				final, err := pipeline.LoadState(root, prior.RunID)
+				if err != nil || final.Status != pipeline.StatusCompleted {
+					t.Fatalf("resume did not persist completion: %+v %v", final, err)
+				}
+				for _, stepID := range []string{"agent", "consume"} {
+					if got := strings.TrimSpace(final.Steps[stepID].Output); got != "FRESH-ANSWER" {
+						t.Fatalf("%s used stale or missing response: %q", stepID, got)
+					}
+				}
+				if receipt := final.AgentDeliveries["agent"]; receipt.Status != "completed" || receipt.DeliveredAt != prior.AgentDeliveries["agent"].DeliveredAt {
+					t.Fatalf("resume did not complete the original delivery: %+v", receipt)
+				}
+				calls, err := os.ReadFile(logPath)
+				if err != nil || !strings.Contains(string(calls), "capture-pane") {
+					t.Fatalf("public resume did not observe original pane: %s %v", calls, err)
+				}
+				for _, transport := range []string{"load-buffer", "paste-buffer", "send-keys"} {
+					if strings.Contains(string(calls), transport) {
+						t.Fatalf("public resume repeated transport %s: %s", transport, calls)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("ResumeRejectsReplacedAgentProcessWithoutResending", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		const (
+			session = "delivery-replaced-pid"
+			paneID  = "%230"
+		)
+		prior := pipelineAgentDeliveryCheckpointIn(t, root, session, paneID, "prompt", false)
+		receipt := prior.AgentDeliveries["agent"]
+		logPath := registerKeyedPipelineRecoveryCase(t, sharedRoot, root, session, paneID, "2719", receipt.BeforeOutput+"\nFRESH-ANSWER\n")
+		cmd := newPipelineResumeCmd()
+		var resumeOut bytes.Buffer
+		cmd.SetArgs([]string{prior.RunID})
+		cmd.SetOut(&resumeOut)
+		cmd.SetErr(io.Discard)
+		ctx, cancel := context.WithTimeout(pipelineTestContext(context.Background(), root, true, ""), 10*time.Second)
+		defer cancel()
+		err := cmd.ExecuteContext(ctx)
+		raw := resumeOut.String()
+		if err == nil || !strings.Contains(raw+err.Error(), "changed process lifetime") {
+			t.Fatalf("replaced process was not rejected: %v %s", err, raw)
+		}
+		final, err := pipeline.LoadState(root, prior.RunID)
+		if err != nil || final.AgentDeliveries["agent"] != receipt || final.Steps["consume"].Status == pipeline.StatusCompleted {
+			t.Fatalf("rejected recovery lost evidence or ran downstream work: %+v %v", final, err)
+		}
+		calls, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, transport := range []string{"load-buffer", "paste-buffer", "send-keys"} {
+			if strings.Contains(string(calls), transport) {
+				t.Fatalf("replaced process received %s: %s", transport, calls)
 			}
-		})
-	}
+		}
+	})
 }
 
 func TestPipelineRecoverRefusesIncompleteDecisionFlags(t *testing.T) {
@@ -482,156 +728,6 @@ func TestPipelineRecoverRefusesIncompleteDecisionFlags(t *testing.T) {
 		if err == nil || !errors.Is(err, errJSONFailure) || json.Unmarshal([]byte(raw), &out) != nil || out.Success || out.Code != "RECOVERY_REFUSED" {
 			t.Fatalf("incomplete decision %v did not fail visibly: %s %v", flags, raw, err)
 		}
-	}
-}
-
-func TestPipelineRecoverFailureFallbackResumesWithoutRepeatingEffects(t *testing.T) {
-	sharedRoot := installKeyedPipelineRecoveryTmux(t)
-	for i, nested := range []bool{false, true} {
-		i, nested := i, nested
-		t.Run(fmt.Sprintf("nested_branch=%t", nested), func(t *testing.T) {
-			t.Parallel()
-			root := t.TempDir()
-			session := fmt.Sprintf("delivery-fallback-%t", nested)
-			paneID := fmt.Sprintf("%%%d", 210+i)
-			template := filepath.Join(root, "fallback.md")
-			if err := os.WriteFile(template, []byte("Recover the original failed request"), 0600); err != nil {
-				t.Fatal(err)
-			}
-			work := pipeline.Step{ID: "work", Command: "printf 'once\\n' >> work-effects; exit 7",
-				OnFailure: pipeline.OnFailureSpec{Fallback: map[string]interface{}{
-					"pane": 1, "template": template, "wait": "none", "suppress_failure": true,
-				}},
-			}
-			body, commandID := work, "work"
-			if nested {
-				body = pipeline.Step{ID: "choose", Branch: "selected", Branches: map[string]interface{}{"selected": []pipeline.Step{work}}}
-				commandID = "choose_work"
-			}
-			body.DependsOn = []string{"prefix"}
-			workflow := &pipeline.Workflow{SchemaVersion: pipeline.SchemaVersion, Name: "fallback-recovery", Steps: []pipeline.Step{
-				{ID: "prefix", Command: "printf 'once\\n' >> prefix-effects"}, body,
-				{ID: "consume", Command: "printf 'once\\n' >> dependent-effects", DependsOn: []string{body.ID}},
-			}}
-			frozen, snapshot, err := pipeline.SnapshotWorkflow(context.Background(), root, workflow)
-			if err != nil {
-				t.Fatal(err)
-			}
-			mock := pipeline.NewMockTmuxClient(tmux.Pane{ID: paneID, Index: 1, NTMIndex: 1, PID: 2718, Type: tmux.AgentClaude, Width: 120, Height: 40})
-			t.Cleanup(mock.Reset)
-			if err := mock.SetPaneOutput(paneID, "ORIGINAL-BOUNDARY\n"); err != nil {
-				t.Fatal(err)
-			}
-			mock.SetSubmissionVerifier(func(_, _, _ string) error { return errors.New("fallback acknowledgment was lost") })
-			cfg := pipeline.DefaultExecutorConfig(session)
-			cfg.ProjectDir, cfg.WorkflowFile, cfg.RunID = root, snapshot, pipeline.GenerateRunID()
-			executor := pipeline.NewExecutor(cfg)
-			executor.SetTmuxClient(mock)
-			ctx, cancel := context.WithTimeout(pipelineTestContext(context.Background(), root, true, ""), 15*time.Second)
-			defer cancel()
-			initial, runErr := executor.Run(ctx, frozen, nil, nil)
-			if runErr == nil || initial == nil || initial.Status != pipeline.StatusFailed {
-				t.Fatalf("ambiguous fallback did not fail the original attempt: %+v %v", initial, runErr)
-			}
-			fallbackID := commandID + ".on_failure"
-			prior, err := pipeline.LoadState(root, cfg.RunID)
-			if err != nil {
-				t.Fatal(err)
-			}
-			delivery := prior.AgentDeliveries[fallbackID]
-			if delivery.Status != "sending" || prior.CommandExecutions[commandID].Status != "settled" || prior.CommandExecutions[commandID].Result.Status != pipeline.StatusFailed {
-				t.Fatalf("fixture lacks native failure and ambiguous fallback evidence: command=%+v delivery=%+v", prior.CommandExecutions[commandID], delivery)
-			}
-			history, err := mock.PasteHistory(paneID)
-			if err != nil || len(history) != 1 || len(mock.VerificationHistory()) != 1 {
-				t.Fatalf("fallback was not submitted once: pastes=%+v verifications=%+v error=%v", history, mock.VerificationHistory(), err)
-			}
-			commandBefore, err := json.Marshal(prior.CommandExecutions[commandID])
-			if err != nil {
-				t.Fatal(err)
-			}
-			prefixBefore, err := json.Marshal(prior.CommandExecutions["prefix"])
-			if err != nil {
-				t.Fatal(err)
-			}
-			logPath := registerKeyedPipelineRecoveryCase(t, sharedRoot, root, session, paneID, "2718", delivery.BeforeOutput+"\nRECOVERY-ANSWER\n")
-			statePath := filepath.Join(root, ".ntm", "pipelines", cfg.RunID+".json")
-			before, err := os.ReadFile(statePath)
-			if err != nil {
-				t.Fatal(err)
-			}
-			resume := func() (string, error) {
-				cmd := newPipelineResumeCmd()
-				var resumeOut bytes.Buffer
-				cmd.SetArgs([]string{cfg.RunID})
-				cmd.SetOut(&resumeOut)
-				cmd.SetErr(io.Discard)
-				err := cmd.ExecuteContext(ctx)
-				return resumeOut.String(), err
-			}
-			if raw, err := resume(); err == nil {
-				t.Fatalf("ordinary resume accepted an ambiguous fallback: %s", raw)
-			}
-			if after, err := os.ReadFile(statePath); err != nil || !bytes.Equal(before, after) {
-				effects, _ := os.ReadFile(filepath.Join(root, "work-effects"))
-				t.Fatalf("refused resume changed the original recovery evidence; native effects=%q", effects)
-			}
-			raw, err := executePipelineRecoveryCommandIn(t, root, true, cfg.RunID)
-			var inspection struct {
-				Success    bool                                  `json:"success"`
-				Deliveries []pipeline.AgentDeliveryRecoveryEntry `json:"deliveries"`
-			}
-			if err != nil || json.Unmarshal([]byte(raw), &inspection) != nil || !inspection.Success || len(inspection.Deliveries) != 1 || inspection.Deliveries[0].StepID != fallbackID {
-				t.Fatalf("fallback inspection lost its runtime owner: %s %v", raw, err)
-			}
-			entry := inspection.Deliveries[0]
-			args := []string{cfg.RunID, "--accept-delivery", "--step-id", fallbackID, "--receipt", entry.ReceiptToken, "--reason", "Observed the original fallback request reach its recorded agent"}
-			raw, err = executePipelineRecoveryCommandIn(t, root, true, args...)
-			var accepted struct {
-				Success  bool                                `json:"success"`
-				Replayed bool                                `json:"replayed"`
-				Delivery pipeline.AgentDeliveryRecoveryEntry `json:"delivery"`
-			}
-			if err != nil || json.Unmarshal([]byte(raw), &accepted) != nil || !accepted.Success || accepted.Replayed || accepted.Delivery.Status != "delivered" {
-				t.Fatalf("public recovery refused the owned fallback: %s %v", raw, err)
-			}
-			if _, err := os.Stat(filepath.Join(root, "dependent-effects")); !os.IsNotExist(err) {
-				t.Fatalf("acceptance dispatched dependent work: %v", err)
-			}
-			if raw, err := resume(); err != nil {
-				t.Fatalf("accepted fallback did not resume: %s %v", raw, err)
-			}
-			final, err := pipeline.LoadState(root, cfg.RunID)
-			if err != nil || final.Status != pipeline.StatusCompleted || final.Steps["consume"].Status != pipeline.StatusCompleted || final.AgentDeliveries[fallbackID].Status != "completed" {
-				t.Fatalf("accepted fallback did not complete original work: %+v %v", final, err)
-			}
-			commandAfter, err := json.Marshal(final.CommandExecutions[commandID])
-			if err != nil || !bytes.Equal(commandBefore, commandAfter) {
-				t.Fatal("resuming the fallback replaced its original native command receipt")
-			}
-			prefixAfter, err := json.Marshal(final.CommandExecutions["prefix"])
-			if err != nil || !bytes.Equal(prefixBefore, prefixAfter) {
-				t.Fatal("resuming the fallback replaced its completed predecessor receipt")
-			}
-			for _, name := range []string{"work-effects", "prefix-effects", "dependent-effects"} {
-				if data, err := os.ReadFile(filepath.Join(root, name)); err != nil || string(data) != "once\n" {
-					t.Fatalf("%s was lost or repeated: %q %v", name, data, err)
-				}
-			}
-			raw, err = executePipelineRecoveryCommandIn(t, root, true, args...)
-			if err != nil || json.Unmarshal([]byte(raw), &accepted) != nil || !accepted.Replayed || accepted.Delivery.Status != "completed" {
-				t.Fatalf("completed fallback decision did not replay: %s %v", raw, err)
-			}
-			calls, err := os.ReadFile(logPath)
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, transport := range []string{"load-buffer", "paste-buffer", "send-keys"} {
-				if strings.Contains(string(calls), transport) {
-					t.Fatalf("fallback recovery repeated %s: %s", transport, calls)
-				}
-			}
-		})
 	}
 }
 
@@ -693,96 +789,6 @@ esac
 		tmux.DefaultClient = oldClient
 	})
 	return logPath
-}
-
-func TestPipelineResumeRecoversConfirmedAgentDeliveryWithoutResending(t *testing.T) {
-	sharedRoot := installKeyedPipelineRecoveryTmux(t)
-	for i, kind := range []string{"prompt", "template"} {
-		i, kind := i, kind
-		t.Run(kind, func(t *testing.T) {
-			t.Parallel()
-			root := t.TempDir()
-			session := "delivery-confirmed-" + kind
-			paneID := fmt.Sprintf("%%%d", 190+i)
-			prior := pipelineAgentDeliveryCheckpointIn(t, root, session, paneID, kind, false)
-			logPath := registerKeyedPipelineRecoveryCase(t, sharedRoot, root, session, paneID, "2718", prior.AgentDeliveries["agent"].BeforeOutput+"\nFRESH-ANSWER\n")
-			cmd := newPipelineResumeCmd()
-			var resumeOut bytes.Buffer
-			cmd.SetArgs([]string{prior.RunID})
-			cmd.SetOut(&resumeOut)
-			cmd.SetErr(io.Discard)
-			ctx, cancel := context.WithTimeout(pipelineTestContext(context.Background(), root, true, ""), 15*time.Second)
-			defer cancel()
-			err := cmd.ExecuteContext(ctx)
-			raw := resumeOut.String()
-			if err != nil {
-				t.Fatalf("public resume failed: %v %s", err, raw)
-			}
-			var response struct {
-				Success bool   `json:"success"`
-				Status  string `json:"status"`
-			}
-			if err := json.Unmarshal([]byte(raw), &response); err != nil || !response.Success || response.Status != "completed" {
-				t.Fatalf("public resume result = %s, %v", raw, err)
-			}
-			final, err := pipeline.LoadState(root, prior.RunID)
-			if err != nil || final.Status != pipeline.StatusCompleted {
-				t.Fatalf("resume did not persist completion: %+v %v", final, err)
-			}
-			for _, stepID := range []string{"agent", "consume"} {
-				if got := strings.TrimSpace(final.Steps[stepID].Output); got != "FRESH-ANSWER" {
-					t.Fatalf("%s used stale or missing response: %q", stepID, got)
-				}
-			}
-			if receipt := final.AgentDeliveries["agent"]; receipt.Status != "completed" || receipt.DeliveredAt != prior.AgentDeliveries["agent"].DeliveredAt {
-				t.Fatalf("resume did not complete the original delivery: %+v", receipt)
-			}
-			calls, err := os.ReadFile(logPath)
-			if err != nil || !strings.Contains(string(calls), "capture-pane") {
-				t.Fatalf("public resume did not observe original pane: %s %v", calls, err)
-			}
-			for _, transport := range []string{"load-buffer", "paste-buffer", "send-keys"} {
-				if strings.Contains(string(calls), transport) {
-					t.Fatalf("public resume repeated transport %s: %s", transport, calls)
-				}
-			}
-		})
-	}
-}
-
-func TestPipelineResumeRejectsReplacedAgentProcessWithoutResending(t *testing.T) {
-	root := inPipelineControlProject(t)
-	prior := interruptedPipelineAgentDelivery(t, root, "prompt")
-	receipt := prior.AgentDeliveries["agent"]
-	logPath := pipelineRecoveryTmux(t, root, "2719", receipt.BeforeOutput+"\nFRESH-ANSWER\n")
-	oldJSON := jsonOutput
-	jsonOutput = true
-	t.Cleanup(func() { jsonOutput = oldJSON })
-	cmd := newPipelineResumeCmd()
-	var resumeOut bytes.Buffer
-	cmd.SetArgs([]string{prior.RunID})
-	cmd.SetOut(&resumeOut)
-	cmd.SetErr(io.Discard)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	err := cmd.ExecuteContext(ctx)
-	raw := resumeOut.String()
-	if err == nil || !strings.Contains(raw+err.Error(), "changed process lifetime") {
-		t.Fatalf("replaced process was not rejected: %v %s", err, raw)
-	}
-	final, err := pipeline.LoadState(root, prior.RunID)
-	if err != nil || final.AgentDeliveries["agent"] != receipt || final.Steps["consume"].Status == pipeline.StatusCompleted {
-		t.Fatalf("rejected recovery lost evidence or ran downstream work: %+v %v", final, err)
-	}
-	calls, err := os.ReadFile(logPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, transport := range []string{"load-buffer", "paste-buffer", "send-keys"} {
-		if strings.Contains(string(calls), transport) {
-			t.Fatalf("replaced process received %s: %s", transport, calls)
-		}
-	}
 }
 
 // Capture a genuine running command journal, then prevent its settlement write

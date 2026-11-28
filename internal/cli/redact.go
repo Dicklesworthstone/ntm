@@ -296,7 +296,7 @@ Examples:
 				if err != nil {
 					return fmt.Errorf("resolve --sender-token-file %q: %w", file, err)
 				}
-				b, err := os.ReadFile(p)
+				b, err := readBoundedPromptFile(p, "sender token file")
 				if err != nil {
 					return fmt.Errorf("read %q: %w", p, err)
 				}

@@ -10,9 +10,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -116,26 +119,133 @@ type Adapter struct {
 	connected bool
 }
 
-// NewAdapter creates a new Ollama adapter with default settings
-func NewAdapter() *Adapter {
-	return &Adapter{
-		client: &http.Client{
-			Timeout: DefaultTimeout,
+func isLoopbackHostname(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
+var (
+	sharedOllamaTransportOnce sync.Once
+	sharedOllamaTransport     atomic.Pointer[http.Transport]
+)
+
+func getOllamaHTTPTransport() *http.Transport {
+	sharedOllamaTransportOnce.Do(func() {
+		dialer := &net.Dialer{
+			Timeout:   10 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}
+		var transport *http.Transport
+		if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
+			transport = dt.Clone()
+		} else {
+			transport = &http.Transport{}
+		}
+		defaultProxy := transport.Proxy
+		transport.Proxy = func(req *http.Request) (*url.URL, error) {
+			if req != nil && req.URL != nil && isLoopbackHostname(req.URL.Hostname()) {
+				return nil, nil
+			}
+			if defaultProxy != nil {
+				return defaultProxy(req)
+			}
+			return nil, nil
+		}
+		transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			if isLoopbackHostname(host) {
+				ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+				if err != nil {
+					return nil, err
+				}
+				var lastErr error
+				for _, ipAddr := range ips {
+					if !ipAddr.IP.IsLoopback() {
+						return nil, fmt.Errorf("ollama loopback host %q resolved to non-loopback address %s", host, ipAddr.IP)
+					}
+					conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ipAddr.IP.String(), port))
+					if dialErr == nil {
+						return conn, nil
+					}
+					lastErr = dialErr
+				}
+				if lastErr != nil {
+					return nil, lastErr
+				}
+				return nil, fmt.Errorf("no loopback addresses resolved for %q", host)
+			}
+			return dialer.DialContext(ctx, network, addr)
+		}
+		sharedOllamaTransport.Store(transport)
+	})
+	return sharedOllamaTransport.Load()
+}
+
+func newOllamaHTTPClient() *http.Client {
+	return &http.Client{
+		Timeout:   DefaultTimeout,
+		Transport: getOllamaHTTPTransport(),
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
 		},
 	}
 }
 
+// NewAdapter creates a new Ollama adapter with default settings
+func NewAdapter() *Adapter {
+	return &Adapter{
+		client: newOllamaHTTPClient(),
+	}
+}
+
+func redactRawURL(raw string) string {
+	if p, err := url.Parse(raw); err == nil {
+		return p.Redacted()
+	}
+	if schemeIdx := strings.Index(raw, "://"); schemeIdx >= 0 {
+		rest := raw[schemeIdx+3:]
+		if atIdx := strings.Index(rest, "@"); atIdx >= 0 {
+			slashIdx := strings.IndexAny(rest, "/?#")
+			if slashIdx < 0 || atIdx < slashIdx {
+				return raw[:schemeIdx+3] + "REDACTED@" + rest[atIdx+1:]
+			}
+		}
+	}
+	return raw
+}
+
 // Connect establishes a connection to the Ollama server
 func (a *Adapter) Connect(host string) error {
+	host = strings.TrimSpace(host)
 	if host == "" {
 		host = DefaultHost
 	}
 
-	// Normalize host URL
-	host = strings.TrimSuffix(host, "/")
-	if !strings.HasPrefix(host, "http://") && !strings.HasPrefix(host, "https://") {
+	// Normalize host URL (wrap bare IPv6 literals like "::1" in brackets)
+	if !strings.Contains(host, "://") {
+		if ip := net.ParseIP(host); ip != nil && strings.Contains(host, ":") {
+			host = "[" + host + "]"
+		}
 		host = "http://" + host
 	}
+	parsed, err := url.Parse(host)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.Opaque != "" {
+		return fmt.Errorf("%w: invalid host URL %q", ErrConnectionFailed, redactRawURL(host))
+	}
+	if parsed.User != nil {
+		return fmt.Errorf("%w: host URL %q must not contain credentials", ErrConnectionFailed, parsed.Redacted())
+	}
+	if parsed.ForceQuery || parsed.RawQuery != "" || parsed.Fragment != "" || strings.ContainsAny(host, "?#") {
+		return fmt.Errorf("%w: host URL %q must not contain query or fragment", ErrConnectionFailed, parsed.Redacted())
+	}
+	host = strings.ToLower(parsed.Scheme) + "://" + parsed.Host + strings.TrimSuffix(parsed.EscapedPath(), "/")
 
 	// Test connection with a simple API call
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -155,6 +265,7 @@ func (a *Adapter) Connect(host string) error {
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("%w: server returned %d", ErrConnectionFailed, resp.StatusCode)
 	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 
 	a.mu.Lock()
 	a.host = host
@@ -232,10 +343,13 @@ type ollamaDeleteRequest struct {
 // ollamaPullResponse is a streaming response from /api/pull
 type ollamaPullResponse struct {
 	Status    string `json:"status"`
+	Error     string `json:"error,omitempty"`
 	Digest    string `json:"digest,omitempty"`
 	Total     int64  `json:"total,omitempty"`
 	Completed int64  `json:"completed,omitempty"`
 }
+
+const maxOllamaPullStreamBytes = 16 << 20 // 16 MiB cap for pull NDJSON progress metadata
 
 // ListModels returns all available models on the Ollama server
 func (a *Adapter) ListModels(ctx context.Context) ([]Model, error) {
@@ -316,8 +430,9 @@ func (a *Adapter) PullModelWithProgress(ctx context.Context, name string, onProg
 		return a.parseErrorResponse(resp)
 	}
 
-	// Read streaming response to completion
-	scanner := bufio.NewScanner(resp.Body)
+	// Read streaming response to completion (bounded to prevent unbounded metadata OOM)
+	limitedBody := &io.LimitedReader{R: resp.Body, N: maxOllamaPullStreamBytes + 1}
+	scanner := bufio.NewScanner(limitedBody)
 	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
 
 	var lastStatus string
@@ -326,6 +441,9 @@ func (a *Adapter) PullModelWithProgress(ctx context.Context, name string, onProg
 		case <-ctx.Done():
 			return ctx.Err()
 		default:
+		}
+		if limitedBody.N == 0 {
+			return fmt.Errorf("%w: pull progress stream exceeded %d-byte limit", ErrPullFailed, maxOllamaPullStreamBytes)
 		}
 
 		line := scanner.Bytes()
@@ -336,6 +454,9 @@ func (a *Adapter) PullModelWithProgress(ctx context.Context, name string, onProg
 		var pullResp ollamaPullResponse
 		if err := json.Unmarshal(line, &pullResp); err != nil {
 			continue // Skip malformed lines
+		}
+		if errMsg := strings.TrimSpace(pullResp.Error); errMsg != "" {
+			return fmt.Errorf("%w: %s", ErrPullFailed, errMsg)
 		}
 
 		lastStatus = pullResp.Status
@@ -355,6 +476,9 @@ func (a *Adapter) PullModelWithProgress(ctx context.Context, name string, onProg
 
 	if err := scanner.Err(); err != nil {
 		return fmt.Errorf("%w: stream error: %v", ErrPullFailed, err)
+	}
+	if limitedBody.N == 0 {
+		return fmt.Errorf("%w: pull progress stream exceeded %d-byte limit", ErrPullFailed, maxOllamaPullStreamBytes)
 	}
 
 	if lastStatus == "" {
@@ -402,6 +526,7 @@ func (a *Adapter) DeleteModel(ctx context.Context, name string) error {
 	if resp.StatusCode != http.StatusOK {
 		return a.parseErrorResponse(resp)
 	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 
 	return nil
 }
@@ -409,8 +534,12 @@ func (a *Adapter) DeleteModel(ctx context.Context, name string) error {
 // Close releases any resources held by the adapter
 func (a *Adapter) Close() error {
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	a.connected = false
+	client := a.client
+	a.mu.Unlock()
+	if client != nil && client.Transport != nil && client.Transport != sharedOllamaTransport.Load() {
+		client.CloseIdleConnections()
+	}
 	return nil
 }
 

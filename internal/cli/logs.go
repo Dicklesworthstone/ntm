@@ -63,21 +63,20 @@ The prefix shows agent type and pane index.`,
 			res.ExplainIfInferred(os.Stderr)
 			session = res.Session
 
-			// Parse panes argument
-			var panes []int
-			if panesArg != "" {
-				var err error
-				panes, err = robot.ParsePanesArg(panesArg)
-				if err != nil {
-					return err
-				}
+			// Parse panes argument (N, W.P, or %N selectors)
+			if cmd.Flags().Changed("panes") && strings.TrimSpace(panesArg) == "" {
+				return errors.New("--panes cannot be empty")
+			}
+			paneSelectors, err := robot.ParsePaneSelectorsArg(panesArg)
+			if err != nil {
+				return err
 			}
 
 			opts := robot.LogsOptions{
-				Session: session,
-				Panes:   panes,
-				Limit:   limit,
-				Filter:  filter,
+				Session:       session,
+				PaneSelectors: paneSelectors,
+				Limit:         limit,
+				Filter:        filter,
 			}
 
 			// Handle follow mode
@@ -112,7 +111,7 @@ The prefix shows agent type and pane index.`,
 		},
 	}
 
-	cmd.Flags().StringVar(&panesArg, "panes", "", "Filter to specific pane indices (comma-separated)")
+	cmd.Flags().StringVar(&panesArg, "panes", "", "Filter to specific panes (comma-separated N, W.P, or %N)")
 	cmd.Flags().BoolVarP(&follow, "follow", "f", false, "Stream new logs continuously")
 	cmd.Flags().StringVar(&filter, "filter", "", "Filter lines by regex pattern")
 	cmd.Flags().IntVarP(&limit, "limit", "n", 100, "Max lines per pane")
@@ -215,10 +214,11 @@ func runLogsFollow(opts robot.LogsOptions) error {
 
 	// Create streamer
 	streamOpts := robot.StreamLogsOptions{
-		Session:  opts.Session,
-		Panes:    opts.Panes,
-		Interval: time.Second,
-		Filter:   opts.Filter,
+		Session:       opts.Session,
+		Panes:         opts.Panes,
+		PaneSelectors: opts.PaneSelectors,
+		Interval:      time.Second,
+		Filter:        opts.Filter,
 	}
 	streamer, err := robot.NewLogsStreamer(streamOpts)
 	if err != nil {
@@ -234,8 +234,11 @@ func runLogsFollow(opts robot.LogsOptions) error {
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	go func() {
-		<-sigCh
-		cancel()
+		select {
+		case <-sigCh:
+			cancel()
+		case <-ctx.Done():
+		}
 	}()
 	defer signal.Stop(sigCh)
 
@@ -249,8 +252,13 @@ func runLogsFollow(opts robot.LogsOptions) error {
 		fmt.Println()
 	}
 
-	// Do initial capture to establish baseline
-	_, _ = streamer.Poll(ctx)
+	// Do initial capture to establish baseline; fail fast on permanent pane selector errors.
+	if _, err := streamer.Poll(ctx); err != nil {
+		var selErr *tmux.PaneSelectorError
+		if errors.As(err, &selErr) {
+			return err
+		}
+	}
 
 	// Stream loop
 	ticker := time.NewTicker(streamOpts.Interval)
@@ -270,6 +278,10 @@ func runLogsFollow(opts robot.LogsOptions) error {
 				if ctx.Err() != nil {
 					return nil // Context cancelled, not an error
 				}
+				var selErr *tmux.PaneSelectorError
+				if errors.As(err, &selErr) {
+					return err
+				}
 				continue // Ignore transient errors
 			}
 
@@ -278,10 +290,14 @@ func runLogsFollow(opts robot.LogsOptions) error {
 					if IsJSONOutput() {
 						// JSON output for each new line
 						jsonEntry := map[string]interface{}{
-							"pane":       entry.Pane,
-							"agent_type": entry.AgentType,
-							"line":       line,
-							"timestamp":  entry.Timestamp.Format(time.RFC3339),
+							"pane":         entry.Pane,
+							"window_index": entry.WindowIndex,
+							"agent_type":   entry.AgentType,
+							"line":         line,
+							"timestamp":    entry.Timestamp.Format(time.RFC3339),
+						}
+						if entry.PaneID != "" {
+							jsonEntry["pane_id"] = entry.PaneID
 						}
 						if err := json.NewEncoder(os.Stdout).Encode(jsonEntry); err != nil {
 							return fmt.Errorf("encode followed log entry: %w", err)
@@ -313,6 +329,10 @@ func shortAgentTypeLocal(agentType string) string {
 		return "gmi"
 	case agent.AgentTypeAntigravity:
 		return "agy"
+	case agent.AgentTypeGrok:
+		return "grok"
+	case agent.AgentTypePi:
+		return "pi"
 	case agent.AgentTypeCursor:
 		return "cur"
 	case agent.AgentTypeWindsurf:
@@ -351,6 +371,10 @@ func logsAgentTypeColor(agentType string, th theme.Theme) lipgloss.Color {
 		return th.Gemini
 	case agent.AgentTypeAntigravity:
 		return th.Lavender
+	case agent.AgentTypeGrok:
+		return th.Peach
+	case agent.AgentTypePi:
+		return th.Teal
 	case agent.AgentTypeCursor:
 		return th.Cursor
 	case agent.AgentTypeWindsurf:

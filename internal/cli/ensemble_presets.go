@@ -21,6 +21,7 @@ import (
 
 	"github.com/Dicklesworthstone/ntm/internal/ensemble"
 	"github.com/Dicklesworthstone/ntm/internal/output"
+	"github.com/Dicklesworthstone/ntm/internal/webhook"
 )
 
 // ensemblePresetsOptions holds flags for the ensemble presets command.
@@ -455,6 +456,8 @@ func runEnsembleImport(w io.Writer, input string, opts ensembleImportOptions) er
 	return nil
 }
 
+const maxEnsembleImportBytes = 2 << 20 // 2 MiB cap for preset TOML/YAML files
+
 func readEnsembleImportSource(input string, opts ensembleImportOptions) ([]byte, string, error) {
 	trimmed := strings.TrimSpace(input)
 	if trimmed == "" {
@@ -462,27 +465,47 @@ func readEnsembleImportSource(input string, opts ensembleImportOptions) ([]byte,
 	}
 
 	parsed, err := url.Parse(trimmed)
-	if err == nil && (parsed.Scheme == "http" || parsed.Scheme == "https") {
+	if err == nil && (strings.EqualFold(parsed.Scheme, "http") || strings.EqualFold(parsed.Scheme, "https")) {
 		if !opts.AllowRemote {
 			return nil, "", fmt.Errorf("remote imports are disabled (use --allow-remote)")
+		}
+		if !strings.EqualFold(parsed.Scheme, "https") {
+			return nil, "", fmt.Errorf("remote imports require https:// (got %q)", parsed.Scheme)
+		}
+		if err := webhook.ValidateWebhookTargetURL(trimmed, false); err != nil {
+			return nil, "", fmt.Errorf("remote import URL blocked: %w", err)
 		}
 		expected := normalizeSHA256(opts.SHA256)
 		if expected == "" {
 			return nil, "", fmt.Errorf("sha256 checksum required for remote imports")
 		}
 
-		client := &http.Client{Timeout: 15 * time.Second}
+		tr := webhook.NewSafeTransport(false)
+		defer tr.CloseIdleConnections()
+		client := &http.Client{
+			Timeout:   15 * time.Second,
+			Transport: tr,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
 		resp, err := client.Get(trimmed)
 		if err != nil {
 			return nil, "", fmt.Errorf("download: %w", err)
 		}
 		defer resp.Body.Close()
+		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+			return nil, "", fmt.Errorf("download blocked: unexpected HTTP redirect (%s)", resp.Status)
+		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			return nil, "", fmt.Errorf("download failed: %s", resp.Status)
 		}
-		data, err := io.ReadAll(io.LimitReader(resp.Body, 100*1024*1024))
+		data, err := io.ReadAll(io.LimitReader(resp.Body, maxEnsembleImportBytes+1))
 		if err != nil {
 			return nil, "", fmt.Errorf("read remote body: %w", err)
+		}
+		if len(data) > maxEnsembleImportBytes {
+			return nil, "", fmt.Errorf("remote preset exceeds %d-byte limit", maxEnsembleImportBytes)
 		}
 		if err := resp.Body.Close(); err != nil {
 			return nil, "", fmt.Errorf("close remote body: %w", err)
@@ -493,9 +516,27 @@ func readEnsembleImportSource(input string, opts ensembleImportOptions) ([]byte,
 		return data, "remote", nil
 	}
 
-	data, err := os.ReadFile(trimmed)
+	info, err := os.Stat(trimmed)
+	if err != nil {
+		return nil, "", fmt.Errorf("stat file: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, "", fmt.Errorf("read file: %q is not a regular file", trimmed)
+	}
+	if info.Size() > maxEnsembleImportBytes {
+		return nil, "", fmt.Errorf("read file: exceeds %d-byte limit", maxEnsembleImportBytes)
+	}
+	f, err := os.Open(trimmed)
 	if err != nil {
 		return nil, "", fmt.Errorf("read file: %w", err)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxEnsembleImportBytes+1))
+	_ = f.Close()
+	if err != nil {
+		return nil, "", fmt.Errorf("read file: %w", err)
+	}
+	if len(data) > maxEnsembleImportBytes {
+		return nil, "", fmt.Errorf("read file: exceeds %d-byte limit", maxEnsembleImportBytes)
 	}
 	if checksum := normalizeSHA256(opts.SHA256); checksum != "" {
 		if !checkSHA256(data, checksum) {

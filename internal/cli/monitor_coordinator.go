@@ -114,7 +114,9 @@ func coordinatorEnabledFeatures(runtime coordinator.CoordinatorConfig, ntm *conf
 	if runtime.MailNudge {
 		features = append(features, "mail-nudge")
 	}
-	if runtime.RotationUsageThreshold > 0 {
+	if runtime.RotationUsageThreshold > 0 ||
+		(ntm != nil && ntm.Rotation.Enabled &&
+			(ntm.Rotation.Thresholds.RestartIfTokensAbove > 0 || ntm.Rotation.Thresholds.RestartIfSessionHours > 0)) {
 		features = append(features, "context-rotation")
 	}
 	if ntm != nil && ntm.Integrations.CAAM.AutoFailover {

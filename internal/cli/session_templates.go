@@ -200,69 +200,55 @@ func runSessionTemplatesShow(name string) error {
 
 	// Agents section
 	fmt.Printf("  %sAgents:%s\n", "\033[1m", "\033[0m")
-	if tmpl.Spec.Agents.Claude != nil {
-		model := tmpl.Spec.Agents.Claude.Model
-		if model == "" {
-			model = "default"
-		}
-		fmt.Printf("    %sClaude%s (cc) x %d [model: %s]\n",
-			colorize(t.Primary), "\033[0m", tmpl.Spec.Agents.Claude.Count, model)
+	agentSpecs := []struct {
+		label string
+		alias string
+		spec  *templates.AgentTypeSpec
+	}{
+		{"Claude", "cc", tmpl.Spec.Agents.Claude},
+		{"Codex", "cod", tmpl.Spec.Agents.Codex},
+		{"Gemini", "gmi", tmpl.Spec.Agents.Gemini},
+		{"Antigravity", "agy", tmpl.Spec.Agents.Antigravity},
+		{"Cursor", "cursor", tmpl.Spec.Agents.Cursor},
+		{"Windsurf", "windsurf", tmpl.Spec.Agents.Windsurf},
+		{"Aider", "aider", tmpl.Spec.Agents.Aider},
+		{"Ollama", "ollama", tmpl.Spec.Agents.Ollama},
+		{"Grok", "grok", tmpl.Spec.Agents.Grok},
+		{"Oh My Pi", "omp", tmpl.Spec.Agents.Omp},
+		{"Pi", "pi", tmpl.Spec.Agents.Pi},
+		{"OpenCode", "oc", tmpl.Spec.Agents.Opencode},
 	}
-	if tmpl.Spec.Agents.Codex != nil {
-		model := tmpl.Spec.Agents.Codex.Model
+	for _, entry := range agentSpecs {
+		if entry.spec == nil {
+			continue
+		}
+		if len(entry.spec.Variants) > 0 {
+			variantParts := make([]string, 0, len(entry.spec.Variants))
+			for _, v := range entry.spec.Variants {
+				vModel := v.Model
+				if vModel == "" {
+					vModel = "default"
+				}
+				variantParts = append(variantParts, fmt.Sprintf("%dx %s", v.Count, vModel))
+			}
+			fmt.Printf("    %s%s%s (%s) x %d [variants: %s]\n",
+				colorize(t.Primary), entry.label, "\033[0m", entry.alias, entry.spec.TotalCount(), strings.Join(variantParts, ", "))
+			continue
+		}
+		model := entry.spec.Model
 		if model == "" {
 			model = "default"
 		}
-		fmt.Printf("    %sCodex%s (cod) x %d [model: %s]\n",
-			colorize(t.Primary), "\033[0m", tmpl.Spec.Agents.Codex.Count, model)
+		fmt.Printf("    %s%s%s (%s) x %d [model: %s]\n",
+			colorize(t.Primary), entry.label, "\033[0m", entry.alias, entry.spec.TotalCount(), model)
 	}
-	if tmpl.Spec.Agents.Gemini != nil {
-		model := tmpl.Spec.Agents.Gemini.Model
-		if model == "" {
-			model = "default"
+	for _, p := range tmpl.Spec.Agents.Personas {
+		count := p.Count
+		if count <= 0 {
+			count = 1
 		}
-		fmt.Printf("    %sGemini%s (gmi) x %d [model: %s]\n",
-			colorize(t.Primary), "\033[0m", tmpl.Spec.Agents.Gemini.Count, model)
-	}
-	if tmpl.Spec.Agents.Antigravity != nil {
-		model := tmpl.Spec.Agents.Antigravity.Model
-		if model == "" {
-			model = "default"
-		}
-		fmt.Printf("    %sAntigravity%s (agy) x %d [model: %s]\n",
-			colorize(t.Primary), "\033[0m", tmpl.Spec.Agents.Antigravity.Count, model)
-	}
-	if tmpl.Spec.Agents.Cursor != nil {
-		model := tmpl.Spec.Agents.Cursor.Model
-		if model == "" {
-			model = "default"
-		}
-		fmt.Printf("    %sCursor%s (cursor) x %d [model: %s]\n",
-			colorize(t.Primary), "\033[0m", tmpl.Spec.Agents.Cursor.Count, model)
-	}
-	if tmpl.Spec.Agents.Windsurf != nil {
-		model := tmpl.Spec.Agents.Windsurf.Model
-		if model == "" {
-			model = "default"
-		}
-		fmt.Printf("    %sWindsurf%s (windsurf) x %d [model: %s]\n",
-			colorize(t.Primary), "\033[0m", tmpl.Spec.Agents.Windsurf.Count, model)
-	}
-	if tmpl.Spec.Agents.Aider != nil {
-		model := tmpl.Spec.Agents.Aider.Model
-		if model == "" {
-			model = "default"
-		}
-		fmt.Printf("    %sAider%s (aider) x %d [model: %s]\n",
-			colorize(t.Primary), "\033[0m", tmpl.Spec.Agents.Aider.Count, model)
-	}
-	if tmpl.Spec.Agents.Ollama != nil {
-		model := tmpl.Spec.Agents.Ollama.Model
-		if model == "" {
-			model = "default"
-		}
-		fmt.Printf("    %sOllama%s (ollama) x %d [model: %s]\n",
-			colorize(t.Primary), "\033[0m", tmpl.Spec.Agents.Ollama.Count, model)
+		fmt.Printf("    %sPersona%s (%s) x %d\n",
+			colorize(t.Primary), "\033[0m", p.Name, count)
 	}
 	fmt.Println()
 

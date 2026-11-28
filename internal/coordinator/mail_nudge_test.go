@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Dicklesworthstone/ntm/internal/agentmail"
+	ntmctx "github.com/Dicklesworthstone/ntm/internal/context"
 	"github.com/Dicklesworthstone/ntm/internal/robot"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
@@ -121,6 +122,7 @@ func readMessage(id int) map[string]interface{} {
 // ticks inside the cooldown stay silent; after the cooldown elapses (mail
 // still unread) the pane is nudged again.
 func TestMailNudgeDispatchedOnceWithCooldown(t *testing.T) {
+	t.Parallel()
 	server := newMailInboxServer(t, map[string][]map[string]interface{}{
 		"BlueLake": {unreadMessage(1), readMessage(2)},
 	})
@@ -178,6 +180,7 @@ func TestMailNudgeDispatchedOnceWithCooldown(t *testing.T) {
 // TestMailNudgeWorkingPaneSkippedAndPublished: a generating pane with unread
 // mail is never typed into; the skip is published with reason evidence.
 func TestMailNudgeWorkingPaneSkippedAndPublished(t *testing.T) {
+	t.Parallel()
 	server := newMailInboxServer(t, map[string][]map[string]interface{}{
 		"BusyFox": {unreadMessage(1)},
 	})
@@ -215,6 +218,7 @@ func TestMailNudgeWorkingPaneSkippedAndPublished(t *testing.T) {
 // working detector are refused outright. (Gemini has had one since its
 // rotation support; rotation_gemini_test.go covers its unknown frames.)
 func TestMailNudgeFailsClosedForUnsupportedAgentTypes(t *testing.T) {
+	t.Parallel()
 	server := newMailInboxServer(t, map[string][]map[string]interface{}{
 		"AiderOwl": {unreadMessage(1)},
 	})
@@ -237,6 +241,7 @@ func TestMailNudgeFailsClosedForUnsupportedAgentTypes(t *testing.T) {
 // TestMailNudgeNoUnreadMailStaysSilent: an idle registered pane with a fully
 // read inbox produces no decision, no dispatch, no publication.
 func TestMailNudgeNoUnreadMailStaysSilent(t *testing.T) {
+	t.Parallel()
 	server := newMailInboxServer(t, map[string][]map[string]interface{}{
 		"BlueLake": {readMessage(1), readMessage(2)},
 	})
@@ -258,6 +263,7 @@ func TestMailNudgeNoUnreadMailStaysSilent(t *testing.T) {
 // TestMailNudgeUnregisteredPanesIgnored: panes without an Agent Mail identity
 // never trigger inbox probes or captures.
 func TestMailNudgeUnregisteredPanesIgnored(t *testing.T) {
+	t.Parallel()
 	server := newMailInboxServer(t, nil)
 	defer server.Close()
 
@@ -277,6 +283,7 @@ func TestMailNudgeUnregisteredPanesIgnored(t *testing.T) {
 // TestMailNudgeMessageOverride: [coordinator] nudge_message replaces the
 // built-in prompt verbatim.
 func TestMailNudgeMessageOverride(t *testing.T) {
+	t.Parallel()
 	server := newMailInboxServer(t, map[string][]map[string]interface{}{
 		"BlueLake": {unreadMessage(1)},
 	})
@@ -299,6 +306,7 @@ func TestMailNudgeMessageOverride(t *testing.T) {
 // TestMailNudgeDispatchFailureStartsCooldown: an attempt that fails still
 // records the watermark, so a broken dispatch is not hammered every tick.
 func TestMailNudgeDispatchFailureStartsCooldown(t *testing.T) {
+	t.Parallel()
 	server := newMailInboxServer(t, map[string][]map[string]interface{}{
 		"BlueLake": {unreadMessage(1)},
 	})
@@ -334,6 +342,7 @@ func TestMailNudgeDispatchFailureStartsCooldown(t *testing.T) {
 // TestNewMailNudgeCheckerGates: default-off and missing-client construction
 // gates, plus the cooldown fallback for non-positive configuration.
 func TestNewMailNudgeCheckerGates(t *testing.T) {
+	t.Parallel()
 	client := agentmail.NewClient(agentmail.WithBaseURL("http://127.0.0.1:1/"))
 
 	cfg := DefaultCoordinatorConfig()
@@ -376,6 +385,7 @@ func TestNewMailNudgeCheckerGates(t *testing.T) {
 // with unread mail gets exactly one nudge instead of a permanent
 // unsupported_agent_type refusal.
 func TestMailNudgeGrokIdlePaneNudged(t *testing.T) {
+	t.Parallel()
 	server := newMailInboxServer(t, map[string][]map[string]interface{}{
 		"CalmBison": {unreadMessage(1)},
 	})
@@ -400,6 +410,7 @@ func TestMailNudgeGrokIdlePaneNudged(t *testing.T) {
 // an in-flight turn (spinner / Esc:cancel footer) and text already held in
 // the bordered composer — must both veto the nudge.
 func TestMailNudgeGrokSafetyVetoes(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name       string
 		capture    string
@@ -418,6 +429,7 @@ func TestMailNudgeGrokSafetyVetoes(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			server := newMailInboxServer(t, map[string][]map[string]interface{}{
 				"CalmBison": {unreadMessage(1)},
 			})
@@ -448,6 +460,18 @@ func piNudgeCapture(draft string, working bool) string {
 		strings.Repeat("─", 40) + "\n/work/project\n↑1.2k ↓200 90%/200k\n"
 }
 
+// piNoGaugeCapture renders a valid idle/working Pi composer and footer whose
+// context percentage is unknown ("?/200k"), so composer readiness succeeds
+// while PiStatusBarUsage honestly reports no numeric context gauge.
+func piNoGaugeCapture(draft string, working bool) string {
+	top := strings.Repeat("─", 40)
+	if working {
+		top = "─⠋" + strings.Repeat("─", 38)
+	}
+	return "Completed the previous task.\n" + top + "\n" + draft + "\n" +
+		strings.Repeat("─", 40) + "\n/work/project\n↑1.2k ↓200 ?/200k\n"
+}
+
 func antigravityNudgeCapture(draft string, working bool) string {
 	activity := "Completed the previous task.\n"
 	if working {
@@ -460,10 +484,11 @@ func antigravityNudgeCapture(draft string, working bool) string {
 // coordinator tick uses. Merely registering a type is not behavioral support:
 // unknown/stale frames, live turns, drafts and menus must still refuse input.
 func TestMailNudgeNativeHarnessSafety(t *testing.T) {
+	t.Parallel()
 	server := newMailInboxServer(t, map[string][]map[string]interface{}{
 		"BlueLake": {unreadMessage(1)},
 	})
-	defer server.Close()
+	t.Cleanup(server.Close)
 
 	for _, harness := range []struct {
 		name     string
@@ -490,6 +515,7 @@ func TestMailNudgeNativeHarnessSafety(t *testing.T) {
 		},
 	} {
 		t.Run(harness.name, func(t *testing.T) {
+			t.Parallel()
 			for _, tc := range []struct {
 				name       string
 				capture    string
@@ -507,6 +533,7 @@ func TestMailNudgeNativeHarnessSafety(t *testing.T) {
 				{name: "interactive gate", capture: harness.idle + "Browser didn't open? Use the URL below:\nhttps://auth.example.com/device\n", wantReason: "interactive_gate:"},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
+					t.Parallel()
 					pane := tmux.Pane{ID: "%90", Title: "mailsess__" + string(harness.typeName) + "_1", Type: harness.typeName, Width: 120}
 					if harness.typeName == tmux.AgentOpencode {
 						pane.Width = 200
@@ -538,6 +565,7 @@ func TestMailNudgeNativeHarnessSafety(t *testing.T) {
 }
 
 func TestMailNudgePiCompletionMenuRefused(t *testing.T) {
+	t.Parallel()
 	server := newMailInboxServer(t, map[string][]map[string]interface{}{
 		"BlueLake": {unreadMessage(1)},
 	})
@@ -553,6 +581,7 @@ func TestMailNudgePiCompletionMenuRefused(t *testing.T) {
 }
 
 func TestMailNudgeDeadAndServicePanesIgnored(t *testing.T) {
+	t.Parallel()
 	server := newMailInboxServer(t, map[string][]map[string]interface{}{
 		"BlueLake": {unreadMessage(1)},
 	})
@@ -582,7 +611,7 @@ func TestRunCycleNativeHarnessNudgesAndOpenCodeRotation(t *testing.T) {
 		{ID: "%96", Title: "mailsess__agy_1", Type: tmux.AgentAntigravity, Width: 120},
 	}
 	captures := map[string]string{
-		"%94": piNudgeCapture("", false),
+		"%94": piNoGaugeCapture("", false),
 		"%95": opencodeGaugeCapture(t, "", "180,000", "90"),
 		"%96": antigravityNudgeCapture("", false),
 	}
@@ -594,6 +623,8 @@ func TestRunCycleNativeHarnessNudgesAndOpenCodeRotation(t *testing.T) {
 		panes[0].Title: "BlueLake", panes[1].Title: "GreenHill", panes[2].Title: "RedRock",
 	}, func(id string) (string, error) { return captures[id], nil })
 	rot := newRotationTestEnv(t, 80, false, panes, nil, captures, nil)
+	rot.rc.processUsage = func(string, int) (*ntmctx.TranscriptUsage, bool) { return nil, false }
+	rot.rc.transcriptUsage = func(string, string) (*ntmctx.TranscriptUsage, bool) { return nil, false }
 
 	originalList, originalCapture := getPanesWithActivity, captureForHealthCheckWithCtx
 	t.Cleanup(func() {

@@ -194,8 +194,8 @@ func init() {
 	config.RegisterReader("redaction.disabled_categories", redaction.ScanAndRedact)
 
 	// Command hooks: the runtime engine re-decodes the same [[command_hooks]]
-	// TOML tables via hooks.LoadAllCommandHooks (internal/hooks/config.go),
-	// reached from hooks.NewExecutorFromConfig in send/add/create.
+	// TOML tables via hooks.LoadAllCommandHooksWithMainConfig (internal/hooks/config.go),
+	// reached from hooks.NewExecutorFromMainConfig in spawn/send/add/create/swarm.
 	// command_hooks.description has no reader anywhere → bd-6otuk.
 	for _, key := range []string{
 		"command_hooks.name",
@@ -207,7 +207,7 @@ func init() {
 		"command_hooks.env",
 		"command_hooks.continue_on_error",
 	} {
-		config.RegisterReader(key, hooks.LoadAllCommandHooks)
+		config.RegisterReader(key, hooks.LoadAllCommandHooksWithMainConfig)
 	}
 
 	// Model resolution: ResolveModel → cfg.Models.GetModelName reads the

@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"archive/zip"
 	"bufio"
+	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
@@ -495,6 +496,7 @@ func newUpgradeCmd() *cobra.Command {
 	var yes bool
 	var strict bool
 	var verbose bool
+	var allowUnverified bool
 	var releaseTag string
 
 	cmd := &cobra.Command{
@@ -517,7 +519,7 @@ Examples:
 				}
 				return runUpgradeCheckJSON(cmd.OutOrStdout(), strict, verbose, releaseTag)
 			}
-			return runUpgrade(checkOnly, force, yes, strict, verbose, releaseTag)
+			return runUpgradeWithOptions(checkOnly, force, yes, strict, verbose, allowUnverified, releaseTag)
 		},
 	}
 
@@ -526,6 +528,7 @@ Examples:
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "Auto-confirm upgrade without prompting")
 	cmd.Flags().BoolVar(&strict, "strict", false, "Require exact asset name matches (disable fallback)")
 	cmd.Flags().BoolVarP(&verbose, "verbose", "v", false, "Show detailed asset matching info")
+	cmd.Flags().BoolVar(&allowUnverified, "allow-unverified", false, "Allow installing a release asset if SHA256SUMS/checksums.txt is unavailable")
 	cmd.Flags().StringVar(&releaseTag, "release-tag", "", "Use a specific GitHub release tag instead of latest")
 
 	return cmd
@@ -596,7 +599,7 @@ func runUpgradeCheckJSON(writer io.Writer, strict, verbose bool, releaseTag stri
 	return json.NewEncoder(writer).Encode(output)
 }
 
-func runUpgrade(checkOnly, force, yes, strict, verbose bool, releaseTag string) error {
+func runUpgradeWithOptions(checkOnly, force, yes, strict, verbose, allowUnverified bool, releaseTag string) error {
 	releaseTag = strings.TrimSpace(releaseTag)
 	// Styles for output
 	titleStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#89b4fa"))
@@ -749,19 +752,25 @@ func runUpgrade(checkOnly, force, yes, strict, verbose bool, releaseTag string) 
 	}
 	fmt.Println(successStyle.Render("✓"))
 
-	// Verify checksum if available
+	// Verify checksum (fail closed unless --allow-unverified was explicitly requested)
 	fmt.Print("  Verifying checksum... ")
 	checksums, checksumErr := fetchChecksums(release)
 	if checksumErr != nil {
-		// checksums.txt not available (old releases or missing)
-		fmt.Println(warnStyle.Render("⚠ (not available)"))
-		fmt.Println(dimStyle.Render("    checksums.txt not found - skipping verification"))
+		if !allowUnverified {
+			fmt.Println(errorStyle.Render("✗"))
+			return fmt.Errorf("checksum verification failed (refusing unverified binary; pass --allow-unverified to override): %w", checksumErr)
+		}
+		fmt.Println(warnStyle.Render("⚠ (not available — overridden by --allow-unverified)"))
+		fmt.Println(dimStyle.Render("    checksums asset unavailable - proceeding because --allow-unverified was set"))
 	} else {
 		expectedHash, ok := checksums[asset.Name]
 		if !ok {
-			// Asset not in checksums file - warn but continue
-			fmt.Println(warnStyle.Render("⚠ (not in checksums.txt)"))
-			fmt.Println(dimStyle.Render("    asset not listed in checksums.txt - skipping verification"))
+			if !allowUnverified {
+				fmt.Println(errorStyle.Render("✗"))
+				return fmt.Errorf("checksum verification failed: asset %q not listed in release checksums (pass --allow-unverified to override)", asset.Name)
+			}
+			fmt.Println(warnStyle.Render("⚠ (not in checksums — overridden by --allow-unverified)"))
+			fmt.Println(dimStyle.Render("    asset not listed in checksums - proceeding because --allow-unverified was set"))
 		} else {
 			// Verify the checksum
 			if err := verifyChecksum(downloadPath, expectedHash); err != nil {
@@ -875,6 +884,43 @@ func runUpgrade(checkOnly, force, yes, strict, verbose bool, releaseTag string) 
 	return nil
 }
 
+const (
+	maxUpgradeDownloadBytes  = 512 << 20 // 512 MiB cap for release downloads
+	maxUpgradeChecksumsBytes = 4 << 20   // 4 MiB cap for SHA256SUMS/checksums.txt
+)
+
+func isAllowedUpgradeRedirectHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	return h == "github.com" ||
+		h == "api.github.com" ||
+		h == "objects.githubusercontent.com" ||
+		h == "release-assets.githubusercontent.com" ||
+		h == "codeload.github.com" ||
+		strings.HasSuffix(h, ".githubusercontent.com")
+}
+
+func newUpgradeHTTPClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return fmt.Errorf("too many redirects")
+			}
+			origin := via[0].URL
+			if origin != nil && strings.EqualFold(origin.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+				return fmt.Errorf("refusing insecure redirect from https to %q", req.URL.Scheme)
+			}
+			if origin != nil && !strings.EqualFold(origin.Host, req.URL.Host) {
+				req.Header.Del("Authorization")
+				if !isAllowedUpgradeRedirectHost(req.URL.Hostname()) {
+					return fmt.Errorf("refusing redirect to untrusted host %q", req.URL.Hostname())
+				}
+			}
+			return nil
+		},
+	}
+}
+
 var fetchReleaseForUpgrade = fetchRelease
 
 // fetchRelease fetches the requested release, or the latest stable release when tag is empty.
@@ -884,7 +930,7 @@ func fetchRelease(tag string) (*GitHubRelease, error) {
 		endpoint = fmt.Sprintf("%s/repos/%s/%s/releases/tags/%s", githubAPI, githubOwner, githubRepo, url.PathEscape(tag))
 	}
 
-	client := &http.Client{Timeout: 30 * time.Second}
+	client := newUpgradeHTTPClient(30 * time.Second)
 	req, err := http.NewRequest("GET", endpoint, nil)
 	if err != nil {
 		return nil, err
@@ -1034,9 +1080,17 @@ func isTerminal() bool {
 }
 
 // downloadFile downloads a file with progress indication
-func downloadFile(destPath string, url string, expectedSize int64) error {
-	client := &http.Client{Timeout: 5 * time.Minute}
-	resp, err := client.Get(url)
+func downloadFile(destPath string, downloadURL string, expectedSize int64) error {
+	downloadURL = strings.TrimSpace(downloadURL)
+	parsed, err := url.Parse(downloadURL)
+	if err != nil || !strings.EqualFold(parsed.Scheme, "https") || parsed.Host == "" {
+		return fmt.Errorf("invalid download URL %q (must use https)", downloadURL)
+	}
+	if !isAllowedUpgradeRedirectHost(parsed.Hostname()) {
+		return fmt.Errorf("refusing download from untrusted host %q", parsed.Hostname())
+	}
+	client := newUpgradeHTTPClient(5 * time.Minute)
+	resp, err := client.Get(downloadURL)
 	if err != nil {
 		return err
 	}
@@ -1050,6 +1104,9 @@ func downloadFile(destPath string, url string, expectedSize int64) error {
 	totalSize := resp.ContentLength
 	if totalSize <= 0 {
 		totalSize = expectedSize
+	}
+	if totalSize > maxUpgradeDownloadBytes {
+		return fmt.Errorf("download size %d exceeds %d-byte safety limit", totalSize, maxUpgradeDownloadBytes)
 	}
 
 	out, err := os.Create(destPath)
@@ -1067,9 +1124,15 @@ func downloadFile(destPath string, url string, expectedSize int64) error {
 		isTTY:      isTerminal(),
 	}
 
-	_, err = io.Copy(pw, resp.Body)
+	n, err := io.Copy(pw, io.LimitReader(resp.Body, maxUpgradeDownloadBytes+1))
 	pw.finish()
-	return err
+	if err != nil {
+		return err
+	}
+	if n > maxUpgradeDownloadBytes {
+		return fmt.Errorf("download exceeded %d-byte safety limit", maxUpgradeDownloadBytes)
+	}
+	return nil
 }
 
 func findChecksumsAsset(assets []GitHubAsset) *GitHubAsset {
@@ -1087,6 +1150,7 @@ func findChecksumsAsset(assets []GitHubAsset) *GitHubAsset {
 func parseChecksums(r io.Reader) (map[string]string, error) {
 	checksums := make(map[string]string)
 	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" || strings.HasPrefix(line, "#") {
@@ -1122,8 +1186,17 @@ func fetchChecksums(release *GitHubRelease) (map[string]string, error) {
 		return nil, fmt.Errorf("checksum asset not found in release")
 	}
 
-	client := &http.Client{Timeout: 30 * time.Second}
-	resp, err := client.Get(checksumAsset.BrowserDownloadURL)
+	checksumURL := strings.TrimSpace(checksumAsset.BrowserDownloadURL)
+	parsedChecksumURL, err := url.Parse(checksumURL)
+	if err != nil || !strings.EqualFold(parsedChecksumURL.Scheme, "https") || parsedChecksumURL.Host == "" {
+		return nil, fmt.Errorf("invalid checksums URL %q (must use https)", checksumURL)
+	}
+	if !isAllowedUpgradeRedirectHost(parsedChecksumURL.Hostname()) {
+		return nil, fmt.Errorf("refusing checksums download from untrusted host %q", parsedChecksumURL.Hostname())
+	}
+
+	client := newUpgradeHTTPClient(30 * time.Second)
+	resp, err := client.Get(checksumURL)
 	if err != nil {
 		return nil, fmt.Errorf("failed to download checksums: %w", err)
 	}
@@ -1133,7 +1206,15 @@ func fetchChecksums(release *GitHubRelease) (map[string]string, error) {
 		return nil, fmt.Errorf("checksums download failed with status %d", resp.StatusCode)
 	}
 
-	return parseChecksums(resp.Body)
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxUpgradeChecksumsBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("failed to read checksums: %w", err)
+	}
+	if len(data) > maxUpgradeChecksumsBytes {
+		return nil, fmt.Errorf("checksums asset exceeds %d-byte safety limit", maxUpgradeChecksumsBytes)
+	}
+
+	return parseChecksums(bytes.NewReader(data))
 }
 
 // verifyChecksum computes the SHA256 hash of a file and compares it to the expected hash.
@@ -1171,6 +1252,15 @@ func verifyChecksum(filePath string, expectedHash string) error {
 // Declared as var so tests can override with a small ceiling and exercise
 // the bomb-detection path without authoring a 1GB fixture.
 var maxArchiveEntryBytes int64 = 1 << 30 // 1 GB
+
+// maxArchiveTotalBytes caps the total decompressed size across all entries in a
+// release archive so multi-entry decompression bombs cannot bypass the per-entry
+// ceiling. Declared as var so unit tests can exercise it without giant fixtures.
+var maxArchiveTotalBytes int64 = 1 << 30 // 1 GB
+
+// maxArchiveEntries caps the total number of entries in a release archive so a
+// malicious tarball/zip with tens of thousands of tiny entries fails fast.
+var maxArchiveEntries = 256
 
 // archiveModeMask is stripped from archive-supplied mode bits during
 // extraction. setuid/setgid/sticky from a release tarball must never
@@ -1212,6 +1302,8 @@ func extractTarGz(archivePath, destDir string) (string, error) {
 	tr := tar.NewReader(gzr)
 
 	var binaryPath string
+	var entryCount int
+	var totalBytes int64
 	for {
 		header, err := tr.Next()
 		if err == io.EOF {
@@ -1219,6 +1311,14 @@ func extractTarGz(archivePath, destDir string) (string, error) {
 		}
 		if err != nil {
 			return "", err
+		}
+		entryCount++
+		if entryCount > maxArchiveEntries {
+			return "", fmt.Errorf("archive exceeds max entries limit (%d) — possible archive bomb", maxArchiveEntries)
+		}
+
+		if header.Typeflag == tar.TypeDir && filepath.Clean(strings.TrimSpace(header.Name)) == "." {
+			continue
 		}
 
 		target, err := safeJoinUnder(destDir, header.Name, "archive entry")
@@ -1252,10 +1352,17 @@ func extractTarGz(archivePath, destDir string) (string, error) {
 			if err != nil {
 				return "", err
 			}
-			// bd-i7w7q: cap per-entry decompression so a malicious or
-			// corrupted artifact cannot expand pathologically. Read at
-			// most maxArchiveEntryBytes+1 to detect overflow.
-			n, copyErr := io.CopyN(outFile, tr, maxArchiveEntryBytes+1)
+			// bd-i7w7q: cap both per-entry and cumulative decompressed bytes
+			// so a malicious or corrupted artifact cannot expand pathologically.
+			remainingTotal := maxArchiveTotalBytes - totalBytes
+			copyLimit := maxArchiveEntryBytes
+			if remainingTotal < copyLimit {
+				copyLimit = remainingTotal
+			}
+			if copyLimit < 0 {
+				copyLimit = 0
+			}
+			n, copyErr := io.CopyN(outFile, tr, copyLimit+1)
 			if copyErr != nil && copyErr != io.EOF {
 				outFile.Close()
 				return "", copyErr
@@ -1263,6 +1370,11 @@ func extractTarGz(archivePath, destDir string) (string, error) {
 			if n > maxArchiveEntryBytes {
 				outFile.Close()
 				return "", fmt.Errorf("archive entry %q exceeds %d bytes — possible decompression bomb", header.Name, maxArchiveEntryBytes)
+			}
+			totalBytes += n
+			if totalBytes > maxArchiveTotalBytes {
+				outFile.Close()
+				return "", fmt.Errorf("archive exceeds max total decompressed size (%d bytes) — possible decompression bomb", maxArchiveTotalBytes)
 			}
 			outFile.Close()
 		}
@@ -1284,12 +1396,19 @@ func extractZip(archivePath, destDir string) (string, error) {
 	defer r.Close()
 
 	var binaryPath string
+	var totalBytes int64
 	binaryName := "ntm"
 	if runtime.GOOS == "windows" {
 		binaryName = "ntm.exe"
 	}
+	if len(r.File) > maxArchiveEntries {
+		return "", fmt.Errorf("archive exceeds max entries limit (%d) — possible archive bomb", maxArchiveEntries)
+	}
 
 	for _, f := range r.File {
+		if f.FileInfo().IsDir() && filepath.Clean(strings.TrimSpace(f.Name)) == "." {
+			continue
+		}
 		target, err := safeJoinUnder(destDir, f.Name, "archive entry")
 		if err != nil {
 			return "", err
@@ -1327,10 +1446,16 @@ func extractZip(archivePath, destDir string) (string, error) {
 			return "", err
 		}
 
-		// bd-i7w7q: same per-entry cap as extractTarGz — read at most
-		// maxArchiveEntryBytes+1 so we can detect when a single entry
-		// exceeds the safe limit.
-		n, copyErr := io.CopyN(outFile, rc, maxArchiveEntryBytes+1)
+		// bd-i7w7q: cap both per-entry and cumulative decompressed bytes.
+		remainingTotal := maxArchiveTotalBytes - totalBytes
+		copyLimit := maxArchiveEntryBytes
+		if remainingTotal < copyLimit {
+			copyLimit = remainingTotal
+		}
+		if copyLimit < 0 {
+			copyLimit = 0
+		}
+		n, copyErr := io.CopyN(outFile, rc, copyLimit+1)
 		rc.Close()
 		outFile.Close()
 		if copyErr != nil && copyErr != io.EOF {
@@ -1338,6 +1463,10 @@ func extractZip(archivePath, destDir string) (string, error) {
 		}
 		if n > maxArchiveEntryBytes {
 			return "", fmt.Errorf("archive entry %q exceeds %d bytes — possible decompression bomb", f.Name, maxArchiveEntryBytes)
+		}
+		totalBytes += n
+		if totalBytes > maxArchiveTotalBytes {
+			return "", fmt.Errorf("archive exceeds max total decompressed size (%d bytes) — possible decompression bomb", maxArchiveTotalBytes)
 		}
 	}
 
@@ -1350,14 +1479,10 @@ func extractZip(archivePath, destDir string) (string, error) {
 
 // replaceBinary replaces the current binary with a new one atomically
 func replaceBinary(newBinaryPath, currentBinaryPath string) error {
-	// Create a temporary file in the same directory as the target
-	// This ensures we can atomically rename it later (same filesystem)
+	// Create an exclusive randomized temp file in the same directory as the target
+	// so rename is atomic on the same filesystem and pre-planted symlinks at a
+	// predictable ".new" path cannot be followed.
 	dstDir := filepath.Dir(currentBinaryPath)
-	tmpDstName := filepath.Base(currentBinaryPath) + ".new"
-	tmpDstPath := filepath.Join(dstDir, tmpDstName)
-
-	// Clean up any previous failed attempt
-	os.Remove(tmpDstPath)
 
 	// Copy new binary to the temporary destination
 	srcFile, err := os.Open(newBinaryPath)
@@ -1366,20 +1491,25 @@ func replaceBinary(newBinaryPath, currentBinaryPath string) error {
 	}
 	defer srcFile.Close()
 
-	dstFile, err := os.OpenFile(tmpDstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0755)
+	dstFile, err := os.CreateTemp(dstDir, filepath.Base(currentBinaryPath)+".new.*")
 	if err != nil {
 		return fmt.Errorf("failed to create temp binary: %w", err)
 	}
+	tmpDstPath := dstFile.Name()
 	// Ensure we close and remove if something fails before the rename
 	defer func() {
 		if dstFile != nil {
 			dstFile.Close()
 		}
 		// Only remove if it still exists (rename moves it)
-		if _, err := os.Stat(tmpDstPath); err == nil {
+		if _, err := os.Lstat(tmpDstPath); err == nil {
 			os.Remove(tmpDstPath)
 		}
 	}()
+
+	if err := dstFile.Chmod(0755); err != nil {
+		return fmt.Errorf("failed to set temp binary permissions: %w", err)
+	}
 
 	if _, err := io.Copy(dstFile, srcFile); err != nil {
 		return fmt.Errorf("failed to copy binary: %w", err)

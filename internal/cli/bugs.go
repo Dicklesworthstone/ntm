@@ -11,6 +11,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/Dicklesworthstone/ntm/internal/config"
 	"github.com/Dicklesworthstone/ntm/internal/robot"
 	"github.com/Dicklesworthstone/ntm/internal/scanner"
 	"github.com/Dicklesworthstone/ntm/internal/tui/theme"
@@ -80,8 +81,23 @@ Examples:
 			// Try to load cached results first
 			result, err := loadCachedScanResult(absPath)
 			if err != nil || result == nil {
+				var baseScannerCfg *config.ScannerConfig
+				if cfg != nil {
+					baseScannerCfg = &cfg.Scanner
+				}
+				scanCfg, cfgErr := config.LoadProjectScannerConfig(absPath, baseScannerCfg)
+				if cfgErr != nil {
+					cause := fmt.Errorf("loading scanner config: %w", cfgErr)
+					if jsonOutput {
+						return emitJSONFailureEnvelopeWithCause(map[string]interface{}{
+							"success": false,
+							"error":   cause.Error(),
+						}, cause)
+					}
+					return cause
+				}
 				// Run a fresh scan
-				if !scanner.IsAvailable() {
+				if !scanner.IsAvailableWithConfig(scanCfg) {
 					if jsonOutput {
 						cause := scanner.ErrNotInstalled
 						response := robot.NewErrorResponse(
@@ -103,16 +119,23 @@ Examples:
 					return nil
 				}
 
-				s, scanErr := scanner.NewScannerWithConfig(&cfg.Scanner)
+				s, scanErr := scanner.NewScannerWithConfig(scanCfg)
 				if scanErr != nil {
-					return fmt.Errorf("creating scanner: %w", scanErr)
+					cause := fmt.Errorf("creating scanner: %w", scanErr)
+					if jsonOutput {
+						return emitJSONFailureEnvelopeWithCause(map[string]interface{}{
+							"success": false,
+							"error":   cause.Error(),
+						}, cause)
+					}
+					return cause
 				}
 
 				if !jsonOutput {
 					fmt.Printf("Scanning %s...\n", path)
 				}
 
-				result, err = s.Scan(context.Background(), absPath, scanner.DefaultOptions())
+				result, err = s.Scan(context.Background(), absPath, buildScannerOptionsFromConfig(scanCfg))
 				if err != nil {
 					return fmt.Errorf("scan failed: %w", err)
 				}
@@ -246,8 +269,24 @@ Examples:
 				projectKey = absPath
 			}
 
+			var baseScannerCfg *config.ScannerConfig
+			if cfg != nil {
+				baseScannerCfg = &cfg.Scanner
+			}
+			scanCfg, cfgErr := config.LoadProjectScannerConfig(absPath, baseScannerCfg)
+			if cfgErr != nil {
+				cause := fmt.Errorf("loading scanner config: %w", cfgErr)
+				if jsonOutput {
+					return emitJSONFailureEnvelopeWithCause(map[string]interface{}{
+						"success": false,
+						"error":   cause.Error(),
+					}, cause)
+				}
+				return cause
+			}
+
 			// Check UBS availability
-			if !scanner.IsAvailable() {
+			if !scanner.IsAvailableWithConfig(scanCfg) {
 				if jsonOutput {
 					cause := scanner.ErrNotInstalled
 					return emitJSONFailureEnvelopeWithCause(map[string]interface{}{
@@ -263,16 +302,23 @@ Examples:
 			// Load cached results or run fresh scan
 			result, err := loadCachedScanResult(absPath)
 			if err != nil || result == nil {
-				s, scanErr := scanner.NewScannerWithConfig(&cfg.Scanner)
+				s, scanErr := scanner.NewScannerWithConfig(scanCfg)
 				if scanErr != nil {
-					return fmt.Errorf("creating scanner: %w", scanErr)
+					cause := fmt.Errorf("creating scanner: %w", scanErr)
+					if jsonOutput {
+						return emitJSONFailureEnvelopeWithCause(map[string]interface{}{
+							"success": false,
+							"error":   cause.Error(),
+						}, cause)
+					}
+					return cause
 				}
 
 				if !jsonOutput {
 					fmt.Printf("Scanning %s...\n", path)
 				}
 
-				result, err = s.Scan(context.Background(), absPath, scanner.DefaultOptions())
+				result, err = s.Scan(context.Background(), absPath, buildScannerOptionsFromConfig(scanCfg))
 				if err != nil {
 					return fmt.Errorf("scan failed: %w", err)
 				}

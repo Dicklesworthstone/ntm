@@ -172,7 +172,7 @@ func TestMonitorCoordinatorMaintainsLeasesWithNoFeatureEnabled(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatal("maintenance passes stopped after the first")
 		}
-		time.Sleep(20 * time.Millisecond)
+		time.Sleep(4 * time.Millisecond)
 	}
 	f.mu.Lock()
 	renewals, releases := renewalIDs(f), append([][]int(nil), f.releaseIDs...)
@@ -327,7 +327,7 @@ func TestMonitorCoordinatorYieldsToForegroundCoordinatorRun(t *testing.T) {
 		t.Fatalf("status while paused = %+v", runtime)
 	}
 	paused := f.brCalls(t)
-	time.Sleep(6 * 20 * time.Millisecond)
+	time.Sleep(6 * 8 * time.Millisecond)
 	if after := f.brCalls(t); after != paused {
 		t.Fatalf("paused monitor coordinator kept maintaining: br calls %d -> %d", paused, after)
 	}
@@ -338,7 +338,7 @@ func TestMonitorCoordinatorYieldsToForegroundCoordinatorRun(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatal("resumed monitor coordinator never maintained again")
 		}
-		time.Sleep(20 * time.Millisecond)
+		time.Sleep(4 * time.Millisecond)
 	}
 
 	var output bytes.Buffer
@@ -395,7 +395,7 @@ func TestMonitorCoordinatorAppliesPersistedTogglesWithoutRestart(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatalf("full coordinator never registered its identity: %v", f.calledTools())
 		}
-		time.Sleep(20 * time.Millisecond)
+		time.Sleep(4 * time.Millisecond)
 	}
 	if runtime := runCoordinatorStatusJSON(t, f.session); runtime.Mode != monitorCoordinatorModeFull ||
 		!reflect.DeepEqual(runtime.Features, []string{"auto-assign"}) || !strings.Contains(runtime.Summary, "with auto-assign") {
@@ -582,9 +582,9 @@ func TestWatchLoopPausesMonitorCoordinatorWhileMaintaining(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatal("watch mode never claimed session coordination")
 		}
-		time.Sleep(5 * time.Millisecond)
+		time.Sleep(3 * time.Millisecond)
 	}
-	time.Sleep(50 * time.Millisecond)
+	time.Sleep(30 * time.Millisecond)
 	if passes.Load() != 0 {
 		t.Fatalf("watch maintained %d time(s) while the monitor still coordinated", passes.Load())
 	}
@@ -593,7 +593,7 @@ func TestWatchLoopPausesMonitorCoordinatorWhileMaintaining(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatal("watch maintenance never started after the monitor yielded")
 		}
-		time.Sleep(5 * time.Millisecond)
+		time.Sleep(3 * time.Millisecond)
 	}
 	if owned, err := host.Activate(); err != nil || owned {
 		t.Fatalf("monitor resumed while watch mode maintained: owned=%t err=%v", owned, err)

@@ -274,7 +274,7 @@ func runAuditSearch(pattern, sessions, evTypes, actors, target string, days, lim
 	}
 
 	out := buildAuditQueryOutput(result, limit, offset)
-	if jsonOutput {
+	if IsJSONOutput() {
 		return json.NewEncoder(os.Stdout).Encode(out)
 	}
 
@@ -314,7 +314,7 @@ func runAuditVerifyTo(w io.Writer, session string) error {
 
 	t := theme.Current()
 	for _, f := range files {
-		if !jsonOutput {
+		if !IsJSONOutput() {
 			if f.Verified {
 				fmt.Printf("%s✓%s %s: PASS\n", colorize(t.Success), "\033[0m", f.File)
 			} else {
@@ -332,12 +332,12 @@ func runAuditVerifyTo(w io.Writer, session string) error {
 
 	if !result.Success {
 		result.Error = "integrity verification failed for one or more files"
-		if jsonOutput {
+		if IsJSONOutput() {
 			return emitJSONFailureEnvelopeToWithCause(w, result, verifyErr)
 		}
 		return fmt.Errorf("%s: %w", result.Error, verifyErr)
 	}
-	if jsonOutput {
+	if IsJSONOutput() {
 		return json.NewEncoder(w).Encode(result)
 	}
 	return nil
@@ -418,7 +418,7 @@ func runAuditList() error {
 	}
 
 	if len(summaries) == 0 {
-		if jsonOutput {
+		if IsJSONOutput() {
 			return json.NewEncoder(os.Stdout).Encode([]interface{}{})
 		}
 		fmt.Println("No audit logs found.")
@@ -440,7 +440,7 @@ func runAuditList() error {
 		})
 	}
 
-	if jsonOutput {
+	if IsJSONOutput() {
 		return json.NewEncoder(os.Stdout).Encode(logs)
 	}
 

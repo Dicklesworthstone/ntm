@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -20,7 +21,58 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/policy"
 	"github.com/Dicklesworthstone/ntm/internal/robot"
 	"github.com/Dicklesworthstone/ntm/internal/state"
+	"github.com/Dicklesworthstone/ntm/internal/util"
 )
+
+const maxSafetyPolicyFileBytes = 1 << 20 // 1 MiB cap for YAML policy reads
+
+func readBoundedPolicyFile(policyPath string) ([]byte, error) {
+	// Stat before opening so a FIFO/device at policyPath cannot block os.Open.
+	preInfo, err := os.Stat(policyPath)
+	if err != nil {
+		return nil, err
+	}
+	if !preInfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("policy path is not a regular file")
+	}
+	if preInfo.Size() > maxSafetyPolicyFileBytes {
+		return nil, fmt.Errorf("policy file exceeds %d-byte limit", maxSafetyPolicyFileBytes)
+	}
+	f, err := os.Open(policyPath)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("policy path is not a regular file")
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxSafetyPolicyFileBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxSafetyPolicyFileBytes {
+		return nil, fmt.Errorf("policy file exceeds %d-byte limit", maxSafetyPolicyFileBytes)
+	}
+	return data, nil
+}
+
+func rejectSafetySymlinkTarget(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing to write through symlink %s", path)
+	}
+	return nil
+}
 
 // registerSafetyRoutes registers all safety and policy related routes.
 func (s *Server) registerSafetyRoutes(r chi.Router) {
@@ -223,6 +275,10 @@ func (s *Server) handleSafetyBlockedV1(w http.ResponseWriter, r *http.Request) {
 		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError,
 			"failed to read blocked log", nil, reqID)
 		return
+	}
+
+	if entries == nil {
+		entries = []policy.BlockedEntry{}
 	}
 
 	// Limit entries
@@ -464,7 +520,7 @@ func (s *Server) handleSafetyUninstallV1(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	var removed []string
+	removed := make([]string, 0)
 
 	// Remove wrappers
 	binDir := filepath.Join(home, ".ntm", "bin")
@@ -602,7 +658,7 @@ func (s *Server) handlePolicyGetV1(w http.ResponseWriter, r *http.Request) {
 		if isDefault {
 			resp.Content = generatePolicyYAMLFromPolicy(p)
 		} else {
-			content, err := os.ReadFile(policyPath)
+			content, err := readBoundedPolicyFile(policyPath)
 			if err != nil {
 				writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError,
 					"failed to read policy file", nil, reqID)
@@ -822,7 +878,7 @@ func (s *Server) handlePolicyValidateV1(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	fileData, err := os.ReadFile(policyPath)
+	fileData, err := readBoundedPolicyFile(policyPath)
 	if err != nil {
 		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError,
 			"cannot read policy file", map[string]interface{}{"policy_path": policyPath}, reqID)
@@ -1212,7 +1268,7 @@ func (s *Server) handleApprovalsListV1(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var result []Approval
+	result := make([]Approval, 0, len(records))
 	for i := range records {
 		a := approvalFromState(&records[i])
 		if status != "" && a.Status != status {
@@ -1270,7 +1326,7 @@ func (s *Server) handleApprovalsHistoryV1(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	var result []Approval
+	result := make([]Approval, 0)
 	for i := range records {
 		if records[i].Status != state.ApprovalPending {
 			result = append(result, approvalFromState(&records[i]))
@@ -1597,11 +1653,14 @@ func safetyFileExists(path string) bool {
 // this function must first confine it (filepath.Rel containment against the
 // intended install root) — an attacker-chosen path here writes an executable.
 func installWrapperFile(path, content string, force bool) error {
+	if err := rejectSafetySymlinkTarget(path); err != nil {
+		return err
+	}
 	if safetyFileExists(path) && !force {
 		return fmt.Errorf("%w: %s already exists (use force=true to overwrite)", errSafetyFileExists, path)
 	}
 
-	if err := os.WriteFile(path, []byte(content), 0755); err != nil {
+	if err := util.AtomicWriteFile(path, []byte(content), 0755); err != nil {
 		return fmt.Errorf("writing %s: %w", path, err)
 	}
 
@@ -1609,10 +1668,16 @@ func installWrapperFile(path, content string, force bool) error {
 }
 
 func (s *Server) writePolicyFile(path string, content []byte, mode os.FileMode) error {
+	if err := rejectSafetySymlinkTarget(path); err != nil {
+		return err
+	}
 	if s.policyWriteFile != nil {
 		return s.policyWriteFile(path, content, mode)
 	}
-	return os.WriteFile(path, content, mode)
+	if mode == 0 || mode == 0644 {
+		mode = 0600
+	}
+	return util.AtomicWriteFile(path, content, mode)
 }
 
 func (s *Server) mkdirPolicyDir(path string) error {
@@ -1623,7 +1688,10 @@ func (s *Server) mkdirPolicyDir(path string) error {
 }
 
 func writeDefaultPolicyFile(path string) error {
-	return os.WriteFile(path, []byte(policy.DefaultPolicyYAML()), 0644)
+	if err := rejectSafetySymlinkTarget(path); err != nil {
+		return err
+	}
+	return util.AtomicWriteFile(path, []byte(policy.DefaultPolicyYAML()), 0600)
 }
 
 func generatePolicyYAMLFromPolicy(p *policy.Policy) string {

@@ -2513,7 +2513,7 @@ func spawnSessionLogicContextWithOutput(ctx context.Context, opts SpawnOptions, 
 	}
 
 	// Initialize hook executor via shared ORI spawn engine
-	hookExec, hookLoadErr := session.LoadSpawnHooks(opts.NoHooks)
+	hookExec, hookLoadErr := session.LoadSpawnHooks(opts.NoHooks, cfgFile)
 	if hookLoadErr != nil && !IsJSONOutput() {
 		fmt.Printf("⚠ Warning: could not load hooks config: %v\n", hookLoadErr)
 	}
@@ -3180,6 +3180,9 @@ func spawnSessionLogicContextWithOutput(ctx context.Context, opts SpawnOptions, 
 		// 401 in cascade. Opt-in via [agents] claude_isolate_credentials.
 		var claudeEnv swarm.ClaudeLaunchEnv
 		if agent.Type == AgentTypeClaude {
+			if launchSpec.ClaudeIsolateCredentials {
+				launchSpec.ClaudeIsolationKey = strconv.Itoa(agent.Index)
+			}
 			claudeEnv, err = swarm.ProvisionClaudeIsolation(cfg, dir, opts.Session, agent.Index)
 			if err != nil {
 				return outputError(fmt.Errorf("isolating credentials for claude pane %d: %w", agent.Index, err))

@@ -149,9 +149,11 @@ func sanitizeMailText(subject, body string, includeBody bool) (string, *adapters
 // They are derived from message bodies, so anything a body can leak the
 // summary can leak too.
 func sanitizeThreadSummary(summary agentmail.ThreadSummary) agentmail.ThreadSummary {
+	participants := make([]string, len(summary.Participants))
+	copy(participants, summary.Participants)
 	safe := agentmail.ThreadSummary{
 		ThreadID:     summary.ThreadID,
-		Participants: append([]string(nil), summary.Participants...),
+		Participants: participants,
 		KeyPoints:    sanitizeTextLines(summary.KeyPoints),
 		ActionItems:  sanitizeTextLines(summary.ActionItems),
 	}
@@ -159,8 +161,8 @@ func sanitizeThreadSummary(summary agentmail.ThreadSummary) agentmail.ThreadSumm
 }
 
 func sanitizeTextLines(lines []string) []string {
-	if lines == nil {
-		return nil
+	if len(lines) == 0 {
+		return []string{}
 	}
 	safe := make([]string, 0, len(lines))
 	for _, line := range lines {
@@ -584,9 +586,24 @@ func (s *Server) handleMailHealth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	status := ""
+	healthLevel := ""
+	if health != nil {
+		status = strings.TrimSpace(health.Status)
+		healthLevel = strings.TrimSpace(health.HealthLevel)
+	}
+	if status == "" {
+		status = "unknown"
+	}
+	available := !strings.EqualFold(status, "error") &&
+		!strings.EqualFold(status, "unhealthy") &&
+		!strings.EqualFold(status, "unavailable") &&
+		!strings.EqualFold(status, "unknown") &&
+		!strings.EqualFold(healthLevel, "red")
+
 	writeSuccessResponse(w, http.StatusOK, map[string]interface{}{
-		"status":    health.Status,
-		"available": true,
+		"status":    status,
+		"available": available,
 	}, reqID)
 }
 
@@ -644,6 +661,9 @@ func (s *Server) handleListMailAgents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if agents == nil {
+		agents = []agentmail.Agent{}
+	}
 	writeSuccessResponse(w, http.StatusOK, map[string]interface{}{
 		"agents": agents,
 		"count":  len(agents),
@@ -1243,6 +1263,9 @@ func (s *Server) handleListContacts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if contacts == nil {
+		contacts = []agentmail.ContactLink{}
+	}
 	writeSuccessResponse(w, http.StatusOK, map[string]interface{}{
 		"contacts": contacts,
 		"count":    len(contacts),

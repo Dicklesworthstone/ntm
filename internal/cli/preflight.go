@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"os"
 	"strings"
 
@@ -119,8 +118,8 @@ Examples:
 			if len(args) > 0 && args[0] != "-" {
 				prompt = args[0]
 			} else {
-				// Read from stdin
-				data, err := io.ReadAll(cmd.InOrStdin())
+				// Read from stdin with the same 10MB cap used by send/--msg-file.
+				data, err := readBoundedPromptReader(cmd.InOrStdin(), "stdin", maxPromptInputBytes)
 				if err != nil {
 					return fmt.Errorf("failed to read from stdin: %w", err)
 				}

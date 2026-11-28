@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Dicklesworthstone/ntm/internal/config"
 )
 
 func TestSetupCmd(t *testing.T) {
@@ -46,7 +48,7 @@ func TestWriteDefaultConfig(t *testing.T) {
 	}
 	defer os.RemoveAll(tmpDir)
 
-	configPath := filepath.Join(tmpDir, "config.yaml")
+	configPath := filepath.Join(tmpDir, "config.toml")
 	err = writeDefaultConfig(configPath)
 	if err != nil {
 		t.Fatalf("writeDefaultConfig failed: %v", err)
@@ -57,23 +59,26 @@ func TestWriteDefaultConfig(t *testing.T) {
 		t.Error("config file should exist")
 	}
 
-	// Verify content
+	// Verify content parses cleanly through NTM's real strict project config loader
 	content, err := os.ReadFile(configPath)
 	if err != nil {
 		t.Fatalf("failed to read config: %v", err)
 	}
 
-	// Check for expected sections
+	// Check for expected TOML sections
 	checks := []string{
-		"session:",
-		"agents:",
-		"dashboard:",
-		"logging:",
+		"[project]",
+		"[integrations]",
+		"[defaults]",
+		"[assign]",
 	}
 	for _, check := range checks {
 		if !bytes.Contains(content, []byte(check)) {
 			t.Errorf("expected %q in config content", check)
 		}
+	}
+	if _, err := config.LoadProjectConfig(configPath); err != nil {
+		t.Fatalf("config.LoadProjectConfig(%q) failed: %v", configPath, err)
 	}
 }
 
@@ -111,10 +116,16 @@ func TestWriteDefaultSetupPolicy(t *testing.T) {
 		"approval_required:",
 		"slb: true",
 	}
+	// Restore checks loop cleanly — keep all 6 section assertions AND 0600 check.
 	for _, check := range checks {
 		if !bytes.Contains(content, []byte(check)) {
 			t.Errorf("expected %q in policy content", check)
 		}
+	}
+	if info, err := os.Stat(policyPath); err != nil {
+		t.Fatalf("stat policy: %v", err)
+	} else if perm := info.Mode().Perm(); perm != 0600 {
+		t.Errorf("policy file mode = %o, want 0600", perm)
 	}
 }
 
@@ -227,7 +238,7 @@ func TestSetupResponse(t *testing.T) {
 		ProjectPath:  "/test/project",
 		NTMDir:       "/test/project/.ntm",
 		CreatedDirs:  []string{".ntm", ".ntm/logs"},
-		CreatedFiles: []string{".ntm/config.yaml"},
+		CreatedFiles: []string{".ntm/config.toml"},
 	}
 
 	if !resp.Success {
@@ -334,29 +345,22 @@ func FuzzUpdateTomlSection(f *testing.F) {
 	})
 }
 
-func TestBoolCallWithTimeout_ReturnsValue(t *testing.T) {
-	value, timedOut := boolCallWithTimeout(50*time.Millisecond, func() bool {
-		return true
-	})
-	if timedOut {
-		t.Fatal("expected function to return before timeout")
+func TestRegisterAgentMailProject_UnreachableDoesNotLeakGoroutine(t *testing.T) {
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.toml")
+	if err := os.WriteFile(configPath, []byte("[integrations]\nagent_mail = true\n"), 0600); err != nil {
+		t.Fatalf("write config: %v", err)
 	}
-	if !value {
-		t.Fatal("expected true value from callback")
-	}
-}
+	t.Setenv("AGENT_MAIL_URL", "http://127.0.0.1:1/mcp/")
 
-func TestBoolCallWithTimeout_TimesOut(t *testing.T) {
-	unblock := make(chan struct{})
-	value, timedOut := boolCallWithTimeout(10*time.Millisecond, func() bool {
-		<-unblock
-		return true
-	})
-	close(unblock)
-	if !timedOut {
-		t.Fatal("expected timeout for blocked callback")
+	registered, warning, err := registerAgentMailProject(tmpDir, configPath)
+	if err != nil {
+		t.Fatalf("registerAgentMailProject returned unexpected error: %v", err)
 	}
-	if value {
-		t.Fatal("expected false value when timeout occurs")
+	if registered {
+		t.Fatal("expected registered=false when Agent Mail is unreachable")
+	}
+	if warning == "" {
+		t.Fatal("expected non-empty warning when Agent Mail is unreachable")
 	}
 }

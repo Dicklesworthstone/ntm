@@ -480,3 +480,63 @@ func TestClassifyError(t *testing.T) {
 		})
 	}
 }
+
+func TestAdapter_ConnectBlocksRedirectsAndQueryStrings(t *testing.T) {
+	t.Parallel()
+
+	targetHit := false
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHit = true
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"models":[]}`))
+	}))
+	defer targetSrv.Close()
+
+	redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, targetSrv.URL+"/api/tags", http.StatusFound)
+	}))
+	defer redirectSrv.Close()
+
+	a := NewAdapter()
+	if err := a.Connect(redirectSrv.URL); err == nil {
+		t.Fatal("expected Connect to reject HTTP redirect")
+	}
+	if targetHit {
+		t.Fatal("adapter followed redirect to target server")
+	}
+	if err := a.Connect(targetSrv.URL + "?foo=bar"); err == nil {
+		t.Fatal("expected Connect to reject URL with query string")
+	}
+	if err := a.Connect(targetSrv.URL + "?"); err == nil {
+		t.Fatal("expected Connect to reject URL with trailing '?'")
+	}
+	if err := a.Connect(targetSrv.URL + "#"); err == nil {
+		t.Fatal("expected Connect to reject URL with trailing '#'")
+	}
+	if err := a.Connect("http://user:pass@127.0.0.1:11434"); err == nil || strings.Contains(err.Error(), "pass") {
+		t.Fatalf("expected Connect to reject URL with credentials and redact secret, got %v", err)
+	}
+	if err := a.Connect("http://user:supersecret@127.0.0.1:11434?x=1"); err == nil || strings.Contains(err.Error(), "supersecret") {
+		t.Fatalf("expected Connect to redact credentials even with query string, got %v", err)
+	}
+}
+
+func TestPullModelWithProgress_SurfacesStreamingErrorFrame(t *testing.T) {
+	server := mockOllamaServer(t, map[string]http.HandlerFunc{
+		"/api/tags": func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(ollamaTagsResponse{})
+		},
+		"/api/pull": func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte("{\"status\":\"pulling manifest\"}\n{\"error\":\"pull model manifest: file does not exist\"}\n"))
+		},
+	})
+	defer server.Close()
+
+	a := newConnectedAdapter(t, server.URL)
+	defer func() { _ = a.Close() }()
+
+	err := a.PullModel(context.Background(), "nonexistent:latest")
+	if err == nil || !strings.Contains(err.Error(), "file does not exist") {
+		t.Fatalf("expected ErrPullFailed with server error message, got %v", err)
+	}
+}

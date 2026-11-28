@@ -39,23 +39,8 @@ func mergePreviewWrite(t *testing.T, dir, path, text string) {
 
 func newMergePreviewFixture(t *testing.T) (*WorktreeManager, string, string) {
 	t.Helper()
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git is required")
-	}
 	root := t.TempDir()
-	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
-	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(root, "absent-config"))
-	t.Setenv("GIT_CONFIG_COUNT", "0")
-	t.Setenv("GIT_AUTHOR_NAME", "NTM Merge Test")
-	t.Setenv("GIT_AUTHOR_EMAIL", "ntm-test@example.invalid")
-	t.Setenv("GIT_COMMITTER_NAME", "NTM Merge Test")
-	t.Setenv("GIT_COMMITTER_EMAIL", "ntm-test@example.invalid")
-	mergePreviewGit(t, root, "init", "-b", "main")
-	mergePreviewGit(t, root, "config", "commit.gpgsign", "false")
-	mergePreviewWrite(t, root, ".gitignore", ".ntm/\n")
-	mergePreviewWrite(t, root, "shared.txt", "base\n")
-	mergePreviewGit(t, root, "add", ".gitignore", "shared.txt")
-	mergePreviewGit(t, root, "commit", "-m", "base")
+	cloneMergeGitRepoTemplate(t, root)
 	source := filepath.Join(root, ".ntm", "worktrees", "merge-test", "agent")
 	mergePreviewGit(t, root, "worktree", "add", "-b", "ntm/merge-test/agent", source)
 	return NewManager(root, "merge-test"), root, source
@@ -89,6 +74,7 @@ func snapshotMergeCheckout(t *testing.T, dir string) mergeCheckoutSnapshot {
 }
 
 func TestMergePreviewCleanPreservesBothCheckouts(t *testing.T) {
+	t.Parallel()
 	manager, root, source := newMergePreviewFixture(t)
 	mergePreviewCommit(t, source, "agent.txt", "agent work\n")
 	mergePreviewCommit(t, root, "primary.txt", "primary work\n")
@@ -112,12 +98,14 @@ func TestMergePreviewCleanPreservesBothCheckouts(t *testing.T) {
 }
 
 func TestMergePreviewReportsRealTextAndBinaryConflicts(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ name, path, ours, theirs string }{
 		{"text", "shared.txt", "primary edit\n", "agent edit\n"},
 		{"binary", "binary.dat", "\x00primary\xff", "\x00agent\xfe"},
 		{"quoted filename", "tab\tand\nnewline.txt", "primary\n", "agent\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			if runtime.GOOS == "windows" && tc.name == "quoted filename" {
 				t.Skip("Windows filenames cannot contain tabs or newlines")
 			}
@@ -144,6 +132,7 @@ func TestMergePreviewReportsRealTextAndBinaryConflicts(t *testing.T) {
 }
 
 func TestMergePreviewRequiresCleanMatchingCheckouts(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ name, blocker string }{
 		{"source dirty", "source_has_uncommitted_changes"},
 		{"target dirty", "target_has_uncommitted_changes"},
@@ -151,6 +140,7 @@ func TestMergePreviewRequiresCleanMatchingCheckouts(t *testing.T) {
 		{"target merge in progress", "target_operation_in_progress:MERGE_HEAD"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			manager, root, source := newMergePreviewFixture(t)
 			mergePreviewCommit(t, source, "agent.txt", "agent work\n")
 			switch tc.name {
@@ -179,6 +169,7 @@ func TestMergePreviewRequiresCleanMatchingCheckouts(t *testing.T) {
 }
 
 func TestMergePreviewResolvesActualDefaultAndAlreadyMerged(t *testing.T) {
+	t.Parallel()
 	manager, root, _ := newMergePreviewFixture(t)
 	mergePreviewGit(t, root, "branch", "-m", "trunk")
 	mergePreviewGit(t, root, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/trunk")
@@ -189,8 +180,10 @@ func TestMergePreviewResolvesActualDefaultAndAlreadyMerged(t *testing.T) {
 }
 
 func TestMergePreviewRefusesMissingDetachedOrForeignSource(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"missing", "detached", "different branch", "foreign repository"} {
 		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
 			manager, root, source := newMergePreviewFixture(t)
 			agent := "agent"
 			switch kind {
@@ -218,6 +211,7 @@ func TestMergePreviewRefusesMissingDetachedOrForeignSource(t *testing.T) {
 }
 
 func TestMergePreviewCancellationAndSnapshotChange(t *testing.T) {
+	t.Parallel()
 	manager, root, source := newMergePreviewFixture(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -246,6 +240,7 @@ func TestMergePreviewCancellationAndSnapshotChange(t *testing.T) {
 }
 
 func TestMergePreviewParserRejectsUntrustedOutput(t *testing.T) {
+	t.Parallel()
 	oid := strings.Repeat("a", 40)
 	for _, raw := range []string{"", oid, oid + "\n", "not-an-oid\x00", oid + "\x00\x00", oid + "\x00conflict\x00\x00unexpected\x00"} {
 		if _, _, err := parseMergeTreePreview([]byte(raw)); err == nil {
@@ -261,6 +256,7 @@ func TestMergePreviewParserRejectsUntrustedOutput(t *testing.T) {
 }
 
 func TestMergeBackRefusesConflictsBeforeCheckout(t *testing.T) {
+	t.Parallel()
 	manager, root, source := newMergePreviewFixture(t)
 	mergePreviewCommit(t, source, "shared.txt", "agent version\n")
 	mergePreviewCommit(t, root, "shared.txt", "operator version\n")

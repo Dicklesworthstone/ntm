@@ -30,16 +30,11 @@ func provisionGit(t *testing.T, dir string, args ...string) string {
 
 func provisionRepo(t *testing.T) string {
 	t.Helper()
-	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
-	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
 	repo := filepath.Join(t.TempDir(), "repo")
 	if err := os.Mkdir(repo, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	provisionGit(t, repo, "init", "-b", "main")
-	provisionGit(t, repo, "config", "user.name", "Provisioning Test")
-	provisionGit(t, repo, "config", "user.email", "provisioning@example.invalid")
-	provisionGit(t, repo, "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "initial")
+	cloneBaseGitRepoTemplate(t, repo)
 	return repo
 }
 
@@ -103,6 +98,7 @@ func provisionWrapper(t *testing.T, body string) {
 }
 
 func TestProvisioningRefusesActiveRepositoryOwner(t *testing.T) {
+	t.Parallel()
 	m, existing := provisionExisting(t, provisionRepo(t))
 	fence, err := acquireMergeFence(context.Background(), m.projectPath)
 	if err != nil {
@@ -128,8 +124,10 @@ func TestProvisioningRefusesActiveRepositoryOwner(t *testing.T) {
 }
 
 func TestProvisioningHonorsMergeRecoveryBeforeCreationAndReuse(t *testing.T) {
+	t.Parallel()
 	for _, state := range []string{"prepared", "corrupt", "unsupported", "abandoned", "committed", "recovered"} {
 		t.Run(state, func(t *testing.T) {
+			t.Parallel()
 			m, existing := provisionExisting(t, provisionRepo(t))
 			marker := filepath.Join(existing.Path, "unfinished-agent-work")
 			provisionWrite(t, marker, "retain this work")
@@ -321,11 +319,13 @@ fi`)
 }
 
 func TestProvisioningRejectsRedirectedDirectory(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("symlink fixture requires local symlink privileges")
 	}
 	for _, relative := range []string{".ntm", ".ntm/worktrees", ".ntm/worktrees/provision-test", ".ntm/worktrees/provision-test/new-agent"} {
 		t.Run(relative, func(t *testing.T) {
+			t.Parallel()
 			m := NewManager(provisionRepo(t), "provision-test")
 			outside := t.TempDir()
 			provisionWrite(t, filepath.Join(outside, "valuable"), "not an agent checkout")
@@ -349,6 +349,7 @@ func TestProvisioningRejectsRedirectedDirectory(t *testing.T) {
 }
 
 func TestProvisioningRejectsForeignGitIdentityOnReuse(t *testing.T) {
+	t.Parallel()
 	m, info := provisionExisting(t, provisionRepo(t))
 	_, foreign := provisionExisting(t, provisionRepo(t))
 	foreignGit, err := os.ReadFile(filepath.Join(foreign.Path, ".git"))
@@ -388,6 +389,7 @@ fi`)
 }
 
 func TestProvisioningAllowsProjectDirectoryAlias(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("symlink fixture requires local symlink privileges")
 	}
@@ -433,6 +435,7 @@ func TestProvisioningRelativeScopeAndIdempotentReuse(t *testing.T) {
 }
 
 func TestProvisioningRejectsMissingScopeAndStoppedContext(t *testing.T) {
+	t.Parallel()
 	for _, m := range []*WorktreeManager{nil, NewManager("", "session"), NewManager("   ", "session")} {
 		info, err := m.CreateForAgent(context.Background(), "agent")
 		if err == nil || info == nil || info.Created || info.Error == "" {
@@ -453,8 +456,10 @@ func TestProvisioningRejectsMissingScopeAndStoppedContext(t *testing.T) {
 }
 
 func TestProvisioningPreflightRecoveryBarrier(t *testing.T) {
+	t.Parallel()
 	for _, state := range []string{"prepared", "corrupt", "unsupported", "abandoned", "committed", "recovered"} {
 		t.Run(state, func(t *testing.T) {
+			t.Parallel()
 			m := NewManager(provisionRepo(t), "preflight-test")
 			info, err := m.buildWorktreeInfo("agent")
 			if err != nil {
@@ -499,8 +504,10 @@ func TestProvisioningPreflightRecoveryBarrier(t *testing.T) {
 }
 
 func TestProvisioningPreflightExistingIdentity(t *testing.T) {
+	t.Parallel()
 	for _, substituted := range []bool{false, true} {
 		t.Run(fmt.Sprintf("foreign_%t", substituted), func(t *testing.T) {
+			t.Parallel()
 			m, info := provisionExisting(t, provisionRepo(t))
 			gitFile := filepath.Join(info.Path, ".git")
 			if substituted {
@@ -531,6 +538,7 @@ func TestProvisioningPreflightExistingIdentity(t *testing.T) {
 }
 
 func TestProvisioningPreflightRejectsRedirectedParent(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("symlink fixture requires local symlink privileges")
 	}
@@ -550,6 +558,7 @@ func TestProvisioningPreflightRejectsRedirectedParent(t *testing.T) {
 }
 
 func TestProvisioningPreflightDetectsDetachedOrphanRegistration(t *testing.T) {
+	t.Parallel()
 	m := NewManager(provisionRepo(t), "preflight-test")
 	info, err := m.buildWorktreeInfo("agent")
 	if err != nil {
@@ -576,6 +585,7 @@ func TestProvisioningPreflightDetectsDetachedOrphanRegistration(t *testing.T) {
 }
 
 func TestProvisioningPreflightIsReadOnlySnapshot(t *testing.T) {
+	t.Parallel()
 	repo := provisionRepo(t)
 	provisionWrite(t, filepath.Join(repo, "tracked"), "unchanged")
 	provisionGit(t, repo, "add", "tracked")

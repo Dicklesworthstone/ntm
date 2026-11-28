@@ -414,3 +414,16 @@ func TestFilterHealthResultWithPaneIDsDisambiguatesRepeatedPaneIndex(t *testing.
 		t.Fatalf("filtered summary = %+v, want one warning", filtered.Summary)
 	}
 }
+
+func TestRunHealthRejectsEmptyExplicitPaneFlag(t *testing.T) {
+	cmd := newHealthCmd()
+	cmd.SetArgs([]string{"myproj", "--pane="})
+	err := cmd.Execute()
+	if err == nil {
+		t.Fatal("expected error for explicit empty --pane flag, got nil")
+	}
+	var selErr *tmux.PaneSelectorError
+	if !errors.As(err, &selErr) || selErr.Kind != tmux.PaneSelectorInvalid {
+		t.Fatalf("expected PaneSelectorInvalid error, got %T: %v", err, err)
+	}
+}

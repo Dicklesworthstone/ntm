@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
@@ -130,33 +131,54 @@ func resolvePane(session, idOrName string) (*tmux.Pane, error) {
 		return nil, err
 	}
 
-	// Try by Index
-	for _, p := range panes {
-		if fmt.Sprintf("%d", p.Index) == idOrName {
-			return &p, nil
-		}
+	target := strings.TrimSpace(idOrName)
+	if target == "" {
+		return nil, fmt.Errorf("pane selector cannot be empty")
 	}
 
-	// Try by Title (exact match)
-	for _, p := range panes {
-		if p.Title == idOrName {
-			return &p, nil
+	// Prefer canonical tmux pane selectors (N, W.P, or %N) with multi-window ambiguity checks.
+	if _, parseErr := tmux.ParsePaneSelector(target); parseErr == nil {
+		selected, selErr := tmux.ResolvePaneSelectors(panes, []string{target}, true)
+		if selErr == nil {
+			matched := selected[0]
+			return &matched, nil
 		}
+		var paneSelErr *tmux.PaneSelectorError
+		if !(errors.As(selErr, &paneSelErr) && paneSelErr.Kind == tmux.PaneSelectorNotFound) {
+			return nil, selErr
+		}
+		return nil, fmt.Errorf("pane '%s' not found in session '%s'", target, session)
 	}
 
-	// Try by Title (suffix match, e.g. "cc_1" matches "myproject__cc_1")
+	// Try by Title (exact match), failing closed if duplicate titles match.
+	var exact []tmux.Pane
 	for _, p := range panes {
-		if strings.HasSuffix(p.Title, idOrName) {
-			return &p, nil
+		if p.Title == target {
+			exact = append(exact, p)
 		}
 	}
-
-	// Try by ID
-	for _, p := range panes {
-		if p.ID == idOrName {
-			return &p, nil
-		}
+	if len(exact) == 1 {
+		matched := exact[0]
+		return &matched, nil
+	}
+	if len(exact) > 1 {
+		return nil, fmt.Errorf("pane title '%s' matches %d panes in session '%s'; use W.P or %%pane_id", target, len(exact), session)
 	}
 
-	return nil, fmt.Errorf("pane '%s' not found in session '%s'", idOrName, session)
+	// Try by Title (suffix match, e.g. "cc_1" matches "myproject__cc_1"), failing closed if ambiguous.
+	var suffix []tmux.Pane
+	for _, p := range panes {
+		if strings.HasSuffix(p.Title, target) {
+			suffix = append(suffix, p)
+		}
+	}
+	if len(suffix) == 1 {
+		matched := suffix[0]
+		return &matched, nil
+	}
+	if len(suffix) > 1 {
+		return nil, fmt.Errorf("pane suffix '%s' matches %d panes in session '%s'; use W.P or %%pane_id", target, len(suffix), session)
+	}
+
+	return nil, fmt.Errorf("pane '%s' not found in session '%s'", target, session)
 }

@@ -634,3 +634,13 @@ func TestControllerAgentList_MultiHarness(t *testing.T) {
 		}
 	}
 }
+
+func TestLogsShortAgentTypeAndColorIncludeGrokAndPi(t *testing.T) {
+	t.Parallel()
+	if got := shortAgentTypeLocal("grok"); got != "grok" {
+		t.Fatalf("shortAgentTypeLocal(grok) = %q, want grok", got)
+	}
+	if got := shortAgentTypeLocal("pi"); got != "pi" {
+		t.Fatalf("shortAgentTypeLocal(pi) = %q, want pi", got)
+	}
+}

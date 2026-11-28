@@ -125,6 +125,19 @@ func TestMain(m *testing.M) {
 	if os.Getenv("NTM_PI_PANE_FIXTURE") == "1" && filepath.Base(os.Args[0]) == "pi" {
 		os.Exit(runPiPaneFixture())
 	}
+	// Configure fast test-safe poll/debounce/send-delay intervals BEFORE the
+	// re-execed helper fast-path so subprocess CLI tests also benefit.
+	pipeline.DefaultIdleDebounce = 15 * time.Millisecond
+	pipeline.StageIdlePollInterval = 15 * time.Millisecond
+	agentmail.AvailabilityProbeBackoff = 5 * time.Millisecond
+	tmux.PaneProcessStartPoll = 5 * time.Millisecond
+	tmux.DefaultClient.MaxSendDelay = 2 * time.Millisecond
+	collectAssignAllocationPressure = func(context.Context) assign.AllocationPressure {
+		return assign.AllocationPressure{Available: true, Level: "normal", AgentHeadroom: 4}
+	}
+	pipeline.BackgroundWorkerFlags = func() ([]string, error) {
+		return []string{"-test.run=^TestPipelineBackgroundResumeWorker$", "--"}, nil
+	}
 	if os.Getenv("NTM_CLI_TEST_ISOLATED") == "1" || os.Getenv("NTM_ROBOT_CONTRACT_ARGS") != "" {
 		// Re-execed helper process spawned by a parent cli.test that already
 		// isolated TMUX_TMPDIR, git config, TMPDIR, and XDG directories (and
@@ -176,18 +189,6 @@ func TestMain(m *testing.M) {
 	_ = os.Setenv("XDG_CONFIG_HOME", filepath.Join(isolatedTmp, "xdg-config"))
 	_ = os.Setenv("AGENT_MAIL_URL", "http://127.0.0.1:1/mcp/")
 	_ = os.Setenv("NTM_CLI_TEST_ISOLATED", "1")
-	pipeline.DefaultIdleDebounce = 15 * time.Millisecond
-	pipeline.StageIdlePollInterval = 15 * time.Millisecond
-	agentmail.AvailabilityProbeBackoff = 5 * time.Millisecond
-	tmux.PaneProcessStartPoll = 5 * time.Millisecond
-	// Keep CLI assignment tests hermetic against live host CPU load; tests
-	// asserting pressure behavior override via withAssignAllocationPressure.
-	collectAssignAllocationPressure = func(context.Context) assign.AllocationPressure {
-		return assign.AllocationPressure{Available: true, Level: "normal", AgentHeadroom: 4}
-	}
-	pipeline.BackgroundWorkerFlags = func() ([]string, error) {
-		return []string{"-test.run=^TestPipelineBackgroundResumeWorker$", "--"}, nil
-	}
 
 	code := m.Run()
 

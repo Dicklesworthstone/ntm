@@ -34,14 +34,7 @@ func TestApproveListExpiredAndExpireCmd(t *testing.T) {
 	t.Setenv("NTM_USER", "ops-reviewer")
 	dbPath := withTestApprovalStore(t)
 
-	store, err := state.Open(dbPath)
-	if err != nil {
-		t.Fatalf("state.Open: %v", err)
-	}
-	if err := store.Migrate(); err != nil {
-		_ = store.Close()
-		t.Fatalf("store.Migrate: %v", err)
-	}
+	store := openFastCLIStateStore(t, dbPath)
 	now := time.Now().UTC()
 	if err := store.CreateApproval(&state.Approval{
 		ID:            "appr-live",
@@ -159,14 +152,7 @@ func TestApproveAndDenyPersistDurableStateAudit(t *testing.T) {
 	t.Setenv("NTM_USER", "alice-approver")
 	dbPath := withTestApprovalStore(t)
 
-	store, err := state.Open(dbPath)
-	if err != nil {
-		t.Fatalf("state.Open: %v", err)
-	}
-	if err := store.Migrate(); err != nil {
-		_ = store.Close()
-		t.Fatalf("store.Migrate: %v", err)
-	}
+	store := openFastCLIStateStore(t, dbPath)
 	now := time.Now().UTC()
 	for _, id := range []string{"appr-ok", "appr-no"} {
 		if err := store.CreateApproval(&state.Approval{

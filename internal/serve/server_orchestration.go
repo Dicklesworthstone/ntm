@@ -321,15 +321,11 @@ func (s *Server) handleSessionHealthV1(w http.ResponseWriter, r *http.Request) {
 		input["status"] = statusFilter
 	}
 	if rawPane := strings.TrimSpace(firstQueryParam(r, "pane")); rawPane != "" {
-		if idx, parseErr := strconv.Atoi(rawPane); parseErr == nil {
-			if idx < 0 {
-				writeErrorResponse(w, http.StatusBadRequest, ErrCodeBadRequest, "pane index must be non-negative", nil, reqID)
-				return
-			}
-			input["pane"] = idx
-		} else {
-			input["pane_selector"] = rawPane
+		if idx, parseErr := strconv.Atoi(rawPane); parseErr == nil && idx < 0 {
+			writeErrorResponse(w, http.StatusBadRequest, ErrCodeBadRequest, "pane index must be non-negative", nil, reqID)
+			return
 		}
+		input["pane_selector"] = rawPane
 	}
 
 	result, err := kernel.Run(r.Context(), "sessions.health", input)

@@ -706,10 +706,10 @@ func (s *Server) handleCASSInsights(w http.ResponseWriter, r *http.Request) {
 	// cass returns each field's buckets largest first.
 	agents, workspaces := []cass.AggregationBucket{}, []cass.AggregationBucket{}
 	if agg := result.Aggregations; agg != nil {
-		if agg.Agent != nil {
+		if agg.Agent != nil && agg.Agent.Buckets != nil {
 			agents = agg.Agent.Buckets
 		}
-		if agg.Workspace != nil {
+		if agg.Workspace != nil && agg.Workspace.Buckets != nil {
 			workspaces = agg.Workspace.Buckets
 		}
 	}
@@ -917,8 +917,9 @@ func (s *Server) checkMemoryDaemon() *MemoryDaemonInfo {
 func (s *Server) checkMemoryDaemonMatching(port int, sessionID string) *MemoryDaemonInfo {
 	info := &MemoryDaemonInfo{State: DaemonStateStopped}
 
+	projectDir := s.projectDirSnapshot()
 	// Look for PID files in .ntm/pids
-	pidsDir := filepath.Join(s.projectDirSnapshot(), ".ntm", "pids")
+	pidsDir := filepath.Join(projectDir, ".ntm", "pids")
 	entries, err := os.ReadDir(pidsDir)
 	if err != nil {
 		return info
@@ -928,13 +929,8 @@ func (s *Server) checkMemoryDaemonMatching(port int, sessionID string) *MemoryDa
 		name := entry.Name()
 		if strings.HasPrefix(name, "cm-") && strings.HasSuffix(name, ".pid") {
 			pidPath := filepath.Join(pidsDir, name)
-			data, err := os.ReadFile(pidPath)
+			pidInfo, err := cm.ReadPIDFileContained(projectDir, pidPath)
 			if err != nil {
-				continue
-			}
-
-			var pidInfo cm.PIDFileInfo
-			if err := json.Unmarshal(data, &pidInfo); err != nil {
 				continue
 			}
 
@@ -1385,14 +1381,10 @@ func (s *Server) removeMemoryDaemonPIDFileIfMatches(sessionID string, pid int) b
 		return false
 	}
 
-	pidPath := filepath.Join(s.projectDirSnapshot(), ".ntm", "pids", fmt.Sprintf("cm-%s.pid", sessionID))
-	data, err := os.ReadFile(pidPath)
+	projectDir := s.projectDirSnapshot()
+	pidPath := filepath.Join(projectDir, ".ntm", "pids", fmt.Sprintf("cm-%s.pid", sessionID))
+	pidInfo, err := cm.ReadPIDFileContained(projectDir, pidPath)
 	if err != nil {
-		return false
-	}
-
-	var pidInfo cm.PIDFileInfo
-	if err := json.Unmarshal(data, &pidInfo); err != nil {
 		return false
 	}
 	if pidInfo.PID != pid {
@@ -1463,6 +1455,15 @@ func (s *Server) handleMemoryContext(w http.ResponseWriter, r *http.Request) {
 
 	slog.Info("memory context request", "request_id", reqID, "task", req.Task)
 
+	maxRules := req.MaxRules
+	if maxRules == 0 {
+		maxRules = 10
+	}
+	maxSnippets := req.MaxSnippets
+	if maxSnippets == 0 {
+		maxSnippets = 5
+	}
+
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 
@@ -1473,46 +1474,16 @@ func (s *Server) handleMemoryContext(w http.ResponseWriter, r *http.Request) {
 		if err == nil {
 			result, err := client.GetContext(ctx, req.Task, req.Workspace)
 			if err == nil {
-				// Convert to response format
-				rules := make([]map[string]interface{}, 0, len(result.RelevantBullets))
-				for _, r := range result.RelevantBullets {
-					rules = append(rules, map[string]interface{}{
-						"id":       r.ID,
-						"content":  r.Content,
-						"category": r.Category,
-					})
+				var relevant, anti []cm.Rule
+				var snippets []cm.HistorySnippet
+				var suggested []string
+				if result != nil {
+					relevant = result.RelevantBullets
+					anti = result.AntiPatterns
+					snippets = result.HistorySnippets
+					suggested = result.SuggestedQueries
 				}
-
-				antiPatterns := make([]map[string]interface{}, 0, len(result.AntiPatterns))
-				for _, p := range result.AntiPatterns {
-					antiPatterns = append(antiPatterns, map[string]interface{}{
-						"id":       p.ID,
-						"content":  p.Content,
-						"category": p.Category,
-					})
-				}
-
-				snippets := make([]map[string]interface{}, 0, len(result.HistorySnippets))
-				for _, sn := range result.HistorySnippets {
-					snippets = append(snippets, map[string]interface{}{
-						"source_path": sn.SourcePath,
-						"line_number": sn.LineNumber,
-						"agent":       sn.Agent,
-						"workspace":   sn.Workspace,
-						"title":       sn.Title,
-						"snippet":     sn.Snippet,
-						"score":       sn.Score,
-					})
-				}
-
-				writeSuccessResponse(w, http.StatusOK, map[string]interface{}{
-					"task":              req.Task,
-					"relevant_rules":    rules,
-					"anti_patterns":     antiPatterns,
-					"history_snippets":  snippets,
-					"suggested_queries": result.SuggestedQueries,
-					"source":            "daemon",
-				}, reqID)
+				writeSuccessResponse(w, http.StatusOK, formatMemoryContextPayload(req.Task, "daemon", relevant, anti, snippets, suggested, maxRules, maxSnippets), reqID)
 				return
 			}
 		}
@@ -1526,15 +1497,6 @@ func (s *Server) handleMemoryContext(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	maxRules := req.MaxRules
-	if maxRules == 0 {
-		maxRules = 10
-	}
-	maxSnippets := req.MaxSnippets
-	if maxSnippets == 0 {
-		maxSnippets = 5
-	}
-
 	result, err := cliClient.GetContext(ctx, req.Task, req.Workspace)
 	if err != nil {
 		slog.Warn("memory context failed", "error", err, "request_id", reqID)
@@ -1542,35 +1504,25 @@ func (s *Server) handleMemoryContext(w http.ResponseWriter, r *http.Request) {
 			"Failed to get context", map[string]interface{}{"error": err.Error()}, reqID)
 		return
 	}
+
+	var relevant, anti []cm.Rule
+	var snippets []cm.HistorySnippet
+	var suggested []string
 	if result != nil {
-		if maxRules > 0 {
-			if len(result.RelevantBullets) > maxRules {
-				result.RelevantBullets = result.RelevantBullets[:maxRules]
-			}
-			if len(result.AntiPatterns) > maxRules {
-				result.AntiPatterns = result.AntiPatterns[:maxRules]
-			}
-		}
-		if maxSnippets > 0 && len(result.HistorySnippets) > maxSnippets {
-			result.HistorySnippets = result.HistorySnippets[:maxSnippets]
-		}
+		relevant = result.RelevantBullets
+		anti = result.AntiPatterns
+		snippets = result.HistorySnippets
+		suggested = result.SuggestedQueries
 	}
+	writeSuccessResponse(w, http.StatusOK, formatMemoryContextPayload(req.Task, "cli", relevant, anti, snippets, suggested, maxRules, maxSnippets), reqID)
+}
 
-	if result == nil {
-		writeSuccessResponse(w, http.StatusOK, map[string]interface{}{
-			"task":              req.Task,
-			"relevant_rules":    []interface{}{},
-			"anti_patterns":     []interface{}{},
-			"history_snippets":  []interface{}{},
-			"suggested_queries": []interface{}{},
-			"source":            "cli",
-		}, reqID)
-		return
+func formatMemoryContextPayload(task, source string, relevant, anti []cm.Rule, hist []cm.HistorySnippet, suggested []string, maxRules, maxSnippets int) map[string]interface{} {
+	if maxRules > 0 && len(relevant) > maxRules {
+		relevant = relevant[:maxRules]
 	}
-
-	// Convert CLI result to response format
-	rules := make([]map[string]interface{}, 0, len(result.RelevantBullets))
-	for _, r := range result.RelevantBullets {
+	rules := make([]map[string]interface{}, 0, len(relevant))
+	for _, r := range relevant {
 		rules = append(rules, map[string]interface{}{
 			"id":       r.ID,
 			"content":  r.Content,
@@ -1578,8 +1530,11 @@ func (s *Server) handleMemoryContext(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	antiPatterns := make([]map[string]interface{}, 0, len(result.AntiPatterns))
-	for _, p := range result.AntiPatterns {
+	if maxRules > 0 && len(anti) > maxRules {
+		anti = anti[:maxRules]
+	}
+	antiPatterns := make([]map[string]interface{}, 0, len(anti))
+	for _, p := range anti {
 		antiPatterns = append(antiPatterns, map[string]interface{}{
 			"id":       p.ID,
 			"content":  p.Content,
@@ -1587,8 +1542,11 @@ func (s *Server) handleMemoryContext(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	snippets := make([]map[string]interface{}, 0, len(result.HistorySnippets))
-	for _, sn := range result.HistorySnippets {
+	if maxSnippets > 0 && len(hist) > maxSnippets {
+		hist = hist[:maxSnippets]
+	}
+	snippets := make([]map[string]interface{}, 0, len(hist))
+	for _, sn := range hist {
 		snippets = append(snippets, map[string]interface{}{
 			"source_path": sn.SourcePath,
 			"line_number": sn.LineNumber,
@@ -1600,14 +1558,60 @@ func (s *Server) handleMemoryContext(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	writeSuccessResponse(w, http.StatusOK, map[string]interface{}{
-		"task":              req.Task,
+	if suggested == nil {
+		suggested = []string{}
+	}
+
+	return map[string]interface{}{
+		"task":              task,
 		"relevant_rules":    rules,
 		"anti_patterns":     antiPatterns,
 		"history_snippets":  snippets,
-		"suggested_queries": result.SuggestedQueries,
-		"source":            "cli",
-	}, reqID)
+		"suggested_queries": suggested,
+		"source":            source,
+	}
+}
+
+func normalizeMemoryPrivacyPayload(settings map[string]interface{}) map[string]interface{} {
+	if settings == nil {
+		return map[string]interface{}{}
+	}
+	// `cm privacy status/enable/disable --json` returns a nested envelope
+	// `{data: {crossAgent: {enabled, agents, consentGiven, auditLog}}}`.
+	// Hoist canonical top-level keys so REST and Web Cockpit callers read real state.
+	data, _ := settings["data"].(map[string]interface{})
+	crossAgent, _ := data["crossAgent"].(map[string]interface{})
+	if crossAgent == nil {
+		crossAgent, _ = settings["crossAgent"].(map[string]interface{})
+	}
+	if crossAgent != nil {
+		if _, exists := settings["enabled"]; !exists {
+			if enabled, ok := crossAgent["enabled"].(bool); ok {
+				settings["enabled"] = enabled
+			}
+		}
+		if existing, exists := settings["agents"]; !exists || existing == nil {
+			if agents, ok := crossAgent["agents"]; ok && agents != nil {
+				settings["agents"] = agents
+			} else {
+				settings["agents"] = []string{}
+			}
+		}
+		if _, exists := settings["consent_given"]; !exists {
+			if consent, ok := crossAgent["consentGiven"].(bool); ok {
+				settings["consent_given"] = consent
+			}
+		}
+		if _, exists := settings["audit_log"]; !exists {
+			if auditLog, ok := crossAgent["auditLog"].(bool); ok {
+				settings["audit_log"] = auditLog
+			}
+		}
+	}
+	if existing, exists := settings["agents"]; exists && existing == nil {
+		settings["agents"] = []string{}
+	}
+	return settings
 }
 
 // handleMemoryOutcome records task outcome feedback
@@ -1685,7 +1689,7 @@ func (s *Server) handleMemoryOutcome(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleMemoryPrivacyGet(w http.ResponseWriter, r *http.Request) {
 	reqID := requestIDFromContext(r.Context())
 
-	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 
 	// Run cm privacy status --json
@@ -1703,7 +1707,7 @@ func (s *Server) handleMemoryPrivacyGet(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	// Parse and return the JSON
+	// Parse and normalize the JSON
 	var settings map[string]interface{}
 	if err := json.Unmarshal(stdout.Bytes(), &settings); err != nil {
 		writeErrorResponse(w, http.StatusInternalServerError, ErrCodePrivacyFailed,
@@ -1711,7 +1715,7 @@ func (s *Server) handleMemoryPrivacyGet(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	writeSuccessResponse(w, http.StatusOK, settings, reqID)
+	writeSuccessResponse(w, http.StatusOK, normalizeMemoryPrivacyPayload(settings), reqID)
 }
 
 // handleMemoryPrivacyUpdate updates privacy settings
@@ -1740,7 +1744,7 @@ func (s *Server) handleMemoryPrivacyUpdate(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 
 	// Enable or disable cross-agent enrichment
@@ -1784,7 +1788,7 @@ func (s *Server) handleMemoryPrivacyUpdate(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	writeSuccessResponse(w, http.StatusOK, settings, reqID)
+	writeSuccessResponse(w, http.StatusOK, normalizeMemoryPrivacyPayload(settings), reqID)
 }
 
 // handleMemoryRules returns available memory rules

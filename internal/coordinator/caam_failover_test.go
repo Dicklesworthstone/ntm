@@ -129,6 +129,7 @@ func foPane(id, title string) tmux.Pane {
 // physical executor is covered separately through recording transports.
 type accountRecoveryFixture struct {
 	monitor                       *AccountFailoverMonitor
+	paneIDs                       []string
 	panes                         map[string]tmux.Pane
 	specs                         map[string]tmux.AgentLaunchSpec
 	started                       map[string]int64
@@ -153,7 +154,9 @@ func newAccountRecoveryFixture(t *testing.T, count int) *accountRecoveryFixture 
 		started: make(map[string]int64), captures: make(map[string]string), active: "acct-active", now: time.Now().UTC()}
 	var panes []tmux.Pane
 	for i := 1; i <= count; i++ {
-		pane := foPane(fmt.Sprintf("%%%d", i), fmt.Sprintf("fosess__cc_%d", i))
+		paneID := testPaneID(t)
+		f.paneIDs = append(f.paneIDs, paneID)
+		pane := foPane(paneID, fmt.Sprintf("fosess__cc_%d", i))
 		pane.PID += i
 		pane.Index = i
 		f.panes[pane.ID] = pane
@@ -260,8 +263,10 @@ func newAccountRecoveryFixture(t *testing.T, count int) *accountRecoveryFixture 
 }
 
 func TestAccountFailoverMonitorRechecksResidentScopeAtMutationBoundaries(t *testing.T) {
+	t.Parallel()
 	for _, boundary := range []string{"unchanged", "inventory", "activation", "durable_attempt", "after_activation", "confirmation"} {
 		t.Run(boundary, func(t *testing.T) {
+			t.Parallel()
 			f := newAccountRecoveryFixture(t, 1)
 			fc := f.monitor.checker
 			live, checks := true, 0
@@ -329,14 +334,16 @@ func TestAccountFailoverMonitorRechecksResidentScopeAtMutationBoundaries(t *test
 }
 
 func TestNewAccountFailoverMonitorRequiresResidentScopeGuard(t *testing.T) {
+	t.Parallel()
 	cfg := config.Default()
 	cfg.Integrations.CAAM.AutoFailover = true
-	opts := AccountFailoverOptions{Config: cfg, Targets: map[string]AccountFailoverTarget{"%1": {AgentType: "cc", ProjectDir: t.TempDir()}}}
-	if _, err := NewAccountFailoverMonitor("rotation", opts); err == nil {
+	opts := AccountFailoverOptions{Config: cfg, Targets: map[string]AccountFailoverTarget{testPaneID(t): {AgentType: "cc", ProjectDir: t.TempDir()}}}
+	session := testSessionName(t, "rotation")
+	if _, err := NewAccountFailoverMonitor(session, opts); err == nil {
 		t.Fatal("resident monitor accepted without a session identity guard")
 	}
 	opts.ValidateScope = func(context.Context) error { return errors.New("replaced") }
-	monitor, err := NewAccountFailoverMonitor("rotation", opts)
+	monitor, err := NewAccountFailoverMonitor(session, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -347,8 +354,10 @@ func TestNewAccountFailoverMonitorRequiresResidentScopeGuard(t *testing.T) {
 }
 
 func TestAccountFailoverMonitorPreservesTrustedSafetySettings(t *testing.T) {
+	t.Parallel()
 	for _, custom := range []bool{false, true} {
 		t.Run(fmt.Sprintf("custom=%v", custom), func(t *testing.T) {
+			t.Parallel()
 			f := newAccountRecoveryFixture(t, 1)
 			cfg := f.monitor.checker.config
 			cfg.Safety.ClaudePolicyHook = true
@@ -389,6 +398,7 @@ func TestAccountFailoverMonitorPreservesTrustedSafetySettings(t *testing.T) {
 }
 
 func TestAccountFailoverMonitorRecoversSiblingsWithoutRepeatedGlobalActivation(t *testing.T) {
+	t.Parallel()
 	f := newAccountRecoveryFixture(t, 2)
 	decisions := f.monitor.RunOnce(t.Context())
 	if len(decisions) != 2 || f.activated != 1 || f.respawned != 2 {
@@ -406,46 +416,49 @@ func TestAccountFailoverMonitorRecoversSiblingsWithoutRepeatedGlobalActivation(t
 }
 
 func TestAccountFailoverMonitorDeclinesStaleAndUnprovenRecovery(t *testing.T) {
+	t.Parallel()
 	for _, scenario := range []string{"pane_replaced_during_query", "working_after_query", "binding_changes_during_query", "binding_changes_before_action", "account_changes_before_action", "binding_changes_at_activation_boundary", "account_changes_at_activation_boundary", "profile", "omitted_environment", "receipt_storage_failure", "activation_failure", "provider_storage_failure", "new_process_after_receipt", "active_receipt_mismatch"} {
 		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
 			f := newAccountRecoveryFixture(t, 1)
+			paneID := f.paneIDs[0]
 			switch scenario {
 			case "pane_replaced_during_query":
 				f.queryHook = func() {
 					if f.queried == 2 {
-						pane := f.panes["%1"]
+						pane := f.panes[paneID]
 						pane.PID++
-						f.panes["%1"] = pane
+						f.panes[paneID] = pane
 					}
 				}
 			case "working_after_query":
 				f.queryHook = func() {
 					if f.queried == 2 {
-						f.captures["%1"] = limitedWorkingCapture
+						f.captures[paneID] = limitedWorkingCapture
 					}
 				}
 			case "binding_changes_before_action":
-				f.restartHook = func() { f.started["%1"]++ }
+				f.restartHook = func() { f.started[paneID]++ }
 			case "binding_changes_during_query":
 				f.queryHook = func() {
 					if f.queried == 2 {
-						f.started["%1"]++
+						f.started[paneID]++
 					}
 				}
 			case "account_changes_before_action":
 				f.restartHook = func() { f.active = "acct-alt" }
 			case "binding_changes_at_activation_boundary":
-				f.activationHook = func() { f.started["%1"]++ }
+				f.activationHook = func() { f.started[paneID]++ }
 			case "account_changes_at_activation_boundary":
 				f.activationHook = func() { f.active = "acct-alt" }
 			case "profile":
-				spec := f.specs["%1"]
+				spec := f.specs[paneID]
 				spec.CAAMProfile = "pinned-launch"
-				f.specs["%1"] = spec
+				f.specs[paneID] = spec
 			case "omitted_environment":
-				spec := f.specs["%1"]
+				spec := f.specs[paneID]
 				spec.OmittedEnv = []string{"SECRET"}
-				f.specs["%1"] = spec
+				f.specs[paneID] = spec
 			case "receipt_storage_failure":
 				f.receiptError = errors.New("read-only runtime store")
 			case "activation_failure":
@@ -455,7 +468,7 @@ func TestAccountFailoverMonitorDeclinesStaleAndUnprovenRecovery(t *testing.T) {
 			case "new_process_after_receipt":
 				f.active = "acct-alt"
 				f.provider = accountProviderState{AttemptAt: f.now.Add(-time.Minute), ActivatedAt: f.now.Add(-time.Minute), Account: "acct-alt"}
-				f.started["%1"] = f.now.UnixMilli()
+				f.started[paneID] = f.now.UnixMilli()
 			case "active_receipt_mismatch":
 				f.provider = accountProviderState{AttemptAt: f.now.Add(-time.Minute), ActivatedAt: f.now.Add(-time.Minute), Account: "acct-alt"}
 			}
@@ -478,6 +491,7 @@ func TestAccountFailoverMonitorDeclinesStaleAndUnprovenRecovery(t *testing.T) {
 }
 
 func TestAccountFailoverMonitorFailedActivationBlocksSiblingAttempts(t *testing.T) {
+	t.Parallel()
 	f := newAccountRecoveryFixture(t, 2)
 	f.activationError = errors.New("activation failed")
 	decisions := f.monitor.RunOnce(t.Context())
@@ -487,6 +501,7 @@ func TestAccountFailoverMonitorFailedActivationBlocksSiblingAttempts(t *testing.
 }
 
 func TestAccountFailoverMonitorRetriesTransientProofWithoutBurningCooldown(t *testing.T) {
+	t.Parallel()
 	f := newAccountRecoveryFixture(t, 1)
 	f.bindingError = errors.New("main transcript is temporarily closed")
 	decisions := f.monitor.RunOnce(t.Context())
@@ -501,6 +516,7 @@ func TestAccountFailoverMonitorRetriesTransientProofWithoutBurningCooldown(t *te
 }
 
 func TestAccountFailoverMonitorActualFailedAttemptConsumesPaneCooldown(t *testing.T) {
+	t.Parallel()
 	f := newAccountRecoveryFixture(t, 1)
 	f.activationError = errors.New("activation failed")
 	first := f.monitor.RunOnce(t.Context())
@@ -515,6 +531,7 @@ func TestAccountFailoverMonitorActualFailedAttemptConsumesPaneCooldown(t *testin
 }
 
 func TestAccountFailoverMonitorRechecksNativeBindingAfterFinalAccountQuery(t *testing.T) {
+	t.Parallel()
 	f := newAccountRecoveryFixture(t, 1)
 	f.queryHook = func() {
 		if f.respawned > 0 {
@@ -576,6 +593,7 @@ func TestAccountFailoverProviderLockAndReceiptAreIndependentOfSelectedConfig(t *
 }
 
 func TestAccountFailoverMonitorReusesDurableReceiptAcrossSessions(t *testing.T) {
+	t.Parallel()
 	store, err := state.Open(filepath.Join(t.TempDir(), "state.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -619,6 +637,7 @@ func TestAccountFailoverMonitorReusesDurableReceiptAcrossSessions(t *testing.T) 
 // (limited x allow-list x horizon x working x cooldown x alternate-available)
 // with fake captures and a stub caam responder.
 func TestFailoverChecker_DecisionTable(t *testing.T) {
+	t.Parallel()
 	// Fixed 'now' at 22:00 local: "resets at 3:00 am" is 5h away (beyond a
 	// 30-minute horizon).
 	nightNow := time.Date(2026, 8, 15, 22, 0, 0, 0, time.Local)
@@ -732,9 +751,11 @@ func TestFailoverChecker_DecisionTable(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			pane := foPane("%9", "fosess__cc_1")
+			t.Parallel()
+			paneID := testPaneID(t)
+			pane := foPane(paneID, "fosess__cc_1")
 			env := newFailoverTestEnv(t, tc.providers, tc.horizonMin,
-				[]tmux.Pane{pane}, map[string]string{"%9": tc.capture})
+				[]tmux.Pane{pane}, map[string]string{paneID: tc.capture})
 			env.fc.now = func() time.Time { return tc.now }
 			if tc.cooldownAgo > 0 {
 				env.watermark["fosess:fosess__cc_1"] = tc.now.Add(-tc.cooldownAgo)
@@ -858,9 +879,11 @@ func TestFailoverChecker_DecisionTable(t *testing.T) {
 // verification invariant: the switch seam must never fire when the caam
 // query fails or returns no usable alternate.
 func TestFailoverChecker_NeverSwitchesWithoutVerifiedAlternate(t *testing.T) {
-	pane := foPane("%2", "fosess__cc_1")
+	t.Parallel()
+	paneID := testPaneID(t)
+	pane := foPane(paneID, "fosess__cc_1")
 	env := newFailoverTestEnv(t, []string{"claude"}, 30,
-		[]tmux.Pane{pane}, map[string]string{"%2": limitedCapture})
+		[]tmux.Pane{pane}, map[string]string{paneID: limitedCapture})
 	env.fc.listAccounts = func(context.Context, string) ([]swarm.AccountInfo, error) {
 		return nil, nil // no accounts at all
 	}
@@ -881,6 +904,7 @@ func TestFailoverChecker_NeverSwitchesWithoutVerifiedAlternate(t *testing.T) {
 // swarm.SavePins) must make the auto-failover decline before ever querying
 // for alternates or switching.
 func TestFailoverChecker_HonorsAccountPins(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	pinner := swarm.NewAccountRotator()
 	pinner.PinAccount("claude", "acct-active")
@@ -896,7 +920,7 @@ func TestFailoverChecker_HonorsAccountPins(t *testing.T) {
 		t.Fatal("checker not constructed")
 	}
 
-	pane := foPane("%7", "fosess__cc_1")
+	pane := foPane(testPaneID(t), "fosess__cc_1")
 	var published []robot.ActuationRecord
 	switched := 0
 	fc.getPanes = func(context.Context, string) ([]tmux.Pane, error) { return []tmux.Pane{pane}, nil }
@@ -933,9 +957,11 @@ func TestFailoverChecker_HonorsAccountPins(t *testing.T) {
 // TestFailoverChecker_DeclineRepublishSuppression verifies an unchanged
 // decline reason is not re-published every tick.
 func TestFailoverChecker_DeclineRepublishSuppression(t *testing.T) {
-	pane := foPane("%4", "fosess__cc_1")
+	t.Parallel()
+	paneID := testPaneID(t)
+	pane := foPane(paneID, "fosess__cc_1")
 	env := newFailoverTestEnv(t, nil, 30,
-		[]tmux.Pane{pane}, map[string]string{"%4": limitedCapture})
+		[]tmux.Pane{pane}, map[string]string{paneID: limitedCapture})
 
 	base := time.Date(2026, 8, 15, 22, 0, 0, 0, time.Local)
 	now := base
@@ -968,6 +994,7 @@ func TestFailoverChecker_DeclineRepublishSuppression(t *testing.T) {
 // checker instance blocks a NEW checker instance (fresh process simulation)
 // within the hour, and stops blocking after it.
 func TestFailoverChecker_CooldownPersistsInRealStore(t *testing.T) {
+	t.Parallel()
 	store, err := state.Open(filepath.Join(t.TempDir(), "state.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -977,10 +1004,11 @@ func TestFailoverChecker_CooldownPersistsInRealStore(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	paneID := testPaneID(t)
 	newChecker := func(now time.Time) *failoverTestEnv {
-		pane := foPane("%5", "fosess__cc_1")
+		pane := foPane(paneID, "fosess__cc_1")
 		env := newFailoverTestEnv(t, []string{"claude"}, 30,
-			[]tmux.Pane{pane}, map[string]string{"%5": limitedCapture})
+			[]tmux.Pane{pane}, map[string]string{paneID: limitedCapture})
 		env.fc.now = func() time.Time { return now }
 		// Production watermark path against the injected real store.
 		env.fc.store = store
@@ -1029,6 +1057,7 @@ func (env *failoverTestEnv) runOnceLogged(t *testing.T) []failoverDecision {
 // guarantee at the construction level: no checker object is ever created when
 // auto_failover is unset or no NTM config is loaded.
 func TestMaybeCheckCaamFailover_DefaultOffBuildsNothing(t *testing.T) {
+	t.Parallel()
 	c := New("fo-off", t.TempDir(), nil, "Coordinator")
 	c.maybeCheckCaamFailover(t.Context())
 	if c.caamFailover != nil {
@@ -1126,6 +1155,7 @@ func TestFailoverProviderKeepsAntigravityOnItsOwnCAAMTool(t *testing.T) {
 }
 
 func TestNewFailoverChecker_ConstructionGate(t *testing.T) {
+	t.Parallel()
 	off := config.DefaultCAAMConfig()
 	if fc := newFailoverChecker("s", t.TempDir(), off); fc != nil {
 		t.Fatal("checker constructed with auto_failover=false")
@@ -1156,6 +1186,7 @@ func TestNewFailoverChecker_ConstructionGate(t *testing.T) {
 // TestResetBeyondHorizon covers the horizon decision helper, including the
 // documented unparseable-hint rule.
 func TestResetBeyondHorizon(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 8, 15, 22, 0, 0, 0, time.Local)
 	horizon := 30 * time.Minute
 	mk := func(wait int, hint string) (bool, string) {
@@ -1190,6 +1221,7 @@ func TestResetBeyondHorizon(t *testing.T) {
 // TestParseResetClock covers 12h/24h clock extraction and next-occurrence
 // rollover.
 func TestParseResetClock(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 8, 15, 22, 0, 0, 0, time.Local)
 	cases := []struct {
 		hint     string
@@ -1230,6 +1262,7 @@ func TestParseResetClock(t *testing.T) {
 
 // TestMatchedBannerLine verifies best-effort banner evidence extraction.
 func TestMatchedBannerLine(t *testing.T) {
+	t.Parallel()
 	banner := matchedBannerLine(limitedCapture, "cc")
 	t.Logf("banner: %q", banner)
 	if !strings.Contains(banner, "rate limit exceeded") {

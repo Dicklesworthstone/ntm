@@ -132,7 +132,7 @@ func (s *Server) handleSessionEvents(w http.ResponseWriter, r *http.Request, ses
 	eventsData := s.eventBus.History(100)
 
 	// Filter to session if specified
-	var filtered []events.BusEvent
+	filtered := make([]events.BusEvent, 0)
 	for _, e := range eventsData {
 		if sessionID == "" || e.EventSession() == sessionID {
 			filtered = append(filtered, e)
@@ -865,6 +865,8 @@ type CreateSessionRequest struct {
 	Panes   int    `json:"panes,omitempty"`
 }
 
+const maxSessionCreatePanes = 64
+
 // handleCreateSessionV1 handles POST /api/v1/sessions.
 func (s *Server) handleCreateSessionV1(w http.ResponseWriter, r *http.Request) {
 	reqID := requestIDFromContext(r.Context())
@@ -883,6 +885,12 @@ func (s *Server) handleCreateSessionV1(w http.ResponseWriter, r *http.Request) {
 	if err := tmux.ValidateSessionName(req.Session); err != nil {
 		writeErrorResponse(w, http.StatusBadRequest, ErrCodeBadRequest,
 			fmt.Sprintf("invalid session name: %s", err.Error()), nil, reqID)
+		return
+	}
+
+	if req.Panes < 0 || req.Panes > maxSessionCreatePanes {
+		writeErrorResponse(w, http.StatusBadRequest, ErrCodeBadRequest,
+			fmt.Sprintf("panes must be between 0 and %d", maxSessionCreatePanes), nil, reqID)
 		return
 	}
 

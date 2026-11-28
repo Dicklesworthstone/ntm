@@ -305,3 +305,223 @@ func TestBugsListCLI_SeverityAndFileFilters(t *testing.T) {
 func runScan(path string, opts scanner.ScanOptions, createBeads, updateBeads, notifyAgents bool, bridgeCfg scanner.BridgeConfig, analyzeImpact, showHotspots, priorityReport bool) error {
 	return runScanWithConfig(path, opts, nil, scanOutputFilters{}, createBeads, updateBeads, notifyAgents, bridgeCfg, analyzeImpact, showHotspots, priorityReport)
 }
+
+func TestScanCLI_ProjectBeadsAndNotificationsOptIn(t *testing.T) {
+	t.Setenv("UBS_PATH", "")
+	t.Setenv("NTM_SCANNER_AUTO_BEADS", "")
+	t.Setenv("NTM_SCANNER_MIN_SEVERITY", "")
+	t.Setenv("NTM_CONFIG", "")
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+
+	origCfg := cfg
+	origAvail := scanIsAvailable
+	origNewRunner := newScanRunner
+	origCreateBeads := createBeadsFromScan
+	origUpdateBeads := updateBeadsFromScan
+	origNotify := notifyScanResults
+	cfg = nil
+	t.Cleanup(func() {
+		cfg = origCfg
+		scanIsAvailable = origAvail
+		newScanRunner = origNewRunner
+		createBeadsFromScan = origCreateBeads
+		updateBeadsFromScan = origUpdateBeads
+		notifyScanResults = origNotify
+	})
+
+	scanIsAvailable = func() bool { return true }
+
+	t.Run("defaults without ntm yaml never auto-notify or auto-close beads", func(t *testing.T) {
+		dir := t.TempDir()
+		rec := &recordingIncrementalScanner{
+			result: &scanner.ScanResult{
+				Project: dir,
+				Totals:  scanner.ScanTotals{Files: 1, Warning: 1},
+				Findings: []scanner.Finding{
+					{File: "main.go", Line: 10, Severity: scanner.SeverityWarning, Message: "warn"},
+				},
+			},
+		}
+		newScanRunner = func() (scanRunner, error) { return rec, nil }
+
+		var createdCfg scanner.BridgeConfig
+		createCalls, updateCalls, notifyCalls := 0, 0, 0
+		createBeadsFromScan = func(_ *scanner.ScanResult, cfg scanner.BridgeConfig) (*scanner.BridgeResult, error) {
+			createCalls++
+			createdCfg = cfg
+			return &scanner.BridgeResult{Created: 1}, nil
+		}
+		updateBeadsFromScan = func(_ *scanner.ScanResult, _ scanner.BridgeConfig) (*scanner.BridgeResult, error) {
+			updateCalls++
+			return &scanner.BridgeResult{}, nil
+		}
+		notifyScanResults = func(_ context.Context, _ *scanner.ScanResult, _ string) error {
+			notifyCalls++
+			return nil
+		}
+
+		if _, err := captureStdout(t, func() error {
+			_, runErr := execCommand(t, "scan", dir, "--create-beads", "--json")
+			return runErr
+		}); err != nil {
+			t.Fatalf("scan --create-beads failed: %v", err)
+		}
+		if createCalls != 1 {
+			t.Fatalf("createCalls = %d, want 1", createCalls)
+		}
+		if len(createdCfg.Labels) != 1 || createdCfg.Labels[0] != "ubs-scan" {
+			t.Fatalf("default bridge labels = %v, want [ubs-scan]", createdCfg.Labels)
+		}
+		if updateCalls != 0 {
+			t.Fatalf("updateCalls = %d, want 0 when .ntm.yaml did not explicitly set beads.auto_close", updateCalls)
+		}
+		if notifyCalls != 0 {
+			t.Fatalf("notifyCalls = %d, want 0 when neither --notify nor .ntm.yaml notifications is set", notifyCalls)
+		}
+	})
+
+	t.Run("explicit ntm yaml beads and notifications are honored", func(t *testing.T) {
+		dir := t.TempDir()
+		yamlCfg := "scanner:\n" +
+			"  beads:\n" +
+			"    auto_create: true\n" +
+			"    auto_close: true\n" +
+			"    labels:\n" +
+			"      - sec-audit\n" +
+			"  notifications:\n" +
+			"    enabled: true\n" +
+			"    on_new_critical: true\n" +
+			"    summary_after_scan: false\n"
+		if err := os.WriteFile(filepath.Join(dir, ".ntm.yaml"), []byte(yamlCfg), 0o644); err != nil {
+			t.Fatalf("write .ntm.yaml: %v", err)
+		}
+
+		var createdCfg scanner.BridgeConfig
+		createCalls, updateCalls, notifyCalls := 0, 0, 0
+		createBeadsFromScan = func(_ *scanner.ScanResult, cfg scanner.BridgeConfig) (*scanner.BridgeResult, error) {
+			createCalls++
+			createdCfg = cfg
+			return &scanner.BridgeResult{Created: 1}, nil
+		}
+		updateBeadsFromScan = func(_ *scanner.ScanResult, _ scanner.BridgeConfig) (*scanner.BridgeResult, error) {
+			updateCalls++
+			return &scanner.BridgeResult{}, nil
+		}
+		notifyScanResults = func(_ context.Context, _ *scanner.ScanResult, _ string) error {
+			notifyCalls++
+			return nil
+		}
+
+		// Warning-only scan: creates & updates beads with project labels, does NOT notify when only on_new_critical=true.
+		warnRec := &recordingIncrementalScanner{
+			result: &scanner.ScanResult{
+				Project: dir,
+				Totals:  scanner.ScanTotals{Files: 1, Warning: 1},
+				Findings: []scanner.Finding{
+					{File: "main.go", Line: 10, Severity: scanner.SeverityWarning, Message: "warn"},
+				},
+			},
+		}
+		newScanRunner = func() (scanRunner, error) { return warnRec, nil }
+		if _, err := captureStdout(t, func() error {
+			_, runErr := execCommand(t, "scan", dir, "--json")
+			return runErr
+		}); err != nil {
+			t.Fatalf("warning scan with explicit .ntm.yaml failed: %v", err)
+		}
+		if createCalls != 1 || updateCalls != 1 {
+			t.Fatalf("createCalls=%d updateCalls=%d, want 1, 1", createCalls, updateCalls)
+		}
+		if len(createdCfg.Labels) != 1 || createdCfg.Labels[0] != "sec-audit" {
+			t.Fatalf("project bridge labels = %v, want [sec-audit]", createdCfg.Labels)
+		}
+		if notifyCalls != 0 {
+			t.Fatalf("notifyCalls = %d on warning-only scan, want 0 (on_new_critical=true, summary_after_scan=false)", notifyCalls)
+		}
+
+		// Critical scan: triggers notification from explicit .ntm.yaml.
+		critRec := &recordingIncrementalScanner{
+			result: &scanner.ScanResult{
+				Project: dir,
+				Totals:  scanner.ScanTotals{Files: 1, Critical: 1},
+				Findings: []scanner.Finding{
+					{File: "main.go", Line: 20, Severity: scanner.SeverityCritical, Message: "crit"},
+				},
+			},
+		}
+		newScanRunner = func() (scanRunner, error) { return critRec, nil }
+		_, _ = captureStdout(t, func() error {
+			_, runErr := execCommand(t, "scan", dir, "--json")
+			return runErr
+		})
+		if createCalls != 2 {
+			t.Fatalf("createCalls = %d on critical scan, want 2", createCalls)
+		}
+		if notifyCalls != 1 {
+			t.Fatalf("notifyCalls = %d on critical scan, want 1", notifyCalls)
+		}
+
+		// Explicit --notify=false overrides .ntm.yaml notifications (while scan still executes).
+		_, _ = captureStdout(t, func() error {
+			_, runErr := execCommand(t, "scan", dir, "--notify=false", "--json")
+			return runErr
+		})
+		if createCalls != 3 {
+			t.Fatalf("createCalls = %d after explicit --notify=false, want 3", createCalls)
+		}
+		if notifyCalls != 1 {
+			t.Fatalf("notifyCalls = %d after explicit --notify=false, want 1", notifyCalls)
+		}
+	})
+
+	t.Run("null or empty ntm yaml notifications and auto_close do not opt in", func(t *testing.T) {
+		dir := t.TempDir()
+		yamlCfg := "scanner:\n" +
+			"  beads:\n" +
+			"    auto_create: true\n" +
+			"    auto_close: null\n" +
+			"  notifications: {}\n"
+		if err := os.WriteFile(filepath.Join(dir, ".ntm.yaml"), []byte(yamlCfg), 0o644); err != nil {
+			t.Fatalf("write .ntm.yaml: %v", err)
+		}
+
+		rec := &recordingIncrementalScanner{
+			result: &scanner.ScanResult{
+				Project: dir,
+				Totals:  scanner.ScanTotals{Files: 1, Critical: 1},
+				Findings: []scanner.Finding{
+					{File: "main.go", Line: 20, Severity: scanner.SeverityCritical, Message: "crit"},
+				},
+			},
+		}
+		newScanRunner = func() (scanRunner, error) { return rec, nil }
+
+		createCalls, updateCalls, notifyCalls := 0, 0, 0
+		createBeadsFromScan = func(_ *scanner.ScanResult, _ scanner.BridgeConfig) (*scanner.BridgeResult, error) {
+			createCalls++
+			return &scanner.BridgeResult{Created: 1}, nil
+		}
+		updateBeadsFromScan = func(_ *scanner.ScanResult, _ scanner.BridgeConfig) (*scanner.BridgeResult, error) {
+			updateCalls++
+			return &scanner.BridgeResult{}, nil
+		}
+		notifyScanResults = func(_ context.Context, _ *scanner.ScanResult, _ string) error {
+			notifyCalls++
+			return nil
+		}
+
+		_, _ = captureStdout(t, func() error {
+			_, runErr := execCommand(t, "scan", dir, "--json")
+			return runErr
+		})
+		if createCalls != 1 {
+			t.Fatalf("createCalls = %d, want 1", createCalls)
+		}
+		if updateCalls != 0 {
+			t.Fatalf("updateCalls = %d for auto_close: null, want 0", updateCalls)
+		}
+		if notifyCalls != 0 {
+			t.Fatalf("notifyCalls = %d for notifications: {}, want 0", notifyCalls)
+		}
+	})
+}

@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -583,6 +584,11 @@ func pipelineRecoveryHTTPJournal(t *testing.T, root, runID string) []byte {
 // rather than inventing a receipt or bypassing production admission checks.
 func pipelineRecoveryHTTPCheckpoint(t *testing.T, root, kind string) *pipeline.ExecutionState {
 	t.Helper()
+	return pipelineRecoveryHTTPCheckpointFor(t, root, kind, "delivery-session", "%17")
+}
+
+func pipelineRecoveryHTTPCheckpointFor(t *testing.T, root, kind, session, paneID string) *pipeline.ExecutionState {
+	t.Helper()
 	step := pipeline.Step{ID: "agent", Pane: pipeline.PaneSpec{Index: 1}, Prompt: "Work on this HTTP request", Wait: pipeline.WaitTime, Timeout: pipeline.Duration{Duration: 80 * time.Millisecond}}
 	if kind == "template" {
 		path := filepath.Join(root, "review.md")
@@ -598,13 +604,13 @@ func pipelineRecoveryHTTPCheckpoint(t *testing.T, root, kind string) *pipeline.E
 	if err != nil {
 		t.Fatal(err)
 	}
-	mock := pipeline.NewMockTmuxClient(tmux.Pane{ID: "%17", Index: 1, NTMIndex: 1, PID: 2718, Type: tmux.AgentClaude, Width: 120, Height: 40})
+	mock := pipeline.NewMockTmuxClient(tmux.Pane{ID: paneID, Index: 1, NTMIndex: 1, PID: 2718, Type: tmux.AgentClaude, Width: 120, Height: 40})
 	t.Cleanup(mock.Reset)
-	if err := mock.SetPaneOutput("%17", "OLD-ANSWER\n"); err != nil {
+	if err := mock.SetPaneOutput(paneID, "OLD-ANSWER\n"); err != nil {
 		t.Fatal(err)
 	}
 	mock.SetSubmissionVerifier(func(_, _, _ string) error { return errors.New("submission acknowledgment was lost") })
-	cfg := pipeline.DefaultExecutorConfig("delivery-session")
+	cfg := pipeline.DefaultExecutorConfig(session)
 	cfg.ProjectDir, cfg.WorkflowFile, cfg.RunID = root, path, pipeline.GenerateRunID()
 	executor := pipeline.NewExecutor(cfg)
 	executor.SetTmuxClient(mock)
@@ -614,7 +620,7 @@ func pipelineRecoveryHTTPCheckpoint(t *testing.T, root, kind string) *pipeline.E
 	if runErr == nil || state == nil || state.Status != pipeline.StatusFailed {
 		t.Fatalf("dispatch did not fail after uncertain submission: %+v %v", state, runErr)
 	}
-	history, err := mock.PasteHistory("%17")
+	history, err := mock.PasteHistory(paneID)
 	if err != nil || len(history) != 1 || len(mock.VerificationHistory()) != 1 {
 		t.Fatalf("initial dispatch must paste and verify exactly once: %+v %v", history, err)
 	}
@@ -623,6 +629,132 @@ func pipelineRecoveryHTTPCheckpoint(t *testing.T, root, kind string) *pipeline.E
 		t.Fatalf("uncertain delivery was not persisted: %+v %v", prior, err)
 	}
 	return prior
+}
+
+type keyedPipelineRecoveryTMUXRegistry struct {
+	dir string
+	seq atomic.Uint64
+}
+
+type keyedPipelineRecoveryTMUXEntry struct {
+	session string
+	paneID  string
+	root    string
+	logPath string
+}
+
+func newKeyedPipelineRecoveryHTTPTmux(t *testing.T) *keyedPipelineRecoveryTMUXRegistry {
+	t.Helper()
+	regDir := t.TempDir()
+	for _, sub := range []string{"by-session", "by-pane"} {
+		if err := os.MkdirAll(filepath.Join(regDir, sub), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const script = `#!/bin/sh
+reg="$NTM_HTTP_PIPELINE_RECOVERY_REGISTRY"
+case "$1" in
+  -V) echo 'tmux 3.4'; exit 0 ;;
+  list-sessions)
+    for f in "$reg"/by-session/*; do
+      [ -f "$f" ] || continue
+      printf '%s_NTM_SEP_1_NTM_SEP_0_NTM_SEP_1700000000\n' "$(basename "$f")"
+    done
+    exit 0 ;;
+esac
+target=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "-t" ]; then
+    target="$arg"
+    break
+  fi
+  prev="$arg"
+done
+clean="${target#=}"
+root=""
+if [ -f "$reg/by-pane/$clean" ]; then
+  root=$(cat "$reg/by-pane/$clean")
+elif [ -f "$reg/by-session/$clean" ]; then
+  root=$(cat "$reg/by-session/$clean")
+else
+  sess="${clean%%:*}"
+  if [ -f "$reg/by-session/$sess" ]; then
+    root=$(cat "$reg/by-session/$sess")
+  fi
+fi
+if [ -z "$root" ]; then
+  echo "can't find target: $target" >&2
+  exit 1
+fi
+printf '%s\n' "$*" >> "$root/recovery-tmux-calls"
+pane_id=$(cat "$root/recovery-pane-id")
+session=$(cat "$root/recovery-session")
+pid=$(cat "$root/recovery-pane-pid")
+hang=$(cat "$root/recovery-pane-hang")
+case "$1" in
+  list-panes)
+    printf '%s_NTM_SEP_1_NTM_SEP_%s__cc_1_NTM_SEP_claude_NTM_SEP_120_NTM_SEP_40_NTM_SEP_1_NTM_SEP_%s_NTM_SEP_0_NTM_SEP_cc_NTM_SEP__NTM_SEP__NTM_SEP_0\n' "$pane_id" "$session" "$pid" ;;
+  capture-pane)
+    if [ "$hang" = 1 ]; then exec sleep 30; fi
+    cat "$root/recovery-pane-output" ;;
+  display-message) printf '%s\n' "$root" ;;
+  load-buffer|paste-buffer|send-keys) exit 97 ;;
+esac
+`
+	bin := filepath.Join(regDir, "recovery-tmux")
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("NTM_HTTP_PIPELINE_RECOVERY_REGISTRY", regDir)
+	t.Setenv("NTM_TMUX_BINARY", bin)
+	oldClient := tmux.DefaultClient
+	fastClient := tmux.NewClient("")
+	fastClient.MaxSendDelay = 2 * time.Millisecond
+	tmux.DefaultClient = fastClient
+	t.Cleanup(func() {
+		tmux.DefaultClient = oldClient
+	})
+	return &keyedPipelineRecoveryTMUXRegistry{dir: regDir}
+}
+
+func (r *keyedPipelineRecoveryTMUXRegistry) nextTarget() (string, string) {
+	n := r.seq.Add(1)
+	return fmt.Sprintf("delivery-session-%d", n), fmt.Sprintf("%%%d", 100+n)
+}
+
+func (r *keyedPipelineRecoveryTMUXRegistry) register(t *testing.T, session, paneID, root, transcript string) keyedPipelineRecoveryTMUXEntry {
+	t.Helper()
+	for name, content := range map[string]string{
+		"recovery-session":     session,
+		"recovery-pane-id":     paneID,
+		"recovery-pane-pid":    "2718",
+		"recovery-pane-hang":   "0",
+		"recovery-pane-output": transcript,
+	} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(r.dir, "by-session", session), []byte(root), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(r.dir, "by-pane", paneID), []byte(root), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return keyedPipelineRecoveryTMUXEntry{
+		session: session,
+		paneID:  paneID,
+		root:    root,
+		logPath: filepath.Join(root, "recovery-tmux-calls"),
+	}
+}
+
+func (e keyedPipelineRecoveryTMUXEntry) setPID(t *testing.T, pid string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(e.root, "recovery-pane-pid"), []byte(pid), 0o600); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func pipelineRecoveryHTTPTmux(t *testing.T, root, transcript string) string {
@@ -675,14 +807,19 @@ func pipelineRecoveryHTTPAssertNoSend(t *testing.T, logPath string) {
 }
 
 func TestPipelineRecoverHTTPAcceptsThenResumesWithoutResending(t *testing.T) {
+	reg := newKeyedPipelineRecoveryHTTPTmux(t)
 	for _, kind := range []string{"prompt", "template"} {
+		kind := kind
 		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
 			srv, _ := setupTestServer(t)
 			srv.auth = AuthConfig{Mode: AuthModeAPIKey, APIKey: "pipeline-recovery-test-key", Role: RoleOperator}
 			root := srv.projectDir
-			prior := pipelineRecoveryHTTPCheckpoint(t, root, kind)
+			session, paneID := reg.nextTarget()
+			prior := pipelineRecoveryHTTPCheckpointFor(t, root, kind, session, paneID)
 			original := prior.AgentDeliveries["agent"]
-			logPath := pipelineRecoveryHTTPTmux(t, root, original.BeforeOutput+"\nFRESH-HTTP-ANSWER\n")
+			tmuxEntry := reg.register(t, session, paneID, root, original.BeforeOutput+"\nFRESH-HTTP-ANSWER\n")
+			logPath := tmuxEntry.logPath
 			path := "/api/v1/pipelines/" + prior.RunID + "/recover"
 			before := pipelineRecoveryHTTPJournal(t, root, prior.RunID)
 			rec, inspection := pipelineRecoveryHTTPServe(t, srv, pipelineRecoveryHTTPRequest(http.MethodGet, path, ""))
@@ -690,7 +827,7 @@ func TestPipelineRecoverHTTPAcceptsThenResumesWithoutResending(t *testing.T) {
 				t.Fatalf("inspection failed: %d %s", rec.Code, rec.Body)
 			}
 			entry := inspection.Deliveries[0]
-			if entry.StepID != "agent" || entry.Kind != kind || entry.Status != "sending" || !entry.CanAccept || entry.PaneID != "%17" || entry.PanePID != 2718 || len(entry.ReceiptToken) != 64 {
+			if entry.StepID != "agent" || entry.Kind != kind || entry.Status != "sending" || !entry.CanAccept || entry.PaneID != paneID || entry.PanePID != 2718 || len(entry.ReceiptToken) != 64 {
 				t.Fatalf("wrong recovery identity: %+v", entry)
 			}
 			for _, hidden := range []string{"OLD-ANSWER", "FRESH-HTTP-ANSWER", "Work on this", "before_output", "prompt_hash", "workflow_file"} {
@@ -741,7 +878,7 @@ func TestPipelineRecoverHTTPAcceptsThenResumesWithoutResending(t *testing.T) {
 			}
 			// An immutable decision remains replayable after completion, even
 			// when the old physical agent process has since been replaced.
-			t.Setenv("NTM_HTTP_PIPELINE_RECOVERY_PID", "9999")
+			tmuxEntry.setPID(t, "9999")
 			completedBytes := pipelineRecoveryHTTPJournal(t, root, prior.RunID)
 			rec, replay = pipelineRecoveryHTTPServe(t, srv, pipelineRecoveryHTTPRequest(http.MethodPost, path, body))
 			if rec.Code != http.StatusOK || !replay.Replayed || replay.Delivery.Status != "completed" || replay.Delivery.ResolvedAt != accepted.Delivery.ResolvedAt || !bytes.Equal(completedBytes, pipelineRecoveryHTTPJournal(t, root, prior.RunID)) {
@@ -753,13 +890,18 @@ func TestPipelineRecoverHTTPAcceptsThenResumesWithoutResending(t *testing.T) {
 }
 
 func TestPipelineRecoverHTTPRefusalsPreserveJournal(t *testing.T) {
+	reg := newKeyedPipelineRecoveryHTTPTmux(t)
 	for _, scenario := range []string{"stale receipt", "changed pane lifetime", "lost output boundary", "live owner", "conflicting reason", "missing workflow"} {
+		scenario := scenario
 		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
 			srv, _ := setupTestServer(t)
 			srv.auth = AuthConfig{Mode: AuthModeAPIKey, APIKey: "pipeline-recovery-test-key", Role: RoleOperator}
 			root := srv.projectDir
-			prior := pipelineRecoveryHTTPCheckpoint(t, root, "prompt")
-			logPath := pipelineRecoveryHTTPTmux(t, root, prior.AgentDeliveries["agent"].BeforeOutput+"\nFRESH-HTTP-ANSWER\n")
+			session, paneID := reg.nextTarget()
+			prior := pipelineRecoveryHTTPCheckpointFor(t, root, "prompt", session, paneID)
+			tmuxEntry := reg.register(t, session, paneID, root, prior.AgentDeliveries["agent"].BeforeOutput+"\nFRESH-HTTP-ANSWER\n")
+			logPath := tmuxEntry.logPath
 			path := "/api/v1/pipelines/" + prior.RunID + "/recover"
 			_, inspection := pipelineRecoveryHTTPServe(t, srv, pipelineRecoveryHTTPRequest(http.MethodGet, path, ""))
 			if len(inspection.Deliveries) != 1 {
@@ -775,7 +917,7 @@ func TestPipelineRecoverHTTPRefusalsPreserveJournal(t *testing.T) {
 					token = "0" + token[1:]
 				}
 			case "changed pane lifetime":
-				t.Setenv("NTM_HTTP_PIPELINE_RECOVERY_PID", "9999")
+				tmuxEntry.setPID(t, "9999")
 			case "lost output boundary":
 				if err := os.WriteFile(filepath.Join(root, "recovery-pane-output"), []byte("UNRELATED-REPLACEMENT-SCREEN"), 0600); err != nil {
 					t.Fatal(err)

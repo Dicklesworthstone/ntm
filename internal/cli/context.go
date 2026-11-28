@@ -937,17 +937,28 @@ func runContextStatus(ctx context.Context, opts contextStatusOptions, deps conte
 	})
 
 	type paneRef struct {
-		agentID   string
-		agentType string
-		model     string
-		pane      tmux.Pane
+		monitorKey string
+		agentID    string
+		agentType  string
+		model      string
+		pane       tmux.Pane
 	}
+	multiWindow := tmux.PanesSpanMultipleWindows(selected)
 	refs := make([]paneRef, 0, len(selected))
+	agentIDByKey := make(map[string]string, len(selected))
 
 	for _, pane := range selected {
 		agentID := strings.TrimSpace(pane.Title)
 		if agentID == "" {
-			agentID = fmt.Sprintf("%s_pane_%d", session, pane.Index)
+			if multiWindow {
+				agentID = fmt.Sprintf("%s_pane_%d.%d", session, pane.WindowIndex, pane.Index)
+			} else {
+				agentID = fmt.Sprintf("%s_pane_%d", session, pane.Index)
+			}
+		}
+		monitorKey := strings.TrimSpace(pane.ID)
+		if monitorKey == "" {
+			monitorKey = fmt.Sprintf("%s:%d.%d", session, pane.WindowIndex, pane.Index)
 		}
 		agentType := string(agent.AgentType(pane.Type).Canonical())
 		model := strings.TrimSpace(pane.Variant)
@@ -964,7 +975,7 @@ func runContextStatus(ctx context.Context, opts contextStatusOptions, deps conte
 			}
 		}
 
-		monitor.RegisterAgentWithTranscript(agentID, pane.ID, model, agentType, session, transcriptPath)
+		monitor.RegisterAgentWithTranscript(monitorKey, pane.ID, model, agentType, session, transcriptPath)
 
 		var captured string
 		if deps.capture != nil && pane.ID != "" {
@@ -972,23 +983,25 @@ func runContextStatus(ctx context.Context, opts contextStatusOptions, deps conte
 		}
 
 		if captured != "" && ntmctx.ParseRobotModeContext(captured) != nil {
-			monitor.UpdateFromRobotMode(agentID, captured)
+			monitor.UpdateFromRobotMode(monitorKey, captured)
 		} else if transcriptUsage != nil && (transcriptUsage.InputTokens > 0 || transcriptUsage.OutputTokens > 0 || transcriptUsage.Tokens > 0) {
 			inTokens := int64(transcriptUsage.InputTokens + transcriptUsage.CacheReadTokens + transcriptUsage.CacheCreationTokens)
 			outTokens := int64(transcriptUsage.OutputTokens)
 			if inTokens == 0 && outTokens == 0 && transcriptUsage.Tokens > 0 {
 				inTokens = int64(transcriptUsage.Tokens)
 			}
-			monitor.RecordMessage(agentID, inTokens, outTokens)
+			monitor.RecordMessage(monitorKey, inTokens, outTokens)
 		} else if transcriptPath != "" {
-			_, _ = monitor.UpdateFromTranscript(agentID)
+			_, _ = monitor.UpdateFromTranscript(monitorKey)
 		}
 
+		agentIDByKey[monitorKey] = agentID
 		refs = append(refs, paneRef{
-			agentID:   agentID,
-			agentType: agentType,
-			model:     model,
-			pane:      pane,
+			monitorKey: monitorKey,
+			agentID:    agentID,
+			agentType:  agentType,
+			model:      model,
+			pane:       pane,
 		})
 	}
 
@@ -997,6 +1010,27 @@ func runContextStatus(ctx context.Context, opts contextStatusOptions, deps conte
 	if aboveThreshold == nil {
 		aboveThreshold = []ntmctx.AgentContextInfo{}
 	}
+	for i := range aboveThreshold {
+		if displayID, ok := agentIDByKey[aboveThreshold[i].AgentID]; ok && displayID != "" {
+			aboveThreshold[i].AgentID = displayID
+		}
+	}
+	sort.Slice(aboveThreshold, func(i, j int) bool {
+		var ui, uj float64
+		if aboveThreshold[i].Estimate != nil {
+			ui = aboveThreshold[i].Estimate.UsagePercent
+		}
+		if aboveThreshold[j].Estimate != nil {
+			uj = aboveThreshold[j].Estimate.UsagePercent
+		}
+		if ui != uj {
+			return ui > uj
+		}
+		if aboveThreshold[i].AgentID != aboveThreshold[j].AgentID {
+			return aboveThreshold[i].AgentID < aboveThreshold[j].AgentID
+		}
+		return aboveThreshold[i].PaneID < aboveThreshold[j].PaneID
+	})
 
 	agents := make([]ContextAgentStatus, 0, len(refs))
 	for _, ref := range refs {
@@ -1006,8 +1040,8 @@ func runContextStatus(ctx context.Context, opts contextStatusOptions, deps conte
 			PaneIndex: ref.pane.Index,
 			AgentType: ref.agentType,
 			Model:     ref.model,
-			Estimate:  allEstimates[ref.agentID],
-			Handoff:   monitor.ShouldTriggerHandoff(ref.agentID, nil),
+			Estimate:  allEstimates[ref.monitorKey],
+			Handoff:   monitor.ShouldTriggerHandoff(ref.monitorKey, nil),
 		}
 		if st, ok := statusByPaneID[ref.pane.ID]; ok {
 			entry.State = string(st.State)
@@ -1073,12 +1107,14 @@ func renderContextStatusText(w io.Writer, result ContextStatusResult) {
 }
 
 type contextRecoverOptions struct {
-	Session  string
-	Pane     int
-	PaneID   string
-	Prompt   string
-	Cooldown time.Duration
-	NoBeads  bool
+	Session   string
+	Pane      string
+	PaneSet   bool
+	PaneID    string
+	PaneIDSet bool
+	Prompt    string
+	Cooldown  time.Duration
+	NoBeads   bool
 }
 
 type contextRecoverDeps struct {
@@ -1111,7 +1147,7 @@ func newContextRecoverCmd() *cobra.Command {
 }
 
 func newContextRecoverCmdWithDeps(deps *contextRecoverDeps) *cobra.Command {
-	opts := contextRecoverOptions{Pane: -1}
+	opts := contextRecoverOptions{}
 
 	cmd := &cobra.Command{
 		Use:   "recover <session>",
@@ -1119,6 +1155,8 @@ func newContextRecoverCmdWithDeps(deps *contextRecoverDeps) *cobra.Command {
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			opts.Session = strings.TrimSpace(args[0])
+			opts.PaneSet = cmd.Flags().Changed("pane")
+			opts.PaneIDSet = cmd.Flags().Changed("pane-id")
 			active := deps
 			if active == nil {
 				defaults := defaultContextRecoverDeps(cmd.OutOrStdout())
@@ -1148,7 +1186,7 @@ func newContextRecoverCmdWithDeps(deps *contextRecoverDeps) *cobra.Command {
 		},
 	}
 
-	cmd.Flags().IntVar(&opts.Pane, "pane", -1, "Target pane index (sends to all agent panes when omitted)")
+	cmd.Flags().StringVar(&opts.Pane, "pane", "", "Target pane selector (N, W.P, or %N; sends to all agent panes when omitted)")
 	cmd.Flags().StringVar(&opts.PaneID, "pane-id", "", "Durable tmux pane ID (e.g. %17)")
 	cmd.Flags().StringVar(&opts.Prompt, "prompt", "", "Custom recovery prompt override")
 	cmd.Flags().DurationVar(&opts.Cooldown, "cooldown", 0, "Per-pane recovery cooldown override")
@@ -1218,45 +1256,55 @@ func runContextRecover(ctx context.Context, opts contextRecoverOptions, deps con
 		outcomes = append(outcomes, out)
 	}
 
-	if opts.Pane >= 0 && strings.TrimSpace(opts.PaneID) == "" {
-		paneKey := fmt.Sprintf("%s:.%d", session, opts.Pane)
-		if can, reason := rm.CanSendRecovery(paneKey); !can {
-			recordOutcome(paneKey, opts.Pane, false, reason, nil)
-		} else {
-			sent, sendErr := rm.SendRecoveryPrompt(session, opts.Pane)
-			recordOutcome(paneKey, opts.Pane, sent, "", sendErr)
-		}
-	} else {
-		panes, panesErr := deps.panes(session)
-		if panesErr != nil {
-			return ContextRecoverResult{Session: session}, panesErr
-		}
-		var targets []tmux.Pane
-		if paneID := strings.TrimSpace(opts.PaneID); paneID != "" {
-			for _, p := range panes {
-				if p.ID == paneID {
-					targets = append(targets, p)
-					break
-				}
+	panes, panesErr := deps.panes(session)
+	if panesErr != nil {
+		return ContextRecoverResult{Session: session}, panesErr
+	}
+
+	paneSelector := strings.TrimSpace(opts.Pane)
+	paneID := strings.TrimSpace(opts.PaneID)
+	if opts.PaneSet && paneSelector == "" {
+		return ContextRecoverResult{Session: session}, fmt.Errorf("--pane cannot be empty")
+	}
+	if opts.PaneIDSet && paneID == "" {
+		return ContextRecoverResult{Session: session}, fmt.Errorf("--pane-id cannot be empty")
+	}
+	if paneSelector != "" && paneID != "" && paneSelector != paneID {
+		return ContextRecoverResult{Session: session}, fmt.Errorf("--pane (%s) and --pane-id (%s) cannot specify different targets", paneSelector, paneID)
+	}
+
+	var targets []tmux.Pane
+	switch {
+	case paneID != "":
+		for _, p := range panes {
+			if p.ID == paneID {
+				targets = append(targets, p)
+				break
 			}
-			if len(targets) == 0 {
-				return ContextRecoverResult{Session: session}, fmt.Errorf("pane %s not found in session %s", paneID, session)
-			}
-		} else {
-			selected, selErr := selectContextInjectionPanes(panes, "", false, session)
-			if selErr != nil {
-				return ContextRecoverResult{Session: session}, selErr
-			}
-			targets = selected
 		}
-		for _, p := range targets {
-			if can, reason := rm.CanSendRecovery(p.ID); !can {
-				recordOutcome(p.ID, p.Index, false, reason, nil)
-				continue
-			}
-			sent, sendErr := rm.SendRecoveryPromptByID(session, p.Index, p.ID, "manual")
-			recordOutcome(p.ID, p.Index, sent, "", sendErr)
+		if len(targets) == 0 {
+			return ContextRecoverResult{Session: session}, fmt.Errorf("pane %s not found in session %s", paneID, session)
 		}
+	case paneSelector != "":
+		selected, selErr := tmux.ResolvePaneSelectors(panes, []string{paneSelector}, true)
+		if selErr != nil {
+			return ContextRecoverResult{Session: session}, selErr
+		}
+		targets = selected
+	default:
+		selected, selErr := selectContextInjectionPanes(panes, "", false, session)
+		if selErr != nil {
+			return ContextRecoverResult{Session: session}, selErr
+		}
+		targets = selected
+	}
+	for _, p := range targets {
+		if can, reason := rm.CanSendRecovery(p.ID); !can {
+			recordOutcome(p.ID, p.Index, false, reason, nil)
+			continue
+		}
+		sent, sendErr := rm.SendRecoveryPromptByID(session, p.Index, p.ID, "manual")
+		recordOutcome(p.ID, p.Index, sent, "", sendErr)
 	}
 
 	events := rm.GetRecoveryEvents()

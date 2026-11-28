@@ -146,7 +146,6 @@ func (p *parserImpl) detectByPatternFrequency(output string) AgentType {
 	scores[AgentTypeClaudeCode] = p.countMatches(output, ccWorkingPatterns)
 	scores[AgentTypeCodex] = p.countMatches(output, codWorkingPatterns)
 	scores[AgentTypeGemini] = p.countMatches(output, gmiWorkingPatterns)
-	scores[AgentTypeGrok] = p.countMatches(output, grokWorkingPatterns)
 	if GrokActivelyWorking(output, 0) {
 		scores[AgentTypeGrok]++
 	}
@@ -170,15 +169,16 @@ func (p *parserImpl) detectByPatternFrequency(output string) AgentType {
 	scores[AgentTypeOllama] = p.countMatches(output, ollamaWorkingPatterns)
 
 	// Find highest scoring type with deterministic tie-breaking across all 12 built-in harnesses.
+	// Preserve historical Claude > Codex > Gemini precedence so generic prose never reclassifies Gemini.
 	priority := []AgentType{
 		AgentTypeClaudeCode,
 		AgentTypeCodex,
-		AgentTypeGrok,
+		AgentTypeGemini,
 		AgentTypeOmp,
 		AgentTypePi,
 		AgentTypeOpencode,
+		AgentTypeGrok,
 		AgentTypeAntigravity,
-		AgentTypeGemini,
 		AgentTypeCursor,
 		AgentTypeWindsurf,
 		AgentTypeAider,
@@ -758,7 +758,7 @@ func (p *parserImpl) detectIdle(output string, agentType AgentType) bool {
 		return matchAnyRegex(lastLines, ccIdlePatterns) ||
 			matchAnyRegex(lastLines, codIdlePatterns) ||
 			matchAnyRegex(lastLines, gmiIdlePatterns) ||
-			matchAnyRegex(lastLines, grokIdlePatterns) ||
+			(!GrokActivelyWorking(output, 0) && matchAnyRegex(lastLines, grokIdlePatterns)) ||
 			OpencodeIdlePromptShowing(output) ||
 			OmpIdlePromptShowing(output) ||
 			matchAnyRegex(lastLines, cursorIdlePatterns) ||

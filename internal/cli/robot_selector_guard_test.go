@@ -147,7 +147,7 @@ func TestRobotPaneSelectorRegistryCoversConsumers(t *testing.T) {
 			t.Errorf("%s reads --panes but its registry surface does not declare it", command)
 		}
 	}
-	for _, command := range []string{"robot-send", "robot-history"} {
+	for _, command := range []string{"robot-send", "robot-history", "robot-inspect-pane", "robot-context-inject"} {
 		accepts, known := robot.SurfaceParameterSupport(command, "pane")
 		if !known || !accepts {
 			t.Errorf("%s reads --pane but its registry surface does not declare it (known=%v accepts=%v)", command, known, accepts)
@@ -157,5 +157,24 @@ func TestRobotPaneSelectorRegistryCoversConsumers(t *testing.T) {
 	// registry must keep agreeing so the guard fails it closed earlier.
 	if accepts, known := robot.SurfaceParameterSupport("robot-switch-account", "pane"); !known || accepts {
 		t.Errorf("robot-switch-account must be known and must not declare --pane (known=%v accepts=%v)", known, accepts)
+	}
+}
+
+func TestSplitRobotInspectPaneTarget_EdgeCases(t *testing.T) {
+	t.Parallel()
+	if s, p, err := splitRobotInspectPaneTarget("proj:%5", ""); err != nil || s != "proj" || p != "%5" {
+		t.Fatalf("split(proj:%%5, '') = (%q,%q,%v)", s, p, err)
+	}
+	if s, p, err := splitRobotInspectPaneTarget("proj:1.2", ""); err != nil || s != "proj" || p != "1.2" {
+		t.Fatalf("split(proj:1.2, '') = (%q,%q,%v)", s, p, err)
+	}
+	if s, p, err := splitRobotInspectPaneTarget("proj", "%5"); err != nil || s != "proj" || p != "%5" {
+		t.Fatalf("split(proj, %%5) = (%q,%q,%v)", s, p, err)
+	}
+	if _, _, err := splitRobotInspectPaneTarget("proj:1.2", "%5"); err == nil {
+		t.Fatal("expected error for conflicting inline selector and --pane")
+	}
+	if _, _, err := splitRobotInspectPaneTarget("proj:0:1", ""); err == nil {
+		t.Fatal("expected error for multi-colon target proj:0:1")
 	}
 }

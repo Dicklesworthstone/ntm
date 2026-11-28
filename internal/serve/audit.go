@@ -153,7 +153,7 @@ func NewAuditStore(cfg AuditStoreConfig) (*AuditStore, error) {
 
 	// Ensure directory exists
 	if cfg.DBPath != "" {
-		if err := os.MkdirAll(filepath.Dir(cfg.DBPath), 0755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(cfg.DBPath), 0700); err != nil {
 			return nil, fmt.Errorf("create audit db dir: %w", err)
 		}
 	}
@@ -189,7 +189,7 @@ func NewAuditStore(cfg AuditStoreConfig) (*AuditStore, error) {
 
 	// Initialize JSONL file
 	if cfg.JSONLPath != "" {
-		if err := os.MkdirAll(filepath.Dir(cfg.JSONLPath), 0755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(cfg.JSONLPath), 0700); err != nil {
 			if store.db != nil {
 				if closeErr := store.db.Close(); closeErr != nil {
 					log.Printf("audit: close db after mkdir failure: %v", closeErr)
@@ -197,7 +197,7 @@ func NewAuditStore(cfg AuditStoreConfig) (*AuditStore, error) {
 			}
 			return nil, fmt.Errorf("create audit log dir: %w", err)
 		}
-		f, err := os.OpenFile(cfg.JSONLPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
+		f, err := os.OpenFile(cfg.JSONLPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 		if err != nil {
 			if store.db != nil {
 				if closeErr := store.db.Close(); closeErr != nil {
@@ -668,7 +668,7 @@ func (s *AuditStore) rotateJSONLIfLarge(path string) error {
 	}
 	if err := os.Rename(path, rotated); err != nil {
 		// Reopen the original so auditing continues even if rotation failed.
-		if f, openErr := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644); openErr == nil {
+		if f, openErr := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600); openErr == nil {
 			s.jsonlFile = f
 		} else {
 			s.jsonlFile = nil
@@ -676,7 +676,7 @@ func (s *AuditStore) rotateJSONLIfLarge(path string) error {
 		return fmt.Errorf("rename audit log: %w", err)
 	}
 
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 	if err != nil {
 		s.jsonlFile = nil
 		return fmt.Errorf("reopen audit log after rotate: %w", err)

@@ -7,10 +7,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -20,6 +23,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/Dicklesworthstone/ntm/internal/bv"
+	"github.com/Dicklesworthstone/ntm/internal/config"
 	"github.com/Dicklesworthstone/ntm/internal/scanner"
 	"github.com/Dicklesworthstone/ntm/internal/webhook"
 )
@@ -62,14 +66,15 @@ type ScanRecord struct {
 
 // FindingRecord represents a finding with additional metadata
 type FindingRecord struct {
-	ID          string          `json:"id"`
-	ScanID      string          `json:"scan_id"`
-	Finding     scanner.Finding `json:"finding"`
-	Dismissed   bool            `json:"dismissed"`
-	DismissedAt *time.Time      `json:"dismissed_at,omitempty"`
-	DismissedBy string          `json:"dismissed_by,omitempty"`
-	BeadID      string          `json:"bead_id,omitempty"`
-	CreatedAt   time.Time       `json:"created_at"`
+	ID              string          `json:"id"`
+	ScanID          string          `json:"scan_id"`
+	Finding         scanner.Finding `json:"finding"`
+	Dismissed       bool            `json:"dismissed"`
+	DismissedAt     *time.Time      `json:"dismissed_at,omitempty"`
+	DismissedBy     string          `json:"dismissed_by,omitempty"`
+	DismissedReason string          `json:"dismissed_reason,omitempty"`
+	BeadID          string          `json:"bead_id,omitempty"`
+	CreatedAt       time.Time       `json:"created_at"`
 
 	// beadPending marks a finding whose bead is being created right now.
 	// Unexported so it never reaches the API surface; it exists only to make
@@ -136,6 +141,35 @@ func NewScannerStore() *ScannerStore {
 	}
 }
 
+const maxRetainedScans = 100
+
+func sanitizeWebhookEndpointForLog(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return "<invalid-url>"
+	}
+	return u.Scheme + "://" + u.Host
+}
+
+func sanitizeWebhookErrorForLog(err error) string {
+	if err == nil {
+		return ""
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr != nil {
+		safeURL := sanitizeWebhookEndpointForLog(urlErr.URL)
+		if urlErr.Err != nil {
+			return fmt.Sprintf("%s %s: %v", urlErr.Op, safeURL, urlErr.Err)
+		}
+		return fmt.Sprintf("%s %s", urlErr.Op, safeURL)
+	}
+	return err.Error()
+}
+
 // TryStartScan atomically registers a new pending/running scan only when no other
 // active scan exists. It returns the conflicting active scan when registration fails.
 func (s *ScannerStore) TryStartScan(scan *ScanRecord) (*ScanRecord, bool) {
@@ -154,7 +188,40 @@ func (s *ScannerStore) TryStartScan(scan *ScanRecord) (*ScanRecord, bool) {
 
 	s.scans[scan.ID] = cloneScan(scan)
 	s.scanList = append(s.scanList, scan.ID)
+	s.evictExcessScansLocked()
 	return nil, true
+}
+
+func (s *ScannerStore) evictExcessScansLocked() {
+	if len(s.scanList) <= maxRetainedScans {
+		return
+	}
+	excess := len(s.scanList) - maxRetainedScans
+	evicted := make(map[string]struct{}, excess)
+	kept := make([]string, 0, len(s.scanList))
+	for _, id := range s.scanList {
+		if len(evicted) < excess {
+			rec := s.scans[id]
+			if rec == nil || (rec.State != ScanStatePending && rec.State != ScanStateRunning) {
+				evicted[id] = struct{}{}
+				delete(s.scans, id)
+				continue
+			}
+		}
+		kept = append(kept, id)
+	}
+	s.scanList = kept
+	if len(evicted) > 0 {
+		for fid, f := range s.findings {
+			if f == nil {
+				delete(s.findings, fid)
+				continue
+			}
+			if _, drop := evicted[f.ScanID]; drop {
+				delete(s.findings, fid)
+			}
+		}
+	}
 }
 
 // UpdateScan mutates an existing scan safely using a callback
@@ -174,7 +241,7 @@ func (s *ScannerStore) GetScans(limit, offset int) []*ScanRecord {
 	// Reverse order (newest first)
 	n := len(s.scanList)
 	if offset >= n {
-		return nil
+		return []*ScanRecord{}
 	}
 
 	end := n - offset
@@ -316,7 +383,7 @@ func (s *ScannerStore) GetFindings(scanID string, includeDismissed bool, severit
 
 	// Apply pagination
 	if offset >= len(filtered) {
-		return nil
+		return []*FindingRecord{}
 	}
 	end := offset + limit
 	if end > len(filtered) {
@@ -413,18 +480,64 @@ func (s *Server) registerScannerRoutes(r chi.Router) {
 	})
 }
 
+func (s *Server) projectScannerConfig(scanPath string) *config.ScannerConfig {
+	projectDir := strings.TrimSpace(s.projectDirSnapshot())
+	var base *config.ScannerConfig
+	if s.recoveryConfig != nil {
+		if appCfg, err := s.recoveryConfig(projectDir); err == nil && appCfg != nil {
+			sc := appCfg.Scanner
+			base = &sc
+		}
+	}
+	if base == nil && s.mainConfigPath != "" {
+		if appCfg, err := config.Load(s.mainConfigPath); err == nil && appCfg != nil {
+			sc := appCfg.Scanner
+			base = &sc
+		}
+	}
+	if projectDir != "" {
+		rootCfg, err := config.LoadProjectScannerConfig(projectDir, base)
+		if err != nil {
+			slog.Warn("project root scanner config load failed; using defaults", "dir", projectDir, "error", err)
+			if fallback, fbErr := config.LoadProjectScannerConfig("", base); fbErr == nil {
+				base = fallback
+			}
+		} else {
+			base = rootCfg
+		}
+	} else {
+		if fallback, fbErr := config.LoadProjectScannerConfig("", base); fbErr == nil {
+			base = fallback
+		}
+	}
+	dir := strings.TrimSpace(scanPath)
+	if dir != "" && !filepath.IsAbs(dir) && projectDir != "" {
+		dir = filepath.Join(projectDir, dir)
+	}
+	if dir == "" || dir == projectDir {
+		return base
+	}
+	scanCfg, err := config.LoadProjectScannerConfig(dir, base)
+	if err != nil {
+		slog.Warn("scanner config load failed; using project defaults", "dir", dir, "error", err)
+		return base
+	}
+	return scanCfg
+}
+
 // handleScannerStatus returns the current scanner status
 func (s *Server) handleScannerStatus(w http.ResponseWriter, r *http.Request) {
 	reqID := requestIDFromContext(r.Context())
 	slog.Info("scanner status request", "request_id", reqID)
 
+	scanCfg := s.projectScannerConfig("")
 	status := ScanStatusResponse{
-		Available: scanner.IsAvailable(),
+		Available: scanner.IsAvailableWithConfig(scanCfg),
 	}
 
 	// Get version if available
 	if status.Available {
-		sc, err := scanner.New()
+		sc, err := scanner.NewScannerWithConfig(scanCfg)
 		if err == nil {
 			if v, err := sc.Version(); err == nil {
 				status.Version = v
@@ -524,7 +637,8 @@ func (s *Server) handleRunScan(w http.ResponseWriter, r *http.Request) {
 
 	// Check availability only after validating untrusted scan options. An
 	// unavailable scanner must not conceal a rejected out-of-project path.
-	if !scanner.IsAvailable() {
+	scanCfg := s.projectScannerConfig(path)
+	if !scanner.IsAvailableWithConfig(scanCfg) {
 		slog.Warn("scanner not available", "request_id", reqID)
 		writeErrorResponse(w, http.StatusServiceUnavailable, ErrCodeScannerUnavailable,
 			"UBS scanner is not installed", nil, reqID)
@@ -607,8 +721,9 @@ func (s *Server) runScanAsync(scan *ScanRecord, opts ScanOptionsRequest) {
 		sr.State = ScanStateRunning
 	})
 
-	// Create scanner
-	sc, err := scanner.New()
+	// Create scanner (retaining effective project scanner config for defaults)
+	scanCfg := s.projectScannerConfig(scan.Path)
+	sc, err := scanner.NewScannerWithConfig(scanCfg)
 	if err != nil {
 		now := time.Now()
 		scannerStore.UpdateScan(scan.ID, func(sr *ScanRecord) {
@@ -624,7 +739,7 @@ func (s *Server) runScanAsync(scan *ScanRecord, opts ScanOptionsRequest) {
 		return
 	}
 
-	// Build scan options
+	// Build scan options (request options override .ntm.yaml scanner defaults)
 	scanOpts := scanner.ScanOptions{
 		Languages:        opts.Languages,
 		ExcludeLanguages: opts.Exclude,
@@ -633,14 +748,35 @@ func (s *Server) runScanAsync(scan *ScanRecord, opts ScanOptionsRequest) {
 		StagedOnly:       opts.StagedOnly,
 		DiffOnly:         opts.DiffOnly,
 	}
+	if scanCfg != nil {
+		if len(scanOpts.Languages) == 0 {
+			if len(scanCfg.Tools.Enabled) > 0 {
+				scanOpts.Languages = append([]string(nil), scanCfg.Tools.Enabled...)
+			} else if len(scanCfg.Defaults.Languages) > 0 {
+				scanOpts.Languages = append([]string(nil), scanCfg.Defaults.Languages...)
+			}
+		}
+		if len(scanOpts.ExcludeLanguages) == 0 && len(scanCfg.Tools.Disabled) > 0 {
+			scanOpts.ExcludeLanguages = append([]string(nil), scanCfg.Tools.Disabled...)
+		}
+	}
 	// Clamp the client-supplied timeout. An unbounded value left the scan
 	// running effectively forever, and because a running scan makes every
 	// later POST /scanner/run return 409 SCAN_IN_PROGRESS — with no cancel
 	// route and no reaper for a stuck running state — a single request could
 	// disable scanning for the lifetime of the process.
 	scanOpts.Timeout = 5 * time.Minute
+	maxScanTimeoutSeconds := int(maxScanTimeout / time.Second)
 	if opts.TimeoutSeconds > 0 {
-		scanOpts.Timeout = time.Duration(opts.TimeoutSeconds) * time.Second
+		if opts.TimeoutSeconds >= maxScanTimeoutSeconds {
+			scanOpts.Timeout = maxScanTimeout
+		} else {
+			scanOpts.Timeout = time.Duration(opts.TimeoutSeconds) * time.Second
+		}
+	} else if scanCfg != nil {
+		if cfgTimeout := scanCfg.Defaults.GetTimeout(); cfgTimeout > 0 {
+			scanOpts.Timeout = cfgTimeout
+		}
 	}
 	if scanOpts.Timeout > maxScanTimeout {
 		scanOpts.Timeout = maxScanTimeout
@@ -661,8 +797,8 @@ func (s *Server) runScanAsync(scan *ScanRecord, opts ScanOptionsRequest) {
 	}
 
 	var result *scanner.ScanResult
-	useIncrementalDefaults := len(opts.Languages) == 0 &&
-		len(opts.Exclude) == 0 &&
+	useIncrementalDefaults := len(scanOpts.Languages) == 0 &&
+		len(scanOpts.ExcludeLanguages) == 0 &&
 		!opts.CI &&
 		!opts.FailOnWarning &&
 		opts.TimeoutSeconds <= 0
@@ -866,22 +1002,29 @@ func (s *Server) handleDismissFinding(w http.ResponseWriter, r *http.Request) {
 
 	// Update finding
 	now := time.Now()
+	reason := strings.TrimSpace(req.Reason)
 	scannerStore.UpdateFinding(findingID, func(fr *FindingRecord) {
 		fr.Dismissed = true
 		fr.DismissedAt = &now
 		fr.DismissedBy = dismissedBy
+		fr.DismissedReason = reason
 	})
 	finding.Dismissed = true
 	finding.DismissedAt = &now
 	finding.DismissedBy = dismissedBy
+	finding.DismissedReason = reason
 
 	slog.Info("finding dismissed", "request_id", reqID, "finding_id", findingID,
-		"dismissed_by", dismissedBy)
+		"dismissed_by", dismissedBy, "reason", reason)
 
-	s.publishScannerEvent("scanner.finding.dismissed", map[string]interface{}{
+	eventPayload := map[string]interface{}{
 		"finding_id":   findingID,
 		"dismissed_by": dismissedBy,
-	})
+	}
+	if reason != "" {
+		eventPayload["reason"] = reason
+	}
+	s.publishScannerEvent("scanner.finding.dismissed", eventPayload)
 
 	writeSuccessResponse(w, http.StatusOK, findingToMap(finding), reqID)
 }
@@ -1062,6 +1205,9 @@ func (s *Server) handleListBugs(w http.ResponseWriter, r *http.Request) {
 	offset := 0
 	if l := r.URL.Query().Get("limit"); l != "" {
 		if parsed, err := strconv.Atoi(l); err == nil && parsed > 0 {
+			if parsed > 1000 {
+				parsed = 1000
+			}
 			limit = parsed
 		}
 	}
@@ -1181,7 +1327,7 @@ func (s *Server) handleBugsNotify(w http.ResponseWriter, r *http.Request) {
 	channel := strings.ToLower(strings.TrimSpace(req.Channel))
 	switch channel {
 	case "webhook", "slack":
-		if err := webhook.ValidateWebhookTargetURL(req.Endpoint, true); err != nil {
+		if err := webhook.ValidateWebhookTargetURL(req.Endpoint, s.allowLoopbackBugsNotify); err != nil {
 			writeErrorResponse(w, http.StatusBadRequest, ErrCodeBadRequest,
 				fmt.Sprintf("invalid notification endpoint: %v", err), nil, reqID)
 			return
@@ -1221,8 +1367,9 @@ func (s *Server) handleBugsNotify(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	safeEndpoint := sanitizeWebhookEndpointForLog(req.Endpoint)
 	slog.Info("bugs notify request", "request_id", reqID, "channel", req.Channel,
-		"endpoint", req.Endpoint, "findings_count", len(toNotify))
+		"endpoint", safeEndpoint, "findings_count", len(toNotify))
 
 	notifyPayload := map[string]interface{}{
 		"channel":        channel,
@@ -1251,14 +1398,17 @@ func (s *Server) handleBugsNotify(w http.ResponseWriter, r *http.Request) {
 			"failed to encode notification payload", nil, reqID)
 		return
 	}
-	statusCode, deliverErr := webhook.DeliverJSON(r.Context(), nil, req.Endpoint, "", payloadBytes, nil)
+	statusCode, deliverErr := webhook.DeliverJSONWithOptions(r.Context(), nil, req.Endpoint, "", payloadBytes, nil, webhook.DeliveryOptions{
+		AllowLoopback: s.allowLoopbackBugsNotify,
+	})
 	if deliverErr != nil {
+		slog.Warn("bugs notify delivery failed", "request_id", reqID, "channel", channel, "endpoint", safeEndpoint, "status_code", statusCode, "error", sanitizeWebhookErrorForLog(deliverErr))
 		details := map[string]interface{}{"channel": channel}
 		if statusCode > 0 {
 			details["status_code"] = statusCode
 		}
 		writeErrorResponse(w, http.StatusBadGateway, ErrCodeInternalError,
-			fmt.Sprintf("notification delivery failed: %v", deliverErr), details, reqID)
+			"notification delivery failed", details, reqID)
 		return
 	}
 
@@ -1298,6 +1448,9 @@ func findingToMap(f *FindingRecord) map[string]interface{} {
 	}
 	if f.DismissedBy != "" {
 		result["dismissed_by"] = f.DismissedBy
+	}
+	if f.DismissedReason != "" {
+		result["dismissed_reason"] = f.DismissedReason
 	}
 	if f.BeadID != "" {
 		result["bead_id"] = f.BeadID

@@ -332,24 +332,24 @@ func dispatchRobotActionsAndParity(cmd *cobra.Command, robotDryRunEffective bool
 		return true
 	}
 	if robotLogs != "" {
+		if cmd != nil && cmd.Flags().Changed("logs-panes") && strings.TrimSpace(robotLogsPanes) == "" {
+			failRobotCommand(errors.New("--logs-panes cannot be empty"), robot.ErrCodeInvalidFlag, "Use comma-separated N, W.P, or %N pane selectors, or omit --logs-panes", "robot-logs")
+			return true
+		}
+		paneSelectors, err := robot.ParsePaneSelectorsArg(robotLogsPanes)
+		if err != nil {
+			failRobotCommand(err, robot.ErrCodeInvalidFlag, "Use comma-separated N, W.P, or %N pane selectors", "robot-logs")
+			return true
+		}
 		session, err := resolveRobotLiveSession(cmd.Context(), robotLogs)
 		if err != nil {
 			failRobotCommand(err, robot.ErrCodeSessionNotFound, "Use 'ntm list' to see available sessions", "robot-logs")
 			return true
 		}
-		var panes []int
-		if robotLogsPanes != "" {
-			var err error
-			panes, err = robot.ParsePanesArg(robotLogsPanes)
-			if err != nil {
-				failRobotCommand(err, robot.ErrCodeInvalidFlag, "Use comma-separated numeric pane indices", "robot-logs")
-				return true
-			}
-		}
 		opts := robot.LogsOptions{
-			Session: session,
-			Panes:   panes,
-			Limit:   robotLogsLimit,
+			Session:       session,
+			PaneSelectors: paneSelectors,
+			Limit:         robotLogsLimit,
 		}
 		if err := robot.PrintLogs(opts); err != nil {
 			recordRobotProcessExit(err)
@@ -357,26 +357,37 @@ func dispatchRobotActionsAndParity(cmd *cobra.Command, robotDryRunEffective bool
 		return true
 	}
 	if robotDiagnose != "" {
+		diagnosePaneChanged := cmd != nil && cmd.Flags().Changed("diagnose-pane")
+		diagnosePaneSelector := strings.TrimSpace(robotDiagnosePane)
+		if diagnosePaneChanged && diagnosePaneSelector == "" {
+			failRobotCommand(errors.New("--diagnose-pane cannot be empty"), robot.ErrCodeInvalidFlag, "Provide a pane selector (N, W.P, or %N) or omit --diagnose-pane", "robot-diagnose")
+			return true
+		}
+		if diagnosePaneSelector != "" {
+			if _, parseErr := tmux.ParsePaneSelector(diagnosePaneSelector); parseErr != nil {
+				failRobotCommand(fmt.Errorf("invalid --diagnose-pane %q: %w", robotDiagnosePane, parseErr), robot.ErrCodeInvalidFlag, "Use a valid pane selector: N, W.P, or %N", "robot-diagnose")
+				return true
+			}
+		}
+		if robotDiagnoseBrief && (robotDiagnoseFix || diagnosePaneChanged || diagnosePaneSelector != "") {
+			failRobotCommand(errors.New("--brief cannot be combined with --fix or --diagnose-pane"), robot.ErrCodeInvalidFlag, "Drop --brief to auto-fix or to diagnose one pane", "robot-diagnose")
+			return true
+		}
 		session, err := resolveRobotLiveSession(cmd.Context(), robotDiagnose)
 		if err != nil {
 			failRobotCommand(err, robot.ErrCodeSessionNotFound, "Use 'ntm list' to see available sessions", "robot-diagnose")
 			return true
 		}
 		if robotDiagnoseBrief {
-			// The brief summary covers the whole session and never
-			// repairs; refuse rather than silently drop --fix/--diagnose-pane.
-			if robotDiagnoseFix || robotDiagnosePane >= 0 {
-				failRobotCommand(errors.New("--brief cannot be combined with --fix or --diagnose-pane"), robot.ErrCodeInvalidFlag, "Drop --brief to auto-fix or to diagnose one pane", "robot-diagnose")
-				return true
-			}
 			if err := robot.PrintDiagnoseBrief(cmd.Context(), session); err != nil {
 				recordRobotProcessExit(err)
 			}
 		} else {
 			opts := robot.DiagnoseOptions{
-				Session: session,
-				Pane:    robotDiagnosePane,
-				Fix:     robotDiagnoseFix,
+				Session:      session,
+				Pane:         -1,
+				PaneSelector: diagnosePaneSelector,
+				Fix:          robotDiagnoseFix,
 			}
 			if err := robot.PrintDiagnose(cmd.Context(), opts); err != nil {
 				recordRobotProcessExit(err)
@@ -616,6 +627,7 @@ func dispatchRobotActionsAndParity(cmd *cobra.Command, robotDryRunEffective bool
 			return true
 		}
 		opts := robot.InterruptOptions{
+			Context:        cmd.Context(),
 			Session:        session,
 			Message:        resolveRobotInterruptMessage(cmd),
 			Panes:          paneFilter,
@@ -910,6 +922,10 @@ func dispatchRobotActionsAndParity(cmd *cobra.Command, robotDryRunEffective bool
 		return true
 	}
 	if robotInspectPane != "" {
+		cmdCtx := context.Background()
+		if cmd != nil && cmd.Context() != nil {
+			cmdCtx = cmd.Context()
+		}
 		if cmd != nil && cmd.Flags().Changed("pane") && strings.TrimSpace(robotHistoryPane) == "" {
 			failRobotCommand(errors.New("--pane requires a non-empty N, W.P, or %N selector"), robot.ErrCodeInvalidFlag, "Use --pane=W.P or --pane=%N", "robot-inspect-pane")
 			return true
@@ -919,12 +935,21 @@ func dispatchRobotActionsAndParity(cmd *cobra.Command, robotDryRunEffective bool
 			failRobotCommand(err, robot.ErrCodeInvalidFlag, "Use --robot-inspect-pane=SESSION[:SELECTOR] or --pane=W.P|%N", "robot-inspect-pane")
 			return true
 		}
+		if paneSelector != "" {
+			if _, parseErr := tmux.ParsePaneSelector(paneSelector); parseErr != nil {
+				failRobotCommand(parseErr, robot.ErrCodeInvalidFlag, "Use a valid N, W.P, or %N pane selector (e.g., --pane=1.0 or --pane=%7)", "robot-inspect-pane")
+				return true
+			}
+		} else if robotInspectIndex < 0 {
+			failRobotCommand(fmt.Errorf("invalid --index %d: must be non-negative", robotInspectIndex), robot.ErrCodeInvalidFlag, "Use a non-negative pane index or --pane=W.P|%N", "robot-inspect-pane")
+			return true
+		}
 		indexChanged := cmd != nil && (cmd.Flags().Changed("index") || cmd.Flags().Changed("inspect-index"))
 		if paneSelector != "" && indexChanged && paneSelector != strconv.Itoa(robotInspectIndex) {
 			failRobotCommand(fmt.Errorf("conflicting pane selectors: %q cannot be combined with --index=%d", paneSelector, robotInspectIndex), robot.ErrCodeInvalidFlag, "Specify either SESSION:SELECTOR / --pane or --index, not both", "robot-inspect-pane")
 			return true
 		}
-		session, err := resolveRobotLiveSession(cmd.Context(), sessionArg)
+		session, err := resolveRobotLiveSession(cmdCtx, sessionArg)
 		if err != nil {
 			failRobotCommand(err, robot.ErrCodeSessionNotFound, "Use 'ntm list' to see available sessions", "robot-inspect-pane")
 			return true
@@ -1017,7 +1042,34 @@ func dispatchRobotActionsAndParity(cmd *cobra.Command, robotDryRunEffective bool
 		return true
 	}
 	if robotContextInject != "" {
-		session, projectDir, err := resolveRobotSessionProjectScope(cmd.Context(), robotContextInject)
+		cmdCtx := context.Background()
+		if cmd != nil && cmd.Context() != nil {
+			cmdCtx = cmd.Context()
+		}
+		paneFlagChanged := cmd != nil && cmd.Flags().Changed("pane")
+		injectPaneChanged := cmd != nil && cmd.Flags().Changed("inject-pane")
+		paneSelector := strings.TrimSpace(robotHistoryPane)
+		paneRequested := paneFlagChanged || paneSelector != ""
+		injectPaneRequested := injectPaneChanged || robotContextInjectPane >= 0
+		if paneFlagChanged && paneSelector == "" {
+			failRobotCommand(errors.New("--pane requires a non-empty pane selector"), robot.ErrCodeInvalidFlag, "Use a pane selector such as --pane=1, --pane=1.0, or --pane=%7", "robot-context-inject")
+			return true
+		}
+		if (injectPaneChanged && robotContextInjectPane < 0) || robotContextInjectPane < -1 {
+			failRobotCommand(fmt.Errorf("invalid --inject-pane %d: must be non-negative", robotContextInjectPane), robot.ErrCodeInvalidFlag, "Use a non-negative pane index or --pane=W.P|%N", "robot-context-inject")
+			return true
+		}
+		if paneRequested && injectPaneRequested {
+			failRobotCommand(errors.New("use either --pane or --inject-pane, not both"), robot.ErrCodeInvalidFlag, "Prefer --pane=W.P|%N for multi-window safe targeting", "robot-context-inject")
+			return true
+		}
+		if paneRequested {
+			if _, parseErr := tmux.ParsePaneSelector(paneSelector); parseErr != nil {
+				failRobotCommand(parseErr, robot.ErrCodeInvalidFlag, "Use a valid N, W.P, or %N pane selector (e.g., --pane=1.0 or --pane=%7)", "robot-context-inject")
+				return true
+			}
+		}
+		session, projectDir, err := resolveRobotSessionProjectScope(cmdCtx, robotContextInject)
 		if err != nil {
 			failRobotCommand(err, robot.ErrCodeSessionNotFound, "Use 'ntm list' to see available sessions", "robot-context-inject")
 			return true
@@ -1041,12 +1093,23 @@ func dispatchRobotActionsAndParity(cmd *cobra.Command, robotDryRunEffective bool
 				failRobotCommand(fmt.Errorf("get panes: %w", pErr), robot.ErrCodeInternalError, "Check tmux session health", "robot-context-inject")
 				return true
 			}
-			targets, targetErr := selectContextInjectTargetPanes(panes, robotContextInjectPane, robotContextInjectAll, session)
+			var targets []tmux.Pane
+			var targetErr error
+			if paneRequested {
+				targets, targetErr = selectContextInjectionPanes(panes, paneSelector, robotContextInjectAll, session)
+			} else {
+				targets, targetErr = selectContextInjectTargetPanes(panes, robotContextInjectPane, robotContextInjectAll, session)
+			}
 			if targetErr != nil {
-				failRobotCommand(targetErr, robot.ErrCodePaneNotFound, "Inspect canonical pane addresses with --robot-is-working", "robot-context-inject")
+				errCode := robot.ErrCodePaneNotFound
+				var selErr *tmux.PaneSelectorError
+				if errors.As(targetErr, &selErr) && selErr.Kind != tmux.PaneSelectorNotFound {
+					errCode = robot.ErrCodeInvalidFlag
+				}
+				failRobotCommand(targetErr, errCode, "Inspect canonical pane addresses with --robot-is-working or use --pane=W.P|%N", "robot-context-inject")
 				return true
 			}
-			result, err = injectContextIntoPanes(cmd.Context(), session, targets, content, robotContextInjectMax, robotContextInjectDry, sendContextToPane)
+			result, err = injectContextIntoPanes(cmdCtx, session, targets, content, robotContextInjectMax, robotContextInjectDry, sendContextToPane)
 			result.InjectedFiles, result.Truncated = injected, truncated
 		}
 		result.Mode = "files"
@@ -1226,7 +1289,8 @@ func dispatchRobotActionsAndParity(cmd *cobra.Command, robotDryRunEffective bool
 	}
 	if robotBeadShow != "" {
 		opts := robot.BeadShowOptions{
-			BeadID: robotBeadShow,
+			BeadID:          robotBeadShow,
+			IncludeComments: true,
 		}
 		if err := robot.PrintBeadShow(opts); err != nil {
 			recordRobotProcessExit(err)
@@ -1366,6 +1430,14 @@ func dispatchRobotActionsAndParity(cmd *cobra.Command, robotDryRunEffective bool
 		if cmd.Flags().Changed("limit") {
 			limit = cassLimit
 		}
+		var scanTimeout time.Duration
+		if cmd != nil && cmd.Flags().Changed("scan-timeout") {
+			scanTimeout = robotScanTimeout
+		}
+		var scannerBaseCfg *config.ScannerConfig
+		if cfg != nil {
+			scannerBaseCfg = &cfg.Scanner
+		}
 		opts := robot.UBSScanOptions{
 			Path:             scanPath,
 			File:             robotScanFile,
@@ -1373,9 +1445,10 @@ func dispatchRobotActionsAndParity(cmd *cobra.Command, robotDryRunEffective bool
 			Diff:             robotScanDiff,
 			Languages:        robotScanOnly,
 			ExcludeLanguages: robotScanExclude,
-			Timeout:          robotScanTimeout,
+			Timeout:          scanTimeout,
 			FailOnWarning:    robotScanFailOnWarning,
 			Limit:            limit,
+			BaseConfig:       scannerBaseCfg,
 		}
 		if err := robot.PrintUBSScan(cmd.Context(), opts); err != nil {
 			recordRobotProcessExit(err)
@@ -1409,14 +1482,14 @@ func dispatchRobotActionsAndParity(cmd *cobra.Command, robotDryRunEffective bool
 
 	// Robot-rano-stats handler for per-agent network stats
 	if robotRanoStats {
-		panes, err := robot.ParsePanesArg(robotPanes)
+		paneSelectors, err := robot.ParsePaneSelectorsArg(robotPanes)
 		if err != nil {
-			failRobotCommand(err, robot.ErrCodeInvalidFlag, "Use comma-separated numeric pane indices", "robot-rano-stats")
+			failRobotCommand(err, robot.ErrCodeInvalidFlag, "Use comma-separated N, W.P, or %N pane selectors (e.g., --panes=1,2.0,%7)", "robot-rano-stats")
 			return true
 		}
 		opts := robot.RanoStatsOptions{
-			Panes:  panes,
-			Window: robotRanoWindow,
+			PaneSelectors: paneSelectors,
+			Window:        robotRanoWindow,
 		}
 		if cfg != nil {
 			opts.Database = cfg.Integrations.Rano.SQLitePath

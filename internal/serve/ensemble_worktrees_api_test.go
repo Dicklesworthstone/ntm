@@ -189,6 +189,14 @@ func TestEnsembleAndWorktreesOpenAPIReflection(t *testing.T) {
 	}
 }
 
+func seedFastEnsembleStateStore(t *testing.T) {
+	t.Helper()
+	store := openFastServeStateStore(t, statepkg.DefaultPath())
+	if err := store.Close(); err != nil {
+		t.Fatalf("close seeded ensemble state store: %v", err)
+	}
+}
+
 func TestEnsembleAndWorktreesRESTEndpoints(t *testing.T) {
 	tmpHome := t.TempDir()
 	t.Setenv("HOME", tmpHome)
@@ -196,6 +204,7 @@ func TestEnsembleAndWorktreesRESTEndpoints(t *testing.T) {
 	t.Setenv("NTM_CONFIG", "")
 	ensemble.CloseDefaultStateStore()
 	t.Cleanup(ensemble.CloseDefaultStateStore)
+	seedFastEnsembleStateStore(t)
 
 	repoDir := initTempGitRepoForWorktreesTest(t)
 
@@ -772,6 +781,7 @@ func TestAsyncJobsEnsembleSpawnAndSynthesizeValidationAndLifecycle(t *testing.T)
 	t.Setenv("NTM_CONFIG", "")
 	ensemble.CloseDefaultStateStore()
 	t.Cleanup(ensemble.CloseDefaultStateStore)
+	seedFastEnsembleStateStore(t)
 
 	projectDir := t.TempDir()
 	srv, _ := newJournalHTTPServer(t, filepath.Join(t.TempDir(), "jobs-ensemble.db"))
@@ -1120,6 +1130,7 @@ func TestAsyncEnsembleSpawnCancellationStopsRunningTmuxWork(t *testing.T) {
 	t.Setenv("NTM_CONFIG", "")
 	ensemble.CloseDefaultStateStore()
 	t.Cleanup(ensemble.CloseDefaultStateStore)
+	seedFastEnsembleStateStore(t)
 
 	tmuxLog := installFakeTmux(t)
 	t.Setenv("NTM_JOB_RESTORE_BLOCK", "new-session")
@@ -1206,6 +1217,7 @@ func TestEnsembleStopHTTPSavesRecoverableOutputsBeforeKill(t *testing.T) {
 			t.Setenv("NTM_CONFIG", "")
 			ensemble.CloseDefaultStateStore()
 			t.Cleanup(ensemble.CloseDefaultStateStore)
+			seedFastEnsembleStateStore(t)
 
 			const session = "durable-ensemble-stop"
 			now := time.Now().UTC()
@@ -1384,6 +1396,7 @@ func setupStandaloneHTTPSynthesis(t *testing.T, output string) (string, string) 
 	t.Setenv("NTM_CONFIG", "")
 	ensemble.CloseDefaultStateStore()
 	t.Cleanup(ensemble.CloseDefaultStateStore)
+	seedFastEnsembleStateStore(t)
 
 	const session = "standalone-http-synthesis"
 	dir := t.TempDir()
@@ -1442,7 +1455,9 @@ esac
 	}
 	t.Setenv("NTM_TMUX_BINARY", binPath)
 	oldClient := tmux.DefaultClient
-	tmux.DefaultClient = tmux.NewClient("")
+	fastClient := tmux.NewClient("")
+	fastClient.MaxSendDelay = 2 * time.Millisecond
+	tmux.DefaultClient = fastClient
 	t.Cleanup(func() { tmux.DefaultClient = oldClient })
 	now := time.Now().UTC()
 	state := &ensemble.EnsembleSession{
@@ -1644,6 +1659,7 @@ func TestEnsembleAnalysisRESTEndpoints(t *testing.T) {
 	t.Setenv("NTM_CONFIG", "")
 	ensemble.CloseDefaultStateStore()
 	t.Cleanup(ensemble.CloseDefaultStateStore)
+	seedFastEnsembleStateStore(t)
 
 	projectDir := t.TempDir()
 	srv := New(Config{ProjectDir: projectDir})

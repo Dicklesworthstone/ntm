@@ -2501,6 +2501,30 @@ func TestBuildTargetDescription(t *testing.T) {
 	}
 }
 
+func TestBuildSendTargetDescription_ModernHarnesses(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name    string
+		targets SendTargets
+		tags    []string
+		want    string
+	}{
+		{"grok only", SendTargets{{Type: AgentTypeGrok}}, nil, "grok"},
+		{"omp with variant", SendTargets{{Type: AgentTypeOmp, Variant: "fast"}}, nil, "omp:fast"},
+		{"pi and opencode", SendTargets{{Type: AgentTypePi}, {Type: AgentTypeOpencode}}, nil, "pi,oc"},
+		{"cursor with tag", SendTargets{{Type: AgentTypeCursor}}, []string{"ui"}, "cursor,tags:[ui]"},
+		{"deduped targets", SendTargets{{Type: AgentTypeOllama}, {Type: AgentTypeOllama}}, nil, "ollama"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := buildSendTargetDescription(tc.targets, false, false, false, false, false, false, -1, "", nil, false, tc.tags)
+			if got != tc.want {
+				t.Fatalf("buildSendTargetDescription(%v) = %q, want %q", tc.targets, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestBuildObservedTargetTypes(t *testing.T) {
 	t.Parallel()
 	panes := []tmux.Pane{

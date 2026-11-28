@@ -218,13 +218,16 @@ func runLocksCheck(ctx context.Context, session, path string, pane int, taskID s
 		return agentMailUnavailableCLIError(client)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
 	// Pull every active reservation in the project, not just the
 	// caller's, so we can distinguish "held by me" from "blocked by
 	// another agent" with a single round-trip.
-	allReservations, err := client.ListReservations(ctx, projectKey, "", true)
+	allReservations, err := client.ListReservations(reqCtx, projectKey, "", true)
 	if err != nil {
 		result.Error = fmt.Sprintf("listing reservations: %v", err)
 		if IsJSONOutput() {
@@ -838,7 +841,10 @@ func runLocks(ctx context.Context, session string, allAgents, checkDeadlocks boo
 		return agentMailUnavailableCLIError(client)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
 	reservations, err := fetchActiveReservations(ctx, client, projectKey, agentName, allAgents)
@@ -1360,7 +1366,10 @@ func runRenewLocks(ctx context.Context, session string, extendMinutes int) error
 		return agentMailUnavailableCLIError(client)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
 	extendSeconds := extendMinutes * 60

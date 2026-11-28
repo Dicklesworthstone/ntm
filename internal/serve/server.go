@@ -57,8 +57,9 @@ type Server struct {
 	approvalEngOnce sync.Once
 
 	// accounts holds per-server runtime state for /api/v1/accounts endpoints.
-	accounts     *accountsState
-	accountsOnce sync.Once
+	// Guarded lazily by s.mu so project_dir changes via PATCH /api/v1/config
+	// can re-seed auto-rotate defaults from the new project configuration.
+	accounts *accountsState
 
 	// SSE clients
 	sseClients   map[chan events.BusEvent]struct{}
@@ -104,6 +105,9 @@ type Server struct {
 	// recoveryConfig loads the selected policy for the saved project's agents.
 	// ConfigureSpawnPolicy binds the same operator-selected file to both paths.
 	recoveryConfig func(string) (*config.Config, error)
+	// mainConfigPath records the operator-selected global config path passed to
+	// ConfigureSpawnPolicy so /api/v1/config/validate validates the active file.
+	mainConfigPath string
 	resolvePane    func(context.Context, string, tmux.PaneSelector) (tmux.Pane, error)
 	// paneInputTimeout bounds lookup, ownership waits, and canonical delivery.
 	// Zero means defaultPaneInputTimeout; tests may shorten it.
@@ -125,6 +129,9 @@ type Server struct {
 	// policyMkdirAll is optional test-only fault injection for policy directory creation.
 	// Production servers leave it nil and use os.MkdirAll directly.
 	policyMkdirAll func(string, os.FileMode) error
+	// allowLoopbackBugsNotify is optional test-only override allowing httptest
+	// loopback targets in handleBugsNotify; production servers leave it false.
+	allowLoopbackBugsNotify bool
 
 	// Agent Mail client (lazy-init)
 	mailClient *agentmail.Client
@@ -133,6 +140,10 @@ type Server struct {
 	// probe budget again. Guarded by mu.
 	mailUnavailableUntil time.Time
 	projectDir           string
+	// projectDirGen increments under mu whenever projectDir changes so
+	// lazy project-scoped caches (such as accountsState) re-seed without
+	// TOCTOU overwrite races or nested locks.
+	projectDirGen uint64
 	// startupProjectDir is the project the server was started with (Config's
 	// ProjectDir; empty when none was given). It never changes after New. A
 	// configuration PATCH with an empty or null project_dir restores it.
@@ -1007,6 +1018,9 @@ func (s *Server) validate() error {
 	s.auth = cfg.Auth
 	s.corsAllowedOrigins = cfg.AllowedOrigins
 	s.mu.Lock()
+	if projectDir != s.projectDir {
+		s.projectDirGen++
+	}
 	s.projectDir = projectDir
 	s.mu.Unlock()
 	return nil

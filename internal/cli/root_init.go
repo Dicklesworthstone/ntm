@@ -401,8 +401,8 @@ func buildVersionResponse() output.VersionResponse {
 }
 
 func selectedConfigPath() string {
-	if strings.TrimSpace(cfgFile) != "" {
-		return cfgFile
+	if trimmed := strings.TrimSpace(cfgFile); trimmed != "" {
+		return config.ExpandHome(trimmed)
 	}
 	return configPathFromArgs(os.Args[1:])
 }
@@ -450,7 +450,7 @@ func configPathFromArgs(args []string) string {
 		if strings.HasPrefix(arg, "--config=") {
 			value := strings.TrimSpace(strings.TrimPrefix(arg, "--config="))
 			if value != "" {
-				return value
+				return config.ExpandHome(value)
 			}
 			break
 		}
@@ -458,7 +458,7 @@ func configPathFromArgs(args []string) string {
 			if i+1 < len(args) {
 				value := strings.TrimSpace(args[i+1])
 				if value != "" {
-					return value
+					return config.ExpandHome(value)
 				}
 			}
 			break

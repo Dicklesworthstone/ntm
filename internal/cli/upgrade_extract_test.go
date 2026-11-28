@@ -329,3 +329,200 @@ func TestRunUpgradeCheckJSONEmitsStructuredAssetMismatchJSON(t *testing.T) {
 		t.Fatalf("unexpected upgradeError JSON payload: %+v", parsed)
 	}
 }
+
+func TestExtractArchives_TotalSizeAndEntryCaps(t *testing.T) {
+	origEntries := maxArchiveEntries
+	origTotal := maxArchiveTotalBytes
+	t.Cleanup(func() {
+		maxArchiveEntries = origEntries
+		maxArchiveTotalBytes = origTotal
+	})
+
+	// Build a tar.gz with 3 small files totaling 15 bytes.
+	tarPath := filepath.Join(t.TempDir(), "multi.tar.gz")
+	tf, err := os.Create(tarPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw := gzip.NewWriter(tf)
+	tw := tar.NewWriter(gw)
+	for _, name := range []string{"a.txt", "b.txt", "ntm"} {
+		body := []byte("12345")
+		if err := tw.WriteHeader(&tar.Header{Name: name, Mode: 0o755, Size: int64(len(body))}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write(body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = tw.Close()
+	_ = gw.Close()
+	_ = tf.Close()
+
+	maxArchiveEntries = 2
+	maxArchiveTotalBytes = 1024
+	if _, err := extractTarGz(tarPath, t.TempDir()); err == nil || !strings.Contains(err.Error(), "max entries") {
+		t.Fatalf("extractTarGz entry cap = %v, want max entries error", err)
+	}
+
+	maxArchiveEntries = 10
+	maxArchiveTotalBytes = 10
+	if _, err := extractTarGz(tarPath, t.TempDir()); err == nil || !strings.Contains(err.Error(), "max total decompressed size") {
+		t.Fatalf("extractTarGz total size cap = %v, want max total error", err)
+	}
+}
+
+func TestReplaceBinary_IgnoresPreplantedNewSymlink(t *testing.T) {
+	dir := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "victim")
+	if err := os.WriteFile(outside, []byte("untouched"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	current := filepath.Join(dir, "ntm")
+	if err := os.WriteFile(current, []byte("old-bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	newBin := filepath.Join(dir, "candidate")
+	if err := os.WriteFile(newBin, []byte("new-bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Pre-plant a symlink at the old predictable ".new" path.
+	if err := os.Symlink(outside, current+".new"); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+	if err := replaceBinary(newBin, current); err != nil {
+		t.Fatalf("replaceBinary failed: %v", err)
+	}
+	victim, err := os.ReadFile(outside)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(victim) != "untouched" {
+		t.Fatalf("replaceBinary followed pre-planted .new symlink! victim=%q", string(victim))
+	}
+	got, err := os.ReadFile(current)
+	if err != nil || string(got) != "new-bin" {
+		t.Fatalf("installed binary = (%q, %v), want new-bin", string(got), err)
+	}
+}
+
+func TestWriteSafeExtractFile_BlocksSymlinksAndAllowsDotDotPrefix(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	outside := t.TempDir()
+	outsideFile := filepath.Join(outside, "victim.txt")
+	if err := os.WriteFile(outsideFile, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Legitimate filename starting with ".." (not parent traversal) must succeed.
+	if _, err := writeSafeExtractFile(base, "..env", []byte("OK=1\n")); err != nil {
+		t.Fatalf("writeSafeExtractFile(..env) failed: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(base, "..env")); err != nil || string(got) != "OK=1\n" {
+		t.Fatalf("..env content = (%q, %v)", string(got), err)
+	}
+
+	// Traversal and absolute paths must be blocked.
+	for _, bad := range []string{"../escape.txt", "/tmp/abs.txt", ".."} {
+		if _, err := writeSafeExtractFile(base, bad, []byte("nope")); err == nil {
+			t.Fatalf("writeSafeExtractFile(%q) succeeded, want error", bad)
+		}
+	}
+
+	// Symlink parent dir and symlink target file must be blocked.
+	if err := os.Symlink(outside, filepath.Join(base, "linkdir")); err == nil {
+		if _, err := writeSafeExtractFile(base, "linkdir/pwn.txt", []byte("bad")); err == nil {
+			t.Fatal("writeSafeExtractFile traversed symlinked directory")
+		}
+		if _, statErr := os.Stat(filepath.Join(outside, "pwn.txt")); !os.IsNotExist(statErr) {
+			t.Fatalf("symlink dir write created outside file: %v", statErr)
+		}
+	}
+	if err := os.Symlink(outsideFile, filepath.Join(base, "linkfile.txt")); err == nil {
+		if _, err := writeSafeExtractFile(base, "linkfile.txt", []byte("bad")); err == nil {
+			t.Fatal("writeSafeExtractFile overwrote symlinked target file")
+		}
+		if got, _ := os.ReadFile(outsideFile); string(got) != "keep" {
+			t.Fatalf("symlink file write modified outside victim: %q", string(got))
+		}
+	}
+}
+
+func TestExtractArchives_AllowsRootDotDirectoryEntry(t *testing.T) {
+	t.Parallel()
+
+	// Build tar.gz starting with "./" TypeDir header (common `tar -czf out.tar.gz .` output).
+	tarPath := filepath.Join(t.TempDir(), "dotroot.tar.gz")
+	tf, err := os.Create(tarPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw := gzip.NewWriter(tf)
+	tw := tar.NewWriter(gw)
+	if err := tw.WriteHeader(&tar.Header{Name: "./", Mode: 0o755, Typeflag: tar.TypeDir}); err != nil {
+		t.Fatal(err)
+	}
+	body := []byte("ntm-bin")
+	if err := tw.WriteHeader(&tar.Header{Name: "./ntm", Mode: 0o755, Size: int64(len(body)), Typeflag: tar.TypeReg}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write(body); err != nil {
+		t.Fatal(err)
+	}
+	_ = tw.Close()
+	_ = gw.Close()
+	_ = tf.Close()
+
+	gotBin, err := extractTarGz(tarPath, t.TempDir())
+	if err != nil {
+		t.Fatalf("extractTarGz with ./ root dir failed: %v", err)
+	}
+	if filepath.Base(gotBin) != "ntm" {
+		t.Fatalf("extracted binary = %q, want ntm", gotBin)
+	}
+
+	// Build zip with "./" directory header.
+	zipPath := filepath.Join(t.TempDir(), "dotroot.zip")
+	zf, err := os.Create(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(zf)
+	if _, err := zw.Create("./"); err != nil {
+		t.Fatal(err)
+	}
+	w, err := zw.Create("./ntm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write(body); err != nil {
+		t.Fatal(err)
+	}
+	_ = zw.Close()
+	_ = zf.Close()
+
+	gotZipBin, err := extractZip(zipPath, t.TempDir())
+	if err != nil {
+		t.Fatalf("extractZip with ./ root dir failed: %v", err)
+	}
+	if filepath.Base(gotZipBin) != "ntm" {
+		t.Fatalf("extracted zip binary = %q, want ntm", gotZipBin)
+	}
+}
+
+func TestUpgradeDownload_RejectsInsecureHTTPAndUntrustedHosts(t *testing.T) {
+	t.Parallel()
+	dest := filepath.Join(t.TempDir(), "asset")
+	if err := downloadFile(dest, "http://github.com/Dicklesworthstone/ntm/releases/download/v1.0.0/ntm", 10); err == nil {
+		t.Fatal("downloadFile accepted plaintext http:// URL")
+	}
+	if err := downloadFile(dest, "https://evil.example.com/ntm", 10); err == nil {
+		t.Fatal("downloadFile accepted untrusted host")
+	}
+	if _, err := fetchChecksums(&GitHubRelease{
+		Assets: []GitHubAsset{{Name: "SHA256SUMS", BrowserDownloadURL: "http://github.com/x/SHA256SUMS"}},
+	}); err == nil {
+		t.Fatal("fetchChecksums accepted plaintext http:// URL")
+	}
+}

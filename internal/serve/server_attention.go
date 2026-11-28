@@ -2,7 +2,6 @@ package serve
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -353,12 +352,13 @@ func (s *Server) handleAttentionStreamV1(w http.ResponseWriter, r *http.Request)
 	sessionFilter := r.URL.Query().Get("session")
 	actionabilityFilter := parseCSVParam(r.URL.Query().Get("actionability"))
 
+	const maxAttentionHeartbeatSeconds = 3600
 	heartbeatInterval := attentionHeartbeatIdleInterval
 	heartbeatOverride := false
 	if hb := r.URL.Query().Get("heartbeat"); hb != "" {
 		parsed, err := strconv.Atoi(hb)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, "invalid heartbeat: "+err.Error())
+		if err != nil || parsed < 0 || parsed > maxAttentionHeartbeatSeconds {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid heartbeat: must be an integer between 0 and %d", maxAttentionHeartbeatSeconds))
 			return
 		}
 		heartbeatInterval = time.Duration(parsed) * time.Second
@@ -719,9 +719,10 @@ func (s *Server) handleAttentionEventsV1(w http.ResponseWriter, r *http.Request)
 		}
 		opts.AsOf = asOf
 	}
+	const maxAttentionWindowMs = int64(30 * 24 * time.Hour / time.Millisecond)
 	if raw := strings.TrimSpace(r.URL.Query().Get("window_before_ms")); raw != "" {
 		parsed, err := strconv.ParseInt(raw, 10, 64)
-		if err != nil || parsed < 0 {
+		if err != nil || parsed < 0 || parsed > maxAttentionWindowMs {
 			writeError(w, http.StatusBadRequest, "invalid window_before_ms")
 			return
 		}
@@ -729,7 +730,7 @@ func (s *Server) handleAttentionEventsV1(w http.ResponseWriter, r *http.Request)
 	}
 	if raw := strings.TrimSpace(r.URL.Query().Get("window_after_ms")); raw != "" {
 		parsed, err := strconv.ParseInt(raw, 10, 64)
-		if err != nil || parsed < 0 {
+		if err != nil || parsed < 0 || parsed > maxAttentionWindowMs {
 			writeError(w, http.StatusBadRequest, "invalid window_after_ms")
 			return
 		}
@@ -878,68 +879,6 @@ type AttentionItemStateRequest struct {
 	OverridePriority  string `json:"override_priority,omitempty"`
 	OverrideExpiresAt string `json:"override_expires_at,omitempty"`
 	ResurfacingPolicy string `json:"resurfacing_policy,omitempty"`
-}
-
-func attentionMaterialDetailsForServe(details map[string]any) map[string]any {
-	if len(details) == 0 {
-		return nil
-	}
-	filtered := make(map[string]any, len(details))
-	for key, value := range details {
-		switch {
-		case strings.HasPrefix(key, "attention_"):
-			continue
-		case strings.HasPrefix(key, "digest_"):
-			continue
-		case key == "resurfaced",
-			key == "resurface_reason",
-			key == "cooldown_window_ms",
-			key == "cooldown_suppressed_count",
-			key == "cooldown_suppressed_since",
-			key == "cooldown_last_suppressed":
-			continue
-		default:
-			filtered[key] = value
-		}
-	}
-	if len(filtered) == 0 {
-		return nil
-	}
-	return filtered
-}
-
-func attentionEventFingerprintForServe(event state.StoredAttentionEvent) string {
-	pane := 0
-	if event.Pane != "" {
-		if parsed, err := strconv.Atoi(event.Pane); err == nil {
-			pane = parsed
-		}
-	}
-	payload := map[string]any{
-		"session":       strings.TrimSpace(event.SessionName),
-		"pane":          pane,
-		"category":      strings.TrimSpace(event.Category),
-		"type":          strings.TrimSpace(event.EventType),
-		"source":        strings.TrimSpace(event.Source),
-		"actionability": strings.TrimSpace(string(event.Actionability)),
-		"severity":      strings.TrimSpace(string(event.Severity)),
-		"reason_code":   strings.TrimSpace(event.ReasonCode),
-		"summary":       strings.TrimSpace(event.Summary),
-	}
-	if event.Details != "" {
-		var details map[string]any
-		if err := json.Unmarshal([]byte(event.Details), &details); err == nil {
-			if filtered := attentionMaterialDetailsForServe(details); len(filtered) > 0 {
-				payload["details"] = filtered
-			}
-		}
-	}
-	raw, err := json.Marshal(payload)
-	if err != nil {
-		return ""
-	}
-	sum := sha256.Sum256(raw)
-	return fmt.Sprintf("fp-%x", sum[:8])
 }
 
 func (s *Server) attentionStoredEventByCursor(cursor int64) (*state.StoredAttentionEvent, error) {
@@ -1156,7 +1095,7 @@ func (s *Server) handleAttentionItemStateV1(w http.ResponseWriter, r *http.Reque
 	}
 
 	actorType, actorID, actorOrigin, actorLabel := attentionActorFromRequest(r)
-	fingerprint := attentionEventFingerprintForServe(*storedEvent)
+	fingerprint := robot.AttentionEventFingerprintFromStored(*storedEvent)
 	now := time.Now().UTC()
 	nextState := attentionCanonicalState(itemKey, storedEvent.DedupKey, fingerprint, priorState)
 	if err := applyAttentionItemAction(&nextState, req.Action, req, actorLabel, now); err != nil {

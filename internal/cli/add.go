@@ -567,7 +567,7 @@ func executeAdd(ctx context.Context, opts AddOptions, emitResult bool) error {
 
 	// Initialize hook executor
 	emitHuman := emitResult && !IsJSONOutput()
-	hookExec, err := hooks.NewExecutorFromConfig()
+	hookExec, err := hooks.NewExecutorFromMainConfig(cfgFile)
 	if err != nil {
 		if emitHuman {
 			fmt.Printf("⚠ Warning: could not load hooks config: %v\n", err)
@@ -590,7 +590,7 @@ func executeAdd(ctx context.Context, opts AddOptions, emitResult bool) error {
 			return outputError(fmt.Errorf("pre-add hooks failed: %w", err))
 		}
 		if hooks.AnyFailed(results) {
-			return outputError(hooks.AllErrors(results))
+			slog.Warn("pre-add hook failed with continue_on_error=true", "session", session, "error", hooks.AllErrors(results))
 		}
 	}
 
@@ -953,6 +953,9 @@ func executeAdd(ctx context.Context, opts AddOptions, emitResult bool) error {
 		// closest to the command: the shell keeps the LAST of two assignments
 		// to the same name, so leftmost loses.
 		if agent.Type == AgentTypeClaude {
+			if launchSpec.ClaudeIsolateCredentials {
+				launchSpec.ClaudeIsolationKey = strconv.Itoa(num)
+			}
 			claudeEnv, err := swarm.ProvisionClaudeIsolation(cfg, dir, session, num)
 			if err != nil {
 				return outputError(fmt.Errorf("isolating credentials for claude pane %d: %w", num, err))
@@ -1177,8 +1180,11 @@ func executeAdd(ctx context.Context, opts AddOptions, emitResult bool) error {
 		if emitHuman {
 			fmt.Println("Running post-add hooks...")
 		}
-		// Update context with new pane info? Optional.
-		_, _ = hookExec.RunHooksForEvent(ctx, hooks.EventPostAdd, hookCtx)
+		if results, hookErr := hookExec.RunHooksForEvent(ctx, hooks.EventPostAdd, hookCtx); hookErr != nil {
+			slog.Warn("post-add hook failed", "session", session, "error", hookErr)
+		} else if hooks.AnyFailed(results) {
+			slog.Warn("post-add hook returned non-zero exit", "session", session, "error", hooks.AllErrors(results))
+		}
 	}
 
 	if !emitResult {

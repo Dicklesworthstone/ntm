@@ -171,14 +171,13 @@ func TestShippedPiExposedAcrossCLISurfaces(t *testing.T) {
 		t.Fatal("ntm adopt missing --pi flag")
 	}
 
-	foundPiDep := false
+	piDepCount := 0
 	for _, c := range defaultDepChecks() {
 		if c.Command == "pi" && c.Category == "AI Agents" {
-			foundPiDep = true
-			break
+			piDepCount++
 		}
 	}
-	if !foundPiDep {
-		t.Fatal("ntm deps must probe the shipped pi binary")
+	if piDepCount != 1 {
+		t.Fatalf("ntm deps must probe the shipped pi binary exactly once (not duplicate built-in and plugin), got %d", piDepCount)
 	}
 }

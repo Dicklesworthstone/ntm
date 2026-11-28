@@ -24,6 +24,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -965,7 +966,232 @@ func TestHandlePaneInputV1_EmptyText(t *testing.T) {
 }
 
 type paneInputTMUXFixture struct {
+	session, dir, regDir                            string
 	project, panes, nextPanes, screen, log, payload string
+}
+
+type paneInputTMUXRegistry struct {
+	dir     string
+	sessSeq atomic.Uint64
+	paneSeq atomic.Uint64
+}
+
+func newPaneInputTMUXRegistry(t *testing.T) *paneInputTMUXRegistry {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("fake tmux executable requires a POSIX shell")
+	}
+	regDir := t.TempDir()
+	for _, sub := range []string{"by-session", "by-pane", "buffers", "sessions"} {
+		if err := os.MkdirAll(filepath.Join(regDir, sub), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(home, ".local", "state"))
+
+	binary := filepath.Join(regDir, "tmux")
+	if err := os.WriteFile(binary, []byte(`#!/bin/sh
+reg="$NTM_TEST_INPUT_REGISTRY"
+case "$1" in
+  -V) echo 'tmux 3.4'; exit 0 ;;
+  load-buffer)
+    buf=""
+    prev=""
+    for arg in "$@"; do
+      if [ "$prev" = "-b" ]; then buf="$arg"; break; fi
+      prev="$arg"
+    done
+    if [ -z "$buf" ]; then buf="default"; fi
+    printf '%s\n' "$*" > "$reg/buffers/$buf.cmd"
+    cat > "$reg/buffers/$buf.data"
+    exit 0 ;;
+  delete-buffer)
+    exit 0 ;;
+esac
+
+target=""
+buf=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "-t" ]; then target="$arg"; fi
+  if [ "$prev" = "-b" ]; then buf="$arg"; fi
+  prev="$arg"
+done
+clean="${target#=}"
+dir=""
+if [ -f "$reg/by-pane/$clean" ]; then
+  dir=$(cat "$reg/by-pane/$clean")
+elif [ -f "$reg/by-session/$clean" ]; then
+  dir=$(cat "$reg/by-session/$clean")
+else
+  sess="${clean%%:*}"
+  if [ -f "$reg/by-session/$sess" ]; then
+    dir=$(cat "$reg/by-session/$sess")
+  fi
+fi
+if [ -z "$dir" ]; then
+  echo "can't find target: $target" >&2
+  exit 1
+fi
+
+if [ "$1" = "paste-buffer" ]; then
+  if [ -z "$buf" ]; then buf="default"; fi
+  if [ -f "$reg/buffers/$buf.cmd" ]; then
+    cat "$reg/buffers/$buf.cmd" >> "$dir/commands"
+  fi
+  printf '%s\n' "$*" >> "$dir/commands"
+  if [ -f "$reg/buffers/$buf.data" ]; then
+    cat "$reg/buffers/$buf.data" > "$dir/payload"
+  fi
+  exit 0
+fi
+
+printf '%s\n' "$*" >> "$dir/commands"
+case "$1" in
+  list-panes)
+    if [ "$(cat "$dir/hang" 2>/dev/null)" = "list" ]; then exec sleep 30; fi
+    if [ -f "$dir/listed" ] && [ -s "$dir/next-panes" ]; then
+      pane_file="$dir/next-panes"
+    else
+      pane_file="$dir/panes"
+    fi
+    case "$*" in *'#{window_activity}'*) pane_file="$pane_file.activity" ;; esac
+    cat "$pane_file"
+    : > "$dir/listed"
+    ;;
+  display-message)
+    project=$(cat "$dir/project")
+    second_pane=$(cat "$dir/second-pane-id" 2>/dev/null)
+    second_project=$(cat "$dir/second-project" 2>/dev/null)
+    late_change=$(cat "$dir/late-change" 2>/dev/null)
+    late_project=$(cat "$dir/late-project" 2>/dev/null)
+    rotation=$(cat "$dir/rotation" 2>/dev/null)
+    case "$*" in
+      *"@ntm_rotation_token"*) printf '[%s]\n' "$rotation" ;;
+      *'#{pane_id}'*'pane_current_path'*)
+        pane_file="$dir/panes"
+        if [ -n "$second_pane" ] && [ "$clean" = "$second_pane" ] && [ -n "$second_project" ]; then
+          project="$second_project"
+        fi
+        if [ -n "$late_change" ] && [ -f "$dir/policy-checked" ]; then
+          if [ -s "$dir/next-panes" ]; then pane_file="$dir/next-panes"; fi
+          if [ -n "$late_project" ]; then project="$late_project"; fi
+        fi
+        while IFS= read -r pane; do
+          case "$pane" in "$clean"_NTM_SEP_*) printf '%s_NTM_SEP_%s\n' "$pane" "$project" ;; esac
+        done < "$pane_file.policy"
+        : > "$dir/policy-checked"
+        ;;
+      *"pane_current_path"*)
+        if [ -n "$second_pane" ] && [ "$clean" = "$second_pane" ] && [ -n "$second_project" ]; then
+          printf '%s\n' "$second_project"
+        else
+          printf '%s\n' "$project"
+        fi
+        ;;
+    esac
+    ;;
+  capture-pane) cat "$dir/screen" ;;
+  send-keys)
+    if [ "$(cat "$dir/fail" 2>/dev/null)" = "send" ]; then echo 'transport failed' >&2; exit 1; fi
+    case "$*" in
+      *" -l -- "*)
+        while [ $# -gt 0 ] && [ "$1" != "--" ]; do shift; done
+        shift
+        printf '%s' "$1" >> "$dir/payload"
+        ;;
+    esac
+    ;;
+esac
+`), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("NTM_TMUX_BINARY", binary)
+	t.Setenv("NTM_TEST_INPUT_REGISTRY", regDir)
+	original := tmux.DefaultClient
+	fastClient := tmux.NewClient("")
+	fastClient.MaxSendDelay = 2 * time.Millisecond
+	tmux.DefaultClient = fastClient
+	t.Cleanup(func() { tmux.DefaultClient = original })
+	return &paneInputTMUXRegistry{dir: regDir}
+}
+
+func (r *paneInputTMUXRegistry) nextPaneID() string {
+	return fmt.Sprintf("%%%d", 200+r.paneSeq.Add(1))
+}
+
+func (r *paneInputTMUXRegistry) fixture(t *testing.T, panes ...tmux.Pane) paneInputTMUXFixture {
+	t.Helper()
+	session := fmt.Sprintf("input-session-%d", r.sessSeq.Add(1))
+	dir := filepath.Join(r.dir, "sessions", session)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f := paneInputTMUXFixture{
+		session:   session,
+		dir:       dir,
+		regDir:    r.dir,
+		project:   t.TempDir(),
+		panes:     filepath.Join(dir, "panes"),
+		nextPanes: filepath.Join(dir, "next-panes"),
+		screen:    filepath.Join(dir, "screen"),
+		log:       filepath.Join(dir, "commands"),
+		payload:   filepath.Join(dir, "payload"),
+	}
+	for path, contents := range map[string]string{
+		f.screen:                      "❯ \n",
+		f.log:                         "",
+		f.nextPanes:                   "",
+		filepath.Join(dir, "project"): f.project,
+		filepath.Join(r.dir, "by-session", session): dir,
+	} {
+		if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.writePanes(t, f.panes, panes...)
+	return f
+}
+
+func (f paneInputTMUXFixture) setField(t *testing.T, name, value string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(f.dir, name), []byte(value), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (f paneInputTMUXFixture) setProject(t *testing.T, path string) {
+	t.Helper()
+	f.setField(t, "project", path)
+}
+
+func (f paneInputTMUXFixture) setSecondProject(t *testing.T, paneID, path string) {
+	t.Helper()
+	f.setField(t, "second-pane-id", paneID)
+	f.setField(t, "second-project", path)
+}
+
+func (f paneInputTMUXFixture) setRotation(t *testing.T, value string) {
+	t.Helper()
+	f.setField(t, "rotation", value)
+}
+
+func (f paneInputTMUXFixture) setHang(t *testing.T, value string) {
+	t.Helper()
+	f.setField(t, "hang", value)
+}
+
+func (f paneInputTMUXFixture) setLateChange(t *testing.T, value string) {
+	t.Helper()
+	f.setField(t, "late-change", value)
+}
+
+func (f paneInputTMUXFixture) setLateProject(t *testing.T, path string) {
+	t.Helper()
+	f.setField(t, "late-project", path)
 }
 
 // The executable replaces only the external tmux boundary. Requests still go
@@ -1089,15 +1315,30 @@ func (f paneInputTMUXFixture) writePanes(t *testing.T, path string, panes ...tmu
 	if err := os.WriteFile(path+".policy", []byte(strings.Join(policyLines, "\n")+"\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
+	if f.regDir != "" && f.dir != "" {
+		for _, pane := range panes {
+			if pane.ID == "" {
+				continue
+			}
+			if err := os.WriteFile(filepath.Join(f.regDir, "by-pane", pane.ID), []byte(f.dir), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 }
 
 func paneInputRequest(t *testing.T, srv *Server, ctx context.Context, text string, enter bool) *httptest.ResponseRecorder {
+	t.Helper()
+	return paneInputRequestFor(t, srv, ctx, "input-session", text, enter)
+}
+
+func paneInputRequestFor(t *testing.T, srv *Server, ctx context.Context, session, text string, enter bool) *httptest.ResponseRecorder {
 	t.Helper()
 	body, err := json.Marshal(PaneInputRequest{Text: text, Enter: enter})
 	if err != nil {
 		t.Fatal(err)
 	}
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/input-session/panes/2/input", bytes.NewReader(body)).WithContext(ctx)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/"+session+"/panes/2/input", bytes.NewReader(body)).WithContext(ctx)
 	req.Header.Set("Content-Type", "application/json")
 	req.RemoteAddr = "127.0.0.1:12345"
 	rec := httptest.NewRecorder()
@@ -1128,6 +1369,7 @@ func (f paneInputTMUXFixture) assertNoInput(t *testing.T) {
 }
 
 func TestHandlePaneInputV1CanonicalDelivery(t *testing.T) {
+	reg := newPaneInputTMUXRegistry(t)
 	for _, tc := range []struct {
 		name, text, command string
 		kind                tmux.AgentType
@@ -1140,10 +1382,13 @@ func TestHandlePaneInputV1CanonicalDelivery(t *testing.T) {
 		{"submit claude", "review this", "claude", tmux.AgentClaude, true, false, 2},
 		{"submit grok alias", "review this", "grok", tmux.AgentType(" XAI_GROK_BUILD "), true, false, 2},
 	} {
+		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
-			f := installPaneInputTMUX(t, tmux.Pane{ID: "%7", Index: 2, PID: 7007, Type: tc.kind, Command: tc.command})
+			t.Parallel()
+			paneID := reg.nextPaneID()
+			f := reg.fixture(t, tmux.Pane{ID: paneID, Index: 2, PID: 7007, Type: tc.kind, Command: tc.command})
 			srv, _ := setupTestServer(t)
-			rec := paneInputRequest(t, srv, context.Background(), tc.text, tc.enter)
+			rec := paneInputRequestFor(t, srv, context.Background(), f.session, tc.text, tc.enter)
 			if rec.Code != http.StatusOK {
 				t.Fatalf("status = %d, want 200; body: %s", rec.Code, rec.Body.String())
 			}
@@ -1152,7 +1397,7 @@ func TestHandlePaneInputV1CanonicalDelivery(t *testing.T) {
 				Sent    bool   `json:"sent"`
 				Pane    string `json:"pane"`
 			}
-			if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil || !response.Success || !response.Sent || response.Pane != "%7" {
+			if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil || !response.Success || !response.Sent || response.Pane != paneID {
 				t.Fatalf("response contract = %+v, error = %v", response, err)
 			}
 			payload, err := os.ReadFile(f.payload)
@@ -1160,7 +1405,7 @@ func TestHandlePaneInputV1CanonicalDelivery(t *testing.T) {
 				t.Fatalf("transport changed literal input: got %q, want %q, error %v", payload, tc.text, err)
 			}
 			commands := f.commands(t)
-			if got := strings.Count(commands, "send-keys -t %7 Enter\n"); got != tc.enters {
+			if got := strings.Count(commands, "send-keys -t "+paneID+" Enter\n"); got != tc.enters {
 				t.Fatalf("Enter count = %d, want %d:\n%s", got, tc.enters, commands)
 			}
 			if strings.Contains(commands, "load-buffer ") != tc.buffer || strings.Contains(commands, "paste-buffer ") != tc.buffer {
@@ -1179,58 +1424,63 @@ func TestHandlePaneInputV1CanonicalDelivery(t *testing.T) {
 }
 
 func TestHandlePaneInputV1RefusesUnsafeTarget(t *testing.T) {
+	reg := newPaneInputTMUXRegistry(t)
 	for _, tc := range []struct {
 		name   string
-		change func(*testing.T, paneInputTMUXFixture, *tmux.Pane)
+		change func(*testing.T, paneInputTMUXFixture, *tmux.Pane, string)
 	}{
-		{"dead pane", func(_ *testing.T, _ paneInputTMUXFixture, p *tmux.Pane) { p.Dead = true }},
-		{"agent returned to shell", func(_ *testing.T, _ paneInputTMUXFixture, p *tmux.Pane) { p.Command = "bash" }},
-		{"service pane", func(_ *testing.T, _ paneInputTMUXFixture, p *tmux.Pane) {
+		{"dead pane", func(_ *testing.T, _ paneInputTMUXFixture, p *tmux.Pane, _ string) { p.Dead = true }},
+		{"agent returned to shell", func(_ *testing.T, _ paneInputTMUXFixture, p *tmux.Pane, _ string) { p.Command = "bash" }},
+		{"service pane", func(_ *testing.T, _ paneInputTMUXFixture, p *tmux.Pane, _ string) {
 			// An explicit agent adoption overrides service tags. Leave the
 			// recorded type unset so this is a service, even with an agent command.
 			p.Service, p.Type = "cm", ""
 		}},
-		{"workspace trust dialog", func(t *testing.T, f paneInputTMUXFixture, _ *tmux.Pane) {
+		{"workspace trust dialog", func(t *testing.T, f paneInputTMUXFixture, _ *tmux.Pane, _ string) {
 			if err := os.WriteFile(f.screen, []byte("Do you trust this folder?\n❯ No, exit\n  Yes, I trust this folder\nEnter to confirm"), 0600); err != nil {
 				t.Fatal(err)
 			}
 		}},
-		{"initializing composer", func(t *testing.T, f paneInputTMUXFixture, _ *tmux.Pane) {
+		{"initializing composer", func(t *testing.T, f paneInputTMUXFixture, _ *tmux.Pane, _ string) {
 			if err := os.WriteFile(f.screen, []byte("initializing the agent\n"), 0600); err != nil {
 				t.Fatal(err)
 			}
 		}},
-		{"rotation after topology snapshot", func(t *testing.T, _ paneInputTMUXFixture, _ *tmux.Pane) {
-			t.Setenv("NTM_TEST_INPUT_ROTATION", "rotation-in-progress")
+		{"rotation after topology snapshot", func(t *testing.T, f paneInputTMUXFixture, _ *tmux.Pane, _ string) {
+			f.setRotation(t, "rotation-in-progress")
 		}},
-		{"changed process", func(t *testing.T, f paneInputTMUXFixture, p *tmux.Pane) {
+		{"changed process", func(t *testing.T, f paneInputTMUXFixture, p *tmux.Pane, _ string) {
 			changed := *p
 			changed.PID++
 			f.writePanes(t, f.nextPanes, changed)
 		}},
-		{"reused numeric index", func(t *testing.T, f paneInputTMUXFixture, p *tmux.Pane) {
+		{"reused numeric index", func(t *testing.T, f paneInputTMUXFixture, p *tmux.Pane, altPaneID string) {
 			changed := *p
-			changed.ID = "%8"
+			changed.ID = altPaneID
 			f.writePanes(t, f.nextPanes, changed)
 		}},
-		{"changed agent type", func(t *testing.T, f paneInputTMUXFixture, p *tmux.Pane) {
+		{"changed agent type", func(t *testing.T, f paneInputTMUXFixture, p *tmux.Pane, _ string) {
 			changed := *p
 			changed.Type = tmux.AgentCodex
 			f.writePanes(t, f.nextPanes, changed)
 		}},
-		{"ambiguous index across windows", func(t *testing.T, f paneInputTMUXFixture, p *tmux.Pane) {
+		{"ambiguous index across windows", func(t *testing.T, f paneInputTMUXFixture, p *tmux.Pane, altPaneID string) {
 			other := *p
-			other.ID, other.WindowIndex = "%8", 1
+			other.ID, other.WindowIndex = altPaneID, 1
 			f.writePanes(t, f.nextPanes, *p, other)
 		}},
 	} {
+		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
-			pane := tmux.Pane{ID: "%7", Index: 2, PID: 7007, Type: tmux.AgentClaude, Command: "claude"}
-			f := installPaneInputTMUX(t, pane)
-			tc.change(t, f, &pane)
+			t.Parallel()
+			paneID := reg.nextPaneID()
+			altPaneID := reg.nextPaneID()
+			pane := tmux.Pane{ID: paneID, Index: 2, PID: 7007, Type: tmux.AgentClaude, Command: "claude"}
+			f := reg.fixture(t, pane)
+			tc.change(t, f, &pane, altPaneID)
 			f.writePanes(t, f.panes, pane)
 			srv, _ := setupTestServer(t)
-			rec := paneInputRequest(t, srv, context.Background(), "review this", true)
+			rec := paneInputRequestFor(t, srv, context.Background(), f.session, "review this", true)
 			if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), ErrCodeConflict) {
 				t.Fatalf("unsafe target status = %d, body = %s", rec.Code, rec.Body.String())
 			}
@@ -1240,9 +1490,13 @@ func TestHandlePaneInputV1RefusesUnsafeTarget(t *testing.T) {
 }
 
 func TestHandlePaneInputV1UsesTargetProjectPolicy(t *testing.T) {
+	reg := newPaneInputTMUXRegistry(t)
 	for _, malformed := range []bool{false, true} {
+		malformed := malformed
 		t.Run(fmt.Sprintf("malformed=%v", malformed), func(t *testing.T) {
-			f := installPaneInputTMUX(t, tmux.Pane{ID: "%7", Index: 2, PID: 7007, Type: tmux.AgentClaude, Command: "claude"})
+			t.Parallel()
+			paneID := reg.nextPaneID()
+			f := reg.fixture(t, tmux.Pane{ID: paneID, Index: 2, PID: 7007, Type: tmux.AgentClaude, Command: "claude"})
 			policyDir := filepath.Join(f.project, ".ntm")
 			if err := os.MkdirAll(policyDir, 0700); err != nil {
 				t.Fatal(err)
@@ -1263,12 +1517,12 @@ func TestHandlePaneInputV1UsesTargetProjectPolicy(t *testing.T) {
 			if err := os.MkdirAll(filepath.Join(f.project, "components", "worker"), 0700); err != nil {
 				t.Fatal(err)
 			}
-			t.Setenv("NTM_TEST_INPUT_PROJECT", filepath.Join(f.project, "components", "worker"))
+			f.setProject(t, filepath.Join(f.project, "components", "worker"))
 			srv, _ := setupTestServer(t)
 			if srv.projectDir == f.project {
 				t.Fatal("fixture must use a server project different from the target pane")
 			}
-			rec := paneInputRequest(t, srv, context.Background(), "review this", true)
+			rec := paneInputRequestFor(t, srv, context.Background(), f.session, "review this", true)
 			if rec.Code != status || !strings.Contains(rec.Body.String(), code) {
 				t.Fatalf("target project policy was bypassed: status=%d body=%s", rec.Code, rec.Body.String())
 			}
@@ -1318,7 +1572,9 @@ func TestHandlePaneInputV1DeliveryFailureDoesNotReportSent(t *testing.T) {
 }
 
 func TestHandlePaneInputV1CancellationAndOwnership(t *testing.T) {
-	for _, mode := range []string{"cancelled request", "hung topology", "hung git project lookup", "assignment owner", "pipeline owner", "remote endpoint", "relative project path", "missing project path"} {
+	// Run the two cases that mutate process-global PATH or DefaultClient.Remote
+	// serially first, then run the six clean keyed-tmux cases in parallel.
+	for _, mode := range []string{"hung git project lookup", "remote endpoint"} {
 		t.Run(mode, func(t *testing.T) {
 			f := installPaneInputTMUX(t, tmux.Pane{ID: "%7", Index: 2, PID: 7007, Type: tmux.AgentClaude, Command: "claude"})
 			srv, _ := setupTestServer(t)
@@ -1326,17 +1582,7 @@ func TestHandlePaneInputV1CancellationAndOwnership(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			status, code := http.StatusGatewayTimeout, ErrCodeTimeout
-			var release func()
-			defer func() {
-				if release != nil {
-					release()
-				}
-			}()
 			switch mode {
-			case "cancelled request":
-				cancel()
-			case "hung topology":
-				t.Setenv("NTM_TEST_INPUT_HANG", "list")
 			case "hung git project lookup":
 				srv.paneInputTimeout = 250 * time.Millisecond
 				gitDir := t.TempDir()
@@ -1345,29 +1591,8 @@ func TestHandlePaneInputV1CancellationAndOwnership(t *testing.T) {
 				}
 				t.Setenv("NTM_TEST_INPUT_GIT_STARTED", filepath.Join(f.project, "git-started"))
 				t.Setenv("PATH", gitDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-			case "assignment owner":
-				store, err := assignment.LoadStoreStrictReadOnly("input-session")
-				if err != nil {
-					t.Fatal(err)
-				}
-				release, err = store.AcquireTargetLock(context.Background(), "%7")
-				if err != nil {
-					t.Fatal(err)
-				}
-			case "pipeline owner":
-				var err error
-				release, err = pipeline.AcquireSharedPaneLock(context.Background(), "%7", "")
-				if err != nil {
-					t.Fatal(err)
-				}
 			case "remote endpoint":
 				tmux.DefaultClient.Remote = "remote-host"
-				status, code = http.StatusServiceUnavailable, ErrCodeServiceUnavail
-			case "relative project path":
-				t.Setenv("NTM_TEST_INPUT_PROJECT", "relative-project")
-				status, code = http.StatusServiceUnavailable, ErrCodeServiceUnavail
-			case "missing project path":
-				t.Setenv("NTM_TEST_INPUT_PROJECT", filepath.Join(f.project, "missing"))
 				status, code = http.StatusServiceUnavailable, ErrCodeServiceUnavail
 			}
 			started := time.Now()
@@ -1384,11 +1609,70 @@ func TestHandlePaneInputV1CancellationAndOwnership(t *testing.T) {
 					t.Fatalf("fixture did not reach git project discovery: %v", err)
 				}
 			}
+		})
+	}
+
+	reg := newPaneInputTMUXRegistry(t)
+	for _, mode := range []string{"cancelled request", "hung topology", "assignment owner", "pipeline owner", "relative project path", "missing project path"} {
+		mode := mode
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			paneID := reg.nextPaneID()
+			f := reg.fixture(t, tmux.Pane{ID: paneID, Index: 2, PID: 7007, Type: tmux.AgentClaude, Command: "claude"})
+			srv, _ := setupTestServer(t)
+			srv.paneInputTimeout = 60 * time.Millisecond
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			status, code := http.StatusGatewayTimeout, ErrCodeTimeout
+			var release func()
+			defer func() {
+				if release != nil {
+					release()
+				}
+			}()
+			switch mode {
+			case "cancelled request":
+				cancel()
+			case "hung topology":
+				f.setHang(t, "list")
+			case "assignment owner":
+				store, err := assignment.LoadStoreStrictReadOnly(f.session)
+				if err != nil {
+					t.Fatal(err)
+				}
+				release, err = store.AcquireTargetLock(context.Background(), paneID)
+				if err != nil {
+					t.Fatal(err)
+				}
+			case "pipeline owner":
+				var err error
+				release, err = pipeline.AcquireSharedPaneLock(context.Background(), paneID, "")
+				if err != nil {
+					t.Fatal(err)
+				}
+			case "relative project path":
+				srv.paneInputTimeout = 500 * time.Millisecond
+				f.setProject(t, "relative-project")
+				status, code = http.StatusServiceUnavailable, ErrCodeServiceUnavail
+			case "missing project path":
+				srv.paneInputTimeout = 500 * time.Millisecond
+				f.setProject(t, filepath.Join(f.project, "missing"))
+				status, code = http.StatusServiceUnavailable, ErrCodeServiceUnavail
+			}
+			started := time.Now()
+			rec := paneInputRequestFor(t, srv, ctx, f.session, "review this", true)
+			if rec.Code != status || !strings.Contains(rec.Body.String(), code) {
+				t.Fatalf("ownership/cancellation status=%d body=%s", rec.Code, rec.Body.String())
+			}
+			if elapsed := time.Since(started); elapsed > time.Second {
+				t.Fatalf("request ignored its bounded cancellation: %s", elapsed)
+			}
+			f.assertNoInput(t)
 			if release != nil {
 				release()
 				release = nil
 				srv.paneInputTimeout = 0
-				retry := paneInputRequest(t, srv, context.Background(), "stage after owner released", false)
+				retry := paneInputRequestFor(t, srv, context.Background(), f.session, "stage after owner released", false)
 				if retry.Code != http.StatusOK {
 					t.Fatalf("failed request leaked delivery ownership: %d %s", retry.Code, retry.Body.String())
 				}
@@ -1398,10 +1682,15 @@ func TestHandlePaneInputV1CancellationAndOwnership(t *testing.T) {
 }
 
 func TestAgentMessagePolicyUsesTargetProjectBeforeInput(t *testing.T) {
+	t.Chdir(t.TempDir())
+	reg := newPaneInputTMUXRegistry(t)
 	for _, action := range []string{"send", "interrupt"} {
 		for _, mode := range []string{"blocked", "malformed", "invalid-path"} {
+			action, mode := action, mode
 			t.Run(action+"/"+mode, func(t *testing.T) {
-				f := installPaneInputTMUX(t, tmux.Pane{ID: "%7", Index: 2, PID: os.Getpid(), Type: tmux.AgentType("aider"), Command: "aider"})
+				t.Parallel()
+				paneID := reg.nextPaneID()
+				f := reg.fixture(t, tmux.Pane{ID: paneID, Index: 2, PID: os.Getpid(), Type: tmux.AgentType("aider"), Command: "aider"})
 				policyDir := filepath.Join(f.project, ".ntm")
 				if err := os.MkdirAll(policyDir, 0700); err != nil {
 					t.Fatal(err)
@@ -1425,14 +1714,13 @@ func TestAgentMessagePolicyUsesTargetProjectBeforeInput(t *testing.T) {
 				if mode == "invalid-path" {
 					workingDir = "relative/unverifiable/project"
 				}
-				t.Setenv("NTM_TEST_INPUT_PROJECT", workingDir)
-				t.Chdir(t.TempDir())
+				f.setProject(t, workingDir)
 				srv, store := setupTestServer(t)
-				body := `{"message":"review this","panes":["%7"]}`
+				body := fmt.Sprintf(`{"message":"review this","panes":[%q]}`, paneID)
 				if action == "interrupt" {
-					body = `{"message":"review this","panes":["%7"],"force":true,"no_wait":true}`
+					body = fmt.Sprintf(`{"message":"review this","panes":[%q],"force":true,"no_wait":true}`, paneID)
 				}
-				req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/input-session/agents/"+action, strings.NewReader(body))
+				req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/"+f.session+"/agents/"+action, strings.NewReader(body))
 				req.Header.Set("Idempotency-Key", "policy-before-input")
 				rec := httptest.NewRecorder()
 				srv.Router().ServeHTTP(rec, req)
@@ -1440,7 +1728,7 @@ func TestAgentMessagePolicyUsesTargetProjectBeforeInput(t *testing.T) {
 					t.Fatalf("target policy gate: %d %s; want %d %s", rec.Code, rec.Body, wantStatus, wantCode)
 				}
 				f.assertNoInput(t)
-				if op, err := store.GetSendOperation("policy-before-input", "input-session"); err != nil || op != nil {
+				if op, err := store.GetSendOperation("policy-before-input", f.session); err != nil || op != nil {
 					t.Fatalf("policy refusal claimed an operation: %+v, %v", op, err)
 				}
 			})
@@ -1449,25 +1737,35 @@ func TestAgentMessagePolicyUsesTargetProjectBeforeInput(t *testing.T) {
 }
 
 func TestAgentMessagePolicyChecksEverySelectedProject(t *testing.T) {
+	daemonProject := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(daemonProject, ".ntm"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(daemonProject, ".ntm", "policy.yaml"), []byte("version: 1\nblocked:\n  - pattern: 'review this'\n    reason: 'this project forbids the task'\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(daemonProject)
+	reg := newPaneInputTMUXRegistry(t)
 	for _, action := range []string{"send", "interrupt"} {
+		action := action
 		t.Run(action, func(t *testing.T) {
-			f := installPaneInputTMUX(t,
-				tmux.Pane{ID: "%7", Index: 1, PID: os.Getpid(), Type: tmux.AgentType("aider"), Command: "aider"},
-				tmux.Pane{ID: "%8", Index: 2, PID: os.Getpid(), Type: tmux.AgentType("aider"), Command: "aider"})
-			blockedProject, daemonProject := t.TempDir(), t.TempDir()
-			for _, project := range []string{blockedProject, daemonProject} {
-				if err := os.MkdirAll(filepath.Join(project, ".ntm"), 0700); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(filepath.Join(project, ".ntm", "policy.yaml"), []byte("version: 1\nblocked:\n  - pattern: 'review this'\n    reason: 'this project forbids the task'\n"), 0600); err != nil {
-					t.Fatal(err)
-				}
+			t.Parallel()
+			paneA := reg.nextPaneID()
+			paneB := reg.nextPaneID()
+			f := reg.fixture(t,
+				tmux.Pane{ID: paneA, Index: 1, PID: os.Getpid(), Type: tmux.AgentType("aider"), Command: "aider"},
+				tmux.Pane{ID: paneB, Index: 2, PID: os.Getpid(), Type: tmux.AgentType("aider"), Command: "aider"})
+			blockedProject := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(blockedProject, ".ntm"), 0700); err != nil {
+				t.Fatal(err)
 			}
-			t.Setenv("NTM_TEST_INPUT_SECOND_PROJECT", blockedProject)
+			if err := os.WriteFile(filepath.Join(blockedProject, ".ntm", "policy.yaml"), []byte("version: 1\nblocked:\n  - pattern: 'review this'\n    reason: 'this project forbids the task'\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			f.setSecondProject(t, paneB, blockedProject)
 			if err := os.WriteFile(f.screen, []byte("Ready for work\n"), 0600); err != nil {
 				t.Fatal(err)
 			}
-			t.Chdir(daemonProject)
 			srv, _ := setupTestServer(t)
 			post := func(panes []string) *httptest.ResponseRecorder {
 				t.Helper()
@@ -1480,17 +1778,17 @@ func TestAgentMessagePolicyChecksEverySelectedProject(t *testing.T) {
 					t.Fatal(err)
 				}
 				rec := httptest.NewRecorder()
-				srv.Router().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/sessions/input-session/agents/"+action, bytes.NewReader(data)))
+				srv.Router().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/sessions/"+f.session+"/agents/"+action, bytes.NewReader(data)))
 				return rec
 			}
 			rec := post(nil)
-			if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "pane %8") {
+			if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "pane "+paneB) {
 				t.Fatalf("batch did not check the second target's policy: %d %s", rec.Code, rec.Body)
 			}
 			f.assertNoInput(t)
 			// Restricting the command to the first project must succeed even
 			// though the daemon cwd and excluded pane both forbid the task.
-			rec = post([]string{"%7"})
+			rec = post([]string{paneA})
 			if rec.Code != http.StatusOK {
 				t.Fatalf("unselected project policy blocked the allowed target: %d %s", rec.Code, rec.Body)
 			}
@@ -1498,7 +1796,7 @@ func TestAgentMessagePolicyChecksEverySelectedProject(t *testing.T) {
 			if err != nil || string(payload) != "review this" {
 				t.Fatalf("allowed selected message did not reach tmux: %q, %v", payload, err)
 			}
-			if strings.Contains(f.commands(t), "send-keys -t %8") {
+			if strings.Contains(f.commands(t), "send-keys -t "+paneB) {
 				t.Fatal("filtered action actuated the excluded project's pane")
 			}
 		})
@@ -1506,15 +1804,19 @@ func TestAgentMessagePolicyChecksEverySelectedProject(t *testing.T) {
 }
 
 func TestAgentMessagePolicyRechecksBeforeDeliveryAndPreservesReceipts(t *testing.T) {
+	reg := newPaneInputTMUXRegistry(t)
 	for _, action := range []string{"send", "interrupt"} {
 		for _, change := range []string{"respawn", "project policy"} {
+			action, change := action, change
 			t.Run(action+"/"+change, func(t *testing.T) {
-				pane := tmux.Pane{ID: "%7", Index: 2, PID: os.Getpid(), Type: tmux.AgentType("aider"), Command: "aider"}
-				f := installPaneInputTMUX(t, pane)
+				t.Parallel()
+				paneID := reg.nextPaneID()
+				pane := tmux.Pane{ID: paneID, Index: 2, PID: os.Getpid(), Type: tmux.AgentType("aider"), Command: "aider"}
+				f := reg.fixture(t, pane)
 				if err := os.WriteFile(f.screen, []byte("Ready for work\n"), 0600); err != nil {
 					t.Fatal(err)
 				}
-				t.Setenv("NTM_TEST_INPUT_LATE_CHANGE", "1")
+				f.setLateChange(t, "1")
 				wantStatus, wantCode := http.StatusConflict, ErrCodeConflict
 				if change == "respawn" {
 					replacement := pane
@@ -1528,18 +1830,18 @@ func TestAgentMessagePolicyRechecksBeforeDeliveryAndPreservesReceipts(t *testing
 					if err := os.WriteFile(filepath.Join(project, ".ntm", "policy.yaml"), []byte("version: 1\nblocked:\n  - pattern: 'review this'\n    reason: 'new project refuses the message'\n"), 0600); err != nil {
 						t.Fatal(err)
 					}
-					t.Setenv("NTM_TEST_INPUT_LATE_PROJECT", project)
+					f.setLateProject(t, project)
 					wantStatus, wantCode = http.StatusForbidden, ErrCodeForbidden
 				}
 				srv, store := setupTestServer(t)
 				const key = "policy-changed-after-admission"
 				post := func() *httptest.ResponseRecorder {
 					t.Helper()
-					body := `{"message":"review this","panes":["%7"]}`
+					body := fmt.Sprintf(`{"message":"review this","panes":[%q]}`, paneID)
 					if action == "interrupt" {
-						body = `{"message":"review this","panes":["%7"],"force":true,"no_wait":true}`
+						body = fmt.Sprintf(`{"message":"review this","panes":[%q],"force":true,"no_wait":true}`, paneID)
 					}
-					req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/input-session/agents/"+action, strings.NewReader(body))
+					req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/"+f.session+"/agents/"+action, strings.NewReader(body))
 					req.Header.Set("Idempotency-Key", key)
 					rec := httptest.NewRecorder()
 					srv.Router().ServeHTTP(rec, req)
@@ -1571,7 +1873,7 @@ func TestAgentMessagePolicyRechecksBeforeDeliveryAndPreservesReceipts(t *testing
 					if err := json.Unmarshal(response.Details.Actuation, &output); err != nil || len(output.Interrupted) != 1 || output.MessageSent || len(output.Failed) != 1 {
 						t.Fatalf("late refusal lost the prior interruption: %s, %v", rec.Body, err)
 					}
-					if strings.Count(f.commands(t), "send-keys -t %7 C-c\n") != 1 {
+					if strings.Count(f.commands(t), "send-keys -t "+paneID+" C-c\n") != 1 {
 						t.Fatalf("fixture did not change after the initial interrupt: %s", f.commands(t))
 					}
 					if payload, err := os.ReadFile(f.payload); !os.IsNotExist(err) {
@@ -1593,7 +1895,7 @@ func TestAgentMessagePolicyRechecksBeforeDeliveryAndPreservesReceipts(t *testing
 				// Make the target safe again and discard the HTTP cache. A
 				// retry must replay the terminal refusal, never re-interrupt
 				// or deliver a message that the first attempt did not send.
-				t.Setenv("NTM_TEST_INPUT_LATE_CHANGE", "")
+				f.setLateChange(t, "")
 				f.writePanes(t, f.nextPanes, pane)
 				previousCache := srv.idempotencyStore
 				srv.idempotencyStore = NewIdempotencyStore(24 * time.Hour)
@@ -1602,7 +1904,7 @@ func TestAgentMessagePolicyRechecksBeforeDeliveryAndPreservesReceipts(t *testing
 				if err := json.Unmarshal(retry.Body.Bytes(), &response); err != nil || response.Details.Operation == nil || !response.Details.Operation.Replayed {
 					t.Fatalf("retry did not replay the terminal refusal: %d %s, %v", retry.Code, retry.Body, err)
 				}
-				if action == "interrupt" && strings.Count(f.commands(t), "send-keys -t %7 C-c\n") != 1 {
+				if action == "interrupt" && strings.Count(f.commands(t), "send-keys -t "+paneID+" C-c\n") != 1 {
 					t.Fatalf("retry repeated the interrupt: %s", f.commands(t))
 				}
 				if payload, err := os.ReadFile(f.payload); !os.IsNotExist(err) {

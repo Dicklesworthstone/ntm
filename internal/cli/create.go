@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"os"
 	"strings"
 	"time"
@@ -72,7 +73,7 @@ func registerCreateKernel() {
 				return nil, fmt.Errorf("invalid label: %w", err)
 			}
 		}
-		return buildCreateResponse(opts.Session, opts.Panes)
+		return buildCreateResponse(ctx, opts.Session, opts.Panes)
 	})
 }
 
@@ -190,7 +191,7 @@ func runCreate(session string, panes int) (err error) {
 	}()
 
 	// Initialize hook executor
-	hookExec, err := hooks.NewExecutorFromConfig()
+	hookExec, err := hooks.NewExecutorFromMainConfig(cfgFile)
 	if err != nil {
 		if !IsJSONOutput() {
 			fmt.Printf("⚠ Warning: could not load hooks config: %v\n", err)
@@ -218,11 +219,7 @@ func runCreate(session string, panes int) (err error) {
 			return fmt.Errorf("pre-create hooks failed: %w", err)
 		}
 		if hooks.AnyFailed(results) {
-			if IsJSONOutput() {
-				hookErr := hooks.AllErrors(results)
-				return emitJSONFailureEnvelopeWithCause(output.NewError(hookErr.Error()), hookErr)
-			}
-			return hooks.AllErrors(results)
+			slog.Warn("pre-create hook failed with continue_on_error=true", "session", session, "error", hooks.AllErrors(results))
 		}
 	}
 
@@ -308,7 +305,11 @@ func runCreate(session string, panes int) (err error) {
 		if !IsJSONOutput() {
 			fmt.Println("Running post-create hooks...")
 		}
-		_, _ = hookExec.RunHooksForEvent(ctx, hooks.EventPostCreate, hookCtx)
+		if results, hookErr := hookExec.RunHooksForEvent(ctx, hooks.EventPostCreate, hookCtx); hookErr != nil {
+			slog.Warn("post-create hook failed", "session", session, "error", hookErr)
+		} else if hooks.AnyFailed(results) {
+			slog.Warn("post-create hook returned non-zero exit", "session", session, "error", hooks.AllErrors(results))
+		}
 	}
 
 	// JSON output mode: return structured response
@@ -346,7 +347,15 @@ func coerceCreateResponse(result any) (output.CreateResponse, error) {
 	}
 }
 
-func buildCreateResponse(session string, panes int) (resp output.CreateResponse, err error) {
+const maxCreateSessionPanes = 64
+
+func buildCreateResponse(ctx context.Context, session string, panes int) (resp output.CreateResponse, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return output.CreateResponse{}, err
+	}
 	if err := tmux.EnsureInstalled(); err != nil {
 		return output.CreateResponse{}, err
 	}
@@ -355,9 +364,17 @@ func buildCreateResponse(session string, panes int) (resp output.CreateResponse,
 		return output.CreateResponse{}, err
 	}
 
+	if panes < 0 || panes > maxCreateSessionPanes {
+		return output.CreateResponse{}, fmt.Errorf("panes must be between 0 and %d, got %d", maxCreateSessionPanes, panes)
+	}
+
 	// Get pane count from config if not specified
-	if panes <= 0 {
-		panes = cfg.Tmux.DefaultPanes
+	if panes == 0 {
+		defaultPanes := config.Default().Tmux.DefaultPanes
+		if cfg != nil && cfg.Tmux.DefaultPanes > 0 {
+			defaultPanes = cfg.Tmux.DefaultPanes
+		}
+		panes = defaultPanes
 	}
 
 	dir, err := resolveCreationProjectDirForSession(session)
@@ -394,12 +411,11 @@ func buildCreateResponse(session string, panes int) (resp output.CreateResponse,
 	}()
 
 	// Initialize hook executor
-	hookExec, err := hooks.NewExecutorFromConfig()
+	hookExec, err := hooks.NewExecutorFromMainConfig(cfgFile)
 	if err != nil {
 		hookExec = hooks.NewExecutor(nil)
 	}
 
-	ctx := context.Background()
 	hookCtx := hooks.ExecutionContext{
 		SessionName: session,
 		ProjectDir:  dir,
@@ -412,8 +428,12 @@ func buildCreateResponse(session string, panes int) (resp output.CreateResponse,
 			return output.CreateResponse{}, fmt.Errorf("pre-create hooks failed: %w", err)
 		}
 		if hooks.AnyFailed(results) {
-			return output.CreateResponse{}, hooks.AllErrors(results)
+			slog.Warn("pre-create hook failed with continue_on_error=true", "session", session, "error", hooks.AllErrors(results))
 		}
+	}
+
+	if err := ctx.Err(); err != nil {
+		return output.CreateResponse{}, err
 	}
 
 	// Check if directory exists
@@ -426,7 +446,7 @@ func buildCreateResponse(session string, panes int) (resp output.CreateResponse,
 	// Check if session already exists
 	if tmux.SessionExists(session) {
 		auditAlreadyExisted = true
-		existingPanes, _ := tmux.GetPanes(session)
+		existingPanes, _ := tmux.GetPanesContext(ctx, session)
 		paneResponses := make([]output.PaneResponse, len(existingPanes))
 		for i, p := range existingPanes {
 			paneResponses[i] = paneResponseFromTMUX(p)
@@ -456,6 +476,9 @@ func buildCreateResponse(session string, panes int) (resp output.CreateResponse,
 	// Add additional panes
 	if panes > 1 {
 		for i := 1; i < panes; i++ {
+			if err := ctx.Err(); err != nil {
+				return output.CreateResponse{}, err
+			}
 			if _, err := tmux.SplitWindow(session, dir); err != nil {
 				return output.CreateResponse{}, fmt.Errorf("creating pane %d: %w", i+1, err)
 			}
@@ -464,7 +487,11 @@ func buildCreateResponse(session string, panes int) (resp output.CreateResponse,
 
 	// Run post-create hooks
 	if hookExec.HasHooksForEvent(hooks.EventPostCreate) {
-		_, _ = hookExec.RunHooksForEvent(ctx, hooks.EventPostCreate, hookCtx)
+		if results, hookErr := hookExec.RunHooksForEvent(ctx, hooks.EventPostCreate, hookCtx); hookErr != nil {
+			slog.Warn("post-create hook failed", "session", session, "error", hookErr)
+		} else if hooks.AnyFailed(results) {
+			slog.Warn("post-create hook returned non-zero exit", "session", session, "error", hooks.AllErrors(results))
+		}
 	}
 
 	finalPanes, _ := tmux.GetPanes(session)

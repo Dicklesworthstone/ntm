@@ -481,8 +481,9 @@ func (v *sendTargetValue) IsBoolFlag() bool {
 
 // HasTargetsForType checks if any targets match the given agent type
 func (s SendTargets) HasTargetsForType(t AgentType) bool {
+	want := normalizeAgentType(string(t))
 	for _, target := range s {
-		if target.Type == t {
+		if normalizeAgentType(string(target.Type)) == want {
 			return true
 		}
 	}
@@ -1333,6 +1334,36 @@ func emitSendProjectResult(result sendProjectResult, cause error) error {
 	return errors.Join(emitErr, cause)
 }
 
+const maxPromptInputBytes = 10 * 1024 * 1024
+
+func readBoundedPromptReader(r io.Reader, label string, limit int64) ([]byte, error) {
+	// Read one byte past the limit so oversize input is a loud error instead of
+	// a silent mid-prompt truncation (mirrors loadRobotMessageInput).
+	data, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		if limit >= 1024*1024 && limit%(1024*1024) == 0 {
+			return nil, fmt.Errorf("%s prompt too large (max %dMB)", label, limit/(1024*1024))
+		}
+		return nil, fmt.Errorf("%s prompt too large (max %d bytes)", label, limit)
+	}
+	return data, nil
+}
+
+func readBoundedPromptFile(path, label string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	if info, statErr := f.Stat(); statErr == nil && info.IsDir() {
+		return nil, fmt.Errorf("prompt path %q is a directory", path)
+	}
+	return readBoundedPromptReader(f, label, maxPromptInputBytes)
+}
+
 // getPromptContent resolves the prompt content from various sources:
 // 1. If --file is specified, read from that file
 // 2. If stdin has data (piped/redirected), read from stdin
@@ -1343,20 +1374,9 @@ func emitSendProjectResult(result sendProjectResult, cause error) error {
 // command line that dcg-style safety filters scan).
 func readPromptFileOrStdin(path string) ([]byte, error) {
 	if path == "-" {
-		// Read one byte past the limit so oversize input is a loud error
-		// instead of a silent mid-prompt truncation (mirrors
-		// loadRobotMessageInput's overflow detection).
-		const limit = 10 * 1024 * 1024
-		data, err := io.ReadAll(io.LimitReader(os.Stdin, limit+1))
-		if err != nil {
-			return nil, err
-		}
-		if len(data) > limit {
-			return nil, fmt.Errorf("stdin prompt too large (max 10MB)")
-		}
-		return data, nil
+		return readBoundedPromptReader(os.Stdin, "stdin", maxPromptInputBytes)
 	}
-	return os.ReadFile(path)
+	return readBoundedPromptFile(path, "file")
 }
 
 func getPromptContent(args []string, promptFile, prefix, suffix string) (string, string, error) {
@@ -1382,7 +1402,7 @@ func getPromptContent(args []string, promptFile, prefix, suffix string) (string,
 	// Priority 2: Read from stdin if piped/redirected AND we have no args
 	// (If args are provided, they take priority over stdin)
 	if len(args) == 0 && stdinHasData() {
-		data, err := io.ReadAll(os.Stdin)
+		data, err := readBoundedPromptReader(os.Stdin, "stdin", maxPromptInputBytes)
 		if err != nil {
 			return "", "", fmt.Errorf("reading from stdin: %w", err)
 		}
@@ -1429,7 +1449,7 @@ func resolveBasePrompt(flagValue, flagFile, cfgValue, cfgFile string) (string, e
 	}
 	// --base-prompt-file flag
 	if flagFile != "" {
-		data, err := os.ReadFile(flagFile)
+		data, err := readBoundedPromptFile(flagFile, "base prompt file")
 		if err != nil {
 			return "", fmt.Errorf("reading --base-prompt-file: %w", err)
 		}
@@ -1441,7 +1461,7 @@ func resolveBasePrompt(flagValue, flagFile, cfgValue, cfgFile string) (string, e
 	}
 	// Config file
 	if cfgFile != "" {
-		data, err := os.ReadFile(cfgFile)
+		data, err := readBoundedPromptFile(cfgFile, "base prompt file")
 		if err != nil {
 			return "", fmt.Errorf("reading send.base_prompt_file from config: %w", err)
 		}
@@ -1944,7 +1964,7 @@ func runSendInternal(opts SendOptions) (err error) {
 		"prompt_length":  len(prompt),
 		"prompt_source":  promptSource,
 		"template":       templateName,
-		"targets":        buildSendTargetDescription(targetCC, targetCod, targetGmi, targetAgy, targetAll, skipFirst, paneIndex, paneSelector, opts.PaneSelectors, opts.PanesSpecified, tags),
+		"targets":        buildSendTargetDescription(targets, targetCC, targetCod, targetGmi, targetAgy, targetAll, skipFirst, paneIndex, paneSelector, opts.PaneSelectors, opts.PanesSpecified, tags),
 		"dry_run":        dryRun,
 		"randomize":      opts.Randomize,
 		"seed":           opts.Seed,
@@ -2138,7 +2158,7 @@ func runSendInternal(opts SendOptions) (err error) {
 	var hookExec *hooks.Executor
 	if !opts.NoHooks {
 		var err error
-		hookExec, err = hooks.NewExecutorFromConfig()
+		hookExec, err = hooks.NewExecutorFromMainConfig(cfgFile)
 		if err != nil {
 			// Log warning but continue - hooks are optional
 			if !jsonOutput && !silent {
@@ -2149,7 +2169,7 @@ func runSendInternal(opts SendOptions) (err error) {
 	}
 
 	// Build target description for hook environment
-	targetDesc := buildSendTargetDescription(targetCC, targetCod, targetGmi, targetAgy, targetAll, skipFirst, paneIndex, paneSelector, opts.PaneSelectors, opts.PanesSpecified, tags)
+	targetDesc := buildSendTargetDescription(targets, targetCC, targetCod, targetGmi, targetAgy, targetAll, skipFirst, paneIndex, paneSelector, opts.PaneSelectors, opts.PanesSpecified, tags)
 
 	// Build execution context for hooks
 	hookCtx := hooks.ExecutionContext{
@@ -2181,7 +2201,7 @@ func runSendInternal(opts SendOptions) (err error) {
 			return outputError(fmt.Errorf("pre-send hook failed: %w", err))
 		}
 		if hooks.AnyFailed(results) {
-			return outputError(fmt.Errorf("pre-send hook failed: %w", hooks.AllErrors(results)))
+			slog.Warn("pre-send hook failed with continue_on_error=true", "session", session, "error", hooks.AllErrors(results))
 		}
 		if !jsonOutput && !silent {
 			success, _, _ := hooks.CountResults(results)
@@ -2190,7 +2210,8 @@ func runSendInternal(opts SendOptions) (err error) {
 	}
 
 	// Auto-checkpoint before broadcast sends
-	isBroadcast := !opts.PanesSpecified && paneSelector == "" && (targetAll || (!targetCC && !targetCod && !targetGmi && !targetAgy && len(tags) == 0))
+	hasTargets := len(targets) > 0
+	isBroadcast := !opts.PanesSpecified && paneSelector == "" && (targetAll || (!hasTargets && !targetCC && !targetCod && !targetGmi && !targetAgy && len(tags) == 0))
 	// Checkpoint capture emits human-facing advisory logs from lower layers, so
 	// keep it on the interactive path and preserve a clean machine-output channel.
 	if !dryRun && !jsonOutput && !silent && isBroadcast && cfg != nil && cfg.Checkpoints.Enabled && cfg.Checkpoints.BeforeBroadcast {
@@ -2230,8 +2251,8 @@ func runSendInternal(opts SendOptions) (err error) {
 
 	// Broad sends apply type/tag filters after deterministic topology ordering.
 	if selectedPanes == nil {
-		noFilter := !targetCC && !targetCod && !targetGmi && !targetAgy && !targetAll && len(tags) == 0
 		hasVariantFilter := len(targets) > 0
+		noFilter := !hasVariantFilter && !targetCC && !targetCod && !targetGmi && !targetAgy && !targetAll && len(tags) == 0
 
 		for i, p := range panes {
 			// Skip first pane if requested
@@ -2265,7 +2286,8 @@ func runSendInternal(opts SendOptions) (err error) {
 							continue
 						}
 					} else {
-						match := matchesLegacySendTypeFilter(p, targetCC, targetCod, targetGmi)
+						match := matchesLegacySendTypeFilter(p, targetCC, targetCod, targetGmi) ||
+							(targetAgy && tmux.AgentType(p.Type).Canonical() == tmux.AgentAntigravity)
 						if !match {
 							continue
 						}
@@ -3504,7 +3526,7 @@ func executeKill(ctx context.Context, req killRequest) (outcome killOutcome, err
 	var hookExec *hooks.Executor
 	if !req.noHooks {
 		var err error
-		hookExec, err = hooks.NewExecutorFromConfig()
+		hookExec, err = hooks.NewExecutorFromMainConfig(cfgFile)
 		if err != nil {
 			notify("⚠ Could not load hooks config: %v\n", err)
 			hookExec = hooks.NewExecutor(nil)
@@ -3524,14 +3546,14 @@ func executeKill(ctx context.Context, req killRequest) (outcome killOutcome, err
 	// Run pre-kill hooks
 	if hookExec != nil && hookExec.HasHooksForEvent(hooks.EventPreKill) {
 		notify("Running pre-kill hooks...\n")
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-		results, err := hookExec.RunHooksForEvent(ctx, hooks.EventPreKill, hookCtx)
+		hookRunCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+		results, err := hookExec.RunHooksForEvent(hookRunCtx, hooks.EventPreKill, hookCtx)
 		cancel()
 		if err != nil {
 			return outcome, fmt.Errorf("pre-kill hook failed: %w", err)
 		}
 		if hooks.AnyFailed(results) {
-			return outcome, fmt.Errorf("pre-kill hook failed: %w", hooks.AllErrors(results))
+			slog.Warn("pre-kill hook failed with continue_on_error=true", "session", session, "error", hooks.AllErrors(results))
 		}
 	}
 
@@ -3827,12 +3849,34 @@ func buildTargetDescription(targetCC, targetCod, targetGmi, targetAgy, targetAll
 	return strings.Join(targets, ",")
 }
 
-func buildSendTargetDescription(targetCC, targetCod, targetGmi, targetAgy, targetAll, skipFirst bool, paneIndex int, paneSelector string, paneSelectors []string, panesSpecified bool, tags []string) string {
+func buildSendTargetDescription(targets SendTargets, targetCC, targetCod, targetGmi, targetAgy, targetAll, skipFirst bool, paneIndex int, paneSelector string, paneSelectors []string, panesSpecified bool, tags []string) string {
 	if paneSelector != "" {
 		return "pane:" + paneSelector
 	}
 	if panesSpecified {
 		return "panes:" + strings.Join(paneSelectors, ",")
+	}
+	if paneIndex >= 0 {
+		return fmt.Sprintf("pane:%d", paneIndex)
+	}
+	if !targetAll && len(targets) > 0 {
+		parts := make([]string, 0, len(targets)+1)
+		seen := make(map[string]struct{}, len(targets))
+		for _, t := range targets {
+			label := string(t.Type)
+			if t.Variant != "" {
+				label += ":" + t.Variant
+			}
+			if _, ok := seen[label]; ok {
+				continue
+			}
+			seen[label] = struct{}{}
+			parts = append(parts, label)
+		}
+		if len(tags) > 0 {
+			parts = append(parts, fmt.Sprintf("tags:[%s]", strings.Join(tags, ",")))
+		}
+		return strings.Join(parts, ",")
 	}
 	return buildTargetDescription(targetCC, targetCod, targetGmi, targetAgy, targetAll, skipFirst, paneIndex, tags)
 }
@@ -5345,7 +5389,7 @@ type BatchPrompt struct {
 // 2. Multi-line prompts separated by "---" on its own line
 // Lines starting with # are treated as comments and ignored.
 func parseBatchFile(path string) ([]BatchPrompt, error) {
-	data, err := os.ReadFile(path)
+	data, err := readBoundedPromptFile(path, "batch file")
 	if err != nil {
 		return nil, fmt.Errorf("reading batch file: %w", err)
 	}

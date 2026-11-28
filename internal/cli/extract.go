@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -226,10 +227,159 @@ func handleExtractCopy(blocks []codeblock.CodeBlock) error {
 	return nil
 }
 
+// resolveSafeExtractTarget validates that rawPath is a safe local path under
+// baseDir without traversing or targeting any symlink.
+func resolveSafeExtractTarget(baseDir, rawPath string) (string, string, error) {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" || strings.ContainsRune(trimmed, 0) {
+		return "", "", fmt.Errorf("path is empty or invalid")
+	}
+	if filepath.IsAbs(trimmed) {
+		return "", "", fmt.Errorf("path escapes current directory")
+	}
+	cleanRel := filepath.Clean(trimmed)
+	if cleanRel == "." || cleanRel == ".." || !filepath.IsLocal(cleanRel) {
+		return "", "", fmt.Errorf("path escapes current directory")
+	}
+
+	baseAbs, err := filepath.Abs(baseDir)
+	if err != nil {
+		return "", "", fmt.Errorf("resolve working directory: %w", err)
+	}
+	realBase, err := filepath.EvalSymlinks(baseAbs)
+	if err != nil {
+		return "", "", fmt.Errorf("resolve working directory: %w", err)
+	}
+
+	// Walk every existing path component from realBase to reject symlinked
+	// parent directories AND symlinked target files before any mkdir/write.
+	parts := strings.Split(filepath.ToSlash(cleanRel), "/")
+	cur := realBase
+	for idx, part := range parts {
+		if part == "" || part == "." || part == ".." {
+			return "", "", fmt.Errorf("path escapes current directory")
+		}
+		next := filepath.Join(cur, part)
+		info, lstatErr := os.Lstat(next)
+		if errors.Is(lstatErr, os.ErrNotExist) {
+			break
+		}
+		if lstatErr != nil {
+			return "", "", fmt.Errorf("inspect target path: %w", lstatErr)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", "", fmt.Errorf("path traverses or targets symlink")
+		}
+		if idx < len(parts)-1 && !info.IsDir() {
+			return "", "", fmt.Errorf("parent path is not a directory")
+		}
+		if idx == len(parts)-1 {
+			if info.IsDir() {
+				return "", "", fmt.Errorf("target path is a directory")
+			}
+			if !info.Mode().IsRegular() {
+				return "", "", fmt.Errorf("target path is not a regular file")
+			}
+		}
+		cur = next
+	}
+
+	targetAbs := filepath.Join(realBase, cleanRel)
+	rel, err := filepath.Rel(realBase, targetAbs)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return "", "", fmt.Errorf("path escapes current directory")
+	}
+	return cleanRel, realBase, nil
+}
+
+// writeSafeExtractFile writes content to rawPath confined within baseDir,
+// refusing symlinks at every path component and verifying the opened descriptor.
+func writeSafeExtractFile(baseDir, rawPath string, content []byte) (string, error) {
+	cleanRel, realBase, err := resolveSafeExtractTarget(baseDir, rawPath)
+	if err != nil {
+		return "", err
+	}
+
+	root, err := os.OpenRoot(realBase)
+	if err != nil {
+		return "", fmt.Errorf("open root directory: %w", err)
+	}
+	defer root.Close()
+
+	// Re-check existing path segments inside the pinned root handle and create
+	// any missing parent directories under root.
+	parts := strings.Split(filepath.ToSlash(cleanRel), "/")
+	for i := 0; i < len(parts)-1; i++ {
+		dirRel := filepath.Join(parts[:i+1]...)
+		info, lstatErr := root.Lstat(dirRel)
+		if errors.Is(lstatErr, os.ErrNotExist) {
+			if err := root.Mkdir(dirRel, 0o755); err != nil {
+				return "", fmt.Errorf("create directory %s: %w", dirRel, err)
+			}
+			continue
+		}
+		if lstatErr != nil {
+			return "", fmt.Errorf("inspect directory %s: %w", dirRel, lstatErr)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("path traverses symlink at %s", dirRel)
+		}
+		if !info.IsDir() {
+			return "", fmt.Errorf("parent path %s is not a directory", dirRel)
+		}
+	}
+
+	// Refuse symlink targets and avoid TOCTOU when creating or updating target.
+	var f *os.File
+	if existingInfo, lstatErr := root.Lstat(cleanRel); lstatErr == nil {
+		if existingInfo.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("target path %s is a symlink", cleanRel)
+		}
+		if !existingInfo.Mode().IsRegular() {
+			return "", fmt.Errorf("target path %s is not a regular file", cleanRel)
+		}
+		f, err = root.OpenFile(cleanRel, os.O_WRONLY, 0o644)
+		if err != nil {
+			return "", err
+		}
+		openedInfo, statErr := f.Stat()
+		if statErr != nil || !openedInfo.Mode().IsRegular() || !os.SameFile(existingInfo, openedInfo) {
+			f.Close()
+			return "", fmt.Errorf("target path %s changed concurrently", cleanRel)
+		}
+		if err := f.Truncate(0); err != nil {
+			f.Close()
+			return "", err
+		}
+	} else if errors.Is(lstatErr, os.ErrNotExist) {
+		// O_CREATE|O_EXCL never follows symlinks.
+		f, err = root.OpenFile(cleanRel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+		if err != nil {
+			return "", err
+		}
+	} else {
+		return "", lstatErr
+	}
+
+	if _, err := f.Write(content); err != nil {
+		f.Close()
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		return "", err
+	}
+	return cleanRel, nil
+}
+
 // handleExtractApply applies code blocks to files
 func handleExtractApply(blocks []codeblock.CodeBlock) error {
 	if len(blocks) == 0 {
 		return fmt.Errorf("no code blocks to apply")
+	}
+
+	cwd, err := os.Getwd()
+	if err != nil {
+		return fmt.Errorf("determine working directory: %w", err)
 	}
 
 	applied := 0
@@ -254,20 +404,23 @@ blockLoop:
 			action = "create"
 		}
 
-		// Check for risky paths — use cleanPath for all subsequent operations
-		cleanPath := filepath.Clean(block.FilePath)
-		isRisky := filepath.IsAbs(cleanPath) || strings.HasPrefix(cleanPath, "..") || strings.Contains(cleanPath, "/..")
+		// Validate path confinement and reject symlink escapes before preview/write.
+		cleanPath, realBase, pathErr := resolveSafeExtractTarget(cwd, block.FilePath)
+		displayPath := filepath.Clean(block.FilePath)
+		if cleanPath != "" {
+			displayPath = cleanPath
+		}
 
-		fmt.Printf("[%d] %s %s (%s)\n", i+1, action, cleanPath, langDisplay)
+		fmt.Printf("[%d] %s %s (%s)\n", i+1, action, displayPath, langDisplay)
 
-		if isRisky {
-			fmt.Printf("    %s Blocked: path escapes current directory\n", "\033[31m✗\033[0m")
+		if pathErr != nil {
+			fmt.Printf("    %s Blocked: %v\n", "\033[31m✗\033[0m", pathErr)
 			skipped++
 			continue
 		}
 
 		// Check if file exists
-		_, err := os.Stat(cleanPath)
+		_, err := os.Lstat(filepath.Join(realBase, cleanPath))
 		fileExists := err == nil
 
 		if fileExists && !block.IsNew {
@@ -282,15 +435,7 @@ blockLoop:
 
 		switch strings.ToLower(strings.TrimSpace(response)) {
 		case "y", "yes":
-			// Ensure parent directory exists for nested paths
-			if dir := filepath.Dir(cleanPath); dir != "." && dir != "" {
-				if err := os.MkdirAll(dir, 0o755); err != nil {
-					fmt.Printf("    ✗ Failed to create directory: %v\n", err)
-					continue
-				}
-			}
-			// Write the file (use cleanPath, not the raw block.FilePath)
-			if err := os.WriteFile(cleanPath, []byte(block.Content), 0644); err != nil {
+			if _, err := writeSafeExtractFile(cwd, cleanPath, []byte(block.Content)); err != nil {
 				fmt.Printf("    ✗ Failed to write: %v\n", err)
 				continue
 			}

@@ -48,66 +48,78 @@ func TestRobotRequestSessionAcrossProcesses(t *testing.T) {
 			}
 		}
 	}
-	run := newRobotProcessRunnerWithEnv(t,
+	run := newRobotProcessRunnerForSubtests(t,
 		"XDG_CONFIG_HOME="+configHome,
 		"XDG_DATA_HOME="+filepath.Join(root, "data"),
 		"NTM_TMUX_BINARY="+filepath.Join(root, "tmux-unavailable"),
 	)
-	assertStatus := func(session, want string) {
+	assertStatus := func(t *testing.T, session, want string) {
 		t.Helper()
 		op, err := store.GetSendOperation(id, session)
 		if err != nil || op == nil || op.Status != want {
 			t.Fatalf("stored %s request = %+v, %v; want %s", session, op, err, want)
 		}
 	}
-	for _, command := range []string{"--robot-send-receipt", "--robot-action-status", "--robot-wait-request", "--robot-cancel-request"} {
-		for _, scope := range []struct {
-			name, flag, code string
-		}{
-			{name: "ambiguous", code: robot.ErrCodeAmbiguousRequest},
-			{name: "wrong session", flag: "--session=absent", code: robot.ErrCodeNotFound},
-			{name: "empty session", flag: "--session=", code: robot.ErrCodeInvalidFlag},
-		} {
-			t.Run(command+"/"+scope.name, func(t *testing.T) {
-				args := []string{command + "=" + id}
-				if scope.flag != "" {
-					args = append(args, scope.flag)
+	// Run the read-only error cases in a parallel subtest barrier so they all
+	// complete before the state-mutating cancellation checks below.
+	t.Run("errors", func(t *testing.T) {
+		for _, command := range []string{"--robot-send-receipt", "--robot-action-status", "--robot-wait-request", "--robot-cancel-request"} {
+			for _, scope := range []struct {
+				name, flag, code string
+			}{
+				{name: "ambiguous", code: robot.ErrCodeAmbiguousRequest},
+				{name: "wrong session", flag: "--session=absent", code: robot.ErrCodeNotFound},
+				{name: "empty session", flag: "--session=", code: robot.ErrCodeInvalidFlag},
+			} {
+				command, scope := command, scope
+				t.Run(command+"/"+scope.name, func(t *testing.T) {
+					t.Parallel()
+					args := []string{command + "=" + id}
+					if scope.flag != "" {
+						args = append(args, scope.flag)
+					}
+					result, exit := run(t, args...)
+					if exit != 1 || result["success"] != false || result["error_code"] != scope.code {
+						t.Fatalf("exit=%d payload=%v, want %s", exit, result, scope.code)
+					}
+					assertStatus(t, "alpha", state.SendOperationCompleted)
+					assertStatus(t, "beta", state.SendOperationInProgress)
+				})
+			}
+		}
+	})
+	t.Run("scoped-reads", func(t *testing.T) {
+		for _, command := range []string{"--robot-send-receipt", "--robot-action-status", "--robot-wait-request"} {
+			command := command
+			t.Run(command, func(t *testing.T) {
+				t.Parallel()
+				result, exit := run(t, command+"="+id, "--session=alpha")
+				if exit != 0 || result["success"] != true || result["session"] != "alpha" {
+					t.Fatalf("scoped %s exit=%d payload=%v, want the original alpha request", command, exit, result)
 				}
-				result, exit := run(args...)
-				if exit != 1 || result["success"] != false || result["error_code"] != scope.code {
-					t.Fatalf("exit=%d payload=%v, want %s", exit, result, scope.code)
+				if command == "--robot-send-receipt" {
+					outcome, ok := result["outcome"].(map[string]any)
+					if !ok || outcome["success"] != true {
+						t.Fatalf("scoped receipt lost recorded outcome: %v", result)
+					}
+				} else if result["terminal"] != true || result["status"] != state.SendOperationCompleted {
+					t.Fatalf("scoped %s switched to the pending beta request: %v", command, result)
 				}
-				assertStatus("alpha", state.SendOperationCompleted)
-				assertStatus("beta", state.SendOperationInProgress)
 			})
 		}
-	}
-	for _, command := range []string{"--robot-send-receipt", "--robot-action-status", "--robot-wait-request"} {
-		result, exit := run(command+"="+id, "--session=alpha")
-		if exit != 0 || result["success"] != true || result["session"] != "alpha" {
-			t.Fatalf("scoped %s exit=%d payload=%v, want the original alpha request", command, exit, result)
-		}
-		if command == "--robot-send-receipt" {
-			outcome, ok := result["outcome"].(map[string]any)
-			if !ok || outcome["success"] != true {
-				t.Fatalf("scoped receipt lost recorded outcome: %v", result)
-			}
-		} else if result["terminal"] != true || result["status"] != state.SendOperationCompleted {
-			t.Fatalf("scoped %s switched to the pending beta request: %v", command, result)
-		}
-	}
-	completed, exit := run("--robot-cancel-request="+id, "--session=alpha")
+	})
+	completed, exit := run(t, "--robot-cancel-request="+id, "--session=alpha")
 	if exit != 1 || completed["error_code"] != "REQUEST_NOT_CANCELLABLE" || completed["session"] != "alpha" {
 		t.Fatalf("completed scoped cancellation exit=%d payload=%v", exit, completed)
 	}
-	assertStatus("beta", state.SendOperationInProgress)
-	canceled, exit := run("--robot-cancel-request="+id, "--session=beta")
+	assertStatus(t, "beta", state.SendOperationInProgress)
+	canceled, exit := run(t, "--robot-cancel-request="+id, "--session=beta")
 	if exit != 0 || canceled["success"] != true || canceled["canceled"] != true || canceled["session"] != "beta" {
 		t.Fatalf("pending scoped cancellation exit=%d payload=%v", exit, canceled)
 	}
-	assertStatus("alpha", state.SendOperationCompleted)
-	assertStatus("beta", state.SendOperationCanceled)
-	waited, exit := run("--robot-wait-request="+id, "--session=beta")
+	assertStatus(t, "alpha", state.SendOperationCompleted)
+	assertStatus(t, "beta", state.SendOperationCanceled)
+	waited, exit := run(t, "--robot-wait-request="+id, "--session=beta")
 	if exit != 0 || waited["session"] != "beta" || waited["terminal"] != true || waited["status"] != state.SendOperationCanceled {
 		t.Fatalf("scoped canceled wait exit=%d payload=%v", exit, waited)
 	}
@@ -394,6 +406,15 @@ func newRobotProcessRunner(t *testing.T) func(args ...string) (map[string]any, i
 
 func newRobotProcessRunnerWithEnv(t *testing.T, extraEnv ...string) func(args ...string) (map[string]any, int) {
 	t.Helper()
+	runFor := newRobotProcessRunnerForSubtests(t, extraEnv...)
+	return func(args ...string) (map[string]any, int) {
+		t.Helper()
+		return runFor(t, args...)
+	}
+}
+
+func newRobotProcessRunnerForSubtests(t *testing.T, extraEnv ...string) func(t *testing.T, args ...string) (map[string]any, int) {
+	t.Helper()
 	tmpDir := t.TempDir()
 	homeDir := filepath.Join(tmpDir, "home")
 	configHome := filepath.Join(tmpDir, "xdg")
@@ -402,11 +423,11 @@ func newRobotProcessRunnerWithEnv(t *testing.T, extraEnv ...string) func(args ..
 			t.Fatalf("create isolated directory: %v", err)
 		}
 	}
-	return func(args ...string) (map[string]any, int) {
-		t.Helper()
+	return func(subT *testing.T, args ...string) (map[string]any, int) {
+		subT.Helper()
 		rawArgs, err := json.Marshal(args)
 		if err != nil {
-			t.Fatalf("encode helper args: %v", err)
+			subT.Fatalf("encode helper args: %v", err)
 		}
 		cmd := exec.Command(os.Args[0], "-test.run=^TestRobotProcessContractHelper$")
 		cmd.Dir = tmpDir
@@ -433,13 +454,13 @@ func newRobotProcessRunnerWithEnv(t *testing.T, extraEnv ...string) func(args ..
 		if err := cmd.Run(); err != nil {
 			var exitErr *exec.ExitError
 			if !errors.As(err, &exitErr) {
-				t.Fatalf("ntm %v failed without an exit status: %v", args, err)
+				subT.Fatalf("ntm %v failed without an exit status: %v", args, err)
 			}
 			exitCode = exitErr.ExitCode()
 		}
 		var payload map[string]any
 		if err := json.Unmarshal(stdout.Bytes(), &payload); err != nil {
-			t.Fatalf("ntm %v stdout is not one JSON document: %v\nstdout=%q\nstderr=%q", args, err, stdout.String(), stderr.String())
+			subT.Fatalf("ntm %v stdout is not one JSON document: %v\nstdout=%q\nstderr=%q", args, err, stdout.String(), stderr.String())
 		}
 		return payload, exitCode
 	}

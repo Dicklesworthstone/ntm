@@ -171,18 +171,19 @@ func assertCheckpointDisclosureRefusal(t *testing.T, rec *httptest.ResponseRecor
 }
 
 func TestCheckpointArchiveDisclosureRejectsLaunchMetadataAcrossWireForms(t *testing.T) {
+	var logs lockedBuffer
+	previous := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(previous) })
 	for _, mode := range []redaction.Mode{redaction.ModeRedact, redaction.ModeBlock} {
 		for _, format := range []string{"tar.gz", "zip"} {
 			for _, download := range []bool{false, true} {
 				for _, explicit := range []bool{false, true} {
 					t.Run(fmt.Sprintf("%s/%s/download=%t/explicit=%t", mode, format, download, explicit), func(t *testing.T) {
+						t.Parallel()
 						cp, storage, _ := checkpointDisclosureFixture(t, "launch")
 						s := newWiringTestServer(t, &RedactionConfig{Enabled: true, Config: redaction.Config{Mode: mode}})
 						s.checkpointDir = storage.BaseDir
-						var logs lockedBuffer
-						previous := log.Writer()
-						log.SetOutput(&logs)
-						defer log.SetOutput(previous)
 						assertCheckpointDisclosureRefusal(t, checkpointDisclosureExport(t, s, cp, format, download, explicit))
 						stored, err := storage.Load(cp.SessionName, cp.ID)
 						if err != nil || stored.Session.Panes[0].LaunchSpec.Command != cp.Session.Panes[0].LaunchSpec.Command {
@@ -388,17 +389,18 @@ func assertCheckpointScanLimitSourcesUnchanged(t *testing.T, snapshots map[strin
 }
 
 func TestCheckpointScanLimitRefusesExportAcrossWireForms(t *testing.T) {
+	var logs lockedBuffer
+	previous := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(previous) })
 	for _, mode := range []redaction.Mode{redaction.ModeRedact, redaction.ModeBlock} {
 		for _, aggregate := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/aggregate=%t", mode, aggregate), func(t *testing.T) {
+				t.Parallel()
 				cfg := serveScanLimitConfig(mode)
 				cp, storage, snapshots := checkpointScanLimitFixture(t, cfg, aggregate)
 				s := newWiringTestServer(t, &RedactionConfig{Enabled: true, Config: cfg})
 				s.checkpointDir = storage.BaseDir
-				var logs lockedBuffer
-				previous := log.Writer()
-				log.SetOutput(&logs)
-				t.Cleanup(func() { log.SetOutput(previous) })
 				for _, format := range []string{"tar.gz", "zip"} {
 					for _, download := range []bool{false, true} {
 						assertCheckpointScanLimit(t, checkpointDisclosureExport(t, s, cp, format, download, false))
@@ -414,9 +416,14 @@ func TestCheckpointScanLimitRefusesExportAcrossWireForms(t *testing.T) {
 }
 
 func TestCheckpointScanLimitRefusesImportBeforeOverwriteAndCanRetry(t *testing.T) {
+	var logs lockedBuffer
+	previous := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(previous) })
 	for _, mode := range []redaction.Mode{redaction.ModeRedact, redaction.ModeBlock} {
 		for _, aggregate := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/aggregate=%t", mode, aggregate), func(t *testing.T) {
+				t.Parallel()
 				cfg := serveScanLimitConfig(mode)
 				cp, storage, snapshots := checkpointScanLimitFixture(t, cfg, aggregate)
 				old := *cp
@@ -433,10 +440,6 @@ func TestCheckpointScanLimitRefusesImportBeforeOverwriteAndCanRetry(t *testing.T
 				snapshots[oldPath] = oldBytes
 				s := newWiringTestServer(t, &RedactionConfig{Enabled: true, Config: cfg})
 				s.checkpointDir = storage.BaseDir
-				var logs lockedBuffer
-				previous := log.Writer()
-				log.SetOutput(&logs)
-				t.Cleanup(func() { log.SetOutput(previous) })
 				for _, format := range []string{"tar.gz", "zip"} {
 					path := filepath.Join(t.TempDir(), "source."+format)
 					if _, err := storage.Export(cp.SessionName, cp.ID, path, checkpoint.ExportOptions{Format: checkpoint.ExportFormat(format), IncludeScrollback: true}); err != nil {
@@ -523,9 +526,14 @@ func TestCheckpointScanLimitRefusesImportBeforeOverwriteAndCanRetry(t *testing.T
 }
 
 func TestCheckpointImportPublicationOutcomeIsRetained(t *testing.T) {
+	var logs lockedBuffer
+	originalLogOutput := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(originalLogOutput) })
 	for _, mode := range []redaction.Mode{redaction.ModeRedact, redaction.ModeBlock, redaction.ModeOff} {
 		for _, published := range []bool{true, false} {
 			t.Run(fmt.Sprintf("%s/published=%t", mode, published), func(t *testing.T) {
+				t.Parallel()
 				cp, storage, _ := checkpointDisclosureFixture(t, "clean")
 				archivePath := filepath.Join(t.TempDir(), "source.zip")
 				if _, err := storage.Export(cp.SessionName, cp.ID, archivePath, checkpoint.ExportOptions{Format: checkpoint.FormatZip}); err != nil {
@@ -547,10 +555,6 @@ func TestCheckpointImportPublicationOutcomeIsRetained(t *testing.T) {
 				}
 				s := newWiringTestServer(t, &RedactionConfig{Enabled: true, Config: redaction.Config{Mode: mode}})
 				s.checkpointDir = storage.BaseDir
-				var logs lockedBuffer
-				originalLogOutput := log.Writer()
-				log.SetOutput(&logs)
-				t.Cleanup(func() { log.SetOutput(originalLogOutput) })
 				calls := 0
 				importer := func(path string, opts checkpoint.ImportOptions) (*checkpoint.Checkpoint, error) {
 					calls++

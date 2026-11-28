@@ -3,7 +3,6 @@ package cli
 import (
 	"context"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"text/template"
@@ -209,6 +208,9 @@ func runController(ctx context.Context, opts ControllerInput) error {
 }
 
 func buildControllerResponse(ctx context.Context, opts ControllerInput) (*ControllerResponse, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	session := opts.Session
 
 	if err := tmux.EnsureInstalled(); err != nil {
@@ -275,6 +277,9 @@ func buildControllerResponse(ctx context.Context, opts ControllerInput) (*Contro
 	case "windsurf", "ws":
 		agentTypeFull = "windsurf"
 		agentCmdTemplate = cfg.Agents.Windsurf
+		if err := config.ValidateWindsurfTerminalHarness(agentCmdTemplate); err != nil {
+			return nil, err
+		}
 	case "aider":
 		agentTypeFull = "aider"
 		agentCmdTemplate = cfg.Agents.Aider
@@ -315,11 +320,56 @@ func buildControllerResponse(ctx context.Context, opts ControllerInput) (*Contro
 		return nil, err
 	}
 
+	// Find or create the controller pane before rendering the command template
+	// and provisioning Claude isolation so {{.PaneIndex}} reflects the actual
+	// pane and Claude isolation never collides with agent slot 1.
+	// Pane 1 is only a candidate slot: pane indices repeat per window and in a
+	// spawned session pane 1 is usually a RUNNING agent. Reuse pane 1 only when
+	// it is verifiably a plain shell pane in the session's first window;
+	// otherwise create a fresh pane.
+	var targetPaneID string
+	var targetPaneIndex int
+	reusable, pane1Found := controllerReusablePane(panes)
+	if pane1Found {
+		targetPaneID = reusable.ID
+		targetPaneIndex = reusable.Index
+	}
+
+	createdPane := false
+	launched := false
+	defer func() {
+		if createdPane && !launched && targetPaneID != "" {
+			_ = tmux.KillPane(targetPaneID)
+		}
+	}()
+
+	if !pane1Found {
+		// Create a new pane which will become the controller pane
+		newPaneID, err := tmux.SplitWindow(session, dir)
+		if err != nil {
+			return nil, fmt.Errorf("creating controller pane: %w", err)
+		}
+		createdPane = true
+		targetPaneID = newPaneID
+
+		// Get updated pane list to find the new pane's index
+		updatedPanes, err := tmux.GetPanes(session)
+		if err != nil {
+			return nil, fmt.Errorf("getting updated panes: %w", err)
+		}
+		for _, p := range updatedPanes {
+			if p.ID == newPaneID {
+				targetPaneIndex = p.Index
+				break
+			}
+		}
+	}
+
 	// Render the agent command template (fixes raw {{}} being sent to shell)
 	vars := config.AgentTemplateVars{
 		AgentType:   agentType,
 		SessionName: session,
-		PaneIndex:   1,
+		PaneIndex:   targetPaneIndex,
 		ProjectDir:  dir,
 	}
 	if agentTypeFull == "claude" {
@@ -338,53 +388,17 @@ func buildControllerResponse(ctx context.Context, opts ControllerInput) (*Contro
 		agentCmd = prependSpawnPaneEnv(agentCmd, piPluginEnv)
 	}
 
-	// Per-pane Claude credential isolation (GH#237, bd-4tz2d). Every path that
-	// renders a Claude launch command must apply it, or the relaunched pane
-	// rejoins the shared rotating credential and its next refresh invalidates
-	// every other pane's token. Returns the zero value when the feature is
-	// disabled, so this is safe to call unconditionally.
-	if agentTypeFull == "claude" {
-		claudeEnv, isoErr := swarm.ProvisionClaudeIsolation(cfg, dir, session, 1)
+	// Per-pane Claude credential isolation (GH#237, bd-4tz2d). Key controller
+	// isolation under dedicated "controller" key so it never collides with
+	// agent slot 1's isolated directory.
+	if agentTypeFull == "claude" && cfg != nil && cfg.Agents.ClaudeIsolateCredentials {
+		const controllerIsolationKey = "controller"
+		launchSpec.ClaudeIsolationKey = controllerIsolationKey
+		claudeEnv, isoErr := swarm.ProvisionClaudeIsolationForKey(cfg, dir, session, controllerIsolationKey)
 		if isoErr != nil {
 			return nil, fmt.Errorf("isolating credentials for claude controller pane: %w", isoErr)
 		}
 		agentCmd = claudeEnv.ApplyToCommand(agentCmd)
-	}
-
-	// Find or create the controller pane. Pane 1 is only a candidate slot:
-	// pane indices repeat per window (a session GetPanes sweep can surface an
-	// index-1 pane from ANY window), and in a spawned session pane 1 is
-	// usually a RUNNING agent — retitling it and typing the launch command
-	// into it would hijack that agent's identity and inject the command as a
-	// prompt. Reuse pane 1 only when it is verifiably a plain shell pane in
-	// the session's first window; otherwise create a fresh pane.
-	var targetPaneID string
-	var targetPaneIndex int
-	reusable, pane1Found := controllerReusablePane(panes)
-	if pane1Found {
-		targetPaneID = reusable.ID
-		targetPaneIndex = reusable.Index
-	}
-
-	if !pane1Found {
-		// Create a new pane which will become the controller pane
-		newPaneID, err := tmux.SplitWindow(session, dir)
-		if err != nil {
-			return nil, fmt.Errorf("creating controller pane: %w", err)
-		}
-		targetPaneID = newPaneID
-
-		// Get updated pane list to find the new pane's index
-		updatedPanes, err := tmux.GetPanes(session)
-		if err != nil {
-			return nil, fmt.Errorf("getting updated panes: %w", err)
-		}
-		for _, p := range updatedPanes {
-			if p.ID == newPaneID {
-				targetPaneIndex = p.Index
-				break
-			}
-		}
 	}
 
 	// Persist the controller provider separately from its mutable display title.
@@ -396,13 +410,21 @@ func buildControllerResponse(ctx context.Context, opts ControllerInput) (*Contro
 		return nil, fmt.Errorf("record controller launch settings: %w", err)
 	}
 
-	// Launch the agent
-	if err := tmux.SendKeys(targetPaneID, agentCmd, true); err != nil {
+	// Launch the agent using agent-aware context-cancellable delivery.
+	agentTypeEnum := tmux.AgentType(agentTypeFull)
+	if err := tmux.SendKeysForAgentContext(ctx, targetPaneID, agentCmd, true, agentTypeEnum); err != nil {
 		return nil, fmt.Errorf("launching agent: %w", err)
 	}
+	launched = true
 
-	// Wait briefly for agent to start
-	time.Sleep(2 * time.Second)
+	// Wait briefly for agent to start, honoring caller cancellation.
+	timer := time.NewTimer(2 * time.Second)
+	select {
+	case <-ctx.Done():
+		timer.Stop()
+		return nil, ctx.Err()
+	case <-timer.C:
+	}
 
 	// Prepare and send prompt (unless --no-prompt)
 	promptUsed := ""
@@ -413,8 +435,8 @@ func buildControllerResponse(ctx context.Context, opts ControllerInput) (*Contro
 		}
 		promptUsed = source
 
-		// Send the prompt
-		if err := tmux.SendKeys(targetPaneID, promptContent, true); err != nil {
+		// Send the prompt using agent-aware context-cancellable delivery.
+		if err := tmux.SendKeysForAgentContext(ctx, targetPaneID, promptContent, true, agentTypeEnum); err != nil {
 			return nil, fmt.Errorf("sending prompt: %w", err)
 		}
 	}
@@ -487,8 +509,8 @@ func resolveControllerPrompt(opts ControllerInput, session, agentList, projectDi
 	var source string
 
 	if opts.PromptFile != "" {
-		// Load from file
-		content, err := os.ReadFile(opts.PromptFile)
+		// Load from file with bounded 10MB cap.
+		content, err := readBoundedPromptFile(opts.PromptFile, "prompt file")
 		if err != nil {
 			return "", "", fmt.Errorf("reading prompt file: %w", err)
 		}

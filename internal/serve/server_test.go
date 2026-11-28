@@ -66,6 +66,7 @@ func TestMain(m *testing.M) {
 	agentmail.AvailabilityProbeBackoff = 5 * time.Millisecond
 	agentmail.ApplyRetryPolicy(3, 5)
 	tmux.PaneProcessStartPoll = 5 * time.Millisecond
+	tmux.DefaultClient.MaxSendDelay = 2 * time.Millisecond
 	if os.Getenv("NTM_SERVE_TEST_ISOLATED") == "1" {
 		os.Exit(m.Run())
 	}
@@ -6738,15 +6739,15 @@ func TestWSHub_GlobalWildcard(t *testing.T) {
 	hub.Publish("sessions:test", "session.started", map[string]interface{}{})
 	hub.Publish("global:events", "system.event", map[string]interface{}{})
 
-	time.Sleep(50 * time.Millisecond)
-
-	// Global client should receive all 3
+	// Global client should receive all 3 (deadline-bounded so CPU contention never flakes).
 	received := 0
-	for {
+	deadline := time.NewTimer(2 * time.Second)
+	defer deadline.Stop()
+	for received < 3 {
 		select {
 		case <-globalClient.send:
 			received++
-		default:
+		case <-deadline.C:
 			goto done
 		}
 	}
@@ -8728,5 +8729,36 @@ func TestIsAttentionTopic(t *testing.T) {
 				t.Errorf("isAttentionTopic(%q) = %v, want %v", tc.topic, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestAgentWaitRequestUnmarshalJSON_StringsAndLegacyInts(t *testing.T) {
+	t.Parallel()
+
+	var fromStrings AgentWaitRequest
+	if err := json.Unmarshal([]byte(`{"condition":"idle","panes":["1","1.2","%7"]}`), &fromStrings); err != nil {
+		t.Fatalf("unmarshal string selectors: %v", err)
+	}
+	if len(fromStrings.Panes) != 3 || fromStrings.Panes[0] != "1" || fromStrings.Panes[1] != "1.2" || fromStrings.Panes[2] != "%7" {
+		t.Fatalf("string panes = %v, want [1 1.2 %%7]", fromStrings.Panes)
+	}
+
+	var fromInts AgentWaitRequest
+	if err := json.Unmarshal([]byte(`{"condition":"idle","panes":[0,2]}`), &fromInts); err != nil {
+		t.Fatalf("unmarshal legacy int selectors: %v", err)
+	}
+	if len(fromInts.Panes) != 2 || fromInts.Panes[0] != "0" || fromInts.Panes[1] != "2" {
+		t.Fatalf("int panes = %v, want [0 2]", fromInts.Panes)
+	}
+
+	for _, bad := range []string{
+		`{"condition":"idle","panes":[-1]}`,
+		`{"condition":"idle","panes":[""]}`,
+		`{"condition":"idle","panes":[true]}`,
+	} {
+		var req AgentWaitRequest
+		if err := json.Unmarshal([]byte(bad), &req); err == nil {
+			t.Fatalf("expected error for %s, got panes=%v", bad, req.Panes)
+		}
 	}
 }

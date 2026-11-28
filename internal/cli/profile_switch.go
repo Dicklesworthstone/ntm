@@ -328,7 +328,7 @@ func prepareProfileSwitchPrompt(p *persona.Persona, projectDir string) (string, 
 	if promptFile == "" {
 		return "", "", nil
 	}
-	data, err := os.ReadFile(promptFile)
+	data, err := readBoundedPromptFile(promptFile, "prompt file")
 	if err != nil {
 		return "", "", fmt.Errorf("reading prepared prompt %q: %w", promptFile, err)
 	}

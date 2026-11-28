@@ -25,13 +25,15 @@ func (s *Server) ConfigureSpawnPolicy(globalPath string, requireGlobal bool) err
 	if s == nil {
 		return errors.New("spawn policy requires a server")
 	}
-	if strings.TrimSpace(globalPath) == "" {
+	trimmed := strings.TrimSpace(globalPath)
+	if trimmed == "" {
 		return errors.New("spawn policy requires a selected global config path")
 	}
-	selected, err := filepath.Abs(globalPath)
+	selected, err := filepath.Abs(config.ExpandHome(trimmed))
 	if err != nil {
 		return fmt.Errorf("resolve spawn config path: %w", err)
 	}
+	s.mainConfigPath = selected
 	s.spawnAgents = func(ctx context.Context, opts robot.SpawnOptions) (*robot.SpawnOutput, error) {
 		return s.spawnWithPolicy(ctx, opts, selected, requireGlobal,
 			config.LoadAssignmentPolicyStrict, robot.GetSpawn)

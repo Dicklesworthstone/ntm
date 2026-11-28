@@ -778,6 +778,11 @@ func (h *WSHub) handleReplay(req *wsReplayRequest) {
 			h.trySendReset(req.client, topicFilter, "replay_failed", res.cursor, 0)
 			return
 		}
+		if frame.EventType == "pane.output" {
+			if opts, ok := req.client.effectiveTopicOptions(frame.Topic); ok {
+				data = formatPaneOutputEvent(frame, opts, data)
+			}
+		}
 		frames = append(frames, data)
 	}
 	for i, data := range frames {

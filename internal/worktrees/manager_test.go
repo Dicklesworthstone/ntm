@@ -106,7 +106,9 @@ func TestCreateForAgent_ExistingInvalidDirectoryReturnsError(t *testing.T) {
 }
 
 func TestPreflightForAgentRejectsUnsafeAndConflictingTargets(t *testing.T) {
+	t.Parallel()
 	t.Run("unsafe agent name", func(t *testing.T) {
+		t.Parallel()
 		manager := NewManager(setupWorktreeGitRepo(t), "test-session")
 		err := manager.PreflightForAgent(t.Context(), "../escaped")
 		if err == nil || !strings.Contains(err.Error(), "path separators") {
@@ -115,6 +117,7 @@ func TestPreflightForAgentRejectsUnsafeAndConflictingTargets(t *testing.T) {
 	})
 
 	t.Run("stale target directory", func(t *testing.T) {
+		t.Parallel()
 		manager := NewManager(setupWorktreeGitRepo(t), "test-session")
 		if err := os.MkdirAll(manager.worktreePath("agent-1"), 0o755); err != nil {
 			t.Fatalf("create stale worktree path: %v", err)
@@ -126,6 +129,7 @@ func TestPreflightForAgentRejectsUnsafeAndConflictingTargets(t *testing.T) {
 	})
 
 	t.Run("target path is a file", func(t *testing.T) {
+		t.Parallel()
 		manager := NewManager(setupWorktreeGitRepo(t), "test-session")
 		path := manager.worktreePath("agent-1")
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
@@ -141,6 +145,7 @@ func TestPreflightForAgentRejectsUnsafeAndConflictingTargets(t *testing.T) {
 	})
 
 	t.Run("branch exists without target path", func(t *testing.T) {
+		t.Parallel()
 		repo := setupWorktreeGitRepo(t)
 		manager := NewManager(repo, "test-session")
 		cmd := exec.Command("git", "branch", "ntm/test-session/agent-1")
@@ -155,6 +160,7 @@ func TestPreflightForAgentRejectsUnsafeAndConflictingTargets(t *testing.T) {
 	})
 
 	t.Run("existing worktree on different branch", func(t *testing.T) {
+		t.Parallel()
 		repo := setupWorktreeGitRepo(t)
 		manager := NewManager(repo, "test-session")
 		path := manager.worktreePath("agent-1")
@@ -181,6 +187,7 @@ func TestPreflightForAgentRejectsUnsafeAndConflictingTargets(t *testing.T) {
 	})
 
 	t.Run("existing worktree with detached head", func(t *testing.T) {
+		t.Parallel()
 		repo := setupWorktreeGitRepo(t)
 		manager := NewManager(repo, "test-session")
 		info, err := manager.CreateForAgent(t.Context(), "agent-1")
@@ -404,6 +411,7 @@ exec "$NTM_TEST_REAL_GIT" "$@"
 }
 
 func TestPreflightForAgentAcceptsMissingAndMatchingTargets(t *testing.T) {
+	t.Parallel()
 	repo := setupWorktreeGitRepo(t)
 	manager := NewManager(repo, "test-session")
 	if err := manager.PreflightForAgent(t.Context(), "agent-1"); err != nil {
@@ -541,18 +549,7 @@ func TestCleanup_RemovesEmptyWorktreesDir(t *testing.T) {
 func setupWorktreeGitRepo(t *testing.T) string {
 	t.Helper()
 	tmp := t.TempDir()
-	for _, args := range [][]string{
-		{"git", "init"},
-		{"git", "config", "user.email", "test@test.com"},
-		{"git", "config", "user.name", "Test"},
-		{"git", "commit", "--allow-empty", "-m", "init"},
-	} {
-		cmd := exec.Command(args[0], args[1:]...)
-		cmd.Dir = tmp
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Skipf("%v failed: %v\n%s", args, err, out)
-		}
-	}
+	cloneBaseGitRepoTemplate(t, tmp)
 	return tmp
 }
 
@@ -1129,10 +1126,7 @@ func runWorktreeE2EGit(t *testing.T, dir string, args ...string) []byte {
 // before DefaultBranch(), MergeBack hardcoded `git checkout main` and was
 // unusable on master-default repos.
 func TestMergeBack_MasterDefaultRepo(t *testing.T) {
-	// Keep host-level init.defaultBranch out of the resolution chain.
-	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
-	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
-
+	t.Parallel()
 	tmp := t.TempDir()
 	for _, args := range [][]string{
 		{"init", "-b", "master"},
@@ -1175,6 +1169,7 @@ func TestMergeBack_MasterDefaultRepo(t *testing.T) {
 }
 
 func TestPrune_RealGitRepo(t *testing.T) {
+	t.Parallel()
 	tmp := setupWorktreeGitRepo(t)
 	manager := NewManager(tmp, "prune-sess")
 

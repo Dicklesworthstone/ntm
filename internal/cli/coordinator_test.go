@@ -186,6 +186,8 @@ type coordinatorMaintenanceCLIFixture struct {
 func newCoordinatorMaintenanceCLIFixture(t *testing.T, unobservableSibling bool) *coordinatorMaintenanceCLIFixture {
 	t.Helper()
 	isolateIdentityDirs(t)
+	t.Setenv("NTM_CONFIG", "")
+	seedCLIStateDB(t, filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "ntm", "state.db"))
 	// Canonical project path: the agent registry and pane topology resolve
 	// macOS's /var -> /private/var temp symlink, so the fixture must too.
 	project, err := filepath.EvalSymlinks(t.TempDir())
@@ -308,7 +310,9 @@ esac
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	previousClient, previousConfigFile, previousJSON := tmux.DefaultClient, cfgFile, jsonOutput
 	t.Cleanup(func() { tmux.DefaultClient, cfgFile, jsonOutput = previousClient, previousConfigFile, previousJSON })
-	tmux.DefaultClient = tmux.NewClient("")
+	fastClient := tmux.NewClient("")
+	fastClient.MaxSendDelay = 2 * time.Millisecond
+	tmux.DefaultClient = fastClient
 	cfgFile = filepath.Join(binDir, "config.toml")
 	if err := os.WriteFile(cfgFile, []byte("[coordinator]\nauto_assign=true\nconflict_notify=false\n"), 0600); err != nil {
 		t.Fatal(err)
@@ -504,7 +508,9 @@ exit 1
 		tmux.DefaultClient, cfgFile, jsonOutput = previousClient, previousConfigFile, previousJSON
 		coordinatorSessionExists, coordinatorGetPanes, coordinatorPaneCurrentDir = previousExists, previousPanes, previousPath
 	})
-	tmux.DefaultClient = tmux.NewClient("")
+	fastClient := tmux.NewClient("")
+	fastClient.MaxSendDelay = 2 * time.Millisecond
+	tmux.DefaultClient = fastClient
 	cfgFile = filepath.Join(root, "config.toml")
 	if err := os.WriteFile(cfgFile, []byte(configTOML), 0600); err != nil {
 		t.Fatal(err)
@@ -969,7 +975,9 @@ func TestCoordinatorInspectionCommandsDoNotStartMaintenanceOrRegisterIdentity(t 
 				t.Fatal(err)
 			}
 			jsonOutput = true
-			tmux.DefaultClient = tmux.NewClient("")
+			fastClient := tmux.NewClient("")
+			fastClient.MaxSendDelay = 2 * time.Millisecond
+			tmux.DefaultClient = fastClient
 			binDir := t.TempDir()
 			logPath := filepath.Join(binDir, "tmux-calls")
 			t.Setenv("NTM_COORDINATOR_INSPECTION_LOG", logPath)
@@ -1422,5 +1430,24 @@ func TestResolveCoordinatorIdentity_FallbackChain(t *testing.T) {
 	}
 	if got := resolveCoordinatorIdentity(t.Context(), nil, "coord-id-sess", "/proj/coord-id"); got != "PurpleFinch" {
 		t.Fatalf("persisted identity = %q, want PurpleFinch", got)
+	}
+}
+
+func TestCoordinatorAssign_RejectsDryRunWithPane(t *testing.T) {
+	origPane := assignPane
+	origStrategy := assignStrategy
+	t.Cleanup(func() {
+		assignPane = origPane
+		assignStrategy = origStrategy
+	})
+
+	cmd := newCoordinatorAssignCmd()
+	cmd.SetArgs([]string{"myproj", "--dry-run", "--pane=1"})
+	err := cmd.Execute()
+	if err == nil {
+		t.Fatal("expected error when combining --dry-run and --pane on coordinator assign")
+	}
+	if !strings.Contains(err.Error(), "--dry-run") || !strings.Contains(err.Error(), "--pane") {
+		t.Fatalf("unexpected error: %v", err)
 	}
 }

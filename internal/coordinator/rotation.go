@@ -77,6 +77,11 @@ type rotationChecker struct {
 	restartTokensAbove float64       // rotation.thresholds.restart_if_tokens_above
 	restartSessionAge  time.Duration // rotation.thresholds.restart_if_session_hours
 
+	// Per-pane rotation timestamps so session_age measures time since the pane's
+	// last rotation rather than looping forever against an old tmux session_created.
+	paneRotatedAt     map[string]time.Time
+	lastPaneRotatedAt func(session, paneID, agentID string) (time.Time, bool)
+
 	rotator    *ntmctx.Rotator
 	ctxMonitor *ntmctx.ContextMonitor
 	forecaster *ntmctx.ExhaustionForecaster
@@ -113,9 +118,10 @@ func newRotationChecker(session, workDir string, coordCfg CoordinatorConfig, ntm
 	if ntmCfg != nil {
 		rotCfg = ntmCfg.ContextRotation
 		// DefaultRotationConfig ships non-zero RestartIfTokensAbove (100000) and
-		// RestartIfSessionHours (8) with Enabled=false. Gate threshold-only
-		// activation on Rotation.Enabled so default configs stay strictly off.
-		if ntmCfg.Rotation.Enabled || coordCfg.RotationUsageThreshold > 0 {
+		// RestartIfSessionHours (8) with Enabled=false. Gate threshold triggers
+		// strictly on Rotation.Enabled so configuring usage_percent_threshold
+		// alone does not silently activate the disabled 100k-token / 8h defaults.
+		if ntmCfg.Rotation.Enabled {
 			thresholds = ntmCfg.Rotation.Thresholds
 		}
 	}
@@ -150,6 +156,25 @@ func newRotationChecker(session, workDir string, coordCfg CoordinatorConfig, ntm
 		sessionCreated: func(ctx context.Context, session string) (time.Time, bool) {
 			created, err := tmux.SessionCreatedAtContext(ctx, session)
 			return created, err == nil
+		},
+		lastPaneRotatedAt: func(session, paneID, agentID string) (time.Time, bool) {
+			records, err := ntmctx.NewRotationHistoryStore().ReadForSession(session)
+			if err != nil {
+				return time.Time{}, false
+			}
+			var latest time.Time
+			for _, rec := range records {
+				if !rec.Success {
+					continue
+				}
+				if (agentID != "" && (rec.AgentID == agentID || rec.NewAgentID == agentID)) ||
+					(paneID != "" && (rec.AgentID == paneID || rec.NewPaneID == paneID)) {
+					if rec.Timestamp.After(latest) {
+						latest = rec.Timestamp
+					}
+				}
+			}
+			return latest, !latest.IsZero()
 		},
 		processUsageContext: ntmctx.ProcessTranscriptUsage,
 		paneCwdContext: func(ctx context.Context, paneID string) (string, bool) {
@@ -286,8 +311,14 @@ func (rc *rotationChecker) checkPane(ctx context.Context, pane tmux.Pane, usage 
 	case rc.restartTokensAbove > 0 && float64(usage.Tokens) > rc.restartTokensAbove:
 		triggerReason = "tokens_above"
 	case rc.restartSessionAge > 0 && rc.sessionCreated != nil:
-		if created, ok := rc.sessionCreated(ctx, rc.session); ok && now.Sub(created) > rc.restartSessionAge {
-			triggerReason = "session_age"
+		if created, ok := rc.sessionCreated(ctx, rc.session); ok {
+			ageStart := created
+			if rotated := rc.effectivePaneRotatedAt(pane.ID, pane.Title); rotated.After(ageStart) {
+				ageStart = rotated
+			}
+			if now.Sub(ageStart) > rc.restartSessionAge {
+				triggerReason = "session_age"
+			}
 		}
 	}
 	if triggerReason == "" {
@@ -407,6 +438,7 @@ func (rc *rotationChecker) checkPane(ctx context.Context, pane tmux.Pane, usage 
 	result := rc.confirm(ctx, decision.AgentID)
 	if result.Success {
 		decision.Action = "auto_confirmed"
+		rc.recordPaneRotation(pane.ID, decision.AgentID, result.NewPaneID, result.NewAgentID, rc.now())
 		slog.Info("context rotation auto-confirmed",
 			"session", rc.session, "agent", decision.AgentID,
 			"new_agent", result.NewAgentID, "new_pane", result.NewPaneID,
@@ -434,6 +466,38 @@ func (rc *rotationChecker) checkPane(ctx context.Context, pane tmux.Pane, usage 
 		Severity:       severity,
 	})
 	return decision, true
+}
+
+func (rc *rotationChecker) recordPaneRotation(oldPaneID, oldAgentID, newPaneID, newAgentID string, at time.Time) {
+	if rc == nil || at.IsZero() {
+		return
+	}
+	if rc.paneRotatedAt == nil {
+		rc.paneRotatedAt = make(map[string]time.Time)
+	}
+	for _, key := range []string{oldPaneID, oldAgentID, newPaneID, newAgentID} {
+		if strings.TrimSpace(key) != "" && at.After(rc.paneRotatedAt[key]) {
+			rc.paneRotatedAt[key] = at
+		}
+	}
+}
+
+func (rc *rotationChecker) effectivePaneRotatedAt(paneID, agentID string) time.Time {
+	var latest time.Time
+	if rc.paneRotatedAt != nil {
+		if t := rc.paneRotatedAt[paneID]; t.After(latest) {
+			latest = t
+		}
+		if t := rc.paneRotatedAt[agentID]; t.After(latest) {
+			latest = t
+		}
+	}
+	if rc.lastPaneRotatedAt != nil {
+		if t, ok := rc.lastPaneRotatedAt(rc.session, paneID, agentID); ok && t.After(latest) {
+			latest = t
+		}
+	}
+	return latest
 }
 
 // reportSkip logs and publishes a safety-gate (or observability) skip.

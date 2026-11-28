@@ -486,7 +486,7 @@ Examples:
 	cmd.Flags().StringVar(&assignBeads, "beads", "", "Comma-separated list of specific bead IDs to assign")
 	cmd.Flags().IntVar(&assignLimit, "limit", 0, "Maximum number of assignments (0 = unlimited)")
 
-	cmd.Flags().StringVar(&assignAgentType, "agent", "", "Filter by agent type: any (no filter), claude, codex, gemini, antigravity, grok, omp, oc")
+	cmd.Flags().StringVar(&assignAgentType, "agent", "", "Filter by agent type: any (no filter), claude, codex, gemini, antigravity, grok, omp, pi, oc, cursor, windsurf, aider, ollama")
 	cmd.Flags().BoolVar(&assignCCOnly, "cc-only", false, "Only assign to Claude agents (alias for --agent=claude)")
 	cmd.Flags().BoolVar(&assignCodOnly, "cod-only", false, "Only assign to Codex agents (alias for --agent=codex)")
 	cmd.Flags().BoolVar(&assignGmiOnly, "gmi-only", false, "Only assign to Gemini agents (alias for --agent=gemini)")
@@ -518,7 +518,7 @@ Examples:
 
 	cmd.Flags().StringVar(&assignReassign, "reassign", "", "Bead ID to reassign to a different agent")
 	cmd.Flags().StringVar(&assignToPane, "to-pane", "", "Target pane N, W.P, or %N for reassignment/retry")
-	cmd.Flags().StringVar(&assignToType, "to-type", "", "Target agent type for reassignment: claude, codex, gemini (auto-selects idle agent)")
+	cmd.Flags().StringVar(&assignToType, "to-type", "", "Target agent type for reassignment: claude, codex, gemini, antigravity, grok, omp, pi, oc, cursor, windsurf, aider, ollama (auto-selects idle agent)")
 
 	cmd.Flags().StringVar(&assignRetry, "retry", "", "Retry a specific failed assignment (bead ID)")
 	cmd.Flags().BoolVar(&assignRetryFailed, "retry-failed", false, "Retry all failed assignments")
@@ -1163,17 +1163,9 @@ func assignmentAgentPanes(agents []assignAgentInfo) []tmux.Pane {
 }
 
 func getAgentStyle(agentType string, th theme.Theme) lipgloss.Style {
-	var color lipgloss.Color
-	switch agentType {
-	case "claude":
-		color = th.Claude
-	case "codex":
-		color = th.Codex
-	case "gemini":
-		color = th.Gemini
-	case "antigravity":
-		color = th.Lavender
-	default:
+	sem := th.Semantic()
+	color := sem.AgentColor(agentType)
+	if color == sem.AgentUnknown {
 		color = th.Text
 	}
 	return lipgloss.NewStyle().Foreground(color).Bold(true)

@@ -770,11 +770,11 @@ fi
 	}
 	oldTuning := forcedRotationLifecycleTuning
 	forcedRotationLifecycleTuning = func(opts *robot.LifecycleOptions) {
-		opts.ExitTimeout = 350 * time.Millisecond
-		opts.PollInterval = 25 * time.Millisecond
-		opts.TermGrace = 250 * time.Millisecond
-		opts.KillGrace = 150 * time.Millisecond
-		opts.ReconcileTimeout = 350 * time.Millisecond
+		opts.ExitTimeout = 100 * time.Millisecond
+		opts.PollInterval = 10 * time.Millisecond
+		opts.TermGrace = 80 * time.Millisecond
+		opts.KillGrace = 50 * time.Millisecond
+		opts.ReconcileTimeout = 100 * time.Millisecond
 	}
 	t.Cleanup(func() { forcedRotationLifecycleTuning = oldTuning })
 	err = executeForcedRotation(t.Context(), "session", 1, "%7", "")

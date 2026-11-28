@@ -22,22 +22,14 @@ import (
 // budget. Exercise the real foreground command and supervisor, not a fabricated
 // StateFailed snapshot. Moving the fence is fault injection, never recovery.
 func TestMemoryServeReportsOwnershipFailureBeforeBudgetExhaustion(t *testing.T) {
-	goTool, err := exec.LookPath("go")
+	sleepBin, err := exec.LookPath("sleep")
 	if err != nil {
-		t.Skipf("Go compiler unavailable: %v", err)
+		t.Skipf("sleep unavailable: %v", err)
 	}
 	binDir, project := t.TempDir(), t.TempDir()
-	source := filepath.Join(binDir, "daemon.go")
-	const program = `package main
-import("os";"os/signal";"syscall")
-func main(){ c:=make(chan os.Signal,1);signal.Notify(c,os.Interrupt,syscall.SIGTERM);<-c }
-`
-	if err := os.WriteFile(source, []byte(program), 0600); err != nil {
+	script := fmt.Sprintf("#!/bin/sh\ntrap 'exit 0' INT TERM\nexec %q 60\n", sleepBin)
+	if err := os.WriteFile(filepath.Join(binDir, "cm"), []byte(script), 0700); err != nil {
 		t.Fatal(err)
-	}
-	build := exec.Command(goTool, "build", "-o", filepath.Join(binDir, "cm"), source)
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build daemon: %v\n%s", err, out)
 	}
 	cwd, err := os.Getwd()
 	if err != nil {

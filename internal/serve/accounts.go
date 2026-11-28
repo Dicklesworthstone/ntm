@@ -45,37 +45,86 @@ type AccountRotationEvent struct {
 
 // accountsState holds per-server runtime state for accounts endpoints.
 type accountsState struct {
-	mu      sync.RWMutex
-	config  AccountsConfig
-	history []AccountRotationEvent
+	mu          sync.RWMutex
+	initialized bool
+	seededGen   uint64
+	config      AccountsConfig
+	history     []AccountRotationEvent
+}
+
+func (s *Server) loadAccountsConfig(projectDir string) AccountsConfig {
+	cfg := AccountsConfig{
+		AutoRotateEnabled:         false,
+		AutoRotateCooldownSeconds: 300,
+		AutoRotateOnRateLimit:     true,
+	}
+	if projectDir == "" {
+		return cfg
+	}
+	var loaded *config.Config
+	if s.recoveryConfig != nil {
+		if c, err := s.recoveryConfig(projectDir); err == nil {
+			loaded = c
+		}
+	} else if c, err := config.LoadMerged(projectDir, ""); err == nil {
+		loaded = c
+	}
+	if loaded != nil {
+		cfg.AutoRotateEnabled = loaded.Integrations.CAAM.AutoFailover || loaded.Resilience.RateLimit.AutoRotate
+	}
+	return cfg
 }
 
 func (s *Server) getAccountsState() *accountsState {
-	s.accountsOnce.Do(func() {
-		cfg := AccountsConfig{
-			AutoRotateEnabled:         false,
-			AutoRotateCooldownSeconds: 300,
-			AutoRotateOnRateLimit:     true,
-		}
-		if projectDir := strings.TrimSpace(s.projectDirSnapshot()); projectDir != "" {
-			var loaded *config.Config
-			if s.recoveryConfig != nil {
-				if c, err := s.recoveryConfig(projectDir); err == nil {
-					loaded = c
-				}
-			} else if c, err := config.LoadMerged(projectDir, ""); err == nil {
-				loaded = c
-			}
-			if loaded != nil {
-				cfg.AutoRotateEnabled = loaded.Integrations.CAAM.AutoFailover || loaded.Resilience.RateLimit.AutoRotate
+	state, _ := s.getAccountsStateWithGen()
+	return state
+}
+
+func (s *Server) getAccountsStateWithGen() (*accountsState, uint64) {
+	for {
+		s.mu.Lock()
+		if s.accounts == nil {
+			s.accounts = &accountsState{
+				history: make([]AccountRotationEvent, 0),
 			}
 		}
-		s.accounts = &accountsState{
-			config:  cfg,
-			history: make([]AccountRotationEvent, 0),
+		state := s.accounts
+		projectDir := strings.TrimSpace(s.projectDir)
+		gen := s.projectDirGen + 1
+		s.mu.Unlock()
+
+		state.mu.RLock()
+		upToDate := state.initialized && state.seededGen >= gen
+		state.mu.RUnlock()
+		if upToDate {
+			return state, gen
 		}
-	})
-	return s.accounts
+
+		seeded := s.loadAccountsConfig(projectDir)
+
+		s.mu.RLock()
+		latestGen := s.projectDirGen + 1
+		s.mu.RUnlock()
+		if latestGen != gen {
+			continue
+		}
+
+		state.mu.Lock()
+		if !state.initialized || state.seededGen < gen {
+			state.config = seeded
+			state.seededGen = gen
+			state.initialized = true
+		}
+		state.mu.Unlock()
+
+		s.mu.RLock()
+		afterGen := s.projectDirGen + 1
+		s.mu.RUnlock()
+		if afterGen != gen {
+			continue
+		}
+		return state, gen
+	}
 }
 
 func accountRobotErrorStatus(errorCode string) int {
@@ -281,7 +330,7 @@ func (s *Server) handlePatchAutoRotateConfigV1(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	state := s.getAccountsState()
+	state, gen := s.getAccountsStateWithGen()
 	state.mu.Lock()
 	if patch.AutoRotateEnabled != nil {
 		state.config.AutoRotateEnabled = *patch.AutoRotateEnabled
@@ -291,6 +340,10 @@ func (s *Server) handlePatchAutoRotateConfigV1(w http.ResponseWriter, r *http.Re
 	}
 	if patch.AutoRotateOnRateLimit != nil {
 		state.config.AutoRotateOnRateLimit = *patch.AutoRotateOnRateLimit
+	}
+	state.initialized = true
+	if state.seededGen < gen {
+		state.seededGen = gen
 	}
 	cfg := state.config
 	state.mu.Unlock()

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -351,9 +352,11 @@ func TestNewEnsembleCheckpointStoreForSessionUsesSessionProjectDir(t *testing.T)
 
 func TestRunEnsembleResumeUsesConfiguredRunProjectWhenCWDDiffers(t *testing.T) {
 	env := setupIsolatedEnsembleTmuxEnv(t, nil)
+	sessionName := fmt.Sprintf("ens-resume-cwd-%d", time.Now().UnixNano())
+	t.Cleanup(func() { _ = tmux.KillSession(sessionName) })
 
 	projectsBase := t.TempDir()
-	sessionProject := filepath.Join(projectsBase, "mysession")
+	sessionProject := filepath.Join(projectsBase, sessionName)
 	if err := os.MkdirAll(sessionProject, 0o755); err != nil {
 		t.Fatalf("mkdir session project: %v", err)
 	}
@@ -377,14 +380,14 @@ func TestRunEnsembleResumeUsesConfiguredRunProjectWhenCWDDiffers(t *testing.T) {
 	cfg = testCfg
 	t.Cleanup(func() { cfg = oldCfg })
 
-	store, err := newEnsembleCheckpointStoreForSession(t.Context(), "mysession")
+	store, err := newEnsembleCheckpointStoreForSession(t.Context(), sessionName)
 	if err != nil {
 		t.Fatalf("newEnsembleCheckpointStoreForSession() error = %v", err)
 	}
 
 	meta := ensemble.CheckpointMetadata{
 		RunID:        "resume-cross-project-run",
-		SessionName:  "mysession",
+		SessionName:  sessionName,
 		Question:     "Resume me",
 		Status:       ensemble.EnsembleActive,
 		CompletedIDs: []string{"deductive"},
@@ -430,6 +433,8 @@ func TestRunEnsembleResumeUsesConfiguredRunProjectWhenCWDDiffers(t *testing.T) {
 
 func TestRunEnsembleResumeSkipDoneFalseIncludesCompletedModes(t *testing.T) {
 	env := setupIsolatedEnsembleTmuxEnv(t, nil)
+	sessionName := fmt.Sprintf("ens-resume-all-%d", time.Now().UnixNano())
+	t.Cleanup(func() { _ = tmux.KillSession(sessionName) })
 
 	projectDir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(projectDir, ".ntm"), 0o755); err != nil {
@@ -458,7 +463,7 @@ func TestRunEnsembleResumeSkipDoneFalseIncludesCompletedModes(t *testing.T) {
 
 	meta := ensemble.CheckpointMetadata{
 		RunID:        "resume-include-completed-run",
-		SessionName:  "mysession",
+		SessionName:  sessionName,
 		Question:     "Resume me",
 		Status:       ensemble.EnsembleActive,
 		CompletedIDs: []string{"deductive"},
@@ -576,9 +581,11 @@ func TestRunEnsembleResume_InvalidRunIDReturnsStructuredFailure(t *testing.T) {
 
 func TestRunEnsembleRerunModeUsesConfiguredRunProjectWhenCWDDiffers(t *testing.T) {
 	env := setupIsolatedEnsembleTmuxEnv(t, nil)
+	sessionName := fmt.Sprintf("ens-rerun-cwd-%d", time.Now().UnixNano())
+	t.Cleanup(func() { _ = tmux.KillSession(sessionName) })
 
 	projectsBase := t.TempDir()
-	sessionProject := filepath.Join(projectsBase, "mysession")
+	sessionProject := filepath.Join(projectsBase, sessionName)
 	if err := os.MkdirAll(sessionProject, 0o755); err != nil {
 		t.Fatalf("mkdir session project: %v", err)
 	}
@@ -602,14 +609,14 @@ func TestRunEnsembleRerunModeUsesConfiguredRunProjectWhenCWDDiffers(t *testing.T
 	cfg = testCfg
 	t.Cleanup(func() { cfg = oldCfg })
 
-	store, err := newEnsembleCheckpointStoreForSession(t.Context(), "mysession")
+	store, err := newEnsembleCheckpointStoreForSession(t.Context(), sessionName)
 	if err != nil {
 		t.Fatalf("newEnsembleCheckpointStoreForSession() error = %v", err)
 	}
 
 	meta := ensemble.CheckpointMetadata{
 		RunID:        "rerun-cross-project-run",
-		SessionName:  "mysession",
+		SessionName:  sessionName,
 		Question:     "Rerun me",
 		Status:       ensemble.EnsembleActive,
 		CompletedIDs: []string{"deductive"},
@@ -744,7 +751,7 @@ func TestRunEnsembleRerunMode_InvalidMetadataReturnsStructuredFailure(t *testing
 }
 
 func TestLoadExportFindingsFromSession_UsesSavedOutputsWhenSessionOffline(t *testing.T) {
-	isolateSessionAgentStorage(t)
+	isolateSessionAgentStorageWithStateDB(t)
 	ensemble.CloseDefaultStateStore()
 	t.Cleanup(ensemble.CloseDefaultStateStore)
 
@@ -798,7 +805,7 @@ func TestLoadExportFindingsFromSession_UsesSavedOutputsWhenSessionOffline(t *tes
 }
 
 func TestRunEnsembleSynthesizeResumeUsesRunProjectForGenericSession(t *testing.T) {
-	isolateSessionAgentStorage(t)
+	isolateSessionAgentStorageWithStateDB(t)
 	ensemble.CloseDefaultStateStore()
 	t.Cleanup(ensemble.CloseDefaultStateStore)
 
@@ -902,7 +909,7 @@ func TestRunEnsembleSynthesizeResumeUsesRunProjectForGenericSession(t *testing.T
 }
 
 func TestRunEnsembleSynthesizeResumeRejectsCheckpointSessionMismatch(t *testing.T) {
-	isolateSessionAgentStorage(t)
+	isolateSessionAgentStorageWithStateDB(t)
 	ensemble.CloseDefaultStateStore()
 	t.Cleanup(ensemble.CloseDefaultStateStore)
 
@@ -1226,7 +1233,7 @@ func setupStandaloneCLISynthesis(t *testing.T, output string) (string, string) {
 	if runtime.GOOS == "windows" {
 		t.Skip("fake tmux requires a POSIX shell")
 	}
-	isolateSessionAgentStorage(t)
+	isolateSessionAgentStorageWithStateDB(t)
 	ensemble.CloseDefaultStateStore()
 	t.Cleanup(ensemble.CloseDefaultStateStore)
 	oldCfg, oldJSON := cfg, jsonOutput

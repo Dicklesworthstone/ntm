@@ -1,6 +1,7 @@
 package serve
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -141,16 +142,20 @@ type bufferedAttentionFrame struct {
 
 // WSClient represents a connected WebSocket client.
 type WSClient struct {
-	id         string
-	conn       *websocket.Conn
-	hub        *WSHub
-	send       chan []byte
-	sendMu     sync.Mutex
-	sendClosed bool
-	topics     map[string]struct{}
-	topicsMu   sync.RWMutex
-	authClaims map[string]interface{}
-	closeOnce  sync.Once
+	id               string
+	conn             *websocket.Conn
+	hub              *WSHub
+	send             chan []byte
+	sendMu           sync.Mutex
+	sendClosed       bool
+	topics           map[string]struct{}
+	wildcardTopics   map[string]struct{}
+	wildcardsTracked bool
+	topicOptions     map[string]WSSubscriptionOptions
+	lastTopicSent    map[string]time.Time
+	topicsMu         sync.RWMutex
+	authClaims       map[string]interface{}
+	closeOnce        sync.Once
 
 	// Attention subscription state for durable attention semantics.
 	attentionFeed     attentionStreamFeed
@@ -338,7 +343,16 @@ func (h *WSHub) broadcastEvent(event *WSEvent) {
 			continue
 		}
 		if client.isSubscribed(event.Topic) {
-			if sent, closed := client.trySendStatus(data); sent {
+			payload, throttled, throttleInterval := client.prepareEventPayload(event, data)
+			if throttled {
+				// Intentional client-requested throttle_ms rate limiting is not
+				// slow_client backpressure; do not emit slow_client drop records.
+				continue
+			}
+			if sent, closed := client.trySendStatus(payload); sent {
+				if throttleInterval > 0 {
+					client.recordTopicSent(event.Topic, time.Now(), throttleInterval)
+				}
 				// Delivery succeeded again: report and persist any gap this
 				// client accumulated while it was slow.
 				h.flushClientDrops(client, true)
@@ -473,6 +487,12 @@ func (h *WSHub) UnregisterClient(client *WSClient) {
 	}
 }
 
+const maxTopicsPerClient = 256
+
+func isWildcardTopic(topic string) bool {
+	return topic == "*" || strings.HasSuffix(topic, ":*")
+}
+
 // isSubscribed checks if a client is subscribed to a topic.
 func (c *WSClient) isSubscribed(topic string) bool {
 	c.topicsMu.RLock()
@@ -487,6 +507,14 @@ func (c *WSClient) isSubscribed(topic string) bool {
 	// "global" matches all global.* topics
 	// "sessions:*" matches all session topics
 	// "panes:*" matches all pane topics
+	if c.wildcardsTracked {
+		for pattern := range c.wildcardTopics {
+			if matchTopic(pattern, topic) {
+				return true
+			}
+		}
+		return false
+	}
 	for pattern := range c.topics {
 		if matchTopic(pattern, topic) {
 			return true
@@ -511,12 +539,45 @@ func matchTopic(pattern, topic string) bool {
 	return pattern == topic
 }
 
+func (c *WSClient) canAddTopics(topics []string) bool {
+	c.topicsMu.RLock()
+	defer c.topicsMu.RUnlock()
+
+	newCount := 0
+	seenNew := make(map[string]struct{}, len(topics))
+	for _, topic := range topics {
+		if _, exists := c.topics[topic]; exists {
+			continue
+		}
+		if _, counted := seenNew[topic]; counted {
+			continue
+		}
+		seenNew[topic] = struct{}{}
+		newCount++
+	}
+	return len(c.topics)+newCount <= maxTopicsPerClient
+}
+
 // Subscribe adds topics to the client's subscription.
 func (c *WSClient) Subscribe(topics []string) {
 	c.topicsMu.Lock()
 	defer c.topicsMu.Unlock()
+	if c.topics == nil {
+		c.topics = make(map[string]struct{})
+	}
+	if c.wildcardsTracked && c.wildcardTopics == nil {
+		c.wildcardTopics = make(map[string]struct{})
+	}
 	for _, topic := range topics {
-		c.topics[topic] = struct{}{}
+		if _, exists := c.topics[topic]; !exists {
+			if len(c.topics) >= maxTopicsPerClient {
+				continue
+			}
+			c.topics[topic] = struct{}{}
+		}
+		if c.wildcardsTracked && isWildcardTopic(topic) {
+			c.wildcardTopics[topic] = struct{}{}
+		}
 	}
 	log.Printf("ws client subscribed id=%s topic_count=%d", c.id, len(topics))
 }
@@ -527,8 +588,232 @@ func (c *WSClient) Unsubscribe(topics []string) {
 	defer c.topicsMu.Unlock()
 	for _, topic := range topics {
 		delete(c.topics, topic)
+		delete(c.wildcardTopics, topic)
+		delete(c.topicOptions, topic)
+		c.clearLastTopicSentLocked(topic)
 	}
 	log.Printf("ws client unsubscribed id=%s topic_count=%d", c.id, len(topics))
+}
+
+func (c *WSClient) clearLastTopicSentLocked(pattern string) {
+	if len(c.lastTopicSent) == 0 {
+		return
+	}
+	if !isWildcardTopic(pattern) {
+		delete(c.lastTopicSent, pattern)
+		return
+	}
+	for k := range c.lastTopicSent {
+		if !matchTopic(pattern, k) {
+			continue
+		}
+		if bestPattern, bestOpts, ok := c.effectiveTopicOptionMatchLocked(k); ok && bestOpts.ThrottleMS > 0 {
+			if !isWildcardTopic(bestPattern) || len(bestPattern) > len(pattern) {
+				continue
+			}
+		}
+		delete(c.lastTopicSent, k)
+	}
+}
+
+func (c *WSClient) setTopicOptions(topics []string, opts WSSubscriptionOptions) {
+	c.topicsMu.Lock()
+	defer c.topicsMu.Unlock()
+	if opts.ThrottleMS == 0 && opts.MaxLinesPerMsg == 0 && opts.Mode == "" {
+		for _, topic := range topics {
+			delete(c.topicOptions, topic)
+			c.clearLastTopicSentLocked(topic)
+		}
+		return
+	}
+	if c.topicOptions == nil {
+		c.topicOptions = make(map[string]WSSubscriptionOptions)
+	}
+	for _, topic := range topics {
+		c.topicOptions[topic] = opts
+		if opts.ThrottleMS == 0 {
+			c.clearLastTopicSentLocked(topic)
+		}
+	}
+}
+
+func (c *WSClient) effectiveTopicOptionMatchLocked(topic string) (string, WSSubscriptionOptions, bool) {
+	if len(c.topicOptions) == 0 {
+		return "", WSSubscriptionOptions{}, false
+	}
+	if opts, ok := c.topicOptions[topic]; ok {
+		return topic, opts, true
+	}
+	var bestPattern string
+	var bestOpts WSSubscriptionOptions
+	found := false
+	for pattern, opts := range c.topicOptions {
+		if !matchTopic(pattern, topic) {
+			continue
+		}
+		if !found || len(pattern) > len(bestPattern) || (len(pattern) == len(bestPattern) && pattern < bestPattern) {
+			bestPattern = pattern
+			bestOpts = opts
+			found = true
+		}
+	}
+	return bestPattern, bestOpts, found
+}
+
+func (c *WSClient) effectiveTopicOptions(topic string) (WSSubscriptionOptions, bool) {
+	c.topicsMu.RLock()
+	defer c.topicsMu.RUnlock()
+	_, opts, ok := c.effectiveTopicOptionMatchLocked(topic)
+	return opts, ok
+}
+
+const maxThrottleStateAge = 60 * time.Second
+
+func (c *WSClient) recordTopicSent(topic string, now time.Time, minInterval time.Duration) {
+	c.topicsMu.Lock()
+	defer c.topicsMu.Unlock()
+	if c.lastTopicSent == nil {
+		c.lastTopicSent = make(map[string]time.Time)
+	}
+	if len(c.lastTopicSent) >= maxTopicsPerClient {
+		for k, ts := range c.lastTopicSent {
+			if now.Sub(ts) >= maxThrottleStateAge || (k == topic && minInterval > 0 && now.Sub(ts) >= minInterval) {
+				delete(c.lastTopicSent, k)
+			}
+		}
+		for len(c.lastTopicSent) >= maxTopicsPerClient {
+			var oldestKey string
+			var oldestTS time.Time
+			first := true
+			for k, ts := range c.lastTopicSent {
+				if first || ts.Before(oldestTS) {
+					oldestKey = k
+					oldestTS = ts
+					first = false
+				}
+			}
+			if first {
+				break
+			}
+			delete(c.lastTopicSent, oldestKey)
+		}
+	}
+	c.lastTopicSent[topic] = now
+}
+
+func decodePaneOutputDataMap(raw interface{}) (map[string]interface{}, bool) {
+	switch v := raw.(type) {
+	case map[string]interface{}:
+		if v == nil {
+			return nil, false
+		}
+		return v, true
+	case json.RawMessage:
+		if len(v) == 0 {
+			return nil, false
+		}
+		dec := json.NewDecoder(bytes.NewReader(v))
+		dec.UseNumber()
+		var m map[string]interface{}
+		if err := dec.Decode(&m); err != nil || m == nil {
+			return nil, false
+		}
+		return m, true
+	case []byte:
+		if len(v) == 0 {
+			return nil, false
+		}
+		dec := json.NewDecoder(bytes.NewReader(v))
+		dec.UseNumber()
+		var m map[string]interface{}
+		if err := dec.Decode(&m); err != nil || m == nil {
+			return nil, false
+		}
+		return m, true
+	default:
+		return nil, false
+	}
+}
+
+func extractPaneOutputLines(raw interface{}) ([]string, bool) {
+	switch v := raw.(type) {
+	case []string:
+		return v, true
+	case []interface{}:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			if s, ok := item.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out, true
+	default:
+		return nil, false
+	}
+}
+
+func formatPaneOutputEvent(event *WSEvent, opts WSSubscriptionOptions, defaultPayload []byte) []byte {
+	if event == nil || event.EventType != "pane.output" {
+		return defaultPayload
+	}
+	if opts.MaxLinesPerMsg <= 0 && opts.Mode != "raw" {
+		return defaultPayload
+	}
+	dataMap, ok := decodePaneOutputDataMap(event.Data)
+	if !ok {
+		return defaultPayload
+	}
+	lines, hasLines := extractPaneOutputLines(dataMap["lines"])
+	if !hasLines {
+		return defaultPayload
+	}
+	needsTruncate := opts.MaxLinesPerMsg > 0 && len(lines) > opts.MaxLinesPerMsg
+	needsRaw := opts.Mode == "raw"
+	if !needsTruncate && !needsRaw {
+		return defaultPayload
+	}
+	clonedData := make(map[string]interface{}, len(dataMap)+2)
+	for k, v := range dataMap {
+		clonedData[k] = v
+	}
+	if needsTruncate {
+		lines = lines[len(lines)-opts.MaxLinesPerMsg:]
+		clonedData["lines"] = lines
+		clonedData["truncated"] = true
+	}
+	if needsRaw {
+		clonedData["data"] = strings.Join(lines, "\n")
+		clonedData["mode"] = "raw"
+	}
+	customEvent := *event
+	customEvent.Data = clonedData
+	encoded, err := json.Marshal(&customEvent)
+	if err != nil {
+		return defaultPayload
+	}
+	return encoded
+}
+
+func (c *WSClient) prepareEventPayload(event *WSEvent, defaultPayload []byte) ([]byte, bool, time.Duration) {
+	if event == nil || event.EventType != "pane.output" {
+		return defaultPayload, false, 0
+	}
+	opts, ok := c.effectiveTopicOptions(event.Topic)
+	if !ok {
+		return defaultPayload, false, 0
+	}
+	var minInterval time.Duration
+	if opts.ThrottleMS > 0 {
+		minInterval = time.Duration(opts.ThrottleMS) * time.Millisecond
+		now := time.Now()
+		c.topicsMu.RLock()
+		last, seen := c.lastTopicSent[event.Topic]
+		c.topicsMu.RUnlock()
+		if seen && now.Sub(last) < minInterval {
+			return nil, true, minInterval
+		}
+	}
+	return formatPaneOutputEvent(event, opts, defaultPayload), false, minInterval
 }
 
 // Topics returns the client's subscribed topics.
@@ -780,6 +1065,8 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		hub:               s.wsHub,
 		send:              make(chan []byte, 256),
 		topics:            make(map[string]struct{}),
+		wildcardTopics:    make(map[string]struct{}),
+		wildcardsTracked:  true,
 		authClaims:        extractAuthClaims(r),
 		attentionFeed:     s.getAttentionFeed(),
 		attentionOverflow: make(chan struct{}, 1),
@@ -984,6 +1271,11 @@ func (c *WSClient) handleSubscribe(msg WSMessage) {
 		}
 	}
 
+	if !c.canAddTopics(topics) {
+		c.sendError(msg.RequestID, "too_many_topics", fmt.Sprintf("subscription limit of %d topics exceeded", maxTopicsPerClient))
+		return
+	}
+
 	// Optional replay cursor (see the replay contract in ws_events.go).
 	// Presence of "since" requests replay of persisted events with seq > since
 	// for the regular (non-attention) topics before live delivery. Attention
@@ -996,6 +1288,33 @@ func (c *WSClient) handleSubscribe(msg WSMessage) {
 			return
 		}
 		since = int64(f)
+	}
+
+	var subOpts WSSubscriptionOptions
+	if throttleRaw, hasThrottle := msg.Data["throttle_ms"]; hasThrottle {
+		f, ok := throttleRaw.(float64)
+		if !ok || f < 0 || f > 60000 || f != float64(int(f)) {
+			c.sendError(msg.RequestID, "invalid_throttle_ms", "throttle_ms must be an integer between 0 and 60000")
+			return
+		}
+		subOpts.ThrottleMS = int(f)
+	}
+	if maxLinesRaw, hasMaxLines := msg.Data["max_lines_per_msg"]; hasMaxLines {
+		f, ok := maxLinesRaw.(float64)
+		if !ok || f < 0 || f > 10000 || f != float64(int(f)) {
+			c.sendError(msg.RequestID, "invalid_max_lines_per_msg", "max_lines_per_msg must be an integer between 0 and 10000")
+			return
+		}
+		subOpts.MaxLinesPerMsg = int(f)
+	}
+	if modeRaw, hasMode := msg.Data["mode"]; hasMode {
+		modeStr, ok := modeRaw.(string)
+		modeStr = strings.ToLower(strings.TrimSpace(modeStr))
+		if !ok || (modeStr != "" && modeStr != "lines" && modeStr != "raw") {
+			c.sendError(msg.RequestID, "invalid_mode", "mode must be 'lines' or 'raw'")
+			return
+		}
+		subOpts.Mode = modeStr
 	}
 
 	// Check for attention topic subscriptions with durable semantics
@@ -1051,6 +1370,7 @@ func (c *WSClient) handleSubscribe(msg WSMessage) {
 	// Regular topics are only committed after any durable attention request has
 	// been accepted, keeping a single subscribe message all-or-nothing.
 	if len(regularTopics) > 0 {
+		c.setTopicOptions(regularTopics, subOpts)
 		if since >= 0 {
 			// Queue the completion ack on the hub loop too: live delivery
 			// must not overtake it or consume the slot reserved for it.

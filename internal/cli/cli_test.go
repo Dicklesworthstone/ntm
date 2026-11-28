@@ -818,10 +818,12 @@ func isolateSessionAgentStorage(t *testing.T) {
 	// non-writable path that an outer CI/agent shell may have exported
 	// (e.g. /nonexistent/config.toml).
 	t.Setenv("NTM_CONFIG", "")
-	// Pre-seed the migrated empty state.db snapshot so isolated tests that
-	// open state.Open("") (e.g. ensemble offline state) do not pay a cold
-	// full-schema migration on every fresh temp home.
-	seedCLIStateDB(t, filepath.Join(home, ".config", "ntm", "state.db"))
+}
+
+func isolateSessionAgentStorageWithStateDB(t *testing.T) {
+	t.Helper()
+	isolateSessionAgentStorage(t)
+	seedCLIStateDB(t, filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "ntm", "state.db"))
 }
 
 // canonicalTempDir wraps t.TempDir with EvalSymlinks so the returned
@@ -2095,7 +2097,7 @@ func TestResolveAddSessionRejectsInvalidSessionName(t *testing.T) {
 }
 
 func TestRunEnsembleStatus_UsesPersistedStateWhenSessionOffline(t *testing.T) {
-	isolateSessionAgentStorage(t)
+	isolateSessionAgentStorageWithStateDB(t)
 	ensemble.CloseDefaultStateStore()
 	t.Cleanup(ensemble.CloseDefaultStateStore)
 
@@ -2134,7 +2136,7 @@ func TestRunEnsembleStatus_UsesPersistedStateWhenSessionOffline(t *testing.T) {
 }
 
 func TestRunEnsembleStatus_AllErrorSessionNotSynthesisReady(t *testing.T) {
-	isolateSessionAgentStorage(t)
+	isolateSessionAgentStorageWithStateDB(t)
 	ensemble.CloseDefaultStateStore()
 	t.Cleanup(ensemble.CloseDefaultStateStore)
 
@@ -2170,7 +2172,7 @@ func TestRunEnsembleStatus_AllErrorSessionNotSynthesisReady(t *testing.T) {
 }
 
 func TestRunEnsembleStop_MarksOfflineActiveStateStopped(t *testing.T) {
-	isolateSessionAgentStorage(t)
+	isolateSessionAgentStorageWithStateDB(t)
 	ensemble.CloseDefaultStateStore()
 	t.Cleanup(ensemble.CloseDefaultStateStore)
 
@@ -2215,7 +2217,7 @@ func TestRunEnsembleStop_MarksOfflineActiveStateStopped(t *testing.T) {
 }
 
 func TestRunEnsembleSynthesize_UsesSavedOutputsWhenSessionOffline(t *testing.T) {
-	isolateSessionAgentStorage(t)
+	isolateSessionAgentStorageWithStateDB(t)
 	ensemble.CloseDefaultStateStore()
 	t.Cleanup(ensemble.CloseDefaultStateStore)
 
@@ -2303,7 +2305,7 @@ func TestRunEnsembleSynthesize_RejectsRunIDWithoutStream(t *testing.T) {
 }
 
 func TestNewEnsembleSynthesizeCmd_AllowsExplicitOfflineSession(t *testing.T) {
-	isolateSessionAgentStorage(t)
+	isolateSessionAgentStorageWithStateDB(t)
 	ensemble.CloseDefaultStateStore()
 	t.Cleanup(ensemble.CloseDefaultStateStore)
 
@@ -2356,7 +2358,7 @@ func TestNewEnsembleSynthesizeCmd_AllowsExplicitOfflineSession(t *testing.T) {
 }
 
 func TestNewEnsembleStopCmd_AllowsExplicitOfflineSession(t *testing.T) {
-	isolateSessionAgentStorage(t)
+	isolateSessionAgentStorageWithStateDB(t)
 	ensemble.CloseDefaultStateStore()
 	t.Cleanup(ensemble.CloseDefaultStateStore)
 
@@ -2389,7 +2391,7 @@ func TestNewEnsembleStopCmd_AllowsExplicitOfflineSession(t *testing.T) {
 }
 
 func TestNewEnsembleProvenanceCmd_AllowsExplicitOfflineSession(t *testing.T) {
-	isolateSessionAgentStorage(t)
+	isolateSessionAgentStorageWithStateDB(t)
 	ensemble.CloseDefaultStateStore()
 	t.Cleanup(ensemble.CloseDefaultStateStore)
 
@@ -2442,7 +2444,7 @@ func TestNewEnsembleProvenanceCmd_AllowsExplicitOfflineSession(t *testing.T) {
 }
 
 func TestRunEnsembleProvenance_UsesSavedOutputsWhenSessionOffline(t *testing.T) {
-	isolateSessionAgentStorage(t)
+	isolateSessionAgentStorageWithStateDB(t)
 	ensemble.CloseDefaultStateStore()
 	t.Cleanup(ensemble.CloseDefaultStateStore)
 
@@ -3149,7 +3151,8 @@ func TestBuildViewResponseRejectsInvalidSessionName(t *testing.T) {
 }
 
 func TestBuildZoomResponseRejectsInvalidSessionName(t *testing.T) {
-	_, err := buildZoomResponse(t.Context(), "../escape", 1)
+	pane := 1
+	_, err := buildZoomResponse(t.Context(), "../escape", &pane, "")
 	if err == nil {
 		t.Fatal("expected invalid session error")
 	}
@@ -6388,6 +6391,14 @@ func TestRobotProcessErrorContract(t *testing.T) {
 		{name: "invalid pagination", args: []string{"--robot-status", "--robot-limit=-1"}, errorCode: robot.ErrCodeInvalidFlag, expectedExit: 1},
 		{name: "invalid duration", args: []string{"--robot-attention", "--attention-timeout=not-a-duration"}, errorCode: robot.ErrCodeInvalidFlag, expectedExit: 1},
 		{name: "invalid panes", args: []string{"--robot-rano-stats", "--panes=not-a-pane"}, errorCode: robot.ErrCodeInvalidFlag, expectedExit: 1},
+		{name: "robot context-inject empty pane", args: []string{"--robot-context-inject=proj", "--pane="}, errorCode: robot.ErrCodeInvalidFlag, expectedExit: 1},
+		{name: "robot context-inject negative inject-pane", args: []string{"--robot-context-inject=proj", "--inject-pane=-2"}, errorCode: robot.ErrCodeInvalidFlag, expectedExit: 1},
+		{name: "robot context-inject conflicting pane and inject-pane", args: []string{"--robot-context-inject=proj", "--pane=1.0", "--inject-pane=0"}, errorCode: robot.ErrCodeInvalidFlag, expectedExit: 1},
+		{name: "robot context-inject malformed pane", args: []string{"--robot-context-inject=proj", "--pane=bad-pane"}, errorCode: robot.ErrCodeInvalidFlag, expectedExit: 1},
+		{name: "robot inspect-pane malformed pane", args: []string{"--robot-inspect-pane=proj", "--pane=bad-pane"}, errorCode: robot.ErrCodeInvalidFlag, expectedExit: 1},
+		{name: "robot route rejects empty exclude", args: []string{"--robot-route=proj", "--exclude="}, errorCode: robot.ErrCodeInvalidFlag, expectedExit: 1},
+		{name: "robot route rejects exclude all", args: []string{"--robot-route=proj", "--exclude=all"}, errorCode: robot.ErrCodeInvalidFlag, expectedExit: 1},
+		{name: "robot route rejects invalid exclude selector", args: []string{"--robot-route=proj", "--exclude=not-a-pane"}, errorCode: robot.ErrCodeInvalidFlag, expectedExit: 1},
 		{name: "robot send empty singular pane", args: []string{"--robot-send=proj", "--msg=work", "--pane="}, errorCode: robot.ErrCodeInvalidFlag, expectedExit: 1},
 		{name: "robot send singular and plural panes", args: []string{"--robot-send=proj", "--msg=work", "--pane=1", "--panes=2"}, errorCode: robot.ErrCodeInvalidFlag, expectedExit: 1},
 		{name: "robot send malformed verify render", args: []string{"--robot-send=proj", "--msg=work", "--verify-render=not-a-bool"}, errorCode: robot.ErrCodeInvalidFlag, expectedExit: 1},
@@ -7441,37 +7452,39 @@ printf '%s\n' "$dir"
 		{name: "mismatched DSR sidecar fails closed", mode: "sidecar-mismatch", checksumRequests: []string{"SHA256SUMS", "checksums.txt", assetName + ".sha256"}, wantOutput: "Checksum mismatch"},
 	}
 
+	sharedDir := t.TempDir()
+	assetPath := filepath.Join(sharedDir, assetName)
+	writeInstallScriptArchive(t, assetPath)
+	asset, err := os.ReadFile(assetPath)
+	if err != nil {
+		t.Fatalf("read installer fixture archive: %v", err)
+	}
+	digest := sha256.Sum256(asset)
+	validLine := fmt.Sprintf("%x  %s\n", digest, assetName)
+	invalidLine := fmt.Sprintf("%064x  %s\n", 0, assetName)
+
+	releaseJSON := filepath.Join(sharedDir, "release.json")
+	goChecksums := filepath.Join(sharedDir, "go-checksums.txt")
+	dsrChecksums := filepath.Join(sharedDir, "dsr-checksums.txt")
+	dsrSidecar := filepath.Join(sharedDir, "dsr-sidecar.txt")
+	badChecksums := filepath.Join(sharedDir, "bad-checksums.txt")
+	for path, content := range map[string]string{
+		releaseJSON:  fmt.Sprintf(`{"tag_name":%q,"assets":[{"name":%q}]}\n`, version, assetName),
+		goChecksums:  validLine,
+		dsrChecksums: validLine,
+		dsrSidecar:   validLine,
+		badChecksums: invalidLine,
+	} {
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatalf("write checksum fixture %s: %v", path, err)
+		}
+	}
+
 	for _, downloader := range []string{"curl", "wget"} {
 		for _, test := range cases {
 			t.Run(downloader+"/"+test.name, func(t *testing.T) {
 				t.Parallel()
 				dir := t.TempDir()
-				assetPath := filepath.Join(dir, assetName)
-				writeInstallScriptArchive(t, assetPath)
-				asset, err := os.ReadFile(assetPath)
-				if err != nil {
-					t.Fatalf("read installer fixture archive: %v", err)
-				}
-				digest := sha256.Sum256(asset)
-				validLine := fmt.Sprintf("%x  %s\n", digest, assetName)
-				invalidLine := fmt.Sprintf("%064x  %s\n", 0, assetName)
-
-				releaseJSON := filepath.Join(dir, "release.json")
-				goChecksums := filepath.Join(dir, "go-checksums.txt")
-				dsrChecksums := filepath.Join(dir, "dsr-checksums.txt")
-				dsrSidecar := filepath.Join(dir, "dsr-sidecar.txt")
-				badChecksums := filepath.Join(dir, "bad-checksums.txt")
-				for path, content := range map[string]string{
-					releaseJSON:  fmt.Sprintf(`{"tag_name":%q,"assets":[{"name":%q}]}\n`, version, assetName),
-					goChecksums:  validLine,
-					dsrChecksums: validLine,
-					dsrSidecar:   validLine,
-					badChecksums: invalidLine,
-				} {
-					if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
-						t.Fatalf("write checksum fixture %s: %v", path, err)
-					}
-				}
 
 				binDir := filepath.Join(dir, "bin")
 				if err := os.Mkdir(binDir, 0o755); err != nil {
@@ -8478,5 +8491,43 @@ func TestRobotHandoffInspectCreateAutoAndAllSubprocess(t *testing.T) {
 	)
 	if code != 1 || badDirOut.Success || badDirOut.ErrorCode != robot.ErrCodeInvalidFlag {
 		t.Fatalf("expected exit 1 and INVALID_FLAG for relative project dir, got code=%d out=%+v", code, badDirOut)
+	}
+}
+
+func TestSplitRobotInspectPaneTarget(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name         string
+		raw          string
+		paneFlag     string
+		wantSession  string
+		wantSelector string
+		wantErr      bool
+	}{
+		{name: "session only", raw: "proj", wantSession: "proj", wantSelector: ""},
+		{name: "session with pane flag", raw: "proj", paneFlag: "%5", wantSession: "proj", wantSelector: "%5"},
+		{name: "session with inline W.P", raw: "proj:1.1", wantSession: "proj", wantSelector: "1.1"},
+		{name: "session with inline pane id", raw: "proj:%5", wantSession: "proj", wantSelector: "%5"},
+		{name: "matching inline and pane flag", raw: "proj:%5", paneFlag: "%5", wantSession: "proj", wantSelector: "%5"},
+		{name: "conflicting inline and pane flag", raw: "proj:1.1", paneFlag: "%5", wantErr: true},
+		{name: "missing session before colon", raw: ":1.1", wantErr: true},
+		{name: "missing selector after colon", raw: "proj:", wantErr: true},
+	}
+	for _, tc := range tests {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			gotSess, gotSel, err := splitRobotInspectPaneTarget(tc.raw, tc.paneFlag)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("splitRobotInspectPaneTarget(%q, %q) = (%q, %q, nil), want error", tc.raw, tc.paneFlag, gotSess, gotSel)
+				}
+				return
+			}
+			if err != nil || gotSess != tc.wantSession || gotSel != tc.wantSelector {
+				t.Fatalf("splitRobotInspectPaneTarget(%q, %q) = (%q, %q, %v), want (%q, %q, nil)",
+					tc.raw, tc.paneFlag, gotSess, gotSel, err, tc.wantSession, tc.wantSelector)
+			}
+		})
 	}
 }

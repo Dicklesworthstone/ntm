@@ -23,6 +23,7 @@ import (
 type SessionZoomInput struct {
 	Session string `json:"session"`
 	Pane    *int   `json:"pane,omitempty"`
+	Target  string `json:"target,omitempty"`
 }
 
 func registerZoomKernel() {
@@ -60,10 +61,10 @@ func registerZoomKernel() {
 		if strings.TrimSpace(opts.Session) == "" {
 			return nil, fmt.Errorf("session is required")
 		}
-		if opts.Pane == nil {
+		if opts.Pane == nil && strings.TrimSpace(opts.Target) == "" {
 			return nil, fmt.Errorf("pane is required")
 		}
-		return buildZoomResponse(ctx, opts.Session, *opts.Pane)
+		return buildZoomResponse(ctx, opts.Session, opts.Pane, opts.Target)
 	})
 }
 
@@ -96,7 +97,7 @@ Examples:
 			}
 			if len(args) >= 2 {
 				idx, err := strconv.Atoi(args[1])
-				if err != nil {
+				if err != nil || idx < 0 {
 					paneSelector = args[1]
 				} else {
 					paneIdx = idx
@@ -139,24 +140,14 @@ func runZoom(w io.Writer, session string, paneIdx int, paneSelector string) erro
 		return fmt.Errorf("session '%s' not found", session)
 	}
 
-	if paneIdx < 0 && strings.TrimSpace(paneSelector) != "" {
-		resolved, err := resolvePaneSelector(session, paneSelector)
-		if err != nil {
-			if IsJSONOutput() {
-				return emitJSONFailureEnvelopeWithCause(output.NewError(err.Error()), err)
-			}
-			return err
-		}
-		paneIdx = resolved
-	}
-
-	if IsJSONOutput() && paneIdx < 0 {
+	target := strings.TrimSpace(paneSelector)
+	if IsJSONOutput() && paneIdx < 0 && target == "" {
 		cause := errors.New("pane index is required for JSON output")
 		return emitJSONFailureEnvelopeWithCause(output.NewError(cause.Error()), cause)
 	}
 
 	// If no pane specified, let user select
-	if paneIdx < 0 {
+	if paneIdx < 0 && target == "" {
 		if !interactive {
 			return fmt.Errorf("non-interactive environment: pane index is required for zoom")
 		}
@@ -169,20 +160,28 @@ func runZoom(w io.Writer, session string, paneIdx int, paneSelector string) erro
 		}
 
 		// Show pane selector
-		selected, err := runPaneSelector(session, panes)
+		selected, ok, err := runPaneSelector(session, panes)
 		if err != nil {
 			return err
 		}
-		if selected < 0 {
+		if !ok {
 			return nil // User cancelled
 		}
-		paneIdx = selected
+		if strings.HasPrefix(selected.ID, "%") {
+			target = selected.ID
+		} else {
+			paneIdx = selected.Index
+		}
 	}
 
-	result, err := kernel.Run(context.Background(), "sessions.zoom", SessionZoomInput{
+	input := SessionZoomInput{
 		Session: session,
-		Pane:    &paneIdx,
-	})
+		Target:  target,
+	}
+	if target == "" {
+		input.Pane = &paneIdx
+	}
+	result, err := kernel.Run(context.Background(), "sessions.zoom", input)
 	if err != nil {
 		if IsJSONOutput() {
 			return emitJSONFailureEnvelopeWithCause(output.NewError(err.Error()), err)
@@ -198,14 +197,18 @@ func runZoom(w io.Writer, session string, paneIdx int, paneSelector string) erro
 		return output.PrintJSON(resp)
 	}
 
-	fmt.Printf("%s✓%s Zoomed pane %d in '%s'\n",
-		colorize(t.Success), colorize(t.Text), paneIdx, session)
+	displayTarget := target
+	if displayTarget == "" {
+		displayTarget = strconv.Itoa(paneIdx)
+	}
+	fmt.Printf("%s✓%s Zoomed pane %s in '%s'\n",
+		colorize(t.Success), colorize(t.Text), displayTarget, session)
 
 	// Attach or switch to session
 	return tmux.AttachOrSwitch(session)
 }
 
-func buildZoomResponse(ctx context.Context, session string, paneIdx int) (output.SuccessResponse, error) {
+func buildZoomResponse(ctx context.Context, session string, paneIdx *int, target string) (output.SuccessResponse, error) {
 	if err := tmux.EnsureInstalled(); err != nil {
 		return output.SuccessResponse{}, err
 	}
@@ -221,63 +224,130 @@ func buildZoomResponse(ctx context.Context, session string, paneIdx int) (output
 	if err != nil {
 		return output.SuccessResponse{}, err
 	}
-	found := false
-	for _, p := range panes {
-		if p.Index == paneIdx {
-			found = true
-			break
+	selected, label, err := resolveZoomTargetPane(session, panes, paneIdx, target)
+	if err != nil {
+		return output.SuccessResponse{}, err
+	}
+	if strings.HasPrefix(selected.ID, "%") {
+		if err := tmux.ZoomPaneByID(selected.ID); err != nil {
+			return output.SuccessResponse{}, fmt.Errorf("failed to zoom pane: %w", err)
 		}
-	}
-	if !found {
-		return output.SuccessResponse{}, fmt.Errorf("pane %d not found in session '%s'", paneIdx, session)
-	}
-	if err := tmux.ZoomPane(session, paneIdx); err != nil {
+	} else if err := tmux.ZoomPane(session, selected.Index); err != nil {
 		return output.SuccessResponse{}, fmt.Errorf("failed to zoom pane: %w", err)
 	}
-	return output.NewSuccess(fmt.Sprintf("zoomed pane %d in '%s'", paneIdx, session)), nil
+	return output.NewSuccess(fmt.Sprintf("zoomed pane %s in '%s'", label, session)), nil
 }
 
-func resolvePaneSelector(session, selector string) (int, error) {
-	selector = strings.TrimSpace(selector)
-	if selector == "" {
-		return -1, fmt.Errorf("pane selector is required")
+func looksLikeMalformedPaneSelector(target string) bool {
+	if target == "" {
+		return false
+	}
+	first := target[0]
+	if first == '%' || first == '-' || first == '+' || (first >= '0' && first <= '9') {
+		return true
+	}
+	return strings.Contains(target, ".")
+}
+
+func resolveZoomTargetPane(session string, panes []tmux.Pane, paneIdx *int, target string) (tmux.Pane, string, error) {
+	target = strings.TrimSpace(target)
+	if target != "" {
+		if selector, err := tmux.ParsePaneSelector(target); err == nil {
+			var matches []tmux.Pane
+			for _, p := range panes {
+				switch selector.Kind {
+				case tmux.PaneSelectorID:
+					if p.ID == selector.PaneID {
+						matches = append(matches, p)
+					}
+				case tmux.PaneSelectorWindowPane:
+					if p.WindowIndex == selector.WindowIndex && p.Index == selector.PaneIndex {
+						matches = append(matches, p)
+					}
+				case tmux.PaneSelectorPaneIndex:
+					if p.Index == selector.Index {
+						matches = append(matches, p)
+					}
+				}
+			}
+			if len(matches) == 1 {
+				return matches[0], target, nil
+			}
+			if len(matches) > 1 {
+				ids := make([]string, len(matches))
+				for i, p := range matches {
+					ids[i] = p.ID
+				}
+				return tmux.Pane{}, "", &tmux.PaneSelectorError{
+					Kind: tmux.PaneSelectorAmbiguous, Selector: target, Matches: len(matches), Available: ids,
+				}
+			}
+			return tmux.Pane{}, "", fmt.Errorf("pane %s not found in session '%s'", target, session)
+		} else if looksLikeMalformedPaneSelector(target) {
+			return tmux.Pane{}, "", err
+		}
+		normalized := normalizeAgentType(target)
+		candidates := make([]tmux.Pane, 0, len(panes))
+		for _, p := range panes {
+			if normalizeAgentType(string(p.Type)) == normalized {
+				candidates = append(candidates, p)
+			}
+		}
+		if len(candidates) == 0 {
+			return tmux.Pane{}, "", fmt.Errorf("no panes match selector %q", target)
+		}
+		sort.Slice(candidates, func(i, j int) bool {
+			if candidates[i].WindowIndex != candidates[j].WindowIndex {
+				return candidates[i].WindowIndex < candidates[j].WindowIndex
+			}
+			if candidates[i].Index != candidates[j].Index {
+				return candidates[i].Index < candidates[j].Index
+			}
+			return candidates[i].ID < candidates[j].ID
+		})
+		return candidates[0], tmux.PaneTargetKey(candidates[0], tmux.PanesSpanMultipleWindows(panes)), nil
 	}
 
-	panes, err := tmux.GetPanes(session)
-	if err != nil {
-		return -1, err
+	if paneIdx == nil {
+		return tmux.Pane{}, "", fmt.Errorf("pane is required")
 	}
-
-	normalized := normalizeAgentType(selector)
-	candidates := make([]tmux.Pane, 0, len(panes))
-	for _, p := range panes {
-		if normalizeAgentType(string(p.Type)) == normalized {
-			candidates = append(candidates, p)
+	if *paneIdx < 0 {
+		return tmux.Pane{}, "", &tmux.PaneSelectorError{
+			Kind: tmux.PaneSelectorInvalid, Selector: strconv.Itoa(*paneIdx),
 		}
 	}
-
-	if len(candidates) == 0 {
-		return -1, fmt.Errorf("no panes match selector %q", selector)
+	var matches []tmux.Pane
+	for _, p := range panes {
+		if p.Index == *paneIdx {
+			matches = append(matches, p)
+		}
 	}
-
-	sort.Slice(candidates, func(i, j int) bool {
-		return candidates[i].Index < candidates[j].Index
-	})
-
-	return candidates[0].Index, nil
+	if len(matches) == 1 {
+		return matches[0], strconv.Itoa(*paneIdx), nil
+	}
+	if len(matches) > 1 {
+		ids := make([]string, len(matches))
+		for i, p := range matches {
+			ids[i] = p.ID
+		}
+		return tmux.Pane{}, "", &tmux.PaneSelectorError{
+			Kind: tmux.PaneSelectorAmbiguous, Selector: strconv.Itoa(*paneIdx), Matches: len(matches), Available: ids,
+		}
+	}
+	return tmux.Pane{}, "", fmt.Errorf("pane %d not found in session '%s'", *paneIdx, session)
 }
 
-// runPaneSelector shows a simple pane selector and returns the selected pane index
+// runPaneSelector shows a simple pane selector and returns the selected pane
 func zoomPanePresentation(pane tmux.Pane, th theme.Theme, ic icons.IconSet) (string, string) {
 	colorKey, icon := sessionPanePresentation(pane, th, ic)
 	return fmt.Sprintf("\033[38;2;%s", colorToRGB(colorKey)), icon
 }
 
-func runPaneSelector(session string, panes []tmux.Pane) (int, error) {
+func runPaneSelector(session string, panes []tmux.Pane) (tmux.Pane, bool, error) {
 	t := theme.Current()
 
 	if len(panes) == 0 {
-		return -1, fmt.Errorf("no panes available")
+		return tmux.Pane{}, false, fmt.Errorf("no panes available")
 	}
 
 	// Simple numbered-list selector (no TUI dependency needed here).
@@ -301,13 +371,13 @@ func runPaneSelector(session string, panes []tmux.Pane) (int, error) {
 	fmt.Scanln(&input)
 
 	if input == "q" || input == "" {
-		return -1, nil
+		return tmux.Pane{}, false, nil
 	}
 
 	idx, err := strconv.Atoi(input)
 	if err != nil || idx < 1 || idx > len(panes) {
-		return -1, fmt.Errorf("invalid selection")
+		return tmux.Pane{}, false, fmt.Errorf("invalid selection")
 	}
 
-	return panes[idx-1].Index, nil
+	return panes[idx-1], true, nil
 }

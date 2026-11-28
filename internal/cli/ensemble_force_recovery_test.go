@@ -37,7 +37,7 @@ func TestEnsembleForceRecoversOnlySavedOutputsAfterRefreshFailure(t *testing.T) 
 		{name: "force deadline", force: true, contextError: context.DeadlineExceeded},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			isolateSessionAgentStorage(t)
+			isolateSessionAgentStorageWithStateDB(t)
 			ensemble.CloseDefaultStateStore()
 			t.Cleanup(ensemble.CloseDefaultStateStore)
 			oldJSON, oldConfig := jsonOutput, cfg

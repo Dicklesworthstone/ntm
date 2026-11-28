@@ -20,6 +20,7 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/policy"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 	"github.com/Dicklesworthstone/ntm/internal/tools"
+	"github.com/Dicklesworthstone/ntm/internal/util"
 )
 
 func newSafetyCmd() *cobra.Command {
@@ -772,15 +773,17 @@ func runSafetyInstall(force bool) error {
 
 	// Create default policy file at the effective path so a newly written home
 	// policy never shadows an existing project-local .ntm/policy.yaml.
-	policyPath := filepath.Join(ntmDir, "policy.yaml")
-	policyExists := fileExists(policyPath)
-	if effectivePath, exists, pathErr := policy.ResolveEffectivePath(); pathErr == nil && effectivePath != "" {
-		policyPath = effectivePath
-		policyExists = exists
+	policyPath, policyExists, pathErr := policy.ResolveEffectivePath()
+	if pathErr != nil {
+		return fmt.Errorf("resolving effective policy path: %w", pathErr)
+	}
+	if policyPath == "" {
+		policyPath = filepath.Join(ntmDir, "policy.yaml")
+		policyExists = fileExists(policyPath)
 	}
 	policyCreated := false
 	if !policyExists || force {
-		if err := os.MkdirAll(filepath.Dir(policyPath), 0755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(policyPath), 0700); err != nil {
 			return fmt.Errorf("creating policy directory: %w", err)
 		}
 		if err := writeDefaultPolicy(policyPath); err != nil {
@@ -889,11 +892,18 @@ func runSafetyUninstall(cmd *cobra.Command, args []string) error {
 }
 
 func installWrapper(path, content string, force bool) error {
-	if fileExists(path) && !force {
-		return fmt.Errorf("%s already exists (use --force to overwrite)", path)
+	if info, err := os.Lstat(path); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to overwrite symlink %s", path)
+		}
+		if !force {
+			return fmt.Errorf("%s already exists (use --force to overwrite)", path)
+		}
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("inspecting %s: %w", path, err)
 	}
 
-	if err := os.WriteFile(path, []byte(content), 0755); err != nil {
+	if err := util.AtomicWriteFile(path, []byte(content), 0755); err != nil {
 		return fmt.Errorf("writing %s: %w", path, err)
 	}
 
@@ -901,50 +911,12 @@ func installWrapper(path, content string, force bool) error {
 }
 
 func writeDefaultPolicy(path string) error {
-	// NOTE: Allowed patterns are checked FIRST (take precedence over blocked).
-	// Precedence order is: allowed > blocked > approval_required
-	content := `# NTM Safety Policy
-# Patterns are regular expressions matched against commands
-#
-# IMPORTANT: Precedence order is: allowed > blocked > approval_required
-# This means you can use 'allowed' to create exceptions to 'blocked' patterns.
-
-# Explicitly allowed patterns (checked FIRST - use for exceptions)
-allowed:
-  - pattern: 'git\s+push\s+.*--force-with-lease'
-    reason: "Safe force push (prevents overwriting others' work)"
-  - pattern: 'git\s+reset\s+--soft'
-    reason: "Soft reset preserves changes in staging"
-  - pattern: 'git\s+reset\s+HEAD~?\d*$' 
-    reason: "Mixed reset preserves working directory"
-
-# Blocked patterns (dangerous commands)
-blocked:
-  - pattern: 'git\s+reset\s+--hard'
-    reason: "Hard reset loses uncommitted changes"
-  - pattern: 'git\s+clean(\s+.*?)?\s(-[\w]*f[\w]*|--force)(\s|$)'
-    reason: "Removes untracked files permanently"
-  - pattern: 'git\s+push(\s+.*?)?\s(-[\w]*f[\w]*|--force)(\s|$)'
-    reason: "Force push can overwrite remote history"
-  - pattern: 'git\s+push(\s+.*?)?\s(\+|:\+)'
-    reason: "Force push via +refspec can overwrite remote history"
-  - pattern: 'rm\s+-rf\s+(/|~|\*|\.|\.\.)(/|\s|$)'
-    reason: "Critical recursive deletion"
-  - pattern: 'git\s+branch\s+-D'
-    reason: "Force delete branch loses unmerged work"
-  - pattern: 'git\s+stash\s+(drop|clear)'
-    reason: "Losing stashed work"
-
-# Approval required (potentially dangerous, need confirmation)
-approval_required:
-  - pattern: 'git\s+rebase(\s+.*?)?\s(-i|--interactive)'
-    reason: "Interactive rebase rewrites history"
-  - pattern: 'git\s+commit\s+--amend'
-    reason: "Amending rewrites history"
-  - pattern: 'rm\s+-rf\s+\S'
-    reason: "Recursive force delete"
-`
-	return os.WriteFile(path, []byte(content), 0644)
+	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing to overwrite symlink %s", path)
+	} else if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("inspecting %s: %w", path, err)
+	}
+	return util.AtomicWriteFile(path, []byte(policy.DefaultPolicyYAML()), 0600)
 }
 
 func fileExists(path string) bool {

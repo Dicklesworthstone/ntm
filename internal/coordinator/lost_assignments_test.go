@@ -71,8 +71,10 @@ func setRetainedDeadAssignmentOwner(c *SessionCoordinator) []tmux.PaneActivity {
 }
 
 func TestRunCycleRecoversDeliveredAssignmentFromRetainedDeadOwner(t *testing.T) {
+	t.Parallel()
 	for _, capture := range []string{"readable", "unreadable"} {
 		t.Run(capture, func(t *testing.T) {
+			t.Parallel()
 			c, store, client, claims := lostAssignmentCoordinator(t)
 			panes := setRetainedDeadAssignmentOwner(c)
 			if capture == "unreadable" {
@@ -123,12 +125,14 @@ func TestRunCycleRecoversDeliveredAssignmentFromRetainedDeadOwner(t *testing.T) 
 }
 
 func TestRetainedDeadOwnerRecoveryRequiresCurrentExclusiveOwnership(t *testing.T) {
+	t.Parallel()
 	for _, failure := range []string{
 		"local topology unavailable", "revived during proof", "revived during server query",
 		"moved to another session", "recipient rebound locally", "recipient rebound during server query",
 		"recipient rebound in another session", "server topology unavailable", "claim owner changed", "reservation owner changed",
 	} {
 		t.Run(failure, func(t *testing.T) {
+			t.Parallel()
 			c, store, client, claims := lostAssignmentCoordinator(t)
 			panes := setRetainedDeadAssignmentOwner(c)
 			current := store.Assignments["ntm-heartbeat"]
@@ -154,8 +158,9 @@ func TestRetainedDeadOwnerRecoveryRequiresCurrentExclusiveOwnership(t *testing.T
 					return map[string][]tmux.Pane{c.session: {revived, panes[1].Pane}}, nil
 				}
 			case "moved to another session":
+				otherSession := testSessionName(t, "other-session")
 				c.allPanesForRecoveryFn = func(context.Context) (map[string][]tmux.Pane, error) {
-					return map[string][]tmux.Pane{c.session: {panes[1].Pane}, "other-session": {panes[0].Pane}}, nil
+					return map[string][]tmux.Pane{c.session: {panes[1].Pane}, otherSession: {panes[0].Pane}}, nil
 				}
 			case "recipient rebound locally", "recipient rebound during server query":
 				rebind := func() {
@@ -178,13 +183,14 @@ func TestRetainedDeadOwnerRecoveryRequiresCurrentExclusiveOwnership(t *testing.T
 					}
 				}
 			case "recipient rebound in another session":
-				registry := agentmail.NewSessionAgentRegistry("other-session", c.projectKey)
+				otherSession := testSessionName(t, "other-session")
+				registry := agentmail.NewSessionAgentRegistry(otherSession, c.projectKey)
 				registry.AddAgent("other-user", "%98", current.AgentName)
 				if err := agentmail.SaveSessionAgentRegistry(registry); err != nil {
 					t.Fatal(err)
 				}
 				c.allPanesForRecoveryFn = func(context.Context) (map[string][]tmux.Pane, error) {
-					return map[string][]tmux.Pane{c.session: {panes[0].Pane, panes[1].Pane}, "other-session": {{ID: "%98", Type: tmux.AgentUser}}}, nil
+					return map[string][]tmux.Pane{c.session: {panes[0].Pane, panes[1].Pane}, otherSession: {{ID: "%98", Type: tmux.AgentUser}}}, nil
 				}
 			case "server topology unavailable":
 				c.allPanesForRecoveryFn = func(context.Context) (map[string][]tmux.Pane, error) {
@@ -213,6 +219,7 @@ func TestRetainedDeadOwnerRecoveryRequiresCurrentExclusiveOwnership(t *testing.T
 }
 
 func TestRunCycleRecoversDeliveredAssignmentFromProvenLostOwner(t *testing.T) {
+	t.Parallel()
 	c, store, client, claims := lostAssignmentCoordinator(t)
 	before := store.Get("ntm-heartbeat")
 	if _, err := c.RunCycle(t.Context()); err != nil {
@@ -242,6 +249,7 @@ func TestRunCycleRecoversDeliveredAssignmentFromProvenLostOwner(t *testing.T) {
 }
 
 func TestLostAssignmentRecoveryRequiresCompleteOwnershipProof(t *testing.T) {
+	t.Parallel()
 	for _, failure := range []string{
 		"topology unavailable", "empty pane identity", "repeated pane identity", "unreadable live owner", "unrecognized live owner",
 		"owner returned during proof", "recipient rebound", "registry owner changed", "claim owner changed", "claim unreadable",
@@ -250,6 +258,7 @@ func TestLostAssignmentRecoveryRequiresCompleteOwnershipProof(t *testing.T) {
 		"delivery receipt missing", "reservation target changed", "reservation owner changed", "reservation IDs missing",
 	} {
 		t.Run(failure, func(t *testing.T) {
+			t.Parallel()
 			c, store, client, claims := lostAssignmentCoordinator(t)
 			current := store.Assignments["ntm-heartbeat"]
 			switch failure {
@@ -311,8 +320,9 @@ func TestLostAssignmentRecoveryRequiresCompleteOwnershipProof(t *testing.T) {
 					return &bv.BeadAssignmentDetails{ID: current.BeadID, Status: "in_progress", Assignee: "DifferentGeneration"}, nil
 				}
 			case "pane moved to another session", "recipient rebound in another session", "server topology unavailable", "server topology incomplete":
+				otherSession := testSessionName(t, "other-session")
 				if failure == "recipient rebound in another session" {
-					registry := agentmail.NewSessionAgentRegistry("other-session", c.projectKey)
+					registry := agentmail.NewSessionAgentRegistry(otherSession, c.projectKey)
 					registry.AddAgent("other-user", "%98", current.AgentName)
 					if err := agentmail.SaveSessionAgentRegistry(registry); err != nil {
 						t.Fatal(err)
@@ -329,7 +339,7 @@ func TestLostAssignmentRecoveryRequiresCompleteOwnershipProof(t *testing.T) {
 					if failure == "pane moved to another session" {
 						id = "%94"
 					}
-					return map[string][]tmux.Pane{c.session: {{ID: "%97"}}, "other-session": {{ID: id}}}, nil
+					return map[string][]tmux.Pane{c.session: {{ID: "%97"}}, otherSession: {{ID: id}}}, nil
 				}
 			case "recipient rebound during server query", "recipient rebound to existing pane during server query":
 				c.allPanesForRecoveryFn = func(context.Context) (map[string][]tmux.Pane, error) {
@@ -376,6 +386,7 @@ func TestLostAssignmentRecoveryRequiresCompleteOwnershipProof(t *testing.T) {
 }
 
 func TestLostAssignmentCleanupRetryPreservesOutboxAndBlocksNewWork(t *testing.T) {
+	t.Parallel()
 	c, store, client, claims := lostAssignmentCoordinator(t)
 	c.WithCompletionEvents()
 	c.config.AutoAssign = true
@@ -439,10 +450,12 @@ func TestLostAssignmentCleanupRetryPreservesOutboxAndBlocksNewWork(t *testing.T)
 }
 
 func TestLostAssignmentRecoveryAllowsOrdinaryAdmissionAfterCleanup(t *testing.T) {
+	t.Parallel()
 	testAssignmentOwnerRecoveryAllowsOrdinaryAdmission(t, false)
 }
 
 func TestRetainedDeadAssignmentRecoveryAllowsOrdinaryAdmissionAfterCleanup(t *testing.T) {
+	t.Parallel()
 	testAssignmentOwnerRecoveryAllowsOrdinaryAdmission(t, true)
 }
 
@@ -496,8 +509,10 @@ func testAssignmentOwnerRecoveryAllowsOrdinaryAdmission(t *testing.T, retainedDe
 }
 
 func TestLostAssignmentRecoveryCancellationAndStaleTopologyDoNotRelease(t *testing.T) {
+	t.Parallel()
 	for _, stage := range []string{"stale topology", "canceled proof"} {
 		t.Run(stage, func(t *testing.T) {
+			t.Parallel()
 			c, store, client, claims := lostAssignmentCoordinator(t)
 			before := store.Get("ntm-heartbeat")
 			ctx, cancel := context.WithCancel(t.Context())

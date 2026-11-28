@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -112,11 +113,10 @@ spec:
 		t.Fatalf("WriteFile(template): %v", err)
 	}
 
-	runRobotSubprocess := func(args ...string) ([]byte, int) {
-		t.Helper()
+	execRobotSubprocess := func(args ...string) ([]byte, int, error) {
 		rawArgs, err := json.Marshal(args)
 		if err != nil {
-			t.Fatalf("marshal args: %v", err)
+			return nil, 0, fmt.Errorf("marshal args: %w", err)
 		}
 		cmd := exec.Command(os.Args[0], "-test.run=^TestRobotProcessContractHelper$")
 		cmd.Dir = repoDir
@@ -140,15 +140,53 @@ spec:
 		if runErr != nil {
 			var exitErr *exec.ExitError
 			if !errors.As(runErr, &exitErr) {
-				t.Fatalf("run subprocess %v: %v (stderr=%s)", args, runErr, stderr.String())
+				return nil, 0, fmt.Errorf("run subprocess %v: %w (stderr=%s)", args, runErr, stderr.String())
 			}
 			exitCode = exitErr.ExitCode()
 		}
-		return stdout.Bytes(), exitCode
+		return stdout.Bytes(), exitCode, nil
+	}
+	runRobotSubprocess := func(args ...string) ([]byte, int) {
+		t.Helper()
+		raw, code, err := execRobotSubprocess(args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw, code
+	}
+
+	// Run the 4 independent read-only subprocess checks concurrently before part 4.
+	type robotSubprocessResult struct {
+		raw  []byte
+		code int
+		err  error
+	}
+	readOnlyArgs := [][]string{
+		{"--robot-workflows", "--workflows-name=red-green", "--project=" + repoDir},
+		{"--robot-session-templates", "--template-name=wave15-cli-template", "--project=" + repoDir},
+		{"--robot-saved-sessions"},
+		{"--robot-saved-sessions", "--saved-action=show", "--saved-name=missing-snap"},
+	}
+	readOnlyResults := make([]robotSubprocessResult, len(readOnlyArgs))
+	var wg sync.WaitGroup
+	for i, args := range readOnlyArgs {
+		i, args := i, args
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			raw, code, err := execRobotSubprocess(args...)
+			readOnlyResults[i] = robotSubprocessResult{raw: raw, code: code, err: err}
+		}()
+	}
+	wg.Wait()
+	for _, res := range readOnlyResults {
+		if res.err != nil {
+			t.Fatal(res.err)
+		}
 	}
 
 	// 1. --robot-workflows detail with trigger validation
-	wfRaw, code := runRobotSubprocess("--robot-workflows", "--workflows-name=red-green", "--project="+repoDir)
+	wfRaw, code := readOnlyResults[0].raw, readOnlyResults[0].code
 	if code != 0 {
 		t.Fatalf("--robot-workflows exit=%d, out=%s", code, string(wfRaw))
 	}
@@ -161,7 +199,7 @@ spec:
 	}
 
 	// 2. --robot-session-templates custom project template inspection
-	stRaw, code := runRobotSubprocess("--robot-session-templates", "--template-name=wave15-cli-template", "--project="+repoDir)
+	stRaw, code := readOnlyResults[1].raw, readOnlyResults[1].code
 	if code != 0 {
 		t.Fatalf("--robot-session-templates exit=%d, out=%s", code, string(stRaw))
 	}
@@ -174,7 +212,7 @@ spec:
 	}
 
 	// 3. --robot-saved-sessions empty list -> missing show exits 1
-	listRaw, code := runRobotSubprocess("--robot-saved-sessions")
+	listRaw, code := readOnlyResults[2].raw, readOnlyResults[2].code
 	if code != 0 {
 		t.Fatalf("--robot-saved-sessions list exit=%d, out=%s", code, string(listRaw))
 	}
@@ -183,7 +221,7 @@ spec:
 		t.Fatalf("unexpected initial --robot-saved-sessions list: %+v (%v)", listOut, err)
 	}
 
-	_, missingCode := runRobotSubprocess("--robot-saved-sessions", "--saved-action=show", "--saved-name=missing-snap")
+	missingCode := readOnlyResults[3].code
 	if missingCode == 0 {
 		t.Fatal("expected non-zero exit code for missing saved session")
 	}

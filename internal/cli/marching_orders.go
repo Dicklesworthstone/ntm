@@ -2,8 +2,8 @@ package cli
 
 import (
 	"bufio"
+	"bytes"
 	"fmt"
-	"os"
 	"strconv"
 	"strings"
 )
@@ -18,14 +18,14 @@ import (
 // All text after the first space following
 // the pane:N prefix becomes the prompt for that pane.
 func ParseMarchingOrders(path string) (map[int]string, error) {
-	f, err := os.Open(path)
+	data, err := readBoundedPromptFile(path, "marching orders file")
 	if err != nil {
-		return nil, fmt.Errorf("cannot open file: %w", err)
+		return nil, fmt.Errorf("cannot read file: %w", err)
 	}
-	defer f.Close()
 
 	orders := make(map[int]string)
-	scanner := bufio.NewScanner(f)
+	scanner := bufio.NewScanner(bytes.NewReader(data))
+	scanner.Buffer(make([]byte, 0, 64*1024), maxPromptInputBytes+1)
 	lineNum := 0
 
 	for scanner.Scan() {

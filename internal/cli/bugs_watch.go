@@ -44,6 +44,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/Dicklesworthstone/ntm/internal/agentmail"
+	"github.com/Dicklesworthstone/ntm/internal/config"
 	dispatchsvc "github.com/Dicklesworthstone/ntm/internal/dispatch"
 	"github.com/Dicklesworthstone/ntm/internal/robot"
 	"github.com/Dicklesworthstone/ntm/internal/scanner"
@@ -588,6 +589,25 @@ func buildBugsDigestBody(findings []bugsWatchFinding) string {
 // Default (production) dependency wiring
 // =============================================================================
 
+func buildScannerOptionsFromConfig(scanCfg *config.ScannerConfig) scanner.ScanOptions {
+	opts := scanner.DefaultOptions()
+	if scanCfg == nil {
+		return opts
+	}
+	if len(scanCfg.Tools.Enabled) > 0 {
+		opts.Languages = append([]string(nil), scanCfg.Tools.Enabled...)
+	} else if len(scanCfg.Defaults.Languages) > 0 {
+		opts.Languages = append([]string(nil), scanCfg.Defaults.Languages...)
+	}
+	if len(scanCfg.Tools.Disabled) > 0 {
+		opts.ExcludeLanguages = append([]string(nil), scanCfg.Tools.Disabled...)
+	}
+	if timeout := scanCfg.Defaults.GetTimeout(); timeout > 0 {
+		opts.Timeout = timeout
+	}
+	return opts
+}
+
 func newBugsWatchEngine(session, projectKey, scanPath string, cooldown time.Duration, store *state.Store, verbose bool) *bugsWatchEngine {
 	engine := &bugsWatchEngine{
 		session:    session,
@@ -600,11 +620,19 @@ func newBugsWatchEngine(session, projectKey, scanPath string, cooldown time.Dura
 
 	engine.deps = bugsWatchDeps{
 		scan: func(ctx context.Context) (*scanner.ScanResult, error) {
-			s, err := scanner.NewScannerWithConfig(&cfg.Scanner)
+			var baseScannerCfg *config.ScannerConfig
+			if cfg != nil {
+				baseScannerCfg = &cfg.Scanner
+			}
+			scanCfg, err := config.LoadProjectScannerConfig(scanPath, baseScannerCfg)
+			if err != nil {
+				return nil, fmt.Errorf("loading scanner config: %w", err)
+			}
+			s, err := scanner.NewScannerWithConfig(scanCfg)
 			if err != nil {
 				return nil, err
 			}
-			result, err := s.Scan(ctx, scanPath, scanner.DefaultOptions())
+			result, err := s.Scan(ctx, scanPath, buildScannerOptionsFromConfig(scanCfg))
 			if err != nil {
 				return nil, err
 			}
@@ -876,8 +904,29 @@ func runBugsWatch(cmd *cobra.Command, sessionFlag, path string, interval time.Du
 		return cause
 	}
 
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return fmt.Errorf("resolving path: %w", err)
+	}
+
+	var baseScannerCfg *config.ScannerConfig
+	if cfg != nil {
+		baseScannerCfg = &cfg.Scanner
+	}
+	scanCfg, cfgErr := config.LoadProjectScannerConfig(absPath, baseScannerCfg)
+	if cfgErr != nil {
+		cause := fmt.Errorf("loading scanner config: %w", cfgErr)
+		if jsonOutput {
+			return emitJSONFailureEnvelopeWithCause(map[string]interface{}{
+				"success": false,
+				"error":   cause.Error(),
+			}, cause)
+		}
+		return cause
+	}
+
 	// Graceful degradation: same friendly UBS-missing handling bugs.go uses.
-	if !scanner.IsAvailable() && cfg.Scanner.UBSPath == "" {
+	if !scanner.IsAvailableWithConfig(scanCfg) {
 		if jsonOutput {
 			cause := scanner.ErrNotInstalled
 			response := robot.NewErrorResponse(
@@ -897,11 +946,6 @@ func runBugsWatch(cmd *cobra.Command, sessionFlag, path string, interval time.Du
 		}
 		fmt.Println("UBS not installed. Install: https://github.com/nightowlai/ubs")
 		return nil
-	}
-
-	absPath, err := filepath.Abs(path)
-	if err != nil {
-		return fmt.Errorf("resolving path: %w", err)
 	}
 
 	res, err := ResolveSessionWithOptions(sessionFlag, cmd.OutOrStdout(), SessionResolveOptions{

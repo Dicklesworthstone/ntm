@@ -659,7 +659,7 @@ func runContextRotationConfirm(cmd *cobra.Command, agentID, action string, postp
 		Message:  message,
 		Rotation: &rotation,
 	}
-	if pending, err := ctxmon.GetPendingRotationByID(agentID); err == nil && pending != nil {
+	if pending, err := ctxmon.GetPendingRotationByIDContext(cmd.Context(), agentID); err == nil && pending != nil {
 		result.RetryRequired = contextRotationRetryAllowed(pending)
 		result.ExecutionID = pending.ExecutionID
 		result.RecoveryActions = ctxmon.RotationRecoveryActions(pending)
@@ -827,7 +827,7 @@ func runContextRotationCancel(cmd *cobra.Command, agentID string) error {
 	cancelled := r.CancelPendingRotation(agentID)
 	remaining := len(r.GetPendingRotations())
 
-	if stillStored, err := ctxmon.GetPendingRotationByID(agentID); err != nil || stillStored != nil {
+	if stillStored, err := ctxmon.GetPendingRotationByIDContext(cmd.Context(), agentID); err != nil || stillStored != nil {
 		errMsg := fmt.Sprintf("Failed to remove pending rotation for %s from store", agentID)
 		if err != nil {
 			errMsg = fmt.Sprintf("%s: %v", errMsg, err)
@@ -918,17 +918,25 @@ Examples:
 		RunE: func(cmd *cobra.Command, args []string) error {
 			opts.Session = strings.TrimSpace(args[0])
 			opts.AgentID = strings.TrimSpace(args[1])
-			if opts.WarnThreshold <= 0 || opts.WarnThreshold > 1.0 {
-				return fmt.Errorf("--warn-threshold must be in (0.0, 1.0], got %.2f", opts.WarnThreshold)
-			}
-			if opts.RotateThreshold <= 0 || opts.RotateThreshold > 1.0 {
-				return fmt.Errorf("--rotate-threshold must be in (0.0, 1.0], got %.2f", opts.RotateThreshold)
-			}
 
 			active := deps
 			if active == nil {
 				defaults := defaultRotateContextManualDeps(cmd.OutOrStdout())
 				active = &defaults
+			}
+			if cfg != nil {
+				if !cmd.Flags().Changed("rotate-threshold") && cfg.ContextRotation.RotateThreshold > 0 {
+					opts.RotateThreshold = cfg.ContextRotation.RotateThreshold
+				}
+				if opts.IfNeeded && !cmd.Flags().Changed("compact-first") {
+					opts.CompactFirst = cfg.ContextRotation.TryCompactFirst
+				}
+			}
+			if opts.WarnThreshold <= 0 || opts.WarnThreshold > 1.0 {
+				return fmt.Errorf("--warn-threshold must be in (0.0, 1.0], got %.2f", opts.WarnThreshold)
+			}
+			if opts.RotateThreshold <= 0 || opts.RotateThreshold > 1.0 {
+				return fmt.Errorf("--rotate-threshold must be in (0.0, 1.0], got %.2f", opts.RotateThreshold)
 			}
 
 			result, err := runRotateContextManual(cmd.Context(), opts, *active)

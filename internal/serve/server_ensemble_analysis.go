@@ -585,7 +585,7 @@ func (s *Server) handleEnsembleCompareV1(w http.ResponseWriter, r *http.Request)
 		result.FindingsDiff.Unchanged = nil
 	}
 
-	var sections []string
+	sections := make([]string, 0)
 	unchanged := true
 	summary := ""
 	genAt := time.Now().UTC()

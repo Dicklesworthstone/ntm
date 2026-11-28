@@ -674,7 +674,7 @@ var (
 	}
 
 	// ocHeaderPattern matches explicit OpenCode footer/banner branding lines.
-	ocHeaderPattern = regexp.MustCompile(`(?i)(?:•\s+OpenCode\s+\d+\.\d+|^\s*opencode\s+v?\d+\.\d+)`)
+	ocHeaderPattern = regexp.MustCompile(`(?i)(?:•\s+OpenCode\s+\d+\.\d+|(?m:^[ \t]*opencode\s+v?\d+\.\d+))`)
 
 	// ocInterruptHintRe matches the footer hint OpenCode shows only while a
 	// turn is in flight.

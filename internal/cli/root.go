@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -130,12 +131,13 @@ func robotInvocationFromArgs(args []string) (bool, string) {
 }
 
 func jsonInvocationFromArgs(args []string) bool {
+	commandTokens := leadingCommandTokens(args, 3)
 	jsonRequested := false
-	formatJSONRequested := hasDefaultJSONOutputCommand(args)
+	formatJSONRequested := tokensMatchAnyCommandPath(commandTokens, defaultJSONOutputCommandPaths)
 	outputJSONRequested := false
-	formatIsOutput := hasJSONOutputFormatCommand(args)
-	shortFormatIsOutput := hasJSONShortOutputFormatCommand(args)
-	outputIsFormat := hasJSONOutputValueCommand(args)
+	formatIsOutput := tokensMatchAnyCommandPath(commandTokens, jsonOutputFormatCommandPaths)
+	shortFormatIsOutput := tokensMatchAnyCommandPath(commandTokens, jsonShortOutputFormatCommandPaths)
+	outputIsFormat := tokensMatchAnyCommandPath(commandTokens, jsonOutputValueCommandPaths)
 
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
@@ -257,50 +259,9 @@ var jsonShortOutputFormatCommandPaths = [][]string{
 	{"modes", "list"},
 }
 
-func hasJSONOutputFormatCommand(args []string) bool {
-	for _, commandPath := range jsonOutputFormatCommandPaths {
-		if argsMatchCommandPath(args, commandPath) {
-			return true
-		}
-	}
-	return false
-}
-
-func hasJSONShortOutputFormatCommand(args []string) bool {
-	for _, commandPath := range jsonShortOutputFormatCommandPaths {
-		if argsMatchCommandPath(args, commandPath) {
-			return true
-		}
-	}
-	return false
-}
-
-func hasDefaultJSONOutputCommand(args []string) bool {
-	for _, commandPath := range defaultJSONOutputCommandPaths {
-		if argsMatchCommandPath(args, commandPath) {
-			return true
-		}
-	}
-	return false
-}
-
-func hasJSONOutputValueCommand(args []string) bool {
-	for _, commandPath := range jsonOutputValueCommandPaths {
-		if argsMatchCommandPath(args, commandPath) {
-			return true
-		}
-	}
-	return false
-}
-
-func argsMatchCommandPath(args, commandPath []string) bool {
-	_, ok := argsMatchCommandPathEnd(args, commandPath)
-	return ok
-}
-
-func argsMatchCommandPathEnd(args, commandPath []string) (int, bool) {
-	pathIndex := 0
-	for i := 0; i < len(args); i++ {
+func leadingCommandTokens(args []string, maxTokens int) []string {
+	tokens := make([]string, 0, maxTokens)
+	for i := 0; i < len(args) && len(tokens) < maxTokens; i++ {
 		arg := strings.TrimSpace(args[i])
 		if arg == "--" {
 			break
@@ -311,15 +272,68 @@ func argsMatchCommandPathEnd(args, commandPath []string) (int, bool) {
 			}
 			continue
 		}
-		if pathIndex >= len(commandPath) || arg != commandPath[pathIndex] {
-			return -1, false
+		tokens = append(tokens, arg)
+	}
+	return tokens
+}
+
+func tokensMatchAnyCommandPath(tokens []string, commandPaths [][]string) bool {
+	for _, commandPath := range commandPaths {
+		if len(tokens) < len(commandPath) {
+			continue
 		}
-		pathIndex++
-		if pathIndex == len(commandPath) {
-			return i, true
+		matched := true
+		for i, want := range commandPath {
+			if tokens[i] != want {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
 		}
 	}
-	return -1, false
+	return false
+}
+
+type commandTreeFlagIndex struct {
+	longConsumes  map[string]bool
+	shortConsumes map[string]bool
+}
+
+var (
+	rootFlagIndexMu   sync.RWMutex
+	rootFlagIndexCmd  *cobra.Command
+	rootFlagIndexData commandTreeFlagIndex
+)
+
+func buildCommandTreeFlagIndex(cmd *cobra.Command) commandTreeFlagIndex {
+	idx := commandTreeFlagIndex{
+		longConsumes:  make(map[string]bool, 256),
+		shortConsumes: make(map[string]bool, 64),
+	}
+	var walk func(c *cobra.Command)
+	walk = func(c *cobra.Command) {
+		if c == nil {
+			return
+		}
+		for _, flags := range []*pflag.FlagSet{c.Flags(), c.PersistentFlags()} {
+			flags.VisitAll(func(f *pflag.Flag) {
+				consumes := f.NoOptDefVal == ""
+				if f.Name != "" {
+					idx.longConsumes[f.Name] = idx.longConsumes[f.Name] || consumes
+				}
+				if f.Shorthand != "" {
+					idx.shortConsumes[f.Shorthand] = idx.shortConsumes[f.Shorthand] || consumes
+				}
+			})
+		}
+		for _, child := range c.Commands() {
+			walk(child)
+		}
+	}
+	walk(cmd)
+	return idx
 }
 
 func argumentFlagConsumesValue(arg string) bool {
@@ -344,7 +358,37 @@ func commandTreeFlagConsumesValue(cmd *cobra.Command, name string, shorthand boo
 	if cmd == nil {
 		return false, false
 	}
-	for _, flags := range []*pflag.FlagSet{cmd.LocalNonPersistentFlags(), cmd.PersistentFlags()} {
+	if cmd == jsonArgumentRoot {
+		rootFlagIndexMu.RLock()
+		if rootFlagIndexCmd == cmd {
+			idx := rootFlagIndexData
+			rootFlagIndexMu.RUnlock()
+			if shorthand {
+				consumes, found = idx.shortConsumes[name]
+				return consumes, found
+			}
+			consumes, found = idx.longConsumes[name]
+			return consumes, found
+		}
+		rootFlagIndexMu.RUnlock()
+
+		// Double-checked write lock so concurrent callers do not race on
+		// Cobra's lazy initialization of Flags()/PersistentFlags().
+		rootFlagIndexMu.Lock()
+		if rootFlagIndexCmd != cmd {
+			rootFlagIndexData = buildCommandTreeFlagIndex(cmd)
+			rootFlagIndexCmd = cmd
+		}
+		idx := rootFlagIndexData
+		rootFlagIndexMu.Unlock()
+		if shorthand {
+			consumes, found = idx.shortConsumes[name]
+			return consumes, found
+		}
+		consumes, found = idx.longConsumes[name]
+		return consumes, found
+	}
+	for _, flags := range []*pflag.FlagSet{cmd.Flags(), cmd.PersistentFlags()} {
 		flag := flags.Lookup(name)
 		if shorthand {
 			flag = flags.ShorthandLookup(name)
@@ -507,7 +551,7 @@ func unknownFlagFromError(errMsg string) string {
 // (e.g. --session's fix is passing the session as the robot flag's value).
 var flagMisGuessHints = map[string]string{
 	"session":     "Pass the session as the robot flag value (e.g. --robot-send=SESSION) or as the command's positional argument (e.g. ntm send SESSION \"msg\")",
-	"pane":        "Use --panes=N[,N...] to target panes (robot surfaces also accept singular --pane=N with --robot-send and --robot-history)",
+	"pane":        "Use --panes=N[,N...] (N, W.P, or %N) to target panes (robot surfaces also accept singular --pane with --robot-send, --robot-history, and --robot-inspect-pane)",
 	"project-dir": "Use --spawn-dir=PATH with --robot-spawn, or --project=PATH with ensemble/JFP robot commands",
 	"timeout":     "--timeout is a robot-surface flag (e.g. ntm --robot-wait=SESSION --timeout=2m); this command does not accept it",
 	"message":     "Use --msg (or --msg-file) for robot message payloads; 'ntm send' takes the prompt as a positional argument",

@@ -341,6 +341,37 @@ func (req AgentSpawnRequest) hasAgentCountOrPreset() bool {
 		req.Preset != "" || len(req.Personas) > 0 || strings.TrimSpace(req.ProfileSet) != ""
 }
 
+func (req AgentSpawnRequest) validateCounts() error {
+	counts := []struct {
+		name  string
+		count int
+	}{
+		{"cc_count", req.CCCount},
+		{"cod_count", req.CodCount},
+		{"gmi_count", req.GmiCount},
+		{"agy_count", req.AgyCount},
+		{"grok_count", req.GrokCount},
+		{"omp_count", req.OmpCount},
+		{"oc_count", req.OcCount},
+		{"ollama_count", req.OllamaCount},
+		{"aider_count", req.AiderCount},
+		{"cursor_count", req.CursorCount},
+		{"windsurf_count", req.WindsurfCount},
+		{"pi_count", req.PiCount},
+	}
+	total := 0
+	for _, c := range counts {
+		if c.count < 0 {
+			return fmt.Errorf("%s must be non-negative, got %d", c.name, c.count)
+		}
+		if c.count > robot.MaxSpawnAgents-total {
+			return fmt.Errorf("total requested agent count exceeds maximum %d", robot.MaxSpawnAgents)
+		}
+		total += c.count
+	}
+	return nil
+}
+
 // agentSpawnCountRequiredMessage is the shared validation error for a spawn
 // request that names no agents.
 const agentSpawnCountRequiredMessage = "at least one agent count (cc_count, cod_count, gmi_count, agy_count, grok_count, omp_count, oc_count, ollama_count, aider_count, cursor_count, windsurf_count, pi_count) or preset required"
@@ -363,6 +394,10 @@ func (s *Server) handleAgentSpawnV1(w http.ResponseWriter, r *http.Request) {
 	// At least one agent count or preset must be specified
 	if !req.hasAgentCountOrPreset() {
 		writeErrorResponse(w, http.StatusBadRequest, ErrCodeBadRequest, agentSpawnCountRequiredMessage, nil, reqID)
+		return
+	}
+	if err := req.validateCounts(); err != nil {
+		writeErrorResponse(w, http.StatusBadRequest, ErrCodeBadRequest, err.Error(), nil, reqID)
 		return
 	}
 
@@ -729,14 +764,65 @@ func (s *Server) handleAgentInterruptV1(w http.ResponseWriter, r *http.Request) 
 }
 
 // AgentWaitRequest is the request body for POST /sessions/{id}/agents/wait.
+// Panes accepts string selectors (N, W.P, %N) as well as legacy non-negative
+// integer pane indices via UnmarshalJSON.
 type AgentWaitRequest struct {
-	Condition   string `json:"condition"`
-	TimeoutMs   int    `json:"timeout_ms,omitempty"`
-	PollMs      int    `json:"poll_ms,omitempty"`
-	Panes       []int  `json:"panes,omitempty"`
-	AgentType   string `json:"agent_type,omitempty"`
-	WaitForAny  bool   `json:"wait_for_any,omitempty"`
-	ExitOnError bool   `json:"exit_on_error,omitempty"`
+	Condition   string   `json:"condition"`
+	TimeoutMs   int      `json:"timeout_ms,omitempty"`
+	PollMs      int      `json:"poll_ms,omitempty"`
+	Panes       []string `json:"panes,omitempty"`
+	AgentType   string   `json:"agent_type,omitempty"`
+	WaitForAny  bool     `json:"wait_for_any,omitempty"`
+	ExitOnError bool     `json:"exit_on_error,omitempty"`
+}
+
+func (r *AgentWaitRequest) UnmarshalJSON(data []byte) error {
+	type rawAgentWaitRequest struct {
+		Condition   string            `json:"condition"`
+		TimeoutMs   int               `json:"timeout_ms,omitempty"`
+		PollMs      int               `json:"poll_ms,omitempty"`
+		Panes       []json.RawMessage `json:"panes,omitempty"`
+		AgentType   string            `json:"agent_type,omitempty"`
+		WaitForAny  bool              `json:"wait_for_any,omitempty"`
+		ExitOnError bool              `json:"exit_on_error,omitempty"`
+	}
+	var raw rawAgentWaitRequest
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	r.Condition = raw.Condition
+	r.TimeoutMs = raw.TimeoutMs
+	r.PollMs = raw.PollMs
+	r.AgentType = raw.AgentType
+	r.WaitForAny = raw.WaitForAny
+	r.ExitOnError = raw.ExitOnError
+	if len(raw.Panes) == 0 {
+		r.Panes = nil
+		return nil
+	}
+	panes := make([]string, 0, len(raw.Panes))
+	for _, elem := range raw.Panes {
+		var s string
+		if err := json.Unmarshal(elem, &s); err == nil {
+			s = strings.TrimSpace(s)
+			if s == "" {
+				return fmt.Errorf("pane selector must not be empty")
+			}
+			panes = append(panes, s)
+			continue
+		}
+		var idx int
+		if err := json.Unmarshal(elem, &idx); err == nil {
+			if idx < 0 {
+				return fmt.Errorf("pane index must be non-negative")
+			}
+			panes = append(panes, strconv.Itoa(idx))
+			continue
+		}
+		return fmt.Errorf("invalid pane selector element: %s", strings.TrimSpace(string(elem)))
+	}
+	r.Panes = panes
+	return nil
 }
 
 // handleAgentWaitV1 handles POST /api/v1/sessions/{sessionId}/agents/wait.
@@ -812,7 +898,7 @@ func (s *Server) handleAgentWaitV1(w http.ResponseWriter, r *http.Request) {
 		Condition:         req.Condition,
 		Timeout:           timeout,
 		PollInterval:      pollInterval,
-		PaneIndices:       req.Panes,
+		PaneSelectors:     req.Panes,
 		AgentType:         req.AgentType,
 		WaitForAny:        req.WaitForAny,
 		ExitOnError:       req.ExitOnError,

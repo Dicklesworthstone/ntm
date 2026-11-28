@@ -1155,7 +1155,7 @@ Examples:
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Preview assignments without executing")
 	cmd.Flags().StringVar(&assignStrategy, "strategy", "balanced", "Assignment strategy: balanced, speed, quality, dependency, round-robin")
 	cmd.Flags().IntVar(&assignLimit, "limit", 0, "Maximum number of assignments (0 = unlimited)")
-	cmd.Flags().StringVar(&assignAgentType, "agent", "", "Filter by agent type: claude, codex, gemini")
+	cmd.Flags().StringVar(&assignAgentType, "agent", "", "Filter by agent type: claude, codex, gemini, antigravity, grok, omp, pi, oc, cursor, windsurf, aider, ollama")
 	cmd.Flags().BoolVar(&assignCCOnly, "cc-only", false, "Only assign to Claude agents (alias for --agent=claude)")
 	cmd.Flags().BoolVar(&assignCodOnly, "cod-only", false, "Only assign to Codex agents (alias for --agent=codex)")
 	cmd.Flags().BoolVar(&assignGmiOnly, "gmi-only", false, "Only assign to Gemini agents (alias for --agent=gemini)")
@@ -1176,6 +1176,10 @@ Examples:
 }
 
 func runCoordinatorAssign(cmd *cobra.Command, args []string, dryRun bool) error {
+	if dryRun && strings.TrimSpace(assignPane) != "" {
+		return markCLIInvalidInput(errors.New("--dry-run supports assignment recommendations; it cannot be combined with direct --pane assignment"))
+	}
+
 	var session string
 	if len(args) > 0 {
 		session = args[0]
@@ -1202,11 +1206,11 @@ func runCoordinatorAssign(cmd *cobra.Command, args []string, dryRun bool) error 
 		return err
 	}
 
-	// Apply default strategy for coordinator wrapper.
+	// Apply configured strategy when --strategy was not explicitly passed.
 	strategy := strings.TrimSpace(assignStrategy)
-	if strategy == "" {
-		if cfg != nil && cfg.Assign.Strategy != "" {
-			strategy = cfg.Assign.Strategy
+	if !cmd.Flags().Changed("strategy") {
+		if cfg != nil && strings.TrimSpace(cfg.Assign.Strategy) != "" {
+			strategy = strings.TrimSpace(cfg.Assign.Strategy)
 		} else {
 			strategy = config.DefaultAssignConfig().Strategy
 		}
@@ -1214,8 +1218,8 @@ func runCoordinatorAssign(cmd *cobra.Command, args []string, dryRun bool) error 
 
 	// Validate strategy
 	if !config.IsValidStrategy(strategy) {
-		return fmt.Errorf("unknown strategy %q. Valid strategies: %s",
-			strategy, strings.Join(config.ValidAssignStrategies, ", "))
+		return markCLIInvalidInput(fmt.Errorf("unknown strategy %q. Valid strategies: %s",
+			strategy, strings.Join(config.ValidAssignStrategies, ", ")))
 	}
 
 	// Resolve agent type filter from flags
@@ -1239,6 +1243,7 @@ func runCoordinatorAssign(cmd *cobra.Command, args []string, dryRun bool) error 
 		ProjectDir:      projectDir,
 		BeadIDs:         beadIDs,
 		Strategy:        strategy,
+		Auto:            !dryRun,
 		Limit:           assignLimit,
 		AgentTypeFilter: agentTypeFilter,
 		Template:        assignTemplate,

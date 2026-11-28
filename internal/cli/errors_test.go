@@ -703,3 +703,39 @@ func TestEdgeCases(t *testing.T) {
 		}
 	})
 }
+
+func TestErrorsResultText_AsymmetricTopContext(t *testing.T) {
+	t.Parallel()
+	// Error on line 2 with ContextLines=2 has 1 line before and 2 lines after.
+	result := ErrorsResult{
+		Session: "proj",
+		Errors: []ErrorEntry{
+			{
+				Session:          "proj",
+				Pane:             "proj__cc_1",
+				PaneIndex:        1,
+				Line:             2,
+				Content:          "Error: boom",
+				MatchType:        "error",
+				AgentType:        "claude",
+				Context:          []string{"line 1 before", "line 3 after", "line 4 after"},
+				contextBefore:    1,
+				contextBeforeSet: true,
+			},
+		},
+		TotalErrors: 1,
+		TotalLines:  4,
+		PaneCount:   1,
+	}
+	var buf bytes.Buffer
+	if err := result.Text(&buf); err != nil {
+		t.Fatalf("Text() failed: %v", err)
+	}
+	out := buf.String()
+	if !bytes.Contains(buf.Bytes(), []byte("1-")) || !bytes.Contains(buf.Bytes(), []byte("line 1 before")) {
+		t.Fatalf("expected line 1 before context in output:\n%s", out)
+	}
+	if !bytes.Contains(buf.Bytes(), []byte("3-")) || !bytes.Contains(buf.Bytes(), []byte("4-")) {
+		t.Fatalf("expected lines 3 and 4 after context in output:\n%s", out)
+	}
+}

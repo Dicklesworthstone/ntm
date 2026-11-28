@@ -30,10 +30,7 @@ func removalGit(t *testing.T, dir string, args ...string) string {
 func removalFixture(t *testing.T) (*WorktreeManager, *WorktreeInfo) {
 	t.Helper()
 	repo := t.TempDir()
-	removalGit(t, repo, "init", "-b", "main")
-	removalGit(t, repo, "config", "user.name", "Removal Test")
-	removalGit(t, repo, "config", "user.email", "removal@example.invalid")
-	removalGit(t, repo, "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "initial")
+	cloneBaseGitRepoTemplate(t, repo)
 	manager := NewManager(repo, "removal-test")
 	info, err := manager.CreateForAgent(context.Background(), "agent")
 	if err != nil {
@@ -61,6 +58,7 @@ func assertRemovalPreserved(t *testing.T, manager *WorktreeManager, info *Worktr
 // Git's single --force deliberately does not override a worktree lock. NTM
 // must not reinterpret that refusal as permission for recursive deletion.
 func TestRemovalPreservesLockedWorktree(t *testing.T) {
+	t.Parallel()
 	manager, info := removalFixture(t)
 	removalMarker(t, info.Path)
 	removalGit(t, manager.projectPath, "worktree", "lock", "--reason", "unfinished agent work", info.Path)
@@ -74,6 +72,7 @@ func TestRemovalPreservesLockedWorktree(t *testing.T) {
 }
 
 func TestCleanupPreservesLockedWorktree(t *testing.T) {
+	t.Parallel()
 	manager, info := removalFixture(t)
 	removalMarker(t, info.Path)
 	removalGit(t, manager.projectPath, "worktree", "lock", info.Path)
@@ -119,6 +118,7 @@ fi`)
 }
 
 func TestRemovalMissingCheckoutDoesNotAuthorizeBranchDeletion(t *testing.T) {
+	t.Parallel()
 	manager, info := removalFixture(t)
 	// Git removes only the checkout, leaving its branch to represent work
 	// whose ownership can no longer be established by the expected path.
@@ -148,6 +148,7 @@ fi`)
 }
 
 func TestRemovalSuccessfulRetryIsNoOp(t *testing.T) {
+	t.Parallel()
 	manager, info := removalFixture(t)
 	for i := 0; i < 2; i++ {
 		if err := manager.RemoveWorktree(context.Background(), info.AgentName); err != nil {
@@ -160,8 +161,10 @@ func TestRemovalSuccessfulRetryIsNoOp(t *testing.T) {
 }
 
 func TestRemovalRefusesChangedCheckoutOwnership(t *testing.T) {
+	t.Parallel()
 	for _, state := range []string{"different branch", "detached", "foreign gitdir", "symlink ancestor", "symlink gitfile"} {
 		t.Run(state, func(t *testing.T) {
+			t.Parallel()
 			manager, info := removalFixture(t)
 			removalMarker(t, info.Path)
 			switch state {
@@ -196,8 +199,10 @@ func TestRemovalRefusesChangedCheckoutOwnership(t *testing.T) {
 }
 
 func TestRemovalHonorsMergeRecoveryBarrier(t *testing.T) {
+	t.Parallel()
 	for _, state := range []string{"prepared", "corrupt"} {
 		t.Run(state, func(t *testing.T) {
+			t.Parallel()
 			manager, info := removalFixture(t)
 			removalMarker(t, info.Path)
 			now := time.Now().UTC()
@@ -237,6 +242,7 @@ func TestRemovalHonorsMergeRecoveryBarrier(t *testing.T) {
 }
 
 func TestRemovalHonorsLiveMergeOwner(t *testing.T) {
+	t.Parallel()
 	manager, info := removalFixture(t)
 	removalMarker(t, info.Path)
 	// Acquire through the linked checkout, as another session's merge can.
@@ -293,6 +299,7 @@ func TestRemovalRejectsMalformedRegistration(t *testing.T) {
 }
 
 func TestRemovalCancelledBeforeMutation(t *testing.T) {
+	t.Parallel()
 	manager, info := removalFixture(t)
 	removalMarker(t, info.Path)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -307,6 +314,7 @@ func TestRemovalCancelledBeforeMutation(t *testing.T) {
 }
 
 func TestRemovalRelativeScopeAndSuccessfulBatch(t *testing.T) {
+	t.Parallel()
 	manager, info := removalFixture(t)
 	cwd, err := os.Getwd()
 	if err != nil {
