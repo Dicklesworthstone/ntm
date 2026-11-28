@@ -989,7 +989,28 @@ func inspectCommandGroup(pgid int, inspector commandGroupInspector) (bool, error
 // or non-dumpable descendant can remain in the owned group while hidepid=2/4
 // omits it from readdir. hidepid=1 only restricts access to rows: enumeration
 // remains complete, and an unreadable owned row already fails closed below.
+// A mount namespace can hold several mounts at /proc, but only one is visible
+// to process lookup. Resolve its kernel mount ID rather than trusting mountinfo
+// order or rejecting a valid namespace because hidden mounts remain listed.
+// An unsupported or denied statx does not authorize a partial census.
+func commandVisibleProcfsMountID() (uint64, error) {
+	var stat unix.Statx_t
+	if err := unix.Statx(unix.AT_FDCWD, "/proc", unix.AT_SYMLINK_NOFOLLOW, unix.STATX_MNT_ID, &stat); err != nil {
+		return 0, fmt.Errorf("inspect visible /proc mount identity: %w", err)
+	}
+	if stat.Mask&unix.STATX_MNT_ID == 0 || stat.Mnt_id == 0 {
+		return 0, errors.New("inspect visible /proc mount identity: kernel did not report a mount ID")
+	}
+	return stat.Mnt_id, nil
+}
+
 func readCommandProcfsVisibility(readFile func(string) ([]byte, error)) (string, error) {
+	return readCommandProcfsVisibilityWithMountID(readFile, commandVisibleProcfsMountID)
+}
+
+// withMountID is kept local to the census so synthetic mount namespace tests
+// can exercise the same selection and failure rules without global hooks.
+func readCommandProcfsVisibilityWithMountID(readFile func(string) ([]byte, error), visibleMountID func() (uint64, error)) (string, error) {
 	data, err := readFile("/proc/self/mountinfo")
 	if err != nil {
 		return "", fmt.Errorf("inspect command procfs visibility: %w", err)
@@ -997,8 +1018,26 @@ func readCommandProcfsVisibility(readFile func(string) ([]byte, error)) (string,
 	invalid := func(reason string) (string, error) {
 		return "", fmt.Errorf("inspect command procfs visibility: %s", reason)
 	}
+	// A bind/remount can leave hidden /proc entries in mountinfo. If there
+	// are multiple entries, require a kernel ID for the mount that actually
+	// serves /proc; choosing the first or last textual entry is unsafe.
+	mountLines := strings.SplitAfter(string(data), "\n")
+	procMountCount := 0
+	for _, line := range mountLines {
+		fields := strings.Fields(line)
+		if len(fields) >= 5 && fields[4] == "/proc" {
+			procMountCount++
+		}
+	}
+	visibleID := uint64(0)
+	if procMountCount > 1 {
+		visibleID, err = visibleMountID()
+		if err != nil || visibleID == 0 {
+			return "", fmt.Errorf("inspect visible /proc mount identity: %w", errors.Join(err, errCommandGroupMountRace))
+		}
+	}
 	identity := ""
-	for _, line := range strings.SplitAfter(string(data), "\n") {
+	for _, line := range mountLines {
 		fields := strings.Fields(line)
 		if len(fields) == 0 {
 			continue
@@ -1008,6 +1047,15 @@ func readCommandProcfsVisibility(readFile func(string) ([]byte, error)) (string,
 		}
 		if fields[4] != "/proc" {
 			continue
+		}
+		if visibleID != 0 {
+			mountID, parseErr := strconv.ParseUint(fields[0], 10, 64)
+			if parseErr != nil || mountID == 0 {
+				return invalid("invalid /proc mount identity")
+			}
+			if mountID != visibleID {
+				continue // hidden, shadowed mount; it cannot serve /proc reads
+			}
 		}
 		if !strings.HasSuffix(line, "\n") {
 			return invalid("truncated /proc mountinfo record")
@@ -1056,6 +1104,9 @@ func readCommandProcfsVisibility(readFile func(string) ([]byte, error)) (string,
 		identity = strings.Join(fields[:5], "\x00") + "\x00" + strings.Join(fields[separator+1:separator+3], "\x00")
 	}
 	if identity == "" {
+		if procMountCount > 1 {
+			return invalid("visible /proc mount ID is missing from mountinfo")
+		}
 		return invalid("/proc mount is missing from mountinfo")
 	}
 	// NSpid lists IDs from this procfs namespace through the task's own
