@@ -3727,3 +3727,94 @@ func TestIsAgentReadyAntigravityWaitsForComposer(t *testing.T) {
 		t.Fatal("trust dialog reported Antigravity pane ready")
 	}
 }
+// The spawn work selector is the actual input to the atomic claim/dispatch
+// path. Duplicated recommendations and overlapping blocker rows must never
+// consume slots or cause a second claim, regardless of strategy. Dependency
+// priority must be based on the number of tasks unblocked, not source order.
+func TestSpawnWorkStrategiesAvoidDuplicateClaims(t *testing.T) {
+	t.Parallel()
+	triage := &bv.TriageResponse{Triage: bv.TriageData{
+		Recommendations: []bv.TriageRecommendation{
+			{ID: " first ", Title: "Highest ranked feature", Type: "feature", Score: .95},
+			{ID: "", Title: "Invalid work", Type: "docs", Score: .94},
+			{ID: "first", Title: "Duplicate with a different type", Type: "bug", Score: .93},
+			{ID: "second", Title: "Next feature", Type: "feature", Score: .92},
+			{ID: "third", Title: "Fix a bug", Type: "bug", Score: .91},
+			{ID: "fourth", Title: "Write documentation", Type: "docs", Score: .90},
+		},
+		BlockersToClear: []bv.BlockerToClear{
+			{ID: "first", Title: "Small blocker", UnblocksCount: 1, Actionable: true},
+			{ID: "unready", Title: "Not actionable", UnblocksCount: 999, Actionable: false},
+			{ID: " big ", Title: "Large blocker", UnblocksCount: 10, Actionable: true},
+			{ID: "big", Title: "Duplicate blocker", UnblocksCount: 20, Actionable: true},
+			{ID: " ", Title: "Missing blocker ID", UnblocksCount: 100, Actionable: true},
+		},
+	}}
+	agents := []SpawnedAgent{{Pane: "0.1", Type: "cc"}, {Pane: "0.2", Type: "cod"}, {Pane: "0.3", Type: "gmi"}}
+	for _, tc := range []struct {
+		strategy string
+		want     []string
+	}{
+		{"top-n", []string{"first", "second", "third"}},
+		{"diverse", []string{"first", "third", "fourth"}},
+		{"dependency-aware", []string{"big", "first", "second"}},
+	} {
+		t.Run(tc.strategy, func(t *testing.T) {
+			items := getWorkItemsForStrategy(triage, tc.strategy, agents)
+			if len(items) != len(tc.want) {
+				t.Fatalf("%s returned %+v, want %v", tc.strategy, items, tc.want)
+			}
+			for i, want := range tc.want {
+				if items[i].ID != want || items[i].AgentIndex != i {
+					t.Fatalf("%s slot %d = %+v, want %s", tc.strategy, i, items[i], want)
+				}
+			}
+		})
+	}
+	// The capability matrix may reorder the assignments or leave an earlier
+	// agent idle. It must still share the same canonical candidate identities.
+	t.Run("skill-matched", func(t *testing.T) {
+		items := getWorkItemsForStrategy(triage, "skill-matched", agents)
+		if len(items) != 3 {
+			t.Fatalf("matching lost capacity to duplicates: %+v", items)
+		}
+		seen := map[string]bool{}
+		for _, item := range items {
+			if item.ID == "" || item.ID != strings.TrimSpace(item.ID) || seen[item.ID] || item.AgentIndex < 0 || item.AgentIndex >= len(agents) {
+				t.Fatalf("skill matching selected an invalid or repeated bead: %+v", items)
+			}
+			seen[item.ID] = true
+		}
+	})
+	// Selection must not mutate BV's original ranked source. The same input
+	// can be used again for preview, resume, and a different strategy.
+	if triage.Triage.Recommendations[0].ID != " first " || triage.Triage.BlockersToClear[2].ID != " big " {
+		t.Fatal("strategy normalization mutated the source triage report")
+	}
+}
+
+func TestSpawnWorkStrategiesExhaustUniqueCandidates(t *testing.T) {
+	t.Parallel()
+	triage := &bv.TriageResponse{Triage: bv.TriageData{Recommendations: []bv.TriageRecommendation{
+		{ID: "", Type: "bug"}, {ID: "one", Type: "bug"}, {ID: " one ", Type: "docs"}, {ID: "two", Type: "bug"},
+	}}}
+	agents := []SpawnedAgent{{Pane: "0.1", Type: "cc"}, {Pane: "0.2", Type: "cc"}, {Pane: "0.3", Type: "cc"}}
+	for _, strategy := range []string{"top-n", "diverse", "dependency-aware", "skill-matched"} {
+		items := getWorkItemsForStrategy(triage, strategy, agents)
+		if len(items) != 2 {
+			t.Fatalf("%s assigned duplicate work or a blank bead: %+v", strategy, items)
+		}
+		seen := map[string]bool{}
+		for _, item := range items {
+			if item.ID == "" || seen[item.ID] {
+				t.Fatalf("%s duplicated a candidate: %+v", strategy, items)
+			}
+			seen[item.ID] = true
+		}
+	}
+	for _, strategy := range []string{"top-n", "diverse", "dependency-aware"} {
+		if got := getWorkItemsForStrategy(triage, strategy, nil); len(got) != 0 {
+			t.Fatalf("%s selected work with no agents: %+v", strategy, got)
+		}
+	}
+}

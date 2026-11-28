@@ -3953,6 +3953,40 @@ func getWorkItemsForStrategy(triage *bv.TriageResponse, strategy string, agents 
 	return items
 }
 
+// uniqueSpawnRecommendations preserves bv's ranked order while removing
+// malformed and repeated bead IDs. A duplicate cannot consume another agent
+// slot or trigger a second claim; the first ranked occurrence wins. Use the
+// same candidate set for every strategy, including capability matching.
+func uniqueSpawnRecommendations(triage *bv.TriageResponse) []bv.TriageRecommendation {
+	if triage == nil {
+		return nil
+	}
+	recs := triage.Triage.Recommendations
+	result := make([]bv.TriageRecommendation, 0, len(recs))
+	seen := make(map[string]bool, len(recs))
+	for _, rec := range recs {
+		id := strings.TrimSpace(rec.ID)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		rec.ID = id
+		result = append(result, rec)
+	}
+	return result
+}
+
+func workItemFromRecommendation(rec bv.TriageRecommendation) workItem {
+	return workItem{
+		ID:       rec.ID,
+		Title:    rec.Title,
+		Priority: rec.Priority,
+		Score:    rec.Score,
+		Type:     rec.Type,
+		Reasons:  rec.Reasons,
+	}
+}
+
 // spawnTaskTypeForRecommendation resolves the capability-matrix task type for
 // a triage recommendation. An explicit bead type wins unless it is the
 // generic "task"; then a label naming a specific type; then title keyword
@@ -3974,7 +4008,7 @@ func spawnTaskTypeForRecommendation(rec bv.TriageRecommendation) assign.TaskType
 // agent idle when a later one is a better match, and never trades an earlier
 // triage recommendation for a later bead merely to improve capability scores.
 func getSkillMatchedWorkItems(triage *bv.TriageResponse, agents []SpawnedAgent) []workItem {
-	recs := triage.Triage.Recommendations
+	recs := uniqueSpawnRecommendations(triage)
 	if len(recs) == 0 || len(agents) == 0 {
 		return nil
 	}
@@ -3982,9 +4016,6 @@ func getSkillMatchedWorkItems(triage *bv.TriageResponse, agents []SpawnedAgent) 
 	beads := make([]assign.Bead, 0, len(recs))
 	recommendations := make(map[string]bv.TriageRecommendation, len(recs))
 	for _, rec := range recs {
-		if _, seen := recommendations[rec.ID]; seen || strings.TrimSpace(rec.ID) == "" {
-			continue
-		}
 		recommendations[rec.ID] = rec
 		beads = append(beads, assign.Bead{
 			ID: rec.ID, Title: rec.Title, Priority: rec.Priority,
@@ -4035,128 +4066,106 @@ func getSkillMatchedWorkItems(triage *bv.TriageResponse, agents []SpawnedAgent) 
 	return items
 }
 
-// getTopNWorkItems returns the top N recommendations by score.
+// getTopNWorkItems returns the first distinct, usable triage recommendations.
+// Duplicates must not occupy extra agent slots in a batch.
 func getTopNWorkItems(triage *bv.TriageResponse, count int) []workItem {
-	var items []workItem
+	if count <= 0 {
+		return nil
+	}
+	items := make([]workItem, 0, count)
+	for _, rec := range uniqueSpawnRecommendations(triage) {
+		if len(items) >= count {
+			break
+		}
+		items = append(items, workItemFromRecommendation(rec))
+	}
+	return items
+}
 
-	for i, rec := range triage.Triage.Recommendations {
-		if i >= count {
+// getDiverseWorkItems first selects one distinct bead per task type, then
+// fills available slots by triage rank. IDs are unique across both passes.
+func getDiverseWorkItems(triage *bv.TriageResponse, count int) []workItem {
+	if count <= 0 {
+		return nil
+	}
+	recs := uniqueSpawnRecommendations(triage)
+	items := make([]workItem, 0, count)
+	seenTypes := make(map[string]bool)
+	selected := make(map[string]bool)
+	for _, rec := range recs {
+		if len(items) >= count {
+			break
+		}
+		kind := strings.ToLower(strings.TrimSpace(rec.Type))
+		if seenTypes[kind] {
+			continue
+		}
+		items = append(items, workItemFromRecommendation(rec))
+		seenTypes[kind] = true
+		selected[rec.ID] = true
+	}
+	for _, rec := range recs {
+		if len(items) >= count {
+			break
+		}
+		if selected[rec.ID] {
+			continue
+		}
+		items = append(items, workItemFromRecommendation(rec))
+		selected[rec.ID] = true
+	}
+	return items
+}
+
+// getDependencyAwareItems prioritizes ACTIONABLE blockers by the work they
+// actually unblock, not by the order of bv's separate blocker list. A blocker
+// listed both as a blocker and as a recommendation is assigned exactly once.
+func getDependencyAwareItems(triage *bv.TriageResponse, count int) []workItem {
+	if triage == nil || count <= 0 {
+		return nil
+	}
+	blockers := make([]bv.BlockerToClear, 0, len(triage.Triage.BlockersToClear))
+	seenBlockers := make(map[string]bool)
+	for _, blocker := range triage.Triage.BlockersToClear {
+		id := strings.TrimSpace(blocker.ID)
+		if id == "" || !blocker.Actionable || seenBlockers[id] {
+			continue
+		}
+		blocker.ID = id
+		seenBlockers[id] = true
+		blockers = append(blockers, blocker)
+	}
+	sort.SliceStable(blockers, func(i, j int) bool {
+		return blockers[i].UnblocksCount > blockers[j].UnblocksCount
+	})
+
+	items := make([]workItem, 0, count)
+	selected := make(map[string]bool, count)
+	for _, blocker := range blockers {
+		if len(items) >= count {
 			break
 		}
 		items = append(items, workItem{
-			ID:       rec.ID,
-			Title:    rec.Title,
-			Priority: rec.Priority,
-			Score:    rec.Score,
-			Type:     rec.Type,
-			Reasons:  rec.Reasons,
+			ID:       blocker.ID,
+			Title:    blocker.Title,
+			Priority: 0,
+			Score:    float64(blocker.UnblocksCount),
+			Type:     "blocker",
+			Reasons:  []string{fmt.Sprintf("Unblocks %d items", blocker.UnblocksCount)},
 		})
+		selected[blocker.ID] = true
 	}
 
-	return items
-}
-
-// getDiverseWorkItems returns a diverse set of work items by type.
-func getDiverseWorkItems(triage *bv.TriageResponse, count int) []workItem {
-	var items []workItem
-	seenTypes := make(map[string]bool)
-
-	// First pass: get one of each type
-	for _, rec := range triage.Triage.Recommendations {
+	for _, rec := range uniqueSpawnRecommendations(triage) {
 		if len(items) >= count {
 			break
 		}
-		if !seenTypes[rec.Type] {
-			items = append(items, workItem{
-				ID:       rec.ID,
-				Title:    rec.Title,
-				Priority: rec.Priority,
-				Score:    rec.Score,
-				Type:     rec.Type,
-				Reasons:  rec.Reasons,
-			})
-			seenTypes[rec.Type] = true
+		if selected[rec.ID] {
+			continue
 		}
+		items = append(items, workItemFromRecommendation(rec))
+		selected[rec.ID] = true
 	}
-
-	// Second pass: fill remaining slots with top items
-	if len(items) < count {
-		for _, rec := range triage.Triage.Recommendations {
-			if len(items) >= count {
-				break
-			}
-			// Check if already included
-			found := false
-			for _, existing := range items {
-				if existing.ID == rec.ID {
-					found = true
-					break
-				}
-			}
-			if !found {
-				items = append(items, workItem{
-					ID:       rec.ID,
-					Title:    rec.Title,
-					Priority: rec.Priority,
-					Score:    rec.Score,
-					Type:     rec.Type,
-					Reasons:  rec.Reasons,
-				})
-			}
-		}
-	}
-
-	return items
-}
-
-// getDependencyAwareItems prioritizes items that unblock the most work.
-func getDependencyAwareItems(triage *bv.TriageResponse, count int) []workItem {
-	var items []workItem
-
-	// First, add blockers to clear (these unblock other work)
-	for _, blocker := range triage.Triage.BlockersToClear {
-		if len(items) >= count {
-			break
-		}
-		if blocker.Actionable {
-			items = append(items, workItem{
-				ID:       blocker.ID,
-				Title:    blocker.Title,
-				Priority: 0, // Blockers get high priority
-				Score:    float64(blocker.UnblocksCount),
-				Type:     "blocker",
-				Reasons:  []string{fmt.Sprintf("Unblocks %d items", blocker.UnblocksCount)},
-			})
-		}
-	}
-
-	// Then fill with top recommendations
-	if len(items) < count {
-		for _, rec := range triage.Triage.Recommendations {
-			if len(items) >= count {
-				break
-			}
-			// Check if already included
-			found := false
-			for _, existing := range items {
-				if existing.ID == rec.ID {
-					found = true
-					break
-				}
-			}
-			if !found {
-				items = append(items, workItem{
-					ID:       rec.ID,
-					Title:    rec.Title,
-					Priority: rec.Priority,
-					Score:    rec.Score,
-					Type:     rec.Type,
-					Reasons:  rec.Reasons,
-				})
-			}
-		}
-	}
-
 	return items
 }
 
