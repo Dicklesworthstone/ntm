@@ -4760,3 +4760,76 @@ func TestBulkAssignWithoutPromptContextNeverQueriesCASS(t *testing.T) {
 		t.Fatalf("disabled-context ledger row = %+v, want no enrichment record", row)
 	}
 }
+func TestBulkAssignImpactFillsAvailableAgentSlotsAfterBlockers(t *testing.T) {
+	t.Parallel()
+	triage := mockTriage([]bv.TriageRecommendation{
+		{ID: "impact", Title: "Blocker also in ready queue", Status: "ready", Priority: 0},
+		{ID: "not-ready", Title: "Blocked work", Status: "blocked", Priority: 0},
+		{ID: "ready-two", Title: "First ready", Status: "ready", Priority: 1},
+		{ID: "ready-three", Title: "Second ready", Status: "open", Priority: 2},
+		{ID: "ready-four", Title: "Third ready", Status: "ready", Priority: 3},
+	}, []bv.BlockerToClear{
+		{ID: "other", Title: "Not actionable", Actionable: false, UnblocksCount: 100},
+		{ID: "impact", Title: "Unblocks several", Actionable: true, UnblocksCount: 5},
+	})
+	plan := planBulkAssignFromBV(
+		BulkAssignOptions{Strategy: "impact"}, BulkAssignDependencies{},
+		mockPanes("project", []int{1, 2, 3, 4}), triage, nil,
+	)
+	want := []string{"impact", "ready-two", "ready-three", "ready-four"}
+	if len(plan.Assignments) != len(want) || len(plan.UnassignedPanes) != 0 {
+		t.Fatalf("impact plan left ready work and agent capacity unused: %+v", plan)
+	}
+	for i, expected := range want {
+		if plan.Assignments[i].Bead != expected {
+			t.Fatalf("assignment %d = %+v, want bead %q", i, plan.Assignments[i], expected)
+		}
+	}
+	if plan.Assignments[0].Reason != "highest_unblocks (5 items)" {
+		t.Fatalf("blocker lost its priority or reason: %+v", plan.Assignments[0])
+	}
+	if triage.Triage.Recommendations[0].ID != "impact" || triage.Triage.BlockersToClear[1].ID != "impact" {
+		t.Fatal("impact selection mutated the triage evidence")
+	}
+}
+
+func TestBulkAssignImpactAndBalancedKeepDistinctRankingContracts(t *testing.T) {
+	t.Parallel()
+	candidates := bulkAssignCandidates{
+		impact: []bulkBead{
+			{ID: "low", UnblocksCount: 1, Source: bulkSourceImpact},
+			{ID: "high", UnblocksCount: 10, Source: bulkSourceImpact},
+		},
+		ready: []bulkBead{
+			{ID: "high", Status: "ready", Priority: 0, Source: bulkSourceReady},
+			{ID: "ready-a", Status: "ready", Priority: 1, Source: bulkSourceReady},
+			{ID: "ready-b", Status: "ready", Priority: 2, Source: bulkSourceReady},
+		},
+		stale: []bulkBead{
+			{ID: "stale", UpdatedAt: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), Source: bulkSourceStale},
+		},
+	}
+	for _, tc := range []struct {
+		strategy string
+		want []string
+	}{
+		{"impact", []string{"high", "low", "ready-a", "ready-b"}},
+		{"balanced", []string{"high", "stale", "low", "ready-a", "ready-b"}},
+		{"ready", []string{"high", "ready-a", "ready-b"}},
+	} {
+		t.Run(tc.strategy, func(t *testing.T) {
+			selected := selectBulkAssignBeads(tc.strategy, candidates)
+			if len(selected) != len(tc.want) {
+				t.Fatalf("%s selected %+v, want %v", tc.strategy, selected, tc.want)
+			}
+			for i, expected := range tc.want {
+				if selected[i].ID != expected {
+					t.Fatalf("%s slot %d = %+v, want %s", tc.strategy, i, selected[i], expected)
+				}
+			}
+		})
+	}
+	if candidates.impact[0].ID != "low" || candidates.ready[0].ID != "high" {
+		t.Fatal("selection reordered source evidence")
+	}
+}
