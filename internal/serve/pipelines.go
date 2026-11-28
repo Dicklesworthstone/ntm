@@ -273,6 +273,26 @@ type PipelineExecRequest struct {
 	Background bool                   `json:"background,omitempty"`
 }
 
+// decodePipelineRequest uses the same strict, lossless JSON admission rules as
+// asynchronous jobs. A misspelled dry_run or background flag must not silently
+// turn an intended preview or detached request into executable work. Reject
+// trailing JSON values as well: the operator must admit exactly one request.
+func decodePipelineRequest(body io.Reader, destination interface{}) error {
+	decoder := json.NewDecoder(body)
+	decoder.UseNumber()
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(destination); err != nil {
+		return err
+	}
+	if err := decoder.Decode(new(interface{})); err != io.EOF {
+		if err == nil {
+			return errors.New("pipeline request must contain exactly one JSON object")
+		}
+		return fmt.Errorf("pipeline request has trailing JSON data: %w", err)
+	}
+	return nil
+}
+
 // registerPipelineRoutes registers pipeline-related REST endpoints
 func (s *Server) registerPipelineRoutes(r chi.Router) {
 	r.Route("/pipelines", func(r chi.Router) {
@@ -372,9 +392,7 @@ func (s *Server) handleRunPipeline(w http.ResponseWriter, r *http.Request) {
 	reqID := requestIDFromContext(r.Context())
 
 	var req PipelineRunRequest
-	decoder := json.NewDecoder(r.Body)
-	decoder.UseNumber()
-	if err := decoder.Decode(&req); err != nil {
+	if err := decodePipelineRequest(r.Body, &req); err != nil {
 		writeErrorResponse(w, http.StatusBadRequest, ErrCodeBadRequest, "invalid request body", nil, reqID)
 		return
 	}
@@ -439,9 +457,7 @@ func (s *Server) handleExecPipeline(w http.ResponseWriter, r *http.Request) {
 	reqID := requestIDFromContext(r.Context())
 
 	var req PipelineExecRequest
-	decoder := json.NewDecoder(r.Body)
-	decoder.UseNumber()
-	if err := decoder.Decode(&req); err != nil {
+	if err := decodePipelineRequest(r.Body, &req); err != nil {
 		writeErrorResponse(w, http.StatusBadRequest, ErrCodeBadRequest, "invalid request body", nil, reqID)
 		return
 	}
@@ -869,7 +885,7 @@ func (s *Server) handleValidatePipeline(w http.ResponseWriter, r *http.Request) 
 	reqID := requestIDFromContext(r.Context())
 
 	var req PipelineValidateRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodePipelineRequest(r.Body, &req); err != nil {
 		writeErrorResponse(w, http.StatusBadRequest, ErrCodeBadRequest, "invalid request body", nil, reqID)
 		return
 	}
