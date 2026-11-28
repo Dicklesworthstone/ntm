@@ -99,6 +99,11 @@ const (
 type Client struct {
 	Remote string // "user@host" or empty for local
 
+	// Binary, when non-empty, overrides BinaryPath() for local tmux invocations
+	// executed through this client. Production callers leave it empty; tests can
+	// inject a per-test stub binary without mutating NTM_TMUX_BINARY or PATH.
+	Binary string
+
 	// MaxSendDelay, when > 0, caps internal send/verification/composer-clear
 	// pacing waits on this client. Production callers leave it zero to use the
 	// full TUI timing budgets; stub-tmux tests can cap it (e.g. 2ms) without
@@ -232,6 +237,15 @@ func BinaryPath() string {
 	return tmuxBinaryPath
 }
 
+func (c *Client) binaryPath() string {
+	if c != nil {
+		if override := strings.TrimSpace(c.Binary); override != "" {
+			return override
+		}
+	}
+	return BinaryPath()
+}
+
 func resolveInstalledTmuxBinaryPath() string {
 	if path := findInstalledTmuxBinaryPath(); path != "" {
 		return path
@@ -302,7 +316,7 @@ func (c *Client) RunContext(ctx context.Context, args ...string) (string, error)
 	var out string
 	var err error
 	if c.Remote == "" {
-		out, err = runLocalContext(ctx, args...)
+		out, err = c.runLocalContext(ctx, args...)
 	} else {
 		// Remote execution via ssh
 		remoteCmd := buildRemoteShellCommand("tmux", args...)
@@ -441,11 +455,11 @@ func buildRemoteShellCommand(command string, args ...string) string {
 	return strings.Join(parts, " ")
 }
 
-func runLocalContext(ctx context.Context, args ...string) (string, error) {
+func (c *Client) runLocalContext(ctx context.Context, args ...string) (string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	binary := BinaryPath()
+	binary := c.binaryPath()
 	cmd := exec.CommandContext(ctx, binary, args...)
 	cmd.WaitDelay = 2 * time.Second
 	var stdout, stderr bytes.Buffer
@@ -718,7 +732,7 @@ func isPaneInputCommand(args []string) bool {
 // IsInstalled checks if tmux is available on the target host
 func (c *Client) IsInstalled() bool {
 	if c.Remote == "" {
-		return binaryExists(BinaryPath())
+		return binaryExists(c.binaryPath())
 	}
 	// Check remote
 	err := c.RunSilent("-V")
@@ -955,6 +969,20 @@ func (c *Client) runPaneMutationIfCurrentContext(ctx context.Context, target str
 		return fmt.Errorf("pane %s: %w", target, ErrPaneIdentityChanged)
 	}
 	return nil
+}
+
+// WaitForPaneProcessStartContext waits until the same non-shell process is
+// observed in the pane twice in succession on this client.
+func (c *Client) WaitForPaneProcessStartContext(ctx context.Context, session, paneID string) (Pane, error) {
+	return waitForPaneProcessStartContext(
+		ctx,
+		session,
+		paneID,
+		defaultPaneProcessStartTimeout,
+		PaneProcessStartPoll,
+		paneProcessStableObservations,
+		c.GetPanesContext,
+	)
 }
 
 // ApplyTiledLayout applies tiled layout to all windows

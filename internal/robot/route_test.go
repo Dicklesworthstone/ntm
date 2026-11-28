@@ -17,73 +17,66 @@ import (
 	"github.com/Dicklesworthstone/ntm/tests/testutil"
 )
 
-func TestParseExcludePanes(t *testing.T) {
+func TestResolveRouteExcludeOptions(t *testing.T) {
 	t.Parallel()
-	tests := []struct {
-		name    string
-		input   string
-		want    []int
-		wantErr bool
-	}{
-		{
-			name:    "empty string",
-			input:   "",
-			want:    nil,
-			wantErr: false,
-		},
-		{
-			name:    "single pane",
-			input:   "1",
-			want:    []int{1},
-			wantErr: false,
-		},
-		{
-			name:    "multiple panes",
-			input:   "1,2,3",
-			want:    []int{1, 2, 3},
-			wantErr: false,
-		},
-		{
-			name:    "with spaces",
-			input:   "1, 2, 3",
-			want:    []int{1, 2, 3},
-			wantErr: false,
-		},
-		{
-			name:    "invalid pane",
-			input:   "1,abc,3",
-			want:    nil,
-			wantErr: true,
-		},
-		{
-			name:    "empty parts",
-			input:   "1,,3",
-			want:    []int{1, 3},
-			wantErr: false,
-		},
+
+	agents := []ScoredAgent{
+		{PaneID: "%1", WindowIndex: 1, PaneIndex: 0, AgentType: "cc"},
+		{PaneID: "%2", WindowIndex: 2, PaneIndex: 0, AgentType: "cc"},
+		{PaneID: "%3", WindowIndex: 2, PaneIndex: 1, AgentType: "cod"},
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			got, err := ParseExcludePanes(tt.input)
-			if (err != nil) != tt.wantErr {
-				t.Errorf("ParseExcludePanes() error = %v, wantErr %v", err, tt.wantErr)
-				return
-			}
-			if !tt.wantErr {
-				if len(got) != len(tt.want) {
-					t.Errorf("ParseExcludePanes() = %v, want %v", got, tt.want)
-					return
-				}
-				for i, v := range got {
-					if v != tt.want[i] {
-						t.Errorf("ParseExcludePanes()[%d] = %d, want %d", i, v, tt.want[i])
-					}
-				}
-			}
-		})
-	}
+	t.Run("window.pane excludes only matching physical pane", func(t *testing.T) {
+		t.Parallel()
+		parsed, err := parseRouteExcludeSelectors([]string{"2.0"})
+		if err != nil {
+			t.Fatalf("parseRouteExcludeSelectors(2.0): %v", err)
+		}
+		resolved := resolveRouteExcludeOptions(RouteOptions{ExcludePaneSelectors: []string{"2.0"}}, parsed, agents)
+		after := ExcludePanes(agents, resolved.ExcludePanes, resolved.ExcludePaneIDs)
+		if len(after) != 2 || after[0].PaneID != "%1" || after[1].PaneID != "%3" {
+			t.Fatalf("2.0 should exclude only %%2 leaving [%%1 %%3], got %+v", after)
+		}
+		if key := routingStateFilterKey(resolved); !strings.Contains(key, "exclude_ids=%2") {
+			t.Fatalf("filter key = %q, want exclude_ids=%%2", key)
+		}
+	})
+
+	t.Run("pane ID and bare index combine without duplicates", func(t *testing.T) {
+		t.Parallel()
+		parsed, err := parseRouteExcludeSelectors([]string{"%1", "1"})
+		if err != nil {
+			t.Fatalf("parseRouteExcludeSelectors(%%1, 1): %v", err)
+		}
+		resolved := resolveRouteExcludeOptions(RouteOptions{ExcludePaneSelectors: []string{"%1", "1"}}, parsed, agents)
+		after := ExcludePanes(agents, resolved.ExcludePanes, resolved.ExcludePaneIDs)
+		if len(after) != 1 || after[0].PaneID != "%2" {
+			t.Fatalf("%%1,1 should exclude %%1 and pane index 1 (%%3) leaving [%%2], got %+v", after)
+		}
+	})
+
+	t.Run("unmatched W.P preserves deduplicated routing filter key", func(t *testing.T) {
+		t.Parallel()
+		parsed, err := parseRouteExcludeSelectors([]string{"9.0", "9.0"})
+		if err != nil {
+			t.Fatalf("parseRouteExcludeSelectors(9.0, 9.0): %v", err)
+		}
+		resolved := resolveRouteExcludeOptions(RouteOptions{ExcludePaneSelectors: []string{"9.0", "9.0"}}, parsed, agents)
+		if key := routingStateFilterKey(resolved); key != "type=;exclude=;exclude_selectors=9.0" {
+			t.Fatalf("filter key = %q, want type=;exclude=;exclude_selectors=9.0", key)
+		}
+	})
+
+	t.Run("malformed selector rejected", func(t *testing.T) {
+		t.Parallel()
+		if _, err := parseRouteExcludeSelectors([]string{"abc"}); err == nil {
+			t.Fatal("expected error for malformed selector")
+		}
+		out, code := GetRoute(RouteOptions{Session: "demo", ExcludePaneSelectors: []string{"abc"}})
+		if code != 1 || out.ErrorCode != ErrCodeInvalidFlag {
+			t.Fatalf("GetRoute invalid exclude = code %d errCode %q, want 1 / INVALID_FLAG", code, out.ErrorCode)
+		}
+	})
 }
 
 // The transport supplies two physical panes with the same window-local

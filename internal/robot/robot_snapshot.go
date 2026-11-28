@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Dicklesworthstone/ntm/internal/agent"
 	"github.com/Dicklesworthstone/ntm/internal/agentmail"
 	"github.com/Dicklesworthstone/ntm/internal/alerts"
 	"github.com/Dicklesworthstone/ntm/internal/bv"
@@ -1319,7 +1320,10 @@ func replayAllRetainedAttentionEvents(feed *AttentionFeed) ([]AttentionEvent, in
 	for page := 0; page < maxExtraPages && len(events) > 0 && events[len(events)-1].Cursor < newestCursor; page++ {
 		lastCursor := events[len(events)-1].Cursor
 		more, nextNewest, pageErr := feed.Replay(lastCursor, pageLimit)
-		if pageErr != nil || len(more) == 0 {
+		if pageErr != nil {
+			return nil, stats.OldestCursor, stats.NewestCursor, pageErr
+		}
+		if len(more) == 0 {
 			break
 		}
 		if nextNewest > newestCursor {
@@ -1333,9 +1337,9 @@ func replayAllRetainedAttentionEvents(feed *AttentionFeed) ([]AttentionEvent, in
 	oldestCursor := stats.OldestCursor
 	if len(events) > 0 {
 		oldestCursor = events[0].Cursor
-		if last := events[len(events)-1].Cursor; last > newestCursor {
-			newestCursor = last
-		}
+		// Never advance newestCursor past the last event actually replayed, or
+		// callers following --since-cursor=<newestCursor> would skip un-replayed tail events.
+		newestCursor = events[len(events)-1].Cursor
 	}
 	return events, oldestCursor, newestCursor, nil
 }
@@ -1673,16 +1677,13 @@ func buildSwarmSnapshotPlan(cfg *config.Config, fallbackTotalAgents int) SwarmSn
 }
 
 func parseSwarmSessionName(name string) (string, bool) {
-	switch {
-	case strings.HasPrefix(name, "cc_agents_"):
-		return "cc", true
-	case strings.HasPrefix(name, "cod_agents_"):
-		return "cod", true
-	case strings.HasPrefix(name, "gmi_agents_"):
-		return "gmi", true
-	default:
-		return "", false
+	for _, spec := range agent.AllHarnesses() {
+		prefix := string(spec.Type) + "_agents_"
+		if strings.HasPrefix(name, prefix) {
+			return string(spec.Type), true
+		}
 	}
+	return "", false
 }
 
 // PrintSnapshotWithOptions outputs snapshot with pagination options.

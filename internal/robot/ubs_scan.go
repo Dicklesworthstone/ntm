@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
+	"github.com/Dicklesworthstone/ntm/internal/config"
 	"github.com/Dicklesworthstone/ntm/internal/scanner"
 )
 
@@ -25,6 +27,7 @@ type UBSScanOptions struct {
 	Limit            int
 	Severity         string
 	FilterFile       string
+	BaseConfig       *config.ScannerConfig
 }
 
 // UBSScanSummary summarizes totals and health for --robot-ubs-scan.
@@ -51,6 +54,86 @@ type UBSScanOutput struct {
 }
 
 const defaultUBSTriagePreviewLimit = 10
+
+// findProjectScannerConfigDir walks upward from startDir looking for a repo
+// .ntm.yaml or .ntm.yml so scans targeting nested files or subdirectories pick
+// up the project-root scanner config (including custom ubs_path).
+// Traversal stops at the repository root (.git file or directory) and never
+// trusts temp roots (/tmp, /var/tmp, os.TempDir()) or ascends into $HOME from
+// a descendant so unrelated or world-writable directories cannot hijack scanner
+// config. Returns "" when startDir itself is a world-writable temp root.
+func findProjectScannerConfigDir(startDir string) string {
+	dir := filepath.Clean(startDir)
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	canonicalDir := dir
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil && resolved != "" {
+		canonicalDir = filepath.Clean(resolved)
+	}
+
+	blockedTempRoots := make(map[string]struct{}, 6)
+	addPathVariants := func(dst map[string]struct{}, p string) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		clean := filepath.Clean(p)
+		dst[clean] = struct{}{}
+		if resolved, err := filepath.EvalSymlinks(clean); err == nil && resolved != "" {
+			dst[filepath.Clean(resolved)] = struct{}{}
+		}
+	}
+	addPathVariants(blockedTempRoots, os.TempDir())
+	if runtime.GOOS != "windows" {
+		addPathVariants(blockedTempRoots, "/tmp")
+		addPathVariants(blockedTempRoots, "/var/tmp")
+	}
+
+	isInSet := func(set map[string]struct{}, p string) bool {
+		if _, ok := set[p]; ok {
+			return true
+		}
+		if resolved, err := filepath.EvalSymlinks(p); err == nil && resolved != "" {
+			_, ok := set[filepath.Clean(resolved)]
+			return ok
+		}
+		return false
+	}
+
+	// Never load .ntm.yaml directly from a shared temp root (e.g. --scan-file /tmp/foo.go).
+	if isInSet(blockedTempRoots, dir) || isInSet(blockedTempRoots, canonicalDir) {
+		return ""
+	}
+
+	blockedAncestors := make(map[string]struct{}, len(blockedTempRoots)+2)
+	for k := range blockedTempRoots {
+		blockedAncestors[k] = struct{}{}
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		addPathVariants(blockedAncestors, home)
+	}
+
+	// Walk the canonical directory hierarchy so symlinks under /tmp or $HOME
+	// pointing into a real repository still discover the repo-root .ntm.yaml.
+	dir = canonicalDir
+	origin := canonicalDir
+	for {
+		for _, name := range []string{".ntm.yaml", ".ntm.yml"} {
+			if info, err := os.Stat(filepath.Join(dir, name)); err == nil && !info.IsDir() {
+				return dir
+			}
+		}
+		if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
+			return origin
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir || isInSet(blockedAncestors, parent) {
+			return origin
+		}
+		dir = parent
+	}
+}
 
 // GetUBSScan executes a full or incremental UBS scan and returns a structured robot envelope.
 func GetUBSScan(ctx context.Context, opts UBSScanOptions) (*UBSScanOutput, error) {
@@ -174,7 +257,23 @@ func GetUBSScan(ctx context.Context, opts UBSScanOptions) (*UBSScanOutput, error
 		}
 	}
 
-	sc, err := scanner.New()
+	projectRoot := absTarget
+	if mode == "file" {
+		projectRoot = filepath.Dir(absTarget)
+	}
+	configDir := findProjectScannerConfigDir(projectRoot)
+	scanCfg, cfgErr := config.LoadProjectScannerConfig(configDir, opts.BaseConfig)
+	if cfgErr != nil {
+		out := emptyEnvelope(mode, absTarget)
+		out.RobotResponse = NewErrorResponse(
+			fmt.Errorf("loading scanner config: %w", cfgErr),
+			ErrCodeInvalidFlag,
+			"Fix the scanner configuration in .ntm.yaml or config.toml.",
+		)
+		out.Meta = meta.WithExitCode(1)
+		return out, nil
+	}
+	sc, err := scanner.NewScannerWithConfig(scanCfg)
 	if err != nil {
 		out := emptyEnvelope(mode, absTarget)
 		if errors.Is(err, scanner.ErrNotInstalled) {
@@ -195,9 +294,30 @@ func GetUBSScan(ctx context.Context, opts UBSScanOptions) (*UBSScanOutput, error
 		return out, nil
 	}
 
-	hasModifiers := len(opts.Languages) > 0 ||
-		len(opts.ExcludeLanguages) > 0 ||
-		opts.Timeout > 0 ||
+	languages := append([]string(nil), opts.Languages...)
+	excludeLanguages := append([]string(nil), opts.ExcludeLanguages...)
+	timeout := opts.Timeout
+	if scanCfg != nil {
+		if len(languages) == 0 {
+			if len(scanCfg.Tools.Enabled) > 0 {
+				languages = append([]string(nil), scanCfg.Tools.Enabled...)
+			} else if len(scanCfg.Defaults.Languages) > 0 {
+				languages = append([]string(nil), scanCfg.Defaults.Languages...)
+			}
+		}
+		if len(excludeLanguages) == 0 && len(scanCfg.Tools.Disabled) > 0 {
+			excludeLanguages = append([]string(nil), scanCfg.Tools.Disabled...)
+		}
+		if timeout <= 0 && strings.TrimSpace(scanCfg.Defaults.Timeout) != "" {
+			if d, parseErr := time.ParseDuration(strings.TrimSpace(scanCfg.Defaults.Timeout)); parseErr == nil && d > 0 {
+				timeout = d
+			}
+		}
+	}
+
+	hasModifiers := len(languages) > 0 ||
+		len(excludeLanguages) > 0 ||
+		timeout > 0 ||
 		opts.FailOnWarning
 
 	var result *scanner.ScanResult
@@ -214,13 +334,13 @@ func GetUBSScan(ctx context.Context, opts UBSScanOptions) (*UBSScanOutput, error
 		}
 	} else {
 		scanOpts := scanner.DefaultOptions()
-		scanOpts.Languages = opts.Languages
-		scanOpts.ExcludeLanguages = opts.ExcludeLanguages
+		scanOpts.Languages = languages
+		scanOpts.ExcludeLanguages = excludeLanguages
 		scanOpts.FailOnWarning = opts.FailOnWarning
 		scanOpts.StagedOnly = mode == "staged"
 		scanOpts.DiffOnly = mode == "diff"
-		if opts.Timeout > 0 {
-			scanOpts.Timeout = opts.Timeout
+		if timeout > 0 {
+			scanOpts.Timeout = timeout
 		}
 		result, err = sc.Scan(ctx, absTarget, scanOpts)
 	}

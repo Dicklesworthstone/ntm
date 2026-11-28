@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"time"
 
 	"github.com/Dicklesworthstone/ntm/internal/integrations/rano"
@@ -16,9 +17,10 @@ import (
 
 // RanoStatsOptions configures the --robot-rano-stats command.
 type RanoStatsOptions struct {
-	Panes    []int  // pane indices to include (empty = all non-control panes)
-	Window   string // time window (e.g., 5m, 1h)
-	Database string // rano observer database ([integrations.rano] sqlite_path); empty = rano's default
+	PaneSelectors []string // N, W.P, or %N selectors (takes precedence over legacy Panes)
+	Panes         []int    // legacy bare pane indices to include (empty = all non-control panes)
+	Window        string   // time window (e.g., 5m, 1h)
+	Database      string   // rano observer database ([integrations.rano] sqlite_path); empty = rano's default
 }
 
 // RanoStatsOutput represents the response from --robot-rano-stats.
@@ -36,7 +38,8 @@ type RanoStatsOutput struct {
 
 // RanoStatsQuery captures request parameters.
 type RanoStatsQuery struct {
-	PanesRequested []int `json:"panes_requested,omitempty"`
+	PanesRequested []int    `json:"panes_requested,omitempty"`
+	PaneSelectors  []string `json:"pane_selectors,omitempty"`
 }
 
 // RanoPaneStats aggregates a pane's recorded connection events. rano records
@@ -85,14 +88,25 @@ func GetRanoStats(opts RanoStatsOptions) (*RanoStatsOutput, error) {
 }
 
 func getRanoStats(opts RanoStatsOptions, adapter ranoStatsAdapter, pidMap ranoStatsPIDMap,
-	collectTargets func(context.Context, []int) (map[string]tmux.Pane, error),
+	collectTargets func(context.Context, []tmux.PaneSelector) (map[string]tmux.Pane, error),
 ) (*RanoStatsOutput, error) {
+	query := buildRanoStatsQuery(opts)
+	selectors, selErr := parseRanoStatsSelectors(opts)
+	if selErr != nil {
+		return &RanoStatsOutput{
+			RobotResponse: NewErrorResponse(selErr, ErrCodeInvalidFlag, "Use comma-separated N, W.P, or %N pane selectors (e.g., --panes=1,2.0,%7)"),
+			Window:        opts.Window,
+			Query:         query,
+			Panes:         map[string]RanoPaneStats{},
+		}, nil
+	}
+
 	window, err := normalizeRanoWindow(opts.Window)
 	if err != nil {
 		return &RanoStatsOutput{
 			RobotResponse: NewErrorResponse(err, ErrCodeInvalidFlag, "Invalid --rano-window (use 5m, 1h, etc.)"),
 			Window:        opts.Window,
-			Query:         RanoStatsQuery{PanesRequested: opts.Panes},
+			Query:         query,
 			Panes:         map[string]RanoPaneStats{},
 		}, nil
 	}
@@ -105,7 +119,7 @@ func getRanoStats(opts RanoStatsOptions, adapter ranoStatsAdapter, pidMap ranoSt
 		return &RanoStatsOutput{
 			RobotResponse: NewErrorResponse(err, ErrCodeInternalError, "Failed to check rano availability"),
 			Window:        window,
-			Query:         RanoStatsQuery{PanesRequested: opts.Panes},
+			Query:         query,
 			Panes:         map[string]RanoPaneStats{},
 		}, nil
 	}
@@ -118,7 +132,7 @@ func getRanoStats(opts RanoStatsOptions, adapter ranoStatsAdapter, pidMap ranoSt
 				"Install rano and ensure it is on PATH",
 			),
 			Window: window,
-			Query:  RanoStatsQuery{PanesRequested: opts.Panes},
+			Query:  query,
 			Panes:  map[string]RanoPaneStats{},
 		}, nil
 	}
@@ -130,7 +144,7 @@ func getRanoStats(opts RanoStatsOptions, adapter ranoStatsAdapter, pidMap ranoSt
 				"Update rano to a compatible version",
 			),
 			Window: window,
-			Query:  RanoStatsQuery{PanesRequested: opts.Panes},
+			Query:  query,
 			Panes:  map[string]RanoPaneStats{},
 		}, nil
 	}
@@ -142,7 +156,7 @@ func getRanoStats(opts RanoStatsOptions, adapter ranoStatsAdapter, pidMap ranoSt
 				"Run rano status and check its database; same-user observation does not require CAP_NET_ADMIN",
 			),
 			Window: window,
-			Query:  RanoStatsQuery{PanesRequested: opts.Panes},
+			Query:  query,
 			Panes:  map[string]RanoPaneStats{},
 		}, nil
 	}
@@ -154,18 +168,18 @@ func getRanoStats(opts RanoStatsOptions, adapter ranoStatsAdapter, pidMap ranoSt
 				"Ensure /proc is accessible for PID mapping",
 			),
 			Window: window,
-			Query:  RanoStatsQuery{PanesRequested: opts.Panes},
+			Query:  query,
 			Panes:  map[string]RanoPaneStats{},
 		}, nil
 	}
 
 	// Build pane filter map (keys are pane identity strings).
-	targets, err := collectTargets(ctx, opts.Panes)
+	targets, err := collectTargets(ctx, selectors)
 	if err != nil {
 		return &RanoStatsOutput{
 			RobotResponse: NewErrorResponse(err, ErrCodeInternalError, "Failed to list tmux panes"),
 			Window:        window,
-			Query:         RanoStatsQuery{PanesRequested: opts.Panes},
+			Query:         query,
 			Panes:         map[string]RanoPaneStats{},
 		}, nil
 	}
@@ -175,7 +189,7 @@ func getRanoStats(opts RanoStatsOptions, adapter ranoStatsAdapter, pidMap ranoSt
 		return &RanoStatsOutput{
 			RobotResponse: NewErrorResponse(err, ErrCodeInternalError, "Failed to refresh PID map"),
 			Window:        window,
-			Query:         RanoStatsQuery{PanesRequested: opts.Panes},
+			Query:         query,
 			Panes:         map[string]RanoPaneStats{},
 		}, nil
 	}
@@ -193,7 +207,7 @@ func getRanoStats(opts RanoStatsOptions, adapter ranoStatsAdapter, pidMap ranoSt
 		return &RanoStatsOutput{
 			RobotResponse: NewErrorResponse(err, code, hint),
 			Window:        window,
-			Query:         RanoStatsQuery{PanesRequested: opts.Panes},
+			Query:         query,
 			Panes:         map[string]RanoPaneStats{},
 			Database:      database,
 		}, nil
@@ -212,7 +226,7 @@ func getRanoStats(opts RanoStatsOptions, adapter ranoStatsAdapter, pidMap ranoSt
 	return &RanoStatsOutput{
 		RobotResponse:      NewRobotResponse(true),
 		Window:             window,
-		Query:              RanoStatsQuery{PanesRequested: opts.Panes},
+		Query:              query,
 		Panes:              panes,
 		Total:              total,
 		Database:           database,
@@ -242,15 +256,88 @@ func normalizeRanoWindow(window string) (string, error) {
 	return window, nil
 }
 
-func collectRanoTargetPanes(ctx context.Context, panesFilter []int) (map[string]tmux.Pane, error) {
+func buildRanoStatsQuery(opts RanoStatsOptions) RanoStatsQuery {
+	if len(opts.PaneSelectors) > 0 {
+		q := RanoStatsQuery{
+			PaneSelectors: append([]string(nil), opts.PaneSelectors...),
+		}
+		numericOnly := make([]int, 0, len(opts.PaneSelectors))
+		allNumeric := true
+		for _, raw := range opts.PaneSelectors {
+			parsed, err := tmux.ParsePaneSelector(raw)
+			if err != nil || parsed.Kind != tmux.PaneSelectorPaneIndex {
+				allNumeric = false
+				break
+			}
+			numericOnly = append(numericOnly, parsed.Index)
+		}
+		if allNumeric {
+			q.PanesRequested = numericOnly
+		}
+		return q
+	}
+	if len(opts.Panes) > 0 {
+		return RanoStatsQuery{PanesRequested: append([]int(nil), opts.Panes...)}
+	}
+	return RanoStatsQuery{}
+}
+
+func parseRanoStatsSelectors(opts RanoStatsOptions) ([]tmux.PaneSelector, error) {
+	if len(opts.PaneSelectors) > 0 {
+		selectors := make([]tmux.PaneSelector, 0, len(opts.PaneSelectors))
+		for _, raw := range opts.PaneSelectors {
+			parsed, err := tmux.ParsePaneSelector(raw)
+			if err != nil {
+				return nil, err
+			}
+			selectors = append(selectors, parsed)
+		}
+		return selectors, nil
+	}
+	if len(opts.Panes) > 0 {
+		selectors := make([]tmux.PaneSelector, 0, len(opts.Panes))
+		for _, idx := range opts.Panes {
+			if idx < 0 {
+				return nil, fmt.Errorf("pane index must be non-negative, got %d", idx)
+			}
+			parsed, err := tmux.ParsePaneSelector(strconv.Itoa(idx))
+			if err != nil {
+				return nil, err
+			}
+			selectors = append(selectors, parsed)
+		}
+		return selectors, nil
+	}
+	return nil, nil
+}
+
+func ranoPaneMatchesSelectors(pane tmux.Pane, selectors []tmux.PaneSelector) bool {
+	if len(selectors) == 0 {
+		return true
+	}
+	for _, sel := range selectors {
+		switch sel.Kind {
+		case tmux.PaneSelectorID:
+			if pane.ID == sel.PaneID {
+				return true
+			}
+		case tmux.PaneSelectorWindowPane:
+			if pane.WindowIndex == sel.WindowIndex && pane.Index == sel.PaneIndex {
+				return true
+			}
+		case tmux.PaneSelectorPaneIndex:
+			if pane.Index == sel.Index {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func collectRanoTargetPanes(ctx context.Context, selectors []tmux.PaneSelector) (map[string]tmux.Pane, error) {
 	sessions, err := tmux.ListSessionsContext(ctx)
 	if err != nil {
 		return nil, err
-	}
-
-	filter := make(map[int]bool)
-	for _, idx := range panesFilter {
-		filter[idx] = true
 	}
 
 	targets := make(map[string]tmux.Pane)
@@ -265,7 +352,7 @@ func collectRanoTargetPanes(ctx context.Context, panesFilter []int) (map[string]
 			if !ranoAgentPane(pane) {
 				continue
 			}
-			if len(filter) > 0 && !filter[pane.Index] {
+			if !ranoPaneMatchesSelectors(pane, selectors) {
 				continue
 			}
 			key := paneIdentityKey(pane, sess.Name)
@@ -281,6 +368,9 @@ func paneIdentityKey(pane tmux.Pane, session string) string {
 	}
 	if pane.Title != "" {
 		return pane.Title
+	}
+	if pane.WindowIndex > 0 {
+		return fmt.Sprintf("%s:%d.%d", session, pane.WindowIndex, pane.Index)
 	}
 	return fmt.Sprintf("%s:%d", session, pane.Index)
 }

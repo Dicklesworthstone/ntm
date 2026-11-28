@@ -301,10 +301,9 @@ func DetectIdleAgents(store *assignment.AssignmentStore, panes []tmux.Pane, filt
 	var idle []IdleAgent
 	for _, pane := range panes {
 		winPaneKey := fmt.Sprintf("%d.%d", pane.WindowIndex, pane.Index)
-		isBusy := (pane.ID != "" && busyByKey[pane.ID]) || busyByKey[winPaneKey]
-		if !isBusy && paneIndexCounts[pane.Index] == 1 {
-			isBusy = busyByBareIndex[pane.Index]
-		}
+		// Fail closed on legacy bare-index active assignments across windows so an
+		// untyped legacy lease never marks a busy pane idle for double-assignment.
+		isBusy := (pane.ID != "" && busyByKey[pane.ID]) || busyByKey[winPaneKey] || busyByBareIndex[pane.Index]
 		if isBusy {
 			continue
 		}

@@ -50,6 +50,7 @@ type ScrollbackConfig struct {
 	MaxSizeMB int
 	// Timeout is the capture timeout (default 30s)
 	Timeout time.Duration
+	client  *tmux.Client
 }
 
 // CaptureScrollback captures scrollback from a tmux pane with optional compression.
@@ -73,7 +74,11 @@ func CaptureScrollbackContext(ctx context.Context, session, paneID string, confi
 	_ = session
 
 	// Capture pane output
-	content, err := tmux.CapturePaneOutputContext(ctx, paneID, config.Lines)
+	client := config.client
+	if client == nil {
+		client = tmux.DefaultClient
+	}
+	content, err := client.CapturePaneOutputContext(ctx, paneID, config.Lines)
 	if err != nil {
 		return nil, fmt.Errorf("capturing pane output: %w", err)
 	}
@@ -301,6 +306,9 @@ func (s *Storage) LoadPaneScrollback(sessionName, checkpointID string, pane Pane
 
 // captureScrollbackEnhanced captures scrollback with compression support.
 func (c *Capturer) captureScrollbackEnhanced(cp *Checkpoint, config ScrollbackConfig) error {
+	if config.client == nil {
+		config.client = c.tmuxClient()
+	}
 	for i := range cp.Session.Panes {
 		pane := &cp.Session.Panes[i]
 

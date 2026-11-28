@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -174,12 +175,40 @@ func populateSwarmLabList(out *SwarmLabOutput, opts SwarmLabOptions) error {
 	return nil
 }
 
+const maxSwarmLabFileBytes = 10 << 20 // 10 MiB cap for baseline/corpus JSON files
+
+func readBoundedSwarmLabFile(path string, maxBytes int64) ([]byte, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%q is not a regular file", path)
+	}
+	if info.Size() > maxBytes {
+		return nil, fmt.Errorf("%q exceeds %d-byte limit", path, maxBytes)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("%q exceeds %d-byte limit", path, maxBytes)
+	}
+	return data, nil
+}
+
 func loadBaselineExperimentArtifact(path string) (*swarm.SyntheticExperimentArtifact, error) {
 	path = strings.TrimSpace(path)
 	if path == "" {
 		return nil, nil
 	}
-	data, err := os.ReadFile(path)
+	data, err := readBoundedSwarmLabFile(path, maxSwarmLabFileBytes)
 	if err != nil {
 		return nil, fmt.Errorf("read baseline %q: %w", path, err)
 	}
@@ -411,7 +440,7 @@ func populateSwarmLabCorpus(ctx context.Context, out *SwarmLabOutput, opts Swarm
 	}
 	var corpus swarm.OverloadRegressionCorpus
 	if path := strings.TrimSpace(opts.CorpusFile); path != "" {
-		raw, err := os.ReadFile(path)
+		raw, err := readBoundedSwarmLabFile(path, maxSwarmLabFileBytes)
 		if err != nil {
 			return fmt.Errorf("read corpus file %q: %w", path, err)
 		}
@@ -430,9 +459,6 @@ func populateSwarmLabCorpus(ctx context.Context, out *SwarmLabOutput, opts Swarm
 	}
 
 	artifactRoot := strings.TrimSpace(opts.ArtifactDir)
-	if artifactRoot == "" {
-		artifactRoot = filepath.Join(os.TempDir(), "ntm-swarm-lab-corpus")
-	}
 
 	includeOptIn := opts.IncludeOptIn || gate == swarm.SyntheticExperimentGateBenchmark || gate == swarm.SyntheticExperimentGateLoad
 	summary, err := swarm.RunOverloadRegressionCorpus(ctx, corpus, swarm.OverloadRegressionOptions{

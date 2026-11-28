@@ -1778,6 +1778,73 @@ func TestDispatchSmartRestartPromptDoesNotActuateBeforeReadyOrDuringDryRun(t *te
 	}
 }
 
+func dispatchSmartRestartPrompt(
+	ctx context.Context,
+	sessionName string,
+	windowIndex int,
+	paneIndex int,
+	agentType string,
+	ready bool,
+	opts SmartRestartOptions,
+) (PromptDeliveryOutcome, error) {
+	return dispatchSmartRestartPromptWithPane(ctx, sessionName, windowIndex, paneIndex, agentType, nil, ready, opts)
+}
+
+func TestDispatchSmartRestartPromptWithPaneOverridesStaleUserType(t *testing.T) {
+	var delivered dispatchsvc.Delivery
+	service, _, err := newRobotDispatchService(
+		redaction.Config{Mode: redaction.ModeOff},
+		dispatchsvc.DelivererFunc(func(_ context.Context, delivery dispatchsvc.Delivery) error {
+			delivered = delivery
+			return nil
+		}),
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("newRobotDispatchService: %v", err)
+	}
+	stalePane := &tmux.Pane{
+		ID:          "%9",
+		WindowIndex: 7,
+		Index:       3,
+		Type:        tmux.AgentUser,
+	}
+	outcome, err := dispatchSmartRestartPromptWithPane(context.Background(), "proj", 7, 3, "codex", stalePane, true, SmartRestartOptions{
+		Prompt:         "continue task",
+		promptDispatch: service,
+	})
+	if err != nil {
+		t.Fatalf("dispatchSmartRestartPromptWithPane: %v", err)
+	}
+	if outcome.Status != PromptDeliveryDelivered || outcome.Delivered != 1 {
+		t.Fatalf("outcome = %+v, want delivered", outcome)
+	}
+	if delivered.Target.AgentType != tmux.AgentCodex {
+		t.Fatalf("delivered.Target.AgentType = %q, want %q", delivered.Target.AgentType, tmux.AgentCodex)
+	}
+	if delivered.Target.Pane.ID != "%9" {
+		t.Fatalf("delivered.Target.Pane.ID = %q, want %%9", delivered.Target.Pane.ID)
+	}
+}
+
+func TestDispatchSmartRestartPromptGuardRefusalPopulatesCountsAndCode(t *testing.T) {
+	origGuard := sendCommandGuard
+	t.Cleanup(func() { sendCommandGuard = origGuard })
+	sendCommandGuard = func(context.Context, string, string, []tmux.Pane) error {
+		return fmt.Errorf("%w: blocked destructive test command", ErrSendCommandBlocked)
+	}
+
+	outcome, err := dispatchSmartRestartPromptWithPane(context.Background(), "proj", 2, 4, "cc", nil, true, SmartRestartOptions{
+		Prompt: "rm -rf /",
+	})
+	if !errors.Is(err, ErrSendCommandBlocked) {
+		t.Fatalf("guard refusal error = %v, want ErrSendCommandBlocked", err)
+	}
+	if outcome.Status != PromptDeliveryBlocked || outcome.Blocked != 1 || outcome.DispatchCode != ErrCodeDestructiveCommandBlocked {
+		t.Fatalf("guard refusal outcome = %+v, want blocked=1 code=%s", outcome, ErrCodeDestructiveCommandBlocked)
+	}
+}
+
 func TestExecuteRestartReportsRequestedPromptOutcome(t *testing.T) {
 	expectedTarget := dispatchsvc.Target{Ref: tmux.PaneRef{WindowIndex: 2, PaneIndex: 4}}
 	expectedReceipt := dispatchsvc.Receipt{Target: expectedTarget, Status: dispatchsvc.ReceiptDelivered}

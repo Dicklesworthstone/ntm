@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/Dicklesworthstone/ntm/internal/agent"
@@ -87,9 +88,10 @@ type DiagnoseRecommendation struct {
 
 // DiagnoseOptions configures the diagnose output
 type DiagnoseOptions struct {
-	Session string // session name (required)
-	Pane    int    // specific pane to diagnose (-1 for all)
-	Fix     bool   // attempt auto-fix
+	Session      string // session name (required)
+	Pane         int    // specific pane index to diagnose (-1 for all; legacy callers)
+	PaneSelector string // unambiguous pane selector (N, W.P, or %N; takes precedence over Pane)
+	Fix          bool   // attempt auto-fix
 }
 
 type diagnoseDependencies struct {
@@ -243,9 +245,28 @@ func getDiagnoseWithDependencies(ctx context.Context, opts DiagnoseOptions, deps
 	// build-slot check even when diagnosing a single pane.
 	allPanes := panes
 
-	// Filter to specific pane if requested
-	if opts.Pane >= 0 {
-		filtered := []tmux.Pane{}
+	// Filter to specific pane if requested (fail closed on multi-window ambiguity)
+	paneSelector := strings.TrimSpace(opts.PaneSelector)
+	hasPaneFilter := paneSelector != "" || opts.Pane >= 0
+	if paneSelector != "" {
+		selected, selErr := tmux.ResolvePaneSelectors(panes, []string{paneSelector}, true)
+		if selErr != nil {
+			output.Success = false
+			output.Error = selErr.Error()
+			var paneSelErr *tmux.PaneSelectorError
+			if errors.As(selErr, &paneSelErr) && paneSelErr.Kind == tmux.PaneSelectorNotFound {
+				output.Error = fmt.Sprintf("pane %s not found in session '%s'", paneSelector, opts.Session)
+				output.ErrorCode = ErrCodePaneNotFound
+				output.Hint = fmt.Sprintf("Use 'ntm --robot-status' to list panes in session '%s'", opts.Session)
+			} else {
+				output.ErrorCode = ErrCodeInvalidFlag
+				output.Hint = "Pass a valid pane selector (N, W.P, or %N) to disambiguate multi-window sessions"
+			}
+			return output, nil
+		}
+		panes = selected
+	} else if opts.Pane >= 0 {
+		var filtered []tmux.Pane
 		for _, p := range panes {
 			if p.Index == opts.Pane {
 				filtered = append(filtered, p)
@@ -256,6 +277,13 @@ func getDiagnoseWithDependencies(ctx context.Context, opts DiagnoseOptions, deps
 			output.Error = fmt.Sprintf("pane %d not found in session '%s'", opts.Pane, opts.Session)
 			output.ErrorCode = ErrCodePaneNotFound
 			output.Hint = fmt.Sprintf("Use 'ntm --robot-status' to list panes in session '%s'", opts.Session)
+			return output, nil
+		}
+		if len(filtered) > 1 {
+			output.Success = false
+			output.Error = fmt.Sprintf("pane index %d matches %d panes across multiple windows in session '%s'; use W.P or %%pane_id", opts.Pane, len(filtered), opts.Session)
+			output.ErrorCode = ErrCodeInvalidFlag
+			output.Hint = "Use --diagnose-pane=W.P or --diagnose-pane=%N to target a single pane unambiguously"
 			return output, nil
 		}
 		panes = filtered
@@ -270,7 +298,7 @@ func getDiagnoseWithDependencies(ctx context.Context, opts DiagnoseOptions, deps
 		paneTarget := pane.Ref().StableKey()
 
 		// Skip user panes unless specifically requested
-		if agentType == "user" && opts.Pane < 0 {
+		if agentType == "user" && !hasPaneFilter {
 			continue
 		}
 
@@ -418,7 +446,9 @@ func getDiagnoseWithDependencies(ctx context.Context, opts DiagnoseOptions, deps
 	}
 	if output.AutoFixAvail {
 		output.AutoFixCommand = fmt.Sprintf("ntm --robot-diagnose=%s --fix", opts.Session)
-		if opts.Pane >= 0 {
+		if paneSelector != "" {
+			output.AutoFixCommand += fmt.Sprintf(" --diagnose-pane=%s", paneSelector)
+		} else if opts.Pane >= 0 {
 			output.AutoFixCommand += fmt.Sprintf(" --diagnose-pane=%d", opts.Pane)
 		}
 	}

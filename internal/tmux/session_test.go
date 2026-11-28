@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode"
@@ -17,7 +18,10 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/process"
 )
 
+var testSessionCounter atomic.Uint64
+
 func TestMain(m *testing.M) {
+	PaneProcessStartPoll = 5 * time.Millisecond
 	if os.Getenv("NTM_TEST_TMUX_ENV_OWNED") == "1" {
 		os.Exit(m.Run())
 	}
@@ -123,6 +127,7 @@ func isolatedTmuxTestEnvironment(root string) []string {
 }
 
 func TestPaneCommandIsShell(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		command string
 		want    bool
@@ -150,6 +155,7 @@ func TestPaneCommandIsShell(t *testing.T) {
 // a pane whose root process is the agent itself is alive without children,
 // while a shell root still needs a living child.
 func TestPaneAgentAlive(t *testing.T) {
+	t.Parallel()
 	startProcess := func(t *testing.T, name string, args ...string) *exec.Cmd {
 		t.Helper()
 		cmd := exec.CommandContext(t.Context(), name, args...)
@@ -170,6 +176,7 @@ func TestPaneAgentAlive(t *testing.T) {
 	}
 
 	t.Run("agent as the pane's own process, no children", func(t *testing.T) {
+		t.Parallel()
 		agent := startProcess(t, "sleep", "30")
 		if !PaneAgentAlive(agent.Process.Pid) {
 			t.Fatalf("PaneAgentAlive(%d) = false for a live non-shell root process; between tool calls an agent has no children", agent.Process.Pid)
@@ -185,6 +192,7 @@ func TestPaneAgentAlive(t *testing.T) {
 	}
 
 	t.Run("shell root without a child is not a running agent", func(t *testing.T) {
+		t.Parallel()
 		// `read` is a builtin, so the shell waits on its stdin with no child.
 		shell := startProcess(t, shellBin, "-c", "read line")
 		if PaneAgentAlive(shell.Process.Pid) {
@@ -193,6 +201,7 @@ func TestPaneAgentAlive(t *testing.T) {
 	})
 
 	t.Run("shell root with a living child", func(t *testing.T) {
+		t.Parallel()
 		// The trailing `:` keeps the shell from exec'ing sleep in its place.
 		shell := startProcess(t, shellBin, "-c", "sleep 30; :")
 		deadline := time.Now().Add(5 * time.Second)
@@ -205,6 +214,7 @@ func TestPaneAgentAlive(t *testing.T) {
 	})
 
 	t.Run("exited root process", func(t *testing.T) {
+		t.Parallel()
 		cmd := exec.CommandContext(t.Context(), "sleep", "0")
 		if err := cmd.Run(); err != nil {
 			t.Fatalf("run sleep 0: %v", err)
@@ -219,6 +229,7 @@ func TestPaneAgentAlive(t *testing.T) {
 }
 
 func TestRootProcessIsNonShell(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		argv []string
 		want bool
@@ -240,6 +251,7 @@ func TestRootProcessIsNonShell(t *testing.T) {
 }
 
 func TestValidatePaneLaunchBaseline(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name    string
 		pane    Pane
@@ -278,6 +290,9 @@ func TestValidatePaneLaunchBaseline(t *testing.T) {
 }
 
 func TestValidatePaneLaunchBaselineLiveContextRefusesInsteadOfRetargeting(t *testing.T) {
+	savedTimeout, savedPoll := paneLaunchSettleTimeout, paneLaunchSettlePoll
+	paneLaunchSettleTimeout, paneLaunchSettlePoll = 60*time.Millisecond, 5*time.Millisecond
+	defer func() { paneLaunchSettleTimeout, paneLaunchSettlePoll = savedTimeout, savedPoll }()
 	ctx := context.Background()
 
 	t.Run("exact target became occupied after the batch preflight", func(t *testing.T) {
@@ -325,9 +340,6 @@ func TestValidatePaneLaunchBaselineLiveContextRefusesInsteadOfRetargeting(t *tes
 	})
 
 	t.Run("pane that never leaves tmux is refused as a nested client after the settle window", func(t *testing.T) {
-		savedTimeout, savedPoll := paneLaunchSettleTimeout, paneLaunchSettlePoll
-		paneLaunchSettleTimeout, paneLaunchSettlePoll = 60*time.Millisecond, 5*time.Millisecond
-		defer func() { paneLaunchSettleTimeout, paneLaunchSettlePoll = savedTimeout, savedPoll }()
 		list := func(context.Context, string) ([]Pane, error) {
 			return []Pane{{ID: "%target", Command: "tmux"}}, nil
 		}
@@ -389,6 +401,7 @@ func TestValidatePaneLaunchBaselineLiveContextRefusesInsteadOfRetargeting(t *tes
 }
 
 func TestWaitForPaneProcessStartRequiresStableNonShellObservation(t *testing.T) {
+	t.Parallel()
 	observations := [][]Pane{
 		{{ID: "%7", Command: "zsh"}},
 		{{ID: "%7", Command: "/opt/bin/grok"}},
@@ -415,6 +428,7 @@ func TestWaitForPaneProcessStartRequiresStableNonShellObservation(t *testing.T) 
 }
 
 func TestWaitForPaneProcessStartRejectsImmediatelyExitingProcess(t *testing.T) {
+	t.Parallel()
 	observations := [][]Pane{
 		{{ID: "%7", Command: "ash"}},
 		{{ID: "%7", Command: "grok"}},
@@ -441,6 +455,7 @@ func TestWaitForPaneProcessStartRejectsImmediatelyExitingProcess(t *testing.T) {
 }
 
 func TestWaitForPaneProcessStartBoundsBlockingObservation(t *testing.T) {
+	t.Parallel()
 	started := time.Now()
 	_, err := waitForPaneProcessStartContext(
 		t.Context(), "proj", "%7", 20*time.Millisecond, time.Millisecond, 2,
@@ -458,6 +473,7 @@ func TestWaitForPaneProcessStartBoundsBlockingObservation(t *testing.T) {
 }
 
 func TestWaitForPaneProcessStartReportsObservationFailureAndCancellation(t *testing.T) {
+	t.Parallel()
 	observationErr := errors.New("tmux socket unavailable")
 	_, err := waitForPaneProcessStartContext(
 		t.Context(), "proj", "%7", 5*time.Millisecond, time.Millisecond, 2,
@@ -479,6 +495,7 @@ func TestWaitForPaneProcessStartReportsObservationFailureAndCancellation(t *test
 }
 
 func TestClassifySessionExistsResultUsesExactExitStatus(t *testing.T) {
+	t.Parallel()
 	exitOne := commandExitError(t, 1)
 	exitTwo := commandExitError(t, 2)
 	exit255 := commandExitError(t, 255)
@@ -608,8 +625,7 @@ func createTestSession(t *testing.T) string {
 	if !IsInstalled() {
 		t.Skip("tmux not installed")
 	}
-	acquireGlobalTmuxTestLock(t)
-	name := fmt.Sprintf("ntm_test_%d", time.Now().UnixNano())
+	name := fmt.Sprintf("ntm_test_%d_%d", os.Getpid(), testSessionCounter.Add(1))
 	t.Cleanup(func() {
 		_ = KillSession(name) // ignore error on cleanup
 	})
@@ -633,6 +649,7 @@ func skipIfNoTmux(t *testing.T) {
 // ntm spawn --privacy records its settings on the session, where every other
 // ntm process reads them back for as long as the session exists.
 func TestRealSessionPrivacyRoundTrip(t *testing.T) {
+	t.Parallel()
 	session := createTestSession(t)
 	ctx := context.Background()
 
@@ -675,6 +692,7 @@ func TestRealSessionPrivacyRoundTrip(t *testing.T) {
 }
 
 func TestValidateSessionName(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name    string
 		wantErr bool
@@ -780,6 +798,7 @@ esac
 }
 
 func TestCreateSessionRejectsInvalidNameBeforeInvokingTmux(t *testing.T) {
+	t.Parallel()
 	client := NewClient("")
 
 	err := client.CreateSessionWithHistoryLimit("bad/session", t.TempDir(), 0)
@@ -792,6 +811,7 @@ func TestCreateSessionRejectsInvalidNameBeforeInvokingTmux(t *testing.T) {
 }
 
 func TestSessionCreationAndSplitHonorPreCanceledContext(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	client := NewClient("")
@@ -814,6 +834,7 @@ func TestSessionCreationAndSplitHonorPreCanceledContext(t *testing.T) {
 }
 
 func TestSessionCreationAndSplitRejectNilContext(t *testing.T) {
+	t.Parallel()
 	client := NewClient("")
 
 	if err := client.CreateSessionWithHistoryLimitContext(nil, "nil_context_test", t.TempDir(), DefaultHistoryLimit); err == nil || !strings.Contains(err.Error(), "context is required") {
@@ -967,6 +988,7 @@ esac
 }
 
 func TestAgentTypeFromTitle(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		title    string
 		expected AgentType
@@ -1021,6 +1043,7 @@ func TestIsInstalled(t *testing.T) {
 }
 
 func TestSanitizePaneCommand(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name    string
 		input   string
@@ -1047,6 +1070,7 @@ func TestSanitizePaneCommand(t *testing.T) {
 // ============== Session Management Tests ==============
 
 func TestCreateSession(t *testing.T) {
+	t.Parallel()
 	skipIfNoTmux(t)
 	session := createTestSession(t)
 
@@ -1086,13 +1110,13 @@ func TestPrivateServerSurvivesEmptySessionTransition(t *testing.T) {
 }
 
 func TestCreateSessionWithDir(t *testing.T) {
+	t.Parallel()
 	skipIfNoTmux(t)
-	acquireGlobalTmuxTestLock(t)
 
 	// Create temp directory
 	tmpDir := t.TempDir()
 
-	name := fmt.Sprintf("ntm_test_dir_%d", time.Now().UnixNano())
+	name := fmt.Sprintf("ntm_test_dir_%d_%d", os.Getpid(), testSessionCounter.Add(1))
 	t.Cleanup(func() { _ = KillSession(name) })
 
 	if err := CreateSession(name, tmpDir); err != nil {
@@ -1107,8 +1131,8 @@ func TestCreateSessionWithDir(t *testing.T) {
 }
 
 func TestSessionExistsNonExistent(t *testing.T) {
+	t.Parallel()
 	skipIfNoTmux(t)
-	acquireGlobalTmuxTestLock(t)
 
 	nonExistent := "ntm_definitely_nonexistent_12345"
 	if SessionExists(nonExistent) {
@@ -1117,10 +1141,10 @@ func TestSessionExistsNonExistent(t *testing.T) {
 }
 
 func TestKillSession(t *testing.T) {
+	t.Parallel()
 	skipIfNoTmux(t)
-	acquireGlobalTmuxTestLock(t)
 
-	name := fmt.Sprintf("ntm_test_kill_%d", time.Now().UnixNano())
+	name := fmt.Sprintf("ntm_test_kill_%d_%d", os.Getpid(), testSessionCounter.Add(1))
 
 	if err := CreateSession(name, os.TempDir()); err != nil {
 		t.Fatalf("CreateSession failed: %v", err)
@@ -1144,6 +1168,7 @@ func TestKillSession(t *testing.T) {
 
 func TestListSessions(t *testing.T) {
 	skipIfNoTmux(t)
+	acquireGlobalTmuxTestLock(t)
 
 	session := createTestSession(t)
 
@@ -1238,6 +1263,7 @@ func TestGetAllPanesAndListSessions_EmptyServerWithExitEmptyOffReturnsEmpty(t *t
 }
 
 func TestGetSession(t *testing.T) {
+	t.Parallel()
 	skipIfNoTmux(t)
 
 	session := createTestSession(t)
@@ -1257,8 +1283,8 @@ func TestGetSession(t *testing.T) {
 }
 
 func TestGetSessionNonExistent(t *testing.T) {
+	t.Parallel()
 	skipIfNoTmux(t)
-	acquireGlobalTmuxTestLock(t)
 
 	_, err := GetSession("ntm_nonexistent_session")
 	if err == nil {
@@ -1269,6 +1295,7 @@ func TestGetSessionNonExistent(t *testing.T) {
 // ============== Pane Operations Tests ==============
 
 func TestGetPanes(t *testing.T) {
+	t.Parallel()
 	skipIfNoTmux(t)
 
 	session := createTestSession(t)
@@ -1293,6 +1320,7 @@ func TestGetPanes(t *testing.T) {
 }
 
 func TestSetPaneTitleRejectsValuesThatCorruptPaneDiscovery(t *testing.T) {
+	t.Parallel()
 	skipIfNoTmux(t)
 
 	session := createTestSession(t)
@@ -1319,6 +1347,7 @@ func TestSetPaneTitleRejectsValuesThatCorruptPaneDiscovery(t *testing.T) {
 }
 
 func TestParsePaneFromPartsRejectsMalformedNumbers(t *testing.T) {
+	t.Parallel()
 	_, err := parsePaneFromParts(
 		[]string{"%1", "not-an-index", "title", "zsh", "80", "24", "1"},
 		[]string{"123", "0"},
@@ -1329,6 +1358,7 @@ func TestParsePaneFromPartsRejectsMalformedNumbers(t *testing.T) {
 }
 
 func TestSplitWindow(t *testing.T) {
+	t.Parallel()
 	skipIfNoTmux(t)
 
 	session := createTestSession(t)
@@ -1363,6 +1393,7 @@ func TestSplitWindow(t *testing.T) {
 }
 
 func TestSplitWindowMultiple(t *testing.T) {
+	t.Parallel()
 	skipIfNoTmux(t)
 
 	session := createTestSession(t)
@@ -1387,6 +1418,7 @@ func TestSplitWindowMultiple(t *testing.T) {
 }
 
 func TestSetPaneTitle(t *testing.T) {
+	t.Parallel()
 	skipIfNoTmux(t)
 
 	session := createTestSession(t)
@@ -1427,6 +1459,7 @@ func TestSetPaneTitle(t *testing.T) {
 // ============== Key Sending Tests ==============
 
 func TestSendKeys(t *testing.T) {
+	t.Parallel()
 	skipIfNoTmux(t)
 
 	session := createTestSession(t)
@@ -1468,6 +1501,7 @@ func TestSendKeys(t *testing.T) {
 }
 
 func TestSendKeysWithEnter(t *testing.T) {
+	t.Parallel()
 	skipIfNoTmux(t)
 
 	session := createTestSession(t)
@@ -1493,6 +1527,7 @@ func TestSendKeysWithEnter(t *testing.T) {
 }
 
 func TestSendInterrupt(t *testing.T) {
+	t.Parallel()
 	skipIfNoTmux(t)
 
 	session := createTestSession(t)
@@ -1507,6 +1542,7 @@ func TestSendInterrupt(t *testing.T) {
 }
 
 func TestSendKeysMultiByteChunking(t *testing.T) {
+	t.Parallel()
 	skipIfNoTmux(t)
 
 	session := createTestSession(t)
@@ -1572,6 +1608,7 @@ func TestSendKeysMultiByteChunking(t *testing.T) {
 // ============== Output Capture Tests ==============
 
 func TestCapturePaneOutput(t *testing.T) {
+	t.Parallel()
 	skipIfNoTmux(t)
 
 	session := createTestSession(t)
@@ -1592,6 +1629,7 @@ func TestCapturePaneOutput(t *testing.T) {
 }
 
 func TestCapturePaneOutputWithContent(t *testing.T) {
+	t.Parallel()
 	skipIfNoTmux(t)
 
 	session := createTestSession(t)
@@ -1616,6 +1654,7 @@ func TestCapturePaneOutputWithContent(t *testing.T) {
 }
 
 func TestCapturePaneOutputZeroAndNegativeBoundaries(t *testing.T) {
+	t.Parallel()
 	skipIfNoTmux(t)
 
 	session := createTestSession(t)
@@ -1648,6 +1687,7 @@ func TestCapturePaneOutputZeroAndNegativeBoundaries(t *testing.T) {
 // ============== Layout Tests ==============
 
 func TestApplyTiledLayout(t *testing.T) {
+	t.Parallel()
 	skipIfNoTmux(t)
 
 	session := createTestSession(t)
@@ -1668,6 +1708,7 @@ func TestApplyTiledLayout(t *testing.T) {
 }
 
 func TestZoomPane(t *testing.T) {
+	t.Parallel()
 	skipIfNoTmux(t)
 
 	session := createTestSession(t)
@@ -1695,6 +1736,7 @@ func TestZoomPane(t *testing.T) {
 // ============== Helper Functions Tests ==============
 
 func TestGetFirstWindow(t *testing.T) {
+	t.Parallel()
 	skipIfNoTmux(t)
 
 	session := createTestSession(t)
@@ -1719,6 +1761,7 @@ func TestGetCurrentSession(t *testing.T) {
 }
 
 func TestGetCurrentSessionContextRejectsCanceledContext(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
@@ -1798,6 +1841,7 @@ func TestEnsureInstalled(t *testing.T) {
 }
 
 func TestGetPaneActivity(t *testing.T) {
+	t.Parallel()
 	skipIfNoTmux(t)
 
 	session := createTestSession(t)
@@ -1822,6 +1866,7 @@ func TestGetPaneActivity(t *testing.T) {
 }
 
 func TestParsePaneActivityTimestamp(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 1, 25, 6, 0, 0, 0, time.UTC)
 
 	tests := []struct {
@@ -1856,6 +1901,7 @@ func TestParsePaneActivityTimestamp(t *testing.T) {
 }
 
 func TestGetPanesWithActivity(t *testing.T) {
+	t.Parallel()
 	skipIfNoTmux(t)
 
 	session := createTestSession(t)
@@ -1907,8 +1953,8 @@ func TestListSessionsNoServer(t *testing.T) {
 }
 
 func TestGetPanesWithBadSession(t *testing.T) {
+	t.Parallel()
 	skipIfNoTmux(t)
-	acquireGlobalTmuxTestLock(t)
 
 	_, err := GetPanes("nonexistent_session_xyz")
 	if err == nil {
@@ -1917,8 +1963,8 @@ func TestGetPanesWithBadSession(t *testing.T) {
 }
 
 func TestSplitWindowWithBadSession(t *testing.T) {
+	t.Parallel()
 	skipIfNoTmux(t)
-	acquireGlobalTmuxTestLock(t)
 
 	_, err := SplitWindow("nonexistent_session_xyz", os.TempDir())
 	if err == nil {
@@ -1927,6 +1973,7 @@ func TestSplitWindowWithBadSession(t *testing.T) {
 }
 
 func TestAgentType_ProfileName(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		agentType AgentType
 		expected  string
@@ -2220,6 +2267,7 @@ func TestDetectAgentFromCommandEdgeCases(t *testing.T) {
 }
 
 func TestDetectAgentFromArgvRequiresGrokExecutable(t *testing.T) {
+	t.Parallel()
 	positive := [][]string{{"grok", "--always-approve"}, {"/opt/xai/grok", "--model", "current"}}
 	for _, argv := range positive {
 		if got := detectAgentFromArgv(argv); got != AgentGrok {
@@ -2701,7 +2749,8 @@ func TestNeedsBufferSend(t *testing.T) {
 			content:   "echo line1\necho line2",
 			want:      false,
 		},
-		// Other agent types - never uses buffer
+		// Remaining built-in agent harnesses use buffer for multi-line prompts
+		// (tmux 3.6+ send-keys -l strips newlines).
 		{
 			name:      "cursor single line",
 			agentType: AgentCursor,
@@ -2712,18 +2761,37 @@ func TestNeedsBufferSend(t *testing.T) {
 			name:      "cursor with newline",
 			agentType: AgentCursor,
 			content:   "a\nb",
-			want:      false,
+			want:      true,
 		},
 		{
 			name:      "windsurf with newline",
 			agentType: AgentWindsurf,
 			content:   "x\ny",
-			want:      false,
+			want:      true,
 		},
 		{
 			name:      "aider with newline",
 			agentType: AgentAider,
 			content:   "test\ndata",
+			want:      true,
+		},
+		{
+			name:      "ollama single line",
+			agentType: AgentOllama,
+			content:   "hello",
+			want:      false,
+		},
+		{
+			name:      "ollama with newline",
+			agentType: AgentOllama,
+			content:   "line1\nline2",
+			want:      true,
+		},
+		// Non-agent panes remain on literal send-keys.
+		{
+			name:      "user pane with newline",
+			agentType: AgentUser,
+			content:   "a\nb",
 			want:      false,
 		},
 		{
@@ -2772,6 +2840,7 @@ func truncateForLog(s string) string {
 }
 
 func TestPaneSelectorTopologyHelpers(t *testing.T) {
+	t.Parallel()
 	panes := []Pane{
 		{ID: "%0", WindowIndex: 0, Index: 0},
 		{ID: "%1", WindowIndex: 0, Index: 1},
@@ -2812,6 +2881,7 @@ func TestPaneSelectorTopologyHelpers(t *testing.T) {
 }
 
 func TestParsePaneSelectorStrict(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		input string
 		kind  PaneSelectorKind
@@ -2851,6 +2921,7 @@ func TestParsePaneSelectorStrict(t *testing.T) {
 }
 
 func TestResolvePaneSelectorsCanonicalContract(t *testing.T) {
+	t.Parallel()
 	panes := []Pane{
 		{ID: "%3", WindowIndex: 1, Index: 1},
 		{ID: "%0", WindowIndex: 0, Index: 0},
@@ -2886,6 +2957,7 @@ func TestResolvePaneSelectorsCanonicalContract(t *testing.T) {
 }
 
 func TestResolvePaneSelectorsRealTmuxTopologyMatrix(t *testing.T) {
+	t.Parallel()
 	session := createTestSession(t)
 	directory := t.TempDir()
 
@@ -3272,6 +3344,7 @@ func TestComposerLineEmpty_PlaceholderCountsAsEmpty(t *testing.T) {
 // counted as a stable non-shell process. Callers then reported the agent as
 // successfully launched.
 func TestWaitForPaneProcessStartRejectsEmptyCurrentCommand(t *testing.T) {
+	t.Parallel()
 	calls := 0
 	_, err := waitForPaneProcessStartContext(
 		t.Context(), "proj", "%7", 60*time.Millisecond, time.Millisecond, 2,
@@ -3648,6 +3721,7 @@ func TestShellArgvLooksInteractiveRejectsCommandModes(t *testing.T) {
 }
 
 func TestValidatePanePersistentShellRootIdentity(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		t.Skip("persistent shell verification requires Linux or macOS")
 	}
@@ -3690,6 +3764,7 @@ func TestValidatePanePersistentShellRootIdentity(t *testing.T) {
 }
 
 func TestValidatePanePersistentShellRejectsGoneRoot(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		t.Skip("persistent shell verification requires Linux or macOS")
 	}

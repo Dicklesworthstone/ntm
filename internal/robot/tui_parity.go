@@ -640,6 +640,37 @@ func GetInspectPane(opts InspectPaneOptions) (*InspectPaneOutput, error) {
 		}, nil
 	}
 
+	// Validate pane selector and index upfront so invalid flags fail closed with
+	// INVALID_FLAG before checking tmux session existence.
+	paneID := strings.TrimSpace(opts.PaneID)
+	var parsedPaneSelector tmux.PaneSelector
+	if paneID != "" {
+		sel, selErr := tmux.ParsePaneSelector(paneID)
+		if selErr != nil {
+			return &InspectPaneOutput{
+				RobotResponse: NewErrorResponse(
+					fmt.Errorf("invalid pane selector %q: %w", paneID, selErr),
+					ErrCodeInvalidFlag,
+					"Use a valid pane selector: N, W.P, or %N",
+				),
+				Session:   opts.Session,
+				PaneIndex: opts.PaneIndex,
+				PaneID:    paneID,
+			}, nil
+		}
+		parsedPaneSelector = sel
+	} else if opts.PaneIndex < 0 {
+		return &InspectPaneOutput{
+			RobotResponse: NewErrorResponse(
+				fmt.Errorf("invalid pane index %d: must be non-negative", opts.PaneIndex),
+				ErrCodeInvalidFlag,
+				"Use a non-negative pane index or a W.P / %N selector",
+			),
+			Session:   opts.Session,
+			PaneIndex: opts.PaneIndex,
+		}, nil
+	}
+
 	if !tmux.SessionExists(opts.Session) {
 		return &InspectPaneOutput{
 			RobotResponse: NewErrorResponse(
@@ -665,29 +696,20 @@ func GetInspectPane(opts InspectPaneOptions) (*InspectPaneOutput, error) {
 	// Reject ambiguous bare pane indices across multi-window sessions instead of
 	// silently inspecting the first window's pane.
 	var matches []tmux.Pane
-	paneID := strings.TrimSpace(opts.PaneID)
 	multiWindow := tmux.PanesSpanMultipleWindows(panes)
 	if paneID != "" {
-		if sel, selErr := tmux.ParsePaneSelector(paneID); selErr == nil {
-			for i := range panes {
-				switch sel.Kind {
-				case tmux.PaneSelectorID:
-					if panes[i].ID == sel.PaneID {
-						matches = append(matches, panes[i])
-					}
-				case tmux.PaneSelectorWindowPane:
-					if panes[i].WindowIndex == sel.WindowIndex && panes[i].Index == sel.PaneIndex {
-						matches = append(matches, panes[i])
-					}
-				case tmux.PaneSelectorPaneIndex:
-					if panes[i].Index == sel.Index {
-						matches = append(matches, panes[i])
-					}
+		for i := range panes {
+			switch parsedPaneSelector.Kind {
+			case tmux.PaneSelectorID:
+				if panes[i].ID == parsedPaneSelector.PaneID {
+					matches = append(matches, panes[i])
 				}
-			}
-		} else {
-			for i := range panes {
-				if panes[i].ID == paneID {
+			case tmux.PaneSelectorWindowPane:
+				if panes[i].WindowIndex == parsedPaneSelector.WindowIndex && panes[i].Index == parsedPaneSelector.PaneIndex {
+					matches = append(matches, panes[i])
+				}
+			case tmux.PaneSelectorPaneIndex:
+				if panes[i].Index == parsedPaneSelector.Index {
 					matches = append(matches, panes[i])
 				}
 			}
@@ -817,19 +839,20 @@ func GetInspectPane(opts InspectPaneOptions) (*InspectPaneOutput, error) {
 	var suggestions []RobotAction
 	var warnings []string
 
+	targetHint := fmt.Sprintf("pane %s", tmux.PaneTargetKey(*targetPane, multiWindow))
 	switch output.Agent.State {
 	case "error":
 		warnings = append(warnings, "Agent is in error state")
 		suggestions = append(suggestions, RobotAction{
 			Action:   "investigate",
-			Target:   fmt.Sprintf("pane %d", opts.PaneIndex),
+			Target:   targetHint,
 			Reason:   "Error detected in output",
 			Priority: 2,
 		})
 	case "waiting":
 		suggestions = append(suggestions, RobotAction{
 			Action:   "send_prompt",
-			Target:   fmt.Sprintf("pane %d", opts.PaneIndex),
+			Target:   targetHint,
 			Reason:   "Agent is idle and ready for work",
 			Priority: 1,
 		})
@@ -4548,19 +4571,26 @@ func GetBeadShow(opts BeadShowOptions) (*BeadShowOutput, error) {
 		ID    string `json:"id"`
 		Title string `json:"title"`
 	}
+	type commentInfo struct {
+		Author    string `json:"author"`
+		CreatedAt string `json:"created_at"`
+		Text      string `json:"text"`
+		Body      string `json:"body"`
+	}
 	var beadInfo []struct {
-		ID           string    `json:"id"`
-		Title        string    `json:"title"`
-		Status       string    `json:"status"`
-		IssueType    string    `json:"issue_type"`
-		Priority     int       `json:"priority"`
-		Assignee     string    `json:"assignee"`
-		Description  string    `json:"description"`
-		Labels       []string  `json:"labels"`
-		CreatedAt    string    `json:"created_at"`
-		UpdatedAt    string    `json:"updated_at"`
-		Dependencies []depInfo `json:"dependencies"`
-		Dependents   []depInfo `json:"dependents"`
+		ID           string        `json:"id"`
+		Title        string        `json:"title"`
+		Status       string        `json:"status"`
+		IssueType    string        `json:"issue_type"`
+		Priority     int           `json:"priority"`
+		Assignee     string        `json:"assignee"`
+		Description  string        `json:"description"`
+		Labels       []string      `json:"labels"`
+		CreatedAt    string        `json:"created_at"`
+		UpdatedAt    string        `json:"updated_at"`
+		Dependencies []depInfo     `json:"dependencies"`
+		Dependents   []depInfo     `json:"dependents"`
+		Comments     []commentInfo `json:"comments"`
 	}
 
 	if err := json.Unmarshal([]byte(showOutput), &beadInfo); err != nil || len(beadInfo) == 0 {
@@ -4591,6 +4621,20 @@ func GetBeadShow(opts BeadShowOptions) (*BeadShowOutput, error) {
 	}
 	for _, dep := range info.Dependents {
 		output.Blocks = append(output.Blocks, dep.ID)
+	}
+	if opts.IncludeComments && len(info.Comments) > 0 {
+		output.Comments = make([]BeadComment, 0, len(info.Comments))
+		for _, c := range info.Comments {
+			body := c.Text
+			if body == "" {
+				body = c.Body
+			}
+			output.Comments = append(output.Comments, BeadComment{
+				Author:    c.Author,
+				CreatedAt: c.CreatedAt,
+				Body:      body,
+			})
+		}
 	}
 
 	// Generate hints based on status

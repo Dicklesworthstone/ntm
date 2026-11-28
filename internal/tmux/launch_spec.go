@@ -44,6 +44,7 @@ type AgentLaunchSpec struct {
 	OmittedEnv               []string  `json:"omitted_env,omitempty"`
 	ClaudeIsolateCredentials bool      `json:"claude_isolate_credentials,omitempty"`
 	ClaudeTokenFile          string    `json:"claude_token_file,omitempty"`
+	ClaudeIsolationKey       string    `json:"claude_isolation_key,omitempty"`
 	AgentMailProject         string    `json:"agent_mail_project,omitempty"`
 }
 
@@ -71,7 +72,7 @@ func (spec *AgentLaunchSpec) Validate(expected AgentType) error {
 	if _, err := SanitizePaneCommand(spec.Command); err != nil {
 		return fmt.Errorf("invalid agent launch specification command: %w", err)
 	}
-	for _, value := range []string{spec.Model, spec.ModelAlias, spec.Persona, spec.ReasoningEffort, spec.SystemPromptFile, spec.CAAMProfile, spec.ClaudeTokenFile, spec.AgentMailProject} {
+	for _, value := range []string{spec.Model, spec.ModelAlias, spec.Persona, spec.ReasoningEffort, spec.SystemPromptFile, spec.CAAMProfile, spec.ClaudeTokenFile, spec.ClaudeIsolationKey, spec.AgentMailProject} {
 		if len(value) > 4096 {
 			return errors.New("agent launch specification field exceeds size limit")
 		}
@@ -92,11 +93,19 @@ func (spec *AgentLaunchSpec) Validate(expected AgentType) error {
 			return errors.New("agent launch specification references must be absolute paths")
 		}
 	}
-	if (spec.ClaudeIsolateCredentials || spec.ClaudeTokenFile != "") && actual != AgentClaude {
+	if (spec.ClaudeIsolateCredentials || spec.ClaudeTokenFile != "" || spec.ClaudeIsolationKey != "") && actual != AgentClaude {
 		return errors.New("Claude credential isolation requires a Claude launch specification")
 	}
 	if spec.ClaudeTokenFile != "" && !spec.ClaudeIsolateCredentials {
 		return errors.New("Claude token file requires credential isolation")
+	}
+	if spec.ClaudeIsolationKey != "" {
+		if !spec.ClaudeIsolateCredentials {
+			return errors.New("Claude isolation key requires credential isolation")
+		}
+		if strings.TrimSpace(spec.ClaudeIsolationKey) != spec.ClaudeIsolationKey || strings.ContainsAny(spec.ClaudeIsolationKey, `/\`) || spec.ClaudeIsolationKey == "." || spec.ClaudeIsolationKey == ".." {
+			return errors.New("Claude isolation key contains invalid path segment")
+		}
 	}
 	if len(spec.OmittedEnv) > 256 {
 		return errors.New("agent launch specification has too many omitted environment keys")

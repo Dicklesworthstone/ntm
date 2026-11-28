@@ -163,11 +163,11 @@ func TestLifecycleLaunchSpecTransportHelper(t *testing.T) {
 	if root == "" {
 		return
 	}
-	lifecycleExitTimeout = 1000 * time.Millisecond
-	lifecyclePollInterval = 40 * time.Millisecond
-	lifecycleTermGrace = 400 * time.Millisecond
-	lifecycleKillGrace = 200 * time.Millisecond
-	lifecycleReconcileTimeout = 1000 * time.Millisecond
+	lifecycleExitTimeout = 250 * time.Millisecond
+	lifecyclePollInterval = 10 * time.Millisecond
+	lifecycleTermGrace = 150 * time.Millisecond
+	lifecycleKillGrace = 100 * time.Millisecond
+	lifecycleReconcileTimeout = 250 * time.Millisecond
 	tmux.DefaultClient.MaxSendDelay = 2 * time.Millisecond
 	mode, verb := os.Getenv("NTM_LIFECYCLE_SPEC_TEST_MODE"), os.Getenv("NTM_LIFECYCLE_SPEC_TEST_VERB")
 	fixture := startLifecycleShellProcess(t, root, "single", true)

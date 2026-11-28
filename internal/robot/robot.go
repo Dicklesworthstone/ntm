@@ -610,8 +610,12 @@ func detectModel(agentType, title string) string {
 	case strings.Contains(titleLower, "gemini"):
 		return "gemini"
 	}
-	// Default models by agent type
-	switch agentType {
+	// Default models by agent type. Harnesses that delegate model choice to
+	// their own config (oc/omp/pi) only return a model when DefaultModels()
+	// pins a non-empty default; otherwise they stay "unknown" so callers know
+	// no launch model was recorded (GH #333).
+	defaults := config.DefaultModels()
+	switch ResolveAgentType(agentType) {
 	case "claude":
 		return "sonnet" // Default Claude model
 	case "codex":
@@ -622,6 +626,26 @@ func detectModel(agentType, title string) string {
 		return models.DefaultAntigravityModel
 	case "grok":
 		return "grok-4"
+	case "omp":
+		if defaults.DefaultOmp != "" {
+			return defaults.DefaultOmp
+		}
+		return "unknown"
+	case "pi":
+		if defaults.DefaultPi != "" {
+			return defaults.DefaultPi
+		}
+		return "unknown"
+	case "oc":
+		if defaults.DefaultOpencode != "" {
+			return defaults.DefaultOpencode
+		}
+		return "unknown"
+	case "ollama":
+		if defaults.DefaultOllama != "" {
+			return defaults.DefaultOllama
+		}
+		return "unknown"
 	default:
 		return "unknown"
 	}

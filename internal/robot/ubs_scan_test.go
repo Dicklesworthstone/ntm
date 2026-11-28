@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Dicklesworthstone/ntm/internal/config"
 )
 
 func installStubUBSForRobotTest(t *testing.T, reportJSON string) string {
@@ -38,6 +40,7 @@ func installStubUBSForRobotTest(t *testing.T, reportJSON string) string {
 		t.Fatalf("write stub ubs script: %v", err)
 	}
 
+	t.Setenv("UBS_PATH", "")
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+"/usr/bin"+string(os.PathListSeparator)+"/bin")
 	return argsFile
 }
@@ -222,6 +225,7 @@ func TestGetUBSScan_InvalidFlagCombinations(t *testing.T) {
 }
 
 func TestPrintUBSScan_MissingBinaryExitsCode2(t *testing.T) {
+	t.Setenv("UBS_PATH", "")
 	t.Setenv("PATH", t.TempDir())
 	projectDir := t.TempDir()
 
@@ -285,4 +289,106 @@ func TestGetUBSScan_SeverityAndFileFilters(t *testing.T) {
 	if bad.Success || bad.ErrorCode != ErrCodeInvalidFlag {
 		t.Fatalf("expected INVALID_FLAG for bad severity, got %+v", bad.RobotResponse)
 	}
+}
+
+func TestGetUBSScan_ProjectRootNtmYamlAndBaseConfigUBSPath(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("stub ubs uses POSIX sh")
+	}
+	// Strip ubs from PATH and clear ambient UBS_PATH so resolution MUST come
+	// from .ntm.yaml or BaseConfig.
+	t.Setenv("UBS_PATH", "")
+	t.Setenv("PATH", t.TempDir())
+
+	makeStub := func(t *testing.T, tag string) string {
+		t.Helper()
+		dir := t.TempDir()
+		p := filepath.Join(dir, "custom-ubs-"+tag)
+		script := "#!/bin/sh\n" +
+			"if [ \"${1:-}\" = \"--version\" ]; then echo \"ubs 1.9.0-" + tag + "\"; exit 0; fi\n" +
+			"args=\"$*\"\n" +
+			"printf '{\"project\":\".\",\"status\":\"ok\",\"totals\":{\"files\":1,\"critical\":0,\"warning\":0,\"info\":1},\"findings\":[{\"rule_id\":\"stub." + tag + "\",\"severity\":\"info\",\"file\":\"sample.go\",\"line\":1,\"col\":1,\"message\":\"%s\"}]}\\n' \"$args\"\n"
+		if err := os.WriteFile(p, []byte(script), 0o755); err != nil {
+			t.Fatalf("write stub %s: %v", p, err)
+		}
+		return p
+	}
+
+	t.Run("nested file walks up to repo root .ntm.yaml safe settings while rejecting untrusted ubs_path", func(t *testing.T) {
+		root := t.TempDir()
+		nestedDir := filepath.Join(root, "internal", "pkg")
+		if err := os.MkdirAll(nestedDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		nestedFile := filepath.Join(nestedDir, "sample.go")
+		if err := os.WriteFile(nestedFile, []byte("package pkg\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		untrustedStub := makeStub(t, "yaml")
+		trustedStub := makeStub(t, "trusted")
+		yamlCfg := "scanner:\n  ubs_path: \"  " + untrustedStub + "  \"\n  tools:\n    enabled:\n      - golang\n"
+		if err := os.WriteFile(filepath.Join(root, ".ntm.yaml"), []byte(yamlCfg), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Without trusted BaseConfig.UBSPath, untrusted .ntm.yaml ubs_path must be ignored.
+		untrustedOut, err := GetUBSScan(context.Background(), UBSScanOptions{File: nestedFile})
+		if err != nil {
+			t.Fatalf("GetUBSScan(untrusted ubs_path): %v", err)
+		}
+		if untrustedOut.Success || untrustedOut.ErrorCode != ErrCodeNotImplemented {
+			t.Fatalf("expected repo .ntm.yaml ubs_path to be ignored fail-closed, got success=%v code=%q findings=%+v", untrustedOut.Success, untrustedOut.ErrorCode, untrustedOut.Findings)
+		}
+
+		// With trusted BaseConfig.UBSPath, safe repo .ntm.yaml settings (tools.enabled) still apply via upward walk.
+		baseCfg := config.DefaultScannerConfig()
+		baseCfg.UBSPath = trustedStub
+		out, err := GetUBSScan(context.Background(), UBSScanOptions{File: nestedFile, BaseConfig: &baseCfg})
+		if err != nil {
+			t.Fatalf("GetUBSScan(nested file): %v", err)
+		}
+		if !out.Success || out.Mode != "file" || len(out.Findings) != 1 || out.Findings[0].RuleID != "stub.trusted" || !strings.Contains(out.Findings[0].Message, "--only=golang") {
+			t.Fatalf("expected nested file scan to execute trusted stub with repo tools.enabled, got success=%v mode=%q findings=%+v err=%q", out.Success, out.Mode, out.Findings, out.Error)
+		}
+	})
+
+	t.Run("upward walk stops at .git boundary and ignores ancestor .ntm.yaml", func(t *testing.T) {
+		outer := t.TempDir()
+		trustedStub := makeStub(t, "base")
+		if err := os.WriteFile(filepath.Join(outer, ".ntm.yaml"), []byte("scanner:\n  tools:\n    enabled:\n      - python\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		repo := filepath.Join(outer, "repo")
+		if err := os.MkdirAll(filepath.Join(repo, ".git"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		sub := filepath.Join(repo, "sub")
+		if err := os.MkdirAll(sub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		baseCfg := config.DefaultScannerConfig()
+		baseCfg.UBSPath = trustedStub
+		out, err := GetUBSScan(context.Background(), UBSScanOptions{Path: sub, BaseConfig: &baseCfg})
+		if err != nil {
+			t.Fatalf("GetUBSScan(repo boundary): %v", err)
+		}
+		if !out.Success || len(out.Findings) != 1 || strings.Contains(out.Findings[0].Message, "--only=python") {
+			t.Fatalf("expected upward walk to stop at .git without loading ancestor .ntm.yaml, got success=%v code=%q findings=%+v", out.Success, out.ErrorCode, out.Findings)
+		}
+	})
+
+	t.Run("falls back to BaseConfig UBSPath when no .ntm.yaml exists", func(t *testing.T) {
+		root := t.TempDir()
+		stub := makeStub(t, "base")
+		out, err := GetUBSScan(context.Background(), UBSScanOptions{
+			Path:       root,
+			BaseConfig: &config.ScannerConfig{UBSPath: " " + stub + " "},
+		})
+		if err != nil {
+			t.Fatalf("GetUBSScan(base config): %v", err)
+		}
+		if !out.Success || len(out.Findings) != 1 || out.Findings[0].RuleID != "stub.base" {
+			t.Fatalf("expected BaseConfig.UBSPath stub to execute, got success=%v findings=%+v err=%q", out.Success, out.Findings, out.Error)
+		}
+	})
 }

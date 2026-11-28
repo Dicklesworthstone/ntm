@@ -2,7 +2,6 @@ package robot
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"sort"
@@ -430,16 +429,21 @@ func GetQuotaCheckForProject(provider, projectDir string) (*QuotaCheckOutput, er
 			Provider: provider,
 		}, nil
 	}
-	if agent.AgentType(strings.TrimSpace(provider)).Canonical() == agent.AgentTypeOmp {
-		// omp is a harness over arbitrary providers with no quota API; say so
-		// (exit 2, skip gracefully) instead of "provider not found".
+	switch canonical := agent.AgentType(strings.TrimSpace(provider)).Canonical(); canonical {
+	case agent.AgentTypeOmp, agent.AgentTypePi:
+		// omp and pi are harnesses over arbitrary providers with no quota API;
+		// say so (exit 2, skip gracefully) instead of "provider not found".
+		unsupportedHint := quota.OmpQuotaUnsupported
+		if canonical == agent.AgentTypePi {
+			unsupportedHint = quota.PiQuotaUnsupported
+		}
 		return &QuotaCheckOutput{
 			RobotResponse: NewErrorResponse(
-				errors.New("omp exposes no quota API"),
+				fmt.Errorf("%s exposes no quota API", canonical),
 				ErrCodeNotImplemented,
-				"omp: "+quota.OmpQuotaUnsupported,
+				fmt.Sprintf("%s: %s", canonical, unsupportedHint),
 			),
-			Provider: string(agent.AgentTypeOmp),
+			Provider: string(canonical),
 			Quota:    ProviderQuota{Status: "unsupported"},
 		}, nil
 	}

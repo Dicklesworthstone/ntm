@@ -1,7 +1,6 @@
 package robot
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"sort"
@@ -182,28 +181,19 @@ func PrintTokens(opts TokensOptions) error {
 	return encodeTerminalRobotOutput(output, output.RobotResponse, "robot token inspection failed")
 }
 
-// readTokenEvents reads and filters events for token analysis
+// readTokenEvents reads and filters events for token analysis using the
+// canonical bounded, decryption-aware events reader.
 func readTokenEvents(path string, cutoff time.Time, sessionFilter, agentFilter string) ([]events.Event, error) {
-	data, err := os.ReadFile(path)
+	allEvents, err := events.ReadSince(path, cutoff)
 	if err != nil {
 		return nil, err
 	}
 
 	var result []events.Event
 	normalizedAgentFilter := ResolveAgentType(agentFilter)
-	lines := splitJSONLines(data)
 
-	for _, line := range lines {
-		if len(line) == 0 {
-			continue
-		}
-
-		var event events.Event
-		if err := json.Unmarshal(line, &event); err != nil {
-			continue
-		}
-
-		// Filter by time
+	for _, event := range allEvents {
+		// Preserve strict after-cutoff semantics across callers.
 		if !event.Timestamp.After(cutoff) {
 			continue
 		}
@@ -233,22 +223,6 @@ func readTokenEvents(path string, cutoff time.Time, sessionFilter, agentFilter s
 	}
 
 	return result, nil
-}
-
-// splitJSONLines splits byte data into lines
-func splitJSONLines(data []byte) [][]byte {
-	var lines [][]byte
-	start := 0
-	for i, b := range data {
-		if b == '\n' {
-			lines = append(lines, data[start:i])
-			start = i + 1
-		}
-	}
-	if start < len(data) {
-		lines = append(lines, data[start:])
-	}
-	return lines
 }
 
 // aggregateTokenStats aggregates token statistics from events

@@ -78,11 +78,17 @@ func acquireSpawnAdmissionFile(ctx context.Context, path string, maxWait time.Du
 		if locked {
 			// Cancellation that races acquisition must not authorize a spawn.
 			if err := ctx.Err(); err != nil {
+				unlockSpawnAdmissionLock(file)
 				return nil, err
 			}
 			owned = true
 			var once sync.Once
-			return func() { once.Do(func() { _ = file.Close() }) }, nil
+			return func() {
+				once.Do(func() {
+					unlockSpawnAdmissionLock(file)
+					_ = file.Close()
+				})
+			}, nil
 		}
 		select {
 		case <-waitCtx.Done():

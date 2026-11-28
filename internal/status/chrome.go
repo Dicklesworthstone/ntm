@@ -150,7 +150,7 @@ func trimAgentChrome(lines []string, agentType string) []string {
 	if agent.AgentType(agentType).Canonical() == agent.AgentTypeOmp {
 		return trimOmpChrome(lines)
 	}
-	if strings.EqualFold(strings.TrimSpace(agentType), "pi") {
+	if agent.AgentType(agentType).Canonical() == agent.AgentTypePi {
 		return trimPiChrome(lines)
 	}
 	markers := composerMarkers(agentType)
@@ -252,7 +252,7 @@ func AgentTranscript(output, agentType string) string {
 // advance response/idle evidence. A complete chrome-only frame returns "", true.
 // Other agents preserve their existing AgentTranscript behavior.
 func AgentResponseTranscript(output, agentType string) (string, bool) {
-	if !strings.EqualFold(strings.TrimSpace(agentType), "pi") {
+	if agent.AgentType(agentType).Canonical() != agent.AgentTypePi {
 		return AgentTranscript(output, agentType), true
 	}
 	transcript, complete := parsePiChrome(strings.Split(StripANSI(output), "\n"))

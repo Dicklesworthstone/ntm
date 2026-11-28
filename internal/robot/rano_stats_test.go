@@ -124,12 +124,12 @@ func TestRanoStatsSurfaceReportsConnectionEvidence(t *testing.T) {
 		{PID: 44, ConnectionCount: 1, Providers: map[string]int{"openai": 1}},
 		{PID: 99, ConnectionCount: 20}, // Not part of this live process tree.
 	}
-	collect := func(ctx context.Context, filter []int) (map[string]tmux.Pane, error) {
+	collect := func(ctx context.Context, filter []tmux.PaneSelector) (map[string]tmux.Pane, error) {
 		if _, ok := ctx.Deadline(); !ok {
 			t.Fatal("unbounded collection")
 		}
-		if !reflect.DeepEqual(filter, []int{0}) {
-			t.Fatalf("lost pane selector: %v", filter)
+		if len(filter) != 1 || filter[0].Kind != tmux.PaneSelectorPaneIndex || filter[0].Index != 0 {
+			t.Fatalf("lost pane selector: %+v", filter)
 		}
 		f.calls = append(f.calls, "targets")
 		return map[string]tmux.Pane{"%7": {ID: "%7"}, "%8": {ID: "%8"}}, nil
@@ -178,7 +178,7 @@ func TestRanoStatsSurfaceFailsWithoutCompleteSources(t *testing.T) {
 				f.statsErr = failure
 			}
 			f.stats = []tools.RanoProcessStats{{PID: 42, ConnectionCount: 9}}
-			collect := func(context.Context, []int) (map[string]tmux.Pane, error) {
+			collect := func(context.Context, []tmux.PaneSelector) (map[string]tmux.Pane, error) {
 				if stage == "targets" {
 					return nil, failure
 				}
@@ -202,7 +202,7 @@ func TestRanoStatsMissingDatabaseIsDependencyMissing(t *testing.T) {
 	f := readyRanoStatsFixture()
 	f.statsErr = fmt.Errorf("%w at /data/rano/observer.sqlite: start rano's monitor", tools.ErrRanoNoDatabase)
 	f.stats = []tools.RanoProcessStats{{PID: 42, ConnectionCount: 9}}
-	out, err := getRanoStats(RanoStatsOptions{}, f, f, func(context.Context, []int) (map[string]tmux.Pane, error) {
+	out, err := getRanoStats(RanoStatsOptions{}, f, f, func(context.Context, []tmux.PaneSelector) (map[string]tmux.Pane, error) {
 		return map[string]tmux.Pane{}, nil
 	})
 	if err != nil || out.Success || out.ErrorCode != ErrCodeDependencyMissing || ExitCodeForResponse(out.RobotResponse) != 1 {
@@ -217,13 +217,67 @@ func TestRanoStatsMissingDatabaseIsDependencyMissing(t *testing.T) {
 func TestRanoStatsRejectsInvalidWindowBeforeProbing(t *testing.T) {
 	for _, window := range []string{"-1m", "0s", "18446744073709551615w"} {
 		f := readyRanoStatsFixture()
-		out, err := getRanoStats(RanoStatsOptions{Window: window}, f, f, func(context.Context, []int) (map[string]tmux.Pane, error) {
+		out, err := getRanoStats(RanoStatsOptions{Window: window}, f, f, func(context.Context, []tmux.PaneSelector) (map[string]tmux.Pane, error) {
 			t.Fatal("invalid window read topology")
 			return nil, nil
 		})
 		if err != nil || out.Success || out.ErrorCode != ErrCodeInvalidFlag || len(f.calls) != 0 {
 			t.Fatalf("window %s = %+v %v", window, out, err)
 		}
+	}
+}
+
+func TestRanoStatsSupportsWindowPaneAndPaneIDSelectors(t *testing.T) {
+	t.Parallel()
+	f := readyRanoStatsFixture()
+	win1 := &rano.PaneIdentity{PaneID: "%7", Session: "workers", PaneIndex: 0, WindowIndex: 1, AgentType: tmux.AgentClaude}
+	win2 := &rano.PaneIdentity{PaneID: "%8", Session: "workers", PaneIndex: 0, WindowIndex: 2, AgentType: tmux.AgentCodex}
+	f.pids = map[int]*rano.PaneIdentity{42: win1, 44: win2}
+	f.stats = []tools.RanoProcessStats{
+		{PID: 42, ConnectionCount: 3},
+		{PID: 44, ConnectionCount: 5},
+	}
+	allPanes := []tmux.Pane{
+		{ID: "%7", WindowIndex: 1, Index: 0, Type: tmux.AgentClaude},
+		{ID: "%8", WindowIndex: 2, Index: 0, Type: tmux.AgentCodex},
+	}
+	collect := func(_ context.Context, selectors []tmux.PaneSelector) (map[string]tmux.Pane, error) {
+		targets := make(map[string]tmux.Pane)
+		for _, p := range allPanes {
+			if ranoPaneMatchesSelectors(p, selectors) {
+				targets[paneIdentityKey(p, "workers")] = p
+			}
+		}
+		return targets, nil
+	}
+
+	out, err := getRanoStats(RanoStatsOptions{PaneSelectors: []string{"2.0"}}, f, f, collect)
+	if err != nil || !out.Success || len(out.Panes) != 1 || out.Total.ConnectionCount != 5 {
+		t.Fatalf("W.P selector 2.0 failed: %+v %v", out, err)
+	}
+	if _, ok := out.Panes["%8"]; !ok {
+		t.Fatalf("expected only %%8 for selector 2.0, got %+v", out.Panes)
+	}
+	if !reflect.DeepEqual(out.Query.PaneSelectors, []string{"2.0"}) {
+		t.Fatalf("Query.PaneSelectors = %v, want [2.0]", out.Query.PaneSelectors)
+	}
+
+	outID, err := getRanoStats(RanoStatsOptions{PaneSelectors: []string{"%7"}}, f, f, collect)
+	if err != nil || !outID.Success || len(outID.Panes) != 1 || outID.Total.ConnectionCount != 3 {
+		t.Fatalf("%%N selector %%7 failed: %+v %v", outID, err)
+	}
+	if _, ok := outID.Panes["%7"]; !ok {
+		t.Fatalf("expected only %%7 for selector %%7, got %+v", outID.Panes)
+	}
+
+	// Invalid selector fails closed before probing adapter or tmux.
+	bad := readyRanoStatsFixture()
+	badOut, err := getRanoStats(RanoStatsOptions{PaneSelectors: []string{"bad-sel"}}, bad, bad, func(context.Context, []tmux.PaneSelector) (map[string]tmux.Pane, error) {
+		t.Fatal("invalid selector should not collect targets")
+		return nil, nil
+	})
+	if err != nil || badOut.Success || badOut.ErrorCode != ErrCodeInvalidFlag || len(bad.calls) != 0 {
+		t.Fatalf("invalid selector = %+v %v calls=%v", badOut, err, bad.calls)
 	}
 }
 
@@ -251,11 +305,17 @@ func TestRanoPaneSelectionUsesRoleNotIndex(t *testing.T) {
 	if got := paneIdentityKey(pane, "workers"); got != "%7" {
 		t.Fatalf("used mutable identity %q", got)
 	}
+	untitledWin2 := tmux.Pane{Index: 0, WindowIndex: 2}
+	if got := paneIdentityKey(untitledWin2, "workers"); got != "workers:2.0" {
+		t.Fatalf("paneIdentityKey untitled multi-window = %q, want workers:2.0", got)
+	}
 }
 
 func TestRanoStatsSuccessEmptyIsNotUnavailable(t *testing.T) {
 	f := readyRanoStatsFixture()
-	out, err := getRanoStats(RanoStatsOptions{Window: "1d"}, f, f, func(context.Context, []int) (map[string]tmux.Pane, error) { return map[string]tmux.Pane{}, nil })
+	out, err := getRanoStats(RanoStatsOptions{Window: "1d"}, f, f, func(context.Context, []tmux.PaneSelector) (map[string]tmux.Pane, error) {
+		return map[string]tmux.Pane{}, nil
+	})
 	if err != nil || !out.Success || out.Panes == nil || len(out.Panes) != 0 || out.Measurement != "connection_events" {
 		t.Fatalf("checked-empty surface = %+v %v", out, err)
 	}

@@ -15,10 +15,8 @@ package robot
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log/slog"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -214,12 +212,9 @@ func discoverCMDaemonClient(projectDir, sessionID string) (*cm.Client, bool) {
 	if !filepath.IsAbs(projectDir) || strings.TrimSpace(sessionID) == "" || tmux.ValidateSessionName(sessionID) != nil {
 		return nil, false
 	}
-	data, err := os.ReadFile(filepath.Join(projectDir, ".ntm", "pids", "cm-"+sessionID+".pid"))
-	if err != nil {
-		return nil, false
-	}
-	var info cm.PIDFileInfo
-	if json.Unmarshal(data, &info) != nil || info.PID <= 0 || !process.IsAlive(info.PID) || info.Port <= 0 || info.Port > 65535 {
+	pidPath := filepath.Join(projectDir, ".ntm", "pids", "cm-"+sessionID+".pid")
+	info, err := cm.ReadPIDFileContained(projectDir, pidPath)
+	if err != nil || info.PID <= 0 || !process.IsAlive(info.PID) || info.Port <= 0 || info.Port > 65535 {
 		return nil, false
 	}
 	return cm.NewPortClient(info.Port, sessionID), true

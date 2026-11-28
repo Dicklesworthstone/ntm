@@ -26,8 +26,10 @@ var ErrRestoreContextNotReady = errors.New("restored agent is not ready for cont
 // treating process startup as permission to submit input. Capture only the
 // exact restored pane and only its visible screen; unrelated panes and old
 // scrollback must not determine whether this recipient is ready.
-func waitForRestoreContextReady(ctx context.Context, session, paneID string, expected tmux.AgentType) error {
-	client := tmux.DefaultClient
+func waitForRestoreContextReady(ctx context.Context, client *tmux.Client, session, paneID string, expected tmux.AgentType) error {
+	if client == nil {
+		client = tmux.DefaultClient
+	}
 	observer := status.NewSessionObserverWithDependencies(nil, status.SessionObserverConfig{}, status.SessionObserverDependencies{
 		ListPanes: func(ctx context.Context, session string) ([]tmux.PaneActivity, error) {
 			panes, err := client.GetPanesContext(ctx, session)

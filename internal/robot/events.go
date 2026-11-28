@@ -1230,8 +1230,9 @@ func PrintAttention(opts AttentionOptions) int {
 			break
 		}
 
-		// Check for attention events since our cursor
-		result := checkAttentionConditions(
+		// Check for attention events since our cursor against the same feed we digest.
+		result := checkAttentionConditionsWithFeed(
+			feed,
 			[]string{opts.Condition},
 			attentionCursor,
 			opts.Session,

@@ -381,9 +381,13 @@ func RunAuditQuery(ctx context.Context, opts AuditOptions) (*audit.QueryResult, 
 // ListAuditLogFiles lists JSONL audit log files in auditDir, optionally scoped to session.
 func ListAuditLogFiles(auditDir, session string) ([]AuditLogFileSummary, error) {
 	resolvedDir := resolveRobotAuditDir(auditDir)
+	trimmedSession := strings.TrimSpace(session)
 	pattern := filepath.Join(resolvedDir, "*.jsonl")
-	if strings.TrimSpace(session) != "" {
-		pattern = filepath.Join(resolvedDir, strings.TrimSpace(session)+"-*.jsonl")
+	if trimmedSession != "" {
+		if !isSafeAuditSessionSlug(trimmedSession) {
+			return nil, fmt.Errorf("invalid audit session %q", session)
+		}
+		pattern = filepath.Join(resolvedDir, trimmedSession+"-*.jsonl")
 	}
 
 	matches, err := filepath.Glob(pattern)
@@ -394,10 +398,15 @@ func ListAuditLogFiles(auditDir, session string) ([]AuditLogFileSummary, error) 
 		return []AuditLogFileSummary{}, nil
 	}
 
+	cleanResolvedDir := filepath.Clean(resolvedDir)
+	realResolvedDir, _ := filepath.EvalSymlinks(cleanResolvedDir)
 	logs := make([]AuditLogFileSummary, 0, len(matches))
 	for _, match := range matches {
+		if !isContainedAuditFile(cleanResolvedDir, realResolvedDir, match) {
+			continue
+		}
 		info, statErr := os.Stat(match)
-		if statErr != nil || info.IsDir() {
+		if statErr != nil || info.IsDir() || !info.Mode().IsRegular() {
 			continue
 		}
 		fname := filepath.Base(match)
@@ -419,6 +428,9 @@ func VerifyAuditLogs(auditDir, session string) ([]AuditVerifyFileResult, bool, e
 	trimmedSession := strings.TrimSpace(session)
 	pattern := filepath.Join(resolvedDir, "*.jsonl")
 	if trimmedSession != "" {
+		if !isSafeAuditSessionSlug(trimmedSession) {
+			return nil, false, nil, fmt.Errorf("invalid audit session %q", session)
+		}
 		pattern = filepath.Join(resolvedDir, trimmedSession+"-*.jsonl")
 	}
 
@@ -426,18 +438,27 @@ func VerifyAuditLogs(auditDir, session string) ([]AuditVerifyFileResult, bool, e
 	if err != nil {
 		return nil, false, nil, fmt.Errorf("failed to find log files: %w", err)
 	}
-	if len(matches) == 0 {
+	cleanResolvedDir := filepath.Clean(resolvedDir)
+	realResolvedDir, _ := filepath.EvalSymlinks(cleanResolvedDir)
+	filtered := make([]string, 0, len(matches))
+	for _, match := range matches {
+		if !isContainedAuditFile(cleanResolvedDir, realResolvedDir, match) {
+			continue
+		}
+		filtered = append(filtered, match)
+	}
+	if len(filtered) == 0 {
 		if trimmedSession != "" {
 			return nil, false, nil, fmt.Errorf("no audit logs found for session %q", trimmedSession)
 		}
 		return []AuditVerifyFileResult{}, true, nil, nil
 	}
 
-	files := make([]AuditVerifyFileResult, 0, len(matches))
+	files := make([]AuditVerifyFileResult, 0, len(filtered))
 	verified := true
 	var verificationErrors []error
 
-	for _, logPath := range matches {
+	for _, logPath := range filtered {
 		fname := filepath.Base(logPath)
 		if err := audit.VerifyIntegrity(logPath); err != nil {
 			verified = false
@@ -458,6 +479,27 @@ func VerifyAuditLogs(auditDir, session string) ([]AuditVerifyFileResult, bool, e
 	}
 
 	return files, verified, errors.Join(verificationErrors...), nil
+}
+
+func isContainedAuditFile(cleanDir, realDir, candidate string) bool {
+	cleanCandidate := filepath.Clean(candidate)
+	if filepath.Dir(cleanCandidate) != cleanDir {
+		return false
+	}
+	if info, err := os.Lstat(cleanCandidate); err != nil || info.Mode()&os.ModeSymlink != 0 || info.IsDir() || !info.Mode().IsRegular() {
+		return false
+	}
+	if realDir != "" {
+		realCandidate, err := filepath.EvalSymlinks(cleanCandidate)
+		if err != nil {
+			return false
+		}
+		rel, err := filepath.Rel(realDir, realCandidate)
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+			return false
+		}
+	}
+	return true
 }
 
 // ParseAuditTimeArg parses an RFC3339/RFC3339Nano timestamp, YYYY-MM-DD date, or

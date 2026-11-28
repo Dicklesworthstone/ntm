@@ -3,6 +3,7 @@ package robot
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -102,13 +103,77 @@ func GetRedactPreview(opts RedactOptions) (*RedactOutput, error) {
 				Findings:      []RedactPreviewFinding{},
 			}, nil
 		}
-		raw, err := os.ReadFile(abs)
+		const maxRedactFileBytes = 10 << 20 // 10 MiB cap
+		info, statErr := os.Stat(abs)
+		if statErr != nil {
+			return &RedactOutput{
+				RobotResponse: NewErrorResponse(
+					fmt.Errorf("stat %q: %w", abs, statErr),
+					ErrCodeInvalidFlag,
+					"Ensure --redact-file points to an existing readable regular file",
+				),
+				SchemaID:      redactSchemaID,
+				SchemaVersion: redactSchemaVersion,
+				Findings:      []RedactPreviewFinding{},
+			}, nil
+		}
+		if !info.Mode().IsRegular() {
+			return &RedactOutput{
+				RobotResponse: NewErrorResponse(
+					fmt.Errorf("--redact-file %q is not a regular file", abs),
+					ErrCodeInvalidFlag,
+					"Provide a regular file path for --redact-file",
+				),
+				SchemaID:      redactSchemaID,
+				SchemaVersion: redactSchemaVersion,
+				Findings:      []RedactPreviewFinding{},
+			}, nil
+		}
+		if info.Size() > maxRedactFileBytes {
+			return &RedactOutput{
+				RobotResponse: NewErrorResponse(
+					fmt.Errorf("--redact-file %q exceeds %d-byte limit (%d bytes)", abs, maxRedactFileBytes, info.Size()),
+					ErrCodeInvalidFlag,
+					"Provide a file smaller than 10 MiB",
+				),
+				SchemaID:      redactSchemaID,
+				SchemaVersion: redactSchemaVersion,
+				Findings:      []RedactPreviewFinding{},
+			}, nil
+		}
+		f, openErr := os.Open(abs)
+		if openErr != nil {
+			return &RedactOutput{
+				RobotResponse: NewErrorResponse(
+					fmt.Errorf("read %q: %w", abs, openErr),
+					ErrCodeInvalidFlag,
+					"Ensure --redact-file points to an existing readable file",
+				),
+				SchemaID:      redactSchemaID,
+				SchemaVersion: redactSchemaVersion,
+				Findings:      []RedactPreviewFinding{},
+			}, nil
+		}
+		raw, err := io.ReadAll(io.LimitReader(f, maxRedactFileBytes+1))
+		_ = f.Close()
 		if err != nil {
 			return &RedactOutput{
 				RobotResponse: NewErrorResponse(
 					fmt.Errorf("read %q: %w", abs, err),
 					ErrCodeInvalidFlag,
 					"Ensure --redact-file points to an existing readable file",
+				),
+				SchemaID:      redactSchemaID,
+				SchemaVersion: redactSchemaVersion,
+				Findings:      []RedactPreviewFinding{},
+			}, nil
+		}
+		if int64(len(raw)) > maxRedactFileBytes {
+			return &RedactOutput{
+				RobotResponse: NewErrorResponse(
+					fmt.Errorf("--redact-file %q exceeds %d-byte limit", abs, maxRedactFileBytes),
+					ErrCodeInvalidFlag,
+					"Provide a file smaller than 10 MiB",
 				),
 				SchemaID:      redactSchemaID,
 				SchemaVersion: redactSchemaVersion,

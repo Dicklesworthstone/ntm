@@ -109,12 +109,6 @@ func (d *UnifiedDetector) analyzeAt(paneID, paneName, agentType string, output s
 	return status
 }
 
-// determineState calculates state based on output and activity
-func (d *UnifiedDetector) determineState(output, agentType string, lastActivity time.Time) (AgentState, ErrorType) {
-	state, errType, _ := d.determineStateAt(output, agentType, lastActivity, time.Now(), 0)
-	return state, errType
-}
-
 func (d *UnifiedDetector) determineStateAt(output, agentType string, lastActivity, observedAt time.Time, paneWidth int) (AgentState, ErrorType, int) {
 	canonical := agent.AgentType(agentType).Canonical()
 	state, errType := d.foregroundStateAt(output, string(canonical), lastActivity, observedAt)
@@ -253,11 +247,22 @@ func (d *UnifiedDetector) foregroundStateAt(output, agentType string, lastActivi
 		}
 	}
 
-	// Registered plugin agents with declared readiness patterns get the same
-	// treatment as the built-ins above (ntm#260): their Working patterns are
-	// authoritative and their Idle patterns outrank the velocity gate, which
-	// is window-scoped and kept fresh by any busy sibling pane.
-	if pp, ok := agent.LookupPluginPatterns(agent.AgentType(agentType)); ok && pp.Declared() {
+	// Pi draws a bottom-anchored composer and 2-line footer at all times; its
+	// structural parser handles narrow spinners and exited shells without relying
+	// on global plugin registration. Chain the generic plugin fallback with else
+	// so exited pi shells with stale spinners never fall through to raw regexes.
+	if agent.AgentType(agentType).Canonical() == agent.AgentTypePi {
+		if agent.PiActivelyWorking(output, 0) {
+			return StateWorking, ErrorNone
+		}
+		if DetectIdleFromOutput(output, agentType) {
+			return StateIdle, ErrorNone
+		}
+	} else if pp, ok := agent.LookupPluginPatterns(agent.AgentType(agentType)); ok && pp.Declared() {
+		// Registered plugin agents with declared readiness patterns get the same
+		// treatment as the built-ins above (ntm#260): their Working patterns are
+		// authoritative and their Idle patterns outrank the velocity gate, which
+		// is window-scoped and kept fresh by any busy sibling pane.
 		if agent.PluginActivelyWorking(output, agent.AgentType(agentType), 0) {
 			return StateWorking, ErrorNone
 		}
@@ -313,6 +318,14 @@ func (d *UnifiedDetector) foregroundStateAt(output, agentType string, lastActivi
 	// but keep this as a safety net in case the checks above are reordered.
 	if isAtPrompt {
 		return StateIdle, ErrorNone
+	}
+
+	// Pi's pinned composer/footer is the sole idle signal when the agent type is
+	// known to be Pi (and an active trust dialog is never idle); generic short-line
+	// heuristics must not promote an exited Pi shell or partial redraw to StateIdle.
+	if (agent.AgentType(agentType).Canonical() == agent.AgentTypePi && !agent.PiIdlePromptShowing(output)) ||
+		(isKnownAgentType(agentType) && agent.TrustDialogVisible(output)) {
+		return StateUnknown, ErrorNone
 	}
 
 	// Heuristic: if no recent activity and output suggests agent is waiting,

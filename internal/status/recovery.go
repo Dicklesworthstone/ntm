@@ -102,10 +102,6 @@ func (rm *RecoveryManager) canSendRecoveryLocked(paneID string) (bool, string) {
 	return true, ""
 }
 
-func (rm *RecoveryManager) SendRecoveryPrompt(session string, paneIndex int) (bool, error) {
-	return rm.SendRecoveryPromptByID(session, paneIndex, makePaneID(session, paneIndex), "")
-}
-
 // SendRecoveryPromptByID preserves an explicit tmux pane ID across window changes.
 func (rm *RecoveryManager) SendRecoveryPromptByID(session string, paneIndex int, paneID, triggerText string) (bool, error) {
 	kind, resolvedID, err := rm.recoveryPaneInfo(session, paneIndex, paneID)

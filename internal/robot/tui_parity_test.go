@@ -3214,3 +3214,54 @@ func TestGetPaletteXFEnabledKnob(t *testing.T) {
 		t.Fatal("xf.enabled=false must not inject the xf-search palette entry")
 	}
 }
+
+func TestGetBeadShow_IncludeComments(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("stub br uses POSIX sh")
+	}
+	binDir := t.TempDir()
+	brScript := `#!/bin/sh
+cat <<'JSON'
+[
+  {
+    "id": "bd-test-1",
+    "title": "Sample bead",
+    "status": "open",
+    "issue_type": "task",
+    "priority": 1,
+    "description": "Details",
+    "comments": [
+      {"author": "alice", "created_at": "2026-11-26T00:00:00Z", "text": "Primary text comment"},
+      {"author": "bob", "created_at": "2026-11-26T00:01:00Z", "body": "Legacy body comment"}
+    ]
+  }
+]
+JSON
+`
+	if err := os.WriteFile(filepath.Join(binDir, "br"), []byte(brScript), 0o755); err != nil {
+		t.Fatalf("write stub br: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	withComments, err := GetBeadShow(BeadShowOptions{BeadID: "bd-test-1", IncludeComments: true})
+	if err != nil {
+		t.Fatalf("GetBeadShow(IncludeComments=true): %v", err)
+	}
+	if !withComments.Success || len(withComments.Comments) != 2 {
+		t.Fatalf("expected 2 comments, got success=%v comments=%+v", withComments.Success, withComments.Comments)
+	}
+	if withComments.Comments[0].Author != "alice" || withComments.Comments[0].Body != "Primary text comment" {
+		t.Fatalf("comment[0] = %+v, want alice/Primary text comment", withComments.Comments[0])
+	}
+	if withComments.Comments[1].Author != "bob" || withComments.Comments[1].Body != "Legacy body comment" {
+		t.Fatalf("comment[1] = %+v, want bob/Legacy body comment", withComments.Comments[1])
+	}
+
+	withoutComments, err := GetBeadShow(BeadShowOptions{BeadID: "bd-test-1", IncludeComments: false})
+	if err != nil {
+		t.Fatalf("GetBeadShow(IncludeComments=false): %v", err)
+	}
+	if !withoutComments.Success || len(withoutComments.Comments) != 0 {
+		t.Fatalf("expected comments omitted when IncludeComments=false, got %+v", withoutComments.Comments)
+	}
+}

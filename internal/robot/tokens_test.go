@@ -11,70 +11,40 @@ import (
 )
 
 // =============================================================================
-// splitJSONLines tests
+// readTokenEvents tests (canonical bounded + decryption-aware events.ReadSince)
 // =============================================================================
 
-func TestSplitJSONLines(t *testing.T) {
-
-	tests := []struct {
-		name     string
-		input    []byte
-		wantLen  int
-		wantVals []string
-	}{
-		{
-			name:     "empty input",
-			input:    []byte{},
-			wantLen:  0,
-			wantVals: nil,
-		},
-		{
-			name:     "single line no newline",
-			input:    []byte(`{"a":1}`),
-			wantLen:  1,
-			wantVals: []string{`{"a":1}`},
-		},
-		{
-			name:     "single line with newline",
-			input:    []byte("{\"a\":1}\n"),
-			wantLen:  1,
-			wantVals: []string{`{"a":1}`},
-		},
-		{
-			name:     "two lines",
-			input:    []byte("{\"a\":1}\n{\"b\":2}\n"),
-			wantLen:  2,
-			wantVals: []string{`{"a":1}`, `{"b":2}`},
-		},
-		{
-			name:     "trailing data after last newline",
-			input:    []byte("{\"a\":1}\n{\"b\":2}"),
-			wantLen:  2,
-			wantVals: []string{`{"a":1}`, `{"b":2}`},
-		},
-		{
-			name:     "empty lines between data",
-			input:    []byte("{\"a\":1}\n\n{\"b\":2}\n"),
-			wantLen:  3,
-			wantVals: []string{`{"a":1}`, ``, `{"b":2}`},
-		},
+func TestReadTokenEvents_FiltersCutoffSessionAndRejectsNonRegular(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	if _, err := readTokenEvents(dir, time.Time{}, "", ""); err == nil {
+		t.Fatal("expected error reading directory as token event log")
 	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			got := splitJSONLines(tc.input)
-			if len(got) != tc.wantLen {
-				t.Errorf("splitJSONLines() returned %d lines, want %d", len(got), tc.wantLen)
-			}
-			for i, want := range tc.wantVals {
-				if i >= len(got) {
-					break
-				}
-				if string(got[i]) != want {
-					t.Errorf("line %d = %q, want %q", i, string(got[i]), want)
-				}
-			}
-		})
+	now := time.Now().UTC().Truncate(time.Second)
+	logPath := filepath.Join(dir, "events.jsonl")
+	raw := []events.Event{
+		{Timestamp: now.Add(-2 * time.Hour), Type: events.EventPromptSend, Session: "s1", Data: map[string]interface{}{"target_types": "claude"}},
+		{Timestamp: now.Add(-10 * time.Minute), Type: events.EventPromptSend, Session: "s1", Data: map[string]interface{}{"target_types": "pi"}},
+		{Timestamp: now.Add(-5 * time.Minute), Type: events.EventPromptSend, Session: "s2", Data: map[string]interface{}{"target_types": "pi"}},
+	}
+	var payload []byte
+	for _, ev := range raw {
+		b, err := json.Marshal(ev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload = append(payload, b...)
+		payload = append(payload, '\n')
+	}
+	if err := os.WriteFile(logPath, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := readTokenEvents(logPath, now.Add(-time.Hour), "s1", "pi")
+	if err != nil {
+		t.Fatalf("readTokenEvents: %v", err)
+	}
+	if len(got) != 1 || got[0].Session != "s1" {
+		t.Fatalf("readTokenEvents = %+v, want 1 event in session s1", got)
 	}
 }
 

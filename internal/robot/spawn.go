@@ -312,18 +312,19 @@ func newSpawnOutput(startTime time.Time, opts SpawnOptions) *SpawnOutput {
 	}
 }
 
+// MaxSpawnAgents bounds total agents requested in a single spawn call so
+// untrusted/dry-run requests cannot trigger OOM slice preallocations.
+const MaxSpawnAgents = 256
+
 func validateSpawnRequest(opts SpawnOptions) (string, error) {
-	maxAgents := int(^uint(0) >> 1)
-	if !opts.NoUserPane {
-		maxAgents-- // Leave room for the user pane in totalPanes.
-	}
+	maxAgents := MaxSpawnAgents
 	total := 0
 	for _, spec := range opts.agentCounts() {
 		if spec.count < 0 {
 			return "", fmt.Errorf("--spawn-%s must be zero or greater, got %d", agentTypeShort(spec.agentType), spec.count)
 		}
 		if spec.count > maxAgents-total {
-			return "", errors.New("requested agent count exceeds supported pane capacity")
+			return "", fmt.Errorf("requested agent count exceeds supported pane capacity (%d)", maxAgents)
 		}
 		total += spec.count
 	}
@@ -858,8 +859,8 @@ func GetSpawn(ctx context.Context, opts SpawnOptions, cfg *config.Config) (*Spaw
 		output.Error = err.Error()
 		return output, nil
 	}
-	if opts.ConfigPath != "" {
-		path, err := filepath.Abs(opts.ConfigPath)
+	if trimmed := strings.TrimSpace(opts.ConfigPath); trimmed != "" {
+		path, err := filepath.Abs(config.ExpandHome(trimmed))
 		if err != nil {
 			output.Error = "cannot resolve selected spawn configuration"
 			output.RobotResponse = NewErrorResponse(err, ErrCodeInvalidFlag, "Use an absolute configuration path")
@@ -1406,7 +1407,7 @@ func GetSpawn(ctx context.Context, opts SpawnOptions, cfg *config.Config) (*Spaw
 	hookExec := deps.HookExecutor
 	if hookExec == nil {
 		var hookLoadErr error
-		hookExec, hookLoadErr = session.LoadSpawnHooks(opts.NoHooks)
+		hookExec, hookLoadErr = session.LoadSpawnHooks(opts.NoHooks, opts.ConfigPath)
 		if hookLoadErr != nil {
 			slog.Warn("[robot.spawn] could not load hooks config", "session", opts.Session, "error", hookLoadErr)
 		}
@@ -2261,6 +2262,10 @@ func launchAgentWithModel(ctx context.Context, pane tmux.Pane, sessionName, agen
 		agent.StartupMs = time.Since(startTime).Milliseconds()
 		return agent, fmt.Errorf("launch canceled: %w", err)
 	}
+	claudeIsolationKey := ""
+	if personaMeta.claudeLaunchEnv != nil {
+		claudeIsolationKey = strconv.Itoa(num)
+	}
 	launchSpec := tmux.AgentLaunchSpec{
 		Version:                  tmux.AgentLaunchSpecVersion,
 		AgentType:                tmux.AgentType(agentType).Canonical(),
@@ -2274,6 +2279,7 @@ func launchAgentWithModel(ctx context.Context, pane tmux.Pane, sessionName, agen
 		CAAMProfile:              personaMeta.caamProfile,
 		ClaudeIsolateCredentials: personaMeta.claudeLaunchEnv != nil,
 		ClaudeTokenFile:          personaMeta.claudeTokenFile,
+		ClaudeIsolationKey:       claudeIsolationKey,
 	}
 	launchSpec.SystemPromptSHA256, err = session.PersonaPromptSHA256(personaMeta.systemPromptFile)
 	if err != nil {
@@ -2594,6 +2600,18 @@ func spawnModelHints(cfg *config.Config, opts SpawnOptions) []string {
 		{"aider", opts.AiderModel},
 		{"cursor", opts.CursorModel},
 	}
+	if len(opts.PluginAgents) > 0 {
+		pluginNames := make([]string, 0, len(opts.PluginAgents))
+		for name := range opts.PluginAgents {
+			pluginNames = append(pluginNames, name)
+		}
+		sort.Strings(pluginNames)
+		for _, name := range pluginNames {
+			if m := strings.TrimSpace(opts.PluginAgents[name].Model); m != "" {
+				requested = append(requested, struct{ agentType, model string }{name, m})
+			}
+		}
+	}
 	var hints []string
 	for _, req := range requested {
 		if req.model == "" {
@@ -2694,6 +2712,22 @@ func renderAgentCommandForSlot(
 			cmdTemplate = defaultTmpls.Codex
 		case "gemini":
 			cmdTemplate = defaultTmpls.Gemini
+		case "antigravity":
+			cmdTemplate = defaultTmpls.Antigravity
+		case "grok":
+			cmdTemplate = defaultTmpls.Grok
+		case "omp":
+			cmdTemplate = defaultTmpls.Omp
+		case "oc":
+			cmdTemplate = defaultTmpls.Opencode
+		case "ollama":
+			cmdTemplate = defaultTmpls.Ollama
+		case "aider":
+			cmdTemplate = defaultTmpls.Aider
+		case "cursor":
+			cmdTemplate = defaultTmpls.Cursor
+		case "windsurf":
+			cmdTemplate = defaultTmpls.Windsurf
 		}
 	}
 	vars := config.AgentTemplateVars{
@@ -2847,11 +2881,23 @@ func recordSpawnRecoveryDeliveries(output *SpawnOutput) {
 			output.Recovery.DeliveredTo = append(output.Recovery.DeliveredTo, delivery.Pane)
 		}
 	}
+	multiWindow := spawnCoverageSpansMultipleWindows(output.Agents)
+	agentPaneByKey := make(map[string]string, len(output.Agents))
+	for _, agent := range output.Agents {
+		if agent.Type == "user" {
+			continue
+		}
+		agentPaneByKey[spawnCoveragePaneKey(agent.Pane, multiWindow)] = agent.Pane
+	}
 	for _, assigned := range output.Assignments {
 		// A replayed ledger row can describe a previous session's delivery.
 		// Only a receipt stamped by this spawn proves its handoff was sent.
 		if assigned.PromptSent && assigned.DeliveredAt != "" {
-			output.Recovery.DeliveredTo = append(output.Recovery.DeliveredTo, assigned.Pane)
+			pane := assigned.Pane
+			if canonical, ok := agentPaneByKey[spawnCoveragePaneKey(assigned.Pane, multiWindow)]; ok && canonical != "" {
+				pane = canonical
+			}
+			output.Recovery.DeliveredTo = append(output.Recovery.DeliveredTo, pane)
 		}
 	}
 }

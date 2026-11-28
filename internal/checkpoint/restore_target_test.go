@@ -14,38 +14,53 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
 
+type targetFixture struct {
+	dir    string
+	bin    string
+	log    string
+	exists string
+	client *tmux.Client
+}
+
+func (f *targetFixture) setExists(t *testing.T) {
+	t.Helper()
+	if err := os.WriteFile(f.exists, []byte("1"), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (f *targetFixture) restorer(storage *Storage) *Restorer {
+	var r *Restorer
+	if storage == nil {
+		r = NewRestorer()
+	} else {
+		r = NewRestorerWithStorage(storage)
+	}
+	r.client = f.client
+	return r
+}
+
 // A source session already exists. Only the explicitly selected destination
 // may be queried or mutated. The fake executable records complete arguments.
-func restoreTargetFixture(t *testing.T) string {
+func restoreTargetFixture(t *testing.T) *targetFixture {
 	t.Helper()
 	dir := t.TempDir()
 	log := filepath.Join(dir, "calls")
-	t.Setenv("XDG_DATA_HOME", t.TempDir())
-	t.Setenv("NTM_TARGET_TEST_LOG", log)
-	t.Setenv("NTM_TARGET_TEST_EXISTS", "")
+	exists := filepath.Join(dir, "exists")
 	bin := filepath.Join(dir, "tmux")
-	const script = `#!/bin/sh
-printf '%s\n' "$*" >> "$NTM_TARGET_TEST_LOG"
-case "$1" in
-  has-session)
-    if [ "$NTM_TARGET_TEST_EXISTS" = 1 ]; then exit 0; fi
-    case "$*" in *source*) exit 0 ;; esac
-    echo "can't find session: recovery" >&2; exit 1 ;;
-  list-windows) echo 0 ;;
-  list-panes)
-    printf '%%91_NTM_SEP_0_NTM_SEP_recovery__cc_1_NTM_SEP_claude_NTM_SEP_80_NTM_SEP_24_NTM_SEP_1_NTM_SEP_0_NTM_SEP_0_NTM_SEP_cc_NTM_SEP__NTM_SEP__NTM_SEP_0\n' ;;
-  display-message) echo claude ;;
-  capture-pane) printf '\342\235\257 \n' ;;
-esac
-`
-	if err := os.WriteFile(bin, []byte(script), 0700); err != nil {
+	if err := os.Symlink(restoreTargetStubScript, bin); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("NTM_TMUX_BINARY", bin)
-	old := tmux.DefaultClient
-	tmux.DefaultClient = tmux.NewClient("")
-	t.Cleanup(func() { tmux.DefaultClient = old })
-	return log
+	client := tmux.NewClient("")
+	client.Binary = bin
+	client.MaxSendDelay = 2 * time.Millisecond
+	return &targetFixture{
+		dir:    dir,
+		bin:    bin,
+		log:    log,
+		exists: exists,
+		client: client,
+	}
 }
 
 func targetCheckpoint(t *testing.T) *Checkpoint {
@@ -61,7 +76,8 @@ func targetCheckpoint(t *testing.T) *Checkpoint {
 }
 
 func TestRestoreIntoTargetPreservesCheckpointAndSource(t *testing.T) {
-	log := restoreTargetFixture(t)
+	t.Parallel()
+	f := restoreTargetFixture(t)
 	cp := targetCheckpoint(t)
 	storage := &Storage{BaseDir: t.TempDir()}
 	if err := storage.Save(cp); err != nil {
@@ -77,7 +93,7 @@ func TestRestoreIntoTargetPreservesCheckpointAndSource(t *testing.T) {
 		t.Fatal(err)
 	}
 	before, _ := json.Marshal(cp)
-	r := NewRestorerWithStorage(storage)
+	r := f.restorer(storage)
 	out, err := r.RestoreFromCheckpointContext(context.Background(), cp, RestoreOptions{
 		TargetSession: "recovery", SkipGitCheck: true, InjectContext: true,
 	})
@@ -91,7 +107,7 @@ func TestRestoreIntoTargetPreservesCheckpointAndSource(t *testing.T) {
 	if string(before) != string(after) || r.sourceSession != "" || r.ctx != nil {
 		t.Fatal("operation modified its source checkpoint or shared restorer")
 	}
-	calls, err := os.ReadFile(log)
+	calls, err := os.ReadFile(f.log)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,10 +123,11 @@ func TestRestoreIntoTargetPreservesCheckpointAndSource(t *testing.T) {
 }
 
 func TestRestoreTargetExistsRequiresForceOnDestination(t *testing.T) {
-	log := restoreTargetFixture(t)
-	t.Setenv("NTM_TARGET_TEST_EXISTS", "1")
+	t.Parallel()
+	f := restoreTargetFixture(t)
+	f.setExists(t)
 	cp := targetCheckpoint(t)
-	r := NewRestorer()
+	r := f.restorer(nil)
 	_, err := r.RestoreFromCheckpointContext(context.Background(), cp, RestoreOptions{TargetSession: "recovery"})
 	if !errors.Is(err, ErrSessionExists) {
 		t.Fatalf("occupied destination must be refused: %v", err)
@@ -119,40 +136,42 @@ func TestRestoreTargetExistsRequiresForceOnDestination(t *testing.T) {
 	if err != nil || out.SessionName != "recovery" {
 		t.Fatalf("authorized destination replacement failed: %+v, %v", out, err)
 	}
-	calls, _ := os.ReadFile(log)
+	calls, _ := os.ReadFile(f.log)
 	if strings.Contains(string(calls), "source") || strings.Count(string(calls), "kill-session") != 1 {
 		t.Fatalf("force must replace only the selected destination: %s", calls)
 	}
 }
 
 func TestRestoreTargetValidationBeforeIO(t *testing.T) {
-	log := restoreTargetFixture(t)
+	t.Parallel()
+	f := restoreTargetFixture(t)
 	for _, target := range []string{" ", "../escape", "bad:name", "recovery.1", "bad\nname"} {
-		_, err := NewRestorer().RestoreFromCheckpointContext(context.Background(), targetCheckpoint(t), RestoreOptions{TargetSession: target, Force: true})
+		_, err := f.restorer(nil).RestoreFromCheckpointContext(context.Background(), targetCheckpoint(t), RestoreOptions{TargetSession: target, Force: true})
 		if err == nil {
 			t.Fatalf("invalid target %q accepted", target)
 		}
 	}
 	cp := targetCheckpoint(t)
 	cp.SessionName = "../bad-source"
-	if _, err := NewRestorer().RestoreFromCheckpointContext(context.Background(), cp, RestoreOptions{TargetSession: "recovery"}); err == nil {
+	if _, err := f.restorer(nil).RestoreFromCheckpointContext(context.Background(), cp, RestoreOptions{TargetSession: "recovery"}); err == nil {
 		t.Fatal("valid target masked invalid source namespace")
 	}
-	calls, _ := os.ReadFile(log)
+	calls, _ := os.ReadFile(f.log)
 	if len(calls) != 0 {
 		t.Fatalf("invalid request invoked tmux: %s", calls)
 	}
 }
 
 func TestRestoreTargetDryRunPreservesCustomTitles(t *testing.T) {
-	log := restoreTargetFixture(t)
+	t.Parallel()
+	f := restoreTargetFixture(t)
 	cp := targetCheckpoint(t)
 	cp.Session.Panes[0].Title = "custom title referring to source"
-	out, err := NewRestorer().RestoreFromCheckpointContext(context.Background(), cp, RestoreOptions{TargetSession: "recovery", DryRun: true})
+	out, err := f.restorer(nil).RestoreFromCheckpointContext(context.Background(), cp, RestoreOptions{TargetSession: "recovery", DryRun: true})
 	if err != nil || out == nil || out.SessionName != "recovery" || out.SourceSession != "source" {
 		t.Fatalf("dry run lost source/destination: %+v, %v", out, err)
 	}
-	calls, _ := os.ReadFile(log)
+	calls, _ := os.ReadFile(f.log)
 	if strings.Count(strings.TrimSpace(string(calls)), "\n") != 0 || !strings.HasPrefix(string(calls), "has-session ") {
 		t.Fatalf("dry run mutated session: %s", calls)
 	}
@@ -162,12 +181,12 @@ func TestRestoreTargetDryRunPreservesCustomTitles(t *testing.T) {
 }
 
 func TestRestoreForceJoinsDestinationMonitorBeforeReplacement(t *testing.T) {
-	log := restoreTargetFixture(t)
-	t.Setenv("NTM_TARGET_TEST_EXISTS", "1")
-	oldStop := stopRestoreSessionMonitor
-	t.Cleanup(func() { stopRestoreSessionMonitor = oldStop })
+	t.Parallel()
+	f := restoreTargetFixture(t)
+	f.setExists(t)
 	entered, release := make(chan string, 1), make(chan struct{})
-	stopRestoreSessionMonitor = func(ctx context.Context, session string) error {
+	r := f.restorer(nil)
+	r.stopSessionMonitor = func(ctx context.Context, session string) error {
 		entered <- session
 		select {
 		case <-ctx.Done():
@@ -194,7 +213,7 @@ func TestRestoreForceJoinsDestinationMonitorBeforeReplacement(t *testing.T) {
 	})
 	go func() {
 		defer close(completed)
-		_, err := NewRestorer().RestoreFromCheckpointContext(ctx, cp, RestoreOptions{TargetSession: "recovery", Force: true, SkipGitCheck: true})
+		_, err := r.RestoreFromCheckpointContext(ctx, cp, RestoreOptions{TargetSession: "recovery", Force: true, SkipGitCheck: true})
 		done <- err
 	}()
 	select {
@@ -207,7 +226,7 @@ func TestRestoreForceJoinsDestinationMonitorBeforeReplacement(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("restore never reached monitor stop")
 	}
-	calls, err := os.ReadFile(log)
+	calls, err := os.ReadFile(f.log)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -223,7 +242,7 @@ func TestRestoreForceJoinsDestinationMonitorBeforeReplacement(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatalf("restore after monitor joined: %v", err)
 	}
-	calls, err = os.ReadFile(log)
+	calls, err = os.ReadFile(f.log)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -234,6 +253,7 @@ func TestRestoreForceJoinsDestinationMonitorBeforeReplacement(t *testing.T) {
 }
 
 func TestRestoreForceMonitorStopHonorsPreviewCancellationAndJournal(t *testing.T) {
+	t.Parallel()
 	stopFailure := errors.New("resident cleanup is incomplete")
 	journalFailure := errors.New("journal write unavailable")
 	for _, tc := range []struct {
@@ -251,12 +271,12 @@ func TestRestoreForceMonitorStopHonorsPreviewCancellationAndJournal(t *testing.T
 		{name: "canceled during journal before write", cancel: true, wantError: context.Canceled},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			log := restoreTargetFixture(t)
-			t.Setenv("NTM_TARGET_TEST_EXISTS", "1")
-			oldStop := stopRestoreSessionMonitor
-			t.Cleanup(func() { stopRestoreSessionMonitor = oldStop })
+			t.Parallel()
+			f := restoreTargetFixture(t)
+			f.setExists(t)
 			stops := 0
-			stopRestoreSessionMonitor = func(_ context.Context, session string) error {
+			r := f.restorer(nil)
+			r.stopSessionMonitor = func(_ context.Context, session string) error {
 				stops++
 				if session != "recovery" {
 					t.Errorf("stopped %q, want recovery", session)
@@ -276,13 +296,13 @@ func TestRestoreForceMonitorStopHonorsPreviewCancellationAndJournal(t *testing.T
 				}
 				return nil
 			})
-			_, err := NewRestorer().RestoreFromCheckpointContext(ctx, targetCheckpoint(t), RestoreOptions{
+			_, err := r.RestoreFromCheckpointContext(ctx, targetCheckpoint(t), RestoreOptions{
 				TargetSession: "recovery", Force: true, DryRun: tc.dryRun, SkipGitCheck: true,
 			})
 			if !errors.Is(err, tc.wantError) || stops != tc.wantStops {
 				t.Fatalf("restore error=%v stops=%d, want %v and %d", err, stops, tc.wantError, tc.wantStops)
 			}
-			calls, err := os.ReadFile(log)
+			calls, err := os.ReadFile(f.log)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -294,33 +314,32 @@ func TestRestoreForceMonitorStopHonorsPreviewCancellationAndJournal(t *testing.T
 }
 
 func TestRestoreRemoteTargetKeepsSameNamedLocalMonitor(t *testing.T) {
-	logPath := restoreTargetFixture(t)
-	t.Setenv("NTM_TARGET_TEST_EXISTS", "1")
-	dir := filepath.Dir(logPath)
-	const sshScript = `#!/bin/sh
+	f := restoreTargetFixture(t)
+	f.setExists(t)
+	sshScript := fmt.Sprintf(`#!/bin/sh
 if [ "$1" != -- ] || [ "$2" != operator@remote.example ]; then exit 2; fi
-printf 'remote-host %s\n' "$2" >> "$NTM_TARGET_TEST_LOG"
+printf 'remote-host %%s\n' "$2" >> %s
 exec /bin/sh -c "$3"
-`
-	if err := os.WriteFile(filepath.Join(dir, "ssh"), []byte(sshScript), 0700); err != nil {
+`, tmux.ShellQuote(f.log))
+	if err := os.WriteFile(filepath.Join(f.dir, "ssh"), []byte(sshScript), 0700); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	tmux.DefaultClient = tmux.NewClient("operator@remote.example")
-	oldStop := stopRestoreSessionMonitor
-	t.Cleanup(func() { stopRestoreSessionMonitor = oldStop })
+	t.Setenv("PATH", f.dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	r := f.restorer(nil)
+	r.client = tmux.NewClient("operator@remote.example")
+	r.client.MaxSendDelay = 2 * time.Millisecond
 	stops := 0
-	stopRestoreSessionMonitor = func(context.Context, string) error {
+	r.stopSessionMonitor = func(context.Context, string) error {
 		stops++
 		return errors.New("same-named local resident must remain running")
 	}
-	result, err := NewRestorer().RestoreFromCheckpointContext(t.Context(), targetCheckpoint(t), RestoreOptions{
+	result, err := r.RestoreFromCheckpointContext(t.Context(), targetCheckpoint(t), RestoreOptions{
 		TargetSession: "recovery", Force: true, SkipGitCheck: true,
 	})
 	if err != nil || result == nil || result.SessionName != "recovery" || stops != 0 {
 		t.Fatalf("remote restore touched local monitor: result=%+v err=%v local stops=%d", result, err, stops)
 	}
-	calls, err := os.ReadFile(logPath)
+	calls, err := os.ReadFile(f.log)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -333,11 +352,9 @@ exec /bin/sh -c "$3"
 func TestRestoreRemotePaneDirectoriesAreValidatedOnOwningHost(t *testing.T) {
 	for _, unavailable := range []bool{false, true} {
 		t.Run(fmt.Sprintf("unavailable=%v", unavailable), func(t *testing.T) {
-			logPath := restoreTargetFixture(t)
-			dir := filepath.Dir(logPath)
-			t.Setenv("NTM_TARGET_TEST_EXISTS", "1")
-			t.Setenv("NTM_REMOTE_PATH_UNAVAILABLE", fmt.Sprint(unavailable))
-			const sshScript = `#!/bin/sh
+			f := restoreTargetFixture(t)
+			f.setExists(t)
+			sshScript := fmt.Sprintf(`#!/bin/sh
 if [ "$1" != -- ] || [ "$2" != operator@remote.example ]; then exit 2; fi
 cmd="$3"
 case "$cmd" in
@@ -346,30 +363,32 @@ case "$cmd" in
     cmd="$3"
     ;;
 esac
-printf 'remote-shell %s\n' "$cmd" >> "$NTM_TARGET_TEST_LOG"
+printf 'remote-shell %%s\n' "$cmd" >> %s
 case "$cmd" in
   test\ *)
-    case "$cmd" in *agent-worktree*) if [ "$NTM_REMOTE_PATH_UNAVAILABLE" = true ]; then exit 1; fi ;; esac
+    case "$cmd" in *agent-worktree*) if [ %s = true ]; then exit 1; fi ;; esac
     exit 0 ;;
 esac
 exec /bin/sh -c "$cmd"
-`
-			if err := os.WriteFile(filepath.Join(dir, "ssh"), []byte(sshScript), 0700); err != nil {
+`, tmux.ShellQuote(f.log), tmux.ShellQuote(fmt.Sprint(unavailable)))
+			if err := os.WriteFile(filepath.Join(f.dir, "ssh"), []byte(sshScript), 0700); err != nil {
 				t.Fatal(err)
 			}
-			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-			tmux.DefaultClient = tmux.NewClient("operator@remote.example")
+			t.Setenv("PATH", f.dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			r := f.restorer(nil)
+			r.client = tmux.NewClient("operator@remote.example")
+			r.client.MaxSendDelay = 2 * time.Millisecond
 			cp := targetCheckpoint(t)
-			cp.RemoteHost = tmux.DefaultClient.Remote
+			cp.RemoteHost = r.client.Remote
 			cp.WorkingDir = "/ntm-remote-only/checkpoint-project"
 			cp.Session.Panes[0].WorkingDir = cp.WorkingDir + "/agent-worktree"
 			if _, err := os.Stat(cp.WorkingDir); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("remote-only fixture unexpectedly exists locally: %v", err)
 			}
-			out, err := NewRestorer().RestoreFromCheckpointContext(t.Context(), cp, RestoreOptions{
+			out, err := r.RestoreFromCheckpointContext(t.Context(), cp, RestoreOptions{
 				TargetSession: "recovery", Force: true, SkipGitCheck: true,
 			})
-			calls, readErr := os.ReadFile(logPath)
+			calls, readErr := os.ReadFile(f.log)
 			if readErr != nil {
 				t.Fatal(readErr)
 			}
@@ -388,21 +407,23 @@ exec /bin/sh -c "$cmd"
 }
 
 func TestRestoreRemoteProvenanceRefusesLocalPreflight(t *testing.T) {
-	logPath := restoreTargetFixture(t)
+	t.Parallel()
+	f := restoreTargetFixture(t)
 	cp := targetCheckpoint(t)
 	cp.RemoteHost = "operator@remote.example"
-	if _, err := NewRestorer().RestoreFromCheckpointContext(t.Context(), cp, RestoreOptions{Force: true}); err == nil || !strings.Contains(err.Error(), cp.RemoteHost) {
+	r := f.restorer(nil)
+	if _, err := r.RestoreFromCheckpointContext(t.Context(), cp, RestoreOptions{Force: true}); err == nil || !strings.Contains(err.Error(), cp.RemoteHost) {
 		t.Fatalf("remote checkpoint restored without selecting its host: %v", err)
 	}
-	tmux.DefaultClient = tmux.NewClient(cp.RemoteHost)
+	r.client = tmux.NewClient(cp.RemoteHost)
 	called := false
-	_, err := NewRestorer().RestoreFromCheckpointContext(t.Context(), cp, RestoreOptions{
+	_, err := r.RestoreFromCheckpointContext(t.Context(), cp, RestoreOptions{
 		Force: true, ValidateWorkingDir: func(directory string) (string, error) { called = true; return directory, nil },
 	})
 	if !errors.Is(err, ErrWorkingDirInvalid) || called {
 		t.Fatalf("remote restore consulted a local directory validator: %v, called=%v", err, called)
 	}
-	if calls, err := os.ReadFile(logPath); err == nil && len(calls) != 0 {
+	if calls, err := os.ReadFile(f.log); err == nil && len(calls) != 0 {
 		t.Fatalf("host/provenance refusal reached tmux: %s", calls)
 	}
 }

@@ -279,15 +279,18 @@ func TestSessionDir(t *testing.T) {
 }
 
 func TestSavePromptRequiresSession(t *testing.T) {
-	entry := PromptEntry{
-		Session: "", // Empty session name
-		Content: "test",
-		Targets: []string{"1"},
-		Source:  "cli",
+	for _, session := range []string{"", "   ", "\t\n"} {
+		entry := PromptEntry{
+			Session: session,
+			Content: "test",
+			Targets: []string{"1"},
+			Source:  "cli",
+		}
+		if err := SavePrompt(entry); err == nil {
+			t.Errorf("SavePrompt(session=%q) expected error, got nil", session)
+		}
 	}
-
-	err := SavePrompt(entry)
-	if err == nil {
-		t.Error("expected error for empty session name")
+	if _, err := SessionDir("   "); err == nil {
+		t.Error("SessionDir(\"   \") expected error, got nil")
 	}
 }

@@ -502,3 +502,49 @@ func TestPiPaneReadinessAndPreviewUseRegisteredPlugin(t *testing.T) {
 		})
 	}
 }
+
+func TestTrimAgentChrome_PiAliases(t *testing.T) {
+	t.Parallel()
+	complete := "final answer line\n" + piIdleComposer
+	incomplete := "final answer line\n" + piPaneRule + "\n unsubmitted draft"
+	lines := strings.Split(complete, "\n")
+	for _, alias := range []string{"pi", "pi-agent", "pi_agent", "PI"} {
+		trimmed := trimAgentChrome(lines, alias)
+		if got := strings.TrimSpace(strings.Join(trimmed, "\n")); got != "final answer line" {
+			t.Errorf("trimAgentChrome(%q) = %q, want %q", alias, got, "final answer line")
+		}
+		if got, ok := AgentResponseTranscript(complete, alias); !ok || got != "final answer line" {
+			t.Errorf("AgentResponseTranscript(complete, %q) = (%q, %v), want (%q, true)", alias, got, ok, "final answer line")
+		}
+		if got, ok := AgentResponseTranscript(incomplete, alias); ok || got != "" {
+			t.Errorf("AgentResponseTranscript(incomplete, %q) = (%q, %v), want (\"\", false)", alias, got, ok)
+		}
+	}
+}
+
+func TestPiUnifiedDetector_NarrowWorkingAndExitedShell(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+	narrowWorking := "working\n───⠹\n \n────\n" + piPaneFooter
+	exitedShell := "done\n" + piIdleComposer + "\nuser@host:~/demo$ "
+	exitedAfterWorking := "working\n───⠹\n \n────\n" + piPaneFooter + "\nuser@host:~/demo$ "
+	bareRule := "just a separator\n" + piPaneRule + "\n"
+
+	for _, alias := range []string{"pi", "pi-agent", "pi_agent"} {
+		if st := NewDetector().AnalyzeAt("%81", "demo__pi_1", alias, narrowWorking, now.Add(-time.Hour), now); st.State != StateWorking {
+			t.Errorf("narrow working (%s) state = %s, want StateWorking", alias, st.State)
+		}
+		if st := NewDetector().AnalyzeAt("%81", "demo__pi_1", alias, exitedAfterWorking, now.Add(-time.Hour), now); st.State == StateWorking || st.State == StateIdle {
+			t.Errorf("exited-after-working pi shell (%s) state = %s, want neither working nor idle", alias, st.State)
+		}
+		if DetectIdleFromOutput(narrowWorking, alias) {
+			t.Errorf("narrow working (%s) reported idle", alias)
+		}
+		if DetectIdleFromOutput(exitedShell, alias) {
+			t.Errorf("exited pi shell (%s) reported idle", alias)
+		}
+		if DetectIdleFromOutput(bareRule, alias) {
+			t.Errorf("bare horizontal rule (%s) reported idle", alias)
+		}
+	}
+}

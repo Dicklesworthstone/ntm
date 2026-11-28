@@ -397,3 +397,69 @@ func TestBuildNameMapFromSessionUsesPaneTypeForCustomTitles(t *testing.T) {
 		t.Fatalf("pane 0.2 entry = %+v, want codex-charlie", entries[2])
 	}
 }
+
+func TestBuildNameMapFromSession_MultiWindowAndNumericSort(t *testing.T) {
+	origGetPanes := tmuxGetPanesFn
+	defer func() { tmuxGetPanesFn = origGetPanes }()
+
+	tmuxGetPanesFn = func(_ string) []tmuxPaneInfo {
+		return []tmuxPaneInfo{
+			{ID: "%10", WindowIndex: 0, Index: 10, Title: "proj__cc_10", Type: tmux.AgentClaude},
+			{ID: "%2", WindowIndex: 0, Index: 2, Title: "proj__cc_2", Type: tmux.AgentClaude},
+			{ID: "%1", WindowIndex: 0, Index: 0, Title: "proj__cc_0", Type: tmux.AgentClaude},
+			{ID: "%20", WindowIndex: 1, Index: 0, Title: "proj__cod_0", Type: tmux.AgentCodex},
+		}
+	}
+
+	nameMap := BuildNameMapFromSession("proj", nil)
+	entries := nameMap.AllNames()
+	if len(entries) != 4 {
+		t.Fatalf("expected 4 distinct multi-window entries, got %d (%+v)", len(entries), entries)
+	}
+	wantOrder := []string{"0.0", "0.2", "0.10", "1.0"}
+	for i, want := range wantOrder {
+		if entries[i].Pane != want {
+			t.Fatalf("entries[%d].Pane = %q, want %q (all=%+v)", i, entries[i].Pane, want, entries)
+		}
+	}
+}
+
+func TestParseSwarmSessionName_AllHarnesses(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		wantType  string
+		wantMatch bool
+	}{
+		{"cc_agents_1", "cc", true},
+		{"cod_agents_2", "cod", true},
+		{"gmi_agents_3", "gmi", true},
+		{"agy_agents_1", "agy", true},
+		{"grok_agents_1", "grok", true},
+		{"omp_agents_1", "omp", true},
+		{"pi_agents_1", "pi", true},
+		{"oc_agents_1", "oc", true},
+		{"regular_session", "", false},
+	} {
+		gotType, ok := parseSwarmSessionName(tc.name)
+		if ok != tc.wantMatch || gotType != tc.wantType {
+			t.Errorf("parseSwarmSessionName(%q) = (%q, %v), want (%q, %v)", tc.name, gotType, ok, tc.wantType, tc.wantMatch)
+		}
+	}
+}
+
+func TestResolveAckTargets_MultiWindowKeepsWindow1Pane0(t *testing.T) {
+	t.Parallel()
+	panes := []tmux.Pane{
+		{ID: "%0", WindowIndex: 0, Index: 0, Title: "shell", Type: tmux.AgentUnknown},
+		{ID: "%1", WindowIndex: 0, Index: 1, Title: "proj__cc_1", Type: tmux.AgentClaude},
+		{ID: "%2", WindowIndex: 1, Index: 0, Title: "custom-wrapper", Type: tmux.AgentUnknown},
+	}
+	got, err := resolveAckTargets(panes, nil, nil)
+	if err != nil {
+		t.Fatalf("resolveAckTargets: %v", err)
+	}
+	if len(got) != 2 || got[0].ID != "%1" || got[1].ID != "%2" {
+		t.Fatalf("resolveAckTargets = %+v, want [%%1, %%2] (skip only first-window control pane %%0)", got)
+	}
+}

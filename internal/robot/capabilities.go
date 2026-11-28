@@ -663,7 +663,7 @@ func buildCommandRegistry() []RobotCommandInfo {
 			Description: "Get aggregated logs from agent panes.",
 			Parameters: []RobotParameter{
 				{Name: "session", Flag: "--robot-logs", Type: "string", Required: true, Description: "Session name"},
-				{Name: "logs-panes", Flag: "--logs-panes", Type: "string", Required: false, Description: "Comma-separated pane indices to filter"},
+				{Name: "logs-panes", Flag: "--logs-panes", Type: "string", Required: false, Description: "Comma-separated N, W.P, or %N pane selectors to filter"},
 				{Name: "logs-limit", Flag: "--logs-limit", Type: "int", Required: false, Default: "100", Description: "Max lines returned per pane"},
 			},
 			Examples: []string{
@@ -716,7 +716,8 @@ func buildCommandRegistry() []RobotCommandInfo {
 			Category:    "state",
 			Description: "Detailed pane inspection with state detection and optional code block parsing.",
 			Parameters: []RobotParameter{
-				{Name: "session", Flag: "--robot-inspect-pane", Type: "string", Required: true, Description: "Session name"},
+				{Name: "session", Flag: "--robot-inspect-pane", Type: "string", Required: true, Description: "Session name (or SESSION:SELECTOR)"},
+				{Name: "pane", Flag: "--pane", Type: "string", Required: false, Description: "Singular N, W.P, or %N pane selector"},
 				{Name: "inspect-index", Flag: "--inspect-index", Type: "int", Required: false, Default: "0", Description: "Pane index to inspect"},
 				{Name: "inspect-lines", Flag: "--inspect-lines", Type: "int", Required: false, Default: "100", Description: "Lines to capture"},
 				{Name: "inspect-code", Flag: "--inspect-code", Type: "bool", Required: false, Description: "Parse code blocks from output"},
@@ -895,7 +896,7 @@ func buildCommandRegistry() []RobotCommandInfo {
 				{Name: "session", Flag: "--robot-diagnose", Type: "string", Required: true, Description: "Session name"},
 				{Name: "diagnose-fix", Flag: "--diagnose-fix", Type: "bool", Required: false, Description: "Attempt auto-fix for fixable issues"},
 				{Name: "diagnose-brief", Flag: "--diagnose-brief", Type: "bool", Required: false, Description: "Minimal output (summary only)"},
-				{Name: "diagnose-pane", Flag: "--diagnose-pane", Type: "int", Required: false, Description: "Diagnose specific pane only"},
+				{Name: "diagnose-pane", Flag: "--diagnose-pane", Type: "string", Required: false, Description: "Diagnose specific pane only (N, W.P, or %N)"},
 			},
 			Examples: []string{"ntm --robot-diagnose=myproject --diagnose-fix"},
 		},
@@ -1457,7 +1458,7 @@ func buildCommandRegistry() []RobotCommandInfo {
 				{Name: "session", Flag: "--robot-route", Type: "string", Required: true, Description: "Session name"},
 				{Name: "strategy", Flag: "--strategy", Type: "string", Required: false, Default: "least-loaded", Description: "Strategy: least-loaded, first-available, round-robin, round-robin-available, random, sticky, explicit, affinity (prefers the holder of Agent Mail reservations on files the message names; falls back to least-loaded)"},
 				{Name: "type", Flag: "--type", Type: "string", Required: false, Description: "Filter by agent type"},
-				{Name: "exclude", Flag: "--exclude", Type: "string", Required: false, Description: "Exclude pane indices"},
+				{Name: "exclude", Flag: "--exclude", Type: "string", Required: false, Description: "Exclude panes using comma-separated N, W.P, or %N selectors"},
 				{Name: "last-agent", Flag: "--last-agent", Type: "string", Required: false, Description: "Pane ID (%N) of the previously routed agent; anchors sticky and round-robin rotation across stateless invocations"},
 				{Name: "msg", Flag: "--msg", Type: "string", Required: false, Description: "Message being routed (or --msg-file); its file paths drive reservation affinity. Required with --strategy=affinity"},
 				{Name: "relax", Flag: "--relax", Type: "bool", Required: false, Default: "false", Description: "Relax routing constraints to include THINKING agents when no idle candidate qualifies"},
@@ -1532,6 +1533,7 @@ func buildCommandRegistry() []RobotCommandInfo {
 				{Name: "spawn-ollama", Flag: "--spawn-ollama", Type: "string", Required: false, Description: "Ollama local agents: count[:model] (default model: codellama:latest)"},
 				{Name: "spawn-aider", Flag: "--spawn-aider", Type: "string", Required: false, Description: "Aider agents: count[:model]"},
 				{Name: "spawn-cursor", Flag: "--spawn-cursor", Type: "string", Required: false, Description: "Cursor Agent CLI (cursor-agent) agents: count[:model]"},
+				{Name: "spawn-windsurf", Flag: "--spawn-windsurf", Type: "string", Required: false, Description: "Windsurf agents: count[:model] (requires non-GUI [agents] windsurf override)"},
 				{Name: "spawn-pi", Flag: "--spawn-pi", Type: "string", Required: false, Description: "Pi coding agent (pi) agents: count[:model[:effort]] (effort maps to pi --thinking; no model = pi's own configured default)"},
 				{Name: "spawn-preset", Flag: "--spawn-preset", Type: "string", Required: false, Description: "Use recipe preset instead of counts"},
 				{Name: "spawn-persona", Flag: "--spawn-persona", Type: "string", Required: false, Description: "Persona-defined agents (name or name:count, comma-separated/repeatable)"},
@@ -1602,7 +1604,8 @@ func buildCommandRegistry() []RobotCommandInfo {
 				{Name: "inject-files", Flag: "--inject-files", Type: "string", Required: false, Description: "Comma-separated files to inject"},
 				{Name: "inject-max-bytes", Flag: "--inject-max-bytes", Type: "int", Required: false, Default: "0", Description: "Max content size in bytes (0 = unlimited)"},
 				{Name: "inject-all", Flag: "--inject-all", Type: "bool", Required: false, Description: "Include the user pane"},
-				{Name: "inject-pane", Flag: "--inject-pane", Type: "int", Required: false, Default: "-1", Description: "Inject only into a specific pane index"},
+				{Name: "pane", Flag: "--pane", Type: "string", Required: false, Description: "Inject only into a specific pane using N, W.P, or %N selector (multi-window safe; conflicts with --inject-pane)"},
+				{Name: "inject-pane", Flag: "--inject-pane", Type: "int", Required: false, Default: "-1", Description: "Legacy bare pane index to inject; rejected if ambiguous across windows"},
 				{Name: "inject-dry-run", Flag: "--inject-dry-run", Type: "bool", Required: false, Description: "Preview without sending content"},
 			},
 			Examples: []string{
@@ -2184,7 +2187,7 @@ func buildCommandRegistry() []RobotCommandInfo {
 			Parameters: []RobotParameter{
 				{Name: "prompt", Flag: "--robot-preflight", Type: "string", Required: false, Description: "Prompt text to validate (or omit when using --preflight-file)"},
 				{Name: "preflight-strict", Flag: "--preflight-strict", Type: "bool", Required: false, Default: "false", Description: "Escalate all preflight warnings to blocking errors"},
-				{Name: "preflight-file", Flag: "--preflight-file", Type: "string", Required: false, Description: "Read prompt text from file path"},
+				{Name: "preflight-file", Flag: "--preflight-file", Type: "string", Required: false, Description: "Read prompt text from file path, or '-' for stdin"},
 			},
 			Examples: []string{
 				"ntm --robot-preflight='fix the bug in auth.go'",
@@ -2339,7 +2342,7 @@ func buildCommandRegistry() []RobotCommandInfo {
 			Category:    "utility",
 			Description: "Get per-agent network stats via rano.",
 			Parameters: []RobotParameter{
-				{Name: "panes", Flag: "--panes", Type: "string", Required: false, Description: "Comma-separated pane indices to filter (applies across sessions)"},
+				{Name: "panes", Flag: "--panes", Type: "string", Required: false, Description: "Comma-separated N, W.P, or %N pane selectors to filter (applies across sessions)"},
 				{Name: "rano-window", Flag: "--rano-window", Type: "duration", Required: false, Default: "5m", Description: "Time window for stats (e.g., 5m, 1h)"},
 			},
 			Examples: []string{

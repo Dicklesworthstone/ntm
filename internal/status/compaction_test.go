@@ -258,3 +258,16 @@ func TestCompactionDetectorBoundedEvidence(t *testing.T) {
 		t.Fatal("byte truncation manufactured a banner from a partial line")
 	}
 }
+
+func TestCompactionDetectorAntigravityParity(t *testing.T) {
+	t.Parallel()
+	d := NewCompactionDetector(time.Minute)
+	d.Check("initial antigravity work", "antigravity", "%9")
+	ev := d.Check("initial antigravity work\n✦ Chat history compressed from 120,000 to 24,000 tokens.", "agy", "%9")
+	if ev == nil {
+		t.Fatal("CompactionDetector did not detect compaction banner for antigravity/agy")
+	}
+	if ev.AgentType != "agy" {
+		t.Fatalf("ev.AgentType = %q, want agy", ev.AgentType)
+	}
+}

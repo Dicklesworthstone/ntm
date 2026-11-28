@@ -35,6 +35,7 @@ const errImportArchiveTooLarge = "archive contents too large"
 var (
 	maxImportEntrySize    int64 = 100 << 20
 	maxImportArchiveBytes int64 = 1 << 30
+	maxImportEntries            = 10000
 )
 
 // ExportOptions configures checkpoint export.
@@ -521,20 +522,44 @@ func (s *Storage) importTarGz(archivePath string, opts ImportOptions) (*Checkpoi
 	}
 	defer gr.Close()
 
-	tr := tar.NewReader(gr)
+	// Bound the total decompressed tar byte stream so a crafted gzip bomb of
+	// empty entries, PAX headers, or padding cannot burn unbounded CPU/memory
+	// inside tar.Reader.Next() before file payload limits trigger.
+	const maxInt64 = int64(^uint64(0) >> 1)
+	maxExpanded := maxImportArchiveBytes
+	overhead := maxImportTarPadding + int64(maxImportEntries)*2048
+	if maxExpanded > maxInt64-overhead {
+		maxExpanded = maxInt64
+	} else {
+		maxExpanded += overhead
+	}
+	limitBytes := maxInt64
+	if maxExpanded < maxInt64 {
+		limitBytes = maxExpanded + 1
+	}
+	limitedGR := &io.LimitedReader{R: gr, N: limitBytes}
+	tr := tar.NewReader(limitedGR)
 
 	var manifest *ExportManifest
 	var cp *Checkpoint
 	fileContents := make(map[string][]byte)
 	var totalBytes int64
+	var entryCount int
 
 	for {
 		header, err := tr.Next()
 		if err == io.EOF {
 			break
 		}
+		if limitedGR.N == 0 {
+			return nil, fmt.Errorf("%s: expanded tar stream exceeds %d bytes", errImportArchiveTooLarge, maxExpanded)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("failed to read tar entry: %w", err)
+		}
+		entryCount++
+		if entryCount > maxImportEntries {
+			return nil, fmt.Errorf("%s: exceeds %d entries", errImportArchiveTooLarge, maxImportEntries)
 		}
 		skipEntry, err := validateTarImportEntry(header)
 		if err != nil {
@@ -548,6 +573,9 @@ func (s *Storage) importTarGz(archivePath string, opts ImportOptions) (*Checkpoi
 		}
 
 		data, err := readImportEntryLimited(tr, header.Name, maxImportEntrySize)
+		if limitedGR.N == 0 {
+			return nil, fmt.Errorf("%s: expanded tar stream exceeds %d bytes", errImportArchiveTooLarge, maxExpanded)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -571,6 +599,9 @@ func (s *Storage) importTarGz(archivePath string, opts ImportOptions) (*Checkpoi
 				return nil, fmt.Errorf("failed to parse checkpoint: %w", err)
 			}
 		}
+	}
+	if limitedGR.N == 0 {
+		return nil, fmt.Errorf("%s: expanded tar stream exceeds %d bytes", errImportArchiveTooLarge, maxExpanded)
 	}
 
 	// Tar EOF can precede gzip checksum validation. Finish the compressed
@@ -619,8 +650,13 @@ func (s *Storage) importZip(archivePath string, opts ImportOptions) (*Checkpoint
 	var cp *Checkpoint
 	fileContents := make(map[string][]byte)
 	var totalBytes int64
+	var entryCount int
 
 	for _, f := range zr.File {
+		entryCount++
+		if entryCount > maxImportEntries {
+			return nil, fmt.Errorf("%s: exceeds %d entries", errImportArchiveTooLarge, maxImportEntries)
+		}
 		skipEntry, err := validateZipImportEntry(f)
 		if err != nil {
 			return nil, err

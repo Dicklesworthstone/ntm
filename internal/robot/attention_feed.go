@@ -769,7 +769,7 @@ func attentionItemKeyForReplayEvent(event AttentionEvent) string {
 func attentionEventFingerprint(event AttentionEvent) string {
 	payload := map[string]any{
 		"session":       strings.TrimSpace(event.Session),
-		"pane":          event.Pane,
+		"pane":          attentionEventPaneRef(event),
 		"category":      string(event.Category),
 		"type":          string(event.Type),
 		"source":        strings.TrimSpace(event.Source),
@@ -787,6 +787,13 @@ func attentionEventFingerprint(event AttentionEvent) string {
 	}
 	sum := sha256.Sum256(raw)
 	return fmt.Sprintf("fp-%x", sum[:8])
+}
+
+// AttentionEventFingerprintFromStored computes the canonical material
+// fingerprint for a stored attention event using the same rules as robot
+// operator-state annotation so REST and robot surfaces never disagree.
+func AttentionEventFingerprintFromStored(event state.StoredAttentionEvent) string {
+	return attentionEventFingerprint(attentionEventFromStored(event))
 }
 
 func attentionMaterialDetails(details map[string]any) map[string]any {
@@ -1679,14 +1686,15 @@ func attentionDigestDropReason(event AttentionEvent) (string, bool) {
 }
 
 func attentionDigestGroupKey(event AttentionEvent) (string, string) {
+	paneRef := attentionEventPaneRef(event)
 	if event.Type == EventTypePaneOutput {
-		return fmt.Sprintf("output:%s:%s", event.Session, attentionEventPaneRef(event)), attentionDigestSuppressionPaneOutputBurst
+		return fmt.Sprintf("output:%s:%s", event.Session, paneRef), attentionDigestSuppressionPaneOutputBurst
 	}
 	if isAttentionDigestDuplicateAlertCandidate(event) {
-		return fmt.Sprintf("alert:%s:%s:%d:%s", event.Type, event.Session, event.Pane, strings.ToLower(strings.TrimSpace(event.Summary))), attentionDigestSuppressionDuplicateAlert
+		return fmt.Sprintf("alert:%s:%s:%s:%s", event.Type, event.Session, paneRef, strings.ToLower(strings.TrimSpace(event.Summary))), attentionDigestSuppressionDuplicateAlert
 	}
 	if isAttentionDigestLifecycleCandidate(event) {
-		return fmt.Sprintf("lifecycle:%s:%s:%d:%s", event.Type, event.Session, event.Pane, attentionStringDetail(event.Details, "signal")), attentionDigestSuppressionLifecycleNoise
+		return fmt.Sprintf("lifecycle:%s:%s:%s:%s", event.Type, event.Session, paneRef, attentionStringDetail(event.Details, "signal")), attentionDigestSuppressionLifecycleNoise
 	}
 	return "", ""
 }
@@ -2821,22 +2829,26 @@ func attentionPaneRef(details map[string]any) string {
 	if details == nil {
 		return ""
 	}
-	for _, key := range []string{"pane_ref", "pane", "pane_index"} {
+	for _, key := range []string{"pane_ref", "pane_id", "pane", "pane_index"} {
 		value, ok := details[key]
 		if !ok {
 			continue
 		}
+		var normalized string
 		switch v := value.(type) {
 		case string:
-			return strings.TrimSpace(v)
+			normalized = strings.TrimSpace(v)
 		case int:
-			return strconv.Itoa(v)
+			normalized = strconv.Itoa(v)
 		case int32:
-			return strconv.Itoa(int(v))
+			normalized = strconv.Itoa(int(v))
 		case int64:
-			return strconv.FormatInt(v, 10)
+			normalized = strconv.FormatInt(v, 10)
 		case float64:
-			return strconv.Itoa(int(v))
+			normalized = strconv.Itoa(int(v))
+		}
+		if normalized != "" {
+			return normalized
 		}
 	}
 	return ""
@@ -3183,6 +3195,9 @@ func attentionAlertActionability(event AttentionEvent) Actionability {
 
 func attentionEventPaneRef(event AttentionEvent) string {
 	if paneRef := attentionPaneRef(event.Details); paneRef != "" {
+		return paneRef
+	}
+	if paneRef := strings.TrimSpace(event.paneRef); paneRef != "" {
 		return paneRef
 	}
 	if event.Pane > 0 {
@@ -3736,8 +3751,8 @@ func attentionEventToStored(event AttentionEvent, retention time.Duration) state
 		DedupCount:    1,
 		ExpiresAt:     expiresAt,
 	}
-	if event.Pane > 0 {
-		stored.Pane = strconv.Itoa(event.Pane)
+	if paneRef := attentionEventPaneRef(event); paneRef != "" {
+		stored.Pane = paneRef
 	}
 	return stored
 }
@@ -3758,15 +3773,20 @@ func attentionEventFromStored(event state.StoredAttentionEvent) AttentionEvent {
 		NextActions:   []NextAction{},
 		DedupKey:      event.DedupKey,
 	}
-	if event.Pane != "" {
-		if pane, err := strconv.Atoi(event.Pane); err == nil {
-			result.Pane = pane
-		}
-	}
 	if event.Details != "" {
 		var details map[string]any
 		if err := json.Unmarshal([]byte(event.Details), &details); err == nil {
 			result.Details = details
+		}
+	}
+	if trimmedPane := strings.TrimSpace(event.Pane); trimmedPane != "" {
+		result.paneRef = trimmedPane
+		if pane, err := strconv.Atoi(trimmedPane); err == nil {
+			result.Pane = pane
+		} else if _, after, ok := strings.Cut(trimmedPane, "."); ok {
+			if pane, err := strconv.Atoi(after); err == nil {
+				result.Pane = pane
+			}
 		}
 	}
 	if event.NextActions != "" {

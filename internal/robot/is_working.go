@@ -257,34 +257,6 @@ func workIndicatorBasis(
 	return "insufficient_evidence"
 }
 
-// ParsePanesArg parses the --panes argument.
-// Accepts "all", empty string, or comma-separated integers.
-func ParsePanesArg(panesArg string) ([]int, error) {
-	if panesArg == "" || strings.ToLower(panesArg) == "all" {
-		return []int{}, nil // Empty means "all non-control panes"
-	}
-
-	parts := strings.Split(panesArg, ",")
-	panes := make([]int, 0, len(parts))
-
-	for _, part := range parts {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
-		}
-		idx, err := strconv.Atoi(part)
-		if err != nil {
-			return nil, fmt.Errorf("invalid pane index '%s': %w", part, err)
-		}
-		if idx < 0 {
-			return nil, fmt.Errorf("pane index must be non-negative, got %d", idx)
-		}
-		panes = append(panes, idx)
-	}
-
-	return panes, nil
-}
-
 // ParsePaneSelectorsArg validates the shared N, W.P, and %N selector grammar.
 // Resolution against a concrete session topology happens inside the command so
 // missing selectors produce a typed PANE_NOT_FOUND response.

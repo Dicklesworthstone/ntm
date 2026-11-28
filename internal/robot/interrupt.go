@@ -340,6 +340,13 @@ func GetInterrupt(opts InterruptOptions) (*InterruptOutput, error) {
 	// Send each target its agent's interrupt key (Ctrl+C; Escape for omp,
 	// where Ctrl+C only clears the draft and a double press quits omp).
 	for _, pane := range targetPanes {
+		if err := ctx.Err(); err != nil {
+			resp, timedOut := interruptContextErrorResponse(err, len(output.Interrupted) > 0, "Interrupt canceled by caller")
+			output.TimedOut = timedOut
+			output.RobotResponse = resp
+			output.CompletedAt = time.Now().UTC()
+			return finalizeTerminalInterruptActuation(trace, opts, targetKeys, output), nil
+		}
 		paneKey := paneTargetKey(pane, multiWindow)
 		prevState := output.PreviousStates[paneKey]
 
@@ -351,8 +358,15 @@ func GetInterrupt(opts InterruptOptions) (*InterruptOutput, error) {
 		}
 
 		agentType := interruptPaneTMUXAgentType(pane)
-		err := tmux.SendInterruptForAgent(pane.ID, agentType)
+		err := tmux.SendInterruptForAgentContext(ctx, pane.ID, agentType)
 		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				resp, timedOut := interruptContextErrorResponse(ctxErr, len(output.Interrupted) > 0, "Interrupt canceled by caller")
+				output.TimedOut = timedOut
+				output.RobotResponse = resp
+				output.CompletedAt = time.Now().UTC()
+				return finalizeTerminalInterruptActuation(trace, opts, targetKeys, output), nil
+			}
 			output.Failed = append(output.Failed, InterruptError{
 				Pane:   paneKey,
 				Reason: fmt.Sprintf("failed to send %s: %v", tmux.InterruptKeyLabel(agentType), err),
@@ -419,7 +433,9 @@ func GetInterrupt(opts InterruptOptions) (*InterruptOutput, error) {
 					observer,
 					opts.Session,
 					*targetPane,
-					tmux.CapturePaneOutput,
+					func(target string, lines int) (string, error) {
+						return tmux.CapturePaneOutputContext(ctx, target, lines)
+					},
 					tmux.GetPaneActivity,
 				)
 				state := interruptPaneStateFromObservation(current, interruptPaneAgentType(*targetPane))
@@ -881,10 +897,11 @@ func resolveInterruptTargets(panes []tmux.Pane, selectors []string, all bool, ag
 		}
 		targetPanes = resolved
 	} else {
+		controlWin, controlPane, hasControl := controlPaneWindowAndIndex(panes)
 		for _, pane := range panes {
 			if !all {
 				agentType := interruptPaneAgentType(pane)
-				if pane.Index == 0 && agentType == "unknown" {
+				if hasControl && pane.WindowIndex == controlWin && pane.Index == controlPane && agentType == "unknown" {
 					continue
 				}
 				if agentType == "user" {

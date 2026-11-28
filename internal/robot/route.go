@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -77,7 +78,7 @@ func openRoutingStateStoreReadOnly() (*state.Store, error) {
 // diverging into per-spelling rows.
 func routingStateFilterKey(opts RouteOptions) string {
 	agentType := strings.ToLower(strings.TrimSpace(opts.AgentType))
-	if agentType == "" && len(opts.ExcludePanes) == 0 && len(opts.ExcludePaneIDs) == 0 {
+	if agentType == "" && len(opts.ExcludePanes) == 0 && len(opts.ExcludePaneIDs) == 0 && len(opts.ExcludePaneSelectors) == 0 {
 		return ""
 	}
 	if agentType != "" {
@@ -85,6 +86,7 @@ func routingStateFilterKey(opts RouteOptions) string {
 	}
 	excludes := append([]int(nil), opts.ExcludePanes...)
 	sort.Ints(excludes)
+	excludes = slices.Compact(excludes)
 	parts := make([]string, 0, len(excludes))
 	for _, idx := range excludes {
 		parts = append(parts, strconv.Itoa(idx))
@@ -93,7 +95,14 @@ func routingStateFilterKey(opts RouteOptions) string {
 	if len(opts.ExcludePaneIDs) > 0 {
 		ids := append([]string(nil), opts.ExcludePaneIDs...)
 		sort.Strings(ids)
+		ids = slices.Compact(ids)
 		key += ";exclude_ids=" + strings.Join(ids, ",")
+	}
+	if len(opts.ExcludePaneSelectors) > 0 {
+		sels := append([]string(nil), opts.ExcludePaneSelectors...)
+		sort.Strings(sels)
+		sels = slices.Compact(sels)
+		key += ";exclude_selectors=" + strings.Join(sels, ",")
 	}
 	return key
 }
@@ -228,17 +237,18 @@ func routeWithSessionState(agents []ScoredAgent, opts RouteOptions, store Routin
 
 // RouteOptions configures the routing recommendation request.
 type RouteOptions struct {
-	Session        string         // Required: session name
-	AgentType      string         // Optional: filter by agent type (claude/cc, codex/cod, gemini/gmi)
-	Strategy       StrategyName   // Optional: routing strategy (default: least-loaded)
-	ExcludePanes   []int          // Optional: explicit pane indices to exclude
-	ExcludePaneIDs []string       // Optional: physical pane IDs excluded by automatic filters
-	Prompt         string         // Optional: prompt for affinity matching
-	LastAgent      string         // Optional: last used agent pane ID for sticky routing
-	Config         *config.Config // Optional: loaded routing configuration
-	NoPersist      bool           // Optional: preview only — never advance persisted routing state (e.g. send --dry-run)
-	Relax          bool           // Optional: relax constraints (include THINKING agents) when primary routing finds none
-	Store          *state.Store   `json:"-"` // Optional: explicit runtime projection store for relaxed routing ledger
+	Session              string         // Required: session name
+	AgentType            string         // Optional: filter by agent type (claude/cc, codex/cod, gemini/gmi)
+	Strategy             StrategyName   // Optional: routing strategy (default: least-loaded)
+	ExcludePaneSelectors []string       // Optional: N, W.P, or %N pane selectors to exclude
+	ExcludePanes         []int          // Optional: explicit pane indices to exclude
+	ExcludePaneIDs       []string       // Optional: physical pane IDs excluded by automatic filters
+	Prompt               string         // Optional: prompt for affinity matching
+	LastAgent            string         // Optional: last used agent pane ID for sticky routing
+	Config               *config.Config // Optional: loaded routing configuration
+	NoPersist            bool           // Optional: preview only — never advance persisted routing state (e.g. send --dry-run)
+	Relax                bool           // Optional: relax constraints (include THINKING agents) when primary routing finds none
+	Store                *state.Store   `json:"-"` // Optional: explicit runtime projection store for relaxed routing ledger
 }
 
 // RouteOutput is the structured output for --robot-route.
@@ -356,6 +366,15 @@ func GetRoute(opts RouteOptions) (*RouteOutput, int) {
 		)
 		return output, 1
 	}
+	parsedExcludeSelectors, err := parseRouteExcludeSelectors(opts.ExcludePaneSelectors)
+	if err != nil {
+		output.RobotResponse = NewErrorResponse(
+			err,
+			ErrCodeInvalidFlag,
+			"Use comma-separated N, W.P, or %N pane selectors (e.g., --exclude=0,1.0,%7)",
+		)
+		return output, 1
+	}
 
 	// Check session exists
 	if !tmux.SessionExists(opts.Session) {
@@ -387,8 +406,14 @@ func GetRoute(opts RouteOptions) (*RouteOutput, int) {
 	scorer.wireReservationAffinity(opts.Config, opts.Session, opts.Strategy)
 	output.ReservationSummary = summarizeRouteReservations(scorer.reservationCache)
 	var agents []ScoredAgent
+	allTopology := make([]ScoredAgent, 0, len(panes))
 
 	for _, pane := range panes {
+		allTopology = append(allTopology, ScoredAgent{
+			PaneID:      pane.ID,
+			WindowIndex: pane.WindowIndex,
+			PaneIndex:   pane.Index,
+		})
 		agentType := routePaneAgentType(pane)
 		if agentType == "" || agentType == "unknown" || agentType == "user" {
 			continue
@@ -434,7 +459,8 @@ func GetRoute(opts RouteOptions) (*RouteOutput, int) {
 		agents = append(agents, agent)
 	}
 
-	// Apply pane exclusions from options
+	// Apply pane exclusions from options (resolving W.P / %N / N selectors against full live session topology).
+	opts = resolveRouteExcludeOptions(opts, parsedExcludeSelectors, allTopology)
 	if len(opts.ExcludePanes) > 0 || len(opts.ExcludePaneIDs) > 0 {
 		agents = ExcludePanes(agents, opts.ExcludePanes, opts.ExcludePaneIDs)
 	}
@@ -618,26 +644,75 @@ func strategyNames() []string {
 	return result
 }
 
-// ParseExcludePanes parses a comma-separated list of pane indices.
-func ParseExcludePanes(s string) ([]int, error) {
-	if s == "" {
+func parseRouteExcludeSelectors(raw []string) ([]tmux.PaneSelector, error) {
+	if len(raw) == 0 {
 		return nil, nil
 	}
-
-	parts := strings.Split(s, ",")
-	result := make([]int, 0, len(parts))
-	for _, p := range parts {
-		p = strings.TrimSpace(p)
-		if p == "" {
-			continue
-		}
-		idx, err := strconv.Atoi(p)
+	parsed := make([]tmux.PaneSelector, 0, len(raw))
+	for _, s := range raw {
+		sel, err := tmux.ParsePaneSelector(s)
 		if err != nil {
-			return nil, fmt.Errorf("invalid pane index '%s': %w", p, err)
+			return nil, err
 		}
-		result = append(result, idx)
+		parsed = append(parsed, sel)
 	}
-	return result, nil
+	return parsed, nil
+}
+
+func resolveRouteExcludeOptions(opts RouteOptions, parsed []tmux.PaneSelector, agents []ScoredAgent) RouteOptions {
+	if len(parsed) == 0 {
+		return opts
+	}
+	resolved := opts
+	resolved.ExcludePanes = append([]int(nil), opts.ExcludePanes...)
+	resolved.ExcludePaneIDs = append([]string(nil), opts.ExcludePaneIDs...)
+	resolved.ExcludePaneSelectors = nil
+
+	seenIndices := make(map[int]struct{}, len(resolved.ExcludePanes))
+	for _, idx := range resolved.ExcludePanes {
+		seenIndices[idx] = struct{}{}
+	}
+	seenIDs := make(map[string]struct{}, len(resolved.ExcludePaneIDs))
+	for _, id := range resolved.ExcludePaneIDs {
+		seenIDs[id] = struct{}{}
+	}
+	seenUnmatched := make(map[string]struct{})
+	var unmatched []string
+	for _, sel := range parsed {
+		switch sel.Kind {
+		case tmux.PaneSelectorID:
+			if _, ok := seenIDs[sel.PaneID]; !ok {
+				seenIDs[sel.PaneID] = struct{}{}
+				resolved.ExcludePaneIDs = append(resolved.ExcludePaneIDs, sel.PaneID)
+			}
+		case tmux.PaneSelectorWindowPane:
+			matchedAny := false
+			for _, a := range agents {
+				if a.WindowIndex == sel.WindowIndex && a.PaneIndex == sel.PaneIndex && a.PaneID != "" {
+					matchedAny = true
+					if _, ok := seenIDs[a.PaneID]; !ok {
+						seenIDs[a.PaneID] = struct{}{}
+						resolved.ExcludePaneIDs = append(resolved.ExcludePaneIDs, a.PaneID)
+					}
+				}
+			}
+			if !matchedAny {
+				if _, ok := seenUnmatched[sel.Raw]; !ok {
+					seenUnmatched[sel.Raw] = struct{}{}
+					unmatched = append(unmatched, sel.Raw)
+				}
+			}
+		case tmux.PaneSelectorPaneIndex:
+			if _, ok := seenIndices[sel.Index]; !ok {
+				seenIndices[sel.Index] = struct{}{}
+				resolved.ExcludePanes = append(resolved.ExcludePanes, sel.Index)
+			}
+		}
+	}
+	if len(unmatched) > 0 {
+		resolved.ExcludePaneSelectors = unmatched
+	}
+	return resolved
 }
 
 // GetRouteRecommendation returns the routing recommendation without JSON output.
@@ -656,6 +731,10 @@ func GetRouteRecommendation(opts RouteOptions) (*RouteRecommendation, error) {
 		return nil, fmt.Errorf("invalid strategy: %s", opts.Strategy)
 	}
 	if err := validateRoutePrompt(opts); err != nil {
+		return nil, err
+	}
+	parsedExcludeSelectors, err := parseRouteExcludeSelectors(opts.ExcludePaneSelectors)
+	if err != nil {
 		return nil, err
 	}
 
@@ -685,7 +764,8 @@ func GetRouteRecommendation(opts RouteOptions) (*RouteRecommendation, error) {
 		}
 	}
 
-	// Apply pane exclusions from options
+	// Apply pane exclusions from options (resolving W.P / %N / N selectors against full session topology).
+	opts = resolveRouteExcludeOptions(opts, parsedExcludeSelectors, scoredAll)
 	if len(opts.ExcludePanes) > 0 || len(opts.ExcludePaneIDs) > 0 {
 		agents = ExcludePanes(agents, opts.ExcludePanes, opts.ExcludePaneIDs)
 	}

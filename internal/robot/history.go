@@ -127,9 +127,7 @@ func GetHistory(opts HistoryOptions) (*HistoryOutput, error) {
 
 	if normalizedAgentType != "" && tmux.SessionExists(opts.Session) {
 		if panes, err := tmux.GetPanes(opts.Session); err == nil {
-			for _, pane := range panes {
-				livePaneTypes[fmt.Sprintf("%d", pane.Index)] = normalizeAgentType(pane.Type.String())
-			}
+			livePaneTypes = buildLivePaneTypes(panes)
 		}
 	}
 
@@ -188,6 +186,22 @@ func buildHistoryStats(entries []history.HistoryEntry) *history.Stats {
 		}
 	}
 	return stats
+}
+
+func buildLivePaneTypes(panes []tmux.Pane) map[string]string {
+	livePaneTypes := make(map[string]string, len(panes)*3)
+	multiWindow := tmux.PanesSpanMultipleWindows(panes)
+	for _, pane := range panes {
+		normType := normalizeAgentType(pane.Type.String())
+		if pane.ID != "" {
+			livePaneTypes[pane.ID] = normType
+		}
+		livePaneTypes[pane.Ref().Physical()] = normType
+		if !multiWindow {
+			livePaneTypes[fmt.Sprintf("%d", pane.Index)] = normType
+		}
+	}
+	return livePaneTypes
 }
 
 func historyEntryMatchesAgentType(entry history.HistoryEntry, want string, livePaneTypes map[string]string) bool {

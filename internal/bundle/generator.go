@@ -91,9 +91,10 @@ type GeneratorResult struct {
 
 // Generator creates support bundles.
 type Generator struct {
-	config GeneratorConfig
-	files  []bundleFile
-	errors []string
+	config    GeneratorConfig
+	files     []bundleFile
+	seenPaths map[string]struct{}
+	errors    []string
 }
 
 // bundleFile represents a file to include in the bundle.
@@ -108,9 +109,10 @@ type bundleFile struct {
 // NewGenerator creates a new bundle generator.
 func NewGenerator(config GeneratorConfig) *Generator {
 	return &Generator{
-		config: config,
-		files:  []bundleFile{},
-		errors: []string{},
+		config:    config,
+		files:     []bundleFile{},
+		seenPaths: make(map[string]struct{}),
+		errors:    []string{},
 	}
 }
 
@@ -149,6 +151,22 @@ func (g *Generator) AddFile(relativePath string, data []byte, contentType string
 	archivePath, err := SanitizeArchivePath(relativePath)
 	if err != nil {
 		g.errors = append(g.errors, fmt.Sprintf("unsafe archive path: %s: %v", relativePath, err))
+		return err
+	}
+	if archivePath == ManifestFileName {
+		err := fmt.Errorf("archive path %q is reserved for bundle manifest", archivePath)
+		g.errors = append(g.errors, err.Error())
+		return err
+	}
+	if g.seenPaths == nil {
+		g.seenPaths = make(map[string]struct{}, len(g.files))
+		for _, existing := range g.files {
+			g.seenPaths[existing.path] = struct{}{}
+		}
+	}
+	if _, exists := g.seenPaths[archivePath]; exists {
+		err := fmt.Errorf("duplicate archive path %q", archivePath)
+		g.errors = append(g.errors, err.Error())
 		return err
 	}
 
@@ -190,6 +208,7 @@ func (g *Generator) AddFile(relativePath string, data []byte, contentType string
 		}
 	}
 
+	g.seenPaths[archivePath] = struct{}{}
 	g.files = append(g.files, bundleFile{
 		path:        archivePath,
 		data:        processedData,

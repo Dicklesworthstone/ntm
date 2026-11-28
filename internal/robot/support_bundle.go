@@ -403,28 +403,26 @@ To include private content, use: ntm --robot-support-bundle=%s --allow-secret
 		return contentSuppressed, nil
 	}
 
-	// Capture scrollback for each pane
+	// Capture scrollback for each pane using a collision-free, sanitized filename
+	// that disambiguates multi-window panes and duplicate titles while preserving
+	// readable titles that contain ':' or path separators (e.g. user@host:~/repo).
 	for _, pane := range panes {
 		target := pane.ID
+		paneFile := bundlePaneFilename(pane)
 		content, err := tmux.CapturePaneOutput(target, lines)
 		if err != nil {
 			// Record error and continue
-			gen.AddFile(
-				fmt.Sprintf("sessions/%s/errors/pane_%d.txt", session, pane.Index),
-				[]byte(fmt.Sprintf("Error capturing pane: %v", err)),
+			_ = gen.AddFile(
+				fmt.Sprintf("sessions/%s/errors/%s.txt", session, paneFile),
+				[]byte(fmt.Sprintf("Error capturing pane %s: %v", pane.Ref().StableKey(), err)),
 				bundle.ContentTypeLogs,
 				time.Now(),
 			)
 			continue
 		}
 
-		paneName := fmt.Sprintf("pane_%d", pane.Index)
-		if pane.Title != "" {
-			paneName = pane.Title
-		}
-
 		if err := gen.AddScrollback(
-			fmt.Sprintf("sessions/%s/%s", session, paneName),
+			fmt.Sprintf("sessions/%s/%s", session, paneFile),
 			content,
 			lines,
 		); err != nil {
@@ -434,6 +432,41 @@ To include private content, use: ntm --robot-support-bundle=%s --allow-secret
 	}
 
 	return contentSuppressed, nil
+}
+
+func sanitizeBundleSegment(raw string) string {
+	var b strings.Builder
+	prevUnderscore := false
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' {
+			b.WriteByte(c)
+			prevUnderscore = false
+		} else if !prevUnderscore {
+			b.WriteByte('_')
+			prevUnderscore = true
+		}
+	}
+	cleaned := strings.Trim(b.String(), "._")
+	for strings.Contains(cleaned, "..") {
+		cleaned = strings.ReplaceAll(cleaned, "..", "_")
+	}
+	cleaned = strings.Trim(cleaned, "._")
+	if len(cleaned) > 64 {
+		cleaned = strings.TrimRight(cleaned[:64], "._")
+	}
+	return cleaned
+}
+
+func bundlePaneFilename(pane tmux.Pane) string {
+	parts := []string{fmt.Sprintf("w%d_p%d", pane.WindowIndex, pane.Index)}
+	if idPart := sanitizeBundleSegment(strings.TrimPrefix(strings.TrimSpace(pane.ID), "%")); idPart != "" {
+		parts = append(parts, "id"+idPart)
+	}
+	if titlePart := sanitizeBundleSegment(pane.Title); titlePart != "" {
+		parts = append(parts, titlePart)
+	}
+	return strings.Join(parts, "_")
 }
 
 // collectConfigFiles adds relevant config files to the bundle.

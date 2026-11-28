@@ -121,7 +121,7 @@ func TestGetGitInfoWithTimeout_UsesIndependentCommandBudgets(t *testing.T) {
 	// The cap bounds the worst case — this test's runtime is ~1.2 × budget
 	// because the sleeps are real — so a pathologically slow box costs ~24s
 	// here rather than minutes.
-	perCommandBudget := testutil.ScaleTimeout(5 * time.Second)
+	perCommandBudget := testutil.ScaleTimeout(600 * time.Millisecond)
 	if maxBudget := 20 * time.Second; perCommandBudget > maxBudget {
 		perCommandBudget = maxBudget
 	}
@@ -272,5 +272,24 @@ func TestShouldCreateDir_ExactHome(t *testing.T) {
 
 	if shouldCreateDir(home) {
 		t.Error("should not create home dir itself")
+	}
+}
+
+func TestSanitizeGitRemote_StripsEmbeddedCredentials(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		in   string
+		want string
+	}{
+		{"https://user:ghp_secret123@github.com/org/repo.git", "https://github.com/org/repo.git"},
+		{"https://token@gitlab.com/team/app.git", "https://gitlab.com/team/app.git"},
+		{"https://github.com/org/repo.git", "https://github.com/org/repo.git"},
+		{"git@github.com:org/repo.git", "git@github.com:org/repo.git"},
+		{"", ""},
+	}
+	for _, tt := range tests {
+		if got := sanitizeGitRemote(tt.in); got != tt.want {
+			t.Errorf("sanitizeGitRemote(%q) = %q, want %q", tt.in, got, tt.want)
+		}
 	}
 }

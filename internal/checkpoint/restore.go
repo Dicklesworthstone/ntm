@@ -99,6 +99,11 @@ type RestoreResult struct {
 // Restorer handles checkpoint restoration.
 type Restorer struct {
 	storage *Storage
+	// client overrides tmux.DefaultClient when non-nil. Production callers
+	// leave it nil; tests inject a per-test client to avoid mutating globals.
+	client *tmux.Client
+	// stopSessionMonitor overrides stopRestoreSessionMonitor when non-nil.
+	stopSessionMonitor func(context.Context, string) error
 	// ctx is set only on an operation-local copy, never on a shared Restorer.
 	// This keeps one implementation for the context-aware and convenience APIs.
 	ctx context.Context
@@ -145,10 +150,11 @@ func (r *Restorer) RestoreFromCheckpointContext(ctx context.Context, cp *Checkpo
 	if cp == nil {
 		return nil, ErrNilCheckpoint
 	}
-	if cp.RemoteHost != "" && cp.RemoteHost != tmux.DefaultClient.Remote {
+	client := r.tmuxClient()
+	if cp.RemoteHost != "" && cp.RemoteHost != client.Remote {
 		return nil, fmt.Errorf("checkpoint belongs to SSH host %q; select the same --ssh host before restoring it", cp.RemoteHost)
 	}
-	if tmux.DefaultClient.Remote != "" && opts.ValidateWorkingDir != nil {
+	if client.Remote != "" && opts.ValidateWorkingDir != nil {
 		return nil, fmt.Errorf("%w: SSH checkpoint paths cannot be validated against a local project", ErrWorkingDirInvalid)
 	}
 	if err := tmux.ValidateSessionName(cp.SessionName); err != nil {
@@ -193,6 +199,13 @@ func (r *Restorer) RestoreFromCheckpointContext(ctx context.Context, cp *Checkpo
 	return op.restoreFromCheckpoint(cp, opts)
 }
 
+func (r *Restorer) tmuxClient() *tmux.Client {
+	if r != nil && r.client != nil {
+		return r.client
+	}
+	return tmux.DefaultClient
+}
+
 func (r *Restorer) operationContext() context.Context {
 	if r.ctx != nil {
 		return r.ctx
@@ -216,6 +229,7 @@ func waitForRestore(ctx context.Context, delay time.Duration) error {
 
 func (r *Restorer) restoreFromCheckpoint(cp *Checkpoint, opts RestoreOptions) (result *RestoreResult, retErr error) {
 	ctx := r.operationContext()
+	client := r.tmuxClient()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -242,7 +256,7 @@ func (r *Restorer) restoreFromCheckpoint(cp *Checkpoint, opts RestoreOptions) (r
 			return nil, fmt.Errorf("checkpoint pane %d plugin %s has no saved launch specification; relaunch it with its configured command", pane.Index, pane.AgentType)
 		}
 		if pane.LaunchSpec != nil {
-			if tmux.DefaultClient.Remote != "" && (pane.LaunchSpec.SystemPromptFile != "" || pane.LaunchSpec.CAAMProfile != "" || pane.LaunchSpec.ClaudeIsolateCredentials) {
+			if client.Remote != "" && (pane.LaunchSpec.SystemPromptFile != "" || pane.LaunchSpec.CAAMProfile != "" || pane.LaunchSpec.ClaudeIsolateCredentials) {
 				return nil, fmt.Errorf("checkpoint pane %d launch settings require local prompt/account/credential preflight; run recovery on the SSH host", pane.Index)
 			}
 			if err := pane.LaunchSpec.ValidateReplay(agentType); err != nil {
@@ -310,7 +324,7 @@ func (r *Restorer) restoreFromCheckpoint(cp *Checkpoint, opts RestoreOptions) (r
 	if opts.CustomDirectory != "" {
 		workDir = opts.CustomDirectory
 	}
-	if tmux.DefaultClient.Remote != "" && workDir == "" {
+	if client.Remote != "" && workDir == "" {
 		return result, fmt.Errorf("%w: remote checkpoint has no working directory", ErrWorkingDirInvalid)
 	}
 	if opts.ValidateWorkingDir != nil {
@@ -320,7 +334,7 @@ func (r *Restorer) restoreFromCheckpoint(cp *Checkpoint, opts RestoreOptions) (r
 		}
 		workDir = validatedDir
 	}
-	if workDir != "" && tmux.DefaultClient.Remote == "" {
+	if workDir != "" && client.Remote == "" {
 		absoluteDir, err := filepath.Abs(workDir)
 		if err != nil {
 			return result, fmt.Errorf("%w: %w", ErrWorkingDirInvalid, err)
@@ -330,7 +344,7 @@ func (r *Restorer) restoreFromCheckpoint(cp *Checkpoint, opts RestoreOptions) (r
 
 	// Validate working directory exists and is usable.
 	if workDir != "" {
-		if err := validateRestoreDirectory(ctx, workDir); err != nil {
+		if err := validateRestoreDirectory(ctx, client, workDir); err != nil {
 			if opts.DryRun {
 				result.Warnings = append(result.Warnings, workingDirectoryIssue(workDir, err))
 			} else {
@@ -349,7 +363,7 @@ func (r *Restorer) restoreFromCheckpoint(cp *Checkpoint, opts RestoreOptions) (r
 	r.launchPlans = make([]*resilience.AgentLaunchPlan, len(sortedStates))
 	r.paneDirectories = make([]string, len(sortedStates))
 	for i, pane := range sortedStates {
-		directory, err := checkpointPaneDirectory(pane.WorkingDir, cp.WorkingDir, restoreDir, opts.CustomDirectory != "", tmux.DefaultClient.Remote != "")
+		directory, err := checkpointPaneDirectory(pane.WorkingDir, cp.WorkingDir, restoreDir, opts.CustomDirectory != "", client.Remote != "")
 		if err != nil {
 			return result, fmt.Errorf("%w: pane %d.%d: %w", ErrWorkingDirInvalid, pane.WindowIndex, pane.Index, err)
 		}
@@ -360,7 +374,7 @@ func (r *Restorer) restoreFromCheckpoint(cp *Checkpoint, opts RestoreOptions) (r
 			}
 		}
 		if pane.WorkingDir != "" {
-			if err := validateRestoreDirectory(ctx, directory); err != nil {
+			if err := validateRestoreDirectory(ctx, client, directory); err != nil {
 				if !opts.DryRun {
 					return result, fmt.Errorf("%w: pane %d.%d: %s: %w", ErrWorkingDirInvalid, pane.WindowIndex, pane.Index, directory, err)
 				}
@@ -378,7 +392,7 @@ func (r *Restorer) restoreFromCheckpoint(cp *Checkpoint, opts RestoreOptions) (r
 		r.launchPlans[i] = plan
 	}
 	// Advisory git inspection is read-only and also precedes replacement.
-	if !opts.SkipGitCheck && cp.Git.Commit != "" && workDir != "" && tmux.DefaultClient.Remote == "" {
+	if !opts.SkipGitCheck && cp.Git.Commit != "" && workDir != "" && client.Remote == "" {
 		if warning := r.checkGitState(cp, workDir); warning != "" {
 			result.Warnings = append(result.Warnings, warning)
 		}
@@ -387,7 +401,7 @@ func (r *Restorer) restoreFromCheckpoint(cp *Checkpoint, opts RestoreOptions) (r
 		return result, err
 	}
 	// Do not mistake an unavailable tmux server/probe error for absence.
-	exists, err := tmux.DefaultClient.SessionExistsContext(ctx, cp.SessionName)
+	exists, err := client.SessionExistsContext(ctx, cp.SessionName)
 	if err != nil {
 		if !opts.DryRun || ctx.Err() != nil {
 			return result, fmt.Errorf("checking existing session: %w", err)
@@ -405,12 +419,16 @@ func (r *Restorer) restoreFromCheckpoint(cp *Checkpoint, opts RestoreOptions) (r
 				// session. A same-name replacement must not inherit an old
 				// monitor racing recovery against the new topology.
 				// Residents are local; a remote target must leave them alone.
-				if tmux.DefaultClient.Remote == "" {
-					if err := stopRestoreSessionMonitor(ctx, cp.SessionName); err != nil {
+				if client.Remote == "" {
+					stopMonitor := r.stopSessionMonitor
+					if stopMonitor == nil {
+						stopMonitor = stopRestoreSessionMonitor
+					}
+					if err := stopMonitor(ctx, cp.SessionName); err != nil {
 						return "", fmt.Errorf("stopping session monitor: %w", err)
 					}
 				}
-				return "", tmux.DefaultClient.RunSilentContext(ctx, "kill-session", "-t", tmux.TargetSession(cp.SessionName))
+				return "", client.RunSilentContext(ctx, "kill-session", "-t", tmux.TargetSession(cp.SessionName))
 			}); err != nil {
 				return result, fmt.Errorf("killing existing session: %w", err)
 			}
@@ -506,9 +524,10 @@ func validateCheckpointAutomatedRelaunch(cp *Checkpoint) error {
 // createSession creates the initial tmux session.
 func (r *Restorer) createSession(cp *Checkpoint, workDir string) error {
 	ctx := r.operationContext()
+	client := r.tmuxClient()
 	workDir = r.restoredPaneDirectory(0, workDir)
 	if _, err := runRestoreMutation(ctx, RestoreProgress{Stage: "create_session"}, func() (string, error) {
-		return "", tmux.DefaultClient.CreateSessionContext(ctx, cp.SessionName, workDir)
+		return "", client.CreateSessionContext(ctx, cp.SessionName, workDir)
 	}); err != nil {
 		return err
 	}
@@ -519,10 +538,10 @@ func (r *Restorer) createSession(cp *Checkpoint, workDir string) error {
 	// Restore the first pane's title and durable type before relaunching it.
 	panes := sortedCheckpointPanes(cp.Session.Panes)
 	if len(panes) > 0 {
-		if err := moveInitialWindow(ctx, cp.SessionName, panes[0].WindowIndex); err != nil {
+		if err := moveInitialWindow(ctx, client, cp.SessionName, panes[0].WindowIndex); err != nil {
 			return err
 		}
-		livePanes, err := tmux.DefaultClient.GetPanesContext(ctx, cp.SessionName)
+		livePanes, err := client.GetPanesContext(ctx, cp.SessionName)
 		if err != nil {
 			return fmt.Errorf("getting initial restored pane: %w", err)
 		}
@@ -536,7 +555,7 @@ func (r *Restorer) createSession(cp *Checkpoint, workDir string) error {
 		if err := reportRestoreProgress(ctx, event); err != nil {
 			return err
 		}
-		if err := setRestoredPaneIdentity(ctx, livePanes[0].ID, firstPane.Title, firstPane.AgentType); err != nil {
+		if err := setRestoredPaneIdentity(ctx, client, livePanes[0].ID, firstPane.Title, firstPane.AgentType); err != nil {
 			return fmt.Errorf("setting initial restored pane identity: %w", err)
 		}
 	}
@@ -547,6 +566,7 @@ func (r *Restorer) createSession(cp *Checkpoint, workDir string) error {
 // restoreLayout creates additional panes to match the checkpoint layout.
 func (r *Restorer) restoreLayout(cp *Checkpoint, workDir string) (int, error) {
 	ctx := r.operationContext()
+	client := r.tmuxClient()
 	paneStates := sortedCheckpointPanes(cp.Session.Panes)
 	if len(paneStates) == 0 {
 		return 0, nil
@@ -569,13 +589,13 @@ func (r *Restorer) restoreLayout(cp *Checkpoint, workDir string) (int, error) {
 			var paneID string
 			var err error
 			if !splitWindow {
-				paneID, err = tmux.DefaultClient.RunContext(ctx,
+				paneID, err = client.RunContext(ctx,
 					"new-window", "-P", "-F", "#{pane_id}",
 					"-t", tmux.ExactTarget(windowTarget), "-c", paneDir,
 				)
 				lastWindowIndex = paneState.WindowIndex
 			} else {
-				paneID, err = tmux.DefaultClient.RunContext(ctx,
+				paneID, err = client.RunContext(ctx,
 					"split-window", "-t", tmux.ExactTarget(windowTarget), "-c", paneDir,
 					"-P", "-F", "#{pane_id}",
 				)
@@ -596,7 +616,7 @@ func (r *Restorer) restoreLayout(cp *Checkpoint, workDir string) (int, error) {
 			return panesCreated, fmt.Errorf("creating pane %d: %w", i, err)
 		}
 
-		if err := setRestoredPaneIdentity(ctx, paneID, paneState.Title, paneState.AgentType); err != nil {
+		if err := setRestoredPaneIdentity(ctx, client, paneID, paneState.Title, paneState.AgentType); err != nil {
 			return panesCreated, fmt.Errorf("setting pane %d identity (pane was created): %w", i, err)
 		}
 		if splitWindow {
@@ -605,7 +625,7 @@ func (r *Restorer) restoreLayout(cp *Checkpoint, workDir string) (int, error) {
 			// pane binding/count above even if balancing or its journal fails.
 			// Captured per-window geometry is applied after all panes exist.
 			if _, err := runRestoreMutation(ctx, restorePaneProgress("balance_layout", paneID, paneState), func() (string, error) {
-				return paneID, tmux.DefaultClient.RunSilentContext(ctx, "select-layout", "-t", tmux.ExactTarget(windowTarget), "tiled")
+				return paneID, client.RunSilentContext(ctx, "select-layout", "-t", tmux.ExactTarget(windowTarget), "tiled")
 			}); err != nil {
 				return panesCreated, fmt.Errorf("balancing window after creating pane %d: %w", i, err)
 			}
@@ -633,7 +653,7 @@ func (r *Restorer) restoreLayout(cp *Checkpoint, workDir string) (int, error) {
 	return panesCreated, ctx.Err()
 }
 
-func setRestoredPaneIdentity(ctx context.Context, paneID, title, rawAgentType string) error {
+func setRestoredPaneIdentity(ctx context.Context, client *tmux.Client, paneID, title, rawAgentType string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -642,14 +662,15 @@ func setRestoredPaneIdentity(ctx context.Context, paneID, title, rawAgentType st
 		if title == "" {
 			return nil
 		}
-		return tmux.DefaultClient.RunSilentContext(ctx, "select-pane", "-t", tmux.ExactTarget(paneID), "-T", title)
+		return client.RunSilentContext(ctx, "select-pane", "-t", tmux.ExactTarget(paneID), "-T", title)
 	}
-	return tmux.DefaultClient.SetPaneAgentIdentityContext(ctx, paneID, title, agentType)
+	return client.SetPaneAgentIdentityContext(ctx, paneID, title, agentType)
 }
 
 func (r *Restorer) restoreAgents(cp *Checkpoint, workDir string) error {
 	ctx := r.operationContext()
-	panes, err := tmux.DefaultClient.GetPanesContext(ctx, cp.SessionName)
+	client := r.tmuxClient()
+	panes, err := client.GetPanesContext(ctx, cp.SessionName)
 	if err != nil {
 		return fmt.Errorf("getting panes: %w", err)
 	}
@@ -696,9 +717,9 @@ func (r *Restorer) restoreAgents(cp *Checkpoint, workDir string) error {
 			var specErr error
 			if livePane.PID > 0 {
 				guardedCtx := tmux.WithExpectedPaneAgentType(ctx, paneState.LaunchSpec.AgentType)
-				specErr = tmux.DefaultClient.SetPaneLaunchSpecIfCurrentContext(guardedCtx, paneID, livePane.PID, *paneState.LaunchSpec)
+				specErr = client.SetPaneLaunchSpecIfCurrentContext(guardedCtx, paneID, livePane.PID, *paneState.LaunchSpec)
 			} else {
-				specErr = tmux.SetPaneLaunchSpecContext(ctx, paneID, *paneState.LaunchSpec)
+				specErr = client.SetPaneLaunchSpecContext(ctx, paneID, *paneState.LaunchSpec)
 			}
 			if specErr != nil {
 				return fmt.Errorf("recording restored pane %s launch specification: %w", paneID, specErr)
@@ -706,7 +727,7 @@ func (r *Restorer) restoreAgents(cp *Checkpoint, workDir string) error {
 		}
 
 		attempted++
-		if err := relaunchRestoredPane(ctx, cp.SessionName, paneID, paneDir, agentCmd); err != nil {
+		if err := relaunchRestoredPane(ctx, client, cp.SessionName, paneID, paneDir, agentCmd); err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
@@ -731,7 +752,7 @@ func (r *Restorer) restoreAgents(cp *Checkpoint, workDir string) error {
 	return ctx.Err()
 }
 
-func relaunchRestoredPane(ctx context.Context, sessionName, paneID, workDir, agentCmd string) error {
+func relaunchRestoredPane(ctx context.Context, client *tmux.Client, sessionName, paneID, workDir, agentCmd string) error {
 	safeCommand, err := tmux.SanitizePaneCommand(agentCmd)
 	if err != nil {
 		return err
@@ -747,13 +768,13 @@ func relaunchRestoredPane(ctx context.Context, sessionName, paneID, workDir, age
 	// observation failure is not evidence that the process failed to start.
 	// Retrying respawn-pane -k would kill that potentially healthy agent.
 	if _, err := runRestoreMutation(ctx, RestoreProgress{Stage: "launch_agent", PaneID: paneID}, func() (string, error) {
-		return "", tmux.DefaultClient.RunSilentContext(ctx, "respawn-pane", "-k", "-c", workDir, "-t", tmux.ExactTarget(paneID), safeCommand)
+		return "", client.RunSilentContext(ctx, "respawn-pane", "-k", "-c", workDir, "-t", tmux.ExactTarget(paneID), safeCommand)
 	}); err != nil {
 		return fmt.Errorf("launching pane %s (inspect before retrying): %w", paneID, err)
 	}
 	// Share spawn's stable process observation instead of requiring the
 	// foreground executable to have the same name as its launch wrapper.
-	pane, err := tmux.WaitForPaneProcessStartContext(ctx, sessionName, paneID)
+	pane, err := client.WaitForPaneProcessStartContext(ctx, sessionName, paneID)
 	if err != nil {
 		return fmt.Errorf("observing restored pane %s (pane was preserved): %w", paneID, err)
 	}
@@ -920,12 +941,12 @@ func trimMatchingQuotes(token string) string {
 	return token
 }
 
-func moveInitialWindow(ctx context.Context, sessionName string, targetWindowIndex int) error {
+func moveInitialWindow(ctx context.Context, client *tmux.Client, sessionName string, targetWindowIndex int) error {
 	if targetWindowIndex < 0 {
 		return nil
 	}
 
-	currentWindowIndex, err := tmux.DefaultClient.GetFirstWindowContext(ctx, sessionName)
+	currentWindowIndex, err := client.GetFirstWindowContext(ctx, sessionName)
 	if err != nil {
 		return fmt.Errorf("getting initial window index: %w", err)
 	}
@@ -935,7 +956,7 @@ func moveInitialWindow(ctx context.Context, sessionName string, targetWindowInde
 
 	source := fmt.Sprintf("%s:%d", sessionName, currentWindowIndex)
 	target := fmt.Sprintf("%s:%d", sessionName, targetWindowIndex)
-	if err := tmux.DefaultClient.RunSilentContext(ctx, "move-window", "-s", tmux.ExactTarget(source), "-t", tmux.ExactTarget(target)); err != nil {
+	if err := client.RunSilentContext(ctx, "move-window", "-s", tmux.ExactTarget(source), "-t", tmux.ExactTarget(target)); err != nil {
 		return fmt.Errorf("moving initial window from %s to %s: %w", source, target, err)
 	}
 	return nil
@@ -943,11 +964,12 @@ func moveInitialWindow(ctx context.Context, sessionName string, targetWindowInde
 
 func (r *Restorer) restoreActivePane(cp *Checkpoint) error {
 	ctx := r.operationContext()
+	client := r.tmuxClient()
 	if cp.Session.ActivePaneIndex < 0 || cp.Session.ActivePaneIndex >= len(cp.Session.Panes) {
 		return nil
 	}
 
-	panes, err := tmux.DefaultClient.GetPanesContext(ctx, cp.SessionName)
+	panes, err := client.GetPanesContext(ctx, cp.SessionName)
 	if err != nil {
 		return fmt.Errorf("getting panes: %w", err)
 	}
@@ -959,18 +981,19 @@ func (r *Restorer) restoreActivePane(cp *Checkpoint) error {
 	// the session viewing an entirely different window. Resolve both commands
 	// by the same physical pane in this session, even if windows are renumbered.
 	target := tmux.ExactTarget(cp.SessionName + ":." + targetPane.ID)
-	return tmux.DefaultClient.RunSilentContext(ctx,
+	return client.RunSilentContext(ctx,
 		"select-pane", "-t", target, ";", "select-window", "-t", target)
 }
 
 // applyLayout applies a tmux layout string to a session.
 func (r *Restorer) applyLayout(sessionName, layout string) error {
 	ctx := r.operationContext()
+	client := r.tmuxClient()
 	if layout == "" {
 		layout = "tiled"
 	}
 
-	output, err := tmux.DefaultClient.RunContext(ctx, "list-windows", "-t", tmux.TargetSession(sessionName), "-F", "#{window_index}")
+	output, err := client.RunContext(ctx, "list-windows", "-t", tmux.TargetSession(sessionName), "-F", "#{window_index}")
 	if err != nil {
 		return err
 	}
@@ -980,7 +1003,7 @@ func (r *Restorer) applyLayout(sessionName, layout string) error {
 			continue
 		}
 		target := fmt.Sprintf("%s:%s", sessionName, win)
-		if err := tmux.DefaultClient.RunSilentContext(ctx, "select-layout", "-t", tmux.ExactTarget(target), layout); err != nil {
+		if err := client.RunSilentContext(ctx, "select-layout", "-t", tmux.ExactTarget(target), layout); err != nil {
 			return err
 		}
 	}
@@ -990,13 +1013,14 @@ func (r *Restorer) applyLayout(sessionName, layout string) error {
 
 func (r *Restorer) applyWindowLayouts(sessionName string, windowLayouts []WindowLayoutState) error {
 	ctx := r.operationContext()
+	client := r.tmuxClient()
 	for _, windowLayout := range cloneWindowLayouts(windowLayouts) {
 		layout := strings.TrimSpace(windowLayout.Layout)
 		if layout == "" {
 			layout = "tiled"
 		}
 		target := fmt.Sprintf("%s:%d", sessionName, windowLayout.WindowIndex)
-		if err := tmux.DefaultClient.RunSilentContext(ctx, "select-layout", "-t", tmux.ExactTarget(target), layout); err != nil {
+		if err := client.RunSilentContext(ctx, "select-layout", "-t", tmux.ExactTarget(target), layout); err != nil {
 			return err
 		}
 	}
@@ -1006,6 +1030,7 @@ func (r *Restorer) applyWindowLayouts(sessionName string, windowLayouts []Window
 // injectContext sends scrollback content to restored agents.
 func (r *Restorer) injectContext(cp *Checkpoint, maxLines int) (int, error) {
 	ctx := r.operationContext()
+	client := r.tmuxClient()
 	injected := 0
 	var injectionErrors []error
 	for i, paneState := range cp.Session.Panes {
@@ -1046,12 +1071,12 @@ func (r *Restorer) injectContext(cp *Checkpoint, maxLines int) (int, error) {
 		_, err = runRestoreMutation(ctx, restorePaneProgress("inject_context", paneID, paneState), func() (string, error) {
 			// A running process may still be booting, busy, or blocked by a
 			// modal. Wait after the journal flush, without typing into its UI.
-			if err := waitForRestoreContextReady(ctx, cp.SessionName, paneID, tmux.ParsePaneAgentTypeOption(paneState.AgentType)); err != nil {
+			if err := waitForRestoreContextReady(ctx, client, cp.SessionName, paneID, tmux.ParsePaneAgentTypeOption(paneState.AgentType)); err != nil {
 				return "", err
 			}
 			// Revalidate AFTER the before-checkpoint: that write can block, and
 			// another process could have replaced or retagged the target meanwhile.
-			panes, err := tmux.DefaultClient.GetPanesContext(ctx, cp.SessionName)
+			panes, err := client.GetPanesContext(ctx, cp.SessionName)
 			if err != nil {
 				return "", fmt.Errorf("checking context target: %w", err)
 			}
@@ -1074,7 +1099,7 @@ func (r *Restorer) injectContext(cp *Checkpoint, maxLines int) (int, error) {
 					return "", fmt.Errorf("guarding context injection for pane %s: %w", targetPane.ID, guardErr)
 				}
 			}
-			if err := tmux.DefaultClient.SendBufferContext(sendCtx, targetPane.ID, contextMsg, true); err != nil {
+			if err := client.SendBufferContext(sendCtx, targetPane.ID, contextMsg, true); err != nil {
 				return "", fmt.Errorf("sending context to pane %s: %w", targetPane.ID, err)
 			}
 			injected++
@@ -1232,15 +1257,15 @@ func validateCheckpointDirectoryPath(directory string, remote bool) error {
 	return nil
 }
 
-func validateRestoreDirectory(ctx context.Context, directory string) error {
+func validateRestoreDirectory(ctx context.Context, client *tmux.Client, directory string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := validateCheckpointDirectoryPath(directory, tmux.DefaultClient.Remote != ""); err != nil {
+	if err := validateCheckpointDirectoryPath(directory, client.Remote != ""); err != nil {
 		return err
 	}
-	if tmux.DefaultClient.Remote != "" {
-		return tmux.DefaultClient.ValidateRemoteDirectoryContext(ctx, directory)
+	if client.Remote != "" {
+		return client.ValidateRemoteDirectoryContext(ctx, directory)
 	}
 	return validateWorkingDirectory(directory)
 }

@@ -395,6 +395,9 @@ func GetAssign(ctx context.Context, opts AssignOptions) (*AssignOutput, error) {
 	// Generate recommendations through the strategy planner, preserving the
 	// dependency graph (unblocks) signal for the graph-aware strategies.
 	recommendations := planAssignments(agents, readyBeads, unblocksIndex(assignable), strategy, idleAgentPanes, opts.Relax)
+	if recommendations == nil {
+		recommendations = make([]AssignRecommend, 0)
+	}
 	output.Recommendations = recommendations
 	unassignable = append(unassignable, unassignedBeadsBeyondRecommendations(readyBeads, recommendations, len(candidatePanes))...)
 	output.UnassignableBeads = unassignable
@@ -927,7 +930,7 @@ func planAssignments(agents []assignAgentInfo, beads []bv.BeadPreview, unblocks 
 // idle agents in order, with no strategy scoring. Confidence is the raw
 // capability score for the pairing and the reasoning says exactly that.
 func sequentialAssignments(idleAgentDetails []assignAgentInfo, beads []bv.BeadPreview) []AssignRecommend {
-	var recommendations []AssignRecommend
+	recommendations := make([]AssignRecommend, 0)
 	beadIdx := 0
 	for _, agent := range idleAgentDetails {
 		if beadIdx >= len(beads) {
@@ -961,7 +964,7 @@ func sequentialAssignments(idleAgentDetails []assignAgentInfo, beads []bv.BeadPr
 // envelope, keeping at most one bead per pane (the bulk-assign contract).
 func plannerAssignments(idleAgentDetails []assignAgentInfo, beads []bv.BeadPreview, unblocks map[string][]string, strategy string, relax bool) []AssignRecommend {
 	if len(idleAgentDetails) == 0 || len(beads) == 0 {
-		return nil
+		return []AssignRecommend{}
 	}
 
 	agentByID := make(map[string]assignAgentInfo, len(idleAgentDetails))

@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"reflect"
@@ -493,10 +494,23 @@ func getGitInfoWithTimeout(dir string, timeout time.Duration) (branch, remote, c
 	}
 
 	branch = runGitInfoCommand(dir, timeout, "rev-parse", "--abbrev-ref", "HEAD")
-	remote = runGitInfoCommand(dir, timeout, "remote", "get-url", "origin")
+	remote = sanitizeGitRemote(runGitInfoCommand(dir, timeout, "remote", "get-url", "origin"))
 	commit = runGitInfoCommand(dir, timeout, "rev-parse", "--short", "HEAD")
 
 	return branch, remote, commit
+}
+
+func sanitizeGitRemote(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || !strings.Contains(trimmed, "://") {
+		return trimmed
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.User == nil {
+		return trimmed
+	}
+	u.User = nil
+	return u.String()
 }
 
 func runGitInfoCommand(dir string, timeout time.Duration, args ...string) string {

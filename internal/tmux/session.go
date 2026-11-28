@@ -458,7 +458,9 @@ func SortPanesByTopology(panes []Pane) []Pane {
 	return ordered
 }
 
-func paneSelectorRefs(panes []Pane, multiWindow bool) []string {
+// PaneSelectorRefs formats panes into canonical selector labels (with physical
+// pane IDs when available) for actionable missing/ambiguous selector errors.
+func PaneSelectorRefs(panes []Pane, multiWindow bool) []string {
 	refs := make([]string, 0, len(panes))
 	for _, pane := range panes {
 		ref := pane.Ref().Canonical(multiWindow)
@@ -496,7 +498,7 @@ func ResolvePaneSelectors(panes []Pane, selectors []string, requireSingle bool) 
 			return nil, &PaneSelectorError{
 				Kind:      PaneSelectorNotFound,
 				Selector:  raw,
-				Available: paneSelectorRefs(ordered, multiWindow),
+				Available: PaneSelectorRefs(ordered, multiWindow),
 			}
 		}
 		if requireSingle && len(matches) != 1 {
@@ -504,7 +506,7 @@ func ResolvePaneSelectors(panes []Pane, selectors []string, requireSingle bool) 
 				Kind:      PaneSelectorAmbiguous,
 				Selector:  raw,
 				Matches:   len(matches),
-				Available: paneSelectorRefs(matches, true),
+				Available: PaneSelectorRefs(matches, true),
 			}
 		}
 		for _, pane := range matches {
@@ -2387,7 +2389,7 @@ func (c *Client) cleanupBuffer(bufferName string) {
 
 // loadBufferLocalContext loads content into a tmux buffer using stdin.
 func (c *Client) loadBufferLocalContext(ctx context.Context, bufferName, content string) error {
-	binary := BinaryPath()
+	binary := c.binaryPath()
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, binary, "load-buffer", "-b", bufferName, "-")
@@ -2557,6 +2559,10 @@ func needsBufferSend(agentType AgentType, content string) bool {
 		return strings.Contains(content, "\n")
 	case AgentGrok:
 		// Multi-line prompts lose newlines under send-keys -l on tmux 3.6+.
+		return strings.Contains(content, "\n")
+	case AgentCursor, AgentWindsurf, AgentAider, AgentOllama:
+		// Multi-line prompts lose newlines under send-keys -l on tmux 3.6+;
+		// route multi-line payloads through load-buffer + paste-buffer.
 		return strings.Contains(content, "\n")
 	case AgentOpencode:
 		// OpenCode's TUI does not reliably take typed bursts: send-keys -l of
@@ -4160,10 +4166,22 @@ func InterruptKeyLabel(agentType AgentType) string {
 	return "Ctrl+C"
 }
 
+// SendInterruptForAgentContext interrupts an in-flight turn with the agent type's own
+// interrupt key while honoring ctx cancellation.
+func (c *Client) SendInterruptForAgentContext(ctx context.Context, target string, agentType AgentType) error {
+	return c.RunSilentContext(ctx, "send-keys", "-t", ExactTarget(target), InterruptKeyForAgent(agentType))
+}
+
+// SendInterruptForAgentContext interrupts a pane with its agent type's interrupt key
+// (default client) while honoring ctx cancellation.
+func SendInterruptForAgentContext(ctx context.Context, target string, agentType AgentType) error {
+	return DefaultClient.SendInterruptForAgentContext(ctx, target, agentType)
+}
+
 // SendInterruptForAgent interrupts an in-flight turn with the agent type's own
 // interrupt key (see InterruptKeyForAgent).
 func (c *Client) SendInterruptForAgent(target string, agentType AgentType) error {
-	return c.RunSilent("send-keys", "-t", ExactTarget(target), InterruptKeyForAgent(agentType))
+	return c.SendInterruptForAgentContext(context.Background(), target, agentType)
 }
 
 // SendInterruptForAgent interrupts a pane with its agent type's interrupt key
@@ -4261,7 +4279,7 @@ func (c *Client) AttachOrSwitch(session string) error {
 			return c.RunSilent("switch-client", "-t", TargetSession(session))
 		}
 		// Interactive attach needs stdin/stdout, so use exec directly for local
-		cmd := exec.Command(BinaryPath(), "attach", "-t", TargetSession(session))
+		cmd := exec.Command(c.binaryPath(), "attach", "-t", TargetSession(session))
 		cmd.Stdin = os.Stdin
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr

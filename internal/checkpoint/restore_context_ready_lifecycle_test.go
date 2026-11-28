@@ -10,17 +10,18 @@ import (
 )
 
 func TestRestoreReadinessLifecycleWaitsForActualComposer(t *testing.T) {
-	log, _ := restoreLifecycleFixture(t)
-	t.Setenv("NTM_RESTORE_TEST_BOOT_CAPTURES", "3")
+	t.Parallel()
+	f := restoreLifecycleFixture(t)
+	f.set(t, "boot_captures", "3")
 	cp := lifecycleCheckpoint(t, 1)
 	storage := saveLifecycleScrollback(t, cp, []string{"restored context payload"})
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	out, err := NewRestorerWithStorage(storage).RestoreFromCheckpointContext(ctx, cp, RestoreOptions{InjectContext: true, SkipGitCheck: true})
+	out, err := f.restorer(storage).RestoreFromCheckpointContext(ctx, cp, RestoreOptions{InjectContext: true, SkipGitCheck: true})
 	if err != nil || out == nil || out.ContextPanesInjected != 1 || out.Stage != "completed" {
 		t.Fatalf("ready restore failed: %+v %v", out, err)
 	}
-	calls, err := os.ReadFile(log)
+	calls, err := os.ReadFile(f.log)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -28,7 +29,7 @@ func TestRestoreReadinessLifecycleWaitsForActualComposer(t *testing.T) {
 	if !ok || strings.Count(before, "capture-pane") < 5 || strings.Count(string(calls), "paste-buffer") != 1 {
 		t.Fatalf("context preceded stable UI readiness or was repeated: %s", calls)
 	}
-	captures, err := os.ReadFile(os.Getenv("NTM_RESTORE_TEST_CAPTURE_LOG"))
+	captures, err := os.ReadFile(f.captureLog)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,6 +41,7 @@ func TestRestoreReadinessLifecycleWaitsForActualComposer(t *testing.T) {
 }
 
 func TestRestoreReadinessLifecycleWithholdsContextFromBlockedUI(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ name, screen string }{
 		{"blank", "\n"},
 		{"booting", "Loading agent UI...\n"},
@@ -49,12 +51,13 @@ func TestRestoreReadinessLifecycleWithholdsContextFromBlockedUI(t *testing.T) {
 		{"trust", "Do you trust the contents of this project?\n❯ Yes, I trust this folder\n  No, exit\nEnter to confirm · Esc to cancel\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			log, _ := restoreLifecycleFixture(t)
+			t.Parallel()
+			f := restoreLifecycleFixture(t)
 			cp := lifecycleCheckpoint(t, 1)
 			storage := saveLifecycleScrollback(t, cp, []string{"must never reach the blocked UI"})
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			captureLog := os.Getenv("NTM_RESTORE_TEST_CAPTURE_LOG")
+			captureLog := f.captureLog
 			stopWatcher := make(chan struct{})
 			var watcherDone chan struct{}
 			defer func() {
@@ -66,7 +69,7 @@ func TestRestoreReadinessLifecycleWithholdsContextFromBlockedUI(t *testing.T) {
 			ctx = WithRestoreProgress(ctx, func(_ context.Context, event RestoreProgress) error {
 				if event.Stage == "inject_context" && event.Phase == "before" {
 					// A ready pane can become blocked during a slow journal write.
-					if err := os.WriteFile(os.Getenv("NTM_RESTORE_TEST_SCREEN"), []byte(tc.screen), 0600); err != nil {
+					if err := os.WriteFile(f.screen, []byte(tc.screen), 0600); err != nil {
 						return err
 					}
 					if watcherDone == nil {
@@ -101,11 +104,11 @@ func TestRestoreReadinessLifecycleWithholdsContextFromBlockedUI(t *testing.T) {
 				}
 				return nil
 			})
-			out, err := NewRestorerWithStorage(storage).RestoreFromCheckpointContext(ctx, cp, RestoreOptions{InjectContext: true, SkipGitCheck: true})
+			out, err := f.restorer(storage).RestoreFromCheckpointContext(ctx, cp, RestoreOptions{InjectContext: true, SkipGitCheck: true})
 			if !errors.Is(err, ErrRestoreContextNotReady) || !errors.Is(err, context.Canceled) || out == nil || out.ContextInjected || !out.Interrupted {
 				t.Fatalf("blocked UI accepted or cancellation lost: %+v %v", out, err)
 			}
-			calls, readErr := os.ReadFile(log)
+			calls, readErr := os.ReadFile(f.log)
 			if readErr != nil {
 				t.Fatal(readErr)
 			}
@@ -122,15 +125,16 @@ func TestRestoreReadinessLifecycleWithholdsContextFromBlockedUI(t *testing.T) {
 }
 
 func TestRestoreReadinessLifecycleCaptureFailureDoesNotSend(t *testing.T) {
-	log, _ := restoreLifecycleFixture(t)
-	t.Setenv("NTM_RESTORE_TEST_FAIL", "capture-pane")
+	t.Parallel()
+	f := restoreLifecycleFixture(t)
+	f.set(t, "fail", "capture-pane")
 	cp := lifecycleCheckpoint(t, 1)
 	storage := saveLifecycleScrollback(t, cp, []string{"private checkpoint context"})
-	out, err := NewRestorerWithStorage(storage).RestoreFromCheckpointContext(context.Background(), cp, RestoreOptions{InjectContext: true, SkipGitCheck: true})
+	out, err := f.restorer(storage).RestoreFromCheckpointContext(context.Background(), cp, RestoreOptions{InjectContext: true, SkipGitCheck: true})
 	if !errors.Is(err, ErrRestoreContextNotReady) || out == nil || out.ContextInjected || out.Stage != "injecting_context" {
 		t.Fatalf("capture failure treated as readiness: %+v %v", out, err)
 	}
-	calls, readErr := os.ReadFile(log)
+	calls, readErr := os.ReadFile(f.log)
 	if readErr != nil {
 		t.Fatal(readErr)
 	}

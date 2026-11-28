@@ -384,7 +384,7 @@ func TestCapturer_captureSessionState_CapturesPerWindowLayouts(t *testing.T) {
 		t.Fatalf("select-layout second window failed: %v", err)
 	}
 
-	expectedLayouts, err := getSessionWindowLayouts(sessionName)
+	expectedLayouts, err := capturer.getSessionWindowLayouts(sessionName)
 	if err != nil {
 		t.Fatalf("getSessionWindowLayouts failed: %v", err)
 	}

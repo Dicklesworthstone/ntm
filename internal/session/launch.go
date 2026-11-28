@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sort"
+	"strconv"
 	"time"
 
 	"github.com/Dicklesworthstone/ntm/internal/agentsession"
@@ -239,7 +240,11 @@ func dispatchSavedLaunches(ctx context.Context, name string, launches []savedPan
 			}
 			guardedCtx := tmux.WithExpectedPaneAgentType(ctx, launch.spec.AgentType)
 			if err == nil {
-				err = tmux.DefaultClient.SetPaneLaunchSpecIfCurrentContext(guardedCtx, panes[i].ID, panes[i].PID, *launch.spec)
+				persistedSpec := *launch.spec
+				if persistedSpec.ClaudeIsolateCredentials {
+					persistedSpec.ClaudeIsolationKey = strconv.Itoa(i)
+				}
+				err = tmux.DefaultClient.SetPaneLaunchSpecIfCurrentContext(guardedCtx, panes[i].ID, panes[i].PID, persistedSpec)
 			}
 			if err == nil {
 				if launch.handoff != nil {
@@ -281,41 +286,64 @@ func dispatchSavedLaunches(ctx context.Context, name string, launches []savedPan
 	return result, nil
 }
 
-func validateSavedLaunchTarget(ctx context.Context, session string, expected tmux.Pane, targetType tmux.AgentType) error {
-	if expected.PID <= 0 {
-		return fmt.Errorf("pane %s has no recorded process identity before launch", expected.ID)
-	}
-	if err := tmux.ValidatePaneLaunchBaselineLiveContext(ctx, session, expected.ID); err != nil {
-		return err
-	}
-	panes, err := tmux.GetPanesContext(ctx, session)
-	if err != nil {
-		return fmt.Errorf("checking restored pane identity: %w", err)
-	}
-	canonicalTarget := tmux.ParsePaneAgentTypeOption(string(targetType))
-	for _, pane := range panes {
+func checkSavedLaunchTargetPane(panes []tmux.Pane, expected tmux.Pane, canonicalTarget tmux.AgentType) (*tmux.Pane, error) {
+	for i := range panes {
+		pane := &panes[i]
 		if pane.ID != expected.ID {
 			continue
 		}
 		if pane.PID != expected.PID {
-			return fmt.Errorf("pane %s changed process or agent identity before launch", expected.ID)
+			return nil, fmt.Errorf("pane %s changed process or agent identity before launch", expected.ID)
 		}
 		if expected.Type != tmux.AgentUnknown && expected.Type != tmux.AgentUser && pane.Type != expected.Type {
-			return fmt.Errorf("pane %s changed process or agent identity before launch", expected.ID)
+			return nil, fmt.Errorf("pane %s changed process or agent identity before launch", expected.ID)
 		}
 		if pane.Type != tmux.AgentUnknown && pane.Type != tmux.AgentUser &&
 			canonicalTarget != tmux.AgentUnknown && canonicalTarget != tmux.AgentUser && pane.Type != canonicalTarget {
-			return fmt.Errorf("pane %s changed process or agent identity before launch", expected.ID)
+			return nil, fmt.Errorf("pane %s changed process or agent identity before launch", expected.ID)
 		}
 		if pane.Dead || pane.RotationToken != "" || pane.IsServicePane() {
-			return fmt.Errorf("pane %s is dead or claimed before launch", expected.ID)
+			return nil, fmt.Errorf("pane %s is dead or claimed before launch", expected.ID)
+		}
+		return pane, nil
+	}
+	return nil, fmt.Errorf("pane %s disappeared before launch", expected.ID)
+}
+
+func validateSavedLaunchTarget(ctx context.Context, session string, expected tmux.Pane, targetType tmux.AgentType) error {
+	if expected.PID <= 0 {
+		return fmt.Errorf("pane %s has no recorded process identity before launch", expected.ID)
+	}
+	canonicalTarget := tmux.ParsePaneAgentTypeOption(string(targetType))
+
+	// Verify presence, PID, agent type, liveness, and claims FIRST so a replaced,
+	// dead, or claimed pane fails closed immediately rather than waiting 3s inside
+	// ValidatePaneLaunchBaselineLiveContext.
+	panes, err := tmux.GetPanesContext(ctx, session)
+	if err != nil {
+		return fmt.Errorf("checking restored pane identity: %w", err)
+	}
+	pane, err := checkSavedLaunchTargetPane(panes, expected, canonicalTarget)
+	if err != nil {
+		return err
+	}
+	if !pane.IdleShell() {
+		if err := tmux.ValidatePaneLaunchBaselineLiveContext(ctx, session, expected.ID); err != nil {
+			return err
+		}
+		panes, err = tmux.GetPanesContext(ctx, session)
+		if err != nil {
+			return fmt.Errorf("checking restored pane identity: %w", err)
+		}
+		pane, err = checkSavedLaunchTargetPane(panes, expected, canonicalTarget)
+		if err != nil {
+			return err
 		}
 		if !pane.IdleShell() {
 			return fmt.Errorf("pane %s is not an idle shell before launch", expected.ID)
 		}
-		return nil
 	}
-	return fmt.Errorf("pane %s disappeared before launch", expected.ID)
+	return nil
 }
 
 // waitForFreshRestoreShells gives freshly created restore panes a brief window

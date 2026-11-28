@@ -333,7 +333,25 @@ func ResolveOllamaHost(hostOverride string) string {
 	return ollama.DefaultHost
 }
 
-// ValidateSafeOllamaHostOverride rejects non-loopback HTTP host overrides unless they match the server's configured Ollama host (preventing SSRF).
+func redactOllamaHostForError(raw string) string {
+	if p, err := url.Parse(raw); err == nil {
+		return p.Redacted()
+	}
+	if schemeIdx := strings.Index(raw, "://"); schemeIdx >= 0 {
+		rest := raw[schemeIdx+3:]
+		if atIdx := strings.Index(rest, "@"); atIdx >= 0 {
+			slashIdx := strings.IndexAny(rest, "/?#")
+			if slashIdx < 0 || atIdx < slashIdx {
+				return raw[:schemeIdx+3] + "REDACTED@" + rest[atIdx+1:]
+			}
+		}
+	}
+	return raw
+}
+
+// ValidateSafeOllamaHostOverride rejects non-loopback HTTP host overrides and
+// arbitrary URL paths/queries/fragments/credentials unless the value matches
+// the server's configured Ollama host (preventing loopback/redirect SSRF).
 func ValidateSafeOllamaHostOverride(hostOverride string) error {
 	trimmed := strings.TrimSpace(hostOverride)
 	if trimmed == "" {
@@ -345,23 +363,36 @@ func ValidateSafeOllamaHostOverride(hostOverride string) error {
 	}
 	rawURL := trimmed
 	if !strings.Contains(rawURL, "://") {
+		if ip := net.ParseIP(rawURL); ip != nil && strings.Contains(rawURL, ":") {
+			rawURL = "[" + rawURL + "]"
+		}
 		rawURL = "http://" + rawURL
 	}
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
-		return fmt.Errorf("invalid ollama host %q: %w", trimmed, err)
+		return fmt.Errorf("invalid ollama host %q: %w", redactOllamaHostForError(rawURL), err)
 	}
+	safeHost := parsed.Redacted()
 	if parsed.Scheme != "http" && parsed.Scheme != "https" {
 		return fmt.Errorf("unsupported ollama host scheme %q", parsed.Scheme)
 	}
+	if parsed.Opaque != "" || parsed.User != nil || parsed.ForceQuery || parsed.RawQuery != "" || parsed.Fragment != "" || strings.ContainsAny(rawURL, "?#") {
+		return fmt.Errorf("invalid ollama host %q: must not include credentials, query, or fragment", safeHost)
+	}
+	if parsed.Path != "" && parsed.Path != "/" {
+		return fmt.Errorf("invalid ollama host %q: must not include a URL path", safeHost)
+	}
 	hostname := strings.ToLower(strings.TrimSpace(parsed.Hostname()))
+	if hostname == "" {
+		return fmt.Errorf("invalid ollama host %q: missing host", safeHost)
+	}
 	if hostname == "localhost" {
 		return nil
 	}
 	if ip := net.ParseIP(hostname); ip != nil && ip.IsLoopback() {
 		return nil
 	}
-	return fmt.Errorf("host override %q must target loopback (localhost/127.0.0.1/::1) or match configured OLLAMA_HOST", trimmed)
+	return fmt.Errorf("host override %q must target loopback (localhost/127.0.0.1/::1) or match configured OLLAMA_HOST", safeHost)
 }
 
 // BuildLocalModelEntries sorts Ollama models by size descending and maps them to LocalModelEntry values.

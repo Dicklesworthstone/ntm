@@ -893,6 +893,12 @@ func TestDetermineState(t *testing.T) {
 	}
 }
 
+// determineState is a test-only shorthand for determineStateAt(..., time.Now(), 0).
+func (d *UnifiedDetector) determineState(output, agentType string, lastActivity time.Time) (AgentState, ErrorType) {
+	state, errType, _ := d.determineStateAt(output, agentType, lastActivity, time.Now(), 0)
+	return state, errType
+}
+
 // codexIdleAtComposerCapture is a Codex CLI pane parked at its composer after a
 // finished turn: history above, the "▌ Ask Codex" hint, the empty "›" chevron,
 // and the permanent shortcut footer below it. No spinner bullet and no

@@ -40,11 +40,52 @@ type robotRecoveryWorkspace struct {
 	source                      []byte
 }
 
+func installKeyedRobotRecoveryBR(t *testing.T) {
+	t.Helper()
+	binDir := t.TempDir()
+	script := `#!/bin/sh
+fixture="$PWD/.ntm-recovery-fixture"
+printf '%s\n' "$*" >> "$fixture/calls"
+case "$*" in
+  '--lock-timeout 5000 info --json --no-auto-import --no-auto-flush')
+    cat "$fixture/info.json" ;;
+  '--lock-timeout 5000 sync --import-only --rebuild --json')
+    cat "$fixture/conflict.json" >&2
+    exit 6 ;;
+  '--lock-timeout 5000 doctor --repair --json')
+    : > "$fixture/repaired"
+    cat "$fixture/doctor.json"
+    exit 2 ;;
+  '--lock-timeout 5000 show bd-ctx --json')
+    if [ ! -f "$fixture/repaired" ]; then
+      printf '%s' '{"error":{"code":"DATABASE_ERROR","message":"Database error: database disk image is malformed"}}'
+      exit 2
+    fi
+    printf '%s' '[{"id":"bd-ctx","title":"Add rate limiting middleware","status":"open","issue_type":"task","priority":1,"labels":[]}]' ;;
+  *) printf 'unexpected br command: %s\n' "$*" >&2; exit 99 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(binDir, "br"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
 func newRobotRecoveryWorkspace(t *testing.T, verified bool) robotRecoveryWorkspace {
+	t.Helper()
+	installKeyedRobotRecoveryBR(t)
+	return newKeyedRobotRecoveryWorkspace(t, verified)
+}
+
+func newKeyedRobotRecoveryWorkspace(t *testing.T, verified bool) robotRecoveryWorkspace {
 	t.Helper()
 	dir := t.TempDir()
 	beadsDir := filepath.Join(dir, ".beads")
 	if err := os.Mkdir(beadsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fixtureDir := filepath.Join(dir, ".ntm-recovery-fixture")
+	if err := os.Mkdir(fixtureDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	for _, args := range [][]string{
@@ -71,7 +112,7 @@ INSERT INTO issues VALUES ('bd-preserved', 'tombstone');`); err != nil {
 		t.Fatal(err)
 	}
 	w := robotRecoveryWorkspace{
-		dir: dir, calls: filepath.Join(dir, "br-calls"), repaired: filepath.Join(dir, "repair-completed"),
+		dir: dir, calls: filepath.Join(fixtureDir, "calls"), repaired: filepath.Join(fixtureDir, "repaired"),
 		jsonl:  filepath.Join(beadsDir, "issues.jsonl"),
 		source: []byte("{\"id\":\"bd-ctx\",\"title\":\"Add rate limiting middleware\",\"status\":\"open\",\"issue_type\":\"task\",\"priority\":1}\n{\"id\":\"bd-preserved\",\"status\":\"tombstone\"}\n"),
 	}
@@ -79,12 +120,12 @@ INSERT INTO issues VALUES ('bd-preserved', 'tombstone');`); err != nil {
 		t.Fatal(err)
 	}
 	const warning = "the tombstone issue IDs could not be read before the rebuild (Database error: database disk image is malformed); preservation of unflushed local state could not be established"
-	marshal := func(value any) string {
+	marshal := func(value any) []byte {
 		data, err := json.Marshal(value)
 		if err != nil {
 			t.Fatal(err)
 		}
-		return string(data)
+		return data
 	}
 	report := map[string]any{
 		"ok": false, "exit_code": 2, "code": "fix_partial", "repaired": true,
@@ -96,42 +137,17 @@ INSERT INTO issues VALUES ('bd-preserved', 'tombstone');`); err != nil {
 		"recovery_failure_marker":       filepath.Join(beadsDir, "beads.db.verification-failed.json"),
 		"recovery_failure_marker_error": nil,
 	}
-	for key, value := range map[string]string{
-		"NTM_ROBOT_RECOVERY_CALLS": w.calls, "NTM_ROBOT_RECOVERY_REPAIRED": w.repaired,
-		"NTM_ROBOT_RECOVERY_INFO":   marshal(map[string]string{"database_path": databasePath, "jsonl_path": w.jsonl}),
-		"NTM_ROBOT_RECOVERY_DOCTOR": marshal(report),
-		"NTM_ROBOT_RECOVERY_CONFLICT": marshal(map[string]any{"error": map[string]string{
+	for name, content := range map[string][]byte{
+		"info.json":   marshal(map[string]string{"database_path": databasePath, "jsonl_path": w.jsonl}),
+		"doctor.json": marshal(report),
+		"conflict.json": marshal(map[string]any{"error": map[string]string{
 			"code": "SYNC_CONFLICT", "message": "Sync conflict: Automatic database recovery refused because unflushed-state preservation could not be established:\n- " + warning + "\nThe database was not replaced. Run br doctor --repair to inspect retained evidence.",
 		}}),
 	} {
-		t.Setenv(key, value)
+		if err := os.WriteFile(filepath.Join(fixtureDir, name), content, 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
-	binDir := t.TempDir()
-	script := `#!/bin/sh
-printf '%s\n' "$*" >> "$NTM_ROBOT_RECOVERY_CALLS"
-case "$*" in
-  '--lock-timeout 5000 info --json --no-auto-import --no-auto-flush')
-    printf '%s' "$NTM_ROBOT_RECOVERY_INFO" ;;
-  '--lock-timeout 5000 sync --import-only --rebuild --json')
-    printf '%s' "$NTM_ROBOT_RECOVERY_CONFLICT" >&2
-    exit 6 ;;
-  '--lock-timeout 5000 doctor --repair --json')
-    : > "$NTM_ROBOT_RECOVERY_REPAIRED"
-    printf '%s' "$NTM_ROBOT_RECOVERY_DOCTOR"
-    exit 2 ;;
-  '--lock-timeout 5000 show bd-ctx --json')
-    if [ ! -f "$NTM_ROBOT_RECOVERY_REPAIRED" ]; then
-      printf '%s' '{"error":{"code":"DATABASE_ERROR","message":"Database error: database disk image is malformed"}}'
-      exit 2
-    fi
-    printf '%s' '[{"id":"bd-ctx","title":"Add rate limiting middleware","status":"open","issue_type":"task","priority":1,"labels":[]}]' ;;
-  *) printf 'unexpected br command: %s\n' "$*" >&2; exit 99 ;;
-esac
-`
-	if err := os.WriteFile(filepath.Join(binDir, "br"), []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	return w
 }
 
@@ -161,6 +177,7 @@ func (w robotRecoveryWorkspace) assertPreserved(t *testing.T, repairs int) {
 }
 
 func TestBulkAssignCorruptPreflight(t *testing.T) {
+	installKeyedRobotRecoveryBR(t)
 	for _, allocation := range []bool{false, true} {
 		for _, test := range []struct {
 			name     string
@@ -171,9 +188,11 @@ func TestBulkAssignCorruptPreflight(t *testing.T) {
 			{name: "dry run", dryRun: true, verified: true},
 			{name: "unverified repair"},
 		} {
+			allocation, test := allocation, test
 			t.Run(fmt.Sprintf("allocation=%t/%s", allocation, test.name), func(t *testing.T) {
+				t.Parallel()
 				f := newBulkContextFixture(t, "bulk-corrupt-preflight")
-				w := newRobotRecoveryWorkspace(t, test.verified)
+				w := newKeyedRobotRecoveryWorkspace(t, test.verified)
 				f.deps.ResolveProject = func(context.Context, string, []tmux.Pane) (string, error) { return w.dir, nil }
 				f.deps.FetchBeadTitle = fetchBeadTitle
 				f.deps.FetchActionable = w.actionable
@@ -4464,12 +4483,17 @@ type bulkContextFixture struct {
 	calls     int
 }
 
+var bulkContextSessionCounter atomic.Uint64
+
 func newBulkContextFixture(t *testing.T, session string) *bulkContextFixture {
 	t.Helper()
-	t.Setenv("HOME", t.TempDir())
+	uniqueSession := fmt.Sprintf("%s-%d-%d", session, os.Getpid(), bulkContextSessionCounter.Add(1))
+	t.Cleanup(func() {
+		_ = os.RemoveAll(filepath.Join(assignment.StorageDir(), uniqueSession))
+	})
 	projectDir := t.TempDir()
 	panes := mockTmuxPanesForList([]int{1})
-	f := &bulkContextFixture{session: session, store: assignment.NewStore(session), owners: map[string]string{}}
+	f := &bulkContextFixture{session: uniqueSession, store: assignment.NewStore(uniqueSession), owners: map[string]string{}}
 	f.deps = BulkAssignDependencies{
 		ResolveProject: func(context.Context, string, []tmux.Pane) (string, error) { return projectDir, nil },
 		FetchBeadTitle: func(context.Context, string, string) (string, error) {
@@ -4563,6 +4587,7 @@ func (f *bulkContextFixture) ledgerRow(t *testing.T) *assignment.Assignment {
 // records the enriched prompt with its pre-enrichment checksum, and a re-run
 // of the same intent replays the receipt without querying either tool again.
 func TestBulkAssignWithCASSAndMemoryEnrichesPromptAndReplaysWithoutRequery(t *testing.T) {
+	t.Parallel()
 	f := newBulkContextFixture(t, "bulk-context-enriched")
 	cassBin, cassLog := writeBulkContextStub(t, "cass", bulkContextCASSFixture)
 	cmBin, cmLog := writeBulkContextStub(t, "cm",
@@ -4639,6 +4664,7 @@ func TestBulkAssignWithCASSAndMemoryEnrichesPromptAndReplaysWithoutRequery(t *te
 // of a claimed-but-undelivered enriched intent re-delivers exactly the prompt
 // the ledger recorded and never queries cass again.
 func TestBulkAssignPendingEnrichedIntentRecoversRecordedPrompt(t *testing.T) {
+	t.Parallel()
 	f := newBulkContextFixture(t, "bulk-context-recovery")
 	cassBin, cassLog := writeBulkContextStub(t, "cass", bulkContextCASSFixture)
 	opts := bulkContextOptions(cassBin, "")
@@ -4689,6 +4715,7 @@ func TestBulkAssignPendingEnrichedIntentRecoversRecordedPrompt(t *testing.T) {
 // missing never blocks a bulk assignment: the template prompt is delivered
 // unchanged and each skip is recorded on the assignment.
 func TestBulkAssignCASSUnavailableDegradesAndReports(t *testing.T) {
+	t.Parallel()
 	f := newBulkContextFixture(t, "bulk-context-degraded")
 	missing := filepath.Join(t.TempDir(), "no-such-tool")
 	opts := bulkContextOptions(missing, missing)
@@ -4717,6 +4744,7 @@ func TestBulkAssignCASSUnavailableDegradesAndReports(t *testing.T) {
 // state (--no-cass, or [cass.context] off without --with-cass) leaves cass
 // untouched, the prompt bare, and no enrichment record on the ledger.
 func TestBulkAssignWithoutPromptContextNeverQueriesCASS(t *testing.T) {
+	t.Parallel()
 	f := newBulkContextFixture(t, "bulk-context-disabled")
 	_, cassLog := writeBulkContextStub(t, "cass", bulkContextCASSFixture)
 

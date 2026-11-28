@@ -1051,9 +1051,28 @@ func TestRobotCASSInsightsMatchesInstalledCass(t *testing.T) {
 		t.Fatalf("cass index --full: %v\n%s", err, out)
 	}
 
-	raw, err := exec.Command("cass", "search", "*", "--json", "--limit", "0", "--since", "30d", "--aggregate", "agent,workspace").Output()
-	if err != nil {
-		t.Fatalf("cass search --aggregate: %v", err)
+	var (
+		raw       []byte
+		rawErr    error
+		out       *CASSInsightsOutput
+		outErr    error
+		insightsW sync.WaitGroup
+	)
+	insightsW.Add(2)
+	go func() {
+		defer insightsW.Done()
+		raw, rawErr = exec.Command("cass", "search", "*", "--json", "--limit", "0", "--since", "30d", "--aggregate", "agent,workspace").Output()
+	}()
+	go func() {
+		defer insightsW.Done()
+		out, outErr = GetCASSInsights("30d")
+	}()
+	// Join both concurrent read-only CASS queries before any fatal assertion
+	// so neither goroutine outlives t.TempDir / t.Setenv cleanup.
+	insightsW.Wait()
+
+	if rawErr != nil {
+		t.Fatalf("cass search --aggregate: %v", rawErr)
 	}
 	var direct struct {
 		Aggregations struct {
@@ -1073,9 +1092,8 @@ func TestRobotCASSInsightsMatchesInstalledCass(t *testing.T) {
 		t.Fatalf("expected non-empty direct cass agent buckets; raw=%s", raw)
 	}
 
-	out, err := GetCASSInsights("30d")
-	if err != nil || !out.Success || out.Period != "30d" {
-		t.Fatalf("GetCASSInsights = %+v, %v", out, err)
+	if outErr != nil || out == nil || !out.Success || out.Period != "30d" {
+		t.Fatalf("GetCASSInsights = %+v, %v", out, outErr)
 	}
 	if len(out.Agents) != len(expected) {
 		t.Fatalf("agents = %+v, cass says %+v", out.Agents, expected)
@@ -4739,6 +4757,12 @@ func TestDetectModel(t *testing.T) {
 		{"claude default", "claude", "some session", "sonnet"},
 		{"codex default", "codex", "coding session", "gpt4"},
 		{"gemini default", "gemini", "ai session", "gemini"},
+		{"omp default delegates", "omp", "some session", "unknown"},
+		{"pi default delegates", "pi", "some session", "unknown"},
+		{"oc default delegates", "opencode", "some session", "unknown"},
+		{"cc alias default", "cc", "some session", "sonnet"},
+		{"cod alias default", "cod", "some session", "gpt4"},
+		{"ollama default", "ollama", "some session", config.DefaultModels().DefaultOllama},
 		{"unknown agent", "unknown", "random session", "unknown"},
 
 		// Empty/edge cases

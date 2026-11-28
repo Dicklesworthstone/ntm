@@ -317,3 +317,97 @@ func TestVerifyArchiveBoundsRejectsExcessEntriesAndTotalBytes(t *testing.T) {
 		t.Fatalf("tar.gz dir-bomb err = %v, want max verify entries", err)
 	}
 }
+
+func TestVerifyRejectsNonRegularAndDuplicateArchiveEntries(t *testing.T) {
+	t.Parallel()
+
+	// 1. tar.gz containing a symlink must be rejected.
+	var symTgz bytes.Buffer
+	gw := gzip.NewWriter(&symTgz)
+	tw := tar.NewWriter(gw)
+	if err := tw.WriteHeader(&tar.Header{
+		Name:     "link.txt",
+		Typeflag: tar.TypeSymlink,
+		Linkname: "/etc/passwd",
+		Mode:     0o777,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readTarGzEntriesFromReaderWithLimits(bytes.NewReader(symTgz.Bytes()), 100, 100, 10); err == nil || !strings.Contains(err.Error(), "non-regular") {
+		t.Fatalf("tar.gz symlink err = %v, want non-regular error", err)
+	}
+
+	// 2. tar.gz containing duplicate normalized paths must be rejected.
+	var dupTgz bytes.Buffer
+	gw = gzip.NewWriter(&dupTgz)
+	tw = tar.NewWriter(gw)
+	for _, name := range []string{"a.txt", "./a.txt"} {
+		if err := tw.WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeReg, Mode: 0o600, Size: 2}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write([]byte("ok")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readTarGzEntriesFromReaderWithLimits(bytes.NewReader(dupTgz.Bytes()), 100, 100, 10); err == nil || !strings.Contains(err.Error(), "duplicate entry") {
+		t.Fatalf("tar.gz duplicate err = %v, want duplicate entry error", err)
+	}
+
+	// 3. zip containing a symlink entry must be rejected.
+	var symZip bytes.Buffer
+	zw := zip.NewWriter(&symZip)
+	hdr := &zip.FileHeader{Name: "link.txt"}
+	hdr.SetMode(os.ModeSymlink | 0o777)
+	w, err := zw.CreateHeader(hdr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte("/etc/passwd")); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(symZip.Bytes()), int64(symZip.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := extractZipEntriesWithLimits(zr, 100, 100, 10); err == nil || !strings.Contains(err.Error(), "non-regular") {
+		t.Fatalf("zip symlink err = %v, want non-regular error", err)
+	}
+
+	// 4. zip containing duplicate normalized entries must be rejected.
+	var dupZip bytes.Buffer
+	zw = zip.NewWriter(&dupZip)
+	for _, name := range []string{"a.txt", "./a.txt"} {
+		fw, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fw.Write([]byte("ok")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	zr, err = zip.NewReader(bytes.NewReader(dupZip.Bytes()), int64(dupZip.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := extractZipEntriesWithLimits(zr, 100, 100, 10); err == nil || !strings.Contains(err.Error(), "duplicate entry") {
+		t.Fatalf("zip duplicate err = %v, want duplicate entry error", err)
+	}
+}

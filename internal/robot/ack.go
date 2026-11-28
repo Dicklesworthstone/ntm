@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Dicklesworthstone/ntm/internal/cm"
+	ntmctx "github.com/Dicklesworthstone/ntm/internal/context"
 	"github.com/Dicklesworthstone/ntm/internal/status"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
@@ -291,8 +292,8 @@ func ackPaneAgentType(pane tmux.Pane) string {
 	return detectAgentType(pane.Title)
 }
 
-func shouldSkipDefaultAgentPane(pane tmux.Pane, agentType string) bool {
-	if pane.Index == 0 && agentType == "unknown" {
+func shouldSkipDefaultAgentPane(pane tmux.Pane, agentType string, controlWin, controlPane int, hasControl bool) bool {
+	if hasControl && pane.WindowIndex == controlWin && pane.Index == controlPane && agentType == "unknown" {
 		return true
 	}
 	return agentType == "user"
@@ -310,9 +311,10 @@ func resolveAckTargets(panes []tmux.Pane, selectors, agentTypes []string) ([]tmu
 		}
 		return keepPanesOfAgentTypes(resolved, agentTypes, ackPaneAgentType), nil
 	}
+	controlWin, controlPane, hasControl := controlPaneWindowAndIndex(ordered)
 	targets := make([]tmux.Pane, 0, len(ordered))
 	for _, pane := range ordered {
-		if !shouldSkipDefaultAgentPane(pane, ackPaneAgentType(pane)) {
+		if !shouldSkipDefaultAgentPane(pane, ackPaneAgentType(pane), controlWin, controlPane, hasControl) {
 			targets = append(targets, pane)
 		}
 	}
@@ -738,22 +740,49 @@ func GetSendAndAck(opts SendAndAckOptions) (*SendAndAckOutput, error) {
 			},
 		}), nil
 	}
-	// Perform CM memory rule injection if enabled (bd-3j6hm), mirroring the
-	// GetSend path. The injected rule IDs feed the automatic outcome report
-	// after a confirmed acknowledgment. cm being unavailable records a skip
-	// reason and the send proceeds unmodified.
+	// Perform CASS history and CM memory rule injection (--with-cass / --with-memory),
+	// mirroring the GetSend path. The injected CM rule IDs feed automatic outcome
+	// reporting after a confirmed acknowledgment. Unavailable cass/cm records a skip
+	// reason and proceeds unmodified.
+	var cassInfo *CASSInjectionInfo
 	var memoryInfo *CMInjectionInfo
 	memCfg := DefaultCMInjectConfig()
 	if opts.MemoryInject != nil {
 		memCfg = *opts.MemoryInject
 	}
-	if opts.WithMemory && len(targetPanes) > 0 {
-		memCfg, memoryInfo = prepareCMSendContext(ctx, opts.Session, targetPanes, memCfg)
-		if memoryInfo == nil {
-			opts.Message, memoryInfo = InjectCMRules(ctx, opts.Message, opts.Message, memCfg)
-			// Feedback belongs to the exact daemon/session that supplied the
-			// rules, even if PID files change while acknowledgment is pending.
-			memCfg.Outcome = memoryInfo.outcome
+	if len(targetPanes) > 0 {
+		if opts.WithCASS && (opts.CASSConfig == nil || opts.CASSConfig.Enabled) {
+			inject := DefaultInjectConfig()
+			if opts.InjectConfig != nil {
+				inject = *opts.InjectConfig
+			}
+			if inject.CurrentContextPct == 0 || inject.CurrentContextPct < inject.SkipThreshold {
+				used, known, err := ntmctx.MaxPaneContextUsage(ctx, tmux.DefaultClient, targetPanes, inject.SkipThreshold)
+				if err != nil {
+					return nil, fmt.Errorf("send canceled during CASS capacity measurement: %w", err)
+				}
+				if known {
+					inject.CurrentContextPct = max(inject.CurrentContextPct, used)
+				}
+			}
+			opts.InjectConfig = &inject
+		}
+		if opts.WithCASS || opts.WithMemory {
+			opts.Message, cassInfo, memoryInfo = injectPromptContext(
+				ctx, opts.Message, opts.Message, sendInjectionFormat(targetPanes),
+				PromptContextOptions{
+					WithCASS: opts.WithCASS, CASSConfig: opts.CASSConfig, FilterConfig: opts.FilterConfig, InjectConfig: opts.InjectConfig,
+					WithMemory: opts.WithMemory, MemoryInject: &memCfg,
+				},
+				func(cfg CMInjectConfig) (CMInjectConfig, *CMInjectionInfo) {
+					return prepareCMSendContext(ctx, opts.Session, targetPanes, cfg)
+				},
+			)
+			if memoryInfo != nil && memoryInfo.outcome != nil {
+				// Feedback belongs to the exact daemon/session that supplied the
+				// rules, even if PID files change while acknowledgment is pending.
+				memCfg.Outcome = memoryInfo.outcome
+			}
 		}
 	}
 	if err := ctx.Err(); err != nil {
@@ -789,6 +818,7 @@ func GetSendAndAck(opts SendAndAckOptions) (*SendAndAckOutput, error) {
 		Successful:      []string{},
 		Failed:          []SendError{},
 		MessagePreview:  preview,
+		CASSInjection:   cassInfo,
 		MemoryInjection: memoryInfo,
 	}
 	if len(targetPanes) == 0 {
@@ -802,7 +832,7 @@ func GetSendAndAck(opts SendAndAckOptions) (*SendAndAckOutput, error) {
 		if opts.Enter != nil {
 			sendEnter = *opts.Enter
 		}
-		service, finalRedactor, serviceErr := newRobotDispatchService(redactCfg, nil, nil)
+		service, finalRedactor, serviceErr := newRobotDispatchService(redactCfg, guardedRobotMessageDeliverer(opts.MessageGuard), nil)
 		if serviceErr != nil {
 			sendOutput.RobotResponse = NewErrorResponse(serviceErr, ErrCodeInternalError, "Dispatch service initialization failed")
 			sendOutput.Failed = append(sendOutput.Failed, SendError{Pane: "dispatch", Error: serviceErr.Error()})

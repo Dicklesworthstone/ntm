@@ -112,6 +112,7 @@ func scoredAgentForRouting(pane tmux.Pane, agentType string, activity *AgentActi
 	return ScoredAgent{
 		PaneID:             pane.ID,
 		AgentType:          agentType,
+		WindowIndex:        pane.WindowIndex,
 		PaneIndex:          pane.Index,
 		State:              activity.State,
 		Confidence:         activity.Confidence,
@@ -129,9 +130,10 @@ func scoredAgentForRouting(pane tmux.Pane, agentType string, activity *AgentActi
 // ScoredAgent represents an agent with its computed routing score.
 type ScoredAgent struct {
 	// Identity
-	PaneID    string `json:"pane_id"`
-	AgentType string `json:"agent_type"` // cc, cod, gmi
-	PaneIndex int    `json:"pane_index"`
+	PaneID      string `json:"pane_id"`
+	AgentType   string `json:"agent_type"` // cc, cod, gmi
+	WindowIndex int    `json:"window_index,omitempty"`
+	PaneIndex   int    `json:"pane_index"`
 
 	// Current state
 	State      AgentState `json:"state"`
@@ -413,13 +415,10 @@ func NewAgentScorerFromConfig(cfg *config.Config) *AgentScorer {
 	if cfg != nil {
 		r := cfg.Routing
 		if r != (config.RoutingConfig{}) {
-			if r.ContextWeight > 0 {
+			if r.ContextWeight >= 0 && r.StateWeight >= 0 && r.RecencyWeight >= 0 &&
+				r.ContextWeight+r.StateWeight+r.RecencyWeight > 0 {
 				routingCfg.ContextWeight = r.ContextWeight
-			}
-			if r.StateWeight > 0 {
 				routingCfg.StateWeight = r.StateWeight
-			}
-			if r.RecencyWeight > 0 {
 				routingCfg.RecencyWeight = r.RecencyWeight
 			}
 			if r.AffinityBonus > 0 {

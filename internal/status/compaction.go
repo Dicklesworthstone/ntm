@@ -55,6 +55,7 @@ func initPatterns() {
 			{Agent: "cc", Patterns: compilePatterns(claudePatterns)},
 			{Agent: "cod", Patterns: compilePatterns(codexPatterns)},
 			{Agent: "gmi", Patterns: compilePatterns(geminiPatterns)},
+			{Agent: "agy", Patterns: compilePatterns(geminiPatterns)},
 		}
 	})
 }

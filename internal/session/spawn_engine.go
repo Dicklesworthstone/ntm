@@ -815,11 +815,11 @@ func SpawnHookEnv(counts SpawnHookCounts) map[string]string {
 // LoadSpawnHooks loads the configured command hook executor unless disabled.
 // If hook loading fails, returns an empty executor alongside the load error so
 // callers can warn without crashing spawns that have no hooks configured.
-func LoadSpawnHooks(disabled bool) (*hooks.Executor, error) {
+func LoadSpawnHooks(disabled bool, mainConfigPath string) (*hooks.Executor, error) {
 	if disabled {
 		return nil, nil
 	}
-	exec, err := hooks.NewExecutorFromConfig()
+	exec, err := hooks.NewExecutorFromMainConfig(mainConfigPath)
 	if err != nil {
 		return hooks.NewExecutor(nil), err
 	}
@@ -844,7 +844,7 @@ func RunPreSpawnHooks(ctx context.Context, exec *hooks.Executor, sessionName, pr
 		return results, fmt.Errorf("pre-spawn hook failed: %w", err)
 	}
 	if hooks.AnyFailed(results) {
-		return results, fmt.Errorf("pre-spawn hook failed: %w", hooks.AllErrors(results))
+		slog.Warn("pre-spawn hook failed with continue_on_error=true", "session", sessionName, "error", hooks.AllErrors(results))
 	}
 	return results, nil
 }

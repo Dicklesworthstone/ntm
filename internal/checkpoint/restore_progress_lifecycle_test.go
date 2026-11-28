@@ -12,6 +12,7 @@ import (
 // Exercise the production Restorer, with the same tmux subprocess fixture as
 // the existing lifecycle tests. No separate restore engine is used here.
 func TestRestoreProgressLifecycleStopsAtFailedCheckpoint(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		stage, phase, forbidden string
 		panes                   int
@@ -30,9 +31,10 @@ func TestRestoreProgressLifecycleStopsAtFailedCheckpoint(t *testing.T) {
 		{"launch_agent", "after", "load-buffer", 2, false},
 	} {
 		t.Run(tc.stage+"/"+tc.phase, func(t *testing.T) {
-			log, _ := restoreLifecycleFixture(t)
+			t.Parallel()
+			f := restoreLifecycleFixture(t)
 			if tc.force {
-				t.Setenv("NTM_RESTORE_TEST_EXISTS", "1")
+				f.set(t, "exists", "1")
 			}
 			cause := errors.New("checkpoint device failed")
 			var failedEvent RestoreProgress
@@ -43,11 +45,11 @@ func TestRestoreProgressLifecycleStopsAtFailedCheckpoint(t *testing.T) {
 				}
 				return nil
 			})
-			out, err := NewRestorer().RestoreFromCheckpointContext(ctx, lifecycleCheckpoint(t, 2), RestoreOptions{Force: tc.force, SkipGitCheck: true})
+			out, err := f.restorer(nil).RestoreFromCheckpointContext(ctx, lifecycleCheckpoint(t, 2), RestoreOptions{Force: tc.force, SkipGitCheck: true})
 			if !errors.Is(err, cause) || !errors.Is(err, ErrRestoreProgress) || out == nil || !out.Interrupted || out.PanesRestored != tc.panes {
 				t.Fatalf("checkpoint failure lost/continued: %+v %v", out, err)
 			}
-			calls, _ := os.ReadFile(log)
+			calls, _ := os.ReadFile(f.log)
 			if strings.Contains(string(calls), tc.forbidden) {
 				t.Fatalf("checkpoint failure reached %s: %s", tc.forbidden, calls)
 			}
@@ -62,14 +64,15 @@ func TestRestoreProgressLifecycleStopsAtFailedCheckpoint(t *testing.T) {
 }
 
 func TestRestoreProgressLifecycleTracksPhysicalTargetsWithoutSecrets(t *testing.T) {
-	restoreLifecycleFixture(t)
+	t.Parallel()
+	f := restoreLifecycleFixture(t)
 	cp := lifecycleCheckpoint(t, 2)
 	cp.Session.Panes[0].AgentType, cp.Session.Panes[0].Command = "user", "bash"
 	cp.Session.Panes[1].Command = "env PRIVATE_SECRET=keep-private claude"
 	storage := saveLifecycleScrollback(t, cp, []string{"never submit this shell transcript", "private agent transcript"})
 	var events []RestoreProgress
 	ctx := WithRestoreProgress(context.Background(), func(_ context.Context, event RestoreProgress) error { events = append(events, event); return nil })
-	out, err := NewRestorerWithStorage(storage).RestoreFromCheckpointContext(ctx, cp, RestoreOptions{TargetSession: "recovered", SkipGitCheck: true, InjectContext: true})
+	out, err := f.restorer(storage).RestoreFromCheckpointContext(ctx, cp, RestoreOptions{TargetSession: "recovered", SkipGitCheck: true, InjectContext: true})
 	if err != nil || out == nil || out.Stage != "completed" || out.ContextPanesInjected != 1 {
 		t.Fatalf("restore failed: %+v %v", out, err)
 	}
@@ -108,28 +111,30 @@ func TestRestoreProgressLifecycleTracksPhysicalTargetsWithoutSecrets(t *testing.
 }
 
 func TestRestoreProgressLifecycleRechecksRecipientAfterJournalWrite(t *testing.T) {
-	log, _ := restoreLifecycleFixture(t)
+	t.Parallel()
+	f := restoreLifecycleFixture(t)
 	cp := lifecycleCheckpoint(t, 1)
 	storage := saveLifecycleScrollback(t, cp, []string{"must not reach a shell"})
 	ctx := WithRestoreProgress(context.Background(), func(_ context.Context, event RestoreProgress) error {
 		if event.Stage == "inject_context" && event.Phase == "before" {
 			// Simulate a target changing while the journal flush blocks.
-			t.Setenv("NTM_RESTORE_TEST_INJECT_STATE", "shell")
+			f.set(t, "inject_state", "shell")
 		}
 		return nil
 	})
-	out, err := NewRestorerWithStorage(storage).RestoreFromCheckpointContext(ctx, cp, RestoreOptions{SkipGitCheck: true, InjectContext: true})
+	out, err := f.restorer(storage).RestoreFromCheckpointContext(ctx, cp, RestoreOptions{SkipGitCheck: true, InjectContext: true})
 	if err == nil || out == nil || out.ContextPanesInjected != 0 {
 		t.Fatalf("stale target accepted after checkpoint: %+v %v", out, err)
 	}
-	calls, _ := os.ReadFile(log)
+	calls, _ := os.ReadFile(f.log)
 	if strings.Contains(string(calls), "load-buffer") || strings.Contains(string(calls), "paste-buffer") {
 		t.Fatalf("retagged target received context: %s", calls)
 	}
 }
 
 func TestRestoreProgressLifecycleRetainsDeliveryAfterCheckpointFailure(t *testing.T) {
-	log, _ := restoreLifecycleFixture(t)
+	t.Parallel()
+	f := restoreLifecycleFixture(t)
 	cp := lifecycleCheckpoint(t, 2)
 	storage := saveLifecycleScrollback(t, cp, []string{"first context", "second context"})
 	ctx := WithRestoreProgress(context.Background(), func(_ context.Context, event RestoreProgress) error {
@@ -138,28 +143,29 @@ func TestRestoreProgressLifecycleRetainsDeliveryAfterCheckpointFailure(t *testin
 		}
 		return nil
 	})
-	out, err := NewRestorerWithStorage(storage).RestoreFromCheckpointContext(ctx, cp, RestoreOptions{SkipGitCheck: true, InjectContext: true})
+	out, err := f.restorer(storage).RestoreFromCheckpointContext(ctx, cp, RestoreOptions{SkipGitCheck: true, InjectContext: true})
 	if !errors.Is(err, ErrRestoreProgress) || out == nil || !out.ContextInjected || out.ContextPanesInjected != 1 || !out.Interrupted {
 		t.Fatalf("successful delivery lost on after-write failure: %+v %v", out, err)
 	}
-	calls, _ := os.ReadFile(log)
+	calls, _ := os.ReadFile(f.log)
 	if strings.Count(string(calls), "paste-buffer") != 1 {
 		t.Fatalf("continued context delivery after journal failure: %s", calls)
 	}
 }
 
 func TestRestoreProgressLifecycleDryRunDoesNotPublishExecution(t *testing.T) {
-	log, _ := restoreLifecycleFixture(t)
-	t.Setenv("NTM_RESTORE_TEST_EXISTS", "1")
+	t.Parallel()
+	f := restoreLifecycleFixture(t)
+	f.set(t, "exists", "1")
 	ctx := WithRestoreProgress(context.Background(), func(context.Context, RestoreProgress) error {
 		t.Fatal("preview emitted execution evidence")
 		return nil
 	})
-	out, err := NewRestorer().RestoreFromCheckpointContext(ctx, lifecycleCheckpoint(t, 2), RestoreOptions{DryRun: true, Force: true, InjectContext: true})
+	out, err := f.restorer(nil).RestoreFromCheckpointContext(ctx, lifecycleCheckpoint(t, 2), RestoreOptions{DryRun: true, Force: true, InjectContext: true})
 	if err != nil || out == nil || out.Stage != "validated" {
 		t.Fatalf("dry run failed: %+v %v", out, err)
 	}
-	calls, _ := os.ReadFile(log)
+	calls, _ := os.ReadFile(f.log)
 	if strings.TrimSpace(string(calls)) != "has-session" {
 		t.Fatalf("dry run mutated tmux: %s", calls)
 	}

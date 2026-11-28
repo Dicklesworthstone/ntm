@@ -266,13 +266,13 @@ func TestRecoveryManager_pruneEvents(t *testing.T) {
 }
 func TestRecoveryManager_SendRecoveryPrompt_NoTmux(t *testing.T) {
 	rm := NewRecoveryManager(DefaultRecoveryConfig())
-	sent, err := rm.SendRecoveryPrompt("fake_session", 999)
+	sent, err := rm.SendRecoveryPromptByID("fake_session", 999, makePaneID("fake_session", 999), "")
 	if err == nil && sent {
-		t.Log("SendRecoveryPrompt succeeded (tmux available)")
+		t.Log("SendRecoveryPromptByID succeeded (tmux available)")
 	} else if err != nil {
-		t.Logf("SendRecoveryPrompt failed as expected: %v", err)
+		t.Logf("SendRecoveryPromptByID failed as expected: %v", err)
 	} else {
-		t.Log("SendRecoveryPrompt returned false (skipped)")
+		t.Log("SendRecoveryPromptByID returned false (skipped)")
 	}
 }
 func TestBuildContextAwarePrompt_NoContext(t *testing.T) {

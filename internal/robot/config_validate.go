@@ -98,12 +98,12 @@ func RegularFileExists(path string) bool {
 // DiscoverConfigs finds all main, user, and project config files to validate.
 func DiscoverConfigs(opts ValidationOptions) []ConfigLocation {
 	mainPath := strings.TrimSpace(opts.MainConfigPath)
-	if mainPath == "" {
-		if env := strings.TrimSpace(os.Getenv("NTM_CONFIG")); env != "" {
-			mainPath = config.ExpandHome(env)
-		} else {
-			mainPath = config.DefaultPath()
-		}
+	if mainPath != "" {
+		mainPath = config.ExpandHome(mainPath)
+	} else if env := strings.TrimSpace(os.Getenv("NTM_CONFIG")); env != "" {
+		mainPath = config.ExpandHome(env)
+	} else {
+		mainPath = config.DefaultPath()
 	}
 
 	var locations []ConfigLocation

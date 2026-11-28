@@ -4,9 +4,11 @@ package robot
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -15,28 +17,33 @@ import (
 
 // LogsOptions configures the robot-logs operation.
 type LogsOptions struct {
-	Session string // Session name
-	Panes   []int  // Filter to specific pane indices (empty = all)
-	Limit   int    // Max lines per pane (default: 100)
-	Filter  string // Regex filter pattern
+	Session       string   // Session name
+	Panes         []int    // Legacy bare pane indices (empty = all)
+	PaneSelectors []string // Unambiguous pane selectors (N, W.P, or %N)
+	Limit         int      // Max lines per pane (default: 100)
+	Filter        string   // Regex filter pattern
 }
 
 // LogEntry represents a single log line from a pane.
 type LogEntry struct {
-	Pane      int    `json:"pane"`
-	AgentType string `json:"agent_type"`
-	Line      string `json:"line"`
-	LineNum   int    `json:"line_num"`
+	Pane        int    `json:"pane"`
+	PaneID      string `json:"pane_id,omitempty"`
+	WindowIndex int    `json:"window_index,omitempty"`
+	AgentType   string `json:"agent_type"`
+	Line        string `json:"line"`
+	LineNum     int    `json:"line_num"`
 }
 
 // PaneLogs contains logs for a single pane.
 type PaneLogs struct {
-	Pane       int       `json:"pane"`
-	AgentType  string    `json:"agent_type"`
-	Lines      []string  `json:"lines"`
-	LineCount  int       `json:"line_count"`
-	Truncated  bool      `json:"truncated"`
-	CapturedAt time.Time `json:"captured_at"`
+	Pane        int       `json:"pane"`
+	PaneID      string    `json:"pane_id,omitempty"`
+	WindowIndex int       `json:"window_index,omitempty"`
+	AgentType   string    `json:"agent_type"`
+	Lines       []string  `json:"lines"`
+	LineCount   int       `json:"line_count"`
+	Truncated   bool      `json:"truncated"`
+	CapturedAt  time.Time `json:"captured_at"`
 }
 
 // LogsOutput is the response format for --robot-logs=SESSION.
@@ -97,12 +104,6 @@ func GetLogs(opts LogsOptions) (*LogsOutput, error) {
 		return output, nil
 	}
 
-	// Build pane filter set
-	paneFilter := make(map[int]bool)
-	for _, p := range opts.Panes {
-		paneFilter[p] = true
-	}
-
 	// Compile filter regex if provided
 	var filterRe *regexp.Regexp
 	if opts.Filter != "" {
@@ -118,13 +119,21 @@ func GetLogs(opts LogsOptions) (*LogsOutput, error) {
 		}
 	}
 
-	// Capture logs from each pane
-	for _, pane := range panes {
-		// Apply pane filter if specified
-		if len(paneFilter) > 0 && !paneFilter[pane.Index] {
-			continue
+	targetPanes, selErr := resolveLogPanes(panes, opts.PaneSelectors, opts.Panes)
+	if selErr != nil {
+		code := ErrCodeInvalidFlag
+		hint := "Use window.pane (e.g. 1.0) or %pane_id to disambiguate panes across multiple windows"
+		var paneSelErr *tmux.PaneSelectorError
+		if errors.As(selErr, &paneSelErr) && paneSelErr.Kind == tmux.PaneSelectorNotFound {
+			code = ErrCodePaneNotFound
+			hint = "Use --robot-status to list available panes in the session"
 		}
+		output.RobotResponse = NewErrorResponse(selErr, code, hint)
+		return output, nil
+	}
 
+	// Capture logs from each pane
+	for _, pane := range targetPanes {
 		agentType := detectAgentTypeFromPane(pane)
 		if agentType == "user" {
 			continue // Skip user panes by default
@@ -144,13 +153,84 @@ func GetLogs(opts LogsOptions) (*LogsOutput, error) {
 	return output, nil
 }
 
+func resolveLogPanes(panes []tmux.Pane, selectors []string, legacyIndices []int) ([]tmux.Pane, error) {
+	cleanedSelectors := make([]string, 0, len(selectors))
+	for _, sel := range selectors {
+		trimmed := strings.TrimSpace(sel)
+		if trimmed == "" {
+			return nil, &tmux.PaneSelectorError{
+				Kind:     tmux.PaneSelectorInvalid,
+				Selector: sel,
+			}
+		}
+		cleanedSelectors = append(cleanedSelectors, trimmed)
+	}
+	if len(cleanedSelectors) == 0 && len(legacyIndices) == 0 {
+		return panes, nil
+	}
+	var resolved []tmux.Pane
+	seen := make(map[string]struct{})
+	addPane := func(p tmux.Pane) {
+		key := logsPaneKey(p)
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		resolved = append(resolved, p)
+	}
+	if len(cleanedSelectors) > 0 {
+		selected, err := tmux.ResolvePaneSelectors(panes, cleanedSelectors, false)
+		if err != nil {
+			return nil, err
+		}
+		for _, p := range selected {
+			addPane(p)
+		}
+	}
+	ordered := tmux.SortPanesByTopology(panes)
+	multiWindow := tmux.PanesSpanMultipleWindows(ordered)
+	for _, idx := range legacyIndices {
+		if idx < 0 {
+			return nil, &tmux.PaneSelectorError{
+				Kind:     tmux.PaneSelectorInvalid,
+				Selector: strconv.Itoa(idx),
+			}
+		}
+		var matches []tmux.Pane
+		for _, p := range ordered {
+			if p.Index == idx {
+				matches = append(matches, p)
+			}
+		}
+		if len(matches) == 0 {
+			return nil, &tmux.PaneSelectorError{
+				Kind:      tmux.PaneSelectorNotFound,
+				Selector:  strconv.Itoa(idx),
+				Available: tmux.PaneSelectorRefs(ordered, multiWindow),
+			}
+		}
+		if len(matches) > 1 {
+			return nil, &tmux.PaneSelectorError{
+				Kind:      tmux.PaneSelectorAmbiguous,
+				Selector:  strconv.Itoa(idx),
+				Matches:   len(matches),
+				Available: tmux.PaneSelectorRefs(matches, true),
+			}
+		}
+		addPane(matches[0])
+	}
+	return resolved, nil
+}
+
 // capturePaneLogs captures and formats logs from a single pane.
 func capturePaneLogs(pane tmux.Pane, agentType string, limit int, filterRe *regexp.Regexp) PaneLogs {
 	logs := PaneLogs{
-		Pane:       pane.Index,
-		AgentType:  agentType,
-		Lines:      []string{},
-		CapturedAt: time.Now().UTC(),
+		Pane:        pane.Index,
+		PaneID:      pane.ID,
+		WindowIndex: pane.WindowIndex,
+		AgentType:   agentType,
+		Lines:       []string{},
+		CapturedAt:  time.Now().UTC(),
 	}
 
 	// Capture pane output
@@ -216,10 +296,12 @@ func PrintLogs(opts LogsOptions) error {
 
 // AggregatedLogEntry represents a log entry with timing for aggregated view.
 type AggregatedLogEntry struct {
-	Pane      int       `json:"pane"`
-	AgentType string    `json:"agent_type"`
-	Line      string    `json:"line"`
-	Timestamp time.Time `json:"timestamp,omitempty"`
+	Pane        int       `json:"pane"`
+	PaneID      string    `json:"pane_id,omitempty"`
+	WindowIndex int       `json:"window_index,omitempty"`
+	AgentType   string    `json:"agent_type"`
+	Line        string    `json:"line"`
+	Timestamp   time.Time `json:"timestamp,omitempty"`
 }
 
 // AggregatedLogsOutput is the response format for aggregated logs view.
@@ -261,10 +343,12 @@ func GetAggregatedLogs(opts LogsOptions) (*AggregatedLogsOutput, error) {
 				continue
 			}
 			entries = append(entries, AggregatedLogEntry{
-				Pane:      paneLogs.Pane,
-				AgentType: paneLogs.AgentType,
-				Line:      line,
-				Timestamp: paneLogs.CapturedAt,
+				Pane:        paneLogs.Pane,
+				PaneID:      paneLogs.PaneID,
+				WindowIndex: paneLogs.WindowIndex,
+				AgentType:   paneLogs.AgentType,
+				Line:        line,
+				Timestamp:   paneLogs.CapturedAt,
 			})
 		}
 	}
@@ -278,18 +362,21 @@ func GetAggregatedLogs(opts LogsOptions) (*AggregatedLogsOutput, error) {
 
 // StreamLogsOptions configures the logs streaming operation.
 type StreamLogsOptions struct {
-	Session  string
-	Panes    []int
-	Interval time.Duration
-	Filter   string
+	Session       string
+	Panes         []int
+	PaneSelectors []string
+	Interval      time.Duration
+	Filter        string
 }
 
 // LogsStreamEntry represents a streaming log update.
 type LogsStreamEntry struct {
-	Pane      int       `json:"pane"`
-	AgentType string    `json:"agent_type"`
-	NewLines  []string  `json:"new_lines"`
-	Timestamp time.Time `json:"timestamp"`
+	Pane        int       `json:"pane"`
+	PaneID      string    `json:"pane_id,omitempty"`
+	WindowIndex int       `json:"window_index,omitempty"`
+	AgentType   string    `json:"agent_type"`
+	NewLines    []string  `json:"new_lines"`
+	Timestamp   time.Time `json:"timestamp"`
 }
 
 // LogsStreamer provides streaming log updates.
@@ -327,18 +414,12 @@ func (ls *LogsStreamer) Poll(ctx context.Context) ([]LogsStreamEntry, error) {
 		return nil, err
 	}
 
-	// Build pane filter
-	paneFilter := make(map[int]bool)
-	for _, p := range ls.opts.Panes {
-		paneFilter[p] = true
+	targetPanes, err := resolveLogPanes(panes, ls.opts.PaneSelectors, ls.opts.Panes)
+	if err != nil {
+		return nil, err
 	}
 
-	for _, pane := range panes {
-		// Apply pane filter
-		if len(paneFilter) > 0 && !paneFilter[pane.Index] {
-			continue
-		}
-
+	for _, pane := range targetPanes {
 		agentType := detectAgentTypeFromPane(pane)
 		if agentType == "user" {
 			continue
@@ -386,10 +467,12 @@ func (ls *LogsStreamer) Poll(ctx context.Context) ([]LogsStreamEntry, error) {
 			}
 			if len(nonEmpty) > 0 {
 				entries = append(entries, LogsStreamEntry{
-					Pane:      pane.Index,
-					AgentType: agentType,
-					NewLines:  nonEmpty,
-					Timestamp: time.Now().UTC(),
+					Pane:        pane.Index,
+					PaneID:      pane.ID,
+					WindowIndex: pane.WindowIndex,
+					AgentType:   agentType,
+					NewLines:    nonEmpty,
+					Timestamp:   time.Now().UTC(),
 				})
 			}
 		}

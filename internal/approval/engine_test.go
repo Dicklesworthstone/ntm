@@ -605,18 +605,20 @@ func TestContains(t *testing.T) {
 		want  bool
 	}{
 		{"found", []string{"a", "b", "c"}, "b", true},
+		{"slb prefix matches bare allowlist entry", []string{"a", "b", "c"}, "slb:b", true},
+		{"bare actor matches slb-prefixed allowlist entry", []string{"slb:b"}, "b", true},
 		{"not found", []string{"a", "b", "c"}, "d", false},
 		{"empty slice", []string{}, "a", false},
 		{"nil slice", nil, "a", false},
-		{"empty string found", []string{"", "a"}, "", true},
+		{"empty string never authorized", []string{"", "a"}, "", false},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			got := contains(tc.slice, tc.s)
+			got := isAuthorizedApprover(tc.slice, tc.s)
 			if got != tc.want {
-				t.Errorf("contains(%v, %q) = %v, want %v", tc.slice, tc.s, got, tc.want)
+				t.Errorf("isAuthorizedApprover(%v, %q) = %v, want %v", tc.slice, tc.s, got, tc.want)
 			}
 		})
 	}
@@ -870,5 +872,43 @@ func TestSLBActorProvenanceBlocksSamePaneSameSessionAndEnvStripping(t *testing.T
 	// (proving step 4 actually tested normalizeActorIdentity rather than pane conflict).
 	if err := engine.Approve(ctx, apprForge.ID, "bob"); err != nil {
 		t.Fatalf("distinct pane/session/actor bob should succeed, got: %v", err)
+	}
+}
+
+func TestApproverListEnforcedOnDenyAndNormalizedForSLBPrefix(t *testing.T) {
+	store, err := state.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open memory store: %v", err)
+	}
+	defer store.Close()
+	if err := store.Migrate(); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+
+	cfg := DefaultConfig()
+	cfg.ApproverList = []string{"bob"}
+	engine := New(store, nil, nil, cfg)
+	ctx := context.Background()
+
+	appr, err := engine.Request(ctx, RequestParams{
+		Action:      "force_push",
+		Resource:    "repo",
+		RequestedBy: "alice",
+	})
+	if err != nil {
+		t.Fatalf("Request: %v", err)
+	}
+
+	// Unauthorized actor must NOT be able to deny a pending approval.
+	if err := engine.Deny(ctx, appr.ID, "mallory", "DoS denial"); err == nil {
+		t.Fatal("unauthorized actor was allowed to Deny when ApproverList is set")
+	}
+	if err := engine.Deny(ctx, appr.ID, "", "empty actor"); err == nil {
+		t.Fatal("empty actor was allowed to Deny")
+	}
+
+	// SLB-prefixed reviewer ("slb:bob") must match "bob" in ApproverList.
+	if err := engine.Approve(ctx, appr.ID, "slb:bob"); err != nil {
+		t.Fatalf("slb:bob failed ApproverList check for configured bob: %v", err)
 	}
 }

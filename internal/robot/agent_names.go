@@ -2,6 +2,7 @@ package robot
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -212,7 +213,7 @@ func BuildNameMapFromSession(sessionName string, customNames []string) *AgentNam
 
 	for _, pane := range panes {
 		agentType := resolveAgentTypeForNaming(pane)
-		paneRef := fmt.Sprintf("0.%d", pane.Index)
+		paneRef := fmt.Sprintf("%d.%d", pane.WindowIndex, pane.Index)
 		nameMap.AssignNew(agentType, paneRef)
 	}
 
@@ -269,11 +270,32 @@ func ParseCustomNames(namesList string) []string {
 	return names
 }
 
-// sortAgentNameEntries sorts entries by pane reference for deterministic output.
+// sortAgentNameEntries sorts entries by numeric (window, pane) reference for
+// deterministic output ("0.2" before "0.10", "0.1" before "1.0").
 func sortAgentNameEntries(entries []AgentNameEntry) {
+	parseRef := func(ref string) (int, int, bool) {
+		winStr, paneStr, ok := strings.Cut(ref, ".")
+		if !ok {
+			return 0, 0, false
+		}
+		w, err1 := strconv.Atoi(winStr)
+		p, err2 := strconv.Atoi(paneStr)
+		if err1 != nil || err2 != nil {
+			return 0, 0, false
+		}
+		return w, p, true
+	}
 	for i := 0; i < len(entries); i++ {
 		for j := i + 1; j < len(entries); j++ {
-			if entries[i].Pane > entries[j].Pane {
+			wi, pi, oki := parseRef(entries[i].Pane)
+			wj, pj, okj := parseRef(entries[j].Pane)
+			swap := false
+			if oki && okj {
+				swap = wi > wj || (wi == wj && pi > pj)
+			} else {
+				swap = entries[i].Pane > entries[j].Pane
+			}
+			if swap {
 				entries[i], entries[j] = entries[j], entries[i]
 			}
 		}
@@ -289,7 +311,9 @@ var tmuxGetPanesFn = func(session string) []tmuxPaneInfo { return tmuxGetPanesRe
 
 // tmuxPaneInfo is a lightweight pane representation for naming purposes.
 type tmuxPaneInfo struct {
-	Index int
-	Title string
-	Type  tmux.AgentType
+	ID          string
+	WindowIndex int
+	Index       int
+	Title       string
+	Type        tmux.AgentType
 }

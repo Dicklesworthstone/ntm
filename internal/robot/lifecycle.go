@@ -739,7 +739,7 @@ func relaunchAgentCLI(ctx context.Context, opts LifecycleOptions, pane tmux.Pane
 	}
 	if replay := plan.Replay[result.Pane]; replay != nil {
 		var err error
-		launchCmd, err = replay.Prepare(ctx, plan.Directories[result.Pane], session, plan.Indices[result.Pane])
+		launchCmd, err = replay.PrepareInPlace(ctx, plan.Directories[result.Pane], session, plan.Indices[result.Pane])
 		if err == nil {
 			launchCmd, err = tmux.BuildPaneCommand(plan.Directories[result.Pane], launchCmd)
 		}

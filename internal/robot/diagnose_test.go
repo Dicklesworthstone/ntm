@@ -354,6 +354,37 @@ func TestDiagnoseFilteredRecoveryPreservesScope(t *testing.T) {
 	}
 }
 
+func TestDiagnose_MultiWindowSelectorAndAmbiguity(t *testing.T) {
+	t.Parallel()
+	panes := []tmux.Pane{
+		{ID: "%3", Index: 1, WindowIndex: 0, Type: tmux.AgentClaude},
+		{ID: "%7", Index: 1, WindowIndex: 2, Type: tmux.AgentCodex},
+	}
+	baseDeps := diagnoseDependencies{
+		sessionExists: func(context.Context, string) (bool, error) { return true, nil },
+		listPanes:     func(context.Context, string) ([]tmux.Pane, error) { return panes, nil },
+		projectKey:    func() (string, error) { return "", nil },
+		checkHealth: func(pane tmux.Pane, _ string) (*HealthCheck, error) {
+			return &HealthCheck{HealthState: HealthUnhealthy, ProcessCheck: &ProcessCheckResult{Crashed: true}}, nil
+		},
+	}
+
+	// Legacy bare Pane=1 is ambiguous across windows 0 and 2 -> must fail closed.
+	ambig, err := getDiagnoseWithDependencies(t.Context(), DiagnoseOptions{Session: "project", Pane: 1}, baseDeps)
+	if err != nil || ambig.Success || ambig.ErrorCode != ErrCodeInvalidFlag {
+		t.Fatalf("ambiguous legacy pane = (%+v, %v), want INVALID_FLAG", ambig, err)
+	}
+
+	// Explicit W.P selector targets only %7 and preserves selector in AutoFixCommand.
+	exact, err := getDiagnoseWithDependencies(t.Context(), DiagnoseOptions{Session: "project", Pane: -1, PaneSelector: "2.1"}, baseDeps)
+	if err != nil || !exact.Success || len(exact.Recommendations) != 1 || exact.Recommendations[0].PaneTarget != "%7" {
+		t.Fatalf("exact W.P diagnose = (%+v, %v), want %%7", exact, err)
+	}
+	if exact.AutoFixCommand != "ntm --robot-diagnose=project --fix --diagnose-pane=2.1" {
+		t.Fatalf("AutoFixCommand = %q, want --diagnose-pane=2.1", exact.AutoFixCommand)
+	}
+}
+
 func TestDiagnoseFixRetainsPhysicalPaneAfterTopologyChanges(t *testing.T) {
 	for _, action := range []string{"restart", "interrupt"} {
 		for _, missing := range []bool{false, true} {

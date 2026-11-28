@@ -2,6 +2,7 @@ package robot
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -130,20 +131,63 @@ func GetExtractContext(ctx context.Context, opts ExtractOptions) (*ExtractOutput
 			targetPanes = []tmux.Pane{panes[len(panes)-1]}
 		}
 	case paneSpec != "":
-		for _, p := range panes {
-			paneIdxStr := fmt.Sprintf("%d", p.Index)
-			if paneIdxStr == paneSpec || p.ID == paneSpec || p.Title == paneSpec || strings.Contains(p.Title, paneSpec) {
-				targetPanes = []tmux.Pane{p}
-				break
+		if _, parseErr := tmux.ParsePaneSelector(paneSpec); parseErr == nil {
+			selected, selErr := tmux.ResolvePaneSelectors(panes, []string{paneSpec}, true)
+			if selErr != nil {
+				var paneSelErr *tmux.PaneSelectorError
+				if errors.As(selErr, &paneSelErr) && paneSelErr.Kind == tmux.PaneSelectorNotFound {
+					out.RobotResponse = NewErrorResponse(
+						fmt.Errorf("pane '%s' not found in session '%s'", paneSpec, sessionName),
+						ErrCodePaneNotFound,
+						"Pass a valid pane selector (N, W.P, %pane_id) or pane title substring",
+					)
+				} else {
+					out.RobotResponse = NewErrorResponse(
+						selErr,
+						ErrCodeInvalidFlag,
+						"Use window.pane (e.g. 1.0) or %pane_id to disambiguate panes across multiple windows",
+					)
+				}
+				return out, nil
 			}
-		}
-		if len(targetPanes) == 0 {
-			out.RobotResponse = NewErrorResponse(
-				fmt.Errorf("pane '%s' not found in session '%s'", paneSpec, sessionName),
-				ErrCodePaneNotFound,
-				"Pass a valid pane index, %pane_id, or pane title substring",
-			)
-			return out, nil
+			targetPanes = selected
+		} else {
+			var exactMatches []tmux.Pane
+			var substrMatches []tmux.Pane
+			for _, p := range panes {
+				if p.Title == paneSpec {
+					exactMatches = append(exactMatches, p)
+				} else if strings.Contains(p.Title, paneSpec) {
+					substrMatches = append(substrMatches, p)
+				}
+			}
+			switch {
+			case len(exactMatches) == 1:
+				targetPanes = exactMatches
+			case len(exactMatches) > 1:
+				out.RobotResponse = NewErrorResponse(
+					fmt.Errorf("pane title '%s' matches %d panes in session '%s'", paneSpec, len(exactMatches), sessionName),
+					ErrCodeInvalidFlag,
+					"Use window.pane (e.g. 1.0) or %pane_id to disambiguate duplicate pane titles",
+				)
+				return out, nil
+			case len(substrMatches) == 1:
+				targetPanes = substrMatches
+			case len(substrMatches) > 1:
+				out.RobotResponse = NewErrorResponse(
+					fmt.Errorf("pane filter '%s' matches %d panes in session '%s'", paneSpec, len(substrMatches), sessionName),
+					ErrCodeInvalidFlag,
+					"Use an exact pane title, window.pane (e.g. 1.0), or %pane_id",
+				)
+				return out, nil
+			default:
+				out.RobotResponse = NewErrorResponse(
+					fmt.Errorf("pane '%s' not found in session '%s'", paneSpec, sessionName),
+					ErrCodePaneNotFound,
+					"Pass a valid pane selector (N, W.P, %pane_id) or pane title substring",
+				)
+				return out, nil
+			}
 		}
 	default:
 		targetPanes = panes
@@ -161,6 +205,7 @@ func GetExtractContext(ctx context.Context, opts ExtractOptions) (*ExtractOutput
 		parser = parser.WithLanguageFilter([]string{lang})
 	}
 
+	multiWindow := tmux.PanesSpanMultipleWindows(panes)
 	for _, pane := range targetPanes {
 		if err := ctx.Err(); err != nil {
 			out.RobotResponse = NewErrorResponse(err, ErrCodeTimeout, "Request cancelled or timed out while extracting code blocks")
@@ -176,8 +221,12 @@ func GetExtractContext(ctx context.Context, opts ExtractOptions) (*ExtractOutput
 		}
 		out.PanesScanned++
 		blocks := parser.Parse(captured)
+		sourcePane := fmt.Sprintf("%s:.%d", sessionName, pane.Index)
+		if multiWindow {
+			sourcePane = fmt.Sprintf("%s:%s", sessionName, tmux.PaneTargetKey(pane, true))
+		}
 		for i := range blocks {
-			blocks[i].SourcePane = fmt.Sprintf("%s:.%d", sessionName, pane.Index)
+			blocks[i].SourcePane = sourcePane
 		}
 		out.Blocks = append(out.Blocks, blocks...)
 	}

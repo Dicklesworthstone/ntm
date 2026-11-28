@@ -72,6 +72,10 @@ func TestAgentLaunchSpecValidation(t *testing.T) {
 		{"control in profile", func(s *AgentLaunchSpec) { s.CAAMProfile = "name\nother" }},
 		{"unbound token file", func(s *AgentLaunchSpec) { s.ClaudeTokenFile = "/token" }},
 		{"relative token file", func(s *AgentLaunchSpec) { s.ClaudeIsolateCredentials = true; s.ClaudeTokenFile = "token" }},
+		{"unbound isolation key", func(s *AgentLaunchSpec) { s.ClaudeIsolationKey = "controller" }},
+		{"traversal isolation key", func(s *AgentLaunchSpec) { s.ClaudeIsolateCredentials = true; s.ClaudeIsolationKey = "../escape" }},
+		{"dotdot isolation key", func(s *AgentLaunchSpec) { s.ClaudeIsolateCredentials = true; s.ClaudeIsolationKey = ".." }},
+		{"whitespace isolation key", func(s *AgentLaunchSpec) { s.ClaudeIsolateCredentials = true; s.ClaudeIsolationKey = " .. " }},
 		{"relative project", func(s *AgentLaunchSpec) { s.AgentMailProject = "project" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

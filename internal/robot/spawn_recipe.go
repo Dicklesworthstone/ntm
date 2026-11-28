@@ -99,16 +99,12 @@ func prepareSpawnPlugins(opts SpawnOptions) (SpawnOptions, error) {
 		requested = make(map[string]PluginSpawnSpec, len(opts.PluginAgents))
 	}
 	for raw, spec := range opts.PluginAgents {
-		name := strings.ToLower(strings.TrimSpace(raw))
-		if err := definitionErrors[name]; err != nil {
+		plugin, err, ok := lookupSpawnPluginDefinition(definitions, definitionErrors, raw)
+		if err != nil {
 			return opts, err
 		}
-		plugin, ok := definitions[name]
 		if !ok {
 			return opts, fmt.Errorf("spawn agent plugin %q is not installed in the selected config", raw)
-		}
-		if err := definitionErrors[plugin.Name]; err != nil {
-			return opts, err
 		}
 		if _, duplicate := requested[plugin.Name]; duplicate {
 			return opts, fmt.Errorf("spawn agent plugin %q was selected more than once by name or alias", plugin.Name)
@@ -309,11 +305,10 @@ func expandSpawnRecipe(opts SpawnOptions, selected *recipe.Recipe, cfg *config.C
 			expanded.WindsurfCount += spec.Count
 			robotType = "windsurf"
 		default:
-			name := strings.ToLower(strings.TrimSpace(spec.Type))
-			if err := opts.pluginErrors[name]; err != nil {
-				return opts, fmt.Errorf("spawn preset %q agent[%d]: %w", selected.Name, i, err)
+			plugin, pluginErr, ok := lookupSpawnRecipePlugin(opts, spec.Type)
+			if pluginErr != nil {
+				return opts, fmt.Errorf("spawn preset %q agent[%d]: %w", selected.Name, i, pluginErr)
 			}
-			plugin, ok := opts.pluginDefinitions[name]
 			if !ok {
 				return opts, fmt.Errorf("spawn preset %q agent[%d]: robot spawning does not support agent type %q", selected.Name, i, spec.Type)
 			}
@@ -321,6 +316,12 @@ func expandSpawnRecipe(opts SpawnOptions, selected *recipe.Recipe, cfg *config.C
 				expanded.PluginAgents = make(map[string]PluginSpawnSpec)
 			}
 			request := expanded.PluginAgents[plugin.Name]
+			if request.Model == "" && request.ReasoningEffort == "" {
+				if override, ok := pluginOverrideForName(opts, plugin); ok {
+					request.Model = override.Model
+					request.ReasoningEffort = override.ReasoningEffort
+				}
+			}
 			request.Count += spec.Count
 			expanded.PluginAgents[plugin.Name] = request
 			robotType = plugin.Name
@@ -337,6 +338,56 @@ func expandSpawnRecipe(opts SpawnOptions, selected *recipe.Recipe, cfg *config.C
 	}
 	expanded.Preset = selected.Name
 	return expanded, nil
+}
+
+func lookupSpawnPluginDefinition(definitions map[string]plugins.AgentPlugin, definitionErrors map[string]error, rawType string) (plugins.AgentPlugin, error, bool) {
+	name := strings.ToLower(strings.TrimSpace(rawType))
+	if err := definitionErrors[name]; err != nil {
+		return plugins.AgentPlugin{}, err, false
+	}
+	if plugin, ok := definitions[name]; ok {
+		if err := definitionErrors[plugin.Name]; err != nil {
+			return plugins.AgentPlugin{}, err, false
+		}
+		return plugin, nil, true
+	}
+	canonical := strings.ToLower(strings.TrimSpace(string(tmux.AgentType(rawType).Canonical())))
+	if canonical != "" && canonical != name && canonical != string(tmux.AgentUnknown) {
+		if err := definitionErrors[canonical]; err != nil {
+			return plugins.AgentPlugin{}, err, false
+		}
+		if plugin, ok := definitions[canonical]; ok {
+			if err := definitionErrors[plugin.Name]; err != nil {
+				return plugins.AgentPlugin{}, err, false
+			}
+			return plugin, nil, true
+		}
+	}
+	return plugins.AgentPlugin{}, nil, false
+}
+
+func lookupSpawnRecipePlugin(opts SpawnOptions, rawType string) (plugins.AgentPlugin, error, bool) {
+	return lookupSpawnPluginDefinition(opts.pluginDefinitions, opts.pluginErrors, rawType)
+}
+
+func pluginOverrideForName(opts SpawnOptions, plugin plugins.AgentPlugin) (PluginSpawnSpec, bool) {
+	if len(opts.PluginAgents) == 0 {
+		return PluginSpawnSpec{}, false
+	}
+	if spec, ok := opts.PluginAgents[plugin.Name]; ok {
+		return spec, true
+	}
+	for raw, spec := range opts.PluginAgents {
+		name := strings.ToLower(strings.TrimSpace(raw))
+		alias := strings.ToLower(strings.TrimSpace(plugin.Alias))
+		if name == plugin.Name || (alias != "" && name == alias) {
+			return spec, true
+		}
+		if canonical := strings.ToLower(strings.TrimSpace(string(tmux.AgentType(raw).Canonical()))); canonical == plugin.Name {
+			return spec, true
+		}
+	}
+	return PluginSpawnSpec{}, false
 }
 
 // renderSpawnRecipe runs after the authoritative assignment configuration (when
@@ -356,10 +407,19 @@ func renderSpawnRecipe(opts SpawnOptions, selected *recipe.Recipe, cfg *config.C
 	launches := make(map[spawnRecipeKey]spawnRecipeLaunch)
 	ordinals := make(map[string]int)
 	for i, spec := range selected.Agents {
-		if plugin, ok := opts.pluginDefinitions[strings.ToLower(strings.TrimSpace(spec.Type))]; ok {
+		if plugin, _, ok := lookupSpawnRecipePlugin(opts, spec.Type); ok {
+			model, effort := strings.TrimSpace(spec.Model), strings.TrimSpace(spec.ReasoningEffort)
+			if override, ok := pluginOverrideForName(opts, plugin); ok {
+				if m := strings.TrimSpace(override.Model); m != "" {
+					model = m
+				}
+				if e := strings.TrimSpace(override.ReasoningEffort); e != "" {
+					effort = e
+				}
+			}
 			for n := 0; n < spec.Count; n++ {
 				ordinals[plugin.Name]++
-				request := PluginSpawnSpec{Count: 1, Model: strings.TrimSpace(spec.Model), ReasoningEffort: strings.TrimSpace(spec.ReasoningEffort)}
+				request := PluginSpawnSpec{Count: 1, Model: model, ReasoningEffort: effort}
 				launch, err := renderSpawnPlugin(opts, cfg, plugin.Name, request, ordinals[plugin.Name], opts.WorkingDir)
 				if err != nil {
 					return nil, fmt.Errorf("spawn preset %q agent[%d]: %w", selected.Name, i, err)

@@ -550,7 +550,10 @@ func (e *Engine) Approve(ctx context.Context, id string, approverID string) erro
 	if expired {
 		return ErrExpired
 	}
-	if len(e.config.ApproverList) > 0 && !contains(e.config.ApproverList, approverID) {
+	if !approval.RequiresSLB && strings.TrimSpace(approverID) == "" {
+		return fmt.Errorf("approver identity is required")
+	}
+	if len(e.config.ApproverList) > 0 && !isAuthorizedApprover(e.config.ApproverList, approverID) {
 		return fmt.Errorf("%s is not an authorized approver", approverID)
 	}
 	approverProv := resolveActorProvenance(ctx, "")
@@ -622,6 +625,12 @@ func (e *Engine) Deny(ctx context.Context, id string, approverID string, reason 
 	}
 	if expired {
 		return ErrExpired
+	}
+	if strings.TrimSpace(approverID) == "" {
+		return fmt.Errorf("approver identity is required")
+	}
+	if len(e.config.ApproverList) > 0 && !isAuthorizedApprover(e.config.ApproverList, approverID) {
+		return fmt.Errorf("%s is not an authorized approver", approverID)
 	}
 
 	// Update approval. Guarded like Approve: the first decision to land is
@@ -863,10 +872,16 @@ func (e *Engine) expireApproval(approval *state.Approval, now time.Time) error {
 	return nil
 }
 
-// contains checks if a string is in a slice.
-func contains(slice []string, s string) bool {
-	for _, v := range slice {
-		if v == s {
+// isAuthorizedApprover checks whether approverID matches any entry in list
+// after canonicalizing actor identities (so "slb:bob" matches "bob" and
+// "slb:bob" identically, while still distinguishing distinct users).
+func isAuthorizedApprover(list []string, approverID string) bool {
+	normApprover := normalizeActorIdentity(approverID)
+	if normApprover == "" {
+		return false
+	}
+	for _, entry := range list {
+		if normalizeActorIdentity(entry) == normApprover {
 			return true
 		}
 	}

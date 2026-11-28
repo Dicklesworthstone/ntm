@@ -23,6 +23,16 @@ import (
 // Capturer handles capturing session state for checkpoints.
 type Capturer struct {
 	storage *Storage
+	// client overrides tmux.DefaultClient when non-nil. Production callers
+	// leave it nil; tests inject a per-test client to avoid mutating globals.
+	client *tmux.Client
+}
+
+func (c *Capturer) tmuxClient() *tmux.Client {
+	if c != nil && c.client != nil {
+		return c.client
+	}
+	return tmux.DefaultClient
 }
 
 // NewCapturer creates a new Capturer with the default storage.
@@ -54,8 +64,10 @@ func (c *Capturer) Create(sessionName, name string, opts ...CheckpointOption) (*
 		return nil, fmt.Errorf("checkpoint blocked: %w", err)
 	}
 
+	client := c.tmuxClient()
+
 	// Check session exists
-	if !tmux.SessionExists(sessionName) {
+	if !client.SessionExists(sessionName) {
 		return nil, fmt.Errorf("session %q does not exist", sessionName)
 	}
 
@@ -65,7 +77,7 @@ func (c *Capturer) Create(sessionName, name string, opts ...CheckpointOption) (*
 	// Get working directory from session. An unresolvable directory is
 	// recorded on the checkpoint instead of silently degrading to clean
 	// defaults (ntm#310).
-	workingDir, workingDirErr := getSessionDir(sessionName)
+	workingDir, workingDirErr := c.getSessionDir(sessionName)
 	if workingDirErr != nil {
 		workingDir = ""
 		slog.Warn("failed to resolve session working directory; git state will not be captured", "session", sessionName, "error", workingDirErr)
@@ -84,7 +96,7 @@ func (c *Capturer) Create(sessionName, name string, opts ...CheckpointOption) (*
 		Name:        name,
 		Description: options.description,
 		SessionName: sessionName,
-		RemoteHost:  tmux.DefaultClient.Remote,
+		RemoteHost:  client.Remote,
 		WorkingDir:  workingDir,
 		CreatedAt:   time.Now(),
 		Session:     sessionState,
@@ -102,6 +114,7 @@ func (c *Capturer) Create(sessionName, name string, opts ...CheckpointOption) (*
 	// and scrollback payloads. Concurrent latest/restore must see only a
 	// previously completed checkpoint or this completed one.
 	if err := c.storage.publishCapture(cp, func(staged *Capturer) {
+		staged.client = c.client
 		staged.collectArtifacts(cp, options)
 	}); err != nil {
 		return nil, err
@@ -200,7 +213,8 @@ func (s *Storage) publishCapture(cp *Checkpoint, collect func(*Capturer)) error 
 
 // captureSessionState captures the current state of a tmux session.
 func (c *Capturer) captureSessionState(sessionName string) (SessionState, error) {
-	panes, err := tmux.GetPanes(sessionName)
+	client := c.tmuxClient()
+	panes, err := client.GetPanes(sessionName)
 	if err != nil {
 		return SessionState{}, fmt.Errorf("getting panes: %w", err)
 	}
@@ -215,7 +229,7 @@ func (c *Capturer) captureSessionState(sessionName string) (SessionState, error)
 		// pane with an unreadable directory must not become a lossy successful
 		// backup that later sends its agent into the session's other worktree.
 		if !p.Dead {
-			directory, err := getPaneDir(p.ID)
+			directory, err := c.getPaneDir(p.ID)
 			if err != nil {
 				return SessionState{}, fmt.Errorf("reading pane %s working directory: %w", p.ID, err)
 			}
@@ -227,7 +241,7 @@ func (c *Capturer) captureSessionState(sessionName string) (SessionState, error)
 		// checkpoint that appears to preserve the agent's configuration.
 		if agentType := tmux.ParsePaneAgentTypeOption(string(p.Type)); agentType != tmux.AgentUnknown && agentType != tmux.AgentUser {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			launchSpec, err := tmux.ReadPaneLaunchSpecContext(ctx, p.ID)
+			launchSpec, err := client.ReadPaneLaunchSpecContext(ctx, p.ID)
 			cancel()
 			if err != nil {
 				return SessionState{}, fmt.Errorf("reading pane %s launch specification: %w", p.ID, err)
@@ -245,7 +259,7 @@ func (c *Capturer) captureSessionState(sessionName string) (SessionState, error)
 		paneStates = append(paneStates, state)
 	}
 
-	activePaneID, err := getSessionActivePaneID(sessionName)
+	activePaneID, err := c.getSessionActivePaneID(sessionName)
 	if err != nil {
 		slog.Warn("failed to capture selected pane id, falling back to pane_active", "session", sessionName, "error", err)
 	} else {
@@ -257,12 +271,12 @@ func (c *Capturer) captureSessionState(sessionName string) (SessionState, error)
 		}
 	}
 
-	windowLayouts, err := getSessionWindowLayouts(sessionName)
+	windowLayouts, err := c.getSessionWindowLayouts(sessionName)
 	layout := legacyLayoutFromWindowLayouts(windowLayouts)
 	if err != nil {
 		slog.Warn("failed to capture per-window session layouts", "session", sessionName, "error", err)
 		if canUseLegacyLayoutFallback(paneStates) {
-			layout, err = getSessionLayout(sessionName)
+			layout, err = c.getSessionLayout(sessionName)
 			if err != nil {
 				slog.Warn("failed to capture legacy session layout fallback", "session", sessionName, "error", err)
 				layout = ""
@@ -383,13 +397,14 @@ func (c *Capturer) captureGitState(workingDir, sessionName, checkpointID string,
 // without breaking mock tmux scripts (which return empty for unknown formats)
 // or nested tmux clients (which settle to their own cwd once the bound expires).
 // An empty answer is an error here so callers cannot mistake it for a path.
-func getSessionDir(sessionName string) (string, error) {
-	return getPaneDir(tmux.SessionPaneTarget(sessionName))
+func (c *Capturer) getSessionDir(sessionName string) (string, error) {
+	return c.getPaneDir(tmux.SessionPaneTarget(sessionName))
 }
 
-func getPaneDir(target string) (string, error) {
+func (c *Capturer) getPaneDir(target string) (string, error) {
+	client := c.tmuxClient()
 	for deadline := time.Now().Add(500 * time.Millisecond); time.Now().Before(deadline); {
-		cmdOut, err := tmux.DefaultClient.Run("display-message", "-p", "-t", target, "#{pane_current_command}")
+		cmdOut, err := client.Run("display-message", "-p", "-t", target, "#{pane_current_command}")
 		if err != nil {
 			return "", err
 		}
@@ -399,7 +414,7 @@ func getPaneDir(target string) (string, error) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	out, err := tmux.DefaultClient.Run("display-message", "-p", "-t", target, "#{pane_current_path}")
+	out, err := client.Run("display-message", "-p", "-t", target, "#{pane_current_path}")
 	if err != nil {
 		return "", err
 	}
@@ -407,7 +422,7 @@ func getPaneDir(target string) (string, error) {
 	if dir == "" {
 		return "", fmt.Errorf("tmux reported no current path for pane %s", target)
 	}
-	if err := validateCheckpointDirectoryPath(dir, tmux.DefaultClient.Remote != ""); err != nil {
+	if err := validateCheckpointDirectoryPath(dir, client.Remote != ""); err != nil {
 		return "", err
 	}
 	return dir, nil
@@ -415,12 +430,12 @@ func getPaneDir(target string) (string, error) {
 
 // getSessionLayout gets the tmux layout string for the session's current
 // window (pane-qualified exact target; see getSessionDir).
-func getSessionLayout(sessionName string) (string, error) {
-	return tmux.DefaultClient.Run("display-message", "-p", "-t", tmux.SessionPaneTarget(sessionName), "#{window_layout}")
+func (c *Capturer) getSessionLayout(sessionName string) (string, error) {
+	return c.tmuxClient().Run("display-message", "-p", "-t", tmux.SessionPaneTarget(sessionName), "#{window_layout}")
 }
 
-func getSessionWindowLayouts(sessionName string) ([]WindowLayoutState, error) {
-	out, err := tmux.DefaultClient.Run("list-windows", "-t", tmux.TargetSession(sessionName), "-F", "#{window_index}\t#{window_layout}")
+func (c *Capturer) getSessionWindowLayouts(sessionName string) ([]WindowLayoutState, error) {
+	out, err := c.tmuxClient().Run("list-windows", "-t", tmux.TargetSession(sessionName), "-F", "#{window_index}\t#{window_layout}")
 	if err != nil {
 		return nil, err
 	}
@@ -455,12 +470,12 @@ func canUseLegacyLayoutFallback(panes []PaneState) bool {
 	return len(sessionWindowIndexesFromPanes(panes)) <= 1
 }
 
-func getSessionActivePaneID(sessionName string) (string, error) {
+func (c *Capturer) getSessionActivePaneID(sessionName string) (string, error) {
 	// `-t =name` resolves for most commands, but `display-message -p` on tmux
 	// 3.6 answers it with exit 0 and EMPTY output, which silently left the
 	// pane_active fallback (the last window's active pane) in charge. The
 	// `=name:` form resolves to the session's current window and its pane.
-	paneID, err := tmux.DefaultClient.Run("display-message", "-p", "-t", tmux.SessionPaneTarget(sessionName), "#{pane_id}")
+	paneID, err := c.tmuxClient().Run("display-message", "-p", "-t", tmux.SessionPaneTarget(sessionName), "#{pane_id}")
 	if err != nil {
 		return "", err
 	}

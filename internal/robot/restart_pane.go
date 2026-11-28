@@ -260,7 +260,7 @@ func restartOverrideAppendFlags(resolvedType string, override restartLaunchOverr
 		if needEffort && override.Effort != "" {
 			flags.WriteString(" --thinking " + tmux.ShellQuote(override.Effort))
 		}
-	case "oc":
+	case "oc", "cursor", "windsurf", "aider":
 		if override.Effort != "" {
 			return "", fmt.Errorf("agent type %q has no reasoning-effort flag; use a model-only override", resolvedType)
 		}
@@ -269,7 +269,7 @@ func restartOverrideAppendFlags(resolvedType string, override restartLaunchOverr
 		}
 	default:
 		if override.Model != "" || override.Effort != "" {
-			return "", fmt.Errorf("agent type %q does not support a restart model override; supported: claude, codex, gemini, grok, omp, pi, oc", resolvedType)
+			return "", fmt.Errorf("agent type %q does not support a restart model override; supported: claude, codex, gemini, grok, omp, pi, oc, cursor, windsurf, aider", resolvedType)
 		}
 	}
 	return flags.String(), nil
@@ -866,7 +866,7 @@ func GetRestartPaneContext(ctx context.Context, opts RestartPaneOptions) (*Resta
 				continue
 			}
 			if replay := launchPlan.Replay[paneKey]; replay != nil {
-				launchCmd, err = replay.Prepare(ctx, launchPlan.Directories[paneKey], opts.Session, launchPlan.Indices[paneKey])
+				launchCmd, err = replay.PrepareInPlace(ctx, launchPlan.Directories[paneKey], opts.Session, launchPlan.Indices[paneKey])
 				if err == nil {
 					launchCmd, err = tmux.BuildPaneCommand(launchPlan.Directories[paneKey], launchCmd)
 				}
@@ -2336,26 +2336,16 @@ func resolveRestartPiCommandAndEnv() (string, map[string]string) {
 	return shipped.Command, shipped.Env
 }
 
-func prefixRestartPluginEnv(command string, env map[string]string) string {
-	if len(env) == 0 || strings.TrimSpace(command) == "" {
-		return command
+func sortedRestartEnvKeys(env map[string]string) []string {
+	if len(env) == 0 {
+		return nil
 	}
 	keys := make([]string, 0, len(env))
 	for k := range env {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
-	parts := make([]string, 0, len(keys))
-	for _, k := range keys {
-		if !restartEnvironmentName(k) {
-			continue
-		}
-		parts = append(parts, fmt.Sprintf("%s=%s", k, tmux.ShellQuote(env[k])))
-	}
-	if len(parts) == 0 {
-		return command
-	}
-	return strings.Join(parts, " ") + " " + command
+	return keys
 }
 
 // restartAgentLaunchCommandWithOverride resolves the command used to relaunch
@@ -2388,7 +2378,13 @@ func restartAgentLaunchCommandWithOverride(cfg *config.Config, agentType, varian
 		case "grok":
 			tmpl = cfg.Agents.Grok
 		case "cursor":
+			// Fall back to the default cursor-agent template when [agents] cursor
+			// is unset so a respawn launches `cursor-agent --yolo` rather than the
+			// bare desktop GUI `cursor` binary.
 			tmpl = cfg.Agents.Cursor
+			if strings.TrimSpace(tmpl) == "" {
+				tmpl = config.DefaultAgentTemplates().Cursor
+			}
 		case "windsurf":
 			tmpl = cfg.Agents.Windsurf
 		case "aider":
@@ -2407,9 +2403,8 @@ func restartAgentLaunchCommandWithOverride(cfg *config.Config, agentType, varian
 			tmpl = cfg.Agents.Ollama
 		}
 	}
-	var piPluginEnv map[string]string
 	if strings.TrimSpace(tmpl) == "" && resolved == "pi" {
-		tmpl, piPluginEnv = resolveRestartPiCommandAndEnv()
+		tmpl, _ = resolveRestartPiCommandAndEnv()
 	}
 	appendArgs := func(cmd string) string {
 		if override.Args != "" {
@@ -2475,7 +2470,6 @@ func restartAgentLaunchCommandWithOverride(cfg *config.Config, agentType, varian
 		}
 		return "", fmt.Errorf("render relaunch command with override: %w", err)
 	}
-	rendered = prefixRestartPluginEnv(rendered, piPluginEnv)
 
 	if override.Model != "" || override.Effort != "" {
 		if err := validateRestartOverrideCommand(rendered, resolved); err != nil {
@@ -2858,6 +2852,8 @@ func selectRestartPaneTargets(panes []tmux.Pane, paneFilterMap map[string]bool, 
 		filterTokens = append(filterTokens, k)
 	}
 
+	controlWin, controlPane, hasControl := controlPaneWindowAndIndex(panes)
+
 	var targetPanes []tmux.Pane
 	for _, pane := range panes {
 		if hasPaneFilter && !paneMatchesAnyToken(pane, filterTokens, multiWindow) {
@@ -2872,7 +2868,7 @@ func selectRestartPaneTargets(panes []tmux.Pane, paneFilterMap map[string]bool, 
 		// By default only restart agent panes. Explicit pane filters and --all opt out.
 		if !all && !hasPaneFilter && targetType == "" {
 			agentType := restartPaneAgentType(pane)
-			if pane.Index == 0 && agentType == "unknown" {
+			if hasControl && pane.WindowIndex == controlWin && pane.Index == controlPane && agentType == "unknown" {
 				continue
 			}
 			if agentType == "user" {

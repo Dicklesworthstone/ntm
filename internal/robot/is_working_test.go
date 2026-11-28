@@ -314,47 +314,43 @@ esac
 	}
 }
 
-func TestParsePanesArg(t *testing.T) {
+func TestParsePaneSelectorsArg_Matrix(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name      string
 		input     string
-		expected  []int
+		expected  []string
 		expectErr bool
 	}{
 		{
 			name:     "empty string returns empty slice",
 			input:    "",
-			expected: []int{},
+			expected: []string{},
 		},
 		{
 			name:     "all keyword returns empty slice",
 			input:    "all",
-			expected: []int{},
+			expected: []string{},
 		},
 		{
 			name:     "ALL uppercase returns empty slice",
 			input:    "ALL",
-			expected: []int{},
+			expected: []string{},
 		},
 		{
 			name:     "single pane",
 			input:    "2",
-			expected: []int{2},
+			expected: []string{"2"},
 		},
 		{
-			name:     "multiple panes",
-			input:    "1,2,3",
-			expected: []int{1, 2, 3},
-		},
-		{
-			name:     "panes with spaces",
-			input:    "1, 2, 3",
-			expected: []int{1, 2, 3},
+			name:     "mixed N, W.P, and %N selectors with dedupe",
+			input:    "1, 2.0, %7, 2.0",
+			expected: []string{"1", "2.0", "%7"},
 		},
 		{
 			name:     "pane zero is valid",
 			input:    "0",
-			expected: []int{0},
+			expected: []string{"0"},
 		},
 		{
 			name:      "negative pane is invalid",
@@ -372,20 +368,21 @@ func TestParsePanesArg(t *testing.T) {
 			expectErr: true,
 		},
 		{
-			name:     "trailing comma",
-			input:    "1,2,",
-			expected: []int{1, 2},
+			name:      "trailing comma rejected",
+			input:     "1,2,",
+			expectErr: true,
 		},
 		{
-			name:     "leading comma",
-			input:    ",1,2",
-			expected: []int{1, 2},
+			name:      "leading comma rejected",
+			input:     ",1,2",
+			expectErr: true,
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			result, err := ParsePanesArg(tc.input)
+			t.Parallel()
+			result, err := ParsePaneSelectorsArg(tc.input)
 
 			if tc.expectErr {
 				if err == nil {
@@ -406,7 +403,7 @@ func TestParsePanesArg(t *testing.T) {
 
 			for i, v := range tc.expected {
 				if result[i] != v {
-					t.Errorf("at index %d: expected %d, got %d", i, v, result[i])
+					t.Errorf("at index %d: expected %q, got %q", i, v, result[i])
 				}
 			}
 		})

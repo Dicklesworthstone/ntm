@@ -2111,13 +2111,16 @@ func TestRestartAgentLaunchCommandWithOverride(t *testing.T) {
 	templateCodex := `codex -m {{.Model}} -c model_reasoning_effort={{.ReasoningEffort}}`
 
 	cases := []struct {
-		name      string
-		agentType string
-		codexCmd  string
-		claudeCmd string
-		override  restartLaunchOverride
-		want      []string // substrings expected in the composed command
-		wantErr   string
+		name        string
+		agentType   string
+		codexCmd    string
+		claudeCmd   string
+		cursorCmd   string
+		aiderCmd    string
+		windsurfCmd string
+		override    restartLaunchOverride
+		want        []string // substrings expected in the composed command
+		wantErr     string
 	}{
 		{
 			name:      "legacy codex config replaces scalar options",
@@ -2149,9 +2152,36 @@ func TestRestartAgentLaunchCommandWithOverride(t *testing.T) {
 		},
 		{
 			name:      "unsupported type rejects model override",
-			agentType: "aider",
+			agentType: "ollama",
 			override:  restartLaunchOverride{Model: "whatever"},
 			wantErr:   "does not support a restart model override",
+		},
+		{
+			name:      "cursor default template accepts model override",
+			agentType: "cursor",
+			override:  restartLaunchOverride{Model: "claude-4-sonnet"},
+			want:      []string{"cursor-agent", "--yolo", "--model 'claude-4-sonnet'"},
+		},
+		{
+			name:      "aider accepts model override",
+			agentType: "aider",
+			aiderCmd:  config.DefaultAgentTemplates().Aider,
+			override:  restartLaunchOverride{Model: "sonnet"},
+			want:      []string{"aider", "--model 'sonnet'"},
+		},
+		{
+			name:        "windsurf accepts model override",
+			agentType:   "windsurf",
+			windsurfCmd: config.DefaultAgentTemplates().Windsurf,
+			override:    restartLaunchOverride{Model: "swe-1"},
+			want:        []string{"windsurf", "--model 'swe-1'"},
+		},
+		{
+			name:      "cursor rejects effort override",
+			agentType: "cursor",
+			cursorCmd: config.DefaultAgentTemplates().Cursor,
+			override:  restartLaunchOverride{Model: "claude-4-sonnet", Effort: "high"},
+			wantErr:   "no reasoning-effort flag",
 		},
 		{
 			name:      "gemini rejects effort override",
@@ -2167,6 +2197,9 @@ func TestRestartAgentLaunchCommandWithOverride(t *testing.T) {
 			cfg := &config.Config{}
 			cfg.Agents.Codex = tc.codexCmd
 			cfg.Agents.Claude = tc.claudeCmd
+			cfg.Agents.Cursor = tc.cursorCmd
+			cfg.Agents.Aider = tc.aiderCmd
+			cfg.Agents.Windsurf = tc.windsurfCmd
 			got, err := restartAgentLaunchCommandWithOverride(cfg, tc.agentType, "", tc.override)
 			if tc.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
@@ -2189,6 +2222,12 @@ func TestRestartAgentLaunchCommandWithOverride(t *testing.T) {
 				t.Errorf("Codex scalar model flag must occur exactly once: %q", got)
 			}
 		})
+	}
+	if err := validateRestartOverrideCommand("agy-locked --dangerously-skip-permissions", "antigravity"); err != nil {
+		t.Fatalf("expected agy-locked to validate as direct antigravity executable: %v", err)
+	}
+	if err := validateRestartOverrideCommand("Cursor-Agent.exe --yolo", "cursor"); err != nil {
+		t.Fatalf("expected case-insensitive Cursor-Agent.exe to validate as cursor executable: %v", err)
 	}
 }
 
@@ -2570,40 +2609,65 @@ func TestRestartAgentLaunchCommandWithOverride_PiAndOpenCode(t *testing.T) {
 		t.Fatalf("pi restart command = %q, want --model and --thinking", piCmd)
 	}
 
-	// Custom agents/pi.toml with [agent.env]: valid env vars must be preserved
-	// as shell-quoted prefixes and invalid POSIX keys dropped, even through
-	// override validation, scalar-override removal, and command sanitization.
+	// Custom agents/pi.toml without [agent.env]: custom command is honored through
+	// override validation, scalar-override removal, and durable spec planning.
 	agentsDir := filepath.Join(xdg, "ntm", "agents")
 	if err := os.MkdirAll(agentsDir, 0o755); err != nil {
 		t.Fatalf("mkdir agentsDir: %v", err)
 	}
-	customPiTOML := `[agent]
+	cleanPiTOML := `[agent]
+name = "pi"
+alias = "pi"
+command = "pi --model old-model --thinking low --verbose"
+`
+	if err := os.WriteFile(filepath.Join(agentsDir, "pi.toml"), []byte(cleanPiTOML), 0o644); err != nil {
+		t.Fatalf("write clean pi.toml: %v", err)
+	}
+	piCustomCmd, err := restartAgentLaunchCommandWithOverride(cfg, "pi", "", restartLaunchOverride{
+		Model:  "claude-sonnet-4-6",
+		Effort: "medium",
+	})
+	if err != nil {
+		t.Fatalf("restartAgentLaunchCommandWithOverride(pi custom): %v", err)
+	}
+	if strings.Contains(piCustomCmd, "old-model") || !strings.Contains(piCustomCmd, "--verbose") || !strings.Contains(piCustomCmd, "claude-sonnet-4-6") || !strings.Contains(piCustomCmd, "medium") {
+		t.Fatalf("pi custom restart command = %q, want old overrides stripped and new overrides appended", piCustomCmd)
+	}
+
+	// Custom agents/pi.toml with [agent.env]: plugin env values must NEVER be
+	// persisted into AgentLaunchSpec.Command; instead prepareRestartLaunchPlan
+	// records their names in OmittedEnv and fails closed via ValidateReplay.
+	envPiTOML := `[agent]
 name = "pi"
 alias = "pi"
 command = "pi --model old-model --thinking low --verbose"
 
 [agent.env]
-PI_CUSTOM_FLAG = "hello world"
-"BAD-KEY" = "drop-me"
+PI_CUSTOM_FLAG = "secret-token-value"
 `
-	if err := os.WriteFile(filepath.Join(agentsDir, "pi.toml"), []byte(customPiTOML), 0o644); err != nil {
-		t.Fatalf("write pi.toml: %v", err)
+	if err := os.WriteFile(filepath.Join(agentsDir, "pi.toml"), []byte(envPiTOML), 0o644); err != nil {
+		t.Fatalf("write env pi.toml: %v", err)
 	}
-	piEnvCmd, err := restartAgentLaunchCommandWithOverride(cfg, "pi", "", restartLaunchOverride{
+	piNoLeakCmd, err := restartAgentLaunchCommandWithOverride(cfg, "pi", "", restartLaunchOverride{
 		Model:  "claude-sonnet-4-6",
 		Effort: "medium",
 	})
 	if err != nil {
 		t.Fatalf("restartAgentLaunchCommandWithOverride(pi with env): %v", err)
 	}
-	if !strings.HasPrefix(piEnvCmd, "PI_CUSTOM_FLAG='hello world' ") {
-		t.Fatalf("pi restart command with env = %q, want PI_CUSTOM_FLAG prefix", piEnvCmd)
+	if strings.Contains(piNoLeakCmd, "secret-token-value") || strings.Contains(piNoLeakCmd, "PI_CUSTOM_FLAG") {
+		t.Fatalf("pi restart command leaked plugin env into durable command: %q", piNoLeakCmd)
 	}
-	if strings.Contains(piEnvCmd, "BAD-KEY") || strings.Contains(piEnvCmd, "drop-me") {
-		t.Fatalf("pi restart command with env = %q, must drop invalid env key", piEnvCmd)
+	legacyPiPane := tmux.Pane{ID: "%9", Index: 1, NTMIndex: 1, PID: 4242, Type: tmux.AgentPi, Title: "sess__pi_1"}
+	deps := RestartPaneDependencies{
+		LoadManifest:   func(string) (*resilience.SpawnManifest, error) { return nil, os.ErrNotExist },
+		ReadLaunchSpec: func(context.Context, string) (*tmux.AgentLaunchSpec, error) { return nil, nil },
+		PrepareLaunchCommand: func(_ context.Context, _, _ string, _ *resilience.LaunchBinding, command string) (string, resilience.LaunchAffinity, error) {
+			return command, resilience.LaunchAffinityUnknown, nil
+		},
 	}
-	if strings.Contains(piEnvCmd, "old-model") || !strings.Contains(piEnvCmd, "--verbose") || !strings.Contains(piEnvCmd, "claude-sonnet-4-6") || !strings.Contains(piEnvCmd, "medium") {
-		t.Fatalf("pi restart command with env = %q, want old overrides stripped and new overrides appended", piEnvCmd)
+	if _, err := prepareRestartLaunchPlan(t.Context(), "sess", []tmux.Pane{legacyPiPane}, false, cfg, restartLaunchOverride{}, deps, nil); err == nil || !strings.Contains(err.Error(), "PI_CUSTOM_FLAG") {
+		t.Fatalf("prepareRestartLaunchPlan(legacy pi with plugin env) err = %v, want ValidateReplay refusal citing PI_CUSTOM_FLAG", err)
 	}
 
 	strippedPi, err := removeRestartScalarOverrides("pi --model old --thinking low --verbose", "pi", true, true)

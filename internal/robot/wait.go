@@ -935,22 +935,28 @@ func newAttentionConditionResult(condition string, observedCursor, nextCursor, o
 	}
 }
 
-// checkAttentionConditions checks if all requested attention-based conditions
-// are met. Multiple attention conditions are ANDed together.
-func checkAttentionConditions(conditions []string, sinceCursor int64, session, profile string) *AttentionConditionResult {
-	return checkAttentionConditionsWithState(conditions, sinceCursor, session, profile, &attentionWaitState{})
+// checkAttentionConditionsWithFeed checks attention conditions against an explicit
+// feed (falling back to GetAttentionFeed when nil).
+func checkAttentionConditionsWithFeed(feed *AttentionFeed, conditions []string, sinceCursor int64, session, profile string) *AttentionConditionResult {
+	return checkAttentionConditionsWithFeedAndState(feed, conditions, sinceCursor, session, profile, &attentionWaitState{})
 }
 
 // checkAttentionConditionsWithState preserves witnesses across bounded replay
 // pages for a single wait. The stateless wrapper keeps one-shot checks isolated.
 func checkAttentionConditionsWithState(conditions []string, sinceCursor int64, session, profile string, waitState *attentionWaitState) *AttentionConditionResult {
+	return checkAttentionConditionsWithFeedAndState(GetAttentionFeed(), conditions, sinceCursor, session, profile, waitState)
+}
+
+func checkAttentionConditionsWithFeedAndState(feed *AttentionFeed, conditions []string, sinceCursor int64, session, profile string, waitState *attentionWaitState) *AttentionConditionResult {
 	if waitState != nil && waitState.completed != nil {
 		// Preserve the original cursor handoff while a mixed wait is still
 		// waiting for live pane/convergence predicates. Later events belong
 		// to the next consumer, and retention cannot erase a witnessed event.
 		return waitState.completed
 	}
-	feed := GetAttentionFeed()
+	if feed == nil {
+		feed = GetAttentionFeed()
+	}
 	if feed == nil {
 		return nil
 	}

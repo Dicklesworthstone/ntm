@@ -403,12 +403,22 @@ func extractZipEntriesWithLimits(zr *zip.Reader, maxEntryBytes, maxTotalBytes in
 		if entryCount > maxEntries {
 			return nil, fmt.Errorf("zip bundle exceeds max verify entries (%d)", maxEntries)
 		}
-		if f.FileInfo().IsDir() {
+		info := f.FileInfo()
+		if info.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("zip bundle contains unsupported non-regular entry %q", f.Name)
+		}
+		if info.IsDir() {
 			continue
+		}
+		if !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("zip bundle contains unsupported non-regular entry %q", f.Name)
 		}
 		cleanName, err := SanitizeArchivePath(f.Name)
 		if err != nil {
 			return nil, fmt.Errorf("unsafe zip entry %q: %w", f.Name, err)
+		}
+		if _, exists := entries[cleanName]; exists {
+			return nil, fmt.Errorf("zip bundle contains duplicate entry %q", cleanName)
 		}
 		rc, err := f.Open()
 		if err != nil {
@@ -459,7 +469,22 @@ func readTarGzEntriesFromReaderWithLimits(r io.Reader, maxEntryBytes, maxTotalBy
 	}
 	defer func() { _ = gr.Close() }()
 
-	tr := tar.NewReader(gr)
+	// Bound the total decompressed tar stream so crafted gzip bombs with huge
+	// headers, padding, or metadata cannot exhaust CPU/memory inside tar.Next().
+	const maxInt64 = int64(^uint64(0) >> 1)
+	maxExpanded := maxTotalBytes
+	overhead := int64(1<<20) + int64(maxEntries)*2048
+	if maxExpanded > maxInt64-overhead {
+		maxExpanded = maxInt64
+	} else {
+		maxExpanded += overhead
+	}
+	limitBytes := maxInt64
+	if maxExpanded < maxInt64 {
+		limitBytes = maxExpanded + 1
+	}
+	limitedGR := &io.LimitedReader{R: gr, N: limitBytes}
+	tr := tar.NewReader(limitedGR)
 	entries := make(map[string][]byte)
 	var entryCount int
 	var totalBytes int64
@@ -468,6 +493,9 @@ func readTarGzEntriesFromReaderWithLimits(r io.Reader, maxEntryBytes, maxTotalBy
 		if errors.Is(err, io.EOF) {
 			break
 		}
+		if limitedGR.N == 0 {
+			return nil, fmt.Errorf("tar.gz bundle expanded stream exceeds max verify size (%d bytes)", maxExpanded)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("read tar header: %w", err)
 		}
@@ -475,12 +503,19 @@ func readTarGzEntriesFromReaderWithLimits(r io.Reader, maxEntryBytes, maxTotalBy
 		if entryCount > maxEntries {
 			return nil, fmt.Errorf("tar.gz bundle exceeds max verify entries (%d)", maxEntries)
 		}
-		if hdr.Typeflag == tar.TypeDir {
+		switch hdr.Typeflag {
+		case tar.TypeDir:
 			continue
+		case tar.TypeReg, tar.TypeRegA:
+		default:
+			return nil, fmt.Errorf("tar.gz bundle contains unsupported non-regular entry %q (type %q)", hdr.Name, hdr.Typeflag)
 		}
 		cleanName, err := SanitizeArchivePath(hdr.Name)
 		if err != nil {
 			return nil, fmt.Errorf("unsafe tar entry %q: %w", hdr.Name, err)
+		}
+		if _, exists := entries[cleanName]; exists {
+			return nil, fmt.Errorf("tar.gz bundle contains duplicate entry %q", cleanName)
 		}
 		remaining := maxTotalBytes - totalBytes
 		if remaining < 0 {
@@ -491,6 +526,9 @@ func readTarGzEntriesFromReaderWithLimits(r io.Reader, maxEntryBytes, maxTotalBy
 			limit = remaining
 		}
 		data, err := io.ReadAll(io.LimitReader(tr, limit+1))
+		if limitedGR.N == 0 {
+			return nil, fmt.Errorf("tar.gz bundle expanded stream exceeds max verify size (%d bytes)", maxExpanded)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("read tar entry %q: %w", hdr.Name, err)
 		}
@@ -502,6 +540,9 @@ func readTarGzEntriesFromReaderWithLimits(r io.Reader, maxEntryBytes, maxTotalBy
 		}
 		totalBytes += int64(len(data))
 		entries[cleanName] = data
+	}
+	if limitedGR.N == 0 {
+		return nil, fmt.Errorf("tar.gz bundle expanded stream exceeds max verify size (%d bytes)", maxExpanded)
 	}
 	return entries, nil
 }

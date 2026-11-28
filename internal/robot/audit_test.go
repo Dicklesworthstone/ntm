@@ -272,3 +272,35 @@ func TestAuditSourcesErrorCasesAndSchemaRegistry(t *testing.T) {
 		}
 	}
 }
+
+func TestListAndVerifyAuditLogsRejectUnsafeSessionSlugsAndEscapingSymlinks(t *testing.T) {
+	t.Parallel()
+	auditDir := t.TempDir()
+	outsideDir := t.TempDir()
+	outsideFile := writeRobotAuditFixture(t, outsideDir, "secret", 2)
+
+	for _, badSession := range []string{"../secret", "a/b", "alpha*", "alpha?", "alpha[0]", ".."} {
+		if _, err := ListAuditLogFiles(auditDir, badSession); err == nil {
+			t.Errorf("ListAuditLogFiles(%q) unexpectedly succeeded", badSession)
+		}
+		if _, _, _, lookupErr := VerifyAuditLogs(auditDir, badSession); lookupErr == nil {
+			t.Errorf("VerifyAuditLogs(%q) unexpectedly succeeded", badSession)
+		}
+	}
+
+	// Symlink inside auditDir pointing outside must be ignored rather than verified/listed.
+	escapeLink := filepath.Join(auditDir, "alpha-2026-01-01.jsonl")
+	if err := os.Symlink(outsideFile, escapeLink); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	logs, err := ListAuditLogFiles(auditDir, "alpha")
+	if err != nil {
+		t.Fatalf("ListAuditLogFiles(alpha): %v", err)
+	}
+	if len(logs) != 0 {
+		t.Fatalf("ListAuditLogFiles followed escaping symlink: %+v", logs)
+	}
+	if _, _, _, lookupErr := VerifyAuditLogs(auditDir, "alpha"); lookupErr == nil {
+		t.Fatal("VerifyAuditLogs followed escaping symlink instead of rejecting missing session")
+	}
+}

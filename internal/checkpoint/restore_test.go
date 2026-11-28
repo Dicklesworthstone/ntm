@@ -1178,7 +1178,7 @@ func TestRestorer_RestoreFromCheckpoint_PreservesSparseWindowIndexes(t *testing.
 		}
 	}
 
-	activePaneID, err := getSessionActivePaneID(sessionName)
+	activePaneID, err := NewCapturer().getSessionActivePaneID(sessionName)
 	if err != nil {
 		t.Fatalf("display-message active pane failed: %v", err)
 	}
@@ -1279,7 +1279,7 @@ func TestRestorer_RestoreFromCheckpoint_PreservesPerWindowLayouts(t *testing.T) 
 		t.Fatalf("PanesRestored = %d, want %d (warnings=%v)", result.PanesRestored, len(sessionState.Panes), result.Warnings)
 	}
 
-	restoredLayouts, err := getSessionWindowLayouts(restoreSession)
+	restoredLayouts, err := capturer.getSessionWindowLayouts(restoreSession)
 	if err != nil {
 		t.Fatalf("getSessionWindowLayouts(restore) failed: %v", err)
 	}

@@ -260,7 +260,7 @@ func (plan *restartLaunchPlan) prepareDeliveryWithOptions(ctx context.Context, s
 	for key, command := range plan.Commands {
 		if replay := plan.Replay[key]; replay != nil {
 			var err error
-			command, err = replay.Preview(ctx, plan.Directories[key], session, plan.Indices[key])
+			command, err = replay.PreviewInPlace(ctx, plan.Directories[key], session, plan.Indices[key])
 			if err == nil {
 				command, err = tmux.BuildPaneCommand(plan.Directories[key], command)
 			}
@@ -405,6 +405,11 @@ func prepareRestartLaunchPlan(
 		plan.Commands[key] = prepared
 		plan.Affinity[key] = affinity
 		spec := tmux.AgentLaunchSpec{Version: tmux.AgentLaunchSpecVersion, AgentType: tmux.AgentType(resolvedType).Canonical(), Command: command}
+		if resolvedType == "pi" {
+			if _, piEnv := resolveRestartPiCommandAndEnv(); len(piEnv) > 0 {
+				spec.OmittedEnv = sortedRestartEnvKeys(piEnv)
+			}
+		}
 		if binding != nil {
 			spec.CAAMProfile = binding.Identifier
 		}
@@ -530,7 +535,7 @@ func validateRestartOverrideCommand(command, resolvedType string) error {
 		return errors.New("saved launch has no direct agent executable")
 	}
 	binary := filepath.Base(words[0])
-	if ResolveAgentType(binary) != resolvedType {
+	if !restartOverrideExecutableMatchesType(binary, resolvedType) {
 		return errors.New("restart overrides require a direct agent executable; saved launch uses a wrapper or custom command")
 	}
 	if len(words) > 1 && !strings.HasPrefix(words[1], "-") {
@@ -545,6 +550,21 @@ func validateRestartOverrideCommand(command, resolvedType string) error {
 		}
 	}
 	return nil
+}
+
+func restartOverrideExecutableMatchesType(binary, resolvedType string) bool {
+	normalized := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(binary)), ".exe")
+	if ResolveAgentType(normalized) == resolvedType {
+		return true
+	}
+	switch resolvedType {
+	case "cursor":
+		return normalized == "cursor-agent"
+	case "antigravity":
+		return normalized == "agy-locked"
+	default:
+		return false
+	}
 }
 
 func restartSubcommandToken(word string) bool {

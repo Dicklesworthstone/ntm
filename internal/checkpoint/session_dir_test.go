@@ -95,7 +95,7 @@ func TestGetSessionDir_UsesPaneQualifiedExactTarget(t *testing.T) {
 		t.Fatalf("pane-qualified target path = %q, want %q", got, workDir)
 	}
 
-	dir, err := getSessionDir(sessionName)
+	dir, err := NewCapturer().getSessionDir(sessionName)
 	if err != nil {
 		t.Fatalf("getSessionDir: %v", err)
 	}
@@ -106,7 +106,7 @@ func TestGetSessionDir_UsesPaneQualifiedExactTarget(t *testing.T) {
 	// Exact matching is preserved: a session whose name merely extends this
 	// one must not be selected by prefix.
 	longer := newIsolatedTmuxSession(t, sessionName+"-x", t.TempDir())
-	dir, err = getSessionDir(sessionName)
+	dir, err = NewCapturer().getSessionDir(sessionName)
 	if err != nil {
 		t.Fatalf("getSessionDir with sibling %q present: %v", longer, err)
 	}
@@ -115,7 +115,7 @@ func TestGetSessionDir_UsesPaneQualifiedExactTarget(t *testing.T) {
 	}
 
 	// A session that does not exist is an error, not an empty path.
-	if _, err := getSessionDir(sessionName + "-missing"); err == nil {
+	if _, err := NewCapturer().getSessionDir(sessionName + "-missing"); err == nil {
 		t.Fatal("getSessionDir on a missing session returned no error")
 	}
 }
@@ -130,7 +130,7 @@ func TestGetSessionDir_FollowsCurrentWindow(t *testing.T) {
 	if err := tmux.DefaultClient.RunSilent("new-window", "-t", tmux.SessionOptionTarget(sessionName), "-c", secondDir); err != nil {
 		t.Fatalf("new-window failed: %v", err)
 	}
-	dir, err := getSessionDir(sessionName)
+	dir, err := NewCapturer().getSessionDir(sessionName)
 	if err != nil {
 		t.Fatalf("getSessionDir: %v", err)
 	}
@@ -192,7 +192,7 @@ func TestCheckpointWorkingDirectoriesAcrossWindowsAndGitWorktrees(t *testing.T) 
 				break
 			}
 		}
-		directory, err := getPaneDir(pane.ID)
+		directory, err := NewCapturer().getPaneDir(pane.ID)
 		if err != nil || expected == "" || realPath(t, directory) != realPath(t, expected) {
 			t.Fatalf("restored pane %d.%d cwd = %q, want %q: %v", pane.WindowIndex, pane.Index, directory, expected, err)
 		}
@@ -449,11 +449,11 @@ func TestCheckpointLiveRestoreRelaunchesAgentsInDistinctWorktrees(t *testing.T) 
 		t.Fatalf("restored panes = %+v, err=%v", panes, err)
 	}
 	sorted := sortedTmuxPanes(panes)
-	gotDir0, err := getPaneDir(sorted[0].ID)
+	gotDir0, err := NewCapturer().getPaneDir(sorted[0].ID)
 	if err != nil || realPath(t, gotDir0) != dirA {
 		t.Fatalf("pane 0 cwd = %q (err=%v), want %q", gotDir0, err, dirA)
 	}
-	gotDir1, err := getPaneDir(sorted[1].ID)
+	gotDir1, err := NewCapturer().getPaneDir(sorted[1].ID)
 	if err != nil || realPath(t, gotDir1) != dirB {
 		t.Fatalf("pane 1 cwd = %q (err=%v), want %q", gotDir1, err, dirB)
 	}

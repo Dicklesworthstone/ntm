@@ -248,7 +248,6 @@ func TestBuildPaneCommand(t *testing.T) {
 func TestGetPanes_Error(t *testing.T) {
 	t.Parallel()
 	skipIfNoTmux(t)
-	acquireGlobalTmuxTestLock(t)
 	_, err := GetPanes("nonexistent_session_12345")
 	if err == nil {
 		t.Error("GetPanes should fail for non-existent session")
@@ -258,7 +257,6 @@ func TestGetPanes_Error(t *testing.T) {
 func TestGetFirstWindow_Error(t *testing.T) {
 	t.Parallel()
 	skipIfNoTmux(t)
-	acquireGlobalTmuxTestLock(t)
 	_, err := GetFirstWindow("nonexistent_session_12345")
 	if err == nil {
 		t.Error("GetFirstWindow should fail for non-existent session")
@@ -268,7 +266,6 @@ func TestGetFirstWindow_Error(t *testing.T) {
 func TestZoomPane_Error(t *testing.T) {
 	t.Parallel()
 	skipIfNoTmux(t)
-	acquireGlobalTmuxTestLock(t)
 	err := ZoomPane("nonexistent_session_12345", 0)
 	if err == nil {
 		t.Error("ZoomPane should fail for non-existent session")
@@ -334,6 +331,7 @@ func TestParseAgentFromTitle_EdgeCases(t *testing.T) {
 }
 
 func TestParseAgentFromTitle(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		title       string
 		wantType    AgentType
@@ -522,6 +520,7 @@ func TestClassifyCommandError_IgnoresCallerPayloadInArgv(t *testing.T) {
 // tmux every caller waiting at expiry was admitted at once — a 40-pane sweep
 // failed fast for the backoff and then issued 40 execs in a burst.
 func TestCircuitBreaker_HalfOpensAtExpiryInsteadOfClosing(t *testing.T) {
+	t.Parallel()
 	c := NewClient("")
 
 	// Trip the breaker.
@@ -570,6 +569,7 @@ func TestCircuitBreaker_HalfOpensAtExpiryInsteadOfClosing(t *testing.T) {
 
 // A successful probe is the only thing that closes the circuit.
 func TestCircuitBreaker_ClosesOnlyOnSuccess(t *testing.T) {
+	t.Parallel()
 	c := NewClient("")
 	for i := 0; i < cbMaxFailures; i++ {
 		c.cbRecordFailure()
@@ -592,6 +592,7 @@ func TestCircuitBreaker_ClosesOnlyOnSuccess(t *testing.T) {
 
 // A stale observation of the deadline must not disarm a freshly opened breaker.
 func TestCircuitBreaker_ExpiryCannotClobberANewerDeadline(t *testing.T) {
+	t.Parallel()
 	c := NewClient("")
 	for i := 0; i < cbMaxFailures; i++ {
 		c.cbRecordFailure()

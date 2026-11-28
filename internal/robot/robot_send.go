@@ -1692,17 +1692,19 @@ func selectSendTargets(panes []tmux.Pane, opts SendOptions, excludeMap map[strin
 		filters = append(filters, dispatchsvc.AgentFilter{Type: tmux.AgentType(normalizeAgentType(t))})
 	}
 
-	// Preserve the historical robot default that treats an unclassified pane 0
-	// as the operator pane. Explicit pane/type filters still opt it back in.
+	// Preserve the historical robot default that treats an unclassified first-window
+	// control pane as the operator pane without dropping window 1+ panes at index 0.
 	if !opts.All && len(selectors) == 0 && len(opts.AgentTypes) == 0 {
-		for _, pane := range ordered {
-			if pane.Index != 0 || paneAgentType(pane) != "unknown" {
-				continue
-			}
-			if pane.ID != "" {
-				excludeTokens = append(excludeTokens, pane.ID)
-			} else {
-				excludeTokens = append(excludeTokens, pane.Ref().Physical())
+		if controlWin, controlPane, ok := controlPaneWindowAndIndex(ordered); ok {
+			for _, pane := range ordered {
+				if pane.WindowIndex != controlWin || pane.Index != controlPane || paneAgentType(pane) != "unknown" {
+					continue
+				}
+				if pane.ID != "" {
+					excludeTokens = append(excludeTokens, pane.ID)
+				} else {
+					excludeTokens = append(excludeTokens, pane.Ref().Physical())
+				}
 			}
 		}
 	}

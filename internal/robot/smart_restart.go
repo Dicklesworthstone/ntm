@@ -12,9 +12,11 @@ import (
 	"time"
 
 	"github.com/Dicklesworthstone/ntm/internal/agent"
+	"github.com/Dicklesworthstone/ntm/internal/config"
 	dispatchsvc "github.com/Dicklesworthstone/ntm/internal/dispatch"
 	"github.com/Dicklesworthstone/ntm/internal/process"
 	"github.com/Dicklesworthstone/ntm/internal/redaction"
+	"github.com/Dicklesworthstone/ntm/internal/resilience"
 	"github.com/Dicklesworthstone/ntm/internal/session"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
@@ -911,6 +913,31 @@ func executeRestart(ctx context.Context, session string, win, pane int, agentTyp
 	}
 	target := fmt.Sprintf("%s:%d.%d", session, win, pane)
 
+	// Capture live pane metadata and canonical launch command BEFORE exiting the
+	// running agent so smart-restart preserves [agents] templates, Claude
+	// PreToolUse safety hooks, CLAUDE_CONFIG_DIR isolation, CAAM affinity, and
+	// model/variant pins instead of typing a bare shell alias.
+	var livePane *tmux.Pane
+	launchCmd := restartLaunchAlias(agentType)
+	if opts.executor == nil {
+		var resolveErr error
+		livePane, launchCmd, resolveErr = resolveSmartRestartLiveLaunch(ctx, session, win, pane, agentType)
+		if resolveErr != nil {
+			if cancelErr := restartPaneCancellationError(ctx, resolveErr); cancelErr != nil {
+				return seq, cancelErr
+			}
+			return seq, newRestartError(
+				ErrCodeInternalError,
+				"Refusing to restart agent: "+resolveErr.Error(),
+				"preflight",
+				pane,
+				agentType,
+				attemptedActions,
+				"",
+			).WithRecoveryHint("Inspect the pane launch metadata or respawn the pane explicitly before retrying")
+		}
+	}
+
 	// Step 1: Exit the current agent using agent-specific method (unless HardKillOnly)
 	if !opts.HardKillOnly {
 		attemptedActions = append(attemptedActions, "exit-agent-"+agentType)
@@ -1026,8 +1053,12 @@ func executeRestart(ctx context.Context, session string, win, pane int, agentTyp
 		}
 	}
 
-	// Step 4: Launch new agent using the canonical agent alias/command name.
+	// Step 4: Launch new agent using the resolved canonical command (preserving
+	// launch spec / [agents] config / safety hooks / isolation when live).
 	alias := restartLaunchAlias(agentType)
+	if strings.TrimSpace(launchCmd) == "" {
+		launchCmd = alias
+	}
 	if err := ctx.Err(); err != nil {
 		return seq, err
 	}
@@ -1035,7 +1066,12 @@ func executeRestart(ctx context.Context, session string, win, pane int, agentTyp
 	attemptedActions = append(attemptedActions, "launch-"+alias)
 	seq.LaunchAttempted = true
 	seq.AgentLaunchStatus = SmartRestartLaunchUnknown
-	launchErr := executor.sendKeys(ctx, session, win, pane, alias+"\n")
+	var launchErr error
+	if opts.executor == nil && len(launchCmd) > tmux.MaxTypedLaunchCommandBytes {
+		launchErr = sendSmartRestartLaunchViaHandoff(ctx, session, win, pane, livePane, launchCmd)
+	} else {
+		launchErr = executor.sendKeys(ctx, session, win, pane, launchCmd+"\n")
+	}
 	if launchErr != nil {
 		if cancelErr := restartPaneCancellationError(ctx, launchErr); cancelErr != nil {
 			observeSmartRestartLaunchAfterCancellation(ctx, session, win, pane, agentType, target, executor, seq)
@@ -1116,12 +1152,13 @@ func executeRestart(ctx context.Context, session string, win, pane int, agentTyp
 	updateSmartRestartLaunchObservation(seq, executor, shellPID, true)
 	if opts.Prompt != "" {
 		attemptedActions = append(attemptedActions, "send-prompt")
-		promptOutcome, promptErr := dispatchSmartRestartPrompt(
+		promptOutcome, promptErr := dispatchSmartRestartPromptWithPane(
 			ctx,
 			session,
 			win,
 			pane,
 			agentType,
+			livePane,
 			agentReady,
 			opts,
 		)
@@ -1210,21 +1247,125 @@ func updateSmartRestartLaunchObservation(
 	}
 }
 
-// dispatchSmartRestartPrompt performs the post-launch prompt handoff through
+func resolveSmartRestartLiveLaunch(ctx context.Context, sessionName string, win, paneIndex int, agentType string) (*tmux.Pane, string, error) {
+	fallback := restartLaunchAlias(agentType)
+	var livePane *tmux.Pane
+	if panes, err := tmux.GetPanesContext(ctx, sessionName); err == nil {
+		for i := range panes {
+			if panes[i].WindowIndex == win && panes[i].Index == paneIndex {
+				p := panes[i]
+				livePane = &p
+				break
+			}
+		}
+	} else if ctx.Err() != nil {
+		return nil, "", ctx.Err()
+	}
+
+	workDir := ""
+	if livePane != nil && livePane.ID != "" {
+		if out, dirErr := tmux.DefaultClient.RunContext(ctx, "display-message", "-p", "-t", tmux.ExactTarget(livePane.ID), "#{pane_current_path}"); dirErr == nil {
+			workDir = strings.TrimSpace(out)
+		}
+	}
+
+	cfg, cfgErr := config.LoadMerged(workDir, "")
+	if cfgErr != nil || cfg == nil {
+		cfg = config.Default()
+	}
+
+	canonicalType := restartCanonicalAgentType(agentType)
+	if livePane != nil && livePane.ID != "" {
+		spec, err := tmux.ReadPaneLaunchSpecContext(ctx, livePane.ID)
+		if err != nil {
+			return livePane, "", fmt.Errorf("read pane %s launch specification: %w", livePane.ID, err)
+		}
+		if spec != nil {
+			if err := spec.ValidateReplay(canonicalType); err != nil {
+				return livePane, "", fmt.Errorf("invalid persisted launch specification for pane %s: %w", livePane.ID, err)
+			}
+			prepared, prepErr := resilience.PrepareAgentLaunchSpecInPlace(ctx, cfg, *spec, workDir, sessionName, paneIndex)
+			if prepErr != nil {
+				return livePane, "", fmt.Errorf("prepare persisted launch specification for pane %s: %w", livePane.ID, prepErr)
+			}
+			if strings.TrimSpace(prepared) == "" {
+				return livePane, "", fmt.Errorf("persisted launch specification for pane %s produced empty launch command", livePane.ID)
+			}
+			return livePane, prepared, nil
+		}
+	}
+
+	variant := ""
+	if livePane != nil {
+		variant = livePane.Variant
+	}
+	if rendered, err := restartAgentLaunchCommandWithOverride(cfg, agentType, variant, restartLaunchOverride{}); err == nil && strings.TrimSpace(rendered) != "" {
+		return livePane, rendered, nil
+	}
+	return livePane, fallback, nil
+}
+
+func sendSmartRestartLaunchViaHandoff(ctx context.Context, sessionName string, win, paneIndex int, livePane *tmux.Pane, launchCmd string) error {
+	pane := livePane
+	if pane == nil || pane.ID == "" {
+		panes, err := tmux.GetPanesContext(ctx, sessionName)
+		if err != nil {
+			return fmt.Errorf("lookup pane for private launch handoff: %w", err)
+		}
+		for i := range panes {
+			if panes[i].WindowIndex == win && panes[i].Index == paneIndex {
+				p := panes[i]
+				pane = &p
+				break
+			}
+		}
+	}
+	if pane == nil || pane.ID == "" {
+		return fmt.Errorf("launch command exceeds %d-byte typed input limit and physical pane ID is unavailable", tmux.MaxTypedLaunchCommandBytes)
+	}
+	shellPID, err := getShellPID(ctx, sessionName, win, paneIndex)
+	if (err != nil || shellPID <= 0) && pane.PID > 0 {
+		shellPID = pane.PID
+	}
+	if shellPID <= 0 {
+		return fmt.Errorf("launch command exceeds %d-byte typed input limit and pane shell PID is unavailable", tmux.MaxTypedLaunchCommandBytes)
+	}
+	guardedCtx := tmux.WithObservedPaneAgentType(ctx, *pane)
+	handoff, err := tmux.NewLaunchEnvironment(guardedCtx, nil)
+	if err != nil {
+		return fmt.Errorf("prepare private launch handoff: %w", err)
+	}
+	defer handoff.Close()
+	return handoff.SendIfCurrent(guardedCtx, pane.ID, launchCmd, true, tmux.AgentUser, shellPID)
+}
+
+// dispatchSmartRestartPromptWithPane performs the post-launch prompt handoff through
 // the canonical dispatch service. ready is explicit so the safety gate remains
 // independently testable: a dry run or failed ready gate must never actuate.
-func dispatchSmartRestartPrompt(
+func dispatchSmartRestartPromptWithPane(
 	ctx context.Context,
 	sessionName string,
 	windowIndex int,
 	paneIndex int,
 	agentType string,
+	livePane *tmux.Pane,
 	ready bool,
 	opts SmartRestartOptions,
 ) (PromptDeliveryOutcome, error) {
+	pane := tmux.Pane{
+		Index:       paneIndex,
+		WindowIndex: windowIndex,
+		Type:        restartCanonicalAgentType(agentType),
+	}
+	if livePane != nil {
+		pane = *livePane
+		if canonical := restartCanonicalAgentType(agentType); canonical != "" && canonical != agent.AgentTypeUnknown {
+			pane.Type = canonical
+		}
+	}
 	outcome := PromptDeliveryOutcome{
 		Requested: opts.Prompt != "",
-		Target:    tmux.PaneRef{WindowIndex: windowIndex, PaneIndex: paneIndex}.Physical(),
+		Target:    pane.Ref().Physical(),
 		Status:    PromptDeliveryNotAttempted,
 	}
 	if !ready || opts.DryRun || opts.Prompt == "" {
@@ -1233,6 +1374,19 @@ func dispatchSmartRestartPrompt(
 
 	dispatcher := opts.promptDispatch
 	if dispatcher == nil {
+		// Enforce destructive command safety policy before sending live follow-up prompts.
+		if guardResp, blocked, guardErr := checkSendCommandGuard(ctx, opts.Prompt, sessionName, []tmux.Pane{pane}); guardErr != nil {
+			outcome.DispatchCode = guardResp.ErrorCode
+			if blocked {
+				outcome.Status = PromptDeliveryBlocked
+				outcome.Blocked = 1
+			} else {
+				outcome.Status = PromptDeliveryFailed
+				outcome.Failed = 1
+			}
+			outcome.Error = guardErr.Error()
+			return outcome, guardErr
+		}
 		redactionConfig := redaction.DefaultConfig()
 		if configured := session.GetRedactionConfig(); configured != nil {
 			redactionConfig = *configured
@@ -1246,11 +1400,6 @@ func dispatchSmartRestartPrompt(
 		dispatcher = service
 	}
 
-	pane := tmux.Pane{
-		Index:       paneIndex,
-		WindowIndex: windowIndex,
-		Type:        restartCanonicalAgentType(agentType),
-	}
 	physicalTarget := pane.Ref().Physical()
 	result, err := dispatcher.Execute(ctx, dispatchsvc.Request{
 		Session:               sessionName,

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Dicklesworthstone/ntm/internal/config"
+	"github.com/Dicklesworthstone/ntm/internal/plugins"
 	"github.com/Dicklesworthstone/ntm/internal/pressure"
 	"github.com/Dicklesworthstone/ntm/internal/recipe"
 	"github.com/Dicklesworthstone/ntm/internal/resilience"
@@ -576,5 +577,78 @@ func TestSpawnRecipeLaunchReceiptKeepsModelOnCancellation(t *testing.T) {
 	agent, err := launchAgent(ctx, tmux.Pane{ID: "%77", WindowIndex: 2, Index: 3}, "model-receipt", "claude", 1, "/project", "unused")
 	if !errors.Is(err, context.Canceled) || agent.Ready || agent.Variant != model.ModelAlias || agent.Pane != "2.3" {
 		t.Fatalf("launch outcome lost model evidence before progress publication: %+v %v", agent, err)
+	}
+}
+
+func TestLookupSpawnRecipePlugin_PiAliasesAndQuotaUnsupported(t *testing.T) {
+	t.Parallel()
+	piPlugin := plugins.ShippedPiPlugin()
+	opts := SpawnOptions{
+		pluginDefinitions: map[string]plugins.AgentPlugin{
+			piPlugin.Name: piPlugin,
+		},
+	}
+	for _, raw := range []string{"pi", "pi-agent", "pi_agent", "PI"} {
+		got, err, ok := lookupSpawnRecipePlugin(opts, raw)
+		if err != nil || !ok || got.Name != "pi" {
+			t.Fatalf("lookupSpawnRecipePlugin(%q) = (%q, %v, %v), want (pi, nil, true)", raw, got.Name, err, ok)
+		}
+	}
+
+	prepared, err := prepareSpawnPlugins(SpawnOptions{
+		PluginAgents: map[string]PluginSpawnSpec{
+			"pi-agent": {Count: 1, Model: "sonnet"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("prepareSpawnPlugins(pi-agent): %v", err)
+	}
+	if spec, ok := prepared.PluginAgents["pi"]; !ok || spec.Count != 1 || spec.Model != "sonnet" {
+		t.Fatalf("prepareSpawnPlugins(pi-agent) = %+v, want pi count=1 model=sonnet", prepared.PluginAgents)
+	}
+
+	quotaOut, err := GetQuotaCheckForProject("pi-agent", "")
+	if err != nil || quotaOut == nil || quotaOut.Success || quotaOut.ErrorCode != ErrCodeNotImplemented || quotaOut.Provider != "pi" || quotaOut.Quota.Status != "unsupported" {
+		t.Fatalf("GetQuotaCheckForProject(pi-agent) = (%+v, %v), want NOT_IMPLEMENTED / unsupported for pi", quotaOut, err)
+	}
+	if strings.Contains(quotaOut.Hint, "(omp ends") {
+		t.Fatalf("pi quota hint should not cite omp-specific text: %q", quotaOut.Hint)
+	}
+
+	r := &recipe.Recipe{
+		Name: "pi-team",
+		Agents: []recipe.AgentSpec{
+			{Type: "pi-agent", Count: 1, Model: "recipe-model", ReasoningEffort: "low"},
+		},
+	}
+	baseOpts := SpawnOptions{
+		Preset: "pi-team",
+		PluginAgents: map[string]PluginSpawnSpec{
+			"pi": {Count: 0, Model: "override-model", ReasoningEffort: "high"},
+		},
+		pluginDefinitions: map[string]plugins.AgentPlugin{piPlugin.Name: piPlugin},
+	}
+	expanded, err := expandSpawnRecipe(baseOpts, r, testSpawnConfig())
+	if err != nil {
+		t.Fatalf("expandSpawnRecipe(pi-team): %v", err)
+	}
+	if expanded.PluginAgents["pi"].Count != 1 || expanded.PluginAgents["pi"].Model != "override-model" || expanded.PluginAgents["pi"].ReasoningEffort != "high" {
+		t.Fatalf("expanded.PluginAgents[pi] = %+v, want count=1 override-model/high", expanded.PluginAgents["pi"])
+	}
+	launches, err := renderSpawnRecipe(expanded, r, testSpawnConfig())
+	if err != nil {
+		t.Fatalf("renderSpawnRecipe(pi-team): %v", err)
+	}
+	launch := launches[spawnRecipeKey{agentType: "pi", number: 1}]
+	if !strings.Contains(launch.command, "override-model") || !strings.Contains(launch.command, "--thinking 'high'") {
+		t.Fatalf("pi recipe launch ignored caller overrides: %q", launch.command)
+	}
+	hints := spawnModelHints(testSpawnConfig(), SpawnOptions{
+		PluginAgents: map[string]PluginSpawnSpec{
+			"pi": {Count: 1, Model: "claude-sonet-4"},
+		},
+	})
+	if len(hints) == 0 {
+		t.Fatal("expected spawnModelHints did-you-mean suggestion for typoed pi model")
 	}
 }

@@ -230,3 +230,37 @@ func (e historyTestError) Error() string { return string(e) }
 func assertAnError(msg string) error {
 	return historyTestError(msg)
 }
+
+func TestBuildLivePaneTypes_MultiWindowTopology(t *testing.T) {
+	multiPanes := []tmux.Pane{
+		{ID: "%10", WindowIndex: 0, Index: 0, Type: tmux.AgentClaude},
+		{ID: "%20", WindowIndex: 1, Index: 0, Type: tmux.AgentCodex},
+	}
+	types := buildLivePaneTypes(multiPanes)
+	if types["%10"] != "claude" || types["0.0"] != "claude" {
+		t.Fatalf("window 0 pane missing expected keys: %v", types)
+	}
+	if types["%20"] != "codex" || types["1.0"] != "codex" {
+		t.Fatalf("window 1 pane missing expected keys: %v", types)
+	}
+	if _, hasBare := types["0"]; hasBare {
+		t.Fatalf("multi-window livePaneTypes must not emit ambiguous bare index '0': %v", types)
+	}
+
+	e0 := history.NewEntry("proj", []string{"0.0"}, "claude task", history.SourceCLI)
+	e1 := history.NewEntry("proj", []string{"%20"}, "codex task", history.SourceCLI)
+	if !historyEntryMatchesAgentType(*e0, "claude", types) || historyEntryMatchesAgentType(*e0, "codex", types) {
+		t.Fatalf("window 0 entry agent-type match mismatch: %v", types)
+	}
+	if !historyEntryMatchesAgentType(*e1, "codex", types) || historyEntryMatchesAgentType(*e1, "claude", types) {
+		t.Fatalf("window 1 entry agent-type match mismatch: %v", types)
+	}
+
+	singlePanes := []tmux.Pane{
+		{ID: "%30", WindowIndex: 0, Index: 1, Type: tmux.AgentClaude},
+	}
+	singleTypes := buildLivePaneTypes(singlePanes)
+	if singleTypes["1"] != "claude" || singleTypes["0.1"] != "claude" || singleTypes["%30"] != "claude" {
+		t.Fatalf("single-window livePaneTypes missing legacy bare/canonical/ID keys: %v", singleTypes)
+	}
+}

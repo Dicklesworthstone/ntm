@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -75,12 +76,25 @@ type PromptHistory struct {
 // SessionDir returns the path to the session-specific directory.
 // Creates the directory if it doesn't exist.
 func SessionDir(sessionName string) (string, error) {
+	sanitized := strings.TrimSpace(sanitizeFilename(sessionName))
+	if sessionName != "" && sanitized == "" {
+		return "", fmt.Errorf("invalid session name %q", sessionName)
+	}
+	if sanitized == "." || sanitized == ".." || strings.ContainsRune(sanitized, 0) {
+		return "", fmt.Errorf("session name cannot be '.' or '..'")
+	}
+
 	ntmDir, err := util.NTMDir()
 	if err != nil {
 		return "", err
 	}
 
-	dir := filepath.Join(ntmDir, "sessions", sanitizeFilename(sessionName))
+	sessionsRoot := filepath.Join(ntmDir, "sessions")
+	dir := filepath.Join(sessionsRoot, sanitized)
+	rel, err := filepath.Rel(sessionsRoot, dir)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return "", fmt.Errorf("invalid session directory %q", sessionName)
+	}
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return "", fmt.Errorf("failed to create session directory: %w", err)
 	}
@@ -99,7 +113,7 @@ func promptsFilePath(sessionName string) (string, error) {
 
 // SavePrompt saves a prompt to the session's prompt history.
 func SavePrompt(entry PromptEntry) error {
-	if entry.Session == "" {
+	if strings.TrimSpace(entry.Session) == "" {
 		return fmt.Errorf("session name is required")
 	}
 
