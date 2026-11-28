@@ -1,7 +1,9 @@
 package tmux
 
 import (
+	"os"
 	"os/exec"
+	"runtime"
 	"testing"
 	"time"
 
@@ -125,5 +127,61 @@ func TestPaneProcessStartedRecognizesNonInteractiveShellAndRejectsIdleShell(t *t
 	idle := Pane{ID: "%12", Command: "sh", PID: bare.Process.Pid}
 	if paneProcessStarted(idle) {
 		t.Fatalf("paneProcessStarted(%+v) = true, want false for idle interactive shell", idle)
+	}
+}
+
+// A shell with a surviving child but no observable terminal owner must never
+// be authorized as an agent input target. Otherwise a transient /proc or
+// native process-table failure can turn a --robot-send into shell commands.
+// IdleShell retains its conservative shell-launch semantics: the same unknown
+// observation is still busy rather than an invitation to start another agent.
+func TestAgentCLIDeadRefusesUnobservableInteractiveShellWithLiveChild(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("requires Unix shell process observations")
+	}
+	shell := exec.Command("sh", "-i")
+	process.DetachControllingTerminal(shell)
+	stdin, err := shell.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := shell.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		for _, pid := range process.GetChildPIDs(shell.Process.Pid, 16) {
+			if child, findErr := os.FindProcess(pid); findErr == nil {
+				_ = child.Kill()
+				_ = child.Release()
+			}
+		}
+		_ = stdin.Close()
+		_ = shell.Process.Kill()
+		_, _ = shell.Process.Wait()
+	})
+	if _, err := stdin.Write([]byte("sleep 30 &\n")); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for !shellHasLiveDescendant(shell.Process.Pid, 4, 0) {
+		if time.Now().After(deadline) {
+			t.Fatal("interactive shell did not start the background job")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	tpgid, _, _, observed := process.SessionTerminalForeground(shell.Process.Pid)
+	if observed && tpgid > 0 {
+		t.Skip("fixture unexpectedly acquired a controlling terminal")
+	}
+	pane := Pane{ID: "%unknown-tty", Type: AgentCodex, Command: "sh", PID: shell.Process.Pid}
+	if pane.IdleShell() {
+		t.Fatal("shell readiness must still be conservative while a child runs")
+	}
+	if !pane.AgentCLIDead() {
+		t.Fatal("unobservable terminal owner granted agent input despite a live background job")
+	}
+	pane.Type = AgentUser
+	if pane.AgentCLIDead() {
+		t.Fatal("an explicitly user-typed shell must remain available for shell input")
 	}
 }
