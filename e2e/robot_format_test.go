@@ -1270,6 +1270,48 @@ func TestGuardAwareTMUXScriptRefusesDirectRealTMUXCalls(t *testing.T) {
 `)
 }
 
+func TestE2ERedirectedBeadsWorkspaceDispatch(t *testing.T) {
+	CommonE2EPrerequisites(t)
+	SetupHermeticE2EEnv(t)
+	for _, tool := range []string{"br", "bv"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s is required for redirected Beads dispatch: %v", tool, err)
+		}
+	}
+	fixture := newRobotProcessFixture(t, "redirect")
+	// Seed the tracker outside the session project, like a shared Beads checkout.
+	tracker := *fixture
+	tracker.projectDir = t.TempDir()
+	beadID := prepareBulkAssignBeads(t, &tracker, 1)[0]
+	runRobotFixtureTool(t, &tracker, defaultRunTimeout, "br", "sync", "--flush-only")
+	trackerBeads := filepath.Join(tracker.projectDir, ".beads")
+	local := filepath.Join(fixture.projectDir, ".beads")
+	if err := os.Mkdir(local, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(local, "redirect"), []byte(trackerBeads+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(local, "issues.jsonl"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := mergeRobotProcessEnv(fixture.env, map[string]string{"BEADS_DB": filepath.Join(trackerBeads, "beads.db")})
+	assign := runBuiltRobotProcess(t, fixture.ntmPath, fixture.projectDir, env,
+		"--robot-format=json", "--robot-assign="+fixture.session)
+	var plan robot.AssignOutput
+	decodeSingleRobotJSON(t, assign.stdout, &plan)
+	if assign.exitCode != 0 || !plan.Success || plan.Summary.ReadyBeads != 1 {
+		t.Fatalf("expected the redirected tracker to supply one ready bead: stdout=%s stderr=%s", assign.stdout, assign.stderr)
+	}
+	restart := runBuiltRobotProcess(t, fixture.ntmPath, fixture.projectDir, env,
+		"--robot-format=json", "--robot-restart-pane="+fixture.session, "--panes=0", "--restart-bead="+beadID, "--dry-run")
+	var preview robot.RestartPaneOutput
+	decodeSingleRobotJSON(t, restart.stdout, &preview)
+	if restart.exitCode != 0 || !preview.Success || !preview.DryRun || preview.BeadAssigned != beadID {
+		t.Fatalf("expected dry-run authorization for %s: stdout=%s stderr=%s", beadID, restart.stdout, restart.stderr)
+	}
+}
+
 func TestE2EAtomicRestartBeadPolicyAndDurabilityBuiltProcess(t *testing.T) {
 	CommonE2EPrerequisites(t)
 	fixture := newRobotProcessFixture(t, "atomic-restart-bead")

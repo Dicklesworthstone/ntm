@@ -166,6 +166,109 @@ func TestCaptureTracksContentNotMtime(t *testing.T) {
 	}
 }
 
+func writeRedirect(t *testing.T, beadsDir, target string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(beadsDir, "redirect"), []byte(target), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCaptureRedirectKeepsProjectCheckoutAndReadsTarget(t *testing.T) {
+	project, shadow := trackerFixture(t)
+	gitFixture(t, project, "init", "--quiet")
+	if err := os.WriteFile(shadow, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	middle := filepath.Join(project, "intermediate", ".beads")
+	if err := os.MkdirAll(middle, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeRedirect(t, filepath.Dir(shadow), "../intermediate/.beads\n")
+	_, export := trackerFixture(t)
+	writeRedirect(t, middle, filepath.Dir(export)+"\n")
+	writeRedirect(t, filepath.Dir(export), ".")
+
+	snapshot, err := Read(t.Context(), project, Policy{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantPath, err := filepath.EvalSymlinks(export)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantProject, err := filepath.EvalSymlinks(project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := snapshot.Identity
+	if id.JSONLPath != wantPath || id.ProjectDir != wantProject || !strings.HasPrefix(id.HeadSHA, "unborn:") || snapshot.issues["a"].Status != "open" {
+		t.Fatalf("redirected work source = %+v, issues = %v", id, snapshot.issues)
+	}
+
+	// Even identical export bytes in another tracker cannot authorize a
+	// projection saved against this one.
+	_, other := trackerFixture(t)
+	writeRedirect(t, middle, filepath.Dir(other))
+	if err := Validate(t.Context(), id); !errors.Is(err, ErrStale) || errors.Is(err, ErrSourceChanged) {
+		t.Fatalf("changed redirect target should invalidate the saved receipt: %v", err)
+	}
+}
+
+func TestCaptureRedirectWithoutExportIgnoresShadow(t *testing.T) {
+	project, shadow := trackerFixture(t)
+	target := filepath.Join(t.TempDir(), "_beads")
+	if err := os.Mkdir(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeRedirect(t, filepath.Dir(shadow), target)
+	if got := captureFixture(t, project); got.Bound() {
+		t.Fatalf("DB-only target claimed JSONL provenance: %+v", got)
+	}
+	writeRedirect(t, filepath.Dir(shadow), "  \n")
+	if got := captureFixture(t, project); !got.Bound() {
+		t.Fatal("empty redirect should use the local export")
+	}
+}
+
+func TestCaptureInvalidRedirectRefusesLocalExport(t *testing.T) {
+	project, shadow := trackerFixture(t)
+	dir := filepath.Dir(shadow)
+	_, other := trackerFixture(t)
+	writeRedirect(t, filepath.Dir(other), dir)
+	for name, target := range map[string]string{
+		"cycle":        filepath.Dir(other),
+		"missing":      filepath.Join(project, "absent", ".beads"),
+		"non-storage":  project,
+		"file":         shadow,
+		"too large":    strings.Repeat("x", 4097),
+		"invalid text": "\xff",
+	} {
+		t.Run(name, func(t *testing.T) {
+			writeRedirect(t, dir, target)
+			if got, err := Capture(t.Context(), project); err == nil || got.Bound() {
+				t.Fatalf("invalid route bound to %+v, err=%v", got, err)
+			}
+		})
+	}
+}
+
+func TestCaptureRedirectHopLimit(t *testing.T) {
+	project, source := trackerFixture(t)
+	for range 10 {
+		_, next := trackerFixture(t)
+		writeRedirect(t, filepath.Dir(source), filepath.Dir(next))
+		source = next
+	}
+	if !captureFixture(t, project).Bound() {
+		t.Fatal("ten-hop redirect lost the terminal export")
+	}
+	_, extra := trackerFixture(t)
+	writeRedirect(t, filepath.Dir(source), filepath.Dir(extra))
+	if got, err := Capture(t.Context(), project); err == nil || got.Bound() {
+		t.Fatalf("overlong route bound to %+v, err=%v", got, err)
+	}
+}
+
 func TestCaptureBindsHeadAndAllowsDirtyWork(t *testing.T) {
 	dir, path := trackerFixture(t)
 	gitFixture(t, dir, "init", "--quiet")
@@ -265,9 +368,16 @@ func TestCaptureClassifiesObservedSourceChanges(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("fake Git probe uses a POSIX shell")
 	}
-	for _, mode := range []string{"replace", "head", "missing", "invalid-head"} {
+	for _, mode := range []string{"replace", "head", "missing", "invalid-head", "retarget"} {
 		t.Run(mode, func(t *testing.T) {
 			dir, tracker := trackerFixture(t)
+			if mode == "retarget" {
+				_, first := trackerFixture(t)
+				_, second := trackerFixture(t)
+				writeRedirect(t, filepath.Dir(tracker), filepath.Dir(first))
+				t.Setenv("NTM_CAPTURE_REDIRECT", filepath.Join(filepath.Dir(tracker), "redirect"))
+				t.Setenv("NTM_CAPTURE_NEW_TARGET", filepath.Dir(second))
+			}
 			if err := os.Mkdir(filepath.Join(dir, ".git"), 0o700); err != nil {
 				t.Fatal(err)
 			}
@@ -282,6 +392,7 @@ if [ ! -e "$NTM_CAPTURE_PROBE" ]; then
       printf '{"id":"new","status":"open"}\n' > "$NTM_CAPTURE_TRACKER"
       ;;
     missing) mv "$NTM_CAPTURE_TRACKER" "$NTM_CAPTURE_TRACKER.saved" ;;
+    retarget) printf '%s\n' "$NTM_CAPTURE_NEW_TARGET" > "$NTM_CAPTURE_REDIRECT" ;;
     invalid-head) printf 'invalid-head\n'; exit 0 ;;
   esac
 elif [ "$NTM_CAPTURE_MODE" = head ]; then

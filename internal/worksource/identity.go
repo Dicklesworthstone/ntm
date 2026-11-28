@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // ErrChanged means a projection cannot be attributed to one source revision.
@@ -61,6 +62,91 @@ func (i Identity) Verify(current Identity) error {
 
 const maxTrackerBytes int64 = 64 << 20
 const gitProbeTimeout = 2 * time.Second
+
+// trackerDir follows br's directory redirects without consulting the process
+// environment or walking up out of the selected project. A missing local
+// workspace is valid for Capture, but an explicit route must resolve.
+func trackerDir(root string) (string, error) {
+	dir := filepath.Join(root, ".beads")
+	seen := make(map[string]bool)
+	for {
+		target, err := readRedirect(filepath.Join(dir, "redirect"))
+		if err != nil {
+			return "", fmt.Errorf("resolve Beads redirect in %s: %w", dir, err)
+		}
+		if target == "" {
+			break
+		}
+		if len(seen) >= 10 {
+			return "", fmt.Errorf("Beads redirect chain from %s exceeds 10 hops", root)
+		}
+		if len(seen) == 0 {
+			dir, err = filepath.EvalSymlinks(dir)
+			if err != nil {
+				return "", fmt.Errorf("resolve Beads directory: %w", err)
+			}
+		}
+		seen[dir] = true
+		if !filepath.IsAbs(target) {
+			// Preserve ".." until EvalSymlinks has resolved preceding links.
+			target = dir + string(filepath.Separator) + target
+		}
+		next, err := filepath.EvalSymlinks(target)
+		if err != nil {
+			return "", fmt.Errorf("resolve Beads redirect target %q: %w", target, err)
+		}
+		if next == dir {
+			break
+		}
+		if seen[next] {
+			return "", fmt.Errorf("Beads redirect loop at %s", next)
+		}
+		dir = next
+	}
+	if len(seen) > 0 {
+		info, err := os.Stat(dir)
+		if err != nil {
+			return "", fmt.Errorf("inspect Beads redirect target: %w", err)
+		}
+		if !info.IsDir() || (filepath.Base(dir) != ".beads" && filepath.Base(dir) != "_beads") {
+			return "", fmt.Errorf("Beads redirect target must be a .beads or _beads directory: %s", dir)
+		}
+	}
+	return dir, nil
+}
+
+func readRedirect(path string) (string, error) {
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		info, err = os.Stat(path)
+		if err != nil {
+			return "", err
+		}
+	}
+	const maxBytes = 4096 // br's maximum redirect file size
+	if !info.Mode().IsRegular() || info.Size() > maxBytes {
+		return "", errors.New("redirect must be a regular file no larger than 4096 bytes")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return "", err
+	}
+	if len(b) > maxBytes || !utf8.Valid(b) {
+		return "", errors.New("redirect must contain at most 4096 bytes of UTF-8 text")
+	}
+	return strings.TrimSpace(string(b)), nil
+}
 
 // ResolveBeadsProjectDir validates an explicit workspace without walking up to
 // an ancestor's tracker. Guarded claims and completion evidence must retain the
@@ -132,7 +218,14 @@ func Capture(ctx context.Context, projectDir string) (Identity, error) {
 	if err != nil {
 		return Identity{}, fmt.Errorf("resolve work source: %w", err)
 	}
-	path := filepath.Join(root, ".beads", "issues.jsonl")
+	if resolved, resolveErr := filepath.EvalSymlinks(root); resolveErr == nil {
+		root = resolved
+	}
+	dir, err := trackerDir(root)
+	if err != nil {
+		return Identity{}, err
+	}
+	path := filepath.Join(dir, "issues.jsonl")
 	info, err := os.Lstat(path)
 	if os.IsNotExist(err) {
 		return Identity{}, nil
@@ -154,9 +247,6 @@ func Capture(ctx context.Context, projectDir string) (Identity, error) {
 	}
 	if !info.Mode().IsRegular() || info.Size() > maxTrackerBytes {
 		return Identity{}, errors.New("work tracker must be a regular file no larger than 64 MiB")
-	}
-	if resolved, resolveErr := filepath.EvalSymlinks(root); resolveErr == nil {
-		root = resolved
 	}
 	path, err = filepath.EvalSymlinks(path)
 	if err != nil {
@@ -190,7 +280,14 @@ func Capture(ctx context.Context, projectDir string) (Identity, error) {
 	if err != nil {
 		return Identity{}, fmt.Errorf("stat work tracker after read: %w", err)
 	}
-	current, err := os.Stat(filepath.Join(root, ".beads", "issues.jsonl"))
+	currentDir, err := trackerDir(root)
+	if err != nil {
+		return Identity{}, stale(nil, nil, "resolve tracker after source capture", err)
+	}
+	if dir != currentDir {
+		return Identity{}, stale(nil, nil, "Beads redirect target changed during source capture", nil)
+	}
+	current, err := os.Stat(filepath.Join(currentDir, "issues.jsonl"))
 	if err != nil {
 		return Identity{}, stale(nil, nil, "inspect tracker after source capture", err)
 	}
