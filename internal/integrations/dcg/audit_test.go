@@ -10,6 +10,7 @@ import (
 )
 
 func TestNewAuditLogger(t *testing.T) {
+	t.Parallel()
 	tmpDir := t.TempDir()
 	logPath := filepath.Join(tmpDir, "test-dcg-audit.jsonl")
 
@@ -33,6 +34,7 @@ func TestNewAuditLogger(t *testing.T) {
 }
 
 func TestAuditLogger_LogBlocked(t *testing.T) {
+	t.Parallel()
 	tmpDir := t.TempDir()
 	logPath := filepath.Join(tmpDir, "test-dcg-audit.jsonl")
 
@@ -102,6 +104,7 @@ func TestAuditLogger_LogBlocked(t *testing.T) {
 }
 
 func TestAuditLogger_Rotation(t *testing.T) {
+	t.Parallel()
 	tmpDir := t.TempDir()
 	logPath := filepath.Join(tmpDir, "test-dcg-audit.jsonl")
 
@@ -144,6 +147,7 @@ func TestAuditLogger_Rotation(t *testing.T) {
 }
 
 func TestAuditLogger_ConcurrentLogging(t *testing.T) {
+	t.Parallel()
 	tmpDir := t.TempDir()
 	logPath := filepath.Join(tmpDir, "test-dcg-audit.jsonl")
 
@@ -155,10 +159,15 @@ func TestAuditLogger_ConcurrentLogging(t *testing.T) {
 		t.Fatalf("NewAuditLogger() error = %v", err)
 	}
 
-	// Concurrent logging from multiple goroutines
+	// Concurrent logging from multiple goroutines. Under -short use 10 entries per
+	// goroutine (100 real concurrent fsyncs) to avoid saturating ext4 fsync
+	// queues during full-suite parallel runs while keeping full 1,000 in non-short.
 	var wg sync.WaitGroup
 	numGoroutines := 10
 	numEntries := 100
+	if testing.Short() {
+		numEntries = 10
+	}
 
 	for i := 0; i < numGoroutines; i++ {
 		wg.Add(1)
@@ -209,6 +218,7 @@ func TestAuditLogger_ConcurrentLogging(t *testing.T) {
 }
 
 func TestAuditLogger_ClosedLogger(t *testing.T) {
+	t.Parallel()
 	tmpDir := t.TempDir()
 	logPath := filepath.Join(tmpDir, "test-dcg-audit.jsonl")
 
@@ -238,6 +248,7 @@ func TestAuditLogger_ClosedLogger(t *testing.T) {
 }
 
 func TestDefaultAuditLoggerConfig(t *testing.T) {
+	t.Parallel()
 	config := DefaultAuditLoggerConfig()
 
 	if config.Path == "" {

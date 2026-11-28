@@ -2,7 +2,6 @@ package swarm
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -137,32 +136,24 @@ func TestBatchLaunchResult(t *testing.T) {
 	}
 }
 
-// GetPaneTarget asks the LIVE tmux server for the session's first window
-// index and only falls back to 1 when the session does not exist. Asserting
-// "test:1.1" therefore depended on no real session named "test" being present
-// on the developer's machine — and a swarm session with window index 0 makes
-// it fail with "test:0.1" (ntm-143s). The session names below carry a
-// per-run-unique suffix so the fallback path is exercised deterministically,
-// and the pure formatter is asserted separately.
-func TestGetPaneTargetFallsBackForUnknownSession(t *testing.T) {
-	unique := fmt.Sprintf("ntm-absent-%d-%d", os.Getpid(), time.Now().UnixNano())
-
+func TestGetPaneTargetWithWindow(t *testing.T) {
 	tests := []struct {
 		session  string
+		window   int
 		pane     int
 		expected string
 	}{
-		{unique, 1, unique + ":1.1"},
-		{unique + "-b", 5, unique + "-b:1.5"},
-		{unique + "-c", 10, unique + "-c:1.10"},
+		{"proj", 0, 1, "proj:0.1"},
+		{"proj-b", 1, 5, "proj-b:1.5"},
+		{"proj-c", 2, 10, "proj-c:2.10"},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.expected, func(t *testing.T) {
-			result := GetPaneTarget(tt.session, tt.pane)
+			result := GetPaneTargetWithWindow(tt.session, tt.window, tt.pane)
 			if result != tt.expected {
-				t.Errorf("GetPaneTarget(%q, %d) = %q, want %q",
-					tt.session, tt.pane, result, tt.expected)
+				t.Errorf("GetPaneTargetWithWindow(%q, %d, %d) = %q, want %q",
+					tt.session, tt.window, tt.pane, result, tt.expected)
 			}
 		})
 	}

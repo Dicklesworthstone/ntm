@@ -1,6 +1,7 @@
 package plugins
 
 import (
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -76,6 +77,20 @@ type agentConfigFile struct {
 	Agent AgentPlugin `toml:"agent"`
 }
 
+const maxPluginFileBytes = 1 << 20 // 1 MiB cap for agent plugin TOML files
+
+func resolvePluginPath(candidate string) (string, error) {
+	candAbs, err := filepath.Abs(candidate)
+	if err != nil {
+		return "", err
+	}
+	resolved, err := filepath.EvalSymlinks(candAbs)
+	if err != nil {
+		return "", err
+	}
+	return resolved, nil
+}
+
 // LoadAgentPlugins scans the given directory for .toml files and loads them.
 func LoadAgentPlugins(dir string) ([]AgentPlugin, error) {
 	var plugins []AgentPlugin
@@ -91,8 +106,29 @@ func LoadAgentPlugins(dir string) ([]AgentPlugin, error) {
 	for _, entry := range entries {
 		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".toml") {
 			path := filepath.Join(dir, entry.Name())
+			resolved, err := resolvePluginPath(path)
+			if err != nil {
+				log.Printf("plugins: skipping unsafe plugin %s: %v", entry.Name(), err)
+				continue
+			}
+			info, err := os.Stat(resolved)
+			if err != nil || !info.Mode().IsRegular() || info.Size() > maxPluginFileBytes {
+				log.Printf("plugins: skipping non-regular or oversized plugin %s", entry.Name())
+				continue
+			}
+			f, err := os.Open(resolved)
+			if err != nil {
+				log.Printf("plugins: failed to open plugin %s: %v", entry.Name(), err)
+				continue
+			}
+			data, readErr := io.ReadAll(io.LimitReader(f, maxPluginFileBytes+1))
+			_ = f.Close()
+			if readErr != nil || len(data) > maxPluginFileBytes {
+				log.Printf("plugins: failed to read plugin %s: %v", entry.Name(), readErr)
+				continue
+			}
 			var cfg agentConfigFile
-			if _, err := toml.DecodeFile(path, &cfg); err != nil {
+			if _, err := toml.Decode(string(data), &cfg); err != nil {
 				log.Printf("plugins: failed to parse plugin %s: %v", entry.Name(), err)
 				continue
 			}
@@ -128,7 +164,7 @@ func ShippedPiPlugin() AgentPlugin {
 	p.Command = "pi{{if .Model}} --model {{shellQuote .Model}}{{end}}{{if .ReasoningEffort}} --thinking {{shellQuote .ReasoningEffort}}{{end}}{{if .SystemPromptFile}} --append-system-prompt {{shellQuote .SystemPromptFile}}{{end}}"
 	p.Description = "pi coding agent (N[:model[:effort]])"
 	p.Readiness.IdlePatterns = []string{`^\s*─{4,}\s*$`, `^\s*─+\s*[↑↓]\s*[1-9][0-9]*\s+more\s*─+\s*$`}
-	p.Readiness.WorkingPatterns = []string{`^\s*─+\s*[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏].*─+\s*$`}
+	p.Readiness.WorkingPatterns = []string{`^\s*─+\s*[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏].*─*\s*$`}
 	return p
 }
 

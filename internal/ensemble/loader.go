@@ -60,15 +60,17 @@ func (l *ModeLoader) Load() (*ModeCatalog, error) {
 	}
 
 	// Layer user modes
-	userPath := filepath.Join(l.UserConfigDir, "modes.toml")
-	if err := l.mergeFromFile(merged, userPath, "user"); err != nil {
-		return nil, fmt.Errorf("user modes (%s): %w", userPath, err)
+	if strings.TrimSpace(l.UserConfigDir) != "" {
+		userPath := filepath.Join(l.UserConfigDir, "modes.toml")
+		if err := l.mergeFromFile(merged, "", userPath, "user"); err != nil {
+			return nil, fmt.Errorf("user modes (%s): %w", userPath, err)
+		}
 	}
 
 	// Layer project modes (highest precedence)
-	if l.ProjectDir != "" {
+	if strings.TrimSpace(l.ProjectDir) != "" {
 		projectPath := filepath.Join(l.ProjectDir, ".ntm", "modes.toml")
-		if err := l.mergeFromFile(merged, projectPath, "project"); err != nil {
+		if err := l.mergeFromFile(merged, l.ProjectDir, projectPath, "project"); err != nil {
 			return nil, fmt.Errorf("project modes (%s): %w", projectPath, err)
 		}
 	}
@@ -84,8 +86,19 @@ func (l *ModeLoader) Load() (*ModeCatalog, error) {
 
 // mergeFromFile reads a TOML modes file and merges entries into the map.
 // Missing files are silently skipped. Invalid content returns an error.
-func (l *ModeLoader) mergeFromFile(merged map[string]ReasoningMode, path, source string) error {
-	data, err := os.ReadFile(path)
+func (l *ModeLoader) mergeFromFile(merged map[string]ReasoningMode, rootDir, path, source string) error {
+	targetPath := path
+	if strings.TrimSpace(rootDir) != "" {
+		resolved, err := resolveContainedEnsemblePath(rootDir, path)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return fmt.Errorf("read file: %w", err)
+		}
+		targetPath = resolved
+	}
+	data, err := readBoundedRegularEnsembleFile(targetPath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil // missing is fine

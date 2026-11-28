@@ -139,10 +139,13 @@ func FileContextBlock(specs []FileSpec) (string, error) {
 	totalSize := 0
 
 	for _, spec := range specs {
-		// Check file size first (if no line range)
+		// Check file type & size first (if no line range)
 		info, err := os.Stat(spec.Path)
 		if err != nil {
 			return "", fmt.Errorf("stat %s: %w", spec.Path, err)
+		}
+		if !info.Mode().IsRegular() {
+			return "", fmt.Errorf("file %s is not a regular file", spec.Path)
 		}
 
 		hasRange := spec.StartLine > 0 || spec.EndLine > 0
@@ -224,12 +227,21 @@ func readFileRange(spec FileSpec) (string, error) {
 		return strings.TrimSuffix(string(content), "\n"), nil
 	}
 
-	// Read line range using bufio.Scanner to handle long lines gracefully
+	// Read line range using bufio.Scanner to handle long lines gracefully,
+	// bounding total scanned bytes so huge files/offsets cannot exhaust I/O or CPU.
+	const maxRangeScanBytes = 16 * MaxFileSize
+	limitedReader := &io.LimitedReader{R: f, N: maxRangeScanBytes + 1}
 	var sb strings.Builder
-	scanner := bufio.NewScanner(f)
+	scanner := bufio.NewScanner(limitedReader)
 	// Set max token size to MaxFileSize (1MB) to prevent OOM on single huge line
 	buf := make([]byte, 64*1024)
 	scanner.Buffer(buf, MaxFileSize)
+	var consumedBytes int64
+	scanner.Split(func(data []byte, atEOF bool) (advance int, token []byte, err error) {
+		advance, token, err = bufio.ScanLines(data, atEOF)
+		consumedBytes += int64(advance)
+		return advance, token, err
+	})
 
 	lineNum := 0
 	startLine := spec.StartLine
@@ -238,10 +250,15 @@ func readFileRange(spec FileSpec) (string, error) {
 	}
 
 	first := true
+	reachedEnd := false
 	for scanner.Scan() {
+		if consumedBytes > maxRangeScanBytes {
+			return "", fmt.Errorf("file %s exceeds %d-byte range scan limit", spec.Path, maxRangeScanBytes)
+		}
 		lineNum++
 		if lineNum >= startLine {
 			if spec.EndLine > 0 && lineNum > spec.EndLine {
+				reachedEnd = true
 				break
 			}
 			if !first {
@@ -253,11 +270,18 @@ func readFileRange(spec FileSpec) (string, error) {
 			}
 			sb.WriteString(text)
 			first = false
+			if spec.EndLine > 0 && lineNum == spec.EndLine {
+				reachedEnd = true
+				break
+			}
 		}
 	}
 
 	if err := scanner.Err(); err != nil {
 		return "", fmt.Errorf("scanning file: %w", err)
+	}
+	if !reachedEnd && (consumedBytes > maxRangeScanBytes || limitedReader.N == 0) {
+		return "", fmt.Errorf("file %s exceeds %d-byte range scan limit", spec.Path, maxRangeScanBytes)
 	}
 
 	return sb.String(), nil

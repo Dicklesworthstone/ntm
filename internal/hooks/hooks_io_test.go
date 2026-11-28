@@ -314,6 +314,7 @@ command = "echo test"
 
 func TestLoadAllCommandHooks_InvalidMainConfigPropagatesError(t *testing.T) {
 	xdg := t.TempDir()
+	t.Setenv("NTM_CONFIG", "")
 	t.Setenv("XDG_CONFIG_HOME", xdg)
 	t.Setenv("HOME", filepath.Join(xdg, "home"))
 
@@ -327,9 +328,9 @@ func TestLoadAllCommandHooks_InvalidMainConfigPropagatesError(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, err := LoadAllCommandHooks()
+	_, err := LoadAllCommandHooksWithMainConfig("")
 	if err == nil {
-		t.Fatal("expected error for invalid main config in LoadAllCommandHooks")
+		t.Fatal("expected error for invalid main config in LoadAllCommandHooksWithMainConfig")
 	}
 	if got := err.Error(); !strings.Contains(got, "parsing main config") {
 		t.Fatalf("expected parsing main config error, got %q", got)

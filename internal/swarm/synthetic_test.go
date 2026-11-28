@@ -715,3 +715,17 @@ func TestNonNegativeIntDelta(t *testing.T) {
 		t.Fatalf("nonNegativeIntDelta(10,15) = %d, want 5", got)
 	}
 }
+
+func TestValidateSyntheticScenario_EnforcesUpperBounds(t *testing.T) {
+	t.Parallel()
+	cases := []SyntheticScenario{
+		{PaneCount: MaxSyntheticPaneCount + 1, CommandCount: 1, OutputLinesPerCommand: 1, Patterns: defaultSyntheticPatterns},
+		{PaneCount: 1, CommandCount: MaxSyntheticCommandCount + 1, OutputLinesPerCommand: 1, Patterns: defaultSyntheticPatterns},
+		{PaneCount: 200, CommandCount: 500, OutputLinesPerCommand: 1, Patterns: defaultSyntheticPatterns},
+	}
+	for _, sc := range cases {
+		if err := validateSyntheticScenario(sc); err == nil {
+			t.Errorf("validateSyntheticScenario(%+v) = nil, want upper-bound error", sc)
+		}
+	}
+}

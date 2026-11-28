@@ -10,6 +10,13 @@ import (
 )
 
 func TestGeminiUsageDiscoveryBound(t *testing.T) {
+	if geminiUsageDiscoveryLimit != 4096 {
+		t.Fatalf("default geminiUsageDiscoveryLimit = %d, want 4096", geminiUsageDiscoveryLimit)
+	}
+	origLimit := geminiUsageDiscoveryLimit
+	geminiUsageDiscoveryLimit = 140
+	t.Cleanup(func() { geminiUsageDiscoveryLimit = origLimit })
+
 	home, cwd := t.TempDir(), t.TempDir()
 	dir := filepath.Join(home, ".gemini", "tmp", geminiProjectHash(cwd), "chats")
 	if err := os.MkdirAll(dir, 0700); err != nil {

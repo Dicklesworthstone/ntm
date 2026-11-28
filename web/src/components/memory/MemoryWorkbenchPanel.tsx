@@ -52,7 +52,8 @@ export interface MemoryOutcomeResponse extends ApiEnvelope {
 
 export interface CASSInsightBucket {
   key: string;
-  doc_count: number;
+  count?: number;
+  doc_count?: number;
 }
 
 export interface CASSInsightsResponse extends ApiEnvelope {
@@ -143,6 +144,9 @@ export function MemoryWorkbenchPanel({
             timestamp?: string;
             agent?: string;
             workspace?: string;
+            title?: string;
+            path?: string;
+            message_count?: number;
             summary?: string;
             source_path?: string;
           }>;
@@ -160,11 +164,22 @@ export function MemoryWorkbenchPanel({
   const cassPreviewMutation = useMutation({
     mutationFn: (docPath: string) =>
       apiFetch<
-        ApiEnvelope & { path?: string; content?: string; preview?: string }
+        ApiEnvelope & {
+          path?: string;
+          source_path?: string;
+          title?: string;
+          content?: string;
+          snippet?: string;
+          preview?: string;
+        }
       >(`/api/v1/cass/preview?path=${encodeURIComponent(docPath)}`),
     onSuccess: (res) => {
       setCassPreviewData(
-        res.content || res.preview || JSON.stringify(res, null, 2)
+        res.content ||
+          res.snippet ||
+          res.preview ||
+          res.title ||
+          JSON.stringify(res, null, 2)
       );
       setCassPreviewError(null);
     },
@@ -180,12 +195,34 @@ export function MemoryWorkbenchPanel({
       const res = await apiFetch<MemoryPrivacyResponse>(
         "/api/v1/memory/privacy"
       );
-      if (typeof res.enabled === "boolean") {
-        setPrivacyEnabled(res.enabled);
+      const raw = res as Record<string, unknown>;
+      const nestedData =
+        raw.data && typeof raw.data === "object"
+          ? (raw.data as Record<string, unknown>)
+          : undefined;
+      const crossAgent =
+        nestedData?.crossAgent && typeof nestedData.crossAgent === "object"
+          ? (nestedData.crossAgent as Record<string, unknown>)
+          : undefined;
+      const resolvedEnabled =
+        typeof res.enabled === "boolean"
+          ? res.enabled
+          : typeof crossAgent?.enabled === "boolean"
+            ? crossAgent.enabled
+            : undefined;
+      if (typeof resolvedEnabled === "boolean") {
+        setPrivacyEnabled(resolvedEnabled);
       }
-      if (Array.isArray(res.agents)) {
+      const resolvedAgents = Array.isArray(res.agents)
+        ? res.agents
+        : Array.isArray(crossAgent?.agents)
+          ? crossAgent.agents
+          : undefined;
+      if (resolvedAgents) {
         setPrivacyAgentsInput(
-          res.agents.filter((a): a is string => typeof a === "string").join(", ")
+          resolvedAgents
+            .filter((a): a is string => typeof a === "string")
+            .join(", ")
         );
       }
       return res;
@@ -788,7 +825,7 @@ export function MemoryWorkbenchPanel({
                             {bucket.key}
                           </span>
                           <span className="font-semibold text-gray-900 dark:text-white">
-                            {bucket.doc_count}
+                            {bucket.count ?? bucket.doc_count ?? 0}
                           </span>
                         </li>
                       ))}
@@ -821,7 +858,7 @@ export function MemoryWorkbenchPanel({
                               {bucket.key}
                             </span>
                             <span className="shrink-0 font-semibold text-gray-900 dark:text-white">
-                              {bucket.doc_count}
+                              {bucket.count ?? bucket.doc_count ?? 0}
                             </span>
                           </li>
                         ))}
@@ -1063,11 +1100,20 @@ export function MemoryWorkbenchPanel({
             </div>
             {(cassTimelineQuery.data.entries ?? []).map((item, idx) => (
               <div
-                key={`${item.source_path || idx}`}
+                key={`${item.path || item.source_path || idx}`}
                 className="font-mono text-gray-700 dark:text-gray-300"
               >
                 [{item.agent || "agent"}]{" "}
-                {item.summary || item.source_path || item.timestamp || "entry"}
+                {item.title ||
+                  item.summary ||
+                  item.path ||
+                  item.source_path ||
+                  item.timestamp ||
+                  "entry"}
+                {typeof item.message_count === "number"
+                  ? ` (${item.message_count} msgs)`
+                  : ""}
+                {item.path && item.title ? ` · ${item.path}` : ""}
               </div>
             ))}
           </div>

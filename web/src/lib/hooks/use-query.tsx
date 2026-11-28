@@ -196,26 +196,55 @@ export function handleWsEvent(queryClient: QueryClient, event: WSEvent): void {
     queryClient.invalidateQueries({ queryKey: ["worktrees"] });
   }
 
-  // Pane events
+  // Pane events (panes:%N physical topics or panes:sessionName:selector)
   if (topic.startsWith("panes:") || event_type.startsWith("pane.")) {
-    // panes:sessionName:paneIdx
-    const match = topic.match(/^panes:(.+):(\d+)$/);
-    if (match) {
-      const [, sessionName, paneIdx] = match;
-      const parsedPaneIdx = parseInt(paneIdx, 10);
+    const physicalMatch = topic.match(/^panes:(%\d+)$/);
+    const scopedMatch = physicalMatch
+      ? null
+      : topic.match(/^panes:(.+):(\d+(?:\.\d+)?|%\d+)$/);
+    const eventSession =
+      event.data &&
+      typeof event.data === "object" &&
+      typeof (event.data as { session?: unknown }).session === "string"
+        ? (event.data as { session: string }).session
+        : "";
+
+    if (scopedMatch) {
+      const [, sessionName, paneSel] = scopedMatch;
       queryClient.invalidateQueries({
-        queryKey: ["panes", sessionName, parsedPaneIdx],
+        queryKey: ["panes", sessionName, paneSel],
       });
       queryClient.invalidateQueries({
-        queryKey: ["pane-output", sessionName, parsedPaneIdx],
+        queryKey: ["pane-output", sessionName, paneSel],
       });
       if (event_type !== "pane.output") {
         queryClient.invalidateQueries({
-          queryKey: ["pane-output-backfill", sessionName, parsedPaneIdx],
+          queryKey: ["pane-output-backfill", sessionName, paneSel],
         });
         queryClient.invalidateQueries({
           queryKey: ["session-panes", sessionName],
         });
+      }
+    } else if (physicalMatch) {
+      const [, paneId] = physicalMatch;
+      if (eventSession) {
+        queryClient.invalidateQueries({
+          queryKey: ["panes", eventSession, paneId],
+        });
+        queryClient.invalidateQueries({
+          queryKey: ["pane-output", eventSession, paneId],
+        });
+        if (event_type !== "pane.output") {
+          queryClient.invalidateQueries({
+            queryKey: ["pane-output-backfill", eventSession, paneId],
+          });
+          queryClient.invalidateQueries({
+            queryKey: ["session-panes", eventSession],
+          });
+        }
+      } else if (event_type !== "pane.output") {
+        queryClient.invalidateQueries({ queryKey: ["pane-output-backfill"] });
+        queryClient.invalidateQueries({ queryKey: ["session-panes"] });
       }
     }
     queryClient.invalidateQueries({ queryKey: ["panes"] });

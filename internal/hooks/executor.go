@@ -108,9 +108,10 @@ func NewExecutor(config *CommandHooksConfig) *Executor {
 	return &Executor{config: config}
 }
 
-// NewExecutorFromConfig loads configuration and creates an executor
-func NewExecutorFromConfig() (*Executor, error) {
-	config, err := LoadAllCommandHooks()
+// NewExecutorFromMainConfig loads hooks from the default hook files plus the
+// explicitly selected main config file (e.g. from --config or NTM_CONFIG).
+func NewExecutorFromMainConfig(mainConfigPath string) (*Executor, error) {
+	config, err := LoadAllCommandHooksWithMainConfig(mainConfigPath)
 	if err != nil {
 		return nil, fmt.Errorf("loading hooks config: %w", err)
 	}

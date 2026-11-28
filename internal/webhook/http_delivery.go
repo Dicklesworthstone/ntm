@@ -212,18 +212,33 @@ var (
 		net.ParseIP("fd00:ec2::254"),   // AWS IMDSv2 IPv6 endpoint
 		net.ParseIP("100.100.100.200"), // Alibaba Cloud metadata endpoint
 	}
-	webhookCGNATPrefix = netip.MustParsePrefix("100.64.0.0/10")
+	webhookBlockedPrefixes = []netip.Prefix{
+		netip.MustParsePrefix("0.0.0.0/8"),      // RFC 1122 "this host" (routes to loopback on Linux)
+		netip.MustParsePrefix("100.64.0.0/10"),  // RFC 6598 CGNAT
+		netip.MustParsePrefix("240.0.0.0/4"),    // RFC 1112 reserved + 255.255.255.255/32 broadcast
+		netip.MustParsePrefix("64:ff9b::/96"),   // RFC 6052 NAT64 well-known prefix
+		netip.MustParsePrefix("64:ff9b:1::/48"), // RFC 8215 NAT64 local-use prefix
+		netip.MustParsePrefix("::/96"),          // Deprecated IPv4-compatible IPv6
+	}
 )
 
 func validateWebhookIP(ip net.IP, allowLoopback bool) error {
 	if addr, ok := netip.AddrFromSlice(ip); ok {
 		addr = addr.Unmap()
+		if addr.IsLoopback() {
+			if !allowLoopback {
+				return fmt.Errorf("webhook loopback IP %s blocked by SSRF policy", ip.String())
+			}
+			return nil
+		}
 		if addr.IsUnspecified() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() ||
-			addr.IsMulticast() || addr.IsPrivate() || webhookCGNATPrefix.Contains(addr) {
+			addr.IsMulticast() || addr.IsPrivate() {
 			return fmt.Errorf("webhook target IP %s blocked by SSRF policy", ip.String())
 		}
-		if !allowLoopback && addr.IsLoopback() {
-			return fmt.Errorf("webhook loopback IP %s blocked by SSRF policy", ip.String())
+		for _, pfx := range webhookBlockedPrefixes {
+			if pfx.Contains(addr) {
+				return fmt.Errorf("webhook target IP %s blocked by SSRF policy", ip.String())
+			}
 		}
 	}
 	if ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsPrivate() {
@@ -273,12 +288,48 @@ func safeWebhookDialContext(allowLoopback bool) func(ctx context.Context, networ
 	}
 }
 
+// NewSafeTransport returns a cloned http.Transport with Proxy disabled and
+// SSRF-validated DNS resolution/dialing (blocking cloud metadata, link-local,
+// unspecified addresses, and optionally loopback when allowLoopback is false).
+// Callers should defer tr.CloseIdleConnections() for one-shot requests.
+func NewSafeTransport(allowLoopback bool) *http.Transport {
+	var trCopy *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		trCopy = base.Clone()
+	} else {
+		trCopy = &http.Transport{}
+	}
+	trCopy.Proxy = nil
+	trCopy.Dial = nil
+	trCopy.DialTLS = nil
+	trCopy.DialTLSContext = nil
+	trCopy.DialContext = safeWebhookDialContext(allowLoopback)
+	return trCopy
+}
+
+// DeliveryOptions configures security policies for ad-hoc JSON webhook delivery.
+type DeliveryOptions struct {
+	// AllowLoopback permits delivering to loopback addresses (localhost,
+	// 127.0.0.0/8, ::1). API handlers that accept untrusted per-request
+	// endpoints should leave this false to prevent loopback SSRF.
+	AllowLoopback bool
+}
+
 // DeliverJSON delivers a JSON webhook payload through internal/webhook's
 // redirect-blocking, SSRF-validated HTTP transport with optional HMAC-SHA256
 // signing (X-NTM-Signature: sha256=...) and bounded response reading.
+// Loopback targets are permitted for operator-configured local webhooks;
+// callers accepting per-request endpoints should use DeliverJSONWithOptions
+// with AllowLoopback: false.
 func DeliverJSON(ctx context.Context, client *http.Client, targetURL, secret string, payload []byte, headers map[string]string) (int, error) {
+	return DeliverJSONWithOptions(ctx, client, targetURL, secret, payload, headers, DeliveryOptions{AllowLoopback: true})
+}
+
+// DeliverJSONWithOptions delivers a JSON webhook payload through internal/webhook's
+// redirect-blocking, SSRF-validated HTTP transport using explicit policy options.
+func DeliverJSONWithOptions(ctx context.Context, client *http.Client, targetURL, secret string, payload []byte, headers map[string]string, opts DeliveryOptions) (int, error) {
 	targetURL = strings.TrimSpace(targetURL)
-	if err := ValidateWebhookTargetURL(targetURL, true); err != nil {
+	if err := ValidateWebhookTargetURL(targetURL, opts.AllowLoopback); err != nil {
 		return 0, err
 	}
 	if client == nil {
@@ -298,7 +349,7 @@ func DeliverJSON(ctx context.Context, client *http.Client, targetURL, secret str
 		trCopy.Dial = nil
 		trCopy.DialTLS = nil
 		trCopy.DialTLSContext = nil
-		trCopy.DialContext = safeWebhookDialContext(true)
+		trCopy.DialContext = safeWebhookDialContext(opts.AllowLoopback)
 		safeClient.Transport = trCopy
 	}
 

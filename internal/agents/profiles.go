@@ -6,6 +6,7 @@ package agents
 import (
 	"math"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -23,6 +24,14 @@ const (
 	AgentTypeCodex       AgentType = "codex"
 	AgentTypeGemini      AgentType = "gemini"
 	AgentTypeAntigravity AgentType = "antigravity"
+	AgentTypeGrok        AgentType = "grok"
+	AgentTypeOmp         AgentType = "omp"
+	AgentTypePi          AgentType = "pi"
+	AgentTypeOpencode    AgentType = "oc"
+	AgentTypeCursor      AgentType = "cursor"
+	AgentTypeWindsurf    AgentType = "windsurf"
+	AgentTypeAider       AgentType = "aider"
+	AgentTypeOllama      AgentType = "ollama"
 )
 
 // Specialization represents task types an agent excels at.
@@ -173,6 +182,139 @@ func (pm *ProfileMatcher) loadDefaults() {
 		Performance: Performance{
 			SuccessRate: 0.85,
 		},
+	}
+
+	defaults := config.DefaultModels()
+	pm.profiles[AgentTypeGrok] = &AgentProfile{
+		Type:          AgentTypeGrok,
+		Model:         defaults.DefaultGrok,
+		ContextBudget: models.GetTokenBudget("grok"),
+		Specializations: []Specialization{
+			SpecComplex,
+			SpecAnalysis,
+			SpecDebug,
+		},
+		Preferences: Preferences{
+			PreferredFiles:  []string{"internal/**/*.go", "cmd/**/*.go", "pkg/**/*.go"},
+			PreferredLabels: []string{"feature", "bug", "analysis"},
+		},
+		Performance: Performance{SuccessRate: 0.85},
+	}
+
+	pm.profiles[AgentTypeOmp] = &AgentProfile{
+		Type:          AgentTypeOmp,
+		Model:         defaults.DefaultOmp,
+		ContextBudget: models.GetTokenBudget("omp"),
+		Specializations: []Specialization{
+			SpecComplex,
+			SpecRefactorSmall,
+			SpecDebug,
+			SpecTests,
+		},
+		Preferences: Preferences{
+			PreferredFiles:  []string{"internal/**/*.go", "*_test.go", "cmd/**/*.go"},
+			PreferredLabels: []string{"task", "bug", "feature"},
+		},
+		Performance: Performance{SuccessRate: 0.85},
+	}
+
+	pm.profiles[AgentTypePi] = &AgentProfile{
+		Type:          AgentTypePi,
+		Model:         defaults.DefaultPi,
+		ContextBudget: models.GetTokenBudget("pi"),
+		Specializations: []Specialization{
+			SpecComplex,
+			SpecRefactorSmall,
+			SpecDebug,
+			SpecTests,
+		},
+		Preferences: Preferences{
+			PreferredFiles:  []string{"internal/**/*.go", "*_test.go", "cmd/**/*.go"},
+			PreferredLabels: []string{"task", "bug", "feature"},
+		},
+		Performance: Performance{SuccessRate: 0.85},
+	}
+
+	pm.profiles[AgentTypeOpencode] = &AgentProfile{
+		Type:          AgentTypeOpencode,
+		Model:         defaults.DefaultOpencode,
+		ContextBudget: models.GetTokenBudget("oc"),
+		Specializations: []Specialization{
+			SpecQuick,
+			SpecRefactorSmall,
+			SpecTests,
+			SpecDebug,
+		},
+		Preferences: Preferences{
+			PreferredFiles:  []string{"internal/**/*.go", "*_test.go", "web/**"},
+			PreferredLabels: []string{"task", "bug", "test"},
+		},
+		Performance: Performance{SuccessRate: 0.85},
+	}
+
+	pm.profiles[AgentTypeCursor] = &AgentProfile{
+		Type:          AgentTypeCursor,
+		Model:         "cursor",
+		ContextBudget: models.GetTokenBudget("cursor"),
+		Specializations: []Specialization{
+			SpecQuick,
+			SpecRefactorSmall,
+			SpecTests,
+		},
+		Preferences: Preferences{
+			PreferredFiles:  []string{"web/**", "src/**", "*_test.go"},
+			PreferredLabels: []string{"task", "ui", "bug"},
+		},
+		Performance: Performance{SuccessRate: 0.85},
+	}
+
+	pm.profiles[AgentTypeWindsurf] = &AgentProfile{
+		Type:          AgentTypeWindsurf,
+		Model:         "windsurf",
+		ContextBudget: models.GetTokenBudget("windsurf"),
+		Specializations: []Specialization{
+			SpecQuick,
+			SpecRefactorSmall,
+			SpecTests,
+		},
+		Preferences: Preferences{
+			PreferredFiles:  []string{"web/**", "src/**", "*_test.go"},
+			PreferredLabels: []string{"task", "ui", "bug"},
+		},
+		Performance: Performance{SuccessRate: 0.85},
+	}
+
+	pm.profiles[AgentTypeAider] = &AgentProfile{
+		Type:          AgentTypeAider,
+		Model:         "aider",
+		ContextBudget: models.GetTokenBudget("aider"),
+		Specializations: []Specialization{
+			SpecQuick,
+			SpecRefactorSmall,
+			SpecTests,
+			SpecDocs,
+		},
+		Preferences: Preferences{
+			PreferredFiles:  []string{"internal/**/*.go", "*_test.go", "*.md"},
+			PreferredLabels: []string{"task", "bug", "chore"},
+		},
+		Performance: Performance{SuccessRate: 0.8},
+	}
+
+	pm.profiles[AgentTypeOllama] = &AgentProfile{
+		Type:          AgentTypeOllama,
+		Model:         defaults.DefaultOllama,
+		ContextBudget: models.GetTokenBudget("ollama"),
+		Specializations: []Specialization{
+			SpecQuick,
+			SpecDocs,
+			SpecTests,
+		},
+		Preferences: Preferences{
+			PreferredFiles:  []string{"*.md", "docs/**", "*_test.go"},
+			PreferredLabels: []string{"chore", "docs", "test"},
+		},
+		Performance: Performance{SuccessRate: 0.75},
 	}
 }
 
@@ -482,13 +624,18 @@ func matchGlobPattern(path, pattern string) bool {
 
 // RecommendAgent returns the best agent type for a task.
 func (pm *ProfileMatcher) RecommendAgent(task TaskInfo) (AgentType, ScoreResult) {
-	// Collect agent types under lock to avoid race condition during iteration
+	// Collect agent types under lock to avoid race condition during iteration,
+	// then sort alphabetically so ties break deterministically and match
+	// `ntm agents recommend`'s sorted score table.
 	pm.mu.RLock()
 	agentTypes := make([]AgentType, 0, len(pm.profiles))
 	for agentType := range pm.profiles {
 		agentTypes = append(agentTypes, agentType)
 	}
 	pm.mu.RUnlock()
+	sort.Slice(agentTypes, func(i, j int) bool {
+		return agentTypes[i] < agentTypes[j]
+	})
 
 	var bestAgent AgentType
 	var bestResult ScoreResult

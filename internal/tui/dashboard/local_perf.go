@@ -5,9 +5,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -252,6 +255,67 @@ type ollamaPSModel struct {
 	SizeVRAM int64  `json:"size_vram"`
 }
 
+var (
+	localPerfHTTPClientOnce sync.Once
+	localPerfHTTPClient     *http.Client
+)
+
+func getLocalPerfHTTPClient() *http.Client {
+	localPerfHTTPClientOnce.Do(func() {
+		var transport *http.Transport
+		if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
+			transport = dt.Clone()
+		} else {
+			transport = &http.Transport{}
+		}
+		defaultProxy := transport.Proxy
+		transport.Proxy = func(req *http.Request) (*url.URL, error) {
+			if req != nil && req.URL != nil {
+				h := strings.ToLower(strings.TrimSpace(req.URL.Hostname()))
+				if h == "localhost" {
+					return nil, nil
+				}
+				if ip := net.ParseIP(h); ip != nil && ip.IsLoopback() {
+					return nil, nil
+				}
+			}
+			if defaultProxy != nil {
+				return defaultProxy(req)
+			}
+			return nil, nil
+		}
+		localPerfHTTPClient = &http.Client{
+			Timeout:   750 * time.Millisecond,
+			Transport: transport,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+	})
+	return localPerfHTTPClient
+}
+
+func normalizeOllamaPerfHost(raw string) (string, error) {
+	host := strings.TrimSpace(raw)
+	if host == "" {
+		return "", fmt.Errorf("missing host")
+	}
+	if !strings.Contains(host, "://") {
+		if ip := net.ParseIP(host); ip != nil && strings.Contains(host, ":") {
+			host = "[" + host + "]"
+		}
+		host = "http://" + host
+	}
+	parsed, err := url.Parse(host)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.Opaque != "" {
+		return "", fmt.Errorf("invalid ollama host")
+	}
+	if parsed.User != nil || parsed.ForceQuery || parsed.RawQuery != "" || parsed.Fragment != "" || strings.ContainsAny(host, "?#") {
+		return "", fmt.Errorf("invalid ollama host: credentials, query, or fragment not allowed")
+	}
+	return strings.ToLower(parsed.Scheme) + "://" + parsed.Host + strings.TrimSuffix(parsed.EscapedPath(), "/"), nil
+}
+
 func ollamaHostFromEnv() string {
 	host := strings.TrimSpace(os.Getenv("NTM_OLLAMA_HOST"))
 	if host == "" {
@@ -260,25 +324,26 @@ func ollamaHostFromEnv() string {
 	if host == "" {
 		host = "http://127.0.0.1:11434"
 	}
-	if !strings.HasPrefix(host, "http://") && !strings.HasPrefix(host, "https://") {
-		host = "http://" + host
+	normalized, err := normalizeOllamaPerfHost(host)
+	if err != nil {
+		return ""
 	}
-	return strings.TrimRight(host, "/")
+	return normalized
 }
 
 func fetchOllamaPS(ctx context.Context, host string) (map[string]int64, error) {
-	if host == "" {
-		return nil, fmt.Errorf("missing host")
-	}
-
-	url := host + "/api/ps"
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	normalized, err := normalizeOllamaPerfHost(host)
 	if err != nil {
 		return nil, err
 	}
 
-	client := &http.Client{Timeout: 750 * time.Millisecond}
-	resp, err := client.Do(req)
+	psURL := normalized + "/api/ps"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, psURL, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	resp, err := getLocalPerfHTTPClient().Do(req)
 	if err != nil {
 		return nil, err
 	}

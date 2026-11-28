@@ -36,6 +36,7 @@ func (a *CMAdapter) SetServerPort(port int) {
 }
 
 func TestCMAdapterConnectSetsDiscoveredServerPort(t *testing.T) {
+	t.Parallel()
 	tmpDir := t.TempDir()
 	writeCMPIDFile(t, tmpDir, "sess-a", 12345)
 
@@ -60,7 +61,13 @@ func newMCPHealthServer(t *testing.T, delay time.Duration) *httptest.Server {
 			t.Errorf("method = %s, want POST", r.Method)
 		}
 		if delay > 0 {
-			time.Sleep(delay)
+			timer := time.NewTimer(delay)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+			case <-r.Context().Done():
+				return
+			}
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
@@ -71,6 +78,7 @@ func newMCPHealthServer(t *testing.T, delay time.Duration) *httptest.Server {
 }
 
 func TestCMAdapterIsDaemonRunningUsesConnectedClientEndpoint(t *testing.T) {
+	t.Parallel()
 	ts := newMCPHealthServer(t, 0)
 	defer ts.Close()
 
@@ -92,6 +100,7 @@ func TestCMAdapterIsDaemonRunningUsesConnectedClientEndpoint(t *testing.T) {
 }
 
 func TestCMAdapterIsDaemonRunningFallsBackToConfiguredPort(t *testing.T) {
+	t.Parallel()
 	ts := newMCPHealthServer(t, 0)
 	defer ts.Close()
 
@@ -104,6 +113,7 @@ func TestCMAdapterIsDaemonRunningFallsBackToConfiguredPort(t *testing.T) {
 }
 
 func TestCMAdapterIsDaemonRunningFallbackAfterClientTimeout(t *testing.T) {
+	t.Parallel()
 	slowServer := newMCPHealthServer(t, 3*time.Second)
 	defer slowServer.Close()
 
@@ -114,6 +124,7 @@ func TestCMAdapterIsDaemonRunningFallbackAfterClientTimeout(t *testing.T) {
 	writeCMPIDFile(t, tmpDir, "sess-c", mustServerPort(t, slowServer.URL))
 
 	adapter := NewCMAdapter()
+	adapter.healthTimeout = 50 * time.Millisecond
 	if err := adapter.Connect(tmpDir, "sess-c"); err != nil {
 		t.Fatalf("Connect() error = %v", err)
 	}

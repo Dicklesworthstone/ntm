@@ -11,7 +11,7 @@ import (
 
 // Bound metadata work on the status/rotation polling path. A workspace larger
 // than this needs an exact process binding, not a partial "newest" answer.
-const geminiUsageDiscoveryLimit = 4096
+var geminiUsageDiscoveryLimit = 4096
 
 // FindGeminiTranscriptForCwd locates a workspace's newest native Gemini
 // transcript without invoking CASR or inspecting processes. Registry and

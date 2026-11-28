@@ -8,7 +8,7 @@
  *   - Live Pane Streaming Stats (GET /api/v1/streaming/stats)
  */
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import {
   apiFetch,
@@ -23,9 +23,6 @@ export interface StreamingStatsResponse extends ApiEnvelope {
   fallback_count?: number;
   flush_interval_ms?: number;
   fifo_dir?: string;
-  total_chunks?: number;
-  total_bytes?: number;
-  dropped_chunks?: number;
   active_targets?: string[];
   [key: string]: unknown;
 }
@@ -42,6 +39,10 @@ export function MetricsExportAndStreamingPanel({
   const [exportOutput, setExportOutput] = useState<string | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
 
+  useEffect(() => {
+    setExportSession(selectedSession);
+  }, [selectedSession]);
+
   const [streamingRequested, setStreamingRequested] = useState(false);
 
   const streamingQuery = useQuery({
@@ -54,7 +55,7 @@ export function MetricsExportAndStreamingPanel({
   const exportMutation = useMutation({
     mutationFn: async () => {
       const params = new URLSearchParams({ format: exportFormat });
-      const targetSession = (exportSession || selectedSession).trim();
+      const targetSession = exportSession.trim();
       if (targetSession) {
         params.set("session", targetSession);
       }
@@ -102,7 +103,7 @@ export function MetricsExportAndStreamingPanel({
               aria-label="Metrics export session"
               value={exportSession}
               onChange={(e) => setExportSession(e.target.value)}
-              placeholder={selectedSession || "Session (default)..."}
+              placeholder="All sessions (optional)..."
               className="rounded bg-gray-900 border border-gray-600 px-2.5 py-1.5 text-xs text-gray-100"
             />
             <select
@@ -220,11 +221,6 @@ export function MetricsExportAndStreamingPanel({
                   <span>
                     Flush:{" "}
                     <strong>{streamingQuery.data.flush_interval_ms}ms</strong>
-                  </span>
-                )}
-                {typeof streamingQuery.data.dropped_chunks === "number" && (
-                  <span>
-                    Dropped: <strong>{streamingQuery.data.dropped_chunks}</strong>
                   </span>
                 )}
               </div>

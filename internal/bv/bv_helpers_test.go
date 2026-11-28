@@ -13,6 +13,81 @@ import (
 	"time"
 )
 
+var (
+	sharedBeadsRecoveryBRPath string
+	sharedTraceRealBRPath     string
+)
+
+const sharedBeadsRecoveryBRScript = `#!/bin/sh
+printf '%s\t%s\n' "$PWD" "$*" >> "$NTM_TEST_BR_CALLS"
+case "$*" in
+  "$NTM_TEST_READ_ARGV")
+    printf '%s' "$NTM_TEST_READ_STDOUT"
+    printf '%s' "$NTM_TEST_READ_STDERR" >&2
+    exit "${NTM_TEST_READ_EXIT:-0}"
+    ;;
+  '--lock-timeout 5000 info --json --no-auto-import --no-auto-flush')
+    printf '%s' "$NTM_TEST_BR_INFO"
+    ;;
+  '--lock-timeout 5000 sync --import-only --rebuild --json')
+    printf '%s' "$NTM_TEST_REBUILD_STDOUT"
+    printf '%s' "$NTM_TEST_REBUILD_STDERR" >&2
+    exit "$NTM_TEST_REBUILD_EXIT"
+    ;;
+  '--lock-timeout 5000 doctor --repair --json')
+    printf '%s' "$NTM_TEST_DOCTOR_STDOUT"
+    printf '%s' "$NTM_TEST_DOCTOR_STDERR" >&2
+    printf 'started\n' > "$NTM_TEST_DOCTOR_STARTED"
+    if [ "$NTM_TEST_DOCTOR_BLOCK" = true ]; then
+      exec sleep 30
+    fi
+    exit "$NTM_TEST_DOCTOR_EXIT"
+    ;;
+  *)
+    printf 'unexpected recovery command: %s\n' "$*" >&2
+    exit 99
+    ;;
+esac
+`
+
+const sharedTraceRealBRScript = `#!/bin/sh
+real_br="$NTM_TEST_TRACE_REAL_BR"
+printf '%s\n' "$*" >> "$NTM_TEST_TRACE_CALLS"
+if [ -n "$NTM_TEST_TRACE_DOCTOR_HOOK" ]; then
+  case " $* " in
+    *" doctor --repair --json "*)
+      . "$NTM_TEST_TRACE_DOCTOR_HOOK"
+      ;;
+  esac
+fi
+exec "$real_br" "$@"
+`
+
+func initSharedBRTestStubs() (func(), error) {
+	// Materialize static executable test stubs once before any t.Parallel()
+	// goroutine starts so concurrent fork/exec calls never observe an open
+	// writable descriptor (Linux ETXTBSY / "text file busy").
+	if os.Getenv("NTM_MUTEX_CHILD_DB") != "" {
+		return func() {}, nil
+	}
+	dir, err := os.MkdirTemp("", "ntm-bv-test-stubs-*")
+	if err != nil {
+		return nil, fmt.Errorf("create bv test stub dir: %w", err)
+	}
+	cleanup := func() { _ = os.RemoveAll(dir) }
+	sharedBeadsRecoveryBRPath = filepath.Join(dir, "br-recovery")
+	if err := os.WriteFile(sharedBeadsRecoveryBRPath, []byte(sharedBeadsRecoveryBRScript), 0o700); err != nil {
+		cleanup()
+		return nil, fmt.Errorf("write shared recovery br stub: %w", err)
+	}
+	sharedTraceRealBRPath = filepath.Join(dir, "br-trace")
+	if err := os.WriteFile(sharedTraceRealBRPath, []byte(sharedTraceRealBRScript), 0o700); err != nil {
+		cleanup()
+		return nil, fmt.Errorf("write shared trace br stub: %w", err)
+	}
+	return cleanup, nil
+}
+
 type doneObservedContext struct {
 	context.Context
 	doneObserved chan<- struct{}
@@ -170,42 +245,10 @@ func setupBeadsRecoveryCommands(t *testing.T, rebuild, doctor beadsRecoveryTestC
 	} {
 		workspace.setEnv(key, value)
 	}
-	binDir := t.TempDir()
-	script := `#!/bin/sh
-printf '%s\t%s\n' "$PWD" "$*" >> "$NTM_TEST_BR_CALLS"
-case "$*" in
-  "$NTM_TEST_READ_ARGV")
-    printf '%s' "$NTM_TEST_READ_STDOUT"
-    printf '%s' "$NTM_TEST_READ_STDERR" >&2
-    exit "${NTM_TEST_READ_EXIT:-0}"
-    ;;
-  '--lock-timeout 5000 info --json --no-auto-import --no-auto-flush')
-    printf '%s' "$NTM_TEST_BR_INFO"
-    ;;
-  '--lock-timeout 5000 sync --import-only --rebuild --json')
-    printf '%s' "$NTM_TEST_REBUILD_STDOUT"
-    printf '%s' "$NTM_TEST_REBUILD_STDERR" >&2
-    exit "$NTM_TEST_REBUILD_EXIT"
-    ;;
-  '--lock-timeout 5000 doctor --repair --json')
-    printf '%s' "$NTM_TEST_DOCTOR_STDOUT"
-    printf '%s' "$NTM_TEST_DOCTOR_STDERR" >&2
-    printf 'started\n' > "$NTM_TEST_DOCTOR_STARTED"
-    if [ "$NTM_TEST_DOCTOR_BLOCK" = true ]; then
-      exec sleep 30
-    fi
-    exit "$NTM_TEST_DOCTOR_EXIT"
-    ;;
-  *)
-    printf 'unexpected recovery command: %s\n' "$*" >&2
-    exit 99
-    ;;
-esac
-`
-	workspace.binPath = filepath.Join(binDir, "br")
-	if err := os.WriteFile(workspace.binPath, []byte(script), 0o700); err != nil {
-		t.Fatalf("write fake br: %v", err)
+	if sharedBeadsRecoveryBRPath == "" {
+		t.Fatal("shared recovery br stub was not initialized by TestMain")
 	}
+	workspace.binPath = sharedBeadsRecoveryBRPath
 	return workspace
 }
 

@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"runtime"
@@ -118,13 +119,43 @@ func resolveFromEnv(envVar string) (string, error) {
 	return val, nil
 }
 
+const maxEncryptionKeyFileBytes = 4096 // 4 KiB cap for encryption key files
+
 func resolveFromFile(path string) (string, error) {
 	if path == "" {
 		return "", fmt.Errorf("encryption.key_file is required when key_source=file")
 	}
-	data, err := os.ReadFile(path)
+	preInfo, err := os.Stat(path)
 	if err != nil {
 		return "", fmt.Errorf("reading key file %q: %w", path, err)
+	}
+	if !preInfo.Mode().IsRegular() {
+		return "", fmt.Errorf("key file %q is not a regular file", path)
+	}
+	if preInfo.Size() > maxEncryptionKeyFileBytes {
+		return "", fmt.Errorf("key file %q exceeds %d-byte limit", path, maxEncryptionKeyFileBytes)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", fmt.Errorf("reading key file %q: %w", path, err)
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return "", fmt.Errorf("reading key file %q: %w", path, err)
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("key file %q is not a regular file", path)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
+		return "", fmt.Errorf("key file %q has insecure permissions %04o (require 0600 or stricter)", path, info.Mode().Perm())
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxEncryptionKeyFileBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("reading key file %q: %w", path, err)
+	}
+	if len(data) > maxEncryptionKeyFileBytes {
+		return "", fmt.Errorf("key file %q exceeds %d-byte limit", path, maxEncryptionKeyFileBytes)
 	}
 	return strings.TrimSpace(string(data)), nil
 }
@@ -158,13 +189,22 @@ func resolveFromOSKeyring(cfg KeyConfig) (string, error) {
 			return envVal, nil
 		}
 	}
+	var fallbackFileErr error
 	if filePath := strings.TrimSpace(cfg.KeyFile); filePath != "" {
-		if data, fileErr := os.ReadFile(filePath); fileErr == nil && strings.TrimSpace(string(data)) != "" {
-			return strings.TrimSpace(string(data)), nil
+		keyVal, fileErr := resolveFromFile(filePath)
+		if fileErr == nil && keyVal != "" {
+			return keyVal, nil
 		}
+		fallbackFileErr = fileErr
 	}
 	if krErr != nil {
+		if fallbackFileErr != nil {
+			return "", fmt.Errorf("OS keyring lookup failed for %q (%v) and key_file fallback failed (%v)", account, krErr, fallbackFileErr)
+		}
 		return "", fmt.Errorf("OS keyring lookup failed for %q (%v); populate your OS keyring or set key_env/key_file for headless fallback", account, krErr)
+	}
+	if fallbackFileErr != nil {
+		return "", fmt.Errorf("OS keyring entry %q is empty and key_file fallback failed (%v)", account, fallbackFileErr)
 	}
 	return "", fmt.Errorf("OS keyring entry %q is empty; populate your OS keyring or set key_env/key_file for headless fallback", account)
 }

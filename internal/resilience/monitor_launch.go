@@ -369,12 +369,12 @@ func startSessionMonitor(ctx context.Context, req SpawnMonitorRequest, command f
 	if err != nil {
 		return nil, err
 	}
-	defer launchLock.Close()
+	defer closeControlLock(launchLock)
 	owner, err := tryMonitorLock(prefix + ".owner.lock")
 	if err != nil {
 		return nil, err
 	}
-	_ = owner.Close()
+	_ = closeControlLock(owner)
 	legacyAlive, err := unownedMonitorAlive(ctx, req.Session)
 	if err != nil {
 		return nil, err

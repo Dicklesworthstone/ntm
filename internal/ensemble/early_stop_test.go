@@ -10,6 +10,7 @@ import (
 
 // TestEarlyStopConfig_Defaults tests default configuration behavior.
 func TestEarlyStopConfig_Defaults(t *testing.T) {
+	t.Parallel()
 	cfg := EarlyStopConfig{}
 
 	if cfg.Enabled {
@@ -30,7 +31,10 @@ func TestEarlyStopConfig_Defaults(t *testing.T) {
 }
 
 func TestEarlyStopController_RedundantCloneStopsAndPersistsEvidenceLedger(t *testing.T) {
-	store, err := state.Open(filepath.Join(t.TempDir(), "early_stop.db"))
+	t.Parallel()
+	dbPath := filepath.Join(t.TempDir(), "early_stop.db")
+	seedEnsembleStateDB(t, dbPath)
+	store, err := state.Open(dbPath)
 	if err != nil {
 		t.Fatalf("state.Open: %v", err)
 	}
@@ -103,6 +107,7 @@ func TestEarlyStopController_RedundantCloneStopsAndPersistsEvidenceLedger(t *tes
 }
 
 func TestEarlyStopController_ContrarianNovelCitationResetsEProcess(t *testing.T) {
+	t.Parallel()
 	ctrl := NewEarlyStopController("ens-contrarian", EarlyStopConfig{
 		Enabled:             true,
 		MinAgentsBeforeStop: 2,

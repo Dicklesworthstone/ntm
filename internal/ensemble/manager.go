@@ -337,7 +337,8 @@ func (m *EnsembleManager) SpawnEnsemble(ctx context.Context, cfg *EnsembleConfig
 	}
 
 	injector := m.ensembleInjector()
-	contextGenerator, cacheCfg := m.contextPackGenerator(cfg.ProjectDir, resolvedCfg.cache)
+	contextGenerator, cacheCfg, closeContextCache := m.contextPackGenerator(cfg.ProjectDir, resolvedCfg.cache)
+	defer closeContextCache()
 	if resolvedCfg.budget.ContextReserveTokens > 0 {
 		contextGenerator.MaxTokens = resolvedCfg.budget.ContextReserveTokens
 	}
@@ -579,7 +580,7 @@ func (m *EnsembleManager) ensembleInjector() *EnsembleInjector {
 		WithLogger(m.logger())
 }
 
-func (m *EnsembleManager) contextPackGenerator(projectDir string, cacheCfg CacheConfig) (*ContextPackGenerator, CacheConfig) {
+func (m *EnsembleManager) contextPackGenerator(projectDir string, cacheCfg CacheConfig) (*ContextPackGenerator, CacheConfig, func()) {
 	cfg := cacheCfg
 	var cache *ContextPackCache
 	if cfg.Enabled {
@@ -592,7 +593,7 @@ func (m *EnsembleManager) contextPackGenerator(projectDir string, cacheCfg Cache
 		}
 	}
 
-	return NewContextPackGenerator(projectDir, cache, m.logger()), cfg
+	return NewContextPackGenerator(projectDir, cache, m.logger()), cfg, cache.Close
 }
 
 func (m *EnsembleManager) logger() *slog.Logger {
@@ -1050,7 +1051,7 @@ func buildPaneTargetMap(sessionName string, panes []tmux.Pane) map[string]string
 	for _, pane := range panes {
 		target := pane.ID
 		if target == "" {
-			target = swarm.GetPaneTarget(sessionName, pane.Index)
+			target = swarm.GetPaneTargetWithWindow(sessionName, pane.WindowIndex, pane.Index)
 		}
 		if pane.Title != "" {
 			targets[pane.Title] = target

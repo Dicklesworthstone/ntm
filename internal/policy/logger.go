@@ -104,14 +104,14 @@ func AppendBlocked(path string, entry BlockedEntry) error {
 	if path == "" {
 		path = defaultBlockedLogPath()
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return fmt.Errorf("creating log directory: %w", err)
 	}
 	line, err := json.Marshal(entry)
 	if err != nil {
 		return fmt.Errorf("encoding blocked entry: %w", err)
 	}
-	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
 		return fmt.Errorf("opening log file: %w", err)
 	}

@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
-	"path/filepath"
 	"testing"
 	"time"
 )
@@ -48,18 +47,12 @@ type journalStepTrace struct {
 // checking invariants I1 (at-most-once dispatch), I3 (monotonic receipt
 // integrity), and I4 (idempotency determinism).
 func TestDurableJournalFaultInjectionModelCheck(t *testing.T) {
+	t.Parallel()
 	const numSchedules = 500
 
 	// Reuse a single migrated SQLite database with distinct session namespaces per
 	// schedule so 500 full ACID schedules run in ~1s without mocking SQLite.
-	store, err := Open(filepath.Join(t.TempDir(), "journal_modelcheck.db"))
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
-	if err := store.Migrate(); err != nil {
-		t.Fatalf("Migrate: %v", err)
-	}
+	store, _ := openSeededFileStore(t, "journal_modelcheck.db")
 
 	_ = []string{"op-alpha", "op-beta", "op-gamma"}
 	kinds := []string{OperationKindSend, OperationKindInterrupt}

@@ -16,6 +16,7 @@ import (
 )
 
 func TestOutputCapture_CaptureAll_NilCapture(t *testing.T) {
+	t.Parallel()
 	var capture *OutputCapture
 	_, err := capture.CaptureAll(&EnsembleSession{})
 	if err == nil {
@@ -24,6 +25,7 @@ func TestOutputCapture_CaptureAll_NilCapture(t *testing.T) {
 }
 
 func TestOutputCapture_CaptureAll_NilSession(t *testing.T) {
+	t.Parallel()
 	capture := NewOutputCapture(nil)
 	_, err := capture.CaptureAll(nil)
 	if err == nil {
@@ -32,6 +34,7 @@ func TestOutputCapture_CaptureAll_NilSession(t *testing.T) {
 }
 
 func TestOutputCapture_ExtractYAML_CodeBlock(t *testing.T) {
+	t.Parallel()
 	capture := NewOutputCapture(nil)
 
 	tests := []struct {
@@ -86,6 +89,7 @@ func TestOutputCapture_ExtractYAML_CodeBlock(t *testing.T) {
 }
 
 func TestOutputCapture_CapturePane_EmptyPane(t *testing.T) {
+	t.Parallel()
 	capture := NewOutputCapture(nil)
 	_, err := capture.capturePane(t.Context(), "")
 	if err == nil {
@@ -94,6 +98,7 @@ func TestOutputCapture_CapturePane_EmptyPane(t *testing.T) {
 }
 
 func TestCapturedOutput_Fields(t *testing.T) {
+	t.Parallel()
 	captured := CapturedOutput{
 		ModeID:        "test-mode",
 		PaneName:      "test-pane",
@@ -117,6 +122,7 @@ func TestCapturedOutput_Fields(t *testing.T) {
 }
 
 func TestCountLines_EdgeCases(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		input string
 		want  int
@@ -140,6 +146,7 @@ func TestCountLines_EdgeCases(t *testing.T) {
 }
 
 func TestEstimateModeOutputTokens_Coverage(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name   string
 		output *ModeOutput
@@ -198,6 +205,7 @@ func captureContains(s, substr string) bool {
 }
 
 func TestOutputCapture_DefaultsAndLineCount(t *testing.T) {
+	t.Parallel()
 	capture := &OutputCapture{}
 	capture.ensureDefaults()
 	if capture.tmuxClient == nil {
@@ -222,11 +230,7 @@ func TestOutputCapture_DefaultsAndLineCount(t *testing.T) {
 }
 
 func TestSaveCapturedOutputs_PreservesRecoveryAcrossReopenAndRetry(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	t.Setenv("XDG_CONFIG_HOME", "")
-	t.Setenv("NTM_CONFIG", "")
-	resetDefaultStateStoreForTest()
-	t.Cleanup(CloseDefaultStateStore)
+	seedDefaultStateStoreHome(t)
 
 	session := &EnsembleSession{
 		SessionName: "capture-recovery",
@@ -337,11 +341,7 @@ func TestSaveCapturedOutputs_PreservesRecoveryAcrossReopenAndRetry(t *testing.T)
 func TestSaveCapturedOutputs_FailureDoesNotPublishAssignmentChanges(t *testing.T) {
 	for _, failure := range []string{"output-directory", "state-save", "missing-capture", "wrong-pane"} {
 		t.Run(failure, func(t *testing.T) {
-			t.Setenv("HOME", t.TempDir())
-			t.Setenv("XDG_CONFIG_HOME", "")
-			t.Setenv("NTM_CONFIG", "")
-			resetDefaultStateStoreForTest()
-			t.Cleanup(CloseDefaultStateStore)
+			seedDefaultStateStoreHome(t)
 
 			session := &EnsembleSession{
 				SessionName: "capture-failure",
@@ -401,6 +401,7 @@ func TestSaveCapturedOutputs_FailureDoesNotPublishAssignmentChanges(t *testing.T
 }
 
 func TestOutputCaptureCanceledBeforeAnyObservation(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	capture := NewOutputCapture(nil)
@@ -515,11 +516,7 @@ func TestCaptureForSynthesisUsesSavedOutputsWithoutTmux(t *testing.T) {
 }
 
 func TestCaptureForSynthesisPreservesSavedAssignmentsWhileCompletingLiveSubset(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	t.Setenv("XDG_CONFIG_HOME", "")
-	t.Setenv("NTM_CONFIG", "")
-	resetDefaultStateStoreForTest()
-	t.Cleanup(CloseDefaultStateStore)
+	seedDefaultStateStoreHome(t)
 	_, savedPath := savedSynthesisCaptureOutput(t, "deductive")
 	live, _ := savedSynthesisCaptureOutput(t, "inductive")
 	data, err := json.Marshal(live)
@@ -579,11 +576,7 @@ func TestCaptureForSynthesisRecoversInvalidSavedOutputOnlyWhenIdle(t *testing.T)
 			name = "idle"
 		}
 		t.Run(name, func(t *testing.T) {
-			t.Setenv("HOME", t.TempDir())
-			t.Setenv("XDG_CONFIG_HOME", "")
-			t.Setenv("NTM_CONFIG", "")
-			resetDefaultStateStoreForTest()
-			t.Cleanup(CloseDefaultStateStore)
+			seedDefaultStateStoreHome(t)
 			output, savedPath := savedSynthesisCaptureOutput(t, "inductive")
 			if err := os.WriteFile(savedPath, []byte("invalid structured output"), 0o600); err != nil {
 				t.Fatal(err)
@@ -646,11 +639,7 @@ func TestCaptureForSynthesisDoesNotHideMissingActivePane(t *testing.T) {
 func TestSaveCapturedAssignmentOutputsRejectsInvalidSubsetWithoutPublishing(t *testing.T) {
 	for _, failure := range []string{"state-save", "wrong-pane", "duplicate-capture", "duplicate-assignment"} {
 		t.Run(failure, func(t *testing.T) {
-			t.Setenv("HOME", t.TempDir())
-			t.Setenv("XDG_CONFIG_HOME", "")
-			t.Setenv("NTM_CONFIG", "")
-			resetDefaultStateStoreForTest()
-			t.Cleanup(CloseDefaultStateStore)
+			seedDefaultStateStoreHome(t)
 			_, savedPath := savedSynthesisCaptureOutput(t, "deductive")
 			output, _ := savedSynthesisCaptureOutput(t, "inductive")
 			session := &EnsembleSession{

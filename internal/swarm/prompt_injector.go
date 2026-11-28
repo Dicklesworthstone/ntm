@@ -528,44 +528,80 @@ func (p *PromptInjector) InjectSwarmWithContext(ctx context.Context, plan *Swarm
 		return nil, fmt.Errorf("plan cannot be nil")
 	}
 
-	// Build targets from plan
+	// Build targets from plan; fail closed on targeting errors rather than
+	// falling back to window 1 and injecting into the wrong pane.
 	orch := p.sessionOrchestrator()
 	var targets []InjectionTarget
+	var failedResults []InjectionResult
+	var targetingErr error
 	for _, sessionSpec := range plan.Sessions {
 		targeting, err := orch.resolveTargeting(ctx, sessionSpec.Name)
-		targetingOK := err == nil
 		if err != nil {
 			p.logger().Warn("[PromptInjector] session_targeting_resolve_failed",
 				"session", sessionSpec.Name,
 				"error", err)
+			if targetingErr == nil {
+				targetingErr = fmt.Errorf("resolve targeting for session %q: %w", sessionSpec.Name, err)
+			}
+			for _, paneSpec := range sessionSpec.Panes {
+				failedResults = append(failedResults, InjectionResult{
+					SessionPane: fmt.Sprintf("%s:pane-%d", sessionSpec.Name, paneSpec.Index),
+					AgentType:   paneSpec.AgentType,
+					Success:     false,
+					Error:       err.Error(),
+				})
+			}
+			continue
 		}
 
 		for _, paneSpec := range sessionSpec.Panes {
-			sessionPane := formatPaneTarget(sessionSpec.Name, paneSpec.Index)
-			if targetingOK {
-				if resolved, err := swarmPaneTargetFromPlanIndex(sessionSpec.Name, targeting, paneSpec.Index); err == nil {
-					sessionPane = resolved
-				} else {
-					p.logger().Warn("[PromptInjector] pane_target_resolve_failed",
-						"session", sessionSpec.Name,
-						"pane_index", paneSpec.Index,
-						"error", err)
+			sessionPane, err := swarmPaneTargetFromPlanIndex(sessionSpec.Name, targeting, paneSpec.Index)
+			if err != nil {
+				p.logger().Warn("[PromptInjector] pane_target_resolve_failed",
+					"session", sessionSpec.Name,
+					"pane_index", paneSpec.Index,
+					"error", err)
+				if targetingErr == nil {
+					targetingErr = fmt.Errorf("resolve pane %d target in session %q: %w", paneSpec.Index, sessionSpec.Name, err)
 				}
+				failedResults = append(failedResults, InjectionResult{
+					SessionPane: fmt.Sprintf("%s:pane-%d", sessionSpec.Name, paneSpec.Index),
+					AgentType:   paneSpec.AgentType,
+					Success:     false,
+					Error:       err.Error(),
+				})
+				continue
 			}
 
-			target := InjectionTarget{
+			targets = append(targets, InjectionTarget{
 				SessionPane: sessionPane,
 				AgentType:   paneSpec.AgentType,
-			}
-			targets = append(targets, target)
+			})
 		}
 	}
 
 	p.logger().Info("[PromptInjector] swarm_inject_start",
 		"total_sessions", len(plan.Sessions),
-		"total_panes", len(targets))
+		"total_panes", len(targets)+len(failedResults))
 
-	result, err := p.InjectBatchWithContext(ctx, targets, prompt)
+	var result *BatchInjectionResult
+	var err error
+	if len(targets) > 0 {
+		result, err = p.InjectBatchWithContext(ctx, targets, prompt)
+	} else {
+		result = &BatchInjectionResult{}
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
+	}
+	if len(failedResults) > 0 {
+		result.TotalPanes += len(failedResults)
+		result.Failed += len(failedResults)
+		result.Results = append(failedResults, result.Results...)
+	}
+	if err == nil && targetingErr != nil {
+		err = targetingErr
+	}
 
 	p.logger().Info("[PromptInjector] swarm_inject_complete",
 		"successful", result.Successful,

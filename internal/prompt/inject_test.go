@@ -223,6 +223,66 @@ func TestReadFileRange_AllowsExactlyAtCap(t *testing.T) {
 	}
 }
 
+func TestReadFileRange_NearRangeScanCapDoesNotFalseTrigger(t *testing.T) {
+	tmpDir := t.TempDir()
+	testFile := filepath.Join(tmpDir, "large_lines.txt")
+	// 16392 lines * 1024 bytes = 16 MiB + 8 KiB. Line 16380 ends inside the
+	// 64 KiB bufio.Scanner lookahead window of the 16 MiB range-scan cap.
+	lineBody := strings.Repeat("a", 1023) + "\n"
+	f, err := os.Create(testFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 16392; i++ {
+		if _, err := f.WriteString(lineBody); err != nil {
+			f.Close()
+			t.Fatal(err)
+		}
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := readFileRange(FileSpec{Path: testFile, StartLine: 16379, EndLine: 16380})
+	if err != nil {
+		t.Fatalf("readFileRange within 16 MiB cap falsely errored: %v", err)
+	}
+	if len(strings.Split(got, "\n")) != 2 {
+		t.Fatalf("got %d lines, want 2", len(strings.Split(got, "\n")))
+	}
+
+	_, err = readFileRange(FileSpec{Path: testFile, StartLine: 16386, EndLine: 16386})
+	if err == nil || !strings.Contains(err.Error(), "range scan limit") {
+		t.Fatalf("readFileRange beyond 16 MiB cap error = %v, want range scan limit error", err)
+	}
+
+	// Verify a line straddling the 16 MiB boundary fails closed instead of
+	// silently returning a truncated prefix.
+	straddleFile := filepath.Join(tmpDir, "straddle.txt")
+	sf, err := os.Create(straddleFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 16383; i++ {
+		if _, err := sf.WriteString(lineBody); err != nil {
+			sf.Close()
+			t.Fatal(err)
+		}
+	}
+	// Line 16384 starts at 16 MiB - 1024 and is 2048 bytes long, straddling 16 MiB.
+	if _, err := sf.WriteString(strings.Repeat("z", 2047) + "\n"); err != nil {
+		sf.Close()
+		t.Fatal(err)
+	}
+	if err := sf.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_, err = readFileRange(FileSpec{Path: straddleFile, StartLine: 16384, EndLine: 16384})
+	if err == nil || !strings.Contains(err.Error(), "range scan limit") {
+		t.Fatalf("readFileRange straddling 16 MiB cap error = %v, want range scan limit error", err)
+	}
+}
+
 func TestIsBinary(t *testing.T) {
 	tests := []struct {
 		name    string

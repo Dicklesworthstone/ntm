@@ -50,9 +50,11 @@ interface ControllerSpawnResponse extends ApiEnvelope {
 
 export function SessionLifecycleControls({
   sessionId,
+  selectedPaneSelector,
   onNotice,
 }: {
   sessionId: string;
+  selectedPaneSelector?: string | null;
   onNotice?: (next: { type: "success" | "error"; message: string }) => void;
 }) {
   const queryClient = useQueryClient();
@@ -60,9 +62,11 @@ export function SessionLifecycleControls({
 
   const [healthRequested, setHealthRequested] = useState(false);
   const [controllerHarness, setControllerHarness] = useState<string>("cc");
-  const [paneIndexInput, setPaneIndexInput] = useState("1");
+  const [paneSelectorInput, setPaneSelectorInput] = useState("");
   const [paneTitleInput, setPaneTitleInput] = useState("");
   const [confirmKill, setConfirmKill] = useState(false);
+  const effectivePaneSelector =
+    paneSelectorInput.trim() || selectedPaneSelector?.trim() || "1";
 
   const healthQuery = useQuery({
     queryKey: ["session-health", sessionId],
@@ -127,9 +131,9 @@ export function SessionLifecycleControls({
   });
 
   const renamePaneMutation = useMutation({
-    mutationFn: ({ paneIdx, title }: { paneIdx: number; title: string }) =>
+    mutationFn: ({ paneSelector, title }: { paneSelector: string; title: string }) =>
       apiFetch<ApiEnvelope>(
-        `/api/v1/sessions/${encodedSession}/panes/${paneIdx}/title`,
+        `/api/v1/sessions/${encodedSession}/panes/${encodeURIComponent(paneSelector)}/title`,
         {
           method: "PATCH",
           body: JSON.stringify({ title }),
@@ -139,7 +143,7 @@ export function SessionLifecycleControls({
       setPaneTitleInput("");
       onNotice?.({
         type: "success",
-        message: `Updated pane ${vars.paneIdx} title to "${vars.title}".`,
+        message: `Updated pane ${vars.paneSelector} title to "${vars.title}".`,
       });
       void queryClient.invalidateQueries({
         queryKey: ["session-panes", sessionId],
@@ -185,10 +189,17 @@ export function SessionLifecycleControls({
 
   const handleRenameSubmit = (e: FormEvent) => {
     e.preventDefault();
-    const parsedIdx = Number.parseInt(paneIndexInput.trim(), 10);
+    const selector = effectivePaneSelector;
     const trimmedTitle = paneTitleInput.trim();
-    if (Number.isNaN(parsedIdx) || parsedIdx < 0 || !trimmedTitle) return;
-    renamePaneMutation.mutate({ paneIdx: parsedIdx, title: trimmedTitle });
+    if (!selector || !trimmedTitle) return;
+    if (!/^(?:\d+|\d+\.\d+|%\d+)$/.test(selector)) {
+      onNotice?.({
+        type: "error",
+        message: "Pane selector must be N, W.P, or %N.",
+      });
+      return;
+    }
+    renamePaneMutation.mutate({ paneSelector: selector, title: trimmedTitle });
   };
 
   const healthAgents = healthQuery.data?.agents ?? [];
@@ -308,9 +319,10 @@ export function SessionLifecycleControls({
         </span>
         <input
           aria-label="Pane Index to Rename"
-          value={paneIndexInput}
-          onChange={(e) => setPaneIndexInput(e.target.value)}
-          className="w-16 rounded border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-900 px-2 py-1 text-xs font-mono text-gray-900 dark:text-white"
+          value={paneSelectorInput}
+          placeholder={selectedPaneSelector?.trim() || "1 or 1.0 or %2"}
+          onChange={(e) => setPaneSelectorInput(e.target.value)}
+          className="w-28 rounded border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-900 px-2 py-1 text-xs font-mono text-gray-900 dark:text-white"
         />
         <input
           aria-label="New Pane Title"

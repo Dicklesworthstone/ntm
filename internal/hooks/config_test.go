@@ -399,3 +399,73 @@ func TestDurationUnmarshalTextInvalid(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadAllCommandHooksWithMainConfig_RespectsExplicitAndEnv(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, "xdg"))
+
+	explicitCfg := filepath.Join(tmp, "custom.toml")
+	content := `
+[[command_hooks]]
+event = "pre-send"
+command = "echo from-explicit"
+`
+	if err := os.WriteFile(explicitCfg, []byte(content), 0o600); err != nil {
+		t.Fatalf("WriteFile(explicitCfg): %v", err)
+	}
+
+	got, err := LoadAllCommandHooksWithMainConfig(explicitCfg)
+	if err != nil {
+		t.Fatalf("LoadAllCommandHooksWithMainConfig(explicit): %v", err)
+	}
+	if len(got.Hooks) != 1 || got.Hooks[0].Command != "echo from-explicit" {
+		t.Fatalf("explicit mainConfig hooks = %+v, want single pre-send hook", got.Hooks)
+	}
+
+	envCfg := filepath.Join(tmp, "env.toml")
+	envContent := `
+[[command_hooks]]
+event = "post-shutdown"
+command = "echo from-env"
+`
+	if err := os.WriteFile(envCfg, []byte(envContent), 0o600); err != nil {
+		t.Fatalf("WriteFile(envCfg): %v", err)
+	}
+	t.Setenv("NTM_CONFIG", envCfg)
+
+	gotEnv, err := LoadAllCommandHooksWithMainConfig("")
+	if err != nil {
+		t.Fatalf("LoadAllCommandHooksWithMainConfig(NTM_CONFIG): %v", err)
+	}
+	if len(gotEnv.Hooks) != 1 || gotEnv.Hooks[0].Event != EventPostShutdown || gotEnv.Hooks[0].Command != "echo from-env" {
+		t.Fatalf("NTM_CONFIG hooks = %+v, want single post-shutdown hook", gotEnv.Hooks)
+	}
+
+	// Leading "~/" must expand against HOME for both explicit paths and NTM_CONFIG.
+	t.Setenv("HOME", tmp)
+	t.Setenv("USERPROFILE", tmp)
+	tildeCfg := filepath.Join(tmp, "tilde.toml")
+	tildeContent := `
+[[command_hooks]]
+event = "pre-spawn"
+command = "echo from-tilde"
+`
+	if err := os.WriteFile(tildeCfg, []byte(tildeContent), 0o600); err != nil {
+		t.Fatalf("WriteFile(tildeCfg): %v", err)
+	}
+	gotTilde, err := LoadAllCommandHooksWithMainConfig("  ~/tilde.toml  ")
+	if err != nil {
+		t.Fatalf("LoadAllCommandHooksWithMainConfig(~/tilde.toml): %v", err)
+	}
+	if len(gotTilde.Hooks) != 1 || gotTilde.Hooks[0].Command != "echo from-tilde" {
+		t.Fatalf("tilde explicit hooks = %+v, want single pre-spawn hook", gotTilde.Hooks)
+	}
+	t.Setenv("NTM_CONFIG", "~/tilde.toml")
+	gotTildeEnv, err := LoadAllCommandHooksWithMainConfig("")
+	if err != nil {
+		t.Fatalf("LoadAllCommandHooksWithMainConfig(NTM_CONFIG=~/tilde.toml): %v", err)
+	}
+	if len(gotTildeEnv.Hooks) != 1 || gotTildeEnv.Hooks[0].Command != "echo from-tilde" {
+		t.Fatalf("tilde NTM_CONFIG hooks = %+v, want single pre-spawn hook", gotTildeEnv.Hooks)
+	}
+}

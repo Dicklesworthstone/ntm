@@ -23596,6 +23596,10 @@
             "type": "string",
             "description": "Agent type"
           },
+          "background_job_count": {
+            "type": "integer",
+            "description": "Background job count"
+          },
           "capture_collected_at": {
             "type": "string",
             "description": "Capture collected at"
@@ -24202,6 +24206,9 @@
           "claude_isolate_credentials": {
             "type": "boolean"
           },
+          "claude_isolation_key": {
+            "type": "string"
+          },
           "claude_token_file": {
             "type": "string"
           },
@@ -24632,13 +24639,13 @@
       "AgentTypeSpec": {
         "type": "object",
         "properties": {
-          "Count": {
+          "count": {
             "type": "integer"
           },
-          "Model": {
+          "model": {
             "type": "string"
           },
-          "Variants": {
+          "variants": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/AgentVariantSpec"
@@ -24646,24 +24653,22 @@
           }
         },
         "required": [
-          "Count",
-          "Model",
-          "Variants"
+          "count"
         ]
       },
       "AgentVariantSpec": {
         "type": "object",
         "properties": {
-          "Count": {
+          "count": {
             "type": "integer"
           },
-          "Model": {
+          "model": {
             "type": "string"
           }
         },
         "required": [
-          "Count",
-          "Model"
+          "count",
+          "model"
         ]
       },
       "AgentWaitRequest": {
@@ -24681,7 +24686,7 @@
           "panes": {
             "type": "array",
             "items": {
-              "type": "integer"
+              "type": "string"
             }
           },
           "poll_ms": {
@@ -24701,58 +24706,55 @@
       "AgentsSpec": {
         "type": "object",
         "properties": {
-          "Aider": {
+          "aider": {
             "$ref": "#/components/schemas/AgentTypeSpec"
           },
-          "Antigravity": {
+          "antigravity": {
             "$ref": "#/components/schemas/AgentTypeSpec"
           },
-          "Claude": {
+          "claude": {
             "$ref": "#/components/schemas/AgentTypeSpec"
           },
-          "Codex": {
+          "codex": {
             "$ref": "#/components/schemas/AgentTypeSpec"
           },
-          "Cursor": {
+          "cursor": {
             "$ref": "#/components/schemas/AgentTypeSpec"
           },
-          "Gemini": {
+          "gemini": {
             "$ref": "#/components/schemas/AgentTypeSpec"
           },
-          "Grok": {
+          "grok": {
             "$ref": "#/components/schemas/AgentTypeSpec"
           },
-          "Ollama": {
+          "ollama": {
             "$ref": "#/components/schemas/AgentTypeSpec"
           },
-          "Omp": {
+          "omp": {
             "$ref": "#/components/schemas/AgentTypeSpec"
           },
-          "Opencode": {
+          "opencode": {
             "$ref": "#/components/schemas/AgentTypeSpec"
           },
-          "Personas": {
+          "personas": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/PersonaSpec"
             }
           },
-          "Pi": {
+          "pi": {
             "$ref": "#/components/schemas/AgentTypeSpec"
           },
-          "Total": {
+          "total": {
             "type": "integer"
           },
-          "UserPane": {
+          "user_pane": {
             "type": "boolean"
           },
-          "Windsurf": {
+          "windsurf": {
             "$ref": "#/components/schemas/AgentTypeSpec"
           }
-        },
-        "required": [
-          "Personas"
-        ]
+        }
       },
       "AggregationBucket": {
         "type": "object",
@@ -26729,20 +26731,20 @@
       "AutomationConfig": {
         "type": "object",
         "properties": {
-          "AutoCommit": {
+          "auto_commit": {
             "type": "boolean"
           },
-          "AutoPush": {
+          "auto_push": {
             "type": "boolean"
           },
-          "ForceRelease": {
+          "force_release": {
             "type": "string"
           }
         },
         "required": [
-          "AutoCommit",
-          "AutoPush",
-          "ForceRelease"
+          "auto_commit",
+          "auto_push",
+          "force_release"
         ]
       },
       "AutomationGetResponse": {
@@ -27357,21 +27359,16 @@
       "BeadsSpec": {
         "type": "object",
         "properties": {
-          "AutoAssign": {
+          "auto_assign": {
             "type": "boolean"
           },
-          "Filter": {
+          "filter": {
             "type": "string"
           },
-          "Recipe": {
+          "recipe": {
             "type": "string"
           }
-        },
-        "required": [
-          "AutoAssign",
-          "Filter",
-          "Recipe"
-        ]
+        }
       },
       "BeadsStatsEnvelopeResponse": {
         "type": "object",
@@ -28414,20 +28411,16 @@
       "CASSSpec": {
         "type": "object",
         "properties": {
-          "Enabled": {
+          "enabled": {
             "type": "boolean"
           },
-          "MaxSessions": {
+          "max_sessions": {
             "type": "integer"
           },
-          "Query": {
+          "query": {
             "type": "string"
           }
-        },
-        "required": [
-          "MaxSessions",
-          "Query"
-        ]
+        }
       },
       "CASSStatusResponse": {
         "type": "object",
@@ -29057,17 +29050,13 @@
       "CheckpointSpec": {
         "type": "object",
         "properties": {
-          "Enabled": {
+          "enabled": {
             "type": "boolean"
           },
-          "Interval": {
+          "interval": {
             "type": "string"
           }
-        },
-        "required": [
-          "Enabled",
-          "Interval"
-        ]
+        }
       },
       "CheckpointsListEnvelopeResponse": {
         "type": "object",
@@ -32863,29 +32852,22 @@
       "ErrorConfig": {
         "type": "object",
         "properties": {
-          "MaxRetriesPerStage": {
+          "max_retries_per_stage": {
             "type": "integer"
           },
-          "OnAgentCrash": {
+          "on_agent_crash": {
             "type": "string"
           },
-          "OnAgentError": {
+          "on_agent_error": {
             "type": "string"
           },
-          "OnTimeout": {
+          "on_timeout": {
             "type": "string"
           },
-          "StageTimeoutMinutes": {
+          "stage_timeout_minutes": {
             "type": "integer"
           }
-        },
-        "required": [
-          "MaxRetriesPerStage",
-          "OnAgentCrash",
-          "OnAgentError",
-          "OnTimeout",
-          "StageTimeoutMinutes"
-        ]
+        }
       },
       "ErrorDetails": {
         "type": "object",
@@ -33874,6 +33856,9 @@
           "dismissed_by": {
             "type": "string"
           },
+          "dismissed_reason": {
+            "type": "string"
+          },
           "finding": {
             "$ref": "#/components/schemas/Finding"
           },
@@ -33925,6 +33910,9 @@
             "format": "date-time"
           },
           "dismissed_by": {
+            "type": "string"
+          },
+          "dismissed_reason": {
             "type": "string"
           },
           "finding": {
@@ -33995,28 +33983,28 @@
       "FlowConfig": {
         "type": "object",
         "properties": {
-          "ApprovalMode": {
+          "approval_mode": {
             "type": "string"
           },
-          "Initial": {
+          "initial": {
             "type": "string"
           },
-          "ParallelWithinStage": {
+          "parallel_within_stage": {
             "type": "boolean"
           },
-          "Quorum": {
+          "quorum": {
             "type": "integer"
           },
-          "RequireApproval": {
+          "require_approval": {
             "type": "boolean"
           },
-          "Stages": {
+          "stages": {
             "type": "array",
             "items": {
               "type": "string"
             }
           },
-          "Transitions": {
+          "transitions": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/Transition"
@@ -34024,13 +34012,8 @@
           }
         },
         "required": [
-          "ApprovalMode",
-          "Initial",
-          "ParallelWithinStage",
-          "Quorum",
-          "RequireApproval",
-          "Stages",
-          "Transitions"
+          "initial",
+          "transitions"
         ]
       },
       "FollowUpInfo": {
@@ -35331,15 +35314,15 @@
       "HealthSummary": {
         "type": "object",
         "properties": {
-          "BottleneckCount": {
+          "bottleneck_count": {
             "type": "integer",
             "description": "Bottleneck count"
           },
-          "DriftMessage": {
+          "drift_message": {
             "type": "string",
             "description": "Drift message"
           },
-          "DriftStatus": {
+          "drift_status": {
             "type": "string",
             "description": "Drift status",
             "enum": [
@@ -35350,16 +35333,14 @@
               "unknown"
             ]
           },
-          "TopBottleneck": {
+          "top_bottleneck": {
             "type": "string",
             "description": "Top bottleneck"
           }
         },
         "required": [
-          "DriftStatus",
-          "DriftMessage",
-          "TopBottleneck",
-          "BottleneckCount"
+          "drift_status",
+          "bottleneck_count"
         ]
       },
       "HealthSummaryModel": {
@@ -39940,76 +39921,67 @@
       "Persona": {
         "type": "object",
         "properties": {
-          "AgentType": {
+          "agent_type": {
             "type": "string"
           },
-          "ContextFiles": {
+          "context_files": {
             "type": "array",
             "items": {
               "type": "string"
             }
           },
-          "Description": {
+          "description": {
             "type": "string"
           },
-          "Extends": {
+          "extends": {
             "type": "string"
           },
-          "FocusPatterns": {
+          "focus_patterns": {
             "type": "array",
             "items": {
               "type": "string"
             }
           },
-          "Model": {
+          "model": {
             "type": "string"
           },
-          "Name": {
+          "name": {
             "type": "string"
           },
-          "ReasoningEffort": {
+          "reasoning_effort": {
             "type": "string"
           },
-          "SystemPrompt": {
+          "system_prompt": {
             "type": "string"
           },
-          "SystemPromptAppend": {
+          "system_prompt_append": {
             "type": "string"
           },
-          "Tags": {
+          "tags": {
             "type": "array",
             "items": {
               "type": "string"
             }
           },
-          "Temperature": {
+          "temperature": {
             "type": "number"
           }
         },
         "required": [
-          "AgentType",
-          "ContextFiles",
-          "Description",
-          "Extends",
-          "FocusPatterns",
-          "Model",
-          "Name",
-          "ReasoningEffort",
-          "SystemPrompt",
-          "SystemPromptAppend",
-          "Tags"
+          "agent_type",
+          "name"
         ]
       },
       "PersonaSet": {
         "type": "object",
         "properties": {
-          "Description": {
+          "description": {
             "type": "string"
           },
-          "Name": {
+          "name": {
             "type": "string"
           },
-          "Personas": {
+          "personas": {
             "type": "array",
             "items": {
               "type": "string"
@@ -40017,24 +39989,22 @@
           }
         },
         "required": [
-          "Description",
-          "Name",
-          "Personas"
+          "name",
+          "personas"
         ]
       },
       "PersonaSpec": {
         "type": "object",
         "properties": {
-          "Count": {
+          "count": {
             "type": "integer"
           },
-          "Name": {
+          "name": {
             "type": "string"
           }
         },
         "required": [
-          "Count",
-          "Name"
+          "name"
         ]
       },
       "PersonasEnvelopeResponse": {
@@ -41757,35 +41727,28 @@
       "PromptsSpec": {
         "type": "object",
         "properties": {
-          "Delay": {
+          "delay": {
             "type": "string"
           },
-          "Initial": {
+          "initial": {
             "type": "string"
           },
-          "PerAgent": {
+          "per_agent": {
             "type": "object",
             "additionalProperties": {
               "type": "string"
             }
           },
-          "Template": {
+          "template": {
             "type": "string"
           },
-          "Variables": {
+          "variables": {
             "type": "object",
             "additionalProperties": {
               "type": "string"
             }
           }
-        },
-        "required": [
-          "Delay",
-          "Initial",
-          "PerAgent",
-          "Template",
-          "Variables"
-        ]
+        }
       },
       "ProvenanceChain": {
         "type": "object",
@@ -47171,19 +47134,16 @@
       "SessionOptionsSpec": {
         "type": "object",
         "properties": {
-          "AutoRestart": {
+          "auto_restart": {
             "type": "boolean"
           },
-          "Checkpoint": {
+          "checkpoint": {
             "$ref": "#/components/schemas/CheckpointSpec"
           },
-          "Stagger": {
+          "stagger": {
             "$ref": "#/components/schemas/StaggerSpec"
           }
-        },
-        "required": [
-          "AutoRestart"
-        ]
+        }
       },
       "SessionRebalanceEnvelopeResponse": {
         "type": "object",
@@ -47869,28 +47829,25 @@
       "SetupPrompt": {
         "type": "object",
         "properties": {
-          "Default": {
+          "default": {
             "type": "string"
           },
-          "Key": {
+          "key": {
             "type": "string"
           },
-          "Question": {
+          "question": {
             "type": "string"
           },
-          "Required": {
+          "required": {
             "type": "boolean"
           },
-          "Validation": {
+          "validation": {
             "type": "string"
           }
         },
         "required": [
-          "Default",
-          "Key",
-          "Question",
-          "Required",
-          "Validation"
+          "key",
+          "question"
         ]
       },
       "SnapshotAgent": {
@@ -49602,17 +49559,13 @@
       "StaggerSpec": {
         "type": "object",
         "properties": {
-          "Enabled": {
+          "enabled": {
             "type": "boolean"
           },
-          "Interval": {
+          "interval": {
             "type": "string"
           }
-        },
-        "required": [
-          "Enabled",
-          "Interval"
-        ]
+        }
       },
       "StaleError": {
         "type": "object",
@@ -52439,20 +52392,20 @@
       "Transition": {
         "type": "object",
         "properties": {
-          "From": {
+          "from": {
             "type": "string"
           },
-          "To": {
+          "to": {
             "type": "string"
           },
-          "Trigger": {
+          "trigger": {
             "$ref": "#/components/schemas/Trigger"
           }
         },
         "required": [
-          "From",
-          "To",
-          "Trigger"
+          "from",
+          "to",
+          "trigger"
         ]
       },
       "TriageCacheInfo": {
@@ -52713,36 +52666,30 @@
       "Trigger": {
         "type": "object",
         "properties": {
-          "Command": {
+          "command": {
             "type": "string"
           },
-          "IdleMinutes": {
+          "idle_minutes": {
             "type": "integer"
           },
-          "Label": {
+          "label": {
             "type": "string"
           },
-          "Minutes": {
+          "minutes": {
             "type": "integer"
           },
-          "Pattern": {
+          "pattern": {
             "type": "string"
           },
-          "Role": {
+          "role": {
             "type": "string"
           },
-          "Type": {
+          "type": {
             "type": "string"
           }
         },
         "required": [
-          "Command",
-          "IdleMinutes",
-          "Label",
-          "Minutes",
-          "Pattern",
-          "Role",
-          "Type"
+          "type"
         ]
       },
       "UnassignableBead": {
@@ -53917,24 +53864,22 @@
       "WorkflowAgent": {
         "type": "object",
         "properties": {
-          "Count": {
+          "count": {
             "type": "integer"
           },
-          "Description": {
+          "description": {
             "type": "string"
           },
-          "Profile": {
+          "profile": {
             "type": "string"
           },
-          "Role": {
+          "role": {
             "type": "string"
           }
         },
         "required": [
-          "Count",
-          "Description",
-          "Profile",
-          "Role"
+          "profile",
+          "role"
         ]
       },
       "WorkflowControlEnvelopeResponse": {

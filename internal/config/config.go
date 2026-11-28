@@ -2049,8 +2049,10 @@ func findPaletteMarkdownForPathAndCWD(configPath, cwd string) string {
 		}
 	}
 	cwdPath := filepath.Join(cwd, "command_palette.md")
-	if _, err := os.Stat(cwdPath); err == nil {
-		return cwdPath
+	if info, err := os.Stat(cwdPath); err == nil && info.Mode().IsRegular() {
+		if verifySymlinkContainedUnder(cwd, cwdPath) == nil {
+			return cwdPath
+		}
 	}
 
 	return ""
@@ -2085,7 +2087,7 @@ func DetectPalettePathForConfigPathAndCWD(cfg *Config, configPath, cwd string) s
 //
 // Lines starting with # (but not ## or ###) are treated as comments.
 func LoadPaletteFromMarkdown(path string) ([]PaletteCmd, error) {
-	data, err := os.ReadFile(path)
+	data, err := readBoundedRegularConfigFile(path, maxProjectConfigBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -2985,7 +2987,7 @@ func CreateDefault(path string) (string, error) {
 		return "", err
 	}
 
-	if err := util.AtomicWriteFile(path, []byte(buffer.String()), 0644); err != nil {
+	if err := util.AtomicWriteFile(path, []byte(buffer.String()), 0600); err != nil {
 		return "", err
 	}
 
@@ -4733,7 +4735,7 @@ func SetProjectsBase(configPath, path string) error {
 
 	// Ensure config directory exists
 	configDir := filepath.Dir(configPath)
-	if err := os.MkdirAll(configDir, 0755); err != nil {
+	if err := os.MkdirAll(configDir, 0700); err != nil {
 		return fmt.Errorf("creating config directory: %w", err)
 	}
 
@@ -4747,7 +4749,7 @@ func SetProjectsBase(configPath, path string) error {
 	fileContents = upsertTOMLKey(fileContents, "projects_base", path)
 
 	// Write back
-	if err := util.AtomicWriteFile(configPath, []byte(fileContents), 0644); err != nil {
+	if err := util.AtomicWriteFile(configPath, []byte(fileContents), 0600); err != nil {
 		return fmt.Errorf("writing config: %w", err)
 	}
 

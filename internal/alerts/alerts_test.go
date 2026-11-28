@@ -426,8 +426,14 @@ func TestTrackerResolveIfUnchangedSkipsRefreshedAlert(t *testing.T) {
 		t.Fatal("expected alert to be active")
 	}
 
+	resolveIfUnchangedForTest := func(id string, lastSeenAt time.Time, count int) bool {
+		tracker.mu.Lock()
+		defer tracker.mu.Unlock()
+		return tracker.resolveIfUnchangedLocked(id, lastSeenAt, count)
+	}
+
 	tracker.AddAlert(alert)
-	if tracker.resolveIfUnchanged(alert.ID, stored.LastSeenAt, stored.Count) {
+	if resolveIfUnchangedForTest(alert.ID, stored.LastSeenAt, stored.Count) {
 		t.Fatal("old resolver should not resolve a refreshed alert")
 	}
 
@@ -440,7 +446,7 @@ func TestTrackerResolveIfUnchangedSkipsRefreshedAlert(t *testing.T) {
 	if !ok {
 		t.Fatal("expected refreshed alert to be active")
 	}
-	if !tracker.resolveIfUnchanged(alert.ID, refreshed.LastSeenAt, refreshed.Count) {
+	if !resolveIfUnchangedForTest(alert.ID, refreshed.LastSeenAt, refreshed.Count) {
 		t.Fatal("current resolver should resolve unchanged alert")
 	}
 	if active := tracker.GetActive(); len(active) != 0 {

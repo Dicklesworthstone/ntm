@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -27,7 +29,84 @@ var ErrOutputLimit = errors.New("cm output exceeds response budget")
 const (
 	maxCMResponseBytes = 10 << 20
 	maxCMStderrBytes   = 64 << 10
+	maxCMPIDFileBytes  = 64 << 10
 )
+
+var (
+	sharedCMLoopbackTransportOnce sync.Once
+	sharedCMLoopbackTransport     *http.Transport
+)
+
+func getCMLoopbackTransport() *http.Transport {
+	sharedCMLoopbackTransportOnce.Do(func() {
+		sharedCMLoopbackTransport = &http.Transport{
+			Proxy: nil, // Never route loopback CM daemon RPCs through HTTP_PROXY
+			DialContext: (&net.Dialer{
+				Timeout:   5 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+			MaxIdleConns:        16,
+			MaxIdleConnsPerHost: 4,
+			IdleConnTimeout:     30 * time.Second,
+		}
+	})
+	return sharedCMLoopbackTransport
+}
+
+// ReadPIDFileContained reads a cm-<session>.pid file safely (regular file,
+// symlink-contained under projectDir, bounded size) and decodes PIDFileInfo.
+func ReadPIDFileContained(projectDir, pidPath string) (PIDFileInfo, error) {
+	if _, err := os.Lstat(pidPath); err != nil {
+		return PIDFileInfo{}, err
+	}
+	rootAbs, err := filepath.Abs(projectDir)
+	if err != nil {
+		return PIDFileInfo{}, err
+	}
+	rootReal, err := filepath.EvalSymlinks(rootAbs)
+	if err != nil {
+		return PIDFileInfo{}, err
+	}
+	pidAbs, err := filepath.Abs(pidPath)
+	if err != nil {
+		return PIDFileInfo{}, err
+	}
+	pidReal, err := filepath.EvalSymlinks(pidAbs)
+	if err != nil {
+		return PIDFileInfo{}, err
+	}
+	rel, err := filepath.Rel(rootReal, pidReal)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return PIDFileInfo{}, fmt.Errorf("cm pid path %q escapes project directory %q", pidPath, projectDir)
+	}
+	info, err := os.Stat(pidReal)
+	if err != nil {
+		return PIDFileInfo{}, err
+	}
+	if !info.Mode().IsRegular() {
+		return PIDFileInfo{}, fmt.Errorf("cm pid path %q is not a regular file", pidPath)
+	}
+	if info.Size() > maxCMPIDFileBytes {
+		return PIDFileInfo{}, fmt.Errorf("cm pid file %q exceeds %d-byte limit", pidPath, maxCMPIDFileBytes)
+	}
+	f, err := os.Open(pidReal)
+	if err != nil {
+		return PIDFileInfo{}, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxCMPIDFileBytes+1))
+	if err != nil {
+		return PIDFileInfo{}, err
+	}
+	if int64(len(data)) > maxCMPIDFileBytes {
+		return PIDFileInfo{}, fmt.Errorf("cm pid file %q exceeds %d-byte limit", pidPath, maxCMPIDFileBytes)
+	}
+	var pidInfo PIDFileInfo
+	if err := json.Unmarshal(data, &pidInfo); err != nil {
+		return PIDFileInfo{}, fmt.Errorf("parsing cm pid file: %w", err)
+	}
+	return pidInfo, nil
+}
 
 // Client talks to a `cm serve` daemon. The daemon speaks MCP JSON-RPC over
 // HTTP at its root path (there are no REST routes such as /context or
@@ -50,16 +129,17 @@ type PIDFileInfo struct {
 
 // NewClient creates a new CM client by discovering the daemon port from the PID file.
 func NewClient(projectDir, sessionID string) (*Client, error) {
+	if strings.TrimSpace(sessionID) == "" || strings.ContainsAny(sessionID, "/\\\x00") || strings.Contains(sessionID, "..") {
+		return nil, fmt.Errorf("invalid cm session ID %q", sessionID)
+	}
 	// Read PID file to find port
 	pidPath := filepath.Join(projectDir, ".ntm", "pids", fmt.Sprintf("cm-%s.pid", sessionID))
-	data, err := os.ReadFile(pidPath)
+	info, err := ReadPIDFileContained(projectDir, pidPath)
 	if err != nil {
 		return nil, fmt.Errorf("reading cm pid file: %w", err)
 	}
-
-	var info PIDFileInfo
-	if err := json.Unmarshal(data, &info); err != nil {
-		return nil, fmt.Errorf("parsing cm pid file: %w", err)
+	if info.Port <= 0 || info.Port > 65535 {
+		return nil, fmt.Errorf("invalid cm daemon port %d", info.Port)
 	}
 
 	return NewPortClient(info.Port, sessionID), nil
@@ -72,7 +152,13 @@ func NewPortClient(port int, sessionID string) *Client {
 	return &Client{
 		baseURL:   fmt.Sprintf("http://127.0.0.1:%d", port),
 		sessionID: sessionID,
-		client:    &http.Client{Timeout: 10 * time.Second},
+		client: &http.Client{
+			Timeout:   10 * time.Second,
+			Transport: getCMLoopbackTransport(),
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 	}
 }
 

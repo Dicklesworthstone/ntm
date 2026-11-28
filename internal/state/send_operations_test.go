@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -17,6 +16,7 @@ import (
 // Tests for the durable idempotent operation records (send #245, interrupt).
 
 func TestCancelSendOperationUsesObservedSessionAndClaim(t *testing.T) {
+	t.Parallel()
 	store := testStore(t)
 	claim := func(session string) *SendOperation {
 		t.Helper()
@@ -52,6 +52,7 @@ func TestCancelSendOperationUsesObservedSessionAndClaim(t *testing.T) {
 }
 
 func TestRobotRequestSnapshotAndWaitCancellationIdentity(t *testing.T) {
+	t.Parallel()
 	store := testStore(t)
 	const id = "same-id"
 	for _, session := range []string{"alpha", "beta"} {
@@ -93,6 +94,7 @@ func TestRobotRequestSnapshotAndWaitCancellationIdentity(t *testing.T) {
 }
 
 func TestClaimSendOperationLifecycle(t *testing.T) {
+	t.Parallel()
 	store := testStore(t)
 
 	op := &SendOperation{
@@ -214,6 +216,7 @@ func TestClaimSendOperationLifecycle(t *testing.T) {
 // same ID under a different kind observes (never overwrites) the original
 // row so the caller can reject it as a conflict.
 func TestClaimSendOperationRecordsKind(t *testing.T) {
+	t.Parallel()
 	store := testStore(t)
 
 	stored, claimed, err := store.ClaimSendOperation(&SendOperation{
@@ -305,6 +308,7 @@ func sendOperationStoreAtMigration(t *testing.T, lastVersion int) *Store {
 // replayable: migration 025 backfills kind='send' and leaves the
 // (operation_id, session_name) key the idempotency invariant depends on.
 func TestSendOperationsKindMigrationBackfillsLegacyRows(t *testing.T) {
+	t.Parallel()
 	store := sendOperationStoreAtMigration(t, 24)
 	db := store.db
 	if _, err := db.Exec(`
@@ -337,6 +341,7 @@ func TestSendOperationsKindMigrationBackfillsLegacyRows(t *testing.T) {
 }
 
 func TestSendOperationsClaimFenceMigrationPreservesUnknownDelivery(t *testing.T) {
+	t.Parallel()
 	store := sendOperationStoreAtMigration(t, 25)
 	createdAt := time.Now().UTC().Add(-24 * time.Hour).Truncate(time.Microsecond)
 	completedAt := createdAt.Add(time.Minute)
@@ -415,6 +420,7 @@ func TestSendOperationsClaimFenceMigrationPreservesUnknownDelivery(t *testing.T)
 }
 
 func TestGetSendOperationUnknownID(t *testing.T) {
+	t.Parallel()
 	store := testStore(t)
 	got, err := store.GetSendOperation("missing", "proj")
 	if err != nil {
@@ -426,6 +432,7 @@ func TestGetSendOperationUnknownID(t *testing.T) {
 }
 
 func TestClaimSendOperationRequiresID(t *testing.T) {
+	t.Parallel()
 	store := testStore(t)
 	if _, _, err := store.ClaimSendOperation(&SendOperation{SessionName: "proj"}); err == nil {
 		t.Fatal("claim without ID succeeded; want error")
@@ -438,6 +445,7 @@ func TestClaimSendOperationRequiresID(t *testing.T) {
 // Sessions form independent operation-ID namespaces: the same ID claimed in
 // two sessions creates two rows rather than colliding.
 func TestClaimSendOperationSessionScoped(t *testing.T) {
+	t.Parallel()
 	store := testStore(t)
 
 	_, claimedA, err := store.ClaimSendOperation(&SendOperation{
@@ -463,6 +471,7 @@ func TestClaimSendOperationSessionScoped(t *testing.T) {
 }
 
 func TestReleaseSendOperation(t *testing.T) {
+	t.Parallel()
 	store := testStore(t)
 	op := &SendOperation{OperationID: "op-r", SessionName: "proj", BindingHash: "b"}
 	stored, _, err := store.ClaimSendOperation(op)
@@ -499,6 +508,7 @@ func TestReleaseSendOperation(t *testing.T) {
 }
 
 func TestTakeOverStaleSendOperation(t *testing.T) {
+	t.Parallel()
 	store := testStore(t)
 	stale := time.Now().UTC().Add(-time.Hour)
 	stored, _, err := store.ClaimSendOperation(&SendOperation{
@@ -537,15 +547,8 @@ func TestTakeOverStaleSendOperation(t *testing.T) {
 }
 
 func TestSendOperationStaleOwnerCannotMutateSuccessorAcrossStores(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "operations.db")
-	original, err := Open(path)
-	if err != nil {
-		t.Fatalf("open original store: %v", err)
-	}
-	t.Cleanup(func() { _ = original.Close() })
-	if err := original.Migrate(); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
+	t.Parallel()
+	original, path := openSeededFileStore(t, "operations.db")
 	successor, err := Open(path)
 	if err != nil {
 		t.Fatalf("open successor store: %v", err)
@@ -616,15 +619,8 @@ func TestSendOperationStaleOwnerCannotMutateSuccessorAcrossStores(t *testing.T) 
 }
 
 func TestSendOperationStartAndTakeoverHaveOneWinnerAcrossStores(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "operations.db")
-	owner, err := Open(path)
-	if err != nil {
-		t.Fatalf("open owner: %v", err)
-	}
-	t.Cleanup(func() { _ = owner.Close() })
-	if err := owner.Migrate(); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
+	t.Parallel()
+	owner, path := openSeededFileStore(t, "operations.db")
 	contender, err := Open(path)
 	if err != nil {
 		t.Fatalf("open contender: %v", err)
@@ -688,6 +684,7 @@ func TestSendOperationStartAndTakeoverHaveOneWinnerAcrossStores(t *testing.T) {
 }
 
 func TestGCCompletedSendOperations(t *testing.T) {
+	t.Parallel()
 	store := testStore(t)
 	stored, _, err := store.ClaimSendOperation(&SendOperation{
 		OperationID: "op-old", SessionName: "proj", BindingHash: "b",
@@ -722,6 +719,7 @@ func TestGCCompletedSendOperations(t *testing.T) {
 }
 
 func TestGCStaleOutputSeqWatermarks(t *testing.T) {
+	t.Parallel()
 	store := testStore(t)
 	old := time.Now().UTC().Add(-60 * 24 * time.Hour)
 	fresh := time.Now().UTC()

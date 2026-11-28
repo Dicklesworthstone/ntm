@@ -400,6 +400,9 @@ func (s *DefaultPaneSpawner) SpawnAgent(session, agentType string, index int, va
 	if err != nil {
 		return "", fmt.Errorf("preparing replacement agent: %w", err)
 	}
+	if err := spec.ValidateReplay(spec.AgentType); err != nil {
+		return "", fmt.Errorf("preparing replacement agent: %w", err)
+	}
 	ctx, cancel := stdcontext.WithTimeout(stdcontext.Background(), rotationReadyTimeout)
 	defer cancel()
 	pane, err := s.spawnAgentWithSpec(ctx, session, index, variant, workDir, spec, nil, nil)
@@ -632,7 +635,6 @@ func (s *DefaultPaneSpawner) agentLaunchSpec(session, agentType string, index in
 	if err != nil {
 		return tmux.AgentLaunchSpec{}, err
 	}
-	command = prefixValidatedEnvAssignments(command, piPluginEnv)
 	policy.LogClaudeHooksNotApplied("rotation", command, vars.ClaudeSettings)
 	if strings.TrimSpace(command) == "" {
 		return tmux.AgentLaunchSpec{}, fmt.Errorf("configured %s agent command rendered empty", agentType)
@@ -641,6 +643,12 @@ func (s *DefaultPaneSpawner) agentLaunchSpec(session, agentType string, index in
 		Version: tmux.AgentLaunchSpecVersion, AgentType: tmux.AgentType(agentType).Canonical(),
 		Command: command, Model: vars.Model, ModelAlias: vars.ModelAlias,
 		Persona: vars.PersonaName, ReasoningEffort: vars.ReasoningEffort,
+	}
+	if len(piPluginEnv) > 0 {
+		for name := range piPluginEnv {
+			spec.OmittedEnv = append(spec.OmittedEnv, name)
+		}
+		sort.Strings(spec.OmittedEnv)
 	}
 	if vars.SystemPromptFile != "" {
 		prompt, err := os.ReadFile(vars.SystemPromptFile)
@@ -767,6 +775,8 @@ func rotationPromptReady(captured string, pane tmux.Pane) (bool, string) {
 		working = agent.GrokActivelyWorking(captured, pane.Width)
 	case agent.AgentTypeOmp:
 		working = agent.OmpActivelyWorking(captured, pane.Width)
+	case agent.AgentTypePi:
+		working = agent.PiActivelyWorking(captured, pane.Width)
 	case agent.AgentTypeAntigravity:
 		working = agent.AntigravityActivelyWorking(captured, pane.Width)
 	case agent.AgentTypeOpencode:
@@ -812,6 +822,11 @@ func rotationPromptReady(captured string, pane tmux.Pane) (bool, string) {
 	}
 	if pane.Type.Canonical() == agent.AgentTypeOmp {
 		if box := agent.ParseOmpComposer(captured); box.Found && box.RowsBelow != 0 {
+			return false, "agent composer has an open completion list"
+		}
+	}
+	if pane.Type.Canonical() == agent.AgentTypePi {
+		if c := agent.ParsePiComposer(captured); c.Found && c.CompletionRows != 0 {
 			return false, "agent composer has an open completion list"
 		}
 	}
@@ -1087,6 +1102,8 @@ func (s *DefaultPaneSpawner) DeliverHandoffContext(ctx stdcontext.Context, sessi
 		confirmed, _, err = tmux.VerifyGrokSubmissionContext(deliveryCtx, ready.ID, prompt, ready.Width)
 	case agent.AgentTypeOmp:
 		confirmed, _, err = tmux.VerifyOmpSubmissionContext(deliveryCtx, ready.ID, prompt, ready.Width)
+	case agent.AgentTypePi:
+		confirmed, _, err = tmux.VerifyPiSubmissionContext(deliveryCtx, ready.ID, prompt, ready.Width)
 	case agent.AgentTypeOpencode:
 		confirmed, _, err = tmux.VerifyOpencodeSubmissionContext(deliveryCtx, ready.ID, prompt, ready.Width)
 	}
@@ -1239,46 +1256,6 @@ func resolvePiAgentCommandAndEnv() (string, map[string]string) {
 	}
 	shipped := plugins.ShippedPiPlugin()
 	return shipped.Command, shipped.Env
-}
-
-func prefixValidatedEnvAssignments(command string, env map[string]string) string {
-	if len(env) == 0 || strings.TrimSpace(command) == "" {
-		return command
-	}
-	keys := make([]string, 0, len(env))
-	for k := range env {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	var parts []string
-	for _, k := range keys {
-		if !isValidPOSIXEnvKey(k) {
-			continue
-		}
-		parts = append(parts, fmt.Sprintf("%s=%s", k, tmux.ShellQuote(env[k])))
-	}
-	if len(parts) == 0 {
-		return command
-	}
-	return strings.Join(parts, " ") + " " + command
-}
-
-func isValidPOSIXEnvKey(k string) bool {
-	if len(k) == 0 {
-		return false
-	}
-	for i := 0; i < len(k); i++ {
-		c := k[i]
-		isAlpha := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
-		isDigit := c >= '0' && c <= '9'
-		if i == 0 && !isAlpha {
-			return false
-		}
-		if !isAlpha && !isDigit {
-			return false
-		}
-	}
-	return true
 }
 
 func sendCompactionCommandToPane(sender paneInputSender, paneID string, cmd CompactionCommand) error {
@@ -2704,6 +2681,8 @@ func recordRotationToHistory(result RotationResult, session, agentType string, c
 		Timestamp:        result.Timestamp,
 		SessionName:      session,
 		AgentID:          result.OldAgentID,
+		NewAgentID:       result.NewAgentID,
+		NewPaneID:        result.NewPaneID,
 		AgentType:        agentType,
 		ContextBefore:    contextBefore,
 		EstimationMethod: "token_count",

@@ -308,4 +308,18 @@ func TestDomainPlannerDeterminismAndSingleStrategyBoost(t *testing.T) {
 	if len(depPlan) != 1 || depPlan[0].AgentType != "codex" {
 		t.Fatalf("dependency strategy should pick codex specialist (0.95 vs 0.90), got %+v", depPlan)
 	}
+
+	// Verify 12-harness confidence normalization and non-generic reasoning.
+	if got := CalculateMatchConfidence("agy", "Analyze architecture", "P1", "balanced"); got <= 0.7 {
+		t.Fatalf("expected agy analysis confidence > 0.7, got %v", got)
+	}
+	if got := CalculateMatchConfidence("grok", "Analyze crash", "P1", "balanced"); got <= 0.7 {
+		t.Fatalf("expected grok analysis confidence > 0.7, got %v", got)
+	}
+	if got := CalculateMatchConfidence("pi", "Implement helper", "P2", "balanced"); got <= 0.7 {
+		t.Fatalf("expected pi feature confidence > 0.7, got %v", got)
+	}
+	if reason := BuildReasoning("agy", "Analyze router", "P1", "balanced"); !strings.Contains(reason, "Antigravity") {
+		t.Fatalf("BuildReasoning(agy) = %q, want Antigravity mention", reason)
+	}
 }

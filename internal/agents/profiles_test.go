@@ -10,10 +10,19 @@ import (
 func TestNewProfileMatcher(t *testing.T) {
 	pm := NewProfileMatcher()
 
-	// Should have all default profiles (claude, codex, gemini, antigravity)
+	// Should have all 12 built-in harness default profiles
 	profiles := pm.AllProfiles()
-	if len(profiles) != 4 {
-		t.Errorf("expected 4 profiles, got %d", len(profiles))
+	if len(profiles) != 12 {
+		t.Errorf("expected 12 profiles, got %d", len(profiles))
+	}
+	for _, want := range []AgentType{
+		AgentTypeClaude, AgentTypeCodex, AgentTypeGemini, AgentTypeAntigravity,
+		AgentTypeGrok, AgentTypeOmp, AgentTypePi, AgentTypeOpencode,
+		AgentTypeCursor, AgentTypeWindsurf, AgentTypeAider, AgentTypeOllama,
+	} {
+		if p := pm.GetProfile(want); p == nil {
+			t.Errorf("expected default profile for %q", want)
+		}
 	}
 
 	// Check Claude profile
@@ -379,5 +388,23 @@ func TestScoreResult_UnknownAgent(t *testing.T) {
 	}
 	if result.Reason == "" {
 		t.Error("should provide reason for rejection")
+	}
+}
+
+func TestRecommendAgent_DeterministicTieBreak(t *testing.T) {
+	pm := NewProfileMatcher()
+	task := TaskInfo{
+		Title:         "Polish web dashboard component",
+		Type:          "feature",
+		AffectedFiles: []string{"web/src/components/Card.tsx"},
+	}
+
+	first, firstRes := pm.RecommendAgent(task)
+	for i := 0; i < 50; i++ {
+		got, res := pm.RecommendAgent(task)
+		if got != first || res.Score != firstRes.Score {
+			t.Fatalf("iteration %d: RecommendAgent() = (%q, %.4f), want deterministic (%q, %.4f)",
+				i, got, res.Score, first, firstRes.Score)
+		}
 	}
 }

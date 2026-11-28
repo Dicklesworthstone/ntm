@@ -29,7 +29,7 @@ var (
 	buildPaneCmdFn           = tmux.BuildPaneCommand
 	prepareLaunchCommandFn   = PrepareLaunchCommand
 	readPaneLaunchSpecFn     = tmux.ReadPaneLaunchSpecContext
-	prepareAgentLaunchSpecFn = PrepareAgentLaunchSpec
+	prepareAgentLaunchSpecFn = PrepareAgentLaunchSpecInPlace
 	paneWorkingDirFn         = monitorPaneWorkingDirectory
 	sleepFn                  = time.Sleep
 	checkSessionFn           = health.CheckSession
@@ -124,22 +124,25 @@ func validateRestartWorkingDirectory(dir string) error {
 
 // AgentState tracks the state of an individual agent for restart purposes
 type AgentState struct {
-	PaneID              string
-	PaneIndex           int
-	ShellPID            int    // Shell PID from tmux #{pane_pid} — used for PID-based liveness checks
-	AgentType           string // cc, cod, gmi
-	Model               string // Model variant (opus, sonnet, etc.)
-	Command             string // Original environment-free launch command
-	LaunchBinding       *LaunchBinding
-	RestartCount        int
-	LastCrash           time.Time
-	LastRestart         time.Time // When agent was last restarted
-	Healthy             bool
-	ConsecutiveFailures int       // Consecutive health check failures (for text-based debounce)
-	LastFailureReason   string    // Most recent failure reason (for logging)
-	RateLimited         bool      // Currently rate limited
-	LastRateLimitTime   time.Time // When rate limit was last detected
-	WaitSeconds         int       // Suggested wait time from rate limit message
+	PaneID                   string
+	PaneIndex                int
+	ShellPID                 int    // Shell PID from tmux #{pane_pid} — used for PID-based liveness checks
+	AgentType                string // cc, cod, gmi
+	Model                    string // Model variant (opus, sonnet, etc.)
+	Command                  string // Original environment-free launch command
+	LaunchBinding            *LaunchBinding
+	RestartCount             int
+	LastCrash                time.Time
+	LastRestart              time.Time // When agent was last restarted
+	Healthy                  bool
+	Restarting               bool      // True while a restart goroutine is actively in flight
+	NextRetryAt              time.Time // Earliest time to retry auto-restart after a transient failure/refusal
+	ConsecutiveRestartErrors int       // Transient restart failures/refusals since last healthy/successful restart
+	ConsecutiveFailures      int       // Consecutive health check failures (for text-based debounce)
+	LastFailureReason        string    // Most recent failure reason (for logging)
+	RateLimited              bool      // Currently rate limited
+	LastRateLimitTime        time.Time // When rate limit was last detected
+	WaitSeconds              int       // Suggested wait time from rate limit message
 }
 
 // Monitor watches agent health and handles auto-restart
@@ -394,8 +397,10 @@ func (m *Monitor) checkHealth(ctx context.Context) {
 	}
 
 	var crashes []crashEvent
+	var retries []AgentState
 	var rateLimits []rateLimitEvent
 	var rateLimitClears []rateLimitClearEvent
+	now := time.Now()
 
 	m.mu.Lock()
 	// Build a map of pane health by pane ID
@@ -506,15 +511,24 @@ func (m *Monitor) checkHealth(ctx context.Context) {
 
 				if agentState.ConsecutiveFailures >= threshold {
 					agentState.Healthy = false
-					agentState.LastCrash = time.Now()
+					agentState.LastCrash = now
 					agentState.ConsecutiveFailures = 0
+					agentState.NextRetryAt = time.Time{}
 					crashes = append(crashes, crashEvent{*agentState, reason})
 				}
+			} else if !agentState.Restarting && m.autoRestart &&
+				agentState.RestartCount < m.cfg.Resilience.MaxRestarts &&
+				!agentState.NextRetryAt.IsZero() && !now.Before(agentState.NextRetryAt) {
+				agentState.Restarting = true
+				agentState.NextRetryAt = time.Time{}
+				retries = append(retries, *agentState)
 			}
 		} else {
 			// Agent is healthy again
 			agentState.ConsecutiveFailures = 0
 			agentState.Healthy = true
+			agentState.NextRetryAt = time.Time{}
+			agentState.ConsecutiveRestartErrors = 0
 		}
 	}
 	m.mu.Unlock()
@@ -528,6 +542,14 @@ func (m *Monitor) checkHealth(ctx context.Context) {
 	}
 	for i := range crashes {
 		m.handleCrash(ctx, &crashes[i].agent, crashes[i].reason)
+	}
+	for i := range retries {
+		retryAgent := retries[i]
+		m.wg.Add(1)
+		go func(a AgentState) {
+			defer m.wg.Done()
+			m.restartAgent(ctx, &a)
+		}(retryAgent)
 	}
 }
 
@@ -802,6 +824,14 @@ func (m *Monitor) handleCrash(ctx context.Context, agent *AgentState, reason str
 			log.Printf("[resilience] Refusing to auto-restart agent %s (type %s): %v", agent.PaneID, agent.AgentType, err)
 			return
 		}
+		m.mu.Lock()
+		a := m.agents[agent.PaneID]
+		if a == nil || a.Restarting {
+			m.mu.Unlock()
+			return
+		}
+		a.Restarting = true
+		m.mu.Unlock()
 		// Schedule restart
 		m.wg.Add(1)
 		go func() {
@@ -841,7 +871,46 @@ func validateAutomatedMonitorRestart(agentType string) error {
 
 // restartAgent restarts a crashed agent after the configured delay
 func (m *Monitor) restartAgent(ctx context.Context, agent *AgentState) {
+	var (
+		currentAgent     *AgentState
+		restarted        bool
+		recovered        bool
+		permanentRefusal bool
+	)
+	defer func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		a := m.agents[agent.PaneID]
+		if a == nil || (currentAgent != nil && a != currentAgent) {
+			return
+		}
+		a.Restarting = false
+		if restarted || recovered || permanentRefusal || a.Healthy || ctx.Err() != nil || a.RestartCount >= m.cfg.Resilience.MaxRestarts {
+			a.NextRetryAt = time.Time{}
+			if restarted || recovered || a.Healthy {
+				a.ConsecutiveRestartErrors = 0
+			}
+			return
+		}
+		// Transient error or temporary refusal (e.g., active RotationToken,
+		// tmux lookup hiccup, or send failure): schedule exponential backoff
+		// retry instead of permanently wedging on Healthy=false.
+		a.ConsecutiveRestartErrors++
+		backoff := time.Duration(m.cfg.Resilience.RestartDelaySeconds) * time.Second
+		if backoff <= 0 {
+			backoff = 5 * time.Second
+		}
+		for i := 1; i < a.ConsecutiveRestartErrors && backoff < 5*time.Minute; i++ {
+			backoff *= 2
+		}
+		if backoff > 5*time.Minute {
+			backoff = 5 * time.Minute
+		}
+		a.NextRetryAt = time.Now().Add(backoff)
+	}()
+
 	if err := validateAutomatedMonitorRestart(agent.AgentType); err != nil {
+		permanentRefusal = true
 		log.Printf("[resilience] Refusing to restart agent %s: %v", agent.PaneID, err)
 		return
 	}
@@ -872,7 +941,8 @@ func (m *Monitor) restartAgent(ctx context.Context, agent *AgentState) {
 
 	m.mu.Lock()
 	// Check if still in crashed state (could have been stopped or manually fixed)
-	currentAgent, ok := m.agents[agent.PaneID]
+	var ok bool
+	currentAgent, ok = m.agents[agent.PaneID]
 	if !ok || currentAgent.Healthy {
 		m.mu.Unlock()
 		return
@@ -885,13 +955,17 @@ func (m *Monitor) restartAgent(ctx context.Context, agent *AgentState) {
 	registeredShellPID := shellPID
 	m.mu.Unlock()
 	if err := validateAutomatedMonitorRestart(trackedAgentType); err != nil {
+		permanentRefusal = true
 		log.Printf("[resilience] Refusing to restart agent %s: %v", agent.PaneID, err)
 		return
 	}
 	markRecovered := func() {
+		recovered = true
 		m.mu.Lock()
 		if a := m.agents[agent.PaneID]; a == currentAgent {
 			a.Healthy = true
+			a.NextRetryAt = time.Time{}
+			a.ConsecutiveRestartErrors = 0
 		}
 		m.mu.Unlock()
 	}
@@ -908,6 +982,7 @@ func (m *Monitor) restartAgent(ctx context.Context, agent *AgentState) {
 			return nil
 		}
 		if pane == nil {
+			permanentRefusal = true
 			log.Printf("[resilience] Retiring stale pane binding %s: pane no longer exists in session %s", agent.PaneID, m.session)
 			m.mu.Lock()
 			// Remember the retirement: the pane is still listed in the
@@ -924,6 +999,7 @@ func (m *Monitor) restartAgent(ctx context.Context, agent *AgentState) {
 			return nil
 		}
 		if pane.IsServicePane() || pane.Dead {
+			permanentRefusal = true
 			log.Printf("[resilience] Refusing to restart agent %s: destination is a service or dead pane", agent.PaneID)
 			return nil
 		}
@@ -962,10 +1038,12 @@ func (m *Monitor) restartAgent(ctx context.Context, agent *AgentState) {
 	workDir := m.projectDir
 	if launchSpec != nil {
 		if err := launchSpec.ValidateReplay(tmux.AgentType(trackedAgentType)); err != nil {
+			permanentRefusal = true
 			log.Printf("[resilience] Refusing to restart agent %s: invalid tracked launch specification: %v", agent.PaneID, err)
 			return
 		}
 		if err := launchSpec.Validate(livePane.Type); err != nil {
+			permanentRefusal = true
 			log.Printf("[resilience] Refusing to restart agent %s: live pane identity changed: %v", agent.PaneID, err)
 			return
 		}
@@ -983,6 +1061,7 @@ func (m *Monitor) restartAgent(ctx context.Context, agent *AgentState) {
 		preparedAgentCommand, err = prepareSpecFunc(ctx, m.cfg, *launchSpec, workDir, m.session, livePane.Index)
 	} else {
 		if registeredShellPID > 0 && livePane.PID > 0 && livePane.PID != registeredShellPID {
+			permanentRefusal = true
 			log.Printf("[resilience] Refusing to restart agent %s: changed shell has no launch specification; stale manifest cannot establish its identity", agent.PaneID)
 			return
 		}
@@ -1074,10 +1153,13 @@ func (m *Monitor) restartAgent(ctx context.Context, agent *AgentState) {
 		return
 	}
 
+	restarted = true
 	m.mu.Lock()
 	var finalRestartCount int
 	if a := m.agents[agent.PaneID]; a == currentAgent {
 		a.Healthy = true
+		a.NextRetryAt = time.Time{}
+		a.ConsecutiveRestartErrors = 0
 		a.LastRestart = time.Now()
 		a.PaneIndex = latestPane.Index
 		if latestPane.PID > 0 {

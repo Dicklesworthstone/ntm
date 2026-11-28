@@ -810,7 +810,7 @@ func TestModeAssignmentAgentColorUsesSemanticPalette(t *testing.T) {
 	th := theme.CatppuccinMocha
 	sem := th.Semantic()
 	canonicalAgents := []string{
-		"cc", "cod", "gmi", "agy", "grok", "omp",
+		"cc", "cod", "gmi", "agy", "grok", "omp", "pi",
 		"cursor", "windsurf", "aider", "oc", "ollama", "user",
 	}
 	for _, ag := range canonicalAgents {
@@ -826,5 +826,11 @@ func TestModeAssignmentAgentColorUsesSemanticPalette(t *testing.T) {
 	}
 	if got := modeAssignmentAgentLabel("opencode"); got != "oc" {
 		t.Errorf("modeAssignmentAgentLabel(opencode) = %q, want oc", got)
+	}
+	if got := modeAssignmentAgentLabel("pi-agent"); got != "pi" {
+		t.Errorf("modeAssignmentAgentLabel(pi-agent) = %q, want pi", got)
+	}
+	if got := modeAssignmentAgentLabel("αβγδ"); got != "αβγ" {
+		t.Errorf("modeAssignmentAgentLabel(utf8) = %q, want αβγ", got)
 	}
 }

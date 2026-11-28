@@ -476,6 +476,16 @@ func (t *TimelineTracker) AddMarker(marker TimelineMarker) TimelineMarker {
 	}
 
 	t.markers = append(t.markers, marker)
+	maxMarkers := t.config.MaxEventsPerAgent
+	if maxMarkers <= 0 {
+		maxMarkers = 10000
+	}
+	if len(t.markers) > maxMarkers {
+		drop := len(t.markers) - maxMarkers
+		remaining := copy(t.markers, t.markers[drop:])
+		clear(t.markers[remaining:])
+		t.markers = t.markers[:remaining]
+	}
 
 	// Notify callbacks (copy to avoid holding lock during callback)
 	callbacks := make([]func(TimelineMarker), len(t.onMarkerAdd))
@@ -540,6 +550,7 @@ func (t *TimelineTracker) PruneMarkers() int {
 	if keepFrom == -1 {
 		// All markers are old
 		pruned := len(t.markers)
+		clear(t.markers)
 		t.markers = t.markers[:0]
 		return pruned
 	}
@@ -549,7 +560,9 @@ func (t *TimelineTracker) PruneMarkers() int {
 	}
 
 	pruned := keepFrom
-	t.markers = t.markers[keepFrom:]
+	remaining := copy(t.markers, t.markers[keepFrom:])
+	clear(t.markers[remaining:])
+	t.markers = t.markers[:remaining]
 	return pruned
 }
 

@@ -143,7 +143,7 @@ func (h *SessionCoordinatorHost) ClaimPending() (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return false, file.Close()
+	return false, closeControlLock(file)
 }
 
 // Activate takes exclusive coordination ownership unless a foreground claim
@@ -179,7 +179,7 @@ func (h *SessionCoordinatorHost) Deactivate() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.active != nil {
-		_ = h.active.Close()
+		_ = closeControlLock(h.active)
 		h.active = nil
 	}
 }
@@ -214,7 +214,7 @@ func (h *SessionCoordinatorHost) Close() {
 	}
 	h.closed = true
 	if h.active != nil {
-		_ = h.active.Close()
+		_ = closeControlLock(h.active)
 		h.active = nil
 	}
 	h.status.State = SessionCoordinatorStopped
@@ -262,7 +262,7 @@ func ClaimSessionCoordinator(ctx context.Context, session string) (*SessionCoord
 	}
 	active, waited, err := waitControlLock(waitCtx, prefix+".lock", true)
 	if err != nil {
-		_ = claim.Close()
+		_ = closeControlLock(claim)
 		if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
 			return nil, fmt.Errorf("the session monitor did not stop its coordinator for %s within %s", session, sessionCoordinatorClaimTimeout)
 		}
@@ -277,11 +277,11 @@ func (c *SessionCoordinatorClaim) Release() {
 		return
 	}
 	if c.active != nil {
-		_ = c.active.Close()
+		_ = closeControlLock(c.active)
 		c.active = nil
 	}
 	if c.claim != nil {
-		_ = c.claim.Close()
+		_ = closeControlLock(c.claim)
 		c.claim = nil
 	}
 }

@@ -344,7 +344,7 @@ coordination = "parallel"
 		t.Fatalf("write invalid workflow: %v", err)
 	}
 
-	_, err := loadFromDir(dir, "project")
+	_, err := loadFromDir(dir, dir, "project")
 	if err == nil {
 		t.Fatal("expected invalid workflow file to fail")
 	}

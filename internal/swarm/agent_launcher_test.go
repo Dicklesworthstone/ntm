@@ -105,20 +105,21 @@ func (m *MockTmuxClient) Reset() {
 func TestFormatPaneTarget(t *testing.T) {
 	tests := []struct {
 		session  string
+		window   int
 		pane     int
 		expected string
 	}{
-		{"myproject", 1, "myproject:1.1"},
-		{"cc_agents_1", 5, "cc_agents_1:1.5"},
-		{"test-session", 10, "test-session:1.10"},
+		{"myproject", 0, 1, "myproject:0.1"},
+		{"cc_agents_1", 1, 5, "cc_agents_1:1.5"},
+		{"test-session", 3, 10, "test-session:3.10"},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.expected, func(t *testing.T) {
-			result := formatPaneTarget(tt.session, tt.pane)
+			result := formatPaneTargetWithWindow(tt.session, tt.window, tt.pane)
 			if result != tt.expected {
-				t.Errorf("formatPaneTarget(%q, %d) = %q, want %q",
-					tt.session, tt.pane, result, tt.expected)
+				t.Errorf("formatPaneTargetWithWindow(%q, %d, %d) = %q, want %q",
+					tt.session, tt.window, tt.pane, result, tt.expected)
 			}
 		})
 	}
@@ -863,10 +864,22 @@ func TestLaunchCommand_ToShellCommandCarriesEnv(t *testing.T) {
 	t.Run("malformed entries are dropped rather than corrupting the line", func(t *testing.T) {
 		lc := LaunchCommand{
 			Binary: "claude",
-			Env:    []string{"not-an-assignment", "=novalue", "GOOD=yes"},
+			Env:    []string{"not-an-assignment", "=novalue", "BAD;touch /tmp/pwn=1", "1BAD=x", "GOOD=yes"},
 		}
 		if got := lc.ToShellCommand(); got != "GOOD='yes' claude" {
-			t.Fatalf("ToShellCommand() = %q, want malformed entries skipped", got)
+			t.Fatalf("ToShellCommand() = %q, want malformed/unsafe entries skipped", got)
+		}
+	})
+
+	t.Run("rendered command template in binary is preserved with safe env prefix", func(t *testing.T) {
+		lc := LaunchCommand{
+			Binary: "claude --model 'saved-opus' --effort high",
+			Env:    []string{"FOO BAR=drop", "A$B=drop", "GOOD_KEY=ok"},
+		}
+		got := lc.ToShellCommand()
+		want := "GOOD_KEY='ok' claude --model 'saved-opus' --effort high"
+		if got != want {
+			t.Fatalf("ToShellCommand() = %q, want %q", got, want)
 		}
 	})
 }

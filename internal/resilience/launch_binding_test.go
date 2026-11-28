@@ -770,3 +770,75 @@ exec "$@"
 		})
 	}
 }
+
+func TestPrepareAgentLaunchPlan_PreservesClaudeIsolationKey(t *testing.T) {
+	if runtime.GOOS == "darwin" {
+		t.Skip("Claude credential isolation intentionally rejects macOS Keychain credentials")
+	}
+	fakeHome := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(fakeHome, ".claude"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", fakeHome)
+	root := t.TempDir()
+	cfg := config.Default()
+	cfg.Agents.ClaudeIsolateCredentials = true
+
+	for _, tc := range []struct {
+		name         string
+		isolationKey string
+		paneIndex    int
+		wantSubstr   string
+	}{
+		{name: "controller key overrides pane index 0", isolationKey: "controller", paneIndex: 0, wantSubstr: "multiwin/controller'"},
+		{name: "logical slot key overrides window-local pane 0", isolationKey: "2", paneIndex: 0, wantSubstr: "multiwin/2'"},
+		{name: "empty key falls back to pane index", isolationKey: "", paneIndex: 3, wantSubstr: "multiwin/3'"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := tmux.AgentLaunchSpec{
+				Version:                  tmux.AgentLaunchSpecVersion,
+				AgentType:                tmux.AgentClaude,
+				Command:                  "claude",
+				ClaudeIsolateCredentials: true,
+				ClaudeIsolationKey:       tc.isolationKey,
+			}
+			plan, err := PreflightAgentLaunchSpec(t.Context(), cfg, spec, root)
+			if err != nil {
+				t.Fatalf("PreflightAgentLaunchSpec: %v", err)
+			}
+			// Cross-pane replay (Preview/Prepare) must always isolate to the
+			// destination pane index rather than reusing the predecessor's key.
+			replaySubstr := fmt.Sprintf("multiwin/%d'", tc.paneIndex)
+			replayCmd, err := plan.Preview(t.Context(), root, "multiwin", tc.paneIndex)
+			if err != nil {
+				t.Fatalf("Preview: %v", err)
+			}
+			if !strings.Contains(replayCmd, replaySubstr) {
+				t.Fatalf("Preview = %q, want destination CLAUDE_CONFIG_DIR containing %q", replayCmd, replaySubstr)
+			}
+			// In-place restart (PreviewInPlace/PrepareInPlace) preserves any
+			// persisted ClaudeIsolationKey so multi-window panes do not collide.
+			dryCmd, err := plan.PreviewInPlace(t.Context(), root, "multiwin", tc.paneIndex)
+			if err != nil {
+				t.Fatalf("PreviewInPlace: %v", err)
+			}
+			if !strings.Contains(dryCmd, tc.wantSubstr) {
+				t.Fatalf("PreviewInPlace = %q, want CLAUDE_CONFIG_DIR containing %q", dryCmd, tc.wantSubstr)
+			}
+			liveCmd, err := plan.PrepareInPlace(t.Context(), root, "multiwin", tc.paneIndex)
+			if err != nil {
+				t.Fatalf("PrepareInPlace: %v", err)
+			}
+			if !strings.Contains(liveCmd, tc.wantSubstr) {
+				t.Fatalf("PrepareInPlace = %q, want CLAUDE_CONFIG_DIR containing %q", liveCmd, tc.wantSubstr)
+			}
+			directInPlace, err := PrepareAgentLaunchSpecInPlace(t.Context(), cfg, spec, root, "multiwin", tc.paneIndex)
+			if err != nil {
+				t.Fatalf("PrepareAgentLaunchSpecInPlace: %v", err)
+			}
+			if !strings.Contains(directInPlace, tc.wantSubstr) {
+				t.Fatalf("PrepareAgentLaunchSpecInPlace = %q, want CLAUDE_CONFIG_DIR containing %q", directInPlace, tc.wantSubstr)
+			}
+		})
+	}
+}

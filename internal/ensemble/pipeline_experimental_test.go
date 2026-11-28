@@ -15,6 +15,7 @@ import (
 )
 
 func TestValidatePipelineConfig(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name    string
 		cfg     *EnsembleConfig
@@ -71,6 +72,7 @@ func TestValidatePipelineConfig(t *testing.T) {
 }
 
 func TestEnsembleManager_RunStage1_NilConfig(t *testing.T) {
+	t.Parallel()
 	m := &EnsembleManager{}
 	_, err := m.RunStage1(nil, nil)
 	if err == nil {
@@ -79,6 +81,7 @@ func TestEnsembleManager_RunStage1_NilConfig(t *testing.T) {
 }
 
 func TestEnsembleManager_RunStage2_NilConfig(t *testing.T) {
+	t.Parallel()
 	m := &EnsembleManager{}
 	_, err := m.RunStage2(nil, nil, nil)
 	if err == nil {
@@ -87,6 +90,7 @@ func TestEnsembleManager_RunStage2_NilConfig(t *testing.T) {
 }
 
 func TestEnsembleManager_RunStage3_NilConfig(t *testing.T) {
+	t.Parallel()
 	m := &EnsembleManager{}
 	_, err := m.RunStage3(nil, nil, nil)
 	if err == nil {
@@ -116,10 +120,7 @@ func stage3TestOutputs() []ModeOutput {
 }
 
 func TestEnsembleManager_RunStage3_ManualStrategyStaysMechanical(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	t.Setenv("XDG_CONFIG_HOME", "")
-	t.Setenv("NTM_CONFIG", "")
-	resetDefaultStateStoreForTest()
+	seedDefaultStateStoreHome(t)
 	defer resetDefaultStateStoreForTest()
 	m := &EnsembleManager{}
 	cfg := &EnsembleConfig{
@@ -143,10 +144,7 @@ func TestEnsembleManager_RunStage3_ManualStrategyStaysMechanical(t *testing.T) {
 }
 
 func TestEnsembleManager_RunStage3_AgentStrategyRecordsExplicitFallback(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	t.Setenv("XDG_CONFIG_HOME", "")
-	t.Setenv("NTM_CONFIG", "")
-	resetDefaultStateStoreForTest()
+	seedDefaultStateStoreHome(t)
 	defer resetDefaultStateStoreForTest()
 	m := &EnsembleManager{}
 	cfg := &EnsembleConfig{
@@ -179,6 +177,7 @@ func TestEnsembleManager_RunStage3_AgentStrategyRecordsExplicitFallback(t *testi
 }
 
 func TestEnsembleManager_RunStage3CanceledNeverReportsMechanicalSuccess(t *testing.T) {
+	t.Parallel()
 	for _, strategy := range []SynthesisStrategy{StrategyManual, StrategyConsensus} {
 		t.Run(string(strategy), func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
@@ -197,6 +196,7 @@ func TestEnsembleManager_RunStage3CanceledNeverReportsMechanicalSuccess(t *testi
 }
 
 func TestCollectAssignedModeOutputsPreservesCallerCancellation(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	manager := NewEnsembleManager()
@@ -327,6 +327,7 @@ func TestConfigureSessionSynthesisRefusesUnsafeLeadPanes(t *testing.T) {
 }
 
 func TestSynthesisResultToReport(t *testing.T) {
+	t.Parallel()
 	result := &SynthesisResult{
 		Summary:    "Unified thesis.",
 		Findings:   []Finding{{Finding: "F1", Impact: ImpactHigh, Confidence: 0.9}},
@@ -353,6 +354,7 @@ func TestSynthesisResultToReport(t *testing.T) {
 }
 
 func TestEnsembleManager_RunStage3_EmptyOutputs(t *testing.T) {
+	t.Parallel()
 	m := &EnsembleManager{}
 	cfg := &EnsembleConfig{
 		SessionName: "test",
@@ -438,6 +440,7 @@ func TestCollectAssignedModeOutputsRejectsInvalidCapturedResults(t *testing.T) {
 }
 
 func TestFinishPipelineSynthesisPreservesCallerInterruption(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name       string
 		logMessage string
@@ -501,10 +504,7 @@ func TestFinishPipelineSynthesisPreservesCallerInterruption(t *testing.T) {
 }
 
 func TestFinishPipelineSynthesisUnavailableLeadRetainsMechanicalResult(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	t.Setenv("XDG_CONFIG_HOME", "")
-	t.Setenv("NTM_CONFIG", "")
-	resetDefaultStateStoreForTest()
+	seedDefaultStateStoreHome(t)
 	t.Cleanup(resetDefaultStateStoreForTest)
 	manager := NewEnsembleManager()
 	result := &EnsembleResult{

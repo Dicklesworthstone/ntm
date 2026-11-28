@@ -41,6 +41,16 @@ type ScannerConfig struct {
 
 	// Notifications for scan events
 	Notifications ScannerNotifications `toml:"-" yaml:"notifications"`
+
+	// ProjectExplicitBeadsAutoClose reports whether a project .ntm.yaml
+	// explicitly configured scanner.beads.auto_close (distinguishing explicit
+	// project opt-in from DefaultScannerConfig().Beads.AutoClose).
+	ProjectExplicitBeadsAutoClose bool `toml:"-" yaml:"-"`
+
+	// ProjectExplicitNotifications reports whether a project .ntm.yaml
+	// explicitly configured scanner.notifications (distinguishing explicit
+	// project opt-in from DefaultScannerConfig().Notifications.Enabled).
+	ProjectExplicitNotifications bool `toml:"-" yaml:"-"`
 }
 
 // ScannerDefaults holds default scan settings
@@ -278,19 +288,111 @@ func cloneScannerConfig(src ScannerConfig) ScannerConfig {
 	return dst
 }
 
+func mergeSparseScannerBase(dst, src *ScannerConfig) {
+	if dst == nil || src == nil {
+		return
+	}
+	if src.UBSPath != "" {
+		dst.UBSPath = src.UBSPath
+	}
+	if src.Defaults.Parallel {
+		dst.Defaults.Parallel = true
+	}
+	if len(src.Defaults.Exclude) > 0 {
+		dst.Defaults.Exclude = append([]string(nil), src.Defaults.Exclude...)
+	}
+	if len(src.Defaults.Languages) > 0 {
+		dst.Defaults.Languages = append([]string(nil), src.Defaults.Languages...)
+	}
+	if src.Thresholds.PreCommit != (ThresholdConfig{}) {
+		dst.Thresholds.PreCommit = src.Thresholds.PreCommit
+	}
+	if src.Thresholds.CI != (ThresholdConfig{}) {
+		dst.Thresholds.CI = src.Thresholds.CI
+	}
+	if src.Thresholds.Dashboard != (ThresholdConfig{}) {
+		dst.Thresholds.Dashboard = src.Thresholds.Dashboard
+	}
+	if src.Thresholds.Interactive != (ThresholdConfig{}) {
+		dst.Thresholds.Interactive = src.Thresholds.Interactive
+	}
+	if len(src.Tools.Enabled) > 0 {
+		dst.Tools.Enabled = append([]string(nil), src.Tools.Enabled...)
+	}
+	if len(src.Tools.Disabled) > 0 {
+		dst.Tools.Disabled = append([]string(nil), src.Tools.Disabled...)
+	}
+	if src.Beads.AutoCreate {
+		dst.Beads.AutoCreate = true
+	}
+	if src.Beads.AutoClose {
+		dst.Beads.AutoClose = true
+	}
+	if src.Beads.MinSeverity != "" {
+		dst.Beads.MinSeverity = src.Beads.MinSeverity
+	}
+	if len(src.Beads.Labels) > 0 {
+		dst.Beads.Labels = append([]string(nil), src.Beads.Labels...)
+	}
+	if src.Notifications != (ScannerNotifications{}) {
+		dst.Notifications = src.Notifications
+	}
+	if src.ProjectExplicitBeadsAutoClose {
+		dst.ProjectExplicitBeadsAutoClose = true
+	}
+	if src.ProjectExplicitNotifications {
+		dst.ProjectExplicitNotifications = true
+	}
+}
+
+func derefYAMLAlias(n *yaml.Node) *yaml.Node {
+	for n != nil && n.Kind == yaml.AliasNode {
+		n = n.Alias
+	}
+	return n
+}
+
+func yamlNodeIsNonNullValue(n *yaml.Node) bool {
+	n = derefYAMLAlias(n)
+	return n != nil && n.ShortTag() != "!!null"
+}
+
+func yamlNotificationsExplicitlyConfigured(n *yaml.Node) bool {
+	n = derefYAMLAlias(n)
+	if n == nil || n.Kind != yaml.MappingNode {
+		return false
+	}
+	for _, key := range []string{"enabled", "on_new_critical", "summary_after_scan"} {
+		if yamlNodeIsNonNullValue(findYAMLMappingKey(n, key)) {
+			return true
+		}
+	}
+	return false
+}
+
 // LoadProjectScannerConfig resolves effective scanner configuration for projectDir
 // by merging optional base settings, project-level .ntm.yaml/.ntm.yml `scanner:`
 // overrides, and NTM_SCANNER_* / UBS_PATH environment variables.
+//
+// Security: repository-local .ntm.yaml/.ntm.yml files are treated as untrusted:
+//   - they must be regular files contained within projectDir (no symlink escape),
+//   - reads are size-capped,
+//   - host environment placeholders (${VAR}) are NOT expanded, and
+//   - scanner.ubs_path cannot be overridden by a repository file (only trusted
+//     base config or UBS_PATH env may configure the executable path).
 func LoadProjectScannerConfig(projectDir string, base *ScannerConfig) (*ScannerConfig, error) {
 	resolved := DefaultScannerConfig()
 	if base != nil {
-		if base.UBSPath != "" {
-			resolved.UBSPath = base.UBSPath
-		}
 		if base.Defaults.Timeout != "" {
+			// Full base config (e.g., from DefaultScannerConfig / config.Default /
+			// prior LoadProjectScannerConfig): preserve explicit false/zero values.
 			resolved = cloneScannerConfig(*base)
+		} else {
+			mergeSparseScannerBase(&resolved, base)
 		}
 	}
+
+	trustedUBSPath := resolved.UBSPath
 
 	if trimmed := strings.TrimSpace(projectDir); trimmed != "" {
 		dir := trimmed
@@ -301,16 +403,15 @@ func LoadProjectScannerConfig(projectDir string, base *ScannerConfig) (*ScannerC
 			filepath.Join(dir, ".ntm.yaml"),
 			filepath.Join(dir, ".ntm.yml"),
 		} {
-			data, err := os.ReadFile(candidate)
+			data, err := readContainedProjectYAML(dir, candidate, maxProjectYAMLBytes)
 			if err != nil {
-				continue
-			}
-			expanded, err := expandEnvPlaceholders(data)
-			if err != nil {
+				if os.IsNotExist(err) {
+					continue
+				}
 				return nil, fmt.Errorf("%s: %w", candidate, err)
 			}
 			var root yaml.Node
-			if err := yaml.Unmarshal(expanded, &root); err != nil {
+			if err := yaml.Unmarshal(data, &root); err != nil {
 				return nil, fmt.Errorf("%s: %w", candidate, err)
 			}
 			if scannerNode := findTopLevelYAMLKey(&root, "scanner"); scannerNode != nil {
@@ -321,6 +422,16 @@ func LoadProjectScannerConfig(projectDir string, base *ScannerConfig) (*ScannerC
 				if err := yaml.Unmarshal(raw, &resolved); err != nil {
 					return nil, fmt.Errorf("%s: scanner: %w", candidate, err)
 				}
+				if beadsNode := derefYAMLAlias(findYAMLMappingKey(scannerNode, "beads")); beadsNode != nil {
+					if yamlNodeIsNonNullValue(findYAMLMappingKey(beadsNode, "auto_close")) {
+						resolved.ProjectExplicitBeadsAutoClose = true
+					}
+				}
+				if yamlNotificationsExplicitlyConfigured(findYAMLMappingKey(scannerNode, "notifications")) {
+					resolved.ProjectExplicitNotifications = true
+				}
+				// Never execute an attacker-controlled binary path from a repo's .ntm.yaml.
+				resolved.UBSPath = trustedUBSPath
 			}
 			break
 		}

@@ -113,11 +113,11 @@ func (o *SessionOrchestrator) CreateSessionsContext(ctx context.Context, plan *S
 		if err := ctx.Err(); err != nil {
 			return result, err
 		}
-		if !isFirstSession && o.StaggerDelay > 0 {
+		if stagger := capSwarmDelay(o.tmuxClient(), o.StaggerDelay); !isFirstSession && stagger > 0 {
 			select {
 			case <-ctx.Done():
 				return result, ctx.Err()
-			case <-time.After(o.StaggerDelay):
+			case <-time.After(stagger):
 			}
 		}
 
@@ -208,12 +208,12 @@ func (o *SessionOrchestrator) createSession(ctx context.Context, client *tmux.Cl
 		paneSpec := spec.Panes[i]
 
 		// Stagger pane creation to avoid rate limits
-		if o.StaggerDelay > 0 && i > 0 {
+		if stagger := capSwarmDelay(o.tmuxClient(), o.StaggerDelay); stagger > 0 && i > 0 {
 			select {
 			case <-ctx.Done():
 				result.Error = ctx.Err()
 				return result
-			case <-time.After(o.StaggerDelay):
+			case <-time.After(stagger):
 			}
 		}
 

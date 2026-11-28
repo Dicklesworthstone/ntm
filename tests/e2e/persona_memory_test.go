@@ -24,29 +24,29 @@ type personaListResponse struct {
 
 // personaEntry represents a single persona in list output.
 type personaEntry struct {
-	Name        string   `json:"Name"`
-	Description string   `json:"Description"`
-	AgentType   string   `json:"AgentType"`
-	Model       string   `json:"Model"`
-	Tags        []string `json:"Tags"`
+	Name        string   `json:"name"`
+	Description string   `json:"description"`
+	AgentType   string   `json:"agent_type"`
+	Model       string   `json:"model"`
+	Tags        []string `json:"tags"`
 }
 
 // profileSetEntry represents a persona set.
 type profileSetEntry struct {
-	Name        string   `json:"Name"`
-	Description string   `json:"Description"`
-	Personas    []string `json:"Personas"`
+	Name        string   `json:"name"`
+	Description string   `json:"description"`
+	Personas    []string `json:"personas"`
 }
 
 // personaShowResponse is the JSON output for ntm personas show.
 type personaShowResponse struct {
-	Name         string   `json:"Name"`
-	Description  string   `json:"Description"`
-	AgentType    string   `json:"AgentType"`
-	Model        string   `json:"Model"`
-	SystemPrompt string   `json:"SystemPrompt"`
-	Tags         []string `json:"Tags"`
-	Source       string   `json:"source"` // This one uses lowercase
+	Name         string   `json:"name"`
+	Description  string   `json:"description"`
+	AgentType    string   `json:"agent_type"`
+	Model        string   `json:"model"`
+	SystemPrompt string   `json:"system_prompt"`
+	Tags         []string `json:"tags"`
+	Source       string   `json:"source"`
 }
 
 // memoryContextResponse matches `ntm memory context` JSON output.

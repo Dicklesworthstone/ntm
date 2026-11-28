@@ -67,10 +67,10 @@ interface Pane {
 
 // A tmux pane index is local to its window. Prefer the physical pane ID so
 // selecting a different window or reordering panes cannot redirect an action.
-function selectorForPane(pane: Pane): string | number {
+function selectorForPane(pane: Pane): string {
   return pane.id || (pane.window_index !== undefined
     ? `${pane.window_index}.${pane.index}`
-    : pane.index);
+    : String(pane.index));
 }
 
 interface PaneListResponse extends ApiEnvelope {
@@ -244,7 +244,7 @@ function SessionDetailView({ sessionId }: { sessionId: string }) {
     Math.max(DEFAULT_OUTPUT_LINES, MAX_STREAM_BUFFER_LINES)
   );
 
-  const [selectedPane, setSelectedPane] = useState<string | number | null>(null);
+  const [selectedPane, setSelectedPane] = useState<string | null>(null);
   const [outputLines, setOutputLines] = useState(DEFAULT_OUTPUT_LINES);
   const [autoScroll, setAutoScroll] = useState(true);
   const [prompt, setPrompt] = useState("");
@@ -891,7 +891,9 @@ function SessionDetailView({ sessionId }: { sessionId: string }) {
       <SessionTimelinePanel sessionId={sessionId} />
 
       <SessionLifecycleControls
+        key={sessionId}
         sessionId={sessionId}
+        selectedPaneSelector={paneSelector}
         onNotice={setStatusNotice}
       />
 

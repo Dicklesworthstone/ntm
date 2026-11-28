@@ -1311,12 +1311,30 @@ func normalizeSyntheticScenario(s SyntheticScenario) SyntheticScenario {
 	return s
 }
 
+const (
+	// MaxSyntheticPaneCount bounds synthetic scenario panes to prevent OOM or integer overflow.
+	MaxSyntheticPaneCount = 512
+	// MaxSyntheticCommandCount bounds commands per pane in a synthetic scenario.
+	MaxSyntheticCommandCount = 1000
+	// MaxSyntheticEventCount bounds total generated events (PaneCount * CommandCount).
+	MaxSyntheticEventCount = 50000
+)
+
 func validateSyntheticScenario(s SyntheticScenario) error {
 	if s.PaneCount < 1 {
 		return fmt.Errorf("pane count must be positive, got %d", s.PaneCount)
 	}
+	if s.PaneCount > MaxSyntheticPaneCount {
+		return fmt.Errorf("pane count %d exceeds maximum %d", s.PaneCount, MaxSyntheticPaneCount)
+	}
 	if s.CommandCount < 1 {
 		return fmt.Errorf("command count must be positive, got %d", s.CommandCount)
+	}
+	if s.CommandCount > MaxSyntheticCommandCount {
+		return fmt.Errorf("command count %d exceeds maximum %d", s.CommandCount, MaxSyntheticCommandCount)
+	}
+	if s.PaneCount > MaxSyntheticEventCount/s.CommandCount {
+		return fmt.Errorf("pane_count * command_count (%d * %d) exceeds maximum %d events", s.PaneCount, s.CommandCount, MaxSyntheticEventCount)
 	}
 	if s.OutputLinesPerCommand < 1 {
 		return fmt.Errorf("output lines per command must be positive, got %d", s.OutputLinesPerCommand)

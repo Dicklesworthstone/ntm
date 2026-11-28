@@ -3,6 +3,7 @@ package config
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -14,6 +15,70 @@ import (
 
 	"github.com/BurntSushi/toml"
 )
+
+const maxProjectConfigBytes = 2 << 20 // 2 MiB cap for .ntm/config.toml & palette markdown
+
+func readBoundedRegularConfigFile(path string, maxBytes int64) ([]byte, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", path)
+	}
+	if info.Size() > maxBytes {
+		return nil, fmt.Errorf("%s exceeds %d-byte limit", path, maxBytes)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("%s exceeds %d-byte limit", path, maxBytes)
+	}
+	return data, nil
+}
+
+func verifySymlinkContainedUnder(rootDir, candidate string) error {
+	rootAbs, err := filepath.Abs(rootDir)
+	if err != nil {
+		return err
+	}
+	rootReal, err := filepath.EvalSymlinks(rootAbs)
+	if err != nil {
+		return err
+	}
+	candAbs, err := filepath.Abs(candidate)
+	if err != nil {
+		return err
+	}
+	// Resolve candidate or nearest existing ancestor so symlinked .ntm/ dirs are
+	// caught even when the leaf file/dir does not exist yet.
+	cur := candAbs
+	for {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			rel, relErr := filepath.Rel(rootReal, resolved)
+			if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+				return fmt.Errorf("path %q escapes project directory %q", candidate, rootDir)
+			}
+			return nil
+		} else if !os.IsNotExist(err) {
+			return err
+		} else if linfo, lerr := os.Lstat(cur); lerr == nil && linfo.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("dangling symlink %q cannot be verified under project directory %q", cur, rootDir)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return nil
+		}
+		cur = parent
+	}
+}
 
 // ProjectConfig represents the structure of .ntm/config.toml
 type ProjectConfig struct {
@@ -103,6 +168,9 @@ func FindProjectConfig(startDir string) (string, *ProjectConfig, error) {
 		info, statErr := os.Lstat(configPath)
 		switch {
 		case statErr == nil:
+			if err := verifySymlinkContainedUnder(dir, configPath); err != nil {
+				return dir, nil, fmt.Errorf("resolving project config %s: %w", configPath, err)
+			}
 			if info.Mode()&os.ModeSymlink != 0 {
 				info, statErr = os.Stat(configPath)
 				if statErr != nil {
@@ -131,7 +199,7 @@ func FindProjectConfig(startDir string) (string, *ProjectConfig, error) {
 
 // LoadProjectConfig loads a project configuration from a file
 func LoadProjectConfig(path string) (*ProjectConfig, error) {
-	data, err := os.ReadFile(path)
+	data, err := readBoundedRegularConfigFile(path, maxProjectConfigBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -180,10 +248,17 @@ func ResolveProjectPalettePath(projectDir string, cfg *ProjectConfig) (string, e
 
 	ntmPath := filepath.Join(projectDir, ".ntm", cleanFile)
 	if info, err := os.Stat(ntmPath); err == nil && !info.IsDir() {
+		if err := verifySymlinkContainedUnder(projectDir, ntmPath); err != nil {
+			return "", fmt.Errorf("unsafe project palette path %s: %w", cfg.Palette.File, err)
+		}
 		return ntmPath, nil
 	}
 
-	return filepath.Join(projectDir, cleanFile), nil
+	rootPath := filepath.Join(projectDir, cleanFile)
+	if err := verifySymlinkContainedUnder(projectDir, rootPath); err != nil {
+		return "", fmt.Errorf("unsafe project palette path %s: %w", cfg.Palette.File, err)
+	}
+	return rootPath, nil
 }
 
 // ResolveProjectTemplatesDir resolves the project templates directory using the
@@ -220,6 +295,9 @@ func ResolveProjectTemplatesDir(projectDir string, cfg *ProjectConfig) (string, 
 	}
 	if strings.HasPrefix(rel, "..") || strings.HasPrefix(rel, string(filepath.Separator)) {
 		return defaultDir, fmt.Errorf("unsafe project templates path: %s", cfg.Templates.Dir)
+	}
+	if err := verifySymlinkContainedUnder(projectDir, candidate); err != nil {
+		return defaultDir, fmt.Errorf("unsafe project templates path %s: %w", cfg.Templates.Dir, err)
 	}
 	return candidate, nil
 }

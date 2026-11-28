@@ -13,12 +13,12 @@ package supervisor
 //   - a missing daemon binary fails fast and loud at Start().
 
 import (
+	"encoding/json"
+	"flag"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
-	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -26,6 +26,7 @@ import (
 )
 
 func TestCheckHealthMCP(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name    string
 		handler http.HandlerFunc
@@ -132,29 +133,25 @@ func TestCheckHealthMCP(t *testing.T) {
 	})
 }
 
-// stubCMSource is a minimal cm daemon stand-in. In its default (mcp) mode it
-// speaks MCP JSON-RPC at its root: initialize and tools/list return results,
-// anything else returns a JSON-RPC error in an HTTP 200 body — exactly like
-// cm 0.2.x. In "rest" mode (STUBCM_MODE=rest) it serves only plain-text REST
-// responses, modeling a daemon with no MCP endpoint.
-const stubCMSource = `package main
-
-import (
-	"encoding/json"
-	"flag"
-	"fmt"
-	"net/http"
-	"os"
-)
-
-func main() {
+// TestStubCMHelper is re-executed by the supervised MCP tests as a real daemon
+// process without paying a `go build` compilation round-trip per test.
+func TestStubCMHelper(t *testing.T) {
+	if os.Getenv("NTM_STUBCM_HELPER") != "1" {
+		return
+	}
 	args := os.Args[1:]
+	for i, a := range args {
+		if a == "--" {
+			args = args[i+1:]
+			break
+		}
+	}
 	if len(args) > 0 && args[0] == "serve" {
 		args = args[1:]
 	}
 	fs := flag.NewFlagSet("stubcm", flag.ExitOnError)
 	port := fs.Int("port", 8200, "")
-	fs.Parse(args)
+	_ = fs.Parse(args)
 
 	mux := http.NewServeMux()
 	if os.Getenv("STUBCM_MODE") == "rest" {
@@ -164,24 +161,24 @@ func main() {
 	} else {
 		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 			var req struct {
-				ID     any    ` + "`json:\"id\"`" + `
-				Method string ` + "`json:\"method\"`" + `
+				ID     any    `json:"id"`
+				Method string `json:"method"`
 			}
-			json.NewDecoder(r.Body).Decode(&req)
+			_ = json.NewDecoder(r.Body).Decode(&req)
 			w.Header().Set("Content-Type", "application/json")
 			switch req.Method {
 			case "initialize":
-				json.NewEncoder(w).Encode(map[string]any{
+				_ = json.NewEncoder(w).Encode(map[string]any{
 					"jsonrpc": "2.0", "id": req.ID,
 					"result": map[string]any{"protocolVersion": "2024-11-05", "serverInfo": map[string]string{"name": "stub-cm"}},
 				})
 			case "tools/list":
-				json.NewEncoder(w).Encode(map[string]any{
+				_ = json.NewEncoder(w).Encode(map[string]any{
 					"jsonrpc": "2.0", "id": req.ID,
 					"result": map[string]any{"tools": []any{}},
 				})
 			default:
-				json.NewEncoder(w).Encode(map[string]any{
+				_ = json.NewEncoder(w).Encode(map[string]any{
 					"jsonrpc": "2.0", "id": req.ID,
 					"error": map[string]any{"code": -32601, "message": "Unsupported method"},
 				})
@@ -192,36 +189,23 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+	os.Exit(0)
 }
-`
 
-// buildStubCM compiles the stub cm daemon into dir with the given basename
-// and returns the binary path.
-func buildStubCM(t *testing.T, dir, name string) string {
+func stubCMCommand(t *testing.T, mode string) (string, []string, []string) {
 	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("stub daemon behavioral test requires unix process semantics")
 	}
-	if _, err := exec.LookPath("go"); err != nil {
-		t.Skipf("go toolchain not on PATH: %v", err)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
 	}
-
-	srcDir := t.TempDir()
-	src := filepath.Join(srcDir, "main.go")
-	if err := os.WriteFile(src, []byte(stubCMSource), 0644); err != nil {
-		t.Fatalf("write stub source: %v", err)
+	env := []string{"NTM_STUBCM_HELPER=1"}
+	if mode != "" {
+		env = append(env, "STUBCM_MODE="+mode)
 	}
-	if err := os.WriteFile(filepath.Join(srcDir, "go.mod"), []byte("module stubcm\n\ngo 1.21\n"), 0644); err != nil {
-		t.Fatalf("write stub go.mod: %v", err)
-	}
-
-	bin := filepath.Join(dir, name)
-	cmd := exec.Command("go", "build", "-o", bin, ".")
-	cmd.Dir = srcDir
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("build stub cm: %v\n%s", err, out)
-	}
-	return bin
+	return exe, []string{"-test.run=^TestStubCMHelper$", "--", "serve"}, env
 }
 
 // waitForDaemonState polls until the daemon reaches want (returning the final
@@ -247,13 +231,15 @@ func waitForDaemonState(t *testing.T, s *Supervisor, name string, want DaemonSta
 }
 
 func TestSupervisedMCPDaemonTurnsHealthy(t *testing.T) {
+	t.Parallel()
 	tmpDir := t.TempDir()
-	stub := buildStubCM(t, t.TempDir(), "stubcm")
+	cmdPath, cmdArgs, cmdEnv := stubCMCommand(t, "")
 
 	s, err := New(Config{
 		SessionID:      "mcp-healthy",
 		ProjectDir:     tmpDir,
-		HealthInterval: 100 * time.Millisecond,
+		StartupDelay:   20 * time.Millisecond,
+		HealthInterval: 50 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
@@ -266,8 +252,9 @@ func TestSupervisedMCPDaemonTurnsHealthy(t *testing.T) {
 	}
 	spec := DaemonSpec{
 		Name:        "cm",
-		Command:     stub,
-		Args:        []string{"serve"},
+		Command:     cmdPath,
+		Args:        cmdArgs,
+		Env:         cmdEnv,
 		HealthMCP:   true,
 		PortFlag:    "--port",
 		DefaultPort: port,
@@ -276,7 +263,6 @@ func TestSupervisedMCPDaemonTurnsHealthy(t *testing.T) {
 		t.Fatalf("Start() error = %v", err)
 	}
 
-	// The monitor sleeps 2s before its first probe; allow generous slack.
 	waitForDaemonState(t, s, "cm", StateRunning, 10*time.Second)
 
 	logData, err := os.ReadFile(s.logPath("cm"))
@@ -293,14 +279,16 @@ func TestSupervisedMCPDaemonTurnsHealthy(t *testing.T) {
 }
 
 func TestSupervisedRESTOnlyDaemonTurnsUnhealthyNotStartingForever(t *testing.T) {
+	t.Parallel()
 	tmpDir := t.TempDir()
-	stub := buildStubCM(t, t.TempDir(), "stubcm")
+	cmdPath, cmdArgs, cmdEnv := stubCMCommand(t, "rest")
 
-	const startupTimeout = 1500 * time.Millisecond
+	const startupTimeout = 300 * time.Millisecond
 	s, err := New(Config{
 		SessionID:            "mcp-rest-only",
 		ProjectDir:           tmpDir,
-		HealthInterval:       100 * time.Millisecond,
+		StartupDelay:         20 * time.Millisecond,
+		HealthInterval:       50 * time.Millisecond,
 		StartupHealthTimeout: startupTimeout,
 	})
 	if err != nil {
@@ -314,9 +302,9 @@ func TestSupervisedRESTOnlyDaemonTurnsUnhealthyNotStartingForever(t *testing.T) 
 	}
 	spec := DaemonSpec{
 		Name:        "cm",
-		Command:     stub,
-		Args:        []string{"serve"},
-		Env:         []string{"STUBCM_MODE=rest"},
+		Command:     cmdPath,
+		Args:        cmdArgs,
+		Env:         cmdEnv,
 		HealthMCP:   true,
 		PortFlag:    "--port",
 		DefaultPort: port,

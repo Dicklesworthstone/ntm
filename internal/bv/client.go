@@ -201,7 +201,7 @@ func (c *BVClient) GetRecommendations(opts RecommendationOpts) ([]Recommendation
 	}
 
 	// Convert to Recommendation structs
-	var recommendations []Recommendation
+	recommendations := make([]Recommendation, 0)
 	for _, rec := range triage.Triage.Recommendations {
 		r := c.convertRecommendation(rec)
 

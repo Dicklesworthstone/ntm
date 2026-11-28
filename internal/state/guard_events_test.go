@@ -4,25 +4,18 @@ package state
 // (bd-ws1-truth-safety-l5ddi.1).
 
 import (
-	"path/filepath"
 	"testing"
 	"time"
 )
 
 func openGuardTestStore(t *testing.T) *Store {
 	t.Helper()
-	store, err := Open(filepath.Join(t.TempDir(), "state.db"))
-	if err != nil {
-		t.Fatalf("open: %v", err)
-	}
-	if err := store.Migrate(); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
+	store, _ := openSeededFileStore(t, "state.db")
 	return store
 }
 
 func TestGuardDegradedEvents_RoundTrip(t *testing.T) {
+	t.Parallel()
 	store := openGuardTestStore(t)
 
 	stats, err := store.GuardDegradedEventStats(time.Time{})
@@ -89,6 +82,7 @@ func TestGuardDegradedEvents_RoundTrip(t *testing.T) {
 }
 
 func TestRecordGuardDegradedEvent_RequiresReason(t *testing.T) {
+	t.Parallel()
 	store := openGuardTestStore(t)
 	if err := store.RecordGuardDegradedEvent(&GuardDegradedEvent{RepoPath: "/repo"}); err == nil {
 		t.Fatal("expected error for missing reason")

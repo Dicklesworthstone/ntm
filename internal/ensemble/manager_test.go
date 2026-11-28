@@ -13,6 +13,7 @@ import (
 )
 
 func TestResolveEnsembleConfig_PresetOverrides(t *testing.T) {
+	t.Parallel()
 	catalog := testModeCatalog(t)
 	preset := EnsemblePreset{
 		Name:  "diagnosis",
@@ -60,6 +61,7 @@ func TestResolveEnsembleConfig_PresetOverrides(t *testing.T) {
 }
 
 func TestResolveEnsembleConfig_ExplicitSpecs(t *testing.T) {
+	t.Parallel()
 	catalog := testModeCatalog(t)
 	registry := NewEnsembleRegistry(nil, catalog)
 
@@ -86,6 +88,7 @@ func TestResolveEnsembleConfig_ExplicitSpecs(t *testing.T) {
 }
 
 func TestResolveEnsembleConfig_AdvancedModeRejected(t *testing.T) {
+	t.Parallel()
 	catalog := testModeCatalog(t)
 	preset := EnsemblePreset{
 		Name:  "advanced-demo",
@@ -107,6 +110,7 @@ func TestResolveEnsembleConfig_AdvancedModeRejected(t *testing.T) {
 }
 
 func TestBuildPaneSpecs_DefaultsAndValidation(t *testing.T) {
+	t.Parallel()
 	cfg := &EnsembleConfig{ProjectDir: "/tmp"}
 
 	panes, err := buildPaneSpecs(cfg, 2)
@@ -139,6 +143,7 @@ func TestBuildPaneSpecs_DefaultsAndValidation(t *testing.T) {
 }
 
 func TestNormalizeExplicitSpecs_RejectsDuplicates(t *testing.T) {
+	t.Parallel()
 	catalog := testModeCatalog(t)
 	_, err := normalizeExplicitSpecs([]string{"deductive:cc", "deductive:cod"}, catalog)
 	if err == nil {
@@ -147,6 +152,7 @@ func TestNormalizeExplicitSpecs_RejectsDuplicates(t *testing.T) {
 }
 
 func TestValidateResolvedConfig_BudgetDefaults(t *testing.T) {
+	t.Parallel()
 	catalog := testModeCatalog(t)
 	resolved := resolvedEnsembleConfig{
 		synthesis: DefaultSynthesisConfig(),
@@ -160,6 +166,7 @@ func TestValidateResolvedConfig_BudgetDefaults(t *testing.T) {
 }
 
 func TestNormalizeAssignment_Defaults(t *testing.T) {
+	t.Parallel()
 	if got := normalizeAssignment(""); got != assignmentAffinity {
 		t.Fatalf("normalizeAssignment(\"\") = %q, want %q", got, assignmentAffinity)
 	}
@@ -172,6 +179,7 @@ func TestNormalizeAssignment_Defaults(t *testing.T) {
 }
 
 func TestBuildPaneTargetMap_UsesTitleAndID(t *testing.T) {
+	t.Parallel()
 	panes := []tmux.Pane{
 		{ID: "%1", Title: "pane-1", Index: 1},
 		{ID: "%2", Title: "pane-2", Index: 2},
@@ -187,6 +195,7 @@ func TestBuildPaneTargetMap_UsesTitleAndID(t *testing.T) {
 }
 
 func TestNewEnsembleManager(t *testing.T) {
+	t.Parallel()
 	m := NewEnsembleManager()
 	if m == nil {
 		t.Fatal("NewEnsembleManager returned nil")
@@ -209,6 +218,7 @@ func TestNewEnsembleManager(t *testing.T) {
 }
 
 func TestSpawnEnsemble_NilConfig(t *testing.T) {
+	t.Parallel()
 	m := NewEnsembleManager()
 	_, err := m.SpawnEnsemble(nil, nil)
 	if err == nil {
@@ -220,6 +230,7 @@ func TestSpawnEnsemble_NilConfig(t *testing.T) {
 }
 
 func TestSpawnEnsemble_EmptySessionName(t *testing.T) {
+	t.Parallel()
 	m := NewEnsembleManager()
 	cfg := &EnsembleConfig{
 		Question: "test question",
@@ -235,6 +246,7 @@ func TestSpawnEnsemble_EmptySessionName(t *testing.T) {
 }
 
 func TestSpawnEnsemble_InvalidSessionName(t *testing.T) {
+	t.Parallel()
 	m := NewEnsembleManager()
 	cfg := &EnsembleConfig{
 		SessionName: "invalid:name",
@@ -248,6 +260,7 @@ func TestSpawnEnsemble_InvalidSessionName(t *testing.T) {
 }
 
 func TestSpawnEnsemble_EmptyQuestion(t *testing.T) {
+	t.Parallel()
 	m := NewEnsembleManager()
 	cfg := &EnsembleConfig{
 		SessionName: "valid-session",
@@ -264,6 +277,7 @@ func TestSpawnEnsemble_EmptyQuestion(t *testing.T) {
 }
 
 func TestSpawnEnsemble_NoModesOrEnsemble(t *testing.T) {
+	t.Parallel()
 	m := NewEnsembleManager()
 	cfg := &EnsembleConfig{
 		SessionName: "valid-session",
@@ -279,6 +293,7 @@ func TestSpawnEnsemble_NoModesOrEnsemble(t *testing.T) {
 }
 
 func TestSpawnEnsemble_BothModesAndEnsemble(t *testing.T) {
+	t.Parallel()
 	m := NewEnsembleManager()
 	cfg := &EnsembleConfig{
 		SessionName: "valid-session",
@@ -296,6 +311,7 @@ func TestSpawnEnsemble_BothModesAndEnsemble(t *testing.T) {
 }
 
 func TestAssignModes_RoundRobin(t *testing.T) {
+	t.Parallel()
 	catalog := testModeCatalog(t)
 	panes := []tmux.Pane{
 		{Title: "pane-1", Type: tmux.AgentClaude, Index: 1, NTMIndex: 1},
@@ -313,6 +329,7 @@ func TestAssignModes_RoundRobin(t *testing.T) {
 }
 
 func TestAssignModes_Category(t *testing.T) {
+	t.Parallel()
 	catalog := testModeCatalog(t)
 	panes := []tmux.Pane{
 		{Title: "pane-1", Type: tmux.AgentClaude, Index: 1, NTMIndex: 1},
@@ -330,6 +347,7 @@ func TestAssignModes_Category(t *testing.T) {
 }
 
 func TestAssignModes_Affinity(t *testing.T) {
+	t.Parallel()
 	catalog := testModeCatalog(t)
 	panes := []tmux.Pane{
 		{Title: "pane-1", Type: tmux.AgentClaude, Index: 1, NTMIndex: 1},
@@ -347,6 +365,7 @@ func TestAssignModes_Affinity(t *testing.T) {
 }
 
 func TestAssignModes_Explicit(t *testing.T) {
+	t.Parallel()
 	catalog := testModeCatalog(t)
 	panes := []tmux.Pane{
 		{Title: "pane-1", Type: tmux.AgentClaude, Index: 1, NTMIndex: 1},
@@ -364,6 +383,7 @@ func TestAssignModes_Explicit(t *testing.T) {
 }
 
 func TestAssignModes_ExplicitMissingSpecs(t *testing.T) {
+	t.Parallel()
 	catalog := testModeCatalog(t)
 	panes := []tmux.Pane{
 		{Title: "pane-1", Type: tmux.AgentClaude, Index: 1, NTMIndex: 1},
@@ -376,6 +396,7 @@ func TestAssignModes_ExplicitMissingSpecs(t *testing.T) {
 }
 
 func TestAssignModes_NoModes(t *testing.T) {
+	t.Parallel()
 	catalog := testModeCatalog(t)
 	panes := []tmux.Pane{
 		{Title: "pane-1", Type: tmux.AgentClaude, Index: 1, NTMIndex: 1},
@@ -388,6 +409,7 @@ func TestAssignModes_NoModes(t *testing.T) {
 }
 
 func TestAssignModes_NoPanes(t *testing.T) {
+	t.Parallel()
 	catalog := testModeCatalog(t)
 
 	_, err := assignModes("round-robin", []string{"deductive"}, nil, nil, catalog)
@@ -397,6 +419,7 @@ func TestAssignModes_NoPanes(t *testing.T) {
 }
 
 func TestResolveEnsembleConfig_NotFoundEnsemble(t *testing.T) {
+	t.Parallel()
 	catalog := testModeCatalog(t)
 	registry := NewEnsembleRegistry(nil, catalog)
 
@@ -413,6 +436,7 @@ func TestResolveEnsembleConfig_NotFoundEnsemble(t *testing.T) {
 }
 
 func TestResolveEnsembleConfig_ModeRefs(t *testing.T) {
+	t.Parallel()
 	catalog := testModeCatalog(t)
 	registry := NewEnsembleRegistry(nil, catalog)
 
@@ -438,6 +462,7 @@ func TestResolveEnsembleConfig_ModeRefs(t *testing.T) {
 }
 
 func TestResolveEnsembleConfig_EmptyModeRef(t *testing.T) {
+	t.Parallel()
 	catalog := testModeCatalog(t)
 	registry := NewEnsembleRegistry(nil, catalog)
 
@@ -454,6 +479,7 @@ func TestResolveEnsembleConfig_EmptyModeRef(t *testing.T) {
 }
 
 func TestApplyConfigOverrides_AllFields(t *testing.T) {
+	t.Parallel()
 	resolved := &resolvedEnsembleConfig{
 		synthesis: DefaultSynthesisConfig(),
 		budget:    DefaultBudgetConfig(),
@@ -512,6 +538,7 @@ func TestApplyConfigOverrides_AllFields(t *testing.T) {
 }
 
 func TestValidateResolvedConfig_NilResolved(t *testing.T) {
+	t.Parallel()
 	catalog := testModeCatalog(t)
 	err := validateResolvedConfig(nil, []string{"deductive"}, catalog, true)
 	if err == nil {
@@ -520,6 +547,7 @@ func TestValidateResolvedConfig_NilResolved(t *testing.T) {
 }
 
 func TestValidateResolvedConfig_NilCatalog(t *testing.T) {
+	t.Parallel()
 	resolved := &resolvedEnsembleConfig{
 		synthesis: DefaultSynthesisConfig(),
 		budget:    DefaultBudgetConfig(),
@@ -531,6 +559,7 @@ func TestValidateResolvedConfig_NilCatalog(t *testing.T) {
 }
 
 func TestParseModeRefs_Valid(t *testing.T) {
+	t.Parallel()
 	refs, err := parseModeRefs([]string{"deductive", "A1", "abductive"})
 	if err != nil {
 		t.Fatalf("parseModeRefs error: %v", err)
@@ -541,6 +570,7 @@ func TestParseModeRefs_Valid(t *testing.T) {
 }
 
 func TestParseModeRefs_Empty(t *testing.T) {
+	t.Parallel()
 	_, err := parseModeRefs([]string{"deductive", ""})
 	if err == nil {
 		t.Fatal("expected error for empty mode reference")
@@ -548,6 +578,7 @@ func TestParseModeRefs_Empty(t *testing.T) {
 }
 
 func TestExplicitModeIDs_DuplicateHandling(t *testing.T) {
+	t.Parallel()
 	specs := []string{"deductive:cc", "deductive:cod", "abductive:cc"}
 	modeIDs := explicitModeIDs(specs)
 	if len(modeIDs) != 2 {
@@ -556,6 +587,7 @@ func TestExplicitModeIDs_DuplicateHandling(t *testing.T) {
 }
 
 func TestExplicitModeIDs_EmptySpecs(t *testing.T) {
+	t.Parallel()
 	modeIDs := explicitModeIDs(nil)
 	if len(modeIDs) != 0 {
 		t.Fatalf("expected 0 mode IDs for empty specs, got %d", len(modeIDs))
@@ -563,6 +595,7 @@ func TestExplicitModeIDs_EmptySpecs(t *testing.T) {
 }
 
 func TestBuildPaneSpecs_ZeroModes(t *testing.T) {
+	t.Parallel()
 	cfg := &EnsembleConfig{}
 	_, err := buildPaneSpecs(cfg, 0)
 	if err == nil {
@@ -571,6 +604,7 @@ func TestBuildPaneSpecs_ZeroModes(t *testing.T) {
 }
 
 func TestBuildPaneTargetMap_EmptyID(t *testing.T) {
+	t.Parallel()
 	panes := []tmux.Pane{
 		{ID: "", Title: "pane-1", Index: 1},
 	}
@@ -582,6 +616,7 @@ func TestBuildPaneTargetMap_EmptyID(t *testing.T) {
 }
 
 func TestIsModeCode_Various(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		input    string
 		expected bool
@@ -606,6 +641,7 @@ func TestIsModeCode_Various(t *testing.T) {
 }
 
 func TestNormalizeExplicitSpecs_EmptyAgent(t *testing.T) {
+	t.Parallel()
 	catalog := testModeCatalog(t)
 	_, err := normalizeExplicitSpecs([]string{"deductive:"}, catalog)
 	if err == nil {
@@ -614,6 +650,7 @@ func TestNormalizeExplicitSpecs_EmptyAgent(t *testing.T) {
 }
 
 func TestNormalizeExplicitSpecs_InvalidFormat(t *testing.T) {
+	t.Parallel()
 	catalog := testModeCatalog(t)
 	_, err := normalizeExplicitSpecs([]string{"deductive"}, catalog)
 	if err == nil {
@@ -622,6 +659,7 @@ func TestNormalizeExplicitSpecs_InvalidFormat(t *testing.T) {
 }
 
 func TestNormalizeExplicitSpecs_EmptyResult(t *testing.T) {
+	t.Parallel()
 	catalog := testModeCatalog(t)
 	_, err := normalizeExplicitSpecs([]string{"", "   "}, catalog)
 	if err == nil {
@@ -630,6 +668,7 @@ func TestNormalizeExplicitSpecs_EmptyResult(t *testing.T) {
 }
 
 func TestEnsembleManager_CatalogHelper(t *testing.T) {
+	t.Parallel()
 	catalog := testModeCatalog(t)
 	m := &EnsembleManager{
 		Catalog: catalog,
@@ -645,6 +684,7 @@ func TestEnsembleManager_CatalogHelper(t *testing.T) {
 }
 
 func TestEnsembleManager_RegistryHelper(t *testing.T) {
+	t.Parallel()
 	catalog := testModeCatalog(t)
 	registry := NewEnsembleRegistry(nil, catalog)
 	m := &EnsembleManager{
@@ -675,6 +715,7 @@ func TestEnsembleManager_RegistryHelper_CreateNew(t *testing.T) {
 }
 
 func TestEnsembleManager_SessionOrchestrator_CreateNew(t *testing.T) {
+	t.Parallel()
 	m := &EnsembleManager{}
 	orch := m.sessionOrchestrator()
 	if orch == nil {
@@ -683,6 +724,7 @@ func TestEnsembleManager_SessionOrchestrator_CreateNew(t *testing.T) {
 }
 
 func TestEnsembleManager_PaneLauncher_CreateNew(t *testing.T) {
+	t.Parallel()
 	m := &EnsembleManager{}
 	launcher := m.paneLauncher()
 	if launcher == nil {
@@ -691,6 +733,7 @@ func TestEnsembleManager_PaneLauncher_CreateNew(t *testing.T) {
 }
 
 func TestEnsembleManager_PromptInjector_CreateNew(t *testing.T) {
+	t.Parallel()
 	m := &EnsembleManager{}
 	injector := m.promptInjector()
 	if injector == nil {
@@ -706,6 +749,7 @@ func TestEnsembleManager_Catalog_CreateNew(t *testing.T) {
 }
 
 func TestResolveEnsembleConfig_WithAllowAdvanced(t *testing.T) {
+	t.Parallel()
 	catalog := testModeCatalog(t)
 	preset := EnsemblePreset{
 		Name:          "advanced-test",
@@ -732,6 +776,7 @@ func TestResolveEnsembleConfig_WithAllowAdvanced(t *testing.T) {
 }
 
 func TestNormalizeExplicitSpecs_ValidCommaSpecs(t *testing.T) {
+	t.Parallel()
 	catalog := testModeCatalog(t)
 	specs, err := normalizeExplicitSpecs([]string{"deductive:cc,abductive:cod"}, catalog)
 	if err != nil {
@@ -743,6 +788,7 @@ func TestNormalizeExplicitSpecs_ValidCommaSpecs(t *testing.T) {
 }
 
 func TestNormalizeExplicitSpecs_ModeCode(t *testing.T) {
+	t.Parallel()
 	catalog := testModeCatalog(t)
 	specs, err := normalizeExplicitSpecs([]string{"A1:cc"}, catalog)
 	if err != nil {
@@ -758,6 +804,7 @@ func TestNormalizeExplicitSpecs_ModeCode(t *testing.T) {
 }
 
 func TestExplicitModeIDs_EmptySpec(t *testing.T) {
+	t.Parallel()
 	specs := []string{":cc"} // Empty mode ID
 	modeIDs := explicitModeIDs(specs)
 	if len(modeIDs) != 0 {
@@ -766,6 +813,7 @@ func TestExplicitModeIDs_EmptySpec(t *testing.T) {
 }
 
 func TestAssignModes_EmptyStrategy(t *testing.T) {
+	t.Parallel()
 	catalog := testModeCatalog(t)
 	panes := []tmux.Pane{
 		{Title: "pane-1", Type: tmux.AgentClaude, Index: 1, NTMIndex: 1},
@@ -784,6 +832,7 @@ func TestAssignModes_EmptyStrategy(t *testing.T) {
 }
 
 func TestOrderAssignmentsForTimebox_PrioritizesCoreAndValue(t *testing.T) {
+	t.Parallel()
 	catalog := testModeCatalog(t)
 	assignments := []ModeAssignment{
 		{ModeID: "advanced-mode", Status: AssignmentPending},
@@ -810,6 +859,7 @@ func TestOrderAssignmentsForTimebox_PrioritizesCoreAndValue(t *testing.T) {
 }
 
 func TestMarkAssignmentsSkipped(t *testing.T) {
+	t.Parallel()
 	assignments := []ModeAssignment{
 		{ModeID: "mode-a", Status: AssignmentPending},
 		{ModeID: "mode-b", Status: AssignmentPending},
@@ -834,6 +884,7 @@ func TestMarkAssignmentsSkipped(t *testing.T) {
 }
 
 func TestSpawnCompletionStatus(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name         string
 		skipInject   bool
@@ -924,6 +975,7 @@ func TestEnsembleManager_HelpersWithValues(t *testing.T) {
 }
 
 func TestSpawnEnsemble_CancelledBeforeCreation(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	manager := NewEnsembleManager()
@@ -954,6 +1006,7 @@ func (f cancellationTestInjector) GetDelayForAgent(agentType string) time.Durati
 }
 
 func TestEnsembleInjection_CancellationPreservesCompletedReceipts(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	deliveries := 0
@@ -991,6 +1044,7 @@ func TestEnsembleInjection_CancellationPreservesCompletedReceipts(t *testing.T) 
 }
 
 func TestEnsembleInjection_CancellationInterruptsStagger(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	deliveries := 0
@@ -1025,6 +1079,7 @@ func TestEnsembleInjection_CancellationInterruptsStagger(t *testing.T) {
 }
 
 func TestEnsembleInjection_PerPaneErrorStillAllowsOtherModes(t *testing.T) {
+	t.Parallel()
 	deliveries := 0
 	basic := cancellationTestInjector{
 		inject: func(context.Context, string, string, string) error {
@@ -1052,11 +1107,7 @@ func TestEnsembleInjection_PerPaneErrorStillAllowsOtherModes(t *testing.T) {
 }
 
 func TestSpawnEnsemblePersistsResolvedConfigBeforeCreation(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	t.Setenv("XDG_CONFIG_HOME", "")
-	t.Setenv("NTM_CONFIG", "")
-	resetDefaultStateStoreForTest()
-	t.Cleanup(CloseDefaultStateStore)
+	seedDefaultStateStoreHome(t)
 
 	catalog := testModeCatalog(t)
 	preset := EnsemblePreset{

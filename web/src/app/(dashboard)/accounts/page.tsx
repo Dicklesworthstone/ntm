@@ -280,8 +280,8 @@ export default function AccountsPage() {
       setStatusNotice({
         type: "success",
         message: autoRotateConfig.auto_rotate_enabled
-          ? "Auto-rotate disabled."
-          : "Auto-rotate enabled.",
+          ? "Auto-rotate disabled for this server session (update config.toml to persist across restarts)."
+          : "Auto-rotate enabled for this server session (update config.toml to persist across restarts).",
       });
     } catch (error) {
       setStatusNotice({ type: "error", message: getErrorMessage(error) });
@@ -599,6 +599,11 @@ export default function AccountsPage() {
                 <div>
                   On rate limit:{" "}
                   {autoRotateConfig.auto_rotate_on_rate_limit ? "Yes" : "No"}
+                </div>
+                <div className="pt-1 text-[11px] text-amber-600 dark:text-amber-400">
+                  Runtime server-session override; persist{" "}
+                  <code className="font-mono">integrations.caam.auto_failover</code>{" "}
+                  in <code className="font-mono">config.toml</code> for restart durability.
                 </div>
               </div>
             </div>

@@ -27,9 +27,16 @@ const (
 )
 
 var (
-	// pendingMu provides goroutine safety for pending operations
+	// pendingMu is retained for same-package tests that model a writer mutex;
+	// per-path locking lives in pendingMuByPath so distinct stores never contend.
 	pendingMu sync.Mutex
+	// pendingMuByPath provides per-file goroutine safety for pending operations.
+	pendingMuByPath sync.Map // map[string]*sync.Mutex
 )
+
+// PendingRotationStoreContextKey is a context key whose *PendingRotationStore
+// value directs context-bearing pending store operations to a scoped store.
+type PendingRotationStoreContextKey struct{}
 
 // StoredPendingRotation is the serialized form of PendingRotation for persistence.
 type StoredPendingRotation struct {
@@ -106,6 +113,26 @@ func FromPendingRotation(p *PendingRotation) *StoredPendingRotation {
 // PendingRotationStore provides persistent storage for pending rotations.
 type PendingRotationStore struct {
 	storagePath string
+	agentStores sync.Map // map[string]*PendingRotationStore
+}
+
+func (s *PendingRotationStore) pathMu() *sync.Mutex {
+	key := filepath.Clean(s.storagePath)
+	if mu, ok := pendingMuByPath.Load(key); ok {
+		return mu.(*sync.Mutex)
+	}
+	mu := &sync.Mutex{}
+	actual, _ := pendingMuByPath.LoadOrStore(key, mu)
+	return actual.(*sync.Mutex)
+}
+
+func (s *PendingRotationStore) forContext(ctx context.Context) *PendingRotationStore {
+	if ctx != nil {
+		if scoped, ok := ctx.Value(PendingRotationStoreContextKey{}).(*PendingRotationStore); ok && scoped != nil {
+			return scoped
+		}
+	}
+	return s
 }
 
 // NewPendingRotationStore creates a new pending rotation store with default path.
@@ -138,9 +165,11 @@ func (s *PendingRotationStore) Add(pending *PendingRotation) error {
 	if pending == nil {
 		return fmt.Errorf("pending rotation is nil")
 	}
+	s.agentStores.Delete(pending.AgentID)
 
-	pendingMu.Lock()
-	defer pendingMu.Unlock()
+	mu := s.pathMu()
+	mu.Lock()
+	defer mu.Unlock()
 	unlock, err := s.lock(context.Background())
 	if err != nil {
 		return err
@@ -177,8 +206,18 @@ func (s *PendingRotationStore) Add(pending *PendingRotation) error {
 
 // Remove removes a pending rotation by agent ID.
 func (s *PendingRotationStore) Remove(agentID string) error {
-	pendingMu.Lock()
-	defer pendingMu.Unlock()
+	if scoped, ok := s.agentStores.Load(agentID); ok {
+		if target := scoped.(*PendingRotationStore); target != nil && target != s {
+			err := target.Remove(agentID)
+			if err == nil {
+				s.agentStores.CompareAndDelete(agentID, target)
+			}
+			return err
+		}
+	}
+	mu := s.pathMu()
+	mu.Lock()
+	defer mu.Unlock()
 	unlock, err := s.lock(context.Background())
 	if err != nil {
 		return err
@@ -203,10 +242,25 @@ func (s *PendingRotationStore) Remove(agentID string) error {
 	return s.writeAllLocked(newEntries)
 }
 
+// GetContext retrieves a pending rotation by agent ID, honoring any
+// context-scoped store attached via PendingRotationStoreContextKey.
+func (s *PendingRotationStore) GetContext(ctx context.Context, agentID string) (*PendingRotation, error) {
+	if scoped := s.forContext(ctx); scoped != s {
+		return scoped.Get(agentID)
+	}
+	return s.Get(agentID)
+}
+
 // Get retrieves a pending rotation by agent ID.
 func (s *PendingRotationStore) Get(agentID string) (*PendingRotation, error) {
-	pendingMu.Lock()
-	defer pendingMu.Unlock()
+	if scoped, ok := s.agentStores.Load(agentID); ok {
+		if target := scoped.(*PendingRotationStore); target != nil && target != s {
+			return target.Get(agentID)
+		}
+	}
+	mu := s.pathMu()
+	mu.Lock()
+	defer mu.Unlock()
 
 	entries, err := s.readAllLocked()
 	if err != nil {
@@ -225,8 +279,9 @@ func (s *PendingRotationStore) Get(agentID string) (*PendingRotation, error) {
 
 // GetAll retrieves all non-expired pending rotations.
 func (s *PendingRotationStore) GetAll() ([]*PendingRotation, error) {
-	pendingMu.Lock()
-	defer pendingMu.Unlock()
+	mu := s.pathMu()
+	mu.Lock()
+	defer mu.Unlock()
 
 	entries, err := s.readAllLocked()
 	if err != nil {
@@ -255,6 +310,9 @@ func (s *PendingRotationStore) GetForSession(session string) ([]*PendingRotation
 func (s *PendingRotationStore) GetForSessionContext(ctx context.Context, session string) ([]*PendingRotation, error) {
 	if ctx == nil {
 		return nil, errors.New("pending rotation context is required")
+	}
+	if scoped := s.forContext(ctx); scoped != s {
+		return scoped.GetForSessionContext(ctx, session)
 	}
 	unlock, err := s.lock(ctx)
 	if err != nil {
@@ -301,6 +359,24 @@ func (s *PendingRotationStore) BeginConfirmation(ctx context.Context, agentID st
 	if ctx == nil {
 		return nil, nil, errors.New("confirmation context is required")
 	}
+	if scoped := s.forContext(ctx); scoped != s {
+		pending, release, err := scoped.BeginConfirmation(ctx, agentID, action, retry)
+		if err != nil {
+			return nil, nil, err
+		}
+		if agentID != "" {
+			s.agentStores.Store(agentID, scoped)
+		}
+		wrappedRelease := func() {
+			if agentID != "" {
+				s.agentStores.CompareAndDelete(agentID, scoped)
+			}
+			if release != nil {
+				release()
+			}
+		}
+		return pending, wrappedRelease, nil
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
@@ -323,8 +399,9 @@ func (s *PendingRotationStore) BeginConfirmation(ctx context.Context, agentID st
 			release()
 		}
 	}()
-	pendingMu.Lock()
-	defer pendingMu.Unlock()
+	mu := s.pathMu()
+	mu.Lock()
+	defer mu.Unlock()
 	unlock, err := s.lock(ctx)
 	if err != nil {
 		return nil, nil, err
@@ -391,6 +468,24 @@ func (s *PendingRotationStore) BeginConfirmation(ctx context.Context, agentID st
 func (s *PendingRotationStore) BeginResolution(ctx context.Context, agentID, executionID string, action RotationResolutionAction, reason string) (*PendingRotation, func(), error) {
 	if ctx == nil {
 		return nil, nil, errors.New("rotation recovery context is required")
+	}
+	if scoped := s.forContext(ctx); scoped != s {
+		pending, release, err := scoped.BeginResolution(ctx, agentID, executionID, action, reason)
+		if err != nil {
+			return nil, nil, err
+		}
+		if agentID != "" {
+			s.agentStores.Store(agentID, scoped)
+		}
+		wrappedRelease := func() {
+			if agentID != "" {
+				s.agentStores.CompareAndDelete(agentID, scoped)
+			}
+			if release != nil {
+				release()
+			}
+		}
+		return pending, wrappedRelease, nil
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
@@ -468,6 +563,9 @@ func (s *PendingRotationStore) SaveContinuation(ctx context.Context, pending *Pe
 	if ctx == nil || pending == nil || pending.ExecutionID == "" {
 		return errors.New("confirmation ownership is required to save continuation")
 	}
+	if scoped := s.forContext(ctx); scoped != s {
+		return scoped.SaveContinuation(ctx, pending, continuation)
+	}
 	if continuation != nil && continuation.Token != pending.ExecutionID {
 		return errors.New("continuation token does not match confirmation ownership")
 	}
@@ -518,6 +616,9 @@ func (s *PendingRotationStore) FinishConfirmation(ctx context.Context, pending *
 	if ctx == nil || pending == nil || pending.ExecutionID == "" {
 		return errors.New("confirmation ownership is required")
 	}
+	if scoped := s.forContext(ctx); scoped != s {
+		return scoped.FinishConfirmation(ctx, pending, result)
+	}
 	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	unlock, err := s.lock(persistCtx)
@@ -556,8 +657,10 @@ func (s *PendingRotationStore) FinishConfirmation(ctx context.Context, pending *
 
 // Clear removes all pending rotations.
 func (s *PendingRotationStore) Clear() error {
-	pendingMu.Lock()
-	defer pendingMu.Unlock()
+	s.agentStores.Clear()
+	mu := s.pathMu()
+	mu.Lock()
+	defer mu.Unlock()
 	unlock, err := s.lock(context.Background())
 	if err != nil {
 		return err
@@ -721,6 +824,12 @@ func RemovePendingRotation(agentID string) error {
 // GetPendingRotationByID retrieves a pending rotation from the default store.
 func GetPendingRotationByID(agentID string) (*PendingRotation, error) {
 	return DefaultPendingRotationStore.Get(agentID)
+}
+
+// GetPendingRotationByIDContext retrieves a pending rotation from the default
+// store or any context-scoped store attached to ctx.
+func GetPendingRotationByIDContext(ctx context.Context, agentID string) (*PendingRotation, error) {
+	return DefaultPendingRotationStore.GetContext(ctx, agentID)
 }
 
 // GetAllPendingRotations retrieves all pending rotations from the default store.

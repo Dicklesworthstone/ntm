@@ -662,8 +662,33 @@ func TestLatestAgentTranscriptUsage_Omp(t *testing.T) {
 	if !ok || u.Path != path || u.Tokens != 17367 {
 		t.Fatalf("LatestAgentTranscriptUsage(omp) = (%+v, %v), want 17367 tokens from %s", u, ok, path)
 	}
+	// Canonical aliases (e.g., "oh-my-pi", uppercase) must resolve identically.
+	if aliasUsage, aliasOK := LatestAgentTranscriptUsage("oh-my-pi", "/data/proj", time.Time{}); !aliasOK || aliasUsage.Path != path || aliasUsage.Tokens != 17367 {
+		t.Fatalf("LatestAgentTranscriptUsage(oh-my-pi) = (%+v, %v), want 17367 tokens from %s", aliasUsage, aliasOK, path)
+	}
 	if _, ok := LatestAgentTranscriptUsage("omp", "/data/other", time.Time{}); ok {
 		t.Fatal("a transcript for another cwd must not be attributed")
+	}
+}
+
+func TestLatestAgentTranscriptUsage_PiAlias(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	for _, k := range []string{"PI_CODING_AGENT_SESSION_DIR", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE", "PI_CONFIG_DIR", "XDG_DATA_HOME"} {
+		t.Setenv(k, "")
+	}
+	dir := filepath.Join(home, ".pi", "agent", "sessions", "--data-proj--")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := writeTranscript(t, dir, "2026-09-17T05-08-51-899Z_01a0adc4-823b-70d0-aa1d-80adef4fd1b1.jsonl",
+		append(ompSessionHead("/data/proj")[1:], ompAssistantLine(1000, 50, 4000, 0))...)
+
+	for _, alias := range []string{"pi", "pi-agent", "pi_agent", "PI"} {
+		u, ok := LatestAgentTranscriptUsage(alias, "/data/proj", time.Time{})
+		if !ok || u.Path != path || u.Tokens != 5050 {
+			t.Fatalf("LatestAgentTranscriptUsage(%q) = (%+v, %v), want 5050 tokens from %s", alias, u, ok, path)
+		}
 	}
 }
 

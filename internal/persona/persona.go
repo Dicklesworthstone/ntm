@@ -5,6 +5,7 @@ package persona
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -16,34 +17,36 @@ import (
 	agentpkg "github.com/Dicklesworthstone/ntm/internal/agent"
 )
 
+const maxPersonaConfigBytes = 2 << 20 // 2 MiB cap for personas.toml / project config.toml
+
 var nameRegex = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 
 // Persona defines the configuration for an agent persona.
 type Persona struct {
-	Name         string   `toml:"name"`
-	Description  string   `toml:"description"`
-	AgentType    string   `toml:"agent_type"`    // claude, codex, gemini
-	Model        string   `toml:"model"`         // Model alias or full name
-	SystemPrompt string   `toml:"system_prompt"` // System prompt to inject
-	Temperature  *float64 `toml:"temperature,omitempty"`
+	Name         string   `toml:"name" json:"name"`
+	Description  string   `toml:"description" json:"description,omitempty"`
+	AgentType    string   `toml:"agent_type" json:"agent_type"`                 // claude, codex, gemini, etc.
+	Model        string   `toml:"model" json:"model,omitempty"`                 // Model alias or full name
+	SystemPrompt string   `toml:"system_prompt" json:"system_prompt,omitempty"` // System prompt to inject
+	Temperature  *float64 `toml:"temperature,omitempty" json:"temperature,omitempty"`
 
 	// ReasoningEffort sets the model's reasoning budget, rendered into the
 	// Codex `model_reasoning_effort` flag at spawn time. Empty falls back to the
 	// agent-command template default. See FlatAgent.ReasoningEffort.
-	ReasoningEffort string   `toml:"reasoning_effort,omitempty"`
-	ContextFiles    []string `toml:"context_files,omitempty"` // Globs of files to include in context
-	Tags            []string `toml:"tags,omitempty"`
+	ReasoningEffort string   `toml:"reasoning_effort,omitempty" json:"reasoning_effort,omitempty"`
+	ContextFiles    []string `toml:"context_files,omitempty" json:"context_files,omitempty"` // Globs of files to include in context
+	Tags            []string `toml:"tags,omitempty" json:"tags,omitempty"`
 
 	// FocusPatterns are glob patterns indicating which files this persona "owns".
 	// Used for routing hints, dashboard display, and alert triggers.
-	FocusPatterns []string `toml:"focus_patterns,omitempty"`
+	FocusPatterns []string `toml:"focus_patterns,omitempty" json:"focus_patterns,omitempty"`
 
 	// Extends specifies a parent persona to inherit from.
 	// Child settings override parent settings.
-	Extends string `toml:"extends,omitempty"`
+	Extends string `toml:"extends,omitempty" json:"extends,omitempty"`
 
 	// SystemPromptAppend is appended to the parent's system prompt when extending.
-	SystemPromptAppend string `toml:"system_prompt_append,omitempty"`
+	SystemPromptAppend string `toml:"system_prompt_append,omitempty" json:"system_prompt_append,omitempty"`
 
 	// resolved tracks if inheritance has been resolved
 	resolved bool
@@ -51,15 +54,15 @@ type Persona struct {
 
 // PersonaSet defines a named group of personas for quick spawning.
 type PersonaSet struct {
-	Name        string   `toml:"name"`
-	Description string   `toml:"description,omitempty"`
-	Personas    []string `toml:"personas"` // References to persona names
+	Name        string   `toml:"name" json:"name"`
+	Description string   `toml:"description,omitempty" json:"description,omitempty"`
+	Personas    []string `toml:"personas" json:"personas"` // References to persona names
 }
 
 // PersonasConfig holds a collection of persona definitions.
 type PersonasConfig struct {
-	Personas    []Persona    `toml:"personas"`
-	PersonaSets []PersonaSet `toml:"persona_sets,omitempty"`
+	Personas    []Persona    `toml:"personas" json:"personas"`
+	PersonaSets []PersonaSet `toml:"persona_sets,omitempty" json:"persona_sets,omitempty"`
 }
 
 // Validate checks if the persona set configuration is valid.
@@ -356,9 +359,65 @@ func undecodedPersonaFields(md toml.MetaData) []string {
 	return fields
 }
 
+func readBoundedRegularFile(path string, maxBytes int64) ([]byte, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", path)
+	}
+	if info.Size() > maxBytes {
+		return nil, fmt.Errorf("%s exceeds %d-byte limit", path, maxBytes)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("%s exceeds %d-byte limit", path, maxBytes)
+	}
+	return data, nil
+}
+
+func resolveContainedFile(rootDir, candidate string) (string, error) {
+	if _, err := os.Lstat(candidate); err != nil {
+		return "", err
+	}
+	rootAbs, err := filepath.Abs(rootDir)
+	if err != nil {
+		return "", err
+	}
+	rootReal, err := filepath.EvalSymlinks(rootAbs)
+	if err != nil {
+		return "", err
+	}
+	candAbs, err := filepath.Abs(candidate)
+	if err != nil {
+		return "", err
+	}
+	candReal, err := filepath.EvalSymlinks(candAbs)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", fmt.Errorf("dangling symlink %q cannot be verified under %q", candidate, rootDir)
+		}
+		return "", err
+	}
+	rel, err := filepath.Rel(rootReal, candReal)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("path %q escapes project directory %q", candidate, rootDir)
+	}
+	return candReal, nil
+}
+
 // LoadFromFile loads personas from a TOML file.
 func LoadFromFile(path string) (*PersonasConfig, error) {
-	data, err := os.ReadFile(path)
+	data, err := readBoundedRegularFile(path, maxPersonaConfigBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -492,12 +551,17 @@ func LoadRegistry(projectDir string) (*Registry, error) {
 	// 3. Load project personas (ignore file-not-found; invalid content is an error)
 	if projectDir != "" {
 		projectPath := filepath.Join(projectDir, DefaultProjectPath())
-		if cfg, err := LoadFromFile(projectPath); err == nil {
-			for i := range cfg.Personas {
-				registry.Add(&cfg.Personas[i])
-			}
-			for i := range cfg.PersonaSets {
-				registry.AddSet(&cfg.PersonaSets[i])
+		resolvedPath, err := resolveContainedFile(projectDir, projectPath)
+		if err == nil {
+			if cfg, loadErr := LoadFromFile(resolvedPath); loadErr == nil {
+				for i := range cfg.Personas {
+					registry.Add(&cfg.Personas[i])
+				}
+				for i := range cfg.PersonaSets {
+					registry.AddSet(&cfg.PersonaSets[i])
+				}
+			} else if !os.IsNotExist(loadErr) {
+				return nil, fmt.Errorf("loading project personas: %w", loadErr)
 			}
 		} else if !os.IsNotExist(err) {
 			return nil, fmt.Errorf("loading project personas: %w", err)

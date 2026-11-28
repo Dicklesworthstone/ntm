@@ -56,10 +56,19 @@ func tryControlLock(path string, shared bool) (*os.File, error) {
 	// it for the rendezvous currently used by other processes.
 	current, err := os.Lstat(path)
 	if err != nil || !current.Mode().IsRegular() || !os.SameFile(info, current) {
-		_ = file.Close()
+		_ = closeControlLock(file)
 		return nil, errors.New("monitor/manifest lock path changed while acquiring ownership")
 	}
 	return file, nil
+}
+
+func closeControlLock(file *os.File) error {
+	if file == nil {
+		return nil
+	}
+	unlockErr := syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
+	closeErr := file.Close()
+	return errors.Join(unlockErr, closeErr)
 }
 
 // setDetachedProcess configures the command to run in a new session,

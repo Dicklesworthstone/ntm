@@ -2,7 +2,9 @@ package export
 
 import (
 	"bytes"
+	"encoding/xml"
 	"image/png"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -643,6 +645,80 @@ func TestPrepareData(t *testing.T) {
 
 	if data.SessionName != "testproject" {
 		t.Errorf("Expected session name 'testproject', got '%s'", data.SessionName)
+	}
+}
+
+func TestExportSVG_EscapesXSSCommentsColorsAndZeroDuration(t *testing.T) {
+	t.Parallel()
+	ts := time.Date(2026, 11, 27, 1, 0, 0, 0, time.UTC)
+	events := []state.AgentEvent{
+		{
+			SessionID: "sess<script>alert(1)</script>",
+			AgentID:   "cc_1---><script>evil()</script>",
+			AgentType: "claude",
+			State:     state.TimelineWorking,
+			Timestamp: ts,
+		},
+	}
+	opts := DefaultExportOptions()
+	opts.SessionName = "sess<script>alert(1)</script>"
+	opts.Theme = ExportTheme{
+		BackgroundColor: "#111111; } </style><script>x</script>",
+		TextColor:       "#ffffff",
+		AxisColor:       "#aaaaaa",
+		WorkingColor:    "#00ff00",
+		WaitingColor:    "#ffff00",
+		IdleColor:       "#888888",
+		ErrorColor:      "#ff0000",
+		StoppedColor:    "#333333",
+	}
+	exporter := NewTimelineExporter(opts)
+	svgBytes, err := exporter.ExportSVG(events)
+	if err != nil {
+		t.Fatalf("ExportSVG failed: %v", err)
+	}
+	svg := string(svgBytes)
+	if strings.Contains(svg, "<script>") {
+		t.Fatalf("SVG contains unescaped <script> tag:\n%s", svg)
+	}
+	if strings.Contains(svg, "NaN") {
+		t.Fatalf("SVG contains NaN coordinates on single-timestamp timeline:\n%s", svg)
+	}
+	if strings.Contains(svg, "</style><script>") {
+		t.Fatalf("SVG allowed CSS/style breakout via theme color:\n%s", svg)
+	}
+	if !strings.Contains(svg, "<!-- Agent: cc_1- - -&gt;") {
+		t.Fatalf("SVG agent comment missing sanitized triple-hyphen sequence:\n%s", svg)
+	}
+	// Verify every XML comment is well-formed (no "--", no trailing "-") and the entire SVG parses as valid XML 1.0.
+	dec := xml.NewDecoder(bytes.NewReader(svgBytes))
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("exported SVG is not valid XML: %v\n%s", err, svg)
+		}
+		if comment, ok := tok.(xml.Comment); ok {
+			body := string(comment)
+			if strings.Contains(body, "--") || strings.HasSuffix(body, "-") {
+				t.Fatalf("invalid XML comment %q in exported SVG", body)
+			}
+		}
+	}
+}
+
+func TestExportPNG_RejectsOversizedDimensions(t *testing.T) {
+	t.Parallel()
+	events := createTestEvents()
+	opts := DefaultExportOptions()
+	opts.Format = FormatPNG
+	opts.Width = 50000
+	opts.Scale = 4
+	exporter := NewTimelineExporter(opts)
+	if _, err := exporter.ExportPNG(events); err == nil {
+		t.Fatal("expected ExportPNG to reject dimensions exceeding pixel safety limit")
 	}
 }
 

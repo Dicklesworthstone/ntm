@@ -5364,6 +5364,8 @@ export interface components {
         AgentActivityInfo: {
             /** @description Agent type */
             agent_type: string;
+            /** @description Background job count */
+            background_job_count?: number;
             /** @description Capture collected at */
             capture_collected_at?: string;
             /** @description Capture error */
@@ -5555,6 +5557,7 @@ export interface components {
             agent_type: string;
             caam_profile?: string;
             claude_isolate_credentials?: boolean;
+            claude_isolation_key?: string;
             claude_token_file?: string;
             command: string;
             model?: string;
@@ -5686,39 +5689,39 @@ export interface components {
             worktrees?: boolean;
         };
         AgentTypeSpec: {
-            Count: number;
-            Model: string;
-            Variants: components["schemas"]["AgentVariantSpec"][];
+            count: number;
+            model?: string;
+            variants?: components["schemas"]["AgentVariantSpec"][];
         };
         AgentVariantSpec: {
-            Count: number;
-            Model: string;
+            count: number;
+            model: string;
         };
         AgentWaitRequest: {
             agent_type?: string;
             condition: string;
             exit_on_error?: boolean;
-            panes?: number[];
+            panes?: string[];
             poll_ms?: number;
             timeout_ms?: number;
             wait_for_any?: boolean;
         };
         AgentsSpec: {
-            Aider?: components["schemas"]["AgentTypeSpec"];
-            Antigravity?: components["schemas"]["AgentTypeSpec"];
-            Claude?: components["schemas"]["AgentTypeSpec"];
-            Codex?: components["schemas"]["AgentTypeSpec"];
-            Cursor?: components["schemas"]["AgentTypeSpec"];
-            Gemini?: components["schemas"]["AgentTypeSpec"];
-            Grok?: components["schemas"]["AgentTypeSpec"];
-            Ollama?: components["schemas"]["AgentTypeSpec"];
-            Omp?: components["schemas"]["AgentTypeSpec"];
-            Opencode?: components["schemas"]["AgentTypeSpec"];
-            Personas: components["schemas"]["PersonaSpec"][];
-            Pi?: components["schemas"]["AgentTypeSpec"];
-            Total?: number;
-            UserPane?: boolean;
-            Windsurf?: components["schemas"]["AgentTypeSpec"];
+            aider?: components["schemas"]["AgentTypeSpec"];
+            antigravity?: components["schemas"]["AgentTypeSpec"];
+            claude?: components["schemas"]["AgentTypeSpec"];
+            codex?: components["schemas"]["AgentTypeSpec"];
+            cursor?: components["schemas"]["AgentTypeSpec"];
+            gemini?: components["schemas"]["AgentTypeSpec"];
+            grok?: components["schemas"]["AgentTypeSpec"];
+            ollama?: components["schemas"]["AgentTypeSpec"];
+            omp?: components["schemas"]["AgentTypeSpec"];
+            opencode?: components["schemas"]["AgentTypeSpec"];
+            personas?: components["schemas"]["PersonaSpec"][];
+            pi?: components["schemas"]["AgentTypeSpec"];
+            total?: number;
+            user_pane?: boolean;
+            windsurf?: components["schemas"]["AgentTypeSpec"];
         };
         AggregationBucket: {
             count: number;
@@ -6380,9 +6383,9 @@ export interface components {
             auto_rotate_on_rate_limit?: boolean;
         };
         AutomationConfig: {
-            AutoCommit: boolean;
-            AutoPush: boolean;
-            ForceRelease: string;
+            auto_commit: boolean;
+            auto_push: boolean;
+            force_release: string;
         };
         AutomationGetResponse: {
             auto_commit: boolean;
@@ -6582,9 +6585,9 @@ export interface components {
             timestamp: string;
         };
         BeadsSpec: {
-            AutoAssign: boolean;
-            Filter: string;
-            Recipe: string;
+            auto_assign?: boolean;
+            filter?: string;
+            recipe?: string;
         };
         BeadsStatsEnvelopeResponse: {
             request_id?: string;
@@ -6913,9 +6916,9 @@ export interface components {
             session: string;
         };
         CASSSpec: {
-            Enabled?: boolean;
-            MaxSessions: number;
-            Query: string;
+            enabled?: boolean;
+            max_sessions?: number;
+            query?: string;
         };
         CASSStatusResponse: {
             /** Format: int64 */
@@ -7142,8 +7145,8 @@ export interface components {
             pane_count: number;
         };
         CheckpointSpec: {
-            Enabled: boolean;
-            Interval: string;
+            enabled?: boolean;
+            interval?: string;
         };
         CheckpointsListEnvelopeResponse: {
             checkpoints: components["schemas"]["CheckpointResponse"][];
@@ -8275,11 +8278,11 @@ export interface components {
             strategy?: string;
         };
         ErrorConfig: {
-            MaxRetriesPerStage: number;
-            OnAgentCrash: string;
-            OnAgentError: string;
-            OnTimeout: string;
-            StageTimeoutMinutes: number;
+            max_retries_per_stage?: number;
+            on_agent_crash?: string;
+            on_agent_error?: string;
+            on_timeout?: string;
+            stage_timeout_minutes?: number;
         };
         ErrorDetails: {
             /** @description Actual output */
@@ -8613,6 +8616,7 @@ export interface components {
             /** Format: date-time */
             dismissed_at?: string;
             dismissed_by?: string;
+            dismissed_reason?: string;
             finding: components["schemas"]["Finding"];
             id: string;
             /** @description Unique request correlation identifier. */
@@ -8634,6 +8638,7 @@ export interface components {
             /** Format: date-time */
             dismissed_at?: string;
             dismissed_by?: string;
+            dismissed_reason?: string;
             finding: components["schemas"]["Finding"];
             id: string;
             scan_id: string;
@@ -8649,13 +8654,13 @@ export interface components {
             unchanged_count: number;
         };
         FlowConfig: {
-            ApprovalMode: string;
-            Initial: string;
-            ParallelWithinStage: boolean;
-            Quorum: number;
-            RequireApproval: boolean;
-            Stages: string[];
-            Transitions: components["schemas"]["Transition"][];
+            approval_mode?: string;
+            initial: string;
+            parallel_within_stage?: boolean;
+            quorum?: number;
+            require_approval?: boolean;
+            stages?: string[];
+            transitions: components["schemas"]["Transition"][];
         };
         FollowUpInfo: {
             /** @description Drill down pattern */
@@ -9107,16 +9112,16 @@ export interface components {
         };
         HealthSummary: {
             /** @description Bottleneck count */
-            BottleneckCount: number;
+            bottleneck_count: number;
             /** @description Drift message */
-            DriftMessage: string;
+            drift_message?: string;
             /**
              * @description Drift status
              * @enum {string}
              */
-            DriftStatus: "OK" | "critical" | "warning" | "no baseline" | "unknown";
+            drift_status: "OK" | "critical" | "warning" | "no baseline" | "unknown";
             /** @description Top bottleneck */
-            TopBottleneck: string;
+            top_bottleneck?: string;
         };
         HealthSummaryModel: {
             error: number;
@@ -10486,27 +10491,27 @@ export interface components {
             put?: components["schemas"]["Operation"];
         };
         Persona: {
-            AgentType: string;
-            ContextFiles: string[];
-            Description: string;
-            Extends: string;
-            FocusPatterns: string[];
-            Model: string;
-            Name: string;
-            ReasoningEffort: string;
-            SystemPrompt: string;
-            SystemPromptAppend: string;
-            Tags: string[];
-            Temperature?: number;
+            agent_type: string;
+            context_files?: string[];
+            description?: string;
+            extends?: string;
+            focus_patterns?: string[];
+            model?: string;
+            name: string;
+            reasoning_effort?: string;
+            system_prompt?: string;
+            system_prompt_append?: string;
+            tags?: string[];
+            temperature?: number;
         };
         PersonaSet: {
-            Description: string;
-            Name: string;
-            Personas: string[];
+            description?: string;
+            name: string;
+            personas: string[];
         };
         PersonaSpec: {
-            Count: number;
-            Name: string;
+            count?: number;
+            name: string;
         };
         PersonasEnvelopeResponse: {
             _agent_hints?: components["schemas"]["RobotAgentHints"];
@@ -11065,13 +11070,13 @@ export interface components {
             strict?: boolean;
         };
         PromptsSpec: {
-            Delay: string;
-            Initial: string;
-            PerAgent: {
+            delay?: string;
+            initial?: string;
+            per_agent?: {
                 [key: string]: string;
             };
-            Template: string;
-            Variables: {
+            template?: string;
+            variables?: {
                 [key: string]: string;
             };
         };
@@ -12711,9 +12716,9 @@ export interface components {
             timestamp: string;
         };
         SessionOptionsSpec: {
-            AutoRestart: boolean;
-            Checkpoint?: components["schemas"]["CheckpointSpec"];
-            Stagger?: components["schemas"]["StaggerSpec"];
+            auto_restart?: boolean;
+            checkpoint?: components["schemas"]["CheckpointSpec"];
+            stagger?: components["schemas"]["StaggerSpec"];
         };
         SessionRebalanceEnvelopeResponse: {
             _agent_hints?: components["schemas"]["RobotAgentHints"];
@@ -12910,11 +12915,11 @@ export interface components {
             policy: string;
         };
         SetupPrompt: {
-            Default: string;
-            Key: string;
-            Question: string;
-            Required: boolean;
-            Validation: string;
+            default?: string;
+            key: string;
+            question: string;
+            required?: boolean;
+            validation?: string;
         };
         SnapshotAgent: {
             /** @description Context percent */
@@ -13573,8 +13578,8 @@ export interface components {
             version: number;
         };
         StaggerSpec: {
-            Enabled: boolean;
-            Interval: string;
+            enabled?: boolean;
+            interval?: string;
         };
         StaleError: {
             expected?: components["schemas"]["Identity"];
@@ -14484,9 +14489,9 @@ export interface components {
             track_id: string;
         };
         Transition: {
-            From: string;
-            To: string;
-            Trigger: components["schemas"]["Trigger"];
+            from: string;
+            to: string;
+            trigger: components["schemas"]["Trigger"];
         };
         TriageCacheInfo: {
             /** @description Age ms */
@@ -14581,13 +14586,13 @@ export interface components {
             unblocks: number;
         };
         Trigger: {
-            Command: string;
-            IdleMinutes: number;
-            Label: string;
-            Minutes: number;
-            Pattern: string;
-            Role: string;
-            Type: string;
+            command?: string;
+            idle_minutes?: number;
+            label?: string;
+            minutes?: number;
+            pattern?: string;
+            role?: string;
+            type: string;
         };
         UnassignableBead: {
             id: string;
@@ -15001,10 +15006,10 @@ export interface components {
             version?: string;
         };
         WorkflowAgent: {
-            Count: number;
-            Description: string;
-            Profile: string;
-            Role: string;
+            count?: number;
+            description?: string;
+            profile: string;
+            role: string;
         };
         WorkflowControlEnvelopeResponse: {
             action: string;

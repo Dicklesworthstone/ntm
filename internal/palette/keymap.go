@@ -77,6 +77,10 @@ type targetKeyMap struct {
 	TargetGrok     key.Binding
 	TargetOpencode key.Binding
 	TargetPi       key.Binding
+	TargetCursor   key.Binding
+	TargetWindsurf key.Binding
+	TargetAider    key.Binding
+	TargetOllama   key.Binding
 	SelectAgents   key.Binding
 	Edit           key.Binding
 	Help           key.Binding
@@ -94,6 +98,10 @@ var targetKeys = targetKeyMap{
 	TargetGrok:     key.NewBinding(key.WithKeys("8"), key.WithHelp("8", "grok")),
 	TargetOpencode: key.NewBinding(key.WithKeys("9"), key.WithHelp("9", "opencode")),
 	TargetPi:       key.NewBinding(key.WithKeys("0"), key.WithHelp("0", "pi")),
+	TargetCursor:   key.NewBinding(key.WithKeys("c"), key.WithHelp("c", "cursor")),
+	TargetWindsurf: key.NewBinding(key.WithKeys("w"), key.WithHelp("w", "windsurf")),
+	TargetAider:    key.NewBinding(key.WithKeys("a"), key.WithHelp("a", "aider")),
+	TargetOllama:   key.NewBinding(key.WithKeys("o"), key.WithHelp("o", "ollama")),
 	SelectAgents:   key.NewBinding(key.WithKeys("6"), key.WithHelp("6", "pick agents")),
 	Edit:           key.NewBinding(key.WithKeys("e"), key.WithHelp("e", "edit prompt")),
 	Help:           key.NewBinding(key.WithKeys("?", "f1"), key.WithHelp("?", "help")),
@@ -267,6 +275,7 @@ func targetHelpEntries() []helpEntry {
 		entry("grok", k.TargetGrok),
 		entry("opencode", k.TargetOpencode),
 		entry("pi", k.TargetPi),
+		entryLabeled("c/w/a/o", "cursor/ws/aider/ollama", k.TargetCursor, k.TargetWindsurf, k.TargetAider, k.TargetOllama),
 		entry("pick agents", k.SelectAgents),
 		entry("edit prompt", k.Edit),
 		entry("help", k.Help),
@@ -285,6 +294,10 @@ func targetOverlayEntries() []helpEntry {
 		entry("Send to Grok (grok) agents", k.TargetGrok),
 		entry("Send to OpenCode (oc) agents", k.TargetOpencode),
 		entry("Send to Pi (pi) agents", k.TargetPi),
+		entry("Send to Cursor (cursor) agents", k.TargetCursor),
+		entry("Send to Windsurf (windsurf) agents", k.TargetWindsurf),
+		entry("Send to Aider (aider) agents", k.TargetAider),
+		entry("Send to Ollama (ollama) agents", k.TargetOllama),
 		entry("Pick specific agent panes", k.SelectAgents),
 		entry("Edit prompt before sending", k.Edit),
 		entry("Toggle this help", k.Help),

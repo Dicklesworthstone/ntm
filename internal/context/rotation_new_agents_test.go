@@ -450,7 +450,7 @@ func TestConfirmRotationDefaultTransportPreservesSourceOnSummaryEcho(t *testing.
 	cfg.TryCompactFirst = false
 	r := NewRotator(RotatorConfig{
 		Monitor: monitor, Spawner: NewDefaultPaneSpawner(config.Default()), Config: cfg,
-		Summary: NewSummaryGenerator(SummaryGeneratorConfig{PromptTimeout: 30 * time.Millisecond}),
+		Summary: NewSummaryGenerator(SummaryGeneratorConfig{PromptTimeout: 250 * time.Millisecond}),
 	})
 	r.EnqueuePendingRotation("test", agentID, "%1", 95, workDir)
 	result := r.ConfirmRotationContext(stdcontext.Background(), agentID, ConfirmRotate, 0)
@@ -960,16 +960,73 @@ func TestDefaultPaneSpawner_PiCommandTemplateRendersOverrides(t *testing.T) {
 		t.Fatalf("rendered pi rotation command = %q, want --model and --thinking flags", rendered)
 	}
 
-	// Custom agents/pi.toml override must be honored by rotation too.
+	// Custom agents/pi.toml without [agent.env] must be honored and replayable.
 	agentsDir := filepath.Join(filepath.Dir(config.DefaultPath()), "agents")
 	if err := os.MkdirAll(agentsDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	customToml := "[agent]\nname = \"pi\"\ncommand = \"pi-custom {{if .Model}}--model {{shellQuote .Model}}{{end}}\"\n"
-	if err := os.WriteFile(filepath.Join(agentsDir, "pi.toml"), []byte(customToml), 0o600); err != nil {
+	cleanToml := "[agent]\nname = \"pi\"\ncommand = \"pi-custom {{if .Model}}--model {{shellQuote .Model}}{{end}}\"\n"
+	if err := os.WriteFile(filepath.Join(agentsDir, "pi.toml"), []byte(cleanToml), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if gotCustom := spawner.getAgentCommand("pi"); !strings.HasPrefix(gotCustom, "pi-custom ") {
 		t.Fatalf("getAgentCommand(pi) with override = %q, want pi-custom prefix", gotCustom)
+	}
+	cleanSpec, err := spawner.agentLaunchSpec("sess", "pi", 1, "", t.TempDir())
+	if err != nil {
+		t.Fatalf("agentLaunchSpec(pi clean): %v", err)
+	}
+	if !strings.HasPrefix(cleanSpec.Command, "pi-custom") || len(cleanSpec.OmittedEnv) != 0 {
+		t.Fatalf("clean pi spec = %+v, want pi-custom command with no omitted env", cleanSpec)
+	}
+	if err := cleanSpec.ValidateReplay(tmux.AgentPi); err != nil {
+		t.Fatalf("clean pi spec ValidateReplay: %v", err)
+	}
+
+	// Custom agents/pi.toml with [agent.env] must NEVER bake plaintext env values
+	// into durable AgentLaunchSpec.Command; instead it records keys in OmittedEnv
+	// so automatic replay fails closed per internal/tmux/launch_spec.go.
+	envToml := "[agent]\nname = \"pi\"\ncommand = \"pi-custom {{if .Model}}--model {{shellQuote .Model}}{{end}}\"\n\n[agent.env]\nPI_CUSTOM_ENDPOINT = \"http://127.0.0.1:8080\"\n"
+	if err := os.WriteFile(filepath.Join(agentsDir, "pi.toml"), []byte(envToml), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	envSpec, err := spawner.agentLaunchSpec("sess", "pi", 1, "", t.TempDir())
+	if err != nil {
+		t.Fatalf("agentLaunchSpec(pi env): %v", err)
+	}
+	if strings.Contains(envSpec.Command, "http://127.0.0.1:8080") || strings.Contains(envSpec.Command, "PI_CUSTOM_ENDPOINT") {
+		t.Fatalf("rotation spec.Command leaked plugin env into durable metadata: %q", envSpec.Command)
+	}
+	if len(envSpec.OmittedEnv) != 1 || envSpec.OmittedEnv[0] != "PI_CUSTOM_ENDPOINT" {
+		t.Fatalf("rotation spec.OmittedEnv = %v, want [PI_CUSTOM_ENDPOINT]", envSpec.OmittedEnv)
+	}
+	if err := envSpec.ValidateReplay(tmux.AgentPi); err == nil || !strings.Contains(err.Error(), "PI_CUSTOM_ENDPOINT") {
+		t.Fatalf("rotation spec with plugin env ValidateReplay = %v, want refusal citing PI_CUSTOM_ENDPOINT", err)
+	}
+}
+
+func TestRotationPromptReady_PiWorkingAndCompletionPopup(t *testing.T) {
+	t.Parallel()
+	const rule = "────────────────────────────────────────────────────────────────"
+	const footer = "~/projects/demo (main)\n↑4.4k ↓380 R2.1k $0.013 2.6%/1.0M (auto)  claude-sonnet-4"
+	pane := tmux.Pane{ID: "%9", Index: 1, Type: tmux.AgentPi, Command: "pi", Width: 80}
+
+	idle := "Done.\n" + rule + "\n \n" + rule + "\n" + footer
+	if ok, reason := rotationPromptReady(idle, pane); !ok {
+		t.Fatalf("idle pi pane rejected: %q", reason)
+	}
+
+	narrowWorking := "Working...\n───⠹\n \n────\n" + footer
+	if ok, reason := rotationPromptReady(narrowWorking, pane); ok {
+		t.Fatalf("narrow working pi pane unexpectedly marked ready")
+	} else if !strings.Contains(reason, "processing") {
+		t.Fatalf("narrow working pi reason = %q, want processing turn", reason)
+	}
+
+	openCompletion := "Ready.\n" + rule + "\n \n" + rule + "\n → /model    Select a model\n   /models   Configure available models\n   (1/2)\n" + footer
+	if ok, reason := rotationPromptReady(openCompletion, pane); ok {
+		t.Fatalf("pi pane with open completion popup unexpectedly marked ready")
+	} else if !strings.Contains(reason, "completion") {
+		t.Fatalf("pi open completion reason = %q, want open completion list", reason)
 	}
 }

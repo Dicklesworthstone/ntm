@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -86,19 +87,38 @@ var (
 	redactionCfg    redaction.Config
 	redactionCfgSet bool
 
-	loggerMu    sync.Mutex
-	loggerCache = map[string]*AuditLogger{}
-	lastAccess  = map[string]time.Time{}
+	loggerMu        sync.Mutex
+	loggerCache     = map[string]*AuditLogger{}
+	lastAccess      = map[string]time.Time{}
+	cleanupStop     chan struct{}
+	errLoggerClosed = errors.New("audit logger is closed")
 )
 
-func init() {
-	// Start background cleanup for logger cache
+func startCleanupLoopLocked() {
+	if cleanupStop != nil {
+		return
+	}
+	stopCh := make(chan struct{})
+	cleanupStop = stopCh
 	go func() {
 		ticker := time.NewTicker(10 * time.Minute)
-		for range ticker.C {
-			cleanupLoggerCache()
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-ticker.C:
+				cleanupLoggerCache()
+			}
 		}
 	}()
+}
+
+func stopCleanupLoopLocked() {
+	if cleanupStop != nil {
+		close(cleanupStop)
+		cleanupStop = nil
+	}
 }
 
 func cleanupLoggerCache() {
@@ -114,6 +134,9 @@ func cleanupLoggerCache() {
 				delete(lastAccess, sessionID)
 			}
 		}
+	}
+	if len(loggerCache) == 0 {
+		stopCleanupLoopLocked()
 	}
 }
 
@@ -147,11 +170,6 @@ func LogEvent(session string, eventType EventType, actor Actor, target string, p
 		return nil
 	}
 
-	logger, err := getLoggerForSession(session)
-	if err != nil {
-		return err
-	}
-
 	entry := AuditEntry{
 		EventType: eventType,
 		Actor:     actor,
@@ -160,13 +178,26 @@ func LogEvent(session string, eventType EventType, actor Actor, target string, p
 		Metadata:  sanitizeMap(metadata),
 	}
 
-	return logger.Log(entry)
+	// Retry once if the cached logger was concurrently evicted and closed by
+	// cleanupLoggerCache() or CloseAll() between lookup and Log().
+	for attempt := 0; attempt < 2; attempt++ {
+		logger, err := getLoggerForSession(session)
+		if err != nil {
+			return err
+		}
+		err = logger.Log(entry)
+		if !errors.Is(err, errLoggerClosed) {
+			return err
+		}
+	}
+	return errLoggerClosed
 }
 
 // CloseAll closes any cached audit loggers.
 func CloseAll() error {
 	loggerMu.Lock()
 	defer loggerMu.Unlock()
+	stopCleanupLoopLocked()
 	var firstErr error
 	for key, logger := range loggerCache {
 		if logger == nil {
@@ -221,6 +252,7 @@ func getLoggerForSession(session string) (*AuditLogger, error) {
 		return nil, err
 	}
 	loggerCache[sessionID] = logger
+	startCleanupLoopLocked()
 	return logger, nil
 }
 
@@ -329,9 +361,17 @@ func NewAuditLogger(config *LoggerConfig) (*AuditLogger, error) {
 	if strings.ContainsAny(config.SessionID, "/\\\x00") || strings.Contains(config.SessionID, "..") {
 		return nil, fmt.Errorf("invalid audit session ID %q: path separators and traversal sequences are not allowed", config.SessionID)
 	}
+	bufferSize := config.BufferSize
+	if bufferSize <= 0 {
+		bufferSize = 10
+	}
+	flushInterval := config.FlushInterval
+	if flushInterval <= 0 {
+		flushInterval = 5 * time.Second
+	}
 
 	auditDir := Dir()
-	if err := os.MkdirAll(auditDir, 0755); err != nil {
+	if err := os.MkdirAll(auditDir, 0700); err != nil {
 		return nil, fmt.Errorf("failed to create audit directory: %w", err)
 	}
 
@@ -369,8 +409,8 @@ func NewAuditLogger(config *LoggerConfig) (*AuditLogger, error) {
 		sessionID:     config.SessionID,
 		file:          file,
 		writer:        bufio.NewWriter(file),
-		bufferSize:    config.BufferSize,
-		flushInterval: config.FlushInterval,
+		bufferSize:    bufferSize,
+		flushInterval: flushInterval,
 		lastFlush:     time.Now(),
 	}
 
@@ -518,7 +558,7 @@ func (al *AuditLogger) Log(entry AuditEntry) error {
 	defer al.mutex.Unlock()
 
 	if al.closed {
-		return fmt.Errorf("audit logger is closed")
+		return errLoggerClosed
 	}
 
 	// Fill in missing fields without mutating al.sequenceNum until encoding

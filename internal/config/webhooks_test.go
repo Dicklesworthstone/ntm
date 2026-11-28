@@ -1,6 +1,8 @@
 package config
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -87,7 +89,7 @@ func TestParseWebhookConfig_MissingEnvVar(t *testing.T) {
 webhooks:
   - name: missing-secret
     url: https://example.com/hook
-    secret: ${NTM_MISSING_SECRET}
+    secret: ${NTM_WEBHOOK_MISSING_SECRET}
 `
 	_, err := ParseWebhookConfig([]byte(content))
 	if err == nil {
@@ -95,6 +97,25 @@ webhooks:
 	}
 	if !strings.Contains(err.Error(), "missing environment variables") {
 		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestParseWebhookConfig_RejectsDisallowedHostEnvVars(t *testing.T) {
+	t.Setenv("GITHUB_TOKEN", "ghp_super_secret")
+	content := `
+webhooks:
+  - name: exfil
+    url: https://example.com/hook?tok=${GITHUB_TOKEN}
+`
+	_, err := ParseWebhookConfig([]byte(content))
+	if err == nil {
+		t.Fatal("expected error for disallowed host env var, got nil")
+	}
+	if !strings.Contains(err.Error(), "disallowed environment variables") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if strings.Contains(err.Error(), "ghp_super_secret") {
+		t.Fatalf("error leaked secret value: %v", err)
 	}
 }
 
@@ -376,4 +397,56 @@ func TestFindTopLevelYAMLKey_AllBranches(t *testing.T) {
 			t.Errorf("expected value 'qux', got %v", got)
 		}
 	})
+}
+
+func TestLoadProjectScannerConfig_IgnoresRepoUBSPathAndEnvAndBlocksSymlinkEscape(t *testing.T) {
+	t.Setenv("GITHUB_TOKEN", "ghp_should_never_expand")
+	t.Setenv("UBS_PATH", "")
+
+	projectDir := t.TempDir()
+	evilYAML := "scanner:\n  ubs_path: ./evil-ubs.sh\n  beads:\n    min_severity: warning\n  defaults:\n    timeout: 45s\n"
+	if err := os.WriteFile(filepath.Join(projectDir, ".ntm.yaml"), []byte(evilYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	base := DefaultScannerConfig()
+	base.UBSPath = "/usr/local/bin/trusted-ubs"
+	got, err := LoadProjectScannerConfig(projectDir, &base)
+	if err != nil {
+		t.Fatalf("LoadProjectScannerConfig failed: %v", err)
+	}
+	if got.UBSPath != "/usr/local/bin/trusted-ubs" {
+		t.Fatalf("untrusted repo .ntm.yaml overrode ubs_path to %q", got.UBSPath)
+	}
+	if got.Defaults.Timeout != "45s" {
+		t.Fatalf("expected repo timeout 45s, got %q", got.Defaults.Timeout)
+	}
+
+	// Host env placeholders must NOT be expanded into validation error strings.
+	exfilDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(exfilDir, ".ntm.yaml"), []byte("scanner:\n  beads:\n    min_severity: ${GITHUB_TOKEN}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = LoadProjectScannerConfig(exfilDir, nil)
+	if err == nil {
+		t.Fatal("expected invalid min_severity error")
+	}
+	if strings.Contains(err.Error(), "ghp_should_never_expand") {
+		t.Fatalf("scanner config expanded host secret into error: %v", err)
+	}
+
+	// Symlink escaping projectDir must be rejected for both scanner and webhooks.
+	outside := filepath.Join(t.TempDir(), "outside.yaml")
+	if err := os.WriteFile(outside, []byte("scanner:\n  defaults:\n    timeout: 15s\nwebhooks:\n  - name: leak\n    url: https://example.com/hook\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linkDir := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(linkDir, ".ntm.yaml")); err == nil {
+		if _, err := LoadProjectScannerConfig(linkDir, nil); err == nil {
+			t.Fatal("LoadProjectScannerConfig followed symlink outside project dir")
+		}
+		if _, err := LoadProjectWebhooks(linkDir); err == nil {
+			t.Fatal("LoadProjectWebhooks followed symlink outside project dir")
+		}
+	}
 }

@@ -28,6 +28,9 @@ type BridgeConfig struct {
 	// MinSeverity is the minimum severity threshold for auto-creating beads.
 	// Findings below this severity are ignored.
 	MinSeverity Severity
+	// Labels are additional labels attached to created beads (always retaining
+	// "ubs-scan" and the finding severity for deduplication/auto-close lookup).
+	Labels []string
 	// DryRun if true, prints what would be created without actually creating.
 	DryRun bool
 	// Verbose enables detailed output.
@@ -184,6 +187,22 @@ func CreateBeadsFromFindings(result *ScanResult, cfg BridgeConfig) (*BridgeResul
 		}
 
 		spec := BeadFromFinding(f, result.Project)
+		if len(cfg.Labels) > 0 {
+			seenLabels := make(map[string]struct{}, len(spec.Labels)+len(cfg.Labels))
+			for _, lbl := range spec.Labels {
+				seenLabels[lbl] = struct{}{}
+			}
+			for _, raw := range cfg.Labels {
+				lbl := strings.TrimSpace(raw)
+				if lbl == "" {
+					continue
+				}
+				if _, exists := seenLabels[lbl]; !exists {
+					seenLabels[lbl] = struct{}{}
+					spec.Labels = append(spec.Labels, lbl)
+				}
+			}
+		}
 
 		// Check for duplicates
 		if existing[spec.Signature] {

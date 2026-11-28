@@ -277,7 +277,8 @@ func (m *EnsembleManager) RunStage1(ctx context.Context, cfg *EnsembleConfig) (*
 	}
 
 	// Generate context pack
-	generator, cacheCfg := m.contextPackGenerator(cfg.ProjectDir, resolvedCfg.cache)
+	generator, cacheCfg, closeContextCache := m.contextPackGenerator(cfg.ProjectDir, resolvedCfg.cache)
+	defer closeContextCache()
 	if resolvedCfg.budget.ContextReserveTokens > 0 {
 		generator.MaxTokens = resolvedCfg.budget.ContextReserveTokens
 	}
@@ -1253,8 +1254,22 @@ func (m *EnsembleManager) ResumeRun(ctx context.Context, store *CheckpointStore,
 					}
 				}
 			}
-			_, byMode, _, _ := m.collectAssignedModeOutputsWithEarlyStop(ctx, sessionName, activeAssignments, collectTimeout, ctrl)
+			_, byMode, stopSummary, collectErr := m.collectAssignedModeOutputsWithEarlyStop(ctx, sessionName, activeAssignments, collectTimeout, ctrl)
+			if collectErr != nil && ctx.Err() != nil {
+				return nil, fmt.Errorf("resume ensemble run canceled: %w", ctx.Err())
+			}
 			collectedByMode = byMode
+			if collectErr == nil && stopSummary.Triggered {
+				for _, a := range activeAssignments {
+					if _, ok := collectedByMode[a.ModeID]; !ok && injectErrors[a.ModeID] == "" {
+						reason := strings.TrimSpace(stopSummary.Reason)
+						if reason == "" {
+							reason = "stopped early by early-stop controller"
+						}
+						injectErrors[a.ModeID] = "stopped early: " + reason
+					}
+				}
+			}
 		}
 
 		now := time.Now().UTC()
@@ -1663,7 +1678,8 @@ func (m *EnsembleManager) loadOrBuildCheckpointContext(
 		}
 	}
 	if pack == nil {
-		gen, resolvedCache := m.contextPackGenerator(projectDir, cacheCfg)
+		gen, resolvedCache, closeContextCache := m.contextPackGenerator(projectDir, cacheCfg)
+		defer closeContextCache()
 		if budgetCfg.ContextReserveTokens > 0 {
 			gen.MaxTokens = budgetCfg.ContextReserveTokens
 		}
@@ -1914,6 +1930,9 @@ func (m *EnsembleManager) collectAssignedModeOutputsWithEarlyStop(
 			lastErr = err
 		}
 		for _, item := range captured {
+			if _, done := byMode[item.ModeID]; done {
+				continue
+			}
 			if _, stopped := stoppedModes[item.ModeID]; stopped {
 				continue
 			}
@@ -1947,8 +1966,23 @@ func (m *EnsembleManager) collectAssignedModeOutputsWithEarlyStop(
 						if stopSummary.Reason == "" {
 							stopSummary.Reason = fmt.Sprintf("mode %s stopped early (e_value=%.2f >= %.2f)", item.ModeID, dec.EValue, dec.Threshold)
 						}
-						if item.PaneName != "" {
-							_ = m.tmuxClient().SendKeysContext(pollCtx, item.PaneName, "\x03", false)
+						interruptTarget := strings.TrimSpace(item.PaneID)
+						if interruptTarget != "" {
+							if err := m.tmuxClient().SendInterruptContext(pollCtx, interruptTarget); err != nil {
+								m.logger().Warn("ensemble early-stop interrupt failed",
+									"session", sessionName,
+									"mode_id", item.ModeID,
+									"pane", item.PaneName,
+									"pane_id", interruptTarget,
+									"error", err,
+								)
+							}
+						} else if item.PaneName != "" {
+							m.logger().Warn("ensemble early-stop skipped interrupt: missing resolved pane ID",
+								"session", sessionName,
+								"mode_id", item.ModeID,
+								"pane", item.PaneName,
+							)
 						}
 					}
 				}

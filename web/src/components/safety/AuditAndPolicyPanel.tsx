@@ -69,6 +69,10 @@ interface AutomationSettingsResponse extends ApiEnvelope {
 
 interface PolicyDecisionRecord {
   id?: string | number;
+  decision_type?: string;
+  decision_at?: string;
+  actor_type?: string;
+  actor_id?: string;
   entity_type?: string;
   entity_id?: string;
   action?: string;
@@ -739,21 +743,31 @@ export function AuditAndPolicyPanel({
                 </div>
               ) : (
                 <ul className="divide-y divide-gray-200 dark:divide-gray-700">
-                  {decisionRows.map((d, idx) => (
-                    <li
-                      key={`${idx}-${String(d.id ?? d.entity_id ?? "")}`}
-                      className="py-1.5 flex items-center justify-between gap-2"
-                    >
-                      <span className="font-mono text-gray-800 dark:text-gray-200">
-                        {d.action || d.entity_type || "decision"}{" "}
-                        {d.entity_id ? `(${d.entity_id})` : ""}
-                      </span>
-                      <span className="text-gray-600 dark:text-gray-300">
-                        {d.outcome || d.decision || "recorded"}
-                        {d.reason ? ` · ${d.reason}` : ""}
-                      </span>
-                    </li>
-                  ))}
+                  {decisionRows.map((d, idx) => {
+                    const actorLabel =
+                      d.actor_id || d.actor || d.actor_type || "";
+                    const decisionLabel =
+                      d.decision_type || d.outcome || d.decision || "recorded";
+                    const timestampLabel =
+                      d.decision_at || d.created_at || d.timestamp || "";
+                    return (
+                      <li
+                        key={`${idx}-${String(d.id ?? d.entity_id ?? "")}`}
+                        className="py-1.5 flex items-center justify-between gap-2"
+                      >
+                        <span className="font-mono text-gray-800 dark:text-gray-200">
+                          {d.entity_type || d.action || "decision"}{" "}
+                          {d.entity_id ? `(${d.entity_id})` : ""}
+                        </span>
+                        <span className="text-gray-600 dark:text-gray-300">
+                          {decisionLabel}
+                          {actorLabel ? ` · ${actorLabel}` : ""}
+                          {d.reason ? ` · ${d.reason}` : ""}
+                          {timestampLabel ? ` · ${timestampLabel}` : ""}
+                        </span>
+                      </li>
+                    );
+                  })}
                 </ul>
               )}
             </div>

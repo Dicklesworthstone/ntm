@@ -290,3 +290,46 @@ func TestWebhookSSRFBlocksPrivateCGNATULAAndLegacyIPv4(t *testing.T) {
 		t.Fatalf("registered webhook = %+v, want trimmed URL", wh)
 	}
 }
+
+func TestDeliverJSONWithOptions_LoopbackPolicy(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	if _, err := DeliverJSONWithOptions(context.Background(), nil, srv.URL, "", []byte(`{"ok":true}`), nil, DeliveryOptions{AllowLoopback: false}); err == nil {
+		t.Fatalf("DeliverJSONWithOptions(AllowLoopback=false) unexpectedly allowed loopback URL %q", srv.URL)
+	}
+	status, err := DeliverJSONWithOptions(context.Background(), nil, srv.URL, "", []byte(`{"ok":true}`), nil, DeliveryOptions{AllowLoopback: true})
+	if err != nil || status != http.StatusNoContent {
+		t.Fatalf("DeliverJSONWithOptions(AllowLoopback=true) status=%d err=%v, want 204/nil", status, err)
+	}
+}
+
+func TestValidateWebhookTargetURL_BlocksReservedAndNAT64Prefixes(t *testing.T) {
+	t.Parallel()
+	blocked := []string{
+		"http://0.1.2.3/hook",
+		"http://240.0.0.1/hook",
+		"http://255.255.255.255/hook",
+		"http://[64:ff9b::127.0.0.1]/hook",
+		"http://[64:ff9b:1::1]/hook",
+		"http://[::127.0.0.1]/hook",
+	}
+	for _, rawURL := range blocked {
+		if err := ValidateWebhookTargetURL(rawURL, true); err == nil {
+			t.Errorf("ValidateWebhookTargetURL(%q, allowLoopback=true) unexpectedly succeeded", rawURL)
+		}
+		if err := ValidateWebhookTargetURL(rawURL, false); err == nil {
+			t.Errorf("ValidateWebhookTargetURL(%q, allowLoopback=false) unexpectedly succeeded", rawURL)
+		}
+	}
+	// ::1 loopback must still be allowed when allowLoopback=true (not caught by ::/96).
+	if err := ValidateWebhookTargetURL("http://[::1]:8080/hook", true); err != nil {
+		t.Fatalf("ValidateWebhookTargetURL(::1, allowLoopback=true) unexpectedly failed: %v", err)
+	}
+	if err := ValidateWebhookTargetURL("http://[::1]:8080/hook", false); err == nil {
+		t.Fatalf("ValidateWebhookTargetURL(::1, allowLoopback=false) unexpectedly succeeded")
+	}
+}

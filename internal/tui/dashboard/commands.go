@@ -988,9 +988,23 @@ func (m *Model) fetchFileChangesCmd() tea.Cmd {
 func (m *Model) fetchCASSContextCmd() tea.Cmd {
 	gen := m.nextGen(refreshCass)
 	session := m.session
+	projectDir := strings.TrimSpace(m.projectDir)
+	cfg := m.cfg
 
 	return func() tea.Msg {
-		client := cass.NewClient()
+		if cfg != nil && !cfg.CASS.Enabled {
+			return CASSContextMsg{Err: fmt.Errorf("cass disabled in config"), Gen: gen}
+		}
+		var cassOpts []cass.ClientOption
+		if cfg != nil {
+			if bp := strings.TrimSpace(cfg.CASS.BinaryPath); bp != "" {
+				cassOpts = append(cassOpts, cass.WithBinaryPath(bp))
+			}
+			if cfg.CASS.Timeout > 0 {
+				cassOpts = append(cassOpts, cass.WithTimeout(time.Duration(cfg.CASS.Timeout)*time.Second))
+			}
+		}
+		client := cass.NewClient(cassOpts...)
 		ctx := context.Background()
 
 		// If CASS not installed/available, degrade gracefully.
@@ -999,8 +1013,9 @@ func (m *Model) fetchCASSContextCmd() tea.Cmd {
 		}
 
 		resp, err := client.Search(ctx, cass.SearchOptions{
-			Query: session,
-			Limit: 5,
+			Query:     session,
+			Workspace: projectDir,
+			Limit:     5,
 		})
 		if err != nil {
 			return CASSContextMsg{Err: err, Gen: gen}
@@ -1066,6 +1081,7 @@ func (m *Model) fetchRoutingCmd() tea.Cmd {
 	gen := m.nextGen(refreshRouting)
 	session := m.session
 	panes := m.panes
+	cfg := m.cfg
 
 	return func() tea.Msg {
 		scores := make(map[string]RoutingScore)
@@ -1075,8 +1091,8 @@ func (m *Model) fetchRoutingCmd() tea.Cmd {
 			return RoutingUpdateMsg{Scores: scores, Gen: gen}
 		}
 
-		// Score agents using the robot package
-		scorer := robot.NewAgentScorer(robot.DefaultRoutingConfig())
+		// Score agents using the robot package with configured [routing] settings.
+		scorer := robot.NewAgentScorerFromConfig(cfg)
 		scoredAgents, err := scorer.ScoreAgents(session, "")
 		if err != nil {
 			return RoutingUpdateMsg{Err: err, Gen: gen}

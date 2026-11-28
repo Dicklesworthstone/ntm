@@ -322,8 +322,15 @@ func detectPrimaryLanguage(projectDir string) string {
 
 // loadCustomVars loads custom variables from .ntm/config.toml.
 func loadCustomVars(projectDir string, ctx *TemplateContext) {
+	if strings.TrimSpace(projectDir) == "" {
+		return
+	}
 	configPath := filepath.Join(projectDir, ".ntm", "config.toml")
-	data, err := os.ReadFile(configPath)
+	resolvedPath, err := resolveContainedFile(projectDir, configPath)
+	if err != nil {
+		return
+	}
+	data, err := readBoundedRegularFile(resolvedPath, maxPersonaConfigBytes)
 	if err != nil {
 		return
 	}

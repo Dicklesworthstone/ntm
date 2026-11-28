@@ -3,6 +3,7 @@ package plugins
 import (
 	"bufio"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -35,8 +36,14 @@ func LoadCommandPlugins(dir string) ([]CommandPlugin, error) {
 		}
 
 		path := filepath.Join(dir, entry.Name())
-		info, err := entry.Info()
+		resolved, err := resolvePluginPath(path)
 		if err != nil {
+			continue
+		}
+		// Stat the resolved target (not Lstat via entry.Info) so symlinks
+		// cannot bypass the executable bit check or point to directories/FIFOs.
+		info, err := os.Stat(resolved)
+		if err != nil || !info.Mode().IsRegular() {
 			continue
 		}
 
@@ -49,11 +56,11 @@ func LoadCommandPlugins(dir string) ([]CommandPlugin, error) {
 
 		plugin := CommandPlugin{
 			Name: entry.Name(),
-			Path: path,
+			Path: resolved,
 		}
 
 		// Parse header comments for metadata
-		if desc, usage, err := parseScriptHeader(path); err == nil {
+		if desc, usage, err := parseScriptHeader(resolved); err == nil {
 			plugin.Description = desc
 			plugin.Usage = usage
 		}
@@ -76,7 +83,8 @@ func parseScriptHeader(path string) (string, string, error) {
 	}
 	defer f.Close()
 
-	scanner := bufio.NewScanner(f)
+	scanner := bufio.NewScanner(io.LimitReader(f, 64*1024))
+	scanner.Buffer(make([]byte, 0, 4096), 64*1024)
 	var description, usage string
 
 	// Read first 10 lines

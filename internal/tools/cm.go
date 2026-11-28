@@ -16,8 +16,9 @@ import (
 // CMAdapter provides integration with the CASS Memory (cm) tool
 type CMAdapter struct {
 	*BaseAdapter
-	client     *cm.Client
-	serverPort int
+	client        *cm.Client
+	serverPort    int
+	healthTimeout time.Duration
 }
 
 // NewCMAdapter creates a new CM adapter
@@ -115,10 +116,14 @@ func (a *CMAdapter) Health(ctx context.Context) (*HealthStatus, error) {
 
 // isDaemonRunning checks if the cm daemon is responding
 func (a *CMAdapter) isDaemonRunning(ctx context.Context) bool {
+	timeout := a.healthTimeout
+	if timeout <= 0 {
+		timeout = 2 * time.Second
+	}
 	// If connected to a session-specific daemon, probe that endpoint first.
 	if a.client != nil {
 		if func() bool {
-			clientCtx, clientCancel := context.WithTimeout(ctx, 2*time.Second)
+			clientCtx, clientCancel := context.WithTimeout(ctx, timeout)
 			defer clientCancel()
 			return a.client.Health(clientCtx) == nil
 		}() {
@@ -127,7 +132,7 @@ func (a *CMAdapter) isDaemonRunning(ctx context.Context) bool {
 	}
 
 	// The daemon speaks MCP JSON-RPC at its root; there is no /health route.
-	directCtx, directCancel := context.WithTimeout(ctx, 2*time.Second)
+	directCtx, directCancel := context.WithTimeout(ctx, timeout)
 	defer directCancel()
 
 	return cm.NewPortClient(a.serverPort, "").Health(directCtx) == nil

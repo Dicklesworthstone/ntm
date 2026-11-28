@@ -719,7 +719,9 @@ func runDocsCheck(t *testing.T, root string, files []string) (violations []strin
 // --robot-events modifier flags, and broken markdown table examples, or the
 // gate is a placebo and this test fails hard.
 func TestDocsExamplesCanary(t *testing.T) {
-	t.Parallel()
+	if os.Getenv("NTM_DOCS_TEST_CONFIG") == "" {
+		t.Parallel()
+	}
 	if !docsWithShippedAgents(t) {
 		return
 	}
@@ -786,7 +788,9 @@ func TestDocsExamplesCanary(t *testing.T) {
 }
 
 func TestCheckExampleShippedPluginsUseProductionFlags(t *testing.T) {
-	t.Parallel()
+	if os.Getenv("NTM_DOCS_TEST_CONFIG") == "" {
+		t.Parallel()
+	}
 	if !docsWithShippedAgents(t) {
 		return
 	}
@@ -867,7 +871,9 @@ func runDocsCheckCountOn(t *testing.T, rel, content string) (violations []string
 // real docs against the real cobra tree, and ratchets the skip budget in both
 // directions against ci/allowlists/docs.txt.
 func TestDocsExamplesConform(t *testing.T) {
-	t.Parallel()
+	if os.Getenv("NTM_DOCS_TEST_CONFIG") == "" {
+		t.Parallel()
+	}
 	if !docsWithShippedAgents(t) {
 		return
 	}
@@ -1056,7 +1062,8 @@ func TestReadmeGhcrImageMatchesCI(t *testing.T) {
 // parses cleanly against the real Cobra tree, and (when present) the built
 // .vsix archive contains the compiled extension entrypoints.
 func TestVSCodeExtensionManifestAndVSIXContract(t *testing.T) {
-	t.Parallel()
+	// Runs sequentially: checkExample mutates package-level flag variables bound to
+	// cli.RootCommand(), which would race with in-process internal/cli handlers.
 	root := docsRepoRoot(t)
 
 	versionBytes, err := os.ReadFile(filepath.Join(root, "VERSION"))

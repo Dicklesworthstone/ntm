@@ -20,7 +20,11 @@ func NotifyScanResults(ctx context.Context, result *ScanResult, projectKey strin
 		return nil
 	}
 	client := agentmail.NewClient(agentmail.WithProjectKey(projectKey))
-	if !client.IsAvailable() {
+	availCtx := ctx
+	if availCtx == nil {
+		availCtx = context.Background()
+	}
+	if !client.IsAvailableContext(availCtx) {
 		return nil
 	}
 
@@ -266,28 +270,41 @@ func splitPathSegments(value string) []string {
 }
 
 func matchPatternSegments(patternSegs, fileSegs []string) bool {
-	if len(patternSegs) == 0 {
-		return len(fileSegs) == 0
+	// Collapse adjacent "**" segments so repeated wildcards cannot cause
+	// exponential backtracking (ReDoS), then evaluate with O(P * F) DP.
+	collapsed := make([]string, 0, len(patternSegs))
+	for _, seg := range patternSegs {
+		if seg == "**" && len(collapsed) > 0 && collapsed[len(collapsed)-1] == "**" {
+			continue
+		}
+		collapsed = append(collapsed, seg)
 	}
+	pLen, fLen := len(collapsed), len(fileSegs)
+	// dp[f] represents whether collapsed[p:] matches fileSegs[f:]
+	next := make([]bool, fLen+1)
+	curr := make([]bool, fLen+1)
+	next[fLen] = true
 
-	if patternSegs[0] == "**" {
-		for i := 0; i <= len(fileSegs); i++ {
-			if matchPatternSegments(patternSegs[1:], fileSegs[i:]) {
-				return true
+	for p := pLen - 1; p >= 0; p-- {
+		for i := range curr {
+			curr[i] = false
+		}
+		if collapsed[p] == "**" {
+			// "**" matches zero or more file segments: curr[f] = next[f] || curr[f+1]
+			curr[fLen] = next[fLen]
+			for f := fLen - 1; f >= 0; f-- {
+				curr[f] = next[f] || curr[f+1]
+			}
+		} else {
+			for f := fLen - 1; f >= 0; f-- {
+				if next[f+1] && matchSegment(collapsed[p], fileSegs[f]) {
+					curr[f] = true
+				}
 			}
 		}
-		return false
+		next, curr = curr, next
 	}
-
-	if len(fileSegs) == 0 {
-		return false
-	}
-
-	if !matchSegment(patternSegs[0], fileSegs[0]) {
-		return false
-	}
-
-	return matchPatternSegments(patternSegs[1:], fileSegs[1:])
+	return next[0]
 }
 
 func matchSegment(pattern, segment string) bool {

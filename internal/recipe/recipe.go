@@ -5,6 +5,7 @@ package recipe
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -173,24 +174,28 @@ func (l *Loader) LoadAll() ([]Recipe, error) {
 		recipes[r.Name] = r
 	}
 
-	// 2. Load user recipes
-	userPath := filepath.Join(l.UserConfigDir, "recipes.toml")
-	if userRecipes, err := loadFromFile(userPath, "user"); err == nil {
-		for _, r := range userRecipes {
-			recipes[r.Name] = r
+	// 2. Load user recipes (allow user-owned dotfiles symlinks; enforce regular-file size cap)
+	if strings.TrimSpace(l.UserConfigDir) != "" {
+		userPath := filepath.Join(l.UserConfigDir, "recipes.toml")
+		if userRecipes, err := loadFromFile(userPath, "user"); err == nil {
+			for _, r := range userRecipes {
+				recipes[r.Name] = r
+			}
+		} else if !os.IsNotExist(err) {
+			return nil, err
 		}
-	} else if !os.IsNotExist(err) {
-		return nil, err
 	}
 
 	// 3. Load project recipes (highest priority)
-	projectPath := filepath.Join(l.ProjectDir, ".ntm", "recipes.toml")
-	if projectRecipes, err := loadFromFile(projectPath, "project"); err == nil {
-		for _, r := range projectRecipes {
-			recipes[r.Name] = r
+	if strings.TrimSpace(l.ProjectDir) != "" {
+		projectPath := filepath.Join(l.ProjectDir, ".ntm", "recipes.toml")
+		if projectRecipes, err := loadFromFileContained(l.ProjectDir, projectPath, "project"); err == nil {
+			for _, r := range projectRecipes {
+				recipes[r.Name] = r
+			}
+		} else if !os.IsNotExist(err) {
+			return nil, err
 		}
-	} else if !os.IsNotExist(err) {
-		return nil, err
 	}
 
 	// Convert map to slice, preserving a reasonable order
@@ -228,11 +233,63 @@ func (l *Loader) Get(name string) (*Recipe, error) {
 	return nil, fmt.Errorf("recipe not found: %s", name)
 }
 
-// loadFromFile loads recipes from a TOML file.
-func loadFromFile(path, source string) ([]Recipe, error) {
-	data, err := os.ReadFile(path)
+const maxRecipeFileBytes = 2 << 20 // 2 MiB cap for recipes.toml
+
+// loadFromFileContained loads recipes from a TOML file after verifying that
+// symlinks do not escape rootDir and enforcing regular-file size bounds.
+func loadFromFileContained(rootDir, path, source string) ([]Recipe, error) {
+	if _, err := os.Lstat(path); err != nil {
+		return nil, err
+	}
+	baseAbs, err := filepath.Abs(rootDir)
 	if err != nil {
 		return nil, err
+	}
+	baseReal, err := filepath.EvalSymlinks(baseAbs)
+	if err != nil {
+		return nil, err
+	}
+	pathAbs, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	resolved, err := filepath.EvalSymlinks(pathAbs)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, fmt.Errorf("dangling symlink %q cannot be verified under %q", path, rootDir)
+		}
+		return nil, err
+	}
+	rel, err := filepath.Rel(baseReal, resolved)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return nil, fmt.Errorf("recipe path %q escapes directory %q", path, rootDir)
+	}
+	return loadFromFile(resolved, source)
+}
+
+// loadFromFile loads recipes from a TOML file.
+func loadFromFile(path, source string) ([]Recipe, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("reading %s: not a regular file", path)
+	}
+	if info.Size() > maxRecipeFileBytes {
+		return nil, fmt.Errorf("reading %s: exceeds %d-byte limit", path, maxRecipeFileBytes)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxRecipeFileBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxRecipeFileBytes {
+		return nil, fmt.Errorf("reading %s: exceeds %d-byte limit", path, maxRecipeFileBytes)
 	}
 
 	var rf recipesFile

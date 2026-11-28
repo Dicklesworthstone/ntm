@@ -221,7 +221,7 @@ func (m *WebhookManager) RetryOutbox(key, revision string) (OutboxEntry, error) 
 	}
 	defer func() {
 		if lock != nil {
-			_ = lock.Close()
+			_ = closeOutboxLock(lock)
 		}
 	}()
 	record, err := o.read(key)
@@ -255,7 +255,7 @@ func (m *WebhookManager) RetryOutbox(key, revision string) (OutboxEntry, error) 
 	if err != nil {
 		return result, fmt.Errorf("persist webhook recovery authorization: %w", err)
 	}
-	_ = lock.Close()
+	_ = closeOutboxLock(lock)
 	lock = nil
 	select {
 	case o.wake <- struct{}{}:
@@ -304,14 +304,14 @@ func (m *WebhookManager) ArchiveOutbox(key, revision string) (OutboxArchive, err
 	if err != nil {
 		return result, err
 	}
-	defer admission.Close()
+	defer closeOutboxLock(admission)
 	lock, err := lockOutboxWithGrace(func() (*os.File, error) {
 		return o.lockKey(key)
 	}, outboxAdminLockGrace)
 	if err != nil {
 		return result, err
 	}
-	defer lock.Close()
+	defer closeOutboxLock(lock)
 	record, err := o.read(key)
 	missing := errors.Is(err, os.ErrNotExist)
 	if err != nil && !missing {

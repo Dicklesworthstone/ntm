@@ -1985,7 +1985,7 @@ brew install dicklesworthstone/tap/ntm
 
 Multi-arch images (`linux/amd64`, `linux/arm64`) are published to GitHub
 Container Registry via DSR (`ghcr.io/dicklesworthstone/ntm`), tagged by semver
-(`1`, `1.38`, `1.38.0`) and commit SHA:
+(`1`, `1.39`, `1.39.0`) and commit SHA:
 
 ```bash
 docker pull ghcr.io/dicklesworthstone/ntm:1

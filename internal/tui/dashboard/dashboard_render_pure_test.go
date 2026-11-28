@@ -1110,6 +1110,22 @@ func TestResolveCostModelForPane_Omp(t *testing.T) {
 	}
 }
 
+func TestResolveCostModelForPane_Pi(t *testing.T) {
+	m := &Model{}
+	if got := m.resolveCostModelForPane(tmux.Pane{Type: tmux.AgentPi}); got != "" {
+		t.Fatalf("unconfigured pi cost model = %q, want empty", got)
+	}
+	cfg := config.Default()
+	cfg.Models.DefaultPi = "claude-sonnet-4-6"
+	m.cfg = cfg
+	if got := m.resolveCostModelForPane(tmux.Pane{Type: tmux.AgentPi}); got != "claude-sonnet-4-6" {
+		t.Fatalf("configured pi cost model = %q, want claude-sonnet-4-6", got)
+	}
+	if got := m.resolveCostModelForPane(tmux.Pane{Type: tmux.AgentPi, Variant: "opus"}); got != "opus" {
+		t.Fatalf("pi variant cost model = %q, want opus", got)
+	}
+}
+
 func TestDashboardBackpressureBadgeAndOpencodeCount(t *testing.T) {
 	th := theme.Current()
 	ic := icons.Current()

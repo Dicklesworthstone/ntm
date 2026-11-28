@@ -272,7 +272,7 @@ func (c *ModeOutputCache) Put(fingerprint ModeOutputFingerprint, output *ModeOut
 		return fmt.Errorf("encode cache: %w", err)
 	}
 
-	if err := util.AtomicWriteFile(c.filePath(key), data, 0644); err != nil {
+	if err := util.AtomicWriteFile(c.filePath(key), data, 0600); err != nil {
 		return fmt.Errorf("write cache: %w", err)
 	}
 

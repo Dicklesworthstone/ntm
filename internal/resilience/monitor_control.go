@@ -144,7 +144,7 @@ func AcquireSessionMonitor(ctx context.Context, session string) (*SessionMonitor
 		if err != nil {
 			return nil, err
 		}
-		defer launchLock.Close()
+		defer closeControlLock(launchLock)
 	}
 	lock, err := tryMonitorLock(prefix + ".owner.lock")
 	if err != nil {
@@ -153,7 +153,7 @@ func AcquireSessionMonitor(ctx context.Context, session string) (*SessionMonitor
 	keepLock := false
 	defer func() {
 		if !keepLock {
-			_ = lock.Close()
+			_ = closeControlLock(lock)
 		}
 	}()
 	manifest, err := LoadManifest(session)
@@ -312,7 +312,7 @@ func (l *SessionMonitorLease) Close() {
 		}
 		_ = l.writeStatusLocked()
 		l.mu.Unlock()
-		_ = l.lock.Close()
+		_ = closeControlLock(l.lock)
 	})
 }
 
@@ -368,10 +368,10 @@ func StopSessionMonitor(ctx context.Context, session string) error {
 	if err != nil {
 		return err
 	}
-	defer launchLock.Close()
+	defer closeControlLock(launchLock)
 	owner, err := tryMonitorLock(prefix + ".owner.lock")
 	if err == nil {
-		defer owner.Close()
+		defer closeControlLock(owner)
 		legacyAlive, err := unownedMonitorAlive(ctx, session)
 		if err != nil {
 			return err
@@ -396,7 +396,7 @@ func StopSessionMonitor(ctx context.Context, session string) error {
 	for {
 		owner, err := tryMonitorLock(prefix + ".owner.lock")
 		if err == nil {
-			return owner.Close()
+			return closeControlLock(owner)
 		}
 		if !errors.Is(err, ErrSessionMonitorOwned) {
 			return err

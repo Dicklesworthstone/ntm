@@ -737,12 +737,24 @@ func readAtMost(path string, limit int64) ([]byte, error) {
 // rotating credential. Isolation degraded away precisely at the moment the 401
 // it prevents occurred, with nothing logged about the downgrade.
 func ProvisionClaudeIsolation(cfg *config.Config, projectDir, session string, paneIndex int) (ClaudeLaunchEnv, error) {
+	return ProvisionClaudeIsolationForKey(cfg, projectDir, session, strconv.Itoa(paneIndex))
+}
+
+// ProvisionClaudeIsolationForKey builds a pane-private CLAUDE_CONFIG_DIR keyed
+// by paneKey (e.g., an agent slot number, "controller", or stable pane ID) and
+// returns the launch environment. Callers that can share window-local indices
+// across windows or spawn dedicated non-slot panes (such as controller) should
+// pass a non-colliding key and persist it on tmux.AgentLaunchSpec.ClaudeIsolationKey.
+func ProvisionClaudeIsolationForKey(cfg *config.Config, projectDir, session, paneKey string) (ClaudeLaunchEnv, error) {
 	if cfg == nil || !cfg.Agents.ClaudeIsolateCredentials {
 		return ClaudeLaunchEnv{}, nil
 	}
 
 	provisioner := NewClaudeConfigProvisioner(projectDir)
-	pane := strconv.Itoa(paneIndex)
+	pane := strings.TrimSpace(paneKey)
+	if pane == "" {
+		return ClaudeLaunchEnv{}, fmt.Errorf("ClaudeConfigProvisioner: pane key is required")
+	}
 
 	configDir, err := provisioner.ProvisionPaneConfig(session, pane)
 	if err != nil {

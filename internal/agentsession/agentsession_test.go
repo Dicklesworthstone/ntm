@@ -69,6 +69,7 @@ func (c *manualDeadlineContext) Value(any) any { return nil }
 func (c *manualDeadlineContext) expire()       { c.once.Do(func() { close(c.done) }) }
 
 func TestResumeProvider(t *testing.T) {
+	t.Parallel()
 	cases := map[string]string{
 		"cc":              "claude",
 		"claude":          "claude",
@@ -101,6 +102,7 @@ func TestResumeProvider(t *testing.T) {
 }
 
 func TestEncodeClaudeProjectDir(t *testing.T) {
+	t.Parallel()
 	// Claude Code encodes a cwd as `cwd.replace(/[^a-zA-Z0-9]/g, "-")` — ALL
 	// non-alphanumerics (including '_' and '.') collapse to '-'. Expectations are
 	// verified against the real ~/.claude/projects session dirs (e.g.
@@ -577,6 +579,7 @@ func TestFileContainsCwdContextMatchesAcrossReadBoundary(t *testing.T) {
 }
 
 func TestShellQuote(t *testing.T) {
+	t.Parallel()
 	cases := map[string]string{
 		"abc":      "'abc'",
 		"":         "''",
@@ -591,6 +594,7 @@ func TestShellQuote(t *testing.T) {
 }
 
 func TestDiscoverClaude(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	workDir := "/data/projects/demo"
 	projDir := filepath.Join(home, ".claude", "projects", encodeClaudeProjectDir(workDir))
@@ -629,6 +633,7 @@ func TestDiscoverClaude(t *testing.T) {
 }
 
 func TestDiscoverClaudeNoSession(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	if info := nativeDiscoverer(home).Discover("cc", "/no/such/project", 0); info != nil {
 		t.Errorf("expected nil for missing project, got %+v", info)
@@ -636,6 +641,7 @@ func TestDiscoverClaudeNoSession(t *testing.T) {
 }
 
 func TestDiscoverNonResumableAgent(t *testing.T) {
+	t.Parallel()
 	discoverer := NewDiscoverer()
 	if info := discoverer.Discover("user", "/data/projects/demo", 0); info != nil {
 		t.Errorf("expected nil for user pane, got %+v", info)
@@ -646,6 +652,7 @@ func TestDiscoverNonResumableAgent(t *testing.T) {
 }
 
 func TestDiscoverContextStopsAfterCanceledProcessSearch(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	discoverer := NewDiscoverer()
@@ -666,6 +673,7 @@ func TestDiscoverContextStopsAfterCanceledProcessSearch(t *testing.T) {
 }
 
 func TestDiscoverCodex(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	workDir := "/data/projects/codexdemo"
 	dayDir := filepath.Join(home, ".codex", "sessions", "2026", "06", "07")
@@ -715,6 +723,7 @@ func TestDiscoverCodex(t *testing.T) {
 }
 
 func TestDiscoverGemini(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	workDir := "/data/projects/gemdemo"
 	geminiHome := filepath.Join(home, ".gemini")
@@ -742,6 +751,7 @@ func TestDiscoverGemini(t *testing.T) {
 }
 
 func TestDiscoverPrefersPaneProcessSession(t *testing.T) {
+	t.Parallel()
 	discoverer := NewDiscoverer()
 	discoverer.homeDir = func() (string, error) { return t.TempDir(), nil }
 	discoverer.findProcessSession = func(_ context.Context, agentType, provider, _ string, panePID int) *Info {
@@ -766,6 +776,7 @@ func TestDiscoverPrefersPaneProcessSession(t *testing.T) {
 }
 
 func TestDiscoverProcessSessionDoesNotRequireHomeOrWorkDir(t *testing.T) {
+	t.Parallel()
 	discoverer := NewDiscoverer()
 	discoverer.homeDir = func() (string, error) { return "", os.ErrNotExist }
 	discoverer.findProcessSession = func(_ context.Context, agentType, provider, home string, panePID int) *Info {
@@ -786,6 +797,7 @@ func TestDiscoverProcessSessionDoesNotRequireHomeOrWorkDir(t *testing.T) {
 }
 
 func TestProcessNodeSessionPrefersExplicitResumeOverOpenFile(t *testing.T) {
+	t.Parallel()
 	const resumedID = "019f4e56-c2ba-7652-91d4-e4173bc0f302"
 	path := filepath.Join(t.TempDir(), "rollout-root.jsonl")
 	if err := os.WriteFile(path, []byte(`{"type":"session_meta","payload":{"id":"open-file-id","cwd":"/data/projects/demo"}}`+"\n"), 0o644); err != nil {
@@ -802,6 +814,7 @@ func TestProcessNodeSessionPrefersExplicitResumeOverOpenFile(t *testing.T) {
 }
 
 func TestProcessNodeSessionIgnoresFilesForUnrelatedProcess(t *testing.T) {
+	t.Parallel()
 	info := processNodeSession("cod", "codex", []string{"zsh", "-l"}, func() []string {
 		t.Fatal("open files must not be inspected for an unrelated process")
 		return nil
@@ -812,6 +825,7 @@ func TestProcessNodeSessionIgnoresFilesForUnrelatedProcess(t *testing.T) {
 }
 
 func TestProcessNodeSessionSkipsEarlierSubagentFile(t *testing.T) {
+	t.Parallel()
 	dayDir := filepath.Join(t.TempDir(), "sessions", "2026", "07", "10")
 	if err := os.MkdirAll(dayDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -834,6 +848,7 @@ func TestProcessNodeSessionSkipsEarlierSubagentFile(t *testing.T) {
 }
 
 func TestDiscoverCASRStructuredResultAndCache(t *testing.T) {
+	t.Parallel()
 	const activity = int64(1_783_726_430_137)
 	casrDir := t.TempDir()
 	subagentPath := filepath.Join(casrDir, "rollout-subagent.jsonl")
@@ -912,6 +927,7 @@ func TestDiscoverCASRStructuredResultAndCache(t *testing.T) {
 }
 
 func TestDiscoverCASRRejectsSiblingPrefixAndFallsBack(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	workDir := "/data/projects/demo"
 	dayDir := filepath.Join(home, ".codex", "sessions", "2026", "07", "10")
@@ -946,6 +962,7 @@ func TestDiscoverCASRRejectsSiblingPrefixAndFallsBack(t *testing.T) {
 }
 
 func TestDiscoverCASRCorrelatesSameWorkspacePanesByProcessStart(t *testing.T) {
+	t.Parallel()
 	const (
 		firstProcess  = int64(1_700_000_000_000)
 		secondProcess = int64(1_700_000_100_000)
@@ -1011,6 +1028,7 @@ func TestDiscoverCASRCorrelatesSameWorkspacePanesByProcessStart(t *testing.T) {
 }
 
 func TestDiscoverCASRRejectsSessionPredatingProcess(t *testing.T) {
+	t.Parallel()
 	const processStartedAt = int64(1_700_000_000_000)
 	home := t.TempDir()
 	workDir := "/data/projects/gemdemo"
@@ -1052,6 +1070,7 @@ func TestDiscoverCASRRejectsSessionPredatingProcess(t *testing.T) {
 }
 
 func TestDiscoverCASRMalformedOutputFallsBack(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	workDir := "/data/projects/demo"
 	dayDir := filepath.Join(home, ".codex", "sessions", "2026", "07", "10")
@@ -1076,6 +1095,7 @@ func TestDiscoverCASRMalformedOutputFallsBack(t *testing.T) {
 }
 
 func TestDiscoverGeminiNativeCorrelatesSameWorkspacePanesByProcessStart(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	workDir := "/data/projects/gemdemo"
 	geminiHome := filepath.Join(home, ".gemini")
@@ -1115,6 +1135,7 @@ func TestDiscoverGeminiNativeCorrelatesSameWorkspacePanesByProcessStart(t *testi
 }
 
 func TestResumedSessionID(t *testing.T) {
+	t.Parallel()
 	const codexID = "019f4e56-c2ba-7652-91d4-e4173bc0f302"
 	tests := []struct {
 		provider string
@@ -1140,6 +1161,7 @@ func TestResumedSessionID(t *testing.T) {
 }
 
 func TestPathWithin(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		candidate string
 		want      bool
@@ -1157,6 +1179,7 @@ func TestPathWithin(t *testing.T) {
 }
 
 func TestParseLsofOpenFiles(t *testing.T) {
+	t.Parallel()
 	output := "p42\nfcwd\nn/data/projects/demo\nf12u\nn/tmp/sessions/rollout-root.jsonl\nf3r\nn/tmp/sessions/rollout-older.jsonl\n"
 	want := []processOpenFile{
 		{fd: 12, path: "/tmp/sessions/rollout-root.jsonl"},
@@ -1191,6 +1214,7 @@ func writeAgyConversation(t *testing.T, dir, uuid, cwd string, modAge time.Durat
 }
 
 func TestDiscoverAntigravity(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	workDir := "/data/projects/agydemo"
 	convDir := filepath.Join(home, ".gemini", "antigravity-cli", "conversations")
@@ -1233,6 +1257,7 @@ func TestDiscoverAntigravity(t *testing.T) {
 // ~/.gemini/tmp/<hash>/chats is NOT reported as agy, and an agy conversation
 // under ~/.gemini/antigravity-cli/conversations is NOT reported as gemini.
 func TestDiscoverAgyGmiDisambiguation(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	workDir := "/data/projects/sharedcwd"
 
@@ -1350,6 +1375,7 @@ func TestOmpResumeProviderAndCommand(t *testing.T) {
 }
 
 func TestOmpProcessArgvAndSessionFiles(t *testing.T) {
+	t.Parallel()
 	for _, argv := range [][]string{{"omp"}, {"omp", "--auto-approve"}, {"/home/u/.bun/bin/omp", "--auto-approve"}} {
 		if !argvMatchesProvider("omp", argv) {
 			t.Errorf("argvMatchesProvider(omp, %q) = false", argv)
@@ -1395,6 +1421,7 @@ func TestOmpProcessArgvAndSessionFiles(t *testing.T) {
 }
 
 func TestOmpSessionRoots(t *testing.T) {
+	t.Parallel()
 	env := map[string]string{}
 	getenv := func(key string) string { return env[key] }
 	if got := OmpSessionRoots("/home/u", getenv); !reflect.DeepEqual(got, []string{"/home/u/.omp/agent/sessions"}) {
@@ -1423,6 +1450,7 @@ func TestOmpSessionRoots(t *testing.T) {
 }
 
 func TestNewestOmpTranscriptForCwd(t *testing.T) {
+	t.Parallel()
 	sessions := t.TempDir()
 	projDir := filepath.Join(sessions, "--data-proj--")
 	older := writeOmpTranscript(t, projDir, "2026-09-16T01-00-00-000Z_"+ompOtherSessionUUID+".jsonl", "/data/proj")
@@ -1517,6 +1545,7 @@ func startFakeClaude(t *testing.T) int {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 	})
+	waitForCmdline(t, cmd.Process.Pid)
 	return cmd.Process.Pid
 }
 
@@ -1631,6 +1660,7 @@ func clearPiSessionEnvironment(t *testing.T) {
 }
 
 func TestPiProviderAndNativeResumeRemainSeparateFromOmp(t *testing.T) {
+	t.Parallel()
 	for _, name := range []string{"pi", "PI", "pi-cli", "pi-coding-agent"} {
 		if got := ResumeProvider(name); got != "pi" {
 			t.Errorf("ResumeProvider(%q) = %q", name, got)
@@ -1724,6 +1754,7 @@ func TestPiSessionRootsHonorPrecedenceAndRelativeDirectories(t *testing.T) {
 }
 
 func TestPiInvalidHeadersAndNestedSubagentsAreIgnored(t *testing.T) {
+	t.Parallel()
 	store, cwd := t.TempDir(), t.TempDir()
 	now := time.Now()
 	valid := writePiTranscript(t, store, "valid.jsonl", "valid-id", cwd, now, now)
@@ -1757,6 +1788,7 @@ func TestPiInvalidHeadersAndNestedSubagentsAreIgnored(t *testing.T) {
 }
 
 func TestPiProcessExecutableAndSelectors(t *testing.T) {
+	t.Parallel()
 	for _, argv := range [][]string{
 		{"pi"}, {"/usr/bin/pi", "--approve"}, {"node", "/usr/bin/pi"},
 		{"/usr/bin/node", "/usr/lib/node_modules/@earendil-works/pi-coding-agent/dist/cli.js"},
@@ -1810,6 +1842,7 @@ func TestPiProcessExecutableAndSelectors(t *testing.T) {
 }
 
 func TestPiSelectorResolutionUsesHeaderAndRejectsAmbiguity(t *testing.T) {
+	t.Parallel()
 	store, cwd := t.TempDir(), t.TempDir()
 	now := time.Now()
 	one := writePiTranscript(t, store, "filename-disagrees.jsonl", "prefix-one", cwd, now, now)
@@ -1870,6 +1903,7 @@ func TestPiLiveProcessFailureNeverFallsBackToNewestTranscript(t *testing.T) {
 }
 
 func TestPiStartupBindingIsBoundedAndReportsNativeEvidence(t *testing.T) {
+	t.Parallel()
 	store, cwd := t.TempDir(), t.TempDir()
 	started := time.Now().Add(-time.Minute).Truncate(time.Millisecond)
 	writePiTranscript(t, store, "older.jsonl", "older-id", cwd, started.Add(-time.Hour), time.Now())
@@ -1885,6 +1919,7 @@ func TestPiStartupBindingIsBoundedAndReportsNativeEvidence(t *testing.T) {
 }
 
 func TestPiStartupCorrelationDoesNotBecomeExactProcessBinding(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		t.Skip("native process inspection is supported on Linux and macOS")
 	}
@@ -1908,7 +1943,9 @@ func TestPiStartupCorrelationDoesNotBecomeExactProcessBinding(t *testing.T) {
 	})
 	waitForCmdline(t, cmd.Process.Pid)
 	now := time.Now()
-	writePiTranscript(t, store, "recent.jsonl", "recent-id", cwd, now, now)
+	// Offset header creation slightly forward so Linux /proc/stat btime integer-second
+	// rounding in proc.CreateTime cannot place started ahead of created.
+	writePiTranscript(t, store, "recent.jsonl", "recent-id", cwd, now.Add(2*time.Second), now)
 	got := NewDiscoverer().DiscoverContext(t.Context(), "pi", cwd, cmd.Process.Pid)
 	if got == nil || got.SessionID != "recent-id" || got.Source != DiscoverySourceNativeStore {
 		t.Fatalf("best-effort startup capture = %+v", got)
@@ -1919,6 +1956,7 @@ func TestPiStartupCorrelationDoesNotBecomeExactProcessBinding(t *testing.T) {
 }
 
 func TestPiResumePreservesSettingsAndRejectsOtherModes(t *testing.T) {
+	t.Parallel()
 	tests := []struct{ launch, want string }{
 		{`PI_SKIP_VERSION_CHECK='1' pi --no-approve --model 'provider/custom' --thinking high --append-system-prompt '/work/persona.md'`,
 			`PI_SKIP_VERSION_CHECK='1' pi --no-approve --model 'provider/custom' --thinking high --append-system-prompt '/work/persona.md' --session 'new-id'`},
@@ -1945,6 +1983,7 @@ func TestPiResumePreservesSettingsAndRejectsOtherModes(t *testing.T) {
 }
 
 func TestPinPiLaunchSessionPreservesSelectionsAndAllocatesDistinctIdentities(t *testing.T) {
+	t.Parallel()
 	for _, command := range []string{
 		"pi --session chosen", "pi --session-id already-pinned", "pi --session-id=already-pinned",
 		"pi --resume", "pi -r", "pi --continue", "pi -c", "pi --no-session", "pi --fork original",

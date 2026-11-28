@@ -688,11 +688,64 @@ export function MailContactsPanel({
           {threadSummaryResult && (
             <div
               data-testid="mail-thread-summary-result"
-              className="rounded border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 p-2 text-xs font-mono text-gray-800 dark:text-gray-200"
+              className="rounded border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 p-2.5 text-xs text-gray-800 dark:text-gray-200 space-y-2"
             >
-              {typeof threadSummaryResult.summary === "string"
-                ? threadSummaryResult.summary
-                : JSON.stringify(threadSummaryResult)}
+              {(() => {
+                const rawSummary = threadSummaryResult.summary;
+                if (typeof rawSummary === "string") {
+                  return <div className="whitespace-pre-wrap">{rawSummary}</div>;
+                }
+                if (rawSummary && typeof rawSummary === "object") {
+                  const s = rawSummary as {
+                    thread_id?: string;
+                    participants?: string[];
+                    key_points?: string[];
+                    action_items?: string[];
+                  };
+                  const participants = Array.isArray(s.participants) ? s.participants : [];
+                  const keyPoints = Array.isArray(s.key_points) ? s.key_points : [];
+                  const actionItems = Array.isArray(s.action_items) ? s.action_items : [];
+                  if (participants.length > 0 || keyPoints.length > 0 || actionItems.length > 0) {
+                    return (
+                      <>
+                        {participants.length > 0 && (
+                          <div>
+                            <div className="font-semibold text-gray-600 dark:text-gray-400">
+                              Participants
+                            </div>
+                            <div className="font-mono">{participants.join(", ")}</div>
+                          </div>
+                        )}
+                        {keyPoints.length > 0 && (
+                          <div>
+                            <div className="font-semibold text-gray-600 dark:text-gray-400">
+                              Key Points
+                            </div>
+                            <ul className="list-disc pl-4 space-y-0.5">
+                              {keyPoints.map((pt, idx) => (
+                                <li key={idx}>{pt}</li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
+                        {actionItems.length > 0 && (
+                          <div>
+                            <div className="font-semibold text-gray-600 dark:text-gray-400">
+                              Action Items
+                            </div>
+                            <ul className="list-disc pl-4 space-y-0.5">
+                              {actionItems.map((item, idx) => (
+                                <li key={idx}>{item}</li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
+                      </>
+                    );
+                  }
+                }
+                return <div className="font-mono">{JSON.stringify(threadSummaryResult)}</div>;
+              })()}
             </div>
           )}
         </div>

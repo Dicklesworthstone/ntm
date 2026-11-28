@@ -20,7 +20,7 @@ import (
 func healthSupervisor(t *testing.T, dir, owner string, restarts int, delay time.Duration) *Supervisor {
 	t.Helper()
 	s, err := New(Config{ProjectDir: dir, SessionID: owner, MaxRestarts: restarts,
-		HealthInterval: 100 * time.Millisecond, RestartBackoffMax: delay})
+		StartupDelay: 50 * time.Millisecond, HealthInterval: 100 * time.Millisecond, RestartBackoffMax: delay})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,6 +59,7 @@ func TestDaemonHealthCommandUsesLaunchScope(t *testing.T) {
 }
 
 func TestDaemonHealthProcessOnlyDoesNotInventReadiness(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	s := healthSupervisor(t, dir, "process-only", 1, time.Second)
 	if err := s.Start(ownershipSpec(t, dir, "service", "wait")); err != nil {
@@ -74,6 +75,7 @@ func TestDaemonHealthProcessOnlyDoesNotInventReadiness(t *testing.T) {
 // A real HTTP response whose body is held open makes cancellation observable
 // independently of daemon termination. The daemon itself delays graceful exit.
 func TestDaemonHealthShutdownCancelsInFlightResponse(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	started, cancelled := make(chan struct{}), make(chan struct{})
 	var once sync.Once
@@ -132,6 +134,7 @@ func TestDaemonHealthShutdownCancelsInFlightResponse(t *testing.T) {
 }
 
 func TestDaemonHealthExitCancelsBeforeRecovery(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	started, cancelled := make(chan struct{}), make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -172,6 +175,7 @@ func TestDaemonHealthExitCancelsBeforeRecovery(t *testing.T) {
 }
 
 func TestDaemonHealthRejectsIncompleteProtocolEvidence(t *testing.T) {
+	t.Parallel()
 	const good = `{"jsonrpc":"2.0","id":1,"result":{"serverInfo":{"name":"test"}}}`
 	for _, tc := range []struct {
 		name, body          string
@@ -205,6 +209,7 @@ func TestDaemonHealthRejectsIncompleteProtocolEvidence(t *testing.T) {
 }
 
 func TestDaemonHealthCommandCancellationIsBounded(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 	defer cancel()
 	start := time.Now()
@@ -218,6 +223,7 @@ func TestDaemonHealthCommandCancellationIsBounded(t *testing.T) {
 }
 
 func TestDaemonHealthFailureAndRecoveryRetainTruthfulEvidence(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	var healthy atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -228,8 +234,8 @@ func TestDaemonHealthFailureAndRecoveryRetainTruthfulEvidence(t *testing.T) {
 		fmt.Fprint(w, "OK")
 	}))
 	t.Cleanup(server.Close)
-	s, err := New(Config{ProjectDir: dir, SessionID: "health-recovery", HealthInterval: 100 * time.Millisecond,
-		StartupHealthTimeout: 100 * time.Millisecond, MaxRestarts: 1})
+	s, err := New(Config{ProjectDir: dir, SessionID: "health-recovery", StartupDelay: 50 * time.Millisecond,
+		HealthInterval: 100 * time.Millisecond, StartupHealthTimeout: 100 * time.Millisecond, MaxRestarts: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -263,6 +269,7 @@ func TestDaemonHealthFailureAndRecoveryRetainTruthfulEvidence(t *testing.T) {
 }
 
 func TestDaemonOwnershipExhaustionRetiresPID(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	s := healthSupervisor(t, dir, "exhaustion-cleanup", -1, time.Second)
 	if err := s.Start(ownershipSpec(t, dir, "service", "crash")); err != nil {

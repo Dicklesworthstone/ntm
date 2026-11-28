@@ -34,6 +34,8 @@ type RotationRecord struct {
 	// Session and Agent Info
 	SessionName string `json:"session_name"`
 	AgentID     string `json:"agent_id"`
+	NewAgentID  string `json:"new_agent_id,omitempty"`
+	NewPaneID   string `json:"new_pane_id,omitempty"`
 	AgentType   string `json:"agent_type"`
 	Profile     string `json:"profile,omitempty"` // Profile/persona name if any
 

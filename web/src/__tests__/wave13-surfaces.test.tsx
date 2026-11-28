@@ -371,7 +371,30 @@ describe("Wave 13 Web Cockpit Surfaces", () => {
               session: "alpha",
               summary: {
                 agents: [{ pane_id: "%1", agent_type: "claude" }],
+                conflicts: [
+                  {
+                    path: "internal/serve/auth.go",
+                    agents: ["cc_1", "cod_1"],
+                    severity: "warning",
+                  },
+                ],
                 text: "Claude modified internal/serve/server_swarm_ops.go",
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        if (url.pathname === "/api/v1/handoffs/latest") {
+          return new Response(
+            JSON.stringify({
+              success: true,
+              session: "alpha",
+              found: true,
+              latest: {
+                Session: "alpha",
+                Status: "complete",
+                Goal: "Ship Wave W summary panel",
+                Now: "Verify conflict and handoff rendering",
               },
             }),
             { status: 200, headers: { "Content-Type": "application/json" } }
@@ -400,7 +423,47 @@ describe("Wave 13 Web Cockpit Surfaces", () => {
           return new Response(
             JSON.stringify({
               success: true,
-              content: '{"step":1,"text":"Previewed transcript"}',
+              source_path: "/tmp/demo.jsonl",
+              snippet: "Previewed transcript snippet",
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        if (url.pathname === "/api/v1/cass/timeline") {
+          return new Response(
+            JSON.stringify({
+              success: true,
+              count: 1,
+              entries: [
+                {
+                  agent: "claude",
+                  title: "Fix Wave X CASS timeline",
+                  path: "/sessions/wave-x.jsonl",
+                  message_count: 12,
+                  timestamp: "2026-11-26T10:00:00Z",
+                },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        if (url.pathname === "/api/v1/policy/decisions") {
+          return new Response(
+            JSON.stringify({
+              success: true,
+              count: 1,
+              decisions: [
+                {
+                  id: 7,
+                  decision_type: "override",
+                  actor_type: "operator",
+                  actor_id: "alice",
+                  entity_type: "approval",
+                  entity_id: "apr-42",
+                  reason: "verified safe",
+                  decision_at: "2026-11-26T10:05:00Z",
+                },
+              ],
             }),
             { status: 200, headers: { "Content-Type": "application/json" } }
           );
@@ -454,9 +517,18 @@ describe("Wave 13 Web Cockpit Surfaces", () => {
       screen.getByRole("button", { name: "Generate Activity Summary" })
     );
     await waitFor(() => {
-      expect(screen.getByTestId("session-activity-summary")).toHaveTextContent(
-        "server_swarm_ops.go"
-      );
+      const summaryEl = screen.getByTestId("session-activity-summary");
+      expect(summaryEl).toHaveTextContent("server_swarm_ops.go");
+      expect(summaryEl).toHaveTextContent("internal/serve/auth.go (cc_1, cod_1)");
+      expect(summaryEl).not.toHaveTextContent("[object Object]");
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Latest Handoff" }));
+    await waitFor(() => {
+      const handoffEl = screen.getByTestId("latest-handoff-snapshot");
+      expect(handoffEl).toHaveTextContent("complete");
+      expect(handoffEl).toHaveTextContent("Ship Wave W summary panel");
+      expect(handoffEl).toHaveTextContent("Verify conflict and handoff rendering");
     });
 
     fireEvent.click(
@@ -468,13 +540,29 @@ describe("Wave 13 Web Cockpit Surfaces", () => {
       ).toHaveTextContent("#9 spawn");
     });
 
+    fireEvent.click(screen.getByRole("button", { name: "Load Policy Decisions" }));
+    await waitFor(() => {
+      const decisionsList = screen.getByTestId("policy-decisions-list");
+      expect(decisionsList).toHaveTextContent("override");
+      expect(decisionsList).toHaveTextContent("alice");
+      expect(decisionsList).toHaveTextContent("verified safe");
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Load CASS Timeline" }));
+    await waitFor(() => {
+      const timelineEl = screen.getByTestId("cass-timeline-results");
+      expect(timelineEl).toHaveTextContent("Fix Wave X CASS timeline");
+      expect(timelineEl).toHaveTextContent("(12 msgs)");
+      expect(timelineEl).toHaveTextContent("/sessions/wave-x.jsonl");
+    });
+
     fireEvent.change(screen.getByLabelText("CASS preview path"), {
       target: { value: "/tmp/demo.jsonl" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Preview Transcript" }));
     await waitFor(() => {
       expect(screen.getByTestId("cass-transcript-preview")).toHaveTextContent(
-        "Previewed transcript"
+        "Previewed transcript snippet"
       );
     });
 

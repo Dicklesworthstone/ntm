@@ -3,6 +3,7 @@ package templates
 import (
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -10,6 +11,8 @@ import (
 
 	"github.com/Dicklesworthstone/ntm/internal/config"
 )
+
+const maxTemplateFileBytes = 2 << 20 // 2 MiB cap for template markdown files
 
 // Loader finds and loads templates from various sources.
 type Loader struct {
@@ -97,28 +100,123 @@ func (l *Loader) Load(name string) (*Template, error) {
 	return nil, &TemplateNotFoundError{Name: name}
 }
 
-// loadFromDir attempts to load a template from a directory.
-func (l *Loader) loadFromDir(dir, name string, source TemplateSource) (*Template, error) {
-	path := filepath.Join(dir, name+".md")
+func projectAnchorForTemplateDir(absDir string) string {
+	cur := absDir
+	for {
+		if filepath.Base(cur) == ".ntm" {
+			parent := filepath.Dir(cur)
+			if parent != "" && parent != cur {
+				return parent
+			}
+			return ""
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return ""
+		}
+		cur = parent
+	}
+}
 
-	// Security check: ensure path is inside dir
-	absDir, err := filepath.Abs(dir)
+func readBoundedTemplateFile(path string) ([]byte, error) {
+	info, err := os.Stat(path)
 	if err != nil {
 		return nil, err
 	}
-	absPath, err := filepath.Abs(path)
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("template %s is not a regular file", path)
+	}
+	if info.Size() > maxTemplateFileBytes {
+		return nil, fmt.Errorf("template %s exceeds %d-byte limit", path, maxTemplateFileBytes)
+	}
+	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxTemplateFileBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxTemplateFileBytes {
+		return nil, fmt.Errorf("template %s exceeds %d-byte limit", path, maxTemplateFileBytes)
+	}
+	return data, nil
+}
+
+func resolveContainedTemplatePath(dir, candidate, label string, confineSymlinks bool) (string, error) {
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return "", err
+	}
+	absPath, err := filepath.Abs(candidate)
+	if err != nil {
+		return "", err
 	}
 	rel, err := filepath.Rel(absDir, absPath)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
-	if strings.HasPrefix(rel, "..") || strings.HasPrefix(rel, "/") {
-		return nil, fmt.Errorf("template path traversal attempt: %s", name)
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("template path traversal attempt: %s", label)
 	}
 
-	content, err := os.ReadFile(path)
+	if _, err := os.Lstat(absPath); err != nil {
+		return "", err
+	}
+	realPath, err := filepath.EvalSymlinks(absPath)
+	if err != nil {
+		if isNotExistErr(err) {
+			return "", fmt.Errorf("dangling template symlink %q cannot be verified: %s", candidate, label)
+		}
+		return "", err
+	}
+	if confineSymlinks {
+		realDir, err := filepath.EvalSymlinks(absDir)
+		if err != nil {
+			return "", err
+		}
+		if anchor := projectAnchorForTemplateDir(absDir); anchor != "" {
+			realAnchor, err := filepath.EvalSymlinks(anchor)
+			if err != nil {
+				return "", err
+			}
+			dirRel, err := filepath.Rel(realAnchor, realDir)
+			if err != nil || dirRel == ".." || strings.HasPrefix(dirRel, ".."+string(filepath.Separator)) || filepath.IsAbs(dirRel) {
+				return "", fmt.Errorf("template directory symlink escapes project root: %s", label)
+			}
+			pathRel, err := filepath.Rel(realAnchor, realPath)
+			if err != nil || pathRel == ".." || strings.HasPrefix(pathRel, ".."+string(filepath.Separator)) || filepath.IsAbs(pathRel) {
+				return "", fmt.Errorf("template symlink escapes project root: %s", label)
+			}
+		}
+		realRel, err := filepath.Rel(realDir, realPath)
+		if err != nil {
+			return "", err
+		}
+		if realRel == "." || realRel == ".." || strings.HasPrefix(realRel, ".."+string(filepath.Separator)) || filepath.IsAbs(realRel) {
+			return "", fmt.Errorf("template symlink escapes directory: %s", label)
+		}
+	}
+	info, err := os.Stat(realPath)
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("template %s is not a regular file", label)
+	}
+	return realPath, nil
+}
+
+// loadFromDir attempts to load a template from a directory.
+func (l *Loader) loadFromDir(dir, name string, source TemplateSource) (*Template, error) {
+	path := filepath.Join(dir, name+".md")
+	resolvedPath, err := resolveContainedTemplatePath(dir, path, name, source == SourceProject)
+	if err != nil {
+		return nil, err
+	}
+
+	content, err := readBoundedTemplateFile(resolvedPath)
 	if err != nil {
 		return nil, err
 	}
@@ -200,8 +298,15 @@ func (l *Loader) listFromDir(dir string, source TemplateSource) ([]*Template, er
 
 		name := strings.TrimSuffix(entry.Name(), ".md")
 		path := filepath.Join(dir, entry.Name())
+		resolvedPath, err := resolveContainedTemplatePath(dir, path, entry.Name(), source == SourceProject)
+		if err != nil {
+			if isNotExistErr(err) {
+				continue
+			}
+			return nil, err
+		}
 
-		content, err := os.ReadFile(path)
+		content, err := readBoundedTemplateFile(resolvedPath)
 		if err != nil {
 			return nil, err
 		}

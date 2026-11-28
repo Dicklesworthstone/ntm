@@ -412,15 +412,3 @@ func extractWarningLines(data []byte) []string {
 	}
 	return warnings
 }
-
-// QuickScanWithOptions is like QuickScan but accepts custom options.
-func QuickScanWithOptions(ctx context.Context, path string, opts ScanOptions) (*ScanResult, error) {
-	scanner, err := New()
-	if err != nil {
-		if errors.Is(err, ErrNotInstalled) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	return scanner.Scan(ctx, path, opts)
-}

@@ -95,8 +95,13 @@ interface NodeScore {
   Value: number;
 }
 
-interface Cycle {
-  nodes: string[];
+type Cycle = string[] | { nodes?: string[] };
+
+function getCycleNodes(cycle: Cycle): string[] {
+  if (Array.isArray(cycle)) {
+    return cycle;
+  }
+  return Array.isArray(cycle?.nodes) ? cycle.nodes : [];
 }
 
 interface InsightsResponse extends ApiEnvelope {
@@ -1111,12 +1116,15 @@ function GalaxyView({
           {cycles.length > 0 && (
             <div className="mt-4 text-xs text-gray-500 dark:text-gray-400">
               Sample cycles:{" "}
-              {cycles.slice(0, 2).map((cycle, index) => (
-                <span key={`${cycle.nodes.join("-")}-${index}`}>
-                  {cycle.nodes.join(" -> ")}
-                  {index < Math.min(cycles.length, 2) - 1 ? " | " : ""}
-                </span>
-              ))}
+              {cycles.slice(0, 2).map((cycle, index) => {
+                const nodes = getCycleNodes(cycle);
+                return (
+                  <span key={`${nodes.join("-")}-${index}`}>
+                    {nodes.join(" -> ")}
+                    {index < Math.min(cycles.length, 2) - 1 ? " | " : ""}
+                  </span>
+                );
+              })}
             </div>
           )}
         </>

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"log"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
@@ -24,6 +25,7 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/agentmail"
 	"github.com/Dicklesworthstone/ntm/internal/alerts"
 	"github.com/Dicklesworthstone/ntm/internal/approval"
+	"github.com/Dicklesworthstone/ntm/internal/audit"
 	"github.com/Dicklesworthstone/ntm/internal/backpressure"
 	"github.com/Dicklesworthstone/ntm/internal/bv"
 	"github.com/Dicklesworthstone/ntm/internal/checkpoint"
@@ -444,8 +446,26 @@ func (m Model) fetchHealthStatus() tea.Cmd {
 
 func (m *Model) fetchScanStatusWithContext(ctx context.Context) tea.Cmd {
 	gen := m.nextGen(refreshScan)
+	projectDir := strings.TrimSpace(m.projectDir)
+	if projectDir == "" {
+		projectDir = "."
+	}
+	var baseScannerCfg *config.ScannerConfig
+	if m.cfg != nil {
+		copied := m.cfg.Scanner
+		baseScannerCfg = &copied
+	}
 	return func() tea.Msg {
-		if !scanner.IsAvailable() {
+		scanCfg, cfgErr := config.LoadProjectScannerConfig(projectDir, baseScannerCfg)
+		if cfgErr != nil {
+			slog.Warn("dashboard scanner config load failed; using defaults", "dir", projectDir, "error", cfgErr)
+			if fallback, fbErr := config.LoadProjectScannerConfig("", baseScannerCfg); fbErr == nil {
+				scanCfg = fallback
+			} else {
+				scanCfg = baseScannerCfg
+			}
+		}
+		if !scanner.IsAvailableWithConfig(scanCfg) {
 			return ScanStatusMsg{Status: "unavailable", Gen: gen}
 		}
 
@@ -460,9 +480,19 @@ func (m *Model) fetchScanStatusWithContext(ctx context.Context) tea.Cmd {
 			DiffOnly: true,
 			Timeout:  15 * time.Second,
 		}
+		if scanCfg != nil {
+			if len(scanCfg.Tools.Enabled) > 0 {
+				opts.Languages = append([]string(nil), scanCfg.Tools.Enabled...)
+			} else if len(scanCfg.Defaults.Languages) > 0 {
+				opts.Languages = append([]string(nil), scanCfg.Defaults.Languages...)
+			}
+			if len(scanCfg.Tools.Disabled) > 0 {
+				opts.ExcludeLanguages = append([]string(nil), scanCfg.Tools.Disabled...)
+			}
+		}
 
 		start := time.Now()
-		result, err := scanner.QuickScanWithOptions(ctx, ".", opts)
+		result, err := scanner.QuickScanWithConfig(ctx, projectDir, opts, scanCfg)
 		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				if errors.Is(ctxErr, context.Canceled) {
@@ -1581,9 +1611,69 @@ var dashboardDecideApproval = func(ctx context.Context, approvalID string, appro
 	}
 	engine := approval.New(store, nil, nil, approval.DefaultConfig())
 	if approve {
-		return engine.Approve(ctx, approvalID, approver)
+		if err := engine.Approve(ctx, approvalID, approver); err != nil {
+			return err
+		}
+	} else {
+		if err := engine.Deny(ctx, approvalID, approver, "denied via dashboard"); err != nil {
+			return err
+		}
 	}
-	return engine.Deny(ctx, approvalID, approver, "denied via dashboard")
+
+	if appr, checkErr := engine.Check(ctx, approvalID); checkErr == nil && appr != nil {
+		actorID := strings.TrimSpace(approver)
+		if actorID == "" {
+			actorID = "unknown"
+		}
+		eventType := "approval.denied"
+		auditAction := "approval.deny"
+		summary := fmt.Sprintf("denied %s on %s", appr.Action, appr.Resource)
+		reason := appr.DeniedReason
+		if approve {
+			eventType = "approval.approved"
+			auditAction = "approval.approve"
+			summary = fmt.Sprintf("approved %s on %s", appr.Action, appr.Resource)
+			reason = appr.Reason
+		}
+		_ = store.UpsertAuditActor(&state.AuditActor{
+			ActorType:    "user",
+			ActorID:      actorID,
+			DisplayName:  actorID,
+			KnownOrigins: `["dashboard"]`,
+		})
+		_, _ = store.RecordAuditEvent(&state.AuditEvent{
+			ActorType:     "user",
+			ActorID:       actorID,
+			ActorOrigin:   "dashboard",
+			CorrelationID: appr.CorrelationID,
+			Category:      "actuation",
+			EventType:     eventType,
+			Severity:      state.SeverityInfo,
+			EntityType:    "approval",
+			EntityID:      appr.ID,
+			PreviousState: string(state.ApprovalPending),
+			NewState:      string(appr.Status),
+			ChangeSummary: summary,
+			Reason:        reason,
+			Evidence: state.EncodeJSON(map[string]interface{}{
+				"action":       appr.Action,
+				"resource":     appr.Resource,
+				"requested_by": appr.RequestedBy,
+				"requires_slb": appr.RequiresSLB,
+			}),
+		})
+		_ = audit.LogEvent("", audit.EventTypeStateChange, audit.ActorUser, auditAction, map[string]interface{}{
+			"approval_id":  approvalID,
+			"action":       appr.Action,
+			"resource":     appr.Resource,
+			"requested_by": appr.RequestedBy,
+			"decided_by":   actorID,
+			"origin":       "dashboard",
+			"requires_slb": appr.RequiresSLB,
+			"reason":       reason,
+		}, nil)
+	}
+	return nil
 }
 
 var dashboardFetchWorktreesCheckpointsData = func(ctx context.Context, projectDir, session string) panels.WorktreesCheckpointsData {
@@ -5811,11 +5901,42 @@ func (m *Model) updateCostFromPrompts(now time.Time) {
 				continue
 			}
 
-			resolved, resolveErr := tmux.ResolvePaneSelectors(m.panes, []string{target}, false)
-			if resolveErr != nil || len(resolved) != 1 {
+			var matched *tmux.Pane
+			if sel, selErr := tmux.ParsePaneSelector(target); selErr == nil {
+				switch sel.Kind {
+				case tmux.PaneSelectorID:
+					for i := range m.panes {
+						if m.panes[i].ID == sel.PaneID {
+							matched = &m.panes[i]
+							break
+						}
+					}
+				case tmux.PaneSelectorWindowPane:
+					for i := range m.panes {
+						if m.panes[i].WindowIndex == sel.WindowIndex && m.panes[i].Index == sel.PaneIndex {
+							matched = &m.panes[i]
+							break
+						}
+					}
+				case tmux.PaneSelectorPaneIndex:
+					// Resolve bare pane index only when unique across windows so a
+					// legacy single-window target never maps to window N.
+					count := 0
+					for i := range m.panes {
+						if m.panes[i].Index == sel.Index {
+							matched = &m.panes[i]
+							count++
+						}
+					}
+					if count != 1 {
+						matched = nil
+					}
+				}
+			}
+			if matched == nil {
 				continue
 			}
-			pane := resolved[0]
+			pane := *matched
 			if pane.Type.Canonical() == tmux.AgentUser {
 				continue
 			}
@@ -5843,7 +5964,7 @@ func (m *Model) resolveContextModelForPane(pane tmux.Pane) string {
 		return model
 	}
 	switch pane.Type.Canonical() {
-	case tmux.AgentCursor, tmux.AgentWindsurf, tmux.AgentAider:
+	case tmux.AgentCursor, tmux.AgentWindsurf, tmux.AgentAider, tmux.AgentPi:
 		return string(pane.Type.Canonical())
 	default:
 		return ""
@@ -5889,6 +6010,11 @@ func (m *Model) resolveCostModelForPane(pane tmux.Pane) string {
 		// safe hardcoded pricing fallback.
 		if m.cfg != nil {
 			return m.cfg.Models.DefaultOmp
+		}
+		return ""
+	case tmux.AgentPi:
+		if m.cfg != nil {
+			return m.cfg.Models.DefaultPi
 		}
 		return ""
 	case tmux.AgentOpencode:
@@ -7234,8 +7360,6 @@ func (m *Model) handleConflictAction(conflict watcher.FileConflict, action watch
 		}
 	}
 
-	client := agentmail.NewClient(agentmail.WithProjectKey(projectKey))
-
 	switch action {
 	case watcher.ConflictActionWait:
 		// Wait action: nothing to do, user will wait for reservation to expire
@@ -7243,6 +7367,10 @@ func (m *Model) handleConflictAction(conflict watcher.FileConflict, action watch
 		return nil
 
 	case watcher.ConflictActionRequest:
+		client := m.newAgentMailClient(projectKey)
+		if client == nil {
+			return fmt.Errorf("Agent Mail is disabled or unavailable")
+		}
 		// Request action: send a message to the holder requesting handoff
 		if len(conflict.Holders) == 0 {
 			return fmt.Errorf("no holders to request handoff from")
@@ -7295,6 +7423,10 @@ func (m *Model) handleConflictAction(conflict watcher.FileConflict, action watch
 		// Force action: force-release the reservation via Agent Mail
 		if len(conflict.HolderReservationIDs) == 0 {
 			return fmt.Errorf("no reservation IDs available for force-release")
+		}
+		client := m.newAgentMailClient(projectKey)
+		if client == nil {
+			return fmt.Errorf("Agent Mail is disabled or unavailable")
 		}
 		agentName := m.ensureDashboardConflictAgent(ctx, client, projectKey)
 

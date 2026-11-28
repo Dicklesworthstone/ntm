@@ -312,7 +312,7 @@ func (s *Supervisor) startDaemonLocked(spec DaemonSpec, restartCount int, owner 
 
 	// Open log file
 	logPath := s.logPath(spec.Name)
-	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
+	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 	if err != nil {
 		return fmt.Errorf("open log file: %w", err)
 	}
@@ -831,7 +831,11 @@ func (s *Supervisor) restartBackoff(attempt int) time.Duration {
 // Using a dedicated client (vs http.DefaultClient) ensures connection timeouts are respected.
 var healthCheckClient = &http.Client{
 	Timeout: 5 * time.Second,
+	CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
 	Transport: &http.Transport{
+		Proxy: nil,
 		DialContext: (&net.Dialer{
 			Timeout: 2 * time.Second,
 		}).DialContext,

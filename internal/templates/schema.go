@@ -27,271 +27,271 @@ import (
 type SessionTemplate struct {
 	// APIVersion specifies the schema version for forward compatibility.
 	// Current version: "v1"
-	APIVersion string `yaml:"apiVersion"`
+	APIVersion string `yaml:"apiVersion" json:"api_version"`
 
 	// Kind identifies this as a SessionTemplate (vs other template types).
-	Kind string `yaml:"kind"`
+	Kind string `yaml:"kind" json:"kind"`
 
 	// Metadata contains template identification and categorization.
-	Metadata SessionTemplateMetadata `yaml:"metadata"`
+	Metadata SessionTemplateMetadata `yaml:"metadata" json:"metadata"`
 
 	// Spec defines the template specification.
-	Spec SessionTemplateSpec `yaml:"spec"`
+	Spec SessionTemplateSpec `yaml:"spec" json:"spec"`
 }
 
 // SessionTemplateMetadata contains template identification.
 type SessionTemplateMetadata struct {
 	// Name is the unique identifier for this template (required).
-	Name string `yaml:"name"`
+	Name string `yaml:"name" json:"name"`
 
 	// Description explains what this template does.
-	Description string `yaml:"description,omitempty"`
+	Description string `yaml:"description,omitempty" json:"description,omitempty"`
 
 	// Tags for categorization and filtering.
-	Tags []string `yaml:"tags,omitempty"`
+	Tags []string `yaml:"tags,omitempty" json:"tags,omitempty"`
 
 	// Author information.
-	Author string `yaml:"author,omitempty"`
+	Author string `yaml:"author,omitempty" json:"author,omitempty"`
 
 	// Version of this template definition.
-	Version string `yaml:"version,omitempty"`
+	Version string `yaml:"version,omitempty" json:"version,omitempty"`
 
 	// Extends specifies a base template to inherit from.
 	// The base template's values are used as defaults,
 	// and this template's values override them.
-	Extends string `yaml:"extends,omitempty"`
+	Extends string `yaml:"extends,omitempty" json:"extends,omitempty"`
 
 	// Source indicates where this template was loaded from.
 	// Values: "builtin", "user", "project"
 	// This is set at load time, not from YAML.
-	Source string `yaml:"-"`
+	Source string `yaml:"-" json:"source,omitempty"`
 }
 
 // SessionTemplateSpec defines the template's behavior.
 type SessionTemplateSpec struct {
 	// Agents defines the agent configuration for this session.
-	Agents AgentsSpec `yaml:"agents"`
+	Agents AgentsSpec `yaml:"agents" json:"agents"`
 
 	// Prompts defines initial prompts to send after spawn.
-	Prompts PromptsSpec `yaml:"prompts,omitempty"`
+	Prompts PromptsSpec `yaml:"prompts,omitempty" json:"prompts,omitempty"`
 
 	// FileReservations defines files to reserve via Agent Mail before starting.
-	FileReservations FileReservationsSpec `yaml:"fileReservations,omitempty"`
+	FileReservations FileReservationsSpec `yaml:"fileReservations,omitempty" json:"file_reservations,omitempty"`
 
 	// Beads defines integration with the beads issue tracker.
-	Beads BeadsSpec `yaml:"beads,omitempty"`
+	Beads BeadsSpec `yaml:"beads,omitempty" json:"beads,omitempty"`
 
 	// CASS defines CASS memory system context injection.
-	CASS CASSSpec `yaml:"cass,omitempty"`
+	CASS CASSSpec `yaml:"cass,omitempty" json:"cass,omitempty"`
 
 	// Environment defines pre/post spawn hooks and environment setup.
-	Environment EnvironmentSpec `yaml:"environment,omitempty"`
+	Environment EnvironmentSpec `yaml:"environment,omitempty" json:"environment,omitempty"`
 
 	// Options defines spawn behavior options.
-	Options SessionOptionsSpec `yaml:"options,omitempty"`
+	Options SessionOptionsSpec `yaml:"options,omitempty" json:"options,omitempty"`
 }
 
 // AgentsSpec defines agent counts and configurations.
 type AgentsSpec struct {
 	// Claude defines Claude Code agent configuration.
-	Claude *AgentTypeSpec `yaml:"claude,omitempty"`
+	Claude *AgentTypeSpec `yaml:"claude,omitempty" json:"claude,omitempty"`
 
 	// Codex defines OpenAI Codex agent configuration.
-	Codex *AgentTypeSpec `yaml:"codex,omitempty"`
+	Codex *AgentTypeSpec `yaml:"codex,omitempty" json:"codex,omitempty"`
 
 	// Gemini defines Google Gemini agent configuration.
-	Gemini *AgentTypeSpec `yaml:"gemini,omitempty"`
+	Gemini *AgentTypeSpec `yaml:"gemini,omitempty" json:"gemini,omitempty"`
 
 	// Antigravity defines Google Antigravity (agy) agent configuration —
 	// the successor to the Gemini CLI.
-	Antigravity *AgentTypeSpec `yaml:"antigravity,omitempty"`
+	Antigravity *AgentTypeSpec `yaml:"antigravity,omitempty" json:"antigravity,omitempty"`
 
 	// Cursor defines Cursor agent configuration.
-	Cursor *AgentTypeSpec `yaml:"cursor,omitempty"`
+	Cursor *AgentTypeSpec `yaml:"cursor,omitempty" json:"cursor,omitempty"`
 
 	// Windsurf defines Windsurf agent configuration.
-	Windsurf *AgentTypeSpec `yaml:"windsurf,omitempty"`
+	Windsurf *AgentTypeSpec `yaml:"windsurf,omitempty" json:"windsurf,omitempty"`
 
 	// Aider defines Aider agent configuration.
-	Aider *AgentTypeSpec `yaml:"aider,omitempty"`
+	Aider *AgentTypeSpec `yaml:"aider,omitempty" json:"aider,omitempty"`
 
 	// Ollama defines Ollama agent configuration.
-	Ollama *AgentTypeSpec `yaml:"ollama,omitempty"`
+	Ollama *AgentTypeSpec `yaml:"ollama,omitempty" json:"ollama,omitempty"`
 
 	// Grok defines xAI Grok agent configuration.
-	Grok *AgentTypeSpec `yaml:"grok,omitempty"`
+	Grok *AgentTypeSpec `yaml:"grok,omitempty" json:"grok,omitempty"`
 
 	// Omp defines Oh My Pi agent configuration.
-	Omp *AgentTypeSpec `yaml:"omp,omitempty"`
+	Omp *AgentTypeSpec `yaml:"omp,omitempty" json:"omp,omitempty"`
 
 	// Pi defines Pi coding agent configuration.
-	Pi *AgentTypeSpec `yaml:"pi,omitempty"`
+	Pi *AgentTypeSpec `yaml:"pi,omitempty" json:"pi,omitempty"`
 
 	// Opencode defines OpenCode agent configuration.
-	Opencode *AgentTypeSpec `yaml:"opencode,omitempty"`
+	Opencode *AgentTypeSpec `yaml:"opencode,omitempty" json:"opencode,omitempty"`
 
 	// UserPane controls whether a user pane is included (default: true).
-	UserPane *bool `yaml:"userPane,omitempty"`
+	UserPane *bool `yaml:"userPane,omitempty" json:"user_pane,omitempty"`
 
 	// Personas defines persona-based agent configuration.
 	// Use personas for role-based agents with system prompts.
-	Personas []PersonaSpec `yaml:"personas,omitempty"`
+	Personas []PersonaSpec `yaml:"personas,omitempty" json:"personas,omitempty"`
 
 	// Total is an optional field to validate total agent count.
 	// If set, validation will fail if actual count differs.
-	Total *int `yaml:"total,omitempty"`
+	Total *int `yaml:"total,omitempty" json:"total,omitempty"`
 }
 
 // AgentTypeSpec defines configuration for a specific agent type.
 type AgentTypeSpec struct {
 	// Count is the number of agents of this type.
-	Count int `yaml:"count"`
+	Count int `yaml:"count" json:"count"`
 
 	// Model specifies the model variant (e.g., "opus", "sonnet" for Claude).
-	Model string `yaml:"model,omitempty"`
+	Model string `yaml:"model,omitempty" json:"model,omitempty"`
 
 	// Variants allows mixed model configurations.
 	// Example: [{count: 2, model: "opus"}, {count: 1, model: "sonnet"}]
-	Variants []AgentVariantSpec `yaml:"variants,omitempty"`
+	Variants []AgentVariantSpec `yaml:"variants,omitempty" json:"variants,omitempty"`
 }
 
 // AgentVariantSpec defines a specific model variant configuration.
 type AgentVariantSpec struct {
 	// Count is the number of agents with this variant.
-	Count int `yaml:"count"`
+	Count int `yaml:"count" json:"count"`
 
 	// Model specifies the model variant.
-	Model string `yaml:"model"`
+	Model string `yaml:"model" json:"model"`
 }
 
 // PersonaSpec defines a persona-based agent configuration.
 type PersonaSpec struct {
 	// Name is the persona name (e.g., "architect", "implementer").
-	Name string `yaml:"name"`
+	Name string `yaml:"name" json:"name"`
 
 	// Count is the number of agents with this persona (default: 1).
-	Count int `yaml:"count,omitempty"`
+	Count int `yaml:"count,omitempty" json:"count,omitempty"`
 }
 
 // PromptsSpec defines prompt configuration.
 type PromptsSpec struct {
 	// Initial is the prompt sent to all agents after spawn.
-	Initial string `yaml:"initial,omitempty"`
+	Initial string `yaml:"initial,omitempty" json:"initial,omitempty"`
 
 	// Template references a prompt template by name.
 	// The template is loaded and executed with available context.
-	Template string `yaml:"template,omitempty"`
+	Template string `yaml:"template,omitempty" json:"template,omitempty"`
 
 	// PerAgent allows different prompts for different agents.
 	// Keys can be: "cc", "cod", "gmi", or specific pane patterns.
-	PerAgent map[string]string `yaml:"perAgent,omitempty"`
+	PerAgent map[string]string `yaml:"perAgent,omitempty" json:"per_agent,omitempty"`
 
 	// Variables provides variable values for template substitution.
-	Variables map[string]string `yaml:"variables,omitempty"`
+	Variables map[string]string `yaml:"variables,omitempty" json:"variables,omitempty"`
 
 	// Delay before sending the initial prompt after spawn.
-	Delay string `yaml:"delay,omitempty"`
+	Delay string `yaml:"delay,omitempty" json:"delay,omitempty"`
 }
 
 // FileReservationsSpec defines file reservation configuration.
 type FileReservationsSpec struct {
 	// Enabled controls whether file reservations are requested.
-	Enabled bool `yaml:"enabled,omitempty"`
+	Enabled bool `yaml:"enabled,omitempty" json:"enabled,omitempty"`
 
 	// Patterns are glob patterns for files to reserve.
 	// Example: ["internal/**/*.go", "cmd/**/*.go"]
-	Patterns []string `yaml:"patterns,omitempty"`
+	Patterns []string `yaml:"patterns,omitempty" json:"patterns,omitempty"`
 
 	// Exclusive controls whether reservations are exclusive (default: true).
-	Exclusive *bool `yaml:"exclusive,omitempty"`
+	Exclusive *bool `yaml:"exclusive,omitempty" json:"exclusive,omitempty"`
 
 	// TTL is the time-to-live for reservations.
-	TTL string `yaml:"ttl,omitempty"`
+	TTL string `yaml:"ttl,omitempty" json:"ttl,omitempty"`
 }
 
 // BeadsSpec defines beads integration configuration.
 type BeadsSpec struct {
 	// Recipe is the name of a bv recipe to use for work assignment.
-	Recipe string `yaml:"recipe,omitempty"`
+	Recipe string `yaml:"recipe,omitempty" json:"recipe,omitempty"`
 
 	// AutoAssign enables automatic bead assignment to agents.
-	AutoAssign bool `yaml:"autoAssign,omitempty"`
+	AutoAssign bool `yaml:"autoAssign,omitempty" json:"auto_assign,omitempty"`
 
 	// Filter limits which beads are assigned (e.g., by label or type).
-	Filter string `yaml:"filter,omitempty"`
+	Filter string `yaml:"filter,omitempty" json:"filter,omitempty"`
 }
 
 // CASSSpec defines CASS memory system configuration.
 type CASSSpec struct {
 	// Enabled controls whether CASS context is injected.
-	Enabled *bool `yaml:"enabled,omitempty"`
+	Enabled *bool `yaml:"enabled,omitempty" json:"enabled,omitempty"`
 
 	// Query is the context search query.
 	// If empty, uses the initial prompt or infers from context.
-	Query string `yaml:"query,omitempty"`
+	Query string `yaml:"query,omitempty" json:"query,omitempty"`
 
 	// MaxSessions limits how many past sessions to include.
-	MaxSessions int `yaml:"maxSessions,omitempty"`
+	MaxSessions int `yaml:"maxSessions,omitempty" json:"max_sessions,omitempty"`
 }
 
 // EnvironmentSpec defines environment and hook configuration.
 type EnvironmentSpec struct {
 	// PreSpawn hooks run before agents are spawned.
-	PreSpawn []HookSpec `yaml:"preSpawn,omitempty"`
+	PreSpawn []HookSpec `yaml:"preSpawn,omitempty" json:"pre_spawn,omitempty"`
 
 	// PostSpawn hooks run after all agents are spawned.
-	PostSpawn []HookSpec `yaml:"postSpawn,omitempty"`
+	PostSpawn []HookSpec `yaml:"postSpawn,omitempty" json:"post_spawn,omitempty"`
 
 	// Env defines environment variables to set.
-	Env map[string]string `yaml:"env,omitempty"`
+	Env map[string]string `yaml:"env,omitempty" json:"env,omitempty"`
 
 	// WorkDir sets the working directory for the session.
-	WorkDir string `yaml:"workDir,omitempty"`
+	WorkDir string `yaml:"workDir,omitempty" json:"work_dir,omitempty"`
 }
 
 // HookSpec defines a pre/post spawn hook.
 type HookSpec struct {
 	// Name identifies this hook (for logging/debugging).
-	Name string `yaml:"name,omitempty"`
+	Name string `yaml:"name,omitempty" json:"name,omitempty"`
 
 	// Command is the shell command to run.
-	Command string `yaml:"command"`
+	Command string `yaml:"command" json:"command"`
 
 	// Timeout for the command (default: 30s).
-	Timeout string `yaml:"timeout,omitempty"`
+	Timeout string `yaml:"timeout,omitempty" json:"timeout,omitempty"`
 
 	// ContinueOnError allows spawn to continue if hook fails.
-	ContinueOnError bool `yaml:"continueOnError,omitempty"`
+	ContinueOnError bool `yaml:"continueOnError,omitempty" json:"continue_on_error,omitempty"`
 }
 
 // SessionOptionsSpec defines spawn behavior options.
 type SessionOptionsSpec struct {
 	// Stagger controls staggered agent spawning.
-	Stagger *StaggerSpec `yaml:"stagger,omitempty"`
+	Stagger *StaggerSpec `yaml:"stagger,omitempty" json:"stagger,omitempty"`
 
 	// AutoRestart enables automatic agent restart on failure.
-	AutoRestart bool `yaml:"autoRestart,omitempty"`
+	AutoRestart bool `yaml:"autoRestart,omitempty" json:"auto_restart,omitempty"`
 
 	// Checkpoint enables automatic session checkpointing.
-	Checkpoint *CheckpointSpec `yaml:"checkpoint,omitempty"`
+	Checkpoint *CheckpointSpec `yaml:"checkpoint,omitempty" json:"checkpoint,omitempty"`
 }
 
 // StaggerSpec defines staggered spawn configuration.
 type StaggerSpec struct {
 	// Enabled controls whether staggered spawn is used.
-	Enabled bool `yaml:"enabled,omitempty"`
+	Enabled bool `yaml:"enabled,omitempty" json:"enabled,omitempty"`
 
 	// Interval between agent spawns.
-	Interval string `yaml:"interval,omitempty"`
+	Interval string `yaml:"interval,omitempty" json:"interval,omitempty"`
 }
 
 // CheckpointSpec defines checkpoint configuration.
 type CheckpointSpec struct {
 	// Enabled controls whether checkpointing is active.
-	Enabled bool `yaml:"enabled,omitempty"`
+	Enabled bool `yaml:"enabled,omitempty" json:"enabled,omitempty"`
 
 	// Interval between automatic checkpoints.
-	Interval string `yaml:"interval,omitempty"`
+	Interval string `yaml:"interval,omitempty" json:"interval,omitempty"`
 }
 
 // Error definitions for template validation.
@@ -369,11 +369,31 @@ func ParseSessionTemplate(content []byte) (*SessionTemplate, error) {
 	return &tmpl, nil
 }
 
+const maxSessionTemplateFileBytes = 2 << 20 // 2 MiB cap for YAML session templates
+
 // LoadSessionTemplate loads a session template from a file path.
 func LoadSessionTemplate(path string) (*SessionTemplate, error) {
-	content, err := os.ReadFile(path)
+	info, err := os.Stat(path)
 	if err != nil {
 		return nil, fmt.Errorf("reading session template %s: %w", path, err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("reading session template %s: not a regular file", path)
+	}
+	if info.Size() > maxSessionTemplateFileBytes {
+		return nil, fmt.Errorf("reading session template %s: exceeds %d-byte limit", path, maxSessionTemplateFileBytes)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("reading session template %s: %w", path, err)
+	}
+	defer f.Close()
+	content, err := io.ReadAll(io.LimitReader(f, maxSessionTemplateFileBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("reading session template %s: %w", path, err)
+	}
+	if len(content) > maxSessionTemplateFileBytes {
+		return nil, fmt.Errorf("reading session template %s: exceeds %d-byte limit", path, maxSessionTemplateFileBytes)
 	}
 	return ParseSessionTemplate(content)
 }
@@ -919,17 +939,30 @@ func (l *SessionTemplateLoader) loadDirect(name string) (*SessionTemplate, error
 	name = strings.TrimSuffix(name, ".yaml")
 	name = strings.TrimSuffix(name, ".yml")
 
-	if l.projectDir != "" {
-		path := filepath.Join(l.projectDir, name+".yaml")
-		if tmpl, err := LoadSessionTemplate(path); err == nil {
-			tmpl.Metadata.Source = "project"
-			return tmpl, nil
-		} else if !isNotExistErr(err) {
-			return nil, err
+	loadFromDir := func(dir, source string) (*SessionTemplate, error) {
+		for _, ext := range []string{".yaml", ".yml"} {
+			candidate := filepath.Join(dir, name+ext)
+			resolved, err := resolveContainedTemplatePath(dir, candidate, name, source == "project")
+			if err != nil {
+				if isNotExistErr(err) {
+					continue
+				}
+				return nil, err
+			}
+			tmpl, err := LoadSessionTemplate(resolved)
+			if err == nil {
+				tmpl.Metadata.Source = source
+				return tmpl, nil
+			}
+			if !isNotExistErr(err) {
+				return nil, err
+			}
 		}
-		path = filepath.Join(l.projectDir, name+".yml")
-		if tmpl, err := LoadSessionTemplate(path); err == nil {
-			tmpl.Metadata.Source = "project"
+		return nil, os.ErrNotExist
+	}
+
+	if l.projectDir != "" {
+		if tmpl, err := loadFromDir(l.projectDir, "project"); err == nil {
 			return tmpl, nil
 		} else if !isNotExistErr(err) {
 			return nil, err
@@ -937,16 +970,7 @@ func (l *SessionTemplateLoader) loadDirect(name string) (*SessionTemplate, error
 	}
 
 	if l.userDir != "" {
-		path := filepath.Join(l.userDir, name+".yaml")
-		if tmpl, err := LoadSessionTemplate(path); err == nil {
-			tmpl.Metadata.Source = "user"
-			return tmpl, nil
-		} else if !isNotExistErr(err) {
-			return nil, err
-		}
-		path = filepath.Join(l.userDir, name+".yml")
-		if tmpl, err := LoadSessionTemplate(path); err == nil {
-			tmpl.Metadata.Source = "user"
+		if tmpl, err := loadFromDir(l.userDir, "user"); err == nil {
 			return tmpl, nil
 		} else if !isNotExistErr(err) {
 			return nil, err
@@ -968,7 +992,7 @@ func (l *SessionTemplateLoader) List() ([]*SessionTemplate, error) {
 
 	// Project templates (highest precedence)
 	if l.projectDir != "" {
-		if tmpls, err := listSessionTemplatesFromDir(l.projectDir); err == nil {
+		if tmpls, err := listSessionTemplatesFromDir(l.projectDir, true); err == nil {
 			for _, t := range tmpls {
 				if !seen[t.Metadata.Name] {
 					seen[t.Metadata.Name] = true
@@ -983,7 +1007,7 @@ func (l *SessionTemplateLoader) List() ([]*SessionTemplate, error) {
 
 	// User templates
 	if l.userDir != "" {
-		if tmpls, err := listSessionTemplatesFromDir(l.userDir); err == nil {
+		if tmpls, err := listSessionTemplatesFromDir(l.userDir, false); err == nil {
 			for _, t := range tmpls {
 				if !seen[t.Metadata.Name] {
 					seen[t.Metadata.Name] = true
@@ -1008,7 +1032,7 @@ func (l *SessionTemplateLoader) List() ([]*SessionTemplate, error) {
 	return templates, nil
 }
 
-func listSessionTemplatesFromDir(dir string) ([]*SessionTemplate, error) {
+func listSessionTemplatesFromDir(dir string, confineSymlinks bool) ([]*SessionTemplate, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, err
@@ -1025,13 +1049,20 @@ func listSessionTemplatesFromDir(dir string) ([]*SessionTemplate, error) {
 		}
 
 		path := filepath.Join(dir, name)
-		tmpl, err := LoadSessionTemplate(path)
+		resolved, err := resolveContainedTemplatePath(dir, path, name, confineSymlinks)
+		if err != nil {
+			if isNotExistErr(err) {
+				continue
+			}
+			return nil, err
+		}
+		tmpl, err := LoadSessionTemplate(resolved)
 		if err != nil {
 			return nil, err
 		}
 
 		if err := tmpl.Validate(); err != nil {
-			return nil, fmt.Errorf("validating session template %s: %w", path, err)
+			return nil, fmt.Errorf("validating session template %s: %w", resolved, err)
 		}
 
 		templates = append(templates, tmpl)

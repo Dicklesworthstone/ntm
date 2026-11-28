@@ -1262,23 +1262,26 @@ export default function MailPage() {
                     <div className="space-y-2 text-sm text-gray-700 dark:text-gray-200">
                       <div>
                         <span className="font-semibold">Participants:</span>{" "}
-                        {threadSummaryQuery.data.summary.participants.join(", ") ||
-                          "—"}
+                        {(threadSummaryQuery.data.summary.participants ?? []).join(
+                          ", "
+                        ) || "—"}
                       </div>
                       <div>
                         <span className="font-semibold">Key points:</span>{" "}
-                        {threadSummaryQuery.data.summary.key_points.length > 0
-                          ? threadSummaryQuery.data.summary.key_points.join(
-                              " · "
-                            )
+                        {(threadSummaryQuery.data.summary.key_points ?? [])
+                          .length > 0
+                          ? (
+                              threadSummaryQuery.data.summary.key_points ?? []
+                            ).join(" · ")
                           : "—"}
                       </div>
                       <div>
                         <span className="font-semibold">Action items:</span>{" "}
-                        {threadSummaryQuery.data.summary.action_items.length > 0
-                          ? threadSummaryQuery.data.summary.action_items.join(
-                              " · "
-                            )
+                        {(threadSummaryQuery.data.summary.action_items ?? [])
+                          .length > 0
+                          ? (
+                              threadSummaryQuery.data.summary.action_items ?? []
+                            ).join(" · ")
                           : "—"}
                       </div>
                     </div>

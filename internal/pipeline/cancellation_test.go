@@ -690,7 +690,7 @@ func TestControlledPipelineWaitNoneExplicitTimeoutPersistsFailure(t *testing.T) 
 	cfg.ProjectDir, cfg.RunID = root, "run-wait-none-timeout"
 	workflow := &Workflow{SchemaVersion: SchemaVersion, Name: "wait-none-timeout", Settings: DefaultWorkflowSettings(), Steps: []Step{
 		{ID: "sidecar", Wait: WaitNone, Timeout: Duration{Duration: time.Second},
-			Command: "printf 'once\\n' >> launches; trap 'printf handled > handled; printf shutdown; exit 0' TERM; printf ready > ready; if [ ! -f sidecar-release ]; then sleep 30 & wait $!; fi; printf late > late-effect"},
+			Command: "printf 'once\\n' >> launches; trap 'printf handled > handled; printf shutdown; exit 0' TERM; printf ready > ready; while [ ! -f sidecar-release ]; do sleep 0.02; done; printf late > late-effect"},
 		{ID: "gate", DependsOn: []string{"sidecar"}, Command: "while [ ! -f gate-release ]; do sleep 0.01; done; printf consumed"},
 	}}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)

@@ -693,10 +693,10 @@ describe("handleWsEvent", () => {
     });
 
     expect(invalidateSpy).toHaveBeenCalledWith({
-      queryKey: ["pane-output", "demo", 2],
+      queryKey: ["pane-output", "demo", "2"],
     });
     expect(invalidateSpy).toHaveBeenCalledWith({
-      queryKey: ["panes", "demo", 2],
+      queryKey: ["panes", "demo", "2"],
     });
     expect(invalidateSpy).toHaveBeenCalledWith({
       queryKey: ["panes"],
@@ -704,7 +704,7 @@ describe("handleWsEvent", () => {
     // Live pane.output frames must NOT refetch pane-output-backfill (which
     // would turn live WS streaming into an N-requests-per-second REST storm).
     expect(invalidateSpy).not.toHaveBeenCalledWith({
-      queryKey: ["pane-output-backfill", "demo", 2],
+      queryKey: ["pane-output-backfill", "demo", "2"],
     });
 
     invalidateSpy.mockClear();
@@ -717,7 +717,38 @@ describe("handleWsEvent", () => {
       seq: 18,
     });
     expect(invalidateSpy).toHaveBeenCalledWith({
-      queryKey: ["pane-output-backfill", "demo", 2],
+      queryKey: ["pane-output-backfill", "demo", "2"],
+    });
+
+    // Multi-window W.P selector topics and physical panes:%N topics must also invalidate
+    // string-keyed pane caches without parseInt truncation.
+    invalidateSpy.mockClear();
+    handleWsEvent(queryClient, {
+      type: "event",
+      topic: "panes:demo:1.2",
+      event_type: "pane.output.dropped",
+      data: { dropped: 3 },
+      ts: new Date().toISOString(),
+      seq: 19,
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: ["pane-output-backfill", "demo", "1.2"],
+    });
+
+    invalidateSpy.mockClear();
+    handleWsEvent(queryClient, {
+      type: "event",
+      topic: "panes:%7",
+      event_type: "pane.output.dropped",
+      data: { session: "demo", dropped: 1 },
+      ts: new Date().toISOString(),
+      seq: 20,
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: ["pane-output-backfill", "demo", "%7"],
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: ["session-panes", "demo"],
     });
   });
 

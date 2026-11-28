@@ -38,10 +38,12 @@ interface BeadsPriorityResponse extends ApiEnvelope {
 }
 
 interface BeadDepEntry {
-  id: string;
+  id?: string;
+  depends_on_id?: string;
   title?: string;
   status?: string;
   dependency_type?: string;
+  type?: string;
 }
 
 interface BeadDepsListResponse extends ApiEnvelope {
@@ -419,30 +421,36 @@ export function BeadsGraphAndDepsPanel({
                   <code className="font-mono">{inspectedBeadId}</code>.
                 </p>
               ) : (
-                depsList.map((dep) => (
-                  <div
-                    key={dep.id}
-                    className="flex items-center justify-between gap-2 rounded border border-gray-200 dark:border-gray-700 bg-gray-50/70 dark:bg-gray-900/40 px-2.5 py-1.5"
-                  >
-                    <span className="font-mono text-gray-900 dark:text-white">
-                      {dep.id}
-                      {dep.title ? ` — ${dep.title}` : ""}
-                    </span>
-                    <button
-                      type="button"
-                      disabled={removeDepMutation.isPending}
-                      onClick={() =>
-                        removeDepMutation.mutate({
-                          beadId: inspectedBeadId,
-                          depId: dep.id,
-                        })
-                      }
-                      className="rounded border border-red-200 dark:border-red-800 px-2 py-0.5 text-[11px] text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-900/20 disabled:opacity-50"
+                depsList.map((dep, idx) => {
+                  const depId = (dep.id || dep.depends_on_id || "").trim();
+                  const depType = (dep.dependency_type || dep.type || "").trim();
+                  return (
+                    <div
+                      key={depId || `dep-${idx}`}
+                      className="flex items-center justify-between gap-2 rounded border border-gray-200 dark:border-gray-700 bg-gray-50/70 dark:bg-gray-900/40 px-2.5 py-1.5"
                     >
-                      Unlink
-                    </button>
-                  </div>
-                ))
+                      <span className="font-mono text-gray-900 dark:text-white">
+                        {depId || "(unknown)"}
+                        {depType ? ` [${depType}]` : ""}
+                        {dep.title ? ` — ${dep.title}` : ""}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={removeDepMutation.isPending || !depId}
+                        onClick={() => {
+                          if (!depId) return;
+                          removeDepMutation.mutate({
+                            beadId: inspectedBeadId,
+                            depId,
+                          });
+                        }}
+                        className="rounded border border-red-200 dark:border-red-800 px-2 py-0.5 text-[11px] text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-900/20 disabled:opacity-50"
+                      >
+                        Unlink
+                      </button>
+                    </div>
+                  );
+                })
               )}
             </div>
           )}

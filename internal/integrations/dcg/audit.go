@@ -65,14 +65,14 @@ func NewAuditLogger(config *AuditLoggerConfig) (*AuditLogger, error) {
 		config.MaxBytes = DefaultMaxBytes
 	}
 
-	// Create parent directory if needed
+	// Create parent directory if needed (0700 to protect blocked command logs)
 	dir := filepath.Dir(config.Path)
-	if err := os.MkdirAll(dir, 0755); err != nil {
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, fmt.Errorf("failed to create audit log directory: %w", err)
 	}
 
-	// Open file in append mode
-	file, err := os.OpenFile(config.Path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
+	// Open file in append mode (0600 because blocked commands may contain secrets)
+	file, err := os.OpenFile(config.Path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open audit log file: %w", err)
 	}
@@ -125,6 +125,14 @@ func (l *AuditLogger) writeEntry(entry AuditEntry) error {
 	if l.closed {
 		return fmt.Errorf("audit logger is closed")
 	}
+	if l.file == nil {
+		file, err := os.OpenFile(l.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+		if err != nil {
+			return fmt.Errorf("reopening audit log file: %w", err)
+		}
+		l.file = file
+		l.writer = bufio.NewWriter(file)
+	}
 
 	// Check if rotation is needed
 	if err := l.checkRotation(); err != nil {
@@ -173,9 +181,12 @@ func (l *AuditLogger) checkRotation() error {
 		return fmt.Errorf("failed to flush before rotation: %w", err)
 	}
 
-	// Close current file
-	if err := l.file.Close(); err != nil {
-		return fmt.Errorf("failed to close file for rotation: %w", err)
+	// Close current file before rename; Go marks the fd closed regardless of error.
+	closeErr := l.file.Close()
+	l.file = nil
+	l.writer = nil
+	if closeErr != nil {
+		return fmt.Errorf("failed to close file for rotation: %w", closeErr)
 	}
 
 	// Rename with timestamp
@@ -185,11 +196,16 @@ func (l *AuditLogger) checkRotation() error {
 	rotatedPath := fmt.Sprintf("%s-%s%s", base, timestamp, ext)
 
 	if err := os.Rename(l.path, rotatedPath); err != nil {
+		// Best-effort reopen so future writes do not stay permanently broken.
+		if reopened, openErr := os.OpenFile(l.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600); openErr == nil {
+			l.file = reopened
+			l.writer = bufio.NewWriter(reopened)
+		}
 		return fmt.Errorf("failed to rotate log file: %w", err)
 	}
 
-	// Open new file
-	file, err := os.OpenFile(l.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
+	// Open new file with owner-only permissions
+	file, err := os.OpenFile(l.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 	if err != nil {
 		return fmt.Errorf("failed to open new log file after rotation: %w", err)
 	}
@@ -210,6 +226,9 @@ func (l *AuditLogger) Close() error {
 	}
 
 	l.closed = true
+	if l.file == nil {
+		return nil
+	}
 
 	// Flush any remaining data
 	if err := l.writer.Flush(); err != nil {

@@ -84,7 +84,7 @@ func NewLogger(opts LoggerOptions) (*Logger, error) {
 
 	// Ensure directory exists
 	dir := filepath.Dir(l.path)
-	if err := os.MkdirAll(dir, 0755); err != nil {
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, fmt.Errorf("creating log directory: %w", err)
 	}
 	// All processes, including those using a symlinked project/home path,

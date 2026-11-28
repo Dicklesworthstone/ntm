@@ -12,6 +12,65 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/state"
 )
 
+var (
+	seededEnsembleDBOnce  sync.Once
+	seededEnsembleDBImage []byte
+	seededEnsembleDBErr   error
+)
+
+func seededEnsembleDBBytes(t *testing.T) []byte {
+	t.Helper()
+	seededEnsembleDBOnce.Do(func() {
+		seedPath := filepath.Join(t.TempDir(), "seed-state.db")
+		store, err := state.Open(seedPath)
+		if err != nil {
+			seededEnsembleDBErr = err
+			return
+		}
+		if err := store.Migrate(); err != nil {
+			_ = store.Close()
+			seededEnsembleDBErr = err
+			return
+		}
+		if _, err := store.DB().Exec("PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
+			_ = store.Close()
+			seededEnsembleDBErr = err
+			return
+		}
+		if err := store.Close(); err != nil {
+			seededEnsembleDBErr = err
+			return
+		}
+		seededEnsembleDBImage, seededEnsembleDBErr = os.ReadFile(seedPath)
+	})
+	if seededEnsembleDBErr != nil {
+		t.Fatalf("seed ensemble state db image: %v", seededEnsembleDBErr)
+	}
+	return seededEnsembleDBImage
+}
+
+func seedEnsembleStateDB(t *testing.T, dbPath string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
+		t.Fatalf("mkdir seeded db dir: %v", err)
+	}
+	if err := os.WriteFile(dbPath, seededEnsembleDBBytes(t), 0o600); err != nil {
+		t.Fatalf("write seeded db: %v", err)
+	}
+}
+
+func seedDefaultStateStoreHome(t *testing.T) string {
+	t.Helper()
+	tmpHome := t.TempDir()
+	seedEnsembleStateDB(t, filepath.Join(tmpHome, ".config", "ntm", "state.db"))
+	t.Setenv("HOME", tmpHome)
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("NTM_CONFIG", "")
+	resetDefaultStateStoreForTest()
+	t.Cleanup(CloseDefaultStateStore)
+	return tmpHome
+}
+
 func resetDefaultStateStoreForTest() {
 	CloseDefaultStateStore()
 	defaultStateStore = struct {
@@ -155,7 +214,9 @@ func TestSessionStore_RetriesAfterOpenFailure(t *testing.T) {
 }
 
 func TestSessionStoreExecutionConfigSurvivesReopen(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "ensemble.db")
+	seedEnsembleStateDB(t, dbPath)
 	store, err := NewStateStore(dbPath)
 	if err != nil {
 		t.Fatal(err)
@@ -256,7 +317,10 @@ func TestSessionStoreExecutionConfigSurvivesReopen(t *testing.T) {
 }
 
 func TestSessionStoreExecutionConfigLegacyAndCorruption(t *testing.T) {
-	store, err := NewStateStore(filepath.Join(t.TempDir(), "ensemble.db"))
+	t.Parallel()
+	dbPath := filepath.Join(t.TempDir(), "ensemble.db")
+	seedEnsembleStateDB(t, dbPath)
+	store, err := NewStateStore(dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}

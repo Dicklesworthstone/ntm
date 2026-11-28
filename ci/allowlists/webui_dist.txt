@@ -5,6 +5,7 @@
 # remain tracked pending explicit written Rule-1 authorization to delete them
 # (tracked by bd-rc-track-d-release-docs-3ho85.2). Any NEW stale buildId or any
 # surface lockstep violation fails WS0-G8 immediately.
+stale_build_id:0OzV8_Jc2dCaC8GKyqJSR	bd-rc-track-d-release-docs-3ho85.2	Historical Next.js static export buildId from non-destructive rebuild awaiting Rule-1 deletion approval
 stale_build_id:1TOLzMgBho8FZAMr1TG_j	bd-rc-track-d-release-docs-3ho85.2	Historical Next.js static export buildId awaiting Rule-1 deletion approval
 stale_build_id:6IM2DzxGcoP8MKgZlwN59	bd-rc-track-d-release-docs-3ho85.2	Historical Next.js static export buildId awaiting Rule-1 deletion approval
 stale_build_id:CznI_AsmHT0HCxoSgUhdv	bd-rc-track-d-release-docs-3ho85.2	Historical Next.js static export buildId awaiting Rule-1 deletion approval
@@ -13,6 +14,7 @@ stale_build_id:DRBdGUAxIrgjoRoP02Nfk	bd-rc-track-d-release-docs-3ho85.2	Historic
 stale_build_id:GjCb78KGYKdLSuos4iHwo	bd-rc-track-d-release-docs-3ho85.2	Historical Next.js static export buildId awaiting Rule-1 deletion approval
 stale_build_id:H9HbU6sQFvfzC68IM5o4e	bd-rc-track-d-release-docs-3ho85.2	Historical Next.js static export buildId from non-destructive rebuild awaiting Rule-1 deletion approval
 stale_build_id:IqvknxVPy0q1wyP0qNcAy	bd-rc-track-d-release-docs-3ho85.2	Historical Next.js static export buildId awaiting Rule-1 deletion approval
+stale_build_id:JfWdb6CTEfO9q-Wo4KOBx	bd-rc-track-d-release-docs-3ho85.2	Historical Next.js static export buildId from non-destructive rebuild awaiting Rule-1 deletion approval
 stale_build_id:LfqE_Vtb3rv-Xc-YlxjH8	bd-rc-track-d-release-docs-3ho85.2	Historical Next.js static export buildId awaiting Rule-1 deletion approval
 stale_build_id:M5uPT0z7mILZ-vOrflTlE	bd-rc-track-d-release-docs-3ho85.2	Historical Next.js static export buildId from non-destructive rebuild awaiting Rule-1 deletion approval
 stale_build_id:Ng79ftHxRLmT0FGKkoBwa	bd-rc-track-d-release-docs-3ho85.2	Historical Next.js static export buildId awaiting Rule-1 deletion approval
@@ -20,6 +22,8 @@ stale_build_id:Tr07DvBOmlsFuylqCFTed	bd-rc-track-d-release-docs-3ho85.2	Historic
 stale_build_id:WxWDwrFtWG_o82E2hSk6e	bd-rc-track-d-release-docs-3ho85.2	Historical Next.js static export buildId awaiting Rule-1 deletion approval
 stale_build_id:Ylb_U7VcoWSRthfE3GYow	bd-rc-track-d-release-docs-3ho85.2	Historical Next.js static export buildId awaiting Rule-1 deletion approval
 stale_build_id:Z0jJUE3RWqaoz0GDDssz3	bd-rc-track-d-release-docs-3ho85.2	Historical Next.js static export buildId from non-destructive rebuild awaiting Rule-1 deletion approval
+stale_build_id:_KSbS_7snjOQP6Ru-Bno-	bd-rc-track-d-release-docs-3ho85.2	Historical Next.js static export buildId from non-destructive rebuild awaiting Rule-1 deletion approval
+stale_build_id:amQNXotlfXnmyuwJlIqS_	bd-rc-track-d-release-docs-3ho85.2	Historical Next.js static export buildId from non-destructive rebuild awaiting Rule-1 deletion approval
 stale_build_id:bPyRhN8dQvv52m0yF6Gwe	bd-rc-track-d-release-docs-3ho85.2	Historical Next.js static export buildId from non-destructive rebuild awaiting Rule-1 deletion approval
 stale_build_id:g9MslAk5zUUD5Y764a5ua	bd-rc-track-d-release-docs-3ho85.2	Historical Next.js static export buildId from non-destructive rebuild awaiting Rule-1 deletion approval
 stale_build_id:h0fJyJ4f58MRvjI8qsbOZ	bd-rc-track-d-release-docs-3ho85.2	Historical Next.js static export buildId awaiting Rule-1 deletion approval
@@ -32,4 +36,3 @@ stale_build_id:vwxB0Nh2K93dg7S4JFR9t	bd-rc-track-d-release-docs-3ho85.2	Historic
 stale_build_id:w_KA_1aXO9NfSiWMunVno	bd-rc-track-d-release-docs-3ho85.2	Historical Next.js static export buildId awaiting Rule-1 deletion approval
 stale_build_id:xc14wNR1hvJwmP6bar1Qa	bd-rc-track-d-release-docs-3ho85.2	Historical Next.js static export buildId awaiting Rule-1 deletion approval
 stale_build_id:yWtOeta8MOs_3U4nhjdhn	bd-rc-track-d-release-docs-3ho85.2	Historical Next.js static export buildId awaiting Rule-1 deletion approval
-stale_build_id:JfWdb6CTEfO9q-Wo4KOBx	bd-rc-track-d-release-docs-3ho85.2	Historical Next.js static export buildId from non-destructive rebuild awaiting Rule-1 deletion approval

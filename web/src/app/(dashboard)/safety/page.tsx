@@ -89,7 +89,8 @@ interface ApprovalsListResponse extends ApiEnvelope {
 }
 
 interface BlockedEntry {
-  time: string;
+  timestamp?: string;
+  time?: string;
   command: string;
   reason: string;
   pattern?: string;
@@ -1118,7 +1119,7 @@ export default function SafetyPage() {
                       {entry.command}
                     </div>
                     <div className="mt-1 text-xs text-gray-500 dark:text-gray-400">
-                      {entry.reason} · {formatTimestamp(entry.time)}
+                      {entry.reason} · {formatTimestamp(entry.timestamp ?? entry.time)}
                     </div>
                   </div>
                 ))}

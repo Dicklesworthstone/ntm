@@ -1,6 +1,7 @@
 package persona
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1448,5 +1449,58 @@ system_prompt_append = "Extra detail"
 	}
 	if !strings.Contains(child.SystemPrompt, "Extra detail") {
 		t.Fatalf("child SystemPrompt = %q, want appended content", child.SystemPrompt)
+	}
+}
+
+func TestPersonaAndPersonaSetJSONSnakeCase(t *testing.T) {
+	temp := 0.2
+	p := Persona{
+		Name:         "architect",
+		Description:  "System architect",
+		AgentType:    "claude",
+		Model:        "opus",
+		SystemPrompt: "Design carefully.",
+		Temperature:  &temp,
+		ContextFiles: []string{"AGENTS.md"},
+		FocusPatterns: []string{
+			"internal/**",
+		},
+		Tags: []string{"design"},
+	}
+	raw, err := json.Marshal(p)
+	if err != nil {
+		t.Fatalf("json.Marshal(Persona): %v", err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatalf("json.Unmarshal(Persona): %v", err)
+	}
+	for _, wantKey := range []string{"name", "description", "agent_type", "model", "system_prompt", "temperature", "context_files", "focus_patterns", "tags"} {
+		if _, ok := m[wantKey]; !ok {
+			t.Errorf("expected snake_case key %q in Persona JSON %s", wantKey, raw)
+		}
+	}
+	for _, badKey := range []string{"Name", "AgentType", "Description", "SystemPrompt"} {
+		if _, ok := m[badKey]; ok {
+			t.Errorf("unexpected PascalCase key %q in Persona JSON %s", badKey, raw)
+		}
+	}
+
+	cfg := PersonasConfig{
+		Personas: []Persona{p},
+		PersonaSets: []PersonaSet{
+			{Name: "review", Description: "Review team", Personas: []string{"architect"}},
+		},
+	}
+	cfgRaw, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("json.Marshal(PersonasConfig): %v", err)
+	}
+	var cfgMap map[string]any
+	if err := json.Unmarshal(cfgRaw, &cfgMap); err != nil {
+		t.Fatalf("json.Unmarshal(PersonasConfig): %v", err)
+	}
+	if _, ok := cfgMap["persona_sets"]; !ok {
+		t.Fatalf("expected snake_case key persona_sets in PersonasConfig JSON %s", cfgRaw)
 	}
 }

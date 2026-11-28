@@ -30,6 +30,12 @@ export interface SessionSummaryAgentRow {
   error_count?: number;
 }
 
+export interface SummaryFileConflict {
+  path?: string;
+  agents?: string[];
+  severity?: string;
+}
+
 export interface SessionSummaryResponse extends ApiEnvelope {
   session?: string;
   summary?: {
@@ -39,7 +45,7 @@ export interface SessionSummaryResponse extends ApiEnvelope {
     total_files?: number;
     total_output_lines?: number;
     total_errors?: number;
-    conflicts?: string[];
+    conflicts?: Array<string | SummaryFileConflict>;
     agents?: SessionSummaryAgentRow[];
     text?: string;
   };
@@ -58,9 +64,13 @@ export interface StoredSummariesResponse extends ApiEnvelope {
 
 export interface LatestHandoffRecord {
   session?: string;
+  Session?: string;
   goal?: string;
+  Goal?: string;
   now?: string;
+  Now?: string;
   status?: string;
+  Status?: string;
   updated_at?: string;
 }
 
@@ -278,7 +288,15 @@ export function SessionSummaryAndEventsPanel({
           {summaryQuery.data.summary?.conflicts &&
             summaryQuery.data.summary.conflicts.length > 0 && (
               <div className="text-[11px] text-amber-700 dark:text-amber-300">
-                Conflicts: {summaryQuery.data.summary.conflicts.join(", ")}
+                Conflicts:{" "}
+                {summaryQuery.data.summary.conflicts
+                  .map((c) => {
+                    if (typeof c === "string") return c;
+                    const path = c.path || "unknown";
+                    const agents = c.agents?.length ? ` (${c.agents.join(", ")})` : "";
+                    return `${path}${agents}`;
+                  })
+                  .join(", ")}
               </div>
             )}
           {(summaryQuery.data.summary?.text || summaryQuery.data.text) && (
@@ -316,6 +334,9 @@ export function SessionSummaryAndEventsPanel({
         const qualityLabel =
           latestHandoffQuery.data.quality?.status ??
           latestHandoffQuery.data.quality?.grade;
+        const handoffStatus = latestHandoff?.Status ?? latestHandoff?.status;
+        const handoffGoal = latestHandoff?.Goal ?? latestHandoff?.goal;
+        const handoffNow = latestHandoff?.Now ?? latestHandoff?.now;
         return (
           <div
             data-testid="latest-handoff-snapshot"
@@ -323,7 +344,7 @@ export function SessionSummaryAndEventsPanel({
           >
             <div className="font-semibold text-gray-900 dark:text-white">
               Latest Handoff ({latestHandoffQuery.data.session})
-              {latestHandoff?.status ? ` · ${latestHandoff.status}` : ""}
+              {handoffStatus ? ` · ${handoffStatus}` : ""}
               {qualityLabel
                 ? ` · Quality ${qualityLabel}${
                     typeof latestHandoffQuery.data.quality?.score === "number"
@@ -335,8 +356,8 @@ export function SessionSummaryAndEventsPanel({
             {latestHandoff ? (
               <div className="space-y-1 text-gray-700 dark:text-gray-300">
                 <div>
-                  <strong>Goal:</strong> {latestHandoff.goal || "—"} ·{" "}
-                  <strong>Now:</strong> {latestHandoff.now || "—"}
+                  <strong>Goal:</strong> {handoffGoal || "—"} ·{" "}
+                  <strong>Now:</strong> {handoffNow || "—"}
                 </div>
                 {latestPath && (
                   <div className="font-mono text-[11px] text-gray-500 dark:text-gray-400">

@@ -13,8 +13,8 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/sqliteutil"
 )
 
-// testStore creates a test store with in-memory SQLite and runs migrations.
-func testStore(t *testing.T) *Store {
+// testFreshMemoryStore creates a fresh in-memory SQLite store and runs all migrations.
+func testFreshMemoryStore(t *testing.T) *Store {
 	t.Helper()
 
 	// Use in-memory SQLite for tests - no WAL mode needed
@@ -35,6 +35,27 @@ func testStore(t *testing.T) *Store {
 	}
 
 	return store
+}
+
+// testStore creates a single-connection test store seeded from the cached migrated schema image.
+func testStore(t *testing.T) *Store {
+	t.Helper()
+
+	dbPath := filepath.Join(t.TempDir(), "state.db")
+	if err := os.WriteFile(dbPath, migratedFileDBBytes(t), 0o600); err != nil {
+		t.Fatalf("write seeded db: %v", err)
+	}
+	db, err := sql.Open(sqliteutil.DriverName, sqliteutil.FileDSN(dbPath, "foreign_keys(1)", "synchronous(OFF)", "temp_store(MEMORY)"))
+	if err != nil {
+		t.Fatalf("Open seeded db error: %v", err)
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	t.Cleanup(func() {
+		_ = db.Close()
+	})
+
+	return &Store{db: db, path: dbPath}
 }
 
 func TestOpenMemoryStore(t *testing.T) {
@@ -244,6 +265,7 @@ func TestOpenDefaultRespectsNTMConfigPath(t *testing.T) {
 }
 
 func TestOpenCustomPath(t *testing.T) {
+	t.Parallel()
 	tmpDir := t.TempDir()
 	customPath := filepath.Join(tmpDir, "custom", "db.sqlite")
 
@@ -264,7 +286,8 @@ func TestOpenCustomPath(t *testing.T) {
 }
 
 func TestMigrate(t *testing.T) {
-	store := testStore(t)
+	t.Parallel()
+	store := testFreshMemoryStore(t)
 
 	// First, let's see what tables actually exist
 	rows, err := store.db.Query("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
@@ -299,6 +322,7 @@ func TestMigrate(t *testing.T) {
 }
 
 func TestTransaction(t *testing.T) {
+	t.Parallel()
 	store := testStore(t)
 
 	// Create a session within a transaction
@@ -333,6 +357,7 @@ func TestTransaction(t *testing.T) {
 }
 
 func TestTransactionRollback(t *testing.T) {
+	t.Parallel()
 	store := testStore(t)
 
 	sess := &Session{
@@ -368,6 +393,7 @@ func TestTransactionRollback(t *testing.T) {
 }
 
 func TestTransactionRollbackOnPanic(t *testing.T) {
+	t.Parallel()
 	store := testStore(t)
 
 	sess := &Session{
@@ -419,6 +445,7 @@ func TestTransactionRollbackOnPanic(t *testing.T) {
 // ======================
 
 func TestSessionCRUD(t *testing.T) {
+	t.Parallel()
 	store := testStore(t)
 
 	sess := &Session{
@@ -472,6 +499,7 @@ func TestSessionCRUD(t *testing.T) {
 }
 
 func TestGetSessionNotFound(t *testing.T) {
+	t.Parallel()
 	store := testStore(t)
 
 	got, err := store.GetSession("nonexistent")
@@ -484,6 +512,7 @@ func TestGetSessionNotFound(t *testing.T) {
 }
 
 func TestListSessions(t *testing.T) {
+	t.Parallel()
 	store := testStore(t)
 
 	// Create test sessions
@@ -526,6 +555,7 @@ func TestListSessions(t *testing.T) {
 }
 
 func TestUpdateSessionNotFound(t *testing.T) {
+	t.Parallel()
 	store := testStore(t)
 
 	sess := &Session{
@@ -545,6 +575,7 @@ func TestUpdateSessionNotFound(t *testing.T) {
 }
 
 func TestDeleteSessionNotFound(t *testing.T) {
+	t.Parallel()
 	store := testStore(t)
 
 	err := store.DeleteSession("nonexistent")
@@ -561,6 +592,7 @@ func TestDeleteSessionNotFound(t *testing.T) {
 // ======================
 
 func TestAgentCRUD(t *testing.T) {
+	t.Parallel()
 	store := testStore(t)
 
 	// Create session first (foreign key)
@@ -622,6 +654,7 @@ func TestAgentCRUD(t *testing.T) {
 }
 
 func TestListAgents(t *testing.T) {
+	t.Parallel()
 	store := testStore(t)
 
 	sess := &Session{
@@ -656,6 +689,7 @@ func TestListAgents(t *testing.T) {
 // ======================
 
 func TestTaskCRUD(t *testing.T) {
+	t.Parallel()
 	store := testStore(t)
 
 	sess := &Session{
@@ -725,6 +759,7 @@ func TestTaskCRUD(t *testing.T) {
 }
 
 func TestListTasks(t *testing.T) {
+	t.Parallel()
 	store := testStore(t)
 
 	sess := &Session{
@@ -779,6 +814,7 @@ func TestListTasks(t *testing.T) {
 // ======================
 
 func TestReservationCRUD(t *testing.T) {
+	t.Parallel()
 	store := testStore(t)
 
 	sess := &Session{
@@ -837,6 +873,7 @@ func TestReservationCRUD(t *testing.T) {
 }
 
 func TestListReservations(t *testing.T) {
+	t.Parallel()
 	store := testStore(t)
 
 	sess := &Session{
@@ -902,6 +939,7 @@ func TestListReservations(t *testing.T) {
 }
 
 func TestFindConflicts(t *testing.T) {
+	t.Parallel()
 	store := testStore(t)
 
 	sess := &Session{
@@ -956,6 +994,7 @@ func TestFindConflicts(t *testing.T) {
 // ======================
 
 func TestApprovalCRUD(t *testing.T) {
+	t.Parallel()
 	store := testStore(t)
 
 	appr := &Approval{
@@ -1000,6 +1039,7 @@ func TestApprovalCRUD(t *testing.T) {
 }
 
 func TestListPendingApprovals(t *testing.T) {
+	t.Parallel()
 	store := testStore(t)
 
 	now := time.Now().UTC()
@@ -1028,6 +1068,7 @@ func TestListPendingApprovals(t *testing.T) {
 // ======================
 
 func TestToolHealthUpsert(t *testing.T) {
+	t.Parallel()
 	store := testStore(t)
 
 	now := time.Now()
@@ -1065,6 +1106,7 @@ func TestToolHealthUpsert(t *testing.T) {
 }
 
 func TestListToolHealth(t *testing.T) {
+	t.Parallel()
 	store := testStore(t)
 
 	tools := []*ToolHealth{
@@ -1092,6 +1134,7 @@ func TestListToolHealth(t *testing.T) {
 // ======================
 
 func TestContextPackCRUD(t *testing.T) {
+	t.Parallel()
 	store := testStore(t)
 
 	cp := &ContextPack{
@@ -1125,6 +1168,7 @@ func TestContextPackCRUD(t *testing.T) {
 // ======================
 
 func TestEventLogCRUD(t *testing.T) {
+	t.Parallel()
 	store := testStore(t)
 
 	sess := &Session{
@@ -1161,6 +1205,7 @@ func TestEventLogCRUD(t *testing.T) {
 }
 
 func TestReplayEvents(t *testing.T) {
+	t.Parallel()
 	store := testStore(t)
 
 	sess := &Session{
@@ -1198,6 +1243,7 @@ func TestReplayEvents(t *testing.T) {
 }
 
 func TestReplayEvents_HandlerMayWriteToStore(t *testing.T) {
+	t.Parallel()
 	store := testStore(t)
 
 	sess := &Session{
@@ -1293,7 +1339,8 @@ func TestReadMigrationNotFound(t *testing.T) {
 }
 
 func TestApplyMigrationsIdempotent(t *testing.T) {
-	store := testStore(t)
+	t.Parallel()
+	store := testFreshMemoryStore(t)
 
 	// Migrate is already called in testStore, call again to test idempotency
 	if err := store.Migrate(); err != nil {
@@ -1388,6 +1435,7 @@ func TestBeadStatusConstants(t *testing.T) {
 // ======================
 
 func TestBeadHistoryCRUD(t *testing.T) {
+	t.Parallel()
 	store := testStore(t)
 
 	sess := &Session{
@@ -1462,6 +1510,7 @@ func TestBeadHistoryCRUD(t *testing.T) {
 }
 
 func TestGetLatestBeadStatus(t *testing.T) {
+	t.Parallel()
 	store := testStore(t)
 
 	sess := &Session{
@@ -1502,6 +1551,7 @@ func TestGetLatestBeadStatus(t *testing.T) {
 }
 
 func TestGetLatestBeadStatusNotFound(t *testing.T) {
+	t.Parallel()
 	store := testStore(t)
 
 	latest, err := store.GetLatestBeadStatus("nonexistent-bead")
@@ -1514,6 +1564,7 @@ func TestGetLatestBeadStatusNotFound(t *testing.T) {
 }
 
 func TestGetBeadHistoryBySession(t *testing.T) {
+	t.Parallel()
 	store := testStore(t)
 
 	sess := &Session{
@@ -1548,6 +1599,7 @@ func TestGetBeadHistoryBySession(t *testing.T) {
 }
 
 func TestGetBeadHistoryByStatus(t *testing.T) {
+	t.Parallel()
 	store := testStore(t)
 
 	sess := &Session{
@@ -1582,6 +1634,7 @@ func TestGetBeadHistoryByStatus(t *testing.T) {
 }
 
 func TestCountBeadTransitions(t *testing.T) {
+	t.Parallel()
 	store := testStore(t)
 
 	// Record 5 transitions for a bead (no session_id needed)
@@ -1606,6 +1659,7 @@ func TestCountBeadTransitions(t *testing.T) {
 }
 
 func TestGetBeadHistoryStats(t *testing.T) {
+	t.Parallel()
 	store := testStore(t)
 
 	// Create diverse history entries (no session_id to avoid FK issues)
@@ -1677,6 +1731,7 @@ func TestStoreDB(t *testing.T) {
 }
 
 func TestRunGCPrunesStaleRuntimeData(t *testing.T) {
+	t.Parallel()
 	store := testStore(t)
 	now := time.Now().UTC()
 	staleAfter := now.Add(-10 * time.Minute)
@@ -1893,6 +1948,7 @@ func TestRunGCPrunesStaleRuntimeData(t *testing.T) {
 }
 
 func TestCreateOrUpdateIncidentDeduplicatesByFingerprint(t *testing.T) {
+	t.Parallel()
 	store := testStore(t)
 	now := time.Now().UTC()
 
@@ -1962,6 +2018,7 @@ func TestCreateOrUpdateIncidentDeduplicatesByFingerprint(t *testing.T) {
 }
 
 func TestAttentionReplayQueriesByIncidentAndTimeRange(t *testing.T) {
+	t.Parallel()
 	store := testStore(t)
 	now := time.Now().UTC().Truncate(time.Second)
 
@@ -2043,6 +2100,7 @@ func TestAttentionReplayQueriesByIncidentAndTimeRange(t *testing.T) {
 }
 
 func TestGetAttentionReplayWindowWithEvents(t *testing.T) {
+	t.Parallel()
 	store := testStore(t)
 	now := time.Now().UTC().Truncate(time.Second)
 	for _, ts := range []time.Time{now.Add(-time.Minute), now} {
@@ -2072,7 +2130,11 @@ func TestGetAttentionReplayWindowWithEvents(t *testing.T) {
 }
 
 func TestCreateOrUpdateIncidentConcurrentFileStores(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "state.db")
+	if err := os.WriteFile(dbPath, migratedFileDBBytes(t), 0o600); err != nil {
+		t.Fatalf("write seeded db: %v", err)
+	}
 	stores := make([]*Store, 2)
 	for i := range stores {
 		store, err := Open(dbPath)
@@ -2128,6 +2190,7 @@ func TestCreateOrUpdateIncidentConcurrentFileStores(t *testing.T) {
 }
 
 func TestCreateOrUpdateIncidentReopensRecentlyResolvedFingerprint(t *testing.T) {
+	t.Parallel()
 	store := testStore(t)
 	now := time.Now().UTC()
 
@@ -2177,6 +2240,7 @@ func TestCreateOrUpdateIncidentReopensRecentlyResolvedFingerprint(t *testing.T) 
 }
 
 func TestCreateOrUpdateIncidentCreatesNewRowAfterResolvedWindow(t *testing.T) {
+	t.Parallel()
 	store := testStore(t)
 	now := time.Now().UTC()
 
@@ -2221,6 +2285,7 @@ func TestCreateOrUpdateIncidentCreatesNewRowAfterResolvedWindow(t *testing.T) {
 }
 
 func TestListIncidentsFilteringOrderingAndLimit(t *testing.T) {
+	t.Parallel()
 	store := testStore(t)
 	now := time.Now().UTC().Truncate(time.Second)
 
@@ -2321,6 +2386,7 @@ func TestListIncidentsFilteringOrderingAndLimit(t *testing.T) {
 }
 
 func TestRobotWaitHandleCancellationLifecycle(t *testing.T) {
+	t.Parallel()
 	store := testStore(t)
 	now := time.Now().UTC()
 	handle := &RobotWaitHandle{ID: "wait-1", SessionName: "project", CreatedAt: now}

@@ -342,4 +342,13 @@ func TestResolveKey_OSKeyringAndHeadlessFallback(t *testing.T) {
 	if _, err := ResolveKey(KeyConfig{KeySource: "keyring", KeyFormat: "hex"}); err == nil {
 		t.Fatal("expected fail-closed error when OS keyring and fallbacks are empty")
 	}
+
+	// 4. Rejects group/world-readable key files.
+	worldReadableKey := filepath.Join(t.TempDir(), "insecure.key")
+	if err := os.WriteFile(worldReadableKey, []byte(hexKey+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ResolveKey(KeyConfig{KeySource: "file", KeyFile: worldReadableKey, KeyFormat: "hex"}); err == nil {
+		t.Fatal("expected error for world-readable 0644 encryption key file")
+	}
 }

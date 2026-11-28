@@ -3,7 +3,6 @@ package state
 import (
 	"context"
 	"errors"
-	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -11,16 +10,7 @@ import (
 
 func workSnapshotTestStore(t *testing.T) (*Store, string) {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "state.db")
-	store, err := Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
-	if err := store.Migrate(); err != nil {
-		t.Fatal(err)
-	}
-	return store, path
+	return openSeededFileStore(t, "state.db")
 }
 func snapshotForTest(t *testing.T, project, payload string, at time.Time) *RuntimeWorkSnapshot {
 	t.Helper()
@@ -35,6 +25,7 @@ func publishSnapshotForTest(store *Store, snapshot *RuntimeWorkSnapshot) error {
 }
 
 func TestRuntimeWorkSnapshotSurvivesReopenAndSeparatesProjects(t *testing.T) {
+	t.Parallel()
 	store, path := workSnapshotTestStore(t)
 	now := time.Now().UTC()
 	first := snapshotForTest(t, t.TempDir(), `{"ready":[]}`, now)
@@ -64,6 +55,7 @@ func TestRuntimeWorkSnapshotSurvivesReopenAndSeparatesProjects(t *testing.T) {
 }
 
 func TestRuntimeWorkSnapshotPublicationIsAtomic(t *testing.T) {
+	t.Parallel()
 	store, _ := workSnapshotTestStore(t)
 	ctx := context.Background()
 	project := t.TempDir()
@@ -100,6 +92,7 @@ func TestRuntimeWorkSnapshotPublicationIsAtomic(t *testing.T) {
 }
 
 func TestRuntimeWorkSnapshotRejectsOldAndConflictingPublication(t *testing.T) {
+	t.Parallel()
 	store, _ := workSnapshotTestStore(t)
 	ctx := context.Background()
 	project := t.TempDir()
@@ -134,6 +127,7 @@ func TestRuntimeWorkSnapshotRejectsOldAndConflictingPublication(t *testing.T) {
 }
 
 func TestRuntimeWorkSnapshotConcurrentConnectionsKeepNewest(t *testing.T) {
+	t.Parallel()
 	store, path := workSnapshotTestStore(t)
 	project := t.TempDir()
 	now := time.Now().UTC()
@@ -178,6 +172,7 @@ func TestRuntimeWorkSnapshotConcurrentConnectionsKeepNewest(t *testing.T) {
 }
 
 func TestRuntimeWorkSnapshotDetectsTampering(t *testing.T) {
+	t.Parallel()
 	store, _ := workSnapshotTestStore(t)
 	ctx := context.Background()
 	project := t.TempDir()
@@ -194,6 +189,7 @@ func TestRuntimeWorkSnapshotDetectsTampering(t *testing.T) {
 }
 
 func TestRuntimeWorkSnapshotValidationAndCancellation(t *testing.T) {
+	t.Parallel()
 	store, _ := workSnapshotTestStore(t)
 	project := t.TempDir()
 	now := time.Now().UTC()
@@ -238,6 +234,7 @@ func TestRuntimeWorkSnapshotValidationAndCancellation(t *testing.T) {
 }
 
 func TestRuntimeWorkSnapshotPrunesOnlyExpiredProjects(t *testing.T) {
+	t.Parallel()
 	store, _ := workSnapshotTestStore(t)
 	now := time.Now().UTC()
 	old := snapshotForTest(t, t.TempDir(), "old", now.Add(-10*time.Minute))
@@ -265,6 +262,7 @@ func TestRuntimeWorkSnapshotPrunesOnlyExpiredProjects(t *testing.T) {
 }
 
 func TestRuntimeWorkSnapshotReadBudgetIncludesStoreContention(t *testing.T) {
+	t.Parallel()
 	store, _ := workSnapshotTestStore(t)
 	project := t.TempDir()
 	for _, generationRead := range []bool{false, true} {

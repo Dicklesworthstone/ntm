@@ -692,3 +692,47 @@ func trackerEventsForTest(tr *TimelineTracker, since time.Time) []AgentEvent {
 func (s TimelineState) IsTerminal() bool {
 	return s == TimelineStopped || s == TimelineError
 }
+
+func TestTimelineTracker_MarkerCapAndPruneCompactsBackingArray(t *testing.T) {
+	t.Parallel()
+	tracker := NewTimelineTracker(&TimelineConfig{
+		MaxEventsPerAgent: 5,
+		RetentionDuration: time.Hour,
+		PruneInterval:     0,
+	})
+	defer stopTrackerForTest(tracker)
+
+	now := time.Now()
+	for i := 0; i < 8; i++ {
+		tracker.AddMarker(TimelineMarker{
+			SessionID: "sess",
+			AgentID:   "cc_1",
+			Type:      MarkerPrompt,
+			Timestamp: now.Add(time.Duration(i-5) * time.Hour),
+			Message:   "marker",
+		})
+	}
+	tracker.mu.RLock()
+	if len(tracker.markers) != 5 {
+		tracker.mu.RUnlock()
+		t.Fatalf("len(markers) = %d, want cap 5", len(tracker.markers))
+	}
+	tracker.mu.RUnlock()
+
+	pruned := tracker.PruneMarkers()
+	if pruned != 2 {
+		t.Fatalf("PruneMarkers() = %d, want 2", pruned)
+	}
+	tracker.mu.RLock()
+	defer tracker.mu.RUnlock()
+	if len(tracker.markers) != 3 {
+		t.Fatalf("len(markers) after prune = %d, want 3", len(tracker.markers))
+	}
+	// Verify backing array slots beyond len were zeroed.
+	full := tracker.markers[:cap(tracker.markers)]
+	for i := len(tracker.markers); i < len(full); i++ {
+		if full[i].Message != "" || full[i].ID != "" {
+			t.Fatalf("evicted backing-array slot %d not cleared: %+v", i, full[i])
+		}
+	}
+}

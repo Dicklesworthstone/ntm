@@ -2,21 +2,23 @@ package state
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
 )
 
 func TestApprovalSLBLinkIsDurableImmutableAndKeepsCorrelation(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "state.db")
+	if err := os.WriteFile(path, migratedFileDBBytes(t), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	store, err := Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { store.Close() })
-	if err := store.Migrate(); err != nil {
-		t.Fatal(err)
-	}
 	ctx := context.Background()
 	create := func(id, correlation string, slb bool) {
 		t.Helper()

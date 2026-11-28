@@ -609,6 +609,9 @@ func TestInjectSwarmWithContext(t *testing.T) {
 	if result == nil {
 		t.Fatal("expected non-nil result")
 	}
+	if result.Failed != 2 || result.Successful != 0 {
+		t.Fatalf("expected fail-closed targeting failure for 2 panes, got %+v", result)
+	}
 }
 
 // TestPromptInjector_StaggeredDeliveryTiming tests the timing of staggered delivery.

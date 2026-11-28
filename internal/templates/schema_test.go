@@ -1,6 +1,7 @@
 package templates
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -812,5 +813,90 @@ spec:
 	}
 	if err := bad.Validate(); err == nil {
 		t.Fatal("expected Validate() error for negative opencode count")
+	}
+}
+
+func TestSessionTemplateLoader_RejectsTraversalAndSymlinkEscape(t *testing.T) {
+	tmp := t.TempDir()
+	outside := filepath.Join(tmp, "outside.yaml")
+	outsideBody := []byte(`apiVersion: v1
+kind: SessionTemplate
+metadata:
+  name: outside
+spec:
+  agents:
+    claude:
+      count: 1
+`)
+	if err := os.WriteFile(outside, outsideBody, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	projectRoot := filepath.Join(tmp, "project")
+	tmplDir := filepath.Join(projectRoot, ".ntm", "templates")
+	if err := os.MkdirAll(tmplDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	childBody := []byte(`apiVersion: v1
+kind: SessionTemplate
+metadata:
+  name: escaped-child
+  extends: ../../../outside
+spec:
+  agents:
+    codex:
+      count: 1
+`)
+	if err := os.WriteFile(filepath.Join(tmplDir, "escaped-child.yaml"), childBody, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	loader := &SessionTemplateLoader{
+		projectDir: tmplDir,
+		userDir:    filepath.Join(tmp, "empty-user"),
+	}
+	if _, err := loader.Load("escaped-child"); err == nil {
+		t.Fatal("expected extends traversal outside template dir to fail")
+	}
+
+	if err := os.Symlink(outside, filepath.Join(tmplDir, "linked.yaml")); err == nil {
+		if _, err := loader.Load("linked"); err == nil {
+			t.Fatal("expected symlink escaping template dir to fail on Load")
+		}
+		if _, err := loader.List(); err == nil {
+			t.Fatal("expected symlink escaping template dir to fail on List")
+		}
+	}
+}
+
+func TestSessionTemplate_JSONSnakeCase(t *testing.T) {
+	userPane := true
+	tmpl := SessionTemplate{
+		APIVersion: "v1",
+		Kind:       "SessionTemplate",
+		Metadata:   SessionTemplateMetadata{Name: "demo"},
+		Spec: SessionTemplateSpec{
+			Agents: AgentsSpec{
+				Grok:     &AgentTypeSpec{Count: 1, Model: "grok-3"},
+				UserPane: &userPane,
+			},
+			Beads: BeadsSpec{AutoAssign: true},
+		},
+	}
+	raw, err := json.Marshal(tmpl)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	s := string(raw)
+	for _, want := range []string{`"api_version":"v1"`, `"user_pane":true`, `"auto_assign":true`, `"grok":{`} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("SessionTemplate JSON missing %s: %s", want, s)
+		}
+	}
+	for _, bad := range []string{`"APIVersion"`, `"UserPane"`, `"AutoAssign"`, `"Grok"`} {
+		if strings.Contains(s, bad) {
+			t.Fatalf("SessionTemplate JSON leaked PascalCase key %s: %s", bad, s)
+		}
 	}
 }

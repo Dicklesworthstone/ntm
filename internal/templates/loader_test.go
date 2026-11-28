@@ -111,3 +111,43 @@ func TestNewLoader_IgnoresTemplateDirTraversal(t *testing.T) {
 		t.Fatalf("expected %s, got %s", expectedPath, gotPath)
 	}
 }
+
+func TestLoader_RejectsSymlinkEscapeAndAllowsLeadingDotDotFilename(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	outside := t.TempDir()
+
+	secretFile := filepath.Join(outside, "secret.md")
+	if err := os.WriteFile(secretFile, []byte("secret body\n"), 0o600); err != nil {
+		t.Fatalf("write outside file: %v", err)
+	}
+	linkPath := filepath.Join(dir, "escaped.md")
+	if err := os.Symlink(secretFile, linkPath); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	loader := &Loader{projectDir: dir}
+	if _, err := loader.Load("escaped"); err == nil {
+		t.Fatal("Load accepted symlink escaping template directory")
+	}
+	if _, err := loader.List(); err == nil {
+		t.Fatal("List accepted symlink escaping template directory")
+	}
+
+	// Remove the escaping symlink and verify a legitimate file whose name starts
+	// with ".." (e.g. "..notes.md") is NOT falsely rejected as path traversal.
+	if err := os.Remove(linkPath); err != nil {
+		t.Fatalf("remove test symlink: %v", err)
+	}
+	dotdotName := filepath.Join(dir, "..notes.md")
+	if err := os.WriteFile(dotdotName, []byte("notes body\n"), 0o600); err != nil {
+		t.Fatalf("write ..notes.md: %v", err)
+	}
+	tmpl, err := loader.Load("..notes")
+	if err != nil {
+		t.Fatalf("Load(..notes) falsely rejected safe filename: %v", err)
+	}
+	if tmpl.Body != "notes body" {
+		t.Fatalf("Load(..notes) body=%q, want %q", tmpl.Body, "notes body")
+	}
+}

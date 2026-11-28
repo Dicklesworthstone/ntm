@@ -650,10 +650,10 @@ func GetGraphPositionsBatch(dir string, issueIDs []string) (map[string]*GraphPos
 
 // HealthSummary returns a brief project health summary
 type HealthSummary struct {
-	DriftStatus     DriftStatus
-	DriftMessage    string
-	TopBottleneck   string
-	BottleneckCount int
+	DriftStatus     DriftStatus `json:"drift_status"`
+	DriftMessage    string      `json:"drift_message,omitempty"`
+	TopBottleneck   string      `json:"top_bottleneck,omitempty"`
+	BottleneckCount int         `json:"bottleneck_count"`
 }
 
 // GetHealthSummary returns a quick project health check

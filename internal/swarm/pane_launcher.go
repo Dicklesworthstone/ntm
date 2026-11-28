@@ -489,12 +489,12 @@ func (pl *PaneLauncher) LaunchSwarm(ctx context.Context, plan *SwarmPlan, stagge
 
 	isFirstSession := true
 	for _, sessionSpec := range plan.Sessions {
-		if !isFirstSession && staggerDelay > 0 {
+		if stagger := capSwarmDelay(pl.tmuxClient(), staggerDelay); !isFirstSession && stagger > 0 {
 			select {
 			case <-ctx.Done():
 				result.Duration = time.Since(start)
 				return result, ctx.Err()
-			case <-time.After(staggerDelay):
+			case <-time.After(stagger):
 			}
 		}
 
@@ -526,10 +526,10 @@ func (pl *PaneLauncher) LaunchSwarm(ctx context.Context, plan *SwarmPlan, stagge
 	return result, nil
 }
 
-// GetPaneTarget formats the tmux target string for a pane.
-// Uses the format "session:window.pane" where window is typically 1.
-func GetPaneTarget(sessionName string, paneIndex int) string {
-	return formatPaneTarget(sessionName, paneIndex)
+// GetPaneTargetWithWindow formats the tmux target string "session:window.pane"
+// using the pane's explicit window index rather than guessing window 1.
+func GetPaneTargetWithWindow(sessionName string, windowIndex, paneIndex int) string {
+	return formatPaneTargetWithWindow(sessionName, windowIndex, paneIndex)
 }
 
 // ValidateProjectPath checks if a project path exists and is a directory.

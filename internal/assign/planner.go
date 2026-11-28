@@ -171,20 +171,60 @@ func InferTaskType(title string) TaskType {
 	return TaskTask
 }
 
+func canonicalPlannerAgentName(agentType string) string {
+	switch agent.AgentType(agentType).Canonical() {
+	case agent.AgentTypeClaudeCode:
+		return "claude"
+	case agent.AgentTypeCodex:
+		return "codex"
+	case agent.AgentTypeGemini:
+		return "gemini"
+	case agent.AgentTypeAntigravity:
+		return "antigravity"
+	case agent.AgentTypeGrok:
+		return "grok"
+	case agent.AgentTypeOmp:
+		return "omp"
+	case agent.AgentTypePi:
+		return "pi"
+	case agent.AgentTypeOpencode:
+		return "oc"
+	case agent.AgentTypeCursor:
+		return "cursor"
+	case agent.AgentTypeWindsurf:
+		return "windsurf"
+	case agent.AgentTypeAider:
+		return "aider"
+	case agent.AgentTypeOllama:
+		return "ollama"
+	default:
+		return strings.ToLower(strings.TrimSpace(agentType))
+	}
+}
+
 // CalculateMatchConfidence scores how well agentType matches a bead under the
 // requested assignment strategy.
 func CalculateMatchConfidence(agentType, beadTitle, priority, strategy string) float64 {
 	baseConfidence := 0.7
 	taskType := string(InferTaskType(beadTitle))
+	canonical := canonicalPlannerAgentName(agentType)
 
 	strengths := map[string]map[string]float64{
-		"claude": {"analysis": 0.9, "refactor": 0.9, "documentation": 0.8, "feature": 0.8, "bug": 0.7},
-		"codex":  {"feature": 0.9, "bug": 0.8, "task": 0.8, "refactor": 0.6},
-		"gemini": {"documentation": 0.9, "analysis": 0.8, "feature": 0.8},
-		"omp":    {"analysis": 0.8, "refactor": 0.75, "documentation": 0.75, "feature": 0.85, "bug": 0.75, "task": 0.75},
+		"claude":      {"analysis": 0.9, "refactor": 0.9, "documentation": 0.8, "feature": 0.8, "bug": 0.7},
+		"codex":       {"feature": 0.9, "bug": 0.8, "task": 0.8, "refactor": 0.6},
+		"gemini":      {"documentation": 0.9, "analysis": 0.8, "feature": 0.8},
+		"antigravity": {"analysis": 0.9, "refactor": 0.85, "feature": 0.85, "bug": 0.8, "documentation": 0.85},
+		"grok":        {"analysis": 0.85, "feature": 0.8, "bug": 0.8, "refactor": 0.75},
+		"omp":         {"analysis": 0.8, "refactor": 0.75, "documentation": 0.75, "feature": 0.85, "bug": 0.75, "task": 0.75},
+		"pi":          {"feature": 0.85, "bug": 0.8, "refactor": 0.8, "analysis": 0.8, "task": 0.75},
+		"oc":          {"feature": 0.8, "bug": 0.8, "refactor": 0.75, "task": 0.75},
+		"cursor":      {"feature": 0.8, "refactor": 0.8, "bug": 0.75},
+		"windsurf":    {"feature": 0.8, "refactor": 0.75, "bug": 0.75},
+		"aider":       {"refactor": 0.85, "bug": 0.8, "feature": 0.75},
+		"ollama":      {"task": 0.75, "documentation": 0.75, "bug": 0.7},
 	}
 
-	if agentStrengths, ok := strengths[agentType]; ok {
+	if agentStrengths, ok := strengths[canonical]; ok {
 		if strength, ok := agentStrengths[taskType]; ok {
 			baseConfidence = strength
 		}
@@ -209,13 +249,21 @@ func BuildReasoning(agentType, beadTitle, priorityStr, strategy string) string {
 
 	title := strings.ToLower(beadTitle)
 	priority := ParsePriorityString(priorityStr)
+	canonical := canonicalPlannerAgentName(agentType)
 
-	if agentType == "claude" && (strings.Contains(title, "refactor") || strings.Contains(title, "analyze")) {
+	switch {
+	case canonical == "claude" && (strings.Contains(title, "refactor") || strings.Contains(title, "analyze")):
 		reasons = append(reasons, "Claude excels at analysis/refactoring")
-	} else if agentType == "codex" && (strings.Contains(title, "feature") || strings.Contains(title, "implement")) {
+	case canonical == "codex" && (strings.Contains(title, "feature") || strings.Contains(title, "implement")):
 		reasons = append(reasons, "Codex excels at implementations")
-	} else if agentType == "gemini" && strings.Contains(title, "doc") {
+	case canonical == "gemini" && strings.Contains(title, "doc"):
 		reasons = append(reasons, "Gemini excels at documentation")
+	case canonical == "antigravity" && (strings.Contains(title, "analyze") || strings.Contains(title, "refactor") || strings.Contains(title, "feature")):
+		reasons = append(reasons, "Antigravity excels at multi-step analysis and implementation")
+	case canonical == "grok" && (strings.Contains(title, "analyze") || strings.Contains(title, "bug") || strings.Contains(title, "fix")):
+		reasons = append(reasons, "Grok excels at rapid analysis and bug triage")
+	case (canonical == "omp" || canonical == "pi") && (strings.Contains(title, "feature") || strings.Contains(title, "implement") || strings.Contains(title, "fix")):
+		reasons = append(reasons, fmt.Sprintf("%s excels at iterative coding workflows", strings.ToUpper(canonical)))
 	}
 
 	switch priority {

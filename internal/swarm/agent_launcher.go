@@ -67,16 +67,6 @@ type agentLauncherTmux interface {
 	GetPanes(session string) ([]tmux.Pane, error)
 }
 
-// formatPaneTarget formats a target string for tmux send-keys.
-// It resolves the first window index of the session.
-func formatPaneTarget(session string, pane int) string {
-	firstWin, err := tmux.GetFirstWindow(session)
-	if err != nil {
-		firstWin = 1 // fallback
-	}
-	return fmt.Sprintf("%s:%d.%d", session, firstWin, pane)
-}
-
 type tmuxContextRunner interface {
 	RunContext(ctx context.Context, args ...string) (string, error)
 }
@@ -257,7 +247,27 @@ type LaunchCommand struct {
 	AgentType string   `json:"agent_type"`
 }
 
+func isValidShellEnvVarName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if i == 0 {
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_') {
+				return false
+			}
+		} else if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
 // ToShellCommand converts the launch command to a shell command string for tmux.
+// Binary may contain a rendered command template (e.g. "claude --model 'opus'"),
+// so Binary and pre-quoted Args are preserved verbatim while envPrefix validates
+// env key names and quotes values.
 func (lc LaunchCommand) ToShellCommand() string {
 	result := lc.envPrefix() + lc.Binary
 	for _, arg := range lc.Args {
@@ -285,9 +295,9 @@ func (lc LaunchCommand) envPrefix() string {
 	assignments := make([]string, 0, len(lc.Env))
 	for _, entry := range lc.Env {
 		name, value, found := strings.Cut(entry, "=")
-		if !found || name == "" {
-			// Not a KEY=VALUE assignment; passing it through would corrupt the
-			// command line.
+		if !found || !isValidShellEnvVarName(name) {
+			// Not a valid KEY=VALUE assignment; passing it through would corrupt
+			// or inject into the command line.
 			continue
 		}
 		assignments = append(assignments, name+"="+tmux.ShellQuote(value))

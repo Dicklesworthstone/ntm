@@ -313,11 +313,11 @@ export function SwarmOrchestrationWorkbench({
                 <span>·</span>
                 <span>
                   Recommendations:{" "}
-                  <strong>{assignResult.recommendations.length}</strong>
+                  <strong>{(assignResult.recommendations ?? []).length}</strong>
                 </span>
               </div>
 
-              {assignResult.recommendations.map((rec) => (
+              {(assignResult.recommendations ?? []).map((rec) => (
                 <div
                   key={`${rec.pane_id}-${rec.assign_bead}`}
                   className="rounded border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 p-2.5 space-y-1"

@@ -5,6 +5,7 @@ import (
 	"embed"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -128,24 +129,28 @@ func (l *Loader) LoadAll() ([]WorkflowTemplate, error) {
 		workflows[w.Name] = w
 	}
 
-	// 2. Load user workflows
-	userDir := filepath.Join(l.UserConfigDir, "workflows")
-	if userWorkflows, err := loadFromDir(userDir, "user"); err == nil {
-		for _, w := range userWorkflows {
-			workflows[w.Name] = w
+	// 2. Load user workflows (allow user-owned dotfiles symlinks; enforce regular-file size cap)
+	if strings.TrimSpace(l.UserConfigDir) != "" {
+		userDir := filepath.Join(l.UserConfigDir, "workflows")
+		if userWorkflows, err := loadFromDir("", userDir, "user"); err == nil {
+			for _, w := range userWorkflows {
+				workflows[w.Name] = w
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, err
 		}
-	} else if !os.IsNotExist(err) {
-		return nil, err
 	}
 
-	// 3. Load project workflows (highest priority)
-	projectDir := filepath.Join(l.ProjectDir, ".ntm", "workflows")
-	if projectWorkflows, err := loadFromDir(projectDir, "project"); err == nil {
-		for _, w := range projectWorkflows {
-			workflows[w.Name] = w
+	// 3. Load project workflows (highest priority; strictly confined under ProjectDir)
+	if strings.TrimSpace(l.ProjectDir) != "" {
+		projectDir := filepath.Join(l.ProjectDir, ".ntm", "workflows")
+		if projectWorkflows, err := loadFromDir(l.ProjectDir, projectDir, "project"); err == nil {
+			for _, w := range projectWorkflows {
+				workflows[w.Name] = w
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, err
 		}
-	} else if !os.IsNotExist(err) {
-		return nil, err
 	}
 
 	// Convert map to slice, preserving reasonable order (builtins first)
@@ -174,8 +179,75 @@ func (l *Loader) LoadAll() ([]WorkflowTemplate, error) {
 	return result, nil
 }
 
-// loadFromDir loads workflow templates from a directory.
-func loadFromDir(dir, source string) ([]WorkflowTemplate, error) {
+const maxWorkflowFileBytes = 2 << 20 // 2 MiB cap for TOML workflow definitions
+
+func resolveContainedWorkflowPath(dir, candidate string) (string, error) {
+	if _, err := os.Lstat(candidate); err != nil {
+		return "", err
+	}
+	baseAbs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", err
+	}
+	baseReal, err := filepath.EvalSymlinks(baseAbs)
+	if err != nil {
+		return "", err
+	}
+	candAbs, err := filepath.Abs(candidate)
+	if err != nil {
+		return "", err
+	}
+	resolved, err := filepath.EvalSymlinks(candAbs)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", fmt.Errorf("dangling symlink %q cannot be verified under %q", candidate, dir)
+		}
+		return "", err
+	}
+	rel, err := filepath.Rel(baseReal, resolved)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("workflow path %q escapes directory %q", candidate, dir)
+	}
+	return resolved, nil
+}
+
+func readBoundedRegularFile(path string, maxBytes int64) ([]byte, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", path)
+	}
+	if info.Size() > maxBytes {
+		return nil, fmt.Errorf("%s exceeds %d-byte limit", path, maxBytes)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("%s exceeds %d-byte limit", path, maxBytes)
+	}
+	return data, nil
+}
+
+// loadFromDir loads workflow templates from dir. When rootDir is non-empty
+// (project tier), both dir and every file inside must resolve within rootDir.
+func loadFromDir(rootDir, dir, source string) ([]WorkflowTemplate, error) {
+	if _, err := os.Lstat(dir); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(rootDir) != "" {
+		if _, err := resolveContainedWorkflowPath(rootDir, dir); err != nil {
+			return nil, fmt.Errorf("resolving workflow directory %s: %w", dir, err)
+		}
+	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, err
@@ -188,8 +260,22 @@ func loadFromDir(dir, source string) ([]WorkflowTemplate, error) {
 		}
 
 		path := filepath.Join(dir, entry.Name())
-		content, err := os.ReadFile(path)
+		targetPath := path
+		if strings.TrimSpace(rootDir) != "" {
+			resolved, err := resolveContainedWorkflowPath(rootDir, path)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					continue
+				}
+				return nil, fmt.Errorf("resolving workflow %s: %w", path, err)
+			}
+			targetPath = resolved
+		}
+		content, err := readBoundedRegularFile(targetPath, maxWorkflowFileBytes)
 		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
 			return nil, fmt.Errorf("reading workflow %s: %w", path, err)
 		}
 

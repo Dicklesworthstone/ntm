@@ -1,7 +1,9 @@
 package bv
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,7 +18,13 @@ var (
 )
 
 func TestMain(m *testing.M) {
+	cleanupStubs, err := initSharedBRTestStubs()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "init shared br test stubs: %v\n", err)
+		os.Exit(1)
+	}
 	code := m.Run()
+	cleanupStubs()
 	if hermeticBVRootDir != "" {
 		_ = os.RemoveAll(hermeticBVRootDir)
 	}
@@ -173,6 +181,51 @@ func TestDriftStatusString(t *testing.T) {
 				t.Errorf("DriftStatus(%d).String() = %q, want %q", tt.status, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestHealthSummaryAndDriftStatusJSON(t *testing.T) {
+	t.Parallel()
+	summary := HealthSummary{
+		DriftStatus:     DriftWarning,
+		DriftMessage:    "minor drift",
+		TopBottleneck:   "bd-123",
+		BottleneckCount: 3,
+	}
+	raw, err := json.Marshal(summary)
+	if err != nil {
+		t.Fatalf("json.Marshal(HealthSummary): %v", err)
+	}
+	s := string(raw)
+	for _, want := range []string{`"drift_status":"warning"`, `"drift_message":"minor drift"`, `"top_bottleneck":"bd-123"`, `"bottleneck_count":3`} {
+		if !strings.Contains(s, want) {
+			t.Errorf("HealthSummary JSON = %s, want %s", s, want)
+		}
+	}
+	for _, bad := range []string{`"DriftStatus"`, `"DriftMessage"`, `"TopBottleneck"`, `"BottleneckCount"`} {
+		if strings.Contains(s, bad) {
+			t.Errorf("HealthSummary JSON leaked PascalCase key %s: %s", bad, s)
+		}
+	}
+	var decoded HealthSummary
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal(HealthSummary): %v", err)
+	}
+	if decoded != summary {
+		t.Fatalf("round-tripped HealthSummary = %+v, want %+v", decoded, summary)
+	}
+	// Legacy integer DriftStatus and "unknown" label must still unmarshal cleanly.
+	var legacy DriftStatus
+	if err := json.Unmarshal([]byte("1"), &legacy); err != nil || legacy != DriftCritical {
+		t.Fatalf("Unmarshal(1) = (%v, %v), want (DriftCritical, nil)", legacy, err)
+	}
+	var unk DriftStatus
+	if err := json.Unmarshal([]byte(`"unknown"`), &unk); err != nil || unk.String() != "unknown" {
+		t.Fatalf("Unmarshal(\"unknown\") = (%v, %v), want (unknown, nil)", unk, err)
+	}
+	nullStatus := DriftWarning
+	if err := json.Unmarshal([]byte("null"), &nullStatus); err != nil || nullStatus != DriftWarning {
+		t.Fatalf("Unmarshal(null) = (%v, %v), want (DriftWarning unchanged, nil)", nullStatus, err)
 	}
 }
 

@@ -13,23 +13,23 @@ import (
 
 // WorkflowTemplate defines a multi-agent workflow pattern.
 type WorkflowTemplate struct {
-	Name          string            `toml:"name"`
-	Description   string            `toml:"description"`
-	Agents        []WorkflowAgent   `toml:"agents"`
-	Coordination  CoordinationType  `toml:"coordination"`
-	Flow          *FlowConfig       `toml:"flow,omitempty"`
-	Routing       map[string]string `toml:"routing,omitempty"`
-	Prompts       []SetupPrompt     `toml:"prompts,omitempty"`
-	ErrorHandling *ErrorConfig      `toml:"error_handling,omitempty"`
-	Source        string            `toml:"-"` // "builtin", "user", "project" - set at load time
+	Name          string            `toml:"name" json:"name"`
+	Description   string            `toml:"description" json:"description,omitempty"`
+	Agents        []WorkflowAgent   `toml:"agents" json:"agents"`
+	Coordination  CoordinationType  `toml:"coordination" json:"coordination"`
+	Flow          *FlowConfig       `toml:"flow,omitempty" json:"flow,omitempty"`
+	Routing       map[string]string `toml:"routing,omitempty" json:"routing,omitempty"`
+	Prompts       []SetupPrompt     `toml:"prompts,omitempty" json:"prompts,omitempty"`
+	ErrorHandling *ErrorConfig      `toml:"error_handling,omitempty" json:"error_handling,omitempty"`
+	Source        string            `toml:"-" json:"source,omitempty"` // "builtin", "user", "project" - set at load time
 }
 
 // WorkflowAgent defines an agent role within a workflow.
 type WorkflowAgent struct {
-	Profile     string `toml:"profile"`
-	Role        string `toml:"role"`
-	Count       int    `toml:"count,omitempty"`
-	Description string `toml:"description,omitempty"`
+	Profile     string `toml:"profile" json:"profile"`
+	Role        string `toml:"role" json:"role"`
+	Count       int    `toml:"count,omitempty" json:"count,omitempty"`
+	Description string `toml:"description,omitempty" json:"description,omitempty"`
 }
 
 // CoordinationType specifies how agents coordinate in a workflow.
@@ -58,20 +58,20 @@ func (c CoordinationType) IsValid() bool {
 
 // FlowConfig defines the state machine for workflow progression.
 type FlowConfig struct {
-	Initial             string       `toml:"initial"`
-	Stages              []string     `toml:"stages,omitempty"`
-	Transitions         []Transition `toml:"transitions"`
-	RequireApproval     bool         `toml:"require_approval,omitempty"`
-	ApprovalMode        string       `toml:"approval_mode,omitempty"` // any, all, quorum
-	Quorum              int          `toml:"quorum,omitempty"`
-	ParallelWithinStage bool         `toml:"parallel_within_stage,omitempty"`
+	Initial             string       `toml:"initial" json:"initial"`
+	Stages              []string     `toml:"stages,omitempty" json:"stages,omitempty"`
+	Transitions         []Transition `toml:"transitions" json:"transitions"`
+	RequireApproval     bool         `toml:"require_approval,omitempty" json:"require_approval,omitempty"`
+	ApprovalMode        string       `toml:"approval_mode,omitempty" json:"approval_mode,omitempty"` // any, all, quorum
+	Quorum              int          `toml:"quorum,omitempty" json:"quorum,omitempty"`
+	ParallelWithinStage bool         `toml:"parallel_within_stage,omitempty" json:"parallel_within_stage,omitempty"`
 }
 
 // Transition defines a state change in the workflow.
 type Transition struct {
-	From    string  `toml:"from"`
-	To      string  `toml:"to"`
-	Trigger Trigger `toml:"trigger"`
+	From    string  `toml:"from" json:"from"`
+	To      string  `toml:"to" json:"to"`
+	Trigger Trigger `toml:"trigger" json:"trigger"`
 }
 
 // TriggerType specifies the kind of trigger for a transition.
@@ -102,22 +102,22 @@ func (t TriggerType) IsValid() bool {
 
 // Trigger defines when a transition should occur.
 type Trigger struct {
-	Type        TriggerType `toml:"type"`
-	Pattern     string      `toml:"pattern,omitempty"`      // For file/agent_says triggers
-	Command     string      `toml:"command,omitempty"`      // For command triggers
-	Role        string      `toml:"role,omitempty"`         // For agent-specific triggers
-	Label       string      `toml:"label,omitempty"`        // For manual triggers
-	Minutes     int         `toml:"minutes,omitempty"`      // For time-based triggers
-	IdleMinutes int         `toml:"idle_minutes,omitempty"` // For idle triggers
+	Type        TriggerType `toml:"type" json:"type"`
+	Pattern     string      `toml:"pattern,omitempty" json:"pattern,omitempty"`           // For file/agent_says triggers
+	Command     string      `toml:"command,omitempty" json:"command,omitempty"`           // For command triggers
+	Role        string      `toml:"role,omitempty" json:"role,omitempty"`                 // For agent-specific triggers
+	Label       string      `toml:"label,omitempty" json:"label,omitempty"`               // For manual triggers
+	Minutes     int         `toml:"minutes,omitempty" json:"minutes,omitempty"`           // For time-based triggers
+	IdleMinutes int         `toml:"idle_minutes,omitempty" json:"idle_minutes,omitempty"` // For idle triggers
 }
 
 // SetupPrompt defines a question to ask when starting a workflow.
 type SetupPrompt struct {
-	Key        string `toml:"key"`
-	Question   string `toml:"question"`
-	Default    string `toml:"default,omitempty"`
-	Validation string `toml:"validation,omitempty"` // regex pattern
-	Required   bool   `toml:"required,omitempty"`
+	Key        string `toml:"key" json:"key"`
+	Question   string `toml:"question" json:"question"`
+	Default    string `toml:"default,omitempty" json:"default,omitempty"`
+	Validation string `toml:"validation,omitempty" json:"validation,omitempty"` // regex pattern
+	Required   bool   `toml:"required,omitempty" json:"required,omitempty"`
 }
 
 // ErrorAction specifies what to do when an error occurs.
@@ -134,11 +134,11 @@ const (
 
 // ErrorConfig defines error handling behavior for a workflow.
 type ErrorConfig struct {
-	OnAgentCrash        ErrorAction `toml:"on_agent_crash,omitempty"`
-	OnAgentError        ErrorAction `toml:"on_agent_error,omitempty"`
-	OnTimeout           ErrorAction `toml:"on_timeout,omitempty"`
-	StageTimeoutMinutes int         `toml:"stage_timeout_minutes,omitempty"`
-	MaxRetriesPerStage  int         `toml:"max_retries_per_stage,omitempty"`
+	OnAgentCrash        ErrorAction `toml:"on_agent_crash,omitempty" json:"on_agent_crash,omitempty"`
+	OnAgentError        ErrorAction `toml:"on_agent_error,omitempty" json:"on_agent_error,omitempty"`
+	OnTimeout           ErrorAction `toml:"on_timeout,omitempty" json:"on_timeout,omitempty"`
+	StageTimeoutMinutes int         `toml:"stage_timeout_minutes,omitempty" json:"stage_timeout_minutes,omitempty"`
+	MaxRetriesPerStage  int         `toml:"max_retries_per_stage,omitempty" json:"max_retries_per_stage,omitempty"`
 }
 
 // namePattern validates workflow template names.

@@ -1,7 +1,9 @@
 package ensemble
 
 import (
+	"bytes"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -9,7 +11,67 @@ import (
 	"sync"
 
 	"github.com/BurntSushi/toml"
+
+	"github.com/Dicklesworthstone/ntm/internal/util"
 )
+
+const maxEnsembleConfigBytes = 2 << 20 // 2 MiB cap for ensembles.toml / modes.toml
+
+func readBoundedRegularEnsembleFile(path string) ([]byte, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", path)
+	}
+	if info.Size() > maxEnsembleConfigBytes {
+		return nil, fmt.Errorf("%s exceeds %d-byte limit", path, maxEnsembleConfigBytes)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxEnsembleConfigBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxEnsembleConfigBytes {
+		return nil, fmt.Errorf("%s exceeds %d-byte limit", path, maxEnsembleConfigBytes)
+	}
+	return data, nil
+}
+
+func resolveContainedEnsemblePath(rootDir, candidate string) (string, error) {
+	if _, err := os.Lstat(candidate); err != nil {
+		return "", err
+	}
+	rootAbs, err := filepath.Abs(rootDir)
+	if err != nil {
+		return "", err
+	}
+	rootReal, err := filepath.EvalSymlinks(rootAbs)
+	if err != nil {
+		return "", err
+	}
+	candAbs, err := filepath.Abs(candidate)
+	if err != nil {
+		return "", err
+	}
+	candReal, err := filepath.EvalSymlinks(candAbs)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", fmt.Errorf("dangling symlink %q cannot be verified under %q", candidate, rootDir)
+		}
+		return "", err
+	}
+	rel, err := filepath.Rel(rootReal, candReal)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("path %q escapes directory %q", candidate, rootDir)
+	}
+	return candReal, nil
+}
 
 // EnsembleLoader loads ensemble presets from multiple sources with precedence:
 // embedded < imported (~/.config/ntm/ensembles.imported.toml) < user (~/.config/ntm/ensembles.toml) < project (.ntm/ensembles.toml).
@@ -70,22 +132,23 @@ func (l *EnsembleLoader) Load() ([]EnsemblePreset, error) {
 		merged[e.Name] = preset
 	}
 
-	// Layer imported ensembles (user-level imports, lower precedence than user-defined)
-	importedPath := ImportedEnsemblesPath(l.UserConfigDir)
-	if err := l.mergeFromFile(merged, importedPath, "imported"); err != nil {
-		return nil, fmt.Errorf("imported ensembles (%s): %w", importedPath, err)
-	}
+	// Layer imported and user ensembles
+	if strings.TrimSpace(l.UserConfigDir) != "" {
+		importedPath := ImportedEnsemblesPath(l.UserConfigDir)
+		if err := l.mergeFromFile(merged, "", importedPath, "imported"); err != nil {
+			return nil, fmt.Errorf("imported ensembles (%s): %w", importedPath, err)
+		}
 
-	// Layer user ensembles
-	userPath := filepath.Join(l.UserConfigDir, "ensembles.toml")
-	if err := l.mergeFromFile(merged, userPath, "user"); err != nil {
-		return nil, fmt.Errorf("user ensembles (%s): %w", userPath, err)
+		userPath := filepath.Join(l.UserConfigDir, "ensembles.toml")
+		if err := l.mergeFromFile(merged, "", userPath, "user"); err != nil {
+			return nil, fmt.Errorf("user ensembles (%s): %w", userPath, err)
+		}
 	}
 
 	// Layer project ensembles (highest precedence)
-	if l.ProjectDir != "" {
+	if strings.TrimSpace(l.ProjectDir) != "" {
 		projectPath := filepath.Join(l.ProjectDir, ".ntm", "ensembles.toml")
-		if err := l.mergeFromFile(merged, projectPath, "project"); err != nil {
+		if err := l.mergeFromFile(merged, l.ProjectDir, projectPath, "project"); err != nil {
 			return nil, fmt.Errorf("project ensembles (%s): %w", projectPath, err)
 		}
 	}
@@ -125,8 +188,19 @@ func (l *EnsembleLoader) Load() ([]EnsemblePreset, error) {
 
 // mergeFromFile reads a TOML ensembles file and merges entries into the map.
 // Missing files are silently skipped. Invalid content returns an error.
-func (l *EnsembleLoader) mergeFromFile(merged map[string]EnsemblePreset, path, source string) error {
-	data, err := os.ReadFile(path)
+func (l *EnsembleLoader) mergeFromFile(merged map[string]EnsemblePreset, rootDir, path, source string) error {
+	targetPath := path
+	if strings.TrimSpace(rootDir) != "" {
+		resolved, err := resolveContainedEnsemblePath(rootDir, path)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return fmt.Errorf("read file: %w", err)
+		}
+		targetPath = resolved
+	}
+	data, err := readBoundedRegularEnsembleFile(targetPath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil // missing is fine
@@ -166,7 +240,7 @@ func (l *EnsembleLoader) mergeFromFile(merged map[string]EnsemblePreset, path, s
 // LoadEnsemblesFile loads ensembles from a TOML file.
 // Missing files return an empty slice and no error.
 func LoadEnsemblesFile(path string) ([]EnsemblePreset, error) {
-	data, err := os.ReadFile(path)
+	data, err := readBoundedRegularEnsembleFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return []EnsemblePreset{}, nil
@@ -188,20 +262,18 @@ func LoadEnsemblesFile(path string) ([]EnsemblePreset, error) {
 	return file.Ensembles, nil
 }
 
-// SaveEnsemblesFile writes ensembles to a TOML file, creating parent directories if needed.
+// SaveEnsemblesFile writes ensembles atomically to a TOML file, creating parent directories if needed.
 func SaveEnsemblesFile(path string, presets []EnsemblePreset) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return fmt.Errorf("create ensembles dir: %w", err)
 	}
 	file := ensemblesFile{Ensembles: presets}
-	f, err := os.Create(path)
-	if err != nil {
-		return fmt.Errorf("create ensembles file: %w", err)
-	}
-	defer f.Close()
-
-	if err := toml.NewEncoder(f).Encode(file); err != nil {
+	var buf bytes.Buffer
+	if err := toml.NewEncoder(&buf).Encode(file); err != nil {
 		return fmt.Errorf("encode TOML: %w", err)
+	}
+	if err := util.AtomicWriteFile(path, buf.Bytes(), 0o644); err != nil {
+		return fmt.Errorf("write ensembles file: %w", err)
 	}
 	return nil
 }

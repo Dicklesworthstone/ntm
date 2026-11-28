@@ -122,38 +122,99 @@ function normalizeDoctorReport(
     });
   }
 
+  const formatDoctorDetails = (value: unknown): string => {
+    if (typeof value === "string") return value;
+    if (Array.isArray(value)) {
+      return value
+        .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+        .join("; ");
+    }
+    return "";
+  };
+
   for (const [field, categoryLabel] of [
     ["tools", "Ecosystem Tool"],
     ["invariants", "Invariant"],
     ["configuration", "Configuration"],
     ["safety_defaults", "Safety Default"],
   ] as const) {
-    const arr = raw[field];
-    if (!Array.isArray(arr)) continue;
-    arr.forEach((item, idx) => {
-      if (!item || typeof item !== "object") return;
-      const entry = item as Record<string, unknown>;
-      const name =
-        typeof entry.name === "string" ? entry.name : `${field}-${idx}`;
-      const status =
-        typeof entry.status === "string"
-          ? entry.status
-          : entry.installed === false
-            ? "warning"
-            : "ok";
-      const detailParts = [
-        typeof entry.version === "string" ? entry.version : "",
-        typeof entry.details === "string" ? entry.details : "",
-      ].filter(Boolean);
-      checks.push({
-        id: `${field}-${idx}-${name}`,
-        category: categoryLabel,
-        name,
-        status,
-        message: typeof entry.message === "string" ? entry.message : "",
-        details: detailParts.join(" · "),
+    const val = raw[field];
+    if (Array.isArray(val)) {
+      val.forEach((item, idx) => {
+        if (!item || typeof item !== "object") return;
+        const entry = item as Record<string, unknown>;
+        const name =
+          typeof entry.name === "string" ? entry.name : `${field}-${idx}`;
+        const status =
+          typeof entry.status === "string"
+            ? entry.status
+            : entry.installed === false
+              ? "warning"
+              : "ok";
+        const detailParts = [
+          typeof entry.version === "string" ? entry.version : "",
+          formatDoctorDetails(entry.details),
+        ].filter(Boolean);
+        checks.push({
+          id: `${field}-${idx}-${name}`,
+          category: categoryLabel,
+          name,
+          status,
+          message: typeof entry.message === "string" ? entry.message : "",
+          details: detailParts.join(" · "),
+        });
       });
-    });
+    } else if (field === "safety_defaults" && val && typeof val === "object") {
+      const sd = val as Record<string, unknown>;
+      const hookWarn =
+        typeof sd.claude_agent_hooks_warning === "string"
+          ? sd.claude_agent_hooks_warning.trim()
+          : "";
+      const entries: Array<[string, string, string, string]> = [
+        [
+          "redaction_mode",
+          typeof sd.redaction_mode === "string" && sd.redaction_mode !== "off"
+            ? "ok"
+            : "warning",
+          `Redaction mode: ${String(sd.redaction_mode ?? "unknown")}`,
+          "",
+        ],
+        [
+          "privacy_default",
+          "ok",
+          `Privacy mode default: ${sd.privacy_default_enabled ? "enabled" : "disabled"}`,
+          "",
+        ],
+        [
+          "encryption_at_rest",
+          "ok",
+          `Encryption at rest: ${sd.encryption_at_rest_enabled ? "enabled" : "disabled"}`,
+          "",
+        ],
+        [
+          "preflight_strict",
+          "ok",
+          `Strict preflight default: ${sd.preflight_default_strict ? "enabled" : "disabled"}`,
+          "",
+        ],
+        [
+          "claude_policy_hook",
+          hookWarn ? "warning" : "ok",
+          `Claude policy hook: ${sd.claude_policy_hook_registered ? "registered" : "not registered"}`,
+          hookWarn,
+        ],
+      ];
+      entries.forEach(([key, status, message, details]) => {
+        checks.push({
+          id: `safety_defaults-${key}`,
+          category: categoryLabel,
+          name: key,
+          status,
+          message,
+          details,
+        });
+      });
+    }
   }
 
   if (Array.isArray(raw.contention)) {

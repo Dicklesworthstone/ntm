@@ -3,12 +3,61 @@ package state
 import (
 	"database/sql"
 	"fmt"
+	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/Dicklesworthstone/ntm/internal/sqliteutil"
 )
+
+var (
+	migratedFileDBOnce  sync.Once
+	migratedFileDBImage []byte
+	migratedFileDBErr   error
+)
+
+func migratedFileDBBytes(t *testing.T) []byte {
+	t.Helper()
+	migratedFileDBOnce.Do(func() {
+		seedPath := filepath.Join(t.TempDir(), "seed.db")
+		db, err := sql.Open(sqliteutil.DriverName, sqliteutil.FileDSN(seedPath, "foreign_keys(1)", "synchronous(OFF)", "temp_store(MEMORY)"))
+		if err != nil {
+			migratedFileDBErr = fmt.Errorf("open seed db: %w", err)
+			return
+		}
+		store := &Store{db: db, path: seedPath}
+		if err := store.Migrate(); err != nil {
+			_ = db.Close()
+			migratedFileDBErr = fmt.Errorf("migrate seed db: %w", err)
+			return
+		}
+		if err := db.Close(); err != nil {
+			migratedFileDBErr = fmt.Errorf("close seed db: %w", err)
+			return
+		}
+		migratedFileDBImage, migratedFileDBErr = os.ReadFile(seedPath)
+	})
+	if migratedFileDBErr != nil {
+		t.Fatalf("seed migrated db image: %v", migratedFileDBErr)
+	}
+	return migratedFileDBImage
+}
+
+func openSeededFileStore(t *testing.T, filename string) (*Store, string) {
+	t.Helper()
+	dbPath := filepath.Join(t.TempDir(), filename)
+	if err := os.WriteFile(dbPath, migratedFileDBBytes(t), 0o600); err != nil {
+		t.Fatalf("write seeded db: %v", err)
+	}
+	store, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	return store, dbPath
+}
 
 // testStoreFile creates a file-backed test store. This avoids in-memory SQLite's
 // per-connection database isolation, which breaks nested queries (e.g. ListEnsembles
@@ -16,17 +65,16 @@ import (
 func testStoreFile(t *testing.T) *Store {
 	t.Helper()
 	dbPath := filepath.Join(t.TempDir(), "test.db")
-	db, err := sql.Open(sqliteutil.DriverName, sqliteutil.FileDSN(dbPath, "foreign_keys(1)"))
+	if err := os.WriteFile(dbPath, migratedFileDBBytes(t), 0o600); err != nil {
+		t.Fatalf("write seeded db: %v", err)
+	}
+	db, err := sql.Open(sqliteutil.DriverName, sqliteutil.FileDSN(dbPath, "foreign_keys(1)", "synchronous(OFF)", "temp_store(MEMORY)"))
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
 
-	store := &Store{db: db, path: dbPath}
-	if err := store.Migrate(); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-	return store
+	return &Store{db: db, path: dbPath}
 }
 
 func TestNewEnsembleStore(t *testing.T) {
@@ -437,6 +485,7 @@ func TestEnsembleStore_SaveReplacesAssignments(t *testing.T) {
 }
 
 func TestEnsembleExecutionConfigMigrationPreservesOlderRuns(t *testing.T) {
+	t.Parallel()
 	store, err := Open(filepath.Join(t.TempDir(), "legacy.db"))
 	if err != nil {
 		t.Fatal(err)

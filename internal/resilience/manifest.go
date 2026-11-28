@@ -134,7 +134,7 @@ func mutateManifest(ctx context.Context, session string, apply func(string) erro
 		}
 		lock, err := tryMonitorLock(filepath.Join(dir, safe+".mutation.lock"))
 		if err == nil {
-			defer lock.Close()
+			defer closeControlLock(lock)
 			if err := ctx.Err(); err != nil {
 				return err
 			}

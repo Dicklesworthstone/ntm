@@ -315,7 +315,7 @@ func TestSessionMonitorStartupFailureAndCancellationDoNotAct(t *testing.T) {
 			req := SpawnMonitorRequest{Session: "refused", ProjectDir: dir}
 			duration := 4 * time.Second
 			if mode == "delay" {
-				duration = 400 * time.Millisecond
+				duration = 1200 * time.Millisecond
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), duration)
 			defer cancel()

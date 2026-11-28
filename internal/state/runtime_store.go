@@ -9,6 +9,7 @@
 package state
 
 import (
+	"context"
 	"crypto/rand"
 	"database/sql"
 	"encoding/json"
@@ -551,6 +552,8 @@ func (s *Store) CreateRobotWaitHandle(handle *RobotWaitHandle) error {
 	if handle.CreatedAt.IsZero() {
 		handle.CreatedAt = time.Now().UTC()
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	_, err := s.db.Exec(`INSERT INTO robot_wait_handles (id, session_name, created_at) VALUES (?, ?, ?)`, handle.ID, handle.SessionName, handle.CreatedAt.UTC())
 	if err != nil {
 		return fmt.Errorf("create robot wait handle: %w", err)
@@ -571,6 +574,8 @@ func (s *Store) CancelRobotWaitHandle(expected *RobotWaitHandle, canceledAt time
 	if expected.ID == "" || expected.SessionName == "" || expected.CreatedAt.IsZero() {
 		return false, fmt.Errorf("robot wait handle id, session, and creation time are required")
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	result, err := s.db.Exec(`UPDATE robot_wait_handles SET canceled_at = ?
 		WHERE id = ? AND session_name = ? AND created_at = ? AND completed_at IS NULL AND canceled_at IS NULL`,
 		canceledAt.UTC(), expected.ID, expected.SessionName, expected.CreatedAt.UTC())
@@ -584,7 +589,7 @@ func (s *Store) CancelRobotWaitHandle(expected *RobotWaitHandle, canceledAt time
 	if affected == 1 {
 		return true, nil
 	}
-	current, err := s.GetRobotWaitHandle(expected.ID)
+	current, err := s.getRobotWaitHandleLocked(expected.ID)
 	if err != nil {
 		return false, err
 	}
@@ -596,6 +601,8 @@ func (s *Store) CancelRobotWaitHandle(expected *RobotWaitHandle, canceledAt time
 
 // IsRobotWaitHandleCanceled reports whether an active wait has been canceled.
 func (s *Store) IsRobotWaitHandleCanceled(id string) (bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	var canceledAt sql.NullTime
 	err := s.db.QueryRow(`SELECT canceled_at FROM robot_wait_handles WHERE id = ? AND completed_at IS NULL`, id).Scan(&canceledAt)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -609,6 +616,8 @@ func (s *Store) IsRobotWaitHandleCanceled(id string) (bool, error) {
 
 // CompleteRobotWaitHandle prevents later cancellation of a finished wait.
 func (s *Store) CompleteRobotWaitHandle(id string, completedAt time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	_, err := s.db.Exec(`UPDATE robot_wait_handles SET completed_at = ? WHERE id = ? AND completed_at IS NULL`, completedAt.UTC(), id)
 	if err != nil {
 		return fmt.Errorf("complete robot wait handle: %w", err)
@@ -618,6 +627,15 @@ func (s *Store) CompleteRobotWaitHandle(id string, completedAt time.Time) error 
 
 // GetRobotWaitHandle returns one durable robot wait handle by ID, or nil when unknown.
 func (s *Store) GetRobotWaitHandle(id string) (*RobotWaitHandle, error) {
+	if id == "" {
+		return nil, nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.getRobotWaitHandleLocked(id)
+}
+
+func (s *Store) getRobotWaitHandleLocked(id string) (*RobotWaitHandle, error) {
 	if id == "" {
 		return nil, nil
 	}
@@ -657,7 +675,7 @@ func scanRobotWaitHandle(row interface{ Scan(...any) error }) (*RobotWaitHandle,
 func (s *Store) GetRobotRequestRecords(id, session string) ([]SendOperation, *RobotWaitHandle, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	tx, err := s.db.Begin()
+	tx, err := s.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, nil, fmt.Errorf("read robot request: %w", err)
 	}

@@ -9,8 +9,10 @@ import (
 )
 
 func TestStateStore_SaveLoad(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "state.db")
+	seedEnsembleStateDB(t, path)
 
 	store, err := NewStateStore(path)
 	if err != nil {
@@ -109,6 +111,7 @@ func TestStateStore_SaveLoad(t *testing.T) {
 }
 
 func TestOutputCapture_ExtractYAML_PrefersValidBlock(t *testing.T) {
+	t.Parallel()
 	capture := NewOutputCapture(nil)
 	raw := strings.Join([]string{
 		"noise before",
@@ -132,6 +135,7 @@ func TestOutputCapture_ExtractYAML_PrefersValidBlock(t *testing.T) {
 }
 
 func TestOutputCapture_CapturePane_Empty(t *testing.T) {
+	t.Parallel()
 	capture := NewOutputCapture(nil)
 	if _, err := capture.capturePane(context.Background(), ""); err == nil {
 		t.Fatal("expected error for empty pane")
@@ -146,6 +150,7 @@ func TestOutputCapture_CapturePane_Empty(t *testing.T) {
 // TestIntegration_OrchestratorToSynthesis verifies the flow:
 // ModeOutputs → synthesis strategy lookup → strategy config
 func TestIntegration_OrchestratorToSynthesis(t *testing.T) {
+	t.Parallel()
 	// Step 1: Create mock mode outputs (as if from agents)
 	outputs := []ModeOutput{
 		{

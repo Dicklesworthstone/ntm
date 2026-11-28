@@ -89,7 +89,7 @@ func newDeliveryOutbox(dir string, limit int) (*deliveryOutbox, error) {
 		return nil, err
 	}
 	if lock != nil {
-		_ = lock.Close()
+		_ = closeOutboxLock(lock)
 	}
 	// MkdirAll may have created several ancestors. Sync their directory
 	// entries too; syncing only a receipt's leaf directory would not make
@@ -261,7 +261,7 @@ func (o *deliveryOutbox) enqueue(record outboxRecord) error {
 	if err != nil {
 		return err
 	}
-	defer admission.Close()
+	defer closeOutboxLock(admission)
 	key := outboxKey(record.ID)
 	// Existing receipts are immutable except for worker-owned attempt state.
 	// Do not take a long-lived HTTP shard lock for admission: an unrelated
@@ -456,11 +456,11 @@ func (m *WebhookManager) claimOutboxDelivery(d *Delivery) (*outboxClaim, error) 
 	}
 	record, err := m.outbox.read(d.outboxKey)
 	if errors.Is(err, os.ErrNotExist) {
-		_ = lock.Close()
+		_ = closeOutboxLock(lock)
 		return nil, nil
 	}
 	if err != nil {
-		_ = lock.Close()
+		_ = closeOutboxLock(lock)
 		return nil, err
 	}
 	// A queued delivery may predate Register disabling or replacing its
@@ -471,7 +471,7 @@ func (m *WebhookManager) claimOutboxDelivery(d *Delivery) (*outboxClaim, error) 
 	m.webhooksMu.RUnlock()
 	if record.Failed || record.NextRetry.After(time.Now()) || !m.mayPersistWebhook(record.Event) ||
 		wh == nil || !wh.Enabled || record.Fingerprint != m.outboxFingerprint(wh) || !m.matchesWebhook(wh, record.Event) {
-		_ = lock.Close()
+		_ = closeOutboxLock(lock)
 		return nil, nil
 	}
 	claim := &outboxClaim{store: m.outbox, key: d.outboxKey, lock: lock, record: record}
@@ -533,7 +533,7 @@ func (m *WebhookManager) settleOutbox(c *outboxClaim, d *Delivery, last AttemptL
 	// operators observing the terminal receipt via ListOutbox do not hit
 	// errOutboxBusy while we append dead-letter metrics or emit warning logs.
 	if c.lock != nil {
-		_ = c.lock.Close()
+		_ = closeOutboxLock(c.lock)
 		c.lock = nil
 	}
 	if !retry {

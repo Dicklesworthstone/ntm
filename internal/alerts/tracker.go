@@ -40,20 +40,29 @@ func sortAlerts(alerts []Alert) {
 
 // Tracker manages the lifecycle of alerts
 type Tracker struct {
-	mu         sync.RWMutex
-	active     map[string]*Alert // keyed by alert ID
-	resolved   []*Alert          // recently resolved alerts
-	config     Config
-	pruneAfter time.Duration
+	mu            sync.RWMutex
+	active        map[string]*Alert      // keyed by alert ID
+	resolved      []*Alert               // recently resolved alerts
+	resolveTimers map[string]*time.Timer // coalesced delayed-resolve timers by alert ID
+	config        Config
+	pruneAfter    time.Duration
 }
 
 // NewTracker creates a new alert tracker
 func NewTracker(cfg Config) *Tracker {
 	return &Tracker{
-		active:     make(map[string]*Alert),
-		resolved:   make([]*Alert, 0),
-		config:     cfg,
-		pruneAfter: time.Duration(cfg.ResolvedPruneMinutes) * time.Minute,
+		active:        make(map[string]*Alert),
+		resolved:      make([]*Alert, 0),
+		resolveTimers: make(map[string]*time.Timer),
+		config:        cfg,
+		pruneAfter:    time.Duration(cfg.ResolvedPruneMinutes) * time.Minute,
+	}
+}
+
+func (t *Tracker) cancelResolveTimerLocked(id string) {
+	if timer, ok := t.resolveTimers[id]; ok {
+		timer.Stop()
+		delete(t.resolveTimers, id)
 	}
 }
 
@@ -105,6 +114,7 @@ func (t *Tracker) Update(detected []Alert, failedChecks []string) {
 			alert.ResolvedAt = &resolved
 			t.resolved = append(t.resolved, alert)
 			delete(t.active, id)
+			t.cancelResolveTimerLocked(id)
 		}
 	}
 
@@ -200,6 +210,7 @@ func (t *Tracker) ManualResolve(id string) bool {
 		alert.ResolvedAt = &now
 		t.resolved = append(t.resolved, alert)
 		delete(t.active, id)
+		t.cancelResolveTimerLocked(id)
 		t.pruneResolved(now)
 		return true
 	}
@@ -207,12 +218,10 @@ func (t *Tracker) ManualResolve(id string) bool {
 	return false
 }
 
-func (t *Tracker) resolveIfUnchanged(id string, lastSeenAt time.Time, count int) bool {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-
+func (t *Tracker) resolveIfUnchangedLocked(id string, lastSeenAt time.Time, count int) bool {
 	alert, ok := t.active[id]
 	if !ok {
+		t.cancelResolveTimerLocked(id)
 		return false
 	}
 	if !alert.LastSeenAt.Equal(lastSeenAt) || alert.Count != count {
@@ -223,25 +232,40 @@ func (t *Tracker) resolveIfUnchanged(id string, lastSeenAt time.Time, count int)
 	alert.ResolvedAt = &now
 	t.resolved = append(t.resolved, alert)
 	delete(t.active, id)
+	t.cancelResolveTimerLocked(id)
 	t.pruneResolved(now)
 	return true
 }
 
 func (t *Tracker) resolveAfter(id string, delay time.Duration) {
-	t.mu.RLock()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
 	alert, ok := t.active[id]
 	if !ok {
-		t.mu.RUnlock()
 		return
 	}
 	lastSeenAt := alert.LastSeenAt
 	count := alert.Count
-	t.mu.RUnlock()
 
-	go func() {
-		time.Sleep(delay)
-		t.resolveIfUnchanged(id, lastSeenAt, count)
-	}()
+	if t.resolveTimers == nil {
+		t.resolveTimers = make(map[string]*time.Timer)
+	}
+	if existing, ok := t.resolveTimers[id]; ok {
+		existing.Stop()
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(delay, func() {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		// Ignore stale callbacks superseded by a newer resolveAfter timer.
+		if t.resolveTimers[id] != timer {
+			return
+		}
+		delete(t.resolveTimers, id)
+		t.resolveIfUnchangedLocked(id, lastSeenAt, count)
+	})
+	t.resolveTimers[id] = timer
 }
 
 // AddAlert adds a single alert without affecting other active alerts.

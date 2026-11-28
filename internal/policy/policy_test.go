@@ -1187,3 +1187,71 @@ func TestLoadOrDefaultWithSource_ProjectPolicy(t *testing.T) {
 		t.Fatalf("resolvedPath = %q (eval %q), want %q (eval %q)", resolvedPath, gotAbs, policyPath, wantAbs)
 	}
 }
+
+func TestResolveEffectivePath_HomeSymlinkPrecedenceAndProjectEscape(t *testing.T) {
+	dotfilesDir := t.TempDir()
+	dotfilesPolicy := filepath.Join(dotfilesDir, "policy.yaml")
+	if err := os.WriteFile(dotfilesPolicy, []byte(DefaultPolicyYAML()), 0o600); err != nil {
+		t.Fatalf("write dotfiles policy: %v", err)
+	}
+
+	// 1. User home dotfiles symlink must work even when cwd == $HOME.
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	if err := os.MkdirAll(filepath.Join(homeDir, ".ntm"), 0o700); err != nil {
+		t.Fatalf("mkdir home .ntm: %v", err)
+	}
+	homePolicy := filepath.Join(homeDir, DefaultPolicyPath)
+	if err := os.Symlink(dotfilesPolicy, homePolicy); err != nil {
+		t.Fatalf("symlink home policy: %v", err)
+	}
+	t.Chdir(homeDir)
+
+	gotPath, exists, err := ResolveEffectivePath()
+	if err != nil {
+		t.Fatalf("ResolveEffectivePath() at HOME with dotfiles symlink error = %v", err)
+	}
+	if !exists || filepath.Clean(gotPath) != filepath.Clean(homePolicy) {
+		t.Fatalf("ResolveEffectivePath() = (%q, %v), want (%q, true)", gotPath, exists, homePolicy)
+	}
+
+	// 2. Existing home policy retains precedence even when project .ntm/policy.yaml escapes.
+	projectDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(projectDir, ".ntm"), 0o755); err != nil {
+		t.Fatalf("mkdir project .ntm: %v", err)
+	}
+	escapeLink := filepath.Join(projectDir, DefaultPolicyPath)
+	if err := os.Symlink(dotfilesPolicy, escapeLink); err != nil {
+		t.Fatalf("symlink escaping project policy: %v", err)
+	}
+	gotPath, exists, err = ResolveEffectivePathForProject(projectDir)
+	if err != nil {
+		t.Fatalf("ResolveEffectivePathForProject with valid home policy errored: %v", err)
+	}
+	if !exists || filepath.Clean(gotPath) != filepath.Clean(homePolicy) {
+		t.Fatalf("expected home policy precedence, got (%q, %v)", gotPath, exists)
+	}
+	if pol, err := LoadForProject(projectDir); err != nil || pol == nil {
+		t.Fatalf("LoadForProject with valid home policy failed: pol=%v err=%v", pol != nil, err)
+	}
+
+	// 3. Without a home policy, an escaping or dangling project symlink must fail closed.
+	emptyHome := t.TempDir()
+	t.Setenv("HOME", emptyHome)
+	if _, _, err := ResolveEffectivePathForProject(projectDir); err == nil {
+		t.Fatal("ResolveEffectivePathForProject allowed escaping project policy symlink")
+	}
+	if _, err := LoadForProject(projectDir); err == nil {
+		t.Fatal("LoadForProject allowed escaping project policy symlink")
+	}
+	danglingProject := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(danglingProject, ".ntm"), 0o755); err != nil {
+		t.Fatalf("mkdir dangling .ntm: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(dotfilesDir, "does-not-exist.yaml"), filepath.Join(danglingProject, DefaultPolicyPath)); err != nil {
+		t.Fatalf("symlink dangling policy: %v", err)
+	}
+	if _, _, err := ResolveEffectivePathForProject(danglingProject); err == nil {
+		t.Fatal("ResolveEffectivePathForProject allowed dangling project policy symlink")
+	}
+}

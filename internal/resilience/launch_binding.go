@@ -365,17 +365,39 @@ func verifyAgentSystemPrompt(spec tmux.AgentLaunchSpec) error {
 // the original specification on the pane; persisting this prepared command
 // would nest account wrappers and reuse a predecessor's private configuration.
 func (plan *AgentLaunchPlan) Prepare(ctx context.Context, projectDir, session string, paneIndex int) (string, error) {
-	return plan.prepare(ctx, projectDir, session, paneIndex, true)
+	return plan.prepareForKey(ctx, projectDir, session, paneIndex, strconv.Itoa(paneIndex), true)
 }
 
 // Preview renders the same launch text as Prepare without provisioning private
 // configuration. Recovery uses it to validate the complete command and select
 // its transport before replacing a pane, including during a dry run.
 func (plan *AgentLaunchPlan) Preview(ctx context.Context, projectDir, session string, paneIndex int) (string, error) {
-	return plan.prepare(ctx, projectDir, session, paneIndex, false)
+	return plan.prepareForKey(ctx, projectDir, session, paneIndex, strconv.Itoa(paneIndex), false)
 }
 
-func (plan *AgentLaunchPlan) prepare(ctx context.Context, projectDir, session string, paneIndex int, provision bool) (string, error) {
+// PrepareInPlace provisions isolation for restarting the same physical pane in
+// place, preserving any persisted ClaudeIsolationKey (e.g. "controller" or a
+// multi-window logical slot) so windows sharing pane index 0 do not collide.
+func (plan *AgentLaunchPlan) PrepareInPlace(ctx context.Context, projectDir, session string, paneIndex int) (string, error) {
+	return plan.prepareForKey(ctx, projectDir, session, paneIndex, plan.inPlaceIsolationKey(paneIndex), true)
+}
+
+// PreviewInPlace renders the same in-place restart command as PrepareInPlace
+// without provisioning private configuration.
+func (plan *AgentLaunchPlan) PreviewInPlace(ctx context.Context, projectDir, session string, paneIndex int) (string, error) {
+	return plan.prepareForKey(ctx, projectDir, session, paneIndex, plan.inPlaceIsolationKey(paneIndex), false)
+}
+
+func (plan *AgentLaunchPlan) inPlaceIsolationKey(paneIndex int) string {
+	if plan != nil {
+		if key := strings.TrimSpace(plan.spec.ClaudeIsolationKey); key != "" {
+			return key
+		}
+	}
+	return strconv.Itoa(paneIndex)
+}
+
+func (plan *AgentLaunchPlan) prepareForKey(ctx context.Context, projectDir, session string, paneIndex int, isolationKey string, provision bool) (string, error) {
 	if plan == nil {
 		return "", errors.New("agent launch plan is required")
 	}
@@ -396,10 +418,14 @@ func (plan *AgentLaunchPlan) prepare(ctx context.Context, projectDir, session st
 	}
 	command := plan.command
 	if plan.spec.ClaudeIsolateCredentials {
-		env := swarm.NewClaudeConfigProvisioner(projectDir).EnvForPane(session, strconv.Itoa(paneIndex), plan.cfg.Agents.ClaudeTokenFile)
+		key := strings.TrimSpace(isolationKey)
+		if key == "" {
+			key = strconv.Itoa(paneIndex)
+		}
+		env := swarm.NewClaudeConfigProvisioner(projectDir).EnvForPane(session, key, plan.cfg.Agents.ClaudeTokenFile)
 		if provision {
 			var err error
-			env, err = swarm.ProvisionClaudeIsolation(plan.cfg, projectDir, session, paneIndex)
+			env, err = swarm.ProvisionClaudeIsolationForKey(plan.cfg, projectDir, session, key)
 			if err != nil {
 				return "", fmt.Errorf("provisioning saved Claude credential isolation: %w", err)
 			}
@@ -423,4 +449,15 @@ func PrepareAgentLaunchSpec(ctx context.Context, cfg *config.Config, spec tmux.A
 		return "", err
 	}
 	return plan.Prepare(ctx, projectDir, session, paneIndex)
+}
+
+// PrepareAgentLaunchSpecInPlace is the shared in-place restart path for
+// reviving an existing pane in its original session while preserving any
+// persisted ClaudeIsolationKey (such as "controller" or a multi-window slot).
+func PrepareAgentLaunchSpecInPlace(ctx context.Context, cfg *config.Config, spec tmux.AgentLaunchSpec, projectDir, session string, paneIndex int) (string, error) {
+	plan, err := PreflightAgentLaunchSpec(ctx, cfg, spec, projectDir)
+	if err != nil {
+		return "", err
+	}
+	return plan.PrepareInPlace(ctx, projectDir, session, paneIndex)
 }

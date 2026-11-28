@@ -51,11 +51,16 @@ const (
 	TargetGemini
 	TargetAntigravity
 	TargetSelected // explicit per-pane selection (#205)
-	// TargetOmp, TargetGrok, and TargetOpencode are appended (keys 7, 8, 9) so
+	// TargetOmp, TargetGrok, TargetOpencode, and TargetPi are appended (keys 7, 8, 9, 0) so
 	// existing target values and the documented "6 = pick agents" binding stay stable.
 	TargetOmp
 	TargetGrok
 	TargetOpencode
+	TargetPi
+	TargetCursor
+	TargetWindsurf
+	TargetAider
+	TargetOllama
 )
 
 // ReloadMsg is emitted when palette commands are reloaded from config changes.
@@ -73,6 +78,10 @@ type paneCounts struct {
 	pi          int
 	grok        int
 	opencode    int
+	cursor      int
+	windsurf    int
+	aider       int
+	ollama      int
 
 	// Representative pane titles per target (best-effort, used for UI clarity).
 	allSamples         []string
@@ -81,8 +90,13 @@ type paneCounts struct {
 	geminiSamples      []string
 	antigravitySamples []string
 	ompSamples         []string
+	piSamples          []string
 	grokSamples        []string
 	opencodeSamples    []string
+	cursorSamples      []string
+	windsurfSamples    []string
+	aiderSamples       []string
+	ollamaSamples      []string
 }
 
 type paneCountsMsg struct {
@@ -370,12 +384,25 @@ func countAgentPanes(panes []tmux.Pane) paneCounts {
 			addSample(&counts.ompSamples, title, maxTypeSamples)
 		case tmux.AgentPi:
 			counts.pi++
+			addSample(&counts.piSamples, title, maxTypeSamples)
 		case tmux.AgentGrok:
 			counts.grok++
 			addSample(&counts.grokSamples, title, maxTypeSamples)
 		case tmux.AgentOpencode:
 			counts.opencode++
 			addSample(&counts.opencodeSamples, title, maxTypeSamples)
+		case tmux.AgentCursor:
+			counts.cursor++
+			addSample(&counts.cursorSamples, title, maxTypeSamples)
+		case tmux.AgentWindsurf:
+			counts.windsurf++
+			addSample(&counts.windsurfSamples, title, maxTypeSamples)
+		case tmux.AgentAider:
+			counts.aider++
+			addSample(&counts.aiderSamples, title, maxTypeSamples)
+		case tmux.AgentOllama:
+			counts.ollama++
+			addSample(&counts.ollamaSamples, title, maxTypeSamples)
 		}
 	}
 
@@ -888,6 +915,26 @@ func (m *Model) updateTargetPhase(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.target = TargetOpencode
 		return m.send()
 
+	case key.Matches(msg, targetKeys.TargetPi):
+		m.target = TargetPi
+		return m.send()
+
+	case key.Matches(msg, targetKeys.TargetCursor):
+		m.target = TargetCursor
+		return m.send()
+
+	case key.Matches(msg, targetKeys.TargetWindsurf):
+		m.target = TargetWindsurf
+		return m.send()
+
+	case key.Matches(msg, targetKeys.TargetAider):
+		m.target = TargetAider
+		return m.send()
+
+	case key.Matches(msg, targetKeys.TargetOllama):
+		m.target = TargetOllama
+		return m.send()
+
 	case key.Matches(msg, targetKeys.SelectAgents):
 		return m.enterSelectAgentsPhase()
 	}
@@ -1352,19 +1399,29 @@ func (m *Model) sendWith(
 			// Send to all agent panes
 			shouldSend = p.Type != tmux.AgentUser
 		case TargetClaude:
-			shouldSend = p.Type == tmux.AgentClaude
+			shouldSend = p.Type.Canonical() == tmux.AgentClaude
 		case TargetCodex:
-			shouldSend = p.Type == tmux.AgentCodex
+			shouldSend = p.Type.Canonical() == tmux.AgentCodex
 		case TargetGemini:
-			shouldSend = p.Type == tmux.AgentGemini
+			shouldSend = p.Type.Canonical() == tmux.AgentGemini
 		case TargetAntigravity:
-			shouldSend = p.Type == tmux.AgentAntigravity
+			shouldSend = p.Type.Canonical() == tmux.AgentAntigravity
 		case TargetOmp:
 			shouldSend = p.Type.Canonical() == tmux.AgentOmp
 		case TargetGrok:
 			shouldSend = p.Type.Canonical() == tmux.AgentGrok
 		case TargetOpencode:
 			shouldSend = p.Type.Canonical() == tmux.AgentOpencode
+		case TargetPi:
+			shouldSend = p.Type.Canonical() == tmux.AgentPi
+		case TargetCursor:
+			shouldSend = p.Type.Canonical() == tmux.AgentCursor
+		case TargetWindsurf:
+			shouldSend = p.Type.Canonical() == tmux.AgentWindsurf
+		case TargetAider:
+			shouldSend = p.Type.Canonical() == tmux.AgentAider
+		case TargetOllama:
+			shouldSend = p.Type.Canonical() == tmux.AgentOllama
 		case TargetSelected:
 			// Explicit per-pane selection (#205): send only to checked agent panes.
 			shouldSend = p.Type != tmux.AgentUser && m.agentChecked[p.ID]
@@ -1574,6 +1631,26 @@ func (m Model) viewQuitting() string {
 		case TargetOpencode:
 			targetName = "OpenCode"
 			targetColor = string(sem.AgentOpencode)
+			targetIcon = ic.Robot
+		case TargetPi:
+			targetName = "Pi"
+			targetColor = string(sem.AgentColor(string(agent.AgentTypePi)))
+			targetIcon = ic.Robot
+		case TargetCursor:
+			targetName = "Cursor"
+			targetColor = string(sem.AgentColor(string(agent.AgentTypeCursor)))
+			targetIcon = ic.Robot
+		case TargetWindsurf:
+			targetName = "Windsurf"
+			targetColor = string(sem.AgentColor(string(agent.AgentTypeWindsurf)))
+			targetIcon = ic.Robot
+		case TargetAider:
+			targetName = "Aider"
+			targetColor = string(sem.AgentColor(string(agent.AgentTypeAider)))
+			targetIcon = ic.Robot
+		case TargetOllama:
+			targetName = "Ollama"
+			targetColor = string(sem.AgentColor(string(agent.AgentTypeOllama)))
 			targetIcon = ic.Robot
 		case TargetSelected:
 			targetName = "selected agents"
@@ -2050,6 +2127,18 @@ func (m Model) renderTargetSummaryBadges() string {
 		if m.paneCounts.opencode > 0 {
 			badges = append(badges, styles.TextBadge(labelWithIcon(ic.Robot, "", "oc", &m.paneCounts.opencode), sem.AgentOpencode, t.Base))
 		}
+		if m.paneCounts.cursor > 0 {
+			badges = append(badges, styles.TextBadge(labelWithIcon(ic.Robot, "", "cursor", &m.paneCounts.cursor), sem.AgentColor(string(agent.AgentTypeCursor)), t.Base))
+		}
+		if m.paneCounts.windsurf > 0 {
+			badges = append(badges, styles.TextBadge(labelWithIcon(ic.Robot, "", "windsurf", &m.paneCounts.windsurf), sem.AgentColor(string(agent.AgentTypeWindsurf)), t.Base))
+		}
+		if m.paneCounts.aider > 0 {
+			badges = append(badges, styles.TextBadge(labelWithIcon(ic.Robot, "", "aider", &m.paneCounts.aider), sem.AgentColor(string(agent.AgentTypeAider)), t.Base))
+		}
+		if m.paneCounts.ollama > 0 {
+			badges = append(badges, styles.TextBadge(labelWithIcon(ic.Robot, "", "ollama", &m.paneCounts.ollama), sem.AgentColor(string(agent.AgentTypeOllama)), t.Base))
+		}
 	}
 
 	return styles.BadgeGroup(badges...)
@@ -2078,6 +2167,16 @@ func (m Model) samplePaneTitlesForTargetKey(key string, max int) []string {
 		src = m.paneCounts.grokSamples
 	case "9":
 		src = m.paneCounts.opencodeSamples
+	case "0":
+		src = m.paneCounts.piSamples
+	case "c":
+		src = m.paneCounts.cursorSamples
+	case "w":
+		src = m.paneCounts.windsurfSamples
+	case "a":
+		src = m.paneCounts.aiderSamples
+	case "o":
+		src = m.paneCounts.ollamaSamples
 	}
 
 	if len(src) > max {
@@ -2255,7 +2354,50 @@ func (m Model) viewTargetPhase() string {
 		{"7", ic.Robot, "Oh My Pi (omp)", "omp agents", sem.AgentOmp, t.Surface0},
 		{"8", ic.Robot, "Grok (grok)", "xAI Grok agents", sem.AgentGrok, t.Surface0},
 		{"9", ic.Robot, "OpenCode (oc)", "OpenCode agents", sem.AgentOpencode, t.Surface0},
+		{"0", ic.Robot, "Pi (pi)", "Pi agents", sem.AgentColor(string(agent.AgentTypePi)), t.Surface0},
 		{"6", ic.Target, "Select agents…", "pick specific panes", t.Mauve, t.Surface0},
+	}
+	if m.paneCountsKnown {
+		if m.paneCounts.cursor > 0 {
+			targets = append(targets, struct {
+				key     string
+				icon    string
+				label   string
+				desc    string
+				color   lipgloss.Color
+				bgColor lipgloss.Color
+			}{"c", ic.Robot, "Cursor (cursor)", "Cursor Agent CLI", sem.AgentColor(string(agent.AgentTypeCursor)), t.Surface0})
+		}
+		if m.paneCounts.windsurf > 0 {
+			targets = append(targets, struct {
+				key     string
+				icon    string
+				label   string
+				desc    string
+				color   lipgloss.Color
+				bgColor lipgloss.Color
+			}{"w", ic.Robot, "Windsurf (ws)", "Windsurf agents", sem.AgentColor(string(agent.AgentTypeWindsurf)), t.Surface0})
+		}
+		if m.paneCounts.aider > 0 {
+			targets = append(targets, struct {
+				key     string
+				icon    string
+				label   string
+				desc    string
+				color   lipgloss.Color
+				bgColor lipgloss.Color
+			}{"a", ic.Robot, "Aider (aider)", "Aider agents", sem.AgentColor(string(agent.AgentTypeAider)), t.Surface0})
+		}
+		if m.paneCounts.ollama > 0 {
+			targets = append(targets, struct {
+				key     string
+				icon    string
+				label   string
+				desc    string
+				color   lipgloss.Color
+				bgColor lipgloss.Color
+			}{"o", ic.Robot, "Ollama (ollama)", "Local Ollama agents", sem.AgentColor(string(agent.AgentTypeOllama)), t.Surface0})
+		}
 	}
 
 	for _, target := range targets {
@@ -2279,6 +2421,16 @@ func (m Model) viewTargetPhase() string {
 				countSuffix = fmt.Sprintf(" (%d)", m.paneCounts.grok)
 			case "9":
 				countSuffix = fmt.Sprintf(" (%d)", m.paneCounts.opencode)
+			case "0":
+				countSuffix = fmt.Sprintf(" (%d)", m.paneCounts.pi)
+			case "c":
+				countSuffix = fmt.Sprintf(" (%d)", m.paneCounts.cursor)
+			case "w":
+				countSuffix = fmt.Sprintf(" (%d)", m.paneCounts.windsurf)
+			case "a":
+				countSuffix = fmt.Sprintf(" (%d)", m.paneCounts.aider)
+			case "o":
+				countSuffix = fmt.Sprintf(" (%d)", m.paneCounts.ollama)
 			case "6":
 				countSuffix = fmt.Sprintf(" (%d)", m.paneCounts.totalAgents)
 			}

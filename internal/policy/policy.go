@@ -36,9 +36,9 @@ type Rule struct {
 
 // AutomationConfig controls automatic operations.
 type AutomationConfig struct {
-	AutoPush     bool   `yaml:"auto_push"`     // Allow automatic git push
-	AutoCommit   bool   `yaml:"auto_commit"`   // Allow automatic git commit
-	ForceRelease string `yaml:"force_release"` // "never", "approval", "auto"
+	AutoPush     bool   `yaml:"auto_push" json:"auto_push"`         // Allow automatic git push
+	AutoCommit   bool   `yaml:"auto_commit" json:"auto_commit"`     // Allow automatic git commit
+	ForceRelease string `yaml:"force_release" json:"force_release"` // "never", "approval", "auto"
 }
 
 // Policy represents the complete policy configuration.
@@ -78,11 +78,32 @@ func DecodeYAML(data []byte) (*Policy, error) {
 	return &p, nil
 }
 
+const maxPolicyFileBytes = 1 << 20 // 1 MiB cap for policy.yaml
+
 // Load reads and parses a policy file from the given path.
 func Load(path string) (*Policy, error) {
-	data, err := os.ReadFile(path)
+	info, err := os.Stat(path)
 	if err != nil {
 		return nil, fmt.Errorf("reading policy file: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("reading policy file: %s is not a regular file", path)
+	}
+	if info.Size() > maxPolicyFileBytes {
+		return nil, fmt.Errorf("reading policy file: %s exceeds %d-byte limit", path, maxPolicyFileBytes)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("reading policy file: %w", err)
+	}
+	defer f.Close()
+
+	data, err := io.ReadAll(io.LimitReader(f, maxPolicyFileBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("reading policy file: %w", err)
+	}
+	if int64(len(data)) > maxPolicyFileBytes {
+		return nil, fmt.Errorf("reading policy file: %s exceeds %d-byte limit", path, maxPolicyFileBytes)
 	}
 
 	p, err := DecodeYAML(data)
@@ -97,6 +118,36 @@ func Load(path string) (*Policy, error) {
 	return p, nil
 }
 
+func verifyContainedUnderDir(rootDir, targetPath string) error {
+	if _, err := os.Lstat(targetPath); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	rootAbs, err := filepath.Abs(rootDir)
+	if err != nil {
+		return err
+	}
+	rootReal, err := filepath.EvalSymlinks(rootAbs)
+	if err != nil {
+		return err
+	}
+	targetAbs, err := filepath.Abs(targetPath)
+	if err != nil {
+		return err
+	}
+	targetReal, err := filepath.EvalSymlinks(targetAbs)
+	if err != nil {
+		return err
+	}
+	rel, err := filepath.Rel(rootReal, targetReal)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return fmt.Errorf("policy path %q escapes project directory %q", targetPath, rootDir)
+	}
+	return nil
+}
+
 // ResolveEffectivePath reports which policy file LoadOrDefault would actually
 // read, and whether such a file exists. Writers MUST use it so an update
 // lands on the file that is being enforced: targeting the home path
@@ -107,7 +158,12 @@ func Load(path string) (*Policy, error) {
 // When no policy file exists, the returned path is where a new one should be
 // created and exists is false.
 func ResolveEffectivePath() (path string, exists bool, err error) {
-	return resolveEffectivePath(DefaultPolicyPath)
+	cwd, err := os.Getwd()
+	if err != nil {
+		return "", false, fmt.Errorf("resolve policy working directory: %w", err)
+	}
+	projectPolicyPath := filepath.Join(cwd, DefaultPolicyPath)
+	return resolveEffectivePath(cwd, projectPolicyPath)
 }
 
 // ResolveEffectivePathForProject reports which policy file LoadForProject would
@@ -128,10 +184,11 @@ func ResolveEffectivePathForProject(projectDir string) (path string, exists bool
 	if !info.IsDir() {
 		return "", false, fmt.Errorf("policy project path %q is not a directory", projectDir)
 	}
-	return resolveEffectivePath(filepath.Join(projectDir, DefaultPolicyPath))
+	projectPolicyPath := filepath.Join(projectDir, DefaultPolicyPath)
+	return resolveEffectivePath(projectDir, projectPolicyPath)
 }
 
-func resolveEffectivePath(projectPolicyPath string) (path string, exists bool, err error) {
+func resolveEffectivePath(projectDir, projectPolicyPath string) (path string, exists bool, err error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", false, fmt.Errorf("resolve policy home directory: %w", err)
@@ -144,6 +201,15 @@ func resolveEffectivePath(projectPolicyPath string) (path string, exists bool, e
 		return homePath, true, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return "", false, fmt.Errorf("inspect home policy: %w", err)
+	}
+	// When the working/project directory IS $HOME, projectPolicyPath is the
+	// user's own home policy (already checked above). Never apply repo symlink
+	// jailing to ~/.ntm/policy.yaml so dotfiles symlinks keep working.
+	if filepath.Clean(projectPolicyPath) == filepath.Clean(homePath) {
+		return homePath, false, nil
+	}
+	if err := verifyContainedUnderDir(projectDir, projectPolicyPath); err != nil {
+		return "", false, err
 	}
 	if _, err := os.Stat(projectPolicyPath); err == nil {
 		return projectPolicyPath, true, nil
@@ -165,7 +231,7 @@ func LoadOrDefault() (*Policy, error) {
 // default policy was used (isDefault == true when neither ~/.ntm/policy.yaml
 // nor .ntm/policy.yaml exists).
 func LoadOrDefaultWithSource() (*Policy, string, bool, error) {
-	path, exists, err := resolveEffectivePath(DefaultPolicyPath)
+	path, exists, err := ResolveEffectivePath()
 	if err != nil {
 		return nil, "", false, err
 	}
@@ -199,11 +265,12 @@ func LoadForProject(projectDir string) (*Policy, error) {
 	if !info.IsDir() {
 		return nil, fmt.Errorf("policy project path %q is not a directory", projectDir)
 	}
-	return loadOrDefaultAt(filepath.Join(projectDir, DefaultPolicyPath))
+	projectPolicyPath := filepath.Join(projectDir, DefaultPolicyPath)
+	return loadOrDefaultAt(projectDir, projectPolicyPath)
 }
 
-func loadOrDefaultAt(projectPolicyPath string) (*Policy, error) {
-	path, exists, err := resolveEffectivePath(projectPolicyPath)
+func loadOrDefaultAt(projectDir, projectPolicyPath string) (*Policy, error) {
+	path, exists, err := resolveEffectivePath(projectDir, projectPolicyPath)
 	if err != nil {
 		return nil, err
 	}

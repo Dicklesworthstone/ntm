@@ -282,38 +282,19 @@ func (m ModeVisualization) renderAssignmentLine(i int, a ensemble.ModeAssignment
 }
 
 func modeAssignmentAgentLabel(agentType string) string {
-	switch agent.AgentType(agentType).Canonical() {
-	case agent.AgentTypeClaudeCode:
-		return "cc"
-	case agent.AgentTypeCodex:
-		return "cod"
-	case agent.AgentTypeGemini:
-		return "gmi"
-	case agent.AgentTypeAntigravity:
-		return "agy"
-	case agent.AgentTypeGrok:
-		return "grok"
-	case agent.AgentTypeOmp:
-		return "omp"
-	case agent.AgentTypeCursor:
-		return "cur"
-	case agent.AgentTypeWindsurf:
-		return "ws"
-	case agent.AgentTypeAider:
-		return "aid"
-	case agent.AgentTypeOpencode:
-		return "oc"
-	case agent.AgentTypeOllama:
-		return "oll"
-	case agent.AgentTypeUser:
-		return "usr"
-	default:
-		trimmed := strings.TrimSpace(strings.ToLower(agentType))
-		if trimmed == "" {
-			return "unk"
-		}
-		return trimmed[:min(3, len(trimmed))]
+	canonical := agent.AgentType(agentType).Canonical()
+	if cap, ok := agent.LookupHarness(canonical); ok && cap.ShortBadge != "" {
+		return cap.ShortBadge
 	}
+	if canonical == agent.AgentTypeUser {
+		return "usr"
+	}
+	trimmed := strings.TrimSpace(strings.ToLower(agentType))
+	if trimmed == "" {
+		return "unk"
+	}
+	runes := []rune(trimmed)
+	return string(runes[:min(3, len(runes))])
 }
 
 func modeAssignmentAgentColor(agentType string, t theme.Theme) lipgloss.Color {

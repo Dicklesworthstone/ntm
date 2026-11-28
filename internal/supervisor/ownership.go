@@ -287,7 +287,11 @@ func (o *daemonOwnership) closeLocked() error {
 	if o.lock == nil {
 		return nil
 	}
-	err := o.lock.Close() // Closing releases the kernel lock, never unlink it.
+	// Explicitly release flock before closing the descriptor so a sibling
+	// goroutine's concurrent fork()/execve() cannot transiently pin the open
+	// file description lock past Close(). Never unlink the fence file.
+	unlockErr := unlockDaemonOwnership(o.lock)
+	closeErr := o.lock.Close()
 	o.lock = nil
-	return err
+	return errors.Join(unlockErr, closeErr)
 }

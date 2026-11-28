@@ -93,11 +93,12 @@ type ClientOption func(*Client)
 // WithBinaryPath sets the path to the cass binary
 func WithBinaryPath(path string) ClientOption {
 	return func(c *Client) {
-		if path == "" {
+		expanded := expandCASSPath(path)
+		if expanded == "" {
 			return
 		}
 		if execImpl, ok := c.executor.(*DefaultExecutor); ok {
-			execImpl.BinaryPath = path
+			execImpl.BinaryPath = expanded
 		}
 	}
 }

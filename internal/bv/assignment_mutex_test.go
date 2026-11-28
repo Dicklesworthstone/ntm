@@ -19,32 +19,67 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/sqliteutil"
 )
 
+var (
+	assignmentMutexSeedOnce  sync.Once
+	assignmentMutexSeedBytes []byte
+	assignmentMutexSeedErr   error
+)
+
+func assignmentMutexFixtureBytes(t *testing.T) []byte {
+	t.Helper()
+	assignmentMutexSeedOnce.Do(func() {
+		seedPath := filepath.Join(t.TempDir(), "seed.db")
+		db, err := sql.Open(sqliteutil.DriverName, sqliteutil.FileDSN(seedPath, "busy_timeout(5000)", "foreign_keys(ON)"))
+		if err != nil {
+			assignmentMutexSeedErr = err
+			return
+		}
+		db.SetMaxOpenConns(1)
+		for _, statement := range []string{
+			`CREATE TABLE issues (id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', status TEXT,
+		 assignee TEXT, updated_at TEXT NOT NULL, content_hash TEXT, defer_until TEXT,
+		 pinned INTEGER DEFAULT 0, ephemeral INTEGER DEFAULT 0, is_template INTEGER DEFAULT 0)`,
+			`CREATE TABLE labels (issue_id TEXT, label TEXT)`,
+			`CREATE INDEX labels_issue ON labels(issue_id)`,
+			`CREATE TABLE dependencies (issue_id TEXT, depends_on_id TEXT, type TEXT)`,
+			`CREATE TABLE events (issue_id TEXT, event_type TEXT, actor TEXT, old_value TEXT,
+		 new_value TEXT, comment TEXT, created_at TEXT, agent_name TEXT, harness TEXT, model TEXT)`,
+			`CREATE TABLE dirty_issues (issue_id TEXT PRIMARY KEY, marked_at TEXT)`,
+			`CREATE TABLE export_hashes (issue_id TEXT PRIMARY KEY, content_hash TEXT)`,
+			`CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT)`,
+		} {
+			if _, err := db.Exec(statement); err != nil {
+				_ = db.Close()
+				assignmentMutexSeedErr = fmt.Errorf("fixture SQL: %w", err)
+				return
+			}
+		}
+		if err := db.Close(); err != nil {
+			assignmentMutexSeedErr = err
+			return
+		}
+		assignmentMutexSeedBytes, assignmentMutexSeedErr = os.ReadFile(seedPath)
+	})
+	if assignmentMutexSeedErr != nil {
+		t.Fatal(assignmentMutexSeedErr)
+	}
+	return assignmentMutexSeedBytes
+}
+
 // Use real SQLite connections and the production claim transactions. No br
 // install, global workspace mutex, or mocked claim can serialize these tests.
 func assignmentMutexFixture(t *testing.T) (string, *sql.DB) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "beads.db")
+	if err := os.WriteFile(path, assignmentMutexFixtureBytes(t), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	db, err := sql.Open(sqliteutil.DriverName, sqliteutil.FileDSN(path, "busy_timeout(5000)", "foreign_keys(ON)"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	db.SetMaxOpenConns(1)
 	t.Cleanup(func() { db.Close() })
-	for _, statement := range []string{
-		`CREATE TABLE issues (id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', status TEXT,
-		 assignee TEXT, updated_at TEXT NOT NULL, content_hash TEXT, defer_until TEXT,
-		 pinned INTEGER DEFAULT 0, ephemeral INTEGER DEFAULT 0, is_template INTEGER DEFAULT 0)`,
-		`CREATE TABLE labels (issue_id TEXT, label TEXT)`,
-		`CREATE INDEX labels_issue ON labels(issue_id)`,
-		`CREATE TABLE dependencies (issue_id TEXT, depends_on_id TEXT, type TEXT)`,
-		`CREATE TABLE events (issue_id TEXT, event_type TEXT, actor TEXT, old_value TEXT,
-		 new_value TEXT, comment TEXT, created_at TEXT, agent_name TEXT, harness TEXT, model TEXT)`,
-		`CREATE TABLE dirty_issues (issue_id TEXT PRIMARY KEY, marked_at TEXT)`,
-		`CREATE TABLE export_hashes (issue_id TEXT PRIMARY KEY, content_hash TEXT)`,
-		`CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT)`,
-	} {
-		mutexSQL(t, db, statement)
-	}
 	return path, db
 }
 
@@ -278,8 +313,10 @@ func TestAssignmentMutexStaleRecoveryAndIdempotentRecheck(t *testing.T) {
 }
 
 func TestAssignmentMutexFailsClosedOnUnverifiableHolders(t *testing.T) {
+	t.Parallel()
 	for _, broken := range []string{"orphan label", "null lifecycle", "blank lifecycle", "missing labels"} {
 		t.Run(broken, func(t *testing.T) {
+			t.Parallel()
 			path, db := assignmentMutexFixture(t)
 			mutexIssue(t, db, "candidate", "open", "", "mutex:db")
 			mutexIssue(t, db, "holder", "open", "", "mutex:db")
@@ -309,6 +346,7 @@ func TestAssignmentMutexFailsClosedOnUnverifiableHolders(t *testing.T) {
 }
 
 func TestAssignmentMutexCancellationDoesNotAct(t *testing.T) {
+	t.Parallel()
 	path, db := assignmentMutexFixture(t)
 	mutexIssue(t, db, "candidate", "open", "", "mutex:db")
 	ctx, cancel := context.WithCancel(context.Background())
@@ -387,6 +425,7 @@ func TestAssignmentMutexProcessWorker(t *testing.T) {
 }
 
 func TestAssignmentMutexClaimsSerializeAcrossProcesses(t *testing.T) {
+	t.Parallel()
 	path, db := assignmentMutexFixture(t)
 	const count = 4
 	var commands []*exec.Cmd
@@ -424,6 +463,7 @@ func TestAssignmentMutexClaimsSerializeAcrossProcesses(t *testing.T) {
 }
 
 func TestAssignmentMutexFailedCommitDoesNotHoldGroups(t *testing.T) {
+	t.Parallel()
 	path, db := assignmentMutexFixture(t)
 	mutexIssue(t, db, "failing", "open", "", "mutex:db")
 	mutexIssue(t, db, "next", "open", "", "mutex:db")
@@ -448,6 +488,7 @@ func TestAssignmentMutexFailedCommitDoesNotHoldGroups(t *testing.T) {
 }
 
 func TestAssignmentMutexRefusalCannotTriggerDatabaseRebuild(t *testing.T) {
+	t.Parallel()
 	for _, group := range beadsDBCorruptionSignatures {
 		err := &AssignmentMutexError{BeadID: "candidate", Groups: []string{group}}
 		if isBeadsDBCorruptionError(fmt.Errorf("claim refused: %w", err)) {

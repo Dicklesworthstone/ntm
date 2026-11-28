@@ -3,6 +3,7 @@ package hooks
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/Dicklesworthstone/ntm/internal/config"
 	"github.com/Dicklesworthstone/ntm/internal/scanner"
 )
 
@@ -53,11 +55,19 @@ type PreCommitResult struct {
 }
 
 // RunPreCommit executes the pre-commit hook logic.
-func RunPreCommit(ctx context.Context, repoPath string, config PreCommitConfig) (*PreCommitResult, error) {
+func RunPreCommit(ctx context.Context, repoPath string, hookCfg PreCommitConfig) (*PreCommitResult, error) {
 	startTime := time.Now()
+	scanCfg, scanCfgErr := config.LoadProjectScannerConfig(repoPath, nil)
+	if scanCfgErr != nil {
+		slog.Warn("pre-commit scanner config load failed; falling back to global/env defaults", "repo", repoPath, "error", scanCfgErr)
+		if fallbackCfg, fbErr := config.LoadProjectScannerConfig("", nil); fbErr == nil {
+			scanCfg = fallbackCfg
+		}
+	}
+	ubsAvailable := scanner.IsAvailableWithConfig(scanCfg)
 	result := &PreCommitResult{
 		Passed:       true,
-		UBSAvailable: scanner.IsAvailable(),
+		UBSAvailable: ubsAvailable,
 	}
 
 	// Get staged files
@@ -68,37 +78,51 @@ func RunPreCommit(ctx context.Context, repoPath string, config PreCommitConfig) 
 	result.StagedFiles = stagedFiles
 
 	// Skip if no staged files
-	if len(stagedFiles) == 0 && config.SkipEmpty {
+	if len(stagedFiles) == 0 && hookCfg.SkipEmpty {
 		result.Duration = time.Since(startTime)
 		return result, nil
 	}
 
 	// Check if UBS is available
-	if !scanner.IsAvailable() {
+	if !ubsAvailable {
 		// Graceful degradation - pass but note UBS is not available
 		result.Duration = time.Since(startTime)
 		return result, nil
 	}
 
-	// Create scanner
-	s, err := scanner.New()
+	// Create scanner (honoring .ntm.yaml ubs_path / UBS_PATH when configured)
+	s, err := scanner.NewScannerWithConfig(scanCfg)
 	if err != nil {
 		return nil, fmt.Errorf("creating scanner: %w", err)
 	}
 
-	// Apply timeout
-	if config.Timeout > 0 {
+	// Apply timeout (falling back to project scanner config timeout when unset)
+	timeout := hookCfg.Timeout
+	if timeout <= 0 && scanCfg != nil {
+		timeout = scanCfg.Defaults.GetTimeout()
+	}
+	if timeout > 0 {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, config.Timeout)
+		ctx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
 
 	// Run scan on staged files
 	opts := scanner.ScanOptions{
 		StagedOnly:    true,
-		FailOnWarning: config.FailOnWarning,
-		Verbose:       config.Verbose,
-		Timeout:       config.Timeout,
+		FailOnWarning: hookCfg.FailOnWarning,
+		Verbose:       hookCfg.Verbose,
+		Timeout:       timeout,
+	}
+	if scanCfg != nil {
+		if len(scanCfg.Tools.Enabled) > 0 {
+			opts.Languages = append([]string(nil), scanCfg.Tools.Enabled...)
+		} else if len(scanCfg.Defaults.Languages) > 0 {
+			opts.Languages = append([]string(nil), scanCfg.Defaults.Languages...)
+		}
+		if len(scanCfg.Tools.Disabled) > 0 {
+			opts.ExcludeLanguages = append([]string(nil), scanCfg.Tools.Disabled...)
+		}
 	}
 
 	scanResult, err := s.Scan(ctx, repoPath, opts)
@@ -108,18 +132,20 @@ func RunPreCommit(ctx context.Context, repoPath string, config PreCommitConfig) 
 	result.ScanResult = scanResult
 	result.Duration = time.Since(startTime)
 
-	// Check thresholds
-	if scanResult.Totals.Critical > config.MaxCritical {
+	// Check thresholds against caller-configured PreCommitConfig so explicit
+	// overrides (e.g. FailOnWarning=false, MaxCritical, MaxWarning) are never
+	// overridden by DefaultScannerConfig().Thresholds.PreCommit.
+	if scanResult.Totals.Critical > hookCfg.MaxCritical {
 		result.Passed = false
 		result.BlockReason = fmt.Sprintf(
 			"critical issues exceeded threshold: %d > %d",
-			scanResult.Totals.Critical, config.MaxCritical,
+			scanResult.Totals.Critical, hookCfg.MaxCritical,
 		)
-	} else if config.FailOnWarning && scanResult.Totals.Warning > config.MaxWarning {
+	} else if hookCfg.FailOnWarning && scanResult.Totals.Warning > hookCfg.MaxWarning {
 		result.Passed = false
 		result.BlockReason = fmt.Sprintf(
 			"warning issues exceeded threshold: %d > %d",
-			scanResult.Totals.Warning, config.MaxWarning,
+			scanResult.Totals.Warning, hookCfg.MaxWarning,
 		)
 	}
 

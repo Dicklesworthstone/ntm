@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -876,5 +877,74 @@ func TestAuthRestartReplacesLaunchMetadataBeforeDelivery(t *testing.T) {
 				t.Fatalf("metadata differs from command sent: saved=%q sent=%q", saved.Command, sent)
 			}
 		})
+	}
+}
+
+func TestStartNewAgentSession_PreservesClaudeIsolationKeyAndSeparatesMultiWindowPanes(t *testing.T) {
+	projectDir := t.TempDir()
+	t.Setenv(swarm.ClaudeCredentialStoreEnvVar, "file")
+
+	cfg := config.Default()
+	cfg.Agents.ClaudeIsolateCredentials = true
+	cfg.Agents.ClaudeTokenFile = ""
+
+	run := func(paneID string, existingKey string) (string, tmux.AgentLaunchSpec) {
+		orch := NewOrchestrator(cfg)
+		orch.readLaunchSpec = func(_ context.Context, gotPaneID string) (*tmux.AgentLaunchSpec, error) {
+			if gotPaneID != paneID || existingKey == "" {
+				return nil, nil
+			}
+			return &tmux.AgentLaunchSpec{
+				Version:                  tmux.AgentLaunchSpecVersion,
+				AgentType:                tmux.AgentClaude,
+				Command:                  "claude",
+				ClaudeIsolateCredentials: true,
+				ClaudeIsolationKey:       existingKey,
+			}, nil
+		}
+		var saved tmux.AgentLaunchSpec
+		orch.setLaunchSpec = func(_ context.Context, _ string, spec tmux.AgentLaunchSpec) error {
+			saved = spec
+			return spec.Validate(tmux.AgentClaude)
+		}
+		var sent string
+		orch.sanitizePaneCommand = func(cmd string) (string, error) { return cmd, nil }
+		orch.buildPaneCommand = func(_, cmd string) (string, error) { return cmd, nil }
+		orch.sendKeysForAgent = func(_, cmd string, _ bool, _ tmux.AgentType) error {
+			sent = cmd
+			return nil
+		}
+		err := orch.StartNewAgentSession(RestartContext{
+			PaneID:      paneID,
+			Provider:    "Claude",
+			AgentType:   "cc",
+			SessionName: "proj",
+			PaneIndex:   1, // Same window-local index across windows
+			ProjectDir:  projectDir,
+		})
+		if err != nil {
+			if strings.Contains(err.Error(), "per-pane isolation cannot be enforced") {
+				t.Skipf("credential store is not isolable on this platform: %v", err)
+			}
+			t.Fatalf("StartNewAgentSession(%s): %v", paneID, err)
+		}
+		return sent, saved
+	}
+
+	sentController, savedController := run("%11", "controller")
+	if savedController.ClaudeIsolationKey != "controller" {
+		t.Fatalf("saved ClaudeIsolationKey=%q, want %q", savedController.ClaudeIsolationKey, "controller")
+	}
+	if !strings.Contains(sentController, filepath.Join("claude-homes", "proj", "controller")) {
+		t.Fatalf("controller relaunch did not reuse controller isolation dir: %q", sentController)
+	}
+
+	sentWin0, savedWin0 := run("%21", "")
+	sentWin1, savedWin1 := run("%22", "")
+	if savedWin0.ClaudeIsolationKey == savedWin1.ClaudeIsolationKey {
+		t.Fatalf("multi-window panes sharing PaneIndex=1 collided on ClaudeIsolationKey %q", savedWin0.ClaudeIsolationKey)
+	}
+	if sentWin0 == sentWin1 {
+		t.Fatalf("multi-window panes sharing PaneIndex=1 received identical CLAUDE_CONFIG_DIR: %q", sentWin0)
 	}
 }

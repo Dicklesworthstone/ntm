@@ -91,6 +91,7 @@ func TestTargetConstants(t *testing.T) {
 		TargetOmp,
 		TargetGrok,
 		TargetOpencode,
+		TargetPi,
 	}
 	for idx, tgt := range targets {
 		if int(tgt) != idx {
@@ -1602,21 +1603,58 @@ func TestTargetPhaseOffersSelectAgents(t *testing.T) {
 }
 
 func TestPalettePiParity(t *testing.T) {
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	t.Setenv("NTM_TMUX_BINARY", filepath.Join(t.TempDir(), "tmux-unavailable"))
 	if !isKnownPaletteAgentCategory(agent.AgentTypePi) {
 		t.Fatal("isKnownPaletteAgentCategory(pi) = false, want true")
 	}
-	counts := countAgentPanes([]tmux.Pane{
+	panes := []tmux.Pane{
 		{ID: "%1", Index: 1, Title: "demo__pi_1", Type: tmux.AgentPi},
 		{ID: "%2", Index: 2, Title: "demo__omp_1", Type: tmux.AgentOmp},
-	})
+	}
+	counts := countAgentPanes(panes)
 	if counts.pi != 1 || counts.omp != 1 || counts.totalAgents != 2 {
 		t.Fatalf("countAgentPanes = %+v, want pi=1 omp=1 total=2", counts)
 	}
 	m := New("demo", testCommands)
+	m.phase = PhaseTarget
+	m.selected = &testCommands[0]
+	m.width = 140
+	m.height = 50
 	m.paneCounts = counts
 	m.paneCountsKnown = true
 	badges := stripANSI(m.renderTargetSummaryBadges())
 	if !strings.Contains(badges, "pi 1") {
 		t.Fatalf("renderTargetSummaryBadges() = %q, want pi 1 badge", badges)
+	}
+	if samples := m.samplePaneTitlesForTargetKey("0", 2); !reflect.DeepEqual(samples, []string{"demo__pi_1"}) {
+		t.Fatalf("samplePaneTitlesForTargetKey(0) = %v, want [demo__pi_1]", samples)
+	}
+	view := stripANSI(m.View())
+	if !strings.Contains(view, "Pi (pi)") {
+		t.Fatalf("target phase view missing Pi (pi):\n%s", view)
+	}
+	pressed0, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'0'}})
+	if pressed0.(Model).target != TargetPi {
+		t.Fatalf("pressing 0 set target %v, want TargetPi", pressed0.(Model).target)
+	}
+	m.target = TargetPi
+	var piSent []string
+	piModel, _ := m.sendWith(
+		func(string) ([]tmux.Pane, error) { return panes, nil },
+		func(target, _ string, agentType tmux.AgentType) error {
+			if agentType.Canonical() != tmux.AgentPi {
+				t.Fatalf("TargetPi dispatched to %s (%s)", target, agentType)
+			}
+			piSent = append(piSent, target)
+			return nil
+		},
+	)
+	gotPi := piModel.(Model)
+	if gotPi.err != nil || !reflect.DeepEqual(piSent, []string{"%1"}) {
+		t.Fatalf("TargetPi sent to %v (err %v), want [%%1]", piSent, gotPi.err)
+	}
+	if !strings.Contains(stripANSI(gotPi.View()), "Pi") {
+		t.Fatalf("expected quitting view to mention Pi, got %q", stripANSI(gotPi.View()))
 	}
 }

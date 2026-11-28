@@ -1,25 +1,18 @@
 package state
 
 import (
-	"path/filepath"
 	"testing"
 	"time"
 )
 
 func openFileChangeTestStore(t *testing.T) *Store {
 	t.Helper()
-	store, err := Open(filepath.Join(t.TempDir(), "state.db"))
-	if err != nil {
-		t.Fatalf("open: %v", err)
-	}
-	if err := store.Migrate(); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
+	store, _ := openSeededFileStore(t, "state.db")
 	return store
 }
 
 func TestFileChanges_RoundTrip(t *testing.T) {
+	t.Parallel()
 	store := openFileChangeTestStore(t)
 	now := time.Now().UTC()
 
@@ -50,6 +43,7 @@ func TestFileChanges_RoundTrip(t *testing.T) {
 // state.db is shared by every ntm process on the machine, so a query must never
 // return another repository's rows.
 func TestFileChangesAreProjectScoped(t *testing.T) {
+	t.Parallel()
 	store := openFileChangeTestStore(t)
 	now := time.Now().UTC()
 
@@ -75,6 +69,7 @@ func TestFileChangesAreProjectScoped(t *testing.T) {
 }
 
 func TestFileChangesSinceIsExclusive(t *testing.T) {
+	t.Parallel()
 	store := openFileChangeTestStore(t)
 	now := time.Now().UTC()
 
@@ -97,6 +92,7 @@ func TestFileChangesSinceIsExclusive(t *testing.T) {
 // The ledger prunes on write so it cannot grow without bound, and so the fix
 // does not introduce a maintenance surface someone has to remember to wire.
 func TestAppendFileChangesPrunesBeyondRetention(t *testing.T) {
+	t.Parallel()
 	store := openFileChangeTestStore(t)
 	now := time.Now().UTC()
 
@@ -123,6 +119,7 @@ func TestAppendFileChangesPrunesBeyondRetention(t *testing.T) {
 // A row with no project, path or type could never be queried back; it must be
 // skipped rather than stored as unusable noise.
 func TestAppendFileChangesSkipsUnusableRows(t *testing.T) {
+	t.Parallel()
 	store := openFileChangeTestStore(t)
 	now := time.Now().UTC()
 
@@ -147,6 +144,7 @@ func TestAppendFileChangesSkipsUnusableRows(t *testing.T) {
 // A missing timestamp must still be queryable rather than landing at the zero
 // time where every window filter would exclude it.
 func TestAppendFileChangesDefaultsTimestamp(t *testing.T) {
+	t.Parallel()
 	store := openFileChangeTestStore(t)
 
 	if err := store.AppendFileChanges([]FileChangeRow{
@@ -168,6 +166,7 @@ func TestAppendFileChangesDefaultsTimestamp(t *testing.T) {
 }
 
 func TestAppendFileChangesEmptyIsNoop(t *testing.T) {
+	t.Parallel()
 	store := openFileChangeTestStore(t)
 	if err := store.AppendFileChanges(nil); err != nil {
 		t.Errorf("appending nothing should not error: %v", err)

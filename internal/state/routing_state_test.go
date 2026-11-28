@@ -9,18 +9,12 @@ import (
 
 func routingStateStore(t *testing.T) *Store {
 	t.Helper()
-	store, err := Open(filepath.Join(t.TempDir(), "state.db"))
-	if err != nil {
-		t.Fatalf("open: %v", err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
-	if err := store.Migrate(); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
+	store, _ := openSeededFileStore(t, "state.db")
 	return store
 }
 
 func TestRoutingState_RoundTripAndUpsert(t *testing.T) {
+	t.Parallel()
 	store := routingStateStore(t)
 
 	// No history yet: nil, no error.
@@ -67,6 +61,7 @@ func TestRoutingState_RoundTripAndUpsert(t *testing.T) {
 // same session under different filter sets must not share one row (a rotation
 // cursor is an index into a FILTERED list).
 func TestRoutingState_FilterKeysAreIsolated(t *testing.T) {
+	t.Parallel()
 	store := routingStateStore(t)
 
 	saves := []*RoutingState{
@@ -94,6 +89,7 @@ func TestRoutingState_FilterKeysAreIsolated(t *testing.T) {
 // TestRoutingState_DeleteRemovesAllFilterKeys pins session-death cleanup: a
 // recreated session must not inherit any filter set's stale state (bd-88um4).
 func TestRoutingState_DeleteRemovesAllFilterKeys(t *testing.T) {
+	t.Parallel()
 	store := routingStateStore(t)
 
 	for _, fk := range []string{"", "type=claude;exclude=", "type=;exclude=1,2"} {
@@ -125,6 +121,7 @@ func TestRoutingState_DeleteRemovesAllFilterKeys(t *testing.T) {
 // TestRoutingState_PurgeOlderThan pins the TTL purge (bd-88um4): stale rows
 // are removed, fresh rows survive.
 func TestRoutingState_PurgeOlderThan(t *testing.T) {
+	t.Parallel()
 	store := routingStateStore(t)
 
 	stale := &RoutingState{
@@ -162,6 +159,7 @@ func TestRoutingState_PurgeOlderThan(t *testing.T) {
 // advisory read path (bd-88um4): a store opened WITHOUT Migrate must read
 // routing state as "no history" instead of erroring on the missing table.
 func TestRoutingState_ReadWithoutMigrateTreatsMissingSchemaAsEmpty(t *testing.T) {
+	t.Parallel()
 	store, err := Open(filepath.Join(t.TempDir(), "unmigrated.db"))
 	if err != nil {
 		t.Fatalf("open: %v", err)
@@ -186,6 +184,7 @@ func TestRoutingState_ReadWithoutMigrateTreatsMissingSchemaAsEmpty(t *testing.T)
 // robot route' path does — must still read routing state, and a Migrate on a
 // fully-migrated DB must return without needing the write lock at all.
 func TestRoutingState_AdvisoryReadSucceedsUnderHeldWriteLock(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "state.db")
 	writer, err := Open(path)
 	if err != nil {
@@ -239,6 +238,7 @@ func TestRoutingState_AdvisoryReadSucceedsUnderHeldWriteLock(t *testing.T) {
 // write N+1 — one agent taking both messages while the agent whose turn it was
 // is skipped. The guarded write makes the second one observable instead.
 func TestSaveRoutingStateIfUnchangedRejectsLostUpdate(t *testing.T) {
+	t.Parallel()
 	store := routingStateStore(t)
 
 	seed := &RoutingState{SessionName: "proj", LastAgent: "%1", RotationCursor: 0}
@@ -289,6 +289,7 @@ func TestSaveRoutingStateIfUnchangedRejectsLostUpdate(t *testing.T) {
 // TestSaveRoutingStateIfUnchangedFirstWriterWins covers the no-row case: two
 // dispatches that both saw an empty table must not both believe they seeded it.
 func TestSaveRoutingStateIfUnchangedFirstWriterWins(t *testing.T) {
+	t.Parallel()
 	store := routingStateStore(t)
 
 	first, err := store.SaveRoutingStateIfUnchanged(
@@ -321,6 +322,7 @@ func TestSaveRoutingStateIfUnchangedFirstWriterWins(t *testing.T) {
 // TestSaveRoutingStateIfUnchangedUncontendedAdvances is the ordinary path: a
 // sequential dispatch always persists.
 func TestSaveRoutingStateIfUnchangedUncontendedAdvances(t *testing.T) {
+	t.Parallel()
 	store := routingStateStore(t)
 
 	var observed *RoutingState

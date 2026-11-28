@@ -176,9 +176,6 @@ func (h *CommandHook) Validate() error {
 		return fmt.Errorf("invalid hook event: %q (valid: %v)", h.Event, AllCommandEvents())
 	}
 	timeout := h.GetTimeout()
-	if timeout < 0 {
-		return fmt.Errorf("hook timeout cannot be negative")
-	}
 	if timeout > CommandHookDefaults.MaxTimeout {
 		return fmt.Errorf("hook timeout exceeds maximum (%v)", CommandHookDefaults.MaxTimeout)
 	}
@@ -265,11 +262,30 @@ func LoadCommandHooks(path string) (*CommandHooksConfig, error) {
 	return parseCommandHooksConfig(data, "parsing hooks config")
 }
 
+func expandHooksConfigPath(path string) string {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return ""
+	}
+	if path == "~" || strings.HasPrefix(path, "~/") || (os.PathSeparator == '\\' && strings.HasPrefix(path, `~\`)) {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			if path == "~" {
+				return home
+			}
+			return filepath.Join(home, path[2:])
+		}
+	}
+	return path
+}
+
 // LoadCommandHooksFromMainConfig extracts hooks from the main ntm config.
 // This supports hooks defined inline in config.toml under [[command_hooks]]
 func LoadCommandHooksFromMainConfig(mainConfigPath string) (*CommandHooksConfig, error) {
+	mainConfigPath = expandHooksConfigPath(mainConfigPath)
 	if mainConfigPath == "" {
-		if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" {
+		if envPath := expandHooksConfigPath(os.Getenv("NTM_CONFIG")); envPath != "" {
+			mainConfigPath = envPath
+		} else if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" {
 			mainConfigPath = filepath.Join(xdg, "ntm", "config.toml")
 		} else {
 			home, err := os.UserHomeDir()
@@ -354,8 +370,10 @@ func LoadHooksFromDirectory(dir string) (*CommandHooksConfig, error) {
 	return combined, nil
 }
 
-// LoadAllCommandHooks loads hooks from hooks.toml, hooks/*.toml, and config.toml
-func LoadAllCommandHooks() (*CommandHooksConfig, error) {
+// LoadAllCommandHooksWithMainConfig loads hooks from hooks.toml, hooks/*.toml,
+// and the specified main config file (falling back to NTM_CONFIG / default
+// config.toml when mainConfigPath is empty).
+func LoadAllCommandHooksWithMainConfig(mainConfigPath string) (*CommandHooksConfig, error) {
 	var allHooks []CommandHook
 
 	// 1. Load from dedicated hooks.toml
@@ -373,11 +391,13 @@ func LoadAllCommandHooks() (*CommandHooksConfig, error) {
 	allHooks = append(allHooks, dirHooksConfig.Hooks...)
 
 	// 3. Load from main config
-	mainConfig, err := LoadCommandHooksFromMainConfig("")
+	mainConfig, err := LoadCommandHooksFromMainConfig(mainConfigPath)
 	if err != nil {
 		return nil, err
 	}
-	allHooks = append(allHooks, mainConfig.Hooks...)
+	if mainConfig != nil {
+		allHooks = append(allHooks, mainConfig.Hooks...)
+	}
 
 	return &CommandHooksConfig{Hooks: allHooks}, nil
 }

@@ -4,10 +4,12 @@ package export
 
 import (
 	"bytes"
+	"encoding/xml"
 	"fmt"
 	"image"
 	"image/color"
 	"image/png"
+	"regexp"
 	"sort"
 	"strings"
 	"text/template"
@@ -17,10 +19,44 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/state"
 )
 
+const (
+	maxPNGScale  = 8
+	maxPNGPixels = 64_000_000 // 64 megapixels (~256 MiB RGBA max)
+)
+
+var hexColorRe = regexp.MustCompile(`^#([0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$`)
+
+func xmlEscape(s string) string {
+	var buf bytes.Buffer
+	if err := xml.EscapeText(&buf, []byte(s)); err != nil {
+		return ""
+	}
+	return buf.String()
+}
+
+func xmlCommentSafe(s string) string {
+	for strings.Contains(s, "--") {
+		s = strings.ReplaceAll(s, "--", "- -")
+	}
+	s = strings.TrimRight(s, "-")
+	return xmlEscape(s)
+}
+
+func safeHexColor(c string) string {
+	trimmed := strings.TrimSpace(c)
+	if hexColorRe.MatchString(trimmed) {
+		return trimmed
+	}
+	return "#888888"
+}
+
 var svgTemplateFuncs = template.FuncMap{
 	"add":            func(a, b int) int { return a + b },
 	"subtract":       func(a, b int) int { return a - b },
 	"formatDuration": formatTimelineDuration,
+	"xmlEscape":      xmlEscape,
+	"xmlComment":     xmlCommentSafe,
+	"safeColor":      safeHexColor,
 	"lastAgentY": func(agents []agentTrack, topMargin, barHeight int) int {
 		if len(agents) == 0 {
 			return topMargin
@@ -29,6 +65,9 @@ var svgTemplateFuncs = template.FuncMap{
 	},
 	"timeTicks": timelineTicks,
 	"tickX": func(t, start time.Time, duration time.Duration, leftMargin, barWidth int) float64 {
+		if duration <= 0 {
+			return float64(leftMargin)
+		}
 		offset := t.Sub(start)
 		return float64(leftMargin) + (float64(offset)/float64(duration))*float64(barWidth)
 	},
@@ -161,11 +200,13 @@ type TimelineExporter struct {
 
 // NewTimelineExporter creates a new exporter with the given options.
 func NewTimelineExporter(opts ExportOptions) *TimelineExporter {
-	// Apply defaults for missing values
-	if opts.Width == 0 {
+	// Apply defaults and clamp bounds so layout calculations never produce negative bar widths.
+	if opts.Width <= 0 {
 		opts.Width = 1200
+	} else if opts.Width < 240 {
+		opts.Width = 240
 	}
-	if opts.Scale == 0 {
+	if opts.Scale <= 0 {
 		opts.Scale = 1
 	}
 	if opts.Theme.BackgroundColor == "" {
@@ -571,48 +612,48 @@ const svgTemplate = `<?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {{.Width}} {{.Height}}" width="{{.Width}}" height="{{.Height}}">
   <defs>
     <style>
-      .title { font: bold 18px sans-serif; fill: {{.Theme.TextColor}}; }
-      .subtitle { font: 12px sans-serif; fill: {{.Theme.AxisColor}}; }
+      .title { font: bold 18px sans-serif; fill: {{safeColor .Theme.TextColor}}; }
+      .subtitle { font: 12px sans-serif; fill: {{safeColor .Theme.AxisColor}}; }
       .agent-label { font: bold 12px monospace; }
-      .axis-label { font: 10px sans-serif; fill: {{.Theme.AxisColor}}; }
-      .legend-text { font: 11px sans-serif; fill: {{.Theme.TextColor}}; }
+      .axis-label { font: 10px sans-serif; fill: {{safeColor .Theme.AxisColor}}; }
+      .legend-text { font: 11px sans-serif; fill: {{safeColor .Theme.TextColor}}; }
     </style>
   </defs>
 
   <!-- Background -->
-  <rect width="100%" height="100%" fill="{{.Theme.BackgroundColor}}"/>
+  <rect width="100%" height="100%" fill="{{safeColor .Theme.BackgroundColor}}"/>
 
   {{if .IncludeMetadata}}
   <!-- Title -->
-  <text x="{{.LeftMargin}}" y="25" class="title">Agent Timeline{{if .SessionName}}: {{.SessionName}}{{end}}</text>
+  <text x="{{.LeftMargin}}" y="25" class="title">Agent Timeline{{if .SessionName}}: {{xmlEscape .SessionName}}{{end}}</text>
   <text x="{{.LeftMargin}}" y="45" class="subtitle">{{.TimeStart.Format "2006-01-02 15:04:05"}} - {{.TimeEnd.Format "15:04:05"}} ({{formatDuration .Duration}}) · {{.TotalEvents}} events</text>
   {{end}}
 
   <!-- Timeline tracks -->
   {{range .Agents}}
-  <!-- Agent: {{.AgentID}} -->
-  <text x="10" y="{{add .YOffset 20}}" class="agent-label" fill="{{.Color}}">{{.AgentID}}</text>
+  <!-- Agent: {{xmlComment .AgentID}} -->
+  <text x="10" y="{{add .YOffset 20}}" class="agent-label" fill="{{safeColor .Color}}">{{xmlEscape .AgentID}}</text>
 
   <!-- Background bar -->
-  <rect x="{{$.LeftMargin}}" y="{{.YOffset}}" width="{{$.BarWidth}}" height="{{$.BarHeight}}" fill="{{$.Theme.StoppedColor}}" rx="3"/>
+  <rect x="{{$.LeftMargin}}" y="{{.YOffset}}" width="{{$.BarWidth}}" height="{{$.BarHeight}}" fill="{{safeColor $.Theme.StoppedColor}}" rx="3"/>
 
   <!-- State segments -->
   {{$trackY := .YOffset}}
   {{range .Segments}}
-  <rect x="{{printf "%.1f" .XStart}}" y="{{$trackY}}" width="{{printf "%.1f" .Width}}" height="{{$.BarHeight}}" fill="{{.Color}}" rx="2">
-    <title>{{.State}}: {{formatDuration .Duration}}</title>
+  <rect x="{{printf "%.1f" .XStart}}" y="{{$trackY}}" width="{{printf "%.1f" .Width}}" height="{{$.BarHeight}}" fill="{{safeColor .Color}}" rx="2">
+    <title>{{xmlEscape (printf "%s" .State)}}: {{formatDuration .Duration}}</title>
   </rect>
   {{end}}
   {{end}}
 
   <!-- Time axis -->
   {{$axisY := add (lastAgentY .Agents .TopMargin .BarHeight) 25}}
-  <line x1="{{.LeftMargin}}" y1="{{$axisY}}" x2="{{add .LeftMargin .BarWidth}}" y2="{{$axisY}}" stroke="{{.Theme.AxisColor}}" stroke-width="1"/>
+  <line x1="{{.LeftMargin}}" y1="{{$axisY}}" x2="{{add .LeftMargin .BarWidth}}" y2="{{$axisY}}" stroke="{{safeColor .Theme.AxisColor}}" stroke-width="1"/>
 
   <!-- Time labels -->
   {{range $i, $tick := timeTicks $.TimeStart $.TimeEnd 6}}
   {{$x := tickX $tick $.TimeStart $.Duration $.LeftMargin $.BarWidth}}
-  <line x1="{{$x}}" y1="{{$axisY}}" x2="{{$x}}" y2="{{add $axisY 5}}" stroke="{{$.Theme.AxisColor}}" stroke-width="1"/>
+  <line x1="{{$x}}" y1="{{$axisY}}" x2="{{$x}}" y2="{{add $axisY 5}}" stroke="{{safeColor $.Theme.AxisColor}}" stroke-width="1"/>
   <text x="{{$x}}" y="{{add $axisY 18}}" text-anchor="middle" class="axis-label">{{$tick.Format "15:04"}}</text>
   {{end}}
 
@@ -621,19 +662,19 @@ const svgTemplate = `<?xml version="1.0" encoding="UTF-8"?>
   {{$legendY := add $axisY 40}}
   <text x="{{.LeftMargin}}" y="{{$legendY}}" class="legend-text" font-weight="bold">Legend:</text>
 
-  <rect x="{{add .LeftMargin 60}}" y="{{subtract $legendY 10}}" width="20" height="14" fill="{{.Theme.WorkingColor}}" rx="2"/>
+  <rect x="{{add .LeftMargin 60}}" y="{{subtract $legendY 10}}" width="20" height="14" fill="{{safeColor .Theme.WorkingColor}}" rx="2"/>
   <text x="{{add .LeftMargin 85}}" y="{{$legendY}}" class="legend-text">Working</text>
 
-  <rect x="{{add .LeftMargin 160}}" y="{{subtract $legendY 10}}" width="20" height="14" fill="{{.Theme.WaitingColor}}" rx="2"/>
+  <rect x="{{add .LeftMargin 160}}" y="{{subtract $legendY 10}}" width="20" height="14" fill="{{safeColor .Theme.WaitingColor}}" rx="2"/>
   <text x="{{add .LeftMargin 185}}" y="{{$legendY}}" class="legend-text">Waiting</text>
 
-  <rect x="{{add .LeftMargin 260}}" y="{{subtract $legendY 10}}" width="20" height="14" fill="{{.Theme.IdleColor}}" rx="2"/>
+  <rect x="{{add .LeftMargin 260}}" y="{{subtract $legendY 10}}" width="20" height="14" fill="{{safeColor .Theme.IdleColor}}" rx="2"/>
   <text x="{{add .LeftMargin 285}}" y="{{$legendY}}" class="legend-text">Idle</text>
 
-  <rect x="{{add .LeftMargin 340}}" y="{{subtract $legendY 10}}" width="20" height="14" fill="{{.Theme.ErrorColor}}" rx="2"/>
+  <rect x="{{add .LeftMargin 340}}" y="{{subtract $legendY 10}}" width="20" height="14" fill="{{safeColor .Theme.ErrorColor}}" rx="2"/>
   <text x="{{add .LeftMargin 365}}" y="{{$legendY}}" class="legend-text">Error</text>
 
-  <rect x="{{add .LeftMargin 420}}" y="{{subtract $legendY 10}}" width="20" height="14" fill="{{.Theme.StoppedColor}}" rx="2"/>
+  <rect x="{{add .LeftMargin 420}}" y="{{subtract $legendY 10}}" width="20" height="14" fill="{{safeColor .Theme.StoppedColor}}" rx="2"/>
   <text x="{{add .LeftMargin 445}}" y="{{$legendY}}" class="legend-text">Stopped</text>
   {{end}}
 
@@ -680,9 +721,25 @@ func (e *TimelineExporter) renderPNG(data *timelineData) ([]byte, error) {
 	if scale < 1 {
 		scale = 1
 	}
+	if scale > maxPNGScale {
+		return nil, fmt.Errorf("PNG scale %d exceeds maximum supported scale %d", scale, maxPNGScale)
+	}
+	if data.Width <= 0 || data.Height <= 0 {
+		return nil, fmt.Errorf("invalid PNG dimensions %dx%d", data.Width, data.Height)
+	}
+	maxSide := maxPNGPixels / int64(scale)
+	if int64(data.Width) > maxSide || int64(data.Height) > maxSide {
+		return nil, fmt.Errorf("PNG dimensions %dx%d at scale %d exceed %d-pixel safety limit", data.Width, data.Height, scale, maxPNGPixels)
+	}
 
-	width := data.Width * scale
-	height := data.Height * scale
+	width64 := int64(data.Width) * int64(scale)
+	height64 := int64(data.Height) * int64(scale)
+	if width64 <= 0 || height64 <= 0 || width64 > maxPNGPixels/height64 {
+		return nil, fmt.Errorf("PNG dimensions %dx%d exceed %d-pixel safety limit", width64, height64, maxPNGPixels)
+	}
+
+	width := int(width64)
+	height := int(height64)
 
 	// Create image
 	img := image.NewRGBA(image.Rect(0, 0, width, height))

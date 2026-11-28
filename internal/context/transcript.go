@@ -891,23 +891,24 @@ func PiStatusBarUsage(captured string, capturedAt time.Time) (*TranscriptUsage, 
 func LatestAgentTranscriptUsage(agentType, cwd string, newerThan time.Time) (*TranscriptUsage, bool) {
 	var path string
 	var ok bool
-	switch agentType {
-	case "claude", "cc":
+	canonical := agent.AgentType(agentType).Canonical()
+	switch canonical {
+	case agent.AgentTypeClaudeCode:
 		path, ok = FindClaudeTranscript(DefaultClaudeProjectsDir(), cwd, newerThan)
-	case "codex", "cod":
+	case agent.AgentTypeCodex:
 		path, ok = FindCodexTranscript(DefaultCodexSessionsDir(), cwd, newerThan)
-	case "gemini", "gmi":
+	case agent.AgentTypeGemini:
 		home, _ := os.UserHomeDir()
 		ctx, cancel := stdcontext.WithTimeout(stdcontext.Background(), 2*time.Second)
 		defer cancel()
 		path, ok = agentsession.FindGeminiTranscriptForCwd(ctx, home, cwd, newerThan)
-	case "omp":
+	case agent.AgentTypeOmp:
 		// The omp store layout is owned by agentsession (shared with
 		// session capture/resume discovery).
 		home, _ := os.UserHomeDir()
 		path, _ = agentsession.NewestOmpTranscriptForCwd(agentsession.OmpSessionRoots(home, os.Getenv), cwd, newerThan, nil)
 		ok = path != ""
-	case "pi":
+	case agent.AgentTypePi:
 		home, _ := os.UserHomeDir()
 		path, _ = agentsession.NewestPiTranscriptForCwd(agentsession.PiSessionRoots(home, cwd, os.Getenv, ""), cwd, newerThan, nil)
 		ok = path != ""
@@ -923,7 +924,7 @@ func LatestAgentTranscriptUsage(agentType, cwd string, newerThan time.Time) (*Tr
 	if err != nil || usage == nil {
 		return nil, false
 	}
-	if (agentType == "gemini" || agentType == "gmi") && usage.ProviderSessionID == "" {
+	if canonical == agent.AgentTypeGemini && usage.ProviderSessionID == "" {
 		return nil, false // A native Gemini path must contain Gemini accounting.
 	}
 	return usage, true

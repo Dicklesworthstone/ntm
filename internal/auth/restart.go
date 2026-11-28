@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -32,6 +33,7 @@ type Orchestrator struct {
 	sendInterrupt       func(string) error
 	buildPaneCommand    func(string, string) (string, error)
 	sanitizePaneCommand func(string) (string, error)
+	readLaunchSpec      func(context.Context, string) (*tmux.AgentLaunchSpec, error)
 	setLaunchSpec       func(context.Context, string, tmux.AgentLaunchSpec) error
 	promptBrowserAuth   func(string) error
 	sleep               func(time.Duration)
@@ -54,6 +56,7 @@ func NewOrchestrator(cfg *config.Config) *Orchestrator {
 		sendInterrupt:       tmux.SendInterrupt,
 		buildPaneCommand:    tmux.BuildPaneCommand,
 		sanitizePaneCommand: tmux.SanitizePaneCommand,
+		readLaunchSpec:      tmux.DefaultClient.ReadPaneLaunchSpecContext,
 		setLaunchSpec:       tmux.SetPaneLaunchSpecContext,
 		promptBrowserAuth: func(email string) error {
 			return promptBrowserAuth(os.Stdin, os.Stdout, email)
@@ -363,17 +366,32 @@ func (o *Orchestrator) StartNewAgentSession(ctx RestartContext) error {
 		}
 	}
 
-	// Per-pane Claude credential isolation (GH#237). This path is the one that
-	// most needs it: it fires precisely when a pane has hit an auth or limit
-	// error, which is the symptom of the shared-credential cascade. Relaunching
-	// without the isolated CLAUDE_CONFIG_DIR put the pane straight back onto
-	// the rotating credential, where its next refresh invalidates every other
-	// pane's token — so isolation used to evaporate at the exact moment it was
-	// doing its job.
-	if agentType == "cc" {
-		claudeEnv, isoErr := swarm.ProvisionClaudeIsolation(o.cfg, ctx.ProjectDir, ctx.SessionName, ctx.PaneIndex)
+	metadataCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Per-pane Claude credential isolation (GH#237). Reuse the pane's recorded
+	// ClaudeIsolationKey when present so restarts keep the same isolated config
+	// directory instead of colliding across multi-window pane indices. When no
+	// recorded key exists, key by globally unique pane ID (falling back to pane
+	// index only if PaneID is empty).
+	if agentType == "cc" && o.cfg.Agents.ClaudeIsolateCredentials {
+		isolationKey := ""
+		if o.readLaunchSpec != nil && strings.TrimSpace(ctx.PaneID) != "" {
+			if existing, readErr := o.readLaunchSpec(metadataCtx, ctx.PaneID); readErr == nil && existing != nil {
+				isolationKey = strings.TrimSpace(existing.ClaudeIsolationKey)
+			}
+		}
+		if isolationKey == "" {
+			if trimmedID := strings.TrimPrefix(strings.TrimSpace(ctx.PaneID), "%"); trimmedID != "" {
+				isolationKey = "pane-" + trimmedID
+			} else {
+				isolationKey = strconv.Itoa(ctx.PaneIndex)
+			}
+		}
+		launchSpec.ClaudeIsolationKey = isolationKey
+		claudeEnv, isoErr := swarm.ProvisionClaudeIsolationForKey(o.cfg, ctx.ProjectDir, ctx.SessionName, isolationKey)
 		if isoErr != nil {
-			return fmt.Errorf("isolating credentials for claude pane %d: %w", ctx.PaneIndex, isoErr)
+			return fmt.Errorf("isolating credentials for claude pane %s: %w", isolationKey, isoErr)
 		}
 		agentCmd = claudeEnv.ApplyToCommand(agentCmd)
 	}
@@ -388,8 +406,6 @@ func (o *Orchestrator) StartNewAgentSession(ctx RestartContext) error {
 	if err != nil {
 		return fmt.Errorf("building pane command: %w", err)
 	}
-	metadataCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
 	if err := o.setLaunchSpec(metadataCtx, ctx.PaneID, launchSpec); err != nil {
 		return fmt.Errorf("record auth restart launch settings: %w", err)
 	}

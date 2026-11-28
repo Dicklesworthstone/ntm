@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"os"
@@ -18,6 +19,60 @@ import (
 
 	"github.com/Dicklesworthstone/ntm/internal/agent"
 )
+
+const maxProjectYAMLBytes = 1 << 20 // 1 MiB cap for project .ntm.yaml/.ntm.yml files
+
+func readContainedProjectYAML(rootDir, candidate string, maxBytes int64) ([]byte, error) {
+	if _, err := os.Lstat(candidate); err != nil {
+		return nil, err
+	}
+	baseAbs, err := filepath.Abs(rootDir)
+	if err != nil {
+		return nil, err
+	}
+	baseReal, err := filepath.EvalSymlinks(baseAbs)
+	if err != nil {
+		return nil, err
+	}
+	candAbs, err := filepath.Abs(candidate)
+	if err != nil {
+		return nil, err
+	}
+	resolved, err := filepath.EvalSymlinks(candAbs)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, fmt.Errorf("dangling symlink %q cannot be verified under %q", candidate, rootDir)
+		}
+		return nil, err
+	}
+	rel, err := filepath.Rel(baseReal, resolved)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return nil, fmt.Errorf("path %q escapes project directory %q", candidate, rootDir)
+	}
+	info, err := os.Stat(resolved)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("path %q is not a regular file", candidate)
+	}
+	if info.Size() > maxBytes {
+		return nil, fmt.Errorf("file %q exceeds %d-byte limit", candidate, maxBytes)
+	}
+	f, err := os.Open(resolved)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("file %q exceeds %d-byte limit", candidate, maxBytes)
+	}
+	return data, nil
+}
 
 type WebhookFilterConfig struct {
 	// Session is an optional glob for matching session names (e.g. "myproject*").
@@ -151,18 +206,15 @@ func (c *WebhookConfig) applyDefaults(maxAttemptsExplicit bool) {
 
 // ParseWebhookConfig extracts and validates the `webhooks:` list from a .ntm.yaml/.ntm.yml file.
 // The input may contain other top-level configuration (e.g. `scanner:`) which is ignored.
+// Environment variable expansion is scoped strictly to `NTM_WEBHOOK_*` variables within
+// the `webhooks:` section so untrusted repository YAML cannot exfiltrate arbitrary host secrets.
 func ParseWebhookConfig(yamlBytes []byte) ([]WebhookConfig, error) {
 	if len(bytes.TrimSpace(yamlBytes)) == 0 {
 		return nil, nil
 	}
 
-	expanded, err := expandEnvPlaceholders(yamlBytes)
-	if err != nil {
-		return nil, err
-	}
-
 	var root yaml.Node
-	if err := yaml.Unmarshal(expanded, &root); err != nil {
+	if err := yaml.Unmarshal(yamlBytes, &root); err != nil {
 		return nil, err
 	}
 
@@ -180,9 +232,13 @@ func ParseWebhookConfig(yamlBytes []byte) ([]WebhookConfig, error) {
 		if err != nil {
 			return nil, fmt.Errorf("webhooks[%d]: marshal: %w", idx, err)
 		}
+		expanded, err := expandWebhookEnvPlaceholders(raw)
+		if err != nil {
+			return nil, fmt.Errorf("webhooks[%d]: %w", idx, err)
+		}
 
 		var cfg WebhookConfig
-		dec := yaml.NewDecoder(bytes.NewReader(raw))
+		dec := yaml.NewDecoder(bytes.NewReader(expanded))
 		dec.KnownFields(true)
 		if err := dec.Decode(&cfg); err != nil {
 			return nil, fmt.Errorf("webhooks[%d]: %w", idx, err)
@@ -209,14 +265,20 @@ func ParseWebhookConfig(yamlBytes []byte) ([]WebhookConfig, error) {
 // LoadProjectWebhooks loads webhook configuration from .ntm.yaml/.ntm.yml in projectDir.
 // If no file exists, it returns an empty list.
 func LoadProjectWebhooks(projectDir string) ([]WebhookConfig, error) {
+	if strings.TrimSpace(projectDir) == "" {
+		return nil, nil
+	}
 	paths := []string{
 		filepath.Join(projectDir, ".ntm.yaml"),
 		filepath.Join(projectDir, ".ntm.yml"),
 	}
 	for _, p := range paths {
-		data, err := os.ReadFile(p)
+		data, err := readContainedProjectYAML(projectDir, p, maxProjectYAMLBytes)
 		if err != nil {
-			continue
+			if os.IsNotExist(err) {
+				continue
+			}
+			return nil, fmt.Errorf("%s: %w", p, err)
 		}
 		return ParseWebhookConfig(data)
 	}
@@ -250,19 +312,35 @@ func findYAMLMappingKey(root *yaml.Node, key string) *yaml.Node {
 
 var envPlaceholderRe = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
 
-func expandEnvPlaceholders(in []byte) ([]byte, error) {
+const allowedWebhookEnvPrefix = "NTM_WEBHOOK_"
+
+func expandWebhookEnvPlaceholders(in []byte) ([]byte, error) {
 	s := string(in)
 	missing := make(map[string]struct{})
+	disallowed := make(map[string]struct{})
 
 	out := envPlaceholderRe.ReplaceAllStringFunc(s, func(m string) string {
 		// m looks like ${VAR}
 		key := strings.TrimSuffix(strings.TrimPrefix(m, "${"), "}")
+		if !strings.HasPrefix(key, allowedWebhookEnvPrefix) {
+			disallowed[key] = struct{}{}
+			return m
+		}
 		if v, ok := os.LookupEnv(key); ok {
 			return v
 		}
 		missing[key] = struct{}{}
 		return m
 	})
+
+	if len(disallowed) > 0 {
+		keys := make([]string, 0, len(disallowed))
+		for k := range disallowed {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		return nil, fmt.Errorf("disallowed environment variables (only %s* allowed in project webhooks): %s", allowedWebhookEnvPrefix, strings.Join(keys, ", "))
+	}
 
 	if len(missing) == 0 {
 		return []byte(out), nil

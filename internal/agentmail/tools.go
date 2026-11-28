@@ -464,9 +464,12 @@ func (c *Client) ListContacts(ctx context.Context, projectKey, agentName string)
 		return nil, err
 	}
 
-	var contacts []ContactLink
+	contacts := []ContactLink{}
 	if err := json.Unmarshal(result, &contacts); err != nil {
 		return nil, NewAPIError("list_contacts", 0, err)
+	}
+	if contacts == nil {
+		contacts = []ContactLink{}
 	}
 
 	return contacts, nil
@@ -1141,9 +1144,12 @@ func (c *Client) ListProjectAgents(ctx context.Context, projectKey string) ([]Ag
 	}
 
 	// Fall back to raw array format: [...]
-	var agents []Agent
+	agents := []Agent{}
 	if err := json.Unmarshal([]byte(text), &agents); err != nil {
 		return nil, NewAPIError("list_agents", 0, err)
+	}
+	if agents == nil {
+		agents = []Agent{}
 	}
 
 	return agents, nil
