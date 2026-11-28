@@ -1445,6 +1445,17 @@ unavailable optional handoff is reported in `recovery.warning` while the
 explicit task can still proceed. Failed REST spawns retain the full partial
 result in top-level `details.spawn`; failed jobs retain it in their result.
 
+In `redact` and `block` modes, recovery report strings honor the effective
+spawn policy, including custom secret patterns, even in previews and failed
+spawns. Source context is inspected before field and prompt truncation, so a
+secret crossing either boundary cannot escape policy as a partial token.
+Blocked or incompletely inspected context refuses an executing spawn before
+agent launch; previews still show a safe report without dispatching anything.
+Content fields each fit the same handoff byte budget; source paths
+remain complete references unless redaction masks sensitive text. Reporting
+does not change the source handoff or bypass dispatch: a blocked prompt is
+still refused, while `off` and `warn` retain their configured passthrough.
+
 ### Configuration
 
 The `[spawn]` table supplies defaults for both `ntm spawn` and

@@ -2,6 +2,7 @@ package robot
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -32,6 +33,7 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/process"
 	"github.com/Dicklesworthstone/ntm/internal/ratelimit"
 	"github.com/Dicklesworthstone/ntm/internal/recovery"
+	"github.com/Dicklesworthstone/ntm/internal/redaction"
 	"github.com/Dicklesworthstone/ntm/internal/resilience"
 	"github.com/Dicklesworthstone/ntm/internal/session"
 	"github.com/Dicklesworthstone/ntm/internal/spawnidentity"
@@ -553,9 +555,12 @@ type SpawnRecovery struct {
 	Now          string   `json:"now,omitempty"`           // What this session should do
 	Status       string   `json:"status,omitempty"`        // Previous session status
 	Outcome      string   `json:"outcome,omitempty"`       // Previous session outcome
-	InjectedText string   `json:"injected_text,omitempty"` // Prepared, bounded context; consult delivered_to for dispatch evidence
+	InjectedText string   `json:"injected_text,omitempty"` // Prepared, bounded context filtered for reporting; consult delivered_to for dispatch evidence
 	DeliveredTo  []string `json:"delivered_to"`
 	Warning      string   `json:"warning,omitempty"` // Optional recovery failed; spawning can still proceed
+	// Keep the source until policy has inspected it: formatting and budget
+	// clipping can otherwise leave an unrecognizable prefix of a secret.
+	source *recovery.HandoffContext
 }
 
 // SpawnAssignment represents a work assignment to a spawned agent.
@@ -846,7 +851,13 @@ func GetSpawn(ctx context.Context, opts SpawnOptions, cfg *config.Config) (*Spaw
 	}
 	startTime := time.Now()
 	output := newSpawnOutput(startTime, opts)
-	defer recordSpawnRecoveryDeliveries(output)
+	defer func() {
+		recordSpawnRecoveryDeliveries(output)
+		// Reporting must not rewrite the prompt before dispatch: block mode
+		// still needs the original input to refuse a sensitive handoff. Use
+		// the final effective policy, including assignment's project overlay.
+		sanitizeSpawnRecoveryReport(output.Recovery, cfg)
+	}()
 	correlationID := audit.NewCorrelationID()
 	auditStart := time.Now()
 	auditWorkingDir := ""
@@ -1170,6 +1181,24 @@ func GetSpawn(ctx context.Context, opts SpawnOptions, cfg *config.Config) (*Spaw
 			output.Recovery = &SpawnRecovery{DeliveredTo: []string{}, Warning: recoveryErr.Error()}
 		} else if prepared != nil {
 			output.Recovery = prepared
+			redactCfg := config.DefaultRedactionConfig()
+			if cfg != nil {
+				redactCfg = cfg.Redaction
+			}
+			policy := redactCfg.ToRedactionLibConfig()
+			if !opts.DryRun && (policy.Mode == redaction.ModeRedact || policy.Mode == redaction.ModeBlock) {
+				filtered, policyErr := inspectSpawnHandoff(prepared.source, policy)
+				if policyErr != nil {
+					output.Error = policyErr.Error()
+					output.RobotResponse = NewErrorResponse(policyErr, ErrCodePromptSendFailed,
+						"Review the handoff's sensitive content or spawn with recovery explicitly suppressed")
+					return output, nil
+				}
+				prepared.InjectedText = recovery.TruncateHandoffPrompt(
+					recovery.GetInjectionForType(recovery.SessionFreshSpawn, filtered, nil),
+					spawnHandoffByteBudget(recoveryCfg.MaxRecoveryTokens),
+				)
+			}
 			if opts.hasInitialPrompt() {
 				opts.Prompt = composeSpawnWorkPrompt(prepared.InjectedText, opts.Prompt)
 			} else {
@@ -2852,11 +2881,7 @@ func loadLatestHandoff(ctx context.Context, workDir, sessionName string, maxToke
 	if err != nil || h == nil {
 		return nil, err
 	}
-	budget := recovery.MaxHandoffTokens
-	if maxTokens > 0 && maxTokens < budget {
-		budget = maxTokens
-	}
-	prompt := recovery.TruncateHandoffPrompt(recovery.GetInjectionForType(recovery.SessionFreshSpawn, h, nil), budget*4)
+	prompt := recovery.TruncateHandoffPrompt(recovery.GetInjectionForType(recovery.SessionFreshSpawn, h, nil), spawnHandoffByteBudget(maxTokens))
 	if prompt == "" {
 		return nil, nil
 	}
@@ -2869,7 +2894,97 @@ func loadLatestHandoff(ctx context.Context, workDir, sessionName string, maxToke
 		Outcome:      h.Outcome,
 		InjectedText: prompt,
 		DeliveredTo:  []string{},
+		source:       h,
 	}, nil
+}
+
+func spawnHandoffByteBudget(maxTokens int) int {
+	if maxTokens > 0 && maxTokens < recovery.MaxHandoffTokens {
+		return maxTokens * 4
+	}
+	return recovery.MaxHandoffTokens * 4
+}
+
+// inspectSpawnHandoff applies the shared semantic JSON scanner to the complete
+// structured source before any formatter or prompt-budget truncation. A block
+// or incomplete inspection is a refusal, never a sanitized execution input.
+func inspectSpawnHandoff(source *recovery.HandoffContext, cfg redaction.Config) (*recovery.HandoffContext, error) {
+	if source == nil {
+		return nil, errors.New("handoff source is unavailable for redaction inspection")
+	}
+	data, err := json.Marshal(source)
+	if err != nil {
+		return nil, fmt.Errorf("encode handoff for redaction inspection: %w", err)
+	}
+	result := redaction.ScanJSONAndRedactWithLimits(string(data), cfg, redaction.DefaultScanLimits())
+	if result.LimitExceeded {
+		return nil, &dispatchsvc.Error{Code: dispatchsvc.ErrRedaction, Err: errors.New("handoff redaction inspection limit exceeded")}
+	}
+	if result.Blocked {
+		return nil, &dispatchsvc.Error{Code: dispatchsvc.ErrRedactionBlocked, Err: errors.New("handoff context blocked by redaction policy")}
+	}
+	var filtered recovery.HandoffContext
+	if err := json.Unmarshal([]byte(result.Output), &filtered); err != nil {
+		return nil, &dispatchsvc.Error{Code: dispatchsvc.ErrRedaction, Err: errors.New("handoff redaction did not preserve its structured context")}
+	}
+	return &filtered, nil
+}
+
+// sanitizeSpawnRecoveryReport protects the observational copy returned to
+// robot callers, REST, and job journals, including previews and early failures.
+// Dispatch applies its own policy to the original prompt; this copy is never
+// used as execution input. Metadata cannot bypass the handoff's output budget.
+func sanitizeSpawnRecoveryReport(report *SpawnRecovery, cfg *config.Config) {
+	if report == nil {
+		return
+	}
+	source := report.source
+	report.source = nil
+	reportConfig := config.DefaultRedactionConfig()
+	maxTokens := 0
+	if cfg != nil {
+		reportConfig = cfg.Redaction
+		maxTokens = cfg.SessionRecovery.MaxRecoveryTokens
+	}
+	redactConfig := reportConfig.ToRedactionLibConfig()
+	if redactConfig.Mode == redaction.ModeRedact || redactConfig.Mode == redaction.ModeBlock {
+		redactConfig.Mode = redaction.ModeRedact
+		if source != nil {
+			filtered, err := inspectSpawnHandoff(source, redactConfig)
+			if err != nil {
+				// A plaintext rescan cannot prove that a structured source
+				// rejected by inspection is safe to expose in any field.
+				for _, field := range []*string{
+					&report.HandoffPath, &report.HandoffAge, &report.Goal, &report.Now,
+					&report.Status, &report.Outcome, &report.InjectedText,
+				} {
+					*field = "[Handoff report omitted: redaction inspection failed.]"
+				}
+			} else {
+				report.HandoffPath = filtered.Path
+				report.Goal, report.Now = filtered.Goal, filtered.Now
+				report.Status, report.Outcome = filtered.Status, filtered.Outcome
+				report.InjectedText = recovery.GetInjectionForType(recovery.SessionFreshSpawn, filtered, nil)
+			}
+		}
+		scanner := redaction.NewScanner(redactConfig, redaction.DefaultScanLimits())
+		for _, field := range []*string{
+			&report.HandoffPath, &report.HandoffAge, &report.Goal, &report.Now,
+			&report.Status, &report.Outcome, &report.InjectedText, &report.Warning,
+		} {
+			// Scan before truncating: a length cap must not turn a recognized
+			// secret into an unrecognizable prefix in the report.
+			result := scanner.ScanAndRedact(*field)
+			if result.LimitExceeded {
+				*field = "[Handoff report omitted: redaction inspection limit exceeded.]"
+			} else {
+				*field = result.Output
+			}
+		}
+	}
+	for _, field := range []*string{&report.Goal, &report.Now, &report.Status, &report.Outcome, &report.InjectedText, &report.Warning} {
+		*field = recovery.TruncateHandoffPrompt(*field, spawnHandoffByteBudget(maxTokens))
+	}
 }
 
 func recordSpawnRecoveryDeliveries(output *SpawnOutput) {
