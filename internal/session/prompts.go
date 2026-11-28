@@ -76,6 +76,9 @@ type PromptHistory struct {
 // SessionDir returns the path to the session-specific directory.
 // Creates the directory if it doesn't exist.
 func SessionDir(sessionName string) (string, error) {
+	// sanitizeFilename keeps dots, so "." and ".." would resolve to the
+	// sessions directory itself or to the ntm directory above it. A name that
+	// sanitizes to empty, and an embedded NUL, are rejected too.
 	sanitized := strings.TrimSpace(sanitizeFilename(sessionName))
 	if sessionName != "" && sanitized == "" {
 		return "", fmt.Errorf("invalid session name %q", sessionName)
