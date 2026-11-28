@@ -429,6 +429,34 @@ func TestParser_ParseWithHint_AntigravityLiveFrames(t *testing.T) {
 	}
 }
 
+func TestParser_AntigravityQuotaRecoveryRequiresNewForegroundWork(t *testing.T) {
+	const work = "esc to cancel       auto · Gemini 4 Neon · xhigh\n"
+	for _, tc := range []struct {
+		name string
+		text string
+		rate bool
+	}{
+		{"recovered", "Quota exceeded\n● Running command\n" + work, false},
+		{"new limit", work + "Quota exceeded\n", true},
+		{"background only", "Quota exceeded\n? for shortcuts · 1 task(s) · /tasks\n", true},
+		{"new idle frame", "Quota exceeded\n" + work + ">\n? for shortcuts · 0 task(s) · /tasks\n", true},
+		{"exited", "Quota exceeded\n" + work + "user@host:~/demo$ ", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state, err := NewParser().ParseWithHint(tc.text, AgentTypeAntigravity)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if state.IsRateLimited != tc.rate {
+				t.Fatalf("rate_limited = %v, want %v: %+v", state.IsRateLimited, tc.rate, state)
+			}
+			if !tc.rate && (!state.IsWorking || state.IsIdle) {
+				t.Fatalf("recovered foreground turn is not working: %+v", state)
+			}
+		})
+	}
+}
+
 func TestParser_Parse_Codex_LowContext(t *testing.T) {
 	p := NewParser()
 	output := `Some work done...

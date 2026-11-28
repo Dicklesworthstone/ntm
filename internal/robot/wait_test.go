@@ -998,6 +998,46 @@ func TestGetWaitIdleReturnsForCodexPaneQuotingAnErrorRealTmux(t *testing.T) {
 	}
 }
 
+// GitHub #389: exercise the wait surface against captured Antigravity frames,
+// including a feedback survey hiding the composer while a task still runs.
+func TestGetWaitAntigravityToolErrorsWithLiveWorkRealTmux(t *testing.T) {
+	session, pane := newCodexWaitTestPane(t)
+	const failedTool = "○ Thought for 12s\n● Ran 2 commands (1 failed)\n  Error: planted negative assertion failed\n"
+	const survey = " How's the CLI experience so far? Help us improve:\n [1] Good  [2] Fine  [3] Bad  [0] Skip\n\n"
+	for _, tc := range []struct {
+		name    string
+		content string
+		marker  string
+		want    AgentState
+	}{
+		{"foreground", failedTool + "● Running (scripts/check-diff)\n" + survey + "esc to cancel\n", "esc to cancel", StateThinking},
+		{"background", failedTool + survey + "? for shortcuts · 1 task(s) · /tasks\n", "/tasks", StateWaitingOnJob},
+		{"current provider error", "Error: provider unavailable\n" + survey + "? for shortcuts · 1 task(s) · /tasks\n", "provider unavailable", StateError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			renderCodexWaitFrame(t, session, pane, tc.content, tc.marker)
+			if _, err := tmux.DefaultClient.Run("select-pane", "-t", pane, "-T", session+"__agy_1"); err != nil {
+				t.Fatalf("title Antigravity pane: %v", err)
+			}
+			response, code := GetWaitContext(t.Context(), WaitOptions{
+				Session: session, Condition: WaitConditionAgentReady,
+				Timeout: 5 * time.Second, PollInterval: 50 * time.Millisecond, ExitOnError: true,
+			})
+			t.Logf("wait response: %+v", response)
+			if tc.want == StateError {
+				if code != 1 || response.Success || response.ErrorCode != "AGENT_ERROR" {
+					t.Fatalf("provider failure returned exit=%d response=%+v", code, response)
+				}
+			} else if code != 0 || !response.Success {
+				t.Fatalf("live work returned exit=%d response=%+v", code, response)
+			}
+			if len(response.Agents) != 1 || response.Agents[0].Pane != pane || response.Agents[0].State != string(tc.want) {
+				t.Fatalf("wait agents = %+v, want %s in %s", response.Agents, tc.want, pane)
+			}
+		})
+	}
+}
+
 func TestGetWaitIdleBlocksUntilBackgroundJobClearsRealTmux(t *testing.T) {
 	session, pane := newCodexWaitTestPane(t)
 	const prompt = "› Ask Codex to do anything\n"

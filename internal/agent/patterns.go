@@ -328,7 +328,8 @@ var (
 	agyHeaderPattern = regexp.MustCompile(`(?i)antigravity`)
 
 	// agyCancelHintRe matches the footer shown only while a turn is active.
-	agyCancelHintRe = regexp.MustCompile(`(?i)\besc\s+to\s+cancel\b`)
+	agyCancelHintRe   = regexp.MustCompile(`(?i)\besc\s+to\s+cancel\b`)
+	agyCancelFooterRe = regexp.MustCompile(`(?i)^[ \t]*esc\s+to\s+cancel\b`)
 
 	// The bare composer prompt is followed by shortcut/model footer lines, so
 	// Gemini's end-of-buffer prompt expression cannot see it.
@@ -448,6 +449,36 @@ func AntigravityActivelyWorking(output string, paneWidth int) bool {
 	clean := trimTrailingBlankLines(stripANSICodes(output))
 	tail := util.GetLastNLines(clean, util.WidthAdaptiveTailLines(paneWidth, agyLiveTailLines))
 	return agyCancelHintRe.MatchString(tail)
+}
+
+// AntigravityLiveWorkTail returns the newest live work footer and any output
+// below it. An empty tail means no authoritative work frame was found.
+// foreground distinguishes an active turn's cancel footer from a background
+// task footer: background jobs do not prove that a provider limit has lifted.
+// Errors below the returned boundary are newer than the work evidence and
+// must still be honored. A shell or trust dialog invalidates the work frame.
+func AntigravityLiveWorkTail(output string, paneWidth int) (tail string, foreground bool) {
+	clean := trimTrailingBlankLines(stripANSICodes(strings.ReplaceAll(output, "\r\n", "\n")))
+	if HasTrailingShellExitPrompt(clean) || TrustDialogVisible(clean) {
+		return "", false
+	}
+	live := util.GetLastNLines(clean, util.WidthAdaptiveTailLines(paneWidth, agyLiveTailLines))
+	lines := strings.Split(live, "\n")
+	hasJobs := BackgroundJobCount(clean, AgentTypeAntigravity, paneWidth) > 0
+	for i := len(lines) - 1; i >= 0; i-- {
+		if agyCancelFooterRe.MatchString(lines[i]) {
+			return strings.Join(lines[i:], "\n"), true
+		}
+		if hasJobs && agyJobFooterRe.MatchString(strings.ReplaceAll(lines[i], "\u00a0", " ")) {
+			return strings.Join(lines[i:], "\n"), false
+		}
+		// A newer composer or idle footer supersedes an earlier cancel
+		// hint, including an explicit zero-task frame after work finished.
+		if matchAnyRegex(lines[i], agyIdlePatterns) {
+			return "", false
+		}
+	}
+	return "", false
 }
 
 // Cursor (cursor) patterns.
