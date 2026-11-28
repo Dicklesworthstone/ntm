@@ -967,7 +967,20 @@ func TestE2EHealthAutoRestartUsesEffectiveAgentConfig(t *testing.T) {
 	fixture := newRobotProcessFixture(t, "health-configured-restart")
 	markerPath := filepath.Join(fixture.root, "configured-codex-launched")
 	agentPath := filepath.Join(fixture.root, "configured-codex")
-	agentScript := fmt.Sprintf("#!/bin/sh\nprintf 'Codex> \\n100%%%% context left\\n'\nprintf 'configured\\n' > %q\nwhile IFS= read -r line; do\n  printf 'received: %%s\\nCodex> \\n100%%%% context left\\n' \"$line\"\ndone\n", markerPath)
+	// Restart-pane reports a relaunch as failed until the agent is ready, and
+	// Codex readiness needs the live composer glyph and one stable non-shell
+	// foreground process (c20b9241, d4bbc4d3; pinned by
+	// TestRestartReadinessRequiresCurrentCodexUI). A `#!/bin/sh` read loop
+	// that prints "Codex> " has neither, so every restart here failed. Exec
+	// the fakeshell fixture, as the restart-bead e2e does.
+	fakeshellBin, fakeshellErr := ensureFakeshellBin()
+	if fakeshellErr != nil {
+		t.Fatalf("build fakeshell fixture: %v", fakeshellErr)
+	}
+	agentScript := fmt.Sprintf(`#!/bin/sh
+printf 'configured\n' > %s
+exec %s --mode=echo --tty-noecho --prompt='Codex> › ' --banner='100%% context left'
+`, tmux.ShellQuote(markerPath), tmux.ShellQuote(fakeshellBin))
 	if err := os.WriteFile(agentPath, []byte(agentScript), 0o700); err != nil {
 		t.Fatalf("write configured Codex agent: %v", err)
 	}
@@ -981,10 +994,10 @@ func TestE2EHealthAutoRestartUsesEffectiveAgentConfig(t *testing.T) {
 	time.Sleep(31 * time.Second)
 
 	tmuxWrapper := filepath.Join(fixture.root, "tmux")
-	// The respawn arrives as a guarded if-shell (see restartFakeTMUXScript).
+	// The respawn arrives as a guarded if-shell (see guardAwareTMUXScript).
 	// Matching only $1 let it through: the pane was replaced, so the
 	// follow-up run below found nothing stuck.
-	tmuxWrapperScript := restartFakeTMUXScript(`if [ "$cmd" = respawn-pane ]; then
+	tmuxWrapperScript := guardAwareTMUXScript(`if [ "$cmd" = respawn-pane ]; then
   printf 'injected respawn failure\n' >&2
   exit 72
 fi
@@ -1060,34 +1073,69 @@ fi
 	}
 }
 
-// restartFakeTMUXScript returns a tmux wrapper script for the built-binary
-// restart tests. It records pane actuations to $NTM_E2E_RESTART_ACTUATION_LOG
-// when that is set, runs body, and then hands the call to $NTM_E2E_REAL_TMUX.
+// guardAwareTMUXScript returns a tmux wrapper script for built-binary e2e
+// tests. It records pane actuations to $NTM_E2E_RESTART_ACTUATION_LOG when
+// that is set, runs body, and then hands the call to $NTM_E2E_REAL_TMUX.
 //
-// ntm sends guarded pane mutations (respawn-pane, send-keys, paste-buffer) as
-// `if-shell -F -t <pane> <predicate> '<command>' 'display-message -p
-// ntm_pane_identity_changed'`, with each word of <command> single-quoted, so
-// the mutation is not $1. A wrapper that only reads $1 never sees it: its
-// injected failures never fire and its "no actuation" checks pass vacuously.
-// The prelude recovers the effective command for both forms. body reads it as
-// $cmd (the tmux command name), $last (its final word) and $words (every word,
-// space-joined and space-padded), while "$@" stays the original argv for the
-// real tmux.
-func restartFakeTMUXScript(body string) string {
+// ntm sends guarded pane mutations (respawn-pane, send-keys, paste-buffer,
+// kill-pane, set-option -p) as `if-shell -F -t <pane> <predicate> '<command>'
+// 'display-message -p ntm_pane_identity_changed'`, with each word of
+// <command> single-quoted, so the mutation is not $1. A wrapper that only
+// reads $1 never sees it: its injected failures never fire and its "no
+// actuation" checks pass vacuously.
+//
+// The prelude makes both forms look the same to body: "$@" is the effective
+// command (the guarded one, unquoted, or the direct call), so body can test
+// "${1:-}" and loop over "$@" as for a direct call. It also sets $cmd (the
+// command name), $last (its final word), $target (the -t value), $literal
+// and $enter (1 when it has -l, or an Enter key), $line (the words
+// space-joined) and $words (the same, space-padded). body must reach tmux
+// only through `ntm_e2e_real "$@"`, which runs the call as ntm sent it,
+// guard included; the final hand-off does the same.
+func guardAwareTMUXScript(body string) string {
+	if strings.Contains(body, `"$NTM_E2E_REAL_TMUX"`) {
+		panic(`guardAwareTMUXScript: body must call ntm_e2e_real, not "$NTM_E2E_REAL_TMUX", or a guarded call reaches tmux without its guard`)
+	}
 	return `#!/bin/sh
-ntm_e2e_effective() {
-  cmd=${1:-}
-  last=
-  for arg in "$@"; do last=$arg; done
-  line=$*
-  words=" $* "
-}
+ntm_e2e_guarded=0
 if [ "$#" -eq 7 ] && [ "$1" = if-shell ] && [ "$2" = -F ] && [ "$3" = -t ] &&
    [ "$7" = "display-message -p ntm_pane_identity_changed" ]; then
-  eval "ntm_e2e_effective $6"
-else
-  ntm_e2e_effective "$@"
+  ntm_e2e_guarded=1
+  ntm_e2e_pane=$4
+  ntm_e2e_predicate=$5
+  ntm_e2e_command=$6
+  eval "set -- $6"
 fi
+ntm_e2e_real() {
+  if [ "$ntm_e2e_guarded" = 1 ]; then
+    "$NTM_E2E_REAL_TMUX" if-shell -F -t "$ntm_e2e_pane" "$ntm_e2e_predicate" "$ntm_e2e_command" "display-message -p ntm_pane_identity_changed"
+  else
+    "$NTM_E2E_REAL_TMUX" "$@"
+  fi
+}
+cmd=${1:-}
+last=
+target=
+literal=0
+enter=0
+ntm_e2e_previous=
+ntm_e2e_options=1
+for arg in "$@"; do
+  last=$arg
+  if [ "$arg" = Enter ]; then enter=1; fi
+  if [ "$ntm_e2e_options" = 1 ]; then
+    if [ "$arg" = -- ]; then
+      ntm_e2e_options=0
+    elif [ "$ntm_e2e_previous" = -t ] && [ -z "$target" ]; then
+      target=$arg
+    elif [ "$arg" = -l ]; then
+      literal=1
+    fi
+  fi
+  ntm_e2e_previous=$arg
+done
+line=$*
+words=" $* "
 if [ -n "${NTM_E2E_RESTART_ACTUATION_LOG:-}" ]; then
   case "$cmd" in
     respawn-pane|send-keys|load-buffer|paste-buffer|set-buffer|delete-buffer)
@@ -1095,24 +1143,39 @@ if [ -n "${NTM_E2E_RESTART_ACTUATION_LOG:-}" ]; then
       ;;
   esac
 fi
-` + body + `exec "$NTM_E2E_REAL_TMUX" "$@"
+` + body + `if [ "$ntm_e2e_guarded" = 1 ]; then
+  exec "$NTM_E2E_REAL_TMUX" if-shell -F -t "$ntm_e2e_pane" "$ntm_e2e_predicate" "$ntm_e2e_command" "display-message -p ntm_pane_identity_changed"
+fi
+exec "$NTM_E2E_REAL_TMUX" "$@"
 `
 }
 
 // A guarded mutation must look the same to the wrapper as a direct call, and
-// the real tmux must still get the guarded argv unchanged.
-func TestRestartFakeTMUXScriptSeesGuardedMutations(t *testing.T) {
+// the real tmux must still get the guarded argv unchanged, both through
+// ntm_e2e_real and through the final hand-off.
+func TestGuardAwareTMUXScriptSeesGuardedMutations(t *testing.T) {
 	dir := t.TempDir()
 	realTMUX := filepath.Join(dir, "real-tmux")
 	if err := os.WriteFile(realTMUX, []byte("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NTM_E2E_TEST_REAL_LOG\"\n"), 0o700); err != nil {
 		t.Fatalf("write real tmux stub: %v", err)
 	}
 	wrapper := filepath.Join(dir, "tmux")
-	body := `printf '%s|%s\n' "$cmd" "$last" >> "$NTM_E2E_TEST_SEEN_LOG"
+	// A body written for direct calls: it tests "${1:-}" and loops over "$@".
+	body := `printf '%s|%s|%s|%s|%s\n' "$cmd" "$last" "$target" "$literal" "$enter" >> "$NTM_E2E_TEST_SEEN_LOG"
+direct_name=${1:-}
+direct_args=0
+for arg in "$@"; do direct_args=$((direct_args + 1)); done
+printf '%s %s\n' "$direct_name" "$direct_args" >> "$NTM_E2E_TEST_DIRECT_LOG"
+if [ "${1:-}" = send-keys ] && [ "$enter" = 1 ]; then
+  ntm_e2e_real "$@"
+  printf 'passed through\n' >> "$NTM_E2E_TEST_DIRECT_LOG"
+  exit 0
+fi
 `
-	if err := os.WriteFile(wrapper, []byte(restartFakeTMUXScript(body)), 0o700); err != nil {
+	if err := os.WriteFile(wrapper, []byte(guardAwareTMUXScript(body)), 0o700); err != nil {
 		t.Fatalf("write wrapper: %v", err)
 	}
+	directLog := filepath.Join(dir, "direct.log")
 	realLog := filepath.Join(dir, "real.log")
 	seenLog := filepath.Join(dir, "seen.log")
 	actuationLog := filepath.Join(dir, "actuation.log")
@@ -1123,6 +1186,7 @@ func TestRestartFakeTMUXScriptSeesGuardedMutations(t *testing.T) {
 			"NTM_E2E_REAL_TMUX="+realTMUX,
 			"NTM_E2E_TEST_REAL_LOG="+realLog,
 			"NTM_E2E_TEST_SEEN_LOG="+seenLog,
+			"NTM_E2E_TEST_DIRECT_LOG="+directLog,
 			"NTM_E2E_RESTART_ACTUATION_LOG="+actuationLog,
 		)
 		if out, err := cmd.CombinedOutput(); err != nil {
@@ -1141,9 +1205,11 @@ func TestRestartFakeTMUXScriptSeesGuardedMutations(t *testing.T) {
 	// text, never run.
 	prompt := "it's $(touch " + filepath.Join(dir, "ran") + ") `true`"
 	guardedRespawn := guarded("respawn-pane", "-t", "%7", "-k")
+	guardedPrompt := guarded("send-keys", "-t", "%7", "-l", "--", prompt)
+	guardedEnter := guarded("send-keys", "-t", "%7", "Enter")
 	run(guardedRespawn...)
-	run(guarded("send-keys", "-t", "%7", "-l", "--", prompt)...)
-	run(guarded("send-keys", "-t", "%7", "Enter")...)
+	run(guardedPrompt...)
+	run(guardedEnter...)
 	run("send-keys", "-t", "%7", "Enter")
 	run("capture-pane", "-p", "-t", "%7")
 
@@ -1154,9 +1220,17 @@ func TestRestartFakeTMUXScriptSeesGuardedMutations(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read seen log: %v", err)
 	}
-	wantSeen := "respawn-pane|-k\nsend-keys|" + prompt + "\nsend-keys|Enter\nsend-keys|Enter\ncapture-pane|%7\n"
+	wantSeen := "respawn-pane|-k|%7|0|0\nsend-keys|" + prompt + "|%7|1|0\nsend-keys|Enter|%7|0|1\nsend-keys|Enter|%7|0|1\ncapture-pane|%7|%7|0|0\n"
 	if string(seen) != wantSeen {
 		t.Fatalf("wrapper saw\n%s\nwant\n%s", seen, wantSeen)
+	}
+	direct, err := os.ReadFile(directLog)
+	if err != nil {
+		t.Fatalf("read direct-style log: %v", err)
+	}
+	wantDirect := "respawn-pane 4\nsend-keys 6\nsend-keys 4\npassed through\nsend-keys 4\npassed through\ncapture-pane 4\n"
+	if string(direct) != wantDirect {
+		t.Fatalf("direct-style body saw\n%s\nwant\n%s", direct, wantDirect)
 	}
 	actuations, err := os.ReadFile(actuationLog)
 	if err != nil {
@@ -1170,9 +1244,30 @@ func TestRestartFakeTMUXScriptSeesGuardedMutations(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read real tmux log: %v", err)
 	}
-	if first := strings.SplitN(string(realCalls), "\n", 2)[0]; first != strings.Join(guardedRespawn, " ") {
-		t.Fatalf("real tmux got %q, want the guarded argv %q", first, strings.Join(guardedRespawn, " "))
+	// The guarded calls reach tmux with their guard, whether the body passed
+	// them through (the Enter) or the final hand-off did.
+	wantReal := strings.Join([]string{
+		strings.Join(guardedRespawn, " "),
+		strings.Join(guardedPrompt, " "),
+		strings.Join(guardedEnter, " "),
+		"send-keys -t %7 Enter",
+		"capture-pane -p -t %7",
+	}, "\n") + "\n"
+	if string(realCalls) != wantReal {
+		t.Fatalf("real tmux got\n%s\nwant\n%s", realCalls, wantReal)
 	}
+}
+
+// A body that calls the real tmux directly would hand it a guarded command
+// without its guard.
+func TestGuardAwareTMUXScriptRefusesDirectRealTMUXCalls(t *testing.T) {
+	defer func() {
+		if recover() == nil {
+			t.Fatal(`guardAwareTMUXScript accepted a body that calls "$NTM_E2E_REAL_TMUX" directly`)
+		}
+	}()
+	_ = guardAwareTMUXScript(`"$NTM_E2E_REAL_TMUX" "$@"
+`)
 }
 
 func TestE2EAtomicRestartBeadPolicyAndDurabilityBuiltProcess(t *testing.T) {
@@ -1431,7 +1526,7 @@ exec %s --mode=echo --tty-noecho --log=%s --prompt='Codex> › ' --banner='100%%
 
 	actuationLog := filepath.Join(fixture.root, "restart-rejection-actuation.log")
 	tmuxWrapper := filepath.Join(fakeBin, "tmux-guard")
-	wrapper := restartFakeTMUXScript(`if [ "$cmd" = capture-pane ] &&
+	wrapper := guardAwareTMUXScript(`if [ "$cmd" = capture-pane ] &&
    [ -n "${NTM_E2E_RESTART_READINESS_CAPTURE:-}" ] &&
    [ -n "${NTM_E2E_RESTART_AGENT_STARTED:-}" ] &&
    [ -e "$NTM_E2E_RESTART_AGENT_STARTED" ]; then
@@ -1768,8 +1863,8 @@ while :; do sleep 1; done
 	normalRespawnDone := filepath.Join(fixture.root, "normal-respawn-completed")
 	normalActuationLog := filepath.Join(fixture.root, "normal-respawn-actuation.log")
 	normalTmuxWrapper := filepath.Join(fakeBin, "tmux-normal-respawn-guard")
-	normalWrapperScript := restartFakeTMUXScript(`if [ "$cmd" = respawn-pane ]; then
-  "$NTM_E2E_REAL_TMUX" "$@"
+	normalWrapperScript := guardAwareTMUXScript(`if [ "$cmd" = respawn-pane ]; then
+  ntm_e2e_real "$@"
   status=$?
   if [ "$status" -eq 0 ]; then
     : > "$NTM_E2E_NORMAL_RESPAWN_DONE"
@@ -1921,8 +2016,8 @@ fi
 	lateRelaunchDone := filepath.Join(fixture.root, "late-relaunch-send-return")
 	lateRelaunchActuationLog := filepath.Join(fixture.root, "late-relaunch-actuation.log")
 	lateRelaunchTmuxWrapper := filepath.Join(fakeBin, "tmux-late-relaunch-guard")
-	lateRelaunchWrapperScript := restartFakeTMUXScript(`if [ "$cmd" = send-keys ] && [ "$last" = Enter ] && [ ! -e "$NTM_E2E_LATE_RELAUNCH_DONE" ]; then
-  "$NTM_E2E_REAL_TMUX" "$@"
+	lateRelaunchWrapperScript := guardAwareTMUXScript(`if [ "$cmd" = send-keys ] && [ "$last" = Enter ] && [ ! -e "$NTM_E2E_LATE_RELAUNCH_DONE" ]; then
+  ntm_e2e_real "$@"
   status=$?
   if [ "$status" -eq 0 ]; then
     attempts=0
@@ -1993,16 +2088,16 @@ fi
 	latePromptDone := filepath.Join(fixture.root, "late-prompt-consumed")
 	latePromptActuationLog := filepath.Join(fixture.root, "late-prompt-actuation.log")
 	latePromptTmuxWrapper := filepath.Join(fakeBin, "tmux-late-prompt-guard")
-	latePromptWrapperScript := restartFakeTMUXScript(`case "$words" in
+	latePromptWrapperScript := guardAwareTMUXScript(`case "$words" in
   *"$NTM_E2E_LATE_PROMPT"*)
-    "$NTM_E2E_REAL_TMUX" "$@"
+    ntm_e2e_real "$@"
     status=$?
     if [ "$status" -eq 0 ]; then : > "$NTM_E2E_LATE_PROMPT_STAGED"; fi
     exit "$status"
     ;;
 esac
 if [ "$cmd" = send-keys ] && [ "$last" = Enter ] && [ -e "$NTM_E2E_LATE_PROMPT_STAGED" ] && [ ! -e "$NTM_E2E_LATE_PROMPT_DONE" ]; then
-  "$NTM_E2E_REAL_TMUX" "$@"
+  ntm_e2e_real "$@"
   status=$?
   if [ "$status" -eq 0 ]; then
     attempts=0
@@ -2079,17 +2174,42 @@ func TestE2EAtomicRobotContextInjectProjectResolutionCancellationBuiltBinary(t *
 		if err := os.WriteFile(filepath.Join(fixture.projectDir, "AGENTS.md"), []byte("# "+sentinel+"\n"), 0o600); err != nil {
 			t.Fatalf("write context injection sentinel: %v", err)
 		}
+		// The fixture pane is titled as a Codex agent but runs bash, and
+		// dispatch refuses that as PANE_AGENT_DEAD (ntm-0g0b; see
+		// e2e/fakeshell). Replace the shell with the fakeshell fixture, which
+		// is a non-shell foreground process with the Codex composer glyph, so
+		// the positive control has a live agent to inject into.
+		fakeshellBin, fakeshellErr := ensureFakeshellBin()
+		if fakeshellErr != nil {
+			t.Fatalf("build fakeshell fixture: %v", fakeshellErr)
+		}
+		agentLog := filepath.Join(fixture.root, "context-inject-positive-agent.log")
+		fixture.mustTMUXOutput(t, "send-keys", "-t", fixture.paneID, "-l",
+			"exec "+tmux.ShellQuote(fakeshellBin)+" --mode=echo --tty-noecho --log="+tmux.ShellQuote(agentLog)+" --prompt='Codex> › '")
+		fixture.mustTMUXOutput(t, "send-keys", "-t", fixture.paneID, "Enter")
+		agentDeadline := time.Now().Add(10 * time.Second)
+		for {
+			command := strings.TrimSpace(fixture.mustTMUXOutput(t, "display-message", "-p", "-t", fixture.paneID, "#{pane_current_command}"))
+			captured := fixture.mustTMUXOutput(t, "capture-pane", "-p", "-t", fixture.paneID)
+			lines := strings.Split(strings.TrimRight(captured, " \n"), "\n")
+			if command == "fakeshell" && strings.TrimSpace(lines[len(lines)-1]) == "Codex> ›" {
+				break
+			}
+			if time.Now().After(agentDeadline) {
+				t.Fatalf("fake Codex agent did not start: pane command=%q capture=%q", command, captured)
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
 
 		mutationLog := filepath.Join(fixture.root, "context-inject-positive-mutations.log")
 		tmuxWrapper := filepath.Join(fixture.root, "tmux-context-inject-positive")
-		wrapperScript := `#!/bin/sh
+		wrapperScript := guardAwareTMUXScript(`
 case "${1:-}" in
   send-keys|respawn-pane|kill-pane|kill-window|kill-session|load-buffer|set-buffer|paste-buffer|delete-buffer)
     printf '%s\n' "$*" >> "$NTM_E2E_CONTEXT_INJECT_MUTATION_LOG"
     ;;
 esac
-exec "$NTM_E2E_REAL_TMUX" "$@"
-`
+`)
 		if err := os.WriteFile(tmuxWrapper, []byte(wrapperScript), 0o700); err != nil {
 			t.Fatalf("write positive-control tmux wrapper: %v", err)
 		}
@@ -2124,9 +2244,15 @@ exec "$NTM_E2E_REAL_TMUX" "$@"
 		if err != nil {
 			t.Fatalf("read positive context injection mutations: %v", err)
 		}
-		if strings.Count(string(mutations), "send-keys") != 2 || !strings.Contains(string(mutations), sentinel) {
+		// Multi-line Codex content goes through a tmux buffer, not send-keys
+		// argv (needsBufferSend, pinned by TestNeedsBufferSend), so the
+		// sentinel is proven by the agent's own received-lines log.
+		if strings.Count(string(mutations), "send-keys") != 2 ||
+			!strings.Contains(string(mutations), "paste-buffer") ||
+			!strings.Contains(string(mutations), "-t "+fixture.paneID) {
 			t.Fatalf("positive control did not reach expected pane mutations: %s", mutations)
 		}
+		fixture.waitForFileContents(t, agentLog, sentinel)
 	})
 
 	t.Run("SIGINT cancels blocked project list-panes before mutation", func(t *testing.T) {
@@ -2142,7 +2268,7 @@ exec "$NTM_E2E_REAL_TMUX" "$@"
 		listPanesStarted := filepath.Join(fixture.root, "context-inject-list-panes-started")
 		mutationLog := filepath.Join(fixture.root, "context-inject-canceled-mutations.log")
 		tmuxWrapper := filepath.Join(fixture.root, "tmux-context-inject-cancel")
-		wrapperScript := `#!/bin/sh
+		wrapperScript := guardAwareTMUXScript(`
 if [ "${1:-}" = "list-panes" ]; then
   printf 'started\n' > "$NTM_E2E_CONTEXT_INJECT_LIST_PANES_STARTED"
   exec sleep 30
@@ -2152,8 +2278,7 @@ case "${1:-}" in
     printf '%s\n' "$*" >> "$NTM_E2E_CONTEXT_INJECT_MUTATION_LOG"
     ;;
 esac
-exec "$NTM_E2E_REAL_TMUX" "$@"
-`
+`)
 		if err := os.WriteFile(tmuxWrapper, []byte(wrapperScript), 0o700); err != nil {
 			t.Fatalf("write cancellation tmux wrapper: %v", err)
 		}
@@ -2501,7 +2626,7 @@ func TestE2EAtomicSmartRestartCancellationBuiltBinary(t *testing.T) {
 		listStarted := filepath.Join(fixture.root, "smart-restart-list-sessions-started")
 		mutationLog := filepath.Join(fixture.root, "smart-restart-pre-resolution-mutations.log")
 		tmuxWrapper := filepath.Join(fixture.root, "tmux-smart-restart-resolve-cancel")
-		wrapperScript := `#!/bin/sh
+		wrapperScript := guardAwareTMUXScript(`
 if [ "${1:-}" = "list-sessions" ]; then
   printf 'started\n' > "$NTM_E2E_SMART_RESTART_LIST_STARTED"
   exec sleep 30
@@ -2511,8 +2636,7 @@ case "${1:-}" in
     printf '%s\n' "$*" >> "$NTM_E2E_SMART_RESTART_MUTATION_LOG"
     ;;
 esac
-exec "$NTM_E2E_REAL_TMUX" "$@"
-`
+`)
 		if err := os.WriteFile(tmuxWrapper, []byte(wrapperScript), 0o700); err != nil {
 			t.Fatalf("write pre-resolution tmux wrapper: %v", err)
 		}
@@ -2655,12 +2779,25 @@ exec "$NTM_E2E_REAL_TMUX" "$@"
 		t.Fatalf("create smart-restart fake bin: %v", err)
 	}
 	agentStarted := filepath.Join(fixture.root, "smart-restart-agent-started")
-	agentPath := filepath.Join(fakeBin, "cod")
+	// A live smart restart relaunches with the rendered [agents] template,
+	// not the bare `cod` alias (3cd26032, resolveSmartRestartLiveLaunch;
+	// rendering pinned by TestRestartAgentLaunchCommandRendersTemplate), and
+	// the default Codex template runs `codex`.
+	agentPath := filepath.Join(fakeBin, "codex")
+	// Codex restart readiness needs the live composer glyph and one stable
+	// non-shell foreground process (c20b9241, d4bbc4d3; pinned by
+	// TestRestartReadinessRequiresCurrentCodexUI). A `#!/bin/sh` loop that
+	// prints "Codex> " has neither, so the post-cancel observation could
+	// never see the relaunched agent as ready. Exec the fakeshell fixture,
+	// as the restart-bead e2e does.
+	fakeshellBin, fakeshellErr := ensureFakeshellBin()
+	if fakeshellErr != nil {
+		t.Fatalf("build fakeshell fixture: %v", fakeshellErr)
+	}
 	agentScript := fmt.Sprintf(`#!/bin/sh
 printf 'started\n' > %s
-printf 'Codex> \n100%%%% context left\n'
-while :; do sleep 1; done
-`, tmux.ShellQuote(agentStarted))
+exec %s --mode=echo --tty-noecho --prompt='Codex> › ' --banner='100%% context left'
+`, tmux.ShellQuote(agentStarted), tmux.ShellQuote(fakeshellBin))
 	if err := os.WriteFile(agentPath, []byte(agentScript), 0o700); err != nil {
 		t.Fatalf("write smart-restart agent: %v", err)
 	}
@@ -2672,10 +2809,14 @@ while :; do sleep 1; done
 	time.Sleep(100 * time.Millisecond)
 
 	launchActuated := filepath.Join(fixture.root, "smart-restart-launch-actuated")
+	launchStaged := filepath.Join(fixture.root, "smart-restart-launch-staged")
 	actuationLog := filepath.Join(fixture.root, "smart-restart-actuation.log")
 	tmuxWrapper := filepath.Join(fakeBin, "tmux-smart-restart-cancel")
-	wrapperScript := `#!/bin/sh
-target=""
+	// The launch is typed as `send-keys -l -- <command>` and submitted by a
+	// separate `send-keys Enter` (sendKeysWithDelayContext), so the agent can
+	// only start after that Enter. Waiting for it right after the typed
+	// command always timed out (exit 93) and failed the launch.
+	wrapperScript := guardAwareTMUXScript(`target=""
 previous=""
 last=""
 for arg in "$@"; do
@@ -2688,7 +2829,15 @@ if [ "${1:-}" = "send-keys" ]; then
   case "$last" in cod*) launch=1 ;; esac
   printf 'send-keys target=%s launch=%s\n' "$target" "$launch" >> "$NTM_E2E_SMART_RESTART_ACTUATION_LOG"
   if [ "$launch" -eq 1 ] && [ ! -e "$NTM_E2E_SMART_RESTART_LAUNCH_ACTUATED" ]; then
-    "$NTM_E2E_REAL_TMUX" "$@"
+    ntm_e2e_real "$@"
+    status=$?
+    if [ "$status" -eq 0 ]; then printf '%s\n' "$target" > "$NTM_E2E_SMART_RESTART_LAUNCH_STAGED"; fi
+    exit "$status"
+  fi
+  if [ "$last" = Enter ] && [ -e "$NTM_E2E_SMART_RESTART_LAUNCH_STAGED" ] &&
+     [ "$target" = "$(cat "$NTM_E2E_SMART_RESTART_LAUNCH_STAGED")" ] &&
+     [ ! -e "$NTM_E2E_SMART_RESTART_LAUNCH_ACTUATED" ]; then
+    ntm_e2e_real "$@"
     status=$?
     if [ "$status" -eq 0 ]; then
       attempts=0
@@ -2703,8 +2852,7 @@ if [ "${1:-}" = "send-keys" ]; then
     exit "$status"
   fi
 fi
-exec "$NTM_E2E_REAL_TMUX" "$@"
-`
+`)
 	if err := os.WriteFile(tmuxWrapper, []byte(wrapperScript), 0o700); err != nil {
 		t.Fatalf("write smart-restart tmux wrapper: %v", err)
 	}
@@ -2713,6 +2861,7 @@ exec "$NTM_E2E_REAL_TMUX" "$@"
 		"NTM_E2E_REAL_TMUX":                     fixture.tmuxPath,
 		"NTM_E2E_SMART_RESTART_AGENT_STARTED":   agentStarted,
 		"NTM_E2E_SMART_RESTART_LAUNCH_ACTUATED": launchActuated,
+		"NTM_E2E_SMART_RESTART_LAUNCH_STAGED":   launchStaged,
 		"NTM_E2E_SMART_RESTART_ACTUATION_LOG":   actuationLog,
 	})
 
@@ -2842,7 +2991,7 @@ exec "$NTM_E2E_REAL_TMUX" "$@"
 	if current.Action != "FAILED" || current.RestartSequence == nil || !current.RestartSequence.LaunchAttempted ||
 		!current.RestartSequence.AgentLaunched || current.RestartSequence.AgentLaunchStatus != "ready" ||
 		current.RestartSequence.ProcessAlive == nil || !*current.RestartSequence.ProcessAlive || current.RestartSequence.ShellPID <= 0 {
-		t.Fatalf("current smart-restart action lost late-launch truth: %+v", current)
+		t.Fatalf("current smart-restart action lost late-launch truth: %+v stdout=%s", current, stdout.Bytes())
 	}
 	if remaining.Action != "SKIPPED" || remaining.RestartSequence != nil || !strings.Contains(remaining.Reason, "not attempted") {
 		t.Fatalf("remaining smart-restart action=%+v, want explicit unchanged skip", remaining)
@@ -3204,7 +3353,7 @@ func TestE2ERobotAssignTerminalContractsBuiltBinary(t *testing.T) {
 		wrapperPath := filepath.Join(fixture.root, "tmux-"+name)
 		actuationLog := filepath.Join(fixture.root, name+"-tmux-actuation.log")
 		hasSessionLog := filepath.Join(fixture.root, name+"-tmux-has-session.log")
-		wrapper := `#!/bin/sh
+		wrapper := guardAwareTMUXScript(`
 command=${1:-}
 target=
 previous=
@@ -3214,6 +3363,9 @@ for argument in "$@"; do
     fi
     previous=$argument
 done
+# ntm names sessions in tmux exact-match form, =<session> (tmux.ExactTarget,
+# pinned by TestExactTarget), so compare the bare name.
+target=${target#=}
 
 case "$command" in
     new-session|kill-session|kill-pane|split-window|join-pane|break-pane|respawn-pane|send-keys|select-layout|select-pane|move-window|link-window|unlink-window|rename-session|rename-window|set-option|set-window-option)
@@ -3226,8 +3378,7 @@ if [ "$command" = "has-session" ] && [ "$target" = "$NTM_E2E_TARGET_SESSION" ] &
     exit "$NTM_E2E_HAS_SESSION_EXIT"
 fi
 
-exec "$NTM_E2E_REAL_TMUX" "$@"
-`
+`)
 		if err := os.WriteFile(wrapperPath, []byte(wrapper), 0o700); err != nil {
 			t.Fatalf("write %s tmux guard: %v", name, err)
 		}
@@ -4081,6 +4232,9 @@ for argument in "$@"; do
     fi
     previous=$argument
 done
+# ntm names sessions in tmux exact-match form, =<session> (tmux.ExactTarget,
+# pinned by TestExactTarget), so compare the bare name.
+target=${target#=}
 
 case "$target" in
     "$NTM_E2E_TARGET_SESSION"|"$NTM_E2E_TARGET_SESSION":*)
@@ -4161,6 +4315,9 @@ for argument in "$@"; do
     fi
     previous=$argument
 done
+# ntm names sessions in tmux exact-match form, =<session> (tmux.ExactTarget,
+# pinned by TestExactTarget), so compare the bare name.
+target=${target#=}
 
 case "$target" in
     "$NTM_E2E_TARGET_SESSION"|"$NTM_E2E_TARGET_SESSION":*)
@@ -4246,15 +4403,14 @@ exec "$NTM_E2E_REAL_TMUX" "$@"
 		}
 		captureMarker := filepath.Join(fixture.root, "readiness-capture-started")
 		tmuxWrapper := filepath.Join(fixture.root, "tmux-readiness")
-		wrapper := `#!/bin/sh
+		wrapper := guardAwareTMUXScript(`
 if [ "$1" = "paste-buffer" ] && [ ! -e "$NTM_E2E_AGENT_DISPATCHED" ]; then
   : > "$NTM_E2E_AGENT_DISPATCHED"
 fi
 if [ "$1" = "capture-pane" ] && [ -e "$NTM_E2E_AGENT_DISPATCHED" ] && [ ! -e "$NTM_E2E_READINESS_CAPTURE" ]; then
   : > "$NTM_E2E_READINESS_CAPTURE"
 fi
-exec "$NTM_E2E_REAL_TMUX" "$@"
-`
+`)
 		if err := os.WriteFile(tmuxWrapper, []byte(wrapper), 0o700); err != nil {
 			t.Fatalf("write readiness tmux wrapper: %v", err)
 		}

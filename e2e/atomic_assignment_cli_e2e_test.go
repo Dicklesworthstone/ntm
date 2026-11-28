@@ -11390,9 +11390,10 @@ func (f *atomicAssignmentCLIFixture) armNthTMUXCommandFault(
 	}
 	counter := filepath.Join(wrapperDir, "count")
 	reached := filepath.Join(wrapperDir, "reached")
-	wrapper := strings.Join([]string{
-		"#!/bin/sh",
-		"real_tmux=" + tmux.ShellQuote(f.tmuxPath),
+	// The Enter that armTMUXPostActuationFailure waits for is a guarded
+	// send-keys, so the wrapper must look inside the if-shell for it.
+	wrapper := guardAwareTMUXScript(strings.Join([]string{
+		"NTM_E2E_REAL_TMUX=" + tmux.ShellQuote(f.tmuxPath),
 		"counter=" + tmux.ShellQuote(counter),
 		"reached=" + tmux.ShellQuote(reached),
 		"wanted_command=" + tmux.ShellQuote(command),
@@ -11412,15 +11413,14 @@ func (f *atomicAssignmentCLIFixture) armNthTMUXCommandFault(
 		"  count=$((count + 1))",
 		`  printf '%s\n' "$count" > "$counter"`,
 		`  if [ "$count" -eq "$wanted_occurrence" ]; then`,
-		`    if [ "$fail_after_actuation" = true ]; then "$real_tmux" "$@" || exit $?; fi`,
+		`    if [ "$fail_after_actuation" = true ]; then ntm_e2e_real "$@" || exit $?; fi`,
 		`    printf 'reached\n' > "$reached"`,
 		`    if [ "$fail_after_actuation" = true ]; then printf 'injected tmux failure after actuation\n' >&2; exit 91; fi`,
 		"    while :; do :; done",
 		"  fi",
 		"fi",
-		`exec "$real_tmux" "$@"`,
 		"",
-	}, "\n")
+	}, "\n"))
 	if err := os.WriteFile(filepath.Join(wrapperDir, "tmux"), []byte(wrapper), 0o700); err != nil {
 		t.Fatalf("write tmux cancellation wrapper: %v", err)
 	}

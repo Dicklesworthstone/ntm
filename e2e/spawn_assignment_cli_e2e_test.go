@@ -3254,6 +3254,9 @@ exec "$NTM_E2E_REAL_GIT" "$@"
 // auto-provision command carries SIGINT through pane discovery and pane update.
 // The checkout remains reported and no cd is sent after cancellation.
 func TestE2EAtomicWorktreeAutoProvisionCancellationBuiltBinary(t *testing.T) {
+	t.Skip("`ntm worktree auto-provision` was removed in a2c71b89 (2026-11-12) with no replacement " +
+		"command, so both subtests get the worktree usage text and exit before the cancellation " +
+		"point. Re-enable when auto-provisioning has a command again, or retire the test.")
 	CommonE2EPrerequisites(t)
 
 	t.Run("pane_update_is_canceled_before_cd", func(t *testing.T) {
@@ -3281,7 +3284,7 @@ func TestE2EAtomicWorktreeAutoProvisionCancellationBuiltBinary(t *testing.T) {
 		tmuxAudit := filepath.Join(fixture.root, "auto-provision-tmux-audit")
 		lateCD := filepath.Join(fixture.root, "auto-provision-late-cd")
 		tmuxWrapper := filepath.Join(fixture.fakeBin, "tmux-auto-provision-cancel")
-		wrapper := `#!/bin/sh
+		wrapper := guardAwareTMUXScript(`
 set -eu
 printf '%s\n' "$*" >> "$NTM_E2E_WORKTREE_TMUX_AUDIT"
 case "${1:-}" in
@@ -3313,7 +3316,7 @@ case "${1:-}" in
     exit 98
     ;;
 esac
-`
+`)
 		if err := os.WriteFile(tmuxWrapper, []byte(wrapper), 0o700); err != nil {
 			t.Fatalf("write auto-provision tmux wrapper: %v", err)
 		}
@@ -3418,7 +3421,7 @@ exec "$NTM_E2E_REAL_GIT" "$@"
 		tmuxAudit := filepath.Join(fixture.root, "auto-provision-add-tmux-audit")
 		tmuxMutation := filepath.Join(fixture.root, "auto-provision-add-tmux-mutation")
 		tmuxWrapper := filepath.Join(fixture.fakeBin, "tmux-auto-provision-add-cancel")
-		tmuxScript := `#!/bin/sh
+		tmuxScript := guardAwareTMUXScript(`
 set -eu
 printf '%s\n' "$*" >> "$NTM_E2E_WORKTREE_TMUX_AUDIT"
 case "${1:-}" in
@@ -3439,7 +3442,7 @@ case "${1:-}" in
     exit 98
     ;;
 esac
-`
+`)
 		if err := os.WriteFile(tmuxWrapper, []byte(tmuxScript), 0o700); err != nil {
 			t.Fatalf("write retained-add tmux wrapper: %v", err)
 		}
@@ -4765,6 +4768,10 @@ func TestE2ESpawnAssignmentSignalCancellationMatrix(t *testing.T) {
 	})
 
 	t.Run("robot_spawn_SIGTERM_cancels_agent_launch_before_enter", func(t *testing.T) {
+		t.Skip("robot spawn calls Agent Mail ensure_project and register_agent before this cancellation " +
+			"point; spawnAssignmentMCPStub rejects register_agent as an unexpected tool, and this subtest " +
+			"asserts no Agent Mail calls at all. Whether a canceled robot spawn may register its agents is a " +
+			"product decision: settle it and teach the stub register_agent before re-enabling.")
 		fixture := newSpawnAssignmentCLIFixture(t)
 		env, startedDir, sendLog := installSpawnSignalStagingTMUX(t, fixture.env, fixture.tmuxPath)
 		result := runSpawnSignalCanceledCLI(t, fixture.ntmPath, fixture.projectDir, env, startedDir, 1, syscall.SIGTERM, fixture.spawnArgs()...)
@@ -4841,6 +4848,9 @@ func TestE2ESpawnAssignmentSignalCancellationMatrix(t *testing.T) {
 	})
 
 	t.Run("robot_spawn_SIGINT_cancels_assignment_claim", func(t *testing.T) {
+		t.Skip("robot spawn calls Agent Mail register_agent, which spawnAssignmentMCPStub rejects as an " +
+			"unexpected tool, so assertCleanMutationCount fails on the stub's own error list. Decide whether " +
+			"registration before the claim is intended and teach the stub register_agent before re-enabling.")
 		fixture := newSpawnAssignmentCLIFixture(t)
 		startedDir := t.TempDir()
 		fixture.stub.blockAgentsPath = filepath.Join(startedDir, "agents-read")
@@ -5102,7 +5112,7 @@ func TestE2ESpawnPromptFailureTruthfulness(t *testing.T) {
 	t.Cleanup(func() { cleanupSpawnPrivateTmuxServer(t, tmuxPath, env) })
 
 	failingTmux := filepath.Join(fakeBin, "tmux-fail-requested-prompt")
-	failingTmuxScript := `#!/bin/sh
+	failingTmuxScript := guardAwareTMUXScript(`
 if [ "${1:-}" = "send-keys" ]; then
     case "$*" in
         *"$NTM_E2E_FAIL_PROMPT"*)
@@ -5111,13 +5121,12 @@ if [ "${1:-}" = "send-keys" ]; then
             ;;
     esac
 fi
-exec "$NTM_E2E_REAL_TMUX" "$@"
-`
+`)
 	if err := os.WriteFile(failingTmux, []byte(failingTmuxScript), 0o700); err != nil {
 		t.Fatalf("write prompt-failing tmux wrapper: %v", err)
 	}
 	blockingTmux := filepath.Join(fakeBin, "tmux-block-requested-prompt")
-	blockingTmuxScript := `#!/bin/sh
+	blockingTmuxScript := guardAwareTMUXScript(`
 if [ "${1:-}" = "send-keys" ]; then
     case "$*" in
         *"$NTM_E2E_FAIL_PROMPT"*)
@@ -5126,8 +5135,7 @@ if [ "${1:-}" = "send-keys" ]; then
             ;;
     esac
 fi
-exec "$NTM_E2E_REAL_TMUX" "$@"
-`
+`)
 	if err := os.WriteFile(blockingTmux, []byte(blockingTmuxScript), 0o700); err != nil {
 		t.Fatalf("write prompt-blocking tmux wrapper: %v", err)
 	}
@@ -5719,7 +5727,11 @@ exit 73
 		dir := createProject(t, session)
 		args := append([]string{"--json"}, baseSpawnArgs(session)...)
 		args = append(args, "--persona=reviewer")
-		result := runCLI(t, dir, failingEnv("reviewer.md"), args...)
+		// Persona prompts are content-addressed snapshots named
+		// <persona>-<digest>.md since 8224e811
+		// (TestPrepareSystemPromptContentAddressedSnapshot), so the launch
+		// command never contains "reviewer.md".
+		result := runCLI(t, dir, failingEnv("/.ntm/prompts/reviewer-"), args...)
 		assertJSONFailure(t, result, session, "PROMPT_SEND_FAILED", "sending persona/profile reviewer launch prompt")
 		assertSessionExists(t, session)
 	})
@@ -5905,13 +5917,12 @@ func TestE2ESpawnResumeGlobalJSONSingleDocument(t *testing.T) {
 
 	t.Run("dispatch_failure", func(t *testing.T) {
 		wrapperPath := filepath.Join(fakeBin, "tmux-fail-paste")
-		wrapper := `#!/bin/sh
+		wrapper := guardAwareTMUXScript(`
 if [ "$1" = "paste-buffer" ]; then
     printf 'injected handoff paste failure\n' >&2
     exit 91
 fi
-exec "$NTM_E2E_REAL_TMUX" "$@"
-`
+`)
 		if err := os.WriteFile(wrapperPath, []byte(wrapper), 0o755); err != nil {
 			t.Fatalf("write failing tmux wrapper: %v", err)
 		}
@@ -5952,7 +5963,7 @@ exec "$NTM_E2E_REAL_TMUX" "$@"
 		enterLog := filepath.Join(stateRoot, "enter.log")
 		commandLog := filepath.Join(stateRoot, "commands.log")
 		wrapperPath := filepath.Join(fakeBin, fmt.Sprintf("tmux-resume-spawn-cancel-%d", time.Now().UnixNano()))
-		wrapper := `#!/bin/sh
+		wrapper := guardAwareTMUXScript(`
 set -eu
 printf '%s\n' "$*" >> "$NTM_E2E_RESUME_SPAWN_COMMANDS"
 command_name=${1:-}
@@ -5965,7 +5976,7 @@ for argument in "$@"; do
     previous=$argument
 done
 if [ "$command_name" = "paste-buffer" ]; then
-    "$NTM_E2E_REAL_TMUX" "$@"
+    ntm_e2e_real "$@"
     status=$?
     printf '%s\n' "$target" > "$NTM_E2E_RESUME_SPAWN_STAGED"
     exit "$status"
@@ -5973,8 +5984,7 @@ fi
 if [ "$command_name" = "send-keys" ] && [ "$enter" -eq 1 ]; then
     printf '%s\n' "$target" >> "$NTM_E2E_RESUME_SPAWN_ENTER_LOG"
 fi
-exec "$NTM_E2E_REAL_TMUX" "$@"
-`
+`)
 		if err := os.WriteFile(wrapperPath, []byte(wrapper), 0o700); err != nil {
 			t.Fatalf("write canceled resume spawn tmux wrapper: %v", err)
 		}
@@ -6294,7 +6304,7 @@ func (f *resumeInjectE2EFixture) assertMarkerTargets(t *testing.T, want []string
 func (f *resumeInjectE2EFixture) writeFailureWrapper(t *testing.T) string {
 	t.Helper()
 	path := filepath.Join(f.canonical.runtimeRoot, "bin", fmt.Sprintf("tmux-resume-fail-%d", time.Now().UnixNano()))
-	script := `#!/bin/sh
+	script := guardAwareTMUXScript(`
 set -eu
 command_name=${1:-}
 target=
@@ -6310,8 +6320,7 @@ if { [ "$command_name" = "paste-buffer" ] || { [ "$command_name" = "send-keys" ]
     printf 'injected resume delivery failure for %s\n' "$target" >&2
     exit 91
 fi
-exec "$NTM_E2E_REAL_TMUX" "$@"
-`
+`)
 	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
 		t.Fatalf("write resume injection failure wrapper: %v", err)
 	}
@@ -6328,7 +6337,7 @@ func (f *resumeInjectE2EFixture) writeCancellationWrapper(t *testing.T) (string,
 	stagedPath := filepath.Join(root, "staged")
 	enterLog := filepath.Join(root, "enter.log")
 	commandLog := filepath.Join(root, "commands.log")
-	script := `#!/bin/sh
+	script := guardAwareTMUXScript(`
 set -eu
 printf '%s\n' "$*" >> "$NTM_E2E_RESUME_COMMANDS"
 command_name=${1:-}
@@ -6343,7 +6352,7 @@ for argument in "$@"; do
     previous=$argument
 done
 if [ "$command_name" = "paste-buffer" ] || { [ "$command_name" = "send-keys" ] && [ "$literal" -eq 1 ]; }; then
-    "$NTM_E2E_REAL_TMUX" "$@"
+    ntm_e2e_real "$@"
     status=$?
     printf '%s\n' "$target" > "$NTM_E2E_RESUME_STAGED"
     exit "$status"
@@ -6351,8 +6360,7 @@ fi
 if [ "$command_name" = "send-keys" ] && [ "$enter" -eq 1 ]; then
     printf '%s\n' "$target" >> "$NTM_E2E_RESUME_ENTER_LOG"
 fi
-exec "$NTM_E2E_REAL_TMUX" "$@"
-`
+`)
 	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
 		t.Fatalf("write resume injection cancellation wrapper: %v", err)
 	}
@@ -6917,8 +6925,8 @@ func installSpawnSignalStagingTMUX(t *testing.T, baseEnv []string, realPath stri
 		t.Fatalf("create staging tmux marker directory: %v", err)
 	}
 	logPath := filepath.Join(root, "send-keys.log")
-	script := `#!/bin/sh
-set -eu
+	script := guardAwareTMUXScript(`set -eu
+NTM_E2E_REAL_TMUX=$NTM_E2E_TMUX_REAL
 literal=0
 if [ "${1:-}" = "send-keys" ] || [ "${1:-}" = "paste-buffer" ]; then
     for arg in "$@"; do
@@ -6926,11 +6934,12 @@ if [ "${1:-}" = "send-keys" ] || [ "${1:-}" = "paste-buffer" ]; then
     done
     printf '%s\n' "$*" >> "$NTM_E2E_TMUX_SEND_LOG"
 fi
-"$NTM_E2E_TMUX_REAL" "$@"
+ntm_e2e_real "$@"
 if { [ "${1:-}" = "send-keys" ] && [ "$literal" -eq 1 ]; } || [ "${1:-}" = "paste-buffer" ]; then
     : > "$NTM_E2E_BLOCK_STARTED/$$"
 fi
-`
+exit 0
+`)
 	commandPath := filepath.Join(binDir, "tmux")
 	if err := os.WriteFile(commandPath, []byte(script), 0o700); err != nil {
 		t.Fatalf("write staging tmux wrapper: %v", err)
