@@ -372,7 +372,9 @@ func (s *Server) handleRunPipeline(w http.ResponseWriter, r *http.Request) {
 	reqID := requestIDFromContext(r.Context())
 
 	var req PipelineRunRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	decoder := json.NewDecoder(r.Body)
+	decoder.UseNumber()
+	if err := decoder.Decode(&req); err != nil {
 		writeErrorResponse(w, http.StatusBadRequest, ErrCodeBadRequest, "invalid request body", nil, reqID)
 		return
 	}
@@ -437,7 +439,9 @@ func (s *Server) handleExecPipeline(w http.ResponseWriter, r *http.Request) {
 	reqID := requestIDFromContext(r.Context())
 
 	var req PipelineExecRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	decoder := json.NewDecoder(r.Body)
+	decoder.UseNumber()
+	if err := decoder.Decode(&req); err != nil {
 		writeErrorResponse(w, http.StatusBadRequest, ErrCodeBadRequest, "invalid request body", nil, reqID)
 		return
 	}

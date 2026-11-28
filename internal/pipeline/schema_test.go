@@ -1464,3 +1464,74 @@ func TestSchemaAlternationTypes_UnmarshalJSONErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestNestedWorkflowJSONPreservesNumbers(t *testing.T) {
+	t.Parallel()
+	const fields = `{"identifier":9007199254740993,"fraction":0.10000000000000000001,"tiny":1e-1000,"huge":1e1000,"nested":[{"identifier":18446744073709551615}],"text":"9007199254740993"}`
+	const child = `{"id":"work","command":"true","args":` + fields + `}`
+	assertFields := func(t *testing.T, values map[string]interface{}) {
+		t.Helper()
+		for key, want := range map[string]string{
+			"identifier": "9007199254740993", "fraction": "0.10000000000000000001", "tiny": "1e-1000", "huge": "1e1000",
+		} {
+			got, ok := values[key].(json.Number)
+			if !ok || got.String() != want {
+				t.Fatalf("%s = %v (%T), want exact numeric %s", key, values[key], values[key], want)
+			}
+		}
+		if values["text"] != "9007199254740993" {
+			t.Fatalf("numeric text was coerced: %#v", values["text"])
+		}
+		nested := values["nested"].([]interface{})[0].(map[string]interface{})["identifier"]
+		if nested != json.Number("18446744073709551615") {
+			t.Fatalf("nested identifier changed: %v (%T)", nested, nested)
+		}
+	}
+	for name, input := range map[string]string{
+		"parallel list":   "[" + child + "]",
+		"parallel object": `{"Steps":[` + child + `]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			var parallel ParallelSpec
+			if err := json.Unmarshal([]byte(input), &parallel); err != nil {
+				t.Fatal(err)
+			}
+			assertFields(t, parallel.Steps[0].Args)
+		})
+	}
+	for name, input := range map[string]string{
+		"fallback shorthand": `{"pane":1,"template":"recover.md","params":` + fields + `}`,
+		"fallback object":    `{"Fallback":{"pane":1,"template":"recover.md","params":` + fields + `}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			var fallback OnFailureSpec
+			if err := json.Unmarshal([]byte(input), &fallback); err != nil {
+				t.Fatal(err)
+			}
+			step, _, err := recoveryStepDefinition("source", fallback.Fallback, nil)
+			if err != nil || step.Pane.Index != 1 {
+				t.Fatalf("fallback lost its typed pane: %+v %v", step, err)
+			}
+			assertFields(t, step.Params)
+		})
+	}
+	for name, input := range map[string]string{"branch list": "[" + child + "]", "branch single": child} {
+		t.Run(name, func(t *testing.T) {
+			var value interface{}
+			if err := decodeCheckpointJSON([]byte(input), &value); err != nil {
+				t.Fatal(err)
+			}
+			steps, err := parseBranchSteps(value, "parent", "chosen")
+			if err != nil || len(steps) != 1 {
+				t.Fatalf("materialize branch: %+v %v", steps, err)
+			}
+			assertFields(t, steps[0].Args)
+		})
+	}
+	t.Run("typed counters still reject fractions", func(t *testing.T) {
+		var parallel ParallelSpec
+		if err := json.Unmarshal([]byte(`[{"id":"work","command":"true","retry_count":1.5}]`), &parallel); err == nil {
+			t.Fatal("lossless dynamic numbers bypassed typed counter validation")
+		}
+	})
+}

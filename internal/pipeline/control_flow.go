@@ -75,7 +75,8 @@ func lookupBranch(branches map[string]interface{}, key string) (interface{}, err
 }
 
 // parseBranchSteps converts an interface{} branch value into a slice of Steps.
-// Handles both single-step maps and lists of step maps via JSON round-trip.
+// Handles both single-step maps and lists of step maps via a lossless JSON
+// round trip: a nested branch must not round identifiers or command arguments.
 func parseBranchSteps(val interface{}, parentID, branchKey string) ([]Step, error) {
 	data, err := json.Marshal(val)
 	if err != nil {
@@ -84,7 +85,7 @@ func parseBranchSteps(val interface{}, parentID, branchKey string) ([]Step, erro
 
 	// Try list first
 	var steps []Step
-	if err := json.Unmarshal(data, &steps); err == nil && len(steps) > 0 {
+	if err := decodeCheckpointJSON(data, &steps); err == nil && len(steps) > 0 {
 		for i := range steps {
 			if steps[i].ID == "" {
 				steps[i].ID = fmt.Sprintf("%s.%s.%d", parentID, branchKey, i)
@@ -95,7 +96,7 @@ func parseBranchSteps(val interface{}, parentID, branchKey string) ([]Step, erro
 
 	// Try single step
 	var single Step
-	if err := json.Unmarshal(data, &single); err == nil {
+	if err := decodeCheckpointJSON(data, &single); err == nil {
 		if single.ID == "" {
 			single.ID = fmt.Sprintf("%s.%s.0", parentID, branchKey)
 		}
@@ -1627,7 +1628,7 @@ func recoveryParams(raw interface{}, substitute func(string) string) (map[string
 		if err != nil {
 			return nil, fmt.Errorf("on_failure params must be a mapping: %w", err)
 		}
-		if err := json.Unmarshal(data, &params); err != nil {
+		if err := decodeCheckpointJSON(data, &params); err != nil {
 			return nil, fmt.Errorf("on_failure params must be a mapping: %w", err)
 		}
 	}

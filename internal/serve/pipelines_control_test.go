@@ -2159,8 +2159,181 @@ func TestPipelineResumeRecoveryControlsHTTPAndJobs(t *testing.T) {
 	}
 }
 
+// Numeric args must reach command environments unchanged through both the
+// HTTP decoder and the nested schema decoders, including a saved workflow's
+// branch materialization. Actual output catches rounding before dispatch.
+func TestPipelineNestedNumericArgumentsHTTPAndJobs(t *testing.T) {
+	t.Parallel()
+	for _, asJob := range []bool{false, true} {
+		t.Run(fmt.Sprintf("job=%t", asJob), func(t *testing.T) {
+			t.Parallel()
+			srv := NewHermeticServer("nested-numbers")
+			defer srv.Stop()
+			root := t.TempDir()
+			srv.projectDir = root
+			args := map[string]interface{}{
+				"IDENTIFIER": json.Number("9007199254740993"), "FRACTION": json.Number("0.10000000000000000001"),
+				"TINY": json.Number("1e-1000"), "HUGE": json.Number("1e1000"),
+			}
+			command := func(id string) map[string]interface{} {
+				return map[string]interface{}{
+					"id": id, "command": `printf '%s\n' "$IDENTIFIER" "$FRACTION" "$TINY" "$HUGE" >> ` + id,
+					"args": args,
+				}
+			}
+			request := map[string]interface{}{
+				"session":   "nested-numbers",
+				"variables": map[string]interface{}{"identifier": json.Number("9007199254740993")},
+				"workflow": map[string]interface{}{
+					"schema_version": "2.0", "name": "nested-numeric-workflow",
+					"steps": []interface{}{
+						map[string]interface{}{"id": "fanout", "parallel": []interface{}{
+							command("parallel-value"),
+							map[string]interface{}{"id": "route", "branch": "chosen", "branches": map[string]interface{}{
+								"chosen": []interface{}{command("branch-value")},
+							}},
+						}},
+						map[string]interface{}{"id": "check-override", "depends_on": []string{"fanout"},
+							"command": "printf '%s\\n' '${vars.identifier}' >> override-value"},
+					},
+				},
+			}
+			var runID string
+			if asJob {
+				job := postPipelineVariantJob(t, srv, JobTypePipelineExec, request)
+				result := pollJobTerminal(t, srv, job.Job.ID)
+				if result.Job.Status != string(JobStatusCompleted) {
+					t.Fatalf("nested numeric job failed: %+v", result.Job)
+				}
+				runID, _ = result.Job.Result["run_id"].(string)
+			} else {
+				body, err := json.Marshal(request)
+				if err != nil {
+					t.Fatal(err)
+				}
+				req := httptest.NewRequest(http.MethodPost, "/api/v1/pipelines/exec", bytes.NewReader(body))
+				req.Header.Set("Content-Type", "application/json")
+				rec := httptest.NewRecorder()
+				srv.Router().ServeHTTP(rec, req)
+				var result struct {
+					RunID string `json:"run_id"`
+				}
+				if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil || rec.Code != http.StatusOK {
+					t.Fatalf("nested numeric HTTP execution failed: %d %s: %v", rec.Code, rec.Body, err)
+				}
+				runID = result.RunID
+			}
+			state, err := pipeline.LoadState(root, runID)
+			if err != nil || state.Status != pipeline.StatusCompleted {
+				t.Fatalf("nested numeric run did not durably complete: %+v %v", state, err)
+			}
+			for name, want := range map[string]string{
+				"parallel-value": "9007199254740993\n0.10000000000000000001\n1e-1000\n1e1000\n",
+				"branch-value":   "9007199254740993\n0.10000000000000000001\n1e-1000\n1e1000\n",
+				"override-value": "9007199254740993\n",
+			} {
+				data, err := os.ReadFile(filepath.Join(root, name))
+				if err != nil || string(data) != want {
+					t.Fatalf("%s effects = %q, want %q: %v", name, data, want, err)
+				}
+			}
+		})
+	}
+}
+
 // Exercise the saved numeric values through the public recovery surfaces and
 // real shell effects; a successful response alone cannot prove correct routing.
+func TestPipelineAuthoredNumericDefaultsResumeHTTPAndJobs(t *testing.T) {
+	t.Parallel()
+	for _, asJob := range []bool{false, true} {
+		t.Run(fmt.Sprintf("job=%t", asJob), func(t *testing.T) {
+			t.Parallel()
+			srv := NewHermeticServer("numeric-defaults")
+			defer srv.Stop()
+			root := t.TempDir()
+			srv.projectDir = root
+			const workflow = `{
+	"schema_version":"2.0", "name":"authored-numeric-defaults",
+	"settings":{"on_error":"fail"},
+	"vars":{"rows":{"type":"array","default":[
+		{"id":"decimal-zero","enabled":0.0,"amount":1.00},
+		{"id":"signed-zero","enabled":-0.00e999999,"amount":1e0},
+		{"id":"tiny","enabled":1e-1000,"amount":1.00},
+		{"id":"one","enabled":1,"amount":1e0},
+		{"id":"lower-large","enabled":1,"amount":9007199254740992},
+		{"id":"higher-large","enabled":1,"amount":9007199254740993}
+	]}},
+	"steps":[
+		{"id":"source","command":"printf 'once\\n' >> default-producer"},
+		{"id":"gate","depends_on":["source"],"command":"test -f default-ready"},
+		{"id":"select","depends_on":["gate"],"foreach":{
+			"items":"${vars.rows}","as":"row",
+			"filter":"item.enabled && (item.amount == 1e0 || item.amount == 9007199254740993)",
+			"steps":[{"id":"record","command":"printf '%s\\n' '${row.id}' >> default-selected"}]
+		}},
+		{"id":"route","depends_on":["select"],"branch":"chosen","branches":{"chosen":{
+			"id":"record","command":"printf 'branch\\n' >> default-branch","retry_count":2,"on_error":"retry"
+		}}}
+	]
+}`
+			initial := postPipelineVariantJob(t, srv, JobTypePipelineExec, map[string]interface{}{
+				"session": "numeric-defaults", "workflow": json.RawMessage(workflow),
+			})
+			failed := pollJobTerminal(t, srv, initial.Job.ID)
+			runID, _ := failed.Job.Result["run_id"].(string)
+			if failed.Job.Status != string(JobStatusFailed) || runID == "" {
+				t.Fatalf("fixture did not reach the recoverable gate: %+v", failed.Job)
+			}
+			prior, err := pipeline.LoadState(root, runID)
+			if err != nil || prior.Steps["source"].Status != pipeline.StatusCompleted || prior.Steps["gate"].Status != pipeline.StatusFailed {
+				t.Fatalf("numeric workflow stopped before real work: %+v %v", prior, err)
+			}
+			producerReceipt, err := json.Marshal(prior.Steps["source"])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(root, "default-ready"), []byte("resume"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if asJob {
+				resume := postPipelineVariantJob(t, srv, JobTypePipelineResume, map[string]interface{}{
+					"run_id": runID, "mode": "restart-failed",
+				})
+				result := pollJobTerminal(t, srv, resume.Job.ID)
+				if result.Job.Status != string(JobStatusCompleted) || result.Job.Result["run_id"] != runID {
+					t.Fatalf("authored-default recovery job failed: %+v", result.Job)
+				}
+			} else {
+				req := httptest.NewRequest(http.MethodPost, "/api/v1/pipelines/"+runID+"/resume", strings.NewReader(`{"mode":"restart-failed"}`))
+				req.Header.Set("Content-Type", "application/json")
+				rec := httptest.NewRecorder()
+				srv.Router().ServeHTTP(rec, req)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("authored-default HTTP recovery failed: %d %s", rec.Code, rec.Body)
+				}
+			}
+			for name, want := range map[string]string{
+				"default-producer": "once\n",
+				"default-selected": "tiny\none\nhigher-large\n",
+				"default-branch":   "branch\n",
+			} {
+				data, err := os.ReadFile(filepath.Join(root, name))
+				if err != nil || string(data) != want {
+					t.Fatalf("%s effects = %q, want %q: %v", name, data, want, err)
+				}
+			}
+			final, err := pipeline.LoadState(root, runID)
+			if err != nil || final.Status != pipeline.StatusCompleted {
+				t.Fatalf("numeric defaults did not durably recover: %+v %v", final, err)
+			}
+			retained, err := json.Marshal(final.Steps["source"])
+			if err != nil || !bytes.Equal(producerReceipt, retained) {
+				t.Fatalf("recovery changed completed producer evidence: %s %v", retained, err)
+			}
+		})
+	}
+}
+
 func TestPipelineResumePreservesNumericDecisionsHTTPAndJobs(t *testing.T) {
 	t.Parallel()
 	for _, asJob := range []bool{false, true} {
