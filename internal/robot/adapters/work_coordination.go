@@ -14,6 +14,7 @@ import (
 
 	"github.com/Dicklesworthstone/ntm/internal/agentmail"
 	"github.com/Dicklesworthstone/ntm/internal/bv"
+	"github.com/Dicklesworthstone/ntm/internal/config"
 	"github.com/Dicklesworthstone/ntm/internal/handoff"
 	"github.com/Dicklesworthstone/ntm/internal/redaction"
 	"github.com/Dicklesworthstone/ntm/internal/reservationpath"
@@ -229,6 +230,9 @@ type WorkCoordinationAdapterConfig struct {
 	ReservationExpiringWithin time.Duration
 	ConflictWindow            time.Duration
 	MailBacklogThreshold      int
+	AgentMailEnabled          bool
+	AgentMailURL              string
+	AgentMailToken            string
 	AgentMailClient           *agentmail.Client
 
 	VerificationPolicy WorkVerificationPolicy
@@ -239,6 +243,15 @@ func DefaultWorkCoordinationAdapterConfig(projectDir string) WorkCoordinationAda
 	// Snapshots verify work under the same [assign.work_source] policy that
 	// dispatch applies, so they never advertise work dispatch would refuse.
 	policy := bv.WorkSourcePolicyForProject(projectDir)
+	// Status collection must honor the same merged project/global/env toggle
+	// as interactive Agent Mail users. Fail closed on invalid global config.
+	mailCfg, mailErr := config.LoadMerged(projectDir, config.DefaultPath())
+	mailEnabled, mailURL, mailToken := false, "", ""
+	if mailErr == nil {
+		mailEnabled = mailCfg.AgentMail.Enabled
+		mailURL = mailCfg.AgentMail.URL
+		mailToken = mailCfg.AgentMail.Token
+	}
 	return WorkCoordinationAdapterConfig{
 		ProjectDir:                projectDir,
 		WorkItemLimit:             defaultWorkItemLimit,
@@ -246,6 +259,9 @@ func DefaultWorkCoordinationAdapterConfig(projectDir string) WorkCoordinationAda
 		ReservationExpiringWithin: defaultReservationExpiringWithin,
 		ConflictWindow:            defaultConflictWindow,
 		MailBacklogThreshold:      defaultMailBacklogThreshold,
+		AgentMailEnabled:          mailEnabled,
+		AgentMailURL:              mailURL,
+		AgentMailToken:            mailToken,
 		VerificationPolicy: WorkVerificationPolicy{
 			Source:        worksource.Policy{RequiredRef: policy.RequiredRef, RequireClean: policy.RequireClean},
 			ProgramLabels: policy.ProgramLabels,
@@ -407,7 +423,11 @@ func (a *WorkCoordinationAdapter) collectCoordination(ctx context.Context, now t
 	}
 
 	client := a.mailClient()
-	if client == nil || !client.IsAvailableContext(ctx) {
+	if client == nil {
+		inputs.Reason = "agent mail disabled"
+		return NormalizeCoordination(inputs)
+	}
+	if !client.IsAvailableContext(ctx) {
 		inputs.Reason = "agent mail unavailable"
 		return NormalizeCoordination(inputs)
 	}
@@ -416,19 +436,21 @@ func (a *WorkCoordinationAdapter) collectCoordination(ctx context.Context, now t
 	if err != nil {
 		inputs.Reason = fmt.Sprintf("list_agents failed: %v", err)
 	} else {
-		names := make([]string, 0, len(agents))
-		for _, agent := range agents {
-			if agent.Name == "HumanOverseer" {
-				continue
-			}
+		active, excluded := agentmail.StatusInboxAgents(agents, now)
+		names := make([]string, 0, len(active))
+		for _, agent := range active {
 			names = append(names, agent.Name)
 		}
 		inboxes, timedOut := a.fetchInboxes(ctx, client, names)
 		inputs.InboxByAgent = inboxes
+		if excluded > 0 {
+			inputs.Reason = fmt.Sprintf("agent mail inbox summary scoped to %d of %d registered agents", len(names), len(names)+excluded)
+		}
 		if timedOut {
 			// Partial results stay usable, but the section must say so: mail
 			// counts derived from a cut-short sweep are a floor, not a total.
-			inputs.Reason = fmt.Sprintf("agent mail inbox enrichment timed out after %d of %d inboxes", len(inboxes), len(names))
+			inputs.Reason = fmt.Sprintf("%s; agent mail inbox enrichment timed out after %d of %d inboxes",
+				strings.TrimSpace(inputs.Reason), len(inboxes), len(names))
 		}
 	}
 
@@ -507,13 +529,15 @@ func (a *WorkCoordinationAdapter) fetchInboxes(ctx context.Context, client *agen
 }
 
 func (a *WorkCoordinationAdapter) mailClient() *agentmail.Client {
+	if !a.config.AgentMailEnabled || strings.TrimSpace(a.config.ProjectDir) == "" {
+		return nil
+	}
 	if a.config.AgentMailClient != nil {
 		return a.config.AgentMailClient
 	}
-	if strings.TrimSpace(a.config.ProjectDir) == "" {
-		return nil
-	}
-	return agentmail.NewClient(agentmail.WithProjectKey(a.config.ProjectDir))
+	opts := []agentmail.Option{agentmail.WithProjectKey(a.config.ProjectDir)}
+	opts = append(opts, agentmail.ConfigOptions(a.config.AgentMailURL, a.config.AgentMailToken)...)
+	return agentmail.NewClient(opts...)
 }
 
 // NewWorkSection returns an initialized work section.

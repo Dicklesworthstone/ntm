@@ -3,11 +3,52 @@ package agentmail
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
+
+func TestStatusInboxAgentsScopesHistoricalAgents(t *testing.T) {
+	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	agents := make([]Agent, 0, 555)
+	for i := 0; i < 550; i++ {
+		agents = append(agents, Agent{
+			Name:         fmt.Sprintf("Historic%03d", i),
+			LastActiveTS: FlexTime{Time: now.Add(-48 * time.Hour)},
+		})
+	}
+	agents = append(agents,
+		Agent{Name: "HumanOverseer", LastActiveTS: FlexTime{Time: now}},
+		Agent{Name: "Recent", LastActiveTS: FlexTime{Time: now.Add(-time.Minute)}},
+		Agent{Name: "Boundary", LastActiveTS: FlexTime{Time: now.Add(-24 * time.Hour)}},
+		Agent{Name: "Unknown"},
+		Agent{Name: "TooOld", LastActiveTS: FlexTime{Time: now.Add(-24*time.Hour - time.Nanosecond)}},
+	)
+	selected, excluded := StatusInboxAgents(agents, now)
+	if len(selected) != 3 || selected[0].Name != "Recent" || selected[1].Name != "Boundary" || selected[2].Name != "Unknown" {
+		t.Fatalf("selected = %+v, want recent, boundary, and unknown only", selected)
+	}
+	if excluded != 551 {
+		t.Fatalf("excluded = %d, want 551 historical/stale agents", excluded)
+	}
+}
+
+func TestStatusInboxAgentsCapsUnknownIdentitiesDeterministically(t *testing.T) {
+	agents := make([]Agent, 0, 600)
+	for i := 599; i >= 0; i-- {
+		agents = append(agents, Agent{Name: fmt.Sprintf("Agent%03d", i)})
+	}
+	selected, excluded := StatusInboxAgents(agents, time.Now())
+	if len(selected) != statusInboxMaxAgents || excluded != 600-statusInboxMaxAgents {
+		t.Fatalf("selected=%d excluded=%d, want %d and %d", len(selected), excluded, statusInboxMaxAgents, 600-statusInboxMaxAgents)
+	}
+	if selected[0].Name != "Agent000" || selected[len(selected)-1].Name != "Agent031" {
+		t.Fatalf("unstable selection order: first=%q last=%q", selected[0].Name, selected[len(selected)-1].Name)
+	}
+}
 
 func TestReadResource(t *testing.T) {
 	// Mock JSON-RPC server
