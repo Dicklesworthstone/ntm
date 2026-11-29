@@ -611,7 +611,7 @@ func TestRunCycleNativeHarnessNudgesAndOpenCodeRotation(t *testing.T) {
 		{ID: "%96", Title: "mailsess__agy_1", Type: tmux.AgentAntigravity, Width: 120},
 	}
 	captures := map[string]string{
-		"%94": piNoGaugeCapture("", false),
+		"%94": piNudgeCapture("", false),
 		"%95": opencodeGaugeCapture(t, "", "180,000", "90"),
 		"%96": antigravityNudgeCapture("", false),
 	}
