@@ -19,6 +19,46 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
 
+func TestRobotWaitStartupProjectionSelection(t *testing.T) {
+	tests := []struct {
+		name        string
+		conditions  string
+		withStatus  bool
+		wantRefresh bool
+	}{
+		{name: "default idle", conditions: "idle"},
+		{name: "stalled", conditions: "stalled"},
+		{name: "pane mixture", conditions: "stalled,rate_limit_lifted"},
+		{name: "convergence", conditions: "converged"},
+		{name: "attention", conditions: "mail_pending", wantRefresh: true},
+		{name: "mixed attention", conditions: "stalled,mail_pending", wantRefresh: true},
+		{name: "invalid", conditions: "stalled,unknown", wantRefresh: true},
+		{name: "other projection surface", conditions: "stalled", withStatus: true, wantRefresh: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cmd := &cobra.Command{Use: "ntm"}
+			cmd.Flags().String("robot-wait", "", "")
+			cmd.Flags().String("wait-until", "idle", "")
+			cmd.Flags().Bool("robot-status", false, "")
+			if err := cmd.Flags().Set("robot-wait", "session"); err != nil {
+				t.Fatal(err)
+			}
+			if err := cmd.Flags().Set("wait-until", tt.conditions); err != nil {
+				t.Fatal(err)
+			}
+			if tt.withStatus {
+				if err := cmd.Flags().Set("robot-status", "true"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := robotPersistenceRefreshesProjection(cmd); got != tt.wantRefresh {
+				t.Fatalf("conditions %q, status %t: refresh=%t, want %t", tt.conditions, tt.withStatus, got, tt.wantRefresh)
+			}
+		})
+	}
+}
+
 // The transport is fake; the Cobra command, pane parser, classifiers, wait
 // engine, response encoding, and process-exit adapter are the real path.
 func installWaitCommandTmux(t *testing.T, unreadable ...string) string {

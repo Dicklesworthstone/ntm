@@ -1216,6 +1216,26 @@ func robotFlagSkipsPersistence(arg string) bool {
 // activityCommandName is the cobra name of the `ntm activity` command.
 const activityCommandName = "activity"
 
+// robotWaitCanSkipProjection returns true only when a wait reads pane state or
+// productivity evidence, never the normalized projection or attention feed.
+// Mixed attention waits must continue to refresh; a single pane-only wait must
+// not trigger Agent Mail inbox sweeps during CLI startup (ntm#399).
+func robotWaitCanSkipProjection(conditions string) bool {
+	if strings.TrimSpace(conditions) == "" {
+		return false
+	}
+	for _, condition := range strings.Split(conditions, ",") {
+		switch strings.TrimSpace(condition) {
+		case "idle", "complete", "generating", "healthy", "stalled",
+			"rate_limited", "rate_limit_lifted", "agent_ready", "converged":
+			// These conditions do not read the normalized projection.
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 // robotPersistenceRefreshesProjection reports whether opening the runtime store
 // should also refresh the normalized bv/br projection. `ntm activity` only
 // needs the store's watermarks; the projection refresh is a bv/br round trip
@@ -1235,6 +1255,13 @@ func robotPersistenceRefreshesProjection(cmd *cobra.Command) bool {
 			return
 		}
 		surfaces++
+		if f.Name == "robot-wait" {
+			conditions, err := cmd.Flags().GetString("wait-until")
+			if err == nil && robotWaitCanSkipProjection(conditions) {
+				exempt++
+				return
+			}
+		}
 		if robotSurfacesWithoutProjection[f.Name] {
 			exempt++
 		}
