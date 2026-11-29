@@ -417,7 +417,7 @@ func TestAccountFailoverMonitorRecoversSiblingsWithoutRepeatedGlobalActivation(t
 
 func TestAccountFailoverMonitorDeclinesStaleAndUnprovenRecovery(t *testing.T) {
 	t.Parallel()
-	for _, scenario := range []string{"pane_replaced_during_query", "working_after_query", "binding_changes_during_query", "binding_changes_before_action", "account_changes_before_action", "binding_changes_at_activation_boundary", "account_changes_at_activation_boundary", "profile", "omitted_environment", "receipt_storage_failure", "activation_failure", "provider_storage_failure", "new_process_after_receipt", "active_receipt_mismatch"} {
+	for _, scenario := range []string{"pane_replaced_during_query", "working_after_query", "owned_jobs_after_query", "owned_jobs_before_action", "owned_jobs_at_activation_boundary", "owned_jobs_after_activation", "binding_changes_during_query", "binding_changes_before_action", "account_changes_before_action", "binding_changes_at_activation_boundary", "account_changes_at_activation_boundary", "profile", "omitted_environment", "receipt_storage_failure", "activation_failure", "provider_storage_failure", "new_process_after_receipt", "active_receipt_mismatch"} {
 		t.Run(scenario, func(t *testing.T) {
 			t.Parallel()
 			f := newAccountRecoveryFixture(t, 1)
@@ -435,6 +435,22 @@ func TestAccountFailoverMonitorDeclinesStaleAndUnprovenRecovery(t *testing.T) {
 				f.queryHook = func() {
 					if f.queried == 2 {
 						f.captures[paneID] = limitedWorkingCapture
+					}
+				}
+			case "owned_jobs_after_query":
+				f.queryHook = func() {
+					if f.queried == 2 {
+						f.captures[paneID] = limitedCapture + "1 shell · ↓ to manage\n"
+					}
+				}
+			case "owned_jobs_before_action":
+				f.restartHook = func() { f.captures[paneID] = limitedCapture + "1 shell · ↓ to manage\n" }
+			case "owned_jobs_at_activation_boundary":
+				f.activationHook = func() { f.captures[paneID] = limitedCapture + "1 shell · ↓ to manage\n" }
+			case "owned_jobs_after_activation":
+				f.queryHook = func() {
+					if f.queried == 3 {
+						f.captures[paneID] = limitedCapture + "1 shell · ↓ to manage\n"
 					}
 				}
 			case "binding_changes_before_action":
@@ -477,7 +493,7 @@ func TestAccountFailoverMonitorDeclinesStaleAndUnprovenRecovery(t *testing.T) {
 				t.Fatalf("unproven recovery acted: %+v; respawned=%d", decisions, f.respawned)
 			}
 			wantActivations := 0
-			if scenario == "activation_failure" || scenario == "receipt_storage_failure" {
+			if scenario == "activation_failure" || scenario == "receipt_storage_failure" || scenario == "owned_jobs_after_activation" {
 				wantActivations = 1
 			}
 			if f.activated != wantActivations {
@@ -512,6 +528,82 @@ func TestAccountFailoverMonitorRetriesTransientProofWithoutBurningCooldown(t *te
 	decisions = f.monitor.RunOnce(t.Context())
 	if len(decisions) != 1 || !decisions[0].ConversationRecovered || f.activated != 1 {
 		t.Fatalf("transient proof failure burned the cooldown: %+v", decisions)
+	}
+}
+
+func TestAccountFailoverMonitorDefersOwnedJobsWithoutBurningCooldown(t *testing.T) {
+	t.Parallel()
+	f := newAccountRecoveryFixture(t, 1)
+	paneID := f.paneIDs[0]
+	pane := f.panes[paneID]
+	pane.Type = "claude" // Stored metadata may use a provider alias.
+	f.panes[paneID] = pane
+	f.captures[paneID] = limitedCapture + "⏵⏵ bypass permissions on · 1 shell, 1 monitor · ↓ to manage\n"
+
+	decisions := f.monitor.RunOnce(t.Context())
+	if len(decisions) != 1 || decisions[0].DeclineReason != "working" || f.activated != 0 || f.respawned != 0 || f.queried != 0 {
+		t.Fatalf("owned jobs reached account recovery: decisions=%+v activated=%d respawned=%d queried=%d", decisions, f.activated, f.respawned, f.queried)
+	}
+	if !f.provider.AttemptAt.IsZero() || f.provider.Account != "" {
+		t.Fatalf("owned-job refusal wrote a provider attempt: %+v", f.provider)
+	}
+
+	// The newest footer clears the jobs, but the provider remains limited.
+	// Recovery must be eligible immediately, without waiting out a cooldown.
+	f.captures[paneID] += "⏵⏵ bypass permissions on\n"
+	decisions = f.monitor.RunOnce(t.Context())
+	if len(decisions) != 1 || !decisions[0].ConversationRecovered || !decisions[0].AccountActivated || f.activated != 1 || f.respawned != 1 {
+		t.Fatalf("finished jobs did not release account recovery: decisions=%+v activated=%d respawned=%d", decisions, f.activated, f.respawned)
+	}
+}
+
+func TestAccountFailoverMonitorRechecksOwnedJobsAfterDurableReservations(t *testing.T) {
+	t.Parallel()
+	for _, boundary := range []string{"activation_watermark", "reused_account_claim"} {
+		t.Run(boundary, func(t *testing.T) {
+			t.Parallel()
+			f := newAccountRecoveryFixture(t, 1)
+			fc := f.monitor.checker
+			paneID := f.paneIDs[0]
+			busy := limitedCapture + "1 shell · ↓ to manage\n"
+			if boundary == "activation_watermark" {
+				write := fc.writeProviderWatermark
+				fc.writeProviderWatermark = func(kind, provider, account string, at time.Time) error {
+					err := write(kind, provider, account, at)
+					if kind == watermarkTypeCaamProviderAttempt {
+						f.captures[paneID] = busy
+					}
+					return err
+				}
+			} else {
+				f.active = "acct-alt"
+				f.provider = accountProviderState{AttemptAt: f.now.Add(-time.Minute), ActivatedAt: f.now.Add(-time.Minute), Account: "acct-alt"}
+				claim := fc.claimSwitch
+				fc.claimSwitch = func(scope, provider string, at time.Time, observed *time.Time) bool {
+					claimed := claim(scope, provider, at, observed)
+					if claimed {
+						f.captures[paneID] = busy
+					}
+					return claimed
+				}
+			}
+
+			decisions := f.monitor.RunOnce(t.Context())
+			if len(decisions) != 1 || decisions[0].AccountActivationAttempted || decisions[0].ConversationRecovered || f.activated != 0 || f.respawned != 0 {
+				t.Fatalf("late jobs crossed mutation boundary: decisions=%+v activated=%d respawned=%d", decisions, f.activated, f.respawned)
+			}
+			if f.provider.AttemptAt.IsZero() || (boundary == "activation_watermark" && f.provider.Account != "") || (boundary == "reused_account_claim" && f.provider.Account != "acct-alt") {
+				t.Fatalf("late refusal corrupted provider reservation or receipt: %+v", f.provider)
+			}
+
+			// A reservation made before discovering new work stays claimed.
+			// Removing it could overwrite another coordinator's durable state.
+			f.captures[paneID] = limitedCapture
+			decisions = f.monitor.RunOnce(t.Context())
+			if len(decisions) != 1 || decisions[0].DeclineReason != "cooldown" || f.activated != 0 || f.respawned != 0 {
+				t.Fatalf("late refusal released a claimed cooldown: decisions=%+v activated=%d respawned=%d", decisions, f.activated, f.respawned)
+			}
+		})
 	}
 }
 

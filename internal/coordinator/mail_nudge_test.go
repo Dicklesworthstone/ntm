@@ -214,6 +214,67 @@ func TestMailNudgeWorkingPaneSkippedAndPublished(t *testing.T) {
 	}
 }
 
+func TestMailNudgeDefersOwnedJobsWithoutBurningCooldown(t *testing.T) {
+	t.Parallel()
+	server := newMailInboxServer(t, map[string][]map[string]interface{}{"BlueLake": {unreadMessage(1)}})
+	t.Cleanup(server.Close)
+
+	for _, tc := range []struct {
+		name    string
+		busy    string
+		cleared string
+	}{
+		{
+			name:    "claude",
+			busy:    "✻ Worked for 5s · done 9:44 AM · 1 shell, 1 monitor still running\n❯\n⏵⏵ bypass permissions on · 1 shell, 1 monitor · ↓ to manage\n",
+			cleared: "⏵⏵ bypass permissions on\n",
+		},
+		{
+			name:    "codex",
+			busy:    "1 background terminal running · /ps to view · /stop to close\n\n› \n",
+			cleared: "0 background terminals running\n",
+		},
+		{
+			name:    "antigravity",
+			busy:    "> \n──────────────────────────────────────────────────\n? for shortcuts   auto · Gemini 4 Neon · xhigh · 1 task(s) · /tasks\n",
+			cleared: "? for shortcuts   auto · Gemini 4 Neon · xhigh\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			pane := tmux.Pane{ID: testPaneID(t), Title: "mailsess__" + tc.name + "_1", Type: tmux.AgentType(tc.name), Width: 120}
+			capture := tc.busy
+			env := newMailNudgeTestEnv(t, server.URL, []tmux.Pane{pane}, map[string]string{pane.Title: "BlueLake"},
+				func(string) (string, error) { return capture, nil })
+
+			decisions := env.mc.runOnce(t.Context())
+			if len(decisions) != 1 || decisions[0].Action != "skipped" || decisions[0].SkipReason != "working" || len(env.dispatch) != 0 {
+				t.Fatalf("mail interrupted owned jobs: decisions=%+v dispatched=%v", decisions, env.dispatch)
+			}
+			if len(env.published) != 1 || !env.published[0].Blocked || env.published[0].ReasonCode != "mail_nudge_safety_skip" {
+				t.Fatalf("owned-job skip was not published: %+v", env.published)
+			}
+
+			capture = tc.busy + tc.cleared + "Error: rate limit exceeded. Please retry later.\n"
+			decisions = env.mc.runOnce(t.Context())
+			if len(decisions) != 1 || decisions[0].Action != "skipped" || decisions[0].SkipReason != "rate_limited" || len(env.dispatch) != 0 {
+				t.Fatalf("clearing jobs bypassed provider limit: decisions=%+v dispatched=%v", decisions, env.dispatch)
+			}
+
+			// Retry at the same instant: neither safety refusal may consume the
+			// nudge cooldown, but the eventual successful dispatch must do so.
+			capture = tc.busy + tc.cleared
+			decisions = env.mc.runOnce(t.Context())
+			if len(decisions) != 1 || decisions[0].Action != "nudged" || len(env.dispatch) != 1 || env.dispatch[0] != pane.ID {
+				t.Fatalf("finished jobs did not release mail nudge: decisions=%+v dispatched=%v", decisions, env.dispatch)
+			}
+			if decisions := env.mc.runOnce(t.Context()); len(decisions) != 0 || len(env.dispatch) != 1 {
+				t.Fatalf("successful nudge lost cooldown: decisions=%+v dispatched=%v", decisions, env.dispatch)
+			}
+		})
+	}
+}
+
 // TestMailNudgeFailsClosedForUnsupportedAgentTypes: agent types without a
 // working detector are refused outright. (Gemini has had one since its
 // rotation support; rotation_gemini_test.go covers its unknown frames.)

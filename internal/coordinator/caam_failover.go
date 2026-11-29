@@ -770,9 +770,10 @@ func (fc *failoverChecker) recoverLimitedPane(ctx context.Context, pane tmux.Pan
 				if err := fc.writeProviderWatermark(watermarkTypeCaamProviderAttempt, provider, request.Account, fc.now()); err != nil {
 					return err
 				}
-				// Durable writes above can block. Re-observe the session at the
-				// last boundary before CAAM is allowed to mutate global credentials.
-				if err := fc.validateRecoveryScope(finalCtx); err != nil {
+				// Durable writes above can block. Recheck the conversation and
+				// live work before CAAM is allowed to mutate global credentials.
+				// Keep the reservation if this late check declines the action.
+				if err := checkBefore(finalCtx); err != nil {
 					return err
 				}
 				out.ActivationAttempted = true
@@ -815,7 +816,12 @@ func (fc *failoverChecker) recoverLimitedPane(ctx context.Context, pane tmux.Pan
 			return err
 		}
 		if request.Reuse {
-			return claim()
+			if err := claim(); err != nil {
+				return err
+			}
+			// Claiming the pane cooldown can also block. An existing account
+			// activation must not let newly started jobs reach the respawn.
+			return checkBefore(actionCtx)
 		}
 		return nil
 	}
@@ -1302,8 +1308,13 @@ func hasWorkingDetector(t agent.AgentType) bool {
 	}
 }
 
-// agentWorking applies the per-type agent working detector.
+// agentWorking includes both the foreground turn and jobs the provider still
+// owns after returning to its composer.
 func agentWorking(t agent.AgentType, captured string, paneWidth int) bool {
+	t = t.Canonical()
+	if agent.BackgroundJobCount(captured, t, paneWidth) > 0 {
+		return true
+	}
 	switch t {
 	case agent.AgentTypeClaudeCode:
 		return agent.ClaudeActivelyWorking(captured, paneWidth)
