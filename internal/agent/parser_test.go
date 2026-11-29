@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1768,6 +1769,8 @@ func TestClaudeCompletionLine_DoneAndShellSuffixes(t *testing.T) {
 func TestBackgroundJobCount(t *testing.T) {
 	const summary = "✻ Sautéed for 36s · done 11:09 PM · 2 shells still running"
 	const management = "  ⏵⏵ bypass permissions on · 1 shell, 2 monitors · ↓ to manage"
+	const mixedSummary = "✻ Worked for 5s · done 9:44 AM · 1 shell, 1 monitor still running"
+	const agyModel = "? for shortcuts   auto · Gemini 4 Neon · xhigh"
 	for _, tc := range []struct {
 		name  string
 		agent AgentType
@@ -1777,24 +1780,51 @@ func TestBackgroundJobCount(t *testing.T) {
 		{"claude shell", "claude", "❯\n1 shell · ↓ to manage", 1},
 		{"claude tasks", "cc", "❯\n2 background tasks · ↓ to manage", 2},
 		{"mixed kinds", "cc", "❯\n" + management, 3},
+		{"management interrupt segment", "cc", "❯\n  ⏵⏵ bypass permissions on · 1 monitor · esc to interrupt · ↓ to manage", 1},
+		{"mixed management interrupt segment", "cc", "❯\n  ⏵⏵ bypass permissions on · 1 shell, 2 monitors · esc to interrupt · ↓ to manage", 3},
 		{"mode footer glyph variant", "cc", "❯\n▶▶ bypass permissions on · 1 shell · ↓ to manage", 1},
 		{"wrapped mixed kinds", "cc", "❯\n1 shell, 2 background\ntasks · ↓ to manage", 3},
 		{"new job kind", "cc", "2 test runners, 4 timers · ↓ to manage", 6},
 		{"turn suffix only", "cc", summary + "\n────\n❯", 2},
+		{"mixed turn suffix", "cc", mixedSummary + "\n────\n❯", 2},
+		{"background task turn suffix", "cc", "✻ Worked for 5s · done 9:44 AM · 2 background tasks still running\n❯", 2},
 		{"wrapped suffix", "cc", "✻ Cooked for 3s · done 4:02 PM\n· 1 shell still running\n❯", 1},
+		{"wrapped mixed suffix", "cc", "✻ Worked for 5s · done 9:44 AM\n· 1 shell, 1 monitor still running\n❯", 2},
+		{"wrapped background task suffix", "cc", "✻ Worked for 5s · done 9:44 AM\n· 2 background tasks still running\n❯", 2},
+		{"mixed suffix count saturates", "cc", "✻ Worked for 5s · 1 shell, " + strings.Repeat("9", 40) + " monitors still running\n❯", math.MaxInt},
+		{"wrapped suffix count saturates", "cc", "✻ Worked for 5s\n· 1 shell, " + strings.Repeat("9", 40) + " monitors still running\n❯", math.MaxInt},
 		{"live count supersedes summary", "cc", summary + "\n❯\n" + management, 3},
+		{"live count supersedes mixed summary", "cc", mixedSummary + "\n❯\n1 monitor · ↓ to manage", 1},
+		{"mixed jobs finished while summary remains", "cc", mixedSummary + "\n❯\n⏵⏵ bypass permissions on", 0},
 		{"jobs finished while summary remains", "cc", summary + "\n❯\n⏵⏵ bypass permissions on", 0},
 		{"clean shortcut footer supersedes summary", "cc", summary + "\n❯\n? for shortcuts", 0},
 		{"explicit zero supersedes summary", "cc", summary + "\n❯\n0 shells · ↓ to manage", 0},
 		{"new completion", "cc", summary + "\n✻ Cooked for 4s\n❯", 0},
+		{"new completion after mixed summary", "cc", mixedSummary + "\n✻ Worked for 13m 34s · done 5:09 AM\n  ⏵⏵ bypass permissions on (shift+tab to cycle)", 0},
 		{"stale management", "cc", management + "\n❯\n⏵⏵ bypass permissions on", 0},
 		{"clean footer after counted footer", "cc", management + "\n⏵⏵ bypass permissions on", 0},
 		{"management and shortcut rows", "cc", "❯\n1 shell · ↓ to manage\n? for shortcuts", 1},
 		{"codex terminal", "codex", "›\n1 background terminal running", 1},
 		{"codex terminal above composer", "cod", "1 background terminal running · /ps to view · /stop to close\n\n› follow up", 1},
 		{"codex working terminal", "cod", "• Working (0s • esc to interrupt) · 1 background terminal running · /ps to view…\n\n› follow up", 1},
+		{"codex custom spinner", "cod", "• Estimating brief wait time (5m 41s • esc to interrupt) · 3 background terminals running\n› Ask Codex to do anything", 3},
+		{"codex custom truncated spinner", "cod", "• Estimating brief wait time (5m 41s • esc to interrupt) · 3 background terminals ru…\n› Ask Codex to do anything", 3},
+		{"codex ascii truncated spinner", "cod", "• Estimating brief wait time (5m 41s • esc to interrupt) · 3 background terminals ru...\n› Ask Codex to do anything", 3},
+		{"codex prose bullet", "cod", "• Reported status · 1 background terminal running\n› Ask Codex to do anything", 0},
+		{"codex truncated prose bullet", "cod", "• Reported status · 1 background terminal ru…\n› Ask Codex to do anything", 0},
+		{"codex custom phrase without interrupt", "cod", "• Estimating brief wait time (5m 41s) · 3 background terminals ru…\n› Ask Codex to do anything", 0},
 		{"codex wrapped footer", "cod", "›\n2 background terminals\nrunning · /ps to view", 2},
 		{"agy task", "antigravity", ">\n1 task(s) · /tasks", 1},
+		{"agy shortcut task", "agy", ">\n? for shortcuts · 1 task(s) · /tasks", 1},
+		{"agy model footer", "agy", ">\n──────────────────────────────────────────────────\n" + agyModel + " · 1 task(s) · /tasks", 1},
+		{"agy wide model footer", "agy", ">\n? for shortcuts                                          auto · Gemini 4 Neon · xhigh · 1 task(s) · /tasks", 1},
+		{"agy live background command", "agy", ">\n● [23:18:51] npm ci --prefix scripts/watch-pr ... running\n" + agyModel + " · 1 task(s) · /tasks", 1},
+		{"agy clean model footer", "agy", ">\n" + agyModel, 0},
+		{"agy clean model redraw", "agy", ">\n" + agyModel + " · 1 task(s) · /tasks\n" + agyModel, 0},
+		{"agy zero model footer", "agy", ">\n" + agyModel + " · 0 task(s) · /tasks", 0},
+		{"agy zero model redraw", "agy", ">\n" + agyModel + " · 1 task(s) · /tasks\n" + agyModel + " · 0 task(s) · /tasks", 0},
+		{"agy latest model count", "agy", ">\n" + agyModel + " · 1 task(s) · /tasks\n" + agyModel + " · 2 task(s) · /tasks", 2},
+		{"agy styled model footer", "agy", ">\r\n\x1b[35m? for shortcuts\u00a0\u00a0auto · Gemini 4 Neon · xhigh · 1 task(s) · /tasks\x1b[0m", 1},
 		{"agy styling", "agy", ">\n\x1b[35m3\u00a0tasks\x1b[0m · /tasks", 3},
 		{"empty task list", "agy", ">\n0 tasks · /tasks", 0},
 		{"exited cli", "cod", "1 background terminal running\nuser@host:~/demo$", 0},

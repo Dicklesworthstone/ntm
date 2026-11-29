@@ -936,6 +936,85 @@ func TestWaitIdleAndCompleteAcrossBackgroundJob(t *testing.T) {
 	}
 }
 
+// GitHub #394: the model and effort segments are part of Antigravity's live
+// footer. Its owned jobs keep idle/complete waits pending without turning a
+// completed tool failure into an agent failure; provider failures still block.
+func TestWaitAntigravityModelFooterConditions(t *testing.T) {
+	t.Parallel()
+	const failedTool = "○ Thought for 12s\n● Ran 2 commands (1 failed)\n  Error: planted negative assertion failed\n"
+	const survey = " How's the CLI experience so far? Help us improve:\n [1] Good  [2] Fine  [3] Bad  [0] Skip\n\n"
+	const model = "? for shortcuts   auto · Gemini 4 Neon · xhigh"
+	const jobs = model + " · 1 task(s) · /tasks\n"
+	for _, tc := range []struct {
+		name        string
+		content     string
+		want        AgentState
+		wantJobs    int
+		wantReady   bool
+		wantIdle    bool
+		wantLimited bool
+	}{
+		{
+			name: "owned job survives completed tool failure and survey", content: failedTool + survey + jobs,
+			want: StateWaitingOnJob, wantJobs: 1, wantReady: true,
+		},
+		{
+			name: "provider error above model footer stays blocking", content: "Error: provider unavailable\n" + survey + jobs,
+			want: StateError, wantJobs: 1,
+		},
+		{
+			name: "new error below model footer stays blocking", content: failedTool + survey + jobs + "Error: provider unavailable\n",
+			want: StateError, wantJobs: 1,
+		},
+		{
+			name: "owned job does not clear provider limit", content: "Quota exceeded\n" + survey + jobs,
+			want: StateError, wantJobs: 1, wantLimited: true,
+		},
+		{
+			name: "clean model footer is idle", content: ">\n" + model + "\n",
+			want: StateWaiting, wantReady: true, wantIdle: true,
+		},
+		{
+			name: "clean redraw clears owned jobs", content: ">\n" + jobs + model + "\n",
+			want: StateWaiting, wantReady: true, wantIdle: true,
+		},
+		{
+			name: "zero redraw clears owned jobs", content: ">\n" + jobs + model + " · 0 task(s) · /tasks\n",
+			want: StateWaiting, wantReady: true, wantIdle: true,
+		},
+		{
+			name: "stale job footer cannot dismiss an error", content: failedTool + jobs + model + "\n",
+			want: StateError,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			sc := NewStateClassifier("%8", &ClassifierConfig{AgentType: "agy", PaneWidth: 160, PaneHeight: 20})
+			activity, err := sc.ClassifyWithOutput(tc.content)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if activity.State != tc.want || activity.BackgroundJobCount != tc.wantJobs || activity.RateLimited != tc.wantLimited {
+				t.Fatalf("activity = %+v, want state=%s jobs=%d rate_limited=%v", activity, tc.want, tc.wantJobs, tc.wantLimited)
+			}
+			// A quiet background job must never satisfy a completion wait.
+			activity.LastOutput = time.Now().Add(-2 * CompleteIdleThreshold)
+			for _, condition := range []struct {
+				name string
+				want bool
+			}{
+				{WaitConditionAgentReady, tc.wantReady},
+				{WaitConditionIdle, tc.wantIdle},
+				{WaitConditionComplete, tc.wantIdle},
+			} {
+				if got := meetsSingleWaitCondition(activity, condition.name); got != condition.want {
+					t.Errorf("%s = %v, want %v for %+v", condition.name, got, condition.want, activity)
+				}
+			}
+		})
+	}
+}
+
 func newCodexWaitTestPane(t *testing.T) (session, paneID string) {
 	t.Helper()
 	testutil.RequireTmuxThrottled(t)
@@ -998,12 +1077,13 @@ func TestGetWaitIdleReturnsForCodexPaneQuotingAnErrorRealTmux(t *testing.T) {
 	}
 }
 
-// GitHub #389: exercise the wait surface against captured Antigravity frames,
+// GitHub #389 and #394: exercise the wait surface against captured Antigravity frames,
 // including a feedback survey hiding the composer while a task still runs.
 func TestGetWaitAntigravityToolErrorsWithLiveWorkRealTmux(t *testing.T) {
 	session, pane := newCodexWaitTestPane(t)
 	const failedTool = "○ Thought for 12s\n● Ran 2 commands (1 failed)\n  Error: planted negative assertion failed\n"
 	const survey = " How's the CLI experience so far? Help us improve:\n [1] Good  [2] Fine  [3] Bad  [0] Skip\n\n"
+	const modelJobs = "? for shortcuts   auto · Gemini 4 Neon · xhigh · 1 task(s) · /tasks\n"
 	for _, tc := range []struct {
 		name    string
 		content string
@@ -1012,7 +1092,10 @@ func TestGetWaitAntigravityToolErrorsWithLiveWorkRealTmux(t *testing.T) {
 	}{
 		{"foreground", failedTool + "● Running (scripts/check-diff)\n" + survey + "esc to cancel\n", "esc to cancel", StateThinking},
 		{"background", failedTool + survey + "? for shortcuts · 1 task(s) · /tasks\n", "/tasks", StateWaitingOnJob},
+		{"background with full model footer", failedTool + survey + modelJobs, "/tasks", StateWaitingOnJob},
 		{"current provider error", "Error: provider unavailable\n" + survey + "? for shortcuts · 1 task(s) · /tasks\n", "provider unavailable", StateError},
+		{"provider error with full model footer", "Error: provider unavailable\n" + survey + modelJobs, "provider unavailable", StateError},
+		{"new provider error below full model footer", failedTool + survey + modelJobs + "Error: provider unavailable\n", "provider unavailable", StateError},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			renderCodexWaitFrame(t, session, pane, tc.content, tc.marker)

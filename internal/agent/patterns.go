@@ -344,16 +344,24 @@ const agyLiveTailLines = 15
 // Claude lists counted job kinds in front of the manage action. Match the
 // list's grammar so new kinds and mixed lists use the same readiness rule.
 const countedJobKind = `[0-9]+\s+[a-zA-Z]+(?:\s+[a-zA-Z]+)*`
+const countedJobList = countedJobKind + `(?:,\s*` + countedJobKind + `)*`
 const claudeJobMode = `(?:[⏵▶]{2}[^\n]*?|\? for shortcuts)`
+
+// Codex truncates the running label to fit the terminal. Require an actual
+// prefix plus an ellipsis so unrelated words do not become job evidence.
+const codexJobRunning = `(?:running|(?:r|ru|run|runn|runni|runnin|running)(?:…|\.\.\.))`
 
 var (
 	jobComposerRe           = regexp.MustCompile(`(?m)^[ \t]*(?:[│┃|][ \t]*)?(?:[❯›»>](?:[ \t].*)?|codex>)[ \t]*$`)
 	claudeModeFooterRe      = regexp.MustCompile(`(?m)^[ \t]*` + claudeJobMode + `[ \t]*$`)
-	claudeJobFooterRe       = regexp.MustCompile(`(?m)^[ \t]*(?:` + claudeJobMode + `[ \t]*·\s*)?(` + countedJobKind + `(?:,\s*` + countedJobKind + `)*)\s*·\s*↓\s+to\s+manage(?:[ \t]*·[^\n]*)?[ \t]*$`)
-	claudeJobSuffixRe       = regexp.MustCompile(`·\s*([0-9]+)\s+shells?\s+still\s+running\s*$`)
-	claudeJobContinuationRe = regexp.MustCompile(`(?m)^[ \t]*·\s*([0-9]+)\s+shells?\s+still\s+running[ \t]*$`)
-	codexJobFooterRe        = regexp.MustCompile(`(?m)^[ \t]*(?:\? for shortcuts[ \t]+(?:·[ \t]*)?|[•·◐◑◒◓⬤][ \t]+(?:Working|Waiting|Thinking)\b[^\n]*?·\s*)?([0-9]+)\s+background\s+terminals?\s+running(?:[ \t]*·[^\n]*)?[ \t]*$`)
-	agyJobFooterRe          = regexp.MustCompile(`(?m)^[ \t]*(?:\? for shortcuts[ \t]+(?:·[ \t]*)?)?([0-9]+)\s+task(?:s|\(s\))?\s*·\s*/tasks(?:[ \t]*·[^\n]*)?[ \t]*$`)
+	claudeJobFooterRe       = regexp.MustCompile(`(?m)^[ \t]*(?:` + claudeJobMode + `[ \t]*·\s*)?(` + countedJobList + `)(?:[ \t]*·[^·\n]*)*?\s*·\s*↓\s+to\s+manage(?:[ \t]*·[^\n]*)?[ \t]*$`)
+	claudeJobSuffixRe       = regexp.MustCompile(`·\s*(` + countedJobList + `)\s+still\s+running\s*$`)
+	claudeJobContinuationRe = regexp.MustCompile(`(?m)^[ \t]*·\s*(` + countedJobList + `)\s+still\s+running[ \t]*$`)
+	// Known spinner labels remain valid; custom phrases need the live
+	// interrupt hint on the same row, before the background-terminal count.
+	codexJobFooterRe = regexp.MustCompile(`(?m)^[ \t]*(?:\? for shortcuts[ \t]+(?:·[ \t]*)?|[•·◐◑◒◓⬤][ \t]+(?:(?:Working|Waiting|Thinking)\b|[^\n]*\besc[ \t]+to[ \t]+interrupt\b)[^\n]*?·\s*)?([0-9]+)\s+background\s+terminals?\s+` + codexJobRunning + `(?:[ \t]*·[^\n]*)?[ \t]*$`)
+	agyModeFooterRe  = regexp.MustCompile(`(?m)^[ \t]*\? for shortcuts(?:[ \t]+[^\n]*)?$`)
+	agyJobFooterRe   = regexp.MustCompile(`(?m)^[ \t]*(?:\? for shortcuts[ \t]+(?:[^·\n]*·[ \t]*)*)?([0-9]+)\s+task(?:s|\(s\))?\s*·\s*/tasks(?:[ \t]*·[^\n]*)?[ \t]*$`)
 )
 
 // BackgroundJobCount reports jobs the provider still owns after returning to
@@ -384,15 +392,15 @@ func BackgroundJobCount(output string, agentType AgentType, paneWidth int) int {
 		if completions := claudeCompletionLineRe.FindAllStringIndex(tail, -1); len(completions) > 0 {
 			last := completions[len(completions)-1]
 			if m := claudeJobSuffixRe.FindStringSubmatch(tail[last[0]:last[1]]); m != nil {
-				summaryCount, _ = strconv.Atoi(m[1])
+				summaryCount = countBackgroundJobs(m[1])
 			}
 			tail = tail[last[1]:]
 		}
-		// A narrow capture can place the turn's "· N shells still running"
-		// segment on a row of its own.
+		// A narrow capture can place the turn's counted job list and
+		// "still running" suffix on a row of their own.
 		if rows := claudeJobContinuationRe.FindAllStringSubmatchIndex(tail, -1); len(rows) > 0 {
 			last := rows[len(rows)-1]
-			summaryCount, _ = strconv.Atoi(tail[last[2]:last[3]])
+			summaryCount = countBackgroundJobs(tail[last[2]:last[3]])
 			tail = tail[last[1]:]
 		}
 	}
@@ -426,12 +434,24 @@ func BackgroundJobCount(output string, agentType AgentType, paneWidth int) int {
 			summaryCount = 0
 		}
 	}
+	if agentType == AgentTypeAntigravity {
+		// The shortcut/model row is a complete status footer. Its newest
+		// redraw supersedes older job counts even when it reports no jobs.
+		if modes := agyModeFooterRe.FindAllStringIndex(tail, -1); len(modes) > 0 {
+			tail = tail[modes[len(modes)-1][0]:]
+		}
+	}
 	matches := footer.FindAllStringSubmatch(tail, -1)
 	if len(matches) == 0 {
 		return summaryCount
 	}
+	return countBackgroundJobs(matches[len(matches)-1][1])
+}
+
+// countBackgroundJobs sums a regex-validated count or counted job list.
+func countBackgroundJobs(list string) int {
 	total := 0
-	for item := range strings.SplitSeq(matches[len(matches)-1][1], ",") {
+	for item := range strings.SplitSeq(list, ",") {
 		// The regexp only captures unsigned decimal counts. Atoi saturates
 		// at MaxInt on overflow; also avoid overflow summing mixed kinds.
 		count, _ := strconv.Atoi(strings.Fields(item)[0])
