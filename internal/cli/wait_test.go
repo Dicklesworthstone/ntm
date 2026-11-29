@@ -7,15 +7,20 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/spf13/cobra"
 
 	"github.com/Dicklesworthstone/ntm/internal/robot"
+	"github.com/Dicklesworthstone/ntm/internal/state"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
 
@@ -54,6 +59,137 @@ func TestRobotWaitStartupProjectionSelection(t *testing.T) {
 			}
 			if got := robotPersistenceRefreshesProjection(cmd); got != tt.wantRefresh {
 				t.Fatalf("conditions %q, status %t: refresh=%t, want %t", tt.conditions, tt.withStatus, got, tt.wantRefresh)
+			}
+		})
+	}
+}
+
+// Exercise the real root startup and wait dispatch with Agent Mail enabled.
+// Counting every HTTP request also catches unnecessary health probes, not just
+// inbox sweeps. Attention waits are a positive control for the same transport.
+func TestRobotWaitAgentMailPolling(t *testing.T) {
+	installWaitCommandTmux(t)
+	for _, tc := range []struct {
+		name       string
+		flags      []string
+		wantError  string
+		wantMail   bool
+		cancelWait bool
+	}{
+		{name: "default idle"},
+		{name: "pane mixture", flags: []string{"--wait-until=idle, healthy"}},
+		{name: "condition alias", flags: []string{"--condition=idle"}},
+		{name: "last condition wins", flags: []string{"--condition=mail_pending", "--wait-until=idle"}},
+		{name: "stalled timeout", flags: []string{"--wait-until=stalled", "--any", "--timeout=150ms"}, wantError: robot.ErrCodeTimeout},
+		{name: "durable pane wait", flags: []string{"--wait-id=pane-wait"}},
+		{name: "cancel durable wait", cancelWait: true},
+		{name: "attention", flags: []string{"--wait-until=mail_pending", "--timeout=150ms"}, wantError: robot.ErrCodeTimeout, wantMail: true},
+		{name: "mixed attention alias", flags: []string{"--wait-until=idle", "--condition=idle,mail_pending", "--timeout=150ms"}, wantError: robot.ErrCodeTimeout, wantMail: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			project := t.TempDir()
+			var requests, inboxes atomic.Int64
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				if r.Method == http.MethodGet {
+					_, _ = io.WriteString(w, `{"status":"ok"}`)
+					return
+				}
+				var request struct {
+					ID     any    `json:"id"`
+					Method string `json:"method"`
+					Params struct {
+						Name string `json:"name"`
+						URI  string `json:"uri"`
+					} `json:"params"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				var result any
+				switch {
+				case request.Method == "resources/read":
+					text := "[]"
+					if strings.HasPrefix(request.Params.URI, "resource://agents/") {
+						text = `{"agents":[{"name":"BlueLake"}]}`
+					}
+					result = map[string]any{"contents": []map[string]string{{"text": text}}}
+				case request.Params.Name == "fetch_inbox":
+					inboxes.Add(1)
+					result = map[string]any{"result": []any{}}
+				case request.Params.Name == "ensure_project":
+					result = map[string]any{"id": 1, "slug": "wait-project", "human_key": project}
+				case request.Params.Name == "health_check":
+					result = map[string]string{"status": "ok"}
+				default:
+					t.Errorf("unexpected Agent Mail request: %s %s", request.Method, request.Params.Name)
+					http.Error(w, "unexpected request", http.StatusBadRequest)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": request.ID, "result": result})
+			}))
+			defer server.Close()
+
+			configPath := filepath.Join(project, "config.toml")
+			configText := fmt.Sprintf("[agent_mail]\nenabled = true\nurl = %q\n", server.URL+"/mcp/")
+			if err := os.WriteFile(configPath, []byte(configText), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			store := openFastCLIStateStore(t, filepath.Join(project, "state.db"))
+			defer store.Close()
+			args := []string{"--config=" + configPath, "--robot-format=json"}
+			if tc.cancelWait {
+				if err := store.CreateRobotWaitHandle(&state.RobotWaitHandle{ID: "cancel-wait", SessionName: "wait-project"}); err != nil {
+					t.Fatal(err)
+				}
+				args = append(args, "--robot-wait-cancel=cancel-wait")
+			} else {
+				args = append(args, "--robot-wait=wait-project", "--timeout=1s", "--poll=10ms")
+			}
+			args = append(args, tc.flags...)
+			rawArgs, err := json.Marshal(args)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestRobotProcessContractHelper$")
+			cmd.Dir = project
+			cmd.Env = envWithOverrides(os.Environ(),
+				"NTM_ROBOT_CONTRACT_ARGS="+string(rawArgs), "NTM_CONFIG=",
+				"XDG_CONFIG_HOME="+filepath.Join(project, "config"), "XDG_DATA_HOME="+filepath.Join(project, "data"),
+				"AGENT_MAIL_URL=", "AGENT_MAIL_ENABLED=", "AGENT_MAIL_TOKEN=",
+			)
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			err = cmd.Run()
+			wantExit := 0
+			if tc.wantError != "" {
+				wantExit = 1
+			}
+			if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != wantExit || ctx.Err() != nil {
+				t.Fatalf("wait process: %v, want exit %d; stdout=%s stderr=%s", err, wantExit, stdout.String(), stderr.String())
+			}
+			var response robot.RobotResponse
+			if err := json.Unmarshal(stdout.Bytes(), &response); err != nil {
+				t.Fatalf("decode wait response: %v; stdout=%s stderr=%s", err, stdout.String(), stderr.String())
+			}
+			if response.Success != (wantExit == 0) || response.ErrorCode != tc.wantError {
+				t.Fatalf("unexpected wait response: %s", stdout.String())
+			}
+			if tc.wantMail {
+				if inboxes.Load() == 0 {
+					t.Fatalf("attention wait did not collect Agent Mail: %d HTTP requests", requests.Load())
+				}
+			} else if got := requests.Load(); got != 0 {
+				t.Errorf("pane wait made %d unnecessary Agent Mail HTTP requests (%d inbox fetches)", got, inboxes.Load())
+			}
+			if tc.cancelWait {
+				if canceled, err := store.IsRobotWaitHandleCanceled("cancel-wait"); err != nil || !canceled {
+					t.Fatalf("durable wait canceled=%t, err=%v", canceled, err)
+				}
 			}
 		})
 	}

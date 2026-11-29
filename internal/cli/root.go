@@ -1284,7 +1284,8 @@ var robotSurfacesWithoutProjection = map[string]bool{
 	"robot-send": true, "robot-interrupt": true, "robot-ack": true, "robot-tail": true,
 	"robot-is-working": true, "robot-send-receipt": true,
 	"robot-action-status": true, "robot-wait-request": true, "robot-cancel-request": true,
-	"robot-exit-cli": true, "robot-kill-agent": true, "robot-smart-restart": true,
+	"robot-wait-cancel": true, // Durable wait cancellation only updates the local store.
+	"robot-exit-cli":    true, "robot-kill-agent": true, "robot-smart-restart": true,
 	"robot-capabilities": true, "robot-help": true, "robot-docs": true, "robot-schema": true,
 	"robot-palette": true, "robot-recipes": true, "robot-ensemble-modes": true, "robot-ensemble-presets": true,
 	"robot-default-prompts": true, "robot-profile-list": true, "robot-profile-show": true,
