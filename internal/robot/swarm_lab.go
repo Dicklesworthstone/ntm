@@ -459,6 +459,16 @@ func populateSwarmLabCorpus(ctx context.Context, out *SwarmLabOutput, opts Swarm
 	}
 
 	artifactRoot := strings.TrimSpace(opts.ArtifactDir)
+	ephemeralArtifactRoot := false
+	if artifactRoot == "" {
+		tmpDir, err := os.MkdirTemp("", "ntm-swarm-lab-corpus-*")
+		if err != nil {
+			return fmt.Errorf("create temporary swarm-lab corpus dir: %w", err)
+		}
+		defer os.RemoveAll(tmpDir)
+		artifactRoot = tmpDir
+		ephemeralArtifactRoot = true
+	}
 
 	includeOptIn := opts.IncludeOptIn || gate == swarm.SyntheticExperimentGateBenchmark || gate == swarm.SyntheticExperimentGateLoad
 	summary, err := swarm.RunOverloadRegressionCorpus(ctx, corpus, swarm.OverloadRegressionOptions{
@@ -470,6 +480,11 @@ func populateSwarmLabCorpus(ctx context.Context, out *SwarmLabOutput, opts Swarm
 	})
 	if err != nil {
 		return err
+	}
+	if ephemeralArtifactRoot {
+		for i := range summary.Results {
+			summary.Results[i].ArtifactPaths = swarm.SyntheticExperimentPaths{}
+		}
 	}
 	out.Guide = summary.Guide
 	out.CorpusSummary = &summary
