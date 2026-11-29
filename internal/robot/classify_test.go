@@ -300,6 +300,88 @@ func TestClassifyWithOutput_CodexConversationErrorsAreNotAgentErrors(t *testing.
 	}
 }
 
+// GitHub #389: completed tool output inside the live window must not stop a
+// wait while Antigravity's own footer proves work is still running.
+func TestClassifyWithOutput_AntigravityLiveWorkSupersedesToolErrors(t *testing.T) {
+	const survey = " How's the CLI experience so far? Help us improve:\n [1] Good  [2] Fine  [3] Bad  [0] Skip\n\n"
+	const working = "● Running (scripts/check-diff) (ctrl+o to expand)\n⣾  Running command... 5s\n" + survey +
+		"esc to cancel                                            auto · Gemini 4 Neon · xhigh\n"
+	const background = survey + "? for shortcuts · 1 task(s) · /tasks\n"
+	for _, message := range []string{
+		"  Mutation result: exit=1 court failed\n",
+		"  Ran (pytest) (exit status 1)\n",
+		"  Error: planted negative assertion failed\n",
+	} {
+		for _, frame := range []struct {
+			name string
+			text string
+			want AgentState
+		}{
+			{"foreground", working, StateThinking},
+			{"background", background, StateWaitingOnJob},
+		} {
+			t.Run(frame.name+"/"+strings.TrimSpace(message), func(t *testing.T) {
+				content := "○ Thought for 12s\n● Ran 2 commands (1 failed)\n" + message + frame.text
+				sc := NewStateClassifier("pane", &ClassifierConfig{AgentType: "agy"})
+				_, _ = sc.ClassifyWithOutput(content)
+				activity, err := sc.ClassifyWithOutput(content)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if activity.State != frame.want || activity.RateLimited {
+					t.Fatalf("live frame classified %+v, want %s without rate limit", activity, frame.want)
+				}
+				foundError := false
+				for _, m := range sc.patternLibrary.Match(content, "agy") {
+					foundError = foundError || m.Category == CategoryError
+				}
+				if !foundError || !strings.Contains(strings.Join(activity.DetectedPatterns, ","), "failed_text") && !strings.Contains(strings.Join(activity.DetectedPatterns, ","), "nonzero_exit") {
+					t.Fatalf("raw tool-error evidence was lost: %v", activity.DetectedPatterns)
+				}
+			})
+		}
+	}
+}
+
+func TestClassifyWithOutput_AntigravityCurrentFailuresStayBlocking(t *testing.T) {
+	const work = "esc to cancel                              auto · Gemini 4 Neon · xhigh\n"
+	const jobs = "? for shortcuts · 1 task(s) · /tasks\n"
+	cases := []struct {
+		name    string
+		content string
+		want    AgentState
+		rate    bool
+	}{
+		{"resumed after quota", "Quota exceeded\n● Running command\n" + work, StateThinking, false},
+		{"new quota after footer", work + "Quota exceeded\n", StateError, true},
+		{"background does not clear quota", "Quota exceeded\n" + jobs, StateError, true},
+		{"new idle frame supersedes old work", "Quota exceeded\n" + work + ">\n? for shortcuts · 0 task(s) · /tasks\n", StateError, true},
+		{"background provider error", "Error: provider unavailable\n" + jobs, StateError, false},
+		{"capture starts mid tool", "  Error: provider unavailable\n" + jobs, StateError, false},
+		{"new tool error after footer", "Error: old failure\n" + work + "Error: new failure\n", StateError, false},
+		{"crash survives live footer", "panic: unexpected failure\n" + work, StateError, false},
+		{"auth survives live footer", "Invalid API key\n" + work, StateError, false},
+		{"trust survives live footer", "Do you trust the contents of this project?\n" + work, StateError, false},
+		{"agent exited", "Error: fatal failure\n" + work + "user@host:~/demo$ ", StateError, false},
+		{"no work evidence", "● Ran tests\n  Error: build failed\n>\n? for shortcuts\n", StateError, false},
+		{"zero tasks is not work", "● Ran tests\n  Error: build failed\n? for shortcuts · 0 task(s) · /tasks\n", StateError, false},
+		{"quoted cancel is not chrome", "Error: provider unavailable\n● Press esc to cancel in the UI\n", StateError, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sc := NewStateClassifier("pane", &ClassifierConfig{AgentType: "antigravity"})
+			_, _ = sc.ClassifyWithOutput(tc.content)
+			activity, err := sc.ClassifyWithOutput(tc.content)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if activity.State != tc.want || activity.RateLimited != tc.rate {
+				t.Fatalf("activity = %+v, want state=%s rate_limited=%v", activity, tc.want, tc.rate)
+			}
+		})
+	}
+}
+
 // Idle Claude panes at their input box after a finished turn classified
 // UNKNOWN (live swarm, 5 of 6 idle panes), or THINKING on a stale spinner
 // frame, while --robot-is-working called them idle. Activity now follows the

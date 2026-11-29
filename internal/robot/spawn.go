@@ -2,6 +2,7 @@ package robot
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -32,6 +33,7 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/process"
 	"github.com/Dicklesworthstone/ntm/internal/ratelimit"
 	"github.com/Dicklesworthstone/ntm/internal/recovery"
+	"github.com/Dicklesworthstone/ntm/internal/redaction"
 	"github.com/Dicklesworthstone/ntm/internal/resilience"
 	"github.com/Dicklesworthstone/ntm/internal/session"
 	"github.com/Dicklesworthstone/ntm/internal/spawnidentity"
@@ -553,9 +555,12 @@ type SpawnRecovery struct {
 	Now          string   `json:"now,omitempty"`           // What this session should do
 	Status       string   `json:"status,omitempty"`        // Previous session status
 	Outcome      string   `json:"outcome,omitempty"`       // Previous session outcome
-	InjectedText string   `json:"injected_text,omitempty"` // Prepared, bounded context; consult delivered_to for dispatch evidence
+	InjectedText string   `json:"injected_text,omitempty"` // Prepared, bounded context filtered for reporting; consult delivered_to for dispatch evidence
 	DeliveredTo  []string `json:"delivered_to"`
 	Warning      string   `json:"warning,omitempty"` // Optional recovery failed; spawning can still proceed
+	// Keep the source until policy has inspected it: formatting and budget
+	// clipping can otherwise leave an unrecognizable prefix of a secret.
+	source *recovery.HandoffContext
 }
 
 // SpawnAssignment represents a work assignment to a spawned agent.
@@ -846,7 +851,13 @@ func GetSpawn(ctx context.Context, opts SpawnOptions, cfg *config.Config) (*Spaw
 	}
 	startTime := time.Now()
 	output := newSpawnOutput(startTime, opts)
-	defer recordSpawnRecoveryDeliveries(output)
+	defer func() {
+		recordSpawnRecoveryDeliveries(output)
+		// Reporting must not rewrite the prompt before dispatch: block mode
+		// still needs the original input to refuse a sensitive handoff. Use
+		// the final effective policy, including assignment's project overlay.
+		sanitizeSpawnRecoveryReport(output.Recovery, cfg)
+	}()
 	correlationID := audit.NewCorrelationID()
 	auditStart := time.Now()
 	auditWorkingDir := ""
@@ -1170,6 +1181,24 @@ func GetSpawn(ctx context.Context, opts SpawnOptions, cfg *config.Config) (*Spaw
 			output.Recovery = &SpawnRecovery{DeliveredTo: []string{}, Warning: recoveryErr.Error()}
 		} else if prepared != nil {
 			output.Recovery = prepared
+			redactCfg := config.DefaultRedactionConfig()
+			if cfg != nil {
+				redactCfg = cfg.Redaction
+			}
+			policy := redactCfg.ToRedactionLibConfig()
+			if !opts.DryRun && (policy.Mode == redaction.ModeRedact || policy.Mode == redaction.ModeBlock) {
+				filtered, policyErr := inspectSpawnHandoff(prepared.source, policy)
+				if policyErr != nil {
+					output.Error = policyErr.Error()
+					output.RobotResponse = NewErrorResponse(policyErr, ErrCodePromptSendFailed,
+						"Review the handoff's sensitive content or spawn with recovery explicitly suppressed")
+					return output, nil
+				}
+				prepared.InjectedText = recovery.TruncateHandoffPrompt(
+					recovery.GetInjectionForType(recovery.SessionFreshSpawn, filtered, nil),
+					spawnHandoffByteBudget(recoveryCfg.MaxRecoveryTokens),
+				)
+			}
 			if opts.hasInitialPrompt() {
 				opts.Prompt = composeSpawnWorkPrompt(prepared.InjectedText, opts.Prompt)
 			} else {
@@ -2852,11 +2881,7 @@ func loadLatestHandoff(ctx context.Context, workDir, sessionName string, maxToke
 	if err != nil || h == nil {
 		return nil, err
 	}
-	budget := recovery.MaxHandoffTokens
-	if maxTokens > 0 && maxTokens < budget {
-		budget = maxTokens
-	}
-	prompt := recovery.TruncateHandoffPrompt(recovery.GetInjectionForType(recovery.SessionFreshSpawn, h, nil), budget*4)
+	prompt := recovery.TruncateHandoffPrompt(recovery.GetInjectionForType(recovery.SessionFreshSpawn, h, nil), spawnHandoffByteBudget(maxTokens))
 	if prompt == "" {
 		return nil, nil
 	}
@@ -2869,7 +2894,97 @@ func loadLatestHandoff(ctx context.Context, workDir, sessionName string, maxToke
 		Outcome:      h.Outcome,
 		InjectedText: prompt,
 		DeliveredTo:  []string{},
+		source:       h,
 	}, nil
+}
+
+func spawnHandoffByteBudget(maxTokens int) int {
+	if maxTokens > 0 && maxTokens < recovery.MaxHandoffTokens {
+		return maxTokens * 4
+	}
+	return recovery.MaxHandoffTokens * 4
+}
+
+// inspectSpawnHandoff applies the shared semantic JSON scanner to the complete
+// structured source before any formatter or prompt-budget truncation. A block
+// or incomplete inspection is a refusal, never a sanitized execution input.
+func inspectSpawnHandoff(source *recovery.HandoffContext, cfg redaction.Config) (*recovery.HandoffContext, error) {
+	if source == nil {
+		return nil, errors.New("handoff source is unavailable for redaction inspection")
+	}
+	data, err := json.Marshal(source)
+	if err != nil {
+		return nil, fmt.Errorf("encode handoff for redaction inspection: %w", err)
+	}
+	result := redaction.ScanJSONAndRedactWithLimits(string(data), cfg, redaction.DefaultScanLimits())
+	if result.LimitExceeded {
+		return nil, &dispatchsvc.Error{Code: dispatchsvc.ErrRedaction, Err: errors.New("handoff redaction inspection limit exceeded")}
+	}
+	if result.Blocked {
+		return nil, &dispatchsvc.Error{Code: dispatchsvc.ErrRedactionBlocked, Err: errors.New("handoff context blocked by redaction policy")}
+	}
+	var filtered recovery.HandoffContext
+	if err := json.Unmarshal([]byte(result.Output), &filtered); err != nil {
+		return nil, &dispatchsvc.Error{Code: dispatchsvc.ErrRedaction, Err: errors.New("handoff redaction did not preserve its structured context")}
+	}
+	return &filtered, nil
+}
+
+// sanitizeSpawnRecoveryReport protects the observational copy returned to
+// robot callers, REST, and job journals, including previews and early failures.
+// Dispatch applies its own policy to the original prompt; this copy is never
+// used as execution input. Metadata cannot bypass the handoff's output budget.
+func sanitizeSpawnRecoveryReport(report *SpawnRecovery, cfg *config.Config) {
+	if report == nil {
+		return
+	}
+	source := report.source
+	report.source = nil
+	reportConfig := config.DefaultRedactionConfig()
+	maxTokens := 0
+	if cfg != nil {
+		reportConfig = cfg.Redaction
+		maxTokens = cfg.SessionRecovery.MaxRecoveryTokens
+	}
+	redactConfig := reportConfig.ToRedactionLibConfig()
+	if redactConfig.Mode == redaction.ModeRedact || redactConfig.Mode == redaction.ModeBlock {
+		redactConfig.Mode = redaction.ModeRedact
+		if source != nil {
+			filtered, err := inspectSpawnHandoff(source, redactConfig)
+			if err != nil {
+				// A plaintext rescan cannot prove that a structured source
+				// rejected by inspection is safe to expose in any field.
+				for _, field := range []*string{
+					&report.HandoffPath, &report.HandoffAge, &report.Goal, &report.Now,
+					&report.Status, &report.Outcome, &report.InjectedText,
+				} {
+					*field = "[Handoff report omitted: redaction inspection failed.]"
+				}
+			} else {
+				report.HandoffPath = filtered.Path
+				report.Goal, report.Now = filtered.Goal, filtered.Now
+				report.Status, report.Outcome = filtered.Status, filtered.Outcome
+				report.InjectedText = recovery.GetInjectionForType(recovery.SessionFreshSpawn, filtered, nil)
+			}
+		}
+		scanner := redaction.NewScanner(redactConfig, redaction.DefaultScanLimits())
+		for _, field := range []*string{
+			&report.HandoffPath, &report.HandoffAge, &report.Goal, &report.Now,
+			&report.Status, &report.Outcome, &report.InjectedText, &report.Warning,
+		} {
+			// Scan before truncating: a length cap must not turn a recognized
+			// secret into an unrecognizable prefix in the report.
+			result := scanner.ScanAndRedact(*field)
+			if result.LimitExceeded {
+				*field = "[Handoff report omitted: redaction inspection limit exceeded.]"
+			} else {
+				*field = result.Output
+			}
+		}
+	}
+	for _, field := range []*string{&report.Goal, &report.Now, &report.Status, &report.Outcome, &report.InjectedText, &report.Warning} {
+		*field = recovery.TruncateHandoffPrompt(*field, spawnHandoffByteBudget(maxTokens))
+	}
 }
 
 func recordSpawnRecoveryDeliveries(output *SpawnOutput) {
@@ -3838,6 +3953,40 @@ func getWorkItemsForStrategy(triage *bv.TriageResponse, strategy string, agents 
 	return items
 }
 
+// uniqueSpawnRecommendations preserves bv's ranked order while removing
+// malformed and repeated bead IDs. A duplicate cannot consume another agent
+// slot or trigger a second claim; the first ranked occurrence wins. Use the
+// same candidate set for every strategy, including capability matching.
+func uniqueSpawnRecommendations(triage *bv.TriageResponse) []bv.TriageRecommendation {
+	if triage == nil {
+		return nil
+	}
+	recs := triage.Triage.Recommendations
+	result := make([]bv.TriageRecommendation, 0, len(recs))
+	seen := make(map[string]bool, len(recs))
+	for _, rec := range recs {
+		id := strings.TrimSpace(rec.ID)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		rec.ID = id
+		result = append(result, rec)
+	}
+	return result
+}
+
+func workItemFromRecommendation(rec bv.TriageRecommendation) workItem {
+	return workItem{
+		ID:       rec.ID,
+		Title:    rec.Title,
+		Priority: rec.Priority,
+		Score:    rec.Score,
+		Type:     rec.Type,
+		Reasons:  rec.Reasons,
+	}
+}
+
 // spawnTaskTypeForRecommendation resolves the capability-matrix task type for
 // a triage recommendation. An explicit bead type wins unless it is the
 // generic "task"; then a label naming a specific type; then title keyword
@@ -3859,7 +4008,7 @@ func spawnTaskTypeForRecommendation(rec bv.TriageRecommendation) assign.TaskType
 // agent idle when a later one is a better match, and never trades an earlier
 // triage recommendation for a later bead merely to improve capability scores.
 func getSkillMatchedWorkItems(triage *bv.TriageResponse, agents []SpawnedAgent) []workItem {
-	recs := triage.Triage.Recommendations
+	recs := uniqueSpawnRecommendations(triage)
 	if len(recs) == 0 || len(agents) == 0 {
 		return nil
 	}
@@ -3867,9 +4016,6 @@ func getSkillMatchedWorkItems(triage *bv.TriageResponse, agents []SpawnedAgent) 
 	beads := make([]assign.Bead, 0, len(recs))
 	recommendations := make(map[string]bv.TriageRecommendation, len(recs))
 	for _, rec := range recs {
-		if _, seen := recommendations[rec.ID]; seen || strings.TrimSpace(rec.ID) == "" {
-			continue
-		}
 		recommendations[rec.ID] = rec
 		beads = append(beads, assign.Bead{
 			ID: rec.ID, Title: rec.Title, Priority: rec.Priority,
@@ -3920,128 +4066,106 @@ func getSkillMatchedWorkItems(triage *bv.TriageResponse, agents []SpawnedAgent) 
 	return items
 }
 
-// getTopNWorkItems returns the top N recommendations by score.
+// getTopNWorkItems returns the first distinct, usable triage recommendations.
+// Duplicates must not occupy extra agent slots in a batch.
 func getTopNWorkItems(triage *bv.TriageResponse, count int) []workItem {
-	var items []workItem
+	if count <= 0 {
+		return nil
+	}
+	items := make([]workItem, 0, count)
+	for _, rec := range uniqueSpawnRecommendations(triage) {
+		if len(items) >= count {
+			break
+		}
+		items = append(items, workItemFromRecommendation(rec))
+	}
+	return items
+}
 
-	for i, rec := range triage.Triage.Recommendations {
-		if i >= count {
+// getDiverseWorkItems first selects one distinct bead per task type, then
+// fills available slots by triage rank. IDs are unique across both passes.
+func getDiverseWorkItems(triage *bv.TriageResponse, count int) []workItem {
+	if count <= 0 {
+		return nil
+	}
+	recs := uniqueSpawnRecommendations(triage)
+	items := make([]workItem, 0, count)
+	seenTypes := make(map[string]bool)
+	selected := make(map[string]bool)
+	for _, rec := range recs {
+		if len(items) >= count {
+			break
+		}
+		kind := strings.ToLower(strings.TrimSpace(rec.Type))
+		if seenTypes[kind] {
+			continue
+		}
+		items = append(items, workItemFromRecommendation(rec))
+		seenTypes[kind] = true
+		selected[rec.ID] = true
+	}
+	for _, rec := range recs {
+		if len(items) >= count {
+			break
+		}
+		if selected[rec.ID] {
+			continue
+		}
+		items = append(items, workItemFromRecommendation(rec))
+		selected[rec.ID] = true
+	}
+	return items
+}
+
+// getDependencyAwareItems prioritizes ACTIONABLE blockers by the work they
+// actually unblock, not by the order of bv's separate blocker list. A blocker
+// listed both as a blocker and as a recommendation is assigned exactly once.
+func getDependencyAwareItems(triage *bv.TriageResponse, count int) []workItem {
+	if triage == nil || count <= 0 {
+		return nil
+	}
+	blockers := make([]bv.BlockerToClear, 0, len(triage.Triage.BlockersToClear))
+	seenBlockers := make(map[string]bool)
+	for _, blocker := range triage.Triage.BlockersToClear {
+		id := strings.TrimSpace(blocker.ID)
+		if id == "" || !blocker.Actionable || seenBlockers[id] {
+			continue
+		}
+		blocker.ID = id
+		seenBlockers[id] = true
+		blockers = append(blockers, blocker)
+	}
+	sort.SliceStable(blockers, func(i, j int) bool {
+		return blockers[i].UnblocksCount > blockers[j].UnblocksCount
+	})
+
+	items := make([]workItem, 0, count)
+	selected := make(map[string]bool, count)
+	for _, blocker := range blockers {
+		if len(items) >= count {
 			break
 		}
 		items = append(items, workItem{
-			ID:       rec.ID,
-			Title:    rec.Title,
-			Priority: rec.Priority,
-			Score:    rec.Score,
-			Type:     rec.Type,
-			Reasons:  rec.Reasons,
+			ID:       blocker.ID,
+			Title:    blocker.Title,
+			Priority: 0,
+			Score:    float64(blocker.UnblocksCount),
+			Type:     "blocker",
+			Reasons:  []string{fmt.Sprintf("Unblocks %d items", blocker.UnblocksCount)},
 		})
+		selected[blocker.ID] = true
 	}
 
-	return items
-}
-
-// getDiverseWorkItems returns a diverse set of work items by type.
-func getDiverseWorkItems(triage *bv.TriageResponse, count int) []workItem {
-	var items []workItem
-	seenTypes := make(map[string]bool)
-
-	// First pass: get one of each type
-	for _, rec := range triage.Triage.Recommendations {
+	for _, rec := range uniqueSpawnRecommendations(triage) {
 		if len(items) >= count {
 			break
 		}
-		if !seenTypes[rec.Type] {
-			items = append(items, workItem{
-				ID:       rec.ID,
-				Title:    rec.Title,
-				Priority: rec.Priority,
-				Score:    rec.Score,
-				Type:     rec.Type,
-				Reasons:  rec.Reasons,
-			})
-			seenTypes[rec.Type] = true
+		if selected[rec.ID] {
+			continue
 		}
+		items = append(items, workItemFromRecommendation(rec))
+		selected[rec.ID] = true
 	}
-
-	// Second pass: fill remaining slots with top items
-	if len(items) < count {
-		for _, rec := range triage.Triage.Recommendations {
-			if len(items) >= count {
-				break
-			}
-			// Check if already included
-			found := false
-			for _, existing := range items {
-				if existing.ID == rec.ID {
-					found = true
-					break
-				}
-			}
-			if !found {
-				items = append(items, workItem{
-					ID:       rec.ID,
-					Title:    rec.Title,
-					Priority: rec.Priority,
-					Score:    rec.Score,
-					Type:     rec.Type,
-					Reasons:  rec.Reasons,
-				})
-			}
-		}
-	}
-
-	return items
-}
-
-// getDependencyAwareItems prioritizes items that unblock the most work.
-func getDependencyAwareItems(triage *bv.TriageResponse, count int) []workItem {
-	var items []workItem
-
-	// First, add blockers to clear (these unblock other work)
-	for _, blocker := range triage.Triage.BlockersToClear {
-		if len(items) >= count {
-			break
-		}
-		if blocker.Actionable {
-			items = append(items, workItem{
-				ID:       blocker.ID,
-				Title:    blocker.Title,
-				Priority: 0, // Blockers get high priority
-				Score:    float64(blocker.UnblocksCount),
-				Type:     "blocker",
-				Reasons:  []string{fmt.Sprintf("Unblocks %d items", blocker.UnblocksCount)},
-			})
-		}
-	}
-
-	// Then fill with top recommendations
-	if len(items) < count {
-		for _, rec := range triage.Triage.Recommendations {
-			if len(items) >= count {
-				break
-			}
-			// Check if already included
-			found := false
-			for _, existing := range items {
-				if existing.ID == rec.ID {
-					found = true
-					break
-				}
-			}
-			if !found {
-				items = append(items, workItem{
-					ID:       rec.ID,
-					Title:    rec.Title,
-					Priority: rec.Priority,
-					Score:    rec.Score,
-					Type:     rec.Type,
-					Reasons:  rec.Reasons,
-				})
-			}
-		}
-	}
-
 	return items
 }
 

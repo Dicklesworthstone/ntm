@@ -392,3 +392,86 @@ func TestSpawnHandoffRecoveryThroughRESTAndJobs(t *testing.T) {
 		}
 	}
 }
+
+func TestSpawnHandoffReportsRedactSecretsThroughRESTAndJobs(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("NTM_CONFIG", "")
+	t.Setenv("NTM_RECOVERY_ENABLED", "")
+	t.Setenv("NTM_RECOVERY_AUTO_INJECT", "")
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(home, ".state"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(home, ".data"))
+	const secret = "sk-proj-FAKEtestkey1234567890123456789012345678901234"
+	const custom = "CUSTOM-RECOVERY-PRIVATE-583942"
+	for _, asJob := range []bool{false, true} {
+		for _, mode := range []string{"redact", "block"} {
+			t.Run(fmt.Sprintf("%s/job=%t", mode, asJob), func(t *testing.T) {
+				policy := "[redaction]\nmode = \"" + mode + "\"\n[redaction.extra_patterns]\nRECOVERY_TOKEN = ['CUSTOM-RECOVERY-PRIVATE-[0-9]+']\n"
+				srv, capture, _ := configuredSpawnHandoffHTTPFixture(t, policy, false)
+				h := handoff.New("handoff-workers").WithGoalAndNow("Recovered credential: "+secret, "Continue migration: "+custom)
+				if _, err := handoff.NewWriter(srv.projectDir).Write(h, "private-context"); err != nil {
+					t.Fatal(err)
+				}
+				// The effective launch policy owns these local handoff values.
+				// No request body contains a secret, and the response middleware
+				// cannot substitute for protection in the shared spawn result.
+				srv.redactionCfg = nil
+				params := map[string]interface{}{"cc_count": 2, "no_hooks": true}
+				var raw []byte
+				if asJob {
+					params["session"] = "handoff-workers"
+					request, err := json.Marshal(map[string]interface{}{"type": "swarm_spawn", "params": params})
+					if err != nil {
+						t.Fatal(err)
+					}
+					final := pollJobTerminal(t, srv, postJob(t, srv, string(request)).Job.ID)
+					wantStatus := string(JobStatusCompleted)
+					if mode == "block" {
+						wantStatus = string(JobStatusFailed)
+					}
+					if final.Job.Status != wantStatus {
+						t.Fatalf("reporting changed job outcome: got %s, want %s", final.Job.Status, wantStatus)
+					}
+					raw, err = json.Marshal(final.Job.Result)
+					if err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					request, err := json.Marshal(params)
+					if err != nil {
+						t.Fatal(err)
+					}
+					req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/handoff-workers/agents/spawn", bytes.NewReader(request))
+					req.Header.Set("Content-Type", "application/json")
+					rec := httptest.NewRecorder()
+					srv.Router().ServeHTTP(rec, req)
+					raw = rec.Body.Bytes()
+					wantStatus := http.StatusOK
+					if mode == "block" {
+						wantStatus = http.StatusInternalServerError
+					}
+					if rec.Code != wantStatus {
+						t.Fatalf("reporting changed REST outcome: got %d, want %d", rec.Code, wantStatus)
+					}
+				}
+				if strings.Contains(string(raw), secret) || strings.Contains(string(raw), custom) || !bytes.Contains(raw, []byte("[REDACTED:")) {
+					t.Fatal("spawn response exposed original handoff secrets")
+				}
+				_, attempts := capture.snapshot()
+				wantAttempts := 2
+				if mode == "block" {
+					wantAttempts = 0
+				}
+				if len(attempts) != wantAttempts {
+					t.Fatalf("reporting bypassed dispatch policy: got %d attempts, want %d", len(attempts), wantAttempts)
+				}
+				for _, attempt := range attempts {
+					if strings.Contains(attempt.message, secret) || strings.Contains(attempt.message, custom) || !strings.Contains(attempt.message, "[REDACTED:") {
+						t.Fatal("handoff dispatch bypassed configured redaction")
+					}
+				}
+			})
+		}
+	}
+}

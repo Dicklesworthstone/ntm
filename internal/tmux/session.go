@@ -789,7 +789,12 @@ func (p Pane) AgentCLIDead() bool {
 	if !agentType.IsValid() || agentType == AgentUser || agentType == AgentUnknown {
 		return false
 	}
-	return p.Dead || (strings.TrimSpace(p.Command) != "" && p.IdleShell())
+	// Agent input requires positive evidence of a foreground job. A live
+	// background descendant does not make a shell an agent input target, and
+	// an unreadable argv/terminal owner must not grant permission to type
+	// into a possibly idle shell (#390). Shell-launch callers deliberately
+	// retain IdleShell's separate, conservative inference below.
+	return p.Dead || (strings.TrimSpace(p.Command) != "" && p.shellIsIdle(true))
 }
 
 // IdleShell reports whether input reaches the pane's interactive shell.
@@ -797,8 +802,17 @@ func (p Pane) AgentCLIDead() bool {
 // when tmux reports a shell. For an interactive root that owns its PTY, only
 // foreground descendants can keep it busy: a suspended or background agent
 // does not consume prompt input (#390). If terminal ownership or argv cannot
-// be observed, retain the conservative descendant check.
+// be observed, retain the conservative descendant check for shell launches.
 func (p Pane) IdleShell() bool {
+	return p.shellIsIdle(false)
+}
+
+// shellIsIdle unifies the interactive-shell observation for both consumers.
+// Requiring terminal evidence is essential for agent delivery: uncertainty
+// must never authorize input to an agent-typed pane that might be at a shell
+// prompt. Ordinary shell readiness does not gain that authority from a lack
+// of evidence, and continues to consider any live descendant as busy.
+func (p Pane) shellIsIdle(requireTerminalEvidence bool) bool {
 	command := strings.TrimSpace(p.Command)
 	if command == "" || !PaneCommandIsShell(command) {
 		return false
@@ -807,6 +821,9 @@ func (p Pane) IdleShell() bool {
 		return true
 	}
 	argv := process.GetCmdline(p.PID)
+	if requireTerminalEvidence && len(argv) == 0 {
+		return true
+	}
 	if !shellArgvLooksInteractive(argv) {
 		return false
 	}
@@ -818,6 +835,8 @@ func (p Pane) IdleShell() bool {
 		if len(argv) > 0 {
 			foregroundGroup = pgrp
 		}
+	} else if requireTerminalEvidence {
+		return true
 	}
 	return !shellHasLiveDescendant(p.PID, 4, foregroundGroup)
 }

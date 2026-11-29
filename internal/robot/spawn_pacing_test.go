@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -21,6 +22,7 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/handoff"
 	"github.com/Dicklesworthstone/ntm/internal/ratelimit"
 	"github.com/Dicklesworthstone/ntm/internal/recovery"
+	"github.com/Dicklesworthstone/ntm/internal/redaction"
 	"github.com/Dicklesworthstone/ntm/internal/resilience"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
@@ -536,6 +538,164 @@ func TestGetSpawnHandoffHonorsRecoveryPolicy(t *testing.T) {
 	}
 }
 
+func TestPrintSpawnHandoffReportHonorsRedactionWithoutChangingDeliveryPolicy(t *testing.T) {
+	const secret = "sk-proj-FAKEtestkey1234567890123456789012345678901234"
+	const custom = "CUSTOM-RECOVERY-PRIVATE-583942"
+	for _, mode := range []string{"redact", "block", "warn", "off"} {
+		for _, outcome := range []string{"delivery", "preview", "not-ready"} {
+			t.Run(mode+"/"+outcome, func(t *testing.T) {
+				world := newStaggerSpawnWorld(t, "handoff-report", tmux.AgentClaude)
+				opts := world.options(t)
+				opts.CCCount, opts.DryRun = 1, outcome == "preview"
+				if outcome == "not-ready" {
+					world.lifecycle.WaitForReady = func(context.Context, *SpawnOutput, time.Duration) error {
+						return errors.New("agent never became ready")
+					}
+				}
+				h := handoff.New(opts.Session).WithGoalAndNow("Completed credential setup: "+secret, "Continue migration: "+custom)
+				path, err := handoff.NewWriter(opts.WorkingDir).Write(h, "report")
+				if err != nil {
+					t.Fatal(err)
+				}
+				original, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cfg := testSpawnConfig()
+				cfg.Redaction.Mode = mode
+				cfg.Redaction.ExtraPatterns = map[string][]string{"RECOVERY_TOKEN": {`CUSTOM-RECOVERY-PRIVATE-[0-9]+`}}
+				raw, printErr := captureStdout(t, func() error { return PrintSpawn(t.Context(), opts, cfg) })
+				var out SpawnOutput
+				if err := json.Unmarshal([]byte(raw), &out); err != nil {
+					t.Fatalf("spawn did not emit its JSON envelope: %v", err)
+				}
+				wantSuccess := outcome != "not-ready" && !(mode == "block" && outcome == "delivery")
+				if out.Success != wantSuccess || (printErr == nil) != wantSuccess || out.Recovery == nil {
+					t.Fatalf("reporting changed the operation outcome: success=%t error=%v recovery=%+v", out.Success, printErr, out.Recovery)
+				}
+				protect := mode == "redact" || mode == "block"
+				if protect {
+					if strings.Contains(raw, secret) || strings.Contains(raw, custom) || !strings.Contains(raw, "[REDACTED:") {
+						t.Fatalf("%s recovery report leaked sensitive handoff content", mode)
+					}
+				} else if !strings.Contains(raw, secret) || !strings.Contains(raw, custom) {
+					t.Fatalf("%s reporting unexpectedly changed configured passthrough content", mode)
+				}
+				wantDeliveries := 0
+				if outcome == "delivery" && mode != "block" {
+					wantDeliveries = 1
+				}
+				if len(world.deliveries) != wantDeliveries || len(out.Recovery.DeliveredTo) != wantDeliveries {
+					t.Fatalf("reporting bypassed delivery policy or invented a receipt: deliveries=%d recovery=%+v", len(world.deliveries), out.Recovery)
+				}
+				if wantDeliveries == 1 {
+					message := world.deliveries[0].Message
+					if mode == "redact" {
+						if strings.Contains(message, secret) || strings.Contains(message, custom) || !strings.Contains(message, "[REDACTED:") {
+							t.Fatal("configured dispatch redaction was bypassed")
+						}
+					} else if !strings.Contains(message, secret) || !strings.Contains(message, custom) {
+						t.Fatal("reporting rewrote the executed prompt")
+					}
+				}
+				retained, err := os.ReadFile(path)
+				if err != nil || string(retained) != string(original) {
+					t.Fatalf("reporting rewrote the source handoff: %v", err)
+				}
+			})
+		}
+	}
+}
+
+func TestSpawnHandoffTruncationCannotHideSensitiveSource(t *testing.T) {
+	const secret = "BOUNDARY-SECRET-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+	for _, boundary := range []struct {
+		name      string
+		maxTokens int
+		padding   int
+	}{
+		{name: "configured prompt cap", maxTokens: 60, padding: 110},
+		{name: "formatter field cap", maxTokens: 500, padding: 300},
+	} {
+		for _, mode := range []string{"redact", "block"} {
+			t.Run(boundary.name+"/"+mode, func(t *testing.T) {
+				world := newStaggerSpawnWorld(t, "handoff-boundary", tmux.AgentClaude)
+				opts := world.options(t)
+				opts.CCCount = 1
+				h := handoff.New(opts.Session).WithGoalAndNow("Continue the project", strings.Repeat("x", boundary.padding)+secret)
+				if _, err := handoff.NewWriter(opts.WorkingDir).Write(h, "boundary"); err != nil {
+					t.Fatal(err)
+				}
+				unfiltered, err := loadLatestHandoff(t.Context(), opts.WorkingDir, opts.Session, boundary.maxTokens)
+				if err != nil || unfiltered == nil || !strings.Contains(unfiltered.InjectedText, "BOUNDARY-SECRET-") || strings.Contains(unfiltered.InjectedText, secret) {
+					t.Fatal("fixture must split a recognized secret across the truncation boundary")
+				}
+				cfg := testSpawnConfig()
+				cfg.SessionRecovery.MaxRecoveryTokens = boundary.maxTokens
+				cfg.Redaction.Mode = mode
+				cfg.Redaction.ExtraPatterns = map[string][]string{"RECOVERY_TOKEN": {`BOUNDARY-SECRET-[A-Z0-9]{36}`}}
+				out, err := GetSpawn(t.Context(), opts, cfg)
+				if err != nil || out.Recovery == nil || out.Success != (mode == "redact") {
+					t.Fatalf("truncated handoff bypassed source policy: success=%t error=%v", out.Success, err)
+				}
+				encoded, err := json.Marshal(out)
+				if err != nil || strings.Contains(string(encoded), "BOUNDARY-SECRET-") || !strings.Contains(out.Recovery.InjectedText, "[REDACTED:") {
+					t.Fatal("recovery report exposed a truncated secret prefix")
+				}
+				if out.Recovery.source != nil || len(out.Recovery.InjectedText) > boundary.maxTokens*4 {
+					t.Fatal("returned recovery retained its private source or escaped the prompt budget")
+				}
+				if mode == "block" {
+					if len(world.deliveries) != 0 || len(out.Agents) != 0 || len(out.Recovery.DeliveredTo) != 0 {
+						t.Fatal("blocked source launched agents or delivered a clipped secret")
+					}
+				} else if len(world.deliveries) != 1 || strings.Contains(world.deliveries[0].Message, "BOUNDARY-SECRET-") || !strings.Contains(world.deliveries[0].Message, "[REDACTED:") {
+					t.Fatal("dispatch redacted after clipping and leaked a secret prefix")
+				}
+			})
+		}
+	}
+}
+
+func TestSpawnHandoffInspectionLimitsRefuseExecutionAndWithholdReport(t *testing.T) {
+	for _, mode := range []string{"redact", "block"} {
+		for _, preview := range []bool{false, true} {
+			for _, failure := range []string{"config limit", "invalid structured replacement"} {
+				t.Run(fmt.Sprintf("%s/preview=%t/%s", mode, preview, failure), func(t *testing.T) {
+					world := newStaggerSpawnWorld(t, "handoff-limits", tmux.AgentClaude)
+					opts := world.options(t)
+					opts.CCCount, opts.DryRun = 1, preview
+					writeRobotSpawnHandoff(t, opts.WorkingDir, opts.Session, "PRIVATE-HANDOFF-MUST-NOT-BE-REPORTED")
+					cfg := testSpawnConfig()
+					cfg.Redaction.Mode = mode
+					cfg.Redaction.ExtraPatterns = map[string][]string{"RECOVERY_TOKEN": make([]string, redaction.DefaultScanLimits().MaxConfigEntries+1)}
+					if failure == "invalid structured replacement" {
+						// This pattern replaces a JSON field boundary, so the
+						// canonical scanner's output cannot become typed context.
+						cfg.Redaction.ExtraPatterns = map[string][]string{"RECOVERY_TOKEN": {`"Age":[0-9]+`}}
+					}
+					out, err := GetSpawn(t.Context(), opts, cfg)
+					if err != nil || out.Success != preview || out.Recovery == nil || len(world.deliveries) != 0 || len(out.Recovery.DeliveredTo) != 0 {
+						t.Fatalf("incomplete inspection authorized execution: %+v, %v", out, err)
+					}
+					encoded, err := json.Marshal(out)
+					if err != nil || strings.Contains(string(encoded), "PRIVATE-HANDOFF") || !strings.Contains(string(encoded), "Handoff report omitted") {
+						t.Fatal("incomplete report inspection exposed unexamined source content")
+					}
+					for _, field := range []string{out.Recovery.HandoffPath, out.Recovery.HandoffAge, out.Recovery.Goal, out.Recovery.Now, out.Recovery.Status, out.Recovery.Outcome, out.Recovery.InjectedText} {
+						if !strings.Contains(field, "Handoff report omitted") {
+							t.Fatal("incomplete structured inspection fell back to unexamined metadata")
+						}
+					}
+					if cfg.Redaction.Mode != mode || out.Recovery.source != nil {
+						t.Fatal("reporting changed dispatch policy or retained its private source")
+					}
+				})
+			}
+		}
+	}
+}
+
 func TestGetSpawnHandoffReceiptsReflectPartialDelivery(t *testing.T) {
 	for _, failure := range []string{"refused", "cancelled", "not-ready", "preview"} {
 		t.Run(failure, func(t *testing.T) {
@@ -599,6 +759,11 @@ func TestGetSpawnHandoffBudgetAndHistoricalReceipts(t *testing.T) {
 	prompt := world.deliveries[0].Message
 	if !utf8.ValidString(prompt) || len(prompt) > 60*4 || len(prompt) > recovery.MaxHandoffTokens*4 || !strings.Contains(prompt, "Continue the interrupted migration") {
 		t.Fatalf("recovery exceeded budget or lost immediate task: %q", prompt)
+	}
+	for name, value := range map[string]string{"goal": out.Recovery.Goal, "now": out.Recovery.Now, "injected_text": out.Recovery.InjectedText} {
+		if len(value) > 60*4 || !utf8.ValidString(value) {
+			t.Fatalf("recovery metadata %s escaped the configured budget: %d bytes", name, len(value))
+		}
 	}
 	// A durable replay confirms an old prompt, not this newly prepared handoff.
 	historical := &SpawnOutput{

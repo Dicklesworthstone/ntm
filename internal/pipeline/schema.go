@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Dicklesworthstone/ntm/internal/agent"
+	"gopkg.in/yaml.v3"
 )
 
 // SchemaVersion is the current workflow schema version
@@ -34,7 +35,7 @@ type Workflow struct {
 	// Defaults is a workflow-level map of default values that downstream steps
 	// can reference via ${defaults.foo}. Mostly used by orchestration-heavy
 	// pipelines to factor out shared constants (model_mix, hard_caps, etc.).
-	Defaults map[string]interface{} `yaml:"defaults,omitempty" toml:"defaults,omitempty" json:"defaults,omitempty"`
+	Defaults workflowValues `yaml:"defaults,omitempty" toml:"defaults,omitempty" json:"defaults,omitempty"`
 
 	// Outputs declares the names of artifacts/values this workflow produces.
 	// Validated post-run by Executor.validateDeclaredOutputs (bd-3uqce):
@@ -190,6 +191,181 @@ type VarDef struct {
 	Required    bool        `yaml:"required,omitempty" toml:"required,omitempty" json:"required,omitempty"`
 	Default     interface{} `yaml:"default,omitempty" toml:"default,omitempty" json:"default,omitempty"`
 	Type        VarType     `yaml:"type,omitempty" toml:"type,omitempty" json:"type,omitempty"` // string, number, boolean, array
+}
+
+// workflowValues keeps authored dynamic values numeric across the canonical
+// YAML snapshot. yaml.v3 otherwise emits json.Number as a string and decodes
+// arbitrary decimals through float64; both can change filters after recovery.
+// Values remain ordinary maps and slices once decoded, so execution uses the
+// same value model as command JSON output and checkpoint variables.
+type workflowValues map[string]interface{}
+
+func (v *workflowValues) UnmarshalJSON(data []byte) error {
+	var values map[string]interface{}
+	if err := decodeCheckpointJSON(data, &values); err != nil {
+		return err
+	}
+	*v = values
+	return nil
+}
+
+func (v *workflowValues) UnmarshalYAML(unmarshal func(interface{}) error) error {
+	var values map[string]workflowYAMLValue
+	if err := unmarshal(&values); err != nil {
+		return err
+	}
+	if values == nil {
+		*v = nil
+		return nil
+	}
+	*v = make(workflowValues, len(values))
+	for key, value := range values {
+		(*v)[key] = value.value
+	}
+	return nil
+}
+
+func (v workflowValues) MarshalYAML() (interface{}, error) {
+	values := make(map[string]workflowYAMLValue, len(v))
+	for key, value := range v {
+		values[key] = workflowYAMLValue{value}
+	}
+	return values, nil
+}
+
+// The callback reuses the parser's decoder for collections and ordinary
+// scalars, retaining known-field checks, duplicate-key errors, merge semantics
+// and alias-cycle protection. Only JSON-compatible numeric scalars need a
+// different representation to avoid rounding or converting them to text.
+type workflowYAMLValue struct{ value interface{} }
+
+func (v *workflowYAMLValue) UnmarshalYAML(unmarshal func(interface{}) error) error {
+	var node yaml.Node
+	if err := unmarshal(&node); err != nil {
+		return err
+	}
+	if node.Kind == yaml.ScalarNode &&
+		(node.Tag == "!!float" || node.Tag == "!!int" && !strings.ContainsAny(node.Value, ".eE")) &&
+		len(node.Value) > 0 && (node.Value[0] == '-' || node.Value[0] >= '0' && node.Value[0] <= '9') &&
+		json.Valid([]byte(node.Value)) {
+		number := json.Number(node.Value)
+		if node.Tag == "!!float" {
+			// Explicit floats such as !!float 2 and !!float -0 must
+			// retain their native kind and sign when conversion is exact.
+			v.value = number
+			if native, ok := losslessJSONFloat(number); ok {
+				v.value = native
+			}
+		} else if native, err := strconv.Atoi(node.Value); err == nil {
+			v.value = native
+		} else if native, err := strconv.ParseInt(node.Value, 10, 64); err == nil {
+			v.value = native
+		} else if native, err := strconv.ParseUint(node.Value, 10, 64); err == nil {
+			v.value = native
+		} else {
+			v.value = normalizeJSONNumbers(number)
+		}
+		return nil
+	}
+	switch node.Kind {
+	case yaml.MappingNode:
+		stringKeys := true
+		for i := 0; i < len(node.Content); i += 2 {
+			tag := node.Content[i].ShortTag()
+			if tag != "!!str" && tag != "!!merge" {
+				stringKeys = false
+				break
+			}
+		}
+		if stringKeys {
+			var values workflowValues
+			if err := unmarshal(&values); err != nil {
+				return err
+			}
+			v.value = map[string]interface{}(values)
+			return nil
+		}
+		var values map[interface{}]workflowYAMLValue
+		if err := unmarshal(&values); err != nil {
+			return err
+		}
+		decoded := make(map[interface{}]interface{}, len(values))
+		for key, value := range values {
+			decoded[key] = value.value
+		}
+		v.value = decoded
+	case yaml.SequenceNode:
+		var values []workflowYAMLValue
+		if err := unmarshal(&values); err != nil {
+			return err
+		}
+		decoded := make([]interface{}, len(values))
+		for i, value := range values {
+			decoded[i] = value.value
+		}
+		v.value = decoded
+	default:
+		return unmarshal(&v.value)
+	}
+	return nil
+}
+
+func (v workflowYAMLValue) MarshalYAML() (interface{}, error) {
+	switch value := v.value.(type) {
+	case json.Number:
+		encoded, err := json.Marshal(value)
+		if err != nil {
+			return nil, err
+		}
+		tag := "!!int"
+		if strings.ContainsAny(string(encoded), ".eE") {
+			tag = "!!float"
+		}
+		return &yaml.Node{Kind: yaml.ScalarNode, Tag: tag, Value: string(encoded)}, nil
+	case map[string]interface{}:
+		return workflowValues(value), nil
+	case map[interface{}]interface{}:
+		values := make(map[interface{}]workflowYAMLValue, len(value))
+		for key, item := range value {
+			values[key] = workflowYAMLValue{item}
+		}
+		return values, nil
+	case []interface{}:
+		values := make([]workflowYAMLValue, len(value))
+		for i, item := range value {
+			values[i] = workflowYAMLValue{item}
+		}
+		return values, nil
+	default:
+		return value, nil
+	}
+}
+
+func (v workflowYAMLValue) IsZero() bool { return v.value == nil }
+
+type varDefYAML struct {
+	Description string            `yaml:"description,omitempty"`
+	Required    bool              `yaml:"required,omitempty"`
+	Default     workflowYAMLValue `yaml:"default,omitempty"`
+	Type        VarType           `yaml:"type,omitempty"`
+}
+
+func (v *VarDef) UnmarshalJSON(data []byte) error {
+	type plainVarDef VarDef
+	return decodeCheckpointJSON(data, (*plainVarDef)(v))
+}
+
+func (v *VarDef) UnmarshalYAML(unmarshal func(interface{}) error) error {
+	var raw varDefYAML
+	if err := unmarshal(&raw); err != nil {
+		return err
+	}
+	*v = VarDef{Description: raw.Description, Required: raw.Required, Default: raw.Default.value, Type: raw.Type}
+	return nil
+}
+
+func (v VarDef) MarshalYAML() (interface{}, error) {
+	return varDefYAML{Description: v.Description, Required: v.Required, Default: workflowYAMLValue{v.Default}, Type: v.Type}, nil
 }
 
 // VarType represents the type of a workflow variable
@@ -397,7 +573,7 @@ type Step struct {
 	//   - For Command steps: each entry becomes an environment variable.
 	//   - For Template steps: each entry becomes a template-substitution param.
 	// Values are stringified (numbers and bools become their string form).
-	Args map[string]interface{} `yaml:"args,omitempty" toml:"args,omitempty" json:"args,omitempty"`
+	Args workflowValues `yaml:"args,omitempty" toml:"args,omitempty" json:"args,omitempty"`
 
 	// Template names a marching-order or prompt template to render. The
 	// executor reads the file, substitutes Params, and dispatches the rendered
@@ -406,11 +582,11 @@ type Step struct {
 
 	// Params are template-substitution parameters. Equivalent to Args for
 	// template steps; offered as a separate field for readability.
-	Params map[string]interface{} `yaml:"params,omitempty" toml:"params,omitempty" json:"params,omitempty"`
+	Params workflowValues `yaml:"params,omitempty" toml:"params,omitempty" json:"params,omitempty"`
 
 	// TemplateParams is a third spelling some pipelines use. Normalized into
 	// Params during Workflow.Normalize().
-	TemplateParams map[string]interface{} `yaml:"template_params,omitempty" toml:"template_params,omitempty" json:"template_params,omitempty"`
+	TemplateParams workflowValues `yaml:"template_params,omitempty" toml:"template_params,omitempty" json:"template_params,omitempty"`
 
 	// Wait configuration
 	Wait    WaitCondition `yaml:"wait,omitempty" toml:"wait,omitempty" json:"wait,omitempty"` // completion, idle, time, none
@@ -442,8 +618,8 @@ type Step struct {
 	// map keyed by the possible output values. Currently parsed but not yet
 	// executed by the canonical executor — orchestration-style pipelines
 	// declare this for structural hint and the operator dispatches manually.
-	Branch   string                 `yaml:"branch,omitempty" toml:"branch,omitempty" json:"branch,omitempty"`
-	Branches map[string]interface{} `yaml:"branches,omitempty" toml:"branches,omitempty" json:"branches,omitempty"`
+	Branch   string         `yaml:"branch,omitempty" toml:"branch,omitempty" json:"branch,omitempty"`
+	Branches workflowValues `yaml:"branches,omitempty" toml:"branches,omitempty" json:"branches,omitempty"`
 
 	// BeadQuery runs a structured br query and captures typed bead records as
 	// JSON output, avoiding shell-piped br|jq steps in pipeline definitions.
@@ -639,9 +815,9 @@ func (p PaneSpec) IsZero() bool { return p.Index == 0 && p.Expr == "" }
 // are populated for known string forms; Fallback holds the structured form
 // for the executor to interpret.
 type OnFailureSpec struct {
-	Action     string                 // raw value as written, for downstream branching
-	RetryCount int                    // populated when value is "retry:N"
-	Fallback   map[string]interface{} // populated for structured form
+	Action     string         // raw value as written, for downstream branching
+	RetryCount int            // populated when value is "retry:N"
+	Fallback   workflowValues // populated for structured form
 }
 
 // UnmarshalYAML accepts string or map.
@@ -651,7 +827,7 @@ func (o *OnFailureSpec) UnmarshalYAML(unmarshal func(interface{}) error) error {
 		o.setActionString(s)
 		return nil
 	}
-	var m map[string]interface{}
+	var m workflowValues
 	if err := unmarshal(&m); err != nil {
 		return fmt.Errorf("on_failure: must be string or mapping: %w", err)
 	}
@@ -661,7 +837,8 @@ func (o *OnFailureSpec) UnmarshalYAML(unmarshal func(interface{}) error) error {
 
 // UnmarshalJSON accepts the same forms as YAML: a string action or retry:N
 // shorthand, a structured fallback object, or the canonical struct object
-// emitted by encoding/json.
+// emitted by encoding/json. Custom decoders do not inherit UseNumber from
+// their caller; fallback params must retain the admitted numeric values.
 func (o *OnFailureSpec) UnmarshalJSON(data []byte) error {
 	if isJSONNull(data) {
 		*o = OnFailureSpec{}
@@ -678,7 +855,7 @@ func (o *OnFailureSpec) UnmarshalJSON(data []byte) error {
 		RetryCount int                    `json:"RetryCount"`
 		Fallback   map[string]interface{} `json:"Fallback"`
 	}
-	if err := json.Unmarshal(data, &rawFields); err == nil &&
+	if err := decodeCheckpointJSON(data, &rawFields); err == nil &&
 		(rawFields.Action != "" || rawFields.RetryCount != 0 || rawFields.Fallback != nil || jsonObjectHasAnyKey(data, "Action", "RetryCount", "Fallback")) {
 		o.Action = rawFields.Action
 		o.RetryCount = rawFields.RetryCount
@@ -687,7 +864,7 @@ func (o *OnFailureSpec) UnmarshalJSON(data []byte) error {
 	}
 
 	var m map[string]interface{}
-	if err := json.Unmarshal(data, &m); err != nil {
+	if err := decodeCheckpointJSON(data, &m); err != nil {
 		return fmt.Errorf("on_failure: must be string or mapping: %w", err)
 	}
 	o.Action = ""
@@ -946,7 +1123,8 @@ func (p *ParallelSpec) UnmarshalYAML(unmarshal func(interface{}) error) error {
 }
 
 // UnmarshalJSON accepts bool, []Step, or the canonical struct object emitted
-// by encoding/json.
+// by encoding/json. Nested args, params and branches use the same lossless
+// numeric decoding as the surrounding workflow and its saved checkpoints.
 func (p *ParallelSpec) UnmarshalJSON(data []byte) error {
 	if isJSONNull(data) {
 		*p = ParallelSpec{}
@@ -959,14 +1137,14 @@ func (p *ParallelSpec) UnmarshalJSON(data []byte) error {
 		return nil
 	}
 	var steps []Step
-	if err := json.Unmarshal(data, &steps); err == nil {
+	if err := decodeCheckpointJSON(data, &steps); err == nil {
 		p.Flag = false
 		p.Steps = steps
 		return nil
 	}
 	type raw ParallelSpec
 	var obj raw
-	if err := json.Unmarshal(data, &obj); err != nil {
+	if err := decodeCheckpointJSON(data, &obj); err != nil {
 		return fmt.Errorf("parallel: must be bool or list of steps: %w", err)
 	}
 	*p = ParallelSpec(obj)
@@ -1082,7 +1260,7 @@ func decodeTOMLValue(data any, dst any) error {
 	if err != nil {
 		return err
 	}
-	return json.Unmarshal(raw, dst)
+	return decodeCheckpointJSON(raw, dst)
 }
 
 func tomlMap(data any) (map[string]interface{}, bool) {
@@ -1144,23 +1322,23 @@ func mapHasAnyKey(m map[string]interface{}, keys ...string) bool {
 // Template / Steps describe what to dispatch per iteration. PaneStrategy
 // optionally selects a target pane per iteration.
 type ForeachConfig struct {
-	Items          string                 `yaml:"items,omitempty" toml:"items,omitempty" json:"items,omitempty"`
-	As             string                 `yaml:"as,omitempty" toml:"as,omitempty" json:"as,omitempty"`
-	Beads          string                 `yaml:"beads,omitempty" toml:"beads,omitempty" json:"beads,omitempty"`                // Convenience: iterate beads matching a label query (e.g. `hypothesis,state:active`).
-	Pairs          string                 `yaml:"pairs,omitempty" toml:"pairs,omitempty" json:"pairs,omitempty"`                // Convenience: iterate paired items produced by a generator command (e.g., debate-pair generation). Mutually exclusive with Items/Beads.
-	Debates        string                 `yaml:"debates,omitempty" toml:"debates,omitempty" json:"debates,omitempty"`          // Convenience: iterate DEBATE-* beads (typically scoped by state).
-	Models         StringOrList           `yaml:"models,omitempty" toml:"models,omitempty" json:"models,omitempty"`             // Convenience: iterate distinct model families in the roster. Accepts either an inline list (`["cc", "cod"]`) or a single shell command that emits one family per line.
-	MaxRounds      IntOrExpr              `yaml:"max_rounds,omitempty" toml:"max_rounds,omitempty" json:"max_rounds,omitempty"` // Per-iteration round cap for orchestration patterns that internally iterate (e.g., debate rounds). Omitting the field, setting it to a literal `0`, or providing an expression that resolves to a non-positive integer all default to a single round (bd-wapme); literal positive integers run that many rounds; expressions resolving above limits.max_foreach_rounds (default 100) are clamped with a Warn.
-	Filter         string                 `yaml:"filter,omitempty" toml:"filter,omitempty" json:"filter,omitempty"`             // Convenience predicate over the resolved iteration set, e.g. `role==proposer` or `state==active`. Applied after Items/Beads expansion.
-	PaneStrategy   string                 `yaml:"pane_assignment_strategy,omitempty" toml:"pane_assignment_strategy,omitempty" json:"pane_assignment_strategy,omitempty"`
-	Template       string                 `yaml:"template,omitempty" toml:"template,omitempty" json:"template,omitempty"`
-	TemplateParams map[string]interface{} `yaml:"template_params,omitempty" toml:"template_params,omitempty" json:"template_params,omitempty"`
-	Params         map[string]interface{} `yaml:"params,omitempty" toml:"params,omitempty" json:"params,omitempty"`
-	Steps          []Step                 `yaml:"steps,omitempty" toml:"steps,omitempty" json:"steps,omitempty"`
-	Body           []Step                 `yaml:"body,omitempty" toml:"body,omitempty" json:"body,omitempty"` // Alias for Steps.
-	Parallel       bool                   `yaml:"parallel,omitempty" toml:"parallel,omitempty" json:"parallel,omitempty"`
-	MaxConcurrent  int                    `yaml:"max_concurrent,omitempty" toml:"max_concurrent,omitempty" json:"max_concurrent,omitempty"`
-	OutputVarMode  OutputVarMode          `yaml:"output_var_mode,omitempty" toml:"output_var_mode,omitempty" json:"output_var_mode,omitempty"`
+	Items          string         `yaml:"items,omitempty" toml:"items,omitempty" json:"items,omitempty"`
+	As             string         `yaml:"as,omitempty" toml:"as,omitempty" json:"as,omitempty"`
+	Beads          string         `yaml:"beads,omitempty" toml:"beads,omitempty" json:"beads,omitempty"`                // Convenience: iterate beads matching a label query (e.g. `hypothesis,state:active`).
+	Pairs          string         `yaml:"pairs,omitempty" toml:"pairs,omitempty" json:"pairs,omitempty"`                // Convenience: iterate paired items produced by a generator command (e.g., debate-pair generation). Mutually exclusive with Items/Beads.
+	Debates        string         `yaml:"debates,omitempty" toml:"debates,omitempty" json:"debates,omitempty"`          // Convenience: iterate DEBATE-* beads (typically scoped by state).
+	Models         StringOrList   `yaml:"models,omitempty" toml:"models,omitempty" json:"models,omitempty"`             // Convenience: iterate distinct model families in the roster. Accepts either an inline list (`["cc", "cod"]`) or a single shell command that emits one family per line.
+	MaxRounds      IntOrExpr      `yaml:"max_rounds,omitempty" toml:"max_rounds,omitempty" json:"max_rounds,omitempty"` // Per-iteration round cap for orchestration patterns that internally iterate (e.g., debate rounds). Omitting the field, setting it to a literal `0`, or providing an expression that resolves to a non-positive integer all default to a single round (bd-wapme); literal positive integers run that many rounds; expressions resolving above limits.max_foreach_rounds (default 100) are clamped with a Warn.
+	Filter         string         `yaml:"filter,omitempty" toml:"filter,omitempty" json:"filter,omitempty"`             // Convenience predicate over the resolved iteration set, e.g. `role==proposer` or `state==active`. Applied after Items/Beads expansion.
+	PaneStrategy   string         `yaml:"pane_assignment_strategy,omitempty" toml:"pane_assignment_strategy,omitempty" json:"pane_assignment_strategy,omitempty"`
+	Template       string         `yaml:"template,omitempty" toml:"template,omitempty" json:"template,omitempty"`
+	TemplateParams workflowValues `yaml:"template_params,omitempty" toml:"template_params,omitempty" json:"template_params,omitempty"`
+	Params         workflowValues `yaml:"params,omitempty" toml:"params,omitempty" json:"params,omitempty"`
+	Steps          []Step         `yaml:"steps,omitempty" toml:"steps,omitempty" json:"steps,omitempty"`
+	Body           []Step         `yaml:"body,omitempty" toml:"body,omitempty" json:"body,omitempty"` // Alias for Steps.
+	Parallel       bool           `yaml:"parallel,omitempty" toml:"parallel,omitempty" json:"parallel,omitempty"`
+	MaxConcurrent  int            `yaml:"max_concurrent,omitempty" toml:"max_concurrent,omitempty" json:"max_concurrent,omitempty"`
+	OutputVarMode  OutputVarMode  `yaml:"output_var_mode,omitempty" toml:"output_var_mode,omitempty" json:"output_var_mode,omitempty"`
 }
 
 // RoutingStrategy defines how to select an agent for a step

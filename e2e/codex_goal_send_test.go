@@ -69,7 +69,7 @@ func TestE2ECodexGoalSendJSONContract(t *testing.T) {
 		stageMarker := filepath.Join(fixture.runtimeRoot, "codex-goal-staged")
 		postStageLog := filepath.Join(fixture.runtimeRoot, "codex-goal-post-stage.log")
 		wrapper := filepath.Join(fixture.runtimeRoot, "bin", "tmux-codex-goal-cancel")
-		wrapperBody := `#!/bin/sh
+		wrapperBody := guardAwareTMUXScript(`
 if [ "${1:-}" = "send-keys" ]; then
   literal=0
   enter=0
@@ -80,7 +80,7 @@ if [ "${1:-}" = "send-keys" ]; then
     if [ "$arg" = "/goal " ]; then goal=1; fi
   done
   if [ "$goal" = "1" ]; then
-    "$NTM_E2E_REAL_TMUX" "$@"
+    ntm_e2e_real "$@"
     rc=$?
     : > "$NTM_E2E_STAGE_MARKER"
     exit "$rc"
@@ -92,8 +92,7 @@ fi
 if [ "${1:-}" = "capture-pane" ] && [ -f "$NTM_E2E_STAGE_MARKER" ]; then
   exec sleep 30
 fi
-exec "$NTM_E2E_REAL_TMUX" "$@"
-`
+`)
 		if err := os.WriteFile(wrapper, []byte(wrapperBody), 0o700); err != nil {
 			t.Fatalf("write goal cancellation wrapper: %v", err)
 		}

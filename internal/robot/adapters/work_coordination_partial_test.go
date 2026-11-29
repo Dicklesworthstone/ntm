@@ -103,6 +103,62 @@ printf '%s\n' '{"triage":{"recommendations":[]}}'
 	return projectDir
 }
 
+// Status collection must not read every historical Agent Mail identity.
+func TestCoordinationInboxSweepHasConstantUpperBound(t *testing.T) {
+	t.Setenv("AGENT_MAIL_ENABLED", "true")
+	project := t.TempDir()
+	var fetches atomic.Int64
+	server := slowMailServer(t, 600, 0, &fetches)
+	cfg := DefaultWorkCoordinationAdapterConfig(project)
+	cfg.AgentMailClient = agentmail.NewClient(agentmail.WithBaseURL(server.URL+"/"), agentmail.WithProjectKey(project))
+	section := NewWorkCoordinationAdapter(cfg).collectCoordination(context.Background(), time.Now())
+	if got := fetches.Load(); got != 32 {
+		t.Fatalf("fetch_inbox calls = %d for 600 historical agents, want at most 32", got)
+	}
+	if !strings.Contains(section.Reason, "32 of 600 registered agents") {
+		t.Fatalf("unqualified partial mail totals: reason=%q", section.Reason)
+	}
+}
+
+func TestCoordinationDisabledAgentMailMakesNoRequests(t *testing.T) {
+	for _, disableBy := range []string{"environment", "config"} {
+		t.Run(disableBy, func(t *testing.T) {
+			project := t.TempDir()
+			var requests atomic.Int64
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				http.Error(w, "unexpected Agent Mail request", http.StatusInternalServerError)
+			}))
+			defer server.Close()
+			t.Setenv("AGENT_MAIL_URL", server.URL+"/")
+			t.Setenv("AGENT_MAIL_ENABLED", "")
+			t.Setenv("NTM_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+			if disableBy == "environment" {
+				t.Setenv("AGENT_MAIL_ENABLED", "false")
+			} else {
+				content := "[agent_mail]\nenabled = false\n"
+				if err := os.WriteFile(os.Getenv("NTM_CONFIG"), []byte(content), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cfg := DefaultWorkCoordinationAdapterConfig(project)
+			// Even an injected client must not bypass the explicit opt-out.
+			cfg.AgentMailClient = agentmail.NewClient(agentmail.WithBaseURL(server.URL+"/"), agentmail.WithProjectKey(project))
+			adapter := NewWorkCoordinationAdapter(cfg)
+			if cfg.AgentMailEnabled || adapter.mailClient() != nil {
+				t.Fatal("disabled Agent Mail must not create an adapter client")
+			}
+			section := adapter.collectCoordination(context.Background(), time.Now())
+			if got := requests.Load(); got != 0 {
+				t.Fatalf("disabled Agent Mail made %d HTTP requests", got)
+			}
+			if section.Reason != "agent mail disabled" {
+				t.Fatalf("disabled reason = %q", section.Reason)
+			}
+		})
+	}
+}
+
 // TestCollectPreservesWorkWhenMailEnrichmentTimesOut: fast Beads + 50 slow
 // identities + a deadline the inbox sweep cannot meet. The completed work
 // section must survive with correct counts; only coordination degrades.

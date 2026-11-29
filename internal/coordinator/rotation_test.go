@@ -156,6 +156,62 @@ func codPane(id, title string) tmux.Pane {
 // rate limit chatter, no interactive gate, empty composer.
 const idleCapture = "● Done. All tests pass.\n\n❯ \n"
 
+func TestRotationCheckerDefersOwnedJobsUntilNewestFooterClears(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		busy    string
+		cleared string
+	}{
+		{
+			name:    "claude",
+			busy:    "✻ Worked for 5s · done 9:44 AM · 1 shell, 1 monitor still running\n❯\n⏵⏵ bypass permissions on · 1 shell, 1 monitor · ↓ to manage\n",
+			cleared: "⏵⏵ bypass permissions on\n",
+		},
+		{
+			name:    "codex",
+			busy:    "1 background terminal running · /ps to view · /stop to close\n\n› \n",
+			cleared: "0 background terminals running\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			store := redirectPendingStore(t)
+			cwd := "/Users/x/" + tc.name
+			pane := tmux.Pane{ID: testPaneID(t), Title: "rotsess__" + tc.name + "_1", Type: tmux.AgentType(tc.name), Width: 120}
+			if tc.name == "claude" {
+				seedClaudeTranscript(t, home, cwd, claudeUsageLine("claude-opus-4-6", 1, 1312, 170000, 1528))
+			} else {
+				seedCodexTranscript(t, home, cwd, 240000, 258400)
+			}
+			captures := map[string]string{pane.ID: tc.busy}
+			env := newRotationTestEnv(t, 80, true, []tmux.Pane{pane}, map[string]string{pane.ID: cwd}, captures, nil)
+
+			decisions := env.rc.runOnce(t.Context())
+			if len(decisions) != 1 || decisions[0].Action != "skipped" || decisions[0].SkipReason != "working" || len(env.confirmed) != 0 {
+				t.Fatalf("rotation interrupted owned jobs: decisions=%+v confirmed=%v", decisions, env.confirmed)
+			}
+			if pending, err := store.Get(pane.Title); err != nil || pending != nil {
+				t.Fatalf("busy pane acquired a pending rotation: pending=%+v err=%v", pending, err)
+			}
+
+			// The newest footer clears the count even while the old job report
+			// remains visible. It does not clear a current provider limit.
+			captures[pane.ID] = tc.busy + tc.cleared + "Error: rate limit exceeded. Please retry later.\n"
+			decisions = env.rc.runOnce(t.Context())
+			if len(decisions) != 1 || decisions[0].Action != "skipped" || decisions[0].SkipReason != "rate_limited" || len(env.confirmed) != 0 {
+				t.Fatalf("clearing jobs bypassed provider limit: decisions=%+v confirmed=%v", decisions, env.confirmed)
+			}
+
+			captures[pane.ID] = tc.busy + tc.cleared
+			decisions = env.rc.runOnce(t.Context())
+			if len(decisions) != 1 || decisions[0].Action != "auto_confirmed" || len(env.confirmed) != 1 || env.confirmed[0] != pane.Title {
+				t.Fatalf("finished jobs did not release rotation: decisions=%+v confirmed=%v", decisions, env.confirmed)
+			}
+		})
+	}
+}
+
 // TestRotationChecker_DecisionTable exercises the trigger and every mandatory
 // safety gate against real transcript fixtures and fake capture strings.
 func TestRotationChecker_DecisionTable(t *testing.T) {

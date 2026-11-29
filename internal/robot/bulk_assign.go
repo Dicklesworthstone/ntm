@@ -1460,11 +1460,10 @@ func uniqueBulkBeads(beads []bulkBead) []bulkBead {
 	return unique
 }
 
-func selectImpactBeads(candidates bulkAssignCandidates) []bulkBead {
-	impact := append([]bulkBead(nil), candidates.impact...)
-	if len(impact) == 0 {
-		return selectReadyBeads(candidates.ready)
-	}
+// rankImpactBeads ranks only actionable blocker candidates. Balanced plans
+// need this pure impact tier to interleave it once with ready and stale work.
+func rankImpactBeads(blockers []bulkBead) []bulkBead {
+	impact := append([]bulkBead(nil), blockers...)
 	sort.Slice(impact, func(i, j int) bool {
 		if impact[i].UnblocksCount == impact[j].UnblocksCount {
 			return impact[i].ID < impact[j].ID
@@ -1472,6 +1471,15 @@ func selectImpactBeads(candidates bulkAssignCandidates) []bulkBead {
 		return impact[i].UnblocksCount > impact[j].UnblocksCount
 	})
 	return impact
+}
+
+// Impact is a priority, not a capacity limit. Assign the highest-unblocking
+// actionable blockers first, then use every remaining agent for ranked ready
+// work. The shared uniqueBulkBeads pass removes blockers that also appear in
+// the ready list without sacrificing their priority or sending duplicate claims.
+func selectImpactBeads(candidates bulkAssignCandidates) []bulkBead {
+	impact := rankImpactBeads(candidates.impact)
+	return append(impact, selectReadyBeads(candidates.ready)...)
 }
 
 func selectReadyBeads(ready []bulkBead) []bulkBead {
@@ -1500,7 +1508,7 @@ func selectStaleBeads(stale []bulkBead) []bulkBead {
 }
 
 func selectBalancedBeads(candidates bulkAssignCandidates) []bulkBead {
-	impact := selectImpactBeads(candidates)
+	impact := rankImpactBeads(candidates.impact)
 	ready := selectReadyBeads(candidates.ready)
 	stale := selectStaleBeads(candidates.stale)
 

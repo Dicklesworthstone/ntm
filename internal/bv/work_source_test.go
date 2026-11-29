@@ -134,9 +134,23 @@ esac
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := GetActionableRecommendationsContext(context.Background(), project, 1)
-	if err != nil || len(got) != 1 || got[0].ID != "ready" {
-		t.Fatalf("public planner returned the stale blocked join: %+v %v", got, err)
+	// A redirect takes precedence even when an empty export was left beside it.
+	redirected := t.TempDir()
+	local := filepath.Join(redirected, ".beads")
+	if err := os.Mkdir(local, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(local, "redirect"), []byte(filepath.Dir(path)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(local, "issues.jsonl"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{project, redirected} {
+		got, err := GetActionableRecommendationsContext(context.Background(), dir, 1)
+		if err != nil || len(got) != 1 || got[0].ID != "ready" {
+			t.Fatalf("planner for %s returned %+v, %v; want only the ready bead", dir, got, err)
+		}
 	}
 	after, err := os.ReadFile(path)
 	if err != nil || string(before) != string(after) {

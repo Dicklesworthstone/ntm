@@ -831,6 +831,7 @@ func (sc *StateClassifier) classifyInternal(sample *VelocitySample) (*AgentActiv
 	effectiveMatches = filterErrorToLiveWithCurrentSignal(effectiveMatches, liveMatches)
 	effectiveMatches = filterClaudeToolOutputErrors(effectiveMatches, visibleContent, sc.agentType, sc.paneWidth)
 	effectiveMatches = filterCodexConversationErrors(sc.patternLibrary, effectiveMatches, visibleContent, sc.agentType)
+	effectiveMatches = filterAntigravityToolOutputErrors(sc.patternLibrary, effectiveMatches, visibleContent, sc.agentType, sc.paneWidth)
 	effectiveMatches = reconcileClaudeLiveness(effectiveMatches, visibleContent, sc.agentType, sc.paneWidth)
 	for _, m := range effectiveMatches {
 		if m.Pattern == claudeFinishedTurnPattern {
@@ -990,6 +991,63 @@ func codexOutputOutsideConversation(content string) string {
 		if inConversation {
 			lines[i] = ""
 		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// filterAntigravityToolOutputErrors distinguishes completed tool failures from
+// an agent that has stopped working (#389). The live cancel footer proves a
+// later foreground turn is running even when the error remains in the same
+// 15-line window. Background tasks provide weaker evidence: only text owned
+// by a completed tool result is discarded, and provider limits stay blocking.
+// Crash, authentication, trust and custom error patterns always survive.
+func filterAntigravityToolOutputErrors(lib *PatternLibrary, matches []PatternMatch, content, agentType string, paneWidth int) []PatternMatch {
+	if lib == nil || normalizeAgentType(agentType) != "antigravity" {
+		return matches
+	}
+	current, foreground := agent.AntigravityLiveWorkTail(content, paneWidth)
+	if current == "" {
+		return matches
+	}
+	if !foreground {
+		current = antigravityOutputOutsideToolResults(content)
+	}
+	currentErrors := make(map[string]bool)
+	for _, m := range lib.MatchByCategory(current, agentType, CategoryError) {
+		currentErrors[m.Pattern] = true
+	}
+	out := make([]PatternMatch, 0, len(matches))
+	for _, m := range matches {
+		toolError := m.Pattern == "failed_text" || m.Pattern == "nonzero_exit" || m.Pattern == "api_error"
+		recoveredLimit := foreground && rateLimitPatternNames[m.Pattern]
+		if m.Category == CategoryError && (toolError || recoveredLimit) && !currentErrors[m.Pattern] {
+			continue
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+// Antigravity prefixes completed tool cells with "● Ran" and indents their
+// output. Preserve ownerless text, including captures starting mid-cell, so
+// a real provider error above a background-task footer still blocks the pane.
+func antigravityOutputOutsideToolResults(content string) string {
+	lines := strings.Split(content, "\n")
+	inTool := false
+	for i, line := range lines {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		if strings.HasPrefix(strings.TrimSpace(line), "● Ran ") {
+			inTool = true
+			lines[i] = ""
+			continue
+		}
+		if inTool && (line[0] == ' ' || line[0] == '\t') {
+			lines[i] = ""
+			continue
+		}
+		inTool = false
 	}
 	return strings.Join(lines, "\n")
 }

@@ -113,7 +113,7 @@ func (d *UnifiedDetector) analyzeAt(paneID, paneName, agentType string, output s
 // the background-job count read from the agent's footer.
 func (d *UnifiedDetector) determineStateAt(output, agentType string, lastActivity, observedAt time.Time, paneWidth int) (AgentState, ErrorType, int) {
 	canonical := agent.AgentType(agentType).Canonical()
-	state, errType := d.foregroundStateAt(output, string(canonical), lastActivity, observedAt)
+	state, errType := d.foregroundStateAt(output, string(canonical), lastActivity, observedAt, paneWidth)
 	jobs := agent.BackgroundJobCount(output, canonical, paneWidth)
 	if jobs > 0 && state != StateError {
 		state = StateWorking
@@ -121,7 +121,7 @@ func (d *UnifiedDetector) determineStateAt(output, agentType string, lastActivit
 	return state, errType, jobs
 }
 
-func (d *UnifiedDetector) foregroundStateAt(output, agentType string, lastActivity, observedAt time.Time) (AgentState, ErrorType) {
+func (d *UnifiedDetector) foregroundStateAt(output, agentType string, lastActivity, observedAt time.Time, paneWidth int) (AgentState, ErrorType) {
 	// Detection priority:
 	// 1. Check authoritative live-tail markers for active work
 	// 2. Check for idle prompt when velocity is low (agent waiting for input)
@@ -159,7 +159,7 @@ func (d *UnifiedDetector) foregroundStateAt(output, agentType string, lastActivi
 	// ClaudeActivelyWorking is biased to false-WORKING, so trusting it here can
 	// only ever err on the safe side.
 	if agentType == string(agent.AgentTypeClaudeCode) {
-		if agent.ClaudeActivelyWorking(output, 0) {
+		if agent.ClaudeActivelyWorking(output, paneWidth) {
 			return StateWorking, ErrorNone
 		}
 		if idlePromptShowing(output, agentType) {
@@ -174,7 +174,7 @@ func (d *UnifiedDetector) foregroundStateAt(output, agentType string, lastActivi
 	// timestamp. CodexActivelyWorking deliberately ignores markers that have
 	// scrolled out of the live window.
 	if agentType == string(agent.AgentTypeCodex) {
-		if agent.CodexActivelyWorking(output, 0) {
+		if agent.CodexActivelyWorking(output, paneWidth) {
 			return StateWorking, ErrorNone
 		}
 		// #234: mirror the Claude arm above. Codex only had the positive
@@ -197,7 +197,7 @@ func (d *UnifiedDetector) foregroundStateAt(output, agentType string, lastActivi
 	// observation: a busy sibling refreshes the window-scoped timestamp, not
 	// this pane's work state (GH#344).
 	if agentType == string(agent.AgentTypeAntigravity) {
-		if agent.AntigravityActivelyWorking(output, 0) {
+		if agent.AntigravityActivelyWorking(output, paneWidth) {
 			return StateWorking, ErrorNone
 		}
 		if idlePromptShowing(output, agentType) {
@@ -210,7 +210,7 @@ func (d *UnifiedDetector) foregroundStateAt(output, agentType string, lastActivi
 	// so the shared in-flight classifier outranks both velocity and the
 	// prompt-line scan (GH#251 phase 2, live grok 1.0.5 captures).
 	if agentType == string(agent.AgentTypeGrok) {
-		if agent.GrokActivelyWorking(output, 0) {
+		if agent.GrokActivelyWorking(output, paneWidth) {
 			return StateWorking, ErrorNone
 		}
 		if idlePromptShowing(output, agentType) {
@@ -222,7 +222,7 @@ func (d *UnifiedDetector) foregroundStateAt(output, agentType string, lastActivi
 	// footer outranks velocity; the hint text is idle evidence only once
 	// the footer is gone (ntm#261).
 	if agentType == string(agent.AgentTypeOpencode) {
-		if agent.OpencodeActivelyWorking(output, 0) {
+		if agent.OpencodeActivelyWorking(output, paneWidth) {
 			return StateWorking, ErrorNone
 		}
 		if idlePromptShowing(output, agentType) {
@@ -235,7 +235,7 @@ func (d *UnifiedDetector) foregroundStateAt(output, agentType string, lastActivi
 	// above it exist only while a turn runs, so they outrank velocity and the
 	// quiet box is idle evidence once both are gone (live omp v18.2.3).
 	if agentType == string(agent.AgentTypeOmp) {
-		if agent.OmpActivelyWorking(output, 0) {
+		if agent.OmpActivelyWorking(output, paneWidth) {
 			return StateWorking, ErrorNone
 		}
 		// A failed turn leaves a dismissable provider-error block above the
@@ -254,7 +254,7 @@ func (d *UnifiedDetector) foregroundStateAt(output, agentType string, lastActivi
 	// on global plugin registration. Chain the generic plugin fallback with else
 	// so exited pi shells with stale spinners never fall through to raw regexes.
 	if agent.AgentType(agentType).Canonical() == agent.AgentTypePi {
-		if agent.PiActivelyWorking(output, 0) {
+		if agent.PiActivelyWorking(output, paneWidth) {
 			return StateWorking, ErrorNone
 		}
 		if DetectIdleFromOutput(output, agentType) {
@@ -265,7 +265,7 @@ func (d *UnifiedDetector) foregroundStateAt(output, agentType string, lastActivi
 		// treatment as the built-ins above (ntm#260): their Working patterns are
 		// authoritative and their Idle patterns outrank the velocity gate, which
 		// is window-scoped and kept fresh by any busy sibling pane.
-		if agent.PluginActivelyWorking(output, agent.AgentType(agentType), 0) {
+		if agent.PluginActivelyWorking(output, agent.AgentType(agentType), paneWidth) {
 			return StateWorking, ErrorNone
 		}
 		if idlePromptShowing(output, agentType) {

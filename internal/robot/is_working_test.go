@@ -184,6 +184,7 @@ esac
 
 	const codexIdle = "› Ask Codex to do anything\n47% context left\n? for shortcuts"
 	const agyIdle = ">\n──────────────────────────────────────────────────\n? for shortcuts"
+	const agyModelFooter = "? for shortcuts   auto · Gemini 4 Neon · xhigh"
 	const codexBusy = "• Working (12s • esc to interrupt)\n" + codexIdle
 	const agyBusy = ">\n──────────────────────────────────────────────────\nesc to cancel"
 	for _, tc := range []struct {
@@ -207,6 +208,31 @@ esac
 			wantJobs: 3, wantJobWait: true, wantWorking: true, wantObservation: "working", wantRecommend: string(agent.RecommendDoNotInterrupt), wantBasis: "background_job_footer",
 		},
 		{
+			name: "Claude mixed jobs in completion suffix", agentType: "cc", height: 20,
+			capture:  "✻ Worked for 5s · done 9:44 AM · 1 shell, 1 monitor still running\n────\n❯",
+			wantJobs: 2, wantJobWait: true, wantWorking: true, wantObservation: "working", wantRecommend: string(agent.RecommendDoNotInterrupt), wantBasis: "background_job_footer",
+		},
+		{
+			name: "Claude background tasks in completion suffix", agentType: "cc", height: 20,
+			capture:  "✻ Worked for 5s · done 9:44 AM · 2 background tasks still running\n❯",
+			wantJobs: 2, wantJobWait: true, wantWorking: true, wantObservation: "working", wantRecommend: string(agent.RecommendDoNotInterrupt), wantBasis: "background_job_footer",
+		},
+		{
+			name: "Claude wrapped mixed completion suffix", agentType: "cc", height: 20,
+			capture:  "✻ Worked for 5s · done 9:44 AM\n· 1 shell, 1 monitor still running\n❯",
+			wantJobs: 2, wantJobWait: true, wantWorking: true, wantObservation: "working", wantRecommend: string(agent.RecommendDoNotInterrupt), wantBasis: "background_job_footer",
+		},
+		{
+			name: "Claude management footer with interrupt segment", agentType: "cc", height: 20,
+			capture:  "❯\n  ⏵⏵ bypass permissions on · 1 monitor · esc to interrupt · ↓ to manage",
+			wantJobs: 1, wantWorking: true, wantObservation: "working", wantRecommend: string(agent.RecommendDoNotInterrupt), wantBasis: "claude_live_spinner",
+		},
+		{
+			name: "Claude newer completion clears earlier jobs", agentType: "cc", height: 20,
+			capture:  "✻ Cooked for 7m 1s · done 4:25 AM · 1 shell still running\n✻ Worked for 13m 34s · done 5:09 AM\n  ⏵⏵ bypass permissions on (shift+tab to cycle)",
+			wantIdle: true, wantDispatch: true, wantObservation: "idle", wantRecommend: string(agent.RecommendSafeToRestart),
+		},
+		{
 			name: "Codex background terminal at prompt", agentType: "cod", height: 4,
 			capture:  "1 background terminal running · /ps to view\n" + codexIdle,
 			wantJobs: 1, wantJobWait: true, wantWorking: true, wantObservation: "working", wantRecommend: string(agent.RecommendDoNotInterrupt), wantBasis: "background_job_footer",
@@ -217,9 +243,44 @@ esac
 			wantJobs: 1, wantWorking: true, wantObservation: "working", wantRecommend: string(agent.RecommendDoNotInterrupt), wantBasis: "codex_live_working_indicator",
 		},
 		{
+			name: "Codex custom spinner with truncated terminal status", agentType: "cod", height: 4,
+			capture:  "• Estimating brief wait time (5m 41s • esc to interrupt) · 3 background terminals ru…\n" + codexIdle,
+			wantJobs: 3, wantWorking: true, wantObservation: "working", wantRecommend: string(agent.RecommendDoNotInterrupt), wantBasis: "codex_live_working_indicator",
+		},
+		{
+			name: "Codex prose bullet does not count as a job footer", agentType: "cod", height: 4,
+			capture:  "• Reported status · 1 background terminal running\n" + codexIdle,
+			wantIdle: true, wantDispatch: true, wantObservation: "idle", wantRecommend: string(agent.RecommendSafeToRestart),
+		},
+		{
 			name: "Antigravity task at prompt", agentType: "agy", height: 4,
 			capture:  agyIdle + "\n2 task(s) · /tasks",
 			wantJobs: 2, wantJobWait: true, wantWorking: true, wantObservation: "working", wantRecommend: string(agent.RecommendDoNotInterrupt), wantBasis: "background_job_footer",
+		},
+		{
+			name: "Antigravity full model and effort footer", agentType: "agy", height: 3,
+			capture:  ">\n──────────────────────────────────────────────────\n" + agyModelFooter + " · 1 task(s) · /tasks",
+			wantJobs: 1, wantJobWait: true, wantWorking: true, wantObservation: "working", wantRecommend: string(agent.RecommendDoNotInterrupt), wantBasis: "background_job_footer",
+		},
+		{
+			name: "Antigravity production background command frame", agentType: "agy", height: 3,
+			capture:  ">\n● [23:18:51] npm ci --prefix rigor-mode/scripts/watch-pr ... running\n? for shortcuts    auto · Gemini 4 Neon · xhigh · 1 task(s) · /tasks",
+			wantJobs: 1, wantJobWait: true, wantWorking: true, wantObservation: "working", wantRecommend: string(agent.RecommendDoNotInterrupt), wantBasis: "background_job_footer",
+		},
+		{
+			name: "Antigravity clean model footer", agentType: "agy", height: 3,
+			capture:  ">\n? for shortcuts                                          auto · Gemini 4 Neon · xhigh",
+			wantIdle: true, wantDispatch: true, wantObservation: "idle", wantRecommend: string(agent.RecommendSafeToRestart),
+		},
+		{
+			name: "Antigravity clean redraw clears model footer jobs", agentType: "agy", height: 3,
+			capture:  ">\n" + agyModelFooter + " · 1 task(s) · /tasks\n" + agyModelFooter,
+			wantIdle: true, wantDispatch: true, wantObservation: "idle", wantRecommend: string(agent.RecommendSafeToRestart),
+		},
+		{
+			name: "Antigravity explicit zero model footer", agentType: "agy", height: 3,
+			capture:  ">\n" + agyModelFooter + " · 0 task(s) · /tasks",
+			wantIdle: true, wantDispatch: true, wantObservation: "idle", wantRecommend: string(agent.RecommendSafeToRestart),
 		},
 		{
 			name: "job footer above viewport", agentType: "cod", height: 3,

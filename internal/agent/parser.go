@@ -509,6 +509,12 @@ func (p *parserImpl) detectRateLimit(output string, agentType AgentType) bool {
 	case AgentTypeGemini:
 		return len(geminiRateLimitIndicators(output)) > 0
 	case AgentTypeAntigravity:
+		// A subsequent foreground turn proves that an earlier quota banner
+		// is history. Keep limits printed after that turn's footer, and do
+		// not infer recovery merely because background tools still run.
+		if current, foreground := AntigravityLiveWorkTail(output, 0); foreground {
+			recentOutput = current
+		}
 		return matchAny(recentOutput, gmiRateLimitPatterns)
 	case AgentTypeCursor:
 		return matchAny(recentOutput, cursorRateLimitPatterns)

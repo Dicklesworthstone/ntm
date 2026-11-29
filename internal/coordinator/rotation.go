@@ -568,7 +568,7 @@ func rotationEvidence(d rotationDecision) string {
 // fresh capture and returns a non-empty machine-readable reason when the pane
 // must not be rotated:
 //
-//  1. working            — the agent is mid-turn (live spinner / in-flight marker)
+//  1. working            — the agent is mid-turn or owns running background jobs
 //  2. rate_limited       — the pane shows rate-limit output
 //  3. interactive_gate   — a login/trust/permission dialog is on screen
 //  4. unsubmitted_input  — the composer holds typed-but-unsent text
@@ -583,6 +583,9 @@ func rotationEvidence(d rotationDecision) string {
 // Antigravity; accepting their idle frames does not invent context accounting.
 func rotationSafetySkipReason(captured string, pane tmux.Pane) string {
 	canonical := pane.Type.Canonical()
+	if agent.BackgroundJobCount(captured, canonical, pane.Width) > 0 {
+		return "working"
+	}
 	switch canonical {
 	case agent.AgentTypeClaudeCode:
 		if agent.ClaudeActivelyWorking(captured, pane.Width) {

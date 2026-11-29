@@ -1003,6 +1003,80 @@ func TestDetermineStateAntigravityIdleBeatsWindowVelocity(t *testing.T) {
 	}
 }
 
+// A narrow pane wraps the live activity frame beyond the normal 15/16-row
+// window. The session observer feeds assignment and completion decisions, so
+// it must carry tmux's actual width into the same parser used by robot status.
+func TestSessionObserverPreservesNarrowPaneLiveWork(t *testing.T) {
+	t.Parallel()
+
+	observedAt := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	for _, harness := range []struct {
+		name     string
+		agent    tmux.AgentType
+		activity string
+		composer string
+	}{
+		{"claude", tmux.AgentClaude, "✻ Thinking… (esc to interrupt · 12s)", "❯\n⏵⏵ bypass permissions on"},
+		{"codex", tmux.AgentCodex, "• Working (12s • esc to interrupt)", "› Ask Codex to do anything\n47% context left"},
+		{"antigravity", tmux.AgentAntigravity, "esc to cancel", ">\n? for shortcuts"},
+		{"grok", tmux.AgentGrok, "⠹ Waiting for response… 0.7s", "│ ❯                       │\n╰─────────────────────────╯"},
+		{"opencode", tmux.AgentOpencode, "esc interrupt", "┃ Ask anything...\n╹─────────────────────────"},
+	} {
+		for _, geometry := range []struct {
+			name          string
+			width, height int
+			want          AgentState
+		}{
+			{"narrow live viewport", 26, 40, StateWorking},
+			{"wide bounded tail", 100, 40, StateIdle},
+			{"unknown width keeps default", 0, 40, StateIdle},
+			{"narrow offscreen activity", 26, 8, StateIdle},
+		} {
+			t.Run(harness.name+"/"+geometry.name, func(t *testing.T) {
+				t.Parallel()
+				capture := harness.activity + "\n" + strings.Repeat("│ wrapped composer row │\n", 20) + harness.composer
+				observer := NewSessionObserverWithDependencies(NewDetector(), DefaultSessionObserverConfig(DefaultConfig()), SessionObserverDependencies{
+					ListPanes: func(context.Context, string) ([]tmux.PaneActivity, error) {
+						return []tmux.PaneActivity{{
+							Pane: tmux.Pane{ID: "%7", Title: "demo__" + string(harness.agent) + "_1", Type: harness.agent,
+								Width: geometry.width, Height: geometry.height},
+							LastActivity: observedAt.Add(-time.Hour),
+						}}, nil
+					},
+					CapturePane: func(context.Context, string, int) (string, error) { return capture, nil },
+					Now:         func() time.Time { return observedAt },
+				})
+				observation, err := observer.Observe(context.Background(), "demo")
+				if err != nil {
+					t.Fatal(err)
+				}
+				pane, ok := observation.PaneByID("%7")
+				if !ok || !observation.Complete {
+					t.Fatalf("missing complete pane observation: %+v", observation)
+				}
+				if pane.Current.Status.State != geometry.want || pane.Current.Status.ErrorType != ErrorNone {
+					t.Fatalf("observed state = %s/%s, want %s without an error", pane.Current.Status.State, pane.Current.Status.ErrorType, geometry.want)
+				}
+				if got, want := pane.SafeToDispatch(), geometry.want == StateIdle; got != want {
+					t.Fatalf("SafeToDispatch() = %t, want %t (confidence=%.2f)", got, want, pane.Current.Confidence)
+				}
+			})
+		}
+	}
+}
+
+func TestAnalyzeNarrowPaneHonorsNewerClaudeCompletion(t *testing.T) {
+	t.Parallel()
+	observedAt := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	capture := "✻ Thinking… (esc to interrupt · 12s)\n✻ Cooked for 14s\n" +
+		strings.Repeat("│ wrapped composer row │\n", 20) + "❯\n⏵⏵ bypass permissions on"
+	got := NewDetector().analyzeAt("%7", "demo__cc_1", "cc", capture,
+		observedAt.Add(-time.Hour), observedAt, 26, 40)
+	if got.State != StateIdle || got.ErrorType != ErrorNone {
+		t.Fatalf("newer completion inside expanded live window = %s/%s, want idle", got.State, got.ErrorType)
+	}
+}
+
 // TestSessionObserverAppliesPaneLocalActivityBound covers the second half of
 // #234: the pane-content fingerprint bound from ntm#213 lived only in
 // UnifiedDetector.Detect, not in SessionObserver.buildPaneObservation — and the

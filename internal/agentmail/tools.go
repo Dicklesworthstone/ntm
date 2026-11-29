@@ -18,6 +18,46 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/reservationpath"
 )
 
+// statusInboxMaxAgents is the hard upper bound on inbox RPCs per status
+// collection. Historical registered identities must never turn a periodic
+// status/robot invocation into O(project lifetime) Agent Mail traffic.
+const statusInboxMaxAgents = 32
+
+const statusInboxRecentWindow = 24 * time.Hour
+
+// StatusInboxAgents selects recently active Agent Mail identities for
+// best-effort status enrichment. Agents without a last-active timestamp are
+// eligible (older servers omit it), but the hard cap still applies. The
+// returned excluded count lets callers disclose incomplete mail totals.
+func StatusInboxAgents(agents []Agent, now time.Time) ([]Agent, int) {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	candidates := make([]Agent, 0, len(agents))
+	total := 0
+	for _, agent := range agents {
+		if agent.Name == "" || agent.Name == "HumanOverseer" {
+			continue
+		}
+		total++
+		if !agent.LastActiveTS.IsZero() && now.Sub(agent.LastActiveTS.Time) > statusInboxRecentWindow {
+			continue
+		}
+		candidates = append(candidates, agent)
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		a, b := candidates[i], candidates[j]
+		if !a.LastActiveTS.Equal(b.LastActiveTS.Time) {
+			return a.LastActiveTS.After(b.LastActiveTS.Time)
+		}
+		return a.Name < b.Name
+	})
+	if len(candidates) > statusInboxMaxAgents {
+		candidates = candidates[:statusInboxMaxAgents]
+	}
+	return candidates, total - len(candidates)
+}
+
 // attachTokenFromField adds a cached token to an MCP tool arg map.
 // Different Agent Mail tools use different token parameter names:
 // send_message/reply_message and handshake welcome messages use sender_token;
