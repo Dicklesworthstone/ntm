@@ -7,7 +7,13 @@ package robot
 // as a valid answer, short-circuiting the live tmux path.
 
 import (
+	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,6 +21,44 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/state"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
+
+// A disabled Agent Mail integration must not be contacted by either of the
+// projection's independent collectors (ntm#399). In particular, an empty
+// configured URL must never become a probe of the default localhost port.
+func TestProjectionMailCollectorHonorsDisableSettings(t *testing.T) {
+	for _, mode := range []string{"environment", "config"} {
+		t.Run(mode, func(t *testing.T) {
+			var requests atomic.Int64
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				requests.Add(1)
+				http.Error(w, "unexpected request", http.StatusInternalServerError)
+			}))
+			defer server.Close()
+
+			project := t.TempDir()
+			configPath := filepath.Join(t.TempDir(), "config.toml")
+			t.Setenv("NTM_CONFIG", configPath)
+			t.Setenv("AGENT_MAIL_URL", server.URL+"/")
+			t.Setenv("AGENT_MAIL_ENABLED", "")
+			if mode == "environment" {
+				t.Setenv("AGENT_MAIL_ENABLED", "false")
+			} else {
+				if err := os.WriteFile(configPath, []byte("[agent_mail]\nenabled = false\nurl = \"\"\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("AGENT_MAIL_URL", "")
+			}
+
+			summary, agents, stats := fetchAgentMailDataContext(context.Background(), project)
+			if summary != nil || len(agents) != 0 || len(stats) != 0 {
+				t.Fatalf("disabled mail produced a projection: %+v, %+v, %+v", summary, agents, stats)
+			}
+			if got := requests.Load(); got != 0 {
+				t.Fatalf("disabled mail collector sent %d HTTP requests", got)
+			}
+		})
+	}
+}
 
 func newProjectionTestStore(t *testing.T) *state.Store {
 	t.Helper()

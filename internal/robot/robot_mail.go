@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Dicklesworthstone/ntm/internal/agentmail"
+	"github.com/Dicklesworthstone/ntm/internal/config"
 	"github.com/Dicklesworthstone/ntm/internal/reservationpath"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 	"github.com/Dicklesworthstone/ntm/internal/util"
@@ -603,7 +604,16 @@ func fetchAgentMailDataContext(parent context.Context, projectKey string) (*Snap
 	if parent.Err() != nil {
 		return nil, nil, nil
 	}
-	client := agentmail.NewClient(agentmail.WithProjectKey(projectKey))
+	// The tmux projection is a second, independent inbox reader. It must
+	// respect the same merged Agent Mail opt-out as the work adapter, before
+	// even probing the server (ntm#399).
+	mailCfg, err := config.LoadMerged(projectKey, config.DefaultPath())
+	if err != nil || !mailCfg.AgentMail.Enabled {
+		return nil, nil, nil
+	}
+	opts := []agentmail.Option{agentmail.WithProjectKey(projectKey)}
+	opts = append(opts, agentmail.ConfigOptions(mailCfg.AgentMail.URL, mailCfg.AgentMail.Token)...)
+	client := agentmail.NewClient(opts...)
 
 	if !client.IsAvailableContext(parent) {
 		return nil, nil, nil
@@ -651,12 +661,16 @@ func fetchAgentMailDataContext(parent context.Context, projectKey string) (*Snap
 	}
 	statsMap := make(map[string]SnapshotAgentMailStats)
 
+	// Keep the full identity roster for pane-name mapping below, but never
+	// query every historical inbox while refreshing a status projection.
+	// Totals are explicitly marked partial when identities are excluded.
+	selected, excluded := agentmail.StatusInboxAgents(agents, time.Now())
+	if excluded > 0 {
+		summary.Reason = fmt.Sprintf("agent mail inbox summary scoped to %d of %d registered agents",
+			len(selected), len(selected)+excluded)
+	}
 	threadSet := make(map[string]struct{})
-	for _, agent := range agents {
-		if agent.Name == "HumanOverseer" {
-			continue
-		}
-
+	for _, agent := range selected {
 		inbox, err := client.FetchInbox(ctx, agentmail.FetchInboxOptions{
 			ProjectKey:    projectKey,
 			AgentName:     agent.Name,
