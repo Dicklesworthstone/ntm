@@ -64,6 +64,80 @@ func TestMemoryServeMissingBinaryFailsFastAndLoud(t *testing.T) {
 	}
 }
 
+func TestMemoryOutcomeCommandSelectsOneScopedWriter(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("recording CLI requires POSIX shell")
+	}
+	project := canonicalTempDir(t)
+	binDir := t.TempDir()
+	t.Chdir(project)
+	t.Setenv("PATH", binDir)
+	script := `#!/bin/sh
+printf '%s\n' "$@" >> "$PWD/outcomes"
+printf '%s\n' '{"command":"outcome","success":true,"data":{"applied":1}}'
+`
+	if err := os.WriteFile(filepath.Join(binDir, "cm"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	run := func(args ...string) error {
+		cmd := newMemoryOutcomeCmd()
+		cmd.SetArgs(args)
+		cmd.SilenceUsage, cmd.SilenceErrors = true, true
+		return cmd.ExecuteContext(t.Context())
+	}
+	if err := run("failure", "--rules", "r1"); err != nil {
+		t.Fatalf("manual CLI outcome: %v", err)
+	}
+	if err := run("partial", "--session", "task-1"); err != nil {
+		t.Fatalf("scoped CLI outcome: %v", err)
+	}
+	before, err := os.ReadFile(filepath.Join(project, "outcomes"))
+	want := "outcome\n--json\n--workspace=" + project + "\n--\nfailure\nr1\n" +
+		"outcome\n--json\n--workspace=" + project + "\n--session=task-1\n--\npartial\n"
+	if err != nil || string(before) != want {
+		t.Fatalf("CLI calls = %q, %v; want %q", before, err, want)
+	}
+
+	// CM acknowledged the health probe, but the outcome write then lost
+	// its response. Retrying through the CLI could double-credit a rule.
+	var writes int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request struct {
+			Method string `json:"method"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Error(err)
+			return
+		}
+		if request.Method == "tools/list" {
+			fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}`)
+			return
+		}
+		writes++
+		http.Error(w, "outcome unknown", http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+	pids := filepath.Join(project, ".ntm", "pids")
+	if err := os.MkdirAll(pids, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, session := range []string{"first", "second"} {
+		data := fmt.Sprintf(`{"pid":%d,"port":%d}`, os.Getpid(), server.Listener.Addr().(*net.TCPAddr).Port)
+		if err := os.WriteFile(filepath.Join(pids, "cm-"+session+".pid"), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := run("success", "--rules", "r1"); err == nil || !strings.Contains(err.Error(), "--session") {
+		t.Fatalf("ambiguous session error = %v", err)
+	}
+	if err := run("success", "--rules", "r1", "--session", "second"); err == nil || writes != 1 {
+		t.Fatalf("daemon mutation = %v, writes=%d", err, writes)
+	}
+	if after, err := os.ReadFile(filepath.Join(project, "outcomes")); err != nil || string(before) != string(after) {
+		t.Fatalf("unexpected CLI replay: %q, %v", after, err)
+	}
+}
+
 // syncBuffer is a goroutine-safe writer for capturing serve output while the
 // test polls it.
 type syncBuffer struct {

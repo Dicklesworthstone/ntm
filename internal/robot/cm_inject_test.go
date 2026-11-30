@@ -433,7 +433,7 @@ func TestCMFallbackPreservesParentDeadlineAndCancellation(t *testing.T) {
 			message, info := InjectCMRules(ctx, "task", "original message", cfg)
 			_, usedCLI := os.Stat(marker)
 			if mode == "short-parent-deadline" {
-				if info.Source != "cli" || info.FallbackReason == "" || info.SkippedReason != "" || !strings.Contains(message, "bounded fallback") || usedCLI != nil || ctx.Err() != nil || info.outcome != nil {
+				if info.Source != "cli" || info.FallbackReason == "" || info.SkippedReason != "" || !strings.Contains(message, "bounded fallback") || usedCLI != nil || ctx.Err() != nil || info.outcome == nil {
 					t.Fatalf("parent deadline left no valid CLI fallback: info=%+v message=%q CLI=%v ctx=%v", info, message, usedCLI, ctx.Err())
 				}
 			} else if info.FallbackReason != "" || info.SkippedReason == "" || message != "original message" || !os.IsNotExist(usedCLI) {
@@ -844,6 +844,11 @@ exec /bin/sh -c "$command"
 `
 				const cli = `#!/bin/sh
 set -eu
+if [ "$1" = outcome ]; then
+  printf '%s\n' "$@" >> "$NTM_CM_SCOPE_ROOT/cm-outcome-argv"
+  printf '%s\n' '{"command":"outcome","success":true,"data":{"applied":1}}'
+  exit 0
+fi
 printf '%s\n' "$@" > "$NTM_CM_SCOPE_ROOT/cm-argv"
 if [ "$NTM_CM_SCOPE_MODE" = fallback-error ]; then printf 'memory index unavailable\n' >&2; exit 1; fi
 if [ "$1" = context ] && [ "$2" = --json ] && [ "$3" = "--workspace=$NTM_CM_SCOPE_TARGET" ] && [ "$4" = -- ]; then
@@ -996,6 +1001,14 @@ func TestSendMemoryTargetScopeHelper(t *testing.T) {
 	}
 	payload, _ := os.ReadFile(filepath.Join(root, "payload"))
 	argv, _ := os.ReadFile(filepath.Join(root, "cm-argv"))
+	cliOutcome, _ := os.ReadFile(filepath.Join(root, "cm-outcome-argv"))
+	wantCLIOutcome := ""
+	if tracked && (mode == "cli" || mode == "daemon-error" || mode == "daemon-timeout" || mode == "daemon-malformed") {
+		wantCLIOutcome = "outcome\n--json\n--workspace=" + target + "\n--session=target\n--text=ntm robot send: acknowledgment confirmed\n--\nsuccess\ntarget-rule\n"
+	}
+	if string(cliOutcome) != wantCLIOutcome {
+		t.Fatalf("CLI outcome = %q, want %q", cliOutcome, wantCLIOutcome)
+	}
 	if wrongQueries.Load() != 0 || strings.Contains(string(payload), "CALLER_PROJECT_RULE") {
 		t.Fatalf("memory crossed target scope: wrong queries=%d payload=%s", wrongQueries.Load(), payload)
 	}

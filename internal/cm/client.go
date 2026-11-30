@@ -568,24 +568,90 @@ func (c *CLIClient) GetContext(ctx context.Context, task string, workspace strin
 		return nil, nil // Graceful degradation: CM not available
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, c.timeout)
-	defer cancel()
-	runCtx, stop := context.WithCancel(ctx)
-	defer stop()
-
 	args := []string{"context", "--json"}
 	if strings.TrimSpace(workspace) != "" {
 		args = append(args, "--workspace="+workspace)
 	}
 	args = append(args, "--", task)
+	data, runErr := c.runCLI(ctx, os.TempDir(), args...)
+	if runErr != nil && len(data) == 0 {
+		return nil, runErr
+	}
+	result, err := decodeCLIContextResponse(data)
+	if err != nil {
+		return nil, fmt.Errorf("parsing cm output: %w", err)
+	}
+	if runErr != nil && result.Success {
+		return nil, fmt.Errorf("cm reported success but exited unsuccessfully: %w", runErr)
+	}
+	return result, nil
+}
+
+// RecordOutcome runs one CLI mutation scoped to the workspace that supplied
+// the rules. Without a session, CM supports manual attribution by explicit IDs.
+func (c *CLIClient) RecordOutcome(ctx context.Context, sessionID string, report OutcomeReport) error {
+	if ctx == nil {
+		return errors.New("cm outcome requires a context")
+	}
+	if !filepath.IsAbs(report.Workspace) {
+		return errors.New("cm outcome requires an absolute workspace")
+	}
+	if len(report.RuleIDs) == 0 && sessionID == "" {
+		return errors.New("cm outcome requires explicit rule IDs or a session with a logged briefing")
+	}
+	for _, id := range report.RuleIDs {
+		if strings.TrimSpace(id) == "" || strings.Contains(id, ",") {
+			return fmt.Errorf("cm outcome cannot encode rule ID %q", id)
+		}
+	}
+	args := []string{"outcome", "--json", "--workspace=" + report.Workspace}
+	if sessionID != "" {
+		args = append(args, "--session="+sessionID)
+	}
+	if report.Sentiment != "" {
+		args = append(args, "--sentiment="+report.Sentiment)
+	}
+	if report.Notes != "" {
+		args = append(args, "--text="+report.Notes)
+	}
+	args = append(args, "--", string(report.Status))
+	if len(report.RuleIDs) > 0 {
+		args = append(args, strings.Join(report.RuleIDs, ","))
+	}
+	data, err := c.runCLI(ctx, report.Workspace, args...)
+	if err != nil {
+		return err
+	}
+	var receipt struct {
+		Success bool   `json:"success"`
+		Command string `json:"command"`
+		Effect  *bool  `json:"effect"`
+		Reason  string `json:"reason"`
+	}
+	if err := json.Unmarshal(data, &receipt); err != nil {
+		return fmt.Errorf("decode cm outcome receipt: %w", err)
+	}
+	if !receipt.Success || receipt.Command != "outcome" {
+		return errors.New("cm did not confirm the outcome request")
+	}
+	if receipt.Effect != nil && !*receipt.Effect {
+		return fmt.Errorf("cm did not record feedback: %s", receipt.Reason)
+	}
+	return nil
+}
+
+// runCLI bounds both streams and subprocess shutdown for CM operations.
+// Only a normal process exit can return a payload for soft-error decoding.
+func (c *CLIClient) runCLI(ctx context.Context, dir string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+	runCtx, stop := context.WithCancel(ctx)
+	defer stop()
 	cmd := exec.CommandContext(runCtx, c.binaryPath, args...)
 	// Memory is optional enrichment on the send path. A child retaining the
 	// output pipes must not extend a completed or canceled lookup by seconds.
 	cmd.WaitDelay = 100 * time.Millisecond
-	// Run from a stable directory. Some environments (and some tests) temporarily
-	// chdir into directories that may later be removed; if that happens, `cm`
-	// can fail even though it doesn't need the current project directory.
-	cmd.Dir = os.TempDir()
+	cmd.Dir = dir
 	stdout := &boundedCLIOutput{limit: maxCMResponseBytes, cancel: stop}
 	stderr := &boundedCLIOutput{limit: maxCMStderrBytes, cancel: stop}
 	cmd.Stdout, cmd.Stderr = stdout, stderr
@@ -594,7 +660,7 @@ func (c *CLIClient) GetContext(ctx context.Context, task string, workspace strin
 	// JSON prefix. Optional context cannot be reported as a successful query
 	// after the transport has failed or the requesting send has been canceled.
 	if ctx.Err() != nil {
-		return nil, fmt.Errorf("cm context query: %w", ctx.Err())
+		return nil, fmt.Errorf("cm %s: %w", args[0], ctx.Err())
 	}
 	if stdout.exceeded || stderr.exceeded {
 		return nil, ErrOutputLimit
@@ -605,18 +671,11 @@ func (c *CLIClient) GetContext(ctx context.Context, task string, workspace strin
 		// including WaitDelay with inherited pipes, are never valid replies.
 		var exitErr *exec.ExitError
 		if !errors.As(runErr, &exitErr) || stdout.buffer.Len() == 0 {
-			return nil, fmt.Errorf("cm context failed: %w (stderr: %s)", runErr, stderr.buffer.String())
+			return nil, fmt.Errorf("cm %s failed: %w (stderr: %s)", args[0], runErr, stderr.buffer.String())
 		}
 	}
 
-	result, err := decodeCLIContextResponse(stdout.buffer.Bytes())
-	if err != nil {
-		return nil, fmt.Errorf("parsing cm output: %w", err)
-	}
-	if runErr != nil && result.Success {
-		return nil, fmt.Errorf("cm reported success but exited unsuccessfully: %w", runErr)
-	}
-	return result, nil
+	return stdout.buffer.Bytes(), runErr
 }
 
 // decodeCLIContextResponse decodes `cm context --json` output. Current CM

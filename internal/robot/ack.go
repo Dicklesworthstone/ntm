@@ -781,8 +781,8 @@ func GetSendAndAck(opts SendAndAckOptions) (*SendAndAckOutput, error) {
 				},
 			)
 			if memoryInfo != nil && memoryInfo.outcome != nil {
-				// Feedback belongs to the exact daemon/session that supplied the
-				// rules, even if PID files change while acknowledgment is pending.
+				// Reuse the retrieval transport even if daemon availability
+				// changes while acknowledgment is pending.
 				memCfg.Outcome = memoryInfo.outcome
 			}
 		}
