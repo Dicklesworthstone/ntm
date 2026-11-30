@@ -2414,8 +2414,10 @@ func (m Model) fetchHealthCmd() tea.Cmd {
 				info.Issues = append(info.Issues, issue.Message)
 			}
 
-			if startedAt, ok := robot.PaneStartedAt(agent.ShellPID); ok {
-				info.Uptime = int(now.Sub(startedAt).Seconds())
+			if !agent.PaneDead && agent.ShellPID > 0 {
+				if startedAt, ok := robot.PaneStartedAt(agent.ShellPID); ok {
+					info.Uptime = int(now.Sub(startedAt).Seconds())
+				}
 			}
 			info.RestartCount = restarts[agent.PaneID]
 
@@ -7409,10 +7411,17 @@ func (m *Model) handleConflictAction(conflict watcher.FileConflict, action watch
 	case watcher.ConflictActionForce:
 		// bd-2y2on: honor automation.force_release here too — the dashboard
 		// must not be a bypass around the CLI approval gate
-		// (internal/cli/force_release_gate.go). Only an explicit "auto"
-		// policy permits unattended force-release; "never" and "approval"
-		// (the default) fail closed with a pointer at the gated workflow.
-		pol, perr := policy.LoadOrDefault()
+		// (internal/cli/force_release_gate.go). Load the target session's
+		// project policy rather than the launcher's CWD policy.
+		var (
+			pol  *policy.Policy
+			perr error
+		)
+		if projectKey != "" {
+			pol, perr = policy.LoadForProject(projectKey)
+		} else {
+			pol, perr = policy.LoadOrDefault()
+		}
 		if perr != nil {
 			return fmt.Errorf("cannot load policy for force-release gate: %w", perr)
 		}
@@ -7482,28 +7491,40 @@ func (m Model) executeReplay(entry history.HistoryEntry) tea.Cmd {
 
 func (m Model) executeReplayWithClient(entry history.HistoryEntry, client dashboardReplayClient) tea.Cmd {
 	return func() tea.Msg {
+		panes, err := client.GetPanes(m.session)
+		if err != nil {
+			err = fmt.Errorf("resolve replay targets: %w", err)
+			return failedDashboardReplayResult(m.session, entry, err)
+		}
+
 		var targetPanes []tmux.Pane
 		if len(entry.Targets) > 0 {
-			panes, err := client.GetPanes(m.session)
-			if err != nil {
-				err = fmt.Errorf("resolve replay targets: %w", err)
-				return failedDashboardReplayResult(m.session, entry, err)
-			}
-
 			targetPanes, err = tmux.ResolvePaneSelectors(panes, entry.Targets, false)
 			if err != nil {
 				err = fmt.Errorf("resolve replay targets: %w", err)
 				return failedDashboardReplayResult(m.session, entry, err)
 			}
-			for _, pane := range targetPanes {
-				if strings.TrimSpace(pane.ID) == "" {
-					err = fmt.Errorf("replay target %s has no stable tmux pane ID", pane.Ref().Physical())
-					return failedDashboardReplayResult(m.session, entry, err)
+		} else {
+			// HistoryPanel displays empty Targets as "all": target all agent
+			// panes in the session rather than recording a no-op success.
+			for _, pane := range panes {
+				if pane.Type == "" || pane.Type == tmux.AgentUser {
+					continue
 				}
-				if err := agent.AgentType(pane.Type).ValidateAutomatedPromptDelivery(); err != nil {
-					err = fmt.Errorf("replay target %s is %s: %w", pane.Ref().Physical(), pane.Type.ProfileName(), err)
-					return failedDashboardReplayResult(m.session, entry, err)
-				}
+				targetPanes = append(targetPanes, pane)
+			}
+			if len(targetPanes) == 0 {
+				return failedDashboardReplayResult(m.session, entry, fmt.Errorf("no agent panes available in session %q for replay", m.session))
+			}
+		}
+		for _, pane := range targetPanes {
+			if strings.TrimSpace(pane.ID) == "" {
+				err = fmt.Errorf("replay target %s has no stable tmux pane ID", pane.Ref().Physical())
+				return failedDashboardReplayResult(m.session, entry, err)
+			}
+			if err := agent.AgentType(pane.Type).ValidateAutomatedPromptDelivery(); err != nil {
+				err = fmt.Errorf("replay target %s is %s: %w", pane.Ref().Physical(), pane.Type.ProfileName(), err)
+				return failedDashboardReplayResult(m.session, entry, err)
 			}
 		}
 

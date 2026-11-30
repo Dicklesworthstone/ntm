@@ -109,7 +109,11 @@ func SessionHasWorktrees(projectPath, session string) bool {
 	if projectPath == "" || session == "" {
 		return false
 	}
-	info, err := os.Stat(NewManager(projectPath, session).sessionRoot())
+	sessionName, err := validateWorktreeComponent("session", session)
+	if err != nil {
+		return false
+	}
+	info, err := os.Stat(NewManager(projectPath, sessionName).sessionRoot())
 	return err == nil && info.IsDir()
 }
 
@@ -586,7 +590,18 @@ func (m *WorktreeManager) AssessRemovalRisk(ctx context.Context, agentName strin
 	if err != nil {
 		return risk, fmt.Errorf("determine default branch for %s: %w", m.projectPath, err)
 	}
-	countOut, err := gitOutput(ctx, m.projectPath, "rev-list", "--count", defaultBranch+".."+info.BranchName)
+	baseOID, err := mergeCommitAt(ctx, m.projectPath, "refs/heads/"+defaultBranch)
+	if err != nil {
+		baseOID, err = mergeCommitAt(ctx, m.projectPath, defaultBranch)
+		if err != nil {
+			return risk, fmt.Errorf("resolve default branch %s for %s: %w", defaultBranch, m.projectPath, err)
+		}
+	}
+	branchOID, err := mergeCommitAt(ctx, m.projectPath, "refs/heads/"+info.BranchName)
+	if err != nil {
+		return risk, fmt.Errorf("resolve branch %s for %s: %w", info.BranchName, m.projectPath, err)
+	}
+	countOut, err := gitOutput(ctx, m.projectPath, "rev-list", "--count", "--end-of-options", baseOID+".."+branchOID, "--")
 	if err != nil {
 		return risk, fmt.Errorf("count commits on %s not merged into %s: %w", info.BranchName, defaultBranch, err)
 	}
@@ -692,23 +707,29 @@ func (m *WorktreeManager) removeWorktree(ctx context.Context, agentName string, 
 
 // Cleanup removes all worktrees for the current session.
 func (m *WorktreeManager) Cleanup(ctx context.Context) error {
+	if ctx == nil {
+		return errors.New("cleanup requires a context")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	m, err := m.removalScope()
 	if err != nil {
 		return err
-	}
-	worktrees, err := m.ListWorktrees(ctx)
-	if err != nil {
-		return fmt.Errorf("failed to list worktrees for cleanup: %w", err)
 	}
 	sessionName, err := validateWorktreeComponent("session", m.session)
 	if err != nil {
 		return err
 	}
 
-	// One fence spans the complete batch, including directory cleanup. Do not
-	// drop ownership between agents or reacquire it inside removeWorktree.
+	isRepo, err := git.IsGitRepository(ctx, m.projectPath)
+	if err != nil {
+		return fmt.Errorf("cleanup errors: validate git repository %s: %w", m.projectPath, err)
+	}
 	var fence *mergeFence
-	if len(worktrees) > 0 {
+	if isRepo {
+		// One fence spans listing, removal, and empty-directory cleanup so a
+		// concurrent CreateForAgent cannot race directory removal.
 		fence, err = acquireMergeFence(ctx, m.projectPath)
 		if err != nil {
 			return fmt.Errorf("cleanup errors: %w", err)
@@ -717,6 +738,11 @@ func (m *WorktreeManager) Cleanup(ctx context.Context) error {
 		if err := fence.requireSettledMerge(); err != nil {
 			return fmt.Errorf("cleanup errors: %w", err)
 		}
+	}
+
+	worktrees, err := m.ListWorktrees(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to list worktrees for cleanup: %w", err)
 	}
 	var failures []error
 	for _, wt := range worktrees {

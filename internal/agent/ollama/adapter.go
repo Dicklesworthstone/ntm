@@ -120,8 +120,8 @@ type Adapter struct {
 }
 
 func isLoopbackHostname(host string) bool {
-	h := strings.ToLower(strings.TrimSpace(host))
-	if h == "localhost" {
+	h := strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), ".")
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
 		return true
 	}
 	ip := net.ParseIP(h)

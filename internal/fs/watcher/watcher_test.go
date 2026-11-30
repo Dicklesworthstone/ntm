@@ -923,3 +923,65 @@ func TestWatcherIgnoresMatchingFileEventsAndEvictsRenamedDirWatch(t *testing.T) 
 		t.Fatalf("expected removeWatchedPathLocked(%q) to return evicted watch path", subDir)
 	}
 }
+
+func TestPollingWatcherDetectsRemovedRootDirectory(t *testing.T) {
+	parent := t.TempDir()
+	root := filepath.Join(parent, "watched")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(root, "doc.txt")
+	if err := os.WriteFile(file, []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var events []Event
+	w, err := New(
+		func(ev []Event) {
+			mu.Lock()
+			events = append(events, ev...)
+			mu.Unlock()
+		},
+		WithPolling(true),
+		WithPollInterval(time.Hour),
+		WithDebounceDuration(5*time.Millisecond),
+		WithRecursive(true),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+
+	if err := w.Add(root); err != nil {
+		t.Fatal(err)
+	}
+
+	// Remove the entire watched root directory and run one synchronous poll.
+	if err := os.RemoveAll(root); err != nil {
+		t.Fatal(err)
+	}
+	w.pollOnce()
+
+	foundRemoved := false
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		for _, ev := range events {
+			if ev.Path == file && ev.Type == Remove {
+				foundRemoved = true
+				break
+			}
+		}
+		mu.Unlock()
+		if foundRemoved {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !foundRemoved {
+		mu.Lock()
+		defer mu.Unlock()
+		t.Fatalf("pollOnce() after root removal did not emit Remove for %q (got %+v)", file, events)
+	}
+}

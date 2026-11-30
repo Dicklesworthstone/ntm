@@ -540,3 +540,17 @@ func TestPullModelWithProgress_SurfacesStreamingErrorFrame(t *testing.T) {
 		t.Fatalf("expected ErrPullFailed with server error message, got %v", err)
 	}
 }
+
+func TestIsLoopbackHostname_TrailingDotAndSubdomain(t *testing.T) {
+	t.Parallel()
+	for _, host := range []string{"localhost", "localhost.", "LOCALHOST.", "api.localhost", "api.localhost.", "127.0.0.1", "::1"} {
+		if !isLoopbackHostname(host) {
+			t.Errorf("isLoopbackHostname(%q) = false, want true", host)
+		}
+	}
+	for _, host := range []string{"", ".", "evil-localhost.com", "localhost.evil.com", "192.168.1.1"} {
+		if isLoopbackHostname(host) {
+			t.Errorf("isLoopbackHostname(%q) = true, want false", host)
+		}
+	}
+}

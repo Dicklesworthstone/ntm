@@ -309,7 +309,7 @@ func (w *Watcher) addRecursive(root string) error {
 			w.mu.Lock()
 			if w.closed {
 				w.mu.Unlock()
-				return filepath.SkipDir // Stop walking
+				return filepath.SkipAll // Stop walking immediately on Close
 			}
 
 			if w.watchedPaths[path] {
@@ -496,14 +496,22 @@ func (w *Watcher) pollOnce() {
 
 	// Scan the filesystem (slow operation, done without lock)
 	currentSnapshot := make(map[string]fileMeta)
+	scannedRoots := make([]string, 0, len(roots))
 	for _, root := range roots {
 		entries, err := w.snapshotEntries(root, w.recursive, w.isIgnored)
 		if err != nil {
+			if os.IsNotExist(err) {
+				// Root itself was removed: treat it as scanned so previously
+				// tracked entries under it emit Remove events.
+				scannedRoots = append(scannedRoots, root)
+				continue
+			}
 			if w.errorHandler != nil {
 				w.errorHandler(err)
 			}
 			continue
 		}
+		scannedRoots = append(scannedRoots, root)
 		for p, meta := range entries {
 			currentSnapshot[p] = meta
 		}
@@ -559,9 +567,9 @@ func (w *Watcher) pollOnce() {
 			continue
 		}
 
-		// Check if this path belongs to one of the roots we scanned
-		// If it does, and it's missing from scan, it must have been deleted.
-		if isPathUnderRoots(path, roots) {
+		// Check if this path belongs to one of the roots we successfully scanned
+		// (or whose root vanished). Failed scans must not trigger spurious Remove storms.
+		if isPathUnderRoots(path, scannedRoots) {
 			if Remove&w.eventFilter != 0 {
 				events = append(events, Event{Path: path, Type: Remove, IsDir: prev.IsDir})
 			}
@@ -698,6 +706,9 @@ func entriesForPath(root string, info os.FileInfo, recursive bool, isIgnored fun
 	if recursive {
 		err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
 			if err != nil {
+				if path != root && os.IsNotExist(err) {
+					return nil
+				}
 				return err
 			}
 			if path == root {
@@ -711,6 +722,9 @@ func entriesForPath(root string, info os.FileInfo, recursive bool, isIgnored fun
 			}
 			fi, statErr := d.Info()
 			if statErr != nil {
+				if os.IsNotExist(statErr) {
+					return nil
+				}
 				return statErr
 			}
 			add(path, fi)
@@ -734,6 +748,9 @@ func entriesForPath(root string, info os.FileInfo, recursive bool, isIgnored fun
 		}
 		fi, statErr := d.Info()
 		if statErr != nil {
+			if os.IsNotExist(statErr) {
+				continue
+			}
 			return nil, statErr
 		}
 		add(path, fi)

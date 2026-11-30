@@ -122,3 +122,32 @@ func TestBugsConfigAbsentSectionKeepsDefaults(t *testing.T) {
 		t.Fatalf("absent [bugs] section changed defaults: %+v", cfg.Bugs)
 	}
 }
+
+func TestLoadScannerConfig_YAMLAnchorAndExplicitFalseNotifications(t *testing.T) {
+	// 1) Explicit notifications section with all booleans false must NOT set ProjectExplicitNotifications.
+	dirFalse := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dirFalse, ".ntm.yaml"), []byte("scanner:\n  notifications:\n    on_new_critical: false\n    summary_after_scan: false\n"), 0o644); err != nil {
+		t.Fatalf("write false-notify .ntm.yaml: %v", err)
+	}
+	cfgFalse, err := LoadProjectScannerConfig(dirFalse, nil)
+	if err != nil {
+		t.Fatalf("LoadProjectScannerConfig(false): %v", err)
+	}
+	if cfgFalse.ProjectExplicitNotifications {
+		t.Fatal("notifications with only false flags unexpectedly set ProjectExplicitNotifications=true")
+	}
+
+	// 2) Anchored scanner section with on_new_critical: true must dereference alias and mark notifications configured.
+	dirAnchor := t.TempDir()
+	anchorYAML := "base_scanner: &scan\n  notifications:\n    on_new_critical: true\nscanner: *scan\n"
+	if err := os.WriteFile(filepath.Join(dirAnchor, ".ntm.yaml"), []byte(anchorYAML), 0o644); err != nil {
+		t.Fatalf("write anchor-notify .ntm.yaml: %v", err)
+	}
+	cfgAnchor, err := LoadProjectScannerConfig(dirAnchor, nil)
+	if err != nil {
+		t.Fatalf("LoadProjectScannerConfig(anchor): %v", err)
+	}
+	if !cfgAnchor.ProjectExplicitNotifications {
+		t.Fatal("anchored scanner.notifications.on_new_critical=true did not set ProjectExplicitNotifications=true")
+	}
+}

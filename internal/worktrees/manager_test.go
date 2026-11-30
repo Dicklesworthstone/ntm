@@ -1204,3 +1204,42 @@ func TestPrune_RealGitRepo(t *testing.T) {
 		t.Fatal("Prune on non-git directory succeeded, want error")
 	}
 }
+
+func TestSessionHasWorktrees_RejectsTraversal(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, ".ntm", "worktrees", "valid-sess"), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if !SessionHasWorktrees(dir, "valid-sess") {
+		t.Fatal("expected valid-sess to report worktrees present")
+	}
+	for _, bad := range []string{"..", ".", "../.ntm", "a/b", "", "   "} {
+		if SessionHasWorktrees(dir, bad) {
+			t.Fatalf("SessionHasWorktrees(%q) = true, want false for invalid/traversal session", bad)
+		}
+	}
+}
+
+func TestAssessRemovalRisk_ResolvesRefsSafely(t *testing.T) {
+	t.Parallel()
+	tmp := setupWorktreeGitRepo(t)
+	manager := NewManager(tmp, "risk-sess")
+	info, err := manager.CreateForAgent(t.Context(), "cc-1")
+	if err != nil {
+		t.Fatalf("CreateForAgent: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(info.Path, "unmerged.txt"), []byte("wip\n"), 0o644); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+	runWorktreeE2EGit(t, info.Path, "add", "unmerged.txt")
+	runWorktreeE2EGit(t, info.Path, "commit", "-m", "unmerged work")
+
+	risk, err := manager.AssessRemovalRisk(t.Context(), "cc-1")
+	if err != nil {
+		t.Fatalf("AssessRemovalRisk: %v", err)
+	}
+	if risk.UnmergedCommits != 1 {
+		t.Fatalf("UnmergedCommits = %d, want 1", risk.UnmergedCommits)
+	}
+}

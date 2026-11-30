@@ -362,8 +362,17 @@ func yamlNotificationsExplicitlyConfigured(n *yaml.Node) bool {
 	if n == nil || n.Kind != yaml.MappingNode {
 		return false
 	}
+	// Only treat .ntm.yaml notifications as explicitly opting into automatic
+	// Agent Mail alerts when at least one notification boolean is explicitly set
+	// to true (explicit false opt-outs like summary_after_scan: false must not
+	// activate DefaultScannerConfig().Notifications defaults).
 	for _, key := range []string{"enabled", "on_new_critical", "summary_after_scan"} {
-		if yamlNodeIsNonNullValue(findYAMLMappingKey(n, key)) {
+		val := derefYAMLAlias(findYAMLMappingKey(n, key))
+		if val == nil || val.ShortTag() == "!!null" {
+			continue
+		}
+		var b bool
+		if err := val.Decode(&b); err == nil && b {
 			return true
 		}
 	}
@@ -414,7 +423,7 @@ func LoadProjectScannerConfig(projectDir string, base *ScannerConfig) (*ScannerC
 			if err := yaml.Unmarshal(data, &root); err != nil {
 				return nil, fmt.Errorf("%s: %w", candidate, err)
 			}
-			if scannerNode := findTopLevelYAMLKey(&root, "scanner"); scannerNode != nil {
+			if scannerNode := derefYAMLAlias(findTopLevelYAMLKey(&root, "scanner")); scannerNode != nil {
 				raw, err := yaml.Marshal(scannerNode)
 				if err != nil {
 					return nil, fmt.Errorf("%s: scanner: %w", candidate, err)

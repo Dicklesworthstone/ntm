@@ -642,6 +642,9 @@ func TestRotationChecker_OpenCodeAutoConfirm(t *testing.T) {
 // native context accounting: it must produce no decision, and neither pane
 // may borrow a reading from process transcripts.
 func TestRotationChecker_NoInventedAntigravityUsage(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	redirectPendingStore(t)
+
 	panes := []tmux.Pane{
 		{ID: "%30", Title: "rotsess__pi_1", Type: tmux.AgentPi, PID: 101, Width: 120},
 		{ID: "%31", Title: "rotsess__agy_1", Type: tmux.AgentAntigravity, PID: 102, Width: 120},
