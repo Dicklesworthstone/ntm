@@ -400,6 +400,41 @@ func (TMUXDeliverer) Deliver(ctx context.Context, delivery Delivery) error {
 	}
 }
 
+// checkLiveAgentDelivery reads the physical pane, keeping the original agent
+// type when testing for a shell. An exited agent can leave the shell with a
+// different title, which must not turn an agent send into a user-pane send.
+func checkLiveAgentDelivery(ctx context.Context, target string, delivery Delivery) error {
+	live, err := tmux.DefaultClient.ReadDeliveryPaneContext(ctx, target)
+	if err != nil {
+		return fmt.Errorf("inspect live delivery pane %s: %w", target, err)
+	}
+	prepared := delivery.Target.Pane
+	kind := delivery.Target.AgentType.Canonical()
+	if live.RotationToken != "" {
+		return rotationPendingError(delivery.Target)
+	}
+	if prepared.PID > 0 && prepared.PID != live.PID && !live.Dead {
+		return fmt.Errorf("pane %s root process changed since planning: %w", target, tmux.ErrPaneIdentityChanged)
+	}
+	observed := live.Type.Canonical()
+	if live.IsServicePane() || (prepared.RecordedType != "" && live.RecordedType != prepared.RecordedType) ||
+		(observed.IsValid() && observed != tmux.AgentUser && observed != tmux.AgentUnknown && observed != kind) {
+		return fmt.Errorf("pane %s ownership changed since planning: %w", target, tmux.ErrPaneIdentityChanged)
+	}
+	live.Type = kind
+	if tmux.DefaultClient.Remote != "" {
+		// A remote process group cannot be identified from a local PID.
+		live.PID = 0
+	}
+	if err := RefuseDeadAgentPane(live); err != nil {
+		return err
+	}
+	if strings.TrimSpace(live.Command) == "" {
+		return fmt.Errorf("cannot verify foreground command for agent pane %s", target)
+	}
+	return nil
+}
+
 // PrepareTMUXDelivery checks the shared live-agent and composer gates before
 // any message bytes are sent. Pipelines call this same preflight around their
 // durable send intent while retaining ownership of paste and verification.
@@ -409,7 +444,11 @@ func PrepareTMUXDelivery(ctx context.Context, delivery Delivery) (string, error)
 	if err := contextError(ctx); err != nil {
 		return "", GuaranteeNoDeliveryActuation(err)
 	}
-	if err := RefuseDeadAgentPane(delivery.Target.Pane); err != nil {
+	snapshot := delivery.Target.Pane
+	if tmux.DefaultClient.Remote != "" {
+		snapshot.PID = 0
+	}
+	if err := RefuseDeadAgentPane(snapshot); err != nil {
 		return "", GuaranteeNoDeliveryActuation(err)
 	}
 	if delivery.Target.Pane.RotationToken != "" {
@@ -436,7 +475,11 @@ func PrepareTMUXDelivery(ctx context.Context, delivery Delivery) (string, error)
 	// This refusal is retry-safe; explicit dialog answers use a different
 	// surface and do not pass through normal prompt delivery.
 	canonical := delivery.Target.AgentType.Canonical()
-	if canonical.IsValid() && canonical != tmux.AgentUser && canonical != tmux.AgentUnknown {
+	agentTarget := canonical.IsValid() && canonical != tmux.AgentUser && canonical != tmux.AgentUnknown
+	if agentTarget {
+		if err := checkLiveAgentDelivery(ctx, target, delivery); err != nil {
+			return "", GuaranteeNoDeliveryActuation(err)
+		}
 		capture, captureErr := tmux.CapturePaneVisibleContext(ctx, target)
 		if err := contextError(ctx); err != nil {
 			return "", GuaranteeNoDeliveryActuation(err)
@@ -470,6 +513,13 @@ func PrepareTMUXDelivery(ctx context.Context, delivery Delivery) (string, error)
 	if err := contextError(ctx); err != nil {
 		return "", GuaranteeNoDeliveryActuation(err)
 	}
+	// Capturing or clearing a composer can wait for multiple redraws. An old
+	// composer frame is still visible after its provider exits to a shell.
+	if agentTarget {
+		if err := checkLiveAgentDelivery(ctx, target, delivery); err != nil {
+			return "", GuaranteeNoDeliveryActuation(err)
+		}
+	}
 	return target, nil
 }
 
@@ -486,6 +536,9 @@ func ClearComposerForDelivery(ctx context.Context, target string, delivery Deliv
 	canonical := delivery.Target.AgentType.Canonical()
 	if canonical == tmux.AgentUser || canonical == tmux.AgentUnknown || !canonical.IsValid() {
 		return nil
+	}
+	if err := checkLiveAgentDelivery(ctx, target, delivery); err != nil {
+		return err
 	}
 	result, err := tmux.ClearComposerContext(ctx, target, delivery.Target.AgentType)
 	if err != nil {

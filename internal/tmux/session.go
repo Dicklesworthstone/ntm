@@ -1490,11 +1490,38 @@ func (c *Client) GetPanes(session string) ([]Pane, error) {
 	return c.GetPanesContext(context.Background(), session)
 }
 
+var paneInventoryFormat = fmt.Sprintf("#{pane_id}%[1]s#{pane_index}%[1]s#{pane_title}%[1]s#{pane_current_command}%[1]s#{pane_width}%[1]s#{pane_height}%[1]s#{pane_active}%[1]s#{pane_pid}%[1]s#{window_index}%[1]s#{@ntm_agent_type}%[1]s#{"+PaneOptionACFSService+"}%[1]s#{"+PaneOptionNTMService+"}%[1]s#{pane_dead}%[1]s[#{"+PaneOptionRotationToken+"}]", FieldSeparator)
+
+// ReadDeliveryPaneContext reads the physical pane again after planning. Only
+// the requested row is parsed; other windows and their process trees are not
+// part of this delivery. list-panes accepts a pane ID as a window target.
+func (c *Client) ReadDeliveryPaneContext(ctx context.Context, paneID string) (Pane, error) {
+	if err := validatePhysicalPaneTarget(ctx, paneID); err != nil {
+		return Pane{}, err
+	}
+	// Conditional output also works on tmux 3.0, which has no list-panes -f.
+	format := "#{?#{==:#{pane_id}," + paneID + "}," + paneInventoryFormat + ",}"
+	out, err := c.RunContext(ctx, "list-panes", "-t", ExactTarget(paneID), "-F", format)
+	if err != nil {
+		return Pane{}, err
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if !strings.HasPrefix(line, paneID+FieldSeparator) {
+			continue
+		}
+		pane, err := parsePaneLineOnHost(line, FieldSeparator, c.Remote == "")
+		if err != nil {
+			return Pane{}, err
+		}
+		return *pane, nil
+	}
+	return Pane{}, fmt.Errorf("delivery pane %s disappeared", paneID)
+}
+
 // GetPanesContext returns all panes in a session with cancellation support.
 func (c *Client) GetPanesContext(ctx context.Context, session string) ([]Pane, error) {
 	sep := FieldSeparator
-	format := fmt.Sprintf("#{pane_id}%[1]s#{pane_index}%[1]s#{pane_title}%[1]s#{pane_current_command}%[1]s#{pane_width}%[1]s#{pane_height}%[1]s#{pane_active}%[1]s#{pane_pid}%[1]s#{window_index}%[1]s#{@ntm_agent_type}%[1]s#{"+PaneOptionACFSService+"}%[1]s#{"+PaneOptionNTMService+"}%[1]s#{pane_dead}%[1]s[#{"+PaneOptionRotationToken+"}]", sep)
-	output, err := c.RunContext(ctx, "list-panes", "-s", "-t", TargetSession(session), "-F", format)
+	output, err := c.RunContext(ctx, "list-panes", "-s", "-t", TargetSession(session), "-F", paneInventoryFormat)
 	if err != nil {
 		return nil, err
 	}
@@ -1505,7 +1532,7 @@ func (c *Client) GetPanesContext(ctx context.Context, session string) ([]Pane, e
 			continue
 		}
 
-		p, err := parsePaneLine(line, sep)
+		p, err := parsePaneLineOnHost(line, sep, c.Remote == "")
 		if err != nil {
 			return nil, fmt.Errorf("parse pane %d from session %q: %w", lineNumber+1, session, err)
 		}
@@ -4714,6 +4741,10 @@ func (c *Client) GetPanesWithActivityContext(ctx context.Context, session string
 
 // parsePaneLine parses a single line from list-panes format into a Pane.
 func parsePaneLine(line, sep string) (*Pane, error) {
+	return parsePaneLineOnHost(line, sep, true)
+}
+
+func parsePaneLineOnHost(line, sep string, local bool) (*Pane, error) {
 	parts := strings.Split(line, sep)
 	// 10 fields is the pre-#305 layout (no service tags), 12 the pre-#311
 	// layout (no pane_dead); 14 includes rotation quarantine.
@@ -4721,7 +4752,7 @@ func parsePaneLine(line, sep string) (*Pane, error) {
 		return nil, fmt.Errorf("expected 10 to 14 fields, got %d", len(parts))
 	}
 	// For standard GetPanes: id, index, title, command, width, height, active, pid, window_index, @ntm_agent_type, @acfs_service, @ntm_service, pane_dead
-	return parsePaneFromParts(parts[:7], parts[7:])
+	return parsePaneFromPartsOnHost(parts[:7], parts[7:], local)
 }
 
 // parsePaneFromParts constructs a Pane from pre-split parts.
@@ -4731,6 +4762,10 @@ func parsePaneLine(line, sep string) (*Pane, error) {
 // trailing ones absent entirely on a pre-#305 format string) followed by
 // #{pane_dead} and the bracketed rotation token (both absent in older formats).
 func parsePaneFromParts(parts1, parts2 []string) (*Pane, error) {
+	return parsePaneFromPartsOnHost(parts1, parts2, true)
+}
+
+func parsePaneFromPartsOnHost(parts1, parts2 []string, local bool) (*Pane, error) {
 	if len(parts1) != 7 || len(parts2) < 2 || len(parts2) > 7 {
 		return nil, fmt.Errorf("expected 7 primary fields and 2 to 7 secondary fields, got %d and %d", len(parts1), len(parts2))
 	}
@@ -4833,7 +4868,7 @@ func parsePaneFromParts(parts1, parts2 []string) (*Pane, error) {
 			pane.Type = detected
 		} else if detected := detectAgentFromSelfTitle(pane.Title); detected != AgentUser {
 			pane.Type = detected
-		} else if isAgentWrapperCommand(pane.Command) && pane.PID > 0 {
+		} else if local && isAgentWrapperCommand(pane.Command) && pane.PID > 0 {
 			if detected := detectAgentFromProcessTree(pane.PID, 4); detected != AgentUser {
 				pane.Type = detected
 			}

@@ -95,6 +95,8 @@ func sharedReadinessExecutor(t *testing.T, command, capture string) (*Executor, 
 	if err := os.WriteFile(binary, []byte(`#!/bin/sh
 case " $* " in
   " display-message -p -t %1 [#{@ntm_rotation_token}] ") printf '[]\n' ;;
+  *" list-panes "*)
+    printf '%%1_NTM_SEP_1_NTM_SEP_preflight-pipeline__cod_1_NTM_SEP_codex_NTM_SEP_100_NTM_SEP_30_NTM_SEP_1_NTM_SEP_3131_NTM_SEP_0_NTM_SEP_cod_NTM_SEP__NTM_SEP__NTM_SEP_0_NTM_SEP_[]\n' ;;
   *" capture-pane "*) cat "$NTM_PIPELINE_READY_SCREEN" ;;
   *) printf '%s\n' "$*" >> "$NTM_PIPELINE_READY_UNEXPECTED"; exit 64 ;;
 esac
