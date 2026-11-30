@@ -2355,7 +2355,10 @@ func TestAgentScorer_RespectReservationsAndReservationBonusFallback(t *testing.T
 	scorer := NewAgentScorer(cfg)
 	cache := NewReservationCache(nil, "/test", 30*time.Second)
 	cache.reservations = []agentmail.FileReservation{
-		{PathPattern: "internal/robot/routing.go", AgentName: "GreenCastle", Exclusive: true},
+		{PathPattern: "internal/robot/routing.go", AgentName: "GreenCastle", Exclusive: true, ExpiresTS: agentmail.FlexTime{Time: time.Now().Add(time.Hour)}},
+	}
+	cache.pathToAgents = map[string][]string{
+		"internal/robot/routing.go": {"GreenCastle"},
 	}
 	scorer.SetReservationCache(cache)
 	scorer.MapPaneToAgent("%1", "GreenCastle")
@@ -2375,5 +2378,22 @@ func TestAgentScorer_RespectReservationsAndReservationBonusFallback(t *testing.T
 	}
 	if excluded, reason := scorer.checkReservationExclusion(nonHolder, prompt); !excluded || reason == "" {
 		t.Fatalf("non-holder should be excluded when RespectReservations=true, got excluded=%v reason=%q", excluded, reason)
+	}
+
+	// Shared (non-exclusive) reservations must NOT hard-exclude other agents.
+	cache.reservations = []agentmail.FileReservation{
+		{PathPattern: "internal/robot/routing.go", AgentName: "GreenCastle", Exclusive: false, ExpiresTS: agentmail.FlexTime{Time: time.Now().Add(time.Hour)}},
+	}
+	if excluded, reason := scorer.checkReservationExclusion(nonHolder, prompt); excluded {
+		t.Fatalf("shared reservation must not exclude non-holder, got excluded=true reason=%q", reason)
+	}
+
+	// Expired exclusive reservations must NOT hard-exclude other agents even if
+	// stale entries remain in pathToAgents within CacheTTL.
+	cache.reservations = []agentmail.FileReservation{
+		{PathPattern: "internal/robot/routing.go", AgentName: "GreenCastle", Exclusive: true, ExpiresTS: agentmail.FlexTime{Time: time.Now().Add(-time.Minute)}},
+	}
+	if excluded, reason := scorer.checkReservationExclusion(nonHolder, prompt); excluded {
+		t.Fatalf("expired reservation must not exclude non-holder, got excluded=true reason=%q", reason)
 	}
 }

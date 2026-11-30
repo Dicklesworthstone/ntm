@@ -268,14 +268,42 @@ func (rc *ReservationCache) EnsureFresh(ctx context.Context) error {
 	return rc.Refresh(ctx)
 }
 
-// GetHoldersForPath returns agent names that have reservations matching the given path.
+// GetHoldersForPath returns agent names that have live reservations matching the given path.
 func (rc *ReservationCache) GetHoldersForPath(path string) []string {
+	return rc.holdersForPath(path, false)
+}
+
+// GetExclusiveHoldersForPath returns agent names that have live exclusive
+// reservations matching the given path.
+func (rc *ReservationCache) GetExclusiveHoldersForPath(path string) []string {
+	return rc.holdersForPath(path, true)
+}
+
+func (rc *ReservationCache) holdersForPath(path string, exclusiveOnly bool) []string {
 	rc.mu.RLock()
 	defer rc.mu.RUnlock()
 
 	var holders []string
 	seen := make(map[string]bool)
 
+	if len(rc.reservations) > 0 {
+		now := time.Now()
+		for _, r := range rc.reservations {
+			if r.ReleasedTS != nil || !now.Before(r.ExpiresTS.Time) {
+				continue
+			}
+			if exclusiveOnly && !r.Exclusive {
+				continue
+			}
+			if matchesPattern(path, r.PathPattern) && !seen[r.AgentName] {
+				seen[r.AgentName] = true
+				holders = append(holders, r.AgentName)
+			}
+		}
+		return holders
+	}
+
+	// Fallback for callers/tests that populate pathToAgents directly without reservations.
 	for pattern, agents := range rc.pathToAgents {
 		if matchesPattern(path, pattern) { // matchesPattern takes (filePath, pattern)
 			for _, agent := range agents {
@@ -928,7 +956,7 @@ func (s *AgentScorer) checkReservationExclusion(agent *ScoredAgent, prompt strin
 	}
 	agentName, hasMapping := s.GetAgentNameForPane(agent.PaneID)
 	for _, path := range filePaths {
-		holders := s.reservationCache.GetHoldersForPath(path)
+		holders := s.reservationCache.GetExclusiveHoldersForPath(path)
 		if len(holders) == 0 {
 			continue
 		}
