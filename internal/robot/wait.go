@@ -41,6 +41,7 @@ type WaitResponse struct {
 	Session       string  `json:"session"`
 	Condition     string  `json:"condition"`
 	WaitedSeconds float64 `json:"waited_seconds"`
+	TimedOut      bool    `json:"timed_out,omitempty"`
 	WaitID        string  `json:"wait_id,omitempty"`
 	// agents is a required array and must survive the timeout path too, where
 	// only AgentsPending used to be set.
@@ -205,6 +206,7 @@ func GetWaitContext(ctx context.Context, opts WaitOptions) (*WaitResponse, int) 
 			Session:       opts.Session,
 			Condition:     opts.Condition,
 			WaitedSeconds: time.Since(startTime).Seconds(),
+			TimedOut:      true,
 			Agents:        []WaitAgentInfo{},
 			AgentsPending: append([]string(nil), lastPending...),
 		}

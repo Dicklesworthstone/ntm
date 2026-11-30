@@ -936,6 +936,9 @@ func (s *Server) handleAgentWaitV1(w http.ResponseWriter, r *http.Request) {
 			result.Error, data, reqID)
 		return
 	}
+	if result.TimedOut || result.ErrorCode == robot.ErrCodeTimeout {
+		data["timed_out"] = true
+	}
 
 	writeSuccessResponse(w, http.StatusOK, data, reqID)
 }
