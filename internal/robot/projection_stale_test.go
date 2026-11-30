@@ -158,7 +158,7 @@ func TestProjectionSnapshotStaleRowsRefusesEmptyAnswer(t *testing.T) {
 	upsertProjectionSession(t, store, "alpha", time.Now().UTC().Add(-time.Minute))
 
 	live := []tmux.Session{{Name: "alpha", Attached: true}}
-	_, err := buildProjectionBackedSnapshotSessions(store, live)
+	_, err := buildProjectionBackedSnapshotSessions(store, live, "", nil)
 	if !errors.Is(err, errProjectionStaleEmpty) {
 		t.Fatalf("stale projection with live tmux sessions must return errProjectionStaleEmpty, got %v", err)
 	}
@@ -169,7 +169,7 @@ func TestProjectionSnapshotEmptyStoreWithLiveSessionsRefusesEmptyAnswer(t *testi
 	store := newProjectionTestStore(t)
 
 	live := []tmux.Session{{Name: "alpha"}, {Name: "beta"}}
-	_, err := buildProjectionBackedSnapshotSessions(store, live)
+	_, err := buildProjectionBackedSnapshotSessions(store, live, "", nil)
 	if !errors.Is(err, errProjectionStaleEmpty) {
 		t.Fatalf("empty projection with live tmux sessions must return errProjectionStaleEmpty, got %v", err)
 	}
@@ -179,7 +179,7 @@ func TestProjectionSnapshotGenuinelyIdleStaysAuthoritative(t *testing.T) {
 	t.Parallel()
 	store := newProjectionTestStore(t)
 
-	sessions, err := buildProjectionBackedSnapshotSessions(store, nil)
+	sessions, err := buildProjectionBackedSnapshotSessions(store, nil, "", nil)
 	if err != nil {
 		t.Fatalf("idle machine (no live tmux sessions) must serve the projection, got %v", err)
 	}
@@ -194,7 +194,7 @@ func TestProjectionSnapshotFreshRowsServed(t *testing.T) {
 	upsertProjectionSession(t, store, "alpha", time.Now().UTC().Add(time.Hour))
 
 	live := []tmux.Session{{Name: "alpha", Attached: true}}
-	sessions, err := buildProjectionBackedSnapshotSessions(store, live)
+	sessions, err := buildProjectionBackedSnapshotSessions(store, live, "", nil)
 	if err != nil {
 		t.Fatalf("fresh projection must be served: %v", err)
 	}

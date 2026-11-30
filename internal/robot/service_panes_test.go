@@ -35,7 +35,7 @@ func TestSnapshotPaneIndexSeparatesServicesFromAgents(t *testing.T) {
 
 	sessions := []tmux.Session{{Name: "acfs-svc", Panes: servicePaneFixture()}}
 
-	labels, services := snapshotPaneIndex(sessions)
+	labels, services, _ := snapshotPaneIndex(sessions, projectPaneRoster{})
 
 	// Every pane keeps its label: services are relocated, not erased.
 	for _, key := range []string{"acfs-svc:%0", "acfs-svc:%1", "acfs-svc:%2"} {

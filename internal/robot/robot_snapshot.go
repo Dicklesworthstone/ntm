@@ -676,7 +676,7 @@ func buildProjectionBackedSnapshot(
 	}
 
 	output := cloneSnapshotOutput(base)
-	sessions, err := buildProjectionBackedSnapshotSessions(store, tmuxSessions)
+	sessions, err := buildProjectionBackedSnapshotSessions(store, tmuxSessions, projectKey, output.AgentMail)
 	if err != nil {
 		return nil, err
 	}
@@ -694,18 +694,6 @@ func buildProjectionBackedSnapshot(
 	}
 	if quotaRows, err := store.ListFreshRuntimeQuota(""); err == nil {
 		output.Quota = snapshotQuotaFromRuntime(quotaRows)
-	}
-	if output.AgentMail != nil && len(output.AgentMail.Agents) > 0 {
-		if paneMap, err := buildProjectionAgentMailPaneMap(store, tmuxSessions, projectKey); err == nil {
-			for agentName, pane := range paneMap {
-				stats, ok := output.AgentMail.Agents[agentName]
-				if !ok {
-					continue
-				}
-				stats.Pane = pane
-				output.AgentMail.Agents[agentName] = stats
-			}
-		}
 	}
 
 	for _, sess := range output.Sessions {
@@ -1117,7 +1105,7 @@ func snapshotQuotaSummary(accounts []adapters.AccountQuota) *adapters.QuotaSumma
 	return summary
 }
 
-func buildProjectionBackedSnapshotSessions(store *state.Store, tmuxSessions []tmux.Session) ([]SnapshotSession, error) {
+func buildProjectionBackedSnapshotSessions(store *state.Store, tmuxSessions []tmux.Session, project string, mail *SnapshotAgentMail) ([]SnapshotSession, error) {
 	rows, err := store.GetFreshRuntimeSessions()
 	if err != nil {
 		return nil, fmt.Errorf("snapshot sessions: %w", err)
@@ -1139,7 +1127,13 @@ func buildProjectionBackedSnapshotSessions(store *state.Store, tmuxSessions []tm
 		agentsBySession[sess.Name] = agents
 	}
 
-	paneLabels, paneServices := snapshotPaneIndex(tmuxSessions)
+	roster := newProjectPaneRoster(project, tmuxSessions, nil)
+	if mail != nil {
+		for name := range mail.Agents {
+			roster.names[name] = true
+		}
+	}
+	paneLabels, paneServices, paneOwners := snapshotPaneIndex(tmuxSessions, roster)
 	output := make([]SnapshotSession, 0, len(rows))
 	for _, sess := range rows {
 		item := SnapshotSession{
@@ -1148,8 +1142,19 @@ func buildProjectionBackedSnapshotSessions(store *state.Store, tmuxSessions []tm
 			Agents:   make([]SnapshotAgent, 0, len(agentsBySession[sess.Name])),
 			Services: paneServices[sess.Name],
 		}
+		mailInProject := roster.sessions[sess.Name] && agentmail.ProjectKeysEquivalent(project, sess.ProjectPath)
 		for _, agent := range agentsBySession[sess.Name] {
 			snapshotAgent := snapshotAgentFromRuntime(sess.Name, agent, paneLabels)
+			// A cached pane ID can survive a process or session replacement.
+			// A refresh from another project leaves the cached name empty.
+			// Prefer a verified live identity unless a cached name conflicts.
+			key := fmt.Sprintf("%s:%s", sess.Name, strings.TrimSpace(agent.Pane))
+			if owner := paneOwners[key]; mailInProject && owner != "" && (agent.AgentMailName == "" || owner == agent.AgentMailName) {
+				stats := mail.Agents[owner]
+				snapshotAgent.PendingMail = stats.Unread
+				stats.Pane = snapshotAgent.Pane
+				mail.Agents[owner] = stats
+			}
 			item.Agents = append(item.Agents, snapshotAgent)
 		}
 		output = append(output, item)
@@ -1203,56 +1208,12 @@ func beadsSummaryFromWork(work *adapters.WorkSection, projectKey string, limit i
 	return summary
 }
 
-func buildProjectionAgentMailPaneMap(store *state.Store, tmuxSessions []tmux.Session, projectKey string) (map[string]string, error) {
-	if store == nil {
-		return map[string]string{}, nil
-	}
-
-	sessions, err := store.GetFreshRuntimeSessions()
-	if err != nil {
-		return nil, fmt.Errorf("snapshot mail sessions: %w", err)
-	}
-
-	paneLabels := snapshotPaneLabelMap(tmuxSessions)
-	roster := newProjectPaneRoster(projectKey, tmuxSessions, nil)
-	output := make(map[string]string)
-	for _, sess := range sessions {
-		if !roster.sessions[sess.Name] || !agentmail.ProjectKeysEquivalent(sess.ProjectPath, projectKey) {
-			continue
-		}
-		agents, err := store.GetRuntimeAgentsBySession(sess.Name)
-		if err != nil {
-			return nil, fmt.Errorf("snapshot mail agents for %s: %w", sess.Name, err)
-		}
-		for _, agent := range agents {
-			agentName := strings.TrimSpace(agent.AgentMailName)
-			if agentName == "" {
-				continue
-			}
-			paneKey := fmt.Sprintf("%s:%s", sess.Name, strings.TrimSpace(agent.Pane))
-			paneRef := strings.TrimSpace(agent.Pane)
-			if label, ok := paneLabels[paneKey]; ok && strings.TrimSpace(label) != "" {
-				paneRef = label
-			}
-			output[agentName] = paneRef
-		}
-	}
-
-	return output, nil
-}
-
-func snapshotPaneLabelMap(tmuxSessions []tmux.Session) map[string]string {
-	labels, _ := snapshotPaneIndex(tmuxSessions)
-	return labels
-}
-
-// snapshotPaneIndex walks the live panes of each session once and returns both
-// the pane-label map (session:pane_id -> "W.P") and the session's tagged
-// non-agent service panes (ntm#305), so the projection-backed snapshot can
-// report services without a second tmux enumeration.
-func snapshotPaneIndex(tmuxSessions []tmux.Session) (map[string]string, map[string][]SnapshotService) {
+// Index live addresses, tagged services, and process-verified mail identities
+// from the same pane observation.
+func snapshotPaneIndex(tmuxSessions []tmux.Session, roster projectPaneRoster) (map[string]string, map[string][]SnapshotService, map[string]string) {
 	labels := make(map[string]string)
 	services := make(map[string][]SnapshotService)
+	owners := make(map[string]string)
 	for _, sess := range tmuxSessions {
 		panes := append([]tmux.Pane(nil), sess.Panes...)
 		if len(panes) == 0 {
@@ -1260,15 +1221,19 @@ func snapshotPaneIndex(tmuxSessions []tmux.Session) (map[string]string, map[stri
 				panes = fetched
 			}
 		}
+		bindings := roster.bindSession(sess.Name, panes, false)
 		for _, pane := range panes {
 			key := fmt.Sprintf("%s:%s", sess.Name, strings.TrimSpace(pane.ID))
 			labels[key] = fmt.Sprintf("%d.%d", pane.WindowIndex, pane.Index)
+			if owner := bindings[pane.ID]; owner != "" {
+				owners[key] = owner
+			}
 			if pane.IsServicePane() {
 				services[sess.Name] = append(services[sess.Name], snapshotServiceFromPane(pane))
 			}
 		}
 	}
-	return labels, services
+	return labels, services, owners
 }
 
 func snapshotAgentFromRuntime(sessionName string, row state.RuntimeAgent, paneLabels map[string]string) SnapshotAgent {
@@ -1288,7 +1253,6 @@ func snapshotAgentFromRuntime(sessionName string, row state.RuntimeAgent, paneLa
 		LastOutputAgeSec: row.LastOutputAgeSec,
 		OutputTailLines:  row.OutputTailLines,
 		ContextPercent:   row.ContextPercent,
-		PendingMail:      row.PendingMail,
 	}
 	if bead := strings.TrimSpace(row.CurrentBead); bead != "" {
 		item.CurrentBead = &bead

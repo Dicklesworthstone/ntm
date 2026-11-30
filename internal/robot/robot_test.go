@@ -3596,7 +3596,7 @@ func TestBuildProjectionBackedSnapshotSessionsUsesRuntimeProjection(t *testing.T
 				{ID: "%42", WindowIndex: 0, Index: 1},
 			},
 		},
-	})
+	}, "", nil)
 	if err != nil {
 		t.Fatalf("buildProjectionBackedSnapshotSessions: %v", err)
 	}
@@ -3626,8 +3626,8 @@ func TestBuildProjectionBackedSnapshotSessionsUsesRuntimeProjection(t *testing.T
 	if agent.LastOutputAgeSec != 7 || agent.OutputTailLines != 3 {
 		t.Fatalf("Agent activity = age %d lines %d, want 7/3", agent.LastOutputAgeSec, agent.OutputTailLines)
 	}
-	if agent.PendingMail != 2 {
-		t.Fatalf("Agent pending mail = %d, want 2", agent.PendingMail)
+	if agent.PendingMail != 0 {
+		t.Fatalf("unverified cached mail attached to agent: %d", agent.PendingMail)
 	}
 	if agent.CurrentBead == nil || *agent.CurrentBead != "bd-ready" {
 		t.Fatalf("CurrentBead = %+v, want bd-ready", agent.CurrentBead)
@@ -3649,7 +3649,7 @@ func TestBuildProjectionBackedSnapshotSessionsLargeSwarmStableOrdering(t *testin
 	seedRuntimeProjectionLoadLab(t, store, sessionCount, agentsPerSession)
 
 	start := time.Now()
-	sessions, err := buildProjectionBackedSnapshotSessions(store, nil)
+	sessions, err := buildProjectionBackedSnapshotSessions(store, nil, "", nil)
 	if err != nil {
 		t.Fatalf("buildProjectionBackedSnapshotSessions: %v", err)
 	}
@@ -3679,7 +3679,7 @@ func TestBuildProjectionBackedSnapshotSessionsLargeSwarmStableOrdering(t *testin
 		t.Fatalf("Total agents = %d, want %d", totalAgents, wantAgents)
 	}
 
-	sessionsAgain, err := buildProjectionBackedSnapshotSessions(store, nil)
+	sessionsAgain, err := buildProjectionBackedSnapshotSessions(store, nil, "", nil)
 	if err != nil {
 		t.Fatalf("second buildProjectionBackedSnapshotSessions: %v", err)
 	}
@@ -3719,7 +3719,7 @@ func TestBuildProjectionBackedSnapshotSessionsLargeSwarmPerfArtifact(t *testing.
 	seedRuntimeProjectionLoadLab(t, store, sessionCount, agentsPerSession)
 
 	start := time.Now()
-	sessions, err := buildProjectionBackedSnapshotSessions(store, nil)
+	sessions, err := buildProjectionBackedSnapshotSessions(store, nil, "", nil)
 	elapsed := time.Since(start)
 	if err != nil {
 		t.Fatalf("buildProjectionBackedSnapshotSessions: %v", err)
@@ -3823,8 +3823,9 @@ func seedRuntimeProjectionLoadLab(t *testing.T, store *state.Store, sessionCount
 	}
 }
 
-func TestBuildProjectionAgentMailPaneMapUsesRuntimeProjection(t *testing.T) {
-	t.Parallel()
+func TestProjectionSnapshotMailRequiresLiveProcessBinding(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	tmpDir := t.TempDir()
 	store := openFastRobotStateStore(t, filepath.Join(tmpDir, "state.db"))
 	t.Cleanup(func() {
@@ -3847,31 +3848,61 @@ func TestBuildProjectionAgentMailPaneMapUsesRuntimeProjection(t *testing.T) {
 		Pane:          "%42",
 		AgentType:     "claude",
 		AgentMailName: "BlueLake",
+		PendingMail:   9,
 		CollectedAt:   now,
 		StaleAfter:    staleAfter,
 	}); err != nil {
 		t.Fatalf("UpsertRuntimeAgent: %v", err)
 	}
 
-	live := []tmux.Session{
-		{
-			Name: "alpha", Directory: tmpDir,
-			Panes: []tmux.Pane{
-				{ID: "%42", WindowIndex: 0, Index: 1},
-			},
-		},
+	pane := tmux.Pane{ID: "%42", PID: 701, WindowIndex: 0, Index: 1, Type: tmux.AgentClaude, NTMIndex: 1}
+	live := []tmux.Session{{Name: "alpha", Directory: tmpDir, Panes: []tmux.Pane{pane}}}
+	check := func(wantPane string, wantCount int) {
+		t.Helper()
+		mail := &SnapshotAgentMail{Agents: map[string]SnapshotAgentMailStats{"BlueLake": {Unread: 3}}}
+		sessions, err := buildProjectionBackedSnapshotSessions(store, live, tmpDir, mail)
+		if err != nil || len(sessions) == 0 || sessions[0].Name != "alpha" || len(sessions[0].Agents) != 1 {
+			t.Fatalf("projected sessions = %+v, %v", sessions, err)
+		}
+		stats := mail.Agents["BlueLake"]
+		if stats.Pane != wantPane || sessions[0].Agents[0].PendingMail != wantCount || stats.Unread != 3 {
+			t.Fatalf("mail=%+v agent=%+v; want pane=%q count=%d", stats, sessions[0].Agents[0], wantPane, wantCount)
+		}
 	}
-	paneMap, err := buildProjectionAgentMailPaneMap(store, live, tmpDir)
-	if err != nil {
-		t.Fatalf("buildProjectionAgentMailPaneMap: %v", err)
+	check("", 0) // Cache and type hints alone cannot prove the process identity.
+	registry := agentmail.NewSessionAgentRegistry("alpha", tmpDir)
+	registry.AddAgent("alpha__cc_1", "%42", "BlueLake")
+	registry.SetPanePID("%42", pane.PID)
+	if err := agentmail.SaveSessionAgentRegistry(registry); err != nil {
+		t.Fatal(err)
 	}
-	if paneMap["BlueLake"] != "0.1" {
-		t.Fatalf("Pane map BlueLake = %q, want %q", paneMap["BlueLake"], "0.1")
-	}
+	check("0.1", 3)
+	live[0].Panes[0].PID++
+	check("", 0)
+	live[0].Panes[0] = pane
+	live[0].Panes[0].ID = "%90"
+	check("", 0)
+	live[0].Panes[0] = pane
 	live[0].Directory = t.TempDir()
-	if other, err := buildProjectionAgentMailPaneMap(store, live, tmpDir); err != nil || len(other) != 0 {
-		t.Fatalf("old project attribution survived a session change: %v, %v", other, err)
+	check("", 0)
+	live[0].Directory = tmpDir
+	// Another project's global tmux census also replaces alpha's row, but
+	// its project-scoped Agent Mail lookup cannot supply alpha's identity.
+	census := &NormalizedSnapshot{
+		Sessions: []state.RuntimeSession{{Name: "alpha", ProjectPath: tmpDir}, {Name: "beta", ProjectPath: t.TempDir()}},
+		Agents:   []state.RuntimeAgent{{SessionName: "alpha", Pane: "%42", AgentType: "claude"}},
 	}
+	observed := &adapters.AggregatedSignals{CollectedAt: now.Add(time.Second)}
+	if err := persistNormalizedProjection(store, observed, census, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	check("0.1", 3)
+	census.Agents[0].AgentMailName = "GreenStone"
+	observed.CollectedAt = now.Add(2 * time.Second)
+	if err := persistNormalizedProjection(store, observed, census, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	check("", 0)
 }
 
 func TestBeadsSummaryFromWork(t *testing.T) {

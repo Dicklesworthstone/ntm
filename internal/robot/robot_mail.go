@@ -770,7 +770,11 @@ func newProjectPaneRoster(project string, sessions []tmux.Session, agents []agen
 }
 
 func (r projectPaneRoster) forSession(name string, panes []tmux.Pane) map[string]string {
-	if !r.sessions[name] || len(r.agents) == 0 || len(panes) == 0 {
+	return r.bindSession(name, panes, true)
+}
+
+func (r projectPaneRoster) bindSession(name string, panes []tmux.Pane, allowLegacy bool) map[string]string {
+	if !r.sessions[name] || len(r.names) == 0 || len(panes) == 0 {
 		return nil
 	}
 	registry, err := agentmail.LoadSessionAgentRegistry(name, r.project)
@@ -780,7 +784,7 @@ func (r projectPaneRoster) forSession(name string, panes []tmux.Pane) map[string
 	if registry == nil {
 		// Older, unmanaged sessions have only type/model hints. These
 		// cannot disambiguate two sessions sharing the same project roster.
-		if len(r.sessions) == 1 {
+		if allowLegacy && len(r.sessions) == 1 {
 			return resolveAgentsForSession(panes, r.agents)
 		}
 		return nil
