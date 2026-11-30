@@ -165,13 +165,16 @@ func runMonitorContext(parent context.Context, session string) (runErr error) {
 	} else {
 		timelineStarted = true
 	}
-	// Recovery belongs to the resident lease owner, not to an open dashboard.
-	// Keep observing for recovery even when optional timeline persistence fails.
-	if timelineStarted || compaction != nil {
+	// Recovery and attention belong to the resident lease owner, not to an
+	// open dashboard or an enabled coordinator action. Keep observing when
+	// optional timeline persistence fails so live idle transitions still wake
+	// --robot-attention.
+	if timelineStarted || compaction != nil || durableAttention {
 		recordCtx, stopRecording := context.WithCancel(ctx)
 		recorded := make(chan struct{})
 		observer := statuspkg.NewSessionObserver(statuspkg.NewDetector())
 		observe := monitorRecoveryObserver(compaction, manifest.ProjectDir, observer.Observe)
+		observe = monitorAttentionObserver(manifest.ProjectDir, observe)
 		go func() {
 			defer close(recorded)
 			recordSessionTimeline(recordCtx, session, timelineObservationInterval, observe)
@@ -679,6 +682,143 @@ func recordSessionTimeline(ctx context.Context, session string, every time.Durat
 			return
 		case <-ticker.C:
 		}
+	}
+}
+
+type monitorAttentionPane struct {
+	id  string
+	pid int
+}
+
+type monitorAttentionState struct {
+	agentType  tmux.AgentType
+	state      string
+	idle       bool
+	observedAt time.Time
+}
+
+// monitorAttentionObserver publishes live availability changes using the same
+// canonical observations as the timeline and recovery path. It deliberately
+// does not infer task completion from an assignment: an agent can hand off a
+// self-picked task or stop mid-task while the tracker remains in progress.
+// Both must wake the tending loop, without asserting that the task is done.
+//
+// A pane's first valid sample establishes a quiet baseline, including after a
+// monitor restart. Physical IDs and PIDs keep a replacement at the same pane
+// index from inheriting its predecessor's state. Capture failures preserve
+// known state; a successfully observed disappearance discards it.
+func monitorAttentionObserver(projectDir string,
+	observe func(context.Context, string) (statuspkg.SessionObservation, error),
+) func(context.Context, string) (statuspkg.SessionObservation, error) {
+	previous := make(map[monitorAttentionPane]monitorAttentionState)
+	return func(ctx context.Context, session string) (statuspkg.SessionObservation, error) {
+		if err := ctx.Err(); err != nil {
+			return statuspkg.SessionObservation{}, err
+		}
+		feed := robot.PeekAttentionFeed()
+		// Tracker observation is independent of pane-capture success and of
+		// the optional coordinator actions. No second polling loop is needed.
+		if feed != nil && projectDir != "" {
+			if err := robot.RefreshTrackerAttention(ctx, feed, projectDir); err != nil && ctx.Err() == nil {
+				slog.Default().Debug("tracker attention refresh failed", "session", session, "error", err)
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return statuspkg.SessionObservation{}, err
+		}
+		observation, err := observe(ctx, session)
+		if ctx.Err() != nil {
+			return observation, ctx.Err()
+		}
+		if err != nil || observation.Session != session || feed == nil {
+			return observation, err
+		}
+
+		now := time.Now()
+		present := make(map[monitorAttentionPane]bool, len(observation.Panes))
+		counts := make(map[string]int, len(observation.Panes))
+		for _, pane := range observation.Panes {
+			counts[pane.Pane.ID]++
+			present[monitorAttentionPane{id: pane.Pane.ID, pid: pane.Metadata.PID}] = true
+		}
+		for key := range previous {
+			if !present[key] {
+				delete(previous, key)
+			}
+		}
+		for _, pane := range observation.Panes {
+			key := monitorAttentionPane{id: pane.Pane.ID, pid: pane.Metadata.PID}
+			agentType := pane.Metadata.Type.Canonical()
+			current := pane.Current
+			if key.id == "" || key.pid <= 0 || counts[key.id] != 1 ||
+				pane.Metadata.ID != key.id || current.Status.PaneID != key.id ||
+				pane.Pane.PaneIndex != pane.Metadata.Index || pane.Pane.WindowIndex != pane.Metadata.WindowIndex ||
+				!agentType.IsValid() || agentType == tmux.AgentUser || agentType == tmux.AgentUnknown ||
+				tmux.AgentType(pane.AgentType).Canonical() != agentType ||
+				pane.Metadata.Service != "" || pane.Metadata.AgentCLIDead() || pane.Metadata.RotationToken != "" {
+				// An in-place restart, ownership handoff or agent replacement
+				// requires a new baseline, not an invented idle transition.
+				delete(previous, key)
+				continue
+			}
+			if current.Freshness != statuspkg.FreshnessFresh || current.Error != "" ||
+				!statuspkg.ObservationConfidenceIsActionable(current.Confidence) ||
+				current.ObservedAt.IsZero() || current.ObservedAt.After(now) ||
+				now.Sub(current.ObservedAt) > 2*timelineObservationInterval ||
+				current.Status.State == statuspkg.StateUnknown {
+				continue
+			}
+			prior, known := previous[key]
+			if known && !current.ObservedAt.After(prior.observedAt) {
+				continue
+			}
+			currentState := string(current.Status.State)
+			if current.Status.BackgroundJobCount > 0 {
+				currentState = "waiting_on_own_job"
+			}
+			idle := pane.SafeToDispatch()
+			next := monitorAttentionState{
+				agentType: agentType, state: currentState, idle: idle, observedAt: current.ObservedAt,
+			}
+			if !known || prior.agentType != agentType || prior.idle || !idle {
+				previous[key] = next
+				continue
+			}
+
+			at := current.ObservedAt.UTC().Format(time.RFC3339Nano)
+			paneRef := pane.Pane.Physical()
+			_, publishErr := feed.AppendDurable(robot.AttentionEvent{
+				Ts: at, Session: session, Pane: pane.Metadata.Index,
+				Category: robot.EventCategoryAgent, Type: robot.EventTypeAgentIdle,
+				Source: "session_monitor", Actionability: robot.ActionabilityInteresting, Severity: robot.SeverityInfo,
+				ReasonCode: "monitor:state:idle",
+				Summary:    fmt.Sprintf("agent became idle in %s pane %s", session, paneRef),
+				Details: map[string]any{
+					"pane_id": key.id, "pane_pid": key.pid, "pane_ref": paneRef,
+					"pane_index": pane.Metadata.Index, "window_index": pane.Metadata.WindowIndex,
+					"agent_type": string(agentType), "project_dir": projectDir,
+					"previous_state": prior.state, "current_state": currentState,
+					"waiting_on_own_job": false,
+				},
+				NextActions: []robot.NextAction{{
+					Action: "robot-tail",
+					Args:   fmt.Sprintf("--robot-tail=%s --panes=%s --lines=100", tmux.ShellQuote(session), paneRef),
+					Reason: "Check for a completed handoff or a stalled turn before assigning more work",
+				}},
+				// Each observed transition is a distinct occurrence. A later
+				// working -> idle edge must surface even if the preceding one
+				// was acknowledged, while steady idle samples emit nothing.
+				DedupKey: fmt.Sprintf("monitor:idle:%s:%s:%d:%s", session, key.id, key.pid, at),
+			})
+			if publishErr != nil {
+				// Preserve the preceding state until the edge is durable. A
+				// transient SQLite failure must not consume the only wake-up.
+				slog.Warn("idle attention event could not be persisted", "session", session, "pane", key.id, "error", publishErr)
+				continue
+			}
+			previous[key] = next
+		}
+		return observation, nil
 	}
 }
 

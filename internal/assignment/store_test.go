@@ -13,6 +13,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/Dicklesworthstone/ntm/internal/events"
 )
 
 var testSessionSeq atomic.Int64
@@ -2913,35 +2915,190 @@ func TestBeginTerminalReconciliationConcurrentDifferentReasonsHasOneWinner(t *te
 	}
 }
 
-func TestAssignmentEventIdentityAndIdleUsePhysicalPaneIDsAcrossWindows(t *testing.T) {
+func TestAssignmentEventIdentityUsesPhysicalPaneIDs(t *testing.T) {
 	t.Parallel()
 	completed := &Assignment{
 		BeadID: "ntm-window-zero", Pane: 1, Status: StatusCompleted,
 		OccupancyKey: "%41", DispatchTarget: "%41",
 	}
-	otherWindow := &Assignment{
-		BeadID: "ntm-window-one", Pane: 1, Status: StatusWorking,
-		OccupancyKey: "%42", DispatchTarget: "%42",
-	}
-	store := NewStore(testSessionName(t, "event-physical-pane-identity"))
-	store.Assignments[completed.BeadID] = completed
-	store.Assignments[otherWindow.BeadID] = otherWindow
-
 	paneID, err := assignmentEventPaneID(completed)
 	if err != nil || paneID != "%41" {
 		t.Fatalf("assignmentEventPaneID()=%q error=%v", paneID, err)
 	}
-	if !store.shouldEmitAgentIdleLocked(completed, StatusWorking, StatusCompleted) {
-		t.Fatal("same local pane index in a different window suppressed physical-pane idle event")
-	}
-
-	otherWindow.OccupancyKey = "%41"
-	otherWindow.DispatchTarget = "%41"
-	if store.shouldEmitAgentIdleLocked(completed, StatusWorking, StatusCompleted) {
-		t.Fatal("working assignment on the same physical pane allowed idle event")
-	}
 	if _, err := assignmentEventPaneID(&Assignment{BeadID: "legacy", Pane: 1}); !errors.Is(err, ErrPaneIdentityMigrationRequired) {
 		t.Fatalf("legacy event identity error=%v, want typed migration error", err)
+	}
+}
+
+// collectAssignmentEvents observes the actual producer seam consumed by the
+// durable attention feed. Draining both stages avoids timing-dependent sleeps.
+func collectAssignmentEvents(t *testing.T, session string) func() []events.WebhookEvent {
+	t.Helper()
+	var mu sync.Mutex
+	var captured []events.WebhookEvent
+	unsubscribe := events.DefaultBus.SubscribeAll(func(event events.BusEvent) {
+		if event.EventSession() != session {
+			return
+		}
+		if webhook, ok := event.(events.WebhookEvent); ok {
+			mu.Lock()
+			captured = append(captured, webhook)
+			mu.Unlock()
+		}
+	})
+	t.Cleanup(unsubscribe)
+	return func() []events.WebhookEvent {
+		t.Helper()
+		if !events.DefaultEmitter().Flush(5*time.Second) || !events.DefaultBus.WaitHandlers(5*time.Second) {
+			t.Fatal("assignment event publication did not drain")
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]events.WebhookEvent(nil), captured...)
+	}
+}
+
+func TestAssignmentTerminalEventsDoNotInventAgentAvailability(t *testing.T) {
+	transitions := []struct {
+		name   string
+		status AssignmentStatus
+		apply  func(*testing.T, *AssignmentStore, *Assignment)
+	}{
+		{
+			name: "completed", status: StatusCompleted,
+			apply: func(t *testing.T, store *AssignmentStore, observed *Assignment) {
+				if err := store.MarkCompleted(observed.BeadID); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "guarded_completed", status: StatusCompleted,
+			apply: func(t *testing.T, store *AssignmentStore, observed *Assignment) {
+				if applied, err := store.MarkCompletedIfCurrent(t.Context(), observed); err != nil || !applied {
+					t.Fatalf("guarded completion applied=%v error=%v", applied, err)
+				}
+			},
+		},
+		{
+			name: "reconciled_completed", status: StatusCompleted,
+			apply: func(t *testing.T, store *AssignmentStore, observed *Assignment) {
+				if _, applied, err := store.BeginTerminalReconciliationIfCurrent(t.Context(), observed, StatusCompleted, ""); err != nil || !applied {
+					t.Fatalf("begin reconciliation applied=%v error=%v", applied, err)
+				}
+				if _, err := store.RecordClearLeasesReleased(t.Context(), observed.BeadID); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := store.RecordTerminalClaimReleased(t.Context(), observed.BeadID); err != nil {
+					t.Fatal(err)
+				}
+				if err := store.CompleteTerminalReconciliation(t.Context(), observed.BeadID, StatusCompleted, ""); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "failed", status: StatusFailed,
+			apply: func(t *testing.T, store *AssignmentStore, observed *Assignment) {
+				if err := store.MarkFailed(observed.BeadID, "tracker outcome failed"); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	}
+	workloads := []struct {
+		name     string
+		status   AssignmentStatus
+		physical string
+	}{
+		{name: "no_live_pane_evidence"},
+		{name: "claimed_work_on_same_pane", status: StatusClaimed, physical: "%34"},
+		{name: "pending_work_on_same_pane", status: StatusAssigned, physical: "%34"},
+		{name: "working_on_same_pane", status: StatusWorking, physical: "%34"},
+		{name: "replacement_at_same_index", status: StatusWorking, physical: "%35"},
+	}
+	for _, transition := range transitions {
+		for _, workload := range workloads {
+			t.Run(transition.name+"/"+workload.name, func(t *testing.T) {
+				session := testSessionName(t, "terminal-availability")
+				store := NewStore(session)
+				observed := &Assignment{
+					BeadID: "bd-handed-off", BeadTitle: "Handed off twenty minutes ago",
+					Pane: 3, AgentType: "claude", AgentName: "OldAgent", Status: StatusWorking,
+					AssignedAt: time.Now().UTC().Add(-time.Hour), IdempotencyKey: "original-task",
+					OccupancyKey: "%34", DispatchTarget: "%34", DispatchState: DispatchSent,
+				}
+				store.Assignments[observed.BeadID] = cloneAssignment(observed)
+				if workload.status != "" {
+					store.Assignments["bd-next-task"] = &Assignment{
+						BeadID: "bd-next-task", Pane: 3, Status: workload.status,
+						AssignedAt: time.Now().UTC(), IdempotencyKey: "new-task",
+						OccupancyKey: workload.physical, DispatchTarget: workload.physical,
+					}
+				}
+				if err := store.Save(); err != nil {
+					t.Fatal(err)
+				}
+				snapshotEvents := collectAssignmentEvents(t, session)
+				transition.apply(t, store, observed)
+
+				wantEvent := events.WebhookBeadCompleted
+				if transition.status == StatusFailed {
+					wantEvent = events.WebhookBeadFailed
+				}
+				beadEvents := 0
+				for _, event := range snapshotEvents() {
+					if event.Type == events.WebhookAgentCompleted || event.Type == events.WebhookAgentIdle {
+						t.Errorf("tracker outcome fabricated live agent state: %+v", event)
+					}
+					if event.Type == wantEvent {
+						beadEvents++
+						if event.Pane != "%34" || event.Details["pane_index"] != "3" ||
+							event.Details["bead_id"] != observed.BeadID || event.Details["status"] != string(transition.status) {
+							t.Errorf("assignment outcome lost its historical identity: %+v", event)
+						}
+					}
+				}
+				if beadEvents != 1 {
+					t.Fatalf("got %d %s events, want one retained bead outcome", beadEvents, wantEvent)
+				}
+				if durable := mustLoadAssignment(t, session, observed.BeadID); durable.Status != transition.status {
+					t.Fatalf("terminal outcome was not persisted: %+v", durable)
+				}
+				if workload.status != "" {
+					if next := mustLoadAssignment(t, session, "bd-next-task"); next.Status != workload.status || next.OccupancyKey != workload.physical {
+						t.Fatalf("completion changed the subsequent assignment: %+v", next)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestSupersededAssignmentCompletionPublishesNoEvent(t *testing.T) {
+	store, observed := seedPaneContinuation(t)
+	current, applied, err := store.BeginPaneContinuation(t.Context(), observed, "event-owner-change")
+	if err != nil || !applied {
+		t.Fatalf("begin continuation applied=%v error=%v", applied, err)
+	}
+	current, applied, err = store.BindPaneContinuation(t.Context(), current, "event-owner-change", ReassignmentTarget{
+		Pane: 3, DispatchTarget: "%35", OccupancyKey: "%35",
+	})
+	if err != nil || !applied {
+		t.Fatalf("bind continuation applied=%v error=%v", applied, err)
+	}
+	if _, applied, err = store.CommitPaneContinuation(t.Context(), current, "event-owner-change"); err != nil || !applied {
+		t.Fatalf("commit continuation applied=%v error=%v", applied, err)
+	}
+	snapshotEvents := collectAssignmentEvents(t, store.SessionName)
+	if applied, err := store.MarkCompletedIfCurrent(t.Context(), observed); err != nil || applied {
+		t.Fatalf("stale physical owner completion applied=%v error=%v", applied, err)
+	}
+	if got := snapshotEvents(); len(got) != 0 {
+		t.Fatalf("stale completion published events for replacement pane: %+v", got)
+	}
+	if current := mustLoadAssignment(t, store.SessionName, observed.BeadID); current.Status != StatusWorking || current.OccupancyKey != "%35" {
+		t.Fatalf("stale completion changed the live assignment: %+v", current)
 	}
 }
 

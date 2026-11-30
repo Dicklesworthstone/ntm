@@ -488,9 +488,15 @@ func coordinationProblemAttentionEvent(kind string) AttentionEvent {
 func TestCheckAttentionConditions_LiveProducersSatisfyConflictAndContextHot(t *testing.T) {
 	_ = GetAttentionFeed()
 	oldFeed := PeekAttentionFeed()
-	feed := newWaitTestFeed(time.Hour)
+	store := newTestAttentionStore(t)
+	feed := NewAttentionFeed(AttentionFeedConfig{JournalSize: 100, RetentionPeriod: time.Hour}, WithAttentionStore(store))
 	SetAttentionFeed(feed)
 	defer SetAttentionFeed(oldFeed)
+	project := t.TempDir()
+	now := time.Now().UTC()
+	if err := store.UpsertRuntimeSession(&state.RuntimeSession{Name: "proj", ProjectPath: project, CollectedAt: now, StaleAfter: now.Add(time.Minute)}); err != nil {
+		t.Fatal(err)
+	}
 
 	oldUsage := contextPressureUsage
 	contextPressureUsage = func(string, []tmux.Pane) map[string]float64 {
@@ -504,16 +510,18 @@ func TestCheckAttentionConditions_LiveProducersSatisfyConflictAndContextHot(t *t
 		}
 	}
 
-	publishNormalizedAttentionSignals(feed, nil, "proj", &adapters.AggregatedSignals{
+	if err := publishNormalizedAttentionSignals(context.Background(), feed, store, project, &adapters.AggregatedSignals{
 		CollectedAt: time.Now().UTC(),
-		Coordination: &adapters.CoordinationSection{Problems: []adapters.CoordinationProblem{{
+		Coordination: &adapters.CoordinationSection{Available: true, ReservationsComplete: true, Problems: []adapters.CoordinationProblem{{
 			Kind:     "reservation_conflict",
 			Severity: "warning",
 			Summary:  "internal/robot/*.go <-> internal/robot/wait.go",
 			Agents:   []string{"BlueLake", "QuietSeal"},
 			Paths:    []string{"internal/robot/wait.go"},
 		}}},
-	})
+	}); err != nil {
+		t.Fatal(err)
+	}
 	reservation := checkAttentionConditions([]string{WaitConditionReservationConflict}, 0, "proj", "")
 	if reservation == nil || !reservation.Met {
 		t.Fatalf("reservation_conflict not met by the projection's conflict event: %#v", reservation)

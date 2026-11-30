@@ -19,6 +19,84 @@ import (
 
 const sampleJSONL = "{\"id\":\"ready\",\"status\":\"open\",\"issue_type\":\"task\"}\n"
 
+func TestLifecycleRecordsIncludeCustomStatusesClosedAndComments(t *testing.T) {
+	project := projectFixture(t, `{"id":"z","status":"closed","title":"Done","comments":[{"id":7,"author":"reviewer","text":"REVIEW FAIL","created_at":"2026-11-29T01:00:00Z"}]}
+{"id":"a","status":"batch_pending","title":"Review","updated_at":"2026-11-29T02:00:00Z"}
+`, false)
+	snapshot, err := Read(context.Background(), project, Policy{IncludeLifecycle: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := snapshot.LifecycleRecords()
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("lifecycle rows=%+v err=%v", rows, err)
+	}
+	if rows[0].ID != "a" || rows[0].Status != "batch_pending" || rows[1].Status != "closed" || len(rows[1].Comments) != 1 {
+		t.Fatalf("lifecycle data was narrowed to ready work: %+v", rows)
+	}
+	if got, err := rows[1].Comments[0].Key(); err != nil || got != "id:7" {
+		t.Fatalf("comment key=%q err=%v", got, err)
+	}
+	rows[1].Comments[0].Text = "changed by caller"
+	independent, err := snapshot.LifecycleRecords()
+	if err != nil || independent[1].Comments[0].Text != "REVIEW FAIL" {
+		t.Fatal("caller mutated source snapshot")
+	}
+}
+
+func TestLifecycleInvalidCommentsDoNotAlterEligibility(t *testing.T) {
+	for _, comments := range []string{`{"bad":"shape"}`, `[{"id":{},"text":"bad id"}]`, `[{"id":1},{"id":"1"}]`} {
+		project := projectFixture(t, `{"id":"ready","status":"open","comments":`+comments+`}`+"\n", false)
+		snapshot := readFixture(t, project)
+		observation, err := Read(context.Background(), project, Policy{IncludeLifecycle: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := observation.LifecycleRecords(); err == nil {
+			t.Fatalf("invalid comment source accepted: %s", comments)
+		}
+		if result := snapshot.Filter([]string{"ready"}, EligibilityPolicy{}); len(result.EligibleIDs) != 1 {
+			t.Fatalf("comment validation changed eligibility: %+v", result)
+		}
+	}
+}
+
+func TestLifecycleMetadataIsOptInForAuthorizationReads(t *testing.T) {
+	// These optional display fields were not interpreted by the authorization
+	// reader before attention observations were introduced. Their shape must
+	// still have no bearing on whether core tracker evidence can be read.
+	project := projectFixture(t, `{"id":"ready","status":"open","title":42,"updated_at":{"legacy":"shape"},"comments":[{"id":1,"text":"`+strings.Repeat("comment body ", 8192)+`"}]}`+"\n", false)
+	lean := readFixture(t, project)
+	if result := lean.Filter([]string{"ready"}, EligibilityPolicy{}); len(result.EligibleIDs) != 1 {
+		t.Fatalf("display metadata altered authorization: %+v", result)
+	}
+	if lean.issues["ready"].lifecycle != nil {
+		t.Fatal("ordinary authorization read retained unused lifecycle text")
+	}
+	if _, err := lean.LifecycleRecords(); err == nil {
+		t.Fatal("uncollected lifecycle fields were represented as authoritative empty comments")
+	}
+	if _, err := Read(context.Background(), project, Policy{IncludeLifecycle: true}); err == nil {
+		t.Fatal("explicit lifecycle observation accepted malformed display fields")
+	}
+	if err := Validate(context.Background(), lean.Identity); err != nil {
+		t.Fatalf("source revalidation started interpreting optional display fields: %v", err)
+	}
+}
+
+func TestLifecycleCommentIdentityPreservesLargeIDsAndIgnoresTextEdits(t *testing.T) {
+	comment := LifecycleComment{ID: json.RawMessage(`9007199254740993`), Author: "first", Text: "Original"}
+	key, err := comment.Key()
+	if err != nil || key != "id:9007199254740993" {
+		t.Fatalf("numeric comment identity lost precision: %q, %v", key, err)
+	}
+	comment.ID = json.RawMessage(`"9007199254740993"`)
+	comment.Author, comment.Text = "editor", "Edited"
+	if editedKey, err := comment.Key(); err != nil || editedKey != key {
+		t.Fatalf("comment edit or numeric/string encoding changed identity: %q, %v", editedKey, err)
+	}
+}
+
 func runGit(t *testing.T, project string, args ...string) string {
 	t.Helper()
 	cmd := exec.Command("git", append([]string{"-C", project}, args...)...)
@@ -215,7 +293,7 @@ func TestCancellationPreservesContextCause(t *testing.T) {
 	if _, err := Read(ctx, project, Policy{}); !errors.Is(err, context.Canceled) || errors.Is(err, ErrSourceChanged) {
 		t.Fatal(err)
 	}
-	if _, err := decodeIssues(ctx, []byte(sampleJSONL)); !errors.Is(err, context.Canceled) {
+	if _, err := decodeIssues(ctx, []byte(sampleJSONL), false); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
 }
@@ -251,7 +329,7 @@ func TestEligibilityFiltersAllExclusionsWithoutLeakingTaskText(t *testing.T) {
 		`{"id":"deferred","status":"open","defer_until":"2027-01-01T00:00:00Z"}`,
 		`{"id":"template","status":"open","is_template":true}`,
 	}, "\n")
-	rows, err := decodeIssues(context.Background(), []byte(data))
+	rows, err := decodeIssues(context.Background(), []byte(data), false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -301,7 +379,7 @@ func TestDependencyKindsMissingBlockersAndClosedDependencies(t *testing.T) {
 	for _, kind := range []string{"blocks", "conditional-blocks", "waits-for", ""} {
 		for _, status := range []string{"open", "in_progress", "blocked", "deferred", "closed", "tombstone"} {
 			data := fmtIssueDependency(kind, status)
-			rows, err := decodeIssues(context.Background(), []byte(data))
+			rows, err := decodeIssues(context.Background(), []byte(data), false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -312,7 +390,7 @@ func TestDependencyKindsMissingBlockersAndClosedDependencies(t *testing.T) {
 			}
 		}
 	}
-	rows, _ := decodeIssues(context.Background(), []byte(`{"id":"join","status":"open","dependencies":[{"depends_on_id":"absent","type":"blocks"}]}`))
+	rows, _ := decodeIssues(context.Background(), []byte(`{"id":"join","status":"open","dependencies":[{"depends_on_id":"absent","type":"blocks"}]}`), false)
 	got := (&Snapshot{issues: rows}).Filter([]string{"join"}, EligibilityPolicy{})
 	if got.ReasonCode != NoClaimableCode || !reflect.DeepEqual(got.Excluded[0].BlockedBy, []string{"absent"}) {
 		t.Fatal(got)
@@ -325,7 +403,7 @@ func fmtIssueDependency(kind, status string) string {
 }
 
 func TestMetadataDependenciesDoNotBlockAndExpiredDeferralIsReady(t *testing.T) {
-	rows, err := decodeIssues(context.Background(), []byte(`{"id":"task","status":" OPEN ","defer_until":"2000-01-01T00:00:00Z","dependencies":[{"depends_on_id":"parent","type":"parent-child"},{"depends_on_id":"related","type":"related"}]}`))
+	rows, err := decodeIssues(context.Background(), []byte(`{"id":"task","status":" OPEN ","defer_until":"2000-01-01T00:00:00Z","dependencies":[{"depends_on_id":"parent","type":"parent-child"},{"depends_on_id":"related","type":"related"}]}`), false)
 	if err != nil {
 		t.Fatal(err)
 	}

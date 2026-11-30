@@ -52,6 +52,64 @@ func execAttentionCLI(t *testing.T, args ...string) (string, error) {
 	return buf.String(), err
 }
 
+func TestAttentionCLIListSessionIncludesVerifiedProjectEvents(t *testing.T) {
+	t.Setenv("NTM_CONFIG", "")
+	store, sessionCursor := seedTestAttentionStore(t)
+	project, otherProject := t.TempDir(), t.TempDir()
+	now := time.Now().UTC()
+	if err := store.UpsertRuntimeSession(&state.RuntimeSession{
+		Name: "proj-alpha", ProjectPath: project, HealthStatus: state.HealthStatusHealthy,
+		CollectedAt: now, StaleAfter: now.Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var projectCursor int64
+	for _, fixture := range []struct {
+		summary string
+		session string
+		project string
+	}{
+		{summary: "same project mail", project: project},
+		{summary: "other project mail", project: otherProject},
+		{summary: "unattributed global mail"},
+		{summary: "sibling session mail", session: "proj-sibling", project: project},
+	} {
+		var details string
+		if fixture.project != "" {
+			raw, err := json.Marshal(map[string]string{"project_dir": fixture.project})
+			if err != nil {
+				t.Fatal(err)
+			}
+			details = string(raw)
+		}
+		cursor, err := store.AppendAttentionEvent(&state.StoredAttentionEvent{
+			Ts: now, SessionName: fixture.session, Category: "mail", EventType: "mail.ack_required",
+			Source: "test", Actionability: state.ActionabilityActionRequired, Severity: state.SeverityWarning,
+			Summary: fixture.summary, Details: details,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fixture.summary == "same project mail" {
+			projectCursor = cursor
+		}
+	}
+	out, err := execAttentionCLI(t, "list", "--session", "proj-alpha", "--robot")
+	if err != nil {
+		t.Fatalf("session attention list failed: %v\n%s", err, out)
+	}
+	var response AttentionListResponse
+	if err := json.Unmarshal([]byte(out), &response); err != nil {
+		t.Fatalf("decode session attention list: %v\n%s", err, out)
+	}
+	if !response.Success || response.Count != 2 || len(response.Items) != 2 {
+		t.Fatalf("session list must contain exact-session and verified-project events only: %+v", response)
+	}
+	if response.Items[0].Cursor != projectCursor || response.Items[0].Session != "" || response.Items[1].Cursor != sessionCursor {
+		t.Fatalf("session list lost project membership or newest-first order: %+v", response.Items)
+	}
+}
+
 func TestAttentionCLILifecycle_ListAckSnoozePinDismissRestore(t *testing.T) {
 	store, cursor := seedTestAttentionStore(t)
 	cursorRef := fmt.Sprintf("%d", cursor)

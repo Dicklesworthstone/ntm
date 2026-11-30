@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -1641,8 +1642,34 @@ func (s *Store) GetDegradedSources() ([]SourceHealth, error) {
 func (s *Store) AppendAttentionEvent(event *StoredAttentionEvent) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return appendAttentionEventExec(s.db, event)
+}
 
-	result, err := s.db.Exec(`
+// AppendAttentionEvent appends within the caller's observation transaction, so
+// an event and the baseline that produced it commit or roll back together.
+func (tx *Tx) AppendAttentionEvent(event *StoredAttentionEvent) (int64, error) {
+	return appendAttentionEventExec(tx.tx, event)
+}
+
+func appendAttentionEventExec(exec sqlExecer, event *StoredAttentionEvent) (int64, error) {
+	if event == nil {
+		return 0, fmt.Errorf("append attention event: nil event")
+	}
+	// Store canonical project identity so SQL tails and live scope matching
+	// agree even when a producer uses a symlink or a path containing "..".
+	var details map[string]json.RawMessage
+	if json.Unmarshal([]byte(event.Details), &details) == nil {
+		var project string
+		if json.Unmarshal(details["project_dir"], &project) == nil {
+			if canonical := CanonicalAttentionProject(project); canonical != "" && canonical != project {
+				details["project_dir"], _ = json.Marshal(canonical)
+				if encoded, err := json.Marshal(details); err == nil {
+					event.Details = string(encoded)
+				}
+			}
+		}
+	}
+	result, err := exec.Exec(`
 		INSERT INTO attention_events (
 			ts, session_name, pane, category, event_type, source,
 			actionability, severity, reason_code, summary, details, next_actions,
@@ -1662,6 +1689,47 @@ func (s *Store) AppendAttentionEvent(event *StoredAttentionEvent) (int64, error)
 		return 0, fmt.Errorf("get event cursor: %w", err)
 	}
 	return cursor, nil
+}
+
+// CanonicalAttentionProject accepts only absolute project identities. Resolve
+// symlinks before cleaning: link/.. need not refer to the link's parent.
+func CanonicalAttentionProject(projectDir string) string {
+	projectDir = strings.TrimSpace(projectDir)
+	if projectDir == "" || !filepath.IsAbs(projectDir) {
+		return ""
+	}
+	if realPath, err := filepath.EvalSymlinks(projectDir); err == nil {
+		return realPath
+	}
+	return filepath.Clean(projectDir)
+}
+
+// AppendAttentionEventDeduplicated enforces a cooldown in the same transaction
+// as the append. A process-local lookup cannot prevent two short-lived CLI
+// processes from publishing the same event concurrently.
+func (s *Store) AppendAttentionEventDeduplicated(event *StoredAttentionEvent, window time.Duration) (int64, bool, error) {
+	if event == nil {
+		return 0, false, fmt.Errorf("append attention event: nil event")
+	}
+	event.DedupKey = strings.TrimSpace(event.DedupKey)
+	var cursor int64
+	err := s.Transaction(func(tx *Tx) error {
+		if strings.TrimSpace(event.DedupKey) != "" && window > 0 {
+			var latest time.Time
+			err := tx.tx.QueryRow(`SELECT ts FROM attention_events
+				WHERE dedup_key = ? ORDER BY cursor DESC LIMIT 1`, event.DedupKey).Scan(&latest)
+			if err != nil && err != sql.ErrNoRows {
+				return fmt.Errorf("read attention cooldown: %w", err)
+			}
+			if err == nil && !latest.Before(event.Ts.Add(-window)) {
+				return nil
+			}
+		}
+		var err error
+		cursor, err = tx.AppendAttentionEvent(event)
+		return err
+	})
+	return cursor, cursor > 0 && err == nil, err
 }
 
 // GetAttentionEventsSince returns events with cursor > sinceCursor.
@@ -1707,7 +1775,8 @@ func (s *Store) GetAttentionEventsSince(sinceCursor int64, limit int) ([]StoredA
 
 // GetRecentAttentionEvents returns up to limit newest non-expired attention
 // events ordered by cursor DESC, optionally scoped to sessionName.
-func (s *Store) GetRecentAttentionEvents(limit int, sessionName string) ([]StoredAttentionEvent, error) {
+func (s *Store) GetRecentAttentionEvents(limit int, sessionName, projectDir string) ([]StoredAttentionEvent, error) {
+	projectDir = CanonicalAttentionProject(projectDir)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -1726,10 +1795,11 @@ func (s *Store) GetRecentAttentionEvents(limit int, sessionName string) ([]Store
 				summary, COALESCE(details, ''), COALESCE(next_actions, ''),
 				COALESCE(dedup_key, ''), dedup_count, expires_at
 			FROM attention_events
-			WHERE session_name = ?
+			WHERE (session_name = ? OR (COALESCE(session_name, '') = '' AND ? <> ''
+				AND CASE WHEN json_valid(details) THEN json_extract(details, '$.project_dir') ELSE '' END = ?))
 			  AND (expires_at IS NULL OR expires_at >= datetime('now'))
 			ORDER BY cursor DESC
-			LIMIT ?`, sessionName, limit)
+			LIMIT ?`, sessionName, projectDir, projectDir, limit)
 	} else {
 		rows, err = s.db.Query(`
 			SELECT cursor, ts, COALESCE(session_name, ''), COALESCE(pane, ''),

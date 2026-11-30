@@ -3,6 +3,7 @@
 package robot
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -259,7 +260,7 @@ func (j *AttentionJournal) Replay(sinceCursor int64, limit int) ([]AttentionEven
 
 // ReplayRecent returns up to limit newest retained events with cursor >= minCursor,
 // optionally filtered by session, in ascending cursor order.
-func (j *AttentionJournal) ReplayRecent(minCursor int64, limit int, session string) ([]AttentionEvent, int64) {
+func (j *AttentionJournal) ReplayRecent(minCursor int64, limit int, scope AttentionScope) ([]AttentionEvent, int64) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 
@@ -276,7 +277,7 @@ func (j *AttentionJournal) ReplayRecent(minCursor int64, limit int, session stri
 		if ev.Cursor < minCursor {
 			break
 		}
-		if session != "" && ev.Session != session {
+		if !scope.Matches(ev) {
 			continue
 		}
 		events = append(events, cloneAttentionEvent(ev))
@@ -448,6 +449,7 @@ type AttentionFeed struct {
 	drainingEvents      bool
 	dedupMu             sync.Mutex
 	recentDedup         map[string]attentionDedupEntry
+	observations        map[string]state.AttentionObservation
 
 	subMu     sync.RWMutex
 	subNextID atomic.Uint64
@@ -528,12 +530,13 @@ func NewAttentionFeed(config AttentionFeedConfig, opts ...AttentionFeedOption) *
 	}
 
 	feed := &AttentionFeed{
-		config:      config,
-		cursor:      NewCursorAllocator(),
-		journal:     NewAttentionJournal(config.JournalSize, config.RetentionPeriod),
-		recentDedup: make(map[string]attentionDedupEntry),
-		subs:        make(map[uint64]subscription),
-		stopCh:      make(chan struct{}),
+		config:       config,
+		cursor:       NewCursorAllocator(),
+		journal:      NewAttentionJournal(config.JournalSize, config.RetentionPeriod),
+		recentDedup:  make(map[string]attentionDedupEntry),
+		observations: make(map[string]state.AttentionObservation),
+		subs:         make(map[uint64]subscription),
+		stopCh:       make(chan struct{}),
 	}
 
 	// Apply options
@@ -566,6 +569,18 @@ func (f *AttentionFeed) enqueuePendingEventLocked(event AttentionEvent) bool {
 // The caller provides an event without a cursor; this method assigns one.
 // When a store is configured, events are persisted to SQLite for durability.
 func (f *AttentionFeed) Append(event AttentionEvent) AttentionEvent {
+	appended, _ := f.appendEvent(event, false)
+	return appended
+}
+
+// AppendDurable returns a persistence error without consuming the event. Live
+// observers use it so a failed write cannot advance their transition baseline.
+func (f *AttentionFeed) AppendDurable(event AttentionEvent) (AttentionEvent, error) {
+	return f.appendEvent(event, true)
+}
+
+func (f *AttentionFeed) appendEvent(event AttentionEvent, requireDurable bool) (AttentionEvent, error) {
+	event = normalizeAttentionEventProject(event)
 	event.NextActions = sanitizeNextActions(event.NextActions)
 
 	// Ensure timestamp if not set
@@ -574,6 +589,10 @@ func (f *AttentionFeed) Append(event AttentionEvent) AttentionEvent {
 	}
 
 	f.appendMu.Lock()
+	if requireDurable && (f.store == nil || f.ephemeralFromCursor.Load() != 0) {
+		f.appendMu.Unlock()
+		return AttentionEvent{}, fmt.Errorf("durable attention store unavailable")
+	}
 
 	// Persist to store if available (store assigns cursor via AUTOINCREMENT).
 	// If a store write fails once, switch new events to journal-only mode so
@@ -585,6 +604,10 @@ func (f *AttentionFeed) Append(event AttentionEvent) AttentionEvent {
 			event.Cursor = cursor
 			f.cursor.counter.Store(cursor)
 		} else {
+			if requireDurable {
+				f.appendMu.Unlock()
+				return AttentionEvent{}, fmt.Errorf("persist attention event: %w", err)
+			}
 			event.Cursor = f.cursor.Next()
 			f.ephemeralFromCursor.CompareAndSwap(0, event.Cursor)
 		}
@@ -604,6 +627,133 @@ func (f *AttentionFeed) Append(event AttentionEvent) AttentionEvent {
 		f.drainPendingEvents()
 	}
 
+	return event, nil
+}
+
+// PublishObservation publishes a source delta and its new baseline as one
+// durable operation. Keeping the feed lock across the commit and notification
+// prevents a concurrent local append from delivering a later cursor first.
+func (f *AttentionFeed) PublishObservation(ctx context.Context, observation *state.AttentionObservation, diff func([]byte) ([]state.StoredAttentionEvent, error)) ([]AttentionEvent, error) {
+	if ctx == nil || observation == nil || diff == nil || observation.Scope == "" || observation.Revision == "" || observation.ObservedAt.IsZero() || len(observation.Payload) == 0 || len(observation.Payload) > state.MaxAttentionObservationBytes {
+		return nil, fmt.Errorf("invalid attention observation")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	f.appendMu.Lock()
+	var stored []state.StoredAttentionEvent
+	var err error
+	if f.store != nil {
+		type observationStore interface {
+			PublishAttentionObservation(context.Context, *state.AttentionObservation, func([]byte) ([]state.StoredAttentionEvent, error)) ([]state.StoredAttentionEvent, error)
+		}
+		store, ok := f.store.(observationStore)
+		if !ok || f.ephemeralFromCursor.Load() != 0 {
+			f.appendMu.Unlock()
+			return nil, fmt.Errorf("durable attention observations unavailable")
+		}
+		stored, err = store.PublishAttentionObservation(ctx, observation, diff)
+	} else {
+		previous, exists := f.observations[observation.Scope]
+		if exists && !observation.ObservedAt.After(previous.ObservedAt) {
+			f.appendMu.Unlock()
+			return nil, nil
+		}
+		sameSource := exists && previous.ProjectDir == observation.ProjectDir && previous.SourcePath == observation.SourcePath
+		if !sameSource || previous.Revision != observation.Revision {
+			var payload []byte
+			if sameSource {
+				payload = append([]byte(nil), previous.Payload...)
+			}
+			stored, err = diff(payload)
+		}
+		if err == nil {
+			err = ctx.Err()
+		}
+		if err == nil {
+			snapshot := *observation
+			snapshot.Payload = append([]byte(nil), observation.Payload...)
+			f.observations[observation.Scope] = snapshot
+			for i := range stored {
+				stored[i].Cursor = f.cursor.Next()
+			}
+		}
+	}
+	if err != nil {
+		f.appendMu.Unlock()
+		return nil, err
+	}
+	appended := make([]AttentionEvent, 0, len(stored))
+	startDrain := false
+	for _, row := range stored {
+		event := attentionEventFromStored(row)
+		f.cursor.AdvanceTo(event.Cursor)
+		f.journal.Append(event)
+		if f.enqueuePendingEventLocked(event) {
+			startDrain = true
+		}
+		appended = append(appended, event)
+	}
+	f.appendMu.Unlock()
+	if startDrain {
+		f.drainPendingEvents()
+	}
+	return appended, nil
+}
+
+// AttentionScope includes a session and project-wide events for its verified
+// project. An empty event session alone is never evidence of project membership.
+type AttentionScope struct {
+	Session    string
+	ProjectDir string
+}
+
+// Scope resolves project membership from the same durable runtime store as the
+// feed. Unknown sessions remain exact-session-only rather than seeing all mail.
+func (f *AttentionFeed) Scope(session string) AttentionScope {
+	if f == nil {
+		return AttentionScope{Session: strings.TrimSpace(session)}
+	}
+	return ResolveAttentionScope(f.store, session)
+}
+
+// ResolveAttentionScope also serves commands that open a store without a feed.
+func ResolveAttentionScope(attentionStore AttentionStore, session string) AttentionScope {
+	scope := AttentionScope{Session: strings.TrimSpace(session)}
+	if scope.Session == "" || attentionStore == nil {
+		return scope
+	}
+	type sessionStore interface {
+		GetRuntimeSession(string) (*state.RuntimeSession, error)
+	}
+	if store, ok := attentionStore.(sessionStore); ok {
+		if row, err := store.GetRuntimeSession(scope.Session); err == nil && row != nil {
+			scope.ProjectDir = canonicalAttentionProject(row.ProjectPath)
+		}
+	}
+	return scope
+}
+
+// Matches uses exact session identity for session events and canonical project
+// identity for project events. Unattributed legacy global events stay global.
+func (scope AttentionScope) Matches(event AttentionEvent) bool {
+	if scope.Session == "" || event.Session == scope.Session {
+		return true
+	}
+	return event.Session == "" && scope.ProjectDir != "" &&
+		canonicalAttentionProject(attentionStringDetail(event.Details, "project_dir")) == scope.ProjectDir
+}
+
+func canonicalAttentionProject(projectDir string) string {
+	return state.CanonicalAttentionProject(projectDir)
+}
+
+func normalizeAttentionEventProject(event AttentionEvent) AttentionEvent {
+	project := attentionStringDetail(event.Details, "project_dir")
+	if canonical := canonicalAttentionProject(project); canonical != "" && canonical != project {
+		event.Details = cloneAnyMap(event.Details)
+		event.Details["project_dir"] = canonical
+	}
 	return event
 }
 
@@ -625,6 +775,7 @@ func (f *AttentionFeed) Append(event AttentionEvent) AttentionEvent {
 // already was: no skipped events, no re-replay, and the sequence a subscriber
 // observes stays monotonic.
 func (f *AttentionFeed) PublishEphemeral(event AttentionEvent) AttentionEvent {
+	event = normalizeAttentionEventProject(event)
 	event.NextActions = sanitizeNextActions(event.NextActions)
 
 	if event.Ts == "" {
@@ -644,15 +795,18 @@ func (f *AttentionFeed) PublishEphemeral(event AttentionEvent) AttentionEvent {
 }
 
 func (f *AttentionFeed) appendDeduplicated(event AttentionEvent, window time.Duration) (AttentionEvent, bool) {
+	event = normalizeAttentionEventProject(event)
 	key := strings.TrimSpace(event.DedupKey)
 	if key == "" || window <= 0 {
 		return f.Append(event), true
 	}
+	event.DedupKey = key
 
 	ts := parseAttentionEventTime(event.Ts)
 	if ts.IsZero() {
 		ts = time.Now().UTC()
 	}
+	event.Ts = ts.Format(time.RFC3339Nano)
 	cutoff := ts.Add(-window)
 
 	f.dedupMu.Lock()
@@ -677,6 +831,51 @@ func (f *AttentionFeed) appendDeduplicated(event AttentionEvent, window time.Dur
 	}
 	if entry, ok := f.recentDedup[key]; ok && entry.suppressedCount > 0 {
 		event = annotateAttentionDedupResurfacing(event, window, entry)
+	}
+	// SQLite serializes lookup and append across process lifetimes. Keep the
+	// in-process recurrence accounting above for digest explanations, but only
+	// record a surfaced baseline once the durable append actually succeeds.
+	type deduplicatingStore interface {
+		AppendAttentionEventDeduplicated(*state.StoredAttentionEvent, time.Duration) (int64, bool, error)
+	}
+	if store, ok := f.store.(deduplicatingStore); ok {
+		f.appendMu.Lock()
+		// This check must be under appendMu: a concurrent Append may have
+		// crossed into journal-only mode while this publisher waited.
+		if f.ephemeralFromCursor.Load() == 0 {
+			event.NextActions = sanitizeNextActions(event.NextActions)
+			stored := attentionEventToStored(event, f.config.RetentionPeriod)
+			cursor, appended, err := store.AppendAttentionEventDeduplicated(&stored, window)
+			if err == nil {
+				startDrain := false
+				if appended {
+					event.Cursor = cursor
+					f.recentDedup[key] = attentionDedupEntry{surfacedAt: ts}
+					f.cursor.AdvanceTo(cursor)
+					f.journal.Append(event)
+					startDrain = f.enqueuePendingEventLocked(event)
+				} else {
+					entry := f.recentDedup[key]
+					if entry.suppressedCount == 0 {
+						entry.suppressedSince = ts
+					}
+					entry.suppressedCount++
+					entry.lastSuppressedAt = ts
+					f.recentDedup[key] = entry
+				}
+				f.appendMu.Unlock()
+				f.dedupMu.Unlock()
+				if startDrain {
+					f.drainPendingEvents()
+				}
+				if !appended {
+					return AttentionEvent{}, false
+				}
+				return event, true
+			}
+			log.Printf("attention cooldown persistence failed: %v", err)
+		}
+		f.appendMu.Unlock()
 	}
 	f.recentDedup[key] = attentionDedupEntry{surfacedAt: ts}
 	f.dedupMu.Unlock()
@@ -1022,9 +1221,10 @@ func (f *AttentionFeed) ReplayRecent(limit int, session string) ([]AttentionEven
 		limit = 100
 	}
 	session = strings.TrimSpace(session)
+	scope := f.Scope(session)
 	if f.store != nil {
 		type recentAttentionStore interface {
-			GetRecentAttentionEvents(limit int, sessionName string) ([]state.StoredAttentionEvent, error)
+			GetRecentAttentionEvents(limit int, sessionName, projectDir string) ([]state.StoredAttentionEvent, error)
 		}
 		window, err := f.store.GetAttentionReplayWindow()
 		if err == nil {
@@ -1034,7 +1234,7 @@ func (f *AttentionFeed) ReplayRecent(limit int, session string) ([]AttentionEven
 				queryErr  error
 			)
 			if rs, ok := f.store.(recentAttentionStore); ok {
-				storedDesc, err := rs.GetRecentAttentionEvents(limit, session)
+				storedDesc, err := rs.GetRecentAttentionEvents(limit, session, scope.ProjectDir)
 				queryErr = err
 				if queryErr == nil {
 					for i, j := 0, len(storedDesc)-1; i < j; i, j = i+1, j-1 {
@@ -1047,7 +1247,7 @@ func (f *AttentionFeed) ReplayRecent(limit int, session string) ([]AttentionEven
 				queryErr = err
 				if queryErr == nil {
 					for _, ev := range allStored {
-						if session != "" && ev.SessionName != session {
+						if !scope.Matches(attentionEventFromStored(ev)) {
 							continue
 						}
 						storedAsc = append(storedAsc, ev)
@@ -1063,7 +1263,7 @@ func (f *AttentionFeed) ReplayRecent(limit int, session string) ([]AttentionEven
 			events := f.hydrateStoredAttentionEvents(storedAsc)
 			newestCursor := maxCursor(window.NewestCursor, f.cursor.Current())
 			if tailStart := f.ephemeralFromCursor.Load(); tailStart > 0 {
-				tail, journalCursor := f.journal.ReplayRecent(tailStart, limit, session)
+				tail, journalCursor := f.journal.ReplayRecent(tailStart, limit, scope)
 				if len(tail) > 0 {
 					events = append(events, f.hydrateReplayEvents(tail)...)
 					if len(events) > limit {
@@ -1079,7 +1279,7 @@ func (f *AttentionFeed) ReplayRecent(limit int, session string) ([]AttentionEven
 		}
 	}
 
-	recent, newestCursor := f.journal.ReplayRecent(0, limit, session)
+	recent, newestCursor := f.journal.ReplayRecent(0, limit, scope)
 	events := f.hydrateReplayEvents(recent)
 	return events, newestCursor, nil
 }
@@ -1239,6 +1439,7 @@ func (f *AttentionFeed) Stats() JournalStats {
 // events before they are surfaced to operator-facing commands.
 type AttentionDigestOptions struct {
 	Session             string
+	ProjectDir          string
 	Categories          []EventCategory
 	Types               []EventType
 	ExcludeTypes        []EventType
@@ -1345,6 +1546,7 @@ func DefaultAttentionDigestOptions() AttentionDigestOptions {
 // sinceCursor. It reuses replay cursor semantics so callers can chain digest
 // calls without inventing a second cursor model.
 func (f *AttentionFeed) Digest(sinceCursor int64, opts AttentionDigestOptions) (*AttentionDigest, error) {
+	opts.ProjectDir = f.Scope(opts.Session).ProjectDir
 	limit := f.Stats().Count
 	if limit < 1 {
 		limit = 1
@@ -1449,7 +1651,7 @@ func normalizeAttentionDigestOptions(opts AttentionDigestOptions) AttentionDiges
 }
 
 func matchesAttentionDigestFilters(event AttentionEvent, opts AttentionDigestOptions) bool {
-	if opts.Session != "" && event.Session != opts.Session {
+	if !(AttentionScope{Session: opts.Session, ProjectDir: opts.ProjectDir}).Matches(event) {
 		return false
 	}
 	if len(opts.Categories) > 0 {
@@ -2218,6 +2420,7 @@ func (f *AttentionFeed) PublishMailPending(projectKey, from, to, subject string,
 		Summary:       fmt.Sprintf("New mail from %s: %s", from, subject),
 		Details: map[string]any{
 			"project_key": projectKey,
+			"project_dir": canonicalAttentionProject(projectKey),
 			"from":        from,
 			"to":          to,
 			"subject":     subject,
@@ -2241,6 +2444,7 @@ func (f *AttentionFeed) PublishMailAckRequired(projectKey, from, to, subject str
 		Summary:       fmt.Sprintf("Ack required from %s: %s", from, subject),
 		Details: map[string]any{
 			"project_key":  projectKey,
+			"project_dir":  canonicalAttentionProject(projectKey),
 			"from":         from,
 			"to":           to,
 			"subject":      subject,
@@ -2573,7 +2777,7 @@ func NewBeadEvent(eventType EventType, beadID, title string, details map[string]
 		actionability = ActionabilityInteresting
 		severity = SeverityInfo
 	case EventTypeBeadClosed:
-		actionability = ActionabilityBackground
+		actionability = ActionabilityInteresting
 		severity = SeverityInfo
 	}
 
@@ -2725,7 +2929,7 @@ func attentionFromBusStruct(base ntmevents.BaseEvent, source string, details map
 	return annotateAttentionSignal(AttentionEvent{
 		Ts:            attentionTimestamp(base.Timestamp).Format(time.RFC3339Nano),
 		Session:       base.Session,
-		Pane:          attentionPaneIndex(paneRef),
+		Pane:          attentionPaneIndexFromDetails(paneRef, details),
 		Category:      category,
 		Type:          eventType,
 		Source:        source,
@@ -2779,7 +2983,7 @@ func attentionFromWebhookEvent(event ntmevents.WebhookEvent) AttentionEvent {
 	case ntmevents.WebhookBeadAssigned:
 		return attentionFromBusStruct(base, "event_bus.webhook", details, EventCategoryBead, EventTypeBeadUpdated, ActionabilityInteresting, SeverityInfo, "bead assigned", attentionBeadActions(attentionBeadID(details), "Inspect bead details"))
 	case ntmevents.WebhookBeadCompleted:
-		return attentionFromBusStruct(base, "event_bus.webhook", details, EventCategoryBead, EventTypeBeadClosed, ActionabilityBackground, SeverityInfo, "bead completed", attentionBeadActions(attentionBeadID(details), "Inspect bead details"))
+		return attentionFromBusStruct(base, "event_bus.webhook", details, EventCategoryBead, EventTypeBeadClosed, ActionabilityInteresting, SeverityInfo, "bead completed", attentionBeadActions(attentionBeadID(details), "Inspect bead details"))
 	case ntmevents.WebhookBeadFailed:
 		return attentionFromBusStruct(base, "event_bus.webhook", details, EventCategoryAlert, EventTypeAlertWarning, ActionabilityActionRequired, SeverityError, "bead failed", attentionBeadActions(attentionBeadID(details), "Inspect the failed bead"))
 	default:
@@ -2789,10 +2993,9 @@ func attentionFromWebhookEvent(event ntmevents.WebhookEvent) AttentionEvent {
 
 func attentionPaneIndex(raw string) int {
 	pane := strings.TrimSpace(raw)
-	if pane == "" {
+	if pane == "" || strings.HasPrefix(pane, "%") {
 		return 0
 	}
-	pane = strings.TrimPrefix(pane, "%")
 	if dot := strings.LastIndex(pane, "."); dot >= 0 {
 		pane = pane[dot+1:]
 	}
@@ -2801,6 +3004,25 @@ func attentionPaneIndex(raw string) int {
 		return 0
 	}
 	return idx
+}
+
+func attentionPaneIndexFromDetails(paneRef string, details map[string]any) int {
+	// Physical tmux %IDs identify incarnations, not positions. Keep that ID in
+	// pane_ref but obtain the public pane index from the producer's metadata.
+	for _, source := range []map[string]any{details, attentionNestedDetails(details)} {
+		if raw, ok := source["pane_index"]; ok {
+			value := fmt.Sprint(raw)
+			if index, err := strconv.Atoi(value); err == nil && index >= 0 {
+				return index
+			}
+		}
+	}
+	return attentionPaneIndex(paneRef)
+}
+
+func attentionNestedDetails(details map[string]any) map[string]any {
+	nested, _ := details["details"].(map[string]any)
+	return nested
 }
 
 func attentionSummary(session, pane, action string) string {
@@ -3721,6 +3943,15 @@ func attentionEventToStored(event AttentionEvent, retention time.Duration) state
 		expiresAt = &expiry
 	}
 
+	// A physical pane reference does not encode its index. Persist an explicitly
+	// supplied nonzero index alongside it so replay preserves the live envelope.
+	if event.Pane > 0 && strings.HasPrefix(attentionEventPaneRef(event), "%") {
+		event.Details = cloneAnyMap(event.Details)
+		if event.Details == nil {
+			event.Details = make(map[string]any)
+		}
+		event.Details["pane_index"] = event.Pane
+	}
 	var details string
 	if len(event.Details) > 0 {
 		if raw, err := json.Marshal(event.Details); err == nil {
@@ -3781,13 +4012,7 @@ func attentionEventFromStored(event state.StoredAttentionEvent) AttentionEvent {
 	}
 	if trimmedPane := strings.TrimSpace(event.Pane); trimmedPane != "" {
 		result.paneRef = trimmedPane
-		if pane, err := strconv.Atoi(trimmedPane); err == nil {
-			result.Pane = pane
-		} else if _, after, ok := strings.Cut(trimmedPane, "."); ok {
-			if pane, err := strconv.Atoi(after); err == nil {
-				result.Pane = pane
-			}
-		}
+		result.Pane = attentionPaneIndexFromDetails(trimmedPane, result.Details)
 	}
 	if event.NextActions != "" {
 		var actions []NextAction

@@ -988,9 +988,10 @@ func checkAttentionConditionsWithFeedAndState(feed *AttentionFeed, conditions []
 
 	// Filter by session if specified
 	if session != "" {
+		scope := feed.Scope(session)
 		filtered := make([]AttentionEvent, 0)
 		for _, ev := range events {
-			if ev.Session == session {
+			if scope.Matches(ev) {
 				filtered = append(filtered, ev)
 			}
 		}

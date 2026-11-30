@@ -322,6 +322,7 @@ func BuildEventsOutput(opts EventsOptions) (EventsOutput, int) {
 	}
 
 	// Apply filters
+	opts.Feed = feed
 	filtered := filterEventsForRobot(events, opts)
 
 	// Determine if there are more events. This must be judged on the replayed
@@ -428,6 +429,14 @@ func filterEventsForRobot(events []AttentionEvent, opts EventsOptions) []Attenti
 	categorySet := toStringSetForEvents(opts.CategoryFilter)
 	actionabilitySet := toStringSetForEvents(opts.ActionabilityFilter)
 	severitySet := toStringSetForEvents(opts.SeverityFilter)
+	scope := AttentionScope{Session: opts.Session}
+	feed := opts.Feed
+	if feed == nil {
+		feed = PeekAttentionFeed()
+	}
+	if feed != nil {
+		scope = feed.Scope(opts.Session)
+	}
 
 	filtered := make([]AttentionEvent, 0, len(events))
 	for _, event := range events {
@@ -446,7 +455,7 @@ func filterEventsForRobot(events []AttentionEvent, opts EventsOptions) []Attenti
 		if len(severitySet) > 0 && !severitySet[string(event.Severity)] {
 			continue
 		}
-		if opts.Session != "" && event.Session != opts.Session {
+		if !scope.Matches(event) {
 			continue
 		}
 		filtered = append(filtered, event)
@@ -1432,6 +1441,7 @@ func GetAttention(opts AttentionQueryOptions) (*AttentionOutput, error) {
 	}
 
 	filtered := filterEventsForRobot(events, EventsOptions{
+		Feed:                feed,
 		SinceCursor:         opts.Cursor,
 		Limit:               limit,
 		Session:             strings.TrimSpace(opts.Session),

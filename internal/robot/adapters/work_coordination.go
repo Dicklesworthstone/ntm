@@ -107,6 +107,11 @@ type CoordinationSection struct {
 	Problems     []CoordinationProblem `json:"problems,omitempty"`
 	Available    bool                  `json:"available"`
 	Reason       string                `json:"reason,omitempty"`
+
+	// Completeness is collection authority for attention baselines. A partial
+	// summary remains useful for inspection but cannot prove an item disappeared.
+	MailComplete         bool `json:"-"`
+	ReservationsComplete bool `json:"-"`
 }
 
 // MailSummary captures unread and pending coordination load.
@@ -210,7 +215,9 @@ type WorkInputs struct {
 // CoordinationInputs supplies raw coordination data to NormalizeCoordination.
 type CoordinationInputs struct {
 	InboxByAgent              map[string][]agentmail.InboxMessage
+	MailComplete              bool `json:"-"`
 	Reservations              []agentmail.FileReservation
+	ReservationsComplete      bool `json:"-"`
 	ReservationConflicts      []ReservationConflict
 	FileConflicts             []tracker.Conflict
 	Handoff                   *handoff.Handoff
@@ -443,14 +450,23 @@ func (a *WorkCoordinationAdapter) collectCoordination(ctx context.Context, now t
 		}
 		inboxes, timedOut := a.fetchInboxes(ctx, client, names)
 		inputs.InboxByAgent = inboxes
+		inputs.MailComplete = !timedOut && len(inboxes) == len(names)
 		if excluded > 0 {
 			inputs.Reason = fmt.Sprintf("agent mail inbox summary scoped to %d of %d registered agents", len(names), len(names)+excluded)
 		}
+		var inboxReason string
 		if timedOut {
 			// Partial results stay usable, but the section must say so: mail
 			// counts derived from a cut-short sweep are a floor, not a total.
-			inputs.Reason = fmt.Sprintf("%s; agent mail inbox enrichment timed out after %d of %d inboxes",
-				strings.TrimSpace(inputs.Reason), len(inboxes), len(names))
+			inboxReason = fmt.Sprintf("agent mail inbox enrichment timed out after %d of %d inboxes", len(inboxes), len(names))
+		} else if !inputs.MailComplete {
+			inboxReason = fmt.Sprintf("agent mail inbox enrichment incomplete: %d of %d inboxes read", len(inboxes), len(names))
+		}
+		if inboxReason != "" {
+			if inputs.Reason != "" {
+				inputs.Reason += "; "
+			}
+			inputs.Reason += inboxReason
 		}
 	}
 
@@ -459,6 +475,7 @@ func (a *WorkCoordinationAdapter) collectCoordination(ctx context.Context, now t
 	if reservations, err := client.ReadActiveReservations(ctx, a.config.ProjectDir); err == nil {
 		inputs.Reservations = reservations
 		inputs.ReservationConflicts = deriveReservationConflicts(reservations, now)
+		inputs.ReservationsComplete = true
 	}
 
 	return NormalizeCoordination(inputs)
@@ -628,6 +645,8 @@ func NormalizeWork(inputs WorkInputs) *WorkSection {
 // NormalizeCoordination converts coordination inputs into a shared projection section.
 func NormalizeCoordination(inputs CoordinationInputs) *CoordinationSection {
 	section := NewCoordinationSection()
+	section.MailComplete = inputs.MailComplete
+	section.ReservationsComplete = inputs.ReservationsComplete
 	now := inputs.Now
 	if now.IsZero() {
 		now = time.Now()
@@ -646,7 +665,7 @@ func NormalizeCoordination(inputs CoordinationInputs) *CoordinationSection {
 		mailBacklogThreshold = defaultMailBacklogThreshold
 	}
 
-	if len(inputs.InboxByAgent) > 0 {
+	if inputs.MailComplete || len(inputs.InboxByAgent) > 0 {
 		section.Mail, section.Threads = summarizeMail(inputs.InboxByAgent, now, threadStaleAfter)
 		section.Available = true
 	}
@@ -655,7 +674,7 @@ func NormalizeCoordination(inputs CoordinationInputs) *CoordinationSection {
 	if len(reservationConflicts) == 0 && len(inputs.Reservations) > 0 {
 		reservationConflicts = deriveReservationConflicts(inputs.Reservations, now)
 	}
-	if len(inputs.Reservations) > 0 || len(reservationConflicts) > 0 {
+	if inputs.ReservationsComplete || len(inputs.Reservations) > 0 || len(reservationConflicts) > 0 {
 		section.Reservations = summarizeReservations(inputs.Reservations, reservationConflicts, now, reservationExpiringWithin)
 		section.Available = true
 	}

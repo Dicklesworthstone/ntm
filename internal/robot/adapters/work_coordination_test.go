@@ -280,6 +280,9 @@ func TestNormalizeCoordination(t *testing.T) {
 	if !section.Available {
 		t.Fatal("expected coordination section to be available")
 	}
+	if section.MailComplete || section.ReservationsComplete {
+		t.Fatal("nonempty input data must not imply that either source was read completely")
+	}
 	if section.Mail == nil || section.Mail.TotalUnread != 2 || section.Mail.UrgentUnread != 1 || section.Mail.PendingAck != 1 {
 		t.Fatalf("unexpected mail summary: %+v", section.Mail)
 	}
