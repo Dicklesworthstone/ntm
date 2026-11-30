@@ -797,7 +797,16 @@ func (p *parserImpl) detectError(output string, agentType AgentType) bool {
 			return false
 		}
 		return matchAny(recentOutput, codErrorPatterns)
-	case AgentTypeGemini, AgentTypeAntigravity:
+	case AgentTypeAntigravity:
+		if liveTail, foreground := AntigravityLiveWorkTail(output, 0); liveTail != "" {
+			if foreground {
+				return matchAny(util.GetLastNLines(trimTrailingBlankLines(liveTail), 10), gmiErrorPatterns)
+			}
+			outside := AntigravityOutputOutsideToolResults(output)
+			return matchAny(util.GetLastNLines(trimTrailingBlankLines(outside), 10), gmiErrorPatterns)
+		}
+		return matchAny(recentOutput, gmiErrorPatterns)
+	case AgentTypeGemini:
 		return matchAny(recentOutput, gmiErrorPatterns)
 	case AgentTypeCursor:
 		return matchAny(recentOutput, cursorErrorPatterns)

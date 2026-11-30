@@ -425,11 +425,20 @@ func BackgroundJobCount(output string, agentType AgentType, paneWidth int) int {
 		}
 	}
 	// Multiple mode rows can survive a redraw. Ignore counts from earlier
-	// renders, but allow a separate management row beside the current mode.
+	// renders, but allow a separate management row beside the current mode and
+	// a standalone "? for shortcuts" hint line directly beneath a "⏵⏵" mode row.
 	if agentType == AgentTypeClaudeCode {
 		if modes := claudeModeFooterRe.FindAllStringIndex(tail, -1); len(modes) > 0 {
 			if len(modes) > 1 {
-				tail = tail[modes[len(modes)-1][0]:]
+				start := modes[len(modes)-1][0]
+				lastRow := strings.TrimSpace(tail[modes[len(modes)-1][0]:modes[len(modes)-1][1]])
+				prevRow := strings.TrimSpace(tail[modes[len(modes)-2][0]:modes[len(modes)-2][1]])
+				between := strings.TrimSpace(tail[modes[len(modes)-2][1]:modes[len(modes)-1][0]])
+				if lastRow == "? for shortcuts" && between == "" &&
+					(strings.HasPrefix(prevRow, "⏵⏵") || strings.HasPrefix(prevRow, "▶▶")) {
+					start = modes[len(modes)-2][0]
+				}
+				tail = tail[start:]
 			}
 			summaryCount = 0
 		}
@@ -499,6 +508,32 @@ func AntigravityLiveWorkTail(output string, paneWidth int) (tail string, foregro
 		}
 	}
 	return "", false
+}
+
+// AntigravityOutputOutsideToolResults strips completed Antigravity tool cells
+// ("● Ran ..." and their indented output lines) while preserving ownerless text
+// so a real provider error above a background-task footer still blocks the pane
+// while routine tool failures do not override live background work (#389, #394).
+func AntigravityOutputOutsideToolResults(content string) string {
+	clean := stripANSICodes(strings.ReplaceAll(content, "\r\n", "\n"))
+	lines := strings.Split(clean, "\n")
+	inTool := false
+	for i, line := range lines {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		if strings.HasPrefix(strings.TrimSpace(line), "● Ran ") {
+			inTool = true
+			lines[i] = ""
+			continue
+		}
+		if inTool && (line[0] == ' ' || line[0] == '\t') {
+			lines[i] = ""
+			continue
+		}
+		inTool = false
+	}
+	return strings.Join(lines, "\n")
 }
 
 // Cursor (cursor) patterns.

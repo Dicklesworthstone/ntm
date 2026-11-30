@@ -533,27 +533,78 @@ func TestAccountFailoverMonitorRetriesTransientProofWithoutBurningCooldown(t *te
 
 func TestAccountFailoverMonitorDefersOwnedJobsWithoutBurningCooldown(t *testing.T) {
 	t.Parallel()
-	f := newAccountRecoveryFixture(t, 1)
-	paneID := f.paneIDs[0]
-	pane := f.panes[paneID]
-	pane.Type = "claude" // Stored metadata may use a provider alias.
-	f.panes[paneID] = pane
-	f.captures[paneID] = limitedCapture + "⏵⏵ bypass permissions on · 1 shell, 1 monitor · ↓ to manage\n"
+	// Full AccountFailoverMonitor recovery lifecycle with Claude alias.
+	t.Run("claude_full_recovery", func(t *testing.T) {
+		t.Parallel()
+		f := newAccountRecoveryFixture(t, 1)
+		paneID := f.paneIDs[0]
+		pane := f.panes[paneID]
+		pane.Type = "claude" // Stored metadata may use a provider alias.
+		f.panes[paneID] = pane
+		f.captures[paneID] = limitedCapture + "⏵⏵ bypass permissions on · 1 shell, 1 monitor · ↓ to manage\n"
 
-	decisions := f.monitor.RunOnce(t.Context())
-	if len(decisions) != 1 || decisions[0].DeclineReason != "working" || f.activated != 0 || f.respawned != 0 || f.queried != 0 {
-		t.Fatalf("owned jobs reached account recovery: decisions=%+v activated=%d respawned=%d queried=%d", decisions, f.activated, f.respawned, f.queried)
-	}
-	if !f.provider.AttemptAt.IsZero() || f.provider.Account != "" {
-		t.Fatalf("owned-job refusal wrote a provider attempt: %+v", f.provider)
-	}
+		decisions := f.monitor.RunOnce(t.Context())
+		if len(decisions) != 1 || decisions[0].DeclineReason != "working" || f.activated != 0 || f.respawned != 0 || f.queried != 0 {
+			t.Fatalf("owned jobs reached account recovery: decisions=%+v activated=%d respawned=%d queried=%d", decisions, f.activated, f.respawned, f.queried)
+		}
+		if !f.provider.AttemptAt.IsZero() || f.provider.Account != "" {
+			t.Fatalf("owned-job refusal wrote a provider attempt: %+v", f.provider)
+		}
 
-	// The newest footer clears the jobs, but the provider remains limited.
-	// Recovery must be eligible immediately, without waiting out a cooldown.
-	f.captures[paneID] += "⏵⏵ bypass permissions on\n"
-	decisions = f.monitor.RunOnce(t.Context())
-	if len(decisions) != 1 || !decisions[0].ConversationRecovered || !decisions[0].AccountActivated || f.activated != 1 || f.respawned != 1 {
-		t.Fatalf("finished jobs did not release account recovery: decisions=%+v activated=%d respawned=%d", decisions, f.activated, f.respawned)
+		// The newest footer clears the jobs, but the provider remains limited.
+		// Recovery must be eligible immediately, without waiting out a cooldown.
+		f.captures[paneID] += "⏵⏵ bypass permissions on\n"
+		decisions = f.monitor.RunOnce(t.Context())
+		if len(decisions) != 1 || !decisions[0].ConversationRecovered || !decisions[0].AccountActivated || f.activated != 1 || f.respawned != 1 {
+			t.Fatalf("finished jobs did not release account recovery: decisions=%+v activated=%d respawned=%d", decisions, f.activated, f.respawned)
+		}
+	})
+
+	// Multi-provider owned-job deferral & immediate recovery for Codex and Antigravity.
+	for _, tc := range []struct {
+		name        string
+		provider    string
+		paneTitle   string
+		agentType   tmux.AgentType
+		busyFooter  string
+		clearFooter string
+	}{
+		{
+			name:        "codex",
+			provider:    "openai",
+			paneTitle:   "fosess__cod_1",
+			agentType:   "codex",
+			busyFooter:  "• Estimating brief wait time (5m 41s • esc to interrupt) · 2 background terminals ru…\n› Ask Codex to do anything\n",
+			clearFooter: "› Ask Codex to do anything\n? for shortcuts\n",
+		},
+		{
+			name:        "antigravity",
+			provider:    "antigravity",
+			paneTitle:   "fosess__agy_1",
+			agentType:   "antigravity",
+			busyFooter:  ">\n? for shortcuts   auto · Gemini 4 Neon · xhigh · 1 task(s) · /tasks\n",
+			clearFooter: ">\n? for shortcuts   auto · Gemini 4 Neon · xhigh\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			paneID := testPaneID(t)
+			pane := foPane(paneID, tc.paneTitle)
+			pane.Type = tc.agentType
+			captures := map[string]string{paneID: limitedCapture + tc.busyFooter}
+			env := newFailoverTestEnv(t, []string{tc.provider}, 30, []tmux.Pane{pane}, captures)
+
+			decisions := env.fc.runOnce(t.Context())
+			if len(decisions) != 1 || decisions[0].DeclineReason != "working" || len(env.switched) != 0 || len(env.queried) != 0 {
+				t.Fatalf("owned jobs reached failover for %s: decisions=%+v switched=%v queried=%v", tc.name, decisions, env.switched, env.queried)
+			}
+
+			captures[paneID] = limitedCapture + tc.clearFooter
+			decisions = env.fc.runOnce(t.Context())
+			if len(decisions) != 1 || !decisions[0].AccountActivated || len(env.switched) != 1 {
+				t.Fatalf("cleared jobs did not release failover for %s: decisions=%+v switched=%v", tc.name, decisions, env.switched)
+			}
+		})
 	}
 }
 

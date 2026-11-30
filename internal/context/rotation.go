@@ -785,6 +785,9 @@ func rotationPromptReady(captured string, pane tmux.Pane) (bool, string) {
 	if working {
 		return false, "agent is still processing a turn"
 	}
+	if agent.BackgroundJobCount(captured, pane.Type.Canonical(), pane.Width) > 0 {
+		return false, "agent still has background jobs running"
+	}
 	parser := agent.NewParser()
 	canonicalType := pane.Type.Canonical()
 	commandType := agent.AgentType(filepath.Base(strings.TrimSpace(pane.Command))).Canonical()

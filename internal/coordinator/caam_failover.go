@@ -286,8 +286,10 @@ func newFailoverChecker(session, workDir string, caamCfg config.CAAMConfig) *fai
 		config:        fullConfig,
 		horizon:       horizon,
 		providers:     providers,
-		getPanes:      tmux.GetPanesContext,
-		capturePane:   tmux.CapturePaneOutputContext,
+		getPanes: tmux.GetPanesContext,
+		capturePane: func(ctx context.Context, target string, _ int) (string, error) {
+			return tmux.CapturePaneVisibleContext(ctx, target)
+		},
 		caamAvailable: rotator.IsAvailable,
 		listAccounts:  rotator.ListAccountsContext,
 		activateAccount: func(ctx context.Context, provider, account string, preflight swarm.AccountActivationPreflight) (*swarm.RotationRecord, error) {
@@ -609,6 +611,7 @@ func (fc *failoverChecker) observeRecoveryPane(ctx context.Context, expected tmu
 		return empty, "", err
 	}
 	found := false
+	observedWidth := expected.Width
 	for _, actual := range panes {
 		if actual.ID != expected.ID {
 			continue
@@ -616,6 +619,7 @@ func (fc *failoverChecker) observeRecoveryPane(ctx context.Context, expected tmu
 		if !sameRecoveryPane(expected, actual) {
 			return empty, "", errors.New("pane identity changed")
 		}
+		observedWidth = actual.Width
 		found = true
 	}
 	if !found {
@@ -652,7 +656,7 @@ func (fc *failoverChecker) observeRecoveryPane(ctx context.Context, expected tmu
 		return empty, "", err
 	}
 	detection := ratelimit.DetectRateLimitForAgent(captured, string(expected.Type.Canonical()))
-	if !detection.RateLimited || agentWorking(expected.Type.Canonical(), captured, expected.Width) {
+	if !detection.RateLimited || agentWorking(expected.Type.Canonical(), captured, observedWidth) {
 		return empty, "", errors.New("pane is no longer stalled at a rate limit")
 	}
 	if beyond, _ := resetBeyondHorizon(detection, fc.now(), fc.horizon); !beyond {

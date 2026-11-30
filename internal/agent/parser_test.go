@@ -1803,6 +1803,8 @@ func TestBackgroundJobCount(t *testing.T) {
 		{"new completion after mixed summary", "cc", mixedSummary + "\n✻ Worked for 13m 34s · done 5:09 AM\n  ⏵⏵ bypass permissions on (shift+tab to cycle)", 0},
 		{"stale management", "cc", management + "\n❯\n⏵⏵ bypass permissions on", 0},
 		{"clean footer after counted footer", "cc", management + "\n⏵⏵ bypass permissions on", 0},
+		{"counted mode footer followed by shortcut hint", "cc", "❯\n" + management + "\n? for shortcuts", 3},
+		{"clean mode redraw followed by shortcut hint clears jobs", "cc", "❯\n" + management + "\n⏵⏵ bypass permissions on\n? for shortcuts", 0},
 		{"management and shortcut rows", "cc", "❯\n1 shell · ↓ to manage\n? for shortcuts", 1},
 		{"codex terminal", "codex", "›\n1 background terminal running", 1},
 		{"codex terminal above composer", "cod", "1 background terminal running · /ps to view · /stop to close\n\n› follow up", 1},

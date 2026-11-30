@@ -1010,7 +1010,7 @@ func filterAntigravityToolOutputErrors(lib *PatternLibrary, matches []PatternMat
 		return matches
 	}
 	if !foreground {
-		current = antigravityOutputOutsideToolResults(content)
+		current = agent.AntigravityOutputOutsideToolResults(content)
 	}
 	currentErrors := make(map[string]bool)
 	for _, m := range lib.MatchByCategory(current, agentType, CategoryError) {
@@ -1026,30 +1026,6 @@ func filterAntigravityToolOutputErrors(lib *PatternLibrary, matches []PatternMat
 		out = append(out, m)
 	}
 	return out
-}
-
-// Antigravity prefixes completed tool cells with "● Ran" and indents their
-// output. Preserve ownerless text, including captures starting mid-cell, so
-// a real provider error above a background-task footer still blocks the pane.
-func antigravityOutputOutsideToolResults(content string) string {
-	lines := strings.Split(content, "\n")
-	inTool := false
-	for i, line := range lines {
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
-		if strings.HasPrefix(strings.TrimSpace(line), "● Ran ") {
-			inTool = true
-			lines[i] = ""
-			continue
-		}
-		if inTool && (line[0] == ' ' || line[0] == '\t') {
-			lines[i] = ""
-			continue
-		}
-		inTool = false
-	}
-	return strings.Join(lines, "\n")
 }
 
 // claudeFinishedTurnPattern names the idle evidence reconcileClaudeLiveness

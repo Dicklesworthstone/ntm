@@ -268,6 +268,16 @@ esac
 			wantJobs: 1, wantJobWait: true, wantWorking: true, wantObservation: "working", wantRecommend: string(agent.RecommendDoNotInterrupt), wantBasis: "background_job_footer",
 		},
 		{
+			name: "Antigravity failed tool cell above live background task stays DO_NOT_INTERRUPT", agentType: "agy", height: 8,
+			capture:  "● Ran 2 commands (1 failed)\n  Error: planted negative assertion failed\n>\n──────────────────────────────────────────────────\n" + agyModelFooter + " · 1 task(s) · /tasks",
+			wantJobs: 1, wantJobWait: true, wantWorking: true, wantObservation: "working", wantRecommend: string(agent.RecommendDoNotInterrupt), wantBasis: "background_job_footer",
+		},
+		{
+			name: "Antigravity ownerless provider error above background task remains ERROR_STATE", agentType: "agy", height: 6,
+			capture:  "Error: authentication failed\n>\n──────────────────────────────────────────────────\n" + agyModelFooter + " · 1 task(s) · /tasks",
+			wantJobs: 1, wantJobWait: true, wantWorking: true, wantObservation: "working", wantRecommend: string(agent.RecommendErrorState), wantBasis: "error_indicator",
+		},
+		{
 			name: "Antigravity clean model footer", agentType: "agy", height: 3,
 			capture:  ">\n? for shortcuts                                          auto · Gemini 4 Neon · xhigh",
 			wantIdle: true, wantDispatch: true, wantObservation: "idle", wantRecommend: string(agent.RecommendSafeToRestart),
