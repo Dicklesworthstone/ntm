@@ -1104,3 +1104,109 @@ func TestRESTPipelineInspectionDistinguishesSameSecondCompletions(t *testing.T) 
 		}
 	}
 }
+
+func TestServerStopDrainsBackgroundPipelineObservers(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	srv := New(Config{ProjectDir: root})
+	srv.wsHub = NewWSHub()
+
+	// Exercise the real shallow per-request execution views (pipelineExecutionServer
+	// and jobExecutionServer) so view cloning cannot drop shutdown tracking.
+	pipeView, err := srv.pipelineExecutionServer(context.Background())
+	if err != nil {
+		t.Fatalf("pipelineExecutionServer: %v", err)
+	}
+	jobView := srv.jobExecutionServer(CreateJobRequest{
+		Type:                JobTypePipelineRun,
+		executionProjectDir: root,
+	})
+
+	bgDir := filepath.Join(root, ".ntm", "pipelines", "background")
+	if err := os.MkdirAll(bgDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll(%s): %v", bgDir, err)
+	}
+
+	runID1 := pipeline.GenerateRunID()
+	owner1, err := pipeline.AcquireRunControl(context.Background(), root, runID1)
+	if err != nil {
+		t.Fatalf("AcquireRunControl 1: %v", err)
+	}
+	defer owner1.Close()
+	if err := os.WriteFile(filepath.Join(bgDir, runID1+".events"), nil, 0o600); err != nil {
+		t.Fatalf("create events 1: %v", err)
+	}
+
+	runID2 := pipeline.GenerateRunID()
+	owner2, err := pipeline.AcquireRunControl(context.Background(), root, runID2)
+	if err != nil {
+		t.Fatalf("AcquireRunControl 2: %v", err)
+	}
+	defer owner2.Close()
+	if err := os.WriteFile(filepath.Join(bgDir, runID2+".events"), nil, 0o600); err != nil {
+		t.Fatalf("create events 2: %v", err)
+	}
+
+	pipeView.startBackgroundPipelineObserver(root, runID1, "wf1", "sess1")
+	jobView.startBackgroundPipelineObserver(root, runID2, "wf2", "sess2")
+	// Give both observers a moment to open their .events FDs and enter the poll loop.
+	time.Sleep(50 * time.Millisecond)
+
+	// Race late observer starts against Stop() to prove no WaitGroup Add/Wait panic.
+	var lateWG sync.WaitGroup
+	lateWG.Add(1)
+	go func() {
+		defer lateWG.Done()
+		for i := 0; i < 20; i++ {
+			pipeView.startBackgroundPipelineObserver(root, runID1, "wf1", "sess1")
+		}
+	}()
+
+	stopDone := make(chan struct{})
+	go func() {
+		srv.Stop()
+		close(stopDone)
+	}()
+
+	select {
+	case <-stopDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Server.Stop() did not cancel and drain background pipeline observers from execution views")
+	}
+	lateWG.Wait()
+	srv.bgObservers.wg.Wait()
+}
+
+func TestToJSONMapDoesNotMutateSharedInputUnderConcurrency(t *testing.T) {
+	t.Parallel()
+	type sharedPayload struct {
+		Items []string            `json:"items"`
+		Meta  map[string][]string `json:"meta"`
+	}
+	payload := &sharedPayload{
+		Meta: map[string][]string{"k": nil},
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 25; j++ {
+				m, err := toJSONMap(payload)
+				if err != nil {
+					t.Errorf("toJSONMap failed: %v", err)
+					return
+				}
+				if _, ok := m["items"].([]interface{}); !ok {
+					t.Errorf("expected normalized empty items slice, got %T", m["items"])
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if payload.Items != nil || payload.Meta["k"] != nil {
+		t.Fatalf("toJSONMap mutated caller-owned payload: %+v", payload)
+	}
+}

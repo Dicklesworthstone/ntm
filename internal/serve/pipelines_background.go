@@ -10,6 +10,45 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/pipeline"
 )
 
+// bgPipelineObserverGroup coordinates detached pipeline progress observers
+// across Server and shallow per-request execution views (pipelineExecutionServer,
+// jobExecutionServer) so Stop() atomically blocks late observer starts, cancels
+// active observer contexts, and waits for all observers to exit without racing
+// sync.WaitGroup.Add against Wait.
+type bgPipelineObserverGroup struct {
+	mu     sync.Mutex
+	closed bool
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+}
+
+func newBGPipelineObserverGroup() *bgPipelineObserverGroup {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &bgPipelineObserverGroup{ctx: ctx, cancel: cancel}
+}
+
+func (g *bgPipelineObserverGroup) close() {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	g.closed = true
+	cancel := g.cancel
+	g.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (g *bgPipelineObserverGroup) shutdownAndWait() {
+	if g == nil {
+		return
+	}
+	g.close()
+	g.wg.Wait()
+}
+
 // startBackgroundPipeline returns only after a separate worker has acquired
 // run ownership and published pending state. No parent registry entry or
 // Executor is created: either would shadow durable state after a server restart.
@@ -39,46 +78,42 @@ func (s *Server) startBackgroundPipeline(ctx context.Context, workflow *pipeline
 	// but stops cleanly on server shutdown so Stop() never leaks observer
 	// goroutines, tickers, or open .events file descriptors (canceling
 	// observerCtx stops observation only, never the detached worker).
-	if s.wsHub != nil {
-		observerCtx, cancelObserver := detachedRunContext()
-		shutdownCh := s.shutdownChan()
-		if shutdownCh != nil {
-			select {
-			case <-shutdownCh:
-				cancelObserver()
-				return output
-			default:
-			}
-		}
-		s.bgPipelineWG.Add(1)
-		go func() {
-			defer s.bgPipelineWG.Done()
-			defer cancelObserver()
-			if shutdownCh != nil {
-				stopWatch := make(chan struct{})
-				defer close(stopWatch)
-				go func() {
-					select {
-					case <-shutdownCh:
-						cancelObserver()
-					case <-stopWatch:
-					}
-				}()
-			}
-			defer func() {
-				if recovered := recover(); recovered != nil {
-					slog.Error("background pipeline observer panicked", "run_id", execution.RunID, "panic", recovered)
-				}
-			}()
-			err := pipeline.FollowBackgroundProgress(observerCtx, config.ProjectDir, execution.RunID, func(event pipeline.ProgressEvent) {
-				s.publishPipelineProgress(execution.RunID, execution.WorkflowID, execution.Session, event)
-			})
-			if err != nil && !errors.Is(err, context.Canceled) {
-				slog.Warn("background pipeline event relay stopped", "run_id", execution.RunID, "error", err)
+	s.startBackgroundPipelineObserver(config.ProjectDir, execution.RunID, execution.WorkflowID, execution.Session)
+	return output
+}
+
+func (s *Server) startBackgroundPipelineObserver(projectDir, runID, workflowID, session string) {
+	if s == nil || s.wsHub == nil {
+		return
+	}
+	g := s.bgObservers
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	if g.closed {
+		g.mu.Unlock()
+		return
+	}
+	observerCtx, cancelObserver := context.WithCancel(g.ctx)
+	g.wg.Add(1)
+	g.mu.Unlock()
+
+	go func() {
+		defer g.wg.Done()
+		defer cancelObserver()
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				slog.Error("background pipeline observer panicked", "run_id", runID, "panic", recovered)
 			}
 		}()
-	}
-	return output
+		err := pipeline.FollowBackgroundProgress(observerCtx, projectDir, runID, func(event pipeline.ProgressEvent) {
+			s.publishPipelineProgress(runID, workflowID, session, event)
+		})
+		if err != nil && !errors.Is(err, context.Canceled) {
+			slog.Warn("background pipeline event relay stopped", "run_id", runID, "error", err)
+		}
+	}()
 }
 
 func (s *Server) publishPipelineProgress(runID, workflowID, session string, event pipeline.ProgressEvent) {

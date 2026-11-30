@@ -117,7 +117,13 @@ func (s *Server) pipelineExecutionServer(ctx context.Context) (*Server, error) {
 	if strings.TrimSpace(scope.configuredDir) != "" {
 		configuredDir = scope.projectDir
 	}
-	return &Server{projectDir: configuredDir, pipelineScope: &scope, wsHub: s.wsHub}, nil
+	return &Server{
+		projectDir:    configuredDir,
+		pipelineScope: &scope,
+		wsHub:         s.wsHub,
+		shutdownCh:    s.shutdownCh,
+		bgObservers:   s.bgObservers,
+	}, nil
 }
 
 func (s *Server) pipelineRequestServer(w http.ResponseWriter, r *http.Request) *Server {
@@ -324,13 +330,6 @@ func (s *Server) registerPipelineRoutes(r chi.Router) {
 			r.With(s.RequirePermission(PermWritePipelines)).Post("/recover", s.handleRecoverPipeline)
 		})
 	})
-}
-
-// detachedRunContext is used by the best-effort worker progress observer, not
-// by an in-server executor. Cancelling an HTTP request or an observer must not
-// terminate an authorized detached worker; run control owns that operation.
-func detachedRunContext() (context.Context, context.CancelFunc) {
-	return context.WithCancel(context.Background())
 }
 
 // handleListPipelines handles GET /api/v1/pipelines

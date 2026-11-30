@@ -179,11 +179,12 @@ type Server struct {
 	projectionState string
 
 	// shutdownCh is closed when Start begins shutting down or Stop is called,
-	// waking long-lived SSE streams and detached pipeline progress observers so
-	// Stop returns cleanly without leaking goroutines or file descriptors.
+	// waking long-lived SSE streams so Stop returns cleanly. bgObservers is
+	// pointer-shared with per-request execution views so detached pipeline
+	// observers are canceled and drained by Stop().
 	shutdownCh   chan struct{}
 	shutdownOnce sync.Once
-	bgPipelineWG sync.WaitGroup
+	bgObservers  *bgPipelineObserverGroup
 }
 
 // Config holds server configuration.
@@ -445,6 +446,7 @@ func New(cfg Config) *Server {
 		webUI:              cfg.WebUI,
 		projectionState:    initialProjectionState,
 		shutdownCh:         make(chan struct{}),
+		bgObservers:        newBGPipelineObserverGroup(),
 		sseClients:         make(map[chan events.BusEvent]struct{}),
 		corsAllowedOrigins: cfg.AllowedOrigins,
 		jwksCache:          newJWKSCache(cfg.Auth.OIDC.CacheTTL),
@@ -966,6 +968,9 @@ func (s *Server) signalShutdown() {
 		if s.shutdownCh != nil {
 			close(s.shutdownCh)
 		}
+		if s.bgObservers != nil {
+			s.bgObservers.close()
+		}
 	})
 }
 
@@ -1424,7 +1429,7 @@ func parseCSVParam(value string) []string {
 // Stop cleans up resources used by the Server.
 func (s *Server) Stop() {
 	s.signalShutdown()
-	s.bgPipelineWG.Wait()
+	s.bgObservers.shutdownAndWait()
 	if s.jobStore != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		if err := s.drainJobWorkers(ctx); err != nil {
