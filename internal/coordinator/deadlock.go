@@ -59,6 +59,11 @@ type DetectDeadlockOptions struct {
 	Warnings []string
 }
 
+const (
+	maxDeadlockCycles    = 256
+	maxDeadlockDFSVisits = 50_000
+)
+
 // DetectDeadlocks returns every elementary cycle in the wait-for graph
 // implied by `edges`. The result is sorted with a deterministic
 // tie-break so the output JSON is stable across runs.
@@ -116,10 +121,6 @@ func DetectDeadlocks(edges []WaitEdge, opts DetectDeadlockOptions) DeadlockRepor
 	// Find elementary cycles via Johnson's canonical minimum-vertex DFS with
 	// blocked-node pruning and hard cycle/visit budgets so dense mutual-wait
 	// subgraphs cannot trigger O(N!) CPU hangs or OOM.
-	const (
-		maxDeadlockCycles    = 256
-		maxDeadlockDFSVisits = 50_000
-	)
 	sortedAdj := make(map[string][]string, len(adj))
 	for from, targets := range adj {
 		sortedAdj[from] = sortedKeys(targets)
@@ -172,12 +173,12 @@ func DetectDeadlocks(edges []WaitEdge, opts DetectDeadlockOptions) DeadlockRepor
 					cycle := append([]string(nil), path...)
 					key, rotated := canonicalCycle(cycle)
 					if _, ok := seen[key]; !ok {
-						seen[key] = struct{}{}
-						cycles = append(cycles, buildCycle(rotated, meta))
 						if len(cycles) >= maxDeadlockCycles {
 							truncated = true
 							return true
 						}
+						seen[key] = struct{}{}
+						cycles = append(cycles, buildCycle(rotated, meta))
 					}
 					foundCycle = true
 				} else if !blocked[next] {
