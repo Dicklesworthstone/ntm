@@ -68,7 +68,8 @@ func TestRobotWaitStartupProjectionSelection(t *testing.T) {
 // Counting every HTTP request also catches unnecessary health probes, not just
 // inbox sweeps. Attention waits are a positive control for the same transport.
 func TestRobotWaitAgentMailPolling(t *testing.T) {
-	installWaitCommandTmux(t)
+	t.Parallel()
+	tmuxDir, tmuxBin := writeWaitCommandTmuxStub(t)
 	for _, tc := range []struct {
 		name       string
 		flags      []string
@@ -87,6 +88,7 @@ func TestRobotWaitAgentMailPolling(t *testing.T) {
 		{name: "mixed attention alias", flags: []string{"--wait-until=idle", "--condition=idle,mail_pending", "--timeout=150ms"}, wantError: robot.ErrCodeTimeout, wantMail: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			project := t.TempDir()
 			var requests, inboxes atomic.Int64
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -158,6 +160,7 @@ func TestRobotWaitAgentMailPolling(t *testing.T) {
 			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestRobotProcessContractHelper$")
 			cmd.Dir = project
 			cmd.Env = envWithOverrides(os.Environ(),
+				"NTM_TMUX_BINARY="+tmuxBin, "NTM_CLI_WAIT_TEST_ROOT="+tmuxDir, "TMUX=",
 				"NTM_ROBOT_CONTRACT_ARGS="+string(rawArgs), "NTM_CONFIG=",
 				"XDG_CONFIG_HOME="+filepath.Join(project, "config"), "XDG_DATA_HOME="+filepath.Join(project, "data"),
 				"AGENT_MAIL_URL=", "AGENT_MAIL_ENABLED=", "AGENT_MAIL_TOKEN=",
@@ -197,7 +200,7 @@ func TestRobotWaitAgentMailPolling(t *testing.T) {
 
 // The transport is fake; the Cobra command, pane parser, classifiers, wait
 // engine, response encoding, and process-exit adapter are the real path.
-func installWaitCommandTmux(t *testing.T, unreadable ...string) string {
+func writeWaitCommandTmuxStub(t *testing.T, unreadable ...string) (string, string) {
 	t.Helper()
 	dir := t.TempDir()
 	files := map[string]string{
@@ -251,6 +254,12 @@ esac
 	if err := os.WriteFile(bin, []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
+	return dir, bin
+}
+
+func installWaitCommandTmux(t *testing.T, unreadable ...string) string {
+	t.Helper()
+	dir, bin := writeWaitCommandTmuxStub(t, unreadable...)
 	t.Setenv("NTM_TMUX_BINARY", bin)
 	t.Setenv("NTM_CLI_WAIT_TEST_ROOT", dir)
 	t.Setenv("TMUX", "")

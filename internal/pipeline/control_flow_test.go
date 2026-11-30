@@ -1873,6 +1873,7 @@ func TestResumeFinalizationStartsFreshTailWhenMainReopens(t *testing.T) {
 	t.Parallel()
 	for _, kind := range []string{"direct", "on-success", "parallel", "foreach-rounds"} {
 		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
 			cfg := resumeFinalizationConfig(t.TempDir())
 			release := Step{ID: "release", Command: "printf 'released\\n' >> cleanups"}
 			post, releasesPerAttempt := release, 1

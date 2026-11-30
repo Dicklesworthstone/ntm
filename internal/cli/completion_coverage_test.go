@@ -40,6 +40,7 @@ func TestCompletionCoversEveryTopLevelCommand(t *testing.T) {
 		}
 		os.Exit(0)
 	}
+	t.Parallel()
 
 	exe, err := os.Executable()
 	if err != nil {

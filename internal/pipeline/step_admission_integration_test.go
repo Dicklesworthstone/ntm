@@ -503,6 +503,7 @@ func TestStepAdmissionLoopAndRoundResumeChargesOnlyNewRuntimeIDs(t *testing.T) {
 	t.Parallel()
 	for _, kind := range []string{"loop_items", "expression_rounds"} {
 		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
 			cfg := stepAdmissionIntegrationConfig(t)
 			parent := Step{ID: "expand"}
 			var children []string

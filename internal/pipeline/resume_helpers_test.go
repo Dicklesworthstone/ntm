@@ -357,6 +357,7 @@ func TestFailureFallbackRecoveryContinuesOriginalAttempt(t *testing.T) {
 	t.Parallel()
 	for _, shape := range []string{"fallback-branch", "fallback-rounds", "fallback-post", "fallback-prelaunch"} {
 		t.Run(shape, func(t *testing.T) {
+			t.Parallel()
 			cfg, workflow, prior, client, stepID, token := uncertainRecoveryFixture(t, shape)
 			parentID := strings.TrimSuffix(stepID, onFailureStepSuffix)
 			originalCommand, exists := prior.CommandExecutions[parentID]

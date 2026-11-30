@@ -852,6 +852,7 @@ func TestCommandOperatorRecoveryPublishesOnlyOnResume(t *testing.T) {
 	t.Parallel()
 	for _, layout := range []string{"direct", "foreach", "parallel", "branch", "post"} {
 		t.Run(layout, func(t *testing.T) {
+			t.Parallel()
 			cfg, workflow, prior, output := commandOperatorRecoveryFixture(t, 0, layout)
 			before := commandOperatorRecoveryBytes(t, cfg)
 			entry := commandOperatorRecoveryEntry(t, cfg)

@@ -92,7 +92,6 @@ func TestKernelSessionsAdoptRegistrationAndValidation(t *testing.T) {
 }
 
 func TestWave14RobotCLIFlagsAndSubprocessDispatch(t *testing.T) {
-	t.Parallel()
 	homeDir := t.TempDir()
 	configHome := t.TempDir()
 	dataHome := t.TempDir()
@@ -120,7 +119,7 @@ tags = ["wave14"]
 		t.Fatalf("WriteFile(personas.toml): %v", err)
 	}
 
-	runRobotSubprocess := func(args ...string) ([]byte, int) {
+	runRobotSubprocess := func(t *testing.T, args ...string) ([]byte, int) {
 		t.Helper()
 		rawArgs, err := json.Marshal(args)
 		if err != nil {
@@ -155,58 +154,70 @@ tags = ["wave14"]
 		return stdout.Bytes(), exitCode
 	}
 
-	// 1. --robot-redact inline secret redaction (never leaks synthetic credential)
-	syntheticCred := "sk" + "-live-" + strings.Repeat("b2", 16)
-	redactRaw, code := runRobotSubprocess("--robot-redact=Authorization: Bearer " + syntheticCred)
-	if code != 0 {
-		t.Fatalf("--robot-redact exit=%d, out=%s", code, string(redactRaw))
-	}
-	var redactOut robot.RedactOutput
-	if err := json.Unmarshal(redactRaw, &redactOut); err != nil {
-		t.Fatalf("decode --robot-redact: %v (%s)", err, string(redactRaw))
-	}
-	if !redactOut.Success || redactOut.FindingCount == 0 || strings.Contains(redactOut.Output, syntheticCred) {
-		t.Fatalf("unexpected --robot-redact output: %+v", redactOut)
-	}
+	// Run independent subprocess contract checks concurrently before step 5's
+	// process-global os.Stdout capture (which must not run under t.Parallel()).
+	t.Run("subprocesses", func(t *testing.T) {
+		t.Run("redact", func(t *testing.T) {
+			t.Parallel()
+			syntheticCred := "sk" + "-live-" + strings.Repeat("b2", 16)
+			redactRaw, code := runRobotSubprocess(t, "--robot-redact=Authorization: Bearer "+syntheticCred)
+			if code != 0 {
+				t.Fatalf("--robot-redact exit=%d, out=%s", code, string(redactRaw))
+			}
+			var redactOut robot.RedactOutput
+			if err := json.Unmarshal(redactRaw, &redactOut); err != nil {
+				t.Fatalf("decode --robot-redact: %v (%s)", err, string(redactRaw))
+			}
+			if !redactOut.Success || redactOut.FindingCount == 0 || strings.Contains(redactOut.Output, syntheticCred) {
+				t.Fatalf("unexpected --robot-redact output: %+v", redactOut)
+			}
+		})
 
-	// 2. --robot-hooks status against repoDir
-	hooksRaw, code := runRobotSubprocess("--robot-hooks", "--hooks-action=status", "--project="+repoDir)
-	if code != 0 {
-		t.Fatalf("--robot-hooks status exit=%d, out=%s", code, string(hooksRaw))
-	}
-	var hooksOut robot.HooksOutput
-	if err := json.Unmarshal(hooksRaw, &hooksOut); err != nil {
-		t.Fatalf("decode --robot-hooks: %v (%s)", err, string(hooksRaw))
-	}
-	if !hooksOut.Success || len(hooksOut.Hooks) != 5 {
-		t.Fatalf("unexpected --robot-hooks status output: %+v", hooksOut)
-	}
+		t.Run("hooks_status", func(t *testing.T) {
+			t.Parallel()
+			hooksRaw, code := runRobotSubprocess(t, "--robot-hooks", "--hooks-action=status", "--project="+repoDir)
+			if code != 0 {
+				t.Fatalf("--robot-hooks status exit=%d, out=%s", code, string(hooksRaw))
+			}
+			var hooksOut robot.HooksOutput
+			if err := json.Unmarshal(hooksRaw, &hooksOut); err != nil {
+				t.Fatalf("decode --robot-hooks: %v (%s)", err, string(hooksRaw))
+			}
+			if !hooksOut.Success || len(hooksOut.Hooks) != 5 {
+				t.Fatalf("unexpected --robot-hooks status output: %+v", hooksOut)
+			}
+		})
 
-	// 3. --robot-personas filtering by 11-harness alias (antigravity -> agy)
-	personasRaw, code := runRobotSubprocess("--robot-personas", "--personas-agent=antigravity", "--personas-tag=wave14", "--project="+repoDir)
-	if code != 0 {
-		t.Fatalf("--robot-personas exit=%d, out=%s", code, string(personasRaw))
-	}
-	var personasOut robot.PersonasOutput
-	if err := json.Unmarshal(personasRaw, &personasOut); err != nil {
-		t.Fatalf("decode --robot-personas: %v (%s)", err, string(personasRaw))
-	}
-	if !personasOut.Success || personasOut.Count != 1 || strings.Compare(personasOut.Personas[0].Name, "wave14-agy-architect") != 0 {
-		t.Fatalf("unexpected --robot-personas output: %+v", personasOut)
-	}
+		t.Run("personas_agy_alias", func(t *testing.T) {
+			t.Parallel()
+			personasRaw, code := runRobotSubprocess(t, "--robot-personas", "--personas-agent=antigravity", "--personas-tag=wave14", "--project="+repoDir)
+			if code != 0 {
+				t.Fatalf("--robot-personas exit=%d, out=%s", code, string(personasRaw))
+			}
+			var personasOut robot.PersonasOutput
+			if err := json.Unmarshal(personasRaw, &personasOut); err != nil {
+				t.Fatalf("decode --robot-personas: %v (%s)", err, string(personasRaw))
+			}
+			if !personasOut.Success || personasOut.Count != 1 || strings.Compare(personasOut.Personas[0].Name, "wave14-agy-architect") != 0 {
+				t.Fatalf("unexpected --robot-personas output: %+v", personasOut)
+			}
+		})
 
-	// 4. --robot-adopt missing pane flags -> exit 1 + INVALID_FLAG
-	adoptBadRaw, code := runRobotSubprocess("--robot-adopt=wave14_missing_panes", "--dry-run")
-	if code == 0 {
-		t.Fatalf("expected non-zero exit for --robot-adopt without pane flags: %s", string(adoptBadRaw))
-	}
-	var adoptBadOut robot.AdoptOutput
-	if err := json.Unmarshal(adoptBadRaw, &adoptBadOut); err != nil {
-		t.Fatalf("decode --robot-adopt error: %v (%s)", err, string(adoptBadRaw))
-	}
-	if adoptBadOut.Success || !strings.EqualFold(adoptBadOut.ErrorCode, robot.ErrCodeInvalidFlag) {
-		t.Fatalf("expected INVALID_FLAG from --robot-adopt without pane flags, got %+v", adoptBadOut)
-	}
+		t.Run("adopt_missing_panes", func(t *testing.T) {
+			t.Parallel()
+			adoptBadRaw, code := runRobotSubprocess(t, "--robot-adopt=wave14_missing_panes", "--dry-run")
+			if code == 0 {
+				t.Fatalf("expected non-zero exit for --robot-adopt without pane flags: %s", string(adoptBadRaw))
+			}
+			var adoptBadOut robot.AdoptOutput
+			if err := json.Unmarshal(adoptBadRaw, &adoptBadOut); err != nil {
+				t.Fatalf("decode --robot-adopt error: %v (%s)", err, string(adoptBadRaw))
+			}
+			if adoptBadOut.Success || !strings.EqualFold(adoptBadOut.ErrorCode, robot.ErrCodeInvalidFlag) {
+				t.Fatalf("expected INVALID_FLAG from --robot-adopt without pane flags, got %+v", adoptBadOut)
+			}
+		})
+	})
 
 	// 5. Live non-dry-run --robot-adopt against the isolated package tmux server must emit
 	// pure JSON stdout with zero human Agent Mail registration chatter prepended.

@@ -640,6 +640,7 @@ func TestUnresolvedProcessFailureDefersAuthoredRecovery(t *testing.T) {
 		for _, nested := range []bool{false, true} {
 			for _, policy := range []string{"action", "fallback", "suppress"} {
 				t.Run(fmt.Sprintf("selector_%t/foreach_dispatch_%t/%s", selector, nested, policy), func(t *testing.T) {
+					t.Parallel()
 					templatePath := filepath.Join(t.TempDir(), "recover.md")
 					if err := os.WriteFile(templatePath, []byte("Recover the confirmed original failure"), 0600); err != nil {
 						t.Fatal(err)

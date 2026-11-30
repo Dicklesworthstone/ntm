@@ -265,7 +265,7 @@ func TestMemoryServeSupervisesStubCM(t *testing.T) {
 			stopped = true
 			break
 		}
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(15 * time.Millisecond)
 	}
 	if !stopped {
 		syscall.Kill(pid, syscall.SIGKILL)

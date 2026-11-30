@@ -213,6 +213,7 @@ func TestDashboardReservationRetryKeepsItsSettingsSnapshot(t *testing.T) {
 func TestDashboardReservationEmptyTokenDoesNotInheritProcessCredential(t *testing.T) {
 	const helper = "NTM_TEST_DASHBOARD_RESERVATION_SCOPE_CHILD"
 	if os.Getenv(helper) != "1" {
+		t.Parallel()
 		// Use a separate process so changing Agent Mail's process defaults
 		// cannot leak into other native CLI tests.
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
