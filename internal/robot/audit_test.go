@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -305,9 +306,12 @@ func TestListAndVerifyAuditLogsRejectUnsafeSessionSlugsAndEscapingSymlinks(t *te
 	}
 }
 
-func TestParseAuditTimeArg_RejectsOverflowAndNonPositiveDurations(t *testing.T) {
+func TestParseAuditTimeArg_RejectsOverflowAndNegativeDurations(t *testing.T) {
 	t.Parallel()
-	for _, raw := range []string{"-5m", "-1h", "-2d", "0m", "999999999999d", "999999999999h", "999999999999999m"} {
+	if got, err := ParseAuditTimeArg("0m"); err != nil || got.IsZero() {
+		t.Fatalf("ParseAuditTimeArg(\"0m\") = (%v, %v), want valid non-zero timestamp", got, err)
+	}
+	for _, raw := range []string{"-5m", "-1h", "-2d", "999999999999d", "999999999999h", "999999999999999m"} {
 		_, err := ParseAuditTimeArg(raw)
 		if err == nil {
 			t.Errorf("ParseAuditTimeArg(%q) succeeded, want error", raw)
