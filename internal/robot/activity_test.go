@@ -856,6 +856,64 @@ func TestStateClassifier_AntigravityLiveFrames(t *testing.T) {
 	}
 }
 
+func TestStateClassifierAntigravityCurrentRateLimitEvidence(t *testing.T) {
+	t.Parallel()
+
+	const background = ">\n? for shortcuts · Gemini 4 Neon · 1 task(s) · /tasks\n"
+	const foreground = ">\nesc to cancel · Gemini 4 Neon\n"
+	for _, tc := range []struct {
+		name        string
+		output      string
+		wantState   AgentState
+		wantLimited bool
+		wantJobs    int
+	}{
+		{"background prose", "Reviewed rate limit handling and quota configuration.\n" + background, StateWaitingOnJob, false, 1},
+		{"completed rate-limit tool result", "● Ran 1 command\n  Rate limit exceeded; retry in 60s\n" + background, StateWaitingOnJob, false, 1},
+		{"completed API tool result", "● Ran 1 command\n  [API Error: 429 RESOURCE_EXHAUSTED: Quota exceeded]\n" + background, StateWaitingOnJob, false, 1},
+		{"tool header before live window", "● Ran 1 command\n" + strings.Repeat("  checking configuration\n", 25) + "  Rate limit exceeded; retry in 60s\n" + background, StateWaitingOnJob, false, 1},
+		{"background provider wall", "Quota exceeded; retry in 60s\n" + background, StateError, true, 1},
+		{"ownerless provider wall after tool", "● Ran 1 command\n  docs mention rate limit\nQuota exceeded; retry in 60s\n" + background, StateError, true, 1},
+		{"new foreground clears old wall", "Quota exceeded; retry in 60s\n" + foreground, StateThinking, false, 0},
+		{"new wall below foreground", foreground + "Quota exceeded; retry in 60s\n", StateError, true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Leave PatternLibrary unset to exercise production defaults.
+			classifier := NewStateClassifier("%20", &ClassifierConfig{AgentType: "agy", PaneWidth: 160})
+			got, err := classifier.ClassifyWithOutput(tc.output)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.State != tc.wantState || got.RateLimited != tc.wantLimited || got.BackgroundJobCount != tc.wantJobs {
+				t.Fatalf("activity = %+v, want state=%s rate_limited=%v background_jobs=%d",
+					got, tc.wantState, tc.wantLimited, tc.wantJobs)
+			}
+		})
+	}
+}
+
+func TestStateClassifierAntigravityBackgroundRateLimitRecovery(t *testing.T) {
+	t.Parallel()
+
+	const background = ">\n? for shortcuts · Gemini 4 Neon · 1 task(s) · /tasks\n"
+	classifier := NewStateClassifier("%21", &ClassifierConfig{AgentType: "agy", PaneWidth: 160})
+	blocked, err := classifier.ClassifyWithOutput("Quota exceeded; retry in 60s\n" + background)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if blocked.State != StateError || !blocked.RateLimited {
+		t.Fatalf("provider wall was not classified as rate-limited: %+v", blocked)
+	}
+
+	recovered, err := classifier.ClassifyWithOutput("The rate limit settings are documented.\n" + background)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if recovered.State != StateWaitingOnJob || recovered.RateLimited || recovered.BackgroundJobCount != 1 {
+		t.Fatalf("current background work retained the previous error: %+v", recovered)
+	}
+}
+
 // TestActivity_RateLimitedFlagFollowsLiveWindow asserts that the
 // activity-level RateLimited flag stays consistent with the classified
 // state when a stale rate-limit pattern scrolled above a current idle

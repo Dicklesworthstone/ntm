@@ -998,9 +998,9 @@ func codexOutputOutsideConversation(content string) string {
 // filterAntigravityToolOutputErrors distinguishes completed tool failures from
 // an agent that has stopped working (#389). The live cancel footer proves a
 // later foreground turn is running even when the error remains in the same
-// 15-line window. Background tasks provide weaker evidence: only text owned
-// by a completed tool result is discarded, and provider limits stay blocking.
-// Crash, authentication, trust and custom error patterns always survive.
+// 15-line window. Background tasks provide weaker evidence: completed tool
+// results and rate-limit prose are excluded, but provider limit banners stay
+// blocking. Crash, authentication, trust and custom error patterns survive.
 func filterAntigravityToolOutputErrors(lib *PatternLibrary, matches []PatternMatch, content, agentType string, paneWidth int) []PatternMatch {
 	if lib == nil || normalizeAgentType(agentType) != "antigravity" {
 		return matches
@@ -1014,13 +1014,24 @@ func filterAntigravityToolOutputErrors(lib *PatternLibrary, matches []PatternMat
 	}
 	currentErrors := make(map[string]bool)
 	for _, m := range lib.MatchByCategory(current, agentType, CategoryError) {
-		currentErrors[m.Pattern] = true
+		if !rateLimitPatternNames[m.Pattern] {
+			currentErrors[m.Pattern] = true
+		}
+	}
+	// The built-in rate-limit patterns use the same evidence as health and
+	// is-working. A running background job does not make transcript prose or
+	// completed tool output authoritative provider-limit evidence.
+	limitOutput := agent.AntigravityRateLimitOutput(content, paneWidth)
+	for _, m := range lib.MatchByCategory(limitOutput, agentType, CategoryError) {
+		if rateLimitPatternNames[m.Pattern] {
+			currentErrors[m.Pattern] = true
+		}
 	}
 	out := make([]PatternMatch, 0, len(matches))
 	for _, m := range matches {
 		toolError := m.Pattern == "failed_text" || m.Pattern == "nonzero_exit" || m.Pattern == "api_error"
-		recoveredLimit := foreground && rateLimitPatternNames[m.Pattern]
-		if m.Category == CategoryError && (toolError || recoveredLimit) && !currentErrors[m.Pattern] {
+		knownLimit := rateLimitPatternNames[m.Pattern]
+		if m.Category == CategoryError && (toolError || knownLimit) && !currentErrors[m.Pattern] {
 			continue
 		}
 		out = append(out, m)
