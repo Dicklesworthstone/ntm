@@ -307,11 +307,14 @@ func ComputeProgress(beads *bv.BeadsSummary) *ProgressSummary {
 
 // GetStatusWithOptions collects status and applies pagination to sessions.
 func GetStatusWithOptions(opts PaginationOptions) (*StatusOutput, error) {
-	wd := strings.TrimSpace(opts.ProjectDir)
-	if wd == "" {
-		wd = mustGetwd()
+	projectDir, err := resolveNormalizedProjectDir(opts.ProjectDir)
+	if err != nil {
+		output := newStatusOutput(nil)
+		output.RobotResponse = NewErrorResponse(err, ErrCodeInternalError, "Could not resolve the status project")
+		return output, nil
 	}
-	cfg, err := config.LoadMerged(wd, config.DefaultPath())
+	opts.ProjectDir = projectDir
+	cfg, err := config.LoadMerged(projectDir, config.DefaultPath())
 	if err != nil {
 		cfg = config.Default()
 	}
@@ -323,7 +326,7 @@ func GetStatusWithOptions(opts PaginationOptions) (*StatusOutput, error) {
 		}
 	}
 
-	return buildLiveStatus(wd, cfg, opts)
+	return buildLiveStatus(projectDir, cfg, opts)
 }
 
 func newStatusOutput(cfg *config.Config) *StatusOutput {
@@ -463,14 +466,8 @@ func buildProjectionBackedStatus(store *state.Store, cfg *config.Config, opts Pa
 	return output, nil
 }
 
-func buildLiveStatus(projectDir string, cfg *config.Config, opts PaginationOptions) (*StatusOutput, error) {
+func buildLiveStatus(resolvedProjectDir string, cfg *config.Config, opts PaginationOptions) (*StatusOutput, error) {
 	output := newStatusOutput(cfg)
-
-	resolvedProjectDir, err := resolveNormalizedProjectDir(projectDir)
-	if err != nil {
-		output.RobotResponse = NewErrorResponse(err, ErrCodeInternalError, "Could not resolve the status project")
-		return output, nil
-	}
 
 	// Inventory and project signals are independent. Give the tracker and local
 	// handoff their collection window even when the tmux socket is inaccessible.

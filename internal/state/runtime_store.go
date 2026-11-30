@@ -1170,6 +1170,10 @@ func (s *Store) GetRuntimeHandoff() (*RuntimeHandoff, error) {
 
 // GetRuntimeHandoffForProject retrieves a handoff only from the specified project.
 func (s *Store) GetRuntimeHandoffForProject(workingDir string) (*RuntimeHandoff, error) {
+	workingDir = CanonicalAttentionProject(workingDir)
+	if workingDir == "" {
+		return nil, nil
+	}
 	return s.getRuntimeHandoff(&workingDir)
 }
 

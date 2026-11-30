@@ -214,6 +214,18 @@ func TestLiveStatusKeepsProjectHandoffWhenTmuxInventoryFails(t *testing.T) {
 	if err := os.WriteFile(configPath, []byte("[agent_mail]\nenabled = false\n[alerts]\nenabled = false\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// No explicit project: both projected and live status should start from
+	// the repository root when the operator runs ntm in a nested directory.
+	nested := filepath.Join(project, "subdir")
+	if err := os.Mkdir(nested, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(nested)
+	t.Setenv("NTM_TEST_PROJECT_ROOT", project)
+	gitScript := "#!/bin/sh\n[ \"$*\" = 'rev-parse --show-toplevel' ] || exit 1\nprintf '%s\\n' \"$NTM_TEST_PROJECT_ROOT\"\n"
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(gitScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	tmuxPath := filepath.Join(bin, "tmux")
 	t.Setenv("NTM_TMUX_BINARY", tmuxPath)
 	t.Setenv("NTM_CONFIG", configPath)
@@ -231,7 +243,7 @@ func TestLiveStatusKeepsProjectHandoffWhenTmuxInventoryFails(t *testing.T) {
 			if err := os.WriteFile(tmuxPath, []byte(script), 0o700); err != nil {
 				t.Fatal(err)
 			}
-			result, err := GetStatusWithOptions(PaginationOptions{ProjectDir: project, ExplicitStore: true})
+			result, err := GetStatusWithOptions(PaginationOptions{ExplicitStore: true})
 			if err != nil || result == nil || result.Handoff == nil || result.Handoff.Session != "alpha" {
 				t.Fatalf("status lost the independent handoff: %+v, err %v", result, err)
 			}
