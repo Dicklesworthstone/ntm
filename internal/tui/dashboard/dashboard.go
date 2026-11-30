@@ -7509,7 +7509,7 @@ func (m Model) executeReplayWithClient(entry history.HistoryEntry, client dashbo
 			// HistoryPanel displays empty Targets as "all": target all agent
 			// panes in the session rather than recording a no-op success.
 			for _, pane := range panes {
-				if pane.Type == "" || pane.Type == tmux.AgentUser {
+				if pane.Type == "" || pane.Type == tmux.AgentUser || pane.Type == tmux.AgentUnknown {
 					continue
 				}
 				targetPanes = append(targetPanes, pane)
