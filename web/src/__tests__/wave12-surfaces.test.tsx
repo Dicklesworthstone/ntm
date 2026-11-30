@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { WorkspaceConfigPanel } from "../components/overview/WorkspaceConfigPanel";
 import { ProviderQuotaTelemetryPanel } from "../components/accounts/ProviderQuotaTelemetryPanel";
+import AccountsPage from "../app/(dashboard)/accounts/page";
 import { SwarmOrchestrationWorkbench } from "../components/swarm/SwarmOrchestrationWorkbench";
 import { BeadsGraphAndDepsPanel } from "../components/beads/BeadsGraphAndDepsPanel";
 import { SessionLifecycleControls } from "../components/sessions/SessionLifecycleControls";
@@ -460,6 +461,63 @@ describe("Wave 12 Web Cockpit Surfaces", () => {
       expect(seenRequests).toContain("POST /api/v1/sessions/wave12-sess/interrupt");
       expect(seenRequests).toContain("PATCH /api/v1/sessions/wave12-sess/panes/1/title");
       expect(seenRequests).toContain("DELETE /api/v1/sessions/wave12-sess");
+    });
+  });
+
+  it("wires AccountsPage using Go AccountInfo id, rate_limited badge, and sends account_id on Activate", async () => {
+    const rotateBodies: unknown[] = [];
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(typeof input === "string" ? input : input.toString(), "http://127.0.0.1:7337");
+      const method = (init?.method ?? "GET").toUpperCase();
+      const ok = (body: object) =>
+        new Response(JSON.stringify({ success: true, ...body }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      if (url.pathname === "/api/v1/accounts") {
+        return ok({
+          accounts: [
+            { provider: "claude", id: "acct-primary", name: "Primary Seat", current: true, usage_percent: 42 },
+            { provider: "claude", id: "acct-backup-99", current: false, rate_limited: true, usage_percent: 95 },
+          ],
+        });
+      }
+      if (url.pathname === "/api/v1/accounts/quota") {
+        return ok({ quotas: [] });
+      }
+      if (url.pathname === "/api/v1/accounts/active") {
+        return ok({ active: { claude: { provider: "claude", id: "acct-primary", name: "Primary Seat", current: true } } });
+      }
+      if (url.pathname === "/api/v1/accounts/auto-rotate") {
+        return ok({ config: { auto_rotate_enabled: false, auto_rotate_cooldown_seconds: 300, auto_rotate_on_rate_limit: true } });
+      }
+      if (url.pathname === "/api/v1/accounts/history") {
+        return ok({ history: [], total: 0 });
+      }
+      if (url.pathname === "/api/v1/quota") {
+        return ok({ quota: { available: false, providers: [] } });
+      }
+      if (url.pathname === "/api/v1/accounts/status") {
+        return ok({ accounts: {} });
+      }
+      if (url.pathname === "/api/v1/accounts/rotate" && method === "POST") {
+        rotateBodies.push(JSON.parse(String(init?.body ?? "{}")));
+        return ok({ switch: { provider: "claude", previous_account: "acct-primary", new_account: "acct-backup-99", success: true } });
+      }
+      throw new Error(`Unexpected AccountsPage request ${method} ${url.pathname}`);
+    }) as unknown as typeof fetch;
+
+    renderWithClient(<AccountsPage />);
+    expect(await screen.findByText("acct-backup-99")).toBeInTheDocument();
+    expect(screen.getByText("Rate limited")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Activate" }));
+
+    await waitFor(() => {
+      expect(rotateBodies).toHaveLength(1);
+    });
+    expect(rotateBodies[0]).toMatchObject({
+      provider: "claude",
+      account_id: "acct-backup-99",
     });
   });
 });
