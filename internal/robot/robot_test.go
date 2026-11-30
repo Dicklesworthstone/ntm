@@ -7305,7 +7305,8 @@ if [ "$NTM_TEST_PROJECTION_ONLY" = 1 ]; then
 fi
 case "$1" in
   list-sessions)
-    printf '%s\n' 'projected_NTM_SEP_1_NTM_SEP_1_NTM_SEP_2026-01-01T00:00:00Z'
+    case "$3" in *'#{session_path}'*) ;; *) exit 9 ;; esac
+    printf '%s\n' "projected_NTM_SEP_1_NTM_SEP_1_NTM_SEP_1700000000_NTM_SEP_$NTM_TEST_SESSION_PROJECT"
     ;;
   list-panes)
     if [ "$2" = -a ]; then
@@ -7329,6 +7330,8 @@ esac
 		t.Fatal(err)
 	}
 	t.Setenv("NTM_TMUX_BINARY", tmuxPath)
+	sessionProject := t.TempDir()
+	t.Setenv("NTM_TEST_SESSION_PROJECT", sessionProject)
 	t.Setenv("PATH", dir)
 	callsPath := filepath.Join(dir, "snapshot-tmux-calls")
 	t.Setenv("NTM_TEST_PROJECTION_CALLS", callsPath)
@@ -7364,6 +7367,16 @@ esac
 	store := newProjectionTestStore(t)
 	if err := persistNormalizedProjection(store, &adapters.AggregatedSignals{CollectedAt: collected.CollectedAt}, collected, time.Hour); err != nil {
 		t.Fatal(err)
+	}
+	scope, err := ResolveAttentionScope(store, "projected")
+	if err != nil {
+		t.Fatal(err)
+	}
+	projectEvent := func(path string) AttentionEvent {
+		return AttentionEvent{Details: map[string]any{"project_dir": path}}
+	}
+	if !scope.Matches(projectEvent(sessionProject)) || scope.Matches(projectEvent(dir)) {
+		t.Fatalf("attention scope %+v should match only the tmux session's project %q", scope, sessionProject)
 	}
 
 	// A public snapshot must read the persisted measurements, even when

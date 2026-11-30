@@ -1181,12 +1181,35 @@ func TestListSessions(t *testing.T) {
 	for _, s := range sessions {
 		if s.Name == session {
 			found = true
+			if s.Directory != os.TempDir() {
+				t.Errorf("session directory = %q, want %q", s.Directory, os.TempDir())
+			}
+			if _, err := time.Parse(time.RFC3339, s.Created); err != nil {
+				t.Errorf("invalid session creation time %q: %v", s.Created, err)
+			}
+			detail, err := GetSession(session)
+			if err != nil || detail.Directory != s.Directory || detail.Created != s.Created {
+				t.Errorf("session details disagree with inventory: %+v, %v", detail, err)
+			}
 			break
 		}
 	}
 
 	if !found {
 		t.Errorf("session %s not found in ListSessions result", session)
+	}
+}
+
+func TestParseSessionRowProjectAndAttachment(t *testing.T) {
+	dir := "/work/two projects" + FieldSeparator + "in name"
+	fields := []string{"alpha", "3", "2", "1700000000"}
+	got, err := parseSessionRow(strings.Join(append(fields, dir), FieldSeparator))
+	if err != nil || got.Directory != dir || !got.Attached || got.Created != "2023-11-14T22:13:20Z" {
+		t.Fatalf("session inventory = %+v, %v", got, err)
+	}
+	legacy, err := parseSessionRow(strings.Join(fields, FieldSeparator))
+	if err != nil || legacy.Directory != "" {
+		t.Fatalf("legacy row supplied a project: %+v, %v", legacy, err)
 	}
 }
 

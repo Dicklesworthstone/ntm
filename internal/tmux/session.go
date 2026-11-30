@@ -1231,11 +1231,35 @@ func (c *Client) ListSessions() ([]Session, error) {
 	return c.ListSessionsContext(context.Background())
 }
 
+// Keep session_path last so directories containing FieldSeparator survive parsing.
+const sessionInventoryFormat = "#{session_name}" + FieldSeparator + "#{session_windows}" + FieldSeparator + "#{session_attached}" + FieldSeparator + "#{session_created}" + FieldSeparator + "#{session_path}"
+
+func parseSessionRow(line string) (Session, error) {
+	parts := strings.SplitN(line, FieldSeparator, 5)
+	if len(parts) < 4 || parts[0] == "" {
+		return Session{}, fmt.Errorf("unexpected session format: missing session fields")
+	}
+	windows, err := strconv.Atoi(parts[1])
+	if err != nil || windows < 1 {
+		return Session{}, fmt.Errorf("unexpected session format: invalid window count %q", parts[1])
+	}
+	clients, err := strconv.Atoi(parts[2])
+	if err != nil || clients < 0 {
+		return Session{}, fmt.Errorf("unexpected session format: invalid attached count %q", parts[2])
+	}
+	sess := Session{Name: parts[0], Windows: windows, Attached: clients > 0, Created: parts[3]}
+	if seconds, err := strconv.ParseInt(sess.Created, 10, 64); err == nil {
+		sess.Created = time.Unix(seconds, 0).UTC().Format(time.RFC3339)
+	}
+	if len(parts) == 5 {
+		sess.Directory = parts[4]
+	}
+	return sess, nil
+}
+
 // ListSessionsContext returns all tmux sessions with caller cancellation.
 func (c *Client) ListSessionsContext(ctx context.Context) ([]Session, error) {
-	sep := FieldSeparator
-	format := fmt.Sprintf("#{session_name}%[1]s#{session_windows}%[1]s#{session_attached}%[1]s#{session_created_string}", sep)
-	output, err := c.RunContext(ctx, "list-sessions", "-F", format)
+	output, err := c.RunContext(ctx, "list-sessions", "-F", sessionInventoryFormat)
 	if err != nil {
 		// No sessions is not an error - handle various tmux error messages
 		errMsg := err.Error()
@@ -1254,21 +1278,12 @@ func (c *Client) ListSessionsContext(ctx context.Context) ([]Session, error) {
 	}
 
 	var sessions []Session
-	for _, line := range strings.Split(output, "\n") {
-		parts := strings.Split(line, sep)
-		if len(parts) < 4 {
-			continue
+	for i, line := range strings.Split(output, "\n") {
+		sess, err := parseSessionRow(line)
+		if err != nil {
+			return nil, fmt.Errorf("parse session %d: %w", i+1, err)
 		}
-
-		windows, _ := strconv.Atoi(parts[1])
-		attached := parts[2] == "1"
-
-		sessions = append(sessions, Session{
-			Name:     parts[0],
-			Windows:  windows,
-			Attached: attached,
-			Created:  parts[3],
-		})
+		sessions = append(sessions, sess)
 	}
 
 	return sessions, nil
@@ -1296,25 +1311,14 @@ func (c *Client) GetSession(name string) (*Session, error) {
 	}
 
 	// Get session info
-	sep := FieldSeparator
-	format := fmt.Sprintf("#{session_name}%[1]s#{session_windows}%[1]s#{session_attached}", sep)
-	output, err := c.Run("list-sessions", "-F", format, "-f", fmt.Sprintf("#{==:#{session_name},%s}", name))
+	output, err := c.Run("list-sessions", "-F", sessionInventoryFormat, "-f", fmt.Sprintf("#{==:#{session_name},%s}", name))
 	if err != nil {
 		return nil, err
 	}
 
-	parts := strings.Split(output, sep)
-	if len(parts) < 3 {
-		return nil, fmt.Errorf("unexpected session format")
-	}
-
-	windows, _ := strconv.Atoi(parts[1])
-	attached := parts[2] == "1"
-
-	session := &Session{
-		Name:     name,
-		Windows:  windows,
-		Attached: attached,
+	session, err := parseSessionRow(output)
+	if err != nil {
+		return nil, err
 	}
 
 	// Get panes
@@ -1324,7 +1328,7 @@ func (c *Client) GetSession(name string) (*Session, error) {
 	}
 	session.Panes = panes
 
-	return session, nil
+	return &session, nil
 }
 
 // GetSession returns detailed info about a session (default client)
