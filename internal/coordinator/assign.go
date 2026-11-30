@@ -1266,6 +1266,7 @@ func (c *SessionCoordinator) executeAtomicAssignment(ctx context.Context, store 
 	if c.atomicCoordinatorFactory != nil {
 		atomicCoordinator = c.atomicCoordinatorFactory(store)
 	}
+	request.MailThread = coordinatorAssignmentThread(request.IdempotencyKey)
 	atomicResult, err := atomicCoordinator.Execute(ctx, request)
 	if coordinatorAtomicRecordMatchesRequest(atomicResult.Assignment, request) {
 		result.Assignment = coordinatorWorkAssignmentFromRecord(atomicResult.Assignment)
@@ -1571,6 +1572,7 @@ func (c *SessionCoordinator) newAtomicAssignmentCoordinator(store *assignmentsto
 			To:          []string{req.AgentName},
 			Subject:     subject,
 			BodyMD:      req.Prompt,
+			ThreadID:    req.MailThread,
 			Importance:  "normal",
 			AckRequired: true,
 		})

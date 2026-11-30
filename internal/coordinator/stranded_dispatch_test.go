@@ -33,6 +33,11 @@ func setCoordinatorLivePanes(c *SessionCoordinator, paneIDs ...string) {
 // that recorded its dispatch barrier and never recorded an outcome.
 func strandedDispatchLedger(t *testing.T, session, beadID, target, agentName string) (*assignmentstore.AssignmentStore, assignmentstore.AtomicRequest) {
 	t.Helper()
+	return strandedDispatchLedgerWithThread(t, session, beadID, target, agentName, coordinatorAssignmentThread(beadID+"-generation"))
+}
+
+func strandedDispatchLedgerWithThread(t *testing.T, session, beadID, target, agentName, thread string) (*assignmentstore.AssignmentStore, assignmentstore.AtomicRequest) {
+	t.Helper()
 	request := assignmentstore.AtomicRequest{
 		BeadID: beadID, BeadTitle: "Stranded work", Target: target, OccupancyKey: target, Pane: 6,
 		AgentType: "cod", AgentName: agentName, Actor: agentName,
@@ -40,6 +45,7 @@ func strandedDispatchLedger(t *testing.T, session, beadID, target, agentName str
 	}
 	store := assignmentstore.NewStore(session)
 	actor := assignmentstore.StableClaimActor(request.Actor, request.IdempotencyKey)
+	request.Prompt += "\nNTM already claimed this bead atomically as `" + actor + "`; do not claim it again\n"
 	if _, err := store.RecordAtomicIntent(request, actor, time.Now().UTC()); err != nil {
 		t.Fatalf("RecordAtomicIntent: %v", err)
 	}
@@ -48,7 +54,8 @@ func strandedDispatchLedger(t *testing.T, session, beadID, target, agentName str
 	}); err != nil {
 		t.Fatalf("RecordAtomicClaim: %v", err)
 	}
-	if err := store.RecordAtomicDispatchStarted(request.BeadID, request.IdempotencyKey, time.Now().UTC()); err != nil {
+	dispatch := assignmentstore.DispatchRequest{BeadID: beadID, IdempotencyKey: request.IdempotencyKey, MailThread: thread}
+	if err := store.RecordAtomicDispatchStarted(dispatch, time.Now().UTC()); err != nil {
 		t.Fatalf("RecordAtomicDispatchStarted: %v", err)
 	}
 	return store, request
@@ -566,7 +573,11 @@ func TestStrandedDispatchRecoversDeliveredMessageAcrossCoordinatorRestart(t *tes
 			}
 			server := newMailInboxServer(t, map[string][]map[string]interface{}{
 				request.AgentName: {{
+					"id": 4241, "subject": coordinatorAssignmentSubject(request.BeadID), "body_md": "previous assignment",
+					"thread_id": coordinatorAssignmentThread("previous-generation"),
+				}, {
 					"id": 4242, "subject": coordinatorAssignmentSubject(request.BeadID),
+					"body_md": request.Prompt, "thread_id": coordinatorAssignmentThread(request.IdempotencyKey),
 					"from": "OriginalCoordinator", "created_ts": time.Now().UTC().Format(time.RFC3339Nano),
 				}},
 			})
@@ -598,7 +609,7 @@ func TestStrandedDispatchRecoversDeliveredMessageAcrossCoordinatorRestart(t *tes
 
 func TestStrandedDispatchDoesNotInferNonDeliveryFromMalformedOrSaturatedInbox(t *testing.T) {
 	t.Parallel()
-	for _, shape := range []string{"null row", "empty row", "invalid ID", "missing subject", "full page"} {
+	for _, shape := range []string{"null row", "empty row", "invalid ID", "missing subject", "missing body", "wrong body", "missing thread", "wrong thread", "full page"} {
 		t.Run(shape, func(t *testing.T) {
 			t.Parallel()
 			session := testSessionName(t, "stranded-mailbox-proof")
@@ -615,6 +626,16 @@ func TestStrandedDispatchDoesNotInferNonDeliveryFromMalformedOrSaturatedInbox(t 
 				messages = []map[string]interface{}{{"id": 0, "subject": coordinatorAssignmentSubject(request.BeadID)}}
 			case "missing subject":
 				messages = []map[string]interface{}{{"id": 44}}
+			case "missing body", "wrong body":
+				m := map[string]interface{}{"id": 44, "subject": coordinatorAssignmentSubject(request.BeadID), "thread_id": coordinatorAssignmentThread(request.IdempotencyKey)}
+				if shape == "wrong body" {
+					m["body_md"] = "earlier work for the same bead"
+				}
+				messages = []map[string]interface{}{m}
+			case "missing thread":
+				messages = []map[string]interface{}{{"id": 44, "subject": coordinatorAssignmentSubject(request.BeadID), "body_md": request.Prompt}}
+			case "wrong thread":
+				messages = []map[string]interface{}{{"id": 44, "subject": coordinatorAssignmentSubject(request.BeadID), "body_md": request.Prompt, "thread_id": "other-generation"}}
 			case "full page":
 				for i := 1; i <= coordinatorDispatchProbeLimit; i++ {
 					messages = append(messages, map[string]interface{}{"id": i, "subject": "unrelated"})
@@ -632,6 +653,46 @@ func TestStrandedDispatchDoesNotInferNonDeliveryFromMalformedOrSaturatedInbox(t 
 				t.Fatalf("inconclusive inbox results=%+v err=%v", results, err)
 			}
 			assertStrandedRowUnchanged(t, store, session, request)
+		})
+	}
+}
+
+func TestUnidentifiedDispatchNeedsPositiveGenerationEvidence(t *testing.T) {
+	t.Parallel()
+	for _, delivered := range []bool{true, false} {
+		name := "unattributed pane send"
+		if delivered {
+			name = "confirmed legacy mail send"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			session := testSessionName(t, "stranded-legacy")
+			store, request := strandedDispatchLedgerWithThread(t, session, "ntm-legacy", "%993", "BlueLake", "")
+			c := newStrandedDispatchCoordinator(t, session)
+			setCoordinatorLivePanes(c, "%77")
+			messages := []map[string]interface{}{}
+			if delivered {
+				messages = append(messages, map[string]interface{}{
+					"id": 45, "subject": coordinatorAssignmentSubject(request.BeadID), "body_md": request.Prompt,
+				})
+			}
+			server := newMailInboxServer(t, map[string][]map[string]interface{}{request.AgentName: messages})
+			defer server.Close()
+			c.mailClient = agentmail.NewClient(agentmail.WithBaseURL(server.URL + "/"))
+			c.releaseWorkItemClaimFn = func(context.Context, string, string, string) (bool, error) {
+				t.Fatal("cannot infer non-delivery of a pane dispatch from its recipient's inbox")
+				return false, nil
+			}
+			results, err := c.AssignWork(t.Context())
+			if err != nil || len(results) != 1 || results[0].Success != delivered || results[0].MessageSent != delivered {
+				t.Fatalf("recovered results=%+v err=%v", results, err)
+			}
+			if !delivered {
+				if !strings.Contains(results[0].Error, "dispatch transport") {
+					t.Fatalf("unidentified dispatch error = %s", results[0].Error)
+				}
+				assertStrandedRowUnchanged(t, store, session, request)
+			}
 		})
 	}
 }

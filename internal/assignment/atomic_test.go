@@ -2452,7 +2452,7 @@ func TestAtomicAssignmentSendingStateRequiresReconciliation(t *testing.T) {
 	if _, err := store.RecordAtomicClaim(req, claim); err != nil {
 		t.Fatalf("record claim: %v", err)
 	}
-	if err := store.RecordAtomicDispatchStarted(req.BeadID, req.IdempotencyKey, time.Now().UTC()); err != nil {
+	if err := store.RecordAtomicDispatchStarted(DispatchRequest{BeadID: req.BeadID, IdempotencyKey: req.IdempotencyKey}, time.Now().UTC()); err != nil {
 		t.Fatalf("record send intent: %v", err)
 	}
 
@@ -2541,7 +2541,7 @@ func TestRecordAtomicDispatchSentRejectsEmptyReceiptWithoutMutation(t *testing.T
 	if _, err := store.RecordAtomicIntent(request, actor, time.Now().UTC()); err != nil {
 		t.Fatalf("RecordAtomicIntent: %v", err)
 	}
-	if err := store.RecordAtomicDispatchStarted(request.BeadID, request.IdempotencyKey, time.Now().UTC()); err != nil {
+	if err := store.RecordAtomicDispatchStarted(DispatchRequest{BeadID: request.BeadID, IdempotencyKey: request.IdempotencyKey}, time.Now().UTC()); err != nil {
 		t.Fatalf("RecordAtomicDispatchStarted: %v", err)
 	}
 	if err := store.RecordAtomicDispatchSent(request.BeadID, request.IdempotencyKey, request.Prompt, DispatchReceipt{}, time.Now().UTC()); err == nil {

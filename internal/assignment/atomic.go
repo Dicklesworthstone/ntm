@@ -308,6 +308,7 @@ type DispatchRequest struct {
 	AgentName      string
 	Prompt         string
 	IdempotencyKey string
+	MailThread     string // Set only for an Agent Mail dispatch recorded with this thread.
 	// RequestedPaths are exposed to preflight so production policy can reject
 	// credential-bearing reservation paths before they are persisted or sent to
 	// Agent Mail. Dispatch adapters must not treat them as transport payload.
@@ -481,6 +482,7 @@ type AtomicRequest struct {
 	Actor          string
 	Prompt         string
 	IdempotencyKey string
+	MailThread     string // Transport evidence to persist at the start of this dispatch attempt.
 	// IntentSHA256 is populated by AtomicCoordinator from the original prompt
 	// before preflight. Callers must not use it to bypass that calculation.
 	IntentSHA256 string
@@ -949,10 +951,7 @@ func (c *AtomicCoordinator) Execute(ctx context.Context, req AtomicRequest) (Ato
 		return result, err
 	}
 
-	if err := c.store.RecordAtomicDispatchStarted(req.BeadID, req.IdempotencyKey, c.now()); err != nil {
-		return result, err
-	}
-	dispatch, dispatchErr := c.dispatcher.Dispatch(ctx, DispatchRequest{
+	dispatchRequest := DispatchRequest{
 		BeadID:         req.BeadID,
 		BeadTitle:      req.BeadTitle,
 		Target:         req.Target,
@@ -961,7 +960,12 @@ func (c *AtomicCoordinator) Execute(ctx context.Context, req AtomicRequest) (Ato
 		AgentName:      req.AgentName,
 		Prompt:         req.Prompt,
 		IdempotencyKey: req.IdempotencyKey,
-	})
+		MailThread:     req.MailThread,
+	}
+	if err := c.store.RecordAtomicDispatchStarted(dispatchRequest, c.now()); err != nil {
+		return result, err
+	}
+	dispatch, dispatchErr := c.dispatcher.Dispatch(ctx, dispatchRequest)
 	result.Dispatch = dispatch
 	if dispatchErr != nil {
 		if IsGuaranteedNoActuation(dispatchErr) {
@@ -2127,11 +2131,11 @@ func (s *AssignmentStore) RecordAtomicReservation(beadID, idempotencyKey string,
 }
 
 // RecordAtomicDispatchStarted writes the ambiguity barrier before transport.
-func (s *AssignmentStore) RecordAtomicDispatchStarted(beadID, idempotencyKey string, startedAt time.Time) error {
+func (s *AssignmentStore) RecordAtomicDispatchStarted(req DispatchRequest, startedAt time.Time) error {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 
-	a, err := s.atomicAssignmentLocked(beadID, idempotencyKey)
+	a, err := s.atomicAssignmentLocked(req.BeadID, req.IdempotencyKey)
 	if err != nil {
 		return err
 	}
@@ -2142,6 +2146,7 @@ func (s *AssignmentStore) RecordAtomicDispatchStarted(beadID, idempotencyKey str
 		return ErrDispatchOutcomeUnknown
 	}
 	a.DispatchState = DispatchSending
+	a.DispatchMailThread = req.MailThread
 	a.DispatchAttempts++
 	a.DispatchStartedAt = cloneTimePtr(&startedAt)
 	a.LastDispatchError = ""

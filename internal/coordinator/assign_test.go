@@ -1269,7 +1269,8 @@ func TestAttemptAssignmentAtomicSuccessPersistsReceipt(t *testing.T) {
 		})
 		dispatch := assignmentstore.DispatchFunc(func(_ context.Context, request assignmentstore.DispatchRequest) (assignmentstore.DispatchReceipt, error) {
 			order = append(order, "dispatch")
-			if request.Target != "%9" || request.AgentName != "BlueFox" || !strings.Contains(request.Prompt, "ntm-success") {
+			if request.Target != "%9" || request.AgentName != "BlueFox" || !strings.Contains(request.Prompt, "ntm-success") ||
+				request.MailThread != coordinatorAssignmentThread(request.IdempotencyKey) {
 				t.Fatalf("dispatch request = %+v", request)
 			}
 			return assignmentstore.DispatchReceipt{DeliveryID: "mail-91"}, nil
@@ -1298,6 +1299,7 @@ func TestAttemptAssignmentAtomicSuccessPersistsReceipt(t *testing.T) {
 	}
 	stored := store.Get(work.BeadID)
 	if stored == nil || stored.DispatchState != assignmentstore.DispatchSent || stored.DispatchReceiptID != "mail-91" ||
+		stored.DispatchMailThread != coordinatorAssignmentThread(result.IdempotencyKey) ||
 		stored.ClaimActor != result.ClaimActor || stored.IdempotencyKey != result.IdempotencyKey || stored.OccupancyKey != "%9" {
 		t.Fatalf("durable coordinator assignment = %+v", stored)
 	}
@@ -2550,7 +2552,7 @@ func TestAssignWorkKeepsUnknownDispatchFailClosed(t *testing.T) {
 	if _, err := store.RecordAtomicClaim(request, assignmentstore.ClaimReceipt{BeadID: request.BeadID, Actor: actor, Status: "in_progress", ClaimedAt: time.Now().UTC()}); err != nil {
 		t.Fatalf("RecordAtomicClaim: %v", err)
 	}
-	if err := store.RecordAtomicDispatchStarted(request.BeadID, request.IdempotencyKey, time.Now().UTC()); err != nil {
+	if err := store.RecordAtomicDispatchStarted(assignmentstore.DispatchRequest{BeadID: request.BeadID, IdempotencyKey: request.IdempotencyKey}, time.Now().UTC()); err != nil {
 		t.Fatalf("RecordAtomicDispatchStarted: %v", err)
 	}
 

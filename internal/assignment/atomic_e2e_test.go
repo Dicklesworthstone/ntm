@@ -88,7 +88,7 @@ func runAtomicDispatchStartHelper(t *testing.T, store *assignment.AssignmentStor
 	if err != nil {
 		t.Fatalf("parse dispatch start time: %v", err)
 	}
-	if err := store.RecordAtomicDispatchStarted(beadID, key, startedAt); err != nil {
+	if err := store.RecordAtomicDispatchStarted(assignment.DispatchRequest{BeadID: beadID, IdempotencyKey: key}, startedAt); err != nil {
 		t.Fatalf("record dispatch start: %v", err)
 	}
 	stored := store.Get(beadID)

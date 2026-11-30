@@ -1171,7 +1171,7 @@ func TestRunClearForceReleasesUnknownDispatchOutcome(t *testing.T) {
 	if _, err := store.RecordAtomicIntent(request, assignment.StableClaimActor(request.Actor, request.IdempotencyKey), time.Now().UTC()); err != nil {
 		t.Fatalf("RecordAtomicIntent: %v", err)
 	}
-	if err := store.RecordAtomicDispatchStarted(beadID, request.IdempotencyKey, time.Now().UTC()); err != nil {
+	if err := store.RecordAtomicDispatchStarted(assignment.DispatchRequest{BeadID: beadID, IdempotencyKey: request.IdempotencyKey}, time.Now().UTC()); err != nil {
 		t.Fatalf("RecordAtomicDispatchStarted: %v", err)
 	}
 	// The fixture has no external Beads claim; this test targets the
