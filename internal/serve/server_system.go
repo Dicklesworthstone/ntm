@@ -1373,6 +1373,18 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if rawDir, ok := req.Params["project_dir"].(string); ok {
+		trimmedDir := strings.TrimSpace(rawDir)
+		if trimmedDir != "" && filepath.IsAbs(trimmedDir) {
+			if resolved, resolveErr := ResolveProjectDir(trimmedDir); resolveErr == nil {
+				if authErr := s.authorizeProjectDirOverride(r.Context(), resolved); authErr != nil {
+					writeErrorResponse(w, http.StatusForbidden, ErrCodeForbidden, authErr.Error(), nil, reqID)
+					return
+				}
+			}
+		}
+	}
+
 	job, err := s.submitJob(r.Context(), req)
 	if err != nil {
 		code, status := ErrCodeServiceUnavail, http.StatusServiceUnavailable
