@@ -283,6 +283,8 @@ func TestSanitizeGitRemote_StripsEmbeddedCredentials(t *testing.T) {
 	}{
 		{"https://user:ghp_secret123@github.com/org/repo.git", "https://github.com/org/repo.git"},
 		{"https://token@gitlab.com/team/app.git", "https://gitlab.com/team/app.git"},
+		{"https://user:sec%ret@github.com/org/repo.git", "https://github.com/org/repo.git"},
+		{"https://tok:pass@github.com:badport/org/repo.git", "https://github.com:badport/org/repo.git"},
 		{"https://github.com/org/repo.git", "https://github.com/org/repo.git"},
 		{"git@github.com:org/repo.git", "git@github.com:org/repo.git"},
 		{"", ""},

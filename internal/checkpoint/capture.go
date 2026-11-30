@@ -515,14 +515,45 @@ func gitCommand(dir string, args ...string) (string, error) {
 	return runGitCommand(cmd, ctx, args...)
 }
 
+const maxGitStderrBytes = 64 * 1024
+
+type boundedStderrBuffer struct {
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func (b *boundedStderrBuffer) Write(p []byte) (int, error) {
+	origLen := len(p)
+	if b.buf.Len() < b.limit {
+		rem := b.limit - b.buf.Len()
+		if len(p) > rem {
+			_, _ = b.buf.Write(p[:rem])
+			b.truncated = true
+		} else {
+			_, _ = b.buf.Write(p)
+		}
+	} else if len(p) > 0 {
+		b.truncated = true
+	}
+	return origLen, nil
+}
+
+func (b *boundedStderrBuffer) String() string {
+	if b.truncated {
+		return b.buf.String() + "... (stderr truncated)"
+	}
+	return b.buf.String()
+}
+
 // runGitCommand captures a started git command's output while ensuring that
 // every started process is reaped, including when output exceeds the limit.
 func runGitCommand(cmd *exec.Cmd, ctx context.Context, args ...string) (string, error) {
 	cmd.WaitDelay = 2 * time.Second
 
-	// Capture stderr separately for error reporting
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
+	// Capture stderr separately with a fixed memory cap for error reporting.
+	stderr := &boundedStderrBuffer{limit: maxGitStderrBytes}
+	cmd.Stderr = stderr
 
 	stdout := &limitedGitOutput{cmd: cmd, limit: MaxGitOutputBytes}
 	cmd.Stdout = stdout

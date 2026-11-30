@@ -55,7 +55,11 @@ type ScrollbackConfig struct {
 
 // CaptureScrollback captures scrollback from a tmux pane with optional compression.
 func CaptureScrollback(session, paneID string, config ScrollbackConfig) (*ScrollbackCapture, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), config.Timeout)
+	timeout := config.Timeout
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
 	return CaptureScrollbackContext(ctx, session, paneID, config)

@@ -85,6 +85,32 @@ var (
 	projectDirCache   = map[string]string{}
 )
 
+const maxProjectDirCacheEntries = 256
+
+func resolveProjectDirCached(dir string) string {
+	normalized := NormalizeProjectDir(dir)
+	if normalized == "" {
+		return ""
+	}
+
+	projectDirCacheMu.Lock()
+	cached, ok := projectDirCache[normalized]
+	projectDirCacheMu.Unlock()
+	if ok {
+		return cached
+	}
+
+	resolved := resolveProjectDir(normalized)
+
+	projectDirCacheMu.Lock()
+	if len(projectDirCache) >= maxProjectDirCacheEntries {
+		clear(projectDirCache)
+	}
+	projectDirCache[normalized] = resolved
+	projectDirCacheMu.Unlock()
+	return resolved
+}
+
 // CurrentProjectDir resolves the project a reader is standing in: the git
 // working tree root, or the working directory when that is not a repository.
 func CurrentProjectDir() string {
@@ -92,20 +118,7 @@ func CurrentProjectDir() string {
 	if err != nil {
 		return ""
 	}
-
-	projectDirCacheMu.Lock()
-	cached, ok := projectDirCache[cwd]
-	projectDirCacheMu.Unlock()
-	if ok {
-		return cached
-	}
-
-	resolved := resolveProjectDir(cwd)
-
-	projectDirCacheMu.Lock()
-	projectDirCache[cwd] = resolved
-	projectDirCacheMu.Unlock()
-	return resolved
+	return resolveProjectDirCached(cwd)
 }
 
 func resolveProjectDir(cwd string) string {
@@ -167,7 +180,7 @@ func persistChanges(projectDir string, entries []RecordedFileChange) error {
 // they exist only so the recorder can tell a second edit from a file that
 // merely stayed dirty, and no reader consumes them.
 func durableChangesForProject(projectDir string, since time.Time) ([]RecordedFileChange, bool) {
-	projectDir = NormalizeProjectDir(projectDir)
+	projectDir = resolveProjectDirCached(projectDir)
 	if projectDir == "" {
 		return nil, false
 	}

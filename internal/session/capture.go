@@ -506,7 +506,23 @@ func sanitizeGitRemote(raw string) string {
 		return trimmed
 	}
 	u, err := url.Parse(trimmed)
-	if err != nil || u.User == nil {
+	if err != nil {
+		if idx := strings.Index(trimmed, "://"); idx >= 0 {
+			rest := trimmed[idx+3:]
+			endAuth := strings.IndexAny(rest, "/?#")
+			authority := rest
+			suffix := ""
+			if endAuth >= 0 {
+				authority = rest[:endAuth]
+				suffix = rest[endAuth:]
+			}
+			if at := strings.LastIndex(authority, "@"); at >= 0 {
+				return trimmed[:idx+3] + authority[at+1:] + suffix
+			}
+		}
+		return trimmed
+	}
+	if u.User == nil {
 		return trimmed
 	}
 	u.User = nil

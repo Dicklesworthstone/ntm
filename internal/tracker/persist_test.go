@@ -288,3 +288,35 @@ func TestPersistRefusesAnEmptyProject(t *testing.T) {
 		t.Errorf("an empty batch should not error: %v", err)
 	}
 }
+
+func TestRecordedChanges_ResolvesGitRootFromSubdirectory(t *testing.T) {
+	fake := installFakeBackend(t)
+	repo := newGitRepo(t)
+	sub := filepath.Join(repo, "pkg", "sub")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatalf("mkdir subdir: %v", err)
+	}
+
+	fake.rows = append(fake.rows, state.FileChangeRow{
+		ProjectDir: NormalizeProjectDir(repo),
+		Session:    "sess-sub",
+		Agent:      "cc-1",
+		Path:       "pkg/sub/file.go",
+		ChangeType: string(FileModified),
+		CreatedAt:  time.Now(),
+	})
+
+	chdir(t, sub)
+	original := GlobalFileChanges
+	GlobalFileChanges = NewFileChangeStore(500)
+	t.Cleanup(func() { GlobalFileChanges = original })
+
+	changes := RecordedChanges()
+	if len(changes) != 1 || changes[0].Change.Path != "pkg/sub/file.go" {
+		t.Fatalf("RecordedChanges() from git subdir returned %+v, want repo-root row", changes)
+	}
+	byExplicitSub, ok := durableChangesForProject(sub, time.Time{})
+	if !ok || len(byExplicitSub) != 1 || byExplicitSub[0].Change.Path != "pkg/sub/file.go" {
+		t.Fatalf("durableChangesForProject(sub) returned (%+v, %v), want repo-root row", byExplicitSub, ok)
+	}
+}
