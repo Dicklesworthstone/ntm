@@ -379,7 +379,7 @@ func TestNormalizeCoordinationMailIgnoresReadMessagesForUnreadCounts(t *testing.
 	section := NormalizeCoordination(CoordinationInputs{
 		InboxByAgent: map[string][]agentmail.InboxMessage{
 			"BlueLake": {
-				{ID: 1, Subject: "read urgent", Importance: "urgent", ReadAt: readAt},
+				{ID: 1, Subject: "acknowledged urgent", Importance: "urgent", AckRequired: true, ReadAt: readAt, AcknowledgedAt: readAt},
 				{ID: 2, Subject: "unread urgent", Importance: "urgent", AckRequired: true, CreatedTS: agentmail.FlexTime{Time: now}},
 				{ID: 3, Subject: "unread normal", Importance: "normal", CreatedTS: agentmail.FlexTime{Time: now.Add(-time.Minute)}},
 			},

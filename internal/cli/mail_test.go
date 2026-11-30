@@ -2160,9 +2160,11 @@ func TestMailReadWithAllSkipsAlreadyReadMessages(t *testing.T) {
 
 func TestMailAckWithAllSkipsMessagesWithoutAckRequirement(t *testing.T) {
 	isolateOverseerSessionProbe(t)
+	readAt := &agentmail.FlexTime{Time: time.Now()}
 	inbox := []agentmail.InboxMessage{
 		{ID: 1, From: "BlueBear", Importance: "urgent", CreatedTS: agentmail.FlexTime{Time: time.Now()}},
-		{ID: 2, From: "BlueBear", Importance: "normal", CreatedTS: agentmail.FlexTime{Time: time.Now()}, AckRequired: true},
+		{ID: 2, From: "BlueBear", Importance: "normal", CreatedTS: agentmail.FlexTime{Time: time.Now()}, AckRequired: true, ReadAt: readAt},
+		{ID: 3, From: "BlueBear", Importance: "urgent", AckRequired: true, ReadAt: readAt, AcknowledgedAt: readAt},
 	}
 	stub := newMailStub(t, inbox)
 	defer stub.Close()

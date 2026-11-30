@@ -1392,7 +1392,7 @@ func mailMessageMatchesAction(msg agentmail.InboxMessage, action mailAction) boo
 	case mailActionRead:
 		return msg.ReadAt == nil
 	case mailActionAck:
-		return msg.AckRequired
+		return msg.PendingAck()
 	default:
 		return true
 	}

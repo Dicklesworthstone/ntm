@@ -280,7 +280,7 @@ func getInboxTally(ctx context.Context, client *agentmail.Client, projectKey, ag
 
 	tally := inboxTally{Total: len(msgs)}
 	for _, msg := range msgs {
-		if msg.AckRequired {
+		if msg.PendingAck() {
 			tally.PendingAck++
 		}
 		if !isUnreadInboxMessage(msg) {
@@ -683,7 +683,7 @@ func fetchAgentMailDataContext(parent context.Context, projectKey string) (*Snap
 		unread := 0
 		pendingAck := 0
 		for _, msg := range inbox {
-			if msg.AckRequired {
+			if msg.PendingAck() {
 				pendingAck++
 			}
 			if !isUnreadInboxMessage(msg) {

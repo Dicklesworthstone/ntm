@@ -721,7 +721,7 @@ func summarizeMail(inboxByAgent map[string][]agentmail.InboxMessage, now time.Ti
 		stats := AgentMailStats{}
 		var latestAt time.Time
 		for _, msg := range inbox {
-			if msg.AckRequired {
+			if msg.PendingAck() {
 				stats.Pending++
 				mail.PendingAck++
 			}

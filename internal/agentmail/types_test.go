@@ -443,13 +443,14 @@ func TestFlexTimeUnmarshalJSON_BareFormatParsedAsUTC(t *testing.T) {
 // TestInboxMessageUnmarshalJSON_ReadTS verifies inbox rows decode as read when
 // the server sends "read_ts" (the actual fetch_inbox field name) rather than
 // "read_at". Regression test for the mail_nudge forever-unread bug (#277):
-// the fixture is a verbatim live fetch_inbox row (include_body:false).
+// the fixture includes both recipient timestamps from the fetch_inbox wire format.
 func TestInboxMessageUnmarshalJSON_ReadTS(t *testing.T) {
 	t.Parallel()
 
 	fixture := `[{"id":272,"subject":"...","from":"AmberCompass",
  "created_ts":"2026-08-31T04:07:13.425906Z",
- "read_ts":"2026-08-31T04:07:53.154091Z","kind":"to"}]`
+ "read_ts":"2026-08-31T04:07:53.154091Z","ack_required":true,
+ "ack_ts":"2026-08-31T04:08:13Z","kind":"to"}]`
 
 	var messages []InboxMessage
 	if err := json.Unmarshal([]byte(fixture), &messages); err != nil {
@@ -459,6 +460,9 @@ func TestInboxMessageUnmarshalJSON_ReadTS(t *testing.T) {
 		t.Fatalf("len(messages) = %d, want 1", len(messages))
 	}
 	msg := messages[0]
+	if !msg.AckRequired || msg.PendingAck() || msg.AcknowledgedAt == nil || msg.AcknowledgedAt.Format(time.RFC3339) != "2026-08-31T04:08:13Z" {
+		t.Fatalf("lost recipient acknowledgement receipt: %+v", msg)
+	}
 	if msg.ReadAt == nil {
 		t.Fatal("ReadAt = nil for a message the server marked read via read_ts; it would count as unread forever")
 	}
