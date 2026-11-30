@@ -309,6 +309,10 @@ func (c *ReservationConflict) UnmarshalJSON(data []byte) error {
 
 // RegisterAgentOptions contains options for registering an agent.
 type RegisterAgentOptions struct {
+	// ExpectedProjectID binds registration to a verified ensure_project result
+	// when the server includes project_id in its agent receipt.
+	ExpectedProjectID int
+
 	ProjectKey      string
 	Program         string
 	Model           string

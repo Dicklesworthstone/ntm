@@ -114,6 +114,18 @@ func (c *Client) EnsureProject(ctx context.Context, projectKey string) (*Project
 	return &project, nil
 }
 
+// EnsureRegistrationProject verifies the scope before a launch publishes identities.
+func (c *Client) EnsureRegistrationProject(ctx context.Context, projectKey string) (*Project, error) {
+	project, err := c.EnsureProject(ctx, projectKey)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(project.HumanKey) == "" || !ProjectKeysEquivalent(projectKey, project.HumanKey) {
+		return nil, errors.New("Agent Mail returned a missing or different registration project")
+	}
+	return project, nil
+}
+
 // attachPaneBinding adds the caller's tmux pane id to a registration call's
 // arguments when it is a bare %N address, which is the only shape the server's
 // pane-binding contract accepts. Registration works without a pane binding, so
@@ -181,13 +193,7 @@ func (c *Client) RegisterAgent(ctx context.Context, opts RegisterAgentOptions) (
 		return nil, err
 	}
 
-	var agent Agent
-	if err := json.Unmarshal(result, &agent); err != nil {
-		return nil, NewAPIError("register_agent", 0, err)
-	}
-	c.rememberRegistrationToken(opts.ProjectKey, &agent)
-
-	return &agent, nil
+	return c.readRegistrationReceipt("register_agent", opts, opts.Name, result)
 }
 
 // CreateAgentIdentity creates a new unique agent identity.
@@ -210,12 +216,25 @@ func (c *Client) CreateAgentIdentity(ctx context.Context, opts RegisterAgentOpti
 		return nil, err
 	}
 
+	// A create name is a hint; the server chooses the new identity.
+	return c.readRegistrationReceipt("create_agent_identity", opts, "", result)
+}
+
+func (c *Client) readRegistrationReceipt(tool string, opts RegisterAgentOptions, requestedName string, result json.RawMessage) (*Agent, error) {
 	var agent Agent
 	if err := json.Unmarshal(result, &agent); err != nil {
-		return nil, NewAPIError("create_agent_identity", 0, err)
+		return nil, NewAPIError(tool, 0, err)
+	}
+	if strings.TrimSpace(agent.Name) == "" || (requestedName != "" && !strings.EqualFold(agent.Name, requestedName)) {
+		return nil, NewAPIError(tool, 0, errors.New("missing or mismatched registered agent identity"))
+	}
+	if opts.ExpectedProjectID > 0 && agent.ProjectID != 0 && agent.ProjectID != opts.ExpectedProjectID {
+		return nil, NewAPIError(tool, 0, errors.New("agent registered in a different project"))
 	}
 	c.rememberRegistrationToken(opts.ProjectKey, &agent)
-
+	if requestedName != "" && requestedName != agent.Name && agent.RegistrationToken != "" {
+		c.SetRegistrationToken(opts.ProjectKey, requestedName, agent.RegistrationToken)
+	}
 	return &agent, nil
 }
 

@@ -1140,3 +1140,53 @@ func TestHydrateClientTokensForProjectLargeDirSlugPrecedenceAndCrossProcessFresh
 		t.Fatalf("stale slug token leaked alongside primary: got %q", tok)
 	}
 }
+
+func TestSessionRegistrationRejectsUnconfirmedReceipts(t *testing.T) {
+	for _, tc := range []struct {
+		name, returnedName string
+		wrongProject       bool
+		agentProjectID     int
+	}{
+		{"wrong project path", "GreenCastle", true, 7},
+		{"wrong agent", "BlueLake", false, 7},
+		{"wrong agent project", "GreenCastle", false, 8},
+		{"missing agent", "", false, 7},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+			project := t.TempDir()
+			const session, name = "coord-receipt", "GreenCastle"
+			seed := &SessionAgentInfo{AgentName: name, ProjectKey: project, RegistrationToken: "prior", LastActiveAt: time.Unix(100, 0)}
+			if err := SaveSessionAgent(session, project, seed); err != nil {
+				t.Fatal(err)
+			}
+			otherProject := t.TempDir()
+			server := httptest.NewServer(mockMCPHandler(t, map[string]func(map[string]interface{}) (interface{}, *JSONRPCError){
+				"ensure_project": func(map[string]interface{}) (interface{}, *JSONRPCError) {
+					if tc.wrongProject {
+						return Project{ID: 8, HumanKey: otherProject}, nil
+					}
+					return Project{ID: 7, HumanKey: project}, nil
+				},
+				"register_agent": func(map[string]interface{}) (interface{}, *JSONRPCError) {
+					if tc.wrongProject {
+						t.Error("registered after receiving another project")
+					}
+					return Agent{Name: tc.returnedName, ProjectID: tc.agentProjectID, RegistrationToken: "unverified"}, nil
+				},
+			}))
+			defer server.Close()
+			client := NewClient(WithBaseURL(server.URL + "/"))
+			if _, err := client.RegisterSessionAgent(t.Context(), session, project); err == nil {
+				t.Fatal("unconfirmed registration succeeded")
+			}
+			stored, err := LoadSessionAgent(session, project)
+			if err != nil || stored == nil || stored.RegistrationToken != seed.RegistrationToken || !stored.LastActiveAt.Equal(seed.LastActiveAt) {
+				t.Fatalf("unconfirmed response changed persisted registration: %+v, %v", stored, err)
+			}
+			if client.RegistrationToken(project, tc.returnedName) == "unverified" || client.RegistrationToken(project, name) == "unverified" {
+				t.Fatal("unverified credential entered the client cache")
+			}
+		})
+	}
+}

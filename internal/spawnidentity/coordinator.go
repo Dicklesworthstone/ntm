@@ -12,7 +12,6 @@ package spawnidentity
 
 import (
 	"context"
-	"errors"
 	"strings"
 	"time"
 
@@ -31,6 +30,9 @@ type AgentMailSpawnStatus struct {
 	AgentsRegistered  int               `json:"agents_registered"`
 	AgentsFailed      int               `json:"agents_failed"`
 	AgentMap          map[string]string `json:"agent_map,omitempty"` // stable %pane_id -> agent name
+	// LocalAgentMap retains offline identities whose registration was not
+	// confirmed. These panes count toward AgentsFailed, never AgentsRegistered.
+	LocalAgentMap map[string]string `json:"local_agent_map,omitempty"`
 	// SessionAgent is the session-level identity `ntm lock` and the session
 	// coordinator act as (RegisterSession); absent when it was not registered.
 	SessionAgent string `json:"session_agent,omitempty"`
@@ -192,7 +194,7 @@ func RegisterBatch(ctx context.Context, projectKey, session string, agents []Age
 }
 
 // Coordinator owns one Agent Mail client, availability probe, project
-// registration, session registry, and transient-busy reconciliation set for
+// registration, and session registry for
 // the lifetime of a spawn (or batch registration). Initialization is lazy:
 // nothing contacts Agent Mail until the first PrepareAgent call, so a spawn
 // with zero agents (or with registration disabled) pays no cost.
@@ -218,10 +220,8 @@ type Coordinator struct {
 	available   bool
 	projectOK   bool
 	registry    *agentmail.SessionAgentRegistry
-	// reconciledIDs tracks agent IDs already claimed by transient-busy
-	// reconciliation so two panes never match the same server-side agent.
-	reconciledIDs map[int]bool
-	status        *AgentMailSpawnStatus
+	projectID   int
+	status      *AgentMailSpawnStatus
 	// livePanes maps pane id -> #{pane_pid} for the session as observed when
 	// the coordinator initialized (refreshed on a miss); liveness derives from
 	// it. Both are nil when the topology could not be read, which makes every
@@ -235,10 +235,9 @@ type Coordinator struct {
 // identities register under projectKey.
 func New(projectKey, session string, opts Options) *Coordinator {
 	return &Coordinator{
-		projectKey:    projectKey,
-		session:       session,
-		opts:          opts,
-		reconciledIDs: make(map[int]bool),
+		projectKey: projectKey,
+		session:    session,
+		opts:       opts,
 	}
 }
 
@@ -301,10 +300,12 @@ func (c *Coordinator) ensureInit(parentCtx context.Context) {
 	// Ensure project exists; success also marks Agent Mail available.
 	ctx, cancel := context.WithTimeout(parentCtx, 15*time.Second)
 	defer cancel()
-	if _, err := c.client.EnsureProject(ctx, c.projectKey); err != nil {
+	project, err := c.client.EnsureRegistrationProject(ctx, c.projectKey)
+	if err != nil {
 		c.warnf("Agent Mail project registration failed: %v", err)
 		return
 	}
+	c.projectID = project.ID
 	c.available = true
 	c.status.Available = true
 	c.projectOK = true
@@ -357,11 +358,12 @@ func (c *Coordinator) PrepareAgent(parentCtx context.Context, agent Agent) {
 		c.registry.HydrateClientTokens(c.client)
 		reregCtx, reregCancel := context.WithTimeout(parentCtx, 15*time.Second)
 		reregistered, reregErr := c.client.RegisterAgent(reregCtx, agentmail.RegisterAgentOptions{
-			ProjectKey: c.projectKey,
-			Program:    reuseProgram,
-			Model:      reuseModel,
-			Name:       existingName,
-			PaneID:     agent.PaneID,
+			ExpectedProjectID: c.projectID,
+			ProjectKey:        c.projectKey,
+			Program:           reuseProgram,
+			Model:             reuseModel,
+			Name:              existingName,
+			PaneID:            agent.PaneID,
 		})
 		reregCancel()
 		// Re-registration can ROTATE this identity's registration token:
@@ -376,18 +378,24 @@ func (c *Coordinator) PrepareAgent(parentCtx context.Context, agent Agent) {
 		// untouched — reuse must survive an offline server (#69), and
 		// SetRegistrationToken("") would DELETE the entry. A response naming
 		// a different identity is not ours to record against this name.
-		if reregErr == nil && reregistered != nil &&
-			reregistered.RegistrationToken != "" &&
-			(reregistered.Name == "" || reregistered.Name == existingName) {
-			c.registry.SetRegistrationToken(existingName, reregistered.RegistrationToken)
-		}
-
-		c.status.AgentsRegistered++
-		c.status.AgentMap[agent.PaneID] = existingName
-		if recoveredFrom != "" {
-			c.infof("Reused existing identity for pane %d: %s (recovered from pane %s, no longer live)", agent.PaneIndex, existingName, recoveredFrom)
+		if reregErr != nil {
+			c.status.AgentsFailed++
+			if c.status.LocalAgentMap == nil {
+				c.status.LocalAgentMap = make(map[string]string)
+			}
+			c.status.LocalAgentMap[agent.PaneID] = existingName
+			c.warnf("Retained local identity %s for pane %d; Agent Mail could not confirm registration: %v", existingName, agent.PaneIndex, reregErr)
 		} else {
-			c.infof("Reused existing identity for pane %d: %s", agent.PaneIndex, existingName)
+			if reregistered.RegistrationToken != "" {
+				c.registry.SetRegistrationToken(existingName, reregistered.RegistrationToken)
+			}
+			c.status.AgentsRegistered++
+			c.status.AgentMap[agent.PaneID] = existingName
+			if recoveredFrom != "" {
+				c.infof("Reused existing identity for pane %d: %s (recovered from pane %s, no longer live)", agent.PaneIndex, existingName, recoveredFrom)
+			} else {
+				c.infof("Reused existing identity for pane %d: %s", agent.PaneIndex, existingName)
+			}
 		}
 		c.publishIdentity(agent, existingName)
 		c.registry.AddAgent(agent.PaneTitle, agent.PaneID, existingName)
@@ -417,47 +425,20 @@ func (c *Coordinator) PrepareAgent(parentCtx context.Context, agent Agent) {
 
 	regCtx, regCancel := context.WithTimeout(parentCtx, 15*time.Second)
 	registered, err := c.client.CreateAgentIdentity(regCtx, agentmail.RegisterAgentOptions{
-		ProjectKey: c.projectKey,
-		Program:    program,
-		Model:      model,
-		PaneID:     agent.PaneID,
+		ExpectedProjectID: c.projectID,
+		ProjectKey:        c.projectKey,
+		Program:           program,
+		Model:             model,
+		PaneID:            agent.PaneID,
 	})
 	regCancel()
 
 	if err != nil {
-		// On transient busy errors, the agent may have been created server-side
-		// despite the error. Reconcile by listing agents and checking.
-		if errors.Is(err, agentmail.ErrTransientBusy) {
-			reconcileCtx, reconcileCancel := context.WithTimeout(parentCtx, 5*time.Second)
-			allAgents, listErr := c.client.ListAgents(reconcileCtx, c.projectKey)
-			reconcileCancel()
-			if listErr == nil {
-				// Look for a recently-created agent matching our program/model
-				// that hasn't already been claimed by a prior pane.
-				var found *agentmail.Agent
-				for i := range allAgents {
-					if allAgents[i].Program == program && allAgents[i].Model == model {
-						if !c.reconciledIDs[allAgents[i].ID] {
-							if found == nil || allAgents[i].ID > found.ID {
-								found = &allAgents[i]
-							}
-						}
-					}
-				}
-				if found != nil {
-					// Agent was actually created — treat as success
-					c.reconciledIDs[found.ID] = true
-					registered = found
-					err = nil
-					c.infof("Reconciled busy response for pane %d: agent %s exists", agent.PaneIndex, found.Name)
-				}
-			}
-		}
-		if err != nil {
-			c.status.AgentsFailed++
-			c.warnf("Agent Mail registration failed for pane %d: %v", agent.PaneIndex, err)
-			return
-		}
+		// A busy create may have committed. Program and model are shared by
+		// other panes and cannot prove which server identity belongs here.
+		c.status.AgentsFailed++
+		c.warnf("Agent Mail registration unconfirmed for pane %d: %v", agent.PaneIndex, err)
+		return
 	}
 
 	// Write the per-pane identity file(s) so Agent Mail and notify hooks can

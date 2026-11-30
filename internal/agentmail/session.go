@@ -304,7 +304,8 @@ func (c *Client) RegisterSessionAgent(ctx context.Context, sessionName, workingD
 	// exists: Agent Mail may have rebuilt its database from the archive since
 	// the last NTM run, and this lightweight required call is also the
 	// reachability probe.
-	if _, err := c.EnsureProject(ctx, workingDir); err != nil {
+	project, err := c.EnsureRegistrationProject(ctx, workingDir)
+	if err != nil {
 		return nil, fmt.Errorf("ensuring project: %w", err)
 	}
 
@@ -321,28 +322,25 @@ func (c *Client) RegisterSessionAgent(ctx context.Context, sessionName, workingD
 		if existing.RegistrationToken != "" {
 			c.SetRegistrationToken(workingDir, existing.AgentName, existing.RegistrationToken)
 		}
-		existing.LastActiveAt = time.Now()
-		if err := SaveSessionAgent(sessionName, workingDir, existing); err != nil {
-			return nil, err
-		}
 		// Update activity on server (re-register updates last_active_ts)
 		agent, serverErr := c.RegisterAgent(ctx, RegisterAgentOptions{
-			ProjectKey:      workingDir,
-			Program:         "ntm",
-			Model:           "coordinator",
-			Name:            existing.AgentName,
-			TaskDescription: fmt.Sprintf("NTM session coordinator for %s", sessionName),
+			ExpectedProjectID: project.ID,
+			ProjectKey:        workingDir,
+			Program:           "ntm",
+			Model:             "coordinator",
+			Name:              existing.AgentName,
+			TaskDescription:   fmt.Sprintf("NTM session coordinator for %s", sessionName),
 		})
 		if serverErr != nil {
 			// Return local state but pass error up so caller can warn
 			return existing, fmt.Errorf("updating server activity: %w", serverErr)
 		}
-		// Persist a (re)issued token for the next process.
-		if agent != nil && agent.RegistrationToken != "" && agent.RegistrationToken != existing.RegistrationToken {
+		existing.LastActiveAt = time.Now()
+		if agent.RegistrationToken != "" {
 			existing.RegistrationToken = agent.RegistrationToken
-			if err := SaveSessionAgent(sessionName, workingDir, existing); err != nil {
-				return nil, err
-			}
+		}
+		if err := SaveSessionAgent(sessionName, workingDir, existing); err != nil {
+			return nil, err
 		}
 		return existing, nil
 	}
@@ -350,10 +348,11 @@ func (c *Client) RegisterSessionAgent(ctx context.Context, sessionName, workingD
 	// Register the agent. Omit Name so the server auto-generates a valid
 	// adjective+noun identity; persist it locally so we can reuse it.
 	agent, err := c.RegisterAgent(ctx, RegisterAgentOptions{
-		ProjectKey:      workingDir,
-		Program:         "ntm",
-		Model:           "coordinator",
-		TaskDescription: fmt.Sprintf("NTM session coordinator for %s", sessionName),
+		ExpectedProjectID: project.ID,
+		ProjectKey:        workingDir,
+		Program:           "ntm",
+		Model:             "coordinator",
+		TaskDescription:   fmt.Sprintf("NTM session coordinator for %s", sessionName),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("registering agent: %w", err)

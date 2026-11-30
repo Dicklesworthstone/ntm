@@ -141,10 +141,14 @@ func fakeSpawnMailServer(t *testing.T, agentName string) (*httptest.Server, func
 		case "health_check":
 			result = map[string]interface{}{"status": "ok"}
 		case "ensure_project":
-			result = map[string]interface{}{"id": 1, "slug": "proj", "human_key": "proj"}
+			result = map[string]interface{}{"id": 1, "slug": "proj", "human_key": req.Params.Arguments["human_key"]}
 		case "create_agent_identity", "register_agent":
+			name := agentName
+			if requested, ok := req.Params.Arguments["name"].(string); req.Params.Name == "register_agent" && ok && requested != "" {
+				name = requested
+			}
 			result = map[string]interface{}{
-				"id": 42, "name": agentName,
+				"id": 42, "name": name,
 				"program": req.Params.Arguments["program"],
 				"model":   req.Params.Arguments["model"],
 			}
