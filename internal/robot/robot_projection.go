@@ -1217,17 +1217,19 @@ func publishNormalizedAttentionSignals(ctx context.Context, feed *AttentionFeed,
 	// durable baseline makes unchanged refreshes quiet across process restarts,
 	// cooldown expiry and journal GC. Missing/unavailable sections must not clear
 	// their previous baseline and manufacture a change when the source recovers.
-	groups := []struct {
-		name   string
-		known  bool
-		events []AttentionEvent
-	}{
-		{"work", signals.Work != nil && signals.Work.Available && signals.Work.Triage != nil, nil},
-		{"coordination", signals.Coordination != nil && signals.Coordination.Available, nil},
-		{"health", signals.Health != nil, normalizedSourceHealthEvents(observedAt, "", signals.Health)},
-		{"incidents", signals.Incidents != nil, normalizedIncidentEvents(observedAt, "", signals.Incidents)},
-		{"mail", signals.Coordination != nil && signals.Coordination.MailComplete, nil},
-		{"reservations", signals.Coordination != nil && signals.Coordination.ReservationsComplete, nil},
+	type observationGroup struct {
+		name      string
+		recipient string
+		known     bool
+		events    []AttentionEvent
+	}
+	groups := []observationGroup{
+		{name: "work", known: signals.Work != nil && signals.Work.Available && signals.Work.Triage != nil},
+		{name: "coordination", known: signals.Coordination != nil && signals.Coordination.Available},
+		{name: "health", known: signals.Health != nil, events: normalizedSourceHealthEvents(observedAt, "", signals.Health)},
+		{name: "incidents", known: signals.Incidents != nil, events: normalizedIncidentEvents(observedAt, "", signals.Incidents)},
+		{name: "mail", known: signals.Coordination != nil && signals.Coordination.MailComplete},
+		{name: "reservations", known: signals.Coordination != nil && signals.Coordination.ReservationsComplete},
 	}
 	if event := normalizedTopRecommendationEvent(observedAt, "", signals.Work); event != nil {
 		groups[0].events = []AttentionEvent{*event}
@@ -1235,11 +1237,32 @@ func publishNormalizedAttentionSignals(ctx context.Context, feed *AttentionFeed,
 	for _, event := range normalizedCoordinationProblemEvents(observedAt, "", signals.Coordination) {
 		switch {
 		case event.Category == EventCategoryMail:
+			if event.ReasonCode == string(adapters.ReasonCoordinationUrgentMail) || event.ReasonCode == string(adapters.ReasonCoordinationPendingAck) {
+				continue
+			}
+			// Backlog retains its aggregate threshold and collection authority.
 			groups[4].events = append(groups[4].events, event)
 		case event.ReasonCode == string(adapters.ReasonCoordinationReservationConflict):
 			groups[5].events = append(groups[5].events, event)
 		default:
 			groups[1].events = append(groups[1].events, event)
+		}
+	}
+	if signals.Coordination != nil && signals.Coordination.Mail != nil {
+		// Each map entry represents a successfully read inbox, including an
+		// explicit empty result. A bounded or partial sweep may update those
+		// recipients, but cannot clear or renotify an omitted recipient merely
+		// because the active roster changed. Do not synthesize project totals
+		// by adding unseen recipients' older observations to this collection.
+		for _, name := range sortedMapKeys(signals.Coordination.Mail.ByAgent) {
+			recipient := strings.TrimSpace(name)
+			if recipient == "" {
+				continue
+			}
+			groups = append(groups, observationGroup{
+				name: "mail", recipient: recipient, known: true,
+				events: normalizedRecipientMailEvents(observedAt, recipient, signals.Coordination.Mail.ByAgent[name]),
+			})
 		}
 	}
 	for _, group := range groups {
@@ -1265,7 +1288,11 @@ func publishNormalizedAttentionSignals(ctx context.Context, feed *AttentionFeed,
 			return fmt.Errorf("encode normalized attention observation: %w", err)
 		}
 		revision := sha256.Sum256(payload)
-		scope, _ := json.Marshal([]string{"projection", project, group.name})
+		scopeParts := []string{"projection", project, group.name}
+		if group.recipient != "" {
+			scopeParts = append(scopeParts, group.recipient)
+		}
+		scope, _ := json.Marshal(scopeParts)
 		appended, err := feed.PublishObservation(ctx, &state.AttentionObservation{
 			Scope: string(scope), ProjectDir: project, Revision: fmt.Sprintf("%x", revision),
 			ObservedAt: observedAt, Payload: payload,
@@ -1292,6 +1319,25 @@ func publishNormalizedAttentionSignals(ctx context.Context, feed *AttentionFeed,
 		}
 	}
 	return nil
+}
+
+// Urgent mail and pending acknowledgements have recipient-local authority.
+// Their identity and counts must not depend on which other inboxes were read.
+func normalizedRecipientMailEvents(ts time.Time, recipient string, stats adapters.AgentMailStats) []AttentionEvent {
+	var problems []adapters.CoordinationProblem
+	if stats.Urgent > 0 {
+		problems = append(problems, adapters.CoordinationProblem{
+			Kind: "urgent_mail", Severity: string(adapters.SeverityError),
+			Summary: fmt.Sprintf("%s has %d urgent unread message(s)", recipient, stats.Urgent), Agents: []string{recipient},
+		})
+	}
+	if stats.Pending > 0 {
+		problems = append(problems, adapters.CoordinationProblem{
+			Kind: "pending_ack", Severity: string(adapters.SeverityWarning),
+			Summary: fmt.Sprintf("%s has %d message(s) awaiting acknowledgement", recipient, stats.Pending), Agents: []string{recipient},
+		})
+	}
+	return normalizedCoordinationProblemEvents(ts, "", &adapters.CoordinationSection{Problems: problems})
 }
 
 func normalizedObservationFingerprint(event AttentionEvent) string {

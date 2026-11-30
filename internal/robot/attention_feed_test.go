@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Dicklesworthstone/ntm/internal/agentmail"
 	ntmevents "github.com/Dicklesworthstone/ntm/internal/events"
 	"github.com/Dicklesworthstone/ntm/internal/integrations/pt"
 	"github.com/Dicklesworthstone/ntm/internal/robot/adapters"
@@ -2804,18 +2805,23 @@ func newTestAttentionStore(t *testing.T) *state.Store {
 }
 
 func normalizedAttentionFixture(at time.Time, bead string, pending int) *adapters.AggregatedSignals {
+	inbox := make([]agentmail.InboxMessage, pending)
+	readAt := agentmail.FlexTime{Time: at}
+	for i := range inbox {
+		inbox[i] = agentmail.InboxMessage{
+			ID: i + 1, AckRequired: true, ReadAt: &readAt, CreatedTS: agentmail.FlexTime{Time: at},
+		}
+	}
 	signals := &adapters.AggregatedSignals{
-		CollectedAt:  at,
-		Work:         &adapters.WorkSection{Available: true, Triage: &adapters.WorkTriage{}},
-		Coordination: &adapters.CoordinationSection{Available: true, MailComplete: true, ReservationsComplete: true},
+		CollectedAt: at,
+		Work:        &adapters.WorkSection{Available: true, Triage: &adapters.WorkTriage{}},
+		Coordination: adapters.NormalizeCoordination(adapters.CoordinationInputs{
+			InboxByAgent: map[string][]agentmail.InboxMessage{"BlueLake": inbox},
+			MailComplete: true, ReservationsComplete: true, Now: at,
+		}),
 	}
 	if bead != "" {
 		signals.Work.Triage = &adapters.WorkTriage{TopRecommendation: &adapters.WorkRecommendation{ID: bead, Title: "Ready task", Priority: 1}}
-	}
-	if pending > 0 {
-		signals.Coordination.Problems = []adapters.CoordinationProblem{{
-			Kind: "pending_ack", Severity: "warning", Summary: fmt.Sprintf("%d message(s) awaiting acknowledgement", pending), Agents: []string{"BlueLake"},
-		}}
 	}
 	return signals
 }
