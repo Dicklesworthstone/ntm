@@ -1,6 +1,8 @@
 package cli
 
 import (
+	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -642,5 +644,34 @@ func TestLogsShortAgentTypeAndColorIncludeGrokAndPi(t *testing.T) {
 	}
 	if got := shortAgentTypeLocal("pi"); got != "pi" {
 		t.Fatalf("shortAgentTypeLocal(pi) = %q, want pi", got)
+	}
+}
+
+func TestClassifyControllerSpawnErrorAndEnvelope(t *testing.T) {
+	t.Parallel()
+
+	code, _ := classifyControllerSpawnError(errors.New("session 'missing' not found"))
+	if code != robot.ErrCodeSessionNotFound {
+		t.Fatalf("missing session code = %q, want %q", code, robot.ErrCodeSessionNotFound)
+	}
+	code, _ = classifyControllerSpawnError(errors.New("invalid agent type 'bogus'"))
+	if code != robot.ErrCodeInvalidFlag {
+		t.Fatalf("invalid agent type code = %q, want %q", code, robot.ErrCodeInvalidFlag)
+	}
+	code, _ = classifyControllerSpawnError(errors.New("tmux socket broken"))
+	if code != robot.ErrCodeInternalError {
+		t.Fatalf("generic failure code = %q, want %q", code, robot.ErrCodeInternalError)
+	}
+
+	resp := ControllerResponse{
+		RobotResponse: robot.NewRobotResponse(true),
+		Session:       "proj",
+	}
+	raw, err := json.Marshal(resp)
+	if err != nil {
+		t.Fatalf("marshal ControllerResponse: %v", err)
+	}
+	if !strings.Contains(string(raw), `"success":true`) || !strings.Contains(string(raw), `"timestamp":"`) {
+		t.Fatalf("ControllerResponse JSON missing robot envelope fields: %s", string(raw))
 	}
 }

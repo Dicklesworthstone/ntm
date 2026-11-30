@@ -691,7 +691,7 @@ func executeAdd(ctx context.Context, opts AddOptions, emitResult bool) error {
 
 	// Add agents
 	flatAgents := opts.Agents.Flatten()
-	ccCount, codCount, gmiCount, agyCount, grokCount, ollamaCount, cursorCount, windsurfCount, aiderCount, opencodeCount, ompCount := 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+	ccCount, codCount, gmiCount, agyCount, grokCount, ollamaCount, cursorCount, windsurfCount, aiderCount, opencodeCount, ompCount, piCount := 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 	var rateLimitTracker *ratelimit.RateLimitTracker
 	openAICooldownWaited := false
 	ollamaHost := ""
@@ -820,6 +820,8 @@ func executeAdd(ctx context.Context, opts AddOptions, emitResult bool) error {
 			opencodeCount++
 		case AgentTypeOmp:
 			ompCount++
+		case AgentTypePi:
+			piCount++
 		}
 
 		// Claude Code reads hooks only from settings: the safety policy, dcg
@@ -1226,6 +1228,7 @@ func executeAdd(ctx context.Context, opts AddOptions, emitResult bool) error {
 			AddedAider:          aiderCount,
 			AddedOpencode:       opencodeCount,
 			AddedOmp:            ompCount,
+			AddedPi:             piCount,
 			TotalAdded:          totalAgents,
 			NewPanes:            newPanes,
 			AgentMail:           agentMailStatus,

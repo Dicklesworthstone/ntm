@@ -252,3 +252,13 @@ func TestCleanupCmd_ProjectionsFlagClearsStaleRuntimeProjections(t *testing.T) {
 		t.Fatal("expected fresh-proj-sess to remain after ClearStaleProjections")
 	}
 }
+
+func TestCleanupRejectsNegativeAndOverflowMaxAge(t *testing.T) {
+	for _, flagVal := range []string{"-1", "99999999"} {
+		cmd := newCleanupCmd()
+		cmd.SetArgs([]string{"--dry-run", "--max-age=" + flagVal})
+		if err := cmd.Execute(); err == nil {
+			t.Fatalf("cleanup --max-age=%s unexpectedly succeeded", flagVal)
+		}
+	}
+}

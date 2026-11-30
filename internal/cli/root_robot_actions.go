@@ -596,10 +596,11 @@ func dispatchRobotActionsAndParity(cmd *cobra.Command, robotDryRunEffective bool
 		}
 		resp, err := buildControllerResponse(cmd.Context(), opts)
 		if err != nil {
-			failRobotCommand(err, robot.ErrCodeSessionNotFound, "Use 'ntm list' to see available sessions", "robot-controller-spawn")
+			errCode, hint := classifyControllerSpawnError(err)
+			failRobotCommand(err, errCode, hint, "robot-controller-spawn")
 			return true
 		}
-		if err := output.PrintJSON(resp); err != nil {
+		if err := robot.Output(resp, robot.GetOutputFormat()); err != nil {
 			recordRobotProcessExit(err)
 		}
 		return true

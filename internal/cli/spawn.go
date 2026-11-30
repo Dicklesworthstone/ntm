@@ -327,10 +327,22 @@ func parseLocalFallbackProvider(raw string) (AgentType, error) {
 		return AgentTypeGemini, nil
 	case agentpkg.AgentTypeAntigravity:
 		return AgentTypeAntigravity, nil
+	case agentpkg.AgentTypeGrok:
+		return AgentTypeGrok, nil
 	case agentpkg.AgentTypeOmp:
 		return AgentTypeOmp, nil
+	case agentpkg.AgentTypePi:
+		return AgentTypePi, nil
+	case agentpkg.AgentTypeOpencode:
+		return AgentTypeOpencode, nil
+	case agentpkg.AgentTypeCursor:
+		return AgentTypeCursor, nil
+	case agentpkg.AgentTypeWindsurf:
+		return AgentTypeWindsurf, nil
+	case agentpkg.AgentTypeAider:
+		return AgentTypeAider, nil
 	default:
-		return "", fmt.Errorf("invalid --local-fallback-provider %q (expected one of: cc|cod|gmi|agy|omp)", raw)
+		return "", fmt.Errorf("invalid --local-fallback-provider %q (expected one of: cc|cod|gmi|agy|grok|omp|pi|oc|cursor|windsurf|aider)", raw)
 	}
 }
 
@@ -2122,7 +2134,7 @@ Examples:
 	cmd.Flags().StringVar(&localModel, "local-model", "codellama:latest", "Ollama model to run for --local/--ollama agents")
 	cmd.Flags().StringVar(&localHost, "local-host", "", "Ollama host URL for --local/--ollama agents (overrides OLLAMA_HOST/NTM_OLLAMA_HOST)")
 	cmd.Flags().BoolVar(&localFallback, "local-fallback", false, "Fallback local Ollama agents to cloud provider when preflight fails")
-	cmd.Flags().StringVar(&localFallbackProvider, "local-fallback-provider", "cod", "Provider for --local-fallback: cc|cod|gmi|agy|omp")
+	cmd.Flags().StringVar(&localFallbackProvider, "local-fallback-provider", "cod", "Provider for --local-fallback: cc|cod|gmi|agy|grok|omp|pi|oc|cursor|windsurf|aider")
 	cmd.Flags().Var(NewAgentSpecsValue(AgentTypeCursor, &agentSpecs), "cursor", "Cursor agents (N or N:model)")
 	cmd.Flags().Var(NewAgentSpecsValue(AgentTypeWindsurf, &agentSpecs), "windsurf", "Windsurf agents (N or N:model)")
 	cmd.Flags().Var(NewAgentSpecsValue(AgentTypeAider, &agentSpecs), "aider", "Aider agents (N or N:model)")
@@ -2170,7 +2182,7 @@ Examples:
 	cmd.Flags().BoolVarP(&assignVerbose, "assign-verbose", "", false, "Show detailed scoring/decision logs during assignment")
 	cmd.Flags().BoolVarP(&assignQuiet, "assign-quiet", "", false, "Suppress non-essential assignment output")
 	cmd.Flags().DurationVar(&assignTimeout, "assign-timeout", 30*time.Second, "Timeout for external calls during assignment (bv, br, Agent Mail)")
-	cmd.Flags().StringVar(&assignAgentType, "assign-agent", "", "Filter assignment to specific agent type: claude, codex, gemini, antigravity")
+	cmd.Flags().StringVar(&assignAgentType, "assign-agent", "", "Filter assignment to specific agent type: cc|cod|gmi|agy|grok|omp|pi|oc|cursor|windsurf|aider|ollama")
 	cmd.Flags().BoolVar(&assignCCOnly, "assign-cc-only", false, "Only assign to Claude agents (alias for --assign-agent=claude)")
 	cmd.Flags().BoolVar(&assignCodOnly, "assign-cod-only", false, "Only assign to Codex agents (alias for --assign-agent=codex)")
 	cmd.Flags().BoolVar(&assignGmiOnly, "assign-gmi-only", false, "Only assign to Gemini agents (alias for --assign-agent=gemini)")
@@ -2256,6 +2268,9 @@ func spawnSessionLogicComposable(ctx context.Context, opts SpawnOptions) error {
 }
 
 func spawnSessionLogicContextWithOutput(ctx context.Context, opts SpawnOptions, emitOutput bool) (err error) {
+	if strings.TrimSpace(opts.AssignAgentType) == "" {
+		opts.AssignAgentType = resolveSpawnAssignAgentType("", opts.AssignCCOnly, opts.AssignCodOnly, opts.AssignGmiOnly, opts.AssignAgyOnly)
+	}
 	structuredOutput := IsJSONOutput() || !emitOutput
 	// Deliberately shadow the process-level helper inside this legacy lifecycle:
 	// composable callers need JSON's noninteractive control flow without

@@ -417,3 +417,10 @@ func TestWorkLabelCommandsSmoke(t *testing.T) {
 		})
 	}
 }
+
+func TestRunWorkTriageRejectsNegativeLimit(t *testing.T) {
+	err := runWorkTriage(false, false, -1, false, false, "auto", false)
+	if err == nil || !strings.Contains(err.Error(), "--limit must be non-negative") {
+		t.Fatalf("runWorkTriage(limit=-1) err = %v, want negative-limit validation error", err)
+	}
+}

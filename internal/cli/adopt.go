@@ -761,6 +761,9 @@ func parsePaneSpecs(s string) ([]paneSpec, error) {
 			if win < 0 || pane < 0 {
 				return nil, fmt.Errorf("invalid pane spec %q: window and pane must be non-negative", tok)
 			}
+			if len(result) >= maxAdoptPaneSpecs {
+				return nil, fmt.Errorf("pane list exceeds maximum allowed size (%d)", maxAdoptPaneSpecs)
+			}
 			result = append(result, paneSpec{Window: win, Pane: pane})
 			continue
 		}
@@ -784,8 +787,12 @@ func parsePaneSpecs(s string) ([]paneSpec, error) {
 			if start > end {
 				return nil, fmt.Errorf("invalid range %q: start must be <= end", tok)
 			}
-			for i := start; i <= end; i++ {
-				result = append(result, paneSpec{Window: paneWindowUnspecified, Pane: i})
+			span := end - start
+			if span >= maxAdoptPaneSpecs || len(result)+span+1 > maxAdoptPaneSpecs {
+				return nil, fmt.Errorf("pane range %q exceeds maximum allowed size (%d)", tok, maxAdoptPaneSpecs)
+			}
+			for offset := 0; offset <= span; offset++ {
+				result = append(result, paneSpec{Window: paneWindowUnspecified, Pane: start + offset})
 			}
 			continue
 		}
@@ -798,11 +805,16 @@ func parsePaneSpecs(s string) ([]paneSpec, error) {
 		if idx < 0 {
 			return nil, fmt.Errorf("pane index %d must be non-negative", idx)
 		}
+		if len(result) >= maxAdoptPaneSpecs {
+			return nil, fmt.Errorf("pane list exceeds maximum allowed size (%d)", maxAdoptPaneSpecs)
+		}
 		result = append(result, paneSpec{Window: paneWindowUnspecified, Pane: idx})
 	}
 
 	return result, nil
 }
+
+const maxAdoptPaneSpecs = 1024
 
 // byWindowAssignments builds one paneSpec per window, each addressing that
 // window's sole pane. It fails loud when any window contains more than one

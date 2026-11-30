@@ -31,6 +31,7 @@ type ControllerInput struct {
 
 // ControllerResponse is the JSON output for the controller command.
 type ControllerResponse struct {
+	robot.RobotResponse
 	output.TimestampedResponse
 	Session    string `json:"session"`
 	PaneID     string `json:"pane_id"`
@@ -127,6 +128,26 @@ func registerControllerKernelAndSchemas() {
 		}
 		return buildControllerResponse(ctx, opts)
 	})
+}
+
+func classifyControllerSpawnError(err error) (string, string) {
+	if err == nil {
+		return robot.ErrCodeInternalError, ""
+	}
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, "not found") && strings.Contains(msg, "session"),
+		strings.Contains(msg, "no sessions found"),
+		strings.Contains(msg, "session is required"):
+		return robot.ErrCodeSessionNotFound, "Use 'ntm list' to see available sessions"
+	case strings.Contains(msg, "unknown agent type"),
+		strings.Contains(msg, strings.ToLower(config.ErrCodeIDEOnlyHarness)),
+		strings.Contains(msg, "invalid"),
+		strings.Contains(msg, "prompt file"):
+		return robot.ErrCodeInvalidFlag, "Check --controller-agent-type and --controller-prompt flags"
+	default:
+		return robot.ErrCodeInternalError, "Inspect tmux session health and retry --robot-controller-spawn"
+	}
 }
 
 func newControllerCmd() *cobra.Command {
@@ -274,6 +295,9 @@ func buildControllerResponse(ctx context.Context, opts ControllerInput) (*Contro
 	case "cursor":
 		agentTypeFull = "cursor"
 		agentCmdTemplate = cfg.Agents.Cursor
+		if strings.TrimSpace(agentCmdTemplate) == "" {
+			agentCmdTemplate = config.DefaultAgentTemplates().Cursor
+		}
 	case "windsurf", "ws":
 		agentTypeFull = "windsurf"
 		agentCmdTemplate = cfg.Agents.Windsurf
@@ -442,6 +466,7 @@ func buildControllerResponse(ctx context.Context, opts ControllerInput) (*Contro
 	}
 
 	return &ControllerResponse{
+		RobotResponse:       robot.NewRobotResponse(true),
 		TimestampedResponse: output.NewTimestamped(),
 		Session:             session,
 		PaneID:              targetPaneID,

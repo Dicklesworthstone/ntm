@@ -120,7 +120,22 @@ var ntmTempPatterns = []string{
 	"pending-*.tmp",
 }
 
+const maxCleanupAgeHours = int((1<<63 - 1) / int64(time.Hour))
+
+func validateCleanupMaxAgeHours(maxAgeHrs int) error {
+	if maxAgeHrs < 0 {
+		return fmt.Errorf("--max-age must be non-negative, got %d", maxAgeHrs)
+	}
+	if maxAgeHrs > maxCleanupAgeHours {
+		return fmt.Errorf("--max-age %d exceeds maximum supported hours (%d)", maxAgeHrs, maxCleanupAgeHours)
+	}
+	return nil
+}
+
 func runCleanup(dryRun bool, maxAgeHrs int, verbose bool, forceClean bool, cleanProjections bool) error {
+	if err := validateCleanupMaxAgeHours(maxAgeHrs); err != nil {
+		return err
+	}
 	tmpDir := os.TempDir()
 	cutoff := time.Now().Add(-time.Duration(maxAgeHrs) * time.Hour)
 
@@ -498,6 +513,9 @@ func MaybeRunStartupCleanup(enabled bool, maxAgeHours int, verbose bool) {
 // This is called during startup if auto cleanup is enabled in config.
 // It returns the cleanup stats and any error encountered.
 func RunStartupCleanup(maxAgeHours int, verbose bool) (CleanupStats, error) {
+	if err := validateCleanupMaxAgeHours(maxAgeHours); err != nil {
+		return CleanupStats{}, err
+	}
 	tmpDir := os.TempDir()
 	cutoff := time.Now().Add(-time.Duration(maxAgeHours) * time.Hour)
 

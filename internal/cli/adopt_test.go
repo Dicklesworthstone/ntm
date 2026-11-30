@@ -383,3 +383,28 @@ func TestWinPaneList(t *testing.T) {
 		t.Fatalf("winPaneList = %q, want %q", got, want)
 	}
 }
+
+func TestParsePaneSpecs_BoundsAndOverflow(t *testing.T) {
+	t.Parallel()
+
+	// Huge or MaxInt ranges must fail fast without OOM or signed overflow.
+	for _, spec := range []string{
+		"0-2000000000",
+		"0-9223372036854775807",
+		"0.0-1024",
+		"0-1024",
+	} {
+		if _, err := parsePaneSpecs(spec); err == nil {
+			t.Fatalf("parsePaneSpecs(%q) unexpectedly succeeded; want max-count error", spec)
+		}
+	}
+
+	// Exact boundary (1024 panes: 0..1023) remains accepted.
+	got, err := parsePaneSpecs("0-1023")
+	if err != nil {
+		t.Fatalf("parsePaneSpecs(0-1023) failed: %v", err)
+	}
+	if len(got) != maxAdoptPaneSpecs {
+		t.Fatalf("parsePaneSpecs(0-1023) returned %d specs, want %d", len(got), maxAdoptPaneSpecs)
+	}
+}

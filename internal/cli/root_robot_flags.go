@@ -814,7 +814,7 @@ func registerRobotFlags() {
 	rootCmd.Flags().IntVar(&robotHandoffLimit, "handoff-limit", 10, "Max handoffs to return for --robot-handoff")
 	rootCmd.Flags().StringVar(&robotHandoffProjectDir, "handoff-project-dir", "", "Explicit absolute project directory for --robot-handoff")
 
-	rootCmd.Flags().IntVar(&robotBeadLimit, "bead-limit", 5, "Max beads per category in snapshot. Optional with --robot-snapshot, --robot-status. Example: --bead-limit=10")
+	rootCmd.Flags().IntVar(&robotBeadLimit, "bead-limit", 5, "Max beads per category in snapshot. Optional with --robot-snapshot. Example: --bead-limit=10")
 	rootCmd.Flags().IntVar(&robotLimit, "robot-limit", 0, "Max items to return for robot list outputs (status, snapshot, history). Example: --robot-limit=10")
 	rootCmd.Flags().IntVar(&robotOffset, "robot-offset", 0, "Pagination offset for robot list outputs (status, snapshot, history). Example: --robot-offset=20")
 	rootCmd.Flags().StringVar(&robotVerbosity, "robot-verbosity", "", "Robot verbosity profile for JSON/TOON: terse, default, or debug. Env: NTM_ROBOT_VERBOSITY")

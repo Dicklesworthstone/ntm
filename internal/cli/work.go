@@ -313,6 +313,9 @@ Examples:
 
 // runWorkTriage executes the triage command
 func runWorkTriage(byLabel, byTrack bool, limit int, showQuick, showHealth bool, format string, compact bool) error {
+	if limit < 0 {
+		return fmt.Errorf("--limit must be non-negative, got %d", limit)
+	}
 	dir, err := os.Getwd()
 	if err != nil {
 		return fmt.Errorf("getting working directory: %w", err)
@@ -427,14 +430,20 @@ func renderTriage(triage *bv.TriageResponse, limit int, showQuick, showHealth bo
 		sectionTitle = "Top Recommendations"
 	}
 
-	if len(items) > limit {
+	if limit > 0 && len(items) > limit {
 		items = items[:limit]
 	}
 
 	fmt.Println(headerStyle.Render(sectionTitle + ":"))
 	for i, rec := range items {
 		// Score bar
-		scoreBar := strings.Repeat("█", int(rec.Score*10))
+		barLen := int(rec.Score * 10)
+		if barLen < 0 {
+			barLen = 0
+		} else if barLen > 20 {
+			barLen = 20
+		}
+		scoreBar := strings.Repeat("█", barLen)
 		if len(scoreBar) == 0 {
 			scoreBar = "▏"
 		}

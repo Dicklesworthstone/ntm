@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -143,9 +142,9 @@ func dispatchRobotInspectionAndOps(cmd *cobra.Command, args []string) bool {
 		return true
 	}
 	if robotSnapshot {
-		// Set bead limit from flag
-		if robotBeadLimit > 0 {
-			robot.BeadLimit = robotBeadLimit
+		// Set bead limit from flag (honoring shared --limit fallback per --bead-limit deprecation).
+		if beadLimit := resolveRobotSharedLimit(cmd, "bead-limit", robotBeadLimit); beadLimit > 0 {
+			robot.BeadLimit = beadLimit
 		}
 		pagination, err := resolveRobotPagination(cmd)
 		if err != nil {
@@ -1661,7 +1660,7 @@ func resolveRobotSessionProjectScope(ctx context.Context, sessionName string) (s
 
 // DefaultPromptsOutput is the robot response for --robot-default-prompts.
 type DefaultPromptsOutput struct {
-	Success     bool   `json:"success"`
+	robot.RobotResponse
 	CCDefault   string `json:"cc_default"`
 	CodDefault  string `json:"cod_default"`
 	GmiDefault  string `json:"gmi_default"`
@@ -1671,9 +1670,9 @@ type DefaultPromptsOutput struct {
 	OcDefault   string `json:"oc_default,omitempty"`
 }
 
-// printDefaultPrompts outputs per-agent-type default prompts as JSON (bd-2ywo).
+// printDefaultPrompts outputs per-agent-type default prompts via robot.Output (bd-2ywo).
 func printDefaultPrompts() error {
-	r := DefaultPromptsOutput{Success: true}
+	r := DefaultPromptsOutput{RobotResponse: robot.NewRobotResponse(true)}
 	if cfg != nil {
 		p := cfg.Prompts
 		if v, err := p.ResolveForType("cc"); err == nil {
@@ -1698,12 +1697,7 @@ func printDefaultPrompts() error {
 			r.OcDefault = v
 		}
 	}
-	data, err := json.MarshalIndent(r, "", "  ")
-	if err != nil {
-		return err
-	}
-	fmt.Println(string(data))
-	return nil
+	return robot.Output(r, robot.GetOutputFormat())
 }
 
 // resolveRobotFormat determines the robot output format from CLI flag, env var, config, or default.

@@ -379,7 +379,7 @@ func executeRebalanceRobot(ctx context.Context, input robot.RebalanceInput) (*ro
 		return newRebalanceRobotErrorOutput(session, input.DryRun, fmt.Errorf("invalid session name: %w", err), robot.ErrCodeInvalidFlag, "Provide a valid tmux session name"), nil
 	}
 	if _, err := normalizeAgentTypeFilter(input.Filter); err != nil {
-		return newRebalanceRobotErrorOutput(session, input.DryRun, err, robot.ErrCodeInvalidFlag, "Filter with --type=cc|cod|gmi|agy|grok|omp|oc|cursor|windsurf|aider|ollama"), nil
+		return newRebalanceRobotErrorOutput(session, input.DryRun, err, robot.ErrCodeInvalidFlag, "Filter with --type=cc|cod|gmi|agy|grok|omp|pi|oc|cursor|windsurf|aider|ollama"), nil
 	}
 	if input.Threshold < 0 {
 		return newRebalanceRobotErrorOutput(session, input.DryRun, fmt.Errorf("invalid rebalance threshold %.2f: cannot be negative", input.Threshold), robot.ErrCodeInvalidFlag, "Use a non-negative --rebalance-threshold"), nil
@@ -663,7 +663,7 @@ func normalizeAgentTypeFilter(filter string) (string, error) {
 	}
 	normalized := normalizeAgentTypeLike(trimmed)
 	if normalized == "" {
-		return "", fmt.Errorf("invalid agent filter %q: must be one of claude|cc, codex|cod, gemini|gmi, antigravity|agy, omp, cursor, windsurf|ws, aider, ollama", filter)
+		return "", fmt.Errorf("invalid agent filter %q: must be one of claude|cc, codex|cod, gemini|gmi, antigravity|agy, grok, omp, pi, opencode|oc, cursor, windsurf|ws, aider, ollama", filter)
 	}
 	return normalized, nil
 }
