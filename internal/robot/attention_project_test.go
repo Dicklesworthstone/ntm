@@ -3,6 +3,7 @@ package robot
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -10,6 +11,94 @@ import (
 
 	"github.com/Dicklesworthstone/ntm/internal/state"
 )
+
+type attentionScopeFailureStore struct {
+	*state.Store
+	lookupErr error
+}
+
+func (s *attentionScopeFailureStore) GetRuntimeSession(name string) (*state.RuntimeSession, error) {
+	if s.lookupErr != nil {
+		return nil, s.lookupErr
+	}
+	return s.Store.GetRuntimeSession(name)
+}
+
+func TestAttentionScopeLookupFailurePreservesReplayForRecovery(t *testing.T) {
+	t.Parallel()
+	store := &attentionScopeFailureStore{Store: newTestAttentionStore(t)}
+	project, at := t.TempDir(), time.Now().UTC()
+	if err := store.UpsertRuntimeSession(&state.RuntimeSession{
+		Name: "proj", ProjectPath: project, HealthStatus: state.HealthStatusHealthy,
+		CollectedAt: at, StaleAfter: at.Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	feed := NewAttentionFeed(AttentionFeedConfig{JournalSize: 100, RetentionPeriod: time.Hour}, WithAttentionStore(store))
+	t.Cleanup(feed.Stop)
+	baseline, err := feed.AppendDurable(AttentionEvent{
+		Session: "other", Category: EventCategoryAgent, Type: EventTypeAgentStateChange,
+		Actionability: ActionabilityInteresting, Severity: SeverityInfo, Summary: "prior event",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mail, err := feed.AppendDurable(AttentionEvent{
+		Category: EventCategoryMail, Type: EventTypeMailAckRequired,
+		Actionability: ActionabilityActionRequired, Severity: SeverityWarning, Summary: "review needs acknowledgement",
+		Details: map[string]any{"project_dir": project},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lookupErr := errors.New("injected runtime session read failure")
+	store.lookupErr = lookupErr
+
+	// A successful event read does not authorize consuming events until the
+	// session's project membership is known. This used to return a successful
+	// empty page and permanently skip the project-wide acknowledgement.
+	waitState := &attentionWaitState{}
+	wait := checkAttentionConditionsWithFeedAndState(feed, []string{WaitConditionMailAckRequired}, baseline.Cursor, "proj", "operator", waitState)
+	if wait == nil || wait.Met || !errors.Is(wait.ReplayError, lookupErr) || wait.NextCursor != baseline.Cursor || wait.ObservedCursor != baseline.Cursor {
+		t.Fatalf("scope failure consumed attention wait evidence: %+v", wait)
+	}
+	output, code := BuildEventsOutput(EventsOptions{Feed: feed, Session: "proj", SinceCursor: baseline.Cursor})
+	if code != 500 || output.Success || output.NextCursor != baseline.Cursor || len(output.Events) != 0 {
+		t.Fatalf("scope failure consumed robot events: status=%d output=%+v", code, output)
+	}
+	if output, err := GetAttention(AttentionQueryOptions{Feed: feed, Session: "proj", Cursor: baseline.Cursor}); !errors.Is(err, lookupErr) || output != nil {
+		t.Fatalf("attention query hid scope failure: output=%+v err=%v", output, err)
+	}
+	if digest, err := feed.Digest(baseline.Cursor, AttentionDigestOptions{Session: "proj"}); !errors.Is(err, lookupErr) || digest != nil {
+		t.Fatalf("digest hid scope failure: digest=%+v err=%v", digest, err)
+	}
+	if events, cursor, err := feed.ReplayRecent(10, "proj"); !errors.Is(err, lookupErr) || len(events) != 0 || cursor != 0 {
+		t.Fatalf("recent replay hid scope failure: events=%+v cursor=%d err=%v", events, cursor, err)
+	}
+
+	// Unscoped reads do not need session membership and remain usable while
+	// that particular source is unavailable.
+	all, code := BuildEventsOutput(EventsOptions{Feed: feed, SinceCursor: baseline.Cursor})
+	if code != 200 || len(all.Events) != 1 || all.Events[0].Cursor != mail.Cursor {
+		t.Fatalf("unscoped replay was unnecessarily blocked: %+v status=%d", all, code)
+	}
+
+	store.lookupErr = nil
+	wait = checkAttentionConditionsWithFeedAndState(feed, []string{WaitConditionMailAckRequired}, baseline.Cursor, "proj", "operator", waitState)
+	if wait == nil || !wait.Met || wait.ReplayError != nil || wait.TriggerEvent == nil || wait.TriggerEvent.Cursor != mail.Cursor || wait.NextCursor != mail.Cursor {
+		t.Fatalf("recovery lost pending acknowledgement: %+v", wait)
+	}
+	output, code = BuildEventsOutput(EventsOptions{Feed: feed, Session: "proj", SinceCursor: output.NextCursor})
+	if code != 200 || !output.Success || len(output.Events) != 1 || output.Events[0].Cursor != mail.Cursor || output.NextCursor != mail.Cursor {
+		t.Fatalf("retry from preserved cursor lost project event: status=%d output=%+v", code, output)
+	}
+	if recent, _, err := feed.ReplayRecent(10, "proj"); err != nil || len(recent) != 1 || recent[0].Cursor != mail.Cursor {
+		t.Fatalf("recent replay did not recover project membership: events=%+v err=%v", recent, err)
+	}
+	if unknown, err := feed.Scope("unknown"); err != nil || unknown.ProjectDir != "" || unknown.Matches(mail) {
+		t.Fatalf("unknown session must remain exact-session-only: scope=%+v err=%v", unknown, err)
+	}
+}
 
 func TestAttentionProjectAliasesAgreeAcrossLiveAndDurableReplay(t *testing.T) {
 	t.Parallel()
@@ -43,7 +132,10 @@ func TestAttentionProjectAliasesAgreeAcrossLiveAndDurableReplay(t *testing.T) {
 	if err := store.UpsertRuntimeSession(&state.RuntimeSession{Name: "proj", ProjectPath: alias, HealthStatus: state.HealthStatusHealthy, CollectedAt: at, StaleAfter: at.Add(time.Hour)}); err != nil {
 		t.Fatal(err)
 	}
-	scope := feed.Scope("proj")
+	scope, err := feed.Scope("proj")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if scope.ProjectDir != project {
 		t.Fatalf("scope project = %q, want %q", scope.ProjectDir, project)
 	}

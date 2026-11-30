@@ -997,28 +997,35 @@ type AttentionScope struct {
 
 // Scope resolves project membership from the same durable runtime store as the
 // feed. Unknown sessions remain exact-session-only rather than seeing all mail.
-func (f *AttentionFeed) Scope(session string) AttentionScope {
+func (f *AttentionFeed) Scope(session string) (AttentionScope, error) {
 	if f == nil {
-		return AttentionScope{Session: strings.TrimSpace(session)}
+		return AttentionScope{Session: strings.TrimSpace(session)}, nil
 	}
 	return ResolveAttentionScope(f.store, session)
 }
 
 // ResolveAttentionScope also serves commands that open a store without a feed.
-func ResolveAttentionScope(attentionStore AttentionStore, session string) AttentionScope {
+// A failed lookup is not evidence that a session has no project. Callers must
+// leave their replay cursor unchanged until membership can be resolved, or
+// project-wide mail and tracker events could be filtered out permanently.
+func ResolveAttentionScope(attentionStore AttentionStore, session string) (AttentionScope, error) {
 	scope := AttentionScope{Session: strings.TrimSpace(session)}
 	if scope.Session == "" || attentionStore == nil {
-		return scope
+		return scope, nil
 	}
 	type sessionStore interface {
 		GetRuntimeSession(string) (*state.RuntimeSession, error)
 	}
 	if store, ok := attentionStore.(sessionStore); ok {
-		if row, err := store.GetRuntimeSession(scope.Session); err == nil && row != nil {
+		row, err := store.GetRuntimeSession(scope.Session)
+		if err != nil {
+			return scope, fmt.Errorf("resolve attention session %q: %w", scope.Session, err)
+		}
+		if row != nil {
 			scope.ProjectDir = canonicalAttentionProject(row.ProjectPath)
 		}
 	}
-	return scope
+	return scope, nil
 }
 
 // Matches uses exact session identity for session events and canonical project
@@ -1553,7 +1560,10 @@ func (f *AttentionFeed) ReplayRecent(limit int, session string) ([]AttentionEven
 		limit = 100
 	}
 	session = strings.TrimSpace(session)
-	scope := f.Scope(session)
+	scope, err := f.Scope(session)
+	if err != nil {
+		return nil, 0, err
+	}
 	if f.store != nil {
 		f.appendMu.Lock()
 		defer f.appendMu.Unlock()
@@ -1880,7 +1890,11 @@ func DefaultAttentionDigestOptions() AttentionDigestOptions {
 // sinceCursor. It reuses replay cursor semantics so callers can chain digest
 // calls without inventing a second cursor model.
 func (f *AttentionFeed) Digest(sinceCursor int64, opts AttentionDigestOptions) (*AttentionDigest, error) {
-	opts.ProjectDir = f.Scope(opts.Session).ProjectDir
+	scope, err := f.Scope(opts.Session)
+	if err != nil {
+		return nil, err
+	}
+	opts.ProjectDir = scope.ProjectDir
 	limit := f.Stats().Count
 	if limit < 1 {
 		limit = 1

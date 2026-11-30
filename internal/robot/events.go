@@ -323,7 +323,14 @@ func BuildEventsOutput(opts EventsOptions) (EventsOutput, int) {
 
 	// Apply filters
 	opts.Feed = feed
-	filtered := filterEventsForRobot(events, opts)
+	filtered, err := filterEventsForRobot(events, opts)
+	if err != nil {
+		return EventsOutput{
+			RobotResponse: NewErrorResponse(err, ErrCodeInternalError, ""),
+			Events:        []AttentionEvent{},
+			NextCursor:    opts.SinceCursor,
+		}, 500
+	}
 
 	// Determine if there are more events. This must be judged on the replayed
 	// page, not the filtered subset: a page whose every event was filtered out
@@ -409,14 +416,14 @@ func BuildEventsOutput(opts EventsOptions) (EventsOutput, int) {
 
 // filterEventsForRobot applies profile-based and explicit filters.
 // Profile filters use minimum thresholds; explicit filters are exact matches.
-func filterEventsForRobot(events []AttentionEvent, opts EventsOptions) []AttentionEvent {
+func filterEventsForRobot(events []AttentionEvent, opts EventsOptions) ([]AttentionEvent, error) {
 	// Check if any filters are active
 	hasFilters := opts.Profile != "" || opts.Session != "" ||
 		len(opts.CategoryFilter) > 0 || len(opts.ActionabilityFilter) > 0 ||
 		len(opts.SeverityFilter) > 0
 
 	if !hasFilters {
-		return events
+		return events, nil
 	}
 
 	// Resolve profile filters (only if profile specified)
@@ -435,7 +442,11 @@ func filterEventsForRobot(events []AttentionEvent, opts EventsOptions) []Attenti
 		feed = PeekAttentionFeed()
 	}
 	if feed != nil {
-		scope = feed.Scope(opts.Session)
+		var err error
+		scope, err = feed.Scope(opts.Session)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	filtered := make([]AttentionEvent, 0, len(events))
@@ -460,7 +471,7 @@ func filterEventsForRobot(events []AttentionEvent, opts EventsOptions) []Attenti
 		}
 		filtered = append(filtered, event)
 	}
-	return filtered
+	return filtered, nil
 }
 
 // toStringSetForEvents converts a slice of strings to a set (map[string]bool).
@@ -1463,7 +1474,7 @@ func GetAttention(opts AttentionQueryOptions) (*AttentionOutput, error) {
 		}
 	}
 
-	filtered := filterEventsForRobot(events, EventsOptions{
+	filtered, err := filterEventsForRobot(events, EventsOptions{
 		Feed:                feed,
 		SinceCursor:         opts.Cursor,
 		Limit:               limit,
@@ -1472,6 +1483,9 @@ func GetAttention(opts AttentionQueryOptions) (*AttentionOutput, error) {
 		CategoryFilter:      opts.CategoryFilter,
 		ActionabilityFilter: actionabilityFilter,
 	})
+	if err != nil {
+		return nil, err
+	}
 	if len(filtered) > limit {
 		filtered = filtered[:limit]
 	}

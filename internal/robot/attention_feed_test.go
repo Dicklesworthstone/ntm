@@ -4671,7 +4671,10 @@ func TestFilterEventsForRobot_NoFilters(t *testing.T) {
 	}
 
 	opts := EventsOptions{} // No filters
-	result := filterEventsForRobot(events, opts)
+	result, err := filterEventsForRobot(events, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	if len(result) != 2 {
 		t.Errorf("expected 2 events with no filters, got %d", len(result))
@@ -4687,7 +4690,10 @@ func TestFilterEventsForRobot_SessionFilter(t *testing.T) {
 	}
 
 	opts := EventsOptions{Session: "proj"}
-	result := filterEventsForRobot(events, opts)
+	result, err := filterEventsForRobot(events, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	if len(result) != 2 {
 		t.Errorf("expected 2 events for session 'proj', got %d", len(result))
@@ -4709,7 +4715,10 @@ func TestFilterEventsForRobot_CategoryFilter(t *testing.T) {
 	}
 
 	opts := EventsOptions{CategoryFilter: []string{string(EventCategoryPane)}}
-	result := filterEventsForRobot(events, opts)
+	result, err := filterEventsForRobot(events, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	if len(result) != 3 {
 		t.Errorf("expected 3 pane events, got %d", len(result))
@@ -4735,7 +4744,10 @@ func TestFilterEventsForRobot_ActionabilityFilter(t *testing.T) {
 		CategoryFilter:      []string{string(EventCategoryPane)},
 		ActionabilityFilter: []string{string(ActionabilityActionRequired)},
 	}
-	result := filterEventsForRobot(events, opts)
+	result, err := filterEventsForRobot(events, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	if len(result) != 2 {
 		t.Errorf("expected 2 action_required events, got %d", len(result))
@@ -4762,7 +4774,10 @@ func TestFilterEventsForRobot_SeverityFilter(t *testing.T) {
 		ActionabilityFilter: []string{string(ActionabilityActionRequired)},
 		SeverityFilter:      []string{string(SeverityWarning), string(SeverityError)},
 	}
-	result := filterEventsForRobot(events, opts)
+	result, err := filterEventsForRobot(events, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	if len(result) != 1 {
 		t.Errorf("expected 1 event matching all filters, got %d", len(result))
@@ -4783,7 +4798,10 @@ func TestFilterEventsForRobot_MultipleCategoryValues(t *testing.T) {
 	}
 
 	opts := EventsOptions{CategoryFilter: []string{string(EventCategoryPane), string(EventCategoryAlert)}}
-	result := filterEventsForRobot(events, opts)
+	result, err := filterEventsForRobot(events, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	if len(result) != 2 {
 		t.Errorf("expected 2 events (pane or alert), got %d", len(result))

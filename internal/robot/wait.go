@@ -1003,6 +1003,11 @@ func checkAttentionConditionsWithFeedAndState(feed *AttentionFeed, conditions []
 
 	stats := feed.Stats()
 	result := newAttentionConditionResult("", sinceCursor, sinceCursor, stats.OldestCursor)
+	scope, err := feed.Scope(session)
+	if err != nil {
+		result.ReplayError = err
+		return result
+	}
 
 	// A failed read consumes nothing. In particular, the oldest retained
 	// cursor is resync metadata, not an event the caller has inspected.
@@ -1029,7 +1034,6 @@ func checkAttentionConditionsWithFeedAndState(feed *AttentionFeed, conditions []
 
 	// Filter by session if specified
 	if session != "" {
-		scope := feed.Scope(session)
 		filtered := make([]AttentionEvent, 0)
 		for _, ev := range events {
 			if scope.Matches(ev) {
