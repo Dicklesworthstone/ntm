@@ -38,23 +38,32 @@ func expandSelectedConfigPath(path string) string {
 	return path
 }
 
-// DefaultPath returns the default state store path.
-func DefaultPath() string {
-	if cfgPath := expandSelectedConfigPath(os.Getenv("NTM_CONFIG")); cfgPath != "" {
-		return filepath.Join(filepath.Dir(cfgPath), "state.db")
+// RuntimeDir returns the directory for state.db and its maintenance markers.
+// An explicit state directory takes precedence over the selected config file.
+func RuntimeDir(configPath string) string {
+	if dir := expandSelectedConfigPath(os.Getenv("NTM_STATE_DIR")); dir != "" {
+		return dir
+	}
+	if cfgPath := expandSelectedConfigPath(configPath); cfgPath != "" {
+		return filepath.Dir(cfgPath)
 	}
 	if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" {
-		return filepath.Join(xdg, "ntm", "state.db")
+		return filepath.Join(xdg, "ntm")
 	}
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
 		home = os.TempDir()
 	}
-	return filepath.Join(home, ".config", "ntm", "state.db")
+	return filepath.Join(home, ".config", "ntm")
+}
+
+// DefaultPath returns the default state store path.
+func DefaultPath() string {
+	return filepath.Join(RuntimeDir(os.Getenv("NTM_CONFIG")), "state.db")
 }
 
 // Open opens or creates a SQLite database at the given path.
-// If the path is empty, it defaults to the state DB next to the selected config path, or under XDG or ~/.config.
+// An empty path uses DefaultPath.
 func Open(path string) (*Store, error) {
 	if path == "" {
 		path = DefaultPath()

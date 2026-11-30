@@ -2,12 +2,41 @@ package cli
 
 import (
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/Dicklesworthstone/ntm/internal/state"
 )
+
+func TestRobotStateDirectoryOverride(t *testing.T) {
+	home, configDir := t.TempDir(), t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("NTM_CONFIG", filepath.Join(configDir, "team.toml"))
+	t.Setenv("NTM_STATE_DIR", "~/runtime")
+
+	store, err := state.Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.Migrate(); err != nil {
+		t.Fatal(err)
+	}
+	collectStateGarbageOccasionally(store, state.DefaultPath()+".gc", time.Hour, time.Now())
+	markCleanupDone()
+
+	for _, name := range []string{"state.db", "state.db.gc", ".last-cleanup"} {
+		if _, err := os.Stat(filepath.Join(home, "runtime", name)); err != nil {
+			t.Fatalf("missing runtime file %s: %v", name, err)
+		}
+	}
+	entries, err := os.ReadDir(configDir)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("config directory after startup maintenance: %v, %v", entries, err)
+	}
+}
 
 func TestMatchesNTMPattern(t *testing.T) {
 	t.Parallel()
