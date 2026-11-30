@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/Dicklesworthstone/ntm/internal/config"
+	"github.com/Dicklesworthstone/ntm/internal/robot/adapters"
 	"github.com/Dicklesworthstone/ntm/internal/state"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
@@ -202,5 +203,176 @@ func TestProjectionStatusFreshRowsServedWithoutLiveCheck(t *testing.T) {
 	}
 	if len(output.Sessions) != 1 || output.Sessions[0].Name != "alpha" {
 		t.Fatalf("expected [alpha], got %+v", output.Sessions)
+	}
+}
+
+func TestProjectionMailRefreshPreservesUnobservedInboxes(t *testing.T) {
+	project := t.TempDir()
+	configPath := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(configPath, []byte("[alerts]\nenabled = false\n[agent_mail]\nenabled = false\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("NTM_CONFIG", configPath)
+	t.Setenv("AGENT_MAIL_ENABLED", "false")
+	stubRobotWork(t, func(context.Context, *state.Store, adapters.WorkCoordinationAdapterConfig, bool) (*adapters.WorkSection, error) {
+		return &adapters.WorkSection{Available: true, Summary: &adapters.WorkSummary{}}, nil
+	})
+
+	for _, tc := range []struct {
+		name         string
+		coordination *adapters.CoordinationSection
+		greenUnread  int
+		greenRead    bool
+	}{
+		{name: "missing section", greenUnread: 2},
+		{
+			name:         "unavailable mail",
+			coordination: &adapters.CoordinationSection{Reason: "agent mail unavailable"},
+			greenUnread:  2,
+		},
+		{
+			name: "handoff available while mail failed",
+			coordination: &adapters.CoordinationSection{
+				Available: true,
+				Handoff:   &adapters.HandoffSummary{Session: "alpha", Status: "blocked"},
+				Reason:    "agent mail unavailable",
+			},
+			greenUnread: 2,
+		},
+		{
+			name: "reservations available while mail failed",
+			coordination: &adapters.CoordinationSection{
+				Available: true, ReservationsComplete: true,
+				Reservations: &adapters.ReservationsSummary{},
+			},
+			greenUnread: 2,
+		},
+		{
+			name: "partial inbox sweep updates observed agent",
+			coordination: &adapters.CoordinationSection{
+				Available: true,
+				Mail: &adapters.MailSummary{ByAgent: map[string]adapters.AgentMailStats{
+					"GreenStone": {Unread: 4},
+				}},
+			},
+			greenUnread: 4,
+			greenRead:   true,
+		},
+		{
+			name: "successful empty inbox clears only observed agent",
+			coordination: &adapters.CoordinationSection{
+				Available: true,
+				Mail: &adapters.MailSummary{ByAgent: map[string]adapters.AgentMailStats{
+					"GreenStone": {},
+				}},
+			},
+			greenRead: true,
+		},
+		{
+			name: "complete restricted sweep preserves excluded agent",
+			coordination: &adapters.CoordinationSection{
+				Available: true, MailComplete: true, MailScopeRestricted: true,
+				Mail: &adapters.MailSummary{ByAgent: map[string]adapters.AgentMailStats{
+					"GreenStone": {Unread: 4},
+				}},
+			},
+			greenUnread: 4,
+			greenRead:   true,
+		},
+		{
+			name: "empty restricted sweep is not project-wide absence",
+			coordination: &adapters.CoordinationSection{
+				Available: true, MailComplete: true, MailScopeRestricted: true,
+				Mail: &adapters.MailSummary{ByAgent: map[string]adapters.AgentMailStats{}},
+			},
+			greenUnread: 2,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newProjectionTestStore(t)
+			collectedAt := time.Now().UTC().Add(-time.Minute).Truncate(time.Second)
+			refreshAt := collectedAt.Add(time.Minute)
+			const staleWindow = time.Hour
+			snapshot := &NormalizedSnapshot{Sessions: []state.RuntimeSession{{
+				Name: "alpha", ProjectPath: project, HealthStatus: state.HealthStatusHealthy,
+			}}}
+			seed := &adapters.AggregatedSignals{
+				CollectedAt: collectedAt,
+				Coordination: &adapters.CoordinationSection{
+					Available: true, MailComplete: true,
+					Mail: &adapters.MailSummary{ByAgent: map[string]adapters.AgentMailStats{
+						"BlueLake":   {Unread: 3, Pending: 2, Urgent: 1, LatestSubject: "Review needed"},
+						"GreenStone": {Unread: 2, Pending: 1, Urgent: 1},
+					}},
+				},
+			}
+			if err := persistNormalizedProjection(store, seed, snapshot, staleWindow); err != nil {
+				t.Fatal(err)
+			}
+			refresh := &adapters.AggregatedSignals{CollectedAt: refreshAt, Coordination: tc.coordination}
+			if err := persistNormalizedProjection(store, refresh, snapshot, staleWindow); err != nil {
+				t.Fatal(err)
+			}
+
+			rows, err := store.ListFreshRuntimeCoordination("")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(rows) != 2 {
+				t.Fatalf("refresh discarded an unobserved inbox: %+v", rows)
+			}
+			byAgent := make(map[string]state.RuntimeCoordination, len(rows))
+			for _, row := range rows {
+				byAgent[row.AgentName] = row
+			}
+			blue := byAgent["BlueLake"]
+			if blue.UnreadCount != 3 || blue.PendingAckCount != 2 || blue.UrgentCount != 1 || blue.LastMessageSubject != "Review needed" {
+				t.Fatalf("unobserved inbox changed: %+v", blue)
+			}
+			if !blue.CollectedAt.Equal(collectedAt) || !blue.StaleAfter.Equal(collectedAt.Add(staleWindow)) {
+				t.Fatalf("unobserved inbox freshness was renewed: %+v", blue)
+			}
+			green := byAgent["GreenStone"]
+			if green.UnreadCount != tc.greenUnread {
+				t.Fatalf("observed inbox unread = %d, want %d", green.UnreadCount, tc.greenUnread)
+			}
+			wantGreenAt := collectedAt
+			wantUrgent, wantPending := 2, 3
+			if tc.greenRead {
+				wantGreenAt = refreshAt
+				wantUrgent, wantPending = 1, 2
+			}
+			if !green.CollectedAt.Equal(wantGreenAt) || !green.StaleAfter.Equal(wantGreenAt.Add(staleWindow)) {
+				t.Fatalf("observed inbox freshness does not match collection: %+v", green)
+			}
+
+			// Exercise the same public status entry point used by --robot-status.
+			status, err := GetStatusWithOptions(PaginationOptions{Store: store, ExplicitStore: true, ProjectDir: project})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if status.Summary.MailUnread != 3+tc.greenUnread || status.Summary.MailUrgent != wantUrgent {
+				t.Fatalf("status lost mail after refresh: %+v", status.Summary)
+			}
+			coordination := snapshotCoordinationFromRuntime(rows, nil)
+			if coordination.PendingAck != wantPending {
+				t.Fatalf("snapshot pending acknowledgements = %d, want %d", coordination.PendingAck, wantPending)
+			}
+
+			// A successful unscoped empty collection still removes old inboxes.
+			refresh.CollectedAt = refreshAt.Add(time.Second)
+			refresh.Coordination = adapters.NormalizeCoordination(adapters.CoordinationInputs{MailComplete: true})
+			if err := persistNormalizedProjection(store, refresh, snapshot, staleWindow); err != nil {
+				t.Fatal(err)
+			}
+			rows, err = store.ListFreshRuntimeCoordination("")
+			if err != nil || len(rows) != 0 {
+				t.Fatalf("complete empty collection did not clear inboxes: %+v, error=%v", rows, err)
+			}
+			status, err = GetStatusWithOptions(PaginationOptions{Store: store, ExplicitStore: true, ProjectDir: project})
+			if err != nil || status.Summary.MailUnread != 0 || status.Summary.MailUrgent != 0 {
+				t.Fatalf("complete empty collection did not clear status: %+v, error=%v", status, err)
+			}
+		})
 	}
 }

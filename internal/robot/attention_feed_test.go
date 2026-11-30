@@ -2831,10 +2831,10 @@ func TestPersistNormalizedProjection_ReplacesRows(t *testing.T) {
 				{ID: "bd-4", Title: "Fresh replacement bead", Priority: 1, Type: "task"},
 			},
 		},
-		// Available marks this as an authoritative report that carries no
-		// coordination data, which is what lets the reconcile clear stale rows.
-		// An unavailable section means "could not tell" and must not delete.
-		Coordination: &adapters.CoordinationSection{Available: true},
+		// Both the coordination section and the unscoped inbox sweep completed.
+		// Available alone can also mean a handoff or reservations succeeded
+		// while inbox collection failed, so it cannot authorize clearing mail.
+		Coordination: &adapters.CoordinationSection{Available: true, MailComplete: true},
 		Health: &adapters.SourceHealthSection{
 			Sources: map[string]adapters.SourceInfo{
 				"mail": {

@@ -112,6 +112,10 @@ type CoordinationSection struct {
 	// summary remains useful for inspection but cannot prove an item disappeared.
 	MailComplete         bool `json:"-"`
 	ReservationsComplete bool `json:"-"`
+
+	// MailComplete covers the selected inboxes. A restricted roster cannot
+	// prove that mail belonging to an omitted registered agent disappeared.
+	MailScopeRestricted bool `json:"-"`
 }
 
 // MailSummary captures unread and pending coordination load.
@@ -216,6 +220,7 @@ type WorkInputs struct {
 type CoordinationInputs struct {
 	InboxByAgent              map[string][]agentmail.InboxMessage
 	MailComplete              bool `json:"-"`
+	MailScopeRestricted       bool `json:"-"`
 	Reservations              []agentmail.FileReservation
 	ReservationsComplete      bool `json:"-"`
 	ReservationConflicts      []ReservationConflict
@@ -444,6 +449,7 @@ func (a *WorkCoordinationAdapter) collectCoordination(ctx context.Context, now t
 		inputs.Reason = fmt.Sprintf("list_agents failed: %v", err)
 	} else {
 		active, excluded := agentmail.StatusInboxAgents(agents, now)
+		inputs.MailScopeRestricted = excluded > 0
 		names := make([]string, 0, len(active))
 		for _, agent := range active {
 			names = append(names, agent.Name)
@@ -646,6 +652,7 @@ func NormalizeWork(inputs WorkInputs) *WorkSection {
 func NormalizeCoordination(inputs CoordinationInputs) *CoordinationSection {
 	section := NewCoordinationSection()
 	section.MailComplete = inputs.MailComplete
+	section.MailScopeRestricted = inputs.MailScopeRestricted
 	section.ReservationsComplete = inputs.ReservationsComplete
 	now := inputs.Now
 	if now.IsZero() {

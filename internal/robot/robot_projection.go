@@ -644,12 +644,18 @@ func persistNormalizedProjection(store *state.Store, signals *adapters.Aggregate
 				return err
 			}
 		}
-		for _, item := range existingCoordination {
-			if _, ok := coordinationRows[item.AgentName]; ok {
-				continue
-			}
-			if err := tx.DeleteRuntimeCoordination(item.AgentName); err != nil {
-				return err
+		// Only a complete, unscoped inbox sweep can prove an absent agent has
+		// no mail. Preserve unobserved rows on failed or bounded collections,
+		// without renewing their original freshness deadline. Successfully
+		// read inboxes still replace their own rows below, including zeros.
+		if signals.Coordination != nil && signals.Coordination.MailComplete && !signals.Coordination.MailScopeRestricted {
+			for _, item := range existingCoordination {
+				if _, ok := coordinationRows[item.AgentName]; ok {
+					continue
+				}
+				if err := tx.DeleteRuntimeCoordination(item.AgentName); err != nil {
+					return err
+				}
 			}
 		}
 		for _, item := range existingQuota {

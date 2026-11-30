@@ -121,28 +121,36 @@ func TestCoordinationInboxSweepHasConstantUpperBound(t *testing.T) {
 	if !section.MailComplete {
 		t.Fatal("successful sweep of the bounded active-agent set must be complete")
 	}
+	if !section.MailScopeRestricted {
+		t.Fatal("a bounded inbox sweep must not claim authority over omitted agents")
+	}
 }
 
 func TestCoordinationCollectSourceCompleteness(t *testing.T) {
 	for _, tc := range []struct {
 		name                     string
 		agents                   int
+		staleAgents              bool
 		failedAgent              string
 		listFailure              bool
 		reservationFailure       bool
 		reservations             int
 		wantMailComplete         bool
+		wantMailScopeRestricted  bool
 		wantMail                 bool
 		wantPendingAck           int
+		wantInboxFetches          int
 		wantReservationsComplete bool
 		wantReason               string
 	}{
-		{name: "complete", agents: 2, reservations: 1, wantMailComplete: true, wantMail: true, wantPendingAck: 2, wantReservationsComplete: true},
-		{name: "partial_inbox_error", agents: 2, failedAgent: "Agent001", reservations: 1, wantMail: true, wantPendingAck: 1, wantReservationsComplete: true, wantReason: "incomplete: 1 of 2 inboxes read"},
-		{name: "all_inboxes_failed", agents: 1, failedAgent: "Agent000", wantReservationsComplete: true, wantReason: "incomplete: 0 of 1 inboxes read"},
+		{name: "complete", agents: 2, reservations: 1, wantMailComplete: true, wantMail: true, wantPendingAck: 2, wantInboxFetches: 2, wantReservationsComplete: true},
+		{name: "partial_inbox_error", agents: 2, failedAgent: "Agent001", reservations: 1, wantMail: true, wantPendingAck: 1, wantInboxFetches: 2, wantReservationsComplete: true, wantReason: "incomplete: 1 of 2 inboxes read"},
+		{name: "all_inboxes_failed", agents: 1, failedAgent: "Agent000", wantInboxFetches: 1, wantReservationsComplete: true, wantReason: "incomplete: 0 of 1 inboxes read"},
 		{name: "agent_list_failed", agents: 2, listFailure: true, reservations: 1, wantReservationsComplete: true, wantReason: "list_agents failed"},
-		{name: "reservation_read_failed", agents: 2, reservationFailure: true, wantMailComplete: true, wantMail: true, wantPendingAck: 2},
+		{name: "reservation_read_failed", agents: 2, reservationFailure: true, wantMailComplete: true, wantMail: true, wantPendingAck: 2, wantInboxFetches: 2},
 		{name: "complete_empty", wantMailComplete: true, wantMail: true, wantReservationsComplete: true},
+		{name: "capped_inbox_scope", agents: 40, wantMailComplete: true, wantMailScopeRestricted: true, wantMail: true, wantPendingAck: 32, wantInboxFetches: 32, wantReservationsComplete: true, wantReason: "32 of 40 registered agents"},
+		{name: "all_agents_stale", agents: 2, staleAgents: true, wantMailComplete: true, wantMailScopeRestricted: true, wantMail: true, wantReservationsComplete: true, wantReason: "0 of 2 registered agents"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			project := t.TempDir()
@@ -187,8 +195,12 @@ func TestCoordinationCollectSourceCompleteness(t *testing.T) {
 						return
 					}
 					agents := make([]map[string]any, 0, tc.agents)
+					lastActive := now
+					if tc.staleAgents {
+						lastActive = now.Add(-48 * time.Hour)
+					}
 					for i := range tc.agents {
-						agents = append(agents, map[string]any{"id": i + 1, "name": fmt.Sprintf("Agent%03d", i), "last_active_ts": now.Format(time.RFC3339)})
+						agents = append(agents, map[string]any{"id": i + 1, "name": fmt.Sprintf("Agent%03d", i), "last_active_ts": lastActive.Format(time.RFC3339)})
 					}
 					resource(map[string]any{"agents": agents})
 				case req.Params.Name == "fetch_inbox":
@@ -222,6 +234,9 @@ func TestCoordinationCollectSourceCompleteness(t *testing.T) {
 			if section.MailComplete != tc.wantMailComplete || section.ReservationsComplete != tc.wantReservationsComplete {
 				t.Fatalf("source completeness = mail %t, reservations %t; want %t, %t", section.MailComplete, section.ReservationsComplete, tc.wantMailComplete, tc.wantReservationsComplete)
 			}
+			if section.MailScopeRestricted != tc.wantMailScopeRestricted {
+				t.Fatalf("restricted mail scope = %t, want %t", section.MailScopeRestricted, tc.wantMailScopeRestricted)
+			}
 			if (section.Mail != nil) != tc.wantMail {
 				t.Fatalf("mail = %+v, want present=%t", section.Mail, tc.wantMail)
 			}
@@ -243,18 +258,15 @@ func TestCoordinationCollectSourceCompleteness(t *testing.T) {
 			if tc.wantReason != "" && !strings.Contains(section.Reason, tc.wantReason) {
 				t.Fatalf("reason = %q, want %q", section.Reason, tc.wantReason)
 			}
-			wantFetches := tc.agents
-			if tc.listFailure {
-				wantFetches = 0
-			}
-			if got := fetches.Load(); got != int64(wantFetches) {
-				t.Fatalf("fetch_inbox calls = %d, want %d", got, wantFetches)
+			if got := fetches.Load(); got != int64(tc.wantInboxFetches) {
+				t.Fatalf("fetch_inbox calls = %d, want %d", got, tc.wantInboxFetches)
 			}
 			wire, err := json.Marshal(section)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if strings.Contains(string(wire), "Complete") || strings.Contains(string(wire), "_complete") {
+			if strings.Contains(string(wire), "Complete") || strings.Contains(string(wire), "_complete") ||
+				strings.Contains(string(wire), "MailScopeRestricted") || strings.Contains(string(wire), "mail_scope_restricted") {
 				t.Fatalf("internal collection authority leaked to the wire: %s", wire)
 			}
 		})
