@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"math"
 	"net"
 	"net/http/httptest"
 	"path/filepath"
@@ -1603,5 +1604,161 @@ func TestWSEventStore_GlobalGapResetsEveryTopicFilter(t *testing.T) {
 				t.Fatalf("cannot resume after resync: events=%v reset=%v err=%v", events, reset, err)
 			}
 		})
+	}
+}
+
+func TestWSAttentionInvalidCursorPreservesSubscription(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		literal string
+	}{
+		{name: "below_start_now", literal: "-2"},
+		{name: "fraction", literal: "0.5"},
+		{name: "rounded_fraction", literal: "9007199254740993.1"},
+		{name: "string", literal: `"42"`},
+		{name: "boolean", literal: "true"},
+		{name: "null", literal: "null"},
+		{name: "object", literal: "{}"},
+		{name: "array", literal: "[]"},
+		{name: "int64_overflow", literal: "9223372036854775808"},
+		{name: "int64_underflow", literal: "-9223372036854775809"},
+		{name: "huge_exponent", literal: "1e30"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			feed := &fakeAttentionStreamFeed{}
+			stopped := false
+			prior := &WSAttentionSub{
+				Active: true, Cursor: 37, topics: []string{"attention:old"},
+				unsubscribe: func() { stopped = true },
+			}
+			client := &WSClient{
+				attentionFeed: feed, attentionSub: prior, send: make(chan []byte, 4),
+				topics: map[string]struct{}{"attention:old": {}},
+			}
+			t.Cleanup(client.cancelAttentionSubscription)
+			client.handleMessage([]byte(`{"type":"subscribe","request_id":"invalid-cursor","data":{"topics":["attention","sessions:new"],"since_cursor":` + tc.literal + `}}`))
+			if len(client.send) != 1 {
+				t.Fatalf("invalid request produced %d frames, want one error", len(client.send))
+			}
+			var response WSError
+			if err := json.Unmarshal(<-client.send, &response); err != nil {
+				t.Fatal(err)
+			}
+			if response.Type != WSMsgError || response.Code != "invalid_since_cursor" || response.RequestID != "invalid-cursor" {
+				t.Fatalf("invalid cursor response = %+v", response)
+			}
+			if client.attentionSub != prior || !prior.Active || prior.Cursor != 37 || stopped || feed.hasSubscriber() {
+				t.Fatal("invalid cursor read the new feed or replaced the existing subscription")
+			}
+			if topics := client.Topics(); len(topics) != 1 || topics[0] != "attention:old" {
+				t.Fatalf("invalid cursor changed topic membership: %v", topics)
+			}
+		})
+	}
+}
+
+func TestWSAttentionDirectCursorValidation(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		value interface{}
+	}{
+		{name: "NaN", value: math.NaN()},
+		{name: "positive_infinity", value: math.Inf(1)},
+		{name: "negative_infinity", value: math.Inf(-1)},
+		{name: "float64_overflow", value: float64(9223372036854775808)},
+		{name: "float64_fraction", value: 1.5},
+		{name: "negative_int", value: -2},
+		{name: "negative_int64", value: int64(-2)},
+		{name: "invalid_number", value: json.Number("not-a-number")},
+		{name: "fractional_number", value: json.Number("1.5")},
+		{name: "overflow_number", value: json.Number("9223372036854775808")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prior := &WSAttentionSub{Active: true, Cursor: 37}
+			client := &WSClient{attentionSub: prior}
+			// A nil feed proves malformed input is rejected before source
+			// availability is consulted, including non-JSON native callers.
+			result := client.handleAttentionSubscribeWithFeed(nil, WSMessage{
+				Data: map[string]interface{}{"since_cursor": tc.value},
+			}, []string{"attention"})
+			if result["error_code"] != "invalid_since_cursor" || client.attentionSub != prior || !prior.Active {
+				t.Fatalf("invalid native cursor changed subscription or error: %v", result)
+			}
+		})
+	}
+}
+
+func TestWSAttentionCursorPreservesExactIntegers(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		literal string
+		want    int64
+	}{
+		{name: "default"},
+		{name: "start_now", literal: "-1", want: -1},
+		{name: "beginning", literal: "0"},
+		{name: "ordinary", literal: "42", want: 42},
+		{name: "above_float64_precision", literal: "9007199254740993", want: 9007199254740993},
+		{name: "maximum_int64", literal: "9223372036854775807", want: 9223372036854775807},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			feed := &fakeAttentionStreamFeed{}
+			client := &WSClient{
+				attentionFeed: feed, send: make(chan []byte, 4),
+				topics: make(map[string]struct{}),
+			}
+			t.Cleanup(client.cancelAttentionSubscription)
+			request := `{"type":"subscribe","request_id":"exact-cursor","data":{"topics":["attention"]`
+			if tc.literal != "" {
+				request += `,"since_cursor":` + tc.literal
+			}
+			client.handleMessage([]byte(request + `}}`))
+			if len(client.send) != 1 {
+				t.Fatalf("subscription produced %d frames, want one acknowledgment", len(client.send))
+			}
+			var response struct {
+				Type WSMessageType `json:"type"`
+				Data struct {
+					Attention struct {
+						SinceCursor int64 `json:"since_cursor"`
+					} `json:"attention"`
+				} `json:"data"`
+			}
+			if err := json.Unmarshal(<-client.send, &response); err != nil {
+				t.Fatal(err)
+			}
+			client.attentionSubMu.Lock()
+			sub := client.attentionSub
+			valid := sub != nil && sub.Active && sub.SinceCursor == tc.want
+			client.attentionSubMu.Unlock()
+			if response.Type != WSMsgAck || response.Data.Attention.SinceCursor != tc.want || !valid {
+				t.Fatalf("cursor %s was rejected or rounded: response=%+v subscription_valid=%v", tc.literal, response, valid)
+			}
+		})
+	}
+
+	// Direct callers retain exact integers too; their values must not pass
+	// through a float64 conversion merely to share the wire validation.
+	for _, tc := range []struct {
+		value interface{}
+		want  int64
+	}{
+		{value: int(42), want: 42},
+		{value: float64(42), want: 42},
+		{value: int64(9223372036854775807), want: 9223372036854775807},
+		{value: json.Number("9223372036854775807"), want: 9223372036854775807},
+	} {
+		feed := &fakeAttentionStreamFeed{}
+		client := &WSClient{send: make(chan []byte, 4), topics: make(map[string]struct{})}
+		result := client.handleAttentionSubscribeWithFeed(feed, WSMessage{
+			Data: map[string]interface{}{"since_cursor": tc.value},
+		}, []string{"attention"})
+		client.cancelAttentionSubscription()
+		if result["subscribed"] != true || result["error_code"] != nil || result["since_cursor"] != tc.want {
+			t.Fatalf("valid native cursor %v (%T) rejected or rounded: %v", tc.value, tc.value, result)
+		}
 	}
 }

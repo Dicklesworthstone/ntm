@@ -1232,6 +1232,19 @@ func (c *WSClient) handleMessage(data []byte) {
 
 	switch msg.Type {
 	case WSMsgSubscribe:
+		// The rest of the protocol uses float64 JSON numbers, but attention
+		// cursors are int64 sequence IDs. Recover this field's exact integer
+		// token before validation so a reconnect cannot round past an event.
+		if _, numeric := msg.Data["since_cursor"].(float64); numeric {
+			var exact struct {
+				Data map[string]json.RawMessage `json:"data"`
+			}
+			if err := json.Unmarshal(data, &exact); err != nil {
+				c.sendError(msg.RequestID, "parse_error", "invalid JSON message")
+				return
+			}
+			msg.Data["since_cursor"] = json.Number(strings.TrimSpace(string(exact.Data["since_cursor"])))
+		}
 		c.handleSubscribe(msg)
 	case WSMsgUnsubscribe:
 		c.handleUnsubscribe(msg)
@@ -1520,6 +1533,14 @@ func isAttentionTopic(topic string) bool {
 //   - exclude_muted: bool - Skip muted items
 //   - exclude_snoozed: bool - Skip snoozed items
 func (c *WSClient) handleAttentionSubscribe(msg WSMessage, topics []string) map[string]interface{} {
+	if sc, supplied := msg.Data["since_cursor"]; supplied {
+		if _, valid := parseAttentionSinceCursor(sc); !valid {
+			return map[string]interface{}{
+				"error":      "since_cursor must be -1 or a non-negative integer within int64 range",
+				"error_code": "invalid_since_cursor",
+			}
+		}
+	}
 	feed := c.attentionFeed
 	if feed == nil {
 		feed = robot.GetAttentionFeed()
@@ -1527,20 +1548,50 @@ func (c *WSClient) handleAttentionSubscribe(msg WSMessage, topics []string) map[
 	return c.handleAttentionSubscribeWithFeed(feed, msg, topics)
 }
 
+// parseAttentionSinceCursor accepts the documented start-now sentinel and
+// non-negative integer cursors. JSON integer tokens and direct int64 callers
+// keep their precision; float64 callers are checked before any conversion.
+func parseAttentionSinceCursor(value interface{}) (int64, bool) {
+	var cursor int64
+	switch v := value.(type) {
+	case json.Number:
+		parsed, err := v.Int64()
+		if err != nil {
+			return 0, false
+		}
+		cursor = parsed
+	case float64:
+		// MaxInt64 rounds up to 2^63 as a float64, so the upper bound
+		// must be strict. NaN and infinities must not reach the cast.
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < -1 || v >= 9223372036854775808 || math.Trunc(v) != v {
+			return 0, false
+		}
+		cursor = int64(v)
+	case int64:
+		cursor = v
+	case int:
+		cursor = int64(v)
+	default:
+		return 0, false
+	}
+	return cursor, cursor >= -1
+}
+
 // handleAttentionSubscribeWithFeed establishes a durable attention subscription.
 // The feed parameter keeps the cursor-validation and replay path testable at the
 // point where subscription state is committed.
 func (c *WSClient) handleAttentionSubscribeWithFeed(feed attentionStreamFeed, msg WSMessage, topics []string) map[string]interface{} {
-	// Extract subscription options
+	// Validate before reading the feed or replacing a live subscription. A
+	// malformed replay cursor must never silently request different history.
 	sinceCursor := int64(0)
-	if sc, ok := msg.Data["since_cursor"]; ok {
-		switch v := sc.(type) {
-		case float64:
-			sinceCursor = int64(v)
-		case int64:
-			sinceCursor = v
-		case int:
-			sinceCursor = int64(v)
+	if sc, supplied := msg.Data["since_cursor"]; supplied {
+		var valid bool
+		sinceCursor, valid = parseAttentionSinceCursor(sc)
+		if !valid {
+			return map[string]interface{}{
+				"error":      "since_cursor must be -1 or a non-negative integer within int64 range",
+				"error_code": "invalid_since_cursor",
+			}
 		}
 	}
 

@@ -9342,3 +9342,84 @@ func TestAgentWaitRequestUnmarshalJSON_StringsAndLegacyInts(t *testing.T) {
 		}
 	}
 }
+
+func TestAttentionStreamRejectsInvalidCursorBeforeStreaming(t *testing.T) {
+	t.Parallel()
+	feed := robot.NewAttentionFeed(robot.AttentionFeedConfig{
+		JournalSize: 10, RetentionPeriod: time.Hour, HeartbeatInterval: 0,
+	})
+	defer feed.Stop()
+	server := &Server{attentionFeed: feed}
+	for _, query := range []string{
+		"since_cursor=-2",
+		"since_cursor=-9223372036854775808",
+		"since_cursor=0.5",
+		"since_cursor=NaN",
+		"since_cursor=Inf",
+		"since_cursor=9223372036854775808",
+		"since_cursor=-9223372036854775809",
+		"since_cursor=",
+		"since_cursor=0&since_cursor=-1",
+	} {
+		t.Run(query, func(t *testing.T) {
+			// A canceled request also makes a regressed acceptance terminate,
+			// so the assertion observes the HTTP contract without a sleep.
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			request := httptest.NewRequest(http.MethodGet, "/api/v1/attention/stream?heartbeat=0&"+query, nil).WithContext(ctx)
+			recorder := httptest.NewRecorder()
+			server.handleAttentionStreamV1(recorder, request)
+			if recorder.Code != http.StatusBadRequest || strings.Contains(recorder.Body.String(), "event: connected") {
+				t.Fatalf("invalid cursor began a stream: status=%d body=%s", recorder.Code, recorder.Body.String())
+			}
+			if feed.SubscriberCount() != 0 {
+				t.Fatal("invalid cursor left a feed subscription")
+			}
+		})
+	}
+}
+
+func TestAttentionStreamAcceptsExactInt64CursorRange(t *testing.T) {
+	t.Parallel()
+	feed := robot.NewAttentionFeed(robot.AttentionFeedConfig{
+		JournalSize: 10, RetentionPeriod: time.Hour, HeartbeatInterval: 0,
+	})
+	defer feed.Stop()
+	server := &Server{attentionFeed: feed}
+	for _, cursor := range []int64{-1, 0, 42, 9007199254740993, 9223372036854775807} {
+		t.Run(strconv.FormatInt(cursor, 10), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			request := httptest.NewRequest(http.MethodGet,
+				"/api/v1/attention/stream?heartbeat=0&since_cursor="+strconv.FormatInt(cursor, 10), nil).WithContext(ctx)
+			recorder := httptest.NewRecorder()
+			server.handleAttentionStreamV1(recorder, request)
+			if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), "event: connected") {
+				t.Fatalf("valid cursor was rejected: status=%d body=%s", recorder.Code, recorder.Body.String())
+			}
+			found := false
+			for _, line := range strings.Split(recorder.Body.String(), "\n") {
+				if !strings.HasPrefix(line, "data: ") {
+					continue
+				}
+				var connected struct {
+					Status      string `json:"status"`
+					SinceCursor int64  `json:"since_cursor"`
+				}
+				if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &connected); err != nil {
+					t.Fatal(err)
+				}
+				if connected.Status == "connected" {
+					found = true
+					if connected.SinceCursor != cursor {
+						t.Fatalf("cursor rounded from %d to %d", cursor, connected.SinceCursor)
+					}
+					break
+				}
+			}
+			if !found {
+				t.Fatalf("missing connected cursor: %s", recorder.Body.String())
+			}
+		})
+	}
+}

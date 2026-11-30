@@ -398,12 +398,17 @@ func (s *Server) getAttentionFeed() *robot.AttentionFeed {
 }
 
 func (s *Server) handleAttentionStreamV1(w http.ResponseWriter, r *http.Request) {
-	// Parse query parameters
+	// Validate the replay cursor before preparing the feed. An explicit empty,
+	// repeated, or out-of-range value must not silently request other history.
 	sinceCursor := int64(0)
-	if sc := r.URL.Query().Get("since_cursor"); sc != "" {
-		parsed, err := strconv.ParseInt(sc, 10, 64)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, "invalid since_cursor: "+err.Error())
+	if values, supplied := r.URL.Query()["since_cursor"]; supplied {
+		if len(values) != 1 {
+			writeError(w, http.StatusBadRequest, "since_cursor must be supplied once")
+			return
+		}
+		parsed, err := strconv.ParseInt(values[0], 10, 64)
+		if err != nil || parsed < -1 {
+			writeError(w, http.StatusBadRequest, "since_cursor must be -1 or a non-negative integer within int64 range")
 			return
 		}
 		sinceCursor = parsed
