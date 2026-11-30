@@ -4077,12 +4077,13 @@ case "$*" in
 esac
 `
 	bvScript := "#!/bin/sh\necho bv >> \"" + calls + "\"\nprintf '%s\\n' '{\"triage\":{\"recommendations\":[]}}'\n"
-	for name, script := range map[string]string{"br": br, "bv": bvScript} {
+	for name, script := range map[string]string{"br": br, "bv": bvScript, "tmux": "#!/bin/sh\necho 'error connecting to socket (Permission denied)' >&2\nexit 1\n"} {
 		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o700); err != nil {
 			t.Fatal(err)
 		}
 	}
 	t.Setenv("NTM_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+	t.Setenv("NTM_TMUX_BINARY", filepath.Join(bin, "tmux"))
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("AGENT_MAIL_URL", "http://127.0.0.1:1/mcp/")
 	t.Setenv("AGENT_MAIL_TOKEN", "")
@@ -4096,8 +4097,8 @@ esac
 	store := newProjectionTestStore(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	if err := RefreshNormalizedProjection(ctx, store, project, ""); err != nil {
-		t.Fatalf("RefreshNormalizedProjection: %v", err)
+	if err := RefreshNormalizedProjection(ctx, store, project, ""); err == nil || !strings.Contains(err.Error(), "Permission denied") {
+		t.Fatalf("expected a degraded tmux inventory alongside the verified tracker refresh, got %v", err)
 	}
 	refreshCalls := countCalls()
 	if refreshCalls == 0 {
@@ -4229,12 +4230,13 @@ case "$*" in
  *) printf '%s\n' '[]' ;;
 esac
 `
-	for name, script := range map[string]string{"br": br, "bv": "#!/bin/sh\nprintf '%s\\n' '{\"triage\":{\"recommendations\":[]}}'\n"} {
+	for name, script := range map[string]string{"br": br, "bv": "#!/bin/sh\nprintf '%s\\n' '{\"triage\":{\"recommendations\":[]}}'\n", "tmux": "#!/bin/sh\necho 'no sessions' >&2\nexit 1\n"} {
 		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o700); err != nil {
 			t.Fatal(err)
 		}
 	}
 	t.Setenv("NTM_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+	t.Setenv("NTM_TMUX_BINARY", filepath.Join(bin, "tmux"))
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("AGENT_MAIL_URL", "http://127.0.0.1:1/mcp/")
 	t.Setenv("AGENT_MAIL_TOKEN", "")

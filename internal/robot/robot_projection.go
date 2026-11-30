@@ -68,9 +68,6 @@ func RefreshNormalizedProjection(ctx context.Context, store *state.Store, projec
 	if signals == nil {
 		return nil
 	}
-	if tmuxErr != nil {
-		return fmt.Errorf("collect tmux projection: %w", tmuxErr)
-	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -97,7 +94,11 @@ func RefreshNormalizedProjection(ctx context.Context, store *state.Store, projec
 	if err != nil && !errors.Is(err, adapters.ErrWorkSnapshotUnavailable) {
 		return fmt.Errorf("publish durable work: %w", err)
 	}
-	return RefreshTrackerAttention(ctx, GetAttentionFeed(), resolvedProjectDir)
+	err = RefreshTrackerAttention(ctx, GetAttentionFeed(), resolvedProjectDir)
+	if tmuxErr != nil {
+		return errors.Join(fmt.Errorf("collect tmux projection: %w", tmuxErr), err)
+	}
+	return err
 }
 
 // RefreshTrackerAttention publishes changes from the complete canonical
@@ -330,16 +331,11 @@ func collectNormalizedTmuxProjectionContext(ctx context.Context, store *state.St
 		cfg = config.Default()
 	}
 
-	_, mailAgents, mailStats := fetchAgentMailDataContext(ctx, projectDir)
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-
 	sessions, err := tmux.ListSessionsContext(ctx)
 	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, ctxErr
-		}
+		return nil, fmt.Errorf("list sessions: %w", err)
+	}
+	if len(sessions) == 0 {
 		return &NormalizedSnapshot{
 			Sessions:    []state.RuntimeSession{},
 			Agents:      []state.RuntimeAgent{},
@@ -350,11 +346,21 @@ func collectNormalizedTmuxProjectionContext(ctx context.Context, store *state.St
 	// Optimization: Get all panes across all sessions in one tmux call
 	allPanes, err := tmux.GetAllPanesContext(ctx)
 	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, ctxErr
+		return nil, fmt.Errorf("list panes: %w", err)
+	}
+	// A tmux session always contains a pane. A session created or removed
+	// between the two listings makes this observation unsafe to reconcile.
+	if len(allPanes) != len(sessions) {
+		return nil, errors.New("session inventory changed while listing panes")
+	}
+	for _, session := range sessions {
+		if len(allPanes[session.Name]) == 0 {
+			return nil, fmt.Errorf("missing panes for session %q during inventory", session.Name)
 		}
-		// Fallback: create empty map if failed
-		allPanes = make(map[string][]tmux.Pane)
+	}
+	_, mailAgents, mailStats := fetchAgentMailDataContext(ctx, projectDir)
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
 	adapterConfig := DefaultTmuxAdapterConfig()
@@ -607,10 +613,6 @@ func persistNormalizedProjection(store *state.Store, signals *adapters.Aggregate
 	if err != nil {
 		return fmt.Errorf("list runtime work: %w", err)
 	}
-	existingSessions, err := store.GetFreshRuntimeSessions()
-	if err != nil {
-		return fmt.Errorf("list runtime sessions: %w", err)
-	}
 	existingCoordination, err := store.ListFreshRuntimeCoordination("")
 	if err != nil {
 		return fmt.Errorf("list runtime coordination: %w", err)
@@ -622,14 +624,6 @@ func persistNormalizedProjection(store *state.Store, signals *adapters.Aggregate
 	existingHealth, err := store.GetAllSourceHealth()
 	if err != nil {
 		return fmt.Errorf("list source health: %w", err)
-	}
-	existingAgentsBySession := make(map[string][]state.RuntimeAgent, len(existingSessions))
-	for _, item := range existingSessions {
-		agents, err := store.GetRuntimeAgentsBySession(item.Name)
-		if err != nil {
-			return fmt.Errorf("list runtime agents for %s: %w", item.Name, err)
-		}
-		existingAgentsBySession[item.Name] = agents
 	}
 	if err := persistNormalizedIncidents(store, signals); err != nil {
 		return err
@@ -675,25 +669,11 @@ func persistNormalizedProjection(store *state.Store, signals *adapters.Aggregate
 				return err
 			}
 		}
-		for _, item := range existingSessions {
-			if _, ok := sessionRows[item.Name]; ok {
-				continue
-			}
-			if err := tx.DeleteRuntimeSession(item.Name); err != nil {
+		// On an unreachable server, preserve the last observation and its
+		// original freshness deadline. Other sources still advance normally.
+		if tmuxSnapshot != nil {
+			if err := tx.PruneRuntimeInventory(sortedMapKeys(sessionRows), sortedMapKeys(agentRows), collectedAt); err != nil {
 				return err
-			}
-		}
-		for _, sessionKey := range sortedMapKeys(existingAgentsBySession) {
-			if _, ok := sessionRows[sessionKey]; !ok {
-				continue
-			}
-			for _, agent := range existingAgentsBySession[sessionKey] {
-				if _, ok := agentRows[agent.ID]; ok {
-					continue
-				}
-				if err := tx.DeleteRuntimeAgent(agent.ID); err != nil {
-					return err
-				}
 			}
 		}
 

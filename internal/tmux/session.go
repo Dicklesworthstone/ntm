@@ -1177,6 +1177,22 @@ func isExpectedSessionAbsence(err error) bool {
 		(strings.Contains(message, "no such file or directory") || strings.Contains(message, "does not exist"))
 }
 
+// A failed inventory is authoritative only when tmux itself reported an
+// empty server. A missing binary, rejected socket, or failed SSH transport
+// can leave a healthy session running out of reach of the caller.
+func isEmptyTmuxInventory(err error) bool {
+	var command *CommandError
+	code, ok := commandExitCode(err)
+	if !ok || code != 1 || !errors.As(err, &command) {
+		return false
+	}
+	msg := strings.ToLower(strings.TrimSpace(command.Stderr))
+	return msg == "no sessions" || msg == "no current target" ||
+		msg == "no server running" || strings.HasPrefix(msg, "no server running on ") ||
+		(strings.HasPrefix(msg, "error connecting to ") &&
+			(strings.HasSuffix(msg, "(no such file or directory)") || strings.HasSuffix(msg, "(does not exist)")))
+}
+
 // SessionExists checks if a session exists (default client)
 func SessionExists(name string) bool {
 	return DefaultClient.SessionExists(name)
@@ -1261,13 +1277,7 @@ func parseSessionRow(line string) (Session, error) {
 func (c *Client) ListSessionsContext(ctx context.Context) ([]Session, error) {
 	output, err := c.RunContext(ctx, "list-sessions", "-F", sessionInventoryFormat)
 	if err != nil {
-		// No sessions is not an error - handle various tmux error messages
-		errMsg := err.Error()
-		if strings.Contains(errMsg, "no server running") ||
-			strings.Contains(errMsg, "no sessions") ||
-			strings.Contains(errMsg, "no current target") ||
-			strings.Contains(errMsg, "No such file or directory") ||
-			strings.Contains(errMsg, "error connecting to") {
+		if isEmptyTmuxInventory(err) {
 			return nil, nil
 		}
 		return nil, err
@@ -1848,13 +1858,7 @@ func (c *Client) GetAllPanesContext(ctx context.Context) (map[string][]Pane, err
 	format := fmt.Sprintf("#{session_name}%[1]s#{pane_id}%[1]s#{pane_index}%[1]s#{pane_title}%[1]s#{pane_current_command}%[1]s#{pane_width}%[1]s#{pane_height}%[1]s#{pane_active}%[1]s#{pane_pid}%[1]s#{window_index}%[1]s#{@ntm_agent_type}%[1]s#{"+PaneOptionACFSService+"}%[1]s#{"+PaneOptionNTMService+"}%[1]s#{pane_dead}%[1]s[#{"+PaneOptionRotationToken+"}]", sep)
 	output, err := c.RunContext(ctx, "list-panes", "-a", "-F", format)
 	if err != nil {
-		// No server/no sessions is not an error; treat as empty result.
-		errMsg := err.Error()
-		if strings.Contains(errMsg, "no server running") ||
-			strings.Contains(errMsg, "no sessions") ||
-			strings.Contains(errMsg, "no current target") ||
-			strings.Contains(errMsg, "No such file or directory") ||
-			strings.Contains(errMsg, "error connecting to") {
+		if isEmptyTmuxInventory(err) {
 			return map[string][]Pane{}, nil
 		}
 		return nil, err

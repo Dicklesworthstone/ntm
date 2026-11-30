@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -83,6 +84,70 @@ func upsertProjectionSession(t *testing.T, store *state.Store, name string, stal
 		StaleAfter:   staleAfter,
 	}); err != nil {
 		t.Fatalf("UpsertRuntimeSession(%s): %v", name, err)
+	}
+}
+
+func TestProjectionRetainsInventoryUntilCompleteCensus(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("tmux fixture uses a POSIX shell")
+	}
+	dir := t.TempDir()
+	binary := filepath.Join(dir, "tmux")
+	script := `#!/bin/sh
+case "$NTM_TEST_INVENTORY:$1" in
+  denied:list-sessions) echo 'error connecting to socket (Permission denied)' >&2; exit 1 ;;
+  empty:list-sessions) echo 'no sessions' >&2; exit 1 ;;
+  malformed:list-sessions) echo 'bad row'; exit 0 ;;
+  *:list-sessions) echo 'alpha_NTM_SEP_1_NTM_SEP_0_NTM_SEP_1700000000_NTM_SEP_/project'; exit 0 ;;
+  failure:list-panes) echo 'read failed' >&2; exit 1 ;;
+  changed:list-panes) exit 0 ;;
+esac
+exit 2
+`
+	if err := os.WriteFile(binary, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("NTM_TMUX_BINARY", binary)
+	prev := tmux.DefaultClient
+	tmux.DefaultClient = tmux.NewClient("")
+	t.Cleanup(func() { tmux.DefaultClient = prev })
+	store := newProjectionTestStore(t)
+	now := time.Now().UTC()
+	seed := &NormalizedSnapshot{
+		Sessions: []state.RuntimeSession{{Name: "alpha", ProjectPath: dir}, {Name: "expired", ProjectPath: dir}},
+		Agents:   []state.RuntimeAgent{{SessionName: "alpha", Pane: "%1", AgentType: "claude"}},
+	}
+	if err := persistNormalizedProjection(store, &adapters.AggregatedSignals{CollectedAt: now}, seed, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	old, err := store.GetRuntimeSession("expired")
+	if err != nil || old == nil {
+		t.Fatalf("read seeded session: %+v, %v", old, err)
+	}
+	old.StaleAfter = now.Add(-time.Hour)
+	if err := store.UpsertRuntimeSession(old); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"denied", "malformed", "failure", "changed", "empty"} {
+		t.Setenv("NTM_TEST_INVENTORY", mode)
+		snapshot, err := collectNormalizedTmuxProjectionContext(t.Context(), store, dir, time.Hour)
+		empty := mode == "empty"
+		if (err == nil) != empty || (snapshot != nil) != empty {
+			t.Fatalf("%s: snapshot=%+v, error=%v", mode, snapshot, err)
+		}
+		if err := persistNormalizedProjection(store, &adapters.AggregatedSignals{CollectedAt: now.Add(time.Minute)}, snapshot, time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"alpha", "expired"} {
+			row, err := store.GetRuntimeSession(name)
+			if err != nil || (row == nil) != empty || (row != nil && (!row.CollectedAt.Equal(now) || row.ProjectPath != dir)) {
+				t.Fatalf("%s: runtime session %s=%+v, %v", mode, name, row, err)
+			}
+		}
+		agent, err := store.GetRuntimeAgent("alpha:%1")
+		if err != nil || (agent == nil) != empty || (agent != nil && !agent.CollectedAt.Equal(now)) {
+			t.Fatalf("%s: runtime agent=%+v, %v", mode, agent, err)
+		}
 	}
 }
 

@@ -422,6 +422,29 @@ func (tx *Tx) DeleteRuntimeSession(name string) error {
 	return nil
 }
 
+// PruneRuntimeInventory removes missing sessions and panes after a complete
+// tmux census. Include expired rows: session-scoped attention can look up
+// project membership even after a projection's freshness deadline passes.
+func (tx *Tx) PruneRuntimeInventory(sessions, agents []string, observedAt time.Time) error {
+	names, err := json.Marshal(sessions)
+	if err != nil {
+		return err
+	}
+	ids, err := json.Marshal(agents)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.tx.Exec(`DELETE FROM runtime_agents WHERE collected_at <= ?
+		AND id NOT IN (SELECT value FROM json_each(?) WHERE type = 'text')`, observedAt, string(ids)); err != nil {
+		return fmt.Errorf("prune runtime agents: %w", err)
+	}
+	if _, err := tx.tx.Exec(`DELETE FROM runtime_sessions WHERE collected_at <= ?
+		AND name NOT IN (SELECT value FROM json_each(?) WHERE type = 'text')`, observedAt, string(names)); err != nil {
+		return fmt.Errorf("prune runtime sessions: %w", err)
+	}
+	return nil
+}
+
 // =============================================================================
 // Runtime Agent Operations
 // =============================================================================
