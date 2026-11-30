@@ -468,6 +468,28 @@ func TestServeBindsUnder200msWithSlowBVAndShutsDownUnder500msOnSIGTERM(t *testin
 	}
 }
 
+func TestServeReleasesAttentionFeedOnStartupError(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("NTM_CONFIG", filepath.Join(dir, "config.toml"))
+	seedCLIStateDB(t, filepath.Join(dir, "state.db"))
+	previousCfg, wasLive := cfg, busEventsPersistedLive.Load()
+	t.Cleanup(func() {
+		robot.SetAttentionFeed(nil)
+		cfg = previousCfg
+		busEventsPersistedLive.Store(wasLive)
+	})
+	cfg = config.Default()
+
+	// Auth validation happens after the durable feed is opened, exercising
+	// its cleanup without starting an HTTP listener or auxiliary monitors.
+	if err := runServe(serveOptions{ProjectDir: dir, AuthMode: "invalid-shutdown-test"}); err == nil {
+		t.Fatal("serve accepted an invalid auth mode")
+	}
+	if robot.PeekAttentionFeed() != nil {
+		t.Fatal("serve retained an attention writer after closing its store")
+	}
+}
+
 func TestRobotPolicyDecisionsCLIFlagAndStoreQuery(t *testing.T) {
 	if rootCmd.Flags().Lookup("robot-policy-decisions") == nil {
 		t.Fatal("--robot-policy-decisions flag not registered on rootCmd")

@@ -97,9 +97,8 @@ observed timestamp and pane/process identity even if the agent resumes work,
 capture fails, or the pane disappears. Attention intake pauses until that batch
 drains, bounding pending events to one session scan; timeline and recovery
 observations continue. Pending events are held in memory until committed, so
-only committed events survive a monitor process restart. Retries preserve the
-feed's existing retention window and do not reset journal-only fallback after
-cursor continuity has been lost.
+only committed events survive a monitor process restart. Pending events retain
+the feed's existing retention window.
 
 Tracker deltas describe successive valid observations. Intermediate statuses
 that change entirely between polling ticks are not reconstructed. Assignment
@@ -107,6 +106,36 @@ webhooks remain a separate source of explicit bead outcome facts and can
 coexist with tracker observations of the same outcome; there is no exactly-once
 guarantee across these sources. Assignment webhooks do not synthesize agent
 completion or idle events.
+
+#### Durable write recovery
+
+A feed attached to SQLite assigns a replay cursor only after the store commits
+an event. A transient write failure never switches that feed to locally
+allocated cursors. Event-bus, actuation, context-pressure, and process-triage
+publishers retain failed writes in an ordered retry buffer. An accepted pending
+event has cursor `0`; it is absent from replay and subscriber delivery until it
+commits. Retries run independently of heartbeats and subscribers, preserving the
+original timestamp, payload, and cooldown operation.
+
+The buffer defaults to at most 10,000 events and 16 MiB of serialized event
+data. At capacity, new writes are rejected and the rejection is logged and
+counted; already accepted events are never evicted to make space. Feed
+statistics expose pending writes, pending bytes, rejected writes, the latest
+persistence error, and degraded persistence. A recovered writer drains the
+accepted prefix in order. Transactional cooldown checks run again on retry, so
+an event already published by another process can suppress the pending copy.
+
+Strict producers (`AppendDurable` and atomic source observations) retain their
+own retry responsibility. They receive an error while earlier accepted writes
+remain pending; the feed does not also enqueue their failed attempts. This
+keeps retries from duplicating events or overtaking the buffered prefix.
+
+Shutdown closes write intake, attempts a final drain, and joins the writer
+before the owning state store closes. Its final-drain budget is checked between
+writes; an in-flight store operation must finish before shutdown returns.
+Uncommitted buffer contents remain in memory, so a process crash or a storage
+outage lasting through shutdown can still lose them. The retry buffer is not a
+durable outbox and does not extend event retention.
 
 ### 2.4 Session and project scope
 

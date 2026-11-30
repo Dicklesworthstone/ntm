@@ -264,11 +264,14 @@ func runServe(opts serveOptions) error {
 		return fmt.Errorf("apply migrations: %w", err)
 	}
 
-	robot.SetAttentionFeed(robot.NewAttentionFeed(
+	feed := robot.NewAttentionFeed(
 		robot.DefaultAttentionFeedConfig(),
 		robot.WithAttentionStore(stateStore),
-	))
-	feed := robot.GetAttentionFeed()
+	)
+	robot.SetAttentionFeed(feed)
+	// Later defers stop producers and drain the event bus first. Release then
+	// flushes and joins this exact feed before the earlier store-close defer.
+	defer robot.ReleaseAttentionFeed(feed)
 	// Lifecycle events published in this process (agent and session events,
 	// assignment changes) reach the durable feed as well (bd-viwo4).
 	unsubscribeBus := feed.SubscribeEventBus(events.DefaultBus)

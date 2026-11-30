@@ -1889,74 +1889,439 @@ func TestAttentionFeed_StoreCursorExpiration(t *testing.T) {
 	}
 }
 
-func TestAttentionFeed_StoreWriteFailureFallsBackConsistently(t *testing.T) {
+// A failed one-shot publisher must not poison later monitor/source writes or
+// allocate cursors that conflict with rows committed by another process.
+func TestAttentionFeed_StoreWriteFailureRetriesWithoutPoisoningDurableCursors(t *testing.T) {
 	t.Parallel()
-
-	store := newStubAttentionStore()
-	store.seed("persisted")
-	store.failAppend.Store(true)
-
+	store, outside := openAttentionRecoveryStores(t)
 	feed := NewAttentionFeed(AttentionFeedConfig{
-		JournalSize:       100,
-		RetentionPeriod:   time.Hour,
-		HeartbeatInterval: 0,
+		JournalSize: 100, RetentionPeriod: time.Hour, RetryInterval: 5 * time.Millisecond,
 	}, WithAttentionStore(store))
 	t.Cleanup(feed.Stop)
+	delivered := make(chan AttentionEvent, 10)
+	unsubscribe := feed.Subscribe(func(event AttentionEvent) { delivered <- event })
+	t.Cleanup(unsubscribe)
 
-	first := feed.Append(AttentionEvent{
-		Session:       "proj",
-		Category:      EventCategoryAlert,
-		Type:          EventTypeAlertWarning,
-		Source:        "test",
-		Actionability: ActionabilityActionRequired,
-		Severity:      SeverityWarning,
-		Summary:       "journal-only alert",
-	})
-	second := feed.Append(AttentionEvent{
-		Session:       "proj",
-		Category:      EventCategoryAgent,
-		Type:          EventTypeAgentStateChange,
-		Source:        "test",
-		Actionability: ActionabilityInteresting,
-		Severity:      SeverityInfo,
-		Summary:       "journal-only state change",
-	})
-
-	if first.Cursor != 2 {
-		t.Fatalf("first fallback cursor = %d, want 2", first.Cursor)
+	at := time.Now().UTC().Add(-time.Minute)
+	first := attentionRecoveryTestEvent("first queued event", at)
+	first.DedupKey = "original-occurrence"
+	first.Details = map[string]any{"nested": map[string]any{"value": "original"}}
+	first.NextActions = []NextAction{{Action: "robot-status", Args: "--robot-status", Reason: "original reason"}}
+	second := attentionRecoveryTestEvent("second queued event", at.Add(time.Millisecond))
+	if got := feed.Append(first); got.Cursor != 0 {
+		t.Fatalf("failed append advertised cursor %d", got.Cursor)
 	}
-	if second.Cursor != 3 {
-		t.Fatalf("second fallback cursor = %d, want 3", second.Cursor)
+	if got := feed.Append(second); got.Cursor != 0 {
+		t.Fatalf("queued append advertised cursor %d", got.Cursor)
 	}
-	if attempts := store.appendAttempts.Load(); attempts != 1 {
-		t.Fatalf("append attempts = %d, want 1 after disabling store writes", attempts)
+	first.Summary = "mutated summary"
+	first.Details["nested"].(map[string]any)["value"] = "mutated value"
+	first.NextActions[0].Reason = "mutated reason"
+	if stats := feed.Stats(); stats.PendingWrites != 2 || stats.NewestCursor != 0 ||
+		stats.Count != 0 || !stats.PersistenceDegraded || stats.LastPersistenceError == "" ||
+		feed.CurrentCursor() != 0 || feed.ephemeralFromCursor.Load() != 0 {
+		t.Fatalf("outage fabricated progress or hid pending writes: %+v", stats)
 	}
-
-	stats := feed.Stats()
-	if stats.Count != 3 {
-		t.Fatalf("stats.Count = %d, want 3", stats.Count)
-	}
-	if stats.OldestCursor != 1 {
-		t.Fatalf("stats.OldestCursor = %d, want 1", stats.OldestCursor)
-	}
-	if stats.NewestCursor != 3 {
-		t.Fatalf("stats.NewestCursor = %d, want 3", stats.NewestCursor)
+	select {
+	case event := <-delivered:
+		t.Fatalf("uncommitted event reached a subscriber: %+v", event)
+	default:
 	}
 
-	events, latestCursor, err := feed.Replay(0, 10)
+	idle := AttentionEvent{Session: "proj", Category: EventCategoryAgent, Type: EventTypeAgentIdle,
+		Source: "session_monitor", Summary: "strict idle edge", Actionability: ActionabilityInteresting, Severity: SeverityInfo}
+	if _, err := feed.AppendDurable(idle); !errors.Is(err, ErrAttentionPersistencePending) {
+		t.Fatalf("strict idle append overtook pending events: %v", err)
+	}
+	observation := &state.AttentionObservation{
+		Scope: "retry-observation", Revision: "one", ObservedAt: time.Now().UTC(), Payload: []byte(`{"revision":"one"}`),
+	}
+	diffCalls := 0
+	diff := func([]byte) ([]state.StoredAttentionEvent, error) {
+		diffCalls++
+		return []state.StoredAttentionEvent{attentionEventToStored(AttentionEvent{
+			Category: EventCategoryBead, Type: EventTypeBeadUpdated, Source: "observation",
+			Summary: "observed tracker change", Actionability: ActionabilityInteresting, Severity: SeverityInfo,
+		}, time.Hour)}, nil
+	}
+	if _, err := feed.PublishObservation(t.Context(), observation, diff); !errors.Is(err, ErrAttentionPersistencePending) || diffCalls != 0 {
+		t.Fatalf("source baseline advanced ahead of pending events: calls=%d err=%v", diffCalls, err)
+	}
+	if stats := feed.Stats(); stats.PendingWrites != 2 {
+		t.Fatalf("strict rejection also enqueued its event: %+v", stats)
+	}
+
+	external := attentionEventToStored(AttentionEvent{Source: "external", Summary: "external writer"}, time.Hour)
+	externalCursor, err := outside.AppendAttentionEvent(&external)
 	if err != nil {
-		t.Fatalf("Replay error: %v", err)
+		t.Fatal(err)
 	}
-	if latestCursor != 3 {
-		t.Fatalf("latest cursor = %d, want 3", latestCursor)
+	events, head, err := feed.ReplayForStream(0, 10)
+	if err != nil || len(events) != 1 || events[0].Cursor != externalCursor || head != externalCursor {
+		t.Fatalf("outage broke durable stream replay: events=%+v head=%d err=%v", events, head, err)
 	}
-	if len(events) != 3 {
-		t.Fatalf("expected 3 replayed events, got %d", len(events))
+
+	allowAttentionRecoveryWrites(t, store)
+	waitForAttentionRecovery(t, feed, func() bool { return feed.Stats().PendingWrites == 0 })
+	rows, err := outside.GetAttentionEventsSince(0, 10)
+	if err != nil || len(rows) != 3 {
+		t.Fatalf("outside reader lost queued events: rows=%+v err=%v", rows, err)
 	}
-	for i, want := range []int64{1, 2, 3} {
-		if events[i].Cursor != want {
-			t.Fatalf("events[%d].Cursor = %d, want %d", i, events[i].Cursor, want)
+	for i, want := range []string{"external writer", "first queued event", "second queued event"} {
+		if rows[i].Summary != want || (i > 0 && rows[i].Cursor <= rows[i-1].Cursor) {
+			t.Fatalf("recovery changed FIFO or aliased an external cursor: %+v", rows)
 		}
+	}
+	var details map[string]any
+	var actions []NextAction
+	if err := json.Unmarshal([]byte(rows[1].Details), &details); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(rows[1].NextActions), &actions); err != nil {
+		t.Fatal(err)
+	}
+	nested, ok := details["nested"].(map[string]any)
+	if !ok || nested["value"] != "original" || len(actions) != 1 || actions[0].Reason != "original reason" ||
+		!rows[1].Ts.Equal(at) || rows[1].DedupKey != "original-occurrence" {
+		t.Fatalf("retry did not preserve the original event snapshot: %+v", rows[1])
+	}
+	for _, want := range []string{"first queued event", "second queued event"} {
+		select {
+		case event := <-delivered:
+			if event.Summary != want || event.Cursor <= externalCursor {
+				t.Fatalf("committed subscriber delivery changed order: %+v, want %q", event, want)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("committed event %q never reached subscribers", want)
+		}
+	}
+
+	reader := NewAttentionFeed(AttentionFeedConfig{JournalSize: 100, RetentionPeriod: time.Hour}, WithAttentionStore(outside))
+	t.Cleanup(reader.Stop)
+	since := externalCursor
+	for _, row := range rows[1:] {
+		events, head, err = reader.ReplayForStream(since, 1)
+		if err != nil || len(events) != 1 || events[0].Cursor != row.Cursor || head != rows[2].Cursor {
+			t.Fatalf("fresh stream reader skipped a recovered row: events=%+v head=%d err=%v", events, head, err)
+		}
+		since = events[0].Cursor
+	}
+	persistedIdle, err := feed.AppendDurable(idle)
+	if err != nil || persistedIdle.Cursor <= since {
+		t.Fatalf("strict idle producer remained poisoned after recovery: %+v err=%v", persistedIdle, err)
+	}
+	published, err := feed.PublishObservation(t.Context(), observation, diff)
+	if err != nil || len(published) != 1 || published[0].Cursor <= persistedIdle.Cursor || diffCalls != 1 {
+		t.Fatalf("source observation remained poisoned after recovery: events=%+v calls=%d err=%v", published, diffCalls, err)
+	}
+	if repeated, err := feed.PublishObservation(t.Context(), observation, diff); err != nil || len(repeated) != 0 || diffCalls != 1 {
+		t.Fatalf("recovered source baseline was not committed atomically: events=%+v calls=%d err=%v", repeated, diffCalls, err)
+	}
+	if stats := feed.Stats(); stats.PendingWrites != 0 || stats.PendingWriteBytes != 0 || stats.PersistenceDegraded {
+		t.Fatalf("successful recovery left pending/degraded state: %+v", stats)
+	}
+}
+
+func TestAttentionFeed_DurableRetryRunsWithoutHeartbeatOrSubscribers(t *testing.T) {
+	t.Parallel()
+	store, outside := openAttentionRecoveryStores(t)
+	feed := NewAttentionFeed(AttentionFeedConfig{
+		JournalSize: 100, RetentionPeriod: time.Hour, HeartbeatInterval: 0, RetryInterval: 5 * time.Millisecond,
+	}, WithAttentionStore(store))
+	t.Cleanup(feed.Stop)
+	feed.Append(attentionRecoveryTestEvent("one-shot event", time.Now().UTC()))
+	if feed.SubscriberCount() != 0 {
+		t.Fatal("fixture unexpectedly has a subscriber")
+	}
+	allowAttentionRecoveryWrites(t, store)
+	// Only the independent SQL reader is polled: no append, replay, stats or
+	// subscriber operation can accidentally drive recovery on the producer.
+	waitForAttentionRecovery(t, feed, func() bool {
+		rows, err := outside.GetAttentionEventsSince(0, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(rows) == 1
+	})
+	rows, err := outside.GetAttentionEventsSince(0, 10)
+	if err != nil || len(rows) != 1 || rows[0].Summary != "one-shot event" {
+		t.Fatalf("autonomous retry did not persist the one-shot event: %+v err=%v", rows, err)
+	}
+}
+
+func TestAttentionFeed_DurableRetryDrainsMoreThanOneBatchWithoutAnotherInterval(t *testing.T) {
+	t.Parallel()
+	store, outside := openAttentionRecoveryStores(t)
+	blocked := &armedAttentionRetryStore{
+		Store: store, started: make(chan struct{}), release: make(chan struct{}),
+	}
+	feed := NewAttentionFeed(AttentionFeedConfig{
+		JournalSize: 200, RetentionPeriod: time.Hour, RetryInterval: 5 * time.Second,
+	}, WithAttentionStore(blocked))
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(blocked.release) }) }
+	t.Cleanup(func() {
+		release()
+		feed.Stop()
+	})
+	// One more than the bounded runtime batch is sufficient to catch a worker
+	// that unnecessarily sleeps for another retry interval after making progress.
+	const count = 129
+	for i := 0; i < count; i++ {
+		if event := feed.Append(attentionRecoveryTestEvent(fmt.Sprintf("queued-%03d", i), time.Now().UTC())); event.Cursor != 0 {
+			t.Fatalf("outage advertised event %d as committed: %+v", i, event)
+		}
+	}
+	if stats := feed.Stats(); stats.PendingWrites != count {
+		t.Fatalf("fixture did not retain all events: %+v", stats)
+	}
+	// Arm only after admission so an early timer cannot block the test's
+	// enqueue loop. Subsequent timing begins at a known in-flight store call.
+	blocked.blockNext.Store(true)
+	select {
+	case <-blocked.started:
+	case <-time.After(8 * time.Second):
+		t.Fatal("retry worker did not reach the recovery barrier")
+	}
+	allowAttentionRecoveryWrites(t, store)
+	release()
+	// The helper allows three seconds; the next retry interval is five.
+	// Poll only the independent reader, so no producer operation drives progress.
+	waitForAttentionRecovery(t, feed, func() bool {
+		rows, err := outside.GetAttentionEventsSince(0, count+1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(rows) == count
+	})
+	rows, err := outside.GetAttentionEventsSince(0, count+1)
+	if err != nil || len(rows) != count {
+		t.Fatalf("recovered batch count=%d err=%v, want %d", len(rows), err, count)
+	}
+	for i, row := range rows {
+		if row.Summary != fmt.Sprintf("queued-%03d", i) {
+			t.Fatalf("recovery changed FIFO at %d: %+v", i, row)
+		}
+	}
+}
+
+func TestAttentionFeed_DurableRetryKeepsTransactionalCooldown(t *testing.T) {
+	t.Parallel()
+	for _, externalDuplicate := range []bool{false, true} {
+		t.Run(fmt.Sprintf("external_duplicate=%t", externalDuplicate), func(t *testing.T) {
+			store, outside := openAttentionRecoveryStores(t)
+			feed := NewAttentionFeed(AttentionFeedConfig{
+				JournalSize: 100, RetentionPeriod: time.Hour, RetryInterval: 5 * time.Millisecond,
+			}, WithAttentionStore(store))
+			t.Cleanup(feed.Stop)
+			at := time.Now().UTC().Add(-3 * time.Minute)
+			window := 2 * time.Minute
+			event := attentionRecoveryTestEvent("original cooldown occurrence", at)
+			event.DedupKey = "cooldown-during-outage"
+			if got, appended := feed.AppendDeduplicated(event, window); appended || got.Cursor != 0 {
+				t.Fatalf("failed cooldown write claimed a durable append: %+v appended=%t", got, appended)
+			}
+			if stats := feed.Stats(); stats.PendingWrites != 1 {
+				t.Fatalf("failed cooldown write was not retained: %+v", stats)
+			}
+			if externalDuplicate {
+				other := event
+				other.Source = "external"
+				stored := attentionEventToStored(other, time.Hour)
+				if _, appended, err := outside.AppendAttentionEventDeduplicated(&stored, window); err != nil || !appended {
+					t.Fatalf("external publisher could not claim cooldown: appended=%t err=%v", appended, err)
+				}
+			}
+			allowAttentionRecoveryWrites(t, store)
+			waitForAttentionRecovery(t, feed, func() bool { return feed.Stats().PendingWrites == 0 })
+			rows, err := outside.GetAttentionEventsSince(0, 10)
+			if err != nil || len(rows) != 1 || rows[0].DedupKey != event.DedupKey {
+				t.Fatalf("retry bypassed transactional deduplication: rows=%+v err=%v", rows, err)
+			}
+			if externalDuplicate && rows[0].Source != "external" {
+				t.Fatalf("retry replaced the external cooldown winner: %+v", rows)
+			}
+			event.Ts = at.Add(30 * time.Second).Format(time.RFC3339Nano)
+			if got, appended := feed.AppendDeduplicated(event, window); appended || got.Cursor != 0 {
+				t.Fatalf("retry consumed no cooldown: %+v appended=%t", got, appended)
+			}
+			event.Ts = at.Add(window + 15*time.Second).Format(time.RFC3339Nano)
+			if got, appended := feed.AppendDeduplicated(event, window); !appended || got.Cursor <= rows[0].Cursor {
+				t.Fatalf("recovery suppressed a new cooldown occurrence: %+v appended=%t", got, appended)
+			}
+			rows, err = outside.GetAttentionEventsSince(0, 10)
+			if err != nil || len(rows) != 2 {
+				t.Fatalf("cooldown recovery journal=%+v err=%v", rows, err)
+			}
+		})
+	}
+}
+
+func TestAttentionFeed_DurableQueueLimitsRejectWithoutEvictingAcceptedEvents(t *testing.T) {
+	t.Parallel()
+	for _, limit := range []string{"count", "bytes"} {
+		t.Run(limit, func(t *testing.T) {
+			store, outside := openAttentionRecoveryStores(t)
+			config := AttentionFeedConfig{
+				JournalSize: 100, RetentionPeriod: time.Hour, RetryInterval: time.Hour,
+				PendingWriteLimit: 1, PendingWriteByteLimit: 16 << 20,
+			}
+			rejected := attentionRecoveryTestEvent("rejected event", time.Now().UTC())
+			if limit == "bytes" {
+				config.PendingWriteLimit = 10
+				config.PendingWriteByteLimit = 2048
+				rejected.Details = map[string]any{"oversized": strings.Repeat("x", 4096)}
+			}
+			feed := NewAttentionFeed(config, WithAttentionStore(store))
+			t.Cleanup(feed.Stop)
+			if got := feed.Append(attentionRecoveryTestEvent("accepted event", time.Now().UTC())); got.Cursor != 0 {
+				t.Fatalf("outage advertised an accepted event cursor: %+v", got)
+			}
+			before := feed.Stats()
+			if before.PendingWrites != 1 || before.PendingWriteBytes <= 0 {
+				t.Fatalf("first event was not queued: %+v", before)
+			}
+			if got := feed.Append(rejected); got.Cursor != 0 {
+				t.Fatalf("queue rejection advertised a cursor: %+v", got)
+			}
+			after := feed.Stats()
+			if after.PendingWrites != before.PendingWrites || after.PendingWriteBytes != before.PendingWriteBytes ||
+				after.PendingWriteBytes > config.PendingWriteByteLimit || after.RejectedWrites <= before.RejectedWrites ||
+				!after.PersistenceDegraded || after.LastPersistenceError == "" || after.NewestCursor != 0 {
+				t.Fatalf("saturated queue evicted history or hid rejection: before=%+v after=%+v", before, after)
+			}
+			allowAttentionRecoveryWrites(t, store)
+			feed.Stop()
+			rows, err := outside.GetAttentionEventsSince(0, 10)
+			if err != nil || len(rows) != 1 || rows[0].Summary != "accepted event" {
+				t.Fatalf("saturation displaced accepted history: rows=%+v err=%v", rows, err)
+			}
+		})
+	}
+}
+
+func TestAttentionFeed_PublishBusEventReportsPendingAdmissionAndRejection(t *testing.T) {
+	t.Parallel()
+	store, outside := openAttentionRecoveryStores(t)
+	feed := NewAttentionFeed(AttentionFeedConfig{
+		JournalSize: 100, RetentionPeriod: time.Hour, RetryInterval: time.Hour,
+		PendingWriteLimit: 2,
+	}, WithAttentionStore(store))
+	t.Cleanup(feed.Stop)
+	feed.Append(attentionRecoveryTestEvent("queue blocker", time.Now().UTC()))
+	accepted := ntmevents.NewWebhookEvent(ntmevents.WebhookAgentCrashed, "accepted-session", "%3", "claude", "accepted crash", nil)
+	if event, ok := feed.PublishBusEvent(accepted); !ok || event.Cursor != 0 {
+		t.Fatalf("pending bus event did not report admission without a cursor: event=%+v ok=%t", event, ok)
+	}
+	before := feed.Stats()
+	if before.PendingWrites != 2 {
+		t.Fatalf("accepted bus event was not retained behind the failed write: %+v", before)
+	}
+	rejected := ntmevents.NewWebhookEvent(ntmevents.WebhookAgentCrashed, "rejected-session", "%4", "claude", "rejected crash", nil)
+	if event, ok := feed.PublishBusEvent(rejected); ok || event.Cursor != 0 {
+		t.Fatalf("saturated bus event falsely reported success: event=%+v ok=%t", event, ok)
+	}
+	if stats := feed.Stats(); stats.PendingWrites != 2 || stats.RejectedWrites <= before.RejectedWrites {
+		t.Fatalf("bus rejection was not observable or displaced an accepted event: %+v", stats)
+	}
+	allowAttentionRecoveryWrites(t, store)
+	feed.Stop()
+	rows, err := outside.GetAttentionEventsSince(0, 10)
+	if err != nil || len(rows) != 2 || rows[0].Summary != "queue blocker" ||
+		rows[1].SessionName != "accepted-session" || rows[1].EventType != string(EventTypeAgentError) {
+		t.Fatalf("bus admission did not match durable history: rows=%+v err=%v", rows, err)
+	}
+	if event, ok := feed.PublishBusEvent(accepted); ok || event.Cursor != 0 {
+		t.Fatalf("stopped bus publisher falsely reported success: event=%+v ok=%t", event, ok)
+	}
+}
+
+func TestAttentionFeed_StopFlushesPendingAndRejectsNewWrites(t *testing.T) {
+	t.Parallel()
+	store, outside := openAttentionRecoveryStores(t)
+	feed := NewAttentionFeed(AttentionFeedConfig{
+		JournalSize: 100, RetentionPeriod: time.Hour, RetryInterval: time.Hour, ShutdownRetryTimeout: time.Second,
+	}, WithAttentionStore(store))
+	t.Cleanup(feed.Stop)
+	feed.Append(attentionRecoveryTestEvent("last session event", time.Now().UTC()))
+	if stats := feed.Stats(); stats.PendingWrites != 1 {
+		t.Fatalf("fixture has no final pending event: %+v", stats)
+	}
+	allowAttentionRecoveryWrites(t, store)
+	feed.Stop()
+	rows, err := outside.GetAttentionEventsSince(0, 10)
+	if err != nil || len(rows) != 1 || rows[0].Summary != "last session event" {
+		t.Fatalf("shutdown lost the final queued event: rows=%+v err=%v", rows, err)
+	}
+	cursor := rows[0].Cursor
+	if got := feed.Append(attentionRecoveryTestEvent("after stop", time.Now().UTC())); got.Cursor != 0 {
+		t.Fatalf("stopped feed accepted an append: %+v", got)
+	}
+	if _, err := feed.AppendDurable(AttentionEvent{Summary: "strict after stop"}); !errors.Is(err, ErrAttentionFeedStopped) {
+		t.Fatalf("stopped feed accepted strict append: %v", err)
+	}
+	if got, appended := feed.AppendDeduplicated(AttentionEvent{Summary: "cooldown after stop", DedupKey: "stopped"}, time.Minute); appended || got.Cursor != 0 {
+		t.Fatalf("stopped feed accepted cooldown append: %+v appended=%t", got, appended)
+	}
+	called := false
+	if _, err := feed.PublishObservation(t.Context(), &state.AttentionObservation{
+		Scope: "after-stop", Revision: "one", ObservedAt: time.Now().UTC(), Payload: []byte(`{"revision":"one"}`),
+	}, func([]byte) ([]state.StoredAttentionEvent, error) {
+		called = true
+		return nil, nil
+	}); !errors.Is(err, ErrAttentionFeedStopped) || called {
+		t.Fatalf("stopped feed accepted a source baseline: called=%t err=%v", called, err)
+	}
+	rows, err = outside.GetAttentionEventsSince(0, 10)
+	if err != nil || len(rows) != 1 || rows[0].Cursor != cursor {
+		t.Fatalf("append after stop changed durable history: rows=%+v err=%v", rows, err)
+	}
+}
+
+func TestAttentionFeed_StopJoinsInFlightRetry(t *testing.T) {
+	t.Parallel()
+	store, outside := openAttentionRecoveryStores(t)
+	blocked := &blockingAttentionRetryStore{
+		Store: store, started: make(chan struct{}), release: make(chan struct{}),
+	}
+	feed := NewAttentionFeed(AttentionFeedConfig{
+		JournalSize: 100, RetentionPeriod: time.Hour, RetryInterval: 5 * time.Millisecond,
+	}, WithAttentionStore(blocked))
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(blocked.release) }) }
+	t.Cleanup(func() {
+		release()
+		feed.Stop()
+	})
+	feed.Append(attentionRecoveryTestEvent("in-flight retry", time.Now().UTC()))
+	select {
+	case <-blocked.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("retry worker did not enter the store")
+	}
+	allowAttentionRecoveryWrites(t, store)
+	stopped := make(chan struct{})
+	go func() {
+		feed.Stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+		t.Fatal("Stop returned while its retry still owned the store")
+	case <-time.After(25 * time.Millisecond):
+	}
+	release()
+	select {
+	case <-stopped:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Stop failed to join the released retry writer")
+	}
+	if blocked.inFlight.Load() != 0 {
+		t.Fatal("retry writer outlived Stop")
+	}
+	rows, err := outside.GetAttentionEventsSince(0, 10)
+	if err != nil || len(rows) != 1 || rows[0].Summary != "in-flight retry" {
+		t.Fatalf("joined retry did not persist exactly once: rows=%+v err=%v", rows, err)
 	}
 }
 
@@ -2130,9 +2495,15 @@ func TestAttentionFeed_ReplayForStreamRejectsConflictingEphemeralTail(t *testing
 	store.seed("persisted")
 	feed := NewAttentionFeed(AttentionFeedConfig{JournalSize: 100, RetentionPeriod: time.Hour}, WithAttentionStore(store))
 	t.Cleanup(feed.Stop)
-	store.failAppend.Store(true)
-	fallback := feed.Append(AttentionEvent{Summary: "journal-only event"})
-	store.failAppend.Store(false)
+	// Seed the illegal legacy state directly. A new failed write must never
+	// create this conflicting cursor space, but the guard still fails closed
+	// if an old or corrupted feed instance already contains one.
+	fallback := AttentionEvent{
+		Cursor: 2, Ts: time.Now().UTC().Format(time.RFC3339Nano), Summary: "legacy journal-only event",
+	}
+	feed.journal.Append(fallback)
+	feed.cursor.AdvanceTo(fallback.Cursor)
+	feed.ephemeralFromCursor.Store(fallback.Cursor)
 	store.seed("external event with the same cursor")
 	if fallback.Cursor != 2 || feed.ephemeralFromCursor.Load() != 2 {
 		t.Fatalf("journal-only fixture did not diverge: %+v", fallback)
@@ -3082,6 +3453,94 @@ func TestPublishMailAckRequired_UsesRobotMailCheckAction(t *testing.T) {
 	if strings.Contains(action.Args, "--mail-status=unread") {
 		t.Fatalf("args = %q, want ack-required follow-up to avoid unread-only filtering", action.Args)
 	}
+}
+
+// These are real SQLite failures, scoped to one producer so another process
+// can still commit rows and claim cooldowns while this feed is retrying.
+func openAttentionRecoveryStores(t *testing.T) (*state.Store, *state.Store) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "attention.db")
+	store := openFastRobotStateStore(t, path)
+	t.Cleanup(func() { _ = store.Close() })
+	outside, err := state.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = outside.Close() })
+	if _, err := store.DB().Exec(`
+		CREATE TRIGGER attention_write_failure_test BEFORE INSERT ON attention_events
+		WHEN NEW.source = 'recovery-test'
+		BEGIN SELECT RAISE(ABORT, 'injected transient attention write failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	return store, outside
+}
+
+func allowAttentionRecoveryWrites(t *testing.T, store *state.Store) {
+	t.Helper()
+	if _, err := store.DB().Exec("DROP TRIGGER attention_write_failure_test"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func attentionRecoveryTestEvent(summary string, at time.Time) AttentionEvent {
+	return AttentionEvent{
+		Ts: at.UTC().Format(time.RFC3339Nano), Session: "proj", Pane: 1,
+		Category: EventCategoryAgent, Type: EventTypeAgentIdle, Source: "recovery-test",
+		Actionability: ActionabilityInteresting, Severity: SeverityInfo, Summary: summary,
+	}
+}
+
+func waitForAttentionRecovery(t *testing.T, feed *AttentionFeed, ready func() bool) {
+	t.Helper()
+	timeout := time.NewTimer(3 * time.Second)
+	defer timeout.Stop()
+	poll := time.NewTicker(5 * time.Millisecond)
+	defer poll.Stop()
+	for {
+		if ready() {
+			return
+		}
+		select {
+		case <-poll.C:
+		case <-timeout.C:
+			t.Fatalf("attention persistence did not recover: %+v", feed.Stats())
+		}
+	}
+}
+
+type armedAttentionRetryStore struct {
+	*state.Store
+	blockNext atomic.Bool
+	started   chan struct{}
+	release   chan struct{}
+}
+
+func (s *armedAttentionRetryStore) AppendAttentionEvent(event *state.StoredAttentionEvent) (int64, error) {
+	if s.blockNext.Swap(false) {
+		close(s.started)
+		<-s.release
+	}
+	return s.Store.AppendAttentionEvent(event)
+}
+
+type blockingAttentionRetryStore struct {
+	*state.Store
+	attempts atomic.Int32
+	inFlight atomic.Int32
+	started  chan struct{}
+	release  chan struct{}
+}
+
+func (s *blockingAttentionRetryStore) AppendAttentionEvent(event *state.StoredAttentionEvent) (int64, error) {
+	attempt := s.attempts.Add(1)
+	s.inFlight.Add(1)
+	defer s.inFlight.Add(-1)
+	if attempt == 2 {
+		close(s.started)
+		<-s.release
+	}
+	return s.Store.AppendAttentionEvent(event)
 }
 
 type stubAttentionStore struct {

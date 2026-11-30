@@ -73,6 +73,7 @@ var (
 )
 
 var robotStateStore *state.Store
+var robotPersistenceFeed *robot.AttentionFeed
 var robotRuntime *robot.Runtime
 var robotProcessExit error
 var jsonArgumentRoot *cobra.Command
@@ -1330,10 +1331,11 @@ func initializeRobotPersistence(ctx context.Context, refreshProjection bool) err
 		return fmt.Errorf("migrate robot state store: %w", err)
 	}
 
-	robot.SetAttentionFeed(robot.NewAttentionFeed(
+	robotPersistenceFeed = robot.NewAttentionFeed(
 		robot.DefaultAttentionFeedConfig(),
 		robot.WithAttentionStore(store),
-	))
+	)
+	robot.SetAttentionFeed(robotPersistenceFeed)
 	robotStateStore = store
 	robotRuntime = robot.NewRuntime(store, cfg)
 	collectStateGarbageOccasionally(store, state.DefaultPath()+".gc", robotStateGCInterval, time.Now())
@@ -1431,7 +1433,7 @@ func openStoreAttentionFeed() (*robot.AttentionFeed, func(), error) {
 	feed := robot.NewAttentionFeed(robot.DefaultAttentionFeedConfig(), robot.WithAttentionStore(store))
 	robot.SetAttentionFeed(feed)
 	return feed, func() {
-		robot.SetAttentionFeed(nil)
+		robot.ReleaseAttentionFeed(feed)
 		store.Close()
 	}, nil
 }
@@ -1493,12 +1495,16 @@ func currentRobotRuntime() *robot.Runtime {
 }
 
 func closeRobotPersistence() {
-	if robotStateStore == nil {
-		robotRuntime = nil
-		return
+	// Drain this owner's accepted events before closing their backing store.
+	// Another command may have installed a replacement global feed meanwhile.
+	if robotPersistenceFeed != nil {
+		robot.ReleaseAttentionFeed(robotPersistenceFeed)
+		robotPersistenceFeed = nil
 	}
-	_ = robotStateStore.Close()
-	robotStateStore = nil
+	if robotStateStore != nil {
+		_ = robotStateStore.Close()
+		robotStateStore = nil
+	}
 	robotRuntime = nil
 }
 

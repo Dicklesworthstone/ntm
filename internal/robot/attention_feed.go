@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -93,14 +94,35 @@ type AttentionFeedConfig struct {
 	// Set to 0 to disable heartbeats.
 	// Default: 30 seconds
 	HeartbeatInterval time.Duration
+
+	// PendingWriteLimit and PendingWriteByteLimit bound uncommitted writes.
+	// These are in-memory retry buffers, not a durable outbox.
+	// Defaults: 10000 events and 16 MiB of serialized event payloads.
+	PendingWriteLimit     int
+	PendingWriteByteLimit int
+
+	// RetryInterval controls retries after a durable write fails. Retrying does
+	// not depend on heartbeat delivery or the presence of subscribers.
+	// Default: 1 second.
+	RetryInterval time.Duration
+
+	// ShutdownRetryTimeout bounds a final flush between write attempts. Stop
+	// joins an in-flight store call; it cannot cancel that call's existing API.
+	// The final pass stops at its first persistence error.
+	// Default: 2 seconds.
+	ShutdownRetryTimeout time.Duration
 }
 
 // DefaultAttentionFeedConfig returns sensible defaults.
 func DefaultAttentionFeedConfig() AttentionFeedConfig {
 	return AttentionFeedConfig{
-		JournalSize:       10000,
-		RetentionPeriod:   time.Hour,
-		HeartbeatInterval: 30 * time.Second,
+		JournalSize:           10000,
+		RetentionPeriod:       time.Hour,
+		HeartbeatInterval:     30 * time.Second,
+		PendingWriteLimit:     10000,
+		PendingWriteByteLimit: 16 << 20,
+		RetryInterval:         time.Second,
+		ShutdownRetryTimeout:  2 * time.Second,
 	}
 }
 
@@ -390,6 +412,12 @@ type JournalStats struct {
 	TotalEvicted    int64         `json:"total_evicted"`
 	ReplayRequests  int64         `json:"replay_requests"`
 	ExpiredRequests int64         `json:"expired_requests"`
+
+	PendingWrites        int    `json:"pending_writes,omitempty"`
+	PendingWriteBytes    int    `json:"pending_write_bytes,omitempty"`
+	RejectedWrites       uint64 `json:"rejected_writes,omitempty"`
+	LastPersistenceError string `json:"last_persistence_error,omitempty"`
+	PersistenceDegraded  bool   `json:"persistence_degraded,omitempty"`
 }
 
 // =============================================================================
@@ -400,6 +428,14 @@ type JournalStats struct {
 // after a failed store write. Those cursors can conflict with another process's
 // durable events, so a resumable stream must stop instead of merging the tails.
 var ErrAttentionDurabilityLost = errors.New("attention feed lost durable cursor continuity")
+
+// Strict publishers retain responsibility for retrying these errors. They are
+// never queued internally after an error is returned to their caller.
+var (
+	ErrAttentionFeedStopped        = errors.New("attention feed is stopped")
+	ErrAttentionPersistencePending = errors.New("attention feed has pending durable writes")
+	ErrAttentionWriteQueueFull     = errors.New("attention durable write queue is full")
+)
 
 // CursorExpiredError indicates a cursor references garbage-collected events.
 type CursorExpiredError struct {
@@ -450,12 +486,18 @@ type AttentionFeed struct {
 	store   AttentionStore // Optional SQLite store for durable persistence
 
 	appendMu            sync.Mutex
-	ephemeralFromCursor atomic.Int64 // First cursor that exists only in-memory after store write failure
+	ephemeralFromCursor atomic.Int64 // Defensive fence for an already-diverged cursor space; never reset.
 	pendingEvents       []AttentionEvent
 	drainingEvents      bool
-	dedupMu             sync.Mutex
-	recentDedup         map[string]attentionDedupEntry
+	recentDedup         map[string]attentionDedupEntry // Protected by appendMu, including retry commits.
 	observations        map[string]state.AttentionObservation
+
+	pendingWrites        []attentionPendingWrite
+	pendingWriteBytes    int
+	rejectedWrites       uint64
+	lastPersistenceError string
+	retryStarted         bool
+	stopped              atomic.Bool
 
 	subMu     sync.RWMutex
 	subNextID atomic.Uint64
@@ -464,6 +506,17 @@ type AttentionFeed struct {
 	stopOnce sync.Once
 	stopCh   chan struct{}
 	stopWg   sync.WaitGroup
+}
+
+// attentionPendingWrite owns a serialized envelope and the original persistence
+// operation. In particular, a failed transactional cooldown write must never be
+// replayed as an unconditional insert. Stored string fields cannot alias the
+// caller's mutable Details map or NextActions slice.
+type attentionPendingWrite struct {
+	event              state.StoredAttentionEvent
+	window             time.Duration
+	transactionalDedup bool
+	bytes              int
 }
 
 type attentionDedupEntry struct {
@@ -524,15 +577,29 @@ func WithAttentionStore(store AttentionStore) AttentionFeedOption {
 
 // NewAttentionFeed creates a new attention feed service.
 func NewAttentionFeed(config AttentionFeedConfig, opts ...AttentionFeedOption) *AttentionFeed {
+	defaults := DefaultAttentionFeedConfig()
 	if config.JournalSize == 0 {
-		config = DefaultAttentionFeedConfig()
+		config.JournalSize = defaults.JournalSize
+		// Retain the existing zero-config heartbeat default without discarding
+		// explicitly configured retry limits or intervals.
+		if config.HeartbeatInterval == 0 {
+			config.HeartbeatInterval = defaults.HeartbeatInterval
+		}
 	}
-	// NewAttentionJournal already normalizes an omitted retention period, but
-	// durable events derive their expiry from config directly. Keep the runtime
-	// and persisted contracts aligned when callers customize only the journal
-	// size (the common partial-config case).
 	if config.RetentionPeriod <= 0 {
-		config.RetentionPeriod = DefaultAttentionFeedConfig().RetentionPeriod
+		config.RetentionPeriod = defaults.RetentionPeriod
+	}
+	if config.PendingWriteLimit <= 0 {
+		config.PendingWriteLimit = defaults.PendingWriteLimit
+	}
+	if config.PendingWriteByteLimit <= 0 {
+		config.PendingWriteByteLimit = defaults.PendingWriteByteLimit
+	}
+	if config.RetryInterval <= 0 {
+		config.RetryInterval = defaults.RetryInterval
+	}
+	if config.ShutdownRetryTimeout <= 0 {
+		config.ShutdownRetryTimeout = defaults.ShutdownRetryTimeout
 	}
 
 	feed := &AttentionFeed{
@@ -545,20 +612,17 @@ func NewAttentionFeed(config AttentionFeedConfig, opts ...AttentionFeedOption) *
 		stopCh:       make(chan struct{}),
 	}
 
-	// Apply options
 	for _, opt := range opts {
 		opt(feed)
 	}
-
-	// Sync cursor from store if available
 	feed.syncCursorFromStore()
 
-	// Start heartbeat if configured
 	if config.HeartbeatInterval > 0 {
 		feed.stopWg.Add(1)
 		go feed.heartbeatLoop()
 	}
-
+	// The persistence retry worker starts lazily when a write is queued, so
+	// ordinary readers and successful publishers need no additional goroutine.
 	return feed
 }
 
@@ -571,16 +635,17 @@ func (f *AttentionFeed) enqueuePendingEventLocked(event AttentionEvent) bool {
 	return true
 }
 
-// Append allocates a cursor, stores the event, and notifies subscribers.
-// The caller provides an event without a cursor; this method assigns one.
-// When a store is configured, events are persisted to SQLite for durability.
+// Append publishes an event immediately when possible. A failed store-backed
+// write is retained in a bounded in-memory queue and returns a zero-cursor
+// event. Only committed writes reach replay or subscribers. A storeless feed
+// continues to allocate its own journal cursors.
 func (f *AttentionFeed) Append(event AttentionEvent) AttentionEvent {
 	appended, _ := f.appendEvent(event, false)
 	return appended
 }
 
-// AppendDurable returns a persistence error without consuming the event. Live
-// observers use it so a failed write cannot advance their transition baseline.
+// AppendDurable returns a persistence error without taking ownership of the
+// event. Its caller retries; enqueueing it here as well would duplicate writes.
 func (f *AttentionFeed) AppendDurable(event AttentionEvent) (AttentionEvent, error) {
 	return f.appendEvent(event, true)
 }
@@ -588,52 +653,252 @@ func (f *AttentionFeed) AppendDurable(event AttentionEvent) (AttentionEvent, err
 func (f *AttentionFeed) appendEvent(event AttentionEvent, requireDurable bool) (AttentionEvent, error) {
 	event = normalizeAttentionEventProject(event)
 	event.NextActions = sanitizeNextActions(event.NextActions)
-
-	// Ensure timestamp if not set
+	event.Cursor = 0
 	if event.Ts == "" {
 		event.Ts = time.Now().UTC().Format(time.RFC3339Nano)
 	}
 
 	f.appendMu.Lock()
-	if requireDurable && (f.store == nil || f.ephemeralFromCursor.Load() != 0) {
+	if f.stopped.Load() {
+		if !requireDurable {
+			f.rejectPersistenceWriteLocked(ErrAttentionFeedStopped)
+		}
+		f.appendMu.Unlock()
+		return AttentionEvent{}, ErrAttentionFeedStopped
+	}
+	if requireDurable && f.store == nil {
 		f.appendMu.Unlock()
 		return AttentionEvent{}, fmt.Errorf("durable attention store unavailable")
 	}
-
-	// Persist to store if available (store assigns cursor via AUTOINCREMENT).
-	// If a store write fails once, switch new events to journal-only mode so
-	// cursor allocation remains monotonic and replay stays internally consistent.
-	if f.store != nil && f.ephemeralFromCursor.Load() == 0 {
-		stored := attentionEventToStored(event, f.config.RetentionPeriod)
-		cursor, err := f.store.AppendAttentionEvent(&stored)
-		if err == nil {
-			event.Cursor = cursor
-			f.cursor.counter.Store(cursor)
-		} else {
-			if requireDurable {
-				f.appendMu.Unlock()
-				return AttentionEvent{}, fmt.Errorf("persist attention event: %w", err)
-			}
-			event.Cursor = f.cursor.Next()
-			f.ephemeralFromCursor.CompareAndSwap(0, event.Cursor)
+	if f.store != nil && f.ephemeralFromCursor.Load() != 0 {
+		if !requireDurable {
+			f.rejectPersistenceWriteLocked(ErrAttentionDurabilityLost)
 		}
-	} else {
-		event.Cursor = f.cursor.Next()
-		if f.store != nil {
-			f.ephemeralFromCursor.CompareAndSwap(0, event.Cursor)
-		}
+		f.appendMu.Unlock()
+		return AttentionEvent{}, ErrAttentionDurabilityLost
 	}
 
-	// Store in journal (also serves as in-memory cache)
-	f.journal.Append(event)
-	startDrain := f.enqueuePendingEventLocked(event)
-	f.appendMu.Unlock()
+	if f.store == nil {
+		event.Cursor = f.cursor.Next()
+		startDrain := f.recordCommittedEventLocked(event)
+		f.appendMu.Unlock()
+		if startDrain {
+			f.drainPendingEvents()
+		}
+		return event, nil
+	}
 
+	if requireDurable && len(f.pendingWrites) != 0 {
+		f.appendMu.Unlock()
+		return AttentionEvent{}, ErrAttentionPersistencePending
+	}
+	write := attentionPendingWrite{event: attentionEventToStored(event, f.config.RetentionPeriod)}
+	if len(f.pendingWrites) != 0 {
+		err := f.queuePersistenceWriteLocked(write)
+		f.appendMu.Unlock()
+		return AttentionEvent{}, err
+	}
+
+	cursor, _, err := f.persistWriteLocked(write)
+	if err != nil {
+		f.recordPersistenceErrorLocked(err)
+		if requireDurable {
+			f.appendMu.Unlock()
+			return AttentionEvent{}, fmt.Errorf("persist attention event: %w", err)
+		}
+		err = f.queuePersistenceWriteLocked(write)
+		f.appendMu.Unlock()
+		return AttentionEvent{}, err
+	}
+	event.Cursor = cursor
+	f.lastPersistenceError = ""
+	startDrain := f.recordCommittedEventLocked(event)
+	f.appendMu.Unlock()
 	if startDrain {
 		f.drainPendingEvents()
 	}
-
 	return event, nil
+}
+
+// recordCommittedEventLocked is the sole journal/subscriber admission point for
+// individual writes, including successful asynchronous retries.
+func (f *AttentionFeed) recordCommittedEventLocked(event AttentionEvent) bool {
+	f.cursor.AdvanceTo(event.Cursor)
+	f.journal.Append(event)
+	return f.enqueuePendingEventLocked(event)
+}
+
+// persistWriteLocked retries the exact operation selected at admission. Stores
+// without the optional transactional cooldown API retain local cooldowns; a
+// store that implements that API never falls back to an unconditional insert.
+func (f *AttentionFeed) persistWriteLocked(write attentionPendingWrite) (int64, bool, error) {
+	if f.store == nil {
+		return 0, false, fmt.Errorf("durable attention store unavailable")
+	}
+	if f.ephemeralFromCursor.Load() != 0 {
+		return 0, false, ErrAttentionDurabilityLost
+	}
+	stored := write.event
+	if write.transactionalDedup {
+		type deduplicatingStore interface {
+			AppendAttentionEventDeduplicated(*state.StoredAttentionEvent, time.Duration) (int64, bool, error)
+		}
+		store, ok := f.store.(deduplicatingStore)
+		if !ok {
+			return 0, false, fmt.Errorf("transactional attention cooldown unavailable")
+		}
+		return store.AppendAttentionEventDeduplicated(&stored, write.window)
+	}
+	cursor, err := f.store.AppendAttentionEvent(&stored)
+	return cursor, err == nil, err
+}
+
+func (f *AttentionFeed) recordPersistenceErrorLocked(err error) {
+	message := err.Error()
+	if message != f.lastPersistenceError {
+		log.Printf("attention persistence unavailable: %v", err)
+	}
+	f.lastPersistenceError = message
+}
+
+func (f *AttentionFeed) rejectPersistenceWriteLocked(err error) {
+	f.rejectedWrites++
+	f.recordPersistenceErrorLocked(err)
+}
+
+// queuePersistenceWriteLocked never evicts an admitted event. The byte limit
+// measures serialized envelopes, in addition to the independent event limit.
+// Saturation is explicit in Stats and logs; it never creates a fake cursor.
+func (f *AttentionFeed) queuePersistenceWriteLocked(write attentionPendingWrite) error {
+	encoded, err := json.Marshal(write.event)
+	if err != nil {
+		err = fmt.Errorf("encode pending attention event: %w", err)
+		f.rejectPersistenceWriteLocked(err)
+		return err
+	}
+	write.bytes = len(encoded)
+	if len(f.pendingWrites) >= f.config.PendingWriteLimit ||
+		write.bytes > f.config.PendingWriteByteLimit-f.pendingWriteBytes {
+		f.rejectPersistenceWriteLocked(ErrAttentionWriteQueueFull)
+		return ErrAttentionWriteQueueFull
+	}
+	// Own the only pointer field as well as the immutable serialized strings.
+	if write.event.ExpiresAt != nil {
+		expires := *write.event.ExpiresAt
+		write.event.ExpiresAt = &expires
+	}
+	f.pendingWrites = append(f.pendingWrites, write)
+	f.pendingWriteBytes += write.bytes
+	if !f.retryStarted {
+		f.retryStarted = true
+		// Stop takes appendMu before waiting, so a queued write accepted before
+		// shutdown cannot race a WaitGroup.Add after Stop's join begins.
+		f.stopWg.Add(1)
+		go f.persistenceRetryLoop()
+	}
+	return nil
+}
+
+func (f *AttentionFeed) persistenceRetryLoop() {
+	defer f.stopWg.Done()
+	timer := time.NewTimer(f.config.RetryInterval)
+	defer timer.Stop()
+	for {
+		select {
+		case <-f.stopCh:
+			f.retryPendingWrites(true)
+			return
+		case <-timer.C:
+			for f.retryPendingWrites(false) {
+				// Recovery throughput must not be capped at one batch per
+				// retry interval: that can starve strict publishers forever.
+				// Yield between successful batches so Stop and publishers run.
+				runtime.Gosched()
+			}
+			timer.Reset(f.config.RetryInterval)
+		}
+	}
+}
+
+// retryPendingWrites commits a FIFO prefix, stopping at the first failed write.
+// Runtime batches are bounded so shutdown and strict publishers can acquire
+// appendMu. The final pass checks its budget between attempts and joins any
+// store call already in progress; the store API has no cancellation parameter.
+func (f *AttentionFeed) retryPendingWrites(final bool) bool {
+	const runtimeBatchLimit = 128
+	var deadline time.Time
+	if final {
+		deadline = time.Now().Add(f.config.ShutdownRetryTimeout)
+	}
+
+	startDrain := false
+	f.appendMu.Lock()
+	hadPending := len(f.pendingWrites) != 0
+	progress, failed := 0, false
+	for attempted := 0; len(f.pendingWrites) != 0; attempted++ {
+		if !final && (f.stopped.Load() || attempted >= runtimeBatchLimit) {
+			break
+		}
+		if final && !time.Now().Before(deadline) {
+			f.recordPersistenceErrorLocked(fmt.Errorf("attention shutdown flush budget exhausted"))
+			failed = true
+			break
+		}
+		write := f.pendingWrites[0]
+		cursor, appended, err := f.persistWriteLocked(write)
+		if err != nil {
+			f.recordPersistenceErrorLocked(err)
+			failed = true
+			break
+		}
+		progress++
+		if write.window > 0 {
+			f.recordCooldownResultLocked(write.event.DedupKey, write.event.Ts, appended)
+		}
+		// A transaction may suppress a queued cooldown event because another
+		// process committed it first. That is a successful dequeue with no
+		// local cursor, journal entry, or subscriber notification.
+		f.pendingWrites[0] = attentionPendingWrite{}
+		f.pendingWrites = f.pendingWrites[1:]
+		f.pendingWriteBytes -= write.bytes
+		if appended {
+			event := attentionEventFromStored(write.event)
+			event.Cursor = cursor
+			if f.recordCommittedEventLocked(event) {
+				startDrain = true
+			}
+		}
+	}
+	if hadPending && len(f.pendingWrites) == 0 {
+		f.lastPersistenceError = ""
+	}
+	if final && len(f.pendingWrites) != 0 {
+		log.Printf("attention feed stopped with %d uncommitted events (%d serialized bytes): %s",
+			len(f.pendingWrites), f.pendingWriteBytes, f.lastPersistenceError)
+	}
+	more := !final && progress > 0 && !failed && len(f.pendingWrites) != 0 && !f.stopped.Load()
+	f.appendMu.Unlock()
+	if startDrain {
+		// Keep this joined retry worker out of subscriber callback shutdown
+		// dependencies. An existing drainer retains its delivery context,
+		// including the synchronous heartbeat lifecycle.
+		go f.drainPendingEvents()
+	}
+	return more
+}
+
+func (f *AttentionFeed) recordCooldownResultLocked(key string, ts time.Time, appended bool) {
+	if appended {
+		f.recentDedup[key] = attentionDedupEntry{surfacedAt: ts}
+		return
+	}
+	entry := f.recentDedup[key]
+	if entry.suppressedCount == 0 {
+		entry.suppressedSince = ts
+	}
+	entry.suppressedCount++
+	entry.lastSuppressedAt = ts
+	f.recentDedup[key] = entry
 }
 
 // PublishObservation publishes a source delta and its new baseline as one
@@ -647,6 +912,18 @@ func (f *AttentionFeed) PublishObservation(ctx context.Context, observation *sta
 		return nil, err
 	}
 	f.appendMu.Lock()
+	if f.stopped.Load() {
+		f.appendMu.Unlock()
+		return nil, ErrAttentionFeedStopped
+	}
+	if f.store != nil && f.ephemeralFromCursor.Load() != 0 {
+		f.appendMu.Unlock()
+		return nil, ErrAttentionDurabilityLost
+	}
+	if f.store != nil && len(f.pendingWrites) != 0 {
+		f.appendMu.Unlock()
+		return nil, ErrAttentionPersistencePending
+	}
 	var stored []state.StoredAttentionEvent
 	var err error
 	if f.store != nil {
@@ -654,7 +931,7 @@ func (f *AttentionFeed) PublishObservation(ctx context.Context, observation *sta
 			PublishAttentionObservation(context.Context, *state.AttentionObservation, func([]byte) ([]state.StoredAttentionEvent, error)) ([]state.StoredAttentionEvent, error)
 		}
 		store, ok := f.store.(observationStore)
-		if !ok || f.ephemeralFromCursor.Load() != 0 {
+		if !ok {
 			f.appendMu.Unlock()
 			return nil, fmt.Errorf("durable attention observations unavailable")
 		}
@@ -686,16 +963,20 @@ func (f *AttentionFeed) PublishObservation(ctx context.Context, observation *sta
 		}
 	}
 	if err != nil {
+		if f.store != nil {
+			f.recordPersistenceErrorLocked(err)
+		}
 		f.appendMu.Unlock()
 		return nil, err
+	}
+	if f.store != nil {
+		f.lastPersistenceError = ""
 	}
 	appended := make([]AttentionEvent, 0, len(stored))
 	startDrain := false
 	for _, row := range stored {
 		event := attentionEventFromStored(row)
-		f.cursor.AdvanceTo(event.Cursor)
-		f.journal.Append(event)
-		if f.enqueuePendingEventLocked(event) {
+		if f.recordCommittedEventLocked(event) {
 			startDrain = true
 		}
 		appended = append(appended, event)
@@ -789,6 +1070,10 @@ func (f *AttentionFeed) PublishEphemeral(event AttentionEvent) AttentionEvent {
 	}
 
 	f.appendMu.Lock()
+	if f.stopped.Load() {
+		f.appendMu.Unlock()
+		return AttentionEvent{}
+	}
 	event.Cursor = f.cursor.Current()
 	startDrain := f.enqueuePendingEventLocked(event)
 	f.appendMu.Unlock()
@@ -804,10 +1089,12 @@ func (f *AttentionFeed) appendDeduplicated(event AttentionEvent, window time.Dur
 	event = normalizeAttentionEventProject(event)
 	key := strings.TrimSpace(event.DedupKey)
 	if key == "" || window <= 0 {
-		return f.Append(event), true
+		appended := f.Append(event)
+		return appended, appended.Cursor > 0
 	}
 	event.DedupKey = key
-
+	event.Cursor = 0
+	event.NextActions = sanitizeNextActions(event.NextActions)
 	ts := parseAttentionEventTime(event.Ts)
 	if ts.IsZero() {
 		ts = time.Now().UTC()
@@ -815,7 +1102,19 @@ func (f *AttentionFeed) appendDeduplicated(event AttentionEvent, window time.Dur
 	event.Ts = ts.Format(time.RFC3339Nano)
 	cutoff := ts.Add(-window)
 
-	f.dedupMu.Lock()
+	// One lock protects admission, cooldown state, retry commits and delivery
+	// order. A worker must not invert a dedupMu -> appendMu lock order.
+	f.appendMu.Lock()
+	if f.stopped.Load() {
+		f.rejectPersistenceWriteLocked(ErrAttentionFeedStopped)
+		f.appendMu.Unlock()
+		return AttentionEvent{}, false
+	}
+	if f.store != nil && f.ephemeralFromCursor.Load() != 0 {
+		f.rejectPersistenceWriteLocked(ErrAttentionDurabilityLost)
+		f.appendMu.Unlock()
+		return AttentionEvent{}, false
+	}
 	for existingKey, entry := range f.recentDedup {
 		lastSeen := entry.surfacedAt
 		if entry.lastSuppressedAt.After(lastSeen) {
@@ -826,67 +1125,69 @@ func (f *AttentionFeed) appendDeduplicated(event AttentionEvent, window time.Dur
 		}
 	}
 	if entry, ok := f.recentDedup[key]; ok && !entry.surfacedAt.Before(cutoff) {
-		if entry.suppressedCount == 0 {
-			entry.suppressedSince = ts
-		}
-		entry.suppressedCount++
-		entry.lastSuppressedAt = ts
-		f.recentDedup[key] = entry
-		f.dedupMu.Unlock()
+		f.recordCooldownResultLocked(key, ts, false)
+		f.appendMu.Unlock()
 		return AttentionEvent{}, false
+	}
+	// Repeated threshold samples during an outage need only one queued
+	// representative per cooldown window. Admission is not a surfaced
+	// baseline: only the eventual store result can establish one.
+	for i := len(f.pendingWrites) - 1; i >= 0; i-- {
+		pending := f.pendingWrites[i]
+		if pending.window == window && pending.event.DedupKey == key && !pending.event.Ts.Before(cutoff) {
+			f.appendMu.Unlock()
+			return AttentionEvent{}, false
+		}
 	}
 	if entry, ok := f.recentDedup[key]; ok && entry.suppressedCount > 0 {
 		event = annotateAttentionDedupResurfacing(event, window, entry)
 	}
-	// SQLite serializes lookup and append across process lifetimes. Keep the
-	// in-process recurrence accounting above for digest explanations, but only
-	// record a surfaced baseline once the durable append actually succeeds.
+	if f.store == nil {
+		event.Cursor = f.cursor.Next()
+		f.recordCooldownResultLocked(key, ts, true)
+		startDrain := f.recordCommittedEventLocked(event)
+		f.appendMu.Unlock()
+		if startDrain {
+			f.drainPendingEvents()
+		}
+		return event, true
+	}
+
 	type deduplicatingStore interface {
 		AppendAttentionEventDeduplicated(*state.StoredAttentionEvent, time.Duration) (int64, bool, error)
 	}
-	if store, ok := f.store.(deduplicatingStore); ok {
-		f.appendMu.Lock()
-		// This check must be under appendMu: a concurrent Append may have
-		// crossed into journal-only mode while this publisher waited.
-		if f.ephemeralFromCursor.Load() == 0 {
-			event.NextActions = sanitizeNextActions(event.NextActions)
-			stored := attentionEventToStored(event, f.config.RetentionPeriod)
-			cursor, appended, err := store.AppendAttentionEventDeduplicated(&stored, window)
-			if err == nil {
-				startDrain := false
-				if appended {
-					event.Cursor = cursor
-					f.recentDedup[key] = attentionDedupEntry{surfacedAt: ts}
-					f.cursor.AdvanceTo(cursor)
-					f.journal.Append(event)
-					startDrain = f.enqueuePendingEventLocked(event)
-				} else {
-					entry := f.recentDedup[key]
-					if entry.suppressedCount == 0 {
-						entry.suppressedSince = ts
-					}
-					entry.suppressedCount++
-					entry.lastSuppressedAt = ts
-					f.recentDedup[key] = entry
-				}
-				f.appendMu.Unlock()
-				f.dedupMu.Unlock()
-				if startDrain {
-					f.drainPendingEvents()
-				}
-				if !appended {
-					return AttentionEvent{}, false
-				}
-				return event, true
-			}
-			log.Printf("attention cooldown persistence failed: %v", err)
-		}
-		f.appendMu.Unlock()
+	_, transactional := f.store.(deduplicatingStore)
+	write := attentionPendingWrite{
+		event:              attentionEventToStored(event, f.config.RetentionPeriod),
+		window:             window,
+		transactionalDedup: transactional,
 	}
-	f.recentDedup[key] = attentionDedupEntry{surfacedAt: ts}
-	f.dedupMu.Unlock()
+	if len(f.pendingWrites) != 0 {
+		_ = f.queuePersistenceWriteLocked(write)
+		f.appendMu.Unlock()
+		return AttentionEvent{}, false
+	}
 
-	return f.Append(event), true
+	cursor, appended, err := f.persistWriteLocked(write)
+	if err != nil {
+		f.recordPersistenceErrorLocked(err)
+		_ = f.queuePersistenceWriteLocked(write)
+		f.appendMu.Unlock()
+		return AttentionEvent{}, false
+	}
+	f.lastPersistenceError = ""
+	f.recordCooldownResultLocked(key, ts, appended)
+	if !appended {
+		f.appendMu.Unlock()
+		return AttentionEvent{}, false
+	}
+	event.Cursor = cursor
+	startDrain := f.recordCommittedEventLocked(event)
+	f.appendMu.Unlock()
+	if startDrain {
+		f.drainPendingEvents()
+	}
+	return event, true
 }
 
 const (
@@ -1197,6 +1498,7 @@ func (f *AttentionFeed) drainPendingEvents() {
 			return
 		}
 		event := f.pendingEvents[0]
+		f.pendingEvents[0] = AttentionEvent{}
 		f.pendingEvents = f.pendingEvents[1:]
 		f.appendMu.Unlock()
 
@@ -1448,13 +1750,21 @@ func (f *AttentionFeed) CurrentCursor() int64 {
 // Stats returns journal statistics for observability.
 // When a store is configured, returns stats based on durable storage.
 func (f *AttentionFeed) Stats() JournalStats {
+	stats := f.journal.Stats()
 	if f.store != nil {
-		stats, err := f.storeBackedStats()
-		if err == nil {
-			return stats
+		if durable, err := f.storeBackedStats(); err == nil {
+			stats = durable
 		}
 	}
-	return f.journal.Stats()
+	f.appendMu.Lock()
+	stats.PendingWrites = len(f.pendingWrites)
+	stats.PendingWriteBytes = f.pendingWriteBytes
+	stats.RejectedWrites = f.rejectedWrites
+	stats.LastPersistenceError = f.lastPersistenceError
+	stats.PersistenceDegraded = len(f.pendingWrites) != 0 || f.rejectedWrites != 0 ||
+		f.lastPersistenceError != "" || f.ephemeralFromCursor.Load() != 0
+	f.appendMu.Unlock()
+	return stats
 }
 
 // =============================================================================
@@ -2116,7 +2426,8 @@ func (f *AttentionFeed) PublishBusEvent(event ntmevents.BusEvent) (published Att
 	if !ok {
 		return AttentionEvent{}, false
 	}
-	return f.Append(normalized), true
+	published, err := f.appendEvent(normalized, false)
+	return published, err == nil
 }
 
 // SubscribeEventBus forwards live event-bus events into the feed using the shared
@@ -2640,10 +2951,19 @@ func (f *AttentionFeed) Subscribe(handler AttentionHandler) func() {
 	}
 }
 
-// Stop shuts down the feed gracefully.
+// Stop closes intake and joins the feed's workers before its owner closes the
+// store. A started retry worker makes one final bounded pass, stopping on its
+// first error. Any uncommitted remainder is logged and remains visible in Stats.
+// The budget is checked between attempts; an in-flight store call is joined.
 func (f *AttentionFeed) Stop() {
 	f.stopOnce.Do(func() {
+		// Set this before waiting on appendMu so a runtime retry batch yields
+		// between store calls. The mutex barrier then ensures no lazy worker
+		// can be added after the WaitGroup join begins.
+		f.stopped.Store(true)
+		f.appendMu.Lock()
 		close(f.stopCh)
+		f.appendMu.Unlock()
 	})
 	f.stopWg.Wait()
 }
@@ -2874,6 +3194,21 @@ func SetAttentionFeed(feed *AttentionFeed) {
 	if previous != nil && previous != feed {
 		previous.Stop()
 	}
+}
+
+// ReleaseAttentionFeed detaches feed only if it still owns the global slot,
+// and always stops that exact instance before its owner closes the store.
+// A replacement feed must never be stopped by an earlier owner's cleanup.
+func ReleaseAttentionFeed(feed *AttentionFeed) {
+	if feed == nil {
+		return
+	}
+	globalFeedMu.Lock()
+	if globalFeed == feed {
+		globalFeed = nil
+	}
+	globalFeedMu.Unlock()
+	feed.Stop()
 }
 
 // NOTE: --robot-events command implementation lives in events.go (br-kpvhy).
