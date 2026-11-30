@@ -211,7 +211,9 @@ Examples:
 				StagedOnly:       stagedOnly,
 				DiffOnly:         diffOnly,
 			}
-			applyScannerToolsConfig(&opts, scanCfg)
+			if err := applyScannerToolsConfig(&opts, scanCfg); err != nil {
+				return err
+			}
 
 			bridgeCfg := scanner.BridgeConfig{
 				MinSeverity: parseSeverity(minSeverity),
@@ -275,53 +277,17 @@ func isValidScanSeverity(s string) bool {
 	}
 }
 
-func applyScannerToolsConfig(opts *scanner.ScanOptions, scanCfg *config.ScannerConfig) {
+func applyScannerToolsConfig(opts *scanner.ScanOptions, scanCfg *config.ScannerConfig) error {
 	if opts == nil || scanCfg == nil {
-		return
+		return nil
 	}
-	hasToolRules := len(scanCfg.Tools.Enabled) > 0 || len(scanCfg.Tools.Disabled) > 0
-	if len(opts.Languages) == 0 && len(scanCfg.Defaults.Languages) > 0 {
-		for _, lang := range scanCfg.Defaults.Languages {
-			if scanCfg.Tools.IsToolEnabled(lang) {
-				opts.Languages = append(opts.Languages, lang)
-			}
-		}
-		return
+	langs, excludes, err := scanCfg.ResolveScanLanguages(opts.Languages, opts.ExcludeLanguages)
+	if err != nil {
+		return err
 	}
-	if !hasToolRules {
-		return
-	}
-	if len(opts.Languages) > 0 {
-		filtered := make([]string, 0, len(opts.Languages))
-		for _, lang := range opts.Languages {
-			if scanCfg.Tools.IsToolEnabled(lang) {
-				filtered = append(filtered, lang)
-			}
-		}
-		opts.Languages = filtered
-		return
-	}
-	if len(scanCfg.Tools.Enabled) > 0 {
-		for _, tool := range scanCfg.Tools.Enabled {
-			if scanCfg.Tools.IsToolEnabled(tool) {
-				opts.Languages = append(opts.Languages, tool)
-			}
-		}
-		return
-	}
-	existing := make(map[string]struct{}, len(opts.ExcludeLanguages))
-	for _, ex := range opts.ExcludeLanguages {
-		existing[strings.ToLower(ex)] = struct{}{}
-	}
-	for _, disabled := range scanCfg.Tools.Disabled {
-		if !scanCfg.Tools.IsToolEnabled(disabled) {
-			key := strings.ToLower(disabled)
-			if _, ok := existing[key]; !ok {
-				existing[key] = struct{}{}
-				opts.ExcludeLanguages = append(opts.ExcludeLanguages, disabled)
-			}
-		}
-	}
+	opts.Languages = langs
+	opts.ExcludeLanguages = excludes
+	return nil
 }
 
 func applyScanFindingFilters(result *scanner.ScanResult, scanCfg *config.ScannerConfig, filters scanOutputFilters) *scanner.ScanResult {

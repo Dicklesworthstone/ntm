@@ -2,6 +2,7 @@ package hooks
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -115,14 +116,17 @@ func RunPreCommit(ctx context.Context, repoPath string, hookCfg PreCommitConfig)
 		Timeout:       timeout,
 	}
 	if scanCfg != nil {
-		if len(scanCfg.Tools.Enabled) > 0 {
-			opts.Languages = append([]string(nil), scanCfg.Tools.Enabled...)
-		} else if len(scanCfg.Defaults.Languages) > 0 {
-			opts.Languages = append([]string(nil), scanCfg.Defaults.Languages...)
+		langs, excludes, policyErr := scanCfg.ResolveScanLanguages(opts.Languages, opts.ExcludeLanguages)
+		if errors.Is(policyErr, config.ErrAllScanLanguagesDisabled) {
+			result.Passed = true
+			result.Duration = time.Since(startTime)
+			return result, nil
 		}
-		if len(scanCfg.Tools.Disabled) > 0 {
-			opts.ExcludeLanguages = append([]string(nil), scanCfg.Tools.Disabled...)
+		if policyErr != nil {
+			return nil, fmt.Errorf("resolving scan languages: %w", policyErr)
 		}
+		opts.Languages = langs
+		opts.ExcludeLanguages = excludes
 	}
 
 	scanResult, err := s.Scan(ctx, repoPath, opts)

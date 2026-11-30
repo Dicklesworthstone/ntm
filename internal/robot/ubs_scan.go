@@ -294,20 +294,19 @@ func GetUBSScan(ctx context.Context, opts UBSScanOptions) (*UBSScanOutput, error
 		return out, nil
 	}
 
-	languages := append([]string(nil), opts.Languages...)
-	excludeLanguages := append([]string(nil), opts.ExcludeLanguages...)
+	languages, excludeLanguages, policyErr := scanCfg.ResolveScanLanguages(opts.Languages, opts.ExcludeLanguages)
+	if policyErr != nil {
+		out := emptyEnvelope(mode, absTarget)
+		out.RobotResponse = NewErrorResponse(
+			policyErr,
+			ErrCodeInvalidFlag,
+			"Update scanner.tools in .ntm.yaml or request an enabled language.",
+		)
+		out.Meta = meta.WithExitCode(1)
+		return out, nil
+	}
 	timeout := opts.Timeout
 	if scanCfg != nil {
-		if len(languages) == 0 {
-			if len(scanCfg.Tools.Enabled) > 0 {
-				languages = append([]string(nil), scanCfg.Tools.Enabled...)
-			} else if len(scanCfg.Defaults.Languages) > 0 {
-				languages = append([]string(nil), scanCfg.Defaults.Languages...)
-			}
-		}
-		if len(excludeLanguages) == 0 && len(scanCfg.Tools.Disabled) > 0 {
-			excludeLanguages = append([]string(nil), scanCfg.Tools.Disabled...)
-		}
 		if timeout <= 0 && strings.TrimSpace(scanCfg.Defaults.Timeout) != "" {
 			if d, parseErr := time.ParseDuration(strings.TrimSpace(scanCfg.Defaults.Timeout)); parseErr == nil && d > 0 {
 				timeout = d

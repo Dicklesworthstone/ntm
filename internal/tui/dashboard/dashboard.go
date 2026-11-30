@@ -481,14 +481,15 @@ func (m *Model) fetchScanStatusWithContext(ctx context.Context) tea.Cmd {
 			Timeout:  15 * time.Second,
 		}
 		if scanCfg != nil {
-			if len(scanCfg.Tools.Enabled) > 0 {
-				opts.Languages = append([]string(nil), scanCfg.Tools.Enabled...)
-			} else if len(scanCfg.Defaults.Languages) > 0 {
-				opts.Languages = append([]string(nil), scanCfg.Defaults.Languages...)
+			langs, excludes, policyErr := scanCfg.ResolveScanLanguages(opts.Languages, opts.ExcludeLanguages)
+			if errors.Is(policyErr, config.ErrAllScanLanguagesDisabled) {
+				return ScanStatusMsg{Status: "clean", Gen: gen}
 			}
-			if len(scanCfg.Tools.Disabled) > 0 {
-				opts.ExcludeLanguages = append([]string(nil), scanCfg.Tools.Disabled...)
+			if policyErr != nil {
+				return ScanStatusMsg{Status: "error", Err: policyErr, Gen: gen}
 			}
+			opts.Languages = langs
+			opts.ExcludeLanguages = excludes
 		}
 
 		start := time.Now()

@@ -2,6 +2,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -488,11 +489,86 @@ func applyEnvOverrides(cfg *ScannerConfig) {
 	}
 }
 
+// ErrAllScanLanguagesDisabled is returned when an explicit or configured
+// scanner language list contains zero tools allowed by scanner.tools policy.
+var ErrAllScanLanguagesDisabled = errors.New("all requested languages are disabled by scanner.tools policy")
+
+func normalizeScanLanguageList(in []string) []string {
+	out := make([]string, 0, len(in))
+	seen := make(map[string]struct{}, len(in))
+	for _, raw := range in {
+		for _, part := range strings.Split(raw, ",") {
+			trimmed := strings.TrimSpace(part)
+			if trimmed == "" {
+				continue
+			}
+			key := strings.ToLower(trimmed)
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+// ResolveScanLanguages applies scanner.defaults.languages, scanner.tools.enabled,
+// and scanner.tools.disabled consistently across CLI, robot, serve, pre-commit,
+// and dashboard callers. If a non-empty requested/default/enabled language list
+// is filtered to empty by scanner.tools policy, it fails closed with
+// ErrAllScanLanguagesDisabled instead of falling back to an unrestricted scan.
+func (c *ScannerConfig) ResolveScanLanguages(requested, exclude []string) ([]string, []string, error) {
+	langs := normalizeScanLanguageList(requested)
+	excludes := normalizeScanLanguageList(exclude)
+	if c == nil {
+		return langs, excludes, nil
+	}
+	if len(langs) == 0 {
+		if len(c.Tools.Enabled) > 0 {
+			langs = normalizeScanLanguageList(c.Tools.Enabled)
+		} else if len(c.Defaults.Languages) > 0 {
+			langs = normalizeScanLanguageList(c.Defaults.Languages)
+		}
+	}
+	hadExplicit := len(langs) > 0
+	if hadExplicit && (len(c.Tools.Enabled) > 0 || len(c.Tools.Disabled) > 0) {
+		filtered := make([]string, 0, len(langs))
+		for _, lang := range langs {
+			if c.Tools.IsToolEnabled(lang) {
+				filtered = append(filtered, lang)
+			}
+		}
+		langs = filtered
+		if len(langs) == 0 {
+			return nil, nil, ErrAllScanLanguagesDisabled
+		}
+	}
+	if len(c.Tools.Disabled) > 0 {
+		seen := make(map[string]struct{}, len(excludes))
+		for _, ex := range excludes {
+			seen[strings.ToLower(ex)] = struct{}{}
+		}
+		for _, disabled := range normalizeScanLanguageList(c.Tools.Disabled) {
+			key := strings.ToLower(disabled)
+			if _, ok := seen[key]; !ok {
+				seen[key] = struct{}{}
+				excludes = append(excludes, disabled)
+			}
+		}
+	}
+	return langs, excludes, nil
+}
+
 // IsToolEnabled checks if a tool should be run
 func (t *ScannerTools) IsToolEnabled(toolName string) bool {
+	toolName = strings.TrimSpace(toolName)
+	if toolName == "" {
+		return false
+	}
 	// Check disabled list first
 	for _, d := range t.Disabled {
-		if strings.EqualFold(d, toolName) {
+		if strings.EqualFold(strings.TrimSpace(d), toolName) {
 			return false
 		}
 	}
@@ -504,7 +580,7 @@ func (t *ScannerTools) IsToolEnabled(toolName string) bool {
 
 	// Check enabled list
 	for _, e := range t.Enabled {
-		if strings.EqualFold(e, toolName) {
+		if strings.EqualFold(strings.TrimSpace(e), toolName) {
 			return true
 		}
 	}
