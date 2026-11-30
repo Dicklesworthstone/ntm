@@ -488,7 +488,7 @@ func (s *Server) handleRecommendAssignV1(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	projectDir, ok := s.resolveOptionalEnsembleAnalysisDir(w, req.ProjectDir, reqID)
+	projectDir, ok := s.resolveOptionalEnsembleAnalysisDir(w, r, req.ProjectDir, reqID)
 	if !ok {
 		return
 	}

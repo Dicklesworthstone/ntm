@@ -88,7 +88,7 @@ func (s *Server) registerWorktreeRoutes(r chi.Router) {
 	r.With(s.RequirePermission(PermWriteSessions)).Delete("/worktrees/{agent}", s.handleDeleteWorktreeV1)
 }
 
-func (s *Server) resolveWorktreesProjectDir(explicitDir, queryDir string) (string, error) {
+func (s *Server) resolveWorktreesProjectDir(ctx context.Context, explicitDir, queryDir string) (string, error) {
 	candidate := strings.TrimSpace(explicitDir)
 	if candidate == "" {
 		candidate = strings.TrimSpace(queryDir)
@@ -101,6 +101,9 @@ func (s *Server) resolveWorktreesProjectDir(explicitDir, queryDir string) (strin
 		if err != nil {
 			return "", err
 		}
+		if err := s.authorizeProjectDirOverride(ctx, resolved); err != nil {
+			return "", err
+		}
 		return resolved, nil
 	}
 
@@ -109,6 +112,14 @@ func (s *Server) resolveWorktreesProjectDir(explicitDir, queryDir string) (strin
 		return "", errors.New("no project directory configured; pass ?project=/abs/path or project_dir in request body")
 	}
 	return ResolveProjectDir(fallback)
+}
+
+func writeWorktreesProjectDirError(w http.ResponseWriter, err error, reqID string) {
+	if errors.Is(err, errProjectDirOverrideForbidden) {
+		writeErrorResponse(w, http.StatusForbidden, ErrCodeForbidden, err.Error(), nil, reqID)
+		return
+	}
+	writeErrorResponse(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error(), nil, reqID)
 }
 
 func validateSafeWorktreeIdentifier(kind, value string) (string, error) {
@@ -183,9 +194,9 @@ func worktreeQueryProject(r *http.Request) string {
 func (s *Server) handleListWorktreesV1(w http.ResponseWriter, r *http.Request) {
 	reqID := requestIDFromContext(r.Context())
 
-	projectDir, err := s.resolveWorktreesProjectDir("", worktreeQueryProject(r))
+	projectDir, err := s.resolveWorktreesProjectDir(r.Context(), "", worktreeQueryProject(r))
 	if err != nil {
-		writeErrorResponse(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error(), nil, reqID)
+		writeWorktreesProjectDirError(w, err, reqID)
 		return
 	}
 
@@ -277,9 +288,9 @@ func (s *Server) handleCreateWorktreeV1(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	projectDir, err := s.resolveWorktreesProjectDir(req.ProjectDir, worktreeQueryProject(r))
+	projectDir, err := s.resolveWorktreesProjectDir(r.Context(), req.ProjectDir, worktreeQueryProject(r))
 	if err != nil {
-		writeErrorResponse(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error(), nil, reqID)
+		writeWorktreesProjectDirError(w, err, reqID)
 		return
 	}
 
@@ -331,9 +342,9 @@ func (s *Server) handleMergeWorktreeV1(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	projectDir, err := s.resolveWorktreesProjectDir(req.ProjectDir, worktreeQueryProject(r))
+	projectDir, err := s.resolveWorktreesProjectDir(r.Context(), req.ProjectDir, worktreeQueryProject(r))
 	if err != nil {
-		writeErrorResponse(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error(), nil, reqID)
+		writeWorktreesProjectDirError(w, err, reqID)
 		return
 	}
 
@@ -450,9 +461,9 @@ func (s *Server) handleDeleteWorktreeV1(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	projectDir, err := s.resolveWorktreesProjectDir("", worktreeQueryProject(r))
+	projectDir, err := s.resolveWorktreesProjectDir(r.Context(), "", worktreeQueryProject(r))
 	if err != nil {
-		writeErrorResponse(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error(), nil, reqID)
+		writeWorktreesProjectDirError(w, err, reqID)
 		return
 	}
 

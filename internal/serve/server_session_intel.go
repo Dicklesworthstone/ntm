@@ -352,7 +352,7 @@ func (s *Server) handlePersonasListV1(w http.ResponseWriter, r *http.Request) {
 	if strings.Compare(rawDir, "") == 0 {
 		rawDir = strings.TrimSpace(firstQueryParam(r, "project"))
 	}
-	projectDir, ok := s.resolveOptionalEnsembleAnalysisDir(w, rawDir, reqID)
+	projectDir, ok := s.resolveOptionalEnsembleAnalysisDir(w, r, rawDir, reqID)
 	if !ok {
 		return
 	}
@@ -419,7 +419,7 @@ func (s *Server) handleHooksStatusV1(w http.ResponseWriter, r *http.Request) {
 	if strings.Compare(rawDir, "") == 0 {
 		rawDir = strings.TrimSpace(firstQueryParam(r, "project"))
 	}
-	projectDir, ok := s.resolveOptionalEnsembleAnalysisDir(w, rawDir, reqID)
+	projectDir, ok := s.resolveOptionalEnsembleAnalysisDir(w, r, rawDir, reqID)
 	if !ok {
 		return
 	}
@@ -468,7 +468,7 @@ func (s *Server) handleHooksRunV1(w http.ResponseWriter, r *http.Request) {
 	if strings.Compare(rawDir, "") == 0 {
 		rawDir = strings.TrimSpace(firstQueryParam(r, "project"))
 	}
-	projectDir, ok := s.resolveOptionalEnsembleAnalysisDir(w, rawDir, reqID)
+	projectDir, ok := s.resolveOptionalEnsembleAnalysisDir(w, r, rawDir, reqID)
 	if !ok {
 		return
 	}

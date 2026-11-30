@@ -532,7 +532,8 @@ func (s *Server) executeEnsembleSpawn(ctx context.Context, req EnsembleSpawnRequ
 		}
 	}
 
-	rawProjectDir := strings.TrimSpace(req.ProjectDir)
+	explicitProjectDir := strings.TrimSpace(req.ProjectDir)
+	rawProjectDir := explicitProjectDir
 	if rawProjectDir == "" {
 		rawProjectDir = s.projectDirSnapshot()
 	}
@@ -551,6 +552,16 @@ func (s *Server) executeEnsembleSpawn(ctx context.Context, req EnsembleSpawnRequ
 			code:    ErrCodeInvalidRequest,
 			message: err.Error(),
 			cause:   errInvalidJobRequest,
+		}
+	}
+	if explicitProjectDir != "" {
+		if err := s.authorizeProjectDirOverride(ctx, projectDir); err != nil {
+			return nil, &ensembleExecError{
+				status:  http.StatusForbidden,
+				code:    ErrCodeForbidden,
+				message: err.Error(),
+				cause:   errInvalidJobRequest,
+			}
 		}
 	}
 

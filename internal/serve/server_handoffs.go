@@ -143,7 +143,7 @@ func (s *Server) handleListHandoffsV1(w http.ResponseWriter, r *http.Request) {
 	if rawDir == "" {
 		rawDir = strings.TrimSpace(q.Get("project"))
 	}
-	projectDir, ok := s.resolveOptionalEnsembleAnalysisDir(w, rawDir, reqID)
+	projectDir, ok := s.resolveOptionalEnsembleAnalysisDir(w, r, rawDir, reqID)
 	if !ok {
 		return
 	}
@@ -186,7 +186,7 @@ func (s *Server) handleLatestHandoffV1(w http.ResponseWriter, r *http.Request) {
 	if rawDir == "" {
 		rawDir = strings.TrimSpace(q.Get("project"))
 	}
-	projectDir, ok := s.resolveOptionalEnsembleAnalysisDir(w, rawDir, reqID)
+	projectDir, ok := s.resolveOptionalEnsembleAnalysisDir(w, r, rawDir, reqID)
 	if !ok {
 		return
 	}
@@ -240,7 +240,7 @@ func (s *Server) handleCreateHandoffV1(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	projectDir, ok := s.resolveOptionalEnsembleAnalysisDir(w, req.ProjectDir, reqID)
+	projectDir, ok := s.resolveOptionalEnsembleAnalysisDir(w, r, req.ProjectDir, reqID)
 	if !ok {
 		return
 	}

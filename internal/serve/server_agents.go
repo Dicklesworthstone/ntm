@@ -403,6 +403,7 @@ func (s *Server) handleAgentSpawnV1(w http.ResponseWriter, r *http.Request) {
 
 	opts := robot.SpawnOptions{
 		Session:       sessionID,
+		WorkingDir:    s.projectDirSnapshot(),
 		Label:         req.Label,
 		CCCount:       req.CCCount,
 		CodCount:      req.CodCount,

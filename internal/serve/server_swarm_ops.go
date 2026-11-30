@@ -318,7 +318,7 @@ func (s *Server) handleSessionReviewQueueV1(w http.ResponseWriter, r *http.Reque
 	if rawDir == "" {
 		rawDir = strings.TrimSpace(firstQueryParam(r, "project"))
 	}
-	projectDir, ok := s.resolveOptionalEnsembleAnalysisDir(w, rawDir, reqID)
+	projectDir, ok := s.resolveOptionalEnsembleAnalysisDir(w, r, rawDir, reqID)
 	if !ok {
 		return
 	}
@@ -416,7 +416,7 @@ func (s *Server) handleListSummariesV1(w http.ResponseWriter, r *http.Request) {
 	if rawDir == "" {
 		rawDir = strings.TrimSpace(firstQueryParam(r, "project"))
 	}
-	projectDir, ok := s.resolveOptionalEnsembleAnalysisDir(w, rawDir, reqID)
+	projectDir, ok := s.resolveOptionalEnsembleAnalysisDir(w, r, rawDir, reqID)
 	if !ok {
 		return
 	}
@@ -558,7 +558,7 @@ func (s *Server) handleWebhookOutboxListV1(w http.ResponseWriter, r *http.Reques
 	if rawDir == "" {
 		rawDir = strings.TrimSpace(firstQueryParam(r, "project"))
 	}
-	projectDir, ok := s.resolveOptionalEnsembleAnalysisDir(w, rawDir, reqID)
+	projectDir, ok := s.resolveOptionalEnsembleAnalysisDir(w, r, rawDir, reqID)
 	if !ok {
 		return
 	}
@@ -620,7 +620,7 @@ func (s *Server) handleWebhookOutboxMutate(w http.ResponseWriter, r *http.Reques
 	if rawDir == "" {
 		rawDir = strings.TrimSpace(firstQueryParam(r, "project"))
 	}
-	projectDir, ok := s.resolveOptionalEnsembleAnalysisDir(w, rawDir, reqID)
+	projectDir, ok := s.resolveOptionalEnsembleAnalysisDir(w, r, rawDir, reqID)
 	if !ok {
 		return
 	}

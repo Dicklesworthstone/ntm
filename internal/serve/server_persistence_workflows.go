@@ -342,6 +342,12 @@ func (s *Server) resolvePersistenceProjectDir(w http.ResponseWriter, r *http.Req
 				return "", false
 			}
 			if scope.projectDir != "" {
+				if scope.explicit {
+					if err := s.authorizeProjectDirOverride(r.Context(), scope.projectDir); err != nil {
+						writeErrorResponse(w, http.StatusForbidden, ErrCodeForbidden, err.Error(), nil, reqID)
+						return "", false
+					}
+				}
 				return scope.projectDir, true
 			}
 		}
@@ -355,7 +361,7 @@ func (s *Server) resolvePersistenceProjectDir(w http.ResponseWriter, r *http.Req
 			return resolved, true
 		}
 	}
-	dir, ok := s.resolveOptionalEnsembleAnalysisDir(w, rawDir, reqID)
+	dir, ok := s.resolveOptionalEnsembleAnalysisDir(w, r, rawDir, reqID)
 	if !ok {
 		return "", false
 	}

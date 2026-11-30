@@ -176,7 +176,7 @@ func (s *Server) handleEnsembleEstimateV1(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	projectDir, ok := s.resolveOptionalEnsembleAnalysisDir(w, req.ProjectDir, reqID)
+	projectDir, ok := s.resolveOptionalEnsembleAnalysisDir(w, r, req.ProjectDir, reqID)
 	if !ok {
 		return
 	}
@@ -350,7 +350,7 @@ func (s *Server) handleEnsembleRunsV1(w http.ResponseWriter, r *http.Request) {
 	if rawDir == "" {
 		rawDir = strings.TrimSpace(r.URL.Query().Get("project"))
 	}
-	projectDir, ok := s.resolveOptionalEnsembleAnalysisDir(w, rawDir, reqID)
+	projectDir, ok := s.resolveOptionalEnsembleAnalysisDir(w, r, rawDir, reqID)
 	if !ok {
 		return
 	}
@@ -463,7 +463,7 @@ func (s *Server) handleEnsembleProvenanceV1(w http.ResponseWriter, r *http.Reque
 	if rawDir == "" {
 		rawDir = strings.TrimSpace(r.URL.Query().Get("project"))
 	}
-	projectDir, ok := s.resolveOptionalEnsembleAnalysisDir(w, rawDir, reqID)
+	projectDir, ok := s.resolveOptionalEnsembleAnalysisDir(w, r, rawDir, reqID)
 	if !ok {
 		return
 	}
@@ -564,7 +564,7 @@ func (s *Server) handleEnsembleCompareV1(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	projectDir, ok := s.resolveOptionalEnsembleAnalysisDir(w, req.ProjectDir, reqID)
+	projectDir, ok := s.resolveOptionalEnsembleAnalysisDir(w, r, req.ProjectDir, reqID)
 	if !ok {
 		return
 	}
@@ -630,7 +630,7 @@ func (s *Server) handleEnsembleCompareV1(w http.ResponseWriter, r *http.Request)
 // Internal Analysis Helpers
 // =============================================================================
 
-func (s *Server) resolveOptionalEnsembleAnalysisDir(w http.ResponseWriter, raw string, reqID string) (string, bool) {
+func (s *Server) resolveOptionalEnsembleAnalysisDir(w http.ResponseWriter, r *http.Request, raw string, reqID string) (string, bool) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed != "" {
 		if !filepath.IsAbs(trimmed) {
@@ -641,6 +641,12 @@ func (s *Server) resolveOptionalEnsembleAnalysisDir(w http.ResponseWriter, raw s
 		if err != nil {
 			writeErrorResponse(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error(), nil, reqID)
 			return "", false
+		}
+		if r != nil {
+			if err := s.authorizeProjectDirOverride(r.Context(), resolved); err != nil {
+				writeErrorResponse(w, http.StatusForbidden, ErrCodeForbidden, err.Error(), nil, reqID)
+				return "", false
+			}
 		}
 		return resolved, true
 	}
