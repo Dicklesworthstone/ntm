@@ -281,12 +281,12 @@ func newFailoverChecker(session, workDir string, caamCfg config.CAAMConfig) *fai
 	fullConfig := config.Default()
 	fullConfig.Integrations.CAAM = caamCfg
 	fc := &failoverChecker{
-		session:       session,
-		workDir:       workDir,
-		config:        fullConfig,
-		horizon:       horizon,
-		providers:     providers,
-		getPanes: tmux.GetPanesContext,
+		session:   session,
+		workDir:   workDir,
+		config:    fullConfig,
+		horizon:   horizon,
+		providers: providers,
+		getPanes:  tmux.GetPanesContext,
 		capturePane: func(ctx context.Context, target string, _ int) (string, error) {
 			return tmux.CapturePaneVisibleContext(ctx, target)
 		},
