@@ -548,7 +548,7 @@ func (s *AgentScorer) wireReservationAffinity(cfg *config.Config, session string
 	if cfg == nil || !cfg.AgentMail.Enabled {
 		return
 	}
-	if !s.config.AffinityEnabled && strategy != StrategyAffinity {
+	if !s.config.AffinityEnabled && strategy != StrategyAffinity && !s.config.AgentMail.RespectReservations {
 		return
 	}
 	projectKey := resolveAffinityProjectKey(cfg, session)
@@ -727,7 +727,7 @@ func (s *AgentScorer) ScoreAgents(session string, prompt string) ([]ScoredAgent,
 		agent.ScoreDetail = s.calculateScoreComponents(&agent, prompt)
 
 		// Check exclusion rules first
-		excluded, reason := excludeRouteAgent(s, &agent, pane)
+		excluded, reason := excludeRouteAgent(s, &agent, pane, prompt)
 		if excluded {
 			agent.Excluded = true
 			agent.ExcludeReason = reason
@@ -763,12 +763,17 @@ func (s *AgentScorer) calculateScoreComponents(agent *ScoredAgent, prompt string
 	breakdown.RecencyScore = s.recencyToScore(agent.LastActivity)
 
 	// 4. Affinity: the match is measured whenever reservations are wired
-	// (the affinity strategy ranks by it); the bonus (0-AffinityBonus) is
-	// added to the score only when affinity_enabled is on.
+	// (the affinity strategy ranks by it); the bonus (0-AffinityBonus, or
+	// AgentMail.ReservationBonus when AffinityBonus is unset) is added to the
+	// score only when affinity_enabled is on.
 	if prompt != "" {
 		breakdown.AffinityMatch = s.affinityMatch(agent, prompt)
 		if s.config.AffinityEnabled {
-			breakdown.AffinityBonus = s.config.AffinityBonus * breakdown.AffinityMatch
+			bonus := s.config.AffinityBonus
+			if bonus <= 0 && s.config.AgentMail.Enabled && s.config.AgentMail.ReservationBonus > 0 {
+				bonus = s.config.AgentMail.ReservationBonus
+			}
+			breakdown.AffinityBonus = bonus * breakdown.AffinityMatch
 		}
 	}
 
@@ -904,6 +909,42 @@ func (s *AgentScorer) checkExclusion(agent *ScoredAgent) (bool, string) {
 		return true, "agent is currently generating"
 	}
 
+	return false, ""
+}
+
+// checkReservationExclusion enforces AgentMail.RespectReservations when enabled:
+// if any file path mentioned in prompt has active reservation holders and this
+// agent is not among them, the agent is excluded from routing.
+func (s *AgentScorer) checkReservationExclusion(agent *ScoredAgent, prompt string) (bool, string) {
+	if !s.config.AgentMail.Enabled || !s.config.AgentMail.RespectReservations || s.reservationCache == nil {
+		return false, ""
+	}
+	if strings.TrimSpace(prompt) == "" {
+		return false, ""
+	}
+	filePaths := ExtractFilePaths(prompt)
+	if len(filePaths) == 0 {
+		return false, ""
+	}
+	agentName, hasMapping := s.GetAgentNameForPane(agent.PaneID)
+	for _, path := range filePaths {
+		holders := s.reservationCache.GetHoldersForPath(path)
+		if len(holders) == 0 {
+			continue
+		}
+		heldByAgent := false
+		if hasMapping {
+			for _, h := range holders {
+				if h == agentName {
+					heldByAgent = true
+					break
+				}
+			}
+		}
+		if !heldByAgent {
+			return true, "files mentioned in prompt are reserved by another agent"
+		}
+	}
 	return false, ""
 }
 

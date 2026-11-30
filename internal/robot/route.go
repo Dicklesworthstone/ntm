@@ -447,7 +447,7 @@ func GetRoute(opts RouteOptions) (*RouteOutput, int) {
 		agent.ScoreDetail = scorer.calculateScoreComponents(&agent, opts.Prompt)
 
 		// Check exclusion rules
-		excluded, reason := excludeRouteAgent(scorer, &agent, pane)
+		excluded, reason := excludeRouteAgent(scorer, &agent, pane, opts.Prompt)
 		if excluded {
 			agent.Excluded = true
 			agent.ExcludeReason = reason
@@ -563,11 +563,14 @@ func PrintRoute(opts RouteOptions) int {
 // bare shell is unroutable regardless of its classified activity state: the
 // delivery layer refuses it outright (PANE_AGENT_DEAD), so recommending it
 // would hand the caller a send that cannot succeed (bd-fresh-eyes-audit .8).
-func excludeRouteAgent(scorer *AgentScorer, agent *ScoredAgent, pane tmux.Pane) (bool, string) {
+func excludeRouteAgent(scorer *AgentScorer, agent *ScoredAgent, pane tmux.Pane, prompt string) (bool, string) {
 	if pane.Dead {
 		return true, "pane process exited (remain-on-exit)"
 	}
 	if excluded, reason := scorer.checkExclusion(agent); excluded {
+		return true, reason
+	}
+	if excluded, reason := scorer.checkReservationExclusion(agent, prompt); excluded {
 		return true, reason
 	}
 	if pane.AgentCLIDead() {
