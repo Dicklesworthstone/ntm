@@ -1255,7 +1255,15 @@ func TestWSRedactionAttentionFailureDuringReplayStopsSubscription(t *testing.T) 
 			// replaying. A withheld live event must stop that entire subscription,
 			// including the replay already being prepared for the wire.
 			feed.emit(robot.AttentionEvent{Cursor: 2, Type: "mail.pending", Details: map[string]any{"classified": "private material"}})
-			failure := queuedWSReplayFrame(t, client)
+			var failure map[string]any
+			select {
+			case raw := <-client.send:
+				if err := json.Unmarshal(raw, &failure); err != nil {
+					t.Fatalf("decode live redaction failure: %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("live redaction failure waited for blocked replay instead of stopping the subscription")
+			}
 			if failure["type"] != "error" || failure["code"] != "REDACTION_FAILED" {
 				t.Fatalf("live failure did not report resynchronization: %v", failure)
 			}
@@ -1279,7 +1287,7 @@ func TestWSRedactionAttentionFailureDuringReplayStopsSubscription(t *testing.T) 
 			if len(client.send) != 0 || sub.Cursor != 0 || sub.EventCount != 0 {
 				t.Fatal("in-flight replay delivered a frame or advanced the cursor after redaction failure")
 			}
-			if client.attentionSub != nil || feed.subscriber != nil || len(client.Topics()) != 0 {
+			if client.attentionSub != nil || feed.hasSubscriber() || len(client.Topics()) != 0 {
 				t.Fatal("failed subscription retained its feed callback or topic membership")
 			}
 		})
@@ -1333,7 +1341,7 @@ func TestWSRedactionAttentionReplacementDiscardsPreparedOldEvent(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("old delivery did not finish after releasing serialization")
 	}
-	if len(client.send) != 0 || replacement == old || replacement.Cursor != -1 || replacement.EventCount != 0 || !replacement.Active {
+	if len(client.send) != 0 || replacement == old || replacement.Cursor != 0 || replacement.EventCount != 0 || !replacement.Active {
 		t.Fatal("old subscription delivered a stale event or changed the replacement's cursor/state")
 	}
 	client.cancelAttentionSubscription()

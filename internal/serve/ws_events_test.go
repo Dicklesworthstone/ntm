@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"net"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -1226,7 +1228,7 @@ func TestWSRedactionAttentionFailureCannotAcknowledgeOrSkipHistory(t *testing.T)
 			if result["error_code"] != "REDACTION_FAILED" || result["subscribed"] != nil || len(replayClient.send) != 0 {
 				t.Fatalf("unsafe replay acknowledged success or delivered content: %v", result)
 			}
-			if feed.subscriber != nil || replayClient.attentionSub != nil || len(replayClient.Topics()) != 0 {
+			if feed.hasSubscriber() || replayClient.attentionSub != nil || len(replayClient.Topics()) != 0 {
 				t.Fatal("unsafe replay retained its live subscription")
 			}
 		})
@@ -1439,15 +1441,18 @@ func TestWSAttentionProjectScopeReplayLiveAndUnsubscribe(t *testing.T) {
 				feed.Append(event)
 			}
 			want := []string{"replay-session", "replay-project", "live-session", "live-project"}
-			if len(client.send) != len(want) {
-				t.Fatalf("got %d frames, want %d", len(client.send), len(want))
-			}
 			for _, summary := range want {
+				var raw []byte
+				select {
+				case raw = <-client.send:
+				case <-time.After(5 * time.Second):
+					t.Fatalf("timed out waiting for scoped attention event %q", summary)
+				}
 				var frame struct {
 					Topic string               `json:"topic"`
 					Data  robot.AttentionEvent `json:"data"`
 				}
-				if err := json.Unmarshal(<-client.send, &frame); err != nil {
+				if err := json.Unmarshal(raw, &frame); err != nil {
 					t.Fatal(err)
 				}
 				if frame.Topic != test.route || frame.Data.Summary != summary {
@@ -1462,6 +1467,105 @@ func TestWSAttentionProjectScopeReplayLiveAndUnsubscribe(t *testing.T) {
 				t.Fatal("project event leaked after removing its session subscription")
 			}
 		})
+	}
+}
+
+func TestWSAttentionFollowsIndependentWriterInCursorOrder(t *testing.T) {
+	t.Parallel()
+	feed, store, project, otherProject := newProjectScopedAttentionTestFeed(t)
+	writer := newIndependentAttentionTestWriter(t, store)
+	for _, event := range projectScopedAttentionTestEvents(project, otherProject, "before-") {
+		appendAttentionStreamTestEvent(t, writer, event)
+	}
+	srv := New(Config{StateStore: store})
+	srv.attentionFeed = feed
+	defer srv.Stop()
+	httpServer := httptest.NewServer(srv.Router())
+	defer httpServer.Close()
+	conn := dialWS(t, httpServer)
+	defer conn.Close()
+	reader := newWSFrameReader(t, conn, "independent-attention-writer")
+	if err := conn.WriteJSON(WSMessage{
+		Type: WSMsgSubscribe, RequestID: "follow-durable-attention",
+		Data: map[string]any{"topics": []string{"attention:scope-a"}, "since_cursor": -1},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if frame := reader.next(5 * time.Second); frame["type"] != "ack" {
+		t.Fatalf("start-now subscription replayed historical rows or failed: %v", frame)
+	}
+
+	readEvent := func(want robot.AttentionEvent) {
+		t.Helper()
+		frame := reader.next(5 * time.Second)
+		data, ok := frame["data"].(map[string]any)
+		if frame["type"] != string(WSMsgEvent) || frame["topic"] != "attention:scope-a" || !ok ||
+			frameSeq(t, frame) != want.Cursor || data["summary"] != want.Summary {
+			t.Fatalf("WS event=%v, want cursor=%d summary=%q on the session topic", frame, want.Cursor, want.Summary)
+		}
+	}
+	var externalOnly []robot.AttentionEvent
+	for _, event := range projectScopedAttentionTestEvents(project, otherProject, "external-only-") {
+		event = appendAttentionStreamTestEvent(t, writer, event)
+		if event.Summary == "external-only-session" || event.Summary == "external-only-project" {
+			externalOnly = append(externalOnly, event)
+		}
+	}
+	// These must arrive while the server feed has no local appends and both
+	// feeds have heartbeats disabled. Foreign projects and sibling sessions
+	// remain excluded even though all writers share the same SQLite journal.
+	for _, event := range externalOnly {
+		readEvent(event)
+	}
+	external := robot.AttentionEvent{
+		Session: "scope-a", Pane: 3, Category: robot.EventCategoryAgent,
+		Type: robot.EventTypeAgentIdle, Actionability: robot.ActionabilityInteresting,
+		Severity: robot.SeverityInfo, Summary: "external-before-local",
+	}
+	external = appendAttentionStreamTestEvent(t, writer, external)
+	local := external
+	local.Cursor = 0
+	local.Summary = "local-after-external"
+	local = appendAttentionStreamTestEvent(t, feed, local)
+	readEvent(external)
+	readEvent(local)
+
+	// Leave time for repeated scans before inserting a marker. Any duplicate
+	// or out-of-scope frame must precede the marker and fails the next read.
+	quiet := time.NewTimer(time.Second)
+	defer quiet.Stop()
+	<-quiet.C
+	marker := external
+	marker.Cursor = 0
+	marker.Summary = "external-after-quiet-period"
+	readEvent(appendAttentionStreamTestEvent(t, writer, marker))
+
+	if err := conn.WriteJSON(WSMessage{
+		Type: WSMsgUnsubscribe, RequestID: "stop-durable-attention",
+		Data: map[string]any{"topics": []string{"attention:scope-a"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if frame := reader.next(5 * time.Second); frame["type"] != "ack" {
+		t.Fatalf("unsubscribe did not acknowledge the durable subscription: %v", frame)
+	}
+	if feed.SubscriberCount() != 0 {
+		t.Fatal("unsubscribed WebSocket retained its attention callback")
+	}
+	marker.Summary = "external-after-unsubscribe"
+	appendAttentionStreamTestEvent(t, writer, marker)
+	marker.Summary = "local-after-unsubscribe"
+	appendAttentionStreamTestEvent(t, feed, marker)
+	if len(reader.pending) != 0 {
+		t.Fatalf("unexpected pending frames after unsubscribe: %q", reader.pending)
+	}
+	if err := conn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, data, err := conn.ReadMessage(); err == nil {
+		t.Fatalf("event delivered after unsubscribe: %s", data)
+	} else if networkErr, ok := err.(net.Error); !ok || !networkErr.Timeout() {
+		t.Fatalf("read after unsubscribe = %v, want an idle connection", err)
 	}
 }
 

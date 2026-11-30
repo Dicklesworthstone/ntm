@@ -558,6 +558,38 @@ data: {"cursor":57,"ts":"2026-03-21T02:31:00Z"}
 {"type":"heartbeat","payload":{"cursor":57,"ts":"2026-03-21T02:31:00Z"}}
 ```
 
+### 8.3 Ordered replay and continuous delivery
+
+Attention streams capture a fixed replay boundary when the subscription starts.
+Requested history through that boundary is processed before later events. A
+`since_cursor=-1` subscription starts after the captured boundary. Store-backed
+streams read both replay and live events from the durable journal in cursor
+order, including events committed by another process. Local publication
+callbacks only wake the reader; they are not a separate delivery source. The
+reader also polls independently of transport heartbeats, including when SSE
+uses `heartbeat=0`.
+
+The reader advances through each raw page, including rows excluded by the
+subscription's filters. A reported `newest_cursor` describes the journal head;
+it does not prove that the client received every event through that position.
+Resume from the last received attention cursor rather than skipping to a newer
+journal head.
+
+The live reader's queue is bounded. When it fills, the reader waits without
+blocking event producers or silently discarding unread events. WebSocket's
+outbound queue is also bounded: overflow stops attention delivery, drains the
+accepted prefix, and closes the connection so the client can reconnect from
+its last received cursor. A slow reader that falls behind retained history
+receives `CURSOR_EXPIRED` and must resynchronize with `ntm --robot-snapshot`.
+
+After setup, a transient durable-read failure retries from the same reader
+cursor. It does not substitute a partial local journal or advance past unread
+rows. If the feed loses durable cursor continuity, the stream reports
+`ATTENTION_DURABILITY_LOST` and stops; obtain a fresh snapshot and re-establish
+the subscription after durable service is restored. Cursor expiry and
+disclosure/redaction failures likewise stop the affected subscription before a
+later event can conceal the missing position.
+
 ---
 
 ## 9. Profiles and Defaults
@@ -658,7 +690,11 @@ For long-lived connections (SSE, WebSocket), a heartbeat event is sent every **3
 }
 ```
 
-**Client responsibility:** If no heartbeat received for 60 seconds, consider connection dead and reconnect.
+Heartbeat settings control liveness frames only; disabling them does not stop
+attention-event polling or delivery.
+
+**Client responsibility:** When heartbeats are enabled, if none is received for
+60 seconds, consider the connection dead and reconnect.
 
 ### 10.2 Schema Version
 

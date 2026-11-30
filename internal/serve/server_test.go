@@ -4066,6 +4066,31 @@ func newProjectScopedAttentionTestFeed(t *testing.T) (*robot.AttentionFeed, *sta
 	return feed, store, project, otherProject
 }
 
+// A resident monitor has its own SQLite connection and feed. Its appends must
+// reach serve without invoking any callback registered on serve's feed.
+func newIndependentAttentionTestWriter(t *testing.T, store *state.Store) *robot.AttentionFeed {
+	t.Helper()
+	writerStore, err := state.Open(store.Path())
+	if err != nil {
+		t.Fatalf("open independent attention writer: %v", err)
+	}
+	t.Cleanup(func() { _ = writerStore.Close() })
+	writer := robot.NewAttentionFeed(robot.AttentionFeedConfig{
+		JournalSize: 32, RetentionPeriod: time.Hour, HeartbeatInterval: 0,
+	}, robot.WithAttentionStore(writerStore))
+	t.Cleanup(writer.Stop)
+	return writer
+}
+
+func appendAttentionStreamTestEvent(t *testing.T, feed *robot.AttentionFeed, event robot.AttentionEvent) robot.AttentionEvent {
+	t.Helper()
+	appended, err := feed.AppendDurable(event)
+	if err != nil {
+		t.Fatalf("persist attention event %q: %v", event.Summary, err)
+	}
+	return appended
+}
+
 func projectScopedAttentionTestEvents(project, otherProject, prefix string) []robot.AttentionEvent {
 	events := []robot.AttentionEvent{
 		{Summary: prefix + "other-project", Details: map[string]any{"project_dir": otherProject}},
@@ -4169,6 +4194,95 @@ func TestAttentionSessionProjectScopeSSEReplayAndLive(t *testing.T) {
 		if frame.event != "attention" || event.Summary != want[i] {
 			t.Errorf("SSE frame %d=%s %+v, want %s", i, frame.event, event, want[i])
 		}
+	}
+}
+
+func TestAttentionSSEFollowsIndependentWriterWithoutHeartbeats(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name  string
+		since int64
+	}{
+		{name: "replay_then_live", since: 0},
+		{name: "start_now_fences_existing_rows", since: -1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			feed, store, project, otherProject := newProjectScopedAttentionTestFeed(t)
+			writer := newIndependentAttentionTestWriter(t, store)
+			var want []robot.AttentionEvent
+			for _, event := range projectScopedAttentionTestEvents(project, otherProject, "before-") {
+				event = appendAttentionStreamTestEvent(t, writer, event)
+				if test.since >= 0 && (event.Summary == "before-session" || event.Summary == "before-project") {
+					want = append(want, event)
+				}
+			}
+			replayed := len(want)
+			s := &Server{attentionFeed: feed, stateStore: store}
+			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+			defer cancel()
+			rec := &sseTestRecorder{ResponseRecorder: httptest.NewRecorder()}
+			published, paired := false, false
+			var quietTimer *time.Timer
+			defer func() {
+				if quietTimer != nil {
+					quietTimer.Stop()
+				}
+			}()
+			rec.onFlush = func() {
+				if !published {
+					published = true
+					// No local publication or heartbeat wakes the server for this
+					// batch. It can arrive only by following the durable journal.
+					for _, event := range projectScopedAttentionTestEvents(project, otherProject, "external-only-") {
+						event = appendAttentionStreamTestEvent(t, writer, event)
+						if event.Summary == "external-only-session" || event.Summary == "external-only-project" {
+							want = append(want, event)
+						}
+					}
+					return
+				}
+				delivered := strings.Count(rec.Body.String(), "event: attention\n")
+				if !paired && delivered == replayed+2 {
+					paired = true
+					external := robot.AttentionEvent{
+						Session: "scope-a", Pane: 3, Category: robot.EventCategoryAgent,
+						Type: robot.EventTypeAgentIdle, Actionability: robot.ActionabilityInteresting,
+						Severity: robot.SeverityInfo, Summary: "external-before-local",
+					}
+					want = append(want, appendAttentionStreamTestEvent(t, writer, external))
+					local := external
+					local.Summary = "local-after-external"
+					want = append(want, appendAttentionStreamTestEvent(t, feed, local))
+				}
+				if paired && delivered == len(want) && quietTimer == nil {
+					// Keep the stream alive across several poll ticks to detect
+					// duplicate delivery of either local or external rows.
+					quietTimer = time.AfterFunc(time.Second, cancel)
+				}
+			}
+			path := fmt.Sprintf("/api/v1/attention/stream?session=scope-a&since_cursor=%d&heartbeat=0", test.since)
+			s.handleAttentionStreamV1(rec, httptest.NewRequest(http.MethodGet, path, nil).WithContext(ctx))
+			if ctx.Err() == context.DeadlineExceeded {
+				t.Fatalf("durable attention did not reach heartbeat-disabled SSE: %s", rec.Body.String())
+			}
+			if feed.SubscriberCount() != 0 {
+				t.Fatal("cancelled SSE stream retained its attention subscription")
+			}
+			frames := readSSETestFrames(t, rec.Body.String())
+			if !paired || len(frames) != len(want)+1 || frames[0].event != "connected" {
+				t.Fatalf("SSE did not deliver exactly the scoped durable rows: %s", rec.Body.String())
+			}
+			for i, frame := range frames[1:] {
+				var event robot.AttentionEvent
+				if err := json.Unmarshal(frame.data, &event); err != nil {
+					t.Fatal(err)
+				}
+				if frame.event != "attention" || event.Cursor != want[i].Cursor || event.Summary != want[i].Summary {
+					t.Errorf("frame %d = %s %+v, want cursor=%d summary=%q", i, frame.event, event, want[i].Cursor, want[i].Summary)
+				}
+			}
+		})
 	}
 }
 
@@ -8336,15 +8450,21 @@ func TestWriteErrorResponse_HintOnlyDetail(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 type fakeAttentionStreamFeed struct {
-	stats        robot.JournalStats
-	replayEvents []robot.AttentionEvent
-	replayNewest int64
-	replayErr    error
-	onReplay     func()
-	subscriber   robot.AttentionHandler
+	mu                 sync.Mutex
+	stats              robot.JournalStats
+	replayEvents       []robot.AttentionEvent
+	replayNewest       int64
+	replayErr          error
+	onReplay           func()
+	subscriber         robot.AttentionHandler
+	streamReadCursors  []int64
+	streamReadErrors   map[int64]error
+	streamReadFailures chan int64
 }
 
 func (f *fakeAttentionStreamFeed) Stats() robot.JournalStats {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	return f.stats
 }
 
@@ -8352,24 +8472,101 @@ func (f *fakeAttentionStreamFeed) Scope(session string) robot.AttentionScope {
 	return robot.AttentionScope{Session: session}
 }
 
-func (f *fakeAttentionStreamFeed) Replay(_ int64, _ int) ([]robot.AttentionEvent, int64, error) {
-	if f.onReplay != nil {
-		f.onReplay()
+func (f *fakeAttentionStreamFeed) Replay(sinceCursor int64, limit int) ([]robot.AttentionEvent, int64, error) {
+	f.mu.Lock()
+	var onReplay func()
+	if sinceCursor >= 0 {
+		onReplay, f.onReplay = f.onReplay, nil
 	}
-	events := append([]robot.AttentionEvent(nil), f.replayEvents...)
+	f.mu.Unlock()
+	if onReplay != nil {
+		onReplay()
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var events []robot.AttentionEvent
+	if sinceCursor >= 0 {
+		for _, event := range f.replayEvents {
+			if event.Cursor > sinceCursor {
+				events = append(events, event)
+				if limit > 0 && len(events) >= limit {
+					break
+				}
+			}
+		}
+	}
 	return events, f.replayNewest, f.replayErr
 }
 
+func (f *fakeAttentionStreamFeed) ReplayForStream(sinceCursor int64, limit int) ([]robot.AttentionEvent, int64, error) {
+	f.mu.Lock()
+	stats, newest, replayErr := f.stats, f.replayNewest, f.replayErr
+	var streamErr error
+	if sinceCursor >= 0 {
+		f.streamReadCursors = append(f.streamReadCursors, sinceCursor)
+		streamErr = f.streamReadErrors[sinceCursor]
+		delete(f.streamReadErrors, sinceCursor)
+	}
+	failures := f.streamReadFailures
+	f.mu.Unlock()
+	if sinceCursor < 0 {
+		return nil, newest, nil
+	}
+	if streamErr != nil {
+		select {
+		case failures <- sinceCursor:
+		default:
+		}
+		return nil, newest, streamErr
+	}
+	if expired, earliest := attentionCursorExpired(sinceCursor, stats); expired && replayErr == nil {
+		return nil, newest, &robot.CursorExpiredError{
+			RequestedCursor: sinceCursor,
+			EarliestCursor:  earliest,
+			RetentionPeriod: stats.RetentionPeriod,
+		}
+	}
+	return f.Replay(sinceCursor, limit)
+}
+
 func (f *fakeAttentionStreamFeed) Subscribe(handler robot.AttentionHandler) func() {
+	f.mu.Lock()
 	f.subscriber = handler
+	f.mu.Unlock()
 	return func() {
+		f.mu.Lock()
+		defer f.mu.Unlock()
 		f.subscriber = nil
 	}
 }
 
+func (f *fakeAttentionStreamFeed) hasSubscriber() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.subscriber != nil
+}
+
+func (f *fakeAttentionStreamFeed) commit(events ...robot.AttentionEvent) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, event := range events {
+		f.replayEvents = append(f.replayEvents, event)
+		f.replayNewest = max(f.replayNewest, event.Cursor)
+		f.stats.NewestCursor = max(f.stats.NewestCursor, event.Cursor)
+		if f.stats.OldestCursor == 0 {
+			f.stats.OldestCursor = event.Cursor
+		}
+	}
+	f.stats.Count = len(f.replayEvents)
+}
+
 func (f *fakeAttentionStreamFeed) emit(event robot.AttentionEvent) {
-	if f.subscriber != nil {
-		f.subscriber(event)
+	f.commit(event)
+	f.mu.Lock()
+	handler := f.subscriber
+	f.mu.Unlock()
+	if handler != nil {
+		handler(event)
 	}
 }
 
@@ -8386,9 +8583,8 @@ func TestPrepareAttentionStream_ReplayBoundaryPreservesLiveEvents(t *testing.T) 
 		},
 		replayEvents: []robot.AttentionEvent{
 			{Cursor: 1, Summary: "baseline"},
-			liveEvent,
 		},
-		replayNewest: 2,
+		replayNewest: 1,
 	}
 	feed.onReplay = func() {
 		feed.emit(liveEvent)
@@ -8412,8 +8608,173 @@ func TestPrepareAttentionStream_ReplayBoundaryPreservesLiveEvents(t *testing.T) 
 		if got.Cursor != liveEvent.Cursor {
 			t.Fatalf("live event cursor = %d, want %d", got.Cursor, liveEvent.Cursor)
 		}
-	default:
-		t.Fatal("expected live event queued during replay boundary")
+	case <-time.After(5 * time.Second):
+		t.Fatal("live event inserted during replay was not followed after the boundary")
+	}
+}
+
+func TestAttentionStreamFollowerPagesThroughBackpressureAndCancels(t *testing.T) {
+	t.Parallel()
+	feed := &fakeAttentionStreamFeed{}
+	rows := make([]robot.AttentionEvent, 600)
+	for i := range rows {
+		rows[i] = robot.AttentionEvent{Cursor: int64(i + 1), Summary: fmt.Sprintf("external row %d", i+1)}
+	}
+	feed.commit(rows...)
+	prepared := &preparedAttentionStream{
+		eventCh: make(chan robot.AttentionEvent, 1), errorCh: make(chan error, 1), doneCh: make(chan struct{}),
+	}
+	stopped := make(chan struct{})
+	go func() {
+		prepared.follow(feed, nil)
+		close(stopped)
+	}()
+	var stopOnce sync.Once
+	stop := func() {
+		stopOnce.Do(func() { close(prepared.doneCh) })
+		select {
+		case <-stopped:
+		case <-time.After(5 * time.Second):
+			t.Fatal("follower remained blocked after cancellation")
+		}
+	}
+	defer stop()
+	waitForFullBuffer := func() {
+		t.Helper()
+		deadline := time.NewTimer(5 * time.Second)
+		defer deadline.Stop()
+		ticker := time.NewTicker(time.Millisecond)
+		defer ticker.Stop()
+		for len(prepared.eventCh) != cap(prepared.eventCh) {
+			select {
+			case <-deadline.C:
+				t.Fatal("follower did not fill its bounded output buffer")
+			case <-ticker.C:
+			}
+		}
+	}
+	waitForFullBuffer()
+	// Another writer can commit while the one-slot delivery queue is full.
+	// Draining must cross multiple replay pages without dropping any cursor.
+	feed.commit(robot.AttentionEvent{Cursor: 601, Summary: "committed while reader blocked"})
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	for cursor := int64(1); cursor <= 601; cursor++ {
+		select {
+		case event := <-prepared.eventCh:
+			if event.Cursor != cursor {
+				t.Fatalf("bounded follower delivered cursor %d, want %d", event.Cursor, cursor)
+			}
+		case err := <-prepared.errorCh:
+			t.Fatalf("bounded follower failed: %v", err)
+		case <-deadline.C:
+			t.Fatalf("bounded follower stalled before cursor %d", cursor)
+		}
+	}
+	feed.commit(robot.AttentionEvent{Cursor: 602}, robot.AttentionEvent{Cursor: 603})
+	waitForFullBuffer()
+	stop()
+}
+
+func TestAttentionStreamFollowerRetriesTransientReadWithoutSkipping(t *testing.T) {
+	t.Parallel()
+	feed := &fakeAttentionStreamFeed{
+		streamReadErrors:   map[int64]error{1: errors.New("transient SQLite read failure")},
+		streamReadFailures: make(chan int64, 1),
+	}
+	prepared, err := prepareAttentionStream(feed, -1, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer prepared.unsubscribe()
+	readCursor := func(want int64) {
+		t.Helper()
+		select {
+		case event := <-prepared.eventCh:
+			if event.Cursor != want {
+				t.Fatalf("follower delivered cursor %d, want %d", event.Cursor, want)
+			}
+		case err := <-prepared.errorCh:
+			t.Fatalf("transient read failure terminated the follower: %v", err)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("follower did not deliver cursor %d", want)
+		}
+	}
+	feed.commit(robot.AttentionEvent{Cursor: 1})
+	readCursor(1)
+	// These commits have no local callback; the poll after the failed read
+	// must retry cursor 1 instead of adopting the newer source watermark.
+	feed.commit(robot.AttentionEvent{Cursor: 2}, robot.AttentionEvent{Cursor: 3})
+	select {
+	case cursor := <-feed.streamReadFailures:
+		if cursor != 1 {
+			t.Fatalf("injected failure at cursor %d, want 1", cursor)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("follower did not encounter the transient read failure")
+	}
+	readCursor(2)
+	readCursor(3)
+	feed.mu.Lock()
+	var retries int
+	for _, cursor := range feed.streamReadCursors {
+		if cursor == 1 {
+			retries++
+		}
+	}
+	feed.mu.Unlock()
+	if retries < 2 {
+		t.Fatalf("cursor 1 was read %d times, want failure followed by retry", retries)
+	}
+	prepared.unsubscribe()
+	if feed.hasSubscriber() {
+		t.Fatal("cancelled follower retained its wake-up callback")
+	}
+}
+
+func TestAttentionStreamFollowerStopsOnUnresumableHistory(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name string
+		err  error
+	}{
+		{name: "cursor_expired", err: &robot.CursorExpiredError{RequestedCursor: 10, EarliestCursor: 12, RetentionPeriod: time.Hour}},
+		{name: "durability_lost", err: robot.ErrAttentionDurabilityLost},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			feed := &fakeAttentionStreamFeed{streamReadErrors: map[int64]error{10: test.err}}
+			feed.commit(robot.AttentionEvent{Cursor: 10})
+			prepared := &preparedAttentionStream{
+				replayBoundary: 10,
+				eventCh:        make(chan robot.AttentionEvent, 1), errorCh: make(chan error, 1), doneCh: make(chan struct{}),
+			}
+			defer close(prepared.doneCh)
+			stopped := make(chan struct{})
+			go func() {
+				prepared.follow(feed, nil)
+				close(stopped)
+			}()
+			select {
+			case err := <-prepared.errorCh:
+				if !errors.Is(err, test.err) {
+					t.Fatalf("terminal error=%v, want %v", err, test.err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("follower did not surface its terminal replay error")
+			}
+			select {
+			case <-stopped:
+			case <-time.After(5 * time.Second):
+				t.Fatal("follower kept polling after history became unresumable")
+			}
+			feed.commit(robot.AttentionEvent{Cursor: 13})
+			select {
+			case event := <-prepared.eventCh:
+				t.Fatalf("follower crossed missing history to cursor %d", event.Cursor)
+			default:
+			}
+		})
 	}
 }
 
@@ -8485,6 +8846,7 @@ func TestPrepareAttentionStream_CursorExpired(t *testing.T) {
 			NewestCursor:    12,
 			RetentionPeriod: time.Hour,
 		},
+		replayNewest: 12,
 	}
 
 	prepared, err := prepareAttentionStream(feed, 5, 4)
@@ -8502,7 +8864,7 @@ func TestPrepareAttentionStream_CursorExpired(t *testing.T) {
 	if cursorErr.EarliestCursor != 10 {
 		t.Fatalf("EarliestCursor = %d, want 10", cursorErr.EarliestCursor)
 	}
-	if feed.subscriber != nil {
+	if feed.hasSubscriber() {
 		t.Fatal("subscriber should be released after cursor-expired setup failure")
 	}
 }
@@ -8836,6 +9198,7 @@ func TestWSAttentionSubscribeRollsBackCursorExpiredDuringReplay(t *testing.T) {
 			EarliestCursor:  6,
 			RetentionPeriod: time.Hour,
 		},
+		replayNewest: 5,
 	}
 	client := &WSClient{
 		id:     "replay-expired-client",
@@ -8859,7 +9222,7 @@ func TestWSAttentionSubscribeRollsBackCursorExpiredDuringReplay(t *testing.T) {
 	if result["subscribed"] != nil {
 		t.Fatalf("failed replay reported subscribed result: %v", result)
 	}
-	if feed.subscriber != nil {
+	if feed.hasSubscriber() {
 		t.Fatal("failed replay left a live attention callback registered")
 	}
 	if topics := client.Topics(); len(topics) != 0 {

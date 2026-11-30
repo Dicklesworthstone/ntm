@@ -132,6 +132,7 @@ type WSAttentionSub struct {
 	// unsubscribe is the function to stop the feed subscription.
 	unsubscribe func()
 	topics      []string
+	streamErr   error
 	// replaying and pendingLive serialize historical replay ahead of live
 	// feed callbacks (guarded by WSClient.attentionSubMu) so concurrent live
 	// events never arrive out-of-order or duplicate replayed cursors while
@@ -142,6 +143,7 @@ type WSAttentionSub struct {
 
 type bufferedAttentionFrame struct {
 	cursor int64
+	topic  string
 	data   []byte
 }
 
@@ -1569,18 +1571,11 @@ func (c *WSClient) handleAttentionSubscribeWithFeed(feed attentionStreamFeed, ms
 		}
 	}
 
-	// Check for cursor expiration before subscribing
-	stats := feed.Stats()
-	if expired, earliest := attentionCursorExpired(sinceCursor, stats); expired {
-		return map[string]interface{}{
-			"error":          "cursor_expired",
-			"error_code":     robot.ErrCodeCursorExpired,
-			"oldest_cursor":  earliest,
-			"newest_cursor":  stats.NewestCursor,
-			"resync_hint":    "Resync via --robot-snapshot, then resubscribe with since_cursor=-1",
-			"resync_command": "ntm --robot-snapshot",
-		}
+	prepared, err := prepareAttentionStream(feed, sinceCursor, 100)
+	if err != nil {
+		return attentionSubscriptionFailure(err, feed.Stats())
 	}
+	stats := prepared.stats
 
 	// Replace the previous durable subscription and its hub memberships.
 	c.cancelAttentionSubscription()
@@ -1605,92 +1600,39 @@ func (c *WSClient) handleAttentionSubscribeWithFeed(feed attentionStreamFeed, ms
 		ExcludeSnoozed:      excludeSnoozed,
 		StartedAt:           time.Now(),
 		feed:                feed,
+		unsubscribe:         prepared.unsubscribe,
 		scope:               feed.Scope(session),
 		topicScopes:         topicScopes,
 		topics:              append([]string(nil), topics...),
 		replaying:           sinceCursor >= 0,
 	}
+	if sinceCursor < 0 {
+		sub.Cursor = prepared.replayBoundary
+	}
 
-	// Publish subscription before attaching the feed callback so live events
-	// published during subscribe→replay are buffered instead of dropped or
-	// delivered out of order.
+	// The shared reader has already fenced replay and is collecting later rows.
+	// Install topic membership atomically before starting transport delivery.
 	c.attentionSubMu.Lock()
 	c.attentionSub = sub
+	c.Subscribe(topics)
 	c.attentionSubMu.Unlock()
-
-	// Subscribe to the feed with filtering
-	unsub := feed.Subscribe(func(event robot.AttentionEvent) {
-		c.deliverAttentionEvent(event, sub)
-	})
-	c.attentionSubMu.Lock()
-	if c.attentionSub == sub {
-		sub.unsubscribe = unsub
-		// Retain the requested topics atomically under attentionSubMu so a
-		// concurrent disconnect or resubscribe cannot interleave Unsubscribe
-		// before Subscribe and leak stale topics on c.topics.
-		c.Subscribe(topics)
-	} else {
-		c.attentionSubMu.Unlock()
-		unsub()
-		return map[string]interface{}{
-			"error":      "attention subscription was replaced during subscribe; retry subscription",
-			"error_code": "ATTENTION_REPLAY_FAILED",
-		}
-	}
-	c.attentionSubMu.Unlock()
+	go c.followAttentionStream(prepared, sub)
 
 	// Perform replay if cursor is not "start from now"
 	var replayCount int
 	if sinceCursor >= 0 {
-		// Re-read feed stats AFTER attaching the live callback so every event
-		// published before Subscribe is covered by Replay (with any events
-		// published after Subscribe buffered in sub.pendingLive), preventing
-		// a silent cursor gap while guaranteeing bounded replay termination.
-		postSubStats := feed.Stats()
-		targetCursor := postSubStats.NewestCursor
-		replayCursor := sinceCursor
-		limit := postSubStats.Count
-		if limit <= 0 {
-			limit = 1
-		}
-		var events []robot.AttentionEvent
-		for {
-			chunk, _, err := feed.Replay(replayCursor, limit)
-			if err != nil {
-				// The cursor can fall out of the bounded replay window after the
-				// preflight above and before Replay acquires the feed's journal lock.
-				// Do not acknowledge a subscription which missed its requested
-				// history: remove only this subscription before reporting failure.
-				c.cancelAttentionSubscriptionIfCurrent(sub)
-
-				var cursorErr *robot.CursorExpiredError
-				if errors.As(err, &cursorErr) {
-					currentStats := feed.Stats()
-					return map[string]interface{}{
-						"error":          "cursor_expired",
-						"error_code":     robot.ErrCodeCursorExpired,
-						"oldest_cursor":  cursorErr.EarliestCursor,
-						"newest_cursor":  currentStats.NewestCursor,
-						"resync_hint":    "Resync via --robot-snapshot, then resubscribe with since_cursor=-1",
-						"resync_command": "ntm --robot-snapshot",
-					}
-				}
-				return map[string]interface{}{
-					"error":      fmt.Sprintf("replay attention events: %v", err),
-					"error_code": "ATTENTION_REPLAY_FAILED",
-				}
-			}
-			events = append(events, chunk...)
-			if len(chunk) == 0 || len(chunk) < limit || chunk[len(chunk)-1].Cursor >= targetCursor {
-				break
-			}
-			replayCursor = chunk[len(chunk)-1].Cursor
-		}
-		// Deliver replayed events while live callbacks buffer into sub.pendingLive.
+		// Live rows are read in durable order and buffered while historical
+		// replay is serialized. Redaction failures still stop both paths.
 		var replayErr error
-		replayCount, replayErr = c.deliverAttentionReplay(events, topics, sub)
+		replayCount, replayErr = c.deliverAttentionReplay(prepared.replayEvents, topics, sub)
 		if replayErr != nil {
+			c.attentionSubMu.Lock()
+			streamErr := sub.streamErr
+			c.attentionSubMu.Unlock()
 			c.cancelAttentionSubscriptionIfCurrent(sub)
+			if streamErr != nil {
+				return attentionSubscriptionFailure(streamErr, feed.Stats())
+			}
 			if errors.Is(replayErr, errAttentionOverflow) {
 				return map[string]interface{}{"error": replayErr.Error(), "error_code": "ATTENTION_BACKPRESSURE"}
 			}
@@ -1709,8 +1651,23 @@ func (c *WSClient) handleAttentionSubscribeWithFeed(feed attentionStreamFeed, ms
 		// and deduplicated against sub.Cursor before enabling direct live sends.
 		c.attentionSubMu.Lock()
 		if c.attentionSub == sub && sub.Active {
+			// Filtered replay rows have also been processed successfully.
+			sub.Cursor = max(sub.Cursor, prepared.replayBoundary)
 			for _, frame := range sub.pendingLive {
 				if frame.cursor <= sub.Cursor {
+					continue
+				}
+				// Topics can be removed while replay is serialized. A buffered
+				// frame must retain an authorized route at delivery time; both
+				// wildcard spellings use the canonical "attention" route.
+				routeActive := len(sub.topics) == 0 && frame.topic == "attention"
+				for _, topic := range sub.topics {
+					if topic == frame.topic || (frame.topic == "attention" && topic == "attention:*") {
+						routeActive = true
+						break
+					}
+				}
+				if !routeActive {
 					continue
 				}
 				if c.trySend(frame.data, nil) {
@@ -1733,6 +1690,7 @@ func (c *WSClient) handleAttentionSubscribeWithFeed(feed attentionStreamFeed, ms
 	replaced := c.attentionSub != sub
 	active := !replaced && sub.Active
 	overflow := sub.DroppedCount > 0
+	streamErr := sub.streamErr
 	c.attentionSubMu.Unlock()
 	if !active {
 		c.cancelAttentionSubscriptionIfCurrent(sub)
@@ -1744,6 +1702,9 @@ func (c *WSClient) handleAttentionSubscribeWithFeed(feed attentionStreamFeed, ms
 				"error":      "attention subscription was replaced during subscribe; retry subscription",
 				"error_code": "ATTENTION_REPLAY_FAILED",
 			}
+		}
+		if streamErr != nil {
+			return attentionSubscriptionFailure(streamErr, feed.Stats())
 		}
 		return map[string]interface{}{
 			"error":      "attention subscription is no longer active; resynchronize the subscription",
@@ -1769,6 +1730,61 @@ func (c *WSClient) handleAttentionSubscribeWithFeed(feed attentionStreamFeed, ms
 	return result
 }
 
+func attentionSubscriptionFailure(err error, stats robot.JournalStats) map[string]interface{} {
+	var expired *robot.CursorExpiredError
+	if errors.As(err, &expired) {
+		return map[string]interface{}{
+			"error":          "cursor_expired",
+			"error_code":     robot.ErrCodeCursorExpired,
+			"oldest_cursor":  expired.EarliestCursor,
+			"newest_cursor":  stats.NewestCursor,
+			"resync_hint":    "Resync via --robot-snapshot, then resubscribe with since_cursor=-1",
+			"resync_command": "ntm --robot-snapshot",
+		}
+	}
+	if errors.Is(err, robot.ErrAttentionDurabilityLost) {
+		return map[string]interface{}{
+			"error":          "attention stream is no longer resumable; resync required",
+			"error_code":     "ATTENTION_DURABILITY_LOST",
+			"resync_command": "ntm --robot-snapshot",
+		}
+	}
+	return map[string]interface{}{
+		"error":      "attention replay failed; retry the subscription",
+		"error_code": "ATTENTION_REPLAY_FAILED",
+	}
+}
+
+func (c *WSClient) followAttentionStream(prepared *preparedAttentionStream, sub *WSAttentionSub) {
+	defer prepared.unsubscribe()
+	for {
+		select {
+		case <-prepared.doneCh:
+			return
+		case err := <-prepared.errorCh:
+			failure := attentionSubscriptionFailure(err, prepared.stats)
+			c.attentionSubMu.Lock()
+			if c.attentionSub == sub && sub.Active {
+				sub.Active = false
+				sub.streamErr = err
+				if !c.sendError("", failure["error_code"].(string), failure["error"].(string)) {
+					c.stopAttentionOnOverflow(sub)
+				}
+			}
+			c.attentionSubMu.Unlock()
+			return
+		case event := <-prepared.eventCh:
+			c.deliverAttentionEvent(event, sub)
+			c.attentionSubMu.Lock()
+			active := c.attentionSub == sub && sub.Active
+			c.attentionSubMu.Unlock()
+			if !active {
+				return
+			}
+		}
+	}
+}
+
 var errAttentionSubChanged = errors.New("attention subscription changed during replay")
 var errAttentionOverflow = errors.New("attention queue filled; reconnect from the last received cursor")
 
@@ -1788,13 +1804,13 @@ func (c *WSClient) cancelAttentionSubscription() {
 	c.attentionSubMu.Lock()
 	sub := c.attentionSub
 	c.attentionSub = nil
+	if sub != nil && len(sub.topics) > 0 {
+		c.Unsubscribe(sub.topics)
+	}
 	c.attentionSubMu.Unlock()
 
 	if sub != nil && sub.unsubscribe != nil {
 		sub.unsubscribe()
-	}
-	if sub != nil && len(sub.topics) > 0 {
-		c.Unsubscribe(sub.topics)
 	}
 }
 
@@ -1811,13 +1827,13 @@ func (c *WSClient) cancelAttentionSubscriptionIfCurrent(expected *WSAttentionSub
 		return
 	}
 	c.attentionSub = nil
+	if len(expected.topics) > 0 {
+		c.Unsubscribe(expected.topics)
+	}
 	c.attentionSubMu.Unlock()
 
 	if expected.unsubscribe != nil {
 		expected.unsubscribe()
-	}
-	if len(expected.topics) > 0 {
-		c.Unsubscribe(expected.topics)
 	}
 }
 
@@ -2040,7 +2056,9 @@ func (c *WSClient) deliverAttentionEvent(event robot.AttentionEvent, expected *W
 			current := c.attentionSub == expected && expected.Active && expected.attentionTopic(event) == topic
 			if current {
 				expected.Active = false
-				c.sendError("", "REDACTION_FAILED", "attention event could not be disclosed safely; resynchronize the subscription")
+				if !c.sendError("", "REDACTION_FAILED", "attention event could not be disclosed safely; resynchronize the subscription") {
+					c.stopAttentionOnOverflow(expected)
+				}
 			}
 			c.attentionSubMu.Unlock()
 			return
@@ -2064,6 +2082,7 @@ func (c *WSClient) deliverAttentionEvent(event robot.AttentionEvent, expected *W
 		if len(expected.pendingLive) < maxPendingLiveEvents {
 			expected.pendingLive = append(expected.pendingLive, bufferedAttentionFrame{
 				cursor: event.Cursor,
+				topic:  topic,
 				data:   data,
 			})
 		} else {

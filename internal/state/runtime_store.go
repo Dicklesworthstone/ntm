@@ -1773,6 +1773,86 @@ func (s *Store) GetAttentionEventsSince(sinceCursor int64, limit int) ([]StoredA
 	return events, rows.Err()
 }
 
+// ReadAttentionStreamPage reads replay bounds and a bounded event page from
+// one SQLite snapshot. A stream must not validate an old window and then skip
+// events removed by another process's GC before its separate page query.
+// Since -1 requests only the current durable boundary, with no historical rows.
+func (s *Store) ReadAttentionStreamPage(sinceCursor int64, limit int) (AttentionReplayWindow, []StoredAttentionEvent, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if limit <= 0 {
+		limit = 100
+	}
+	// Match the existing datetime('now') eligibility boundary, but bind it once
+	// so window metadata and rows cannot disagree as an event expires. A single
+	// SELECT also avoids _txlock=immediate reserving a writer for a read poll.
+	cutoff := time.Now().UTC().Format("2006-01-02 15:04:05")
+	rows, err := s.db.Query(`
+		WITH replay_window AS (
+			SELECT
+				(SELECT MIN(cursor) FROM attention_events WHERE expires_at IS NULL OR expires_at >= ?) AS oldest,
+				MAX(COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'attention_events'), 0),
+					COALESCE((SELECT MAX(cursor) FROM attention_events), 0)) AS newest,
+				(SELECT COUNT(*) FROM attention_events WHERE expires_at IS NULL OR expires_at >= ?) AS event_count,
+				(SELECT ts FROM attention_events ORDER BY ts DESC LIMIT 1) AS last_event_at
+		), page AS (
+			SELECT cursor, ts, session_name, pane, category, event_type, source,
+				actionability, severity, reason_code, summary, details, next_actions,
+				dedup_key, dedup_count, expires_at
+			FROM attention_events
+			WHERE ? <> -1 AND cursor > ?
+				AND (expires_at IS NULL OR expires_at >= ?)
+			ORDER BY cursor ASC LIMIT ?
+		)
+		SELECT w.oldest, w.newest, w.event_count, w.last_event_at,
+			p.cursor, p.ts, COALESCE(p.session_name, ''), COALESCE(p.pane, ''),
+			COALESCE(p.category, ''), COALESCE(p.event_type, ''), COALESCE(p.source, ''),
+			COALESCE(p.actionability, ''), COALESCE(p.severity, ''), COALESCE(p.reason_code, ''),
+			COALESCE(p.summary, ''), COALESCE(p.details, ''), COALESCE(p.next_actions, ''),
+			COALESCE(p.dedup_key, ''), COALESCE(p.dedup_count, 0), p.expires_at
+		FROM replay_window w LEFT JOIN page p ON 1 = 1
+		ORDER BY p.cursor ASC`, cutoff, cutoff, sinceCursor, sinceCursor, cutoff, limit)
+	if err != nil {
+		return AttentionReplayWindow{}, nil, fmt.Errorf("read attention stream page: %w", err)
+	}
+	defer rows.Close()
+
+	var window AttentionReplayWindow
+	var events []StoredAttentionEvent
+	for rows.Next() {
+		var oldest, cursor sql.NullInt64
+		var lastEventAt, ts, expiresAt sql.NullTime
+		var event StoredAttentionEvent
+		if err := rows.Scan(&oldest, &window.NewestCursor, &window.EventCount, &lastEventAt,
+			&cursor, &ts, &event.SessionName, &event.Pane, &event.Category, &event.EventType,
+			&event.Source, &event.Actionability, &event.Severity, &event.ReasonCode,
+			&event.Summary, &event.Details, &event.NextActions, &event.DedupKey,
+			&event.DedupCount, &expiresAt); err != nil {
+			return AttentionReplayWindow{}, nil, fmt.Errorf("scan attention stream page: %w", err)
+		}
+		if oldest.Valid {
+			window.OldestCursor = oldest.Int64
+		}
+		if lastEventAt.Valid {
+			last := lastEventAt.Time.UTC()
+			window.LastEventAt = &last
+		}
+		if !cursor.Valid {
+			continue // LEFT JOIN retains metadata for an empty page.
+		}
+		event.Cursor, event.Ts = cursor.Int64, ts.Time
+		if expiresAt.Valid {
+			expiry := expiresAt.Time
+			event.ExpiresAt = &expiry
+		}
+		events = append(events, event)
+	}
+	if err := rows.Err(); err != nil {
+		return AttentionReplayWindow{}, nil, fmt.Errorf("read attention stream page rows: %w", err)
+	}
+	return window, events, nil
+}
+
 // GetRecentAttentionEvents returns up to limit newest non-expired attention
 // events ordered by cursor DESC, optionally scoped to sessionName.
 func (s *Store) GetRecentAttentionEvents(limit int, sessionName, projectDir string) ([]StoredAttentionEvent, error) {
@@ -2271,7 +2351,8 @@ func (s *Store) GetAttentionReplayWindow() (AttentionReplayWindow, error) {
 	err := s.db.QueryRow(`
 		SELECT
 			(SELECT MIN(cursor) FROM attention_events WHERE expires_at IS NULL OR expires_at >= datetime('now')),
-			(SELECT MAX(cursor) FROM attention_events),
+			MAX(COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'attention_events'), 0),
+				COALESCE((SELECT MAX(cursor) FROM attention_events), 0)),
 			(SELECT COUNT(*) FROM attention_events WHERE expires_at IS NULL OR expires_at >= datetime('now')),
 			(SELECT ts FROM attention_events ORDER BY ts DESC LIMIT 1)`,
 	).Scan(&oldest, &newest, &window.EventCount, &lastEventAt)

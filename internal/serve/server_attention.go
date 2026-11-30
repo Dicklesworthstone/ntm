@@ -11,7 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -198,24 +198,29 @@ func (s *Server) broadcastEvent(event events.BusEvent) {
 
 type attentionStreamFeed interface {
 	Stats() robot.JournalStats
-	Replay(sinceCursor int64, limit int) ([]robot.AttentionEvent, int64, error)
+	ReplayForStream(sinceCursor int64, limit int) ([]robot.AttentionEvent, int64, error)
 	Subscribe(robot.AttentionHandler) func()
 	Scope(session string) robot.AttentionScope
 }
+
+const (
+	attentionStreamPageSize     = 256
+	attentionStreamPollInterval = 250 * time.Millisecond
+)
 
 type preparedAttentionStream struct {
 	stats          robot.JournalStats
 	replayBoundary int64
 	replayEvents   []robot.AttentionEvent
 	eventCh        chan robot.AttentionEvent
+	errorCh        chan error
+	doneCh         chan struct{}
 	unsubscribe    func()
-	droppedCount   atomic.Uint64
 }
 
-func (p *preparedAttentionStream) takeDroppedCount() uint64 {
-	return p.droppedCount.Swap(0)
-}
-
+// prepareAttentionStream establishes one replay fence and an ordered follower.
+// Local callbacks only wake the reader: another process may have committed an
+// earlier event, so delivering a callback directly could skip that durable row.
 func prepareAttentionStream(feed attentionStreamFeed, sinceCursor int64, bufferSize int) (*preparedAttentionStream, error) {
 	if feed == nil {
 		return nil, errors.New("attention feed unavailable")
@@ -224,48 +229,118 @@ func prepareAttentionStream(feed attentionStreamFeed, sinceCursor int64, bufferS
 		bufferSize = 100
 	}
 
-	eventCh := make(chan robot.AttentionEvent, bufferSize)
 	prepared := &preparedAttentionStream{
-		eventCh: eventCh,
+		eventCh: make(chan robot.AttentionEvent, bufferSize),
+		errorCh: make(chan error, 1),
+		doneCh:  make(chan struct{}),
 	}
-	unsubscribe := feed.Subscribe(func(event robot.AttentionEvent) {
+	wakeCh := make(chan struct{}, 1)
+	unsubscribe := feed.Subscribe(func(robot.AttentionEvent) {
 		select {
-		case eventCh <- event:
+		case wakeCh <- struct{}{}:
 		default:
-			prepared.droppedCount.Add(1)
 		}
 	})
+	var stopOnce sync.Once
+	prepared.unsubscribe = func() {
+		stopOnce.Do(func() {
+			close(prepared.doneCh)
+			unsubscribe()
+		})
+	}
 
 	stats := feed.Stats()
-	if expired, earliest := attentionCursorExpired(sinceCursor, stats); expired {
-		unsubscribe()
-		return nil, &robot.CursorExpiredError{
-			RequestedCursor: sinceCursor,
-			EarliestCursor:  earliest,
-			RetentionPeriod: stats.RetentionPeriod,
+	// Stats may be backed by a local fallback. Only a successful strict read
+	// establishes a resumable boundary for a store-backed stream.
+	_, boundary, err := feed.ReplayForStream(-1, 1)
+	if err != nil {
+		prepared.unsubscribe()
+		return nil, err
+	}
+	stats.NewestCursor = boundary
+	prepared.stats = stats
+	prepared.replayBoundary = max(boundary, sinceCursor)
+	prepared.replayEvents = []robot.AttentionEvent{}
+	if sinceCursor >= 0 {
+		for cursor := sinceCursor; cursor < boundary; {
+			events, _, err := feed.ReplayForStream(cursor, attentionStreamPageSize)
+			if err != nil {
+				prepared.unsubscribe()
+				return nil, err
+			}
+			if len(events) == 0 {
+				break
+			}
+			for _, event := range events {
+				if event.Cursor > cursor && event.Cursor <= boundary {
+					prepared.replayEvents = append(prepared.replayEvents, event)
+				}
+			}
+			next := events[len(events)-1].Cursor
+			if next <= cursor {
+				prepared.unsubscribe()
+				return nil, errors.New("attention replay did not advance")
+			}
+			cursor = next
 		}
 	}
 
-	prepared.stats = stats
-	prepared.replayBoundary = stats.NewestCursor
-	prepared.replayEvents = []robot.AttentionEvent{}
-	prepared.unsubscribe = unsubscribe
-	if sinceCursor < 0 {
-		return prepared, nil
-	}
-
-	replayLimit := stats.Count
-	if replayLimit <= 0 {
-		replayLimit = 1
-	}
-	events, _, err := feed.Replay(sinceCursor, replayLimit)
-	if err != nil {
-		unsubscribe()
-		return nil, err
-	}
-
-	prepared.replayEvents = filterAttentionReplayBoundary(events, prepared.replayBoundary)
+	go prepared.follow(feed, wakeCh)
 	return prepared, nil
+}
+
+// follow owns a scan cursor independent of Stats, the feed allocator, and the
+// transport's delivered cursor. Its bounded channel applies backpressure to the
+// reader without blocking producers or dropping events. A quiet local process
+// still discovers other processes' commits on the independent poll interval.
+func (p *preparedAttentionStream) follow(feed attentionStreamFeed, wakeCh <-chan struct{}) {
+	ticker := time.NewTicker(attentionStreamPollInterval)
+	defer ticker.Stop()
+	cursor := p.replayBoundary
+	for {
+		for {
+			select {
+			case <-p.doneCh:
+				return
+			default:
+			}
+			events, _, err := feed.ReplayForStream(cursor, attentionStreamPageSize)
+			if err != nil {
+				var expired *robot.CursorExpiredError
+				if errors.As(err, &expired) || errors.Is(err, robot.ErrAttentionDurabilityLost) {
+					select {
+					case p.errorCh <- err:
+					case <-p.doneCh:
+					}
+					return
+				}
+				// A transient read failure must not advance the scan cursor or
+				// replace the durable source with an incomplete local journal.
+				break
+			}
+			previous := cursor
+			for _, event := range events {
+				if event.Cursor <= cursor {
+					continue
+				}
+				select {
+				case p.eventCh <- event:
+					cursor = event.Cursor
+				case <-p.doneCh:
+					return
+				}
+			}
+			if len(events) < attentionStreamPageSize || cursor == previous {
+				break
+			}
+		}
+		select {
+		case <-p.doneCh:
+			return
+		case <-wakeCh:
+		case <-ticker.C:
+		}
+	}
 }
 
 func attentionCursorExpiredPayload(cursorErr *robot.CursorExpiredError, newestCursor int64) map[string]interface{} {
@@ -277,21 +352,6 @@ func attentionCursorExpiredPayload(cursorErr *robot.CursorExpiredError, newestCu
 		"newest_cursor":  newestCursor,
 		"resync_command": details.ResyncCommand,
 	}
-}
-
-func filterAttentionReplayBoundary(events []robot.AttentionEvent, maxCursor int64) []robot.AttentionEvent {
-	if len(events) == 0 || maxCursor <= 0 {
-		return []robot.AttentionEvent{}
-	}
-
-	filtered := make([]robot.AttentionEvent, 0, len(events))
-	for _, event := range events {
-		if event.Cursor > maxCursor {
-			continue
-		}
-		filtered = append(filtered, event)
-	}
-	return filtered
 }
 
 func (s *Server) writeAttentionReplay(
@@ -426,7 +486,7 @@ func (s *Server) handleAttentionStreamV1(w http.ResponseWriter, r *http.Request)
 	streamID := fmt.Sprintf("watch_%s", streamStart.UTC().Format("20060102T150405Z"))
 
 	// Replay events from cursor if requested
-	replayCursor := prepared.replayBoundary
+	replayCursor := max(sinceCursor, 0)
 	replayCursor, eventsSinceStart, err := s.writeAttentionReplay(
 		w,
 		flusher,
@@ -439,6 +499,9 @@ func (s *Server) handleAttentionStreamV1(w http.ResponseWriter, r *http.Request)
 	if err != nil {
 		return
 	}
+	// The full replay fence, including filtered rows, is safe only after all
+	// requested history has been processed successfully.
+	replayCursor = max(replayCursor, prepared.replayBoundary)
 
 	// Stream events
 	ctx := r.Context()
@@ -479,6 +542,20 @@ func (s *Server) handleAttentionStreamV1(w http.ResponseWriter, r *http.Request)
 			return
 		case <-shutdownCh:
 			return
+		case err := <-prepared.errorCh:
+			payload := map[string]interface{}{
+				"error_code":     "ATTENTION_DURABILITY_LOST",
+				"message":        "attention stream is no longer resumable; resync required",
+				"resync_command": "ntm --robot-snapshot",
+			}
+			var expired *robot.CursorExpiredError
+			if errors.As(err, &expired) {
+				payload = attentionCursorExpiredPayload(expired, feed.Stats().NewestCursor)
+			}
+			if s.writeSSEEvent(w, "error", payload) == nil {
+				flusher.Flush()
+			}
+			return
 		case event := <-prepared.eventCh:
 			if event.Cursor <= replayCursor {
 				// Already sent during replay
@@ -486,9 +563,11 @@ func (s *Server) handleAttentionStreamV1(w http.ResponseWriter, r *http.Request)
 			}
 			if event.Type == robot.EventType(robot.DefaultTransportLiveness.HeartbeatType) {
 				// SSE uses its own transport heartbeat framing instead of replay/feed events.
+				replayCursor = event.Cursor
 				continue
 			}
 			if !matchesAttentionFilters(event, categoryFilter, scope, actionabilityFilter) {
+				replayCursor = event.Cursor
 				filteredSinceHeartbeat++
 				continue
 			}
@@ -536,7 +615,7 @@ func (s *Server) handleAttentionStreamV1(w http.ResponseWriter, r *http.Request)
 				"next_heartbeat_ms":           nextHeartbeatInterval.Milliseconds(),
 				"events_since_last_heartbeat": deliveredSinceHeartbeat,
 				"filtered_since_last":         filteredSinceHeartbeat,
-				"dropped_since_last":          prepared.takeDroppedCount(),
+				"dropped_since_last":          0,
 				"sources_healthy":             sourceSummary.healthy,
 				"sources_degraded":            sourceSummary.degraded,
 				"sources_unavailable":         sourceSummary.unavailable,
