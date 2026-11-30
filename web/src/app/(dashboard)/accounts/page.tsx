@@ -13,11 +13,14 @@ import { ProviderQuotaTelemetryPanel } from "@/components/accounts/ProviderQuota
 
 interface AccountInfo {
   provider: string;
-  name: string;
+  id: string;
+  name?: string;
   current: boolean;
-  index?: number;
   email?: string;
-  tier?: string;
+  usage_percent?: number;
+  rate_limited?: boolean;
+  cost_cents?: number;
+  cooldown?: string | null;
 }
 
 interface AccountsListResponse extends ApiEnvelope {
@@ -365,7 +368,7 @@ export default function AccountsPage() {
                     {quota.provider}
                   </div>
                   <div className="mt-1 text-lg font-semibold text-gray-900 dark:text-white">
-                    {active?.name || quota.current || "No account"}
+                    {active?.name || active?.id || quota.current || "No account"}
                   </div>
                   {active?.email && (
                     <div className="text-xs text-gray-500 dark:text-gray-400">
@@ -453,9 +456,12 @@ export default function AccountsPage() {
 
           {selectedProvider && (
             <div className="space-y-2">
-              {(accountsByProvider.get(selectedProvider) ?? []).map((account) => (
+              {(accountsByProvider.get(selectedProvider) ?? []).map((account) => {
+                const accountKey = account.id || account.name || "unknown";
+                const accountLabel = account.name || account.id || "Unnamed account";
+                return (
                 <div
-                  key={`${account.provider}-${account.name}`}
+                  key={`${account.provider}-${accountKey}`}
                   className={`rounded-md border px-3 py-3 ${
                     account.current
                       ? "border-green-300 bg-green-50 dark:border-green-700 dark:bg-green-900/20"
@@ -465,28 +471,43 @@ export default function AccountsPage() {
                   <div className="flex items-start justify-between gap-3">
                     <div>
                       <div className="text-sm font-medium text-gray-900 dark:text-white">
-                        {account.name}
+                        {accountLabel}
                         {account.current && (
                           <span className="ml-2 px-2 py-0.5 rounded-full text-xs bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-300">
                             Active
                           </span>
                         )}
+                        {account.rate_limited && (
+                          <span className="ml-2 px-2 py-0.5 rounded-full text-xs bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-300">
+                            Rate limited
+                          </span>
+                        )}
                       </div>
+                      {account.id && account.name && account.id !== account.name && (
+                        <div className="text-xs text-gray-500 dark:text-gray-400">
+                          ID: {account.id}
+                        </div>
+                      )}
                       {account.email && (
                         <div className="text-xs text-gray-500 dark:text-gray-400">
                           {account.email}
                         </div>
                       )}
-                      {account.tier && (
+                      {typeof account.usage_percent === "number" && (
                         <div className="text-xs text-gray-500 dark:text-gray-400">
-                          Tier: {account.tier}
+                          Usage: {account.usage_percent}%
+                        </div>
+                      )}
+                      {account.cooldown && (
+                        <div className="text-xs text-amber-600 dark:text-amber-400">
+                          Cooldown until {formatTimestamp(account.cooldown)}
                         </div>
                       )}
                     </div>
                     {!account.current && (
                       <button
                         type="button"
-                        onClick={() => handleRotate(account.provider, account.name)}
+                        onClick={() => handleRotate(account.provider, account.id || account.name)}
                         disabled={actionBusy.rotate}
                         className="px-2 py-1 rounded text-xs font-medium text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-900/20 disabled:opacity-50"
                       >
@@ -495,7 +516,8 @@ export default function AccountsPage() {
                     )}
                   </div>
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
 
