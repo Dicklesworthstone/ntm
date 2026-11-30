@@ -4595,7 +4595,31 @@ func TestPersistNormalizedIncidents_AutoResolvesClearedPromotedIncidents(t *test
 		t.Fatalf("CreateIncident: %v", err)
 	}
 
-	if err := persistNormalizedIncidents(store, &adapters.AggregatedSignals{Incidents: []adapters.IncidentItem{}}); err != nil {
+	// This is the shape produced by an ordinary work-only refresh, including
+	// the default empty alert section. It has no evidence of a recovery.
+	for _, signals := range []*adapters.AggregatedSignals{
+		nil,
+		{CollectedAt: now, Alerts: &adapters.AlertsSection{}},
+		{CollectedAt: now, Alerts: &adapters.AlertsSection{RecentlyCleared: []string{"alert-12"}}},
+		{CollectedAt: now.Add(-time.Hour), Alerts: &adapters.AlertsSection{RecentlyCleared: []string{"alert-123"}}},
+		{CollectedAt: now, Alerts: &adapters.AlertsSection{
+			Active:          []adapters.AlertItem{{ID: "alert-123"}},
+			RecentlyCleared: []string{"alert-123"},
+		}},
+	} {
+		if err := persistNormalizedIncidents(store, signals); err != nil {
+			t.Fatal(err)
+		}
+		got, err := store.GetIncident("inc-cleared")
+		if err != nil || got == nil || got.Status != state.IncidentStatusOpen {
+			t.Fatalf("incident resolved without current recovery evidence: %+v, err %v", got, err)
+		}
+	}
+
+	if err := persistNormalizedIncidents(store, &adapters.AggregatedSignals{
+		CollectedAt: now,
+		Alerts:      &adapters.AlertsSection{RecentlyCleared: []string{"alert-123"}},
+	}); err != nil {
 		t.Fatalf("persistNormalizedIncidents: %v", err)
 	}
 
@@ -7901,5 +7925,25 @@ func TestGetSnapshotDeltaHandlesLegacyPayloadsAndReplayBounds(t *testing.T) {
 		default:
 			t.Fatalf("time or retention filter admitted %q", change.Session)
 		}
+	}
+}
+
+func TestConfirmedAlertClearsHonorsTrackerRecurrence(t *testing.T) {
+	t.Parallel()
+	tracker := alerts.NewTracker(alerts.DefaultConfig())
+	alert := alerts.Alert{ID: "disk:/data", Message: "disk full", Severity: alerts.SeverityWarning}
+	tracker.AddAlert(alert)
+	if !tracker.ManualResolve(alert.ID) {
+		t.Fatal("fixture alert was not active")
+	}
+	active, resolved := tracker.GetAll()
+	cleared := confirmedAlertClears(&adapters.AggregatedSignals{}, active, resolved)
+	if at := cleared[alert.ID]; at.IsZero() || !at.Equal(*resolved[0].ResolvedAt) {
+		t.Fatalf("missing original recovery time: %v", cleared)
+	}
+	tracker.AddAlert(alert)
+	active, resolved = tracker.GetAll()
+	if got := confirmedAlertClears(&adapters.AggregatedSignals{}, active, resolved); len(got) != 0 {
+		t.Fatalf("old recovery still applicable to recurrent alert: %v", got)
 	}
 }

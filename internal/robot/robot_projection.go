@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Dicklesworthstone/ntm/internal/alerts"
 	"github.com/Dicklesworthstone/ntm/internal/config"
 	"github.com/Dicklesworthstone/ntm/internal/git"
 	"github.com/Dicklesworthstone/ntm/internal/robot/adapters"
@@ -715,23 +716,20 @@ func persistNormalizedProjection(store *state.Store, signals *adapters.Aggregate
 }
 
 func persistNormalizedIncidents(store *state.Store, signals *adapters.AggregatedSignals) error {
-	if store == nil || signals == nil || len(signals.Incidents) == 0 {
-		return reconcileNormalizedIncidents(store, nil)
+	if store == nil || signals == nil {
+		return nil
 	}
 
-	activeFingerprints := make(map[string]struct{}, len(signals.Incidents))
 	for i := range signals.Incidents {
 		draft := runtimeIncidentFromAdapter(signals.Incidents[i])
-		if draft.Fingerprint != "" {
-			activeFingerprints[draft.Fingerprint] = struct{}{}
-		}
 		persisted, err := store.CreateOrUpdateIncident(draft)
 		if err != nil {
 			return fmt.Errorf("upsert incident %s: %w", robotFirstNonEmpty(signals.Incidents[i].ID, signals.Incidents[i].Title), err)
 		}
 		signals.Incidents[i] = adapterIncidentFromState(signals.Incidents[i], persisted)
 	}
-	return reconcileNormalizedIncidents(store, activeFingerprints)
+	active, resolved := alerts.GetGlobalTracker().GetAll()
+	return store.ResolveIncidentsForClearedAlerts(confirmedAlertClears(signals, active, resolved))
 }
 
 func runtimeIncidentFromAdapter(item adapters.IncidentItem) *state.Incident {
@@ -847,41 +845,34 @@ func normalizedIncidentStoreSeverity(raw string) state.Severity {
 	}
 }
 
-func reconcileNormalizedIncidents(store *state.Store, activeFingerprints map[string]struct{}) error {
-	if store == nil {
-		return nil
-	}
-
-	openIncidents, err := store.ListOpenIncidents()
-	if err != nil {
-		return fmt.Errorf("list open incidents for reconciliation: %w", err)
-	}
-
-	for _, incident := range openIncidents {
-		if !shouldAutoResolveNormalizedIncident(incident) {
-			continue
-		}
-		if _, ok := activeFingerprints[incident.Fingerprint]; ok {
-			continue
-		}
-		if err := store.UpdateIncidentStatus(
-			incident.ID,
-			state.IncidentStatusResolved,
-			"system",
-			"auto-resolved: promoted source alert no longer active in normalized projection",
-		); err != nil {
-			return fmt.Errorf("auto-resolve incident %s: %w", incident.ID, err)
+// confirmedAlertClears combines explicit recovery evidence with the tracker's
+// event times. An active occurrence takes precedence over retained history.
+func confirmedAlertClears(signals *adapters.AggregatedSignals, active, resolved []alerts.Alert) map[string]time.Time {
+	cleared := make(map[string]time.Time)
+	for _, alert := range resolved {
+		if alert.ResolvedAt != nil && alert.ResolvedAt.After(cleared[alert.ID]) {
+			cleared[alert.ID] = *alert.ResolvedAt
 		}
 	}
-
-	return nil
-}
-
-func shouldAutoResolveNormalizedIncident(incident state.Incident) bool {
-	if strings.TrimSpace(incident.Fingerprint) == "" {
-		return false
+	if signals.Alerts != nil {
+		for _, id := range signals.Alerts.RecentlyCleared {
+			if signals.CollectedAt.After(cleared[id]) {
+				cleared[id] = signals.CollectedAt
+			}
+		}
+		for _, alert := range signals.Alerts.Active {
+			delete(cleared, alert.ID)
+		}
 	}
-	return strings.Contains(incident.Notes, "Promoted from alert ")
+	for _, alert := range active {
+		delete(cleared, alert.ID)
+	}
+	for _, incident := range signals.Incidents {
+		for _, id := range incident.RelatedAlerts {
+			delete(cleared, id)
+		}
+	}
+	return cleared
 }
 
 func buildRuntimeSessionRows(snapshot *NormalizedSnapshot, collectedAt, staleAfter time.Time) map[string]*state.RuntimeSession {

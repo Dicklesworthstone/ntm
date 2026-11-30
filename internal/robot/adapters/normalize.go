@@ -479,6 +479,7 @@ func mergeSignalBatch(target *AggregatedSignals, batch *SignalBatch) {
 	}
 
 	if batch.Alerts != nil {
+		target.Alerts.RecentlyCleared = append(target.Alerts.RecentlyCleared, batch.Alerts.RecentlyCleared...)
 		target.Alerts.Active = append(target.Alerts.Active, batch.Alerts.Active...)
 		if batch.Alerts.Summary != nil {
 			target.Alerts.Summary.TotalActive += batch.Alerts.Summary.TotalActive

@@ -2613,6 +2613,32 @@ func (s *Store) CreateOrUpdateIncident(incident *Incident) (*Incident, error) {
 	return out, nil
 }
 
+// ResolveIncidentsForClearedAlerts applies explicit source recoveries atomically.
+// The occurrence time and promotion provenance are checked in the UPDATE so a
+// delayed poll cannot resolve a newer occurrence, a muted incident, or a manual one.
+func (s *Store) ResolveIncidentsForClearedAlerts(cleared map[string]time.Time) error {
+	if len(cleared) == 0 {
+		return nil
+	}
+	return s.Transaction(func(tx *Tx) error {
+		for id, at := range cleared {
+			if id == "" || at.IsZero() {
+				continue
+			}
+			prefix := "Promoted from alert " + id + ": "
+			_, err := tx.tx.Exec(`UPDATE incidents
+				SET status = 'resolved', resolved_at = ?, resolved_by = 'system', resolution = ?
+				WHERE status NOT IN ('resolved', 'muted') AND fingerprint <> ''
+				AND substr(notes, 1, length(?)) = ? AND last_event_at <= ?`,
+				at.UTC(), "auto-resolved: source alert "+id+" cleared", prefix, prefix, at.UTC())
+			if err != nil {
+				return fmt.Errorf("resolve incidents for cleared alert %q: %w", id, err)
+			}
+		}
+		return nil
+	})
+}
+
 // UpdateIncidentStatus updates an incident's status and related fields.
 func (s *Store) UpdateIncidentStatus(id string, status IncidentStatus, by string, reason string) error {
 	s.mu.Lock()
