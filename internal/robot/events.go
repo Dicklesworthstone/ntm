@@ -1225,6 +1225,30 @@ func PrintAttention(opts AttentionOptions) int {
 
 	startTime := time.Now()
 	deadline := startTime.Add(opts.Timeout)
+	readFailure := func(err error) int {
+		nextCommand := buildAttentionNextCommand(opts, opts.SinceCursor)
+		return printAttentionResponse(AttentionResponse{
+			RobotResponse: NewErrorResponse(err, ErrCodeInternalError, nextCommand),
+			WakeReason:    "error",
+			WaitedSeconds: time.Since(startTime).Seconds(),
+			Digest:        &AttentionDigest{},
+			CursorInfo: AttentionCursorInfo{
+				StartCursor: opts.SinceCursor,
+				EndCursor:   opts.SinceCursor,
+				NextCommand: nextCommand,
+			},
+		}, 1)
+	}
+
+	// Resolve start-from-now once. Reusing -1 for the final digest would
+	// discard the events that arrived while this call was waiting.
+	if opts.SinceCursor == -1 {
+		_, cursor, err := feed.Replay(-1, 1)
+		if err != nil {
+			return readFailure(err)
+		}
+		opts.SinceCursor = cursor
+	}
 
 	var wakeReason string
 	var matchedCondition string
@@ -1260,10 +1284,15 @@ func PrintAttention(opts AttentionOptions) int {
 				Digest:     &AttentionDigest{},
 				CursorInfo: AttentionCursorInfo{
 					StartCursor:  opts.SinceCursor,
+					EndCursor:    opts.SinceCursor,
 					OldestCursor: details.EarliestCursor,
 					NextCommand:  details.ResyncCommand,
 				},
 			}, 1)
+		}
+
+		if result != nil && result.ReplayError != nil {
+			return readFailure(result.ReplayError)
 		}
 
 		if result != nil && result.Met {
@@ -1314,17 +1343,13 @@ func PrintAttention(opts AttentionOptions) int {
 				Digest:     &AttentionDigest{},
 				CursorInfo: AttentionCursorInfo{
 					StartCursor:  opts.SinceCursor,
+					EndCursor:    opts.SinceCursor,
 					OldestCursor: details.EarliestCursor,
 					NextCommand:  details.ResyncCommand,
 				},
 			}, 1)
 		}
-		return printAttentionResponse(AttentionResponse{
-			RobotResponse: NewErrorResponse(err, ErrCodeInternalError, ""),
-			WakeReason:    "error",
-			Digest:        &AttentionDigest{},
-			CursorInfo:    AttentionCursorInfo{StartCursor: opts.SinceCursor},
-		}, 1)
+		return readFailure(err)
 	}
 
 	// Build replay window info
@@ -1339,13 +1364,11 @@ func PrintAttention(opts AttentionOptions) int {
 		ResyncCommand:   resyncCmd,
 	}
 
-	// Use digest end cursor if available, otherwise use feed's newest
+	// Only inspected replay pages establish a continuation. A later Stats
+	// read may include an external event absent from this digest.
 	endCursor := digest.CursorEnd
 	if endCursor == 0 && finalCursor > 0 {
 		endCursor = finalCursor
-	}
-	if endCursor == 0 {
-		endCursor = stats.NewestCursor
 	}
 
 	cursorInfo := AttentionCursorInfo{
@@ -1499,9 +1522,6 @@ func GetAttention(opts AttentionQueryOptions) (*AttentionOutput, error) {
 	}
 
 	stats := feed.Stats()
-	if endCursor == 0 && stats.NewestCursor > 0 {
-		endCursor = stats.NewestCursor
-	}
 	replayWindow := &SnapshotReplayWindowInfo{
 		Supported:       true,
 		OldestCursor:    stats.OldestCursor,

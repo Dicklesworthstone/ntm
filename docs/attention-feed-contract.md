@@ -137,6 +137,34 @@ Uncommitted buffer contents remain in memory, so a process crash or a storage
 outage lasting through shutdown can still lose them. The retry buffer is not a
 durable outbox and does not extend event retention.
 
+#### Authoritative replay and cursor handoff
+
+Incremental replay, recent-tail queries, digests, and attention polling use
+SQLite whenever the feed has a configured store. If the replay window or event
+page cannot be read, the query returns an error. The process's resident journal
+cannot substitute for rows committed by other processes. Incremental pages use
+one SQLite snapshot for the replay window and its rows. A feed with conflicting
+legacy journal-only cursors fails closed instead of merging those cursors into
+durable history.
+
+Resume cursors come from the page actually inspected or the authoritative
+boundary captured by a start-now read. Replay-window metadata may describe a
+newer head, but it cannot advance a response's continuation. In particular, an
+empty first page retains cursor `0` even if another process commits an event
+before the response reads its display statistics.
+
+`--robot-attention` and attention-based `--robot-wait` report durable-read
+failures as errors rather than successful wakes or ordinary timeouts. Once a
+wait has established its starting boundary, a read failure preserves that
+boundary for retry, including any earlier evidence needed by a composed wait.
+An omitted wait cursor or explicit start-now cursor `-1` must be resolved by
+an authoritative read; the resolved boundary is reused for polling, the final
+digest, and retry instructions.
+
+An expired cursor still requires the documented snapshot resynchronization.
+The earliest retained cursor is metadata, not an event the caller has consumed,
+so an expiry error must not offer it as an advanced continuation.
+
 ### 2.4 Session and project scope
 
 `--attention-session=S`, session-scoped event/digest queries, and corresponding

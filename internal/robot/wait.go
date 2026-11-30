@@ -4,6 +4,7 @@ package robot
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -306,7 +307,24 @@ func GetWaitContext(ctx context.Context, opts WaitOptions) (*WaitResponse, int) 
 	paneConditions, attentionConditions, convergenceConditions := splitWaitConditions(conditions)
 	hasAttention = len(attentionConditions) > 0
 	hasConvergence = len(convergenceConditions) > 0
-	attentionCursor = initialAttentionWaitCursor(opts, hasAttention)
+	attentionCursor, err = initialAttentionWaitCursor(opts, hasAttention)
+	if response := interruptionResponse(); response != nil {
+		return response, 1
+	}
+	if err != nil {
+		return &WaitResponse{
+			RobotResponse: NewErrorResponse(err, ErrCodeInternalError, "Retry the wait after attention storage is available"),
+			Session:       opts.Session,
+			Condition:     opts.Condition,
+			WaitedSeconds: time.Since(startTime).Seconds(),
+			WaitID:        waitID,
+			Agents:        []WaitAgentInfo{},
+			CursorInfo:    &WaitCursorInfo{ObservedCursor: attentionCursor, NextCursor: attentionCursor},
+		}, 1
+	}
+	// A failed wait has not delivered its partial witnesses. Retrying from
+	// this resolved start lets composed conditions rebuild that evidence.
+	attentionStartCursor := attentionCursor
 
 	// Set default count for --any mode
 	if opts.WaitForAny && opts.CountN <= 0 {
@@ -481,9 +499,24 @@ func GetWaitContext(ctx context.Context, opts WaitOptions) (*WaitResponse, int) 
 					Session:   opts.Session,
 					Condition: opts.Condition,
 					CursorInfo: &WaitCursorInfo{
-						ObservedCursor: attentionCursor,
-						NextCursor:     details.EarliestCursor,
+						ObservedCursor: attentionStartCursor,
+						NextCursor:     attentionStartCursor,
 						OldestCursor:   details.EarliestCursor,
+					},
+				}, 1
+			}
+			if lastAttentionResult != nil && lastAttentionResult.ReplayError != nil {
+				return &WaitResponse{
+					RobotResponse: NewErrorResponse(lastAttentionResult.ReplayError, ErrCodeInternalError, "Retry from the returned attention cursor after storage is available"),
+					Session:       opts.Session,
+					Condition:     opts.Condition,
+					WaitedSeconds: time.Since(startTime).Seconds(),
+					WaitID:        waitID,
+					Agents:        []WaitAgentInfo{},
+					CursorInfo: &WaitCursorInfo{
+						ObservedCursor: attentionStartCursor,
+						NextCursor:     attentionStartCursor,
+						OldestCursor:   lastAttentionResult.OldestCursor,
 					},
 				}, 1
 			}
@@ -615,14 +648,18 @@ func GetWaitCancel(waitID string) (*WaitCancelResponse, int) {
 	return &WaitCancelResponse{RobotResponse: NewRobotResponse(true), WaitID: waitID, Canceled: true}, 0
 }
 
-func initialAttentionWaitCursor(opts WaitOptions, hasAttention bool) int64 {
-	if !hasAttention || opts.SinceCursorSet {
-		return opts.SinceCursor
+func initialAttentionWaitCursor(opts WaitOptions, hasAttention bool) (int64, error) {
+	if !hasAttention || (opts.SinceCursorSet && opts.SinceCursor != -1) {
+		return opts.SinceCursor, nil
 	}
-	// An omitted cursor means "wait for new attention", rather than replaying
-	// the retained history. An explicitly supplied zero remains the API's
-	// documented request to replay from the beginning.
-	return GetAttentionFeed().Stats().NewestCursor
+	// Omitted and explicit -1 cursors mean "wait for new attention". Resolve
+	// that boundary from the authoritative replay source once, including any
+	// read error. An explicitly supplied zero still replays retained history.
+	_, cursor, err := GetAttentionFeed().Replay(-1, 1)
+	if err != nil {
+		return -1, err
+	}
+	return cursor, nil
 }
 
 // PrintWaitContext executes --robot-wait with cancellation-aware polling.
@@ -919,6 +956,7 @@ type AttentionConditionResult struct {
 	NextCursor     int64
 	OldestCursor   int64
 	CursorExpired  *CursorExpiredError
+	ReplayError    error
 }
 
 type singleAttentionConditionMatch struct {
@@ -964,19 +1002,22 @@ func checkAttentionConditionsWithFeedAndState(feed *AttentionFeed, conditions []
 	}
 
 	stats := feed.Stats()
-	result := newAttentionConditionResult("", sinceCursor, stats.NewestCursor, stats.OldestCursor)
+	result := newAttentionConditionResult("", sinceCursor, sinceCursor, stats.OldestCursor)
 
-	// Replay events since the cursor.
+	// A failed read consumes nothing. In particular, the oldest retained
+	// cursor is resync metadata, not an event the caller has inspected.
 	events, newestCursor, err := feed.Replay(sinceCursor, 1000)
-	result.NextCursor = newestCursor
 	if err != nil {
-		if cursorErr, ok := err.(*CursorExpiredError); ok {
+		var cursorErr *CursorExpiredError
+		if errors.As(err, &cursorErr) {
 			result.CursorExpired = cursorErr
 			result.OldestCursor = cursorErr.EarliestCursor
-			result.NextCursor = cursorErr.EarliestCursor
+		} else {
+			result.ReplayError = err
 		}
 		return result
 	}
+	result.NextCursor = newestCursor
 	if len(events) > 0 {
 		// Replay returns the feed's live newest cursor even when its limit
 		// truncates the returned page. The continuation must instead use the

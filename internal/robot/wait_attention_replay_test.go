@@ -1,6 +1,8 @@
 package robot
 
 import (
+	"encoding/json"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -245,4 +247,265 @@ func TestCheckAttentionConditionsWithFeed_UsesInjectedFeed(t *testing.T) {
 	if globalRes != nil && globalRes.Met {
 		t.Fatalf("global feed should not have matched: %+v", globalRes)
 	}
+}
+
+// A process-local journal is only a partial cache: another process can own
+// cursors between its entries. A SQL read outage must never acknowledge that gap.
+func TestAttentionSurfacesRejectReadOutageAndRecoverFromSameCursor(t *testing.T) {
+	store, outside := openAttentionReplayReadStores(t)
+	feed := NewAttentionFeed(AttentionFeedConfig{JournalSize: 100, RetentionPeriod: time.Hour}, WithAttentionStore(store))
+	t.Cleanup(feed.Stop)
+	first := feed.Append(attentionReplayReadEvent("already consumed", ActionabilityBackground))
+	external := appendAttentionReplayReadEvent(t, outside, attentionReplayReadEvent("external stall", ActionabilityActionRequired))
+	last := feed.Append(attentionReplayReadEvent("local stall", ActionabilityActionRequired))
+	cached, _, err := feed.journal.Replay(first.Cursor, 10)
+	if err != nil || len(cached) != 1 || cached[0].Cursor != last.Cursor || external >= last.Cursor {
+		t.Fatalf("fixture does not have a gap in its local cache: cached=%+v external=%d err=%v", cached, external, err)
+	}
+
+	restore := interruptAttentionReplayReads(t, store)
+	if output, err := GetAttention(AttentionQueryOptions{Feed: feed, Cursor: first.Cursor, Session: "proj", Profile: "operator"}); err == nil || output != nil {
+		t.Fatalf("attention query substituted partial cache for failed SQL read: output=%+v err=%v", output, err)
+	}
+	for _, tail := range []bool{false, true} {
+		cursor := first.Cursor
+		if tail {
+			cursor = 0
+		}
+		output, status := BuildEventsOutput(EventsOptions{Feed: feed, SinceCursor: cursor, Session: "proj", Limit: 10, Tail: tail})
+		if status != 500 || output.Success || output.ErrorCode != ErrCodeInternalError || len(output.Events) != 0 || output.NextCursor > cursor {
+			t.Fatalf("events tail=%t acknowledged a failed SQL read: status=%d output=%+v", tail, status, output)
+		}
+	}
+	opts := AttentionOptions{
+		Feed:         feed,
+		SinceCursor:  first.Cursor,
+		Session:      "proj",
+		Profile:      "operator",
+		Condition:    WaitConditionActionRequired,
+		Timeout:      time.Second,
+		PollInterval: time.Millisecond,
+	}
+	failed, code := captureAttentionReplayResponse(t, opts)
+	if code != 1 || failed.Success || failed.ErrorCode != ErrCodeInternalError || failed.WakeReason != "error" ||
+		failed.CursorInfo.StartCursor != first.Cursor || failed.CursorInfo.EndCursor != first.Cursor ||
+		failed.CursorInfo.NextCommand != buildAttentionNextCommand(opts, first.Cursor) {
+		t.Fatalf("attention wait hid the outage or advanced its cursor: code=%d output=%+v", code, failed)
+	}
+
+	restore()
+	query, err := GetAttention(AttentionQueryOptions{Feed: feed, Cursor: first.Cursor, Session: "proj", Profile: "operator"})
+	if err != nil || len(query.Items) != 2 || query.CursorInfo.EndCursor != last.Cursor {
+		t.Fatalf("attention query did not recover the original window: output=%+v err=%v", query, err)
+	}
+	if query.Items[0].Cursor != external || query.Items[1].Cursor != last.Cursor {
+		t.Fatalf("attention query lost the independent writer: %+v", query.Items)
+	}
+	recovered, code := captureAttentionReplayResponse(t, opts)
+	if code != 0 || !recovered.Success || recovered.TriggerEvent == nil || recovered.TriggerEvent.Cursor != external ||
+		recovered.Digest == nil || recovered.Digest.EventCount != 2 || recovered.CursorInfo.EndCursor != last.Cursor {
+		t.Fatalf("attention wait lost the independent writer after recovery: code=%d output=%+v", code, recovered)
+	}
+}
+
+func TestAttentionEmptyReplayBoundaryDoesNotConsumeLaterExternalWriter(t *testing.T) {
+	for _, surface := range []string{"query", "timeout_digest", "start_from_now"} {
+		t.Run(surface, func(t *testing.T) {
+			store, outside := openAttentionReplayReadStores(t)
+			hooked := &attentionReplayReadHookStore{Store: store}
+			var external int64
+			hooked.afterPage = func(since int64, rows []state.StoredAttentionEvent) {
+				hooked.afterPage = nil
+				if len(rows) != 0 {
+					t.Fatalf("expected empty authoritative boundary, got %+v", rows)
+				}
+				external = appendAttentionReplayReadEvent(t, outside, attentionReplayReadEvent("arrived after snapshot", ActionabilityActionRequired))
+			}
+			feed := NewAttentionFeed(AttentionFeedConfig{JournalSize: 100, RetentionPeriod: time.Hour}, WithAttentionStore(hooked))
+			t.Cleanup(feed.Stop)
+			switch surface {
+			case "query":
+				output, err := GetAttention(AttentionQueryOptions{Feed: feed, Session: "proj", Profile: "operator"})
+				if err != nil || len(output.Items) != 0 || output.CursorInfo.EndCursor != 0 ||
+					output.ReplayWindow.LatestCursor != external {
+					t.Fatalf("query promoted later metadata into its continuation: output=%+v err=%v", output, err)
+				}
+			case "timeout_digest":
+				output, code := captureAttentionReplayResponse(t, AttentionOptions{
+					Feed: feed, Session: "proj", Profile: "operator", Timeout: time.Nanosecond,
+				})
+				if code != 1 || output.ErrorCode != ErrCodeTimeout || output.Digest == nil ||
+					output.Digest.EventCount != 0 || output.CursorInfo.EndCursor != 0 || output.ReplayWindow.LatestCursor != external {
+					t.Fatalf("timeout promoted later metadata into its continuation: code=%d output=%+v", code, output)
+				}
+			case "start_from_now":
+				output, code := captureAttentionReplayResponse(t, AttentionOptions{
+					Feed:         feed,
+					SinceCursor:  -1,
+					Session:      "proj",
+					Profile:      "operator",
+					Timeout:      time.Second,
+					PollInterval: time.Millisecond,
+				})
+				if code != 0 || !output.Success || output.TriggerEvent == nil || output.TriggerEvent.Cursor != external ||
+					output.Digest == nil || output.Digest.EventCount != 1 || output.CursorInfo.StartCursor != 0 || output.CursorInfo.EndCursor != external {
+					t.Fatalf("start-from-now reanchored after the arriving event: code=%d output=%+v", code, output)
+				}
+			}
+			if external == 0 {
+				t.Fatal("fixture never committed an external event after the replay snapshot")
+			}
+			next, err := GetAttention(AttentionQueryOptions{Feed: feed, Cursor: 0, Session: "proj", Profile: "operator"})
+			if err != nil || len(next.Items) != 1 || next.Items[0].Cursor != external {
+				t.Fatalf("continuation cannot recover the post-snapshot event: output=%+v err=%v", next, err)
+			}
+		})
+	}
+}
+
+// The caller has received no digest when either a later poll or the final
+// digest read fails. Preserve the original window, including already scanned
+// background pages, and return the first read error instead of polling to timeout.
+func TestPrintAttentionReadFailurePreservesUndeliveredWindow(t *testing.T) {
+	for _, phase := range []string{"later_poll", "final_digest"} {
+		t.Run(phase, func(t *testing.T) {
+			store, outside := openAttentionReplayReadStores(t)
+			start := appendAttentionReplayReadEvent(t, outside, attentionReplayReadEvent("before wait", ActionabilityBackground))
+			level := ActionabilityBackground
+			if phase == "final_digest" {
+				level = ActionabilityActionRequired
+			}
+			appendAttentionReplayReadEvent(t, outside, attentionReplayReadEvent("not yet delivered", level))
+			hooked := &attentionReplayReadHookStore{Store: store}
+			var restore func()
+			hooked.afterPage = func(since int64, rows []state.StoredAttentionEvent) {
+				hooked.afterPage = nil
+				if since != start || len(rows) != 1 {
+					t.Fatalf("unexpected first replay: since=%d rows=%+v", since, rows)
+				}
+				restore = interruptAttentionReplayReads(t, store)
+			}
+			feed := NewAttentionFeed(AttentionFeedConfig{JournalSize: 100, RetentionPeriod: time.Hour}, WithAttentionStore(hooked))
+			t.Cleanup(feed.Stop)
+			opts := AttentionOptions{
+				Feed:            feed,
+				SinceCursor:     start,
+				Session:         "proj",
+				Profile:         "debug",
+				Condition:       WaitConditionActionRequired,
+				Timeout:         time.Second,
+				PollInterval:    time.Millisecond,
+				BackgroundLimit: 1,
+			}
+			output, code := captureAttentionReplayResponse(t, opts)
+			if code != 1 || output.Success || output.ErrorCode != ErrCodeInternalError || output.WakeReason != "error" ||
+				output.CursorInfo.StartCursor != start || output.CursorInfo.EndCursor != start ||
+				output.CursorInfo.NextCommand != buildAttentionNextCommand(opts, start) || hooked.pageReads != 2 {
+				t.Fatalf("failed %s consumed undisclosed history or hid an error: reads=%d code=%d output=%+v", phase, hooked.pageReads, code, output)
+			}
+			if restore == nil {
+				t.Fatal("fixture never interrupted the later read")
+			}
+			restore()
+			appendAttentionReplayReadEvent(t, outside, attentionReplayReadEvent("new attention", ActionabilityActionRequired))
+			opts.SinceCursor = output.CursorInfo.EndCursor
+			recovered, code := captureAttentionReplayResponse(t, opts)
+			if code != 0 || !recovered.Success || recovered.Digest == nil || recovered.Digest.EventCount != 2 {
+				t.Fatalf("retry lost the undisclosed window: code=%d output=%+v", code, recovered)
+			}
+		})
+	}
+}
+
+func openAttentionReplayReadStores(t *testing.T) (*state.Store, *state.Store) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "attention-read.db")
+	store := openFastRobotStateStore(t, path)
+	t.Cleanup(func() { _ = store.Close() })
+	outside, err := state.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = outside.Close() })
+	return store, outside
+}
+
+func attentionReplayReadEvent(summary string, level Actionability) AttentionEvent {
+	return AttentionEvent{
+		Session:       "proj",
+		Category:      EventCategoryAgent,
+		Type:          EventTypeAgentStalled,
+		Source:        "read-recovery-test",
+		Summary:       summary,
+		Actionability: level,
+		Severity:      SeverityWarning,
+	}
+}
+
+func appendAttentionReplayReadEvent(t *testing.T, store *state.Store, event AttentionEvent) int64 {
+	t.Helper()
+	row := attentionEventToStored(event, time.Hour)
+	cursor, err := store.AppendAttentionEvent(&row)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cursor
+}
+
+func interruptAttentionReplayReads(t *testing.T, store *state.Store) func() {
+	t.Helper()
+	if _, err := store.DB().Exec("ALTER TABLE attention_events RENAME TO attention_events_read_outage"); err != nil {
+		t.Fatal(err)
+	}
+	restored := false
+	restore := func() {
+		t.Helper()
+		if restored {
+			return
+		}
+		if _, err := store.DB().Exec("ALTER TABLE attention_events_read_outage RENAME TO attention_events"); err != nil {
+			t.Fatal(err)
+		}
+		restored = true
+	}
+	t.Cleanup(restore)
+	return restore
+}
+
+func captureAttentionReplayResponse(t *testing.T, opts AttentionOptions) (AttentionResponse, int) {
+	t.Helper()
+	previousFormat := GetOutputFormat()
+	SetOutputFormat(FormatJSON)
+	defer SetOutputFormat(previousFormat)
+	var code int
+	output, err := captureStdout(t, func() error {
+		code = PrintAttention(opts)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var response AttentionResponse
+	if err := json.Unmarshal([]byte(output), &response); err != nil {
+		t.Fatalf("attention response was not JSON: %v\n%s", err, output)
+	}
+	return response, code
+}
+
+// The hook executes after the real transaction has obtained its snapshot.
+// An independent connection can then commit an arrival or interrupt the next
+// read without changing the page that was already observed.
+type attentionReplayReadHookStore struct {
+	*state.Store
+	afterPage func(int64, []state.StoredAttentionEvent)
+	pageReads int
+}
+
+func (s *attentionReplayReadHookStore) ReadAttentionStreamPage(since int64, limit int) (state.AttentionReplayWindow, []state.StoredAttentionEvent, error) {
+	s.pageReads++
+	window, rows, err := s.Store.ReadAttentionStreamPage(since, limit)
+	if err == nil && s.afterPage != nil {
+		s.afterPage(since, rows)
+	}
+	return window, rows, err
 }

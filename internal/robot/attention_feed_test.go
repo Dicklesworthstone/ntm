@@ -2420,55 +2420,73 @@ func TestAttentionFeed_ReplayForStreamReadsExternalRowsDespiteAllocatorAdvance(t
 	}
 }
 
-func TestAttentionFeed_ReplayForStreamDoesNotFallBackOnReadFailure(t *testing.T) {
+func TestAttentionFeed_ReplayDoesNotFallBackOnReadFailure(t *testing.T) {
 	t.Parallel()
-	for _, failure := range []string{"window", "rows"} {
-		t.Run(failure, func(t *testing.T) {
-			store := &streamReplayAttentionStore{stubAttentionStore: newStubAttentionStore()}
-			store.seed("baseline")
-			feed := NewAttentionFeed(AttentionFeedConfig{JournalSize: 100, RetentionPeriod: time.Hour}, WithAttentionStore(store))
-			t.Cleanup(feed.Stop)
-			local := feed.Append(AttentionEvent{Summary: "local event"})
-			store.seed("external event")
-			before := feed.Stats().NewestCursor
-			wantErr := errors.New("injected durable read failure")
-			if failure == "window" {
-				store.windowErr = wantErr
-			} else {
-				store.rowsErr = wantErr
+	for _, mode := range []string{"query", "stream"} {
+		for _, atomicPage := range []bool{true, false} {
+			for _, failure := range []string{"window", "rows"} {
+				t.Run(fmt.Sprintf("%s/atomic=%t/%s", mode, atomicPage, failure), func(t *testing.T) {
+					store := &streamReplayAttentionStore{stubAttentionStore: newStubAttentionStore()}
+					store.seed("baseline")
+					store.seed("external before local")
+					var replayStore AttentionStore = store
+					if !atomicPage {
+						// Expose only the required interface, without the optional
+						// atomic page capability implemented by the real SQLite store.
+						replayStore = struct{ AttentionStore }{store}
+					}
+					feed := NewAttentionFeed(AttentionFeedConfig{JournalSize: 100, RetentionPeriod: time.Hour}, WithAttentionStore(replayStore))
+					t.Cleanup(feed.Stop)
+					local := feed.Append(AttentionEvent{Summary: "local event"})
+					store.seed("external after local")
+					before := feed.Stats().NewestCursor
+					replay := feed.Replay
+					if mode == "stream" {
+						replay = feed.ReplayForStream
+					}
+					wantErr := errors.New("injected durable read failure")
+					if failure == "window" {
+						store.windowErr = wantErr
+					} else {
+						store.rowsErr = wantErr
+					}
+					events, head, err := replay(1, 10)
+					if !errors.Is(err, wantErr) || len(events) != 0 || head != 0 {
+						t.Fatalf("failed read returned progress: events=%+v head=%d err=%v", events, head, err)
+					}
+					if feed.CurrentCursor() != before || store.gcCalls != 0 {
+						t.Fatalf("failed read changed cursor or ran GC: cursor=%d gc=%d", feed.CurrentCursor(), store.gcCalls)
+					}
+					// The local journal has only cursor 3. Returning it as a successful
+					// page would permanently skip the external event at cursor 2.
+					store.windowErr, store.rowsErr = nil, nil
+					for range 3 {
+						events, head, err := replay(1, 10)
+						if err != nil || len(events) != 3 || events[0].Summary != "external before local" || events[1].Cursor != local.Cursor || events[2].Summary != "external after local" || head != before {
+							t.Fatalf("retry lost the durable prefix: %+v head=%d err=%v", events, head, err)
+						}
+					}
+					wantGC := 3
+					if mode == "stream" {
+						wantGC = 0
+					}
+					if store.gcCalls != wantGC {
+						t.Fatalf("GC calls=%d, want %d", store.gcCalls, wantGC)
+					}
+					wantPages := 0
+					if atomicPage {
+						wantPages = 4
+					}
+					if store.pageCalls != wantPages {
+						t.Fatalf("atomic reader calls=%d, want %d", store.pageCalls, wantPages)
+					}
+				})
 			}
-			events, head, err := feed.ReplayForStream(1, 10)
-			if !errors.Is(err, wantErr) || len(events) != 0 || head != 0 {
-				t.Fatalf("failed strict read returned progress: events=%+v head=%d err=%v", events, head, err)
-			}
-			if feed.CurrentCursor() != before || store.gcCalls != 0 {
-				t.Fatalf("strict read changed cursor or ran GC: cursor=%d gc=%d", feed.CurrentCursor(), store.gcCalls)
-			}
-			if failure == "window" {
-				// Ordinary snapshot/query replay keeps its existing local fallback.
-				events, _, err := feed.Replay(1, 10)
-				if err != nil || len(events) != 1 || events[0].Cursor != local.Cursor {
-					t.Fatalf("ordinary Replay fallback changed: %+v err=%v", events, err)
-				}
-			}
-			store.windowErr, store.rowsErr = nil, nil
-			for range 3 {
-				events, head, err := feed.ReplayForStream(1, 10)
-				if err != nil || len(events) != 2 || events[0].Cursor != local.Cursor || events[1].Summary != "external event" || head != before {
-					t.Fatalf("retry lost the durable prefix: %+v head=%d err=%v", events, head, err)
-				}
-			}
-			if store.gcCalls != 0 {
-				t.Fatalf("stream polling ran GC %d times", store.gcCalls)
-			}
-			if store.pageCalls != 4 {
-				t.Fatalf("failure and recovery did not use the atomic reader: calls=%d", store.pageCalls)
-			}
-		})
+		}
 	}
 }
 
-func TestAttentionFeed_ReplayForStreamSelectsAtomicStorePage(t *testing.T) {
+func TestAttentionFeed_ReplaySelectsAtomicStorePage(t *testing.T) {
 	t.Parallel()
 	store := &atomicOnlyAttentionStore{Store: newTestAttentionStore(t)}
 	feed := NewAttentionFeed(AttentionFeedConfig{JournalSize: 100, RetentionPeriod: time.Hour}, WithAttentionStore(store))
@@ -2479,17 +2497,19 @@ func TestAttentionFeed_ReplayForStreamSelectsAtomicStorePage(t *testing.T) {
 	}
 	// Both legacy split-read methods refuse. The embedded real Store's atomic
 	// method must supply rows and a start-now boundary without calling either.
-	events, head, err := feed.ReplayForStream(0, 10)
-	if err != nil || len(events) != 1 || events[0].Cursor != appended.Cursor || head != appended.Cursor {
-		t.Fatalf("strict replay did not select the atomic page: %+v head=%d err=%v", events, head, err)
-	}
-	events, head, err = feed.ReplayForStream(-1, 10)
-	if err != nil || len(events) != 0 || head != appended.Cursor {
-		t.Fatalf("strict boundary did not select the atomic page: %+v head=%d err=%v", events, head, err)
+	for _, replay := range []func(int64, int) ([]AttentionEvent, int64, error){feed.Replay, feed.ReplayForStream} {
+		events, head, err := replay(0, 10)
+		if err != nil || len(events) != 1 || events[0].Cursor != appended.Cursor || head != appended.Cursor {
+			t.Fatalf("replay did not select the atomic page: %+v head=%d err=%v", events, head, err)
+		}
+		events, head, err = replay(-1, 10)
+		if err != nil || len(events) != 0 || head != appended.Cursor {
+			t.Fatalf("boundary did not select the atomic page: %+v head=%d err=%v", events, head, err)
+		}
 	}
 }
 
-func TestAttentionFeed_ReplayForStreamRejectsConflictingEphemeralTail(t *testing.T) {
+func TestAttentionFeed_ReplayRejectsConflictingEphemeralTail(t *testing.T) {
 	t.Parallel()
 	store := newStubAttentionStore()
 	store.seed("persisted")
@@ -2508,11 +2528,132 @@ func TestAttentionFeed_ReplayForStreamRejectsConflictingEphemeralTail(t *testing
 	if fallback.Cursor != 2 || feed.ephemeralFromCursor.Load() != 2 {
 		t.Fatalf("journal-only fixture did not diverge: %+v", fallback)
 	}
-	for _, since := range []int64{-1, 0, 1, 2} {
-		events, head, err := feed.ReplayForStream(since, 10)
-		if !errors.Is(err, ErrAttentionDurabilityLost) || len(events) != 0 || head != 0 {
-			t.Fatalf("strict replay merged conflicting cursor spaces after %d: %+v head=%d err=%v", since, events, head, err)
+	for _, replay := range []func(int64, int) ([]AttentionEvent, int64, error){feed.Replay, feed.ReplayForStream} {
+		for _, since := range []int64{-1, 0, 1, 2} {
+			events, head, err := replay(since, 10)
+			if !errors.Is(err, ErrAttentionDurabilityLost) || len(events) != 0 || head != 0 {
+				t.Fatalf("replay merged conflicting cursor spaces after %d: %+v head=%d err=%v", since, events, head, err)
+			}
 		}
+	}
+	if events, head, err := feed.ReplayRecent(10, ""); !errors.Is(err, ErrAttentionDurabilityLost) || len(events) != 0 || head != 0 {
+		t.Fatalf("recent replay merged conflicting cursor spaces: %+v head=%d err=%v", events, head, err)
+	}
+}
+
+func TestAttentionFeed_ReplayRecentDoesNotFallBackOnReadFailure(t *testing.T) {
+	t.Parallel()
+	for _, nativeRecent := range []bool{true, false} {
+		for _, failure := range []string{"window", "rows"} {
+			t.Run(fmt.Sprintf("native=%t/%s", nativeRecent, failure), func(t *testing.T) {
+				store := &recentReadFailureAttentionStore{Store: newTestAttentionStore(t)}
+				var replayStore AttentionStore = store
+				if !nativeRecent {
+					replayStore = struct{ AttentionStore }{store}
+				}
+				feed := NewAttentionFeed(AttentionFeedConfig{JournalSize: 100, RetentionPeriod: time.Hour}, WithAttentionStore(replayStore))
+				t.Cleanup(feed.Stop)
+				appendExternal := func(summary string) int64 {
+					t.Helper()
+					event := attentionEventToStored(AttentionEvent{
+						Ts: time.Now().UTC().Format(time.RFC3339Nano), Session: "proj",
+						Category: EventCategoryAgent, Type: EventTypeAgentStalled,
+						Source: "external", Summary: summary,
+						Actionability: ActionabilityActionRequired, Severity: SeverityWarning,
+					}, time.Hour)
+					cursor, err := store.Store.AppendAttentionEvent(&event)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return cursor
+				}
+				first := appendExternal("external before local")
+				local := feed.Append(AttentionEvent{Session: "proj", Summary: "local event"})
+				last := appendExternal("external after local")
+				before := feed.Stats().NewestCursor
+				wantErr := errors.New("injected recent replay failure")
+				if failure == "window" {
+					store.windowErr = wantErr
+				} else {
+					store.rowsErr = wantErr
+				}
+				events, head, err := feed.ReplayRecent(10, "proj")
+				if !errors.Is(err, wantErr) || len(events) != 0 || head != 0 {
+					t.Fatalf("failed recent replay returned progress: events=%+v head=%d err=%v", events, head, err)
+				}
+				if feed.CurrentCursor() != before || store.gcCalls != 0 {
+					t.Fatalf("failed recent replay changed cursor or ran GC: cursor=%d gc=%d", feed.CurrentCursor(), store.gcCalls)
+				}
+				store.windowErr, store.rowsErr = nil, nil
+				events, head, err = feed.ReplayRecent(10, "proj")
+				if err != nil || len(events) != 3 || events[0].Cursor != first || events[1].Cursor != local.Cursor || events[2].Cursor != last || head != last {
+					t.Fatalf("recent replay recovery lost external rows: events=%+v head=%d err=%v", events, head, err)
+				}
+				if store.gcCalls != 1 {
+					t.Fatalf("successful recent replay GC calls=%d, want 1", store.gcCalls)
+				}
+			})
+		}
+	}
+}
+
+func TestAttentionFeed_ReplayBoundaryExcludesLaterAllocatorAdvance(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"query", "stream", "query_start_now", "stream_start_now", "recent"} {
+		t.Run(mode, func(t *testing.T) {
+			store := &boundaryAdvanceAttentionStore{Store: newTestAttentionStore(t)}
+			feed := NewAttentionFeed(AttentionFeedConfig{JournalSize: 100, RetentionPeriod: time.Hour}, WithAttentionStore(store))
+			t.Cleanup(feed.Stop)
+			baseline, err := feed.AppendDurable(AttentionEvent{Summary: "baseline"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var later int64
+			store.afterRead = func() {
+				event := attentionEventToStored(AttentionEvent{
+					Ts: time.Now().UTC().Format(time.RFC3339Nano), Summary: "committed after snapshot",
+				}, time.Hour)
+				var err error
+				later, err = store.Store.AppendAttentionEvent(&event)
+				if err != nil {
+					t.Fatal(err)
+				}
+				// This is the metadata-reading part of Stats. Model its durable
+				// head advancing after the event page's SQLite snapshot, before
+				// the replay method chooses the continuation it will return.
+				if _, err := feed.storeBackedStats(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			since := baseline.Cursor
+			if strings.HasSuffix(mode, "_start_now") {
+				since = -1
+			}
+			var events []AttentionEvent
+			var head int64
+			switch mode {
+			case "query", "query_start_now":
+				events, head, err = feed.Replay(since, 10)
+			case "stream", "stream_start_now":
+				events, head, err = feed.ReplayForStream(since, 10)
+			case "recent":
+				events, head, err = feed.ReplayRecent(10, "")
+			}
+			wantCount := 0
+			if mode == "recent" {
+				wantCount = 1
+			}
+			if err != nil || len(events) != wantCount || head != baseline.Cursor {
+				t.Fatalf("replay promoted a post-snapshot cursor: events=%+v head=%d err=%v; want head %d", events, head, err, baseline.Cursor)
+			}
+			if later <= baseline.Cursor || feed.CurrentCursor() != later {
+				t.Fatalf("fixture did not advance the cached watermark: later=%d current=%d baseline=%d", later, feed.CurrentCursor(), baseline.Cursor)
+			}
+			events, nextHead, err := feed.Replay(head, 10)
+			if err != nil || len(events) != 1 || events[0].Cursor != later || nextHead != later {
+				t.Fatalf("continuation skipped the concurrent commit: events=%+v head=%d err=%v", events, nextHead, err)
+			}
+		})
 	}
 }
 
@@ -3590,6 +3731,68 @@ func (s *streamReplayAttentionStore) GetAttentionEventsSince(sinceCursor int64, 
 func (s *streamReplayAttentionStore) GCExpiredEvents() (int64, error) {
 	s.gcCalls++
 	return s.stubAttentionStore.GCExpiredEvents()
+}
+
+type recentReadFailureAttentionStore struct {
+	*state.Store
+	windowErr error
+	rowsErr   error
+	gcCalls   int
+}
+
+func (s *recentReadFailureAttentionStore) GetAttentionReplayWindow() (state.AttentionReplayWindow, error) {
+	if s.windowErr != nil {
+		return state.AttentionReplayWindow{}, s.windowErr
+	}
+	return s.Store.GetAttentionReplayWindow()
+}
+
+func (s *recentReadFailureAttentionStore) GetRecentAttentionEvents(limit int, session, project string) ([]state.StoredAttentionEvent, error) {
+	if s.rowsErr != nil {
+		return nil, s.rowsErr
+	}
+	return s.Store.GetRecentAttentionEvents(limit, session, project)
+}
+
+func (s *recentReadFailureAttentionStore) GetAttentionEventsSince(since int64, limit int) ([]state.StoredAttentionEvent, error) {
+	if s.rowsErr != nil {
+		return nil, s.rowsErr
+	}
+	return s.Store.GetAttentionEventsSince(since, limit)
+}
+
+func (s *recentReadFailureAttentionStore) GCExpiredEvents() (int64, error) {
+	s.gcCalls++
+	return s.Store.GCExpiredEvents()
+}
+
+type boundaryAdvanceAttentionStore struct {
+	*state.Store
+	afterRead func()
+}
+
+func (s *boundaryAdvanceAttentionStore) advanceAfterRead() {
+	if s.afterRead != nil {
+		advance := s.afterRead
+		s.afterRead = nil
+		advance()
+	}
+}
+
+func (s *boundaryAdvanceAttentionStore) ReadAttentionStreamPage(since int64, limit int) (state.AttentionReplayWindow, []state.StoredAttentionEvent, error) {
+	window, events, err := s.Store.ReadAttentionStreamPage(since, limit)
+	if err == nil {
+		s.advanceAfterRead()
+	}
+	return window, events, err
+}
+
+func (s *boundaryAdvanceAttentionStore) GetRecentAttentionEvents(limit int, session, project string) ([]state.StoredAttentionEvent, error) {
+	events, err := s.Store.GetRecentAttentionEvents(limit, session, project)
+	if err == nil {
+		s.advanceAfterRead()
+	}
+	return events, err
 }
 
 type atomicOnlyAttentionStore struct {

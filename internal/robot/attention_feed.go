@@ -1512,12 +1512,16 @@ func (f *AttentionFeed) drainPendingEvents() {
 // Replay returns events since the given cursor.
 // Use cursor=0 to get all available events.
 // Use cursor=-1 to get no events and just the current cursor.
-// When a store is configured, replays from SQLite for durable cursor semantics.
+// Store-backed replay uses the same authoritative source and failure semantics
+// as streaming. A partial resident journal cannot establish a safe continuation.
 func (f *AttentionFeed) Replay(sinceCursor int64, limit int) ([]AttentionEvent, int64, error) {
-	if f.store != nil {
-		return f.replayFromStore(sinceCursor, limit)
+	events, newestCursor, err := f.ReplayForStream(sinceCursor, limit)
+	if err == nil && f.store != nil && sinceCursor != -1 {
+		// Ordinary queries retain opportunistic cleanup after the page and its
+		// boundary have been read. Stream polling itself remains read-only.
+		_, _ = f.store.GCExpiredEvents()
 	}
-	return f.journal.Replay(sinceCursor, limit)
+	return events, newestCursor, err
 }
 
 // ReplayForStream reads the authoritative replay source for a resumable stream.
@@ -1530,14 +1534,14 @@ func (f *AttentionFeed) ReplayForStream(sinceCursor int64, limit int) ([]Attenti
 		return f.journal.Replay(sinceCursor, limit)
 	}
 
-	// Keep a failed local append from crossing into journal-only mode while
-	// this read is establishing a durable replay boundary.
+	// Reject an already-diverged legacy feed before establishing a durable
+	// replay boundary. Queued writes do not allocate cursors or enter replay.
 	f.appendMu.Lock()
 	defer f.appendMu.Unlock()
 	if f.ephemeralFromCursor.Load() != 0 {
 		return nil, 0, ErrAttentionDurabilityLost
 	}
-	return f.replayFromStoreMode(sinceCursor, limit, true)
+	return f.replayFromStore(sinceCursor, limit)
 }
 
 // ReplayRecent returns up to limit newest non-expired attention events in
@@ -1551,60 +1555,52 @@ func (f *AttentionFeed) ReplayRecent(limit int, session string) ([]AttentionEven
 	session = strings.TrimSpace(session)
 	scope := f.Scope(session)
 	if f.store != nil {
+		f.appendMu.Lock()
+		defer f.appendMu.Unlock()
+		if f.ephemeralFromCursor.Load() != 0 {
+			return nil, 0, ErrAttentionDurabilityLost
+		}
 		type recentAttentionStore interface {
 			GetRecentAttentionEvents(limit int, sessionName, projectDir string) ([]state.StoredAttentionEvent, error)
 		}
 		window, err := f.store.GetAttentionReplayWindow()
-		if err == nil {
-			_, _ = f.store.GCExpiredEvents()
-			var (
-				storedAsc []state.StoredAttentionEvent
-				queryErr  error
-			)
-			if rs, ok := f.store.(recentAttentionStore); ok {
-				storedDesc, err := rs.GetRecentAttentionEvents(limit, session, scope.ProjectDir)
-				queryErr = err
-				if queryErr == nil {
-					for i, j := 0, len(storedDesc)-1; i < j; i, j = i+1, j-1 {
-						storedDesc[i], storedDesc[j] = storedDesc[j], storedDesc[i]
-					}
-					storedAsc = storedDesc
-				}
-			} else {
-				allStored, err := f.store.GetAttentionEventsSince(0, maxInt(window.EventCount, limit))
-				queryErr = err
-				if queryErr == nil {
-					for _, ev := range allStored {
-						if !scope.Matches(attentionEventFromStored(ev)) {
-							continue
-						}
-						storedAsc = append(storedAsc, ev)
-					}
-					if len(storedAsc) > limit {
-						storedAsc = storedAsc[len(storedAsc)-limit:]
-					}
-				}
-			}
-			if queryErr != nil {
-				return nil, 0, fmt.Errorf("replay recent attention events from store: %w", queryErr)
-			}
-			events := f.hydrateStoredAttentionEvents(storedAsc)
-			newestCursor := maxCursor(window.NewestCursor, f.cursor.Current())
-			if tailStart := f.ephemeralFromCursor.Load(); tailStart > 0 {
-				tail, journalCursor := f.journal.ReplayRecent(tailStart, limit, scope)
-				if len(tail) > 0 {
-					events = append(events, f.hydrateReplayEvents(tail)...)
-					if len(events) > limit {
-						events = events[len(events)-limit:]
-					}
-					newestCursor = maxCursor(newestCursor, journalCursor)
-				}
-			}
-			if len(events) > 0 && events[len(events)-1].Cursor > newestCursor {
-				newestCursor = events[len(events)-1].Cursor
-			}
-			return events, newestCursor, nil
+		if err != nil {
+			return nil, 0, fmt.Errorf("read recent attention replay window from store: %w", err)
 		}
+		var (
+			storedAsc []state.StoredAttentionEvent
+			queryErr  error
+		)
+		if rs, ok := f.store.(recentAttentionStore); ok {
+			storedDesc, err := rs.GetRecentAttentionEvents(limit, session, scope.ProjectDir)
+			queryErr = err
+			if queryErr == nil {
+				for i, j := 0, len(storedDesc)-1; i < j; i, j = i+1, j-1 {
+					storedDesc[i], storedDesc[j] = storedDesc[j], storedDesc[i]
+				}
+				storedAsc = storedDesc
+			}
+		} else {
+			allStored, err := f.store.GetAttentionEventsSince(0, maxInt(window.EventCount, limit))
+			queryErr = err
+			if queryErr == nil {
+				for _, ev := range allStored {
+					if !scope.Matches(attentionEventFromStored(ev)) {
+						continue
+					}
+					storedAsc = append(storedAsc, ev)
+				}
+				if len(storedAsc) > limit {
+					storedAsc = storedAsc[len(storedAsc)-limit:]
+				}
+			}
+		}
+		if queryErr != nil {
+			return nil, 0, fmt.Errorf("replay recent attention events from store: %w", queryErr)
+		}
+		events := f.hydrateStoredAttentionEvents(storedAsc)
+		_, _ = f.store.GCExpiredEvents()
+		return events, maxStoredAttentionCursor(storedAsc, window.NewestCursor), nil
 	}
 
 	recent, newestCursor := f.journal.ReplayRecent(0, limit, scope)
@@ -1742,7 +1738,9 @@ func (f *AttentionFeed) ReconstructAsOf(timestamp time.Time, limit int) ([]Atten
 	return events, meta, nil
 }
 
-// CurrentCursor returns the most recently allocated cursor.
+// CurrentCursor returns the cached observed cursor watermark. It may lag an
+// external writer or include rows absent from the resident journal. Use Replay
+// or ReplayForStream to establish a resumable durable boundary and handle errors.
 func (f *AttentionFeed) CurrentCursor() int64 {
 	return f.cursor.Current()
 }
@@ -4085,46 +4083,29 @@ func (f *AttentionFeed) syncCursorFromStore() {
 
 // replayFromStore reads events from SQLite with cursor expiration handling.
 func (f *AttentionFeed) replayFromStore(sinceCursor int64, limit int) ([]AttentionEvent, int64, error) {
-	return f.replayFromStoreMode(sinceCursor, limit, false)
-}
-
-func (f *AttentionFeed) replayFromStoreMode(sinceCursor int64, limit int, strict bool) ([]AttentionEvent, int64, error) {
 	var (
 		window       state.AttentionReplayWindow
 		storedEvents []state.StoredAttentionEvent
 		err          error
 		atomicPage   bool
 	)
-	if strict {
-		type streamPageStore interface {
-			ReadAttentionStreamPage(int64, int) (state.AttentionReplayWindow, []state.StoredAttentionEvent, error)
-		}
-		if store, ok := f.store.(streamPageStore); ok {
-			window, storedEvents, err = store.ReadAttentionStreamPage(sinceCursor, limit)
-			atomicPage = true
-		}
+	type streamPageStore interface {
+		ReadAttentionStreamPage(int64, int) (state.AttentionReplayWindow, []state.StoredAttentionEvent, error)
+	}
+	if store, ok := f.store.(streamPageStore); ok {
+		window, storedEvents, err = store.ReadAttentionStreamPage(sinceCursor, limit)
+		atomicPage = true
 	}
 	if !atomicPage {
 		window, err = f.store.GetAttentionReplayWindow()
 	}
 	if err != nil {
-		if strict {
-			return nil, 0, fmt.Errorf("read attention stream from store: %w", err)
-		}
-		// Fallback to in-memory journal
-		events, newestCursor, replayErr := f.journal.Replay(sinceCursor, limit)
-		if replayErr != nil {
-			return nil, 0, replayErr
-		}
-		return f.hydrateReplayEvents(events), newestCursor, nil
+		return nil, 0, fmt.Errorf("read attention replay from store: %w", err)
 	}
 
 	// Handle cursor=-1 (start from now)
 	if sinceCursor == -1 {
-		if strict {
-			return []AttentionEvent{}, window.NewestCursor, nil
-		}
-		return []AttentionEvent{}, maxCursor(window.NewestCursor, f.cursor.Current()), nil
+		return []AttentionEvent{}, window.NewestCursor, nil
 	}
 
 	if limit <= 0 {
@@ -4144,12 +4125,6 @@ func (f *AttentionFeed) replayFromStoreMode(sinceCursor int64, limit int, strict
 		}
 	}
 
-	// Continuous stream polling is read-only; ordinary replay retains its
-	// existing opportunistic cleanup behavior.
-	if !strict {
-		_, _ = f.store.GCExpiredEvents()
-	}
-
 	if !atomicPage {
 		storedEvents, err = f.store.GetAttentionEventsSince(sinceCursor, limit)
 		if err != nil {
@@ -4157,27 +4132,10 @@ func (f *AttentionFeed) replayFromStoreMode(sinceCursor int64, limit int, strict
 		}
 	}
 	events := f.hydrateStoredAttentionEvents(storedEvents)
-	if strict {
-		// SQLite provides an atomic page. Other store implementations may still
-		// read metadata and rows separately, so never report a head below a row
-		// just read. The allocator is not evidence of durable stream progress.
-		return events, maxStoredAttentionCursor(storedEvents, window.NewestCursor), nil
-	}
-
-	if tailStart := f.ephemeralFromCursor.Load(); tailStart > 0 && len(events) < limit {
-		journalSince := sinceCursor
-		if journalSince < tailStart-1 {
-			journalSince = tailStart - 1
-		}
-		tail, journalCursor, err := f.journal.Replay(journalSince, limit-len(events))
-		if err != nil {
-			return nil, 0, err
-		}
-		events = append(events, f.hydrateReplayEvents(tail)...)
-		return events, maxCursor(window.NewestCursor, journalCursor), nil
-	}
-
-	return events, maxCursor(window.NewestCursor, f.cursor.Current()), nil
+	// SQLite provides an atomic page. Other store implementations may still
+	// read metadata and rows separately, so never report a head below a row
+	// just read. The allocator is not evidence of durable replay progress.
+	return events, maxStoredAttentionCursor(storedEvents, window.NewestCursor), nil
 }
 
 func (f *AttentionFeed) hydrateStoredAttentionEvents(storedEvents []state.StoredAttentionEvent) []AttentionEvent {
