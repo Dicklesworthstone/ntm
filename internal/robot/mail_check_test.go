@@ -489,6 +489,13 @@ func TestGetMailCheck_UsesFullInboxWindowForCounts(t *testing.T) {
 			if limit < len(messages) {
 				messages = messages[:limit]
 			}
+			// Rust Agent Mail marks returned messages read unless explicitly
+			// asked to peek. Model that response for both the page and count fetch.
+			if args["mark_read"] != false {
+				for i, message := range messages {
+					allMessages[i] = strings.Replace(message, `"kind":"to"`, `"kind":"to","read_ts":"2026-01-26T00:00:00Z"`, 1)
+				}
+			}
 			_ = json.NewEncoder(w).Encode(agentmail.JSONRPCResponse{JSONRPC: "2.0", ID: req.ID, Result: json.RawMessage(`{"result":[` + strings.Join(messages, ",") + `]}`)})
 		default:
 			t.Fatalf("unexpected tool name: %v", params["name"])

@@ -43,21 +43,21 @@ type reservationResourceRow struct {
 	ReleasedTS  *FlexTime `json:"released_ts,omitempty"`
 }
 
-func reservationResourceText(raw json.RawMessage) ([]byte, error) {
+func resourceJSONText(raw json.RawMessage, label string) ([]byte, error) {
 	var envelope struct {
 		Contents []struct {
 			Text string `json:"text"`
 		} `json:"contents"`
 	}
 	if err := json.Unmarshal(raw, &envelope); err != nil {
-		return nil, fmt.Errorf("decode reservation resource envelope: %w", err)
+		return nil, fmt.Errorf("decode %s resource envelope: %w", label, err)
 	}
 	if len(envelope.Contents) != 1 {
-		return nil, fmt.Errorf("reservation resource requires one content item, got %d", len(envelope.Contents))
+		return nil, fmt.Errorf("%s resource requires one content item, got %d", label, len(envelope.Contents))
 	}
 	text := bytes.TrimSpace([]byte(envelope.Contents[0].Text))
 	if len(text) == 0 || bytes.Equal(text, []byte("null")) {
-		return nil, fmt.Errorf("reservation resource returned no data; an explicit JSON value is required")
+		return nil, fmt.Errorf("%s resource returned no data; an explicit JSON value is required", label)
 	}
 	return text, nil
 }
@@ -78,7 +78,7 @@ func (c *Client) readReservationProject(ctx context.Context, projectKey string) 
 		}
 		return nil, fmt.Errorf("read reservation project identity: %w", err)
 	}
-	text, err := reservationResourceText(raw)
+	text, err := resourceJSONText(raw, "reservation")
 	if err != nil {
 		return nil, err
 	}
@@ -142,7 +142,7 @@ func (c *Client) readReservationPages(ctx context.Context, projectKey, agentName
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		text, err := reservationResourceText(raw)
+		text, err := resourceJSONText(raw, "reservation")
 		if err != nil {
 			return nil, err
 		}

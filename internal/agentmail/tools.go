@@ -133,7 +133,7 @@ func attachPaneBinding(args map[string]interface{}, paneID string) {
 // pane binding, so such a rejection is retried once without it.
 func (c *Client) callRegistrationTool(ctx context.Context, toolName string, args map[string]interface{}) (json.RawMessage, error) {
 	result, err := c.callToolWithBusyRetry(ctx, toolName, args, 3*time.Second, busyMaxRetries())
-	if err == nil || !paneBindingUnsupported(err) {
+	if err == nil || !toolArgumentUnsupported(err, "pane_id") {
 		return result, err
 	}
 	if _, bound := args["pane_id"]; !bound {
@@ -143,15 +143,14 @@ func (c *Client) callRegistrationTool(ctx context.Context, toolName string, args
 	return c.callToolWithBusyRetry(ctx, toolName, args, 3*time.Second, busyMaxRetries())
 }
 
-// paneBindingUnsupported reports whether a registration failed because the
-// server does not accept the pane_id argument at all.
-func paneBindingUnsupported(err error) bool {
+// toolArgumentUnsupported recognizes an explicit tool argument rejection.
+func toolArgumentUnsupported(err error, field string) bool {
 	var rejection *ToolRejectionError
 	if !errors.As(err, &rejection) {
 		return false
 	}
 	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "pane_id") &&
+	return strings.Contains(msg, field) &&
 		(strings.Contains(msg, "unexpected keyword") || strings.Contains(msg, "unexpected argument") ||
 			strings.Contains(msg, "unknown argument") || strings.Contains(msg, "unknown field"))
 }
@@ -318,11 +317,13 @@ func (c *Client) ReplyMessage(ctx context.Context, opts ReplyMessageOptions) (*M
 	return &msg, nil
 }
 
-// FetchInbox retrieves inbox messages for an agent.
+// FetchInbox inspects messages. Read receipts are written by MarkMessageRead
+// or AcknowledgeMessage, never as a side effect of polling a pane or dashboard.
 func (c *Client) FetchInbox(ctx context.Context, opts FetchInboxOptions) ([]InboxMessage, error) {
 	args := map[string]interface{}{
 		"project_key": opts.ProjectKey,
 		"agent_name":  opts.AgentName,
+		"mark_read":   false,
 	}
 	if opts.UrgentOnly {
 		args["urgent_only"] = true
@@ -339,6 +340,11 @@ func (c *Client) FetchInbox(ctx context.Context, opts FetchInboxOptions) ([]Inbo
 
 	c.attachRegistrationToken(args)
 	result, err := c.callTool(ctx, "fetch_inbox", args)
+	if err != nil && toolArgumentUnsupported(err, "mark_read") {
+		// The Python server rejects the Rust peek option. Its inbox resource
+		// preserves read state and leaves notification signals in place.
+		return c.readInboxResource(ctx, opts)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -369,6 +375,48 @@ func (c *Client) FetchInbox(ctx context.Context, opts FetchInboxOptions) ([]Inbo
 		return nil, NewAPIError("fetch_inbox", 0, fmt.Errorf("unexpected response shape: %w", err))
 	}
 	return messages, nil
+}
+
+func (c *Client) readInboxResource(ctx context.Context, opts FetchInboxOptions) ([]InboxMessage, error) {
+	query := url.Values{"project": {opts.ProjectKey}, "format": {"json"}}
+	if opts.Limit > 0 {
+		query.Set("limit", fmt.Sprint(opts.Limit))
+	}
+	if opts.SinceTS != nil {
+		query.Set("since_ts", opts.SinceTS.Format(time.RFC3339))
+	}
+	if opts.UrgentOnly {
+		query.Set("urgent_only", "true")
+	}
+	if opts.IncludeBodies {
+		query.Set("include_bodies", "true")
+	}
+	token := c.RegistrationToken(opts.ProjectKey, opts.AgentName)
+	if token != "" {
+		query.Set("agent_token", token)
+	}
+	raw, err := c.ReadResource(ctx, "resource://inbox/"+url.PathEscape(opts.AgentName)+"?"+query.Encode())
+	if err != nil {
+		// A server error can echo the resource URI, including its credential.
+		if token != "" && (strings.Contains(err.Error(), token) || strings.Contains(err.Error(), url.QueryEscape(token))) {
+			return nil, errors.New("authenticated inbox resource read failed")
+		}
+		return nil, err
+	}
+	text, err := resourceJSONText(raw, "inbox")
+	if err != nil {
+		return nil, err
+	}
+	var inbox struct {
+		Messages []InboxMessage `json:"messages"`
+	}
+	if err := json.Unmarshal(text, &inbox); err != nil {
+		return nil, fmt.Errorf("decode inbox resource: %w", err)
+	}
+	if inbox.Messages == nil {
+		return nil, errors.New("inbox resource requires a messages array")
+	}
+	return inbox.Messages, nil
 }
 
 // MarkMessageRead marks a message as read for an agent.
@@ -1158,38 +1206,33 @@ func (c *Client) ListProjectAgents(ctx context.Context, projectKey string) ([]Ag
 		return nil, err
 	}
 
-	// MCP Resources Read result structure:
-	// { "contents": [ { "uri": "...", "mimeType": "...", "text": "..." } ] }
-	var resourceResp struct {
-		Contents []struct {
-			Text string `json:"text"`
-		} `json:"contents"`
-	}
-
-	if err := json.Unmarshal(result, &resourceResp); err != nil {
+	text, err := resourceJSONText(result, "agent roster")
+	if err != nil {
 		return nil, NewAPIError("list_agents", 0, err)
 	}
 
-	if len(resourceResp.Contents) == 0 {
-		return []Agent{}, nil
+	// Both server formats carry an explicit array. Only [] can establish
+	// that there are no registered agents.
+	var agents []Agent
+	if text[0] == '{' {
+		var wrapped struct {
+			Agents []Agent `json:"agents"`
+		}
+		err = json.Unmarshal(text, &wrapped)
+		agents = wrapped.Agents
+	} else {
+		err = json.Unmarshal(text, &agents)
 	}
-
-	// Try wrapped format first: {"agents": [...]}
-	var wrapped struct {
-		Agents []Agent `json:"agents"`
-	}
-	text := resourceResp.Contents[0].Text
-	if err := json.Unmarshal([]byte(text), &wrapped); err == nil && wrapped.Agents != nil {
-		return wrapped.Agents, nil
-	}
-
-	// Fall back to raw array format: [...]
-	agents := []Agent{}
-	if err := json.Unmarshal([]byte(text), &agents); err != nil {
+	if err != nil {
 		return nil, NewAPIError("list_agents", 0, err)
 	}
 	if agents == nil {
-		agents = []Agent{}
+		return nil, NewAPIError("list_agents", 0, errors.New("agent roster is missing an explicit agents array"))
+	}
+	for i, agent := range agents {
+		if strings.TrimSpace(agent.Name) == "" {
+			return nil, NewAPIError("list_agents", 0, fmt.Errorf("agent roster entry %d has no name", i))
+		}
 	}
 
 	return agents, nil

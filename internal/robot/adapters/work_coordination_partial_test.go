@@ -133,13 +133,14 @@ func TestCoordinationCollectSourceCompleteness(t *testing.T) {
 		staleAgents              bool
 		failedAgent              string
 		listFailure              bool
+		malformedRoster          bool
 		reservationFailure       bool
 		reservations             int
 		wantMailComplete         bool
 		wantMailScopeRestricted  bool
 		wantMail                 bool
 		wantPendingAck           int
-		wantInboxFetches          int
+		wantInboxFetches         int
 		wantReservationsComplete bool
 		wantReason               string
 	}{
@@ -147,6 +148,7 @@ func TestCoordinationCollectSourceCompleteness(t *testing.T) {
 		{name: "partial_inbox_error", agents: 2, failedAgent: "Agent001", reservations: 1, wantMail: true, wantPendingAck: 1, wantInboxFetches: 2, wantReservationsComplete: true, wantReason: "incomplete: 1 of 2 inboxes read"},
 		{name: "all_inboxes_failed", agents: 1, failedAgent: "Agent000", wantInboxFetches: 1, wantReservationsComplete: true, wantReason: "incomplete: 0 of 1 inboxes read"},
 		{name: "agent_list_failed", agents: 2, listFailure: true, reservations: 1, wantReservationsComplete: true, wantReason: "list_agents failed"},
+		{name: "malformed_roster", malformedRoster: true, reservations: 1, wantReservationsComplete: true, wantReason: "list_agents failed"},
 		{name: "reservation_read_failed", agents: 2, reservationFailure: true, wantMailComplete: true, wantMail: true, wantPendingAck: 2, wantInboxFetches: 2},
 		{name: "complete_empty", wantMailComplete: true, wantMail: true, wantReservationsComplete: true},
 		{name: "capped_inbox_scope", agents: 40, wantMailComplete: true, wantMailScopeRestricted: true, wantMail: true, wantPendingAck: 32, wantInboxFetches: 32, wantReservationsComplete: true, wantReason: "32 of 40 registered agents"},
@@ -192,6 +194,10 @@ func TestCoordinationCollectSourceCompleteness(t *testing.T) {
 				case req.Method == "resources/read" && strings.HasPrefix(req.Params.URI, "resource://agents/"):
 					if tc.listFailure {
 						fail("agent listing unavailable")
+						return
+					}
+					if tc.malformedRoster {
+						resource([]any{map[string]string{"name": "BlueLake"}, nil})
 						return
 					}
 					agents := make([]map[string]any, 0, tc.agents)
