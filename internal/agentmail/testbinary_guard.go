@@ -2,11 +2,11 @@ package agentmail
 
 import (
 	"errors"
+	"flag"
 	"fmt"
 	"net/http"
 	"net/url"
 	"os"
-	"testing"
 )
 
 // ErrDefaultServerInTest is returned when code running inside a `go test`
@@ -22,11 +22,18 @@ var ErrDefaultServerInTest = errors.New("agent mail: test binaries may not send 
 // default port anyway, for a deliberate run against a disposable server.
 const AllowDefaultServerInTestsEnv = "NTM_TEST_ALLOW_DEFAULT_AGENT_MAIL"
 
+// runningInTestBinary reports whether the current process is a `go test`
+// binary without importing package testing into production binaries (which
+// would pull testing and its -test.* flags into cmd/ntm).
+func runningInTestBinary() bool {
+	return flag.Lookup("test.v") != nil
+}
+
 // guardTestBinaryTransport wraps base so that, in a test binary only, requests
 // to the default server port fail before any connection is opened. Production
 // binaries get base back unchanged.
 func guardTestBinaryTransport(base http.RoundTripper) http.RoundTripper {
-	if !testing.Testing() {
+	if !runningInTestBinary() {
 		return base
 	}
 	return defaultServerRefusingTransport{base: base}
