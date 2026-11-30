@@ -405,11 +405,21 @@ type MemoryOutcomeEnvelopeResponse struct {
 	Status   string `json:"status"`
 }
 
+type MemoryPrivacyEnvelopeResponse struct {
+	APIResponse
+	Enabled      bool     `json:"enabled"`
+	Agents       []string `json:"agents"`
+	ConsentGiven bool     `json:"consent_given,omitempty"`
+	AuditLog     bool     `json:"audit_log,omitempty"`
+}
+
 type MemoryPrivacyUpdateEnvelopeResponse struct {
 	APIResponse
-	Enabled bool            `json:"enabled"`
-	Agents  map[string]bool `json:"agents,omitempty"`
-	Updated bool            `json:"updated"`
+	Enabled      bool     `json:"enabled"`
+	Agents       []string `json:"agents,omitempty"`
+	ConsentGiven bool     `json:"consent_given,omitempty"`
+	AuditLog     bool     `json:"audit_log,omitempty"`
+	Updated      bool     `json:"updated,omitempty"`
 }
 
 type MemoryRulesEnvelopeResponse struct {
@@ -1018,14 +1028,14 @@ var servedRouteSchemasByHandler = map[string]routeSchemaSpec{
 	"handleCASSCapabilities":    {ComponentName: "CASSCapabilitiesEnvelopeResponse", Response: cass.Capabilities{}, Envelope: true},
 	"handleCASSSearch":          {Response: CASSSearchEnvelopeResponse{}, Envelope: true, Request: CASSSearchRequest{}, RequestReq: true},
 	"handleCASSInsights":        {Response: CASSInsightsEnvelopeResponse{}, Envelope: true},
-	"handleCASSTimeline":        {Response: CASSTimelineEnvelopeResponse{}, Envelope: true, QueryParams: []routeQueryParam{{Name: "since", Type: "string", Description: "Filter timeline since duration or date."}, {Name: "agent", Type: "string", Description: "Filter by agent."}, {Name: "workspace", Type: "string", Description: "Filter by workspace."}, {Name: "limit", Type: "integer", Description: "Maximum timeline entries."}}},
+	"handleCASSTimeline":        {Response: CASSTimelineEnvelopeResponse{}, Envelope: true, QueryParams: []routeQueryParam{{Name: "since", Type: "string", Description: "Filter timeline since duration or date."}, {Name: "agent", Type: "string", Description: "Filter by agent."}, {Name: "limit", Type: "integer", Description: "Maximum timeline entries."}}},
 	"handleCASSPreview":         {Response: CASSPreviewEnvelopeResponse{}, Envelope: true, QueryParams: []routeQueryParam{{Name: "path", Type: "string", Description: "Document source path to preview.", Required: true}}},
 	"handleMemoryDaemonStatus":  {Response: MemoryDaemonStatusEnvelopeResponse{}, Envelope: true},
 	"handleMemoryDaemonStart":   {Response: MemoryDaemonActionEnvelopeResponse{}, Envelope: true, Request: MemoryDaemonRequest{}, Accepted202: true},
 	"handleMemoryDaemonStop":    {Response: MemoryDaemonActionEnvelopeResponse{}, Envelope: true},
 	"handleMemoryContext":       {Response: MemoryContextEnvelopeResponse{}, Envelope: true, Request: MemoryContextRequest{}, RequestReq: true},
 	"handleMemoryOutcome":       {Response: MemoryOutcomeEnvelopeResponse{}, Envelope: true, Request: MemoryOutcomeRequest{}, RequestReq: true},
-	"handleMemoryPrivacyGet":    {ComponentName: "MemoryPrivacyEnvelopeResponse", Response: PrivacySettings{}, Envelope: true},
+	"handleMemoryPrivacyGet":    {Response: MemoryPrivacyEnvelopeResponse{}, Envelope: true},
 	"handleMemoryPrivacyUpdate": {Response: MemoryPrivacyUpdateEnvelopeResponse{}, Envelope: true, Request: PrivacyUpdateRequest{}, RequestReq: true},
 	"handleMemoryRules":         {Response: MemoryRulesEnvelopeResponse{}, Envelope: true},
 
@@ -1138,7 +1148,19 @@ var servedRouteSchemasByHandler = map[string]routeSchemaSpec{
 	"handleGetJob":              {Response: JobEnvelopeResponse{}, Envelope: true},
 	"handleCancelJob":           {Response: JobEnvelopeResponse{}, Envelope: true},
 
-	// Request bodies for robot-joined mutation handlers
+	// Request bodies and query params for robot-joined handlers
+	"handleRobotSnapshotV1": {
+		QueryParams: []routeQueryParam{
+			{Name: "since", Type: "string", Description: "Optional RFC3339 timestamp to return a snapshot delta from the durable attention feed."},
+		},
+	},
+	"handleRobotActivityV1": {
+		QueryParams: []routeQueryParam{
+			{Name: "session", Type: "string", Description: "Session name to inspect."},
+			{Name: "panes", Type: "string", Description: "Optional comma-separated pane selectors or indices to filter."},
+			{Name: "agent_type", Type: "string", Description: "Optional comma-separated agent types to filter (alias: type)."},
+		},
+	},
 	"handleAgentSpawnV1":       {Request: AgentSpawnRequest{}, RequestReq: true},
 	"handleAgentSendV1":        {Request: AgentSendRequest{}, RequestReq: true},
 	"handleAgentInterruptV1":   {Request: AgentInterruptRequest{}},

@@ -9908,28 +9908,23 @@ export interface components {
             status: string;
         };
         MemoryPrivacyEnvelopeResponse: {
-            allowed_agents?: string[];
+            agents: string[];
+            audit_log?: boolean;
+            consent_given?: boolean;
             enabled: boolean;
-            /** @description Unique request correlation identifier. */
             request_id?: string;
-            /** @description Whether the operation succeeded. */
             success: boolean;
-            /**
-             * Format: date-time
-             * @description RFC3339 response timestamp.
-             */
             timestamp: string;
-            updated_at?: string;
         };
         MemoryPrivacyUpdateEnvelopeResponse: {
-            agents?: {
-                [key: string]: boolean;
-            };
+            agents?: string[];
+            audit_log?: boolean;
+            consent_given?: boolean;
             enabled: boolean;
             request_id?: string;
             success: boolean;
             timestamp: string;
-            updated: boolean;
+            updated?: boolean;
         };
         MemoryRule: {
             category?: string;
@@ -14788,6 +14783,8 @@ export interface components {
             structured_error?: components["schemas"]["StructuredError"];
             /** @description Success */
             success: boolean;
+            /** @description Timed out */
+            timed_out?: boolean;
             /** @description Timestamp */
             timestamp: string;
             /** @description Version */
@@ -19064,8 +19061,6 @@ export interface operations {
                 since?: string;
                 /** @description Filter by agent. */
                 agent?: string;
-                /** @description Filter by workspace. */
-                workspace?: string;
                 /** @description Maximum timeline entries. */
                 limit?: number;
             };
@@ -25589,7 +25584,14 @@ export interface operations {
     };
     get_api_v1_robot_activity: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Session name to inspect. */
+                session?: string;
+                /** @description Optional comma-separated pane selectors or indices to filter. */
+                panes?: string;
+                /** @description Optional comma-separated agent types to filter (alias: type). */
+                agent_type?: string;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -26037,7 +26039,10 @@ export interface operations {
     };
     get_api_v1_robot_snapshot: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Optional RFC3339 timestamp to return a snapshot delta from the durable attention feed. */
+                since?: string;
+            };
             header?: never;
             path?: never;
             cookie?: never;

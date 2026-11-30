@@ -4858,14 +4858,6 @@
             }
           },
           {
-            "name": "workspace",
-            "in": "query",
-            "description": "Filter by workspace.",
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
             "name": "limit",
             "in": "query",
             "description": "Maximum timeline entries.",
@@ -13079,6 +13071,32 @@
         "summary": "Robot activity",
         "description": "Served route `GET /api/v1/robot/activity`. Handler: `handleRobotActivityV1`. Response shape joined from robot schema registry type `activity`; the envelope fields success/timestamp/request_id are merged at the top level.",
         "operationId": "get_api_v1_robot_activity",
+        "parameters": [
+          {
+            "name": "session",
+            "in": "query",
+            "description": "Session name to inspect.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "panes",
+            "in": "query",
+            "description": "Optional comma-separated pane selectors or indices to filter.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "agent_type",
+            "in": "query",
+            "description": "Optional comma-separated agent types to filter (alias: type).",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful operation",
@@ -13575,6 +13593,16 @@
         "summary": "Robot snapshot",
         "description": "Served route `GET /api/v1/robot/snapshot`. Handler: `handleRobotSnapshotV1`. Response shape joined from robot schema registry type `snapshot`; the envelope fields success/timestamp/request_id are merged at the top level.",
         "operationId": "get_api_v1_robot_snapshot",
+        "parameters": [
+          {
+            "name": "since",
+            "in": "query",
+            "description": "Optional RFC3339 timestamp to return a snapshot delta from the durable attention feed.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful operation",
@@ -37951,33 +37979,33 @@
       "MemoryPrivacyEnvelopeResponse": {
         "type": "object",
         "properties": {
-          "allowed_agents": {
+          "agents": {
             "type": "array",
             "items": {
               "type": "string"
             }
           },
+          "audit_log": {
+            "type": "boolean"
+          },
+          "consent_given": {
+            "type": "boolean"
+          },
           "enabled": {
             "type": "boolean"
           },
           "request_id": {
-            "type": "string",
-            "description": "Unique request correlation identifier."
+            "type": "string"
           },
           "success": {
-            "type": "boolean",
-            "description": "Whether the operation succeeded."
+            "type": "boolean"
           },
           "timestamp": {
-            "type": "string",
-            "format": "date-time",
-            "description": "RFC3339 response timestamp."
-          },
-          "updated_at": {
             "type": "string"
           }
         },
         "required": [
+          "agents",
           "enabled",
           "success",
           "timestamp"
@@ -37987,10 +38015,16 @@
         "type": "object",
         "properties": {
           "agents": {
-            "type": "object",
-            "additionalProperties": {
-              "type": "boolean"
+            "type": "array",
+            "items": {
+              "type": "string"
             }
+          },
+          "audit_log": {
+            "type": "boolean"
+          },
+          "consent_given": {
+            "type": "boolean"
           },
           "enabled": {
             "type": "boolean"
@@ -38011,8 +38045,7 @@
         "required": [
           "enabled",
           "success",
-          "timestamp",
-          "updated"
+          "timestamp"
         ]
       },
       "MemoryRule": {
@@ -53319,6 +53352,10 @@
           "success": {
             "type": "boolean",
             "description": "Success"
+          },
+          "timed_out": {
+            "type": "boolean",
+            "description": "Timed out"
           },
           "timestamp": {
             "type": "string",
