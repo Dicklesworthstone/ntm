@@ -396,7 +396,7 @@ func buildProjectionBackedStatus(store *state.Store, cfg *config.Config, opts Pa
 	if err != nil {
 		return nil, fmt.Errorf("status project: %w", err)
 	}
-	coordinationRows, err := store.ListFreshRuntimeCoordination("")
+	coordinationRows, err := store.ListFreshRuntimeCoordination(projectDir, "")
 	if err != nil {
 		return nil, fmt.Errorf("status coordination: %w", err)
 	}

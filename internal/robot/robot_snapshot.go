@@ -644,7 +644,7 @@ func GetSnapshotWithOptions(cfg *config.Config, opts PaginationOptions) (*Snapsh
 		if handoffErr == nil {
 			output.Handoff = statusHandoffFromRuntime(handoffRow)
 		}
-		if coordinationRows, err := store.ListFreshRuntimeCoordination(""); err == nil {
+		if coordinationRows, err := store.ListFreshRuntimeCoordination(projectKey, ""); err == nil {
 			output.Coordination = snapshotCoordinationFromRuntime(coordinationRows, handoffRow)
 		}
 		if quotaRows, err := store.ListFreshRuntimeQuota(""); err == nil {
@@ -681,7 +681,7 @@ func buildProjectionBackedSnapshot(
 	if handoffErr == nil {
 		output.Handoff = statusHandoffFromRuntime(handoffRow)
 	}
-	if coordinationRows, err := store.ListFreshRuntimeCoordination(""); err == nil {
+	if coordinationRows, err := store.ListFreshRuntimeCoordination(projectKey, ""); err == nil {
 		output.Coordination = snapshotCoordinationFromRuntime(coordinationRows, handoffRow)
 	}
 	if quotaRows, err := store.ListFreshRuntimeQuota(""); err == nil {

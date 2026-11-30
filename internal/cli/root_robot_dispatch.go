@@ -1573,6 +1573,7 @@ func dispatchRobotSwarmOps(cmd *cobra.Command, robotDryRunEffective bool) bool {
 
 func resolveRobotPagination(cmd *cobra.Command) (robot.PaginationOptions, error) {
 	opts := currentRobotRuntime().PaginationOptions(0, 0)
+	opts.ProjectDir = strings.TrimSpace(robotEnsembleProject)
 
 	if cmd.Flags().Changed("robot-limit") {
 		opts.Limit = robotLimit

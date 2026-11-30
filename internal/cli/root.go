@@ -1354,7 +1354,11 @@ func initializeRobotPersistence(ctx context.Context, refreshProjection bool) err
 
 	refreshCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	_ = robot.RefreshNormalizedProjection(refreshCtx, store, "", "")
+	projectDir := ""
+	if robotStatus || robotSnapshot || robotInspectCoord != "" {
+		projectDir = strings.TrimSpace(robotEnsembleProject)
+	}
+	_ = robot.RefreshNormalizedProjection(refreshCtx, store, projectDir, "")
 	if err := ctx.Err(); err != nil {
 		return err
 	}

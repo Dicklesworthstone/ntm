@@ -2095,6 +2095,7 @@ func TestGetInspectCoordinationUsesProjectionStore(t *testing.T) {
 	now := time.Now().UTC()
 	staleAfter := now.Add(time.Hour)
 	if err := store.UpsertRuntimeCoordination(&state.RuntimeCoordination{
+		ProjectDir:                   tmpDir,
 		AgentName:                    "BlueLake",
 		SessionName:                  "alpha",
 		Pane:                         "%1",

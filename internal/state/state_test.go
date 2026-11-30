@@ -1767,6 +1767,7 @@ func TestRunGCPrunesStaleRuntimeData(t *testing.T) {
 		t.Fatalf("UpsertRuntimeWork(stale): %v", err)
 	}
 	if err := store.UpsertRuntimeCoordination(&RuntimeCoordination{
+		ProjectDir:  t.TempDir(),
 		AgentName:   "BlueLake",
 		CollectedAt: now.Add(-20 * time.Minute),
 		StaleAfter:  staleAfter,
@@ -3075,4 +3076,56 @@ func (s *Store) GetBeadHistoryStats(sessionID string) (*BeadHistoryStats, error)
 	}
 
 	return stats, nil
+}
+
+func TestRuntimeInboxMigrationKeepsUnattributedMailOutOfProjectReads(t *testing.T) {
+	t.Parallel()
+	store, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	// Recreate the original Agent Mail table and its later disclosure columns.
+	for _, file := range []string{"007_runtime.sql", "009_runtime_coordination_disclosure.sql"} {
+		ddl, err := ReadMigration(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.DB().Exec(ddl); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.DB().Exec(`INSERT INTO runtime_coordination
+		(agent_name, unread_count, last_message_subject, stale_after)
+		VALUES ('BlueLake', 19, 'legacy subject', datetime('now', '+1 hour'))`); err != nil {
+		t.Fatal(err)
+	}
+	ddl, err := ReadMigration("033_project_inboxes.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().Exec(ddl); err != nil {
+		t.Fatal(err)
+	}
+	project := t.TempDir()
+	for _, scope := range []string{"", project} {
+		row, err := store.GetRuntimeCoordination(scope, "BlueLake")
+		if err != nil || row != nil {
+			t.Fatalf("unattributed inbox returned for %q: %+v, %v", scope, row, err)
+		}
+	}
+	now := time.Now().UTC()
+	if err := store.UpsertRuntimeCoordination(&RuntimeCoordination{
+		ProjectDir: project, AgentName: "BlueLake", UnreadCount: 2, CollectedAt: now, StaleAfter: now.Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	row, err := store.GetRuntimeCoordination(project, "BlueLake")
+	if err != nil || row == nil || row.UnreadCount != 2 || row.LastMessageSubject != "" {
+		t.Fatalf("new project inbox after migration: %+v, %v", row, err)
+	}
+	var legacy string
+	if err := store.DB().QueryRow(`SELECT last_message_subject FROM runtime_coordination WHERE project_dir = ''`).Scan(&legacy); err != nil || legacy != "legacy subject" {
+		t.Fatalf("legacy row changed: %q, %v", legacy, err)
+	}
 }

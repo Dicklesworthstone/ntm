@@ -951,60 +951,31 @@ func (tx *Tx) DeleteRuntimeWork(beadID string) error {
 
 // UpsertRuntimeCoordination inserts or updates a runtime coordination projection.
 func (s *Store) UpsertRuntimeCoordination(coord *RuntimeCoordination) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	_, err := s.db.Exec(`
-		INSERT INTO runtime_coordination (
-			agent_name, session_name, pane, unread_count, pending_ack_count, urgent_count,
-			last_message_subject, last_message_subject_disclosure,
-			last_message_preview, last_message_preview_disclosure,
-			last_message_at, last_sent_at, last_received_at, collected_at, stale_after
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(agent_name) DO UPDATE SET
-			session_name = excluded.session_name,
-			pane = excluded.pane,
-			unread_count = excluded.unread_count,
-			pending_ack_count = excluded.pending_ack_count,
-			urgent_count = excluded.urgent_count,
-			last_message_subject = excluded.last_message_subject,
-			last_message_subject_disclosure = excluded.last_message_subject_disclosure,
-			last_message_preview = excluded.last_message_preview,
-			last_message_preview_disclosure = excluded.last_message_preview_disclosure,
-			last_message_at = excluded.last_message_at,
-			last_sent_at = excluded.last_sent_at,
-			last_received_at = excluded.last_received_at,
-			collected_at = excluded.collected_at,
-			stale_after = excluded.stale_after`,
-		coord.AgentName, nullableString(coord.SessionName), nullableString(coord.Pane),
-		coord.UnreadCount, coord.PendingAckCount, coord.UrgentCount,
-		nullableString(coord.LastMessageSubject), nullableString(coord.LastMessageSubjectDisclosure),
-		nullableString(coord.LastMessagePreview), nullableString(coord.LastMessagePreviewDisclosure),
-		coord.LastMessageAt, coord.LastSentAt, coord.LastReceivedAt,
-		coord.CollectedAt, coord.StaleAfter,
-	)
-	if err != nil {
-		return fmt.Errorf("upsert runtime coordination: %w", err)
-	}
-	return nil
+	return s.Transaction(func(tx *Tx) error {
+		return tx.UpsertRuntimeCoordination(coord)
+	})
 }
 
-// GetRuntimeCoordination retrieves a runtime coordination projection by agent name.
-func (s *Store) GetRuntimeCoordination(agentName string) (*RuntimeCoordination, error) {
+// GetRuntimeCoordination retrieves one project’s inbox projection, including stale evidence.
+func (s *Store) GetRuntimeCoordination(projectDir, agentName string) (*RuntimeCoordination, error) {
+	projectDir = CanonicalAttentionProject(projectDir)
+	if projectDir == "" {
+		return nil, nil
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
 	coord := &RuntimeCoordination{}
 	err := s.db.QueryRow(`
-		SELECT agent_name, COALESCE(session_name, ''), COALESCE(pane, ''),
+		SELECT project_dir, agent_name, COALESCE(session_name, ''), COALESCE(pane, ''),
 			unread_count, pending_ack_count, urgent_count,
 			COALESCE(last_message_subject, ''), COALESCE(last_message_subject_disclosure, ''),
 			COALESCE(last_message_preview, ''), COALESCE(last_message_preview_disclosure, ''),
 			last_message_at, last_sent_at, last_received_at, collected_at, stale_after
 		FROM runtime_coordination
-		WHERE agent_name = ?`, agentName,
+		WHERE project_dir = ? AND agent_name = ?`, projectDir, agentName,
 	).Scan(
-		&coord.AgentName, &coord.SessionName, &coord.Pane,
+		&coord.ProjectDir, &coord.AgentName, &coord.SessionName, &coord.Pane,
 		&coord.UnreadCount, &coord.PendingAckCount, &coord.UrgentCount,
 		&coord.LastMessageSubject, &coord.LastMessageSubjectDisclosure,
 		&coord.LastMessagePreview, &coord.LastMessagePreviewDisclosure,
@@ -1020,20 +991,24 @@ func (s *Store) GetRuntimeCoordination(agentName string) (*RuntimeCoordination, 
 	return coord, nil
 }
 
-// ListFreshRuntimeCoordination returns fresh coordination projections, optionally filtered by session.
-func (s *Store) ListFreshRuntimeCoordination(sessionName string) ([]RuntimeCoordination, error) {
+// ListFreshRuntimeCoordination returns fresh inboxes from one project, optionally filtered by session.
+func (s *Store) ListFreshRuntimeCoordination(projectDir, sessionName string) ([]RuntimeCoordination, error) {
+	projectDir = CanonicalAttentionProject(projectDir)
+	if projectDir == "" {
+		return nil, nil
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
 	query := `
-		SELECT agent_name, COALESCE(session_name, ''), COALESCE(pane, ''),
+		SELECT project_dir, agent_name, COALESCE(session_name, ''), COALESCE(pane, ''),
 			unread_count, pending_ack_count, urgent_count,
 			COALESCE(last_message_subject, ''), COALESCE(last_message_subject_disclosure, ''),
 			COALESCE(last_message_preview, ''), COALESCE(last_message_preview_disclosure, ''),
 			last_message_at, last_sent_at, last_received_at, collected_at, stale_after
 		FROM runtime_coordination
-		WHERE stale_after > datetime('now')`
-	args := []interface{}{}
+		WHERE project_dir = ? AND stale_after > datetime('now')`
+	args := []interface{}{projectDir}
 	if sessionName != "" {
 		query += ` AND session_name = ?`
 		args = append(args, sessionName)
@@ -1050,7 +1025,7 @@ func (s *Store) ListFreshRuntimeCoordination(sessionName string) ([]RuntimeCoord
 	for rows.Next() {
 		var coord RuntimeCoordination
 		if err := rows.Scan(
-			&coord.AgentName, &coord.SessionName, &coord.Pane,
+			&coord.ProjectDir, &coord.AgentName, &coord.SessionName, &coord.Pane,
 			&coord.UnreadCount, &coord.PendingAckCount, &coord.UrgentCount,
 			&coord.LastMessageSubject, &coord.LastMessageSubjectDisclosure,
 			&coord.LastMessagePreview, &coord.LastMessagePreviewDisclosure,
@@ -1066,14 +1041,21 @@ func (s *Store) ListFreshRuntimeCoordination(sessionName string) ([]RuntimeCoord
 
 // UpsertRuntimeCoordination inserts or updates a runtime coordination projection in an existing transaction.
 func (tx *Tx) UpsertRuntimeCoordination(coord *RuntimeCoordination) error {
+	if coord == nil {
+		return fmt.Errorf("upsert runtime coordination: nil inbox")
+	}
+	projectDir := CanonicalAttentionProject(coord.ProjectDir)
+	if projectDir == "" || strings.TrimSpace(coord.AgentName) == "" {
+		return fmt.Errorf("upsert runtime coordination: absolute project directory and agent name required")
+	}
 	_, err := tx.tx.Exec(`
 		INSERT INTO runtime_coordination (
-			agent_name, session_name, pane, unread_count, pending_ack_count, urgent_count,
+			project_dir, agent_name, session_name, pane, unread_count, pending_ack_count, urgent_count,
 			last_message_subject, last_message_subject_disclosure,
 			last_message_preview, last_message_preview_disclosure,
 			last_message_at, last_sent_at, last_received_at, collected_at, stale_after
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(agent_name) DO UPDATE SET
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(project_dir, agent_name) DO UPDATE SET
 			session_name = excluded.session_name,
 			pane = excluded.pane,
 			unread_count = excluded.unread_count,
@@ -1087,8 +1069,9 @@ func (tx *Tx) UpsertRuntimeCoordination(coord *RuntimeCoordination) error {
 			last_sent_at = excluded.last_sent_at,
 			last_received_at = excluded.last_received_at,
 			collected_at = excluded.collected_at,
-			stale_after = excluded.stale_after`,
-		coord.AgentName, nullableString(coord.SessionName), nullableString(coord.Pane),
+			stale_after = excluded.stale_after
+		WHERE excluded.collected_at >= runtime_coordination.collected_at`,
+		projectDir, coord.AgentName, nullableString(coord.SessionName), nullableString(coord.Pane),
 		coord.UnreadCount, coord.PendingAckCount, coord.UrgentCount,
 		nullableString(coord.LastMessageSubject), nullableString(coord.LastMessageSubjectDisclosure),
 		nullableString(coord.LastMessagePreview), nullableString(coord.LastMessagePreviewDisclosure),
@@ -1101,11 +1084,23 @@ func (tx *Tx) UpsertRuntimeCoordination(coord *RuntimeCoordination) error {
 	return nil
 }
 
-// DeleteRuntimeCoordination removes a runtime coordination projection in an existing transaction.
-func (tx *Tx) DeleteRuntimeCoordination(agentName string) error {
-	_, err := tx.tx.Exec("DELETE FROM runtime_coordination WHERE agent_name = ?", agentName)
+// PruneRuntimeCoordination removes inboxes absent from a complete project census.
+// A later partial observation may have already refreshed some of these rows.
+func (tx *Tx) PruneRuntimeCoordination(projectDir string, agents []string, collectedAt time.Time) error {
+	projectDir = CanonicalAttentionProject(projectDir)
+	if projectDir == "" {
+		return fmt.Errorf("prune runtime coordination: absolute project directory required")
+	}
+	names, err := json.Marshal(agents)
 	if err != nil {
-		return fmt.Errorf("delete runtime coordination: %w", err)
+		return err
+	}
+	_, err = tx.tx.Exec(`DELETE FROM runtime_coordination
+		WHERE project_dir = ? AND collected_at <= ?
+		AND agent_name NOT IN (SELECT value FROM json_each(?) WHERE type = 'text')`,
+		projectDir, collectedAt, string(names))
+	if err != nil {
+		return fmt.Errorf("prune runtime coordination: %w", err)
 	}
 	return nil
 }

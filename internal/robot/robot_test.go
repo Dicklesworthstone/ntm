@@ -3255,6 +3255,7 @@ func TestGetStatusWithProjectionStoreUsesRuntimeProjection(t *testing.T) {
 		t.Fatalf("UpsertRuntimeWork in_progress: %v", err)
 	}
 	if err := store.UpsertRuntimeCoordination(&state.RuntimeCoordination{
+		ProjectDir:      tmpDir,
 		AgentName:       "BlueLake",
 		SessionName:     "alpha",
 		UnreadCount:     3,

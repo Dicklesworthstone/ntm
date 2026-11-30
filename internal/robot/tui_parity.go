@@ -2376,7 +2376,7 @@ func GetInspectCoordination(opts InspectCoordinationOptions) (*InspectCoordinati
 		output.RobotResponse = NewErrorResponse(err, ErrCodeInternalError, "Failed to resolve coordination project")
 		return output, nil
 	}
-	coord, err := store.GetRuntimeCoordination(strings.TrimSpace(opts.AgentName))
+	coord, err := store.GetRuntimeCoordination(projectDir, strings.TrimSpace(opts.AgentName))
 	if err != nil {
 		output.RobotResponse = NewErrorResponse(err, ErrCodeInternalError, "Failed to load coordination projection")
 		return output, nil

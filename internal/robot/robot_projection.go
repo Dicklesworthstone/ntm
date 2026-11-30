@@ -614,10 +614,6 @@ func persistNormalizedProjection(store *state.Store, signals *adapters.Aggregate
 	if err != nil {
 		return fmt.Errorf("list runtime work: %w", err)
 	}
-	existingCoordination, err := store.ListFreshRuntimeCoordination("")
-	if err != nil {
-		return fmt.Errorf("list runtime coordination: %w", err)
-	}
 	existingQuota, err := store.ListFreshRuntimeQuota("")
 	if err != nil {
 		return fmt.Errorf("list runtime quota: %w", err)
@@ -643,12 +639,9 @@ func persistNormalizedProjection(store *state.Store, signals *adapters.Aggregate
 		// no mail. Preserve unobserved rows on failed or bounded collections,
 		// without renewing their original freshness deadline. Successfully
 		// read inboxes still replace their own rows below, including zeros.
-		if signals.Coordination != nil && signals.Coordination.MailComplete && !signals.Coordination.MailScopeRestricted {
-			for _, item := range existingCoordination {
-				if _, ok := coordinationRows[item.AgentName]; ok {
-					continue
-				}
-				if err := tx.DeleteRuntimeCoordination(item.AgentName); err != nil {
+		if section := signals.Coordination; section != nil && section.MailComplete && !section.MailScopeRestricted {
+			if project := canonicalAttentionProject(section.ProjectDir); project != "" {
+				if err := tx.PruneRuntimeCoordination(project, sortedMapKeys(coordinationRows), collectedAt); err != nil {
 					return err
 				}
 			}
@@ -1029,6 +1022,10 @@ func buildRuntimeCoordinationRows(section *adapters.CoordinationSection, collect
 		return rows
 	}
 
+	project := canonicalAttentionProject(section.ProjectDir)
+	if project == "" {
+		return rows
+	}
 	latestMessageAt := parseRobotTimestamp(section.Mail.LatestMessage)
 	for agentName, stats := range section.Mail.ByAgent {
 		trimmedName := strings.TrimSpace(agentName)
@@ -1040,6 +1037,7 @@ func buildRuntimeCoordinationRows(section *adapters.CoordinationSection, collect
 			agentLatestMessageAt = latestMessageAt
 		}
 		rows[trimmedName] = &state.RuntimeCoordination{
+			ProjectDir:                   project,
 			AgentName:                    trimmedName,
 			SessionName:                  "",
 			Pane:                         strings.TrimSpace(stats.Pane),

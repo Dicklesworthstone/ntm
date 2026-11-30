@@ -1004,8 +1004,9 @@ func dispatchRobotActionsAndParity(cmd *cobra.Command, robotDryRunEffective bool
 	}
 	if robotInspectCoord != "" {
 		opts := robot.InspectCoordinationOptions{
-			AgentName: robotInspectCoord,
-			Store:     currentRobotRuntime().ProjectionStore(),
+			AgentName:  robotInspectCoord,
+			ProjectDir: robotEnsembleProject,
+			Store:      currentRobotRuntime().ProjectionStore(),
 		}
 		if err := robot.PrintInspectCoordination(opts); err != nil {
 			recordRobotProcessExit(err)

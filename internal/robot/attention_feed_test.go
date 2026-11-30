@@ -3021,6 +3021,7 @@ func TestBeadCloseAttentionUsesPaneIndexAcrossReplay(t *testing.T) {
 func TestPersistNormalizedProjection_ReplacesRows(t *testing.T) {
 	t.Parallel()
 	store := newTestAttentionStore(t)
+	project := t.TempDir()
 	firstCollectedAt := time.Now().UTC()
 	staleWindow := 10 * time.Minute
 	firstTmuxSnapshot := &NormalizedSnapshot{
@@ -3098,6 +3099,7 @@ func TestPersistNormalizedProjection_ReplacesRows(t *testing.T) {
 			},
 		},
 		Coordination: &adapters.CoordinationSection{
+			ProjectDir: project,
 			Mail: &adapters.MailSummary{
 				LatestMessage: firstCollectedAt.Format(time.RFC3339),
 				ByAgent: map[string]adapters.AgentMailStats{
@@ -3197,7 +3199,7 @@ func TestPersistNormalizedProjection_ReplacesRows(t *testing.T) {
 		t.Fatalf("bd-3 status = %q, want %q", workByID["bd-3"].Status, normalizedProjectionInProgStatus)
 	}
 
-	coordinationRows, err := store.ListFreshRuntimeCoordination("")
+	coordinationRows, err := store.ListFreshRuntimeCoordination(project, "")
 	if err != nil {
 		t.Fatalf("ListFreshRuntimeCoordination() error: %v", err)
 	}
@@ -3352,7 +3354,7 @@ func TestPersistNormalizedProjection_ReplacesRows(t *testing.T) {
 		// Both the coordination section and the unscoped inbox sweep completed.
 		// Available alone can also mean a handoff or reservations succeeded
 		// while inbox collection failed, so it cannot authorize clearing mail.
-		Coordination: &adapters.CoordinationSection{Available: true, MailComplete: true, HandoffRead: true},
+		Coordination: &adapters.CoordinationSection{ProjectDir: project, Available: true, MailComplete: true, HandoffRead: true},
 		Health: &adapters.SourceHealthSection{
 			Sources: map[string]adapters.SourceInfo{
 				"mail": {
@@ -3378,7 +3380,7 @@ func TestPersistNormalizedProjection_ReplacesRows(t *testing.T) {
 		t.Fatalf("unexpected runtime work rows after replacement: %+v", workRows)
 	}
 
-	coordinationRows, err = store.ListFreshRuntimeCoordination("")
+	coordinationRows, err = store.ListFreshRuntimeCoordination(project, "")
 	if err != nil {
 		t.Fatalf("ListFreshRuntimeCoordination(second) error: %v", err)
 	}
