@@ -504,13 +504,19 @@ func renderToastBox(toast Toast, maxWidth int) string {
 		Render(msg)
 
 	content := iconStyled + " " + msgStyled
-	if toast.Progress > 0 {
+	if !math.IsNaN(toast.Progress) && toast.Progress > 0 {
 		barWidth := toastWidth - 8
 		if barWidth < 10 {
 			barWidth = 10
 		}
-		filled := int(float64(barWidth) * toast.Progress)
-		if filled > barWidth {
+		progress := toast.Progress
+		if math.IsInf(progress, 1) || progress > 1 {
+			progress = 1
+		}
+		filled := int(float64(barWidth) * progress)
+		if filled < 0 {
+			filled = 0
+		} else if filled > barWidth {
 			filled = barWidth
 		}
 		empty := barWidth - filled

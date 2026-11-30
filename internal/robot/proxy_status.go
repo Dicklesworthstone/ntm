@@ -156,8 +156,14 @@ func buildProxyRouteInfos(status *tools.ProxyStatus) []ProxyRouteInfo {
 		return nil
 	}
 
-	// Preserve count information even when route details are unavailable.
-	return make([]ProxyRouteInfo, status.Routes)
+	// Preserve count information even when route details are unavailable,
+	// capped against malformed/hostile external JSON payloads.
+	const maxPlaceholderProxyRoutes = 1024
+	n := status.Routes
+	if n > maxPlaceholderProxyRoutes {
+		n = maxPlaceholderProxyRoutes
+	}
+	return make([]ProxyRouteInfo, n)
 }
 
 func buildProxyFailoverInfos(events []tools.ProxyFailoverEvent) []ProxyFailoverEventInfo {

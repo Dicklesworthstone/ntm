@@ -114,6 +114,9 @@ func validateLaunchBinding(provider string, binding *LaunchBinding) error {
 		return fmt.Errorf("launch binding %s has no identifier", binding.displayName())
 	}
 	for _, value := range []string{binding.Provider, binding.Identifier} {
+		if strings.HasPrefix(strings.TrimSpace(value), "-") {
+			return fmt.Errorf("launch binding %s contains leading dash", binding.displayName())
+		}
 		for _, r := range value {
 			if unicode.IsControl(r) {
 				return fmt.Errorf("launch binding %s contains control characters", binding.displayName())

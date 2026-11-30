@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -937,6 +938,9 @@ func parseWatchInterval(raw string) (time.Duration, error) {
 	if millis, err := strconv.Atoi(value); err == nil {
 		if millis <= 0 {
 			return 0, fmt.Errorf("--interval must be positive")
+		}
+		if int64(millis) > math.MaxInt64/int64(time.Millisecond) {
+			return 0, fmt.Errorf("--interval %q exceeds maximum supported duration", raw)
 		}
 		return time.Duration(millis) * time.Millisecond, nil
 	}

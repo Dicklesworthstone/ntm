@@ -3,6 +3,7 @@ package components
 import (
 	"fmt"
 	"log/slog"
+	"math"
 	"strings"
 
 	bubblesprogress "github.com/charmbracelet/bubbles/progress"
@@ -63,9 +64,9 @@ func (p ProgressBar) View() string {
 	if p.valueSpring != nil && p.valueSpring.Has("percent") {
 		percent = p.valueSpring.Get("percent")
 	}
-	if percent < 0 {
+	if math.IsNaN(percent) || percent < 0 {
 		percent = 0
-	} else if percent > 1 {
+	} else if math.IsInf(percent, 1) || percent > 1 {
 		percent = 1
 	}
 
@@ -80,8 +81,17 @@ func (p ProgressBar) View() string {
 		bar = p.renderStaticBubblesBar(percent, filledChar, emptyChar)
 	} else {
 		slog.Debug("progress: using custom component backend", "animated", p.Animated, "colors", len(p.GradientColors), "width", p.Width)
-		filledWidth := int(percent * float64(p.Width))
-		emptyWidth := p.Width - filledWidth
+		width := p.Width
+		if width < 0 {
+			width = 0
+		}
+		filledWidth := int(percent * float64(width))
+		if filledWidth < 0 {
+			filledWidth = 0
+		} else if filledWidth > width {
+			filledWidth = width
+		}
+		emptyWidth := width - filledWidth
 
 		// Create filled portion with gradient (or solid color for limited terminals)
 		var filledStr string

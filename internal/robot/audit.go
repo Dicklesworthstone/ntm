@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -527,17 +528,30 @@ func ParseAuditTimeArg(s string) (time.Time, error) {
 	unit := trimmed[len(trimmed)-1]
 	numStr := trimmed[:len(trimmed)-1]
 	n, err := strconv.Atoi(numStr)
-	if err != nil || n < 0 {
+	if err != nil {
 		return time.Time{}, fmt.Errorf("invalid time %q: %w", trimmed, err)
+	}
+	if n < 0 {
+		return time.Time{}, fmt.Errorf("invalid time %q: relative duration must be non-negative", trimmed)
 	}
 
 	now := time.Now()
 	switch unit {
 	case 'm':
+		if int64(n) > math.MaxInt64/int64(time.Minute) {
+			return time.Time{}, fmt.Errorf("invalid time %q: duration out of range", trimmed)
+		}
 		return now.Add(-time.Duration(n) * time.Minute), nil
 	case 'h':
+		if int64(n) > math.MaxInt64/int64(time.Hour) {
+			return time.Time{}, fmt.Errorf("invalid time %q: duration out of range", trimmed)
+		}
 		return now.Add(-time.Duration(n) * time.Hour), nil
 	case 'd':
+		const maxRelativeAuditDays = 365000 // ~1000 years
+		if n > maxRelativeAuditDays {
+			return time.Time{}, fmt.Errorf("invalid time %q: duration out of range", trimmed)
+		}
 		return now.AddDate(0, 0, -n), nil
 	default:
 		return time.Time{}, fmt.Errorf("invalid time unit %q: use m (minutes), h (hours), or d (days)", string(unit))

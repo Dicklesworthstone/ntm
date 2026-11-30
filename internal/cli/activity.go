@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/signal"
 	"strings"
@@ -75,6 +76,9 @@ Examples:
 				session = args[0]
 			}
 
+			if interval <= 0 || int64(interval) > math.MaxInt64/int64(time.Millisecond) {
+				return fmt.Errorf("--interval must be a positive number of milliseconds (got %d)", interval)
+			}
 			opts := activityOptions{
 				filterClaude:      filterClaude,
 				filterCodex:       filterCodex,
@@ -229,7 +233,11 @@ func runActivityWatch(session string, opts activityOptions) error {
 	fmt.Print("\033[?25l")
 	defer fmt.Print("\033[?25h")
 
-	ticker := time.NewTicker(opts.interval)
+	tickInterval := opts.interval
+	if tickInterval <= 0 {
+		tickInterval = 2 * time.Second
+	}
+	ticker := time.NewTicker(tickInterval)
 	defer ticker.Stop()
 
 	firstRun := true
@@ -588,7 +596,11 @@ func activityWatchNDJSONLoop(ctx context.Context, w io.Writer, session string, o
 	// Compact one-object-per-line framing: no SetIndent.
 	encoder := json.NewEncoder(w)
 
-	ticker := time.NewTicker(opts.interval)
+	tickInterval := opts.interval
+	if tickInterval <= 0 {
+		tickInterval = 2 * time.Second
+	}
+	ticker := time.NewTicker(tickInterval)
 	defer ticker.Stop()
 
 	firstRun := true

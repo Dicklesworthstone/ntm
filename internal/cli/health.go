@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/signal"
 	"strings"
@@ -179,6 +180,9 @@ func runHealth(cmd *cobra.Command, args []string) error {
 	// Validate interval
 	if healthInterval < 1 {
 		healthInterval = 1
+	}
+	if maxSeconds := math.MaxInt64 / int64(time.Second); int64(healthInterval) > maxSeconds {
+		return fmt.Errorf("--interval %d exceeds maximum supported seconds (%d)", healthInterval, maxSeconds)
 	}
 
 	// Validate status filter

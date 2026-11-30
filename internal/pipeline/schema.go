@@ -360,8 +360,14 @@ func decodeWorkflowYAMLNode(node *yaml.Node, active map[*yaml.Node]struct{}, dep
 	case yaml.ScalarNode:
 		return decodeWorkflowYAMLScalar(resolved)
 	case yaml.MappingNode:
+		if tag := resolved.ShortTag(); tag != "" && tag != "!!map" {
+			return nil, fmt.Errorf("yaml: line %d: cannot unmarshal !!map into %s", resolved.Line, tag)
+		}
 		return decodeWorkflowYAMLMapping(resolved, false, active, depth, nodes)
 	case yaml.SequenceNode:
+		if tag := resolved.ShortTag(); tag != "" && tag != "!!seq" {
+			return nil, fmt.Errorf("yaml: line %d: cannot unmarshal !!seq into %s", resolved.Line, tag)
+		}
 		active[resolved] = struct{}{}
 		defer delete(active, resolved)
 		decoded := make([]interface{}, len(resolved.Content))

@@ -318,10 +318,9 @@ func ProgressBar(percent float64, width int, filled, empty string, colors ...str
 	if width <= 0 {
 		return ""
 	}
-	if percent < 0 {
+	if math.IsNaN(percent) || percent < 0 {
 		percent = 0
-	}
-	if percent > 1 {
+	} else if math.IsInf(percent, 1) || percent > 1 {
 		percent = 1
 	}
 
@@ -339,6 +338,11 @@ func ProgressBar(percent float64, width int, filled, empty string, colors ...str
 	// 3+ colors: use custom gradient implementation
 	filled, empty = normalizeProgressChars(filled, empty)
 	filledWidth := int(percent * float64(width))
+	if filledWidth < 0 {
+		filledWidth = 0
+	} else if filledWidth > width {
+		filledWidth = width
+	}
 	emptyWidth := width - filledWidth
 
 	filledStr := GradientText(strings.Repeat(filled, filledWidth), colors...)
@@ -352,15 +356,19 @@ func ShimmerProgressBar(percent float64, width int, filled, empty string, tick i
 	if width <= 0 {
 		return ""
 	}
-	if percent < 0 {
+	if math.IsNaN(percent) || percent < 0 {
 		percent = 0
-	}
-	if percent > 1 {
+	} else if math.IsInf(percent, 1) || percent > 1 {
 		percent = 1
 	}
 
 	filled, empty = normalizeProgressChars(filled, empty)
 	filledWidth := int(percent * float64(width))
+	if filledWidth < 0 {
+		filledWidth = 0
+	} else if filledWidth > width {
+		filledWidth = width
+	}
 	emptyWidth := width - filledWidth
 
 	if len(colors) < 2 {
