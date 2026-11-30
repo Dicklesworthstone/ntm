@@ -1723,7 +1723,6 @@ func (s *AssignmentStore) CompleteTerminalReconciliation(ctx context.Context, be
 		return fmt.Errorf("%w: cannot retire %s while dispatch outcome is unknown", ErrDispatchOutcomeUnknown, beadID)
 	}
 
-	previousStatus := assignment.Status
 	now := time.Now().UTC()
 	assignment.Status = terminalStatus
 	assignment.ReservationState = ReservationReleased
@@ -1754,14 +1753,10 @@ func (s *AssignmentStore) CompleteTerminalReconciliation(ctx context.Context, be
 		s.mutex.Unlock()
 		return err
 	}
-	emitIdle := s.shouldEmitAgentIdleLocked(assignment, previousStatus, terminalStatus)
 	cloned := cloneAssignment(assignment)
 	s.mutex.Unlock()
 
 	emitAssignmentStatusEvent(s.SessionName, cloned, terminalStatus, reason)
-	if emitIdle {
-		emitAgentIdle(s.SessionName, cloned, previousStatus, terminalStatus)
-	}
 	return nil
 }
 
@@ -2114,14 +2109,10 @@ func (s *AssignmentStore) UpdateStatus(beadID string, newStatus AssignmentStatus
 		s.mutex.Unlock()
 		return err
 	}
-	emitIdle := s.shouldEmitAgentIdleLocked(persisted, prevStatus, newStatus)
 	cloned := cloneAssignment(persisted)
 	s.mutex.Unlock()
 
 	emitAssignmentStatusEvent(s.SessionName, cloned, newStatus, "")
-	if emitIdle {
-		emitAgentIdle(s.SessionName, cloned, prevStatus, newStatus)
-	}
 
 	return nil
 }
@@ -2177,14 +2168,10 @@ func (s *AssignmentStore) MarkFailed(beadID, reason string) error {
 		s.mutex.Unlock()
 		return err
 	}
-	emitIdle := s.shouldEmitAgentIdleLocked(persisted, prevStatus, StatusFailed)
 	cloned := cloneAssignment(persisted)
 	s.mutex.Unlock()
 
 	emitAssignmentStatusEvent(s.SessionName, cloned, StatusFailed, reason)
-	if emitIdle {
-		emitAgentIdle(s.SessionName, cloned, prevStatus, StatusFailed)
-	}
 
 	return nil
 }
@@ -2226,7 +2213,6 @@ func (s *AssignmentStore) transitionIfCurrent(ctx context.Context, observed *Ass
 	}
 
 	previous := cloneAssignment(current)
-	previousStatus := current.Status
 	now := time.Now().UTC()
 	current.Status = newStatus
 	switch newStatus {
@@ -2267,14 +2253,10 @@ func (s *AssignmentStore) transitionIfCurrent(ctx context.Context, observed *Ass
 		}
 		return false, err
 	}
-	emitIdle := s.shouldEmitAgentIdleLocked(persisted, previousStatus, newStatus)
 	cloned := cloneAssignment(persisted)
 	s.mutex.Unlock()
 
 	emitAssignmentStatusEvent(s.SessionName, cloned, newStatus, reason)
-	if emitIdle {
-		emitAgentIdle(s.SessionName, cloned, previousStatus, newStatus)
-	}
 	return true, nil
 }
 
@@ -2702,20 +2684,16 @@ func emitAssignmentStatusEvent(session string, a *Assignment, newStatus Assignme
 			baseDetails,
 		))
 	case StatusCompleted:
+		// Tracker completion is a fact about this assignment, not a live
+		// observation of its former pane. The pane may have been replaced or
+		// moved on to another task long before the tracker closes the bead.
+		// Only the live monitor can publish an agent idle transition.
 		events.DefaultEmitter().Emit(events.NewWebhookEvent(
 			events.WebhookBeadCompleted,
 			session,
 			paneID,
 			a.AgentType,
 			fmt.Sprintf("Bead completed: %s", a.BeadID),
-			baseDetails,
-		))
-		events.DefaultEmitter().Emit(events.NewWebhookEvent(
-			events.WebhookAgentCompleted,
-			session,
-			paneID,
-			a.AgentType,
-			fmt.Sprintf("Agent completed bead %s", a.BeadID),
 			baseDetails,
 		))
 	case StatusFailed:
@@ -2749,61 +2727,6 @@ func emitAssignmentStatusEvent(session string, a *Assignment, newStatus Assignme
 			details,
 		))
 	}
-}
-
-func (s *AssignmentStore) shouldEmitAgentIdleLocked(a *Assignment, prevStatus, newStatus AssignmentStatus) bool {
-	if a == nil {
-		return false
-	}
-	if prevStatus != StatusWorking {
-		return false
-	}
-	if newStatus != StatusCompleted && newStatus != StatusFailed {
-		return false
-	}
-	paneID, err := assignmentEventPaneID(a)
-	if err != nil {
-		return false
-	}
-
-	// Only emit idle when there are no remaining "working" assignments for this pane.
-	for _, other := range s.Assignments {
-		if other == nil {
-			continue
-		}
-		if other.Status == StatusWorking {
-			otherPaneID, identityErr := assignmentEventPaneID(other)
-			if identityErr != nil || otherPaneID == paneID {
-				return false
-			}
-		}
-	}
-
-	return true
-}
-
-func emitAgentIdle(session string, a *Assignment, prevStatus, newStatus AssignmentStatus) {
-	paneID, err := assignmentEventPaneID(a)
-	if err != nil {
-		return
-	}
-	events.DefaultEmitter().Emit(events.NewWebhookEvent(
-		events.WebhookAgentIdle,
-		session,
-		paneID,
-		a.AgentType,
-		"Agent idle (no active bead assignments)",
-		map[string]string{
-			"bead_id":     a.BeadID,
-			"bead_title":  a.BeadTitle,
-			"pane_id":     paneID,
-			"pane_index":  fmt.Sprintf("%d", a.Pane),
-			"agent_type":  a.AgentType,
-			"agent_name":  a.AgentName,
-			"prev_status": string(prevStatus),
-			"new_status":  string(newStatus),
-		},
-	))
 }
 
 func assignmentEventPaneID(a *Assignment) (string, error) {

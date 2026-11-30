@@ -6,7 +6,7 @@
 **Status:** IMPLEMENTED
 **Bead:** br-aa0nj (initial), bd-j9jo3.9.4 (refresh)
 **Created:** 2026-03-21
-**Updated:** 2026-03-26
+**Updated:** 2026-11-29
 
 ---
 
@@ -65,6 +65,54 @@ If a cursor expires (events have been garbage-collected), the events command ret
 
 The operator MUST call `--robot-snapshot` to resync and obtain a fresh cursor.
 
+### 2.3 Durable source observations
+
+Projection refreshes publish changes to source state. They do not renew an
+unchanged item merely because a CLI process starts, a cooldown expires, or old
+journal rows are collected. Each project and source has a durable observation
+baseline; a changed material value and its new baseline commit in one SQLite
+transaction. Concurrent collectors serialize publication, and an older
+collection cannot overwrite a newer baseline. An unavailable or incomplete
+source preserves its last valid baseline.
+
+The tracker observer reads the complete verified canonical Beads JSONL export,
+including custom statuses, closed beads, and comments. The first valid export
+establishes a quiet baseline. Later observed status changes, closes, and new
+comment identities produce `bead.updated`, `bead.closed`, and
+`bead.comment_added`, all with at least `interesting` actionability. These
+events do not depend on dispatch through `ntm assign`. A change of tracker
+source path establishes a new baseline rather than replaying its history.
+
+The resident monitor checks tracker changes and canonical live pane
+observations in its existing 10-second loop, independently of optional
+coordinator actions. A transition to confidently idle produces `agent.idle` at
+`interesting` actionability. This includes a turn that stops mid-task at an idle
+prompt; it does not assert task completion. An agent waiting on its own
+background job is not idle. First samples, stale or failed observations, and
+replacement pane/process identities cannot fabricate an idle transition.
+
+Tracker deltas describe successive valid observations. Intermediate statuses
+that change entirely between polling ticks are not reconstructed. Assignment
+webhooks remain a separate source of explicit bead outcome facts and can
+coexist with tracker observations of the same outcome; there is no exactly-once
+guarantee across these sources. Assignment webhooks do not synthesize agent
+completion or idle events.
+
+### 2.4 Session and project scope
+
+`--attention-session=S`, session-scoped event/digest queries, and corresponding
+HTTP/SSE/WebSocket filters include events for exactly `S` plus project-wide
+events whose `details.project_dir` matches that session's recorded canonical
+project directory. Tracker and mail producers preserve project scope instead
+of guessing a session or pane. Other sessions' events remain scoped to those
+sessions even when they share a project.
+
+An empty `session` field alone does not establish project membership.
+Unattributed global events and events from another project remain excluded from
+a session query; unknown session membership is exact-session-only. Unfiltered
+queries continue to include all projects. Long-lived stream subscriptions use
+the project membership resolved when the subscription starts.
+
 ---
 
 ## 3. Event Envelope
@@ -76,7 +124,7 @@ All events share a normalized envelope:
   "cursor": 42,
   "ts": "2026-03-21T02:30:45.123456Z",
   "session": "myproject",
-  "pane": "0.2",
+  "pane": 2,
   "category": "agent",
   "type": "state_change",
   "source": "activity_detector",
@@ -109,7 +157,7 @@ All events share a normalized envelope:
 | `cursor` | int64 | Yes | Monotonically increasing integer sequence cursor for replay (`> 0`). |
 | `ts` | string | Yes | RFC3339Nano timestamp when event occurred |
 | `session` | string | No | Session name if event is session-scoped. Absent for global events. |
-| `pane` | string | No | Pane identifier (`window.pane`) if event is pane-scoped. Absent otherwise. |
+| `pane` | integer | No | Pane index when known. The tmux physical `%ID` is never interpreted as an index. `details.pane_ref` preserves a full pane reference and `details.pane_index` explicitly represents index zero. |
 | `category` | string | Yes | Event category. See §3.2 |
 | `type` | string | Yes | Event type within category. See §3.2 |
 | `source` | string | Yes | Component that generated event (e.g., `activity_detector`, `health_monitor`, `bead_tracker`) |
@@ -125,6 +173,7 @@ All events share a normalized envelope:
 | Type | Description |
 |------|-------------|
 | `state_change` | Agent transitioned between idle/busy/error/compacting |
+| `idle` | Canonical live observation became confidently idle; available for operator inspection |
 | `output_detected` | New output appeared in agent pane |
 | `error_detected` | Error pattern detected in output |
 | `compaction_started` | Agent began context compaction |
@@ -148,6 +197,8 @@ All events share a normalized envelope:
 | `ready` | Bead became ready (blockers cleared) |
 | `claimed` | Bead claimed by an agent |
 | `closed` | Bead closed |
+| `updated` | Observed tracker status change, including custom statuses |
+| `comment_added` | New tracker comment identity observed |
 | `blocked` | Bead became blocked |
 | `priority_changed` | Bead priority changed |
 
@@ -193,8 +244,8 @@ Events are classified by how urgently they demand operator attention:
 
 | Class | Meaning | Examples |
 |-------|---------|----------|
-| `background` | Informational, no action typically needed | Agent became idle, session attached, heartbeat |
-| `interesting` | Worth noticing but not urgent | Agent output detected, bead ready, mail received |
+| `background` | Informational, no action typically needed | Session attached, heartbeat |
+| `interesting` | Worth noticing but not urgent | Agent became idle, tracker status changed, bead closed, comment added, mail received |
 | `action_required` | Demands prompt operator decision | Error detected, quota exceeded, conflict, crash |
 
 **Important:** Actionability is NOT the same as severity. A `warning` severity event might be `background` (e.g., quota at 80%), while an `info` severity event might be `action_required` (e.g., explicit approval request).
@@ -373,7 +424,7 @@ ntm --robot-digest --profile=minimal
       "action_required": 1
     },
     "highlights": [
-      "Agent cc_2 finished task (idle after 5m42s)",
+      "Agent cc_2 became idle; inspect its output before assigning more work",
       "Bead br-xyz became ready",
       "Alert: quota at 85%"
     ],

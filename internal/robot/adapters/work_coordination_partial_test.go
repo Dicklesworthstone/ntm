@@ -118,6 +118,147 @@ func TestCoordinationInboxSweepHasConstantUpperBound(t *testing.T) {
 	if !strings.Contains(section.Reason, "32 of 600 registered agents") {
 		t.Fatalf("unqualified partial mail totals: reason=%q", section.Reason)
 	}
+	if !section.MailComplete {
+		t.Fatal("successful sweep of the bounded active-agent set must be complete")
+	}
+}
+
+func TestCoordinationCollectSourceCompleteness(t *testing.T) {
+	for _, tc := range []struct {
+		name                     string
+		agents                   int
+		failedAgent              string
+		listFailure              bool
+		reservationFailure       bool
+		reservations             int
+		wantMailComplete         bool
+		wantMail                 bool
+		wantPendingAck           int
+		wantReservationsComplete bool
+		wantReason               string
+	}{
+		{name: "complete", agents: 2, reservations: 1, wantMailComplete: true, wantMail: true, wantPendingAck: 2, wantReservationsComplete: true},
+		{name: "partial_inbox_error", agents: 2, failedAgent: "Agent001", reservations: 1, wantMail: true, wantPendingAck: 1, wantReservationsComplete: true, wantReason: "incomplete: 1 of 2 inboxes read"},
+		{name: "all_inboxes_failed", agents: 1, failedAgent: "Agent000", wantReservationsComplete: true, wantReason: "incomplete: 0 of 1 inboxes read"},
+		{name: "agent_list_failed", agents: 2, listFailure: true, reservations: 1, wantReservationsComplete: true, wantReason: "list_agents failed"},
+		{name: "reservation_read_failed", agents: 2, reservationFailure: true, wantMailComplete: true, wantMail: true, wantPendingAck: 2},
+		{name: "complete_empty", wantMailComplete: true, wantMail: true, wantReservationsComplete: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			project := t.TempDir()
+			now := time.Now().UTC()
+			var fetches atomic.Int64
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.Method == http.MethodGet {
+					_, _ = w.Write([]byte(`{"status":"ok"}`))
+					return
+				}
+				var req struct {
+					ID     any    `json:"id"`
+					Method string `json:"method"`
+					Params struct {
+						Name      string         `json:"name"`
+						URI       string         `json:"uri"`
+						Arguments map[string]any `json:"arguments"`
+					} `json:"params"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Error(err)
+					http.Error(w, "invalid request", http.StatusBadRequest)
+					return
+				}
+				respond := func(result any) {
+					_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
+				}
+				resource := func(result any) {
+					text, _ := json.Marshal(result)
+					respond(map[string]any{"contents": []map[string]any{{"text": string(text)}}})
+				}
+				fail := func(message string) {
+					_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32000, "message": message}})
+				}
+				switch {
+				case req.Params.Name == "health_check":
+					respond(map[string]any{"status": "ok"})
+				case req.Method == "resources/read" && strings.HasPrefix(req.Params.URI, "resource://agents/"):
+					if tc.listFailure {
+						fail("agent listing unavailable")
+						return
+					}
+					agents := make([]map[string]any, 0, tc.agents)
+					for i := range tc.agents {
+						agents = append(agents, map[string]any{"id": i + 1, "name": fmt.Sprintf("Agent%03d", i), "last_active_ts": now.Format(time.RFC3339)})
+					}
+					resource(map[string]any{"agents": agents})
+				case req.Params.Name == "fetch_inbox":
+					fetches.Add(1)
+					if req.Params.Arguments["agent_name"] == tc.failedAgent {
+						fail("inbox unavailable")
+						return
+					}
+					respond(map[string]any{"result": []map[string]any{{"id": 1, "from": "Sender", "subject": "Review", "ack_required": true, "created_ts": now.Format(time.RFC3339)}}})
+				case req.Method == "resources/read" && strings.HasPrefix(req.Params.URI, "resource://file_reservations/"):
+					if tc.reservationFailure {
+						fail("reservations unavailable")
+						return
+					}
+					reservations := make([]map[string]any, 0, tc.reservations)
+					for i := range tc.reservations {
+						reservations = append(reservations, map[string]any{"id": i + 1, "project_id": 17, "agent": "Peer", "path_pattern": fmt.Sprintf("src/%d.go", i), "exclusive": true, "expires_ts": now.Add(time.Hour).Format(time.RFC3339)})
+					}
+					resource(reservations)
+				default:
+					t.Errorf("unexpected request: %s %s %s", req.Method, req.Params.Name, req.Params.URI)
+					fail("unexpected request")
+				}
+			}))
+			defer server.Close()
+			adapter := NewWorkCoordinationAdapter(WorkCoordinationAdapterConfig{
+				ProjectDir: project, AgentMailEnabled: true,
+				AgentMailClient: agentmail.NewClient(agentmail.WithBaseURL(server.URL+"/"), agentmail.WithProjectKey(project)),
+			})
+			section := adapter.collectCoordination(context.Background(), now)
+			if section.MailComplete != tc.wantMailComplete || section.ReservationsComplete != tc.wantReservationsComplete {
+				t.Fatalf("source completeness = mail %t, reservations %t; want %t, %t", section.MailComplete, section.ReservationsComplete, tc.wantMailComplete, tc.wantReservationsComplete)
+			}
+			if (section.Mail != nil) != tc.wantMail {
+				t.Fatalf("mail = %+v, want present=%t", section.Mail, tc.wantMail)
+			}
+			if section.Mail != nil && (section.Mail.PendingAck != tc.wantPendingAck || section.Mail.TotalUnread != tc.wantPendingAck) {
+				t.Fatalf("mail = %+v, want %d pending/unread", section.Mail, tc.wantPendingAck)
+			}
+			if tc.wantMail && section.Threads == nil {
+				t.Fatal("a known mail result must include its thread summary, even when empty")
+			}
+			if (section.Reservations != nil) != tc.wantReservationsComplete {
+				t.Fatalf("reservations = %+v, want present=%t", section.Reservations, tc.wantReservationsComplete)
+			}
+			if section.Reservations != nil && section.Reservations.Active != tc.reservations {
+				t.Fatalf("active reservations = %d, want %d", section.Reservations.Active, tc.reservations)
+			}
+			if !section.Available {
+				t.Fatal("a successful source must keep coordination available, including an authoritative empty result")
+			}
+			if tc.wantReason != "" && !strings.Contains(section.Reason, tc.wantReason) {
+				t.Fatalf("reason = %q, want %q", section.Reason, tc.wantReason)
+			}
+			wantFetches := tc.agents
+			if tc.listFailure {
+				wantFetches = 0
+			}
+			if got := fetches.Load(); got != int64(wantFetches) {
+				t.Fatalf("fetch_inbox calls = %d, want %d", got, wantFetches)
+			}
+			wire, err := json.Marshal(section)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(wire), "Complete") || strings.Contains(string(wire), "_complete") {
+				t.Fatalf("internal collection authority leaked to the wire: %s", wire)
+			}
+		})
+	}
 }
 
 func TestCoordinationDisabledAgentMailMakesNoRequests(t *testing.T) {
@@ -196,6 +337,9 @@ func TestCollectPreservesWorkWhenMailEnrichmentTimesOut(t *testing.T) {
 	}
 	if batch.Coordination.Available && !strings.Contains(batch.Coordination.Reason, "timed out") {
 		t.Fatalf("coordination = available with reason %q, want a timeout marker on a cut-short sweep", batch.Coordination.Reason)
+	}
+	if batch.Coordination.MailComplete {
+		t.Fatal("a timed-out inbox sweep cannot advance an authoritative mail baseline")
 	}
 	// Bounded: the deadline plus at most one in-flight inbox round per worker.
 	if elapsed > 4*time.Second {

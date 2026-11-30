@@ -118,6 +118,10 @@ type WSAttentionSub struct {
 	StartedAt time.Time `json:"started_at"`
 
 	feed attentionStreamFeed
+	// Resolve durable project membership once for this subscription. The maps
+	// are immutable; topic removal changes only the active topics slice.
+	scope       robot.AttentionScope
+	topicScopes map[string]robot.AttentionScope
 
 	// EventCount is the number of events delivered since subscription started.
 	EventCount int64 `json:"event_count"`
@@ -1537,7 +1541,7 @@ func (c *WSClient) handleAttentionSubscribeWithFeed(feed attentionStreamFeed, ms
 
 	session := ""
 	if s, ok := msg.Data["session"].(string); ok {
-		session = s
+		session = strings.TrimSpace(s)
 	}
 
 	profile := ""
@@ -1581,6 +1585,13 @@ func (c *WSClient) handleAttentionSubscribeWithFeed(feed attentionStreamFeed, ms
 	// Replace the previous durable subscription and its hub memberships.
 	c.cancelAttentionSubscription()
 
+	topicScopes := make(map[string]robot.AttentionScope, len(topics))
+	for _, topic := range topics {
+		if topic != "attention" && topic != "attention:*" && strings.HasPrefix(topic, "attention:") {
+			topicScopes[topic] = feed.Scope(strings.TrimPrefix(topic, "attention:"))
+		}
+	}
+
 	// Create new attention subscription
 	sub := &WSAttentionSub{
 		Active:              true,
@@ -1594,6 +1605,8 @@ func (c *WSClient) handleAttentionSubscribeWithFeed(feed attentionStreamFeed, ms
 		ExcludeSnoozed:      excludeSnoozed,
 		StartedAt:           time.Now(),
 		feed:                feed,
+		scope:               feed.Scope(session),
+		topicScopes:         topicScopes,
 		topics:              append([]string(nil), topics...),
 		replaying:           sinceCursor >= 0,
 	}
@@ -1840,27 +1853,33 @@ func (c *WSClient) removeAttentionTopics(topics []string) {
 	}
 }
 
-// matchesAttentionTopics reports whether an event satisfies the subscribed
-// attention topic scope. Wildcard topics ("attention", "attention:*") match
-// all sessions; session-scoped topics ("attention:<session>") only match
-// events belonging to one of those subscribed sessions.
-func matchesAttentionTopics(topics []string, event robot.AttentionEvent) bool {
-	if len(topics) == 0 {
-		return true
+// attentionTopic selects the subscribed route for a session event or an event
+// from its verified project. Unattributed global events require a wildcard.
+func (sub WSAttentionSub) attentionTopic(event robot.AttentionEvent) string {
+	if len(sub.topics) == 0 {
+		return "attention"
 	}
-	sessionTopic := ""
-	if event.Session != "" {
-		sessionTopic = "attention:" + event.Session
-	}
-	for _, t := range topics {
-		if t == "attention" || t == "attention:*" {
-			return true
+	wildcard := false
+	for _, topic := range sub.topics {
+		if topic == "attention" || topic == "attention:*" {
+			wildcard = true
+			continue
 		}
-		if sessionTopic != "" && t == sessionTopic {
-			return true
+		if !strings.HasPrefix(topic, "attention:") {
+			continue
+		}
+		scope, ok := sub.topicScopes[topic]
+		if !ok {
+			scope = robot.AttentionScope{Session: strings.TrimPrefix(topic, "attention:")}
+		}
+		if scope.Session != "" && scope.Matches(event) {
+			return topic
 		}
 	}
-	return false
+	if wildcard {
+		return "attention"
+	}
+	return ""
 }
 
 // deliverAttentionEvent delivers a single attention event to the client.
@@ -1868,11 +1887,12 @@ func matchesAttentionTopics(topics []string, event robot.AttentionEvent) bool {
 // and operator muted/snoozed exclusion filters consistently for both replay and
 // live WebSocket attention delivery.
 func matchesAttentionSub(sub WSAttentionSub, event robot.AttentionEvent) bool {
-	if !matchesAttentionTopics(sub.topics, event) {
+	if sub.attentionTopic(event) == "" {
 		return false
 	}
-	if sub.Session != "" && event.Session != sub.Session {
-		return false
+	scope := sub.scope
+	if scope.Session != sub.Session {
+		scope = robot.AttentionScope{Session: sub.Session}
 	}
 	if sub.Profile != "" {
 		resolved := robot.ResolveEffectiveFilters(sub.Profile, robot.ProfileFilters{})
@@ -1880,7 +1900,7 @@ func matchesAttentionSub(sub WSAttentionSub, event robot.AttentionEvent) bool {
 			return false
 		}
 	}
-	if !matchesAttentionFilters(event, sub.CategoryFilter, "", sub.ActionabilityFilter) {
+	if !matchesAttentionFilters(event, sub.CategoryFilter, scope, sub.ActionabilityFilter) {
 		return false
 	}
 	if sub.ExcludeMuted && attentionEventIsMuted(event) {
@@ -1998,17 +2018,7 @@ func (c *WSClient) deliverAttentionEvent(event robot.AttentionEvent, expected *W
 		return
 	}
 
-	// Determine target topic
-	topic := "attention"
-	if event.Session != "" {
-		sessionTopic := "attention:" + event.Session
-		for _, t := range criteria.topics {
-			if t == sessionTopic {
-				topic = sessionTopic
-				break
-			}
-		}
-	}
+	topic := criteria.attentionTopic(event)
 
 	// Build event envelope
 	wsEvent := &WSEvent{
@@ -2027,7 +2037,7 @@ func (c *WSClient) deliverAttentionEvent(event robot.AttentionEvent, expected *W
 			// feed callback; an in-flight callback for a replaced subscription
 			// must not stop the new one.
 			c.attentionSubMu.Lock()
-			current := c.attentionSub == expected && expected.Active && matchesAttentionTopics(expected.topics, event)
+			current := c.attentionSub == expected && expected.Active && expected.attentionTopic(event) == topic
 			if current {
 				expected.Active = false
 				c.sendError("", "REDACTION_FAILED", "attention event could not be disclosed safely; resynchronize the subscription")
@@ -2045,7 +2055,7 @@ func (c *WSClient) deliverAttentionEvent(event robot.AttentionEvent, expected *W
 	// invalidated the snapshot. Sending and committing the cursor must be one
 	// operation with respect to those changes.
 	c.attentionSubMu.Lock()
-	if c.attentionSub != expected || !expected.Active || event.Cursor <= expected.Cursor || !matchesAttentionTopics(expected.topics, event) {
+	if c.attentionSub != expected || !expected.Active || event.Cursor <= expected.Cursor || expected.attentionTopic(event) != topic {
 		c.attentionSubMu.Unlock()
 		return
 	}
@@ -2094,6 +2104,8 @@ func (c *WSClient) deliverAttentionReplay(events []robot.AttentionEvent, topics 
 		ExcludeMuted:        sub.ExcludeMuted,
 		ExcludeSnoozed:      sub.ExcludeSnoozed,
 		topics:              append([]string(nil), replayTopics...),
+		scope:               sub.scope,
+		topicScopes:         sub.topicScopes,
 	}
 	c.attentionSubMu.Unlock()
 
@@ -2114,17 +2126,7 @@ func (c *WSClient) deliverAttentionReplay(events []robot.AttentionEvent, topics 
 			continue
 		}
 
-		// Determine topic
-		topic := "attention"
-		if event.Session != "" {
-			sessionTopic := "attention:" + event.Session
-			for _, t := range topics {
-				if t == sessionTopic {
-					topic = sessionTopic
-					break
-				}
-			}
-		}
+		topic := criteria.attentionTopic(event)
 
 		// Build replay event
 		wsEvent := &WSEvent{
@@ -2163,6 +2165,10 @@ func (c *WSClient) deliverAttentionReplay(events []robot.AttentionEvent, topics 
 				return delivered, errAttentionOverflow
 			}
 			return delivered, errors.New("attention subscription became inactive during replay")
+		}
+		if sub.attentionTopic(event) != topic {
+			c.attentionSubMu.Unlock()
+			continue
 		}
 		if !c.trySend(data, nil) {
 			c.stopAttentionOnOverflow(sub)

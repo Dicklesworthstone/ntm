@@ -274,7 +274,7 @@ func TestRuntimeStore_GetRecentAttentionEventsAndDedupLookup(t *testing.T) {
 		}
 	}
 
-	recent, err := store.GetRecentAttentionEvents(5, "")
+	recent, err := store.GetRecentAttentionEvents(5, "", "")
 	if err != nil {
 		t.Fatalf("GetRecentAttentionEvents(all): %v", err)
 	}
@@ -282,7 +282,7 @@ func TestRuntimeStore_GetRecentAttentionEventsAndDedupLookup(t *testing.T) {
 		t.Fatalf("unexpected recent tail: len=%d first=%d last=%d", len(recent), recent[0].Cursor, recent[len(recent)-1].Cursor)
 	}
 
-	alphaRecent, err := store.GetRecentAttentionEvents(3, "alpha")
+	alphaRecent, err := store.GetRecentAttentionEvents(3, "alpha", "")
 	if err != nil {
 		t.Fatalf("GetRecentAttentionEvents(alpha): %v", err)
 	}

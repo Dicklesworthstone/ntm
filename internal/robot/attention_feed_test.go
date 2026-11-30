@@ -1,8 +1,10 @@
 package robot
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2089,6 +2091,215 @@ func newTestAttentionStore(t *testing.T) *state.Store {
 	return store
 }
 
+func normalizedAttentionFixture(at time.Time, bead string, pending int) *adapters.AggregatedSignals {
+	signals := &adapters.AggregatedSignals{
+		CollectedAt:  at,
+		Work:         &adapters.WorkSection{Available: true, Triage: &adapters.WorkTriage{}},
+		Coordination: &adapters.CoordinationSection{Available: true, MailComplete: true, ReservationsComplete: true},
+	}
+	if bead != "" {
+		signals.Work.Triage = &adapters.WorkTriage{TopRecommendation: &adapters.WorkRecommendation{ID: bead, Title: "Ready task", Priority: 1}}
+	}
+	if pending > 0 {
+		signals.Coordination.Problems = []adapters.CoordinationProblem{{
+			Kind: "pending_ack", Severity: "warning", Summary: fmt.Sprintf("%d message(s) awaiting acknowledgement", pending), Agents: []string{"BlueLake"},
+		}}
+	}
+	return signals
+}
+
+func TestNormalizedAttentionObservationSurvivesRestartAndCooldown(t *testing.T) {
+	project, dbPath := t.TempDir(), filepath.Join(t.TempDir(), "attention.db")
+	openFeed := func() (*AttentionFeed, *state.Store) {
+		store, err := state.Open(dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Migrate(); err != nil {
+			t.Fatal(err)
+		}
+		feed := NewAttentionFeed(AttentionFeedConfig{JournalSize: 100, RetentionPeriod: time.Hour}, WithAttentionStore(store))
+		t.Cleanup(func() { feed.Stop(); _ = store.Close() })
+		return feed, store
+	}
+	feed, store := openFeed()
+	at := time.Now().UTC()
+	if err := store.UpsertRuntimeSession(&state.RuntimeSession{Name: "proj", ProjectPath: project, HealthStatus: state.HealthStatusHealthy, CollectedAt: at, StaleAfter: at.Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := publishNormalizedAttentionSignals(context.Background(), feed, store, project, normalizedAttentionFixture(at, "bd-1", 106)); err != nil {
+		t.Fatal(err)
+	}
+	cursor := feed.Stats().NewestCursor
+	if cursor != 2 {
+		t.Fatalf("initial cursor = %d, want two source facts", cursor)
+	}
+
+	// Reopen the same SQLite database through a fresh feed, just as each CLI
+	// invocation does. Passing the old cooldown must not re-announce state.
+	restarted, reopened := openFeed()
+	if err := publishNormalizedAttentionSignals(context.Background(), restarted, reopened, project, normalizedAttentionFixture(at.Add(3*time.Minute), "bd-1", 106)); err != nil {
+		t.Fatal(err)
+	}
+	quiet := checkAttentionConditionsWithFeedAndState(restarted, []string{WaitConditionAttention}, cursor, "proj", "operator", nil)
+	if quiet == nil || quiet.Met || quiet.NextCursor != cursor {
+		t.Fatalf("unchanged startup refresh woke attention: %+v", quiet)
+	}
+	// The same key with a changed ack count is a real change, even inside
+	// the former cooldown. It must wake the session-scoped operator loop.
+	if err := publishNormalizedAttentionSignals(context.Background(), restarted, reopened, project, normalizedAttentionFixture(at.Add(3*time.Minute+time.Second), "bd-1", 107)); err != nil {
+		t.Fatal(err)
+	}
+	wake := checkAttentionConditionsWithFeedAndState(restarted, []string{WaitConditionAttention}, cursor, "proj", "operator", nil)
+	if wake == nil || !wake.Met || wake.TriggerEvent == nil || wake.TriggerEvent.Type != EventTypeMailAckRequired || wake.TriggerEvent.Session != "" {
+		t.Fatalf("project mail change did not wake session: %+v", wake)
+	}
+	if again := checkAttentionConditionsWithFeedAndState(restarted, []string{WaitConditionAttention}, wake.NextCursor, "proj", "operator", nil); again.Met {
+		t.Fatalf("cursor handoff replayed change: %+v", again)
+	}
+}
+
+func TestNormalizedAttentionObservationReactivationAndJournalGC(t *testing.T) {
+	store := newTestAttentionStore(t)
+	feed := NewAttentionFeed(AttentionFeedConfig{JournalSize: 100, RetentionPeriod: time.Hour}, WithAttentionStore(store))
+	t.Cleanup(feed.Stop)
+	project, at := t.TempDir(), time.Now().UTC()
+	publish := func(step int, bead string) {
+		t.Helper()
+		if err := publishNormalizedAttentionSignals(context.Background(), feed, store, project, normalizedAttentionFixture(at.Add(time.Duration(step)*time.Second), bead, 0)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	publish(0, "bd-A")
+	publish(1, "bd-B")
+	publish(2, "bd-A")
+	publish(3, "")
+	publish(4, "bd-A")
+	events, _, err := feed.Replay(0, 100)
+	if err != nil || len(events) != 4 {
+		t.Fatalf("reactivations = %d, error %v; want 4", len(events), err)
+	}
+	if _, err := store.DB().Exec(`UPDATE attention_events SET expires_at = datetime('now', '-1 hour')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.GCExpiredEvents(); err != nil {
+		t.Fatal(err)
+	}
+	restarted := NewAttentionFeed(AttentionFeedConfig{JournalSize: 100, RetentionPeriod: time.Hour}, WithAttentionStore(store))
+	t.Cleanup(restarted.Stop)
+	if err := publishNormalizedAttentionSignals(context.Background(), restarted, store, project, normalizedAttentionFixture(at.Add(2*time.Hour), "bd-A", 0)); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := store.GetAttentionEventsSince(0, 100)
+	if err != nil || len(rows) != 0 {
+		t.Fatalf("journal GC lost current observation baseline: %d events, %v", len(rows), err)
+	}
+}
+
+func TestNormalizedAttentionConcurrentPublishersAndProjectIsolation(t *testing.T) {
+	project, dbPath := t.TempDir(), filepath.Join(t.TempDir(), "attention.db")
+	stores := make([]*state.Store, 4)
+	feeds := make([]*AttentionFeed, len(stores))
+	for i := range stores {
+		var err error
+		stores[i], err = state.Open(dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := stores[i].Migrate(); err != nil {
+			t.Fatal(err)
+		}
+		feeds[i] = NewAttentionFeed(AttentionFeedConfig{JournalSize: 100, RetentionPeriod: time.Hour}, WithAttentionStore(stores[i]))
+		feed, store := feeds[i], stores[i]
+		t.Cleanup(func() { feed.Stop(); _ = store.Close() })
+	}
+	start, errs := make(chan struct{}), make(chan error, len(feeds))
+	at := time.Now().UTC()
+	for i, feed := range feeds {
+		go func(i int, feed *AttentionFeed) {
+			<-start
+			errs <- publishNormalizedAttentionSignals(context.Background(), feed, stores[i], project, normalizedAttentionFixture(at.Add(time.Duration(i)*time.Millisecond), "same-id", 106))
+		}(i, feed)
+	}
+	close(start)
+	for range feeds {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows, err := stores[0].GetAttentionEventsSince(0, 100)
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("concurrent refresh appended %d rows, error %v; want 2", len(rows), err)
+	}
+	otherProject := t.TempDir()
+	if err := publishNormalizedAttentionSignals(context.Background(), feeds[0], stores[0], otherProject, normalizedAttentionFixture(at.Add(time.Second), "same-id", 106)); err != nil {
+		t.Fatal(err)
+	}
+	rows, err = stores[0].GetAttentionEventsSince(0, 100)
+	if err != nil || len(rows) != 4 {
+		t.Fatalf("project identities collided: %d rows, %v", len(rows), err)
+	}
+}
+
+func TestAttentionProjectScopeAcrossWaitEventsTailAndDigest(t *testing.T) {
+	store := newTestAttentionStore(t)
+	feed := NewAttentionFeed(AttentionFeedConfig{JournalSize: 100, RetentionPeriod: time.Hour}, WithAttentionStore(store))
+	t.Cleanup(feed.Stop)
+	project, other, at := t.TempDir(), t.TempDir(), time.Now().UTC()
+	if err := store.UpsertRuntimeSession(&state.RuntimeSession{Name: "proj", ProjectPath: project, HealthStatus: state.HealthStatusHealthy, CollectedAt: at, StaleAfter: at.Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	appendMail := func(session, path string) AttentionEvent {
+		return feed.Append(AttentionEvent{Session: session, Category: EventCategoryMail, Type: EventTypeMailAckRequired,
+			Actionability: ActionabilityActionRequired, Severity: SeverityWarning, Summary: "pending ack", Details: map[string]any{"project_dir": path}})
+	}
+	want := appendMail("", project)
+	appendMail("", other)
+	appendMail("", "")
+	appendMail("other-session", project)
+	for _, tail := range []bool{false, true} {
+		out, code := BuildEventsOutput(EventsOptions{Feed: feed, Session: "proj", Limit: 100, Tail: tail})
+		if code != 200 || len(out.Events) != 1 || out.Events[0].Cursor != want.Cursor {
+			t.Fatalf("events tail=%v, code=%d: %+v", tail, code, out.Events)
+		}
+	}
+	digest, err := feed.Digest(0, AttentionDigestOptions{Session: "proj"})
+	if err != nil || digest.EventCount != 1 {
+		t.Fatalf("scoped digest = %+v, %v", digest, err)
+	}
+	got := checkAttentionConditionsWithFeedAndState(feed, []string{WaitConditionAttention}, 0, "proj", "operator", nil)
+	if got == nil || !got.Met || got.TriggerEvent.Cursor != want.Cursor {
+		t.Fatalf("scoped wait = %+v", got)
+	}
+	unknown := checkAttentionConditionsWithFeedAndState(feed, []string{WaitConditionAttention}, 0, "unknown", "operator", nil)
+	if unknown == nil || unknown.Met {
+		t.Fatalf("unknown session admitted project events: %+v", unknown)
+	}
+}
+
+func TestBeadCloseAttentionUsesPaneIndexAcrossReplay(t *testing.T) {
+	store := newTestAttentionStore(t)
+	feed := NewAttentionFeed(AttentionFeedConfig{JournalSize: 100, RetentionPeriod: time.Hour}, WithAttentionStore(store))
+	t.Cleanup(feed.Stop)
+	for _, index := range []string{"0", "3"} {
+		event, ok := feed.PublishBusEvent(ntmevents.NewWebhookEvent(ntmevents.WebhookBeadCompleted, "proj", "%34", "claude", "closed", map[string]string{"pane_index": index, "bead_id": "bd-1"}))
+		if !ok || fmt.Sprint(event.Pane) != index || event.Actionability != ActionabilityInteresting {
+			t.Fatalf("live close = %+v", event)
+		}
+		replayed, _, err := feed.Replay(event.Cursor-1, 1)
+		if err != nil || len(replayed) != 1 || fmt.Sprint(replayed[0].Pane) != index {
+			t.Fatalf("replayed close = %+v, %v", replayed, err)
+		}
+		wake := checkAttentionConditionsWithFeedAndState(feed, []string{WaitConditionAttention}, event.Cursor-1, "proj", "operator", nil)
+		if wake == nil || !wake.Met {
+			t.Fatalf("bead close did not wake operator: %+v", wake)
+		}
+	}
+	if event := NewBeadEvent(EventTypeBeadClosed, "bd-2", "Self-picked", nil); event.Actionability != ActionabilityInteresting {
+		t.Fatalf("tracker close = %+v", event)
+	}
+}
+
 func TestPersistNormalizedProjection_ReplacesRows(t *testing.T) {
 	t.Parallel()
 	store := newTestAttentionStore(t)
@@ -2513,6 +2724,7 @@ func TestPublishNormalizedAttentionSignals_DeduplicatesRefreshOutput(t *testing.
 	signals := &adapters.AggregatedSignals{
 		CollectedAt: collectedAt,
 		Work: &adapters.WorkSection{
+			Available: true,
 			Triage: &adapters.WorkTriage{
 				TopRecommendation: &adapters.WorkRecommendation{
 					ID:       "bd-42",
@@ -2524,6 +2736,7 @@ func TestPublishNormalizedAttentionSignals_DeduplicatesRefreshOutput(t *testing.
 			},
 		},
 		Coordination: &adapters.CoordinationSection{
+			Available: true, ReservationsComplete: true,
 			Problems: []adapters.CoordinationProblem{
 				{
 					Kind:     "reservation_conflict",
@@ -2552,8 +2765,13 @@ func TestPublishNormalizedAttentionSignals_DeduplicatesRefreshOutput(t *testing.
 		},
 	}
 
-	publishNormalizedAttentionSignals(feed, nil, "ntm--proj", signals)
-	publishNormalizedAttentionSignals(feed, nil, "ntm--proj", signals)
+	project := t.TempDir()
+	if err := publishNormalizedAttentionSignals(context.Background(), feed, nil, project, signals); err != nil {
+		t.Fatal(err)
+	}
+	if err := publishNormalizedAttentionSignals(context.Background(), feed, nil, project, signals); err != nil {
+		t.Fatal(err)
+	}
 
 	events, _, err := feed.Replay(0, 100)
 	if err != nil {

@@ -12,6 +12,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/Dicklesworthstone/ntm/internal/robot"
 	"github.com/Dicklesworthstone/ntm/internal/state"
 )
 
@@ -260,7 +261,8 @@ func runAttentionList(cmd *cobra.Command, sessionFilter string, limit int, inclu
 	}
 
 	sessionFilter = strings.TrimSpace(sessionFilter)
-	events, err := store.GetRecentAttentionEvents(scanLimit, sessionFilter)
+	scope := robot.ResolveAttentionScope(store, sessionFilter)
+	events, err := store.GetRecentAttentionEvents(scanLimit, sessionFilter, scope.ProjectDir)
 	if err != nil {
 		return writeAttentionError(cmd, fmt.Errorf("load attention events: %w", err), "INTERNAL_ERROR", emitJSON)
 	}
@@ -280,9 +282,6 @@ func runAttentionList(cmd *cobra.Command, sessionFilter string, limit int, inclu
 	// bounded to limit after filtering dismissed/snoozed items.
 	for i := 0; i < len(events) && len(items) < limit; i++ {
 		ev := events[i]
-		if sessionFilter != "" && ev.SessionName != sessionFilter {
-			continue
-		}
 		st, hasState := statesByCursor[ev.Cursor]
 		stateLabel := string(state.AttentionStateNew)
 		if hasState && st.State != "" {

@@ -200,6 +200,7 @@ type attentionStreamFeed interface {
 	Stats() robot.JournalStats
 	Replay(sinceCursor int64, limit int) ([]robot.AttentionEvent, int64, error)
 	Subscribe(robot.AttentionHandler) func()
+	Scope(session string) robot.AttentionScope
 }
 
 type preparedAttentionStream struct {
@@ -298,14 +299,14 @@ func (s *Server) writeAttentionReplay(
 	flusher http.Flusher,
 	events []robot.AttentionEvent,
 	categoryFilter []string,
-	sessionFilter string,
+	scope robot.AttentionScope,
 	actionabilityFilter []string,
 	replayCursor int64,
 ) (int64, int, error) {
 	delivered := 0
 	for _, event := range events {
 		if event.Type == robot.EventType(robot.DefaultTransportLiveness.HeartbeatType) ||
-			!matchesAttentionFilters(event, categoryFilter, sessionFilter, actionabilityFilter) {
+			!matchesAttentionFilters(event, categoryFilter, scope, actionabilityFilter) {
 			// Match the live stream path: transport heartbeat events are not emitted as attention items.
 			replayCursor = max(replayCursor, event.Cursor)
 			continue
@@ -366,6 +367,7 @@ func (s *Server) handleAttentionStreamV1(w http.ResponseWriter, r *http.Request)
 	}
 
 	feed := s.getAttentionFeed()
+	scope := feed.Scope(sessionFilter)
 	prepared, err := prepareAttentionStream(feed, sinceCursor, 100)
 	if err != nil {
 		var cursorErr *robot.CursorExpiredError
@@ -430,7 +432,7 @@ func (s *Server) handleAttentionStreamV1(w http.ResponseWriter, r *http.Request)
 		flusher,
 		prepared.replayEvents,
 		categoryFilter,
-		sessionFilter,
+		scope,
 		actionabilityFilter,
 		replayCursor,
 	)
@@ -486,7 +488,7 @@ func (s *Server) handleAttentionStreamV1(w http.ResponseWriter, r *http.Request)
 				// SSE uses its own transport heartbeat framing instead of replay/feed events.
 				continue
 			}
-			if !matchesAttentionFilters(event, categoryFilter, sessionFilter, actionabilityFilter) {
+			if !matchesAttentionFilters(event, categoryFilter, scope, actionabilityFilter) {
 				filteredSinceHeartbeat++
 				continue
 			}
@@ -1232,7 +1234,7 @@ func attentionCursorExpired(sinceCursor int64, stats robot.JournalStats) (bool, 
 }
 
 // matchesAttentionFilters checks if an event matches the specified filters.
-func matchesAttentionFilters(event robot.AttentionEvent, categoryFilter []string, sessionFilter string, actionabilityFilter []string) bool {
+func matchesAttentionFilters(event robot.AttentionEvent, categoryFilter []string, scope robot.AttentionScope, actionabilityFilter []string) bool {
 	// Category filter
 	if len(categoryFilter) > 0 {
 		matched := false
@@ -1247,8 +1249,8 @@ func matchesAttentionFilters(event robot.AttentionEvent, categoryFilter []string
 		}
 	}
 
-	// Session filter
-	if sessionFilter != "" && event.Session != sessionFilter {
+	// Session and verified project membership share the robot query contract.
+	if !scope.Matches(event) {
 		return false
 	}
 

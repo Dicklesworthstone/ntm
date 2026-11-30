@@ -1409,6 +1409,62 @@ func TestWSAttentionSessionScopedTopicsIsolateAndUnsubscribe(t *testing.T) {
 	}
 }
 
+func TestWSAttentionProjectScopeReplayLiveAndUnsubscribe(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name    string
+		topic   string
+		session string
+		route   string
+	}{
+		{name: "session_topic", topic: "attention:scope-a", route: "attention:scope-a"},
+		{name: "explicit_session_filter", topic: "attention:*", session: "scope-a", route: "attention"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			feed, _, project, otherProject := newProjectScopedAttentionTestFeed(t)
+			for _, event := range projectScopedAttentionTestEvents(project, otherProject, "replay-") {
+				feed.Append(event)
+			}
+			client := &WSClient{
+				id: "scope-regression", hub: NewWSHub(), send: make(chan []byte, 32), topics: make(map[string]struct{}),
+			}
+			t.Cleanup(client.cancelAttentionSubscription)
+			result := client.handleAttentionSubscribeWithFeed(feed, WSMessage{Data: map[string]any{
+				"since_cursor": int64(0), "session": test.session,
+			}}, []string{test.topic})
+			if result["subscribed"] != true || result["replay_count"] != 2 {
+				t.Fatalf("subscription did not replay exactly session and project events: %+v", result)
+			}
+			for _, event := range projectScopedAttentionTestEvents(project, otherProject, "live-") {
+				feed.Append(event)
+			}
+			want := []string{"replay-session", "replay-project", "live-session", "live-project"}
+			if len(client.send) != len(want) {
+				t.Fatalf("got %d frames, want %d", len(client.send), len(want))
+			}
+			for _, summary := range want {
+				var frame struct {
+					Topic string               `json:"topic"`
+					Data  robot.AttentionEvent `json:"data"`
+				}
+				if err := json.Unmarshal(<-client.send, &frame); err != nil {
+					t.Fatal(err)
+				}
+				if frame.Topic != test.route || frame.Data.Summary != summary {
+					t.Errorf("WS frame=%+v, want topic=%s summary=%s", frame, test.route, summary)
+				}
+			}
+			client.removeAttentionTopics([]string{test.topic})
+			feed.Append(robot.AttentionEvent{
+				Summary: "after unsubscribe", Details: map[string]any{"project_dir": project},
+			})
+			if len(client.send) != 0 {
+				t.Fatal("project event leaked after removing its session subscription")
+			}
+		})
+	}
+}
+
 func TestWSEventStore_GlobalGapResetsEveryTopicFilter(t *testing.T) {
 	for _, backend := range []string{"memory", "sqlite"} {
 		t.Run(backend, func(t *testing.T) {

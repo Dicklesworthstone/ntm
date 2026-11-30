@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sort"
 	"strings"
 )
 
@@ -51,6 +52,11 @@ type Policy struct {
 	Expected     *Identity
 	RequiredRef  string
 	RequireClean bool
+
+	// IncludeLifecycle retains optional titles and comments for attention
+	// observation. Authorization reads leave this false, preserving their lean
+	// record shape and their independence from unrelated display fields.
+	IncludeLifecycle bool
 }
 
 // ProjectPolicy is a project's opt-in dispatch policy ([assign.work_source]):
@@ -82,9 +88,10 @@ func ValidateRequiredRef(ref string) error {
 // Snapshot keeps authorization data private. Dirty is advisory metadata, not
 // part of Identity equality; ordinary edits must not invalidate work receipts.
 type Snapshot struct {
-	Identity Identity
-	Dirty    bool
-	issues   map[string]issue
+	Identity          Identity
+	Dirty             bool
+	issues            map[string]issue
+	lifecycleIncluded bool
 }
 
 type issue struct {
@@ -98,6 +105,102 @@ type issue struct {
 	Pinned       bool         `json:"pinned"`
 	Ephemeral    bool         `json:"ephemeral"`
 	IsTemplate   bool         `json:"is_template"`
+	lifecycle    *issueLifecycleFields
+}
+
+type issueLifecycleFields struct {
+	Title     string          `json:"title"`
+	UpdatedAt string          `json:"updated_at"`
+	Comments  json.RawMessage `json:"comments"`
+}
+
+// LifecycleRecord is the complete tracker observation used for attention
+// deltas. Unlike a ready-work preview it includes custom statuses and closed
+// issues, independently of whether NTM assigned the work.
+type LifecycleRecord struct {
+	ID        string
+	Status    string
+	Title     string
+	UpdatedAt string
+	Comments  []LifecycleComment
+}
+
+// LifecycleComment retains a stable tracker identity and its original text.
+// Surface adapters must apply disclosure controls before publishing that text.
+type LifecycleComment struct {
+	ID        json.RawMessage `json:"id"`
+	Author    string          `json:"author"`
+	Text      string          `json:"text"`
+	CreatedAt string          `json:"created_at"`
+}
+
+// Key identifies a comment independently of later edits to its text. Beads
+// exports normally use numeric IDs; string IDs are accepted as well. Exports
+// without IDs use a content identity so they can still be observed once.
+func (c LifecycleComment) Key() (string, error) {
+	raw := bytes.TrimSpace(c.ID)
+	if len(raw) != 0 && !bytes.Equal(raw, []byte("null")) {
+		var text string
+		if err := json.Unmarshal(raw, &text); err == nil {
+			if strings.TrimSpace(text) == "" {
+				return "", errors.New("empty tracker comment ID")
+			}
+			return "id:" + text, nil
+		}
+		var number json.Number
+		if err := json.Unmarshal(raw, &number); err != nil {
+			return "", errors.New("invalid tracker comment ID")
+		}
+		id, err := number.Int64()
+		if err != nil || id < 0 {
+			return "", errors.New("invalid tracker comment ID")
+		}
+		return "id:" + number.String(), nil
+	}
+	data, err := json.Marshal([]string{c.Author, c.Text, c.CreatedAt})
+	if err != nil {
+		return "", err
+	}
+	digest := sha256.Sum256(data)
+	return "content:" + hex.EncodeToString(digest[:]), nil
+}
+
+// LifecycleRecords reads lifecycle fields from the same verified bytes as
+// eligibility. Optional comment validation happens here so a malformed comment
+// cannot change the separate dispatch-authorization contract.
+func (s *Snapshot) LifecycleRecords() ([]LifecycleRecord, error) {
+	if s == nil || !s.Identity.Bound() {
+		return nil, errors.New("lifecycle observation requires a verified tracker")
+	}
+	if !s.lifecycleIncluded {
+		return nil, errors.New("lifecycle fields were not requested for this observation")
+	}
+	rows := make([]LifecycleRecord, 0, len(s.issues))
+	for _, row := range s.issues {
+		if row.lifecycle == nil {
+			return nil, errors.New("missing requested tracker lifecycle fields")
+		}
+		record := LifecycleRecord{ID: row.ID, Status: row.Status, Title: row.lifecycle.Title, UpdatedAt: row.lifecycle.UpdatedAt}
+		if len(row.lifecycle.Comments) != 0 {
+			if err := json.Unmarshal(row.lifecycle.Comments, &record.Comments); err != nil {
+				return nil, fmt.Errorf("invalid comments for bead %s: %w", row.ID, err)
+			}
+		}
+		seen := make(map[string]bool, len(record.Comments))
+		for _, comment := range record.Comments {
+			key, err := comment.Key()
+			if err != nil {
+				return nil, fmt.Errorf("invalid comment for bead %s: %w", row.ID, err)
+			}
+			if seen[key] {
+				return nil, fmt.Errorf("duplicate comment identity for bead %s", row.ID)
+			}
+			seen[key] = true
+		}
+		rows = append(rows, record)
+	}
+	sort.Slice(rows, func(i, j int) bool { return rows[i].ID < rows[j].ID })
+	return rows, nil
 }
 
 type dependency struct {
@@ -174,14 +277,14 @@ func Read(ctx context.Context, project string, policy Policy) (*Snapshot, error)
 	if policy.RequireClean && (identity.HeadSHA == "" || strings.HasPrefix(identity.HeadSHA, "unborn:") || dirty) {
 		return nil, stale(policy.Expected, &identity, "policy requires a clean committed checkout", nil)
 	}
-	issues, err := decodeIssues(ctx, data)
+	issues, err := decodeIssues(ctx, data, policy.IncludeLifecycle)
 	if err != nil {
 		return nil, stale(policy.Expected, &identity, "invalid canonical Beads JSONL", err)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return &Snapshot{Identity: identity, Dirty: dirty, issues: issues}, nil
+	return &Snapshot{Identity: identity, Dirty: dirty, issues: issues, lifecycleIncluded: policy.IncludeLifecycle}, nil
 }
 
 // Validate never repairs mismatches or replaces an expected identity silently.
@@ -204,7 +307,7 @@ func sourceChanged(expected, observed *Identity, reason string) error {
 	return &StaleError{Expected: expected, Observed: observed, Reason: reason, Cause: ErrSourceChanged}
 }
 
-func decodeIssues(ctx context.Context, data []byte) (map[string]issue, error) {
+func decodeIssues(ctx context.Context, data []byte, includeLifecycle bool) (map[string]issue, error) {
 	rows := make(map[string]issue)
 	scanner := bufio.NewScanner(bytes.NewReader(data))
 	scanner.Buffer(make([]byte, 64<<10), maxRecordBytes)
@@ -226,6 +329,12 @@ func decodeIssues(ctx context.Context, data []byte) (map[string]issue, error) {
 		}
 		if _, exists := rows[row.ID]; exists {
 			return nil, fmt.Errorf("duplicate issue identity at line %d", line)
+		}
+		if includeLifecycle {
+			row.lifecycle = &issueLifecycleFields{}
+			if err := json.Unmarshal(text, row.lifecycle); err != nil {
+				return nil, fmt.Errorf("malformed lifecycle fields at line %d", line)
+			}
 		}
 		rows[row.ID] = row
 	}

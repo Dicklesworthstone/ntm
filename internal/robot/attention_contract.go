@@ -171,10 +171,11 @@ const (
 
 // Bead events
 const (
-	EventTypeBeadCreated   EventType = "bead.created"
-	EventTypeBeadUpdated   EventType = "bead.updated"
-	EventTypeBeadClosed    EventType = "bead.closed"
-	EventTypeBeadUnblocked EventType = "bead.unblocked"
+	EventTypeBeadCreated      EventType = "bead.created"
+	EventTypeBeadUpdated      EventType = "bead.updated"
+	EventTypeBeadCommentAdded EventType = "bead.comment_added"
+	EventTypeBeadClosed       EventType = "bead.closed"
+	EventTypeBeadUnblocked    EventType = "bead.unblocked"
 )
 
 // System events

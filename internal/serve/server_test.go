@@ -3990,7 +3990,7 @@ func TestAttentionSSEReplayRefusalPreservesLastDeliveredCursor(t *testing.T) {
 		{Cursor: exactCursor + 2, Summary: "must not skip ahead"},
 	}
 	rec := httptest.NewRecorder()
-	cursor, delivered, err := s.writeAttentionReplay(rec, rec, events, nil, "", nil, exactCursor-1)
+	cursor, delivered, err := s.writeAttentionReplay(rec, rec, events, nil, robot.AttentionScope{}, nil, exactCursor-1)
 	if err == nil || strings.Contains(err.Error(), secret) || cursor != exactCursor || delivered != 1 {
 		t.Fatal("replay refusal lost the last delivered cursor or leaked error contents")
 	}
@@ -4046,6 +4046,129 @@ func installServeTestAttentionFeed(t *testing.T) (*robot.AttentionFeed, robot.Jo
 	}
 
 	return feed, stats
+}
+
+func newProjectScopedAttentionTestFeed(t *testing.T) (*robot.AttentionFeed, *state.Store, string, string) {
+	t.Helper()
+	store := openFastServeStateStore(t, filepath.Join(t.TempDir(), "attention.db"))
+	t.Cleanup(func() { _ = store.Close() })
+	project, otherProject := t.TempDir(), t.TempDir()
+	if err := store.UpsertRuntimeSession(&state.RuntimeSession{
+		Name: "scope-a", ProjectPath: project, CollectedAt: time.Now().UTC(), StaleAfter: time.Now().UTC().Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	feed := robot.NewAttentionFeed(robot.AttentionFeedConfig{
+		JournalSize: 32, RetentionPeriod: time.Hour,
+	}, robot.WithAttentionStore(store))
+	t.Cleanup(feed.Stop)
+	return feed, store, project, otherProject
+}
+
+func projectScopedAttentionTestEvents(project, otherProject, prefix string) []robot.AttentionEvent {
+	events := []robot.AttentionEvent{
+		{Summary: prefix + "other-project", Details: map[string]any{"project_dir": otherProject}},
+		{Summary: prefix + "unattributed"},
+		{Summary: prefix + "other-session", Session: "scope-sibling", Details: map[string]any{"project_dir": project}},
+		{Summary: prefix + "session", Session: "scope-a"},
+		{Summary: prefix + "project", Details: map[string]any{"project_dir": project}},
+	}
+	for i := range events {
+		events[i].Category = robot.EventCategoryMail
+		events[i].Type = robot.EventTypeMailAckRequired
+		events[i].Actionability = robot.ActionabilityActionRequired
+		events[i].Severity = robot.SeverityInfo
+		events[i].Source = "scope-regression"
+	}
+	return events
+}
+
+func TestAttentionSessionProjectScopeHTTP(t *testing.T) {
+	t.Parallel()
+	feed, store, project, otherProject := newProjectScopedAttentionTestFeed(t)
+	for _, event := range projectScopedAttentionTestEvents(project, otherProject, "http-") {
+		feed.Append(event)
+	}
+	s := &Server{attentionFeed: feed, stateStore: store}
+	for _, endpoint := range []struct {
+		name    string
+		path    string
+		handler http.HandlerFunc
+	}{
+		{name: "events", path: "/api/v1/attention/events?since_cursor=0", handler: s.handleAttentionEventsV1},
+		{name: "attention", path: "/api/v1/robot/attention?cursor=0", handler: s.handleRobotAttentionV1},
+		{name: "digest", path: "/api/v1/attention/digest?since_cursor=0", handler: s.handleAttentionDigestV1},
+	} {
+		t.Run(endpoint.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			endpoint.handler(rec, httptest.NewRequest(http.MethodGet, endpoint.path+"&session=scope-a", nil))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+			}
+			var output struct {
+				Events  []robot.AttentionEvent       `json:"events"`
+				Items   []robot.AttentionEvent       `json:"items"`
+				Buckets robot.AttentionDigestBuckets `json:"buckets"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &output); err != nil {
+				t.Fatal(err)
+			}
+			delivered := append(output.Events, output.Items...)
+			for _, item := range output.Buckets.ActionRequired {
+				delivered = append(delivered, item.Event)
+			}
+			if len(delivered) != 2 {
+				t.Fatalf("session query got %d events, want session and own project: %s", len(delivered), rec.Body.String())
+			}
+			for _, event := range delivered {
+				if event.Summary != "http-session" && event.Summary != "http-project" {
+					t.Errorf("session query disclosed unrelated event: %+v", event)
+				}
+			}
+		})
+	}
+}
+
+func TestAttentionSessionProjectScopeSSEReplayAndLive(t *testing.T) {
+	t.Parallel()
+	feed, store, project, otherProject := newProjectScopedAttentionTestFeed(t)
+	for _, event := range projectScopedAttentionTestEvents(project, otherProject, "replay-") {
+		feed.Append(event)
+	}
+	s := &Server{attentionFeed: feed, stateStore: store}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	rec := &sseTestRecorder{ResponseRecorder: httptest.NewRecorder()}
+	published := false
+	rec.onFlush = func() {
+		if !published {
+			published = true
+			for _, event := range projectScopedAttentionTestEvents(project, otherProject, "live-") {
+				feed.Append(event)
+			}
+		}
+		if strings.Count(rec.Body.String(), "event: attention\n") >= 4 {
+			cancel()
+		}
+	}
+	s.handleAttentionStreamV1(rec, httptest.NewRequest(http.MethodGet, "/api/v1/attention/stream?session=scope-a&since_cursor=0&heartbeat=0", nil).WithContext(ctx))
+	if ctx.Err() == context.DeadlineExceeded {
+		t.Fatal("SSE did not deliver session and project events in replay and live delivery")
+	}
+	want := []string{"replay-session", "replay-project", "live-session", "live-project"}
+	frames := readSSETestFrames(t, rec.Body.String())
+	if len(frames) != len(want)+1 || frames[0].event != "connected" {
+		t.Fatalf("unexpected stream frames: %s", rec.Body.String())
+	}
+	for i, frame := range frames[1:] {
+		var event robot.AttentionEvent
+		if err := json.Unmarshal(frame.data, &event); err != nil {
+			t.Fatal(err)
+		}
+		if frame.event != "attention" || event.Summary != want[i] {
+			t.Errorf("SSE frame %d=%s %+v, want %s", i, frame.event, event, want[i])
+		}
+	}
 }
 
 func expiredServeTestAttentionCursor(t *testing.T, feed *robot.AttentionFeed) (robot.JournalStats, int64) {
@@ -8224,6 +8347,10 @@ func (f *fakeAttentionStreamFeed) Stats() robot.JournalStats {
 	return f.stats
 }
 
+func (f *fakeAttentionStreamFeed) Scope(session string) robot.AttentionScope {
+	return robot.AttentionScope{Session: session}
+}
+
 func (f *fakeAttentionStreamFeed) Replay(_ int64, _ int) ([]robot.AttentionEvent, int64, error) {
 	if f.onReplay != nil {
 		f.onReplay()
@@ -8298,7 +8425,7 @@ func TestWriteAttentionReplay_AdvancesCursorToLastDeliveredEvent(t *testing.T) {
 		{Cursor: 7, Session: "alpha", Summary: "second"},
 	}
 
-	finalCursor, delivered, err := (&Server{}).writeAttentionReplay(rec, rec, events, nil, "", nil, 2)
+	finalCursor, delivered, err := (&Server{}).writeAttentionReplay(rec, rec, events, nil, robot.AttentionScope{}, nil, 2)
 	if err != nil {
 		t.Fatalf("writeAttentionReplay() error = %v", err)
 	}
@@ -8327,7 +8454,7 @@ func TestWriteAttentionReplay_SuppressesReplayHeartbeatEventsAndPreservesCursor(
 		{Cursor: 7, Session: "alpha", Summary: "real"},
 	}
 
-	finalCursor, delivered, err := (&Server{}).writeAttentionReplay(rec, rec, events, nil, "", nil, 10)
+	finalCursor, delivered, err := (&Server{}).writeAttentionReplay(rec, rec, events, nil, robot.AttentionScope{}, nil, 10)
 	if err != nil {
 		t.Fatalf("writeAttentionReplay() error = %v", err)
 	}

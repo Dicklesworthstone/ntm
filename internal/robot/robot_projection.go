@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -17,11 +18,11 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/robot/adapters"
 	"github.com/Dicklesworthstone/ntm/internal/state"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
+	"github.com/Dicklesworthstone/ntm/internal/worksource"
 )
 
 const (
 	normalizedProjectionStaleAfter   = 45 * time.Second
-	normalizedAttentionDedupWindow   = 2 * time.Minute
 	normalizedProjectionEventSource  = "adapter.work_coordination"
 	normalizedProjectionWorkStatus   = "open"
 	normalizedProjectionInProgStatus = "in_progress"
@@ -78,7 +79,9 @@ func RefreshNormalizedProjection(ctx context.Context, store *state.Store, projec
 		return err
 	}
 
-	publishNormalizedAttentionSignals(GetAttentionFeed(), store, sessionName, signals)
+	if err := publishNormalizedAttentionSignals(ctx, GetAttentionFeed(), store, resolvedProjectDir, signals); err != nil {
+		return err
+	}
 
 	if err := ctx.Err(); err != nil {
 		return err
@@ -94,12 +97,211 @@ func RefreshNormalizedProjection(ctx context.Context, store *state.Store, projec
 	if err != nil && !errors.Is(err, adapters.ErrWorkSnapshotUnavailable) {
 		return fmt.Errorf("publish durable work: %w", err)
 	}
+	return RefreshTrackerAttention(ctx, GetAttentionFeed(), resolvedProjectDir)
+}
+
+// RefreshTrackerAttention publishes changes from the complete canonical
+// tracker, independently of assignment ownership or display-limited ready
+// previews. The first valid observation establishes a quiet baseline. Changes
+// and their baseline commit together, so short-lived CLI processes and
+// resident monitors neither replay unchanged work nor lose a change on crash.
+func RefreshTrackerAttention(ctx context.Context, feed *AttentionFeed, projectDir string) error {
+	if ctx == nil {
+		return errors.New("tracker attention requires a context")
+	}
+	if feed == nil {
+		return errors.New("tracker attention requires an attention feed")
+	}
+	started := time.Now().UTC()
+	identity, err := worksource.Capture(ctx, projectDir)
+	if err != nil {
+		return fmt.Errorf("capture tracker attention source: %w", err)
+	}
+	if !identity.Bound() {
+		return nil // A project without a Beads export has no tracker to watch.
+	}
+	snapshot, err := worksource.Read(ctx, identity.ProjectDir, worksource.Policy{Expected: &identity, IncludeLifecycle: true})
+	if err != nil {
+		return fmt.Errorf("read tracker attention source: %w", err)
+	}
+	rows, err := snapshot.LifecycleRecords()
+	if err != nil {
+		return err
+	}
+	baseline, err := trackerAttentionBaseline(rows)
+	if err != nil {
+		return err
+	}
+	payload, err := json.Marshal(baseline)
+	if err != nil {
+		return fmt.Errorf("encode tracker attention baseline: %w", err)
+	}
+	_, err = feed.PublishObservation(ctx, &state.AttentionObservation{
+		Scope:      "tracker:" + identity.ProjectDir,
+		ProjectDir: identity.ProjectDir,
+		SourcePath: identity.JSONLPath,
+		Revision:   identity.JSONLSHA256,
+		ObservedAt: started,
+		Payload:    payload,
+	}, func(previous []byte) ([]state.StoredAttentionEvent, error) {
+		if len(previous) == 0 {
+			return nil, nil
+		}
+		var old trackerAttentionSnapshot
+		if err := json.Unmarshal(previous, &old); err != nil || old.Version != 1 || old.Issues == nil {
+			return nil, errors.New("invalid durable tracker attention baseline")
+		}
+		events := trackerAttentionChanges(identity, rows, old, time.Now().UTC())
+		stored := make([]state.StoredAttentionEvent, 0, len(events))
+		for _, event := range events {
+			stored = append(stored, attentionEventToStored(event, feed.config.RetentionPeriod))
+		}
+		return stored, nil
+	})
+	if err != nil {
+		return fmt.Errorf("publish tracker attention: %w", err)
+	}
 	return nil
+}
+
+type trackerAttentionSnapshot struct {
+	Version int                                   `json:"version"`
+	Issues  map[string]trackerAttentionIssueState `json:"issues"`
+}
+
+type trackerAttentionIssueState struct {
+	Status   string   `json:"status"`
+	Comments []string `json:"comments,omitempty"`
+}
+
+func trackerAttentionBaseline(rows []worksource.LifecycleRecord) (trackerAttentionSnapshot, error) {
+	baseline := trackerAttentionSnapshot{Version: 1, Issues: make(map[string]trackerAttentionIssueState, len(rows))}
+	for _, row := range rows {
+		item := trackerAttentionIssueState{Status: row.Status}
+		for _, comment := range row.Comments {
+			key, err := comment.Key()
+			if err != nil {
+				return baseline, err
+			}
+			item.Comments = append(item.Comments, key)
+		}
+		sort.Strings(item.Comments)
+		baseline.Issues[row.ID] = item
+	}
+	return baseline, nil
+}
+
+func trackerAttentionChanges(identity worksource.Identity, rows []worksource.LifecycleRecord, previous trackerAttentionSnapshot, now time.Time) []AttentionEvent {
+	var events []AttentionEvent
+	for _, row := range rows {
+		old, existed := previous.Issues[row.ID]
+		if !existed || old.Status != row.Status {
+			eventType, reason := EventTypeBeadUpdated, "TRACKER_STATUS_CHANGED"
+			if row.Status == "closed" {
+				eventType, reason = EventTypeBeadClosed, "TRACKER_BEAD_CLOSED"
+			}
+			details := trackerAttentionDetails(identity, row)
+			details["previous_status"] = old.Status
+			details["status"] = row.Status
+			verb := fmt.Sprintf("status changed from %s to %s", old.Status, row.Status)
+			if !existed {
+				verb, reason = "observed with status "+row.Status, "TRACKER_BEAD_OBSERVED"
+			}
+			events = append(events, annotateAttentionSignal(AttentionEvent{
+				Ts:            now.Format(time.RFC3339Nano),
+				Category:      EventCategoryBead,
+				Type:          eventType,
+				Source:        "bead_tracker",
+				Actionability: ActionabilityInteresting,
+				Severity:      SeverityInfo,
+				ReasonCode:    reason,
+				Summary:       fmt.Sprintf("bead %s %s", row.ID, verb),
+				Details:       details,
+				NextActions:   attentionBeadActions(row.ID, "Inspect the tracker status and handoff"),
+				DedupKey:      trackerAttentionKey(identity, row.ID, "status", row.Status, identity.JSONLSHA256),
+			}))
+		}
+		seen := make(map[string]bool, len(old.Comments))
+		for _, key := range old.Comments {
+			seen[key] = true
+		}
+		for _, comment := range row.Comments {
+			key, _ := comment.Key() // LifecycleRecords validated every key.
+			if seen[key] {
+				continue
+			}
+			text, disclosure := trackerAttentionText(comment.Text)
+			author, authorDisclosure := trackerAttentionText(comment.Author)
+			details := trackerAttentionDetails(identity, row)
+			details["status"] = row.Status
+			details["comment_id"] = strings.TrimPrefix(key, "id:")
+			details["comment"] = text
+			details["comment_disclosure"] = disclosure
+			details["author"] = author
+			details["author_disclosure"] = authorDisclosure
+			details["created_at"] = comment.CreatedAt
+			events = append(events, annotateAttentionSignal(AttentionEvent{
+				Ts:            now.Format(time.RFC3339Nano),
+				Category:      EventCategoryBead,
+				Type:          EventTypeBeadCommentAdded,
+				Source:        "bead_tracker",
+				Actionability: ActionabilityInteresting,
+				Severity:      SeverityInfo,
+				ReasonCode:    "TRACKER_COMMENT_ADDED",
+				Summary:       fmt.Sprintf("new comment on bead %s: %s", row.ID, text),
+				Details:       details,
+				NextActions:   attentionBeadActions(row.ID, "Read the new tracker comment"),
+				DedupKey:      trackerAttentionKey(identity, row.ID, "comment", key),
+			}))
+		}
+	}
+	return events
+}
+
+func trackerAttentionDetails(identity worksource.Identity, row worksource.LifecycleRecord) map[string]any {
+	title, disclosure := trackerAttentionText(row.Title)
+	return map[string]any{
+		"project_dir":      identity.ProjectDir,
+		"source_path":      identity.JSONLPath,
+		"source_revision":  identity.JSONLSHA256,
+		"bead_id":          row.ID,
+		"title":            title,
+		"title_disclosure": disclosure,
+		"updated_at":       row.UpdatedAt,
+	}
+}
+
+func trackerAttentionText(raw string) (string, *adapters.DisclosureMetadata) {
+	text, disclosure := adapters.NormalizeDisclosureText(raw)
+	if disclosure != nil {
+		// Redacted long text can still be returned in full by the shared
+		// normalizer. Attention carries only its bounded safe preview; the
+		// bead-show action supplies the full tracker context when requested.
+		text = disclosure.Preview
+	}
+	return text, disclosure
+}
+
+func trackerAttentionKey(identity worksource.Identity, parts ...string) string {
+	// Length-delimited JSON avoids collisions between paths/IDs containing the
+	// separator used by older human-readable dedup keys.
+	identityParts := append([]string{identity.ProjectDir, identity.JSONLPath}, parts...)
+	raw, _ := json.Marshal(identityParts)
+	digest := sha256.Sum256(raw)
+	return fmt.Sprintf("tracker:%x", digest)
 }
 
 func resolveNormalizedProjectDir(projectDir string) (string, error) {
 	if path := strings.TrimSpace(projectDir); path != "" {
-		return path, nil
+		if !filepath.IsAbs(path) {
+			cwd, err := os.Getwd()
+			if err != nil {
+				return "", fmt.Errorf("resolve normalized projection directory: %w", err)
+			}
+			// Preserve symlink/.. semantics until canonical resolution.
+			path = cwd + string(filepath.Separator) + path
+		}
+		return canonicalAttentionProject(path), nil
 	}
 
 	cwd, err := os.Getwd()
@@ -993,16 +1195,110 @@ func buildSourceHealthRows(section *adapters.SourceHealthSection, collectedAt ti
 	return rows
 }
 
-func publishNormalizedAttentionSignals(feed *AttentionFeed, store *state.Store, sessionName string, signals *adapters.AggregatedSignals) {
+func publishNormalizedAttentionSignals(ctx context.Context, feed *AttentionFeed, store *state.Store, projectDir string, signals *adapters.AggregatedSignals) error {
 	if feed == nil || signals == nil {
-		return
+		return nil
 	}
-	for _, event := range normalizedAttentionEvents(sessionName, signals) {
-		appended, ok := feed.AppendDeduplicated(event, normalizedAttentionDedupWindow)
-		if ok {
-			linkIncidentAttentionEvent(store, appended)
+	project := canonicalAttentionProject(projectDir)
+	if project == "" {
+		return fmt.Errorf("publish normalized attention: absolute project directory required")
+	}
+	observedAt := signals.CollectedAt.UTC()
+	if observedAt.IsZero() {
+		observedAt = time.Now().UTC()
+	}
+	// These are current source observations, not recurring notifications. A
+	// durable baseline makes unchanged refreshes quiet across process restarts,
+	// cooldown expiry and journal GC. Missing/unavailable sections must not clear
+	// their previous baseline and manufacture a change when the source recovers.
+	groups := []struct {
+		name   string
+		known  bool
+		events []AttentionEvent
+	}{
+		{"work", signals.Work != nil && signals.Work.Available && signals.Work.Triage != nil, nil},
+		{"coordination", signals.Coordination != nil && signals.Coordination.Available, nil},
+		{"health", signals.Health != nil, normalizedSourceHealthEvents(observedAt, "", signals.Health)},
+		{"incidents", signals.Incidents != nil, normalizedIncidentEvents(observedAt, "", signals.Incidents)},
+		{"mail", signals.Coordination != nil && signals.Coordination.MailComplete, nil},
+		{"reservations", signals.Coordination != nil && signals.Coordination.ReservationsComplete, nil},
+	}
+	if event := normalizedTopRecommendationEvent(observedAt, "", signals.Work); event != nil {
+		groups[0].events = []AttentionEvent{*event}
+	}
+	for _, event := range normalizedCoordinationProblemEvents(observedAt, "", signals.Coordination) {
+		switch {
+		case event.Category == EventCategoryMail:
+			groups[4].events = append(groups[4].events, event)
+		case event.ReasonCode == string(adapters.ReasonCoordinationReservationConflict):
+			groups[5].events = append(groups[5].events, event)
+		default:
+			groups[1].events = append(groups[1].events, event)
 		}
 	}
+	for _, group := range groups {
+		if !group.known {
+			continue
+		}
+		fingerprints := make(map[string]string, len(group.events))
+		for i := range group.events {
+			event := &group.events[i]
+			if event.Details == nil {
+				event.Details = make(map[string]any)
+			}
+			event.Details["project_dir"] = project
+			// JSON encoding keeps separators in project paths and source keys
+			// unambiguous, and also isolates operator ack/snooze state.
+			key, _ := json.Marshal([]string{"projection", project, event.Session, event.DedupKey})
+			event.DedupKey = string(key)
+			event.NextActions = sanitizeNextActions(event.NextActions)
+			fingerprints[event.DedupKey] = normalizedObservationFingerprint(*event)
+		}
+		payload, err := json.Marshal(fingerprints)
+		if err != nil {
+			return fmt.Errorf("encode normalized attention observation: %w", err)
+		}
+		revision := sha256.Sum256(payload)
+		scope, _ := json.Marshal([]string{"projection", project, group.name})
+		appended, err := feed.PublishObservation(ctx, &state.AttentionObservation{
+			Scope: string(scope), ProjectDir: project, Revision: fmt.Sprintf("%x", revision),
+			ObservedAt: observedAt, Payload: payload,
+		}, func(previous []byte) ([]state.StoredAttentionEvent, error) {
+			baseline := make(map[string]string)
+			if len(previous) > 0 {
+				if err := json.Unmarshal(previous, &baseline); err != nil {
+					return nil, fmt.Errorf("decode normalized attention baseline: %w", err)
+				}
+			}
+			var changed []state.StoredAttentionEvent
+			for _, event := range group.events {
+				if baseline[event.DedupKey] != fingerprints[event.DedupKey] {
+					changed = append(changed, attentionEventToStored(event, feed.config.RetentionPeriod))
+				}
+			}
+			return changed, nil
+		})
+		if err != nil {
+			return fmt.Errorf("publish normalized %s attention: %w", group.name, err)
+		}
+		for _, event := range appended {
+			linkIncidentAttentionEvent(store, event)
+		}
+	}
+	return nil
+}
+
+func normalizedObservationFingerprint(event AttentionEvent) string {
+	event.Details = cloneAnyMap(event.Details)
+	// Collection age/timestamps and our own incident journal links change on
+	// every refresh without changing the underlying source state.
+	for _, key := range []string{"updated_at", "age_ms", "degraded_since"} {
+		delete(event.Details, key)
+	}
+	if event.Category == EventCategoryIncident {
+		delete(event.Details, "event_count")
+	}
+	return attentionEventFingerprint(event)
 }
 
 func linkIncidentAttentionEvent(store *state.Store, event AttentionEvent) {
@@ -1014,27 +1310,6 @@ func linkIncidentAttentionEvent(store *state.Store, event AttentionEvent) {
 		return
 	}
 	_ = store.LinkEventToIncident(incidentID, event.Cursor)
-}
-
-func normalizedAttentionEvents(sessionName string, signals *adapters.AggregatedSignals) []AttentionEvent {
-	if signals == nil {
-		return nil
-	}
-
-	session := normalizedProjectionSession(sessionName, signals)
-	ts := signals.CollectedAt.UTC()
-	if ts.IsZero() {
-		ts = time.Now().UTC()
-	}
-
-	events := make([]AttentionEvent, 0, 8)
-	if event := normalizedTopRecommendationEvent(ts, session, signals.Work); event != nil {
-		events = append(events, *event)
-	}
-	events = append(events, normalizedIncidentEvents(ts, session, signals.Incidents)...)
-	events = append(events, normalizedSourceHealthEvents(ts, session, signals.Health)...)
-	events = append(events, normalizedCoordinationProblemEvents(ts, session, signals.Coordination)...)
-	return events
 }
 
 func normalizedIncidentEvents(ts time.Time, session string, incidents []adapters.IncidentItem) []AttentionEvent {
@@ -1133,7 +1408,7 @@ func normalizedIncidentEventType(incident adapters.IncidentItem) EventType {
 	case string(state.IncidentStatusMuted):
 		return EventTypeIncidentMuted
 	}
-	if incident.AlertCount > 1 || incident.EventCount > 1 {
+	if incident.AlertCount > 1 {
 		return EventTypeIncidentRecurred
 	}
 	if strings.EqualFold(strings.TrimSpace(incident.DetectedBy), "alert_promotion") {
@@ -1411,18 +1686,6 @@ func normalizedCoordinationProblemActionability(kind string, severity Severity) 
 		return ActionabilityActionRequired
 	}
 	return Actionability(adapters.SeverityToActionability(adapters.Severity(severity), false))
-}
-
-func normalizedProjectionSession(sessionName string, signals *adapters.AggregatedSignals) string {
-	if session := strings.TrimSpace(sessionName); session != "" {
-		return session
-	}
-	if signals != nil && signals.Coordination != nil && signals.Coordination.Handoff != nil {
-		if session := strings.TrimSpace(signals.Coordination.Handoff.Session); session != "" {
-			return session
-		}
-	}
-	return ""
 }
 
 func runtimeWorkStatusPrecedence(status string) int {
