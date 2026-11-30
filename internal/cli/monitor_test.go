@@ -187,7 +187,7 @@ func TestRecordSessionTimelineRecordsObservedTransitions(t *testing.T) {
 		}}}, nil
 	}
 
-	recordSessionTimeline(ctx, session, time.Millisecond, observe)
+	recordSessionTimeline(ctx, session, time.Millisecond, observe, nil)
 
 	events := state.GetGlobalTimelineTracker().GetEventsForSession(session, time.Time{})
 	if calls != len(states) || len(events) != 2 || events[0].State != state.TimelineWorking || events[1].State != state.TimelineIdle {
@@ -268,7 +268,7 @@ func TestMonitorAttentionLiveIdlePersistsAndWakesTendingLoop(t *testing.T) {
 		}
 		return current, nil
 	}
-	recordSessionTimeline(ctx, "live-idle", time.Millisecond, monitorAttentionObserver(dir, observe))
+	recordSessionTimeline(ctx, "live-idle", time.Millisecond, monitorAttentionObserver(dir, observe), nil)
 	closeAttention()
 	closeAttention = nil
 
@@ -753,21 +753,83 @@ func TestMonitorAttentionObservesTrackerDespitePaneCaptureFailure(t *testing.T) 
 	if err := os.WriteFile(trackerPath, []byte("{\"id\":\"self-picked\",\"status\":\"batch_pending\",\"title\":\"Handed off task\"}\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	cause := errors.New("tmux capture unavailable")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	captured := make(chan struct{})
+	var once sync.Once
 	observe := monitorAttentionObserver(project, func(context.Context, string) (statuspkg.SessionObservation, error) {
-		return statuspkg.SessionObservation{}, cause
+		once.Do(func() { close(captured) })
+		return statuspkg.SessionObservation{}, errors.New("tmux capture unavailable")
 	})
-	if _, err := observe(t.Context(), "test"); !errors.Is(err, cause) {
-		t.Fatalf("tracker refresh hid pane observation error: %v", err)
+	var scans int
+	var scanErr error
+	refresh := func(ctx context.Context) error {
+		select {
+		case <-captured:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		scans++
+		scanErr = robot.RefreshTrackerAttention(ctx, feed, project)
+		if scans == 1 && scanErr == nil {
+			scanErr = os.WriteFile(trackerPath, []byte("{\"id\":\"self-picked\",\"status\":\"closed\",\"title\":\"Handed off task\"}\n"), 0600)
+		}
+		if scanErr != nil || scans == 3 {
+			cancel()
+		}
+		return scanErr
 	}
-	if err := os.WriteFile(trackerPath, []byte("{\"id\":\"self-picked\",\"status\":\"closed\",\"title\":\"Handed off task\"}\n"), 0600); err != nil {
-		t.Fatal(err)
+	recordSessionTimeline(ctx, "test", time.Millisecond, observe, refresh)
+	if scans != 3 || scanErr != nil {
+		t.Fatalf("tracker completed %d scans during capture failure: %v", scans, scanErr)
 	}
-	_, _ = observe(t.Context(), "test")
-	_, _ = observe(t.Context(), "test")
 	rows, _, err := feed.Replay(0, 100)
 	if err != nil || len(rows) != 1 || rows[0].Type != robot.EventTypeBeadClosed || rows[0].Details["project_dir"] != project {
 		t.Fatalf("pane failure disabled durable tracker observation: %+v %v", rows, err)
+	}
+}
+
+func TestMonitorAttentionPublishesIdleWhileTrackerIsBlocked(t *testing.T) {
+	feed := monitorAttentionTestFeed(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	started := make(chan struct{})
+	stopped := make(chan struct{})
+	refresh := func(ctx context.Context) error {
+		close(started)
+		<-ctx.Done()
+		close(stopped)
+		return ctx.Err()
+	}
+
+	const session = "slow-tracker"
+	calls := 0
+	observe := monitorAttentionObserver("", func(ctx context.Context, _ string) (statuspkg.SessionObservation, error) {
+		select {
+		case <-started:
+		case <-ctx.Done():
+			return statuspkg.SessionObservation{}, ctx.Err()
+		}
+		calls++
+		switch calls {
+		case 1:
+			return monitorAttentionObservation(session, statuspkg.StateWorking), nil
+		case 2:
+			return monitorAttentionObservation(session, statuspkg.StateIdle), nil
+		default:
+			cancel()
+			return statuspkg.SessionObservation{}, context.Canceled
+		}
+	})
+	recordSessionTimeline(ctx, session, time.Millisecond, observe, refresh)
+	select {
+	case <-stopped:
+	default:
+		t.Fatal("timeline returned with the tracker refresh still running")
+	}
+	rows, _, err := feed.Replay(0, 100)
+	if calls != 3 || err != nil || len(rows) != 1 || rows[0].Type != robot.EventTypeAgentIdle || rows[0].Session != session {
+		t.Fatalf("pane handoff during blocked tracker scan: calls=%d events=%+v err=%v", calls, rows, err)
 	}
 }
 

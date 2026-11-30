@@ -175,9 +175,16 @@ func runMonitorContext(parent context.Context, session string) (runErr error) {
 		observer := statuspkg.NewSessionObserver(statuspkg.NewDetector())
 		observe := monitorRecoveryObserver(compaction, manifest.ProjectDir, observer.Observe)
 		observe = monitorAttentionObserver(manifest.ProjectDir, observe)
+		var refreshTracker func(context.Context) error
+		if durableAttention && manifest.ProjectDir != "" {
+			feed := robot.PeekAttentionFeed()
+			refreshTracker = func(ctx context.Context) error {
+				return robot.RefreshTrackerAttention(ctx, feed, manifest.ProjectDir)
+			}
+		}
 		go func() {
 			defer close(recorded)
-			recordSessionTimeline(recordCtx, session, timelineObservationInterval, observe)
+			recordSessionTimeline(recordCtx, session, timelineObservationInterval, observe, refreshTracker)
 		}()
 		defer func() {
 			stopRecording()
@@ -662,21 +669,41 @@ func publishContextPressure(ctx context.Context, session string, every time.Dura
 	}
 }
 
-// recordSessionTimeline records each agent's observed state transitions into
-// this process's timeline tracker until ctx ends.
-func recordSessionTimeline(ctx context.Context, session string, every time.Duration, observe func(context.Context, string) (statuspkg.SessionObservation, error)) {
+// recordSessionTimeline samples live panes independently of the canonical
+// tracker. A slow tracker scan must not mask a short-lived pane transition.
+// Both workers stop before the resident monitor releases its attention feed.
+func recordSessionTimeline(ctx context.Context, session string, every time.Duration,
+	observe func(context.Context, string) (statuspkg.SessionObservation, error),
+	refreshTracker func(context.Context) error,
+) {
+	if refreshTracker != nil {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			pollMonitor(ctx, every, func() {
+				if err := refreshTracker(ctx); err != nil && ctx.Err() == nil {
+					slog.Debug("tracker attention refresh failed", "session", session, "error", err)
+				}
+			})
+		}()
+		defer func() { <-done }()
+	}
+
 	tracker := state.GetGlobalTimelineTracker()
-	ticker := time.NewTicker(every)
-	defer ticker.Stop()
-	for {
-		if ctx.Err() != nil {
-			return
-		}
+	pollMonitor(ctx, every, func() {
 		if observation, err := observe(ctx, session); err == nil {
 			for _, pane := range observation.Panes {
 				tracker.RecordAgentStatus(session, pane.Metadata, pane.Current.Status)
 			}
 		}
+	})
+}
+
+func pollMonitor(ctx context.Context, every time.Duration, sample func()) {
+	ticker := time.NewTicker(every)
+	defer ticker.Stop()
+	for ctx.Err() == nil {
+		sample()
 		select {
 		case <-ctx.Done():
 			return
@@ -742,13 +769,6 @@ func monitorAttentionObserver(projectDir string,
 		// a failed capture or a now-working/replaced pane cannot consume the
 		// only wake-up for an idle turn that was already observed.
 		publishPending(ctx, feed)
-		// Tracker observation is independent of pane-capture success and of
-		// the optional coordinator actions. No second polling loop is needed.
-		if feed != nil && projectDir != "" {
-			if err := robot.RefreshTrackerAttention(ctx, feed, projectDir); err != nil && ctx.Err() == nil {
-				slog.Default().Debug("tracker attention refresh failed", "session", session, "error", err)
-			}
-		}
 		if err := ctx.Err(); err != nil {
 			return statuspkg.SessionObservation{}, err
 		}
