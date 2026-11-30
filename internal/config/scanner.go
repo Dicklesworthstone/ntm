@@ -525,14 +525,19 @@ func (c *ScannerConfig) ResolveScanLanguages(requested, exclude []string) ([]str
 		return langs, excludes, nil
 	}
 	if len(langs) == 0 {
-		if len(c.Tools.Enabled) > 0 {
-			langs = normalizeScanLanguageList(c.Tools.Enabled)
-		} else if len(c.Defaults.Languages) > 0 {
+		if len(c.Defaults.Languages) > 0 {
 			langs = normalizeScanLanguageList(c.Defaults.Languages)
 		}
+		if len(langs) == 0 && len(c.Tools.Enabled) > 0 {
+			langs = normalizeScanLanguageList(c.Tools.Enabled)
+		}
+	}
+	hasEnabledPolicy := len(c.Tools.Enabled) > 0
+	if hasEnabledPolicy && len(langs) == 0 {
+		return nil, nil, ErrAllScanLanguagesDisabled
 	}
 	hadExplicit := len(langs) > 0
-	if hadExplicit && (len(c.Tools.Enabled) > 0 || len(c.Tools.Disabled) > 0) {
+	if hadExplicit && (hasEnabledPolicy || len(c.Tools.Disabled) > 0) {
 		filtered := make([]string, 0, len(langs))
 		for _, lang := range langs {
 			if c.Tools.IsToolEnabled(lang) {

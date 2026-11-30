@@ -2,6 +2,7 @@ package config
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -1430,5 +1431,69 @@ allow_override = true
 	}
 	if !cfg.Integrations.DCG.AllowOverride {
 		t.Fatalf("Integrations.DCG.AllowOverride=%v, want true", cfg.Integrations.DCG.AllowOverride)
+	}
+}
+
+func TestScannerConfig_ResolveScanLanguages(t *testing.T) {
+	t.Parallel()
+	cfg := DefaultScannerConfig()
+	cfg.Tools.Enabled = []string{" go ", "python"}
+	cfg.Tools.Disabled = []string{" rust ", "js"}
+
+	// Requested mix: enabled + disabled + spaces + CSV -> keeps only enabled, unions Tools.Disabled into excludes.
+	langs, excludes, err := cfg.ResolveScanLanguages([]string{" go, rust ", "python"}, []string{" ruby "})
+	if err != nil {
+		t.Fatalf("ResolveScanLanguages unexpected error: %v", err)
+	}
+	if len(langs) != 2 || langs[0] != "go" || langs[1] != "python" {
+		t.Fatalf("langs = %v, want [go python]", langs)
+	}
+	if len(excludes) != 3 || excludes[0] != "ruby" || excludes[1] != "rust" || excludes[2] != "js" {
+		t.Fatalf("excludes = %v, want [ruby rust js]", excludes)
+	}
+
+	// Fail closed when all explicitly requested languages are disabled by policy.
+	_, _, err = cfg.ResolveScanLanguages([]string{"rust, js"}, nil)
+	if !errors.Is(err, ErrAllScanLanguagesDisabled) {
+		t.Fatalf("expected ErrAllScanLanguagesDisabled, got %v", err)
+	}
+
+	// Empty requested list honors Defaults.Languages (filtered by policy) over wider Tools.Enabled.
+	defaultsCfg := DefaultScannerConfig()
+	defaultsCfg.Defaults.Languages = []string{"go"}
+	defaultsCfg.Tools.Enabled = []string{"go", "python"}
+	langs, excludes, err = defaultsCfg.ResolveScanLanguages(nil, nil)
+	if err != nil {
+		t.Fatalf("Defaults.Languages ResolveScanLanguages: %v", err)
+	}
+	if len(langs) != 1 || langs[0] != "go" || len(excludes) != 0 {
+		t.Fatalf("defaults-policy result langs=%v excludes=%v, want [go] []", langs, excludes)
+	}
+
+	// Whitespace-only Tools.Enabled must fail closed instead of falling open to unrestricted scan.
+	blankEnabledCfg := DefaultScannerConfig()
+	blankEnabledCfg.Tools.Enabled = []string{"  "}
+	if _, _, err := blankEnabledCfg.ResolveScanLanguages(nil, nil); !errors.Is(err, ErrAllScanLanguagesDisabled) {
+		t.Fatalf("blank Tools.Enabled expected ErrAllScanLanguagesDisabled, got %v", err)
+	}
+
+	// Empty requested list without Defaults.Languages honors Tools.Enabled and excludes Tools.Disabled.
+	langs, excludes, err = cfg.ResolveScanLanguages(nil, nil)
+	if err != nil {
+		t.Fatalf("ResolveScanLanguages(nil, nil): %v", err)
+	}
+	if len(langs) != 2 || langs[0] != "go" || langs[1] != "python" || len(excludes) != 2 || excludes[0] != "rust" || excludes[1] != "js" {
+		t.Fatalf("enabled-policy result langs=%v excludes=%v", langs, excludes)
+	}
+
+	// When Tools.Enabled is empty, empty requested list stays unrestricted while excluding Tools.Disabled.
+	unrestrictedCfg := DefaultScannerConfig()
+	unrestrictedCfg.Tools.Disabled = []string{" rust ", "js"}
+	langs, excludes, err = unrestrictedCfg.ResolveScanLanguages(nil, nil)
+	if err != nil {
+		t.Fatalf("unrestricted ResolveScanLanguages(nil, nil): %v", err)
+	}
+	if len(langs) != 0 || len(excludes) != 2 || excludes[0] != "rust" || excludes[1] != "js" {
+		t.Fatalf("unrestricted result langs=%v excludes=%v", langs, excludes)
 	}
 }
