@@ -104,6 +104,15 @@ func ClassifyReservationAttempt(req assignment.ReservationRequest, result *FileR
 		}
 	}
 	hasHandles := len(lease.ReservationIDs) > 0 || len(lease.Granted) > 0
+	// Never assert GuaranteeNoReservation when reservationErr indicates an
+	// unverified or non-conflict transport/protocol error: server-side leases
+	// may still exist even if conflicts were also reported.
+	if reservationErr != nil && !isPureReservationConflict(reservationErr) {
+		if hasHandles {
+			return lease, assignment.RequireReservationRelease(reservationErr)
+		}
+		return lease, reservationErr
+	}
 	if knownFailure != nil {
 		if hasHandles {
 			return lease, assignment.RequireReservationRelease(knownFailure)

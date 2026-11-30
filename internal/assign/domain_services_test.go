@@ -3,6 +3,7 @@ package assign
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -321,5 +322,57 @@ func TestDomainPlannerDeterminismAndSingleStrategyBoost(t *testing.T) {
 	}
 	if reason := BuildReasoning("agy", "Analyze router", "P1", "balanced"); !strings.Contains(reason, "Antigravity") {
 		t.Fatalf("BuildReasoning(agy) = %q, want Antigravity mention", reason)
+	}
+}
+
+func TestClassifyReservationAttempt_UnverifiedWithConflictRefusesGuarantee(t *testing.T) {
+	t.Parallel()
+
+	req := assignment.ReservationRequest{
+		BeadID:    "bd-1",
+		AgentName: "BlueLake",
+		Target:    "%1",
+	}
+	mixedErr := errors.Join(agentmail.ErrReservationConflict, agentmail.ErrReservationUnverified)
+	_, err := ClassifyReservationAttempt(req, &FileReservationResult{
+		Conflicts: []agentmail.ReservationConflict{{Path: "internal/a.go", Holders: []string{"Other"}}},
+	}, mixedErr)
+	if err == nil {
+		t.Fatal("expected non-nil error for mixed conflict+unverified attempt")
+	}
+	if assignment.IsGuaranteedNoReservation(err) {
+		t.Fatalf("mixed conflict+unverified error must NEVER carry GuaranteeNoReservation: %v", err)
+	}
+	if !errors.Is(err, agentmail.ErrReservationUnverified) {
+		t.Fatalf("expected ErrReservationUnverified to remain wrapped, got %v", err)
+	}
+
+	wrappedMixed := fmt.Errorf("reserve paths: %w", errors.Join(agentmail.ErrReservationConflict, context.DeadlineExceeded))
+	_, wrappedErr := ClassifyReservationAttempt(req, &FileReservationResult{
+		Conflicts: []agentmail.ReservationConflict{{Path: "internal/a.go", Holders: []string{"Other"}}},
+	}, wrappedMixed)
+	if assignment.IsGuaranteedNoReservation(wrappedErr) {
+		t.Fatalf("wrapped conflict+deadline error must NEVER carry GuaranteeNoReservation: %v", wrappedErr)
+	}
+
+	// Pure conflict with no granted handles MAY still guarantee no reservation.
+	_, pureErr := ClassifyReservationAttempt(req, &FileReservationResult{
+		Conflicts: []agentmail.ReservationConflict{{Path: "internal/a.go", Holders: []string{"Other"}}},
+	}, agentmail.ErrReservationConflict)
+	if !assignment.IsGuaranteedNoReservation(pureErr) {
+		t.Fatalf("pure conflict with zero granted handles should carry GuaranteeNoReservation: %v", pureErr)
+	}
+}
+
+func TestAllocationAlternatives_SameAgentIDDifferentSession(t *testing.T) {
+	t.Parallel()
+
+	candidates := []AllocationCandidate{
+		{Session: "sess-a", AgentID: "cc_1", AgentType: "cc"},
+		{Session: "sess-b", AgentID: "cc_1", AgentType: "cc"},
+	}
+	alts := allocationAlternatives(candidates, "sess-a", "cc_1", 5)
+	if len(alts) != 1 || alts[0].Session != "sess-b" || alts[0].AgentID != "cc_1" {
+		t.Fatalf("allocationAlternatives dropped same-AgentID worker in different session: %+v", alts)
 	}
 }

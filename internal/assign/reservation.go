@@ -481,15 +481,32 @@ func (m *FileReservationManager) reservePathsForBead(ctx context.Context, beadID
 	})
 
 	if err != nil {
-		// Check if it's a conflict error with partial results
+		// Only enter the verified partial-conflict path when the error is a
+		// pure reservation conflict (never when ErrReservationUnverified or any
+		// other error is joined, which must remain fail-closed).
 		if reservationResult != nil {
 			result.Conflicts = reservationResult.Conflicts
-			if validationErr := collectGrantedReservations(result, reservationResult.Granted, paths, agentName, fmt.Sprintf("bead assignment: %s", beadID), expectedProjectID, time.Now().UTC(), false); validationErr != nil {
+		}
+		if isPureReservationConflict(err) && reservationResult != nil && len(reservationResult.Conflicts) > 0 {
+			conflicted := make(map[string]struct{}, len(reservationResult.Conflicts))
+			for _, c := range reservationResult.Conflicts {
+				if p := strings.TrimSpace(c.Path); p != "" {
+					conflicted[p] = struct{}{}
+				}
+			}
+			if validationErr := collectGrantedReservationsWithExempt(result, reservationResult.Granted, paths, conflicted, agentName, fmt.Sprintf("bead assignment: %s", beadID), expectedProjectID, time.Now().UTC(), false); validationErr != nil {
 				result.Error = validationErr.Error()
 				return result, validationErr
 			}
 			result.Error = fmt.Sprintf("conflicts detected: %v", err)
 			return result, nil
+		}
+		if reservationResult != nil && len(reservationResult.Granted) > 0 {
+			// Preserve durable handles even on unverified/mixed failures so
+			// rollback callers can release server-side leases created before
+			// verification failed.
+			validationErr := collectGrantedReservations(result, reservationResult.Granted, paths, agentName, fmt.Sprintf("bead assignment: %s", beadID), expectedProjectID, time.Now().UTC(), false)
+			err = errors.Join(err, validationErr)
 		}
 		result.Error = err.Error()
 		return result, err
@@ -624,7 +641,46 @@ func (m *FileReservationManager) ensureProject(ctx context.Context) (int, error)
 	return project.ID, nil
 }
 
+func isPureReservationConflict(err error) bool {
+	return isPureReservationConflictDepth(err, 0)
+}
+
+func isPureReservationConflictDepth(err error, depth int) bool {
+	if err == nil || depth > 32 || errors.Is(err, agentmail.ErrReservationUnverified) {
+		return false
+	}
+	if err == agentmail.ErrReservationConflict {
+		return true
+	}
+	switch e := err.(type) {
+	case interface{ Unwrap() []error }:
+		subs := e.Unwrap()
+		found := false
+		for _, sub := range subs {
+			if sub == nil {
+				continue
+			}
+			found = true
+			if !isPureReservationConflictDepth(sub, depth+1) {
+				return false
+			}
+		}
+		return found
+	case interface{ Unwrap() error }:
+		if inner := e.Unwrap(); inner != nil {
+			return isPureReservationConflictDepth(inner, depth+1)
+		}
+		return agentmail.IsReservationConflict(err)
+	default:
+		return agentmail.IsReservationConflict(err)
+	}
+}
+
 func collectGrantedReservations(result *FileReservationResult, granted []agentmail.FileReservation, requested []string, agentName, expectedReason string, expectedProjectID int, now time.Time, allowDuplicatePaths bool) error {
+	return collectGrantedReservationsWithExempt(result, granted, requested, nil, agentName, expectedReason, expectedProjectID, now, allowDuplicatePaths)
+}
+
+func collectGrantedReservationsWithExempt(result *FileReservationResult, granted []agentmail.FileReservation, requested []string, exemptOmitted map[string]struct{}, agentName, expectedReason string, expectedProjectID int, now time.Time, allowDuplicatePaths bool) error {
 	wanted := make(map[string]struct{}, len(requested))
 	for _, raw := range requested {
 		if path := strings.TrimSpace(raw); path != "" {
@@ -678,6 +734,9 @@ func collectGrantedReservations(result *FileReservationResult, granted []agentma
 	}
 	for path := range wanted {
 		if _, ok := seenPaths[path]; !ok {
+			if _, exempt := exemptOmitted[path]; exempt {
+				continue
+			}
 			validationErrors = append(validationErrors, fmt.Errorf("reservation response omitted requested path %q", path))
 		}
 	}

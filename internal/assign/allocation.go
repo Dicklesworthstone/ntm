@@ -392,7 +392,7 @@ func (p *AllocationPlanner) plan(in AllocationInput) AllocationPlan {
 			Decision:        AllocationDecisionRecommend,
 			ReasonCodes:     candidate.ReasonCodes,
 			Reason:          candidate.Reason,
-			Alternatives:    allocationAlternatives(candidatesByBead[candidate.BeadID], candidate.AgentID, alternativeLimit),
+			Alternatives:    allocationAlternatives(candidatesByBead[candidate.BeadID], candidate.Session, candidate.AgentID, alternativeLimit),
 		}
 		plan.Recommendations = append(plan.Recommendations, recommendation)
 		plan.Summary.Alternatives += len(recommendation.Alternatives)
@@ -730,10 +730,10 @@ func sortAllocationCandidates(candidates []AllocationCandidate) {
 	})
 }
 
-func allocationAlternatives(candidates []AllocationCandidate, selectedAgentID string, limit int) []AllocationCandidate {
+func allocationAlternatives(candidates []AllocationCandidate, selectedSession, selectedAgentID string, limit int) []AllocationCandidate {
 	alternatives := make([]AllocationCandidate, 0, min(len(candidates), limit))
 	for _, candidate := range candidates {
-		if allocationValueEqual(candidate.AgentID, selectedAgentID) {
+		if allocationValueEqual(candidate.Session, selectedSession) && allocationValueEqual(candidate.AgentID, selectedAgentID) {
 			continue
 		}
 		candidate.Decision = AllocationDecisionAlternative
