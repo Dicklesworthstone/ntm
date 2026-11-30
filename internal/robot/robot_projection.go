@@ -1317,7 +1317,22 @@ func normalizedRecipientMailEvents(ts time.Time, recipient string, stats adapter
 			Summary: fmt.Sprintf("%s has %d message(s) awaiting acknowledgement", recipient, stats.Pending), Agents: []string{recipient},
 		})
 	}
-	return normalizedCoordinationProblemEvents(ts, "", &adapters.CoordinationSection{Problems: problems})
+	events := normalizedCoordinationProblemEvents(ts, "", &adapters.CoordinationSection{Problems: problems})
+	for i := range events {
+		var messageIDs []string
+		switch events[i].ReasonCode {
+		case string(adapters.ReasonCoordinationUrgentMail):
+			messageIDs = stats.UrgentMessageIDs
+		case string(adapters.ReasonCoordinationPendingAck):
+			messageIDs = stats.PendingMessageIDs
+		}
+		if len(messageIDs) > 0 {
+			// Membership is material even when counts stay unchanged. Keep
+			// decimal strings intact through generic JSON event details.
+			events[i].Details["message_ids"] = append([]string(nil), messageIDs...)
+		}
+	}
+	return events
 }
 
 func normalizedObservationFingerprint(event AttentionEvent) string {

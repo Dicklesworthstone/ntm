@@ -138,6 +138,12 @@ type AgentMailStats struct {
 	LatestSubjectDisclosure *DisclosureMetadata `json:"latest_subject_disclosure,omitempty"`
 	LatestPreview           string              `json:"latest_preview,omitempty"`
 	LatestPreviewDisclosure *DisclosureMetadata `json:"latest_preview_disclosure,omitempty"`
+
+	// Message membership lets attention distinguish new mail at the same
+	// count. Decimal strings preserve exact IDs through generic JSON details;
+	// these collection signals are not part of the public count summary.
+	PendingMessageIDs []string `json:"-"`
+	UrgentMessageIDs  []string `json:"-"`
 }
 
 // ThreadsSummary captures recent message thread activity.
@@ -719,11 +725,25 @@ func summarizeMail(inboxByAgent map[string][]agentmail.InboxMessage, now time.Ti
 
 	for agentName, inbox := range inboxByAgent {
 		stats := AgentMailStats{}
+		seenMessageIDs := make(map[int]struct{}, len(inbox))
 		var latestAt time.Time
 		for _, msg := range inbox {
+			messageID := ""
+			if msg.ID > 0 {
+				// Deduplicate within this inbox only. A broadcast message
+				// remains separate work for each of its recipients.
+				if _, seen := seenMessageIDs[msg.ID]; seen {
+					continue
+				}
+				seenMessageIDs[msg.ID] = struct{}{}
+				messageID = strconv.Itoa(msg.ID)
+			}
 			if msg.PendingAck() {
 				stats.Pending++
 				mail.PendingAck++
+				if messageID != "" {
+					stats.PendingMessageIDs = append(stats.PendingMessageIDs, messageID)
+				}
 			}
 			if msg.ReadAt == nil {
 				stats.Unread++
@@ -731,6 +751,9 @@ func summarizeMail(inboxByAgent map[string][]agentmail.InboxMessage, now time.Ti
 				if strings.EqualFold(msg.Importance, "urgent") {
 					stats.Urgent++
 					mail.UrgentUnread++
+					if messageID != "" {
+						stats.UrgentMessageIDs = append(stats.UrgentMessageIDs, messageID)
+					}
 				}
 			}
 			if msg.CreatedTS.After(parseTimestamp(mail.LatestMessage)) {
@@ -766,6 +789,8 @@ func summarizeMail(inboxByAgent map[string][]agentmail.InboxMessage, now time.Ti
 				}
 			}
 		}
+		sort.Strings(stats.PendingMessageIDs)
+		sort.Strings(stats.UrgentMessageIDs)
 		mail.ByAgent[agentName] = stats
 	}
 

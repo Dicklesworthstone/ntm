@@ -3,6 +3,8 @@ package adapters
 import (
 	"encoding/json"
 	"net/http"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -397,6 +399,154 @@ func TestNormalizeCoordinationMailIgnoresReadMessagesForUnreadCounts(t *testing.
 	blue := section.Mail.ByAgent["BlueLake"]
 	if blue.Unread != 2 || blue.Urgent != 1 || blue.Pending != 1 {
 		t.Fatalf("unexpected agent mail stats: %+v", blue)
+	}
+}
+
+func TestNormalizeCoordinationMailIdentitySetsStableAcrossOrderAndDuplicates(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 3, 22, 4, 0, 0, 0, time.UTC)
+	receipt := &agentmail.FlexTime{Time: now.Add(-time.Minute)}
+	inbox := []agentmail.InboxMessage{
+		{ID: 30, AckRequired: true, Importance: "urgent"},
+		{ID: 10, AckRequired: true, ReadAt: receipt},
+		{ID: 20, Importance: "urgent"},
+		{ID: 40, AckRequired: true, Importance: "urgent", ReadAt: receipt, AcknowledgedAt: receipt},
+		{ID: 50, AckRequired: true, AcknowledgedAt: receipt},
+		{ID: 60},
+	}
+	forward := append(slices.Clone(inbox), inbox[0], inbox[1])
+	reversed := slices.Clone(forward)
+	slices.Reverse(reversed)
+
+	for _, tc := range []struct {
+		name  string
+		inbox []agentmail.InboxMessage
+	}{
+		{name: "forward", inbox: forward},
+		{name: "reversed", inbox: reversed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			section := NormalizeCoordination(CoordinationInputs{
+				InboxByAgent: map[string][]agentmail.InboxMessage{
+					"BlueLake": tc.inbox,
+					"RedFox":   {inbox[0], inbox[0]},
+					"Empty":    {},
+				},
+				MailComplete: false,
+				Now:          now,
+			})
+			if section.Mail == nil || section.MailComplete || !section.Available {
+				t.Fatalf("partial successful inboxes lost their authority: %+v", section)
+			}
+			mail := section.Mail
+			if mail.TotalUnread != 5 || mail.UrgentUnread != 3 || mail.PendingAck != 3 {
+				t.Fatalf("duplicate rows or shared recipient IDs changed counts: %+v", mail)
+			}
+			blue := mail.ByAgent["BlueLake"]
+			if blue.Unread != 4 || blue.Urgent != 2 || blue.Pending != 2 {
+				t.Fatalf("unexpected BlueLake counts: %+v", blue)
+			}
+			if !slices.Equal(blue.PendingMessageIDs, []string{"10", "30"}) ||
+				!slices.Equal(blue.UrgentMessageIDs, []string{"20", "30"}) {
+				t.Fatalf("recipient category membership is not canonical: %+v", blue)
+			}
+			red := mail.ByAgent["RedFox"]
+			if red.Unread != 1 || red.Urgent != 1 || red.Pending != 1 ||
+				!slices.Equal(red.PendingMessageIDs, []string{"30"}) ||
+				!slices.Equal(red.UrgentMessageIDs, []string{"30"}) {
+				t.Fatalf("broadcast identity was lost or counted twice: %+v", red)
+			}
+			empty, ok := mail.ByAgent["Empty"]
+			if !ok || empty.Unread != 0 || empty.Pending != 0 || empty.Urgent != 0 ||
+				len(empty.PendingMessageIDs) != 0 || len(empty.UrgentMessageIDs) != 0 {
+				t.Fatalf("successful empty inbox lost its explicit observation: %+v", mail.ByAgent)
+			}
+			if _, ok := mail.ByAgent["Failed"]; ok {
+				t.Fatal("normalization invented an observation for an omitted inbox")
+			}
+		})
+	}
+}
+
+func TestNormalizeCoordinationMailIdentityChangesWithoutCountChanges(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 3, 22, 4, 0, 0, 0, time.UTC)
+	readAt := &agentmail.FlexTime{Time: now.Add(-time.Minute)}
+	normalize := func(pendingID, urgentID, normalID int) AgentMailStats {
+		t.Helper()
+		section := NormalizeCoordination(CoordinationInputs{
+			InboxByAgent: map[string][]agentmail.InboxMessage{
+				"BlueLake": {
+					{ID: pendingID, AckRequired: true, ReadAt: readAt},
+					{ID: urgentID, Importance: "urgent"},
+					{ID: normalID},
+				},
+			},
+			MailComplete: true,
+			Now:          now,
+		})
+		if section.Mail == nil {
+			t.Fatal("successful inbox did not produce a mail summary")
+		}
+		stats := section.Mail.ByAgent["BlueLake"]
+		if stats.Unread != 2 || stats.Pending != 1 || stats.Urgent != 1 {
+			t.Fatalf("identity-only replacement changed counts: %+v", stats)
+		}
+		return stats
+	}
+
+	original := normalize(101, 201, 301)
+	pendingChanged := normalize(102, 201, 301)
+	if !slices.Equal(pendingChanged.PendingMessageIDs, []string{"102"}) ||
+		slices.Equal(original.PendingMessageIDs, pendingChanged.PendingMessageIDs) ||
+		!slices.Equal(original.UrgentMessageIDs, pendingChanged.UrgentMessageIDs) {
+		t.Fatalf("pending replacement was lost or changed urgent membership: before=%+v after=%+v", original, pendingChanged)
+	}
+	urgentChanged := normalize(101, 202, 301)
+	if !slices.Equal(urgentChanged.UrgentMessageIDs, []string{"202"}) ||
+		slices.Equal(original.UrgentMessageIDs, urgentChanged.UrgentMessageIDs) ||
+		!slices.Equal(original.PendingMessageIDs, urgentChanged.PendingMessageIDs) {
+		t.Fatalf("urgent replacement was lost or changed pending membership: before=%+v after=%+v", original, urgentChanged)
+	}
+	normalChanged := normalize(101, 201, 302)
+	if !slices.Equal(original.PendingMessageIDs, normalChanged.PendingMessageIDs) ||
+		!slices.Equal(original.UrgentMessageIDs, normalChanged.UrgentMessageIDs) {
+		t.Fatalf("ordinary mail changed actionable message membership: before=%+v after=%+v", original, normalChanged)
+	}
+}
+
+func TestNormalizeCoordinationMailIdentityPreservesLargeIDs(t *testing.T) {
+	t.Parallel()
+	if strconv.IntSize < 64 {
+		t.Skip("Agent Mail IDs above 2^53 require a 64-bit int")
+	}
+
+	want := []string{"9007199254740992", "9007199254740993"}
+	var inbox []agentmail.InboxMessage
+	for _, rawID := range want {
+		id, err := strconv.Atoi(rawID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		inbox = append(inbox, agentmail.InboxMessage{
+			ID: id, AckRequired: true, Importance: "urgent",
+		})
+	}
+	section := NormalizeCoordination(CoordinationInputs{
+		InboxByAgent: map[string][]agentmail.InboxMessage{"BlueLake": inbox},
+		MailComplete: true,
+		Now:          time.Date(2026, 3, 22, 4, 0, 0, 0, time.UTC),
+	})
+	if section.Mail == nil {
+		t.Fatal("successful inbox did not produce a mail summary")
+	}
+	stats := section.Mail.ByAgent["BlueLake"]
+	if stats.Pending != 2 || stats.Urgent != 2 ||
+		!slices.Equal(stats.PendingMessageIDs, want) ||
+		!slices.Equal(stats.UrgentMessageIDs, want) {
+		t.Fatalf("distinct large message IDs were rounded or lost: %+v", stats)
 	}
 }
 

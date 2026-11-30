@@ -3,6 +3,8 @@ package robot
 import (
 	"context"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"testing"
 	"time"
 
@@ -18,6 +20,200 @@ func normalizedRecipientMailFixture(at time.Time, inboxes map[string][]agentmail
 		Coordination: adapters.NormalizeCoordination(adapters.CoordinationInputs{
 			InboxByAgent: inboxes, MailComplete: complete, MailScopeRestricted: restricted, Now: at,
 		}),
+	}
+}
+
+func TestNormalizedRecipientMailIdentityChangeResurfacesAcknowledgedItem(t *testing.T) {
+	t.Parallel()
+	project, dbPath := t.TempDir(), filepath.Join(t.TempDir(), "attention.db")
+	store := openFastRobotStateStore(t, dbPath)
+	feed := NewAttentionFeed(AttentionFeedConfig{JournalSize: 100, RetentionPeriod: time.Hour}, WithAttentionStore(store))
+	t.Cleanup(func() { feed.Stop(); _ = store.Close() })
+	at := time.Now().UTC()
+	if err := store.UpsertRuntimeSession(&state.RuntimeSession{
+		Name: "proj", ProjectPath: project, CollectedAt: at, StaleAfter: at.Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ids := []string{"101", "103", "105"}
+	if strconv.IntSize == 64 {
+		// These IDs must survive cloning, persistence, and public replay exactly.
+		ids = []string{"9007199254740993", "9007199254740995", "9007199254740997"}
+	}
+	readAt := agentmail.FlexTime{Time: at}
+	message := func(rawID string) agentmail.InboxMessage {
+		t.Helper()
+		id, err := strconv.Atoi(rawID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return agentmail.InboxMessage{ID: id, AckRequired: true, ReadAt: &readAt, CreatedTS: agentmail.FlexTime{Time: at}}
+	}
+	first, second, replacement := message(ids[0]), message(ids[1]), message(ids[2])
+	step := 0
+	publish := func(inboxes map[string][]agentmail.InboxMessage, complete bool) {
+		t.Helper()
+		step++
+		if err := publishNormalizedAttentionSignals(context.Background(), feed, store, project,
+			normalizedRecipientMailFixture(at.Add(time.Duration(step)*time.Second), inboxes, complete, true)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	readEvents := func(cursor int64) EventsOutput {
+		t.Helper()
+		out, status := BuildEventsOutput(EventsOptions{Feed: feed, Session: "proj", Profile: "operator", SinceCursor: cursor, Limit: 100})
+		if status != 200 || !out.Success {
+			t.Fatalf("robot events failed: status=%d output=%+v", status, out)
+		}
+		return out
+	}
+	publish(map[string][]agentmail.InboxMessage{"BlueLake": {first, second}}, true)
+	initial := readEvents(0)
+	if len(initial.Events) != 1 {
+		t.Fatalf("initial pending mail = %+v, want one recipient item", initial.Events)
+	}
+	old := initial.Events[0]
+	if got := attentionStringSliceDetail(old.Details, "message_ids"); !slices.Equal(got, ids[:2]) {
+		t.Fatalf("initial message identities = %v, want %v", got, ids[:2])
+	}
+	itemKey, err := store.ResolveAttentionItemKey(old.Cursor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fingerprint := attentionStringDetail(old.Details, attentionDetailFingerprint)
+	if fingerprint == "" {
+		t.Fatal("initial pending item has no fingerprint")
+	}
+	if err := store.UpsertAttentionItemState(&state.AttentionItemState{
+		ItemKey: itemKey, DedupKey: old.DedupKey, State: state.AttentionStateAcknowledged,
+		Fingerprint: fingerprint, AcknowledgedBy: "operator", ResurfacingPolicy: "on_change",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Ordering, identical duplicate rows, and another selected recipient do
+	// not constitute new mail or erase the acknowledged recipient's baseline.
+	publish(map[string][]agentmail.InboxMessage{"BlueLake": {second, first, second}}, true)
+	publish(map[string][]agentmail.InboxMessage{"RedFox": {}}, false)
+	publish(map[string][]agentmail.InboxMessage{"BlueLake": {first, second}}, false)
+	if out := readEvents(old.Cursor); len(out.Events) != 0 || out.NextCursor != old.Cursor {
+		t.Fatalf("unchanged identities advanced attention: %+v", out)
+	}
+	if wait := checkAttentionConditionsWithFeed(feed, []string{WaitConditionMailAckRequired}, 0, "proj", "operator"); wait == nil || wait.Met {
+		t.Fatalf("acknowledged unchanged mail woke the operator: %+v", wait)
+	}
+	feed.Stop()
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store = reopened
+	feed = NewAttentionFeed(AttentionFeedConfig{JournalSize: 100, RetentionPeriod: time.Hour}, WithAttentionStore(store))
+	publish(map[string][]agentmail.InboxMessage{"BlueLake": {second, first}}, true)
+	if out := readEvents(old.Cursor); len(out.Events) != 0 || out.NextCursor != old.Cursor {
+		t.Fatalf("restart reannounced unchanged mail: %+v", out)
+	}
+
+	// The pending count stays at two, but one message has been replaced.
+	// A successful recipient read is useful even during a partial sweep.
+	publish(map[string][]agentmail.InboxMessage{"BlueLake": {replacement, first}}, false)
+	changed := readEvents(old.Cursor)
+	if len(changed.Events) != 1 || changed.NextCursor <= old.Cursor {
+		t.Fatalf("same-count replacement was lost: %+v", changed)
+	}
+	event := changed.Events[0]
+	wantIDs := []string{ids[0], ids[2]}
+	if event.Type != EventTypeMailAckRequired || event.Summary != old.Summary || event.DedupKey != old.DedupKey || changed.NextCursor != event.Cursor {
+		t.Fatalf("replacement changed item identity/count or lost cursor handoff: old=%+v new=%+v", old, event)
+	}
+	if got := attentionStringSliceDetail(event.Details, "message_ids"); !slices.Equal(got, wantIDs) {
+		t.Fatalf("replacement message identities = %v, want %v", got, wantIDs)
+	}
+	if attentionStringDetail(event.Details, attentionDetailItemKey) != itemKey ||
+		attentionStringDetail(event.Details, attentionDetailState) != string(state.AttentionStateNew) ||
+		attentionStringDetail(event.Details, attentionDetailStoredState) != string(state.AttentionStateAcknowledged) ||
+		attentionStringDetail(event.Details, attentionDetailResurfaceReason) != attentionResurfaceReasonFingerprintChange ||
+		event.Details[attentionDetailResurfaced] != true {
+		t.Fatalf("new message did not resurface the acknowledged item: %+v", event)
+	}
+	attention, err := GetAttention(AttentionQueryOptions{Feed: feed, Cursor: old.Cursor, Session: "proj", Profile: "operator"})
+	if err != nil || attention == nil || len(attention.Items) != 1 || attention.Items[0].Cursor != event.Cursor ||
+		!slices.Equal(attentionStringSliceDetail(attention.Items[0].Details, "message_ids"), wantIDs) {
+		t.Fatalf("public attention query lost replacement identity: output=%+v err=%v", attention, err)
+	}
+	for _, condition := range []string{WaitConditionMailAckRequired, WaitConditionAttention} {
+		wait := checkAttentionConditionsWithFeed(feed, []string{condition}, old.Cursor, "proj", "operator")
+		if wait == nil || !wait.Met || wait.TriggerEvent == nil || wait.TriggerEvent.Cursor != event.Cursor || wait.NextCursor != event.Cursor {
+			t.Fatalf("%s did not wake on the replacement: %+v", condition, wait)
+		}
+	}
+	publish(map[string][]agentmail.InboxMessage{"BlueLake": {first, replacement, first}}, true)
+	if out := readEvents(event.Cursor); len(out.Events) != 0 || out.NextCursor != event.Cursor {
+		t.Fatalf("repeated replacement produced another alert: %+v", out)
+	}
+}
+
+func TestNormalizedRecipientMailIdentityCategoriesStayIndependent(t *testing.T) {
+	t.Parallel()
+	store := newTestAttentionStore(t)
+	feed := NewAttentionFeed(AttentionFeedConfig{JournalSize: 100, RetentionPeriod: time.Hour}, WithAttentionStore(store))
+	t.Cleanup(feed.Stop)
+	project, at := t.TempDir(), time.Now().UTC()
+	readAt := agentmail.FlexTime{Time: at}
+	pending := agentmail.InboxMessage{ID: 101, AckRequired: true, ReadAt: &readAt, CreatedTS: agentmail.FlexTime{Time: at}}
+	urgent := agentmail.InboxMessage{ID: 201, Importance: "urgent", CreatedTS: agentmail.FlexTime{Time: at}}
+	normal := agentmail.InboxMessage{ID: 301, CreatedTS: agentmail.FlexTime{Time: at}}
+	readUrgent := agentmail.InboxMessage{ID: 401, Importance: "urgent", ReadAt: &readAt, CreatedTS: agentmail.FlexTime{Time: at}}
+	step := 0
+	publish := func(inbox []agentmail.InboxMessage) {
+		t.Helper()
+		step++
+		if err := publishNormalizedAttentionSignals(context.Background(), feed, store, project,
+			normalizedRecipientMailFixture(at.Add(time.Duration(step)*time.Second), map[string][]agentmail.InboxMessage{"BlueLake": inbox}, true, true)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	readEvents := func(cursor int64) []AttentionEvent {
+		t.Helper()
+		out, status := BuildEventsOutput(EventsOptions{Feed: feed, SinceCursor: cursor, Limit: 100})
+		if status != 200 || !out.Success {
+			t.Fatalf("robot events failed: status=%d output=%+v", status, out)
+		}
+		return out.Events
+	}
+	publish([]agentmail.InboxMessage{pending, urgent, normal, readUrgent})
+	initial := readEvents(0)
+	if len(initial) != 2 {
+		t.Fatalf("initial pending and urgent items = %+v, want two", initial)
+	}
+	cursor := initial[len(initial)-1].Cursor
+	normal.ID, readUrgent.ID = 302, 402
+	publish([]agentmail.InboxMessage{readUrgent, normal, urgent, pending})
+	if events := readEvents(cursor); len(events) != 0 {
+		t.Fatalf("normal or already-read urgent mail changed actionable identity: %+v", events)
+	}
+	pending.ID = 102
+	publish([]agentmail.InboxMessage{pending, urgent, normal, readUrgent})
+	events := readEvents(cursor)
+	if len(events) != 1 || events[0].ReasonCode != string(adapters.ReasonCoordinationPendingAck) ||
+		!slices.Equal(attentionStringSliceDetail(events[0].Details, "message_ids"), []string{"102"}) {
+		t.Fatalf("pending replacement changed the wrong category: %+v", events)
+	}
+	cursor = events[0].Cursor
+	urgent.ID = 202
+	publish([]agentmail.InboxMessage{pending, urgent, normal, readUrgent})
+	events = readEvents(cursor)
+	if len(events) != 1 || events[0].ReasonCode != string(adapters.ReasonCoordinationUrgentMail) ||
+		!slices.Equal(attentionStringSliceDetail(events[0].Details, "message_ids"), []string{"202"}) {
+		t.Fatalf("urgent replacement changed the wrong category: %+v", events)
+	}
+	cursor = events[0].Cursor
+	publish([]agentmail.InboxMessage{urgent, pending, urgent, readUrgent, normal})
+	if events := readEvents(cursor); len(events) != 0 {
+		t.Fatalf("reordered duplicate urgent row produced new attention: %+v", events)
 	}
 }
 
