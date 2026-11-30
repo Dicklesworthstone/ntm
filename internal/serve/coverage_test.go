@@ -637,20 +637,20 @@ func TestWSSubscribe_RejectsOverflowAndFractionalSince(t *testing.T) {
 
 func TestIsPureAgentMailReservationConflict(t *testing.T) {
 	t.Parallel()
-	if !isPureAgentMailReservationConflict(agentmail.ErrReservationConflict) {
+	if !agentmail.IsPureReservationConflict(agentmail.ErrReservationConflict) {
 		t.Fatal("pure ErrReservationConflict should return true")
 	}
-	if !isPureAgentMailReservationConflict(fmt.Errorf("wrapped: %w", agentmail.ErrReservationConflict)) {
+	if !agentmail.IsPureReservationConflict(fmt.Errorf("wrapped: %w", agentmail.ErrReservationConflict)) {
 		t.Fatal("single-wrapped pure ErrReservationConflict should return true")
 	}
-	if isPureAgentMailReservationConflict(agentmail.ErrReservationUnverified) {
+	if agentmail.IsPureReservationConflict(agentmail.ErrReservationUnverified) {
 		t.Fatal("ErrReservationUnverified must return false")
 	}
-	if isPureAgentMailReservationConflict(errors.Join(agentmail.ErrReservationConflict, agentmail.ErrReservationUnverified)) {
+	if agentmail.IsPureReservationConflict(errors.Join(agentmail.ErrReservationConflict, agentmail.ErrReservationUnverified)) {
 		t.Fatal("joined conflict+unverified error must return false")
 	}
 	wrappedMixed := fmt.Errorf("reserve paths: %w", errors.Join(agentmail.ErrReservationConflict, context.DeadlineExceeded))
-	if isPureAgentMailReservationConflict(wrappedMixed) {
+	if agentmail.IsPureReservationConflict(wrappedMixed) {
 		t.Fatal("wrapped conflict+deadline error must return false")
 	}
 }

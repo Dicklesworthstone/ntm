@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/Dicklesworthstone/ntm/internal/agentmail"
 	"github.com/Dicklesworthstone/ntm/internal/assignment"
 )
 
@@ -107,7 +108,7 @@ func ClassifyReservationAttempt(req assignment.ReservationRequest, result *FileR
 	// Never assert GuaranteeNoReservation when reservationErr indicates an
 	// unverified or non-conflict transport/protocol error: server-side leases
 	// may still exist even if conflicts were also reported.
-	if reservationErr != nil && !isPureReservationConflict(reservationErr) {
+	if reservationErr != nil && !agentmail.IsPureReservationConflict(reservationErr) {
 		if hasHandles {
 			return lease, assignment.RequireReservationRelease(reservationErr)
 		}

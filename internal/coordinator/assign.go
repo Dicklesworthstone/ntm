@@ -1357,28 +1357,29 @@ func (p *coordinatorAgentMailReservationPort) Reserve(ctx context.Context, req a
 	seenIDs := make(map[int]struct{}, len(reserved.Granted))
 	expectedReason := fmt.Sprintf("bead assignment: %s", req.BeadID)
 	now := time.Now().UTC()
+	var validationErrors []error
 	for _, granted := range reserved.Granted {
 		if granted.ID > 0 {
 			if _, duplicate := seenIDs[granted.ID]; duplicate {
-				sort.Ints(lease.ReservationIDs)
-				return lease, fmt.Errorf("agent mail repeated reservation ID %d", granted.ID)
+				validationErrors = append(validationErrors, fmt.Errorf("agent mail repeated reservation ID %d", granted.ID))
+			} else {
+				seenIDs[granted.ID] = struct{}{}
+				lease.ReservationIDs = append(lease.ReservationIDs, granted.ID)
 			}
-			seenIDs[granted.ID] = struct{}{}
-			lease.ReservationIDs = append(lease.ReservationIDs, granted.ID)
 		}
 		expiresAt := granted.ExpiresTS.Time
 		if granted.ID <= 0 || granted.ProjectID != projectID || granted.AgentName != req.AgentName || granted.Reason != expectedReason || !granted.Exclusive ||
 			granted.ReleasedTS != nil || expiresAt.IsZero() || !expiresAt.After(now) {
-			sort.Ints(lease.ReservationIDs)
-			return lease, fmt.Errorf("agent mail returned invalid reservation receipt for %q", granted.PathPattern)
+			validationErrors = append(validationErrors, fmt.Errorf("agent mail returned invalid reservation receipt for %q", granted.PathPattern))
+			continue
 		}
 		if _, expected := requestedSet[granted.PathPattern]; !expected {
-			sort.Ints(lease.ReservationIDs)
-			return lease, fmt.Errorf("agent mail granted unexpected path %q", granted.PathPattern)
+			validationErrors = append(validationErrors, fmt.Errorf("agent mail granted unexpected path %q", granted.PathPattern))
+			continue
 		}
 		if _, duplicate := seenPaths[granted.PathPattern]; duplicate {
-			sort.Ints(lease.ReservationIDs)
-			return lease, fmt.Errorf("agent mail granted path %q more than once", granted.PathPattern)
+			validationErrors = append(validationErrors, fmt.Errorf("agent mail granted path %q more than once", granted.PathPattern))
+			continue
 		}
 		seenPaths[granted.PathPattern] = struct{}{}
 		lease.Granted = append(lease.Granted, granted.PathPattern)
@@ -1386,8 +1387,9 @@ func (p *coordinatorAgentMailReservationPort) Reserve(ctx context.Context, req a
 			lease.ExpiresAt = &expiresAt
 		}
 	}
-	if reserveErr != nil {
-		return lease, reserveErr
+	sort.Ints(lease.ReservationIDs)
+	if len(validationErrors) > 0 || reserveErr != nil {
+		return lease, errors.Join(append(validationErrors, reserveErr)...)
 	}
 	if len(reserved.Conflicts) > 0 {
 		conflictErr := fmt.Errorf("file reservation conflicts for %s", req.BeadID)

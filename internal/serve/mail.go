@@ -321,41 +321,6 @@ func writeAgentMailMessageActionError(w http.ResponseWriter, reqID string, err e
 	}
 }
 
-func isPureAgentMailReservationConflict(err error) bool {
-	return isPureAgentMailReservationConflictDepth(err, 0)
-}
-
-func isPureAgentMailReservationConflictDepth(err error, depth int) bool {
-	if err == nil || depth > 32 || errors.Is(err, agentmail.ErrReservationUnverified) {
-		return false
-	}
-	if err == agentmail.ErrReservationConflict {
-		return true
-	}
-	switch e := err.(type) {
-	case interface{ Unwrap() []error }:
-		subs := e.Unwrap()
-		found := false
-		for _, sub := range subs {
-			if sub == nil {
-				continue
-			}
-			found = true
-			if !isPureAgentMailReservationConflictDepth(sub, depth+1) {
-				return false
-			}
-		}
-		return found
-	case interface{ Unwrap() error }:
-		if inner := e.Unwrap(); inner != nil {
-			return isPureAgentMailReservationConflictDepth(inner, depth+1)
-		}
-		return agentmail.IsReservationConflict(err)
-	default:
-		return agentmail.IsReservationConflict(err)
-	}
-}
-
 func writeAgentMailReservationError(w http.ResponseWriter, reqID string, err error, notImplementedMessage string, contextDetails ...map[string]interface{}) {
 	var details map[string]interface{}
 	if len(contextDetails) > 0 {
@@ -368,7 +333,7 @@ func writeAgentMailReservationError(w http.ResponseWriter, reqID string, err err
 		// Grant verification failed after a reservation call may have mutated
 		// server state; never report 501 NOT_IMPLEMENTED or 409 CONFLICT.
 		writeErrorResponse(w, http.StatusBadGateway, ErrCodeMailUnavailable, err.Error(), details, reqID)
-	case isPureAgentMailReservationConflict(err):
+	case agentmail.IsPureReservationConflict(err):
 		writeErrorResponse(w, http.StatusConflict, ErrCodeConflict, err.Error(), details, reqID)
 	default:
 		writeAgentMailHandlerError(w, reqID, err, ErrCodeNotFound, agentmail.IsNotFound, notImplementedMessage, "", details)
@@ -398,8 +363,9 @@ func writeAgentMailSendActionError(w http.ResponseWriter, reqID string, err erro
 type mailProjectScopeKey struct{}
 
 type mailProjectScope struct {
-	project string
-	err     error
+	project  string
+	explicit bool
+	err      error
 }
 
 func isAgentMailProjectRoute(path string) bool {
@@ -423,6 +389,7 @@ func (s *Server) mailProjectScopeMiddleware(next http.Handler) http.Handler {
 		if err != nil {
 			scope.err = fmt.Errorf("invalid project query: %w", err)
 		} else if projects, present := query["project"]; present {
+			scope.explicit = true
 			if len(projects) != 1 || !filepath.IsAbs(projects[0]) {
 				scope.err = errors.New("project must be a single absolute directory path")
 			} else {
@@ -434,11 +401,19 @@ func (s *Server) mailProjectScopeMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-func validateMailProjectScope(next http.Handler) http.Handler {
+func (s *Server) validateMailProjectScope(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if scope, ok := r.Context().Value(mailProjectScopeKey{}).(mailProjectScope); ok && scope.err != nil {
-			writeErrorResponse(w, http.StatusBadRequest, ErrCodeBadRequest, scope.err.Error(), nil, requestIDFromContext(r.Context()))
-			return
+		if scope, ok := r.Context().Value(mailProjectScopeKey{}).(mailProjectScope); ok {
+			if scope.err != nil {
+				writeErrorResponse(w, http.StatusBadRequest, ErrCodeBadRequest, scope.err.Error(), nil, requestIDFromContext(r.Context()))
+				return
+			}
+			if scope.explicit {
+				if err := s.authorizeProjectDirOverride(r.Context(), scope.project); err != nil {
+					writeErrorResponse(w, http.StatusForbidden, ErrCodeForbidden, err.Error(), nil, requestIDFromContext(r.Context()))
+					return
+				}
+			}
 		}
 		next.ServeHTTP(w, r)
 	})
@@ -458,55 +433,55 @@ func (s *Server) registerMailRoutes(r chi.Router) {
 		r.With(s.RequirePermission(PermReadHealth)).Get("/health", s.handleMailHealth)
 
 		// Projects
-		r.With(s.RequirePermission(PermReadMail), validateMailProjectScope).Get("/projects", s.handleListMailProjects)
+		r.With(s.RequirePermission(PermReadMail), s.validateMailProjectScope).Get("/projects", s.handleListMailProjects)
 
 		// Agents
 		r.Route("/agents", func(r chi.Router) {
-			r.With(s.RequirePermission(PermReadMail), validateMailProjectScope).Get("/", s.handleListMailAgents)
-			r.With(s.RequirePermission(PermWriteMail), validateMailProjectScope).Post("/", s.handleCreateMailAgent)
-			r.With(s.RequirePermission(PermReadMail), validateMailProjectScope).Get("/{name}", s.handleGetMailAgent)
+			r.With(s.RequirePermission(PermReadMail), s.validateMailProjectScope).Get("/", s.handleListMailAgents)
+			r.With(s.RequirePermission(PermWriteMail), s.validateMailProjectScope).Post("/", s.handleCreateMailAgent)
+			r.With(s.RequirePermission(PermReadMail), s.validateMailProjectScope).Get("/{name}", s.handleGetMailAgent)
 		})
 
 		// Inbox
-		r.With(s.RequirePermission(PermReadMail), validateMailProjectScope).Get("/inbox", s.handleMailInbox)
+		r.With(s.RequirePermission(PermReadMail), s.validateMailProjectScope).Get("/inbox", s.handleMailInbox)
 
 		// Messages
 		r.Route("/messages", func(r chi.Router) {
-			r.With(s.RequirePermission(PermWriteMail), validateMailProjectScope).Post("/", s.handleSendMessage)
+			r.With(s.RequirePermission(PermWriteMail), s.validateMailProjectScope).Post("/", s.handleSendMessage)
 			r.Route("/{id}", func(r chi.Router) {
-				r.With(s.RequirePermission(PermReadMail), validateMailProjectScope).Get("/", s.handleGetMessage)
-				r.With(s.RequirePermission(PermWriteMail), validateMailProjectScope).Post("/reply", s.handleReplyMessage)
-				r.With(s.RequirePermission(PermWriteMail), validateMailProjectScope).Post("/read", s.handleMarkMessageRead)
-				r.With(s.RequirePermission(PermWriteMail), validateMailProjectScope).Post("/ack", s.handleAckMessage)
+				r.With(s.RequirePermission(PermReadMail), s.validateMailProjectScope).Get("/", s.handleGetMessage)
+				r.With(s.RequirePermission(PermWriteMail), s.validateMailProjectScope).Post("/reply", s.handleReplyMessage)
+				r.With(s.RequirePermission(PermWriteMail), s.validateMailProjectScope).Post("/read", s.handleMarkMessageRead)
+				r.With(s.RequirePermission(PermWriteMail), s.validateMailProjectScope).Post("/ack", s.handleAckMessage)
 			})
 		})
 
 		// Search
-		r.With(s.RequirePermission(PermReadMail), validateMailProjectScope).Get("/search", s.handleSearchMessages)
+		r.With(s.RequirePermission(PermReadMail), s.validateMailProjectScope).Get("/search", s.handleSearchMessages)
 
 		// Threads
-		r.With(s.RequirePermission(PermReadMail), validateMailProjectScope).Get("/threads/{id}/summary", s.handleThreadSummary)
+		r.With(s.RequirePermission(PermReadMail), s.validateMailProjectScope).Get("/threads/{id}/summary", s.handleThreadSummary)
 
 		// Contacts
 		r.Route("/contacts", func(r chi.Router) {
-			r.With(s.RequirePermission(PermReadMail), validateMailProjectScope).Get("/", s.handleListContacts)
-			r.With(s.RequirePermission(PermWriteMail), validateMailProjectScope).Post("/request", s.handleRequestContact)
-			r.With(s.RequirePermission(PermWriteMail), validateMailProjectScope).Post("/respond", s.handleRespondContact)
-			r.With(s.RequirePermission(PermWriteMail), validateMailProjectScope).Put("/policy", s.handleSetContactPolicy)
+			r.With(s.RequirePermission(PermReadMail), s.validateMailProjectScope).Get("/", s.handleListContacts)
+			r.With(s.RequirePermission(PermWriteMail), s.validateMailProjectScope).Post("/request", s.handleRequestContact)
+			r.With(s.RequirePermission(PermWriteMail), s.validateMailProjectScope).Post("/respond", s.handleRespondContact)
+			r.With(s.RequirePermission(PermWriteMail), s.validateMailProjectScope).Put("/policy", s.handleSetContactPolicy)
 		})
 	})
 
 	r.Route("/reservations", func(r chi.Router) {
-		r.With(s.RequirePermission(PermReadReservations), validateMailProjectScope).Get("/", s.handleListReservations)
-		r.With(s.RequirePermission(PermWriteReservations), validateMailProjectScope).Post("/", s.handleReservePaths)
-		r.With(s.RequirePermission(PermWriteReservations), validateMailProjectScope).Delete("/", s.handleReleaseReservations)
-		r.With(s.RequirePermission(PermReadReservations), validateMailProjectScope).Get("/conflicts", s.handleReservationConflicts)
+		r.With(s.RequirePermission(PermReadReservations), s.validateMailProjectScope).Get("/", s.handleListReservations)
+		r.With(s.RequirePermission(PermWriteReservations), s.validateMailProjectScope).Post("/", s.handleReservePaths)
+		r.With(s.RequirePermission(PermWriteReservations), s.validateMailProjectScope).Delete("/", s.handleReleaseReservations)
+		r.With(s.RequirePermission(PermReadReservations), s.validateMailProjectScope).Get("/conflicts", s.handleReservationConflicts)
 
 		r.Route("/{id}", func(r chi.Router) {
-			r.With(s.RequirePermission(PermReadReservations), validateMailProjectScope).Get("/", s.handleGetReservation)
-			r.With(s.RequirePermission(PermWriteReservations), validateMailProjectScope).Post("/release", s.handleReleaseReservationByID)
-			r.With(s.RequirePermission(PermWriteReservations), validateMailProjectScope).Post("/renew", s.handleRenewReservation)
-			r.With(s.RequirePermission(PermForceRelease), validateMailProjectScope).Post("/force-release", s.handleForceReleaseReservation)
+			r.With(s.RequirePermission(PermReadReservations), s.validateMailProjectScope).Get("/", s.handleGetReservation)
+			r.With(s.RequirePermission(PermWriteReservations), s.validateMailProjectScope).Post("/release", s.handleReleaseReservationByID)
+			r.With(s.RequirePermission(PermWriteReservations), s.validateMailProjectScope).Post("/renew", s.handleRenewReservation)
+			r.With(s.RequirePermission(PermForceRelease), s.validateMailProjectScope).Post("/force-release", s.handleForceReleaseReservation)
 		})
 	})
 }

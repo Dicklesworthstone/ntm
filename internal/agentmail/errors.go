@@ -159,6 +159,44 @@ func IsReservationConflict(err error) bool {
 	return errors.Is(err, ErrReservationConflict)
 }
 
+// IsPureReservationConflict reports whether err represents solely reservation
+// conflict error(s) without any joined or wrapped verification, transport, or
+// other non-conflict failure (e.g. ErrReservationUnverified or context errors).
+func IsPureReservationConflict(err error) bool {
+	return isPureReservationConflictDepth(err, 0)
+}
+
+func isPureReservationConflictDepth(err error, depth int) bool {
+	if err == nil || depth > 32 || errors.Is(err, ErrReservationUnverified) {
+		return false
+	}
+	if err == ErrReservationConflict {
+		return true
+	}
+	switch e := err.(type) {
+	case interface{ Unwrap() []error }:
+		subs := e.Unwrap()
+		found := false
+		for _, sub := range subs {
+			if sub == nil {
+				continue
+			}
+			found = true
+			if !isPureReservationConflictDepth(sub, depth+1) {
+				return false
+			}
+		}
+		return found
+	case interface{ Unwrap() error }:
+		if inner := e.Unwrap(); inner != nil {
+			return isPureReservationConflictDepth(inner, depth+1)
+		}
+		return IsReservationConflict(err)
+	default:
+		return IsReservationConflict(err)
+	}
+}
+
 // IsContactBlocked returns true if the error indicates a contact policy block.
 func IsContactBlocked(err error) bool {
 	return errors.Is(err, ErrContactBlocked)

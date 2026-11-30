@@ -487,7 +487,7 @@ func (m *FileReservationManager) reservePathsForBead(ctx context.Context, beadID
 		if reservationResult != nil {
 			result.Conflicts = reservationResult.Conflicts
 		}
-		if isPureReservationConflict(err) && reservationResult != nil && len(reservationResult.Conflicts) > 0 {
+		if agentmail.IsPureReservationConflict(err) && reservationResult != nil && len(reservationResult.Conflicts) > 0 {
 			conflicted := make(map[string]struct{}, len(reservationResult.Conflicts))
 			for _, c := range reservationResult.Conflicts {
 				if p := strings.TrimSpace(c.Path); p != "" {
@@ -639,41 +639,6 @@ func (m *FileReservationManager) ensureProject(ctx context.Context) (int, error)
 		return 0, fmt.Errorf("agent-mail project binding mismatch: got %q, want %q", humanKey, m.projectKey)
 	}
 	return project.ID, nil
-}
-
-func isPureReservationConflict(err error) bool {
-	return isPureReservationConflictDepth(err, 0)
-}
-
-func isPureReservationConflictDepth(err error, depth int) bool {
-	if err == nil || depth > 32 || errors.Is(err, agentmail.ErrReservationUnverified) {
-		return false
-	}
-	if err == agentmail.ErrReservationConflict {
-		return true
-	}
-	switch e := err.(type) {
-	case interface{ Unwrap() []error }:
-		subs := e.Unwrap()
-		found := false
-		for _, sub := range subs {
-			if sub == nil {
-				continue
-			}
-			found = true
-			if !isPureReservationConflictDepth(sub, depth+1) {
-				return false
-			}
-		}
-		return found
-	case interface{ Unwrap() error }:
-		if inner := e.Unwrap(); inner != nil {
-			return isPureReservationConflictDepth(inner, depth+1)
-		}
-		return agentmail.IsReservationConflict(err)
-	default:
-		return agentmail.IsReservationConflict(err)
-	}
 }
 
 func collectGrantedReservations(result *FileReservationResult, granted []agentmail.FileReservation, requested []string, agentName, expectedReason string, expectedProjectID int, now time.Time, allowDuplicatePaths bool) error {

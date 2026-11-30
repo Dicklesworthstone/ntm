@@ -134,7 +134,7 @@ func (s *Server) handleReservePaths(w http.ResponseWriter, r *http.Request) {
 		Exclusive:  req.Exclusive,
 		Reason:     req.Reason,
 	})
-	if err != nil && (!isPureAgentMailReservationConflict(err) || result == nil || len(result.Conflicts) == 0) {
+	if err != nil && (!agentmail.IsPureReservationConflict(err) || result == nil || len(result.Conflicts) == 0) {
 		var errDetails map[string]interface{}
 		if errors.Is(err, agentmail.ErrReservationUnverified) && result != nil && (len(result.Granted) > 0 || len(result.Conflicts) > 0) {
 			errDetails = map[string]interface{}{

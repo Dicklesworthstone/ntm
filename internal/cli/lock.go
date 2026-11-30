@@ -124,12 +124,12 @@ func runLock(ctx context.Context, session string, patterns []string, reason, ttl
 	result := LockResult{Session: session, Agent: sessionAgent.AgentName, TTL: ttlStr}
 
 	if err != nil {
-		if reservation != nil && len(reservation.Conflicts) > 0 {
-			result.Success = false
+		result.Success = false
+		if reservation != nil {
 			result.Granted = reservation.Granted
 			result.Conflicts = reservation.Conflicts
-		} else {
-			result.Success = false
+		}
+		if !agentmail.IsPureReservationConflict(err) || reservation == nil || len(reservation.Conflicts) == 0 {
 			result.Error = err.Error()
 		}
 	} else {
@@ -177,6 +177,17 @@ func printLockResult(result LockResult, shared bool) error {
 		return nil
 	}
 
+	if result.Error != "" {
+		if len(result.Conflicts) > 0 {
+			fmt.Printf("Conflict detected (and reservation error occurred: %s)\n\n", result.Error)
+			for _, c := range result.Conflicts {
+				fmt.Printf("  Pattern: %s\n", c.Path)
+				fmt.Printf("  Held by: %s\n", strings.Join(c.Holders, ", "))
+			}
+		}
+		return fmt.Errorf("%s", result.Error)
+	}
+
 	if len(result.Conflicts) > 0 {
 		fmt.Printf("Conflict detected!\n\n")
 		for _, c := range result.Conflicts {
@@ -190,8 +201,5 @@ func printLockResult(result LockResult, shared bool) error {
 		return fmt.Errorf("reservation conflicts detected")
 	}
 
-	if result.Error != "" {
-		return fmt.Errorf("%s", result.Error)
-	}
 	return fmt.Errorf("lock failed")
 }
