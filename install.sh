@@ -538,6 +538,7 @@ find_downloadable_asset_name() {
         "${BIN_NAME}_${clean_version}_${platform}.zip"
         "${BIN_NAME}_${version}_${platform}.zip"
         "${BIN_NAME}_${platform}.zip"
+        "${BIN_NAME}_${platform}"
     )
 
     for candidate in "${candidates[@]}"; do
@@ -576,11 +577,8 @@ extract_downloaded_asset() {
             if [ "$downloaded_path" != "${tmp_dir}/${BIN_NAME}" ] && [ "$downloaded_path" != "${tmp_dir}/${BIN_NAME}.exe" ]; then
                 cp "$downloaded_path" "${tmp_dir}/${BIN_NAME}"
             fi
-            return 0
             ;;
     esac
-
-    return 0
 }
 
 # Ensure install directory exists
