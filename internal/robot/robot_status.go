@@ -392,11 +392,15 @@ func buildProjectionBackedStatus(store *state.Store, cfg *config.Config, opts Pa
 		agentsBySession[sess.Name] = agents
 	}
 
+	projectDir, err := resolveNormalizedProjectDir(opts.ProjectDir)
+	if err != nil {
+		return nil, fmt.Errorf("status project: %w", err)
+	}
 	coordinationRows, err := store.ListFreshRuntimeCoordination("")
 	if err != nil {
 		return nil, fmt.Errorf("status coordination: %w", err)
 	}
-	handoffRow, err := store.GetRuntimeHandoff()
+	handoffRow, err := store.GetRuntimeHandoffForProject(canonicalAttentionProject(projectDir))
 	if err != nil {
 		return nil, fmt.Errorf("status handoff: %w", err)
 	}
@@ -437,10 +441,6 @@ func buildProjectionBackedStatus(store *state.Store, cfg *config.Config, opts Pa
 	// Work counts come only from a source-verified observation; unverifiable
 	// work reports none (GH #283). A failing work source is already named in
 	// the source-health rows the refresh records.
-	projectDir, err := resolveNormalizedProjectDir(opts.ProjectDir)
-	if err != nil {
-		return nil, fmt.Errorf("status work: %w", err)
-	}
 	work := verifiedRobotWork(store, projectDir, 0)
 	if work.Available {
 		output.Summary.ReadyWork = work.Summary.Ready

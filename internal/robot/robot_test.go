@@ -3267,6 +3267,7 @@ func TestGetStatusWithProjectionStoreUsesRuntimeProjection(t *testing.T) {
 	}
 	if err := store.UpsertRuntimeHandoff(&state.RuntimeHandoff{
 		SessionName:        "alpha",
+		WorkingDir:         canonicalAttentionProject(tmpDir),
 		Status:             "blocked",
 		Goal:               "Ship safe preview",
 		GoalDisclosure:     `{"disclosure_state":"visible","preview":"Ship safe preview"}`,
@@ -3300,7 +3301,7 @@ func TestGetStatusWithProjectionStoreUsesRuntimeProjection(t *testing.T) {
 		return &adapters.WorkSection{Available: true, Summary: &adapters.WorkSummary{Ready: 0, InProgress: 2}}, nil
 	})
 
-	result, err := GetStatusWithOptions(PaginationOptions{Store: store, ExplicitStore: true})
+	result, err := GetStatusWithOptions(PaginationOptions{Store: store, ExplicitStore: true, ProjectDir: tmpDir})
 	if err != nil {
 		t.Fatalf("GetStatusWithOptions: %v", err)
 	}

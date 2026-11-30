@@ -100,6 +100,11 @@ type WorkGraph struct {
 
 // CoordinationSection normalizes mail, reservation, conflict, and handoff state.
 type CoordinationSection struct {
+	// Scope and completeness of the local handoff file read are independent of Agent Mail.
+	ProjectDir     string `json:"-"`
+	HandoffSession string `json:"-"`
+	HandoffRead    bool   `json:"-"`
+
 	Mail         *MailSummary          `json:"mail,omitempty"`
 	Threads      *ThreadsSummary       `json:"threads,omitempty"`
 	Reservations *ReservationsSummary  `json:"reservations,omitempty"`
@@ -224,6 +229,9 @@ type WorkInputs struct {
 
 // CoordinationInputs supplies raw coordination data to NormalizeCoordination.
 type CoordinationInputs struct {
+	ProjectDir                string
+	HandoffSession            string
+	HandoffRead               bool
 	InboxByAgent              map[string][]agentmail.InboxMessage
 	MailComplete              bool `json:"-"`
 	MailScopeRestricted       bool `json:"-"`
@@ -429,11 +437,15 @@ func (a *WorkCoordinationAdapter) collectCoordination(ctx context.Context, now t
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	h, handoffErr := latestHandoff(a.config.ProjectDir, a.config.SessionName)
 	inputs := CoordinationInputs{
+		ProjectDir:     a.config.ProjectDir,
+		HandoffSession: strings.TrimSpace(a.config.SessionName),
+		HandoffRead:    handoffErr == nil,
 		// Scoped to the configured project, not the process working directory:
 		// this adapter runs wherever the caller happens to be.
 		FileConflicts:             tracker.ConflictsForProject(a.config.ProjectDir, a.config.ConflictWindow),
-		Handoff:                   latestHandoff(a.config.ProjectDir, a.config.SessionName),
+		Handoff:                   h,
 		ThreadStaleAfter:          a.config.ThreadStaleAfter,
 		ReservationExpiringWithin: a.config.ReservationExpiringWithin,
 		MailBacklogThreshold:      a.config.MailBacklogThreshold,
@@ -657,6 +669,9 @@ func NormalizeWork(inputs WorkInputs) *WorkSection {
 // NormalizeCoordination converts coordination inputs into a shared projection section.
 func NormalizeCoordination(inputs CoordinationInputs) *CoordinationSection {
 	section := NewCoordinationSection()
+	section.ProjectDir = inputs.ProjectDir
+	section.HandoffSession = inputs.HandoffSession
+	section.HandoffRead = inputs.HandoffRead
 	section.MailComplete = inputs.MailComplete
 	section.MailScopeRestricted = inputs.MailScopeRestricted
 	section.ReservationsComplete = inputs.ReservationsComplete
@@ -1211,19 +1226,14 @@ func inProgressItems(summary *bv.BeadsSummary) []bv.BeadInProgress {
 	return summary.InProgressList
 }
 
-func latestHandoff(projectDir, sessionName string) *handoff.Handoff {
+func latestHandoff(projectDir, sessionName string) (*handoff.Handoff, error) {
 	reader := handoffReaderForProject(projectDir)
-	if strings.TrimSpace(sessionName) != "" {
-		h, _, err := reader.FindLatest(sessionName)
-		if err == nil {
-			return h
-		}
+	if session := strings.TrimSpace(sessionName); session != "" {
+		h, _, err := reader.FindLatest(session)
+		return h, err
 	}
 	h, _, err := reader.FindLatestAny()
-	if err != nil {
-		return nil
-	}
-	return h
+	return h, err
 }
 
 func handoffReaderForProject(projectDir string) *handoff.Reader {

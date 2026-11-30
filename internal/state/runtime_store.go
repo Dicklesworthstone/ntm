@@ -1139,7 +1139,8 @@ func (s *Store) UpsertRuntimeHandoff(handoff *RuntimeHandoff) error {
 			blocker_disclosures = excluded.blocker_disclosures,
 			files = excluded.files,
 			collected_at = excluded.collected_at,
-			stale_after = excluded.stale_after`,
+			stale_after = excluded.stale_after
+		WHERE excluded.collected_at >= runtime_handoff.collected_at`,
 		handoff.SessionName, handoff.WorkingDir, nullableString(handoff.Status), nullableString(handoff.Goal),
 		nullableString(handoff.GoalDisclosure), nullableString(handoff.NowText),
 		nullableString(handoff.NowDisclosure), handoff.UpdatedAt,
@@ -1153,26 +1154,36 @@ func (s *Store) UpsertRuntimeHandoff(handoff *RuntimeHandoff) error {
 	return nil
 }
 
-// GetRuntimeHandoff retrieves the most-recently-updated fresh runtime
-// handoff projection across all (session, working_dir) pairs.
-// Pre-ntm#135 callers used a singleton-keyed read; this signature
-// preserves their expected shape. New callers that need scoping should
-// use GetRuntimeHandoffByScope. See ntm#135.
+// GetRuntimeHandoff retrieves the latest fresh handoff across all projects.
 func (s *Store) GetRuntimeHandoff() (*RuntimeHandoff, error) {
+	return s.getRuntimeHandoff(nil)
+}
+
+// GetRuntimeHandoffForProject retrieves a handoff only from the specified project.
+func (s *Store) GetRuntimeHandoffForProject(workingDir string) (*RuntimeHandoff, error) {
+	return s.getRuntimeHandoff(&workingDir)
+}
+
+func (s *Store) getRuntimeHandoff(workingDir *string) (*RuntimeHandoff, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
 	handoff := &RuntimeHandoff{}
-	err := s.db.QueryRow(`
+	query := `
 		SELECT session_name, working_dir, COALESCE(status, ''), COALESCE(goal, ''), COALESCE(goal_disclosure, ''),
 			COALESCE(now_text, ''), COALESCE(now_disclosure, ''), updated_at,
 			COALESCE(active_beads, ''), COALESCE(agent_mail_threads, ''), COALESCE(blockers, ''),
 			COALESCE(blocker_disclosures, ''), COALESCE(files, ''), collected_at, stale_after
 		FROM runtime_handoff
 		WHERE stale_after > datetime('now')
-		ORDER BY COALESCE(updated_at, collected_at) DESC
-		LIMIT 1`,
-	).Scan(
+	`
+	var args []interface{}
+	if workingDir != nil {
+		query += ` AND working_dir = ?`
+		args = append(args, *workingDir)
+	}
+	query += ` ORDER BY COALESCE(updated_at, collected_at) DESC, collected_at DESC, session_name, working_dir LIMIT 1`
+	err := s.db.QueryRow(query, args...).Scan(
 		&handoff.SessionName, &handoff.WorkingDir, &handoff.Status, &handoff.Goal, &handoff.GoalDisclosure,
 		&handoff.NowText, &handoff.NowDisclosure, &handoff.UpdatedAt,
 		&handoff.ActiveBeads, &handoff.AgentMailThreads, &handoff.Blockers,
@@ -1210,7 +1221,8 @@ func (tx *Tx) UpsertRuntimeHandoff(handoff *RuntimeHandoff) error {
 			blocker_disclosures = excluded.blocker_disclosures,
 			files = excluded.files,
 			collected_at = excluded.collected_at,
-			stale_after = excluded.stale_after`,
+			stale_after = excluded.stale_after
+		WHERE excluded.collected_at >= runtime_handoff.collected_at`,
 		handoff.SessionName, handoff.WorkingDir, nullableString(handoff.Status), nullableString(handoff.Goal),
 		nullableString(handoff.GoalDisclosure), nullableString(handoff.NowText),
 		nullableString(handoff.NowDisclosure), handoff.UpdatedAt,
@@ -1220,6 +1232,21 @@ func (tx *Tx) UpsertRuntimeHandoff(handoff *RuntimeHandoff) error {
 	)
 	if err != nil {
 		return fmt.Errorf("upsert runtime handoff: %w", err)
+	}
+	return nil
+}
+
+// DeleteRuntimeHandoffsForScope reconciles a successful empty handoff read.
+// A session-specific read can only clear that session within the project.
+func (tx *Tx) DeleteRuntimeHandoffsForScope(workingDir, session string, observedAt time.Time) error {
+	query := `DELETE FROM runtime_handoff WHERE working_dir = ? AND collected_at <= ?`
+	args := []interface{}{workingDir, observedAt}
+	if session != "" {
+		query += ` AND session_name = ?`
+		args = append(args, session)
+	}
+	if _, err := tx.tx.Exec(query, args...); err != nil {
+		return fmt.Errorf("delete runtime handoffs for scope: %w", err)
 	}
 	return nil
 }

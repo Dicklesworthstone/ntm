@@ -3352,7 +3352,7 @@ func TestPersistNormalizedProjection_ReplacesRows(t *testing.T) {
 		// Both the coordination section and the unscoped inbox sweep completed.
 		// Available alone can also mean a handoff or reservations succeeded
 		// while inbox collection failed, so it cannot authorize clearing mail.
-		Coordination: &adapters.CoordinationSection{Available: true, MailComplete: true},
+		Coordination: &adapters.CoordinationSection{Available: true, MailComplete: true, HandoffRead: true},
 		Health: &adapters.SourceHealthSection{
 			Sources: map[string]adapters.SourceInfo{
 				"mail": {
@@ -5964,6 +5964,7 @@ func TestPersistNormalizedProjectionKeepsHandoffWhenCoordinationUnavailable(t *t
 	degradedCases := map[string]*adapters.CoordinationSection{
 		"section absent":      nil,
 		"section unavailable": {Available: false, Reason: "agent mail unreachable"},
+		"only mail succeeded": {Available: true, MailComplete: true},
 	}
 	for name, section := range degradedCases {
 		t.Run(name, func(t *testing.T) {
@@ -5987,11 +5988,10 @@ func TestPersistNormalizedProjectionKeepsHandoffWhenCoordinationUnavailable(t *t
 		})
 	}
 
-	// An available section that genuinely carries no handoff is authoritative and
-	// must still clear the projection.
+	// A successful handoff read is authoritative even when mail is unavailable.
 	authoritative := &adapters.AggregatedSignals{
 		CollectedAt:  time.Now().UTC(),
-		Coordination: &adapters.CoordinationSection{Available: true},
+		Coordination: &adapters.CoordinationSection{HandoffRead: true},
 	}
 	if err := persistNormalizedProjection(store, authoritative, nil, staleWindow); err != nil {
 		t.Fatalf("persistNormalizedProjection(authoritative) error: %v", err)
@@ -6156,4 +6156,42 @@ func TestBuildEventsOutput_TailModeNoFalseHasMore(t *testing.T) {
 	if out.NextCursor != 15 {
 		t.Fatalf("NextCursor = %d, want 15", out.NextCursor)
 	}
+}
+
+func TestHandoffRefreshIsIsolatedByProjectAndSession(t *testing.T) {
+	t.Parallel()
+	store := newTestAttentionStore(t)
+	a, b := t.TempDir(), t.TempDir()
+	now := time.Now().UTC()
+	refresh := func(dir, session, goal string, at time.Time) {
+		t.Helper()
+		section := &adapters.CoordinationSection{ProjectDir: dir, HandoffSession: session, HandoffRead: true}
+		if goal != "" {
+			section.Handoff = &adapters.HandoffSummary{Session: session, Goal: goal}
+		}
+		err := persistNormalizedProjection(store, &adapters.AggregatedSignals{Coordination: section, CollectedAt: at}, nil, time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(dir, goal string) {
+		t.Helper()
+		row, err := store.GetRuntimeHandoffForProject(canonicalAttentionProject(dir))
+		if err != nil || (goal == "" && row != nil) || (goal != "" && (row == nil || row.Goal != goal)) {
+			t.Fatalf("project %q: got %+v, err %v, want goal %q", dir, row, err, goal)
+		}
+	}
+	refresh(a, "shared", "A", now)
+	refresh(b, "shared", "B", now)
+	refresh(b, "second", "second goal", now.Add(time.Second))
+	check(a, "A")
+	check(b, "second goal")
+	refresh(b, "", "", now.Add(-time.Second))
+	refresh(b, "second", "older goal", now.Add(-time.Second))
+	check(b, "second goal")
+	refresh(b, "second", "", now.Add(2*time.Second))
+	check(b, "B")
+	refresh(b, "", "", now.Add(3*time.Second))
+	check(b, "")
+	check(a, "A")
 }

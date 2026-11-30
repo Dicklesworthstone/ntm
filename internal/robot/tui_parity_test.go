@@ -2121,6 +2121,7 @@ func TestGetInspectCoordinationUsesProjectionStore(t *testing.T) {
 	}
 	if err := store.UpsertRuntimeHandoff(&state.RuntimeHandoff{
 		SessionName:      "alpha",
+		WorkingDir:       canonicalAttentionProject(tmpDir),
 		Status:           "waiting",
 		Blockers:         `["mail ack"]`,
 		AgentMailThreads: `["br-123"]`,
@@ -2145,7 +2146,7 @@ func TestGetInspectCoordinationUsesProjectionStore(t *testing.T) {
 		t.Fatalf("CreateIncident: %v", err)
 	}
 
-	output, err := GetInspectCoordination(InspectCoordinationOptions{AgentName: "BlueLake", Store: store})
+	output, err := GetInspectCoordination(InspectCoordinationOptions{AgentName: "BlueLake", Store: store, ProjectDir: tmpDir})
 	if err != nil {
 		t.Fatalf("GetInspectCoordination: %v", err)
 	}

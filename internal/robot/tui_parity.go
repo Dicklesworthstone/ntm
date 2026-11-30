@@ -548,8 +548,9 @@ type InspectWorkOptions struct {
 
 // InspectCoordinationOptions configures coordination inspection.
 type InspectCoordinationOptions struct {
-	AgentName string
-	Store     *state.Store `json:"-"`
+	AgentName  string
+	ProjectDir string
+	Store      *state.Store `json:"-"`
 }
 
 // InspectQuotaOptions configures quota inspection.
@@ -2370,6 +2371,11 @@ func GetInspectCoordination(opts InspectCoordinationOptions) (*InspectCoordinati
 		return output, nil
 	}
 
+	projectDir, err := resolveNormalizedProjectDir(opts.ProjectDir)
+	if err != nil {
+		output.RobotResponse = NewErrorResponse(err, ErrCodeInternalError, "Failed to resolve coordination project")
+		return output, nil
+	}
 	coord, err := store.GetRuntimeCoordination(strings.TrimSpace(opts.AgentName))
 	if err != nil {
 		output.RobotResponse = NewErrorResponse(err, ErrCodeInternalError, "Failed to load coordination projection")
@@ -2384,7 +2390,7 @@ func GetInspectCoordination(opts InspectCoordinationOptions) (*InspectCoordinati
 		return output, nil
 	}
 
-	handoff, handoffErr := store.GetRuntimeHandoff()
+	handoff, handoffErr := store.GetRuntimeHandoffForProject(canonicalAttentionProject(projectDir))
 	if handoffErr != nil {
 		output.RobotResponse = NewErrorResponse(handoffErr, ErrCodeInternalError, "Failed to load runtime handoff projection")
 		return output, nil

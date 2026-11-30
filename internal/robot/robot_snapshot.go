@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 	"time"
 
@@ -13,7 +12,6 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/alerts"
 	"github.com/Dicklesworthstone/ntm/internal/bv"
 	"github.com/Dicklesworthstone/ntm/internal/config"
-	"github.com/Dicklesworthstone/ntm/internal/git"
 	"github.com/Dicklesworthstone/ntm/internal/health"
 	"github.com/Dicklesworthstone/ntm/internal/pressure"
 	"github.com/Dicklesworthstone/ntm/internal/robot/adapters"
@@ -441,19 +439,8 @@ func GetSnapshotWithOptions(cfg *config.Config, opts PaginationOptions) (*Snapsh
 	// Fetch Agent Mail data early
 	var mailAgents []agentmail.Agent
 	var mailStats map[string]SnapshotAgentMailStats
-	var projectKey string
-
-	baseDir := strings.TrimSpace(opts.ProjectDir)
-	var cwdErr error
-	if baseDir == "" {
-		baseDir, cwdErr = os.Getwd()
-	}
-	if cwdErr == nil && baseDir != "" {
-		if root, err := git.FindProjectRoot(baseDir); err == nil {
-			projectKey = root
-		} else {
-			projectKey = baseDir
-		}
+	projectKey, projectErr := resolveNormalizedProjectDir(opts.ProjectDir)
+	if projectErr == nil && projectKey != "" {
 		// Build initial mail summary without pane mapping
 		if summary, agents, stats := fetchAgentMailData(projectKey); summary != nil {
 			output.AgentMail = summary
@@ -653,7 +640,7 @@ func GetSnapshotWithOptions(cfg *config.Config, opts PaginationOptions) (*Snapsh
 		if rows, err := store.GetAllSourceHealth(); err == nil {
 			applySnapshotSourceHealth(output, rows)
 		}
-		handoffRow, handoffErr := store.GetRuntimeHandoff()
+		handoffRow, handoffErr := store.GetRuntimeHandoffForProject(canonicalAttentionProject(projectKey))
 		if handoffErr == nil {
 			output.Handoff = statusHandoffFromRuntime(handoffRow)
 		}
@@ -690,7 +677,7 @@ func buildProjectionBackedSnapshot(
 	if rows, err := store.GetAllSourceHealth(); err == nil {
 		applySnapshotSourceHealth(output, rows)
 	}
-	handoffRow, handoffErr := store.GetRuntimeHandoff()
+	handoffRow, handoffErr := store.GetRuntimeHandoffForProject(canonicalAttentionProject(projectKey))
 	if handoffErr == nil {
 		output.Handoff = statusHandoffFromRuntime(handoffRow)
 	}
