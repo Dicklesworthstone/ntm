@@ -615,14 +615,6 @@ func persistNormalizedProjection(store *state.Store, signals *adapters.Aggregate
 	if err != nil {
 		return fmt.Errorf("list runtime work: %w", err)
 	}
-	existingQuota, err := store.ListFreshRuntimeQuota("")
-	if err != nil {
-		return fmt.Errorf("list runtime quota: %w", err)
-	}
-	existingHealth, err := store.GetAllSourceHealth()
-	if err != nil {
-		return fmt.Errorf("list source health: %w", err)
-	}
 	if err := persistNormalizedIncidents(store, signals); err != nil {
 		return err
 	}
@@ -645,23 +637,6 @@ func persistNormalizedProjection(store *state.Store, signals *adapters.Aggregate
 				if err := tx.PruneRuntimeCoordination(project, sortedMapKeys(coordinationRows), collectedAt); err != nil {
 					return err
 				}
-			}
-		}
-		for _, item := range existingQuota {
-			key := runtimeQuotaKey(item.Provider, item.Account)
-			if _, ok := quotaRows[key]; ok {
-				continue
-			}
-			if err := tx.DeleteRuntimeQuota(item.Provider, item.Account); err != nil {
-				return err
-			}
-		}
-		for _, item := range existingHealth {
-			if _, ok := healthRows[item.SourceName]; ok {
-				continue
-			}
-			if err := tx.DeleteSourceHealth(item.SourceName); err != nil {
-				return err
 			}
 		}
 		// On an unreachable server, preserve the last observation and its
@@ -692,6 +667,9 @@ func persistNormalizedProjection(store *state.Store, signals *adapters.Aggregate
 				return err
 			}
 		}
+		// Each observed account or health source owns only its row. A work-only
+		// refresh has no evidence about an omitted provider or dependency.
+		// Leave their original timestamps intact for freshness checks and GC.
 		for _, key := range sortedMapKeys(quotaRows) {
 			if err := tx.UpsertRuntimeQuota(quotaRows[key]); err != nil {
 				return err
@@ -1081,7 +1059,7 @@ func buildRuntimeHandoffRow(section *adapters.CoordinationSection, collectedAt, 
 
 func buildRuntimeQuotaRows(section *adapters.QuotaSection, collectedAt, staleAfter time.Time) map[string]*state.RuntimeQuota {
 	rows := make(map[string]*state.RuntimeQuota)
-	if section == nil {
+	if section == nil || !section.Available {
 		return rows
 	}
 

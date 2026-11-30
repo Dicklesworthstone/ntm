@@ -2,6 +2,7 @@ package adapters
 
 import (
 	"context"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -222,7 +223,30 @@ func ComputeSourceHealth(results []AdapterResult, config SourceHealthConfig, now
 		sources[r.Name] = source
 	}
 
-	return NormalizeHealth(sources)
+	section := NormalizeHealth(sources)
+	// A batch can also observe dependencies (for example, a provider's
+	// account service). Keep those individual observations alongside the
+	// health of the adapters polled directly in this round.
+	for _, result := range results {
+		if result.Batch == nil || result.Batch.Health == nil {
+			continue
+		}
+		for name, info := range result.Batch.Health.Sources {
+			name = strings.TrimSpace(name)
+			if _, observed := section.Sources[name]; observed || name == "" {
+				continue
+			}
+			info.Name = name
+			info.Degraded = info.Degraded || !info.Available || !info.Fresh
+			section.Sources[name] = info
+			if info.Degraded {
+				section.AllFresh = false
+				section.Degraded = append(section.Degraded, name)
+			}
+		}
+	}
+	sort.Strings(section.Degraded)
+	return section
 }
 
 // DegradedFeature describes a feature that is degraded due to source issues
@@ -471,7 +495,8 @@ func mergeSignalBatch(target *AggregatedSignals, batch *SignalBatch) {
 		target.Coordination = batch.Coordination
 	}
 
-	if batch.Quota != nil {
+	if batch.Quota != nil && batch.Quota.Available {
+		target.Quota.Available = true
 		target.Quota.Accounts = append(target.Quota.Accounts, batch.Quota.Accounts...)
 		if batch.Quota.Summary != nil && target.Quota.Summary == nil {
 			target.Quota.Summary = batch.Quota.Summary
@@ -506,16 +531,6 @@ func mergeSignalBatch(target *AggregatedSignals, batch *SignalBatch) {
 				incident.RelatedBeads = append(incident.RelatedBeads, beadID)
 			}
 			target.Incidents = append(target.Incidents, *incident)
-		}
-	}
-
-	if batch.Health != nil {
-		for k, v := range batch.Health.Sources {
-			target.Health.Sources[k] = v
-		}
-		target.Health.Degraded = append(target.Health.Degraded, batch.Health.Degraded...)
-		if !batch.Health.AllFresh {
-			target.Health.AllFresh = false
 		}
 	}
 }

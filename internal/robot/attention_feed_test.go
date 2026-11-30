@@ -3139,6 +3139,7 @@ func TestPersistNormalizedProjection_ReplacesRows(t *testing.T) {
 			},
 		},
 		Quota: &adapters.QuotaSection{
+			Available: true,
 			Accounts: []adapters.AccountQuota{
 				{
 					ID:           "acct-1",
@@ -3423,16 +3424,30 @@ func TestPersistNormalizedProjection_ReplacesRows(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListFreshRuntimeQuota(second) error: %v", err)
 	}
-	if len(quotaRows) != 0 {
-		t.Fatalf("expected quota rows to be removed, got %+v", quotaRows)
+	if len(quotaRows) != 1 || !quotaRows[0].CollectedAt.Equal(firstCollectedAt) || !quotaRows[0].StaleAfter.Equal(firstCollectedAt.Add(staleWindow)) {
+		t.Fatalf("unobserved quota changed: %+v", quotaRows)
 	}
 
 	healthRows, err = store.GetAllSourceHealth()
 	if err != nil {
 		t.Fatalf("GetAllSourceHealth(second) error: %v", err)
 	}
-	if len(healthRows) != 1 || healthRows[0].SourceName != "mail" || !healthRows[0].Healthy {
-		t.Fatalf("unexpected health rows after replacement: %+v", healthRows)
+	if len(healthRows) != 2 {
+		t.Fatalf("expected both independent health observations, got %+v", healthRows)
+	}
+	for _, row := range healthRows {
+		switch row.SourceName {
+		case "work_coordination":
+			if row.Healthy || !row.LastCheckAt.Equal(firstCollectedAt) {
+				t.Fatalf("unobserved source changed: %+v", row)
+			}
+		case "mail":
+			if !row.Healthy || !row.LastCheckAt.Equal(secondCollectedAt) {
+				t.Fatalf("observed source did not advance: %+v", row)
+			}
+		default:
+			t.Fatalf("unexpected health source: %+v", row)
+		}
 	}
 }
 

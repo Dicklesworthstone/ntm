@@ -1287,7 +1287,8 @@ func (s *Store) UpsertRuntimeQuota(quota *RuntimeQuota) error {
 			healthy = excluded.healthy,
 			health_reason = excluded.health_reason,
 			collected_at = excluded.collected_at,
-			stale_after = excluded.stale_after`,
+			stale_after = excluded.stale_after
+		WHERE excluded.collected_at >= runtime_quota.collected_at`,
 		quota.Provider, quota.Account, quota.LimitHit, quota.UsedPct, quota.UsedPctKnown, quota.UsedPctSource, quota.ResetsAt,
 		quota.IsActive, quota.Healthy, nullableString(quota.HealthReason),
 		quota.CollectedAt, quota.StaleAfter,
@@ -1386,7 +1387,8 @@ func (tx *Tx) UpsertRuntimeQuota(quota *RuntimeQuota) error {
 			healthy = excluded.healthy,
 			health_reason = excluded.health_reason,
 			collected_at = excluded.collected_at,
-			stale_after = excluded.stale_after`,
+			stale_after = excluded.stale_after
+		WHERE excluded.collected_at >= runtime_quota.collected_at`,
 		quota.Provider, quota.Account, quota.LimitHit, quota.UsedPct, quota.UsedPctKnown, quota.UsedPctSource, quota.ResetsAt,
 		quota.IsActive, quota.Healthy, nullableString(quota.HealthReason),
 		quota.CollectedAt, quota.StaleAfter,
@@ -1521,7 +1523,8 @@ func (s *Store) UpsertSourceHealth(health *SourceHealth) error {
 			version = excluded.version,
 			consecutive_failures = excluded.consecutive_failures,
 			last_error = excluded.last_error,
-			last_error_code = excluded.last_error_code`,
+			last_error_code = excluded.last_error_code
+		WHERE excluded.last_check_at >= source_health.last_check_at`,
 		health.SourceName, health.Available, health.Healthy, health.Reason,
 		health.LastSuccessAt, health.LastFailureAt, health.LastCheckAt,
 		health.LatencyMs, health.AvgLatencyMs, health.Version,
@@ -1554,7 +1557,8 @@ func (tx *Tx) UpsertSourceHealth(health *SourceHealth) error {
 			version = excluded.version,
 			consecutive_failures = excluded.consecutive_failures,
 			last_error = excluded.last_error,
-			last_error_code = excluded.last_error_code`,
+			last_error_code = excluded.last_error_code
+		WHERE excluded.last_check_at >= source_health.last_check_at`,
 		health.SourceName, health.Available, health.Healthy, health.Reason,
 		health.LastSuccessAt, health.LastFailureAt, health.LastCheckAt,
 		health.LatencyMs, health.AvgLatencyMs, health.Version,
