@@ -1424,6 +1424,7 @@ func parseCSVParam(value string) []string {
 // Stop cleans up resources used by the Server.
 func (s *Server) Stop() {
 	s.signalShutdown()
+	s.bgPipelineWG.Wait()
 	if s.jobStore != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		if err := s.drainJobWorkers(ctx); err != nil {
