@@ -46,6 +46,9 @@ function mountPage(initialStatus = "failed") {
         }],
       });
     }
+    if (path === "/api/v1/pipelines/run" && options?.method === "POST") {
+      return reply({ run_id: "run-fg", status: "completed" });
+    }
     if (path === "/api/v1/pipelines/run-review/resume" && options?.method === "POST") {
       status = "running";
       return reply({ ...summary(), status: "pending", resumed: true, background: true }, 202);
@@ -113,5 +116,31 @@ describe("pipeline dashboard integration", () => {
     expect(screen.queryByRole("region", { name: "Pipeline recovery" })).not.toBeInTheDocument();
     expect(transport.mock.calls.some(([input]) => new URL(String(input)).pathname.endsWith("/recover"))).toBe(false);
     expect(screen.getByRole("button", { name: "Cancel" })).toBeInTheDocument();
+  });
+
+  it("disables the default 15s timeout for foreground pipeline runs", async () => {
+    const transport = mountPage("running");
+    fireEvent.click(await screen.findByRole("button", { name: "Run Pipeline" }));
+    fireEvent.change(screen.getByPlaceholderText("path/to/workflow.yaml"), {
+      target: { value: ".ntm/pipelines/long.yaml" },
+    });
+    fireEvent.change(screen.getByPlaceholderText("session-name"), {
+      target: { value: "review-session" },
+    });
+    fireEvent.click(screen.getByLabelText("Run in background"));
+    fireEvent.click(screen.getByRole("button", { name: "Run" }));
+
+    await waitFor(() => {
+      const runCall = transport.mock.calls.find(
+        ([input, opts]) => new URL(String(input)).pathname === "/api/v1/pipelines/run" && opts?.method === "POST"
+      );
+      expect(runCall).toBeDefined();
+      expect(runCall?.[1]?.signal).toBeUndefined();
+      expect(JSON.parse(String(runCall?.[1]?.body))).toEqual({
+        workflow_file: ".ntm/pipelines/long.yaml",
+        session: "review-session",
+        background: false,
+      });
+    });
   });
 });
