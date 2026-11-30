@@ -492,6 +492,45 @@ func (s *Server) handleRobotHealthV1(w http.ResponseWriter, r *http.Request) {
 // handleRobotSnapshotV1 handles GET /api/v1/robot/snapshot.
 func (s *Server) handleRobotSnapshotV1(w http.ResponseWriter, r *http.Request) {
 	reqID := requestIDFromContext(r.Context())
+	if sinceRaw := strings.TrimSpace(r.URL.Query().Get("since")); sinceRaw != "" {
+		sinceTime, err := time.Parse(time.RFC3339, sinceRaw)
+		if err != nil {
+			writeErrorResponse(w, http.StatusBadRequest, ErrCodeBadRequest,
+				fmt.Sprintf("invalid since timestamp %q: expected RFC3339", sinceRaw), nil, reqID)
+			return
+		}
+		delta, err := robot.GetSnapshotDeltaForStore(s.stateStore, sinceTime)
+		if err != nil {
+			writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, err.Error(), nil, reqID)
+			return
+		}
+		if !delta.Success {
+			statusCode := robotErrorHTTPStatus(delta.ErrorCode)
+			errCode := delta.ErrorCode
+			if errCode == "" {
+				errCode = ErrCodeInternalError
+			}
+			var details map[string]interface{}
+			if delta.Hint != "" {
+				details = map[string]interface{}{"hint": delta.Hint}
+			}
+			writeErrorResponse(w, statusCode, errCode, delta.Error, details, reqID)
+			return
+		}
+		data, err := toJSONMap(delta)
+		if err != nil {
+			writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to encode robot snapshot delta", map[string]interface{}{
+				"error": err.Error(),
+			}, reqID)
+			return
+		}
+		if reqID != "" {
+			data["request_id"] = reqID
+		}
+		writeJSON(w, http.StatusOK, data)
+		return
+	}
+
 	opts := s.robotPaginationOptions()
 	opts.Feed = s.getAttentionFeed()
 	output, err := robot.GetSnapshotWithOptions(nil, opts)
@@ -810,9 +849,28 @@ func (s *Server) handleRobotGraphV1(w http.ResponseWriter, r *http.Request) {
 // handleRobotActivityV1 handles GET /api/v1/robot/activity.
 func (s *Server) handleRobotActivityV1(w http.ResponseWriter, r *http.Request) {
 	reqID := requestIDFromContext(r.Context())
-	session := r.URL.Query().Get("session")
+	q := r.URL.Query()
+	session := strings.TrimSpace(q.Get("session"))
+	splitCSV := func(values []string) []string {
+		var out []string
+		for _, v := range values {
+			for _, part := range strings.Split(v, ",") {
+				if trimmed := strings.TrimSpace(part); trimmed != "" {
+					out = append(out, trimmed)
+				}
+			}
+		}
+		return out
+	}
+	panes := splitCSV(q["panes"])
+	agentTypes := splitCSV(q["agent_type"])
+	if len(agentTypes) == 0 {
+		agentTypes = splitCSV(q["type"])
+	}
 	output, err := robot.GetActivity(robot.ActivityOptions{
 		Session:       session,
+		Panes:         panes,
+		AgentTypes:    agentTypes,
 		Store:         s.stateStore,
 		ExplicitStore: true,
 	})
@@ -1055,6 +1113,16 @@ func (s *Server) handleListPanesV1(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	exists, err := tmux.SessionExistsContext(r.Context(), sessionID)
+	if err != nil {
+		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, err.Error(), nil, reqID)
+		return
+	}
+	if !exists {
+		writeErrorResponse(w, http.StatusNotFound, ErrCodeNotFound, fmt.Sprintf("session '%s' not found", sessionID), nil, reqID)
+		return
+	}
+
 	panes, err := tmux.GetPanesContext(r.Context(), sessionID)
 	if err != nil {
 		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, err.Error(), nil, reqID)
@@ -1064,7 +1132,7 @@ func (s *Server) handleListPanesV1(w http.ResponseWriter, r *http.Request) {
 	// Convert to serializable format
 	paneList := make([]map[string]interface{}, len(panes))
 	for i, p := range panes {
-		paneList[i] = map[string]interface{}{
+		entry := map[string]interface{}{
 			"index":        p.Index,
 			"window_index": p.WindowIndex,
 			"id":           p.ID,
@@ -1076,6 +1144,10 @@ func (s *Server) handleListPanesV1(w http.ResponseWriter, r *http.Request) {
 			"height":       p.Height,
 			"command":      p.Command,
 		}
+		if len(p.Tags) > 0 {
+			entry["tags"] = append([]string(nil), p.Tags...)
+		}
+		paneList[i] = entry
 	}
 
 	writeSuccessResponse(w, http.StatusOK, map[string]interface{}{
@@ -1104,19 +1176,24 @@ func (s *Server) handleGetPaneV1(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	panePayload := map[string]interface{}{
+		"index":        p.Index,
+		"window_index": p.WindowIndex,
+		"id":           p.ID,
+		"title":        p.Title,
+		"type":         string(p.Type),
+		"variant":      p.Variant,
+		"active":       p.Active,
+		"width":        p.Width,
+		"height":       p.Height,
+		"command":      p.Command,
+	}
+	if len(p.Tags) > 0 {
+		panePayload["tags"] = append([]string(nil), p.Tags...)
+	}
+
 	writeSuccessResponse(w, http.StatusOK, map[string]interface{}{
-		"pane": map[string]interface{}{
-			"index":        p.Index,
-			"window_index": p.WindowIndex,
-			"id":           p.ID,
-			"title":        p.Title,
-			"type":         string(p.Type),
-			"variant":      p.Variant,
-			"active":       p.Active,
-			"width":        p.Width,
-			"height":       p.Height,
-			"command":      p.Command,
-		},
+		"pane": panePayload,
 	}, reqID)
 }
 

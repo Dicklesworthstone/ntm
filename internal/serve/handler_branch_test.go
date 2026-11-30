@@ -2041,9 +2041,9 @@ func TestHandleListPanesV1_EmptyResult(t *testing.T) {
 
 	srv.handleListPanesV1(rec, req)
 
-	// Non-existent session returns empty pane list (200) or error (500)
-	if rec.Code != http.StatusOK && rec.Code != http.StatusInternalServerError {
-		t.Fatalf("status = %d, want 200 or 500", rec.Code)
+	// Non-existent session returns 404 Not Found (or 500 if tmux binary is unavailable)
+	if rec.Code != http.StatusNotFound && rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 404 or 500", rec.Code)
 	}
 }
 
