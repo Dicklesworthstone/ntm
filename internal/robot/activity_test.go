@@ -1,9 +1,14 @@
 package robot
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Dicklesworthstone/ntm/internal/state"
@@ -275,6 +280,89 @@ func TestVelocityTracker_UpdateWithOutput_ShrinkingContent(t *testing.T) {
 	if sample.CharsAdded != 0 {
 		t.Errorf("expected 0 chars added for shrinking content, got %d", sample.CharsAdded)
 	}
+}
+
+func TestVelocityTracker_RollingCapturesPreserveProgress(t *testing.T) {
+	tests := []struct {
+		name     string
+		previous string
+		current  string
+		added    int
+	}{
+		{"same size scroll", "one\ntwo\nsix\n", "two\nsix\nend\n", 4},
+		{"smaller scroll", "a very long completed line\ntwo\nthree\n", "two\nthree\nx\n", 2},
+		{"multiple lines scroll", "one\ntwo\nthree\n", "three\nfour\nfive\n", 10},
+		{"repeated lines", "same\nsame\nlast\n", "same\nlast\nnext\n", 5},
+		{"unicode scroll", "old\n猫\n犬\n", "猫\n犬\n鳥🐦\n", 3},
+		{"same size redraw", "progress 001", "progress 002", 1},
+		{"unicode redraw", "進捗: 猫", "進捗: 犬", 1},
+		{"append", "one\ntwo", "one\ntwo more", 5},
+		{"empty pane starts writing", "", "new output", 10},
+		{"unchanged", "one\ntwo\n", "one\ntwo\n", 0},
+		{"ANSI repaint", "\x1b[31mone\x1b[0m", "\x1b[32mone\x1b[0m", 0},
+		{"tail truncation", "one\ntwo\nthree\n", "two\nthree\n", 0},
+		{"unrelated clear", "one\ntwo\nthree\n", "hi", 0},
+		{"empty clear", "one\ntwo\n", "", 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tracker := NewVelocityTracker("%1")
+			if _, err := tracker.UpdateWithOutput(tt.previous); err != nil {
+				t.Fatal(err)
+			}
+			tracker.LastCaptureAt = time.Now().Add(-time.Second)
+			lastOutput := time.Now().Add(-time.Minute)
+			tracker.lastOutputAt = lastOutput
+			sample, err := tracker.UpdateWithOutput(tt.current)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if sample.CharsAdded != tt.added {
+				t.Fatalf("new visible characters = %d, want %d", sample.CharsAdded, tt.added)
+			}
+			if tt.added > 0 {
+				if sample.Velocity <= 0 || !tracker.LastOutputTime().Equal(sample.Timestamp) {
+					t.Fatalf("new output lost its velocity or timestamp: sample=%+v last=%v", sample, tracker.LastOutputTime())
+				}
+			} else if sample.Velocity != 0 || !tracker.LastOutputTime().Equal(lastOutput) {
+				t.Fatalf("unchanged/reset capture invented progress: sample=%+v last=%v", sample, tracker.LastOutputTime())
+			}
+		})
+	}
+}
+
+func TestStateClassifier_RollingOutputRemainsGenerating(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		classifier := NewStateClassifier("%1", &ClassifierConfig{AgentType: "codex"})
+		lines := []string{
+			strings.Repeat("a", 30) + "\n",
+			strings.Repeat("b", 30) + "\n",
+			strings.Repeat("c", 30) + "\n",
+			strings.Repeat("d", 30) + "\n",
+			strings.Repeat("e", 30) + "\n",
+			strings.Repeat("f", 30) + "\n",
+		}
+		if _, err := classifier.ClassifyWithOutput(strings.Join(lines[:3], "")); err != nil {
+			t.Fatal(err)
+		}
+		var activity *AgentActivity
+		for start := 1; start <= 3; start++ {
+			time.Sleep(time.Second)
+			var err error
+			activity, err = classifier.ClassifyWithOutput(strings.Join(lines[start:start+3], ""))
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if activity.State != StateGenerating || activity.Velocity != 31 || !activity.LastOutput.Equal(time.Now()) {
+			t.Fatalf("actively scrolling agent was not generating: %+v", activity)
+		}
+		met, _, _ := checkWaitPaneObservations([]*AgentActivity{activity}, nil,
+			WaitOptions{Condition: "stalled", WaitForAny: true, CountN: 1}, []string{"stalled"}, nil, nil)
+		if met {
+			t.Fatal("active rolling output satisfied the stalled wait")
+		}
+	})
 }
 
 func TestVelocityTracker_UpdateWithOutput_ANSI(t *testing.T) {
@@ -1835,9 +1923,17 @@ func TestClassifyState_StalledAfterGenerating(t *testing.T) {
 		StallThreshold: 100 * time.Millisecond, // Very short for testing
 	})
 
-	// Set current state to GENERATING
+	// Observe real generation before aging its output timestamp. Quiet polls
+	// may change currentState later, but do not complete the observed work.
+	if _, err := sc.ClassifyWithOutput("baseline"); err != nil {
+		t.Fatal(err)
+	}
+	sc.velocityTracker.LastCaptureAt = time.Now().Add(-time.Second)
+	activity, err := sc.ClassifyWithOutput("baseline" + strings.Repeat(" output", 20))
+	if err != nil || activity.State != StateGenerating {
+		t.Fatalf("generation was not observed: activity=%+v err=%v", activity, err)
+	}
 	sc.mu.Lock()
-	sc.currentState = StateGenerating
 
 	// Mock the velocity tracker's last output time to be old
 	oldTime := time.Now().Add(-200 * time.Millisecond)
@@ -1845,6 +1941,7 @@ func TestClassifyState_StalledAfterGenerating(t *testing.T) {
 		{Timestamp: oldTime, CharsAdded: 100, Velocity: 50.0}, // Had output
 	}
 	sc.velocityTracker.LastCaptureAt = time.Now()
+	sc.velocityTracker.lastOutputAt = oldTime
 	sc.mu.Unlock()
 
 	// Classify with 0 velocity and no patterns - should detect stall after generating
@@ -3011,6 +3108,188 @@ func TestRegisteredPluginActivityAndLiveBusy(t *testing.T) {
 	}
 }
 
+// Poll the public classifier at the normal wait cadence. A quiet interval can
+// legitimately become UNKNOWN, but must not erase the earlier proof that the
+// agent was generating: after the stall deadline, --wait-until=stalled needs a
+// stable STALLED observation rather than permanent UNKNOWN/WAITING.
+func TestStateClassifierStalledAfterQuietPolling(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		classifier := NewStateClassifier("%7", nil)
+		output := "Initial transcript"
+		if _, err := classifier.ClassifyWithOutput(output); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Second)
+		output += strings.Repeat(" generated output", 10)
+		activity, err := classifier.ClassifyWithOutput(output)
+		if err != nil || activity.State != StateGenerating {
+			t.Fatalf("generation was not observed: activity=%+v err=%v", activity, err)
+		}
+		lastProgress := time.Now()
+		var firstStall time.Time
+		for elapsed := time.Second; elapsed <= 2*DefaultStallThreshold; elapsed += time.Second {
+			time.Sleep(time.Second)
+			activity, err = classifier.ClassifyWithOutput(output)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if activity.State == StateStalled && firstStall.IsZero() {
+				firstStall = time.Now()
+			}
+			if elapsed <= DefaultStallThreshold && activity.State == StateStalled {
+				t.Fatalf("stalled before the no-output deadline: elapsed=%v activity=%+v", elapsed, activity)
+			}
+			if elapsed > DefaultStallThreshold+DefaultHysteresisDuration && activity.State != StateStalled {
+				t.Fatalf("quiet polling lost or cleared the stall: elapsed=%v activity=%+v", elapsed, activity)
+			}
+		}
+		if firstStall.IsZero() || firstStall.Sub(lastProgress) > DefaultStallThreshold+DefaultHysteresisDuration+time.Second {
+			t.Fatalf("stall never became observable on time: first=%v last_progress=%v", firstStall, lastProgress)
+		}
+		met, matching, pending := checkWaitPaneObservations([]*AgentActivity{activity}, nil,
+			WaitOptions{}, []string{WaitConditionStalled}, nil, nil)
+		if !met || len(matching) != 1 || matching[0].Pane != "%7" || len(pending) != 0 {
+			t.Fatalf("stalled wait stayed pending: met=%v matching=%+v pending=%v", met, matching, pending)
+		}
+		if meetsSingleWaitCondition(activity, WaitConditionIdle) || meetsSingleWaitCondition(activity, WaitConditionHealthy) {
+			t.Fatalf("stalled generation was certified idle or healthy: %+v", activity)
+		}
+
+		// Real output must recover the agent and restart the silence deadline.
+		for range 4 {
+			time.Sleep(time.Second)
+			output += strings.Repeat(" resumed output", 10)
+			activity, err = classifier.ClassifyWithOutput(output)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if activity.State != StateGenerating || meetsSingleWaitCondition(activity, WaitConditionStalled) {
+			t.Fatalf("new generation did not recover the stalled agent: %+v", activity)
+		}
+		for range int(DefaultStallThreshold / time.Second) {
+			time.Sleep(time.Second)
+			activity, err = classifier.ClassifyWithOutput(output)
+			if err != nil || activity.State == StateStalled {
+				t.Fatalf("previous stall deadline leaked into a new turn: activity=%+v err=%v", activity, err)
+			}
+		}
+	})
+}
+
+func TestStateClassifierStallDoesNotOverrideCurrentEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		agentType string
+		frame     string
+		want      AgentState
+	}{
+		{"idle prompt", "codex", "\n› Ask Codex to do anything\n", StateWaiting},
+		{"live thinking", "codex", "\n• Working (1s • esc to interrupt)\n", StateThinking},
+		{"provider error", "codex", "\nRate limit exceeded; retry in 60s\n", StateError},
+		{"owned background job", "agy", "\n? for shortcuts · 1 task(s) · /tasks\n", StateWaitingOnJob},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				classifier := NewStateClassifier("%7", &ClassifierConfig{AgentType: tc.agentType})
+				output := "Initial transcript"
+				if _, err := classifier.ClassifyWithOutput(output); err != nil {
+					t.Fatal(err)
+				}
+				time.Sleep(time.Second)
+				output += strings.Repeat(" generated output", 10)
+				activity, err := classifier.ClassifyWithOutput(output)
+				if err != nil || activity.State != StateGenerating {
+					t.Fatalf("generation was not observed: activity=%+v err=%v", activity, err)
+				}
+				output += tc.frame
+				for elapsed := time.Second; elapsed <= 2*DefaultStallThreshold; elapsed += time.Second {
+					time.Sleep(time.Second)
+					activity, err = classifier.ClassifyWithOutput(output)
+					if err != nil || activity.State == StateStalled {
+						t.Fatalf("current evidence produced a false stall: elapsed=%v activity=%+v err=%v", elapsed, activity, err)
+					}
+				}
+				if activity.State != tc.want {
+					t.Fatalf("current state=%s, want %s: %+v", activity.State, tc.want, activity)
+				}
+			})
+		})
+	}
+}
+
+func TestStateClassifierNeverStallsWithoutObservedGeneration(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		classifier := NewStateClassifier("%7", nil)
+		for elapsed := time.Duration(0); elapsed <= 2*DefaultStallThreshold; elapsed += time.Second {
+			activity, err := classifier.ClassifyWithOutput("Old transcript, with no observed turn")
+			if err != nil || activity.State == StateStalled {
+				t.Fatalf("a baseline without generation was called stalled: activity=%+v err=%v", activity, err)
+			}
+			time.Sleep(time.Second)
+		}
+	})
+}
+
+// Exercise the robot surface with real tmux command parsing and classification.
+// The stub only supplies two terminal snapshots; it never returns a state or
+// changes a timeout. The fake Go clock runs the full production stall and
+// hysteresis deadlines without adding half a minute to the short suite.
+func TestRobotWaitStalledAfterQuietPolling(t *testing.T) {
+	dir := t.TempDir()
+	stub := filepath.Join(dir, "tmux")
+	seen := filepath.Join(dir, "captured")
+	pane := strings.Join([]string{
+		"%7", "3", "stall-test__cod_1", "codex", "120", "40", "1", "7007", "0", "codex", "", "", "0", "[]",
+	}, tmux.FieldSeparator)
+	initial := "Initial transcript"
+	progress := initial + strings.Repeat(" generated output", 10)
+	script := fmt.Sprintf(`#!/bin/sh
+case "$1" in
+  has-session) exit 0 ;;
+  list-panes) printf '%%s\n' %s ;;
+  capture-pane)
+    if [ -f %s ]; then
+      printf '%%s\n' %s
+    else
+      : > %s
+      printf '%%s\n' %s
+    fi
+    ;;
+  *) printf 'unexpected tmux command: %%s\n' "$1" >&2; exit 2 ;;
+esac
+`, tmux.ShellQuote(pane), tmux.ShellQuote(seen), tmux.ShellQuote(progress), tmux.ShellQuote(seen), tmux.ShellQuote(initial))
+	if err := os.WriteFile(stub, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	previousClient := tmux.DefaultClient
+	t.Cleanup(func() { tmux.DefaultClient = previousClient })
+	code := -1
+	raw, err := captureStdout(t, func() error {
+		synctest.Test(t, func(t *testing.T) {
+			client := tmux.NewClient("")
+			client.Binary = stub
+			tmux.DefaultClient = client
+			code = PrintWaitContext(context.Background(), WaitOptions{
+				Session: "stall-test", Condition: WaitConditionStalled,
+				Timeout: time.Minute, PollInterval: time.Second,
+			})
+		})
+		return nil
+	})
+	var response WaitResponse
+	if err != nil || json.Unmarshal([]byte(raw), &response) != nil {
+		t.Fatalf("robot wait did not return JSON: output=%s err=%v", raw, err)
+	}
+	if code != 0 || !response.Success || response.TimedOut || len(response.Agents) != 1 ||
+		response.Agents[0].Pane != "%7" || response.Agents[0].State != string(StateStalled) {
+		t.Fatalf("robot wait did not observe the stopped generation: code=%d output=%s", code, raw)
+	}
+	if response.WaitedSeconds <= DefaultStallThreshold.Seconds() || response.WaitedSeconds >= 40 {
+		t.Fatalf("robot wait bypassed or missed the real stall deadline: %s", raw)
+	}
+}
+
 // Same-package test inspection and reset helpers for VelocityTracker, StateClassifier, and ActivityMonitor.
 
 func (vt *VelocityTracker) CurrentVelocity() float64 {
@@ -3081,6 +3360,7 @@ func (vt *VelocityTracker) Reset() {
 	vt.LastCapture = ""
 	vt.LastCaptureAt = time.Time{}
 	vt.lastOutputAt = time.Time{}
+	vt.hasCapture = false
 	vt.baselineHash = ""
 	vt.baselineRuneCount = 0
 	vt.persistToStore()
@@ -3104,6 +3384,7 @@ func (sc *StateClassifier) Reset() {
 	sc.pendingSince = time.Time{}
 	sc.lastPatterns = nil
 	sc.lastOutputContent = ""
+	sc.generationPending = false
 }
 
 func (sc *StateClassifier) GetStateHistory() []StateTransition {
