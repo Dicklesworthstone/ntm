@@ -87,9 +87,10 @@ type rotationChecker struct {
 	forecaster *ntmctx.ExhaustionForecaster
 
 	// Seams (default to real implementations).
-	getPanes func(context.Context, string) ([]tmux.Pane, error)
-	allPanes func(context.Context) (map[string][]tmux.Pane, error)
-	paneCwd  func(paneID string) (string, bool)
+	lifecycle *rotation.LifecycleCoordinator
+	getPanes  func(context.Context, string) ([]tmux.Pane, error)
+	allPanes  func(context.Context) (map[string][]tmux.Pane, error)
+	paneCwd   func(paneID string) (string, bool)
 	// Fleet probes share one deadline instead of multiplying command timeouts.
 	paneCwdContext      func(context.Context, string) (string, bool)
 	processUsage        func(agentType string, panePID int) (*ntmctx.TranscriptUsage, bool)
@@ -364,7 +365,11 @@ func (rc *rotationChecker) checkPane(ctx context.Context, pane tmux.Pane, usage 
 			return rotationDecision{}, false
 		}
 	}
-	if fsm := rotation.DefaultLifecycleCoordinator(); fsm.IsActive(pane.ID) {
+	fsm := rc.lifecycle
+	if fsm == nil {
+		fsm = rotation.DefaultLifecycleCoordinator()
+	}
+	if fsm.IsActive(pane.ID) {
 		if snap, ok := fsm.Snapshot(pane.ID); ok {
 			slog.Info("context rotation skipped because pane lifecycle lease is held",
 				"session", rc.session, "pane", pane.ID, "agent", decision.AgentID,

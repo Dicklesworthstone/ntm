@@ -1,9 +1,21 @@
 package rotation
 
 import (
+	"bufio"
+	"context"
 	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
+	"time"
+
+	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
 
 func TestLifecycleFSMValidTransitionsAndOwnerFencing(t *testing.T) {
@@ -227,5 +239,401 @@ func TestLifecycleFSMPreventsReentryCrossReleaseAndEmptyOpCollision(t *testing.T
 	snap, ok := coord.Snapshot("%50")
 	if !ok || len(snap.History) > maxLifecycleHistory {
 		t.Fatalf("history exceeded bound: len=%d max=%d", len(snap.History), maxLifecycleHistory)
+	}
+}
+
+// TestLifecycleDefaultProcessHelper exercises the same default coordinator
+// used by context rotation, failover, and CLI auth restart in another process.
+// EOF and SIGKILL deliberately leave the lease unreleased in Go: the kernel
+// must release it without TTLs, stale PID guesses, or deleting the lock inode.
+func TestLifecycleDefaultProcessHelper(t *testing.T) {
+	mode := os.Getenv("NTM_LIFECYCLE_TEST_MODE")
+	if mode == "" {
+		return
+	}
+	if mode == "idle" {
+		fmt.Println("idle")
+	} else {
+		_, err := DefaultLifecycleCoordinator().Acquire("%44", "auth-restart", "helper", "auth_restart")
+		if errors.Is(err, ErrLifecycleLeaseHeld) {
+			fmt.Println("busy")
+		} else if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
+		} else {
+			fmt.Println("owned")
+		}
+	}
+	_, _ = io.Copy(io.Discard, os.Stdin)
+	os.Exit(0)
+}
+
+type lifecycleProcess struct {
+	output *bufio.Reader
+	stop   func(bool)
+}
+
+func startLifecycleProcess(t *testing.T, mode string) *lifecycleProcess {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestLifecycleDefaultProcessHelper$")
+	cmd.Env = append(os.Environ(), "NTM_LIFECYCLE_TEST_MODE="+mode, "GORACE=atexit_sleep_ms=0")
+	input, err := cmd.StdinPipe()
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	output, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = input.Close()
+		cancel()
+		t.Fatal(err)
+	}
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		_ = input.Close()
+		cancel()
+		t.Fatal(err)
+	}
+	p := &lifecycleProcess{output: bufio.NewReader(output)}
+	var once sync.Once
+	p.stop = func(kill bool) {
+		once.Do(func() {
+			if kill {
+				if err := cmd.Process.Kill(); err != nil {
+					t.Errorf("kill lifecycle owner: %v", err)
+				}
+			}
+			_ = input.Close()
+			err := cmd.Wait()
+			if !kill && err != nil {
+				t.Errorf("lifecycle helper: %v", err)
+			}
+			cancel()
+		})
+	}
+	t.Cleanup(func() { p.stop(false) })
+	return p
+}
+
+func (p *lifecycleProcess) outcome(t *testing.T) string {
+	t.Helper()
+	line, err := p.output.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read lifecycle helper: %v", err)
+	}
+	return strings.TrimSpace(line)
+}
+
+func setupLifecycleDefaultTest(t *testing.T) string {
+	t.Helper()
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("cross-process lifecycle leases require Linux or macOS")
+	}
+	root := t.TempDir()
+	// Both Go's Unix cache conventions are isolated, including subprocesses.
+	t.Setenv("XDG_CACHE_HOME", root)
+	if runtime.GOOS == "darwin" {
+		t.Setenv("HOME", root)
+	}
+	t.Setenv("NTM_LIFECYCLE_TEST_SOCKET", filepath.Join(root, "server.sock"))
+	t.Setenv("NTM_LIFECYCLE_TEST_SERVER_PID", "31415")
+	t.Setenv("NTM_LIFECYCLE_TEST_HOST", "lifecycle-test-host")
+	tool := filepath.Join(root, "tmux")
+	script := "#!/bin/sh\n" +
+		"if [ \"$1\" != display-message ] || [ \"$2\" != -p ] || [ \"$3\" != -t ] || [ \"$5\" != " + tmux.ShellQuote(lifecycleScopeFormat) + " ]; then exit 2; fi\n" +
+		"printf '%s\\t%s\\t%s\\t%s\\n' \"$NTM_LIFECYCLE_TEST_SOCKET\" \"$NTM_LIFECYCLE_TEST_SERVER_PID\" \"$NTM_LIFECYCLE_TEST_HOST\" \"$4\"\n"
+	if err := os.WriteFile(tool, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("NTM_TMUX_BINARY", tool)
+	return root
+}
+
+func TestLifecycleFSMCrossProcessRaceAndOwnerDeath(t *testing.T) {
+	root := setupLifecycleDefaultTest(t)
+	// Start every contender before reading a result: independent processes
+	// race through the real default scope lookup and kernel acquisition.
+	var contenders []*lifecycleProcess
+	for range 4 {
+		contenders = append(contenders, startLifecycleProcess(t, "own"))
+	}
+	var owner *lifecycleProcess
+	for _, process := range contenders {
+		switch result := process.outcome(t); result {
+		case "owned":
+			if owner != nil {
+				t.Fatal("two independent NTM processes own the same lifecycle")
+			}
+			owner = process
+		case "busy":
+		default:
+			t.Fatalf("unexpected helper outcome %q", result)
+		}
+	}
+	if owner == nil {
+		t.Fatal("no lifecycle contender acquired the available pane")
+	}
+	coord := DefaultLifecycleCoordinator()
+	if !coord.IsActive("%44") {
+		t.Fatal("another process's lifecycle was reported inactive")
+	}
+	if lease, err := coord.Acquire("%44", "context-rotator", "parent", "context_rotation"); lease != nil || !errors.Is(err, ErrLifecycleLeaseHeld) {
+		t.Fatalf("competing context rotation admitted: lease=%+v err=%v", lease, err)
+	}
+	cacheDir, err := os.UserCacheDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lockFiles, err := filepath.Glob(filepath.Join(cacheDir, "ntm", "pane-lifecycle", "*.lock"))
+	if err != nil || len(lockFiles) != 1 {
+		t.Fatalf("lifecycle rendezvous files = %v, err=%v, root=%s", lockFiles, err, root)
+	}
+	before, err := os.Stat(lockFiles[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner.stop(true)
+	if coord.IsActive("%44") {
+		t.Fatal("dead owner's kernel lease remained active")
+	}
+	lease, err := coord.Acquire("%44", "caam-failover", "after-death", "caam_failover")
+	if err != nil {
+		t.Fatalf("owner death wedged pane recovery: %v", err)
+	}
+	defer coord.Abort(lease, "test cleanup")
+	after, err := os.Stat(lockFiles[0])
+	if err != nil || !os.SameFile(before, after) {
+		t.Fatalf("recovery replaced the stable rendezvous inode: %v", err)
+	}
+}
+
+func TestLifecycleFSMCrossProcessReleaseAndExec(t *testing.T) {
+	setupLifecycleDefaultTest(t)
+	coord := DefaultLifecycleCoordinator()
+	for _, action := range []string{"complete", "abort", "fail"} {
+		t.Run(action, func(t *testing.T) {
+			lease, err := coord.Acquire("%44", "context-rotator", action, "context_rotation")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = coord.FailRecoverable(lease, "cleanup", "test exit", "retry") })
+			again, err := coord.Acquire("%44", "context-rotator", action, "context_rotation")
+			if err != nil || again.Token != lease.Token {
+				t.Fatalf("re-acquire changed or lost live kernel lease: %+v %v", again, err)
+			}
+			blocked := startLifecycleProcess(t, "own")
+			if got := blocked.outcome(t); got != "busy" {
+				t.Fatalf("live lease admitted subprocess: %q", got)
+			}
+			// Keep this exec'd child alive through release; it must not retain
+			// a copy of the parent's lock descriptor.
+			child := startLifecycleProcess(t, "idle")
+			if got := child.outcome(t); got != "idle" {
+				t.Fatalf("idle child outcome: %q", got)
+			}
+			var finish func() error
+			switch action {
+			case "complete":
+				if err := coord.Transition(lease, StateHandingOff, "handoff"); err != nil {
+					t.Fatal(err)
+				}
+				if err := coord.Transition(lease, StateVerifying, "verify"); err != nil {
+					t.Fatal(err)
+				}
+				finish = func() error { return coord.Complete(lease, "done") }
+			case "abort":
+				finish = func() error { return coord.Abort(lease, "preflight declined") }
+			case "fail":
+				finish = func() error { return coord.FailRecoverable(lease, "handoff", "transport failed", "inspect receipt") }
+			}
+			if err := finish(); err != nil {
+				t.Fatal(err)
+			}
+			next := startLifecycleProcess(t, "own")
+			if got := next.outcome(t); got != "owned" {
+				t.Fatalf("terminal lifecycle or exec'd child retained lease: %q", got)
+			}
+			// Replaying a terminal release cannot drop the next process's lease.
+			if err := finish(); err != nil {
+				t.Fatalf("terminal operation was not idempotent: %v", err)
+			}
+			if !coord.IsActive("%44") {
+				t.Fatal("replayed release dropped successor ownership")
+			}
+			next.stop(false)
+		})
+	}
+}
+
+func TestLifecycleFSMScopesServersAndPinsLeaseIdentity(t *testing.T) {
+	root := setupLifecycleDefaultTest(t)
+	coord := DefaultLifecycleCoordinator()
+	lease, err := coord.Acquire("%44", "context-rotator", "first-server", "context_rotation")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = coord.Abort(lease, "cleanup") })
+	otherPane, err := coord.Acquire("%45", "auth-restart", "other-pane", "auth_restart")
+	if err != nil {
+		t.Fatalf("independent pane conflicted: %v", err)
+	}
+	defer coord.Abort(otherPane, "cleanup")
+	t.Setenv("NTM_LIFECYCLE_TEST_SOCKET", filepath.Join(root, "second.sock"))
+	second := startLifecycleProcess(t, "own")
+	if got := second.outcome(t); got != "owned" {
+		t.Fatalf("independent tmux server conflicted: %q", got)
+	}
+	// The caller is now pointed at a different server with the same pane ID.
+	// Releasing its original lease must release only the original socket.
+	if err := coord.Abort(lease, "first server complete"); err != nil {
+		t.Fatal(err)
+	}
+	if !coord.IsActive("%44") {
+		t.Fatal("original lease release dropped second server's ownership")
+	}
+	t.Setenv("NTM_LIFECYCLE_TEST_SOCKET", filepath.Join(root, "server.sock"))
+	if coord.IsActive("%44") {
+		t.Fatal("original server retained its released lease")
+	}
+	snapshot, ok := coord.Snapshot("%44")
+	if !ok || snapshot.PaneKey != "%44" || snapshot.State != StateIdle {
+		t.Fatalf("scoped snapshot lost original pane identity: %+v %v", snapshot, ok)
+	}
+}
+
+func TestLifecycleFSMPinsExplicitClientBeforeGlobalSelectionChanges(t *testing.T) {
+	root := setupLifecycleDefaultTest(t)
+	originalSocket := os.Getenv("NTM_LIFECYCLE_TEST_SOCKET")
+	owner := startLifecycleProcess(t, "own")
+	if got := owner.outcome(t); got != "owned" {
+		t.Fatalf("original server owner: %q", got)
+	}
+	pinnedTool := filepath.Join(root, "pinned-tmux")
+	script := "#!/bin/sh\nprintf '%s\\t31415\\tlifecycle-test-host\\t%s\\n' " +
+		tmux.ShellQuote(originalSocket) + " \"$4\"\n"
+	if err := os.WriteFile(pinnedTool, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	pinned := tmux.NewClient("")
+	pinned.Binary = pinnedTool
+	oldDefault := tmux.DefaultClient
+	tmux.DefaultClient = tmux.NewClient("")
+	t.Cleanup(func() { tmux.DefaultClient = oldDefault })
+	t.Setenv("NTM_LIFECYCLE_TEST_SOCKET", filepath.Join(root, "new-global.sock"))
+	coord := DefaultLifecycleCoordinator()
+	if lease, err := coord.AcquireForClient(pinned, "%44", "auth-restart", "pinned", "auth_restart"); lease != nil || !errors.Is(err, ErrLifecycleLeaseHeld) {
+		t.Fatalf("pinned mutation bypassed original server owner: %+v %v", lease, err)
+	}
+	globalLease, err := coord.Acquire("%44", "context-rotator", "global", "context_rotation")
+	if err != nil {
+		t.Fatalf("independent new global server conflicted: %v", err)
+	}
+	defer coord.Abort(globalLease, "test cleanup")
+	owner.stop(false)
+	pinnedLease, err := coord.AcquireForClient(pinned, "%44", "auth-restart", "pinned", "auth_restart")
+	if err != nil {
+		t.Fatalf("explicit client's released server remained blocked: %v", err)
+	}
+	defer coord.Abort(pinnedLease, "test cleanup")
+	if err := coord.Abort(pinnedLease, "pinned completed"); err != nil {
+		t.Fatal(err)
+	}
+	if !coord.IsActive("%44") {
+		t.Fatal("pinned release dropped the independent global server's lease")
+	}
+	if lease, err := coord.AcquireForClient(nil, "%44", "worker", "nil", "auth_restart"); lease != nil || err == nil {
+		t.Fatalf("missing client acquired an unbound lifecycle: %+v %v", lease, err)
+	}
+}
+
+func TestLifecycleFSMDefaultRejectsUnverifiedIdentityAndCache(t *testing.T) {
+	setupLifecycleDefaultTest(t)
+	coord := DefaultLifecycleCoordinator()
+	for _, pane := range []string{"session:0.1", "%", "%44;kill-pane", ""} {
+		if lease, err := coord.Acquire(pane, "worker", "invalid", "auth_restart"); err == nil || lease != nil {
+			t.Fatalf("unverified pane selector %q acquired a lifecycle: %+v %v", pane, lease, err)
+		}
+	}
+	t.Setenv("NTM_LIFECYCLE_TEST_SERVER_PID", "")
+	if lease, err := coord.Acquire("%44", "worker", "invalid-server", "auth_restart"); err == nil || lease != nil {
+		t.Fatalf("unverified server acquired a lifecycle: %+v %v", lease, err)
+	}
+	if !coord.IsActive("%44") {
+		t.Fatal("unavailable server identity permitted automatic rotation")
+	}
+	t.Setenv("NTM_LIFECYCLE_TEST_SERVER_PID", "31415")
+	if runtime.GOOS == "linux" {
+		t.Setenv("XDG_CACHE_HOME", "relative")
+		if lease, err := coord.Acquire("%44", "worker", "invalid-cache", "auth_restart"); err == nil || lease != nil {
+			t.Fatalf("invalid cache acquired an unfenced lifecycle: %+v %v", lease, err)
+		}
+	}
+}
+
+func TestLifecycleFileLockPreservesRendezvousAndRejectsUnsafeFiles(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("cross-process lifecycle leases require Linux or macOS")
+	}
+	t.Parallel()
+	root := t.TempDir()
+	path := filepath.Join(root, "pane.lock")
+	const contents = "retained rendezvous contents"
+	if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release, err := tryLifecycleFileLock(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if other, err := tryLifecycleFileLock(path); other != nil || !errors.Is(err, ErrLifecycleLeaseHeld) {
+		t.Fatalf("independent descriptor bypassed owner: %t %v", other != nil, err)
+	}
+	if err := release(); err != nil {
+		t.Fatal(err)
+	}
+	if err := release(); err != nil {
+		t.Fatalf("duplicate release: %v", err)
+	}
+	after, err := os.Stat(path)
+	if err != nil || !os.SameFile(before, after) {
+		t.Fatalf("release removed or replaced rendezvous: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || string(data) != contents {
+		t.Fatalf("lease truncated rendezvous: %q %v", data, err)
+	}
+	for _, name := range []string{"symlink", "hardlink", "directory", "shared"} {
+		t.Run(name, func(t *testing.T) {
+			unsafePath := filepath.Join(t.TempDir(), name)
+			var err error
+			switch name {
+			case "symlink":
+				err = os.Symlink(path, unsafePath)
+			case "hardlink":
+				err = os.Link(path, unsafePath)
+			case "directory":
+				err = os.Mkdir(unsafePath, 0o700)
+			case "shared":
+				err = os.WriteFile(unsafePath, nil, 0o600)
+				if err == nil {
+					err = os.Chmod(unsafePath, 0o666)
+				}
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if unlock, err := tryLifecycleFileLock(unsafePath); err == nil || unlock != nil {
+				if unlock != nil {
+					_ = unlock()
+				}
+				t.Fatalf("unsafe %s rendezvous admitted: %v", name, err)
+			}
+		})
 	}
 }

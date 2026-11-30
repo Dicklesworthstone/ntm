@@ -973,6 +973,9 @@ case "$1" in
   has-session) exit 0 ;;
   display-message)
     case "$*" in
+      *'#{socket_path}'*)
+        printf '%s\t31415\tcontext-confirm-test\t%s\n' "$NTM_CONFIRM_ROOT/tmux.sock" "$target"
+        ;;
       *'#{@ntm_rotation_token}'*)
         tok=
         if [ -f "$NTM_CONFIRM_ROOT/token.${target#%}" ]; then IFS= read -r tok < "$NTM_CONFIRM_ROOT/token.${target#%}"; fi
@@ -1169,6 +1172,9 @@ fi
 case "$1" in
   display-message)
     case "$*" in
+      *'#{socket_path}'*)
+        printf '%s\t31415\tcontext-confirm-test\t%s\n' "$NTM_CONFIRM_CASES_ROOT/tmux.sock" "$target"
+        ;;
       *'#{@ntm_rotation_token}'*)
         tok=$(read_val "$case_dir/token.${target#%}")
         printf '[%s]\n' "$tok"
@@ -1610,8 +1616,20 @@ func setupRotateAllLimitedTest(t *testing.T, panes []tmux.Pane, orch *rotateTest
 	}
 	cfg = config.Default()
 	cfg.ProjectsBase = canonicalTempDir(t)
-	// Explicit-session failure probes must never consult a developer's tmux.
-	t.Setenv("NTM_TMUX_BINARY", filepath.Join(t.TempDir(), "unavailable-tmux"))
+	// Expose the fake server's physical identity to the real shared lifecycle
+	// coordinator. All other requests still fail, including explicit-session
+	// project resolution; no test consults a developer's tmux.
+	serverDir := t.TempDir()
+	stub := filepath.Join(serverDir, "tmux")
+	script := "#!/bin/sh\n" +
+		"if [ \"$1\" = display-message ] && [ \"$2\" = -p ] && [ \"$3\" = -t ] && [ \"$5\" = '#{socket_path}\t#{pid}\t#{host}\t#{pane_id}' ]; then\n" +
+		"  printf '%s\\t31415\\tbatch-rotation-test\\t%s\\n' " + tmux.ShellQuote(filepath.Join(serverDir, "server.sock")) + " \"$4\"\n" +
+		"  exit 0\nfi\nexit 1\n"
+	if err := os.WriteFile(stub, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("NTM_TMUX_BINARY", stub)
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(serverDir, "cache"))
 	rotateGetPanes = func(string) ([]tmux.Pane, error) {
 		return append([]tmux.Pane(nil), panes...), nil
 	}

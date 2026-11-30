@@ -18,6 +18,7 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/policy"
 	"github.com/Dicklesworthstone/ntm/internal/ratelimit"
 	"github.com/Dicklesworthstone/ntm/internal/robot"
+	"github.com/Dicklesworthstone/ntm/internal/rotation"
 	"github.com/Dicklesworthstone/ntm/internal/state"
 	"github.com/Dicklesworthstone/ntm/internal/swarm"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
@@ -69,6 +70,7 @@ func newFailoverTestEnv(t *testing.T, providers []string, horizonMinutes int, pa
 		}
 	}
 	fc := &failoverChecker{
+		lifecycle: rotation.NewLifecycleCoordinator(),
 		session:   "fosess",
 		horizon:   time.Duration(horizonMinutes) * time.Minute,
 		providers: providerSet,

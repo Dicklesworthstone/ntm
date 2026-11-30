@@ -6,19 +6,46 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Dicklesworthstone/ntm/internal/agent"
 	"github.com/Dicklesworthstone/ntm/internal/config"
+	"github.com/Dicklesworthstone/ntm/internal/rotation"
 	"github.com/Dicklesworthstone/ntm/internal/swarm"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
 
 func (o *Orchestrator) RegisterAuthFlow(provider string, flow AuthFlow) {
 	o.authFlows[provider] = flow
+}
+
+// newRestartTestOrchestrator supplies an observed pane without consulting a
+// live tmux server. The deliberately nonexistent PID cannot match a process on
+// the test host; persistent-shell proof is an explicit fixture seam. Tests of
+// the production tmux input guards below keep those input closures intact.
+func newRestartTestOrchestrator(t *testing.T, cfg *config.Config, paneID string, typ tmux.AgentType, command string) (*Orchestrator, *tmux.Pane) {
+	t.Helper()
+	pane := &tmux.Pane{
+		ID: paneID, PID: 1 << 30, Type: typ, RecordedType: typ,
+		Title: "auth-test__" + string(typ) + "_1", Command: command,
+	}
+	orch := NewOrchestrator(cfg)
+	orch.lifecycle = rotation.NewLifecycleCoordinator()
+	orch.lookupPane = func(_ context.Context, requested string) (tmux.Pane, error) {
+		if requested != pane.ID {
+			return tmux.Pane{}, fmt.Errorf("unexpected pane %q, want %q", requested, pane.ID)
+		}
+		return *pane, nil
+	}
+	orch.verifyShell = func(context.Context, tmux.Pane) error { return nil }
+	orch.readLaunchSpec = func(context.Context, string) (*tmux.AgentLaunchSpec, error) { return nil, nil }
+	orch.sleep = func(time.Duration) {}
+	return orch, pane
 }
 
 // =============================================================================
@@ -43,8 +70,11 @@ func TestNewOrchestrator(t *testing.T) {
 	if len(orch.authFlows) != 0 {
 		t.Errorf("authFlows should be empty, got %d entries", len(orch.authFlows))
 	}
-	if orch.captureOutput == nil {
-		t.Error("captureOutput should be set")
+	if orch.lookupPane == nil || orch.verifyShell == nil {
+		t.Error("live pane and persistent-shell observations should be set")
+	}
+	if orch.panes == nil {
+		t.Error("bound pane identities should be initialized")
 	}
 	if orch.sendKeys == nil {
 		t.Error("sendKeys should be set")
@@ -118,46 +148,33 @@ func TestRegisterAuthFlow(t *testing.T) {
 }
 
 // =============================================================================
-// Shell prompt regex matching
+// Foreground shell readiness
 // =============================================================================
 
-func TestShellPromptRegexps(t *testing.T) {
+func TestWaitForShellPromptRejectsProviderComposers(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
 		name    string
-		output  string
-		matches bool
+		command string
+		typ     tmux.AgentType
 	}{
-		{"bash dollar sign", "user@host:~$ ", true},
-		{"bare dollar", "$ ", true},
-		{"dollar end of line", "$", true},
-		{"dollar with trailing space", "$  ", true},
-		{"zsh percent", "user@host %", true},
-		{"bare percent", "% ", true},
-		{"percent end of line", "%", true},
-		{"generic prompt", "> ", true},
-		{"bare angle bracket", ">", true},
-		{"no prompt - text only", "still running command", false},
-		{"no prompt - empty", "", false},
-		{"dollar mid-text", "cost is $5 for this", false},
-		{"percent mid-text", "100% complete", false},
-		{"angle mid-text", "a > b", false},
-		{"multiline with prompt at end", "output line 1\noutput line 2\n$", true},
+		{"Claude composer", "claude", tmux.AgentClaude},
+		{"Codex composer", "codex", tmux.AgentCodex},
+		{"Antigravity angle-bracket composer", "agy", tmux.AgentAntigravity},
+		{"wrapped agent", "node", tmux.AgentClaude},
+		{"unknown foreground process", "", tmux.AgentClaude},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			matched := false
-			for _, re := range shellPromptRegexps {
-				if re.MatchString(tt.output) {
-					matched = true
-					break
-				}
-			}
-			if matched != tt.matches {
-				t.Errorf("shellPromptRegexps match(%q) = %v, want %v", tt.output, matched, tt.matches)
+			orch, _ := newRestartTestOrchestrator(t, config.Default(), "%42", tt.typ, tt.command)
+			// Providers can display a bare '>', '$', or '%' while still owning
+			// input. Readiness must come from the foreground process, without
+			// depending on a particular capture or prompt spelling.
+			if err := orch.WaitForShellPrompt("%42", 20*time.Millisecond); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("provider input must not count as a shell: %v", err)
 			}
 		})
 	}
@@ -168,54 +185,53 @@ func TestShellPromptRegexps(t *testing.T) {
 // =============================================================================
 
 func TestWaitForShellPrompt(t *testing.T) {
-	orch := NewOrchestrator(config.Default())
+	t.Parallel()
 
 	tests := []struct {
-		name        string
-		mockOutputs []string
-		timeout     time.Duration
-		wantErr     bool
+		name     string
+		commands []string
+		timeout  time.Duration
+		wantErr  bool
 	}{
 		{
-			name:        "detect bash prompt immediately",
-			mockOutputs: []string{"user@host:~$"},
-			timeout:     1 * time.Second,
-			wantErr:     false,
+			name:     "detect foreground bash immediately",
+			commands: []string{"bash"},
+			timeout:  time.Second,
 		},
 		{
-			name:        "detect zsh prompt after delay",
-			mockOutputs: []string{"output line 1", "output line 2", "user@host %"},
-			timeout:     2 * time.Second,
-			wantErr:     false,
+			name:     "wait for agent to return to zsh",
+			commands: []string{"claude", "zsh"},
+			timeout:  2 * time.Second,
 		},
 		{
-			name:        "detect generic prompt",
-			mockOutputs: []string{"> "},
-			timeout:     1 * time.Second,
-			wantErr:     false,
+			name:     "detect foreground fish without prompt text",
+			commands: []string{"fish"},
+			timeout:  time.Second,
 		},
 		{
-			name:        "timeout waiting for prompt",
-			mockOutputs: []string{"still running...", "still running...", "still running..."},
-			timeout:     100 * time.Millisecond,
-			wantErr:     true,
+			name:     "timeout while provider still owns input",
+			commands: []string{"claude"},
+			timeout:  20 * time.Millisecond,
+			wantErr:  true,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			orch, pane := newRestartTestOrchestrator(t, config.Default(), "%42", tmux.AgentClaude, tt.commands[0])
 			idx := 0
-			orch.captureOutput = func(paneID string, lines int) (string, error) {
-				if idx >= len(tt.mockOutputs) {
-					return tt.mockOutputs[len(tt.mockOutputs)-1], nil
+			orch.lookupPane = func(context.Context, string) (tmux.Pane, error) {
+				observed := *pane
+				observed.Command = tt.commands[idx]
+				if idx+1 < len(tt.commands) {
+					idx++
 				}
-				out := tt.mockOutputs[idx]
-				idx++
-				return out, nil
+				return observed, nil
 			}
 
 			start := time.Now()
-			err := orch.WaitForShellPrompt("dummy", tt.timeout)
+			err := orch.WaitForShellPrompt("%42", tt.timeout)
 			duration := time.Since(start)
 
 			if (err != nil) != tt.wantErr {
@@ -229,16 +245,44 @@ func TestWaitForShellPrompt(t *testing.T) {
 	}
 }
 
-func TestWaitForShellPromptReturnsCaptureError(t *testing.T) {
-	orch := NewOrchestrator(config.Default())
+func TestWaitForShellPromptReturnsObservationError(t *testing.T) {
+	t.Parallel()
+	orch, _ := newRestartTestOrchestrator(t, config.Default(), "%42", tmux.AgentClaude, "bash")
 	want := errors.New("tmux server unavailable")
-	orch.captureOutput = func(string, int) (string, error) {
-		return "", want
+	orch.lookupPane = func(context.Context, string) (tmux.Pane, error) {
+		return tmux.Pane{}, want
 	}
 
 	err := orch.WaitForShellPrompt("%42", time.Second)
 	if !errors.Is(err, want) {
 		t.Fatalf("WaitForShellPrompt() error = %v, want wrapped %v", err, want)
+	}
+}
+
+func TestWaitForShellPromptRequiresPersistentShell(t *testing.T) {
+	t.Parallel()
+	orch, _ := newRestartTestOrchestrator(t, config.Default(), "%42", tmux.AgentClaude, "bash")
+	want := errors.New("pane root is a script, not a persistent interactive shell")
+	orch.verifyShell = func(context.Context, tmux.Pane) error { return want }
+	if err := orch.WaitForShellPrompt("%42", time.Second); !errors.Is(err, want) {
+		t.Fatalf("unverified shell was accepted: %v", err)
+	}
+}
+
+func TestWaitForShellPromptRefusesReplacementDuringReadinessCheck(t *testing.T) {
+	t.Parallel()
+	orch, pane := newRestartTestOrchestrator(t, config.Default(), "%42", tmux.AgentClaude, "bash")
+	observations := 0
+	orch.lookupPane = func(context.Context, string) (tmux.Pane, error) {
+		observed := *pane
+		observations++
+		if observations > 1 {
+			observed.PID++
+		}
+		return observed, nil
+	}
+	if err := orch.WaitForShellPrompt("%42", time.Second); !errors.Is(err, tmux.ErrPaneIdentityChanged) {
+		t.Fatalf("replacement shell was adopted during readiness check: %v", err)
 	}
 }
 
@@ -312,18 +356,16 @@ func TestOrchestrator_ExecuteRestartStrategyPromptsBeforeStarting(t *testing.T) 
 	cfg := config.Default()
 	cfg.Agents.Claude = "claude --model {{.Model}}"
 
-	orch := NewOrchestrator(cfg)
+	orch, pane := newRestartTestOrchestrator(t, cfg, "%1", tmux.AgentClaude, "claude")
 	orch.setLaunchSpec = func(_ context.Context, _ string, spec tmux.AgentLaunchSpec) error {
 		return spec.Validate(tmux.AgentClaude)
 	}
 	orch.sleep = func(time.Duration) {}
-	orch.captureOutput = func(string, int) (string, error) {
-		return "$ ", nil
-	}
 
 	var events []string
 	orch.sendKeys = func(paneID, keys string, enter bool) error {
 		events = append(events, "exit")
+		pane.Command = "bash"
 		return nil
 	}
 	orch.sendInterrupt = func(paneID string) error {
@@ -385,11 +427,8 @@ func TestOrchestrator_ExecuteRestartStrategyPromptFailureStopsRestart(t *testing
 	cfg := config.Default()
 	cfg.Agents.Claude = "claude --model {{.Model}}"
 
-	orch := NewOrchestrator(cfg)
+	orch, _ := newRestartTestOrchestrator(t, cfg, "%1", tmux.AgentClaude, "bash")
 	orch.sleep = func(time.Duration) {}
-	orch.captureOutput = func(string, int) (string, error) {
-		return "$ ", nil
-	}
 	orch.sendKeys = func(string, string, bool) error { return nil }
 	orch.sendInterrupt = func(string) error { return nil }
 	orch.promptBrowserAuth = func(string) error {
@@ -423,11 +462,82 @@ func TestOrchestrator_ExecuteRestartStrategyPromptFailureStopsRestart(t *testing
 	}
 }
 
+func TestOrchestrator_ExecuteRestartStrategyRechecksAfterBrowserAuth(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		change func(*tmux.Pane)
+	}{
+		{"shell process replaced", func(p *tmux.Pane) { p.PID++ }},
+		{"pane retagged", func(p *tmux.Pane) { p.Type = tmux.AgentCodex }},
+		{"recorded type changed", func(p *tmux.Pane) { p.RecordedType = tmux.AgentCodex }},
+		{"recorded type cleared", func(p *tmux.Pane) { p.RecordedType = "" }},
+		{"pane quarantined", func(p *tmux.Pane) { p.RotationToken = "another-rotation" }},
+		{"pane died", func(p *tmux.Pane) { p.Dead = true }},
+		{"pane became service", func(p *tmux.Pane) { p.Service = "cass" }},
+		{"agent resumed at its composer", func(p *tmux.Pane) { p.Command = "claude" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			orch, pane := newRestartTestOrchestrator(t, config.Default(), "%12", tmux.AgentClaude, "bash")
+			prompted := false
+			orch.promptBrowserAuth = func(string) error {
+				prompted = true
+				tc.change(pane)
+				return nil
+			}
+			metadata, starts, exits := 0, 0, 0
+			orch.setLaunchSpec = func(context.Context, string, tmux.AgentLaunchSpec) error { metadata++; return nil }
+			orch.sendKeysForAgent = func(string, string, bool, tmux.AgentType) error { starts++; return nil }
+			orch.sendKeys = func(string, string, bool) error { exits++; return nil }
+			orch.sendInterrupt = func(string) error { exits++; return nil }
+			err := orch.ExecuteRestartStrategy(RestartContext{
+				PaneID: "%12", Provider: "claude", AgentType: "cc", TargetEmail: "backup@example.com",
+				SessionName: "proj", PaneIndex: 1, ProjectDir: t.TempDir(),
+			})
+			if err == nil || !prompted {
+				t.Fatalf("restart must refuse the change after browser confirmation: prompted=%v err=%v", prompted, err)
+			}
+			if metadata != 0 || starts != 0 || exits != 0 {
+				t.Fatalf("unsafe restart side effects: metadata=%d starts=%d exits=%d", metadata, starts, exits)
+			}
+		})
+	}
+}
+
+func TestOrchestrator_ExecuteRestartStrategyRejectsLostShellProof(t *testing.T) {
+	t.Parallel()
+	orch, _ := newRestartTestOrchestrator(t, config.Default(), "%12", tmux.AgentClaude, "bash")
+	confirmed := false
+	want := errors.New("process observation permission denied")
+	orch.verifyShell = func(context.Context, tmux.Pane) error {
+		if confirmed {
+			return want
+		}
+		return nil
+	}
+	orch.promptBrowserAuth = func(string) error { confirmed = true; return nil }
+	orch.setLaunchSpec = func(context.Context, string, tmux.AgentLaunchSpec) error {
+		t.Fatal("metadata written after persistent-shell evidence became unavailable")
+		return nil
+	}
+	orch.sendKeysForAgent = func(string, string, bool, tmux.AgentType) error {
+		t.Fatal("launch sent after persistent-shell evidence became unavailable")
+		return nil
+	}
+	err := orch.ExecuteRestartStrategy(RestartContext{
+		PaneID: "%12", Provider: "claude", AgentType: "cc", SessionName: "proj", ProjectDir: t.TempDir(),
+	})
+	if !confirmed || !errors.Is(err, want) {
+		t.Fatalf("lost process evidence must stop restart: confirmed=%v err=%v", confirmed, err)
+	}
+}
+
 // GH#251 phase 2: grok relaunch is first-class — the restart orchestrator now
 // admits grok panes through the same terminate/auth/relaunch flow as claude
 // instead of refusing before any mutation.
 func TestOrchestrator_GrokRestartFlowsLikeClaude(t *testing.T) {
-	orch := NewOrchestrator(config.Default())
+	orch, pane := newRestartTestOrchestrator(t, config.Default(), "%9", tmux.AgentGrok, "grok")
 	orch.setLaunchSpec = func(_ context.Context, _ string, spec tmux.AgentLaunchSpec) error {
 		if !strings.Contains(spec.Command, "grok") || strings.Contains(spec.Command, "claude") {
 			t.Fatalf("Grok auth restart recorded a different provider command: %q", spec.Command)
@@ -441,11 +551,8 @@ func TestOrchestrator_GrokRestartFlowsLikeClaude(t *testing.T) {
 	}
 	orch.sendInterrupt = func(string) error {
 		calls["interrupt"]++
+		pane.Command = "bash"
 		return nil
-	}
-	orch.captureOutput = func(string, int) (string, error) {
-		calls["capture"]++
-		return "$ ", nil
 	}
 	orch.promptBrowserAuth = func(string) error {
 		calls["browser_prompt"]++
@@ -503,21 +610,43 @@ func TestOrchestrator_GrokRestartFlowsLikeClaude(t *testing.T) {
 		t.Fatalf("grok relaunch sends = %d, want 1: %v", calls["send_for_agent"], calls)
 	}
 
-	// Provider-only grok identification also passes the capability gate: the
-	// flow proceeds into real work (terminate + auth prompt) and only fails at
-	// provider resolution, not at a pre-mutation refusal.
+	// Provider-only grok identification still passes the capability gate, but
+	// an unknown auth provider must be rejected before terminating any agent
+	// or asking the user to change credentials.
 	calls = map[string]int{}
 	ctx.AgentType = ""
 	ctx.Provider = "xai-grok-build"
+	pane.Command = "grok"
 	err = orch.ExecuteRestartStrategy(ctx)
 	if errors.Is(err, agent.ErrAutomatedRelaunchNotImplemented) {
 		t.Fatalf("ExecuteRestartStrategy(provider-only Grok) still returns the relaunch sentinel: %v", err)
 	}
 	if err == nil || !strings.Contains(err.Error(), "unknown provider") {
-		t.Fatalf("ExecuteRestartStrategy(provider-only Grok) error = %v, want unknown-provider failure past the gate", err)
+		t.Fatalf("ExecuteRestartStrategy(provider-only Grok) error = %v, want unknown-provider refusal", err)
 	}
-	if calls["interrupt"] == 0 || calls["browser_prompt"] != 1 {
-		t.Fatalf("provider-only Grok restart never reached the lifecycle steps: %v", calls)
+	if len(calls) != 0 {
+		t.Fatalf("unknown provider mutated the existing agent or began authentication: %v", calls)
+	}
+}
+
+func TestOrchestrator_ExecuteRestartStrategyRejectsUnknownProviderBeforeInput(t *testing.T) {
+	t.Parallel()
+	orch, _ := newRestartTestOrchestrator(t, config.Default(), "%13", tmux.AgentClaude, "claude")
+	orch.sendKeys = func(string, string, bool) error {
+		t.Fatal("sent exit input for an unknown provider")
+		return nil
+	}
+	orch.sendInterrupt = func(string) error {
+		t.Fatal("interrupted an agent for an unknown provider")
+		return nil
+	}
+	orch.promptBrowserAuth = func(string) error {
+		t.Fatal("began authentication for an unknown provider")
+		return nil
+	}
+	err := orch.ExecuteRestartStrategy(RestartContext{PaneID: "%13", Provider: "unknown", AgentType: "cc"})
+	if err == nil || !strings.Contains(err.Error(), "unknown provider") {
+		t.Fatalf("explicit supported agent type must not bypass provider validation: %v", err)
 	}
 }
 
@@ -531,7 +660,7 @@ func TestOrchestrator_TerminateSession(t *testing.T) {
 	t.Run("uses provider exit command and interrupts twice", func(t *testing.T) {
 		t.Parallel()
 
-		orch := NewOrchestrator(config.Default())
+		orch, _ := newRestartTestOrchestrator(t, config.Default(), "%1", tmux.AgentClaude, "claude")
 		orch.sleep = func(time.Duration) {}
 
 		var gotExit []string
@@ -546,7 +675,7 @@ func TestOrchestrator_TerminateSession(t *testing.T) {
 			return nil
 		}
 
-		if err := orch.TerminateSession("pane-1", "claude"); err != nil {
+		if err := orch.TerminateSession("%1", "claude"); err != nil {
 			t.Fatalf("TerminateSession error: %v", err)
 		}
 		if len(gotExit) != 1 || gotExit[0] != "/exit" {
@@ -560,7 +689,7 @@ func TestOrchestrator_TerminateSession(t *testing.T) {
 	t.Run("unknown provider skips exit command", func(t *testing.T) {
 		t.Parallel()
 
-		orch := NewOrchestrator(config.Default())
+		orch, _ := newRestartTestOrchestrator(t, config.Default(), "%2", tmux.AgentClaude, "claude")
 		orch.sleep = func(time.Duration) {}
 
 		calledExit := false
@@ -574,7 +703,7 @@ func TestOrchestrator_TerminateSession(t *testing.T) {
 			return nil
 		}
 
-		if err := orch.TerminateSession("pane-2", "unknown"); err != nil {
+		if err := orch.TerminateSession("%2", "unknown"); err != nil {
 			t.Fatalf("TerminateSession error: %v", err)
 		}
 		if calledExit {
@@ -588,17 +717,105 @@ func TestOrchestrator_TerminateSession(t *testing.T) {
 	t.Run("interrupt error surfaces", func(t *testing.T) {
 		t.Parallel()
 
-		orch := NewOrchestrator(config.Default())
+		orch, _ := newRestartTestOrchestrator(t, config.Default(), "%3", tmux.AgentClaude, "claude")
 		orch.sleep = func(time.Duration) {}
 
+		orch.sendKeys = func(string, string, bool) error { return nil }
+		want := errors.New("boom")
 		orch.sendInterrupt = func(paneID string) error {
-			return errors.New("boom")
+			return want
 		}
 
-		if err := orch.TerminateSession("pane-3", "claude"); err == nil {
-			t.Fatal("expected error, got nil")
+		if err := orch.TerminateSession("%3", "claude"); !errors.Is(err, want) {
+			t.Fatalf("interrupt error = %v, want %v", err, want)
 		}
 	})
+}
+
+func TestOrchestrator_TerminateSessionStopsAtForegroundShell(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name           string
+		initialCommand string
+		returnOnExit   bool
+		wantExits      int
+		wantInterrupts int
+	}{
+		{name: "already at shell", initialCommand: "bash"},
+		{name: "exit command returns shell", initialCommand: "claude", returnOnExit: true, wantExits: 1},
+		{name: "first interrupt returns shell", initialCommand: "claude", wantExits: 1, wantInterrupts: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			orch, pane := newRestartTestOrchestrator(t, config.Default(), "%10", tmux.AgentClaude, tc.initialCommand)
+			exits, interrupts := 0, 0
+			orch.sendKeys = func(string, string, bool) error {
+				exits++
+				if tc.returnOnExit {
+					pane.Command = "bash"
+				}
+				return nil
+			}
+			orch.sendInterrupt = func(string) error {
+				interrupts++
+				pane.Command = "bash"
+				return nil
+			}
+			if err := orch.TerminateSession("%10", "claude"); err != nil {
+				t.Fatal(err)
+			}
+			if exits != tc.wantExits || interrupts != tc.wantInterrupts {
+				t.Fatalf("input continued after shell became foreground: exits=%d interrupts=%d, want %d/%d", exits, interrupts, tc.wantExits, tc.wantInterrupts)
+			}
+		})
+	}
+}
+
+func TestOrchestrator_TerminateSessionExitErrorStopsFurtherInput(t *testing.T) {
+	t.Parallel()
+	orch, _ := newRestartTestOrchestrator(t, config.Default(), "%10", tmux.AgentClaude, "claude")
+	want := errors.New("exit command delivery refused")
+	exits := 0
+	orch.sendKeys = func(string, string, bool) error { exits++; return want }
+	orch.sendInterrupt = func(string) error {
+		t.Fatal("interrupted after exit delivery failed")
+		return nil
+	}
+	err := orch.TerminateSession("%10", "claude")
+	if !errors.Is(err, want) || exits != 1 {
+		t.Fatalf("exit failure must propagate exactly once: exits=%d err=%v", exits, err)
+	}
+}
+
+func TestOrchestrator_TerminateSessionRefusesReplacementBeforeInterrupt(t *testing.T) {
+	t.Parallel()
+	orch, pane := newRestartTestOrchestrator(t, config.Default(), "%10", tmux.AgentClaude, "claude")
+	exits := 0
+	orch.sendKeys = func(string, string, bool) error { exits++; pane.PID++; return nil }
+	orch.sendInterrupt = func(string) error {
+		t.Fatal("sent interrupt to a replacement shell")
+		return nil
+	}
+	if err := orch.TerminateSession("%10", "claude"); !errors.Is(err, tmux.ErrPaneIdentityChanged) || exits != 1 {
+		t.Fatalf("replacement must stop subsequent input: exits=%d err=%v", exits, err)
+	}
+}
+
+func TestOrchestrator_RejectsNonPhysicalPaneSelectors(t *testing.T) {
+	t.Parallel()
+	for _, target := range []string{"pane-1", "1", "proj:0.1", "%1;send-keys", ""} {
+		t.Run(target, func(t *testing.T) {
+			t.Parallel()
+			orch := NewOrchestrator(config.Default())
+			orch.lookupPane = func(context.Context, string) (tmux.Pane, error) {
+				t.Fatal("resolved an ambiguous auth restart selector")
+				return tmux.Pane{}, nil
+			}
+			if err := orch.TerminateSession(target, "claude"); err == nil {
+				t.Fatal("ambiguous selector was accepted")
+			}
+		})
+	}
 }
 
 // =============================================================================
@@ -623,7 +840,7 @@ func TestOrchestrator_StartNewAgentSession(t *testing.T) {
 		cfg := config.Default()
 		cfg.Agents.Claude = "claude --model {{.Model}} --session {{.SessionName}} --pane {{.PaneIndex}}"
 
-		orch := NewOrchestrator(cfg)
+		orch, _ := newRestartTestOrchestrator(t, cfg, "%1", tmux.AgentClaude, "bash")
 		orch.sleep = func(time.Duration) {}
 		orch.setLaunchSpec = func(_ context.Context, _ string, spec tmux.AgentLaunchSpec) error {
 			return spec.Validate(tmux.AgentClaude)
@@ -695,9 +912,10 @@ func TestOrchestrator_StartNewAgentSession(t *testing.T) {
 		t.Parallel()
 
 		cfg := config.Default()
-		orch := NewOrchestrator(cfg)
+		orch, _ := newRestartTestOrchestrator(t, cfg, "%2", tmux.AgentClaude, "bash")
+		want := errors.New("bad cmd")
 		orch.sanitizePaneCommand = func(cmd string) (string, error) {
-			return "", errors.New("bad cmd")
+			return "", want
 		}
 
 		ctx := RestartContext{
@@ -707,8 +925,8 @@ func TestOrchestrator_StartNewAgentSession(t *testing.T) {
 			PaneIndex:   1,
 			ProjectDir:  "/data/projects/ntm",
 		}
-		if err := orch.StartNewAgentSession(ctx); err == nil {
-			t.Fatal("expected error, got nil")
+		if err := orch.StartNewAgentSession(ctx); !errors.Is(err, want) {
+			t.Fatalf("sanitize error = %v, want %v", err, want)
 		}
 	})
 
@@ -716,12 +934,13 @@ func TestOrchestrator_StartNewAgentSession(t *testing.T) {
 		t.Parallel()
 
 		cfg := config.Default()
-		orch := NewOrchestrator(cfg)
+		orch, _ := newRestartTestOrchestrator(t, cfg, "%3", tmux.AgentClaude, "bash")
+		want := errors.New("build fail")
 		orch.sanitizePaneCommand = func(cmd string) (string, error) {
 			return "ok", nil
 		}
 		orch.buildPaneCommand = func(dir, cmd string) (string, error) {
-			return "", errors.New("build fail")
+			return "", want
 		}
 
 		ctx := RestartContext{
@@ -731,8 +950,8 @@ func TestOrchestrator_StartNewAgentSession(t *testing.T) {
 			PaneIndex:   1,
 			ProjectDir:  "/data/projects/ntm",
 		}
-		if err := orch.StartNewAgentSession(ctx); err == nil {
-			t.Fatal("expected error, got nil")
+		if err := orch.StartNewAgentSession(ctx); !errors.Is(err, want) {
+			t.Fatalf("build error = %v, want %v", err, want)
 		}
 	})
 }
@@ -754,7 +973,7 @@ func TestStartNewAgentSession_ReappliesClaudeCredentialIsolation(t *testing.T) {
 	cfg.Agents.ClaudeIsolateCredentials = true
 	cfg.Agents.ClaudeTokenFile = ""
 
-	orch := NewOrchestrator(cfg)
+	orch, _ := newRestartTestOrchestrator(t, cfg, "%3", tmux.AgentClaude, "bash")
 	var saved tmux.AgentLaunchSpec
 	orch.setLaunchSpec = func(_ context.Context, _ string, spec tmux.AgentLaunchSpec) error {
 		saved = spec
@@ -803,7 +1022,7 @@ func TestStartNewAgentSession_LeavesNonClaudeRelaunchAlone(t *testing.T) {
 	cfg := config.Default()
 	cfg.Agents.ClaudeIsolateCredentials = true
 
-	orch := NewOrchestrator(cfg)
+	orch, _ := newRestartTestOrchestrator(t, cfg, "%4", tmux.AgentCodex, "bash")
 	orch.setLaunchSpec = func(_ context.Context, _ string, spec tmux.AgentLaunchSpec) error {
 		return spec.Validate(tmux.AgentCodex)
 	}
@@ -837,7 +1056,7 @@ func TestAuthRestartReplacesLaunchMetadataBeforeDelivery(t *testing.T) {
 		t.Run(fmt.Sprintf("persist_failure_%t", persistFails), func(t *testing.T) {
 			cfg := config.Default()
 			cfg.Agents.Codex = "codex --model {{.Model}}"
-			orch := NewOrchestrator(cfg)
+			orch, _ := newRestartTestOrchestrator(t, cfg, "%41", tmux.AgentCodex, "bash")
 			var saved tmux.AgentLaunchSpec
 			orch.setLaunchSpec = func(_ context.Context, paneID string, spec tmux.AgentLaunchSpec) error {
 				if paneID != "%41" {
@@ -889,7 +1108,7 @@ func TestStartNewAgentSession_PreservesClaudeIsolationKeyAndSeparatesMultiWindow
 	cfg.Agents.ClaudeTokenFile = ""
 
 	run := func(paneID string, existingKey string) (string, tmux.AgentLaunchSpec) {
-		orch := NewOrchestrator(cfg)
+		orch, _ := newRestartTestOrchestrator(t, cfg, paneID, tmux.AgentClaude, "bash")
 		orch.readLaunchSpec = func(_ context.Context, gotPaneID string) (*tmux.AgentLaunchSpec, error) {
 			if gotPaneID != paneID || existingKey == "" {
 				return nil, nil
@@ -946,5 +1165,157 @@ func TestStartNewAgentSession_PreservesClaudeIsolationKeyAndSeparatesMultiWindow
 	}
 	if sentWin0 == sentWin1 {
 		t.Fatalf("multi-window panes sharing PaneIndex=1 received identical CLAUDE_CONFIG_DIR: %q", sentWin0)
+	}
+}
+
+// newRestartQueueClient observes the real tmux Client protocol without a tmux
+// server. It rejects direct mutations and can refuse a queued mutation after
+// all caller-side observations succeeded, as a concurrent pane replacement or
+// ownership change would. It deliberately does not emulate tmux predicates;
+// their native semantics are covered by the tmux package's integration tests.
+func newRestartQueueClient(t *testing.T, reject string) (*tmux.Client, string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("fake tmux fixture requires a POSIX shell")
+	}
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "calls.log")
+	binary := filepath.Join(dir, "tmux")
+	script := "#!/bin/sh\nlog=" + tmux.ShellQuote(logPath) + "\nreject=" + tmux.ShellQuote(reject) + `
+printf '%s\n' "$*" >> "$log"
+case "$1" in
+  display-message)
+    printf '[cod]\n'
+    ;;
+  if-shell)
+    case "$6" in
+      *set-option*) kind=metadata ;;
+      *send-keys*)
+        case "$6" in
+          *"'-l'"*) kind=input ;;
+          *Enter*) kind=enter ;;
+          *) kind=input ;;
+        esac
+        ;;
+      *) exit 98 ;;
+    esac
+    printf 'MUTATION %s\n' "$kind" >> "$log"
+    if [ "$reject" = "$kind" ]; then
+      printf 'ntm_pane_identity_changed\n'
+    fi
+    ;;
+  *)
+    printf 'UNGUARDED\n' >> "$log"
+    exit 97
+    ;;
+esac
+`
+	if err := os.WriteFile(binary, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	client := tmux.NewClient("")
+	client.Binary = binary
+	client.MaxSendDelay = time.Millisecond
+	return client, logPath
+}
+
+func TestAuthRestartDefaultClientGuardsQueuedLaunch(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name        string
+		reject      string
+		wantActions []string
+	}{
+		{"metadata rejected", "metadata", []string{"metadata"}},
+		{"launch text rejected", "input", []string{"metadata", "input"}},
+		{"Enter rejected", "enter", []string{"metadata", "input", "enter"}},
+		{"unchanged shell launches", "", []string{"metadata", "input", "enter"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			client, logPath := newRestartQueueClient(t, tc.reject)
+			cfg := config.Default()
+			cfg.Agents.Codex = "codex"
+			fixture, pane := newRestartTestOrchestrator(t, cfg, "%42", tmux.AgentCodex, "bash")
+			orch := newOrchestratorWithClient(cfg, client)
+			orch.lookupPane = fixture.lookupPane
+			orch.verifyShell = fixture.verifyShell
+			err := orch.StartNewAgentSession(RestartContext{
+				PaneID: "%42", Provider: "Codex", AgentType: "cod", SessionName: "proj", ProjectDir: t.TempDir(),
+			})
+			if tc.reject != "" {
+				if !errors.Is(err, tmux.ErrPaneIdentityChanged) {
+					t.Fatalf("queued refusal was not propagated: %v", err)
+				}
+			} else if err != nil {
+				t.Fatalf("unchanged foreground shell failed to launch: %v", err)
+			}
+			data, readErr := os.ReadFile(logPath)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			var actions []string
+			for _, line := range strings.Split(string(data), "\n") {
+				if strings.HasPrefix(line, "MUTATION ") {
+					actions = append(actions, strings.TrimPrefix(line, "MUTATION "))
+				}
+				if !strings.HasPrefix(line, "if-shell ") {
+					continue
+				}
+				for _, guard := range []string{
+					fmt.Sprintf("#{pane_pid},%d", pane.PID), "#{@ntm_agent_type},cod",
+					"#{@ntm_rotation_token},", "#{pane_dead},0", "#{pane_current_command},bash",
+				} {
+					if !strings.Contains(line, guard) {
+						t.Fatalf("queued launch mutation omitted %q: %s", guard, line)
+					}
+				}
+				if strings.Contains(line, "#{!=:#{pane_current_command},}") {
+					t.Fatalf("launch used an agent-input guard instead of a shell guard: %s", line)
+				}
+			}
+			if strings.Contains(string(data), "UNGUARDED") || strings.Join(actions, ",") != strings.Join(tc.wantActions, ",") {
+				t.Fatalf("mutation order = %v, want %v; calls:\n%s", actions, tc.wantActions, data)
+			}
+		})
+	}
+}
+
+func TestAuthRestartDefaultClientGuardsExitAndInterrupt(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		send func(*Orchestrator) error
+	}{
+		{"exit", func(o *Orchestrator) error { return o.sendKeys("%42", "/exit", true) }},
+		{"interrupt", func(o *Orchestrator) error { return o.sendInterrupt("%42") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			client, logPath := newRestartQueueClient(t, "input")
+			fixture, pane := newRestartTestOrchestrator(t, config.Default(), "%42", tmux.AgentCodex, "codex")
+			orch := newOrchestratorWithClient(config.Default(), client)
+			orch.lookupPane = fixture.lookupPane
+			orch.verifyShell = fixture.verifyShell
+			if err := tc.send(orch); !errors.Is(err, tmux.ErrPaneIdentityChanged) {
+				t.Fatalf("queued %s refusal was not propagated: %v", tc.name, err)
+			}
+			data, err := os.ReadFile(logPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			calls := string(data)
+			if strings.Count(calls, "MUTATION input") != 1 || strings.Contains(calls, "MUTATION enter") || strings.Contains(calls, "UNGUARDED") {
+				t.Fatalf("%s continued or bypassed its queued guard:\n%s", tc.name, calls)
+			}
+			for _, guard := range []string{
+				fmt.Sprintf("#{pane_pid},%d", pane.PID), "#{@ntm_agent_type},cod",
+				"#{@ntm_rotation_token},", "#{pane_dead},0", "#{!=:#{pane_current_command},}",
+			} {
+				if !strings.Contains(calls, guard) {
+					t.Fatalf("%s omitted queued live-agent guard %q:\n%s", tc.name, guard, calls)
+				}
+			}
+		})
 	}
 }

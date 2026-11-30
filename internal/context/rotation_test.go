@@ -16,6 +16,7 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/alerts"
 	"github.com/Dicklesworthstone/ntm/internal/assignment"
 	"github.com/Dicklesworthstone/ntm/internal/config"
+	"github.com/Dicklesworthstone/ntm/internal/rotation"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
 
@@ -637,6 +638,7 @@ func TestConfirmRotationContextCancelsCompactionBeforeFurtherCommands(t *testing
 			spawner := NewMockPaneSpawner()
 			spawner.panes = []tmux.Pane{{ID: "%1", Title: "test__cc_1", Type: tmux.AgentClaude}}
 			r := NewRotator(RotatorConfig{Monitor: monitor, Spawner: spawner, Config: config.DefaultContextRotationConfig()})
+			r.lifecycle = rotation.NewLifecycleCoordinator()
 			r.EnqueuePendingRotation("test", "test__cc_1", "%1", 95, t.TempDir())
 			ctx, cancel := stdcontext.WithTimeout(stdcontext.Background(), 20*time.Millisecond)
 			defer cancel()
@@ -811,6 +813,7 @@ func TestRotateAgentSuccessEmitsCompletionAlert(t *testing.T) {
 	cfg := config.DefaultContextRotationConfig()
 	cfg.TryCompactFirst = false
 	r := NewRotator(RotatorConfig{Monitor: monitor, Spawner: spawner, Config: cfg})
+	r.lifecycle = rotation.NewLifecycleCoordinator()
 
 	result := r.rotateAgent("test-session", "test__cc_1", "/tmp")
 	if !result.Success || result.State != RotationStateCompleted {
@@ -853,6 +856,7 @@ func TestRotateAgent_LongSessionResetsReplacementMonitorState(t *testing.T) {
 	cfg.RotateThreshold = 0.50
 	cfg.TryCompactFirst = false
 	r := NewRotator(RotatorConfig{Monitor: monitor, Spawner: spawner, Config: cfg})
+	r.lifecycle = rotation.NewLifecycleCoordinator()
 
 	result := r.rotateAgent("long-session", agentID, t.TempDir())
 	if !result.Success || result.State != RotationStateCompleted {
@@ -900,6 +904,7 @@ func TestManualRotate_HandoffFailurePreservesOriginalAgent(t *testing.T) {
 			cfg := config.DefaultContextRotationConfig()
 			cfg.TryCompactFirst = false
 			r := NewRotator(RotatorConfig{Monitor: monitor, Spawner: spawner, Config: cfg})
+			r.lifecycle = rotation.NewLifecycleCoordinator()
 
 			result := r.ManualRotate("test", agentID, t.TempDir())
 			if result.Success || result.State != RotationStateFailed || result.Method != RotationManual {
@@ -1198,6 +1203,7 @@ func TestManualRotate_GrokPassesCapabilityGate(t *testing.T) {
 		Spawner: spawner,
 		Config:  cfg,
 	})
+	r.lifecycle = rotation.NewLifecycleCoordinator()
 	result := r.ManualRotate("test", "test__grok_1", "/tmp")
 
 	if result.Success || result.State != RotationStateFailed {
