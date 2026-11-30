@@ -818,7 +818,7 @@ func TestSendDigestCancellationStopsCollectionBeforeSending(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	completed := make(chan error, 1)
-	go func() { completed <- c.SendDigest(ctx) }()
+	go func() { completed <- c.SendDigest(ctx, c.GenerateDigest(ctx)) }()
 	select {
 	case <-entered:
 	case <-time.After(time.Second):
@@ -1081,6 +1081,78 @@ func TestStop_WaitsForConcurrentStartInitialization(t *testing.T) {
 	}
 }
 
+func TestSendDigestConfirmsDeliveryOfTheDisplayedSnapshot(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"delivered", "canonical identities", "empty", "wrong project", "wrong recipient", "wrong body"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			digest := DigestSummary{Session: "release", GeneratedAt: time.Unix(1000, 0), AgentCount: 3}
+			project := t.TempDir()
+			requestProject := project
+			if mode == "canonical identities" {
+				requestProject = filepath.Join(t.TempDir(), "alias")
+				if err := os.Symlink(project, requestProject); err != nil {
+					t.Skipf("cannot create project alias: %v", err)
+				}
+			}
+			coord := New(digest.Session, requestProject, nil, "BlueLake")
+			wantBody := coord.formatDigestMarkdown(digest)
+			var requests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				var rpc struct {
+					ID     any `json:"id"`
+					Params struct {
+						Name string            `json:"name"`
+						Args agentmail.Message `json:"arguments"`
+					} `json:"params"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&rpc); err != nil {
+					t.Errorf("decode send: %v", err)
+				}
+				args := rpc.Params.Args
+				if rpc.Params.Name != "send_message" || args.BodyMD != wantBody || len(args.To) != 1 || args.To[0] != coord.config.HumanAgent {
+					t.Errorf("unexpected digest request: %s body=%q recipients=%v", rpc.Params.Name, args.BodyMD, args.To)
+				}
+				args.ID, args.From = 123, coord.agentName
+				result := agentmail.SendResult{Count: 1, Deliveries: []agentmail.MessageDelivery{{Project: project, Payload: &args}}}
+				switch mode {
+				case "canonical identities":
+					args.From = strings.ToLower(args.From)
+					args.To[0] = strings.ToUpper(args.To[0])
+				case "empty":
+					result = agentmail.SendResult{}
+				case "wrong project":
+					result.Deliveries[0].Project = project + "-different"
+				case "wrong recipient":
+					args.To = []string{"OtherRecipient"}
+				case "wrong body":
+					args.BodyMD = "different snapshot"
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "result": result})
+			}))
+			defer server.Close()
+			coord.mailClient = agentmail.NewClient(agentmail.WithBaseURL(server.URL + "/"))
+			err := coord.SendDigest(t.Context(), digest)
+			delivered := mode == "delivered" || mode == "canonical identities"
+			if (err == nil) != delivered || requests.Load() != 1 {
+				t.Fatalf("digest send returned %v after %d requests", err, requests.Load())
+			}
+			select {
+			case event := <-coord.events:
+				if !delivered || event.Type != EventDigestSent || event.Details["message_id"] != 123 {
+					t.Fatalf("unexpected send event: %+v", event)
+				}
+			default:
+				if delivered {
+					t.Fatal("confirmed delivery did not emit its receipt")
+				}
+			}
+		})
+	}
+}
+
 func TestGenerateDigest(t *testing.T) {
 	t.Parallel()
 	c := New("test-session", "/tmp/test", nil, "TestAgent")
@@ -1104,7 +1176,7 @@ func TestGenerateDigest(t *testing.T) {
 	}
 	c.mu.Unlock()
 
-	digest := c.GenerateDigest()
+	digest := c.GenerateDigest(t.Context())
 
 	if digest.Session != "test-session" {
 		t.Errorf("expected session 'test-session', got %q", digest.Session)
@@ -1439,7 +1511,7 @@ func TestGenerateDigest_StableOrderingAcrossCalls(t *testing.T) {
 	var prev string
 	const iterations = 50
 	for i := 0; i < iterations; i++ {
-		d := c.GenerateDigest()
+		d := c.GenerateDigest(t.Context())
 		// Marshal both order-sensitive slices to a single byte sequence
 		// so any drift in either is caught.
 		b1, _ := json.Marshal(d.AgentStatuses)
@@ -1481,7 +1553,7 @@ func TestGenerateDigest_StableOrderingAcrossCalls_PaneIndexCollision(t *testing.
 	var prev string
 	const iterations = 50
 	for i := 0; i < iterations; i++ {
-		d := c.GenerateDigest()
+		d := c.GenerateDigest(t.Context())
 		b, _ := json.Marshal(d.AgentStatuses)
 		current := string(b)
 		if i == 0 {
@@ -1528,7 +1600,7 @@ func TestGenerateDigest_StableOrderingAcrossCalls_EmptyPaneIDCollision(t *testin
 	const iterations = 60
 	var prev string
 	for i := 0; i < iterations; i++ {
-		d := c.GenerateDigest()
+		d := c.GenerateDigest(t.Context())
 		b, _ := json.Marshal(d.AgentStatuses)
 		current := string(b)
 		if i == 0 {
@@ -1560,7 +1632,7 @@ func TestGenerateDigest_StableOrderingAcrossCalls_AllSortFieldsCollide(t *testin
 	const iterations = 80
 	var prev string
 	for i := 0; i < iterations; i++ {
-		d := c.GenerateDigest()
+		d := c.GenerateDigest(t.Context())
 		b, _ := json.Marshal(d.AgentStatuses)
 		current := string(b)
 		if i == 0 {

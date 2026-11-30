@@ -23,11 +23,7 @@ type AgentDigestStatus = robot.CoordinatorAgentDigestStatus
 type WorkDigestSummary = robot.CoordinatorWorkDigestSummary
 
 // GenerateDigest creates a summary of the current session state.
-func (c *SessionCoordinator) GenerateDigest() DigestSummary {
-	return c.generateDigest(context.Background())
-}
-
-func (c *SessionCoordinator) generateDigest(ctx context.Context) DigestSummary {
+func (c *SessionCoordinator) GenerateDigest(ctx context.Context) DigestSummary {
 	digest := c.generateAgentDigest()
 	// Outside the coordinator mutex: triage may shell out.
 	c.populateWorkSummary(ctx, &digest)
@@ -168,20 +164,15 @@ func (c *SessionCoordinator) populateWorkSummary(ctx context.Context, digest *Di
 	digest.WorkSummary.Status = "computed (completed_today not tracked by triage)"
 }
 
-// SendDigest sends a digest summary to the configured human agent.
-func (c *SessionCoordinator) SendDigest(ctx context.Context) error {
+// SendDigest delivers the supplied snapshot to the configured human agent.
+func (c *SessionCoordinator) SendDigest(ctx context.Context, digest DigestSummary) error {
 	if c.mailClient == nil {
-		return nil // No mail client configured
+		return fmt.Errorf("sending digest: Agent Mail is not configured")
 	}
 
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-
-	digest := c.generateDigest(ctx)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -199,7 +190,7 @@ func (c *SessionCoordinator) SendDigest(ctx context.Context) error {
 	}
 
 	// Send to human
-	_, err := c.mailClient.SendMessage(ctx, agentmail.SendMessageOptions{
+	message := agentmail.SendMessageOptions{
 		ProjectKey:  c.projectKey,
 		SenderName:  c.agentName,
 		To:          []string{c.config.HumanAgent},
@@ -207,9 +198,20 @@ func (c *SessionCoordinator) SendDigest(ctx context.Context) error {
 		BodyMD:      body,
 		Importance:  importance,
 		AckRequired: false,
-	})
+	}
+	sent, err := c.mailClient.SendMessage(ctx, message)
 	if err != nil {
 		return fmt.Errorf("sending digest: %w", err)
+	}
+	if sent == nil || sent.Count != 1 || len(sent.Deliveries) != 1 {
+		return fmt.Errorf("Agent Mail did not confirm exactly one digest delivery")
+	}
+	delivery := sent.Deliveries[0]
+	payload := delivery.Payload
+	if !agentmail.ProjectKeysEquivalent(delivery.Project, message.ProjectKey) || payload == nil || payload.ID <= 0 ||
+		!strings.EqualFold(payload.From, message.SenderName) || len(payload.To) != 1 || !strings.EqualFold(payload.To[0], message.To[0]) ||
+		payload.Subject != message.Subject || payload.BodyMD != message.BodyMD {
+		return fmt.Errorf("Agent Mail receipt does not confirm this digest for %s", message.To[0])
 	}
 
 	// Emit event
@@ -221,6 +223,7 @@ func (c *SessionCoordinator) SendDigest(ctx context.Context) error {
 			"agent_count":  digest.AgentCount,
 			"active_count": digest.ActiveCount,
 			"alert_count":  len(digest.Alerts),
+			"message_id":   payload.ID,
 		},
 	}:
 	default:

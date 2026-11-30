@@ -445,11 +445,13 @@ func executeCoordinatorRobot(ctx context.Context, input robot.CoordinatorInput) 
 			return newCoordinatorRobotErrorOutput(session, action, fmt.Errorf("observing coordinator: %w", err), code, "Check tmux session health"), nil
 		}
 
-		digest := coord.GenerateDigest()
-		var warnings []string
+		digest := coord.GenerateDigest(obsCtx)
+		if err := obsCtx.Err(); err != nil {
+			return newCoordinatorRobotErrorOutput(session, action, fmt.Errorf("collecting digest: %w", err), robot.ErrCodeTimeout, "Check coordinator data sources"), nil
+		}
 		if input.SendDigest {
-			if err := coord.SendDigest(obsCtx); err != nil {
-				warnings = append(warnings, fmt.Sprintf("failed to send digest via Agent Mail: %v", err))
+			if err := coord.SendDigest(obsCtx, digest); err != nil {
+				out.RobotResponse = robot.NewErrorResponse(err, robot.ErrCodeInternalError, "Check the recipient's Agent Mail inbox before retrying delivery")
 			} else {
 				out.DigestSent = true
 			}
@@ -458,8 +460,7 @@ func executeCoordinatorRobot(ctx context.Context, input robot.CoordinatorInput) 
 		out.IdleCount = digest.IdleCount
 		out.Digest = &digest
 		out.AgentHints = &robot.AgentHints{
-			Summary:  fmt.Sprintf("Digest for %s: %d agent(s) (%d active, %d idle, %d error)", session, digest.AgentCount, digest.ActiveCount, digest.IdleCount, digest.ErrorCount),
-			Warnings: warnings,
+			Summary: fmt.Sprintf("Digest for %s: %d agent(s) (%d active, %d idle, %d error)", session, digest.AgentCount, digest.ActiveCount, digest.IdleCount, digest.ErrorCount),
 		}
 
 	case "conflicts":
@@ -725,21 +726,24 @@ func runCoordinatorDigest(cmd *cobra.Command, args []string, sendMail bool) erro
 		return fmt.Errorf("observing coordinator: %w", err)
 	}
 
-	digest := coord.GenerateDigest()
+	digest := coord.GenerateDigest(ctx)
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("collecting digest: %w", err)
+	}
 
+	var sendErr error
 	if sendMail {
-		if err := coord.SendDigest(ctx); err != nil {
-			fmt.Fprintf(os.Stderr, "Warning: failed to send digest: %v\n", err)
-		} else {
-			fmt.Fprintf(os.Stderr, "Digest sent via Agent Mail\n")
+		sendErr = coord.SendDigest(ctx, digest)
+		if sendErr == nil {
+			fmt.Fprintln(cmd.ErrOrStderr(), "Digest sent via Agent Mail")
 		}
 	}
 
 	if jsonOutput {
-		return json.NewEncoder(os.Stdout).Encode(digest)
+		return errors.Join(sendErr, json.NewEncoder(cmd.OutOrStdout()).Encode(digest))
 	}
 
-	return renderDigest(digest)
+	return errors.Join(sendErr, renderDigest(digest))
 }
 
 type coordinatorRunOutput struct {
