@@ -733,11 +733,23 @@ func DetectRateLimit(output string) RateLimitDetection {
 // DetectRateLimitForAgent inspects output for rate limit signals with agent type context.
 // When agentType is "cod", additional Codex-specific patterns are checked.
 func DetectRateLimitForAgent(output string, agentType string) RateLimitDetection {
+	if agent.AgentType(agentType).Canonical() == agent.AgentTypeAntigravity {
+		output = agent.AntigravityRateLimitOutput(output, 0)
+	}
 	detection := DetectRateLimit(output)
 	detection.AgentType = strings.TrimSpace(agentType)
 
 	// Already detected by generic logic
 	if detection.RateLimited {
+		return detection
+	}
+
+	// Preserve provider banners whose phrasing is specific to Antigravity,
+	// using only the evidence selected above after any recovery boundary.
+	if agent.AgentType(agentType).Canonical() == agent.AgentTypeAntigravity &&
+		agent.HasAntigravityRateLimitBanner(output) {
+		detection.RateLimited = true
+		detection.Source = detectionSourceOutput
 		return detection
 	}
 

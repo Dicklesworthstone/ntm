@@ -170,3 +170,50 @@ func TestDetectRateLimit_SurfacesResetHint(t *testing.T) {
 		t.Errorf("ResetHint = %q, want it to contain %q", det.ResetHint, "try again at 7:00 PM")
 	}
 }
+
+func TestDetectRateLimitForAgentAntigravityLiveEvidence(t *testing.T) {
+	t.Parallel()
+
+	const background = ">\n? for shortcuts · 1 task(s) · /tasks\n"
+	const foreground = ">\nesc to cancel\n"
+	for _, tc := range []struct {
+		name        string
+		output      string
+		wantLimited bool
+		wantWait    int
+	}{
+		{"prose with owned job", "Reviewed rate limit handling and quota configuration.\n" + background, false, 0},
+		{"quoted provider phrase", "The docs quote: You've hit your usage limit.\n" + background, false, 0},
+		{"completed tool result", "● Ran 1 command\n  status 429; retry in 60s\n" + background, false, 0},
+		{"completed quota tool result", "● Ran 1 command\n  [API Error: You exceeded your current quota.]\n" + background, false, 0},
+		{"foreground supersedes old wall", "Quota exceeded; retry in 60s\n" + foreground, false, 0},
+		{"foreground supersedes current quota wall", "[API Error: You exceeded your current quota.]\n" + foreground, false, 0},
+		{"new wall below foreground", foreground + "Quota exceeded; retry in 60s\n", true, 60},
+		{"new current quota wall below foreground", foreground + "[API Error: You exceeded your current quota.]\n", true, 0},
+		{"real wall with owned job", "Quota exceeded; retry in 60s\n" + background, true, 60},
+		{"api wall with owned job", "[API Error: 429 RESOURCE_EXHAUSTED: retry in 60s]\n" + background, true, 60},
+		{"current quota wall without retry", "[API Error: You exceeded your current quota.]\n" + background, true, 0},
+		{"quota has been exceeded", "Your quota has been exceeded.\n" + background, true, 0},
+		{"usage limit wall", "■ You've hit your usage limit; retry in 60s\n" + background, true, 60},
+		{"curly apostrophe usage limit wall", "■ You’ve reached your usage limit; retry in 60s\n" + background, true, 60},
+		{"have hit usage limit wall", "■ You have hit your usage limit; retry in 60s\n" + background, true, 60},
+		{"colored current quota wall", "\x1b[31m[API Error: You exceeded your current quota.]\x1b[0m\n" + background, true, 0},
+		{"no active work", "Quota exceeded; retry in 60s\n", true, 60},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := DetectRateLimitForAgent(tc.output, "antigravity")
+			if got.RateLimited != tc.wantLimited {
+				t.Fatalf("RateLimited = %v, want %v: %+v", got.RateLimited, tc.wantLimited, got)
+			}
+			if got.WaitSeconds != tc.wantWait {
+				t.Fatalf("WaitSeconds = %d, want %d", got.WaitSeconds, tc.wantWait)
+			}
+			if tc.wantLimited && got.Source != detectionSourceOutput {
+				t.Fatalf("Source = %q, want %q", got.Source, detectionSourceOutput)
+			}
+			if !tc.wantLimited && got.ResetHint != "" {
+				t.Fatalf("historical reset hint survived: %+v", got)
+			}
+		})
+	}
+}

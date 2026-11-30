@@ -38,7 +38,7 @@ type calibrationManifest struct {
 // sequence in checkAgent so the calibration mirrors real classification.
 func classifyCalibration(output, agentType string) calibrationExpectation {
 	_, hasPrompt := outputAfterMostRecentPrompt(output, agentType)
-	rl := detectRateLimit(output, agentType)
+	rl := detectRateLimit(output, agentType, 0)
 	issues := detectErrorsForAgent(output, agentType)
 	return calibrationExpectation{
 		AtPrompt:    hasPrompt,

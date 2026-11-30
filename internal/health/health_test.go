@@ -200,12 +200,12 @@ func TestDetectRateLimitWithAgentContext(t *testing.T) {
 
 	const output = "Error: insufficient_quota"
 
-	detection := detectRateLimit(output, "openai-codex")
+	detection := detectRateLimit(output, "openai-codex", 0)
 	if !detection.RateLimited {
 		t.Fatalf("expected Codex alias to detect rate limit for %q", output)
 	}
 
-	nonCodex := detectRateLimit(output, "cc")
+	nonCodex := detectRateLimit(output, "cc", 0)
 	if nonCodex.RateLimited {
 		t.Fatalf("did not expect Claude agent to match Codex-specific rate limit pattern for %q", output)
 	}
@@ -217,7 +217,7 @@ func TestDetectRateLimit_IgnoresStaleHistoryBeyondLookback(t *testing.T) {
 	output := "Rate limit exceeded, try again in 60s\n" +
 		strings.Repeat("working normally\n", rateLimitLookbackLines+5)
 
-	detection := detectRateLimit(output, "cc")
+	detection := detectRateLimit(output, "cc", 0)
 	if detection.RateLimited {
 		t.Fatalf("detectRateLimit detected stale rate limit beyond lookback: %+v", detection)
 	}
@@ -229,7 +229,7 @@ func TestDetectRateLimit_DetectsCurrentRateLimitFromFullInput(t *testing.T) {
 	output := strings.Repeat("working normally\n", rateLimitLookbackLines+5) +
 		"Rate limit exceeded, try again in 60s\n"
 
-	detection := detectRateLimit(output, "cc")
+	detection := detectRateLimit(output, "cc", 0)
 	if !detection.RateLimited {
 		t.Fatalf("detectRateLimit missed current rate limit in tail: %+v", detection)
 	}
@@ -244,7 +244,7 @@ func TestDetectRateLimit_ExtendsContextForRetryChatter(t *testing.T) {
 	output := "Rate limit exceeded, try again in 60s\n" +
 		strings.Repeat("retrying request\n", rateLimitLookbackLines+5)
 
-	detection := detectRateLimit(output, "cc")
+	detection := detectRateLimit(output, "cc", 0)
 	if !detection.RateLimited {
 		t.Fatalf("detectRateLimit missed rate limit followed by retry chatter: %+v", detection)
 	}
@@ -789,5 +789,53 @@ func TestDetectProcessStatusForAgentRootProcessIsTheAgent(t *testing.T) {
 	pa.Pane.Dead = false
 	if got := analyzeAgentHealth(newAgentHealth(pa), pa, "").ProcessStatus; got != ProcessRunning {
 		t.Fatalf("live agent pane = %q, want %q", got, ProcessRunning)
+	}
+}
+
+func TestCheckAgentObservationAntigravityRateLimitEvidence(t *testing.T) {
+	t.Parallel()
+
+	const background = ">\n? for shortcuts · Gemini 4 Neon · 1 task(s) · /tasks\n"
+	const foreground = ">\nesc to cancel · Gemini 4 Neon\n"
+	for _, tc := range []struct {
+		name        string
+		output      string
+		wantLimited bool
+	}{
+		{"transcript prose", "The rate limit configuration and capacity look correct.\n" + background, false},
+		{"tool cell", "● Ran 1 command\n  Rate limit exceeded; retry in 60s\n" + background, false},
+		{"tool header before lookback", "● Ran 1 command\n" + strings.Repeat("  checking configuration\n", 25) + "  Rate limit exceeded; retry in 60s\n" + background, false},
+		{"foreground recovery", "Quota exceeded; retry in 60s\n" + foreground, false},
+		{"newer foreground limit", foreground + "Quota exceeded; retry in 60s\n", true},
+		{"background provider wall", "Quota exceeded; retry in 60s\n" + background, true},
+		{"background api wall", "[API Error: 429 RESOURCE_EXHAUSTED: retry in 60s]\n" + background, true},
+		{"no recovery evidence", "Quota exceeded; retry in 60s\n>\n? for shortcuts\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now().UTC()
+			observation := status.PaneObservation{
+				Pane:      tmux.PaneRef{ID: "%20", PaneIndex: 2},
+				PaneName:  "s__agy_2",
+				AgentType: "agy",
+				Metadata:  tmux.Pane{ID: "%20", Index: 2, Type: tmux.AgentType("agy"), Command: "agy", Width: 160},
+				RawOutput: tc.output,
+				Current: status.StateObservation{
+					Status:     status.AgentStatus{PaneID: "%20", AgentType: "agy", State: status.StateWorking, LastActive: now, UpdatedAt: now},
+					ObservedAt: now,
+					Freshness:  status.FreshnessFresh,
+					Confidence: 0.95,
+				},
+			}
+			got := checkAgentObservation(observation)
+			if got.RateLimited != tc.wantLimited {
+				t.Fatalf("rate_limited = %v, want %v: %+v", got.RateLimited, tc.wantLimited, got)
+			}
+			if tc.wantLimited && got.WaitSeconds != 60 {
+				t.Fatalf("provider wait = %d, want 60", got.WaitSeconds)
+			}
+			if !tc.wantLimited && (got.WaitSeconds != 0 || hasRateLimitIssue(got.Issues)) {
+				t.Fatalf("historical limit still affects health: %+v", got)
+			}
+		})
 	}
 }

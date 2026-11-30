@@ -278,6 +278,26 @@ esac
 			wantJobs: 1, wantJobWait: true, wantWorking: true, wantObservation: "working", wantRecommend: string(agent.RecommendErrorState), wantBasis: "error_indicator",
 		},
 		{
+			name: "Antigravity prose rate limit with background task", agentType: "agy", height: 6,
+			capture:  "The rate limit configuration and capacity look correct.\n>\n──────────────────────────────────────────────────\n" + agyModelFooter + " · 1 task(s) · /tasks",
+			wantJobs: 1, wantJobWait: true, wantWorking: true, wantObservation: "working", wantRecommend: string(agent.RecommendDoNotInterrupt), wantBasis: "background_job_footer",
+		},
+		{
+			name: "Antigravity tool quota with background task", agentType: "agy", height: 7,
+			capture:  "● Ran 1 command\n  Quota exceeded; retry in 60s\n>\n──────────────────────────────────────────────────\n" + agyModelFooter + " · 1 task(s) · /tasks",
+			wantJobs: 1, wantJobWait: true, wantWorking: true, wantObservation: "working", wantRecommend: string(agent.RecommendDoNotInterrupt), wantBasis: "background_job_footer",
+		},
+		{
+			name: "Antigravity real quota wall with background task", agentType: "agy", height: 6,
+			capture:  "Quota exceeded; retry in 60s\n>\n──────────────────────────────────────────────────\n" + agyModelFooter + " · 1 task(s) · /tasks",
+			wantJobs: 1, wantJobWait: true, wantLimited: true, wantWorking: true, wantObservation: "working", wantRecommend: string(agent.RecommendRateLimitedWait), wantBasis: "rate_limit_indicator",
+		},
+		{
+			name: "Antigravity foreground turn supersedes old quota", agentType: "agy", height: 5,
+			capture: "Quota exceeded; retry in 60s\n" + agyBusy,
+			wantWorking: true, wantObservation: "working", wantRecommend: string(agent.RecommendDoNotInterrupt), wantBasis: "live_window_thinking",
+		},
+		{
 			name: "Antigravity clean model footer", agentType: "agy", height: 3,
 			capture:  ">\n? for shortcuts                                          auto · Gemini 4 Neon · xhigh",
 			wantIdle: true, wantDispatch: true, wantObservation: "idle", wantRecommend: string(agent.RecommendSafeToRestart),
