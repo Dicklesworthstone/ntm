@@ -250,6 +250,7 @@ func TestRobotSpawnORI_WorktreesHooksAndGeminiSetupParity(t *testing.T) {
 	var launchDir string
 	var launchEnv map[string]string
 	var geminiSetupPanes []string
+	var isolatedSession string
 
 	cfg := config.Default()
 	cfg.GeminiSetup.AutoSelectProModel = true
@@ -259,6 +260,12 @@ func TestRobotSpawnORI_WorktreesHooksAndGeminiSetupParity(t *testing.T) {
 		GetAllPanes:     func(context.Context) (map[string][]tmux.Pane, error) { return map[string][]tmux.Pane{}, nil },
 		SessionExists:   func(context.Context, string) (bool, error) { return false, nil },
 		CreateSession:   func(context.Context, string, string, int) error { return nil },
+		RecordWorktreeMode: func(_ context.Context, session, projectDir string, isolated bool) error {
+			if isolated && projectDir == repo {
+				isolatedSession = session
+			}
+			return nil
+		},
 		GetPanes: func(context.Context, string) ([]tmux.Pane, error) {
 			return []tmux.Pane{{ID: "%7", WindowIndex: 0, Index: 0, Command: "bash", PID: 201}}, nil
 		},
@@ -298,6 +305,9 @@ func TestRobotSpawnORI_WorktreesHooksAndGeminiSetupParity(t *testing.T) {
 	}
 	if launchDir == "" || launchDir == repo || !strings.Contains(launchDir, "gmi_isolated") {
 		t.Fatalf("expected isolated worktree launchDir, got %q (repo=%q)", launchDir, repo)
+	}
+	if isolatedSession != "ori_full" {
+		t.Fatalf("recorded isolated session %q, want ori_full", isolatedSession)
 	}
 	if out.Agents[0].WorktreePath != launchDir {
 		t.Fatalf("agent.worktree_path = %q, want %q", out.Agents[0].WorktreePath, launchDir)

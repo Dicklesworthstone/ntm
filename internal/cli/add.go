@@ -33,6 +33,7 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/swarm"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 	"github.com/Dicklesworthstone/ntm/internal/webhook"
+	"github.com/Dicklesworthstone/ntm/internal/worktrees"
 )
 
 // AddOptions configures agent addition
@@ -338,6 +339,10 @@ func newAddCmd() *cobra.Command {
 			// Handle personas (they contribute to agentSpecs)
 			personaMap := make(map[string]*persona.Persona)
 			if len(personaSpecs) > 0 {
+				dir, _, err = sessionpkg.GrowthProject(cmd.Context(), dir, sessionName)
+				if err != nil {
+					return err
+				}
 				resolved, err := ResolvePersonas(personaSpecs, dir)
 				if err != nil {
 					return err
@@ -469,13 +474,14 @@ func executeAdd(ctx context.Context, opts AddOptions, emitResult bool) error {
 	sessionMayExist := false
 	partialMutation := false
 	affectedPaneIDs := []string{}
+	var affectedWorktrees []string
 	// Install the terminal-output policy before any validation so a direct JSON
 	// invocation cannot fail without an envelope, while composed callers still
 	// receive the underlying error without nested output.
 	outputError := func(err error) error {
 		if IsJSONOutput() && emitResult {
 			response := newAgentLifecycleFailureResponse(
-				err, session, partialMutation, sessionMayExist, affectedPaneIDs, nil,
+				err, session, partialMutation, sessionMayExist, affectedPaneIDs, affectedWorktrees,
 			)
 			if encodeErr := output.PrintJSON(response); encodeErr != nil {
 				return errors.Join(fmt.Errorf("encode add error response: %w", encodeErr), err)
@@ -549,6 +555,10 @@ func executeAdd(ctx context.Context, opts AddOptions, emitResult bool) error {
 	}
 
 	dir, err := resolveWorkspaceProjectDirForExplicitSession(ctx, session)
+	if err != nil {
+		return outputError(err)
+	}
+	dir, isolated, err := sessionpkg.GrowthProject(ctx, dir, session)
 	if err != nil {
 		return outputError(err)
 	}
@@ -734,6 +744,19 @@ func executeAdd(ctx context.Context, opts AddOptions, emitResult bool) error {
 	seatPlan := planCAAMSeats(ctx, cfg, dir, seatCandidates)
 	var seatSkips []output.SeatSkipResponse
 
+	var manager *worktrees.WorktreeManager
+	var occupiedBranches map[string]bool
+	if isolated {
+		manager, err = sessionpkg.PreflightSpawnWorktrees(ctx, dir, session, nil)
+		if err != nil {
+			return outputError(err)
+		}
+		occupiedBranches, err = manager.AgentBranchNames(ctx)
+		if err != nil {
+			return outputError(err)
+		}
+	}
+
 	// Get pane initialization delay from config (same as spawn command)
 	paneInitDelay := time.Duration(cfg.Tmux.PaneInitDelayMs) * time.Millisecond
 	if flag.Lookup("test.v") != nil {
@@ -766,7 +789,29 @@ func executeAdd(ctx context.Context, opts AddOptions, emitResult bool) error {
 			continue
 		}
 
-		paneID, err := tmux.SplitWindowContext(ctx, session, dir)
+		num := maxIndices[agentTypeStr] + 1
+		launchDir := dir
+		var worktreePlan *sessionpkg.SpawnWorktreePlan
+		var worktreeName string
+		if isolated {
+			num, worktreeName = sessionpkg.NextWorktreeAgent(agentTypeStr, maxIndices[agentTypeStr], occupiedBranches)
+			var created []string
+			worktreePlan, created, err = sessionpkg.ProvisionSpawnWorktrees(ctx, manager, []string{worktreeName})
+			if len(created) > 0 {
+				partialMutation = true
+				affectedWorktrees = append(affectedWorktrees, created...)
+			}
+			if err != nil {
+				return outputError(err)
+			}
+			if len(created) != 1 {
+				return outputError(fmt.Errorf("worktree for %s already exists; retry add to select a free checkout", worktreeName))
+			}
+			occupiedBranches[worktreeName] = true
+			launchDir = created[0]
+		}
+		maxIndices[agentTypeStr] = num
+		paneID, err := tmux.SplitWindowContext(ctx, session, launchDir)
 		if paneID != "" {
 			partialMutation = true
 			affectedPaneIDs = append(affectedPaneIDs, paneID)
@@ -781,10 +826,6 @@ func executeAdd(ctx context.Context, opts AddOptions, emitResult bool) error {
 				return outputError(fmt.Errorf("added pane initialization canceled: %w", err))
 			}
 		}
-
-		// Increment index for this type
-		maxIndices[agentTypeStr]++
-		num := maxIndices[agentTypeStr]
 
 		title := tmux.FormatPaneName(session, agentTypeStr, num, agent.Model)
 		if err := tmux.SetPaneAgentIdentityContext(ctx, paneID, title, tmux.AgentType(agent.Type)); err != nil {
@@ -933,6 +974,13 @@ func executeAdd(ctx context.Context, opts AddOptions, emitResult bool) error {
 		if seat, selected := seatPlan.Seat(agentIdx); selected {
 			launchSpec.CAAMProfile = seat.Profile
 		}
+		if isolated {
+			var injected bool
+			envVars, injected = sessionpkg.ApplyWorktreeAgentMailProjectEnv(envVars, nil, dir)
+			if injected {
+				launchSpec.AgentMailProject = dir
+			}
+		}
 
 		// Persist only the environment-free launch command. Credential
 		// isolation and plugin environment are applied below for the live
@@ -1001,7 +1049,13 @@ func executeAdd(ctx context.Context, opts AddOptions, emitResult bool) error {
 			return outputError(fmt.Errorf("add canceled before launching agent: %w", err))
 		}
 
-		cmd, err := tmux.BuildPaneCommand(dir, safeCmd)
+		if isolated {
+			launchDir, err = worktreePlan.ResolveLaunchDir(ctx, worktreeName)
+			if err != nil {
+				return outputError(err)
+			}
+		}
+		cmd, err := tmux.BuildPaneCommand(launchDir, safeCmd)
 		if err != nil {
 			return outputError(fmt.Errorf("building agent command: %w", err))
 		}
@@ -1135,7 +1189,12 @@ func executeAdd(ctx context.Context, opts AddOptions, emitResult bool) error {
 		})
 
 		// Track for Agent Mail registration (#240)
+		paneDir := ""
+		if isolated {
+			paneDir = launchDir
+		}
 		addedAgents = append(addedAgents, spawnidentity.Agent{
+			PaneDir:       paneDir,
 			PaneIndex:     num,
 			PaneID:        paneID,
 			PaneTitle:     title,

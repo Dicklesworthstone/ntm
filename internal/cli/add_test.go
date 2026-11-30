@@ -19,8 +19,10 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/output"
 	"github.com/Dicklesworthstone/ntm/internal/persona"
 	"github.com/Dicklesworthstone/ntm/internal/robot"
+	sessionpkg "github.com/Dicklesworthstone/ntm/internal/session"
 	"github.com/Dicklesworthstone/ntm/internal/spawnidentity"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
+	"github.com/Dicklesworthstone/ntm/internal/worktrees"
 	"github.com/Dicklesworthstone/ntm/tests/testutil"
 )
 
@@ -183,6 +185,93 @@ func TestNewAddCmd_RegistersOllamaFlag(t *testing.T) {
 	if cmd.Flags().Lookup("ollama") == nil {
 		t.Fatal("expected add command to register --ollama")
 	}
+}
+
+func TestAddAndScalePreserveWorktreeIsolation(t *testing.T) {
+	testutil.RequireTmuxThrottled(t)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	repo := initGuardTestGitRepoWithCommit(t)
+	session := fmt.Sprintf("ntm-test-add-worktrees-%d", time.Now().UnixNano())
+	if err := tmux.CreateSession(session, repo); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tmux.KillSession(session) })
+	oldCfg, oldJSON := cfg, jsonOutput
+	t.Cleanup(func() { cfg, jsonOutput = oldCfg, oldJSON })
+	cfg = newTmuxIntegrationTestConfig(repo)
+	cfg.Agents.Codex = testAgentCodexCommandTemplate
+	cfg.Checkpoints.Enabled = false
+	cfg.SpawnPacing.Enabled = false
+	jsonOutput = true
+
+	manager := worktrees.NewManager(repo, session)
+	if _, err := manager.CreateForAgent(t.Context(), "cod_1"); err != nil {
+		t.Fatal(err)
+	}
+	// The second agent's checkout has been removed but its branch contains
+	// saved work. No live pane advertises either occupied identity.
+	runGuardTestGit(t, repo, "branch", "ntm/"+session+"/cod_2")
+
+	run := func(scale bool, args ...string) {
+		t.Helper()
+		cmd := newAddCmd()
+		if scale {
+			cmd = newScaleCmd()
+		}
+		cmd.SetArgs(append([]string{session}, args...))
+		cmd.SilenceUsage, cmd.SilenceErrors = true, true
+		out, err := captureAddAdmissionOutput(t, func() error { return cmd.ExecuteContext(t.Context()) })
+		if err != nil {
+			t.Fatalf("%s %v: %v\n%s", cmd.Name(), args, err, out)
+		}
+	}
+	checkAgent := func(index int, wantDir string, isolated bool) {
+		t.Helper()
+		panes, err := tmux.GetPanes(session)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, pane := range panes {
+			if pane.Type != tmux.AgentCodex || pane.NTMIndex != index {
+				continue
+			}
+			cwd, err := tmux.DefaultClient.RunContext(t.Context(), "display-message", "-p", "-t", pane.ID, "#{pane_current_path}")
+			if err != nil || filepath.Clean(strings.TrimSpace(cwd)) != wantDir {
+				t.Fatalf("cod_%d cwd %q, want %q: %v", index, cwd, wantDir, err)
+			}
+			spec, err := tmux.ReadPaneLaunchSpecContext(t.Context(), pane.ID)
+			if err != nil || spec == nil || (isolated && spec.AgentMailProject != repo) || (!isolated && spec.AgentMailProject != "") {
+				t.Fatalf("cod_%d launch spec %+v: %v", index, spec, err)
+			}
+			if isolated {
+				wantBranch := fmt.Sprintf("ntm/%s/cod_%d", session, index)
+				if got := runGuardTestGit(t, wantDir, "branch", "--show-current"); got != wantBranch {
+					t.Fatalf("cod_%d branch %q, want %q", index, got, wantBranch)
+				}
+			}
+			return
+		}
+		t.Fatalf("cod_%d missing from %+v", index, panes)
+	}
+
+	// Existing sessions predate the mode option and infer their mode from
+	// provisioned checkouts. A new session explicitly records its choice.
+	run(false, "--cod=1", "--no-cass-context")
+	checkAgent(3, filepath.Join(repo, ".ntm", "worktrees", session, "cod_3"), true)
+	if err := sessionpkg.RecordWorktreeMode(t.Context(), session, repo, true); err != nil {
+		t.Fatal(err)
+	}
+	run(true, "--cod=2")
+	checkAgent(4, filepath.Join(repo, ".ntm", "worktrees", session, "cod_4"), true)
+
+	// A shared session using an old session name can still have retained
+	// branches and checkouts on disk. Its next agent must stay in the base.
+	if err := sessionpkg.RecordWorktreeMode(t.Context(), session, repo, false); err != nil {
+		t.Fatal(err)
+	}
+	run(false, "--cod=1", "--no-cass-context")
+	checkAgent(5, repo, false)
 }
 
 func TestAddPersistsAgentTypeAcrossWrapperTitleRewrite(t *testing.T) {

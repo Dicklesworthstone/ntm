@@ -255,6 +255,45 @@ func TestWorktreeLifecycle_PreflightProvisionResolveAndEnv(t *testing.T) {
 	if injected || envOverride != nil {
 		t.Fatalf("expected user override to suppress injection, got (%v, %v)", envOverride, injected)
 	}
+
+	// Keep a removed agent's branch without a corresponding live checkout.
+	// A new agent cannot reuse either this work or the first agent's checkout.
+	runGit("branch", "ntm/ori_wt_test/cod_2")
+	occupied, err := mgr.AgentBranchNames(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	index, name := NextWorktreeAgent("codex", 0, occupied)
+	if index != 3 || name != "cod_3" {
+		t.Fatalf("next agent = %d %q, occupied %v", index, name, occupied)
+	}
+	growth, created, err := ProvisionSpawnWorktrees(ctx, mgr, []string{name})
+	if err != nil || len(created) != 1 {
+		t.Fatalf("provision new agent: %v, %v", created, err)
+	}
+	dir, err := growth.ResolveLaunchDir(ctx, name)
+	if err != nil || dir != created[0] {
+		t.Fatalf("new agent launch directory %q: %v", dir, err)
+	}
+	for _, test := range []struct {
+		label, visible, mode, want string
+		isolated, bad              bool
+	}{
+		{"legacy controller", repo, "", repo, true, false},
+		{"unset option in ordinary session", nonGit, "", nonGit, false, false},
+		{"legacy single agent", dir, "", repo, true, false},
+		{"recorded single agent", dir, repo, repo, true, false},
+		{"shared with retained checkouts", repo, "shared", repo, false, false},
+		{"recorded project is unavailable", dir, nonGit, "", false, true},
+		{"unknown option", repo, "bad", "", false, true},
+	} {
+		t.Run(test.label, func(t *testing.T) {
+			got, isolated, err := resolveGrowthProject(ctx, test.visible, "ori_wt_test", test.mode)
+			if got != test.want || isolated != test.isolated || (err != nil) != test.bad {
+				t.Fatalf("growth project = %q isolated=%t err=%v", got, isolated, err)
+			}
+		})
+	}
 }
 
 func TestPersonaAndProfileSetResolution_SharedEngine(t *testing.T) {
