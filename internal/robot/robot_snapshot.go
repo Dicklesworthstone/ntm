@@ -312,27 +312,31 @@ func snapshotServiceFromPane(pane tmux.Pane) SnapshotService {
 
 // SnapshotAgent represents an agent in the snapshot
 type SnapshotAgent struct {
-	Pane             string   `json:"pane"`
-	Type             string   `json:"type"`              // claude, codex, antigravity, grok, gemini, or another supported type
-	Variant          string   `json:"variant,omitempty"` // Model alias or persona name
-	TypeConfidence   float64  `json:"type_confidence"`
-	TypeMethod       string   `json:"type_method"`
-	State            string   `json:"state"`
-	LastOutputAgeSec int      `json:"last_output_age_sec"`
-	OutputTailLines  int      `json:"output_tail_lines"`
-	ContextPercent   *float64 `json:"context_percent,omitempty"`
-	CurrentBead      *string  `json:"current_bead,omitempty"`
-	PendingMail      int      `json:"pending_mail"`
+	Pane                string   `json:"pane"`
+	Type                string   `json:"type"`              // claude, codex, antigravity, grok, gemini, or another supported type
+	Variant             string   `json:"variant,omitempty"` // Model alias or persona name
+	TypeConfidence      float64  `json:"type_confidence"`
+	TypeMethod          string   `json:"type_method"`
+	State               string   `json:"state"`
+	LastOutputAgeSec    int      `json:"last_output_age_sec"`
+	OutputTailLines     int      `json:"output_tail_lines"`
+	ContextPercent      *float64 `json:"context_percent,omitempty"`
+	CurrentBead         *string  `json:"current_bead,omitempty"`
+	PendingMail         int      `json:"pending_mail"`
+	PendingMailObserved bool     `json:"pending_mail_observed"`
 }
 
 // SnapshotAgentMail represents Agent Mail availability and inbox state.
 type SnapshotAgentMail struct {
-	Available    bool                              `json:"available"`
-	Reason       string                            `json:"reason,omitempty"`
-	Project      string                            `json:"project,omitempty"`
-	TotalUnread  int                               `json:"total_unread,omitempty"`
-	Agents       map[string]SnapshotAgentMailStats `json:"agents,omitempty"`
-	ThreadsKnown int                               `json:"threads_known,omitempty"`
+	Available     bool                              `json:"available"`
+	Reason        string                            `json:"reason,omitempty"`
+	Project       string                            `json:"project,omitempty"`
+	TotalUnread   int                               `json:"total_unread,omitempty"`
+	Agents        map[string]SnapshotAgentMailStats `json:"agents,omitempty"`
+	ThreadsKnown  int                               `json:"threads_known,omitempty"`
+	Complete      bool                              `json:"complete"`
+	LimitPerInbox int                               `json:"limit_per_inbox,omitempty"`
+	InboxErrors   map[string]string                 `json:"inbox_errors,omitempty"`
 }
 
 // SnapshotAgentMailStats holds per-agent inbox counts.
@@ -547,6 +551,7 @@ func GetSnapshotWithOptions(cfg *config.Config, opts PaginationOptions) (*Snapsh
 			if agentName, ok := agentMapping[pane.ID]; ok {
 				if stats, ok := mailStats[agentName]; ok {
 					agent.PendingMail = stats.Unread
+					agent.PendingMailObserved = true
 
 					// Update the mail summary with the pane ID
 					if output.AgentMail != nil && output.AgentMail.Agents != nil {
@@ -1152,6 +1157,7 @@ func buildProjectionBackedSnapshotSessions(store *state.Store, tmuxSessions []tm
 			if owner := paneOwners[key]; mailInProject && owner != "" && (agent.AgentMailName == "" || owner == agent.AgentMailName) {
 				stats := mail.Agents[owner]
 				snapshotAgent.PendingMail = stats.Unread
+				snapshotAgent.PendingMailObserved = true
 				stats.Pane = snapshotAgent.Pane
 				mail.Agents[owner] = stats
 			}

@@ -3857,15 +3857,17 @@ func TestProjectionSnapshotMailRequiresLiveProcessBinding(t *testing.T) {
 
 	pane := tmux.Pane{ID: "%42", PID: 701, WindowIndex: 0, Index: 1, Type: tmux.AgentClaude, NTMIndex: 1}
 	live := []tmux.Session{{Name: "alpha", Directory: tmpDir, Panes: []tmux.Pane{pane}}}
+	inboxUnread := 3
 	check := func(wantPane string, wantCount int) {
 		t.Helper()
-		mail := &SnapshotAgentMail{Agents: map[string]SnapshotAgentMailStats{"BlueLake": {Unread: 3}}}
+		mail := &SnapshotAgentMail{Agents: map[string]SnapshotAgentMailStats{"BlueLake": {Unread: inboxUnread}}}
 		sessions, err := buildProjectionBackedSnapshotSessions(store, live, tmpDir, mail)
 		if err != nil || len(sessions) == 0 || sessions[0].Name != "alpha" || len(sessions[0].Agents) != 1 {
 			t.Fatalf("projected sessions = %+v, %v", sessions, err)
 		}
 		stats := mail.Agents["BlueLake"]
-		if stats.Pane != wantPane || sessions[0].Agents[0].PendingMail != wantCount || stats.Unread != 3 {
+		agent := sessions[0].Agents[0]
+		if stats.Pane != wantPane || agent.PendingMail != wantCount || agent.PendingMailObserved != (wantPane != "") || stats.Unread != inboxUnread {
 			t.Fatalf("mail=%+v agent=%+v; want pane=%q count=%d", stats, sessions[0].Agents[0], wantPane, wantCount)
 		}
 	}
@@ -3877,6 +3879,9 @@ func TestProjectionSnapshotMailRequiresLiveProcessBinding(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("0.1", 3)
+	inboxUnread = 0
+	check("0.1", 0)
+	inboxUnread = 3
 	live[0].Panes[0].PID++
 	check("", 0)
 	live[0].Panes[0] = pane
@@ -6574,9 +6579,118 @@ func TestGetInboxTallyIgnoresReadMessages(t *testing.T) {
 	client := agentmail.NewClient(agentmail.WithBaseURL(server.URL + "/"))
 	ctx := context.Background()
 
-	tally := getInboxTally(ctx, client, "/data/projects/ntm", "BlueLake", 10)
+	tally, err := getInboxTally(ctx, client, "/data/projects/ntm", "BlueLake", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if tally.Total != 3 || tally.Unread != 2 || tally.Urgent != 1 || tally.PendingAck != 1 {
 		t.Fatalf("unexpected inbox tally: %+v", tally)
+	}
+}
+
+func TestRobotMailReportsInboxCoverage(t *testing.T) {
+	project := tempDirCanonical(t)
+	t.Chdir(project)
+	var broken, full atomic.Bool
+	broken.Store(true)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet {
+			fmt.Fprint(w, `{"status":"ok"}`)
+			return
+		}
+		var req struct {
+			ID     int
+			Method string
+			Params struct {
+				Name      string
+				URI       string
+				Arguments map[string]any
+			}
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			return
+		}
+		var result any
+		switch {
+		case req.Method == "resources/read":
+			body := "[]"
+			if strings.HasPrefix(req.Params.URI, "resource://agents/") {
+				body = `[{"name":"BlueLake","program":"codex"},{"name":"GreenTree","program":"codex"},{"name":"RedSky","program":"codex"}]`
+			}
+			result = map[string]any{"contents": []map[string]string{{"text": body}}}
+		case req.Params.Name == "ensure_project":
+			result = map[string]any{"id": 1, "slug": "project", "human_key": project}
+		case req.Params.Name == "fetch_inbox":
+			result = []agentmail.InboxMessage{}
+			switch req.Params.Arguments["agent_name"] {
+			case "BlueLake":
+				n := 1
+				if full.Load() {
+					n = int(req.Params.Arguments["limit"].(float64))
+				}
+				rows := make([]agentmail.InboxMessage, n)
+				for i := range rows {
+					rows[i] = agentmail.InboxMessage{ID: i + 1, AckRequired: true, Importance: "urgent"}
+				}
+				result = rows
+			case "RedSky":
+				if broken.Load() {
+					result = json.RawMessage(`[null]`)
+				}
+			}
+		default:
+			t.Errorf("unexpected request: %s %s", req.Method, req.Params.Name)
+			http.Error(w, "unexpected request", http.StatusBadRequest)
+			return
+		}
+		if err := json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result}); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer server.Close()
+	t.Setenv("AGENT_MAIL_URL", server.URL+"/")
+	read := func() *MailOutput {
+		t.Helper()
+		out, err := GetMail(MailOptions{ProjectKey: project})
+		if err != nil || out == nil {
+			t.Fatalf("GetMail = %+v, %v", out, err)
+		}
+		return out
+	}
+	out := read()
+	if out.Success || out.Messages.Complete || out.Messages.Unread != 1 || out.Messages.PendingAck != 1 || !strings.Contains(out.Error, "RedSky") {
+		t.Fatalf("mixed mailbox result = %+v", out)
+	}
+	byName := make(map[string]AgentMailAgent)
+	for _, a := range out.Agents {
+		byName[a.AgentName] = a
+	}
+	if !byName["GreenTree"].InboxObserved || byName["GreenTree"].UnreadCount != 0 || byName["RedSky"].InboxObserved || byName["RedSky"].InboxError == "" {
+		t.Fatalf("empty and unreadable recipients: %+v", byName)
+	}
+	summary, _, stats := fetchAgentMailData(project)
+	if summary == nil || summary.Complete || summary.InboxErrors["RedSky"] == "" || summary.TotalUnread != 1 {
+		t.Fatalf("snapshot after malformed inbox = %+v", summary)
+	}
+	if empty, ok := stats["GreenTree"]; !ok || empty.Unread != 0 {
+		t.Fatalf("successful empty inbox missing: %+v", stats)
+	}
+	if _, ok := stats["RedSky"]; ok {
+		t.Fatal("an invalid inbox would mark its pane as observed")
+	}
+	broken.Store(false)
+	if got := read(); !got.Success || !got.Messages.Complete {
+		t.Fatalf("short, successfully read inboxes marked incomplete: %+v", got)
+	}
+	full.Store(true)
+	if got := read(); !got.Success || got.Messages.Complete || got.Messages.Unread != got.Messages.LimitPerInbox || got.Messages.LimitPerInbox != 50 {
+		t.Fatalf("full page presented as complete history: %+v", got)
+	}
+	summary, _, _ = fetchAgentMailData(project)
+	if summary == nil || summary.Complete || summary.LimitPerInbox != 25 || summary.TotalUnread != 25 {
+		t.Fatalf("snapshot page coverage = %+v", summary)
 	}
 }
 

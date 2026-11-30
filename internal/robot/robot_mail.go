@@ -84,7 +84,8 @@ func GetMail(opts MailOptions) (*MailOutput, error) {
 		SessionAgent:  sessionAgent,
 		// Initialized here so the unavailable-server return below still carries
 		// the required agents array as [].
-		Agents: []AgentMailAgent{},
+		Agents:   []AgentMailAgent{},
+		Messages: AgentMailMessageCounts{LimitPerInbox: 50},
 	}
 
 	if !client.IsAvailable() {
@@ -102,22 +103,41 @@ func GetMail(opts MailOptions) (*MailOutput, error) {
 		return mailReadFailed(output, "list_agents", err), nil
 	}
 
-	agentByName := make(map[string]agentmail.Agent, len(agents))
-	inboxByName := make(map[string]inboxTally, len(agents))
+	agentByName := make(map[string]AgentMailAgent, len(agents))
+	output.Messages.Complete = true
+	var inboxErr error
+	failed := 0
 
 	// Gather per-agent mail counts (best-effort).
 	for _, a := range agents {
 		if a.Name == "HumanOverseer" {
 			continue
 		}
-		agentByName[a.Name] = a
-		tally := getInboxTally(ctx, client, projectKey, a.Name, 50)
-		inboxByName[a.Name] = tally
-
-		output.Messages.Total += tally.Total
-		output.Messages.Unread += tally.Unread
-		output.Messages.Urgent += tally.Urgent
-		output.Messages.PendingAck += tally.PendingAck
+		entry := AgentMailAgent{AgentName: a.Name, Program: a.Program, Model: a.Model, LastActiveTs: a.LastActiveTS.Time}
+		tally, err := getInboxTally(ctx, client, projectKey, a.Name, output.Messages.LimitPerInbox)
+		if err != nil {
+			failed++
+			entry.InboxError = err.Error()
+			output.Messages.Complete = false
+			if inboxErr == nil || agentmail.IsUnauthorized(err) {
+				inboxErr = fmt.Errorf("%s: %w", a.Name, err)
+			}
+		} else {
+			entry.InboxObserved = true
+			entry.UnreadCount = tally.Unread
+			entry.UrgentCount = tally.Urgent
+			output.Messages.Total += tally.Total
+			output.Messages.Unread += tally.Unread
+			output.Messages.Urgent += tally.Urgent
+			output.Messages.PendingAck += tally.PendingAck
+			if tally.Total == output.Messages.LimitPerInbox {
+				output.Messages.Complete = false
+			}
+		}
+		agentByName[a.Name] = entry
+	}
+	if inboxErr != nil {
+		mailReadFailed(output, fmt.Sprintf("fetch_inbox for %d recipient(s)", failed), inboxErr)
 	}
 
 	// Best-effort pane mapping when a session is provided and tmux is available.
@@ -145,18 +165,12 @@ func GetMail(opts MailOptions) (*MailOutput, error) {
 
 			for _, paneType := range paneTypes {
 				for _, pane := range paneInfos[paneType] {
-					entry := AgentMailAgent{Pane: pane.Label}
+					var entry AgentMailAgent
 					if agentName, ok := mapping[pane.Key]; ok {
 						assigned[agentName] = true
-						a := agentByName[agentName]
-						tally := inboxByName[agentName]
-						entry.AgentName = agentName
-						entry.Program = a.Program
-						entry.Model = a.Model
-						entry.UnreadCount = tally.Unread
-						entry.UrgentCount = tally.Urgent
-						entry.LastActiveTs = a.LastActiveTS.Time
+						entry = agentByName[agentName]
 					}
+					entry.Pane = pane.Label
 					output.Agents = append(output.Agents, entry)
 				}
 			}
@@ -169,15 +183,7 @@ func GetMail(opts MailOptions) (*MailOutput, error) {
 			if a.Name == "HumanOverseer" {
 				continue
 			}
-			tally := inboxByName[a.Name]
-			output.Agents = append(output.Agents, AgentMailAgent{
-				AgentName:    a.Name,
-				Program:      a.Program,
-				Model:        a.Model,
-				UnreadCount:  tally.Unread,
-				UrgentCount:  tally.Urgent,
-				LastActiveTs: a.LastActiveTS.Time,
-			})
+			output.Agents = append(output.Agents, agentByName[a.Name])
 		}
 	} else {
 		// Include any registered agents that we couldn't map to panes.
@@ -185,18 +191,10 @@ func GetMail(opts MailOptions) (*MailOutput, error) {
 			if a.Name == "HumanOverseer" {
 				continue
 			}
-			if a.Program == "ntm" || assigned[a.Name] {
+			if (a.Program == "ntm" && agentByName[a.Name].InboxError == "") || assigned[a.Name] {
 				continue
 			}
-			tally := inboxByName[a.Name]
-			output.UnmappedAgents = append(output.UnmappedAgents, AgentMailAgent{
-				AgentName:    a.Name,
-				Program:      a.Program,
-				Model:        a.Model,
-				UnreadCount:  tally.Unread,
-				UrgentCount:  tally.Urgent,
-				LastActiveTs: a.LastActiveTS.Time,
-			})
+			output.UnmappedAgents = append(output.UnmappedAgents, agentByName[a.Name])
 		}
 	}
 
@@ -237,20 +235,24 @@ func PrintMail(sessionName, projectKey string) error {
 
 // AgentMailAgent is a per-agent view for --robot-mail.
 type AgentMailAgent struct {
-	Pane         string    `json:"pane,omitempty"`
-	AgentName    string    `json:"agent_name,omitempty"`
-	Program      string    `json:"program,omitempty"`
-	Model        string    `json:"model,omitempty"`
-	UnreadCount  int       `json:"unread_count,omitempty"`
-	UrgentCount  int       `json:"urgent_count,omitempty"`
-	LastActiveTs time.Time `json:"last_active_ts,omitempty"`
+	Pane          string    `json:"pane,omitempty"`
+	AgentName     string    `json:"agent_name,omitempty"`
+	Program       string    `json:"program,omitempty"`
+	Model         string    `json:"model,omitempty"`
+	UnreadCount   int       `json:"unread_count,omitempty"`
+	UrgentCount   int       `json:"urgent_count,omitempty"`
+	InboxObserved bool      `json:"inbox_observed"`
+	InboxError    string    `json:"inbox_error,omitempty"`
+	LastActiveTs  time.Time `json:"last_active_ts,omitempty"`
 }
 
 type AgentMailMessageCounts struct {
-	Total      int `json:"total"`
-	Unread     int `json:"unread"`
-	Urgent     int `json:"urgent"`
-	PendingAck int `json:"pending_ack"`
+	Total         int  `json:"total"`
+	Unread        int  `json:"unread"`
+	Urgent        int  `json:"urgent"`
+	PendingAck    int  `json:"pending_ack"`
+	Complete      bool `json:"complete"`
+	LimitPerInbox int  `json:"limit_per_inbox"`
 }
 
 type AgentMailReservation struct {
@@ -274,17 +276,34 @@ type inboxTally struct {
 	PendingAck int
 }
 
-func getInboxTally(ctx context.Context, client *agentmail.Client, projectKey, agentName string, limit int) inboxTally {
-	opts := agentmail.FetchInboxOptions{
+func readRobotInboxPage(ctx context.Context, client *agentmail.Client, projectKey, agentName string, limit int) ([]agentmail.InboxMessage, error) {
+	msgs, err := client.FetchInbox(ctx, agentmail.FetchInboxOptions{
 		ProjectKey:    projectKey,
 		AgentName:     agentName,
 		UrgentOnly:    false,
 		Limit:         limit,
 		IncludeBodies: false,
-	}
-	msgs, err := client.FetchInbox(ctx, opts)
+	})
 	if err != nil {
-		return inboxTally{}
+		return nil, err
+	}
+	if len(msgs) > limit {
+		return nil, fmt.Errorf("inbox returned %d messages for a limit of %d", len(msgs), limit)
+	}
+	seen := make(map[int]bool, len(msgs))
+	for i, msg := range msgs {
+		if msg.ID <= 0 || seen[msg.ID] {
+			return nil, fmt.Errorf("inbox entry %d has missing or repeated message ID %d", i+1, msg.ID)
+		}
+		seen[msg.ID] = true
+	}
+	return msgs, nil
+}
+
+func getInboxTally(ctx context.Context, client *agentmail.Client, projectKey, agentName string, limit int) (inboxTally, error) {
+	msgs, err := readRobotInboxPage(ctx, client, projectKey, agentName, limit)
+	if err != nil {
+		return inboxTally{}, err
 	}
 
 	tally := inboxTally{Total: len(msgs)}
@@ -300,7 +319,7 @@ func getInboxTally(ctx context.Context, client *agentmail.Client, projectKey, ag
 			tally.Urgent++
 		}
 	}
-	return tally
+	return tally, nil
 }
 
 type ntmPaneInfo struct {
@@ -667,9 +686,11 @@ func fetchAgentMailDataContext(parent context.Context, projectKey string) (*Snap
 	}
 
 	summary := &SnapshotAgentMail{
-		Available: true,
-		Project:   projectKey,
-		Agents:    make(map[string]SnapshotAgentMailStats),
+		Available:     true,
+		Project:       projectKey,
+		Agents:        make(map[string]SnapshotAgentMailStats),
+		Complete:      true,
+		LimitPerInbox: 25,
 	}
 	statsMap := make(map[string]SnapshotAgentMailStats)
 
@@ -678,19 +699,23 @@ func fetchAgentMailDataContext(parent context.Context, projectKey string) (*Snap
 	// Totals are explicitly marked partial when identities are excluded.
 	selected, excluded := agentmail.StatusInboxAgents(agents, time.Now())
 	if excluded > 0 {
+		summary.Complete = false
 		summary.Reason = fmt.Sprintf("agent mail inbox summary scoped to %d of %d registered agents",
 			len(selected), len(selected)+excluded)
 	}
 	threadSet := make(map[string]struct{})
 	for _, agent := range selected {
-		inbox, err := client.FetchInbox(ctx, agentmail.FetchInboxOptions{
-			ProjectKey:    projectKey,
-			AgentName:     agent.Name,
-			Limit:         25,
-			IncludeBodies: false,
-		})
+		inbox, err := readRobotInboxPage(ctx, client, projectKey, agent.Name, summary.LimitPerInbox)
 		if err != nil {
+			summary.Complete = false
+			if summary.InboxErrors == nil {
+				summary.InboxErrors = make(map[string]string)
+			}
+			summary.InboxErrors[agent.Name] = err.Error()
 			continue
+		}
+		if len(inbox) == summary.LimitPerInbox {
+			summary.Complete = false
 		}
 		unread := 0
 		pendingAck := 0
