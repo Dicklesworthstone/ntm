@@ -1631,12 +1631,14 @@ sleep 30 & wait $!
 }
 
 func TestControlledPipelineNestedWaitNoneSurvivesContainerCompletion(t *testing.T) {
+	t.Parallel()
 	for _, shape := range []string{"parallel", "foreach", "foreach_in_parallel", "parallel_in_foreach", "post_pipeline"} {
 		for _, resume := range []bool{false, true} {
 			if shape == "post_pipeline" && resume {
 				continue // The failed prelude intentionally runs post hooks too.
 			}
 			t.Run(fmt.Sprintf("%s/resume_%t", shape, resume), func(t *testing.T) {
+				t.Parallel()
 				root := t.TempDir()
 				workflow := nestedWaitNoneWorkflow(t, root, shape)
 				cfg := DefaultExecutorConfig("nested-sidecar")
@@ -2250,10 +2252,12 @@ func awaitNestedWaitNoneReceipt(t *testing.T, root, runID, status string) Comman
 }
 
 func TestControlledPipelineSuccessHooksPreserveUncertainRecovery(t *testing.T) {
+	t.Parallel()
 	requireCommandPIDFDObservation(t)
 	for _, selector := range []bool{false, true} {
 		for _, shape := range []string{"direct", "foreach_parent", "parallel_hook", "round_hook"} {
 			t.Run(fmt.Sprintf("%s/selector_%t", shape, selector), func(t *testing.T) {
+				t.Parallel()
 				root := t.TempDir()
 				source := "printf '%s' \"$$\" > uncertain.pid; " +
 					"while [ ! -f source.release ]; do sleep 0.01; done; " +

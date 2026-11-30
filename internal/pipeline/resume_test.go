@@ -146,6 +146,7 @@ func TestSelectorOperatorRecoveryAdmissionRefusalsPreserveCheckpoint(t *testing.
 	t.Parallel()
 	for _, scenario := range []string{"active owner", "cancelled", "stale token", "empty reason", "invalid reason", "negative exit", "large exit", "capture cap", "absolute cap", "workflow cap", "legacy", "future journal", "missing journal version", "future start", "future cleanup", "definition", "missing receipt", "completed run", "completed selector", "skipped selector", "branch admission", "iteration admission", "body evidence", "completed container", "completed iteration", "on_cancel", "post"} {
 		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
 			layout := "direct"
 			if scenario == "completed container" || scenario == "completed iteration" {
 				layout = "foreach"
@@ -254,6 +255,7 @@ func TestSelectorOperatorRecoveryCorruptDecisionCannotResumeOrReset(t *testing.T
 	t.Parallel()
 	for _, change := range []string{"output", "output hash", "exit", "reason", "resolved time", "decision hash", "receipt token", "original status", "pid", "start", "cleanup error", "invocation", "definition", "capture limit", "journal version", "session", "workflow snapshot", "native status"} {
 		t.Run(change, func(t *testing.T) {
+			t.Parallel()
 			cfg, workflow, prior, id := selectorRecoveryIntentFixture(t, "direct")
 			token, err := commandEvaluationReceiptToken(prior, prior.CommandEvaluations[id])
 			if err != nil {
