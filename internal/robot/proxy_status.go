@@ -133,6 +133,8 @@ func buildProxyStatusInfo(status *tools.ProxyStatus, availability *tools.ProxyAv
 	return info
 }
 
+const maxPlaceholderProxyRoutes = 1024
+
 func buildProxyRouteInfos(status *tools.ProxyStatus) []ProxyRouteInfo {
 	if status == nil {
 		return nil
@@ -158,7 +160,6 @@ func buildProxyRouteInfos(status *tools.ProxyStatus) []ProxyRouteInfo {
 
 	// Preserve count information even when route details are unavailable,
 	// capped against malformed/hostile external JSON payloads.
-	const maxPlaceholderProxyRoutes = 1024
 	n := status.Routes
 	if n > maxPlaceholderProxyRoutes {
 		n = maxPlaceholderProxyRoutes
