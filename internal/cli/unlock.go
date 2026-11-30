@@ -3,11 +3,16 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
+
+	"github.com/Dicklesworthstone/ntm/internal/agentmail"
 )
 
 func newUnlockCmd() *cobra.Command {
@@ -24,9 +29,10 @@ Without patterns, you must use --all to release all reservations.
 
 When --pane and --task-id are supplied, the JSON envelope includes a
 ReleaseReceipt block — the unlock-side mirror of the dispatch receipt
-emitted by ` + "`ntm assign`" + ` (ntm#128/#129). Wrappers can drop their
-parallel release ledger because the envelope itself proves which pane
-released which path for which task.
+emitted by ` + "`ntm assign`" + ` (ntm#128/#129). For named paths NTM
+checks the session agent's exact reservation patterns before and after
+release. A retry with no matching reservations reports already_released.
+Pane and task identify the caller's work item in the receipt.
 
 Examples:
   ntm unlock myproject "src/api/**"       # Release specific pattern
@@ -83,12 +89,21 @@ type ReleaseReceipt struct {
 // (wrappers can match on Reason rather than grepping prose).
 type ReleaseConflict struct {
 	Owner  string `json:"owner,omitempty"`
+	Path   string `json:"path,omitempty"`
 	Reason string `json:"reason"`
+}
+
+func (c *ReleaseConflict) Error() string {
+	return fmt.Sprintf("reservation %q held by %s: %s", c.Path, c.Owner, c.Reason)
 }
 
 func runUnlock(ctx context.Context, session string, patterns []string, all bool, paneIdx int, taskID string) error {
 	if len(patterns) == 0 && !all {
 		return fmt.Errorf("specify patterns to release or use --all")
+	}
+
+	if len(patterns) > 0 && all {
+		return fmt.Errorf("use either specific patterns or --all")
 	}
 
 	session, projectKey, err := resolveAgentMailScope(ctx, session)
@@ -133,41 +148,37 @@ func runUnlock(ctx context.Context, session string, patterns []string, all bool,
 	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
-	var pathsToRelease []string
-	if !all {
-		pathsToRelease = patterns
-	}
-
-	releaseResult, err := client.ReleaseReservations(reqCtx, projectKey, sessionAgent.AgentName, pathsToRelease, nil)
-	result := UnlockResult{Session: session, Agent: sessionAgent.AgentName}
-	if releaseResult != nil && releaseResult.ReleasedAt != nil {
-		t := releaseResult.ReleasedAt.Time
-		result.ReleasedAt = &t
-	}
-
-	if err != nil {
-		result.Success = false
-		result.Error = err.Error()
+	wantReceipt := paneIdx >= 0 && taskID != ""
+	var releaseResult *agentmail.ReleaseReservationsResult
+	if wantReceipt && !all {
+		releaseResult, err = releasePathsForReceipt(reqCtx, client, projectKey, sessionAgent.AgentName, patterns)
 	} else {
-		if releaseResult == nil {
-			result.Success = false
-			result.Error = "release returned no result"
-		} else {
-			result.Released = releaseResult.Released
-			if !all && result.Released == 0 {
-				result.Success = false
-				result.Error = fmt.Sprintf("released 0 reservations for %d requested pattern(s)", len(patterns))
-			} else {
-				result.Success = true
-			}
+		releaseResult, err = client.ReleaseReservations(reqCtx, projectKey, sessionAgent.AgentName, patterns, nil)
+	}
+	result := UnlockResult{Session: session, Agent: sessionAgent.AgentName}
+	if releaseResult != nil {
+		result.Released = releaseResult.Released
+		if releaseResult.ReleasedAt != nil {
+			t := releaseResult.ReleasedAt.Time
+			result.ReleasedAt = &t
 		}
+	}
+	switch {
+	case err != nil:
+		result.Error = err.Error()
+	case releaseResult == nil:
+		result.Error = "release returned no result"
+	case !all && !wantReceipt && result.Released == 0:
+		result.Error = fmt.Sprintf("released 0 reservations for %d requested pattern(s)", len(patterns))
+	default:
+		result.Success = true
 	}
 
 	// Populate the release receipt when the caller supplied the
 	// pane+task-id pair (ntm#129). Idempotency: when result.Released==0
 	// but no error occurred, treat as "already released" so wrappers
 	// can distinguish from genuine failures.
-	if paneIdx >= 0 && taskID != "" {
+	if wantReceipt {
 		ts := time.Now().UTC().Format(time.RFC3339Nano)
 		if result.ReleasedAt != nil {
 			ts = result.ReleasedAt.UTC().Format(time.RFC3339Nano)
@@ -184,11 +195,8 @@ func runUnlock(ctx context.Context, session string, patterns []string, all bool,
 		if !receipt.Released && result.Error == "" {
 			receipt.AlreadyReleased = true
 		}
-		// Surface ownership conflicts in structured form — match the
-		// common "owned by X" / "session mismatch" prose patterns.
-		if err != nil {
-			receipt.Conflict = &ReleaseConflict{Reason: err.Error()}
-		}
+		// Transport and readback failures are errors, not ownership conflicts.
+		errors.As(err, &receipt.Conflict)
 		result.Receipt = receipt
 	}
 
@@ -224,4 +232,105 @@ func runUnlock(ctx context.Context, session string, patterns []string, all bool,
 		return fmt.Errorf("%s", result.Error)
 	}
 	return fmt.Errorf("unlock failed")
+}
+
+// receiptPatternKey compares the project-relative spelling used by Agent
+// Mail with absolute and ./-prefixed spellings used by older servers and
+// wrappers. Refuse ambiguous inputs instead of certifying they are absent.
+func receiptPatternKey(projectKey, raw string) (string, error) {
+	pattern := filepath.ToSlash(raw)
+	if pattern == "" || strings.TrimSpace(pattern) != pattern || strings.ContainsRune(pattern, 0) ||
+		strings.Contains(pattern, "\\") || pattern == "~" || strings.HasPrefix(pattern, "~/") ||
+		strings.Contains("/"+pattern+"/", "/../") {
+		return "", fmt.Errorf("cannot verify reservation pattern %q; use a project-relative pattern without parent traversal", raw)
+	}
+	key := locksComparableReservationPath(pattern, projectKey)
+	if key == "." || key == "" || filepath.IsAbs(key) || filepath.VolumeName(key) != "" ||
+		(len(key) >= 2 && key[1] == ':') {
+		return "", fmt.Errorf("reservation pattern %q must identify a path within project %q", raw, projectKey)
+	}
+	return key, nil
+}
+
+// releasePathsForReceipt binds a release to the observed lease IDs. A newer
+// lease acquired between inspection and release must survive that mutation.
+func releasePathsForReceipt(ctx context.Context, client *agentmail.Client, projectKey, agent string, patterns []string) (*agentmail.ReleaseReservationsResult, error) {
+	wanted := make(map[string]bool, len(patterns))
+	keys := make([]string, 0, len(patterns))
+	for _, pattern := range patterns {
+		key, err := receiptPatternKey(projectKey, pattern)
+		if err != nil {
+			return nil, err
+		}
+		wanted[key] = true
+		keys = append(keys, key)
+	}
+	active, err := client.ReadActiveReservations(ctx, projectKey)
+	if err != nil {
+		return nil, fmt.Errorf("inspect reservations before release: %w", err)
+	}
+	owned := make(map[string]bool)
+	other := make(map[string]string)
+	var ids []int
+	spellings := make(map[string]string)
+	for _, r := range active {
+		if r.ReleasedTS != nil {
+			continue
+		}
+		key, err := receiptPatternKey(projectKey, r.PathPattern)
+		if err != nil {
+			return nil, err
+		}
+		if !wanted[key] {
+			continue
+		}
+		if prior, ok := spellings[key]; ok && prior != r.PathPattern {
+			return nil, fmt.Errorf("ambiguous reservation spellings %q and %q", prior, r.PathPattern)
+		}
+		spellings[key] = r.PathPattern
+		if r.AgentName == agent {
+			ids = append(ids, r.ID)
+			owned[key] = true
+		} else {
+			other[key] = r.AgentName
+		}
+	}
+	for _, pattern := range keys {
+		if !owned[pattern] && other[pattern] != "" {
+			return nil, &ReleaseConflict{Path: pattern, Owner: other[pattern], Reason: "owner_mismatch"}
+		}
+	}
+	if len(ids) == 0 {
+		return &agentmail.ReleaseReservationsResult{}, nil
+	}
+	result, err := client.ReleaseReservations(ctx, projectKey, agent, nil, ids)
+	if err != nil {
+		return result, err
+	}
+	if result == nil || result.Released < 0 || result.Released > len(ids) {
+		return nil, fmt.Errorf("invalid release count for %d observed reservations", len(ids))
+	}
+	active, err = client.ReadActiveReservations(ctx, projectKey)
+	if err != nil {
+		return result, fmt.Errorf("verify reservation release: %w", err)
+	}
+	for _, r := range active {
+		if r.ReleasedTS != nil {
+			continue
+		}
+		key, keyErr := receiptPatternKey(projectKey, r.PathPattern)
+		if keyErr != nil {
+			return result, keyErr
+		}
+		if !wanted[key] {
+			continue
+		}
+		if r.AgentName == agent {
+			return result, &ReleaseConflict{Path: r.PathPattern, Owner: agent, Reason: "still_reserved"}
+		}
+		if !owned[key] {
+			return result, &ReleaseConflict{Path: r.PathPattern, Owner: r.AgentName, Reason: "owner_mismatch"}
+		}
+	}
+	return result, nil
 }

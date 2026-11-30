@@ -2242,6 +2242,74 @@ func TestRunUnlockErrorsOnZeroSpecificRelease(t *testing.T) {
 	}
 }
 
+func TestUnlockPathReceiptVerifiesOwnershipAndIdempotence(t *testing.T) {
+	resetFlags()
+	isolateSessionAgentStorage(t)
+	isolateOverseerSessionProbe(t)
+	const session, agent = "unlock-receipt", "BlueLake"
+	project := GetProjectRoot()
+	saveSessionAgentForTest(t, session, project, agent)
+	stub := newMailStub(t, nil)
+	defer stub.Close()
+	t.Setenv("AGENT_MAIL_URL", stub.server.URL+"/")
+	jsonOutput = true
+	t.Cleanup(func() { jsonOutput = false })
+
+	lease := func(id int, owner, path string) agentmail.FileReservation {
+		return agentmail.FileReservation{
+			ID: id, ProjectID: 1, AgentName: owner, PathPattern: path,
+			ExpiresTS: agentmail.FlexTime{Time: time.Now().Add(time.Hour)},
+		}
+	}
+	unlock := func(paths ...string) (UnlockResult, error) {
+		t.Helper()
+		cmd := newUnlockCmd()
+		cmd.SilenceErrors, cmd.SilenceUsage = true, true
+		cmd.SetArgs(append([]string{session, "--pane=2", "--task-id=bd-123"}, paths...))
+		out, err := captureStdout(t, func() error { return cmd.ExecuteContext(t.Context()) })
+		var result UnlockResult
+		if decodeErr := json.Unmarshal([]byte(out), &result); decodeErr != nil || result.Receipt == nil {
+			t.Fatalf("unlock receipt: %v, output %q, command error %v", decodeErr, out, err)
+		}
+		return result, err
+	}
+	stub.reservations = []agentmail.FileReservation{lease(10, agent, "./pkg/a.go"), lease(11, "RedOak", "pkg/b.go")}
+	result, err := unlock("./pkg/a.go", filepath.Join(project, "pkg", "b.go"))
+	if err == nil || result.Success || result.Receipt.Conflict == nil || result.Receipt.Conflict.Owner != "RedOak" ||
+		result.Receipt.Conflict.Path != "pkg/b.go" || len(stub.releaseCalls) != 0 {
+		t.Fatalf("conflicting batch: result=%+v receipt=%+v calls=%v err=%v", result, result.Receipt, stub.releaseCalls, err)
+	}
+
+	result, err = unlock(filepath.Join(project, "pkg", "a.go"), "already-gone.go")
+	if err != nil || !result.Success || !result.Receipt.Released || result.Receipt.ReleaseCount != 1 ||
+		result.Receipt.Pane != 2 || result.Receipt.TaskID != "bd-123" || len(stub.releaseCalls) != 1 ||
+		!slices.Equal(stub.releaseCalls[0].IDs, []int{10}) || len(stub.releaseCalls[0].Paths) != 0 {
+		t.Fatalf("release: result=%+v receipt=%+v calls=%v err=%v", result, result.Receipt, stub.releaseCalls, err)
+	}
+	result, err = unlock("pkg/a.go", "already-gone.go")
+	if err != nil || !result.Success || result.Receipt.Released || !result.Receipt.AlreadyReleased ||
+		result.Receipt.ReleaseCount != 0 || len(stub.releaseCalls) != 1 || len(stub.reservations) != 1 || stub.reservations[0].ID != 11 {
+		t.Fatalf("retry: result=%+v receipt=%+v calls=%v leases=%+v err=%v", result, result.Receipt, stub.releaseCalls, stub.reservations, err)
+	}
+
+	for _, invalid := range []string{"../escape.go", "pkg/../a.go", project, filepath.Join(filepath.Dir(project), "outside.go")} {
+		result, err = unlock(invalid)
+		if err == nil || result.Success || result.Receipt.AlreadyReleased || len(stub.releaseCalls) != 1 {
+			t.Fatalf("invalid pattern %q: result=%+v receipt=%+v err=%v", invalid, result, result.Receipt, err)
+		}
+	}
+
+	// A positive aggregate count cannot attest that every requested path
+	// was released. Preserve the count and report the remaining owner.
+	stub.keepOnRelease = true
+	stub.reservations = []agentmail.FileReservation{lease(12, agent, "pkg/c.go"), lease(13, agent, "pkg/d.go")}
+	result, err = unlock("pkg/c.go", "pkg/d.go")
+	if err == nil || result.Success || result.Receipt.Released || result.Receipt.AlreadyReleased ||
+		result.Receipt.ReleaseCount != 1 || result.Receipt.Conflict == nil || result.Receipt.Conflict.Reason != "still_reserved" {
+		t.Fatalf("incomplete release: result=%+v receipt=%+v err=%v", result, result.Receipt, err)
+	}
+}
+
 func TestRunRenewLocksUsesProjectRootFromSubdir(t *testing.T) {
 	resetFlags()
 	isolateSessionAgentStorage(t)
