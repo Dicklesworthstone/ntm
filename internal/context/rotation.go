@@ -1084,12 +1084,15 @@ func (s *DefaultPaneSpawner) DeliverHandoffContext(ctx stdcontext.Context, sessi
 	// Persisting the send boundary can wait for filesystem ownership. Recheck
 	// the exact process and quarantine after that wait, immediately before the
 	// irreversible input operation.
-	latestBeforeSend, err := currentRotationPane(deliveryCtx, session, replacement, tmux.GetPanesContext)
+	current, screen, err := observeRotationPane(deliveryCtx, session, replacement)
 	if err != nil {
 		return err
 	}
-	if !rotationProcessRunning(latestBeforeSend) {
+	if !rotationProcessRunning(current) {
 		return errors.New("replacement agent exited before handoff submission")
+	}
+	if ok, reason := rotationPromptReady(screen, current); !ok {
+		return fmt.Errorf("replacement no longer ready for handoff: %s", reason)
 	}
 	submitted = true
 	if err := tmux.DefaultClient.SendBufferContext(deliveryCtx, ready.ID, prompt, true); err != nil {
@@ -1150,9 +1153,46 @@ func (s *DefaultPaneSpawner) DeliverHandoffContext(ctx stdcontext.Context, sessi
 	return nil
 }
 
+// The capture can block or cross a respawn or resize. Interpret the footer
+// only if both topology reads identify the same process and terminal geometry.
+func observeRotationPane(ctx stdcontext.Context, session string, expected tmux.Pane) (tmux.Pane, string, error) {
+	before, err := currentRotationPane(ctx, session, expected, tmux.GetPanesContext)
+	if err != nil {
+		return tmux.Pane{}, "", err
+	}
+	screen, err := tmux.CapturePaneVisibleContext(ctx, before.ID)
+	if err != nil {
+		return tmux.Pane{}, "", err
+	}
+	current, err := currentRotationPane(ctx, session, expected, tmux.GetPanesContext)
+	if err != nil {
+		return tmux.Pane{}, "", err
+	}
+	if before.Width != current.Width || before.Height != current.Height || before.Command != current.Command {
+		return tmux.Pane{}, "", errors.New("rotation pane changed during capture")
+	}
+	return current, screen, nil
+}
+
+func verifyRotationPaneHasNoJobs(ctx stdcontext.Context, session string, expected tmux.Pane) error {
+	pane, screen, err := observeRotationPane(ctx, session, expected)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(screen) == "" && rotationProcessRunning(pane) {
+		return errors.New("running agent has no observable screen")
+	}
+	if jobs := agent.BackgroundJobCount(screen, pane.Type, pane.Width); jobs > 0 {
+		return fmt.Errorf("pane %s still owns %d background jobs", pane.ID, jobs)
+	}
+	return nil
+}
+
+var errRotationRetirementDeferred = errors.New("rotation retirement deferred")
+
 func (s *DefaultPaneSpawner) KillRotationPaneContext(ctx stdcontext.Context, session string, pane tmux.Pane) error {
-	if _, err := currentRotationPane(ctx, session, pane, tmux.GetPanesContext); err != nil {
-		return fmt.Errorf("preserving pane whose identity cannot be verified: %w", err)
+	if err := verifyRotationPaneHasNoJobs(ctx, session, pane); err != nil {
+		return fmt.Errorf("%w: %w", errRotationRetirementDeferred, err)
 	}
 	return tmux.KillPaneContext(ctx, pane.ID)
 }
@@ -2040,8 +2080,8 @@ func (o *rotationOwnership) finish(ctx stdcontext.Context, lifecycle rotationPan
 		return "", errors.New("replacement is no longer a running agent")
 	}
 	if o.receipt.Phase == rotationHandoffAccepted {
-		if _, err := currentRotationPane(ctx, o.pending.SessionName, o.receipt.Source, tmux.GetPanesContext); err != nil {
-			return "", fmt.Errorf("source ownership changed before continuation committed: %w", err)
+		if err := verifyRotationPaneHasNoJobs(ctx, o.pending.SessionName, o.receipt.Source); err != nil {
+			return "", fmt.Errorf("cannot transfer original pane ownership: %w", err)
 		}
 	}
 	if o.receipt.SessionIdentity != "" {
@@ -2101,6 +2141,11 @@ func (o *rotationOwnership) finish(ctx stdcontext.Context, lifecycle rotationPan
 	}
 	if _, err := findLiveAgentPane(panes, "", o.receipt.Source.ID); err == nil {
 		if err := lifecycle.KillRotationPaneContext(ctx, o.pending.SessionName, o.receipt.Source); err != nil {
+			if errors.Is(err, errRotationRetirementDeferred) {
+				// Leave the accepted handoff at ownership_committed. Once the
+				// original jobs finish, retry retires it without resending work.
+				return "", err
+			}
 			warning = fmt.Sprintf("warning: original pane remains fenced because retirement failed: %v", err)
 		}
 	}
