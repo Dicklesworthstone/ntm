@@ -145,6 +145,9 @@ type bufferedAttentionFrame struct {
 	cursor int64
 	topic  string
 	data   []byte
+	// event is used only to select an authorized route. Delivery always uses
+	// the frozen JSON bytes, never marshals the original payload again.
+	event robot.AttentionEvent
 }
 
 // WSClient represents a connected WebSocket client.
@@ -1657,17 +1660,14 @@ func (c *WSClient) handleAttentionSubscribeWithFeed(feed attentionStreamFeed, ms
 				if frame.cursor <= sub.Cursor {
 					continue
 				}
-				// Topics can be removed while replay is serialized. A buffered
-				// frame must retain an authorized route at delivery time; both
-				// wildcard spellings use the canonical "attention" route.
-				routeActive := len(sub.topics) == 0 && frame.topic == "attention"
-				for _, topic := range sub.topics {
-					if topic == frame.topic || (frame.topic == "attention" && topic == "attention:*") {
-						routeActive = true
-						break
-					}
+				// Removing one overlapping route must not discard an event
+				// still covered by another subscribed session or wildcard.
+				routed, err := c.routeAttentionFrame(&frame, sub)
+				if err != nil {
+					sub.Active = false
+					break
 				}
-				if !routeActive {
+				if !routed {
 					continue
 				}
 				if c.trySend(frame.data, nil) {
@@ -1898,6 +1898,54 @@ func (sub WSAttentionSub) attentionTopic(event robot.AttentionEvent) string {
 	return ""
 }
 
+// routeAttentionFrame rechecks topic coverage while attentionSubMu is held.
+// The selected route can disappear while serialization is outside the lock or
+// while a live frame waits behind replay. Retained overlapping subscriptions
+// still authorize delivery; losing every matching route does not.
+//
+// Rerouting rewrites the frozen envelope, preserving exact JSON numbers and
+// avoiding a second call to any custom payload marshaler. A different route is
+// checked against the current redaction policy before it becomes observable.
+func (c *WSClient) routeAttentionFrame(frame *bufferedAttentionFrame, sub *WSAttentionSub) (bool, error) {
+	topic := sub.attentionTopic(frame.event)
+	if topic == "" {
+		return false, nil
+	}
+	if topic == frame.topic {
+		return true, nil
+	}
+
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(frame.data, &fields); err != nil {
+		return false, errors.New("cannot decode attention event envelope")
+	}
+	var eventType string
+	if err := json.Unmarshal(fields["event_type"], &eventType); err != nil {
+		return false, errors.New("cannot decode attention event type")
+	}
+	rerouted := &WSEvent{Topic: topic, EventType: eventType, Data: fields["data"]}
+	if c.hub != nil {
+		if err := c.hub.redactEvent(rerouted); err != nil {
+			return false, err
+		}
+	}
+	encodedTopic, err := json.Marshal(topic)
+	if err != nil {
+		return false, errors.New("cannot encode attention event route")
+	}
+	encodedData, err := json.Marshal(rerouted.Data)
+	if err != nil {
+		return false, errors.New("cannot encode rerouted attention event data")
+	}
+	fields["topic"], fields["data"] = encodedTopic, encodedData
+	data, err := json.Marshal(fields)
+	if err != nil {
+		return false, errors.New("cannot encode rerouted attention event envelope")
+	}
+	frame.topic, frame.data = topic, data
+	return true, nil
+}
+
 // deliverAttentionEvent delivers a single attention event to the client.
 // matchesAttentionSub applies topic, session, profile, category, actionability,
 // and operator muted/snoozed exclusion filters consistently for both replay and
@@ -2053,7 +2101,7 @@ func (c *WSClient) deliverAttentionEvent(event robot.AttentionEvent, expected *W
 			// feed callback; an in-flight callback for a replaced subscription
 			// must not stop the new one.
 			c.attentionSubMu.Lock()
-			current := c.attentionSub == expected && expected.Active && expected.attentionTopic(event) == topic
+			current := c.attentionSub == expected && expected.Active && expected.attentionTopic(event) != ""
 			if current {
 				expected.Active = false
 				if !c.sendError("", "REDACTION_FAILED", "attention event could not be disclosed safely; resynchronize the subscription") {
@@ -2073,25 +2121,35 @@ func (c *WSClient) deliverAttentionEvent(event robot.AttentionEvent, expected *W
 	// invalidated the snapshot. Sending and committing the cursor must be one
 	// operation with respect to those changes.
 	c.attentionSubMu.Lock()
-	if c.attentionSub != expected || !expected.Active || event.Cursor <= expected.Cursor || expected.attentionTopic(event) != topic {
+	if c.attentionSub != expected || !expected.Active || event.Cursor <= expected.Cursor {
+		c.attentionSubMu.Unlock()
+		return
+	}
+	frame := bufferedAttentionFrame{cursor: event.Cursor, topic: topic, data: data, event: event}
+	routed, err := c.routeAttentionFrame(&frame, expected)
+	if err != nil {
+		expected.Active = false
+		if !c.sendError("", "REDACTION_FAILED", "attention event could not be disclosed safely; resynchronize the subscription") {
+			c.stopAttentionOnOverflow(expected)
+		}
+		c.attentionSubMu.Unlock()
+		return
+	}
+	if !routed {
 		c.attentionSubMu.Unlock()
 		return
 	}
 	if expected.replaying {
 		const maxPendingLiveEvents = 4096
 		if len(expected.pendingLive) < maxPendingLiveEvents {
-			expected.pendingLive = append(expected.pendingLive, bufferedAttentionFrame{
-				cursor: event.Cursor,
-				topic:  topic,
-				data:   data,
-			})
+			expected.pendingLive = append(expected.pendingLive, frame)
 		} else {
 			c.stopAttentionOnOverflow(expected)
 		}
 		c.attentionSubMu.Unlock()
 		return
 	}
-	sent := c.trySend(data, nil)
+	sent := c.trySend(frame.data, nil)
 	if sent {
 		expected.Cursor = event.Cursor
 		expected.EventCount++
@@ -2185,11 +2243,18 @@ func (c *WSClient) deliverAttentionReplay(events []robot.AttentionEvent, topics 
 			}
 			return delivered, errors.New("attention subscription became inactive during replay")
 		}
-		if sub.attentionTopic(event) != topic {
+		frame := bufferedAttentionFrame{cursor: event.Cursor, topic: topic, data: data, event: event}
+		routed, err := c.routeAttentionFrame(&frame, sub)
+		if err != nil {
+			sub.Active = false
+			c.attentionSubMu.Unlock()
+			return delivered, err
+		}
+		if !routed {
 			c.attentionSubMu.Unlock()
 			continue
 		}
-		if !c.trySend(data, nil) {
+		if !c.trySend(frame.data, nil) {
 			c.stopAttentionOnOverflow(sub)
 			c.attentionSubMu.Unlock()
 			return delivered, errAttentionOverflow

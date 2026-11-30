@@ -10,6 +10,7 @@ import (
 
 	"github.com/gorilla/websocket"
 
+	"github.com/Dicklesworthstone/ntm/internal/redaction"
 	"github.com/Dicklesworthstone/ntm/internal/robot"
 )
 
@@ -180,7 +181,8 @@ func TestAttentionBufferedLiveHonorsTopicRemovalDuringReplay(t *testing.T) {
 		wantTopics []string
 	}{
 		{name: "scoped_route_removed", topics: []string{"attention:removed", "attention:keep"}, remove: "attention:removed", wantSeq: []int64{1, 3}, wantTopics: []string{"attention:keep", "attention:keep"}},
-		{name: "scoped_route_removed_wildcard_remains", topics: []string{"attention:removed", "attention"}, remove: "attention:removed", wantSeq: []int64{1, 3}, wantTopics: []string{"attention", "attention"}},
+		{name: "scoped_route_removed_wildcard_remains", topics: []string{"attention:removed", "attention"}, remove: "attention:removed", wantSeq: []int64{1, 2, 3}, wantTopics: []string{"attention", "attention", "attention"}},
+		{name: "scoped_route_removed_star_remains", topics: []string{"attention:removed", "attention:*"}, remove: "attention:removed", wantSeq: []int64{1, 2, 3}, wantTopics: []string{"attention", "attention", "attention"}},
 		{name: "wildcard_route_removed", topics: []string{"attention", "attention:keep"}, remove: "attention", wantSeq: []int64{1, 3}, wantTopics: []string{"attention:keep", "attention:keep"}},
 		{name: "star_wildcard_remains", topics: []string{"attention", "attention:*"}, remove: "attention", wantSeq: []int64{1, 2, 3}, wantTopics: []string{"attention", "attention", "attention"}},
 		{name: "plain_wildcard_remains", topics: []string{"attention:*", "attention"}, remove: "attention:*", wantSeq: []int64{1, 2, 3}, wantTopics: []string{"attention", "attention", "attention"}},
@@ -258,6 +260,199 @@ func TestAttentionBufferedLiveHonorsTopicRemovalDuringReplay(t *testing.T) {
 			client.attentionSubMu.Unlock()
 			if !active {
 				t.Fatal("topic removal interrupted the retained route or changed overflow accounting")
+			}
+		})
+	}
+}
+
+func TestAttentionTopicRemovalDuringSerializationRetainsCoverage(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"live", "replay"} {
+		for _, tc := range []struct {
+			name        string
+			remaining   string
+			projectWide bool
+			wantTopic   string
+		}{
+			{name: "plain_wildcard", remaining: "attention", wantTopic: "attention"},
+			{name: "star_wildcard", remaining: "attention:*", wantTopic: "attention"},
+			{name: "same_project_session", remaining: "attention:keep", projectWide: true, wantTopic: "attention:keep"},
+			{name: "unrelated_session", remaining: "attention:keep"},
+			{name: "last_route_removed"},
+		} {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				release := make(chan struct{})
+				unblock := func() {
+					select {
+					case <-release:
+					default:
+						close(release)
+					}
+				}
+				defer unblock()
+				barrier := &wiringAttentionMarshalBarrier{entered: make(chan struct{}), release: release}
+				topics := []string{"attention:removed"}
+				if tc.remaining != "" {
+					topics = append(topics, tc.remaining)
+				}
+				sub := &WSAttentionSub{Active: true, topics: topics}
+				client := &WSClient{attentionSub: sub, send: make(chan []byte, 4), topics: make(map[string]struct{})}
+				t.Cleanup(client.cancelAttentionSubscription)
+				event := robot.AttentionEvent{
+					Cursor: 2, Session: "removed", Type: "mail.pending",
+					Details: map[string]any{
+						"diagnostic": barrier,
+						"large_id":   json.Number("9007199254740993"),
+					},
+				}
+				if tc.projectWide {
+					event.Session = ""
+					event.Details["project_dir"] = "/project"
+					sub.topicScopes = map[string]robot.AttentionScope{
+						"attention:removed": {Session: "removed", ProjectDir: "/project"},
+						"attention:keep":    {Session: "keep", ProjectDir: "/project"},
+					}
+				}
+				completed := make(chan struct{})
+				var replayCount int
+				var replayErr error
+				go func() {
+					defer close(completed)
+					if mode == "replay" {
+						replayCount, replayErr = client.deliverAttentionReplay([]robot.AttentionEvent{event}, topics, sub)
+					} else {
+						client.deliverAttentionEvent(event, sub)
+					}
+				}()
+				select {
+				case <-barrier.entered:
+				case <-time.After(5 * time.Second):
+					t.Fatal("delivery did not reach the serialization barrier")
+				}
+				client.removeAttentionTopics([]string{"attention:removed"})
+				unblock()
+				select {
+				case <-completed:
+				case <-time.After(5 * time.Second):
+					t.Fatal("delivery did not finish after releasing serialization")
+				}
+				if mode == "replay" && tc.remaining == "" {
+					if replayErr != errAttentionSubChanged {
+						t.Fatalf("last route removal returned %v, want subscription cancellation", replayErr)
+					}
+				} else if replayErr != nil {
+					t.Fatal(replayErr)
+				}
+				if tc.wantTopic == "" {
+					if len(client.send) != 0 || sub.Cursor != 0 || replayCount != 0 {
+						t.Fatalf("removed coverage still delivered: queue=%d cursor=%d replay=%d", len(client.send), sub.Cursor, replayCount)
+					}
+					return
+				}
+				if len(client.send) != 1 {
+					t.Fatalf("retained route delivered %d frames, want one", len(client.send))
+				}
+				var frame struct {
+					Seq   int64  `json:"seq"`
+					Topic string `json:"topic"`
+					Data  struct {
+						Details map[string]json.RawMessage `json:"details"`
+					} `json:"data"`
+				}
+				if err := json.Unmarshal(<-client.send, &frame); err != nil {
+					t.Fatal(err)
+				}
+				if frame.Seq != 2 || frame.Topic != tc.wantTopic || sub.Cursor != 2 || !sub.Active {
+					t.Fatalf("retained route lost the event: seq=%d topic=%q cursor=%d active=%t", frame.Seq, frame.Topic, sub.Cursor, sub.Active)
+				}
+				// Rerouting must preserve numbers beyond float64 precision and
+				// the already-frozen payload. The barrier panics if marshaled twice.
+				if string(frame.Data.Details["large_id"]) != "9007199254740993" ||
+					string(frame.Data.Details["diagnostic"]) != `"ordinary diagnostic"` {
+					t.Fatalf("rerouting changed the frozen payload: %v", frame.Data.Details)
+				}
+				if mode == "replay" && replayCount != 1 {
+					t.Fatalf("replay count = %d, want one", replayCount)
+				}
+			})
+		}
+	}
+}
+
+func TestAttentionRerouteRechecksMetadataRedaction(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"live", "replay"} {
+		t.Run(mode, func(t *testing.T) {
+			hub := NewWSHub()
+			defer hub.Stop()
+			hub.setRedactionCfgForTest(&RedactionConfig{Enabled: true, Config: redaction.Config{
+				Mode: redaction.ModeBlock,
+				ExtraPatterns: map[redaction.Category][]string{
+					"CUSTOM": {`private-route`},
+				},
+			}})
+			release := make(chan struct{})
+			unblock := func() {
+				select {
+				case <-release:
+				default:
+					close(release)
+				}
+			}
+			defer unblock()
+			barrier := &wiringAttentionMarshalBarrier{entered: make(chan struct{}), release: release}
+			topics := []string{"attention:removed", "attention:private-route"}
+			sub := &WSAttentionSub{
+				Active: true, topics: topics,
+				topicScopes: map[string]robot.AttentionScope{
+					"attention:removed":       {Session: "removed", ProjectDir: "/project"},
+					"attention:private-route": {Session: "private-route", ProjectDir: "/project"},
+				},
+			}
+			client := &WSClient{hub: hub, attentionSub: sub, send: make(chan []byte, 4), topics: make(map[string]struct{})}
+			t.Cleanup(client.cancelAttentionSubscription)
+			event := robot.AttentionEvent{
+				Cursor: 2, Type: "mail.pending",
+				Details: map[string]any{"diagnostic": barrier, "project_dir": "/project"},
+			}
+			completed := make(chan struct{})
+			var replayCount int
+			var replayErr error
+			go func() {
+				defer close(completed)
+				if mode == "replay" {
+					replayCount, replayErr = client.deliverAttentionReplay([]robot.AttentionEvent{event}, topics, sub)
+				} else {
+					client.deliverAttentionEvent(event, sub)
+				}
+			}()
+			select {
+			case <-barrier.entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("delivery did not reach the redaction barrier")
+			}
+			client.removeAttentionTopics([]string{"attention:removed"})
+			unblock()
+			select {
+			case <-completed:
+			case <-time.After(5 * time.Second):
+				t.Fatal("delivery did not finish after releasing redaction")
+			}
+			if sub.Active || sub.Cursor != 0 || replayCount != 0 {
+				t.Fatalf("sensitive reroute advanced the subscription: active=%t cursor=%d replay=%d", sub.Active, sub.Cursor, replayCount)
+			}
+			if mode == "replay" && replayErr == nil {
+				t.Fatal("replay acknowledged a sensitive retained route")
+			}
+			for len(client.send) > 0 {
+				data := <-client.send
+				var frame map[string]any
+				if err := json.Unmarshal(data, &frame); err != nil {
+					t.Fatal(err)
+				}
+				if frame["type"] != "error" || frame["code"] != "REDACTION_FAILED" || strings.Contains(string(data), "private-route") {
+					t.Fatalf("sensitive route escaped redaction: %s", data)
+				}
 			}
 		})
 	}
