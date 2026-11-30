@@ -198,6 +198,54 @@ func TestCaptureNormalizedTmuxPanesPreservesPerPaneErrors(t *testing.T) {
 	}
 }
 
+func TestLiveStatusKeepsProjectHandoffWhenTmuxInventoryFails(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture tmux uses a POSIX shell")
+	}
+	project, bin := t.TempDir(), t.TempDir()
+	dir := filepath.Join(project, ".ntm", "handoffs", "alpha")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "2025-01-01-1200.yaml"), []byte("session: alpha\ngoal: Resume migration\nnow: Review changes\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(project, ".ntm", "config.toml")
+	if err := os.WriteFile(configPath, []byte("[agent_mail]\nenabled = false\n[alerts]\nenabled = false\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tmuxPath := filepath.Join(bin, "tmux")
+	t.Setenv("NTM_TMUX_BINARY", tmuxPath)
+	t.Setenv("NTM_CONFIG", configPath)
+	t.Setenv("PATH", bin)
+	for _, tc := range []struct {
+		name        string
+		diagnostic  string
+		unavailable bool
+	}{
+		{"control plane failure", "error connecting to socket (Permission denied)", true},
+		{"no running server", "no server running on /tmp/ntm-test", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			script := "#!/bin/sh\nprintf '%s\\n' '" + tc.diagnostic + "' >&2\nexit 1\n"
+			if err := os.WriteFile(tmuxPath, []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			result, err := GetStatusWithOptions(PaginationOptions{ProjectDir: project, ExplicitStore: true})
+			if err != nil || result == nil || result.Handoff == nil || result.Handoff.Session != "alpha" {
+				t.Fatalf("status lost the independent handoff: %+v, err %v", result, err)
+			}
+			source := result.Sources.Sources["tmux"]
+			if source.Degraded != tc.unavailable || result.OverallStatus == "" {
+				t.Fatalf("tmux = %+v, overall status = %q", source, result.OverallStatus)
+			}
+			if tc.unavailable && (source.Available || source.ReasonCode != adapters.ReasonHealthSourceUnavailable || !strings.Contains(source.LastError, "Permission denied")) {
+				t.Fatalf("missing inventory error evidence: %+v", source)
+			}
+		})
+	}
+}
+
 func TestApplyStatusTmuxCaptureFailuresMarksTmuxDegraded(t *testing.T) {
 	t.Parallel()
 	output := newStatusOutput(config.Default())

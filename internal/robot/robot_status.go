@@ -468,12 +468,31 @@ func buildLiveStatus(projectDir string, cfg *config.Config, opts PaginationOptio
 
 	resolvedProjectDir, err := resolveNormalizedProjectDir(projectDir)
 	if err != nil {
+		output.RobotResponse = NewErrorResponse(err, ErrCodeInternalError, "Could not resolve the status project")
 		return output, nil
 	}
 
-	snapshot, err := collectNormalizedTmuxProjection(opts.Store, resolvedProjectDir, normalizedProjectionStaleAfter)
-	if err != nil {
-		return output, nil
+	// Inventory and project signals are independent. Give the tracker and local
+	// handoff their collection window even when the tmux socket is inaccessible.
+	aggregator := adapters.NewSignalAggregator(0)
+	aggregator.RegisterAdapter(adapters.NewWorkCoordinationAdapter(
+		adapters.DefaultWorkCoordinationAdapterConfig(resolvedProjectDir),
+	))
+	type signalResult struct {
+		signals *adapters.AggregatedSignals
+		err     error
+	}
+	signalDone := make(chan signalResult, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), statusLiveCollectionLimit)
+		defer cancel()
+		signals, err := aggregator.Collect(ctx)
+		signalDone <- signalResult{signals: signals, err: err}
+	}()
+
+	snapshot, inventoryErr := collectNormalizedTmuxProjection(opts.Store, resolvedProjectDir, normalizedProjectionStaleAfter)
+	if inventoryErr != nil {
+		snapshot = &NormalizedSnapshot{}
 	}
 
 	for _, sess := range snapshot.Sessions {
@@ -502,14 +521,8 @@ func buildLiveStatus(projectDir string, cfg *config.Config, opts PaginationOptio
 		output.Summary.MailUnread += agent.PendingMail
 	}
 
-	aggregator := adapters.NewSignalAggregator(0)
-	aggregator.RegisterAdapter(adapters.NewWorkCoordinationAdapter(
-		adapters.DefaultWorkCoordinationAdapterConfig(resolvedProjectDir),
-	))
-	collectCtx, cancel := context.WithTimeout(context.Background(), statusLiveCollectionLimit)
-	defer cancel()
-
-	signals, err := aggregator.Collect(collectCtx)
+	result := <-signalDone
+	signals, err := result.signals, result.err
 	if err == nil && signals != nil {
 		if signals.Work != nil {
 			if signals.Work.Summary != nil {
@@ -536,7 +549,11 @@ func buildLiveStatus(projectDir string, cfg *config.Config, opts PaginationOptio
 		output.DegradedSources = append(output.DegradedSources, "work")
 		output.DegradedSources = append(output.DegradedSources, "coordination")
 	}
-	applyStatusTmuxCaptureFailures(output, snapshot.Agents)
+	if inventoryErr != nil {
+		markStatusTmuxDegraded(output, false, "tmux inventory unavailable", inventoryErr.Error())
+	} else {
+		applyStatusTmuxCaptureFailures(output, snapshot.Agents)
+	}
 
 	if output.Summary.MailUrgent == 0 && output.Summary.MailUnread > 0 {
 		output.Summary.MailUrgent = 0
@@ -559,9 +576,12 @@ func applyStatusTmuxCaptureFailures(output *StatusOutput, agents []state.Runtime
 			failures = append(failures, fmt.Sprintf("%s: %s", agent.Pane, err))
 		}
 	}
-	if len(failures) == 0 {
-		return
+	if len(failures) > 0 {
+		markStatusTmuxDegraded(output, true, "pane capture failed", strings.Join(failures, "; "))
 	}
+}
+
+func markStatusTmuxDegraded(output *StatusOutput, available bool, reason, detail string) {
 	if output.Sources == nil {
 		output.Sources = &adapters.SourceHealthSection{Sources: make(map[string]adapters.SourceInfo)}
 	}
@@ -570,11 +590,15 @@ func applyStatusTmuxCaptureFailures(output *StatusOutput, agents []state.Runtime
 	}
 	info := output.Sources.Sources["tmux"]
 	info.Name = "tmux"
-	info.Available = true
+	info.Available = available
 	info.Fresh = false
 	info.Degraded = true
-	info.DegradedReason = "pane capture failed"
-	info.LastError = strings.Join(failures, "; ")
+	info.ReasonCode = adapters.ReasonHealthSourceUnavailable
+	if available {
+		info.ReasonCode = adapters.ReasonHealthSourceDegraded
+	}
+	info.DegradedReason = reason
+	info.LastError = detail
 	info.DegradedSince = time.Now().UTC().Format(time.RFC3339Nano)
 	output.Sources.Sources["tmux"] = info
 	output.Sources.Degraded = uniqueSortedStrings(append(output.Sources.Degraded, "tmux"))
