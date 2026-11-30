@@ -394,6 +394,9 @@ type workflowYAMLMapEntry struct {
 }
 
 func decodeWorkflowYAMLMapping(node *yaml.Node, requireStringKeys bool, active map[*yaml.Node]struct{}, depth int, nodes *int) (interface{}, error) {
+	if tag := node.ShortTag(); tag != "" && tag != "!!map" {
+		return nil, fmt.Errorf("yaml: line %d: cannot unmarshal !!map into %s", node.Line, tag)
+	}
 	if len(node.Content)%2 != 0 {
 		return nil, fmt.Errorf("yaml: line %d: invalid mapping node", node.Line)
 	}
@@ -475,6 +478,9 @@ func decodeWorkflowYAMLMapping(node *yaml.Node, requireStringKeys bool, active m
 		case yaml.MappingNode:
 			sources = []*yaml.Node{resolvedMerge}
 		case yaml.SequenceNode:
+			if tag := resolvedMerge.ShortTag(); tag != "" && tag != "!!seq" {
+				return nil, fmt.Errorf("yaml: line %d: cannot unmarshal !!seq into %s", resolvedMerge.Line, tag)
+			}
 			if _, seen := active[resolvedMerge]; seen {
 				return nil, fmt.Errorf("yaml: line %d: anchor %q value contains itself", mergeNode.Line, resolvedMerge.Anchor)
 			}

@@ -1535,13 +1535,53 @@ func TestNestedWorkflowJSONPreservesNumbers(t *testing.T) {
 		}
 	})
 	t.Run("mismatched explicit YAML collection tags rejected", func(t *testing.T) {
-		for _, bad := range []string{
-			"schema_version: \"2.0\"\nname: bad\nvars: !!int {a: 1}\nsteps:\n  - id: s1\n    command: true\n",
-			"schema_version: \"2.0\"\nname: bad\nsteps: !!str\n  - id: s1\n    command: true\n",
-		} {
-			if _, err := Parse([]byte(bad)); err == nil {
-				t.Fatalf("expected Parse to reject mismatched YAML collection tag in:\n%s", bad)
-			}
+		badCases := []struct {
+			name    string
+			yaml    string
+			wantErr string
+		}{
+			{
+				name:    "top-level workflowValues mapping tagged !!int",
+				yaml:    "schema_version: \"2.0\"\nname: bad\ndefaults: !!int {a: 1}\nsteps:\n  - id: s1\n    command: true\n",
+				wantErr: "cannot unmarshal !!map into !!int",
+			},
+			{
+				name:    "nested mapping tagged !!int",
+				yaml:    "schema_version: \"2.0\"\nname: bad\ndefaults:\n  x: !!int {a: 1}\nsteps:\n  - id: s1\n    command: true\n",
+				wantErr: "cannot unmarshal !!map into !!int",
+			},
+			{
+				name:    "merge mapping source tagged !!str",
+				yaml:    "schema_version: \"2.0\"\nname: bad\ndefaults:\n  <<: !!str {a: 1}\nsteps:\n  - id: s1\n    command: true\n",
+				wantErr: "cannot unmarshal !!map into !!str",
+			},
+			{
+				name:    "merge sequence source tagged !!str",
+				yaml:    "schema_version: \"2.0\"\nname: bad\ndefaults:\n  base: &base {a: 1}\n  child:\n    <<: !!str [*base]\nsteps:\n  - id: s1\n    command: true\n",
+				wantErr: "cannot unmarshal !!seq into !!str",
+			},
+			{
+				name:    "nested sequence tagged !!str",
+				yaml:    "schema_version: \"2.0\"\nname: bad\nsteps:\n  - id: s1\n    command: true\n    args:\n      list: !!str [a, b]\n",
+				wantErr: "cannot unmarshal !!seq into !!str",
+			},
+		}
+		for _, tc := range badCases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := ParseString(tc.yaml, "yaml")
+				if err == nil {
+					t.Fatalf("expected ParseString to reject %s", tc.name)
+				}
+				if !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("ParseString(%s) error = %q, want substring %q", tc.name, err.Error(), tc.wantErr)
+				}
+			})
+		}
+
+		// Positive control: explicit valid !!map and !!seq tags still parse cleanly.
+		validYAML := "schema_version: \"2.0\"\nname: good\ndefaults: !!map\n  base: &base !!map {a: 1}\n  child:\n    <<: !!seq [*base]\nsteps:\n  - id: s1\n    command: true\n    args:\n      list: !!seq [a, b]\n"
+		if _, err := ParseString(validYAML, "yaml"); err != nil {
+			t.Fatalf("expected explicit valid !!map/!!seq YAML to succeed, got: %v", err)
 		}
 	})
 }
