@@ -1,6 +1,7 @@
 package coordinator
 
 import (
+	"fmt"
 	"sort"
 	"time"
 
@@ -112,38 +113,94 @@ func DetectDeadlocks(edges []WaitEdge, opts DetectDeadlockOptions) DeadlockRepor
 	}
 	sort.Strings(nodes)
 
-	// Find every elementary cycle by DFS. We bound paths to
-	// len(nodes) to avoid pathological re-traversal; each cycle is
-	// rotated to start at its smallest member and de-duplicated.
+	// Find elementary cycles via Johnson's canonical minimum-vertex DFS with
+	// blocked-node pruning and hard cycle/visit budgets so dense mutual-wait
+	// subgraphs cannot trigger O(N!) CPU hangs or OOM.
+	const (
+		maxDeadlockCycles    = 256
+		maxDeadlockDFSVisits = 50_000
+	)
+	sortedAdj := make(map[string][]string, len(adj))
+	for from, targets := range adj {
+		sortedAdj[from] = sortedKeys(targets)
+	}
+
 	seen := map[string]struct{}{}
 	var cycles []DeadlockCycle
-	var dfs func(start, cur string, path []string, onPath map[string]bool)
-	dfs = func(start, cur string, path []string, onPath map[string]bool) {
-		neighbors := sortedKeys(adj[cur])
-		for _, next := range neighbors {
-			switch {
-			case next == start && len(path) >= 1:
-				cycle := append([]string(nil), path...)
-				key, rotated := canonicalCycle(cycle)
-				if _, ok := seen[key]; ok {
-					continue
+	visits := 0
+	truncated := false
+
+	for _, start := range nodes {
+		if truncated {
+			break
+		}
+		blocked := map[string]bool{}
+		blockedMap := map[string][]string{}
+		var unblock func(u string)
+		unblock = func(u string) {
+			blocked[u] = false
+			deps := blockedMap[u]
+			delete(blockedMap, u)
+			for _, w := range deps {
+				if blocked[w] {
+					unblock(w)
 				}
-				seen[key] = struct{}{}
-				cycles = append(cycles, buildCycle(rotated, meta))
-			case onPath[next]:
-				continue
-			case len(path) < len(nodes):
-				path = append(path, next)
-				onPath[next] = true
-				dfs(start, next, path, onPath)
-				path = path[:len(path)-1]
-				delete(onPath, next)
 			}
 		}
-	}
-	for _, start := range nodes {
-		onPath := map[string]bool{start: true}
-		dfs(start, start, []string{start}, onPath)
+
+		path := []string{start}
+		var circuit func(v string) bool
+		circuit = func(v string) bool {
+			if truncated {
+				return false
+			}
+			visits++
+			if visits > maxDeadlockDFSVisits {
+				truncated = true
+				return false
+			}
+			foundCycle := false
+			blocked[v] = true
+			for _, next := range sortedAdj[v] {
+				if truncated {
+					break
+				}
+				if next < start {
+					continue
+				}
+				if next == start {
+					cycle := append([]string(nil), path...)
+					key, rotated := canonicalCycle(cycle)
+					if _, ok := seen[key]; !ok {
+						seen[key] = struct{}{}
+						cycles = append(cycles, buildCycle(rotated, meta))
+						if len(cycles) >= maxDeadlockCycles {
+							truncated = true
+							return true
+						}
+					}
+					foundCycle = true
+				} else if !blocked[next] {
+					path = append(path, next)
+					if circuit(next) {
+						foundCycle = true
+					}
+					path = path[:len(path)-1]
+				}
+			}
+			if foundCycle {
+				unblock(v)
+			} else {
+				for _, next := range sortedAdj[v] {
+					if next < start {
+						continue
+					}
+					blockedMap[next] = appendUnique(blockedMap[next], v)
+				}
+			}
+			return foundCycle
+		}
+		circuit(start)
 	}
 
 	// Final sort over canonical participant tuple for stable JSON.
@@ -155,6 +212,10 @@ func DetectDeadlocks(edges []WaitEdge, opts DetectDeadlockOptions) DeadlockRepor
 		// "cycles": [] on the robot surface, never "cycles": null.
 		cycles = []DeadlockCycle{}
 	}
+	warnings := append([]string(nil), opts.Warnings...)
+	if truncated {
+		warnings = append(warnings, fmt.Sprintf("deadlock cycle search truncated at safety budget (cycles=%d, visits=%d)", len(cycles), visits))
+	}
 
 	return DeadlockReport{
 		Success:   true,
@@ -163,7 +224,7 @@ func DetectDeadlocks(edges []WaitEdge, opts DetectDeadlockOptions) DeadlockRepor
 		NodeCount: len(nodeSet),
 		EdgeCount: len(meta),
 		Sources:   opts.Sources,
-		Warnings:  opts.Warnings,
+		Warnings:  warnings,
 	}
 }
 
