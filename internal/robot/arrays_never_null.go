@@ -32,7 +32,7 @@ func EnsureArraysNeverNull(v interface{}) {
 	if v == nil {
 		return
 	}
-	visited := make(map[uintptr]bool)
+	visited := make(map[normalizeVisitKey]bool)
 	ensureValue(reflect.ValueOf(v), visited)
 }
 
@@ -53,7 +53,7 @@ func NormalizeArraysNeverNull(v interface{}) interface{} {
 	}
 	copied := reflect.New(rv.Type())
 	copied.Elem().Set(rv)
-	if elem := copied.Elem(); elem.Kind() == reflect.Slice && elem.IsNil() && !isByteSlice(elem.Type()) {
+	if elem := copied.Elem(); elem.Kind() == reflect.Slice && elem.IsNil() && !isByteSlice(elem.Type()) && !implementsJSONMarshaler(elem) {
 		elem.Set(reflect.MakeSlice(elem.Type(), 0, 0))
 	}
 	EnsureArraysNeverNull(copied.Interface())
@@ -265,7 +265,7 @@ func normalizeValueCopy(v reflect.Value, active map[normalizeVisitKey]bool, dept
 	return v, false
 }
 
-func ensureValue(v reflect.Value, visited map[uintptr]bool) {
+func ensureValue(v reflect.Value, visited map[normalizeVisitKey]bool) {
 	if !v.IsValid() {
 		return
 	}
@@ -280,11 +280,11 @@ func ensureValue(v reflect.Value, visited map[uintptr]bool) {
 		if v.IsNil() {
 			return
 		}
-		ptr := v.Pointer()
-		if visited[ptr] {
+		key := normalizeVisitKey{ptr: v.Pointer(), typ: t}
+		if visited[key] {
 			return
 		}
-		visited[ptr] = true
+		visited[key] = true
 		ensureValue(v.Elem(), visited)
 
 	case reflect.Interface:
@@ -305,7 +305,7 @@ func ensureValue(v reflect.Value, visited map[uintptr]bool) {
 		copied := reflect.New(elem.Type()).Elem()
 		copied.Set(elem)
 		ensureValue(copied, visited)
-		if copied.Kind() == reflect.Slice && copied.IsNil() && !isByteSlice(copied.Type()) {
+		if copied.Kind() == reflect.Slice && copied.IsNil() && !isByteSlice(copied.Type()) && !implementsJSONMarshaler(copied) {
 			copied.Set(reflect.MakeSlice(copied.Type(), 0, 0))
 		}
 		v.Set(copied)
@@ -328,12 +328,17 @@ func ensureValue(v reflect.Value, visited map[uintptr]bool) {
 		}
 
 	case reflect.Slice:
-		if v.IsNil() || isByteSlice(t) {
+		if v.IsNil() || isByteSlice(t) || v.Len() == 0 {
 			return
 		}
+		key := normalizeVisitKey{ptr: v.Pointer(), len: v.Len(), typ: t}
+		if visited[key] {
+			return
+		}
+		visited[key] = true
 		for i := 0; i < v.Len(); i++ {
 			elem := v.Index(i)
-			if elem.Kind() == reflect.Slice && elem.CanSet() && elem.IsNil() && !isByteSlice(elem.Type()) {
+			if elem.Kind() == reflect.Slice && elem.CanSet() && elem.IsNil() && !isByteSlice(elem.Type()) && !implementsJSONMarshaler(elem) {
 				elem.Set(reflect.MakeSlice(elem.Type(), 0, 0))
 				continue
 			}
@@ -349,6 +354,11 @@ func ensureValue(v reflect.Value, visited map[uintptr]bool) {
 		if v.IsNil() {
 			return
 		}
+		key := normalizeVisitKey{ptr: v.Pointer(), typ: t}
+		if visited[key] {
+			return
+		}
+		visited[key] = true
 		iter := v.MapRange()
 		for iter.Next() {
 			mv := iter.Value()
@@ -358,7 +368,7 @@ func ensureValue(v reflect.Value, visited map[uintptr]bool) {
 			case reflect.Struct, reflect.Slice, reflect.Interface, reflect.Array:
 				copied := reflect.New(mv.Type()).Elem()
 				copied.Set(mv)
-				if copied.Kind() == reflect.Slice && copied.IsNil() && !isByteSlice(copied.Type()) {
+				if copied.Kind() == reflect.Slice && copied.IsNil() && !isByteSlice(copied.Type()) && !implementsJSONMarshaler(copied) {
 					copied.Set(reflect.MakeSlice(copied.Type(), 0, 0))
 				} else {
 					ensureValue(copied, visited)

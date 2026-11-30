@@ -341,6 +341,32 @@ func ResolveProjectDir(projectDir string) (string, error) {
 	return resolved, nil
 }
 
+var errProjectDirOverrideForbidden = errors.New("explicit project_dir outside configured server project requires admin permission (system:config)")
+
+// authorizeProjectDirOverride enforces project-root confinement for
+// non-admin RBAC callers. Principals holding PermSystemConfig (including
+// default local-mode RoleAdmin) retain the same cross-project authority they
+// already have via PATCH /api/v1/config; viewers and operators lacking
+// PermSystemConfig are confined to the server's configured project root.
+func (s *Server) authorizeProjectDirOverride(ctx context.Context, resolvedDir string) error {
+	rc := RoleFromContext(ctx)
+	if rc == nil || rc.Role.HasPermission(PermSystemConfig) {
+		return nil
+	}
+	configured := strings.TrimSpace(s.projectDirSnapshot())
+	if configured == "" {
+		return errProjectDirOverrideForbidden
+	}
+	root, err := ResolveProjectDir(configured)
+	if err != nil {
+		return errProjectDirOverrideForbidden
+	}
+	if !pathWithinRoot(root, resolvedDir) {
+		return errProjectDirOverrideForbidden
+	}
+	return nil
+}
+
 // ValidateConfig checks server configuration for security and completeness.
 func ValidateConfig(cfg Config) error {
 	applyDefaults(&cfg)
