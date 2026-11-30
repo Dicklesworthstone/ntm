@@ -24,7 +24,6 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/ratelimit"
 	"github.com/Dicklesworthstone/ntm/internal/resilience"
 	"github.com/Dicklesworthstone/ntm/internal/robot"
-	"github.com/Dicklesworthstone/ntm/internal/status"
 	"github.com/Dicklesworthstone/ntm/internal/swarm"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 	"github.com/Dicklesworthstone/ntm/internal/tui/theme"
@@ -1699,15 +1698,6 @@ func globToRegex(glob string) string {
 	return result
 }
 
-// swarmAgentTypeToLong maps short swarm agent types to the long form used
-// by the robot pattern library.
-var swarmAgentTypeToLong = map[string]string{
-	"cc":  "claude",
-	"cod": "codex",
-	"gmi": "gemini",
-	"agy": "antigravity",
-}
-
 // waitForSwarmAgentsReady polls successfully launched panes until they
 // show idle/ready state or the timeout expires.  Returns (readyCount, totalCount).
 // This implements the readiness gate for --wait-ready (issue #61).
@@ -1719,8 +1709,7 @@ func waitForSwarmAgentsReady(ctx context.Context, launches *swarm.BatchLaunchRes
 	// Collect all pane targets: "session:0.index"
 	type paneInfo struct {
 		target    string
-		shortType string // "cc", "cod", "gmi", "agy" (for status package)
-		longType  string // "claude", "codex", "gemini", "antigravity" (for robot patterns)
+		agentType string
 		ready     bool
 	}
 	var panes []paneInfo
@@ -1728,14 +1717,9 @@ func waitForSwarmAgentsReady(ctx context.Context, launches *swarm.BatchLaunchRes
 		if !launch.Success {
 			continue
 		}
-		longType := swarmAgentTypeToLong[launch.AgentType]
-		if longType == "" {
-			longType = launch.AgentType
-		}
 		panes = append(panes, paneInfo{
 			target:    launch.PaneTarget,
-			shortType: launch.AgentType,
-			longType:  longType,
+			agentType: launch.AgentType,
 		})
 	}
 
@@ -1756,12 +1740,9 @@ func waitForSwarmAgentsReady(ctx context.Context, launches *swarm.BatchLaunchRes
 				continue
 			}
 
-			// Check idle using both the status package (short types) and
-			// robot pattern library (long types) for comprehensive detection.
-			if status.DetectIdleFromOutput(captured, panes[i].shortType) ||
-				robot.HasIdlePattern(captured, panes[i].longType) {
+			if robot.IsPaneOutputIdle(captured, panes[i].agentType) {
 				panes[i].ready = true
-				logger.Debug("agent ready", "pane", panes[i].target, "type", panes[i].shortType)
+				logger.Debug("agent ready", "pane", panes[i].target, "type", panes[i].agentType)
 			} else {
 				allReady = false
 			}

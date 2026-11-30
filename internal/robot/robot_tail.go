@@ -442,9 +442,21 @@ func generateTailHints(panes map[string]PaneOutput) *TailAgentHints {
 	}
 }
 
-// determineState analyzes output to determine if agent is active, idle, or in error state.
-// It delegates to the status package for consistent detection logic.
+// IsPaneOutputIdle reports whether this capture shows an idle pane, including
+// the provider's foreground state and any jobs continuing behind its composer.
+func IsPaneOutputIdle(output, agentType string) bool {
+	return determineState(output, agentType) == "idle"
+}
+
 func determineState(output, agentType string) string {
+	state := determineForegroundState(output, agentType)
+	if state == "idle" && agent.BackgroundJobCount(output, agent.AgentType(agentType), 0) > 0 {
+		return "active"
+	}
+	return state
+}
+
+func determineForegroundState(output, agentType string) string {
 	normalizedType := normalizeAgentType(agentType)
 	// Normalize agent type for status package (expects "cc", "cod", etc.)
 	shortType := translateAgentTypeForStatus(normalizedType)

@@ -190,6 +190,34 @@ func TestDetermineState(t *testing.T) {
 	}
 }
 
+// An input box can be visible while the provider still owns background work.
+// Context, health, snapshot, and swarm readiness all consume this verdict.
+func TestPaneStateWithOwnedJobs(t *testing.T) {
+	const claudeSummary = "✻ Worked for 5s · done 9:44 AM · 1 shell, 1 monitor still running"
+	const codexPrompt = "› Ask Codex to do anything\n47% context left"
+	const agyFooter = "? for shortcuts   auto · Gemini 4 Neon · xhigh"
+	for _, tc := range []struct {
+		name, kind, frame, want string
+	}{
+		{"claude completed foreground", "cc", claudeSummary + "\n❯", "active"},
+		{"claude clean redraw", "claude", claudeSummary + "\n❯\n? for shortcuts", "idle"},
+		{"codex terminal", "cod", "1 background terminal running\n" + codexPrompt, "active"},
+		{"codex clean redraw", "codex", codexPrompt, "idle"},
+		{"antigravity task", "agy", ">\n" + agyFooter + " · 1 task(s) · /tasks", "active"},
+		{"antigravity zero tasks", "antigravity", ">\n" + agyFooter + " · 0 task(s) · /tasks", "idle"},
+		{"rate limit with owned terminal", "codex", "Rate limit exceeded\n1 background terminal running\n" + codexPrompt, "error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := determineState(tc.frame, tc.kind); got != tc.want {
+				t.Errorf("state = %s, want %s", got, tc.want)
+			}
+			if got := IsPaneOutputIdle(tc.frame, tc.kind); got != (tc.want == "idle") {
+				t.Errorf("idle = %t for %s", got, tc.want)
+			}
+		})
+	}
+}
+
 // TestTranslateAgentTypeForStatus tests the agent type translation
 func TestTranslateAgentTypeForStatus(t *testing.T) {
 	tests := []struct {
