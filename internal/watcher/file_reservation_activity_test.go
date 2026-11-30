@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -19,7 +20,7 @@ func activityWatcher(t *testing.T) (*FileReservationWatcher, *int, *int) {
 	w := NewFileReservationWatcher(WithProjectDir("/test/project"), WithAgentName("BlueLake"))
 	lease := agentmail.FileReservation{
 		ID: 101, AgentName: "BlueLake", ProjectID: 1, PathPattern: "src/main.go",
-		Exclusive: true, ExpiresTS: agentmail.FlexTime{Time: time.Now().Add(time.Hour)},
+		Exclusive: true, ExpiresTS: agentmail.FlexTime{Time: time.Now().Add(time.Minute)},
 	}
 	w.activeReservations["%7"] = &PaneReservation{
 		PaneID: "%7", AgentName: "BlueLake", Files: []string{lease.PathPattern}, ReservationID: []int{101},
@@ -32,11 +33,15 @@ func activityWatcher(t *testing.T) (*FileReservationWatcher, *int, *int) {
 	}
 	renews, releases := 0, 0
 	w.client = &ownershipWatcherClient{
+		read: func(string) ([]agentmail.FileReservation, error) {
+			return []agentmail.FileReservation{lease}, nil
+		},
 		renew: func(o agentmail.RenewReservationsOptions) (*agentmail.RenewReservationsResult, error) {
 			renews++
 			if o.AgentName != "BlueLake" || !reflect.DeepEqual(o.ReservationIDs, []int{101}) || len(o.Paths) != 0 {
 				t.Fatalf("heartbeat broadened ownership: %+v", o)
 			}
+			lease.ExpiresTS.Time = lease.ExpiresTS.Add(time.Duration(o.ExtendSeconds) * time.Second)
 			return &agentmail.RenewReservationsResult{Renewed: 1}, nil
 		},
 		release: func(name string, paths []string, ids []int) (*agentmail.ReleaseReservationsResult, error) {
@@ -67,10 +72,14 @@ func TestWatcherQuietWorkingLeaseHeartbeat(t *testing.T) {
 	if *renews != 1 {
 		t.Fatalf("quiet heartbeat ignored its cadence: %d calls", *renews)
 	}
-	tracked.nextHeartbeat = time.Now().Add(-time.Second)
-	w.checkPaneOutputs(context.Background())
-	if *renews != 2 {
-		t.Fatalf("due heartbeat not renewed: %d calls", *renews)
+	for frame := 0; frame < 10; frame++ {
+		w.capturePaneOutput = func(context.Context, string, int) (string, error) {
+			return strings.Repeat("progress ", frame+1), nil
+		}
+		w.checkPaneOutputs(context.Background())
+	}
+	if *renews != 1 || tracked.renewalPending || !tracked.leases[101].ExpiresTS.After(time.Now().Add(w.reservationTTL)) {
+		t.Fatalf("busy redraws accumulated extra lease time: renewals=%d tracked=%+v", *renews, tracked)
 	}
 }
 
@@ -158,19 +167,32 @@ func TestWatcherReplacementActivityCannotExtendOldOwner(t *testing.T) {
 	}
 }
 
+func TestWatcherUnresolvedPaneDoesNotRenewCachedOwner(t *testing.T) {
+	w, renews, _ := activityWatcher(t)
+	w.agentNameResolver = func(string) string { return "" }
+	w.capturePaneOutput = func(context.Context, string, int) (string, error) { return "new frame", nil }
+	w.checkPaneOutputs(context.Background())
+	if *renews != 0 || len(w.activeReservations["%7"].ReservationID) != 1 {
+		t.Fatalf("unresolved owner: renewals=%d tracked=%+v", *renews, w.activeReservations["%7"])
+	}
+}
+
 func TestWatcherQuietHeartbeatThroughRunLoop(t *testing.T) {
 	w, _, _ := activityWatcher(t)
 	w.pollInterval = time.Millisecond
 	w.classifyPaneActivity = func(tmux.Pane, string, time.Time) reservationActivity { return reservationActivityWorking }
 	renewed := make(chan struct{}, 1)
 	var releases atomic.Int32
+	client := w.client.(*ownershipWatcherClient)
+	renew := client.renew
 	w.client = &ownershipWatcherClient{
-		renew: func(agentmail.RenewReservationsOptions) (*agentmail.RenewReservationsResult, error) {
+		read: client.read,
+		renew: func(o agentmail.RenewReservationsOptions) (*agentmail.RenewReservationsResult, error) {
 			select {
 			case renewed <- struct{}{}:
 			default:
 			}
-			return &agentmail.RenewReservationsResult{Renewed: 1}, nil
+			return renew(o)
 		},
 		release: func(string, []string, []int) (*agentmail.ReleaseReservationsResult, error) {
 			releases.Add(1)

@@ -84,7 +84,7 @@ func (w *FileReservationWatcher) observeReservationActivity(pane tmux.Pane, outp
 	// This is fresh work evidence, not a fabricated output change. Keeping
 	// LastOutput untouched preserves edit deduplication and pending recovery.
 	tracked.LastActivity = now
-	return !now.Before(tracked.nextHeartbeat)
+	return true
 }
 
 // reconcileReservationActivityLocked is called only after a successful full

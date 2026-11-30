@@ -44,7 +44,6 @@ type PaneReservation struct {
 	// A path alone must not suppress acquisition after its lease disappears.
 	leases         map[int]agentmail.FileReservation
 	renewalPending bool
-	nextHeartbeat  time.Time
 }
 
 type pendingReservationEdits struct {
@@ -442,7 +441,7 @@ func (w *FileReservationWatcher) checkPaneForFileEdits(ctx context.Context, sess
 		w.queueReservationEditsLocked(pane.ID, files, currentName, now)
 		w.mu.Unlock()
 	}
-	if !w.reconcileExpiredReservations(ctx, pane.ID, now) {
+	if !w.reconcileReservationDeadlines(ctx, pane.ID, now) {
 		return
 	}
 
@@ -645,52 +644,71 @@ func (w *FileReservationWatcher) emitConflicts(ctx context.Context, sessionName,
 	}
 }
 
-// renewPaneReservation extends the lease for a pane that produced new output.
+// renewPaneReservation maintains leases for a pane with recent work evidence.
 func (w *FileReservationWatcher) renewPaneReservation(ctx context.Context, paneID string) {
 	if w.client == nil || ctx.Err() != nil {
 		return
 	}
 
+	// Agent Mail adds extend_seconds to the existing expiry. Renewing on
+	// every redraw would leave hours of protection after a watcher crash.
+	through := time.Now().Add(w.reservationTTL / 3)
 	w.mu.Lock()
-	reservation, ok := w.activeReservations[paneID]
-	if !ok || len(reservation.ReservationID) == 0 {
+	tracked := w.activeReservations[paneID]
+	if tracked == nil {
 		w.mu.Unlock()
 		return
 	}
-	copy := clonePaneReservation(*reservation)
+	owner := tracked.AgentName
+	var due []int
+	for _, id := range tracked.ReservationID {
+		if lease, ok := tracked.leases[id]; ok && !lease.ExpiresTS.After(through) {
+			due = append(due, id)
+		}
+	}
+	tracked.renewalPending = len(due) > 0
 	w.mu.Unlock()
-	if currentName := w.resolveAgentName(paneID); currentName != "" && currentName != copy.AgentName {
-		return // A replacement identity cannot extend its predecessor's leases.
+	if len(due) == 0 {
+		return
+	}
+
+	// Read before every additive mutation, including retries: an earlier
+	// request can have committed even if its reply was lost or partial.
+	if !w.reconcileReservationDeadlines(ctx, paneID, through) || ctx.Err() != nil {
+		return
+	}
+	if w.agentNameResolver != nil && strings.TrimSpace(w.agentNameResolver(paneID)) != owner {
+		return
 	}
 	w.mu.Lock()
-	if current := w.activeReservations[paneID]; current != nil && current.AgentName == copy.AgentName {
-		current.nextHeartbeat = time.Now().Add(w.reservationTTL / 3)
+	current := w.activeReservations[paneID]
+	if current != tracked || current.AgentName != owner {
+		w.mu.Unlock()
+		return
 	}
+	ids := due[:0]
+	now := time.Now()
+	for _, id := range due {
+		if lease, ok := current.leases[id]; ok && lease.ExpiresTS.After(now) && !lease.ExpiresTS.After(through) {
+			ids = append(ids, id)
+		}
+	}
+	current.renewalPending = len(ids) > 0
 	w.mu.Unlock()
+	if len(ids) == 0 || ctx.Err() != nil {
+		return
+	}
 
 	result, err := w.client.RenewReservations(ctx, agentmail.RenewReservationsOptions{
 		ProjectKey:     w.projectDir,
-		AgentName:      copy.AgentName,
+		AgentName:      owner,
 		ExtendSeconds:  int(w.reservationTTL.Seconds()),
-		ReservationIDs: copy.ReservationID,
+		ReservationIDs: ids,
 	})
-	w.mu.Lock()
-	if current := w.activeReservations[paneID]; current != nil && current.AgentName == copy.AgentName {
-		current.renewalPending = err != nil || result == nil || result.Renewed < len(copy.ReservationID)
-	}
-	w.mu.Unlock()
-	if err != nil || result == nil || result.Renewed < len(copy.ReservationID) {
-		if w.debug {
-			if err != nil {
-				log.Printf("[FileReservationWatcher] Error renewing reservations for active pane %s: %v", paneID, err)
-			} else {
-				renewed := 0
-				if result != nil {
-					renewed = result.Renewed
-				}
-				log.Printf("[FileReservationWatcher] Renewed %d of %d reservations for active pane %s", renewed, len(copy.ReservationID), paneID)
-			}
-		}
+	// The next activity poll verifies expiry from the server before it
+	// clears renewalPending or retries any still-due subset.
+	if w.debug && (err != nil || result == nil || result.Renewed != len(ids)) {
+		log.Printf("[FileReservationWatcher] Incomplete renewal for pane %s; checking lease expiry on next poll: %v", paneID, err)
 	}
 }
 
@@ -712,11 +730,10 @@ func (w *FileReservationWatcher) recordPaneOutput(paneID string, output string, 
 	return true
 }
 
-// reconcileExpiredReservations refreshes only leases whose last verified
-// lifetime ended. Missing/expired rows are no longer coverage; an independent
-// read may instead prove that a renewal succeeded despite a lost reply. Never
-// reacquire merely because a renewal count was short or the read failed.
-func (w *FileReservationWatcher) reconcileExpiredReservations(ctx context.Context, paneID string, now time.Time) bool {
+// Reconcile the exact tracked leases expiring through the given deadline.
+// A missing or expired row cannot protect a path. A live row may already
+// have been extended despite a missing renewal receipt.
+func (w *FileReservationWatcher) reconcileReservationDeadlines(ctx context.Context, paneID string, through time.Time) bool {
 	w.mu.Lock()
 	tracked := w.activeReservations[paneID]
 	if tracked == nil || len(tracked.leases) == 0 {
@@ -726,19 +743,19 @@ func (w *FileReservationWatcher) reconcileExpiredReservations(ctx context.Contex
 	snapshot := clonePaneReservation(*tracked)
 	w.mu.Unlock()
 
-	expired := make(map[int]agentmail.FileReservation)
+	due := make(map[int]agentmail.FileReservation)
 	for id, lease := range snapshot.leases {
-		if !lease.ExpiresTS.After(now) {
-			expired[id] = lease
+		if !lease.ExpiresTS.After(through) {
+			due[id] = lease
 		}
 	}
-	if len(expired) == 0 {
+	if len(due) == 0 {
 		return true
 	}
 	rows, err := w.client.ReadActiveReservations(ctx, w.projectDir)
 	if err != nil || ctx.Err() != nil {
 		if w.debug {
-			log.Printf("[FileReservationWatcher] Cannot verify expired leases for pane %s: %v", paneID, err)
+			log.Printf("[FileReservationWatcher] Cannot verify due leases for pane %s: %v", paneID, err)
 		}
 		return false
 	}
@@ -751,7 +768,7 @@ func (w *FileReservationWatcher) reconcileExpiredReservations(ctx context.Contex
 	}
 	checkedAt := time.Now()
 	lost := make(map[int]bool)
-	for id, lease := range expired {
+	for id, lease := range due {
 		row, found := byID[id]
 		if !found {
 			lost[id] = true
@@ -762,7 +779,8 @@ func (w *FileReservationWatcher) reconcileExpiredReservations(ctx context.Contex
 		// not authorize release, renewal or replacement acquisition.
 		if row.AgentName != lease.AgentName || row.ProjectID != lease.ProjectID ||
 			row.PathPattern != lease.PathPattern || row.Reason != lease.Reason ||
-			row.Exclusive != lease.Exclusive || row.ExpiresTS.IsZero() {
+			row.Exclusive != lease.Exclusive || row.ExpiresTS.IsZero() ||
+			(!lease.CreatedTS.IsZero() && !row.CreatedTS.Equal(lease.CreatedTS.Time)) {
 			return false
 		}
 		lost[id] = row.ReleasedTS != nil || !row.ExpiresTS.After(checkedAt)
@@ -776,7 +794,7 @@ func (w *FileReservationWatcher) reconcileExpiredReservations(ctx context.Contex
 		return false
 	}
 	// Do not let a delayed read overwrite a newer grant/renewal observation.
-	for id, lease := range expired {
+	for id, lease := range due {
 		live, ok := current.leases[id]
 		if !ok || !live.ExpiresTS.Equal(lease.ExpiresTS.Time) || live.PathPattern != lease.PathPattern {
 			return false
@@ -787,7 +805,7 @@ func (w *FileReservationWatcher) reconcileExpiredReservations(ctx context.Contex
 		if lost[id] {
 			lostPaths = append(lostPaths, current.leases[id].PathPattern)
 			delete(current.leases, id)
-		} else if _, checked := expired[id]; checked {
+		} else if _, checked := due[id]; checked {
 			current.leases[id] = byID[id]
 		}
 	}
