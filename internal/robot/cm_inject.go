@@ -441,9 +441,10 @@ func reportCMOutcome(cfg CMInjectConfig, status cm.OutcomeStatus, ruleIDs []stri
 		ctx, cancel := context.WithTimeout(context.Background(), cfg.OutcomeTimeout)
 		defer cancel()
 		report := cm.OutcomeReport{
-			Status:  status,
-			RuleIDs: ruleIDs,
-			Notes:   "ntm robot send: acknowledgment confirmed",
+			Status:    status,
+			RuleIDs:   ruleIDs,
+			Notes:     "ntm robot send: acknowledgment confirmed",
+			Workspace: cfg.Workspace,
 		}
 		if err := client.RecordOutcome(ctx, report); err != nil {
 			slog.Debug("cm outcome report failed", "error", err, "rules", ruleIDs)

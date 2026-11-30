@@ -775,7 +775,9 @@ func GetSendAndAck(opts SendAndAckOptions) (*SendAndAckOutput, error) {
 					WithMemory: opts.WithMemory, MemoryInject: &memCfg,
 				},
 				func(cfg CMInjectConfig) (CMInjectConfig, *CMInjectionInfo) {
-					return prepareCMSendContext(ctx, opts.Session, targetPanes, cfg)
+					scoped, skip := prepareCMSendContext(ctx, opts.Session, targetPanes, cfg)
+					memCfg = scoped
+					return scoped, skip
 				},
 			)
 			if memoryInfo != nil && memoryInfo.outcome != nil {

@@ -426,6 +426,7 @@ type OutcomeReport struct {
 	RuleIDs   []string      `json:"rule_ids"`
 	Sentiment string        `json:"sentiment"`
 	Notes     string        `json:"notes,omitempty"`
+	Workspace string        `json:"workspace,omitempty"`
 }
 
 // RecordOutcome sends feedback about rule effectiveness via the MCP
@@ -458,6 +459,9 @@ func (c *Client) RecordOutcome(ctx context.Context, report OutcomeReport) error 
 	}
 	if len(report.RuleIDs) > 0 {
 		arguments["rulesUsed"] = report.RuleIDs
+	}
+	if report.Workspace != "" {
+		arguments["workspace"] = report.Workspace
 	}
 	if notes != "" {
 		arguments["notes"] = notes

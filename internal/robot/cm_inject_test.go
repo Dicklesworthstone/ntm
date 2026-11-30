@@ -485,6 +485,7 @@ func TestDiscoverCMDaemonClient(t *testing.T) {
 // --- outcome feedback ---
 
 type outcomeCall struct {
+	Workspace string   `json:"workspace"`
 	SessionID string   `json:"sessionId"`
 	Outcome   string   `json:"outcome"`
 	RulesUsed []string `json:"rulesUsed"`
@@ -943,7 +944,7 @@ func TestSendMemoryTargetScopeHelper(t *testing.T) {
 		"cm_outcome": func(t *testing.T, w http.ResponseWriter, id any, args json.RawMessage) {
 			outcomes.Add(1)
 			var report outcomeCall
-			if err := json.Unmarshal(args, &report); err != nil || report.SessionID != "target" || len(report.RulesUsed) != 1 || report.RulesUsed[0] != "target-rule" {
+			if err := json.Unmarshal(args, &report); err != nil || report.SessionID != "target" || report.Workspace != target || len(report.RulesUsed) != 1 || report.RulesUsed[0] != "target-rule" {
 				t.Errorf("feedback lost retrieval identity: %s (%v)", args, err)
 			}
 			cmWriteToolText(t, w, id, map[string]bool{"recorded": true})
@@ -965,8 +966,11 @@ func TestSendMemoryTargetScopeHelper(t *testing.T) {
 		tmux.DefaultClient.Remote = "test-host"
 	}
 	mem := DefaultCMInjectConfig()
-	// Stale caller defaults must never override observed send targets.
-	mem.ProjectDir, mem.Workspace = caller, caller
+	// The real CLI leaves scope unset; stale embedder defaults must also
+	// give way to the target observed when retrieving rules.
+	if mode != "daemon" {
+		mem.ProjectDir, mem.Workspace = caller, caller
+	}
 	mem.CLIBinary = filepath.Join(root, "cm")
 	mem.Enabled = mode != "disabled"
 	if mode == "daemon-timeout" {
