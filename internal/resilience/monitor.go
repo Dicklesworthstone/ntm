@@ -497,24 +497,28 @@ func (m *Monitor) checkHealth(ctx context.Context) {
 			agentState.PaneIndex = agentHealth.Pane
 		}
 
-		// Check for rate limit (separate from crash handling)
-		if m.cfg.Resilience.RateLimit.Detect && agentHealth.RateLimited {
-			// Only notify if this is a new rate limit event (not already rate limited)
-			if !agentState.RateLimited {
-				agentState.RateLimited = true
-				agentState.LastRateLimitTime = time.Now()
-				agentState.WaitSeconds = agentHealth.WaitSeconds
-				rateLimits = append(rateLimits, rateLimitEvent{*agentState, agentHealth.WaitSeconds})
+		// A missing or stale capture still identifies a topology row. Its zero
+		// values cannot clear an account cooldown or cancel a pending restart.
+		// pane_dead comes directly from tmux and survives an unreadable screen.
+		if !agentHealth.PaneDead {
+			if agentHealth.Status == health.StatusUnknown || (agentHealth.ObservationFreshness != "" && agentHealth.ObservationFreshness != status.FreshnessFresh) {
+				continue
 			}
-		} else if agentState.RateLimited {
-			// Rate limit cleared
-			agentState.RateLimited = false
-			agentState.WaitSeconds = 0
-			rateLimitClears = append(rateLimitClears, rateLimitClearEvent{*agentState})
+			if m.cfg.Resilience.RateLimit.Detect && agentHealth.RateLimited {
+				if !agentState.RateLimited {
+					agentState.RateLimited = true
+					agentState.LastRateLimitTime = now
+					agentState.WaitSeconds = agentHealth.WaitSeconds
+					rateLimits = append(rateLimits, rateLimitEvent{*agentState, agentHealth.WaitSeconds})
+				}
+			} else if agentState.RateLimited {
+				agentState.RateLimited = false
+				agentState.WaitSeconds = 0
+				rateLimitClears = append(rateLimitClears, rateLimitClearEvent{*agentState})
+			}
 		}
 
-		// Check for error status or process exit
-		if agentHealth.Status == health.StatusError ||
+		if agentHealth.PaneDead || agentHealth.Status == health.StatusError ||
 			agentHealth.ProcessStatus == health.ProcessExited {
 
 			// Single PID liveness check — store result to avoid TOCTOU race.
@@ -560,7 +564,9 @@ func (m *Monitor) checkHealth(ctx context.Context) {
 				}
 
 				reason := "Agent unhealthy"
-				if len(agentHealth.Issues) > 0 {
+				if agentHealth.PaneDead {
+					reason = "tmux reports that the pane process exited"
+				} else if len(agentHealth.Issues) > 0 {
 					reason = agentHealth.Issues[0].Message
 				}
 				agentState.LastFailureReason = reason

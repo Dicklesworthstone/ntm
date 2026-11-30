@@ -1020,6 +1020,68 @@ func TestCheckHealthRateLimitUpdatesTracker(t *testing.T) {
 	}
 }
 
+// Health projects an unavailable capture as StatusUnknown/ProcessUnknown, but
+// still returns authoritative tmux metadata for the pane. Drive the resident
+// monitor across that gap and check the real provider tracker and retry state.
+func TestCheckHealthPreservesStateAcrossUnreadableCaptures(t *testing.T) {
+	restore := saveHooks()
+	defer restore()
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	limited := health.AgentHealth{
+		PaneID: "%27", Pane: 3, AgentType: "cod", Status: health.StatusWarning,
+		ProcessStatus: health.ProcessRunning, ObservationFreshness: status.FreshnessFresh,
+		RateLimited: true, WaitSeconds: 45,
+	}
+	observed := limited
+	setHooksLocked(func() {
+		checkSessionFn = func(_ context.Context, session string) (*health.SessionHealth, error) {
+			return &health.SessionHealth{Session: session, Agents: []health.AgentHealth{observed}}, nil
+		}
+	})
+	cfg := config.Default()
+	cfg.Resilience.RateLimit.Detect = true
+	cfg.Resilience.RateLimit.Notify = false
+	cfg.Resilience.NotifyOnCrash = false
+	cfg.Rotation.AutoTrigger = false
+	m := NewMonitor("capture-gaps", t.TempDir(), cfg, false)
+	m.RegisterAgent("%27", 3, 0, "cod", "", "codex")
+	check := func() {
+		m.checkHealth(t.Context())
+		m.wg.Wait()
+	}
+	check()
+	agent := m.agents["%27"]
+	retry := time.Now().Add(time.Minute)
+	agent.Healthy = false
+	agent.NextRetryAt = retry
+	agent.ConsecutiveRestartErrors = 2
+	observed = health.AgentHealth{PaneID: "%27", Pane: 4, Status: health.StatusUnknown, ProcessStatus: health.ProcessUnknown}
+	for _, freshness := range []status.ObservationFreshness{status.FreshnessUnavailable, status.FreshnessStale} {
+		observed.ObservationFreshness = freshness
+		check()
+		if agent.Healthy || !agent.RateLimited || agent.WaitSeconds != 45 || agent.NextRetryAt != retry || agent.ConsecutiveRestartErrors != 2 || agent.PaneIndex != 4 {
+			t.Fatalf("%s capture changed the last observed health or lost current topology: %+v", freshness, agent)
+		}
+	}
+	observed = limited
+	check()
+	state := m.rateLimitTracker.GetProviderState("openai")
+	if state == nil || state.TotalRateLimits != 1 || state.TotalSuccesses != 0 {
+		t.Fatalf("same banner after failed capture became a new rate-limit incident: %+v", state)
+	}
+	observed.RateLimited, observed.Status = false, health.StatusOK
+	check()
+	state = m.rateLimitTracker.GetProviderState("openai")
+	if state == nil || state.TotalRateLimits != 1 || state.TotalSuccesses != 1 || agent.RateLimited || !agent.Healthy {
+		t.Fatalf("fresh recovery did not close the original incident: %+v agent=%+v", state, agent)
+	}
+	observed = health.AgentHealth{PaneID: "%27", Pane: 4, PaneDead: true, Status: health.StatusUnknown, ProcessStatus: health.ProcessUnknown, ObservationFreshness: status.FreshnessUnavailable}
+	check()
+	if agent.Healthy || agent.LastCrash.IsZero() || !strings.Contains(agent.LastFailureReason, "exited") {
+		t.Fatalf("unreadable capture hid tmux's confirmed pane death: %+v", agent)
+	}
+}
+
 func TestCheckHealthRateLimitCleared(t *testing.T) {
 	restore := saveHooks()
 	defer restore()
