@@ -44,6 +44,7 @@ type PaneReservation struct {
 	// A path alone must not suppress acquisition after its lease disappears.
 	leases         map[int]agentmail.FileReservation
 	renewalPending bool
+	binding        agentmail.PaneBindingFacts
 }
 
 type pendingReservationEdits struct {
@@ -86,9 +87,11 @@ type FileReservationWatcher struct {
 	captureLines         int
 	autoReserve          bool
 	extendOnActivity     bool
+	listSessionPanes     func(context.Context, string) ([]tmux.Pane, error)
 	listAllPanes         func(ctx context.Context) (map[string][]tmux.Pane, error)
 	capturePaneOutput    func(ctx context.Context, target string, lines int) (string, error)
 	agentNameResolver    AgentNameResolver // paneID -> registered agent name, or "" to skip
+	paneBindings         map[string]reservationPaneBinding // configured watcher only
 	paneOutputs          map[string]string // paneID -> last captured output
 	paneActivity         map[string]reservationActivityObservation
 	classifyPaneActivity func(tmux.Pane, string, time.Time) reservationActivity
@@ -230,6 +233,7 @@ func NewFileReservationWatcher(opts ...FileReservationWatcherOption) *FileReserv
 		captureLines:       DefaultCaptureLinesReservation,
 		autoReserve:        true,
 		extendOnActivity:   true,
+		listSessionPanes:   tmux.DefaultClient.GetPanesContext,
 		listAllPanes:       tmux.DefaultClient.GetAllPanesContext,
 		capturePaneOutput:  tmux.CapturePaneOutputContext,
 		paneOutputs:        make(map[string]string),
@@ -298,6 +302,7 @@ func (w *FileReservationWatcher) Stop() {
 	clear(w.pendingEdits)
 	clear(w.paneOutputs)
 	clear(w.paneActivity)
+	clear(w.paneBindings)
 	w.mu.Unlock()
 
 	// A started worker owns exit cleanup, including parent cancellation.
@@ -368,7 +373,7 @@ func (w *FileReservationWatcher) checkPaneOutputs(ctx context.Context) {
 				return
 			}
 			// Ignore shell/user panes; all agent panes are eligible for edit detection.
-			if pane.Type == tmux.AgentUser {
+			if pane.Type == tmux.AgentUser || pane.Dead || pane.IsServicePane() {
 				continue
 			}
 			livePanes[pane.ID] = true
@@ -387,6 +392,11 @@ func (w *FileReservationWatcher) checkPaneOutputs(ctx context.Context) {
 	for paneID := range w.paneOutputs {
 		if !livePanes[paneID] {
 			delete(w.paneOutputs, paneID)
+		}
+	}
+	for paneID := range w.paneBindings {
+		if !livePanes[paneID] {
+			delete(w.paneBindings, paneID)
 		}
 	}
 	w.reconcileReservationActivityLocked(livePanes, time.Now())
@@ -416,6 +426,7 @@ func (w *FileReservationWatcher) checkPaneForFileEdits(ctx context.Context, sess
 		return
 	}
 
+	w.observePaneBinding(sessionName, pane)
 	now := time.Now()
 	changed := w.recordPaneOutput(pane.ID, output, now)
 	heartbeat := w.observeReservationActivity(pane, output, now)
@@ -590,6 +601,10 @@ func (w *FileReservationWatcher) onFileEdit(
 		return true
 	}
 
+	if w.paneBindings != nil && !w.verifyReservationBinding(ctx, pane.ID, agentName) {
+		return true // The captured edit is not authorized for the current process.
+	}
+
 	// Reserve new files
 	opts := agentmail.FileReservationOptions{
 		ProjectKey: w.projectDir,
@@ -675,6 +690,9 @@ func (w *FileReservationWatcher) renewPaneReservation(ctx context.Context, paneI
 	// Read before every additive mutation, including retries: an earlier
 	// request can have committed even if its reply was lost or partial.
 	if !w.reconcileReservationDeadlines(ctx, paneID, through) || ctx.Err() != nil {
+		return
+	}
+	if w.paneBindings != nil && !w.verifyReservationBinding(ctx, paneID, owner) {
 		return
 	}
 	if w.agentNameResolver != nil && strings.TrimSpace(w.agentNameResolver(paneID)) != owner {
@@ -940,35 +958,28 @@ func (w *FileReservationWatcher) releaseAllReservations() {
 	}
 }
 
-// resolveAgentName looks up the registered Agent Mail identity for a pane,
-// consulting (in order): (a) any existing reservation we already opened under
-// that pane (cached canonical name), (b) the configured AgentNameResolver,
-// (c) the legacy w.agentName fallback. Returns "" if no identity is known,
-// in which case callers MUST skip the reservation attempt.
+// resolveAgentName returns the owner observed for this pane. A cached lease
+// identifies who may clean it up; it cannot fill a missing live observation.
 func (w *FileReservationWatcher) resolveAgentName(paneID string) string {
-	// If we already opened a reservation for this pane, prefer the cached
-	// canonical agent name rather than re-reading the identity file on
-	// every poll cycle.
-	w.mu.Lock()
-	if existing, ok := w.activeReservations[paneID]; ok && existing != nil && existing.AgentName != "" {
-		cached := existing.AgentName
-		w.mu.Unlock()
-		// If we also have a resolver, let it refresh the name (e.g. when a
-		// pane respawns with a new identity). Otherwise return the cached
-		// name immediately.
-		if w.agentNameResolver != nil {
-			if resolved := strings.TrimSpace(w.agentNameResolver(paneID)); resolved != "" {
-				return resolved
-			}
+	if w.paneBindings != nil {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		binding := w.paneBindings[paneID]
+		if held := w.activeReservations[paneID]; held != nil && len(held.ReservationID) > 0 && held.binding != binding.facts {
+			return ""
 		}
-		return cached
+		return binding.name
 	}
-	w.mu.Unlock()
-
 	if w.agentNameResolver != nil {
 		if resolved := strings.TrimSpace(w.agentNameResolver(paneID)); resolved != "" {
 			return resolved
 		}
+		return strings.TrimSpace(w.agentName)
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if held := w.activeReservations[paneID]; held != nil && held.AgentName != "" {
+		return held.AgentName
 	}
 	return strings.TrimSpace(w.agentName)
 }
@@ -986,22 +997,18 @@ func (w *FileReservationWatcher) prepareReservationAttempt(
 	// reservation with an unregistered agent_name is what drove #107's red
 	// error metrics in the first place.
 	resolvedName := w.resolveAgentName(paneID)
+	if resolvedName == "" {
+		if w.debug {
+			log.Printf("[FileReservationWatcher] Skipping pane %s in session %s: no current Agent Mail identity", paneID, sessionName)
+		}
+		return "", nil
+	}
 
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
 	reservation, exists := w.activeReservations[paneID]
 	if !exists {
-		if resolvedName == "" {
-			// No registered identity yet and no legacy fallback — skip this
-			// reservation attempt. The pane will be retried on the next
-			// poll cycle once its identity file is written.
-			if w.debug {
-				log.Printf("[FileReservationWatcher] Skipping pane %s in session %s: no registered Agent Mail identity yet",
-					paneID, sessionName)
-			}
-			return "", nil
-		}
 		reservation = &PaneReservation{
 			PaneID:       paneID,
 			AgentName:    resolvedName,
@@ -1009,7 +1016,7 @@ func (w *FileReservationWatcher) prepareReservationAttempt(
 			LastOutput:   output,
 		}
 		w.activeReservations[paneID] = reservation
-	} else if resolvedName != "" && reservation.AgentName != resolvedName {
+	} else if reservation.AgentName != resolvedName {
 		if len(reservation.ReservationID) > 0 {
 			// Respawning a pane changes its identity, not the owner of its
 			// existing server-side leases. Never relabel those handles and
@@ -1028,6 +1035,9 @@ func (w *FileReservationWatcher) prepareReservationAttempt(
 				paneID, reservation.AgentName, resolvedName)
 		}
 		reservation.AgentName = resolvedName
+	}
+	if len(reservation.ReservationID) == 0 {
+		reservation.binding = w.paneBindings[paneID].facts
 	}
 
 	existingFiles := make(map[string]bool, len(reservation.Files))
