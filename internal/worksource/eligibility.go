@@ -122,19 +122,9 @@ func (s *Snapshot) Filter(candidates []string, policy EligibilityPolicy) Eligibi
 			if !programAllowed {
 				exclusion.Reasons = append(exclusion.Reasons, "program_scope")
 			}
-			for _, dep := range row.Dependencies {
-				switch normalized(dep.Type) {
-				case "blocks", "conditional-blocks", "waits-for", "":
-					blockerID := strings.TrimSpace(dep.ID)
-					blocker, exists := s.issues[blockerID]
-					if !exists || (blocker.Status != "closed" && blocker.Status != "tombstone") {
-						exclusion.BlockedBy = append(exclusion.BlockedBy, blockerID)
-					}
-				}
-			}
+			exclusion.BlockedBy = s.unresolvedBlockers(row)
 			if len(exclusion.BlockedBy) > 0 {
 				exclusion.Reasons = append(exclusion.Reasons, "blocked")
-				exclusion.BlockedBy = sortedUnique(exclusion.BlockedBy)
 			}
 		}
 		if len(exclusion.Reasons) == 0 {
@@ -165,6 +155,21 @@ func (s *Snapshot) Filter(candidates []string, policy EligibilityPolicy) Eligibi
 		result.ReasonCode = NoClaimableCode
 	}
 	return result
+}
+
+func (s *Snapshot) unresolvedBlockers(row issue) []string {
+	var ids []string
+	for _, dep := range row.Dependencies {
+		switch normalized(dep.Type) {
+		case "blocks", "conditional-blocks", "waits-for", "":
+			id := strings.TrimSpace(dep.ID)
+			blocker, exists := s.issues[id]
+			if !exists || (blocker.Status != "closed" && blocker.Status != "tombstone") {
+				ids = append(ids, id)
+			}
+		}
+	}
+	return sortedUnique(ids)
 }
 
 func normalizedSet(values []string) map[string]bool {

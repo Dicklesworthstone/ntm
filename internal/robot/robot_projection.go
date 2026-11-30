@@ -932,6 +932,12 @@ func buildRuntimeAgentRows(snapshot *NormalizedSnapshot, collectedAt, staleAfter
 }
 
 func buildRuntimeWorkRows(section *adapters.WorkSection, collectedAt, staleAfter time.Time) map[string]*state.RuntimeWork {
+	return runtimeWorkRowsForID(section, collectedAt, staleAfter, "")
+}
+
+// An exact lookup walks the verified queues without allocating rows for every
+// unrelated item in a full ready observation.
+func runtimeWorkRowsForID(section *adapters.WorkSection, collectedAt, staleAfter time.Time, wanted string) map[string]*state.RuntimeWork {
 	rows := make(map[string]*state.RuntimeWork)
 	if section == nil {
 		return rows
@@ -946,7 +952,7 @@ func buildRuntimeWorkRows(section *adapters.WorkSection, collectedAt, staleAfter
 
 	assign := func(item adapters.WorkItem, status string) {
 		beadID := strings.TrimSpace(item.ID)
-		if beadID == "" {
+		if beadID == "" || (wanted != "" && beadID != wanted) {
 			return
 		}
 
