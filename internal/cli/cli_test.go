@@ -507,6 +507,7 @@ func resetFlags() {
 		}
 	}
 	resetRobotExtFlags()
+	robot.SetOutputFormat(robot.FormatAuto)
 	robotProcessExit = nil
 }
 
@@ -862,6 +863,8 @@ func createCLIWorkspaceProjectRoot(t *testing.T) (string, string) {
 }
 
 func TestResolveRobotFormat_DefaultAuto(t *testing.T) {
+	prevFormat := robot.GetOutputFormat()
+	t.Cleanup(func() { robot.SetOutputFormat(prevFormat) })
 	resetFlags()
 	t.Setenv("NTM_ROBOT_FORMAT", "")
 	t.Setenv("NTM_OUTPUT_FORMAT", "")
@@ -877,6 +880,8 @@ func TestResolveRobotFormat_DefaultAuto(t *testing.T) {
 }
 
 func TestResolveRobotFormat_EnvFallback(t *testing.T) {
+	prevFormat := robot.GetOutputFormat()
+	t.Cleanup(func() { robot.SetOutputFormat(prevFormat) })
 	resetFlags()
 	t.Setenv("NTM_ROBOT_FORMAT", "toon")
 	t.Setenv("NTM_OUTPUT_FORMAT", "")
@@ -3210,6 +3215,8 @@ func TestGetSessionWorkDirRejectsInvalidSessionName(t *testing.T) {
 }
 
 func TestResolveRobotFormat_NtmOutputFormatFallback(t *testing.T) {
+	prevFormat := robot.GetOutputFormat()
+	t.Cleanup(func() { robot.SetOutputFormat(prevFormat) })
 	resetFlags()
 	t.Setenv("NTM_ROBOT_FORMAT", "")
 	t.Setenv("NTM_OUTPUT_FORMAT", "toon")
@@ -3225,6 +3232,8 @@ func TestResolveRobotFormat_NtmOutputFormatFallback(t *testing.T) {
 }
 
 func TestResolveRobotFormat_ToonDefaultFallback(t *testing.T) {
+	prevFormat := robot.GetOutputFormat()
+	t.Cleanup(func() { robot.SetOutputFormat(prevFormat) })
 	resetFlags()
 	t.Setenv("NTM_ROBOT_FORMAT", "")
 	t.Setenv("NTM_OUTPUT_FORMAT", "")
@@ -3240,6 +3249,8 @@ func TestResolveRobotFormat_ToonDefaultFallback(t *testing.T) {
 }
 
 func TestResolveRobotFormat_FlagOverridesEnv(t *testing.T) {
+	prevFormat := robot.GetOutputFormat()
+	t.Cleanup(func() { robot.SetOutputFormat(prevFormat) })
 	resetFlags()
 	t.Setenv("NTM_ROBOT_FORMAT", "toon")
 	robotFormat = "json"
@@ -3254,6 +3265,8 @@ func TestResolveRobotFormat_FlagOverridesEnv(t *testing.T) {
 }
 
 func TestResolveRobotFormat_InvalidValueFallsBack(t *testing.T) {
+	prevFormat := robot.GetOutputFormat()
+	t.Cleanup(func() { robot.SetOutputFormat(prevFormat) })
 	resetFlags()
 	robotFormat = "xml"
 
@@ -3292,6 +3305,8 @@ func TestIsSessionMissingError(t *testing.T) {
 }
 
 func TestResolveRobotFormat_ConfigFallback(t *testing.T) {
+	prevFormat := robot.GetOutputFormat()
+	t.Cleanup(func() { robot.SetOutputFormat(prevFormat) })
 	resetFlags()
 	t.Setenv("NTM_ROBOT_FORMAT", "")
 	t.Setenv("NTM_OUTPUT_FORMAT", "")
