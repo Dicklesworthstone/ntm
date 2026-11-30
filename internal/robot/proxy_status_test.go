@@ -71,6 +71,17 @@ func TestBuildProxyRouteInfos_CountFallback(t *testing.T) {
 	}
 }
 
+func TestBuildProxyRouteInfos_CapsHugeCount(t *testing.T) {
+	t.Parallel()
+	status := &tools.ProxyStatus{
+		Routes: 1_000_000_000,
+	}
+	routes := buildProxyRouteInfos(status)
+	if len(routes) != maxPlaceholderProxyRoutes {
+		t.Fatalf("len(routes) = %d, want cap %d", len(routes), maxPlaceholderProxyRoutes)
+	}
+}
+
 func TestBuildProxyStatusInfo_UsesAvailabilityVersionWhenStatusMissing(t *testing.T) {
 	info := buildProxyStatusInfo(nil, &tools.ProxyAvailability{
 		Running: true,

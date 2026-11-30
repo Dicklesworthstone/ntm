@@ -1225,3 +1225,64 @@ func TestRunClearForceReleasesUnknownDispatchOutcome(t *testing.T) {
 		t.Fatalf("force clear release calls=%d remaining=%+v", releaseCalls, store.Get(beadID))
 	}
 }
+
+func TestRunClearSpecificBeads_TypedErrorCodesAndEmptyCSV(t *testing.T) {
+	origJSON := jsonOutput
+	origForce := assignForce
+	t.Cleanup(func() {
+		jsonOutput = origJSON
+		assignForce = origForce
+	})
+	jsonOutput = true
+	assignForce = false
+
+	session := "test-clear-typed-codes-" + fmt.Sprintf("%d", time.Now().UnixNano())
+	t.Setenv("NTM_ASSIGNMENTS_DIR", t.TempDir())
+	store := assignment.NewStore(session)
+	if _, err := store.Assign("bd-done", "Done task", 1, "claude", "GreenCastle", "prompt"); err != nil {
+		t.Fatalf("Assign: %v", err)
+	}
+	if err := store.MarkCompleted("bd-done"); err != nil {
+		t.Fatalf("MarkCompleted: %v", err)
+	}
+	if err := store.Save(); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	// 1. Empty CSV tokens only -> INVALID_FLAG
+	emptyOut, emptyErr := captureStdout(t, func() error {
+		return runClearSpecificBeads(&cobra.Command{}, session, " , , ")
+	})
+	if emptyErr == nil {
+		t.Fatalf("expected error on empty --clear CSV, output=%s", emptyOut)
+	}
+	var emptyEnv ClearAssignmentsEnvelope
+	if err := json.Unmarshal([]byte(emptyOut), &emptyEnv); err != nil {
+		t.Fatalf("unmarshal empty CSV envelope: %v (%s)", err, emptyOut)
+	}
+	if emptyEnv.Error == nil || emptyEnv.Error.Code != clearErrInvalidFlag {
+		t.Fatalf("expected %s, got %+v", clearErrInvalidFlag, emptyEnv.Error)
+	}
+
+	// 2. Mixed completed + missing bead with stray commas -> empty tokens dropped,
+	// typed per-bead ErrorCode populated for both ALREADY_COMPLETED and NOT_ASSIGNED.
+	mixedOut, mixedErr := captureStdout(t, func() error {
+		return runClearSpecificBeads(&cobra.Command{}, session, "bd-done, , bd-missing,")
+	})
+	if mixedErr == nil {
+		t.Fatalf("expected error clearing completed/missing beads, output=%s", mixedOut)
+	}
+	var mixedEnv ClearAssignmentsEnvelope
+	if err := json.Unmarshal([]byte(mixedOut), &mixedEnv); err != nil {
+		t.Fatalf("unmarshal mixed envelope: %v (%s)", err, mixedOut)
+	}
+	if mixedEnv.Data == nil || len(mixedEnv.Data.Cleared) != 2 {
+		t.Fatalf("expected 2 results (empty tokens skipped), got %+v", mixedEnv.Data)
+	}
+	if mixedEnv.Data.Cleared[0].ErrorCode != clearErrAlreadyCompleted || !mixedEnv.Data.Cleared[0].AssignmentFound {
+		t.Fatalf("completed bead result = %+v, want %s + AssignmentFound=true", mixedEnv.Data.Cleared[0], clearErrAlreadyCompleted)
+	}
+	if mixedEnv.Data.Cleared[1].ErrorCode != clearErrNotAssigned || mixedEnv.Data.Cleared[1].AssignmentFound {
+		t.Fatalf("missing bead result = %+v, want %s + AssignmentFound=false", mixedEnv.Data.Cleared[1], clearErrNotAssigned)
+	}
+}

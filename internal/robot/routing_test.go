@@ -2341,3 +2341,39 @@ func (s *AgentScorer) GetAvailableAgents(scored []ScoredAgent) []ScoredAgent {
 
 	return available
 }
+
+func TestAgentScorer_RespectReservationsAndReservationBonusFallback(t *testing.T) {
+	t.Parallel()
+
+	cfg := DefaultRoutingConfig()
+	cfg.AffinityEnabled = true
+	cfg.AffinityBonus = 0 // Defer to AgentMail.ReservationBonus fallback
+	cfg.AgentMail.Enabled = true
+	cfg.AgentMail.ReservationBonus = 18.0
+	cfg.AgentMail.RespectReservations = true
+
+	scorer := NewAgentScorer(cfg)
+	cache := NewReservationCache(nil, "/test", 30*time.Second)
+	cache.reservations = []agentmail.FileReservation{
+		{PathPattern: "internal/robot/routing.go", AgentName: "GreenCastle", Exclusive: true},
+	}
+	scorer.SetReservationCache(cache)
+	scorer.MapPaneToAgent("%1", "GreenCastle")
+	scorer.MapPaneToAgent("%2", "BlueLake")
+
+	holder := &ScoredAgent{PaneID: "%1", State: StateWaiting}
+	nonHolder := &ScoredAgent{PaneID: "%2", State: StateWaiting}
+	prompt := "Update internal/robot/routing.go"
+
+	holderBreakdown := scorer.calculateScoreComponents(holder, prompt)
+	if holderBreakdown.AffinityMatch != 1 || holderBreakdown.AffinityBonus != 18.0 {
+		t.Fatalf("holder breakdown = %+v, want match=1 bonus=18", holderBreakdown)
+	}
+
+	if excluded, reason := scorer.checkReservationExclusion(holder, prompt); excluded {
+		t.Fatalf("reservation holder unexpectedly excluded: %q", reason)
+	}
+	if excluded, reason := scorer.checkReservationExclusion(nonHolder, prompt); !excluded || reason == "" {
+		t.Fatalf("non-holder should be excluded when RespectReservations=true, got excluded=%v reason=%q", excluded, reason)
+	}
+}

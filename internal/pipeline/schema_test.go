@@ -1534,4 +1534,14 @@ func TestNestedWorkflowJSONPreservesNumbers(t *testing.T) {
 			t.Fatal("lossless dynamic numbers bypassed typed counter validation")
 		}
 	})
+	t.Run("mismatched explicit YAML collection tags rejected", func(t *testing.T) {
+		for _, bad := range []string{
+			"schema_version: \"2.0\"\nname: bad\nvars: !!int {a: 1}\nsteps:\n  - id: s1\n    command: true\n",
+			"schema_version: \"2.0\"\nname: bad\nsteps: !!str\n  - id: s1\n    command: true\n",
+		} {
+			if _, err := Parse([]byte(bad)); err == nil {
+				t.Fatalf("expected Parse to reject mismatched YAML collection tag in:\n%s", bad)
+			}
+		}
+	})
 }

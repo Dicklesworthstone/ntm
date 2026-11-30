@@ -260,3 +260,41 @@ func TestEnsureArraysNeverNullNormalizesNestedShapes(t *testing.T) {
 		}
 	}
 }
+
+func TestEnsureArraysNeverNull_CyclicPointerAndCopyRaceFree(t *testing.T) {
+	t.Parallel()
+	type node struct {
+		Items []string `json:"items"`
+		Next  *node    `json:"-"`
+	}
+	a := &node{}
+	b := &node{Next: a}
+	a.Next = b
+
+	// Must terminate without stack overflow on cyclic pointer graphs.
+	EnsureArraysNeverNull(a)
+	if a.Items == nil {
+		t.Fatal("expected a.Items to be normalized to empty slice")
+	}
+
+	// NormalizeArraysNeverNullCopy must not mutate caller-owned slices/maps.
+	shared := &struct {
+		Tags []string            `json:"tags"`
+		Meta map[string][]string `json:"meta"`
+	}{
+		Meta: map[string][]string{"k": nil},
+	}
+	copied, ok := NormalizeArraysNeverNullCopy(shared).(*struct {
+		Tags []string            `json:"tags"`
+		Meta map[string][]string `json:"meta"`
+	})
+	if !ok || copied == nil {
+		t.Fatalf("unexpected copy type: %T", copied)
+	}
+	if shared.Tags != nil || shared.Meta["k"] != nil {
+		t.Fatalf("NormalizeArraysNeverNullCopy mutated original input: %+v", shared)
+	}
+	if copied.Tags == nil || copied.Meta["k"] == nil {
+		t.Fatalf("NormalizeArraysNeverNullCopy failed to normalize copy: %+v", copied)
+	}
+}

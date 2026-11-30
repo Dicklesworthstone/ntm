@@ -2,6 +2,7 @@ package coordinator
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -330,6 +331,41 @@ func TestDetectDeadlocks_FourCycleSuggestionIsAlphabetical(t *testing.T) {
 	want := "ask A to release reservations first"
 	if got := r.Cycles[0].Suggestion; got != want {
 		t.Errorf("Suggestion = %q, want %q (4-cycle uses alphabetical fallback)", got, want)
+	}
+}
+
+func TestDetectDeadlocks_DenseCompleteGraphBoundedAndWarns(t *testing.T) {
+	t.Parallel()
+	// K_15 has billions of elementary cycles; without canonical-start + Johnson
+	// pruning + hard caps, DetectDeadlocks would hang for hours / OOM.
+	const n = 15
+	agents := make([]string, n)
+	for i := range agents {
+		agents[i] = fmt.Sprintf("agent-%02d", i)
+	}
+	edges := make([]WaitEdge, 0, n*(n-1))
+	for i := 0; i < n; i++ {
+		for j := 0; j < n; j++ {
+			if i == j {
+				continue
+			}
+			edges = append(edges, WaitEdge{
+				Waiter: agents[i],
+				Holder: agents[j],
+				Since:  deadlockClock()(),
+			})
+		}
+	}
+	start := time.Now()
+	report := DetectDeadlocks(edges, DetectDeadlockOptions{Now: deadlockClock()})
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("DetectDeadlocks on K_%d took %v (want bounded < 2s)", n, elapsed)
+	}
+	if len(report.Cycles) == 0 || len(report.Cycles) > maxDeadlockCycles {
+		t.Fatalf("Cycles = %d, want 1..%d", len(report.Cycles), maxDeadlockCycles)
+	}
+	if len(report.Warnings) == 0 {
+		t.Fatalf("expected truncation warning on dense K_%d graph, got none", n)
 	}
 }
 
