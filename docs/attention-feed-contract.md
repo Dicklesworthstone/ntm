@@ -91,6 +91,16 @@ prompt; it does not assert task completion. An agent waiting on its own
 background job is not idle. First samples, stale or failed observations, and
 replacement pane/process identities cannot fabricate an idle transition.
 
+If an idle-event write fails, the running monitor retains the original batch
+and retries it before collecting another attention sample. The event keeps its
+observed timestamp and pane/process identity even if the agent resumes work,
+capture fails, or the pane disappears. Attention intake pauses until that batch
+drains, bounding pending events to one session scan; timeline and recovery
+observations continue. Pending events are held in memory until committed, so
+only committed events survive a monitor process restart. Retries preserve the
+feed's existing retention window and do not reset journal-only fallback after
+cursor continuity has been lost.
+
 Tracker deltas describe successive valid observations. Intermediate statuses
 that change entirely between polling ticks are not reconstructed. Assignment
 webhooks remain a separate source of explicit bead outcome facts and can

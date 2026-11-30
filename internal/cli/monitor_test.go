@@ -447,14 +447,33 @@ func TestMonitorAttentionPreservesTransitionsAcrossCaptureFailures(t *testing.T)
 type monitorFailingAttentionStore struct {
 	*state.Store
 	failNext bool
+	failAll  bool
+	failAt   int
+	attempts []state.StoredAttentionEvent
 }
 
 func (s *monitorFailingAttentionStore) AppendAttentionEvent(event *state.StoredAttentionEvent) (int64, error) {
-	if s.failNext {
+	s.attempts = append(s.attempts, *event)
+	if s.failNext || s.failAll || (s.failAt > 0 && len(s.attempts) == s.failAt) {
 		s.failNext = false
 		return 0, errors.New("temporary attention write failure")
 	}
 	return s.Store.AppendAttentionEvent(event)
+}
+
+func monitorFailingAttentionTestFeed(t *testing.T) (*monitorFailingAttentionStore, *robot.AttentionFeed, string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "state.db")
+	store := &monitorFailingAttentionStore{Store: openFastCLIStateStore(t, path)}
+	previous := robot.PeekAttentionFeed()
+	feed := robot.NewAttentionFeed(robot.AttentionFeedConfig{JournalSize: 64, RetentionPeriod: time.Hour}, robot.WithAttentionStore(store))
+	robot.SetAttentionFeed(feed)
+	t.Cleanup(func() {
+		robot.SetAttentionFeed(previous)
+		feed.Stop()
+		store.Close()
+	})
+	return store, feed, path
 }
 
 func TestMonitorAttentionRetriesFailedDurableIdleEdge(t *testing.T) {
@@ -483,6 +502,248 @@ func TestMonitorAttentionRetriesFailedDurableIdleEdge(t *testing.T) {
 	rows, err := store.GetAttentionEventsSince(0, 100)
 	if err != nil || len(rows) != 1 || rows[0].EventType != string(robot.EventTypeAgentIdle) {
 		t.Fatalf("failed write consumed or duplicated the live edge: %+v %v", rows, err)
+	}
+}
+
+// An idle edge is a historical observation once it has been captured. A failed
+// write must not make delivery depend on the pane remaining idle, alive, or
+// observable on the next scan.
+func TestMonitorAttentionRetriesOriginalIdleAfterStateChanges(t *testing.T) {
+	tests := []struct {
+		name string
+		next func(*statuspkg.SessionObservation) error
+	}{
+		{"still idle", func(*statuspkg.SessionObservation) error { return nil }},
+		{"working", func(o *statuspkg.SessionObservation) error {
+			o.Panes[0].Current.Status.State = statuspkg.StateWorking
+			return nil
+		}},
+		{"own job", func(o *statuspkg.SessionObservation) error {
+			o.Panes[0].Current.Status.BackgroundJobCount = 1
+			return nil
+		}},
+		{"capture unavailable", func(o *statuspkg.SessionObservation) error {
+			o.Complete = false
+			o.Panes[0].Current.Status.State = statuspkg.StateUnknown
+			o.Panes[0].Current.Freshness = statuspkg.FreshnessUnavailable
+			o.Panes[0].Current.Error = "capture failed"
+			o.Failures = []statuspkg.ObservationFailure{{PaneID: "%34", Stage: "capture", Error: "capture failed"}}
+			return nil
+		}},
+		{"topology unavailable", func(o *statuspkg.SessionObservation) error {
+			*o = statuspkg.SessionObservation{}
+			return errors.New("topology failed")
+		}},
+		{"removed", func(o *statuspkg.SessionObservation) error {
+			o.Panes = nil
+			return nil
+		}},
+		{"process replaced", func(o *statuspkg.SessionObservation) error {
+			o.Panes[0].Metadata.PID++
+			return nil
+		}},
+		{"pane replaced", func(o *statuspkg.SessionObservation) error {
+			o.Panes[0].Pane.ID = "%35"
+			o.Panes[0].Metadata.ID = "%35"
+			o.Panes[0].Current.Status.PaneID = "%35"
+			return nil
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			store, feed, path := monitorFailingAttentionTestFeed(t)
+			current := monitorAttentionObservation("pending-idle", statuspkg.StateWorking)
+			var readErr error
+			observe := monitorAttentionObserver("", func(context.Context, string) (statuspkg.SessionObservation, error) {
+				return current, readErr
+			})
+			if _, err := observe(t.Context(), "pending-idle"); err != nil {
+				t.Fatal(err)
+			}
+			store.failNext = true
+			current = monitorAttentionObservation("pending-idle", statuspkg.StateIdle)
+			if _, err := observe(t.Context(), "pending-idle"); err != nil {
+				t.Fatal(err)
+			}
+			if len(store.attempts) != 1 || feed.CurrentCursor() != 0 {
+				t.Fatalf("failed idle append was lost or advertised: attempts=%+v cursor=%d", store.attempts, feed.CurrentCursor())
+			}
+			original := store.attempts[0]
+			current = monitorAttentionObservation("pending-idle", statuspkg.StateIdle)
+			readErr = tc.next(&current)
+			for range 2 {
+				if _, err := observe(t.Context(), "pending-idle"); !errors.Is(err, readErr) {
+					t.Fatalf("retry changed the observation error: got %v, want %v", err, readErr)
+				}
+			}
+			rows, err := store.GetAttentionEventsSince(0, 100)
+			if err != nil || len(rows) != 1 || len(store.attempts) != 2 {
+				t.Fatalf("later pane state lost or duplicated the pending edge: events=%+v attempts=%+v err=%v", rows, store.attempts, err)
+			}
+			got := rows[0]
+			if !got.Ts.Equal(original.Ts) || got.DedupKey != original.DedupKey || got.Details != original.Details ||
+				got.NextActions != original.NextActions || got.SessionName != "pending-idle" || got.EventType != string(robot.EventTypeAgentIdle) {
+				t.Fatalf("retry replaced the original idle occurrence: got=%+v original=%+v", got, original)
+			}
+
+			if tc.name != "working" {
+				return
+			}
+			// Read through another SQLite connection and feed, so the tending
+			// primitive cannot accidentally pass using the producer's journal.
+			readerStore := openFastCLIStateStore(t, path)
+			reader := robot.NewAttentionFeed(robot.AttentionFeedConfig{JournalSize: 16, RetentionPeriod: time.Hour}, robot.WithAttentionStore(readerStore))
+			t.Cleanup(func() {
+				reader.Stop()
+				readerStore.Close()
+			})
+			for _, profile := range []string{"operator", "debug"} {
+				for _, session := range []string{"pending-idle", "", "other-session"} {
+					code := -1
+					raw, err := captureStdout(t, func() error {
+						code = robot.PrintAttention(robot.AttentionOptions{
+							Session: session, Profile: profile, Feed: reader, Store: readerStore, ExplicitStore: true,
+							Timeout: 50 * time.Millisecond, PollInterval: time.Millisecond,
+						})
+						return nil
+					})
+					var response robot.AttentionResponse
+					if err != nil || json.Unmarshal([]byte(raw), &response) != nil {
+						t.Fatalf("profile=%s session=%q: invalid attention response %s: %v", profile, session, raw, err)
+					}
+					if session == "other-session" {
+						if code != 1 || response.WakeReason != "timeout" || response.TriggerEvent != nil {
+							t.Fatalf("profile=%s: pending event escaped session scope: code=%d output=%s", profile, code, raw)
+						}
+						continue
+					}
+					if code != 0 || response.WakeReason != "attention" || response.TriggerEvent == nil ||
+						response.TriggerEvent.Type != robot.EventTypeAgentIdle || response.TriggerEvent.Session != "pending-idle" ||
+						response.TriggerEvent.Ts != original.Ts.UTC().Format(time.RFC3339Nano) || response.TriggerEvent.DedupKey != original.DedupKey {
+						t.Fatalf("profile=%s session=%q: durable retry did not wake tending: code=%d output=%s", profile, session, code, raw)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestMonitorAttentionCanceledRetryPreservesPendingIdle(t *testing.T) {
+	store, feed, _ := monitorFailingAttentionTestFeed(t)
+	current := monitorAttentionObservation("test", statuspkg.StateWorking)
+	reads := 0
+	observe := monitorAttentionObserver("", func(context.Context, string) (statuspkg.SessionObservation, error) {
+		reads++
+		return current, nil
+	})
+	_, _ = observe(t.Context(), "test")
+	store.failNext = true
+	current = monitorAttentionObservation("test", statuspkg.StateIdle)
+	_, _ = observe(t.Context(), "test")
+	if len(store.attempts) != 1 {
+		t.Fatalf("expected one failed idle append, got %+v", store.attempts)
+	}
+	original := store.attempts[0]
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := observe(ctx, "test"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled retry returned %v", err)
+	}
+	if reads != 2 || len(store.attempts) != 1 || feed.CurrentCursor() != 0 {
+		t.Fatalf("canceled retry performed work: reads=%d attempts=%d cursor=%d", reads, len(store.attempts), feed.CurrentCursor())
+	}
+	current = monitorAttentionObservation("test", statuspkg.StateWorking)
+	_, _ = observe(t.Context(), "test")
+	rows, err := store.GetAttentionEventsSince(0, 100)
+	if err != nil || len(rows) != 1 || !rows[0].Ts.Equal(original.Ts) || rows[0].DedupKey != original.DedupKey {
+		t.Fatalf("cancellation consumed the pending occurrence: events=%+v err=%v", rows, err)
+	}
+}
+
+func TestMonitorAttentionPartialBatchRetriesInOrderWithoutUnboundedIntake(t *testing.T) {
+	store, _, _ := monitorFailingAttentionTestFeed(t)
+	sample := func(agentState statuspkg.AgentState) statuspkg.SessionObservation {
+		observation := monitorAttentionObservation("batch", agentState)
+		first := observation.Panes[0]
+		for i := 1; i < 3; i++ {
+			pane := first
+			pane.Metadata.ID = fmt.Sprintf("%%%d", 34+i)
+			pane.Metadata.Index += i
+			pane.Metadata.PID += i
+			pane.Metadata.Title = fmt.Sprintf("batch__cc_%d", pane.Metadata.Index)
+			pane.Pane = pane.Metadata.Ref()
+			pane.PaneName = pane.Metadata.Title
+			pane.Current.Status.PaneID = pane.Metadata.ID
+			observation.Panes = append(observation.Panes, pane)
+		}
+		return observation
+	}
+	current := sample(statuspkg.StateWorking)
+	reads := 0
+	observe := monitorAttentionObserver("", func(context.Context, string) (statuspkg.SessionObservation, error) {
+		reads++
+		return current, nil
+	})
+	_, _ = observe(t.Context(), "batch")
+	store.failAt = 2
+	current = sample(statuspkg.StateIdle)
+	originalAt := current.ObservedAt
+	_, _ = observe(t.Context(), "batch")
+	rows, err := store.GetAttentionEventsSince(0, 100)
+	if err != nil || len(rows) != 1 || len(store.attempts) != 2 {
+		t.Fatalf("partial batch did not stop at the failed event: events=%+v attempts=%+v err=%v", rows, store.attempts, err)
+	}
+	firstKey, failedKey := rows[0].DedupKey, store.attempts[1].DedupKey
+	store.failAll = true
+	// Observation still serves timeline/recovery while persistence is down,
+	// but these alternating states must not accumulate another event batch.
+	const unavailableScans = 12
+	for scan := range unavailableScans {
+		agentState := statuspkg.StateWorking
+		if scan%2 == 1 {
+			agentState = statuspkg.StateIdle
+		}
+		current = sample(agentState)
+		observed, err := observe(t.Context(), "batch")
+		if err != nil || !observed.ObservedAt.Equal(current.ObservedAt) || len(observed.Panes) != 3 {
+			t.Fatalf("attention outage blocked canonical observation: observation=%+v err=%v", observed, err)
+		}
+		if reads != scan+3 || len(store.attempts) != scan+3 || store.attempts[len(store.attempts)-1].DedupKey != failedKey {
+			t.Fatalf("outage advanced the batch or retried more than once per scan: reads=%d attempts=%+v", reads, store.attempts)
+		}
+	}
+	store.failAll = false
+	current = sample(statuspkg.StateWorking)
+	_, _ = observe(t.Context(), "batch")
+	rows, err = store.GetAttentionEventsSince(0, 100)
+	if err != nil || len(rows) != 3 {
+		t.Fatalf("recovery lost the batch or admitted outage transitions: events=%+v err=%v", rows, err)
+	}
+	for i, event := range rows {
+		var details struct {
+			PaneID string `json:"pane_id"`
+		}
+		if err := json.Unmarshal([]byte(event.Details), &details); err != nil {
+			t.Fatal(err)
+		}
+		if details.PaneID != fmt.Sprintf("%%%d", 34+i) || !event.Ts.Equal(originalAt) {
+			t.Fatalf("pending batch changed occurrence time or order: events=%+v", rows)
+		}
+	}
+	if rows[0].DedupKey != firstKey || rows[1].DedupKey != failedKey {
+		t.Fatalf("partial batch replayed a committed event or changed retry identity: %+v", rows)
+	}
+	current = sample(statuspkg.StateIdle)
+	_, _ = observe(t.Context(), "batch")
+	_, _ = observe(t.Context(), "batch")
+	rows, err = store.GetAttentionEventsSince(0, 100)
+	if err != nil || len(rows) != 6 {
+		t.Fatalf("new idle episodes after recovery were lost or duplicated: events=%+v err=%v", rows, err)
+	}
+	for i := range 3 {
+		if rows[i].DedupKey == rows[i+3].DedupKey || !rows[i+3].Ts.Equal(current.ObservedAt) {
+			t.Fatalf("new idle occurrence inherited its predecessor's identity: events=%+v", rows)
+		}
 	}
 }
 

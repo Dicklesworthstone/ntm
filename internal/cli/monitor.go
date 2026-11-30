@@ -707,15 +707,41 @@ type monitorAttentionState struct {
 // monitor restart. Physical IDs and PIDs keep a replacement at the same pane
 // index from inheriting its predecessor's state. Capture failures preserve
 // known state; a successfully observed disappearance discards it.
+//
+// Delivery state is separate from observation state: once an idle edge is
+// observed, its original event must survive later work, capture failures and
+// pane replacement until it is durable. A failed batch pauses attention intake
+// while timeline/recovery observations continue, bounding the pending events
+// to one session scan rather than accumulating an outage's entire history.
 func monitorAttentionObserver(projectDir string,
 	observe func(context.Context, string) (statuspkg.SessionObservation, error),
 ) func(context.Context, string) (statuspkg.SessionObservation, error) {
 	previous := make(map[monitorAttentionPane]monitorAttentionState)
+	var pending []robot.AttentionEvent
+	publishPending := func(ctx context.Context, feed *robot.AttentionFeed) {
+		if feed == nil {
+			return
+		}
+		for len(pending) > 0 && ctx.Err() == nil {
+			event := pending[0]
+			if _, err := feed.AppendDurable(event); err != nil {
+				slog.Warn("idle attention event could not be persisted", "session", event.Session,
+					"pane", event.Details["pane_id"], "error", err)
+				return
+			}
+			pending[0] = robot.AttentionEvent{}
+			pending = pending[1:]
+		}
+	}
 	return func(ctx context.Context, session string) (statuspkg.SessionObservation, error) {
 		if err := ctx.Err(); err != nil {
 			return statuspkg.SessionObservation{}, err
 		}
 		feed := robot.PeekAttentionFeed()
+		// Retry accepted events before collecting new evidence. In particular,
+		// a failed capture or a now-working/replaced pane cannot consume the
+		// only wake-up for an idle turn that was already observed.
+		publishPending(ctx, feed)
 		// Tracker observation is independent of pane-capture success and of
 		// the optional coordinator actions. No second polling loop is needed.
 		if feed != nil && projectDir != "" {
@@ -730,7 +756,7 @@ func monitorAttentionObserver(projectDir string,
 		if ctx.Err() != nil {
 			return observation, ctx.Err()
 		}
-		if err != nil || observation.Session != session || feed == nil {
+		if err != nil || observation.Session != session || feed == nil || len(pending) != 0 {
 			return observation, err
 		}
 
@@ -787,7 +813,7 @@ func monitorAttentionObserver(projectDir string,
 
 			at := current.ObservedAt.UTC().Format(time.RFC3339Nano)
 			paneRef := pane.Pane.Physical()
-			_, publishErr := feed.AppendDurable(robot.AttentionEvent{
+			pending = append(pending, robot.AttentionEvent{
 				Ts: at, Session: session, Pane: pane.Metadata.Index,
 				Category: robot.EventCategoryAgent, Type: robot.EventTypeAgentIdle,
 				Source: "session_monitor", Actionability: robot.ActionabilityInteresting, Severity: robot.SeverityInfo,
@@ -810,14 +836,9 @@ func monitorAttentionObserver(projectDir string,
 				// was acknowledged, while steady idle samples emit nothing.
 				DedupKey: fmt.Sprintf("monitor:idle:%s:%s:%d:%s", session, key.id, key.pid, at),
 			})
-			if publishErr != nil {
-				// Preserve the preceding state until the edge is durable. A
-				// transient SQLite failure must not consume the only wake-up.
-				slog.Warn("idle attention event could not be persisted", "session", session, "pane", key.id, "error", publishErr)
-				continue
-			}
 			previous[key] = next
 		}
+		publishPending(ctx, feed)
 		return observation, nil
 	}
 }
