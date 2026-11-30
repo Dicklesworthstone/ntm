@@ -827,22 +827,25 @@ func TestNotifyMacOS_BoundedByContextTimeout(t *testing.T) {
 		t.Fatalf("write stub: %v", err)
 	}
 	t.Setenv("PATH", tmpDir)
+	origTimeout := desktopNotifyTimeout
+	desktopNotifyTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { desktopNotifyTimeout = origTimeout })
 
 	start := time.Now()
 	err := notifyMacOS("test-title", "test-body")
 	elapsed := time.Since(start)
 
-	// We expect the 2 s context timeout to fire and exec.CommandContext
+	// We expect the context timeout to fire and exec.CommandContext
 	// to kill the stub. cmd.Run returns a non-nil err in that case
 	// (signal: killed). The contract we're locking is the elapsed
 	// ceiling, not the specific error type.
 	if err == nil {
 		t.Errorf("notifyMacOS returned nil err after sleep stub; expected non-nil from killed osascript")
 	}
-	// Allow generous slack above the 2 s ceiling for CI variance, but
+	// Allow generous slack above the 150 ms test ceiling for CI variance, but
 	// reject anything close to the stub's 30 s sleep.
-	if elapsed > 5*time.Second {
-		t.Fatalf("notifyMacOS elapsed = %v, want <= 5s (2s ceiling + slack); osascript stub blocks pipeline thread", elapsed)
+	if elapsed > 3*time.Second {
+		t.Fatalf("notifyMacOS elapsed = %v, want <= 3s (150ms ceiling + slack); osascript stub blocks pipeline thread", elapsed)
 	}
 }
 

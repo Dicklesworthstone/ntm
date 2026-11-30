@@ -181,12 +181,14 @@ func (n *Notifier) notifyDesktop(payload NotificationPayload) error {
 	}
 }
 
+var desktopNotifyTimeout = 2 * time.Second
+
 func notifyMacOS(title, body string) error {
 	// bd-coq43: bound osascript with the same 2 s ceiling notifyLinux uses
 	// (bd-7ramj.1) so a modal Apple permission dialog, wedged
 	// NotificationCenter, or TCC authorization stall can't freeze the
 	// pipeline thread.
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), desktopNotifyTimeout)
 	defer cancel()
 
 	script := fmt.Sprintf(`display notification %q with title %q`, body, title)
@@ -195,7 +197,7 @@ func notifyMacOS(title, body string) error {
 }
 
 func notifyLinux(title, body string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), desktopNotifyTimeout)
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, "notify-send", title, body)
