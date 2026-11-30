@@ -2996,23 +2996,11 @@ func recordSpawnRecoveryDeliveries(output *SpawnOutput) {
 			output.Recovery.DeliveredTo = append(output.Recovery.DeliveredTo, delivery.Pane)
 		}
 	}
-	multiWindow := spawnCoverageSpansMultipleWindows(output.Agents)
-	agentPaneByKey := make(map[string]string, len(output.Agents))
-	for _, agent := range output.Agents {
-		if agent.Type == "user" {
-			continue
-		}
-		agentPaneByKey[spawnCoveragePaneKey(agent.Pane, multiWindow)] = agent.Pane
-	}
 	for _, assigned := range output.Assignments {
 		// A replayed ledger row can describe a previous session's delivery.
 		// Only a receipt stamped by this spawn proves its handoff was sent.
 		if assigned.PromptSent && assigned.DeliveredAt != "" {
-			pane := assigned.Pane
-			if canonical, ok := agentPaneByKey[spawnCoveragePaneKey(assigned.Pane, multiWindow)]; ok && canonical != "" {
-				pane = canonical
-			}
-			output.Recovery.DeliveredTo = append(output.Recovery.DeliveredTo, pane)
+			output.Recovery.DeliveredTo = append(output.Recovery.DeliveredTo, assigned.Pane)
 		}
 	}
 }

@@ -60,13 +60,218 @@ func NormalizeArraysNeverNull(v interface{}) interface{} {
 	return copied.Elem().Interface()
 }
 
+type normalizeVisitKey struct {
+	ptr uintptr
+	len int // populated only for non-empty slices to distinguish s and s[:1]
+	typ reflect.Type
+}
+
+func implementsJSONMarshaler(v reflect.Value) bool {
+	if !v.IsValid() {
+		return false
+	}
+	t := v.Type()
+	if t == nil || t.Kind() == reflect.Interface {
+		return false
+	}
+	if t.Implements(jsonMarshalerType) {
+		return true
+	}
+	return v.CanAddr() && t.Kind() != reflect.Ptr && reflect.PointerTo(t).Implements(jsonMarshalerType)
+}
+
+// NormalizeArraysNeverNullCopy returns a value whose reachable nil non-byte
+// slices are replaced with empty slices without mutating caller-owned pointers,
+// slices, arrays, or maps. Safe for concurrent HTTP response writers sharing
+// immutable or shallow-cloned structs/maps across goroutines.
+func NormalizeArraysNeverNullCopy(v interface{}) interface{} {
+	if v == nil {
+		return nil
+	}
+	active := make(map[normalizeVisitKey]bool)
+	normalized, changed := normalizeValueCopy(reflect.ValueOf(v), active, 0)
+	if !changed {
+		return v
+	}
+	if !normalized.IsValid() {
+		return nil
+	}
+	return normalized.Interface()
+}
+
+const maxNormalizeCopyDepth = 64
+
+func normalizeValueCopy(v reflect.Value, active map[normalizeVisitKey]bool, depth int) (reflect.Value, bool) {
+	if !v.IsValid() || depth > maxNormalizeCopyDepth {
+		return v, false
+	}
+	t := v.Type()
+	if implementsJSONMarshaler(v) {
+		return v, false
+	}
+
+	switch v.Kind() {
+	case reflect.Ptr:
+		if v.IsNil() {
+			return v, false
+		}
+		key := normalizeVisitKey{ptr: v.Pointer(), typ: t}
+		if active[key] {
+			return v, false
+		}
+		active[key] = true
+		elem, changed := normalizeValueCopy(v.Elem(), active, depth+1)
+		delete(active, key)
+		if !changed {
+			return v, false
+		}
+		cp := reflect.New(t.Elem())
+		cp.Elem().Set(elem)
+		return cp, true
+
+	case reflect.Interface:
+		if v.IsNil() {
+			return v, false
+		}
+		elem, changed := normalizeValueCopy(v.Elem(), active, depth+1)
+		if !changed {
+			return v, false
+		}
+		return elem, true
+
+	case reflect.Struct:
+		var cp reflect.Value
+		changed := false
+		for i := 0; i < t.NumField(); i++ {
+			field := t.Field(i)
+			if field.PkgPath != "" {
+				continue
+			}
+			if field.Tag.Get("json") == "-" && !field.Anonymous {
+				continue
+			}
+			fv := v.Field(i)
+			normField, fieldChanged := normalizeValueCopy(fv, active, depth+1)
+			if !fieldChanged {
+				continue
+			}
+			if !changed {
+				cp = reflect.New(t).Elem()
+				cp.Set(v)
+				changed = true
+			}
+			cp.Field(i).Set(normField)
+		}
+		if !changed {
+			return v, false
+		}
+		return cp, true
+
+	case reflect.Slice:
+		if isByteSlice(t) {
+			return v, false
+		}
+		if v.IsNil() {
+			return reflect.MakeSlice(t, 0, 0), true
+		}
+		if v.Len() == 0 {
+			return v, false
+		}
+		key := normalizeVisitKey{ptr: v.Pointer(), len: v.Len(), typ: t}
+		if active[key] {
+			return v, false
+		}
+		active[key] = true
+		var cp reflect.Value
+		changed := false
+		for i := 0; i < v.Len(); i++ {
+			normElem, elemChanged := normalizeValueCopy(v.Index(i), active, depth+1)
+			if !elemChanged {
+				continue
+			}
+			if !changed {
+				cp = reflect.MakeSlice(t, v.Len(), v.Len())
+				reflect.Copy(cp, v)
+				changed = true
+			}
+			cp.Index(i).Set(normElem)
+		}
+		delete(active, key)
+		if !changed {
+			return v, false
+		}
+		return cp, true
+
+	case reflect.Array:
+		var cp reflect.Value
+		changed := false
+		for i := 0; i < v.Len(); i++ {
+			normElem, elemChanged := normalizeValueCopy(v.Index(i), active, depth+1)
+			if !elemChanged {
+				continue
+			}
+			if !changed {
+				cp = reflect.New(t).Elem()
+				cp.Set(v)
+				changed = true
+			}
+			cp.Index(i).Set(normElem)
+		}
+		if !changed {
+			return v, false
+		}
+		return cp, true
+
+	case reflect.Map:
+		if v.IsNil() {
+			return v, false
+		}
+		key := normalizeVisitKey{ptr: v.Pointer(), typ: t}
+		if active[key] {
+			return v, false
+		}
+		active[key] = true
+		var keys []reflect.Value
+		var vals []reflect.Value
+		iter := v.MapRange()
+		for iter.Next() {
+			mv := iter.Value()
+			normVal, valChanged := normalizeValueCopy(mv, active, depth+1)
+			if !valChanged {
+				continue
+			}
+			keys = append(keys, iter.Key())
+			vals = append(vals, normVal)
+		}
+		delete(active, key)
+		if len(keys) == 0 {
+			return v, false
+		}
+		cp := reflect.MakeMapWithSize(t, v.Len())
+		copyIter := v.MapRange()
+		for copyIter.Next() {
+			cp.SetMapIndex(copyIter.Key(), copyIter.Value())
+		}
+		for i := range keys {
+			val := vals[i]
+			if !val.IsValid() {
+				val = reflect.Zero(t.Elem())
+			}
+			cp.SetMapIndex(keys[i], val)
+		}
+		return cp, true
+	}
+
+	return v, false
+}
+
 func ensureValue(v reflect.Value, visited map[uintptr]bool) {
 	if !v.IsValid() {
 		return
 	}
 	t := v.Type()
 	// Custom marshalers own their JSON representation.
-	if t.Implements(jsonMarshalerType) && t.Kind() != reflect.Interface {
+	if implementsJSONMarshaler(v) {
 		return
 	}
 
@@ -115,7 +320,7 @@ func ensureValue(v reflect.Value, visited map[uintptr]bool) {
 				continue
 			}
 			fv := v.Field(i)
-			if fv.Kind() == reflect.Slice && fv.CanSet() && fv.IsNil() && !isByteSlice(fv.Type()) && !fv.Type().Implements(jsonMarshalerType) {
+			if fv.Kind() == reflect.Slice && fv.CanSet() && fv.IsNil() && !isByteSlice(fv.Type()) && !implementsJSONMarshaler(fv) {
 				fv.Set(reflect.MakeSlice(fv.Type(), 0, 0))
 				continue
 			}

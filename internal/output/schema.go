@@ -206,6 +206,7 @@ type AddResponse struct {
 	AddedAider       int            `json:"added_aider"`
 	AddedOpencode    int            `json:"added_opencode"`
 	AddedOmp         int            `json:"added_omp"`
+	AddedPi          int            `json:"added_pi"`
 	TotalAdded       int            `json:"total_added"`
 	NewPanes         []PaneResponse `json:"new_panes,omitempty"`
 	// AgentMail mirrors SpawnResponse.AgentMail: added panes are registered

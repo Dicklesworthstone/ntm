@@ -1651,6 +1651,9 @@ func restartLaunchAlias(agentType string) string {
 		// Relaunch omp with its skip-approval flag, matching the spawn
 		// default; omp picks its own default model.
 		return "omp --auto-approve"
+	case agent.AgentTypeCursor:
+		// Launch the Cursor Agent CLI rather than the desktop GUI `cursor` editor.
+		return "cursor-agent --yolo"
 	case "", agent.AgentTypeUnknown:
 		return string(agent.AgentTypeClaudeCode)
 	default:

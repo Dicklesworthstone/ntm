@@ -2387,33 +2387,31 @@ func restartAgentLaunchCommandWithOverride(cfg *config.Config, agentType, varian
 		case "grok":
 			tmpl = cfg.Agents.Grok
 		case "cursor":
-			// Fall back to the default cursor-agent template when [agents] cursor
-			// is unset so a respawn launches `cursor-agent --yolo` rather than the
-			// bare desktop GUI `cursor` binary.
 			tmpl = cfg.Agents.Cursor
-			if strings.TrimSpace(tmpl) == "" {
-				tmpl = config.DefaultAgentTemplates().Cursor
-			}
 		case "windsurf":
 			tmpl = cfg.Agents.Windsurf
 		case "aider":
 			tmpl = cfg.Agents.Aider
 		case "oc":
-			// Fall back to the model-aware default when [agents] oc is unset
-			// so a respawn launches the real `opencode` binary rather than the
-			// bare `oc` alias. See ntm#193.
 			tmpl = cfg.Agents.Opencode
-			if strings.TrimSpace(tmpl) == "" {
-				tmpl = config.DefaultOpencodeCommand
-			}
 		case "omp":
-			tmpl = config.OmpCommandOrDefault(cfg.Agents.Omp)
+			tmpl = cfg.Agents.Omp
 		case "ollama":
 			tmpl = cfg.Agents.Ollama
 		}
 	}
-	if strings.TrimSpace(tmpl) == "" && resolved == "pi" {
-		tmpl, _ = resolveRestartPiCommandAndEnv()
+	// Apply safe default templates even when cfg is nil or the section is unset.
+	if strings.TrimSpace(tmpl) == "" {
+		switch resolved {
+		case "cursor":
+			tmpl = config.DefaultAgentTemplates().Cursor
+		case "oc":
+			tmpl = config.DefaultOpencodeCommand
+		case "omp":
+			tmpl = config.DefaultOmpCommand
+		case "pi":
+			tmpl, _ = resolveRestartPiCommandAndEnv()
+		}
 	}
 	appendArgs := func(cmd string) string {
 		if override.Args != "" {
