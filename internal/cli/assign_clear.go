@@ -267,11 +267,37 @@ func assignmentStatusIsTerminalForCleanup(status assignment.AssignmentStatus) bo
 	return status == assignment.StatusCompleted || status == assignment.StatusFailed || status == assignment.StatusReassigned
 }
 
+func splitTrimNonEmptyCSV(raw string) []string {
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
 // runClearSpecificBeads handles --clear flag (clear specific bead assignments).
 func runClearSpecificBeads(cmd *cobra.Command, session string, clearBeads string) error {
-	beadIDs := strings.Split(clearBeads, ",")
-	for i := range beadIDs {
-		beadIDs[i] = strings.TrimSpace(beadIDs[i])
+	beadIDs := splitTrimNonEmptyCSV(clearBeads)
+	if len(beadIDs) == 0 {
+		err := errors.New("--clear requires at least one bead ID")
+		if IsJSONOutput() {
+			return emitJSONFailureEnvelope(ClearAssignmentsEnvelope{
+				Command:    "assign",
+				Subcommand: "clear",
+				Session:    session,
+				Timestamp:  time.Now().UTC().Format(time.RFC3339),
+				Success:    false,
+				Warnings:   []string{},
+				Error: &ClearAssignmentsError{
+					Code:    clearErrInvalidFlag,
+					Message: err.Error(),
+				},
+			})
+		}
+		return err
 	}
 	return runClearSelectedAssignments(cmd, session, beadIDs, "clear")
 }
@@ -336,16 +362,39 @@ func runClearSelectedAssignmentsFromStore(cmd *cobra.Command, store *assignment.
 
 		assignments := store.GetAll()
 		var foundAssignment *assignment.Assignment
-		for _, a := range assignments {
-			if a.BeadID == beadID && (a.Status != assignment.StatusCompleted || assignForce) {
+		var completedAssignment *assignment.Assignment
+		for i := range assignments {
+			a := assignments[i]
+			if a.BeadID != beadID {
+				continue
+			}
+			if a.Status != assignment.StatusCompleted || assignForce {
 				foundAssignment = &a
 				break
+			}
+			if completedAssignment == nil {
+				completedAssignment = &a
 			}
 		}
 
 		if foundAssignment == nil {
 			result.Success = false
-			result.Error = "assignment not found or already completed"
+			if completedAssignment != nil {
+				result.PreviousPane = completedAssignment.Pane
+				result.PreviousAgent = completedAssignment.AgentName
+				result.PreviousAgentType = completedAssignment.AgentType
+				result.PreviousStatus = string(completedAssignment.Status)
+				result.AssignmentFound = true
+				result.Error = "assignment already completed (use --force to clear)"
+				result.ErrorCode = clearErrAlreadyCompleted
+			} else {
+				result.Error = "assignment not found"
+				result.ErrorCode = clearErrNotAssigned
+			}
+			if typedFailureCode == "" {
+				typedFailureCode = result.ErrorCode
+				typedFailureMessage = result.Error
+			}
 		} else {
 			result.PreviousPane = foundAssignment.Pane
 			result.PreviousAgent = foundAssignment.AgentName
@@ -373,6 +422,9 @@ func runClearSelectedAssignmentsFromStore(cmd *cobra.Command, store *assignment.
 				result.Success = false
 				result.Error = clearErr.Error()
 				result.ErrorCode = clearAssignmentFailureCode(clearErr)
+				if result.ErrorCode == "" {
+					result.ErrorCode = clearErrInternal
+				}
 				if typedFailureCode == "" && result.ErrorCode != "" {
 					typedFailureCode = result.ErrorCode
 					typedFailureMessage = result.Error

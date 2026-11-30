@@ -730,10 +730,7 @@ func runAssign(cmd *cobra.Command, args []string) error {
 
 	var beadIDs []string
 	if assignBeads != "" {
-		beadIDs = strings.Split(assignBeads, ",")
-		for i := range beadIDs {
-			beadIDs[i] = strings.TrimSpace(beadIDs[i])
-		}
+		beadIDs = splitTrimNonEmptyCSV(assignBeads)
 	}
 
 	if assignDryRun {
@@ -1013,9 +1010,6 @@ type AssignCommandOptions struct {
 	Force        bool
 	IgnoreDeps   bool
 	Prompt       string
-
-	Clear     string
-	ClearPane string
 
 	WithCASS   bool
 	NoCASS     bool
