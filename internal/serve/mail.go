@@ -321,6 +321,41 @@ func writeAgentMailMessageActionError(w http.ResponseWriter, reqID string, err e
 	}
 }
 
+func isPureAgentMailReservationConflict(err error) bool {
+	return isPureAgentMailReservationConflictDepth(err, 0)
+}
+
+func isPureAgentMailReservationConflictDepth(err error, depth int) bool {
+	if err == nil || depth > 32 || errors.Is(err, agentmail.ErrReservationUnverified) {
+		return false
+	}
+	if err == agentmail.ErrReservationConflict {
+		return true
+	}
+	switch e := err.(type) {
+	case interface{ Unwrap() []error }:
+		subs := e.Unwrap()
+		found := false
+		for _, sub := range subs {
+			if sub == nil {
+				continue
+			}
+			found = true
+			if !isPureAgentMailReservationConflictDepth(sub, depth+1) {
+				return false
+			}
+		}
+		return found
+	case interface{ Unwrap() error }:
+		if inner := e.Unwrap(); inner != nil {
+			return isPureAgentMailReservationConflictDepth(inner, depth+1)
+		}
+		return agentmail.IsReservationConflict(err)
+	default:
+		return agentmail.IsReservationConflict(err)
+	}
+}
+
 func writeAgentMailReservationError(w http.ResponseWriter, reqID string, err error, notImplementedMessage string, contextDetails ...map[string]interface{}) {
 	var details map[string]interface{}
 	if len(contextDetails) > 0 {
@@ -329,7 +364,11 @@ func writeAgentMailReservationError(w http.ResponseWriter, reqID string, err err
 	switch {
 	case errors.Is(err, agentmail.ErrAgentNotRegistered):
 		writeErrorResponse(w, http.StatusNotFound, ErrCodeAgentNotFound, err.Error(), details, reqID)
-	case agentmail.IsReservationConflict(err):
+	case errors.Is(err, agentmail.ErrReservationUnverified):
+		// Grant verification failed after a reservation call may have mutated
+		// server state; never report 501 NOT_IMPLEMENTED or 409 CONFLICT.
+		writeErrorResponse(w, http.StatusBadGateway, ErrCodeMailUnavailable, err.Error(), details, reqID)
+	case isPureAgentMailReservationConflict(err):
 		writeErrorResponse(w, http.StatusConflict, ErrCodeConflict, err.Error(), details, reqID)
 	default:
 		writeAgentMailHandlerError(w, reqID, err, ErrCodeNotFound, agentmail.IsNotFound, notImplementedMessage, "", details)

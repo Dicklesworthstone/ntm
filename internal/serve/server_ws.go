@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"net/http"
 	"net/url"
 	"strings"
@@ -600,6 +601,9 @@ func (c *WSClient) clearLastTopicSentLocked(pattern string) {
 		return
 	}
 	if !isWildcardTopic(pattern) {
+		if _, bestOpts, ok := c.effectiveTopicOptionMatchLocked(pattern); ok && bestOpts.ThrottleMS > 0 {
+			return
+		}
 		delete(c.lastTopicSent, pattern)
 		return
 	}
@@ -607,10 +611,8 @@ func (c *WSClient) clearLastTopicSentLocked(pattern string) {
 		if !matchTopic(pattern, k) {
 			continue
 		}
-		if bestPattern, bestOpts, ok := c.effectiveTopicOptionMatchLocked(k); ok && bestOpts.ThrottleMS > 0 {
-			if !isWildcardTopic(bestPattern) || len(bestPattern) > len(pattern) {
-				continue
-			}
+		if _, bestOpts, ok := c.effectiveTopicOptionMatchLocked(k); ok && bestOpts.ThrottleMS > 0 {
+			continue
 		}
 		delete(c.lastTopicSent, k)
 	}
@@ -1283,7 +1285,9 @@ func (c *WSClient) handleSubscribe(msg WSMessage) {
 	since := int64(-1)
 	if sinceRaw, hasSince := msg.Data["since"]; hasSince {
 		f, ok := sinceRaw.(float64)
-		if !ok || f < 0 {
+		// float64(math.MaxInt64) rounds up to 2^63 (9223372036854775808.0), so
+		// strict < 9223372036854775808 prevents int64(f) overflow wrapping negative.
+		if !ok || math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || f >= 9223372036854775808 || math.Trunc(f) != f {
 			c.sendError(msg.RequestID, "invalid_since", "since must be a non-negative integer event seq")
 			return
 		}

@@ -1140,3 +1140,50 @@ func TestHandleBugsEmptyArrayAndCreateBeadArgValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestRunScanAsync_FailsClosedWhenAllRequestedLanguagesDisabled(t *testing.T) {
+	argsFile := installStubUBSForServeTest(t)
+	projectDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(projectDir, ".ntm.yaml"), []byte("scanner:\n  tools:\n    disabled:\n      - python\n"), 0o644); err != nil {
+		t.Fatalf("write .ntm.yaml: %v", err)
+	}
+	if err := os.WriteFile(argsFile, nil, 0o600); err != nil {
+		t.Fatalf("reset args file: %v", err)
+	}
+
+	srv, _ := setupTestServer(t)
+	srv.projectDir = projectDir
+	resetScannerStoreForTest()
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/scanner/run", strings.NewReader(`{"languages":[" python "]}`))
+	req.RemoteAddr = "127.0.0.1:12345"
+	req = req.WithContext(withRoleContext(req.Context(), &RoleContext{
+		Role:   RoleAdmin,
+		UserID: "tester",
+	}))
+	rec := httptest.NewRecorder()
+	srv.Router().ServeHTTP(rec, req)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("status=%d body=%s, want 202", rec.Code, rec.Body.String())
+	}
+
+	var resp map[string]interface{}
+	if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	scanID, _ := resp["scan_id"].(string)
+	if scanID == "" {
+		t.Fatalf("missing scan_id: %v", resp)
+	}
+	completed := waitForCompletedScanForTest(t, scanID)
+	if completed.State != ScanStateFailed || !strings.Contains(completed.Error, "scanner.tools policy") {
+		t.Fatalf("expected failed scan due to scanner.tools policy, got state=%s err=%q", completed.State, completed.Error)
+	}
+	rawArgs, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatalf("read ubs args file: %v", err)
+	}
+	if len(strings.TrimSpace(string(rawArgs))) != 0 {
+		t.Fatalf("expected ubs NOT to run when all requested languages are disabled, but saw args: %q", string(rawArgs))
+	}
+}

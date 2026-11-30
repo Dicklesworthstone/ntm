@@ -79,6 +79,7 @@ export function GitHooksAndRedactionPanel() {
     mutationFn: () =>
       apiFetch<HooksStatusResponse>("/api/v1/hooks/run", {
         method: "POST",
+        timeoutMs: 120_000,
         body: JSON.stringify({
           hook_type: selectedHookType,
           fail_on_warning: failOnWarning,

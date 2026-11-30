@@ -78,6 +78,40 @@ export interface WebhookOutboxResponse extends ApiEnvelope {
   entry?: WebhookOutboxEntry;
 }
 
+const MAX_CLIENT_WAIT_TIMEOUT_MS = 2_147_483_647;
+
+function parseGoDurationMs(raw: string): number {
+  const trimmed = raw.trim();
+  if (!trimmed) return 30_000;
+  const re = /(\d+(?:\.\d+)?)(ms|s|m|h)/g;
+  let totalMs = 0;
+  let matched = false;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(trimmed)) !== null) {
+    matched = true;
+    const val = Number(match[1]);
+    if (!Number.isFinite(val)) continue;
+    switch (match[2]) {
+      case "ms":
+        totalMs += val;
+        break;
+      case "s":
+        totalMs += val * 1_000;
+        break;
+      case "m":
+        totalMs += val * 60_000;
+        break;
+      case "h":
+        totalMs += val * 3_600_000;
+        break;
+    }
+  }
+  if (!matched || !Number.isFinite(totalMs) || totalMs <= 0) {
+    return 30_000;
+  }
+  return Math.min(Math.ceil(totalMs), MAX_CLIENT_WAIT_TIMEOUT_MS);
+}
+
 export function RequestLifecycleAndOutboxPanel() {
   const [requestIdInput, setRequestIdInput] = useState("");
   const [requestSessionInput, setRequestSessionInput] = useState("");
@@ -110,10 +144,12 @@ export function RequestLifecycleAndOutboxPanel() {
       if (mode === "wait") {
         const timeoutVal = waitTimeout.trim() || "5s";
         params.set("timeout", timeoutVal);
+        const clientTimeoutMs = Math.max(30_000, parseGoDurationMs(timeoutVal) + 10_000);
         return apiFetch<DurableRequestStatus>(
           `/api/v1/requests/${encoded}/wait?${params.toString()}`,
           {
             method: "POST",
+            timeoutMs: clientTimeoutMs,
             body: JSON.stringify({
               timeout: timeoutVal,
               ...(trimmedSession ? { session: trimmedSession } : {}),

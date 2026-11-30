@@ -6698,9 +6698,11 @@ export interface components {
         BugNotifyEnvelopeResponse: {
             channel: string;
             findings_count: number;
+            message?: string;
             min_severity: string;
             notified: boolean;
             request_id?: string;
+            status_code?: number;
             success: boolean;
             timestamp: string;
         };
@@ -9603,7 +9605,8 @@ export interface components {
         MailAckEnvelopeResponse: {
             acknowledged: boolean;
             acknowledged_at?: string;
-            message_id: string;
+            message_id: number;
+            read_at?: string;
             request_id?: string;
             success: boolean;
             timestamp: string;
@@ -9753,7 +9756,7 @@ export interface components {
             timestamp: string;
         };
         MailReadEnvelopeResponse: {
-            message_id: string;
+            message_id: number;
             read: boolean;
             read_at?: string;
             request_id?: string;
@@ -11452,16 +11455,10 @@ export interface components {
             paths?: string[];
         };
         RenewReservationsEnvelopeResponse: {
-            file_reservations: components["schemas"]["RenewedReservation"][];
             renewed: number;
-            /** @description Unique request correlation identifier. */
             request_id?: string;
-            /** @description Whether the operation succeeded. */
+            reservations: components["schemas"]["RenewedReservation"][];
             success: boolean;
-            /**
-             * Format: date-time
-             * @description RFC3339 response timestamp.
-             */
             timestamp: string;
         };
         RenewReservationsRequest: {
@@ -16861,6 +16858,10 @@ export interface operations {
                 window_before_ms?: number;
                 /** @description Replay window milliseconds after target. */
                 window_after_ms?: number;
+                /** @description Return the most recent matching events instead of oldest-first. */
+                tail?: boolean;
+                /** @description Sort order for returned events: asc or desc. */
+                order?: string;
             };
             header?: never;
             path?: never;
@@ -32942,7 +32943,12 @@ export interface operations {
     };
     post_api_v1_worktrees_agent_merge: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Optional session owning the agent worktree; auto-resolved when unique. */
+                session?: string;
+                /** @description Optional existing absolute project directory override (alias: ?project=). */
+                project_dir?: string;
+            };
             header?: never;
             path: {
                 /** @description The agent identifier */

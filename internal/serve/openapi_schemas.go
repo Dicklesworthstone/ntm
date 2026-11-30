@@ -336,8 +336,10 @@ type BugNotifyEnvelopeResponse struct {
 	APIResponse
 	Notified      bool   `json:"notified"`
 	Channel       string `json:"channel"`
+	StatusCode    int    `json:"status_code,omitempty"`
 	FindingsCount int    `json:"findings_count"`
 	MinSeverity   string `json:"min_severity"`
+	Message       string `json:"message,omitempty"`
 }
 
 type CASSInsightsEnvelopeResponse struct {
@@ -481,16 +483,17 @@ type MailMessageEnvelopeResponse struct {
 
 type MailReadEnvelopeResponse struct {
 	APIResponse
-	MessageID string `json:"message_id"`
+	MessageID int    `json:"message_id"`
 	Read      bool   `json:"read"`
 	ReadAt    string `json:"read_at,omitempty"`
 }
 
 type MailAckEnvelopeResponse struct {
 	APIResponse
-	MessageID      string `json:"message_id"`
+	MessageID      int    `json:"message_id"`
 	Acknowledged   bool   `json:"acknowledged"`
 	AcknowledgedAt string `json:"acknowledged_at,omitempty"`
+	ReadAt         string `json:"read_at,omitempty"`
 }
 
 type MailSearchEnvelopeResponse struct {
@@ -521,6 +524,12 @@ type ReservationConflictsEnvelopeResponse struct {
 	APIResponse
 	Conflicts    []agentmail.ReservationConflict `json:"conflicts"`
 	HasConflicts bool                            `json:"has_conflicts"`
+}
+
+type RenewReservationsEnvelopeResponse struct {
+	APIResponse
+	Renewed      int                            `json:"renewed"`
+	Reservations []agentmail.RenewedReservation `json:"reservations"`
 }
 
 type PipelinesListEnvelopeResponse struct {
@@ -943,6 +952,8 @@ var servedRouteSchemasByHandler = map[string]routeSchemaSpec{
 			{Name: "as_of", Type: "string", Description: "Reconstruct context at or before RFC3339 timestamp."},
 			{Name: "window_before_ms", Type: "integer", Description: "Replay window milliseconds before target."},
 			{Name: "window_after_ms", Type: "integer", Description: "Replay window milliseconds after target."},
+			{Name: "tail", Type: "boolean", Description: "Return the most recent matching events instead of oldest-first."},
+			{Name: "order", Type: "string", Description: "Sort order for returned events: asc or desc."},
 		},
 	},
 	"handleAttentionDigestV1": {
@@ -1052,7 +1063,7 @@ var servedRouteSchemasByHandler = map[string]routeSchemaSpec{
 	"handleReservationConflicts":    {Response: ReservationConflictsEnvelopeResponse{}, Envelope: true},
 	"handleGetReservation":          {Response: ReservationEnvelopeResponse{}, Envelope: true},
 	"handleReleaseReservationByID":  {ComponentName: "ReleaseReservationsEnvelopeResponse", Response: agentmail.ReleaseReservationsResult{}, Envelope: true, QueryParams: []routeQueryParam{{Name: "agent_name", Type: "string", Description: "Agent releasing reservation."}}},
-	"handleRenewReservation":        {ComponentName: "RenewReservationsEnvelopeResponse", Response: agentmail.RenewReservationsResult{}, Envelope: true, Request: RenewReservationsRequest{}},
+	"handleRenewReservation":        {Response: RenewReservationsEnvelopeResponse{}, Envelope: true, Request: RenewReservationsRequest{}},
 	"handleForceReleaseReservation": {ComponentName: "ForceReleaseEnvelopeResponse", Response: agentmail.ForceReleaseResult{}, Envelope: true, Request: ForceReleaseRequest{}},
 
 	// Pipelines
@@ -1225,6 +1236,10 @@ var servedRouteSchemasByHandler = map[string]routeSchemaSpec{
 		Response: WorktreeMergeEnvelopeResponse{},
 		Envelope: true,
 		Request:  MergeWorktreeRequest{},
+		QueryParams: []routeQueryParam{
+			{Name: "session", Type: "string", Description: "Optional session owning the agent worktree; auto-resolved when unique."},
+			{Name: "project_dir", Type: "string", Description: "Optional existing absolute project directory override (alias: ?project=)."},
+		},
 	},
 	"handleDeleteWorktreeV1": {
 		Response: WorktreeDeleteEnvelopeResponse{},

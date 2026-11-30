@@ -188,6 +188,7 @@ export default function AgentsPage() {
         `/api/v1/sessions/${encodeURIComponent(sessionId)}/agents/spawn`,
         {
           method: "POST",
+          timeoutMs: 120_000,
           body: JSON.stringify(body),
         }
       ),

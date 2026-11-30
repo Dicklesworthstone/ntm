@@ -2059,6 +2059,22 @@
             "schema": {
               "type": "integer"
             }
+          },
+          {
+            "name": "tail",
+            "in": "query",
+            "description": "Return the most recent matching events instead of oldest-first.",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "order",
+            "in": "query",
+            "description": "Sort order for returned events: asc or desc.",
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -22434,6 +22450,22 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "session",
+            "in": "query",
+            "description": "Optional session owning the agent worktree; auto-resolved when unique.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "project_dir",
+            "in": "query",
+            "description": "Optional existing absolute project directory override (alias: ?project=).",
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "requestBody": {
@@ -27698,6 +27730,9 @@
           "findings_count": {
             "type": "integer"
           },
+          "message": {
+            "type": "string"
+          },
           "min_severity": {
             "type": "string"
           },
@@ -27706,6 +27741,9 @@
           },
           "request_id": {
             "type": "string"
+          },
+          "status_code": {
+            "type": "integer"
           },
           "success": {
             "type": "boolean"
@@ -36876,6 +36914,9 @@
             "type": "string"
           },
           "message_id": {
+            "type": "integer"
+          },
+          "read_at": {
             "type": "string"
           },
           "request_id": {
@@ -37374,7 +37415,7 @@
         "type": "object",
         "properties": {
           "message_id": {
-            "type": "string"
+            "type": "integer"
           },
           "read": {
             "type": "boolean"
@@ -43014,32 +43055,28 @@
       "RenewReservationsEnvelopeResponse": {
         "type": "object",
         "properties": {
-          "file_reservations": {
+          "renewed": {
+            "type": "integer"
+          },
+          "request_id": {
+            "type": "string"
+          },
+          "reservations": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/RenewedReservation"
             }
           },
-          "renewed": {
-            "type": "integer"
-          },
-          "request_id": {
-            "type": "string",
-            "description": "Unique request correlation identifier."
-          },
           "success": {
-            "type": "boolean",
-            "description": "Whether the operation succeeded."
+            "type": "boolean"
           },
           "timestamp": {
-            "type": "string",
-            "format": "date-time",
-            "description": "RFC3339 response timestamp."
+            "type": "string"
           }
         },
         "required": [
-          "file_reservations",
           "renewed",
+          "reservations",
           "success",
           "timestamp"
         ]

@@ -400,5 +400,28 @@ describe("API Client", () => {
         })
       ).rejects.toMatchObject({ status: 404, code: "NOT_FOUND" });
     });
+
+    it("honors timeoutMs: null (disables default 15s timeout) and custom timeoutMs", async () => {
+      saveConnectionConfig({ baseUrl: "http://127.0.0.1:7337" });
+      const fetchSpy = vi.fn(async () =>
+        new Response(JSON.stringify({ success: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        })
+      );
+      vi.stubGlobal("fetch", fetchSpy);
+
+      await apiFetch("/api/v1/pipelines/exec", { method: "POST", timeoutMs: null });
+      const [, nullInit] = fetchSpy.mock.calls[0] as unknown as [string, RequestInit];
+      expect(nullInit.signal).toBeUndefined();
+
+      await apiFetch("/api/v1/requests/req-1/wait", { method: "POST", timeoutMs: 45_000 });
+      const [, customInit] = fetchSpy.mock.calls[1] as unknown as [string, RequestInit];
+      expect(customInit.signal).toBeDefined();
+
+      // Oversized timeoutMs must clamp safely without throwing RangeError.
+      await apiFetch("/api/v1/requests/req-1/wait", { method: "POST", timeoutMs: 9e15 });
+      expect(fetchSpy).toHaveBeenCalledTimes(3);
+    });
   });
 });

@@ -748,16 +748,66 @@ func (s *Server) runScanAsync(scan *ScanRecord, opts ScanOptionsRequest) {
 		StagedOnly:       opts.StagedOnly,
 		DiffOnly:         opts.DiffOnly,
 	}
+	normalizeLangList := func(in []string) []string {
+		out := make([]string, 0, len(in))
+		for _, raw := range in {
+			for _, part := range strings.Split(raw, ",") {
+				if trimmed := strings.TrimSpace(part); trimmed != "" {
+					out = append(out, trimmed)
+				}
+			}
+		}
+		return out
+	}
+	scanOpts.Languages = normalizeLangList(scanOpts.Languages)
 	if scanCfg != nil {
 		if len(scanOpts.Languages) == 0 {
 			if len(scanCfg.Tools.Enabled) > 0 {
-				scanOpts.Languages = append([]string(nil), scanCfg.Tools.Enabled...)
+				scanOpts.Languages = normalizeLangList(scanCfg.Tools.Enabled)
 			} else if len(scanCfg.Defaults.Languages) > 0 {
-				scanOpts.Languages = append([]string(nil), scanCfg.Defaults.Languages...)
+				scanOpts.Languages = normalizeLangList(scanCfg.Defaults.Languages)
 			}
 		}
-		if len(scanOpts.ExcludeLanguages) == 0 && len(scanCfg.Tools.Disabled) > 0 {
-			scanOpts.ExcludeLanguages = append([]string(nil), scanCfg.Tools.Disabled...)
+		hadExplicitLanguages := len(scanOpts.Languages) > 0
+		if hadExplicitLanguages && (len(scanCfg.Tools.Enabled) > 0 || len(scanCfg.Tools.Disabled) > 0) {
+			filtered := make([]string, 0, len(scanOpts.Languages))
+			for _, lang := range scanOpts.Languages {
+				if scanCfg.Tools.IsToolEnabled(lang) {
+					filtered = append(filtered, lang)
+				}
+			}
+			scanOpts.Languages = filtered
+			if len(scanOpts.Languages) == 0 {
+				now := time.Now().UTC()
+				policyErr := "all requested languages are disabled by scanner.tools policy"
+				scannerStore.UpdateScan(scan.ID, func(sr *ScanRecord) {
+					sr.State = ScanStateFailed
+					sr.Error = policyErr
+					sr.CompletedAt = &now
+				})
+				completed = true
+				s.publishScannerEvent("scanner.failed", map[string]interface{}{
+					"scan_id": scan.ID,
+					"error":   policyErr,
+				})
+				return
+			}
+		}
+		if len(scanCfg.Tools.Disabled) > 0 {
+			existing := make(map[string]struct{}, len(scanOpts.ExcludeLanguages))
+			for _, ex := range scanOpts.ExcludeLanguages {
+				existing[strings.ToLower(strings.TrimSpace(ex))] = struct{}{}
+			}
+			for _, disabled := range scanCfg.Tools.Disabled {
+				key := strings.ToLower(strings.TrimSpace(disabled))
+				if key == "" {
+					continue
+				}
+				if _, seen := existing[key]; !seen {
+					existing[key] = struct{}{}
+					scanOpts.ExcludeLanguages = append(scanOpts.ExcludeLanguages, disabled)
+				}
+			}
 		}
 	}
 	// Clamp the client-supplied timeout. An unbounded value left the scan
@@ -1420,6 +1470,7 @@ func (s *Server) handleBugsNotify(w http.ResponseWriter, r *http.Request) {
 		"channel":        channel,
 		"status_code":    statusCode,
 		"findings_count": len(toNotify),
+		"min_severity":   minSeverity,
 		"message":        fmt.Sprintf("Notification delivered for %d findings", len(toNotify)),
 	}, reqID)
 }

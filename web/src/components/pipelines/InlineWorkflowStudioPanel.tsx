@@ -13,7 +13,6 @@ import { useState, type FormEvent } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   apiFetch,
-  apiRequestSignal,
   formatApiErrorMessage,
   type ApiEnvelope,
 } from "@/lib/api/client";
@@ -132,7 +131,7 @@ export function InlineWorkflowStudioPanel({
       }
       return apiFetch<PipelineExecResponse>("/api/v1/pipelines/exec", {
         method: "POST",
-        signal: execBackground ? apiRequestSignal(30_000) : undefined,
+        timeoutMs: execBackground ? 30_000 : null,
         body: JSON.stringify({
           workflow: {
             schema_version: "2.0",

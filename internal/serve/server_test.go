@@ -1229,22 +1229,71 @@ func TestHandleReplyMessage_ContactBlocked(t *testing.T) {
 func TestHandleReservePaths_ConflictReturnsStructured409(t *testing.T) {
 	t.Parallel()
 
-	mailClient := newMockAgentMailMCPClient(t, map[string]func(map[string]interface{}) (interface{}, *agentmail.JSONRPCError){
-		"file_reservation_paths": func(args map[string]interface{}) (interface{}, *agentmail.JSONRPCError) {
-			return agentmail.ReservationResult{
+	projectDir := t.TempDir()
+	canonicalKey := agentmail.CanonicalProjectKey(projectDir)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req agentmail.JSONRPCRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("decode jsonrpc request: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		params, _ := req.Params.(map[string]interface{})
+		var payload interface{}
+		switch req.Method {
+		case "tools/call":
+			if params["name"] != "file_reservation_paths" {
+				t.Errorf("unexpected tool call: %v", params["name"])
+			}
+			payload = agentmail.ReservationResult{
 				Granted: []agentmail.FileReservation{
-					{ID: 7, PathPattern: "internal/serve/*.go", AgentName: "BlueLake", Exclusive: true},
+					{
+						ID:          7,
+						ProjectID:   42,
+						PathPattern: "internal/serve/*.go",
+						AgentName:   "BlueLake",
+						Exclusive:   true,
+						ExpiresTS:   agentmail.FlexTime{Time: time.Date(2099, 1, 1, 0, 0, 0, 0, time.UTC)},
+					},
 				},
 				Conflicts: []agentmail.ReservationConflict{
 					{Path: "internal/serve/*.go", Holders: []string{"RedStone"}},
 				},
-			}, nil
-		},
-	})
+			}
+		case "resources/read":
+			uri, _ := params["uri"].(string)
+			var text []byte
+			if strings.HasPrefix(uri, "resource://project/") {
+				text, _ = json.Marshal(map[string]any{"id": 42, "slug": "test", "human_key": canonicalKey})
+			} else {
+				text, _ = json.Marshal([]map[string]any{{
+					"id":           7,
+					"project_id":   42,
+					"agent":        "BlueLake",
+					"path_pattern": "internal/serve/*.go",
+					"exclusive":    true,
+					"created_ts":   "2026-01-01T00:00:00Z",
+					"expires_ts":   "2099-01-01T00:00:00Z",
+				}})
+			}
+			payload = map[string]any{"contents": []map[string]string{{"text": string(text)}}}
+		default:
+			t.Errorf("unexpected method: %s", req.Method)
+		}
+		raw, _ := json.Marshal(payload)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(agentmail.JSONRPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result:  raw,
+		})
+	}))
+	t.Cleanup(ts.Close)
 
 	srv, _ := setupTestServer(t)
-	srv.projectDir = t.TempDir()
-	srv.mailClient = mailClient
+	srv.projectDir = projectDir
+	srv.mailClient = agentmail.NewClient(agentmail.WithBaseURL(ts.URL + "/"))
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/reservations", strings.NewReader(`{"agent_name":"BlueLake","paths":["internal/serve/*.go"],"exclusive":true}`))
@@ -1277,6 +1326,46 @@ func TestHandleReservePaths_ConflictReturnsStructured409(t *testing.T) {
 	}
 	if len(resp.Details.Conflicts) != 1 {
 		t.Fatalf("len(details.conflicts) = %d, want 1", len(resp.Details.Conflicts))
+	}
+}
+
+func TestHandleReservePaths_UnverifiedPartialConflictFailsClosed(t *testing.T) {
+	t.Parallel()
+
+	// Mock only tools/call without resources/read so grant ownership readback fails
+	// with ErrReservationUnverified + ErrReservationConflict.
+	mailClient := newMockAgentMailMCPClient(t, map[string]func(map[string]interface{}) (interface{}, *agentmail.JSONRPCError){
+		"file_reservation_paths": func(args map[string]interface{}) (interface{}, *agentmail.JSONRPCError) {
+			return agentmail.ReservationResult{
+				Granted: []agentmail.FileReservation{
+					{ID: 7, PathPattern: "internal/serve/*.go", AgentName: "BlueLake", Exclusive: true},
+				},
+				Conflicts: []agentmail.ReservationConflict{
+					{Path: "internal/serve/*.go", Holders: []string{"RedStone"}},
+				},
+			}, nil
+		},
+	})
+
+	srv, _ := setupTestServer(t)
+	srv.projectDir = t.TempDir()
+	srv.mailClient = mailClient
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/reservations", strings.NewReader(`{"agent_name":"BlueLake","paths":["internal/serve/*.go"],"exclusive":true}`))
+
+	srv.handleReservePaths(rec, req)
+
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want %d (fail-closed on unverified grant); body: %s", rec.Code, http.StatusBadGateway, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"unverified":true`) {
+		t.Fatalf("expected unverified inspection evidence in details, got: %s", rec.Body.String())
+	}
+	select {
+	case ev := <-srv.wsHub.broadcast:
+		t.Fatalf("unverified reservation must NOT broadcast WS event, got %+v", ev)
+	default:
 	}
 }
 

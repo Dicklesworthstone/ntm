@@ -190,6 +190,7 @@ export default function EnsemblePage() {
     mutationFn: (body: EnsembleSpawnRequest) =>
       apiFetch<EnsembleSpawnResponse>("/api/v1/ensemble/spawn", {
         method: "POST",
+        timeoutMs: 120_000,
         body: JSON.stringify(body),
       }),
     onSuccess: (res, vars) => {
@@ -221,6 +222,7 @@ export default function EnsemblePage() {
         `/api/v1/ensemble/sessions/${encodeURIComponent(session)}/synthesize`,
         {
           method: "POST",
+          timeoutMs: 120_000,
           body: JSON.stringify(body),
         }
       ),

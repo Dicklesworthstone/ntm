@@ -134,8 +134,16 @@ func (s *Server) handleReservePaths(w http.ResponseWriter, r *http.Request) {
 		Exclusive:  req.Exclusive,
 		Reason:     req.Reason,
 	})
-	if err != nil && (!agentmail.IsReservationConflict(err) || result == nil) {
-		writeAgentMailReservationError(w, reqID, err, "creating reservations is not supported by the configured Agent Mail server")
+	if err != nil && (!isPureAgentMailReservationConflict(err) || result == nil || len(result.Conflicts) == 0) {
+		var errDetails map[string]interface{}
+		if errors.Is(err, agentmail.ErrReservationUnverified) && result != nil && (len(result.Granted) > 0 || len(result.Conflicts) > 0) {
+			errDetails = map[string]interface{}{
+				"unverified": true,
+				"granted":    result.Granted,
+				"conflicts":  result.Conflicts,
+			}
+		}
+		writeAgentMailReservationError(w, reqID, err, "creating reservations is not supported by the configured Agent Mail server", errDetails)
 		return
 	}
 	if result == nil {

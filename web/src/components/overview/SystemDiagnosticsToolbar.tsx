@@ -106,6 +106,7 @@ export function SystemDiagnosticsToolbar() {
     mutationFn: (format: "zip" | "tar.gz") =>
       apiFetch<SupportBundleArchiveResponse>("/api/v1/support-bundle", {
         method: "POST",
+        timeoutMs: 120_000,
         body: JSON.stringify({
           format,
           redact_mode: "redact",

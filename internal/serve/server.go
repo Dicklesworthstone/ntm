@@ -1213,15 +1213,22 @@ func writeError(w http.ResponseWriter, status int, message string) {
 // writeErrorResponse writes a structured error response matching robot mode format.
 func writeErrorResponse(w http.ResponseWriter, status int, code, message string, details map[string]interface{}, requestID string) {
 	var hint string
+	var normalizedDetails map[string]interface{}
 	if details != nil {
-		if v, ok := details["hint"]; ok {
-			if s, ok := v.(string); ok && s != "" {
-				hint = s
+		normalizedDetails = make(map[string]interface{}, len(details))
+		for k, v := range details {
+			if k == "hint" {
+				if s, ok := v.(string); ok && s != "" {
+					hint = s
+				}
+				continue
 			}
-			delete(details, "hint")
-			if len(details) == 0 {
-				details = nil
-			}
+			normalizedDetails[k] = v
+		}
+		if len(normalizedDetails) == 0 {
+			normalizedDetails = nil
+		} else if normalized, ok := robot.NormalizeArraysNeverNullCopy(normalizedDetails).(map[string]interface{}); ok {
+			normalizedDetails = normalized
 		}
 	}
 
@@ -1233,7 +1240,7 @@ func writeErrorResponse(w http.ResponseWriter, status int, code, message string,
 		},
 		Error:     message,
 		ErrorCode: code,
-		Details:   details,
+		Details:   normalizedDetails,
 		Hint:      hint,
 	}
 	writeJSON(w, status, resp)
@@ -1241,15 +1248,16 @@ func writeErrorResponse(w http.ResponseWriter, status int, code, message string,
 
 // writeSuccessResponse writes a success response with the given data.
 func writeSuccessResponse(w http.ResponseWriter, status int, data map[string]interface{}, requestID string) {
-	if data == nil {
-		data = make(map[string]interface{})
+	payload := make(map[string]interface{}, len(data)+3)
+	for k, v := range data {
+		payload[k] = v
 	}
-	data["success"] = true
-	data["timestamp"] = time.Now().UTC().Format(time.RFC3339)
+	payload["success"] = true
+	payload["timestamp"] = time.Now().UTC().Format(time.RFC3339)
 	if requestID != "" {
-		data["request_id"] = requestID
+		payload["request_id"] = requestID
 	}
-	writeJSON(w, status, data)
+	writeJSON(w, status, robot.NormalizeArraysNeverNullCopy(payload))
 }
 
 func robotErrorHTTPStatus(code string) int {

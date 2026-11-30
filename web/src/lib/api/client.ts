@@ -19,12 +19,17 @@ export interface ConnectionConfig {
 const CONNECTION_KEY = "ntm-connection";
 export const DEFAULT_NTM_BASE_URL = "http://localhost:7337";
 export const DEFAULT_API_TIMEOUT_MS = 15_000;
+const MAX_ABORT_TIMEOUT_MS = 2_147_483_647;
 
 export function apiRequestSignal(timeoutMs = DEFAULT_API_TIMEOUT_MS): AbortSignal | undefined {
   if (typeof AbortSignal === "undefined" || typeof AbortSignal.timeout !== "function") {
     return undefined;
   }
-  return AbortSignal.timeout(timeoutMs);
+  const normalized =
+    typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? Math.min(Math.ceil(timeoutMs), MAX_ABORT_TIMEOUT_MS)
+      : DEFAULT_API_TIMEOUT_MS;
+  return AbortSignal.timeout(normalized);
 }
 
 export function formatApiErrorMessage(error: unknown): string {
@@ -307,24 +312,40 @@ export async function typedPost<P extends PathsWithMethod<"post">>(
   return unwrapTypedResponse<OpSuccessJson<paths[P]["post"]>>(res);
 }
 
+export type ApiFetchOptions = RequestInit & {
+  /**
+   * Override the default 15s request timeout in milliseconds.
+   * Pass `null` to disable the default timeout (e.g., for synchronous long-running actions).
+   */
+  timeoutMs?: number | null;
+};
+
 /**
  * Shared JSON envelope fetch helper with Bearer auth, timeout signal, and
  * loop-safe /connect redirect on 401 Unauthorized.
  */
 export async function apiFetch<T>(
   path: string,
-  options: RequestInit = {}
+  options: ApiFetchOptions = {}
 ): Promise<T> {
+  const { timeoutMs, signal: explicitSignal, ...fetchOptions } = options;
   const baseUrl = getBaseUrl();
   const headers: HeadersInit = {
     "Content-Type": "application/json",
     ...getAuthHeaders(),
-    ...(options.headers || {}),
+    ...(fetchOptions.headers || {}),
   };
 
+  const resolvedSignal =
+    explicitSignal !== undefined
+      ? explicitSignal
+      : timeoutMs === null
+        ? undefined
+        : apiRequestSignal(timeoutMs);
+
   const response = await fetch(`${baseUrl}${path}`, {
-    ...options,
-    signal: options.signal ?? apiRequestSignal(),
+    ...fetchOptions,
+    signal: resolvedSignal,
     headers,
   });
 

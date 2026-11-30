@@ -1,15 +1,21 @@
 package serve
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/Dicklesworthstone/ntm/internal/agentmail"
 	"github.com/Dicklesworthstone/ntm/internal/redaction"
+	"github.com/Dicklesworthstone/ntm/internal/robot"
 	"github.com/Dicklesworthstone/ntm/internal/scanner"
 )
 
@@ -482,15 +488,25 @@ func TestWSClient_SubscriptionOptionsThrottleMaxLinesAndRawMode(t *testing.T) {
 	if len(client.lastTopicSent) > maxTopicsPerClient {
 		t.Fatalf("lastTopicSent grew to %d, want <= %d", len(client.lastTopicSent), maxTopicsPerClient)
 	}
-	// Refresh pinned entry after eviction churn, then unsubscribe the broader wildcard.
+	// Refresh pinned entry after eviction churn. Unsubscribing panes:proj:* while
+	// broader panes:* (throttle_ms=100) is still active must preserve throttle state
+	// for panes:proj:* under panes:*; unsubscribing all covering wildcards evicts
+	// concrete keys except the still-active exact subscription panes:proj:pinned.
 	client.recordTopicSent("panes:proj:pinned", now.Add(time.Second), 5000*time.Millisecond)
 	client.Unsubscribe([]string{"panes:proj:*"})
 	if _, kept := client.lastTopicSent["panes:proj:pinned"]; !kept {
 		t.Fatal("Unsubscribe(panes:proj:*) wiped throttle state of more-specific active subscription panes:proj:pinned")
 	}
+	if len(client.lastTopicSent) <= 1 {
+		t.Fatal("Unsubscribe(panes:proj:*) wiped concrete throttle keys still governed by active broader wildcard panes:*")
+	}
+	client.Unsubscribe([]string{"panes:*", "*"})
+	if _, kept := client.lastTopicSent["panes:proj:pinned"]; !kept {
+		t.Fatal("Unsubscribe(panes:*, *) wiped throttle state of active exact subscription panes:proj:pinned")
+	}
 	for k := range client.lastTopicSent {
 		if strings.HasPrefix(k, "panes:proj:") && k != "panes:proj:pinned" {
-			t.Fatalf("Unsubscribe(panes:proj:*) left stale concrete key %q in lastTopicSent", k)
+			t.Fatalf("Unsubscribe(all wildcards) left stale concrete key %q in lastTopicSent", k)
 		}
 	}
 
@@ -511,5 +527,130 @@ func TestWSClient_SubscriptionOptionsThrottleMaxLinesAndRawMode(t *testing.T) {
 	formatted := formatPaneOutputEvent(replayFrame, WSSubscriptionOptions{MaxLinesPerMsg: 2, Mode: "raw"}, defaultReplay)
 	if !strings.Contains(string(formatted), `"truncated":true`) || !strings.Contains(string(formatted), `"data":"r2\nr3"`) || !strings.Contains(string(formatted), `"seq":42`) {
 		t.Fatalf("replay formatPaneOutputEvent failed: %s", string(formatted))
+	}
+}
+
+func TestWriteSuccessResponse_NormalizesNilSlicesToEmptyArrays(t *testing.T) {
+	t.Parallel()
+	type payload struct {
+		Items []string `json:"items"`
+	}
+	sharedPtr := &payload{Items: nil}
+	sharedNested := map[string]interface{}{
+		"nil_slice": ([]string)(nil),
+		"nested":    sharedPtr,
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			rec := httptest.NewRecorder()
+			writeSuccessResponse(rec, http.StatusOK, map[string]interface{}{
+				"shared": sharedNested,
+			}, fmt.Sprintf("req-nil-slice-%d", id))
+			body := rec.Body.String()
+			if strings.Contains(body, `"nil_slice":null`) || strings.Contains(body, `"items":null`) {
+				t.Errorf("writeSuccessResponse emitted JSON null for nil slice: %s", body)
+			}
+			if !strings.Contains(body, `"nil_slice":[]`) || !strings.Contains(body, `"items":[]`) {
+				t.Errorf("writeSuccessResponse did not normalize nil slices to []: %s", body)
+			}
+
+			errRec := httptest.NewRecorder()
+			writeErrorResponse(errRec, http.StatusConflict, ErrCodeConflict, "conflict", map[string]interface{}{
+				"hint":   "retry",
+				"shared": sharedNested,
+			}, fmt.Sprintf("err-nil-slice-%d", id))
+			errBody := errRec.Body.String()
+			if strings.Contains(errBody, `"nil_slice":null`) || strings.Contains(errBody, `"items":null`) {
+				t.Errorf("writeErrorResponse emitted JSON null for nil slice: %s", errBody)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	// Caller-owned shared containers must never be mutated in place.
+	if sharedPtr.Items != nil {
+		t.Fatalf("writeSuccessResponse mutated caller-owned struct pointer: %#v", sharedPtr.Items)
+	}
+	if s, ok := sharedNested["nil_slice"].([]string); !ok || s != nil {
+		t.Fatalf("writeSuccessResponse mutated caller-owned nested map: %#v", sharedNested["nil_slice"])
+	}
+
+	// Verify struct/first-field address aliasing (&outer == &outer.First) still normalizes Ref.
+	type inner struct {
+		Items []string `json:"items"`
+	}
+	type outer struct {
+		First inner  `json:"first"`
+		Ref   *inner `json:"ref"`
+	}
+	o := &outer{}
+	o.Ref = &o.First
+	recAlias := httptest.NewRecorder()
+	writeSuccessResponse(recAlias, http.StatusOK, map[string]interface{}{"outer": o}, "req-alias")
+	if strings.Contains(recAlias.Body.String(), `"items":null`) {
+		t.Fatalf("struct/first-field address aliasing left nil slice unnormalized: %s", recAlias.Body.String())
+	}
+
+	// Verify branching cyclic slices terminate immediately without exponential blowup.
+	cyclic := make([]interface{}, 2)
+	cyclic[0] = cyclic
+	cyclic[1] = cyclic
+	_ = robot.NormalizeArraysNeverNullCopy(cyclic)
+}
+
+func TestWSSubscribe_RejectsOverflowAndFractionalSince(t *testing.T) {
+	t.Parallel()
+	hub := NewWSHub()
+	go hub.Run()
+	defer hub.Stop()
+
+	client := &WSClient{
+		id:           "since-validation",
+		hub:          hub,
+		send:         make(chan []byte, 16),
+		topics:       make(map[string]struct{}),
+		topicOptions: make(map[string]WSSubscriptionOptions),
+	}
+
+	for _, badSince := range []interface{}{float64(1e20), float64(1.5), float64(-1), "bad"} {
+		client.handleSubscribe(WSMessage{
+			Type: WSMsgSubscribe,
+			Data: map[string]interface{}{
+				"topics": []interface{}{"global"},
+				"since":  badSince,
+			},
+		})
+		select {
+		case raw := <-client.send:
+			if !strings.Contains(string(raw), `"type":"error"`) || !strings.Contains(string(raw), `"code":"invalid_since"`) {
+				t.Fatalf("since=%v sent unexpected frame: %s", badSince, string(raw))
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("since=%v produced no error frame", badSince)
+		}
+	}
+}
+
+func TestIsPureAgentMailReservationConflict(t *testing.T) {
+	t.Parallel()
+	if !isPureAgentMailReservationConflict(agentmail.ErrReservationConflict) {
+		t.Fatal("pure ErrReservationConflict should return true")
+	}
+	if !isPureAgentMailReservationConflict(fmt.Errorf("wrapped: %w", agentmail.ErrReservationConflict)) {
+		t.Fatal("single-wrapped pure ErrReservationConflict should return true")
+	}
+	if isPureAgentMailReservationConflict(agentmail.ErrReservationUnverified) {
+		t.Fatal("ErrReservationUnverified must return false")
+	}
+	if isPureAgentMailReservationConflict(errors.Join(agentmail.ErrReservationConflict, agentmail.ErrReservationUnverified)) {
+		t.Fatal("joined conflict+unverified error must return false")
+	}
+	wrappedMixed := fmt.Errorf("reserve paths: %w", errors.Join(agentmail.ErrReservationConflict, context.DeadlineExceeded))
+	if isPureAgentMailReservationConflict(wrappedMixed) {
+		t.Fatal("wrapped conflict+deadline error must return false")
 	}
 }
