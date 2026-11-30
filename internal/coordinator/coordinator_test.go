@@ -909,8 +909,11 @@ func TestStopCancelsAutomaticActionTmuxProbes(t *testing.T) {
 					c.mailNudge.fetchInbox = func(context.Context, agentmail.FetchInboxOptions) ([]agentmail.InboxMessage, error) {
 						return []agentmail.InboxMessage{{}}, nil
 					}
-					c.mailNudge.lastNudgeAt = func(string) (time.Time, bool) { return time.Time{}, false }
-					c.mailNudge.recordNudge = func(string, string, time.Time) { mutations.Add(1) }
+					c.mailNudge.lastNudgeAt = func(string) (time.Time, bool, error) { return time.Time{}, false, nil }
+					c.mailNudge.claimNudge = func(string, string, time.Time, *time.Time) (bool, error) {
+						mutations.Add(1)
+						return true, nil
+					}
 					c.mailNudge.dispatch = func(context.Context, []tmux.Pane, tmux.Pane, string) error {
 						mutations.Add(1)
 						return nil
