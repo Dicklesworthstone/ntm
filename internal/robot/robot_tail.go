@@ -252,44 +252,54 @@ func GetTail(opts TailOptions) (*TailOutput, error) {
 			continue
 		}
 
-		rawOutput := paneObservation.RawOutput
-		captureProvenance := "live"
-		if opts.Fresh {
-			// --fresh: bypass the observer's buffered content entirely and
-			// capture the pane directly right now. Buffered observations can
-			// lag transient states for several ticks, which is exactly when
-			// post-action verification consults tail (ntm-mxcp / AP-41). A
-			// failed direct capture keeps the buffered content rather than
-			// degrading a working surface.
-			if freshRaw, freshErr := capturePaneFallback(pane, opts.Lines); freshErr == nil {
-				rawOutput = freshRaw
-				captureProvenance = "fresh"
-				paneCapturedAt = FormatTimestamp(time.Now().UTC())
-			}
-		}
-		cleanOutput := status.StripANSI(rawOutput)
-		outputLines := splitLines(cleanOutput)
-		truncated := len(outputLines) >= opts.Lines
-
-		output.Panes[paneKey] = PaneOutput{
-			Type:                  paneAgentType(pane),
-			State:                 tailObservationState(paneObservation.Current.Status.State),
-			Lines:                 outputLines,
-			Truncated:             truncated,
-			PanePID:               pane.PID,
-			CaptureCollectedAt:    paneCapturedAt,
-			CaptureProvenance:     captureProvenance,
-			ObservationState:      string(paneObservation.Current.Status.State),
-			ObservationFreshness:  string(paneObservation.Current.Freshness),
-			ObservationConfidence: paneObservation.Current.Confidence,
-			SafeToDispatch:        paneObservation.SafeToDispatch(),
-		}
+		output.Panes[paneKey] = currentTailPaneOutput(opts, observer, paneObservation, capturePaneFallback)
 	}
 
 	// Generate agent hints based on pane states
 	output.AgentHints = generateTailHints(output.Panes)
 
 	return output, nil
+}
+
+// currentTailPaneOutput keeps each frame's capture and its dispatch verdict together.
+func currentTailPaneOutput(opts TailOptions, observer *status.SessionObserver, paneObservation status.PaneObservation, capture func(tmux.Pane, int) (string, error)) PaneOutput {
+	pane := paneObservation.Metadata
+	rawOutput := paneObservation.RawOutput
+	captureProvenance := "live"
+	if opts.Fresh {
+		// --fresh: bypass the observer's buffered content entirely and
+		// capture the pane directly right now. Buffered observations can
+		// lag transient states for several ticks, which is exactly when
+		// post-action verification consults tail (ntm-mxcp / AP-41). A
+		// failed direct capture keeps the buffered content rather than
+		// degrading a working surface.
+		if freshRaw, freshErr := capture(pane, opts.Lines); freshErr == nil {
+			rawOutput = freshRaw
+			captureProvenance = "fresh"
+			// Recompute the verdict from the same frame that supplies Lines.
+			paneObservation = observer.ObservePaneCapture(opts.Session, tmux.PaneActivity{
+				Pane:         pane,
+				LastActivity: paneObservation.Current.Status.LastActive,
+			}, freshRaw, nil)
+		}
+	}
+	cleanOutput := status.StripANSI(rawOutput)
+	outputLines := splitLines(cleanOutput)
+	truncated := len(outputLines) >= opts.Lines
+
+	return PaneOutput{
+		Type:                  paneAgentType(pane),
+		State:                 tailObservationState(paneObservation.Current.Status.State),
+		Lines:                 outputLines,
+		Truncated:             truncated,
+		PanePID:               pane.PID,
+		CaptureCollectedAt:    FormatTimestamp(paneObservation.Current.ObservedAt),
+		CaptureProvenance:     captureProvenance,
+		ObservationState:      string(paneObservation.Current.Status.State),
+		ObservationFreshness:  string(paneObservation.Current.Freshness),
+		ObservationConfidence: paneObservation.Current.Confidence,
+		SafeToDispatch:        paneObservation.SafeToDispatch(),
+	}
 }
 
 // capturePaneFallback performs the direct live capture behind GetTail's
@@ -442,9 +452,21 @@ func generateTailHints(panes map[string]PaneOutput) *TailAgentHints {
 	}
 }
 
-// determineState analyzes output to determine if agent is active, idle, or in error state.
-// It delegates to the status package for consistent detection logic.
+// IsPaneOutputIdle reports whether this capture shows an idle pane, including
+// the provider's foreground state and any jobs continuing behind its composer.
+func IsPaneOutputIdle(output, agentType string) bool {
+	return determineState(output, agentType) == "idle"
+}
+
 func determineState(output, agentType string) string {
+	state := determineForegroundState(output, agentType)
+	if state == "idle" && agent.BackgroundJobCount(output, agent.AgentType(agentType), 0) > 0 {
+		return "active"
+	}
+	return state
+}
+
+func determineForegroundState(output, agentType string) string {
 	normalizedType := normalizeAgentType(agentType)
 	// Normalize agent type for status package (expects "cc", "cod", etc.)
 	shortType := translateAgentTypeForStatus(normalizedType)

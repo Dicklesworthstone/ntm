@@ -339,6 +339,9 @@ func TestDetectDeadlocks_DenseCompleteGraphBoundedAndWarns(t *testing.T) {
 	// K_15 has billions of elementary cycles; without canonical-start + Johnson
 	// pruning + hard caps, DetectDeadlocks would hang for hours / OOM.
 	const n = 15
+	// Pin the externally observable cycle bound independently of the
+	// implementation's function-local cap.
+	const maxDeadlockCycles = 256
 	agents := make([]string, n)
 	for i := range agents {
 		agents[i] = fmt.Sprintf("agent-%02d", i)

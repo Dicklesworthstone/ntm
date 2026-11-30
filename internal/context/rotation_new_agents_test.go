@@ -436,6 +436,41 @@ func TestDefaultPaneSpawner_ObservesReadinessAndHandoffSubmission(t *testing.T) 
 	}
 }
 
+// A provider can acquire jobs while the beforeSubmit journal write is blocked.
+// The transport must refuse the paste and preserve that process on cleanup.
+func TestDefaultRotationTransportPreservesJobsStartedBeforeHandoff(t *testing.T) {
+	_, logPath := setupRotationTmux(t)
+	t.Setenv("ROTATION_CAPTURE", rotationReadyClaudeScreen)
+	for suffix, value := range map[string]string{".type": "cc", ".title": "test__cc_1", ".launched": "1"} {
+		if err := os.WriteFile(logPath+suffix, []byte(value), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expected := tmux.Pane{ID: "%99", PID: 321, Type: tmux.AgentClaude, Command: "node"}
+	spawner := NewDefaultPaneSpawner(config.Default())
+	err := spawner.DeliverHandoffContext(t.Context(), "test", expected, "Continue the scheduler task", func(stdcontext.Context) error {
+		t.Setenv("ROTATION_CAPTURE", "❯\n⏵⏵ bypass permissions on · 1 shell, 1 monitor · ↓ to manage\n")
+		return nil
+	})
+	if err == nil || !handoffNotSubmitted(err) || !strings.Contains(err.Error(), "background jobs") {
+		t.Fatalf("handoff should have been declined before input: %v", err)
+	}
+	if err := spawner.KillRotationPaneContext(t.Context(), "test", expected); err == nil {
+		t.Fatal("cleanup retired a replacement with live jobs")
+	}
+	commands, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(commands), "paste-buffer") || strings.Contains(string(commands), "kill-pane") {
+		t.Fatalf("busy rotation pane was mutated:\n%s", commands)
+	}
+	t.Setenv("ROTATION_CAPTURE", rotationReadyClaudeScreen)
+	if err := spawner.KillRotationPaneContext(t.Context(), "test", expected); err != nil {
+		t.Fatalf("retirement after jobs finish: %v", err)
+	}
+}
+
 func TestConfirmRotationDefaultTransportPreservesSourceOnSummaryEcho(t *testing.T) {
 	workDir, logPath := setupRotationTmux(t)
 	t.Setenv("ROTATION_ORIGINAL_PRESENT", "1")

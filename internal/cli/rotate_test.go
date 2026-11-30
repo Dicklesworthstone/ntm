@@ -35,7 +35,7 @@ func TestContextConfirmCommandExecutesPersistedChoice(t *testing.T) {
 	// compact and cross-session call server-wide `list-panes -a` and probe every
 	// Claude pane's current path via `display-message` (which would log into
 	// sibling subtests' command logs if run concurrently). Run those 3 modes
-	// sequentially with isolated stores, then run the 14 session-scoped modes
+	// sequentially with isolated stores, then run the session-scoped modes
 	// concurrently via the keyed tmux fixture.
 	runSingleMode := func(t *testing.T, mode string, parallel bool, sharedRoot string, idx int) {
 		t.Helper()
@@ -478,7 +478,7 @@ func TestContextConfirmCommandExecutesPersistedChoice(t *testing.T) {
 	parallelModes := []string{
 		"rotate", "rotate-assigned", "rotate-unregistered", "manifest-race", "handoff-unknown",
 		"recover-abort", "recover-abort-kill-retry", "recover-abort-absence-retry",
-		"recover-accept-manifest-race", "recover-changed-pid",
+		"recover-accept-manifest-race", "recover-accept-source-jobs", "recover-changed-pid",
 		"launch-failure", "changed-pid", "busy", "canceled",
 	}
 	for i, mode := range parallelModes {
@@ -605,6 +605,8 @@ func exerciseContextRotationRecovery(t *testing.T, mode string, parallel bool, r
 		}
 	}
 	switch mode {
+	case "recover-accept-source-jobs":
+		setToggle("NTM_CONFIRM_SOURCE_JOBS", "source-jobs", "1")
 	case "recover-abort-kill-retry":
 		setToggle("NTM_CONFIRM_KILL_FAILURE", "kill-failure", "1")
 	case "recover-abort-absence-retry":
@@ -625,6 +627,9 @@ func exerciseContextRotationRecovery(t *testing.T, mode string, parallel bool, r
 			t.Fatalf("recovery ignored a changed process or incomplete side effect: %+v, %v", result, err)
 		}
 		assertFenced()
+		if mode == "recover-accept-source-jobs" && !strings.Contains(result.Message, "background jobs") {
+			t.Fatalf("recovery declined for the wrong reason: %+v", result)
+		}
 		if mode == "recover-changed-pid" {
 			commands, _ := os.ReadFile(filepath.Join(root, "commands"))
 			if strings.Contains(string(commands), "kill-pane") {
@@ -632,6 +637,7 @@ func exerciseContextRotationRecovery(t *testing.T, mode string, parallel bool, r
 			}
 		}
 		setToggle("NTM_CONFIRM_KILL_FAILURE", "kill-failure", "")
+		setToggle("NTM_CONFIRM_SOURCE_JOBS", "source-jobs", "")
 		setToggle("NTM_CONFIRM_KEEP_REPLACEMENT", "keep-replacement", "")
 		setToggle("NTM_CONFIRM_REPLACEMENT_PID", "replacement-pid", "")
 		if mode == "recover-accept-manifest-race" {
@@ -1188,7 +1194,9 @@ case "$1" in
     _mode=$(read_val "$case_dir/mode")
     _oldnum=$(read_val "$case_dir/oldnum")
     _newnum=$(read_val "$case_dir/newnum")
-    if [ "$_mode" = busy ]; then
+    if [ "$target" = "%${_oldnum}" ] && [ "$(read_val "$case_dir/source-jobs")" = 1 ]; then
+      printf '❯\n⏵⏵ bypass permissions on · 1 shell, 1 monitor · ↓ to manage\n'
+    elif [ "$_mode" = busy ]; then
       printf 'Welcome to Claude Code\n✻ Sautéing… (ctrl+c to interrupt · 12s · thinking)\n────────────────────────\n❯ \n────────────────────────\n  ⏵⏵ bypass permissions on\n'
     elif [ "$target" = "%${_newnum}" ] && [ -f "$case_dir/delivered" ]; then
       printf 'Welcome to Claude Code\n✻ Sautéing… (ctrl+c to interrupt · 12s · thinking)\n────────────────────────\n❯ \n────────────────────────\n  ⏵⏵ bypass permissions on\n'

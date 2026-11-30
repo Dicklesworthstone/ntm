@@ -15,8 +15,10 @@
 //  1. per-pane nudge cooldown — never within [coordinator]
 //     nudge_cooldown_seconds (default 60s) of the last nudge ATTEMPT for
 //     that pane, persisted in the runtime store as a 'mail_nudge' watermark
-//     (caam_failover/disk_sample precedent); attempts start the cooldown so
-//     a failing dispatch is never hammered every tick
+//     and atomically claimed before dispatch; attempts start the cooldown so
+//     a failing dispatch is never hammered every tick. If the optional store
+//     cannot initialize, the cooldown is process-local; errors from an open
+//     store defer the nudge instead of bypassing its shared claim.
 //  2. unread mail exists     — the same fetch_inbox surface `ntm mail inbox`
 //     reads; header-only probe, no bodies
 //  3. not working            — native working detectors and live composers;
@@ -93,7 +95,7 @@ type mailNudgeDecision struct {
 	Action     string // "nudged", "nudge_failed", "skipped"
 	SkipReason string // populated when Action == "skipped"
 	Unread     int    // evidence: unread message count at decision time
-	Error      string // populated when Action == "nudge_failed"
+	Error      string // dispatch or cooldown storage error, when present
 }
 
 // mailNudgeChecker performs the per-tick unread-mail nudge check. All
@@ -111,8 +113,8 @@ type mailNudgeChecker struct {
 	fetchInbox  func(ctx context.Context, opts agentmail.FetchInboxOptions) ([]agentmail.InboxMessage, error)
 	capturePane func(context.Context, string, int) (string, error)
 	dispatch    func(ctx context.Context, panes []tmux.Pane, target tmux.Pane, message string) error
-	lastNudgeAt func(scope string) (time.Time, bool)
-	recordNudge func(scope, mailAgent string, at time.Time)
+	lastNudgeAt func(scope string) (time.Time, bool, error)
+	claimNudge  func(scope, mailAgent string, at time.Time, expected *time.Time) (bool, error)
 	publish     func(record robot.ActuationRecord)
 	now         func() time.Time
 
@@ -172,7 +174,7 @@ func newMailNudgeChecker(session, projectKey string, coordCfg CoordinatorConfig,
 		lastPublished: make(map[string]declineMark),
 	}
 	mc.lastNudgeAt = mc.storedLastNudge
-	mc.recordNudge = mc.storeLastNudge
+	mc.claimNudge = mc.claimNudgeSlot
 	return mc
 }
 
@@ -264,46 +266,71 @@ func (mc *mailNudgeChecker) runtimeStore() *state.Store {
 	return store
 }
 
-// storedLastNudge reads the per-pane nudge watermark, falling back to the
-// in-memory map when the store is unavailable.
-func (mc *mailNudgeChecker) storedLastNudge(scope string) (time.Time, bool) {
+// storedLastNudge reads the per-pane nudge watermark. The in-memory fallback
+// applies only when the optional store could not initialize, not when an open
+// store fails to report whether another coordinator already nudged the pane.
+func (mc *mailNudgeChecker) storedLastNudge(scope string) (time.Time, bool, error) {
 	if store := mc.runtimeStore(); store != nil {
 		wm, err := store.GetWatermark(watermarkTypeMailNudge, scope)
-		if err == nil && wm != nil && wm.LastTs != nil {
-			return *wm.LastTs, true
-		}
 		if err != nil {
-			slog.Debug("mail nudge: watermark read failed", "scope", scope, "error", err)
+			return time.Time{}, false, err
 		}
+		if wm != nil && wm.LastTs != nil {
+			return *wm.LastTs, true, nil
+		}
+		return time.Time{}, false, nil
 	}
 	mc.mu.Lock()
 	defer mc.mu.Unlock()
+	if mc.closed {
+		return time.Time{}, false, fmt.Errorf("mail nudge checker is closed")
+	}
 	at, ok := mc.memLastNudge[scope]
-	return at, ok
+	return at, ok, nil
 }
 
-// storeLastNudge persists the per-pane nudge watermark (and always records
-// it in memory so cooldown survives a store outage within this process).
-func (mc *mailNudgeChecker) storeLastNudge(scope, mailAgent string, at time.Time) {
-	mc.mu.Lock()
-	mc.memLastNudge[scope] = at
-	mc.mu.Unlock()
-
+// claimNudgeSlot reserves this attempt only if the watermark still matches
+// the observation made before the inbox and pane probes. Those probes can
+// overlap another coordinator's entire attempt; an unconditional write would
+// let both coordinators dispatch after reading the same expired cooldown.
+// A failed or uncertain dispatch retains the claim because it may have sent
+// input. A failed claim does not consume this process's retry window.
+func (mc *mailNudgeChecker) claimNudgeSlot(scope, mailAgent string, at time.Time, expected *time.Time) (bool, error) {
 	store := mc.runtimeStore()
-	if store == nil {
-		return
+	mc.mu.Lock()
+	defer mc.mu.Unlock()
+	if mc.closed {
+		return false, fmt.Errorf("mail nudge checker is closed")
 	}
+	if previous, found := mc.memLastNudge[scope]; found && at.Sub(previous) < mc.cooldown {
+		return false, nil
+	}
+
 	ts := at.UTC()
-	if err := store.SetWatermark(&state.OutputWatermark{
-		WatermarkType: watermarkTypeMailNudge,
-		Scope:         scope,
-		LastTs:        &ts,
-		Consumer:      mailAgent,
-		CreatedAt:     ts,
-		UpdatedAt:     ts,
-	}); err != nil {
-		slog.Debug("mail nudge: watermark write failed", "scope", scope, "error", err)
+	if store != nil {
+		claimed, err := store.ClaimWatermark(&state.OutputWatermark{
+			WatermarkType: watermarkTypeMailNudge,
+			Scope:         scope,
+			LastTs:        &ts,
+			Consumer:      mailAgent,
+			CreatedAt:     ts,
+			UpdatedAt:     ts,
+		}, expected)
+		if err != nil || !claimed {
+			return false, err
+		}
+	} else {
+		previous, found := mc.memLastNudge[scope]
+		if expected == nil {
+			if found {
+				return false, nil
+			}
+		} else if !found || !previous.Equal(*expected) {
+			return false, nil
+		}
 	}
+	mc.memLastNudge[scope] = ts
+	return true, nil
 }
 
 // runOnce executes one mail-nudge check pass and returns the decisions made.
@@ -357,7 +384,7 @@ func (mc *mailNudgeChecker) runOnce(ctx context.Context) []mailNudgeDecision {
 //
 // Gate order (documented invariant, mirrored by the tests): registry mapping
 // → cooldown → unread mail → fresh capture → working/safety detectors →
-// gated dispatch.
+// atomic cooldown claim → gated dispatch.
 func (mc *mailNudgeChecker) checkPane(ctx context.Context, panes []tmux.Pane, pane tmux.Pane, lookup func(paneTitle, paneID string) (string, bool)) (mailNudgeDecision, bool) {
 	now := mc.now()
 
@@ -371,15 +398,32 @@ func (mc *mailNudgeChecker) checkPane(ctx context.Context, panes []tmux.Pane, pa
 		agentID = pane.ID
 	}
 	scope := mc.session + ":" + agentID
+	decision := mailNudgeDecision{
+		PaneID:    pane.ID,
+		AgentID:   agentID,
+		MailAgent: mailAgent,
+	}
 
 	// Cooldown precedes the inbox probe: within the window there is nothing
 	// this checker would do, so it stays silent (debug log only) instead of
 	// publishing skips whose mail state it never confirmed.
-	if last, found := mc.lastNudgeAt(scope); found && now.Sub(last) < mc.cooldown {
+	last, found, err := mc.lastNudgeAt(scope)
+	if err != nil {
+		decision.Action = "skipped"
+		decision.SkipReason = "cooldown_read_failed"
+		decision.Error = err.Error()
+		mc.reportSkip(decision, now)
+		return decision, true
+	}
+	if found && now.Sub(last) < mc.cooldown {
 		slog.Debug("mail nudge: pane inside cooldown",
 			"session", mc.session, "pane", pane.ID, "agent", agentID,
 			"since_last", now.Sub(last).String(), "cooldown", mc.cooldown.String())
 		return mailNudgeDecision{}, false
+	}
+	var observed *time.Time
+	if found {
+		observed = &last
 	}
 
 	inbox, err := mc.fetchInbox(ctx, agentmail.FetchInboxOptions{
@@ -402,12 +446,7 @@ func (mc *mailNudgeChecker) checkPane(ctx context.Context, panes []tmux.Pane, pa
 		return mailNudgeDecision{}, false
 	}
 
-	decision := mailNudgeDecision{
-		PaneID:    pane.ID,
-		AgentID:   agentID,
-		MailAgent: mailAgent,
-		Unread:    unread,
-	}
+	decision.Unread = unread
 
 	// Fire-time safety gates on a FRESH capture. A pane we cannot observe is
 	// a pane we must not type into.
@@ -433,8 +472,24 @@ func (mc *mailNudgeChecker) checkPane(ctx context.Context, panes []tmux.Pane, pa
 	}
 
 	// The attempt starts the cooldown (caam_failover precedent): a dispatch
-	// that keeps failing must not be retried every tick.
-	mc.recordNudge(scope, mailAgent, now)
+	// that keeps failing must not be retried every tick. Claim against the
+	// original read so a peer that acted during our probes wins the slot.
+	// Stamp the actual attempt time, not the start of a slow inbox request.
+	if ctx.Err() != nil {
+		return mailNudgeDecision{}, false
+	}
+	now = mc.now()
+	claimed, err := mc.claimNudge(scope, mailAgent, now, observed)
+	if err != nil || !claimed {
+		decision.Action = "skipped"
+		decision.SkipReason = "cooldown_claimed"
+		if err != nil {
+			decision.SkipReason = "cooldown_claim_failed"
+			decision.Error = err.Error()
+		}
+		mc.reportSkip(decision, now)
+		return decision, true
+	}
 
 	message := mc.message
 	if message == "" {
@@ -481,7 +536,7 @@ func (mc *mailNudgeChecker) reportSkip(decision mailNudgeDecision, now time.Time
 	slog.Info("mail nudge skipped by safety gate",
 		"session", mc.session, "pane", decision.PaneID, "agent", decision.AgentID,
 		"mail_agent", decision.MailAgent, "reason", decision.SkipReason,
-		"unread", decision.Unread)
+		"unread", decision.Unread, "error", decision.Error)
 
 	mc.mu.Lock()
 	mark, seen := mc.lastPublished[decision.PaneID]
@@ -502,6 +557,7 @@ func (mc *mailNudgeChecker) reportSkip(decision mailNudgeDecision, now time.Time
 		Summary:        fmt.Sprintf("mail nudge for %s skipped: %s (%d unread)", target, decision.SkipReason, decision.Unread),
 		ReasonCode:     "mail_nudge_safety_skip",
 		MessagePreview: mailNudgeEvidence(decision),
+		Error:          decision.Error,
 		Blocked:        true,
 		Severity:       robot.SeverityInfo,
 	})

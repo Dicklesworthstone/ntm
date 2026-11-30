@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"sort"
@@ -394,6 +395,11 @@ type JournalStats struct {
 // =============================================================================
 // Cursor Expired Error
 // =============================================================================
+
+// ErrAttentionDurabilityLost means this feed allocated journal-only cursors
+// after a failed store write. Those cursors can conflict with another process's
+// durable events, so a resumable stream must stop instead of merging the tails.
+var ErrAttentionDurabilityLost = errors.New("attention feed lost durable cursor continuity")
 
 // CursorExpiredError indicates a cursor references garbage-collected events.
 type CursorExpiredError struct {
@@ -1210,6 +1216,26 @@ func (f *AttentionFeed) Replay(sinceCursor int64, limit int) ([]AttentionEvent, 
 		return f.replayFromStore(sinceCursor, limit)
 	}
 	return f.journal.Replay(sinceCursor, limit)
+}
+
+// ReplayForStream reads the authoritative replay source for a resumable stream.
+// Store-backed feeds never substitute their partial local journal for a failed
+// durable read or mix journal-only cursors with externally allocated cursors.
+// The returned head is durable metadata, not permission to skip a limited page:
+// callers must advance through the events they actually consume.
+func (f *AttentionFeed) ReplayForStream(sinceCursor int64, limit int) ([]AttentionEvent, int64, error) {
+	if f.store == nil {
+		return f.journal.Replay(sinceCursor, limit)
+	}
+
+	// Keep a failed local append from crossing into journal-only mode while
+	// this read is establishing a durable replay boundary.
+	f.appendMu.Lock()
+	defer f.appendMu.Unlock()
+	if f.ephemeralFromCursor.Load() != 0 {
+		return nil, 0, ErrAttentionDurabilityLost
+	}
+	return f.replayFromStoreMode(sinceCursor, limit, true)
 }
 
 // ReplayRecent returns up to limit newest non-expired attention events in
@@ -3724,8 +3750,32 @@ func (f *AttentionFeed) syncCursorFromStore() {
 
 // replayFromStore reads events from SQLite with cursor expiration handling.
 func (f *AttentionFeed) replayFromStore(sinceCursor int64, limit int) ([]AttentionEvent, int64, error) {
-	window, err := f.store.GetAttentionReplayWindow()
+	return f.replayFromStoreMode(sinceCursor, limit, false)
+}
+
+func (f *AttentionFeed) replayFromStoreMode(sinceCursor int64, limit int, strict bool) ([]AttentionEvent, int64, error) {
+	var (
+		window       state.AttentionReplayWindow
+		storedEvents []state.StoredAttentionEvent
+		err          error
+		atomicPage   bool
+	)
+	if strict {
+		type streamPageStore interface {
+			ReadAttentionStreamPage(int64, int) (state.AttentionReplayWindow, []state.StoredAttentionEvent, error)
+		}
+		if store, ok := f.store.(streamPageStore); ok {
+			window, storedEvents, err = store.ReadAttentionStreamPage(sinceCursor, limit)
+			atomicPage = true
+		}
+	}
+	if !atomicPage {
+		window, err = f.store.GetAttentionReplayWindow()
+	}
 	if err != nil {
+		if strict {
+			return nil, 0, fmt.Errorf("read attention stream from store: %w", err)
+		}
 		// Fallback to in-memory journal
 		events, newestCursor, replayErr := f.journal.Replay(sinceCursor, limit)
 		if replayErr != nil {
@@ -3736,6 +3786,9 @@ func (f *AttentionFeed) replayFromStore(sinceCursor int64, limit int) ([]Attenti
 
 	// Handle cursor=-1 (start from now)
 	if sinceCursor == -1 {
+		if strict {
+			return []AttentionEvent{}, window.NewestCursor, nil
+		}
 		return []AttentionEvent{}, maxCursor(window.NewestCursor, f.cursor.Current()), nil
 	}
 
@@ -3745,21 +3798,36 @@ func (f *AttentionFeed) replayFromStore(sinceCursor int64, limit int) ([]Attenti
 
 	// Check cursor expiration
 	if window.CursorExpired(sinceCursor) {
+		earliest := window.OldestCursor
+		if window.EventCount == 0 {
+			earliest = window.NewestCursor
+		}
 		return nil, 0, &CursorExpiredError{
 			RequestedCursor: sinceCursor,
-			EarliestCursor:  window.OldestCursor,
+			EarliestCursor:  earliest,
 			RetentionPeriod: f.config.RetentionPeriod,
 		}
 	}
 
-	// GC expired events periodically
-	_, _ = f.store.GCExpiredEvents()
+	// Continuous stream polling is read-only; ordinary replay retains its
+	// existing opportunistic cleanup behavior.
+	if !strict {
+		_, _ = f.store.GCExpiredEvents()
+	}
 
-	storedEvents, err := f.store.GetAttentionEventsSince(sinceCursor, limit)
-	if err != nil {
-		return nil, 0, fmt.Errorf("replay attention events from store: %w", err)
+	if !atomicPage {
+		storedEvents, err = f.store.GetAttentionEventsSince(sinceCursor, limit)
+		if err != nil {
+			return nil, 0, fmt.Errorf("replay attention events from store: %w", err)
+		}
 	}
 	events := f.hydrateStoredAttentionEvents(storedEvents)
+	if strict {
+		// SQLite provides an atomic page. Other store implementations may still
+		// read metadata and rows separately, so never report a head below a row
+		// just read. The allocator is not evidence of durable stream progress.
+		return events, maxStoredAttentionCursor(storedEvents, window.NewestCursor), nil
+	}
 
 	if tailStart := f.ephemeralFromCursor.Load(); tailStart > 0 && len(events) < limit {
 		journalSince := sinceCursor

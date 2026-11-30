@@ -5,6 +5,7 @@ package state
 
 import (
 	"fmt"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -297,5 +298,141 @@ func TestRuntimeStore_GetRecentAttentionEventsAndDedupLookup(t *testing.T) {
 	missing, err := store.GetLatestAttentionEventByDedupKey("nonexistent-key")
 	if err != nil || missing != nil {
 		t.Fatalf("missing dedup key = %+v, %v; want nil, nil", missing, err)
+	}
+}
+
+func attentionStreamStores(t *testing.T) (*Store, *Store) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "state.db")
+	writer, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = writer.Close() })
+	if err := writer.Migrate(); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reader.Close() })
+	return reader, writer
+}
+
+func appendAttentionStreamFixture(t *testing.T, store *Store, summary string, expiry *time.Time) int64 {
+	t.Helper()
+	cursor, err := store.AppendAttentionEvent(&StoredAttentionEvent{
+		Ts: time.Now().UTC(), SessionName: "proj", Pane: "%4", Category: "bead",
+		EventType: "bead.updated", Source: "tracker", Actionability: ActionabilityInteresting,
+		Severity: SeverityInfo, ReasonCode: "TRACKER_STATUS_CHANGED", Summary: summary,
+		Details: `{"status":"rework"}`, NextActions: `[{"action":"robot-bead-show"}]`,
+		DedupKey: "bead:review", DedupCount: 1, ExpiresAt: expiry,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cursor
+}
+
+func TestRuntimeStore_ReadAttentionStreamPageBoundsAndEligibility(t *testing.T) {
+	t.Parallel()
+	reader, writer := attentionStreamStores(t)
+	expiredAt, retainedUntil := time.Now().Add(-time.Minute).UTC(), time.Now().Add(time.Hour).UTC()
+	appendAttentionStreamFixture(t, writer, "expired", &expiredAt)
+	first := appendAttentionStreamFixture(t, writer, "first retained", &retainedUntil)
+	last := appendAttentionStreamFixture(t, writer, "last retained", nil)
+
+	window, events, err := reader.ReadAttentionStreamPage(0, 1)
+	if err != nil || window.OldestCursor != first || window.NewestCursor != last || window.EventCount != 2 || len(events) != 1 || events[0].Cursor != first {
+		t.Fatalf("bounded page window=%+v events=%+v err=%v", window, events, err)
+	}
+	event := events[0]
+	if event.Ts.IsZero() || event.SessionName != "proj" || event.Pane != "%4" || event.EventType != "bead.updated" || event.ReasonCode != "TRACKER_STATUS_CHANGED" || event.Details != `{"status":"rework"}` || event.NextActions != `[{"action":"robot-bead-show"}]` || event.DedupKey != "bead:review" || event.ExpiresAt == nil || !event.ExpiresAt.Equal(retainedUntil) {
+		t.Fatalf("stream page lost stored fields: %+v", event)
+	}
+	window, events, err = reader.ReadAttentionStreamPage(first, 1)
+	if err != nil || len(events) != 1 || events[0].Cursor != last || events[0].ExpiresAt != nil || window.LastEventAt == nil || !window.LastEventAt.Equal(events[0].Ts) {
+		t.Fatalf("second page window=%+v events=%+v err=%v", window, events, err)
+	}
+	for _, since := range []int64{-1, last} {
+		window, events, err = reader.ReadAttentionStreamPage(since, 10)
+		if err != nil || len(events) != 0 || window.OldestCursor != first || window.NewestCursor != last || window.EventCount != 2 {
+			t.Fatalf("empty page after %d lost metadata: window=%+v events=%+v err=%v", since, window, events, err)
+		}
+	}
+	window, events, err = reader.ReadAttentionStreamPage(0, 0)
+	if err != nil || len(events) != window.EventCount || len(events) != 2 {
+		t.Fatalf("default page limit or eligibility mismatch: window=%+v events=%+v err=%v", window, events, err)
+	}
+	var count int
+	if err := reader.db.QueryRow("SELECT COUNT(*) FROM attention_events").Scan(&count); err != nil || count != 3 {
+		t.Fatalf("stream read unexpectedly ran GC: count=%d err=%v", count, err)
+	}
+}
+
+func TestRuntimeStore_ReadAttentionStreamPageRetainsHeadAfterExternalGC(t *testing.T) {
+	t.Parallel()
+	reader, writer := attentionStreamStores(t)
+	expiredAt := time.Now().Add(-time.Minute).UTC()
+	first := appendAttentionStreamFixture(t, writer, "first expired", &expiredAt)
+	head := appendAttentionStreamFixture(t, writer, "last expired", &expiredAt)
+	if deleted, err := writer.GCExpiredEvents(); err != nil || deleted != 2 {
+		t.Fatalf("external GC deleted=%d err=%v", deleted, err)
+	}
+	for _, since := range []int64{first, head, -1} {
+		window, events, err := reader.ReadAttentionStreamPage(since, 1)
+		if err != nil || len(events) != 0 || window.EventCount != 0 || window.OldestCursor != 0 || window.NewestCursor != head {
+			t.Fatalf("full GC reset the durable boundary after %d: window=%+v events=%+v err=%v", since, window, events, err)
+		}
+		if since == first && !window.CursorExpired(since) {
+			t.Fatal("full GC hid the unread expired suffix")
+		}
+		if since == head && window.CursorExpired(since) {
+			t.Fatal("an already-consumed empty tail should remain a valid boundary")
+		}
+	}
+	if window, err := reader.GetAttentionReplayWindow(); err != nil || window.NewestCursor != head || !window.CursorExpired(first) {
+		t.Fatalf("ordinary replay window lost the sequence high-water: %+v err=%v", window, err)
+	}
+	next := appendAttentionStreamFixture(t, writer, "after GC", nil)
+	window, events, err := reader.ReadAttentionStreamPage(head, 10)
+	if err != nil || next <= head || window.NewestCursor != next || window.CursorExpired(head) || len(events) != 1 || events[0].Cursor != next {
+		t.Fatalf("post-GC continuation window=%+v events=%+v err=%v", window, events, err)
+	}
+}
+
+func TestRuntimeStore_ReadAttentionStreamPageDoesNotReserveWriter(t *testing.T) {
+	t.Parallel()
+	reader, writer := attentionStreamStores(t)
+	first := appendAttentionStreamFixture(t, writer, "first", nil)
+	head := appendAttentionStreamFixture(t, writer, "last", nil)
+	conn, err := writer.db.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(t.Context(), "BEGIN IMMEDIATE"); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = conn.ExecContext(t.Context(), "ROLLBACK") }()
+	// The peer has an uncommitted expiry change and holds the only writer
+	// reservation. Stream reads must still see a consistent committed page.
+	if _, err := conn.ExecContext(t.Context(), "UPDATE attention_events SET expires_at = ?", time.Now().Add(-time.Minute).UTC()); err != nil {
+		t.Fatal(err)
+	}
+	window, events, err := reader.ReadAttentionStreamPage(0, 10)
+	if err != nil || window.EventCount != 2 || window.OldestCursor != first || window.NewestCursor != head || len(events) != 2 {
+		t.Fatalf("read under held writer reservation window=%+v events=%+v err=%v", window, events, err)
+	}
+	if _, err := conn.ExecContext(t.Context(), "COMMIT"); err != nil {
+		t.Fatal(err)
+	}
+	if deleted, err := writer.GCExpiredEvents(); err != nil || deleted != 2 {
+		t.Fatalf("committed external GC deleted=%d err=%v", deleted, err)
+	}
+	window, events, err = reader.ReadAttentionStreamPage(first, 10)
+	if err != nil || len(events) != 0 || window.EventCount != 0 || window.NewestCursor != head || !window.CursorExpired(first) {
+		t.Fatalf("post-GC read lost the expired suffix: window=%+v events=%+v err=%v", window, events, err)
 	}
 }

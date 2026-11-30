@@ -220,6 +220,7 @@ case "$url" in
         printf '%s/releases/tag/%s' "$repo" "$NTM_TEST_INSTALL_TAG"
         ;;
     "$api/releases/latest"|"$api/releases/tags/$NTM_TEST_INSTALL_TAG")
+        [ -f "$NTM_TEST_INSTALL_JSON" ] || exit 22
         cat "$NTM_TEST_INSTALL_JSON"
         ;;
     "$repo/releases/download/$NTM_TEST_INSTALL_TAG/$NTM_TEST_INSTALL_ASSET")
@@ -265,9 +266,12 @@ esac
 		redirect bool
 		pinned   string
 		checksum string
+		payload  string
 		wantErr  string
 	}{
 		{name: "compact API fallback", json: compact},
+		{name: "raw binary with unavailable release API", pinned: "1.2.3", payload: "raw"},
+		{name: "incomplete archive preserves previous installation", json: compact, payload: "incomplete", wantErr: "Could not extract downloaded archive"},
 		{name: "pretty API fallback", json: fmt.Sprintf("{\n  \"tag_name\" \n : \n \"%s\",\n  \"assets\": [{\"name\":\"%s\"}],\n  \"body\": \"a later string\"\n}\n", tag, asset)},
 		{name: "large compact response drains input", json: fmt.Sprintf(`{"tag_name":"%s","assets":[{"name":"%s"}],"body":"%s"}`, tag, asset, strings.Repeat("release notes ", 16384))},
 		{name: "large prose before tag", json: fmt.Sprintf(`{"body":"%s","tag_name":"%s","assets":[{"name":"%s"}]}`, strings.Repeat(`release notes with \"quotes\" and {}[] `, 4096), tag, asset)},
@@ -301,8 +305,26 @@ esac
 			if err := os.WriteFile(jsonPath, []byte(tc.json), 0o644); err != nil {
 				t.Fatal(err)
 			}
+			assetName, payloadPath, checksumDigest := asset, archivePath, digest
+			if tc.payload != "" {
+				var payload []byte
+				switch tc.payload {
+				case "raw":
+					assetName = strings.TrimSuffix(asset, ".tar.gz")
+					jsonPath = filepath.Join(dir, "unavailable.json")
+					payload = binary
+				case "incomplete":
+					// The executable can be extracted before gzip reports a missing trailer.
+					payload = archive.Bytes()[:archive.Len()-8]
+				}
+				payloadPath = filepath.Join(dir, assetName)
+				if err := os.WriteFile(payloadPath, payload, 0o644); err != nil {
+					t.Fatal(err)
+				}
+				checksumDigest = fmt.Sprintf("%x", sha256.Sum256(payload))
+			}
 			checksumPath := filepath.Join(dir, "SHA256SUMS")
-			checksum := digest + "  " + asset + "\n"
+			checksum := checksumDigest + "  " + assetName + "\n"
 			switch tc.checksum {
 			case "mismatch":
 				checksum = strings.Repeat("0", 64) + "  " + asset + "\n"
@@ -337,8 +359,8 @@ esac
 				"NTM_TEST_INSTALL_LOG=" + logPath,
 				"NTM_TEST_INSTALL_REDIRECT=" + redirect,
 				"NTM_TEST_INSTALL_TAG=" + tag,
-				"NTM_TEST_INSTALL_ASSET=" + asset,
-				"NTM_TEST_INSTALL_ARCHIVE=" + archivePath,
+				"NTM_TEST_INSTALL_ASSET=" + assetName,
+				"NTM_TEST_INSTALL_ARCHIVE=" + payloadPath,
 				"NTM_TEST_INSTALL_JSON=" + jsonPath,
 				"NTM_TEST_INSTALL_CHECKSUM=" + checksumPath,
 			}
@@ -377,7 +399,7 @@ esac
 			} else if strings.Contains(log, "/releases/latest") {
 				t.Errorf("pinned install requested the latest release:\n%s", log)
 			}
-			if tc.wantErr != "" && tc.checksum == "" && strings.Contains(log, "/releases/download/") {
+			if tc.wantErr != "" && tc.checksum == "" && tc.payload == "" && strings.Contains(log, "/releases/download/") {
 				t.Errorf("installer downloaded assets before validating the version:\n%s", log)
 			}
 			if tc.checksum == "mismatch" || tc.checksum == "wrong asset" {

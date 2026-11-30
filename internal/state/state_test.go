@@ -205,6 +205,7 @@ func TestApprovalStatusConstants(t *testing.T) {
 // ======================
 
 func TestOpenDefault(t *testing.T) {
+	t.Setenv("NTM_STATE_DIR", "")
 	tmpDir := t.TempDir()
 	t.Setenv("HOME", tmpDir)
 	t.Setenv("XDG_CONFIG_HOME", "")
@@ -226,6 +227,7 @@ func TestOpenDefault(t *testing.T) {
 }
 
 func TestOpenDefaultRespectsXDGConfigHome(t *testing.T) {
+	t.Setenv("NTM_STATE_DIR", "")
 	tmpDir := t.TempDir()
 	t.Setenv("HOME", filepath.Join(tmpDir, "home"))
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmpDir, "xdg-config"))
@@ -247,6 +249,7 @@ func TestOpenDefaultRespectsXDGConfigHome(t *testing.T) {
 }
 
 func TestOpenDefaultRespectsNTMConfigPath(t *testing.T) {
+	t.Setenv("NTM_STATE_DIR", "")
 	tmpDir := t.TempDir()
 	t.Setenv("HOME", filepath.Join(tmpDir, "home"))
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmpDir, "xdg-config"))

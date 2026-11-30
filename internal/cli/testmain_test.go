@@ -185,6 +185,8 @@ func TestMain(m *testing.M) {
 	origDataHome, hadDataHome := os.LookupEnv("XDG_DATA_HOME")
 	origConfigHome, hadConfigHome := os.LookupEnv("XDG_CONFIG_HOME")
 	origMailURL, hadMailURL := os.LookupEnv("AGENT_MAIL_URL")
+	origStateDir, hadStateDir := os.LookupEnv("NTM_STATE_DIR")
+	_ = os.Unsetenv("NTM_STATE_DIR")
 	_ = os.Setenv("XDG_DATA_HOME", filepath.Join(isolatedTmp, "xdg-data"))
 	_ = os.Setenv("XDG_CONFIG_HOME", filepath.Join(isolatedTmp, "xdg-config"))
 	_ = os.Setenv("AGENT_MAIL_URL", "http://127.0.0.1:1/mcp/")
@@ -209,6 +211,9 @@ func TestMain(m *testing.M) {
 		_ = os.Setenv("XDG_CONFIG_HOME", origConfigHome)
 	} else {
 		_ = os.Unsetenv("XDG_CONFIG_HOME")
+	}
+	if hadStateDir {
+		_ = os.Setenv("NTM_STATE_DIR", origStateDir)
 	}
 	if hadMailURL {
 		_ = os.Setenv("AGENT_MAIL_URL", origMailURL)

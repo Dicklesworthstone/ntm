@@ -447,7 +447,7 @@ type CleanupStats struct {
 
 // lastCleanupFile returns the path to the file tracking last cleanup time.
 func lastCleanupFile() string {
-	return filepath.Join(selectedConfigDir(), ".last-cleanup")
+	return filepath.Join(state.RuntimeDir(selectedConfigPath()), ".last-cleanup")
 }
 
 // shouldRunStartupCleanup checks if enough time has passed since the last cleanup

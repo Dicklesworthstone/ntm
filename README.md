@@ -1697,6 +1697,20 @@ NTM supports user-level and project-level assets.
 - personas/profiles: `~/.config/ntm/personas.toml`
 - policy: `~/.ntm/policy.yaml`
 
+When your config lives in a Git checkout, set `NTM_STATE_DIR` to a writable
+directory outside it. This example uses the XDG state directory.
+
+```bash
+export NTM_STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/ntm"
+ntm --config=./team/ntm.toml --robot-status
+```
+
+The runtime database (`state.db`), its SQLite sidecars, and the maintenance
+markers (`state.db.gc` and `.last-cleanup`) use that directory. With the
+variable unset, NTM keeps its existing config-relative database location.
+Choosing an empty directory starts a fresh database. Use the same setting
+for services that share this history.
+
 ### Project-Level
 
 Project-local assets live under `.ntm/` and override built-ins and user defaults where appropriate.

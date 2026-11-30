@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -14,6 +15,7 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/agentmail"
 	ntmctx "github.com/Dicklesworthstone/ntm/internal/context"
 	"github.com/Dicklesworthstone/ntm/internal/robot"
+	"github.com/Dicklesworthstone/ntm/internal/state"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
 
@@ -86,16 +88,25 @@ func newMailNudgeTestEnv(t *testing.T, serverURL string, panes []tmux.Pane, agen
 		env.messages = append(env.messages, message)
 		return nil
 	}
-	mc.lastNudgeAt = func(scope string) (time.Time, bool) {
+	mc.lastNudgeAt = func(scope string) (time.Time, bool, error) {
 		env.mu.Lock()
 		defer env.mu.Unlock()
 		at, ok := lastNudge[scope]
-		return at, ok
+		return at, ok, nil
 	}
-	mc.recordNudge = func(scope, _ string, at time.Time) {
+	mc.claimNudge = func(scope, _ string, at time.Time, expected *time.Time) (bool, error) {
 		env.mu.Lock()
 		defer env.mu.Unlock()
+		previous, found := lastNudge[scope]
+		if expected == nil {
+			if found {
+				return false, nil
+			}
+		} else if !found || !previous.Equal(*expected) {
+			return false, nil
+		}
 		lastNudge[scope] = at
+		return true, nil
 	}
 	mc.publish = func(record robot.ActuationRecord) {
 		env.mu.Lock()
@@ -104,6 +115,26 @@ func newMailNudgeTestEnv(t *testing.T, serverURL string, panes []tmux.Pane, agen
 	}
 	mc.now = func() time.Time { return env.clock }
 	return env
+}
+
+// useMailNudgeStore keeps the real watermark reads and claims while injecting
+// only the pane and Agent Mail observations. Separate calls open independent
+// SQLite connections, as separate coordinator processes would.
+func useMailNudgeStore(t *testing.T, env *mailNudgeTestEnv, path string) *state.Store {
+	t.Helper()
+	store, err := state.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = env.mc.Close() })
+	env.mc.store = store
+	env.mc.storeOnce.Do(func() {})
+	if err := store.Migrate(); err != nil {
+		t.Fatal(err)
+	}
+	env.mc.lastNudgeAt = env.mc.storedLastNudge
+	env.mc.claimNudge = env.mc.claimNudgeSlot
+	return store
 }
 
 func unreadMessage(id int) map[string]interface{} {
@@ -397,6 +428,173 @@ func TestMailNudgeDispatchFailureStartsCooldown(t *testing.T) {
 	}
 	if attempts != 1 {
 		t.Fatalf("dispatch attempts = %d, want 1 (attempt starts the cooldown)", attempts)
+	}
+}
+
+func TestMailNudgeConcurrentDurableClaims(t *testing.T) {
+	t.Parallel()
+	for _, existing := range []bool{false, true} {
+		name := "first_attempt"
+		if existing {
+			name = "expired_cooldown"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			server := newMailInboxServer(t, map[string][]map[string]interface{}{
+				"BlueLake": {unreadMessage(1)},
+			})
+			t.Cleanup(server.Close)
+			pane := ccPane("%1", "mailsess__cc_1")
+			path := filepath.Join(t.TempDir(), "state.db")
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			arrived := make(chan struct{}, 2)
+			release := make(chan struct{})
+			envs := make([]*mailNudgeTestEnv, 2)
+			for i := range envs {
+				env := newMailNudgeTestEnv(t, server.URL, []tmux.Pane{pane},
+					map[string]string{pane.Title: "BlueLake"},
+					func(string) (string, error) { return idleCapture, nil })
+				useMailNudgeStore(t, env, path)
+				env.mc.capturePane = func(ctx context.Context, _ string, _ int) (string, error) {
+					arrived <- struct{}{}
+					select {
+					case <-release:
+						return idleCapture, nil
+					case <-ctx.Done():
+						return "", ctx.Err()
+					}
+				}
+				envs[i] = env
+			}
+			if existing {
+				previous := envs[0].clock.Add(-2 * defaultMailNudgeCooldown)
+				if err := envs[0].mc.store.SetWatermark(&state.OutputWatermark{
+					WatermarkType: watermarkTypeMailNudge, Scope: "mailsess:" + pane.Title,
+					LastTs: &previous, Consumer: "BlueLake", CreatedAt: previous, UpdatedAt: previous,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			results := make(chan []mailNudgeDecision, 2)
+			for _, env := range envs {
+				go func() { results <- env.mc.runOnce(ctx) }()
+			}
+			// Both coordinators have read the same cooldown and inspected the
+			// inbox before either is allowed to claim and dispatch.
+			for range envs {
+				select {
+				case <-arrived:
+				case <-ctx.Done():
+					t.Fatal("coordinators did not both reach the dispatch gate")
+				}
+			}
+			close(release)
+			var nudged, lostClaim int
+			for range envs {
+				select {
+				case decisions := <-results:
+					if len(decisions) != 1 {
+						t.Fatalf("decisions = %+v, want one decision per contender", decisions)
+					}
+					switch {
+					case decisions[0].Action == "nudged":
+						nudged++
+					case decisions[0].Action == "skipped" && decisions[0].SkipReason == "cooldown_claimed":
+						lostClaim++
+					default:
+						t.Fatalf("unexpected concurrent decision: %+v", decisions[0])
+					}
+				case <-ctx.Done():
+					t.Fatal("concurrent cooldown claims did not complete")
+				}
+			}
+			if nudged != 1 || lostClaim != 1 || len(envs[0].dispatch)+len(envs[1].dispatch) != 1 {
+				t.Fatalf("duplicate nudge: nudged=%d lost_claim=%d dispatch=%v/%v", nudged, lostClaim, envs[0].dispatch, envs[1].dispatch)
+			}
+			for _, env := range envs {
+				if again := env.mc.runOnce(ctx); len(again) != 0 {
+					t.Fatalf("peer's durable claim did not enforce cooldown: %+v", again)
+				}
+			}
+		})
+	}
+}
+
+func TestMailNudgeStorageErrorsDeferWithoutConsumingCooldown(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, breakStore, restoreStore, reason string
+	}{
+		{"read", "ALTER TABLE output_watermarks RENAME TO unavailable_watermarks", "ALTER TABLE unavailable_watermarks RENAME TO output_watermarks", "cooldown_read_failed"},
+		{"claim", "PRAGMA query_only=ON", "PRAGMA query_only=OFF", "cooldown_claim_failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			server := newMailInboxServer(t, map[string][]map[string]interface{}{
+				"BlueLake": {unreadMessage(1)},
+			})
+			t.Cleanup(server.Close)
+			pane := ccPane("%1", "mailsess__cc_1")
+			env := newMailNudgeTestEnv(t, server.URL, []tmux.Pane{pane},
+				map[string]string{pane.Title: "BlueLake"},
+				func(string) (string, error) { return idleCapture, nil })
+			store := useMailNudgeStore(t, env, filepath.Join(t.TempDir(), "state.db"))
+			// query_only is connection-local; pin this test to one connection.
+			store.DB().SetMaxOpenConns(1)
+			store.DB().SetMaxIdleConns(1)
+			if _, err := store.DB().Exec(tc.breakStore); err != nil {
+				t.Fatal(err)
+			}
+			decisions := env.mc.runOnce(t.Context())
+			if len(decisions) != 1 || decisions[0].Action != "skipped" || decisions[0].SkipReason != tc.reason || decisions[0].Error == "" || len(env.dispatch) != 0 {
+				t.Fatalf("storage failure admitted a nudge: decisions=%+v dispatch=%v", decisions, env.dispatch)
+			}
+			if len(env.published) != 1 || !env.published[0].Blocked || env.published[0].Error == "" {
+				t.Fatalf("storage refusal was not reported: %+v", env.published)
+			}
+			if _, err := store.DB().Exec(tc.restoreStore); err != nil {
+				t.Fatal(err)
+			}
+			decisions = env.mc.runOnce(t.Context())
+			if len(decisions) != 1 || decisions[0].Action != "nudged" || len(env.dispatch) != 1 {
+				t.Fatalf("storage refusal consumed the retry window: decisions=%+v dispatch=%v", decisions, env.dispatch)
+			}
+		})
+	}
+}
+
+func TestMailNudgeDurableAttemptUsesDispatchTime(t *testing.T) {
+	t.Parallel()
+	server := newMailInboxServer(t, map[string][]map[string]interface{}{
+		"BlueLake": {unreadMessage(1)},
+	})
+	t.Cleanup(server.Close)
+	pane := ccPane("%1", "mailsess__cc_1")
+	env := newMailNudgeTestEnv(t, server.URL, []tmux.Pane{pane},
+		map[string]string{pane.Title: "BlueLake"},
+		func(string) (string, error) { return idleCapture, nil })
+	store := useMailNudgeStore(t, env, filepath.Join(t.TempDir(), "state.db"))
+	env.mc.capturePane = func(context.Context, string, int) (string, error) {
+		// A slow probe must not use up the cooldown before delivery starts.
+		env.clock = env.clock.Add(2 * defaultMailNudgeCooldown)
+		return idleCapture, nil
+	}
+	attempts := 0
+	env.mc.dispatch = func(context.Context, []tmux.Pane, tmux.Pane, string) error {
+		attempts++
+		return errors.New("submission acknowledgement was lost")
+	}
+	decisions := env.mc.runOnce(t.Context())
+	if len(decisions) != 1 || decisions[0].Action != "nudge_failed" || attempts != 1 {
+		t.Fatalf("uncertain delivery not reported: decisions=%+v attempts=%d", decisions, attempts)
+	}
+	wm, err := store.GetWatermark(watermarkTypeMailNudge, "mailsess:"+pane.Title)
+	if err != nil || wm == nil || wm.LastTs == nil || !wm.LastTs.Equal(env.clock) {
+		t.Fatalf("claim was backdated before slow probes: watermark=%+v err=%v now=%v", wm, err, env.clock)
+	}
+	if again := env.mc.runOnce(t.Context()); len(again) != 0 || attempts != 1 {
+		t.Fatalf("uncertain delivery lost its durable cooldown: decisions=%+v attempts=%d", again, attempts)
 	}
 }
 
