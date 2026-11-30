@@ -332,6 +332,9 @@ func collectNormalizedTmuxProjectionContext(ctx context.Context, store *state.St
 		cfg = config.Default()
 	}
 
+	// Order inventories by when enumeration began. Pane enrichment can finish
+	// much later, after another process has already observed a replacement.
+	inventoryAt := time.Now().UTC()
 	sessions, err := tmux.ListSessionsContext(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list sessions: %w", err)
@@ -340,7 +343,7 @@ func collectNormalizedTmuxProjectionContext(ctx context.Context, store *state.St
 		return &NormalizedSnapshot{
 			Sessions:    []state.RuntimeSession{},
 			Agents:      []state.RuntimeAgent{},
-			CollectedAt: time.Now().UTC(),
+			CollectedAt: inventoryAt,
 		}, nil
 	}
 
@@ -473,25 +476,22 @@ func collectNormalizedTmuxProjectionContext(ctx context.Context, store *state.St
 		snapshot = &NormalizedSnapshot{
 			Sessions:    []state.RuntimeSession{},
 			Agents:      []state.RuntimeAgent{},
-			CollectedAt: time.Now().UTC(),
+			CollectedAt: inventoryAt,
 		}
 	}
 
-	collectedAt := snapshot.CollectedAt.UTC()
-	if collectedAt.IsZero() {
-		collectedAt = time.Now().UTC()
-	}
+	snapshot.CollectedAt = inventoryAt
 	if staleAfter <= 0 {
 		staleAfter = normalizedProjectionStaleAfter
 	}
-	expiresAt := collectedAt.Add(staleAfter)
+	expiresAt := inventoryAt.Add(staleAfter)
 
 	for i := range snapshot.Sessions {
-		snapshot.Sessions[i].CollectedAt = collectedAt
+		snapshot.Sessions[i].CollectedAt = inventoryAt
 		snapshot.Sessions[i].StaleAfter = expiresAt
 	}
 	for i := range snapshot.Agents {
-		snapshot.Agents[i].CollectedAt = collectedAt
+		snapshot.Agents[i].CollectedAt = inventoryAt
 		snapshot.Agents[i].StaleAfter = expiresAt
 		if stats, ok := mailStats[snapshot.Agents[i].AgentMailName]; ok {
 			snapshot.Agents[i].PendingMail = stats.Unread
@@ -608,8 +608,6 @@ func persistNormalizedProjection(store *state.Store, signals *adapters.Aggregate
 	handoffRow := buildRuntimeHandoffRow(signals.Coordination, collectedAt, expiresAt)
 	quotaRows := buildRuntimeQuotaRows(signals.Quota, collectedAt, expiresAt)
 	healthRows := buildSourceHealthRows(signals.Health, collectedAt)
-	sessionRows := buildRuntimeSessionRows(tmuxSnapshot, collectedAt, expiresAt)
-	agentRows := buildRuntimeAgentRows(tmuxSnapshot, collectedAt, expiresAt)
 
 	existingWork, err := store.ListFreshRuntimeWork("", 0)
 	if err != nil {
@@ -639,26 +637,12 @@ func persistNormalizedProjection(store *state.Store, signals *adapters.Aggregate
 				}
 			}
 		}
-		// On an unreachable server, preserve the last observation and its
-		// original freshness deadline. Other sources still advance normally.
-		if tmuxSnapshot != nil {
-			if err := tx.PruneRuntimeInventory(sortedMapKeys(sessionRows), sortedMapKeys(agentRows), collectedAt); err != nil {
-				return err
-			}
+		if err := persistRuntimeInventory(tx, tmuxSnapshot, collectedAt, staleAfter); err != nil {
+			return err
 		}
 
 		for _, key := range sortedMapKeys(workRows) {
 			if err := tx.UpsertRuntimeWork(workRows[key]); err != nil {
-				return err
-			}
-		}
-		for _, key := range sortedMapKeys(sessionRows) {
-			if err := tx.UpsertRuntimeSession(sessionRows[key]); err != nil {
-				return err
-			}
-		}
-		for _, key := range sortedMapKeys(agentRows) {
-			if err := tx.UpsertRuntimeAgent(agentRows[key]); err != nil {
 				return err
 			}
 		}
@@ -691,6 +675,38 @@ func persistNormalizedProjection(store *state.Store, signals *adapters.Aggregate
 		}
 		return nil
 	})
+}
+
+// A nil snapshot is a failed census. A complete empty one records its time
+// and removes the old fleet, even when there are no surviving rows to timestamp.
+func persistRuntimeInventory(tx *state.Tx, snapshot *NormalizedSnapshot, collectedAt time.Time, staleAfter time.Duration) error {
+	if snapshot == nil {
+		return nil
+	}
+	if !snapshot.CollectedAt.IsZero() {
+		collectedAt = snapshot.CollectedAt.UTC()
+	}
+	current, err := tx.ClaimRuntimeInventory(collectedAt)
+	if err != nil || !current {
+		return err
+	}
+	expiresAt := collectedAt.Add(staleAfter)
+	sessions := buildRuntimeSessionRows(snapshot, collectedAt, expiresAt)
+	agents := buildRuntimeAgentRows(snapshot, collectedAt, expiresAt)
+	if err := tx.PruneRuntimeInventory(sortedMapKeys(sessions), sortedMapKeys(agents), collectedAt); err != nil {
+		return err
+	}
+	for _, name := range sortedMapKeys(sessions) {
+		if err := tx.UpsertRuntimeSession(sessions[name]); err != nil {
+			return err
+		}
+	}
+	for _, id := range sortedMapKeys(agents) {
+		if err := tx.UpsertRuntimeAgent(agents[id]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func persistNormalizedIncidents(store *state.Store, signals *adapters.AggregatedSignals) error {

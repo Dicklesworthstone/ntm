@@ -504,3 +504,37 @@ func TestInboxProjectionSeparatesProjectsWithIdenticalRecipients(t *testing.T) {
 		t.Fatalf("second project's inbox after first was cleared: %+v, %v", other, err)
 	}
 }
+
+func TestDelayedTmuxCensusCannotResurrectRemovedPanes(t *testing.T) {
+	t.Parallel()
+	store := newProjectionTestStore(t)
+	start := time.Now().UTC()
+	fleet := func(at time.Time, pane string) *NormalizedSnapshot {
+		return &NormalizedSnapshot{
+			CollectedAt: at,
+			Sessions:    []state.RuntimeSession{{Name: "alpha"}},
+			Agents:      []state.RuntimeAgent{{SessionName: "alpha", Pane: pane, AgentType: "claude"}},
+		}
+	}
+	persist := func(snapshot *NormalizedSnapshot, finished time.Time) {
+		t.Helper()
+		if err := persistNormalizedProjection(store, &adapters.AggregatedSignals{CollectedAt: finished}, snapshot, time.Hour); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := fleet(start, "%1")
+	persist(old, start)
+	persist(&NormalizedSnapshot{CollectedAt: start.Add(time.Second)}, start.Add(time.Second))
+	// An earlier census finishes its slow pane captures after an empty census.
+	persist(old, start.Add(2*time.Second))
+	sessions, err := store.GetFreshRuntimeSessions()
+	if err != nil || len(sessions) != 0 {
+		t.Fatalf("old census resurrected sessions: %+v, err %v", sessions, err)
+	}
+	persist(fleet(start.Add(3*time.Second), "%9"), start.Add(3*time.Second))
+	persist(old, start.Add(4*time.Second))
+	agents, err := store.GetRuntimeAgentsBySession("alpha")
+	if err != nil || len(agents) != 1 || agents[0].Pane != "%9" {
+		t.Fatalf("old census displaced replacement pane: %+v, err %v", agents, err)
+	}
+}

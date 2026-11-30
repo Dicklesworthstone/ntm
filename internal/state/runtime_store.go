@@ -422,6 +422,20 @@ func (tx *Tx) DeleteRuntimeSession(name string) error {
 	return nil
 }
 
+// ClaimRuntimeInventory records the start of a complete tmux census in the same
+// transaction as its row changes. An older census that finishes later must
+// never recreate sessions or panes removed by the newer observation.
+func (tx *Tx) ClaimRuntimeInventory(observedAt time.Time) (bool, error) {
+	result, err := tx.tx.Exec(`INSERT INTO runtime_tmux_census (id, observed_at_ns) VALUES (1, ?)
+		ON CONFLICT(id) DO UPDATE SET observed_at_ns = excluded.observed_at_ns
+		WHERE excluded.observed_at_ns > runtime_tmux_census.observed_at_ns`, observedAt.UnixNano())
+	if err != nil {
+		return false, fmt.Errorf("record tmux census: %w", err)
+	}
+	changed, err := result.RowsAffected()
+	return changed > 0, err
+}
+
 // PruneRuntimeInventory removes missing sessions and panes after a complete
 // tmux census. Include expired rows: session-scoped attention can look up
 // project membership even after a projection's freshness deadline passes.
