@@ -35,13 +35,36 @@ func (s *Server) startBackgroundPipeline(ctx context.Context, workflow *pipeline
 	output.Status = execution.Status
 	output.Progress = execution.Progress
 
-	// Progress observation is deliberately independent of the request. The
-	// worker writes a private ordered stream, so relaying it cannot drive work
-	// or keep the worker alive. A missing hub needs no observer goroutine.
+	// Progress observation is deliberately independent of the HTTP request,
+	// but stops cleanly on server shutdown so Stop() never leaks observer
+	// goroutines, tickers, or open .events file descriptors (canceling
+	// observerCtx stops observation only, never the detached worker).
 	if s.wsHub != nil {
 		observerCtx, cancelObserver := detachedRunContext()
+		shutdownCh := s.shutdownChan()
+		if shutdownCh != nil {
+			select {
+			case <-shutdownCh:
+				cancelObserver()
+				return output
+			default:
+			}
+		}
+		s.bgPipelineWG.Add(1)
 		go func() {
+			defer s.bgPipelineWG.Done()
 			defer cancelObserver()
+			if shutdownCh != nil {
+				stopWatch := make(chan struct{})
+				defer close(stopWatch)
+				go func() {
+					select {
+					case <-shutdownCh:
+						cancelObserver()
+					case <-stopWatch:
+					}
+				}()
+			}
 			defer func() {
 				if recovered := recover(); recovered != nil {
 					slog.Error("background pipeline observer panicked", "run_id", execution.RunID, "panic", recovered)
@@ -50,7 +73,7 @@ func (s *Server) startBackgroundPipeline(ctx context.Context, workflow *pipeline
 			err := pipeline.FollowBackgroundProgress(observerCtx, config.ProjectDir, execution.RunID, func(event pipeline.ProgressEvent) {
 				s.publishPipelineProgress(execution.RunID, execution.WorkflowID, execution.Session, event)
 			})
-			if err != nil {
+			if err != nil && !errors.Is(err, context.Canceled) {
 				slog.Warn("background pipeline event relay stopped", "run_id", execution.RunID, "error", err)
 			}
 		}()

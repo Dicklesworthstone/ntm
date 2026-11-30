@@ -179,9 +179,11 @@ type Server struct {
 	projectionState string
 
 	// shutdownCh is closed when Start begins shutting down or Stop is called,
-	// waking long-lived SSE streams so http.Server.Shutdown returns promptly.
+	// waking long-lived SSE streams and detached pipeline progress observers so
+	// Stop returns cleanly without leaking goroutines or file descriptors.
 	shutdownCh   chan struct{}
 	shutdownOnce sync.Once
+	bgPipelineWG sync.WaitGroup
 }
 
 // Config holds server configuration.
@@ -1208,11 +1210,11 @@ func writeJSON(w http.ResponseWriter, status int, data interface{}) {
 
 // toJSONMap converts any value to map[string]interface{} via JSON round-trip.
 func toJSONMap(v any) (map[string]interface{}, error) {
-	// Arrays-never-null holds on the REST surface too: the CLI encode paths
-	// normalize through NormalizeArraysNeverNull, and every robot envelope
-	// served over HTTP funnels through here (bd-ws3-contract-breadth-psvyu.2).
-	// Normalize returns a fixed copy for unaddressable (non-pointer) payloads.
-	v = robot.NormalizeArraysNeverNull(v)
+	// Arrays-never-null holds on the REST surface too: use the non-mutating
+	// copy-on-write normalizer because callers (e.g. workflow/job status) may
+	// embed shallow-cloned maps or shared structs read concurrently by other
+	// requests (bd-ws3-contract-breadth-psvyu.2).
+	v = robot.NormalizeArraysNeverNullCopy(v)
 	b, err := json.Marshal(v)
 	if err != nil {
 		return nil, err
