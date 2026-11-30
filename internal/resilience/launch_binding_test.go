@@ -850,7 +850,7 @@ func TestValidateLaunchBinding_RejectsLeadingDash(t *testing.T) {
 		{Provider: "claude", Launcher: "caam", Identifier: "--exec=evil"},
 		{Provider: "claude", Launcher: "caam", Identifier: "-profile"},
 	} {
-		if err := validateLaunchBinding(b); err == nil {
+		if err := validateLaunchBinding("claude", b); err == nil {
 			t.Errorf("validateLaunchBinding(%+v) succeeded, want leading-dash rejection", b)
 		}
 	}
