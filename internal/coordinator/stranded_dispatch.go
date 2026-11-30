@@ -108,11 +108,9 @@ func (c *SessionCoordinator) probeDispatchDelivery(ctx context.Context, recorded
 		Limit:         coordinatorDispatchProbeLimit,
 		IncludeBodies: true,
 	}
-	if recorded.DispatchStartedAt != nil && !recorded.DispatchStartedAt.IsZero() {
-		since := recorded.DispatchStartedAt.Add(-coordinatorDispatchProbeSkew)
-		opts.SinceTS = &since
-	}
-	messages, err := c.mailClient.FetchInbox(ctx, opts)
+	// Do not hide an exact delivery behind a client/server clock difference,
+	// or infer absence from a partial time window.
+	messages, err := c.mailClient.ReadLiveInbox(ctx, opts)
 	if err != nil {
 		return assignmentstore.DispatchReceipt{}, false, fmt.Errorf("probe %s inbox: %w", recipient, err)
 	}
@@ -128,7 +126,7 @@ func (c *SessionCoordinator) probeDispatchDelivery(ctx context.Context, recorded
 		if strings.TrimSpace(message.Subject) != subject {
 			continue
 		}
-		if !coordinatorProbeMessageIsRecentEnough(recorded, message) {
+		if thread == "" && !coordinatorProbeMessageIsRecentEnough(recorded, message) {
 			continue
 		}
 		if thread != "" && message.ThreadID != nil && *message.ThreadID != "" && *message.ThreadID != thread {

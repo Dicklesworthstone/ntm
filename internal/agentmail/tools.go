@@ -343,7 +343,11 @@ func (c *Client) FetchInbox(ctx context.Context, opts FetchInboxOptions) ([]Inbo
 	if err != nil && toolArgumentUnsupported(err, "mark_read") {
 		// The Python server rejects the Rust peek option. Its inbox resource
 		// preserves read state and leaves notification signals in place.
-		return c.readInboxResource(ctx, opts)
+		inbox, err := c.readInboxResource(ctx, opts)
+		if err != nil {
+			return nil, err
+		}
+		return inbox.Messages, nil
 	}
 	if err != nil {
 		return nil, err
@@ -377,7 +381,32 @@ func (c *Client) FetchInbox(ctx context.Context, opts FetchInboxOptions) ([]Inbo
 	return messages, nil
 }
 
-func (c *Client) readInboxResource(ctx context.Context, opts FetchInboxOptions) ([]InboxMessage, error) {
+type inboxResource struct {
+	Project  string         `json:"project"`
+	Agent    string         `json:"agent"`
+	Count    *int           `json:"count"`
+	Messages []InboxMessage `json:"messages"`
+}
+
+// ReadLiveInbox reads the project-scoped inbox resource from the live database.
+// A recovery decision requires a verified mailbox and count. The fetch_inbox
+// tool can return archive history with snapshot-local IDs on a database outage.
+func (c *Client) ReadLiveInbox(ctx context.Context, opts FetchInboxOptions) ([]InboxMessage, error) {
+	inbox, err := c.readInboxResource(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(inbox.Project) == "" || !ProjectKeysEquivalent(inbox.Project, opts.ProjectKey) ||
+		strings.TrimSpace(inbox.Agent) == "" || !strings.EqualFold(inbox.Agent, opts.AgentName) {
+		return nil, errors.New("live inbox resource does not identify the requested project and recipient")
+	}
+	if inbox.Count == nil || *inbox.Count != len(inbox.Messages) || (opts.Limit > 0 && *inbox.Count > opts.Limit) {
+		return nil, errors.New("live inbox resource count does not match the requested page")
+	}
+	return inbox.Messages, nil
+}
+
+func (c *Client) readInboxResource(ctx context.Context, opts FetchInboxOptions) (*inboxResource, error) {
 	query := url.Values{"project": {opts.ProjectKey}, "format": {"json"}}
 	if opts.Limit > 0 {
 		query.Set("limit", fmt.Sprint(opts.Limit))
@@ -407,16 +436,14 @@ func (c *Client) readInboxResource(ctx context.Context, opts FetchInboxOptions) 
 	if err != nil {
 		return nil, err
 	}
-	var inbox struct {
-		Messages []InboxMessage `json:"messages"`
-	}
+	var inbox inboxResource
 	if err := json.Unmarshal(text, &inbox); err != nil {
 		return nil, fmt.Errorf("decode inbox resource: %w", err)
 	}
 	if inbox.Messages == nil {
 		return nil, errors.New("inbox resource requires a messages array")
 	}
-	return inbox.Messages, nil
+	return &inbox, nil
 }
 
 // MarkMessageRead marks a message as read for an agent.
