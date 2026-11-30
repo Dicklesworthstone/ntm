@@ -155,6 +155,7 @@ export default function SwarmPage() {
     mutationFn: (payload: SwarmLabRunRequest) =>
       apiFetch<SwarmLabResponse>("/api/v1/swarm/lab/run", {
         method: "POST",
+        timeoutMs: 120_000,
         headers: {
           "Idempotency-Key": createIdempotencyKey("swarm-lab-run"),
         },

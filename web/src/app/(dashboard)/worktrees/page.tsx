@@ -165,6 +165,7 @@ export default function WorktreesPage() {
         `/api/v1/worktrees/${encodeURIComponent(agentName)}/merge`,
         {
           method: "POST",
+          timeoutMs: 60_000,
           headers: payload.preview
             ? undefined
             : { "Idempotency-Key": createIdempotencyKey("wt-merge") },

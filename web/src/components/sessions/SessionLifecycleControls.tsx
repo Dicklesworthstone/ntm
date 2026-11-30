@@ -104,6 +104,7 @@ export function SessionLifecycleControls({
         `/api/v1/sessions/${encodedSession}/controller`,
         {
           method: "POST",
+          timeoutMs: 60_000,
           body: JSON.stringify({ agent_type: controllerHarness }),
         }
       ),

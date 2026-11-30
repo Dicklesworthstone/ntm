@@ -182,6 +182,7 @@ export function SwarmScaleRebalanceReviewPanel() {
         `/api/v1/sessions/${encodeURIComponent(trimmedSession)}/scale`,
         {
           method: "POST",
+          timeoutMs: 60_000,
           body: JSON.stringify(payload),
         }
       ),
@@ -194,6 +195,7 @@ export function SwarmScaleRebalanceReviewPanel() {
         `/api/v1/sessions/${encodeURIComponent(trimmedSession)}/rebalance`,
         {
           method: "POST",
+          timeoutMs: 60_000,
           body: JSON.stringify({
             dry_run: !apply,
             apply,

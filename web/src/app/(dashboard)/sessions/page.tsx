@@ -1008,6 +1008,7 @@ function SessionCheckpointsSection({
         `/api/v1/sessions/${encodedSessionId}/checkpoints/${encodeURIComponent(checkpointId)}/restore`,
         {
           method: "POST",
+          timeoutMs: 120_000,
           headers: {
             "Idempotency-Key": createCheckpointIdempotencyKey("cp-restore"),
           },

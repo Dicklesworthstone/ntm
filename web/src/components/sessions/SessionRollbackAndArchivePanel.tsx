@@ -138,6 +138,7 @@ export function SessionRollbackAndArchivePanel({
         `/api/v1/sessions/${encodedSessionId}/rollback`,
         {
           method: "POST",
+          timeoutMs: 120_000,
           headers: payload.dry_run
             ? undefined
             : {
@@ -192,6 +193,7 @@ export function SessionRollbackAndArchivePanel({
         )}/export`,
         {
           method: "POST",
+          timeoutMs: 120_000,
           body: JSON.stringify({
             format: payload.format,
             redact_secrets: payload.redact_secrets,
@@ -230,6 +232,7 @@ export function SessionRollbackAndArchivePanel({
         `/api/v1/sessions/${encodedSessionId}/checkpoints/import`,
         {
           method: "POST",
+          timeoutMs: 120_000,
           headers: {
             "Idempotency-Key": createRecoveryIdempotencyKey("cp-import"),
           },

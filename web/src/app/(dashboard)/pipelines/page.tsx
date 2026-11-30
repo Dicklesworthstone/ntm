@@ -8,7 +8,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { apiFetch, apiRequestSignal, type ApiEnvelope } from "@/lib/api/client";
+import { apiFetch, type ApiEnvelope } from "@/lib/api/client";
 import PipelineRecoveryPanel from "@/components/pipelines/PipelineRecoveryPanel";
 import { InlineWorkflowStudioPanel } from "@/components/pipelines/InlineWorkflowStudioPanel";
 import { WorkflowsSequencesAndTemplatesPanel } from "@/components/pipelines/WorkflowsSequencesAndTemplatesPanel";
@@ -255,7 +255,7 @@ export default function PipelinesPage() {
       }
       await apiFetch<ApiEnvelope>("/api/v1/pipelines/run", {
         method: "POST",
-        signal: runForm.background ? apiRequestSignal(PIPELINE_STARTUP_TIMEOUT_MS) : undefined,
+        timeoutMs: runForm.background ? PIPELINE_STARTUP_TIMEOUT_MS : null,
         body: JSON.stringify({
           workflow_file: runForm.workflowFile,
           session: runForm.session,
@@ -308,7 +308,7 @@ export default function PipelinesPage() {
         `/api/v1/pipelines/${encodeURIComponent(selectedRunId)}/resume`,
         {
           method: "POST",
-          signal: apiRequestSignal(PIPELINE_STARTUP_TIMEOUT_MS),
+          timeoutMs: PIPELINE_STARTUP_TIMEOUT_MS,
           body: JSON.stringify({ background: true }),
         }
       );

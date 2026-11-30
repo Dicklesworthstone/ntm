@@ -16,6 +16,7 @@ import { useMemo, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { mapDecisionToPressureLevel, type PressureLevel } from "@/lib/backpressure";
 import {
+  apiRequestSignal,
   formatApiErrorMessage,
   typedGet,
   type components,
@@ -362,6 +363,7 @@ export default function SessionsPage() {
     mutationFn: (withContention?: boolean) =>
       typedGet("/api/v1/doctor", {
         params: { query: withContention ? { contention: true } : undefined },
+        signal: apiRequestSignal(60_000),
       }),
   });
 
