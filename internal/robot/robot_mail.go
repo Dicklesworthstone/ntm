@@ -122,9 +122,18 @@ func GetMail(opts MailOptions) (*MailOutput, error) {
 
 	// Best-effort pane mapping when a session is provided and tmux is available.
 	assigned := make(map[string]bool)
-	if opts.Session != "" && tmux.IsInstalled() && tmux.SessionExists(opts.Session) {
-		if panes, err := tmux.GetPanes(opts.Session); err == nil {
-			mapping := resolveAgentsForSession(panes, agents)
+	if opts.Session != "" && tmux.IsInstalled() {
+		sessions, err := tmux.ListSessionsContext(ctx)
+		roster := newProjectPaneRoster(projectKey, sessions, agents)
+		if err != nil {
+			output.Warnings = append(output.Warnings, fmt.Sprintf("list sessions for mail: %v", err))
+		}
+		if _, belongs := roster.sessions[opts.Session]; belongs {
+			panes, err := tmux.GetPanesContext(ctx, opts.Session)
+			if err != nil {
+				output.Warnings = append(output.Warnings, fmt.Sprintf("list panes for mail: %v", err))
+			}
+			mapping := roster.forSession(opts.Session, panes)
 			paneInfos := parseNTMPanes(panes)
 
 			// Collect and sort all pane types found
@@ -137,7 +146,7 @@ func GetMail(opts MailOptions) (*MailOutput, error) {
 			for _, paneType := range paneTypes {
 				for _, pane := range paneInfos[paneType] {
 					entry := AgentMailAgent{Pane: pane.Label}
-					if agentName, ok := mapping[pane.Label]; ok {
+					if agentName, ok := mapping[pane.Key]; ok {
 						assigned[agentName] = true
 						a := agentByName[agentName]
 						tally := inboxByName[agentName]
@@ -308,6 +317,9 @@ func parseNTMPanes(panes []tmux.Pane) map[string][]ntmPaneInfo {
 	out := make(map[string][]ntmPaneInfo)
 
 	for _, p := range panes {
+		if p.IsServicePane() {
+			continue
+		}
 		// Use the NTM-specific index parsed by the tmux package
 		// This avoids duplicate regex parsing and ensures consistency
 		idx := p.NTMIndex
@@ -729,6 +741,72 @@ func resolveAgentsForSession(panes []tmux.Pane, mailAgents []agentmail.Agent) ma
 	}
 
 	return mapping
+}
+
+// A mail roster describes one project. Only bind it to sessions whose
+// launch directories identify that project; the global tmux listing also
+// contains panes belonging to unrelated projects.
+type projectPaneRoster struct {
+	project  string
+	sessions map[string]bool
+	agents   []agentmail.Agent
+	names    map[string]bool
+}
+
+func newProjectPaneRoster(project string, sessions []tmux.Session, agents []agentmail.Agent) projectPaneRoster {
+	r := projectPaneRoster{project: project, agents: agents, sessions: make(map[string]bool), names: make(map[string]bool)}
+	if !filepath.IsAbs(project) || tmux.DefaultClient.Remote != "" {
+		return r
+	}
+	for _, session := range sessions {
+		if agentmail.ProjectKeysEquivalent(project, session.Directory) {
+			r.sessions[session.Name] = true
+		}
+	}
+	for _, agent := range agents {
+		r.names[agent.Name] = true
+	}
+	return r
+}
+
+func (r projectPaneRoster) forSession(name string, panes []tmux.Pane) map[string]string {
+	if !r.sessions[name] || len(r.agents) == 0 || len(panes) == 0 {
+		return nil
+	}
+	registry, err := agentmail.LoadSessionAgentRegistry(name, r.project)
+	if err != nil {
+		return nil
+	}
+	if registry == nil {
+		// Older, unmanaged sessions have only type/model hints. These
+		// cannot disambiguate two sessions sharing the same project roster.
+		if len(r.sessions) == 1 {
+			return resolveAgentsForSession(panes, r.agents)
+		}
+		return nil
+	}
+	if registry.SessionName != name {
+		return nil
+	}
+	bound := make(map[string]string)
+	for _, pane := range panes {
+		agent, ok := registry.GetAgentByID(pane.ID)
+		if !ok || !r.names[agent] || pane.IsServicePane() {
+			continue
+		}
+		pid := registry.PanePID(pane.ID)
+		if pid > 0 && pid == pane.PID {
+			bound[pane.ID] = agent
+		} else if pid == 0 {
+			// Old registries can still have a newer, process-bound receipt.
+			obs := agentmail.ObservePaneIdentity([]string{r.project}, pane.ID)
+			state, verified, _ := obs.Compare(agent, agentmail.PaneBindingFacts{SessionName: name, PaneID: pane.ID, PanePID: pane.PID})
+			if state == agentmail.PaneObservationMatched && verified {
+				bound[pane.ID] = agent
+			}
+		}
+	}
+	return bound
 }
 
 // ensureProjectWithRetry wraps EnsureProject with a small retry window for

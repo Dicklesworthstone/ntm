@@ -3835,6 +3835,7 @@ func TestBuildProjectionAgentMailPaneMapUsesRuntimeProjection(t *testing.T) {
 	staleAfter := now.Add(time.Hour)
 	if err := store.UpsertRuntimeSession(&state.RuntimeSession{
 		Name:        "alpha",
+		ProjectPath: tmpDir,
 		CollectedAt: now,
 		StaleAfter:  staleAfter,
 	}); err != nil {
@@ -3852,19 +3853,24 @@ func TestBuildProjectionAgentMailPaneMapUsesRuntimeProjection(t *testing.T) {
 		t.Fatalf("UpsertRuntimeAgent: %v", err)
 	}
 
-	paneMap, err := buildProjectionAgentMailPaneMap(store, []tmux.Session{
+	live := []tmux.Session{
 		{
-			Name: "alpha",
+			Name: "alpha", Directory: tmpDir,
 			Panes: []tmux.Pane{
 				{ID: "%42", WindowIndex: 0, Index: 1},
 			},
 		},
-	})
+	}
+	paneMap, err := buildProjectionAgentMailPaneMap(store, live, tmpDir)
 	if err != nil {
 		t.Fatalf("buildProjectionAgentMailPaneMap: %v", err)
 	}
 	if paneMap["BlueLake"] != "0.1" {
 		t.Fatalf("Pane map BlueLake = %q, want %q", paneMap["BlueLake"], "0.1")
+	}
+	live[0].Directory = t.TempDir()
+	if other, err := buildProjectionAgentMailPaneMap(store, live, tmpDir); err != nil || len(other) != 0 {
+		t.Fatalf("old project attribution survived a session change: %v, %v", other, err)
 	}
 }
 

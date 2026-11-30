@@ -488,6 +488,7 @@ func GetSnapshotWithOptions(cfg *config.Config, opts PaginationOptions) (*Snapsh
 		}
 	}
 
+	roster := newProjectPaneRoster(projectKey, sessions, mailAgents)
 	for _, sess := range sessions {
 		snapSession := SnapshotSession{
 			Name:     sess.Name,
@@ -503,7 +504,7 @@ func GetSnapshotWithOptions(cfg *config.Config, opts PaginationOptions) (*Snapsh
 		}
 
 		// Resolve agent mapping for this session
-		agentMapping := resolveAgentsForSession(panes, mailAgents)
+		agentMapping := roster.forSession(sess.Name, panes)
 
 		// Ground-truth transcript usage, unambiguous panes only (memoized
 		// per agent-type+cwd group).
@@ -695,7 +696,7 @@ func buildProjectionBackedSnapshot(
 		output.Quota = snapshotQuotaFromRuntime(quotaRows)
 	}
 	if output.AgentMail != nil && len(output.AgentMail.Agents) > 0 {
-		if paneMap, err := buildProjectionAgentMailPaneMap(store, tmuxSessions); err == nil {
+		if paneMap, err := buildProjectionAgentMailPaneMap(store, tmuxSessions, projectKey); err == nil {
 			for agentName, pane := range paneMap {
 				stats, ok := output.AgentMail.Agents[agentName]
 				if !ok {
@@ -1202,7 +1203,7 @@ func beadsSummaryFromWork(work *adapters.WorkSection, projectKey string, limit i
 	return summary
 }
 
-func buildProjectionAgentMailPaneMap(store *state.Store, tmuxSessions []tmux.Session) (map[string]string, error) {
+func buildProjectionAgentMailPaneMap(store *state.Store, tmuxSessions []tmux.Session, projectKey string) (map[string]string, error) {
 	if store == nil {
 		return map[string]string{}, nil
 	}
@@ -1213,8 +1214,12 @@ func buildProjectionAgentMailPaneMap(store *state.Store, tmuxSessions []tmux.Ses
 	}
 
 	paneLabels := snapshotPaneLabelMap(tmuxSessions)
+	roster := newProjectPaneRoster(projectKey, tmuxSessions, nil)
 	output := make(map[string]string)
 	for _, sess := range sessions {
+		if !roster.sessions[sess.Name] || !agentmail.ProjectKeysEquivalent(sess.ProjectPath, projectKey) {
+			continue
+		}
 		agents, err := store.GetRuntimeAgentsBySession(sess.Name)
 		if err != nil {
 			return nil, fmt.Errorf("snapshot mail agents for %s: %w", sess.Name, err)

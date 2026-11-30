@@ -628,12 +628,16 @@ func buildCorrelationGraph(projectDir string) *GraphCorrelation {
 		if err != nil {
 			corr.Errors = append(corr.Errors, fmt.Sprintf("tmux list_sessions: %v", err))
 		} else {
+			roster := newProjectPaneRoster(wd, sessions, agents)
 			for _, sess := range sessions {
+				if !roster.sessions[sess.Name] {
+					continue
+				}
 				panes, err := tmux.GetPanes(sess.Name)
 				if err != nil {
 					continue
 				}
-				mapping := resolveAgentsForSession(panes, agents)
+				mapping := roster.forSession(sess.Name, panes)
 				if len(mapping) == 0 {
 					continue
 				}
@@ -641,9 +645,6 @@ func buildCorrelationGraph(projectDir string) *GraphCorrelation {
 				for paneType, infos := range paneInfos {
 					for _, pane := range infos {
 						agentName := mapping[pane.Key]
-						if agentName == "" {
-							agentName = mapping[pane.Label]
-						}
 						if agentName == "" {
 							continue
 						}

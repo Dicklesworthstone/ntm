@@ -359,6 +359,7 @@ func collectNormalizedTmuxProjectionContext(ctx context.Context, store *state.St
 		}
 	}
 	_, mailAgents, mailStats := fetchAgentMailDataContext(ctx, projectDir)
+	roster := newProjectPaneRoster(projectDir, sessions, mailAgents)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -415,7 +416,7 @@ func collectNormalizedTmuxProjectionContext(ctx context.Context, store *state.St
 		// Ensure panes are associated with the session for the adapter
 		sessions[i].Panes = append([]tmux.Pane(nil), panes...)
 
-		agentMapping := resolveAgentsForSession(panes, mailAgents)
+		agentMapping := roster.forSession(sessions[i].Name, panes)
 		agents := make([]Agent, 0, len(panes))
 		outputTails := make(map[string]string, len(panes))
 

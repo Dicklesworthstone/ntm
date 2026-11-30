@@ -111,6 +111,41 @@ func TestResolveAgentsForSessionSupportsCursorPanes(t *testing.T) {
 	}
 }
 
+func TestProjectPaneRosterUsesSessionAndProcessBindings(t *testing.T) {
+	project, other := t.TempDir(), t.TempDir()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	agents := []agentmail.Agent{{Name: "BlueLake", Program: "claude-code"}, {Name: "GreenStone", Program: "claude-code"}}
+	panes := []tmux.Pane{
+		{ID: "%1", PID: 701, Type: tmux.AgentClaude, NTMIndex: 1},
+		{ID: "%2", PID: 702, Type: tmux.AgentClaude, NTMIndex: 2},
+	}
+	sessions := []tmux.Session{{Name: "alpha", Directory: project}, {Name: "foreign", Directory: other}, {Name: "unknown"}}
+	r := newProjectPaneRoster(project, sessions, agents)
+	if len(r.forSession("foreign", panes)) != 0 || len(r.forSession("unknown", panes)) != 0 {
+		t.Fatal("attached a project's inboxes to a foreign or unverified session")
+	}
+	if got := r.forSession("alpha", panes); len(got) != 2 {
+		t.Fatalf("single unmanaged session lost legacy pane matching: %v", got)
+	}
+	sessions = append(sessions, tmux.Session{Name: "beta", Directory: project})
+	r = newProjectPaneRoster(project, sessions, agents)
+	if len(r.forSession("alpha", panes)) != 0 || len(r.forSession("beta", panes)) != 0 {
+		t.Fatal("type matching assigned one project roster across multiple sessions")
+	}
+	registry := agentmail.NewSessionAgentRegistry("alpha", project)
+	registry.AddAgent("alpha__cc_1", "%1", "GreenStone")
+	registry.SetPanePID("%1", 701)
+	registry.AddAgent("alpha__cc_2", "%2", "BlueLake")
+	registry.SetPanePID("%2", 100) // tmux reused this pane ID
+	if err := agentmail.SaveSessionAgentRegistry(registry); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.forSession("alpha", panes); !reflect.DeepEqual(got, map[string]string{"%1": "GreenStone"}) {
+		t.Fatalf("registry attribution after pane reuse: %v", got)
+	}
+}
+
 func TestNormalizedProgramTypeSupportsModernAgents(t *testing.T) {
 	tests := []struct {
 		program string
