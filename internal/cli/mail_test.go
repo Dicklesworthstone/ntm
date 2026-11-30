@@ -642,13 +642,22 @@ func newMailStub(t *testing.T, inbox []agentmail.InboxMessage) *mailStub {
 				"conflicts": []map[string]interface{}{},
 			})
 		case "renew_file_reservations":
-			stub.renewCalls = append(stub.renewCalls, renewCall{
+			call := renewCall{
 				Agent:         toString(args["agent_name"]),
 				Project:       toString(args["project_key"]),
 				ExtendSeconds: toInt(args["extend_seconds"]),
 				Paths:         toStringSlice(args["paths"]),
 				IDs:           toIntSlice(args["file_reservation_ids"]),
-			})
+			}
+			stub.renewCalls = append(stub.renewCalls, call)
+			for i := range stub.reservations {
+				row := &stub.reservations[i]
+				for _, id := range call.IDs {
+					if row.ID == id && row.AgentName == call.Agent && stub.renewResult.Renewed > 0 {
+						row.ExpiresTS.Time = row.ExpiresTS.Add(time.Duration(call.ExtendSeconds) * time.Second)
+					}
+				}
+			}
 			writeResponse(stub.renewResult)
 		case "force_release_file_reservation":
 			stub.forceReleaseCalls = append(stub.forceReleaseCalls, forceReleaseCall{
@@ -2310,6 +2319,14 @@ func TestUnlockPathReceiptVerifiesOwnershipAndIdempotence(t *testing.T) {
 	}
 }
 
+func renewTestLease(id int, agent string) agentmail.FileReservation {
+	now := time.Now().UTC().Truncate(time.Second)
+	return agentmail.FileReservation{
+		ID: id, AgentName: agent, ProjectID: 1, PathPattern: fmt.Sprintf("src/%d.go", id), Exclusive: true,
+		CreatedTS: agentmail.FlexTime{Time: now.Add(-time.Hour)}, ExpiresTS: agentmail.FlexTime{Time: now.Add(time.Hour)},
+	}
+}
+
 func TestRunRenewLocksUsesProjectRootFromSubdir(t *testing.T) {
 	resetFlags()
 	isolateSessionAgentStorage(t)
@@ -2322,6 +2339,7 @@ func TestRunRenewLocksUsesProjectRootFromSubdir(t *testing.T) {
 
 	stub := newMailStub(t, nil)
 	stub.renewResult = agentmail.RenewReservationsResult{Renewed: 2}
+	stub.reservations = []agentmail.FileReservation{renewTestLease(10, agentName), renewTestLease(11, "OtherAgent"), renewTestLease(12, agentName)}
 	defer stub.Close()
 
 	t.Setenv("AGENT_MAIL_URL", stub.server.URL+"/")
@@ -2332,6 +2350,10 @@ func TestRunRenewLocksUsesProjectRootFromSubdir(t *testing.T) {
 	}
 	if len(stub.renewCalls) != 1 {
 		t.Fatalf("expected one renew call, got %d", len(stub.renewCalls))
+	}
+	call := stub.renewCalls[0]
+	if len(call.IDs) != 2 || call.IDs[0] != 10 || call.IDs[1] != 12 || call.Agent != agentName || len(call.Paths) != 0 || call.ExtendSeconds != 1800 {
+		t.Fatalf("renew must select only the session's observed grants: %+v", call)
 	}
 	if stub.renewCalls[0].Project != projectKey {
 		t.Fatalf("expected renew project %q, got %q", projectKey, stub.renewCalls[0].Project)
@@ -3184,6 +3206,7 @@ func TestRunRenewLocksUsesSessionProjectDir(t *testing.T) {
 	saveSessionAgentForTest(t, session, projectKey, agentName)
 
 	stub := newMailStub(t, nil)
+	stub.reservations = []agentmail.FileReservation{renewTestLease(14, agentName), renewTestLease(15, agentName)}
 	defer stub.Close()
 
 	oldCfg := cfg
@@ -3193,11 +3216,16 @@ func TestRunRenewLocksUsesSessionProjectDir(t *testing.T) {
 	t.Setenv("AGENT_MAIL_URL", stub.server.URL+"/")
 	t.Chdir(canonicalTempDir(t))
 
-	if err := runRenewLocks(t.Context(), session, 30); err != nil {
+	cmd := newLocksRenewCmd()
+	cmd.SetArgs([]string{session, "--id", "14", "--extend", "30"})
+	if err := cmd.ExecuteContext(t.Context()); err != nil {
 		t.Fatalf("runRenewLocks: %v", err)
 	}
 	if len(stub.renewCalls) != 1 {
 		t.Fatalf("expected one renew call, got %d", len(stub.renewCalls))
+	}
+	if !slices.Equal(stub.renewCalls[0].IDs, []int{14}) {
+		t.Fatalf("--id renewed other grants: %+v", stub.renewCalls[0])
 	}
 	if got := stub.renewCalls[0].Project; got != projectKey {
 		t.Fatalf("expected renew project %q, got %q", projectKey, got)

@@ -1287,43 +1287,54 @@ func runForceRelease(ctx context.Context, session string, reservationID int, not
 
 func newLocksRenewCmd() *cobra.Command {
 	var extendMinutes int
+	var ids []int
 
 	cmd := &cobra.Command{
 		Use:   "renew <session>",
 		Short: "Extend TTL of active reservations",
-		Long: `Extend the time-to-live of all active file reservations for this session.
+		Long: `Extend the time-to-live of active file reservations for this session. Without --id, renew all its current grants.
 
 This is useful when work is taking longer than expected and you need more time
 before the reservations expire.
 
 Examples:
   ntm locks renew myproject              # Extend by 30 minutes (default)
-  ntm locks renew myproject --extend 60  # Extend by 60 minutes`,
+  ntm locks renew myproject --extend 60  # Extend by 60 minutes
+  ntm locks renew myproject --id 17,23   # Extend just these grants`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			session := args[0]
-			return runRenewLocks(cmd.Context(), session, extendMinutes)
+			if cmd.Flags().Changed("id") && len(ids) == 0 {
+				return errors.New("--id requires at least one reservation ID")
+			}
+			return runRenewLocks(cmd.Context(), session, extendMinutes, ids...)
 		},
 	}
 
 	cmd.Flags().IntVar(&extendMinutes, "extend", 30, "Minutes to extend reservations")
+	cmd.Flags().IntSliceVar(&ids, "id", nil, "Restrict renewal to these reservation IDs (comma-separated or repeated)")
 
 	return cmd
 }
 
 // RenewResult is the JSON output for renew.
 type RenewResult struct {
-	Success       bool   `json:"success"`
-	Session       string `json:"session"`
-	Agent         string `json:"agent"`
-	ExtendMinutes int    `json:"extend_minutes"`
-	Renewed       int    `json:"renewed"`
-	Error         string `json:"error,omitempty"`
+	Success       bool                           `json:"success"`
+	Session       string                         `json:"session"`
+	Agent         string                         `json:"agent"`
+	ExtendMinutes int                            `json:"extend_minutes"`
+	Renewed       int                            `json:"renewed"`
+	Reservations  []agentmail.RenewedReservation `json:"reservations,omitempty"`
+	Error         string                         `json:"error,omitempty"`
 }
 
-func runRenewLocks(ctx context.Context, session string, extendMinutes int) error {
+func runRenewLocks(ctx context.Context, session string, extendMinutes int, ids ...int) error {
 	if extendMinutes < 1 {
 		return fmt.Errorf("extend time must be at least 1 minute")
+	}
+
+	if extendMinutes > agentmail.MaxReservationExtensionSeconds/60 {
+		return fmt.Errorf("extend time is too large")
 	}
 
 	session, projectKey, err := resolveAgentMailScope(ctx, session)
@@ -1373,11 +1384,7 @@ func runRenewLocks(ctx context.Context, session string, extendMinutes int) error
 	defer cancel()
 
 	extendSeconds := extendMinutes * 60
-	renewResult, err := client.RenewReservations(ctx, agentmail.RenewReservationsOptions{
-		ProjectKey:    projectKey,
-		AgentName:     agentName,
-		ExtendSeconds: extendSeconds,
-	})
+	renewResult, err := client.RenewOwnedReservations(ctx, projectKey, agentName, extendSeconds, ids...)
 
 	result := RenewResult{
 		Session:       session,
@@ -1385,20 +1392,14 @@ func runRenewLocks(ctx context.Context, session string, extendMinutes int) error
 		ExtendMinutes: extendMinutes,
 	}
 
-	if err != nil {
-		result.Success = false
-		result.Error = err.Error()
-	} else if renewResult == nil {
-		result.Success = false
-		result.Error = "renewal returned no result"
-	} else {
+	if renewResult != nil {
 		result.Renewed = renewResult.Renewed
-		if renewResult.Renewed == 0 {
-			result.Success = false
-			result.Error = "no active reservations were renewed"
-		} else {
-			result.Success = true
-		}
+		result.Reservations = renewResult.Reservations
+	}
+	if err != nil {
+		result.Error = err.Error()
+	} else {
+		result.Success = true
 	}
 
 	if IsJSONOutput() {

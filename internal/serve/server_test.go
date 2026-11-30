@@ -1437,28 +1437,14 @@ func TestHandleGetReservation_NotFound(t *testing.T) {
 func TestHandleRenewReservation_ReturnsRenewedReservations(t *testing.T) {
 	t.Parallel()
 
-	mailClient := newMockAgentMailMCPClient(t, map[string]func(map[string]interface{}) (interface{}, *agentmail.JSONRPCError){
-		"renew_file_reservations": func(args map[string]interface{}) (interface{}, *agentmail.JSONRPCError) {
-			return agentmail.RenewReservationsResult{
-				Renewed: 1,
-				Reservations: []agentmail.RenewedReservation{
-					{
-						ID:          42,
-						PathPattern: "internal/serve/*.go",
-					},
-				},
-			}, nil
-		},
-	})
-
 	srv, _ := setupTestServer(t)
 	srv.projectDir = t.TempDir()
-	srv.mailClient = mailClient
+	srv.mailClient = newReservationProjectClient(t, map[string]int{srv.projectDir: 1}, nil)
 
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/reservations/42/renew", strings.NewReader(`{"agent_name":"BlueLake","extend_seconds":900}`))
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/reservations/17/renew", strings.NewReader(`{"agent_name":"BlueLake","extend_seconds":900}`))
 	rctx := chi.NewRouteContext()
-	rctx.URLParams.Add("id", "42")
+	rctx.URLParams.Add("id", "17")
 	req = req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rctx))
 
 	srv.handleRenewReservation(rec, req)
@@ -1484,8 +1470,12 @@ func TestHandleRenewReservation_ReturnsRenewedReservations(t *testing.T) {
 	if len(resp.Reservations) != 1 {
 		t.Fatalf("len(reservations) = %d, want 1", len(resp.Reservations))
 	}
-	if resp.Reservations[0].PathPattern != "internal/serve/*.go" {
-		t.Fatalf("path_pattern = %q, want %q", resp.Reservations[0].PathPattern, "internal/serve/*.go")
+	row := resp.Reservations[0]
+	if row.ID != 17 || row.NewExpiresTS.Sub(row.OldExpiresTS.Time) != 900*time.Second {
+		t.Fatalf("missing verified expiry transition: %+v", row)
+	}
+	if resp.Reservations[0].PathPattern != "internal/serve/*" {
+		t.Fatalf("path_pattern = %q, want %q", resp.Reservations[0].PathPattern, "internal/serve/*")
 	}
 }
 
@@ -2671,15 +2661,13 @@ func TestHandleForceReleaseReservation_PolicyGate(t *testing.T) {
 func TestHandleRenewReservation_NotFoundOnZeroRenew(t *testing.T) {
 	t.Parallel()
 
-	mailClient := newMockAgentMailMCPClient(t, map[string]func(map[string]interface{}) (interface{}, *agentmail.JSONRPCError){
-		"renew_file_reservations": func(args map[string]interface{}) (interface{}, *agentmail.JSONRPCError) {
-			return agentmail.RenewReservationsResult{}, nil
-		},
-	})
-
 	srv, _ := setupTestServer(t)
 	srv.projectDir = t.TempDir()
-	srv.mailClient = mailClient
+	srv.mailClient = newReservationProjectClient(t, map[string]int{srv.projectDir: 1}, func(tool, _ string) {
+		if tool == "renew_file_reservations" {
+			t.Error("missing reservation was sent for renewal")
+		}
+	})
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/reservations/42/renew", strings.NewReader(`{"agent_name":"BlueLake","extend_seconds":900}`))
