@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path"
 	"regexp"
 	"sort"
 	"strings"
@@ -69,10 +70,8 @@ func (m *FileReservationManager) SetTTL(seconds int) {
 // A path may open after a line start, whitespace, an opening bracket or quote,
 // or a Markdown code-span backtick (ntm#336).
 var (
-	filePathRegex = regexp.MustCompile("(?m)(?:^|\\s|[(\\[\"'`])([a-zA-Z0-9_./-]+(?:\\.[a-zA-Z0-9]+)+)(?:\\:\\d+(?::\\d+)?)?")
-	dotfileRegex  = regexp.MustCompile("(?m)(?:^|\\s|[(\\[\"'`])(\\.[a-zA-Z][a-zA-Z0-9_]*(?:\\.[a-zA-Z0-9]+)*)")
-	dirPathRegex  = regexp.MustCompile("(?m)(?:^|\\s|[(\\[\"'`])([a-zA-Z0-9_-]+(?:/[a-zA-Z0-9_-]+)+)")
-	globRegex     = regexp.MustCompile("(?m)(?:^|\\s|[(\\[\"'`])([a-zA-Z0-9_./*-]+\\*[a-zA-Z0-9_./*-]*)")
+	pathCandidateRegex = regexp.MustCompile(`(?m)(?:^|[\s(\["'\x60])([a-zA-Z0-9_-]*(?:[./*?]|\[[a-zA-Z0-9_!^-]+\])(?:[a-zA-Z0-9_./*?-]|\[[a-zA-Z0-9_!^-]+\])*)`)
+	dotfileRegex       = regexp.MustCompile(`^\.[a-zA-Z][a-zA-Z0-9_.-]*$`)
 	// isValidPath regexes - pre-compiled for performance
 	versionLikeRegex = regexp.MustCompile(`^\d+\.\d+`)
 	validExtRegex    = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9]{0,9}$`)
@@ -91,59 +90,35 @@ func ExtractFilePaths(title, description string) []string {
 	var paths []string
 	seen := make(map[string]bool)
 
-	// Extract file paths first
-	for _, match := range filePathRegex.FindAllStringSubmatch(combined, -1) {
-		if len(match) > 1 && isValidPath(match[1]) && !seen[match[1]] {
-			paths = append(paths, match[1])
-			seen[match[1]] = true
+	// Classify each reference once. A directory or dotfile prefix of a
+	// longer reference must never become a second, broader exclusive lease.
+	for _, match := range pathCandidateRegex.FindAllStringSubmatchIndex(combined, -1) {
+		start, end := match[2], match[3]
+		candidate := combined[start:end]
+		// Outside quotes and Markdown code spans, a terminal period or
+		// question mark is prose punctuation. Preserve parent segments so
+		// the reservation filter can reject the entire reference.
+		quoted := start > 0 && end < len(combined) && strings.ContainsRune("\"'`", rune(combined[start-1])) && combined[start-1] == combined[end]
+		if !quoted && !strings.HasSuffix(candidate, "..") {
+			candidate = strings.TrimSuffix(strings.TrimSuffix(candidate, "."), "?")
+		}
+		if !isReservablePattern(candidate) {
+			continue
+		}
+		switch {
+		case strings.Contains(candidate, "*"):
+			// A glob already specifies its complete scope.
+		case !isValidPath(candidate) && !dotfileRegex.MatchString(candidate):
+			continue
+		case strings.Contains(candidate, "/") && !strings.ContainsAny(candidate, "?[") && path.Ext(candidate) == "":
+			candidate = strings.TrimRight(candidate, "/") + "/**/*"
+		}
+		if !seen[candidate] {
+			paths = append(paths, candidate)
+			seen[candidate] = true
 		}
 	}
-
-	// Extract dotfiles
-	for _, match := range dotfileRegex.FindAllStringSubmatch(combined, -1) {
-		if len(match) > 1 && !seen[match[1]] {
-			paths = append(paths, match[1])
-			seen[match[1]] = true
-		}
-	}
-
-	// Extract directory paths. A match that runs straight into ".ext" is the
-	// directory part of a file name (docs/notes.md), not a directory the
-	// bead names, so it must not widen into a docs/notes/**/* glob.
-	for _, loc := range dirPathRegex.FindAllStringSubmatchIndex(combined, -1) {
-		if len(loc) >= 4 && loc[2] >= 0 {
-			if end := loc[3]; end+1 < len(combined) && combined[end] == '.' && isPathWordByte(combined[end+1]) {
-				continue
-			}
-			dir := combined[loc[2]:loc[3]]
-			// Trim trailing slash if present
-			dir = strings.TrimSuffix(dir, "/")
-			if isValidPath(dir) && !seen[dir] {
-				glob := dir + "/**/*"
-				if !seen[glob] {
-					paths = append(paths, glob)
-					seen[glob] = true
-				}
-				seen[dir] = true
-			}
-		}
-	}
-
-	// Extract glob patterns
-	for _, match := range globRegex.FindAllStringSubmatch(combined, -1) {
-		if len(match) > 1 && !seen[match[1]] {
-			paths = append(paths, match[1])
-			seen[match[1]] = true
-		}
-	}
-
-	reservable := paths[:0]
-	for _, path := range paths {
-		if isReservablePattern(path) {
-			reservable = append(reservable, path)
-		}
-	}
-	return reservable
+	return paths
 }
 
 // isReservablePattern drops candidates Agent Mail refuses outright: an
@@ -160,10 +135,6 @@ func isReservablePattern(path string) bool {
 		return false
 	}
 	return strings.Trim(strings.ReplaceAll(path, "./", ""), "*/") != ""
-}
-
-func isPathWordByte(b byte) bool {
-	return b == '_' || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }
 
 // Owned-files sections in a bead description (ntm#336). A section starts at
