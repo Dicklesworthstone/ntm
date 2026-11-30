@@ -3,6 +3,7 @@ package pipeline
 import (
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -209,19 +210,34 @@ func (v *workflowValues) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-func (v *workflowValues) UnmarshalYAML(unmarshal func(interface{}) error) error {
-	var values map[string]workflowYAMLValue
-	if err := unmarshal(&values); err != nil {
-		return err
-	}
-	if values == nil {
+const (
+	maxWorkflowYAMLDepth = 128
+	maxWorkflowYAMLNodes = 65536
+)
+
+func (v *workflowValues) UnmarshalYAML(node *yaml.Node) error {
+	if node == nil {
 		*v = nil
 		return nil
 	}
-	*v = make(workflowValues, len(values))
-	for key, value := range values {
-		(*v)[key] = value.value
+	active := make(map[*yaml.Node]struct{})
+	nodes := 0
+	resolved, err := derefWorkflowYAMLAlias(node, active, &nodes)
+	if err != nil {
+		return err
 	}
+	if resolved == nil || resolved.ShortTag() == "!!null" {
+		*v = nil
+		return nil
+	}
+	if resolved.Kind != yaml.MappingNode {
+		return fmt.Errorf("yaml: line %d: cannot unmarshal %s into workflowValues", resolved.Line, resolved.ShortTag())
+	}
+	decoded, err := decodeWorkflowYAMLMapping(resolved, true, active, 0, &nodes)
+	if err != nil {
+		return err
+	}
+	*v = workflowValues(decoded.(map[string]interface{}))
 	return nil
 }
 
@@ -233,81 +249,288 @@ func (v workflowValues) MarshalYAML() (interface{}, error) {
 	return values, nil
 }
 
-// The callback reuses the parser's decoder for collections and ordinary
-// scalars, retaining known-field checks, duplicate-key errors, merge semantics
-// and alias-cycle protection. Only JSON-compatible numeric scalars need a
-// different representation to avoid rounding or converting them to text.
+// workflowYAMLValue decodes dynamic YAML nodes natively via yaml.v3's *yaml.Node
+// interface so decoder.KnownFields(true) stays intact while JSON-compatible
+// numeric scalars retain exact precision without float64 rounding or text coercion,
+// and cyclic/bomb aliases fail closed without recursing across fresh decoders.
 type workflowYAMLValue struct{ value interface{} }
 
-func (v *workflowYAMLValue) UnmarshalYAML(unmarshal func(interface{}) error) error {
-	var node yaml.Node
-	if err := unmarshal(&node); err != nil {
+func (v *workflowYAMLValue) UnmarshalYAML(node *yaml.Node) error {
+	active := make(map[*yaml.Node]struct{})
+	nodes := 0
+	val, err := decodeWorkflowYAMLNode(node, active, 0, &nodes)
+	if err != nil {
 		return err
 	}
-	if node.Kind == yaml.ScalarNode &&
-		(node.Tag == "!!float" || node.Tag == "!!int" && !strings.ContainsAny(node.Value, ".eE")) &&
-		len(node.Value) > 0 && (node.Value[0] == '-' || node.Value[0] >= '0' && node.Value[0] <= '9') &&
+	v.value = val
+	return nil
+}
+
+func derefWorkflowYAMLAlias(node *yaml.Node, active map[*yaml.Node]struct{}, nodes *int) (*yaml.Node, error) {
+	if node == nil {
+		return nil, nil
+	}
+	resolved := node
+	var chain map[*yaml.Node]struct{}
+	for steps := 0; resolved.Kind == yaml.AliasNode; steps++ {
+		*nodes++
+		if *nodes > maxWorkflowYAMLNodes {
+			return nil, fmt.Errorf("yaml: line %d: alias expansion exceeded node limit", resolved.Line)
+		}
+		if steps >= maxWorkflowYAMLDepth {
+			return nil, fmt.Errorf("yaml: line %d: alias nesting depth exceeded", resolved.Line)
+		}
+		if _, seen := active[resolved]; seen {
+			return nil, fmt.Errorf("yaml: line %d: anchor %q value contains itself", resolved.Line, resolved.Value)
+		}
+		if chain == nil {
+			chain = make(map[*yaml.Node]struct{})
+		}
+		if _, seen := chain[resolved]; seen {
+			return nil, fmt.Errorf("yaml: line %d: anchor %q value contains itself", resolved.Line, resolved.Value)
+		}
+		chain[resolved] = struct{}{}
+		if resolved.Alias == nil {
+			return nil, nil
+		}
+		resolved = resolved.Alias
+	}
+	if _, seen := active[resolved]; seen {
+		return nil, fmt.Errorf("yaml: line %d: anchor %q value contains itself", node.Line, resolved.Anchor)
+	}
+	return resolved, nil
+}
+
+func decodeWorkflowYAMLScalar(node *yaml.Node) (interface{}, error) {
+	tag := node.ShortTag()
+	if (tag == "!!float" || (tag == "!!int" && !strings.ContainsAny(node.Value, ".eE"))) &&
+		len(node.Value) > 0 && (node.Value[0] == '-' || (node.Value[0] >= '0' && node.Value[0] <= '9')) &&
 		json.Valid([]byte(node.Value)) {
 		number := json.Number(node.Value)
-		if node.Tag == "!!float" {
+		if tag == "!!float" {
 			// Explicit floats such as !!float 2 and !!float -0 must
 			// retain their native kind and sign when conversion is exact.
-			v.value = number
 			if native, ok := losslessJSONFloat(number); ok {
-				v.value = native
+				return native, nil
 			}
-		} else if native, err := strconv.Atoi(node.Value); err == nil {
-			v.value = native
-		} else if native, err := strconv.ParseInt(node.Value, 10, 64); err == nil {
-			v.value = native
-		} else if native, err := strconv.ParseUint(node.Value, 10, 64); err == nil {
-			v.value = native
-		} else {
-			v.value = normalizeJSONNumbers(number)
+			return number, nil
 		}
-		return nil
+		if native, err := strconv.Atoi(node.Value); err == nil {
+			return native, nil
+		}
+		if native, err := strconv.ParseInt(node.Value, 10, 64); err == nil {
+			return native, nil
+		}
+		if native, err := strconv.ParseUint(node.Value, 10, 64); err == nil {
+			return native, nil
+		}
+		return normalizeJSONNumbers(number), nil
 	}
-	switch node.Kind {
+	var val interface{}
+	if err := node.Decode(&val); err != nil {
+		return nil, err
+	}
+	return val, nil
+}
+
+func decodeWorkflowYAMLNode(node *yaml.Node, active map[*yaml.Node]struct{}, depth int, nodes *int) (interface{}, error) {
+	if node == nil {
+		return nil, nil
+	}
+	*nodes++
+	if *nodes > maxWorkflowYAMLNodes {
+		return nil, fmt.Errorf("yaml: line %d: YAML value exceeded node limit", node.Line)
+	}
+	if depth > maxWorkflowYAMLDepth {
+		return nil, fmt.Errorf("yaml: line %d: YAML nesting depth exceeded", node.Line)
+	}
+	resolved, err := derefWorkflowYAMLAlias(node, active, nodes)
+	if err != nil {
+		return nil, err
+	}
+	if resolved == nil {
+		return nil, nil
+	}
+	switch resolved.Kind {
+	case yaml.DocumentNode:
+		if len(resolved.Content) == 0 {
+			return nil, nil
+		}
+		return decodeWorkflowYAMLNode(resolved.Content[0], active, depth+1, nodes)
+	case yaml.ScalarNode:
+		return decodeWorkflowYAMLScalar(resolved)
 	case yaml.MappingNode:
-		stringKeys := true
-		for i := 0; i < len(node.Content); i += 2 {
-			tag := node.Content[i].ShortTag()
-			if tag != "!!str" && tag != "!!merge" {
-				stringKeys = false
-				break
-			}
-		}
-		if stringKeys {
-			var values workflowValues
-			if err := unmarshal(&values); err != nil {
-				return err
-			}
-			v.value = map[string]interface{}(values)
-			return nil
-		}
-		var values map[interface{}]workflowYAMLValue
-		if err := unmarshal(&values); err != nil {
-			return err
-		}
-		decoded := make(map[interface{}]interface{}, len(values))
-		for key, value := range values {
-			decoded[key] = value.value
-		}
-		v.value = decoded
+		return decodeWorkflowYAMLMapping(resolved, false, active, depth, nodes)
 	case yaml.SequenceNode:
-		var values []workflowYAMLValue
-		if err := unmarshal(&values); err != nil {
-			return err
+		active[resolved] = struct{}{}
+		defer delete(active, resolved)
+		decoded := make([]interface{}, len(resolved.Content))
+		for i, elem := range resolved.Content {
+			val, err := decodeWorkflowYAMLNode(elem, active, depth+1, nodes)
+			if err != nil {
+				return nil, err
+			}
+			decoded[i] = val
 		}
-		decoded := make([]interface{}, len(values))
-		for i, value := range values {
-			decoded[i] = value.value
-		}
-		v.value = decoded
+		return decoded, nil
 	default:
-		return unmarshal(&v.value)
+		var val interface{}
+		if err := resolved.Decode(&val); err != nil {
+			return nil, err
+		}
+		return val, nil
 	}
-	return nil
+}
+
+type workflowYAMLMapEntry struct {
+	key interface{}
+	val interface{}
+}
+
+func decodeWorkflowYAMLMapping(node *yaml.Node, requireStringKeys bool, active map[*yaml.Node]struct{}, depth int, nodes *int) (interface{}, error) {
+	if len(node.Content)%2 != 0 {
+		return nil, fmt.Errorf("yaml: line %d: invalid mapping node", node.Line)
+	}
+	*nodes++
+	if *nodes > maxWorkflowYAMLNodes {
+		return nil, fmt.Errorf("yaml: line %d: YAML value exceeded node limit", node.Line)
+	}
+	if depth > maxWorkflowYAMLDepth {
+		return nil, fmt.Errorf("yaml: line %d: YAML nesting depth exceeded", node.Line)
+	}
+	if _, seen := active[node]; seen {
+		return nil, fmt.Errorf("yaml: line %d: anchor %q value contains itself", node.Line, node.Anchor)
+	}
+	active[node] = struct{}{}
+	defer delete(active, node)
+
+	entries := make([]workflowYAMLMapEntry, 0, len(node.Content)/2)
+	seenKeys := make(map[interface{}]struct{}, len(node.Content)/2)
+	var mergeNodes []*yaml.Node
+	allStringKeys := true
+
+	for i := 0; i < len(node.Content); i += 2 {
+		keyNode := node.Content[i]
+		valNode := node.Content[i+1]
+		if keyNode.ShortTag() == "!!merge" {
+			if len(mergeNodes) > 0 {
+				return nil, fmt.Errorf("yaml: line %d: mapping key \"<<\" already defined", keyNode.Line)
+			}
+			mergeNodes = append(mergeNodes, valNode)
+			continue
+		}
+		resolvedKey, err := derefWorkflowYAMLAlias(keyNode, active, nodes)
+		if err != nil {
+			return nil, err
+		}
+		if resolvedKey == nil || resolvedKey.Kind != yaml.ScalarNode {
+			return nil, fmt.Errorf("yaml: line %d: invalid map key", keyNode.Line)
+		}
+		var key interface{}
+		if requireStringKeys {
+			var strKey string
+			if err := resolvedKey.Decode(&strKey); err != nil {
+				return nil, fmt.Errorf("yaml: line %d: %w", keyNode.Line, err)
+			}
+			key = strKey
+		} else {
+			key, err = decodeWorkflowYAMLScalar(resolvedKey)
+			if err != nil {
+				return nil, err
+			}
+			if key != nil && !reflect.TypeOf(key).Comparable() {
+				return nil, fmt.Errorf("yaml: line %d: invalid map key", keyNode.Line)
+			}
+			if _, ok := key.(string); !ok {
+				allStringKeys = false
+			}
+		}
+		if _, dup := seenKeys[key]; dup {
+			return nil, fmt.Errorf("yaml: line %d: mapping key %v already defined", keyNode.Line, key)
+		}
+		val, err := decodeWorkflowYAMLNode(valNode, active, depth+1, nodes)
+		if err != nil {
+			return nil, err
+		}
+		seenKeys[key] = struct{}{}
+		entries = append(entries, workflowYAMLMapEntry{key: key, val: val})
+	}
+
+	for _, mergeNode := range mergeNodes {
+		resolvedMerge, err := derefWorkflowYAMLAlias(mergeNode, active, nodes)
+		if err != nil {
+			return nil, err
+		}
+		if resolvedMerge == nil {
+			return nil, fmt.Errorf("yaml: line %d: map merge requires map or sequence of maps as the value", mergeNode.Line)
+		}
+		var sources []*yaml.Node
+		switch resolvedMerge.Kind {
+		case yaml.MappingNode:
+			sources = []*yaml.Node{resolvedMerge}
+		case yaml.SequenceNode:
+			if _, seen := active[resolvedMerge]; seen {
+				return nil, fmt.Errorf("yaml: line %d: anchor %q value contains itself", mergeNode.Line, resolvedMerge.Anchor)
+			}
+			active[resolvedMerge] = struct{}{}
+			for _, elem := range resolvedMerge.Content {
+				resolvedElem, err := derefWorkflowYAMLAlias(elem, active, nodes)
+				if err != nil {
+					delete(active, resolvedMerge)
+					return nil, err
+				}
+				if resolvedElem == nil || resolvedElem.Kind != yaml.MappingNode {
+					delete(active, resolvedMerge)
+					return nil, fmt.Errorf("yaml: line %d: map merge requires map or sequence of maps as the value", elem.Line)
+				}
+				sources = append(sources, resolvedElem)
+			}
+			delete(active, resolvedMerge)
+		default:
+			return nil, fmt.Errorf("yaml: line %d: map merge requires map or sequence of maps as the value", mergeNode.Line)
+		}
+
+		for _, src := range sources {
+			mergedVal, err := decodeWorkflowYAMLMapping(src, requireStringKeys, active, depth+1, nodes)
+			if err != nil {
+				return nil, err
+			}
+			switch m := mergedVal.(type) {
+			case map[string]interface{}:
+				for mk, mv := range m {
+					if _, exists := seenKeys[mk]; exists {
+						continue
+					}
+					seenKeys[mk] = struct{}{}
+					entries = append(entries, workflowYAMLMapEntry{key: mk, val: mv})
+				}
+			case map[interface{}]interface{}:
+				for mk, mv := range m {
+					if _, exists := seenKeys[mk]; exists {
+						continue
+					}
+					if _, ok := mk.(string); !ok {
+						allStringKeys = false
+					}
+					seenKeys[mk] = struct{}{}
+					entries = append(entries, workflowYAMLMapEntry{key: mk, val: mv})
+				}
+			}
+		}
+	}
+
+	if requireStringKeys || allStringKeys {
+		out := make(map[string]interface{}, len(entries))
+		for _, entry := range entries {
+			out[entry.key.(string)] = entry.val
+		}
+		return out, nil
+	}
+	out := make(map[interface{}]interface{}, len(entries))
+	for _, entry := range entries {
+		out[entry.key] = entry.val
+	}
+	return out, nil
 }
 
 func (v workflowYAMLValue) MarshalYAML() (interface{}, error) {

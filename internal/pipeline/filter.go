@@ -470,7 +470,7 @@ func resolveFilterPart(root interface{}, part string) (interface{}, error) {
 		if value.Type().Key().Kind() != reflect.String {
 			return nil, fmt.Errorf("map key type %s is not string", value.Type().Key())
 		}
-		entry := value.MapIndex(reflect.ValueOf(part))
+		entry := value.MapIndex(reflect.ValueOf(part).Convert(value.Type().Key()))
 		if !entry.IsValid() {
 			return nil, fmt.Errorf("field %q not found", part)
 		}

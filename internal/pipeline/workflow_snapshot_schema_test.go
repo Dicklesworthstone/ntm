@@ -149,6 +149,7 @@ func TestWorkflowDynamicYAMLRetainsValidationAndAliases(t *testing.T) {
 	const workflow = "schema_version: '2.0'\nname: numeric-yaml\nsteps:\n  - id: noop\n    command: 'true'\n"
 	for name, invalid := range map[string]string{
 		"duplicate keys":  "defaults:\n  nested: {same: 1, same: 2}\n",
+		"duplicate merge": "defaults:\n  a: &a {x: 1}\n  b: &b {y: 2}\n  merged:\n    <<: *a\n    <<: *b\n",
 		"complex key":     "defaults:\n  nested:\n    ? [a, b]\n    : invalid\n",
 		"recursive alias": "defaults:\n  nested: &loop {self: *loop}\n",
 		"invalid int tag": "defaults:\n  number: !!int 1.5\n",

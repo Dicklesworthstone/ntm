@@ -376,3 +376,16 @@ func TestNumericOrderingValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestEvaluateForeachFilterNamedStringMapKey(t *testing.T) {
+	type customKey string
+	got, err := EvaluateForeachFilter("priority == 2", FilterContext{
+		Item: map[customKey]interface{}{"priority": json.Number("2.0")},
+	})
+	if err != nil {
+		t.Fatalf("EvaluateForeachFilter on named string key map failed: %v", err)
+	}
+	if !got {
+		t.Fatal("EvaluateForeachFilter on named string key map = false, want true")
+	}
+}
