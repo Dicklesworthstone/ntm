@@ -235,7 +235,11 @@ func bindJobExecutionProject(frozen CreateJobRequest, selection jobProjectSelect
 		}
 	case JobTypeWorkflowRun:
 		projectDir := ""
-		if value, supplied := frozen.Params["project_dir"]; supplied {
+		value, supplied, err := lookupParamCaseInsensitive(frozen.Params, "project_dir")
+		if err != nil {
+			return frozen, err
+		}
+		if supplied {
 			dir, ok := value.(string)
 			if !ok {
 				return frozen, fmt.Errorf("%w: project_dir must be a string", errInvalidJobRequest)
@@ -249,9 +253,13 @@ func bindJobExecutionProject(frozen CreateJobRequest, selection jobProjectSelect
 			}
 		}
 		if projectDir == "" {
-			projectDir = strings.TrimSpace(selection.projectDir)
-			if projectDir == "" {
-				projectDir = selection.cwd
+			if pinned := strings.TrimSpace(frozen.executionProjectDir); pinned != "" {
+				projectDir = pinned
+			} else {
+				projectDir = strings.TrimSpace(selection.projectDir)
+				if projectDir == "" {
+					projectDir = selection.cwd
+				}
 			}
 		}
 		absDir, err := selection.absolute(projectDir)
@@ -268,7 +276,11 @@ func bindJobExecutionProject(frozen CreateJobRequest, selection jobProjectSelect
 		// swarms, not the process CWD. Resolve relative overrides against that
 		// selection now, before queuing; never rewrite the public params.
 		workingDir := ""
-		if value, supplied := frozen.Params["working_dir"]; supplied {
+		value, supplied, err := lookupParamCaseInsensitive(frozen.Params, "working_dir")
+		if err != nil {
+			return frozen, err
+		}
+		if supplied {
 			var ok bool
 			workingDir, ok = value.(string)
 			if !ok {
@@ -286,6 +298,91 @@ func bindJobExecutionProject(frozen CreateJobRequest, selection jobProjectSelect
 	return frozen, nil
 }
 
+func lookupParamCaseInsensitive(params map[string]interface{}, name string) (interface{}, bool, error) {
+	if len(params) == 0 {
+		return nil, false, nil
+	}
+	var (
+		foundVal interface{}
+		foundKey string
+		found    bool
+	)
+	for k, v := range params {
+		if !strings.EqualFold(k, name) {
+			continue
+		}
+		if found {
+			return nil, false, fmt.Errorf("%w: duplicate parameter keys %q and %q", errInvalidJobRequest, foundKey, k)
+		}
+		foundKey = k
+		foundVal = v
+		found = true
+	}
+	return foundVal, found, nil
+}
+
+func (s *Server) authorizeJobProjectOverride(ctx context.Context, frozen CreateJobRequest) error {
+	rc := RoleFromContext(ctx)
+	if rc == nil || rc.Role.HasPermission(PermSystemConfig) {
+		return nil
+	}
+	switch frozen.Type {
+	case JobTypeSwarmSpawn:
+		raw, supplied, err := lookupParamCaseInsensitive(frozen.Params, "working_dir")
+		if err != nil {
+			return err
+		}
+		if supplied {
+			if dir, ok := raw.(string); ok && strings.TrimSpace(dir) != "" {
+				return s.authorizeProjectDirOverride(ctx, frozen.executionProjectDir)
+			}
+		}
+	case JobTypeWorkflowRun:
+		raw, supplied, err := lookupParamCaseInsensitive(frozen.Params, "project_dir")
+		if err != nil {
+			return err
+		}
+		if supplied {
+			if dir, ok := raw.(string); ok && strings.TrimSpace(dir) != "" {
+				return s.authorizeProjectDirOverride(ctx, frozen.executionProjectDir)
+			}
+		}
+	case JobTypeEnsembleSpawn:
+		raw, supplied, err := lookupParamCaseInsensitive(frozen.Params, "project_dir")
+		if err != nil {
+			return err
+		}
+		if supplied && raw != nil {
+			dir, ok := raw.(string)
+			if !ok {
+				return fmt.Errorf("%w: project_dir must be a string", errInvalidJobRequest)
+			}
+			if explicit := strings.TrimSpace(dir); explicit != "" {
+				resolved, err := ResolveProjectDir(explicit)
+				if err != nil {
+					return fmt.Errorf("%w: %v", errInvalidJobRequest, err)
+				}
+				return s.authorizeProjectDirOverride(ctx, resolved)
+			}
+		}
+	default:
+		raw, supplied, err := lookupParamCaseInsensitive(frozen.Params, "project_dir")
+		if err != nil {
+			return err
+		}
+		if supplied {
+			if dir, ok := raw.(string); ok && strings.TrimSpace(dir) != "" {
+				resolved, err := ResolveProjectDir(strings.TrimSpace(dir))
+				if err != nil {
+					return fmt.Errorf("%w: %v", errInvalidJobRequest, err)
+				}
+				return s.authorizeProjectDirOverride(ctx, resolved)
+			}
+		}
+	}
+	return nil
+}
+
 // jobExecutionServer selects the admitted project namespace without copying
 // live mutexes or rereading mutable server configuration. Operation ownership
 // and journal callbacks stay on the original server/context; only the existing
@@ -294,7 +391,12 @@ func (s *Server) jobExecutionServer(req CreateJobRequest) *Server {
 	if req.executionProjectDir == "" {
 		return s
 	}
-	view := &Server{projectDir: req.executionProjectDir, wsHub: s.wsHub}
+	view := &Server{
+		projectDir:  req.executionProjectDir,
+		wsHub:       s.wsHub,
+		shutdownCh:  s.shutdownCh,
+		bgObservers: s.bgObservers,
+	}
 	if req.Type == JobTypeWorkflowRun {
 		view.recoveryConfig = s.recoveryConfig
 	}
@@ -334,6 +436,9 @@ func (s *Server) submitJob(ctx context.Context, req CreateJobRequest) (*Job, err
 		if err != nil {
 			return nil, err
 		}
+		if err := s.authorizeJobProjectOverride(ctx, frozen); err != nil {
+			return nil, err
+		}
 		// Use the same top-level/params session binding as execution. Choosing
 		// a different precedence here would lock one session and mutate another.
 		params, err := jobExecutionParams(frozen)
@@ -358,6 +463,9 @@ func (s *Server) submitJob(ctx context.Context, req CreateJobRequest) (*Job, err
 			return nil, errJobAdmissionClosed
 		}
 		jobCtx, cancel := context.WithCancel(owner)
+		if rc := RoleFromContext(ctx); rc != nil {
+			jobCtx = withRoleContext(jobCtx, rc)
+		}
 		if resumeTarget != nil {
 			jobCtx = context.WithValue(jobCtx, jobResumeTargetKey{}, *resumeTarget)
 		}

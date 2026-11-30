@@ -3,6 +3,7 @@ package serve
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -662,6 +663,10 @@ func TestAuthorizeProjectDirOverride_ConfinesNonAdminCallers(t *testing.T) {
 
 	// Non-admin RoleOperator must get 403 Forbidden targeting a directory outside ProjectDir.
 	qForeign := url.QueryEscape(foreignDir)
+	relForeign, relErr := filepath.Rel(allowedRoot, foreignDir)
+	if relErr != nil {
+		t.Fatalf("filepath.Rel: %v", relErr)
+	}
 	for _, tc := range []struct {
 		name   string
 		method string
@@ -673,7 +678,12 @@ func TestAuthorizeProjectDirOverride_ConfinesNonAdminCallers(t *testing.T) {
 		{"handoffs query", http.MethodGet, "/api/v1/handoffs?project_dir=" + qForeign, ""},
 		{"ensemble spawn body", http.MethodPost, "/api/v1/ensemble/spawn", `{"session":"ens","question":"q","preset":"project-diagnosis","project_dir":` + jsonQuoteString(t, foreignDir) + `}`},
 		{"mail projects query", http.MethodGet, "/api/v1/mail/projects?project=" + qForeign, ""},
-		{"async job body", http.MethodPost, "/api/v1/jobs", `{"type":"ensemble_spawn","params":{"session":"ens","question":"q","preset":"project-diagnosis","project_dir":` + jsonQuoteString(t, foreignDir) + `}}`},
+		{"async job ensemble body", http.MethodPost, "/api/v1/jobs", `{"type":"ensemble_spawn","params":{"session":"ens","question":"q","preset":"project-diagnosis","project_dir":` + jsonQuoteString(t, foreignDir) + `}}`},
+		{"async job ensemble case-variant key", http.MethodPost, "/api/v1/jobs", `{"type":"ensemble_spawn","params":{"session":"ens","question":"q","preset":"project-diagnosis","Project_Dir":` + jsonQuoteString(t, foreignDir) + `}}`},
+		{"async job ensemble relative path", http.MethodPost, "/api/v1/jobs", `{"type":"ensemble_spawn","params":{"session":"ens","question":"q","preset":"project-diagnosis","project_dir":"."}}`},
+		{"async job swarm_spawn working_dir", http.MethodPost, "/api/v1/jobs", `{"type":"swarm_spawn","params":{"session":"sw","cc_count":1,"working_dir":` + jsonQuoteString(t, foreignDir) + `}}`},
+		{"async job swarm_spawn relative working_dir", http.MethodPost, "/api/v1/jobs", `{"type":"swarm_spawn","params":{"session":"sw","cc_count":1,"Working_Dir":` + jsonQuoteString(t, relForeign) + `}}`},
+		{"async job workflow_run case-variant key", http.MethodPost, "/api/v1/jobs", `{"type":"workflow_run","params":{"workflow":"wf","session":"s","Project_Dir":` + jsonQuoteString(t, foreignDir) + `}}`},
 	} {
 		t.Run("operator_blocked_"+tc.name, func(t *testing.T) {
 			rec := doOp(tc.method, tc.path, tc.body)
@@ -687,6 +697,46 @@ func TestAuthorizeProjectDirOverride_ConfinesNonAdminCallers(t *testing.T) {
 	rec := doOp(http.MethodGet, "/api/v1/worktrees?project="+url.QueryEscape(allowedChild), "")
 	if rec.Code == http.StatusForbidden {
 		t.Fatalf("operator targeting child inside ProjectDir got 403 Forbidden: %s", rec.Body.String())
+	}
+
+	// Non-admin ensemble_spawn job carrying shared operation_id (no foreign project_dir)
+	// must NOT be rejected with 400 unknown field "operation_id" during authorization.
+	opIDRec := doOp(http.MethodPost, "/api/v1/jobs", `{"type":"ensemble_spawn","params":{"operation_id":"op-rbac-ens-1","session":"ens","question":"q","preset":"project-diagnosis"}}`)
+	if opIDRec.Code == http.StatusBadRequest && strings.Contains(opIDRec.Body.String(), "operation_id") {
+		t.Fatalf("operator ensemble_spawn with operation_id rejected on unknown field: %d %s", opIDRec.Code, opIDRec.Body.String())
+	}
+	if opIDRec.Code == http.StatusForbidden {
+		t.Fatalf("operator ensemble_spawn without project_dir override got 403: %s", opIDRec.Body.String())
+	}
+
+	// Unscoped server (ProjectDir: ""): non-admin JobTypeWorkflowRun with
+	// pre-bound executionProjectDir (omitting explicit params.project_dir, as
+	// handleWorkflowsRunV1 does when caller omits project_dir) must NOT fail
+	// with errProjectDirOverrideForbidden, whereas an explicit params.project_dir
+	// MUST fail with errProjectDirOverrideForbidden.
+	unscopedSrv := New(Config{
+		Auth: AuthConfig{
+			Mode:   AuthModeAPIKey,
+			APIKey: "op-unscoped",
+			Role:   RoleOperator,
+		},
+	})
+	t.Cleanup(unscopedSrv.Stop)
+	opCtx := withRoleContext(context.Background(), &RoleContext{Role: RoleOperator, UserID: "op"})
+	if _, err := unscopedSrv.submitJob(opCtx, CreateJobRequest{
+		Type:                JobTypeWorkflowRun,
+		Session:             "wf_unscoped_op",
+		Params:              map[string]interface{}{"workflow": "wf", "session": "wf_unscoped_op", "dry_run": true},
+		executionProjectDir: allowedRoot,
+	}); errors.Is(err, errProjectDirOverrideForbidden) {
+		t.Fatalf("unscoped operator workflow job without explicit project_dir failed with forbidden override: %v", err)
+	}
+	if _, err := unscopedSrv.submitJob(opCtx, CreateJobRequest{
+		Type:    JobTypeWorkflowRun,
+		Session: "wf_unscoped_op",
+		Params:  map[string]interface{}{"workflow": "wf", "session": "wf_unscoped_op", "dry_run": true, "project_dir": foreignDir},
+	}); !errors.Is(err, errProjectDirOverrideForbidden) {
+		t.Fatalf("unscoped operator workflow job with explicit project_dir err = %v, want errProjectDirOverrideForbidden", err)
 	}
 
 	// RoleAdmin retains cross-project authority.

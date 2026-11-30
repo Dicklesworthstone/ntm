@@ -1309,10 +1309,15 @@ func (s *Server) handleWorkflowsRunV1(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	explicitProjectDir := strings.TrimSpace(req.ProjectDir) != "" ||
+		strings.TrimSpace(firstQueryParam(r, "project_dir")) != "" ||
+		strings.TrimSpace(firstQueryParam(r, "project")) != ""
 	jobParams := map[string]interface{}{
-		"workflow":    tmpl.Name,
-		"session":     sessName,
-		"project_dir": projectDir,
+		"workflow": tmpl.Name,
+		"session":  sessName,
+	}
+	if explicitProjectDir {
+		jobParams["project_dir"] = projectDir
 	}
 	if len(req.Variables) > 0 {
 		jobParams["variables"] = req.Variables
@@ -1343,6 +1348,7 @@ func (s *Server) handleWorkflowsRunV1(w http.ResponseWriter, r *http.Request) {
 		Type:                    JobTypeWorkflowRun,
 		Session:                 sessName,
 		Params:                  jobParams,
+		executionProjectDir:     projectDir,
 		rejectDuplicateWorkflow: true,
 	})
 	if err != nil {
@@ -1356,7 +1362,9 @@ func (s *Server) handleWorkflowsRunV1(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		code, status := ErrCodeServiceUnavail, http.StatusServiceUnavailable
-		if errors.Is(err, errInvalidJobRequest) {
+		if errors.Is(err, errProjectDirOverrideForbidden) {
+			code, status = ErrCodeForbidden, http.StatusForbidden
+		} else if errors.Is(err, errInvalidJobRequest) {
 			code, status = ErrCodeBadRequest, http.StatusBadRequest
 		}
 		if errors.Is(err, errJobQueueFull) {
