@@ -842,3 +842,16 @@ func TestPrepareAgentLaunchPlan_PreservesClaudeIsolationKey(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateLaunchBinding_RejectsLeadingDash(t *testing.T) {
+	t.Parallel()
+	for _, b := range []*LaunchBinding{
+		{Provider: "-claude", Launcher: "caam", Identifier: "profile-a"},
+		{Provider: "claude", Launcher: "caam", Identifier: "--exec=evil"},
+		{Provider: "claude", Launcher: "caam", Identifier: "-profile"},
+	} {
+		if err := validateLaunchBinding(b); err == nil {
+			t.Errorf("validateLaunchBinding(%+v) succeeded, want leading-dash rejection", b)
+		}
+	}
+}

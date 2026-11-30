@@ -50,6 +50,7 @@ func progressTestRecord(t *testing.T, event ProgressEvent) []byte {
 }
 
 func TestBackgroundProgressDrainsAndReplaysActualEvents(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	dir := progressTestDir(t, root)
 	owner := progressTestOwner(t, root, "run")
@@ -96,6 +97,7 @@ func TestBackgroundProgressDrainsAndReplaysActualEvents(t *testing.T) {
 }
 
 func TestBackgroundProgressPartialRecordsKeepCursor(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "events")
 	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0600)
 	if err != nil {
@@ -122,6 +124,7 @@ func TestBackgroundProgressPartialRecordsKeepCursor(t *testing.T) {
 }
 
 func TestBackgroundProgressWriteFailureStillDrains(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	progress, finish, err := openBackgroundProgress(progressTestDir(t, root), "run")
 	if err != nil {
@@ -149,6 +152,7 @@ func TestBackgroundProgressWriteFailureStillDrains(t *testing.T) {
 }
 
 func TestBackgroundProgressOwnerExitIsNotCompletion(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	dir := progressTestDir(t, root)
 	owner := progressTestOwner(t, root, "run")
@@ -185,6 +189,7 @@ func TestBackgroundProgressOwnerExitIsNotCompletion(t *testing.T) {
 }
 
 func TestBackgroundProgressCancellationOnlyStopsObserver(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	dir := progressTestDir(t, root)
 	owner := progressTestOwner(t, root, "run")
@@ -216,6 +221,7 @@ func TestBackgroundProgressCancellationOnlyStopsObserver(t *testing.T) {
 }
 
 func TestBackgroundProgressRejectsCorruptAndOversizedStreams(t *testing.T) {
+	t.Parallel()
 	for name, data := range map[string]string{
 		"bad-json":         "not-json\n",
 		"empty-record":     "{}\n",
@@ -251,6 +257,7 @@ func TestBackgroundProgressRejectsCorruptAndOversizedStreams(t *testing.T) {
 }
 
 func TestBackgroundProgressRejectsReplacementAndTruncation(t *testing.T) {
+	t.Parallel()
 	for _, truncate := range []bool{false, true} {
 		t.Run(fmt.Sprintf("truncate=%v", truncate), func(t *testing.T) {
 			root := t.TempDir()
@@ -295,6 +302,7 @@ func TestBackgroundProgressRejectsReplacementAndTruncation(t *testing.T) {
 }
 
 func TestBackgroundProgressRejectsSymlinkAndPreCanceledReads(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()

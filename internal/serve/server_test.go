@@ -465,14 +465,15 @@ func TestHandleAgentWaitV1ReturnsTimeoutObservation(t *testing.T) {
 	}
 	var response struct {
 		Success   bool   `json:"success"`
+		TimedOut  bool   `json:"timed_out"`
 		ErrorCode string `json:"error_code"`
 		Session   string `json:"session"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
 		t.Fatalf("decode timeout response: %v", err)
 	}
-	if !response.Success || response.ErrorCode != robot.ErrCodeTimeout || response.Session != "timeout-session" {
-		t.Fatalf("timeout response = %+v, want successful timeout observation for timeout-session", response)
+	if !response.Success || !response.TimedOut || response.ErrorCode != robot.ErrCodeTimeout || response.Session != "timeout-session" {
+		t.Fatalf("timeout response = %+v, want successful timeout observation with timed_out=true for timeout-session", response)
 	}
 }
 

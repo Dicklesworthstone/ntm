@@ -1,6 +1,7 @@
 package components
 
 import (
+	"math"
 	"strings"
 	"testing"
 
@@ -240,6 +241,17 @@ func TestStylesProgressBarDefaultColors(t *testing.T) {
 		t.Error("bar with default colors should not be empty")
 	}
 	t.Logf("default colors bar width: %d", lipgloss.Width(bar))
+}
+
+func TestProgressBar_NonFinitePercentagesNeverPanic(t *testing.T) {
+	t.Parallel()
+	for _, p := range []float64{math.NaN(), math.Inf(1), math.Inf(-1), -0.5, 2.5} {
+		bar := NewProgressBar(20)
+		bar.SetPercent(p)
+		_ = bar.View()
+		_ = styles.ProgressBar(p, 20, "", "", "#ff0000", "#00ff00", "#0000ff")
+		_ = styles.ShimmerProgressBar(p, 20, "", "", 3)
+	}
 }
 
 // BenchmarkStylesProgressBar benchmarks styles.ProgressBar

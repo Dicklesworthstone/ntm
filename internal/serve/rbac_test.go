@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -624,5 +627,114 @@ func TestExtractRoleFromClaims_ExplicitNullAndNonStringFailClosed(t *testing.T) 
 				t.Errorf("extractRoleFromClaims(%v) = %q, want %q", tc.claims, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestAuthorizeProjectDirOverride_ConfinesNonAdminCallers(t *testing.T) {
+	t.Parallel()
+	allowedRoot := t.TempDir()
+	allowedChild := filepath.Join(allowedRoot, "subproj")
+	if err := os.MkdirAll(allowedChild, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	foreignDir := t.TempDir()
+
+	srv := New(Config{
+		ProjectDir: allowedRoot,
+		Auth: AuthConfig{
+			Mode:   AuthModeAPIKey,
+			APIKey: "op-key",
+			Role:   RoleOperator,
+		},
+	})
+	t.Cleanup(srv.Stop)
+
+	doOp := func(method, target, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, target, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer op-key")
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		srv.Router().ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Non-admin RoleOperator must get 403 Forbidden targeting a directory outside ProjectDir.
+	qForeign := url.QueryEscape(foreignDir)
+	for _, tc := range []struct {
+		name   string
+		method string
+		path   string
+		body   string
+	}{
+		{"worktrees query", http.MethodGet, "/api/v1/worktrees?project=" + qForeign, ""},
+		{"worktrees create body", http.MethodPost, "/api/v1/worktrees", `{"session":"s","agent":"cc-1","project_dir":` + jsonQuoteString(t, foreignDir) + `}`},
+		{"handoffs query", http.MethodGet, "/api/v1/handoffs?project_dir=" + qForeign, ""},
+		{"ensemble spawn body", http.MethodPost, "/api/v1/ensemble/spawn", `{"session":"ens","question":"q","preset":"project-diagnosis","project_dir":` + jsonQuoteString(t, foreignDir) + `}`},
+		{"mail projects query", http.MethodGet, "/api/v1/mail/projects?project=" + qForeign, ""},
+		{"async job body", http.MethodPost, "/api/v1/jobs", `{"type":"ensemble_spawn","params":{"session":"ens","question":"q","preset":"project-diagnosis","project_dir":` + jsonQuoteString(t, foreignDir) + `}}`},
+	} {
+		t.Run("operator_blocked_"+tc.name, func(t *testing.T) {
+			rec := doOp(tc.method, tc.path, tc.body)
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("%s: status = %d, want 403 Forbidden (body=%s)", tc.name, rec.Code, rec.Body.String())
+			}
+		})
+	}
+
+	// Subdirectory inside configured ProjectDir remains authorized for RoleOperator.
+	rec := doOp(http.MethodGet, "/api/v1/worktrees?project="+url.QueryEscape(allowedChild), "")
+	if rec.Code == http.StatusForbidden {
+		t.Fatalf("operator targeting child inside ProjectDir got 403 Forbidden: %s", rec.Body.String())
+	}
+
+	// RoleAdmin retains cross-project authority.
+	adminSrv := New(Config{
+		ProjectDir: allowedRoot,
+		Auth: AuthConfig{
+			Mode:   AuthModeAPIKey,
+			APIKey: "admin-key",
+			Role:   RoleAdmin,
+		},
+	})
+	t.Cleanup(adminSrv.Stop)
+	adminReq := httptest.NewRequest(http.MethodGet, "/api/v1/worktrees?project="+qForeign, nil)
+	adminReq.Header.Set("Authorization", "Bearer admin-key")
+	adminRec := httptest.NewRecorder()
+	adminSrv.Router().ServeHTTP(adminRec, adminReq)
+	if adminRec.Code == http.StatusForbidden {
+		t.Fatalf("admin targeting foreign project got 403 Forbidden: %s", adminRec.Body.String())
+	}
+}
+
+func jsonQuoteString(t *testing.T, s string) string {
+	t.Helper()
+	b, err := json.Marshal(s)
+	if err != nil {
+		t.Fatalf("json.Marshal(%q): %v", s, err)
+	}
+	return string(b)
+}
+
+func TestHandleRobotSnapshotAndActivityQueryParams(t *testing.T) {
+	t.Parallel()
+	srv := New(Config{})
+	t.Cleanup(srv.Stop)
+
+	// Invalid ?since= must return 400 Bad Request rather than silently ignoring it.
+	badSinceReq := httptest.NewRequest(http.MethodGet, "/api/v1/robot/snapshot?since=not-a-timestamp", nil)
+	badSinceRec := httptest.NewRecorder()
+	srv.handleRobotSnapshotV1(badSinceRec, badSinceReq)
+	if badSinceRec.Code != http.StatusBadRequest {
+		t.Fatalf("GET /robot/snapshot?since=invalid status = %d, want 400 (body=%s)", badSinceRec.Code, badSinceRec.Body.String())
+	}
+
+	// Valid ?since= without a state store must surface 501 NOT_IMPLEMENTED from GetSnapshotDeltaForStore.
+	noStoreReq := httptest.NewRequest(http.MethodGet, "/api/v1/robot/snapshot?since=2026-01-01T00:00:00Z", nil)
+	noStoreRec := httptest.NewRecorder()
+	srv.handleRobotSnapshotV1(noStoreRec, noStoreReq)
+	if noStoreRec.Code != http.StatusNotImplemented {
+		t.Fatalf("GET /robot/snapshot?since=valid without store status = %d, want 501 (body=%s)", noStoreRec.Code, noStoreRec.Body.String())
 	}
 }

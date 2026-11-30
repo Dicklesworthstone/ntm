@@ -304,3 +304,17 @@ func TestListAndVerifyAuditLogsRejectUnsafeSessionSlugsAndEscapingSymlinks(t *te
 		t.Fatal("VerifyAuditLogs followed escaping symlink instead of rejecting missing session")
 	}
 }
+
+func TestParseAuditTimeArg_RejectsOverflowAndNonPositiveDurations(t *testing.T) {
+	t.Parallel()
+	for _, raw := range []string{"-5m", "-1h", "-2d", "0m", "999999999999d", "999999999999h", "999999999999999m"} {
+		_, err := ParseAuditTimeArg(raw)
+		if err == nil {
+			t.Errorf("ParseAuditTimeArg(%q) succeeded, want error", raw)
+			continue
+		}
+		if strings.Contains(err.Error(), "%!w") {
+			t.Errorf("ParseAuditTimeArg(%q) formatted nil wrapped error: %v", raw, err)
+		}
+	}
+}

@@ -31,6 +31,7 @@ import (
 // Run with `go test -race -run TestLockOrder` to also catch any
 // remaining unsynchronized access to e.state.
 func TestLockOrder_StateMuVarMuCanonicalOrder(t *testing.T) {
+	t.Parallel()
 	workflow := &Workflow{
 		Name: "lock-order",
 		Steps: []Step{
@@ -120,6 +121,7 @@ func TestLockOrder_StateMuVarMuCanonicalOrder(t *testing.T) {
 //
 // Run with `go test -race -run TestLockOrder_AuditedCallSites`.
 func TestLockOrder_AuditedCallSitesAllRespectCanonicalOrder(t *testing.T) {
+	t.Parallel()
 	cfg := DefaultExecutorConfig("session")
 	executor := NewExecutor(cfg)
 	executor.state = &ExecutionState{
@@ -231,6 +233,7 @@ func TestLockOrder_AuditedCallSitesAllRespectCanonicalOrder(t *testing.T) {
 //
 // Run with `go test -race -run TestLockOrder_LoopSubstituteIntExpr`.
 func TestLockOrder_LoopSubstituteIntExprCanonicalOrder(t *testing.T) {
+	t.Parallel()
 	cfg := DefaultExecutorConfig("session")
 	executor := NewExecutor(cfg)
 	executor.state = &ExecutionState{
