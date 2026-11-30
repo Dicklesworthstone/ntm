@@ -2104,7 +2104,7 @@ func (o *rotationOwnership) finish(ctx stdcontext.Context, lifecycle rotationPan
 		}
 	}
 	if o.receipt.Manifest != nil {
-		applied, err := resilience.RebindAgentPaneContext(ctx, o.pending.SessionName, *o.receipt.Manifest, o.receipt.Replacement.ID, o.receipt.Replacement.Index)
+		applied, err := resilience.RebindAgentPaneProcessContext(ctx, o.pending.SessionName, *o.receipt.Manifest, o.receipt.Replacement.ID, o.receipt.Replacement.Index, o.receipt.Replacement.PID)
 		if err != nil {
 			return "", fmt.Errorf("transfer restart ownership: %w", err)
 		}

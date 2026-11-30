@@ -33,14 +33,25 @@ func sanitizeSessionName(session string) (string, error) {
 
 // SpawnManifest represents the configuration of a spawned session for monitoring
 type SpawnManifest struct {
-	Session           string                  `json:"session"`
-	SessionIdentity   string                  `json:"session_identity,omitempty"`
-	ProjectDir        string                  `json:"project_dir"`
-	Agents            []AgentConfig           `json:"agents"`
-	AutoRestart       bool                    `json:"auto_restart"`
-	ConfigPath        string                  `json:"config_path,omitempty"`
-	MonitorGeneration string                  `json:"monitor_generation,omitempty"`
-	AccountRotation   *RotationMonitorOptions `json:"account_rotation,omitempty"`
+	Session           string                     `json:"session"`
+	SessionIdentity   string                     `json:"session_identity,omitempty"`
+	ProjectDir        string                     `json:"project_dir"`
+	Agents            []AgentConfig              `json:"agents"`
+	AutoRestart       bool                       `json:"auto_restart"`
+	ConfigPath        string                     `json:"config_path,omitempty"`
+	MonitorGeneration string                     `json:"monitor_generation,omitempty"`
+	AccountRotation   *RotationMonitorOptions    `json:"account_rotation,omitempty"`
+	PaneReplacements  map[string]PaneReplacement `json:"pane_replacements,omitempty"`
+}
+
+// PaneReplacement records an explicit transfer of restart ownership. The old
+// physical pane ID is the map key; the successor PID prevents a later shell
+// incarnation from being mistaken for the process that accepted the handoff.
+// These session-scoped receipts are not permission to restart either process.
+type PaneReplacement struct {
+	PaneID          string `json:"pane_id"`
+	ShellPID        int    `json:"shell_pid"`
+	SessionIdentity string `json:"session_identity,omitempty"`
 }
 
 // RotationMonitorOptions is the explicit operator intent carried into the
@@ -282,6 +293,22 @@ func UpsertAgentConfig(session, projectDir string, agent AgentConfig) error {
 // observed record is no longer current; it does not authorize retiring either
 // process. Retrying an already-persisted, exactly matching replacement succeeds.
 func RebindAgentPaneContext(ctx context.Context, session string, expected AgentConfig, newPaneID string, newPaneIndex int) (bool, error) {
+	return rebindAgentPaneContext(ctx, session, expected, newPaneID, newPaneIndex, 0)
+}
+
+// RebindAgentPaneProcessContext additionally records the verified replacement
+// process for a resident monitor. The caller must verify this exact pane PID
+// using the same durable continuation barrier required by RebindAgentPaneContext.
+// Legacy callers without a verified PID still move the record, but cannot
+// create evidence authorizing the monitor to silently retire its predecessor.
+func RebindAgentPaneProcessContext(ctx context.Context, session string, expected AgentConfig, newPaneID string, newPaneIndex, newShellPID int) (bool, error) {
+	if newShellPID <= 0 {
+		return false, errors.New("manifest continuation requires a positive replacement pane PID")
+	}
+	return rebindAgentPaneContext(ctx, session, expected, newPaneID, newPaneIndex, newShellPID)
+}
+
+func rebindAgentPaneContext(ctx context.Context, session string, expected AgentConfig, newPaneID string, newPaneIndex, newShellPID int) (bool, error) {
 	validPaneID := func(id string) bool {
 		if len(id) < 2 || id[0] != '%' {
 			return false
@@ -326,6 +353,11 @@ func RebindAgentPaneContext(ctx context.Context, session string, expected AgentC
 		}
 		if oldIndex < 0 {
 			applied = newIndex >= 0 && reflect.DeepEqual(manifest.Agents[newIndex], replacement)
+			if receipt, exists := manifest.PaneReplacements[expected.PaneID]; applied && newShellPID > 0 && exists {
+				applied = receipt.PaneID == newPaneID && receipt.ShellPID == newShellPID && receipt.SessionIdentity == manifest.SessionIdentity
+			}
+			// A legacy, already-applied handoff remains replayable. Do not
+			// invent a retirement receipt after its source record has gone.
 			return nil
 		}
 		if !reflect.DeepEqual(manifest.Agents[oldIndex], expected) {
@@ -335,6 +367,20 @@ func RebindAgentPaneContext(ctx context.Context, session string, expected AgentC
 			return fmt.Errorf("replacement pane %s already has restart metadata", newPaneID)
 		}
 		manifest.Agents[oldIndex] = replacement
+		if newShellPID > 0 {
+			receipt := PaneReplacement{PaneID: newPaneID, ShellPID: newShellPID, SessionIdentity: manifest.SessionIdentity}
+			if manifest.PaneReplacements == nil {
+				manifest.PaneReplacements = make(map[string]PaneReplacement)
+			}
+			// A monitor can miss several rotations between health checks.
+			// Keep every predecessor pointing at the current incarnation.
+			for paneID, previous := range manifest.PaneReplacements {
+				if previous.PaneID == expected.PaneID && previous.ShellPID > 0 && previous.SessionIdentity == manifest.SessionIdentity {
+					manifest.PaneReplacements[paneID] = receipt
+				}
+			}
+			manifest.PaneReplacements[expected.PaneID] = receipt
+		}
 		data, err := json.MarshalIndent(manifest, "", "  ")
 		if err != nil {
 			return fmt.Errorf("marshaling manifest continuation: %w", err)
