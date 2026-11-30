@@ -3,6 +3,7 @@ package pipeline
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"strings"
@@ -79,7 +80,17 @@ func runPaneLockHelper(dir string) int {
 	if err := os.WriteFile(dir+"/"+paneLockHelperReadyFile, []byte("held"), 0o600); err != nil {
 		return 1
 	}
-	time.Sleep(paneLockHelperHold)
+	// Hold the lock until the parent closes stdin (after confirming lock refusal),
+	// bounded by a safety ceiling so an orphaned child can never linger.
+	done := make(chan struct{})
+	go func() {
+		_, _ = io.ReadAll(os.Stdin)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+	}
 	return 0
 }
 
@@ -97,10 +108,16 @@ func TestPaneLockExcludesASeparateProcess(t *testing.T) {
 
 	child := exec.Command(os.Args[0], "-test.run=TestPaneLockExcludesASeparateProcess")
 	child.Env = append(os.Environ(), paneLockHelperEnv+"="+dir)
+	childStdin, err := child.StdinPipe()
+	if err != nil {
+		t.Fatalf("child stdin pipe: %v", err)
+	}
 	if err := child.Start(); err != nil {
+		_ = childStdin.Close()
 		t.Fatalf("start lock-holding child: %v", err)
 	}
 	t.Cleanup(func() {
+		_ = childStdin.Close()
 		_ = child.Process.Kill()
 		_, _ = child.Process.Wait()
 	})
@@ -121,13 +138,14 @@ func TestPaneLockExcludesASeparateProcess(t *testing.T) {
 	e := NewExecutor(ExecutorConfig{
 		Session:      "parent",
 		ProjectDir:   dir,
-		PaneLockWait: 300 * time.Millisecond,
+		PaneLockWait: 80 * time.Millisecond,
 	})
 	if _, err := e.acquirePaneLockCrossProcess(context.Background(), paneLockHelperPaneID); !errors.Is(err, ErrPaneBusyOtherProcess) {
 		t.Fatalf("acquired a pane another PROCESS owns (err=%v); dispatch is not exclusive across processes", err)
 	}
 
-	// Once the child exits, the OS drops its lock and the pane frees.
+	// Signal the child to exit cleanly; the OS drops its lock and the pane frees.
+	_ = childStdin.Close()
 	if err := child.Wait(); err != nil {
 		t.Fatalf("lock-holding child failed: %v", err)
 	}
