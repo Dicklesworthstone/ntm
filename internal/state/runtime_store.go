@@ -2265,11 +2265,20 @@ func (s *Store) GetAttentionItemState(itemKey string) (*AttentionItemState, erro
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
+	return getAttentionItemState(s.db.QueryRow, itemKey)
+}
+
+// GetAttentionItemState reads the state protected by this write transaction.
+func (tx *Tx) GetAttentionItemState(itemKey string) (*AttentionItemState, error) {
+	return getAttentionItemState(tx.tx.QueryRow, itemKey)
+}
+
+func getAttentionItemState(queryRow func(string, ...any) *sql.Row, itemKey string) (*AttentionItemState, error) {
 	itemKey = strings.TrimSpace(itemKey)
 	if itemKey == "" {
 		return nil, nil
 	}
-	state, err := scanAttentionItemState(s.db.QueryRow(`
+	state, err := scanAttentionItemState(queryRow(`
 		SELECT item_key, COALESCE(dedup_key, ''), state, COALESCE(fingerprint, ''),
 			acknowledged_at, COALESCE(acknowledged_by, ''),
 			snoozed_until, dismissed_at, COALESCE(dismissed_by, ''),

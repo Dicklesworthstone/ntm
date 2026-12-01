@@ -1003,7 +1003,7 @@ func attentionActorFromRequest(r *http.Request) (actorType, actorID, actorOrigin
 	return actorType, actorID, actorOrigin, actorID
 }
 
-func attentionCanonicalState(itemKey, dedupKey, fingerprint string, prior *state.AttentionItemState) state.AttentionItemState {
+func attentionCanonicalState(itemKey, dedupKey string, prior *state.AttentionItemState) state.AttentionItemState {
 	if prior != nil {
 		next := *prior
 		if itemKey != "" {
@@ -1011,9 +1011,6 @@ func attentionCanonicalState(itemKey, dedupKey, fingerprint string, prior *state
 		}
 		if dedupKey != "" {
 			next.DedupKey = dedupKey
-		}
-		if fingerprint != "" {
-			next.Fingerprint = fingerprint
 		}
 		if next.State == "" {
 			next.State = state.AttentionStateNew
@@ -1027,7 +1024,6 @@ func attentionCanonicalState(itemKey, dedupKey, fingerprint string, prior *state
 		ItemKey:           itemKey,
 		DedupKey:          dedupKey,
 		State:             state.AttentionStateNew,
-		Fingerprint:       fingerprint,
 		ResurfacingPolicy: "on_change",
 	}
 }
@@ -1168,51 +1164,35 @@ func (s *Server) handleAttentionItemStateV1(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	itemKey, err := s.stateStore.ResolveAttentionItemKey(cursor)
-	if err != nil {
-		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to resolve attention item key: "+err.Error(), nil, reqID)
-		return
-	}
-	if itemKey == "" {
-		writeErrorResponse(w, http.StatusNotFound, ErrCodeNotFound, "attention item key not found", nil, reqID)
-		return
-	}
-
-	priorState, err := s.stateStore.GetAttentionItemState(itemKey)
-	if err != nil {
-		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to load attention item state: "+err.Error(), nil, reqID)
-		return
-	}
-
+	itemKey := storedEvent.ItemKey()
 	actorType, actorID, actorOrigin, actorLabel := attentionActorFromRequest(r)
 	fingerprint := robot.AttentionEventFingerprintFromStored(*storedEvent)
-	now := time.Now().UTC()
-	nextState := attentionCanonicalState(itemKey, storedEvent.DedupKey, fingerprint, priorState)
-	if err := applyAttentionItemAction(&nextState, req.Action, req, actorLabel, now); err != nil {
-		writeErrorResponse(w, http.StatusBadRequest, ErrCodeBadRequest, err.Error(), nil, reqID)
-		return
-	}
-	nextState.Fingerprint = fingerprint
-
-	previous := attentionCanonicalState(itemKey, storedEvent.DedupKey, fingerprint, priorState)
-	previousJSON, err := attentionStateJSON(previous)
-	if err != nil {
-		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to serialize previous state", nil, reqID)
-		return
-	}
-	newJSON, err := attentionStateJSON(nextState)
-	if err != nil {
-		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to serialize new state", nil, reqID)
-		return
-	}
-
 	var (
-		auditEventID    int64
-		auditDecisionID int64
+		previous, nextState           state.AttentionItemState
+		auditEventID, auditDecisionID int64
+		actionErr                     error
 	)
-
 	err = s.stateStore.Transaction(func(tx *state.Tx) error {
+		prior, err := tx.GetAttentionItemState(itemKey)
+		if err != nil {
+			return err
+		}
+		now := time.Now().UTC()
+		previous = attentionCanonicalState(itemKey, storedEvent.DedupKey, prior)
+		nextState = previous
+		nextState.Fingerprint = fingerprint
+		if actionErr = applyAttentionItemAction(&nextState, req.Action, req, actorLabel, now); actionErr != nil {
+			return actionErr
+		}
 		if err := tx.UpsertAttentionItemState(&nextState); err != nil {
+			return err
+		}
+		previousJSON, err := attentionStateJSON(previous)
+		if err != nil {
+			return err
+		}
+		newJSON, err := attentionStateJSON(nextState)
+		if err != nil {
 			return err
 		}
 
@@ -1271,6 +1251,10 @@ func (s *Server) handleAttentionItemStateV1(w http.ResponseWriter, r *http.Reque
 		return nil
 	})
 	if err != nil {
+		if actionErr != nil {
+			writeErrorResponse(w, http.StatusBadRequest, ErrCodeBadRequest, actionErr.Error(), nil, reqID)
+			return
+		}
 		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to apply attention action: "+err.Error(), nil, reqID)
 		return
 	}

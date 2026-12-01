@@ -403,33 +403,6 @@ func runAttentionMutate(cmd *cobra.Command, action, ref string, opts attentionMu
 		fingerprint = robot.AttentionEventFingerprintFromStored(*storedEvent)
 	}
 
-	prior, err := store.GetAttentionItemState(itemKey)
-	if err != nil {
-		return writeAttentionError(cmd, err, "INTERNAL_ERROR", emitJSON)
-	}
-
-	now := time.Now().UTC()
-	next := state.AttentionItemState{
-		ItemKey:           itemKey,
-		DedupKey:          dedupKey,
-		State:             state.AttentionStateNew,
-		Fingerprint:       fingerprint,
-		ResurfacingPolicy: "on_change",
-	}
-	prevLabel := string(state.AttentionStateNew)
-	if prior != nil {
-		next = *prior
-		if next.State != "" {
-			prevLabel = string(next.State)
-		}
-		if fingerprint != "" {
-			next.Fingerprint = fingerprint
-		}
-		if next.ResurfacingPolicy == "" {
-			next.ResurfacingPolicy = "on_change"
-		}
-	}
-
 	actor := strings.TrimSpace(os.Getenv("AGENT_NAME"))
 	if actor == "" {
 		actor = strings.TrimSpace(os.Getenv("USER"))
@@ -438,15 +411,39 @@ func runAttentionMutate(cmd *cobra.Command, action, ref string, opts attentionMu
 		actor = "cli"
 	}
 
-	if err := applyCLIAttentionTransition(&next, action, opts, actor, now); err != nil {
-		return writeAttentionError(cmd, err, "INVALID_FLAG", emitJSON)
-	}
-
-	prevBytes, _ := json.Marshal(prior)
-	nextBytes, _ := json.Marshal(next)
-
+	var next state.AttentionItemState
+	var prevLabel string
+	var now time.Time
+	var actionErr error
 	if err := store.Transaction(func(tx *state.Tx) error {
+		prior, err := tx.GetAttentionItemState(itemKey)
+		if err != nil {
+			return err
+		}
+		now = time.Now().UTC()
+		next = state.AttentionItemState{
+			ItemKey: itemKey, DedupKey: dedupKey, State: state.AttentionStateNew,
+			Fingerprint: fingerprint, ResurfacingPolicy: "on_change",
+		}
+		if prior != nil {
+			next = *prior
+			if fingerprint != "" {
+				next.Fingerprint = fingerprint
+			}
+		}
+		prevLabel = string(next.State)
+		if actionErr = applyCLIAttentionTransition(&next, action, opts, actor, now); actionErr != nil {
+			return actionErr
+		}
 		if err := tx.UpsertAttentionItemState(&next); err != nil {
+			return err
+		}
+		prevBytes, err := json.Marshal(prior)
+		if err != nil {
+			return err
+		}
+		nextBytes, err := json.Marshal(next)
+		if err != nil {
 			return err
 		}
 		sev := state.SeverityInfo
@@ -486,6 +483,9 @@ func runAttentionMutate(cmd *cobra.Command, action, ref string, opts attentionMu
 		})
 		return err
 	}); err != nil {
+		if actionErr != nil {
+			return writeAttentionError(cmd, actionErr, "INVALID_FLAG", emitJSON)
+		}
 		return writeAttentionError(cmd, fmt.Errorf("persist attention state: %w", err), "INTERNAL_ERROR", emitJSON)
 	}
 
