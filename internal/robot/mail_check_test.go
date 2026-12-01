@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/Dicklesworthstone/ntm/internal/agentmail"
@@ -872,5 +873,85 @@ func TestGetMailCheckUsesInjectedConfiguredClient(t *testing.T) {
 	}
 	if !output.Success {
 		t.Fatalf("GetMailCheck success=false error=%q", output.Error)
+	}
+}
+
+func TestGetMailCheck_ProjectCountsTrackEachInboxWindow(t *testing.T) {
+	for _, blueSize := range []int{4, mailCheckBackfillLimit + 1} {
+		t.Run(fmt.Sprintf("messages_%d", blueSize), func(t *testing.T) {
+			var mu sync.Mutex
+			fetches := map[string][]int{}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet {
+					fmt.Fprint(w, `{"status":"ok"}`)
+					return
+				}
+				var req agentmail.JSONRPCRequest
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Errorf("decode Agent Mail request: %v", err)
+					return
+				}
+				var result any
+				switch req.Method {
+				case "resources/read":
+					result = map[string]any{"contents": []map[string]string{{"text": `[{"name":"BlueLake"},{"name":"GreenStone"}]`}}}
+				case "tools/call":
+					params := req.Params.(map[string]any)
+					if params["name"] != "fetch_inbox" {
+						t.Errorf("unexpected tool %v", params["name"])
+						return
+					}
+					args := params["arguments"].(map[string]any)
+					agent := args["agent_name"].(string)
+					limit := int(args["limit"].(float64))
+					mu.Lock()
+					fetches[agent] = append(fetches[agent], limit)
+					mu.Unlock()
+					messages := []map[string]any{}
+					add := func(id int, read bool) {
+						msg := map[string]any{"id": id, "from": "Sender", "subject": "Update", "created_ts": "2026-01-02T00:00:00Z", "importance": "normal"}
+						if read {
+							msg["read_ts"] = "2026-01-02T01:00:00Z"
+						}
+						messages = append(messages, msg)
+					}
+					switch agent {
+					case "BlueLake":
+						for i := 0; i < min(blueSize, limit); i++ {
+							add(blueSize-i, true)
+						}
+					case "GreenStone":
+						add(blueSize+1, false)
+					default:
+						t.Errorf("unexpected recipient %q", agent)
+						return
+					}
+					result = map[string]any{"result": messages}
+				default:
+					t.Errorf("unexpected method %s", req.Method)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
+			}))
+			defer server.Close()
+
+			out, err := GetMailCheck(MailCheckOptions{
+				Client:  agentmail.NewClient(agentmail.WithBaseURL(server.URL)),
+				Project: "/repos/example/project",
+				Limit:   1,
+			})
+			wantTotal := min(blueSize, mailCheckBackfillLimit) + 1
+			if err != nil || !out.Success || out.TotalMessages != wantTotal || out.Unread != 1 ||
+				!out.HasMore || len(out.Messages) != 1 || out.Messages[0].ID != blueSize+1 ||
+				out.CountsBoundedByWindow != (blueSize > mailCheckBackfillLimit) {
+				t.Fatalf("project inbox = %+v, error %v; want %d visible messages with latest first", out, err, wantTotal)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if !reflect.DeepEqual(fetches["BlueLake"], []int{2, mailCheckBackfillLimit}) ||
+				!reflect.DeepEqual(fetches["GreenStone"], []int{2}) {
+				t.Fatalf("fetch limits per recipient: %v", fetches)
+			}
+		})
 	}
 }

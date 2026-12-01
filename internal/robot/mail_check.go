@@ -3,6 +3,7 @@ package robot
 import (
 	"context"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -114,9 +115,23 @@ func buildMailCheckFilters(opts MailCheckOptions) MailCheckFilters {
 	return filters
 }
 
-func fetchMailCheckEntries(ctx context.Context, client *agentmail.Client, opts MailCheckOptions, fetchLimit int, sinceTS *time.Time) ([]mailCheckInboxEntry, error) {
+// fetchMailCheckInbox expands only inboxes whose first response filled the
+// requested window. Agent Mail applies its limit per recipient, before we
+// merge shared message IDs or evaluate their read receipts.
+func fetchMailCheckInbox(ctx context.Context, client *agentmail.Client, opts agentmail.FetchInboxOptions) ([]agentmail.InboxMessage, bool, error) {
+	msgs, err := client.FetchInbox(ctx, opts)
+	if err == nil && len(msgs) >= opts.Limit && opts.Limit < mailCheckBackfillLimit {
+		opts.Limit = mailCheckBackfillLimit
+		msgs, err = client.FetchInbox(ctx, opts)
+	}
+	// Some servers cap each inbox at the backfill window even for deeper pages.
+	bounded := len(msgs) == mailCheckBackfillLimit || len(msgs) >= opts.Limit
+	return msgs, bounded, err
+}
+
+func fetchMailCheckEntries(ctx context.Context, client *agentmail.Client, opts MailCheckOptions, fetchLimit int, sinceTS *time.Time) ([]mailCheckInboxEntry, bool, error) {
 	if opts.Agent != "" {
-		msgs, err := client.FetchInbox(ctx, agentmail.FetchInboxOptions{
+		msgs, bounded, err := fetchMailCheckInbox(ctx, client, agentmail.FetchInboxOptions{
 			ProjectKey:    opts.Project,
 			AgentName:     opts.Agent,
 			UrgentOnly:    opts.UrgentOnly,
@@ -125,7 +140,7 @@ func fetchMailCheckEntries(ctx context.Context, client *agentmail.Client, opts M
 			SinceTS:       sinceTS,
 		})
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		entries := make([]mailCheckInboxEntry, 0, len(msgs))
 		for _, msg := range msgs {
@@ -135,14 +150,15 @@ func fetchMailCheckEntries(ctx context.Context, client *agentmail.Client, opts M
 				AllRead:    msg.ReadAt != nil,
 			})
 		}
-		return entries, nil
+		return entries, bounded, nil
 	}
 
 	agents, err := client.ListProjectAgents(ctx, opts.Project)
 	if err != nil {
-		return nil, fmt.Errorf("list_agents failed: %w", err)
+		return nil, false, fmt.Errorf("list_agents failed: %w", err)
 	}
 
+	bounded := false
 	byID := make(map[int]*mailCheckInboxEntry)
 	for _, agent := range agents {
 		agentName := strings.TrimSpace(agent.Name)
@@ -150,7 +166,7 @@ func fetchMailCheckEntries(ctx context.Context, client *agentmail.Client, opts M
 			continue
 		}
 
-		msgs, err := client.FetchInbox(ctx, agentmail.FetchInboxOptions{
+		msgs, inboxBounded, err := fetchMailCheckInbox(ctx, client, agentmail.FetchInboxOptions{
 			ProjectKey:    opts.Project,
 			AgentName:     agentName,
 			UrgentOnly:    opts.UrgentOnly,
@@ -159,9 +175,10 @@ func fetchMailCheckEntries(ctx context.Context, client *agentmail.Client, opts M
 			SinceTS:       sinceTS,
 		})
 		if err != nil {
-			return nil, fmt.Errorf("fetch_inbox for %s: %w", agentName, err)
+			return nil, false, fmt.Errorf("fetch_inbox for %s: %w", agentName, err)
 		}
 
+		bounded = bounded || inboxBounded
 		for _, msg := range msgs {
 			entry, ok := byID[msg.ID]
 			if !ok {
@@ -191,7 +208,7 @@ func fetchMailCheckEntries(ctx context.Context, client *agentmail.Client, opts M
 		}
 		return entries[i].Message.ID > entries[j].Message.ID
 	})
-	return entries, nil
+	return entries, bounded, nil
 }
 
 func mailCheckNeedsBackfill(opts MailCheckOptions) bool {
@@ -328,13 +345,10 @@ func GetMailCheck(opts MailCheckOptions) (*MailCheckOutput, error) {
 	if effectiveLimit <= 0 {
 		effectiveLimit = 20
 	}
-	needBackfill := mailCheckNeedsBackfill(opts)
-	needCount := opts.Offset + effectiveLimit
-	if needCount < effectiveLimit {
-		needCount = effectiveLimit
-	}
-	fetchLimit := needCount
-	if !needBackfill {
+	// Preserve deep pages on servers that support them, without wrapping the
+	// requested window when a caller supplies a very large offset or limit.
+	fetchLimit := opts.Offset + min(effectiveLimit, math.MaxInt-opts.Offset)
+	if !mailCheckNeedsBackfill(opts) && fetchLimit < math.MaxInt {
 		fetchLimit++
 	}
 
@@ -356,60 +370,17 @@ func GetMailCheck(opts MailCheckOptions) (*MailCheckOutput, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	var entries []mailCheckInboxEntry
-	var filtered []mailCheckInboxEntry
-	var err error
-	for {
-		entries, err = fetchMailCheckEntries(ctx, client, opts, fetchLimit, sinceTS)
-		if err != nil {
-			return &MailCheckOutput{
-				RobotResponse: NewErrorResponse(err, ErrCodeInternalError, "Failed to fetch inbox"),
-				Project:       opts.Project,
-				Agent:         opts.Agent,
-				Messages:      []MailCheckMessage{},
-				Filters:       buildMailCheckFilters(opts),
-			}, nil
-		}
-
-		filtered, err = filterMailCheckEntries(entries, opts)
-		if err != nil {
-			return &MailCheckOutput{
-				RobotResponse: NewErrorResponse(err, ErrCodeInvalidFlag, "Check --mail-until"),
-				Project:       opts.Project,
-				Agent:         opts.Agent,
-				Messages:      []MailCheckMessage{},
-				Filters:       buildMailCheckFilters(opts),
-			}, nil
-		}
-
-		if !needBackfill || len(filtered) > needCount || len(entries) < fetchLimit || fetchLimit >= mailCheckBackfillLimit {
-			break
-		}
-
-		nextFetchLimit := fetchLimit * 2
-		if nextFetchLimit <= fetchLimit {
-			nextFetchLimit = fetchLimit + effectiveLimit
-		}
-		if nextFetchLimit > mailCheckBackfillLimit {
-			nextFetchLimit = mailCheckBackfillLimit
-		}
-		fetchLimit = nextFetchLimit
+	entries, bounded, err := fetchMailCheckEntries(ctx, client, opts, fetchLimit, sinceTS)
+	if err != nil {
+		return &MailCheckOutput{
+			RobotResponse: NewErrorResponse(err, ErrCodeInternalError, "Failed to fetch inbox"),
+			Project:       opts.Project,
+			Agent:         opts.Agent,
+			Messages:      []MailCheckMessage{},
+			Filters:       buildMailCheckFilters(opts),
+		}, nil
 	}
-
-	countEntries := entries
-	if fetchLimit < mailCheckBackfillLimit && len(entries) == fetchLimit {
-		countEntries, err = fetchMailCheckEntries(ctx, client, opts, mailCheckBackfillLimit, sinceTS)
-		if err != nil {
-			return &MailCheckOutput{
-				RobotResponse: NewErrorResponse(err, ErrCodeInternalError, "Failed to fetch inbox counts"),
-				Project:       opts.Project,
-				Agent:         opts.Agent,
-				Messages:      []MailCheckMessage{},
-				Filters:       buildMailCheckFilters(opts),
-			}, nil
-		}
-	}
-	countFiltered, err := filterMailCheckEntries(countEntries, opts)
+	filtered, err := filterMailCheckEntries(entries, opts)
 	if err != nil {
 		return &MailCheckOutput{
 			RobotResponse: NewErrorResponse(err, ErrCodeInvalidFlag, "Check --mail-until"),
@@ -422,12 +393,12 @@ func GetMailCheck(opts MailCheckOptions) (*MailCheckOutput, error) {
 
 	// Calculate counts from the maximum available Agent Mail window before
 	// paginating the smaller response window.
-	totalMessages := len(countFiltered)
+	totalMessages := len(filtered)
 	unreadCount := 0
 	urgentCount := 0
 	var oldestUnread *time.Time
 
-	for _, entry := range countFiltered {
+	for _, entry := range filtered {
 		msg := entry.Message
 		if !entry.AllRead {
 			unreadCount++
@@ -481,10 +452,7 @@ func GetMailCheck(opts MailCheckOptions) (*MailCheckOutput, error) {
 			remaining := totalMessages - nextOffset
 			pagesRemaining := 0
 			if remaining > 0 {
-				pagesRemaining = (remaining + effectiveLimit - 1) / effectiveLimit
-			}
-			if pagesRemaining < 0 {
-				pagesRemaining = 0
+				pagesRemaining = 1 + (remaining-1)/effectiveLimit
 			}
 			hints.PagesRemaining = &pagesRemaining
 		}
@@ -514,7 +482,7 @@ func GetMailCheck(opts MailCheckOptions) (*MailCheckOutput, error) {
 		Unread:                unreadCount,
 		Urgent:                urgentCount,
 		TotalMessages:         totalMessages,
-		CountsBoundedByWindow: len(countEntries) == mailCheckBackfillLimit,
+		CountsBoundedByWindow: bounded,
 		Offset:                opts.Offset,
 		Count:                 len(outputMsgs),
 		Messages:              outputMsgs,
