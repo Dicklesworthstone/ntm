@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -188,5 +189,45 @@ func TestAttentionProjectAliasesAgreeAcrossLiveAndDurableReplay(t *testing.T) {
 	}
 	if string(storedDetails["message_id"]) != "9007199254740993" {
 		t.Fatalf("project normalization changed an unrelated number: %s", rows[1].Details)
+	}
+}
+
+func TestMailAttentionReplayPreservesExactMessageIDs(t *testing.T) {
+	if strconv.IntSize < 64 {
+		t.Skip("Agent Mail message IDs are int")
+	}
+	for _, durable := range []bool{false, true} {
+		t.Run(map[bool]string{false: "journal", true: "sqlite"}[durable], func(t *testing.T) {
+			var options []AttentionFeedOption
+			if durable {
+				options = append(options, WithAttentionStore(newTestAttentionStore(t)))
+			}
+			feed := NewAttentionFeed(AttentionFeedConfig{JournalSize: 16, RetentionPeriod: time.Hour}, options...)
+			t.Cleanup(feed.Stop)
+			project := t.TempDir()
+			var live []AttentionEvent
+			unsubscribe := feed.Subscribe(func(event AttentionEvent) { live = append(live, event) })
+			defer unsubscribe()
+
+			first := int64(1 << 53)
+			pending := feed.PublishMailPending(project, "sender", "recipient", "notice", int(first), "thread")
+			ack := feed.PublishMailAckRequired(project, "sender", "recipient", "notice", int(first+1), "thread")
+			out, code := BuildEventsOutput(EventsOptions{Feed: feed, SinceCursor: 0, Limit: 10})
+			if code != 200 || !out.Success {
+				t.Fatalf("replay failed: code %d, output %+v", code, out)
+			}
+			for name, events := range map[string][]AttentionEvent{"append": {pending, ack}, "live": live, "replay": out.Events} {
+				if len(events) != 2 {
+					t.Fatalf("%s returned %d events", name, len(events))
+				}
+				for i, event := range events {
+					got, err := json.Marshal(event.Details["message_id"])
+					want := strconv.FormatInt(first+int64(i), 10)
+					if err != nil || string(got) != want {
+						t.Fatalf("%s message ID encoded as %s, want numeric %s (err=%v)", name, got, want, err)
+					}
+				}
+			}
+		})
 	}
 }

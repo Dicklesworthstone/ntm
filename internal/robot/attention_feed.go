@@ -3,6 +3,7 @@
 package robot
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -3248,24 +3249,70 @@ func sanitizeNextActions(actions []NextAction) []NextAction {
 	return filtered
 }
 
+// decodeAttentionDetails retains wide JSON integers through generic event
+// details. Existing consumers use float64 for ordinary counters and metrics.
+func decodeAttentionDetails(raw []byte) (map[string]any, error) {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	var details map[string]any
+	if err := decoder.Decode(&details); err != nil {
+		return nil, err
+	}
+	if len(bytes.TrimSpace(raw[decoder.InputOffset():])) != 0 {
+		return nil, errors.New("unexpected trailing attention details")
+	}
+	for key, value := range details {
+		details[key] = attentionJSONValue(value)
+	}
+	return details, nil
+}
+
+func attentionJSONValue(value any) any {
+	switch v := value.(type) {
+	case map[string]any:
+		for key, item := range v {
+			v[key] = attentionJSONValue(item)
+		}
+	case []any:
+		for i, item := range v {
+			v[i] = attentionJSONValue(item)
+		}
+	case json.Number:
+		// Only integers beyond the contiguous float64 integer range need a
+		// different Go representation. Keep them numeric on the JSON wire.
+		const floatIntegerLimit = 1 << 53
+		n, floatErr := v.Float64()
+		if floatErr == nil && n > -floatIntegerLimit && n < floatIntegerLimit {
+			return n
+		}
+		if exact, err := v.Int64(); err == nil {
+			return exact
+		}
+		if !strings.ContainsAny(v.String(), ".eE") {
+			if n, err := strconv.ParseUint(v.String(), 10, 64); err == nil {
+				return n
+			}
+			return v
+		}
+		if floatErr == nil {
+			return n
+		}
+	}
+	return value
+}
+
 func cloneAnyMap(src map[string]any) map[string]any {
 	if src == nil {
 		return nil
 	}
-	raw, err := json.Marshal(src)
-	if err != nil {
-		dst := make(map[string]any, len(src))
-		for k, v := range src {
-			dst[k] = v
+	if raw, err := json.Marshal(src); err == nil {
+		if dst, err := decodeAttentionDetails(raw); err == nil {
+			return dst
 		}
-		return dst
 	}
-	var dst map[string]any
-	if err := json.Unmarshal(raw, &dst); err != nil {
-		dst = make(map[string]any, len(src))
-		for k, v := range src {
-			dst[k] = v
-		}
+	dst := make(map[string]any, len(src))
+	for key, value := range src {
+		dst[key] = value
 	}
 	return dst
 }
@@ -3276,8 +3323,8 @@ func attentionDetailsFromStruct(src any) map[string]any {
 		return map[string]any{}
 	}
 
-	var details map[string]any
-	if err := json.Unmarshal(raw, &details); err != nil {
+	details, err := decodeAttentionDetails(raw)
+	if err != nil {
 		return map[string]any{}
 	}
 
@@ -4370,8 +4417,7 @@ func attentionEventFromStored(event state.StoredAttentionEvent) AttentionEvent {
 		DedupKey:      event.DedupKey,
 	}
 	if event.Details != "" {
-		var details map[string]any
-		if err := json.Unmarshal([]byte(event.Details), &details); err == nil {
+		if details, err := decodeAttentionDetails([]byte(event.Details)); err == nil {
 			result.Details = details
 		}
 	}
