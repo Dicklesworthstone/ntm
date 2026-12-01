@@ -18,6 +18,9 @@ import (
 // boundary and restart read. It requires the normal repository dependencies,
 // not the focused snapshot verification harness.
 func TestWorkSnapshotCommandReopensAndRequiresExplicitRefresh(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	if runtime.GOOS == "windows" {
 		t.Skip("fixture executables require /bin/sh")
 	}

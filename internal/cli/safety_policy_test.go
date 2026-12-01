@@ -273,6 +273,9 @@ func TestRunSafetyClaudeHook(t *testing.T) {
 // Code never runs unregistered scripts), status reports it only when both the
 // script and the registration exist, and uninstall removes both.
 func TestSafetyInstallRegistersClaudeHookAndUninstallRemovesIt(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("NTM_CONFIG", filepath.Join(home, "cfg", "config.toml"))
@@ -340,6 +343,9 @@ func TestSafetyInstallRegistersClaudeHookAndUninstallRemovesIt(t *testing.T) {
 // that does not answer must not hang it: the refusal is still logged, without
 // a session.
 func TestRecordHookRefusalDoesNotHangOnStuckTmux(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	root := t.TempDir()
 	t.Setenv("HOME", root)
 	t.Setenv("NTM_CONFIG", filepath.Join(root, "cfg", "config.toml"))

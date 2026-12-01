@@ -434,6 +434,9 @@ func TestCLIWorkingReplacementReleaseReceiptProvesFullDurableSurface(t *testing.
 }
 
 func TestClearStoredAssignmentRetainsBarrierUntilLeaseReleaseConfirmed(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	t.Setenv("HOME", t.TempDir())
 	projectDir := t.TempDir()
 	previousRepo := assignRepoPath
@@ -2218,6 +2221,9 @@ func TestAssignmentPlanningRepairsCorruptionOnlyForExecution(t *testing.T) {
 }
 
 func TestAssignmentMutationPreflightRejectsUnverifiedRepair(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	projectDir, logPath := writeAssignmentRecoveryBR(t, false)
 	_, err := readBeadAssignmentDetailsForMutation(t.Context(), projectDir, "ntm-recovery")
 	if err == nil || !strings.Contains(err.Error(), "did not verify the repaired database") {
@@ -2234,6 +2240,9 @@ func TestAssignmentMutationPreflightRejectsUnverifiedRepair(t *testing.T) {
 }
 
 func TestAutoReassignmentDryRunDoesNotRepairDependencyRead(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	projectDir, logPath := writeAssignmentRecoveryBR(t, true)
 	result, err := PerformAutoReassignment(t.Context(), "ntm-recovery", &AutoReassignOptions{
 		Session: "dry-dependency-read", ProjectDir: projectDir,
@@ -3346,6 +3355,9 @@ func TestAssignmentObservationFailureCodePreservesTimeouts(t *testing.T) {
 }
 
 func TestTerminalReconciliationSerializesExternalCleanupAcrossStores(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	t.Setenv("HOME", t.TempDir())
 	const (
 		session = "terminal-reconciliation-cleanup-lock"
@@ -3457,6 +3469,9 @@ func TestTerminalReconciliationSerializesExternalCleanupAcrossStores(t *testing.
 }
 
 func TestClearAndTerminalReconciliationShareExternalCleanupLock(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	t.Setenv("HOME", t.TempDir())
 	const (
 		session = "clear-terminal-cleanup-lock"
@@ -3678,6 +3693,9 @@ func TestWatchLoopRenewsCompletionLeaseAcrossSlowHandler(t *testing.T) {
 }
 
 func TestWatchLoopBlockedReadyScanDoesNotDelayCompletionConsumption(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	isolateSessionAgentStorage(t)
 	const (
 		session = "watch-blocked-ready-scan"

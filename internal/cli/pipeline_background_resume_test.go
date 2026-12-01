@@ -178,6 +178,9 @@ func TestPipelineResumeBackgroundRejectsLiveOwner(t *testing.T) {
 }
 
 func TestPipelineBackgroundForeachCancelSettlesOwnedGroupsBeforeResume(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	root := inPipelineControlProject(t)
 	pipelineRecoveryTmux(t, root, "2718", "")
 	previousJSON := jsonOutput

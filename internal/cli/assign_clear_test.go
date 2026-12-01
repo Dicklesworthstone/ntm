@@ -495,6 +495,9 @@ func TestFindAssignmentForPhysicalPaneDisambiguatesDuplicateIndexes(t *testing.T
 }
 
 func TestRunClearFailedAssignmentsClearsOnlyFailedRows(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	isolateSessionAgentStorage(t)
 	const session = "clear-failed-production"
 	store := assignment.NewStore(session)
@@ -625,6 +628,9 @@ func TestRunClearSelectedAssignmentsCanceledJSONIsTimeoutWithoutMutation(t *test
 }
 
 func TestRunClearPaneAssignmentsCancellationIsTypedAndRecoverable(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	isolateSessionAgentStorage(t)
 	const (
 		session = "clear-pane-canceled-json"
@@ -1158,6 +1164,9 @@ func TestClearPaneEnvelopeSubcommand(t *testing.T) {
 // at the outcome-unknown dispatch_state="sending" boundary, terminalizing the
 // dispatch barrier back to pending before leases are released.
 func TestRunClearForceReleasesUnknownDispatchOutcome(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	isolateSessionAgentStorage(t)
 	const (
 		session = "clear-force-unknown-dispatch"
@@ -1228,6 +1237,9 @@ func TestRunClearForceReleasesUnknownDispatchOutcome(t *testing.T) {
 }
 
 func TestRunClearSpecificBeads_TypedErrorCodesAndEmptyCSV(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	origJSON := jsonOutput
 	origForce := assignForce
 	t.Cleanup(func() {

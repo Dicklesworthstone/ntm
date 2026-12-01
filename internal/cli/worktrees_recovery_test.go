@@ -15,6 +15,9 @@ import (
 )
 
 func TestWorktreesRegisteredRecoveryCommands(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git is required")
 	}

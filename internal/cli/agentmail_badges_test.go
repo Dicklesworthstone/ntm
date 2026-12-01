@@ -925,6 +925,9 @@ func TestReconcileSessionIdentityBadges_UnregisteredAgentPaneShowsUnknown(t *tes
 }
 
 func TestReconcileSessionIdentityBadges_DisabledWithdrawsAndRestores(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	isolateIdentityDirs(t)
 	setBadgeConfig(t, true)
 	projectKey := t.TempDir()
@@ -968,6 +971,9 @@ func TestReconcileSessionIdentityBadges_DisabledWithdrawsAndRestores(t *testing.
 }
 
 func TestReconcileSessionIdentityBadges_TopologyAndOptOut(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	isolateIdentityDirs(t)
 	setBadgeConfig(t, true)
 	projectKey := t.TempDir()
@@ -1206,6 +1212,9 @@ func TestReconcileSessionIdentityBadges_StalePaneNotShownAsCurrent(t *testing.T)
 // send-keys) with lifecycle=starting; the batch path publishes nothing per
 // pane and reconciles once at the end with the observed lifecycle.
 func TestSpawnIdentityCoordinator_PublishesStartingBadgeBeforeLaunch(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	isolateIdentityDirs(t)
 	srv, _ := fakeSpawnMailServer(t, "BraveFalcon")
 	enableFakeAgentMail(t, srv.URL)

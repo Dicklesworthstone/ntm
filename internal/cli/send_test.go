@@ -1262,6 +1262,7 @@ func TestLooksLikeShellCommand(t *testing.T) {
 // Before the fix: "ntm send session --cod hello" would fail because "hello" was consumed by --cod
 // After the fix: "ntm send session --cod hello" correctly parses "hello" as the prompt
 func TestSendFlagNoOptDefVal(t *testing.T) {
+	t.Parallel()
 	cmd := newSendCmd()
 
 	tests := []struct {
@@ -1811,6 +1812,7 @@ func TestParseShellPaneSelectorsStrict(t *testing.T) {
 }
 
 func TestSendCommandRejectsIncompatiblePaneSelectors(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name    string
 		args    []string
@@ -1846,6 +1848,7 @@ func TestSendCommandRejectsIncompatiblePaneSelectors(t *testing.T) {
 // would go somewhere other than one routed agent — fails before touching
 // tmux, naming the flag the operator actually typed (--smart or --route).
 func TestSendCommandRejectsConflictingSmartRouteFlags(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name    string
 		args    []string
@@ -2135,8 +2138,14 @@ esac
 }
 
 func TestSendSmartRoutingFiltersPhysicalPanesAcrossWindows(t *testing.T) {
-	dir := installSmartRoutingIdentityTmux(t)
-	runPrompt := func(promptText string, flags ...string) (string, error) {
+	if !isIsolatedCLITestChild() {
+		t.Parallel()
+	}
+	var dir string
+	if isIsolatedCLITestChild() {
+		dir = installSmartRoutingIdentityTmux(t)
+	}
+	runPrompt := func(t *testing.T, promptText string, flags ...string) (string, error) {
 		t.Helper()
 		cmd := newSendCmd()
 		cmd.SilenceErrors, cmd.SilenceUsage = true, true
@@ -2146,9 +2155,9 @@ func TestSendSmartRoutingFiltersPhysicalPanesAcrossWindows(t *testing.T) {
 		cmd.SetArgs(append(args, flags...))
 		return captureStdout(t, func() error { return cmd.ExecuteContext(t.Context()) })
 	}
-	run := func(flags ...string) (string, error) {
+	run := func(t *testing.T, flags ...string) (string, error) {
 		t.Helper()
-		return runPrompt("route this prompt", flags...)
+		return runPrompt(t, "route this prompt", flags...)
 	}
 	for _, test := range []struct {
 		name  string
@@ -2160,7 +2169,10 @@ func TestSendSmartRoutingFiltersPhysicalPanesAcrossWindows(t *testing.T) {
 		{"type sibling in another window", []string{"--smart", "--grok"}, "%52"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			output, err := run(append(test.flags, "--dry-run")...)
+			if runIsolatedCLITest(t) {
+				return
+			}
+			output, err := run(t, append(test.flags, "--dry-run")...)
 			var result SendDryRunResult
 			if err != nil {
 				t.Fatalf("send failed: %v; output=%s", err, output)
@@ -2174,127 +2186,132 @@ func TestSendSmartRoutingFiltersPhysicalPanesAcrossWindows(t *testing.T) {
 		})
 	}
 
-	// An explicit selector still overrides smart routing. A bare number in
-	// a multi-window session keeps selecting the window, not a local index.
-	output, err := run("--smart", "--panes=1", "--dry-run")
-	if err != nil {
-		t.Fatalf("numeric window selection: %v; output=%s", err, output)
-	}
-	var window SendDryRunResult
-	if err := json.Unmarshal([]byte(output), &window); err != nil {
-		t.Fatal(err)
-	}
-	if window.Total != 2 || len(window.WouldSend) != 2 || window.WouldSend[0].PaneID != "%51" || window.WouldSend[1].PaneID != "%52" || window.RoutedTo != nil {
-		t.Fatalf("--panes=1 semantics changed: %+v", window)
-	}
-	output, err = run("--smart", "--pane=1", "--dry-run")
-	if err == nil || !strings.Contains(err.Error(), "matched 2 panes") {
-		t.Fatalf("singular numeric window selection = %v; output=%s, want ambiguity", err, output)
-	}
-	output, err = run("--smart", "--pane=0.1", "--dry-run")
-	if err != nil {
-		t.Fatalf("explicit window.pane selection: %v; output=%s", err, output)
-	}
-	var explicit SendDryRunResult
-	if err := json.Unmarshal([]byte(output), &explicit); err != nil {
-		t.Fatal(err)
-	}
-	if explicit.Total != 1 || len(explicit.WouldSend) != 1 || explicit.WouldSend[0].PaneID != "%41" || explicit.RoutedTo != nil {
-		t.Fatalf("explicit selector did not override smart routing: %+v", explicit)
-	}
-	previewCalls, err := os.ReadFile(filepath.Join(dir, "tmux-calls"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, operation := range []string{"load-buffer", "paste-buffer", "send-keys"} {
-		if strings.Contains(string(previewCalls), operation) {
-			t.Fatalf("preview or rejected selector invoked %s: %s", operation, previewCalls)
+	t.Run("explicit_selectors_and_delivery", func(t *testing.T) {
+		if runIsolatedCLITest(t) {
+			return
 		}
-	}
-
-	output, err = run("--smart", "--tag=backend")
-	if err != nil {
-		t.Fatalf("filtered send failed: %v; output=%s", err, output)
-	}
-	var sent SendResult
-	if err := json.Unmarshal([]byte(output), &sent); err != nil {
-		t.Fatal(err)
-	}
-	if !sent.Success || sent.Delivered != 1 || sent.Failed != 0 || sent.RoutedTo == nil || sent.RoutedTo.PaneID != "%51" {
-		t.Fatalf("filtered delivery = %+v, want the eligible physical pane %%51", sent)
-	}
-	calls, err := os.ReadFile(filepath.Join(dir, "tmux-calls"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	literalSent := false
-	for _, line := range strings.Split(string(calls), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) == 0 || (fields[0] != "paste-buffer" && fields[0] != "send-keys") {
-			continue
+		// An explicit selector still overrides smart routing. A bare number in
+		// a multi-window session keeps selecting the window, not a local index.
+		output, err := run(t, "--smart", "--panes=1", "--dry-run")
+		if err != nil {
+			t.Fatalf("numeric window selection: %v; output=%s", err, output)
 		}
-		if fields[0] == "send-keys" && strings.Contains(line, "route this prompt") {
-			literalSent = true
+		var window SendDryRunResult
+		if err := json.Unmarshal([]byte(output), &window); err != nil {
+			t.Fatal(err)
 		}
-		target := ""
-		for i := 1; i+1 < len(fields); i++ {
-			if fields[i] == "-t" {
-				target = fields[i+1]
-				break
+		if window.Total != 2 || len(window.WouldSend) != 2 || window.WouldSend[0].PaneID != "%51" || window.WouldSend[1].PaneID != "%52" || window.RoutedTo != nil {
+			t.Fatalf("--panes=1 semantics changed: %+v", window)
+		}
+		output, err = run(t, "--smart", "--pane=1", "--dry-run")
+		if err == nil || !strings.Contains(err.Error(), "matched 2 panes") {
+			t.Fatalf("singular numeric window selection = %v; output=%s, want ambiguity", err, output)
+		}
+		output, err = run(t, "--smart", "--pane=0.1", "--dry-run")
+		if err != nil {
+			t.Fatalf("explicit window.pane selection: %v; output=%s", err, output)
+		}
+		var explicit SendDryRunResult
+		if err := json.Unmarshal([]byte(output), &explicit); err != nil {
+			t.Fatal(err)
+		}
+		if explicit.Total != 1 || len(explicit.WouldSend) != 1 || explicit.WouldSend[0].PaneID != "%41" || explicit.RoutedTo != nil {
+			t.Fatalf("explicit selector did not override smart routing: %+v", explicit)
+		}
+		previewCalls, err := os.ReadFile(filepath.Join(dir, "tmux-calls"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, operation := range []string{"load-buffer", "paste-buffer", "send-keys"} {
+			if strings.Contains(string(previewCalls), operation) {
+				t.Fatalf("preview or rejected selector invoked %s: %s", operation, previewCalls)
 			}
 		}
-		if target != "%51" {
-			t.Errorf("automatic filter dispatched to the wrong physical pane: %s", line)
-		}
-	}
-	if !literalSent {
-		t.Fatalf("plain single-line prompt missing literal send-keys delivery to %%51: calls=%s", calls)
-	}
 
-	// File-mention prompt (@path) exercises the buffered load-buffer + paste-buffer path
-	// and must likewise dispatch exclusively to physical pane %51.
-	if err := os.WriteFile(filepath.Join(dir, "tmux-calls"), nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	output, err = runPrompt("route @backend/task.md", "--smart", "--tag=backend")
-	if err != nil {
-		t.Fatalf("filtered buffered send failed: %v; output=%s", err, output)
-	}
-	var bufferedSent SendResult
-	if err := json.Unmarshal([]byte(output), &bufferedSent); err != nil {
-		t.Fatal(err)
-	}
-	if !bufferedSent.Success || bufferedSent.Delivered != 1 || bufferedSent.Failed != 0 || bufferedSent.RoutedTo == nil || bufferedSent.RoutedTo.PaneID != "%51" {
-		t.Fatalf("filtered buffered delivery = %+v, want the eligible physical pane %%51", bufferedSent)
-	}
-	calls, err = os.ReadFile(filepath.Join(dir, "tmux-calls"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	pasted := false
-	for _, line := range strings.Split(string(calls), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) == 0 || (fields[0] != "paste-buffer" && fields[0] != "send-keys") {
-			continue
+		output, err = run(t, "--smart", "--tag=backend")
+		if err != nil {
+			t.Fatalf("filtered send failed: %v; output=%s", err, output)
 		}
-		if fields[0] == "paste-buffer" {
-			pasted = true
+		var sent SendResult
+		if err := json.Unmarshal([]byte(output), &sent); err != nil {
+			t.Fatal(err)
 		}
-		target := ""
-		for i := 1; i+1 < len(fields); i++ {
-			if fields[i] == "-t" {
-				target = fields[i+1]
-				break
+		if !sent.Success || sent.Delivered != 1 || sent.Failed != 0 || sent.RoutedTo == nil || sent.RoutedTo.PaneID != "%51" {
+			t.Fatalf("filtered delivery = %+v, want the eligible physical pane %%51", sent)
+		}
+		calls, err := os.ReadFile(filepath.Join(dir, "tmux-calls"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		literalSent := false
+		for _, line := range strings.Split(string(calls), "\n") {
+			fields := strings.Fields(line)
+			if len(fields) == 0 || (fields[0] != "paste-buffer" && fields[0] != "send-keys") {
+				continue
+			}
+			if fields[0] == "send-keys" && strings.Contains(line, "route this prompt") {
+				literalSent = true
+			}
+			target := ""
+			for i := 1; i+1 < len(fields); i++ {
+				if fields[i] == "-t" {
+					target = fields[i+1]
+					break
+				}
+			}
+			if target != "%51" {
+				t.Errorf("automatic filter dispatched to the wrong physical pane: %s", line)
 			}
 		}
-		if target != "%51" {
-			t.Errorf("automatic filter dispatched buffered prompt to the wrong physical pane: %s", line)
+		if !literalSent {
+			t.Fatalf("plain single-line prompt missing literal send-keys delivery to %%51: calls=%s", calls)
 		}
-	}
-	prompt, err := os.ReadFile(filepath.Join(dir, "delivered-prompt"))
-	if err != nil || !pasted || !strings.Contains(string(prompt), "route @backend/task.md") {
-		t.Fatalf("canonical buffered prompt delivery missing: pasted=%t prompt=%q error=%v; calls=%s", pasted, prompt, err, calls)
-	}
+
+		// File-mention prompt (@path) exercises the buffered load-buffer + paste-buffer path
+		// and must likewise dispatch exclusively to physical pane %51.
+		if err := os.WriteFile(filepath.Join(dir, "tmux-calls"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		output, err = runPrompt(t, "route @backend/task.md", "--smart", "--tag=backend")
+		if err != nil {
+			t.Fatalf("filtered buffered send failed: %v; output=%s", err, output)
+		}
+		var bufferedSent SendResult
+		if err := json.Unmarshal([]byte(output), &bufferedSent); err != nil {
+			t.Fatal(err)
+		}
+		if !bufferedSent.Success || bufferedSent.Delivered != 1 || bufferedSent.Failed != 0 || bufferedSent.RoutedTo == nil || bufferedSent.RoutedTo.PaneID != "%51" {
+			t.Fatalf("filtered buffered delivery = %+v, want the eligible physical pane %%51", bufferedSent)
+		}
+		calls, err = os.ReadFile(filepath.Join(dir, "tmux-calls"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		pasted := false
+		for _, line := range strings.Split(string(calls), "\n") {
+			fields := strings.Fields(line)
+			if len(fields) == 0 || (fields[0] != "paste-buffer" && fields[0] != "send-keys") {
+				continue
+			}
+			if fields[0] == "paste-buffer" {
+				pasted = true
+			}
+			target := ""
+			for i := 1; i+1 < len(fields); i++ {
+				if fields[i] == "-t" {
+					target = fields[i+1]
+					break
+				}
+			}
+			if target != "%51" {
+				t.Errorf("automatic filter dispatched buffered prompt to the wrong physical pane: %s", line)
+			}
+		}
+		prompt, err := os.ReadFile(filepath.Join(dir, "delivered-prompt"))
+		if err != nil || !pasted || !strings.Contains(string(prompt), "route @backend/task.md") {
+			t.Fatalf("canonical buffered prompt delivery missing: pasted=%t prompt=%q error=%v; calls=%s", pasted, prompt, err, calls)
+		}
+	})
 }
 
 func TestSendSmartRouteIsDisabledWhenPanesSpecified(t *testing.T) {
@@ -3020,6 +3037,7 @@ func TestFilterPanesForBatchCanonicalizesAliasTypes(t *testing.T) {
 // TestSendForceNonInteractiveFlag verifies that --force-non-interactive is registered
 // and parses without consuming a positional argument.
 func TestSendForceNonInteractiveFlag(t *testing.T) {
+	t.Parallel()
 	cmd := newSendCmd()
 	flag := cmd.Flags().Lookup("force-non-interactive")
 	if flag == nil {
@@ -4263,6 +4281,7 @@ func TestGroupSendPromptsAndDeliveryCounts(t *testing.T) {
 }
 
 func TestSendCommandRejectsMisusedTemplateFlags(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name    string
 		args    []string
@@ -4341,6 +4360,9 @@ func TestSendCommandUsesSharedDeliveryPreflight(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("tmux fixture requires /bin/sh")
 	}
+	if !isIsolatedCLITestChild() {
+		t.Parallel()
+	}
 	const claudeTrust = "Quick safety check: Is this a project you created or one you trust?\n❯ No, exit\n  Yes, I trust this folder\nEnter to confirm · Esc to cancel\n"
 	const codexTrust = "Do you trust the contents of this directory?\n› 1. Yes, continue\n  2. No, quit\n"
 	const antigravityTrust = "Do you trust the contents of this project?\n> Yes, I trust this folder\n  No, exit\n↑/↓ Navigate · enter Confirm\n"
@@ -4374,6 +4396,9 @@ func TestSendCommandUsesSharedDeliveryPreflight(t *testing.T) {
 		{name: "explicit shell is exempt", kind: tmux.AgentUser, command: "bash", capture: grokTrust, clearInput: true, wantEnters: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if runIsolatedCLITest(t) {
+				return
+			}
 			projectRoot, logPath := workflowCommandTmuxFixture(t, "stable")
 			cfg.Robot.Semantic.Stamp = false
 			for name, content := range map[string]string{

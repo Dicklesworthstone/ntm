@@ -1490,6 +1490,7 @@ func TestResolveRobotSessionProjectScopeRejectsWorkspaceFallbackForExplicitSessi
 }
 
 func TestResolveRobotSessionProjectScopeRejectsInvalidSessionName(t *testing.T) {
+	t.Parallel()
 	_, _, err := resolveRobotSessionProjectScope(t.Context(), "../escape")
 	if err == nil {
 		t.Fatal("expected invalid session error")
@@ -1546,6 +1547,7 @@ func TestResolveRobotLiveSessionPreservesMissingSession(t *testing.T) {
 }
 
 func TestResolveRobotLiveSessionRejectsInvalidSessionName(t *testing.T) {
+	t.Parallel()
 	_, err := resolveRobotLiveSession(t.Context(), "../escape")
 	if err == nil {
 		t.Fatal("expected invalid session error")
@@ -1556,6 +1558,7 @@ func TestResolveRobotLiveSessionRejectsInvalidSessionName(t *testing.T) {
 }
 
 func TestResolveRobotLiveSessionHonorsPreCanceledContext(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 
@@ -1566,6 +1569,7 @@ func TestResolveRobotLiveSessionHonorsPreCanceledContext(t *testing.T) {
 }
 
 func TestResolveRobotLiveSessionRequiresContext(t *testing.T) {
+	t.Parallel()
 	_, err := resolveRobotLiveSession(nil, "robotlive")
 	if err == nil || !strings.Contains(err.Error(), "context is required") {
 		t.Fatalf("resolveRobotLiveSession(nil) error = %v, want required-context error", err)
@@ -1573,6 +1577,7 @@ func TestResolveRobotLiveSessionRequiresContext(t *testing.T) {
 }
 
 func TestResolveOptionalRobotLiveSessionAllowsEmpty(t *testing.T) {
+	t.Parallel()
 	got, err := resolveOptionalRobotLiveSession(t.Context(), "")
 	if err != nil {
 		t.Fatalf("resolveOptionalRobotLiveSession() error = %v", err)
@@ -2014,6 +2019,7 @@ func TestResolveEnsembleProjectDirForSessionResolvesProjectScopedPrefix(t *testi
 }
 
 func TestResolveEnsembleProjectDirForSessionRejectsInvalidSessionName(t *testing.T) {
+	t.Parallel()
 	_, err := resolveEnsembleProjectDirForSession(t.Context(), "../escape")
 	if err == nil {
 		t.Fatal("expected invalid session error")
@@ -2052,6 +2058,7 @@ func TestResolveEnsembleProjectDirForSessionFallsBackToProjectRoot(t *testing.T)
 }
 
 func TestResolveGitProjectDirRejectsInvalidSessionName(t *testing.T) {
+	t.Parallel()
 	_, _, err := resolveGitProjectDir(t.Context(), "../escape")
 	if err == nil {
 		t.Fatal("expected invalid session error")
@@ -2062,6 +2069,7 @@ func TestResolveGitProjectDirRejectsInvalidSessionName(t *testing.T) {
 }
 
 func TestResolveProfileSwitchProjectDirRejectsInvalidSessionName(t *testing.T) {
+	t.Parallel()
 	_, err := resolveProfileSwitchProjectDirContext(t.Context(), "../escape")
 	if err == nil {
 		t.Fatal("expected invalid session error")
@@ -2072,6 +2080,7 @@ func TestResolveProfileSwitchProjectDirRejectsInvalidSessionName(t *testing.T) {
 }
 
 func TestRunProfileSwitchRejectsInvalidSessionName(t *testing.T) {
+	t.Parallel()
 	err := runProfileSwitch(t.Context(), "cc_1", "reviewer", "../escape", "", true, true)
 	if err == nil {
 		t.Fatal("expected invalid session error")
@@ -2082,6 +2091,7 @@ func TestRunProfileSwitchRejectsInvalidSessionName(t *testing.T) {
 }
 
 func TestResolveScaleSessionRejectsInvalidSessionName(t *testing.T) {
+	t.Parallel()
 	_, err := resolveScaleSession(t.Context(), "../escape")
 	if err == nil {
 		t.Fatal("expected invalid session error")
@@ -2092,6 +2102,7 @@ func TestResolveScaleSessionRejectsInvalidSessionName(t *testing.T) {
 }
 
 func TestResolveAddSessionRejectsInvalidSessionName(t *testing.T) {
+	t.Parallel()
 	_, err := resolveAddSession(t.Context(), "../escape")
 	if err == nil {
 		t.Fatal("expected invalid session error")
@@ -4080,6 +4091,7 @@ func TestIsJSONOutput(t *testing.T) {
 
 // TestBuildInfo tests that build info variables are set
 func TestBuildInfo(t *testing.T) {
+	t.Parallel()
 	// These should have default values even if not set by build
 	if Version == "" {
 		t.Error("Version should not be empty")
@@ -8082,6 +8094,9 @@ func assertScanJSONResult(t *testing.T, stdout string, wantSuccess bool) {
 }
 
 func TestOpenAPIGenerateStdoutEmitsSingleOpenAPIDocument(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	originalJSONOutput := jsonOutput
 	jsonOutput = false
 	t.Cleanup(func() { jsonOutput = originalJSONOutput })
@@ -8126,6 +8141,7 @@ func TestOpenAPIGenerateRejectsPositionalArgumentBeforeWritingOutput(t *testing.
 // and cobra usage errors classify as INVALID_FLAG rather than
 // INTERNAL_ERROR with misleading "retry" advice.
 func TestClassifyRobotExecuteErrorSuggestsNearestFlag(t *testing.T) {
+	t.Parallel()
 	code, hint := classifyRobotExecuteError(errors.New("unknown flag: --robot-state"))
 	if code != robot.ErrCodeInvalidFlag {
 		t.Fatalf("code = %q, want INVALID_FLAG", code)
@@ -8219,6 +8235,7 @@ func TestResolveMessageScopeUsesCurrentPaneRegistryIdentity(t *testing.T) {
 }
 
 func TestClassifyRobotExecuteErrorCuratedMisGuessHints(t *testing.T) {
+	t.Parallel()
 	// Top mis-guessed flags from the cass-mined INVALID_FLAG dataset get a
 	// curated hint naming the real spelling instead of a nearest-flag guess.
 	code, hint := classifyRobotExecuteError(errors.New("unknown flag: --project-dir"))

@@ -621,6 +621,9 @@ func TestRunHandoffCreateAutoPreservesCommandCancellation(t *testing.T) {
 }
 
 func TestHandoffAutoSavesAfterOptionalCASSDeadline(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	if runtime.GOOS == "windows" {
 		t.Skip("CASS subprocess fixture requires a POSIX shell")
 	}
@@ -1383,6 +1386,9 @@ func TestRunHandoffCreateFromFileUsesSessionProjectDir(t *testing.T) {
 }
 
 func TestRunHandoffListLimit(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	// Create temp directory for test
 	tmpDir, err := os.MkdirTemp("", "handoff-test-*")
 	if err != nil {
@@ -1704,6 +1710,9 @@ func TestRunHandoffCreateValidation(t *testing.T) {
 }
 
 func TestRunHandoffCreateAutoDegradesOnSlowCASS(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	tmpDir := t.TempDir()
 	binDir := filepath.Join(tmpDir, "bin")
 	if err := os.MkdirAll(binDir, 0755); err != nil {

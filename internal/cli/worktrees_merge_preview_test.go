@@ -13,12 +13,18 @@ import (
 
 // Exercise the registered command, not a second rendering/merge implementation.
 func TestWorktreesMergeDryRunCommandPreservesPrimary(t *testing.T) {
+	if !isIsolatedCLITestChild() {
+		t.Parallel()
+	}
 	for _, conflict := range []bool{false, true} {
 		name := "clean"
 		if conflict {
 			name = "conflicting"
 		}
 		t.Run(name, func(t *testing.T) {
+			if runIsolatedCLITest(t) {
+				return
+			}
 			if _, err := exec.LookPath("git"); err != nil {
 				t.Skip("git is required")
 			}

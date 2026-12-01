@@ -751,6 +751,9 @@ func (b *coordinatorMaintenanceBatch) addCase(t *testing.T, session, activePane,
 }
 
 func TestCoordinatorRunOnceMaintainsHealthyAssignmentsDespiteSiblingCaptureFailure(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	f := newCoordinatorMaintenanceCLIFixture(t, true)
 	beforeUnknown := f.store.Get("ntm-unobservable")
 	var output bytes.Buffer
@@ -800,12 +803,18 @@ func TestCoordinatorRunOnceMaintainsHealthyAssignmentsDespiteSiblingCaptureFailu
 }
 
 func TestCoordinatorRunOnceRecoversLostOwnerWithExactExternalCleanup(t *testing.T) {
-	batch := newCoordinatorMaintenanceBatch(t, "[coordinator]\nauto_assign=false\nconflict_notify=false\n")
-	// Keep subtests sequential: `newCoordinatorRunCmd().Execute()` opens the
-	// process-wide durable attention feed (`robot.SetAttentionFeed`) and closes
-	// it on exit, which would race across concurrent subtests.
+	if !isIsolatedCLITestChild() {
+		t.Parallel()
+	}
+	// Each subtest runs in its own isolated child process so
+	// `newCoordinatorRunCmd().Execute()` can open and close the durable
+	// attention feed (`robot.SetAttentionFeed`) concurrently without racing.
 	for idx, state := range []string{"lost", "recipient rebound", "pane moved to another session", "topology unavailable"} {
 		t.Run(state, func(t *testing.T) {
+			if runIsolatedCLITest(t) {
+				return
+			}
+			batch := newCoordinatorMaintenanceBatch(t, "[coordinator]\nauto_assign=false\nconflict_notify=false\n")
 			session := fmt.Sprintf("coord-lost-%d", idx)
 			activePane := fmt.Sprintf("%%%d", 204+idx*10)
 			unobsPane := fmt.Sprintf("%%%d", 205+idx*10)
@@ -959,8 +968,14 @@ func TestCoordinatorRunOnceRecoversLostOwnerWithExactExternalCleanup(t *testing.
 }
 
 func TestCoordinatorInspectionCommandsDoNotStartMaintenanceOrRegisterIdentity(t *testing.T) {
+	if !isIsolatedCLITestChild() {
+		t.Parallel()
+	}
 	for _, surface := range []string{"status", "digest"} {
 		t.Run(surface, func(t *testing.T) {
+			if runIsolatedCLITest(t) {
+				return
+			}
 			isolateIdentityDirs(t)
 			const session = "coordinator-inspection"
 			project := t.TempDir()

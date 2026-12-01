@@ -267,6 +267,9 @@ func TestSpawnIdentityCoordinator_UnobservableLivenessNeverShares(t *testing.T) 
 // ntm#257: a pane launched in a linked worktree must find its assigned name
 // whether it resolves by the session key or by its own cwd.
 func TestSpawnIdentityCoordinator_WorktreePanePublishesUnderBothKeys(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	isolateIdentityDirs(t)
 	srv, _ := fakeSpawnMailServer(t, "BraveFalcon")
 	enableFakeAgentMail(t, srv.URL)

@@ -34,6 +34,9 @@ func useFastWebhookOutboxRetryPolicy(t *testing.T) {
 // Exercise the public command, the real project YAML loader, and the existing
 // manager together. No replacement sender or configuration parser is used.
 func TestWebhookOutboxCommandInspectsAndAuthorizesRecovery(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	useFastWebhookOutboxRetryPolicy(t)
 	oldConfig := cfg
 	cfg = config.Default()
@@ -148,6 +151,9 @@ func TestWebhookOutboxCommandIsRegistered(t *testing.T) {
 }
 
 func TestWebhookOutboxArchiveCommandPreservesFailedReceipt(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	useFastWebhookOutboxRetryPolicy(t)
 	oldConfig := cfg
 	cfg = config.Default()

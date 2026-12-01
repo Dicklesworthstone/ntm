@@ -162,8 +162,14 @@ func TestNewEnsembleStopCmd(t *testing.T) {
 }
 
 func TestEnsembleStopCommandPreservesPartialOutputFromLiveSessions(t *testing.T) {
+	if !isIsolatedCLITestChild() {
+		t.Parallel()
+	}
 	for _, status := range []ensemble.EnsembleStatus{ensemble.EnsembleActive, ensemble.EnsembleError} {
 		t.Run(status.String(), func(t *testing.T) {
+			if runIsolatedCLITest(t) {
+				return
+			}
 			isolateSessionAgentStorageWithStateDB(t)
 			ensemble.CloseDefaultStateStore()
 			t.Cleanup(ensemble.CloseDefaultStateStore)
@@ -266,6 +272,9 @@ exit 0
 }
 
 func TestEnsembleSynthesizeCommandReconcilesFinishedLiveModes(t *testing.T) {
+	if !isIsolatedCLITestChild() {
+		t.Parallel()
+	}
 	const session = "cli-live-synthesis"
 	const valid = "\x60\x60\x60yaml\nmode_id: deductive\nthesis: Save completed analysis before synthesis.\nconfidence: 0.8\ntop_findings:\n  - finding: The live result is available without force or stop.\n    impact: high\n    confidence: 0.8\n\x60\x60\x60\n"
 	tests := []struct {
@@ -282,6 +291,9 @@ func TestEnsembleSynthesizeCommandReconcilesFinishedLiveModes(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			if runIsolatedCLITest(t) {
+				return
+			}
 			isolateSessionAgentStorageWithStateDB(t)
 			ensemble.CloseDefaultStateStore()
 			t.Cleanup(ensemble.CloseDefaultStateStore)

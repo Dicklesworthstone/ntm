@@ -140,8 +140,14 @@ pattern = %q
 }
 
 func TestWorkflowsRunRejectsChangedPaneLifetimeBeforeDelivery(t *testing.T) {
+	if !isIsolatedCLITestChild() {
+		t.Parallel()
+	}
 	for _, scenario := range []string{"zero-pid", "changed-pid", "changed-pane", "dead-pane"} {
 		t.Run(scenario, func(t *testing.T) {
+			if runIsolatedCLITest(t) {
+				return
+			}
 			projectRoot, logPath := workflowCommandTmuxFixture(t, scenario)
 			result, err := runWorkflowEvidenceCommand(t, t.Context(), projectRoot, "Review the proposed change", "SHIP-VERDICT")
 			if err == nil || !strings.Contains(err.Error(), "changed process lifetime or is unavailable") || result.Success || result.Completed || result.Transitions != 0 {
@@ -164,10 +170,16 @@ func TestWorkflowsRunRejectsChangedPaneLifetimeBeforeDelivery(t *testing.T) {
 }
 
 func TestWorkflowsRunDoesNotTrustPreexistingVerdict(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	assertWorkflowCommandDoesNotTrustOldVerdict(t, "stable")
 }
 
 func TestWorkflowsRunExcludesVerdictArrivingDuringSendPreparation(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	assertWorkflowCommandDoesNotTrustOldVerdict(t, "preparation-verdict")
 }
 
@@ -245,6 +257,9 @@ func assertWorkflowCommandDoesNotTrustOldVerdict(t *testing.T, scenario string) 
 }
 
 func TestWorkflowsRunRejectsPromptVerdictBeforeTransport(t *testing.T) {
+	if !isIsolatedCLITestChild() {
+		t.Parallel()
+	}
 	for _, tc := range []struct {
 		name        string
 		description string
@@ -255,6 +270,9 @@ func TestWorkflowsRunRejectsPromptVerdictBeforeTransport(t *testing.T) {
 		{name: "final stamping introduces verdict", description: "Review the proposed change", pattern: "NTM-Pane:", stamp: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if runIsolatedCLITest(t) {
+				return
+			}
 			projectRoot, logPath := workflowCommandTmuxFixture(t, "stable")
 			cfg.Robot.Semantic.Stamp = tc.stamp
 			result, err := runWorkflowEvidenceCommand(t, t.Context(), projectRoot, tc.description, tc.pattern)

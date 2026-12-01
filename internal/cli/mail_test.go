@@ -2974,6 +2974,9 @@ func TestRunLocksRequiresSessionAgentUnlessAllAgents(t *testing.T) {
 }
 
 func TestRunUnlockUsesSessionProjectDir(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	resetFlags()
 	isolateSessionAgentStorage(t)
 	isolateOverseerSessionProbe(t)
@@ -3010,6 +3013,9 @@ func TestRunUnlockUsesSessionProjectDir(t *testing.T) {
 }
 
 func TestRunUnlockUsesSavedSessionAgentIdentityAndProjectKey(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	resetFlags()
 	isolateSessionAgentStorage(t)
 	isolateOverseerSessionProbe(t)
@@ -3049,6 +3055,9 @@ func TestRunUnlockUsesSavedSessionAgentIdentityAndProjectKey(t *testing.T) {
 }
 
 func TestRunForceReleaseUsesSessionProjectDir(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	resetFlags()
 	isolateSessionAgentStorage(t)
 	isolateOverseerSessionProbe(t)

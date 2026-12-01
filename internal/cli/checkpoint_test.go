@@ -837,6 +837,9 @@ esac
 }
 
 func TestCheckpointRestoreCmd_TargetSessionPreservesSource(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	cp, logPath, _ := checkpointRestoreCommandFixture(t, 1)
 	cmd := newCheckpointRestoreCmd()
 	cmd.SetOut(io.Discard)
@@ -867,6 +870,9 @@ func TestCheckpointRestoreCmd_TargetSessionPreservesSource(t *testing.T) {
 }
 
 func TestCheckpointRestoreCmd_CancellationRetainsPartialProgress(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	cp, logPath, readyPath := checkpointRestoreCommandFixture(t, 2)
 	t.Setenv("NTM_CLI_RESTORE_BLOCK", "split-window")
 	ctx, cancel := context.WithCancel(context.Background())
@@ -926,6 +932,9 @@ func TestCheckpointRestoreCmd_CancellationRetainsPartialProgress(t *testing.T) {
 }
 
 func TestCheckpointRestoreCmd_AllowDegradedContextFlag(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	cp, logPath, _ := checkpointRestoreCommandFixture(t, 1)
 	t.Setenv("NTM_CLI_RESTORE_PANE_CMD", "claude")
 	storage := checkpoint.NewStorage()

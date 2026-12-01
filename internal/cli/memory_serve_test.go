@@ -163,6 +163,9 @@ func buildStubCMBinary(t *testing.T, binDir string) {
 }
 
 func TestMemoryServeSupervisesStubCM(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	binDir := t.TempDir()
 	buildStubCMBinary(t, binDir)
 
@@ -306,6 +309,9 @@ func TestMemoryServeRefusesOccupiedPort(t *testing.T) {
 }
 
 func TestMemoryServeReportsExhaustedRestartLaunchFailures(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	binDir := t.TempDir()
 	buildStubCMBinary(t, binDir)
 	projDir := t.TempDir()

@@ -131,11 +131,22 @@ Examples:
 					return cause
 				}
 
+				scanOpts, optErr := buildScannerOptionsFromConfig(scanCfg)
+				if optErr != nil {
+					if jsonOutput {
+						return emitJSONFailureEnvelopeWithCause(map[string]interface{}{
+							"success": false,
+							"error":   optErr.Error(),
+						}, optErr)
+					}
+					return optErr
+				}
+
 				if !jsonOutput {
 					fmt.Printf("Scanning %s...\n", path)
 				}
 
-				result, err = s.Scan(context.Background(), absPath, buildScannerOptionsFromConfig(scanCfg))
+				result, err = s.Scan(context.Background(), absPath, scanOpts)
 				if err != nil {
 					return fmt.Errorf("scan failed: %w", err)
 				}
@@ -314,11 +325,22 @@ Examples:
 					return cause
 				}
 
+				scanOpts, optErr := buildScannerOptionsFromConfig(scanCfg)
+				if optErr != nil {
+					if jsonOutput {
+						return emitJSONFailureEnvelopeWithCause(map[string]interface{}{
+							"success": false,
+							"error":   optErr.Error(),
+						}, optErr)
+					}
+					return optErr
+				}
+
 				if !jsonOutput {
 					fmt.Printf("Scanning %s...\n", path)
 				}
 
-				result, err = s.Scan(context.Background(), absPath, buildScannerOptionsFromConfig(scanCfg))
+				result, err = s.Scan(context.Background(), absPath, scanOpts)
 				if err != nil {
 					return fmt.Errorf("scan failed: %w", err)
 				}

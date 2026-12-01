@@ -39,8 +39,14 @@ func writeSpawnRecoveryHandoff(t *testing.T, project, session, goal string) stri
 // and tmux submission protocol. Only the external tmux process and its observed
 // readiness are simulated; prepared recovery is not substituted by the test.
 func TestSpawnCommandHandoffContinuity(t *testing.T) {
+	if !isIsolatedCLITestChild() {
+		t.Parallel()
+	}
 	for _, mode := range []string{"enabled", "no-recovery", "disabled", "no-auto-inject"} {
 		t.Run(mode, func(t *testing.T) {
+			if runIsolatedCLITest(t) {
+				return
+			}
 			base := t.TempDir()
 			caller := t.TempDir()
 			session := "handoff-spawn"

@@ -21,6 +21,9 @@ func TestEnsembleForceRecoversOnlySavedOutputsAfterRefreshFailure(t *testing.T) 
 	if runtime.GOOS == "windows" {
 		t.Skip("fake tmux requires a POSIX shell")
 	}
+	if !isIsolatedCLITestChild() {
+		t.Parallel()
+	}
 	for _, tc := range []struct {
 		name            string
 		force           bool
@@ -37,6 +40,9 @@ func TestEnsembleForceRecoversOnlySavedOutputsAfterRefreshFailure(t *testing.T) 
 		{name: "force deadline", force: true, contextError: context.DeadlineExceeded},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if runIsolatedCLITest(t) {
+				return
+			}
 			isolateSessionAgentStorageWithStateDB(t)
 			ensemble.CloseDefaultStateStore()
 			t.Cleanup(ensemble.CloseDefaultStateStore)

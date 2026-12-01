@@ -304,18 +304,30 @@ func (f watchAssignmentMaintainerFunc) MaintainAssignments(ctx context.Context) 
 }
 
 func TestWatchLoopMaintenanceBatch(t *testing.T) {
-	batch := newCoordinatorMaintenanceBatch(t, "[coordinator]\nauto_assign=true\nconflict_notify=false\n")
-	previousInterval, previousAutoReassign := assignWatchInterval, assignAutoReassign
-	t.Cleanup(func() {
-		assignWatchInterval, assignAutoReassign = previousInterval, previousAutoReassign
-	})
+	if !isIsolatedCLITestChild() {
+		t.Parallel()
+	}
+	var batch *coordinatorMaintenanceBatch
+	if isIsolatedCLITestChild() {
+		batch = newCoordinatorMaintenanceBatch(t, "[coordinator]\nauto_assign=true\nconflict_notify=false\n")
+		previousInterval, previousAutoReassign := assignWatchInterval, assignAutoReassign
+		t.Cleanup(func() {
+			assignWatchInterval, assignAutoReassign = previousInterval, previousAutoReassign
+		})
+	}
 
 	t.Run("long_interval", func(t *testing.T) {
-		assignWatchInterval = time.Hour
+		if !isIsolatedCLITestChild() {
+			t.Parallel()
+		} else {
+			assignWatchInterval = time.Hour
+		}
 
 		// FIX B: Periodic ready-work scan in the watch loop
 		t.Run("PeriodicScanFiresWithoutCompletionEvents", func(t *testing.T) {
-			t.Parallel()
+			if runIsolatedCLITest(t) {
+				return
+			}
 			const session = "fixb"
 			store := assignment.NewStore(session) // empty store ⇒ no completion events
 
@@ -354,7 +366,9 @@ func TestWatchLoopMaintenanceBatch(t *testing.T) {
 		})
 
 		t.Run("ScanReadyWorkNilOptsIsNoop", func(t *testing.T) {
-			t.Parallel()
+			if runIsolatedCLITest(t) {
+				return
+			}
 			store := assignment.NewStore("fixb-nil")
 			w := NewWatchLoop("fixb-nil", store, &AutoReassignOptions{Session: "fixb-nil", Quiet: true})
 			w.scanOpts = nil
@@ -373,7 +387,9 @@ func TestWatchLoopMaintenanceBatch(t *testing.T) {
 		} {
 			i, tc := i, tc
 			t.Run("SkipsDryRunAndUnreservedWatches/"+tc.name, func(t *testing.T) {
-				t.Parallel()
+				if runIsolatedCLITest(t) {
+					return
+				}
 				session := fmt.Sprintf("watch-no-reservation-maintenance-%d", i)
 				loop := NewWatchLoop(session, assignment.NewStore(session), &AutoReassignOptions{
 					Session: session, Quiet: true, ReserveFiles: tc.reserve, DryRun: tc.dryRun,
@@ -414,7 +430,9 @@ func TestWatchLoopMaintenanceBatch(t *testing.T) {
 		} {
 			i, tc := i, tc
 			t.Run("RetriesAndReportsDegradedProtection/"+tc.name, func(t *testing.T) {
-				t.Parallel()
+				if runIsolatedCLITest(t) {
+					return
+				}
 				session := fmt.Sprintf("watch-maintenance-retry-%d", i)
 				loop := NewWatchLoop(session, assignment.NewStore(session), &AutoReassignOptions{
 					Session: session, Quiet: true, ReserveFiles: true,
@@ -547,7 +565,9 @@ func TestWatchLoopMaintenanceBatch(t *testing.T) {
 		} {
 			idx, tc := idx, tc
 			t.Run("MaintainsExactDurableLeasesWithoutReadyWork/"+tc.name, func(t *testing.T) {
-				t.Parallel()
+				if runIsolatedCLITest(t) {
+					return
+				}
 				session := fmt.Sprintf("watch-maint-%d", idx)
 				activePane := fmt.Sprintf("%%%d", 104+idx*10)
 				unobsPane := fmt.Sprintf("%%%d", 105+idx*10)
@@ -656,11 +676,17 @@ func TestWatchLoopMaintenanceBatch(t *testing.T) {
 	})
 
 	t.Run("fast_interval", func(t *testing.T) {
-		assignWatchInterval = 20 * time.Millisecond
-		assignAutoReassign = false
+		if !isIsolatedCLITestChild() {
+			t.Parallel()
+		} else {
+			assignWatchInterval = 20 * time.Millisecond
+			assignAutoReassign = false
+		}
 
 		t.Run("ContinuesDuringBlockedScanAndCompletion", func(t *testing.T) {
-			t.Parallel()
+			if runIsolatedCLITest(t) {
+				return
+			}
 			const session = "watch-maintenance-during-completion"
 			project := t.TempDir()
 			detectedAt := time.Now().UTC()
@@ -770,7 +796,9 @@ func TestWatchLoopMaintenanceBatch(t *testing.T) {
 		})
 
 		t.Run("ConsumesCompletionWhenMaintenanceWinsDetectorRace", func(t *testing.T) {
-			t.Parallel()
+			if runIsolatedCLITest(t) {
+				return
+			}
 			f := batch.addCase(t, "watch-maint-race", "%154", "%155", "%156", false)
 			loop := NewWatchLoop(f.session, f.store, &AutoReassignOptions{
 				Session: f.session, ProjectDir: f.project, Quiet: true, ReserveFiles: true,
@@ -882,6 +910,9 @@ func TestWatchLoopMaintenanceBatch(t *testing.T) {
 }
 
 func TestWatchLoopStopWhenDoneUsesAssignmentsPersistedAfterStartup(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	isolateSessionAgentStorage(t)
 	const session = "watch-stop-after-initial-dispatch"
 	project := t.TempDir()

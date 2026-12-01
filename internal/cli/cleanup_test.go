@@ -11,10 +11,14 @@ import (
 )
 
 func TestRobotStateDirectoryOverride(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	home, configDir := t.TempDir(), t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("NTM_CONFIG", filepath.Join(configDir, "team.toml"))
 	t.Setenv("NTM_STATE_DIR", "~/runtime")
+	seedCLIStateDB(t, "")
 
 	store, err := state.Open("")
 	if err != nil {

@@ -769,6 +769,9 @@ func TestContextInjectionRetainsPaneIdentityThroughPreparationAndSubmission(t *t
 }
 
 func TestContextInjectCobraUsesPerTargetRemainingCapacity(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	t.Setenv("PATH", t.TempDir())
 	oldJSON := jsonOutput
 	jsonOutput = true

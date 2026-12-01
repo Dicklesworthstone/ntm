@@ -145,6 +145,9 @@ func TestContextStatusCmd_EstimatesRobotAndTranscriptAndStatus(t *testing.T) {
 }
 
 func TestContextRecoverCmd_SendsByIDAndIndexWithCooldown(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	fakeDir := t.TempDir()
 	logFile := filepath.Join(fakeDir, "tmux.log")
 	tmuxScript := filepath.Join(fakeDir, "tmux")

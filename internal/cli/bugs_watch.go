@@ -589,23 +589,21 @@ func buildBugsDigestBody(findings []bugsWatchFinding) string {
 // Default (production) dependency wiring
 // =============================================================================
 
-func buildScannerOptionsFromConfig(scanCfg *config.ScannerConfig) scanner.ScanOptions {
+func buildScannerOptionsFromConfig(scanCfg *config.ScannerConfig) (scanner.ScanOptions, error) {
 	opts := scanner.DefaultOptions()
 	if scanCfg == nil {
-		return opts
+		return opts, nil
 	}
-	if len(scanCfg.Tools.Enabled) > 0 {
-		opts.Languages = append([]string(nil), scanCfg.Tools.Enabled...)
-	} else if len(scanCfg.Defaults.Languages) > 0 {
-		opts.Languages = append([]string(nil), scanCfg.Defaults.Languages...)
+	langs, excludes, err := scanCfg.ResolveScanLanguages(nil, nil)
+	if err != nil {
+		return opts, err
 	}
-	if len(scanCfg.Tools.Disabled) > 0 {
-		opts.ExcludeLanguages = append([]string(nil), scanCfg.Tools.Disabled...)
-	}
+	opts.Languages = langs
+	opts.ExcludeLanguages = excludes
 	if timeout := scanCfg.Defaults.GetTimeout(); timeout > 0 {
 		opts.Timeout = timeout
 	}
-	return opts
+	return opts, nil
 }
 
 func newBugsWatchEngine(session, projectKey, scanPath string, cooldown time.Duration, store *state.Store, verbose bool) *bugsWatchEngine {
@@ -632,7 +630,11 @@ func newBugsWatchEngine(session, projectKey, scanPath string, cooldown time.Dura
 			if err != nil {
 				return nil, err
 			}
-			result, err := s.Scan(ctx, scanPath, buildScannerOptionsFromConfig(scanCfg))
+			scanOpts, err := buildScannerOptionsFromConfig(scanCfg)
+			if err != nil {
+				return nil, err
+			}
+			result, err := s.Scan(ctx, scanPath, scanOpts)
 			if err != nil {
 				return nil, err
 			}

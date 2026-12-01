@@ -92,6 +92,9 @@ func decodeWorkObservationReplies(t *testing.T, data []byte) []workSnapshotReply
 }
 
 func TestWorkReadyCommandUsesCompleteMutexFilteredCount(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	project, source, log, initial := workObservationCommandFixture(t)
 	var output bytes.Buffer
 	err := executeWorkObservationCommand(t, context.Background(), &output,
@@ -129,6 +132,9 @@ func TestWorkReadyCommandUsesCompleteMutexFilteredCount(t *testing.T) {
 // --project`, so a snapshot never advertises work that dispatch to that
 // project would refuse (GH #283, bd-3vgvw).
 func TestWorkSnapshotCommandAppliesProjectWorkSourcePolicy(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	project, source, _, _ := workObservationCommandFixture(t)
 	rows := "{\"id\":\"a\",\"status\":\"open\",\"labels\":[\"program:lms\"]}\n" +
 		"{\"id\":\"b\",\"status\":\"open\",\"labels\":[\"program:web\"]}\n" +
@@ -199,6 +205,9 @@ func (w *workObservationCallbackWriter) Write(data []byte) (int, error) {
 }
 
 func TestWorkWatchCommandReportsSourceFailureAndResumesWithoutImplicitRefresh(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	project, source, log, initial := workObservationCommandFixture(t)
 	var warm bytes.Buffer
 	if err := executeWorkObservationCommand(t, context.Background(), &warm, "--project", project, "--limit=1"); err != nil {

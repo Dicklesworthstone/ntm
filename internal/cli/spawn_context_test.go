@@ -386,8 +386,14 @@ esac
 }
 
 func TestSpawnCommandThreadContinuation(t *testing.T) {
+	if !isIsolatedCLITestChild() {
+		t.Parallel()
+	}
 	for _, mode := range []string{"thread-only", "prompt-and-marching-orders", "authenticated", "authenticated-symlink"} {
 		t.Run(mode, func(t *testing.T) {
+			if runIsolatedCLITest(t) {
+				return
+			}
 			project, _, transportDir := setupThreadSpawnCommand(t)
 			const secret = "hunter2hunter2"
 			const token = "cached-thread-reader-token"

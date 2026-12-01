@@ -351,6 +351,9 @@ func TestNewEnsembleCheckpointStoreForSessionUsesSessionProjectDir(t *testing.T)
 }
 
 func TestRunEnsembleResumeUsesConfiguredRunProjectWhenCWDDiffers(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	env := setupIsolatedEnsembleTmuxEnv(t, nil)
 	sessionName := fmt.Sprintf("ens-resume-cwd-%d", time.Now().UnixNano())
 	t.Cleanup(func() { _ = tmux.KillSession(sessionName) })
@@ -432,6 +435,9 @@ func TestRunEnsembleResumeUsesConfiguredRunProjectWhenCWDDiffers(t *testing.T) {
 }
 
 func TestRunEnsembleResumeSkipDoneFalseIncludesCompletedModes(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	env := setupIsolatedEnsembleTmuxEnv(t, nil)
 	sessionName := fmt.Sprintf("ens-resume-all-%d", time.Now().UnixNano())
 	t.Cleanup(func() { _ = tmux.KillSession(sessionName) })
@@ -580,6 +586,9 @@ func TestRunEnsembleResume_InvalidRunIDReturnsStructuredFailure(t *testing.T) {
 }
 
 func TestRunEnsembleRerunModeUsesConfiguredRunProjectWhenCWDDiffers(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	env := setupIsolatedEnsembleTmuxEnv(t, nil)
 	sessionName := fmt.Sprintf("ens-rerun-cwd-%d", time.Now().UnixNano())
 	t.Cleanup(func() { _ = tmux.KillSession(sessionName) })
@@ -805,6 +814,9 @@ func TestLoadExportFindingsFromSession_UsesSavedOutputsWhenSessionOffline(t *tes
 }
 
 func TestRunEnsembleSynthesizeResumeUsesRunProjectForGenericSession(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	isolateSessionAgentStorageWithStateDB(t)
 	ensemble.CloseDefaultStateStore()
 	t.Cleanup(ensemble.CloseDefaultStateStore)
@@ -1327,6 +1339,9 @@ esac
 }
 
 func TestEnsembleSynthesizeCommandCapturesActiveAgentsBeforeLeadDispatch(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	session, dir := setupStandaloneCLISynthesis(t, standaloneCLIModeOutput)
 	t.Setenv("NTM_SYNTH_HOLD", "1")
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
@@ -1413,6 +1428,9 @@ func TestEnsembleSynthesizeCommandCapturesActiveAgentsBeforeLeadDispatch(t *test
 }
 
 func TestEnsembleSynthesizeCommandRefusesUnfinishedLiveOutput(t *testing.T) {
+	if !isIsolatedCLITestChild() {
+		t.Parallel()
+	}
 	for _, tc := range []struct {
 		name   string
 		output string
@@ -1421,6 +1439,9 @@ func TestEnsembleSynthesizeCommandRefusesUnfinishedLiveOutput(t *testing.T) {
 		{name: "idle with incomplete output", output: "Partial analysis with no structured result.\nclaude>\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if runIsolatedCLITest(t) {
+				return
+			}
 			session, dir := setupStandaloneCLISynthesis(t, tc.output)
 			var output bytes.Buffer
 			cmd := newEnsembleSynthesizeCmd()
@@ -1447,6 +1468,9 @@ func TestEnsembleSynthesizeCommandRefusesUnfinishedLiveOutput(t *testing.T) {
 }
 
 func TestEnsembleSynthesizeCommandCancellationDoesNotDispatch(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	session, dir := setupStandaloneCLISynthesis(t, standaloneCLIModeOutput)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()

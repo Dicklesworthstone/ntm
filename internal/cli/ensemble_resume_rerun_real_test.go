@@ -287,6 +287,9 @@ func reportContainsFinding(report *ensemble.SynthesisReport, substring string) b
 }
 
 func TestEnsembleResumeAndRerunModeRealTmux(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	logger := testutil.NewTestLogger(t, filepath.Join(t.TempDir(), "logs"))
 	env := setupIsolatedEnsembleTmuxEnv(t, logger)
 
@@ -533,32 +536,42 @@ func TestEnsembleResumeAndRerunModeRealTmux(t *testing.T) {
 }
 
 func TestEnsembleTOMLConfigKeys_AllSixAndCLIOverrides(t *testing.T) {
-	logger := testutil.NewTestLogger(t, filepath.Join(t.TempDir(), "logs"))
-
-	tomlCfg := config.Default()
-	tomlCfg.Ensemble.Synthesis.Strategy = "consensus"
-	tomlCfg.Ensemble.Synthesis.MinConfidence = 0.70
-	tomlCfg.Ensemble.Synthesis.MaxFindings = 1
-	tomlCfg.Ensemble.Synthesis.IncludeRawOutputs = true
-	tomlCfg.Ensemble.Synthesis.ConflictResolution = "drop"
-	tomlCfg.Ensemble.Budget.PerAgent = 3200
-	tomlCfg.Ensemble.Budget.Total = 24000
-	tomlCfg.Ensemble.Budget.Synthesis = 75
-	tomlCfg.Ensemble.Budget.ContextPack = 95
-
-	oldCfg := cfg
-	cfg = tomlCfg
-	t.Cleanup(func() { cfg = oldCfg })
-
-	projectDir := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(projectDir, ".ntm"), 0o755); err != nil {
-		t.Fatalf("mkdir .ntm: %v", err)
+	if !isIsolatedCLITestChild() {
+		t.Parallel()
 	}
-	if err := os.WriteFile(filepath.Join(projectDir, "README.md"), []byte(strings.Repeat("ensemble context line for token cap verification\n", 80)), 0o644); err != nil {
-		t.Fatalf("write README.md: %v", err)
+	var logger *testutil.TestLogger
+	var projectDir string
+	if isIsolatedCLITestChild() {
+		logger = testutil.NewTestLogger(t, filepath.Join(t.TempDir(), "logs"))
+
+		tomlCfg := config.Default()
+		tomlCfg.Ensemble.Synthesis.Strategy = "consensus"
+		tomlCfg.Ensemble.Synthesis.MinConfidence = 0.70
+		tomlCfg.Ensemble.Synthesis.MaxFindings = 1
+		tomlCfg.Ensemble.Synthesis.IncludeRawOutputs = true
+		tomlCfg.Ensemble.Synthesis.ConflictResolution = "drop"
+		tomlCfg.Ensemble.Budget.PerAgent = 3200
+		tomlCfg.Ensemble.Budget.Total = 24000
+		tomlCfg.Ensemble.Budget.Synthesis = 75
+		tomlCfg.Ensemble.Budget.ContextPack = 95
+
+		oldCfg := cfg
+		cfg = tomlCfg
+		t.Cleanup(func() { cfg = oldCfg })
+
+		projectDir = t.TempDir()
+		if err := os.MkdirAll(filepath.Join(projectDir, ".ntm"), 0o755); err != nil {
+			t.Fatalf("mkdir .ntm: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(projectDir, "README.md"), []byte(strings.Repeat("ensemble context line for token cap verification\n", 80)), 0o644); err != nil {
+			t.Fatalf("write README.md: %v", err)
+		}
 	}
 
 	t.Run("SpawnDryRun_InheritsAllSixTOMLKeysAndCLIOverrides", func(t *testing.T) {
+		if runIsolatedCLITest(t) {
+			return
+		}
 		stdoutTOML, err := executeEnsembleCLICmd(
 			t,
 			"ensemble", "spawn", "cfg-dryrun-toml",
@@ -643,6 +656,9 @@ func TestEnsembleTOMLConfigKeys_AllSixAndCLIOverrides(t *testing.T) {
 	})
 
 	t.Run("Estimate_InheritsBudgetReservesAndCLIOverrides", func(t *testing.T) {
+		if runIsolatedCLITest(t) {
+			return
+		}
 		t.Chdir(projectDir)
 		estTOMLOut, err := executeEnsembleCLICmd(
 			t,
@@ -688,6 +704,9 @@ func TestEnsembleTOMLConfigKeys_AllSixAndCLIOverrides(t *testing.T) {
 	})
 
 	t.Run("SynthesizeAndContextPack_EnforcesAllSixTOMLKeysAndCLIOverrides", func(t *testing.T) {
+		if runIsolatedCLITest(t) {
+			return
+		}
 		isolateSessionAgentStorageWithStateDB(t)
 		ensemble.CloseDefaultStateStore()
 		t.Cleanup(ensemble.CloseDefaultStateStore)

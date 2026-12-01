@@ -967,11 +967,17 @@ func TestApplyModelCommands_GrokRoundTrip(t *testing.T) {
 }
 
 func TestSessionsRecoveryCommandPreflightsLongCommandBeforeForce(t *testing.T) {
+	if !isIsolatedCLITestChild() {
+		t.Parallel()
+	}
 	longArg := strings.Repeat("y", tmux.MaxTypedLaunchCommandBytes+256)
 	longCmd := "codex --model long --custom=" + longArg
 
 	for _, command := range []string{"restore", "resume"} {
 		t.Run(command+"/preflight_failure_protects_live_session", func(t *testing.T) {
+			if runIsolatedCLITest(t) {
+				return
+			}
 			logPath := sessionRecoveryCommandFixture(t)
 			t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "missing-tmp"))
 			state := &session.SessionState{
@@ -1013,6 +1019,9 @@ func TestSessionsRecoveryCommandPreflightsLongCommandBeforeForce(t *testing.T) {
 		})
 
 		t.Run(command+"/private_handoff_succeeds", func(t *testing.T) {
+			if runIsolatedCLITest(t) {
+				return
+			}
 			logPath := sessionRecoveryCommandFixture(t)
 			cliDir := os.Getenv("NTM_SESSION_CLI_DIR")
 			tmpBase := t.TempDir()

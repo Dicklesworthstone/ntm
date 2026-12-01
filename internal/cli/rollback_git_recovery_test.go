@@ -87,6 +87,9 @@ func rollbackProbeOutput(t *testing.T, run func() error) (string, error) {
 }
 
 func TestRollbackCorruptPatchNeverReportsSuccess(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	root, cp := rollbackProbe(t)
 	path := filepath.Join(checkpoint.NewStorage().CheckpointDir(cp.SessionName, cp.ID), checkpoint.GitPatchFile)
 	if err := os.WriteFile(path, []byte("corrupt\n"), 0600); err != nil {
@@ -100,6 +103,9 @@ func TestRollbackCorruptPatchNeverReportsSuccess(t *testing.T) {
 }
 
 func TestRollbackApplyFailurePreservesStashAndReturnsError(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	root, cp := rollbackProbe(t)
 	hook := filepath.Join(root, ".git", "hooks", "post-checkout")
 	if err := os.WriteFile(hook, []byte("#!/bin/sh\nprintf 'concurrent write\\n' > tracked.txt\n"), 0755); err != nil {
@@ -112,6 +118,9 @@ func TestRollbackApplyFailurePreservesStashAndReturnsError(t *testing.T) {
 }
 
 func TestRollbackJSONEmitsSingleValidJSONDocument(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	root, cp := rollbackProbe(t)
 	if err := os.WriteFile(filepath.Join(root, "tracked.txt"), []byte("dirty-before-rollback\n"), 0644); err != nil {
 		t.Fatal(err)
@@ -146,6 +155,9 @@ func TestRollbackJSONEmitsSingleValidJSONDocument(t *testing.T) {
 }
 
 func TestRollbackCheckoutRefusesToOverwriteIgnoredWork(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	root, cp := rollbackProbe(t)
 	rollbackProbeGit(t, root, "update-index", "--force-remove", "tracked.txt")
 	if err := os.WriteFile(filepath.Join(root, ".gitignore"), []byte("tracked.txt\n"), 0644); err != nil {

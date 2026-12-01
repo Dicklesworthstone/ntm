@@ -15,6 +15,9 @@ import (
 )
 
 func TestForceReleaseCommandUsesSessionProjectPolicy(t *testing.T) {
+	if !isIsolatedCLITestChild() {
+		t.Parallel()
+	}
 	for _, test := range []struct {
 		name       string
 		cwdPolicy  string
@@ -32,9 +35,12 @@ func TestForceReleaseCommandUsesSessionProjectPolicy(t *testing.T) {
 		{name: "home permission retains precedence", cwdPolicy: "never", project: "never", homePolicy: "auto"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			if runIsolatedCLITest(t) {
+				return
+			}
 			resetFlags()
 			t.Cleanup(resetFlags)
-			isolateSessionAgentStorage(t)
+			isolateSessionAgentStorageWithStateDB(t)
 			isolateOverseerSessionProbe(t)
 			projectsBase := canonicalTempDir(t)
 			const session = "policy-session"
@@ -137,6 +143,9 @@ func TestForceReleaseGatePolicyModesNeedNoApprovalStore(t *testing.T) {
 // store and Agent Mail HTTP adapter. The shared gate's failure/race matrix is
 // covered in internal/approval; this proves CLI flags reach that gate.
 func TestRunForceReleaseApprovalLifecycle(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	resetFlags()
 	isolateSessionAgentStorage(t)
 	isolateOverseerSessionProbe(t)
@@ -164,6 +173,7 @@ func TestRunForceReleaseApprovalLifecycle(t *testing.T) {
 	t.Setenv("SLB_SESSION_ID", "")
 	t.Setenv("AGENT_NAME", "")
 	t.Setenv("NTM_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+	seedCLIStateDB(t, "")
 	// Never invoke a developer's external SLB/tmux binary from this fixture.
 	t.Setenv("PATH", t.TempDir())
 	t.Chdir(canonicalTempDir(t))

@@ -9,6 +9,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -701,4 +702,30 @@ func TestBugsWatchCommandRequiresPushRoutingOrForce(t *testing.T) {
 		t.Fatalf("watch without push_routing should refuse politely, got %v", err)
 	}
 	t.Logf("gate error: %v", err)
+}
+
+func TestBuildScannerOptionsFromConfigDelegatesToResolveScanLanguages(t *testing.T) {
+	t.Parallel()
+
+	scanCfg := config.DefaultScannerConfig()
+	scanCfg.Defaults.Languages = []string{"go"}
+	scanCfg.Tools.Enabled = []string{"go", "python"}
+	scanCfg.Tools.Disabled = []string{"rust, js"}
+	opts, err := buildScannerOptionsFromConfig(&scanCfg)
+	if err != nil {
+		t.Fatalf("buildScannerOptionsFromConfig: %v", err)
+	}
+	if len(opts.Languages) != 1 || opts.Languages[0] != "go" {
+		t.Fatalf("opts.Languages = %v, want [go] (Defaults.Languages precedence)", opts.Languages)
+	}
+	if len(opts.ExcludeLanguages) != 2 || opts.ExcludeLanguages[0] != "rust" || opts.ExcludeLanguages[1] != "js" {
+		t.Fatalf("opts.ExcludeLanguages = %v, want [rust js]", opts.ExcludeLanguages)
+	}
+
+	blockedCfg := config.DefaultScannerConfig()
+	blockedCfg.Defaults.Languages = []string{"rust"}
+	blockedCfg.Tools.Disabled = []string{"rust,js"}
+	if _, err := buildScannerOptionsFromConfig(&blockedCfg); !errors.Is(err, config.ErrAllScanLanguagesDisabled) {
+		t.Fatalf("all-disabled config err = %v, want ErrAllScanLanguagesDisabled", err)
+	}
 }

@@ -351,8 +351,14 @@ esac
 }
 
 func TestSendCASSCommandRespectsSelectedPaneCapacity(t *testing.T) {
+	if !isIsolatedCLITestChild() {
+		t.Parallel()
+	}
 	for _, mode := range []string{"cool-selected", "hot-selected", "shared-broadcast", "quota-unknown"} {
 		t.Run(mode, func(t *testing.T) {
+			if runIsolatedCLITest(t) {
+				return
+			}
 			projectRoot, tmuxLog, cassDir := sendCASSCapacityFixture(t, "")
 			var args []string
 			wantDelivered, skip := 1, false
@@ -404,10 +410,16 @@ func TestSendCASSCommandRespectsSelectedPaneCapacity(t *testing.T) {
 }
 
 func TestSendCASSCommandCapacityMeasurementLifecycle(t *testing.T) {
-	oldUsageTimeout := ntmctx.MaxPaneContextUsageTimeout
-	t.Cleanup(func() { ntmctx.MaxPaneContextUsageTimeout = oldUsageTimeout })
+	if !isIsolatedCLITestChild() {
+		t.Parallel()
+	}
 	for _, mode := range []string{"cancel", "deadline", "optional-probe-timeout"} {
 		t.Run(mode, func(t *testing.T) {
+			if runIsolatedCLITest(t) {
+				return
+			}
+			oldUsageTimeout := ntmctx.MaxPaneContextUsageTimeout
+			t.Cleanup(func() { ntmctx.MaxPaneContextUsageTimeout = oldUsageTimeout })
 			if mode == "optional-probe-timeout" {
 				ntmctx.MaxPaneContextUsageTimeout = 80 * time.Millisecond
 			} else {
@@ -483,8 +495,14 @@ func TestSendCASSCommandCapacityMeasurementLifecycle(t *testing.T) {
 }
 
 func TestSendCASSCommandUsesTargetProjectFromDifferentWorkspace(t *testing.T) {
+	if !isIsolatedCLITestChild() {
+		t.Parallel()
+	}
 	for _, mode := range []string{"target-project", "preference-disabled", "unavailable-project"} {
 		t.Run(mode, func(t *testing.T) {
+			if runIsolatedCLITest(t) {
+				return
+			}
 			projectRoot, _, cassDir := sendCASSCommandFixture(t, "")
 			// The caller has the same directory basename, but is a different
 			// project. That cannot become CASS's authoritative workspace.
@@ -540,8 +558,14 @@ esac
 }
 
 func TestSendCASSCommandStopsRetrievalWithoutDelivery(t *testing.T) {
+	if !isIsolatedCLITestChild() {
+		t.Parallel()
+	}
 	for _, mode := range []string{"cancel", "deadline"} {
 		t.Run(mode, func(t *testing.T) {
+			if runIsolatedCLITest(t) {
+				return
+			}
 			_, tmuxLog, cassDir := sendCASSCommandFixture(t, "wait")
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
@@ -602,6 +626,9 @@ func TestSendCASSCommandStopsRetrievalWithoutDelivery(t *testing.T) {
 }
 
 func TestSendCASSCommandLookupTimeoutStillDeliversOriginalTask(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	_, tmuxLog, _ := sendCASSCommandFixture(t, "wait")
 	cfg.CASS.Timeout = 1
 	result, err := runCASSFixtureSend(t, t.Context())

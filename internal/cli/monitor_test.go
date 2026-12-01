@@ -22,6 +22,7 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/state"
 	statuspkg "github.com/Dicklesworthstone/ntm/internal/status"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
+	"github.com/Dicklesworthstone/ntm/tests/testutil"
 )
 
 type recordingAccountRotationRunner struct {
@@ -47,6 +48,9 @@ func TestAccountRotationSessionIdentityRejectsMalformedEvidence(t *testing.T) {
 }
 
 func TestAccountRotationMonitorRealTmux(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	bin, err := exec.LookPath("tmux")
 	if err != nil {
 		t.Skip("real tmux unavailable")
@@ -56,7 +60,7 @@ func TestAccountRotationMonitorRealTmux(t *testing.T) {
 	// any operator sessions. A spare session keeps the server PID unchanged
 	// while the monitored name is replaced.
 	wrapper := filepath.Join(dir, "tmux")
-	socket := filepath.Join(dir, "socket")
+	socket := filepath.Join(testutil.ShortTmuxTempDir(t), "socket")
 	if err := os.WriteFile(wrapper, []byte("#!/bin/sh\nexec "+tmux.ShellQuote(bin)+" -S "+tmux.ShellQuote(socket)+" -f /dev/null \"$@\"\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -166,6 +170,7 @@ func accountRotationMonitorFixture(t *testing.T) (*resilience.SpawnManifest, str
 // so it records the timeline `ntm timeline` reads. Each observation's state
 // changes become timeline events until the monitor stops.
 func TestRecordSessionTimelineRecordsObservedTransitions(t *testing.T) {
+	t.Parallel()
 	session := fmt.Sprintf("tlrec_%d", time.Now().UnixNano())
 	pane := tmux.Pane{ID: "%7", Title: session + "__cod_1", Type: tmux.AgentCodex}
 	states := []statuspkg.AgentState{statuspkg.StateWorking, statuspkg.StateWorking, statuspkg.StateIdle}
@@ -619,7 +624,8 @@ func TestMonitorAttentionRetriesOriginalIdleAfterStateChanges(t *testing.T) {
 					}
 					if code != 0 || response.WakeReason != "attention" || response.TriggerEvent == nil ||
 						response.TriggerEvent.Type != robot.EventTypeAgentIdle || response.TriggerEvent.Session != "pending-idle" ||
-						response.TriggerEvent.Ts != original.Ts.UTC().Format(time.RFC3339Nano) || response.TriggerEvent.DedupKey != original.DedupKey {
+						response.TriggerEvent.Ts != original.Ts.UTC().Format(time.RFC3339Nano) ||
+						response.TriggerEvent.Details["attention_item_key"] != "dedup:"+original.DedupKey {
 						t.Fatalf("profile=%s session=%q: durable retry did not wake tending: code=%d output=%s", profile, session, code, raw)
 					}
 				}
@@ -629,6 +635,9 @@ func TestMonitorAttentionRetriesOriginalIdleAfterStateChanges(t *testing.T) {
 }
 
 func TestMonitorAttentionCanceledRetryPreservesPendingIdle(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	store, feed, _ := monitorFailingAttentionTestFeed(t)
 	current := monitorAttentionObservation("test", statuspkg.StateWorking)
 	reads := 0
@@ -661,6 +670,9 @@ func TestMonitorAttentionCanceledRetryPreservesPendingIdle(t *testing.T) {
 }
 
 func TestMonitorAttentionPartialBatchRetriesInOrderWithoutUnboundedIntake(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	store, _, _ := monitorFailingAttentionTestFeed(t)
 	sample := func(agentState statuspkg.AgentState) statuspkg.SessionObservation {
 		observation := monitorAttentionObservation("batch", agentState)
@@ -748,6 +760,9 @@ func TestMonitorAttentionPartialBatchRetriesInOrderWithoutUnboundedIntake(t *tes
 }
 
 func TestMonitorAttentionObservesTrackerDespitePaneCaptureFailure(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	feed := monitorAttentionTestFeed(t)
 	project := t.TempDir()
 	trackerDir := filepath.Join(project, ".beads")
@@ -777,6 +792,9 @@ func TestMonitorAttentionObservesTrackerDespitePaneCaptureFailure(t *testing.T) 
 }
 
 func TestAccountRotationMonitorStopJoinsInFlightRecovery(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	manifest, _ := accountRotationMonitorFixture(t)
 	if err := resilience.SaveManifest(manifest); err != nil {
 		t.Fatal(err)

@@ -354,6 +354,9 @@ func TestRecoveryPromptKeepsTransferUncertaintyAheadOfCompensation(t *testing.T)
 }
 
 func TestBuildRecoveryContextPreservesTimedOutTransferReceipt(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("XDG_DATA_HOME", t.TempDir())

@@ -39,6 +39,9 @@ func TestLevelShowDisplaysCurrentTier(t *testing.T) {
 // recorded usage. The post-run hook now records each successful interactive
 // command, counting spawn/create/quick as sessions and send as prompts.
 func TestRecordProficiencyUsageFeedsLevelStats(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	setupTestProficiency(t)
 	for _, command := range []string{"spawn", "send", "send", "status", "mail send"} {
 		recordProficiencyUsage(command)
@@ -430,6 +433,9 @@ func TestLevelCorruptedConfig(t *testing.T) {
 }
 
 func TestLevelShowDisplaysUniqueCommandsAndHistory(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	setupTestProficiency(t)
 
 	for _, command := range []string{"spawn", "send", "status"} {

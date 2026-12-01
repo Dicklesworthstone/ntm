@@ -53,6 +53,9 @@ func execAttentionCLI(t *testing.T, args ...string) (string, error) {
 }
 
 func TestAttentionCLIListSessionIncludesVerifiedProjectEvents(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	t.Setenv("NTM_CONFIG", "")
 	store, sessionCursor := seedTestAttentionStore(t)
 	project, otherProject := t.TempDir(), t.TempDir()

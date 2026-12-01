@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -31,12 +32,12 @@ import (
 // tmux transport. The default coordinator policy requires manual confirmation;
 // successful JSON must correspond to a submitted operation, not dequeuing it.
 func TestContextConfirmCommandExecutesPersistedChoice(t *testing.T) {
-	// recover-accept inspects the whole pending store expecting exactly 1 entry;
-	// compact and cross-session call server-wide `list-panes -a` and probe every
-	// Claude pane's current path via `display-message` (which would log into
-	// sibling subtests' command logs if run concurrently). Run those 3 modes
-	// sequentially with isolated stores, then run the session-scoped modes
-	// concurrently via the keyed tmux fixture.
+	if !isIsolatedCLITestChild() {
+		t.Parallel()
+	}
+	// Each mode runs in its own isolated child process so server-wide probes
+	// and package-global state never collide while every subtest runs in
+	// parallel across cores.
 	runSingleMode := func(t *testing.T, mode string, parallel bool, sharedRoot string, idx int) {
 		t.Helper()
 		recovery := strings.HasPrefix(mode, "recover-")
@@ -433,47 +434,59 @@ func TestContextConfirmCommandExecutesPersistedChoice(t *testing.T) {
 	}
 
 	for _, seqMode := range []string{"recover-accept", "compact", "cross-session"} {
+		seqMode := seqMode
 		t.Run(seqMode, func(t *testing.T) {
+			if runIsolatedCLITest(t) {
+				return
+			}
 			runSingleMode(t, seqMode, false, "", 0)
 		})
 	}
 
-	sharedRoot := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(sharedRoot, "by-target"), 0700); err != nil {
-		t.Fatal(err)
+	var sharedRoot string
+	targetName := os.Getenv(isolatedCLITestTargetEnv)
+	needsKeyedSetup := isIsolatedCLITestChild() &&
+		!strings.HasSuffix(targetName, "/recover-accept") &&
+		!strings.HasSuffix(targetName, "/compact") &&
+		!strings.HasSuffix(targetName, "/cross-session")
+	if needsKeyedSetup {
+		sharedRoot = t.TempDir()
+		if err := os.MkdirAll(filepath.Join(sharedRoot, "by-target"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(sharedRoot, "cases"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("HOME", sharedRoot)
+		t.Setenv("XDG_CONFIG_HOME", filepath.Join(sharedRoot, "config"))
+		t.Setenv("XDG_DATA_HOME", filepath.Join(sharedRoot, "data"))
+		t.Setenv("NTM_CONFIRM_CASES_ROOT", sharedRoot)
+		keyedStub := filepath.Join(sharedRoot, "tmux")
+		if err := os.WriteFile(keyedStub, []byte(contextConfirmKeyedTmuxFixture), 0700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("NTM_TMUX_BINARY", keyedStub)
+		oldCfg, oldJSON, oldClient := cfg, jsonOutput, tmux.DefaultClient
+		oldStore, oldHistory := ctxmon.DefaultPendingRotationStore, ctxmon.DefaultRotationHistoryStore
+		oldRotDelay := ctxmon.MaxRotationDelay
+		fastClient := tmux.NewClient("")
+		fastClient.MaxSendDelay = 1 * time.Millisecond
+		cfg, jsonOutput, tmux.DefaultClient = config.Default(), true, fastClient
+		ctxmon.MaxRotationDelay = 1 * time.Millisecond
+		if cfg.Rotation.AutoConfirm {
+			t.Fatal("fixture must exercise manual confirmation with default auto-confirm disabled")
+		}
+		if !cfg.ContextRotation.TryCompactFirst {
+			t.Fatal("fixture must preserve the default automatic compaction preference")
+		}
+		ctxmon.DefaultPendingRotationStore = ctxmon.NewPendingRotationStoreWithPath(filepath.Join(sharedRoot, "pending.jsonl"))
+		ctxmon.DefaultRotationHistoryStore = ctxmon.NewRotationHistoryStore()
+		t.Cleanup(func() {
+			cfg, jsonOutput, tmux.DefaultClient = oldCfg, oldJSON, oldClient
+			ctxmon.DefaultPendingRotationStore, ctxmon.DefaultRotationHistoryStore = oldStore, oldHistory
+			ctxmon.MaxRotationDelay = oldRotDelay
+		})
 	}
-	if err := os.MkdirAll(filepath.Join(sharedRoot, "cases"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("HOME", sharedRoot)
-	t.Setenv("XDG_CONFIG_HOME", filepath.Join(sharedRoot, "config"))
-	t.Setenv("XDG_DATA_HOME", filepath.Join(sharedRoot, "data"))
-	t.Setenv("NTM_CONFIRM_CASES_ROOT", sharedRoot)
-	keyedStub := filepath.Join(sharedRoot, "tmux")
-	if err := os.WriteFile(keyedStub, []byte(contextConfirmKeyedTmuxFixture), 0700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("NTM_TMUX_BINARY", keyedStub)
-	oldCfg, oldJSON, oldClient := cfg, jsonOutput, tmux.DefaultClient
-	oldStore, oldHistory := ctxmon.DefaultPendingRotationStore, ctxmon.DefaultRotationHistoryStore
-	oldRotDelay := ctxmon.MaxRotationDelay
-	fastClient := tmux.NewClient("")
-	fastClient.MaxSendDelay = 1 * time.Millisecond
-	cfg, jsonOutput, tmux.DefaultClient = config.Default(), true, fastClient
-	ctxmon.MaxRotationDelay = 1 * time.Millisecond
-	if cfg.Rotation.AutoConfirm {
-		t.Fatal("fixture must exercise manual confirmation with default auto-confirm disabled")
-	}
-	if !cfg.ContextRotation.TryCompactFirst {
-		t.Fatal("fixture must preserve the default automatic compaction preference")
-	}
-	ctxmon.DefaultPendingRotationStore = ctxmon.NewPendingRotationStoreWithPath(filepath.Join(sharedRoot, "pending.jsonl"))
-	ctxmon.DefaultRotationHistoryStore = ctxmon.NewRotationHistoryStore()
-	t.Cleanup(func() {
-		cfg, jsonOutput, tmux.DefaultClient = oldCfg, oldJSON, oldClient
-		ctxmon.DefaultPendingRotationStore, ctxmon.DefaultRotationHistoryStore = oldStore, oldHistory
-		ctxmon.MaxRotationDelay = oldRotDelay
-	})
 
 	parallelModes := []string{
 		"rotate", "rotate-assigned", "rotate-unregistered", "manifest-race", "handoff-unknown",
@@ -484,7 +497,9 @@ func TestContextConfirmCommandExecutesPersistedChoice(t *testing.T) {
 	for i, mode := range parallelModes {
 		i, mode := i, mode
 		t.Run(mode, func(t *testing.T) {
-			t.Parallel()
+			if runIsolatedCLITest(t) {
+				return
+			}
 			runSingleMode(t, mode, true, sharedRoot, i)
 		})
 	}
@@ -728,36 +743,42 @@ func TestContextConfirmCommandUsesBoundTranscriptSummary(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("Claude session records require Linux process start-time verification")
 	}
-	sharedRoot := t.TempDir()
-	for _, sub := range []string{"cases", "by-target"} {
-		if err := os.MkdirAll(filepath.Join(sharedRoot, sub), 0700); err != nil {
+	if !isIsolatedCLITestChild() {
+		t.Parallel()
+	}
+	var sharedRoot string
+	if isIsolatedCLITestChild() {
+		sharedRoot = t.TempDir()
+		for _, sub := range []string{"cases", "by-target"} {
+			if err := os.MkdirAll(filepath.Join(sharedRoot, sub), 0700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		t.Setenv("HOME", sharedRoot)
+		t.Setenv("XDG_CONFIG_HOME", filepath.Join(sharedRoot, "config"))
+		t.Setenv("XDG_DATA_HOME", filepath.Join(sharedRoot, "data"))
+		t.Setenv("NTM_CONFIRM_CASES_ROOT", sharedRoot)
+		keyedStub := filepath.Join(sharedRoot, "tmux")
+		if err := os.WriteFile(keyedStub, []byte(contextConfirmKeyedTmuxFixture), 0700); err != nil {
 			t.Fatal(err)
 		}
-	}
-	t.Setenv("HOME", sharedRoot)
-	t.Setenv("XDG_CONFIG_HOME", filepath.Join(sharedRoot, "config"))
-	t.Setenv("XDG_DATA_HOME", filepath.Join(sharedRoot, "data"))
-	t.Setenv("NTM_CONFIRM_CASES_ROOT", sharedRoot)
-	keyedStub := filepath.Join(sharedRoot, "tmux")
-	if err := os.WriteFile(keyedStub, []byte(contextConfirmKeyedTmuxFixture), 0700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("NTM_TMUX_BINARY", keyedStub)
+		t.Setenv("NTM_TMUX_BINARY", keyedStub)
 
-	oldCfg, oldJSON, oldClient := cfg, jsonOutput, tmux.DefaultClient
-	oldStore, oldHistory := ctxmon.DefaultPendingRotationStore, ctxmon.DefaultRotationHistoryStore
-	oldDelay := ctxmon.MaxRotationDelay
-	fastClient := tmux.NewClient("")
-	fastClient.MaxSendDelay = 1 * time.Millisecond
-	cfg, jsonOutput, tmux.DefaultClient = config.Default(), true, fastClient
-	ctxmon.MaxRotationDelay = 1 * time.Millisecond
-	ctxmon.DefaultPendingRotationStore = ctxmon.NewPendingRotationStoreWithPath(filepath.Join(sharedRoot, "pending.jsonl"))
-	ctxmon.DefaultRotationHistoryStore = ctxmon.NewRotationHistoryStore()
-	t.Cleanup(func() {
-		cfg, jsonOutput, tmux.DefaultClient = oldCfg, oldJSON, oldClient
-		ctxmon.DefaultPendingRotationStore, ctxmon.DefaultRotationHistoryStore = oldStore, oldHistory
-		ctxmon.MaxRotationDelay = oldDelay
-	})
+		oldCfg, oldJSON, oldClient := cfg, jsonOutput, tmux.DefaultClient
+		oldStore, oldHistory := ctxmon.DefaultPendingRotationStore, ctxmon.DefaultRotationHistoryStore
+		oldDelay := ctxmon.MaxRotationDelay
+		fastClient := tmux.NewClient("")
+		fastClient.MaxSendDelay = 1 * time.Millisecond
+		cfg, jsonOutput, tmux.DefaultClient = config.Default(), true, fastClient
+		ctxmon.MaxRotationDelay = 1 * time.Millisecond
+		ctxmon.DefaultPendingRotationStore = ctxmon.NewPendingRotationStoreWithPath(filepath.Join(sharedRoot, "pending.jsonl"))
+		ctxmon.DefaultRotationHistoryStore = ctxmon.NewRotationHistoryStore()
+		t.Cleanup(func() {
+			cfg, jsonOutput, tmux.DefaultClient = oldCfg, oldJSON, oldClient
+			ctxmon.DefaultPendingRotationStore, ctxmon.DefaultRotationHistoryStore = oldStore, oldHistory
+			ctxmon.MaxRotationDelay = oldDelay
+		})
+	}
 
 	cases := []struct {
 		name      string
@@ -773,7 +794,9 @@ func TestContextConfirmCommandUsesBoundTranscriptSummary(t *testing.T) {
 	for idx, tc := range cases {
 		idx, tc := idx, tc
 		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
+			if runIsolatedCLITest(t) {
+				return
+			}
 			oldNum := 50 + idx*2
 			newNum := oldNum + 1
 			oldNumStr := strconv.Itoa(oldNum)
@@ -798,13 +821,23 @@ func TestContextConfirmCommandUsesBoundTranscriptSummary(t *testing.T) {
 			process := exec.Command(os.Args[0], "-test.run=^TestContextConfirmTranscriptAgentProcess$")
 			process.Args[0] = "claude"
 			process.Env = append(os.Environ(), "NTM_CONFIRM_AGENT_HELPER=1")
-			if err := process.Start(); err != nil {
-				t.Fatal(err)
+			readyPipe, pipeErr := process.StdoutPipe()
+			if pipeErr != nil {
+				t.Fatal(pipeErr)
+			}
+			if startErr := process.Start(); startErr != nil {
+				t.Fatal(startErr)
 			}
 			t.Cleanup(func() {
 				_ = process.Process.Kill()
 				_ = process.Wait()
 			})
+			// Wait until the helper finishes execve/create_elf_tables and enters
+			// Go user code so /proc/<pid>/cmdline is guaranteed populated under load.
+			var readyBuf [1]byte
+			if _, readErr := io.ReadFull(readyPipe, readyBuf[:]); readErr != nil {
+				t.Fatalf("wait for transcript agent helper readiness: %v", readErr)
+			}
 			pid := process.Process.Pid
 			if tc.bound {
 				stat, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
@@ -954,6 +987,8 @@ func TestContextConfirmTranscriptAgentProcess(t *testing.T) {
 	if os.Getenv("NTM_CONFIRM_AGENT_HELPER") != "1" {
 		return
 	}
+	// Signal readiness so the parent observes a fully exec'd /proc/<pid>/cmdline.
+	_, _ = os.Stdout.WriteString("R")
 	// The parent owns this subprocess and stops it after the public CLI check.
 	// Its argv and live /proc start time provide the real provider binding.
 	time.Sleep(time.Minute)

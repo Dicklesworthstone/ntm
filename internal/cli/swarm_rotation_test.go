@@ -56,6 +56,9 @@ func swarmRotationCommandFixture(t *testing.T) (string, string, *[]resilience.Sp
 }
 
 func TestSwarmAccountRotationJSONRequiresConfirmedResidentReceipts(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	project, dir, requests := swarmRotationCommandFixture(t)
 	cfg.Agents.Claude = "claude --model 'saved-opus' --effort high"
 	cfg.Agents.Codex = "codex -m 'saved-codex' -c model_reasoning_effort=high"
@@ -99,6 +102,9 @@ func TestSwarmAccountRotationJSONRequiresConfirmedResidentReceipts(t *testing.T)
 }
 
 func TestSwarmAccountRotationWaitsForNewPaneStartup(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	project, _, requests := swarmRotationCommandFixture(t)
 	t.Setenv("NTM_SWARM_STARTING", "1")
 	out, err := executeSwarmCommandJSON(t, context.Background(), "--projects", project, "--auto-rotate-accounts", "--force-global-auth-clobber")
@@ -108,8 +114,14 @@ func TestSwarmAccountRotationWaitsForNewPaneStartup(t *testing.T) {
 }
 
 func TestSwarmAccountRotationPreservesSafetyIntegrations(t *testing.T) {
+	if !isIsolatedCLITestChild() {
+		t.Parallel()
+	}
 	for _, integration := range []string{"policy", "rch", "both", "custom"} {
 		t.Run(integration, func(t *testing.T) {
+			if runIsolatedCLITest(t) {
+				return
+			}
 			project, dir, requests := swarmRotationCommandFixture(t)
 			cfg.Swarm.Tier3Allocation = config.AllocationSpec{CC: 1}
 			cfg.Safety.ClaudePolicyHook = integration != "rch"
@@ -158,6 +170,9 @@ func TestSwarmAccountRotationPreservesSafetyIntegrations(t *testing.T) {
 }
 
 func TestSwarmAccountRotationReportsPartialMonitorStartup(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	project, _, _ := swarmRotationCommandFixture(t)
 	swarmStartSessionMonitor = func(ctx context.Context, req resilience.SpawnMonitorRequest) (*resilience.SpawnMonitorResult, error) {
 		if req.Session == "cc_agents_1" {
@@ -176,6 +191,9 @@ func TestSwarmAccountRotationReportsPartialMonitorStartup(t *testing.T) {
 }
 
 func TestSwarmAccountRotationNeverReportsUnacknowledgedStart(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	project, _, _ := swarmRotationCommandFixture(t)
 	swarmStartSessionMonitor = func(context.Context, resilience.SpawnMonitorRequest) (*resilience.SpawnMonitorResult, error) {
 		return &resilience.SpawnMonitorResult{MonitorPID: 88}, nil
@@ -239,6 +257,9 @@ func TestSwarmAccountRotationPreflightPreventsSideEffects(t *testing.T) {
 }
 
 func TestSwarmAccountRotationHonorsProviderRestrictionAndFailedLaunch(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	project, _, requests := swarmRotationCommandFixture(t)
 	cfg.Integrations.CAAM.FailoverProviders = []string{"claude"}
 	out, err := executeSwarmCommandJSON(t, context.Background(), "--projects", project, "--auto-rotate-accounts", "--force-global-auth-clobber")
@@ -248,6 +269,9 @@ func TestSwarmAccountRotationHonorsProviderRestrictionAndFailedLaunch(t *testing
 }
 
 func TestSwarmAccountRotationDoesNotMonitorFailedPane(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	project, _, requests := swarmRotationCommandFixture(t)
 	t.Setenv("NTM_SWARM_FAIL_METADATA", "%42")
 	out, err := executeSwarmCommandJSON(t, context.Background(), "--projects", project, "--auto-rotate-accounts", "--force-global-auth-clobber")
@@ -271,6 +295,9 @@ func TestSwarmAccountRotationPreviewDoesNotProbeOrStart(t *testing.T) {
 }
 
 func TestSwarmAccountRotationRequiresExplicitCodexGlobalConsent(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	project, _, requests := swarmRotationCommandFixture(t)
 	out, err := executeSwarmCommandJSON(t, context.Background(), "--projects", project, "--auto-rotate-accounts")
 	if err != nil || !out.Success || out.AccountRotation == nil || out.AccountRotation.EligiblePanes != 1 || len(*requests) != 1 || (*requests)[0].Session != "cc_agents_1" {
@@ -337,6 +364,9 @@ func TestSwarmStopQuiescesResidentMonitorsBeforeAgentShutdown(t *testing.T) {
 }
 
 func TestSwarmRemoteStatusAndStopLeaveLocalResidentsAlone(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	_, dir := swarmCommandFixture(t)
 	t.Setenv("NTM_SWARM_EXISTING", "1")
 	t.Setenv("XDG_DATA_HOME", t.TempDir())

@@ -30,6 +30,9 @@ func withTestApprovalStore(t *testing.T) string {
 }
 
 func TestApproveListExpiredAndExpireCmd(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("NTM_USER", "ops-reviewer")
 	dbPath := withTestApprovalStore(t)
@@ -148,6 +151,9 @@ func TestApproveListExpiredAndExpireCmd(t *testing.T) {
 }
 
 func TestApproveAndDenyPersistDurableStateAudit(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("NTM_USER", "alice-approver")
 	dbPath := withTestApprovalStore(t)

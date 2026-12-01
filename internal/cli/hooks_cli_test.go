@@ -66,6 +66,9 @@ func execHooksCLI(t *testing.T, asJSON bool, args ...string) (string, error) {
 }
 
 func TestHooksCLIInstallStatusUninstallAllFiveTypes(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	installHelp := newHooksInstallCmd().Long
 	for _, hookName := range []string{"pre-commit", "pre-push", "commit-msg", "post-commit", "post-checkout"} {
 		if !strings.Contains(installHelp, hookName) {
@@ -122,6 +125,9 @@ func TestHooksCLIInstallStatusUninstallAllFiveTypes(t *testing.T) {
 }
 
 func TestHooksCLIRunAllManagedHooksHumanAndJSON(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	repo := initCLITestGitRepo(t)
 	t.Chdir(repo)
 

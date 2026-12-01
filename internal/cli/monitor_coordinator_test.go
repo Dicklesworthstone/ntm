@@ -140,6 +140,9 @@ func runCoordinatorStatusJSON(t *testing.T, session string) coordinatorRuntimeVi
 // sends mail, or reserves new files, repeats no lease effect, and `ntm
 // coordinator status` reports where it runs.
 func TestMonitorCoordinatorMaintainsLeasesWithNoFeatureEnabled(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	f := prepareMonitorCoordinatorFixture(t, false, "[coordinator]\nauto_assign = false\n")
 	stop := startMonitorCoordinatorHostForTest(t, f.session, f.project)
 
@@ -226,6 +229,9 @@ func renewalIDs(f *coordinatorMaintenanceCLIFixture) []agentmailRenewal {
 // status` reports it, and the stop `ntm kill` sends joins the coordinator
 // before the monitor releases its lease.
 func TestInternalMonitorHostsSessionCoordinator(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	f := prepareMonitorCoordinatorFixture(t, false, "[coordinator]\nauto_assign = false\n")
 	t.Setenv("NTM_INTERNAL_MONITOR_GENERATION", "")
 	// The monitor also starts supervised daemons; keep it from launching the
@@ -307,6 +313,9 @@ func TestInternalMonitorHostsSessionCoordinator(t *testing.T) {
 // no maintenance while paused and resumes once the foreground exits; `ntm
 // coordinator run --once` reports that it paused the monitor.
 func TestMonitorCoordinatorYieldsToForegroundCoordinatorRun(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	f := prepareMonitorCoordinatorFixture(t, false, "[coordinator]\nauto_assign = false\n")
 	startMonitorCoordinatorHostForTest(t, f.session, f.project)
 	waitForMonitorCoordinator(t, f.session, "the first maintenance pass", func(status *resilience.SessionCoordinatorStatus) bool {
@@ -365,6 +374,9 @@ func TestMonitorCoordinatorYieldsToForegroundCoordinatorRun(t *testing.T) {
 // to the full loop (which registers the coordinator's identity) without
 // restarting anything, and `disable` returns it to maintenance only.
 func TestMonitorCoordinatorAppliesPersistedTogglesWithoutRestart(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	f := prepareMonitorCoordinatorFixture(t, false, "[coordinator]\nauto_assign = false\npoll_interval = '100ms'\n")
 	startMonitorCoordinatorHostForTest(t, f.session, f.project)
 	before := waitForMonitorCoordinator(t, f.session, "maintenance mode", monitorCoordinatorRunning(monitorCoordinatorModeMaintenance))
@@ -410,6 +422,9 @@ func TestMonitorCoordinatorAppliesPersistedTogglesWithoutRestart(t *testing.T) {
 // auto-assignment whose safety policy cannot load must not admit work; the
 // host keeps maintaining leases and reports why.
 func TestMonitorCoordinatorFailsClosedWhenAssignmentPolicyDoesNotLoad(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	f := prepareMonitorCoordinatorFixture(t, false, "[coordinator]\nauto_assign = true\n")
 	if err := os.MkdirAll(filepath.Join(f.project, ".ntm"), 0700); err != nil {
 		t.Fatal(err)
@@ -440,6 +455,9 @@ func TestMonitorCoordinatorFailsClosedWhenAssignmentPolicyDoesNotLoad(t *testing
 // must not restart the hosted coordinator (a restart resets its nudge and
 // conflict cooldowns); changing any coordinator-relevant setting must.
 func TestMonitorCoordinatorSettingsReloadIsStable(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	isolateSessionAgentStorage(t)
 	previousConfig := cfgFile
 	t.Cleanup(func() { cfgFile = previousConfig })
@@ -496,6 +514,9 @@ func TestMonitorCoordinatorSettingsReloadIsStable(t *testing.T) {
 // `ntm coordinator run` keeps the setting and a deliberate conflict-negotiate
 // opt-in still switches the monitor to the full loop.
 func TestMonitorCoordinatorLeavesConflictNotifyToCoordinatorRun(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	isolateSessionAgentStorage(t)
 	previousConfig := cfgFile
 	t.Cleanup(func() { cfgFile = previousConfig })
@@ -541,6 +562,9 @@ func TestMonitorCoordinatorLeavesConflictNotifyToCoordinatorRun(t *testing.T) {
 // before its first maintenance pass and the monitor's coordinator stays paused
 // until watch mode exits.
 func TestWatchLoopPausesMonitorCoordinatorWhileMaintaining(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	isolateSessionAgentStorage(t)
 	t.Setenv("XDG_DATA_HOME", filepath.Join(os.Getenv("HOME"), "data"))
 	const session = "watch-claims-coordination"

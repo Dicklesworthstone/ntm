@@ -180,6 +180,9 @@ func executeSwarmCommandJSON(t *testing.T, ctx context.Context, args ...string) 
 // given a tracker, so a swarm launched Codex straight into an account the
 // project's resilience monitor had just seen rate-limited.
 func TestSwarmCommandWaitsOutProjectCodexCooldown(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	project, dir := swarmCommandFixture(t)
 	// Record the cooldown the way the resilience monitor does, then set the
 	// persisted window to 200ms so the test still proves the full load+wait
@@ -234,6 +237,9 @@ func TestSwarmCommandWaitsOutProjectCodexCooldown(t *testing.T) {
 }
 
 func TestSwarmCommandJSONLaunchExecutesAndReportsReadiness(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	project, dir := swarmCommandFixture(t)
 	out, err := executeSwarmCommandJSON(t, context.Background(), "--projects", project, "--prompt", "implement the feature", "--wait-ready")
 	if err != nil {
@@ -300,8 +306,14 @@ func TestSwarmCommandJSONPreviewsDoNotLaunch(t *testing.T) {
 }
 
 func TestSwarmCommandJSONPartialFailurePreservesActualLaunches(t *testing.T) {
+	if !isIsolatedCLITestChild() {
+		t.Parallel()
+	}
 	for _, failure := range []string{"creation", "launch", "metadata"} {
 		t.Run(failure, func(t *testing.T) {
+			if runIsolatedCLITest(t) {
+				return
+			}
 			project, dir := swarmCommandFixture(t)
 			switch failure {
 			case "creation":
@@ -333,8 +345,14 @@ func TestSwarmCommandJSONPartialFailurePreservesActualLaunches(t *testing.T) {
 }
 
 func TestSwarmCommandJSONCancellationPreservesPartialProgress(t *testing.T) {
+	if !isIsolatedCLITestChild() {
+		t.Parallel()
+	}
 	for _, block := range []string{"new-session", "capture-pane"} {
 		t.Run(block, func(t *testing.T) {
+			if runIsolatedCLITest(t) {
+				return
+			}
 			project, dir := swarmCommandFixture(t)
 			t.Setenv("NTM_SWARM_BLOCK", block)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -376,6 +394,9 @@ func TestSwarmCommandJSONCancellationPreservesPartialProgress(t *testing.T) {
 }
 
 func TestSwarmCommandJSONReadinessTimeoutIsFailure(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	project, _ := swarmCommandFixture(t)
 	oldOverride := swarmReadyTimeoutOverride
 	swarmReadyTimeoutOverride = 40 * time.Millisecond
@@ -734,6 +755,9 @@ func executeSwarmSendJSON(t *testing.T, ctx context.Context, args ...string) (Sw
 }
 
 func TestSwarmCommandVerifyGeometryAndTemplate(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	project, dir := swarmCommandFixture(t)
 	planPath := filepath.Join(t.TempDir(), "saved_plan.json")
 
@@ -780,6 +804,9 @@ func TestSwarmCommandVerifyGeometryAndTemplate(t *testing.T) {
 }
 
 func TestSwarmSendCommandWithPlanAndSessions(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
 	project, dir := swarmCommandFixture(t)
 	planPath := filepath.Join(t.TempDir(), "plan.json")
 
