@@ -4,6 +4,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/Dicklesworthstone/ntm/internal/worksource"
 )
 
 // primeTriageCache seeds the package-level triage cache with synthetic data,
@@ -21,12 +23,16 @@ func primeTriageCache(t *testing.T, dir string) func() {
 	triageCacheMu.Lock()
 	origCache := triageCache
 	origDir := triageCacheDir
+	origSource := triageCacheSource
 	origTime := triageCacheTime
+	origExpired := triageCacheExpired
 	origTTL := triageCacheTTL
 
 	triageCache = syntheticTriageResponse()
 	triageCacheDir = absDir
+	triageCacheSource = worksource.Identity{}
 	triageCacheTime = time.Now()
+	triageCacheExpired = false
 	triageCacheTTL = 5 * time.Minute
 	triageCacheMu.Unlock()
 
@@ -34,7 +40,9 @@ func primeTriageCache(t *testing.T, dir string) func() {
 		triageCacheMu.Lock()
 		triageCache = origCache
 		triageCacheDir = origDir
+		triageCacheSource = origSource
 		triageCacheTime = origTime
+		triageCacheExpired = origExpired
 		triageCacheTTL = origTTL
 		triageCacheMu.Unlock()
 	}

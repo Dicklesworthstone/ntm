@@ -357,6 +357,7 @@ func TestOperatorGatedLabelsCanonicalVocabulary(t *testing.T) {
 }
 
 func TestProjectOperatorGatedLabelsRemainIsolatedUnderConcurrentAccess(t *testing.T) {
+	t.Parallel()
 	projects := []struct {
 		dir   string
 		gate  string
@@ -466,6 +467,17 @@ func TestValidateBeadAssignmentAuthorizationAllowsExplicitStaleOwnershipState(t 
 	}
 }
 
+// lightRealBRTestSem bounds concurrency of lightweight real-br tests so they
+// do not saturate ext4 fsync/journal bandwidth while the heavier br doctor
+// recovery tests run on the critical path. Always acquired and released at
+// leaf test/subtest boundaries (never held across spawning t.Parallel subtests).
+var lightRealBRTestSem = make(chan struct{}, 5)
+
+func acquireLightRealBRSlot() func() {
+	lightRealBRTestSem <- struct{}{}
+	return func() { <-lightRealBRTestSem }
+}
+
 func TestClaimBeadForAssignmentTransactionRejectsDirectStartBlockers(t *testing.T) {
 	t.Parallel()
 	requireRealBR(t)
@@ -473,10 +485,10 @@ func TestClaimBeadForAssignmentTransactionRejectsDirectStartBlockers(t *testing.
 	for _, dependencyType := range []string{"blocks", "conditional-blocks", "waits-for"} {
 		t.Run(dependencyType, func(t *testing.T) {
 			t.Parallel()
-			dir := seedRealBRDir(t, "")
-			targetID := createRealBRBead(t, dir, "assignment claim target "+dependencyType)
-			blockerID := createRealBRBead(t, dir, "assignment claim blocker "+dependencyType)
-			runRealBR(t, dir, "dep", "add", targetID, blockerID, "--type", dependencyType, "--json")
+			defer acquireLightRealBRSlot()()
+			dir, ids := seedRealBRDirWithOpenBeads(t, 2)
+			targetID, blockerID := ids[0], ids[1]
+			runRealBR(t, dir, "dep", "add", targetID, blockerID, "--type", dependencyType, "--no-auto-import", "--no-auto-flush", "--json")
 
 			result, changed, err := claimBeadForAssignmentTransaction(
 				t.Context(), realBRDatabasePath(t, dir), targetID, "AtomicActor", OperatorGatedLabels(),
@@ -497,11 +509,9 @@ func TestClaimBeadForAssignmentTransactionRejectsDirectStartBlockers(t *testing.
 func TestClaimBeadForAssignmentTransactionRejectsEveryOperatorGate(t *testing.T) {
 	t.Parallel()
 	requireRealBR(t)
+	defer acquireLightRealBRSlot()()
 	dir := seedRealBRDir(t, "")
-	targetID := createRealBRBead(t, dir, "assignment operator gate target")
-	for _, label := range OperatorGatedLabels() {
-		runRealBR(t, dir, "update", targetID, "--add-label", label, "--json")
-	}
+	targetID := createRealBRBeadWithArgs(t, dir, "assignment operator gate target", "--labels", strings.Join(OperatorGatedLabels(), ","), "--no-auto-import", "--no-auto-flush")
 
 	result, changed, err := claimBeadForAssignmentTransaction(
 		t.Context(), realBRDatabasePath(t, dir), targetID, "AtomicActor", OperatorGatedLabels(),
@@ -522,10 +532,10 @@ func TestClaimBeadForAssignmentMirrorsStartBlockerSemantics(t *testing.T) {
 
 	t.Run("parent-child rollup does not block start", func(t *testing.T) {
 		t.Parallel()
-		dir := seedRealBRDir(t, "")
-		parentID := createRealBRBead(t, dir, "claimable parent")
-		childID := createRealBRBead(t, dir, "open child")
-		runRealBR(t, dir, "dep", "add", childID, parentID, "--type", "parent-child", "--json")
+		defer acquireLightRealBRSlot()()
+		dir, ids := seedRealBRDirWithOpenBeads(t, 2)
+		parentID, childID := ids[0], ids[1]
+		runRealBR(t, dir, "dep", "add", childID, parentID, "--type", "parent-child", "--no-auto-import", "--no-auto-flush", "--json")
 		claim, err := ClaimBeadForAssignment(t.Context(), dir, parentID, "AtomicActor")
 		if err != nil || claim.ID != parentID || claim.Status != "in_progress" {
 			t.Fatalf("parent claim=%+v error=%v", claim, err)
@@ -535,11 +545,11 @@ func TestClaimBeadForAssignmentMirrorsStartBlockerSemantics(t *testing.T) {
 
 	t.Run("closed direct blocker does not block start", func(t *testing.T) {
 		t.Parallel()
-		dir := seedRealBRDir(t, "")
-		targetID := createRealBRBead(t, dir, "claimable after blocker closes")
-		blockerID := createRealBRBead(t, dir, "closed blocker")
-		runRealBR(t, dir, "dep", "add", targetID, blockerID, "--type", "blocks", "--json")
-		runRealBR(t, dir, "close", blockerID, "--reason", "test prerequisite complete", "--json")
+		defer acquireLightRealBRSlot()()
+		dir, ids := seedRealBRDirWithOpenBeads(t, 2)
+		targetID, blockerID := ids[0], ids[1]
+		runRealBR(t, dir, "dep", "add", targetID, blockerID, "--type", "blocks", "--no-auto-import", "--no-auto-flush", "--json")
+		runRealBR(t, dir, "close", blockerID, "--reason", "test prerequisite complete", "--no-auto-import", "--no-auto-flush", "--json")
 		claim, err := ClaimBeadForAssignment(t.Context(), dir, targetID, "AtomicActor")
 		if err != nil || claim.ID != targetID || claim.Status != "in_progress" {
 			t.Fatalf("unblocked claim=%+v error=%v", claim, err)
@@ -553,9 +563,10 @@ func TestClaimBeadForAssignmentStatusConflictAndIdempotency(t *testing.T) {
 
 	t.Run("terminal status is ineligible", func(t *testing.T) {
 		t.Parallel()
-		dir := seedRealBRDir(t, "")
-		beadID := createRealBRBead(t, dir, "terminal assignment claim")
-		runRealBR(t, dir, "close", beadID, "--reason", "terminal test", "--json")
+		defer acquireLightRealBRSlot()()
+		dir, ids := seedRealBRDirWithOpenBeads(t, 1)
+		beadID := ids[0]
+		runRealBR(t, dir, "close", beadID, "--reason", "terminal test", "--no-auto-import", "--no-auto-flush", "--json")
 		_, err := ClaimBeadForAssignment(t.Context(), dir, beadID, "AtomicActor")
 		var eligibilityErr *AssignmentEligibilityError
 		if !errors.Is(err, ErrBeadAssignmentIneligible) || !errors.As(err, &eligibilityErr) || eligibilityErr.Status != "closed" {
@@ -566,8 +577,9 @@ func TestClaimBeadForAssignmentStatusConflictAndIdempotency(t *testing.T) {
 
 	t.Run("other owner is conflict", func(t *testing.T) {
 		t.Parallel()
-		dir := seedRealBRDir(t, "")
-		beadID := createRealBRBead(t, dir, "assignment owner conflict")
+		defer acquireLightRealBRSlot()()
+		dir, ids := seedRealBRDirWithOpenBeads(t, 1)
+		beadID := ids[0]
 		if _, err := ClaimBeadForAssignment(t.Context(), dir, beadID, "FirstActor"); err != nil {
 			t.Fatalf("first claim: %v", err)
 		}
@@ -578,8 +590,9 @@ func TestClaimBeadForAssignmentStatusConflictAndIdempotency(t *testing.T) {
 
 	t.Run("same owner retry is idempotent while gates remain clear", func(t *testing.T) {
 		t.Parallel()
-		dir := seedRealBRDir(t, "")
-		beadID := createRealBRBead(t, dir, "idempotent assignment claim")
+		defer acquireLightRealBRSlot()()
+		dir, ids := seedRealBRDirWithOpenBeads(t, 1)
+		beadID := ids[0]
 		first, err := ClaimBeadForAssignment(t.Context(), dir, beadID, "StableActor")
 		if err != nil {
 			t.Fatalf("first claim: %v", err)
@@ -592,12 +605,13 @@ func TestClaimBeadForAssignmentStatusConflictAndIdempotency(t *testing.T) {
 
 	t.Run("same owner retry rechecks operator gates", func(t *testing.T) {
 		t.Parallel()
-		dir := seedRealBRDir(t, "")
-		beadID := createRealBRBead(t, dir, "gated assignment recovery")
+		defer acquireLightRealBRSlot()()
+		dir, ids := seedRealBRDirWithOpenBeads(t, 1)
+		beadID := ids[0]
 		if _, err := ClaimBeadForAssignment(t.Context(), dir, beadID, "StableActor"); err != nil {
 			t.Fatalf("first claim: %v", err)
 		}
-		runRealBR(t, dir, "update", beadID, "--add-label", "operator-gated", "--json")
+		runRealBR(t, dir, "update", beadID, "--add-label", "operator-gated", "--no-auto-import", "--no-auto-flush", "--json")
 		_, err := ClaimBeadForAssignment(t.Context(), dir, beadID, "StableActor")
 		var eligibilityErr *AssignmentEligibilityError
 		if !errors.Is(err, ErrBeadAssignmentIneligible) || !errors.As(err, &eligibilityErr) ||
@@ -609,13 +623,13 @@ func TestClaimBeadForAssignmentStatusConflictAndIdempotency(t *testing.T) {
 
 	t.Run("same owner retry rechecks blockers", func(t *testing.T) {
 		t.Parallel()
-		dir := seedRealBRDir(t, "")
-		beadID := createRealBRBead(t, dir, "blocked assignment recovery")
-		blockerID := createRealBRBead(t, dir, "new blocker")
+		defer acquireLightRealBRSlot()()
+		dir, ids := seedRealBRDirWithOpenBeads(t, 2)
+		beadID, blockerID := ids[0], ids[1]
 		if _, err := ClaimBeadForAssignment(t.Context(), dir, beadID, "StableActor"); err != nil {
 			t.Fatalf("first claim: %v", err)
 		}
-		runRealBR(t, dir, "dep", "add", beadID, blockerID, "--type", "blocks", "--json")
+		runRealBR(t, dir, "dep", "add", beadID, blockerID, "--type", "blocks", "--no-auto-import", "--no-auto-flush", "--json")
 		_, err := ClaimBeadForAssignment(t.Context(), dir, beadID, "StableActor")
 		var eligibilityErr *AssignmentEligibilityError
 		if !errors.Is(err, ErrBeadAssignmentIneligible) || !errors.As(err, &eligibilityErr) ||
@@ -629,29 +643,17 @@ func TestClaimBeadForAssignmentStatusConflictAndIdempotency(t *testing.T) {
 func TestClaimStaleBeadForAssignmentAdoptsOnlyUnownedInProgressWork(t *testing.T) {
 	t.Parallel()
 	requireRealBR(t)
-	dir := seedRealBRDir(t, "")
 	const actor = "StaleRecoveryActor"
 	staleUpdatedAt := time.Now().UTC().Add(-48 * time.Hour).Truncate(time.Microsecond)
 
-	openID := createRealBRBead(t, dir, "open work is not stale")
-	if _, err := ClaimStaleBeadForAssignment(t.Context(), dir, openID, actor, staleUpdatedAt); !errors.Is(err, ErrBeadAssignmentIneligible) {
-		t.Fatalf("open stale claim error=%v, want assignment-ineligible", err)
+	baseDir := seedRealBRDir(t, "")
+	unownedInProgressID := createRealBRBeadWithArgs(t, baseDir, "unowned in-progress work", "--status", "in_progress", "--no-auto-import")
+	unownedInProgressEntries, err := snapshotRealBRDirTree(baseDir)
+	if err != nil {
+		t.Fatalf("snapshot unowned in-progress fixture: %v", err)
 	}
-	assertRealBRStatusAndAssignee(t, dir, openID, "open", "")
 
-	ownedID := createRealBRBead(t, dir, "owned in-progress work")
-	if _, err := ClaimBeadForAssignment(t.Context(), dir, ownedID, "ExistingActor"); err != nil {
-		t.Fatalf("seed owned in-progress work: %v", err)
-	}
-	if _, err := ClaimStaleBeadForAssignment(t.Context(), dir, ownedID, actor, staleUpdatedAt); !errors.Is(err, ErrBeadAlreadyClaimed) {
-		t.Fatalf("owned stale claim error=%v, want ownership conflict", err)
-	}
-	assertRealBRStatusAndAssignee(t, dir, ownedID, "in_progress", "ExistingActor")
-
-	staleID := createRealBRBead(t, dir, "unowned in-progress work")
-	runRealBR(t, dir, "update", staleID, "--status", "in_progress", "--json")
-	databasePath := realBRDatabasePath(t, dir)
-	execDatabase := func(query string, args ...any) {
+	execDatabase := func(t *testing.T, databasePath, query string, args ...any) {
 		t.Helper()
 		database, err := sql.Open(sqliteutil.DriverName, sqliteutil.FileDSN(databasePath, "busy_timeout(5000)", "foreign_keys(ON)"))
 		if err != nil {
@@ -665,60 +667,114 @@ func TestClaimStaleBeadForAssignmentAdoptsOnlyUnownedInProgressWork(t *testing.T
 			t.Fatalf("close Beads database: %v", err)
 		}
 	}
-	setUpdatedAt := func(beadID string, updatedAt time.Time) {
+	setUpdatedAt := func(t *testing.T, databasePath, beadID string, updatedAt time.Time) {
 		t.Helper()
-		execDatabase("UPDATE issues SET updated_at = ? WHERE id = ?", updatedAt.Format(time.RFC3339Nano), beadID)
-	}
-	freshID := createRealBRBead(t, dir, "fresh in-progress work")
-	runRealBR(t, dir, "update", freshID, "--status", "in_progress", "--json")
-	freshUpdatedAt := time.Now().UTC().Add(-23 * time.Hour).Truncate(time.Microsecond)
-	setUpdatedAt(freshID, freshUpdatedAt)
-	if _, err := ClaimStaleBeadForAssignment(t.Context(), dir, freshID, actor, freshUpdatedAt); !errors.Is(err, ErrBeadAssignmentIneligible) {
-		t.Fatalf("fresh stale claim error=%v, want assignment-ineligible", err)
-	}
-	assertRealBRStatusAndAssignee(t, dir, freshID, "in_progress", "")
-
-	setUpdatedAt(staleID, staleUpdatedAt)
-	activityAt := time.Now().UTC()
-	setUpdatedAt(staleID, activityAt)
-	if _, err := ClaimStaleBeadForAssignment(t.Context(), dir, staleID, actor, staleUpdatedAt); !errors.Is(err, ErrBeadAlreadyClaimed) {
-		t.Fatalf("changed stale claim error=%v, want compare-and-set conflict", err)
-	}
-	setUpdatedAt(staleID, staleUpdatedAt)
-	first, err := ClaimStaleBeadForAssignment(t.Context(), dir, staleID, actor, staleUpdatedAt)
-	if err != nil || first.ID != staleID || first.Actor != actor || first.Status != "in_progress" {
-		t.Fatalf("stale claim=%+v error=%v", first, err)
-	}
-	second, err := ClaimStaleBeadForAssignment(t.Context(), dir, staleID, actor, staleUpdatedAt)
-	if err != nil || second.ID != first.ID || second.Actor != first.Actor || second.Status != first.Status {
-		t.Fatalf("stale retry=%+v first=%+v error=%v", second, first, err)
-	}
-	assertRealBRStatusAndAssignee(t, dir, staleID, "in_progress", actor)
-
-	pinnedID := createRealBRBead(t, dir, "pinned stale work")
-	runRealBR(t, dir, "update", pinnedID, "--status", "in_progress", "--json")
-	execDatabase("UPDATE issues SET pinned = 1, updated_at = ? WHERE id = ?", staleUpdatedAt.Format(time.RFC3339Nano), pinnedID)
-	if _, err := ClaimStaleBeadForAssignment(t.Context(), dir, pinnedID, actor, staleUpdatedAt); !errors.Is(err, ErrBeadAssignmentIneligible) {
-		t.Fatalf("pinned stale claim error=%v, want assignment-ineligible", err)
+		execDatabase(t, databasePath, "UPDATE issues SET updated_at = ? WHERE id = ?", updatedAt.Format(time.RFC3339Nano), beadID)
 	}
 
-	gatedID := createRealBRBead(t, dir, "operator-gated stale work")
-	runRealBR(t, dir, "update", gatedID, "--status", "in_progress", "--add-label", "operator-gated", "--json")
-	setUpdatedAt(gatedID, staleUpdatedAt)
-	if _, err := ClaimStaleBeadForAssignment(t.Context(), dir, gatedID, actor, staleUpdatedAt); !errors.Is(err, ErrBeadAssignmentIneligible) {
-		t.Fatalf("operator-gated stale claim error=%v, want assignment-ineligible", err)
-	}
+	t.Run("open work is not stale", func(t *testing.T) {
+		t.Parallel()
+		defer acquireLightRealBRSlot()()
+		dir, ids := seedRealBRDirWithOpenBeads(t, 1)
+		openID := ids[0]
+		if _, err := ClaimStaleBeadForAssignment(t.Context(), dir, openID, actor, staleUpdatedAt); !errors.Is(err, ErrBeadAssignmentIneligible) {
+			t.Fatalf("open stale claim error=%v, want assignment-ineligible", err)
+		}
+		assertRealBRStatusAndAssignee(t, dir, openID, "open", "")
+	})
 
-	blockedID := createRealBRBead(t, dir, "dependency-blocked stale work")
-	blockerID := createRealBRBead(t, dir, "stale work prerequisite")
-	runRealBR(t, dir, "update", blockedID, "--status", "in_progress", "--json")
-	runRealBR(t, dir, "dep", "add", blockedID, blockerID, "--type", "blocks", "--json")
-	setUpdatedAt(blockedID, staleUpdatedAt)
-	_, err = ClaimStaleBeadForAssignment(t.Context(), dir, blockedID, actor, staleUpdatedAt)
-	var blockedEligibility *AssignmentEligibilityError
-	if !errors.Is(err, ErrBeadAssignmentIneligible) || !errors.As(err, &blockedEligibility) || !reflect.DeepEqual(blockedEligibility.UnresolvedBlockers, []string{blockerID}) {
-		t.Fatalf("dependency-blocked stale claim error=%v eligibility=%+v", err, blockedEligibility)
-	}
+	t.Run("owned in-progress work", func(t *testing.T) {
+		t.Parallel()
+		defer acquireLightRealBRSlot()()
+		dir, ids := seedRealBRDirWithOpenBeads(t, 1)
+		ownedID := ids[0]
+		if _, err := ClaimBeadForAssignment(t.Context(), dir, ownedID, "ExistingActor"); err != nil {
+			t.Fatalf("seed owned in-progress work: %v", err)
+		}
+		if _, err := ClaimStaleBeadForAssignment(t.Context(), dir, ownedID, actor, staleUpdatedAt); !errors.Is(err, ErrBeadAlreadyClaimed) {
+			t.Fatalf("owned stale claim error=%v, want ownership conflict", err)
+		}
+		assertRealBRStatusAndAssignee(t, dir, ownedID, "in_progress", "ExistingActor")
+	})
+
+	t.Run("fresh in-progress work", func(t *testing.T) {
+		t.Parallel()
+		defer acquireLightRealBRSlot()()
+		dir := t.TempDir()
+		materializeRealBRDirTree(t, dir, unownedInProgressEntries)
+		databasePath := realBRDatabasePath(t, dir)
+		freshUpdatedAt := time.Now().UTC().Add(-23 * time.Hour).Truncate(time.Microsecond)
+		setUpdatedAt(t, databasePath, unownedInProgressID, freshUpdatedAt)
+		if _, err := ClaimStaleBeadForAssignment(t.Context(), dir, unownedInProgressID, actor, freshUpdatedAt); !errors.Is(err, ErrBeadAssignmentIneligible) {
+			t.Fatalf("fresh stale claim error=%v, want assignment-ineligible", err)
+		}
+		assertRealBRStatusAndAssignee(t, dir, unownedInProgressID, "in_progress", "")
+	})
+
+	t.Run("unowned stale compare-and-set and idempotent adoption", func(t *testing.T) {
+		t.Parallel()
+		defer acquireLightRealBRSlot()()
+		dir := t.TempDir()
+		materializeRealBRDirTree(t, dir, unownedInProgressEntries)
+		databasePath := realBRDatabasePath(t, dir)
+		setUpdatedAt(t, databasePath, unownedInProgressID, staleUpdatedAt)
+		activityAt := time.Now().UTC()
+		setUpdatedAt(t, databasePath, unownedInProgressID, activityAt)
+		if _, err := ClaimStaleBeadForAssignment(t.Context(), dir, unownedInProgressID, actor, staleUpdatedAt); !errors.Is(err, ErrBeadAlreadyClaimed) {
+			t.Fatalf("changed stale claim error=%v, want compare-and-set conflict", err)
+		}
+		setUpdatedAt(t, databasePath, unownedInProgressID, staleUpdatedAt)
+		first, err := ClaimStaleBeadForAssignment(t.Context(), dir, unownedInProgressID, actor, staleUpdatedAt)
+		if err != nil || first.ID != unownedInProgressID || first.Actor != actor || first.Status != "in_progress" {
+			t.Fatalf("stale claim=%+v error=%v", first, err)
+		}
+		second, err := ClaimStaleBeadForAssignment(t.Context(), dir, unownedInProgressID, actor, staleUpdatedAt)
+		if err != nil || second.ID != first.ID || second.Actor != first.Actor || second.Status != first.Status {
+			t.Fatalf("stale retry=%+v first=%+v error=%v", second, first, err)
+		}
+		assertRealBRStatusAndAssignee(t, dir, unownedInProgressID, "in_progress", actor)
+	})
+
+	t.Run("pinned stale work", func(t *testing.T) {
+		t.Parallel()
+		defer acquireLightRealBRSlot()()
+		dir := t.TempDir()
+		materializeRealBRDirTree(t, dir, unownedInProgressEntries)
+		databasePath := realBRDatabasePath(t, dir)
+		execDatabase(t, databasePath, "UPDATE issues SET pinned = 1, updated_at = ? WHERE id = ?", staleUpdatedAt.Format(time.RFC3339Nano), unownedInProgressID)
+		if _, err := ClaimStaleBeadForAssignment(t.Context(), dir, unownedInProgressID, actor, staleUpdatedAt); !errors.Is(err, ErrBeadAssignmentIneligible) {
+			t.Fatalf("pinned stale claim error=%v, want assignment-ineligible", err)
+		}
+	})
+
+	t.Run("operator-gated stale work", func(t *testing.T) {
+		t.Parallel()
+		defer acquireLightRealBRSlot()()
+		dir := t.TempDir()
+		materializeRealBRDirTree(t, dir, unownedInProgressEntries)
+		runRealBR(t, dir, "update", unownedInProgressID, "--add-label", "operator-gated", "--no-auto-import", "--no-auto-flush", "--json")
+		databasePath := realBRDatabasePath(t, dir)
+		setUpdatedAt(t, databasePath, unownedInProgressID, staleUpdatedAt)
+		if _, err := ClaimStaleBeadForAssignment(t.Context(), dir, unownedInProgressID, actor, staleUpdatedAt); !errors.Is(err, ErrBeadAssignmentIneligible) {
+			t.Fatalf("operator-gated stale claim error=%v, want assignment-ineligible", err)
+		}
+	})
+
+	t.Run("dependency-blocked stale work", func(t *testing.T) {
+		t.Parallel()
+		defer acquireLightRealBRSlot()()
+		dir, ids := seedRealBRDirWithOpenBeads(t, 2)
+		blockedID, blockerID := ids[0], ids[1]
+		runRealBR(t, dir, "update", blockedID, "--status", "in_progress", "--no-auto-import", "--no-auto-flush", "--json")
+		runRealBR(t, dir, "dep", "add", blockedID, blockerID, "--type", "blocks", "--no-auto-import", "--no-auto-flush", "--json")
+		databasePath := realBRDatabasePath(t, dir)
+		setUpdatedAt(t, databasePath, blockedID, staleUpdatedAt)
+		_, err := ClaimStaleBeadForAssignment(t.Context(), dir, blockedID, actor, staleUpdatedAt)
+		var blockedEligibility *AssignmentEligibilityError
+		if !errors.Is(err, ErrBeadAssignmentIneligible) || !errors.As(err, &blockedEligibility) || !reflect.DeepEqual(blockedEligibility.UnresolvedBlockers, []string{blockerID}) {
+			t.Fatalf("dependency-blocked stale claim error=%v eligibility=%+v", err, blockedEligibility)
+		}
+	})
 }
 
 func TestClaimBeadForAssignmentTransactionRejectsNonReadyOpenWork(t *testing.T) {
@@ -755,8 +811,9 @@ func TestClaimBeadForAssignmentTransactionRejectsNonReadyOpenWork(t *testing.T) 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
-			dir := seedRealBRDir(t, "")
-			beadID := createRealBRBead(t, dir, "non-ready assignment "+test.name)
+			defer acquireLightRealBRSlot()()
+			dir, ids := seedRealBRDirWithOpenBeads(t, 1)
+			beadID := ids[0]
 			databasePath := realBRDatabasePath(t, dir)
 			database, err := sql.Open(sqliteutil.DriverName, sqliteutil.FileDSN(databasePath, "busy_timeout(5000)", "foreign_keys(ON)"))
 			if err != nil {
@@ -804,6 +861,7 @@ func TestClaimBeadForAssignmentTransactionRejectsNonReadyOpenWork(t *testing.T) 
 
 	t.Run("wisp", func(t *testing.T) {
 		t.Parallel()
+		defer acquireLightRealBRSlot()()
 		dir := seedRealBRDir(t, "")
 		databasePath := realBRDatabasePath(t, dir)
 		const beadID = "unit-wisp-claim"
@@ -848,10 +906,11 @@ func TestClaimBeadForAssignmentTransactionRejectsNonReadyOpenWork(t *testing.T) 
 func TestClaimBeadNonTerminalGuardRefusesCloseAfterReopenRead(t *testing.T) {
 	t.Parallel()
 	requireRealBR(t)
-	dir := seedRealBRDir(t, "")
-	beadID := createRealBRBead(t, dir, "guarded reopen race")
-	runRealBR(t, dir, "close", beadID, "--reason", "first close", "--json")
-	runRealBR(t, dir, "reopen", beadID, "--reason", "explicit reopen", "--json")
+	defer acquireLightRealBRSlot()()
+	dir, ids := seedRealBRDirWithOpenBeads(t, 1)
+	beadID := ids[0]
+	runRealBR(t, dir, "close", beadID, "--reason", "first close", "--no-auto-import", "--no-auto-flush", "--json")
+	runRealBR(t, dir, "reopen", beadID, "--reason", "explicit reopen", "--no-auto-import", "--no-auto-flush", "--json")
 	status, err := GetBeadStatus(dir, beadID)
 	if err != nil || status != "open" {
 		t.Fatalf("advisory reopen status=%q err=%v, want open", status, err)
@@ -859,7 +918,7 @@ func TestClaimBeadNonTerminalGuardRefusesCloseAfterReopenRead(t *testing.T) {
 
 	// This close is the exact interleaving the old show->claim sequence lost:
 	// br --claim would reopen this row. The guarded compare-and-set must not.
-	runRealBR(t, dir, "close", beadID, "--reason", "concurrent close", "--json")
+	runRealBR(t, dir, "close", beadID, "--reason", "concurrent close", "--no-auto-import", "--no-auto-flush", "--json")
 	ctx := assignmentstore.WithNonTerminalClaimGuard(context.Background())
 	_, claimErr := ClaimBead(ctx, dir, beadID, "GuardedActor")
 	if !errors.Is(claimErr, ErrBeadTerminal) || !errors.Is(claimErr, ErrBeadAlreadyClaimed) {
@@ -874,11 +933,10 @@ func TestClaimBeadNonTerminalGuardRefusesCloseAfterReopenRead(t *testing.T) {
 func TestClaimBeadNonTerminalGuardPreservesBeadsMutationInvariants(t *testing.T) {
 	t.Parallel()
 	requireRealBR(t)
-	dir := seedRealBRDir(t, "")
-	const title = "guarded claim hash parity"
+	defer acquireLightRealBRSlot()()
+	dir, ids := seedRealBRDirWithOpenBeads(t, 2)
 	const actor = "GuardedActor"
-	ordinaryID := createRealBRBead(t, dir, title)
-	guardedID := createRealBRBead(t, dir, title)
+	ordinaryID, guardedID := ids[0], ids[1]
 	if _, err := ClaimBead(context.Background(), dir, ordinaryID, actor); err != nil {
 		t.Fatalf("ordinary ClaimBead: %v", err)
 	}
@@ -956,18 +1014,17 @@ func TestClaimBeadNonTerminalGuardPreservesBeadsMutationInvariants(t *testing.T)
 func TestReleaseBeadClaimPreservesBeadsMutationInvariants(t *testing.T) {
 	t.Parallel()
 	requireRealBR(t)
-	dir := seedRealBRDir(t, "")
+	defer acquireLightRealBRSlot()()
+	dir, ids := seedRealBRDirWithOpenBeads(t, 2)
 	const actor = "ReleaseActor"
-	const title = "claim release hash parity"
-	ordinaryID := createRealBRBead(t, dir, title)
-	guardedID := createRealBRBead(t, dir, title)
+	ordinaryID, guardedID := ids[0], ids[1]
 	if _, err := ClaimBead(context.Background(), dir, ordinaryID, actor); err != nil {
 		t.Fatalf("claim ordinary bead: %v", err)
 	}
 	if _, err := ClaimBead(context.Background(), dir, guardedID, actor); err != nil {
 		t.Fatalf("claim guarded bead: %v", err)
 	}
-	runRealBR(t, dir, "update", ordinaryID, "--status", "open", "--assignee", "", "--actor", actor, "--json")
+	runRealBR(t, dir, "update", ordinaryID, "--status", "open", "--assignee", "", "--actor", actor, "--no-auto-import", "--no-auto-flush", "--json")
 	released, err := ReleaseBeadClaim(t.Context(), dir, guardedID, actor)
 	if err != nil || !released {
 		t.Fatalf("ReleaseBeadClaim() released=%v error=%v", released, err)
@@ -1037,9 +1094,10 @@ func TestReleaseBeadClaimPreservesBeadsMutationInvariants(t *testing.T) {
 func TestReleaseBeadClaimRetryFinalizesCommittedSQLiteMutation(t *testing.T) {
 	t.Parallel()
 	requireRealBR(t)
-	dir := seedRealBRDir(t, "")
+	defer acquireLightRealBRSlot()()
+	dir, ids := seedRealBRDirWithOpenBeads(t, 1)
 	const actor = "ReleaseRetryActor"
-	beadID := createRealBRBead(t, dir, "claim release retry finalization")
+	beadID := ids[0]
 	if _, err := ClaimBead(context.Background(), dir, beadID, actor); err != nil {
 		t.Fatalf("claim bead: %v", err)
 	}
@@ -1087,42 +1145,54 @@ func TestReleaseBeadClaimRetryFinalizesCommittedSQLiteMutation(t *testing.T) {
 func TestReleaseBeadClaimLeavesDifferentOwnerAndPreservesTerminalStatus(t *testing.T) {
 	t.Parallel()
 	requireRealBR(t)
-	dir := seedRealBRDir(t, "")
 	const actor = "OriginalActor"
 
-	ownedID := createRealBRBead(t, dir, "different owner release")
-	if _, err := ClaimBead(context.Background(), dir, ownedID, actor); err != nil {
-		t.Fatalf("claim owned bead: %v", err)
+	baseDir, baseIDs := seedRealBRDirWithOpenBeads(t, 1)
+	beadID := baseIDs[0]
+	if _, err := ClaimBead(context.Background(), baseDir, beadID, actor); err != nil {
+		t.Fatalf("claim base bead: %v", err)
 	}
-	if released, err := ReleaseBeadClaim(t.Context(), dir, ownedID, "DifferentActor"); err != nil || released {
-		t.Fatalf("different-owner release=%v error=%v", released, err)
+	claimedEntries, err := snapshotRealBRDirTree(baseDir)
+	if err != nil {
+		t.Fatalf("snapshot claimed fixture: %v", err)
 	}
-	assertRealBRStatusAndAssignee(t, dir, ownedID, "in_progress", actor)
 
-	terminalID := createRealBRBead(t, dir, "terminal release")
-	if _, err := ClaimBead(context.Background(), dir, terminalID, actor); err != nil {
-		t.Fatalf("claim terminal bead: %v", err)
-	}
-	runRealBR(t, dir, "close", terminalID, "--reason", "terminal release test", "--json")
-	if released, err := ReleaseBeadClaim(t.Context(), dir, terminalID, actor); err != nil || !released {
-		t.Fatalf("terminal release=%v error=%v", released, err)
-	}
-	assertRealBRStatusAndAssignee(t, dir, terminalID, "closed", "")
-	if released, err := ReleaseBeadClaim(t.Context(), dir, terminalID, actor); err != nil || released {
-		t.Fatalf("terminal idempotent release=%v error=%v", released, err)
-	}
+	t.Run("different owner", func(t *testing.T) {
+		t.Parallel()
+		defer acquireLightRealBRSlot()()
+		dir := t.TempDir()
+		materializeRealBRDirTree(t, dir, claimedEntries)
+		if released, err := ReleaseBeadClaim(t.Context(), dir, beadID, "DifferentActor"); err != nil || released {
+			t.Fatalf("different-owner release=%v error=%v", released, err)
+		}
+		assertRealBRStatusAndAssignee(t, dir, beadID, "in_progress", actor)
+	})
+
+	t.Run("terminal status", func(t *testing.T) {
+		t.Parallel()
+		defer acquireLightRealBRSlot()()
+		dir := t.TempDir()
+		materializeRealBRDirTree(t, dir, claimedEntries)
+		runRealBR(t, dir, "close", beadID, "--reason", "terminal release test", "--no-auto-import", "--no-auto-flush", "--json")
+		if released, err := ReleaseBeadClaim(t.Context(), dir, beadID, actor); err != nil || !released {
+			t.Fatalf("terminal release=%v error=%v", released, err)
+		}
+		assertRealBRStatusAndAssignee(t, dir, beadID, "closed", "")
+		if released, err := ReleaseBeadClaim(t.Context(), dir, beadID, actor); err != nil || released {
+			t.Fatalf("terminal idempotent release=%v error=%v", released, err)
+		}
+	})
 }
 
 func TestGuardedBeadMutationsRetainProjectWithForeignTrackerOverrides(t *testing.T) {
+	t.Parallel()
 	requireRealBR(t)
-	for _, key := range []string{"BEADS_DIR", "BEADS_DB", "BD_DB", "BD_DATABASE", "BEADS_JSONL", "BEADS_CACHE_DIR"} {
-		t.Setenv(key, "")
-	}
-	baseTarget, baseForeign := seedRealBRDir(t, "binding"), seedRealBRDir(t, "binding")
+	const actor = "ProjectBoundOwner"
 
 	// Keep the ordinary empty database and configure a separate project
 	// database. Binding must preserve metadata rather than hardcode a
 	// default filename or clear the unrelated database's matching ID.
+	baseTarget := seedRealBRDir(t, "")
 	initialDatabase := realBRDatabasePath(t, baseTarget)
 	data, err := os.ReadFile(initialDatabase)
 	if err != nil {
@@ -1149,28 +1219,33 @@ func TestGuardedBeadMutationsRetainProjectWithForeignTrackerOverrides(t *testing
 	if err := os.WriteFile(baseMetadataPath, metadataBytes, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got := realBRDatabasePath(t, baseTarget); got != baseTargetDatabase {
-		t.Fatalf("configured database=%q, want %q", got, baseTargetDatabase)
-	}
-
-	const actor = "ProjectBoundOwner"
-	claimID := createRealBRBead(t, baseTarget, "project-bound acquisition")
-	releaseID := createRealBRBead(t, baseTarget, "project-bound terminal release")
-	if _, err := ClaimBead(t.Context(), baseTarget, releaseID, actor); err != nil {
-		t.Fatal(err)
-	}
-	runRealBR(t, baseTarget, "close", releaseID, "--reason", "target completed", "--json")
-	runRealBR(t, baseTarget, "sync", "--flush-only")
+	claimID := createRealBRBeadWithArgs(t, baseTarget, "project-bound acquisition", "--no-auto-import", "--no-auto-flush")
+	releaseID := createRealBRBeadWithArgs(t, baseTarget, "project-bound terminal release", "--status", "closed", "--assignee", actor, "--no-auto-import")
 	exported, err := os.ReadFile(filepath.Join(baseTarget, ".beads", "issues.jsonl"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	baseForeignJSONL := filepath.Join(baseForeign, ".beads", "issues.jsonl")
-	if err := os.WriteFile(baseForeignJSONL, exported, 0o600); err != nil {
+
+	baseForeign := seedRealBRDir(t, "")
+	baseForeignDatabase := realBRDatabasePath(t, baseForeign)
+	if err := os.WriteFile(filepath.Join(baseForeign, ".beads", "issues.jsonl"), exported, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	runRealBR(t, baseForeign, "sync", "--import-only")
-	baseForeignDatabase := realBRDatabasePath(t, baseForeign)
+	foreignConn, err := sql.Open(sqliteutil.DriverName, sqliteutil.FileDSN(baseForeignDatabase, "busy_timeout(5000)"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := foreignConn.Exec("ATTACH DATABASE ? AS src", baseTargetDatabase); err != nil {
+		foreignConn.Close()
+		t.Fatalf("attach target db for foreign mirror: %v", err)
+	}
+	if _, err := foreignConn.Exec("INSERT INTO main.issues SELECT * FROM src.issues"); err != nil {
+		foreignConn.Close()
+		t.Fatalf("mirror issues into foreign db: %v", err)
+	}
+	if err := foreignConn.Close(); err != nil {
+		t.Fatal(err)
+	}
 
 	targetSeedEntries, err := snapshotRealBRDirTree(baseTarget)
 	if err != nil {
@@ -1182,61 +1257,155 @@ func TestGuardedBeadMutationsRetainProjectWithForeignTrackerOverrides(t *testing
 	}
 
 	for _, corruptBeforeRelease := range []bool{false, true} {
+		corruptBeforeRelease := corruptBeforeRelease
 		name := "healthy database"
 		if corruptBeforeRelease {
 			name = "corrupt database recovery"
 		}
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			target, foreign := t.TempDir(), t.TempDir()
 			materializeRealBRDirTree(t, target, targetSeedEntries)
 			materializeRealBRDirTree(t, foreign, foreignSeedEntries)
-
-			targetDatabase := filepath.Join(target, ".beads", "project-custom.db")
-			metadataPath := filepath.Join(target, ".beads", "metadata.json")
-			foreignJSONL := filepath.Join(foreign, ".beads", "issues.jsonl")
-			foreignDatabase := filepath.Join(foreign, ".beads", filepath.Base(baseForeignDatabase))
-			t.Chdir(foreign)
-			for key, value := range map[string]string{
-				"BEADS_DIR": filepath.Join(foreign, ".beads"),
-				"BEADS_DB":  foreignDatabase, "BD_DB": foreignDatabase, "BD_DATABASE": foreignDatabase,
-				"BEADS_JSONL": foreignJSONL, "BEADS_CACHE_DIR": filepath.Join(foreign, ".beads"),
-			} {
-				t.Setenv(key, value)
+			if !corruptBeforeRelease {
+				wantTargetDatabase := filepath.Join(target, ".beads", "project-custom.db")
+				if got := realBRDatabasePathViaBRInfo(t, target); got != wantTargetDatabase {
+					t.Fatalf("configured database=%q, want %q", got, wantTargetDatabase)
+				}
 			}
 
-			if result, err := ClaimBeadForAssignment(t.Context(), target, claimID, actor); err != nil || result.ID != claimID {
-				t.Fatalf("project-bound acquisition=%+v err=%v", result, err)
-			}
-			assertAssignmentClaimDatabaseState(t, targetDatabase, claimID, "in_progress", actor)
-			assertAssignmentClaimDatabaseState(t, foreignDatabase, claimID, "open", "")
-			if released, err := ReleaseBeadClaim(t.Context(), target, releaseID, "DifferentOwner"); err != nil || released {
-				t.Fatalf("different-owner cleanup released=%v err=%v", released, err)
-			}
-			assertAssignmentClaimDatabaseState(t, targetDatabase, releaseID, "closed", actor)
+			corruptFlag := "0"
 			if corruptBeforeRelease {
-				corruptRealBRIssuesRootPage(t, targetDatabase)
+				corruptFlag = "1"
 			}
-			if released, err := ReleaseBeadClaim(t.Context(), target, releaseID, actor); err != nil || !released {
-				t.Fatalf("project-bound cleanup released=%v err=%v", released, err)
+			exe, err := os.Executable()
+			if err != nil {
+				t.Fatalf("locate test binary: %v", err)
 			}
-			assertAssignmentClaimDatabaseState(t, targetDatabase, releaseID, "closed", "")
-			assertAssignmentClaimDatabaseState(t, foreignDatabase, releaseID, "closed", actor)
-			assertAssignmentClaimDatabaseState(t, foreignDatabase, claimID, "open", "")
-			if released, err := ReleaseBeadClaim(t.Context(), target, releaseID, actor); err != nil || released {
-				t.Fatalf("idempotent cleanup released=%v err=%v", released, err)
-			}
-			foreignAfter, err := os.ReadFile(foreignJSONL)
-			if err != nil || !bytes.Equal(foreignAfter, exported) {
-				t.Fatalf("foreign tracker export changed during target cleanup: err=%v", err)
-			}
-			if got, err := os.ReadFile(metadataPath); err != nil || !bytes.Equal(got, metadataBytes) {
-				t.Fatalf("project database routing changed: %s err=%v", got, err)
-			}
-			if os.Getenv("BEADS_DB") != foreignDatabase {
-				t.Fatal("guarded mutation changed process environment")
+			cmd := exec.CommandContext(t.Context(), exe)
+			cmd.WaitDelay = 5 * time.Second
+			cmd.Env = append(cleanRealBREnv(),
+				"NTM_TEST_FOREIGN_TRACKER_HELPER=1",
+				"NTM_TEST_FT_TARGET="+target,
+				"NTM_TEST_FT_FOREIGN="+foreign,
+				"NTM_TEST_FT_CLAIM_ID="+claimID,
+				"NTM_TEST_FT_RELEASE_ID="+releaseID,
+				"NTM_TEST_FT_ACTOR="+actor,
+				"NTM_TEST_FT_FOREIGN_DB_BASE="+filepath.Base(baseForeignDatabase),
+				"NTM_TEST_FT_CORRUPT="+corruptFlag,
+			)
+			output, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("foreign tracker override helper failed: %v\n%s", err, output)
 			}
 		})
 	}
+}
+
+func runForeignTrackerOverrideHelper() int {
+	fail := func(format string, args ...any) int {
+		fmt.Fprintf(os.Stderr, format+"\n", args...)
+		return 1
+	}
+	target := os.Getenv("NTM_TEST_FT_TARGET")
+	foreign := os.Getenv("NTM_TEST_FT_FOREIGN")
+	claimID := os.Getenv("NTM_TEST_FT_CLAIM_ID")
+	releaseID := os.Getenv("NTM_TEST_FT_RELEASE_ID")
+	actor := os.Getenv("NTM_TEST_FT_ACTOR")
+	foreignDBBase := os.Getenv("NTM_TEST_FT_FOREIGN_DB_BASE")
+	corruptBeforeRelease := os.Getenv("NTM_TEST_FT_CORRUPT") == "1"
+
+	targetDatabase := filepath.Join(target, ".beads", "project-custom.db")
+	metadataPath := filepath.Join(target, ".beads", "metadata.json")
+	foreignJSONL := filepath.Join(foreign, ".beads", "issues.jsonl")
+	foreignDatabase := filepath.Join(foreign, ".beads", foreignDBBase)
+
+	exported, err := os.ReadFile(foreignJSONL)
+	if err != nil {
+		return fail("read foreign issues.jsonl: %v", err)
+	}
+	metadataBytes, err := os.ReadFile(metadataPath)
+	if err != nil {
+		return fail("read target metadata.json: %v", err)
+	}
+
+	if err := os.Chdir(foreign); err != nil {
+		return fail("chdir foreign: %v", err)
+	}
+	for key, value := range map[string]string{
+		"BEADS_DIR": filepath.Join(foreign, ".beads"),
+		"BEADS_DB":  foreignDatabase, "BD_DB": foreignDatabase, "BD_DATABASE": foreignDatabase,
+		"BEADS_JSONL": foreignJSONL, "BEADS_CACHE_DIR": filepath.Join(foreign, ".beads"),
+	} {
+		if err := os.Setenv(key, value); err != nil {
+			return fail("setenv %s: %v", key, err)
+		}
+	}
+
+	checkDBState := func(databasePath, beadID, wantStatus, wantAssignee string) error {
+		database, err := sql.Open(sqliteutil.DriverName, sqliteutil.FileDSN(databasePath, "busy_timeout(5000)", "foreign_keys(ON)"))
+		if err != nil {
+			return fmt.Errorf("open Beads database: %w", err)
+		}
+		defer database.Close()
+		var status string
+		var assignee sql.NullString
+		if err := database.QueryRow("SELECT status, assignee FROM issues WHERE id = ?", beadID).Scan(&status, &assignee); err != nil {
+			return fmt.Errorf("read assignment claim state for %s: %w", beadID, err)
+		}
+		if status != wantStatus || strings.TrimSpace(assignee.String) != wantAssignee {
+			return fmt.Errorf("bead %s database status=%q assignee=%q, want %q/%q", beadID, status, assignee.String, wantStatus, wantAssignee)
+		}
+		return nil
+	}
+
+	ctx := context.Background()
+	if result, err := ClaimBeadForAssignment(ctx, target, claimID, actor); err != nil || result.ID != claimID {
+		return fail("project-bound acquisition=%+v err=%v", result, err)
+	}
+	if err := checkDBState(targetDatabase, claimID, "in_progress", actor); err != nil {
+		return fail("%v", err)
+	}
+	if err := checkDBState(foreignDatabase, claimID, "open", ""); err != nil {
+		return fail("%v", err)
+	}
+	if released, err := ReleaseBeadClaim(ctx, target, releaseID, "DifferentOwner"); err != nil || released {
+		return fail("different-owner cleanup released=%v err=%v", released, err)
+	}
+	if err := checkDBState(targetDatabase, releaseID, "closed", actor); err != nil {
+		return fail("%v", err)
+	}
+	if corruptBeforeRelease {
+		if _, _, err := corruptRealBRBTreeRootPageErr(targetDatabase, "issues"); err != nil {
+			return fail("corrupt issues root page: %v", err)
+		}
+	}
+	if released, err := ReleaseBeadClaim(ctx, target, releaseID, actor); err != nil || !released {
+		return fail("project-bound cleanup released=%v err=%v", released, err)
+	}
+	if err := checkDBState(targetDatabase, releaseID, "closed", ""); err != nil {
+		return fail("%v", err)
+	}
+	if err := checkDBState(foreignDatabase, releaseID, "closed", actor); err != nil {
+		return fail("%v", err)
+	}
+	if err := checkDBState(foreignDatabase, claimID, "open", ""); err != nil {
+		return fail("%v", err)
+	}
+	if released, err := ReleaseBeadClaim(ctx, target, releaseID, actor); err != nil || released {
+		return fail("idempotent cleanup released=%v err=%v", released, err)
+	}
+	foreignAfter, err := os.ReadFile(foreignJSONL)
+	if err != nil || !bytes.Equal(foreignAfter, exported) {
+		return fail("foreign tracker export changed during target cleanup: err=%v", err)
+	}
+	if got, err := os.ReadFile(metadataPath); err != nil || !bytes.Equal(got, metadataBytes) {
+		return fail("project database routing changed: %s err=%v", got, err)
+	}
+	if os.Getenv("BEADS_DB") != foreignDatabase {
+		return fail("guarded mutation changed process environment")
+	}
+	return 0
 }
 
 func TestGuardedBeadMutationsRejectAbsentLocalTracker(t *testing.T) {
@@ -1287,34 +1456,42 @@ func corruptRealBRIssuesRootPage(t *testing.T, databasePath string) (int64, int6
 
 func corruptRealBRBTreeRootPage(t *testing.T, databasePath, name string) (int64, int64) {
 	t.Helper()
+	offset, pageSize, err := corruptRealBRBTreeRootPageErr(databasePath, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return offset, pageSize
+}
+
+func corruptRealBRBTreeRootPageErr(databasePath, name string) (int64, int64, error) {
 	database, err := sql.Open(sqliteutil.DriverName, sqliteutil.FileDSN(databasePath, "busy_timeout(5000)"))
 	if err != nil {
-		t.Fatalf("open Beads database for corruption setup: %v", err)
+		return 0, 0, fmt.Errorf("open Beads database for corruption setup: %w", err)
 	}
 	var rootPage int64
 	var pageSize int64
 	if err := database.QueryRow("SELECT rootpage FROM sqlite_master WHERE name = ?", name).Scan(&rootPage); err != nil {
 		database.Close()
-		t.Fatalf("resolve %s root page: %v", name, err)
+		return 0, 0, fmt.Errorf("resolve %s root page: %w", name, err)
 	}
 	if err := database.QueryRow("PRAGMA page_size").Scan(&pageSize); err != nil {
 		database.Close()
-		t.Fatalf("resolve page size: %v", err)
+		return 0, 0, fmt.Errorf("resolve page size: %w", err)
 	}
 	if err := database.Close(); err != nil {
-		t.Fatalf("close database before corruption: %v", err)
+		return 0, 0, fmt.Errorf("close database before corruption: %w", err)
 	}
 	file, err := os.OpenFile(databasePath, os.O_RDWR, 0)
 	if err != nil {
-		t.Fatalf("open database file for corruption: %v", err)
+		return 0, 0, fmt.Errorf("open database file for corruption: %w", err)
 	}
 	defer file.Close()
 	garbage := append([]byte{0x05}, bytes.Repeat([]byte{0xFF}, 100)...)
 	offset := (rootPage - 1) * pageSize
 	if _, err := file.WriteAt(garbage, offset); err != nil {
-		t.Fatalf("corrupt %s root page: %v", name, err)
+		return 0, 0, fmt.Errorf("corrupt %s root page: %w", name, err)
 	}
-	return offset, pageSize
+	return offset, pageSize, nil
 }
 
 // TestGuardedClaimRebuildsAndRetriesOnCorruption is the #227 regression
@@ -1329,8 +1506,8 @@ func TestGuardedClaimRebuildsAndRetriesOnCorruption(t *testing.T) {
 
 	t.Run("assignment claim recovers", func(t *testing.T) {
 		t.Parallel()
-		dir := seedRealBRDir(t, "")
-		beadID := createRealBRBead(t, dir, "claim across corruption")
+		dir, ids := seedRealBRDirWithOpenBeads(t, 1)
+		beadID := ids[0]
 		databasePath := realBRDatabasePath(t, dir)
 		corruptRealBRIssuesRootPage(t, databasePath)
 
@@ -1346,8 +1523,8 @@ func TestGuardedClaimRebuildsAndRetriesOnCorruption(t *testing.T) {
 
 	t.Run("nonterminal claim recovers", func(t *testing.T) {
 		t.Parallel()
-		dir := seedRealBRDir(t, "")
-		beadID := createRealBRBead(t, dir, "nonterminal claim across corruption")
+		dir, ids := seedRealBRDirWithOpenBeads(t, 1)
+		beadID := ids[0]
 		corruptRealBRIssuesRootPage(t, realBRDatabasePath(t, dir))
 
 		ctx := assignmentstore.WithNonTerminalClaimGuard(t.Context())
@@ -1361,10 +1538,7 @@ func TestGuardedClaimRebuildsAndRetriesOnCorruption(t *testing.T) {
 	t.Run("claim release recovers", func(t *testing.T) {
 		t.Parallel()
 		dir := seedRealBRDir(t, "")
-		beadID := createRealBRBead(t, dir, "release across corruption")
-		if _, err := ClaimBeadForAssignment(t.Context(), dir, beadID, "RecoveryActor"); err != nil {
-			t.Fatalf("initial claim: %v", err)
-		}
+		beadID := createRealBRBeadWithArgs(t, dir, "release across corruption", "--status", "in_progress", "--assignee", "RecoveryActor", "--no-auto-import")
 		databasePath := realBRDatabasePath(t, dir)
 		corruptRealBRIssuesRootPage(t, databasePath)
 
@@ -1381,10 +1555,7 @@ func TestGuardedClaimRebuildsAndRetriesOnCorruption(t *testing.T) {
 	t.Run("claim release retains a different owner after recovery", func(t *testing.T) {
 		t.Parallel()
 		dir := seedRealBRDir(t, "")
-		beadID := createRealBRBead(t, dir, "different owner across corruption")
-		if _, err := ClaimBeadForAssignment(t.Context(), dir, beadID, "OriginalActor"); err != nil {
-			t.Fatalf("initial claim: %v", err)
-		}
+		beadID := createRealBRBeadWithArgs(t, dir, "different owner across corruption", "--status", "in_progress", "--assignee", "OriginalActor", "--no-auto-import")
 		corruptRealBRIssuesRootPage(t, realBRDatabasePath(t, dir))
 		if released, err := ReleaseBeadClaim(t.Context(), dir, beadID, "OtherActor"); err != nil || released {
 			t.Fatalf("different-owner release=%v error=%v", released, err)
@@ -1396,20 +1567,11 @@ func TestGuardedClaimRebuildsAndRetriesOnCorruption(t *testing.T) {
 func TestGuardedClaimCorruptionRecoveryPreservesJSONLAndGuards(t *testing.T) {
 	t.Parallel()
 	requireRealBR(t)
-	dir := seedRealBRDir(t, "")
-	gatedID := createRealBRBead(t, dir, "operator approval survives corruption")
-	runRealBR(t, dir, "update", gatedID, "--add-label", "operator-gated", "--json")
-	closedID := createRealBRBead(t, dir, "closed work survives corruption")
-	runRealBR(t, dir, "close", closedID, "--reason", "completed before corruption", "--json")
-	deletedID := createRealBRBead(t, dir, "tombstone survives corruption")
-	runRealBR(t, dir, "delete", deletedID, "--reason", "deleted before corruption", "--json")
-	ownedID := createRealBRBead(t, dir, "ownership survives corruption")
-	if _, err := ClaimBeadForAssignment(t.Context(), dir, ownedID, "OriginalOwner"); err != nil {
-		t.Fatalf("claim original owner: %v", err)
-	}
-	blockedID := createRealBRBead(t, dir, "dependency survives corruption")
-	blockerID := createRealBRBead(t, dir, "unresolved prerequisite")
-	runRealBR(t, dir, "dep", "add", blockedID, blockerID, "--type", "blocks", "--json")
+	dir, blockerID, deletedID := seedRealBRDirWithExportedTombstone(t)
+	gatedID := createRealBRBeadWithArgs(t, dir, "operator approval survives corruption", "--labels", "operator-gated", "--no-auto-import", "--no-auto-flush")
+	closedID := createRealBRBeadWithArgs(t, dir, "closed work survives corruption", "--status", "closed", "--no-auto-import", "--no-auto-flush")
+	ownedID := createRealBRBeadWithArgs(t, dir, "ownership survives corruption", "--status", "in_progress", "--assignee", "OriginalOwner", "--no-auto-import", "--no-auto-flush")
+	blockedID := createRealBRBeadWithArgs(t, dir, "dependency survives corruption", "--deps", "blocks:"+blockerID, "--no-auto-import")
 
 	jsonlPath := filepath.Join(dir, ".beads", "issues.jsonl")
 	before, err := os.ReadFile(jsonlPath)
@@ -1457,8 +1619,9 @@ func TestGuardedClaimCorruptionRecoveryPreservesJSONLAndGuards(t *testing.T) {
 func TestGuardedClaimCorruptionRecoveryRejectsInvalidJSONL(t *testing.T) {
 	t.Parallel()
 	requireRealBR(t)
-	dir := seedRealBRDir(t, "")
-	beadID := createRealBRBead(t, dir, "invalid source must not become an empty index")
+	defer acquireLightRealBRSlot()()
+	dir, ids := seedRealBRDirWithOpenBeads(t, 1)
+	beadID := ids[0]
 	databasePath := realBRDatabasePath(t, dir)
 	jsonlPath := filepath.Join(dir, ".beads", "issues.jsonl")
 	invalidJSONL := []byte("{invalid authoritative JSONL}\n")
@@ -1495,8 +1658,7 @@ func TestReadForMutationContextRecoversRealCorruptedRead(t *testing.T) {
 	t.Run("ordinary read remains read only and executing preflight repairs", func(t *testing.T) {
 		t.Parallel()
 		dir := seedRealBRDir(t, "")
-		beadID := createRealBRBead(t, dir, "operator approval required after read recovery")
-		runRealBR(t, dir, "update", beadID, "--add-label", "operator-gated", "--json")
+		beadID := createRealBRBeadWithArgs(t, dir, "operator approval required after read recovery", "--labels", "operator-gated")
 		databasePath := realBRDatabasePath(t, dir)
 		jsonlPath := filepath.Join(dir, ".beads", "issues.jsonl")
 		beforeJSONL := realBRRecoveryBytes(t, jsonlPath)
@@ -1536,8 +1698,9 @@ func TestReadForMutationContextRecoversRealCorruptedRead(t *testing.T) {
 	})
 	t.Run("invalid JSONL stops before rereading", func(t *testing.T) {
 		t.Parallel()
-		dir := seedRealBRDir(t, "")
-		beadID := createRealBRBead(t, dir, "invalid source must preserve failed index evidence")
+		defer acquireLightRealBRSlot()()
+		dir, ids := seedRealBRDirWithOpenBeads(t, 1)
+		beadID := ids[0]
 		databasePath := realBRDatabasePath(t, dir)
 		jsonlPath := filepath.Join(dir, ".beads", "issues.jsonl")
 		invalid := []byte("{invalid authoritative JSONL}\n")
@@ -1648,10 +1811,7 @@ func omitRealBRJSONLRow(t *testing.T, path, id string) []byte {
 func TestGuardedClaimRecoveryPreservesExportedTombstone(t *testing.T) {
 	t.Parallel()
 	requireRealBR(t)
-	dir := seedRealBRDir(t, "")
-	beadID := createRealBRBead(t, dir, "claim with exported deletion")
-	deletedID := createRealBRBead(t, dir, "exported deletion")
-	runRealBR(t, dir, "delete", deletedID, "--force", "--json")
+	dir, beadID, deletedID := seedRealBRDirWithExportedTombstone(t)
 	databasePath := realBRDatabasePath(t, dir)
 	corruptRealBRIssuesRootPage(t, databasePath)
 	ctx, calls := traceRealBRRecovery(t, t.Context(), "")
@@ -1672,16 +1832,16 @@ func TestGuardedClaimRecoveryRefusesUnreadableUnflushedState(t *testing.T) {
 		mutation := mutation
 		t.Run("pending "+mutation, func(t *testing.T) {
 			t.Parallel()
-			dir := seedRealBRDir(t, "")
-			beadID := createRealBRBead(t, dir, "claim with unreadable pending state")
-			pendingID := createRealBRBead(t, dir, "pending local change")
+			defer acquireLightRealBRSlot()()
+			dir, ids := seedRealBRDirWithOpenBeads(t, 2)
+			beadID, pendingID := ids[0], ids[1]
 			switch mutation {
 			case "edit":
-				runRealBR(t, dir, "update", pendingID, "--title", "unflushed title", "--no-auto-flush", "--json")
+				runRealBR(t, dir, "update", pendingID, "--title", "unflushed title", "--no-auto-import", "--no-auto-flush", "--json")
 			case "creation":
-				runRealBR(t, dir, "create", "--title", "unflushed creation", "--no-auto-flush", "--json")
+				runRealBR(t, dir, "create", "--title", "unflushed creation", "--no-auto-import", "--no-auto-flush", "--json")
 			case "deletion":
-				runRealBR(t, dir, "delete", pendingID, "--force", "--no-auto-flush", "--json")
+				runRealBR(t, dir, "delete", pendingID, "--force", "--no-auto-import", "--no-auto-flush", "--json")
 			}
 			databasePath := realBRDatabasePath(t, dir)
 			corruptRealBRIssuesRootPage(t, databasePath)
@@ -1704,6 +1864,43 @@ func TestGuardedClaimRecoveryRefusesUnreadableUnflushedState(t *testing.T) {
 func TestGuardedClaimRecoveryRefusesCleanOmittedTombstone(t *testing.T) {
 	t.Parallel()
 	requireRealBR(t)
+	baseDir, beadID, deletedID := seedRealBRDirWithExportedTombstone(t)
+	baseJSONL := filepath.Join(baseDir, ".beads", "issues.jsonl")
+	if err := os.WriteFile(baseJSONL, omitRealBRJSONLRow(t, baseJSONL, deletedID), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runRealBR(t, baseDir, "sync", "--import-only", "--json")
+	baseDB := realBRDatabasePath(t, baseDir)
+	assertAssignmentClaimDatabaseState(t, baseDB, deletedID, "tombstone", "")
+	baseConn, err := sql.Open(sqliteutil.DriverName, sqliteutil.FileDSN(baseDB, "busy_timeout(5000)"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dirty int
+	if err := baseConn.QueryRow("SELECT COUNT(*) FROM dirty_issues").Scan(&dirty); err != nil {
+		baseConn.Close()
+		t.Fatal(err)
+	}
+	var rootPage, pageSize int64
+	if err := baseConn.QueryRow("SELECT rootpage FROM sqlite_master WHERE name = 'idx_issues_tombstone'").Scan(&rootPage); err != nil {
+		baseConn.Close()
+		t.Fatal(err)
+	}
+	if err := baseConn.QueryRow("PRAGMA page_size").Scan(&pageSize); err != nil {
+		baseConn.Close()
+		t.Fatal(err)
+	}
+	if err := baseConn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if dirty != 0 {
+		t.Fatalf("fixture has %d dirty rows", dirty)
+	}
+	omittedSeedEntries, err := snapshotRealBRDirTree(baseDir)
+	if err != nil {
+		t.Fatalf("snapshot omitted-tombstone fixture: %v", err)
+	}
+
 	for _, staleIndex := range []bool{false, true} {
 		staleIndex := staleIndex
 		name := "intact tombstone indexes"
@@ -1712,44 +1909,11 @@ func TestGuardedClaimRecoveryRefusesCleanOmittedTombstone(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			dir := seedRealBRDir(t, "")
-			beadID := createRealBRBead(t, dir, "claim with omitted deletion")
-			deletedID := createRealBRBead(t, dir, "omitted deletion")
-			runRealBR(t, dir, "delete", deletedID, "--force", "--json")
+			defer acquireLightRealBRSlot()()
+			dir := t.TempDir()
+			materializeRealBRDirTree(t, dir, omittedSeedEntries)
 			jsonlPath := filepath.Join(dir, ".beads", "issues.jsonl")
-			if err := os.WriteFile(jsonlPath, omitRealBRJSONLRow(t, jsonlPath, deletedID), 0600); err != nil {
-				t.Fatal(err)
-			}
-			runRealBR(t, dir, "sync", "--import-only", "--json")
 			databasePath := realBRDatabasePath(t, dir)
-			assertAssignmentClaimDatabaseState(t, databasePath, deletedID, "tombstone", "")
-			database, err := sql.Open(sqliteutil.DriverName, sqliteutil.FileDSN(databasePath, "busy_timeout(5000)"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			var dirty int
-			if err := database.QueryRow("SELECT COUNT(*) FROM dirty_issues").Scan(&dirty); err != nil {
-				database.Close()
-				t.Fatal(err)
-			}
-			if dirty != 0 {
-				database.Close()
-				t.Fatalf("fixture has %d dirty rows", dirty)
-			}
-			var rootPage, pageSize int64
-			if staleIndex {
-				if err := database.QueryRow("SELECT rootpage FROM sqlite_master WHERE name = 'idx_issues_tombstone'").Scan(&rootPage); err != nil {
-					database.Close()
-					t.Fatal(err)
-				}
-				if err := database.QueryRow("PRAGMA page_size").Scan(&pageSize); err != nil {
-					database.Close()
-					t.Fatal(err)
-				}
-			}
-			if err := database.Close(); err != nil {
-				t.Fatal(err)
-			}
 			if staleIndex {
 				// An intact full status index still sees the tombstone, but a
 				// stale partial index advertises zero cells. Neither alone is proof.
@@ -1766,7 +1930,7 @@ func TestGuardedClaimRecoveryRefusesCleanOmittedTombstone(t *testing.T) {
 			corruptRealBRIssuesRootPage(t, databasePath)
 			beforeDB, beforeJSONL := realBRRecoveryBytes(t, databasePath), realBRRecoveryBytes(t, jsonlPath)
 			ctx, calls := traceRealBRRecovery(t, t.Context(), "")
-			_, err = ClaimBeadForAssignment(ctx, dir, beadID, "RecoveryActor")
+			_, err := ClaimBeadForAssignment(ctx, dir, beadID, "RecoveryActor")
 			if err == nil || !strings.Contains(err.Error(), "tombstone") {
 				t.Fatalf("omitted tombstone claim error=%v", err)
 			}
@@ -1786,12 +1950,11 @@ func TestGuardedClaimRecoveryRefusesCleanOmittedTombstone(t *testing.T) {
 func TestGuardedClaimRebuildPreservesReadableUnflushedState(t *testing.T) {
 	t.Parallel()
 	requireRealBR(t)
-	dir := seedRealBRDir(t, "")
-	beadID := createRealBRBead(t, dir, "claim with readable pending state")
-	editedID := createRealBRBead(t, dir, "old title")
-	deletedID := createRealBRBead(t, dir, "pending deletion")
-	runRealBR(t, dir, "update", editedID, "--title", "unflushed title", "--no-auto-flush", "--json")
-	runRealBR(t, dir, "delete", deletedID, "--force", "--no-auto-flush", "--json")
+	dir, ids := seedRealBRDirWithOpenBeads(t, 2)
+	beadID, editedID := ids[0], ids[1]
+	deletedID := createRealBRBeadWithArgs(t, dir, "pending deletion", "--no-auto-import")
+	runRealBR(t, dir, "update", editedID, "--title", "unflushed title", "--no-auto-import", "--no-auto-flush", "--json")
+	runRealBR(t, dir, "delete", deletedID, "--force", "--no-auto-import", "--no-auto-flush", "--json")
 	databasePath := realBRDatabasePath(t, dir)
 	// Corrupt a derived event index, leaving issues and dirty markers readable.
 	corruptRealBRBTreeRootPage(t, databasePath, "idx_events_issue")
@@ -1815,8 +1978,9 @@ func TestGuardedClaimRebuildPreservesReadableUnflushedState(t *testing.T) {
 func TestGuardedClaimRecoveryRejectsUnverifiedDoctorRepair(t *testing.T) {
 	t.Parallel()
 	requireRealBR(t)
-	dir := seedRealBRDir(t, "")
-	beadID := createRealBRBead(t, dir, "unverified repair")
+	defer acquireLightRealBRSlot()()
+	dir, ids := seedRealBRDirWithOpenBeads(t, 1)
+	beadID := ids[0]
 	databasePath := realBRDatabasePath(t, dir)
 	corruptRealBRIssuesRootPage(t, databasePath)
 	jsonlPath := filepath.Join(dir, ".beads", "issues.jsonl")
@@ -1838,12 +2002,10 @@ exit 2`)
 func TestGuardedClaimRecoveryRejectsTombstoneLostDuringDoctor(t *testing.T) {
 	t.Parallel()
 	requireRealBR(t)
-	source, dir := seedRealBRDir(t, "recovery"), seedRealBRDir(t, "recovery")
-	beadID := createRealBRBead(t, source, "claim while source changes")
-	deletedID := createRealBRBead(t, source, "imported tombstone without local history")
-	runRealBR(t, source, "delete", deletedID, "--force", "--json")
+	sourceJSONL, beadID, deletedID := sharedExportedTombstoneJSONL(t)
+	dir := seedRealBRDir(t, "")
 	jsonlPath := filepath.Join(dir, ".beads", "issues.jsonl")
-	if err := os.WriteFile(jsonlPath, realBRRecoveryBytes(t, filepath.Join(source, ".beads", "issues.jsonl")), 0600); err != nil {
+	if err := os.WriteFile(jsonlPath, sourceJSONL, 0600); err != nil {
 		t.Fatal(err)
 	}
 	runRealBR(t, dir, "sync", "--import-only", "--json")
@@ -1928,7 +2090,7 @@ func TestIsBeadsDBCorruptionError(t *testing.T) {
 
 func assertRealBRStatusAndAssignee(t *testing.T, dir, beadID, wantStatus, wantAssignee string) {
 	t.Helper()
-	output := runRealBR(t, dir, "show", beadID, "--json")
+	output := runRealBR(t, dir, "show", beadID, "--no-auto-import", "--no-auto-flush", "--json")
 	var rows []struct {
 		Status   string `json:"status"`
 		Assignee string `json:"assignee"`
@@ -1972,6 +2134,187 @@ type realBRSeed struct {
 }
 
 var realBRDirSeeds sync.Map // map[string]*realBRSeed
+
+type realBROpenBeadLevel struct {
+	once    sync.Once
+	entries []realBRSeedEntry
+	ids     []string
+	err     error
+}
+
+var sharedRealBROpenBeadLevels [3]realBROpenBeadLevel // indexed by count 1..2
+
+type realBRExportedTombstoneSeed struct {
+	once      sync.Once
+	entries   []realBRSeedEntry
+	jsonl     []byte
+	beadID    string
+	deletedID string
+	err       error
+}
+
+var sharedRealBRExportedTombstoneSeed realBRExportedTombstoneSeed
+
+func ensureRealBRExportedTombstoneSeed(t *testing.T) *realBRExportedTombstoneSeed {
+	t.Helper()
+	sharedRealBRExportedTombstoneSeed.once.Do(func() {
+		// Build directly on the empty br-init seed (rather than waiting for
+		// levels 1 and 2 to flush) so tombstone tests do not sit behind a
+		// multi-level serial chain.
+		baseEntries, err := ensureRealBRBaseSeedEntries("")
+		if err != nil {
+			sharedRealBRExportedTombstoneSeed.err = err
+			return
+		}
+		seedDir, err := os.MkdirTemp("", "ntm-br-tombstone-seed-*")
+		if err != nil {
+			sharedRealBRExportedTombstoneSeed.err = fmt.Errorf("mkdir tombstone seed dir: %w", err)
+			return
+		}
+		defer os.RemoveAll(seedDir)
+		if err := materializeRealBRDirTreeErr(seedDir, baseEntries); err != nil {
+			sharedRealBRExportedTombstoneSeed.err = err
+			return
+		}
+		ids := make([]string, 0, 2)
+		for i := 1; i <= 2; i++ {
+			cmd := exec.Command("br", "create", "--title", "seeded test bead", "--type", "task", "--priority", "2", "--no-auto-import", "--no-auto-flush", "--json")
+			cmd.Dir = seedDir
+			cmd.Env = cleanRealBREnv()
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
+			output, err := cmd.Output()
+			if err != nil {
+				sharedRealBRExportedTombstoneSeed.err = fmt.Errorf("seed tombstone br create #%d: %w\nstdout:\n%s\nstderr:\n%s", i, err, output, stderr.Bytes())
+				return
+			}
+			var created struct {
+				ID string `json:"id"`
+			}
+			if err := json.Unmarshal(output, &created); err != nil || created.ID == "" {
+				sharedRealBRExportedTombstoneSeed.err = fmt.Errorf("parse tombstone seed br create #%d: %v\n%s", i, err, output)
+				return
+			}
+			ids = append(ids, created.ID)
+		}
+		beadID, deletedID := ids[0], ids[1]
+		cmd := exec.Command("br", "delete", deletedID, "--force", "--no-auto-import", "--json")
+		cmd.Dir = seedDir
+		cmd.Env = cleanRealBREnv()
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		if output, err := cmd.Output(); err != nil {
+			sharedRealBRExportedTombstoneSeed.err = fmt.Errorf("seed br delete: %w\nstdout:\n%s\nstderr:\n%s", err, output, stderr.Bytes())
+			return
+		}
+		entries, err := snapshotRealBRDirTree(seedDir)
+		if err != nil {
+			sharedRealBRExportedTombstoneSeed.err = fmt.Errorf("snapshot tombstone seed: %w", err)
+			return
+		}
+		jsonl, err := os.ReadFile(filepath.Join(seedDir, ".beads", "issues.jsonl"))
+		if err != nil {
+			sharedRealBRExportedTombstoneSeed.err = fmt.Errorf("read tombstone seed jsonl: %w", err)
+			return
+		}
+		sharedRealBRExportedTombstoneSeed.entries = entries
+		sharedRealBRExportedTombstoneSeed.jsonl = jsonl
+		sharedRealBRExportedTombstoneSeed.beadID = beadID
+		sharedRealBRExportedTombstoneSeed.deletedID = deletedID
+	})
+	if sharedRealBRExportedTombstoneSeed.err != nil {
+		t.Fatalf("seedRealBRDirWithExportedTombstone: %v", sharedRealBRExportedTombstoneSeed.err)
+	}
+	return &sharedRealBRExportedTombstoneSeed
+}
+
+func seedRealBRDirWithExportedTombstone(t *testing.T) (dir, beadID, deletedID string) {
+	t.Helper()
+	seed := ensureRealBRExportedTombstoneSeed(t)
+	dir = t.TempDir()
+	materializeRealBRDirTree(t, dir, seed.entries)
+	return dir, seed.beadID, seed.deletedID
+}
+
+func sharedExportedTombstoneJSONL(t *testing.T) (jsonl []byte, beadID, deletedID string) {
+	t.Helper()
+	seed := ensureRealBRExportedTombstoneSeed(t)
+	return append([]byte(nil), seed.jsonl...), seed.beadID, seed.deletedID
+}
+
+// seedRealBRDirWithOpenBeads materializes an isolated workspace pre-populated
+// with count (1..2) genuine br-created open beads (all sharing identical
+// defaults so hash-parity tests can compare them directly). Each level builds
+// directly from the br-init seed with --no-auto-flush on intermediate creates
+// so levels 1 and 2 initialize concurrently with only one flush each.
+func seedRealBRDirWithOpenBeads(t *testing.T, count int) (string, []string) {
+	t.Helper()
+	if count < 1 || count > 2 {
+		t.Fatalf("seedRealBRDirWithOpenBeads: unsupported count %d", count)
+	}
+	entries, seedIDs := ensureRealBROpenBeadLevel(t, count)
+	dir := t.TempDir()
+	materializeRealBRDirTree(t, dir, entries)
+	return dir, append([]string(nil), seedIDs...)
+}
+
+func ensureRealBROpenBeadLevel(t *testing.T, count int) ([]realBRSeedEntry, []string) {
+	t.Helper()
+	level := &sharedRealBROpenBeadLevels[count]
+	level.once.Do(func() {
+		baseEntries, err := ensureRealBRBaseSeedEntries("")
+		if err != nil {
+			level.err = err
+			return
+		}
+		seedDir, err := os.MkdirTemp("", "ntm-br-open-seed-*")
+		if err != nil {
+			level.err = fmt.Errorf("mkdir open bead seed dir: %w", err)
+			return
+		}
+		defer os.RemoveAll(seedDir)
+		if err := materializeRealBRDirTreeErr(seedDir, baseEntries); err != nil {
+			level.err = err
+			return
+		}
+		ids := make([]string, 0, count)
+		for i := 1; i <= count; i++ {
+			args := []string{"create", "--title", "seeded test bead", "--type", "task", "--priority", "2", "--no-auto-import", "--json"}
+			if i < count {
+				args = append(args, "--no-auto-flush")
+			}
+			cmd := exec.Command("br", args...)
+			cmd.Dir = seedDir
+			cmd.Env = cleanRealBREnv()
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
+			output, err := cmd.Output()
+			if err != nil {
+				level.err = fmt.Errorf("seed br create #%d/%d: %w\nstdout:\n%s\nstderr:\n%s", i, count, err, output, stderr.Bytes())
+				return
+			}
+			var created struct {
+				ID string `json:"id"`
+			}
+			if err := json.Unmarshal(output, &created); err != nil || created.ID == "" {
+				level.err = fmt.Errorf("parse seed br create #%d/%d: %v\n%s", i, count, err, output)
+				return
+			}
+			ids = append(ids, created.ID)
+		}
+		entries, err := snapshotRealBRDirTree(seedDir)
+		if err != nil {
+			level.err = fmt.Errorf("snapshot seed #%d: %w", count, err)
+			return
+		}
+		level.entries = entries
+		level.ids = ids
+	})
+	if level.err != nil {
+		t.Fatalf("seedRealBRDirWithOpenBeads(%d): %v", count, level.err)
+	}
+	return level.entries, level.ids
+}
 
 func cleanRealBREnv() []string {
 	blocked := map[string]bool{
@@ -2030,35 +2373,46 @@ func snapshotRealBRDirTree(root string) ([]realBRSeedEntry, error) {
 	return entries, err
 }
 
-func materializeRealBRDirTree(t *testing.T, dst string, entries []realBRSeedEntry) {
-	t.Helper()
+func materializeRealBRDirTreeErr(dst string, entries []realBRSeedEntry) error {
 	beadsDir := filepath.Join(dst, ".beads")
 	if err := os.MkdirAll(beadsDir, 0o755); err != nil {
-		t.Fatalf("mkdir seeded .beads: %v", err)
+		return fmt.Errorf("mkdir seeded .beads: %w", err)
 	}
 	for _, entry := range entries {
 		target := filepath.Join(beadsDir, entry.rel)
 		if entry.dir {
 			if err := os.MkdirAll(target, entry.perm); err != nil {
-				t.Fatalf("mkdir seeded %s: %v", entry.rel, err)
+				return fmt.Errorf("mkdir seeded %s: %w", entry.rel, err)
 			}
 			continue
 		}
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-			t.Fatalf("mkdir parent for %s: %v", entry.rel, err)
+			return fmt.Errorf("mkdir parent for %s: %w", entry.rel, err)
 		}
 		if err := os.WriteFile(target, entry.data, entry.perm); err != nil {
-			t.Fatalf("write seeded %s: %v", entry.rel, err)
+			return fmt.Errorf("write seeded %s: %w", entry.rel, err)
 		}
+	}
+	return nil
+}
+
+func materializeRealBRDirTree(t *testing.T, dst string, entries []realBRSeedEntry) {
+	t.Helper()
+	if err := materializeRealBRDirTreeErr(dst, entries); err != nil {
+		t.Fatal(err)
 	}
 }
 
-func seedRealBRDir(t *testing.T, prefix string) string {
-	t.Helper()
+func ensureRealBRBaseSeedEntries(prefix string) ([]realBRSeedEntry, error) {
 	actual, _ := realBRDirSeeds.LoadOrStore(prefix, &realBRSeed{})
 	seed := actual.(*realBRSeed)
 	seed.once.Do(func() {
-		seedDir := t.TempDir()
+		seedDir, err := os.MkdirTemp("", "ntm-br-base-seed-*")
+		if err != nil {
+			seed.err = fmt.Errorf("mkdir br seed dir: %w", err)
+			return
+		}
+		defer os.RemoveAll(seedDir)
 		args := []string{"init"}
 		if prefix != "" {
 			args = append(args, "--prefix", prefix)
@@ -2076,10 +2430,19 @@ func seedRealBRDir(t *testing.T, prefix string) string {
 		seed.entries, seed.err = snapshotRealBRDirTree(seedDir)
 	})
 	if seed.err != nil {
-		t.Fatalf("seedRealBRDir(%q): %v", prefix, seed.err)
+		return nil, fmt.Errorf("seedRealBRDir(%q): %w", prefix, seed.err)
+	}
+	return seed.entries, nil
+}
+
+func seedRealBRDir(t *testing.T, prefix string) string {
+	t.Helper()
+	entries, err := ensureRealBRBaseSeedEntries(prefix)
+	if err != nil {
+		t.Fatal(err)
 	}
 	dir := t.TempDir()
-	materializeRealBRDirTree(t, dir, seed.entries)
+	materializeRealBRDirTree(t, dir, entries)
 	return dir
 }
 
@@ -2094,6 +2457,7 @@ func runRealBR(t *testing.T, dir string, args ...string) []byte {
 	t.Helper()
 	cmd := exec.Command("br", args...)
 	cmd.Dir = dir
+	cmd.Env = cleanRealBREnv()
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	output, err := cmd.Output()
@@ -2103,9 +2467,12 @@ func runRealBR(t *testing.T, dir string, args ...string) []byte {
 	return output
 }
 
-func createRealBRBead(t *testing.T, dir, title string) string {
+func createRealBRBeadWithArgs(t *testing.T, dir, title string, extraArgs ...string) string {
 	t.Helper()
-	output := runRealBR(t, dir, "create", "--title", title, "--type", "task", "--priority", "2", "--json")
+	args := make([]string, 0, 8+len(extraArgs))
+	args = append(args, "create", "--title", title, "--type", "task", "--priority", "2", "--json")
+	args = append(args, extraArgs...)
+	output := runRealBR(t, dir, args...)
 	var created struct {
 		ID string `json:"id"`
 	}
@@ -2119,6 +2486,23 @@ func createRealBRBead(t *testing.T, dir, title string) string {
 }
 
 func realBRDatabasePath(t *testing.T, dir string) string {
+	t.Helper()
+	metadataPath := filepath.Join(dir, ".beads", "metadata.json")
+	if data, err := os.ReadFile(metadataPath); err == nil {
+		var meta struct {
+			Database string `json:"database"`
+		}
+		if json.Unmarshal(data, &meta) == nil && strings.TrimSpace(meta.Database) != "" {
+			if filepath.IsAbs(meta.Database) {
+				return meta.Database
+			}
+			return filepath.Join(dir, ".beads", meta.Database)
+		}
+	}
+	return realBRDatabasePathViaBRInfo(t, dir)
+}
+
+func realBRDatabasePathViaBRInfo(t *testing.T, dir string) string {
 	t.Helper()
 	output := runRealBR(t, dir, "info", "--json", "--no-auto-import", "--no-auto-flush")
 	var info beadsWorkspaceInfo

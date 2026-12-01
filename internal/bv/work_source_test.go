@@ -28,6 +28,7 @@ func sourceGuardFixture(t *testing.T) (string, string) {
 }
 
 func TestActionableSourceFiltersBeforeLimitAndDoesNotDispatchStaleWork(t *testing.T) {
+	t.Parallel()
 	project, path := sourceGuardFixture(t)
 	calls := 0
 	collect := func(ctx context.Context, dir string, n int) ([]TriageRecommendation, error) {
@@ -58,6 +59,7 @@ func TestActionableSourceFiltersBeforeLimitAndDoesNotDispatchStaleWork(t *testin
 }
 
 func TestActionableSourceFailsBeforeToolReadsWhenExistingSourceIsInvalid(t *testing.T) {
+	t.Parallel()
 	project, path := sourceGuardFixture(t)
 	if err := os.WriteFile(path, []byte("invalid JSONL"), 0o600); err != nil {
 		t.Fatal(err)
@@ -73,6 +75,7 @@ func TestActionableSourceFailsBeforeToolReadsWhenExistingSourceIsInvalid(t *test
 }
 
 func TestActionableSourcePreservesDBOnlyOperation(t *testing.T) {
+	t.Parallel()
 	calls := 0
 	got, err := actionableWithWorkSource(context.Background(), t.TempDir(), 3, func(ctx context.Context, dir string, n int) ([]TriageRecommendation, error) {
 		calls++
@@ -87,6 +90,7 @@ func TestActionableSourcePreservesDBOnlyOperation(t *testing.T) {
 }
 
 func TestActionableSourceRetainsExclusionsAndNormalEmptyQueue(t *testing.T) {
+	t.Parallel()
 	project, _ := sourceGuardFixture(t)
 	got, err := actionableWithWorkSource(context.Background(), project, 0, func(context.Context, string, int) ([]TriageRecommendation, error) {
 		return []TriageRecommendation{{ID: "blocked"}}, nil
@@ -161,6 +165,7 @@ esac
 // Operator-gated candidates reach the callers, which report them as skipped
 // and treat gated-only queues as drained; eligibility here must not drop them.
 func TestActionableSourceLeavesOperatorGatesToCallers(t *testing.T) {
+	t.Parallel()
 	project := t.TempDir()
 	if err := os.Mkdir(filepath.Join(project, ".beads"), 0o700); err != nil {
 		t.Fatal(err)
@@ -220,6 +225,7 @@ esac
 // limit (spawn --assign asks for 100), or a gated head of the queue hides the
 // eligible work below it.
 func TestActionableSourceGatedRowsDoNotConsumeLimit(t *testing.T) {
+	t.Parallel()
 	project := t.TempDir()
 	if err := os.Mkdir(filepath.Join(project, ".beads"), 0o700); err != nil {
 		t.Fatal(err)
@@ -258,6 +264,7 @@ func TestActionableSourceGatedRowsDoNotConsumeLimit(t *testing.T) {
 // A project's [assign.work_source] policy reaches the dispatch reader that
 // every assignment path shares (GH #283, bd-3vgvw).
 func TestActionableSourceAppliesProjectWorkSourcePolicy(t *testing.T) {
+	t.Parallel()
 	project := t.TempDir()
 	git := func(args ...string) string {
 		t.Helper()

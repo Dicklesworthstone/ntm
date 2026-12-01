@@ -16,6 +16,7 @@ import (
 var (
 	sharedBeadsRecoveryBRPath string
 	sharedTraceRealBRPath     string
+	sharedFakeBRPath          string
 )
 
 const sharedBeadsRecoveryBRScript = `#!/bin/sh
@@ -63,6 +64,63 @@ fi
 exec "$real_br" "$@"
 `
 
+const sharedFakeBRScript = `#!/bin/sh
+if [ -n "$NTM_TEST_FAKE_BR_ATTEMPTS" ]; then
+  printf 'x\n' >> "$NTM_TEST_FAKE_BR_ATTEMPTS"
+  count=$(wc -l < "$NTM_TEST_FAKE_BR_ATTEMPTS" | tr -d ' ')
+fi
+case "$NTM_TEST_FAKE_BR_MODE" in
+  always_locked)
+    printf 'database is locked\n' >&2
+    exit 1
+    ;;
+  retry_write_lock)
+    if [ "$count" -lt 3 ]; then
+      printf '%s\n' "$NTM_TEST_FAKE_BR_DIAG" >&2
+      exit 1
+    fi
+    printf '%s\n' '{"issues":[],"total":0}'
+    ;;
+  terminal_config)
+    printf '%s\n' 'CONFIG_ERROR: Failed to open write lock .beads/.write.lock: permission denied' >&2
+    exit 1
+    ;;
+  always_write_lock)
+    printf '%s\n' "$NTM_TEST_FAKE_BR_DIAG" >&2
+    exit 1
+    ;;
+  closed_list)
+    case "$*" in
+      *"list --status=closed --json"*)
+        printf '[{"id":"ntm-done-1","title":"first"},{"id":"ntm-done-2","title":"second"}]\n'
+        ;;
+      *)
+        printf 'unexpected br arguments: %s\n' "$*" >&2
+        exit 64
+        ;;
+    esac
+    ;;
+  blocking_sleep)
+    : > "$NTM_TEST_FAKE_BR_MARKER"
+    exec /bin/sleep 30
+    ;;
+  in_progress_list)
+    printf '[{"id":"ntm-active-1","title":"first"},{"id":"ntm-active-2","title":"second"}]\n'
+    ;;
+  mutex_info)
+    printf '%s\n' "$*" >> "$NTM_MUTEX_TEST_LOG"
+    case " $* " in
+      *' info '*) printf '%s\n' "$NTM_MUTEX_TEST_INFO" ;;
+      *) echo 'unexpected br mutation' >&2; exit 2 ;;
+    esac
+    ;;
+  *)
+    printf 'unexpected fake br mode: %s\n' "$NTM_TEST_FAKE_BR_MODE" >&2
+    exit 99
+    ;;
+esac
+`
+
 func initSharedBRTestStubs() (func(), error) {
 	// Materialize static executable test stubs once before any t.Parallel()
 	// goroutine starts so concurrent fork/exec calls never observe an open
@@ -85,7 +143,26 @@ func initSharedBRTestStubs() (func(), error) {
 		cleanup()
 		return nil, fmt.Errorf("write shared trace br stub: %w", err)
 	}
+	sharedFakeBRPath = filepath.Join(dir, "br-fake")
+	if err := os.WriteFile(sharedFakeBRPath, []byte(sharedFakeBRScript), 0o700); err != nil {
+		cleanup()
+		return nil, fmt.Errorf("write shared fake br stub: %w", err)
+	}
 	return cleanup, nil
+}
+
+func withSharedFakeBR(t *testing.T, parent context.Context, mode string, extraEnv ...string) context.Context {
+	t.Helper()
+	if sharedFakeBRPath == "" {
+		t.Fatal("shared fake br stub was not initialized by TestMain")
+	}
+	env := make([]string, 0, len(extraEnv)+1)
+	env = append(env, "NTM_TEST_FAKE_BR_MODE="+mode)
+	env = append(env, extraEnv...)
+	return context.WithValue(parent, brCommandOverrideKey{}, brCommandOverride{
+		binary: sharedFakeBRPath,
+		env:    env,
+	})
 }
 
 type doneObservedContext struct {
@@ -202,11 +279,11 @@ func (w *beadsRecoveryTestWorkspace) context(parent context.Context) context.Con
 // workspace locking and the no-database cache all participate in recovery.
 func setupBeadsRecoveryCommands(t *testing.T, rebuild, doctor beadsRecoveryTestCommand) beadsRecoveryTestWorkspace {
 	t.Helper()
-	databasePath, db := assignmentMutexFixture(t)
-	mutexSQL(t, db, `CREATE INDEX idx_issues_status ON issues(status)`)
-	mutexSQL(t, db, `CREATE INDEX idx_issues_tombstone ON issues(status) WHERE status = 'tombstone'`)
-	mutexIssue(t, db, "ntm-preserved", "tombstone", "")
-	dir := filepath.Dir(databasePath)
+	dir := t.TempDir()
+	databasePath := filepath.Join(dir, "beads.db")
+	if err := os.WriteFile(databasePath, beadsRecoveryFixtureBytes(t), 0o600); err != nil {
+		t.Fatalf("write recovery fixture db: %v", err)
+	}
 	for _, name := range []string{".git", ".beads"} {
 		if err := os.Mkdir(filepath.Join(dir, name), 0o755); err != nil {
 			t.Fatalf("mkdir %s: %v", name, err)
@@ -900,6 +977,7 @@ func TestBeadsMutatorsRejectInactiveContextWithoutInvokingSubprocesses(t *testin
 }
 
 func TestRunBdContextCancelsWhileQueuedForWorkspaceGate(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	if err := os.Mkdir(filepath.Join(dir, ".git"), 0o755); err != nil {
 		t.Fatalf("mkdir .git: %v", err)
@@ -1004,20 +1082,16 @@ func TestGetBeadsSummaryContextCancelsWhileStatsWaitsForWorkspaceGate(t *testing
 }
 
 func TestRunBdContextCancelsDuringTransientRetryBackoff(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	if err := os.Mkdir(filepath.Join(dir, ".git"), 0o755); err != nil {
 		t.Fatalf("mkdir .git: %v", err)
 	}
-	binDir := t.TempDir()
 	marker := filepath.Join(t.TempDir(), "attempts")
-	script := "#!/bin/sh\nprintf 'x\\n' >> " + marker + "\nprintf 'database is locked\\n' >&2\nexit 1\n"
-	if err := os.WriteFile(filepath.Join(binDir, "br"), []byte(script), 0o700); err != nil {
-		t.Fatalf("write fake br: %v", err)
-	}
-	t.Setenv("PATH", binDir)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	ctx = withSharedFakeBR(t, ctx, "always_locked", "NTM_TEST_FAKE_BR_ATTEMPTS="+marker)
 	retryWaitEntered := make(chan time.Duration)
 	continueRetry := make(chan struct{}, 1)
 	result := make(chan error, 1)
@@ -1064,25 +1138,20 @@ func TestRunBdContextCancelsDuringTransientRetryBackoff(t *testing.T) {
 	}
 }
 
-// installFakeBRWithAttempts installs a fake br on PATH that appends one line
-// to the returned attempts file per invocation and runs script after that.
-// The script may reference $attempts (the file path) and $count (invocations
-// so far, including the current one).
-func installFakeBRWithAttempts(t *testing.T, script string) (dir, attempts string) {
+// setupFakeBRWorkspace prepares an isolated git workspace and an attempts file
+// paired with the shared static fake-br stub.
+func setupFakeBRWorkspace(t *testing.T, mode string, extraEnv ...string) (context.Context, string, string) {
 	t.Helper()
-	dir = t.TempDir()
+	dir := t.TempDir()
 	if err := os.Mkdir(filepath.Join(dir, ".git"), 0o755); err != nil {
 		t.Fatalf("mkdir .git: %v", err)
 	}
-	binDir := t.TempDir()
-	attempts = filepath.Join(t.TempDir(), "attempts")
-	full := "#!/bin/sh\nattempts=" + attempts + "\nprintf 'x\\n' >> \"$attempts\"\ncount=$(wc -l < \"$attempts\" | tr -d ' ')\n" + script
-	if err := os.WriteFile(filepath.Join(binDir, "br"), []byte(full), 0o700); err != nil {
-		t.Fatalf("write fake br: %v", err)
-	}
-	// Keep the host PATH: the script shells out to wc/tr.
-	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	return dir, attempts
+	attempts := filepath.Join(t.TempDir(), "attempts")
+	env := make([]string, 0, len(extraEnv)+1)
+	env = append(env, "NTM_TEST_FAKE_BR_ATTEMPTS="+attempts)
+	env = append(env, extraEnv...)
+	ctx := withSharedFakeBR(t, context.Background(), mode, env...)
+	return ctx, dir, attempts
 }
 
 func countFakeBRAttempts(t *testing.T, attempts string) int {
@@ -1099,6 +1168,7 @@ func countFakeBRAttempts(t *testing.T, attempts string) int {
 const brWriteLockTimeoutDiagnostic = "CONFIG_ERROR: Timed out after 5000ms waiting for write lock (database) at .beads/.write.lock. Another br process may be holding that authority; retry after it exits or investigate a stuck process."
 
 func TestIsTransientBeadsDBError(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name   string
 		stderr string
@@ -1114,6 +1184,7 @@ func TestIsTransientBeadsDBError(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			if got := isTransientBeadsDBError(tc.stderr, ""); got != tc.want {
 				t.Fatalf("isTransientBeadsDBError(%q) = %v, want %v", tc.stderr, got, tc.want)
 			}
@@ -1125,6 +1196,7 @@ func TestIsTransientBeadsDBError(t *testing.T) {
 }
 
 func TestTransientBeadsDBBackoffIsBoundedExponentialWithJitter(t *testing.T) {
+	t.Parallel()
 	wantCeilings := []time.Duration{
 		50 * time.Millisecond, 100 * time.Millisecond, 200 * time.Millisecond,
 		400 * time.Millisecond, 800 * time.Millisecond, 800 * time.Millisecond,
@@ -1148,6 +1220,7 @@ func TestTransientBeadsDBBackoffIsBoundedExponentialWithJitter(t *testing.T) {
 }
 
 func TestTransientBeadsRetryDelayHonorsAttemptAndDeadlineBudgets(t *testing.T) {
+	t.Parallel()
 	farDeadline := time.Now().Add(time.Hour)
 	if _, retry := transientBeadsRetryDelay(6, 6, farDeadline); retry {
 		t.Fatal("final attempt must not be retried")
@@ -1161,15 +1234,10 @@ func TestTransientBeadsRetryDelayHonorsAttemptAndDeadlineBudgets(t *testing.T) {
 }
 
 func TestRunBdContextRetriesBeadsWriteLockTimeoutThenSucceeds(t *testing.T) {
-	dir, attempts := installFakeBRWithAttempts(t, `
-if [ "$count" -lt 3 ]; then
-  printf '%s\n' "`+brWriteLockTimeoutDiagnostic+`" >&2
-  exit 1
-fi
-printf '%s\n' '{"issues":[],"total":0}'
-`)
+	t.Parallel()
+	ctx, dir, attempts := setupFakeBRWorkspace(t, "retry_write_lock", "NTM_TEST_FAKE_BR_DIAG="+brWriteLockTimeoutDiagnostic)
 
-	output, err := RunBdContext(context.Background(), dir, "ready", "--json")
+	output, err := RunBdContext(ctx, dir, "ready", "--json")
 	if err != nil {
 		t.Fatalf("RunBdContext returned the transient write-lock timeout: %v", err)
 	}
@@ -1182,12 +1250,10 @@ printf '%s\n' '{"issues":[],"total":0}'
 }
 
 func TestRunBdContextDoesNotRetryTerminalConfigError(t *testing.T) {
-	dir, attempts := installFakeBRWithAttempts(t, `
-printf '%s\n' 'CONFIG_ERROR: Failed to open write lock .beads/.write.lock: permission denied' >&2
-exit 1
-`)
+	t.Parallel()
+	ctx, dir, attempts := setupFakeBRWorkspace(t, "terminal_config")
 
-	_, err := RunBdContext(context.Background(), dir, "ready", "--json")
+	_, err := RunBdContext(ctx, dir, "ready", "--json")
 	if err == nil || !strings.Contains(err.Error(), "Failed to open write lock") {
 		t.Fatalf("RunBdContext error=%v, want the terminal CONFIG_ERROR surfaced", err)
 	}
@@ -1201,13 +1267,10 @@ func TestRunBdContextStopsRetryingContentionAtTotalDeadline(t *testing.T) {
 	transientBeadsRetryBudget = 120 * time.Millisecond
 	t.Cleanup(func() { transientBeadsRetryBudget = previous })
 
-	dir, attempts := installFakeBRWithAttempts(t, `
-printf '%s\n' "`+brWriteLockTimeoutDiagnostic+`" >&2
-exit 1
-`)
+	ctx, dir, attempts := setupFakeBRWorkspace(t, "always_write_lock", "NTM_TEST_FAKE_BR_DIAG="+brWriteLockTimeoutDiagnostic)
 
 	start := time.Now()
-	_, err := RunBdContext(context.Background(), dir, "ready", "--json")
+	_, err := RunBdContext(ctx, dir, "ready", "--json")
 	elapsed := time.Since(start)
 	if err == nil || !strings.Contains(err.Error(), "still contended") || !strings.Contains(err.Error(), "waiting for write lock") {
 		t.Fatalf("RunBdContext error=%v, want contention surfaced after the retry budget", err)
@@ -1221,21 +1284,18 @@ exit 1
 }
 
 func TestGetRecentlyCompletedListContext(t *testing.T) {
+	t.Parallel()
 	t.Run("returns_limited_completed_rows", func(t *testing.T) {
+		t.Parallel()
 		dir := t.TempDir()
 		for _, name := range []string{".git", ".beads"} {
 			if err := os.Mkdir(filepath.Join(dir, name), 0o755); err != nil {
 				t.Fatalf("mkdir %s: %v", name, err)
 			}
 		}
-		binDir := t.TempDir()
-		script := "#!/bin/sh\ncase \"$*\" in\n  *\"list --status=closed --json\"*) printf '[{\"id\":\"ntm-done-1\",\"title\":\"first\"},{\"id\":\"ntm-done-2\",\"title\":\"second\"}]\\n' ;;\n  *) printf 'unexpected br arguments: %s\\n' \"$*\" >&2; exit 64 ;;\nesac\n"
-		if err := os.WriteFile(filepath.Join(binDir, "br"), []byte(script), 0o700); err != nil {
-			t.Fatalf("write fake br: %v", err)
-		}
-		t.Setenv("PATH", binDir)
+		ctx := withSharedFakeBR(t, context.Background(), "closed_list")
 
-		items, err := GetRecentlyCompletedListContext(context.Background(), dir, 1)
+		items, err := GetRecentlyCompletedListContext(ctx, dir, 1)
 		if err != nil {
 			t.Fatalf("GetRecentlyCompletedListContext error: %v", err)
 		}
@@ -1245,22 +1305,18 @@ func TestGetRecentlyCompletedListContext(t *testing.T) {
 	})
 
 	t.Run("cancels_blocking_br", func(t *testing.T) {
+		t.Parallel()
 		dir := t.TempDir()
 		for _, name := range []string{".git", ".beads"} {
 			if err := os.Mkdir(filepath.Join(dir, name), 0o755); err != nil {
 				t.Fatalf("mkdir %s: %v", name, err)
 			}
 		}
-		binDir := t.TempDir()
 		started := filepath.Join(t.TempDir(), "br-started")
-		script := "#!/bin/sh\n: > " + started + "\nexec /bin/sleep 30\n"
-		if err := os.WriteFile(filepath.Join(binDir, "br"), []byte(script), 0o700); err != nil {
-			t.Fatalf("write blocking fake br: %v", err)
-		}
-		t.Setenv("PATH", binDir)
 
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
+		ctx = withSharedFakeBR(t, ctx, "blocking_sleep", "NTM_TEST_FAKE_BR_MARKER="+started)
 		type completedResult struct {
 			items []BeadPreview
 			err   error
@@ -1285,20 +1341,16 @@ func TestGetRecentlyCompletedListContext(t *testing.T) {
 }
 
 func TestGetInProgressListContextZeroLimitReturnsFullList(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	for _, name := range []string{".git", ".beads"} {
 		if err := os.Mkdir(filepath.Join(dir, name), 0o755); err != nil {
 			t.Fatalf("mkdir %s: %v", name, err)
 		}
 	}
-	binDir := t.TempDir()
-	script := "#!/bin/sh\nprintf '[{\"id\":\"ntm-active-1\",\"title\":\"first\"},{\"id\":\"ntm-active-2\",\"title\":\"second\"}]\\n'\n"
-	if err := os.WriteFile(filepath.Join(binDir, "br"), []byte(script), 0o700); err != nil {
-		t.Fatalf("write fake br: %v", err)
-	}
-	t.Setenv("PATH", binDir)
+	ctx := withSharedFakeBR(t, context.Background(), "in_progress_list")
 
-	items, err := GetInProgressListContext(context.Background(), dir, 0)
+	items, err := GetInProgressListContext(ctx, dir, 0)
 	if err != nil {
 		t.Fatalf("GetInProgressListContext error: %v", err)
 	}
@@ -1608,6 +1660,7 @@ func TestGetDependencyContext_HandlesToolErrors(t *testing.T) {
 // blank bead — the alert generator then emitted a stale-bead alert for ID ""
 // because a zero UpdatedAt is older than any threshold.
 func TestUnmarshalBdListEmptyEnvelopeReturnsNoItems(t *testing.T) {
+	t.Parallel()
 	type bead struct {
 		ID    string `json:"id"`
 		Title string `json:"title"`
@@ -1623,6 +1676,7 @@ func TestUnmarshalBdListEmptyEnvelopeReturnsNoItems(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			got, err := UnmarshalBdList[bead](tc.payload)
 			if err != nil {
 				t.Fatalf("UnmarshalBdList: %v", err)
@@ -1637,6 +1691,7 @@ func TestUnmarshalBdListEmptyEnvelopeReturnsNoItems(t *testing.T) {
 // A genuine single object must still parse, so the empty-envelope guard cannot
 // simply disable the fallback.
 func TestUnmarshalBdListStillAcceptsSingleObject(t *testing.T) {
+	t.Parallel()
 	type bead struct {
 		ID string `json:"id"`
 	}
@@ -1656,6 +1711,7 @@ func TestUnmarshalBdListStillAcceptsSingleObject(t *testing.T) {
 // guard was added for (a stale-bead alert for ID "", an envelope returned as a
 // bead), just reached through a different shape.
 func TestUnmarshalBdList_UnrecognizedObjectYieldsNoPhantom(t *testing.T) {
+	t.Parallel()
 	type bead struct {
 		ID    string `json:"id"`
 		Title string `json:"title"`
@@ -1672,6 +1728,7 @@ func TestUnmarshalBdList_UnrecognizedObjectYieldsNoPhantom(t *testing.T) {
 	for _, tc := range cases {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			got, err := UnmarshalBdList[bead](tc.payload)
 			if err != nil {
 				t.Fatalf("UnmarshalBdList: %v", err)
@@ -1690,6 +1747,7 @@ func TestUnmarshalBdList_UnrecognizedObjectYieldsNoPhantom(t *testing.T) {
 
 // A partially-matching object is still a real item and must survive.
 func TestUnmarshalBdList_PartiallyPopulatedObjectIsKept(t *testing.T) {
+	t.Parallel()
 	type bead struct {
 		ID    string `json:"id"`
 		Title string `json:"title"`

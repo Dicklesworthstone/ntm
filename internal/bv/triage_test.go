@@ -45,6 +45,7 @@ func (c *controlledErrorContext) finish(err error) {
 }
 
 func TestGetTriageContextCancelsWhileWaitingForRunLock(t *testing.T) {
+	t.Parallel()
 	triageRunMu.Lock()
 	defer triageRunMu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
@@ -188,26 +189,6 @@ func TestTriageCache(t *testing.T) {
 	}
 }
 
-func TestInvalidateTriageCache(t *testing.T) {
-	if !IsInstalled() {
-		t.Skip("bv not installed")
-	}
-
-	// Ensure test cache is populated (so we don't hit slow bv command)
-	getCachedTriage(t)
-
-	if !IsCacheValid() {
-		t.Error("Cache should be valid")
-	}
-
-	// Invalidate
-	InvalidateTriageCache()
-
-	if IsCacheValid() {
-		t.Error("Cache should be invalid after InvalidateTriageCache")
-	}
-}
-
 func TestGetTriageQuickRef(t *testing.T) {
 	if !IsInstalled() {
 		t.Skip("bv not installed")
@@ -251,6 +232,26 @@ func TestGetNextRecommendation(t *testing.T) {
 	}
 
 	t.Logf("Top recommendation: %s - %s (score: %.2f)", rec.ID, rec.Title, rec.Score)
+}
+
+func TestInvalidateTriageCache(t *testing.T) {
+	if !IsInstalled() {
+		t.Skip("bv not installed")
+	}
+
+	// Ensure test cache is populated (so we don't hit slow bv command)
+	getCachedTriage(t)
+
+	if !IsCacheValid() {
+		t.Error("Cache should be valid")
+	}
+
+	// Invalidate
+	InvalidateTriageCache()
+
+	if IsCacheValid() {
+		t.Error("Cache should be invalid after InvalidateTriageCache")
+	}
 }
 
 // TestReadyBeadLabelsMergesOpenListForEpics is the #224 regression: `br ready`

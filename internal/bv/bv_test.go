@@ -18,6 +18,19 @@ var (
 )
 
 func TestMain(m *testing.M) {
+	// Under `go test -race`, LLVM TSAN defaults to atexit_sleep_ms=1000, causing
+	// every re-exec'd helper subprocess to sleep 1s inside os.Exit. Disable only
+	// the artificial teardown sleep while keeping full race detection intact.
+	if gorace := os.Getenv("GORACE"); !strings.Contains(gorace, "atexit_sleep_ms=") {
+		if gorace == "" {
+			_ = os.Setenv("GORACE", "atexit_sleep_ms=0")
+		} else {
+			_ = os.Setenv("GORACE", gorace+" atexit_sleep_ms=0")
+		}
+	}
+	if os.Getenv("NTM_TEST_FOREIGN_TRACKER_HELPER") != "" {
+		os.Exit(runForeignTrackerOverrideHelper())
+	}
 	cleanupStubs, err := initSharedBRTestStubs()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "init shared br test stubs: %v\n", err)
@@ -142,14 +155,9 @@ func getProjectRoot() string {
 			return cmd.Run() == nil
 		}
 		if runGit("init", "-q", "-b", "main") {
-			_ = runGit("config", "user.email", "test@example.com")
-			_ = runGit("config", "user.name", "Test")
 			_ = runGit("add", ".beads/issues.jsonl")
-			_ = runGit("commit", "-q", "-m", "seed hermetic beads")
+			_ = runGit("-c", "user.email=test@example.com", "-c", "user.name=Test", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "seed hermetic beads")
 			_ = runGit("update-ref", "refs/remotes/origin/main", "HEAD")
-		}
-		if _, err := exec.LookPath("br"); err == nil {
-			_ = exec.Command("br", "--cwd", dir, "sync", "--import-only").Run()
 		}
 		hermeticBVRootDir = dir
 	})
@@ -157,12 +165,14 @@ func getProjectRoot() string {
 }
 
 func TestIsInstalled(t *testing.T) {
+	t.Parallel()
 	// This test verifies the function works - actual result depends on environment
 	result := IsInstalled()
 	t.Logf("bv installed: %v", result)
 }
 
 func TestDriftStatusString(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		status DriftStatus
 		want   string
@@ -176,6 +186,7 @@ func TestDriftStatusString(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.want, func(t *testing.T) {
+			t.Parallel()
 			got := tt.status.String()
 			if got != tt.want {
 				t.Errorf("DriftStatus(%d).String() = %q, want %q", tt.status, got, tt.want)
@@ -230,6 +241,7 @@ func TestHealthSummaryAndDriftStatusJSON(t *testing.T) {
 }
 
 func TestCheckDrift(t *testing.T) {
+	t.Parallel()
 	if !IsInstalled() {
 		t.Skip("bv not installed")
 	}
@@ -258,6 +270,7 @@ func TestCheckDrift(t *testing.T) {
 }
 
 func TestGetInsights(t *testing.T) {
+	t.Parallel()
 	if !IsInstalled() {
 		t.Skip("bv not installed")
 	}
@@ -278,6 +291,7 @@ func TestGetInsights(t *testing.T) {
 }
 
 func TestGetPriority(t *testing.T) {
+	t.Parallel()
 	if !IsInstalled() {
 		t.Skip("bv not installed")
 	}
@@ -298,6 +312,7 @@ func TestGetPriority(t *testing.T) {
 }
 
 func TestGetPlan(t *testing.T) {
+	t.Parallel()
 	if !IsInstalled() {
 		t.Skip("bv not installed")
 	}
@@ -318,6 +333,7 @@ func TestGetPlan(t *testing.T) {
 }
 
 func TestGetRecipes(t *testing.T) {
+	t.Parallel()
 	if !IsInstalled() {
 		t.Skip("bv not installed")
 	}
@@ -343,6 +359,7 @@ func TestGetRecipes(t *testing.T) {
 }
 
 func TestGetTopBottlenecks(t *testing.T) {
+	t.Parallel()
 	if !IsInstalled() {
 		t.Skip("bv not installed")
 	}
@@ -361,6 +378,7 @@ func TestGetTopBottlenecks(t *testing.T) {
 }
 
 func TestGetNextActions(t *testing.T) {
+	t.Parallel()
 	if !IsInstalled() {
 		t.Skip("bv not installed")
 	}
@@ -379,6 +397,7 @@ func TestGetNextActions(t *testing.T) {
 }
 
 func TestBVAccessorRejectsNegativeLimit(t *testing.T) {
+	t.Parallel()
 	if _, err := GetTopBottlenecks("", -1); err == nil {
 		t.Fatal("GetTopBottlenecks(-1) returned no error")
 	}
@@ -388,6 +407,7 @@ func TestBVAccessorRejectsNegativeLimit(t *testing.T) {
 }
 
 func TestGetHealthSummary(t *testing.T) {
+	t.Parallel()
 	if !IsInstalled() {
 		t.Skip("bv not installed")
 	}
@@ -409,6 +429,7 @@ func TestGetHealthSummary(t *testing.T) {
 }
 
 func TestNotInstalled(t *testing.T) {
+	t.Parallel()
 	// Test error behavior when bv is not in PATH
 	// We can't easily test this without modifying PATH, so just verify the error exists
 	if ErrNotInstalled == nil {
@@ -484,6 +505,7 @@ func setGraphPositionInsights(t *testing.T, insights *InsightsResponse, err erro
 }
 
 func TestGeneratePositionSummary(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name     string
 		pos      *GraphPosition
@@ -605,7 +627,9 @@ func TestContainsString(t *testing.T) {
 // directory has no local .beads/ directory, recovery list reads must short-
 // circuit empty rather than letting br walk up into a parent repo (#130).
 func TestHasLocalBeadsDB(t *testing.T) {
+	t.Parallel()
 	t.Run("missing_beads_dir_returns_false", func(t *testing.T) {
+		t.Parallel()
 		dir := t.TempDir()
 		if got := HasLocalBeadsDB(dir); got != false {
 			t.Errorf("HasLocalBeadsDB(%q) = true, want false (no .beads/)", dir)
@@ -613,6 +637,7 @@ func TestHasLocalBeadsDB(t *testing.T) {
 	})
 
 	t.Run("present_beads_dir_returns_true", func(t *testing.T) {
+		t.Parallel()
 		dir := t.TempDir()
 		if err := os.MkdirAll(filepath.Join(dir, ".beads"), 0o755); err != nil {
 			t.Fatalf("MkdirAll(.beads) failed: %v", err)
@@ -623,6 +648,7 @@ func TestHasLocalBeadsDB(t *testing.T) {
 	})
 
 	t.Run("beads_is_a_file_returns_false", func(t *testing.T) {
+		t.Parallel()
 		dir := t.TempDir()
 		if err := os.WriteFile(filepath.Join(dir, ".beads"), []byte("not a dir"), 0o600); err != nil {
 			t.Fatalf("WriteFile(.beads) failed: %v", err)
@@ -633,6 +659,7 @@ func TestHasLocalBeadsDB(t *testing.T) {
 	})
 
 	t.Run("child_without_local_db_does_not_inherit_parent", func(t *testing.T) {
+		t.Parallel()
 		// Reproduces #130's repro shape: parent has a .beads/ directory, child
 		// does not. The child must report no local DB even though the parent has one.
 		parent := t.TempDir()
@@ -657,6 +684,7 @@ func TestHasLocalBeadsDB(t *testing.T) {
 // non-recovery callers — recovery enforcement happens at the call site
 // (cli/spawn.go::loadRecoveryBeads), not in these helpers.
 func TestHasLocalBeadsDBChildDoesNotInheritParent(t *testing.T) {
+	t.Parallel()
 	parent := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(parent, ".beads"), 0o755); err != nil {
 		t.Fatalf("MkdirAll(parent/.beads) failed: %v", err)
@@ -675,6 +703,7 @@ func TestHasLocalBeadsDBChildDoesNotInheritParent(t *testing.T) {
 }
 
 func TestIsNotInitialized(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		msg  string
 		want bool

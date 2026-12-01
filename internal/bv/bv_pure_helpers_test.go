@@ -188,6 +188,7 @@ func TestGetCacheAge(t *testing.T) {
 // =============================================================================
 
 func TestGetSetNoDBState(t *testing.T) {
+	t.Parallel()
 	// Unknown dir returns false
 	if getNoDBState("/nonexistent/path/for/test") {
 		t.Error("unknown dir should return false")

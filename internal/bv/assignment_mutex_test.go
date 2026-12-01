@@ -28,13 +28,25 @@ var (
 func assignmentMutexFixtureBytes(t *testing.T) []byte {
 	t.Helper()
 	assignmentMutexSeedOnce.Do(func() {
-		seedPath := filepath.Join(t.TempDir(), "seed.db")
+		seedDir, err := os.MkdirTemp("", "ntm-bv-mutex-seed-*")
+		if err != nil {
+			assignmentMutexSeedErr = err
+			return
+		}
+		defer os.RemoveAll(seedDir)
+		seedPath := filepath.Join(seedDir, "seed.db")
 		db, err := sql.Open(sqliteutil.DriverName, sqliteutil.FileDSN(seedPath, "busy_timeout(5000)", "foreign_keys(ON)"))
 		if err != nil {
 			assignmentMutexSeedErr = err
 			return
 		}
 		db.SetMaxOpenConns(1)
+		tx, err := db.Begin()
+		if err != nil {
+			_ = db.Close()
+			assignmentMutexSeedErr = fmt.Errorf("begin fixture SQL: %w", err)
+			return
+		}
 		for _, statement := range []string{
 			`CREATE TABLE issues (id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', status TEXT,
 		 assignee TEXT, updated_at TEXT NOT NULL, content_hash TEXT, defer_until TEXT,
@@ -48,11 +60,17 @@ func assignmentMutexFixtureBytes(t *testing.T) []byte {
 			`CREATE TABLE export_hashes (issue_id TEXT PRIMARY KEY, content_hash TEXT)`,
 			`CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT)`,
 		} {
-			if _, err := db.Exec(statement); err != nil {
+			if _, err := tx.Exec(statement); err != nil {
+				_ = tx.Rollback()
 				_ = db.Close()
 				assignmentMutexSeedErr = fmt.Errorf("fixture SQL: %w", err)
 				return
 			}
+		}
+		if err := tx.Commit(); err != nil {
+			_ = db.Close()
+			assignmentMutexSeedErr = fmt.Errorf("commit fixture SQL: %w", err)
+			return
 		}
 		if err := db.Close(); err != nil {
 			assignmentMutexSeedErr = err
@@ -64,6 +82,74 @@ func assignmentMutexFixtureBytes(t *testing.T) []byte {
 		t.Fatal(assignmentMutexSeedErr)
 	}
 	return assignmentMutexSeedBytes
+}
+
+var (
+	beadsRecoverySeedOnce  sync.Once
+	beadsRecoverySeedBytes []byte
+	beadsRecoverySeedErr   error
+)
+
+func beadsRecoveryFixtureBytes(t *testing.T) []byte {
+	t.Helper()
+	baseBytes := assignmentMutexFixtureBytes(t)
+	beadsRecoverySeedOnce.Do(func() {
+		seedDir, err := os.MkdirTemp("", "ntm-bv-recovery-seed-*")
+		if err != nil {
+			beadsRecoverySeedErr = err
+			return
+		}
+		defer os.RemoveAll(seedDir)
+		seedPath := filepath.Join(seedDir, "recovery-seed.db")
+		if err := os.WriteFile(seedPath, baseBytes, 0o600); err != nil {
+			beadsRecoverySeedErr = err
+			return
+		}
+		db, err := sql.Open(sqliteutil.DriverName, sqliteutil.FileDSN(seedPath, "busy_timeout(5000)", "foreign_keys(ON)"))
+		if err != nil {
+			beadsRecoverySeedErr = err
+			return
+		}
+		db.SetMaxOpenConns(1)
+		tx, err := db.Begin()
+		if err != nil {
+			_ = db.Close()
+			beadsRecoverySeedErr = err
+			return
+		}
+		for _, stmt := range []string{
+			`CREATE INDEX idx_issues_status ON issues(status)`,
+			`CREATE INDEX idx_issues_tombstone ON issues(status) WHERE status = 'tombstone'`,
+		} {
+			if _, err := tx.Exec(stmt); err != nil {
+				_ = tx.Rollback()
+				_ = db.Close()
+				beadsRecoverySeedErr = err
+				return
+			}
+		}
+		if _, err := tx.Exec(`INSERT INTO issues (id, title, status, assignee, updated_at, content_hash)
+	 VALUES (?, ?, ?, ?, ?, 'original')`, "ntm-preserved", "private title for ntm-preserved", "tombstone", "", time.Now().UTC().Add(-48*time.Hour).Format(time.RFC3339Nano)); err != nil {
+			_ = tx.Rollback()
+			_ = db.Close()
+			beadsRecoverySeedErr = err
+			return
+		}
+		if err := tx.Commit(); err != nil {
+			_ = db.Close()
+			beadsRecoverySeedErr = err
+			return
+		}
+		if err := db.Close(); err != nil {
+			beadsRecoverySeedErr = err
+			return
+		}
+		beadsRecoverySeedBytes, beadsRecoverySeedErr = os.ReadFile(seedPath)
+	})
+	if beadsRecoverySeedErr != nil {
+		t.Fatal(beadsRecoverySeedErr)
+	}
+	return beadsRecoverySeedBytes
 }
 
 // Use real SQLite connections and the production claim transactions. No br
@@ -90,13 +176,39 @@ func mutexSQL(t *testing.T, db *sql.DB, query string, args ...any) {
 	}
 }
 
-func mutexIssue(t *testing.T, db *sql.DB, id, status, actor string, labels ...string) {
+func mutexTx(t *testing.T, db *sql.DB, fn func(tx *sql.Tx)) {
 	t.Helper()
-	mutexSQL(t, db, `INSERT INTO issues (id, title, status, assignee, updated_at, content_hash)
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatalf("begin fixture tx: %v", err)
+	}
+	fn(tx)
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit fixture tx: %v", err)
+	}
+}
+
+func mutexSQLTx(t *testing.T, tx *sql.Tx, query string, args ...any) {
+	t.Helper()
+	if _, err := tx.Exec(query, args...); err != nil {
+		t.Fatalf("fixture SQL: %v", err)
+	}
+}
+
+func mutexIssueTx(t *testing.T, tx *sql.Tx, id, status, actor string, labels ...string) {
+	t.Helper()
+	mutexSQLTx(t, tx, `INSERT INTO issues (id, title, status, assignee, updated_at, content_hash)
 	 VALUES (?, ?, ?, ?, ?, 'original')`, id, "private title for "+id, status, actor, time.Now().UTC().Add(-48*time.Hour).Format(time.RFC3339Nano))
 	for _, label := range labels {
-		mutexSQL(t, db, "INSERT INTO labels (issue_id, label) VALUES (?, ?)", id, label)
+		mutexSQLTx(t, tx, "INSERT INTO labels (issue_id, label) VALUES (?, ?)", id, label)
 	}
+}
+
+func mutexIssue(t *testing.T, db *sql.DB, id, status, actor string, labels ...string) {
+	t.Helper()
+	mutexTx(t, db, func(tx *sql.Tx) {
+		mutexIssueTx(t, tx, id, status, actor, labels...)
+	})
 }
 
 func mutexRefusal(t *testing.T, err error, groups ...string) {
@@ -112,9 +224,11 @@ func TestAssignmentMutexClaimsSerializeAcrossConnections(t *testing.T) {
 	t.Parallel()
 	path, db := assignmentMutexFixture(t)
 	const count = 16
-	for i := 0; i < count; i++ {
-		mutexIssue(t, db, fmt.Sprintf("task-%d", i), "open", "", "mutex:db")
-	}
+	mutexTx(t, db, func(tx *sql.Tx) {
+		for i := 0; i < count; i++ {
+			mutexIssueTx(t, tx, fmt.Sprintf("task-%d", i), "open", "", "mutex:db")
+		}
+	})
 	start := make(chan struct{})
 	type outcome struct {
 		result  BeadClaimResult
@@ -182,8 +296,10 @@ func TestAssignmentMutexOwnerLifecycleAndNormalization(t *testing.T) {
 		t.Run(tc.status+"/"+tc.owner, func(t *testing.T) {
 			t.Parallel()
 			path, db := assignmentMutexFixture(t)
-			mutexIssue(t, db, "candidate", "open", "", "\t MuTeX: \u2003ÄREA\u00a0", "mutex:ÄREA", "mutex:")
-			mutexIssue(t, db, "private-holder", tc.status, tc.owner, "\u2003MUTEX:ärea\t", "private")
+			mutexTx(t, db, func(tx *sql.Tx) {
+				mutexIssueTx(t, tx, "candidate", "open", "", "\t MuTeX: \u2003ÄREA\u00a0", "mutex:ÄREA", "mutex:")
+				mutexIssueTx(t, tx, "private-holder", tc.status, tc.owner, "\u2003MUTEX:ärea\t", "private")
+			})
 			_, changed, err := claimBeadForAssignmentTransaction(context.Background(), path, "candidate", "worker", nil)
 			if tc.held {
 				mutexRefusal(t, err, "ärea")
@@ -209,9 +325,11 @@ func TestAssignmentMutexOwnerLifecycleAndNormalization(t *testing.T) {
 func TestAssignmentMutexExactRetryReleaseAndIndependentWork(t *testing.T) {
 	t.Parallel()
 	path, db := assignmentMutexFixture(t)
-	mutexIssue(t, db, "first", "open", "", "mutex:db")
-	mutexIssue(t, db, "second", "open", "", "mutex:db", "mutex:docs")
-	mutexIssue(t, db, "independent", "open", "", "mutex:docs")
+	mutexTx(t, db, func(tx *sql.Tx) {
+		mutexIssueTx(t, tx, "first", "open", "", "mutex:db")
+		mutexIssueTx(t, tx, "second", "open", "", "mutex:db", "mutex:docs")
+		mutexIssueTx(t, tx, "independent", "open", "", "mutex:docs")
+	})
 	ctx := context.Background()
 	if _, _, err := claimBeadForAssignmentTransaction(ctx, path, "first", "same-actor", nil); err != nil {
 		t.Fatal(err)
@@ -250,10 +368,12 @@ func TestAssignmentMutexExactRetryReleaseAndIndependentWork(t *testing.T) {
 func TestAssignmentMutexFailedWriteDoesNotHoldGroups(t *testing.T) {
 	t.Parallel()
 	path, db := assignmentMutexFixture(t)
-	mutexIssue(t, db, "failing", "open", "", "mutex:db")
-	mutexIssue(t, db, "next", "open", "", "mutex:db")
-	mutexSQL(t, db, `CREATE TRIGGER fail_claim BEFORE INSERT ON events WHEN NEW.issue_id = 'failing'
+	mutexTx(t, db, func(tx *sql.Tx) {
+		mutexIssueTx(t, tx, "failing", "open", "", "mutex:db")
+		mutexIssueTx(t, tx, "next", "open", "", "mutex:db")
+		mutexSQLTx(t, tx, `CREATE TRIGGER fail_claim BEFORE INSERT ON events WHEN NEW.issue_id = 'failing'
 	 BEGIN SELECT RAISE(ABORT, 'injected event write failure'); END`)
+	})
 	_, changed, err := claimBeadForAssignmentTransaction(context.Background(), path, "failing", "worker", nil)
 	if err == nil || changed || !strings.Contains(err.Error(), "injected event write failure") {
 		t.Fatalf("write failure hidden: %v %v", changed, err)
@@ -273,8 +393,10 @@ func TestAssignmentMutexFailedWriteDoesNotHoldGroups(t *testing.T) {
 func TestAssignmentMutexStaleRecoveryAndIdempotentRecheck(t *testing.T) {
 	t.Parallel()
 	path, db := assignmentMutexFixture(t)
-	mutexIssue(t, db, "stale", "in_progress", "", "mutex:db")
-	mutexIssue(t, db, "holder", "open", "owner", "mutex:db")
+	mutexTx(t, db, func(tx *sql.Tx) {
+		mutexIssueTx(t, tx, "stale", "in_progress", "", "mutex:db")
+		mutexIssueTx(t, tx, "holder", "open", "owner", "mutex:db")
+	})
 	var raw string
 	if err := db.QueryRow("SELECT updated_at FROM issues WHERE id = 'stale'").Scan(&raw); err != nil {
 		t.Fatal(err)
@@ -318,18 +440,20 @@ func TestAssignmentMutexFailsClosedOnUnverifiableHolders(t *testing.T) {
 		t.Run(broken, func(t *testing.T) {
 			t.Parallel()
 			path, db := assignmentMutexFixture(t)
-			mutexIssue(t, db, "candidate", "open", "", "mutex:db")
-			mutexIssue(t, db, "holder", "open", "", "mutex:db")
-			switch broken {
-			case "orphan label":
-				mutexSQL(t, db, "INSERT INTO labels (issue_id, label) VALUES ('absent', 'mutex:db')")
-			case "null lifecycle":
-				mutexSQL(t, db, "UPDATE issues SET status = NULL WHERE id = 'holder'")
-			case "blank lifecycle":
-				mutexSQL(t, db, "UPDATE issues SET status = ' ' WHERE id = 'holder'")
-			case "missing labels":
-				mutexSQL(t, db, "ALTER TABLE labels RENAME TO unavailable_labels")
-			}
+			mutexTx(t, db, func(tx *sql.Tx) {
+				mutexIssueTx(t, tx, "candidate", "open", "", "mutex:db")
+				mutexIssueTx(t, tx, "holder", "open", "", "mutex:db")
+				switch broken {
+				case "orphan label":
+					mutexSQLTx(t, tx, "INSERT INTO labels (issue_id, label) VALUES ('absent', 'mutex:db')")
+				case "null lifecycle":
+					mutexSQLTx(t, tx, "UPDATE issues SET status = NULL WHERE id = 'holder'")
+				case "blank lifecycle":
+					mutexSQLTx(t, tx, "UPDATE issues SET status = ' ' WHERE id = 'holder'")
+				case "missing labels":
+					mutexSQLTx(t, tx, "ALTER TABLE labels RENAME TO unavailable_labels")
+				}
+			})
 			_, changed, err := claimBeadForAssignmentTransaction(context.Background(), path, "candidate", "worker", nil)
 			if err == nil || changed {
 				t.Fatalf("unverifiable holder accepted: changed=%v err=%v", changed, err)
@@ -365,36 +489,29 @@ func TestAssignmentMutexCancellationDoesNotAct(t *testing.T) {
 }
 
 func TestAssignmentMutexPublicClaimRefusesBeforeExport(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("br fixture uses POSIX shell")
 	}
 	path, db := assignmentMutexFixture(t)
-	mutexIssue(t, db, "candidate", "open", "", "mutex:db")
-	mutexIssue(t, db, "holder", "in_progress", "private-owner", "mutex:db")
+	mutexTx(t, db, func(tx *sql.Tx) {
+		mutexIssueTx(t, tx, "candidate", "open", "", "mutex:db")
+		mutexIssueTx(t, tx, "holder", "in_progress", "private-owner", "mutex:db")
+	})
 	project := filepath.Dir(path)
 	if err := os.Mkdir(filepath.Join(project, ".beads"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	bin := t.TempDir()
 	log := filepath.Join(project, "br-calls")
 	info, err := json.Marshal(beadsWorkspaceInfo{DatabasePath: path})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("NTM_MUTEX_TEST_INFO", string(info))
-	t.Setenv("NTM_MUTEX_TEST_LOG", log)
-	const script = `#!/bin/sh
-printf '%s\n' "$*" >> "$NTM_MUTEX_TEST_LOG"
-case " $* " in
-  *' info '*) printf '%s\n' "$NTM_MUTEX_TEST_INFO" ;;
-  *) echo 'unexpected br mutation' >&2; exit 2 ;;
-esac
-`
-	if err := os.WriteFile(filepath.Join(bin, "br"), []byte(script), 0700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	_, err = ClaimBeadForAssignmentWithOperatorGatedLabels(context.Background(), project, "candidate", "worker", nil)
+	ctx := withSharedFakeBR(t, context.Background(), "mutex_info",
+		"NTM_MUTEX_TEST_INFO="+string(info),
+		"NTM_MUTEX_TEST_LOG="+log,
+	)
+	_, err = ClaimBeadForAssignmentWithOperatorGatedLabels(ctx, project, "candidate", "worker", nil)
 	mutexRefusal(t, err, "db")
 	calls, err := os.ReadFile(log)
 	if err != nil {
@@ -432,9 +549,14 @@ func TestAssignmentMutexClaimsSerializeAcrossProcesses(t *testing.T) {
 	var outputs [count]strings.Builder
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
+	mutexTx(t, db, func(tx *sql.Tx) {
+		for i := 0; i < count; i++ {
+			id := fmt.Sprintf("process-%d", i)
+			mutexIssueTx(t, tx, id, "open", "", "mutex:shared")
+		}
+	})
 	for i := 0; i < count; i++ {
 		id := fmt.Sprintf("process-%d", i)
-		mutexIssue(t, db, id, "open", "", "mutex:shared")
 		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestAssignmentMutexProcessWorker$", "-test.count=1")
 		cmd.Env = append(os.Environ(), "NTM_MUTEX_CHILD_DB="+path, "NTM_MUTEX_CHILD_ID="+id)
 		cmd.Stdout, cmd.Stderr = &outputs[i], &outputs[i]
@@ -465,12 +587,14 @@ func TestAssignmentMutexClaimsSerializeAcrossProcesses(t *testing.T) {
 func TestAssignmentMutexFailedCommitDoesNotHoldGroups(t *testing.T) {
 	t.Parallel()
 	path, db := assignmentMutexFixture(t)
-	mutexIssue(t, db, "failing", "open", "", "mutex:db")
-	mutexIssue(t, db, "next", "open", "", "mutex:db")
-	mutexSQL(t, db, "CREATE TABLE required_parent (id INTEGER PRIMARY KEY)")
-	mutexSQL(t, db, `CREATE TABLE deferred_check (id INTEGER REFERENCES required_parent(id) DEFERRABLE INITIALLY DEFERRED)`)
-	mutexSQL(t, db, `CREATE TRIGGER fail_commit AFTER UPDATE ON issues WHEN NEW.id = 'failing'
+	mutexTx(t, db, func(tx *sql.Tx) {
+		mutexIssueTx(t, tx, "failing", "open", "", "mutex:db")
+		mutexIssueTx(t, tx, "next", "open", "", "mutex:db")
+		mutexSQLTx(t, tx, "CREATE TABLE required_parent (id INTEGER PRIMARY KEY)")
+		mutexSQLTx(t, tx, `CREATE TABLE deferred_check (id INTEGER REFERENCES required_parent(id) DEFERRABLE INITIALLY DEFERRED)`)
+		mutexSQLTx(t, tx, `CREATE TRIGGER fail_commit AFTER UPDATE ON issues WHEN NEW.id = 'failing'
 	 BEGIN INSERT INTO deferred_check(id) VALUES (1); END`)
+	})
 	_, changed, err := claimBeadForAssignmentTransaction(context.Background(), path, "failing", "worker", nil)
 	if err == nil || changed || !strings.Contains(err.Error(), "commit assignment Beads claim") {
 		t.Fatalf("commit failure hidden: changed=%v err=%v", changed, err)
