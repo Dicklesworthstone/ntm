@@ -584,6 +584,66 @@ func TestReleaseExactForBeadRecoversUniqueIDDriftAndRejectsAmbiguity(t *testing.
 	}
 }
 
+func TestReleaseExactForBeadMultipleIDsForOnePath(t *testing.T) {
+	const path = "internal/shared.go"
+	for _, tc := range []struct {
+		name      string
+		saved     []int
+		requested []int
+		wantCalls [][]int
+	}{
+		{"both saved", []int{71, 72}, []int{72, 71}, [][]int{{71, 72}, {72}}},
+		{"unrecorded live handle", []int{71}, []int{71, 72}, nil},
+		{"incomplete release request", []int{71, 72}, []int{71}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls [][]int
+			server := newAssignMCPServer(t, map[string]assignToolHandler{
+				"list_file_reservations": func(map[string]interface{}) (interface{}, *agentmail.JSONRPCError) {
+					// The first write releases only 71. Retry just the
+					// surviving handle and verify its disappearance.
+					rows := []agentmail.FileReservation{
+						reconcileReservation(90, "AgentOne", path, "bead assignment: other"),
+					}
+					for i, id := range []int{71, 72} {
+						if len(calls) <= i {
+							rows = append(rows, reconcileReservation(id, "AgentOne", path, "bead assignment: bd-release"))
+						}
+					}
+					return rows, nil
+				},
+				"release_file_reservations": func(args map[string]interface{}) (interface{}, *agentmail.JSONRPCError) {
+					if _, broad := args["paths"]; broad {
+						t.Error("unexpected path-based release")
+					}
+					raw, _ := json.Marshal(args["file_reservation_ids"])
+					var ids []int
+					if err := json.Unmarshal(raw, &ids); err != nil || len(ids) == 0 {
+						t.Errorf("missing exact release IDs: %s", raw)
+					}
+					calls = append(calls, ids)
+					return agentmail.ReleaseReservationsResult{Released: 1}, nil
+				},
+			})
+			defer server.Close()
+			manager := NewFileReservationManager(agentmail.NewClient(agentmail.WithBaseURL(server.URL+"/")), "/test/project")
+			barrier := exactReleaseBarrier("bd-release", "AgentOne")
+			barrier.ReservationIDs = tc.saved
+			released, err := manager.ReleaseExactForBead(t.Context(), barrier, tc.requested, []string{path})
+			if tc.wantCalls == nil {
+				if err == nil || !strings.Contains(err.Error(), "ambiguous") {
+					t.Fatalf("release = %v, %v; want ambiguous", released, err)
+				}
+			} else if err != nil || !reflect.DeepEqual(released, []string{path}) {
+				t.Fatalf("release = %v, %v; want %q", released, err, path)
+			}
+			if !reflect.DeepEqual(calls, tc.wantCalls) {
+				t.Fatalf("release calls = %v, want %v", calls, tc.wantCalls)
+			}
+		})
+	}
+}
+
 func TestReleaseExactForBeadRequiresDurableBarrier(t *testing.T) {
 	manager := newReservationReconcileManager(t, nil)
 	_, err := manager.ReleaseExactForBead(t.Context(), &assignmentstore.Assignment{

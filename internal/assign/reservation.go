@@ -714,6 +714,13 @@ func (m *FileReservationManager) ReleaseExactForBead(ctx context.Context, barrie
 	if err != nil {
 		return nil, err
 	}
+	// A reconciliation read can supply IDs that never made it into the
+	// assignment ledger. Distinguish those from the saved receipt when
+	// several live rows have the same owner, reason, and path.
+	savedIDs, err := normalizeReservationIDs(barrier.ReservationIDs)
+	if err != nil {
+		return nil, fmt.Errorf("invalid saved reservation receipt: %w", err)
+	}
 	wantedPaths := normalizeReservationPathSet(paths)
 	if len(wantedIDs) == 0 && len(wantedPaths) == 0 {
 		return nil, nil
@@ -727,7 +734,7 @@ func (m *FileReservationManager) ReleaseExactForBead(ctx context.Context, barrie
 			return nil, fmt.Errorf("list active reservations for exact release: %w", listErr)
 		}
 		selectedIDs, selectedPaths, selectErr := selectExactReleaseReservations(
-			active, expectedProjectID, beadID, agentName, reason, wantedIDs, wantedPaths,
+			active, expectedProjectID, beadID, agentName, reason, wantedIDs, savedIDs, wantedPaths,
 		)
 		if selectErr != nil {
 			return nil, selectErr
@@ -748,7 +755,7 @@ func (m *FileReservationManager) ReleaseExactForBead(ctx context.Context, barrie
 		return nil, fmt.Errorf("verify exact reservation release: %w", err)
 	}
 	selectedIDs, _, err := selectExactReleaseReservations(
-		remaining, expectedProjectID, beadID, agentName, reason, wantedIDs, wantedPaths,
+		remaining, expectedProjectID, beadID, agentName, reason, wantedIDs, savedIDs, wantedPaths,
 	)
 	if err != nil {
 		return nil, err
@@ -781,7 +788,7 @@ func selectExactReleaseReservations(
 	active []agentmail.FileReservation,
 	expectedProjectID int,
 	beadID, agentName, reason string,
-	wantedIDs map[int]struct{},
+	wantedIDs, savedIDs map[int]struct{},
 	wantedPaths map[string]struct{},
 ) (map[int]struct{}, map[string]struct{}, error) {
 	selectedIDs := make(map[int]struct{})
@@ -818,17 +825,19 @@ func selectExactReleaseReservations(
 	}
 	for path := range wantedPaths {
 		matches := matchesByPath[path]
-		switch len(matches) {
-		case 0:
-			continue
-		case 1:
-			if _, duplicateID := selectedIDs[matches[0]]; duplicateID {
-				return nil, nil, fmt.Errorf("reservation %d is bound to multiple requested paths", matches[0])
+		for _, id := range matches {
+			if len(matches) > 1 {
+				_, requested := wantedIDs[id]
+				_, saved := savedIDs[id]
+				if !requested || !saved {
+					return nil, nil, fmt.Errorf("exact reservation cleanup for %q is ambiguous: reservation %d is outside the saved release IDs", path, id)
+				}
 			}
-			selectedIDs[matches[0]] = struct{}{}
+			if _, duplicate := selectedIDs[id]; duplicate {
+				return nil, nil, fmt.Errorf("reservation %d appears more than once in the active listing", id)
+			}
+			selectedIDs[id] = struct{}{}
 			selectedPaths[path] = struct{}{}
-		default:
-			return nil, nil, fmt.Errorf("exact reservation cleanup for %q is ambiguous: found %d active matching leases", path, len(matches))
 		}
 	}
 	return selectedIDs, selectedPaths, nil
