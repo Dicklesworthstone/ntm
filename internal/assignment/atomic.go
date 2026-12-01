@@ -1359,7 +1359,13 @@ func (c *AtomicCoordinator) ensureReservation(ctx context.Context, req AtomicReq
 	state := effectiveReservationState(recorded)
 	lease := leaseFromAssignment(recorded)
 
-	if state == ReservationReserved {
+	reconciler, canReconcile := c.reserver.(ReservationReconciliationPort)
+	// A saved expiry cannot detect a release while this dispatch was pending.
+	// Recheck required leases before resuming an unsent assignment whenever
+	// the reservation authority supports readback. Release-required receipts
+	// still have to go through their durable cleanup barrier.
+	recheckSaved := state == ReservationReserved && req.RequireReservation && canReconcile && recorded.ReservationError == ""
+	if state == ReservationReserved && !recheckSaved {
 		if recorded.ReservationError != "" {
 			return lease, recorded, fmt.Errorf("reserve files for %s: %w", req.BeadID, RequireReservationRelease(errors.New(recorded.ReservationError)))
 		}
@@ -1379,9 +1385,8 @@ func (c *AtomicCoordinator) ensureReservation(ctx context.Context, req AtomicReq
 		}
 	}
 
-	if state == ReservationReserving || state == ReservationUnknown {
-		reconciler, ok := c.reserver.(ReservationReconciliationPort)
-		if !ok {
+	if recheckSaved || state == ReservationReserving || state == ReservationUnknown {
+		if !canReconcile {
 			return lease, recorded, ErrReservationOutcomeUnknown
 		}
 		reconciliation, reconcileErr := reconciler.ReconcileReservation(ctx, reservationReq, lease)

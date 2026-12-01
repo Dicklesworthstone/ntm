@@ -2558,12 +2558,17 @@ type reconcilingReservationRecorder struct {
 	lease          *LeaseReceipt
 	reserveCalls   int
 	reconcileCalls int
+	reserveErr     error
+	reconcileErr   error
 }
 
 func (r *reconcilingReservationRecorder) Reserve(_ context.Context, req ReservationRequest) (LeaseReceipt, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.reserveCalls++
+	if r.reserveErr != nil {
+		return LeaseReceipt{}, r.reserveErr
+	}
 	expiresAt := time.Date(2030, 7, 11, 13, 0, 0, 0, time.UTC)
 	lease := LeaseReceipt{
 		AgentName: req.AgentName, Target: req.Target, Requested: append([]string(nil), req.RequestedPaths...),
@@ -2577,10 +2582,72 @@ func (r *reconcilingReservationRecorder) ReconcileReservation(_ context.Context,
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.reconcileCalls++
+	if r.reconcileErr != nil {
+		return ReservationReconciliation{}, r.reconcileErr
+	}
 	if r.lease == nil {
 		return ReservationReconciliation{State: ReservationReconciliationAbsent}, nil
 	}
 	return ReservationReconciliation{State: ReservationReconciliationReserved, Lease: *r.lease}, nil
+}
+
+func TestAtomicAssignmentRechecksRequiredLeaseOnUnsentRetry(t *testing.T) {
+	t.Parallel()
+	conflict := errors.New("another agent holds the path")
+	for _, tc := range []struct {
+		name         string
+		change       func(*reconcilingReservationRecorder)
+		wantReserves int
+		wantErr      error
+	}{
+		{"still owned", func(*reconcilingReservationRecorder) {}, 1, nil},
+		{"released", func(r *reconcilingReservationRecorder) { r.lease = nil }, 2, nil},
+		{"reassigned", func(r *reconcilingReservationRecorder) {
+			r.lease = nil
+			r.reserveErr = GuaranteeNoReservation(conflict)
+		}, 2, conflict},
+		{"unavailable", func(r *reconcilingReservationRecorder) {
+			r.reconcileErr = errors.New("Agent Mail unavailable")
+		}, 1, ErrReservationOutcomeUnknown},
+		{"partial", func(r *reconcilingReservationRecorder) {
+			r.lease.Granted = r.lease.Granted[:1]
+		}, 1, ErrReservationReleaseRequired},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := NewStore(testSessionName(t, "atomic-recheck-"+tc.name))
+			req := atomicTestRequest("recheck-key", "%219")
+			req.RequireReservation = true
+			req.RequestedPaths = []string{"src/a.go", "src/b.go"}
+			claimer := &atomicClaimLedger{}
+			reserver := &reconcilingReservationRecorder{}
+			dispatcher := &atomicDispatchRecorder{}
+			dispatcher.failFirst.Store(true)
+			coord := NewAtomicCoordinator(store, claimer, reserver, dispatcher)
+			if _, err := coord.Execute(t.Context(), req); !IsGuaranteedNoActuation(err) {
+				t.Fatalf("seed dispatch error = %v", err)
+			}
+			if reserver.reconcileCalls != 0 {
+				t.Fatalf("fresh grant reread %d times", reserver.reconcileCalls)
+			}
+			tc.change(reserver)
+			out, err := coord.Execute(t.Context(), req)
+			if !errors.Is(err, tc.wantErr) || out.Sent != (tc.wantErr == nil) {
+				t.Fatalf("retry = %+v, %v; want error %v", out, err, tc.wantErr)
+			}
+			wantDispatches := int32(1)
+			if tc.wantErr == nil {
+				wantDispatches++
+				// A sent replay never refreshes its lease or acts again.
+				again, err := coord.Execute(t.Context(), req)
+				if err != nil || !again.Replayed || !again.Sent {
+					t.Fatalf("sent replay = %+v, %v", again, err)
+				}
+			}
+			if reserver.reconcileCalls != 1 || reserver.reserveCalls != tc.wantReserves || dispatcher.calls.Load() != wantDispatches || claimer.calls != 1 {
+				t.Fatalf("reconciles=%d reserves=%d dispatches=%d claims=%d", reserver.reconcileCalls, reserver.reserveCalls, dispatcher.calls.Load(), claimer.calls)
+			}
+		})
+	}
 }
 
 func TestAtomicAssignmentRecoversClaimBarrierBeforeAndAfterActuation(t *testing.T) {
