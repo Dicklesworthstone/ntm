@@ -367,7 +367,7 @@ func TestAttentionEmptyReplayBoundaryDoesNotConsumeLaterExternalWriter(t *testin
 // digest read fails. Preserve the original window, including already scanned
 // background pages, and return the first read error instead of polling to timeout.
 func TestPrintAttentionReadFailurePreservesUndeliveredWindow(t *testing.T) {
-	for _, phase := range []string{"later_poll", "final_digest"} {
+	for _, phase := range []string{"operator_state", "later_poll", "final_digest"} {
 		t.Run(phase, func(t *testing.T) {
 			store, outside := openAttentionReplayReadStores(t)
 			start := appendAttentionReplayReadEvent(t, outside, attentionReplayReadEvent("before wait", ActionabilityBackground))
@@ -376,7 +376,7 @@ func TestPrintAttentionReadFailurePreservesUndeliveredWindow(t *testing.T) {
 				level = ActionabilityActionRequired
 			}
 			appendAttentionReplayReadEvent(t, outside, attentionReplayReadEvent("not yet delivered", level))
-			hooked := &attentionReplayReadHookStore{Store: store}
+			hooked := &attentionReplayReadHookStore{Store: store, beforeHydration: phase == "operator_state"}
 			var restore func()
 			hooked.afterPage = func(since int64, rows []state.StoredAttentionEvent) {
 				hooked.afterPage = nil
@@ -398,9 +398,13 @@ func TestPrintAttentionReadFailurePreservesUndeliveredWindow(t *testing.T) {
 				BackgroundLimit: 1,
 			}
 			output, code := captureAttentionReplayResponse(t, opts)
+			wantReads := 2
+			if phase == "operator_state" {
+				wantReads = 1
+			}
 			if code != 1 || output.Success || output.ErrorCode != ErrCodeInternalError || output.WakeReason != "error" ||
 				output.CursorInfo.StartCursor != start || output.CursorInfo.EndCursor != start ||
-				output.CursorInfo.NextCommand != buildAttentionNextCommand(opts, start) || hooked.pageReads != 2 {
+				output.CursorInfo.NextCommand != buildAttentionNextCommand(opts, start) || hooked.pageReads != wantReads {
 				t.Fatalf("failed %s consumed undisclosed history or hid an error: reads=%d code=%d output=%+v", phase, hooked.pageReads, code, output)
 			}
 			if restore == nil {
@@ -492,20 +496,35 @@ func captureAttentionReplayResponse(t *testing.T, opts AttentionOptions) (Attent
 	return response, code
 }
 
-// The hook executes after the real transaction has obtained its snapshot.
-// An independent connection can then commit an arrival or interrupt the next
-// read without changing the page that was already observed.
+// A nonempty replay page includes its durable operator state. Most tests
+// interrupt the next read after the entire first page was observed. Tests
+// of a failed first page can interrupt between the two database reads.
 type attentionReplayReadHookStore struct {
 	*state.Store
-	afterPage func(int64, []state.StoredAttentionEvent)
-	pageReads int
+	afterPage       func(int64, []state.StoredAttentionEvent)
+	afterHydration  func()
+	beforeHydration bool
+	pageReads       int
 }
 
 func (s *attentionReplayReadHookStore) ReadAttentionStreamPage(since int64, limit int) (state.AttentionReplayWindow, []state.StoredAttentionEvent, error) {
 	s.pageReads++
 	window, rows, err := s.Store.ReadAttentionStreamPage(since, limit)
 	if err == nil && s.afterPage != nil {
-		s.afterPage(since, rows)
+		if len(rows) == 0 || s.beforeHydration {
+			s.afterPage(since, rows)
+		} else {
+			s.afterHydration = func() { s.afterPage(since, rows) }
+		}
 	}
 	return window, rows, err
+}
+
+func (s *attentionReplayReadHookStore) GetAttentionItemStatesForCursors(cursors []int64) (map[int64]state.AttentionItemState, error) {
+	states, err := s.Store.GetAttentionItemStatesForCursors(cursors)
+	if hook := s.afterHydration; err == nil && hook != nil {
+		s.afterHydration = nil
+		hook()
+	}
+	return states, err
 }
