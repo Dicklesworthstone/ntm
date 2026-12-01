@@ -200,7 +200,7 @@ type attentionStreamFeed interface {
 	Stats() robot.JournalStats
 	ReplayForStream(sinceCursor int64, limit int) ([]robot.AttentionEvent, int64, error)
 	Subscribe(robot.AttentionHandler) func()
-	Scope(session string) robot.AttentionScope
+	Scope(session string) (robot.AttentionScope, error)
 }
 
 const (
@@ -432,7 +432,11 @@ func (s *Server) handleAttentionStreamV1(w http.ResponseWriter, r *http.Request)
 	}
 
 	feed := s.getAttentionFeed()
-	scope := feed.Scope(sessionFilter)
+	scope, err := feed.Scope(sessionFilter)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "attention stream setup failed: "+err.Error())
+		return
+	}
 	prepared, err := prepareAttentionStream(feed, sinceCursor, 100)
 	if err != nil {
 		var cursorErr *robot.CursorExpiredError

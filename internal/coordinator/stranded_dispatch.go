@@ -60,6 +60,12 @@ func coordinatorAssignmentSubject(beadID string) string {
 	return fmt.Sprintf("Work Assignment: %s", strings.TrimSpace(beadID))
 }
 
+func coordinatorAssignmentThread(key string) string {
+	// Recovered generations can have caller-supplied keys. Hashing keeps the
+	// Agent Mail thread within its length and character limits for every key.
+	return "ntm-assign-" + assignmentstore.PromptSHA256(key)
+}
+
 // strandedDispatchTarget names the pane a stranded row owns, using the same
 // canonical identity the occupancy filter uses. A row whose identity is not
 // canonical cannot be compared against a tmux pane id at all, so it yields no
@@ -75,11 +81,9 @@ func strandedDispatchTarget(recorded *assignmentstore.Assignment) string {
 // probeDispatchDelivery answers "did the message this generation was sending
 // actually land?" against the recipient's Agent Mail inbox.
 //
-// The match is deliberately liberal — subject and a creation time at or after
-// the recorded dispatch start — because a false "not landed" authorizes a
-// second dispatch of work that is already out. The sending coordinator's name
-// is not persisted on old assignments and can change after a restart; the
-// current name therefore cannot exclude a message from recovery evidence.
+// Match the actual prepared payload and generation. The recipient can have
+// several recent assignments for the same bead, and the coordinator's Agent
+// Mail identity may have changed since the original send.
 func (c *SessionCoordinator) probeDispatchDelivery(ctx context.Context, recorded *assignmentstore.Assignment) (assignmentstore.DispatchReceipt, bool, error) {
 	if c.dispatchDeliveryProbeFn != nil {
 		return c.dispatchDeliveryProbeFn(ctx, recorded)
@@ -94,17 +98,19 @@ func (c *SessionCoordinator) probeDispatchDelivery(ctx context.Context, recorded
 	if recipient == "" {
 		return assignmentstore.DispatchReceipt{}, false, errors.New("assignment records no Agent Mail recipient")
 	}
+	thread := recorded.DispatchMailThread
+	if thread != "" && thread != coordinatorAssignmentThread(recorded.IdempotencyKey) {
+		return assignmentstore.DispatchReceipt{}, false, errors.New("recorded Agent Mail thread does not identify this assignment generation")
+	}
 	opts := agentmail.FetchInboxOptions{
 		ProjectKey:    c.projectKey,
 		AgentName:     recipient,
 		Limit:         coordinatorDispatchProbeLimit,
 		IncludeBodies: true,
 	}
-	if recorded.DispatchStartedAt != nil && !recorded.DispatchStartedAt.IsZero() {
-		since := recorded.DispatchStartedAt.Add(-coordinatorDispatchProbeSkew)
-		opts.SinceTS = &since
-	}
-	messages, err := c.mailClient.FetchInbox(ctx, opts)
+	// Do not hide an exact delivery behind a client/server clock difference,
+	// or infer absence from a partial time window.
+	messages, err := c.mailClient.ReadLiveInbox(ctx, opts)
 	if err != nil {
 		return assignmentstore.DispatchReceipt{}, false, fmt.Errorf("probe %s inbox: %w", recipient, err)
 	}
@@ -120,8 +126,33 @@ func (c *SessionCoordinator) probeDispatchDelivery(ctx context.Context, recorded
 		if strings.TrimSpace(message.Subject) != subject {
 			continue
 		}
-		if !coordinatorProbeMessageIsRecentEnough(recorded, message) {
+		if thread == "" && !coordinatorProbeMessageIsRecentEnough(recorded, message) {
 			continue
+		}
+		if thread != "" && message.ThreadID != nil && *message.ThreadID != "" && *message.ThreadID != thread {
+			if message.BodyMD == recorded.PendingPrompt && message.BodyMD != "" {
+				malformed = errors.New("recorded dispatch payload found in an unexpected Agent Mail thread")
+			}
+			continue // The same bead, assigned in a different mail thread.
+		}
+		if message.BodyMD == "" || message.BodyMD != recorded.PendingPrompt ||
+			assignmentstore.PromptSHA256(message.BodyMD) != recorded.PromptSHA256 {
+			malformed = errors.New("matching assignment subject without the recorded dispatch payload")
+			continue
+		}
+		if thread != "" {
+			if message.ThreadID == nil || *message.ThreadID != thread {
+				malformed = errors.New("matching assignment payload without its recorded Agent Mail thread")
+				continue
+			}
+		} else {
+			// Pre-thread coordinator prompts included their generation's exact
+			// claim instruction. An identical generic pane prompt is ambiguous.
+			actor := assignmentstore.StableClaimActor(recipient, recorded.IdempotencyKey)
+			if actor != recorded.ClaimActor || !strings.Contains(message.BodyMD, "NTM already claimed this bead atomically as `"+actor+"`") {
+				malformed = errors.New("legacy assignment message does not identify its claim generation")
+				continue
+			}
 		}
 		return assignmentstore.DispatchReceipt{
 			DeliveryID: fmt.Sprintf("agent-mail-message-%d", message.ID),
@@ -137,6 +168,11 @@ func (c *SessionCoordinator) probeDispatchDelivery(ctx context.Context, recorded
 		return assignmentstore.DispatchReceipt{}, false, fmt.Errorf(
 			"probe %s inbox: %d messages returned is the whole page, so non-delivery cannot be established",
 			recipient, len(messages))
+	}
+	if thread == "" {
+		// The same ledger also records CLI and robot pane dispatches. An empty
+		// mailbox says nothing about delivery through those transports.
+		return assignmentstore.DispatchReceipt{}, false, errors.New("dispatch transport was not recorded as Agent Mail; the inbox cannot establish non-delivery")
 	}
 	return assignmentstore.DispatchReceipt{}, false, nil
 }

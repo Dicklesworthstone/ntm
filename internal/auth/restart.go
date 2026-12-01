@@ -8,10 +8,10 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Dicklesworthstone/ntm/internal/agent"
@@ -27,7 +27,10 @@ import (
 type Orchestrator struct {
 	cfg                 *config.Config
 	authFlows           map[string]AuthFlow
-	captureOutput       func(string, int) (string, error)
+	client              *tmux.Client
+	lookupPane          func(context.Context, string) (tmux.Pane, error)
+	verifyShell         func(context.Context, tmux.Pane) error
+	lifecycle           *rotation.LifecycleCoordinator
 	sendKeys            func(string, string, bool) error
 	sendKeysForAgent    func(string, string, bool, tmux.AgentType) error
 	sendInterrupt       func(string) error
@@ -37,6 +40,8 @@ type Orchestrator struct {
 	setLaunchSpec       func(context.Context, string, tmux.AgentLaunchSpec) error
 	promptBrowserAuth   func(string) error
 	sleep               func(time.Duration)
+	paneMu              sync.Mutex
+	panes               map[string]tmux.Pane
 }
 
 // AuthFlow interface for provider-specific auth actions
@@ -47,22 +52,132 @@ type AuthFlow interface {
 
 // NewOrchestrator creates a new Orchestrator
 func NewOrchestrator(cfg *config.Config) *Orchestrator {
-	return &Orchestrator{
+	return newOrchestratorWithClient(cfg, tmux.DefaultClient)
+}
+
+func newOrchestratorWithClient(cfg *config.Config, client *tmux.Client) *Orchestrator {
+	if cfg == nil {
+		cfg = config.Default()
+	}
+	o := &Orchestrator{
 		cfg:                 cfg,
 		authFlows:           make(map[string]AuthFlow),
-		captureOutput:       tmux.CapturePaneOutput,
-		sendKeys:            tmux.SendKeys,
-		sendKeysForAgent:    tmux.SendKeysForAgent,
-		sendInterrupt:       tmux.SendInterrupt,
+		client:              client,
+		panes:               make(map[string]tmux.Pane),
+		verifyShell:         client.ValidatePanePersistentShellContext,
 		buildPaneCommand:    tmux.BuildPaneCommand,
 		sanitizePaneCommand: tmux.SanitizePaneCommand,
-		readLaunchSpec:      tmux.DefaultClient.ReadPaneLaunchSpecContext,
-		setLaunchSpec:       tmux.SetPaneLaunchSpecContext,
+		readLaunchSpec:      client.ReadPaneLaunchSpecContext,
 		promptBrowserAuth: func(email string) error {
 			return promptBrowserAuth(os.Stdin, os.Stdout, email)
 		},
 		sleep: time.Sleep,
 	}
+	o.lookupPane = func(ctx context.Context, paneID string) (tmux.Pane, error) {
+		panes, err := client.GetPanesContext(ctx, paneID)
+		if err != nil {
+			return tmux.Pane{}, err
+		}
+		for _, pane := range panes {
+			if pane.ID == paneID {
+				return pane, nil
+			}
+		}
+		return tmux.Pane{}, fmt.Errorf("pane %s no longer exists: %w", paneID, tmux.ErrPaneIdentityChanged)
+	}
+	o.sendKeys = func(paneID, keys string, enter bool) error {
+		ctx, cancel := context.WithTimeout(context.Background(), tmux.DefaultCommandTimeout)
+		defer cancel()
+		guarded, err := o.agentInputContext(ctx, paneID)
+		if err != nil {
+			return err
+		}
+		return client.SendKeysContext(guarded, paneID, keys, enter)
+	}
+	o.sendInterrupt = func(paneID string) error {
+		ctx, cancel := context.WithTimeout(context.Background(), tmux.DefaultCommandTimeout)
+		defer cancel()
+		guarded, err := o.agentInputContext(ctx, paneID)
+		if err != nil {
+			return err
+		}
+		return client.SendInterruptContext(guarded, paneID)
+	}
+	o.setLaunchSpec = func(ctx context.Context, paneID string, spec tmux.AgentLaunchSpec) error {
+		pane, err := o.restartShell(ctx, paneID)
+		if err != nil {
+			return err
+		}
+		return client.SetPaneLaunchSpecIfCurrentContext(tmux.WithObservedPaneAgentType(ctx, pane), paneID, pane.PID, spec)
+	}
+	o.sendKeysForAgent = func(paneID, keys string, enter bool, agentType tmux.AgentType) error {
+		ctx, cancel := context.WithTimeout(context.Background(), tmux.DefaultCommandTimeout)
+		defer cancel()
+		pane, err := o.restartShell(ctx, paneID)
+		if err != nil {
+			return err
+		}
+		return client.SendKeysForAgentIfCurrentContext(tmux.WithObservedPaneAgentType(ctx, pane), paneID, keys, enter, agentType, pane.PID, true)
+	}
+	return o
+}
+
+// observeRestartPane pins the physical pane and its persistent shell for the
+// whole restart, including an arbitrarily long browser confirmation. Never
+// adopt a replacement as a fresh target halfway through the operation.
+func (o *Orchestrator) observeRestartPane(ctx context.Context, paneID string) (tmux.Pane, error) {
+	selector, err := tmux.ParsePaneSelector(paneID)
+	if err != nil || selector.Kind != tmux.PaneSelectorID || selector.Raw != paneID {
+		return tmux.Pane{}, errors.New("auth restart requires an exact physical pane ID")
+	}
+	pane, err := o.lookupPane(ctx, paneID)
+	if err != nil {
+		return tmux.Pane{}, fmt.Errorf("observe auth restart pane: %w", err)
+	}
+	if pane.ID != paneID || pane.PID <= 0 || pane.Dead || pane.IsServicePane() || pane.RotationToken != "" {
+		return tmux.Pane{}, fmt.Errorf("auth restart pane is unavailable or owned by another operation: %w", tmux.ErrPaneIdentityChanged)
+	}
+	if kind := pane.Type.Canonical(); !kind.IsValid() || kind == tmux.AgentUnknown || kind == tmux.AgentUser {
+		return tmux.Pane{}, fmt.Errorf("auth restart target is not an agent pane: %w", tmux.ErrPaneIdentityChanged)
+	}
+	o.paneMu.Lock()
+	defer o.paneMu.Unlock()
+	if o.panes == nil {
+		o.panes = make(map[string]tmux.Pane)
+	}
+	if previous, ok := o.panes[paneID]; ok {
+		if previous.PID != pane.PID || previous.Type.Canonical() != pane.Type.Canonical() || previous.RecordedType != pane.RecordedType {
+			return tmux.Pane{}, fmt.Errorf("auth restart pane identity changed: %w", tmux.ErrPaneIdentityChanged)
+		}
+	} else {
+		if err := o.verifyShell(ctx, pane); err != nil {
+			return tmux.Pane{}, err
+		}
+		o.panes[paneID] = pane
+	}
+	return pane, nil
+}
+
+func (o *Orchestrator) agentInputContext(ctx context.Context, paneID string) (context.Context, error) {
+	pane, err := o.observeRestartPane(ctx, paneID)
+	if err != nil {
+		return nil, err
+	}
+	return tmux.WithPaneMutationGuard(tmux.WithObservedPaneAgentType(ctx, pane), paneID, pane.PID)
+}
+
+func (o *Orchestrator) restartShell(ctx context.Context, paneID string) (tmux.Pane, error) {
+	pane, err := o.observeRestartPane(ctx, paneID)
+	if err != nil {
+		return tmux.Pane{}, err
+	}
+	if err := o.verifyShell(ctx, pane); err != nil {
+		return tmux.Pane{}, err
+	}
+	if !pane.IdleShell() {
+		return tmux.Pane{}, errors.New("auth restart requires the original foreground shell")
+	}
+	return pane, nil
 }
 
 // RestartContext holds context for restarting an agent
@@ -90,8 +205,15 @@ func (o *Orchestrator) ExecuteRestartStrategy(ctx RestartContext) error {
 		return err
 	}
 
-	fsm := rotation.DefaultLifecycleCoordinator()
-	lease, err := fsm.Acquire(ctx.PaneID, "auth-restart", "", "auth_restart")
+	fsm := o.lifecycle
+	var lease *rotation.LifecycleLease
+	var err error
+	if fsm == nil {
+		fsm = rotation.DefaultLifecycleCoordinator()
+		lease, err = fsm.AcquireForClient(o.client, ctx.PaneID, "auth-restart", "", "auth_restart")
+	} else {
+		lease, err = fsm.Acquire(ctx.PaneID, "auth-restart", "", "auth_restart")
+	}
 	if err != nil {
 		return fmt.Errorf("acquire auth restart lifecycle lease: %w", err)
 	}
@@ -132,7 +254,8 @@ func (o *Orchestrator) ExecuteRestartStrategy(ctx RestartContext) error {
 		return fmt.Errorf("browser auth prompt: %w", err)
 	}
 
-	// 4. Start new agent session and mark verified/active
+	// 4. Submit the relaunch. Completion records launch submission; provider
+	// startup and authentication remain observable through the agent monitors.
 	fsmCheckpoint = "start_new_session"
 	if err := o.StartNewAgentSession(ctx); err != nil {
 		_ = fsm.FailRecoverable(lease, "start_new_session", err.Error(), "relaunch agent command in pane")
@@ -152,40 +275,34 @@ func (o *Orchestrator) ExecuteRestartStrategy(ctx RestartContext) error {
 	return completeErr
 }
 
-// TerminateSession tries to gracefully stop the agent, then force kills if needed
+// TerminateSession stops input as soon as the original shell is foreground.
+// A stale exit command or second interrupt must never reach a replacement.
 func (o *Orchestrator) TerminateSession(paneID string, provider string) error {
 	prov := rotation.GetProvider(provider)
-
-	// Try provider-specific exit command first if available
+	steps := []func() error{func() error { return o.sendInterrupt(paneID) }, func() error { return o.sendInterrupt(paneID) }}
 	if prov != nil && prov.ExitCommand() != "" {
-		_ = o.sendKeys(paneID, prov.ExitCommand(), true)
-		o.sleep(1 * time.Second)
+		steps = append([]func() error{func() error { return o.sendKeys(paneID, prov.ExitCommand(), true) }}, steps...)
 	}
-
-	// Try graceful exit (Ctrl+C)
-	if err := o.sendInterrupt(paneID); err != nil {
-		return err
+	for _, step := range steps {
+		ctx, cancel := context.WithTimeout(context.Background(), tmux.DefaultCommandTimeout)
+		pane, err := o.observeRestartPane(ctx, paneID)
+		cancel()
+		if err != nil {
+			return err
+		}
+		if pane.IdleShell() {
+			return nil
+		}
+		if err := step(); err != nil {
+			return fmt.Errorf("terminate auth restart agent: %w", err)
+		}
+		o.sleep(time.Second)
 	}
-	o.sleep(1 * time.Second)
-
-	// Send a second Ctrl+C unconditionally: agent CLIs commonly need two
-	// interrupts to exit, and the extra interrupt is harmless at a shell
-	// prompt (cheaper and more reliable than probing the pane process).
-	if err := o.sendInterrupt(paneID); err != nil {
-		return err
-	}
-	o.sleep(1 * time.Second)
-
 	return nil
 }
 
-var shellPromptRegexps = []*regexp.Regexp{
-	regexp.MustCompile(`\$\s*$`), // bash prompt
-	regexp.MustCompile(`%\s*$`),  // zsh prompt
-	regexp.MustCompile(`>\s*$`),  // generic prompt
-}
-
-// WaitForShellPrompt waits until the pane shows a shell prompt
+// WaitForShellPrompt requires live shell evidence. Provider composers and
+// scrollback often end in the same characters as shell prompts.
 func (o *Orchestrator) WaitForShellPrompt(paneID string, timeout time.Duration) error {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
@@ -194,19 +311,18 @@ func (o *Orchestrator) WaitForShellPrompt(paneID string, timeout time.Duration) 
 	defer ticker.Stop()
 
 	for {
+		pane, err := o.observeRestartPane(ctx, paneID)
+		if err != nil {
+			return err
+		}
+		if pane.IdleShell() {
+			_, err := o.restartShell(ctx, paneID)
+			return err
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-ticker.C:
-			output, err := o.captureOutput(paneID, 5) // Capture last 5 lines
-			if err != nil {
-				return fmt.Errorf("capture pane output: %w", err)
-			}
-			for _, re := range shellPromptRegexps {
-				if re.MatchString(output) {
-					return nil
-				}
-			}
 		}
 	}
 }
@@ -247,6 +363,12 @@ func (o *Orchestrator) StartNewAgentSession(ctx RestartContext) error {
 	prov := rotation.GetProvider(ctx.Provider)
 	if prov == nil {
 		return fmt.Errorf("unknown provider: %s", ctx.Provider)
+	}
+	preflight, stopPreflight := context.WithTimeout(context.Background(), tmux.DefaultCommandTimeout)
+	_, shellErr := o.restartShell(preflight, ctx.PaneID)
+	stopPreflight()
+	if shellErr != nil {
+		return shellErr
 	}
 
 	var agentCmdTemplate string
@@ -433,6 +555,9 @@ func isValidRestartEnvKey(k string) bool {
 }
 
 func validateAutomatedRestartContext(ctx RestartContext) error {
+	if rotation.GetProvider(ctx.Provider) == nil {
+		return fmt.Errorf("unknown provider: %s", ctx.Provider)
+	}
 	rawAgentType := strings.TrimSpace(ctx.AgentType)
 	if rawAgentType == "" {
 		rawAgentType = ctx.Provider

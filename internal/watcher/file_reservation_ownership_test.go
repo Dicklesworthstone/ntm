@@ -407,6 +407,10 @@ func TestWatcherRetriesFailedRenewalWithoutInventingActivity(t *testing.T) {
 	w, client, output, _ := newRecoveryWatcher(t)
 	w.extendOnActivity = true
 	w.checkPaneOutputsFromOwnershipTest(t)
+	lease := w.activeReservations["%7"].leases[100]
+	lease.ExpiresTS.Time = time.Now().Add(time.Minute)
+	w.activeReservations["%7"].leases[100] = lease
+	client.read = func(string) ([]agentmail.FileReservation, error) { return []agentmail.FileReservation{lease}, nil }
 	renews := 0
 	client.renew = func(o agentmail.RenewReservationsOptions) (*agentmail.RenewReservationsResult, error) {
 		renews++
@@ -416,6 +420,7 @@ func TestWatcherRetriesFailedRenewalWithoutInventingActivity(t *testing.T) {
 		if renews == 1 {
 			return nil, errors.New("temporary renewal failure")
 		}
+		lease.ExpiresTS.Time = lease.ExpiresTS.Add(time.Duration(o.ExtendSeconds) * time.Second)
 		return &agentmail.RenewReservationsResult{Renewed: 1}, nil
 	}
 	*output = "Edited src/main.go\nContinuing implementation"
@@ -425,6 +430,70 @@ func TestWatcherRetriesFailedRenewalWithoutInventingActivity(t *testing.T) {
 	w.checkPaneOutputsFromOwnershipTest(t)
 	if renews != 2 || w.activeReservations["%7"].renewalPending || !w.activeReservations["%7"].LastActivity.Equal(observedAt) {
 		t.Fatalf("renews=%d tracked=%+v", renews, w.activeReservations["%7"])
+	}
+}
+
+func TestWatcherRenewalReadbackSelectsOnlyDueIDsAfterLostReply(t *testing.T) {
+	w, client, output, acquisitions := newRecoveryWatcher(t)
+	*output = "Edited src/a.go\nEdited src/b.go\nEdited src/c.go"
+	w.checkPaneOutputsFromOwnershipTest(t)
+	tracked := w.activeReservations["%7"]
+	if tracked == nil || len(tracked.ReservationID) != 3 {
+		t.Fatalf("missing grants: %+v", tracked)
+	}
+	w.extendOnActivity = true
+	server := make(map[int]agentmail.FileReservation)
+	for _, id := range tracked.ReservationID {
+		lease := tracked.leases[id]
+		if id != 102 {
+			lease.ExpiresTS.Time = time.Now().Add(time.Minute)
+		}
+		tracked.leases[id], server[id] = lease, lease
+	}
+	healthy := server[102].ExpiresTS.Time
+	var calls [][]int
+	readable := false
+	client.read = func(string) ([]agentmail.FileReservation, error) {
+		if !readable {
+			return nil, errors.New("server temporarily unreadable")
+		}
+		return []agentmail.FileReservation{server[102], server[100], server[101]}, nil
+	}
+	client.renew = func(o agentmail.RenewReservationsOptions) (*agentmail.RenewReservationsResult, error) {
+		calls = append(calls, append([]int(nil), o.ReservationIDs...))
+		if o.AgentName != "BlueLake" || len(o.ReservationIDs) == 0 || len(o.Paths) != 0 {
+			t.Fatalf("unscoped renewal: %+v", o)
+		}
+		// The first request commits only its first ID before losing its
+		// reply. Retrying the whole set would extend that lease twice.
+		id := o.ReservationIDs[0]
+		lease := server[id]
+		lease.ExpiresTS.Time = lease.ExpiresTS.Add(time.Duration(o.ExtendSeconds) * time.Second)
+		server[id] = lease
+		if len(calls) == 1 {
+			return nil, errors.New("lost renewal reply")
+		}
+		return &agentmail.RenewReservationsResult{Renewed: 1}, nil
+	}
+	*output = "Continuing implementation"
+	w.checkPaneOutputsFromOwnershipTest(t)
+	if len(calls) != 0 {
+		t.Fatalf("mutated an unverifiable lease: %v", calls)
+	}
+	readable = true
+	for i := 0; i < 5; i++ {
+		w.checkPaneOutputsFromOwnershipTest(t)
+	}
+	if !reflect.DeepEqual(calls, [][]int{{100, 101}, {101}}) || *acquisitions != 1 || tracked.renewalPending {
+		t.Fatalf("calls=%v acquisitions=%d tracked=%+v", calls, *acquisitions, tracked)
+	}
+	if !server[102].ExpiresTS.Equal(healthy) {
+		t.Fatal("healthy sibling's expiry changed")
+	}
+	for id, row := range server {
+		if !tracked.leases[id].ExpiresTS.Equal(row.ExpiresTS.Time) {
+			t.Fatalf("lease %d cached expiry %v does not match server %v", id, tracked.leases[id].ExpiresTS, row.ExpiresTS)
+		}
 	}
 }
 
@@ -797,6 +866,10 @@ func TestWatcherStopCancelsInflightWork(t *testing.T) {
 					expireRecoveryLease(t, w)
 				} else {
 					w.extendOnActivity = true
+					lease := w.activeReservations["%7"].leases[100]
+					lease.ExpiresTS.Time = time.Now().Add(time.Minute)
+					w.activeReservations["%7"].leases[100] = lease
+					client.read = func(string) ([]agentmail.FileReservation, error) { return []agentmail.FileReservation{lease}, nil }
 					w.activeReservations["%7"].renewalPending = true
 				}
 			}

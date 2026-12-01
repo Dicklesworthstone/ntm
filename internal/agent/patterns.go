@@ -341,6 +341,11 @@ var (
 
 const agyLiveTailLines = 15
 
+// With background work still running, a keyword in transcript prose does not
+// prove that the provider is blocked. Keep explicit provider/error banners;
+// completed tool output is excluded before matching these anchored rows.
+var agyExplicitRateLimitRe = regexp.MustCompile(`(?im)^[ \t]*(?:[✕✖×■⚠!][ \t]*)?(?:\[(?:api[ \t]+)?error:[ \t]*|(?:api[ \t]+)?error:[ \t]*)?(?:(?:http(?:/[0-9.]+)?[ \t]+|status[ \t:=]+)?429\b|(?:api[ \t]+)?rate[ _-]*limit(?:[ _-]*(?:error|exceeded|reached|hit)|ed)\b|(?:your[ \t]+)?quota[ \t]+(?:has[ \t]+been[ \t]+)?(?:exceeded|exhausted|reached)\b|(?:you[ \t]+(?:have[ \t]+)?)?exceeded[ \t]+your[ \t]+(?:current[ \t]+)?quota\b|you(?:['’.]ve|[ \t]+have)?[ \t]+(?:hit|reached)[ \t]+your[ \t]+(?:(?:usage|plan)[ \t]+)?limits?\b|resource[ _-]*exhausted\b|too[ \t]+many[ \t]+requests\b|(?:usage|request|plan)[ \t]+limits?[ \t]+(?:exceeded|reached|hit)\b)`)
+
 // Claude lists counted job kinds in front of the manage action. Match the
 // list's grammar so new kinds and mixed lists use the same readiness rule.
 const countedJobKind = `[0-9]+\s+[a-zA-Z]+(?:\s+[a-zA-Z]+)*`
@@ -508,6 +513,34 @@ func AntigravityLiveWorkTail(output string, paneWidth int) (tail string, foregro
 		}
 	}
 	return "", false
+}
+
+// AntigravityRateLimitOutput selects rate-limit evidence from the current
+// Antigravity frame. A newer foreground turn supersedes prior limits. Owned
+// background jobs do not prove recovery, but only an explicit provider banner
+// outside completed tool cells may override that live work (#398).
+func AntigravityRateLimitOutput(output string, paneWidth int) string {
+	liveTail, foreground := AntigravityLiveWorkTail(output, paneWidth)
+	if liveTail == "" {
+		return output
+	}
+	if foreground {
+		return liveTail
+	}
+
+	outside := AntigravityOutputOutsideToolResults(output)
+	recent := util.GetLastNLines(trimTrailingBlankLines(outside), 50)
+	if !HasAntigravityRateLimitBanner(recent) {
+		return ""
+	}
+	return recent
+}
+
+// HasAntigravityRateLimitBanner reports an explicit provider limit in the
+// supplied evidence. Call AntigravityRateLimitOutput first when inspecting a
+// full capture so historical banners cannot override a newer foreground turn.
+func HasAntigravityRateLimitBanner(output string) bool {
+	return agyExplicitRateLimitRe.MatchString(stripANSICodes(output))
 }
 
 // AntigravityOutputOutsideToolResults strips completed Antigravity tool cells

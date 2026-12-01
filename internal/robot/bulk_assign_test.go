@@ -4289,6 +4289,23 @@ func TestBulkAssignExplicitReservationPathsWinOverDiscovery(t *testing.T) {
 	}
 }
 
+func TestBulkAssignSendsOnlyDeclaredGlobAndDotDirectoryFile(t *testing.T) {
+	owned := []string{".github/workflows/check.yml", "internal/api/*.go"}
+	h := newBulkReservationHarness(t, "bulk-narrow", &bv.BeadAssignmentDetails{
+		ID: "bd-api", Title: "Edit API files", Status: "open", Description: ownedOutputsDescription(owned...),
+	})
+	output := h.run(t, BulkAssignOptions{AllocationJSON: `{"1":"bd-api"}`, ReserveFiles: true})
+	if !output.Success || len(output.Assignments) != 1 || !output.Assignments[0].PromptSent {
+		t.Fatalf("bulk assignment failed: %+v", output)
+	}
+	if calls := h.mail.reserveCalls; len(calls) != 1 || !reflect.DeepEqual(calls[0].Paths, owned) {
+		t.Fatalf("Agent Mail reserve calls = %+v, want only %v", calls, owned)
+	}
+	if intent := h.store.Get("bd-api"); intent == nil || !reflect.DeepEqual(intent.ReservedPaths, owned) {
+		t.Fatalf("durable reservation scope = %+v, want %v", intent, owned)
+	}
+}
+
 // --reserve-files=false opts out exactly as it does for `ntm assign`:
 // nothing is reserved and Agent Mail is never contacted.
 func TestBulkAssignReserveFilesFalseReservesNothing(t *testing.T) {

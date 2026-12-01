@@ -51,7 +51,17 @@ case " $* " in
       *"@ntm_rotation_token"*) printf '[%s]\n' "${NTM_TEST_ROTATION_TOKEN:-}" ;;
     esac
     ;;
-  *" capture-pane "*) cat "$NTM_TEST_TRUST_SCREEN" ;;
+  *" list-panes "*)
+    command=$NTM_TEST_LIVE_COMMAND
+    if [ -f "$NTM_TEST_TRUST_LOG.captured" ] && [ -n "$NTM_TEST_AFTER_CAPTURE" ]; then
+      command=$NTM_TEST_AFTER_CAPTURE
+    fi
+    printf '%%12_NTM_SEP_1_NTM_SEP_agent_NTM_SEP_%s_NTM_SEP_120_NTM_SEP_30_NTM_SEP_1_NTM_SEP_%s_NTM_SEP_0_NTM_SEP__NTM_SEP__NTM_SEP__NTM_SEP_0_NTM_SEP_[]\n' "$command" "$NTM_TEST_LIVE_PID"
+    ;;
+  *" capture-pane "*)
+    : > "$NTM_TEST_TRUST_LOG.captured"
+    cat "$NTM_TEST_TRUST_SCREEN"
+    ;;
   *" send-keys "*)
     case "$*" in
       *" Escape")
@@ -73,6 +83,9 @@ esac
 	t.Setenv("NTM_TMUX_BINARY", binary)
 	t.Setenv("NTM_TEST_TRUST_LOG", log)
 	t.Setenv("NTM_TEST_TRUST_SCREEN", screen)
+	t.Setenv("NTM_TEST_LIVE_COMMAND", "agent")
+	t.Setenv("NTM_TEST_LIVE_PID", "2147483600")
+	t.Setenv("NTM_TEST_AFTER_CAPTURE", "")
 	t.Setenv("NTM_TEST_COMPOSER_AFTER_ESCAPE", "")
 	t.Setenv("NTM_TEST_COMPOSER_AFTER_CLEAR", "")
 	t.Setenv("NTM_TEST_ROTATION_TOKEN", "")
@@ -122,8 +135,54 @@ func TestTMUXDelivererTrustMenuRefusalIsPreActuationAndRetrySafe(t *testing.T) {
 				t.Fatal(readErr)
 			}
 			lines := strings.Split(strings.TrimSpace(string(commands)), "\n")
-			if len(lines) != 2 || !strings.Contains(lines[0], "@ntm_rotation_token") || !strings.Contains(lines[1], "capture-pane") {
-				t.Fatalf("only quarantine inspection and preflight capture are permitted, got commands:\n%s", commands)
+			if len(lines) != 3 || !strings.Contains(lines[0], "@ntm_rotation_token") || !strings.Contains(lines[1], "list-panes") || !strings.Contains(lines[2], "capture-pane") {
+				t.Fatalf("only quarantine, live pane inspection, and preflight capture are permitted:\n%s", commands)
+			}
+		})
+	}
+}
+
+func TestTMUXDelivererRechecksAgentAfterPlanningAndBeforePaste(t *testing.T) {
+	for _, tc := range []struct {
+		name, command, afterCapture, pid, wantError string
+		clearInput                                  bool
+	}{
+		{"exited after planning", "zsh", "", "2147483600", "PANE_AGENT_DEAD", false},
+		{"exited before clear", "aider", "zsh", "2147483600", "PANE_AGENT_DEAD", true},
+		{"exited before paste", "aider", "zsh", "2147483600", "PANE_AGENT_DEAD", false},
+		{"replaced on the same pane", "aider", "", "2147483601", "root process changed", false},
+		{"another agent in the same shell", "claude", "", "2147483600", "ownership changed", false},
+		{"foreground unavailable", "", "", "2147483600", "cannot verify foreground command", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, log := installTrustDialogTMUX(t, "Ready for work")
+			svc, err := NewService(Ports{Redactor: AllowAllRedactor{}, Deliverer: TMUXDeliverer{}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			const message = "review the changes"
+			prepared, err := svc.Prepare(t.Context(), Request{
+				Session: "review", Message: message, Submit: true, ClearInput: tc.clearInput,
+				Panes: []tmux.Pane{{ID: "%12", Type: tmux.AgentAider, PID: 2147483600, Command: "aider"}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("NTM_TEST_LIVE_COMMAND", tc.command)
+			t.Setenv("NTM_TEST_AFTER_CAPTURE", tc.afterCapture)
+			t.Setenv("NTM_TEST_LIVE_PID", tc.pid)
+			result, err := svc.Dispatch(t.Context(), prepared)
+			if err == nil || !strings.Contains(err.Error(), tc.wantError) || !IsGuaranteedNoDeliveryActuation(err) || result.Success || result.Delivered != 0 || result.Failed != 1 {
+				t.Fatalf("unsafe delivery: result=%+v err=%v", result, err)
+			}
+			data, err := os.ReadFile(log)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, call := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+				if !strings.HasPrefix(call, "display-message ") && !strings.HasPrefix(call, "list-panes ") && !strings.HasPrefix(call, "capture-pane ") {
+					t.Fatalf("expected only observation after planning, got %q", call)
+				}
 			}
 		})
 	}

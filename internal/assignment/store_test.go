@@ -1123,7 +1123,7 @@ func TestPersistenceRecoversReceiptPublishedOnlyToBackup(t *testing.T) {
 	if _, err := store.RecordAtomicClaim(req, ClaimReceipt{BeadID: beadID, Actor: actor, Status: "in_progress", ClaimedAt: now}); err != nil {
 		t.Fatalf("RecordAtomicClaim: %v", err)
 	}
-	if err := store.RecordAtomicDispatchStarted(beadID, key, now); err != nil {
+	if err := store.RecordAtomicDispatchStarted(DispatchRequest{BeadID: beadID, IdempotencyKey: key}, now); err != nil {
 		t.Fatalf("RecordAtomicDispatchStarted: %v", err)
 	}
 
@@ -1866,7 +1866,7 @@ func TestStaleLifecycleWriterPreservesAtomicDispatchBarrierAndReceipt(t *testing
 		t.Fatalf("load dispatch writer: %v", err)
 	}
 	startedAt := time.Now().UTC()
-	if err := dispatchWriter.RecordAtomicDispatchStarted(beadID, key, startedAt); err != nil {
+	if err := dispatchWriter.RecordAtomicDispatchStarted(DispatchRequest{BeadID: beadID, IdempotencyKey: key}, startedAt); err != nil {
 		t.Fatalf("RecordAtomicDispatchStarted: %v", err)
 	}
 	if err := staleLifecycle.MarkCompleted(beadID); err != nil {
@@ -1933,7 +1933,7 @@ func TestReassignExplicitlyReplacesAtomicRecord(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("RecordAtomicClaim: %v", err)
 	}
-	if err := store.RecordAtomicDispatchStarted(req.BeadID, req.IdempotencyKey, now); err != nil {
+	if err := store.RecordAtomicDispatchStarted(DispatchRequest{BeadID: req.BeadID, IdempotencyKey: req.IdempotencyKey}, now); err != nil {
 		t.Fatalf("RecordAtomicDispatchStarted: %v", err)
 	}
 	if err := store.RecordAtomicDispatchSent(req.BeadID, req.IdempotencyKey, req.Prompt, DispatchReceipt{DeliveryID: "old-receipt"}, now); err != nil {
@@ -2015,7 +2015,7 @@ func TestDestructiveStoreMutationsRejectStaleAtomicBarrier(t *testing.T) {
 				t.Fatalf("load barrier writer: %v", err)
 			}
 			startedAt := now.Add(time.Second)
-			if err := barrierWriter.RecordAtomicDispatchStarted(beadID, key, startedAt); err != nil {
+			if err := barrierWriter.RecordAtomicDispatchStarted(DispatchRequest{BeadID: beadID, IdempotencyKey: key}, startedAt); err != nil {
 				t.Fatalf("RecordAtomicDispatchStarted: %v", err)
 			}
 
@@ -3115,7 +3115,7 @@ func TestAssignmentClearRejectsUnknownDispatchOutcome(t *testing.T) {
 	if _, err := store.RecordAtomicIntent(request, actor, now); err != nil {
 		t.Fatalf("RecordAtomicIntent: %v", err)
 	}
-	if err := store.RecordAtomicDispatchStarted(beadID, request.IdempotencyKey, now); err != nil {
+	if err := store.RecordAtomicDispatchStarted(DispatchRequest{BeadID: beadID, IdempotencyKey: request.IdempotencyKey}, now); err != nil {
 		t.Fatalf("RecordAtomicDispatchStarted: %v", err)
 	}
 	_, err := store.BeginClear(t.Context(), beadID, now.Add(time.Second))
@@ -3151,7 +3151,7 @@ func TestBeginClearForceIfStatusStillGuardsStatus(t *testing.T) {
 	if _, err := store.RecordAtomicIntent(request, StableClaimActor(request.Actor, request.IdempotencyKey), now); err != nil {
 		t.Fatalf("RecordAtomicIntent: %v", err)
 	}
-	if err := store.RecordAtomicDispatchStarted(beadID, request.IdempotencyKey, now); err != nil {
+	if err := store.RecordAtomicDispatchStarted(DispatchRequest{BeadID: beadID, IdempotencyKey: request.IdempotencyKey}, now); err != nil {
 		t.Fatalf("RecordAtomicDispatchStarted: %v", err)
 	}
 	// Force bypasses only the dispatch-outcome barrier, never the status guard.

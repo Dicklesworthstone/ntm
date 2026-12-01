@@ -1522,6 +1522,9 @@ func TestFetchInbox_WithAllOptions(t *testing.T) {
 	}
 
 	// Verify optional args were set
+	if receivedArgs["mark_read"] != false {
+		t.Fatalf("fetch_inbox must preserve unread state: mark_read = %v", receivedArgs["mark_read"])
+	}
 	if receivedArgs["urgent_only"] != true {
 		t.Errorf("urgent_only = %v, want true", receivedArgs["urgent_only"])
 	}
@@ -1533,6 +1536,34 @@ func TestFetchInbox_WithAllOptions(t *testing.T) {
 	}
 	if receivedArgs["since_ts"] == nil {
 		t.Error("expected since_ts to be set")
+	}
+}
+
+func TestFetchInboxStrictServerUsesReadOnlyResource(t *testing.T) {
+	since := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	const uri = "resource://inbox/BlueLake?agent_token=local%2Btoken&format=json&include_bodies=true&limit=5&project=%2Fmy+project&since_ts=2026-01-01T00%3A00%3A00Z&urgent_only=true"
+	var toolCalls, resourceReads int
+	server := httptest.NewServer(mockMCPHandler(t, map[string]func(map[string]interface{}) (interface{}, *JSONRPCError){
+		"fetch_inbox": func(args map[string]interface{}) (interface{}, *JSONRPCError) {
+			toolCalls++
+			if args["mark_read"] != false {
+				t.Error("retried inbox tool without the non-consuming option")
+			}
+			return MCPToolResult{IsError: true, Content: []MCPContentBlock{{Type: "text", Text: "mark_read: Unexpected keyword argument"}}}, nil
+		},
+		"resource:" + uri: func(_ map[string]interface{}) (interface{}, *JSONRPCError) {
+			resourceReads++
+			return map[string]any{"contents": []map[string]string{{"text": `{"agent":"BlueLake","project":"/my project","messages":[{"id":31,"body_md":"review","read_at":null}]}`}}}, nil
+		},
+	}))
+	defer server.Close()
+	client := NewClient(WithBaseURL(server.URL + "/"))
+	client.SetRegistrationToken("/my project", "BlueLake", "local+token")
+	rows, err := client.FetchInbox(context.Background(), FetchInboxOptions{
+		ProjectKey: "/my project", AgentName: "BlueLake", UrgentOnly: true, IncludeBodies: true, Limit: 5, SinceTS: &since,
+	})
+	if err != nil || len(rows) != 1 || rows[0].ID != 31 || rows[0].ReadAt != nil || rows[0].BodyMD != "review" || toolCalls != 1 || resourceReads != 1 {
+		t.Fatalf("peek returned rows=%v err=%v, tool calls=%d resource reads=%d", rows, err, toolCalls, resourceReads)
 	}
 }
 

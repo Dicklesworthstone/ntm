@@ -68,7 +68,7 @@ func (s *spawnIdentityMailServer) start(t *testing.T) *httptest.Server {
 		var result interface{}
 		switch req.Params.Name {
 		case "ensure_project":
-			result = map[string]interface{}{"id": 7, "slug": "proj", "human_key": req.Params.Arguments["project_key"]}
+			result = map[string]interface{}{"id": 7, "slug": "proj", "human_key": req.Params.Arguments["human_key"]}
 		case "create_agent_identity":
 			program, _ := req.Params.Arguments["program"].(string)
 			s.programs = append(s.programs, program)

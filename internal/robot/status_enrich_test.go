@@ -151,6 +151,45 @@ func TestDetectRateLimit(t *testing.T) {
 	}
 }
 
+func TestDetectRateLimitAntigravityCurrentEvidence(t *testing.T) {
+	t.Parallel()
+
+	const background = ">\n? for shortcuts · Gemini 4 Neon · 1 task(s) · /tasks\n"
+	const foreground = ">\nesc to cancel · Gemini 4 Neon\n"
+	for _, agentType := range []string{"agy", "antigravity"} {
+		t.Run(agentType, func(t *testing.T) {
+			for _, tc := range []struct {
+				name    string
+				content string
+				want    bool
+			}{
+				{"transcript prose", "The rate limit configuration and capacity look correct.\n" + background, false},
+				{"completed tool", "● Ran 1 command\n  Rate limit exceeded; retry in 60s\n" + background, false},
+				{"tool header before lookback", "● Ran 1 command\n" + strings.Repeat("  checking configuration\n", 55) + "  Rate limit exceeded; retry in 60s\n" + background, false},
+				{"foreground recovery", "Rate limit exceeded; retry in 60s\n" + foreground, false},
+				{"new foreground wall", foreground + "Rate limit exceeded; retry in 60s\n", true},
+				{"background provider wall", "Rate limit exceeded; retry in 60s\n" + background, true},
+				{"background current quota wall", "[API Error: You exceeded your current quota.]\n" + background, true},
+				{"current quota foreground recovery", "[API Error: You exceeded your current quota.]\n" + foreground, false},
+				{"no recovery evidence", "Rate limit exceeded; retry in 60s\n>\n? for shortcuts\n", true},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					detected, match := detectRateLimit(tc.content, agentType)
+					if detected != tc.want {
+						t.Fatalf("detected = %v, want %v; match = %q", detected, tc.want, match)
+					}
+					if tc.want && match == "" {
+						t.Fatal("provider wall has no rate-limit evidence")
+					}
+					if !tc.want && match != "" {
+						t.Fatalf("historical evidence survived: %q", match)
+					}
+				})
+			}
+		})
+	}
+}
+
 // ====================
 // Output Activity Tracking Tests
 // ====================

@@ -487,7 +487,9 @@ func BenchmarkFilterEventsForRobot_NoFilter(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_ = filterEventsForRobot(fixture.events, opts)
+		if _, err := filterEventsForRobot(fixture.events, opts); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 
@@ -498,7 +500,9 @@ func BenchmarkFilterEventsForRobot_SessionFilter(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_ = filterEventsForRobot(fixture.events, opts)
+		if _, err := filterEventsForRobot(fixture.events, opts); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 
@@ -509,7 +513,9 @@ func BenchmarkFilterEventsForRobot_CategoryFilter(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_ = filterEventsForRobot(fixture.events, opts)
+		if _, err := filterEventsForRobot(fixture.events, opts); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 
@@ -520,7 +526,9 @@ func BenchmarkFilterEventsForRobot_ActionabilityFilter(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_ = filterEventsForRobot(fixture.events, opts)
+		if _, err := filterEventsForRobot(fixture.events, opts); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 
@@ -535,7 +543,9 @@ func BenchmarkFilterEventsForRobot_CombinedFilters(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_ = filterEventsForRobot(fixture.events, opts)
+		if _, err := filterEventsForRobot(fixture.events, opts); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 
@@ -921,7 +931,9 @@ func TestLatencyRegression_Filter(t *testing.T) {
 
 	for i := 0; i < iterations; i++ {
 		start := time.Now()
-		_ = filterEventsForRobot(fixture.events, opts)
+		if _, err := filterEventsForRobot(fixture.events, opts); err != nil {
+			t.Fatal(err)
+		}
 		totalDuration += time.Since(start)
 	}
 

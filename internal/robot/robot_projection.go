@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Dicklesworthstone/ntm/internal/alerts"
 	"github.com/Dicklesworthstone/ntm/internal/config"
 	"github.com/Dicklesworthstone/ntm/internal/git"
 	"github.com/Dicklesworthstone/ntm/internal/robot/adapters"
@@ -68,9 +69,6 @@ func RefreshNormalizedProjection(ctx context.Context, store *state.Store, projec
 	if signals == nil {
 		return nil
 	}
-	if tmuxErr != nil {
-		return fmt.Errorf("collect tmux projection: %w", tmuxErr)
-	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -97,7 +95,11 @@ func RefreshNormalizedProjection(ctx context.Context, store *state.Store, projec
 	if err != nil && !errors.Is(err, adapters.ErrWorkSnapshotUnavailable) {
 		return fmt.Errorf("publish durable work: %w", err)
 	}
-	return RefreshTrackerAttention(ctx, GetAttentionFeed(), resolvedProjectDir)
+	err = RefreshTrackerAttention(ctx, GetAttentionFeed(), resolvedProjectDir)
+	if tmuxErr != nil {
+		return errors.Join(fmt.Errorf("collect tmux projection: %w", tmuxErr), err)
+	}
+	return err
 }
 
 // RefreshTrackerAttention publishes changes from the complete canonical
@@ -330,31 +332,40 @@ func collectNormalizedTmuxProjectionContext(ctx context.Context, store *state.St
 		cfg = config.Default()
 	}
 
-	_, mailAgents, mailStats := fetchAgentMailDataContext(ctx, projectDir)
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-
+	// Order inventories by when enumeration began. Pane enrichment can finish
+	// much later, after another process has already observed a replacement.
+	inventoryAt := time.Now().UTC()
 	sessions, err := tmux.ListSessionsContext(ctx)
 	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, ctxErr
-		}
+		return nil, fmt.Errorf("list sessions: %w", err)
+	}
+	if len(sessions) == 0 {
 		return &NormalizedSnapshot{
 			Sessions:    []state.RuntimeSession{},
 			Agents:      []state.RuntimeAgent{},
-			CollectedAt: time.Now().UTC(),
+			CollectedAt: inventoryAt,
 		}, nil
 	}
 
 	// Optimization: Get all panes across all sessions in one tmux call
 	allPanes, err := tmux.GetAllPanesContext(ctx)
 	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, ctxErr
+		return nil, fmt.Errorf("list panes: %w", err)
+	}
+	// A tmux session always contains a pane. A session created or removed
+	// between the two listings makes this observation unsafe to reconcile.
+	if len(allPanes) != len(sessions) {
+		return nil, errors.New("session inventory changed while listing panes")
+	}
+	for _, session := range sessions {
+		if len(allPanes[session.Name]) == 0 {
+			return nil, fmt.Errorf("missing panes for session %q during inventory", session.Name)
 		}
-		// Fallback: create empty map if failed
-		allPanes = make(map[string][]tmux.Pane)
+	}
+	_, mailAgents, mailStats := fetchAgentMailDataContext(ctx, projectDir)
+	roster := newProjectPaneRoster(projectDir, sessions, mailAgents)
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
 	adapterConfig := DefaultTmuxAdapterConfig()
@@ -409,7 +420,7 @@ func collectNormalizedTmuxProjectionContext(ctx context.Context, store *state.St
 		// Ensure panes are associated with the session for the adapter
 		sessions[i].Panes = append([]tmux.Pane(nil), panes...)
 
-		agentMapping := resolveAgentsForSession(panes, mailAgents)
+		agentMapping := roster.forSession(sessions[i].Name, panes)
 		agents := make([]Agent, 0, len(panes))
 		outputTails := make(map[string]string, len(panes))
 
@@ -465,25 +476,22 @@ func collectNormalizedTmuxProjectionContext(ctx context.Context, store *state.St
 		snapshot = &NormalizedSnapshot{
 			Sessions:    []state.RuntimeSession{},
 			Agents:      []state.RuntimeAgent{},
-			CollectedAt: time.Now().UTC(),
+			CollectedAt: inventoryAt,
 		}
 	}
 
-	collectedAt := snapshot.CollectedAt.UTC()
-	if collectedAt.IsZero() {
-		collectedAt = time.Now().UTC()
-	}
+	snapshot.CollectedAt = inventoryAt
 	if staleAfter <= 0 {
 		staleAfter = normalizedProjectionStaleAfter
 	}
-	expiresAt := collectedAt.Add(staleAfter)
+	expiresAt := inventoryAt.Add(staleAfter)
 
 	for i := range snapshot.Sessions {
-		snapshot.Sessions[i].CollectedAt = collectedAt
+		snapshot.Sessions[i].CollectedAt = inventoryAt
 		snapshot.Sessions[i].StaleAfter = expiresAt
 	}
 	for i := range snapshot.Agents {
-		snapshot.Agents[i].CollectedAt = collectedAt
+		snapshot.Agents[i].CollectedAt = inventoryAt
 		snapshot.Agents[i].StaleAfter = expiresAt
 		if stats, ok := mailStats[snapshot.Agents[i].AgentMailName]; ok {
 			snapshot.Agents[i].PendingMail = stats.Unread
@@ -600,36 +608,10 @@ func persistNormalizedProjection(store *state.Store, signals *adapters.Aggregate
 	handoffRow := buildRuntimeHandoffRow(signals.Coordination, collectedAt, expiresAt)
 	quotaRows := buildRuntimeQuotaRows(signals.Quota, collectedAt, expiresAt)
 	healthRows := buildSourceHealthRows(signals.Health, collectedAt)
-	sessionRows := buildRuntimeSessionRows(tmuxSnapshot, collectedAt, expiresAt)
-	agentRows := buildRuntimeAgentRows(tmuxSnapshot, collectedAt, expiresAt)
 
 	existingWork, err := store.ListFreshRuntimeWork("", 0)
 	if err != nil {
 		return fmt.Errorf("list runtime work: %w", err)
-	}
-	existingSessions, err := store.GetFreshRuntimeSessions()
-	if err != nil {
-		return fmt.Errorf("list runtime sessions: %w", err)
-	}
-	existingCoordination, err := store.ListFreshRuntimeCoordination("")
-	if err != nil {
-		return fmt.Errorf("list runtime coordination: %w", err)
-	}
-	existingQuota, err := store.ListFreshRuntimeQuota("")
-	if err != nil {
-		return fmt.Errorf("list runtime quota: %w", err)
-	}
-	existingHealth, err := store.GetAllSourceHealth()
-	if err != nil {
-		return fmt.Errorf("list source health: %w", err)
-	}
-	existingAgentsBySession := make(map[string][]state.RuntimeAgent, len(existingSessions))
-	for _, item := range existingSessions {
-		agents, err := store.GetRuntimeAgentsBySession(item.Name)
-		if err != nil {
-			return fmt.Errorf("list runtime agents for %s: %w", item.Name, err)
-		}
-		existingAgentsBySession[item.Name] = agents
 	}
 	if err := persistNormalizedIncidents(store, signals); err != nil {
 		return err
@@ -648,67 +630,19 @@ func persistNormalizedProjection(store *state.Store, signals *adapters.Aggregate
 		// no mail. Preserve unobserved rows on failed or bounded collections,
 		// without renewing their original freshness deadline. Successfully
 		// read inboxes still replace their own rows below, including zeros.
-		if signals.Coordination != nil && signals.Coordination.MailComplete && !signals.Coordination.MailScopeRestricted {
-			for _, item := range existingCoordination {
-				if _, ok := coordinationRows[item.AgentName]; ok {
-					continue
-				}
-				if err := tx.DeleteRuntimeCoordination(item.AgentName); err != nil {
+		if section := signals.Coordination; section != nil && section.MailComplete && !section.MailScopeRestricted {
+			if project := canonicalAttentionProject(section.ProjectDir); project != "" {
+				if err := tx.PruneRuntimeCoordination(project, sortedMapKeys(coordinationRows), collectedAt); err != nil {
 					return err
 				}
 			}
 		}
-		for _, item := range existingQuota {
-			key := runtimeQuotaKey(item.Provider, item.Account)
-			if _, ok := quotaRows[key]; ok {
-				continue
-			}
-			if err := tx.DeleteRuntimeQuota(item.Provider, item.Account); err != nil {
-				return err
-			}
-		}
-		for _, item := range existingHealth {
-			if _, ok := healthRows[item.SourceName]; ok {
-				continue
-			}
-			if err := tx.DeleteSourceHealth(item.SourceName); err != nil {
-				return err
-			}
-		}
-		for _, item := range existingSessions {
-			if _, ok := sessionRows[item.Name]; ok {
-				continue
-			}
-			if err := tx.DeleteRuntimeSession(item.Name); err != nil {
-				return err
-			}
-		}
-		for _, sessionKey := range sortedMapKeys(existingAgentsBySession) {
-			if _, ok := sessionRows[sessionKey]; !ok {
-				continue
-			}
-			for _, agent := range existingAgentsBySession[sessionKey] {
-				if _, ok := agentRows[agent.ID]; ok {
-					continue
-				}
-				if err := tx.DeleteRuntimeAgent(agent.ID); err != nil {
-					return err
-				}
-			}
+		if err := persistRuntimeInventory(tx, tmuxSnapshot, collectedAt, staleAfter); err != nil {
+			return err
 		}
 
 		for _, key := range sortedMapKeys(workRows) {
 			if err := tx.UpsertRuntimeWork(workRows[key]); err != nil {
-				return err
-			}
-		}
-		for _, key := range sortedMapKeys(sessionRows) {
-			if err := tx.UpsertRuntimeSession(sessionRows[key]); err != nil {
-				return err
-			}
-		}
-		for _, key := range sortedMapKeys(agentRows) {
-			if err := tx.UpsertRuntimeAgent(agentRows[key]); err != nil {
 				return err
 			}
 		}
@@ -717,6 +651,9 @@ func persistNormalizedProjection(store *state.Store, signals *adapters.Aggregate
 				return err
 			}
 		}
+		// Each observed account or health source owns only its row. A work-only
+		// refresh has no evidence about an omitted provider or dependency.
+		// Leave their original timestamps intact for freshness checks and GC.
 		for _, key := range sortedMapKeys(quotaRows) {
 			if err := tx.UpsertRuntimeQuota(quotaRows[key]); err != nil {
 				return err
@@ -732,41 +669,61 @@ func persistNormalizedProjection(store *state.Store, signals *adapters.Aggregate
 			if err := tx.UpsertRuntimeHandoff(handoffRow); err != nil {
 				return err
 			}
-		case coordinationSectionIsAuthoritative(signals.Coordination):
-			// Coordination reported successfully and carries no handoff, so the
-			// projection is authoritatively empty for every scope and the stale
-			// rows should go.
-			if err := tx.DeleteRuntimeHandoff(); err != nil {
-				return err
-			}
-		default:
-			// The coordination source was unavailable this tick, so a nil handoff
-			// row means "unknown", not "none". Leave the existing projection in
-			// place and let stale_after expire it, rather than blanking every
-			// session's handoff surface on a transient Agent Mail outage.
+		case signals.Coordination != nil && signals.Coordination.HandoffRead:
+			section := signals.Coordination
+			return tx.DeleteRuntimeHandoffsForScope(canonicalAttentionProject(section.ProjectDir), section.HandoffSession, collectedAt)
 		}
 		return nil
 	})
 }
 
+// A nil snapshot is a failed census. A complete empty one records its time
+// and removes the old fleet, even when there are no surviving rows to timestamp.
+func persistRuntimeInventory(tx *state.Tx, snapshot *NormalizedSnapshot, collectedAt time.Time, staleAfter time.Duration) error {
+	if snapshot == nil {
+		return nil
+	}
+	if !snapshot.CollectedAt.IsZero() {
+		collectedAt = snapshot.CollectedAt.UTC()
+	}
+	current, err := tx.ClaimRuntimeInventory(collectedAt)
+	if err != nil || !current {
+		return err
+	}
+	expiresAt := collectedAt.Add(staleAfter)
+	sessions := buildRuntimeSessionRows(snapshot, collectedAt, expiresAt)
+	agents := buildRuntimeAgentRows(snapshot, collectedAt, expiresAt)
+	if err := tx.PruneRuntimeInventory(sortedMapKeys(sessions), sortedMapKeys(agents), collectedAt); err != nil {
+		return err
+	}
+	for _, name := range sortedMapKeys(sessions) {
+		if err := tx.UpsertRuntimeSession(sessions[name]); err != nil {
+			return err
+		}
+	}
+	for _, id := range sortedMapKeys(agents) {
+		if err := tx.UpsertRuntimeAgent(agents[id]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func persistNormalizedIncidents(store *state.Store, signals *adapters.AggregatedSignals) error {
-	if store == nil || signals == nil || len(signals.Incidents) == 0 {
-		return reconcileNormalizedIncidents(store, nil)
+	if store == nil || signals == nil {
+		return nil
 	}
 
-	activeFingerprints := make(map[string]struct{}, len(signals.Incidents))
 	for i := range signals.Incidents {
 		draft := runtimeIncidentFromAdapter(signals.Incidents[i])
-		if draft.Fingerprint != "" {
-			activeFingerprints[draft.Fingerprint] = struct{}{}
-		}
 		persisted, err := store.CreateOrUpdateIncident(draft)
 		if err != nil {
 			return fmt.Errorf("upsert incident %s: %w", robotFirstNonEmpty(signals.Incidents[i].ID, signals.Incidents[i].Title), err)
 		}
 		signals.Incidents[i] = adapterIncidentFromState(signals.Incidents[i], persisted)
 	}
-	return reconcileNormalizedIncidents(store, activeFingerprints)
+	active, resolved := alerts.GetGlobalTracker().GetAll()
+	return store.ResolveIncidentsForClearedAlerts(confirmedAlertClears(signals, active, resolved))
 }
 
 func runtimeIncidentFromAdapter(item adapters.IncidentItem) *state.Incident {
@@ -882,41 +839,34 @@ func normalizedIncidentStoreSeverity(raw string) state.Severity {
 	}
 }
 
-func reconcileNormalizedIncidents(store *state.Store, activeFingerprints map[string]struct{}) error {
-	if store == nil {
-		return nil
-	}
-
-	openIncidents, err := store.ListOpenIncidents()
-	if err != nil {
-		return fmt.Errorf("list open incidents for reconciliation: %w", err)
-	}
-
-	for _, incident := range openIncidents {
-		if !shouldAutoResolveNormalizedIncident(incident) {
-			continue
-		}
-		if _, ok := activeFingerprints[incident.Fingerprint]; ok {
-			continue
-		}
-		if err := store.UpdateIncidentStatus(
-			incident.ID,
-			state.IncidentStatusResolved,
-			"system",
-			"auto-resolved: promoted source alert no longer active in normalized projection",
-		); err != nil {
-			return fmt.Errorf("auto-resolve incident %s: %w", incident.ID, err)
+// confirmedAlertClears combines explicit recovery evidence with the tracker's
+// event times. An active occurrence takes precedence over retained history.
+func confirmedAlertClears(signals *adapters.AggregatedSignals, active, resolved []alerts.Alert) map[string]time.Time {
+	cleared := make(map[string]time.Time)
+	for _, alert := range resolved {
+		if alert.ResolvedAt != nil && alert.ResolvedAt.After(cleared[alert.ID]) {
+			cleared[alert.ID] = *alert.ResolvedAt
 		}
 	}
-
-	return nil
-}
-
-func shouldAutoResolveNormalizedIncident(incident state.Incident) bool {
-	if strings.TrimSpace(incident.Fingerprint) == "" {
-		return false
+	if signals.Alerts != nil {
+		for _, id := range signals.Alerts.RecentlyCleared {
+			if signals.CollectedAt.After(cleared[id]) {
+				cleared[id] = signals.CollectedAt
+			}
+		}
+		for _, alert := range signals.Alerts.Active {
+			delete(cleared, alert.ID)
+		}
 	}
-	return strings.Contains(incident.Notes, "Promoted from alert ")
+	for _, alert := range active {
+		delete(cleared, alert.ID)
+	}
+	for _, incident := range signals.Incidents {
+		for _, id := range incident.RelatedAlerts {
+			delete(cleared, id)
+		}
+	}
+	return cleared
 }
 
 func buildRuntimeSessionRows(snapshot *NormalizedSnapshot, collectedAt, staleAfter time.Time) map[string]*state.RuntimeSession {
@@ -982,6 +932,12 @@ func buildRuntimeAgentRows(snapshot *NormalizedSnapshot, collectedAt, staleAfter
 }
 
 func buildRuntimeWorkRows(section *adapters.WorkSection, collectedAt, staleAfter time.Time) map[string]*state.RuntimeWork {
+	return runtimeWorkRowsForID(section, collectedAt, staleAfter, "")
+}
+
+// An exact lookup walks the verified queues without allocating rows for every
+// unrelated item in a full ready observation.
+func runtimeWorkRowsForID(section *adapters.WorkSection, collectedAt, staleAfter time.Time, wanted string) map[string]*state.RuntimeWork {
 	rows := make(map[string]*state.RuntimeWork)
 	if section == nil {
 		return rows
@@ -996,7 +952,7 @@ func buildRuntimeWorkRows(section *adapters.WorkSection, collectedAt, staleAfter
 
 	assign := func(item adapters.WorkItem, status string) {
 		beadID := strings.TrimSpace(item.ID)
-		if beadID == "" {
+		if beadID == "" || (wanted != "" && beadID != wanted) {
 			return
 		}
 
@@ -1057,6 +1013,10 @@ func buildRuntimeCoordinationRows(section *adapters.CoordinationSection, collect
 		return rows
 	}
 
+	project := canonicalAttentionProject(section.ProjectDir)
+	if project == "" {
+		return rows
+	}
 	latestMessageAt := parseRobotTimestamp(section.Mail.LatestMessage)
 	for agentName, stats := range section.Mail.ByAgent {
 		trimmedName := strings.TrimSpace(agentName)
@@ -1068,6 +1028,7 @@ func buildRuntimeCoordinationRows(section *adapters.CoordinationSection, collect
 			agentLatestMessageAt = latestMessageAt
 		}
 		rows[trimmedName] = &state.RuntimeCoordination{
+			ProjectDir:                   project,
 			AgentName:                    trimmedName,
 			SessionName:                  "",
 			Pane:                         strings.TrimSpace(stats.Pane),
@@ -1088,18 +1049,6 @@ func buildRuntimeCoordinationRows(section *adapters.CoordinationSection, collect
 	return rows
 }
 
-// coordinationSectionIsAuthoritative reports whether the coordination signals
-// for this tick are trustworthy enough to treat an absent handoff as "there is
-// no handoff" rather than "we could not tell".
-//
-// The section carries its own Available flag precisely because the underlying
-// sources (Agent Mail, threads, reservations) can be unreachable. Reconciling
-// durable projections against an unavailable section deletes rows on a transient
-// outage.
-func coordinationSectionIsAuthoritative(section *adapters.CoordinationSection) bool {
-	return section != nil && section.Available
-}
-
 func buildRuntimeHandoffRow(section *adapters.CoordinationSection, collectedAt, staleAfter time.Time) *state.RuntimeHandoff {
 	if section == nil || section.Handoff == nil {
 		return nil
@@ -1113,6 +1062,7 @@ func buildRuntimeHandoffRow(section *adapters.CoordinationSection, collectedAt, 
 	}
 	return &state.RuntimeHandoff{
 		SessionName:        strings.TrimSpace(handoff.Session),
+		WorkingDir:         canonicalAttentionProject(section.ProjectDir),
 		Status:             strings.TrimSpace(handoff.Status),
 		Goal:               strings.TrimSpace(handoff.Goal),
 		GoalDisclosure:     jsonStringOrEmpty(handoff.GoalDisclosure),
@@ -1131,7 +1081,7 @@ func buildRuntimeHandoffRow(section *adapters.CoordinationSection, collectedAt, 
 
 func buildRuntimeQuotaRows(section *adapters.QuotaSection, collectedAt, staleAfter time.Time) map[string]*state.RuntimeQuota {
 	rows := make(map[string]*state.RuntimeQuota)
-	if section == nil {
+	if section == nil || !section.Available {
 		return rows
 	}
 
@@ -1217,17 +1167,19 @@ func publishNormalizedAttentionSignals(ctx context.Context, feed *AttentionFeed,
 	// durable baseline makes unchanged refreshes quiet across process restarts,
 	// cooldown expiry and journal GC. Missing/unavailable sections must not clear
 	// their previous baseline and manufacture a change when the source recovers.
-	groups := []struct {
-		name   string
-		known  bool
-		events []AttentionEvent
-	}{
-		{"work", signals.Work != nil && signals.Work.Available && signals.Work.Triage != nil, nil},
-		{"coordination", signals.Coordination != nil && signals.Coordination.Available, nil},
-		{"health", signals.Health != nil, normalizedSourceHealthEvents(observedAt, "", signals.Health)},
-		{"incidents", signals.Incidents != nil, normalizedIncidentEvents(observedAt, "", signals.Incidents)},
-		{"mail", signals.Coordination != nil && signals.Coordination.MailComplete, nil},
-		{"reservations", signals.Coordination != nil && signals.Coordination.ReservationsComplete, nil},
+	type observationGroup struct {
+		name      string
+		recipient string
+		known     bool
+		events    []AttentionEvent
+	}
+	groups := []observationGroup{
+		{name: "work", known: signals.Work != nil && signals.Work.Available && signals.Work.Triage != nil},
+		{name: "coordination", known: signals.Coordination != nil && signals.Coordination.Available},
+		{name: "health", known: signals.Health != nil, events: normalizedSourceHealthEvents(observedAt, "", signals.Health)},
+		{name: "incidents", known: signals.Incidents != nil, events: normalizedIncidentEvents(observedAt, "", signals.Incidents)},
+		{name: "mail", known: signals.Coordination != nil && signals.Coordination.MailComplete},
+		{name: "reservations", known: signals.Coordination != nil && signals.Coordination.ReservationsComplete},
 	}
 	if event := normalizedTopRecommendationEvent(observedAt, "", signals.Work); event != nil {
 		groups[0].events = []AttentionEvent{*event}
@@ -1235,11 +1187,32 @@ func publishNormalizedAttentionSignals(ctx context.Context, feed *AttentionFeed,
 	for _, event := range normalizedCoordinationProblemEvents(observedAt, "", signals.Coordination) {
 		switch {
 		case event.Category == EventCategoryMail:
+			if event.ReasonCode == string(adapters.ReasonCoordinationUrgentMail) || event.ReasonCode == string(adapters.ReasonCoordinationPendingAck) {
+				continue
+			}
+			// Backlog retains its aggregate threshold and collection authority.
 			groups[4].events = append(groups[4].events, event)
 		case event.ReasonCode == string(adapters.ReasonCoordinationReservationConflict):
 			groups[5].events = append(groups[5].events, event)
 		default:
 			groups[1].events = append(groups[1].events, event)
+		}
+	}
+	if signals.Coordination != nil && signals.Coordination.Mail != nil {
+		// Each map entry represents a successfully read inbox, including an
+		// explicit empty result. A bounded or partial sweep may update those
+		// recipients, but cannot clear or renotify an omitted recipient merely
+		// because the active roster changed. Do not synthesize project totals
+		// by adding unseen recipients' older observations to this collection.
+		for _, name := range sortedMapKeys(signals.Coordination.Mail.ByAgent) {
+			recipient := strings.TrimSpace(name)
+			if recipient == "" {
+				continue
+			}
+			groups = append(groups, observationGroup{
+				name: "mail", recipient: recipient, known: true,
+				events: normalizedRecipientMailEvents(observedAt, recipient, signals.Coordination.Mail.ByAgent[name]),
+			})
 		}
 	}
 	for _, group := range groups {
@@ -1265,7 +1238,11 @@ func publishNormalizedAttentionSignals(ctx context.Context, feed *AttentionFeed,
 			return fmt.Errorf("encode normalized attention observation: %w", err)
 		}
 		revision := sha256.Sum256(payload)
-		scope, _ := json.Marshal([]string{"projection", project, group.name})
+		scopeParts := []string{"projection", project, group.name}
+		if group.recipient != "" {
+			scopeParts = append(scopeParts, group.recipient)
+		}
+		scope, _ := json.Marshal(scopeParts)
 		appended, err := feed.PublishObservation(ctx, &state.AttentionObservation{
 			Scope: string(scope), ProjectDir: project, Revision: fmt.Sprintf("%x", revision),
 			ObservedAt: observedAt, Payload: payload,
@@ -1292,6 +1269,40 @@ func publishNormalizedAttentionSignals(ctx context.Context, feed *AttentionFeed,
 		}
 	}
 	return nil
+}
+
+// Urgent mail and pending acknowledgements have recipient-local authority.
+// Their identity and counts must not depend on which other inboxes were read.
+func normalizedRecipientMailEvents(ts time.Time, recipient string, stats adapters.AgentMailStats) []AttentionEvent {
+	var problems []adapters.CoordinationProblem
+	if stats.Urgent > 0 {
+		problems = append(problems, adapters.CoordinationProblem{
+			Kind: "urgent_mail", Severity: string(adapters.SeverityError),
+			Summary: fmt.Sprintf("%s has %d urgent unread message(s)", recipient, stats.Urgent), Agents: []string{recipient},
+		})
+	}
+	if stats.Pending > 0 {
+		problems = append(problems, adapters.CoordinationProblem{
+			Kind: "pending_ack", Severity: string(adapters.SeverityWarning),
+			Summary: fmt.Sprintf("%s has %d message(s) awaiting acknowledgement", recipient, stats.Pending), Agents: []string{recipient},
+		})
+	}
+	events := normalizedCoordinationProblemEvents(ts, "", &adapters.CoordinationSection{Problems: problems})
+	for i := range events {
+		var messageIDs []string
+		switch events[i].ReasonCode {
+		case string(adapters.ReasonCoordinationUrgentMail):
+			messageIDs = stats.UrgentMessageIDs
+		case string(adapters.ReasonCoordinationPendingAck):
+			messageIDs = stats.PendingMessageIDs
+		}
+		if len(messageIDs) > 0 {
+			// Membership is material even when counts stay unchanged. Keep
+			// decimal strings intact through generic JSON event details.
+			events[i].Details["message_ids"] = append([]string(nil), messageIDs...)
+		}
+	}
+	return events
 }
 
 func normalizedObservationFingerprint(event AttentionEvent) string {

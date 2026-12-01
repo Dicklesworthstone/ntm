@@ -152,6 +152,27 @@ func (m *WorktreeManager) buildWorktreeInfo(agentName string) (*WorktreeInfo, er
 	}, nil
 }
 
+// AgentBranchNames includes agents whose checkout was removed while their
+// branch was retained. Growing a session must not reuse that work.
+func (m *WorktreeManager) AgentBranchNames(ctx context.Context) (map[string]bool, error) {
+	session, err := validateWorktreeComponent("session", m.session)
+	if err != nil {
+		return nil, err
+	}
+	prefix := "refs/heads/ntm/" + session + "/"
+	out, err := gitCombinedOutput(ctx, m.projectPath, "for-each-ref", "--format=%(refname)", prefix)
+	if err != nil {
+		return nil, fmt.Errorf("listing managed branches: %w", err)
+	}
+	names := make(map[string]bool)
+	for _, ref := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		if name, found := strings.CutPrefix(ref, prefix); found {
+			names[name] = true
+		}
+	}
+	return names, nil
+}
+
 // PreflightForAgent checks provisioning prerequisites before spawn mutates a
 // session. It neither creates worktree directories nor initializes ownership
 // files. This is a snapshot; CreateForAgent repeats checks while owning the

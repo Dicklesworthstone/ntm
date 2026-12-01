@@ -110,8 +110,44 @@ type issue struct {
 
 type issueLifecycleFields struct {
 	Title     string          `json:"title"`
+	Priority  json.RawMessage `json:"priority"`
 	UpdatedAt string          `json:"updated_at"`
 	Comments  json.RawMessage `json:"comments"`
+}
+
+// IssueDetail is one point-in-time record from a verified tracker export.
+type IssueDetail struct {
+	ID        string
+	Title     string
+	Status    string
+	Type      string
+	Assignee  string
+	UpdatedAt string
+	Priority  int
+	Labels    []string
+	BlockedBy []string
+}
+
+// InspectIssue looks up an exact ID without the display limits of tracker lists.
+func (s *Snapshot) InspectIssue(id string) (*IssueDetail, error) {
+	if s == nil || !s.Identity.Bound() || !s.lifecycleIncluded {
+		return nil, errors.New("issue inspection requires a verified tracker with lifecycle fields")
+	}
+	row, found := s.issues[strings.TrimSpace(id)]
+	if !found {
+		return nil, nil
+	}
+	var priority int
+	if len(row.lifecycle.Priority) != 0 {
+		if err := json.Unmarshal(row.lifecycle.Priority, &priority); err != nil {
+			return nil, fmt.Errorf("invalid priority for bead %s: %w", row.ID, err)
+		}
+	}
+	return &IssueDetail{
+		ID: row.ID, Title: row.lifecycle.Title, Status: row.Status, Type: row.Type,
+		Assignee: row.Assignee, UpdatedAt: row.lifecycle.UpdatedAt, Priority: priority,
+		Labels: append([]string(nil), row.Labels...), BlockedBy: s.unresolvedBlockers(row),
+	}, nil
 }
 
 // LifecycleRecord is the complete tracker observation used for attention

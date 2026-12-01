@@ -3861,7 +3861,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					if mm.ThreadID != nil {
 						threadID = *mm.ThreadID
 					}
-					if mm.AckRequired {
+					if mm.PendingAck() {
 						attentionFeed.PublishMailAckRequired(msg.ProjectKey, mm.From, toAgent, mm.Subject, mm.ID, threadID)
 					} else {
 						attentionFeed.PublishMailPending(msg.ProjectKey, mm.From, toAgent, mm.Subject, mm.ID, threadID)

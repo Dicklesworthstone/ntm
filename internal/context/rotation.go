@@ -1444,6 +1444,9 @@ type Rotator struct {
 	summary   *SummaryGenerator
 	spawner   PaneSpawner
 	config    config.ContextRotationConfig
+	// Isolated unit fixtures may inject an in-memory coordinator. Production
+	// leaves this nil and uses the shared process-safe lifecycle coordinator.
+	lifecycle *rotation.LifecycleCoordinator
 
 	// History of rotations for audit
 	history []RotationEvent
@@ -2101,7 +2104,7 @@ func (o *rotationOwnership) finish(ctx stdcontext.Context, lifecycle rotationPan
 		}
 	}
 	if o.receipt.Manifest != nil {
-		applied, err := resilience.RebindAgentPaneContext(ctx, o.pending.SessionName, *o.receipt.Manifest, o.receipt.Replacement.ID, o.receipt.Replacement.Index)
+		applied, err := resilience.RebindAgentPaneProcessContext(ctx, o.pending.SessionName, *o.receipt.Manifest, o.receipt.Replacement.ID, o.receipt.Replacement.Index, o.receipt.Replacement.PID)
 		if err != nil {
 			return "", fmt.Errorf("transfer restart ownership: %w", err)
 		}
@@ -2405,7 +2408,10 @@ func (r *Rotator) rotateAgentContext(ctx stdcontext.Context, session, agentID, w
 
 	// Acquire the shared pane lifecycle FSM lease so context rotation cannot race
 	// with CAAM failover or auth restart on the same physical pane.
-	fsm := rotation.DefaultLifecycleCoordinator()
+	fsm := r.lifecycle
+	if fsm == nil {
+		fsm = rotation.DefaultLifecycleCoordinator()
+	}
 	leaseKey := strings.TrimSpace(oldPane.ID)
 	if leaseKey == "" {
 		leaseKey = agentID

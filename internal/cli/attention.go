@@ -261,7 +261,10 @@ func runAttentionList(cmd *cobra.Command, sessionFilter string, limit int, inclu
 	}
 
 	sessionFilter = strings.TrimSpace(sessionFilter)
-	scope := robot.ResolveAttentionScope(store, sessionFilter)
+	scope, err := robot.ResolveAttentionScope(store, sessionFilter)
+	if err != nil {
+		return writeAttentionError(cmd, err, "INTERNAL_ERROR", emitJSON)
+	}
 	events, err := store.GetRecentAttentionEvents(scanLimit, sessionFilter, scope.ProjectDir)
 	if err != nil {
 		return writeAttentionError(cmd, fmt.Errorf("load attention events: %w", err), "INTERNAL_ERROR", emitJSON)

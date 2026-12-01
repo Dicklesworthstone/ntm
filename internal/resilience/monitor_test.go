@@ -16,6 +16,7 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/events"
 	"github.com/Dicklesworthstone/ntm/internal/health"
 	"github.com/Dicklesworthstone/ntm/internal/notify"
+	"github.com/Dicklesworthstone/ntm/internal/status"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
 
@@ -37,6 +38,7 @@ func saveHooks() func() {
 	origWorkingDir := paneWorkingDirFn
 	origSleep := sleepFn
 	origCheckSession := checkSessionFn
+	origSessionIdentity := monitorSessionIdentityFn
 	origDisplayMessage := displayMessageFn
 	origIsChildAlive := isChildAliveFn
 	origPaneIdleShell := paneIdleShellFn
@@ -69,6 +71,7 @@ func saveHooks() func() {
 		paneWorkingDirFn = origWorkingDir
 		sleepFn = origSleep
 		checkSessionFn = origCheckSession
+		monitorSessionIdentityFn = origSessionIdentity
 		displayMessageFn = origDisplayMessage
 		isChildAliveFn = origIsChildAlive
 		paneIdleShellFn = origPaneIdleShell
@@ -1014,6 +1017,68 @@ func TestCheckHealthRateLimitUpdatesTracker(t *testing.T) {
 	}
 	if state.CooldownUntil.IsZero() {
 		t.Error("expected cooldown window to be set")
+	}
+}
+
+// Health projects an unavailable capture as StatusUnknown/ProcessUnknown, but
+// still returns authoritative tmux metadata for the pane. Drive the resident
+// monitor across that gap and check the real provider tracker and retry state.
+func TestCheckHealthPreservesStateAcrossUnreadableCaptures(t *testing.T) {
+	restore := saveHooks()
+	defer restore()
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	limited := health.AgentHealth{
+		PaneID: "%27", Pane: 3, AgentType: "cod", Status: health.StatusWarning,
+		ProcessStatus: health.ProcessRunning, ObservationFreshness: status.FreshnessFresh,
+		RateLimited: true, WaitSeconds: 45,
+	}
+	observed := limited
+	setHooksLocked(func() {
+		checkSessionFn = func(_ context.Context, session string) (*health.SessionHealth, error) {
+			return &health.SessionHealth{Session: session, Agents: []health.AgentHealth{observed}}, nil
+		}
+	})
+	cfg := config.Default()
+	cfg.Resilience.RateLimit.Detect = true
+	cfg.Resilience.RateLimit.Notify = false
+	cfg.Resilience.NotifyOnCrash = false
+	cfg.Rotation.AutoTrigger = false
+	m := NewMonitor("capture-gaps", t.TempDir(), cfg, false)
+	m.RegisterAgent("%27", 3, 0, "cod", "", "codex")
+	check := func() {
+		m.checkHealth(t.Context())
+		m.wg.Wait()
+	}
+	check()
+	agent := m.agents["%27"]
+	retry := time.Now().Add(time.Minute)
+	agent.Healthy = false
+	agent.NextRetryAt = retry
+	agent.ConsecutiveRestartErrors = 2
+	observed = health.AgentHealth{PaneID: "%27", Pane: 4, Status: health.StatusUnknown, ProcessStatus: health.ProcessUnknown}
+	for _, freshness := range []status.ObservationFreshness{status.FreshnessUnavailable, status.FreshnessStale} {
+		observed.ObservationFreshness = freshness
+		check()
+		if agent.Healthy || !agent.RateLimited || agent.WaitSeconds != 45 || agent.NextRetryAt != retry || agent.ConsecutiveRestartErrors != 2 || agent.PaneIndex != 4 {
+			t.Fatalf("%s capture changed the last observed health or lost current topology: %+v", freshness, agent)
+		}
+	}
+	observed = limited
+	check()
+	state := m.rateLimitTracker.GetProviderState("openai")
+	if state == nil || state.TotalRateLimits != 1 || state.TotalSuccesses != 0 {
+		t.Fatalf("same banner after failed capture became a new rate-limit incident: %+v", state)
+	}
+	observed.RateLimited, observed.Status = false, health.StatusOK
+	check()
+	state = m.rateLimitTracker.GetProviderState("openai")
+	if state == nil || state.TotalRateLimits != 1 || state.TotalSuccesses != 1 || agent.RateLimited || !agent.Healthy {
+		t.Fatalf("fresh recovery did not close the original incident: %+v agent=%+v", state, agent)
+	}
+	observed = health.AgentHealth{PaneID: "%27", Pane: 4, PaneDead: true, Status: health.StatusUnknown, ProcessStatus: health.ProcessUnknown, ObservationFreshness: status.FreshnessUnavailable}
+	check()
+	if agent.Healthy || agent.LastCrash.IsZero() || !strings.Contains(agent.LastFailureReason, "exited") {
+		t.Fatalf("unreadable capture hid tmux's confirmed pane death: %+v", agent)
 	}
 }
 
@@ -2157,5 +2222,249 @@ func TestReconcileFromManifestDoesNotResurrectRetiredPanes(t *testing.T) {
 	}
 	if len(m.agents) != 1 {
 		t.Errorf("monitored agents = %d, want 1", len(m.agents))
+	}
+}
+
+// TestCheckHealthRetiresOnlyObservedManifestReplacement exercises the resident
+// monitor, including durable crash events, against explicit continuation intent.
+func TestCheckHealthRetiresOnlyObservedManifestReplacement(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		wantRetired bool
+		wantCrash   string
+	}{
+		{name: "verified-replacement", wantRetired: true},
+		{name: "replacement-died", wantRetired: true, wantCrash: "%31"},
+		{name: "unrelated-capture-unavailable", wantRetired: true},
+		{name: "transfer-during-health-check", wantRetired: true},
+		{name: "legacy-session-identity", wantRetired: true},
+		{name: "unexpected-disappearance", wantCrash: "%1"},
+		{name: "unexpected-disappearance-incomplete-capture", wantCrash: "%1"},
+		{name: "receiptless-manifest-change", wantCrash: "%1"},
+		{name: "successor-not-observed", wantCrash: "%1,%31"},
+		{name: "successor-pid-changed", wantCrash: "%1"},
+		{name: "successor-pid-unknown", wantCrash: "%1"},
+		{name: "successor-observation-unavailable", wantCrash: "%1"},
+		{name: "successor-provider-changed", wantCrash: "%1"},
+		{name: "manifest-provider-changed", wantCrash: "%1"},
+		{name: "manifest-keeps-source", wantCrash: "%1"},
+		{name: "manifest-missing-successor", wantCrash: "%1"},
+		{name: "manifest-duplicate-successor", wantCrash: "%1"},
+		{name: "receipt-generation-stale", wantCrash: "%1"},
+		{name: "session-generation-changed", wantCrash: "%1"},
+		{name: "session-generation-unavailable", wantCrash: "%1"},
+		{name: "original-still-observed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			restore := saveHooks()
+			defer restore()
+			t.Setenv("XDG_DATA_HOME", t.TempDir())
+
+			const session = "replacement-monitor"
+			const identity = "12:$4:567"
+			original := AgentConfig{PaneID: "%1", PaneIndex: 1, Type: "cod", Command: "codex"}
+			manifest := &SpawnManifest{
+				Session: session, SessionIdentity: identity, ProjectDir: t.TempDir(),
+				Agents: []AgentConfig{original},
+			}
+			if tc.name == "legacy-session-identity" {
+				manifest.SessionIdentity = ""
+			}
+			if err := SaveManifest(manifest); err != nil {
+				t.Fatal(err)
+			}
+			transfer := func() {
+				t.Helper()
+				applied, err := RebindAgentPaneProcessContext(t.Context(), session, original, "%31", 7, 321)
+				if err != nil || !applied {
+					t.Fatalf("continuation = %v, %v", applied, err)
+				}
+			}
+			if tc.name != "transfer-during-health-check" {
+				transfer()
+				var err error
+				manifest, err = LoadManifest(session)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			observed := &health.SessionHealth{
+				Session: session, ObservationComplete: true,
+				Agents: []health.AgentHealth{{
+					PaneID: "%31", Pane: 7, ShellPID: 321, AgentType: "codex",
+					Status: health.StatusOK, ProcessStatus: health.ProcessRunning,
+					ObservationFreshness: status.FreshnessFresh,
+				}},
+			}
+			currentIdentity := identity
+			var identityError error
+			switch tc.name {
+			case "replacement-died":
+				observed.Agents[0].Status = health.StatusError
+				observed.Agents[0].ProcessStatus = health.ProcessExited
+				observed.Agents[0].PaneDead = true
+			case "unrelated-capture-unavailable", "unexpected-disappearance-incomplete-capture":
+				observed.ObservationComplete = false
+				observed.Agents = append(observed.Agents, health.AgentHealth{
+					PaneID: "%88", AgentType: "cc", ObservationFreshness: status.FreshnessUnavailable,
+				})
+			case "receiptless-manifest-change":
+				manifest.PaneReplacements = nil
+			case "successor-not-observed":
+				observed.Agents = nil
+			case "successor-pid-changed":
+				observed.Agents[0].ShellPID++
+			case "successor-pid-unknown":
+				observed.Agents[0].ShellPID = 0
+			case "successor-observation-unavailable":
+				observed.Agents[0].ObservationFreshness = status.FreshnessUnavailable
+				observed.ObservationComplete = false
+			case "successor-provider-changed":
+				observed.Agents[0].AgentType = "claude"
+			case "manifest-provider-changed":
+				manifest.Agents[0].Type = "cc"
+			case "manifest-keeps-source":
+				manifest.Agents = append(manifest.Agents, original)
+			case "manifest-missing-successor":
+				manifest.Agents = nil
+			case "manifest-duplicate-successor":
+				manifest.Agents = append(manifest.Agents, manifest.Agents[0])
+			case "receipt-generation-stale":
+				receipt := manifest.PaneReplacements[original.PaneID]
+				receipt.SessionIdentity = "older-session"
+				manifest.PaneReplacements[original.PaneID] = receipt
+			case "session-generation-changed":
+				currentIdentity = "13:$4:999"
+			case "session-generation-unavailable":
+				identityError = fmt.Errorf("tmux identity unavailable")
+			case "original-still-observed":
+				observed.Agents = append(observed.Agents, health.AgentHealth{
+					PaneID: original.PaneID, Pane: original.PaneIndex, ShellPID: 123, AgentType: "cod",
+					Status: health.StatusOK, ProcessStatus: health.ProcessRunning,
+					ObservationFreshness: status.FreshnessFresh,
+				})
+			}
+			if strings.HasPrefix(tc.name, "unexpected-disappearance") {
+				manifest.Agents = []AgentConfig{original}
+				manifest.PaneReplacements = nil
+			}
+			if err := SaveManifest(manifest); err != nil {
+				t.Fatal(err)
+			}
+
+			cfg := config.Default()
+			cfg.Notifications.Enabled = false
+			cfg.Resilience.RateLimit.Detect = false
+			cfg.Resilience.NotifyOnCrash = false
+			cfg.Resilience.NotifyOnMaxRestarts = false
+			m := NewMonitor(session, manifest.ProjectDir, cfg, false)
+			m.RegisterAgent(original.PaneID, original.PaneIndex, 123, original.Type, "", original.Command)
+			m.reconcileFromManifest()
+
+			var recorded []events.AgentLifecycleData
+			setHooksLocked(func() {
+				checkSessionFn = func(context.Context, string) (*health.SessionHealth, error) {
+					if tc.name == "transfer-during-health-check" {
+						transfer()
+					}
+					return observed, nil
+				}
+				monitorSessionIdentityFn = func(context.Context, string) (string, error) {
+					return currentIdentity, identityError
+				}
+				displayMessageFn = func(string, string, int) error { return nil }
+				recordLifecycleEventFn = func(kind events.EventType, _ string, data interface{}) {
+					if kind != events.EventAgentCrash {
+						t.Errorf("unexpected lifecycle event: %s", kind)
+						return
+					}
+					if value, ok := data.(events.AgentLifecycleData); ok {
+						recorded = append(recorded, value)
+					} else {
+						t.Errorf("unexpected lifecycle data: %T", data)
+					}
+				}
+			})
+			m.checkHealth(t.Context())
+			m.wg.Wait()
+
+			wantCrashes := strings.FieldsFunc(tc.wantCrash, func(ch rune) bool { return ch == ',' })
+			if len(recorded) != len(wantCrashes) {
+				t.Fatalf("crash events = %+v, want panes %v", recorded, wantCrashes)
+			}
+			for _, paneID := range wantCrashes {
+				found := 0
+				for _, event := range recorded {
+					if event.PaneID == paneID {
+						found++
+					}
+				}
+				if found != 1 {
+					t.Fatalf("crash events = %+v, want exactly one for %s", recorded, paneID)
+				}
+			}
+			if tc.name == "replacement-died" && recorded[0].PaneIndex != 7 {
+				t.Fatalf("successor crash used pane index %d, want 7", recorded[0].PaneIndex)
+			}
+
+			m.mu.RLock()
+			_, retained := m.agents[original.PaneID]
+			_, retired := m.retired[original.PaneID]
+			m.mu.RUnlock()
+			if retained == tc.wantRetired || retired != tc.wantRetired {
+				t.Fatalf("predecessor retained=%v retired=%v, want retired=%v", retained, retired, tc.wantRetired)
+			}
+			if tc.wantRetired {
+				m.reconcileFromManifest()
+				m.mu.RLock()
+				_, successorWatched := m.agents["%31"]
+				_, oldWatched := m.agents[original.PaneID]
+				m.mu.RUnlock()
+				if !successorWatched || oldWatched {
+					t.Fatalf("after reconciliation: successor watched=%v predecessor watched=%v", successorWatched, oldWatched)
+				}
+			}
+		})
+	}
+}
+
+func TestCheckHealthRefreshesPaneIndexWithoutChangingRestartIdentity(t *testing.T) {
+	restore := saveHooks()
+	defer restore()
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+
+	var recorded []events.AgentLifecycleData
+	setHooksLocked(func() {
+		checkSessionFn = func(context.Context, string) (*health.SessionHealth, error) {
+			return &health.SessionHealth{Agents: []health.AgentHealth{{
+				PaneID: "%34", Pane: 7, ShellPID: 222, PaneDead: true,
+				Status: health.StatusError, ProcessStatus: health.ProcessExited,
+			}}}, nil
+		}
+		displayMessageFn = func(string, string, int) error { return nil }
+		recordLifecycleEventFn = func(kind events.EventType, _ string, data interface{}) {
+			if kind == events.EventAgentCrash {
+				recorded = append(recorded, data.(events.AgentLifecycleData))
+			}
+		}
+	})
+	cfg := config.Default()
+	cfg.Notifications.Enabled = false
+	cfg.Resilience.RateLimit.Detect = false
+	cfg.Resilience.NotifyOnCrash = false
+	cfg.Resilience.NotifyOnMaxRestarts = false
+	m := NewMonitor("index-monitor", t.TempDir(), cfg, false)
+	m.RegisterAgent("%34", 1, 111, "cod", "", "codex")
+	m.checkHealth(t.Context())
+	m.wg.Wait()
+
+	if len(recorded) != 1 || recorded[0].PaneID != "%34" || recorded[0].PaneIndex != 7 {
+		t.Fatalf("crash events = %+v, want physical pane %%34 at public index 7", recorded)
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if current := m.agents["%34"]; current.PaneIndex != 7 || current.ShellPID != 111 {
+		t.Fatalf("state index=%d PID=%d, want current index 7 and original restart identity 111", current.PaneIndex, current.ShellPID)
 	}
 }

@@ -187,7 +187,12 @@ func prepareCMSendContext(ctx context.Context, session string, panes []tmux.Pane
 
 // cmCLIContextAdapter adapts the cm CLI client to CMContextClient.
 type cmCLIContextAdapter struct {
-	cli *cm.CLIClient
+	cli       *cm.CLIClient
+	sessionID string
+}
+
+func (a cmCLIContextAdapter) RecordOutcome(ctx context.Context, report cm.OutcomeReport) error {
+	return a.cli.RecordOutcome(ctx, a.sessionID, report)
 }
 
 func (a cmCLIContextAdapter) GetContext(ctx context.Context, task string, workspace string) (*cm.ContextResult, error) {
@@ -232,7 +237,7 @@ func resolveCMContextClient(cfg CMInjectConfig) (CMContextClient, string, bool) 
 	}
 	cli := cm.NewCLIClient(cm.WithCLIBinaryPath(cfg.CLIBinary), cm.WithCLITimeout(cfg.QueryTimeout))
 	if cli.IsInstalled() {
-		return cmCLIContextAdapter{cli: cli}, "cli", true
+		return cmCLIContextAdapter{cli: cli, sessionID: cfg.SessionID}, "cli", true
 	}
 	return nil, "", false
 }
@@ -357,7 +362,7 @@ func InjectCMRules(ctx context.Context, task, message string, cfg CMInjectConfig
 	if source == "daemon" && cfg.Client == nil {
 		cli := cm.NewCLIClient(cm.WithCLIBinaryPath(cfg.CLIBinary), cm.WithCLITimeout(cfg.QueryTimeout))
 		if cli.IsInstalled() {
-			fallback = cmCLIContextAdapter{cli: cli}
+			fallback = cmCLIContextAdapter{cli: cli, sessionID: cfg.SessionID}
 			deadline, _ := queryCtx.Deadline()
 			attemptCtx, finishAttempt = context.WithTimeout(queryCtx, time.Until(deadline)/2)
 		}
@@ -416,8 +421,8 @@ func shouldReportCMSendOutcome(withMemory bool, info *CMInjectionInfo, confirmat
 
 // reportCMOutcome sends automatic outcome feedback for previously injected
 // rules. It is evidence-gated by the caller (only called on a confirmed ack)
-// and conservative here: without a daemon (or explicit override) it does
-// nothing, and errors are logged, never surfaced. The RPC runs in a goroutine
+// and uses the transport that supplied the rules. Without such a transport
+// it does nothing, and errors are logged. The call runs in a goroutine
 // bounded by OutcomeTimeout; the call itself returns once the report finishes
 // or the bound elapses, so a wedged daemon cannot hang the send path.
 func reportCMOutcome(cfg CMInjectConfig, status cm.OutcomeStatus, ruleIDs []string) {
@@ -441,9 +446,10 @@ func reportCMOutcome(cfg CMInjectConfig, status cm.OutcomeStatus, ruleIDs []stri
 		ctx, cancel := context.WithTimeout(context.Background(), cfg.OutcomeTimeout)
 		defer cancel()
 		report := cm.OutcomeReport{
-			Status:  status,
-			RuleIDs: ruleIDs,
-			Notes:   "ntm robot send: acknowledgment confirmed",
+			Status:    status,
+			RuleIDs:   ruleIDs,
+			Notes:     "ntm robot send: acknowledgment confirmed",
+			Workspace: cfg.Workspace,
 		}
 		if err := client.RecordOutcome(ctx, report); err != nil {
 			slog.Debug("cm outcome report failed", "error", err, "rules", ruleIDs)

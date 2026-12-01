@@ -166,6 +166,48 @@ func TestListProjectAgents(t *testing.T) {
 	}
 }
 
+func TestListProjectAgentsRequiresExplicitRoster(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		response  any
+		wantCount int // -1 expects an error and no usable roster
+	}{
+		{"wrapped", reservationResourceFixture(`{"agents":[{"name":"BlueLake"}]}`), 1},
+		{"raw_empty", reservationResourceFixture(`[]`), 0},
+		{"wrapped_empty", reservationResourceFixture(`{"agents":[]}`), 0},
+		{"missing_contents", map[string]any{}, -1},
+		{"empty_contents", map[string]any{"contents": []any{}}, -1},
+		{"multiple_contents", map[string]any{"contents": []any{map[string]string{"text": "[]"}, map[string]string{"text": "[]"}}}, -1},
+		{"empty_text", reservationResourceFixture(""), -1},
+		{"null", reservationResourceFixture(`null`), -1},
+		{"null_agents", reservationResourceFixture(`{"agents":null}`), -1},
+		{"missing_agents", reservationResourceFixture(`{"error":"unavailable"}`), -1},
+		{"invalid_json", reservationResourceFixture(`[`), -1},
+		{"invalid_row", reservationResourceFixture(`[{"name":"BlueLake"},null]`), -1},
+		{"blank_name", reservationResourceFixture(`{"agents":[{"name":"  "}]}`), -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := reservationReadbackClient(t, func(_ *http.Request, req JSONRPCRequest) (any, *JSONRPCError) {
+				if req.Method != "resources/read" {
+					t.Errorf("unexpected method %s", req.Method)
+				}
+				return tc.response, nil
+			})
+			agents, err := client.ListProjectAgents(context.Background(), "project")
+			if tc.wantCount < 0 {
+				if err == nil || agents != nil {
+					t.Fatalf("malformed response yielded agents %v, err %v", agents, err)
+				}
+				return
+			}
+			if err != nil || agents == nil || len(agents) != tc.wantCount {
+				t.Fatalf("got agents %v, err %v; want %d agents", agents, err, tc.wantCount)
+			}
+		})
+	}
+}
+
 func TestListReservations_ResourcePathAndFiltering(t *testing.T) {
 	t.Parallel()
 

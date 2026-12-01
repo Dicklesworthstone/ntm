@@ -113,6 +113,7 @@ type VelocityTracker struct {
 	LastCapture   string           `json:"-"`           // previous capture (not serialized)
 	LastCaptureAt time.Time        `json:"last_capture_at"`
 	lastOutputAt  time.Time        // most recent capture that added output; independent of sample retention
+	hasCapture    bool             // distinguishes an observed empty pane from an unrestored baseline
 
 	// Persistence (optional)
 	store             WatermarkStore `json:"-"` // optional store for restart-safe baselines
@@ -223,79 +224,7 @@ func (vt *VelocityTracker) Update() (*VelocitySample, error) {
 	if err != nil {
 		return nil, err
 	}
-
-	vt.mu.Lock()
-	defer vt.mu.Unlock()
-
-	now := time.Now()
-
-	// Strip ANSI escape sequences before counting
-	cleanOutput := status.StripANSI(output)
-	currentHash := computeContentHash(cleanOutput)
-	currentRunes := utf8.RuneCountInString(cleanOutput)
-
-	// Determine previousRunes, accounting for restart and first-sample scenarios
-	var previousRunes int
-	var isBaselineEstablishment bool
-	if vt.LastCapture == "" {
-		// No in-memory LastCapture - either first sample ever or post-restart
-		isBaselineEstablishment = true
-		if vt.baselineHash != "" {
-			// Post-restart: we have persisted baseline
-			if currentHash == vt.baselineHash {
-				// Content unchanged since last persist - use stored rune count
-				previousRunes = vt.baselineRuneCount
-			} else {
-				// Buffer was reset/scrolled - treat as fresh baseline, no delta
-				previousRunes = currentRunes
-			}
-		} else {
-			// Truly first sample (no store or no prior data) - establish baseline, no delta
-			previousRunes = currentRunes
-		}
-	} else {
-		previousRunes = utf8.RuneCountInString(vt.LastCapture)
-	}
-
-	// Calculate chars added
-	// Handle shrinking buffer (scroll, clear) by treating negative delta as 0
-	charsAdded := currentRunes - previousRunes
-	if charsAdded < 0 {
-		charsAdded = 0
-	}
-
-	// Calculate velocity (chars/sec)
-	var velocity float64
-	if !vt.LastCaptureAt.IsZero() && !isBaselineEstablishment {
-		// Don't compute velocity on first sample or across restart boundary
-		elapsed := now.Sub(vt.LastCaptureAt).Seconds()
-		if elapsed > 0 {
-			velocity = float64(charsAdded) / elapsed
-		}
-	}
-
-	sample := VelocitySample{
-		Timestamp:  now,
-		CharsAdded: charsAdded,
-		Velocity:   velocity,
-	}
-
-	// Add sample to circular buffer
-	vt.addSampleLocked(sample)
-	if charsAdded > 0 {
-		vt.lastOutputAt = now
-	}
-
-	// Update last capture state
-	vt.LastCapture = cleanOutput
-	vt.LastCaptureAt = now
-	vt.baselineHash = currentHash
-	vt.baselineRuneCount = currentRunes
-
-	// Persist to store (best-effort)
-	vt.persistToStore()
-
-	return &sample, nil
+	return vt.UpdateWithOutput(output)
 }
 
 // UpdateWithOutput calculates velocity from pre-captured output.
@@ -314,7 +243,7 @@ func (vt *VelocityTracker) UpdateWithOutput(output string) (*VelocitySample, err
 	// Determine previousRunes, accounting for restart and first-sample scenarios
 	var previousRunes int
 	var isBaselineEstablishment bool
-	if vt.LastCapture == "" {
+	if !vt.hasCapture && vt.LastCapture == "" {
 		// No in-memory LastCapture - either first sample ever or post-restart
 		isBaselineEstablishment = true
 		if vt.baselineHash != "" {
@@ -334,9 +263,13 @@ func (vt *VelocityTracker) UpdateWithOutput(output string) (*VelocitySample, err
 		previousRunes = utf8.RuneCountInString(vt.LastCapture)
 	}
 
-	// Calculate chars added
-	// Handle shrinking buffer (scroll, clear) by treating negative delta as 0
+	// A bounded capture can scroll while keeping the same size, or even
+	// shrink when a long old line leaves the viewport. Count the new tail
+	// after the overlap rather than treating net buffer growth as output.
 	charsAdded := currentRunes - previousRunes
+	if !isBaselineEstablishment {
+		charsAdded = capturedOutputRunesAdded(vt.LastCapture, cleanOutput)
+	}
 	if charsAdded < 0 {
 		charsAdded = 0
 	}
@@ -366,6 +299,7 @@ func (vt *VelocityTracker) UpdateWithOutput(output string) (*VelocitySample, err
 	// Update last capture state
 	vt.LastCapture = cleanOutput
 	vt.LastCaptureAt = now
+	vt.hasCapture = true
 	vt.baselineHash = currentHash
 	vt.baselineRuneCount = currentRunes
 
@@ -373,6 +307,41 @@ func (vt *VelocityTracker) UpdateWithOutput(output string) (*VelocitySample, err
 	vt.persistToStore()
 
 	return &sample, nil
+}
+
+// capturedOutputRunesAdded estimates new visible output between two captures.
+// Line-boundary overlap distinguishes a rolling viewport from a clear/reset;
+// an unrelated shrinking capture establishes a new baseline without inventing
+// output. Same-size redraws still count changed text, but ANSI-only repainting
+// has already been stripped by the caller.
+func capturedOutputRunesAdded(previous, current string) int {
+	if strings.HasPrefix(current, previous) {
+		return utf8.RuneCountInString(current[len(previous):])
+	}
+	for start := 0; start < len(previous); {
+		newline := strings.IndexByte(previous[start:], '\n')
+		if newline < 0 {
+			break
+		}
+		start += newline + 1
+		if start < len(previous) && strings.HasPrefix(current, previous[start:]) {
+			return utf8.RuneCountInString(current[len(previous)-start:])
+		}
+	}
+	oldRunes, newRunes := []rune(previous), []rune(current)
+	if len(newRunes) < len(oldRunes) {
+		return 0
+	}
+	prefix := 0
+	for prefix < len(oldRunes) && oldRunes[prefix] == newRunes[prefix] {
+		prefix++
+	}
+	suffix := 0
+	for suffix < len(oldRunes)-prefix &&
+		oldRunes[len(oldRunes)-1-suffix] == newRunes[len(newRunes)-1-suffix] {
+		suffix++
+	}
+	return len(newRunes) - prefix - suffix
 }
 
 // addSampleLocked adds a sample to the circular buffer.
@@ -694,6 +663,10 @@ type StateClassifier struct {
 	stateHistory      []StateTransition
 	lastPatterns      []string
 	lastOutputContent string
+	// generationPending remembers output-producing work across quiet UNKNOWN
+	// samples. Hysteresis can leave GENERATING long before the stall deadline,
+	// so currentState alone cannot tell whether more output was expected.
+	generationPending bool
 
 	// Hysteresis
 	pendingState AgentState
@@ -843,6 +816,15 @@ func (sc *StateClassifier) classifyInternal(sample *VelocitySample) (*AgentActiv
 	proposedState, confidence, trigger := sc.classifyState(velocity, effectiveMatches)
 
 	jobCount := agent.BackgroundJobCount(visibleContent, agent.AgentType(sc.agentType), sc.paneWidth)
+	switch {
+	case jobCount > 0 || proposedState == StateWaiting || proposedState == StateThinking || proposedState == StateError:
+		// Current prompt, thinking, error and owned-job evidence supersede the
+		// earlier generation. Silence alone does not: UNKNOWN must preserve
+		// the pending work, and STALLED must remain until real recovery.
+		sc.generationPending = false
+	case proposedState == StateGenerating:
+		sc.generationPending = true
+	}
 	var finalState AgentState
 	if jobCount > 0 {
 		// A newly appeared footer must block dispatch on this very poll, even
@@ -998,9 +980,9 @@ func codexOutputOutsideConversation(content string) string {
 // filterAntigravityToolOutputErrors distinguishes completed tool failures from
 // an agent that has stopped working (#389). The live cancel footer proves a
 // later foreground turn is running even when the error remains in the same
-// 15-line window. Background tasks provide weaker evidence: only text owned
-// by a completed tool result is discarded, and provider limits stay blocking.
-// Crash, authentication, trust and custom error patterns always survive.
+// 15-line window. Background tasks provide weaker evidence: completed tool
+// results and rate-limit prose are excluded, but provider limit banners stay
+// blocking. Crash, authentication, trust and custom error patterns survive.
 func filterAntigravityToolOutputErrors(lib *PatternLibrary, matches []PatternMatch, content, agentType string, paneWidth int) []PatternMatch {
 	if lib == nil || normalizeAgentType(agentType) != "antigravity" {
 		return matches
@@ -1014,13 +996,24 @@ func filterAntigravityToolOutputErrors(lib *PatternLibrary, matches []PatternMat
 	}
 	currentErrors := make(map[string]bool)
 	for _, m := range lib.MatchByCategory(current, agentType, CategoryError) {
-		currentErrors[m.Pattern] = true
+		if !rateLimitPatternNames[m.Pattern] {
+			currentErrors[m.Pattern] = true
+		}
+	}
+	// The built-in rate-limit patterns use the same evidence as health and
+	// is-working. A running background job does not make transcript prose or
+	// completed tool output authoritative provider-limit evidence.
+	limitOutput := agent.AntigravityRateLimitOutput(content, paneWidth)
+	for _, m := range lib.MatchByCategory(limitOutput, agentType, CategoryError) {
+		if rateLimitPatternNames[m.Pattern] {
+			currentErrors[m.Pattern] = true
+		}
 	}
 	out := make([]PatternMatch, 0, len(matches))
 	for _, m := range matches {
 		toolError := m.Pattern == "failed_text" || m.Pattern == "nonzero_exit" || m.Pattern == "api_error"
-		recoveredLimit := foreground && rateLimitPatternNames[m.Pattern]
-		if m.Category == CategoryError && (toolError || recoveredLimit) && !currentErrors[m.Pattern] {
+		knownLimit := rateLimitPatternNames[m.Pattern]
+		if m.Category == CategoryError && (toolError || knownLimit) && !currentErrors[m.Pattern] {
 			continue
 		}
 		out = append(out, m)
@@ -1368,7 +1361,7 @@ func (sc *StateClassifier) classifyState(velocity float64, matches []PatternMatc
 	// Stall detection (no output when expected)
 	lastOutputAge := sc.velocityTracker.LastOutputAge()
 	if velocity == 0 && lastOutputAge > sc.stallThreshold {
-		if sc.currentState == StateGenerating {
+		if sc.generationPending {
 			return StateStalled, 0.75, "stalled_after_generating"
 		}
 		return StateWaiting, 0.60, "idle_no_output"

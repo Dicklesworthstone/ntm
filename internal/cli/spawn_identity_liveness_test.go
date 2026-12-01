@@ -226,8 +226,8 @@ func TestSpawnIdentityCoordinator_ReuseSurvivesFailedBindingRefresh(t *testing.T
 	})
 
 	status := coordinator.Status()
-	if status == nil || status.AgentsRegistered != 1 || status.AgentMap["%9"] != "OldTenant" {
-		t.Fatalf("status = %+v, want OldTenant reused despite failed binding refresh", status)
+	if status == nil || status.AgentsFailed != 1 || status.AgentsRegistered != 0 || status.AgentMap["%9"] != "" || status.LocalAgentMap["%9"] != "OldTenant" {
+		t.Fatalf("status = %+v, want local identity retained and server registration unconfirmed", status)
 	}
 	if got := readIdentity(t, projectKey, "%9"); got != "OldTenant" {
 		t.Fatalf("identity file for %%9 = %q, want OldTenant", got)
@@ -394,7 +394,8 @@ func failingRegistrationMailServer(t *testing.T) *httptest.Server {
 			ID     interface{} `json:"id"`
 			Method string      `json:"method"`
 			Params struct {
-				Name string `json:"name"`
+				Name      string                 `json:"name"`
+				Arguments map[string]interface{} `json:"arguments"`
 			} `json:"params"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -407,7 +408,7 @@ func failingRegistrationMailServer(t *testing.T) *httptest.Server {
 		case "health_check":
 			result = map[string]interface{}{"status": "ok"}
 		case "ensure_project":
-			result = map[string]interface{}{"id": 1, "slug": "proj", "human_key": "proj"}
+			result = map[string]interface{}{"id": 1, "slug": "proj", "human_key": req.Params.Arguments["human_key"]}
 		default:
 			_ = json.NewEncoder(w).Encode(map[string]interface{}{
 				"jsonrpc": "2.0", "id": req.ID,

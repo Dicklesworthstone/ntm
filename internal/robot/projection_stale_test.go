@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -86,6 +87,70 @@ func upsertProjectionSession(t *testing.T, store *state.Store, name string, stal
 	}
 }
 
+func TestProjectionRetainsInventoryUntilCompleteCensus(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("tmux fixture uses a POSIX shell")
+	}
+	dir := t.TempDir()
+	binary := filepath.Join(dir, "tmux")
+	script := `#!/bin/sh
+case "$NTM_TEST_INVENTORY:$1" in
+  denied:list-sessions) echo 'error connecting to socket (Permission denied)' >&2; exit 1 ;;
+  empty:list-sessions) echo 'no sessions' >&2; exit 1 ;;
+  malformed:list-sessions) echo 'bad row'; exit 0 ;;
+  *:list-sessions) echo 'alpha_NTM_SEP_1_NTM_SEP_0_NTM_SEP_1700000000_NTM_SEP_/project'; exit 0 ;;
+  failure:list-panes) echo 'read failed' >&2; exit 1 ;;
+  changed:list-panes) exit 0 ;;
+esac
+exit 2
+`
+	if err := os.WriteFile(binary, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("NTM_TMUX_BINARY", binary)
+	prev := tmux.DefaultClient
+	tmux.DefaultClient = tmux.NewClient("")
+	t.Cleanup(func() { tmux.DefaultClient = prev })
+	store := newProjectionTestStore(t)
+	now := time.Now().UTC()
+	seed := &NormalizedSnapshot{
+		Sessions: []state.RuntimeSession{{Name: "alpha", ProjectPath: dir}, {Name: "expired", ProjectPath: dir}},
+		Agents:   []state.RuntimeAgent{{SessionName: "alpha", Pane: "%1", AgentType: "claude"}},
+	}
+	if err := persistNormalizedProjection(store, &adapters.AggregatedSignals{CollectedAt: now}, seed, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	old, err := store.GetRuntimeSession("expired")
+	if err != nil || old == nil {
+		t.Fatalf("read seeded session: %+v, %v", old, err)
+	}
+	old.StaleAfter = now.Add(-time.Hour)
+	if err := store.UpsertRuntimeSession(old); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"denied", "malformed", "failure", "changed", "empty"} {
+		t.Setenv("NTM_TEST_INVENTORY", mode)
+		snapshot, err := collectNormalizedTmuxProjectionContext(t.Context(), store, dir, time.Hour)
+		empty := mode == "empty"
+		if (err == nil) != empty || (snapshot != nil) != empty {
+			t.Fatalf("%s: snapshot=%+v, error=%v", mode, snapshot, err)
+		}
+		if err := persistNormalizedProjection(store, &adapters.AggregatedSignals{CollectedAt: now.Add(time.Minute)}, snapshot, time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"alpha", "expired"} {
+			row, err := store.GetRuntimeSession(name)
+			if err != nil || (row == nil) != empty || (row != nil && (!row.CollectedAt.Equal(now) || row.ProjectPath != dir)) {
+				t.Fatalf("%s: runtime session %s=%+v, %v", mode, name, row, err)
+			}
+		}
+		agent, err := store.GetRuntimeAgent("alpha:%1")
+		if err != nil || (agent == nil) != empty || (agent != nil && !agent.CollectedAt.Equal(now)) {
+			t.Fatalf("%s: runtime agent=%+v, %v", mode, agent, err)
+		}
+	}
+}
+
 func TestProjectionSnapshotStaleRowsRefusesEmptyAnswer(t *testing.T) {
 	t.Parallel()
 	store := newProjectionTestStore(t)
@@ -93,7 +158,7 @@ func TestProjectionSnapshotStaleRowsRefusesEmptyAnswer(t *testing.T) {
 	upsertProjectionSession(t, store, "alpha", time.Now().UTC().Add(-time.Minute))
 
 	live := []tmux.Session{{Name: "alpha", Attached: true}}
-	_, err := buildProjectionBackedSnapshotSessions(store, live)
+	_, err := buildProjectionBackedSnapshotSessions(store, live, "", nil)
 	if !errors.Is(err, errProjectionStaleEmpty) {
 		t.Fatalf("stale projection with live tmux sessions must return errProjectionStaleEmpty, got %v", err)
 	}
@@ -104,7 +169,7 @@ func TestProjectionSnapshotEmptyStoreWithLiveSessionsRefusesEmptyAnswer(t *testi
 	store := newProjectionTestStore(t)
 
 	live := []tmux.Session{{Name: "alpha"}, {Name: "beta"}}
-	_, err := buildProjectionBackedSnapshotSessions(store, live)
+	_, err := buildProjectionBackedSnapshotSessions(store, live, "", nil)
 	if !errors.Is(err, errProjectionStaleEmpty) {
 		t.Fatalf("empty projection with live tmux sessions must return errProjectionStaleEmpty, got %v", err)
 	}
@@ -114,7 +179,7 @@ func TestProjectionSnapshotGenuinelyIdleStaysAuthoritative(t *testing.T) {
 	t.Parallel()
 	store := newProjectionTestStore(t)
 
-	sessions, err := buildProjectionBackedSnapshotSessions(store, nil)
+	sessions, err := buildProjectionBackedSnapshotSessions(store, nil, "", nil)
 	if err != nil {
 		t.Fatalf("idle machine (no live tmux sessions) must serve the projection, got %v", err)
 	}
@@ -129,7 +194,7 @@ func TestProjectionSnapshotFreshRowsServed(t *testing.T) {
 	upsertProjectionSession(t, store, "alpha", time.Now().UTC().Add(time.Hour))
 
 	live := []tmux.Session{{Name: "alpha", Attached: true}}
-	sessions, err := buildProjectionBackedSnapshotSessions(store, live)
+	sessions, err := buildProjectionBackedSnapshotSessions(store, live, "", nil)
 	if err != nil {
 		t.Fatalf("fresh projection must be served: %v", err)
 	}
@@ -305,7 +370,7 @@ func TestProjectionMailRefreshPreservesUnobservedInboxes(t *testing.T) {
 			seed := &adapters.AggregatedSignals{
 				CollectedAt: collectedAt,
 				Coordination: &adapters.CoordinationSection{
-					Available: true, MailComplete: true,
+					Available: true, ProjectDir: project, MailComplete: true,
 					Mail: &adapters.MailSummary{ByAgent: map[string]adapters.AgentMailStats{
 						"BlueLake":   {Unread: 3, Pending: 2, Urgent: 1, LatestSubject: "Review needed"},
 						"GreenStone": {Unread: 2, Pending: 1, Urgent: 1},
@@ -315,12 +380,15 @@ func TestProjectionMailRefreshPreservesUnobservedInboxes(t *testing.T) {
 			if err := persistNormalizedProjection(store, seed, snapshot, staleWindow); err != nil {
 				t.Fatal(err)
 			}
+			if tc.coordination != nil {
+				tc.coordination.ProjectDir = project
+			}
 			refresh := &adapters.AggregatedSignals{CollectedAt: refreshAt, Coordination: tc.coordination}
 			if err := persistNormalizedProjection(store, refresh, snapshot, staleWindow); err != nil {
 				t.Fatal(err)
 			}
 
-			rows, err := store.ListFreshRuntimeCoordination("")
+			rows, err := store.ListFreshRuntimeCoordination(project, "")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -367,11 +435,11 @@ func TestProjectionMailRefreshPreservesUnobservedInboxes(t *testing.T) {
 
 			// A successful unscoped empty collection still removes old inboxes.
 			refresh.CollectedAt = refreshAt.Add(time.Second)
-			refresh.Coordination = adapters.NormalizeCoordination(adapters.CoordinationInputs{MailComplete: true})
+			refresh.Coordination = adapters.NormalizeCoordination(adapters.CoordinationInputs{ProjectDir: project, MailComplete: true})
 			if err := persistNormalizedProjection(store, refresh, snapshot, staleWindow); err != nil {
 				t.Fatal(err)
 			}
-			rows, err = store.ListFreshRuntimeCoordination("")
+			rows, err = store.ListFreshRuntimeCoordination(project, "")
 			if err != nil || len(rows) != 0 {
 				t.Fatalf("complete empty collection did not clear inboxes: %+v, error=%v", rows, err)
 			}
@@ -380,5 +448,99 @@ func TestProjectionMailRefreshPreservesUnobservedInboxes(t *testing.T) {
 				t.Fatalf("complete empty collection did not clear status: %+v, error=%v", status, err)
 			}
 		})
+	}
+}
+
+func TestInboxProjectionSeparatesProjectsWithIdenticalRecipients(t *testing.T) {
+	store := newProjectionTestStore(t)
+	first, second := t.TempDir(), t.TempDir()
+	now := time.Now().UTC().Truncate(time.Second)
+	cfg := config.Default()
+	cfg.Alerts.Enabled = false
+	stubRobotWork(t, func(context.Context, *state.Store, adapters.WorkCoordinationAdapterConfig, bool) (*adapters.WorkSection, error) {
+		return &adapters.WorkSection{Available: true, Summary: &adapters.WorkSummary{}}, nil
+	})
+	// Keep status on its projection path without contacting a running tmux server.
+	if err := store.UpsertRuntimeSession(&state.RuntimeSession{
+		Name: "active", ProjectPath: first, CollectedAt: now, StaleAfter: now.Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	refresh := func(project string, at time.Time, mail map[string]adapters.AgentMailStats) {
+		t.Helper()
+		signals := &adapters.AggregatedSignals{
+			CollectedAt: at,
+			Coordination: &adapters.CoordinationSection{
+				ProjectDir: project, Available: true, MailComplete: true,
+				Mail: &adapters.MailSummary{ByAgent: mail},
+			},
+		}
+		if err := persistNormalizedProjection(store, signals, nil, time.Hour); err != nil {
+			t.Fatal(err)
+		}
+	}
+	refresh(first, now, map[string]adapters.AgentMailStats{
+		"BlueLake": {Unread: 2, LatestSubject: "first project"},
+	})
+	refresh(second, now.Add(time.Second), map[string]adapters.AgentMailStats{
+		"BlueLake": {Unread: 7, Urgent: 1, LatestSubject: "second project"},
+		"RedHill":  {Unread: 3, Pending: 2},
+	})
+	// An unidentified collection cannot replace either project’s inbox.
+	refresh("", now.Add(2*time.Second), map[string]adapters.AgentMailStats{"BlueLake": {Unread: 99}})
+	inspect, err := GetInspectCoordination(InspectCoordinationOptions{AgentName: "BlueLake", ProjectDir: first, Store: store})
+	if err != nil || !inspect.Success || inspect.Detail.Mail.Unread != 2 || inspect.Detail.Mail.LatestSubject != "first project" {
+		t.Fatalf("first project's inbox: %+v, %v", inspect, err)
+	}
+	status, err := buildProjectionBackedStatus(store, cfg, PaginationOptions{ProjectDir: first})
+	if err != nil || status.Summary.MailUnread != 2 || status.Summary.MailUrgent != 0 {
+		t.Fatalf("first project's status: %+v, %v", status, err)
+	}
+	refresh(first, now.Add(3*time.Second), nil)
+	firstRows, err := store.ListFreshRuntimeCoordination(first, "")
+	if err != nil || len(firstRows) != 0 {
+		t.Fatalf("first project after complete empty sweep: %+v, %v", firstRows, err)
+	}
+	snap, err := buildProjectionBackedSnapshot(store, cfg, PaginationOptions{ProjectDir: second}, nil, nil, second)
+	if err != nil || snap.Coordination == nil || snap.Coordination.MailUnread != 10 || snap.Coordination.MailUrgent != 1 || snap.Coordination.PendingAck != 2 {
+		t.Fatalf("second project's snapshot after first was cleared: %+v, %v", snap, err)
+	}
+	other, err := store.GetRuntimeCoordination(second, "BlueLake")
+	if err != nil || other == nil || other.LastMessageSubject != "second project" || !other.CollectedAt.Equal(now.Add(time.Second)) {
+		t.Fatalf("second project's inbox after first was cleared: %+v, %v", other, err)
+	}
+}
+
+func TestDelayedTmuxCensusCannotResurrectRemovedPanes(t *testing.T) {
+	t.Parallel()
+	store := newProjectionTestStore(t)
+	start := time.Now().UTC()
+	fleet := func(at time.Time, pane string) *NormalizedSnapshot {
+		return &NormalizedSnapshot{
+			CollectedAt: at,
+			Sessions:    []state.RuntimeSession{{Name: "alpha"}},
+			Agents:      []state.RuntimeAgent{{SessionName: "alpha", Pane: pane, AgentType: "claude"}},
+		}
+	}
+	persist := func(snapshot *NormalizedSnapshot, finished time.Time) {
+		t.Helper()
+		if err := persistNormalizedProjection(store, &adapters.AggregatedSignals{CollectedAt: finished}, snapshot, time.Hour); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := fleet(start, "%1")
+	persist(old, start)
+	persist(&NormalizedSnapshot{CollectedAt: start.Add(time.Second)}, start.Add(time.Second))
+	// An earlier census finishes its slow pane captures after an empty census.
+	persist(old, start.Add(2*time.Second))
+	sessions, err := store.GetFreshRuntimeSessions()
+	if err != nil || len(sessions) != 0 {
+		t.Fatalf("old census resurrected sessions: %+v, err %v", sessions, err)
+	}
+	persist(fleet(start.Add(3*time.Second), "%9"), start.Add(3*time.Second))
+	persist(old, start.Add(4*time.Second))
+	agents, err := store.GetRuntimeAgentsBySession("alpha")
+	if err != nil || len(agents) != 1 || agents[0].Pane != "%9" {
+		t.Fatalf("old census displaced replacement pane: %+v, err %v", agents, err)
 	}
 }

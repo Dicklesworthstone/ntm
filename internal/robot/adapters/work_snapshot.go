@@ -20,6 +20,9 @@ import (
 const workSnapshotVersion = 2
 const maxWorkSnapshotBytes = 32 << 20
 
+// MaxWorkSnapshotCandidates bounds a complete, unpaginated ready observation.
+const MaxWorkSnapshotCandidates = 100000
+
 // ErrWorkSnapshotUnavailable means this collection cannot be reused as a
 // source-verified cache. A caller may make an explicit fresh live collection;
 // it must never fall back to inferring ready work from old RuntimeWork rows.
@@ -322,7 +325,7 @@ func validateWorkSnapshotCandidates(work *WorkSection) error {
 	if work == nil || !work.Available || work.Ready == nil || work.Verification != nil {
 		return errors.New("missing complete pre-verification work section")
 	}
-	if len(work.Ready) > 100000 {
+	if len(work.Ready) > MaxWorkSnapshotCandidates {
 		return errors.New("cached work exceeds the complete candidate limit")
 	}
 	seen := make(map[string]bool, len(work.Ready))

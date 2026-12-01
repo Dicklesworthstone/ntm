@@ -209,6 +209,7 @@ type failoverChecker struct {
 	providers     map[string]bool // canonical caam provider allow-list
 
 	// Seams (default to real implementations).
+	lifecycle              *rotation.LifecycleCoordinator
 	getPanes               func(context.Context, string) ([]tmux.Pane, error)
 	capturePane            func(context.Context, string, int) (string, error)
 	caamAvailable          func() bool
@@ -1096,7 +1097,10 @@ func (fc *failoverChecker) checkPane(ctx context.Context, pane tmux.Pane) (failo
 	// be observed again next tick without suppressing recovery for an hour.
 	request.Scope, request.ObservedSwitch = scope, observedSwitch
 
-	fsm := rotation.DefaultLifecycleCoordinator()
+	fsm := fc.lifecycle
+	if fsm == nil {
+		fsm = rotation.DefaultLifecycleCoordinator()
+	}
 	lease, leaseErr := fsm.Acquire(pane.ID, "caam-failover", "", "caam_failover")
 	if leaseErr != nil {
 		if snap, ok := fsm.Snapshot(pane.ID); ok {

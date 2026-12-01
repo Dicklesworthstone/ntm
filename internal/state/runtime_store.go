@@ -422,6 +422,43 @@ func (tx *Tx) DeleteRuntimeSession(name string) error {
 	return nil
 }
 
+// ClaimRuntimeInventory records the start of a complete tmux census in the same
+// transaction as its row changes. An older census that finishes later must
+// never recreate sessions or panes removed by the newer observation.
+func (tx *Tx) ClaimRuntimeInventory(observedAt time.Time) (bool, error) {
+	result, err := tx.tx.Exec(`INSERT INTO runtime_tmux_census (id, observed_at_ns) VALUES (1, ?)
+		ON CONFLICT(id) DO UPDATE SET observed_at_ns = excluded.observed_at_ns
+		WHERE excluded.observed_at_ns > runtime_tmux_census.observed_at_ns`, observedAt.UnixNano())
+	if err != nil {
+		return false, fmt.Errorf("record tmux census: %w", err)
+	}
+	changed, err := result.RowsAffected()
+	return changed > 0, err
+}
+
+// PruneRuntimeInventory removes missing sessions and panes after a complete
+// tmux census. Include expired rows: session-scoped attention can look up
+// project membership even after a projection's freshness deadline passes.
+func (tx *Tx) PruneRuntimeInventory(sessions, agents []string, observedAt time.Time) error {
+	names, err := json.Marshal(sessions)
+	if err != nil {
+		return err
+	}
+	ids, err := json.Marshal(agents)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.tx.Exec(`DELETE FROM runtime_agents WHERE collected_at <= ?
+		AND id NOT IN (SELECT value FROM json_each(?) WHERE type = 'text')`, observedAt, string(ids)); err != nil {
+		return fmt.Errorf("prune runtime agents: %w", err)
+	}
+	if _, err := tx.tx.Exec(`DELETE FROM runtime_sessions WHERE collected_at <= ?
+		AND name NOT IN (SELECT value FROM json_each(?) WHERE type = 'text')`, observedAt, string(names)); err != nil {
+		return fmt.Errorf("prune runtime sessions: %w", err)
+	}
+	return nil
+}
+
 // =============================================================================
 // Runtime Agent Operations
 // =============================================================================
@@ -928,60 +965,31 @@ func (tx *Tx) DeleteRuntimeWork(beadID string) error {
 
 // UpsertRuntimeCoordination inserts or updates a runtime coordination projection.
 func (s *Store) UpsertRuntimeCoordination(coord *RuntimeCoordination) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	_, err := s.db.Exec(`
-		INSERT INTO runtime_coordination (
-			agent_name, session_name, pane, unread_count, pending_ack_count, urgent_count,
-			last_message_subject, last_message_subject_disclosure,
-			last_message_preview, last_message_preview_disclosure,
-			last_message_at, last_sent_at, last_received_at, collected_at, stale_after
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(agent_name) DO UPDATE SET
-			session_name = excluded.session_name,
-			pane = excluded.pane,
-			unread_count = excluded.unread_count,
-			pending_ack_count = excluded.pending_ack_count,
-			urgent_count = excluded.urgent_count,
-			last_message_subject = excluded.last_message_subject,
-			last_message_subject_disclosure = excluded.last_message_subject_disclosure,
-			last_message_preview = excluded.last_message_preview,
-			last_message_preview_disclosure = excluded.last_message_preview_disclosure,
-			last_message_at = excluded.last_message_at,
-			last_sent_at = excluded.last_sent_at,
-			last_received_at = excluded.last_received_at,
-			collected_at = excluded.collected_at,
-			stale_after = excluded.stale_after`,
-		coord.AgentName, nullableString(coord.SessionName), nullableString(coord.Pane),
-		coord.UnreadCount, coord.PendingAckCount, coord.UrgentCount,
-		nullableString(coord.LastMessageSubject), nullableString(coord.LastMessageSubjectDisclosure),
-		nullableString(coord.LastMessagePreview), nullableString(coord.LastMessagePreviewDisclosure),
-		coord.LastMessageAt, coord.LastSentAt, coord.LastReceivedAt,
-		coord.CollectedAt, coord.StaleAfter,
-	)
-	if err != nil {
-		return fmt.Errorf("upsert runtime coordination: %w", err)
-	}
-	return nil
+	return s.Transaction(func(tx *Tx) error {
+		return tx.UpsertRuntimeCoordination(coord)
+	})
 }
 
-// GetRuntimeCoordination retrieves a runtime coordination projection by agent name.
-func (s *Store) GetRuntimeCoordination(agentName string) (*RuntimeCoordination, error) {
+// GetRuntimeCoordination retrieves one project’s inbox projection, including stale evidence.
+func (s *Store) GetRuntimeCoordination(projectDir, agentName string) (*RuntimeCoordination, error) {
+	projectDir = CanonicalAttentionProject(projectDir)
+	if projectDir == "" {
+		return nil, nil
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
 	coord := &RuntimeCoordination{}
 	err := s.db.QueryRow(`
-		SELECT agent_name, COALESCE(session_name, ''), COALESCE(pane, ''),
+		SELECT project_dir, agent_name, COALESCE(session_name, ''), COALESCE(pane, ''),
 			unread_count, pending_ack_count, urgent_count,
 			COALESCE(last_message_subject, ''), COALESCE(last_message_subject_disclosure, ''),
 			COALESCE(last_message_preview, ''), COALESCE(last_message_preview_disclosure, ''),
 			last_message_at, last_sent_at, last_received_at, collected_at, stale_after
 		FROM runtime_coordination
-		WHERE agent_name = ?`, agentName,
+		WHERE project_dir = ? AND agent_name = ?`, projectDir, agentName,
 	).Scan(
-		&coord.AgentName, &coord.SessionName, &coord.Pane,
+		&coord.ProjectDir, &coord.AgentName, &coord.SessionName, &coord.Pane,
 		&coord.UnreadCount, &coord.PendingAckCount, &coord.UrgentCount,
 		&coord.LastMessageSubject, &coord.LastMessageSubjectDisclosure,
 		&coord.LastMessagePreview, &coord.LastMessagePreviewDisclosure,
@@ -997,20 +1005,24 @@ func (s *Store) GetRuntimeCoordination(agentName string) (*RuntimeCoordination, 
 	return coord, nil
 }
 
-// ListFreshRuntimeCoordination returns fresh coordination projections, optionally filtered by session.
-func (s *Store) ListFreshRuntimeCoordination(sessionName string) ([]RuntimeCoordination, error) {
+// ListFreshRuntimeCoordination returns fresh inboxes from one project, optionally filtered by session.
+func (s *Store) ListFreshRuntimeCoordination(projectDir, sessionName string) ([]RuntimeCoordination, error) {
+	projectDir = CanonicalAttentionProject(projectDir)
+	if projectDir == "" {
+		return nil, nil
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
 	query := `
-		SELECT agent_name, COALESCE(session_name, ''), COALESCE(pane, ''),
+		SELECT project_dir, agent_name, COALESCE(session_name, ''), COALESCE(pane, ''),
 			unread_count, pending_ack_count, urgent_count,
 			COALESCE(last_message_subject, ''), COALESCE(last_message_subject_disclosure, ''),
 			COALESCE(last_message_preview, ''), COALESCE(last_message_preview_disclosure, ''),
 			last_message_at, last_sent_at, last_received_at, collected_at, stale_after
 		FROM runtime_coordination
-		WHERE stale_after > datetime('now')`
-	args := []interface{}{}
+		WHERE project_dir = ? AND stale_after > datetime('now')`
+	args := []interface{}{projectDir}
 	if sessionName != "" {
 		query += ` AND session_name = ?`
 		args = append(args, sessionName)
@@ -1027,7 +1039,7 @@ func (s *Store) ListFreshRuntimeCoordination(sessionName string) ([]RuntimeCoord
 	for rows.Next() {
 		var coord RuntimeCoordination
 		if err := rows.Scan(
-			&coord.AgentName, &coord.SessionName, &coord.Pane,
+			&coord.ProjectDir, &coord.AgentName, &coord.SessionName, &coord.Pane,
 			&coord.UnreadCount, &coord.PendingAckCount, &coord.UrgentCount,
 			&coord.LastMessageSubject, &coord.LastMessageSubjectDisclosure,
 			&coord.LastMessagePreview, &coord.LastMessagePreviewDisclosure,
@@ -1043,14 +1055,21 @@ func (s *Store) ListFreshRuntimeCoordination(sessionName string) ([]RuntimeCoord
 
 // UpsertRuntimeCoordination inserts or updates a runtime coordination projection in an existing transaction.
 func (tx *Tx) UpsertRuntimeCoordination(coord *RuntimeCoordination) error {
+	if coord == nil {
+		return fmt.Errorf("upsert runtime coordination: nil inbox")
+	}
+	projectDir := CanonicalAttentionProject(coord.ProjectDir)
+	if projectDir == "" || strings.TrimSpace(coord.AgentName) == "" {
+		return fmt.Errorf("upsert runtime coordination: absolute project directory and agent name required")
+	}
 	_, err := tx.tx.Exec(`
 		INSERT INTO runtime_coordination (
-			agent_name, session_name, pane, unread_count, pending_ack_count, urgent_count,
+			project_dir, agent_name, session_name, pane, unread_count, pending_ack_count, urgent_count,
 			last_message_subject, last_message_subject_disclosure,
 			last_message_preview, last_message_preview_disclosure,
 			last_message_at, last_sent_at, last_received_at, collected_at, stale_after
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(agent_name) DO UPDATE SET
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(project_dir, agent_name) DO UPDATE SET
 			session_name = excluded.session_name,
 			pane = excluded.pane,
 			unread_count = excluded.unread_count,
@@ -1064,8 +1083,9 @@ func (tx *Tx) UpsertRuntimeCoordination(coord *RuntimeCoordination) error {
 			last_sent_at = excluded.last_sent_at,
 			last_received_at = excluded.last_received_at,
 			collected_at = excluded.collected_at,
-			stale_after = excluded.stale_after`,
-		coord.AgentName, nullableString(coord.SessionName), nullableString(coord.Pane),
+			stale_after = excluded.stale_after
+		WHERE excluded.collected_at >= runtime_coordination.collected_at`,
+		projectDir, coord.AgentName, nullableString(coord.SessionName), nullableString(coord.Pane),
 		coord.UnreadCount, coord.PendingAckCount, coord.UrgentCount,
 		nullableString(coord.LastMessageSubject), nullableString(coord.LastMessageSubjectDisclosure),
 		nullableString(coord.LastMessagePreview), nullableString(coord.LastMessagePreviewDisclosure),
@@ -1078,11 +1098,23 @@ func (tx *Tx) UpsertRuntimeCoordination(coord *RuntimeCoordination) error {
 	return nil
 }
 
-// DeleteRuntimeCoordination removes a runtime coordination projection in an existing transaction.
-func (tx *Tx) DeleteRuntimeCoordination(agentName string) error {
-	_, err := tx.tx.Exec("DELETE FROM runtime_coordination WHERE agent_name = ?", agentName)
+// PruneRuntimeCoordination removes inboxes absent from a complete project census.
+// A later partial observation may have already refreshed some of these rows.
+func (tx *Tx) PruneRuntimeCoordination(projectDir string, agents []string, collectedAt time.Time) error {
+	projectDir = CanonicalAttentionProject(projectDir)
+	if projectDir == "" {
+		return fmt.Errorf("prune runtime coordination: absolute project directory required")
+	}
+	names, err := json.Marshal(agents)
 	if err != nil {
-		return fmt.Errorf("delete runtime coordination: %w", err)
+		return err
+	}
+	_, err = tx.tx.Exec(`DELETE FROM runtime_coordination
+		WHERE project_dir = ? AND collected_at <= ?
+		AND agent_name NOT IN (SELECT value FROM json_each(?) WHERE type = 'text')`,
+		projectDir, collectedAt, string(names))
+	if err != nil {
+		return fmt.Errorf("prune runtime coordination: %w", err)
 	}
 	return nil
 }
@@ -1116,7 +1148,8 @@ func (s *Store) UpsertRuntimeHandoff(handoff *RuntimeHandoff) error {
 			blocker_disclosures = excluded.blocker_disclosures,
 			files = excluded.files,
 			collected_at = excluded.collected_at,
-			stale_after = excluded.stale_after`,
+			stale_after = excluded.stale_after
+		WHERE excluded.collected_at >= runtime_handoff.collected_at`,
 		handoff.SessionName, handoff.WorkingDir, nullableString(handoff.Status), nullableString(handoff.Goal),
 		nullableString(handoff.GoalDisclosure), nullableString(handoff.NowText),
 		nullableString(handoff.NowDisclosure), handoff.UpdatedAt,
@@ -1130,26 +1163,40 @@ func (s *Store) UpsertRuntimeHandoff(handoff *RuntimeHandoff) error {
 	return nil
 }
 
-// GetRuntimeHandoff retrieves the most-recently-updated fresh runtime
-// handoff projection across all (session, working_dir) pairs.
-// Pre-ntm#135 callers used a singleton-keyed read; this signature
-// preserves their expected shape. New callers that need scoping should
-// use GetRuntimeHandoffByScope. See ntm#135.
+// GetRuntimeHandoff retrieves the latest fresh handoff across all projects.
 func (s *Store) GetRuntimeHandoff() (*RuntimeHandoff, error) {
+	return s.getRuntimeHandoff(nil)
+}
+
+// GetRuntimeHandoffForProject retrieves a handoff only from the specified project.
+func (s *Store) GetRuntimeHandoffForProject(workingDir string) (*RuntimeHandoff, error) {
+	workingDir = CanonicalAttentionProject(workingDir)
+	if workingDir == "" {
+		return nil, nil
+	}
+	return s.getRuntimeHandoff(&workingDir)
+}
+
+func (s *Store) getRuntimeHandoff(workingDir *string) (*RuntimeHandoff, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
 	handoff := &RuntimeHandoff{}
-	err := s.db.QueryRow(`
+	query := `
 		SELECT session_name, working_dir, COALESCE(status, ''), COALESCE(goal, ''), COALESCE(goal_disclosure, ''),
 			COALESCE(now_text, ''), COALESCE(now_disclosure, ''), updated_at,
 			COALESCE(active_beads, ''), COALESCE(agent_mail_threads, ''), COALESCE(blockers, ''),
 			COALESCE(blocker_disclosures, ''), COALESCE(files, ''), collected_at, stale_after
 		FROM runtime_handoff
 		WHERE stale_after > datetime('now')
-		ORDER BY COALESCE(updated_at, collected_at) DESC
-		LIMIT 1`,
-	).Scan(
+	`
+	var args []interface{}
+	if workingDir != nil {
+		query += ` AND working_dir = ?`
+		args = append(args, *workingDir)
+	}
+	query += ` ORDER BY COALESCE(updated_at, collected_at) DESC, collected_at DESC, session_name, working_dir LIMIT 1`
+	err := s.db.QueryRow(query, args...).Scan(
 		&handoff.SessionName, &handoff.WorkingDir, &handoff.Status, &handoff.Goal, &handoff.GoalDisclosure,
 		&handoff.NowText, &handoff.NowDisclosure, &handoff.UpdatedAt,
 		&handoff.ActiveBeads, &handoff.AgentMailThreads, &handoff.Blockers,
@@ -1187,7 +1234,8 @@ func (tx *Tx) UpsertRuntimeHandoff(handoff *RuntimeHandoff) error {
 			blocker_disclosures = excluded.blocker_disclosures,
 			files = excluded.files,
 			collected_at = excluded.collected_at,
-			stale_after = excluded.stale_after`,
+			stale_after = excluded.stale_after
+		WHERE excluded.collected_at >= runtime_handoff.collected_at`,
 		handoff.SessionName, handoff.WorkingDir, nullableString(handoff.Status), nullableString(handoff.Goal),
 		nullableString(handoff.GoalDisclosure), nullableString(handoff.NowText),
 		nullableString(handoff.NowDisclosure), handoff.UpdatedAt,
@@ -1197,6 +1245,21 @@ func (tx *Tx) UpsertRuntimeHandoff(handoff *RuntimeHandoff) error {
 	)
 	if err != nil {
 		return fmt.Errorf("upsert runtime handoff: %w", err)
+	}
+	return nil
+}
+
+// DeleteRuntimeHandoffsForScope reconciles a successful empty handoff read.
+// A session-specific read can only clear that session within the project.
+func (tx *Tx) DeleteRuntimeHandoffsForScope(workingDir, session string, observedAt time.Time) error {
+	query := `DELETE FROM runtime_handoff WHERE working_dir = ? AND collected_at <= ?`
+	args := []interface{}{workingDir, observedAt}
+	if session != "" {
+		query += ` AND session_name = ?`
+		args = append(args, session)
+	}
+	if _, err := tx.tx.Exec(query, args...); err != nil {
+		return fmt.Errorf("delete runtime handoffs for scope: %w", err)
 	}
 	return nil
 }
@@ -1242,7 +1305,8 @@ func (s *Store) UpsertRuntimeQuota(quota *RuntimeQuota) error {
 			healthy = excluded.healthy,
 			health_reason = excluded.health_reason,
 			collected_at = excluded.collected_at,
-			stale_after = excluded.stale_after`,
+			stale_after = excluded.stale_after
+		WHERE excluded.collected_at >= runtime_quota.collected_at`,
 		quota.Provider, quota.Account, quota.LimitHit, quota.UsedPct, quota.UsedPctKnown, quota.UsedPctSource, quota.ResetsAt,
 		quota.IsActive, quota.Healthy, nullableString(quota.HealthReason),
 		quota.CollectedAt, quota.StaleAfter,
@@ -1341,7 +1405,8 @@ func (tx *Tx) UpsertRuntimeQuota(quota *RuntimeQuota) error {
 			healthy = excluded.healthy,
 			health_reason = excluded.health_reason,
 			collected_at = excluded.collected_at,
-			stale_after = excluded.stale_after`,
+			stale_after = excluded.stale_after
+		WHERE excluded.collected_at >= runtime_quota.collected_at`,
 		quota.Provider, quota.Account, quota.LimitHit, quota.UsedPct, quota.UsedPctKnown, quota.UsedPctSource, quota.ResetsAt,
 		quota.IsActive, quota.Healthy, nullableString(quota.HealthReason),
 		quota.CollectedAt, quota.StaleAfter,
@@ -1476,7 +1541,8 @@ func (s *Store) UpsertSourceHealth(health *SourceHealth) error {
 			version = excluded.version,
 			consecutive_failures = excluded.consecutive_failures,
 			last_error = excluded.last_error,
-			last_error_code = excluded.last_error_code`,
+			last_error_code = excluded.last_error_code
+		WHERE excluded.last_check_at >= source_health.last_check_at`,
 		health.SourceName, health.Available, health.Healthy, health.Reason,
 		health.LastSuccessAt, health.LastFailureAt, health.LastCheckAt,
 		health.LatencyMs, health.AvgLatencyMs, health.Version,
@@ -1509,7 +1575,8 @@ func (tx *Tx) UpsertSourceHealth(health *SourceHealth) error {
 			version = excluded.version,
 			consecutive_failures = excluded.consecutive_failures,
 			last_error = excluded.last_error,
-			last_error_code = excluded.last_error_code`,
+			last_error_code = excluded.last_error_code
+		WHERE excluded.last_check_at >= source_health.last_check_at`,
 		health.SourceName, health.Available, health.Healthy, health.Reason,
 		health.LastSuccessAt, health.LastFailureAt, health.LastCheckAt,
 		health.LatencyMs, health.AvgLatencyMs, health.Version,
@@ -2566,6 +2633,32 @@ func (s *Store) CreateOrUpdateIncident(incident *Incident) (*Incident, error) {
 		return nil, fmt.Errorf("create or update incident: %w", err)
 	}
 	return out, nil
+}
+
+// ResolveIncidentsForClearedAlerts applies explicit source recoveries atomically.
+// The occurrence time and promotion provenance are checked in the UPDATE so a
+// delayed poll cannot resolve a newer occurrence, a muted incident, or a manual one.
+func (s *Store) ResolveIncidentsForClearedAlerts(cleared map[string]time.Time) error {
+	if len(cleared) == 0 {
+		return nil
+	}
+	return s.Transaction(func(tx *Tx) error {
+		for id, at := range cleared {
+			if id == "" || at.IsZero() {
+				continue
+			}
+			prefix := "Promoted from alert " + id + ": "
+			_, err := tx.tx.Exec(`UPDATE incidents
+				SET status = 'resolved', resolved_at = ?, resolved_by = 'system', resolution = ?
+				WHERE status NOT IN ('resolved', 'muted') AND fingerprint <> ''
+				AND substr(notes, 1, length(?)) = ? AND last_event_at <= ?`,
+				at.UTC(), "auto-resolved: source alert "+id+" cleared", prefix, prefix, at.UTC())
+			if err != nil {
+				return fmt.Errorf("resolve incidents for cleared alert %q: %w", id, err)
+			}
+		}
+		return nil
+	})
 }
 
 // UpdateIncidentStatus updates an incident's status and related fields.

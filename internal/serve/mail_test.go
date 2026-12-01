@@ -28,6 +28,8 @@ func newReservationProjectClient(t *testing.T, projects map[string]int, observe 
 	t.Helper()
 	created := time.Now().Add(-time.Hour)
 	expires := time.Now().Add(time.Hour)
+	var mu sync.Mutex
+	renewedUntil := make(map[string]time.Time)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req agentmail.JSONRPCRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -58,9 +60,15 @@ func newReservationProjectClient(t *testing.T, projects map[string]int, observe 
 			if observe != nil {
 				observe(tool, project)
 			}
+			mu.Lock()
+			defer mu.Unlock()
+			deadline := expires
+			if renewed, ok := renewedUntil[project]; ok {
+				deadline = renewed
+			}
 			lease := agentmail.FileReservation{
 				ID: 17, ProjectID: projectID, AgentName: "BlueLake", PathPattern: "internal/serve/*",
-				Exclusive: true, CreatedTS: agentmail.FlexTime{Time: created}, ExpiresTS: agentmail.FlexTime{Time: expires},
+				Exclusive: true, CreatedTS: agentmail.FlexTime{Time: created}, ExpiresTS: agentmail.FlexTime{Time: deadline},
 			}
 			var result interface{}
 			switch tool {
@@ -69,12 +77,20 @@ func newReservationProjectClient(t *testing.T, projects map[string]int, observe 
 			case "resource:file_reservations":
 				other := lease
 				other.ID, other.AgentName = 18, "RedStone"
+				other.ExpiresTS.Time = expires
 				result = []agentmail.FileReservation{lease, other}
 			case "file_reservation_paths":
 				result = agentmail.ReservationResult{Granted: []agentmail.FileReservation{lease}}
 			case "release_file_reservations":
 				result = agentmail.ReleaseReservationsResult{Released: 1}
 			case "renew_file_reservations":
+				ids, _ := args["file_reservation_ids"].([]interface{})
+				extend, _ := args["extend_seconds"].(float64)
+				if len(ids) != 1 || ids[0] != float64(17) || args["agent_name"] != "BlueLake" || args["paths"] != nil || extend <= 0 {
+					t.Errorf("renewal broadened the selected lease: %+v", args)
+				} else {
+					renewedUntil[project] = deadline.Add(time.Duration(extend) * time.Second)
+				}
 				result = agentmail.RenewReservationsResult{Renewed: 1, Reservations: []agentmail.RenewedReservation{{ID: 17, PathPattern: lease.PathPattern}}}
 			case "force_release_file_reservation":
 				result = agentmail.ForceReleaseResult{Success: true, PreviousHolder: lease.AgentName, PathPattern: lease.PathPattern}
@@ -162,6 +178,7 @@ func TestReservationRequestProjectRoutes(t *testing.T) {
 		{"release", http.MethodDelete, "/api/v1/reservations", `{"agent_name":"BlueLake","ids":[17]}`, "reservation.released", http.StatusOK},
 		{"release_by_id", http.MethodPost, "/api/v1/reservations/17/release?agent_name=BlueLake", "", "reservation.released", http.StatusOK},
 		{"renew", http.MethodPost, "/api/v1/reservations/17/renew", `{"agent_name":"BlueLake"}`, "reservation.renewed", http.StatusOK},
+		{"renew_foreign", http.MethodPost, "/api/v1/reservations/17/renew", `{"agent_name":"RedStone"}`, "", http.StatusNotFound},
 		{"force_release", http.MethodPost, "/api/v1/reservations/17/force-release", `{"agent_name":"RedStone"}`, "reservation.released", http.StatusOK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -170,6 +187,9 @@ func TestReservationRequestProjectRoutes(t *testing.T) {
 			var calls atomic.Int32
 			srv.mailClient = newReservationProjectClient(t, map[string]int{projectA: 1, projectB: 2}, func(tool, project string) {
 				calls.Add(1)
+				if tc.name == "renew_foreign" && tool == "renew_file_reservations" {
+					t.Error("attempted to renew another holder's reservation")
+				}
 				if project != projectB {
 					t.Errorf("%s reached project %q instead of selected project %q", tool, project, projectB)
 				}
@@ -186,6 +206,12 @@ func TestReservationRequestProjectRoutes(t *testing.T) {
 			}
 			if tc.event != "" {
 				requireReservationProjectEvent(t, srv, tc.event, projectB)
+			} else if tc.name == "renew_foreign" {
+				select {
+				case event := <-srv.wsHub.broadcast:
+					t.Fatalf("unconfirmed renewal published an event: %+v", event)
+				default:
+				}
 			}
 			if srv.projectDirSnapshot() != projectA {
 				t.Fatal("reservation selector changed the default project")

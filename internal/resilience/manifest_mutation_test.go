@@ -621,3 +621,115 @@ func TestManifestInvalidInputAndMissingDeleteHaveNoEffects(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestManifestProcessContinuationPersistsIdentityAndChain(t *testing.T) {
+	initial := saveMutationFixture(t)
+	initial.PaneReplacements = map[string]PaneReplacement{
+		"%0":  {PaneID: "%1", ShellPID: 111, SessionIdentity: initial.SessionIdentity},
+		"%98": {PaneID: "%1", ShellPID: 0, SessionIdentity: initial.SessionIdentity},
+		"%99": {PaneID: "%1", ShellPID: 111, SessionIdentity: "older-session"},
+	}
+	if err := SaveManifest(initial); err != nil {
+		t.Fatal(err)
+	}
+	expected := initial.Agents[0]
+	applied, err := RebindAgentPaneProcessContext(t.Context(), "fleet", expected, "%31", 7, 321)
+	if err != nil || !applied {
+		t.Fatalf("process continuation = %v, %v", applied, err)
+	}
+	got, err := LoadManifest("fleet")
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt := PaneReplacement{PaneID: "%31", ShellPID: 321, SessionIdentity: initial.SessionIdentity}
+	want := *initial
+	want.Agents = append([]AgentConfig(nil), initial.Agents...)
+	want.Agents[0].PaneID = receipt.PaneID
+	want.Agents[0].PaneIndex = 7
+	want.PaneReplacements = map[string]PaneReplacement{
+		"%0": receipt, "%1": receipt,
+		"%98": initial.PaneReplacements["%98"], "%99": initial.PaneReplacements["%99"],
+	}
+	if !reflect.DeepEqual(got, &want) {
+		t.Fatalf("process continuation changed unrelated policy or lost its receipt:\ngot %+v\nwant %+v", got, &want)
+	}
+	path := filepath.Join(ManifestDir(), "fleet.json")
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	applied, err = RebindAgentPaneProcessContext(t.Context(), "fleet", expected, "%31", 7, 321)
+	if err != nil || !applied {
+		t.Fatalf("same process replay = %v, %v", applied, err)
+	}
+	applied, err = RebindAgentPaneProcessContext(t.Context(), "fleet", expected, "%31", 7, 999)
+	if err != nil || applied {
+		t.Fatalf("different process replay = %v, %v, want refusal", applied, err)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("replay changed the persisted transfer: %v", err)
+	}
+
+	// The resident monitor may still remember %0 or %1 when a second
+	// rotation finishes. Both must resolve directly to the current process.
+	applied, err = RebindAgentPaneProcessContext(t.Context(), "fleet", got.Agents[0], "%44", 8, 444)
+	if err != nil || !applied {
+		t.Fatalf("second process continuation = %v, %v", applied, err)
+	}
+	got, err = LoadManifest("fleet")
+	if err != nil {
+		t.Fatal(err)
+	}
+	latest := PaneReplacement{PaneID: "%44", ShellPID: 444, SessionIdentity: initial.SessionIdentity}
+	for _, paneID := range []string{"%0", "%1", "%31"} {
+		if got.PaneReplacements[paneID] != latest {
+			t.Fatalf("predecessor %s receipt = %+v, want %+v", paneID, got.PaneReplacements[paneID], latest)
+		}
+	}
+	if got.Agents[0].PaneID != latest.PaneID || got.Agents[0].PaneIndex != 8 {
+		t.Fatalf("current restart record = %+v", got.Agents[0])
+	}
+	for _, paneID := range []string{"%98", "%99"} {
+		if got.PaneReplacements[paneID] != initial.PaneReplacements[paneID] {
+			t.Fatalf("invalid or different-generation receipt %s was promoted: %+v", paneID, got.PaneReplacements[paneID])
+		}
+	}
+}
+
+func TestManifestProcessContinuationRequiresVerifiedPID(t *testing.T) {
+	initial := saveMutationFixture(t)
+	path := filepath.Join(ManifestDir(), "fleet.json")
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, pid := range []int{0, -1} {
+		applied, err := RebindAgentPaneProcessContext(t.Context(), "fleet", initial.Agents[0], "%31", 7, pid)
+		if applied || err == nil {
+			t.Fatalf("continuation with unverified PID %d = %v, %v", pid, applied, err)
+		}
+	}
+	after, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("unverified continuation changed the manifest: %v", err)
+	}
+
+	// Older callers move the restart record without a process receipt.
+	// Replaying such a handoff cannot manufacture retirement evidence.
+	applied, err := RebindAgentPaneContext(t.Context(), "fleet", initial.Agents[0], "%31", 7)
+	if err != nil || !applied {
+		t.Fatalf("legacy continuation = %v, %v", applied, err)
+	}
+	applied, err = RebindAgentPaneProcessContext(t.Context(), "fleet", initial.Agents[0], "%31", 7, 321)
+	if err != nil || !applied {
+		t.Fatalf("legacy process replay = %v, %v", applied, err)
+	}
+	got, err := LoadManifest("fleet")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.PaneReplacements) != 0 {
+		t.Fatalf("legacy replay invented retirement evidence: %+v", got.PaneReplacements)
+	}
+}

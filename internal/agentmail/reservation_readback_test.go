@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -705,6 +706,107 @@ func TestReservePathsLateVerificationFailureLeavesEntireReceiptUntouched(t *test
 			})
 			if !errors.Is(err, ErrReservationUnverified) || !reflect.DeepEqual(original, result) {
 				t.Fatalf("partially published verification or accepted foreign lease: %+v %v", result, err)
+			}
+		})
+	}
+}
+
+func TestRenewOwnedReservationsVerifiesExactGrantsAndExpiry(t *testing.T) {
+	const project = "/workspace/selected"
+	for _, tc := range []struct {
+		mode      string
+		ids       []int
+		writes    int
+		confirmed int
+		wantErr   bool
+	}{
+		{"owner snapshot", nil, 1, 2, false},
+		{"lost reply", []int{11}, 1, 1, false},
+		{"partial", nil, 1, 1, true},
+		{"false count", []int{11}, 1, 0, true},
+		{"short extension", []int{11}, 1, 0, true},
+		{"reused ID", []int{11}, 1, 0, true},
+		{"foreign owner", []int{11, 13}, 0, 0, true},
+		{"foreign project", nil, 0, 0, true},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			now := time.Now().UTC().Truncate(time.Second)
+			rows := []FileReservation{
+				{ID: 11, ProjectID: 73, AgentName: "BlueLake", PathPattern: "src/a.go", Exclusive: true},
+				{ID: 12, ProjectID: 73, AgentName: "BlueLake", PathPattern: "src/b.go", Exclusive: true},
+				{ID: 13, ProjectID: 73, AgentName: "OtherAgent", PathPattern: "src/c.go", Exclusive: true},
+			}
+			for i := range rows {
+				rows[i].CreatedTS.Time = now.Add(-time.Hour)
+				rows[i].ExpiresTS.Time = now.Add(time.Hour)
+			}
+			if tc.mode == "foreign project" {
+				rows[0].ProjectID = 99
+			}
+			var mu sync.Mutex
+			var writes atomic.Int32
+			c := reservationReadbackClient(t, func(_ *http.Request, req JSONRPCRequest) (any, *JSONRPCError) {
+				mu.Lock()
+				defer mu.Unlock()
+				params, _ := req.Params.(map[string]interface{})
+				uri, _ := params["uri"].(string)
+				switch {
+				case uri == "resource://project/"+url.PathEscape(project):
+					return reservationResourceFixture(`{"id":73,"human_key":"/workspace/selected"}`), nil
+				case uri == activeReservationsURI(project):
+					data, err := json.Marshal(rows)
+					if err != nil {
+						t.Error(err)
+					}
+					return reservationResourceFixture(string(data)), nil
+				case req.Method == "tools/call" && params["name"] == "renew_file_reservations":
+					writes.Add(1)
+					args := params["arguments"].(map[string]interface{})
+					want := []any{float64(11)}
+					if tc.ids == nil {
+						want = append(want, float64(12))
+					}
+					if args["agent_name"] != "BlueLake" || args["project_key"] != project ||
+						args["extend_seconds"] != float64(600) || args["paths"] != nil || !reflect.DeepEqual(args["file_reservation_ids"], want) {
+						t.Errorf("mutation scope = %+v, want IDs %v", args, want)
+					}
+					switch tc.mode {
+					case "false count":
+					case "short extension":
+						rows[0].ExpiresTS.Time = rows[0].ExpiresTS.Add(time.Second)
+					default:
+						rows[0].ExpiresTS.Time = rows[0].ExpiresTS.Add(10 * time.Minute)
+						if tc.mode == "owner snapshot" {
+							rows[1].ExpiresTS.Time = rows[1].ExpiresTS.Add(10 * time.Minute)
+						}
+						if tc.mode == "reused ID" {
+							rows[0].CreatedTS.Time = now
+						}
+					}
+					if tc.mode == "lost reply" {
+						return nil, &JSONRPCError{Code: -32603, Message: "response lost after commit"}
+					}
+					return RenewReservationsResult{Renewed: 2}, nil
+				default:
+					t.Errorf("unexpected request: %+v", req)
+					return nil, &JSONRPCError{Code: -32601, Message: "unexpected request"}
+				}
+			})
+			result, err := c.RenewOwnedReservations(t.Context(), project, "bluelake", 600, tc.ids...)
+			confirmed := 0
+			if result != nil {
+				confirmed = result.Renewed
+				for _, receipt := range result.Reservations {
+					if receipt.NewExpiresTS.Sub(receipt.OldExpiresTS.Time) != 10*time.Minute {
+						t.Fatalf("incorrect verified expiry transition: %+v", receipt)
+					}
+				}
+			}
+			if (err != nil) != tc.wantErr || int(writes.Load()) != tc.writes || confirmed != tc.confirmed {
+				t.Fatalf("writes=%d result=%+v error=%v", writes.Load(), result, err)
+			}
+			if tc.wantErr && tc.writes != 0 && !errors.Is(err, ErrReservationUnverified) {
+				t.Fatalf("ambiguous mutation should require inspection: %v", err)
 			}
 		})
 	}

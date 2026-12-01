@@ -1625,6 +1625,24 @@ func (c *WSClient) handleAttentionSubscribeWithFeed(feed attentionStreamFeed, ms
 		}
 	}
 
+	// Resolve every membership before consuming replay or replacing the
+	// current subscription. A transient lookup failure must not install a
+	// narrower scope that silently advances past project-wide events.
+	scope, err := feed.Scope(session)
+	if err != nil {
+		return attentionSubscriptionFailure(err, feed.Stats())
+	}
+	topicScopes := make(map[string]robot.AttentionScope, len(topics))
+	for _, topic := range topics {
+		if topic != "attention" && topic != "attention:*" && strings.HasPrefix(topic, "attention:") {
+			topicScope, err := feed.Scope(strings.TrimPrefix(topic, "attention:"))
+			if err != nil {
+				return attentionSubscriptionFailure(err, feed.Stats())
+			}
+			topicScopes[topic] = topicScope
+		}
+	}
+
 	prepared, err := prepareAttentionStream(feed, sinceCursor, 100)
 	if err != nil {
 		return attentionSubscriptionFailure(err, feed.Stats())
@@ -1633,13 +1651,6 @@ func (c *WSClient) handleAttentionSubscribeWithFeed(feed attentionStreamFeed, ms
 
 	// Replace the previous durable subscription and its hub memberships.
 	c.cancelAttentionSubscription()
-
-	topicScopes := make(map[string]robot.AttentionScope, len(topics))
-	for _, topic := range topics {
-		if topic != "attention" && topic != "attention:*" && strings.HasPrefix(topic, "attention:") {
-			topicScopes[topic] = feed.Scope(strings.TrimPrefix(topic, "attention:"))
-		}
-	}
 
 	// Create new attention subscription
 	sub := &WSAttentionSub{
@@ -1655,7 +1666,7 @@ func (c *WSClient) handleAttentionSubscribeWithFeed(feed attentionStreamFeed, ms
 		StartedAt:           time.Now(),
 		feed:                feed,
 		unsubscribe:         prepared.unsubscribe,
-		scope:               feed.Scope(session),
+		scope:               scope,
 		topicScopes:         topicScopes,
 		topics:              append([]string(nil), topics...),
 		replaying:           sinceCursor >= 0,

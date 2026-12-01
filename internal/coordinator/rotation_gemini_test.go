@@ -14,6 +14,7 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/agent"
 	ntmctx "github.com/Dicklesworthstone/ntm/internal/context"
 	"github.com/Dicklesworthstone/ntm/internal/robot"
+	"github.com/Dicklesworthstone/ntm/internal/rotation"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
 
@@ -76,7 +77,8 @@ func TestGeminiNativeAccountingCoordinatorTick(t *testing.T) {
 			var queued int
 			var records []robot.ActuationRecord
 			rc := &rotationChecker{
-				session: "test", workDir: cwd, threshold: 80,
+				lifecycle: rotation.NewLifecycleCoordinator(),
+				session:   "test", workDir: cwd, threshold: 80,
 				getPanes: func(context.Context, string) ([]tmux.Pane, error) { return panes, nil },
 				paneCwd:  func(string) (string, bool) { return cwd, true },
 				transcriptUsage: func(agentType, cwd string) (*ntmctx.TranscriptUsage, bool) {
@@ -227,6 +229,7 @@ func TestRotationServerScopedNativeAccounting(t *testing.T) {
 			if rc == nil || rc.transcriptUsage != nil || rc.paneCwdContext == nil {
 				t.Fatal("production constructor bypasses scoped accounting")
 			}
+			rc.lifecycle = rotation.NewLifecycleCoordinator()
 			rc.rotator, rc.ctxMonitor, rc.storedPending = nil, nil, nil
 			rc.getPanes = func(context.Context, string) ([]tmux.Pane, error) { return []tmux.Pane{target}, nil }
 			rc.paneCwd = func(string) (string, bool) { return cwd, true }
@@ -293,7 +296,8 @@ func TestRotationTranscriptAttributionBoundsInitialLookup(t *testing.T) {
 			lookupCalls := 0
 			var lookupErr error
 			rc := &rotationChecker{
-				session: "bounded", threshold: 80,
+				lifecycle: rotation.NewLifecycleCoordinator(),
+				session:   "bounded", threshold: 80,
 				getPanes: func(context.Context, string) ([]tmux.Pane, error) { return []tmux.Pane{pane}, nil },
 				paneCwdContext: func(ctx context.Context, _ string) (string, bool) {
 					lookupCalls++

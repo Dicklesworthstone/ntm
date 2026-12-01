@@ -440,6 +440,10 @@ func TestParser_AntigravityQuotaRecoveryRequiresNewForegroundWork(t *testing.T) 
 		{"recovered", "Quota exceeded\n● Running command\n" + work, false},
 		{"new limit", work + "Quota exceeded\n", true},
 		{"background only", "Quota exceeded\n? for shortcuts · 1 task(s) · /tasks\n", true},
+		{"background transcript prose", "The rate limit configuration and capacity look correct; try again after the review.\n>\n? for shortcuts · 1 task(s) · /tasks\n", false},
+		{"background tool quota", "● Ran 2 commands\n  Quota exceeded\n>\n? for shortcuts · 1 task(s) · /tasks\n", false},
+		{"background api wall", "[API Error: 429 RESOURCE_EXHAUSTED: retry in 60s]\n>\n? for shortcuts · 1 task(s) · /tasks\n", true},
+		{"background ownerless wall after tool", "● Ran 1 command\n  docs mention rate limit\nQuota exceeded\n>\n? for shortcuts · 1 task(s) · /tasks\n", true},
 		{"new idle frame", "Quota exceeded\n" + work + ">\n? for shortcuts · 0 task(s) · /tasks\n", true},
 		{"exited", "Quota exceeded\n" + work + "user@host:~/demo$ ", true},
 	} {
@@ -452,7 +456,10 @@ func TestParser_AntigravityQuotaRecoveryRequiresNewForegroundWork(t *testing.T) 
 				t.Fatalf("rate_limited = %v, want %v: %+v", state.IsRateLimited, tc.rate, state)
 			}
 			if !tc.rate && (!state.IsWorking || state.IsIdle) {
-				t.Fatalf("recovered foreground turn is not working: %+v", state)
+				t.Fatalf("live work was not preserved: %+v", state)
+			}
+			if !tc.rate && len(state.LimitIndicators) != 0 {
+				t.Fatalf("historical limit indicators survived the live frame: %+v", state.LimitIndicators)
 			}
 		})
 	}

@@ -41,6 +41,7 @@ type rotationMailServer struct {
 	registerName string
 	// registerFails makes register_agent answer with a JSON-RPC error.
 	registerFails bool
+	createBusy    bool
 
 	mu    sync.Mutex
 	calls []string
@@ -86,6 +87,18 @@ func (s *rotationMailServer) start(t *testing.T) string {
 				"error": map[string]interface{}{"code": -32000, "message": msg},
 			})
 		}
+		if req.Method == "resources/read" && s.createBusy {
+			s.recordCall(req.Method)
+			// This is the highest matching ID, but it belongs to the old pane.
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"jsonrpc": "2.0", "id": req.ID,
+				"result": map[string]interface{}{"contents": []map[string]string{{
+					"uri": "resource://agents/project", "mimeType": "application/json",
+					"text": `[{"id":99,"name":"GreenCastle","program":"claude-code","model":"opus"}]`,
+				}}},
+			})
+			return
+		}
 		if req.Method != "tools/call" {
 			writeErr("unknown method")
 			return
@@ -95,7 +108,7 @@ func (s *rotationMailServer) start(t *testing.T) string {
 		var result interface{}
 		switch req.Params.Name {
 		case "ensure_project":
-			result = map[string]interface{}{"id": 1, "slug": "proj", "human_key": "proj"}
+			result = map[string]interface{}{"id": 1, "slug": "proj", "human_key": req.Params.Arguments["human_key"]}
 		case "register_agent":
 			if s.registerFails {
 				writeErr("re-claim refused")
@@ -118,6 +131,10 @@ func (s *rotationMailServer) start(t *testing.T) string {
 			}
 			result = agent
 		case "create_agent_identity":
+			if s.createBusy {
+				writeErr("server temporarily busy")
+				return
+			}
 			result = map[string]interface{}{
 				"id": 43, "name": "FreshMintedAgent",
 				"program": req.Params.Arguments["program"],
@@ -276,8 +293,8 @@ func TestReusedIdentityKeepsTokenWhenReRegistrationFails(t *testing.T) {
 
 	// Reuse still succeeds locally even though the server refused.
 	status := coordinator.Status()
-	if status == nil || status.AgentMap[paneID] != agentName {
-		t.Fatalf("status = %+v, want reuse of %s to survive a refused re-registration", status, agentName)
+	if status == nil || status.AgentsFailed != 1 || status.AgentsRegistered != 0 || status.LocalAgentMap[paneID] != agentName || status.AgentMap[paneID] != "" {
+		t.Fatalf("status = %+v, want only local reuse of %s after failed registration", status, agentName)
 	}
 	registry := reloadRegistry(t, session, projectKey)
 	if got := registry.RegistrationToken(agentName); got != oldToken {
@@ -304,11 +321,35 @@ func TestReusedIdentityIgnoresTokenForDifferentName(t *testing.T) {
 		PaneIndex: 4, PaneID: paneID, PaneTitle: paneTitle, AgentType: "cc", Model: "opus",
 	})
 
+	status := coordinator.Status()
+	if status == nil || status.AgentsFailed != 1 || status.AgentsRegistered != 0 || status.LocalAgentMap[paneID] != agentName || status.AgentMap[paneID] != "" {
+		t.Fatalf("unexpected identity receipt counted as a registration: %+v", status)
+	}
 	registry := reloadRegistry(t, session, projectKey)
 	if got := registry.RegistrationToken(agentName); got != oldToken {
 		t.Errorf("persisted token = %q, want the preserved %q (a token issued for a different name is not ours to record)", got, oldToken)
 	}
 	if got := registry.RegistrationToken("NotOurAgent"); got != "" {
 		t.Errorf("token recorded for the unexpected name %q = %q, want none", "NotOurAgent", got)
+	}
+}
+
+func TestBusyIdentityCreationCannotClaimAnotherPane(t *testing.T) {
+	srv := &rotationMailServer{createBusy: true}
+	project, session := rotationFixture(t, srv.start(t), "GreenCastle", "original", "%7", "prior")
+	coordinator := newSpawnIdentityCoordinator(project, session, false)
+	coordinator.PrepareAgent(t.Context(), spawnidentity.Agent{
+		PaneIndex: 2, PaneID: "%8", PaneTitle: "new-pane", AgentType: "cc", Model: "opus",
+	})
+	status := coordinator.Status()
+	if status == nil || status.AgentsFailed != 1 || status.AgentsRegistered != 0 || status.AgentMap["%8"] != "" {
+		t.Fatalf("busy create reported a new identity: %+v", status)
+	}
+	if srv.callCount("create_agent_identity") == 0 || srv.callCount("resources/read") != 0 {
+		t.Fatal("unconfirmed create tried to infer pane ownership from a roster")
+	}
+	registry := reloadRegistry(t, session, project)
+	if _, ok := registry.GetAgentByID("%8"); ok || readIdentity(t, project, "%8") != "" {
+		t.Fatal("unconfirmed identity was published for the new pane")
 	}
 }

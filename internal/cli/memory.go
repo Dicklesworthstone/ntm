@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/cm"
 	"github.com/Dicklesworthstone/ntm/internal/output"
 	"github.com/Dicklesworthstone/ntm/internal/supervisor"
+	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
 
 func newMemoryCmd() *cobra.Command {
@@ -302,6 +304,7 @@ func newMemoryContextCmd() *cobra.Command {
 
 func newMemoryOutcomeCmd() *cobra.Command {
 	var rules []string
+	var session string
 	cmd := &cobra.Command{
 		Use:   "outcome <success|failure|partial>",
 		Short: "Record task outcome feedback",
@@ -325,29 +328,60 @@ func newMemoryOutcomeCmd() *cobra.Command {
 				return err
 			}
 
-			sessionID, err := findSessionID(dir)
-			if err != nil {
-				return err
-			}
-
-			client, err := cm.NewClient(dir, sessionID)
-			if err != nil {
-				return err
-			}
-
 			report := cm.OutcomeReport{
-				Status:  status,
-				RuleIDs: rules,
+				Status:    status,
+				RuleIDs:   rules,
+				Workspace: dir,
 			}
 
 			ctx := cmd.Context()
 			if ctx == nil {
 				ctx = context.Background()
 			}
-			return client.RecordOutcome(ctx, report)
+			sessionID := session
+			if sessionID == "" {
+				sessions, err := memoryDaemonSessionIDs(dir)
+				if err != nil && !errors.Is(err, os.ErrNotExist) {
+					return err
+				}
+				if len(sessions) > 1 {
+					return fmt.Errorf("multiple memory daemon sessions in %s; select one with --session", dir)
+				}
+				if len(sessions) == 1 {
+					sessionID = sessions[0]
+				}
+			}
+			if sessionID != "" {
+				if err := tmux.ValidateSessionName(sessionID); err != nil {
+					return err
+				}
+				client, err := cm.NewClient(dir, sessionID)
+				if err != nil && !errors.Is(err, os.ErrNotExist) {
+					return err
+				}
+				if err == nil {
+					probe, cancel := context.WithTimeout(ctx, 2*time.Second)
+					healthy := client.Health(probe) == nil
+					cancel()
+					if healthy {
+						// A failed write can still have reached CM. Never
+						// replay it on a different transport.
+						return client.RecordOutcome(ctx, report)
+					}
+				}
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			client := cm.NewCLIClient()
+			if !client.IsInstalled() {
+				return cm.ErrNotInstalled
+			}
+			return client.RecordOutcome(ctx, sessionID, report)
 		},
 	}
 	cmd.Flags().StringSliceVar(&rules, "rules", nil, "Comma-separated list of rule IDs applied")
+	cmd.Flags().StringVar(&session, "session", "", "CM session to credit (or use --rules for manual CLI feedback)")
 	return cmd
 }
 
@@ -364,22 +398,34 @@ func truncateCMContextResult(res *cm.ContextResult, maxRules int) {
 }
 
 func findSessionID(dir string) (string, error) {
+	sessions, err := memoryDaemonSessionIDs(dir)
+	if err != nil {
+		return "", err
+	}
+	if len(sessions) == 0 {
+		return "", fmt.Errorf("no running memory daemon found in %s", filepath.Join(dir, ".ntm", "pids"))
+	}
+	return sessions[0], nil
+}
+
+func memoryDaemonSessionIDs(dir string) ([]string, error) {
 	pidsDir := filepath.Join(dir, ".ntm", "pids")
 	if dir == "" {
 		pidsDir = filepath.Join(".ntm", "pids")
 	}
 	entries, err := os.ReadDir(pidsDir)
 	if err != nil {
-		return "", fmt.Errorf("could not find %s (run from project root): %w", pidsDir, err)
+		return nil, fmt.Errorf("could not find %s (run from project root): %w", pidsDir, err)
 	}
 
+	var sessions []string
 	for _, entry := range entries {
 		name := entry.Name()
 		if len(name) > 7 && name[:3] == "cm-" && name[len(name)-4:] == ".pid" {
-			return name[3 : len(name)-4], nil
+			sessions = append(sessions, name[3:len(name)-4])
 		}
 	}
-	return "", fmt.Errorf("no running memory daemon found in %s", pidsDir)
+	return sessions, nil
 }
 
 func newMemoryPrivacyCmd() *cobra.Command {

@@ -43,21 +43,21 @@ type reservationResourceRow struct {
 	ReleasedTS  *FlexTime `json:"released_ts,omitempty"`
 }
 
-func reservationResourceText(raw json.RawMessage) ([]byte, error) {
+func resourceJSONText(raw json.RawMessage, label string) ([]byte, error) {
 	var envelope struct {
 		Contents []struct {
 			Text string `json:"text"`
 		} `json:"contents"`
 	}
 	if err := json.Unmarshal(raw, &envelope); err != nil {
-		return nil, fmt.Errorf("decode reservation resource envelope: %w", err)
+		return nil, fmt.Errorf("decode %s resource envelope: %w", label, err)
 	}
 	if len(envelope.Contents) != 1 {
-		return nil, fmt.Errorf("reservation resource requires one content item, got %d", len(envelope.Contents))
+		return nil, fmt.Errorf("%s resource requires one content item, got %d", label, len(envelope.Contents))
 	}
 	text := bytes.TrimSpace([]byte(envelope.Contents[0].Text))
 	if len(text) == 0 || bytes.Equal(text, []byte("null")) {
-		return nil, fmt.Errorf("reservation resource returned no data; an explicit JSON value is required")
+		return nil, fmt.Errorf("%s resource returned no data; an explicit JSON value is required", label)
 	}
 	return text, nil
 }
@@ -78,7 +78,7 @@ func (c *Client) readReservationProject(ctx context.Context, projectKey string) 
 		}
 		return nil, fmt.Errorf("read reservation project identity: %w", err)
 	}
-	text, err := reservationResourceText(raw)
+	text, err := resourceJSONText(raw, "reservation")
 	if err != nil {
 		return nil, err
 	}
@@ -142,7 +142,7 @@ func (c *Client) readReservationPages(ctx context.Context, projectKey, agentName
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		text, err := reservationResourceText(raw)
+		text, err := resourceJSONText(raw, "reservation")
 		if err != nil {
 			return nil, err
 		}
@@ -431,4 +431,85 @@ func (c *Client) completeReservationGrantOwnership(ctx context.Context, opts Fil
 	}
 	result.Granted = verified
 	return nil
+}
+
+// MaxReservationExtensionSeconds is the maximum extension supported by the
+// Agent Mail renewal tool. A larger value would be silently clamped.
+const MaxReservationExtensionSeconds = 365 * 24 * 60 * 60
+
+// RenewOwnedReservations extends an operator's selected active leases once.
+// With no IDs, snapshot the owner's current grants before sending exact IDs.
+// The returned count includes only independently verified expiry advances.
+func (c *Client) RenewOwnedReservations(ctx context.Context, projectKey, owner string, extendSeconds int, ids ...int) (*RenewReservationsResult, error) {
+	if ctx == nil || strings.TrimSpace(projectKey) == "" || strings.TrimSpace(owner) == "" || extendSeconds <= 0 {
+		return nil, errors.New("reservation renewal requires a context, project, owner and positive extension")
+	}
+	if extendSeconds > MaxReservationExtensionSeconds {
+		return nil, fmt.Errorf("reservation extension exceeds %d seconds", MaxReservationExtensionSeconds)
+	}
+	wanted := make(map[int]bool, len(ids))
+	for _, id := range ids {
+		if id <= 0 || wanted[id] {
+			return nil, fmt.Errorf("invalid or repeated reservation ID %d", id)
+		}
+		wanted[id] = true
+	}
+	project, err := c.readReservationProject(ctx, projectKey)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := c.ReadActiveReservations(ctx, projectKey)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	before := make(map[int]FileReservation)
+	var selected []int
+	for _, row := range rows {
+		if row.ProjectID != project.ID {
+			return nil, fmt.Errorf("reservation %d does not belong to project %d", row.ID, project.ID)
+		}
+		if (len(wanted) > 0 && !wanted[row.ID]) || !strings.EqualFold(owner, row.AgentName) || row.ReleasedTS != nil {
+			continue
+		}
+		if row.ExpiresTS.IsZero() {
+			return nil, fmt.Errorf("reservation %d has no verifiable expiry", row.ID)
+		}
+		if row.ExpiresTS.After(now) {
+			before[row.ID] = row
+			selected = append(selected, row.ID)
+		}
+	}
+	if len(selected) == 0 || (len(wanted) > 0 && len(selected) != len(wanted)) {
+		return nil, fmt.Errorf("%w: no active reservations were renewed; requested leases are missing or not held by %s", ErrNotFound, owner)
+	}
+	_, callErr := c.RenewReservations(ctx, RenewReservationsOptions{
+		ProjectKey: projectKey, AgentName: before[selected[0]].AgentName,
+		ExtendSeconds: extendSeconds, ReservationIDs: selected,
+	})
+	// A lost reply may follow a committed change. Read once; never replay
+	// an additive operation or accept its reported count as ownership proof.
+	after, err := c.ReadActiveReservations(ctx, projectKey)
+	if err != nil {
+		return nil, errors.Join(callErr, fmt.Errorf("%w: read back renewal before retrying: %w", ErrReservationUnverified, err))
+	}
+	result := &RenewReservationsResult{}
+	extension := time.Duration(extendSeconds) * time.Second
+	for _, row := range after {
+		old, ok := before[row.ID]
+		if !ok || row.ProjectID != old.ProjectID || row.AgentName != old.AgentName ||
+			row.PathPattern != old.PathPattern || row.Reason != old.Reason || row.Exclusive != old.Exclusive ||
+			!row.CreatedTS.Equal(old.CreatedTS.Time) || row.ReleasedTS != nil || !row.ExpiresTS.After(time.Now()) ||
+			row.ExpiresTS.Before(old.ExpiresTS.Add(extension)) {
+			continue
+		}
+		result.Reservations = append(result.Reservations, RenewedReservation{
+			ID: row.ID, PathPattern: row.PathPattern, OldExpiresTS: old.ExpiresTS, NewExpiresTS: row.ExpiresTS,
+		})
+	}
+	result.Renewed = len(result.Reservations)
+	if result.Renewed != len(selected) {
+		return result, errors.Join(callErr, fmt.Errorf("%w: verified the requested expiry extension for %d of %d reservations; inspect leases before retrying", ErrReservationUnverified, result.Renewed, len(selected)))
+	}
+	return result, nil
 }

@@ -13,6 +13,7 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/config"
 	ntmctx "github.com/Dicklesworthstone/ntm/internal/context"
 	"github.com/Dicklesworthstone/ntm/internal/robot"
+	"github.com/Dicklesworthstone/ntm/internal/rotation"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
 
@@ -94,6 +95,7 @@ func newRotationTestEnv(t *testing.T, threshold float64, autoConfirm bool, panes
 
 	env := &rotationTestEnv{}
 	rc := &rotationChecker{
+		lifecycle:   rotation.NewLifecycleCoordinator(),
 		session:     "rotsess",
 		workDir:     "/work",
 		threshold:   threshold,
@@ -1102,7 +1104,8 @@ func TestRotationTranscriptObservationsHonorCancellation(t *testing.T) {
 			pane := ccPane("%5", "cancel-observation__cc_1")
 			pane.PID = 101
 			rc := &rotationChecker{
-				session: "cancel-observation", threshold: 90,
+				lifecycle: rotation.NewLifecycleCoordinator(),
+				session:   "cancel-observation", threshold: 90,
 				getPanes: func(context.Context, string) ([]tmux.Pane, error) {
 					return []tmux.Pane{pane}, nil
 				},
@@ -1174,6 +1177,7 @@ func TestRotationChecker_UsageThresholdDoesNotLeakDisabledThresholdsAndSessionAg
 	session := testSessionName(t, "sess-age")
 	pane := ccPane(testPaneID(t), session+"__cc_1")
 	rc := &rotationChecker{
+		lifecycle:         rotation.NewLifecycleCoordinator(),
 		session:           session,
 		restartSessionAge: 8 * time.Hour,
 		autoConfirm:       true,

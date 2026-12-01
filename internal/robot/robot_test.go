@@ -199,6 +199,66 @@ func TestCaptureNormalizedTmuxPanesPreservesPerPaneErrors(t *testing.T) {
 	}
 }
 
+func TestLiveStatusKeepsProjectHandoffWhenTmuxInventoryFails(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture tmux uses a POSIX shell")
+	}
+	project, bin := t.TempDir(), t.TempDir()
+	dir := filepath.Join(project, ".ntm", "handoffs", "alpha")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "2025-01-01-1200.yaml"), []byte("session: alpha\ngoal: Resume migration\nnow: Review changes\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(project, ".ntm", "config.toml")
+	if err := os.WriteFile(configPath, []byte("[agent_mail]\nenabled = false\n[alerts]\nenabled = false\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// No explicit project: both projected and live status should start from
+	// the repository root when the operator runs ntm in a nested directory.
+	nested := filepath.Join(project, "subdir")
+	if err := os.Mkdir(nested, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(nested)
+	t.Setenv("NTM_TEST_PROJECT_ROOT", project)
+	gitScript := "#!/bin/sh\n[ \"$*\" = 'rev-parse --show-toplevel' ] || exit 1\nprintf '%s\\n' \"$NTM_TEST_PROJECT_ROOT\"\n"
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(gitScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tmuxPath := filepath.Join(bin, "tmux")
+	t.Setenv("NTM_TMUX_BINARY", tmuxPath)
+	t.Setenv("NTM_CONFIG", configPath)
+	t.Setenv("PATH", bin)
+	for _, tc := range []struct {
+		name        string
+		diagnostic  string
+		unavailable bool
+	}{
+		{"control plane failure", "error connecting to socket (Permission denied)", true},
+		{"no running server", "no server running on /tmp/ntm-test", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			script := "#!/bin/sh\nprintf '%s\\n' '" + tc.diagnostic + "' >&2\nexit 1\n"
+			if err := os.WriteFile(tmuxPath, []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			result, err := GetStatusWithOptions(PaginationOptions{ExplicitStore: true})
+			if err != nil || result == nil || result.Handoff == nil || result.Handoff.Session != "alpha" {
+				t.Fatalf("status lost the independent handoff: %+v, err %v", result, err)
+			}
+			source := result.Sources.Sources["tmux"]
+			if source.Degraded != tc.unavailable || result.OverallStatus == "" {
+				t.Fatalf("tmux = %+v, overall status = %q", source, result.OverallStatus)
+			}
+			if tc.unavailable && (source.Available || source.ReasonCode != adapters.ReasonHealthSourceUnavailable || !strings.Contains(source.LastError, "Permission denied")) {
+				t.Fatalf("missing inventory error evidence: %+v", source)
+			}
+		})
+	}
+}
+
 func TestApplyStatusTmuxCaptureFailuresMarksTmuxDegraded(t *testing.T) {
 	t.Parallel()
 	output := newStatusOutput(config.Default())
@@ -3475,6 +3535,7 @@ func TestGetStatusWithProjectionStoreUsesRuntimeProjection(t *testing.T) {
 		t.Fatalf("UpsertRuntimeWork in_progress: %v", err)
 	}
 	if err := store.UpsertRuntimeCoordination(&state.RuntimeCoordination{
+		ProjectDir:      tmpDir,
 		AgentName:       "BlueLake",
 		SessionName:     "alpha",
 		UnreadCount:     3,
@@ -3487,6 +3548,7 @@ func TestGetStatusWithProjectionStoreUsesRuntimeProjection(t *testing.T) {
 	}
 	if err := store.UpsertRuntimeHandoff(&state.RuntimeHandoff{
 		SessionName:        "alpha",
+		WorkingDir:         canonicalAttentionProject(tmpDir),
 		Status:             "blocked",
 		Goal:               "Ship safe preview",
 		GoalDisclosure:     `{"disclosure_state":"visible","preview":"Ship safe preview"}`,
@@ -3520,7 +3582,7 @@ func TestGetStatusWithProjectionStoreUsesRuntimeProjection(t *testing.T) {
 		return &adapters.WorkSection{Available: true, Summary: &adapters.WorkSummary{Ready: 0, InProgress: 2}}, nil
 	})
 
-	result, err := GetStatusWithOptions(PaginationOptions{Store: store, ExplicitStore: true})
+	result, err := GetStatusWithOptions(PaginationOptions{Store: store, ExplicitStore: true, ProjectDir: tmpDir})
 	if err != nil {
 		t.Fatalf("GetStatusWithOptions: %v", err)
 	}
@@ -3822,7 +3884,7 @@ func TestBuildProjectionBackedSnapshotSessionsUsesRuntimeProjection(t *testing.T
 				{ID: "%42", WindowIndex: 0, Index: 1},
 			},
 		},
-	})
+	}, "", nil)
 	if err != nil {
 		t.Fatalf("buildProjectionBackedSnapshotSessions: %v", err)
 	}
@@ -3852,8 +3914,8 @@ func TestBuildProjectionBackedSnapshotSessionsUsesRuntimeProjection(t *testing.T
 	if agent.LastOutputAgeSec != 7 || agent.OutputTailLines != 3 {
 		t.Fatalf("Agent activity = age %d lines %d, want 7/3", agent.LastOutputAgeSec, agent.OutputTailLines)
 	}
-	if agent.PendingMail != 2 {
-		t.Fatalf("Agent pending mail = %d, want 2", agent.PendingMail)
+	if agent.PendingMail != 0 {
+		t.Fatalf("unverified cached mail attached to agent: %d", agent.PendingMail)
 	}
 	if agent.CurrentBead == nil || *agent.CurrentBead != "bd-ready" {
 		t.Fatalf("CurrentBead = %+v, want bd-ready", agent.CurrentBead)
@@ -3875,7 +3937,7 @@ func TestBuildProjectionBackedSnapshotSessionsLargeSwarmStableOrdering(t *testin
 	seedRuntimeProjectionLoadLab(t, store, sessionCount, agentsPerSession)
 
 	start := time.Now()
-	sessions, err := buildProjectionBackedSnapshotSessions(store, nil)
+	sessions, err := buildProjectionBackedSnapshotSessions(store, nil, "", nil)
 	if err != nil {
 		t.Fatalf("buildProjectionBackedSnapshotSessions: %v", err)
 	}
@@ -3905,7 +3967,7 @@ func TestBuildProjectionBackedSnapshotSessionsLargeSwarmStableOrdering(t *testin
 		t.Fatalf("Total agents = %d, want %d", totalAgents, wantAgents)
 	}
 
-	sessionsAgain, err := buildProjectionBackedSnapshotSessions(store, nil)
+	sessionsAgain, err := buildProjectionBackedSnapshotSessions(store, nil, "", nil)
 	if err != nil {
 		t.Fatalf("second buildProjectionBackedSnapshotSessions: %v", err)
 	}
@@ -3945,7 +4007,7 @@ func TestBuildProjectionBackedSnapshotSessionsLargeSwarmPerfArtifact(t *testing.
 	seedRuntimeProjectionLoadLab(t, store, sessionCount, agentsPerSession)
 
 	start := time.Now()
-	sessions, err := buildProjectionBackedSnapshotSessions(store, nil)
+	sessions, err := buildProjectionBackedSnapshotSessions(store, nil, "", nil)
 	elapsed := time.Since(start)
 	if err != nil {
 		t.Fatalf("buildProjectionBackedSnapshotSessions: %v", err)
@@ -4049,8 +4111,9 @@ func seedRuntimeProjectionLoadLab(t *testing.T, store *state.Store, sessionCount
 	}
 }
 
-func TestBuildProjectionAgentMailPaneMapUsesRuntimeProjection(t *testing.T) {
-	t.Parallel()
+func TestProjectionSnapshotMailRequiresLiveProcessBinding(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	tmpDir := t.TempDir()
 	store := openFastRobotStateStore(t, filepath.Join(tmpDir, "state.db"))
 	t.Cleanup(func() {
@@ -4061,6 +4124,7 @@ func TestBuildProjectionAgentMailPaneMapUsesRuntimeProjection(t *testing.T) {
 	staleAfter := now.Add(time.Hour)
 	if err := store.UpsertRuntimeSession(&state.RuntimeSession{
 		Name:        "alpha",
+		ProjectPath: tmpDir,
 		CollectedAt: now,
 		StaleAfter:  staleAfter,
 	}); err != nil {
@@ -4072,26 +4136,66 @@ func TestBuildProjectionAgentMailPaneMapUsesRuntimeProjection(t *testing.T) {
 		Pane:          "%42",
 		AgentType:     "claude",
 		AgentMailName: "BlueLake",
+		PendingMail:   9,
 		CollectedAt:   now,
 		StaleAfter:    staleAfter,
 	}); err != nil {
 		t.Fatalf("UpsertRuntimeAgent: %v", err)
 	}
 
-	paneMap, err := buildProjectionAgentMailPaneMap(store, []tmux.Session{
-		{
-			Name: "alpha",
-			Panes: []tmux.Pane{
-				{ID: "%42", WindowIndex: 0, Index: 1},
-			},
-		},
-	})
-	if err != nil {
-		t.Fatalf("buildProjectionAgentMailPaneMap: %v", err)
+	pane := tmux.Pane{ID: "%42", PID: 701, WindowIndex: 0, Index: 1, Type: tmux.AgentClaude, NTMIndex: 1}
+	live := []tmux.Session{{Name: "alpha", Directory: tmpDir, Panes: []tmux.Pane{pane}}}
+	inboxUnread := 3
+	check := func(wantPane string, wantCount int) {
+		t.Helper()
+		mail := &SnapshotAgentMail{Agents: map[string]SnapshotAgentMailStats{"BlueLake": {Unread: inboxUnread}}}
+		sessions, err := buildProjectionBackedSnapshotSessions(store, live, tmpDir, mail)
+		if err != nil || len(sessions) == 0 || sessions[0].Name != "alpha" || len(sessions[0].Agents) != 1 {
+			t.Fatalf("projected sessions = %+v, %v", sessions, err)
+		}
+		stats := mail.Agents["BlueLake"]
+		agent := sessions[0].Agents[0]
+		if stats.Pane != wantPane || agent.PendingMail != wantCount || agent.PendingMailObserved != (wantPane != "") || stats.Unread != inboxUnread {
+			t.Fatalf("mail=%+v agent=%+v; want pane=%q count=%d", stats, sessions[0].Agents[0], wantPane, wantCount)
+		}
 	}
-	if paneMap["BlueLake"] != "0.1" {
-		t.Fatalf("Pane map BlueLake = %q, want %q", paneMap["BlueLake"], "0.1")
+	check("", 0) // Cache and type hints alone cannot prove the process identity.
+	registry := agentmail.NewSessionAgentRegistry("alpha", tmpDir)
+	registry.AddAgent("alpha__cc_1", "%42", "BlueLake")
+	registry.SetPanePID("%42", pane.PID)
+	if err := agentmail.SaveSessionAgentRegistry(registry); err != nil {
+		t.Fatal(err)
 	}
+	check("0.1", 3)
+	inboxUnread = 0
+	check("0.1", 0)
+	inboxUnread = 3
+	live[0].Panes[0].PID++
+	check("", 0)
+	live[0].Panes[0] = pane
+	live[0].Panes[0].ID = "%90"
+	check("", 0)
+	live[0].Panes[0] = pane
+	live[0].Directory = t.TempDir()
+	check("", 0)
+	live[0].Directory = tmpDir
+	// Another project's global tmux census also replaces alpha's row, but
+	// its project-scoped Agent Mail lookup cannot supply alpha's identity.
+	census := &NormalizedSnapshot{
+		Sessions: []state.RuntimeSession{{Name: "alpha", ProjectPath: tmpDir}, {Name: "beta", ProjectPath: t.TempDir()}},
+		Agents:   []state.RuntimeAgent{{SessionName: "alpha", Pane: "%42", AgentType: "claude"}},
+	}
+	observed := &adapters.AggregatedSignals{CollectedAt: now.Add(time.Second)}
+	if err := persistNormalizedProjection(store, observed, census, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	check("0.1", 3)
+	census.Agents[0].AgentMailName = "GreenStone"
+	observed.CollectedAt = now.Add(2 * time.Second)
+	if err := persistNormalizedProjection(store, observed, census, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	check("", 0)
 }
 
 func TestBeadsSummaryFromWork(t *testing.T) {
@@ -4306,12 +4410,13 @@ case "$*" in
 esac
 `
 	bvScript := "#!/bin/sh\necho bv >> \"" + calls + "\"\nprintf '%s\\n' '{\"triage\":{\"recommendations\":[]}}'\n"
-	for name, script := range map[string]string{"br": br, "bv": bvScript} {
+	for name, script := range map[string]string{"br": br, "bv": bvScript, "tmux": "#!/bin/sh\necho 'error connecting to socket (Permission denied)' >&2\nexit 1\n"} {
 		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o700); err != nil {
 			t.Fatal(err)
 		}
 	}
 	t.Setenv("NTM_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+	t.Setenv("NTM_TMUX_BINARY", filepath.Join(bin, "tmux"))
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("AGENT_MAIL_URL", "http://127.0.0.1:1/mcp/")
 	t.Setenv("AGENT_MAIL_TOKEN", "")
@@ -4325,8 +4430,8 @@ esac
 	store := newProjectionTestStore(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	if err := RefreshNormalizedProjection(ctx, store, project, ""); err != nil {
-		t.Fatalf("RefreshNormalizedProjection: %v", err)
+	if err := RefreshNormalizedProjection(ctx, store, project, ""); err == nil || !strings.Contains(err.Error(), "Permission denied") {
+		t.Fatalf("expected a degraded tmux inventory alongside the verified tracker refresh, got %v", err)
 	}
 	refreshCalls := countCalls()
 	if refreshCalls == 0 {
@@ -4461,12 +4566,13 @@ case "$*" in
  *) printf '%s\n' '[]' ;;
 esac
 `
-	for name, script := range map[string]string{"br": br, "bv": "#!/bin/sh\nprintf '%s\\n' '{\"triage\":{\"recommendations\":[]}}'\n"} {
+	for name, script := range map[string]string{"br": br, "bv": "#!/bin/sh\nprintf '%s\\n' '{\"triage\":{\"recommendations\":[]}}'\n", "tmux": "#!/bin/sh\necho 'no sessions' >&2\nexit 1\n"} {
 		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o700); err != nil {
 			t.Fatal(err)
 		}
 	}
 	t.Setenv("NTM_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+	t.Setenv("NTM_TMUX_BINARY", filepath.Join(bin, "tmux"))
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("AGENT_MAIL_URL", "http://127.0.0.1:1/mcp/")
 	t.Setenv("AGENT_MAIL_TOKEN", "")
@@ -4736,7 +4842,31 @@ func TestPersistNormalizedIncidents_AutoResolvesClearedPromotedIncidents(t *test
 		t.Fatalf("CreateIncident: %v", err)
 	}
 
-	if err := persistNormalizedIncidents(store, &adapters.AggregatedSignals{Incidents: []adapters.IncidentItem{}}); err != nil {
+	// This is the shape produced by an ordinary work-only refresh, including
+	// the default empty alert section. It has no evidence of a recovery.
+	for _, signals := range []*adapters.AggregatedSignals{
+		nil,
+		{CollectedAt: now, Alerts: &adapters.AlertsSection{}},
+		{CollectedAt: now, Alerts: &adapters.AlertsSection{RecentlyCleared: []string{"alert-12"}}},
+		{CollectedAt: now.Add(-time.Hour), Alerts: &adapters.AlertsSection{RecentlyCleared: []string{"alert-123"}}},
+		{CollectedAt: now, Alerts: &adapters.AlertsSection{
+			Active:          []adapters.AlertItem{{ID: "alert-123"}},
+			RecentlyCleared: []string{"alert-123"},
+		}},
+	} {
+		if err := persistNormalizedIncidents(store, signals); err != nil {
+			t.Fatal(err)
+		}
+		got, err := store.GetIncident("inc-cleared")
+		if err != nil || got == nil || got.Status != state.IncidentStatusOpen {
+			t.Fatalf("incident resolved without current recovery evidence: %+v, err %v", got, err)
+		}
+	}
+
+	if err := persistNormalizedIncidents(store, &adapters.AggregatedSignals{
+		CollectedAt: now,
+		Alerts:      &adapters.AlertsSection{RecentlyCleared: []string{"alert-123"}},
+	}); err != nil {
 		t.Fatalf("persistNormalizedIncidents: %v", err)
 	}
 
@@ -6770,9 +6900,118 @@ func TestGetInboxTallyIgnoresReadMessages(t *testing.T) {
 	client := agentmail.NewClient(agentmail.WithBaseURL(server.URL + "/"))
 	ctx := context.Background()
 
-	tally := getInboxTally(ctx, client, "/data/projects/ntm", "BlueLake", 10)
+	tally, err := getInboxTally(ctx, client, "/data/projects/ntm", "BlueLake", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if tally.Total != 3 || tally.Unread != 2 || tally.Urgent != 1 || tally.PendingAck != 1 {
 		t.Fatalf("unexpected inbox tally: %+v", tally)
+	}
+}
+
+func TestRobotMailReportsInboxCoverage(t *testing.T) {
+	project := tempDirCanonical(t)
+	t.Chdir(project)
+	var broken, full atomic.Bool
+	broken.Store(true)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet {
+			fmt.Fprint(w, `{"status":"ok"}`)
+			return
+		}
+		var req struct {
+			ID     int
+			Method string
+			Params struct {
+				Name      string
+				URI       string
+				Arguments map[string]any
+			}
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			return
+		}
+		var result any
+		switch {
+		case req.Method == "resources/read":
+			body := "[]"
+			if strings.HasPrefix(req.Params.URI, "resource://agents/") {
+				body = `[{"name":"BlueLake","program":"codex"},{"name":"GreenTree","program":"codex"},{"name":"RedSky","program":"codex"}]`
+			}
+			result = map[string]any{"contents": []map[string]string{{"text": body}}}
+		case req.Params.Name == "ensure_project":
+			result = map[string]any{"id": 1, "slug": "project", "human_key": project}
+		case req.Params.Name == "fetch_inbox":
+			result = []agentmail.InboxMessage{}
+			switch req.Params.Arguments["agent_name"] {
+			case "BlueLake":
+				n := 1
+				if full.Load() {
+					n = int(req.Params.Arguments["limit"].(float64))
+				}
+				rows := make([]agentmail.InboxMessage, n)
+				for i := range rows {
+					rows[i] = agentmail.InboxMessage{ID: i + 1, AckRequired: true, Importance: "urgent"}
+				}
+				result = rows
+			case "RedSky":
+				if broken.Load() {
+					result = json.RawMessage(`[null]`)
+				}
+			}
+		default:
+			t.Errorf("unexpected request: %s %s", req.Method, req.Params.Name)
+			http.Error(w, "unexpected request", http.StatusBadRequest)
+			return
+		}
+		if err := json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result}); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer server.Close()
+	t.Setenv("AGENT_MAIL_URL", server.URL+"/")
+	read := func() *MailOutput {
+		t.Helper()
+		out, err := GetMail(MailOptions{ProjectKey: project})
+		if err != nil || out == nil {
+			t.Fatalf("GetMail = %+v, %v", out, err)
+		}
+		return out
+	}
+	out := read()
+	if out.Success || out.Messages.Complete || out.Messages.Unread != 1 || out.Messages.PendingAck != 1 || !strings.Contains(out.Error, "RedSky") {
+		t.Fatalf("mixed mailbox result = %+v", out)
+	}
+	byName := make(map[string]AgentMailAgent)
+	for _, a := range out.Agents {
+		byName[a.AgentName] = a
+	}
+	if !byName["GreenTree"].InboxObserved || byName["GreenTree"].UnreadCount != 0 || byName["RedSky"].InboxObserved || byName["RedSky"].InboxError == "" {
+		t.Fatalf("empty and unreadable recipients: %+v", byName)
+	}
+	summary, _, stats := fetchAgentMailData(project)
+	if summary == nil || summary.Complete || summary.InboxErrors["RedSky"] == "" || summary.TotalUnread != 1 {
+		t.Fatalf("snapshot after malformed inbox = %+v", summary)
+	}
+	if empty, ok := stats["GreenTree"]; !ok || empty.Unread != 0 {
+		t.Fatalf("successful empty inbox missing: %+v", stats)
+	}
+	if _, ok := stats["RedSky"]; ok {
+		t.Fatal("an invalid inbox would mark its pane as observed")
+	}
+	broken.Store(false)
+	if got := read(); !got.Success || !got.Messages.Complete {
+		t.Fatalf("short, successfully read inboxes marked incomplete: %+v", got)
+	}
+	full.Store(true)
+	if got := read(); !got.Success || got.Messages.Complete || got.Messages.Unread != got.Messages.LimitPerInbox || got.Messages.LimitPerInbox != 50 {
+		t.Fatalf("full page presented as complete history: %+v", got)
+	}
+	summary, _, _ = fetchAgentMailData(project)
+	if summary == nil || summary.Complete || summary.LimitPerInbox != 25 || summary.TotalUnread != 25 {
+		t.Fatalf("snapshot page coverage = %+v", summary)
 	}
 }
 
@@ -7540,7 +7779,8 @@ if [ "$NTM_TEST_PROJECTION_ONLY" = 1 ]; then
 fi
 case "$1" in
   list-sessions)
-    printf '%s\n' 'projected_NTM_SEP_1_NTM_SEP_1_NTM_SEP_2026-01-01T00:00:00Z'
+    case "$3" in *'#{session_path}'*) ;; *) exit 9 ;; esac
+    printf '%s\n' "projected_NTM_SEP_1_NTM_SEP_1_NTM_SEP_1700000000_NTM_SEP_$NTM_TEST_SESSION_PROJECT"
     ;;
   list-panes)
     if [ "$2" = -a ]; then
@@ -7564,6 +7804,8 @@ esac
 		t.Fatal(err)
 	}
 	t.Setenv("NTM_TMUX_BINARY", tmuxPath)
+	sessionProject := t.TempDir()
+	t.Setenv("NTM_TEST_SESSION_PROJECT", sessionProject)
 	t.Setenv("PATH", dir)
 	callsPath := filepath.Join(dir, "snapshot-tmux-calls")
 	t.Setenv("NTM_TEST_PROJECTION_CALLS", callsPath)
@@ -7599,6 +7841,16 @@ esac
 	store := newProjectionTestStore(t)
 	if err := persistNormalizedProjection(store, &adapters.AggregatedSignals{CollectedAt: collected.CollectedAt}, collected, time.Hour); err != nil {
 		t.Fatal(err)
+	}
+	scope, err := ResolveAttentionScope(store, "projected")
+	if err != nil {
+		t.Fatal(err)
+	}
+	projectEvent := func(path string) AttentionEvent {
+		return AttentionEvent{Details: map[string]any{"project_dir": path}}
+	}
+	if !scope.Matches(projectEvent(sessionProject)) || scope.Matches(projectEvent(dir)) {
+		t.Fatalf("attention scope %+v should match only the tmux session's project %q", scope, sessionProject)
 	}
 
 	// A public snapshot must read the persisted measurements, even when
@@ -7920,5 +8172,25 @@ func TestGetSnapshotDeltaHandlesLegacyPayloadsAndReplayBounds(t *testing.T) {
 		default:
 			t.Fatalf("time or retention filter admitted %q", change.Session)
 		}
+	}
+}
+
+func TestConfirmedAlertClearsHonorsTrackerRecurrence(t *testing.T) {
+	t.Parallel()
+	tracker := alerts.NewTracker(alerts.DefaultConfig())
+	alert := alerts.Alert{ID: "disk:/data", Message: "disk full", Severity: alerts.SeverityWarning}
+	tracker.AddAlert(alert)
+	if !tracker.ManualResolve(alert.ID) {
+		t.Fatal("fixture alert was not active")
+	}
+	active, resolved := tracker.GetAll()
+	cleared := confirmedAlertClears(&adapters.AggregatedSignals{}, active, resolved)
+	if at := cleared[alert.ID]; at.IsZero() || !at.Equal(*resolved[0].ResolvedAt) {
+		t.Fatalf("missing original recovery time: %v", cleared)
+	}
+	tracker.AddAlert(alert)
+	active, resolved = tracker.GetAll()
+	if got := confirmedAlertClears(&adapters.AggregatedSignals{}, active, resolved); len(got) != 0 {
+		t.Fatalf("old recovery still applicable to recurrent alert: %v", got)
 	}
 }

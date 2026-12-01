@@ -143,7 +143,7 @@ func TestMonitorRecoveryLoopJoinsInFlightRecovery(t *testing.T) {
 	}
 	go func() {
 		defer close(finished)
-		recordSessionTimeline(ctx, "project", time.Hour, observeMonitorRecovery(recovery, "/project", read))
+		recordSessionTimeline(ctx, "project", time.Hour, observeMonitorRecovery(recovery, "/project", read), nil)
 	}()
 	select {
 	case <-started:

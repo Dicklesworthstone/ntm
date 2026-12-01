@@ -17,6 +17,7 @@ import (
 
 	gopsprocess "github.com/shirou/gopsutil/v4/process"
 
+	"github.com/Dicklesworthstone/ntm/internal/agent"
 	ntmctx "github.com/Dicklesworthstone/ntm/internal/context"
 	"github.com/Dicklesworthstone/ntm/internal/process"
 	"github.com/Dicklesworthstone/ntm/internal/ratelimit"
@@ -253,6 +254,11 @@ func getProcessMemoryMB(pid int) (int, error) {
 }
 
 func detectRateLimit(content string, agentType string) (bool, string) {
+	// Apply the same current-frame evidence used by health and is-working
+	// before broad status patterns can match historical tool output or prose.
+	if agent.AgentType(agentType).Canonical() == agent.AgentTypeAntigravity {
+		content = agent.AntigravityRateLimitOutput(content, 0)
+	}
 	cleaned := strings.TrimSpace(content)
 	for _, pattern := range rateLimitPatterns {
 		if match := pattern.FindString(cleaned); match != "" {

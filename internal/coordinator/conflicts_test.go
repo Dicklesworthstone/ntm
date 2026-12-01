@@ -474,7 +474,7 @@ func TestDetectReservationConflictsAt_IgnoresSameAgentDuplicates(t *testing.T) {
 func TestDigestWorkSummaryStatesProvenance(t *testing.T) {
 	t.Parallel()
 	c := New("f7xz-test", t.TempDir(), nil, "NTM-Coordinator")
-	digest := c.GenerateDigest()
+	digest := c.GenerateDigest(t.Context())
 	if digest.WorkSummary.Status == "" {
 		t.Fatal("work_summary.status is empty; the digest must state computed vs unavailable")
 	}

@@ -24,6 +24,7 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/robot/adapters"
 	"github.com/Dicklesworthstone/ntm/internal/state"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
+	"github.com/Dicklesworthstone/ntm/internal/worksource"
 	"github.com/Dicklesworthstone/ntm/tests/testutil"
 )
 
@@ -2032,63 +2033,86 @@ func TestInspectIncidentOutputStructure(t *testing.T) {
 	}
 }
 
-func TestGetInspectWorkUsesProjectionStore(t *testing.T) {
-	t.Parallel()
-	tmpDir := t.TempDir()
-	store := openFastRobotStateStore(t, filepath.Join(tmpDir, "state.db"))
-
-	t.Cleanup(func() {
-		_ = store.Close()
-	})
-
+func TestGetInspectWorkUsesVerifiedProjectAndExactBead(t *testing.T) {
+	first, second, missing := t.TempDir(), t.TempDir(), t.TempDir()
+	store := newProjectionTestStore(t)
+	writeTracker := func(project, records string) {
+		t.Helper()
+		dir := filepath.Join(project, ".beads")
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "issues.jsonl"), []byte(records), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeTracker(first, `{"id":"shared","title":"First project","status":"open","priority":1,"issue_type":"task","labels":["inspect","first"],"dependencies":[{"depends_on_id":"a","type":"blocks"},{"depends_on_id":"b","type":"blocks"}]}
+{"id":"ready","title":"Verified ready","status":"open","priority":2}
+{"id":"unqueued","title":"Outside ready results","status":"open","priority":2}
+`)
+	writeTracker(second, `{"id":"shared","title":"Second project","status":"in_progress","assignee":"GreenLake","priority":3,"updated_at":"2026-03-12T10:00:00Z","labels":["second"]}
+{"id":"closed","title":"Already finished","status":"closed"}
+`)
 	now := time.Now().UTC()
-	staleAfter := now.Add(time.Hour)
-	score := 0.91
 	if err := store.UpsertRuntimeWork(&state.RuntimeWork{
-		BeadID:         "bd-j9jo3.6.6",
-		Title:          "Inspect surfaces",
-		Status:         "open",
-		Priority:       1,
-		BeadType:       "task",
-		BlockedByCount: 2,
-		UnblocksCount:  4,
-		Labels:         `["robot-redesign","inspect"]`,
-		Score:          &score,
-		ScoreReason:    "high impact",
-		CollectedAt:    now,
-		StaleAfter:     staleAfter,
+		BeadID: "shared", Title: "Foreign global row", Status: "in_progress", Assignee: "WrongAgent",
+		CollectedAt: now, StaleAfter: now.Add(time.Hour),
 	}); err != nil {
-		t.Fatalf("UpsertRuntimeWork: %v", err)
+		t.Fatal(err)
 	}
 	if err := store.UpsertSourceHealth(&state.SourceHealth{
-		SourceName:  "beads",
-		Available:   true,
-		Healthy:     false,
-		Reason:      "cache lagging",
-		LastCheckAt: now,
+		SourceName: "beads", Available: true, LastCheckAt: now,
 	}); err != nil {
-		t.Fatalf("UpsertSourceHealth(beads): %v", err)
+		t.Fatal(err)
 	}
-
-	output, err := GetInspectWork(InspectWorkOptions{BeadID: "bd-j9jo3.6.6", Store: store})
-	if err != nil {
-		t.Fatalf("GetInspectWork: %v", err)
+	score := 0.91
+	stubRobotWork(t, func(ctx context.Context, _ *state.Store, cfg adapters.WorkCoordinationAdapterConfig, _ bool) (*adapters.WorkSection, error) {
+		// Report a full verified queue only for the first project. Even a
+		// well-formed ranking with a colliding bead ID cannot cross projects.
+		identity, err := worksource.Capture(ctx, first)
+		if err != nil {
+			return nil, err
+		}
+		return &adapters.WorkSection{
+			Available: true, Verification: &adapters.WorkVerification{Source: &identity},
+			Ready: []adapters.WorkItem{{ID: "ready"}},
+			Blocked: []adapters.WorkItem{{ID: "shared", Score: &score, Unblocks: 4}},
+		}, nil
+	})
+	inspect := func(project, id string) *InspectWorkOutput {
+		t.Helper()
+		out, err := GetInspectWork(InspectWorkOptions{ProjectDir: project, BeadID: id, Store: store})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
 	}
-	if !output.Success {
-		t.Fatalf("GetInspectWork failed: %+v", output.RobotResponse)
+	a := inspect(first, "shared")
+	if !a.Success || a.SchemaID != defaultRobotSchemaID("inspect-work") || a.Detail.Title != "First project" ||
+		a.Detail.Queue != "blocked" || a.Detail.BlockedByCount != 2 || a.Detail.Priority != 1 || len(a.Detail.Labels) != 2 ||
+		a.Detail.Score == nil || *a.Detail.Score != score || a.Detail.UnblocksCount != 4 || a.Detail.Assignee != "" {
+		t.Fatalf("first project's blocked detail: %+v", a)
 	}
-	if output.SchemaID != defaultRobotSchemaID("inspect-work") {
-		t.Fatalf("SchemaID = %q, want %q", output.SchemaID, defaultRobotSchemaID("inspect-work"))
+	if diagnosticSectionByKind(a.Diagnostics, "work_state") == nil || diagnosticSectionByKind(a.Diagnostics, "source_health") == nil {
+		t.Fatalf("missing drill-down diagnostics: %+v", a.Diagnostics)
 	}
-	if output.Detail.Queue != "blocked" || output.Detail.BlockedByCount != 2 || len(output.Detail.Labels) != 2 {
-		t.Fatalf("Detail = %+v", output.Detail)
+	b := inspect(second, "shared")
+	if !b.Success || b.Detail.Title != "Second project" || b.Detail.Queue != "in_progress" || b.Detail.Assignee != "GreenLake" ||
+		b.Detail.ClaimedAt == "" || b.Detail.Priority != 3 || b.Detail.Score != nil || b.Detail.UnblocksCount != 0 {
+		t.Fatalf("second project's uncapped detail: %+v", b)
 	}
-	if diagnosticSectionByKind(output.Diagnostics, "work_state") == nil {
-		t.Fatalf("Diagnostics = %+v, want work_state section", output.Diagnostics)
+	for _, tc := range []struct{ project, id, queue string }{
+		{first, "ready", "ready"}, {first, "unqueued", "open"}, {second, "closed", "closed"},
+	} {
+		if out := inspect(tc.project, tc.id); !out.Success || out.Detail.Queue != tc.queue {
+			t.Fatalf("queue for %s: %+v", tc.id, out)
+		}
 	}
-	sourceSection := diagnosticSectionByKind(output.Diagnostics, "source_health")
-	if sourceSection == nil || len(sourceSection.Entries) == 0 || sourceSection.Entries[0].Source != "beads" {
-		t.Fatalf("Diagnostics source health = %+v", output.Diagnostics)
+	if out := inspect(second, "ready"); out.Success || out.ErrorCode != ErrCodeBeadNotFound {
+		t.Fatalf("verified absence: %+v", out)
+	}
+	if out := inspect(missing, "shared"); out.Success || out.ErrorCode != ErrCodeStaleWorkCoordination {
+		t.Fatalf("missing source returned a bead or claimed absence: %+v", out)
 	}
 }
 
@@ -2104,6 +2128,7 @@ func TestGetInspectCoordinationUsesProjectionStore(t *testing.T) {
 	now := time.Now().UTC()
 	staleAfter := now.Add(time.Hour)
 	if err := store.UpsertRuntimeCoordination(&state.RuntimeCoordination{
+		ProjectDir:                   tmpDir,
 		AgentName:                    "BlueLake",
 		SessionName:                  "alpha",
 		Pane:                         "%1",
@@ -2130,6 +2155,7 @@ func TestGetInspectCoordinationUsesProjectionStore(t *testing.T) {
 	}
 	if err := store.UpsertRuntimeHandoff(&state.RuntimeHandoff{
 		SessionName:      "alpha",
+		WorkingDir:       canonicalAttentionProject(tmpDir),
 		Status:           "waiting",
 		Blockers:         `["mail ack"]`,
 		AgentMailThreads: `["br-123"]`,
@@ -2154,7 +2180,7 @@ func TestGetInspectCoordinationUsesProjectionStore(t *testing.T) {
 		t.Fatalf("CreateIncident: %v", err)
 	}
 
-	output, err := GetInspectCoordination(InspectCoordinationOptions{AgentName: "BlueLake", Store: store})
+	output, err := GetInspectCoordination(InspectCoordinationOptions{AgentName: "BlueLake", Store: store, ProjectDir: tmpDir})
 	if err != nil {
 		t.Fatalf("GetInspectCoordination: %v", err)
 	}

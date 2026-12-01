@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -17,9 +18,11 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/agent"
 	"github.com/Dicklesworthstone/ntm/internal/config"
 	"github.com/Dicklesworthstone/ntm/internal/gemini"
+	"github.com/Dicklesworthstone/ntm/internal/git"
 	"github.com/Dicklesworthstone/ntm/internal/hooks"
 	"github.com/Dicklesworthstone/ntm/internal/persona"
 	"github.com/Dicklesworthstone/ntm/internal/resilience"
+	"github.com/Dicklesworthstone/ntm/internal/tmux"
 	"github.com/Dicklesworthstone/ntm/internal/tools"
 	"github.com/Dicklesworthstone/ntm/internal/worktrees"
 )
@@ -382,6 +385,17 @@ func WorktreeAgentName(agentType string, index int, override string) string {
 	return fmt.Sprintf("%s_%d", short, index)
 }
 
+// NextWorktreeAgent returns a fresh logical agent number, skipping identities
+// whose Git branches survived removal of their panes or checkouts.
+func NextWorktreeAgent(agentType string, last int, occupied map[string]bool) (int, string) {
+	for index := last + 1; ; index++ {
+		name := WorktreeAgentName(agentType, index, "")
+		if !occupied[name] {
+			return index, name
+		}
+	}
+}
+
 // ValidateSpawnWorktreeOptions rejects invalid worktree flag combinations
 // before any external or filesystem side effects occur.
 func ValidateSpawnWorktreeOptions(useWorktrees bool, worktreeName string, agentCount int) error {
@@ -465,6 +479,74 @@ func PreflightWorktreeProject(ctx context.Context, projectDir string) error {
 	}
 
 	return nil
+}
+
+const sessionWorktreeOption = "@ntm_worktree_mode"
+
+// RecordWorktreeMode records how future agents should join this live tmux
+// session. A reused session name may still have another run's checkouts.
+func RecordWorktreeMode(ctx context.Context, sessionName, projectDir string, isolated bool) error {
+	mode := "shared"
+	if isolated {
+		absDir, err := filepath.Abs(projectDir)
+		if err != nil {
+			return err
+		}
+		mode = absDir
+	}
+	return tmux.DefaultClient.RunSilentContext(ctx, "set-option", "-t", tmux.SessionOptionTarget(sessionName), sessionWorktreeOption, mode)
+}
+
+// GrowthProject reads the original isolation setting from the live session.
+// A no-user-pane session may expose only an agent checkout as its visible root.
+func GrowthProject(ctx context.Context, projectDir, sessionName string) (string, bool, error) {
+	mode, err := tmux.DefaultClient.RunContext(ctx, "show-options", "-qv", "-t", tmux.SessionOptionTarget(sessionName), sessionWorktreeOption)
+	if err != nil {
+		return "", false, fmt.Errorf("read worktree mode for session %s: %w", sessionName, err)
+	}
+	return resolveGrowthProject(ctx, projectDir, sessionName, strings.TrimSpace(mode))
+}
+
+func resolveGrowthProject(ctx context.Context, projectDir, sessionName, mode string) (string, bool, error) {
+	if mode == "shared" {
+		return projectDir, false, nil
+	}
+	if mode == "" {
+		// Older spawns have no option. Recover the owning base for a single
+		// visible managed checkout only after verifying its Git ownership.
+		sessionRoot := filepath.Dir(projectDir)
+		worktreesRoot := filepath.Dir(sessionRoot)
+		ntmDir := filepath.Dir(worktreesRoot)
+		if filepath.Base(sessionRoot) == sessionName && filepath.Base(worktreesRoot) == "worktrees" && filepath.Base(ntmDir) == ".ntm" {
+			base := filepath.Dir(ntmDir)
+			info, err := worktrees.NewManager(base, sessionName).GetWorktreeForAgent(ctx, filepath.Base(projectDir))
+			if err != nil {
+				return "", false, err
+			}
+			if info == nil || !info.Created || info.Path != projectDir || info.Error != "" {
+				return "", false, fmt.Errorf("cannot verify managed checkout %q for session %s", projectDir, sessionName)
+			}
+			return base, true, nil
+		}
+		return projectDir, worktrees.SessionHasWorktrees(projectDir, sessionName), nil
+	}
+	if !filepath.IsAbs(mode) {
+		return "", false, fmt.Errorf("unrecognized worktree mode %q for session %s", mode, sessionName)
+	}
+	if mode != projectDir {
+		original, err := git.CommonDir(ctx, mode)
+		if err != nil {
+			return "", false, fmt.Errorf("validate session worktree project %q: %w", mode, err)
+		}
+		visible, err := git.CommonDir(ctx, projectDir)
+		if err != nil {
+			return "", false, fmt.Errorf("validate live pane project %q: %w", projectDir, err)
+		}
+		if original != visible {
+			return "", false, fmt.Errorf("session %s worktree project %q and live panes at %q belong to different repositories", sessionName, mode, projectDir)
+		}
+	}
+	return mode, true, nil
 }
 
 // SpawnWorktreePlan tracks provisioned agent worktrees for a single spawn and

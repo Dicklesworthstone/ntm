@@ -323,7 +323,14 @@ func BuildEventsOutput(opts EventsOptions) (EventsOutput, int) {
 
 	// Apply filters
 	opts.Feed = feed
-	filtered := filterEventsForRobot(events, opts)
+	filtered, err := filterEventsForRobot(events, opts)
+	if err != nil {
+		return EventsOutput{
+			RobotResponse: NewErrorResponse(err, ErrCodeInternalError, ""),
+			Events:        []AttentionEvent{},
+			NextCursor:    opts.SinceCursor,
+		}, 500
+	}
 
 	// Determine if there are more events. This must be judged on the replayed
 	// page, not the filtered subset: a page whose every event was filtered out
@@ -409,14 +416,14 @@ func BuildEventsOutput(opts EventsOptions) (EventsOutput, int) {
 
 // filterEventsForRobot applies profile-based and explicit filters.
 // Profile filters use minimum thresholds; explicit filters are exact matches.
-func filterEventsForRobot(events []AttentionEvent, opts EventsOptions) []AttentionEvent {
+func filterEventsForRobot(events []AttentionEvent, opts EventsOptions) ([]AttentionEvent, error) {
 	// Check if any filters are active
 	hasFilters := opts.Profile != "" || opts.Session != "" ||
 		len(opts.CategoryFilter) > 0 || len(opts.ActionabilityFilter) > 0 ||
 		len(opts.SeverityFilter) > 0
 
 	if !hasFilters {
-		return events
+		return events, nil
 	}
 
 	// Resolve profile filters (only if profile specified)
@@ -435,7 +442,11 @@ func filterEventsForRobot(events []AttentionEvent, opts EventsOptions) []Attenti
 		feed = PeekAttentionFeed()
 	}
 	if feed != nil {
-		scope = feed.Scope(opts.Session)
+		var err error
+		scope, err = feed.Scope(opts.Session)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	filtered := make([]AttentionEvent, 0, len(events))
@@ -460,7 +471,7 @@ func filterEventsForRobot(events []AttentionEvent, opts EventsOptions) []Attenti
 		}
 		filtered = append(filtered, event)
 	}
-	return filtered
+	return filtered, nil
 }
 
 // toStringSetForEvents converts a slice of strings to a set (map[string]bool).
@@ -1225,6 +1236,30 @@ func PrintAttention(opts AttentionOptions) int {
 
 	startTime := time.Now()
 	deadline := startTime.Add(opts.Timeout)
+	readFailure := func(err error) int {
+		nextCommand := buildAttentionNextCommand(opts, opts.SinceCursor)
+		return printAttentionResponse(AttentionResponse{
+			RobotResponse: NewErrorResponse(err, ErrCodeInternalError, nextCommand),
+			WakeReason:    "error",
+			WaitedSeconds: time.Since(startTime).Seconds(),
+			Digest:        &AttentionDigest{},
+			CursorInfo: AttentionCursorInfo{
+				StartCursor: opts.SinceCursor,
+				EndCursor:   opts.SinceCursor,
+				NextCommand: nextCommand,
+			},
+		}, 1)
+	}
+
+	// Resolve start-from-now once. Reusing -1 for the final digest would
+	// discard the events that arrived while this call was waiting.
+	if opts.SinceCursor == -1 {
+		_, cursor, err := feed.Replay(-1, 1)
+		if err != nil {
+			return readFailure(err)
+		}
+		opts.SinceCursor = cursor
+	}
 
 	var wakeReason string
 	var matchedCondition string
@@ -1260,10 +1295,15 @@ func PrintAttention(opts AttentionOptions) int {
 				Digest:     &AttentionDigest{},
 				CursorInfo: AttentionCursorInfo{
 					StartCursor:  opts.SinceCursor,
+					EndCursor:    opts.SinceCursor,
 					OldestCursor: details.EarliestCursor,
 					NextCommand:  details.ResyncCommand,
 				},
 			}, 1)
+		}
+
+		if result != nil && result.ReplayError != nil {
+			return readFailure(result.ReplayError)
 		}
 
 		if result != nil && result.Met {
@@ -1314,17 +1354,13 @@ func PrintAttention(opts AttentionOptions) int {
 				Digest:     &AttentionDigest{},
 				CursorInfo: AttentionCursorInfo{
 					StartCursor:  opts.SinceCursor,
+					EndCursor:    opts.SinceCursor,
 					OldestCursor: details.EarliestCursor,
 					NextCommand:  details.ResyncCommand,
 				},
 			}, 1)
 		}
-		return printAttentionResponse(AttentionResponse{
-			RobotResponse: NewErrorResponse(err, ErrCodeInternalError, ""),
-			WakeReason:    "error",
-			Digest:        &AttentionDigest{},
-			CursorInfo:    AttentionCursorInfo{StartCursor: opts.SinceCursor},
-		}, 1)
+		return readFailure(err)
 	}
 
 	// Build replay window info
@@ -1339,13 +1375,11 @@ func PrintAttention(opts AttentionOptions) int {
 		ResyncCommand:   resyncCmd,
 	}
 
-	// Use digest end cursor if available, otherwise use feed's newest
+	// Only inspected replay pages establish a continuation. A later Stats
+	// read may include an external event absent from this digest.
 	endCursor := digest.CursorEnd
 	if endCursor == 0 && finalCursor > 0 {
 		endCursor = finalCursor
-	}
-	if endCursor == 0 {
-		endCursor = stats.NewestCursor
 	}
 
 	cursorInfo := AttentionCursorInfo{
@@ -1440,7 +1474,7 @@ func GetAttention(opts AttentionQueryOptions) (*AttentionOutput, error) {
 		}
 	}
 
-	filtered := filterEventsForRobot(events, EventsOptions{
+	filtered, err := filterEventsForRobot(events, EventsOptions{
 		Feed:                feed,
 		SinceCursor:         opts.Cursor,
 		Limit:               limit,
@@ -1449,6 +1483,9 @@ func GetAttention(opts AttentionQueryOptions) (*AttentionOutput, error) {
 		CategoryFilter:      opts.CategoryFilter,
 		ActionabilityFilter: actionabilityFilter,
 	})
+	if err != nil {
+		return nil, err
+	}
 	if len(filtered) > limit {
 		filtered = filtered[:limit]
 	}
@@ -1499,9 +1536,6 @@ func GetAttention(opts AttentionQueryOptions) (*AttentionOutput, error) {
 	}
 
 	stats := feed.Stats()
-	if endCursor == 0 && stats.NewestCursor > 0 {
-		endCursor = stats.NewestCursor
-	}
 	replayWindow := &SnapshotReplayWindowInfo{
 		Supported:       true,
 		OldestCursor:    stats.OldestCursor,

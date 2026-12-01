@@ -914,7 +914,7 @@ func (c *SessionCoordinator) digestLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if err := c.SendDigest(ctx); err != nil {
+			if err := c.SendDigest(ctx, c.GenerateDigest(ctx)); err != nil {
 				// Emit event for observability - don't stop the loop
 				select {
 				case c.events <- CoordinatorEvent{

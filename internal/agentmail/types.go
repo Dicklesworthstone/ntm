@@ -125,16 +125,22 @@ type FileReservation struct {
 
 // InboxMessage represents a message in an agent's inbox.
 type InboxMessage struct {
-	ID          int       `json:"id"`
-	Subject     string    `json:"subject"`
-	From        string    `json:"from"`
-	CreatedTS   FlexTime  `json:"created_ts"`
-	ThreadID    *string   `json:"thread_id,omitempty"`
-	Importance  string    `json:"importance"`
-	AckRequired bool      `json:"ack_required"`
-	Kind        string    `json:"kind"`
-	BodyMD      string    `json:"body_md,omitempty"` // Only if include_bodies=true
-	ReadAt      *FlexTime `json:"read_at,omitempty"`
+	ID             int       `json:"id"`
+	Subject        string    `json:"subject"`
+	From           string    `json:"from"`
+	CreatedTS      FlexTime  `json:"created_ts"`
+	ThreadID       *string   `json:"thread_id,omitempty"`
+	Importance     string    `json:"importance"`
+	AckRequired    bool      `json:"ack_required"`
+	Kind           string    `json:"kind"`
+	BodyMD         string    `json:"body_md,omitempty"` // Only if include_bodies=true
+	ReadAt         *FlexTime `json:"read_at,omitempty"`
+	AcknowledgedAt *FlexTime `json:"acknowledged_at,omitempty"`
+}
+
+// PendingAck reports whether this recipient still owes an acknowledgement.
+func (m InboxMessage) PendingAck() bool {
+	return m.AckRequired && m.AcknowledgedAt == nil
 }
 
 // UnmarshalJSON accepts both "read_at" and "read_ts" for the read timestamp.
@@ -145,16 +151,22 @@ type InboxMessage struct {
 // about already-read mail forever.
 func (m *InboxMessage) UnmarshalJSON(data []byte) error {
 	type inboxMessageAlias InboxMessage
+	var row inboxMessageAlias
 	aux := struct {
 		*inboxMessageAlias
 		ReadTS *FlexTime `json:"read_ts,omitempty"`
-	}{inboxMessageAlias: (*inboxMessageAlias)(m)}
+		AckTS  *FlexTime `json:"ack_ts,omitempty"`
+	}{inboxMessageAlias: &row}
 	if err := json.Unmarshal(data, &aux); err != nil {
 		return err
 	}
-	if m.ReadAt == nil && aux.ReadTS != nil {
-		m.ReadAt = aux.ReadTS
+	if row.ReadAt == nil {
+		row.ReadAt = aux.ReadTS
 	}
+	if row.AcknowledgedAt == nil {
+		row.AcknowledgedAt = aux.AckTS
+	}
+	*m = InboxMessage(row)
 	return nil
 }
 
@@ -297,6 +309,10 @@ func (c *ReservationConflict) UnmarshalJSON(data []byte) error {
 
 // RegisterAgentOptions contains options for registering an agent.
 type RegisterAgentOptions struct {
+	// ExpectedProjectID binds registration to a verified ensure_project result
+	// when the server includes project_id in its agent receipt.
+	ExpectedProjectID int
+
 	ProjectKey      string
 	Program         string
 	Model           string

@@ -775,12 +775,14 @@ func GetSendAndAck(opts SendAndAckOptions) (*SendAndAckOutput, error) {
 					WithMemory: opts.WithMemory, MemoryInject: &memCfg,
 				},
 				func(cfg CMInjectConfig) (CMInjectConfig, *CMInjectionInfo) {
-					return prepareCMSendContext(ctx, opts.Session, targetPanes, cfg)
+					scoped, skip := prepareCMSendContext(ctx, opts.Session, targetPanes, cfg)
+					memCfg = scoped
+					return scoped, skip
 				},
 			)
 			if memoryInfo != nil && memoryInfo.outcome != nil {
-				// Feedback belongs to the exact daemon/session that supplied the
-				// rules, even if PID files change while acknowledgment is pending.
+				// Reuse the retrieval transport even if daemon availability
+				// changes while acknowledgment is pending.
 				memCfg.Outcome = memoryInfo.outcome
 			}
 		}

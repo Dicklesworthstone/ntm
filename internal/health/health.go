@@ -270,7 +270,7 @@ func newAgentHealth(pa tmux.PaneActivity) AgentHealth {
 
 func analyzeAgentHealth(agent AgentHealth, pa tmux.PaneActivity, output string) AgentHealth {
 	// Check for rate limit and parse wait time (preferred authoritative source)
-	detection := detectRateLimit(output, string(pa.Pane.Type))
+	detection := detectRateLimit(output, string(pa.Pane.Type), pa.Pane.Width)
 	if detection.RateLimited {
 		agent.Issues = append(agent.Issues, Issue{Type: "rate_limit", Message: "Rate limit detected"})
 		agent.RateLimited = true
@@ -326,7 +326,12 @@ func analyzeAgentHealth(agent AgentHealth, pa tmux.PaneActivity, output string) 
 	return agent
 }
 
-func detectRateLimit(output string, agentType string) ratelimit.RateLimitDetection {
+func detectRateLimit(output string, agentType string, paneWidth int) ratelimit.RateLimitDetection {
+	// Select evidence before truncating the capture: a completed tool cell
+	// may begin above the lookback window and own every apparent error in it.
+	if agent.AgentType(agentType).Canonical() == agent.AgentTypeAntigravity {
+		output = agent.AntigravityRateLimitOutput(output, paneWidth)
+	}
 	recentOutput := util.GetLastNLines(output, rateLimitLookbackLines)
 	detection := ratelimit.DetectRateLimitForAgent(recentOutput, agentType)
 	if detection.RateLimited || !hasRateLimitChatter(recentOutput) {

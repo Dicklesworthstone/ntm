@@ -1596,28 +1596,14 @@ func TestHandleGetReservation_NotFound(t *testing.T) {
 func TestHandleRenewReservation_ReturnsRenewedReservations(t *testing.T) {
 	t.Parallel()
 
-	mailClient := newMockAgentMailMCPClient(t, map[string]func(map[string]interface{}) (interface{}, *agentmail.JSONRPCError){
-		"renew_file_reservations": func(args map[string]interface{}) (interface{}, *agentmail.JSONRPCError) {
-			return agentmail.RenewReservationsResult{
-				Renewed: 1,
-				Reservations: []agentmail.RenewedReservation{
-					{
-						ID:          42,
-						PathPattern: "internal/serve/*.go",
-					},
-				},
-			}, nil
-		},
-	})
-
 	srv, _ := setupTestServer(t)
 	srv.projectDir = t.TempDir()
-	srv.mailClient = mailClient
+	srv.mailClient = newReservationProjectClient(t, map[string]int{srv.projectDir: 1}, nil)
 
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/reservations/42/renew", strings.NewReader(`{"agent_name":"BlueLake","extend_seconds":900}`))
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/reservations/17/renew", strings.NewReader(`{"agent_name":"BlueLake","extend_seconds":900}`))
 	rctx := chi.NewRouteContext()
-	rctx.URLParams.Add("id", "42")
+	rctx.URLParams.Add("id", "17")
 	req = req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rctx))
 
 	srv.handleRenewReservation(rec, req)
@@ -1643,8 +1629,12 @@ func TestHandleRenewReservation_ReturnsRenewedReservations(t *testing.T) {
 	if len(resp.Reservations) != 1 {
 		t.Fatalf("len(reservations) = %d, want 1", len(resp.Reservations))
 	}
-	if resp.Reservations[0].PathPattern != "internal/serve/*.go" {
-		t.Fatalf("path_pattern = %q, want %q", resp.Reservations[0].PathPattern, "internal/serve/*.go")
+	row := resp.Reservations[0]
+	if row.ID != 17 || row.NewExpiresTS.Sub(row.OldExpiresTS.Time) != 900*time.Second {
+		t.Fatalf("missing verified expiry transition: %+v", row)
+	}
+	if resp.Reservations[0].PathPattern != "internal/serve/*" {
+		t.Fatalf("path_pattern = %q, want %q", resp.Reservations[0].PathPattern, "internal/serve/*")
 	}
 }
 
@@ -2830,15 +2820,13 @@ func TestHandleForceReleaseReservation_PolicyGate(t *testing.T) {
 func TestHandleRenewReservation_NotFoundOnZeroRenew(t *testing.T) {
 	t.Parallel()
 
-	mailClient := newMockAgentMailMCPClient(t, map[string]func(map[string]interface{}) (interface{}, *agentmail.JSONRPCError){
-		"renew_file_reservations": func(args map[string]interface{}) (interface{}, *agentmail.JSONRPCError) {
-			return agentmail.RenewReservationsResult{}, nil
-		},
-	})
-
 	srv, _ := setupTestServer(t)
 	srv.projectDir = t.TempDir()
-	srv.mailClient = mailClient
+	srv.mailClient = newReservationProjectClient(t, map[string]int{srv.projectDir: 1}, func(tool, _ string) {
+		if tool == "renew_file_reservations" {
+			t.Error("missing reservation was sent for renewal")
+		}
+	})
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/reservations/42/renew", strings.NewReader(`{"agent_name":"BlueLake","extend_seconds":900}`))
@@ -4223,6 +4211,140 @@ func newProjectScopedAttentionTestFeed(t *testing.T) (*robot.AttentionFeed, *sta
 	}, robot.WithAttentionStore(store))
 	t.Cleanup(feed.Stop)
 	return feed, store, project, otherProject
+}
+
+type attentionScopeReadFailureStore struct {
+	*state.Store
+	failLookup atomic.Bool
+}
+
+func (s *attentionScopeReadFailureStore) GetRuntimeSession(name string) (*state.RuntimeSession, error) {
+	if s.failLookup.Load() {
+		return nil, errors.New("injected attention scope lookup failure")
+	}
+	return s.Store.GetRuntimeSession(name)
+}
+
+func TestAttentionScopeLookupFailureHTTPPreservesProjectEvents(t *testing.T) {
+	t.Parallel()
+	_, store, project, _ := newProjectScopedAttentionTestFeed(t)
+	failingStore := &attentionScopeReadFailureStore{Store: store}
+	feed := robot.NewAttentionFeed(robot.AttentionFeedConfig{
+		JournalSize: 32, RetentionPeriod: time.Hour,
+	}, robot.WithAttentionStore(failingStore))
+	t.Cleanup(feed.Stop)
+	mail := appendAttentionStreamTestEvent(t, feed, robot.AttentionEvent{
+		Category: robot.EventCategoryMail, Type: robot.EventTypeMailAckRequired,
+		Actionability: robot.ActionabilityActionRequired, Severity: robot.SeverityWarning,
+		Summary: "project review pending", Details: map[string]any{"project_dir": project},
+	})
+	srv := &Server{attentionFeed: feed, stateStore: store}
+	for _, endpoint := range []struct {
+		name    string
+		path    string
+		handler http.HandlerFunc
+	}{
+		{name: "events", path: "/api/v1/attention/events?since_cursor=0", handler: srv.handleAttentionEventsV1},
+		{name: "attention", path: "/api/v1/robot/attention?cursor=0", handler: srv.handleRobotAttentionV1},
+		{name: "digest", path: "/api/v1/attention/digest?since_cursor=0", handler: srv.handleAttentionDigestV1},
+		{name: "stream", path: "/api/v1/attention/stream?since_cursor=0&heartbeat=0", handler: srv.handleAttentionStreamV1},
+	} {
+		t.Run(endpoint.name, func(t *testing.T) {
+			failingStore.failLookup.Store(true)
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			rec := httptest.NewRecorder()
+			endpoint.handler(rec, httptest.NewRequest(http.MethodGet, endpoint.path+"&session=scope-a", nil).WithContext(ctx))
+			cancel()
+			if rec.Code != http.StatusInternalServerError || strings.Contains(rec.Body.String(), "event: connected") {
+				t.Fatalf("scope failure committed a successful response: status=%d body=%s", rec.Code, rec.Body.String())
+			}
+			if feed.SubscriberCount() != 0 {
+				t.Fatal("scope failure left a live stream subscription")
+			}
+
+			// Retry the same cursor after the lookup recovers. The project-wide
+			// event must still be delivered, including through the SSE surface.
+			failingStore.failLookup.Store(false)
+			ctx, cancel = context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			recovered := &sseTestRecorder{ResponseRecorder: httptest.NewRecorder()}
+			recovered.onFlush = func() {
+				if strings.Contains(recovered.Body.String(), mail.Summary) {
+					cancel()
+				}
+			}
+			endpoint.handler(recovered, httptest.NewRequest(http.MethodGet, endpoint.path+"&session=scope-a", nil).WithContext(ctx))
+			if ctx.Err() == context.DeadlineExceeded || recovered.Code != http.StatusOK || !strings.Contains(recovered.Body.String(), mail.Summary) {
+				t.Fatalf("scope recovery lost project event: status=%d body=%s", recovered.Code, recovered.Body.String())
+			}
+		})
+	}
+}
+
+func TestWSAttentionScopeFailurePreservesExistingSubscription(t *testing.T) {
+	t.Parallel()
+	for _, session := range []string{"scope-a", ""} {
+		t.Run("session="+session, func(t *testing.T) {
+			_, store, project, _ := newProjectScopedAttentionTestFeed(t)
+			failingStore := &attentionScopeReadFailureStore{Store: store}
+			feed := robot.NewAttentionFeed(robot.AttentionFeedConfig{
+				JournalSize: 32, RetentionPeriod: time.Hour,
+			}, robot.WithAttentionStore(failingStore))
+			t.Cleanup(feed.Stop)
+			mail := appendAttentionStreamTestEvent(t, feed, robot.AttentionEvent{
+				Category: robot.EventCategoryMail, Type: robot.EventTypeMailAckRequired,
+				Actionability: robot.ActionabilityActionRequired, Severity: robot.SeverityWarning,
+				Summary: "project review pending", Details: map[string]any{"project_dir": project},
+			})
+			client := &WSClient{
+				id: "scope-retry-client", hub: NewWSHub(), send: make(chan []byte, 4), topics: make(map[string]struct{}),
+			}
+			defer client.cancelAttentionSubscription()
+			initial := client.handleAttentionSubscribeWithFeed(feed, WSMessage{
+				Type: WSMsgSubscribe, Data: map[string]interface{}{"since_cursor": float64(-1)},
+			}, []string{"attention:old"})
+			if initial["error_code"] != nil {
+				t.Fatalf("initial subscription failed: %v", initial)
+			}
+			client.attentionSubMu.Lock()
+			old := client.attentionSub
+			client.attentionSubMu.Unlock()
+			failingStore.failLookup.Store(true)
+			request := WSMessage{Type: WSMsgSubscribe, Data: map[string]interface{}{
+				"since_cursor": float64(0), "session": session,
+			}}
+			failed := client.handleAttentionSubscribeWithFeed(feed, request, []string{"attention:scope-a"})
+			if failed["error_code"] != "ATTENTION_REPLAY_FAILED" || failed["subscribed"] != nil {
+				t.Fatalf("scope failure was not reported: %v", failed)
+			}
+			client.attentionSubMu.Lock()
+			preserved := client.attentionSub == old && old != nil && old.Active && old.Cursor == mail.Cursor
+			client.attentionSubMu.Unlock()
+			if !preserved || feed.SubscriberCount() != 1 {
+				t.Fatal("failed scope resolution replaced the established subscription or cursor")
+			}
+			if topics := client.Topics(); len(topics) != 1 || topics[0] != "attention:old" {
+				t.Fatalf("failed scope resolution changed topic memberships: %v", topics)
+			}
+
+			failingStore.failLookup.Store(false)
+			retried := client.handleAttentionSubscribeWithFeed(feed, request, []string{"attention:scope-a"})
+			if retried["error_code"] != nil {
+				t.Fatalf("retry failed: %v", retried)
+			}
+			select {
+			case payload := <-client.send:
+				var frame struct {
+					Data robot.AttentionEvent `json:"data"`
+				}
+				if err := json.Unmarshal(payload, &frame); err != nil || frame.Data.Cursor != mail.Cursor || frame.Data.Summary != mail.Summary {
+					t.Fatalf("retry lost the project-wide event: frame=%s err=%v", payload, err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("retry did not replay the project-wide event")
+			}
+		})
+	}
 }
 
 // A resident monitor has its own SQLite connection and feed. Its appends must
@@ -8630,8 +8752,8 @@ func (f *fakeAttentionStreamFeed) Stats() robot.JournalStats {
 	return f.stats
 }
 
-func (f *fakeAttentionStreamFeed) Scope(session string) robot.AttentionScope {
-	return robot.AttentionScope{Session: session}
+func (f *fakeAttentionStreamFeed) Scope(session string) (robot.AttentionScope, error) {
+	return robot.AttentionScope{Session: session}, nil
 }
 
 func (f *fakeAttentionStreamFeed) Replay(sinceCursor int64, limit int) ([]robot.AttentionEvent, int64, error) {

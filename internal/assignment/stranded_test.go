@@ -23,7 +23,7 @@ func newStrandedSendingStore(t *testing.T, session string) (*AssignmentStore, At
 	}); err != nil {
 		t.Fatalf("RecordAtomicClaim: %v", err)
 	}
-	if err := store.RecordAtomicDispatchStarted(request.BeadID, request.IdempotencyKey, time.Now().UTC()); err != nil {
+	if err := store.RecordAtomicDispatchStarted(DispatchRequest{BeadID: request.BeadID, IdempotencyKey: request.IdempotencyKey}, time.Now().UTC()); err != nil {
 		t.Fatalf("RecordAtomicDispatchStarted: %v", err)
 	}
 	return store, request

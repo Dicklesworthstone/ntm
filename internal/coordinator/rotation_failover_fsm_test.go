@@ -9,7 +9,7 @@ import (
 )
 
 // TestCoordinatorRotationAndFailoverShareLifecycleFSMFence verifies live
-// integration between rotation.DefaultLifecycleCoordinator(), rotationChecker,
+// integration between a shared lifecycle coordinator, rotationChecker,
 // and failoverChecker: while one owner holds an active FSM lease on a pane,
 // the other coordinator engine declines cleanly with "lifecycle_lease_held"
 // without double-mutating the pane, and resumes cleanly after lease release.
@@ -32,7 +32,9 @@ func TestCoordinatorRotationAndFailoverShareLifecycleFSMFence(t *testing.T) {
 	rotEnv := newRotationTestEnv(t, 80.0, true, panes, map[string]string{paneID: workDir}, map[string]string{paneID: failoverIdleCapture}, nil)
 	foEnv := newFailoverTestEnv(t, []string{"claude"}, 30, panes, map[string]string{paneID: limitedCapture})
 
-	fsm := rotation.DefaultLifecycleCoordinator()
+	fsm := rotation.NewLifecycleCoordinator()
+	rotEnv.rc.lifecycle = fsm
+	foEnv.fc.lifecycle = fsm
 
 	// 1. Hold an active context_rotation lease on paneID.
 	lease, err := fsm.Acquire(paneID, "context-rotator", "op-fence-1", "context_rotation")

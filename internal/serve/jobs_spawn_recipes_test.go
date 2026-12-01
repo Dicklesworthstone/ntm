@@ -153,7 +153,7 @@ func TestRESTSpawnProvisionsAgentMailIdentity(t *testing.T) {
 		var result interface{}
 		switch req.Params.Name {
 		case "ensure_project":
-			result = map[string]interface{}{"id": 3, "slug": "proj", "human_key": req.Params.Arguments["project_key"]}
+			result = map[string]interface{}{"id": 3, "slug": "proj", "human_key": req.Params.Arguments["human_key"]}
 		case "create_agent_identity":
 			result = map[string]interface{}{"id": 9, "name": "AmberHeron", "program": req.Params.Arguments["program"], "model": req.Params.Arguments["model"]}
 		case "register_agent":

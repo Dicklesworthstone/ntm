@@ -1,13 +1,20 @@
 package rotation
 
 import (
+	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
 
 // LifecycleState is the unified state of a pane undergoing context rotation,
@@ -106,6 +113,9 @@ type LifecycleLease struct {
 	OpID    string
 	Kind    string
 	Token   uint64
+	// scopedKey pins the original server identity for the entire lease. A
+	// later client/socket change must never release another server's pane.
+	scopedKey string
 }
 
 // LifecycleCoordinator enforces single-owner pane lease fencing, valid FSM
@@ -116,6 +126,11 @@ type LifecycleCoordinator struct {
 	panes   map[string]*PaneLifecycle
 	nextTok atomic.Uint64
 	now     func() time.Time
+	// The default coordinator takes a kernel-backed lease as well as the
+	// in-memory FSM lease. Isolated coordinators leave these hooks nil.
+	scopePane   func(string) (string, error)
+	lockPane    func(string) (func() error, error)
+	releasePane map[string]func() error
 }
 
 var (
@@ -123,23 +138,112 @@ var (
 	defaultLifecycle     *LifecycleCoordinator
 )
 
-// DefaultLifecycleCoordinator returns the process-wide rotation/failover FSM
-// coordinator shared across context rotation, coordinator rotation, CAAM
-// failover, and auth restart.
+// DefaultLifecycleCoordinator returns the rotation/failover FSM shared across
+// context rotation, coordinator rotation, CAAM failover, and auth restart. Its
+// pane leases exclude cooperating NTM processes sharing the local user cache;
+// the kernel releases ownership when an owner exits. Lifecycle history remains
+// process-local, and each engine retains its own durable recovery receipts.
 func DefaultLifecycleCoordinator() *LifecycleCoordinator {
 	defaultLifecycleOnce.Do(func() {
 		defaultLifecycle = NewLifecycleCoordinator()
+		defaultLifecycle.scopePane = lifecyclePaneScope
+		defaultLifecycle.lockPane = lockLifecyclePane
 	})
 	return defaultLifecycle
 }
 
-// NewLifecycleCoordinator constructs an isolated FSM coordinator (used by the
-// default singleton and parallel tests).
+// NewLifecycleCoordinator constructs an isolated, in-memory FSM coordinator.
+// Production rotation/failover entry points use DefaultLifecycleCoordinator so
+// their leases also exclude other NTM processes.
 func NewLifecycleCoordinator() *LifecycleCoordinator {
 	return &LifecycleCoordinator{
-		panes: make(map[string]*PaneLifecycle),
-		now:   time.Now,
+		panes:       make(map[string]*PaneLifecycle),
+		now:         time.Now,
+		releasePane: make(map[string]func() error),
 	}
+}
+
+const lifecycleScopeFormat = "#{socket_path}\t#{pid}\t#{host}\t#{pane_id}"
+
+// lifecyclePaneScope asks the selected tmux server for its identity instead of
+// guessing from TMUX: a wrapper can select a different socket, and the same
+// server can be reached through different SSH aliases.
+func lifecyclePaneScope(paneKey string) (string, error) {
+	return lifecyclePaneScopeForClient(tmux.DefaultClient, paneKey)
+}
+
+// lifecyclePaneScopeForClient binds ownership to the client that will perform
+// the mutations, even if the global client changes while an operation waits.
+// The physical pane ID is verified so an index selector cannot bind elsewhere.
+func lifecyclePaneScopeForClient(client *tmux.Client, paneKey string) (string, error) {
+	if client == nil {
+		return "", errors.New("lifecycle lease requires a tmux client")
+	}
+	if len(paneKey) < 2 || paneKey[0] != '%' {
+		return "", errors.New("lifecycle lease requires a physical tmux pane ID")
+	}
+	for _, ch := range paneKey[1:] {
+		if ch < '0' || ch > '9' {
+			return "", errors.New("lifecycle lease requires a physical tmux pane ID")
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	output, err := client.RunContext(ctx, "display-message", "-p", "-t", paneKey, lifecycleScopeFormat)
+	if err != nil {
+		return "", fmt.Errorf("resolve lifecycle tmux server identity: %w", err)
+	}
+	parts := strings.Split(strings.TrimSpace(output), "\t")
+	if len(parts) != 4 || !filepath.IsAbs(parts[0]) || parts[2] == "" || parts[3] != paneKey || strings.ContainsAny(output, "\x00\r") {
+		return "", errors.New("tmux returned an invalid lifecycle server identity")
+	}
+	for _, part := range parts {
+		if strings.Contains(part, "\n") {
+			return "", errors.New("tmux returned an invalid lifecycle server identity")
+		}
+	}
+	pid, err := strconv.Atoi(parts[1])
+	if err != nil || pid <= 0 {
+		return "", errors.New("tmux returned an invalid lifecycle server PID")
+	}
+	return strings.Join(parts, "\x00"), nil
+}
+
+func lockLifecyclePane(scopedKey string) (func() error, error) {
+	root, err := os.UserCacheDir()
+	if err != nil || !filepath.IsAbs(root) {
+		return nil, errors.New("lifecycle lease requires an absolute user cache directory")
+	}
+	dir := filepath.Join(root, "ntm", "pane-lifecycle")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("create lifecycle lease directory: %w", err)
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return nil, fmt.Errorf("inspect lifecycle lease directory: %w", err)
+	}
+	if !info.IsDir() || info.Mode().Perm()&0o022 != 0 {
+		return nil, errors.New("lifecycle lease directory must be a real, non-shared directory")
+	}
+	digest := sha256.Sum256([]byte(scopedKey))
+	return tryLifecycleFileLock(filepath.Join(dir, fmt.Sprintf("%x.lock", digest)))
+}
+
+func (c *LifecycleCoordinator) paneKey(paneKey string) (string, error) {
+	paneKey = strings.TrimSpace(paneKey)
+	if c.scopePane != nil {
+		return c.scopePane(paneKey)
+	}
+	return paneKey, nil
+}
+
+func (c *LifecycleCoordinator) releasePaneLocked(key string) error {
+	release := c.releasePane[key]
+	delete(c.releasePane, key)
+	if release != nil {
+		return release()
+	}
+	return nil
 }
 
 const maxLifecycleHistory = 64
@@ -161,12 +265,41 @@ func appendLifecycleHistory(cur *PaneLifecycle, tr LifecycleTransition) {
 // failed_recoverable on retry) into draining. Re-acquiring with the same
 // (ownerID, opID) while already active is idempotent and returns the live lease.
 func (c *LifecycleCoordinator) Acquire(paneKey, ownerID, opID, kind string) (*LifecycleLease, error) {
+	return c.acquire(paneKey, ownerID, opID, kind, c.scopePane)
+}
+
+// AcquireForClient uses the same lifecycle protocol while pinning scope to the
+// client that will mutate the pane. This prevents an operation prepared for one
+// server from acquiring ownership on a later-selected global server instead.
+// Isolated coordinators remain in-memory for injected behavioral tests.
+func (c *LifecycleCoordinator) AcquireForClient(client *tmux.Client, paneKey, ownerID, opID, kind string) (*LifecycleLease, error) {
+	if client == nil {
+		return nil, errors.New("lifecycle lease requires a tmux client")
+	}
+	scope := c.scopePane
+	if scope != nil {
+		scope = func(pane string) (string, error) {
+			return lifecyclePaneScopeForClient(client, pane)
+		}
+	}
+	return c.acquire(paneKey, ownerID, opID, kind, scope)
+}
+
+func (c *LifecycleCoordinator) acquire(paneKey, ownerID, opID, kind string, scope func(string) (string, error)) (*LifecycleLease, error) {
 	paneKey = strings.TrimSpace(paneKey)
 	ownerID = strings.TrimSpace(ownerID)
 	opID = strings.TrimSpace(opID)
 	kind = strings.TrimSpace(kind)
 	if paneKey == "" {
 		return nil, fmt.Errorf("%w: pane key is required", ErrInvalidTransition)
+	}
+	scopedKey := paneKey
+	if scope != nil {
+		var err error
+		scopedKey, err = scope(paneKey)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if ownerID == "" {
 		ownerID = kind
@@ -178,23 +311,24 @@ func (c *LifecycleCoordinator) Acquire(paneKey, ownerID, opID, kind string) (*Li
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	cur, ok := c.panes[paneKey]
+	cur, ok := c.panes[scopedKey]
 	if !ok {
 		cur = &PaneLifecycle{
 			PaneKey: paneKey,
 			State:   StateIdle,
 		}
-		c.panes[paneKey] = cur
+		c.panes[scopedKey] = cur
 	}
 
 	if isInFlightState(cur.State) {
 		if cur.OwnerID == ownerID && cur.OpID == opID {
 			return &LifecycleLease{
-				PaneKey: paneKey,
-				OwnerID: cur.OwnerID,
-				OpID:    cur.OpID,
-				Kind:    cur.Kind,
-				Token:   cur.Token,
+				PaneKey:   paneKey,
+				OwnerID:   cur.OwnerID,
+				OpID:      cur.OpID,
+				Kind:      cur.Kind,
+				Token:     cur.Token,
+				scopedKey: scopedKey,
 			}, nil
 		}
 		return nil, fmt.Errorf("%w: pane %s currently in %s owned by %s (kind=%s op=%s)",
@@ -203,6 +337,13 @@ func (c *LifecycleCoordinator) Acquire(paneKey, ownerID, opID, kind string) (*Li
 
 	if !ValidTransition(cur.State, StateDraining) {
 		return nil, fmt.Errorf("%w: cannot acquire pane %s from state %s", ErrInvalidTransition, paneKey, cur.State)
+	}
+	if c.lockPane != nil {
+		release, err := c.lockPane(scopedKey)
+		if err != nil {
+			return nil, fmt.Errorf("acquire pane %s lifecycle lease: %w", paneKey, err)
+		}
+		c.releasePane[scopedKey] = release
 	}
 
 	now := c.now().UTC()
@@ -236,11 +377,12 @@ func (c *LifecycleCoordinator) Acquire(paneKey, ownerID, opID, kind string) (*Li
 		"to", string(StateDraining))
 
 	return &LifecycleLease{
-		PaneKey: paneKey,
-		OwnerID: ownerID,
-		OpID:    opID,
-		Kind:    kind,
-		Token:   tok,
+		PaneKey:   paneKey,
+		OwnerID:   ownerID,
+		OpID:      opID,
+		Kind:      kind,
+		Token:     tok,
+		scopedKey: scopedKey,
 	}, nil
 }
 
@@ -255,8 +397,8 @@ func (c *LifecycleCoordinator) Transition(lease *LifecycleLease, next LifecycleS
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	cur, ok := c.panes[lease.PaneKey]
-	if !ok || cur.Token != lease.Token || cur.OwnerID != lease.OwnerID || cur.OpID != lease.OpID {
+	cur, ok := c.panes[lease.scopedKey]
+	if !ok || cur.PaneKey != lease.PaneKey || cur.Token != lease.Token || cur.OwnerID != lease.OwnerID || cur.OpID != lease.OpID {
 		return fmt.Errorf("%w: pane %s owner %s op %s", ErrLeaseFenced, lease.PaneKey, lease.OwnerID, lease.OpID)
 	}
 	if !isInFlightState(cur.State) {
@@ -309,8 +451,8 @@ func (c *LifecycleCoordinator) FailRecoverable(lease *LifecycleLease, checkpoint
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	cur, ok := c.panes[lease.PaneKey]
-	if !ok || cur.Token != lease.Token || cur.OwnerID != lease.OwnerID || cur.OpID != lease.OpID {
+	cur, ok := c.panes[lease.scopedKey]
+	if !ok || cur.PaneKey != lease.PaneKey || cur.Token != lease.Token || cur.OwnerID != lease.OwnerID || cur.OpID != lease.OpID {
 		return fmt.Errorf("%w: pane %s owner %s op %s", ErrLeaseFenced, lease.PaneKey, lease.OwnerID, lease.OpID)
 	}
 	if cur.State == StateFailedRecoverable {
@@ -348,7 +490,7 @@ func (c *LifecycleCoordinator) FailRecoverable(lease *LifecycleLease, checkpoint
 		"checkpoint", cur.LastCheckpoint,
 		"reason", reason,
 		"recovery_hint", recoveryHint)
-	return nil
+	return c.releasePaneLocked(lease.scopedKey)
 }
 
 // Complete finishes a verified lifecycle transition (verifying -> active -> idle)
@@ -361,8 +503,8 @@ func (c *LifecycleCoordinator) Complete(lease *LifecycleLease, reason string) er
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	cur, ok := c.panes[lease.PaneKey]
-	if !ok || cur.Token != lease.Token || cur.OwnerID != lease.OwnerID || cur.OpID != lease.OpID {
+	cur, ok := c.panes[lease.scopedKey]
+	if !ok || cur.PaneKey != lease.PaneKey || cur.Token != lease.Token || cur.OwnerID != lease.OwnerID || cur.OpID != lease.OpID {
 		return fmt.Errorf("%w: pane %s owner %s op %s", ErrLeaseFenced, lease.PaneKey, lease.OwnerID, lease.OpID)
 	}
 	if cur.State == StateIdle {
@@ -402,7 +544,7 @@ func (c *LifecycleCoordinator) Complete(lease *LifecycleLease, reason string) er
 		Reason:    "lease_released",
 		Timestamp: now,
 	})
-	return nil
+	return c.releasePaneLocked(lease.scopedKey)
 }
 
 // Abort safely returns a draining or failed_recoverable pane back to idle
@@ -416,8 +558,8 @@ func (c *LifecycleCoordinator) Abort(lease *LifecycleLease, reason string) error
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	cur, ok := c.panes[lease.PaneKey]
-	if !ok || cur.Token != lease.Token || cur.OwnerID != lease.OwnerID || cur.OpID != lease.OpID {
+	cur, ok := c.panes[lease.scopedKey]
+	if !ok || cur.PaneKey != lease.PaneKey || cur.Token != lease.Token || cur.OwnerID != lease.OwnerID || cur.OpID != lease.OpID {
 		return fmt.Errorf("%w: pane %s owner %s op %s", ErrLeaseFenced, lease.PaneKey, lease.OwnerID, lease.OpID)
 	}
 	if cur.State == StateIdle {
@@ -446,23 +588,42 @@ func (c *LifecycleCoordinator) Abort(lease *LifecycleLease, reason string) error
 		Reason:    reason,
 		Timestamp: now,
 	})
-	return nil
+	return c.releasePaneLocked(lease.scopedKey)
 }
 
-// IsActive reports whether paneKey currently has an in-flight lease
-// (draining, handing_off, or verifying).
+// IsActive reports whether paneKey currently has an in-flight lease, including
+// another process's ownership for the default coordinator. An unavailable
+// identity or lock store also blocks automatic actions; Acquire reports why.
 func (c *LifecycleCoordinator) IsActive(paneKey string) bool {
+	key, err := c.paneKey(paneKey)
+	if err != nil {
+		return true
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	cur, ok := c.panes[strings.TrimSpace(paneKey)]
-	return ok && isInFlightState(cur.State)
+	cur, ok := c.panes[key]
+	if ok && isInFlightState(cur.State) {
+		return true
+	}
+	if c.lockPane != nil {
+		release, err := c.lockPane(key)
+		if err != nil {
+			return true
+		}
+		return release() != nil
+	}
+	return false
 }
 
 // Snapshot returns a defensive copy of the pane's lifecycle state.
 func (c *LifecycleCoordinator) Snapshot(paneKey string) (PaneLifecycle, bool) {
+	key, err := c.paneKey(paneKey)
+	if err != nil {
+		return PaneLifecycle{}, false
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	cur, ok := c.panes[strings.TrimSpace(paneKey)]
+	cur, ok := c.panes[key]
 	if !ok {
 		return PaneLifecycle{}, false
 	}

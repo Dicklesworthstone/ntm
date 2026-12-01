@@ -2790,6 +2790,9 @@ func spawnSessionLogicContextWithOutput(ctx context.Context, opts SpawnOptions, 
 	if err := validateSpawnPaneBaselines(ctx, opts.Session, panes, startIdx, opts.Agents); err != nil {
 		return outputError(fmt.Errorf("validating agent launch panes: %w", err))
 	}
+	if err := session.RecordWorktreeMode(ctx, opts.Session, dir, opts.UseWorktrees); err != nil {
+		return outputError(fmt.Errorf("recording session worktree mode: %w", err))
+	}
 
 	agentNum := startIdx
 	if !IsJSONOutput() {

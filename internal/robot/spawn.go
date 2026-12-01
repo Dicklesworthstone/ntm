@@ -154,17 +154,18 @@ type SpawnOptions struct {
 type SpawnLifecycleDependencies struct {
 	// AcquireAdmission fences local count-capped spawns across processes. The
 	// release must tolerate repeated calls; GetSpawn also wraps injected ports.
-	AcquireAdmission func(context.Context) (func(), error)
-	CollectPressure  func(context.Context) pressure.Snapshot
-	IsTMUXInstalled  func() bool
-	GetAllPanes      func(context.Context) (map[string][]tmux.Pane, error)
-	SessionExists    func(context.Context, string) (bool, error)
-	CreateSession    func(context.Context, string, string, int) error
-	GetPanes         func(context.Context, string) ([]tmux.Pane, error)
-	SplitWindow      func(context.Context, string, string) (string, error)
-	ApplyTiledLayout func(context.Context, string) error
-	LaunchAgent      func(context.Context, tmux.Pane, string, string, int, string, string) (SpawnedAgent, error)
-	WaitForReady     func(context.Context, *SpawnOutput, time.Duration) error
+	AcquireAdmission   func(context.Context) (func(), error)
+	CollectPressure    func(context.Context) pressure.Snapshot
+	IsTMUXInstalled    func() bool
+	GetAllPanes        func(context.Context) (map[string][]tmux.Pane, error)
+	SessionExists      func(context.Context, string) (bool, error)
+	CreateSession      func(context.Context, string, string, int) error
+	RecordWorktreeMode func(context.Context, string, string, bool) error
+	GetPanes           func(context.Context, string) ([]tmux.Pane, error)
+	SplitWindow        func(context.Context, string, string) (string, error)
+	ApplyTiledLayout   func(context.Context, string) error
+	LaunchAgent        func(context.Context, tmux.Pane, string, string, int, string, string) (SpawnedAgent, error)
+	WaitForReady       func(context.Context, *SpawnOutput, time.Duration) error
 	// StartSessionMonitor is the shared manifest-writer + monitor-launcher
 	// port (resilience.StartSessionMonitor in production; WS0-G6 single
 	// code path with CLI spawn, bd-ws1-truth-safety-l5ddi.8).
@@ -467,6 +468,7 @@ func spawnLifecycleDeps(custom *SpawnLifecycleDependencies) SpawnLifecycleDepend
 		GetAllPanes:         tmux.GetAllPanesContext,
 		SessionExists:       tmux.SessionExistsContext,
 		CreateSession:       tmux.CreateSessionWithHistoryLimitContext,
+		RecordWorktreeMode:  session.RecordWorktreeMode,
 		GetPanes:            tmux.GetPanesContext,
 		SplitWindow:         tmux.SplitWindowContext,
 		ApplyTiledLayout:    tmux.ApplyTiledLayoutContext,
@@ -500,6 +502,11 @@ func spawnLifecycleDeps(custom *SpawnLifecycleDependencies) SpawnLifecycleDepend
 	}
 	if custom.CreateSession != nil {
 		deps.CreateSession = custom.CreateSession
+		// A simulated tmux session has no server-local options to mutate.
+		deps.RecordWorktreeMode = func(context.Context, string, string, bool) error { return nil }
+	}
+	if custom.RecordWorktreeMode != nil {
+		deps.RecordWorktreeMode = custom.RecordWorktreeMode
 	}
 	if custom.GetPanes != nil {
 		deps.GetPanes = custom.GetPanes
@@ -1521,6 +1528,11 @@ func GetSpawn(ctx context.Context, opts SpawnOptions, cfg *config.Config) (*Spaw
 		return output, nil
 	}
 
+	if err := deps.RecordWorktreeMode(ctx, opts.Session, dir, opts.UseWorktrees); err != nil {
+		output.Error = fmt.Sprintf("recording session worktree mode: %v", err)
+		output.RobotResponse = NewErrorResponse(err, ErrCodeInternalError, "Check tmux session state")
+		return output, nil
+	}
 	// Add more panes if needed
 	existingPanes := len(panes)
 	if existingPanes < totalPanes {

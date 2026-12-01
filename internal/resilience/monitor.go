@@ -18,6 +18,7 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/health"
 	"github.com/Dicklesworthstone/ntm/internal/notify"
 	"github.com/Dicklesworthstone/ntm/internal/ratelimit"
+	"github.com/Dicklesworthstone/ntm/internal/status"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
 
@@ -33,6 +34,7 @@ var (
 	paneWorkingDirFn         = monitorPaneWorkingDirectory
 	sleepFn                  = time.Sleep
 	checkSessionFn           = health.CheckSession
+	monitorSessionIdentityFn = monitorSessionIdentity
 	displayMessageFn         = tmux.DisplayMessage
 	// isChildAliveFn answers "is the agent in this pane still running" from
 	// the pane's root PID: a living child of the shell, or a root process
@@ -365,12 +367,55 @@ func (m *Monitor) monitorLoop(ctx context.Context, done chan struct{}) {
 	}
 }
 
+// monitorSessionIdentity binds retirement receipts to the current tmux server
+// and session generation when the manifest recorded that identity.
+func monitorSessionIdentity(ctx context.Context, session string) (string, error) {
+	identity, err := tmux.DefaultClient.RunContext(ctx, "display-message", "-p", "-t", tmux.SessionPaneTarget(session), "#{pid}:#{session_id}:#{session_created}")
+	return strings.TrimSpace(identity), err
+}
+
+// observedPaneReplacement requires explicit transfer intent and a fresh
+// observation of the exact successor process. Mere absence from the manifest
+// never retires a monitored pane. An unhealthy successor still owns the role:
+// its own health check reports that failure instead of blaming its predecessor.
+func observedPaneReplacement(manifest *SpawnManifest, previous *AgentState, panes map[string]*health.AgentHealth, sessionIdentity string) bool {
+	if manifest == nil {
+		return false
+	}
+	receipt, ok := manifest.PaneReplacements[previous.PaneID]
+	if !ok || receipt.PaneID == "" || receipt.PaneID == previous.PaneID || receipt.ShellPID <= 0 {
+		return false
+	}
+	if receipt.SessionIdentity != manifest.SessionIdentity || (receipt.SessionIdentity != "" && receipt.SessionIdentity != sessionIdentity) {
+		return false
+	}
+	var current *AgentConfig
+	for i := range manifest.Agents {
+		if manifest.Agents[i].PaneID == previous.PaneID {
+			return false
+		}
+		if manifest.Agents[i].PaneID == receipt.PaneID {
+			if current != nil {
+				return false
+			}
+			current = &manifest.Agents[i]
+		}
+	}
+	observed := panes[receipt.PaneID]
+	if current == nil || observed == nil || observed.ObservationFreshness != status.FreshnessFresh || observed.ShellPID != receipt.ShellPID {
+		return false
+	}
+	provider := agent.AgentType(previous.AgentType).Canonical()
+	return provider != "" && agent.AgentType(current.Type).Canonical() == provider && agent.AgentType(observed.AgentType).Canonical() == provider
+}
+
 // checkHealth performs a health check on all monitored agents
 func (m *Monitor) checkHealth(ctx context.Context) {
 	// Snapshot hooks under lock for thread-safe access
 	hooksMu.RLock()
 	checkFn := checkSessionFn
 	isAliveFn := isChildAliveFn
+	identityFn := monitorSessionIdentityFn
 	hooksMu.RUnlock()
 
 	m.mu.RLock()
@@ -382,6 +427,16 @@ func (m *Monitor) checkHealth(ctx context.Context) {
 	if err != nil {
 		log.Printf("[resilience] health check failed: %v", err)
 		return
+	}
+
+	// Read after observing health: a rotation can commit its ownership
+	// transfer during the health scan, after the earlier reconciliation.
+	manifest, _ := LoadManifest(session)
+	var sessionIdentity string
+	if manifest != nil && len(manifest.PaneReplacements) > 0 && manifest.SessionIdentity != "" {
+		if identity, err := identityFn(ctx, session); err == nil {
+			sessionIdentity = identity
+		}
 	}
 
 	type crashEvent struct {
@@ -414,8 +469,19 @@ func (m *Monitor) checkHealth(ctx context.Context) {
 	for paneID, agentState := range m.agents {
 		agentHealth, exists := healthByPaneID[paneID]
 
-		// If pane doesn't exist anymore, agent crashed hard
 		if !exists {
+			if observedPaneReplacement(manifest, agentState, healthByPaneID, sessionIdentity) {
+				delete(m.agents, paneID)
+				if m.retired == nil {
+					m.retired = make(map[string]struct{})
+				}
+				m.retired[paneID] = struct{}{}
+				log.Printf("[resilience] Retired intentionally replaced pane %s", paneID)
+				continue
+			}
+			// A successful health check includes every topology row, even
+			// when another pane's output capture is unavailable. Preserve
+			// real disappearance alerts for those incomplete captures.
 			if agentState.Healthy {
 				agentState.Healthy = false
 				agentState.LastCrash = time.Now()
@@ -424,24 +490,35 @@ func (m *Monitor) checkHealth(ctx context.Context) {
 			continue
 		}
 
-		// Check for rate limit (separate from crash handling)
-		if m.cfg.Resilience.RateLimit.Detect && agentHealth.RateLimited {
-			// Only notify if this is a new rate limit event (not already rate limited)
-			if !agentState.RateLimited {
-				agentState.RateLimited = true
-				agentState.LastRateLimitTime = time.Now()
-				agentState.WaitSeconds = agentHealth.WaitSeconds
-				rateLimits = append(rateLimits, rateLimitEvent{*agentState, agentHealth.WaitSeconds})
-			}
-		} else if agentState.RateLimited {
-			// Rate limit cleared
-			agentState.RateLimited = false
-			agentState.WaitSeconds = 0
-			rateLimitClears = append(rateLimitClears, rateLimitClearEvent{*agentState})
+		// Public pane indices can change after layout edits or replacement.
+		// Refresh before copying state into events, but preserve the original
+		// ShellPID used by restartAgent to reject a changed incarnation.
+		if agentHealth.Pane >= 0 {
+			agentState.PaneIndex = agentHealth.Pane
 		}
 
-		// Check for error status or process exit
-		if agentHealth.Status == health.StatusError ||
+		// A missing or stale capture still identifies a topology row. Its zero
+		// values cannot clear an account cooldown or cancel a pending restart.
+		// pane_dead comes directly from tmux and survives an unreadable screen.
+		if !agentHealth.PaneDead {
+			if agentHealth.Status == health.StatusUnknown || (agentHealth.ObservationFreshness != "" && agentHealth.ObservationFreshness != status.FreshnessFresh) {
+				continue
+			}
+			if m.cfg.Resilience.RateLimit.Detect && agentHealth.RateLimited {
+				if !agentState.RateLimited {
+					agentState.RateLimited = true
+					agentState.LastRateLimitTime = now
+					agentState.WaitSeconds = agentHealth.WaitSeconds
+					rateLimits = append(rateLimits, rateLimitEvent{*agentState, agentHealth.WaitSeconds})
+				}
+			} else if agentState.RateLimited {
+				agentState.RateLimited = false
+				agentState.WaitSeconds = 0
+				rateLimitClears = append(rateLimitClears, rateLimitClearEvent{*agentState})
+			}
+		}
+
+		if agentHealth.PaneDead || agentHealth.Status == health.StatusError ||
 			agentHealth.ProcessStatus == health.ProcessExited {
 
 			// Single PID liveness check — store result to avoid TOCTOU race.
@@ -487,7 +564,9 @@ func (m *Monitor) checkHealth(ctx context.Context) {
 				}
 
 				reason := "Agent unhealthy"
-				if len(agentHealth.Issues) > 0 {
+				if agentHealth.PaneDead {
+					reason = "tmux reports that the pane process exited"
+				} else if len(agentHealth.Issues) > 0 {
 					reason = agentHealth.Issues[0].Message
 				}
 				agentState.LastFailureReason = reason

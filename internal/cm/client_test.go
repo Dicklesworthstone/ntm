@@ -1515,6 +1515,56 @@ func TestCLIClientGetContext_OptionEndAndEqualsWorkspace(t *testing.T) {
 	}
 }
 
+func TestCLIOutcomeRequiresScopedConfirmedWrite(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("CLI transport fixture requires a POSIX shell")
+	}
+	project := t.TempDir()
+	bin := filepath.Join(t.TempDir(), "cm")
+	const script = `#!/bin/sh
+set -eu
+printf '%s\n' "$@" > "$PWD/args"
+printf '%s' "$CM_TEST_RECEIPT"
+exit "$CM_TEST_EXIT"
+`
+	if err := os.WriteFile(bin, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	client := NewCLIClient(WithCLIBinaryPath(bin))
+	report := OutcomeReport{Workspace: project, Status: OutcomeFailure, RuleIDs: []string{"--help", "r2"}, Notes: "did not build"}
+	for _, tc := range []struct {
+		receipt, exit string
+		success       bool
+	}{
+		{`{"command":"outcome","success":true,"data":{"applied":2}}`, "0", true},
+		{`{"command":"outcome","success":true,"effect":false,"reason":"weak signal"}`, "0", false},
+		{`{"command":"context","success":true}`, "0", false},
+		{`{"success":false}`, "0", false},
+		{`{"command":"outcome","success":true}{}`, "0", false},
+		{`{"command":"outcome","success":true}`, "1", false},
+	} {
+		t.Setenv("CM_TEST_RECEIPT", tc.receipt)
+		t.Setenv("CM_TEST_EXIT", tc.exit)
+		if err := client.RecordOutcome(t.Context(), "task-1", report); (err == nil) != tc.success {
+			t.Errorf("receipt=%s exit=%s got error %v", tc.receipt, tc.exit, err)
+		}
+	}
+	args, err := os.ReadFile(filepath.Join(project, "args"))
+	want := "outcome\n--json\n--workspace=" + project + "\n--session=task-1\n--text=did not build\n--\nfailure\n--help,r2\n"
+	if err != nil || string(args) != want {
+		t.Fatalf("argv = %q, %v; want %q", args, err, want)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := client.RecordOutcome(ctx, "task-1", report); !errors.Is(err, context.Canceled) {
+		t.Errorf("canceled outcome = %v", err)
+	}
+	report.RuleIDs = []string{"r1,r2"}
+	if err := client.RecordOutcome(t.Context(), "task-1", report); err == nil {
+		t.Fatal("an unrepresentable rule ID could credit two different rules")
+	}
+}
+
 func TestCMResponseRequiresCompleteBoundedRPC(t *testing.T) {
 	const valid = `{"jsonrpc":"2.0","id":1,"result":{"relevantBullets":[{"id":"r1","content":"keep this rule"}]}}`
 	for _, tc := range []struct {

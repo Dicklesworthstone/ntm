@@ -114,6 +114,18 @@ func (c *Client) EnsureProject(ctx context.Context, projectKey string) (*Project
 	return &project, nil
 }
 
+// EnsureRegistrationProject verifies the scope before a launch publishes identities.
+func (c *Client) EnsureRegistrationProject(ctx context.Context, projectKey string) (*Project, error) {
+	project, err := c.EnsureProject(ctx, projectKey)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(project.HumanKey) == "" || !ProjectKeysEquivalent(projectKey, project.HumanKey) {
+		return nil, errors.New("Agent Mail returned a missing or different registration project")
+	}
+	return project, nil
+}
+
 // attachPaneBinding adds the caller's tmux pane id to a registration call's
 // arguments when it is a bare %N address, which is the only shape the server's
 // pane-binding contract accepts. Registration works without a pane binding, so
@@ -133,7 +145,7 @@ func attachPaneBinding(args map[string]interface{}, paneID string) {
 // pane binding, so such a rejection is retried once without it.
 func (c *Client) callRegistrationTool(ctx context.Context, toolName string, args map[string]interface{}) (json.RawMessage, error) {
 	result, err := c.callToolWithBusyRetry(ctx, toolName, args, 3*time.Second, busyMaxRetries())
-	if err == nil || !paneBindingUnsupported(err) {
+	if err == nil || !toolArgumentUnsupported(err, "pane_id") {
 		return result, err
 	}
 	if _, bound := args["pane_id"]; !bound {
@@ -143,15 +155,14 @@ func (c *Client) callRegistrationTool(ctx context.Context, toolName string, args
 	return c.callToolWithBusyRetry(ctx, toolName, args, 3*time.Second, busyMaxRetries())
 }
 
-// paneBindingUnsupported reports whether a registration failed because the
-// server does not accept the pane_id argument at all.
-func paneBindingUnsupported(err error) bool {
+// toolArgumentUnsupported recognizes an explicit tool argument rejection.
+func toolArgumentUnsupported(err error, field string) bool {
 	var rejection *ToolRejectionError
 	if !errors.As(err, &rejection) {
 		return false
 	}
 	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "pane_id") &&
+	return strings.Contains(msg, field) &&
 		(strings.Contains(msg, "unexpected keyword") || strings.Contains(msg, "unexpected argument") ||
 			strings.Contains(msg, "unknown argument") || strings.Contains(msg, "unknown field"))
 }
@@ -182,13 +193,7 @@ func (c *Client) RegisterAgent(ctx context.Context, opts RegisterAgentOptions) (
 		return nil, err
 	}
 
-	var agent Agent
-	if err := json.Unmarshal(result, &agent); err != nil {
-		return nil, NewAPIError("register_agent", 0, err)
-	}
-	c.rememberRegistrationToken(opts.ProjectKey, &agent)
-
-	return &agent, nil
+	return c.readRegistrationReceipt("register_agent", opts, opts.Name, result)
 }
 
 // CreateAgentIdentity creates a new unique agent identity.
@@ -211,12 +216,25 @@ func (c *Client) CreateAgentIdentity(ctx context.Context, opts RegisterAgentOpti
 		return nil, err
 	}
 
+	// A create name is a hint; the server chooses the new identity.
+	return c.readRegistrationReceipt("create_agent_identity", opts, "", result)
+}
+
+func (c *Client) readRegistrationReceipt(tool string, opts RegisterAgentOptions, requestedName string, result json.RawMessage) (*Agent, error) {
 	var agent Agent
 	if err := json.Unmarshal(result, &agent); err != nil {
-		return nil, NewAPIError("create_agent_identity", 0, err)
+		return nil, NewAPIError(tool, 0, err)
+	}
+	if strings.TrimSpace(agent.Name) == "" || (requestedName != "" && !strings.EqualFold(agent.Name, requestedName)) {
+		return nil, NewAPIError(tool, 0, errors.New("missing or mismatched registered agent identity"))
+	}
+	if opts.ExpectedProjectID > 0 && agent.ProjectID != 0 && agent.ProjectID != opts.ExpectedProjectID {
+		return nil, NewAPIError(tool, 0, errors.New("agent registered in a different project"))
 	}
 	c.rememberRegistrationToken(opts.ProjectKey, &agent)
-
+	if requestedName != "" && requestedName != agent.Name && agent.RegistrationToken != "" {
+		c.SetRegistrationToken(opts.ProjectKey, requestedName, agent.RegistrationToken)
+	}
 	return &agent, nil
 }
 
@@ -318,11 +336,13 @@ func (c *Client) ReplyMessage(ctx context.Context, opts ReplyMessageOptions) (*M
 	return &msg, nil
 }
 
-// FetchInbox retrieves inbox messages for an agent.
+// FetchInbox inspects messages. Read receipts are written by MarkMessageRead
+// or AcknowledgeMessage, never as a side effect of polling a pane or dashboard.
 func (c *Client) FetchInbox(ctx context.Context, opts FetchInboxOptions) ([]InboxMessage, error) {
 	args := map[string]interface{}{
 		"project_key": opts.ProjectKey,
 		"agent_name":  opts.AgentName,
+		"mark_read":   false,
 	}
 	if opts.UrgentOnly {
 		args["urgent_only"] = true
@@ -339,6 +359,15 @@ func (c *Client) FetchInbox(ctx context.Context, opts FetchInboxOptions) ([]Inbo
 
 	c.attachRegistrationToken(args)
 	result, err := c.callTool(ctx, "fetch_inbox", args)
+	if err != nil && toolArgumentUnsupported(err, "mark_read") {
+		// The Python server rejects the Rust peek option. Its inbox resource
+		// preserves read state and leaves notification signals in place.
+		inbox, err := c.readInboxResource(ctx, opts)
+		if err != nil {
+			return nil, err
+		}
+		return inbox.Messages, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -369,6 +398,71 @@ func (c *Client) FetchInbox(ctx context.Context, opts FetchInboxOptions) ([]Inbo
 		return nil, NewAPIError("fetch_inbox", 0, fmt.Errorf("unexpected response shape: %w", err))
 	}
 	return messages, nil
+}
+
+type inboxResource struct {
+	Project  string         `json:"project"`
+	Agent    string         `json:"agent"`
+	Count    *int           `json:"count"`
+	Messages []InboxMessage `json:"messages"`
+}
+
+// ReadLiveInbox reads the project-scoped inbox resource from the live database.
+// A recovery decision requires a verified mailbox and count. The fetch_inbox
+// tool can return archive history with snapshot-local IDs on a database outage.
+func (c *Client) ReadLiveInbox(ctx context.Context, opts FetchInboxOptions) ([]InboxMessage, error) {
+	inbox, err := c.readInboxResource(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(inbox.Project) == "" || !ProjectKeysEquivalent(inbox.Project, opts.ProjectKey) ||
+		strings.TrimSpace(inbox.Agent) == "" || !strings.EqualFold(inbox.Agent, opts.AgentName) {
+		return nil, errors.New("live inbox resource does not identify the requested project and recipient")
+	}
+	if inbox.Count == nil || *inbox.Count != len(inbox.Messages) || (opts.Limit > 0 && *inbox.Count > opts.Limit) {
+		return nil, errors.New("live inbox resource count does not match the requested page")
+	}
+	return inbox.Messages, nil
+}
+
+func (c *Client) readInboxResource(ctx context.Context, opts FetchInboxOptions) (*inboxResource, error) {
+	query := url.Values{"project": {opts.ProjectKey}, "format": {"json"}}
+	if opts.Limit > 0 {
+		query.Set("limit", fmt.Sprint(opts.Limit))
+	}
+	if opts.SinceTS != nil {
+		query.Set("since_ts", opts.SinceTS.Format(time.RFC3339))
+	}
+	if opts.UrgentOnly {
+		query.Set("urgent_only", "true")
+	}
+	if opts.IncludeBodies {
+		query.Set("include_bodies", "true")
+	}
+	token := c.RegistrationToken(opts.ProjectKey, opts.AgentName)
+	if token != "" {
+		query.Set("agent_token", token)
+	}
+	raw, err := c.ReadResource(ctx, "resource://inbox/"+url.PathEscape(opts.AgentName)+"?"+query.Encode())
+	if err != nil {
+		// A server error can echo the resource URI, including its credential.
+		if token != "" && (strings.Contains(err.Error(), token) || strings.Contains(err.Error(), url.QueryEscape(token))) {
+			return nil, errors.New("authenticated inbox resource read failed")
+		}
+		return nil, err
+	}
+	text, err := resourceJSONText(raw, "inbox")
+	if err != nil {
+		return nil, err
+	}
+	var inbox inboxResource
+	if err := json.Unmarshal(text, &inbox); err != nil {
+		return nil, fmt.Errorf("decode inbox resource: %w", err)
+	}
+	if inbox.Messages == nil {
+		return nil, errors.New("inbox resource requires a messages array")
+	}
+	return &inbox, nil
 }
 
 // MarkMessageRead marks a message as read for an agent.
@@ -1158,38 +1252,33 @@ func (c *Client) ListProjectAgents(ctx context.Context, projectKey string) ([]Ag
 		return nil, err
 	}
 
-	// MCP Resources Read result structure:
-	// { "contents": [ { "uri": "...", "mimeType": "...", "text": "..." } ] }
-	var resourceResp struct {
-		Contents []struct {
-			Text string `json:"text"`
-		} `json:"contents"`
-	}
-
-	if err := json.Unmarshal(result, &resourceResp); err != nil {
+	text, err := resourceJSONText(result, "agent roster")
+	if err != nil {
 		return nil, NewAPIError("list_agents", 0, err)
 	}
 
-	if len(resourceResp.Contents) == 0 {
-		return []Agent{}, nil
+	// Both server formats carry an explicit array. Only [] can establish
+	// that there are no registered agents.
+	var agents []Agent
+	if text[0] == '{' {
+		var wrapped struct {
+			Agents []Agent `json:"agents"`
+		}
+		err = json.Unmarshal(text, &wrapped)
+		agents = wrapped.Agents
+	} else {
+		err = json.Unmarshal(text, &agents)
 	}
-
-	// Try wrapped format first: {"agents": [...]}
-	var wrapped struct {
-		Agents []Agent `json:"agents"`
-	}
-	text := resourceResp.Contents[0].Text
-	if err := json.Unmarshal([]byte(text), &wrapped); err == nil && wrapped.Agents != nil {
-		return wrapped.Agents, nil
-	}
-
-	// Fall back to raw array format: [...]
-	agents := []Agent{}
-	if err := json.Unmarshal([]byte(text), &agents); err != nil {
+	if err != nil {
 		return nil, NewAPIError("list_agents", 0, err)
 	}
 	if agents == nil {
-		agents = []Agent{}
+		return nil, NewAPIError("list_agents", 0, errors.New("agent roster is missing an explicit agents array"))
+	}
+	for i, agent := range agents {
+		if strings.TrimSpace(agent.Name) == "" {
+			return nil, NewAPIError("list_agents", 0, fmt.Errorf("agent roster entry %d has no name", i))
+		}
 	}
 
 	return agents, nil

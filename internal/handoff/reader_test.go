@@ -229,6 +229,18 @@ func TestMixedHandoffNamesRecoverNewestAndArchiveOldest(t *testing.T) {
 }
 
 func TestFindLatestAny(t *testing.T) {
+	t.Run("unreadable sessions do not prove the project is empty", func(t *testing.T) {
+		reader, project := setupTestReader(t)
+		createHandoffFile(t, project, "broken", "2025-01-01-1200.yaml", "goal: [unterminated")
+		if h, _, err := reader.FindLatestAny(); err == nil || h != nil {
+			t.Fatalf("unreadable handoff: got %+v, err %v", h, err)
+		}
+		createHandoffFile(t, project, "valid", "2025-01-02-1200.yaml", "goal: recovered\nnow: continue\n")
+		if h, _, err := reader.FindLatestAny(); err != nil || h == nil || h.Goal != "recovered" {
+			t.Fatalf("valid sibling handoff: got %+v, err %v", h, err)
+		}
+	})
+
 	t.Run("finds most recent across sessions", func(t *testing.T) {
 		r, tmpDir := setupTestReader(t)
 

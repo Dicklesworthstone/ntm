@@ -15,6 +15,7 @@ import (
 	ntmctx "github.com/Dicklesworthstone/ntm/internal/context"
 	"github.com/Dicklesworthstone/ntm/internal/process"
 	"github.com/Dicklesworthstone/ntm/internal/robot"
+	"github.com/Dicklesworthstone/ntm/internal/rotation"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
 
@@ -79,7 +80,8 @@ func newForecastTickFixture() *forecastTickFixture {
 		processRead: true,
 	}
 	f.rc = &rotationChecker{
-		session: "forecast", workDir: "/work", threshold: 95, autoConfirm: true,
+		lifecycle: rotation.NewLifecycleCoordinator(),
+		session:   "forecast", workDir: "/work", threshold: 95, autoConfirm: true,
 		getPanes: func(context.Context, string) ([]tmux.Pane, error) { return f.panes, f.listErr },
 		paneCwd:  func(string) (string, bool) { return "/shared/project", true },
 		processUsage: func(_ string, pid int) (*ntmctx.TranscriptUsage, bool) {

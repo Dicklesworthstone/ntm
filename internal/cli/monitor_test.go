@@ -192,7 +192,7 @@ func TestRecordSessionTimelineRecordsObservedTransitions(t *testing.T) {
 		}}}, nil
 	}
 
-	recordSessionTimeline(ctx, session, time.Millisecond, observe)
+	recordSessionTimeline(ctx, session, time.Millisecond, observe, nil)
 
 	events := state.GetGlobalTimelineTracker().GetEventsForSession(session, time.Time{})
 	if calls != len(states) || len(events) != 2 || events[0].State != state.TimelineWorking || events[1].State != state.TimelineIdle {
@@ -219,11 +219,10 @@ func monitorAttentionObservation(session string, state statuspkg.AgentState) sta
 func monitorAttentionTestFeed(t *testing.T) *robot.AttentionFeed {
 	t.Helper()
 	store := openFastCLIStateStore(t, filepath.Join(t.TempDir(), "state.db"))
-	previous := robot.PeekAttentionFeed()
 	feed := robot.NewAttentionFeed(robot.AttentionFeedConfig{JournalSize: 16, RetentionPeriod: time.Hour}, robot.WithAttentionStore(store))
 	robot.SetAttentionFeed(feed)
 	t.Cleanup(func() {
-		robot.SetAttentionFeed(previous)
+		robot.ReleaseAttentionFeed(feed)
 		store.Close()
 	})
 	return feed
@@ -237,9 +236,8 @@ func TestMonitorAttentionLiveIdlePersistsAndWakesTendingLoop(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("NTM_CONFIG", filepath.Join(dir, "config.toml"))
 	seedCLIStateDB(t, filepath.Join(dir, "state.db"))
-	previousFeed, previousCfg, wasLive := robot.PeekAttentionFeed(), cfg, busEventsPersistedLive.Load()
+	previousCfg, wasLive := cfg, busEventsPersistedLive.Load()
 	t.Cleanup(func() {
-		robot.SetAttentionFeed(previousFeed)
 		cfg = previousCfg
 		busEventsPersistedLive.Store(wasLive)
 	})
@@ -275,7 +273,7 @@ func TestMonitorAttentionLiveIdlePersistsAndWakesTendingLoop(t *testing.T) {
 		}
 		return current, nil
 	}
-	recordSessionTimeline(ctx, "live-idle", time.Millisecond, monitorAttentionObserver(dir, observe))
+	recordSessionTimeline(ctx, "live-idle", time.Millisecond, monitorAttentionObserver(dir, observe), nil)
 	closeAttention()
 	closeAttention = nil
 
@@ -470,12 +468,10 @@ func monitorFailingAttentionTestFeed(t *testing.T) (*monitorFailingAttentionStor
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "state.db")
 	store := &monitorFailingAttentionStore{Store: openFastCLIStateStore(t, path)}
-	previous := robot.PeekAttentionFeed()
 	feed := robot.NewAttentionFeed(robot.AttentionFeedConfig{JournalSize: 64, RetentionPeriod: time.Hour}, robot.WithAttentionStore(store))
 	robot.SetAttentionFeed(feed)
 	t.Cleanup(func() {
-		robot.SetAttentionFeed(previous)
-		feed.Stop()
+		robot.ReleaseAttentionFeed(feed)
 		store.Close()
 	})
 	return store, feed, path
@@ -485,11 +481,10 @@ func TestMonitorAttentionRetriesFailedDurableIdleEdge(t *testing.T) {
 	store := &monitorFailingAttentionStore{
 		Store: openFastCLIStateStore(t, filepath.Join(t.TempDir(), "state.db")), failNext: true,
 	}
-	previous := robot.PeekAttentionFeed()
 	feed := robot.NewAttentionFeed(robot.AttentionFeedConfig{JournalSize: 16, RetentionPeriod: time.Hour}, robot.WithAttentionStore(store))
 	robot.SetAttentionFeed(feed)
 	t.Cleanup(func() {
-		robot.SetAttentionFeed(previous)
+		robot.ReleaseAttentionFeed(feed)
 		store.Close()
 	})
 	current := monitorAttentionObservation("test", statuspkg.StateWorking)
@@ -773,21 +768,83 @@ func TestMonitorAttentionObservesTrackerDespitePaneCaptureFailure(t *testing.T) 
 	if err := os.WriteFile(trackerPath, []byte("{\"id\":\"self-picked\",\"status\":\"batch_pending\",\"title\":\"Handed off task\"}\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	cause := errors.New("tmux capture unavailable")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	captured := make(chan struct{})
+	var once sync.Once
 	observe := monitorAttentionObserver(project, func(context.Context, string) (statuspkg.SessionObservation, error) {
-		return statuspkg.SessionObservation{}, cause
+		once.Do(func() { close(captured) })
+		return statuspkg.SessionObservation{}, errors.New("tmux capture unavailable")
 	})
-	if _, err := observe(t.Context(), "test"); !errors.Is(err, cause) {
-		t.Fatalf("tracker refresh hid pane observation error: %v", err)
+	var scans int
+	var scanErr error
+	refresh := func(ctx context.Context) error {
+		select {
+		case <-captured:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		scans++
+		scanErr = robot.RefreshTrackerAttention(ctx, feed, project)
+		if scans == 1 && scanErr == nil {
+			scanErr = os.WriteFile(trackerPath, []byte("{\"id\":\"self-picked\",\"status\":\"closed\",\"title\":\"Handed off task\"}\n"), 0600)
+		}
+		if scanErr != nil || scans == 3 {
+			cancel()
+		}
+		return scanErr
 	}
-	if err := os.WriteFile(trackerPath, []byte("{\"id\":\"self-picked\",\"status\":\"closed\",\"title\":\"Handed off task\"}\n"), 0600); err != nil {
-		t.Fatal(err)
+	recordSessionTimeline(ctx, "test", time.Millisecond, observe, refresh)
+	if scans != 3 || scanErr != nil {
+		t.Fatalf("tracker completed %d scans during capture failure: %v", scans, scanErr)
 	}
-	_, _ = observe(t.Context(), "test")
-	_, _ = observe(t.Context(), "test")
 	rows, _, err := feed.Replay(0, 100)
 	if err != nil || len(rows) != 1 || rows[0].Type != robot.EventTypeBeadClosed || rows[0].Details["project_dir"] != project {
 		t.Fatalf("pane failure disabled durable tracker observation: %+v %v", rows, err)
+	}
+}
+
+func TestMonitorAttentionPublishesIdleWhileTrackerIsBlocked(t *testing.T) {
+	feed := monitorAttentionTestFeed(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	started := make(chan struct{})
+	stopped := make(chan struct{})
+	refresh := func(ctx context.Context) error {
+		close(started)
+		<-ctx.Done()
+		close(stopped)
+		return ctx.Err()
+	}
+
+	const session = "slow-tracker"
+	calls := 0
+	observe := monitorAttentionObserver("", func(ctx context.Context, _ string) (statuspkg.SessionObservation, error) {
+		select {
+		case <-started:
+		case <-ctx.Done():
+			return statuspkg.SessionObservation{}, ctx.Err()
+		}
+		calls++
+		switch calls {
+		case 1:
+			return monitorAttentionObservation(session, statuspkg.StateWorking), nil
+		case 2:
+			return monitorAttentionObservation(session, statuspkg.StateIdle), nil
+		default:
+			cancel()
+			return statuspkg.SessionObservation{}, context.Canceled
+		}
+	})
+	recordSessionTimeline(ctx, session, time.Millisecond, observe, refresh)
+	select {
+	case <-stopped:
+	default:
+		t.Fatal("timeline returned with the tracker refresh still running")
+	}
+	rows, _, err := feed.Replay(0, 100)
+	if calls != 3 || err != nil || len(rows) != 1 || rows[0].Type != robot.EventTypeAgentIdle || rows[0].Session != session {
+		t.Fatalf("pane handoff during blocked tracker scan: calls=%d events=%+v err=%v", calls, rows, err)
 	}
 }
 
@@ -1051,8 +1108,6 @@ func TestOpenDurableAttentionFeedPersistsBusAndActuationEvents(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("NTM_CONFIG", filepath.Join(dir, "config.toml"))
 	seedCLIStateDB(t, filepath.Join(dir, "state.db"))
-	previous := robot.GetAttentionFeed()
-	t.Cleanup(func() { robot.SetAttentionFeed(previous) })
 	wasLive := busEventsPersistedLive.Load()
 	t.Cleanup(func() { busEventsPersistedLive.Store(wasLive) })
 
@@ -1060,6 +1115,7 @@ func TestOpenDurableAttentionFeedPersistsBusAndActuationEvents(t *testing.T) {
 	if err != nil {
 		t.Fatalf("openDurableAttentionFeed: %v", err)
 	}
+	t.Cleanup(closeAttention)
 	events.DefaultBus.PublishSync(events.NewWebhookEvent(events.WebhookAgentCrashed, "durable-attention", "2", "claude", "agent crashed", nil))
 	robot.GetAttentionFeed().PublishActuation(robot.ActuationRecord{
 		Session: "durable-attention",
@@ -1104,8 +1160,6 @@ func TestDurableAttentionFeedCloseDeliversEventsEmittedJustBefore(t *testing.T) 
 	dir := t.TempDir()
 	t.Setenv("NTM_CONFIG", filepath.Join(dir, "config.toml"))
 	seedCLIStateDB(t, filepath.Join(dir, "state.db"))
-	previous := robot.GetAttentionFeed()
-	t.Cleanup(func() { robot.SetAttentionFeed(previous) })
 	wasLive := busEventsPersistedLive.Load()
 	t.Cleanup(func() { busEventsPersistedLive.Store(wasLive) })
 
@@ -1113,6 +1167,7 @@ func TestDurableAttentionFeedCloseDeliversEventsEmittedJustBefore(t *testing.T) 
 	if err != nil {
 		t.Fatalf("openDurableAttentionFeed: %v", err)
 	}
+	t.Cleanup(closeAttention)
 	events.DefaultEmitter().Emit(events.NewWebhookEvent(events.WebhookSessionEnded, "close-drain", "", "", "Session close-drain ended", nil))
 	closeAttention()
 
@@ -1141,11 +1196,9 @@ func TestPersistEmittedBusEventsStoresShortLivedCommandEvents(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("NTM_CONFIG", filepath.Join(dir, "config.toml"))
 	seedCLIStateDB(t, filepath.Join(dir, "state.db"))
-	previous := robot.GetAttentionFeed()
-	t.Cleanup(func() { robot.SetAttentionFeed(previous) })
 	wasLive := busEventsPersistedLive.Load()
 	t.Cleanup(func() { busEventsPersistedLive.Store(wasLive) })
-	if robotStateStore != nil {
+	if robotStateStore != nil || robotPersistenceFeed != nil {
 		t.Fatal("robot persistence is unexpectedly open")
 	}
 	stored := func(session string) []state.StoredAttentionEvent {
@@ -1194,10 +1247,139 @@ func TestPersistEmittedBusEventsStoresShortLivedCommandEvents(t *testing.T) {
 	if err := initializeRobotPersistence(context.Background(), false); err != nil {
 		t.Fatalf("initializeRobotPersistence: %v", err)
 	}
+	t.Cleanup(closeRobotPersistence)
 	emitAndPersist("robot-command", false)
 	closeRobotPersistence()
 	if rows := stored("robot-command"); len(rows) != 2 {
 		t.Fatalf("robot command rows = %+v, want both emitted events through its persistence feed", rows)
+	}
+}
+
+type shutdownRetryAttentionStore struct {
+	*state.Store
+	mu       sync.Mutex
+	failNext bool
+}
+
+func (s *shutdownRetryAttentionStore) AppendAttentionEvent(event *state.StoredAttentionEvent) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.failNext {
+		s.failNext = false
+		return 0, errors.New("temporary shutdown-test write failure")
+	}
+	return s.Store.AppendAttentionEvent(event)
+}
+
+func TestCloseRobotPersistenceFlushesRetryBeforeStoreClose(t *testing.T) {
+	if robotStateStore != nil || robotPersistenceFeed != nil {
+		t.Fatal("robot persistence is unexpectedly open")
+	}
+	t.Cleanup(func() {
+		closeRobotPersistence()
+		robot.SetAttentionFeed(nil)
+	})
+
+	path := filepath.Join(t.TempDir(), "state.db")
+	store := &shutdownRetryAttentionStore{Store: openFastCLIStateStore(t, path), failNext: true}
+	feedConfig := robot.DefaultAttentionFeedConfig()
+	feedConfig.HeartbeatInterval = 0
+	feedConfig.RetryInterval = time.Hour // Only shutdown should retry this write.
+	feed := robot.NewAttentionFeed(feedConfig, robot.WithAttentionStore(store))
+	robotStateStore, robotPersistenceFeed = store.Store, feed
+	robot.SetAttentionFeed(feed)
+
+	event := robot.AttentionEvent{
+		Ts: time.Now().UTC().Format(time.RFC3339Nano), Session: "shutdown-retry", Pane: 3,
+		Category: robot.EventCategoryAgent, Type: robot.EventTypeAgentIdle,
+		Source: "shutdown_test", Actionability: robot.ActionabilityInteresting, Severity: robot.SeverityInfo,
+		Summary: "agent became idle before command shutdown", DedupKey: "shutdown-retry:idle",
+	}
+	if appended := feed.Append(event); appended.Cursor != 0 {
+		t.Fatalf("failed write advertised cursor %d", appended.Cursor)
+	}
+	if stats := feed.Stats(); stats.PendingWrites != 1 {
+		t.Fatalf("failed write was not queued: %+v", stats)
+	}
+
+	closeRobotPersistence()
+	if robotStateStore != nil || robotPersistenceFeed != nil || robotRuntime != nil {
+		t.Fatal("robot persistence retained closed resources")
+	}
+	if _, err := feed.AppendDurable(event); !errors.Is(err, robot.ErrAttentionFeedStopped) {
+		t.Fatalf("closed owner still accepts writes: %v", err)
+	}
+
+	reader, err := state.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { reader.Close() })
+	rows, err := reader.GetAttentionEventsSince(0, 10)
+	if err != nil || len(rows) != 1 || rows[0].DedupKey != event.DedupKey || rows[0].SessionName != event.Session {
+		t.Fatalf("shutdown closed SQLite before retry was durable: rows=%+v err=%v", rows, err)
+	}
+}
+
+func TestCloseRobotPersistencePreservesReplacementFeed(t *testing.T) {
+	if robotStateStore != nil || robotPersistenceFeed != nil {
+		t.Fatal("robot persistence is unexpectedly open")
+	}
+	dir := t.TempDir()
+	t.Setenv("NTM_CONFIG", filepath.Join(dir, "config.toml"))
+	seedCLIStateDB(t, filepath.Join(dir, "state.db"))
+	t.Cleanup(func() {
+		closeRobotPersistence()
+		robot.SetAttentionFeed(nil)
+	})
+	if err := initializeRobotPersistence(t.Context(), false); err != nil {
+		t.Fatal(err)
+	}
+	if robotPersistenceFeed == nil || robotPersistenceFeed != robot.PeekAttentionFeed() {
+		t.Fatal("robot persistence did not retain its feed ownership")
+	}
+	ownedStore := robotStateStore
+	replacement := robot.NewAttentionFeed(robot.AttentionFeedConfig{JournalSize: 16, RetentionPeriod: time.Hour})
+	robot.SetAttentionFeed(replacement)
+
+	closeRobotPersistence()
+	closeRobotPersistence() // A repeated close must not touch the replacement.
+	if robot.PeekAttentionFeed() != replacement {
+		t.Fatal("closing robot persistence detached another owner's feed")
+	}
+	if err := ownedStore.DB().Ping(); err == nil {
+		t.Fatal("robot persistence did not close its own store")
+	}
+	if appended := replacement.Append(robot.AttentionEvent{
+		Category: robot.EventCategoryAgent, Type: robot.EventTypeAgentIdle,
+		Session: "replacement", Source: "shutdown_test", Summary: "replacement remains live",
+	}); appended.Cursor == 0 {
+		t.Fatal("closing robot persistence stopped the replacement feed")
+	}
+}
+
+func TestOpenStoreAttentionFeedClosePreservesReplacementFeed(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("NTM_CONFIG", filepath.Join(dir, "config.toml"))
+	seedCLIStateDB(t, filepath.Join(dir, "state.db"))
+	t.Cleanup(func() { robot.SetAttentionFeed(nil) })
+	_, closeAttention, err := openStoreAttentionFeed()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(closeAttention)
+	replacement := robot.NewAttentionFeed(robot.AttentionFeedConfig{JournalSize: 16, RetentionPeriod: time.Hour})
+	robot.SetAttentionFeed(replacement)
+
+	closeAttention()
+	if robot.PeekAttentionFeed() != replacement {
+		t.Fatal("closing an old store-backed feed detached its replacement")
+	}
+	if appended := replacement.Append(robot.AttentionEvent{
+		Category: robot.EventCategoryAgent, Type: robot.EventTypeAgentIdle,
+		Session: "replacement", Source: "shutdown_test", Summary: "replacement remains live",
+	}); appended.Cursor == 0 {
+		t.Fatal("closing an old store-backed feed stopped its replacement")
 	}
 }
 

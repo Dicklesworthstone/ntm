@@ -648,8 +648,8 @@ func TestCheckAttentionConditions_CursorExpired(t *testing.T) {
 	if result.OldestCursor != second.Cursor {
 		t.Fatalf("OldestCursor = %d, want %d", result.OldestCursor, second.Cursor)
 	}
-	if result.NextCursor != second.Cursor {
-		t.Fatalf("NextCursor = %d, want %d", result.NextCursor, second.Cursor)
+	if result.NextCursor != first.Cursor {
+		t.Fatalf("NextCursor = %d, want unchanged requested cursor %d", result.NextCursor, first.Cursor)
 	}
 }
 
@@ -800,20 +800,24 @@ func TestInitialAttentionWaitCursor_SkipsStaleHistoryUnlessExplicitlySupplied(t 
 		Summary:       "stale action required",
 	})
 
-	omitted := initialAttentionWaitCursor(WaitOptions{SinceCursor: 0}, true)
-	if omitted != stale.Cursor {
-		t.Fatalf("omitted cursor = %d, want current cursor %d", omitted, stale.Cursor)
+	omitted, err := initialAttentionWaitCursor(WaitOptions{SinceCursor: 0}, true)
+	if err != nil || omitted != stale.Cursor {
+		t.Fatalf("omitted cursor = %d, err=%v, want current cursor %d", omitted, err, stale.Cursor)
 	}
 	if result := checkAttentionConditions([]string{WaitConditionActionRequired}, omitted, "proj", ""); result == nil || result.Met {
 		t.Fatalf("omitted cursor should not replay stale attention, got %#v", result)
 	}
 
-	explicit := initialAttentionWaitCursor(WaitOptions{SinceCursor: 0, SinceCursorSet: true}, true)
-	if explicit != 0 {
-		t.Fatalf("explicit zero cursor = %d, want 0", explicit)
+	explicit, err := initialAttentionWaitCursor(WaitOptions{SinceCursor: 0, SinceCursorSet: true}, true)
+	if err != nil || explicit != 0 {
+		t.Fatalf("explicit zero cursor = %d, err=%v, want 0", explicit, err)
 	}
 	if result := checkAttentionConditions([]string{WaitConditionActionRequired}, explicit, "proj", ""); result == nil || !result.Met {
 		t.Fatalf("explicit zero cursor should replay history, got %#v", result)
+	}
+	sentinel, err := initialAttentionWaitCursor(WaitOptions{SinceCursor: -1, SinceCursorSet: true}, true)
+	if err != nil || sentinel != stale.Cursor {
+		t.Fatalf("start-from-now cursor = %d, err=%v, want resolved cursor %d", sentinel, err, stale.Cursor)
 	}
 }
 
@@ -1149,4 +1153,144 @@ func TestGetWaitIdleBlocksUntilBackgroundJobClearsRealTmux(t *testing.T) {
 	if code != 0 || !response.Success || len(response.Agents) != 1 || response.Agents[0].Pane != pane || response.Agents[0].State != string(StateWaiting) {
 		t.Fatalf("wait after the terminal finished = %d, %+v; want original pane idle", code, response)
 	}
+}
+
+func TestGetWaitReadFailurePreservesUnreturnedWitnesses(t *testing.T) {
+	useAttentionWaitSessionLookup(t)
+	for _, mode := range []string{"explicit", "omitted", "start_from_now"} {
+		t.Run(mode, func(t *testing.T) {
+			store, outside := openAttentionReplayReadStores(t)
+			start := appendAttentionReplayReadEvent(t, outside, attentionReplayReadEvent("before wait", ActionabilityBackground))
+			mail := AttentionEvent{
+				Session:       "proj",
+				Category:      EventCategoryMail,
+				Type:          EventTypeMailReceived,
+				Source:        "read-recovery-test",
+				Summary:       "mail witness",
+				Actionability: ActionabilityInteresting,
+				Severity:      SeverityInfo,
+			}
+			if mode == "explicit" {
+				appendAttentionReplayReadEvent(t, outside, mail)
+			}
+			hooked := &attentionReplayReadHookStore{Store: store}
+			var restore func()
+			hooked.afterPage = func(since int64, rows []state.StoredAttentionEvent) {
+				if since == -1 {
+					// Arrival after the resolved start must survive an error
+					// later in this same wait, including an explicit -1 input.
+					appendAttentionReplayReadEvent(t, outside, mail)
+					return
+				}
+				hooked.afterPage = nil
+				if since != start || len(rows) != 1 || rows[0].Summary != "mail witness" {
+					t.Fatalf("unexpected partial witness page: since=%d rows=%+v", since, rows)
+				}
+				restore = interruptAttentionReplayReads(t, store)
+			}
+			feed := NewAttentionFeed(AttentionFeedConfig{JournalSize: 100, RetentionPeriod: time.Hour}, WithAttentionStore(hooked))
+			SetAttentionFeed(feed)
+			t.Cleanup(func() { SetAttentionFeed(nil) })
+			opts := WaitOptions{
+				Session:      "proj",
+				Condition:    WaitConditionMailPending + "," + WaitConditionActionRequired,
+				Timeout:      time.Second,
+				PollInterval: time.Millisecond,
+			}
+			switch mode {
+			case "explicit":
+				opts.SinceCursor, opts.SinceCursorSet = start, true
+			case "start_from_now":
+				opts.SinceCursor, opts.SinceCursorSet = -1, true
+			}
+			response, code := GetWaitContext(t.Context(), opts)
+			wantReads := 3
+			if mode == "explicit" {
+				wantReads = 2
+			}
+			if code != 1 || response.Success || response.ErrorCode != ErrCodeInternalError || response.TimedOut ||
+				response.CursorInfo == nil || response.CursorInfo.ObservedCursor != start || response.CursorInfo.NextCursor != start ||
+				hooked.pageReads != wantReads {
+				t.Fatalf("failed wait discarded its partial witness: reads=%d code=%d response=%+v", hooked.pageReads, code, response)
+			}
+			if restore == nil {
+				t.Fatal("fixture never interrupted the later read")
+			}
+			restore()
+			action := appendAttentionReplayReadEvent(t, outside, attentionReplayReadEvent("action witness", ActionabilityActionRequired))
+			opts.SinceCursor, opts.SinceCursorSet = response.CursorInfo.NextCursor, true
+			retried, code := GetWaitContext(t.Context(), opts)
+			if code != 0 || !retried.Success || retried.WakePayload == nil ||
+				retried.CursorInfo == nil || retried.CursorInfo.NextCursor != action {
+				t.Fatalf("retry could not rebuild the earlier mail witness: code=%d response=%+v", code, retried)
+			}
+		})
+	}
+}
+
+func TestGetWaitCannotEstablishBoundaryDuringReadOutage(t *testing.T) {
+	useAttentionWaitSessionLookup(t)
+	for _, explicitNow := range []bool{false, true} {
+		t.Run(fmt.Sprintf("explicit_now=%t", explicitNow), func(t *testing.T) {
+			store, outside := openAttentionReplayReadStores(t)
+			appendAttentionReplayReadEvent(t, outside, attentionReplayReadEvent("retained history", ActionabilityActionRequired))
+			feed := NewAttentionFeed(AttentionFeedConfig{JournalSize: 100, RetentionPeriod: time.Hour}, WithAttentionStore(store))
+			SetAttentionFeed(feed)
+			t.Cleanup(func() { SetAttentionFeed(nil) })
+			restore := interruptAttentionReplayReads(t, store)
+			opts := WaitOptions{
+				Session:      "proj",
+				Condition:    WaitConditionActionRequired,
+				Timeout:      time.Second,
+				PollInterval: time.Millisecond,
+			}
+			if explicitNow {
+				opts.SinceCursor, opts.SinceCursorSet = -1, true
+			}
+			response, code := GetWaitContext(t.Context(), opts)
+			if code != 1 || response.Success || response.ErrorCode != ErrCodeInternalError || response.TimedOut ||
+				response.CursorInfo == nil || response.CursorInfo.NextCursor != -1 {
+				t.Fatalf("unread boundary was reported as established: code=%d response=%+v", code, response)
+			}
+			restore()
+		})
+	}
+}
+
+func TestGetWaitCancellationDuringAttentionBoundaryReadTakesPrecedence(t *testing.T) {
+	useAttentionWaitSessionLookup(t)
+	store := newTestAttentionStore(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	wrapped := &cancelingAttentionBoundaryStore{Store: store, cancel: cancel}
+	feed := NewAttentionFeed(AttentionFeedConfig{JournalSize: 100, RetentionPeriod: time.Hour}, WithAttentionStore(wrapped))
+	SetAttentionFeed(feed)
+	t.Cleanup(func() { SetAttentionFeed(nil) })
+	response, code := GetWaitContext(ctx, WaitOptions{
+		Session: "proj", Condition: WaitConditionActionRequired, Timeout: time.Second,
+	})
+	if code != 1 || response.Success || response.ErrorCode != "CANCELED" || wrapped.reads != 1 {
+		t.Fatalf("boundary failure masked cancellation: reads=%d code=%d response=%+v", wrapped.reads, code, response)
+	}
+}
+
+func useAttentionWaitSessionLookup(t *testing.T) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "tmux")
+	if err := os.WriteFile(path, []byte("#!/bin/sh\nif [ \"$1\" = \"has-session\" ]; then exit 0; fi\necho 'unexpected tmux command' >&2\nexit 2\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("NTM_TMUX_BINARY", path)
+}
+
+type cancelingAttentionBoundaryStore struct {
+	*state.Store
+	cancel context.CancelFunc
+	reads  int
+}
+
+func (s *cancelingAttentionBoundaryStore) ReadAttentionStreamPage(int64, int) (state.AttentionReplayWindow, []state.StoredAttentionEvent, error) {
+	s.reads++
+	s.cancel()
+	return state.AttentionReplayWindow{}, nil, fmt.Errorf("injected boundary read failure")
 }

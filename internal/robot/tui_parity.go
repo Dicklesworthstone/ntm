@@ -25,6 +25,7 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 	"github.com/Dicklesworthstone/ntm/internal/tracker"
 	"github.com/Dicklesworthstone/ntm/internal/util"
+	"github.com/Dicklesworthstone/ntm/internal/worksource"
 )
 
 // =============================================================================
@@ -542,14 +543,16 @@ type InspectAgentOptions struct {
 
 // InspectWorkOptions configures work inspection.
 type InspectWorkOptions struct {
-	BeadID string
-	Store  *state.Store `json:"-"`
+	BeadID     string
+	ProjectDir string
+	Store      *state.Store `json:"-"`
 }
 
 // InspectCoordinationOptions configures coordination inspection.
 type InspectCoordinationOptions struct {
-	AgentName string
-	Store     *state.Store `json:"-"`
+	AgentName  string
+	ProjectDir string
+	Store      *state.Store `json:"-"`
 }
 
 // InspectQuotaOptions configures quota inspection.
@@ -2274,7 +2277,59 @@ func PrintInspectAgent(opts InspectAgentOptions) error {
 	return encodeTerminalRobotOutput(output, output.RobotResponse, "robot inspect agent failed")
 }
 
-// GetInspectWork returns projection-backed work detail.
+// inspectProjectWork takes identity and lifecycle from the complete canonical
+// export. A verified queue observation for the same revision can additionally
+// attest readiness and ranking, which an open lifecycle alone cannot prove.
+func inspectProjectWork(store *state.Store, project, id string) (*InspectWorkDetail, error) {
+	section := verifiedRobotWork(store, project, adapters.MaxWorkSnapshotCandidates)
+	ctx, cancel := context.WithTimeout(context.Background(), robotWorkTimeout)
+	defer cancel()
+	policy := adapters.DefaultWorkCoordinationAdapterConfig(project).VerificationPolicy.Source
+	policy.IncludeLifecycle = true
+	source, err := worksource.Read(ctx, project, policy)
+	if err != nil {
+		return nil, err
+	}
+	issue, err := source.InspectIssue(id)
+	if err != nil || issue == nil {
+		return nil, err
+	}
+
+	now := time.Now().UTC()
+	row := state.RuntimeWork{
+		BeadID: issue.ID, Status: issue.Status, BeadType: issue.Type,
+		Priority: issue.Priority, Labels: jsonStringOrEmpty(issue.Labels), Assignee: issue.Assignee,
+		BlockedByCount: len(issue.BlockedBy), CollectedAt: now, StaleAfter: now.Add(normalizedProjectionStaleAfter),
+	}
+	title, disclosure := adapters.NormalizeDisclosureText(issue.Title)
+	row.Title, row.TitleDisclosure = title, jsonStringOrEmpty(disclosure)
+	if row.Assignee != "" {
+		row.ClaimedAt = parseRobotTimestamp(issue.UpdatedAt)
+	}
+	ready := false
+	if section.Available && section.Verification != nil && section.Verification.Source != nil &&
+		section.Verification.Source.SameSource(source.Identity) {
+		if ranked := runtimeWorkRowsForID(section, now, row.StaleAfter, id)[id]; ranked != nil {
+			row.Score, row.ScoreReason, row.UnblocksCount = ranked.Score, ranked.ScoreReason, ranked.UnblocksCount
+			ready = ranked.Status == normalizedProjectionWorkStatus && ranked.BlockedByCount == 0
+		}
+	}
+	detail := inspectWorkDetailFromRuntime(&row)
+	switch {
+	case issue.Status == "blocked" && row.BlockedByCount == 0:
+		detail.Queue = "blocked"
+		detail.Health = InspectHealth{Status: "warning", Reason: "Tracker marks this bead blocked"}
+	case issue.Status == "open" && row.BlockedByCount == 0 && !ready:
+		detail.Queue = "open"
+		detail.Health = InspectHealth{Status: "unknown", Reason: "Open in tracker; readiness has not been verified"}
+	case issue.Status != "open" && issue.Status != "in_progress" && issue.Status != "closed" && issue.Status != "blocked":
+		detail.Queue = issue.Status
+		detail.Health = InspectHealth{Status: "unknown", Reason: "Tracker lifecycle: " + issue.Status}
+	}
+	return &detail, nil
+}
+
+// GetInspectWork returns the requested project's verified work detail.
 func GetInspectWork(opts InspectWorkOptions) (*InspectWorkOutput, error) {
 	output := newInspectWorkOutput(opts.BeadID)
 	if strings.TrimSpace(opts.BeadID) == "" {
@@ -2296,22 +2351,26 @@ func GetInspectWork(opts InspectWorkOptions) (*InspectWorkOutput, error) {
 		return output, nil
 	}
 
-	work, err := store.GetRuntimeWork(strings.TrimSpace(opts.BeadID))
+	project, err := resolveNormalizedProjectDir(opts.ProjectDir)
 	if err != nil {
-		output.RobotResponse = NewErrorResponse(err, ErrCodeInternalError, "Failed to load work projection")
+		output.RobotResponse = NewErrorResponse(err, ErrCodeStaleWorkCoordination, "Check the project selected for work inspection")
 		return output, nil
 	}
-	if work == nil {
+	detail, err := inspectProjectWork(store, project, strings.TrimSpace(opts.BeadID))
+	if err != nil {
+		output.RobotResponse = NewErrorResponse(err, ErrCodeStaleWorkCoordination, "Check the selected project's canonical Beads export and work-source policy")
+		return output, nil
+	}
+	if detail == nil {
 		output.RobotResponse = NewErrorResponse(
-			fmt.Errorf("work item '%s' not found in runtime projection", strings.TrimSpace(opts.BeadID)),
-			ErrCodeInvalidFlag,
-			"Use ntm --robot-snapshot to list projected bead ids for drill-down",
+			fmt.Errorf("bead %q was absent from the verified tracker for %s", opts.BeadID, project),
+			ErrCodeBeadNotFound, "Check the bead ID and selected project",
 		)
 		return output, nil
 	}
 
-	output.BeadID = strings.TrimSpace(work.BeadID)
-	output.Detail = inspectWorkDetailFromRuntime(work)
+	output.BeadID = detail.ID
+	output.Detail = *detail
 	sourceRows, _ := store.GetAllSourceHealth()
 	output.Diagnostics = buildWorkDiagnostics(output.Detail, sourceRows)
 
@@ -2322,7 +2381,11 @@ func GetInspectWork(opts InspectWorkOptions) (*InspectWorkOutput, error) {
 	}
 	switch output.Detail.Queue {
 	case "blocked":
-		notes = append(notes, fmt.Sprintf("Blocked by %d upstream issue(s)", output.Detail.BlockedByCount))
+		if output.Detail.BlockedByCount > 0 {
+			notes = append(notes, fmt.Sprintf("Blocked by %d upstream issue(s)", output.Detail.BlockedByCount))
+		} else {
+			notes = append(notes, "Tracker marks this bead blocked")
+		}
 	case "in_progress":
 		if output.Detail.Assignee != "" {
 			notes = append(notes, fmt.Sprintf("Assigned to %s", output.Detail.Assignee))
@@ -2370,7 +2433,12 @@ func GetInspectCoordination(opts InspectCoordinationOptions) (*InspectCoordinati
 		return output, nil
 	}
 
-	coord, err := store.GetRuntimeCoordination(strings.TrimSpace(opts.AgentName))
+	projectDir, err := resolveNormalizedProjectDir(opts.ProjectDir)
+	if err != nil {
+		output.RobotResponse = NewErrorResponse(err, ErrCodeInternalError, "Failed to resolve coordination project")
+		return output, nil
+	}
+	coord, err := store.GetRuntimeCoordination(projectDir, strings.TrimSpace(opts.AgentName))
 	if err != nil {
 		output.RobotResponse = NewErrorResponse(err, ErrCodeInternalError, "Failed to load coordination projection")
 		return output, nil
@@ -2384,7 +2452,7 @@ func GetInspectCoordination(opts InspectCoordinationOptions) (*InspectCoordinati
 		return output, nil
 	}
 
-	handoff, handoffErr := store.GetRuntimeHandoff()
+	handoff, handoffErr := store.GetRuntimeHandoffForProject(canonicalAttentionProject(projectDir))
 	if handoffErr != nil {
 		output.RobotResponse = NewErrorResponse(handoffErr, ErrCodeInternalError, "Failed to load runtime handoff projection")
 		return output, nil

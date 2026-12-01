@@ -406,7 +406,7 @@ func (s *Server) handleRenewReservation(w http.ResponseWriter, r *http.Request) 
 	idStr := chi.URLParam(r, "id")
 
 	reservationID, err := strconv.Atoi(idStr)
-	if err != nil {
+	if err != nil || reservationID <= 0 {
 		writeErrorResponse(w, http.StatusBadRequest, ErrCodeBadRequest, "invalid reservation ID", nil, reqID)
 		return
 	}
@@ -419,6 +419,11 @@ func (s *Server) handleRenewReservation(w http.ResponseWriter, r *http.Request) 
 
 	if req.AgentName == "" {
 		writeErrorResponse(w, http.StatusBadRequest, ErrCodeBadRequest, "agent_name is required", nil, reqID)
+		return
+	}
+
+	if req.ExtendSeconds < 0 || req.ExtendSeconds > agentmail.MaxReservationExtensionSeconds {
+		writeErrorResponse(w, http.StatusBadRequest, ErrCodeBadRequest, fmt.Sprintf("extend_seconds must be between 0 and %d (0 uses the default)", agentmail.MaxReservationExtensionSeconds), nil, reqID)
 		return
 	}
 
@@ -442,21 +447,9 @@ func (s *Server) handleRenewReservation(w http.ResponseWriter, r *http.Request) 
 		extendSeconds = 1800 // Default 30 minutes
 	}
 
-	result, err := client.RenewReservationsWithOptions(ctx, agentmail.RenewReservationsOptions{
-		ProjectKey:     projectKey,
-		AgentName:      req.AgentName,
-		ExtendSeconds:  extendSeconds,
-		ReservationIDs: []int{reservationID},
-	})
+	result, err := client.RenewOwnedReservations(ctx, projectKey, req.AgentName, extendSeconds, reservationID)
 	if err != nil {
 		writeAgentMailReservationError(w, reqID, err, "renewing reservations is not supported by the configured Agent Mail server")
-		return
-	}
-	if result == nil {
-		result = &agentmail.RenewReservationsResult{}
-	}
-	if result.Renewed == 0 {
-		writeErrorResponse(w, http.StatusNotFound, ErrCodeNotFound, "reservation not found", nil, reqID)
 		return
 	}
 

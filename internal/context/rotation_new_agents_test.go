@@ -688,6 +688,7 @@ case "$1" in
   split-window) printf '%%99\n' ;;
   display-message)
     case "$*" in
+      *'#{socket_path}'*) printf '%s\t4242\trotation-fixture\t%s\n' "$ROTATION_TMUX_LOG.socket" "$target" ;;
       *'#{@ntm_rotation_token}'*) printf '['; if [ -f "$token_file" ]; then cat "$token_file"; fi; printf ']\n' ;;
       *'#{pane_current_path}'*) printf '%s\n' "$ROTATION_PREDECESSOR_CWD" ;;
       *) printf '0\n' ;;

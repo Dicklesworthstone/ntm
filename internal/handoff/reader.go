@@ -168,13 +168,18 @@ func (r *Reader) FindLatestAny() (*Handoff, string, error) {
 	var newest *Handoff
 	var newestPath string
 	var newestTime time.Time
+	var readErr error
 
 	for _, e := range entries {
 		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
 			continue
 		}
 		h, path, err := r.FindLatest(e.Name())
-		if err != nil || h == nil {
+		if err != nil {
+			readErr = err
+			continue
+		}
+		if h == nil {
 			continue
 		}
 
@@ -192,12 +197,13 @@ func (r *Reader) FindLatestAny() (*Handoff, string, error) {
 		}
 	}
 
-	if newest != nil {
-		r.logger.Debug("found latest handoff across all",
-			"path", newestPath,
-			"session", newest.Session,
-		)
+	if newest == nil {
+		return nil, "", readErr
 	}
+	r.logger.Debug("found latest handoff across all",
+		"path", newestPath,
+		"session", newest.Session,
+	)
 
 	return newest, newestPath, nil
 }

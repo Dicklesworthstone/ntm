@@ -642,13 +642,22 @@ func newMailStub(t *testing.T, inbox []agentmail.InboxMessage) *mailStub {
 				"conflicts": []map[string]interface{}{},
 			})
 		case "renew_file_reservations":
-			stub.renewCalls = append(stub.renewCalls, renewCall{
+			call := renewCall{
 				Agent:         toString(args["agent_name"]),
 				Project:       toString(args["project_key"]),
 				ExtendSeconds: toInt(args["extend_seconds"]),
 				Paths:         toStringSlice(args["paths"]),
 				IDs:           toIntSlice(args["file_reservation_ids"]),
-			})
+			}
+			stub.renewCalls = append(stub.renewCalls, call)
+			for i := range stub.reservations {
+				row := &stub.reservations[i]
+				for _, id := range call.IDs {
+					if row.ID == id && row.AgentName == call.Agent && stub.renewResult.Renewed > 0 {
+						row.ExpiresTS.Time = row.ExpiresTS.Add(time.Duration(call.ExtendSeconds) * time.Second)
+					}
+				}
+			}
 			writeResponse(stub.renewResult)
 		case "force_release_file_reservation":
 			stub.forceReleaseCalls = append(stub.forceReleaseCalls, forceReleaseCall{
@@ -2160,9 +2169,11 @@ func TestMailReadWithAllSkipsAlreadyReadMessages(t *testing.T) {
 
 func TestMailAckWithAllSkipsMessagesWithoutAckRequirement(t *testing.T) {
 	isolateOverseerSessionProbe(t)
+	readAt := &agentmail.FlexTime{Time: time.Now()}
 	inbox := []agentmail.InboxMessage{
 		{ID: 1, From: "BlueBear", Importance: "urgent", CreatedTS: agentmail.FlexTime{Time: time.Now()}},
-		{ID: 2, From: "BlueBear", Importance: "normal", CreatedTS: agentmail.FlexTime{Time: time.Now()}, AckRequired: true},
+		{ID: 2, From: "BlueBear", Importance: "normal", CreatedTS: agentmail.FlexTime{Time: time.Now()}, AckRequired: true, ReadAt: readAt},
+		{ID: 3, From: "BlueBear", Importance: "urgent", AckRequired: true, ReadAt: readAt, AcknowledgedAt: readAt},
 	}
 	stub := newMailStub(t, inbox)
 	defer stub.Close()
@@ -2240,6 +2251,82 @@ func TestRunUnlockErrorsOnZeroSpecificRelease(t *testing.T) {
 	}
 }
 
+func TestUnlockPathReceiptVerifiesOwnershipAndIdempotence(t *testing.T) {
+	resetFlags()
+	isolateSessionAgentStorage(t)
+	isolateOverseerSessionProbe(t)
+	const session, agent = "unlock-receipt", "BlueLake"
+	project := GetProjectRoot()
+	saveSessionAgentForTest(t, session, project, agent)
+	stub := newMailStub(t, nil)
+	defer stub.Close()
+	t.Setenv("AGENT_MAIL_URL", stub.server.URL+"/")
+	jsonOutput = true
+	t.Cleanup(func() { jsonOutput = false })
+
+	lease := func(id int, owner, path string) agentmail.FileReservation {
+		return agentmail.FileReservation{
+			ID: id, ProjectID: 1, AgentName: owner, PathPattern: path,
+			ExpiresTS: agentmail.FlexTime{Time: time.Now().Add(time.Hour)},
+		}
+	}
+	unlock := func(paths ...string) (UnlockResult, error) {
+		t.Helper()
+		cmd := newUnlockCmd()
+		cmd.SilenceErrors, cmd.SilenceUsage = true, true
+		cmd.SetArgs(append([]string{session, "--pane=2", "--task-id=bd-123"}, paths...))
+		out, err := captureStdout(t, func() error { return cmd.ExecuteContext(t.Context()) })
+		var result UnlockResult
+		if decodeErr := json.Unmarshal([]byte(out), &result); decodeErr != nil || result.Receipt == nil {
+			t.Fatalf("unlock receipt: %v, output %q, command error %v", decodeErr, out, err)
+		}
+		return result, err
+	}
+	stub.reservations = []agentmail.FileReservation{lease(10, agent, "./pkg/a.go"), lease(11, "RedOak", "pkg/b.go")}
+	result, err := unlock("./pkg/a.go", filepath.Join(project, "pkg", "b.go"))
+	if err == nil || result.Success || result.Receipt.Conflict == nil || result.Receipt.Conflict.Owner != "RedOak" ||
+		result.Receipt.Conflict.Path != "pkg/b.go" || len(stub.releaseCalls) != 0 {
+		t.Fatalf("conflicting batch: result=%+v receipt=%+v calls=%v err=%v", result, result.Receipt, stub.releaseCalls, err)
+	}
+
+	result, err = unlock(filepath.Join(project, "pkg", "a.go"), "already-gone.go")
+	if err != nil || !result.Success || !result.Receipt.Released || result.Receipt.ReleaseCount != 1 ||
+		result.Receipt.Pane != 2 || result.Receipt.TaskID != "bd-123" || len(stub.releaseCalls) != 1 ||
+		!slices.Equal(stub.releaseCalls[0].IDs, []int{10}) || len(stub.releaseCalls[0].Paths) != 0 {
+		t.Fatalf("release: result=%+v receipt=%+v calls=%v err=%v", result, result.Receipt, stub.releaseCalls, err)
+	}
+	result, err = unlock("pkg/a.go", "already-gone.go")
+	if err != nil || !result.Success || result.Receipt.Released || !result.Receipt.AlreadyReleased ||
+		result.Receipt.ReleaseCount != 0 || len(stub.releaseCalls) != 1 || len(stub.reservations) != 1 || stub.reservations[0].ID != 11 {
+		t.Fatalf("retry: result=%+v receipt=%+v calls=%v leases=%+v err=%v", result, result.Receipt, stub.releaseCalls, stub.reservations, err)
+	}
+
+	for _, invalid := range []string{"../escape.go", "pkg/../a.go", project, filepath.Join(filepath.Dir(project), "outside.go")} {
+		result, err = unlock(invalid)
+		if err == nil || result.Success || result.Receipt.AlreadyReleased || len(stub.releaseCalls) != 1 {
+			t.Fatalf("invalid pattern %q: result=%+v receipt=%+v err=%v", invalid, result, result.Receipt, err)
+		}
+	}
+
+	// A positive aggregate count cannot attest that every requested path
+	// was released. Preserve the count and report the remaining owner.
+	stub.keepOnRelease = true
+	stub.reservations = []agentmail.FileReservation{lease(12, agent, "pkg/c.go"), lease(13, agent, "pkg/d.go")}
+	result, err = unlock("pkg/c.go", "pkg/d.go")
+	if err == nil || result.Success || result.Receipt.Released || result.Receipt.AlreadyReleased ||
+		result.Receipt.ReleaseCount != 1 || result.Receipt.Conflict == nil || result.Receipt.Conflict.Reason != "still_reserved" {
+		t.Fatalf("incomplete release: result=%+v receipt=%+v err=%v", result, result.Receipt, err)
+	}
+}
+
+func renewTestLease(id int, agent string) agentmail.FileReservation {
+	now := time.Now().UTC().Truncate(time.Second)
+	return agentmail.FileReservation{
+		ID: id, AgentName: agent, ProjectID: 1, PathPattern: fmt.Sprintf("src/%d.go", id), Exclusive: true,
+		CreatedTS: agentmail.FlexTime{Time: now.Add(-time.Hour)}, ExpiresTS: agentmail.FlexTime{Time: now.Add(time.Hour)},
+	}
+}
+
 func TestRunRenewLocksUsesProjectRootFromSubdir(t *testing.T) {
 	resetFlags()
 	isolateSessionAgentStorage(t)
@@ -2252,6 +2339,7 @@ func TestRunRenewLocksUsesProjectRootFromSubdir(t *testing.T) {
 
 	stub := newMailStub(t, nil)
 	stub.renewResult = agentmail.RenewReservationsResult{Renewed: 2}
+	stub.reservations = []agentmail.FileReservation{renewTestLease(10, agentName), renewTestLease(11, "OtherAgent"), renewTestLease(12, agentName)}
 	defer stub.Close()
 
 	t.Setenv("AGENT_MAIL_URL", stub.server.URL+"/")
@@ -2262,6 +2350,10 @@ func TestRunRenewLocksUsesProjectRootFromSubdir(t *testing.T) {
 	}
 	if len(stub.renewCalls) != 1 {
 		t.Fatalf("expected one renew call, got %d", len(stub.renewCalls))
+	}
+	call := stub.renewCalls[0]
+	if len(call.IDs) != 2 || call.IDs[0] != 10 || call.IDs[1] != 12 || call.Agent != agentName || len(call.Paths) != 0 || call.ExtendSeconds != 1800 {
+		t.Fatalf("renew must select only the session's observed grants: %+v", call)
 	}
 	if stub.renewCalls[0].Project != projectKey {
 		t.Fatalf("expected renew project %q, got %q", projectKey, stub.renewCalls[0].Project)
@@ -3123,6 +3215,7 @@ func TestRunRenewLocksUsesSessionProjectDir(t *testing.T) {
 	saveSessionAgentForTest(t, session, projectKey, agentName)
 
 	stub := newMailStub(t, nil)
+	stub.reservations = []agentmail.FileReservation{renewTestLease(14, agentName), renewTestLease(15, agentName)}
 	defer stub.Close()
 
 	oldCfg := cfg
@@ -3132,11 +3225,16 @@ func TestRunRenewLocksUsesSessionProjectDir(t *testing.T) {
 	t.Setenv("AGENT_MAIL_URL", stub.server.URL+"/")
 	t.Chdir(canonicalTempDir(t))
 
-	if err := runRenewLocks(t.Context(), session, 30); err != nil {
+	cmd := newLocksRenewCmd()
+	cmd.SetArgs([]string{session, "--id", "14", "--extend", "30"})
+	if err := cmd.ExecuteContext(t.Context()); err != nil {
 		t.Fatalf("runRenewLocks: %v", err)
 	}
 	if len(stub.renewCalls) != 1 {
 		t.Fatalf("expected one renew call, got %d", len(stub.renewCalls))
+	}
+	if !slices.Equal(stub.renewCalls[0].IDs, []int{14}) {
+		t.Fatalf("--id renewed other grants: %+v", stub.renewCalls[0])
 	}
 	if got := stub.renewCalls[0].Project; got != projectKey {
 		t.Fatalf("expected renew project %q, got %q", projectKey, got)

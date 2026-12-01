@@ -80,6 +80,21 @@ func TestReservationPathsForBeadDeclaredButEmptyFailsClosed(t *testing.T) {
 	}
 }
 
+func TestReservationPathsForAssignmentDoesNotWidenOwnedPatterns(t *testing.T) {
+	owned := []string{
+		".github/workflows/check.yml",
+		"internal/cli/*.go",
+		"assets/v1.5/templates/page.html",
+		"templates/partials/header.*.html",
+		"configs/env/.env-local",
+	}
+	description := "Read outside/input.md.\n\n## Owned outputs\n- `" + strings.Join(owned, "`\n- `") + "`"
+	got, err := ReservationPathsForAssignment("Edit owned files", description)
+	if err != nil || !reflect.DeepEqual(sortedPaths(got), sortedPaths(owned)) {
+		t.Fatalf("reservation scope = %v, %v; want exactly %v", got, err, owned)
+	}
+}
+
 func TestExtractFilePathsBacktickedAndNoFilenamePrefixGlobs(t *testing.T) {
 	got := ExtractFilePaths("", "Read README.md and docs/research-status.md, then edit `docs/specification/work/inventory.md` and `.github/ci.yml`.")
 	for _, want := range []string{"README.md", "docs/research-status.md", "docs/specification/work/inventory.md", ".github/ci.yml"} {

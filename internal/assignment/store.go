@@ -127,6 +127,7 @@ type Assignment struct {
 	PendingPrompt            string               `json:"pending_prompt,omitempty"`
 	DispatchAttempts         int                  `json:"dispatch_attempts,omitempty"`
 	DispatchStartedAt        *time.Time           `json:"dispatch_started_at,omitempty"`
+	DispatchMailThread       string               `json:"dispatch_mail_thread,omitempty"` // Empty for pane dispatches and older, unidentified sends.
 	DispatchedAt             *time.Time           `json:"dispatched_at,omitempty"`
 	DispatchReceiptID        string               `json:"dispatch_receipt_id,omitempty"`
 	DispatchDuration         time.Duration        `json:"dispatch_duration,omitempty"`

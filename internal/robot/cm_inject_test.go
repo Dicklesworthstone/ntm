@@ -435,7 +435,7 @@ func TestCMFallbackPreservesParentDeadlineAndCancellation(t *testing.T) {
 			message, info := InjectCMRules(ctx, "task", "original message", cfg)
 			_, usedCLI := os.Stat(marker)
 			if mode == "short-parent-deadline" {
-				if info.Source != "cli" || info.FallbackReason == "" || info.SkippedReason != "" || !strings.Contains(message, "bounded fallback") || usedCLI != nil || ctx.Err() != nil || info.outcome != nil {
+				if info.Source != "cli" || info.FallbackReason == "" || info.SkippedReason != "" || !strings.Contains(message, "bounded fallback") || usedCLI != nil || ctx.Err() != nil || info.outcome == nil {
 					t.Fatalf("parent deadline left no valid CLI fallback: info=%+v message=%q CLI=%v ctx=%v", info, message, usedCLI, ctx.Err())
 				}
 			} else if info.FallbackReason != "" || info.SkippedReason == "" || message != "original message" || !os.IsNotExist(usedCLI) {
@@ -487,6 +487,7 @@ func TestDiscoverCMDaemonClient(t *testing.T) {
 // --- outcome feedback ---
 
 type outcomeCall struct {
+	Workspace string   `json:"workspace"`
 	SessionID string   `json:"sessionId"`
 	Outcome   string   `json:"outcome"`
 	RulesUsed []string `json:"rulesUsed"`
@@ -845,6 +846,11 @@ exec /bin/sh -c "$command"
 `
 				const cli = `#!/bin/sh
 set -eu
+if [ "$1" = outcome ]; then
+  printf '%s\n' "$@" >> "$NTM_CM_SCOPE_ROOT/cm-outcome-argv"
+  printf '%s\n' '{"command":"outcome","success":true,"data":{"applied":1}}'
+  exit 0
+fi
 printf '%s\n' "$@" > "$NTM_CM_SCOPE_ROOT/cm-argv"
 if [ "$NTM_CM_SCOPE_MODE" = fallback-error ]; then printf 'memory index unavailable\n' >&2; exit 1; fi
 if [ "$1" = context ] && [ "$2" = --json ] && [ "$3" = "--workspace=$NTM_CM_SCOPE_TARGET" ] && [ "$4" = -- ]; then
@@ -945,7 +951,7 @@ func TestSendMemoryTargetScopeHelper(t *testing.T) {
 		"cm_outcome": func(t *testing.T, w http.ResponseWriter, id any, args json.RawMessage) {
 			outcomes.Add(1)
 			var report outcomeCall
-			if err := json.Unmarshal(args, &report); err != nil || report.SessionID != "target" || len(report.RulesUsed) != 1 || report.RulesUsed[0] != "target-rule" {
+			if err := json.Unmarshal(args, &report); err != nil || report.SessionID != "target" || report.Workspace != target || len(report.RulesUsed) != 1 || report.RulesUsed[0] != "target-rule" {
 				t.Errorf("feedback lost retrieval identity: %s (%v)", args, err)
 			}
 			cmWriteToolText(t, w, id, map[string]bool{"recorded": true})
@@ -967,8 +973,11 @@ func TestSendMemoryTargetScopeHelper(t *testing.T) {
 		tmux.DefaultClient.Remote = "test-host"
 	}
 	mem := DefaultCMInjectConfig()
-	// Stale caller defaults must never override observed send targets.
-	mem.ProjectDir, mem.Workspace = caller, caller
+	// The real CLI leaves scope unset; stale embedder defaults must also
+	// give way to the target observed when retrieving rules.
+	if mode != "daemon" {
+		mem.ProjectDir, mem.Workspace = caller, caller
+	}
 	mem.CLIBinary = filepath.Join(root, "cm")
 	mem.Enabled = mode != "disabled"
 	if mode == "daemon-timeout" {
@@ -994,6 +1003,14 @@ func TestSendMemoryTargetScopeHelper(t *testing.T) {
 	}
 	payload, _ := os.ReadFile(filepath.Join(root, "payload"))
 	argv, _ := os.ReadFile(filepath.Join(root, "cm-argv"))
+	cliOutcome, _ := os.ReadFile(filepath.Join(root, "cm-outcome-argv"))
+	wantCLIOutcome := ""
+	if tracked && (mode == "cli" || mode == "daemon-error" || mode == "daemon-timeout" || mode == "daemon-malformed") {
+		wantCLIOutcome = "outcome\n--json\n--workspace=" + target + "\n--session=target\n--text=ntm robot send: acknowledgment confirmed\n--\nsuccess\ntarget-rule\n"
+	}
+	if string(cliOutcome) != wantCLIOutcome {
+		t.Fatalf("CLI outcome = %q, want %q", cliOutcome, wantCLIOutcome)
+	}
 	if wrongQueries.Load() != 0 || strings.Contains(string(payload), "CALLER_PROJECT_RULE") {
 		t.Fatalf("memory crossed target scope: wrong queries=%d payload=%s", wrongQueries.Load(), payload)
 	}

@@ -180,3 +180,22 @@ func (s *Store) GetRuntimeHandoffByScope(sessionName, workingDir string) (*Runti
 	}
 	return handoff, nil
 }
+
+func TestProjectHandoffReadCannotSelectUnattributedLegacyRow(t *testing.T) {
+	t.Parallel()
+	store := openMigratedStore(t)
+	now := time.Now().UTC()
+	if err := store.UpsertRuntimeHandoff(&RuntimeHandoff{
+		SessionName: "legacy", Goal: "unattributed", CollectedAt: now, StaleAfter: now.Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, project := range []string{"", ".", t.TempDir()} {
+		if row, err := store.GetRuntimeHandoffForProject(project); err != nil || row != nil {
+			t.Fatalf("handoff for project %q = %+v, err %v", project, row, err)
+		}
+	}
+	if row, err := store.GetRuntimeHandoff(); err != nil || row == nil || row.Goal != "unattributed" {
+		t.Fatalf("legacy unscoped read = %+v, err %v", row, err)
+	}
+}

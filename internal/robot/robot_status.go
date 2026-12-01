@@ -307,11 +307,14 @@ func ComputeProgress(beads *bv.BeadsSummary) *ProgressSummary {
 
 // GetStatusWithOptions collects status and applies pagination to sessions.
 func GetStatusWithOptions(opts PaginationOptions) (*StatusOutput, error) {
-	wd := strings.TrimSpace(opts.ProjectDir)
-	if wd == "" {
-		wd = mustGetwd()
+	projectDir, err := resolveNormalizedProjectDir(opts.ProjectDir)
+	if err != nil {
+		output := newStatusOutput(nil)
+		output.RobotResponse = NewErrorResponse(err, ErrCodeInternalError, "Could not resolve the status project")
+		return output, nil
 	}
-	cfg, err := config.LoadMerged(wd, config.DefaultPath())
+	opts.ProjectDir = projectDir
+	cfg, err := config.LoadMerged(projectDir, config.DefaultPath())
 	if err != nil {
 		cfg = config.Default()
 	}
@@ -323,7 +326,7 @@ func GetStatusWithOptions(opts PaginationOptions) (*StatusOutput, error) {
 		}
 	}
 
-	return buildLiveStatus(wd, cfg, opts)
+	return buildLiveStatus(projectDir, cfg, opts)
 }
 
 func newStatusOutput(cfg *config.Config) *StatusOutput {
@@ -392,11 +395,15 @@ func buildProjectionBackedStatus(store *state.Store, cfg *config.Config, opts Pa
 		agentsBySession[sess.Name] = agents
 	}
 
-	coordinationRows, err := store.ListFreshRuntimeCoordination("")
+	projectDir, err := resolveNormalizedProjectDir(opts.ProjectDir)
+	if err != nil {
+		return nil, fmt.Errorf("status project: %w", err)
+	}
+	coordinationRows, err := store.ListFreshRuntimeCoordination(projectDir, "")
 	if err != nil {
 		return nil, fmt.Errorf("status coordination: %w", err)
 	}
-	handoffRow, err := store.GetRuntimeHandoff()
+	handoffRow, err := store.GetRuntimeHandoffForProject(canonicalAttentionProject(projectDir))
 	if err != nil {
 		return nil, fmt.Errorf("status handoff: %w", err)
 	}
@@ -437,10 +444,6 @@ func buildProjectionBackedStatus(store *state.Store, cfg *config.Config, opts Pa
 	// Work counts come only from a source-verified observation; unverifiable
 	// work reports none (GH #283). A failing work source is already named in
 	// the source-health rows the refresh records.
-	projectDir, err := resolveNormalizedProjectDir(opts.ProjectDir)
-	if err != nil {
-		return nil, fmt.Errorf("status work: %w", err)
-	}
 	work := verifiedRobotWork(store, projectDir, 0)
 	if work.Available {
 		output.Summary.ReadyWork = work.Summary.Ready
@@ -463,17 +466,30 @@ func buildProjectionBackedStatus(store *state.Store, cfg *config.Config, opts Pa
 	return output, nil
 }
 
-func buildLiveStatus(projectDir string, cfg *config.Config, opts PaginationOptions) (*StatusOutput, error) {
+func buildLiveStatus(resolvedProjectDir string, cfg *config.Config, opts PaginationOptions) (*StatusOutput, error) {
 	output := newStatusOutput(cfg)
 
-	resolvedProjectDir, err := resolveNormalizedProjectDir(projectDir)
-	if err != nil {
-		return output, nil
+	// Inventory and project signals are independent. Give the tracker and local
+	// handoff their collection window even when the tmux socket is inaccessible.
+	aggregator := adapters.NewSignalAggregator(0)
+	aggregator.RegisterAdapter(adapters.NewWorkCoordinationAdapter(
+		adapters.DefaultWorkCoordinationAdapterConfig(resolvedProjectDir),
+	))
+	type signalResult struct {
+		signals *adapters.AggregatedSignals
+		err     error
 	}
+	signalDone := make(chan signalResult, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), statusLiveCollectionLimit)
+		defer cancel()
+		signals, err := aggregator.Collect(ctx)
+		signalDone <- signalResult{signals: signals, err: err}
+	}()
 
-	snapshot, err := collectNormalizedTmuxProjection(opts.Store, resolvedProjectDir, normalizedProjectionStaleAfter)
-	if err != nil {
-		return output, nil
+	snapshot, inventoryErr := collectNormalizedTmuxProjection(opts.Store, resolvedProjectDir, normalizedProjectionStaleAfter)
+	if inventoryErr != nil {
+		snapshot = &NormalizedSnapshot{}
 	}
 
 	for _, sess := range snapshot.Sessions {
@@ -502,14 +518,8 @@ func buildLiveStatus(projectDir string, cfg *config.Config, opts PaginationOptio
 		output.Summary.MailUnread += agent.PendingMail
 	}
 
-	aggregator := adapters.NewSignalAggregator(0)
-	aggregator.RegisterAdapter(adapters.NewWorkCoordinationAdapter(
-		adapters.DefaultWorkCoordinationAdapterConfig(resolvedProjectDir),
-	))
-	collectCtx, cancel := context.WithTimeout(context.Background(), statusLiveCollectionLimit)
-	defer cancel()
-
-	signals, err := aggregator.Collect(collectCtx)
+	result := <-signalDone
+	signals, err := result.signals, result.err
 	if err == nil && signals != nil {
 		if signals.Work != nil {
 			if signals.Work.Summary != nil {
@@ -536,7 +546,11 @@ func buildLiveStatus(projectDir string, cfg *config.Config, opts PaginationOptio
 		output.DegradedSources = append(output.DegradedSources, "work")
 		output.DegradedSources = append(output.DegradedSources, "coordination")
 	}
-	applyStatusTmuxCaptureFailures(output, snapshot.Agents)
+	if inventoryErr != nil {
+		markStatusTmuxDegraded(output, false, "tmux inventory unavailable", inventoryErr.Error())
+	} else {
+		applyStatusTmuxCaptureFailures(output, snapshot.Agents)
+	}
 
 	if output.Summary.MailUrgent == 0 && output.Summary.MailUnread > 0 {
 		output.Summary.MailUrgent = 0
@@ -559,9 +573,12 @@ func applyStatusTmuxCaptureFailures(output *StatusOutput, agents []state.Runtime
 			failures = append(failures, fmt.Sprintf("%s: %s", agent.Pane, err))
 		}
 	}
-	if len(failures) == 0 {
-		return
+	if len(failures) > 0 {
+		markStatusTmuxDegraded(output, true, "pane capture failed", strings.Join(failures, "; "))
 	}
+}
+
+func markStatusTmuxDegraded(output *StatusOutput, available bool, reason, detail string) {
 	if output.Sources == nil {
 		output.Sources = &adapters.SourceHealthSection{Sources: make(map[string]adapters.SourceInfo)}
 	}
@@ -570,11 +587,15 @@ func applyStatusTmuxCaptureFailures(output *StatusOutput, agents []state.Runtime
 	}
 	info := output.Sources.Sources["tmux"]
 	info.Name = "tmux"
-	info.Available = true
+	info.Available = available
 	info.Fresh = false
 	info.Degraded = true
-	info.DegradedReason = "pane capture failed"
-	info.LastError = strings.Join(failures, "; ")
+	info.ReasonCode = adapters.ReasonHealthSourceUnavailable
+	if available {
+		info.ReasonCode = adapters.ReasonHealthSourceDegraded
+	}
+	info.DegradedReason = reason
+	info.LastError = detail
 	info.DegradedSince = time.Now().UTC().Format(time.RFC3339Nano)
 	output.Sources.Sources["tmux"] = info
 	output.Sources.Degraded = uniqueSortedStrings(append(output.Sources.Degraded, "tmux"))

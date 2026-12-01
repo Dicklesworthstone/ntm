@@ -100,6 +100,11 @@ type WorkGraph struct {
 
 // CoordinationSection normalizes mail, reservation, conflict, and handoff state.
 type CoordinationSection struct {
+	// Scope and completeness of the local handoff file read are independent of Agent Mail.
+	ProjectDir     string `json:"-"`
+	HandoffSession string `json:"-"`
+	HandoffRead    bool   `json:"-"`
+
 	Mail         *MailSummary          `json:"mail,omitempty"`
 	Threads      *ThreadsSummary       `json:"threads,omitempty"`
 	Reservations *ReservationsSummary  `json:"reservations,omitempty"`
@@ -138,6 +143,12 @@ type AgentMailStats struct {
 	LatestSubjectDisclosure *DisclosureMetadata `json:"latest_subject_disclosure,omitempty"`
 	LatestPreview           string              `json:"latest_preview,omitempty"`
 	LatestPreviewDisclosure *DisclosureMetadata `json:"latest_preview_disclosure,omitempty"`
+
+	// Message membership lets attention distinguish new mail at the same
+	// count. Decimal strings preserve exact IDs through generic JSON details;
+	// these collection signals are not part of the public count summary.
+	PendingMessageIDs []string `json:"-"`
+	UrgentMessageIDs  []string `json:"-"`
 }
 
 // ThreadsSummary captures recent message thread activity.
@@ -218,6 +229,9 @@ type WorkInputs struct {
 
 // CoordinationInputs supplies raw coordination data to NormalizeCoordination.
 type CoordinationInputs struct {
+	ProjectDir                string
+	HandoffSession            string
+	HandoffRead               bool
 	InboxByAgent              map[string][]agentmail.InboxMessage
 	MailComplete              bool `json:"-"`
 	MailScopeRestricted       bool `json:"-"`
@@ -423,11 +437,15 @@ func (a *WorkCoordinationAdapter) collectCoordination(ctx context.Context, now t
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	h, handoffErr := latestHandoff(a.config.ProjectDir, a.config.SessionName)
 	inputs := CoordinationInputs{
+		ProjectDir:     a.config.ProjectDir,
+		HandoffSession: strings.TrimSpace(a.config.SessionName),
+		HandoffRead:    handoffErr == nil,
 		// Scoped to the configured project, not the process working directory:
 		// this adapter runs wherever the caller happens to be.
 		FileConflicts:             tracker.ConflictsForProject(a.config.ProjectDir, a.config.ConflictWindow),
-		Handoff:                   latestHandoff(a.config.ProjectDir, a.config.SessionName),
+		Handoff:                   h,
 		ThreadStaleAfter:          a.config.ThreadStaleAfter,
 		ReservationExpiringWithin: a.config.ReservationExpiringWithin,
 		MailBacklogThreshold:      a.config.MailBacklogThreshold,
@@ -651,6 +669,9 @@ func NormalizeWork(inputs WorkInputs) *WorkSection {
 // NormalizeCoordination converts coordination inputs into a shared projection section.
 func NormalizeCoordination(inputs CoordinationInputs) *CoordinationSection {
 	section := NewCoordinationSection()
+	section.ProjectDir = inputs.ProjectDir
+	section.HandoffSession = inputs.HandoffSession
+	section.HandoffRead = inputs.HandoffRead
 	section.MailComplete = inputs.MailComplete
 	section.MailScopeRestricted = inputs.MailScopeRestricted
 	section.ReservationsComplete = inputs.ReservationsComplete
@@ -719,11 +740,25 @@ func summarizeMail(inboxByAgent map[string][]agentmail.InboxMessage, now time.Ti
 
 	for agentName, inbox := range inboxByAgent {
 		stats := AgentMailStats{}
+		seenMessageIDs := make(map[int]struct{}, len(inbox))
 		var latestAt time.Time
 		for _, msg := range inbox {
-			if msg.AckRequired {
+			messageID := ""
+			if msg.ID > 0 {
+				// Deduplicate within this inbox only. A broadcast message
+				// remains separate work for each of its recipients.
+				if _, seen := seenMessageIDs[msg.ID]; seen {
+					continue
+				}
+				seenMessageIDs[msg.ID] = struct{}{}
+				messageID = strconv.Itoa(msg.ID)
+			}
+			if msg.PendingAck() {
 				stats.Pending++
 				mail.PendingAck++
+				if messageID != "" {
+					stats.PendingMessageIDs = append(stats.PendingMessageIDs, messageID)
+				}
 			}
 			if msg.ReadAt == nil {
 				stats.Unread++
@@ -731,6 +766,9 @@ func summarizeMail(inboxByAgent map[string][]agentmail.InboxMessage, now time.Ti
 				if strings.EqualFold(msg.Importance, "urgent") {
 					stats.Urgent++
 					mail.UrgentUnread++
+					if messageID != "" {
+						stats.UrgentMessageIDs = append(stats.UrgentMessageIDs, messageID)
+					}
 				}
 			}
 			if msg.CreatedTS.After(parseTimestamp(mail.LatestMessage)) {
@@ -766,6 +804,8 @@ func summarizeMail(inboxByAgent map[string][]agentmail.InboxMessage, now time.Ti
 				}
 			}
 		}
+		sort.Strings(stats.PendingMessageIDs)
+		sort.Strings(stats.UrgentMessageIDs)
 		mail.ByAgent[agentName] = stats
 	}
 
@@ -1186,19 +1226,14 @@ func inProgressItems(summary *bv.BeadsSummary) []bv.BeadInProgress {
 	return summary.InProgressList
 }
 
-func latestHandoff(projectDir, sessionName string) *handoff.Handoff {
+func latestHandoff(projectDir, sessionName string) (*handoff.Handoff, error) {
 	reader := handoffReaderForProject(projectDir)
-	if strings.TrimSpace(sessionName) != "" {
-		h, _, err := reader.FindLatest(sessionName)
-		if err == nil {
-			return h
-		}
+	if session := strings.TrimSpace(sessionName); session != "" {
+		h, _, err := reader.FindLatest(session)
+		return h, err
 	}
 	h, _, err := reader.FindLatestAny()
-	if err != nil {
-		return nil
-	}
-	return h
+	return h, err
 }
 
 func handoffReaderForProject(projectDir string) *handoff.Reader {

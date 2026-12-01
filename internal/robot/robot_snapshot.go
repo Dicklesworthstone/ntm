@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 	"time"
 
@@ -13,7 +12,6 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/alerts"
 	"github.com/Dicklesworthstone/ntm/internal/bv"
 	"github.com/Dicklesworthstone/ntm/internal/config"
-	"github.com/Dicklesworthstone/ntm/internal/git"
 	"github.com/Dicklesworthstone/ntm/internal/health"
 	"github.com/Dicklesworthstone/ntm/internal/pressure"
 	"github.com/Dicklesworthstone/ntm/internal/robot/adapters"
@@ -312,27 +310,31 @@ func snapshotServiceFromPane(pane tmux.Pane) SnapshotService {
 
 // SnapshotAgent represents an agent in the snapshot
 type SnapshotAgent struct {
-	Pane             string   `json:"pane"`
-	Type             string   `json:"type"`              // claude, codex, antigravity, grok, gemini, or another supported type
-	Variant          string   `json:"variant,omitempty"` // Model alias or persona name
-	TypeConfidence   float64  `json:"type_confidence"`
-	TypeMethod       string   `json:"type_method"`
-	State            string   `json:"state"`
-	LastOutputAgeSec int      `json:"last_output_age_sec"`
-	OutputTailLines  int      `json:"output_tail_lines"`
-	ContextPercent   *float64 `json:"context_percent,omitempty"`
-	CurrentBead      *string  `json:"current_bead,omitempty"`
-	PendingMail      int      `json:"pending_mail"`
+	Pane                string   `json:"pane"`
+	Type                string   `json:"type"`              // claude, codex, antigravity, grok, gemini, or another supported type
+	Variant             string   `json:"variant,omitempty"` // Model alias or persona name
+	TypeConfidence      float64  `json:"type_confidence"`
+	TypeMethod          string   `json:"type_method"`
+	State               string   `json:"state"`
+	LastOutputAgeSec    int      `json:"last_output_age_sec"`
+	OutputTailLines     int      `json:"output_tail_lines"`
+	ContextPercent      *float64 `json:"context_percent,omitempty"`
+	CurrentBead         *string  `json:"current_bead,omitempty"`
+	PendingMail         int      `json:"pending_mail"`
+	PendingMailObserved bool     `json:"pending_mail_observed"`
 }
 
 // SnapshotAgentMail represents Agent Mail availability and inbox state.
 type SnapshotAgentMail struct {
-	Available    bool                              `json:"available"`
-	Reason       string                            `json:"reason,omitempty"`
-	Project      string                            `json:"project,omitempty"`
-	TotalUnread  int                               `json:"total_unread,omitempty"`
-	Agents       map[string]SnapshotAgentMailStats `json:"agents,omitempty"`
-	ThreadsKnown int                               `json:"threads_known,omitempty"`
+	Available     bool                              `json:"available"`
+	Reason        string                            `json:"reason,omitempty"`
+	Project       string                            `json:"project,omitempty"`
+	TotalUnread   int                               `json:"total_unread,omitempty"`
+	Agents        map[string]SnapshotAgentMailStats `json:"agents,omitempty"`
+	ThreadsKnown  int                               `json:"threads_known,omitempty"`
+	Complete      bool                              `json:"complete"`
+	LimitPerInbox int                               `json:"limit_per_inbox,omitempty"`
+	InboxErrors   map[string]string                 `json:"inbox_errors,omitempty"`
 }
 
 // SnapshotAgentMailStats holds per-agent inbox counts.
@@ -437,19 +439,8 @@ func GetSnapshotWithOptions(cfg *config.Config, opts PaginationOptions) (*Snapsh
 	// Fetch Agent Mail data early
 	var mailAgents []agentmail.Agent
 	var mailStats map[string]SnapshotAgentMailStats
-	var projectKey string
-
-	baseDir := strings.TrimSpace(opts.ProjectDir)
-	var cwdErr error
-	if baseDir == "" {
-		baseDir, cwdErr = os.Getwd()
-	}
-	if cwdErr == nil && baseDir != "" {
-		if root, err := git.FindProjectRoot(baseDir); err == nil {
-			projectKey = root
-		} else {
-			projectKey = baseDir
-		}
+	projectKey, projectErr := resolveNormalizedProjectDir(opts.ProjectDir)
+	if projectErr == nil && projectKey != "" {
 		// Build initial mail summary without pane mapping
 		if summary, agents, stats := fetchAgentMailData(projectKey); summary != nil {
 			output.AgentMail = summary
@@ -488,6 +479,7 @@ func GetSnapshotWithOptions(cfg *config.Config, opts PaginationOptions) (*Snapsh
 		}
 	}
 
+	roster := newProjectPaneRoster(projectKey, sessions, mailAgents)
 	for _, sess := range sessions {
 		snapSession := SnapshotSession{
 			Name:     sess.Name,
@@ -503,7 +495,7 @@ func GetSnapshotWithOptions(cfg *config.Config, opts PaginationOptions) (*Snapsh
 		}
 
 		// Resolve agent mapping for this session
-		agentMapping := resolveAgentsForSession(panes, mailAgents)
+		agentMapping := roster.forSession(sess.Name, panes)
 
 		// Ground-truth transcript usage, unambiguous panes only (memoized
 		// per agent-type+cwd group).
@@ -546,6 +538,7 @@ func GetSnapshotWithOptions(cfg *config.Config, opts PaginationOptions) (*Snapsh
 			if agentName, ok := agentMapping[pane.ID]; ok {
 				if stats, ok := mailStats[agentName]; ok {
 					agent.PendingMail = stats.Unread
+					agent.PendingMailObserved = true
 
 					// Update the mail summary with the pane ID
 					if output.AgentMail != nil && output.AgentMail.Agents != nil {
@@ -647,11 +640,11 @@ func GetSnapshotWithOptions(cfg *config.Config, opts PaginationOptions) (*Snapsh
 		if rows, err := store.GetAllSourceHealth(); err == nil {
 			applySnapshotSourceHealth(output, rows)
 		}
-		handoffRow, handoffErr := store.GetRuntimeHandoff()
+		handoffRow, handoffErr := store.GetRuntimeHandoffForProject(canonicalAttentionProject(projectKey))
 		if handoffErr == nil {
 			output.Handoff = statusHandoffFromRuntime(handoffRow)
 		}
-		if coordinationRows, err := store.ListFreshRuntimeCoordination(""); err == nil {
+		if coordinationRows, err := store.ListFreshRuntimeCoordination(projectKey, ""); err == nil {
 			output.Coordination = snapshotCoordinationFromRuntime(coordinationRows, handoffRow)
 		}
 		if quotaRows, err := store.ListFreshRuntimeQuota(""); err == nil {
@@ -675,7 +668,7 @@ func buildProjectionBackedSnapshot(
 	}
 
 	output := cloneSnapshotOutput(base)
-	sessions, err := buildProjectionBackedSnapshotSessions(store, tmuxSessions)
+	sessions, err := buildProjectionBackedSnapshotSessions(store, tmuxSessions, projectKey, output.AgentMail)
 	if err != nil {
 		return nil, err
 	}
@@ -684,27 +677,15 @@ func buildProjectionBackedSnapshot(
 	if rows, err := store.GetAllSourceHealth(); err == nil {
 		applySnapshotSourceHealth(output, rows)
 	}
-	handoffRow, handoffErr := store.GetRuntimeHandoff()
+	handoffRow, handoffErr := store.GetRuntimeHandoffForProject(canonicalAttentionProject(projectKey))
 	if handoffErr == nil {
 		output.Handoff = statusHandoffFromRuntime(handoffRow)
 	}
-	if coordinationRows, err := store.ListFreshRuntimeCoordination(""); err == nil {
+	if coordinationRows, err := store.ListFreshRuntimeCoordination(projectKey, ""); err == nil {
 		output.Coordination = snapshotCoordinationFromRuntime(coordinationRows, handoffRow)
 	}
 	if quotaRows, err := store.ListFreshRuntimeQuota(""); err == nil {
 		output.Quota = snapshotQuotaFromRuntime(quotaRows)
-	}
-	if output.AgentMail != nil && len(output.AgentMail.Agents) > 0 {
-		if paneMap, err := buildProjectionAgentMailPaneMap(store, tmuxSessions); err == nil {
-			for agentName, pane := range paneMap {
-				stats, ok := output.AgentMail.Agents[agentName]
-				if !ok {
-					continue
-				}
-				stats.Pane = pane
-				output.AgentMail.Agents[agentName] = stats
-			}
-		}
 	}
 
 	for _, sess := range output.Sessions {
@@ -1116,7 +1097,7 @@ func snapshotQuotaSummary(accounts []adapters.AccountQuota) *adapters.QuotaSumma
 	return summary
 }
 
-func buildProjectionBackedSnapshotSessions(store *state.Store, tmuxSessions []tmux.Session) ([]SnapshotSession, error) {
+func buildProjectionBackedSnapshotSessions(store *state.Store, tmuxSessions []tmux.Session, project string, mail *SnapshotAgentMail) ([]SnapshotSession, error) {
 	rows, err := store.GetFreshRuntimeSessions()
 	if err != nil {
 		return nil, fmt.Errorf("snapshot sessions: %w", err)
@@ -1138,7 +1119,13 @@ func buildProjectionBackedSnapshotSessions(store *state.Store, tmuxSessions []tm
 		agentsBySession[sess.Name] = agents
 	}
 
-	paneLabels, paneServices := snapshotPaneIndex(tmuxSessions)
+	roster := newProjectPaneRoster(project, tmuxSessions, nil)
+	if mail != nil {
+		for name := range mail.Agents {
+			roster.names[name] = true
+		}
+	}
+	paneLabels, paneServices, paneOwners := snapshotPaneIndex(tmuxSessions, roster)
 	output := make([]SnapshotSession, 0, len(rows))
 	for _, sess := range rows {
 		item := SnapshotSession{
@@ -1147,8 +1134,20 @@ func buildProjectionBackedSnapshotSessions(store *state.Store, tmuxSessions []tm
 			Agents:   make([]SnapshotAgent, 0, len(agentsBySession[sess.Name])),
 			Services: paneServices[sess.Name],
 		}
+		mailInProject := roster.sessions[sess.Name] && agentmail.ProjectKeysEquivalent(project, sess.ProjectPath)
 		for _, agent := range agentsBySession[sess.Name] {
 			snapshotAgent := snapshotAgentFromRuntime(sess.Name, agent, paneLabels)
+			// A cached pane ID can survive a process or session replacement.
+			// A refresh from another project leaves the cached name empty.
+			// Prefer a verified live identity unless a cached name conflicts.
+			key := fmt.Sprintf("%s:%s", sess.Name, strings.TrimSpace(agent.Pane))
+			if owner := paneOwners[key]; mailInProject && owner != "" && (agent.AgentMailName == "" || owner == agent.AgentMailName) {
+				stats := mail.Agents[owner]
+				snapshotAgent.PendingMail = stats.Unread
+				snapshotAgent.PendingMailObserved = true
+				stats.Pane = snapshotAgent.Pane
+				mail.Agents[owner] = stats
+			}
 			item.Agents = append(item.Agents, snapshotAgent)
 		}
 		output = append(output, item)
@@ -1202,52 +1201,12 @@ func beadsSummaryFromWork(work *adapters.WorkSection, projectKey string, limit i
 	return summary
 }
 
-func buildProjectionAgentMailPaneMap(store *state.Store, tmuxSessions []tmux.Session) (map[string]string, error) {
-	if store == nil {
-		return map[string]string{}, nil
-	}
-
-	sessions, err := store.GetFreshRuntimeSessions()
-	if err != nil {
-		return nil, fmt.Errorf("snapshot mail sessions: %w", err)
-	}
-
-	paneLabels := snapshotPaneLabelMap(tmuxSessions)
-	output := make(map[string]string)
-	for _, sess := range sessions {
-		agents, err := store.GetRuntimeAgentsBySession(sess.Name)
-		if err != nil {
-			return nil, fmt.Errorf("snapshot mail agents for %s: %w", sess.Name, err)
-		}
-		for _, agent := range agents {
-			agentName := strings.TrimSpace(agent.AgentMailName)
-			if agentName == "" {
-				continue
-			}
-			paneKey := fmt.Sprintf("%s:%s", sess.Name, strings.TrimSpace(agent.Pane))
-			paneRef := strings.TrimSpace(agent.Pane)
-			if label, ok := paneLabels[paneKey]; ok && strings.TrimSpace(label) != "" {
-				paneRef = label
-			}
-			output[agentName] = paneRef
-		}
-	}
-
-	return output, nil
-}
-
-func snapshotPaneLabelMap(tmuxSessions []tmux.Session) map[string]string {
-	labels, _ := snapshotPaneIndex(tmuxSessions)
-	return labels
-}
-
-// snapshotPaneIndex walks the live panes of each session once and returns both
-// the pane-label map (session:pane_id -> "W.P") and the session's tagged
-// non-agent service panes (ntm#305), so the projection-backed snapshot can
-// report services without a second tmux enumeration.
-func snapshotPaneIndex(tmuxSessions []tmux.Session) (map[string]string, map[string][]SnapshotService) {
+// Index live addresses, tagged services, and process-verified mail identities
+// from the same pane observation.
+func snapshotPaneIndex(tmuxSessions []tmux.Session, roster projectPaneRoster) (map[string]string, map[string][]SnapshotService, map[string]string) {
 	labels := make(map[string]string)
 	services := make(map[string][]SnapshotService)
+	owners := make(map[string]string)
 	for _, sess := range tmuxSessions {
 		panes := append([]tmux.Pane(nil), sess.Panes...)
 		if len(panes) == 0 {
@@ -1255,15 +1214,19 @@ func snapshotPaneIndex(tmuxSessions []tmux.Session) (map[string]string, map[stri
 				panes = fetched
 			}
 		}
+		bindings := roster.bindSession(sess.Name, panes, false)
 		for _, pane := range panes {
 			key := fmt.Sprintf("%s:%s", sess.Name, strings.TrimSpace(pane.ID))
 			labels[key] = fmt.Sprintf("%d.%d", pane.WindowIndex, pane.Index)
+			if owner := bindings[pane.ID]; owner != "" {
+				owners[key] = owner
+			}
 			if pane.IsServicePane() {
 				services[sess.Name] = append(services[sess.Name], snapshotServiceFromPane(pane))
 			}
 		}
 	}
-	return labels, services
+	return labels, services, owners
 }
 
 func snapshotAgentFromRuntime(sessionName string, row state.RuntimeAgent, paneLabels map[string]string) SnapshotAgent {
@@ -1283,7 +1246,6 @@ func snapshotAgentFromRuntime(sessionName string, row state.RuntimeAgent, paneLa
 		LastOutputAgeSec: row.LastOutputAgeSec,
 		OutputTailLines:  row.OutputTailLines,
 		ContextPercent:   row.ContextPercent,
-		PendingMail:      row.PendingMail,
 	}
 	if bead := strings.TrimSpace(row.CurrentBead); bead != "" {
 		item.CurrentBead = &bead
