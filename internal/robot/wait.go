@@ -331,8 +331,14 @@ func GetWaitContext(ctx context.Context, opts WaitOptions) (*WaitResponse, int) 
 		opts.CountN = 1
 	}
 
-	// Create activity monitor
-	monitor := NewActivityMonitor(nil)
+	// respawn-pane keeps the physical pane ID while replacing its process.
+	// Velocity, hysteresis and stall evidence belong to one process lifetime.
+	type observedProcess struct {
+		pid        int
+		agentType  string
+		classifier *StateClassifier
+	}
+	processes := make(map[string]observedProcess)
 
 	// Track state transitions when RequireTransition is enabled
 	// Key: paneID, Value: true if agent was in target state at start AND has since left it
@@ -415,11 +421,31 @@ func GetWaitContext(ctx context.Context, opts WaitOptions) (*WaitResponse, int) 
 				if response := interruptionResponse(); response != nil {
 					return response, 1
 				}
-				classifier := monitor.GetOrCreate(pane.ID)
-				classifier.setPaneDimensions(pane.Width, pane.Height)
-				if at := waitPaneAgentType(pane); at != "" && at != "unknown" && at != "user" {
-					classifier.SetAgentType(at)
+				at := waitPaneAgentType(pane)
+				process, seen := processes[pane.ID]
+				replaced := seen && (process.pid != pane.PID || process.agentType != at)
+				block := agentProcessBlock(pane, at)
+				if opts.RequireTransition && (block == excludeReasonPaneDead || block == excludeReasonAgentCLIDead || replaced) {
+					// A process exit is observed evidence of leaving an agent
+					// condition. A failed capture alone never proves a transition.
+					recordWaitTargetState(pane.ID, false, initiallyInTarget, sawTransition)
 				}
+				if block != "" {
+					// Keep the physical target in ALL/count/error gates without
+					// classifying an exited agent's scrollback as live work.
+					unobservedPanes = append(unobservedPanes, pane.ID)
+					processes[pane.ID] = observedProcess{pid: pane.PID, agentType: at}
+					continue
+				}
+				if process.classifier == nil || replaced {
+					process = observedProcess{
+						pid: pane.PID, agentType: at,
+						classifier: NewStateClassifier(pane.ID, &ClassifierConfig{AgentType: at}),
+					}
+					processes[pane.ID] = process
+				}
+				classifier := process.classifier
+				classifier.setPaneDimensions(pane.Width, pane.Height)
 				// Preserve the classifier's 20-line capture and three-second
 				// per-pane bound while also honoring this wait's context.
 				captureCtx, cancelCapture := context.WithTimeout(waitCtx, 3*time.Second)
@@ -780,6 +806,9 @@ func resolveWaitPanes(panes []tmux.Pane, opts WaitOptions) ([]tmux.Pane, error) 
 
 	var result []tmux.Pane
 	for _, pane := range candidates {
+		if pane.IsServicePane() {
+			continue
+		}
 		agentType := waitPaneAgentType(pane)
 		if agentType == "" || agentType == "unknown" || agentType == "user" {
 			continue

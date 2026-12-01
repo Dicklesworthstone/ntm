@@ -1294,3 +1294,136 @@ func (s *cancelingAttentionBoundaryStore) ReadAttentionStreamPage(int64, int) (s
 	s.cancel()
 	return state.AttentionReplayWindow{}, nil, fmt.Errorf("injected boundary read failure")
 }
+
+func TestWaitRequiresALiveAgentProcess(t *testing.T) {
+	const session = "wait-proc"
+	row := func(id, index, cmd, pid, service, dead string) string {
+		return strings.Join([]string{
+			id, index, session + "__cod_" + index, cmd, "100", "20", "0", pid, "0", "", service, "", dead, "[]",
+		}, tmux.FieldSeparator)
+	}
+	// %1's process exited; %2's CLI dropped back to a shell. The service
+	// in %3 carries an agent-looking title. All could display an old prompt.
+	first := strings.Join([]string{
+		row("%1", "1", "", "", "", "1"), row("%2", "2", "bash", "0", "", "0"),
+		row("%3", "3", "node", "803", "cass", "0"), row("%4", "4", "codex", "804", "", "0"),
+	}, "\n")
+	recovered := strings.Join([]string{
+		row("%1", "1", "codex", "901", "", "0"), row("%2", "2", "codex", "902", "", "0"),
+		row("%3", "3", "node", "803", "cass", "0"), row("%4", "4", "codex", "804", "", "0"),
+	}, "\n")
+	for _, tc := range []struct {
+		name      string
+		condition string
+		any       bool
+		count     int
+		exitError bool
+		wantFirst bool
+	}{
+		{"all ready", WaitConditionAgentReady, false, 0, false, false},
+		{"all complete", WaitConditionComplete, false, 0, false, false},
+		{"all healthy", WaitConditionHealthy, false, 0, false, false},
+		{"limits lifted", WaitConditionRateLimitLifted, false, 0, false, false},
+		{"any idle", WaitConditionIdle, true, 1, false, true},
+		{"two idle", WaitConditionIdle, true, 2, false, false},
+		{"error gate", WaitConditionIdle, true, 1, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			marker := filepath.Join(dir, "poll")
+			log := filepath.Join(dir, "captures")
+			binary := filepath.Join(dir, "tmux")
+			script := fmt.Sprintf(`#!/bin/sh
+case "$1" in
+  has-session) exit 0 ;;
+  list-panes)
+    if [ -f %[1]s ]; then
+      echo poll >> %[2]s
+      printf '%%s\n' %[3]s
+    else
+      : > %[1]s
+      printf '%%s\n' %[4]s
+    fi
+    ;;
+  capture-pane)
+    printf '%%s\n' "$3" >> %[2]s
+    printf '› Ask Codex to do anything\n'
+    ;;
+  *) exit 2 ;;
+esac
+`, tmux.ShellQuote(marker), tmux.ShellQuote(log), tmux.ShellQuote(recovered), tmux.ShellQuote(first))
+			if err := os.WriteFile(binary, []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			previous := tmux.DefaultClient
+			t.Cleanup(func() { tmux.DefaultClient = previous })
+			client := tmux.NewClient("")
+			client.Binary = binary
+			tmux.DefaultClient = client
+			resp, code := GetWaitContext(t.Context(), WaitOptions{
+				Session: session, Condition: tc.condition, WaitForAny: tc.any, CountN: tc.count,
+				ExitOnError: tc.exitError, Timeout: 5 * time.Second, PollInterval: time.Millisecond,
+			})
+			if code != 0 || !resp.Success {
+				t.Fatalf("wait failed: code=%d response=%+v", code, resp)
+			}
+			captures, err := os.ReadFile(log)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := "%4\n"
+			if !tc.wantFirst {
+				want += "poll\n%1\n%2\n%4\n"
+			}
+			if string(captures) != want {
+				t.Fatalf("captures = %q, want %q; matched %+v", captures, want, resp.Agents)
+			}
+			if tc.wantFirst && (len(resp.Agents) != 1 || resp.Agents[0].Pane != "%4") {
+				t.Fatalf("ANY returned an unavailable agent: %+v", resp.Agents)
+			}
+		})
+	}
+}
+
+func TestWaitReadyTransitionAcrossShellRelaunch(t *testing.T) {
+	dir := t.TempDir()
+	polls := filepath.Join(dir, "polls")
+	binary := filepath.Join(dir, "tmux")
+	row := func(command string) string {
+		// The shell owns the pane throughout both agent processes.
+		return strings.Join([]string{"%7", "1", "relaunch__cod_1", command, "100", "20", "1", "0", "0", "codex", "", "", "0", "[]"}, tmux.FieldSeparator)
+	}
+	script := fmt.Sprintf(`#!/bin/sh
+case "$1" in
+  has-session) exit 0 ;;
+  list-panes)
+    echo poll >> %[1]s
+    case $(wc -l < %[1]s) in
+      2) printf '%%s\n' %[2]s ;;
+      *) printf '%%s\n' %[3]s ;;
+    esac
+    ;;
+  capture-pane) printf '› Ask Codex to do anything\n' ;;
+  *) exit 2 ;;
+esac
+`, tmux.ShellQuote(polls), tmux.ShellQuote(row("bash")), tmux.ShellQuote(row("codex")))
+	if err := os.WriteFile(binary, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	previous := tmux.DefaultClient
+	t.Cleanup(func() { tmux.DefaultClient = previous })
+	client := tmux.NewClient("")
+	client.Binary = binary
+	tmux.DefaultClient = client
+	resp, code := GetWaitContext(t.Context(), WaitOptions{
+		Session: "relaunch", Condition: WaitConditionAgentReady, RequireTransition: true,
+		Timeout: 5 * time.Second, PollInterval: time.Millisecond,
+	})
+	if code != 0 || !resp.Success || len(resp.Agents) != 1 || resp.Agents[0].Pane != "%7" {
+		t.Fatalf("ready -> shell -> ready did not satisfy transition: code=%d response=%+v", code, resp)
+	}
+	seen, err := os.ReadFile(polls)
+	if err != nil || strings.Count(string(seen), "poll") != 3 {
+		t.Fatalf("expected success on the first live observation after relaunch: polls=%q err=%v", seen, err)
+	}
+}

@@ -2422,6 +2422,30 @@ func TestRouteRelaxationNeverBypassesDeadOrReservedHardBlocks(t *testing.T) {
 		wantReason string
 	}{
 		{
+			name:       "rotation quarantine outranks soft context",
+			agent:      ScoredAgent{PaneID: "%1", State: StateWaiting, ContextUsage: 85.0},
+			pane:       tmux.Pane{ID: "%1", Type: tmux.AgentCodex, Command: "codex", RotationToken: "handoff-owner"},
+			wantReason: excludeReasonRotationPending,
+		},
+		{
+			name:       "thinking cannot relax quarantine",
+			agent:      ScoredAgent{PaneID: "%1", State: StateThinking},
+			pane:       tmux.Pane{ID: "%1", Type: tmux.AgentCodex, Command: "codex", RotationToken: "handoff-owner"},
+			wantReason: excludeReasonRotationPending,
+		},
+		{
+			name:       "agent-looking service is not a route target",
+			agent:      ScoredAgent{PaneID: "%1", State: StateThinking},
+			pane:       tmux.Pane{ID: "%1", Type: tmux.AgentCodex, Service: "cass", Command: "node"},
+			wantReason: excludeReasonServicePane,
+		},
+		{
+			name:       "unstarted process cannot relax",
+			agent:      ScoredAgent{PaneID: "%1", State: StateThinking},
+			pane:       tmux.Pane{ID: "%1", Type: tmux.AgentCodex, Command: "tmux"},
+			wantReason: excludeReasonProcessUnavailable,
+		},
+		{
 			name: "soft context plus dead pane remains hard-blocked",
 			agent: ScoredAgent{
 				PaneID: "%1", State: StateWaiting, ContextUsage: 85.0,

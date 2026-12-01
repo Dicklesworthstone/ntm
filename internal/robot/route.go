@@ -567,11 +567,14 @@ func excludeRouteAgent(scorer *AgentScorer, agent *ScoredAgent, pane tmux.Pane, 
 	// Evaluate non-relaxable pane and reservation blocks before soft scorer
 	// exclusions (such as context usage) so RouteWithRelaxation cannot clear a
 	// soft exclusion and route into a dead pane, bare shell, or reserved files.
-	if pane.Dead {
-		return true, excludeReasonPaneDead
+	if pane.IsServicePane() {
+		return true, excludeReasonServicePane
 	}
-	if pane.AgentCLIDead() {
-		return true, excludeReasonAgentCLIDead
+	if pane.RotationToken != "" {
+		return true, excludeReasonRotationPending
+	}
+	if reason := agentProcessBlock(pane, agent.AgentType); reason != "" {
+		return true, reason
 	}
 	if excluded, reason := scorer.checkReservationExclusion(agent, prompt); excluded {
 		return true, reason
@@ -583,6 +586,9 @@ func excludeRouteAgent(scorer *AgentScorer, agent *ScoredAgent, pane tmux.Pane, 
 }
 
 func routePaneAgentType(pane tmux.Pane) string {
+	if pane.IsServicePane() {
+		return ""
+	}
 	if resolved := ResolveAgentType(string(pane.Type)); resolved != "" && resolved != "unknown" {
 		return resolved
 	}

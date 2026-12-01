@@ -1577,7 +1577,7 @@ func hasHardRoutingBlock(a ScoredAgent) bool {
 		return true
 	}
 	switch a.ExcludeReason {
-	case excludeReasonPaneDead, excludeReasonAgentCLIDead, excludeReasonReservedByAnother:
+	case excludeReasonPaneDead, excludeReasonAgentCLIDead, excludeReasonProcessUnavailable, excludeReasonRotationPending, excludeReasonServicePane, excludeReasonReservedByAnother:
 		return true
 	}
 	if a.ContextUsage >= maxRelaxedContextUsage {

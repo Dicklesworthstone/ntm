@@ -11,11 +11,15 @@ func recordWaitTransitions(
 ) {
 	for _, activity := range activities {
 		inTarget := meetsAllWaitConditions(activity, conditions)
-		if _, observed := initiallyInTarget[activity.PaneID]; !observed {
-			initiallyInTarget[activity.PaneID] = inTarget
-		} else if initiallyInTarget[activity.PaneID] && !inTarget {
-			sawTransition[activity.PaneID] = true
-		}
+		recordWaitTargetState(activity.PaneID, inTarget, initiallyInTarget, sawTransition)
+	}
+}
+
+func recordWaitTargetState(paneID string, inTarget bool, initiallyInTarget, sawTransition map[string]bool) {
+	if _, observed := initiallyInTarget[paneID]; !observed {
+		initiallyInTarget[paneID] = inTarget
+	} else if initiallyInTarget[paneID] && !inTarget {
+		sawTransition[paneID] = true
 	}
 }
 
