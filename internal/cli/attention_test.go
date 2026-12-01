@@ -336,6 +336,22 @@ func TestAttentionCLIKeysAndCursorsAcknowledgeTheReplayedOccurrence(t *testing.T
 	checkReplay(second, "acknowledged")
 	ack(list.Items[0].DedupKey, second)
 	checkReplay(second, "acknowledged")
+	checkReplay(first, "acknowledged")
+	ack(fmt.Sprint(first), first)
+	checkReplay(second, "acknowledged")
+
+	changed.Details = `{"message_id":9007199254740995}`
+	third, err := store.AppendAttentionEvent(&changed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, action := range []string{"pin", "unpin"} {
+		if out, err := execAttentionCLI(t, action, fmt.Sprint(third), "--robot"); err != nil {
+			t.Fatalf("%s later occurrence: %v, %s", action, err, out)
+		}
+		checkReplay(third, "new")
+		checkReplay(first, "acknowledged")
+	}
 
 	changed.DedupKey = ""
 	oneOff, err := store.AppendAttentionEvent(&changed)

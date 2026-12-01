@@ -9,6 +9,7 @@
 package state
 
 import (
+	"strings"
 	"time"
 )
 
@@ -444,7 +445,8 @@ type AttentionItemState struct {
 
 	State AttentionState `json:"state"`
 
-	Fingerprint string `json:"fingerprint,omitempty"`
+	Fingerprint          string `json:"fingerprint,omitempty"`
+	HandledThroughCursor int64  `json:"handled_through_cursor,omitempty"`
 
 	AcknowledgedAt *time.Time `json:"acknowledged_at,omitempty"`
 	AcknowledgedBy string     `json:"acknowledged_by,omitempty"`
@@ -470,6 +472,25 @@ type AttentionItemState struct {
 
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// RecordActionOccurrence tracks which occurrence an operator actually handled.
+// Pin, mute and priority actions change presentation without acknowledging new work.
+func (item *AttentionItemState) RecordActionOccurrence(action string, cursor int64, fingerprint string) {
+	switch strings.ToLower(strings.TrimSpace(action)) {
+	case "ack", "acknowledge", "snooze", "dismiss":
+		if cursor > 0 && cursor >= item.HandledThroughCursor {
+			item.HandledThroughCursor = cursor
+			item.Fingerprint = fingerprint
+		}
+	case "restore":
+		item.HandledThroughCursor = 0
+		item.Fingerprint = fingerprint
+	default:
+		if item.State == AttentionStateNew && item.HandledThroughCursor == 0 {
+			item.Fingerprint = fingerprint
+		}
+	}
 }
 
 // AttentionReplayWindow describes the currently replayable cursor window.

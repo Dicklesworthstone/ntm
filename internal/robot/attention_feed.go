@@ -1441,7 +1441,10 @@ func annotateAttentionOperatorState(event AttentionEvent, itemKey string, itemSt
 	}
 
 	effectiveState := storedState
-	fingerprintChanged := itemState.Fingerprint != "" &&
+	// A changed older row is history. Only an occurrence after the operator's
+	// decision can reopen an item. A zero cursor preserves legacy state.
+	laterOccurrence := itemState.HandledThroughCursor == 0 || event.Cursor > itemState.HandledThroughCursor
+	fingerprintChanged := laterOccurrence && itemState.Fingerprint != "" &&
 		attentionStringDetail(event.Details, attentionDetailFingerprint) != "" &&
 		itemState.Fingerprint != attentionStringDetail(event.Details, attentionDetailFingerprint) &&
 		!strings.EqualFold(itemState.ResurfacingPolicy, "never")
@@ -1454,13 +1457,13 @@ func annotateAttentionOperatorState(event AttentionEvent, itemKey string, itemSt
 		event.Details[attentionDetailResurfaced] = true
 		event.Details[attentionDetailResurfaceReason] = attentionResurfaceReasonFingerprintChange
 		event.Details[attentionDetailExplanationCode] = attentionExplainResurfaced
-	case storedState == string(state.AttentionStateSnoozed) && itemState.SnoozedUntil != nil && !now.Before(itemState.SnoozedUntil.UTC()):
+	case event.Cursor >= itemState.HandledThroughCursor && storedState == string(state.AttentionStateSnoozed) && itemState.SnoozedUntil != nil && !now.Before(itemState.SnoozedUntil.UTC()):
 		effectiveState = string(state.AttentionStateNew)
 		event.Details[attentionDetailPreviousState] = storedState
 		event.Details[attentionDetailResurfaced] = true
 		event.Details[attentionDetailResurfaceReason] = attentionResurfaceReasonSnoozeExpired
 		event.Details[attentionDetailExplanationCode] = attentionExplainResurfaced
-	case storedState == string(state.AttentionStateSnoozed) && event.Severity == SeverityCritical:
+	case laterOccurrence && storedState == string(state.AttentionStateSnoozed) && event.Severity == SeverityCritical:
 		effectiveState = string(state.AttentionStateNew)
 		event.Details[attentionDetailPreviousState] = storedState
 		event.Details[attentionDetailResurfaced] = true

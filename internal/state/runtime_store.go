@@ -2132,6 +2132,7 @@ func scanAttentionItemState(scanner interface {
 		&state.DedupKey,
 		&state.State,
 		&state.Fingerprint,
+		&state.HandledThroughCursor,
 		&acknowledgedAt,
 		&state.AcknowledgedBy,
 		&snoozedUntil,
@@ -2203,17 +2204,18 @@ func upsertAttentionItemStateExec(exec sqlExecer, item *AttentionItemState, now 
 
 	_, err := exec.Exec(`
 		INSERT INTO attention_item_states (
-			item_key, dedup_key, state, fingerprint, acknowledged_at, acknowledged_by,
+			item_key, dedup_key, state, fingerprint, handled_through_cursor, acknowledged_at, acknowledged_by,
 			snoozed_until, dismissed_at, dismissed_by,
 			pinned, pinned_at, pinned_by,
 			muted, muted_at, muted_by,
 			override_priority, override_reason, override_expires_at,
 			resurfacing_policy, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(item_key) DO UPDATE SET
 			dedup_key = excluded.dedup_key,
 			state = excluded.state,
 			fingerprint = excluded.fingerprint,
+			handled_through_cursor = excluded.handled_through_cursor,
 			acknowledged_at = excluded.acknowledged_at,
 			acknowledged_by = excluded.acknowledged_by,
 			snoozed_until = excluded.snoozed_until,
@@ -2230,7 +2232,7 @@ func upsertAttentionItemStateExec(exec sqlExecer, item *AttentionItemState, now 
 			override_expires_at = excluded.override_expires_at,
 			resurfacing_policy = excluded.resurfacing_policy,
 			updated_at = excluded.updated_at`,
-		item.ItemKey, item.DedupKey, item.State, item.Fingerprint, item.AcknowledgedAt, item.AcknowledgedBy,
+		item.ItemKey, item.DedupKey, item.State, item.Fingerprint, item.HandledThroughCursor, item.AcknowledgedAt, item.AcknowledgedBy,
 		item.SnoozedUntil, item.DismissedAt, item.DismissedBy,
 		boolToInt(item.Pinned), item.PinnedAt, item.PinnedBy,
 		boolToInt(item.Muted), item.MutedAt, item.MutedBy,
@@ -2279,7 +2281,7 @@ func getAttentionItemState(queryRow func(string, ...any) *sql.Row, itemKey strin
 		return nil, nil
 	}
 	state, err := scanAttentionItemState(queryRow(`
-		SELECT item_key, COALESCE(dedup_key, ''), state, COALESCE(fingerprint, ''),
+		SELECT item_key, COALESCE(dedup_key, ''), state, COALESCE(fingerprint, ''), handled_through_cursor,
 			acknowledged_at, COALESCE(acknowledged_by, ''),
 			snoozed_until, dismissed_at, COALESCE(dismissed_by, ''),
 			pinned, pinned_at, COALESCE(pinned_by, ''),
@@ -2321,7 +2323,7 @@ func (s *Store) GetAttentionItemStatesForCursors(cursors []int64) (map[int64]Att
 
 	rows, err := s.db.Query(fmt.Sprintf(`
 		SELECT e.cursor,
-			s.item_key, COALESCE(s.dedup_key, ''), s.state, COALESCE(s.fingerprint, ''),
+			s.item_key, COALESCE(s.dedup_key, ''), s.state, COALESCE(s.fingerprint, ''), s.handled_through_cursor,
 			s.acknowledged_at, COALESCE(s.acknowledged_by, ''),
 			s.snoozed_until, s.dismissed_at, COALESCE(s.dismissed_by, ''),
 			s.pinned, s.pinned_at, COALESCE(s.pinned_by, ''),
@@ -2362,6 +2364,7 @@ func (s *Store) GetAttentionItemStatesForCursors(cursors []int64) (map[int64]Att
 			&state.DedupKey,
 			&state.State,
 			&state.Fingerprint,
+			&state.HandledThroughCursor,
 			&acknowledgedAt,
 			&state.AcknowledgedBy,
 			&snoozedUntil,

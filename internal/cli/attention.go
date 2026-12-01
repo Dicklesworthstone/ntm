@@ -423,18 +423,16 @@ func runAttentionMutate(cmd *cobra.Command, action, ref string, opts attentionMu
 		now = time.Now().UTC()
 		next = state.AttentionItemState{
 			ItemKey: itemKey, DedupKey: dedupKey, State: state.AttentionStateNew,
-			Fingerprint: fingerprint, ResurfacingPolicy: "on_change",
+			ResurfacingPolicy: "on_change",
 		}
 		if prior != nil {
 			next = *prior
-			if fingerprint != "" {
-				next.Fingerprint = fingerprint
-			}
 		}
 		prevLabel = string(next.State)
 		if actionErr = applyCLIAttentionTransition(&next, action, opts, actor, now); actionErr != nil {
 			return actionErr
 		}
+		next.RecordActionOccurrence(action, cursor, fingerprint)
 		if err := tx.UpsertAttentionItemState(&next); err != nil {
 			return err
 		}

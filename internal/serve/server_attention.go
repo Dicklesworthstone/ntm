@@ -1180,10 +1180,10 @@ func (s *Server) handleAttentionItemStateV1(w http.ResponseWriter, r *http.Reque
 		now := time.Now().UTC()
 		previous = attentionCanonicalState(itemKey, storedEvent.DedupKey, prior)
 		nextState = previous
-		nextState.Fingerprint = fingerprint
 		if actionErr = applyAttentionItemAction(&nextState, req.Action, req, actorLabel, now); actionErr != nil {
 			return actionErr
 		}
+		nextState.RecordActionOccurrence(req.Action, cursor, fingerprint)
 		if err := tx.UpsertAttentionItemState(&nextState); err != nil {
 			return err
 		}

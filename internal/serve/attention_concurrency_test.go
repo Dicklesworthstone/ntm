@@ -38,7 +38,7 @@ func TestConcurrentAttentionActionsPreserveEachOtherAndAudit(t *testing.T) {
 	if err != nil || item == nil {
 		t.Fatalf("read final state: %+v, %v", item, err)
 	}
-	if !item.Pinned || !item.Muted || item.State != state.AttentionStateAcknowledged || item.OverridePriority != "critical" {
+	if item.HandledThroughCursor != cursor || !item.Pinned || !item.Muted || item.State != state.AttentionStateAcknowledged || item.OverridePriority != "critical" {
 		t.Fatalf("concurrent actions lost an operator decision: %+v", item)
 	}
 	history, err := store.GetAuditHistory("attention_item", item.ItemKey, len(actions))
