@@ -3,13 +3,20 @@ package pipeline
 import (
 	"context"
 	"errors"
+	"flag"
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"runtime/debug"
 	"strings"
 	"testing"
 	"time"
 )
+
+const isolatedPipelineTestTargetEnv = "NTM_PIPELINE_TEST_ISOLATED_TARGET"
 
 // Environment contract for the subprocess half of the two-process test.
 const (
@@ -60,7 +67,150 @@ func TestMain(m *testing.M) {
 			_ = os.Setenv("GORACE", gorace+" atexit_sleep_ms=0")
 		}
 	}
-	os.Exit(m.Run())
+	// Isolate CWD for the top-level test runner only so tests with empty
+	// ProjectDir do not write to or scan/dir-sync a giant repo-local
+	// .ntm/pipelines/ folder, while preserving cmd.Dir for re-exec'd child
+	// test subprocesses (e.g., backgroundHelper).
+	var origDir string
+	var origErr error
+	var isolatedCwd string
+	isSubprocess := os.Getenv("NTM_PIPELINE_TEST_CWD_ISOLATED") != ""
+	for _, arg := range os.Args[1:] {
+		if arg == "--" {
+			isSubprocess = true
+			break
+		}
+	}
+	if !isSubprocess {
+		// Under `go test -race` on high-core hosts (e.g., 64 CPUs), Go defaults
+		// -test.parallel to GOMAXPROCS. Running 64 subprocess/cgroup_v2 tests
+		// simultaneously under TSAN saturates kernel cgroup_mutex and starves
+		// the 250ms test WaitDelay/drain budgets. Cap the implicit default to
+		// 16 under -race while honoring any explicit -parallel flag.
+		if isRaceBuild() && runtime.GOMAXPROCS(0) > 16 && !hasExplicitParallelFlag(os.Args[1:]) {
+			if !flag.Parsed() {
+				flag.Parse()
+			}
+			if f := flag.Lookup("test.parallel"); f != nil {
+				_ = f.Value.Set("16")
+			}
+		}
+		origDir, origErr = os.Getwd()
+		if tmpDir, tmpErr := os.MkdirTemp("", "ntmpipe-cwd-*"); tmpErr == nil {
+			if chErr := os.Chdir(tmpDir); chErr != nil {
+				_ = os.RemoveAll(tmpDir)
+			} else {
+				isolatedCwd = tmpDir
+				_ = os.Setenv("NTM_PIPELINE_TEST_CWD_ISOLATED", "1")
+			}
+		}
+	}
+	code := m.Run()
+	if isolatedCwd != "" {
+		if origErr == nil {
+			_ = os.Chdir(origDir)
+		}
+		_ = os.RemoveAll(isolatedCwd)
+	}
+	os.Exit(code)
+}
+
+func isRaceBuild() bool {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return false
+	}
+	for _, setting := range info.Settings {
+		if setting.Key == "-race" && setting.Value == "true" {
+			return true
+		}
+	}
+	return false
+}
+
+func hasExplicitParallelFlag(args []string) bool {
+	for _, arg := range args {
+		if arg == "-test.parallel" || strings.HasPrefix(arg, "-test.parallel=") ||
+			arg == "--test.parallel" || strings.HasPrefix(arg, "--test.parallel=") {
+			return true
+		}
+	}
+	return false
+}
+
+func isIsolatedPipelineTestChild() bool {
+	return os.Getenv(isolatedPipelineTestTargetEnv) != ""
+}
+
+func setPipelineEnvSlice(env []string, key, value string) []string {
+	prefix := key + "="
+	out := make([]string, 0, len(env)+1)
+	for _, kv := range env {
+		if strings.HasPrefix(kv, prefix) {
+			continue
+		}
+		out = append(out, kv)
+	}
+	if value != "" {
+		out = append(out, prefix+value)
+	}
+	return out
+}
+
+func isolatedPipelineTestRunPattern(name string) string {
+	parts := strings.Split(name, "/")
+	for i, part := range parts {
+		parts[i] = "^" + regexp.QuoteMeta(part) + "$"
+	}
+	return strings.Join(parts, "/")
+}
+
+func runIsolatedPipelineTest(t *testing.T) bool {
+	t.Helper()
+	if os.Getenv(isolatedPipelineTestTargetEnv) == t.Name() {
+		return false
+	}
+	t.Parallel()
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("locate test binary: %v", err)
+	}
+	args := []string{"-test.run=" + isolatedPipelineTestRunPattern(t.Name()), "-test.v"}
+	if testing.Short() {
+		args = append(args, "-test.short")
+	}
+	childRoot, err := os.MkdirTemp("", "ntmp-")
+	if err != nil {
+		t.Fatalf("mkdir isolated child root: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(childRoot) })
+	childTmp := filepath.Join(childRoot, "t")
+	if err := os.MkdirAll(childTmp, 0o700); err != nil {
+		t.Fatalf("mkdir isolated child tmp: %v", err)
+	}
+	env := os.Environ()
+	env = setPipelineEnvSlice(env, "TMPDIR", childTmp)
+	env = setPipelineEnvSlice(env, "GOTMPDIR", "")
+	env = setPipelineEnvSlice(env, "NTM_PIPELINE_TEST_CWD_ISOLATED", "1")
+	env = setPipelineEnvSlice(env, isolatedPipelineTestTargetEnv, t.Name())
+
+	cmd := exec.CommandContext(t.Context(), exe, args...)
+	cmd.Dir = childRoot
+	cmd.Env = env
+	cmd.WaitDelay = 5 * time.Second
+	out, err := cmd.CombinedOutput()
+	outStr := string(out)
+	if err != nil {
+		t.Fatalf("isolated test %s failed: %v\n%s", t.Name(), err, outStr)
+	}
+	if strings.Contains(outStr, "--- SKIP: "+t.Name()+" ") {
+		t.Skipf("isolated test %s skipped:\n%s", t.Name(), outStr)
+	}
+	if !strings.Contains(outStr, "--- PASS: "+t.Name()+" ") {
+		t.Fatalf("isolated test %s did not report PASS:\n%s", t.Name(), outStr)
+	}
+	return true
 }
 
 // runPaneLockHelper takes the pane lock, signals readiness, holds, releases.

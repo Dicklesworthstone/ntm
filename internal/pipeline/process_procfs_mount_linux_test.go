@@ -17,13 +17,13 @@ func TestCommandProcfsVisibilityUsesVisibleKernelMount(t *testing.T) {
 	const hiddenRestricted = "91 42 0:30 / /proc rw,nosuid,nodev,noexec - proc proc rw,hidepid=2\n"
 	const visibleRestricted = "92 91 0:30 / /proc rw,nosuid,nodev,noexec - proc proc rw,hidepid=2\n"
 	for _, tc := range []struct {
-		name          string
-		mountinfo     string
-		visibleID     uint64
-		visibleErr    error
-		wantSuccess   bool
-		wantLookups   int
-		wantFragment  string
+		name         string
+		mountinfo    string
+		visibleID    uint64
+		visibleErr   error
+		wantSuccess  bool
+		wantLookups  int
+		wantFragment string
 	}{
 		{name: "hidden restricted mount before visible", mountinfo: hiddenRestricted + accessible, visibleID: 92, wantSuccess: true, wantLookups: 1},
 		{name: "hidden restricted mount after visible", mountinfo: accessible + hiddenRestricted, visibleID: 92, wantSuccess: true, wantLookups: 1},

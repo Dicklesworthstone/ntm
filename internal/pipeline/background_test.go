@@ -80,13 +80,12 @@ func TestBackgroundProcess(t *testing.T) {
 func backgroundFixture(t *testing.T, fail bool) string {
 	t.Helper()
 	root := t.TempDir()
-	release := filepath.Join(root, "release")
-	t.Cleanup(func() { _ = os.WriteFile(release, []byte("release"), 0600) })
+	waitRelease, _ := newShellGate(t, root, "release")
 	last := "printf completed > marker"
 	if fail {
 		last = "exit 9"
 	}
-	command := "printf started > started; while [ ! -f release ]; do sleep 0.01; done; " + last
+	command := "printf started > started; " + waitRelease + "; " + last
 	// Use the native workflow shape. Several schema fields have different
 	// JSON and YAML marshalers, so JSON-marshaling a Workflow is not a valid
 	// way to make a YAML fixture even though JSON syntax is valid YAML.
@@ -155,9 +154,7 @@ func TestBackgroundPipelineSurvivesLauncherExit(t *testing.T) {
 			if _, err := os.Stat(filepath.Join(root, "marker")); !errors.Is(err, os.ErrNotExist) {
 				t.Fatal("workflow escaped the release gate")
 			}
-			if err := os.WriteFile(filepath.Join(root, "release"), []byte("go"), 0600); err != nil {
-				t.Fatal(err)
-			}
+			releaseShellGate(root, "release")
 			st := awaitBackgroundState(t, root, out.RunID, StatusCompleted)
 			if mode == "launch" {
 				ids, err := json.Marshal(st.Variables["work_ids"])
@@ -184,9 +181,7 @@ func TestBackgroundPipelineFailurePersistsRealOutcome(t *testing.T) {
 	if err != nil {
 		t.Fatalf("launch: %v %s", err, raw)
 	}
-	if err := os.WriteFile(filepath.Join(root, "release"), []byte("go"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	releaseShellGate(root, "release")
 	st := awaitBackgroundState(t, root, "run-fails", StatusFailed)
 	if len(st.Errors) != 1 || !st.Errors[0].Fatal || !strings.Contains(st.Errors[0].Message, "exit_code=9") {
 		t.Fatalf("failed workflow must retain one fatal command cause: %+v", st.Errors)
@@ -463,6 +458,7 @@ func TestBackgroundRequestAndLogPermissions(t *testing.T) {
 }
 
 func TestBackgroundDryRunCreatesNoWorkerArtifacts(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	workflow := &Workflow{SchemaVersion: "2.0", Name: "dry-background", Steps: []Step{{ID: "never", Command: "exit 99"}}}
 	cfg := DefaultExecutorConfig("background")

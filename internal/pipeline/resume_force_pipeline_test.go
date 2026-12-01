@@ -18,6 +18,7 @@ func TestResumeForceReplayRunsCompletedLoopSuffix(t *testing.T) {
 	t.Parallel()
 	for _, kind := range []string{"loop_items", "foreach_rounds"} {
 		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
 			project := t.TempDir()
 			iterations := filepath.Join(project, "iterations.log")
 			independent := filepath.Join(project, "independent.log")
@@ -69,6 +70,7 @@ func TestResumeForceReplayRunsCompletedLoopSuffix(t *testing.T) {
 }
 
 func TestResumeForceReplayRefusalPreservesDiskAndSideEffects(t *testing.T) {
+	t.Parallel()
 	project := t.TempDir()
 	marker := filepath.Join(project, "consumer.log")
 	workflow := &Workflow{

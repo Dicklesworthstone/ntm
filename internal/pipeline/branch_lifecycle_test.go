@@ -66,6 +66,7 @@ func TestBranchLifecycleRetriesAndFiresSuccessHookOnce(t *testing.T) {
 	t.Parallel()
 	for _, inherited := range []bool{false, true} {
 		t.Run(fmt.Sprintf("inherited=%v", inherited), func(t *testing.T) {
+			t.Parallel()
 			cfg := branchLifecycleConfig(t)
 			child := Step{
 				ID: "work", Command: "printf x >> attempts; if [ ! -f tried ]; then printf tried > tried; exit 7; fi; printf recovered",
@@ -151,6 +152,7 @@ func TestBranchLifecycleRejectsUnresolvedSelectorBeforeShellOrDefault(t *testing
 	t.Parallel()
 	for _, shell := range []bool{false, true} {
 		t.Run(fmt.Sprintf("shell=%v", shell), func(t *testing.T) {
+			t.Parallel()
 			cfg := branchLifecycleConfig(t)
 			workflow := branchLifecycleWorkflow(Step{ID: "unused", Command: "true"})
 			workflow.Steps[0].Branch = "${vars.missing}"
@@ -213,9 +215,10 @@ type branchLifecycleOutcome struct {
 func TestBranchLifecyclePersistsCompletedChildWhileNextChildRuns(t *testing.T) {
 	t.Parallel()
 	cfg := branchLifecycleConfig(t)
+	waitRelease, release := newShellGate(t, cfg.ProjectDir, "release")
 	workflow := branchLifecycleWorkflow(
 		Step{ID: "first", Command: "printf completed", OutputVar: "first_output"},
-		Step{ID: "waiting", Command: "printf ready > waiting; while [ ! -f release ]; do sleep 0.01; done; printf finished"},
+		Step{ID: "waiting", Command: "printf ready > waiting; " + waitRelease + "; printf finished"},
 	)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan branchLifecycleOutcome, 1)
@@ -225,7 +228,7 @@ func TestBranchLifecyclePersistsCompletedChildWhileNextChildRuns(t *testing.T) {
 		st, err := RunControlledPipeline(ctx, workflow, nil, cfg, nil)
 		done <- branchLifecycleOutcome{st, err}
 	}()
-	t.Cleanup(func() { cancel(); <-exited })
+	t.Cleanup(func() { release(); cancel(); <-exited })
 	deadline := time.Now().Add(4 * time.Second)
 	for {
 		if _, err := os.Stat(filepath.Join(cfg.ProjectDir, "waiting")); err == nil {
@@ -252,9 +255,7 @@ func TestBranchLifecyclePersistsCompletedChildWhileNextChildRuns(t *testing.T) {
 	if checkpoint.Variables["first_output"] != "completed" {
 		t.Fatal("completed child's output was not checkpointed")
 	}
-	if err := os.WriteFile(filepath.Join(cfg.ProjectDir, "release"), []byte("go"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	release()
 	out := <-done
 	if out.err != nil || out.state.Status != StatusCompleted {
 		t.Fatalf("branch did not finish: %+v", out)
@@ -264,8 +265,10 @@ func TestBranchLifecyclePersistsCompletedChildWhileNextChildRuns(t *testing.T) {
 func TestBranchLifecycleScopeDoesNotUndoSiblingUpdates(t *testing.T) {
 	t.Parallel()
 	cfg := branchLifecycleConfig(t)
-	workflow := branchLifecycleWorkflow(Step{ID: "wait", Command: "printf ready > branch-ready; while [ ! -f release ]; do sleep 0.01; done"})
-	workflow.Steps = append(workflow.Steps, Step{ID: "sibling", Command: "while [ ! -f branch-ready ]; do sleep 0.01; done; printf newer", OutputVar: "outside"})
+	waitRelease, release := newShellGate(t, cfg.ProjectDir, "release")
+	waitBranchReady, signalBranchReady, _ := newShellGateWithSignal(t, cfg.ProjectDir, "branch-ready")
+	workflow := branchLifecycleWorkflow(Step{ID: "wait", Command: "printf ready > branch-ready; " + signalBranchReady + "; " + waitRelease})
+	workflow.Steps = append(workflow.Steps, Step{ID: "sibling", Command: waitBranchReady + "; printf newer", OutputVar: "outside"})
 	executor := NewExecutor(cfg)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan branchLifecycleOutcome, 1)
@@ -275,7 +278,7 @@ func TestBranchLifecycleScopeDoesNotUndoSiblingUpdates(t *testing.T) {
 		st, err := executor.Run(ctx, workflow, map[string]interface{}{"outside": "older"}, nil)
 		done <- branchLifecycleOutcome{st, err}
 	}()
-	t.Cleanup(func() { cancel(); <-exited })
+	t.Cleanup(func() { release(); cancel(); <-exited })
 	deadline := time.Now().Add(4 * time.Second)
 	for {
 		if st := executor.GetState(); st != nil && st.Variables["outside"] == "newer" {
@@ -286,9 +289,7 @@ func TestBranchLifecycleScopeDoesNotUndoSiblingUpdates(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if err := os.WriteFile(filepath.Join(cfg.ProjectDir, "release"), []byte("go"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	release()
 	out := <-done
 	if out.err != nil || out.state.Status != StatusCompleted || out.state.Variables["outside"] != "newer" {
 		t.Fatalf("branch rolled back a completed sibling's update: %+v %v", out.state, out.err)

@@ -57,7 +57,7 @@ func waitCommandWithProcPGID(ctx context.Context, cmd *exec.Cmd) (result command
 		)
 	}()
 	if cmd.WaitDelay == 0 {
-		cmd.WaitDelay = effectiveCommandPipeDrainTimeout()
+		cmd.WaitDelay = effectiveCommandPipeDrainTimeoutCtx(ctx)
 	}
 	leaderExitedBeforeSignal := false
 	// All group signals must finish before this handoff. Wait owns cmd from
@@ -68,7 +68,7 @@ func waitCommandWithProcPGID(ctx context.Context, cmd *exec.Cmd) (result command
 	reap := func(result commandCleanupResult) commandCleanupResult {
 		done := make(chan error, 1)
 		go func() { done <- cmd.Wait() }()
-		timer := time.NewTimer(effectiveCommandPipeDrainTimeout() + cmd.WaitDelay)
+		timer := time.NewTimer(effectiveCommandPipeDrainTimeoutCtx(ctx) + cmd.WaitDelay)
 		defer timer.Stop()
 		select {
 		case err := <-done:
@@ -155,7 +155,7 @@ func cleanupCancelledCommandGroup(ctx context.Context, cmd *exec.Cmd, observatio
 	if termErr != nil && !errors.Is(termErr, os.ErrProcessDone) {
 		result.Err = errors.Join(result.Err, fmt.Errorf("terminate command group: %w", termErr))
 	}
-	grace, cancel := context.WithTimeout(context.WithoutCancel(ctx), effectiveCommandCancelGracePeriod())
+	grace, cancel := context.WithTimeout(context.WithoutCancel(ctx), effectiveCommandCancelGracePeriodCtx(ctx))
 	graceErr := waitCommandGroupQuiescent(grace, cmd.Process.Pid)
 	cancel()
 	// The deadline alone means live work used its normal grace allowance.
@@ -178,7 +178,7 @@ func cleanupCancelledCommandGroup(ctx context.Context, cmd *exec.Cmd, observatio
 	if errors.Is(killErr, os.ErrProcessDone) {
 		killErr = nil
 	}
-	settle, stop := withCommandSettlementBudget(ctx, effectiveCommandPipeDrainTimeout())
+	settle, stop := withCommandSettlementBudget(ctx, effectiveCommandPipeDrainTimeoutCtx(ctx))
 	quietErr := waitCommandGroupQuiescent(settle, cmd.Process.Pid)
 	stop()
 	if killErr == nil {
@@ -219,7 +219,7 @@ func cleanupCommandAfterObservationFailure(ctx context.Context, cmd *exec.Cmd, o
 	}
 	var cleanupErr error
 	handleErr := cmd.Process.WithHandle(func(handle uintptr) {
-		result.SignalSent, cleanupErr = cancelCommandLeaderWithHandle(int(handle), effectiveCommandCancelGracePeriod(), commandLeaderHandleOps{
+		result.SignalSent, cleanupErr = cancelCommandLeaderWithHandle(int(handle), effectiveCommandCancelGracePeriodCtx(ctx), commandLeaderHandleOps{
 			signal: unix.PidfdSendSignal,
 			poll:   unix.Poll,
 		})
@@ -257,7 +257,7 @@ func cancelCommandLeaderWithHandle(fd int, grace time.Duration, ops commandLeade
 		if remaining <= 0 {
 			break
 		}
-		interval := min(remaining, effectiveCommandGroupPollInterval())
+		interval := min(remaining, effectiveCommandGroupPollIntervalCtx(nil))
 		started := time.Now()
 		fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
 		_, err := ops.poll(fds, int((interval+time.Millisecond-1)/time.Millisecond))
@@ -317,7 +317,10 @@ const (
 
 var commandLeaderObservationRetryTimeout = defaultCommandLeaderObservationRetryTimeout
 
-func effectiveCommandLeaderObservationRetryTimeout() time.Duration {
+func effectiveCommandLeaderObservationRetryTimeoutCtx(ctx context.Context) time.Duration {
+	if override, ok := commandTimingOverrideFromContext(ctx); ok && override.leaderRetry > 0 {
+		return override.leaderRetry
+	}
 	return effectiveCommandTiming(
 		commandLeaderObservationRetryTimeout,
 		defaultCommandLeaderObservationRetryTimeout,
@@ -366,7 +369,7 @@ func retryCommandLeaderObservation(ctx context.Context, pid int, stableHandle bo
 		}
 		return errors.Join(firstObservationErr, observationErr)
 	}
-	ticker := time.NewTicker(effectiveCommandGroupPollInterval())
+	ticker := time.NewTicker(effectiveCommandGroupPollIntervalCtx(ctx))
 	defer ticker.Stop()
 	var deadline *time.Timer
 	var deadlineC <-chan time.Time
@@ -385,7 +388,7 @@ func retryCommandLeaderObservation(ctx context.Context, pid int, stableHandle bo
 			// Unsupported pidfd observation cannot silently switch to an
 			// unbounded numeric probe. The same bound keeps explicit
 			// cancellation effective when observation never recovers.
-			deadline = time.NewTimer(effectiveCommandLeaderObservationRetryTimeout())
+			deadline = time.NewTimer(effectiveCommandLeaderObservationRetryTimeoutCtx(ctx))
 			deadlineC = deadline.C
 			cancelled = nil
 		}
@@ -492,7 +495,7 @@ func waitCommandLeaderExit(ctx context.Context, process *os.Process) error {
 			}
 		}
 	}
-	ticker := time.NewTicker(effectiveCommandGroupPollInterval())
+	ticker := time.NewTicker(effectiveCommandGroupPollIntervalCtx(ctx))
 	defer ticker.Stop()
 	for {
 		if err := ctx.Err(); err != nil {
@@ -603,7 +606,7 @@ func commandGroupHasLiveMembersContext(ctx context.Context, pgid int) (bool, err
 				// Avoid unbounded 100% CPU spinning on long-lived caller
 				// contexts under sustained host fork storms, and refresh mount
 				// visibility + birth counters before the next retry wave.
-				backoff := effectiveCommandGroupPollInterval()
+				backoff := effectiveCommandGroupPollIntervalCtx(ctx)
 				if backoff > 5*time.Millisecond {
 					backoff = 5 * time.Millisecond
 				}

@@ -227,6 +227,7 @@ func TestParallelChildDAGResumeCompletedOuterRestoresNestedCollections(t *testin
 	}
 	for _, mode := range []OutputVarMode{OutputVarModeAggregate, OutputVarModeCollect, OutputVarModeLast} {
 		t.Run(string(mode), func(t *testing.T) {
+			t.Parallel()
 			cfg := DefaultExecutorConfig("completed-outer-resume")
 			cfg.ProjectDir = t.TempDir()
 			check := `test '${vars.values.0}' = one && test '${vars.values.1}' = two`
@@ -291,12 +292,13 @@ func TestParallelChildDAGResumeFinishesSuccessHooksWithoutRepeatingProducer(t *t
 	}
 	cfg := DefaultExecutorConfig("parallel-hook-recovery")
 	cfg.ProjectDir = t.TempDir()
+	waitResumeOK, releaseResumeOK := newShellGate(t, cfg.ProjectDir, "resume-ok")
 	workflow := &Workflow{
 		SchemaVersion: SchemaVersion, Name: "parallel-hook-recovery", Settings: DefaultWorkflowSettings(),
 		Steps: []Step{{ID: "group", Parallel: ParallelSpec{Steps: []Step{
 			{ID: "producer", Command: "printf 'producer\\n' >> hook-effects; printf value", OnSuccess: []Step{
 				{ID: "first", Command: "printf 'first\\n' >> hook-effects"},
-				{ID: "second", Command: "touch hook-started; while [ ! -f resume-ok ]; do sleep 0.01; done; printf 'second\\n' >> hook-effects"},
+				{ID: "second", Command: "touch hook-started; " + waitResumeOK + "; printf 'second\\n' >> hook-effects"},
 			}},
 			{ID: "consumer", DependsOn: []string{"producer"}, Command: "printf 'consumer\\n' >> hook-effects; printf done"},
 		}}}},
@@ -341,9 +343,7 @@ waitHook:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(cfg.ProjectDir, "resume-ok"), nil, 0600); err != nil {
-		t.Fatal(err)
-	}
+	releaseResumeOK()
 	resumeCtx, stopResume := context.WithTimeout(context.Background(), 10*time.Second)
 	defer stopResume()
 	state, err := NewExecutor(cfg).Resume(resumeCtx, workflow, prior, nil)

@@ -125,6 +125,7 @@ func TestWriteDispatchLog_TwoWritesInOneSecondLeaveTwoFiles(t *testing.T) {
 }
 
 func TestExecuteTemplate_WritesFormattedDispatchLog(t *testing.T) {
+	t.Parallel()
 	tmpDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(tmpDir, "MO.md"), []byte("Hello <NAME>"), 0o644); err != nil {
 		t.Fatal(err)
@@ -172,6 +173,7 @@ func TestExecuteTemplate_WritesFormattedDispatchLog(t *testing.T) {
 }
 
 func TestExecuteTemplate_SkipsDispatchLogWhenDisabled(t *testing.T) {
+	t.Parallel()
 	tmpDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(tmpDir, "MO.md"), []byte("Hello"), 0o644); err != nil {
 		t.Fatal(err)

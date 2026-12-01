@@ -256,6 +256,7 @@ func TestForeachMaterializationPreservesOuterLoopBindings(t *testing.T) {
 }
 
 func TestApplyResumeStateConcurrentWithSnapshots(t *testing.T) {
+	t.Parallel()
 	const stepCount = 200
 
 	workflow := &Workflow{

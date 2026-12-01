@@ -226,7 +226,7 @@ func (v *workflowValues) UnmarshalYAML(node *yaml.Node) error {
 	if err != nil {
 		return err
 	}
-	if resolved == nil || resolved.ShortTag() == "!!null" {
+	if resolved == nil || (resolved.Kind == yaml.ScalarNode && resolved.ShortTag() == "!!null") {
 		*v = nil
 		return nil
 	}

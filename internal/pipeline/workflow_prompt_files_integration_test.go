@@ -8,9 +8,11 @@ import (
 )
 
 func TestWorkflowSnapshotRoundTripsAndVerifiesPromptFiles(t *testing.T) {
+	t.Parallel()
 	for _, background := range []bool{false, true} {
 		name := map[bool]string{false: "direct", true: "background"}[background]
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			root := t.TempDir()
 			input := filepath.Join(root, "instructions.md")
 			const original = "raw ${TASK} {{PARAM}}"
@@ -54,6 +56,7 @@ func TestWorkflowSnapshotRoundTripsAndVerifiesPromptFiles(t *testing.T) {
 }
 
 func TestControlledForegroundFreezesPromptFiles(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	input := filepath.Join(root, "instructions.md")
 	writeSnapshotTemplate(t, input, "original foreground input")

@@ -23,8 +23,15 @@ import (
 // Exercise the public executor and real Agent Mail JSON-RPC client. Only the
 // br process boundary is supplied by the test; no step executor is replaced.
 func TestForeachNativeFieldsRunUsesPerItemRequests(t *testing.T) {
+	if !isIsolatedPipelineTestChild() {
+		t.Parallel()
+	}
 	for _, parallel := range []bool{false, true} {
+		parallel := parallel
 		t.Run(fmt.Sprintf("parallel=%t", parallel), func(t *testing.T) {
+			if runIsolatedPipelineTest(t) {
+				return
+			}
 			server, requests := newForeachNativeMailFixture(t)
 			defer server.Close()
 			t.Setenv("AGENT_MAIL_URL", server.URL)

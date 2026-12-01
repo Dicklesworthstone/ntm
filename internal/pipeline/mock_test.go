@@ -309,6 +309,7 @@ func TestAgentScripterNoMatchReturnsClearError(t *testing.T) {
 }
 
 func TestExecutorRunUsesMockTmuxClient(t *testing.T) {
+	t.Parallel()
 	mock := NewMockTmuxClient()
 	mock.AddPane("mock-session", tmux.Pane{
 		ID:    "%1",

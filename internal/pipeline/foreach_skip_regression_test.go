@@ -7,6 +7,7 @@ import (
 )
 
 func TestExecuteForeachSkippedOptionalBodyStepContinuesIteration(t *testing.T) {
+	t.Parallel()
 	workflow := &Workflow{
 		SchemaVersion: SchemaVersion,
 		Name:          "foreach-skipped-optional-body",

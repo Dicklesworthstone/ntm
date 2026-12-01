@@ -66,6 +66,7 @@ func TestForeach_ItemsDriftDetectedOnResume(t *testing.T) {
 // bd-gstw3: a fresh foreach run must record the items fingerprint so
 // subsequent resumes can verify against it.
 func TestForeach_FingerprintRecordedOnFirstRun(t *testing.T) {
+	t.Parallel()
 	cfg := DefaultExecutorConfig("foreach-fp-record")
 	cfg.ProjectDir = t.TempDir()
 	executor := NewExecutor(cfg)

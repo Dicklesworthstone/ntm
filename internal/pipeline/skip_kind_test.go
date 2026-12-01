@@ -33,6 +33,7 @@ func TestSkipKind_WhenConditionFalse(t *testing.T) {
 }
 
 func TestSkipKind_FailedDependency(t *testing.T) {
+	t.Parallel()
 	workflow := &Workflow{
 		SchemaVersion: SchemaVersion,
 		Name:          "skip-kind-failed-dep",
@@ -45,7 +46,9 @@ func TestSkipKind_FailedDependency(t *testing.T) {
 		},
 	}
 
-	e := NewExecutor(DefaultExecutorConfig("test"))
+	cfg := DefaultExecutorConfig("test")
+	cfg.ProjectDir = t.TempDir()
+	e := NewExecutor(cfg)
 	state, err := e.Run(context.Background(), workflow, nil, nil)
 	if err != nil {
 		t.Fatalf("Run() error = %v", err)

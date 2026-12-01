@@ -22,12 +22,12 @@ func branchLeafMailWorkflowStep() Step {
 }
 
 func TestBranchLeafRetryAdoptsMailAndRestoresParsedOutput(t *testing.T) {
+	t.Parallel()
 	server, requests := newAgentMailRuntimeFixture(t, "")
 	t.Cleanup(server.Close)
-	t.Setenv("AGENT_MAIL_URL", server.URL+"/")
-	t.Setenv("AGENT_MAIL_TOKEN", "")
 	step := branchLeafMailWorkflowStep()
 	e, workflow, cfg := decisionTestExecutor(t, step)
+	e.config.AgentMailURL = server.URL + "/"
 	e.state.Variables["sent"] = "outer"
 	e.state.Variables["sent_parsed"] = map[string]interface{}{"outer": true}
 
@@ -56,11 +56,11 @@ func TestBranchLeafRetryAdoptsMailAndRestoresParsedOutput(t *testing.T) {
 }
 
 func TestBranchLeafControlledResumeDoesNotRepeatCompletedMessage(t *testing.T) {
+	t.Parallel()
 	server, requests := newAgentMailRuntimeFixture(t, "")
 	t.Cleanup(server.Close)
-	t.Setenv("AGENT_MAIL_URL", server.URL+"/")
-	t.Setenv("AGENT_MAIL_TOKEN", "")
 	_, workflow, cfg := decisionTestExecutor(t, branchLeafMailWorkflowStep())
+	cfg.AgentMailURL = server.URL + "/"
 	first, err := RunControlledPipeline(context.Background(), workflow, nil, cfg, nil)
 	if err == nil || first == nil || first.Status != StatusFailed || len(requests()) != 1 {
 		t.Fatalf("first controlled attempt: %+v %v requests=%+v", first, err, requests())
@@ -95,8 +95,15 @@ func TestBranchLeafControlledResumeDoesNotRepeatCompletedMessage(t *testing.T) {
 }
 
 func TestBranchLeafRetryRetainsWhenDecision(t *testing.T) {
+	if !isIsolatedPipelineTestChild() {
+		t.Parallel()
+	}
 	for _, initiallyEnabled := range []bool{false, true} {
+		initiallyEnabled := initiallyEnabled
 		t.Run(map[bool]string{false: "skipped", true: "completed"}[initiallyEnabled], func(t *testing.T) {
+			if runIsolatedPipelineTest(t) {
+				return
+			}
 			t.Setenv("NTM_BRANCH_LEAF_ENABLED", map[bool]string{false: "false", true: "true"}[initiallyEnabled])
 			step := Step{ID: "route", Branch: "chosen", Branches: map[string]interface{}{
 				"chosen": []Step{

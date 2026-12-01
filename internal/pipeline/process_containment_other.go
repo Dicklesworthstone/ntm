@@ -22,7 +22,15 @@ func ExitFromStepReaper(outcome StepReaperOutcome) {
 	os.Exit(outcome.ExitCode)
 }
 
-func previewContainmentTier(_ context.Context) string {
+func previewContainmentTier(ctx context.Context) string {
+	if ctx != nil {
+		if tier, ok := ctx.Value(commandContainmentTierTestKey{}).(string); ok {
+			tier = strings.TrimSpace(tier)
+			if validContainmentTier(tier) {
+				return tier
+			}
+		}
+	}
 	forced := strings.TrimSpace(os.Getenv(ContainmentTierEnv))
 	if validContainmentTier(forced) {
 		return forced
@@ -30,10 +38,11 @@ func previewContainmentTier(_ context.Context) string {
 	return ContainmentTierProcPGID
 }
 
-func startCommandWithContainment(_ context.Context, cmd *exec.Cmd, opts commandStartOptions) (commandContainmentMetadata, error) {
+func startCommandWithContainment(ctx context.Context, cmd *exec.Cmd, opts commandStartOptions) (commandContainmentMetadata, error) {
 	if cmd == nil {
 		return commandContainmentMetadata{}, errors.New("cannot start nil command")
 	}
+	applyCommandTimingWaitDelay(ctx, cmd)
 	configureCommandProcessGroup(cmd)
 	if opts.ExitCodeFile != "" && len(cmd.Args) == 3 && cmd.Args[0] == "/bin/sh" && cmd.Args[1] == "-c" {
 		cmd.Args[2] = wrapShellCommandForExitReceipt(cmd.Args[2], opts.ExitCodeFile, opts.StepID, opts.StepHash)

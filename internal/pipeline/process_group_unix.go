@@ -50,7 +50,10 @@ func effectiveCommandTiming(current, prodDefault, testDefault time.Duration) tim
 	return current
 }
 
-func effectiveCommandCancelGracePeriod() time.Duration {
+func effectiveCommandCancelGracePeriodCtx(ctx context.Context) time.Duration {
+	if override, ok := commandTimingOverrideFromContext(ctx); ok && override.cancelGrace > 0 {
+		return override.cancelGrace
+	}
 	return effectiveCommandTiming(commandCancelGracePeriod, defaultCommandCancelGracePeriod, testCommandCancelGracePeriod)
 }
 
@@ -58,11 +61,24 @@ func effectiveCommandPipeDrainTimeout() time.Duration {
 	return effectiveCommandTiming(commandPipeDrainTimeout, defaultCommandPipeDrainTimeout, testCommandPipeDrainTimeout)
 }
 
-func effectiveCommandGroupPollInterval() time.Duration {
+func effectiveCommandPipeDrainTimeoutCtx(ctx context.Context) time.Duration {
+	if override, ok := commandTimingOverrideFromContext(ctx); ok && override.pipeDrain > 0 {
+		return override.pipeDrain
+	}
+	return effectiveCommandPipeDrainTimeout()
+}
+
+func effectiveCommandGroupPollIntervalCtx(ctx context.Context) time.Duration {
+	if override, ok := commandTimingOverrideFromContext(ctx); ok && override.groupPoll > 0 {
+		return override.groupPoll
+	}
 	return effectiveCommandTiming(commandGroupPollInterval, defaultCommandGroupPollInterval, testCommandGroupPollInterval)
 }
 
-func effectiveCommandSettlementRecoveryTimeout() time.Duration {
+func effectiveCommandSettlementRecoveryTimeoutCtx(ctx context.Context) time.Duration {
+	if override, ok := commandTimingOverrideFromContext(ctx); ok && override.settlementRecovery > 0 {
+		return override.settlementRecovery
+	}
 	return effectiveCommandTiming(commandSettlementRecoveryTimeout, defaultCommandSettlementRecoveryBudget, testCommandSettlementRecoveryBudget)
 }
 
@@ -225,7 +241,7 @@ func waitCommandGroupObservation(ctx context.Context, pgid int, observe func() (
 			observe = func() (bool, error) { return hook(ctx, pgid) }
 		}
 	}
-	ticker := time.NewTicker(effectiveCommandGroupPollInterval())
+	ticker := time.NewTicker(effectiveCommandGroupPollIntervalCtx(ctx))
 	defer ticker.Stop()
 	var observationErr error
 	interrupted := func() error {
@@ -276,7 +292,7 @@ func reconcileCommandGroupSettlement(ctx context.Context, pgid int, observationE
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	recovery, cancel := withCommandSettlementBudget(ctx, effectiveCommandSettlementRecoveryTimeout())
+	recovery, cancel := withCommandSettlementBudget(ctx, effectiveCommandSettlementRecoveryTimeoutCtx(ctx))
 	defer cancel()
 	if err := waitCommandGroupQuiescent(recovery, pgid); err != nil {
 		return errors.Join(observationErr, fmt.Errorf("command group settlement recovery exhausted: %w", err))
@@ -291,7 +307,7 @@ func observeCommandGroupWithPS(ctx context.Context, pgid int) (bool, error) {
 	if pgid <= 1 {
 		return false, fmt.Errorf("inspect command process group: invalid group ID %d", pgid)
 	}
-	drainTimeout := effectiveCommandPipeDrainTimeout()
+	drainTimeout := effectiveCommandPipeDrainTimeoutCtx(ctx)
 	probe, cancel := context.WithTimeout(ctx, drainTimeout)
 	defer cancel()
 	// BSD and AIX ps name this column "state"; Solaris and illumos use "s".

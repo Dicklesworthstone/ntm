@@ -225,6 +225,7 @@ human notes after the roster
 }
 
 func TestExecutorTemplateParamsResolveBoundPaneMetadata(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	writeFile(t, filepath.Join(dir, "dispatch.md"), `
 **Parameters:** <ROLE>, <MODEL>, <DOMAIN>

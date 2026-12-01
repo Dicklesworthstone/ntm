@@ -7,6 +7,7 @@ import (
 )
 
 func TestExecuteForeachLoopControlRunsControllingStepBody(t *testing.T) {
+	t.Parallel()
 	workflow, err := ParseString(`
 schema_version: "2.0"
 name: foreach-loop-control-body

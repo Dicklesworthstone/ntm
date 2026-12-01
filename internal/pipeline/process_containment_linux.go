@@ -79,8 +79,17 @@ func hasTier3FaultInjectionHooks(ctx context.Context) bool {
 		ctx.Value(commandLeaderObservationTestHookKey{}) != nil
 }
 
+func forcedContainmentTier(ctx context.Context) string {
+	if ctx != nil {
+		if tier, ok := ctx.Value(commandContainmentTierTestKey{}).(string); ok && strings.TrimSpace(tier) != "" {
+			return strings.TrimSpace(tier)
+		}
+	}
+	return strings.TrimSpace(os.Getenv(ContainmentTierEnv))
+}
+
 func previewContainmentTier(ctx context.Context) string {
-	forced := strings.TrimSpace(os.Getenv(ContainmentTierEnv))
+	forced := forcedContainmentTier(ctx)
 	if validContainmentTier(forced) {
 		return forced
 	}
@@ -100,11 +109,12 @@ func startCommandWithContainment(ctx context.Context, cmd *exec.Cmd, opts comman
 	if cmd == nil {
 		return commandContainmentMetadata{}, errors.New("cannot start nil command")
 	}
+	applyCommandTimingWaitDelay(ctx, cmd)
 	if cmd.SysProcAttr == nil || !cmd.SysProcAttr.Setpgid {
 		configureCommandProcessGroup(cmd)
 	}
 
-	forced := strings.TrimSpace(os.Getenv(ContainmentTierEnv))
+	forced := forcedContainmentTier(ctx)
 	if forced != "" && !validContainmentTier(forced) {
 		return commandContainmentMetadata{}, fmt.Errorf("invalid %s=%q", ContainmentTierEnv, forced)
 	}
@@ -455,10 +465,10 @@ func leaderExitedFast(pidfd int, pid int) bool {
 	return observeCommandExit(pid, syscall.WNOHANG) == nil
 }
 
-func reapContainedLeader(cmd *exec.Cmd, leaderExitedBeforeSignal bool, result commandCleanupResult) commandCleanupResult {
+func reapContainedLeader(ctx context.Context, cmd *exec.Cmd, leaderExitedBeforeSignal bool, result commandCleanupResult) commandCleanupResult {
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
-	waitBudget := effectiveCommandPipeDrainTimeout() + cmd.WaitDelay
+	waitBudget := effectiveCommandPipeDrainTimeoutCtx(ctx) + cmd.WaitDelay
 	timer := time.NewTimer(waitBudget)
 	defer timer.Stop()
 	select {
@@ -481,7 +491,7 @@ func waitCommandWithCgroupV2(ctx context.Context, cmd *exec.Cmd, handle *linuxCo
 	defer func() { verifyCommandOutputSettlement(cmd, &result) }()
 	defer closeContainmentPIDFD(handle)
 	if cmd.WaitDelay == 0 {
-		cmd.WaitDelay = effectiveCommandPipeDrainTimeout()
+		cmd.WaitDelay = effectiveCommandPipeDrainTimeoutCtx(ctx)
 	}
 
 	leaderExitedBeforeSignal := leaderExitedFast(handle.pidfd, cmd.Process.Pid)
@@ -489,7 +499,7 @@ func waitCommandWithCgroupV2(ctx context.Context, cmd *exec.Cmd, handle *linuxCo
 	waitErr := waitCgroupPopulatedZero(ctx, handle.leafDir)
 	if waitErr == nil && ctx.Err() == nil {
 		settleLatencyUS := time.Since(waitStart).Microseconds()
-		result = reapContainedLeader(cmd, true, commandCleanupResult{Settled: true})
+		result = reapContainedLeader(ctx, cmd, true, commandCleanupResult{Settled: true})
 		removeCgroupLeaf(handle.leafDir)
 		slog.Debug("command containment settled",
 			"containment_tier", ContainmentTierCgroupV2,
@@ -503,7 +513,7 @@ func waitCommandWithCgroupV2(ctx context.Context, cmd *exec.Cmd, handle *linuxCo
 	if ctx.Err() == nil {
 		// Inotify/cgroup observation failed unexpectedly without caller cancellation.
 		closeContainmentPIDFD(handle)
-		return reapContainedLeader(cmd, leaderExitedBeforeSignal, cleanupCommandAfterObservationFailure(ctx, cmd, waitErr))
+		return reapContainedLeader(ctx, cmd, leaderExitedBeforeSignal, cleanupCommandAfterObservationFailure(ctx, cmd, waitErr))
 	}
 
 	leaderExitedBeforeSignal = leaderExitedBeforeSignal || leaderExitedFast(handle.pidfd, cmd.Process.Pid)
@@ -519,7 +529,7 @@ func waitCommandWithCgroupV2(ctx context.Context, cmd *exec.Cmd, handle *linuxCo
 		result.Err = errors.Join(result.Err, fmt.Errorf("terminate cgroup command group: %w", termErr))
 	}
 
-	graceCtx, graceCancel := context.WithTimeout(context.WithoutCancel(ctx), effectiveCommandCancelGracePeriod())
+	graceCtx, graceCancel := context.WithTimeout(context.WithoutCancel(ctx), effectiveCommandCancelGracePeriodCtx(ctx))
 	graceErr := waitCgroupPopulatedZero(graceCtx, handle.leafDir)
 	graceCancel()
 	if graceErr != nil && graceErr != context.DeadlineExceeded {
@@ -532,7 +542,7 @@ func waitCommandWithCgroupV2(ctx context.Context, cmd *exec.Cmd, handle *linuxCo
 		killErr = nil
 	}
 
-	settleCtx, settleCancel := withCommandSettlementBudget(ctx, effectiveCommandPipeDrainTimeout())
+	settleCtx, settleCancel := withCommandSettlementBudget(ctx, effectiveCommandPipeDrainTimeoutCtx(ctx))
 	quietErr := waitCgroupPopulatedZero(settleCtx, handle.leafDir)
 	settleCancel()
 	if killErr == nil {
@@ -548,7 +558,7 @@ func waitCommandWithCgroupV2(ctx context.Context, cmd *exec.Cmd, handle *linuxCo
 	result.Err = errors.Join(result.Err, ctx.Err())
 	result.Settled = killErr == nil && quietErr == nil
 
-	result = reapContainedLeader(cmd, leaderExitedBeforeSignal, result)
+	result = reapContainedLeader(ctx, cmd, leaderExitedBeforeSignal, result)
 	if result.Settled {
 		removeCgroupLeaf(handle.leafDir)
 	}
@@ -602,7 +612,7 @@ func waitCgroupPopulatedZero(ctx context.Context, leafDir string) error {
 		if ctx.Err() != nil {
 			return interrupted()
 		}
-		retry := time.NewTimer(effectiveCommandGroupPollInterval())
+		retry := time.NewTimer(effectiveCommandGroupPollIntervalCtx(ctx))
 		select {
 		case <-ctx.Done():
 			retry.Stop()
@@ -619,7 +629,7 @@ func reconcileCgroupSettlement(ctx context.Context, leafDir string, observationE
 	if observationErr == nil || observationErr == context.DeadlineExceeded {
 		return observationErr
 	}
-	recovery, cancel := withCommandSettlementBudget(ctx, effectiveCommandSettlementRecoveryTimeout())
+	recovery, cancel := withCommandSettlementBudget(ctx, effectiveCommandSettlementRecoveryTimeoutCtx(ctx))
 	defer cancel()
 	if err := waitCgroupPopulatedZero(recovery, leafDir); err != nil {
 		return errors.Join(observationErr, fmt.Errorf("cgroup settlement recovery exhausted: %w", err))
@@ -989,7 +999,7 @@ func waitPIDFDOrLeaderExit(ctx context.Context, pidfd int, process *os.Process) 
 func waitCommandWithSubreaperPIDFD(ctx context.Context, cmd *exec.Cmd, handle *linuxContainmentHandle) (result commandCleanupResult) {
 	settleStart := time.Now()
 	defer func() {
-		verifySubreaperSettlement(cmd, handle, &result)
+		verifySubreaperSettlement(ctx, cmd, handle, &result)
 		verifyCommandOutputSettlement(cmd, &result)
 		message := "command containment unresolved"
 		if result.Settled {
@@ -1006,20 +1016,20 @@ func waitCommandWithSubreaperPIDFD(ctx context.Context, cmd *exec.Cmd, handle *l
 	}()
 	defer closeContainmentPIDFD(handle)
 	if cmd.WaitDelay == 0 {
-		cmd.WaitDelay = effectiveCommandPipeDrainTimeout()
+		cmd.WaitDelay = effectiveCommandPipeDrainTimeoutCtx(ctx)
 	}
 
 	leaderExitedBeforeSignal := leaderExitedFast(handle.pidfd, cmd.Process.Pid)
 	waitErr := waitPIDFDOrLeaderExit(ctx, handle.pidfd, cmd.Process)
 	if waitErr == nil && ctx.Err() == nil {
-		result = reapContainedLeader(cmd, true, commandCleanupResult{Settled: true})
+		result = reapContainedLeader(ctx, cmd, true, commandCleanupResult{Settled: true})
 		return result
 	}
 
 	settleStart = time.Now()
 	if ctx.Err() == nil {
 		closeContainmentPIDFD(handle)
-		return reapContainedLeader(cmd, leaderExitedBeforeSignal, cleanupCommandAfterObservationFailure(ctx, cmd, waitErr))
+		return reapContainedLeader(ctx, cmd, leaderExitedBeforeSignal, cleanupCommandAfterObservationFailure(ctx, cmd, waitErr))
 	}
 
 	leaderExitedBeforeSignal = leaderExitedBeforeSignal || leaderExitedFast(handle.pidfd, cmd.Process.Pid)
@@ -1047,7 +1057,7 @@ func waitCommandWithSubreaperPIDFD(ctx context.Context, cmd *exec.Cmd, handle *l
 		result.Err = errors.Join(result.Err, fmt.Errorf("terminate subreaper group: %w", termErr))
 	}
 
-	graceCtx, graceCancel := context.WithTimeout(context.WithoutCancel(ctx), effectiveCommandCancelGracePeriod())
+	graceCtx, graceCancel := context.WithTimeout(context.WithoutCancel(ctx), effectiveCommandCancelGracePeriodCtx(ctx))
 	graceErr := waitPIDFDOrLeaderExit(graceCtx, handle.pidfd, cmd.Process)
 	graceCancel()
 	if graceErr != nil && !errors.Is(graceErr, context.DeadlineExceeded) {
@@ -1067,7 +1077,7 @@ func waitCommandWithSubreaperPIDFD(ctx context.Context, cmd *exec.Cmd, handle *l
 			}
 			killErr = uErr
 		}
-		drainCtx, drainCancel := context.WithTimeout(context.WithoutCancel(ctx), effectiveCommandPipeDrainTimeout())
+		drainCtx, drainCancel := context.WithTimeout(context.WithoutCancel(ctx), effectiveCommandPipeDrainTimeoutCtx(ctx))
 		_ = waitPIDFDOrLeaderExit(drainCtx, handle.pidfd, cmd.Process)
 		drainCancel()
 
@@ -1080,7 +1090,7 @@ func waitCommandWithSubreaperPIDFD(ctx context.Context, cmd *exec.Cmd, handle *l
 		}
 	}
 
-	settleCtx, settleCancel := context.WithTimeout(context.WithoutCancel(ctx), effectiveCommandPipeDrainTimeout())
+	settleCtx, settleCancel := context.WithTimeout(context.WithoutCancel(ctx), effectiveCommandPipeDrainTimeoutCtx(ctx))
 	quietErr := waitPIDFDOrLeaderExit(settleCtx, handle.pidfd, cmd.Process)
 	settleCancel()
 
@@ -1093,7 +1103,7 @@ func waitCommandWithSubreaperPIDFD(ctx context.Context, cmd *exec.Cmd, handle *l
 	result.Err = errors.Join(result.Err, ctx.Err())
 	result.Settled = killErr == nil && quietErr == nil
 
-	result = reapContainedLeader(cmd, leaderExitedBeforeSignal, result)
+	result = reapContainedLeader(ctx, cmd, leaderExitedBeforeSignal, result)
 	return result
 }
 
@@ -1105,7 +1115,7 @@ func waitCommandWithSubreaperPIDFD(ctx context.Context, cmd *exec.Cmd, handle *l
 // The recorded outcome must also match the wrapper's actual wait status: a
 // wrapper killed after publishing proof must not turn payload success into a
 // failed command that can be retried automatically.
-func verifySubreaperSettlement(cmd *exec.Cmd, handle *linuxContainmentHandle, result *commandCleanupResult) {
+func verifySubreaperSettlement(ctx context.Context, cmd *exec.Cmd, handle *linuxContainmentHandle, result *commandCleanupResult) {
 	if !result.Settled {
 		return
 	}
@@ -1117,7 +1127,7 @@ func verifySubreaperSettlement(cmd *exec.Cmd, handle *linuxContainmentHandle, re
 		reject(nil)
 		return
 	}
-	if err := handle.settlement.SetReadDeadline(time.Now().Add(effectiveCommandPipeDrainTimeout())); err != nil {
+	if err := handle.settlement.SetReadDeadline(time.Now().Add(effectiveCommandPipeDrainTimeoutCtx(ctx))); err != nil {
 		reject(err)
 		return
 	}

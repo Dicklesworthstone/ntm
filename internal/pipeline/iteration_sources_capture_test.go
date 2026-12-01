@@ -169,10 +169,8 @@ func TestIterationSourceCaptureOwnsRedirectedDescendant(t *testing.T) {
 		t.Skip("unreaped-leader process ownership requires the Linux waiter")
 	}
 	root := t.TempDir()
-	child := `printf '%s' "$$" > child.pid
-while [ ! -f release ]; do sleep 0.01; done
-printf orphan > late-effect
-`
+	waitRelease, release := newShellGate(t, root, "release")
+	child := "printf '%s' \"$$\" > child.pid\n" + waitRelease + "\nprintf orphan > late-effect\n"
 	if err := os.WriteFile(filepath.Join(root, "child.sh"), []byte(child), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -217,9 +215,7 @@ printf orphan > late-effect
 	if len(result.items) != 0 || !errors.Is(result.err, context.Canceled) {
 		t.Fatalf("cancelled source admitted work: %v %v", result.items, result.err)
 	}
-	if err := os.WriteFile(filepath.Join(root, "release"), []byte("new work"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	release()
 	time.Sleep(100 * time.Millisecond)
 	if _, err := os.Stat(filepath.Join(root, "late-effect")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("source child performed work after cancellation returned: %v", err)

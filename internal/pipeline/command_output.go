@@ -53,6 +53,7 @@ func runCommandOutput(ctx context.Context, cmd *exec.Cmd, stdoutLimit, stderrLim
 	stdout, stderr := newCappedWriter(stdoutLimit), newCappedWriter(stderrLimit)
 	cmd.Stdout = &cancelOnTruncationWriter{capture: stdout, cancel: cancel}
 	cmd.Stderr = &cancelOnTruncationWriter{capture: stderr, cancel: cancel}
+	applyCommandTimingWaitDelay(ownedCtx, cmd)
 	configureCommandProcessGroup(cmd)
 	lifecycle, _ := ctx.Value(commandOutputLifecycleKey{}).(*commandOutputLifecycle)
 	if lifecycle != nil && lifecycle.beforeStart != nil {

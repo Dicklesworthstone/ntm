@@ -240,6 +240,7 @@ func TestNativeCancellationBeforeStartPersistsSettlementAndResumes(t *testing.T)
 }
 
 func TestExecuteCommand_GlobalTimeoutCancelsWithPartialOutput(t *testing.T) {
+	t.Parallel()
 	e := newCommandTestExecutor(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
@@ -498,25 +499,28 @@ func TestControlledPipelineWaitNoneNaturalFailurePersistsAndResumes(t *testing.T
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			root := t.TempDir()
+			waitSidecarRelease, releaseSidecar := newShellGate(t, root, "sidecar-release")
+			waitGateRelease, releaseGate := newShellGate(t, root, "gate-release")
+			waitFinishRelease, releaseFinish := newShellGate(t, root, "finish-release")
 			cfg := DefaultExecutorConfig("wait-none-outcome")
 			cfg.ProjectDir, cfg.RunID = root, "run-wait-none-outcome"
 			command := "printf 'once\\n' >> launches; " +
 				"if [ -f repair ]; then printf repaired > repaired; printf recovered; exit 0; fi; " +
-				"printf ready > sidecar-ready; while [ ! -f sidecar-release ]; do sleep 0.01; done; printf original; " + tc.terminate
+				"printf ready > sidecar-ready; " + waitSidecarRelease + "; printf original; " + tc.terminate
 			if tc.shutdown {
 				command = "printf 'once\\n' >> launches; trap 'printf handled > handled; printf shutdown; exit 0' TERM; " +
 					"printf ready > sidecar-ready; sleep 30 & wait $!"
 			}
 			workflow := &Workflow{SchemaVersion: SchemaVersion, Name: "wait-none-outcome", Settings: DefaultWorkflowSettings(), Steps: []Step{
 				{ID: "sidecar", Wait: WaitNone, Command: command, OnError: ErrorActionRetry, RetryCount: 3, RetryDelay: Duration{Duration: time.Millisecond}},
-				{ID: "gate", DependsOn: []string{"sidecar"}, Command: "printf 'once\\n' >> consumers; printf ready > gate-ready; while [ ! -f gate-release ]; do sleep 0.01; done; printf consumed"},
+				{ID: "gate", DependsOn: []string{"sidecar"}, Command: "printf 'once\\n' >> consumers; printf ready > gate-ready; " + waitGateRelease + "; printf consumed"},
 			}}
 			if tc.resume {
 				// A separately failed final step keeps the resumed attempt open
 				// until the test observes the repaired sidecar's own settlement.
 				// The successful gate remains consumed across both attempts.
 				workflow.Steps = append(workflow.Steps, Step{ID: "finish", DependsOn: []string{"gate"},
-					Command: "if [ ! -f repair ]; then exit 19; fi; printf ready > resume-ready; while [ ! -f finish-release ]; do sleep 0.01; done; printf finished"})
+					Command: "if [ ! -f repair ]; then exit 19; fi; printf ready > resume-ready; " + waitFinishRelease + "; printf finished"})
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			type outcome struct {
@@ -536,9 +540,9 @@ func TestControlledPipelineWaitNoneNaturalFailurePersistsAndResumes(t *testing.T
 				for _, stop := range cancels {
 					stop()
 				}
-				for _, name := range []string{"sidecar-release", "gate-release", "finish-release"} {
-					_ = os.WriteFile(filepath.Join(root, name), []byte("finish"), 0600)
-				}
+				releaseSidecar()
+				releaseGate()
+				releaseFinish()
 				for _, attempt := range attempts {
 					select {
 					case <-attempt:
@@ -556,7 +560,7 @@ func TestControlledPipelineWaitNoneNaturalFailurePersistsAndResumes(t *testing.T
 			awaitCommandCancellationFile(t, filepath.Join(root, "sidecar-ready"), "ready")
 			awaitCommandCancellationFile(t, filepath.Join(root, "gate-ready"), "ready")
 			if !tc.shutdown {
-				write("sidecar-release")
+				releaseSidecar()
 				deadline := time.Now().Add(5 * time.Second)
 				for {
 					prior, err := LoadState(root, cfg.RunID)
@@ -580,7 +584,7 @@ func TestControlledPipelineWaitNoneNaturalFailurePersistsAndResumes(t *testing.T
 				t.Fatalf("background outcome abandoned the foreground gate: %+v %v", early.state, early.err)
 			default:
 			}
-			write("gate-release")
+			releaseGate()
 			var initial outcome
 			select {
 			case initial = <-done:
@@ -660,7 +664,7 @@ func TestControlledPipelineWaitNoneNaturalFailurePersistsAndResumes(t *testing.T
 				}
 				time.Sleep(10 * time.Millisecond)
 			}
-			write("finish-release")
+			releaseFinish()
 			select {
 			case final := <-resumed:
 				if final.err != nil || final.state == nil || final.state.Status != StatusCompleted ||
@@ -686,12 +690,14 @@ func TestControlledPipelineWaitNoneExplicitTimeoutPersistsFailure(t *testing.T) 
 		t.Skip("POSIX command and SIGTERM fixture")
 	}
 	root := t.TempDir()
+	waitSidecarRelease, releaseSidecar := newShellGate(t, root, "sidecar-release")
+	waitGateRelease, releaseGate := newShellGate(t, root, "gate-release")
 	cfg := DefaultExecutorConfig("wait-none-timeout")
 	cfg.ProjectDir, cfg.RunID = root, "run-wait-none-timeout"
 	workflow := &Workflow{SchemaVersion: SchemaVersion, Name: "wait-none-timeout", Settings: DefaultWorkflowSettings(), Steps: []Step{
 		{ID: "sidecar", Wait: WaitNone, Timeout: Duration{Duration: time.Second},
-			Command: "printf 'once\\n' >> launches; trap 'printf handled > handled; printf shutdown; exit 0' TERM; printf ready > ready; while [ ! -f sidecar-release ]; do sleep 0.02; done; printf late > late-effect"},
-		{ID: "gate", DependsOn: []string{"sidecar"}, Command: "while [ ! -f gate-release ]; do sleep 0.01; done; printf consumed"},
+			Command: "printf 'once\\n' >> launches; trap 'printf handled > handled; printf shutdown; exit 0' TERM; printf ready > ready; " + waitSidecarRelease + "; printf late > late-effect"},
+		{ID: "gate", DependsOn: []string{"sidecar"}, Command: waitGateRelease + "; printf consumed"},
 	}}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	type outcome struct {
@@ -707,8 +713,8 @@ func TestControlledPipelineWaitNoneExplicitTimeoutPersistsFailure(t *testing.T) 
 	}()
 	t.Cleanup(func() {
 		cancel()
-		_ = os.WriteFile(filepath.Join(root, "sidecar-release"), []byte("finish"), 0600)
-		_ = os.WriteFile(filepath.Join(root, "gate-release"), []byte("finish"), 0600)
+		releaseSidecar()
+		releaseGate()
 		select {
 		case <-done:
 		case <-time.After(15 * time.Second):
@@ -747,12 +753,8 @@ func TestControlledPipelineWaitNoneExplicitTimeoutPersistsFailure(t *testing.T) 
 		t.Fatalf("fire-and-forget timeout abandoned already-admitted gate work: %+v %v", early.state, early.err)
 	default:
 	}
-	if err := os.WriteFile(filepath.Join(root, "sidecar-release"), []byte("old work must be gone"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(root, "gate-release"), []byte("finish"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	releaseSidecar()
+	releaseGate()
 	var final outcome
 	select {
 	case final = <-done:
@@ -787,13 +789,15 @@ func TestExecuteCommandWaitNoneWithoutExplicitTimeoutKeepsRunLifetime(t *testing
 	}
 	e := newCommandTestExecutor(t)
 	e.config.DefaultTimeout = 250 * time.Millisecond
+	waitRelease, release := newShellGate(t, e.config.ProjectDir, "release")
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(func() {
+		release()
 		cancel()
 		e.backgroundCommandWG.Wait()
 	})
 	step := Step{ID: "sidecar", Wait: WaitNone,
-		Command: "printf ready > ready; while [ ! -f release ]; do sleep 0.01; done; printf survived > effect"}
+		Command: "printf ready > ready; " + waitRelease + "; printf survived > effect"}
 	result := e.executeCommand(ctx, &step, &Workflow{Name: "sidecar-run-lifetime"})
 	if result.Status != StatusCompleted {
 		t.Fatalf("sidecar did not acknowledge its launch: %+v", result)
@@ -806,9 +810,7 @@ func TestExecuteCommandWaitNoneWithoutExplicitTimeoutKeepsRunLifetime(t *testing
 	if record, ok := e.loadCommandExecution(step.ID); !ok || record.Status != commandExecutionRunning {
 		t.Fatalf("foreground default timeout shortened an unbounded sidecar's lifetime: %+v", record)
 	}
-	if err := os.WriteFile(filepath.Join(e.config.ProjectDir, "release"), []byte("continue"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	release()
 	awaitCommandCancellationFile(t, filepath.Join(e.config.ProjectDir, "effect"), "survived")
 	e.backgroundCommandWG.Wait()
 	record, ok := e.loadCommandExecution(step.ID)
@@ -826,19 +828,22 @@ func TestExecuteCommandWaitNoneExplicitTimeoutPreservesCancellationCause(t *test
 		t.Run(scenario, func(t *testing.T) {
 			t.Parallel()
 			e := newCommandTestExecutor(t)
+			waitRelease, release := newShellGate(t, e.config.ProjectDir, "release")
+			waitGraceRelease, releaseGrace := newShellGate(t, e.config.ProjectDir, "grace-release")
 			ctx, cancel := context.WithCancel(context.Background())
 			t.Cleanup(func() {
 				cancel()
-				_ = os.WriteFile(filepath.Join(e.config.ProjectDir, "release"), []byte("finish"), 0600)
-				_ = os.WriteFile(filepath.Join(e.config.ProjectDir, "grace-release"), []byte("finish"), 0600)
+				release()
+				releaseGrace()
 				e.backgroundCommandWG.Wait()
 			})
 			timeout := 30 * time.Second
 			if scenario == "deadline_then_parent_cancel" {
 				timeout = time.Second
 			}
+			termBody := "printf handled > handled; " + waitGraceRelease + "; printf stopped; exit 0"
 			step := Step{ID: "sidecar", Wait: WaitNone, Timeout: Duration{Duration: timeout},
-				Command: "trap 'printf handled > handled; while [ ! -f grace-release ]; do sleep 0.01; done; printf stopped; exit 0' TERM; printf ready > ready; while [ ! -f release ]; do sleep 0.01; done; printf completed"}
+				Command: "trap " + shellSingleQuote(termBody) + " TERM; printf ready > ready; " + waitRelease + "; printf completed"}
 			result := e.executeCommand(ctx, &step, &Workflow{Name: "sidecar-cause"})
 			if result.Status != StatusCompleted {
 				t.Fatalf("explicit-timeout sidecar did not acknowledge launch: %+v", result)
@@ -848,9 +853,7 @@ func TestExecuteCommandWaitNoneExplicitTimeoutPreservesCancellationCause(t *test
 			e.stateMu.Unlock()
 			awaitCommandCancellationFile(t, filepath.Join(e.config.ProjectDir, "ready"), "ready")
 			if scenario == "natural" {
-				if err := os.WriteFile(filepath.Join(e.config.ProjectDir, "release"), []byte("finish"), 0600); err != nil {
-					t.Fatal(err)
-				}
+				release()
 			} else {
 				if scenario == "parent_cancel" {
 					cancel()
@@ -860,9 +863,7 @@ func TestExecuteCommandWaitNoneExplicitTimeoutPreservesCancellationCause(t *test
 				// proves that the step's own deadline already fired. This must
 				// not rewrite its final classification to workflow cancellation.
 				cancel()
-				if err := os.WriteFile(filepath.Join(e.config.ProjectDir, "grace-release"), []byte("finish"), 0600); err != nil {
-					t.Fatal(err)
-				}
+				releaseGrace()
 			}
 			e.backgroundCommandWG.Wait()
 			record, ok := e.loadCommandExecution(step.ID)
@@ -1218,11 +1219,12 @@ func interruptedSuccessHookRun(t *testing.T, shape string, tail bool) (ExecutorC
 		work.OnSuccess = append(work.OnSuccess, Step{ID: "tail", Command: "test '${vars.hook_output}' = hook-value && printf 'tail\\n' >> tail-effects"})
 	}
 	if shape == "background" {
+		waitSidecarReady, signalSidecarReady, _ := newShellGateWithSignal(t, cfg.ProjectDir, "sidecar-ready")
 		interrupted := work.OnSuccess[2]
-		interrupted.Command = "while [ ! -f sidecar-ready ]; do sleep 0.01; done; " + interrupted.Command
+		interrupted.Command = waitSidecarReady + "; " + interrupted.Command
 		hooks := []Step{work.OnSuccess[0], work.OnSuccess[1], {
 			ID: "sidecar", Wait: WaitNone,
-			Command: "printf 'sidecar\\n' >> sidecar-effects; printf ready > sidecar-ready; sleep 30 & wait $!",
+			Command: "printf 'sidecar\\n' >> sidecar-effects; printf ready > sidecar-ready; " + signalSidecarReady + "; sleep 30 & wait $!",
 		}, interrupted}
 		work.OnSuccess = append(hooks, work.OnSuccess[3:]...)
 	}

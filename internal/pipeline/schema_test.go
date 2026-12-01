@@ -1565,6 +1565,16 @@ func TestNestedWorkflowJSONPreservesNumbers(t *testing.T) {
 				yaml:    "schema_version: \"2.0\"\nname: bad\nsteps:\n  - id: s1\n    command: true\n    args:\n      list: !!str [a, b]\n",
 				wantErr: "cannot unmarshal !!seq into !!str",
 			},
+			{
+				name:    "top-level workflowValues mapping tagged !!null",
+				yaml:    "schema_version: \"2.0\"\nname: bad\ndefaults: !!null {a: 1}\nsteps:\n  - id: s1\n    command: true\n",
+				wantErr: "cannot unmarshal !!map into !!null",
+			},
+			{
+				name:    "top-level workflowValues sequence tagged !!null",
+				yaml:    "schema_version: \"2.0\"\nname: bad\ndefaults: !!null [1, 2]\nsteps:\n  - id: s1\n    command: true\n",
+				wantErr: "cannot unmarshal !!seq into !!null",
+			},
 		}
 		for _, tc := range badCases {
 			t.Run(tc.name, func(t *testing.T) {

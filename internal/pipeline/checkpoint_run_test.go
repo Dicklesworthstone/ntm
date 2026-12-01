@@ -30,7 +30,7 @@ func checkpointRunConfig(t *testing.T) ExecutorConfig {
 // fails first (and stops the command) or recreates the state file between the
 // fixture's mv and mkdir (and heals the fault).
 func awaitOwnLaunchJournal(runID string) string {
-	return fmt.Sprintf(`until grep -Fq "\"process_id\": $$," .ntm/pipelines/%s.json 2>/dev/null; do sleep 0.01; done`, runID)
+	return fmt.Sprintf(`until grep -Fq "\"process_id\": $$," .ntm/pipelines/%s.json 2>/dev/null; do sleep 0.05; done`, runID)
 }
 
 func TestCheckpointAdmissionFailureStartsNoWork(t *testing.T) {
@@ -104,15 +104,16 @@ func TestControlledPipelineCheckpointFailureStopsDependents(t *testing.T) {
 func TestCheckpointFailureCancelsAndJoinsRunningSibling(t *testing.T) {
 	t.Parallel()
 	cfg := checkpointRunConfig(t)
+	waitReady, signalReady, _ := newShellGateWithSignal(t, cfg.ProjectDir, "ready")
 	e := NewExecutor(cfg)
 	workflow := &Workflow{SchemaVersion: SchemaVersion, Name: "checkpoint-run", Settings: WorkflowSettings{
 		OnError: ErrorActionContinue, Limits: LimitsConfig{MaxParallelSteps: 2},
 	}, Steps: []Step{
-		{ID: "sibling", Command: "trap 'printf stopped > stopped; exit 0' TERM; printf ready > ready; while :; do sleep 0.02; done"},
+		{ID: "sibling", Command: "trap 'printf stopped > stopped; exit 0' TERM; printf ready > ready; " + signalReady + "; sleep 30 & wait $!"},
 		// A launch checkpoint can recreate the state file between mv and
 		// mkdir. Keep installing the directory fault until it really exists;
 		// the original assertions still require prompt cancellation and join.
-		{ID: "break-storage", Command: "while [ ! -f ready ]; do sleep 0.01; done; while [ ! -d .ntm/pipelines/run-checkpoint.json ]; do mv .ntm/pipelines/run-checkpoint.json .ntm/pipelines/previous.json.saved; mkdir .ntm/pipelines/run-checkpoint.json 2>/dev/null || :; done"},
+		{ID: "break-storage", Command: waitReady + "; while [ ! -d .ntm/pipelines/run-checkpoint.json ]; do mv .ntm/pipelines/run-checkpoint.json .ntm/pipelines/previous.json.saved; mkdir .ntm/pipelines/run-checkpoint.json 2>/dev/null || :; done"},
 	}}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -244,10 +245,11 @@ func TestControlledCheckpointDryRunWritesNoArtifacts(t *testing.T) {
 func TestCheckpointRunWaitNoneCleanupFailureCannotSucceed(t *testing.T) {
 	t.Parallel()
 	cfg := checkpointRunConfig(t)
+	waitSidecarReady, signalSidecarReady, _ := newShellGateWithSignal(t, cfg.ProjectDir, "sidecar.ready")
 	e := NewExecutor(cfg)
 	workflow := &Workflow{SchemaVersion: SchemaVersion, Name: "checkpoint-run", Steps: []Step{
-		{ID: "sidecar", Wait: WaitNone, Command: "trap 'mv .ntm/pipelines/run-checkpoint.json .ntm/pipelines/final.saved; mkdir .ntm/pipelines/run-checkpoint.json; exit 0' TERM; printf ready > sidecar.ready; while :; do sleep 0.02; done"},
-		{ID: "finish", DependsOn: []string{"sidecar"}, Command: "while [ ! -f sidecar.ready ]; do sleep 0.01; done"},
+		{ID: "sidecar", Wait: WaitNone, Command: "trap 'mv .ntm/pipelines/run-checkpoint.json .ntm/pipelines/final.saved; mkdir .ntm/pipelines/run-checkpoint.json; exit 0' TERM; printf ready > sidecar.ready; " + signalSidecarReady + "; sleep 30 & wait $!"},
+		{ID: "finish", DependsOn: []string{"sidecar"}, Command: waitSidecarReady},
 	}}
 	events := make(chan ProgressEvent, 100)
 	state, err := e.Run(context.Background(), workflow, nil, events)

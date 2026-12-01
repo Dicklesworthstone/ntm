@@ -241,6 +241,7 @@ func TestSuccessHookResumeKeepsRecoveredLegacyBranchBody(t *testing.T) {
 	t.Parallel()
 	for _, mutation := range []string{"none", "command_identity", "fallback_output"} {
 		t.Run(mutation, func(t *testing.T) {
+			t.Parallel()
 			root := t.TempDir()
 			cfg, workflow := branchChildFixture(root)
 			child := Step{ID: "once", Command: "printf duplicate > forbidden; exit 9",
@@ -350,6 +351,7 @@ func TestBranchChildRecoveryRefusesDamagedCompletion(t *testing.T) {
 	t.Parallel()
 	for _, damage := range []string{"missing_result", "changed_result", "foreign_alias", "changed_alias", "unknown_child", "foreign_scope"} {
 		t.Run(damage, func(t *testing.T) {
+			t.Parallel()
 			root := t.TempDir()
 			_, workflow := branchChildFixture(root)
 			branchChildWrite(t, root, "choice", "a")

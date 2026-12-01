@@ -250,6 +250,7 @@ func TestPiAgentDeliveryRecoveryRejectsUnattributedRepaints(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			cfg, _, prior, client, stepID, token := uncertainRecoveryFixture(t, "plain", tmux.AgentType("pi"))
 			if tc.mutate != nil {
 				record := prior.AgentDeliveries[stepID]
@@ -295,6 +296,7 @@ func TestAgentDeliveryRecoveryScopedContinuation(t *testing.T) {
 		drift       bool
 	}{{"nested foreach", "foreach", false}, {"selected branch with reused child ID", "branch", false}, {"changed materialized foreach definition", "foreach", true}} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			cfg, workflow, prior, client, stepID, token := uncertainRecoveryFixture(t, tc.shape)
 			original := prior.AgentDeliveries[stepID]
 			resolver := NewExecutor(cfg)
@@ -436,6 +438,7 @@ func TestFailureFallbackRecoveryRefusesChangedEvidence(t *testing.T) {
 	t.Parallel()
 	for _, change := range []string{"parent definition", "fallback definition", "materialized fallback inputs", "missing parent receipt"} {
 		t.Run(change, func(t *testing.T) {
+			t.Parallel()
 			cfg, workflow, _, client, stepID, token := uncertainRecoveryFixture(t, "fallback")
 			resolver := NewExecutor(cfg)
 			resolver.SetTmuxClient(client)
@@ -482,6 +485,7 @@ func TestFailureFallbackAcceptanceChecksSelectedStaticDefinition(t *testing.T) {
 	t.Parallel()
 	for _, shape := range []string{"fallback-static", "fallback-branch-static"} {
 		t.Run(shape, func(t *testing.T) {
+			t.Parallel()
 			cfg, _, prior, client, stepID, _ := uncertainRecoveryFixture(t, shape)
 			record := prior.AgentDeliveries[stepID]
 			record.StepHash = strings.Repeat("f", 64)

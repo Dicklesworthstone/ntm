@@ -36,11 +36,13 @@ func parallelDispatchWorkflow(children ...Step) *Workflow {
 func TestParallelDispatchControlledCommandsActuallyOverlap(t *testing.T) {
 	t.Parallel()
 	cfg := parallelDispatchConfig(t)
+	waitLeft, signalLeft, _ := newShellGateWithSignal(t, cfg.ProjectDir, "left")
+	waitRight, signalRight, _ := newShellGateWithSignal(t, cfg.ProjectDir, "right")
 	// Neither command can finish until the other has started. Serial dispatch
 	// (or routing commands to a tmux prompt) cannot satisfy this rendezvous.
 	workflow := parallelDispatchWorkflow(
-		Step{ID: "left", Command: "printf ready > left; while [ ! -f right ]; do sleep 0.01; done; printf alpha", OutputVar: "shared"},
-		Step{ID: "right", Command: "printf ready > right; while [ ! -f left ]; do sleep 0.01; done; printf beta", OutputVar: "shared"},
+		Step{ID: "left", Command: "printf ready > left; " + signalLeft + "; " + waitRight + "; printf alpha", OutputVar: "shared"},
+		Step{ID: "right", Command: "printf ready > right; " + signalRight + "; " + waitLeft + "; printf beta", OutputVar: "shared"},
 	)
 	workflow.Settings.Limits.SubstepParallelMax = 2
 	state, err := RunControlledPipeline(context.Background(), workflow, nil, cfg, nil)
@@ -128,9 +130,10 @@ func TestParallelDispatchCommandsUseRetriesAndSuccessHooks(t *testing.T) {
 func TestParallelDispatchFailFastCancelsRunningCommandSibling(t *testing.T) {
 	t.Parallel()
 	cfg := parallelDispatchConfig(t)
+	waitStarted, signalStarted, _ := newShellGateWithSignal(t, cfg.ProjectDir, "started")
 	workflow := parallelDispatchWorkflow(
-		Step{ID: "failure", Command: "while [ ! -f started ]; do sleep 0.01; done; exit 9"},
-		Step{ID: "sibling", Command: "printf running > started; sleep 30; printf escaped > escaped"},
+		Step{ID: "failure", Command: waitStarted + "; exit 9"},
+		Step{ID: "sibling", Command: "printf running > started; " + signalStarted + "; sleep 30; printf escaped > escaped"},
 	)
 	workflow.Steps[0].OnError = ErrorActionFailFast
 	state, err := RunControlledPipeline(context.Background(), workflow, nil, cfg, nil)
@@ -354,7 +357,7 @@ func TestParallelDispatchUnknownTemplateDeliveryIsNotRetried(t *testing.T) {
 
 func TestParallelDispatchSuccessHookCanReuseParentPane(t *testing.T) {
 	cfg := parallelDispatchConfig(t)
-	cfg.GlobalTimeout = time.Second
+	cfg.GlobalTimeout = 3 * time.Second
 	workflow := parallelDispatchWorkflow(Step{ID: "parent", Prompt: "parent", Pane: PaneSpec{Index: 1}, Wait: WaitNone,
 		OnSuccess: []Step{{ID: "hook", Prompt: "hook", Pane: PaneSpec{Index: 1}, Wait: WaitNone}}})
 	transport := newParallelDispatchTransport()

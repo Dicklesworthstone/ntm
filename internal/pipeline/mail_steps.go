@@ -1234,7 +1234,7 @@ func (e *Executor) executeFileReservationPathsStep(ctx context.Context, step *St
 	record.Status = reservationHeld
 	if err != nil {
 		record.Status = reservationUncertain
-		if agentmail.IsToolRejection(err) || errors.Is(err, agentmail.ErrReservationConflict) && !errors.Is(err, agentmail.ErrReservationUnverified) {
+		if agentmail.IsToolRejection(err) || agentmail.IsPureReservationConflict(err) {
 			record.Status = reservationRejected
 			if len(record.Granted) > 0 {
 				record.Status = reservationPartial

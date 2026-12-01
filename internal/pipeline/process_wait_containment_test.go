@@ -203,12 +203,10 @@ func TestContainmentSetsidEscapeCancellation(t *testing.T) {
 
 				script := fmt.Sprintf(
 					`NTM_TEST_SETSID_HELPER_MODE=%s NTM_TEST_SETSID_PID_FILE=%s %s </dev/null >/dev/null 2>&1 &
-while [ ! -s %s ]; do sleep 0.01; done
 sleep 30`,
 					shellSingleQuote(mode),
 					shellSingleQuote(pidFile),
 					quotedExe,
-					shellSingleQuote(pidFile),
 				)
 
 				cmd := exec.Command("/bin/sh", "-c", script)
@@ -273,9 +271,11 @@ sleep 30`,
 }
 
 func TestSubreaperWrapperFailureDoesNotSettle(t *testing.T) {
+	t.Parallel()
 	for _, failure := range []string{"killed_wrapper", "stopped_wrapper_cancellation"} {
 		t.Run(failure, func(t *testing.T) {
-			t.Setenv(ContainmentTierEnv, ContainmentTierSubreaperPIDFD)
+			t.Parallel()
+			baseCtx := context.WithValue(context.Background(), commandContainmentTierTestKey{}, ContainmentTierSubreaperPIDFD)
 			root := t.TempDir()
 			cfg := DefaultExecutorConfig("subreaper-failure")
 			cfg.ProjectDir, cfg.RunID = root, "run-subreaper-failure"
@@ -301,7 +301,7 @@ wait`,
 					{ID: "consume", DependsOn: []string{"produce"}, Command: "printf unsafe > downstream"},
 				},
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			ctx, cancel := context.WithTimeout(baseCtx, 15*time.Second)
 			started := make(chan int, 1)
 			ctx = context.WithValue(ctx, commandStartedTestHookKey{}, func(pid int) {
 				select {
@@ -401,7 +401,7 @@ wait`,
 				}
 			}
 			before := commandOperatorRecoveryBytes(t, cfg)
-			if _, err := NewExecutor(cfg).Resume(context.Background(), workflow, prior, nil); err == nil || !strings.Contains(err.Error(), "unresolved launch") {
+			if _, err := NewExecutor(cfg).Resume(baseCtx, workflow, prior, nil); err == nil || !strings.Contains(err.Error(), "unresolved launch") {
 				t.Fatalf("resume allowed work whose wrapper died without settlement: %v", err)
 			}
 			if !bytes.Equal(before, commandOperatorRecoveryBytes(t, cfg)) {
@@ -418,7 +418,7 @@ wait`,
 }
 
 func TestSubreaperSettlementPreservesTerminalOutcomes(t *testing.T) {
-	t.Setenv(ContainmentTierEnv, ContainmentTierSubreaperPIDFD)
+	t.Parallel()
 	for _, tc := range []struct {
 		name     string
 		script   string
@@ -438,7 +438,8 @@ func TestSubreaperSettlementPreservesTerminalOutcomes(t *testing.T) {
 		{name: "proof_descriptor_not_inherited", script: "test ! -e /proc/$$/fd/4 && printf private"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			t.Parallel()
+			ctx, cancel := context.WithTimeout(context.WithValue(context.Background(), commandContainmentTierTestKey{}, ContainmentTierSubreaperPIDFD), 5*time.Second)
 			defer cancel()
 			cmd := exec.Command("/bin/sh", "-c", tc.script)
 			if tc.missing {
@@ -491,6 +492,7 @@ func TestSubreaperSettlementPreservesTerminalOutcomes(t *testing.T) {
 }
 
 func TestSubreaperSettlementRejectsMismatchedOutcome(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name       string
 		exitCode   int
@@ -502,6 +504,7 @@ func TestSubreaperSettlementRejectsMismatchedOutcome(t *testing.T) {
 		{name: "changed_signal", exitCode: 128 + int(syscall.SIGTERM), signal: syscall.SIGTERM, wrapperEnd: "kill -KILL $$"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			// Model a wrapper that has finished its payload and published a
 			// valid proof, then dies with a different status before returning
 			// that payload's outcome. The proof alone cannot authorize retry.
@@ -532,6 +535,7 @@ func TestSubreaperSettlementRejectsMismatchedOutcome(t *testing.T) {
 }
 
 func TestSubreaperChildOwnershipCannotOutliveReaping(t *testing.T) {
+	t.Parallel()
 	cmd := exec.Command("sleep", "30")
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -561,6 +565,7 @@ func TestSubreaperChildOwnershipCannotOutliveReaping(t *testing.T) {
 }
 
 func TestSubreaperStatusFallbackOnlySelectsOwnedChildren(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	for name, status := range map[string]string{
 		"101": "Name:\tchild\nPPid:\t42\n",
@@ -588,20 +593,21 @@ func TestSubreaperStatusFallbackOnlySelectsOwnedChildren(t *testing.T) {
 }
 
 func TestSubreaperCancellationAfterDirectChildReaped(t *testing.T) {
-	t.Setenv(ContainmentTierEnv, ContainmentTierSubreaperPIDFD)
+	t.Parallel()
 	selfExe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, mode := range []string{"default_term", "ignore_term"} {
 		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
 			dir := t.TempDir()
 			pidFile := filepath.Join(dir, "adopted.pid")
 			script := fmt.Sprintf(`printf '%%s\n' "$$" > direct.pid
 NTM_TEST_SETSID_HELPER_MODE=%s NTM_TEST_SETSID_PID_FILE=%s %s </dev/null >/dev/null 2>&1 &
 while [ ! -s %s ]; do sleep 0.01; done`,
 				shellSingleQuote(mode), shellSingleQuote(pidFile), shellSingleQuote(selfExe), shellSingleQuote(pidFile))
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			ctx, cancel := context.WithTimeout(context.WithValue(context.Background(), commandContainmentTierTestKey{}, ContainmentTierSubreaperPIDFD), 10*time.Second)
 			defer cancel()
 			cmd := exec.Command("/bin/sh", "-c", script)
 			cmd.Dir = dir
@@ -643,6 +649,7 @@ while [ ! -s %s ]; do sleep 0.01; done`,
 }
 
 func TestCrashOnlyReceiptReconciliationRequiresContainmentProof(t *testing.T) {
+	t.Parallel()
 	// A shell's EXIT trap proves only its own exit. Its background child can
 	// still be running after the orchestrator dies and the leader is reaped.
 	// Neither a successful exit nor a failed exit may release downstream work
@@ -657,8 +664,10 @@ func TestCrashOnlyReceiptReconciliationRequiresContainmentProof(t *testing.T) {
 	} {
 		for _, exitCode := range []int{0, 7} {
 			t.Run(fmt.Sprintf("%s/exit_%d", tier.name, exitCode), func(t *testing.T) {
-				t.Setenv(ContainmentTierEnv, ContainmentTierProcPGID)
+				t.Parallel()
+				procCtx := context.WithValue(context.Background(), commandContainmentTierTestKey{}, ContainmentTierProcPGID)
 				root := t.TempDir()
+				waitReleaseLeader, releaseLeader := newShellGate(t, root, "release-leader")
 				cfg := DefaultExecutorConfig("unproven-shell-exit")
 				cfg.ProjectDir, cfg.RunID = root, "run-unproven-shell-exit"
 				workflow := &Workflow{
@@ -672,9 +681,9 @@ func TestCrashOnlyReceiptReconciliationRequiresContainmentProof(t *testing.T) {
 if [ ! -f release-leader ]; then
   sleep 30 >/dev/null 2>&1 &
   printf '%%s\n' "$!" > descendant.pid
-  while [ ! -f release-leader ]; do sleep 0.01; done
+  %s
 fi
-exit %d`, exitCode),
+exit %d`, waitReleaseLeader, exitCode),
 						},
 						{ID: "consume", DependsOn: []string{"produce"}, Command: "printf unsafe > downstream"},
 					},
@@ -695,7 +704,7 @@ exit %d`, exitCode),
 				}
 				cmd := exec.Command("/bin/sh", "-c", frozen.Steps[0].Command)
 				cmd.Dir = root
-				meta, err := startCommandWithContainment(context.Background(), cmd, commandStartOptions{
+				meta, err := startCommandWithContainment(procCtx, cmd, commandStartOptions{
 					RecordLaunchMetadata: true, ExitCodeFile: exitFile, StepID: "produce", StepHash: stepHash,
 				})
 				if err != nil {
@@ -748,6 +757,7 @@ exit %d`, exitCode),
 				if err := os.WriteFile(filepath.Join(root, "release-leader"), []byte("exit"), 0o600); err != nil {
 					t.Fatal(err)
 				}
+				releaseLeader()
 				_ = cmd.Wait()
 				leaderWaited = true
 				if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != exitCode {
@@ -762,7 +772,7 @@ exit %d`, exitCode),
 				if err != nil {
 					t.Fatal(err)
 				}
-				if _, err := NewExecutor(cfg).Resume(context.Background(), frozen, loaded, nil); err == nil || !strings.Contains(err.Error(), "unresolved launch") {
+				if _, err := NewExecutor(cfg).Resume(procCtx, frozen, loaded, nil); err == nil || !strings.Contains(err.Error(), "unresolved launch") {
 					t.Fatalf("resume accepted shell exit without descendant settlement: %v", err)
 				}
 				if !bytes.Equal(before, commandOperatorRecoveryBytes(t, cfg)) {
@@ -795,8 +805,8 @@ exit %d`, exitCode),
 					// This is new downstream work, independent of the old
 					// fallback receipt. Use containment that does not require
 					// globally complete procfs visibility in restricted hosts.
-					t.Setenv(ContainmentTierEnv, ContainmentTierSubreaperPIDFD)
-					resumeCtx, resumeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+					subreaperCtx := context.WithValue(context.Background(), commandContainmentTierTestKey{}, ContainmentTierSubreaperPIDFD)
+					resumeCtx, resumeCancel := context.WithTimeout(subreaperCtx, 5*time.Second)
 					defer resumeCancel()
 					final, err := NewExecutor(cfg).Resume(resumeCtx, frozen, resolved, nil)
 					if err != nil || final == nil || final.Status != StatusCompleted {
@@ -815,8 +825,9 @@ exit %d`, exitCode),
 }
 
 func TestCrashOnlyReceiptReconciliationOnResume(t *testing.T) {
+	t.Parallel()
 	t.Run("preserves_live_output_contract", func(t *testing.T) {
-		t.Setenv(ContainmentTierEnv, ContainmentTierSubreaperPIDFD)
+		t.Parallel()
 		for _, tc := range []struct {
 			name            string
 			command         string
@@ -839,7 +850,9 @@ func TestCrashOnlyReceiptReconciliationOnResume(t *testing.T) {
 			{name: "rejects_legacy_incomplete_capture_contract", command: "printf captured", want: "captured", legacy: true},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
 				root := t.TempDir()
+				waitRelease, release := newShellGate(t, root, "release")
 				cfg := DefaultExecutorConfig("receipt-output")
 				cfg.ProjectDir, cfg.RunID = root, "run-receipt-output"
 				workflow := &Workflow{
@@ -850,7 +863,7 @@ func TestCrashOnlyReceiptReconciliationOnResume(t *testing.T) {
 						{
 							ID: "produce",
 							Command: "printf 'once\\n' >> launches\n" +
-								"while [ ! -f release ]; do sleep 0.01; done\n" + tc.command,
+								waitRelease + "\n" + tc.command,
 							OutputVar:   "produced",
 							OutputParse: tc.parse,
 						},
@@ -876,18 +889,19 @@ func TestCrashOnlyReceiptReconciliationOnResume(t *testing.T) {
 						"produce": {StepID: "produce", Kind: StepKindCommand, StartedAt: time.Now()},
 					},
 				}
-				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				ctx, cancel := context.WithTimeout(context.WithValue(context.Background(), commandContainmentTierTestKey{}, ContainmentTierSubreaperPIDFD), 10*time.Second)
 				defer cancel()
 				liveDone := make(chan StepResult, 1)
 				go func() { liveDone <- e.executeCommand(ctx, &workflow.Steps[0], workflow) }()
 				joined := false
 				defer func() {
+					release()
 					cancel()
 					if !joined {
 						<-liveDone
 					}
 				}()
-				// Hold the real child at a file barrier until its durable running
+				// Hold the real child at a FIFO barrier until its durable running
 				// checkpoint is captured. No scheduling-dependent sleep window.
 				var crashedSnapshot *ExecutionState
 				poll := time.NewTicker(10 * time.Millisecond)
@@ -910,9 +924,7 @@ func TestCrashOnlyReceiptReconciliationOnResume(t *testing.T) {
 					case <-poll.C:
 					}
 				}
-				if err := os.WriteFile(filepath.Join(root, "release"), nil, 0o600); err != nil {
-					t.Fatal(err)
-				}
+				release()
 				liveResult := <-liveDone
 				joined = true
 				if liveResult.Status != StatusCompleted || liveResult.Output != tc.want {
@@ -977,7 +989,8 @@ func TestCrashOnlyReceiptReconciliationOnResume(t *testing.T) {
 	})
 
 	t.Run("reconciles_completed_step_after_orchestrator_crash", func(t *testing.T) {
-		t.Setenv(ContainmentTierEnv, ContainmentTierSubreaperPIDFD)
+		t.Parallel()
+		subreaperCtx := context.WithValue(context.Background(), commandContainmentTierTestKey{}, ContainmentTierSubreaperPIDFD)
 
 		root := t.TempDir()
 		cfg := DefaultExecutorConfig("crash-reconcile")
@@ -1037,7 +1050,7 @@ func TestCrashOnlyReceiptReconciliationOnResume(t *testing.T) {
 			}
 		}()
 
-		liveRes := e.executeCommand(context.Background(), &workflow.Steps[0], workflow)
+		liveRes := e.executeCommand(subreaperCtx, &workflow.Steps[0], workflow)
 		<-startedCh
 		if liveRes.Status != StatusCompleted {
 			t.Fatalf("live step failed: %+v", liveRes)
@@ -1060,7 +1073,7 @@ func TestCrashOnlyReceiptReconciliationOnResume(t *testing.T) {
 			t.Fatalf("LoadState: %v", err)
 		}
 
-		resumedState, err := NewExecutor(cfg).Resume(context.Background(), workflow, reloadedPrior, nil)
+		resumedState, err := NewExecutor(cfg).Resume(subreaperCtx, workflow, reloadedPrior, nil)
 		if err != nil || resumedState.Status != StatusCompleted {
 			t.Fatalf("Resume failed to auto-reconcile completed step: state=%+v err=%v", resumedState, err)
 		}
@@ -1084,8 +1097,11 @@ func TestCrashOnlyReceiptReconciliationOnResume(t *testing.T) {
 	})
 
 	t.Run("reconciles_cgroup_v2_step_after_orchestrator_crash", func(t *testing.T) {
-		requireWritableCgroupV2OrSkip(t)
-		t.Setenv(ContainmentTierEnv, ContainmentTierCgroupV2)
+		t.Parallel()
+		if _, err := resolveWritableCgroupV2Parent(); err != nil {
+			t.Skipf("writable cgroup v2 delegation unavailable on host: %v", err)
+		}
+		cgCtx := context.WithValue(context.Background(), commandContainmentTierTestKey{}, ContainmentTierCgroupV2)
 
 		root := t.TempDir()
 		cfg := DefaultExecutorConfig("crash-reconcile-cg2")
@@ -1140,7 +1156,7 @@ func TestCrashOnlyReceiptReconciliationOnResume(t *testing.T) {
 			}
 		}()
 
-		liveRes := e.executeCommand(context.Background(), &workflow.Steps[0], workflow)
+		liveRes := e.executeCommand(cgCtx, &workflow.Steps[0], workflow)
 		<-startedCh
 		if liveRes.Status != StatusCompleted {
 			t.Fatalf("live cgroup_v2 step failed: %+v", liveRes)
@@ -1156,7 +1172,7 @@ func TestCrashOnlyReceiptReconciliationOnResume(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		resumedState, err := NewExecutor(cfg).Resume(context.Background(), workflow, reloadedPrior, nil)
+		resumedState, err := NewExecutor(cfg).Resume(cgCtx, workflow, reloadedPrior, nil)
 		if err != nil || resumedState.Status != StatusCompleted {
 			t.Fatalf("Resume failed to reconcile cgroup_v2 step: state=%+v err=%v", resumedState, err)
 		}
@@ -1373,6 +1389,7 @@ func TestCrashOnlyReceiptReconciliationOnResume(t *testing.T) {
 }
 
 func TestStepRequiresCapturedStdoutScopedReferences(t *testing.T) {
+	t.Parallel()
 	body := func(producerID, reference string) []Step {
 		return []Step{
 			{ID: producerID, Command: "printf result"},
@@ -1450,6 +1467,7 @@ func TestStepRequiresCapturedStdoutScopedReferences(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			workflow := &Workflow{Steps: tt.steps}
 			if got := stepRequiresCapturedStdout(workflow, tt.stepID, 0); got != tt.want {
 				t.Fatalf("stepRequiresCapturedStdout(%q) = %v, want %v", tt.stepID, got, tt.want)
@@ -1639,12 +1657,8 @@ func TestCgroupObservationRetriesAndPreservesFailure(t *testing.T) {
 func TestCgroupObservationFailureKeepsHealthyCommandAndOutput(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	cmd := exec.Command("/bin/sh", "-c", `trap 'printf interrupted; exit 1' TERM
-printf ready > ready
-while [ ! -f release ]; do sleep 0.01; done
-printf completed
-printf effect > effect
-`)
+	waitRelease, release := newShellGate(t, dir, "release")
+	cmd := exec.Command("/bin/sh", "-c", "trap 'printf interrupted; exit 1' TERM\nprintf ready > ready\n"+waitRelease+"\nprintf completed\nprintf effect > effect\n")
 	capture := newCappedWriter(128)
 	cmd.Dir, cmd.Stdout, cmd.Stderr = dir, capture, capture
 	configureCommandProcessGroup(cmd)
@@ -1652,6 +1666,7 @@ printf effect > effect
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
+		release()
 		if cmd.ProcessState == nil {
 			_ = cancelCommandProcessGroup(cmd)
 			_ = cmd.Wait()
@@ -1669,9 +1684,7 @@ printf effect > effect
 			}
 			return syscall.EMFILE
 		}
-		if err := os.WriteFile(filepath.Join(dir, "release"), []byte("finish"), 0o600); err != nil {
-			return err
-		}
+		release()
 		return waitCommandLeaderExit(observationCtx, cmd.Process)
 	})
 	// The command, output pipes, and signals are real. Only the cgroup

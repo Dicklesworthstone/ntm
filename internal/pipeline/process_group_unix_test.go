@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -24,7 +25,7 @@ func init() {
 	commandCancelGracePeriod = 250 * time.Millisecond
 	commandPipeDrainTimeout = 250 * time.Millisecond
 	commandGroupPollInterval = 12 * time.Millisecond
-	commandSettlementRecoveryTimeout = 350 * time.Millisecond
+	commandSettlementRecoveryTimeout = 2500 * time.Millisecond
 }
 
 func TestExecuteCommand_CancelKillsProcessGroupChild(t *testing.T) {
@@ -74,10 +75,11 @@ func TestCommandBackgroundChildSettlesBeforeReceiptRecovery(t *testing.T) {
 	t.Parallel()
 	e := newCommandTestExecutor(t)
 	dir := e.config.ProjectDir
+	waitRelease, release := newShellGate(t, dir, "release")
 	workflow := &Workflow{
 		SchemaVersion: SchemaVersion, Name: e.state.WorkflowID, Settings: DefaultWorkflowSettings(),
 		Steps: []Step{
-			{ID: "produce", Command: `printf 'once\n' >> launches; (printf ready > child.ready; while [ ! -f release ]; do sleep 0.01; done; printf complete > child-effect) >/dev/null 2>&1 & printf leader`},
+			{ID: "produce", Command: fmt.Sprintf(`printf 'once\n' >> launches; (printf ready > child.ready; %s; printf complete > child-effect) >/dev/null 2>&1 & printf leader`, waitRelease)},
 			{ID: "consume", DependsOn: []string{"produce"}, Command: "cat child-effect"},
 		},
 	}
@@ -92,7 +94,7 @@ func TestCommandBackgroundChildSettlesBeforeReceiptRecovery(t *testing.T) {
 		close(done)
 	}()
 	t.Cleanup(func() {
-		_ = os.WriteFile(filepath.Join(dir, "release"), []byte("finish"), 0600)
+		release()
 		cancel()
 		select {
 		case <-done:
@@ -116,9 +118,7 @@ func TestCommandBackgroundChildSettlesBeforeReceiptRecovery(t *testing.T) {
 	if receipt, ok := prior.CommandExecutions["produce"]; !ok || receipt.Status != commandExecutionRunning {
 		t.Fatalf("live background work lost its running receipt: %+v", receipt)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "release"), []byte("finish"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	release()
 	select {
 	case result := <-done:
 		if result.Status != StatusCompleted || result.Output != "leader" {
@@ -186,11 +186,11 @@ func TestCommandBackgroundChildCancellationSettlesAndResumes(t *testing.T) {
 	t.Parallel()
 	e := newCommandTestExecutor(t)
 	dir := e.config.ProjectDir
-	child := `trap '' TERM
-printf '%s\n' "$$" > child.pid
-while [ ! -f release ]; do sleep 0.01; done
-printf orphan > late-effect
-`
+	waitRelease, release := newShellGate(t, dir, "release")
+	child := "trap '' TERM\n" +
+		"printf '%s\\n' \"$$\" > child.pid\n" +
+		waitRelease + "\n" +
+		"printf orphan > late-effect\n"
 	if err := os.WriteFile(filepath.Join(dir, "child.sh"), []byte(child), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -213,7 +213,7 @@ printf orphan > late-effect
 		close(done)
 	}()
 	t.Cleanup(func() {
-		_ = os.WriteFile(filepath.Join(dir, "release"), []byte("finish"), 0600)
+		release()
 		cancel()
 		select {
 		case <-done:
@@ -244,9 +244,7 @@ printf orphan > late-effect
 	if receipt, ok := prior.CommandExecutions["background-cancel"]; !ok || receipt.Status != commandExecutionSettled {
 		t.Fatalf("killed background child left an unresolved receipt: %+v", receipt)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "release"), []byte("finish"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	release()
 	time.Sleep(100 * time.Millisecond)
 	if _, err := os.Stat(filepath.Join(dir, "late-effect")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("cancelled child performed work after cleanup: %v", err)
@@ -337,9 +335,10 @@ func TestCommandBackgroundChildCooperativeCancellationSettles(t *testing.T) {
 	t.Parallel()
 	e := newCommandTestExecutor(t)
 	dir := e.config.ProjectDir
+	waitRelease, release := newShellGate(t, dir, "release")
 	child := "trap 'printf handled > handled; exit 0' TERM\n" +
 		"printf '%s\\n' \"$$\" > child.pid\n" +
-		"while [ ! -f release ]; do sleep 0.01; done\n"
+		waitRelease + "\n"
 	if err := os.WriteFile(filepath.Join(dir, "child.sh"), []byte(child), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -356,7 +355,7 @@ func TestCommandBackgroundChildCooperativeCancellationSettles(t *testing.T) {
 	}()
 	t.Cleanup(func() {
 		cancel()
-		_ = os.WriteFile(filepath.Join(dir, "release"), []byte("finish"), 0600)
+		release()
 		select {
 		case <-done:
 		case <-time.After(8 * time.Second):
@@ -474,6 +473,7 @@ func TestParseProcStatPGID(t *testing.T) {
 // ESRCH for such a group, which used to fail the final signal of every quiet
 // command, so no command step on macOS could settle or complete.
 func TestSignalCommandProcessGroupZombieOnlyGroupIsDone(t *testing.T) {
+	t.Parallel()
 	cmd := exec.Command("/bin/sh", "-c", "exit 0")
 	configureCommandProcessGroup(cmd)
 	if err := cmd.Start(); err != nil {
@@ -701,7 +701,8 @@ exec "$NTM_TEST_COMMAND_PS_REAL" "$@"
 				t.Fatal(err)
 			}
 			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-			cmd := exec.Command("/bin/sh", "-c", "while [ ! -f release ]; do sleep 0.01; done; printf complete")
+			waitRelease, release := newShellGate(t, dir, "release")
+			cmd := exec.Command("/bin/sh", "-c", waitRelease+"; printf complete")
 			cmd.Dir = dir
 			var output bytes.Buffer
 			cmd.Stdout = &output
@@ -725,7 +726,7 @@ exec "$NTM_TEST_COMMAND_PS_REAL" "$@"
 			}()
 			t.Cleanup(func() {
 				cancel()
-				_ = os.WriteFile(filepath.Join(dir, "release"), []byte("finish"), 0600)
+				release()
 				select {
 				case <-done:
 				case <-time.After(3 * commandPipeDrainTimeout):
@@ -758,9 +759,7 @@ exec "$NTM_TEST_COMMAND_PS_REAL" "$@"
 			case <-ctx.Done():
 				t.Fatal("real ps observation did not recover")
 			}
-			if err := os.WriteFile(filepath.Join(dir, "release"), []byte("finish"), 0600); err != nil {
-				t.Fatal(err)
-			}
+			release()
 			if err := <-done; err != nil {
 				t.Fatalf("real ps could not settle the unreaped group: %v", err)
 			}

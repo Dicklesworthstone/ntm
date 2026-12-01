@@ -1,6 +1,7 @@
 package pipeline
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -8,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -32,6 +34,34 @@ const (
 	// it cannot prove that downstream consumers will receive complete data.
 	stepExitReceiptVersion = 2
 )
+
+type commandContainmentTierTestKey struct{}
+
+type commandTimingOverride struct {
+	cancelGrace        time.Duration
+	pipeDrain          time.Duration
+	groupPoll          time.Duration
+	settlementRecovery time.Duration
+	leaderRetry        time.Duration
+}
+
+type commandTimingTestOverrideKey struct{}
+
+func commandTimingOverrideFromContext(ctx context.Context) (commandTimingOverride, bool) {
+	if ctx == nil {
+		return commandTimingOverride{}, false
+	}
+	override, ok := ctx.Value(commandTimingTestOverrideKey{}).(commandTimingOverride)
+	return override, ok
+}
+
+func applyCommandTimingWaitDelay(ctx context.Context, cmd *exec.Cmd) {
+	if cmd != nil && cmd.WaitDelay == 0 {
+		if override, ok := commandTimingOverrideFromContext(ctx); ok && override.pipeDrain > 0 {
+			cmd.WaitDelay = override.pipeDrain
+		}
+	}
+}
 
 // commandGroupProcStatOpens counts /proc/<pid>/stat reads performed by the
 // Tier-3 procfs PGID census so tests and benchmarks can assert zero opens on

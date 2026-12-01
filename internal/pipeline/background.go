@@ -88,7 +88,7 @@ func LaunchBackgroundPipeline(ctx context.Context, workflow *Workflow, vars map[
 	if cfg.RunID == "" {
 		cfg.RunID = GenerateRunID()
 	}
-	return startDetachedPipeline(workflow, vars, cfg, backgroundCommand, ctx)
+	return startDetachedPipeline(workflow, vars, cfg, backgroundCommandForContext(ctx), ctx)
 }
 
 // startDetachedPipeline implements the CLI and REST background lifetime. No
@@ -367,14 +367,31 @@ func resolveBackgroundTemplates(workflow *Workflow, executor *Executor) error {
 	return walk(workflow.Settings.OnCancel)
 }
 
+type backgroundWorkerFlagsTestKey struct{}
+
+func backgroundCommandForContext(ctx context.Context) func(string, string) (*exec.Cmd, error) {
+	if ctx != nil {
+		if fn, ok := ctx.Value(backgroundWorkerFlagsTestKey{}).(func() ([]string, error)); ok && fn != nil {
+			return func(projectDir, runID string) (*exec.Cmd, error) {
+				return backgroundCommandWithFlags(projectDir, runID, fn)
+			}
+		}
+	}
+	return backgroundCommand
+}
+
 func backgroundCommand(projectDir, runID string) (*exec.Cmd, error) {
+	return backgroundCommandWithFlags(projectDir, runID, BackgroundWorkerFlags)
+}
+
+func backgroundCommandWithFlags(projectDir, runID string, flagsFn func() ([]string, error)) (*exec.Cmd, error) {
 	binary, err := os.Executable()
 	if err != nil {
 		return nil, err
 	}
 	var flags []string
-	if BackgroundWorkerFlags != nil {
-		flags, err = BackgroundWorkerFlags()
+	if flagsFn != nil {
+		flags, err = flagsFn()
 		if err != nil {
 			return nil, err
 		}

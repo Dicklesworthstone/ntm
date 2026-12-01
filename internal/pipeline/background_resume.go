@@ -19,7 +19,7 @@ import (
 // the child acquires RunControl before loading and verifying recovery inputs.
 // A successful return acknowledges startup, not completion of the workflow.
 func StartBackgroundResume(ctx context.Context, projectDir, runID, session string, opts ResumeOptions) (*PipelineExecution, error) {
-	return startDetachedResume(ctx, projectDir, runID, session, opts, false, backgroundCommand)
+	return startDetachedResume(ctx, projectDir, runID, session, opts, false, backgroundCommandForContext(ctx))
 }
 
 // StartBackgroundResumeInProject gives web callers the detached resume lifetime
@@ -27,7 +27,7 @@ func StartBackgroundResume(ctx context.Context, projectDir, runID, session strin
 // validates the resolved session and workflow after it owns and reloads the run.
 // This does not widen the local CLI's existing workflow-file policy.
 func StartBackgroundResumeInProject(ctx context.Context, projectDir, runID, session string, opts ResumeOptions) (*PipelineExecution, error) {
-	return startDetachedResume(ctx, projectDir, runID, session, opts, true, backgroundCommand)
+	return startDetachedResume(ctx, projectDir, runID, session, opts, true, backgroundCommandForContext(ctx))
 }
 
 func startDetachedResume(ctx context.Context, projectDir, runID, session string, opts ResumeOptions, projectScoped bool, command func(string, string) (*exec.Cmd, error)) (*PipelineExecution, error) {

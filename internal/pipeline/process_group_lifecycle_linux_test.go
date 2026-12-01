@@ -62,12 +62,10 @@ func startGroupTestCommand(t *testing.T, dir, script string) *exec.Cmd {
 }
 
 func TestCommandCancellationSettlesRedirectedDescendant(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
-	groupTestFile(t, dir, "child.sh", `trap '' TERM
-printf '%s' "$$" > child.pid
-while [ ! -f release ]; do sleep 0.01; done
-printf orphan > late-effect
-`)
+	waitRelease, release := newShellGate(t, dir, "release")
+	groupTestFile(t, dir, "child.sh", "trap '' TERM\nprintf '%s' \"$$\" > child.pid\n"+waitRelease+"\nprintf orphan > late-effect\n")
 	cmd := startGroupTestCommand(t, dir, `trap 'exit 0' TERM
 /bin/sh child.sh </dev/null >/dev/null 2>&1 &
 wait
@@ -87,7 +85,7 @@ wait
 	if !outcome.Cancelled || !errors.Is(outcome.Err, context.Canceled) {
 		t.Fatalf("cancellation outcome: %+v", outcome)
 	}
-	groupTestFile(t, dir, "release", "continue")
+	release()
 	// The child can produce its side effect only AFTER cleanup returned.
 	deadline := time.Now().Add(300 * time.Millisecond)
 	for time.Now().Before(deadline) {
@@ -99,11 +97,10 @@ wait
 }
 
 func TestCommandWaitRetainsLeaderUntilBackgroundWorkFinishes(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
-	groupTestFile(t, dir, "child.sh", `printf ready > child.ready
-while [ ! -f release ]; do sleep 0.01; done
-printf complete
-`)
+	waitRelease, release := newShellGate(t, dir, "release")
+	groupTestFile(t, dir, "child.sh", "printf ready > child.ready\n"+waitRelease+"\nprintf complete\n")
 	cmd := exec.Command("/bin/sh", "-c", `/bin/sh child.sh &`)
 	cmd.Dir = dir
 	var output bytes.Buffer
@@ -116,7 +113,7 @@ printf complete
 	defer cancel()
 	done := make(chan commandCleanupResult, 1)
 	go func() { done <- waitCommandWithProcessGroupCleanup(ctx, cmd) }()
-	defer func() { groupTestFile(t, dir, "release", "finish") }()
+	defer release()
 	awaitGroupTestFile(t, filepath.Join(dir, "child.ready"))
 	// The leader must remain waitable while its child is still doing work.
 	deadline := time.Now().Add(time.Second)
@@ -129,7 +126,7 @@ printf complete
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	groupTestFile(t, dir, "release", "finish")
+	release()
 	result := <-done
 	if !pinned {
 		t.Error("leader was reaped while a descendant was still running")
@@ -140,11 +137,10 @@ printf complete
 }
 
 func TestCommandCancellationAfterLeaderExitStillOwnsDescendants(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
-	groupTestFile(t, dir, "child.sh", `printf ready > child.ready
-while [ ! -f release ]; do sleep 0.01; done
-printf orphan > late-effect
-`)
+	waitRelease, release := newShellGate(t, dir, "release")
+	groupTestFile(t, dir, "child.sh", "printf ready > child.ready\n"+waitRelease+"\nprintf orphan > late-effect\n")
 	cmd := startGroupTestCommand(t, dir, `/bin/sh child.sh >/dev/null 2>&1 &`)
 	awaitGroupTestFile(t, filepath.Join(dir, "child.ready"))
 	ctx, cancel := context.WithCancel(context.Background())
@@ -154,7 +150,7 @@ printf orphan > late-effect
 	// No cancellation yet: redirected descendants still belong to this run.
 	select {
 	case result := <-done:
-		groupTestFile(t, dir, "release", "finish")
+		release()
 		t.Fatalf("command surrendered ownership of its live descendant: %+v", result)
 	case <-time.After(100 * time.Millisecond):
 	}
@@ -163,7 +159,7 @@ printf orphan > late-effect
 	if !result.Cancelled || !errors.Is(result.Err, context.Canceled) {
 		t.Fatalf("cancel after leader exit: %+v", result)
 	}
-	groupTestFile(t, dir, "release", "finish")
+	release()
 	time.Sleep(100 * time.Millisecond)
 	if _, err := os.Stat(filepath.Join(dir, "late-effect")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("cancelled descendant performed work: %v", err)
@@ -171,8 +167,10 @@ printf orphan > late-effect
 }
 
 func TestCommandCleanupPreservesExitStatusAndOutput(t *testing.T) {
+	t.Parallel()
 	for _, code := range []int{0, 7} {
 		t.Run(strconv.Itoa(code), func(t *testing.T) {
+			t.Parallel()
 			cmd := exec.Command("/bin/sh", "-c", fmt.Sprintf("printf before; (sleep 0.05; printf after) & wait; exit %d", code))
 			var output bytes.Buffer
 			cmd.Stdout, cmd.Stderr = &output, &output
@@ -200,14 +198,17 @@ func TestCommandCleanupPreservesExitStatusAndOutput(t *testing.T) {
 }
 
 func TestCommandCancellationAllowsCooperativeDescendantCleanup(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
-	groupTestFile(t, dir, "child.sh", `trap 'printf handled > handled; exit 0' TERM
-printf ready > child.ready
-while :; do sleep 1; done
-`)
+	waitHold, _ := newShellGate(t, dir, "hold")
+	groupTestFile(t, dir, "child.sh", "trap 'printf handled > handled; exit 0' TERM\nprintf ready > child.ready\n"+waitHold+"\n")
 	cmd := startGroupTestCommand(t, dir, `trap 'exit 0' TERM; /bin/sh child.sh >/dev/null 2>&1 & wait`)
 	awaitGroupTestFile(t, filepath.Join(dir, "child.ready"))
-	ctx, cancel := context.WithCancel(context.Background())
+	baseCtx := context.WithValue(context.Background(), commandTimingTestOverrideKey{}, commandTimingOverride{
+		pipeDrain:          600 * time.Millisecond,
+		settlementRecovery: 1500 * time.Millisecond,
+	})
+	ctx, cancel := context.WithCancel(baseCtx)
 	cancel()
 	result := waitCommandWithProcessGroupCleanup(ctx, cmd)
 	if !result.Cancelled || !errors.Is(result.Err, context.Canceled) || result.SignalSent != "SIGTERM,SIGKILL" || !result.Settled {
@@ -219,6 +220,7 @@ while :; do sleep 1; done
 }
 
 func TestCommandCleanupDoesNotSignalOtherGroups(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	other := startGroupTestCommand(t, dir, "sleep 30")
 	cmd := startGroupTestCommand(t, dir, "sleep 30")
@@ -236,15 +238,17 @@ func TestCommandCleanupDoesNotSignalOtherGroups(t *testing.T) {
 }
 
 func TestCommandCleanupBoundsEscapedInheritedOutput(t *testing.T) {
+	// Keep serial: asserts a tight 1s wall bound combining WaitDelay=100ms with
+	// a real Tier-3 /proc census; running under parallel fork load can exceed 1s.
 	setsid, err := exec.LookPath("setsid")
 	if err != nil {
 		t.Skip("setsid is required for the escaped-descriptor fixture")
 	}
 	dir := t.TempDir()
-	groupTestFile(t, dir, "escaped.sh", `printf '%s' "$$" > escaped.pid
-while [ ! -f release ]; do sleep 0.01; done
-`)
-	cmd := exec.Command("/bin/sh", "-c", `"$1" /bin/sh escaped.sh & while [ ! -s escaped.pid ]; do sleep 0.01; done; printf done`, "fixture", setsid)
+	waitRelease, _ := newShellGate(t, dir, "release")
+	waitPidReady, signalPidReady, _ := newShellGateWithSignal(t, dir, "escaped-pid")
+	groupTestFile(t, dir, "escaped.sh", "printf '%s' \"$$\" > escaped.pid\n"+signalPidReady+"\n"+waitRelease+"\n")
+	cmd := exec.Command("/bin/sh", "-c", `"$1" /bin/sh escaped.sh & `+waitPidReady+`; printf done`, "fixture", setsid)
 	cmd.Dir = dir
 	var output bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &output, &output
@@ -297,6 +301,7 @@ func TestCommandCleanupRejectsUnstartedAndReapedCommands(t *testing.T) {
 // Exercise the same capped captures used by executeCommand, then allow the
 // escaped child to produce a real side effect only AFTER cleanup returns.
 func TestCommandCleanupRefusesSettlementWithEscapedOutput(t *testing.T) {
+	t.Parallel()
 	setsid, err := exec.LookPath("setsid")
 	if err != nil {
 		t.Skip("setsid is required for the escaped-descriptor fixture")
@@ -304,20 +309,16 @@ func TestCommandCleanupRefusesSettlementWithEscapedOutput(t *testing.T) {
 	for _, stream := range []string{"merged", "stderr"} {
 		for _, code := range []int{0, 7} {
 			t.Run(fmt.Sprintf("%s/exit_%d", stream, code), func(t *testing.T) {
+				t.Parallel()
 				dir := t.TempDir()
-				childScript := `printf '%s' "$$" > escaped.pid
-while [ ! -f release ]; do sleep 0.01; done
-printf late-effect > effect
-`
+				waitRelease, release := newShellGate(t, dir, "release")
+				waitPidReady, signalPidReady, _ := newShellGateWithSignal(t, dir, "escaped-pid")
+				childScript := "printf '%s' \"$$\" > escaped.pid\n" + signalPidReady + "\n" + waitRelease + "\nprintf late-effect > effect\n"
 				if stream == "stderr" {
 					childScript = "exec 1>/dev/null\n" + childScript
 				}
 				groupTestFile(t, dir, "escaped.sh", childScript)
-				cmd := exec.Command("/bin/sh", "-c", `"$1" /bin/sh escaped.sh &
-while [ ! -s escaped.pid ]; do sleep 0.01; done
-printf done
-exit "$2"
-`, "fixture", setsid, strconv.Itoa(code))
+				cmd := exec.Command("/bin/sh", "-c", `"$1" /bin/sh escaped.sh &`+"\n"+waitPidReady+"\nprintf done\nexit \"$2\"\n", "fixture", setsid, strconv.Itoa(code))
 				cmd.Dir = dir
 				stdout := newCappedWriter(2)
 				cmd.Stdout, cmd.Stderr = stdout, stdout
@@ -330,7 +331,7 @@ exit "$2"
 					t.Fatal(err)
 				}
 				defer func() {
-					groupTestFile(t, dir, "release", "finish")
+					release()
 					if cmd.ProcessState == nil {
 						_ = cancelCommandProcessGroup(cmd)
 						_ = cmd.Wait()
@@ -349,7 +350,7 @@ exit "$2"
 				defer cancel()
 				outcome := waitCommandWithProcessGroupCleanup(ctx, cmd)
 
-				groupTestFile(t, dir, "release", "finish")
+				release()
 				if got := string(awaitGroupTestFile(t, filepath.Join(dir, "effect"))); got != "late-effect" {
 					t.Fatalf("escaped child did not perform the post-cleanup effect: %q", got)
 				}
@@ -378,6 +379,7 @@ exit "$2"
 // exit masks that error. A normal command closing its unused stdin is different:
 // the kernel's EPIPE proves there are no remaining readers of that pipe.
 func TestCommandCleanupTracksStdinSettlement(t *testing.T) {
+	t.Parallel()
 	setsid, err := exec.LookPath("setsid")
 	if err != nil {
 		t.Skip("setsid is required for the escaped-input fixture")
@@ -385,20 +387,16 @@ func TestCommandCleanupTracksStdinSettlement(t *testing.T) {
 	for _, escapedInput := range []bool{false, true} {
 		for _, code := range []int{0, 7} {
 			t.Run(fmt.Sprintf("escaped_%t/exit_%d", escapedInput, code), func(t *testing.T) {
+				t.Parallel()
 				dir := t.TempDir()
 				script := `printf done; exit "$2"`
+				var release func()
 				if escapedInput {
-					groupTestFile(t, dir, "escaped.sh", `exec 3<&-
-printf '%s' "$$" > escaped.pid
-while [ ! -f release ]; do sleep 0.01; done
-printf late-effect > effect
-`)
-					script = `exec 3<&0
-"$1" /bin/sh escaped.sh <&3 >/dev/null 2>&1 &
-while [ ! -s escaped.pid ]; do sleep 0.01; done
-printf done
-exit "$2"
-`
+					var waitRelease string
+					waitRelease, release = newShellGate(t, dir, "release")
+					waitPidReady, signalPidReady, _ := newShellGateWithSignal(t, dir, "escaped-pid")
+					groupTestFile(t, dir, "escaped.sh", "exec 3<&-\nprintf '%s' \"$$\" > escaped.pid\n"+signalPidReady+"\n"+waitRelease+"\nprintf late-effect > effect\n")
+					script = "exec 3<&0\n\"$1\" /bin/sh escaped.sh <&3 >/dev/null 2>&1 &\n" + waitPidReady + "\nprintf done\nexit \"$2\"\n"
 				}
 				cmd := exec.Command("/bin/sh", "-c", script, "fixture", setsid, strconv.Itoa(code))
 				cmd.Dir = dir
@@ -414,7 +412,7 @@ exit "$2"
 				}
 				defer func() {
 					if escapedInput {
-						groupTestFile(t, dir, "release", "finish")
+						release()
 					}
 					if cmd.ProcessState == nil {
 						_ = cancelCommandProcessGroup(cmd)
@@ -449,7 +447,7 @@ exit "$2"
 					t.Errorf("unused input made a successful owned command fail: %v", outcome.Err)
 				}
 				if escapedInput {
-					groupTestFile(t, dir, "release", "finish")
+					release()
 					if got := string(awaitGroupTestFile(t, filepath.Join(dir, "effect"))); got != "late-effect" {
 						t.Fatalf("escaped reader did not perform its post-cleanup effect: %q", got)
 					}
@@ -522,27 +520,20 @@ func TestCommandInputSettlementRequiresCopyOrClosedReaders(t *testing.T) {
 }
 
 func TestCommandOutputRefusesEscapedStdin(t *testing.T) {
-	t.Setenv(ContainmentTierEnv, ContainmentTierProcPGID)
+	t.Parallel()
 	setsid, err := exec.LookPath("setsid")
 	if err != nil {
 		t.Skip("setsid is required for the escaped-input fixture")
 	}
 	dir := t.TempDir()
-	groupTestFile(t, dir, "escaped.sh", `exec 3<&-
-printf '%s' "$$" > escaped.pid
-while [ ! -f release ]; do sleep 0.01; done
-printf late-effect > effect
-`)
-	cmd := exec.Command("/bin/sh", "-c", `exec 3<&0
-"$1" /bin/sh escaped.sh <&3 >/dev/null 2>&1 &
-while [ ! -s escaped.pid ]; do sleep 0.01; done
-printf chosen
-exit 7
-`, "fixture", setsid)
+	waitRelease, release := newShellGate(t, dir, "release")
+	waitPidReady, signalPidReady, _ := newShellGateWithSignal(t, dir, "escaped-pid")
+	groupTestFile(t, dir, "escaped.sh", "exec 3<&-\nprintf '%s' \"$$\" > escaped.pid\n"+signalPidReady+"\n"+waitRelease+"\nprintf late-effect > effect\n")
+	cmd := exec.Command("/bin/sh", "-c", "exec 3<&0\n\"$1\" /bin/sh escaped.sh <&3 >/dev/null 2>&1 &\n"+waitPidReady+"\nprintf chosen\nexit 7\n", "fixture", setsid)
 	cmd.Dir, cmd.Stdin = dir, strings.NewReader(strings.Repeat("x", 4<<20))
 	cmd.WaitDelay = 80 * time.Millisecond
-	defer groupTestFile(t, dir, "release", "finish")
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer release()
+	ctx, cancel := context.WithTimeout(context.WithValue(context.Background(), commandContainmentTierTestKey{}, ContainmentTierProcPGID), 3*time.Second)
 	defer cancel()
 	output, err := runCommandOutput(ctx, cmd, 128, 128)
 	if output != nil || !errors.Is(err, errCommandOutputUnsettled) || !strings.Contains(err.Error(), "stdin copy did not settle") {
@@ -552,7 +543,7 @@ exit 7
 	if !errors.As(err, &exit) || exit.ExitCode() != 7 || ctx.Err() != nil {
 		t.Fatalf("selector lost exit/cancellation provenance: %v ctx=%v", err, ctx.Err())
 	}
-	groupTestFile(t, dir, "release", "finish")
+	release()
 	if got := string(awaitGroupTestFile(t, filepath.Join(dir, "effect"))); got != "late-effect" {
 		t.Fatalf("escaped selector reader did not survive cleanup: %q", got)
 	}
@@ -562,7 +553,7 @@ exit 7
 // still prevent a false workflow success when an escaped child holds a pipe
 // open and can perform work after the executor returns.
 func TestWaitNoneUnsettledCleanupReachesWorkflowOutcome(t *testing.T) {
-	t.Setenv(ContainmentTierEnv, ContainmentTierProcPGID)
+	t.Parallel()
 	setsid, err := exec.LookPath("setsid")
 	if err != nil {
 		t.Skip("setsid is required for the escaped-descriptor fixture")
@@ -570,33 +561,33 @@ func TestWaitNoneUnsettledCleanupReachesWorkflowOutcome(t *testing.T) {
 	quotedSetsid := "'" + strings.ReplaceAll(setsid, "'", "'\\''") + "'"
 	for _, mode := range []string{"run", "resume", "primary_failure", "cancelled"} {
 		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
 			dir := t.TempDir()
+			waitRelease, release := newShellGate(t, dir, "release")
+			waitAlphaPID, signalAlphaPID, _ := newShellGateWithSignal(t, dir, "alpha.pid.ready")
+			waitZetaPID, signalZetaPID, _ := newShellGateWithSignal(t, dir, "zeta.pid.ready")
 			cfg := DefaultExecutorConfig("wait-none-unsettled")
 			cfg.ProjectDir, cfg.RunID = dir, "wait-none-unsettled-"+mode
 			e := NewExecutor(cfg)
-			groupTestFile(t, dir, "escaped.sh", `printf '%s' "$$" > "$1.pid"
-while [ ! -f release ]; do sleep 0.01; done
-printf late-effect > "$1.effect"
-`)
+			groupTestFile(t, dir, "escaped.sh", "printf '%s' \"$$\" > \"$1.pid\"\nif [ \"$1\" = alpha ]; then "+signalAlphaPID+"; else "+signalZetaPID+"; fi\n"+waitRelease+"\nprintf late-effect > \"$1.effect\"\n")
 			workflow := &Workflow{
 				SchemaVersion: SchemaVersion, Name: "wait-none-unsettled", Settings: DefaultWorkflowSettings(),
 			}
 			// Two workers exercise aggregation without allowing completion
 			// order to replace an earlier sidecar failure.
+			waitPID := map[string]string{"alpha": waitAlphaPID, "zeta": waitZetaPID}
 			for _, id := range []string{"zeta", "alpha"} {
 				workflow.Steps = append(workflow.Steps, Step{
 					ID: id, Wait: WaitNone,
 					Command: fmt.Sprintf(`printf 'once\n' >> %s.launches
 if [ -f repair ]; then exit 0; fi
 %s /bin/sh escaped.sh %s &
-while [ ! -s %s.pid ]; do sleep 0.01; done
+%s
 printf started
-`, id, quotedSetsid, id, id),
+`, id, quotedSetsid, id, waitPID[id]),
 				})
 			}
-			finish := `while [ ! -s alpha.pid ] || [ ! -s zeta.pid ]; do sleep 0.01; done
-printf ready > pipeline.ready
-`
+			finish := waitAlphaPID + "\n" + waitZetaPID + "\nprintf ready > pipeline.ready\n"
 			if mode == "cancelled" {
 				finish += "sleep 30"
 			} else if mode == "primary_failure" {
@@ -606,7 +597,11 @@ printf ready > pipeline.ready
 			}
 			workflow.Steps = append(workflow.Steps, Step{ID: "finish", Command: finish, DependsOn: []string{"alpha", "zeta"}})
 
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			baseCtx := context.WithValue(context.Background(), commandContainmentTierTestKey{}, ContainmentTierProcPGID)
+			baseCtx = context.WithValue(baseCtx, commandTimingTestOverrideKey{}, commandTimingOverride{
+				settlementRecovery: 1500 * time.Millisecond,
+			})
+			ctx, cancel := context.WithTimeout(baseCtx, 20*time.Second)
 			events := make(chan ProgressEvent, 100)
 			type outcome struct {
 				state *ExecutionState
@@ -616,7 +611,7 @@ printf ready > pipeline.ready
 			var escaped []*os.Process
 			t.Cleanup(func() {
 				cancel()
-				_ = os.WriteFile(filepath.Join(dir, "release"), []byte("finish"), 0600)
+				release()
 				for _, child := range escaped {
 					_ = child.Kill()
 					_ = child.Release()
@@ -701,7 +696,7 @@ printf ready > pipeline.ready
 			if !persistedCause {
 				t.Fatalf("public status lost the background cleanup cause: %+v", saved.Errors)
 			}
-			if _, resumeErr := NewExecutor(cfg).Resume(context.Background(), workflow, saved, nil); resumeErr == nil || !strings.Contains(resumeErr.Error(), "unresolved launch") {
+			if _, resumeErr := NewExecutor(cfg).Resume(baseCtx, workflow, saved, nil); resumeErr == nil || !strings.Contains(resumeErr.Error(), "unresolved launch") {
 				t.Fatalf("ordinary resume replayed uncertain background work: %v", resumeErr)
 			}
 			for _, id := range []string{"alpha", "zeta"} {
@@ -711,7 +706,7 @@ printf ready > pipeline.ready
 			}
 			// The original children really can act after the failed workflow
 			// returns; no error or receipt may claim that they were stopped.
-			groupTestFile(t, dir, "release", "finish")
+			release()
 			for _, id := range []string{"alpha", "zeta"} {
 				if got := string(awaitGroupTestFile(t, filepath.Join(dir, id+".effect"))); got != "late-effect" {
 					t.Fatalf("escaped %s child did not perform its post-return effect: %q", id, got)
@@ -720,14 +715,14 @@ printf ready > pipeline.ready
 			if mode == "run" {
 				e.config.RunID += "-reused"
 				clean := &Workflow{SchemaVersion: SchemaVersion, Name: "clean", Steps: []Step{{ID: "work", Command: "printf recovered"}}}
-				next, nextErr := e.Run(context.Background(), clean, nil, nil)
+				next, nextErr := e.Run(baseCtx, clean, nil, nil)
 				if nextErr != nil || next.Status != StatusCompleted {
 					t.Fatalf("new Run inherited the prior background failure: %+v %v", next, nextErr)
 				}
 			} else if mode == "resume" {
 				groupTestFile(t, dir, "repair", "do not start another escaped child")
 				e.config.ResumeOptions = ResumeOptions{Mode: ResumeModeRestartFailed}
-				next, nextErr := e.Resume(context.Background(), workflow, saved, nil)
+				next, nextErr := e.Resume(baseCtx, workflow, saved, nil)
 				if nextErr != nil || next.Status != StatusCompleted {
 					t.Fatalf("explicit repaired Resume inherited the prior background failure: %+v %v", next, nextErr)
 				}
@@ -737,10 +732,12 @@ printf ready > pipeline.ready
 }
 
 func TestCommandCleanupSettlesCompleteCappedOutput(t *testing.T) {
+	t.Parallel()
 	for _, code := range []int{0, 7} {
 		for _, merged := range []bool{false, true} {
 			for _, limit := range []int64{0, 3} {
 				t.Run(fmt.Sprintf("exit_%d/merged_%t/cap_%d", code, merged, limit), func(t *testing.T) {
+					t.Parallel()
 					stdout, stderr := newCappedWriter(limit), newCappedWriter(limit)
 					cmd := exec.Command("/bin/sh", "-c", `printf stdout; printf stderr >&2; exit "$1"`, "fixture", strconv.Itoa(code))
 					cmd.Stdout, cmd.Stderr = stdout, stderr
@@ -847,6 +844,7 @@ func TestCommandGroupInspectionRejectsForeignGroupLeader(t *testing.T) {
 }
 
 func TestCommandGroupInspectionRetainsZombieLeaderEvidence(t *testing.T) {
+	t.Parallel()
 	cmd := startGroupTestCommand(t, t.TempDir(), "exit 0")
 	// Observe without reaping, exactly as the production waiter does.
 	if err := observeCommandExit(cmd.Process.Pid, 0); err != nil {
@@ -920,8 +918,10 @@ func TestParseCommandGroupStatRequiresCompleteIdentity(t *testing.T) {
 }
 
 func TestCommandCleanupSettlesEmptyCapturedStreams(t *testing.T) {
+	t.Parallel()
 	for _, code := range []int{0, 7} {
 		t.Run(strconv.Itoa(code), func(t *testing.T) {
+			t.Parallel()
 			cmd := exec.Command("/bin/sh", "-c", "exit "+strconv.Itoa(code))
 			stdout, stderr := newCappedWriter(3), newCappedWriter(3)
 			cmd.Stdout, cmd.Stderr = stdout, stderr
@@ -980,11 +980,10 @@ func TestCommandGroupObservationRetriesAndPreservesFailure(t *testing.T) {
 }
 
 func TestCommandObservationFailureKeepsHealthyChildAndOutput(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
-	groupTestFile(t, dir, "child.sh", `printf ready > child.ready
-while [ ! -f release ]; do sleep 0.01; done
-printf child-finished
-`)
+	waitRelease, release := newShellGate(t, dir, "release")
+	groupTestFile(t, dir, "child.sh", "printf ready > child.ready\n"+waitRelease+"\nprintf child-finished\n")
 	cmd := exec.Command("/bin/sh", "-c", `/bin/sh child.sh &`)
 	cmd.Dir = dir
 	capture := newCappedWriter(128)
@@ -997,7 +996,7 @@ printf child-finished
 	defer cancel()
 	observed := make(chan struct{}, 1)
 	calls := 0
-	ctx = context.WithValue(ctx, commandGroupObservationTestHookKey{}, func(pgid int) (bool, error) {
+	ctx = context.WithValue(ctx, commandGroupObservationTestHookKey{}, func(obsCtx context.Context, pgid int) (bool, error) {
 		calls++
 		if calls <= 4 {
 			select {
@@ -1006,12 +1005,12 @@ printf child-finished
 			}
 			return false, errors.New("injected unrelated process read failure")
 		}
-		return commandGroupHasLiveMembers(pgid)
+		return commandGroupHasLiveMembersContext(obsCtx, pgid)
 	})
 	done := make(chan commandCleanupResult, 1)
 	go func() { done <- waitCommandWithProcessGroupCleanup(ctx, cmd) }()
 	t.Cleanup(func() {
-		_ = os.WriteFile(filepath.Join(dir, "release"), []byte("finish"), 0600)
+		release()
 		cancel()
 	})
 	awaitGroupTestFile(t, filepath.Join(dir, "child.ready"))
@@ -1023,7 +1022,7 @@ printf child-finished
 	if err := observeCommandExit(cmd.Process.Pid, syscall.WNOHANG); err != nil {
 		t.Errorf("observation failure released the leader identity: %v", err)
 	}
-	groupTestFile(t, dir, "release", "finish")
+	release()
 	select {
 	case result := <-done:
 		if result.Err != nil || result.Cancelled || !result.Settled || capture.String() != "child-finished" || !capture.outputCaptureComplete() || calls < 5 {
@@ -1035,8 +1034,10 @@ printf child-finished
 }
 
 func TestCommandGroupCleanupRequiresActualCancellation(t *testing.T) {
+	t.Parallel()
 	for _, cause := range []error{syscall.EACCES, context.Canceled, context.DeadlineExceeded} {
 		t.Run(cause.Error(), func(t *testing.T) {
+			t.Parallel()
 			dir := t.TempDir()
 			input, release, err := os.Pipe()
 			if err != nil {
@@ -1095,12 +1096,10 @@ printf effect > effect
 }
 
 func TestCommandObservationFailureDoesNotShortenGraceOrStrandSettlement(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
-	groupTestFile(t, dir, "child.sh", `trap '' TERM
-printf '%s' "$$" > child.pid
-while [ ! -f release ]; do sleep 0.01; done
-printf orphan > late-effect
-`)
+	waitRelease, release := newShellGate(t, dir, "release")
+	groupTestFile(t, dir, "child.sh", "trap '' TERM\nprintf '%s' \"$$\" > child.pid\n"+waitRelease+"\nprintf orphan > late-effect\n")
 	cmd := startGroupTestCommand(t, dir, `trap 'exit 0' TERM; /bin/sh child.sh >/dev/null 2>&1 & wait`)
 	childPID, err := strconv.Atoi(string(awaitGroupTestFile(t, filepath.Join(dir, "child.pid"))))
 	if err != nil {
@@ -1113,9 +1112,18 @@ printf orphan > late-effect
 	defer child.Kill()
 	fault := errors.New("injected grace observation failure")
 	quietCalls := 0
-	ctx, cancel := context.WithCancel(context.Background())
-	ctx = context.WithValue(ctx, commandGroupObservationTestHookKey{}, func(pgid int) (bool, error) {
-		alive, err := commandGroupHasLiveMembers(pgid)
+	const (
+		pipeDrain          = 600 * time.Millisecond
+		settlementRecovery = 1500 * time.Millisecond
+	)
+	baseCtx := context.WithValue(context.Background(), commandTimingTestOverrideKey{}, commandTimingOverride{
+		cancelGrace:        commandCancelGracePeriod,
+		pipeDrain:          pipeDrain,
+		settlementRecovery: settlementRecovery,
+	})
+	ctx, cancel := context.WithCancel(baseCtx)
+	ctx = context.WithValue(ctx, commandGroupObservationTestHookKey{}, func(obsCtx context.Context, pgid int) (bool, error) {
+		alive, err := commandGroupHasLiveMembersContext(obsCtx, pgid)
 		if err != nil {
 			return false, err
 		}
@@ -1132,14 +1140,14 @@ printf orphan > late-effect
 	started := time.Now()
 	result := waitCommandWithProcessGroupCleanup(ctx, cmd)
 	elapsed := time.Since(started)
-	if elapsed < commandCancelGracePeriod || elapsed > commandCancelGracePeriod+3*commandPipeDrainTimeout {
+	if elapsed < commandCancelGracePeriod || elapsed > commandCancelGracePeriod+3*pipeDrain+settlementRecovery {
 		t.Errorf("observation failure changed cleanup budget: elapsed=%v result=%+v", elapsed, result)
 	}
 	if !result.Cancelled || !result.Settled || !errors.Is(result.Err, context.Canceled) || !errors.Is(result.Err, fault) ||
 		!strings.Contains(result.Err.Error(), "SIGTERM grace period") || result.SignalSent != "SIGTERM,SIGKILL" || quietCalls < 3 {
 		t.Fatalf("cancellation lost grace failure or final settlement: %+v quiet_calls=%d", result, quietCalls)
 	}
-	groupTestFile(t, dir, "release", "finish")
+	release()
 	time.Sleep(50 * time.Millisecond)
 	if _, err := os.Stat(filepath.Join(dir, "late-effect")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("cancelled child survived cleanup: %v", err)
@@ -1152,13 +1160,13 @@ func TestCommandCancellationRacingFailedGroupObservation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	calls := 0
-	ctx = context.WithValue(ctx, commandGroupObservationTestHookKey{}, func(pgid int) (bool, error) {
+	ctx = context.WithValue(ctx, commandGroupObservationTestHookKey{}, func(obsCtx context.Context, pgid int) (bool, error) {
 		calls++
 		if calls == 1 {
 			cancel()
 			return false, errors.New("census failed while cancellation arrived")
 		}
-		return commandGroupHasLiveMembers(pgid)
+		return commandGroupHasLiveMembersContext(obsCtx, pgid)
 	})
 	result := waitCommandWithProcessGroupCleanup(ctx, cmd)
 	if !result.Cancelled || !result.Settled || !errors.Is(result.Err, context.Canceled) || calls < 2 {
@@ -1172,9 +1180,9 @@ func TestCommandCancellationRacingQuietGroupObservation(t *testing.T) {
 	defer cancel()
 	quietObserved := false
 	calls := 0
-	ctx = context.WithValue(ctx, commandGroupObservationTestHookKey{}, func(pgid int) (bool, error) {
+	ctx = context.WithValue(ctx, commandGroupObservationTestHookKey{}, func(obsCtx context.Context, pgid int) (bool, error) {
 		calls++
-		alive, err := commandGroupHasLiveMembers(pgid)
+		alive, err := commandGroupHasLiveMembersContext(obsCtx, pgid)
 		if err == nil && !alive && !quietObserved {
 			// Cancellation arrives after a real complete census but before
 			// its successful result reaches the owner's lifecycle decision.
@@ -1191,17 +1199,18 @@ func TestCommandCancellationRacingQuietGroupObservation(t *testing.T) {
 }
 
 func TestCommandNaturalSettlementDoesNotReobserveProvenQuietGroup(t *testing.T) {
+	t.Parallel()
 	cmd := startGroupTestCommand(t, t.TempDir(), "exit 0")
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	quietSeen := false
 	lateCalls := 0
-	ctx = context.WithValue(ctx, commandGroupObservationTestHookKey{}, func(pgid int) (bool, error) {
+	ctx = context.WithValue(ctx, commandGroupObservationTestHookKey{}, func(obsCtx context.Context, pgid int) (bool, error) {
 		if quietSeen {
 			lateCalls++
 			return false, errors.New("later unrelated churn invalidated a redundant census")
 		}
-		alive, err := commandGroupHasLiveMembers(pgid)
+		alive, err := commandGroupHasLiveMembersContext(obsCtx, pgid)
 		quietSeen = err == nil && !alive
 		return alive, err
 	})
@@ -1212,6 +1221,8 @@ func TestCommandNaturalSettlementDoesNotReobserveProvenQuietGroup(t *testing.T) 
 }
 
 func TestCommandGroupForkHandoffCannotKillHealthyGrandchild(t *testing.T) {
+	// Intentionally runs startPipelineReceiptChurn (host-wide fork churn), so
+	// keep serial to avoid starving concurrent Tier-3 procfs birth-race scans.
 	dir := t.TempDir()
 	groupTestFile(t, dir, "forker.sh", `printf '%s' "$$" > forker.pid
 read proceed <&3
@@ -1273,9 +1284,9 @@ printf child
 	// Start fallible test helpers before transferring exclusive reaping to
 	// the waiter. Once inside its observer, return errors instead of FailNow.
 	startPipelineReceiptChurn(t, &churn)
-	ctx = context.WithValue(ctx, commandGroupObservationTestHookKey{}, func(pgid int) (bool, error) {
+	ctx = context.WithValue(ctx, commandGroupObservationTestHookKey{}, func(obsCtx context.Context, pgid int) (bool, error) {
 		if !first {
-			alive, err := commandGroupHasLiveMembers(pgid)
+			alive, err := commandGroupHasLiveMembersContext(obsCtx, pgid)
 			if err == nil && alive && !workerObservedLive && churn.Load() > 1 {
 				workerObservedLive = true
 				if _, err := workRelease.WriteString("finish\n"); err != nil {

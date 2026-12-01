@@ -9,6 +9,7 @@ import (
 )
 
 func TestLoopBreakRestoresDurableCheckpointWithoutBodyDispatch(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		mode string
@@ -82,6 +83,7 @@ steps:
 }
 
 func TestSparseCollectionCheckpointRewindsExactPrefix(t *testing.T) {
+	t.Parallel()
 	for _, legacy := range []bool{false, true} {
 		for _, pivot := range []int{1, 2} {
 			t.Run(fmt.Sprintf("legacy=%t/iteration=%d", legacy, pivot), func(t *testing.T) {

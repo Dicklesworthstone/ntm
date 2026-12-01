@@ -9,6 +9,7 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -112,7 +113,10 @@ func TestPipelineCrashRecoveryModelCheck(t *testing.T) {
 	close(jobCh)
 
 	var parWG sync.WaitGroup
-	workers := 16
+	workers := runtime.GOMAXPROCS(0)
+	if workers < 16 {
+		workers = 16
+	}
 	if len(parJobs) < workers {
 		workers = len(parJobs)
 	}

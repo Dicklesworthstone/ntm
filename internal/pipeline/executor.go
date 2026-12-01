@@ -1813,6 +1813,7 @@ func (e *Executor) executeCommand(ctx context.Context, step *Step, workflow *Wor
 	if expandedStdin != "" {
 		cmd.Stdin = strings.NewReader(expandedStdin)
 	}
+	applyCommandTimingWaitDelay(cmdCtx, cmd)
 	configureCommandProcessGroup(cmd)
 
 	waitCondition := step.Wait

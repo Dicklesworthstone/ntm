@@ -97,7 +97,8 @@ func TestRobotForegroundPipelineHasExternalCancellation(t *testing.T) {
 func TestRobotPipelineCrashRequiresExplicitCommandReplay(t *testing.T) {
 	t.Parallel()
 	root := t.TempDir()
-	command := "printf 'attempt\\n' >> attempts; i=0; while [ ! -f release ] && [ \"$i\" -lt 1000 ]; do i=$((i+1)); sleep 0.01; done; printf 'finished\\n' >> finished; printf recovered"
+	waitRelease, release := newShellGate(t, root, "release")
+	command := "printf 'attempt\\n' >> attempts; " + waitRelease + "; printf 'finished\\n' >> finished; printf recovered"
 	raw := fmt.Sprintf("schema_version: \"2.0\"\nname: command-crash\nsteps:\n  - id: command\n    command: %q\n", command)
 	if err := os.WriteFile(filepath.Join(root, "workflow.yaml"), []byte(raw), 0600); err != nil {
 		t.Fatal(err)
@@ -118,7 +119,7 @@ func TestRobotPipelineCrashRequiresExplicitCommandReplay(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
 	t.Cleanup(func() {
-		_ = os.WriteFile(filepath.Join(root, "release"), []byte("release"), 0600)
+		release()
 		cancel()
 		deadline := time.Now().Add(2 * time.Second)
 		for time.Now().Before(deadline) {
@@ -177,9 +178,7 @@ func TestRobotPipelineCrashRequiresExplicitCommandReplay(t *testing.T) {
 	if data, err := os.ReadFile(filepath.Join(root, "attempts")); err != nil || string(data) != "attempt\n" {
 		t.Fatalf("ordinary resume repeated the external side effect: %q %v", data, err)
 	}
-	if err := os.WriteFile(filepath.Join(root, "release"), []byte("release"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	release()
 	deadline = time.Now().Add(3 * time.Second)
 	finished := false
 	for time.Now().Before(deadline) {

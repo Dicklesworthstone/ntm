@@ -151,6 +151,7 @@ func TestSnapshotPromptFilesRejectDamagedManagedInputs(t *testing.T) {
 }
 
 func TestSnapshotPromptFilesShareTemplateBudgetAndDeduplication(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	input, second := filepath.Join(root, "first.md"), filepath.Join(root, "second.md")
 	data := strings.Repeat("x", maxSnapshotTemplateBytes/2+1)

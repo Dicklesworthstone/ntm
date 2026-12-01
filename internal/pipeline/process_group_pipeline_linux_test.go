@@ -23,11 +23,8 @@ import (
 func TestControlledPipelineCancellationOwnsCommandDescendants(t *testing.T) {
 	t.Parallel()
 	root := t.TempDir()
-	groupTestFile(t, root, "child.sh", `trap '' TERM
-printf ready > child.ready
-while [ ! -f release ]; do sleep 0.01; done
-printf orphan > late-effect
-`)
+	waitRelease, release := newShellGate(t, root, "release")
+	groupTestFile(t, root, "child.sh", "trap '' TERM\nprintf ready > child.ready\n"+waitRelease+"\nprintf orphan > late-effect\n")
 	workflow := &Workflow{SchemaVersion: SchemaVersion, Name: "owned-descendants", Steps: []Step{
 		{ID: "command", Command: "trap 'exit 0' TERM; /bin/sh child.sh >/dev/null 2>&1 & wait"},
 	}}
@@ -69,7 +66,7 @@ printf orphan > late-effect
 		t.Fatalf("settled run did not release ownership: %v", err)
 	}
 	defer owner.Close()
-	groupTestFile(t, root, "release", "new owner working")
+	release()
 	time.Sleep(100 * time.Millisecond)
 	if _, err := os.Stat(filepath.Join(root, "late-effect")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("old descendant performed work during new ownership: %v", err)
@@ -77,7 +74,7 @@ printf orphan > late-effect
 }
 
 func TestControlledPipelineEscapedStdinPreservesUnresolvedReceipt(t *testing.T) {
-	t.Setenv(ContainmentTierEnv, ContainmentTierProcPGID)
+	t.Parallel()
 	setsid, err := exec.LookPath("setsid")
 	if err != nil {
 		t.Skip("setsid is required for the escaped-input fixture")
@@ -85,20 +82,17 @@ func TestControlledPipelineEscapedStdinPreservesUnresolvedReceipt(t *testing.T) 
 	quotedSetsid := "'" + strings.ReplaceAll(setsid, "'", "'\\''") + "'"
 	for _, background := range []bool{false, true} {
 		t.Run(fmt.Sprintf("background_%t", background), func(t *testing.T) {
+			t.Parallel()
 			root := t.TempDir()
-			groupTestFile(t, root, "escaped.sh", `exec 3<&-
-printf '%s' "$$" > escaped.pid
-while [ ! -f release ]; do sleep 0.01; done
-printf late-effect > effect
-`)
+			waitRelease, release := newShellGate(t, root, "release")
+			waitPipelineRelease, releasePipeline := newShellGate(t, root, "pipeline-release")
+			waitEscapedPID, signalEscapedPID, _ := newShellGateWithSignal(t, root, "escaped.pid.ready")
+			groupTestFile(t, root, "escaped.sh", "exec 3<&-\nprintf '%s' \"$$\" > escaped.pid\n"+signalEscapedPID+"\n"+waitRelease+"\nprintf late-effect > effect\n")
 			work := Step{
 				ID: "work", Stdin: strings.Repeat("x", 4<<20),
 				OnError: ErrorActionRetry, RetryCount: 2, RetryDelay: Duration{Duration: time.Millisecond},
-				Command: "printf 'once\\n' >> launches\nexec 3<&0\n" + quotedSetsid + ` /bin/sh escaped.sh <&3 >/dev/null 2>&1 &
-while [ ! -s escaped.pid ]; do sleep 0.01; done
-printf original
-exit 7
-`,
+				Command: "printf 'once\\n' >> launches\nexec 3<&0\n" + quotedSetsid + " /bin/sh escaped.sh <&3 >/dev/null 2>&1 &\n" +
+					waitEscapedPID + "\nprintf original\nexit 7\n",
 			}
 			if background {
 				work.Wait = WaitNone
@@ -109,11 +103,12 @@ exit 7
 				// Keep the run alive until the asynchronous receipt is written;
 				// normal workflow shutdown must not create the input failure.
 				workflow.Steps = append(workflow.Steps, Step{ID: "gate", DependsOn: []string{work.ID},
-					Command: "printf ready > pipeline.ready; while [ ! -f pipeline-release ]; do sleep 0.01; done"})
+					Command: "printf ready > pipeline.ready; " + waitPipelineRelease})
 			}
 			cfg := DefaultExecutorConfig(workflow.Name)
 			cfg.ProjectDir, cfg.RunID = root, "run-escaped-input"
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			baseCtx := context.WithValue(context.Background(), commandContainmentTierTestKey{}, ContainmentTierProcPGID)
+			ctx, cancel := context.WithTimeout(baseCtx, 20*time.Second)
 			type outcome struct {
 				state *ExecutionState
 				err   error
@@ -125,8 +120,8 @@ exit 7
 				close(done)
 			}()
 			t.Cleanup(func() {
-				_ = os.WriteFile(filepath.Join(root, "release"), []byte("finish"), 0600)
-				_ = os.WriteFile(filepath.Join(root, "pipeline-release"), []byte("finish"), 0600)
+				release()
+				releasePipeline()
 				cancel()
 				select {
 				case <-done:
@@ -160,7 +155,7 @@ exit 7
 					}
 					time.Sleep(10 * time.Millisecond)
 				}
-				groupTestFile(t, root, "pipeline-release", "finish")
+				releasePipeline()
 			}
 			var initial outcome
 			select {
@@ -181,13 +176,13 @@ exit 7
 				!strings.Contains(record.Result.Error.Details, "stdin copy did not settle") || !strings.Contains(record.Result.Error.Details, "exit status 7") {
 				t.Fatalf("receipt lost independent input-copy or exit evidence: %+v", record)
 			}
-			if _, err := NewExecutor(cfg).Resume(context.Background(), workflow, saved, nil); err == nil {
+			if _, err := NewExecutor(cfg).Resume(baseCtx, workflow, saved, nil); err == nil {
 				t.Fatal("ordinary resume replayed a command with an escaped input reader")
 			}
 			if data, err := os.ReadFile(filepath.Join(root, "launches")); err != nil || string(data) != "once\n" {
 				t.Fatalf("automatic retry or resume duplicated unresolved effects: %q %v", data, err)
 			}
-			groupTestFile(t, root, "release", "finish")
+			release()
 			if got := string(awaitGroupTestFile(t, filepath.Join(root, "effect"))); got != "late-effect" {
 				t.Fatalf("escaped input reader did not perform its post-return effect: %q", got)
 			}
@@ -196,34 +191,35 @@ exit 7
 }
 
 func TestControlledPipelineObservationRetriesReconcileReceipts(t *testing.T) {
+	t.Parallel()
 	for _, phase := range []string{"live_child", "quiet_group"} {
 		t.Run(phase, func(t *testing.T) {
 			t.Parallel()
 			root := t.TempDir()
-			groupTestFile(t, root, "child.sh", `printf '%s' "$$" > child.pid
-while [ ! -f release ]; do sleep 0.01; done
-printf complete > child.effect
-printf child
-`)
+			waitRelease, release := newShellGate(t, root, "release")
+			groupTestFile(t, root, "child.sh", "printf '%s' \"$$\" > child.pid\n"+waitRelease+"\nprintf complete > child.effect\nprintf child\n")
 			workflow := &Workflow{SchemaVersion: SchemaVersion, Name: "retry-observation", Settings: DefaultWorkflowSettings(), Steps: []Step{
 				{ID: "produce", Command: "printf 'once\\n' >> launches; /bin/sh child.sh & printf leader-"},
 				{ID: "consume", DependsOn: []string{"produce"}, Command: "test -f resume-allowed || exit 7; cat child.effect"},
 			}}
 			cfg := DefaultExecutorConfig("retry-observation")
 			cfg.ProjectDir, cfg.RunID = root, "run-retry-observation"
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			ctx, cancel := context.WithTimeout(context.WithValue(context.Background(), commandTimingTestOverrideKey{}, commandTimingOverride{
+				pipeDrain:          800 * time.Millisecond,
+				settlementRecovery: 1500 * time.Millisecond,
+			}), 15*time.Second)
 			var target atomic.Int64
 			ctx = context.WithValue(ctx, commandStartedTestHookKey{}, func(pid int) { target.CompareAndSwap(0, int64(pid)) })
 			injected := errors.New("injected transient pipeline census failure")
 			var failures atomic.Int32
 			injectedAll := make(chan struct{})
 			quietSeen := false // Only the target command's waiter accesses this.
-			ctx = context.WithValue(ctx, commandGroupObservationTestHookKey{}, func(pgid int) (bool, error) {
+			ctx = context.WithValue(ctx, commandGroupObservationTestHookKey{}, func(obsCtx context.Context, pgid int) (bool, error) {
 				if int64(pgid) != target.Load() {
-					return commandGroupHasLiveMembers(pgid)
+					return commandGroupHasLiveMembersContext(obsCtx, pgid)
 				}
 				if phase == "quiet_group" && !quietSeen {
-					alive, err := commandGroupHasLiveMembers(pgid)
+					alive, err := commandGroupHasLiveMembersContext(obsCtx, pgid)
 					if err != nil || alive {
 						return alive, err
 					}
@@ -238,7 +234,7 @@ printf child
 					}
 					return false, injected
 				}
-				return commandGroupHasLiveMembers(pgid)
+				return commandGroupHasLiveMembersContext(obsCtx, pgid)
 			})
 			type outcome struct {
 				state *ExecutionState
@@ -251,7 +247,7 @@ printf child
 				close(done)
 			}()
 			t.Cleanup(func() {
-				_ = os.WriteFile(filepath.Join(root, "release"), []byte("finish"), 0600)
+				release()
 				cancel()
 				select {
 				case <-done:
@@ -261,7 +257,7 @@ printf child
 			})
 			awaitGroupTestFile(t, filepath.Join(root, "child.pid"))
 			if phase == "quiet_group" {
-				groupTestFile(t, root, "release", "finish")
+				release()
 			}
 			select {
 			case <-injectedAll:
@@ -278,7 +274,7 @@ printf child
 				if _, err := os.Stat(filepath.Join(root, "child.effect")); !errors.Is(err, os.ErrNotExist) {
 					t.Fatalf("fixture child completed before its release: %v", err)
 				}
-				groupTestFile(t, root, "release", "finish")
+				release()
 			}
 			var initial outcome
 			select {
@@ -328,23 +324,22 @@ printf child
 }
 
 func TestControlledPipelineLeaderObservationRecoveryKeepsOwnershipAndReceipts(t *testing.T) {
+	t.Parallel()
 	requireCommandPIDFDObservation(t)
 	for _, background := range []bool{false, true} {
 		t.Run(fmt.Sprintf("background_%t", background), func(t *testing.T) {
+			t.Parallel()
 			root := t.TempDir()
-			groupTestFile(t, root, "child.sh", `trap 'printf signalled > child.signalled; exit 19' TERM
-printf ready > child.ready
-while [ ! -f child.release ]; do sleep 0.01; done
-printf complete > child.effect
-printf child-
-`)
+			waitChildRelease, releaseChild := newShellGate(t, root, "child.release")
+			waitConsumeRelease, releaseConsume := newShellGate(t, root, "consume.release")
+			groupTestFile(t, root, "child.sh", "trap 'printf signalled > child.signalled; exit 19' TERM\nprintf ready > child.ready\n"+waitChildRelease+"\nprintf complete > child.effect\nprintf child-\n")
 			work := Step{ID: "work", Command: "printf 'once\\n' >> launches; /bin/sh child.sh & wait; printf leader"}
 			if background {
 				work.Wait = WaitNone
 			}
 			workflow := &Workflow{SchemaVersion: SchemaVersion, Name: "leader-recovery", Settings: DefaultWorkflowSettings(), Steps: []Step{
 				work,
-				{ID: "consume", DependsOn: []string{work.ID}, Command: "printf started > consume.started; while [ ! -f consume.release ]; do sleep 0.01; done; test -f resume-allowed || exit 7; printf consumed"},
+				{ID: "consume", DependsOn: []string{work.ID}, Command: "printf started > consume.started; " + waitConsumeRelease + "; test -f resume-allowed || exit 7; printf consumed"},
 			}}
 			cfg := DefaultExecutorConfig("leader-recovery")
 			cfg.ProjectDir, cfg.RunID = root, "run-leader-recovery"
@@ -381,8 +376,8 @@ printf child-
 			}()
 			t.Cleanup(func() {
 				recovered.Store(true)
-				_ = os.WriteFile(filepath.Join(root, "child.release"), []byte("finish"), 0600)
-				_ = os.WriteFile(filepath.Join(root, "consume.release"), []byte("finish"), 0600)
+				releaseChild()
+				releaseConsume()
 				cancel()
 				select {
 				case <-done:
@@ -425,7 +420,7 @@ printf child-
 				t.Fatalf("unexpected ownership error during leader recovery: %v", err)
 			}
 			recovered.Store(true)
-			groupTestFile(t, root, "child.release", "finish")
+			releaseChild()
 			settled := false
 			deadline := time.Now().Add(5 * time.Second)
 			for time.Now().Before(deadline) {
@@ -450,7 +445,7 @@ printf child-
 			if string(awaitGroupTestFile(t, filepath.Join(root, "child.effect"))) != "complete" {
 				t.Fatal("healthy child did not finish its work after observation recovered")
 			}
-			groupTestFile(t, root, "consume.release", "finish")
+			releaseConsume()
 			var initial outcome
 			select {
 			case initial = <-done:
@@ -527,6 +522,7 @@ func TestWaitNoneExplicitTimeoutWithUnknownSettlementRefusesReplay(t *testing.T)
 }
 
 func TestControlledPipelinePersistentObservationCancellationPreservesUncertainty(t *testing.T) {
+	t.Parallel()
 	for _, background := range []bool{false, true} {
 		t.Run(fmt.Sprintf("background_%t", background), func(t *testing.T) {
 			t.Parallel()
@@ -549,12 +545,12 @@ func TestControlledPipelinePersistentObservationCancellationPreservesUncertainty
 			injected := errors.New("injected persistent census failure through cancellation")
 			var failures atomic.Int32
 			quietSeen := false
-			ctx = context.WithValue(ctx, commandGroupObservationTestHookKey{}, func(pgid int) (bool, error) {
+			ctx = context.WithValue(ctx, commandGroupObservationTestHookKey{}, func(obsCtx context.Context, pgid int) (bool, error) {
 				if int64(pgid) != target.Load() {
-					return commandGroupHasLiveMembers(pgid)
+					return commandGroupHasLiveMembersContext(obsCtx, pgid)
 				}
 				if !quietSeen {
-					alive, err := commandGroupHasLiveMembers(pgid)
+					alive, err := commandGroupHasLiveMembersContext(obsCtx, pgid)
 					if err != nil || alive {
 						return alive, err
 					}
@@ -625,21 +621,18 @@ func TestControlledPipelinePersistentObservationCancellationPreservesUncertainty
 }
 
 func TestControlledPipelineCensusOwnershipLossPreservesRecoveryEvidence(t *testing.T) {
-	oldDrain, oldRecovery := commandPipeDrainTimeout, commandSettlementRecoveryTimeout
-	commandPipeDrainTimeout = 250 * time.Millisecond
-	commandSettlementRecoveryTimeout = 350 * time.Millisecond
-	t.Cleanup(func() {
-		commandPipeDrainTimeout = oldDrain
-		commandSettlementRecoveryTimeout = oldRecovery
-	})
+	t.Parallel()
+	const (
+		pipeDrain          = 250 * time.Millisecond
+		settlementRecovery = 350 * time.Millisecond
+	)
 	for _, background := range []bool{false, true} {
 		for _, ownershipErr := range []error{syscall.ECHILD, syscall.ESRCH} {
 			t.Run(fmt.Sprintf("background_%t/%v", background, ownershipErr), func(t *testing.T) {
+				t.Parallel()
 				root := t.TempDir()
-				groupTestFile(t, root, "child.sh", `printf '%s' "$$" > child.pid
-while [ ! -f release ]; do sleep 0.01; done
-printf complete > child.effect
-`)
+				waitRelease, release := newShellGate(t, root, "release")
+				groupTestFile(t, root, "child.sh", "printf '%s' \"$$\" > child.pid\n"+waitRelease+"\nprintf complete > child.effect\n")
 				work := Step{ID: "work", Command: "printf 'once\\n' >> launches; /bin/sh child.sh </dev/null >/dev/null 2>&1 & printf captured",
 					OnError: ErrorActionRetry, RetryCount: 2, RetryDelay: Duration{Duration: time.Millisecond}}
 				if background {
@@ -651,7 +644,10 @@ printf complete > child.effect
 				}}
 				cfg := DefaultExecutorConfig("lost-census-ownership")
 				cfg.ProjectDir, cfg.RunID = root, "run-lost-census-ownership"
-				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				ctx, cancel := context.WithTimeout(context.WithValue(context.Background(), commandTimingTestOverrideKey{}, commandTimingOverride{
+					pipeDrain:          pipeDrain,
+					settlementRecovery: settlementRecovery,
+				}), 20*time.Second)
 				var target atomic.Int64
 				var armed, ownershipLost atomic.Bool
 				var lostProbes atomic.Int32
@@ -664,7 +660,7 @@ printf complete > child.effect
 					}
 					return observeCommandExit(pid, syscall.WNOHANG)
 				})
-				ctx = context.WithValue(ctx, commandGroupObservationTestHookKey{}, func(pgid int) (bool, error) {
+				ctx = context.WithValue(ctx, commandGroupObservationTestHookKey{}, func(obsCtx context.Context, pgid int) (bool, error) {
 					if int64(pgid) == target.Load() && armed.Load() && ownershipLost.CompareAndSwap(false, true) {
 						// The leader has exited and the waiter has begun its group
 						// census. Faults before this boundary would exercise only
@@ -672,7 +668,7 @@ printf complete > child.effect
 						cancel()
 						return false, censusErr
 					}
-					return commandGroupHasLiveMembers(pgid)
+					return commandGroupHasLiveMembersContext(obsCtx, pgid)
 				})
 				type outcome struct {
 					state *ExecutionState
@@ -685,11 +681,11 @@ printf complete > child.effect
 					close(done)
 				}()
 				t.Cleanup(func() {
-					_ = os.WriteFile(filepath.Join(root, "release"), []byte("finish"), 0600)
+					release()
 					cancel()
 					select {
 					case <-done:
-					case <-time.After(commandCancelGracePeriod + 4*commandPipeDrainTimeout):
+					case <-time.After(commandCancelGracePeriod + 4*pipeDrain):
 						t.Error("pipeline did not finish after injected ownership loss")
 					}
 				})
@@ -705,7 +701,7 @@ printf complete > child.effect
 				var initial outcome
 				select {
 				case initial = <-done:
-				case <-time.After(commandCancelGracePeriod + 4*commandPipeDrainTimeout):
+				case <-time.After(commandCancelGracePeriod + 4*pipeDrain):
 					t.Fatal("lost ownership did not return an unresolved outcome")
 				}
 				if !errors.Is(initial.err, context.Canceled) || initial.state == nil || initial.state.Status != StatusCancelled || lostProbes.Load() != 1 {
@@ -743,7 +739,7 @@ printf complete > child.effect
 				// An ownership fault must not grant permission to signal a numeric
 				// group. The independently held child still completes on release,
 				// even after the pipeline and its refused recovery have returned.
-				groupTestFile(t, root, "release", "finish")
+				release()
 				if got := string(awaitGroupTestFile(t, filepath.Join(root, "child.effect"))); got != "complete" {
 					t.Fatalf("ownership failure terminated healthy descendant work: %q", got)
 				}
@@ -756,13 +752,13 @@ printf complete > child.effect
 }
 
 func TestControlledPipelineLateSettlementRecoveryKeepsOwnershipAndReceipts(t *testing.T) {
+	t.Parallel()
 	// This test runs LoadState + AcquireRunControl + CleanupStates while late
 	// settlement recovery is actively paused, so give recovery generous budget.
-	oldRecovery := commandSettlementRecoveryTimeout
-	commandSettlementRecoveryTimeout = 1500 * time.Millisecond
-	t.Cleanup(func() { commandSettlementRecoveryTimeout = oldRecovery })
+	const settlementRecovery = 1500 * time.Millisecond
 	for _, background := range []bool{false, true} {
 		t.Run(fmt.Sprintf("background_%t", background), func(t *testing.T) {
+			t.Parallel()
 			root := t.TempDir()
 			work := Step{ID: "work", Command: "printf 'once\\n' >> launches; printf captured"}
 			if background {
@@ -774,7 +770,9 @@ func TestControlledPipelineLateSettlementRecoveryKeepsOwnershipAndReceipts(t *te
 			}}
 			cfg := DefaultExecutorConfig("late-settlement")
 			cfg.ProjectDir, cfg.RunID = root, "run-late-settlement"
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			ctx, cancel := context.WithTimeout(context.WithValue(context.Background(), commandTimingTestOverrideKey{}, commandTimingOverride{
+				settlementRecovery: settlementRecovery,
+			}), 20*time.Second)
 			var target atomic.Int64
 			ctx = context.WithValue(ctx, commandStartedTestHookKey{}, func(pid int) { target.CompareAndSwap(0, int64(pid)) })
 			fault := errors.New("injected census outage outlasting the first settlement budget")
@@ -785,11 +783,11 @@ func TestControlledPipelineLateSettlementRecoveryKeepsOwnershipAndReceipts(t *te
 			announcedRecovery := false
 			ctx = context.WithValue(ctx, commandGroupObservationTestHookKey{}, func(probeCtx context.Context, pgid int) (bool, error) {
 				if int64(pgid) != target.Load() {
-					return commandGroupHasLiveMembers(pgid)
+					return commandGroupHasLiveMembersContext(probeCtx, pgid)
 				}
 				settlementBudget, _ := probeCtx.Value(commandSettlementBudgetContextKey{}).(bool)
 				if !settlementBudget && phase < 2 {
-					alive, err := commandGroupHasLiveMembers(pgid)
+					alive, err := commandGroupHasLiveMembersContext(probeCtx, pgid)
 					if err != nil || alive {
 						return alive, err
 					}
@@ -803,7 +801,7 @@ func TestControlledPipelineLateSettlementRecoveryKeepsOwnershipAndReceipts(t *te
 					return false, nil
 				}
 				if release.Load() {
-					return commandGroupHasLiveMembers(pgid)
+					return commandGroupHasLiveMembersContext(probeCtx, pgid)
 				}
 				if firstSettlementCheck.IsZero() {
 					firstSettlementCheck = time.Now()
@@ -829,7 +827,7 @@ func TestControlledPipelineLateSettlementRecoveryKeepsOwnershipAndReceipts(t *te
 				cancel()
 				select {
 				case <-done:
-				case <-time.After(commandCancelGracePeriod + commandSettlementRecoveryTimeout + 4*commandPipeDrainTimeout):
+				case <-time.After(commandCancelGracePeriod + settlementRecovery + 4*commandPipeDrainTimeout):
 					t.Error("pipeline did not join its late settlement recovery")
 				}
 			})
@@ -868,7 +866,7 @@ func TestControlledPipelineLateSettlementRecoveryKeepsOwnershipAndReceipts(t *te
 			var initial outcome
 			select {
 			case initial = <-done:
-			case <-time.After(commandSettlementRecoveryTimeout + 3*commandPipeDrainTimeout):
+			case <-time.After(settlementRecovery + 3*commandPipeDrainTimeout):
 				t.Fatal("recovered observation did not settle the receipt before releasing ownership")
 			}
 			if !errors.Is(initial.err, context.Canceled) || initial.state == nil || initial.state.Status != StatusCancelled {
@@ -901,34 +899,33 @@ func TestControlledPipelineLateSettlementRecoveryKeepsOwnershipAndReceipts(t *te
 }
 
 func TestControlledPipelineCancellationFaultsSettleReceiptAndResume(t *testing.T) {
-	oldGrace, oldDrain, oldRecovery := commandCancelGracePeriod, commandPipeDrainTimeout, commandSettlementRecoveryTimeout
-	commandCancelGracePeriod = 350 * time.Millisecond
-	commandPipeDrainTimeout = 300 * time.Millisecond
-	commandSettlementRecoveryTimeout = 450 * time.Millisecond
-	t.Cleanup(func() {
-		commandCancelGracePeriod = oldGrace
-		commandPipeDrainTimeout = oldDrain
-		commandSettlementRecoveryTimeout = oldRecovery
-	})
+	// Keep serial: exercises real /proc/stat birth-race census retries across
+	// four sequential quiet observations after cancellation.
+	const (
+		cancelGrace        = 350 * time.Millisecond
+		pipeDrain          = 1000 * time.Millisecond
+		settlementRecovery = 2500 * time.Millisecond
+	)
 	root := t.TempDir()
-	groupTestFile(t, root, "child.sh", `trap '' TERM
-printf '%s' "$$" > child.pid
-while [ ! -f release ]; do sleep 0.05; done
-printf orphan > late-effect
-`)
+	waitRelease, release := newShellGate(t, root, "release")
+	groupTestFile(t, root, "child.sh", "trap '' TERM\nprintf '%s' \"$$\" > child.pid\n"+waitRelease+"\nprintf orphan > late-effect\n")
 	workflow := &Workflow{SchemaVersion: SchemaVersion, Name: "cancel-observation", Settings: DefaultWorkflowSettings(), Steps: []Step{
 		{ID: "work", Command: "printf 'attempt\\n' >> launches; if [ -f resume-allowed ]; then printf resumed; exit 0; fi; /bin/sh child.sh >/dev/null 2>&1 & printf leader",
 			OnError: ErrorActionRetry, RetryCount: 2, RetryDelay: Duration{Duration: time.Millisecond}},
 	}}
 	cfg := DefaultExecutorConfig("cancel-observation")
 	cfg.ProjectDir, cfg.RunID = root, "run-cancel-observation"
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.WithValue(context.Background(), commandTimingTestOverrideKey{}, commandTimingOverride{
+		cancelGrace:        cancelGrace,
+		pipeDrain:          pipeDrain,
+		settlementRecovery: settlementRecovery,
+	}), 20*time.Second)
 	graceFailure := errors.New("injected live-group census failure during cancellation grace")
 	finalFailure := errors.New("injected transient post-kill census failure")
 	observedLive := make(chan struct{})
 	var liveFailures, quietObservations atomic.Int32
-	ctx = context.WithValue(ctx, commandGroupObservationTestHookKey{}, func(pgid int) (bool, error) {
-		alive, err := commandGroupHasLiveMembers(pgid)
+	ctx = context.WithValue(ctx, commandGroupObservationTestHookKey{}, func(obsCtx context.Context, pgid int) (bool, error) {
+		alive, err := commandGroupHasLiveMembersContext(obsCtx, pgid)
 		if err != nil {
 			return alive, err
 		}
@@ -954,11 +951,11 @@ printf orphan > late-effect
 		close(done)
 	}()
 	t.Cleanup(func() {
-		_ = os.WriteFile(filepath.Join(root, "release"), []byte("finish"), 0600)
+		release()
 		cancel()
 		select {
 		case <-done:
-		case <-time.After(commandCancelGracePeriod + 4*commandPipeDrainTimeout):
+		case <-time.After(cancelGrace + settlementRecovery + 4*pipeDrain):
 			t.Error("cancelled pipeline did not join its fault-injected cleanup")
 		}
 	})
@@ -975,10 +972,10 @@ printf orphan > late-effect
 	var initial outcome
 	select {
 	case initial = <-done:
-	case <-time.After(commandCancelGracePeriod + 4*commandPipeDrainTimeout):
+	case <-time.After(cancelGrace + settlementRecovery + 4*pipeDrain):
 		t.Fatal("fault-injected cancellation did not finish within its cleanup bound")
 	}
-	if elapsed := time.Since(cancelledAt); elapsed < commandCancelGracePeriod {
+	if elapsed := time.Since(cancelledAt); elapsed < cancelGrace {
 		t.Fatalf("observation failure shortened the SIGTERM grace period: %v", elapsed)
 	}
 	if !errors.Is(initial.err, context.Canceled) || initial.state == nil || initial.state.Status != StatusCancelled ||
@@ -1003,7 +1000,7 @@ printf orphan > late-effect
 	} else if !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("inspect cancelled fixture child: %v", err)
 	}
-	groupTestFile(t, root, "release", "old child must be gone")
+	release()
 	groupTestFile(t, root, "resume-allowed", "continue")
 	final, err := NewExecutor(cfg).Resume(context.Background(), workflow, prior, nil)
 	if err != nil || final.Status != StatusCompleted || final.Steps["work"].Output != "resumed" {
@@ -1040,8 +1037,8 @@ printf complete > child.effect
 			var liveCensuses, churn atomic.Int32
 			var firstChurnCount int32
 			observedChurn := false
-			ctx = context.WithValue(ctx, commandGroupObservationTestHookKey{}, func(pgid int) (bool, error) {
-				alive, err := commandGroupHasLiveMembers(pgid)
+			ctx = context.WithValue(ctx, commandGroupObservationTestHookKey{}, func(obsCtx context.Context, pgid int) (bool, error) {
+				alive, err := commandGroupHasLiveMembersContext(obsCtx, pgid)
 				if launches := churn.Load(); err == nil && alive && launches > 0 {
 					liveCensuses.Add(1)
 					if firstChurnCount == 0 {
@@ -1156,8 +1153,8 @@ printf complete > "child.$id.effect"
 			var churn, completedChildren, liveCensuses atomic.Int32
 			var firstChurnCount int32
 			churnSeen, firstSeen, secondSeen := false, false, false // Target waiter only.
-			ctx = context.WithValue(ctx, commandGroupObservationTestHookKey{}, func(pgid int) (bool, error) {
-				alive, err := commandGroupHasLiveMembers(pgid)
+			ctx = context.WithValue(ctx, commandGroupObservationTestHookKey{}, func(obsCtx context.Context, pgid int) (bool, error) {
+				alive, err := commandGroupHasLiveMembersContext(obsCtx, pgid)
 				if int64(pgid) != target.Load() || err != nil || !alive {
 					return alive, err
 				}
@@ -1369,23 +1366,28 @@ func startPipelineReceiptChurn(t *testing.T, launches *atomic.Int32) {
 }
 
 func TestControlledPipelineObservedBackgroundFailureSurvivesNormalShutdown(t *testing.T) {
+	t.Parallel()
 	for _, exitCode := range []int{0, 7} {
 		t.Run(fmt.Sprintf("exit_%d", exitCode), func(t *testing.T) {
 			t.Parallel()
 			root := t.TempDir()
+			waitGateRelease, releaseGate := newShellGate(t, root, "gate.release")
 			workflow := &Workflow{SchemaVersion: SchemaVersion, Name: "observed-background-exit", Settings: DefaultWorkflowSettings(), Steps: []Step{
 				{ID: "sidecar", Wait: WaitNone, Command: fmt.Sprintf("printf 'once\\n' >> launches; printf diagnostic; exit %d", exitCode)},
-				{ID: "gate", DependsOn: []string{"sidecar"}, Command: "while [ ! -f gate.release ]; do sleep 0.01; done; printf consumed > gate.effect"},
+				{ID: "gate", DependsOn: []string{"sidecar"}, Command: waitGateRelease + "; printf consumed > gate.effect"},
 			}}
 			cfg := DefaultExecutorConfig("observed-background-exit")
 			cfg.ProjectDir, cfg.RunID = root, "run-observed-background-exit"
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			ctx, cancel := context.WithTimeout(context.WithValue(context.Background(), commandTimingTestOverrideKey{}, commandTimingOverride{
+				pipeDrain:          600 * time.Millisecond,
+				settlementRecovery: 1500 * time.Millisecond,
+			}), 20*time.Second)
 			var target atomic.Int64
 			ctx = context.WithValue(ctx, commandStartedTestHookKey{}, func(pid int) { target.CompareAndSwap(0, int64(pid)) })
 			observedExit := make(chan struct{})
 			held := false // Accessed only by the target command's waiter.
 			ctx = context.WithValue(ctx, commandGroupObservationTestHookKey{}, func(probeCtx context.Context, pgid int) (bool, error) {
-				alive, err := commandGroupHasLiveMembers(pgid)
+				alive, err := commandGroupHasLiveMembersContext(probeCtx, pgid)
 				if int64(pgid) != target.Load() || held || err != nil || alive {
 					return alive, err
 				}
@@ -1410,7 +1412,7 @@ func TestControlledPipelineObservedBackgroundFailureSurvivesNormalShutdown(t *te
 			}()
 			t.Cleanup(func() {
 				cancel()
-				_ = os.WriteFile(filepath.Join(root, "gate.release"), []byte("finish"), 0600)
+				releaseGate()
 				select {
 				case <-done:
 				case <-time.After(15 * time.Second):
@@ -1428,7 +1430,7 @@ func TestControlledPipelineObservedBackgroundFailureSurvivesNormalShutdown(t *te
 			if err != nil || pending.CommandExecutions["sidecar"].Status != commandExecutionRunning {
 				t.Fatalf("sidecar published before the cancellation race: %+v %v", pending, err)
 			}
-			groupTestFile(t, root, "gate.release", "finish")
+			releaseGate()
 			var final outcome
 			select {
 			case final = <-done:
@@ -1469,27 +1471,23 @@ func TestControlledPipelineObservedBackgroundFailureSurvivesNormalShutdown(t *te
 }
 
 func TestControlledPipelineFatalFailureJoinsSidecarsBeforePostHooks(t *testing.T) {
+	t.Parallel()
 	// Keep sidecar's TERM handler alive across the 200ms hold + RequestRunCancellation
 	// checkpoint write even under -race / slow disk; child-release exits it immediately after.
-	oldGrace := commandCancelGracePeriod
-	commandCancelGracePeriod = 2 * time.Second
-	t.Cleanup(func() { commandCancelGracePeriod = oldGrace })
+	const cancelGrace = 2 * time.Second
 	for _, cancelDuringJoin := range []bool{false, true} {
 		name := "post_hooks"
 		if cancelDuringJoin {
 			name = "cancellation_during_join"
 		}
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			root := t.TempDir()
-			groupTestFile(t, root, "sidecar.sh", `trap 'printf entered > term-entered
-while [ ! -f child-release ]; do sleep 0.01; done
-if [ -f resources-released ]; then printf raced > resource-race; fi
-printf stopped > sidecar-stopped
-exit 0' TERM
-printf '%s' "$$" > sidecar-pid
-printf ready > sidecar-ready
-sleep 30 & wait $!
-`)
+			waitChildRelease, releaseChild := newShellGate(t, root, "child-release")
+			waitFailRelease, releaseFail := newShellGate(t, root, "fail-release")
+			waitPostReady, signalPostReady, _ := newShellGateWithSignal(t, root, "post-ready")
+			termHandler := "printf entered > term-entered\n" + waitChildRelease + "\nif [ -f resources-released ]; then printf raced > resource-race; fi\nprintf stopped > sidecar-stopped\nexit 0"
+			groupTestFile(t, root, "sidecar.sh", "trap "+shellSingleQuote(termHandler)+" TERM\nprintf '%s' \"$$\" > sidecar-pid\nprintf ready > sidecar-ready\nsleep 30 & wait $!\n")
 			cfg := DefaultExecutorConfig("fatal-post-hooks")
 			cfg.ProjectDir, cfg.RunID = root, "run-fatal-post-hooks"
 			release := "printf released > resources-released; test -f sidecar-stopped && " +
@@ -1498,18 +1496,20 @@ sleep 30 & wait $!
 			workflow := &Workflow{SchemaVersion: SchemaVersion, Name: "fatal-post-hooks", Settings: DefaultWorkflowSettings(), Steps: []Step{
 				{ID: "sidecar", Wait: WaitNone, Command: "/bin/sh sidecar.sh </dev/null >/dev/null 2>&1 &"},
 				{ID: "fail", DependsOn: []string{"sidecar"}, OnError: ErrorActionFail,
-					Command: "while [ ! -f fail-release ]; do sleep 0.01; done; exit 17"},
+					Command: waitFailRelease + "; exit 17"},
 			}, PostPipelineSteps: []Step{
 				{ID: "post_release", Command: "printf started > post-started; " + release},
 				{ID: "post_sidecar", Wait: WaitNone, Command: "trap 'printf stopped > post-stopped; exit 0' TERM; " +
-					"printf ready > post-ready; sleep 30 & wait $!"},
-				{ID: "post_ready", Command: "while [ ! -f post-ready ]; do sleep 0.01; done"},
+					"printf ready > post-ready; " + signalPostReady + "; sleep 30 & wait $!"},
+				{ID: "post_ready", Command: waitPostReady},
 			}}
 			workflow.Settings.OnCancel = []Step{
 				{ID: "cancel_release", Command: "printf started > cancel-started; " + release},
 				{ID: "cancel_sidecar", Wait: WaitNone, Command: "sleep 30"},
 			}
-			guard, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			guard, cancel := context.WithTimeout(context.WithValue(context.Background(), commandTimingTestOverrideKey{}, commandTimingOverride{
+				cancelGrace: cancelGrace,
+			}), 20*time.Second)
 			// Two main launches precede every authored cleanup command. Keep
 			// the real child inside its TERM handler while watching this
 			// dispatch boundary, rather than racing a short-lived child.
@@ -1527,7 +1527,8 @@ sleep 30 & wait $!
 				close(done)
 			}()
 			t.Cleanup(func() {
-				_ = os.WriteFile(filepath.Join(root, "child-release"), []byte("finish"), 0600)
+				releaseChild()
+				releaseFail()
 				cancel()
 				select {
 				case <-done:
@@ -1536,7 +1537,7 @@ sleep 30 & wait $!
 				}
 			})
 			awaitCommandCancellationFile(t, filepath.Join(root, "sidecar-ready"), "ready")
-			groupTestFile(t, root, "fail-release", "finish")
+			releaseFail()
 			awaitCommandCancellationFile(t, filepath.Join(root, "term-entered"), "entered")
 			select {
 			case <-cleanupStarted:
@@ -1579,7 +1580,7 @@ sleep 30 & wait $!
 				}
 			}
 
-			groupTestFile(t, root, "child-release", "finish")
+			releaseChild()
 			var final nestedWaitNoneOutcome
 			select {
 			case final = <-done:
@@ -1640,7 +1641,7 @@ func TestControlledPipelineNestedWaitNoneSurvivesContainerCompletion(t *testing.
 			t.Run(fmt.Sprintf("%s/resume_%t", shape, resume), func(t *testing.T) {
 				t.Parallel()
 				root := t.TempDir()
-				workflow := nestedWaitNoneWorkflow(t, root, shape)
+				workflow, gates := nestedWaitNoneWorkflow(t, root, shape)
 				cfg := DefaultExecutorConfig("nested-sidecar")
 				cfg.ProjectDir, cfg.RunID = root, "run-nested-sidecar"
 				var prior *ExecutionState
@@ -1659,7 +1660,7 @@ func TestControlledPipelineNestedWaitNoneSurvivesContainerCompletion(t *testing.
 				observed := make(chan context.Context, 1)
 				var captured atomic.Bool
 				ctx = context.WithValue(ctx, commandGroupObservationTestHookKey{}, func(probeCtx context.Context, pgid int) (bool, error) {
-					alive, err := commandGroupHasLiveMembers(pgid)
+					alive, err := commandGroupHasLiveMembersContext(probeCtx, pgid)
 					data, readErr := os.ReadFile(filepath.Join(root, "sidecar-leader"))
 					pid, parseErr := strconv.Atoi(string(data))
 					if err == nil && alive && readErr == nil && parseErr == nil && pid == pgid && captured.CompareAndSwap(false, true) {
@@ -1669,7 +1670,7 @@ func TestControlledPipelineNestedWaitNoneSurvivesContainerCompletion(t *testing.
 					}
 					return alive, err
 				})
-				done := startNestedWaitNoneExecution(t, ctx, cancel, root, cfg, workflow, prior, false)
+				done := startNestedWaitNoneExecution(t, ctx, cancel, root, gates, cfg, workflow, prior, false)
 				awaitCommandCancellationFile(t, filepath.Join(root, "sidecar-ready"), "ready")
 				var sidecarCtx context.Context
 				select {
@@ -1679,7 +1680,7 @@ func TestControlledPipelineNestedWaitNoneSurvivesContainerCompletion(t *testing.
 				case <-ctx.Done():
 					t.Fatal("nested sidecar never reached its natural process-group census")
 				}
-				groupTestFile(t, root, "container-release", "finish")
+				gates.releaseContainer()
 				awaitCommandCancellationFile(t, filepath.Join(root, "consumer-ready"), "ready")
 				if err := sidecarCtx.Err(); err != nil {
 					t.Fatalf("successful container return cancelled healthy background work: %v", err)
@@ -1695,13 +1696,13 @@ func TestControlledPipelineNestedWaitNoneSurvivesContainerCompletion(t *testing.
 				// A downstream command now asks the real descendant for work.
 				// The census-context assertion above makes the old cancellation
 				// regression deterministic even if its signal delivery is delayed.
-				groupTestFile(t, root, "consumer-release", "finish")
+				gates.releaseConsumer()
 				awaitCommandCancellationFile(t, filepath.Join(root, "sidecar-served"), "served")
 				settled := awaitNestedWaitNoneReceipt(t, root, cfg.RunID, commandExecutionSettled)
 				if settled.Result.Status != StatusCompleted || settled.Result.Error != nil || settled.Result.RerunOnResume {
 					t.Fatalf("healthy nested sidecar lost natural settlement: %+v", settled)
 				}
-				groupTestFile(t, root, "finish-release", "finish")
+				gates.releaseFinish()
 				select {
 				case final := <-done:
 					if final.err != nil || final.state == nil || final.state.Status != StatusCompleted || final.state.Steps["consumer"].Output != "served" {
@@ -1739,7 +1740,7 @@ func TestControlledPipelineNestedWaitNoneHonorsCancellationAndDeadlines(t *testi
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			root := t.TempDir()
-			workflow := nestedWaitNoneWorkflow(t, root, tc.shape)
+			workflow, gates := nestedWaitNoneWorkflow(t, root, tc.shape)
 			container := &workflow.Steps[1]
 			var body *[]Step
 			if tc.shape == "parallel" {
@@ -1763,16 +1764,16 @@ func TestControlledPipelineNestedWaitNoneHonorsCancellationAndDeadlines(t *testi
 			}
 			// Keep the workflow open after a successful container return so
 			// break/deadline cleanup cannot be mistaken for final run cleanup.
-			workflow.Steps[2].Command = "printf ready > consumer-ready; while [ ! -f finish-release ]; do sleep 0.01; done; printf consumed"
+			workflow.Steps[2].Command = "printf ready > consumer-ready; " + gates.waitFinish + "; printf consumed"
 			groupTestFile(t, root, "attempt-ready", "ready")
 			cfg := DefaultExecutorConfig("nested-sidecar-stop")
 			cfg.ProjectDir, cfg.RunID = root, "run-nested-sidecar-stop"
 			guard, stopGuard := context.WithTimeout(context.Background(), 20*time.Second)
 			ctx, cancel := context.WithCancel(guard)
-			done := startNestedWaitNoneExecution(t, ctx, func() { cancel(); stopGuard() }, root, cfg, workflow, nil, tc.stop == "break")
+			done := startNestedWaitNoneExecution(t, ctx, func() { cancel(); stopGuard() }, root, gates, cfg, workflow, nil, tc.stop == "break")
 			awaitCommandCancellationFile(t, filepath.Join(root, "sidecar-ready"), "ready")
 			if tc.stop != "group_timeout_pending" {
-				groupTestFile(t, root, "container-release", "finish")
+				gates.releaseContainer()
 			}
 			if tc.stop != "fail_fast" && tc.stop != "group_timeout_pending" {
 				awaitCommandCancellationFile(t, filepath.Join(root, "consumer-ready"), "ready")
@@ -1794,8 +1795,8 @@ func TestControlledPipelineNestedWaitNoneHonorsCancellationAndDeadlines(t *testi
 				t.Fatalf("actual %s did not cancel its nested sidecar: %+v", tc.stop, receipt)
 			}
 			assertNestedWaitNoneDescendantStopped(t, root)
-			groupTestFile(t, root, "sidecar-request", "old work must be gone")
-			groupTestFile(t, root, "finish-release", "finish")
+			gates.releaseSidecarRequest()
+			gates.releaseFinish()
 			select {
 			case final := <-done:
 				if final.state == nil || final.state.Status != tc.wantStatus || (final.err == nil) != (tc.wantStatus == StatusCompleted) {
@@ -1818,12 +1819,13 @@ func TestControlledPipelineNestedWaitNoneHonorsCancellationAndDeadlines(t *testi
 }
 
 func TestControlledPipelineNestedWaitNoneUncertaintyRefusesReplay(t *testing.T) {
+	t.Parallel()
 	for _, shape := range []string{"parallel", "foreach"} {
 		t.Run(shape, func(t *testing.T) {
 			t.Parallel()
 			root := t.TempDir()
-			workflow := nestedWaitNoneWorkflow(t, root, shape)
-			workflow.Steps[2].Command = "printf ready > consumer-ready; while [ ! -f finish-release ]; do sleep 0.01; done"
+			workflow, gates := nestedWaitNoneWorkflow(t, root, shape)
+			workflow.Steps[2].Command = "printf ready > consumer-ready; " + gates.waitFinish
 			groupTestFile(t, root, "attempt-ready", "ready")
 			cfg := DefaultExecutorConfig("nested-sidecar-uncertain")
 			cfg.ProjectDir, cfg.RunID = root, "run-nested-sidecar-uncertain"
@@ -1832,7 +1834,7 @@ func TestControlledPipelineNestedWaitNoneUncertaintyRefusesReplay(t *testing.T) 
 			injected := errors.New("injected unrelated procfs failure during nested sidecar cleanup")
 			var failCensus atomic.Bool
 			var failures atomic.Int32
-			ctx = context.WithValue(ctx, commandGroupObservationTestHookKey{}, func(pgid int) (bool, error) {
+			ctx = context.WithValue(ctx, commandGroupObservationTestHookKey{}, func(obsCtx context.Context, pgid int) (bool, error) {
 				if failCensus.Load() {
 					data, readErr := os.ReadFile(filepath.Join(root, "sidecar-leader"))
 					pid, parseErr := strconv.Atoi(string(data))
@@ -1841,11 +1843,11 @@ func TestControlledPipelineNestedWaitNoneUncertaintyRefusesReplay(t *testing.T) 
 						return false, injected
 					}
 				}
-				return commandGroupHasLiveMembers(pgid)
+				return commandGroupHasLiveMembersContext(obsCtx, pgid)
 			})
-			done := startNestedWaitNoneExecution(t, ctx, func() { cancel(); stopGuard() }, root, cfg, workflow, nil, false)
+			done := startNestedWaitNoneExecution(t, ctx, func() { cancel(); stopGuard() }, root, gates, cfg, workflow, nil, false)
 			awaitCommandCancellationFile(t, filepath.Join(root, "sidecar-ready"), "ready")
-			groupTestFile(t, root, "container-release", "finish")
+			gates.releaseContainer()
 			awaitCommandCancellationFile(t, filepath.Join(root, "consumer-ready"), "ready")
 			failCensus.Store(true)
 			cancel()
@@ -1892,8 +1894,10 @@ func TestControlledPipelineHandledObservationFailurePreservesRecovery(t *testing
 		t.Run(fmt.Sprintf("selector_%t", selector), func(t *testing.T) {
 			t.Parallel()
 			root := t.TempDir()
+			waitSourceRelease, releaseSource := newShellGate(t, root, "source.release")
+			waitIndependentRelease, releaseIndependent := newShellGate(t, root, "independent.release")
 			source := "printf '%s' \"$$\" > uncertain.pid; " +
-				"while [ ! -f source.release ]; do sleep 0.01; done; " +
+				waitSourceRelease + "; " +
 				"printf 'once\\n' >> source-effects; printf 'chosen\\n' > observed-output; cat observed-output"
 			work := Step{ID: "uncertain", Command: source, OnError: ErrorActionContinue}
 			if selector {
@@ -1904,7 +1908,7 @@ func TestControlledPipelineHandledObservationFailurePreservesRecovery(t *testing
 			}
 			workflow := &Workflow{SchemaVersion: SchemaVersion, Name: "handled-uncertainty", Settings: DefaultWorkflowSettings(), Steps: []Step{
 				work,
-				{ID: "independent", Command: "printf ready > independent.ready; while [ ! -f independent.release ]; do sleep 0.01; done; printf 'once\\n' >> independent-effects; printf continued"},
+				{ID: "independent", Command: "printf ready > independent.ready; " + waitIndependentRelease + "; printf 'once\\n' >> independent-effects; printf continued"},
 				{ID: "consume", DependsOn: []string{work.ID}, Command: "printf 'once\\n' >> dependent-effects; printf consumed"},
 			}}
 			workflow.Settings.Limits.MaxParallelSteps = 2
@@ -1941,8 +1945,8 @@ func TestControlledPipelineHandledObservationFailurePreservesRecovery(t *testing
 				close(done)
 			}()
 			t.Cleanup(func() {
-				_ = os.WriteFile(filepath.Join(root, "source.release"), []byte("finish"), 0600)
-				_ = os.WriteFile(filepath.Join(root, "independent.release"), []byte("finish"), 0600)
+				releaseSource()
+				releaseIndependent()
 				cancel()
 				select {
 				case <-done:
@@ -1959,7 +1963,7 @@ func TestControlledPipelineHandledObservationFailurePreservesRecovery(t *testing
 			case <-time.After(5 * time.Second):
 				t.Fatal("source never reached its deterministic observation boundary")
 			}
-			groupTestFile(t, root, "source.release", "finish")
+			releaseSource()
 
 			// on_error: continue must let independently running work finish.
 			// The terminal settlement gate runs only after that work joins.
@@ -2002,7 +2006,7 @@ func TestControlledPipelineHandledObservationFailurePreservesRecovery(t *testing
 				return data
 			}
 			unresolved := receiptBytes(pending)
-			groupTestFile(t, root, "independent.release", "finish")
+			releaseIndependent()
 			var initial outcome
 			select {
 			case initial = <-done:
@@ -2108,17 +2112,32 @@ func TestControlledPipelineHandledObservationFailurePreservesRecovery(t *testing
 	}
 }
 
-func nestedWaitNoneWorkflow(t *testing.T, root, shape string) *Workflow {
+type nestedWaitNoneGates struct {
+	waitFinish            string
+	releaseContainer      func()
+	releaseConsumer       func()
+	releaseSidecarRequest func()
+	releaseFinish         func()
+	releaseSidecarDone    func()
+}
+
+func nestedWaitNoneWorkflow(t *testing.T, root, shape string) (*Workflow, nestedWaitNoneGates) {
 	t.Helper()
-	groupTestFile(t, root, "nested-sidecar.sh", `trap 'printf stopped > sidecar-stopped; exit 0' TERM
-printf '%s' "$$" > sidecar-pid
-printf ready > sidecar-ready
-while [ ! -f sidecar-request ]; do sleep 0.01; done
-printf served > sidecar-served
-`)
+	waitContainer, releaseContainer := newShellGate(t, root, "container-release")
+	waitConsumer, releaseConsumer := newShellGate(t, root, "consumer-release")
+	waitSidecarRequest, signalSidecarRequest, releaseSidecarRequest := newShellGateWithSignal(t, root, "sidecar-request")
+	waitSidecarDone, signalSidecarDone, releaseSidecarDone := newShellGateWithSignal(t, root, "sidecar-done")
+	waitFinish, releaseFinish := newShellGate(t, root, "finish-release")
+	termBody := "printf stopped > sidecar-stopped; " + signalSidecarDone + "; exit 0"
+	groupTestFile(t, root, "nested-sidecar.sh", "trap "+shellSingleQuote(termBody)+" TERM\n"+
+		"printf '%s' \"$$\" > sidecar-pid\n"+
+		"printf ready > sidecar-ready\n"+
+		waitSidecarRequest+"\n"+
+		"printf served > sidecar-served\n"+
+		signalSidecarDone+"\n")
 	body := []Step{
 		{ID: "sidecar", Wait: WaitNone, Command: "printf 'once\\n' >> launches; printf '%s' \"$$\" > sidecar-leader; /bin/sh nested-sidecar.sh &"},
-		{ID: "hold", DependsOn: []string{"sidecar"}, Command: "while [ ! -f container-release ]; do sleep 0.01; done"},
+		{ID: "hold", DependsOn: []string{"sidecar"}, Command: waitContainer},
 	}
 	foreach := func(id string, children []Step) Step {
 		return Step{ID: id, Foreach: &ForeachConfig{Items: `["only"]`, Parallel: true, MaxConcurrent: 1, Steps: children}}
@@ -2143,15 +2162,22 @@ printf served > sidecar-served
 	workflow := &Workflow{SchemaVersion: SchemaVersion, Name: "nested-sidecar", Settings: DefaultWorkflowSettings(), Steps: []Step{
 		{ID: "prepare", Command: "test -f attempt-ready"},
 		container,
-		{ID: "consumer", DependsOn: []string{"container"}, Command: "printf ready > consumer-ready; while [ ! -f consumer-release ]; do sleep 0.01; done; " +
-			"printf request > sidecar-request; while [ ! -f sidecar-served ] && [ ! -f sidecar-stopped ]; do sleep 0.01; done; " +
-			"test -f sidecar-served || exit 27; while [ ! -f finish-release ]; do sleep 0.01; done; cat sidecar-served"},
+		{ID: "consumer", DependsOn: []string{"container"}, Command: "printf ready > consumer-ready; " + waitConsumer + "; " +
+			signalSidecarRequest + "; " + waitSidecarDone + "; " +
+			"test -f sidecar-served || exit 27; " + waitFinish + "; cat sidecar-served"},
 	}}
 	if shape == "post_pipeline" {
 		workflow.PostPipelineSteps = workflow.Steps[2:]
 		workflow.Steps = workflow.Steps[:2]
 	}
-	return workflow
+	return workflow, nestedWaitNoneGates{
+		waitFinish:            waitFinish,
+		releaseContainer:      releaseContainer,
+		releaseConsumer:       releaseConsumer,
+		releaseSidecarRequest: releaseSidecarRequest,
+		releaseFinish:         releaseFinish,
+		releaseSidecarDone:    releaseSidecarDone,
+	}
 }
 
 type nestedWaitNoneOutcome struct {
@@ -2159,7 +2185,7 @@ type nestedWaitNoneOutcome struct {
 	err   error
 }
 
-func startNestedWaitNoneExecution(t *testing.T, ctx context.Context, cancel context.CancelFunc, root string, cfg ExecutorConfig, workflow *Workflow, prior *ExecutionState, runtimeDefense bool) <-chan nestedWaitNoneOutcome {
+func startNestedWaitNoneExecution(t *testing.T, ctx context.Context, cancel context.CancelFunc, root string, gates nestedWaitNoneGates, cfg ExecutorConfig, workflow *Workflow, prior *ExecutionState, runtimeDefense bool) <-chan nestedWaitNoneOutcome {
 	t.Helper()
 	done := make(chan nestedWaitNoneOutcome, 1)
 	go func() {
@@ -2177,9 +2203,11 @@ func startNestedWaitNoneExecution(t *testing.T, ctx context.Context, cancel cont
 	}()
 	t.Cleanup(func() {
 		cancel()
-		for _, name := range []string{"container-release", "consumer-release", "sidecar-request", "finish-release"} {
-			_ = os.WriteFile(filepath.Join(root, name), []byte("finish"), 0600)
-		}
+		gates.releaseContainer()
+		gates.releaseConsumer()
+		gates.releaseSidecarRequest()
+		gates.releaseSidecarDone()
+		gates.releaseFinish()
 		select {
 		case <-done:
 		case <-time.After(15 * time.Second):
@@ -2259,8 +2287,9 @@ func TestControlledPipelineSuccessHooksPreserveUncertainRecovery(t *testing.T) {
 			t.Run(fmt.Sprintf("%s/selector_%t", shape, selector), func(t *testing.T) {
 				t.Parallel()
 				root := t.TempDir()
+				waitSourceRelease, releaseSource := newShellGate(t, root, "source.release")
 				source := "printf '%s' \"$$\" > uncertain.pid; " +
-					"while [ ! -f source.release ]; do sleep 0.01; done; " +
+					waitSourceRelease + "; " +
 					"printf 'once\\n' >> source-effects; printf 'chosen\\n' > observed-output; cat observed-output"
 				work := Step{ID: "uncertain", Command: source, OnError: ErrorActionContinue}
 				if selector {
@@ -2325,7 +2354,7 @@ func TestControlledPipelineSuccessHooksPreserveUncertainRecovery(t *testing.T) {
 					close(done)
 				}()
 				t.Cleanup(func() {
-					_ = os.WriteFile(filepath.Join(root, "source.release"), []byte("finish"), 0600)
+					releaseSource()
 					cancel()
 					select {
 					case <-done:
@@ -2340,7 +2369,7 @@ func TestControlledPipelineSuccessHooksPreserveUncertainRecovery(t *testing.T) {
 				case <-time.After(5 * time.Second):
 					t.Fatal("success hook never reached its observation boundary")
 				}
-				groupTestFile(t, root, "source.release", "finish")
+				releaseSource()
 				var initial outcome
 				select {
 				case initial = <-done:

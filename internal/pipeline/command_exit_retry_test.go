@@ -233,6 +233,7 @@ func TestCommandUnresolvedReceiptBlocksReplayAndSupportsOperatorRecovery(t *test
 	t.Parallel()
 	for _, status := range []ExecutionStatus{StatusFailed, StatusCancelled} {
 		t.Run(string(status), func(t *testing.T) {
+			t.Parallel()
 			cfg, workflow, prior, output := commandOperatorRecoveryFixture(t, 0, "direct")
 			running := commandOperatorRecoveryEntry(t, cfg)
 			record := prior.CommandExecutions[running.StepID]
@@ -309,6 +310,7 @@ func TestLegacyFailedCommandResumeCannotReplayLiveEffects(t *testing.T) {
 	t.Parallel()
 	for _, status := range []ExecutionStatus{StatusFailed, StatusCancelled} {
 		t.Run(string(status), func(t *testing.T) {
+			t.Parallel()
 			cfg := DefaultExecutorConfig("legacy-command")
 			cfg.ProjectDir, cfg.RunID = t.TempDir(), "run-legacy-command"
 			step := Step{ID: "work", Command: `printf 'once\n' >> effects
@@ -411,6 +413,7 @@ func TestCommandSettledTerminalFailureStillAllowsOrdinaryResume(t *testing.T) {
 	t.Parallel()
 	for _, status := range []ExecutionStatus{StatusFailed, StatusCancelled} {
 		t.Run(string(status), func(t *testing.T) {
+			t.Parallel()
 			e := newCommandTestExecutor(t)
 			e.config.RunID = e.state.RunID
 			e.state.Session = e.config.Session
@@ -521,11 +524,15 @@ func TestCommandReplayCannotEraseWorkBehindCompletedContainer(t *testing.T) {
 	t.Parallel()
 	for _, kind := range []string{"parallel", "foreach_rounds"} {
 		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
 			e := newCommandTestExecutor(t)
 			body := Step{ID: "sidecar", Command: "printf 'once\\n' >> effects; sleep 60", Wait: WaitNone}
 			// A parallel group's return cancels its child contexts. Keep it
 			// alive until the sidecar has actually produced its external effect.
-			ready := Step{ID: "ready", Command: `expected=1; if [ -f allow ]; then expected=2; fi; while [ ! -f effects ] || [ "$(wc -l < effects)" -lt "$expected" ]; do sleep 0.01; done`}
+			waitLines := func(targetExpr string) string {
+				return fmt.Sprintf(`while :; do n=0; if [ -f effects ]; then while IFS= read -r _; do n=$((n+1)); done < effects; fi; [ "$n" -ge %s ] && break; sleep 0.05; done`, targetExpr)
+			}
+			ready := Step{ID: "ready", Command: `expected=1; if [ -f allow ]; then expected=2; fi; ` + waitLines(`"$expected"`)}
 			group := Step{ID: "group", Parallel: ParallelSpec{Steps: []Step{body, ready}}}
 			perRun := 1
 			if kind == "foreach_rounds" {
@@ -534,7 +541,7 @@ func TestCommandReplayCannotEraseWorkBehindCompletedContainer(t *testing.T) {
 			}
 			workflow := &Workflow{SchemaVersion: SchemaVersion, Name: e.state.WorkflowID, Settings: DefaultWorkflowSettings(), Steps: []Step{
 				group,
-				{ID: "gate", DependsOn: []string{"group"}, Command: fmt.Sprintf("while [ ! -f effects ] || [ \"$(wc -l < effects)\" -lt %d ]; do sleep 0.01; done; if [ ! -f allow ]; then exit 7; fi; while [ \"$(wc -l < effects)\" -lt %d ]; do sleep 0.01; done", perRun, 2*perRun)},
+				{ID: "gate", DependsOn: []string{"group"}, Command: waitLines(fmt.Sprintf("%d", perRun)) + "; if [ ! -f allow ]; then exit 7; fi; " + waitLines(fmt.Sprintf("%d", 2*perRun))},
 			}}
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
@@ -730,8 +737,9 @@ func commandOperatorRecoveryFixture(t *testing.T, exitCode int, layout string, c
 	t.Helper()
 	e := newCommandTestExecutor(t)
 	e.config.RunID = e.state.RunID
+	waitRelease, release := newShellGate(t, e.config.ProjectDir, "release")
 	output := " \n{\"answer\":42}\n"
-	produce := Step{ID: "produce", Command: fmt.Sprintf("printf 'once\\n' >> effects; while [ ! -f release ]; do sleep 0.01; done; printf ' \\n{\"answer\":42}\\n'; exit %d", exitCode),
+	produce := Step{ID: "produce", Command: fmt.Sprintf("printf 'once\\n' >> effects; %s; printf ' \\n{\"answer\":42}\\n'; exit %d", waitRelease, exitCode),
 		OutputVar: "produced", OutputParse: OutputParse{Type: "json"}, OnError: ErrorActionRetry, RetryCount: 2, RetryDelay: Duration{Duration: time.Millisecond}}
 	workflow := &Workflow{SchemaVersion: SchemaVersion, Name: e.state.WorkflowID, Settings: DefaultWorkflowSettings()}
 	workflow.Settings.Limits.MaxCommandStdoutBytes = 64
@@ -810,9 +818,7 @@ func commandOperatorRecoveryFixture(t *testing.T, exitCode int, layout string, c
 	if captured == nil {
 		t.Fatal("original command never published its running receipt and effect")
 	}
-	if err := os.WriteFile(filepath.Join(e.config.ProjectDir, "release"), []byte("release"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	release()
 	select {
 	case err := <-done:
 		if layout == "direct" && err != nil {
@@ -955,6 +961,7 @@ func TestCommandOperatorRecoveryRefusalsPreserveCheckpoint(t *testing.T) {
 	t.Parallel()
 	for _, scenario := range []string{"stale receipt", "live owner", "background", "terminal step", "completed container", "completed iteration", "missing workflow", "output limit", "changed reason", "changed output", "changed exit", "canceled context"} {
 		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
 			layout := "direct"
 			if scenario == "completed container" || scenario == "completed iteration" {
 				layout = "foreach"
@@ -1193,6 +1200,7 @@ func TestCommandOperatorRecoveryReopensPrematureCompletion(t *testing.T) {
 		{"unresolved_cancelled_success", true, StatusCancelled, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			cfg, workflow, prior, output := commandOperatorRecoveryFixture(t, tc.exitCode, "direct")
 			original := commandOperatorRecoveryEntry(t, cfg)
 			finished := time.Now().UTC()
@@ -1321,6 +1329,7 @@ func TestCommandOperatorRecoveryPrematureCompletionRefusalsPreserveState(t *test
 	t.Parallel()
 	for _, status := range []ExecutionStatus{StatusCompleted, StatusSkipped, StatusPending, StatusRunning, ""} {
 		t.Run(string(status), func(t *testing.T) {
+			t.Parallel()
 			cfg, _, prior, output := commandOperatorRecoveryFixture(t, 0, "direct")
 			entry := commandOperatorRecoveryEntry(t, cfg)
 			prior.Status = StatusCompleted
@@ -1348,13 +1357,15 @@ func TestUntilPredicateOperatorRecoveryResumesWithoutRepeatingEffects(t *testing
 	t.Parallel()
 	for _, exitCode := range []int{0, 7} {
 		t.Run(fmt.Sprintf("exit_%d", exitCode), func(t *testing.T) {
+			t.Parallel()
 			executor := newCommandTestExecutor(t)
 			executor.config.RunID = executor.state.RunID
+			waitRelease, release := newShellGate(t, executor.config.ProjectDir, "release")
 			workflow := &Workflow{
 				SchemaVersion: SchemaVersion, Name: executor.state.WorkflowID, Settings: DefaultWorkflowSettings(),
 				Steps: []Step{
 					{ID: "poll", Loop: &LoopConfig{
-						Until:         fmt.Sprintf("printf 'predicate\\n' >> predicates; while [ ! -f release ]; do sleep 0.01; done; if [ \"$(wc -l < bodies)\" -ge 2 ]; then exit 0; fi; exit %d", exitCode),
+						Until:         fmt.Sprintf("printf 'predicate\\n' >> predicates; %s; if [ \"$(wc -l < bodies)\" -ge 2 ]; then exit 0; fi; exit %d", waitRelease, exitCode),
 						MaxIterations: IntOrExpr{Value: 2},
 						Collect:       "values",
 						Steps:         []Step{{ID: "body", Command: "printf 'body\\n' >> bodies; printf retained"}},
@@ -1400,9 +1411,7 @@ func TestUntilPredicateOperatorRecoveryResumesWithoutRepeatingEffects(t *testing
 			if captured == nil {
 				t.Fatal("predicate did not publish its running receipt and effect")
 			}
-			if err := os.WriteFile(filepath.Join(executor.config.ProjectDir, "release"), []byte("release"), 0600); err != nil {
-				t.Fatal(err)
-			}
+			release()
 			select {
 			case result := <-done:
 				want := StatusCompleted

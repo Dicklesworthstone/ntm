@@ -19,6 +19,7 @@ import (
 // variables before any pane metadata was bound, so production workflows
 // silently dispatched templates with unresolved ${pane.X} references.
 func TestExecuteTemplate_PaneMetadataAutomaticallyBound(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	templatePath := filepath.Join(dir, "dispatch.md")
 	if err := os.WriteFile(templatePath, []byte("role=<ROLE> model=<MODEL> domain=<DOMAIN>\n"), 0o644); err != nil {

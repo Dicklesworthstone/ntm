@@ -142,6 +142,7 @@ func TestCheckpointMarshalFailurePreservesPreviousFile(t *testing.T) {
 }
 
 func TestCheckpointFailureIsSingleAndRaceSafeAcrossWriters(t *testing.T) {
+	t.Parallel()
 	e, ctx := checkpointTestExecutor(t)
 	blockCheckpointPath(t, e)
 	const workers = 24

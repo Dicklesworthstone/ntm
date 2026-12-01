@@ -77,6 +77,7 @@ func stressSnapshots(t *testing.T, e *Executor, readers int, start, stop <-chan 
 // TestRace_ParallelInline_50steps fans out 50 inline steps via executeParallel
 // while concurrent readers stress varMu/stateMu.
 func TestRace_ParallelInline_50steps(t *testing.T) {
+	t.Parallel()
 	const stepCount = 50
 	parallelSteps := make([]Step, stepCount)
 	for i := range parallelSteps {
@@ -130,6 +131,7 @@ func TestRace_ParallelInline_50steps(t *testing.T) {
 // open) while concurrent readers exercise the loop-scope stack via substitution.
 // Detects races while local loop bindings coexist with shared-state readers.
 func TestRace_ForeachLoopUnderSnapshotPressure(t *testing.T) {
+	t.Parallel()
 	const itemCount = 100
 	items := make([]interface{}, itemCount)
 	for i := range items {
@@ -189,6 +191,7 @@ func TestRace_ForeachLoopUnderSnapshotPressure(t *testing.T) {
 // executeParallelStep at runtime today (see executor.go) so this exercises
 // the supported foreach->parallel topology rather than parallel->parallel.
 func TestRace_NestedForeachParallel(t *testing.T) {
+	t.Parallel()
 	const iterations = 6
 	const innerWidth = 12
 	items := make([]interface{}, iterations)

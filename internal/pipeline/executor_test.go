@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -3606,29 +3607,61 @@ func TestExecuteCommand_DryRunRejectsInvalidArgEnvName(t *testing.T) {
 // pipeline.command.heartbeat events at commandHeartbeatInterval. The
 // production cadence is 30s; the test shrinks it via the package var so
 // a short sleep can verify ≥1 heartbeat lands.
+type heartbeatNotifyWriter struct {
+	mu      sync.Mutex
+	buf     bytes.Buffer
+	onWrite func([]byte)
+}
+
+func (w *heartbeatNotifyWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	n, err := w.buf.Write(p)
+	cb := w.onWrite
+	w.mu.Unlock()
+	if cb != nil {
+		cb(p)
+	}
+	return n, err
+}
+
+func (w *heartbeatNotifyWriter) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.String()
+}
+
 func TestExecuteCommand_HeartbeatEmittedForLongRunningCommand(t *testing.T) {
 	prev := commandHeartbeatInterval
 	commandHeartbeatInterval = 20 * time.Millisecond
 	t.Cleanup(func() { commandHeartbeatInterval = prev })
 
-	var buf bytes.Buffer
+	e := newCommandTestExecutor(t)
+	waitHold, release := newShellGate(t, e.config.ProjectDir, "heartbeat")
+	buf := &heartbeatNotifyWriter{
+		onWrite: func(p []byte) {
+			if bytes.Contains(p, []byte(EventCommandHeartbeat)) {
+				release()
+			}
+		},
+	}
 	prevLogger := slog.Default()
-	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	slog.SetDefault(slog.New(slog.NewJSONHandler(buf, &slog.HandlerOptions{Level: slog.LevelInfo})))
 	t.Cleanup(func() { slog.SetDefault(prevLogger) })
 
-	e := newCommandTestExecutor(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	step := &Step{
 		ID:      "long-runner",
-		Command: "sleep 0.1",
+		Command: waitHold,
 	}
-	result := e.executeCommand(context.Background(), step, &Workflow{Name: "test"})
+	result := e.executeCommand(ctx, step, &Workflow{Name: "test"})
 
 	if result.Status != StatusCompleted {
 		t.Fatalf("Status = %q, want %q; error = %+v", result.Status, StatusCompleted, result.Error)
 	}
 
 	if !strings.Contains(buf.String(), EventCommandHeartbeat) {
-		t.Fatalf("no %q event in slog stream — heartbeat goroutine did not fire during the 0.1s sleep\nlog:\n%s", EventCommandHeartbeat, buf.String())
+		t.Fatalf("no %q event in slog stream — heartbeat goroutine did not fire\nlog:\n%s", EventCommandHeartbeat, buf.String())
 	}
 }
 

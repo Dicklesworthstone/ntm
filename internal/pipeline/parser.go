@@ -144,6 +144,13 @@ func parseYAMLWorkflow(data []byte, workflow *Workflow) error {
 	if len(bytes.TrimSpace(data)) == 0 {
 		return nil
 	}
+	var root yaml.Node
+	if err := yaml.Unmarshal(data, &root); err != nil {
+		return err
+	}
+	if err := validateWorkflowYAMLCollectionTags(&root); err != nil {
+		return err
+	}
 
 	decoder := yaml.NewDecoder(bytes.NewReader(data))
 	decoder.KnownFields(true)
@@ -152,6 +159,28 @@ func parseYAMLWorkflow(data []byte, workflow *Workflow) error {
 			return nil
 		}
 		return err
+	}
+	return nil
+}
+
+func validateWorkflowYAMLCollectionTags(node *yaml.Node) error {
+	if node == nil {
+		return nil
+	}
+	switch node.Kind {
+	case yaml.MappingNode:
+		if tag := node.ShortTag(); tag != "" && tag != "!!map" {
+			return fmt.Errorf("yaml: line %d: cannot unmarshal !!map into %s", node.Line, tag)
+		}
+	case yaml.SequenceNode:
+		if tag := node.ShortTag(); tag != "" && tag != "!!seq" {
+			return fmt.Errorf("yaml: line %d: cannot unmarshal !!seq into %s", node.Line, tag)
+		}
+	}
+	for _, child := range node.Content {
+		if err := validateWorkflowYAMLCollectionTags(child); err != nil {
+			return err
+		}
 	}
 	return nil
 }

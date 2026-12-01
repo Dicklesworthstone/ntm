@@ -275,12 +275,18 @@ func TestCommandOutputLifecycleGatesDispatchAndPublication(t *testing.T) {
 }
 
 func TestCommandOutputRejectsEscapedInheritedPipes(t *testing.T) {
+	t.Parallel()
 	for _, stream := range []string{"stdout", "stderr"} {
 		for _, exitCode := range []int{0, 7} {
 			t.Run(fmt.Sprintf("%s/exit_%d", stream, exitCode), func(t *testing.T) {
+				t.Parallel()
 				root := t.TempDir()
 				script, release := escapedCommandOutputFixture(t, root, stream, exitCode)
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				baseCtx := context.WithValue(context.Background(), commandContainmentTierTestKey{}, ContainmentTierProcPGID)
+				baseCtx = context.WithValue(baseCtx, commandTimingTestOverrideKey{}, commandTimingOverride{
+					settlementRecovery: 1500 * time.Millisecond,
+				})
+				ctx, cancel := context.WithTimeout(baseCtx, 5*time.Second)
 				defer cancel()
 				observed, settled := false, true
 				var observedErr error
@@ -698,7 +704,6 @@ func escapedCommandOutputFixture(t *testing.T, root, stream string, exitCode int
 
 func escapedCommandOutputFixtureWithOutput(t *testing.T, root, stream string, exitCode int, output string) (string, func()) {
 	t.Helper()
-	t.Setenv(ContainmentTierEnv, ContainmentTierProcPGID)
 	setsid, err := exec.LookPath("setsid")
 	if err != nil {
 		t.Skip("setsid is required for escaped output fixtures")

@@ -73,9 +73,10 @@ func writeResumeTestFile(t *testing.T, path, text string) {
 func resumeFixture(t *testing.T, id string) (string, *ExecutionState) {
 	t.Helper()
 	root := t.TempDir()
+	waitRelease, release := newShellGate(t, root, "release")
 	workflow := &Workflow{SchemaVersion: SchemaVersion, Name: "detached-resume", Steps: []Step{
 		{ID: "done", Command: "printf duplicate >> once"},
-		{ID: "remaining", DependsOn: []string{"done"}, Command: "printf started > started; while [ ! -f release ]; do sleep 0.01; done; printf resumed > marker"},
+		{ID: "remaining", DependsOn: []string{"done"}, Command: "printf started > started; " + waitRelease + "; printf resumed > marker"},
 	}}
 	_, path, err := SnapshotWorkflow(context.Background(), root, workflow)
 	if err != nil {
@@ -96,7 +97,7 @@ func resumeFixture(t *testing.T, id string) (string, *ExecutionState) {
 	}
 	t.Cleanup(func() {
 		// Let any successfully launched worker settle before TempDir cleanup.
-		_ = os.WriteFile(filepath.Join(root, "release"), []byte("finish"), 0600)
+		release()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = RequestRunCancellation(ctx, root, id)
@@ -200,7 +201,7 @@ func TestBackgroundResumeSurvivesLauncherExit(t *testing.T) {
 	}
 	// CombinedOutput has returned: the launcher process is gone.
 	awaitResumeState(t, root, prior.RunID, StatusRunning)
-	writeResumeTestFile(t, filepath.Join(root, "release"), "go")
+	releaseShellGate(root, "release")
 	state := awaitResumeState(t, root, prior.RunID, StatusCompleted)
 	if state.Steps["done"].Output != "preserved output" || state.WorkflowFile != prior.WorkflowFile || state.Variables["payload"] != prior.Variables["payload"] {
 		t.Fatalf("resume replaced saved work, input or workflow identity: %+v", state)
@@ -342,7 +343,7 @@ func TestBackgroundResumeConcurrentAttemptsHaveOneOwner(t *testing.T) {
 	if winners != 1 {
 		t.Fatalf("%d workers owned one saved run", winners)
 	}
-	writeResumeTestFile(t, filepath.Join(root, "release"), "go")
+	releaseShellGate(root, "release")
 	awaitResumeState(t, root, prior.RunID, StatusCompleted)
 }
 
@@ -455,7 +456,7 @@ func TestBackgroundResumeRefusalsPreserveRecoveryEvidence(t *testing.T) {
 func TestBackgroundResumeExplicitResetAndRosterOverride(t *testing.T) {
 	t.Parallel()
 	root, prior := resumeFixture(t, "run-reset")
-	writeResumeTestFile(t, filepath.Join(root, "release"), "go")
+	releaseShellGate(root, "release")
 	out, err := startDetachedResume(context.Background(), root, prior.RunID, "new-session", ResumeOptions{Reset: true, OnRosterChange: ResumeRosterProceed}, false, resumeTestCommand)
 	if err != nil || out.Session != "new-session" {
 		t.Fatalf("explicit recovery policy was lost: %+v %v", out, err)
@@ -544,7 +545,7 @@ func TestBackgroundResumeFailedLaunchCanUseNewAttempt(t *testing.T) {
 	if err != nil || !bytes.Equal(before, after) {
 		t.Fatal("failed launch changed its recovery checkpoint")
 	}
-	writeResumeTestFile(t, filepath.Join(root, "release"), "go")
+	releaseShellGate(root, "release")
 	if _, err := startDetachedResume(context.Background(), root, prior.RunID, "", ResumeOptions{}, false, resumeTestCommand); err != nil {
 		t.Fatalf("a failed launch permanently prevented recovery: %v", err)
 	}
@@ -579,7 +580,7 @@ func TestBackgroundResumeSharedLauncherStillCreatesNewRuns(t *testing.T) {
 // launching a native command. Path/session refusals must happen before either
 // the skipped step or a checkpoint write, and successful launches can settle
 // independently of the host's process-census support.
-func scopedBackgroundResumeFixture(t *testing.T) (string, *ExecutionState) {
+func scopedBackgroundResumeFixture(t *testing.T) (context.Context, string, *ExecutionState) {
 	t.Helper()
 	root, prior := resumeFixture(t, "run-project-resume")
 	workflow := &Workflow{SchemaVersion: SchemaVersion, Name: prior.WorkflowID, Steps: []Step{
@@ -594,18 +595,18 @@ func scopedBackgroundResumeFixture(t *testing.T) (string, *ExecutionState) {
 	if err := SaveState(root, prior); err != nil {
 		t.Fatal(err)
 	}
-	previous := BackgroundWorkerFlags
-	BackgroundWorkerFlags = func() ([]string, error) {
+	ctx := context.WithValue(context.Background(), backgroundWorkerFlagsTestKey{}, func() ([]string, error) {
 		return []string{"-test.run=^TestBackgroundResumeProcess$", "--"}, nil
-	}
-	t.Cleanup(func() { BackgroundWorkerFlags = previous })
-	return root, prior
+	})
+	return ctx, root, prior
 }
 
 func TestBackgroundResumeInProjectRefusesOwnedCheckpointEscapes(t *testing.T) {
+	t.Parallel()
 	for _, fault := range []string{"absolute", "relative", "file_symlink", "directory_symlink", "saved_session", "explicit_session", "changed_during_launch"} {
 		t.Run(fault, func(t *testing.T) {
-			root, prior := scopedBackgroundResumeFixture(t)
+			t.Parallel()
+			ctx, root, prior := scopedBackgroundResumeFixture(t)
 			outside := filepath.Join(t.TempDir(), "outside.yaml")
 			data, err := os.ReadFile(prior.WorkflowFile)
 			if err != nil {
@@ -647,16 +648,16 @@ func TestBackgroundResumeInProjectRefusesOwnedCheckpointEscapes(t *testing.T) {
 			if fault == "changed_during_launch" {
 				// The transport invokes this after persisting its request and
 				// before starting the worker. Only its owned reload is current.
-				BackgroundWorkerFlags = func() ([]string, error) {
+				ctx = context.WithValue(ctx, backgroundWorkerFlagsTestKey{}, func() ([]string, error) {
 					prior.WorkflowFile = outside
 					if err := SaveState(root, prior); err != nil {
 						return nil, err
 					}
 					before, err = os.ReadFile(pipelineStatePath(root, prior.RunID))
 					return []string{"-test.run=^TestBackgroundResumeProcess$", "--"}, err
-				}
+				})
 			}
-			out, err := StartBackgroundResumeInProject(context.Background(), root, prior.RunID, session, ResumeOptions{})
+			out, err := StartBackgroundResumeInProject(ctx, root, prior.RunID, session, ResumeOptions{})
 			if err == nil || out != nil || !strings.Contains(err.Error(), want) {
 				t.Fatalf("project-scoped resume accepted %s: %+v %v", fault, out, err)
 			}
@@ -672,7 +673,8 @@ func TestBackgroundResumeInProjectRefusesOwnedCheckpointEscapes(t *testing.T) {
 }
 
 func TestBackgroundResumeInProjectPreservesManagedSnapshotVerification(t *testing.T) {
-	root, prior := scopedBackgroundResumeFixture(t)
+	t.Parallel()
+	ctx, root, prior := scopedBackgroundResumeFixture(t)
 	originalDir := filepath.Dir(prior.WorkflowFile)
 	actualDir := filepath.Join(normalizeLockRoot(root), "stored-workflows")
 	if err := os.Rename(originalDir, actualDir); err != nil {
@@ -691,7 +693,7 @@ func TestBackgroundResumeInProjectPreservesManagedSnapshotVerification(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	out, err := StartBackgroundResumeInProject(context.Background(), root, prior.RunID, "", ResumeOptions{})
+	out, err := StartBackgroundResumeInProject(ctx, root, prior.RunID, "", ResumeOptions{})
 	if err == nil || out != nil || !strings.Contains(err.Error(), "content hash mismatch") {
 		t.Fatalf("in-project symlink bypassed saved workflow verification: %+v %v", out, err)
 	}
@@ -702,9 +704,11 @@ func TestBackgroundResumeInProjectPreservesManagedSnapshotVerification(t *testin
 }
 
 func TestBackgroundResumeInProjectAcceptsSavedScope(t *testing.T) {
+	t.Parallel()
 	for _, form := range []string{"managed", "relative", "symlink", "session_override", "project_alias", "cli_external"} {
 		t.Run(form, func(t *testing.T) {
-			root, prior := scopedBackgroundResumeFixture(t)
+			t.Parallel()
+			ctx, root, prior := scopedBackgroundResumeFixture(t)
 			project, session, wantSession := root, "", prior.Session
 			opts := ResumeOptions{}
 			switch form {
@@ -747,7 +751,7 @@ func TestBackgroundResumeInProjectAcceptsSavedScope(t *testing.T) {
 			if form == "cli_external" {
 				launch = StartBackgroundResume
 			}
-			out, err := launch(context.Background(), project, prior.RunID, session, opts)
+			out, err := launch(ctx, project, prior.RunID, session, opts)
 			if err != nil || out == nil || out.RunID != prior.RunID || out.WorkflowID != prior.WorkflowID || out.Session != wantSession {
 				t.Fatalf("saved workflow/session did not reach detached worker: %+v %v", out, err)
 			}

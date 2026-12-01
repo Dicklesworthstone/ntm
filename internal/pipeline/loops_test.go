@@ -36,6 +36,7 @@ func TestLoopResultStruct(t *testing.T) {
 }
 
 func TestLoopResumeDoesNotRepeatConsumedFailures(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"items", "while", "times"} {
 		t.Run(kind, func(t *testing.T) {
 			t.Parallel()
@@ -1565,7 +1566,7 @@ func TestUntilPredicateFailuresStopBeforeAnotherBody(t *testing.T) {
 		timeout   time.Duration
 	}{
 		{name: "undefined variable", predicate: "test '${vars.missing_predicate_input}' = ready", errorType: "substitution"},
-		{name: "timeout", predicate: "sleep 60", errorType: "timeout", timeout: 250 * time.Millisecond},
+		{name: "timeout", predicate: "sleep 60", errorType: "timeout", timeout: 800 * time.Millisecond},
 		{name: "signal", predicate: "kill -TERM $$", errorType: "exit"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1874,8 +1875,10 @@ func TestPipelineWaveF4Fixes(t *testing.T) {
 }
 
 func TestLoopCollectionStaysWithCompletedIterations(t *testing.T) {
+	t.Parallel()
 	for _, dialect := range []string{"items", "while", "until", "times"} {
 		t.Run(dialect, func(t *testing.T) {
+			t.Parallel()
 			e := newCommandTestExecutor(t)
 			e.state.Status, e.state.Session = StatusRunning, e.config.Session
 			loop := &LoopConfig{

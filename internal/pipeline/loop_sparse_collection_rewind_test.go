@@ -8,6 +8,7 @@ import (
 )
 
 func TestLoopRewindKeepsOnlyEarlierCollectedOutputs(t *testing.T) {
+	t.Parallel()
 	for _, legacy := range []bool{false, true} {
 		name := "with-offsets"
 		if legacy {
@@ -56,6 +57,7 @@ func TestLoopRewindKeepsOnlyEarlierCollectedOutputs(t *testing.T) {
 }
 
 func TestLegacySparseRewindRejectsInconsistentAggregateBeforeMutation(t *testing.T) {
+	t.Parallel()
 	wf := &Workflow{Name: "sparse", Settings: DefaultWorkflowSettings(), Steps: []Step{{
 		ID: "batch", Loop: &LoopConfig{Items: `["A","B"]`, Collect: "answers", Steps: []Step{{ID: "answer", Command: "printf B"}}},
 	}}}

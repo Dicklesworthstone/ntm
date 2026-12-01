@@ -356,6 +356,7 @@ func TestBeadQueryInvalidFiltersFailBeforeQuery(t *testing.T) {
 	} {
 		for _, dryRun := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/dry_run=%t", expr, dryRun), func(t *testing.T) {
+				t.Parallel()
 				workflow := &Workflow{
 					SchemaVersion: SchemaVersion,
 					Name:          "invalid-bead-filter",

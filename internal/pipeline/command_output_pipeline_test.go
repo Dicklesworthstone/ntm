@@ -88,10 +88,12 @@ func TestControlledPipelineRejectsOversizedBranchBeforeDefault(t *testing.T) {
 }
 
 func TestControlledPipelineRejectsUnsettledSelectorOutput(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"branch", "foreach"} {
 		for _, stream := range []string{"stdout", "stderr"} {
 			for _, exitCode := range []int{0, 7} {
 				t.Run(fmt.Sprintf("%s/%s/exit_%d", kind, stream, exitCode), func(t *testing.T) {
+					t.Parallel()
 					root := t.TempDir()
 					script, release := escapedCommandOutputFixture(t, root, stream, exitCode)
 					step := Step{ID: "select", OnError: ErrorActionRetry, RetryCount: 2, RetryDelay: Duration{Duration: time.Millisecond}}
@@ -107,7 +109,9 @@ func TestControlledPipelineRejectsUnsettledSelectorOutput(t *testing.T) {
 					workflow := &Workflow{SchemaVersion: SchemaVersion, Name: "unsettled-selector", Settings: DefaultWorkflowSettings(), Steps: []Step{step}}
 					cfg := DefaultExecutorConfig("unsettled-selector")
 					cfg.ProjectDir, cfg.RunID = root, "run-unsettled-selector"
-					ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+					baseCtx := context.WithValue(context.Background(), commandContainmentTierTestKey{}, ContainmentTierProcPGID)
+					baseCtx = context.WithValue(baseCtx, commandTimingTestOverrideKey{}, commandTimingOverride{pipeDrain: 600 * time.Millisecond})
+					ctx, cancel := context.WithTimeout(baseCtx, 10*time.Second)
 					defer cancel()
 					state, err := RunControlledPipeline(ctx, workflow, nil, cfg, nil)
 					if err == nil || state == nil || state.Status != StatusFailed {
@@ -133,7 +137,7 @@ func TestControlledPipelineRejectsUnsettledSelectorOutput(t *testing.T) {
 						t.Fatalf("selector uncertainty was not retained independently of its step result: %+v", receipt)
 					}
 					before := commandOperatorRecoveryBytes(t, cfg)
-					if _, err := NewExecutor(cfg).Resume(context.Background(), workflow, prior, nil); !errors.Is(err, errCommandOutputUnsettled) {
+					if _, err := NewExecutor(cfg).Resume(baseCtx, workflow, prior, nil); !errors.Is(err, errCommandOutputUnsettled) {
 						t.Fatalf("ordinary resume repeated an unresolved selector: %v", err)
 					}
 					if !bytes.Equal(before, commandOperatorRecoveryBytes(t, cfg)) {
@@ -156,6 +160,7 @@ func TestControlledPipelineRetriesSettledSelectorExitFailure(t *testing.T) {
 	t.Parallel()
 	for _, kind := range []string{"branch", "foreach"} {
 		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
 			root := t.TempDir()
 			expr := `$(printf 'launch\n' >> selector.launches
 if [ ! -f retry-ready ]; then printf ready > retry-ready; printf diagnostic >&2; exit 7; fi
@@ -194,8 +199,10 @@ printf good)`
 }
 
 func TestControlledPipelineRejectsUnsettledBeadQueryOutput(t *testing.T) {
+	t.Parallel()
 	for _, stream := range []string{"stdout", "stderr"} {
 		t.Run(stream, func(t *testing.T) {
+			t.Parallel()
 			root := t.TempDir()
 			script, release := escapedCommandOutputFixtureWithOutput(t, root, stream, 0,
 				`{"issues":[{"id":"bd-live","title":"Live","status":"open"}]}`)
@@ -213,7 +220,9 @@ func TestControlledPipelineRejectsUnsettledBeadQueryOutput(t *testing.T) {
 				Steps: []Step{step, {ID: "consumer", DependsOn: []string{step.ID}, Command: "printf dispatched > marker"}}}
 			cfg := DefaultExecutorConfig("unsettled-bead-query")
 			cfg.ProjectDir, cfg.RunID, cfg.brBin = root, "run-unsettled-bead-query", brPath
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			baseCtx := context.WithValue(context.Background(), commandContainmentTierTestKey{}, ContainmentTierProcPGID)
+			baseCtx = context.WithValue(baseCtx, commandTimingTestOverrideKey{}, commandTimingOverride{pipeDrain: 600 * time.Millisecond})
+			ctx, cancel := context.WithTimeout(baseCtx, 10*time.Second)
 			defer cancel()
 			state, err := RunControlledPipeline(ctx, workflow, nil, cfg, nil)
 			if err == nil || state == nil || state.Status != StatusFailed {
@@ -240,7 +249,7 @@ func TestControlledPipelineRejectsUnsettledBeadQueryOutput(t *testing.T) {
 				t.Fatalf("uncertain query lacks durable process evidence: %+v", receipt)
 			}
 			before := commandOperatorRecoveryBytes(t, cfg)
-			if _, err := NewExecutor(cfg).Resume(context.Background(), workflow, prior, nil); !errors.Is(err, errCommandOutputUnsettled) {
+			if _, err := NewExecutor(cfg).Resume(baseCtx, workflow, prior, nil); !errors.Is(err, errCommandOutputUnsettled) {
 				t.Fatalf("ordinary resume repeated an unresolved query: %v", err)
 			}
 			if !bytes.Equal(before, commandOperatorRecoveryBytes(t, cfg)) {
@@ -303,6 +312,7 @@ func TestSelectorOperatorRecoveryPublishesOnlyOnOrdinaryResume(t *testing.T) {
 	t.Parallel()
 	for _, kind := range []string{"branch", "foreach"} {
 		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
 			output, admitted := []byte("good"), "good\n"
 			if kind == "foreach" {
 				output, admitted = []byte("alpha\nbeta\n"), "alpha\nbeta\n"
@@ -370,6 +380,7 @@ func TestSelectorOperatorRecoveryRetainsNonzeroOutcomeAcrossResume(t *testing.T)
 	t.Parallel()
 	for _, kind := range []string{"branch", "foreach"} {
 		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
 			cfg, workflow, _, _ := selectorOperatorRecoveryFixture(t, kind, []byte("good"), 7, false)
 			entry := selectorRecoveryEntry(t, cfg)
 			if _, err := AcceptCommandEvaluationContext(context.Background(), cfg.ProjectDir, cfg.RunID, entry.StepID, entry.ReceiptToken, "Verified final exit status and complete original stdout", 7, []byte("good")); err != nil {
@@ -424,6 +435,7 @@ func TestSelectorOperatorRecoveryReopensPrematureCompletion(t *testing.T) {
 		{"unresolved_foreach_success", "foreach", true, StatusCancelled, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			output := []byte("good")
 			if tc.kind == "foreach" {
 				output = []byte("alpha\nbeta\n")
@@ -509,6 +521,7 @@ func TestSelectorOperatorRecoveryPrematureCompletionRefusalsPreserveState(t *tes
 	t.Parallel()
 	for _, status := range []ExecutionStatus{StatusCompleted, StatusSkipped, StatusPending, StatusRunning, ""} {
 		t.Run(string(status), func(t *testing.T) {
+			t.Parallel()
 			output := []byte("good")
 			cfg, _, prior, _ := selectorOperatorRecoveryFixture(t, "branch", output, 0, false)
 			entry := selectorRecoveryEntry(t, cfg)
@@ -537,6 +550,7 @@ func TestControlledPipelineRetainsForeachSourceAcrossChildFailure(t *testing.T) 
 	t.Parallel()
 	for _, mode := range []ResumeMode{ResumeModeContinue, ResumeModeRestartFailed} {
 		t.Run(string(mode), func(t *testing.T) {
+			t.Parallel()
 			root := t.TempDir()
 			step := Step{ID: "items", Foreach: &ForeachConfig{Beads: "$(printf x >> selections; cat source-items)",
 				Steps: []Step{{ID: "body", Command: "if [ '${item}' = beta ] && [ ! -f release ]; then exit 7; fi; printf '%s\\n' '${item}' >> admitted"}}}}

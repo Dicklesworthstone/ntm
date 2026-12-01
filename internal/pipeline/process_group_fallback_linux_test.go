@@ -27,6 +27,7 @@ func init() {
 // Use real children and kernel failure injection. The seccomp filters apply
 // only inside a subprocess, never to the test runner or a developer's shell.
 func TestCommandGroupFallbackKernelFailures(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"group-denied", "normal-signals-denied", "open-denied", "send-denied", "membership-denied", "unowned", "reaped", "wait-cancel", "wait-deadline", "wait-observe", "wait-observe-only", "wait-observe-pipes", "wait-ownership"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
@@ -671,8 +672,10 @@ func TestCommandGroupFallbackRechecksMembershipAndClosesHandles(t *testing.T) {
 }
 
 func TestCommandGroupFallbackPreservesNormalLifecycle(t *testing.T) {
+	t.Parallel()
 	for _, cancelled := range []bool{false, true} {
 		t.Run(fmt.Sprintf("cancelled=%t", cancelled), func(t *testing.T) {
+			t.Parallel()
 			cmd := exec.Command("sh", "-c", "(sleep 0.05; printf end) & printf begin")
 			if cancelled {
 				cmd = exec.Command("sleep", "60")
@@ -1454,8 +1457,10 @@ func TestCommandLeaderObservationLostIdentityEndsRetries(t *testing.T) {
 }
 
 func TestCommandLeaderObservationRetriesPreserveHealthyWork(t *testing.T) {
+	t.Parallel()
 	for _, failAt := range []int{1, 2} {
 		t.Run(fmt.Sprintf("probe_%d", failAt), func(t *testing.T) {
+			t.Parallel()
 			dir := t.TempDir()
 			cmd := startGroupTestCommand(t, dir, "sleep 0.15; printf complete > effect")
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -1481,9 +1486,11 @@ func TestCommandLeaderObservationRetriesPreserveHealthyWork(t *testing.T) {
 }
 
 func TestCommandLeaderProlongedObservationRecoveryPreservesHealthyWork(t *testing.T) {
+	t.Parallel()
 	requireCommandPIDFDObservation(t)
 	for _, failAt := range []int{1, 2} {
 		t.Run(fmt.Sprintf("probe_%d", failAt), func(t *testing.T) {
+			t.Parallel()
 			dir := t.TempDir()
 			input, release, err := os.Pipe()
 			if err != nil {
@@ -1553,28 +1560,27 @@ printf complete
 }
 
 func TestCommandLeaderObservationRetriesRetainGroupCancellation(t *testing.T) {
-	oldDrain, oldRecovery := commandPipeDrainTimeout, commandSettlementRecoveryTimeout
-	commandPipeDrainTimeout = 300 * time.Millisecond
-	commandSettlementRecoveryTimeout = 400 * time.Millisecond
-	t.Cleanup(func() {
-		commandPipeDrainTimeout = oldDrain
-		commandSettlementRecoveryTimeout = oldRecovery
-	})
+	t.Parallel()
+	const (
+		pipeDrain          = 600 * time.Millisecond
+		settlementRecovery = 1500 * time.Millisecond
+	)
 	for _, failAt := range []int{1, 2} {
 		t.Run(fmt.Sprintf("probe_%d", failAt), func(t *testing.T) {
+			t.Parallel()
 			dir := t.TempDir()
-			groupTestFile(t, dir, "child.sh", `trap 'printf handled > handled; exit 0' TERM
-printf '%s' "$$" > child.pid
-i=0
-while [ "$i" -lt 12 ]; do i=$((i+1)); sleep 1; done
-`)
+			waitHold, _ := newShellGate(t, dir, "hold")
+			groupTestFile(t, dir, "child.sh", "trap 'printf handled > handled; exit 0' TERM\nprintf '%s' \"$$\" > child.pid\n"+waitHold+"\n")
 			cmd := startGroupTestCommand(t, dir, `trap 'exit 0' TERM; /bin/sh child.sh >child.output 2>&1 & wait`)
 			child, err := os.FindProcess(waitForPIDFile(t, filepath.Join(dir, "child.pid")))
 			if err != nil {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = child.Kill(); _ = child.Release() })
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			ctx, cancel := context.WithTimeout(context.WithValue(context.Background(), commandTimingTestOverrideKey{}, commandTimingOverride{
+				pipeDrain:          pipeDrain,
+				settlementRecovery: settlementRecovery,
+			}), 10*time.Second)
 			defer cancel()
 			calls, failures := 0, 0
 			ctx = context.WithValue(ctx, commandLeaderObservationTestHookKey{}, func(pid int) error {
@@ -1734,15 +1740,12 @@ printf natural > complete
 }
 
 func TestCommandOwnershipLossAfterGroupObservationRefusesSignalsAndSettlement(t *testing.T) {
-	oldGrace, oldDrain, oldRecovery := commandCancelGracePeriod, commandPipeDrainTimeout, commandSettlementRecoveryTimeout
-	commandCancelGracePeriod = 800 * time.Millisecond
-	commandPipeDrainTimeout = 500 * time.Millisecond
-	commandSettlementRecoveryTimeout = 900 * time.Millisecond
-	t.Cleanup(func() {
-		commandCancelGracePeriod = oldGrace
-		commandPipeDrainTimeout = oldDrain
-		commandSettlementRecoveryTimeout = oldRecovery
-	})
+	t.Parallel()
+	const (
+		cancelGrace        = 800 * time.Millisecond
+		pipeDrain          = 600 * time.Millisecond
+		settlementRecovery = 1500 * time.Millisecond
+	)
 	for _, tc := range []struct {
 		name            string
 		cancel          bool
@@ -1756,6 +1759,7 @@ func TestCommandOwnershipLossAfterGroupObservationRefusesSignalsAndSettlement(t 
 		{name: "after final cancellation census", cancel: true, quietBeforeLoss: 2, cause: syscall.ECHILD, wantSignals: "SIGTERM,SIGKILL", wantOutput: "graceful"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			dir := t.TempDir()
 			input, release, err := os.Pipe()
 			if err != nil {
@@ -1783,12 +1787,16 @@ printf natural
 				}
 			})
 			awaitGroupTestFile(t, filepath.Join(dir, "ready"))
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(context.WithValue(context.Background(), commandTimingTestOverrideKey{}, commandTimingOverride{
+				cancelGrace:        cancelGrace,
+				pipeDrain:          pipeDrain,
+				settlementRecovery: settlementRecovery,
+			}), 5*time.Second)
 			defer cancel()
 			quietCensuses, ownershipFailures := 0, 0
 			ownershipLost := false
-			ctx = context.WithValue(ctx, commandGroupObservationTestHookKey{}, func(pgid int) (bool, error) {
-				alive, err := commandGroupHasLiveMembers(pgid)
+			ctx = context.WithValue(ctx, commandGroupObservationTestHookKey{}, func(obsCtx context.Context, pgid int) (bool, error) {
+				alive, err := commandGroupHasLiveMembersContext(obsCtx, pgid)
 				if err == nil && !alive {
 					quietCensuses++
 					// Arm the fault only after a real quiet snapshot. Earlier
@@ -1919,10 +1927,8 @@ func TestCommandLeaderPersistentObservationFailurePreservesTermHandler(t *testin
 		t.Run(fmt.Sprintf("probe_%d", failAt), func(t *testing.T) {
 			t.Parallel()
 			dir := t.TempDir()
-			cmd := exec.Command("/bin/sh", "-c", `trap 'sleep 0.05; printf handled > handled; printf finished; exit 0' TERM
-printf ready > ready
-while :; do sleep 0.01; done
-`)
+			waitHold, _ := newShellGate(t, dir, "hold")
+			cmd := exec.Command("/bin/sh", "-c", "trap 'sleep 0.05; printf handled > handled; printf finished; exit 0' TERM\nprintf ready > ready\n"+waitHold+"\n")
 			cmd.Dir = dir
 			cmd.Stdin = strings.NewReader("")
 			capture := newCappedWriter(64)
@@ -1971,13 +1977,10 @@ while :; do sleep 0.01; done
 }
 
 func TestCommandLeaderExitBeforeSignalProvenance(t *testing.T) {
-	oldDrain, oldRecovery := commandPipeDrainTimeout, commandSettlementRecoveryTimeout
-	commandPipeDrainTimeout = 250 * time.Millisecond
-	commandSettlementRecoveryTimeout = 350 * time.Millisecond
-	t.Cleanup(func() {
-		commandPipeDrainTimeout = oldDrain
-		commandSettlementRecoveryTimeout = oldRecovery
-	})
+	const (
+		pipeDrain          = 1000 * time.Millisecond
+		settlementRecovery = 3500 * time.Millisecond
+	)
 	for _, phase := range []string{"initial", "later", "term_probe", "census", "term"} {
 		for _, outcome := range []struct {
 			name string
@@ -2018,7 +2021,10 @@ func TestCommandLeaderExitBeforeSignalProvenance(t *testing.T) {
 					}
 				})
 				awaitGroupTestFile(t, filepath.Join(dir, "ready"))
-				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				ctx, cancel := context.WithTimeout(context.WithValue(context.Background(), commandTimingTestOverrideKey{}, commandTimingOverride{
+					pipeDrain:          pipeDrain,
+					settlementRecovery: settlementRecovery,
+				}), 10*time.Second)
 				defer cancel()
 				probes, firstExitProbe := 0, 0
 				ctx = context.WithValue(ctx, commandLeaderObservationTestHookKey{}, func(pid int) error {
@@ -2060,7 +2066,7 @@ func TestCommandLeaderExitBeforeSignalProvenance(t *testing.T) {
 				censusCancelled := false
 				if phase == "census" {
 					ctx = context.WithValue(ctx, commandGroupObservationTestHookKey{}, func(observationCtx context.Context, pgid int) (bool, error) {
-						alive, err := commandGroupHasLiveMembers(pgid)
+						alive, err := commandGroupHasLiveMembersContext(observationCtx, pgid)
 						if !censusCancelled && observationCtx.Err() == nil && err == nil && !alive {
 							censusCancelled = true
 							cancel()

@@ -119,6 +119,9 @@ esac
 }
 
 func TestAgentDeliveryPreflightRefusalCanResume(t *testing.T) {
+	if !isIsolatedPipelineTestChild() {
+		t.Parallel()
+	}
 	for _, tc := range []struct {
 		name, command, capture, want string
 		late                         bool
@@ -129,9 +132,17 @@ func TestAgentDeliveryPreflightRefusalCanResume(t *testing.T) {
 		{"workspace trust", "codex", "Do you trust this folder?\n❯ No, exit\n  Yes, I trust this folder\nEnter to confirm", "PANE_INTERACTIVE_GATE", false},
 		{"modal after intent checkpoint", "codex", browsingPipelineComposer, "browsing transcript", true},
 	} {
+		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
+			if !isIsolatedPipelineTestChild() {
+				t.Parallel()
+			}
 			for _, template := range []bool{false, true} {
+				template := template
 				t.Run(map[bool]string{false: "prompt", true: "template"}[template], func(t *testing.T) {
+					if runIsolatedPipelineTest(t) {
+						return
+					}
 					initial := tc.capture
 					if tc.late {
 						initial = readyPipelineComposer
@@ -195,6 +206,9 @@ func TestAgentDeliveryPreflightRefusalCanResume(t *testing.T) {
 }
 
 func TestAgentDeliveryPreflightPreservesFinalTargetAndCancellationFence(t *testing.T) {
+	if !isIsolatedPipelineTestChild() {
+		t.Parallel()
+	}
 	for _, tc := range []struct {
 		name, command, endpoint, phase string
 		pid                            int
@@ -205,7 +219,11 @@ func TestAgentDeliveryPreflightPreservesFinalTargetAndCancellationFence(t *testi
 		{"CLI exited during capture", "zsh", "", agentDeliveryNotSent, 3131, false},
 		{"cancelled during capture", "codex", "", agentDeliveryNotSent, 3131, true},
 	} {
+		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
+			if runIsolatedPipelineTest(t) {
+				return
+			}
 			executor, client, _, _ := sharedReadinessExecutor(t, "codex", readyPipelineComposer)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()

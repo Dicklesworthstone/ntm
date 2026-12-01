@@ -289,6 +289,7 @@ func TestBranchDecisionRestartFailedPreservesAdmittedSource(t *testing.T) {
 	t.Parallel()
 	for _, scenario := range []string{"failed body", "unrelated failure"} {
 		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
 			step := decisionTestStep()
 			step.Branches["a"] = []Step{{ID: "work", Command: "printf x >> body-attempts; test -f release && printf original > marker"}}
 			_, workflow, cfg := decisionTestExecutor(t, step)
