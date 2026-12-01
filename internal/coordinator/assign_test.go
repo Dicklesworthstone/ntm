@@ -173,6 +173,232 @@ func newAssignmentHeartbeatTestCoordinator(t *testing.T) (*SessionCoordinator, *
 	return c, store, client
 }
 
+func TestRefreshAssignmentReservationFollowsMovedPhysicalOwner(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{
+		"working", "idle", "canonical alias", "sibling capture unavailable", "last pane moved",
+		"missing registered PID", "missing registration", "recycled pane PID", "ambiguous registry",
+		"agent type changed", "shell exit", "dead pane", "rotation pending", "service pane",
+		"ambiguous global identity", "only matching title and index", "still in original session",
+		"global topology unavailable", "destination topology unavailable", "capture unavailable", "agent error", "empty capture",
+		"stale capture", "future capture", "capture PID changed", "registry changed during capture",
+		"owner rebound before renewal", "process exited before renewal", "lease owner changed", "foreign lease project", "claim changed",
+	} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			c, store, client := newAssignmentHeartbeatTestCoordinator(t)
+			current := store.Get("ntm-heartbeat")
+			const destination = "moved-work"
+			moved := tmux.Pane{ID: "%94", Index: 5, WindowIndex: 2, Title: "renamed active work", Type: tmux.AgentClaude, PID: 940000000, Command: "claude"}
+			registry, err := agentmail.LoadSessionAgentRegistry(c.session, c.projectKey)
+			if err != nil || registry == nil {
+				t.Fatalf("load original registry: %+v, %v", registry, err)
+			}
+			registry.SetPanePID(moved.ID, moved.PID)
+			switch mode {
+			case "missing registered PID":
+				registry.SetPanePID(moved.ID, 0)
+			case "missing registration":
+				delete(registry.PaneIDMap, moved.ID)
+			case "ambiguous registry":
+				registry.PaneIDMap["%95"] = "bluelake"
+			case "recycled pane PID":
+				moved.PID++
+			case "agent type changed":
+				moved.Type = tmux.AgentCodex
+			case "shell exit":
+				moved.Command = "bash"
+			case "dead pane":
+				moved.Dead = true
+			case "rotation pending":
+				moved.RotationToken = "unaccepted-handoff"
+			case "service pane":
+				moved.Service = "cass"
+			case "canonical alias":
+				current.AgentType = "claude"
+				store.Assignments[current.BeadID] = current
+				if err := store.Save(); err != nil {
+					t.Fatal(err)
+				}
+			case "last pane moved":
+				// Moving the final pane removes its old session. A failed
+				// refresh retains this stale cache entry as unavailable.
+				c.agents[moved.ID] = &AgentState{
+					PaneID: moved.ID, AgentType: "cc", AgentMailName: current.AgentName,
+					Status: robot.StateGenerating, Healthy: true,
+					ObservedAt: time.Now().Add(-time.Minute), ObservationFreshness: status.FreshnessFresh,
+				}
+			case "claim changed":
+				c.workItemDetailsFn = func(context.Context, string) (*bv.BeadAssignmentDetails, error) {
+					return &bv.BeadAssignmentDetails{ID: current.BeadID, Status: "in_progress", Assignee: "another-owner"}, nil
+				}
+			}
+			if err := agentmail.SaveSessionAgentRegistry(registry); err != nil {
+				t.Fatal(err)
+			}
+			var globalReads, destinationReads int
+			var captures atomic.Int32
+			c.allPanesForRecoveryFn = func(context.Context) (map[string][]tmux.Pane, error) {
+				globalReads++
+				switch mode {
+				case "global topology unavailable":
+					return nil, errors.New("global topology unavailable")
+				case "ambiguous global identity":
+					return map[string][]tmux.Pane{destination: {moved}, "duplicate": {moved}}, nil
+				case "only matching title and index":
+					replacement := moved
+					replacement.ID, replacement.Index, replacement.Title = "%95", current.Pane, c.session+"__cc_1"
+					return map[string][]tmux.Pane{destination: {replacement}}, nil
+				case "still in original session":
+					return map[string][]tmux.Pane{c.session: {moved}}, nil
+				default:
+					return map[string][]tmux.Pane{destination: {moved}}, nil
+				}
+			}
+			c.monitor.observer = status.NewSessionObserverWithDependencies(status.NewDetector(), status.SessionObserverConfig{}, status.SessionObserverDependencies{
+				Now: func() time.Time {
+					switch mode {
+					case "stale capture":
+						return time.Now().Add(-time.Minute)
+					case "future capture":
+						return time.Now().Add(time.Minute)
+					default:
+						return time.Now()
+					}
+				},
+				ListPanes: func(_ context.Context, session string) ([]tmux.PaneActivity, error) {
+					if session == c.session {
+						if mode == "last pane moved" {
+							return nil, errors.New("original session no longer exists")
+						}
+						return nil, nil
+					}
+					if session != destination {
+						return nil, fmt.Errorf("unexpected destination %q", session)
+					}
+					destinationReads++
+					if mode == "destination topology unavailable" {
+						return nil, errors.New("destination topology unavailable")
+					}
+					observed := moved
+					if mode == "capture PID changed" {
+						observed.PID++
+					}
+					panes := []tmux.PaneActivity{{Pane: observed, LastActivity: time.Now().Add(-time.Minute)}}
+					if mode == "empty capture" {
+						// A busy window can classify an empty frame as working.
+						// It is still not readable evidence for this owner.
+						panes[0].LastActivity = time.Now()
+					}
+					if mode == "sibling capture unavailable" {
+						panes = append(panes, tmux.PaneActivity{Pane: tmux.Pane{ID: "%95", Type: tmux.AgentClaude, PID: 950000000, Command: "claude"}})
+					}
+					return panes, nil
+				},
+				CapturePane: func(_ context.Context, paneID string, _ int) (string, error) {
+					if paneID == "%95" {
+						return "", errors.New("unrelated destination capture unavailable")
+					}
+					if paneID != moved.ID {
+						return "", fmt.Errorf("unexpected capture target %q", paneID)
+					}
+					captures.Add(1)
+					if mode == "capture unavailable" {
+						return "", errors.New("moved pane capture unavailable")
+					}
+					if mode == "agent error" {
+						return "Error: authentication failed. Please log in again.\n", nil
+					}
+					if mode == "empty capture" {
+						return "", nil
+					}
+					if mode == "registry changed during capture" {
+						registry.PaneIDMap[moved.ID] = "AnotherAgent"
+						if err := agentmail.SaveSessionAgentRegistry(registry); err != nil {
+							return "", err
+						}
+					}
+					if mode == "idle" || mode == "canonical alias" {
+						return idleCapture, nil
+					}
+					return "✻ Simmering… (esc to interrupt · 12s)\n\n ❯\n", nil
+				},
+			})
+			leaseReads := 0
+			client.beforeList = func() {
+				leaseReads++
+				if leaseReads != 1 {
+					return
+				}
+				switch mode {
+				case "owner rebound before renewal":
+					registry.PaneIDMap[moved.ID] = "AnotherAgent"
+					if err := agentmail.SaveSessionAgentRegistry(registry); err != nil {
+						t.Fatal(err)
+					}
+				case "process exited before renewal":
+					moved.Command = "bash"
+				case "lease owner changed":
+					client.reservations[0].AgentName = "AnotherAgent"
+				case "foreign lease project":
+					client.reservations[0].ProjectID++
+				}
+			}
+			client.reserveFn = func(context.Context, agentmail.FileReservationOptions) (*agentmail.ReservationResult, error) {
+				t.Error("moved owner must not acquire replacement reservations")
+				return nil, errors.New("unexpected reservation acquisition")
+			}
+			unrelatedExpiry := client.reservations[2].ExpiresTS.Time
+			applied, refreshErr := store.RefreshReservationIfCurrent(t.Context(), current, c.refreshAssignmentReservation)
+			wantRenewal := mode == "working" || mode == "idle" || mode == "canonical alias" || mode == "sibling capture unavailable" || mode == "last pane moved"
+			if !applied {
+				t.Fatalf("renewal outcome was not persisted: %v", refreshErr)
+			}
+			if wantRenewal {
+				if refreshErr != nil || len(client.renewRequests) != 1 || globalReads != 2 || destinationReads != 2 || captures.Load() != 2 {
+					t.Fatalf("moved owner was not verified before and after lease lookup: renewal=%+v global=%d destination=%d capture=%d err=%v",
+						client.renewRequests, globalReads, destinationReads, captures.Load(), refreshErr)
+				}
+				request := client.renewRequests[0]
+				if !reflect.DeepEqual(request.ReservationIDs, current.ReservationIDs) || len(request.Paths) != 0 ||
+					request.AgentName != current.AgentName || request.ExtendSeconds != 3600 || request.ProjectKey != agentmail.CanonicalProjectKey(c.projectKey) {
+					t.Fatalf("moved renewal changed the original lease identity: %+v", request)
+				}
+			} else if refreshErr == nil || len(client.renewRequests) != 0 {
+				t.Fatalf("unverified moved owner renewed: renewal=%+v err=%v", client.renewRequests, refreshErr)
+			}
+			if !client.reservations[2].ExpiresTS.Equal(unrelatedExpiry) || len(client.releaseIDs) != 0 {
+				t.Fatal("moved renewal touched unrelated leases or released existing protection")
+			}
+			if mode == "last pane moved" {
+				if cached := c.agents[moved.ID]; cached == nil || cached.Healthy || cached.SafeToDispatch {
+					t.Fatalf("destination observation became dispatch evidence in the original session: %+v", cached)
+				}
+			} else if len(c.agents) != 0 {
+				t.Fatalf("destination agents entered the original dispatch pool: %+v", c.agents)
+			}
+			if err := store.LoadStrict(); err != nil {
+				t.Fatal(err)
+			}
+			after := store.Get(current.BeadID)
+			if after == nil || after.ReservationRenewalCheckedAt == nil {
+				t.Fatalf("renewal lost the original assignment or its diagnostics: %+v", after)
+			}
+			if wantRenewal {
+				if after.ReservationRenewalError != "" || !after.ReservationExpiresAt.Equal(current.ReservationExpiresAt.Add(time.Hour)) {
+					t.Fatalf("moved renewal expiry was not saved: %+v", after)
+				}
+			} else if after.ReservationRenewalError == "" || !after.ReservationExpiresAt.Equal(*current.ReservationExpiresAt) {
+				t.Fatalf("rejected renewal changed the protected deadline or lost its diagnostic: %+v", after)
+			}
+			after.ReservationExpiresAt, after.ReservationRenewalCheckedAt, after.ReservationRenewalError = current.ReservationExpiresAt, current.ReservationRenewalCheckedAt, current.ReservationRenewalError
+			if !reflect.DeepEqual(after, current) {
+				t.Fatalf("moved renewal retargeted the assignment or changed its claim:\nwant %+v\ngot  %+v", current, after)
+			}
+		})
+	}
+}
+
 func TestRunCycleRenewsPendingContinuationReservations(t *testing.T) {
 	t.Parallel()
 	for _, mode := range []string{"source before boot", "accepted partial commit", "unreadable source", "source PID changed", "replacement PID changed", "replacement token changed", "foreign target", "foreign project", "foreign generation", "unaccepted handoff", "duplicate recipient", "replacement unavailable", "shell after exit", "missing journal"} {

@@ -396,7 +396,14 @@ func (c *SessionCoordinator) checkAssignmentReservationOwner(ctx context.Context
 	if err := ctx.Err(); err != nil {
 		return errors.Join(refreshErr, err)
 	}
-	if observed == nil || !observed.Healthy || observed.ObservationFreshness != status.FreshnessFresh ||
+	if observed == nil || observed.ObservationFreshness != status.FreshnessFresh ||
+		!status.DispatchObservationIsCurrent(observed.ObservedAt, time.Now()) {
+		if err := c.checkMovedAssignmentReservationOwner(ctx, current, lease, target); err != nil {
+			return errors.Join(refreshErr, err)
+		}
+		return nil
+	}
+	if !observed.Healthy || observed.ObservationFreshness != status.FreshnessFresh ||
 		!status.DispatchObservationIsCurrent(observed.ObservedAt, time.Now()) || observed.Status == robot.StateUnknown || observed.Status == robot.StateError {
 		return errors.Join(refreshErr, fmt.Errorf("pane %s has no fresh healthy agent observation", target))
 	}
@@ -412,6 +419,110 @@ func (c *SessionCoordinator) checkAssignmentReservationOwner(ctx context.Context
 	registeredName, registered := registry.GetAgent("", target)
 	if !registered || lease.AgentName == "" || registeredName != lease.AgentName || registeredName != current.AgentName || lease.Target != target {
 		return fmt.Errorf("pane %s no longer has the assignment's registered reservation owner", target)
+	}
+	return nil
+}
+
+// A physical pane can move between sessions without abandoning its work. Keep
+// only that proven process's original leases alive; observing it here must not
+// admit a destination session's agents into this coordinator's dispatch pool.
+func (c *SessionCoordinator) checkMovedAssignmentReservationOwner(ctx context.Context, current *assignmentstore.Assignment, lease assignmentstore.LeaseReceipt, target string) error {
+	if c.monitor == nil || c.monitor.observer == nil || lease.Target != target || current.ReservationTarget != target ||
+		lease.AgentName == "" || lease.AgentName != current.AgentName || lease.AgentName != current.ReservationAgent {
+		return errors.New("moved reservation renewal requires the original exact lease owner and target")
+	}
+	kind := agent.AgentType(current.AgentType).Canonical()
+	if !kind.IsRegisteredAgent() {
+		return fmt.Errorf("moved reservation owner %s has no registered agent type", target)
+	}
+	readOwnerPID := func() (int, error) {
+		registry, err := agentmail.LoadSessionAgentRegistry(c.session, c.projectKey)
+		if err != nil || registry == nil {
+			return 0, errors.Join(err, errors.New("moved reservation renewal has no original agent registry"))
+		}
+		if registry.SessionName != c.session || !agentmail.ProjectKeysEquivalent(registry.ProjectKey, c.projectKey) ||
+			registry.PaneIDMap[target] != lease.AgentName || registry.PanePID(target) <= 0 {
+			return 0, fmt.Errorf("pane %s has no exact original registered owner and process", target)
+		}
+		bindings := 0
+		for _, name := range registry.PaneIDMap {
+			if strings.EqualFold(strings.TrimSpace(name), lease.AgentName) {
+				bindings++
+			}
+		}
+		if bindings != 1 {
+			return 0, errors.New("moved reservation renewal has an ambiguous original recipient binding")
+		}
+		return registry.PanePID(target), nil
+	}
+	ownerPID, err := readOwnerPID()
+	if err != nil {
+		return err
+	}
+	listPanes := c.allPanesForRecoveryFn
+	if listPanes == nil {
+		listPanes = tmux.GetAllPanesContext
+	}
+	sessions, err := listPanes(ctx)
+	if err != nil {
+		return fmt.Errorf("locate moved reservation owner: %w", err)
+	}
+	var destination string
+	var located tmux.Pane
+	matches := 0
+	for session, panes := range sessions {
+		for _, pane := range panes {
+			if pane.ID == target {
+				matches++
+				destination, located = session, pane
+			}
+		}
+	}
+	if matches != 1 || strings.TrimSpace(destination) == "" || destination == c.session {
+		return fmt.Errorf("pane %s has no unique destination outside its original session", target)
+	}
+	verifyProcess := func(pane tmux.Pane) error {
+		command := strings.TrimSpace(pane.Command)
+		if pane.ID != target || pane.PID != ownerPID || pane.Type.Canonical() != kind ||
+			pane.Dead || pane.IsServicePane() || pane.RotationToken != "" ||
+			command == "" || tmux.PaneCommandIsStarting(command) || tmux.PaneCommandIsShell(command) && (tmux.DefaultClient.Remote != "" || !pane.ForegroundJobRunning()) {
+			return fmt.Errorf("pane %s no longer has its exact live unrotated reservation process", target)
+		}
+		return nil
+	}
+	if err := verifyProcess(located); err != nil {
+		return err
+	}
+	observation, err := c.monitor.observer.Observe(ctx, destination)
+	if err != nil {
+		return fmt.Errorf("observe moved reservation owner: %w", err)
+	}
+	now := time.Now()
+	owner, found := observation.PaneByID(target)
+	if observation.Session != destination || !status.DispatchObservationIsCurrent(observation.ObservedAt, now) || !found {
+		return fmt.Errorf("pane %s has no fresh unique destination observation", target)
+	}
+	if err := verifyProcess(owner.Metadata); err != nil {
+		return err
+	}
+	if agent.AgentType(owner.AgentType).Canonical() != kind || owner.Current.Status.PaneID != target ||
+		owner.Current.Freshness != status.FreshnessFresh || owner.Current.Error != "" || strings.TrimSpace(owner.RawOutput) == "" ||
+		!owner.Current.Status.IsHealthy() || !status.DispatchObservationIsCurrent(owner.Current.ObservedAt, now) {
+		return fmt.Errorf("pane %s has no fresh healthy moved reservation owner", target)
+	}
+	// Registry rebinding during the capture invalidates this evidence. The
+	// caller repeats this whole check after reading the original lease IDs.
+	if currentPID, err := readOwnerPID(); err != nil {
+		return err
+	} else if currentPID != ownerPID {
+		return fmt.Errorf("pane %s changed its registered reservation process during observation", target)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	now = time.Now()
+	if !status.DispatchObservationIsCurrent(observation.ObservedAt, now) || !status.DispatchObservationIsCurrent(owner.Current.ObservedAt, now) {
+		return fmt.Errorf("pane %s reservation observation expired while verifying its registry", target)
 	}
 	return nil
 }
