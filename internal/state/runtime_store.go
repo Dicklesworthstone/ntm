@@ -1923,6 +1923,12 @@ func (s *Store) ReadAttentionStreamPage(sinceCursor int64, limit int) (Attention
 // GetRecentAttentionEvents returns up to limit newest non-expired attention
 // events ordered by cursor DESC, optionally scoped to sessionName.
 func (s *Store) GetRecentAttentionEvents(limit int, sessionName, projectDir string) ([]StoredAttentionEvent, error) {
+	return s.GetRecentAttentionEventsBefore(0, limit, sessionName, projectDir)
+}
+
+// GetRecentAttentionEventsBefore returns the next descending page strictly
+// below beforeCursor. Zero starts at the newest retained event.
+func (s *Store) GetRecentAttentionEventsBefore(beforeCursor int64, limit int, sessionName, projectDir string) ([]StoredAttentionEvent, error) {
 	projectDir = CanonicalAttentionProject(projectDir)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -1931,33 +1937,24 @@ func (s *Store) GetRecentAttentionEvents(limit int, sessionName, projectDir stri
 		limit = 100
 	}
 
-	var (
-		rows *sql.Rows
-		err  error
-	)
-	if sessionName != "" {
-		rows, err = s.db.Query(`
-			SELECT cursor, ts, COALESCE(session_name, ''), COALESCE(pane, ''),
-				category, event_type, source, actionability, severity, COALESCE(reason_code, ''),
-				summary, COALESCE(details, ''), COALESCE(next_actions, ''),
-				COALESCE(dedup_key, ''), dedup_count, expires_at
-			FROM attention_events
-			WHERE (session_name = ? OR (COALESCE(session_name, '') = '' AND ? <> ''
-				AND CASE WHEN json_valid(details) THEN json_extract(details, '$.project_dir') ELSE '' END = ?))
-			  AND (expires_at IS NULL OR expires_at >= datetime('now'))
-			ORDER BY cursor DESC
-			LIMIT ?`, sessionName, projectDir, projectDir, limit)
-	} else {
-		rows, err = s.db.Query(`
-			SELECT cursor, ts, COALESCE(session_name, ''), COALESCE(pane, ''),
-				category, event_type, source, actionability, severity, COALESCE(reason_code, ''),
-				summary, COALESCE(details, ''), COALESCE(next_actions, ''),
-				COALESCE(dedup_key, ''), dedup_count, expires_at
-			FROM attention_events
-			WHERE (expires_at IS NULL OR expires_at >= datetime('now'))
-			ORDER BY cursor DESC
-			LIMIT ?`, limit)
+	query := `
+		SELECT cursor, ts, COALESCE(session_name, ''), COALESCE(pane, ''),
+			category, event_type, source, actionability, severity, COALESCE(reason_code, ''),
+			summary, COALESCE(details, ''), COALESCE(next_actions, ''),
+			COALESCE(dedup_key, ''), dedup_count, expires_at
+		FROM attention_events
+		WHERE (expires_at IS NULL OR expires_at >= datetime('now'))`
+	var args []any
+	if beforeCursor != 0 {
+		query += " AND cursor < ?"
+		args = append(args, beforeCursor)
 	}
+	if sessionName != "" {
+		query += ` AND (session_name = ? OR (COALESCE(session_name, '') = '' AND ? <> ''
+			AND CASE WHEN json_valid(details) THEN json_extract(details, '$.project_dir') ELSE '' END = ?))`
+		args = append(args, sessionName, projectDir, projectDir)
+	}
+	rows, err := s.db.Query(query+" ORDER BY cursor DESC LIMIT ?", append(args, limit)...)
 	if err != nil {
 		return nil, fmt.Errorf("get recent attention events: %w", err)
 	}

@@ -1300,6 +1300,12 @@ func AttentionEventFingerprintFromStored(event state.StoredAttentionEvent) strin
 	return attentionEventFingerprint(attentionEventFromStored(event))
 }
 
+// AnnotateStoredAttentionEvent applies operator state, including material changes,
+// snooze expiry and priority overrides, to a persisted occurrence.
+func AnnotateStoredAttentionEvent(event state.StoredAttentionEvent, itemState *state.AttentionItemState) AttentionEvent {
+	return annotateAttentionOperatorState(attentionEventFromStored(event), event.ItemKey(), itemState)
+}
+
 func attentionMaterialDetails(details map[string]any) map[string]any {
 	cloned := cloneAnyMap(details)
 	if len(cloned) == 0 {
@@ -4203,15 +4209,11 @@ func (f *AttentionFeed) hydrateStoredAttentionEvents(storedEvents []state.Stored
 
 	events := make([]AttentionEvent, 0, len(storedEvents))
 	for _, stored := range storedEvents {
-		event := attentionEventFromStored(stored)
-		itemKey := stored.ItemKey()
 		if itemState, ok := itemStates[stored.Cursor]; ok {
-			itemStateCopy := itemState
-			event = annotateAttentionOperatorState(event, itemKey, &itemStateCopy)
+			events = append(events, AnnotateStoredAttentionEvent(stored, &itemState))
 		} else {
-			event = annotateAttentionOperatorState(event, itemKey, nil)
+			events = append(events, AnnotateStoredAttentionEvent(stored, nil))
 		}
-		events = append(events, event)
 	}
 	return events
 }

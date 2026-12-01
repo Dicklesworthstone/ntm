@@ -254,73 +254,80 @@ func runAttentionList(cmd *cobra.Command, sessionFilter string, limit int, inclu
 	if limit <= 0 {
 		limit = 50
 	}
-	scanLimit := limit * 4
-	if scanLimit < 100 {
-		scanLimit = 100
-	}
-
 	sessionFilter = strings.TrimSpace(sessionFilter)
 	scope, err := robot.ResolveAttentionScope(store, sessionFilter)
 	if err != nil {
 		return writeAttentionError(cmd, err, "INTERNAL_ERROR", emitJSON)
 	}
-	events, err := store.GetRecentAttentionEvents(scanLimit, sessionFilter, scope.ProjectDir)
-	if err != nil {
-		return writeAttentionError(cmd, fmt.Errorf("load attention events: %w", err), "INTERNAL_ERROR", emitJSON)
-	}
-
-	cursors := make([]int64, 0, len(events))
-	for _, ev := range events {
-		cursors = append(cursors, ev.Cursor)
-	}
-	statesByCursor, err := store.GetAttentionItemStatesForCursors(cursors)
-	if err != nil {
-		return writeAttentionError(cmd, fmt.Errorf("load attention states: %w", err), "INTERNAL_ERROR", emitJSON)
-	}
-
-	now := time.Now().UTC()
-	items := make([]AttentionCLIItem, 0, len(events))
-	// GetRecentAttentionEvents already returns newest-first (ORDER BY cursor DESC),
-	// bounded to limit after filtering dismissed/snoozed items.
-	for i := 0; i < len(events) && len(items) < limit; i++ {
-		ev := events[i]
-		st, hasState := statesByCursor[ev.Cursor]
-		stateLabel := string(state.AttentionStateNew)
-		if hasState && st.State != "" {
-			stateLabel = string(st.State)
+	// Bound each state lookup, even when a long run of hidden events has
+	// to be crossed to fill the requested number of visible items.
+	pageSize := min(max(limit, 64), 256)
+	items := make([]AttentionCLIItem, 0, min(pageSize, limit))
+	var before int64
+	for len(items) < limit {
+		events, err := store.GetRecentAttentionEventsBefore(before, pageSize, sessionFilter, scope.ProjectDir)
+		if err != nil {
+			return writeAttentionError(cmd, fmt.Errorf("load attention events: %w", err), "INTERNAL_ERROR", emitJSON)
 		}
-		if stateLabel == string(state.AttentionStateSnoozed) && st.SnoozedUntil != nil && !st.SnoozedUntil.After(now) {
-			stateLabel = string(state.AttentionStateNew)
+
+		if len(events) == 0 {
+			break
 		}
-		if !includeAll && !st.Pinned {
-			if stateLabel == string(state.AttentionStateDismissed) || stateLabel == string(state.AttentionStateSnoozed) {
-				continue
+		cursors := make([]int64, 0, len(events))
+		for _, ev := range events {
+			cursors = append(cursors, ev.Cursor)
+		}
+		statesByCursor, err := store.GetAttentionItemStatesForCursors(cursors)
+		if err != nil {
+			return writeAttentionError(cmd, fmt.Errorf("load attention states: %w", err), "INTERNAL_ERROR", emitJSON)
+		}
+
+		for i := 0; i < len(events) && len(items) < limit; i++ {
+			ev := events[i]
+			st, hasState := statesByCursor[ev.Cursor]
+			stateLabel := string(state.AttentionStateNew)
+			severity, actionability := string(ev.Severity), string(ev.Actionability)
+			priority := ""
+			if hasState {
+				effective := robot.AnnotateStoredAttentionEvent(ev, &st)
+				stateLabel, _ = effective.Details["attention_state"].(string)
+				priority, _ = effective.Details["attention_override_priority"].(string)
+				severity, actionability = string(effective.Severity), string(effective.Actionability)
 			}
+			if !includeAll && !st.Pinned && priority == "" {
+				if stateLabel == string(state.AttentionStateDismissed) || stateLabel == string(state.AttentionStateSnoozed) {
+					continue
+				}
+			}
+			items = append(items, AttentionCLIItem{
+				Cursor:            ev.Cursor,
+				ItemKey:           ev.ItemKey(),
+				DedupKey:          ev.DedupKey,
+				Session:           ev.SessionName,
+				Pane:              ev.Pane,
+				Category:          ev.Category,
+				Type:              ev.EventType,
+				Severity:          severity,
+				Actionability:     actionability,
+				Summary:           ev.Summary,
+				EventTimestamp:    ev.Ts.UTC(),
+				State:             stateLabel,
+				Pinned:            st.Pinned,
+				Muted:             st.Muted,
+				SnoozedUntil:      st.SnoozedUntil,
+				OverridePriority:  priority,
+				ResurfacingPolicy: st.ResurfacingPolicy,
+			})
 		}
-		items = append(items, AttentionCLIItem{
-			Cursor:            ev.Cursor,
-			ItemKey:           ev.ItemKey(),
-			DedupKey:          ev.DedupKey,
-			Session:           ev.SessionName,
-			Pane:              ev.Pane,
-			Category:          ev.Category,
-			Type:              ev.EventType,
-			Severity:          string(ev.Severity),
-			Actionability:     string(ev.Actionability),
-			Summary:           ev.Summary,
-			EventTimestamp:    ev.Ts.UTC(),
-			State:             stateLabel,
-			Pinned:            st.Pinned,
-			Muted:             st.Muted,
-			SnoozedUntil:      st.SnoozedUntil,
-			OverridePriority:  st.OverridePriority,
-			ResurfacingPolicy: st.ResurfacingPolicy,
-		})
+		if len(events) < pageSize {
+			break
+		}
+		before = events[len(events)-1].Cursor
 	}
 
 	resp := AttentionListResponse{
 		Success:   true,
-		Timestamp: now.Format(time.RFC3339),
+		Timestamp: time.Now().UTC().Format(time.RFC3339),
 		Count:     len(items),
 		Items:     items,
 	}

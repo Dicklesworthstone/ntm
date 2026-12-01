@@ -240,6 +240,56 @@ func TestAttentionCLIValidationErrors(t *testing.T) {
 	}
 }
 
+func TestAttentionCLIListFindsActionableItemsPastDismissedHistory(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
+	store, oldest := seedTestAttentionStore(t)
+	event := state.StoredAttentionEvent{
+		Ts: time.Now().UTC(), SessionName: "proj-alpha", Category: "mail", EventType: "mail.ack_required",
+		Source: "agent_mail", Severity: state.SeverityWarning, Actionability: state.ActionabilityActionRequired,
+		DedupKey: "pending-review", Summary: "Review requested", Details: `{"message_id":1}`,
+	}
+	var lastDismissed int64
+	if err := store.Transaction(func(tx *state.Tx) error {
+		for range 140 {
+			var err error
+			lastDismissed, err = tx.AppendAttentionEvent(&event)
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := execAttentionCLI(t, "dismiss", fmt.Sprint(lastDismissed), "--robot"); err != nil {
+		t.Fatalf("dismiss: %v, %s", err, out)
+	}
+	event.Details = `{"message_id":2}`
+	replacement, err := store.AppendAttentionEvent(&event)
+	if err != nil {
+		t.Fatal(err)
+	}
+	list := func(flags ...string) []AttentionCLIItem {
+		t.Helper()
+		out, err := execAttentionCLI(t, append([]string{"list", "--session", "proj-alpha", "--limit", "2", "--robot"}, flags...)...)
+		var result AttentionListResponse
+		if err != nil || json.Unmarshal([]byte(out), &result) != nil || result.Count != 2 {
+			t.Fatalf("list: %v, %s", err, out)
+		}
+		return result.Items
+	}
+	items := list()
+	if items[0].Cursor != replacement || items[0].State != "new" || items[1].Cursor != oldest {
+		t.Fatalf("lost changed or older actionable occurrence: %+v", items)
+	}
+	items = list("--all")
+	if items[0].Cursor != replacement || items[1].Cursor != lastDismissed || items[1].State != "dismissed" {
+		t.Fatalf("unexpected unfiltered history: %+v", items)
+	}
+}
+
 func TestAttentionCLIKeysAndCursorsAcknowledgeTheReplayedOccurrence(t *testing.T) {
 	if runIsolatedCLITest(t) {
 		return
