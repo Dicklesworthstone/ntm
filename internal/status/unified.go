@@ -825,7 +825,7 @@ func (o *SessionObserver) captureAll(ctx context.Context, panes []tmux.PaneActiv
 				output, err := o.deps.CapturePane(captureCtx, panes[index].Pane.ID, o.config.CaptureLines)
 				cancel()
 				if err == nil {
-					output = truncateOutput(output, o.config.MaxCaptureBytes)
+					output = truncateFrameOutput(output, o.config.MaxCaptureBytes)
 				}
 				completed <- observationCaptureResult{index: index, output: output, err: err}
 			}
@@ -1046,15 +1046,20 @@ func sortPaneActivities(panes []tmux.PaneActivity) {
 	})
 }
 
-// truncateOutput returns the last n bytes of output, respecting UTF-8 boundaries.
-// If maxLen falls in the middle of a multi-byte rune, it advances to the next
-// valid rune boundary to avoid producing invalid UTF-8.
+// truncateOutput trims diagnostic text before limiting its UTF-8 tail.
 func truncateOutput(s string, maxLen int) string {
+	return truncateFrameOutput(strings.TrimSpace(s), maxLen)
+}
+
+// truncateFrameOutput limits capture bytes without dropping blank viewport
+// rows. Geometry must survive until observers have separated the visible
+// screen from scrollback, or old prompts can become current state evidence.
+// If maxLen falls in the middle of a multi-byte rune, advance to its end.
+func truncateFrameOutput(s string, maxLen int) string {
 	if maxLen <= 0 {
 		return ""
 	}
 
-	s = strings.TrimSpace(s)
 	if len(s) <= maxLen {
 		return s
 	}

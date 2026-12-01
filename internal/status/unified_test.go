@@ -2073,3 +2073,30 @@ func TestSessionObserverCASSDerivedSanitizedReplays(t *testing.T) {
 		})
 	}
 }
+
+func TestTruncateFrameOutputPreservesViewport(t *testing.T) {
+	t.Parallel()
+	const frame = "archived prompt ❯\ncurrent output\n\n\n\n"
+	const visible = "current output\n\n\n\n"
+	for _, tc := range []struct {
+		name, input, want string
+		limit             int
+	}{
+		{name: "complete frame", input: frame, want: frame, limit: len(frame) + 10},
+		{name: "bounded frame", input: frame, want: visible, limit: len(visible)},
+		{name: "blank screen", input: "\n\n\n\n", want: "\n\n\n\n", limit: 10},
+		{name: "whole rune", input: "history π\n\n", want: "π\n\n", limit: 4},
+		{name: "partial rune", input: "history π\n\n", want: "\n\n", limit: 3},
+		{name: "zero budget", input: frame, limit: 0},
+		{name: "negative budget", input: frame, limit: -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := truncateFrameOutput(tc.input, tc.limit); got != tc.want {
+				t.Fatalf("capture tail = %q; want %q", got, tc.want)
+			}
+		})
+	}
+	if got := truncateOutput("  diagnostic text\n\n", 100); got != "diagnostic text" {
+		t.Fatalf("diagnostic trimming changed: %q", got)
+	}
+}
