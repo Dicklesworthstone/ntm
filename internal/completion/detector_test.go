@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Dicklesworthstone/ntm/internal/agentmail"
 	"github.com/Dicklesworthstone/ntm/internal/assignment"
 	"github.com/Dicklesworthstone/ntm/internal/process"
 	statuspkg "github.com/Dicklesworthstone/ntm/internal/status"
@@ -1858,18 +1859,34 @@ func TestCompletionPatternRequiresBeadClosedConfirmation(t *testing.T) {
 func TestMissingSessionPaneRequiresServerWideAbsenceBeforeTerminalReconciliation(t *testing.T) {
 	const session = "completion-owner"
 	for _, tc := range []struct {
-		name           string
-		ownerSession   string
-		inventoryError bool
-		wantFailure    bool
+		name                string
+		ownerSession        string
+		inventoryError      bool
+		localInventoryError bool
+		wantFailure         bool
+		completeAfterMove   bool
+		withoutLeases       bool
+		registeredOwner     string
+		registeredPID       int
+		registryReadError   bool
+		ownerError          string
 	}{
 		{name: "moved to another session", ownerSession: "another-session"},
 		{name: "returned before full inventory", ownerSession: session},
 		{name: "global inventory unavailable", inventoryError: true},
 		{name: "physical pane absent", wantFailure: true},
+		{name: "moved work completes with reservations", ownerSession: "another-session", completeAfterMove: true},
+		{name: "moved work completes without reservations", ownerSession: "another-session", completeAfterMove: true, withoutLeases: true},
+		{name: "last pane moved and source session gone", ownerSession: "another-session", completeAfterMove: true, withoutLeases: true, localInventoryError: true},
+		{name: "source session and owner gone", localInventoryError: true, wantFailure: true},
+		{name: "moved owner matches original registry", ownerSession: "another-session", completeAfterMove: true, registeredOwner: "CodexOne", registeredPID: 4243},
+		{name: "recycled physical ID has another process", ownerSession: "another-session", completeAfterMove: true, registeredOwner: "CodexOne", registeredPID: 9999, ownerError: "changed process"},
+		{name: "physical ID has another registered owner", ownerSession: "another-session", completeAfterMove: true, registeredOwner: "CodexTwo", registeredPID: 4243, ownerError: "changed registered owner"},
+		{name: "original registry cannot be read", ownerSession: "another-session", completeAfterMove: true, registryReadError: true, ownerError: "load original owner registry"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("HOME", t.TempDir())
+			t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 			dir := t.TempDir()
 			local := strings.Join([]string{
 				"%92", "2", session + "__cod_2", "codex", "120", "50", "1",
@@ -1879,6 +1896,9 @@ func TestMissingSessionPaneRequiresServerWideAbsenceBeforeTerminalReconciliation
 				session, "%92", "2", session + "__cod_2", "codex", "120", "50", "1",
 				"4242", "0", "codex", "", "", "0", "[]",
 			}, tmux.FieldSeparator) + "\n"
+			if tc.localInventoryError {
+				global = ""
+			}
 			if tc.ownerSession != "" {
 				global += strings.Join([]string{
 					tc.ownerSession, "%91", "1", "still-working", "codex", "120", "50", "1",
@@ -1887,7 +1907,7 @@ func TestMissingSessionPaneRequiresServerWideAbsenceBeforeTerminalReconciliation
 			}
 			script := "#!/bin/sh\ncase \"$1 $2\" in\n" +
 				"'list-panes -a') [ \"$NTM_TEST_COMPLETION_GLOBAL_ERROR\" != 1 ] || exit 1; cat \"$NTM_TEST_COMPLETION_GLOBAL\" ;;\n" +
-				"'list-panes -s') cat \"$NTM_TEST_COMPLETION_LOCAL\" ;;\n" +
+				"'list-panes -s') [ \"$NTM_TEST_COMPLETION_LOCAL_ERROR\" != 1 ] || exit 1; cat \"$NTM_TEST_COMPLETION_LOCAL\" ;;\n" +
 				"*) exit 1 ;;\nesac\n"
 			for name, data := range map[string]string{"local": local, "global": global, "tmux": script} {
 				if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0o700); err != nil {
@@ -1900,7 +1920,11 @@ func TestMissingSessionPaneRequiresServerWideAbsenceBeforeTerminalReconciliation
 			if tc.inventoryError {
 				t.Setenv("NTM_TEST_COMPLETION_GLOBAL_ERROR", "1")
 			}
-			if panes, err := tmux.GetPanesWithActivityContext(t.Context(), session); err != nil || len(panes) != 1 || panes[0].Pane.ID != "%92" {
+			if tc.localInventoryError {
+				t.Setenv("NTM_TEST_COMPLETION_LOCAL_ERROR", "1")
+			}
+			panes, err := tmux.GetPanesWithActivityContext(t.Context(), session)
+			if tc.localInventoryError != (err != nil) || !tc.localInventoryError && (len(panes) != 1 || panes[0].Pane.ID != "%92") {
 				t.Fatalf("local topology fixture: panes=%+v error=%v", panes, err)
 			}
 
@@ -1920,6 +1944,49 @@ func TestMissingSessionPaneRequiresServerWideAbsenceBeforeTerminalReconciliation
 				t.Fatal(err)
 			}
 			detector := NewWithConfig(session, store, DefaultConfig())
+			if tc.withoutLeases {
+				current := store.Get(beadID)
+				current.ReservationRequired = false
+				current.ReservationIDs = nil
+				current.ReservedPaths = nil
+				store.Assignments[beadID] = current
+				if err := store.Save(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.completeAfterMove {
+				beadPath := filepath.Join(dir, "bead.json")
+				if err := os.WriteFile(beadPath, []byte(`[{"id":"`+beadID+`","status":"in_progress"}]`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("NTM_TEST_COMPLETION_BEAD", beadPath)
+				detector.Config.ProjectDir = installFakeBrScript(t, "#!/bin/sh\ncat \"$NTM_TEST_COMPLETION_BEAD\"\n")
+				available := true
+				detector.brAvailable = &available
+			}
+			if tc.registeredOwner != "" {
+				registry := &agentmail.SessionAgentRegistry{
+					SessionName: session, ProjectKey: detector.Config.ProjectDir,
+					PaneIDMap: map[string]string{"%91": tc.registeredOwner},
+					PanePIDs:  map[string]int{"%91": tc.registeredPID},
+				}
+				if err := agentmail.SaveSessionAgentRegistry(registry); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.registryReadError {
+				invalidConfigDir := filepath.Join(dir, "config-file")
+				if err := os.WriteFile(invalidConfigDir, []byte("not a directory"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("XDG_CONFIG_HOME", invalidConfigDir)
+			}
+			if tc.ownerError != "" {
+				event, err := detector.checkAssignment(t.Context(), store.Get(beadID))
+				if event != nil || err == nil || !strings.Contains(err.Error(), tc.ownerError) {
+					t.Fatalf("unproven moved owner: event=%+v error=%v, want %s", event, err, tc.ownerError)
+				}
+			}
 			cleanupCalls := 0
 			detector.SetTerminalReconciler(func(ctx context.Context, current *assignment.Assignment) (bool, error) {
 				cleanupCalls++
@@ -1944,10 +2011,32 @@ func TestMissingSessionPaneRequiresServerWideAbsenceBeforeTerminalReconciliation
 				}
 				return
 			}
+			wantIDs := []int{911}
+			if tc.withoutLeases {
+				wantIDs = nil
+			}
 			if cleanupCalls != 0 || len(events) != 0 || current.Status != assignment.StatusWorking ||
 				current.ClearState != assignment.ClearStateNone || current.PendingCompletionEventID != "" ||
-				current.ClaimActor != "CodexOne/owner-key" || !reflect.DeepEqual(current.ReservationIDs, []int{911}) {
+				current.ClaimActor != "CodexOne/owner-key" || !reflect.DeepEqual(current.ReservationIDs, wantIDs) {
 				t.Fatalf("unproven owner loss released work: cleanup=%d current=%+v events=%d", cleanupCalls, current, len(events))
+			}
+			if tc.completeAfterMove {
+				if err := os.WriteFile(filepath.Join(dir, "bead.json"), []byte(`[{"id":"`+beadID+`","status":"closed"}]`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				detector.checkAll(t.Context(), events)
+				if tc.ownerError != "" {
+					if cleanupCalls != 0 || store.Get(beadID).Status != assignment.StatusWorking || len(events) != 0 {
+						t.Fatalf("unproven moved owner released task: cleanup=%d current=%+v events=%d", cleanupCalls, store.Get(beadID), len(events))
+					}
+					return
+				}
+				if cleanupCalls != 1 || store.Get(beadID).Status != assignment.StatusCompleted || len(events) != 1 {
+					t.Fatalf("closed moved task did not finish: cleanup=%d current=%+v events=%d", cleanupCalls, store.Get(beadID), len(events))
+				}
+				if event := <-events; event.IsFailed || event.Method != MethodBeadClosed || event.PaneID != "%91" {
+					t.Fatalf("closed moved task event=%+v", event)
+				}
 			}
 		})
 	}

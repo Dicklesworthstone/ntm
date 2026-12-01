@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Dicklesworthstone/ntm/internal/agentmail"
 	"github.com/Dicklesworthstone/ntm/internal/assignment"
 	statuspkg "github.com/Dicklesworthstone/ntm/internal/status"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
@@ -579,17 +580,15 @@ func (d *CompletionDetector) checkAssignment(ctx context.Context, a *assignment.
 	}
 
 	// 1. Check if pane exists
-	paneActivities, err := tmux.GetPanesWithActivityContext(ctx, d.Session)
-	if err != nil {
-		return nil, nil // Can't check, try later
-	}
+	paneActivities, localInventoryErr := tmux.GetPanesWithActivityContext(ctx, d.Session)
 	panes := make([]tmux.Pane, 0, len(paneActivities))
 	for _, activity := range paneActivities {
 		panes = append(panes, activity.Pane)
 	}
 
+	observationSession := d.Session
 	pane, err := resolveAssignmentPane(d.Session, a, panes)
-	if err != nil {
+	if localInventoryErr != nil || err != nil {
 		if errors.Is(err, assignment.ErrPaneIdentityMigrationRequired) {
 			return nil, err
 		}
@@ -598,26 +597,50 @@ func (d *CompletionDetector) checkAssignment(ctx context.Context, a *assignment.
 		// that agent's assignment, claim, or file reservations.
 		allPanes, inventoryErr := tmux.GetAllPanesContext(ctx)
 		if inventoryErr != nil {
-			return nil, fmt.Errorf("verify missing assignment pane %s across tmux sessions: %w", physicalTarget, inventoryErr)
+			return nil, fmt.Errorf("verify missing assignment pane %s across tmux sessions: %w", physicalTarget, errors.Join(localInventoryErr, inventoryErr))
 		}
-		for _, sessionPanes := range allPanes {
+		found := false
+		for session, sessionPanes := range allPanes {
 			for _, candidate := range sessionPanes {
 				if candidate.ID == physicalTarget {
-					return nil, nil
+					if found || strings.TrimSpace(session) == "" {
+						return nil, fmt.Errorf("assignment pane %s has ambiguous session ownership", physicalTarget)
+					}
+					pane, observationSession, found = candidate, session, true
 				}
 			}
 		}
-		return &CompletionEvent{
-			Pane:       a.Pane,
-			PaneTarget: strings.TrimSpace(a.DispatchTarget),
-			AgentType:  a.AgentType,
-			BeadID:     a.BeadID,
-			Method:     MethodPaneLost,
-			Timestamp:  time.Now(),
-			Duration:   time.Since(startTime),
-			IsFailed:   true,
-			FailReason: fmt.Sprintf("pane target cannot be resolved safely: %v", err),
-		}, nil
+		if !found {
+			return &CompletionEvent{
+				Pane:       a.Pane,
+				PaneTarget: strings.TrimSpace(a.DispatchTarget),
+				AgentType:  a.AgentType,
+				BeadID:     a.BeadID,
+				Method:     MethodPaneLost,
+				Timestamp:  time.Now(),
+				Duration:   time.Since(startTime),
+				IsFailed:   true,
+				FailReason: fmt.Sprintf("pane target cannot be resolved safely: %v", errors.Join(localInventoryErr, err)),
+			}, nil
+		}
+		if pane.Type.Canonical() != tmux.AgentType(a.AgentType).Canonical() {
+			return nil, fmt.Errorf("assignment pane %s changed agent type from %s to %s", physicalTarget, a.AgentType, pane.Type)
+		}
+		// A physical pane ID survives moves, but can be reused after a tmux
+		// server restart. Preserve any process/owner evidence recorded by the
+		// original session instead of adopting an unrelated replacement.
+		registry, registryErr := agentmail.LoadSessionAgentRegistry(d.Session, d.Config.ProjectDir)
+		if registryErr != nil {
+			return nil, fmt.Errorf("load original owner registry for assignment pane %s: %w", physicalTarget, registryErr)
+		}
+		if registry != nil {
+			if expectedPID := registry.PanePID(physicalTarget); expectedPID > 0 && pane.PID != expectedPID {
+				return nil, fmt.Errorf("assignment pane %s changed process from %d to %d", physicalTarget, expectedPID, pane.PID)
+			}
+			if owner, ok := registry.GetAgentByID(physicalTarget); ok && a.AgentName != "" && owner != a.AgentName {
+				return nil, fmt.Errorf("assignment pane %s changed registered owner from %s to %s", physicalTarget, a.AgentName, owner)
+			}
+		}
 	}
 	target := pane.ID
 	if target == "" {
@@ -655,7 +678,7 @@ func (d *CompletionDetector) checkAssignment(ctx context.Context, a *assignment.
 			break
 		}
 	}
-	paneObservation := d.observer.ObservePaneCapture(d.Session, paneActivity, output, nil)
+	paneObservation := d.observer.ObservePaneCapture(observationSession, paneActivity, output, nil)
 	if assignmentObservationShowsWorking(a, paneObservation) {
 		applied, err := d.Store.MarkWorkingIfCurrent(ctx, a)
 		if err != nil {
