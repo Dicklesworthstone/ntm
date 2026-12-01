@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -220,7 +221,7 @@ func (vt *VelocityTracker) Update() (*VelocitySample, error) {
 	// PaneID is immutable after creation, so safe to read without lock
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	output, err := tmux.CaptureForStatusDetectionContext(ctx, vt.PaneID)
+	output, err := tmux.DefaultClient.CaptureActivityFrameContext(ctx, vt.PaneID)
 	if err != nil {
 		return nil, err
 	}
@@ -798,9 +799,27 @@ func (sc *StateClassifier) classifyInternal(sample *VelocitySample) (*AgentActiv
 	if sc.paneHeight > 0 {
 		visibleContent = util.GetLastNLines(content, sc.paneHeight)
 	}
+	// Blank tmux rows count toward geometry, but are not conversation
+	// history. Clip to the screen first, then find its active tail.
+	visibleContent = strings.TrimRight(visibleContent, " \t\r\n")
 	liveContent := lastNLines(visibleContent, util.WidthAdaptiveTailLines(sc.paneWidth, liveThinkingWindowLines))
 	liveMatches := sc.patternLibrary.Match(liveContent, sc.agentType)
-	effectiveMatches := filterThinkingToLive(matches, liveMatches)
+	effectiveMatches := filterCategoryToLive(matches, liveMatches, CategoryThinking)
+	// An off-screen prompt from an earlier turn cannot end the current
+	// generation. Keep welcome screens and composers anywhere on the real
+	// viewport, including near the top of a largely blank pane. Without
+	// pane geometry the same bounded tail used for thinking is our live view.
+	idleContent := visibleContent
+	if sc.paneHeight <= 0 {
+		idleContent = liveContent
+	}
+	if len(idleContent) < len(content) && slices.ContainsFunc(effectiveMatches, func(m PatternMatch) bool { return m.Category == CategoryIdle }) {
+		idleMatches := liveMatches
+		if len(idleContent) != len(liveContent) {
+			idleMatches = sc.patternLibrary.MatchByCategory(idleContent, sc.agentType, CategoryIdle)
+		}
+		effectiveMatches = filterCategoryToLive(effectiveMatches, idleMatches, CategoryIdle)
+	}
 	effectiveMatches = filterErrorToLiveWithCurrentSignal(effectiveMatches, liveMatches)
 	effectiveMatches = filterClaudeToolOutputErrors(effectiveMatches, visibleContent, sc.agentType, sc.paneWidth)
 	effectiveMatches = filterCodexConversationErrors(sc.patternLibrary, effectiveMatches, visibleContent, sc.agentType)
@@ -1159,58 +1178,18 @@ func lastNLines(s string, n int) string {
 	return strings.Join(lines[len(lines)-n:], "\n")
 }
 
-// filterThinkingToLive returns a match slice equivalent to `full` but with
-// any CategoryThinking entry dropped unless a pattern with the same name
-// also appears in `live`. This forces thinking-category signals to come
-// from the recent (live) portion of the buffer rather than from stale
-// scrollback — historical "• Working (Xm Xs)" bullets left behind after
-// a tool call completes would otherwise keep the agent locked in THINKING
-// even after it has gone idle. Non-thinking categories (error, idle,
-// completion, …) are passed through unchanged so the existing capture-
-// wide guarantees for those classes still hold.
-func filterThinkingToLive(full, live []PatternMatch) []PatternMatch {
-	// Fast path: no thinking matches at all → nothing to filter.
-	hasThinking := false
-	for _, m := range full {
-		if m.Category == CategoryThinking {
-			hasThinking = true
-			break
-		}
+// filterCategoryToLive retains a transient pattern only when the same pattern
+// is present in the live frame. Other categories retain their own scope rules.
+func filterCategoryToLive(full, live []PatternMatch, category PatternCategory) []PatternMatch {
+	stale := func(m PatternMatch) bool {
+		return m.Category == category && !slices.ContainsFunc(live, func(l PatternMatch) bool {
+			return l.Category == category && l.Pattern == m.Pattern
+		})
 	}
-	if !hasThinking {
+	if !slices.ContainsFunc(full, stale) {
 		return full
 	}
-	// Second fast path: every thinking match in `full` is also in
-	// `live` → they're all live, nothing to drop.
-	liveThinking := make(map[string]struct{}, len(live))
-	for _, m := range live {
-		if m.Category == CategoryThinking {
-			liveThinking[m.Pattern] = struct{}{}
-		}
-	}
-	allLive := true
-	for _, m := range full {
-		if m.Category == CategoryThinking {
-			if _, ok := liveThinking[m.Pattern]; !ok {
-				allLive = false
-				break
-			}
-		}
-	}
-	if allLive {
-		return full
-	}
-	// Slow path: rebuild the slice dropping stale thinking matches.
-	out := make([]PatternMatch, 0, len(full))
-	for _, m := range full {
-		if m.Category == CategoryThinking {
-			if _, ok := liveThinking[m.Pattern]; !ok {
-				continue
-			}
-		}
-		out = append(out, m)
-	}
-	return out
+	return slices.DeleteFunc(slices.Clone(full), stale)
 }
 
 // filterErrorToLiveWithCurrentSignal drops CategoryError matches from `full` whose

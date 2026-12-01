@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -650,10 +651,10 @@ func TestFilterThinkingToLive_DropsHistoricalBullets(t *testing.T) {
 	}
 
 	// The filter should drop the stale thinking match entirely.
-	filtered := filterThinkingToLive(full, live)
+	filtered := filterCategoryToLive(full, live, CategoryThinking)
 	for _, m := range filtered {
 		if m.Category == CategoryThinking && m.Pattern == "codex_working" {
-			t.Fatalf("filterThinkingToLive failed to drop stale codex_working match: %+v", filtered)
+			t.Fatalf("filterCategoryToLive failed to drop stale codex_working match: %+v", filtered)
 		}
 	}
 
@@ -685,7 +686,7 @@ func TestFilterThinkingToLive_KeepsCurrentBullets(t *testing.T) {
 	lib := NewPatternLibrary()
 	full := lib.Match(content, "codex")
 	live := lib.Match(lastNLines(content, liveThinkingWindowLines), "codex")
-	filtered := filterThinkingToLive(full, live)
+	filtered := filterCategoryToLive(full, live, CategoryThinking)
 
 	sawThinking := false
 	for _, m := range filtered {
@@ -695,7 +696,7 @@ func TestFilterThinkingToLive_KeepsCurrentBullets(t *testing.T) {
 		}
 	}
 	if !sawThinking {
-		t.Fatalf("live Working bullet was dropped by filterThinkingToLive: %+v", filtered)
+		t.Fatalf("live Working bullet was dropped by filterCategoryToLive: %+v", filtered)
 	}
 
 	sc := NewStateClassifier("test", nil)
@@ -3175,6 +3176,80 @@ func TestStateClassifierStalledAfterQuietPolling(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestStateClassifierIgnoresOffscreenPromptDuringUnfinishedTurn(t *testing.T) {
+	for _, height := range []int{0, 4, 20} {
+		t.Run(fmt.Sprintf("height_%d", height), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				classifier := NewStateClassifier("%7", &ClassifierConfig{AgentType: "codex", PaneHeight: height})
+				output := "› previous prompt\n" + strings.Repeat("transcript line\n", 24)
+				classify := func() *AgentActivity {
+					t.Helper()
+					a, err := classifier.ClassifyWithOutput(output)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return a
+				}
+				a := classify()
+				if a.State == StateWaiting || !slices.Contains(a.DetectedPatterns, "codex_chevron_prompt") {
+					t.Fatalf("historical prompt should be diagnostic only: %+v", a)
+				}
+				time.Sleep(time.Second)
+				output += "generating the current response\n"
+				if a := classify(); a.State != StateGenerating {
+					t.Fatalf("missed observed generation: %+v", a)
+				}
+				for elapsed := time.Duration(0); elapsed < DefaultStallThreshold+2*DefaultHysteresisDuration; elapsed += time.Second {
+					time.Sleep(time.Second)
+					a = classify()
+					if meetsSingleWaitCondition(a, WaitConditionIdle) {
+						t.Fatalf("an old prompt ended an unfinished turn: %+v", a)
+					}
+				}
+				if !meetsSingleWaitCondition(a, WaitConditionStalled) {
+					t.Fatalf("quiet unfinished turn never satisfied stalled wait: %+v", a)
+				}
+				output += "› Ask Codex to do anything\n"
+				for range 4 {
+					time.Sleep(time.Second)
+					a = classify()
+				}
+				if !meetsSingleWaitCondition(a, WaitConditionIdle) {
+					t.Fatalf("current prompt did not recover the pane: %+v", a)
+				}
+			})
+		})
+	}
+}
+
+func TestStateClassifierCaptureKeepsBlankScreenRows(t *testing.T) {
+	previous := tmux.DefaultClient
+	t.Cleanup(func() { tmux.DefaultClient = previous })
+	client := tmux.NewClient("")
+	client.Binary = filepath.Join(t.TempDir(), "tmux")
+	// The old prompt is the last nonblank line in scrollback; only three
+	// blank rows and the current response are actually visible on screen.
+	stub := "#!/bin/sh\nprintf '› historical prompt\n  current response\n\n\n\n'\n"
+	if err := os.WriteFile(client.Binary, []byte(stub), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tmux.DefaultClient = client
+	classifier := NewStateClassifier("%2", &ClassifierConfig{AgentType: "codex", PaneHeight: 4})
+	a, err := classifier.Classify()
+	if err != nil || a.State != StateUnknown || !slices.Contains(a.DetectedPatterns, "codex_chevron_prompt") {
+		t.Fatalf("normal capture pulled an off-screen prompt into the viewport: activity=%+v err=%v", a, err)
+	}
+}
+
+func TestStateClassifierKeepsPromptOnTallVisibleScreen(t *testing.T) {
+	classifier := NewStateClassifier("%1", &ClassifierConfig{AgentType: "codex", PaneHeight: 30})
+	output := strings.Repeat("history\n", 8) + "› Ask Codex to do anything\n" + strings.Repeat("\n", 24)
+	a, err := classifier.ClassifyWithOutput(output)
+	if err != nil || a.State != StateWaiting {
+		t.Fatalf("on-screen prompt above the spinner window was lost: activity=%+v err=%v", a, err)
+	}
 }
 
 func TestStateClassifierStallDoesNotOverrideCurrentEvidence(t *testing.T) {

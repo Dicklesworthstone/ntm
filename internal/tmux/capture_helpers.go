@@ -3,6 +3,8 @@ package tmux
 
 import (
 	"context"
+	"strconv"
+	"time"
 )
 
 // ============== Optimized Capture Helpers ==============
@@ -45,6 +47,15 @@ func (c *Client) CaptureForStatusDetection(target string) (string, error) {
 // CaptureForStatusDetectionContext captures with context support for status detection.
 func (c *Client) CaptureForStatusDetectionContext(ctx context.Context, target string) (string, error) {
 	return c.CapturePaneOutputContext(ctx, target, LinesStatusDetection)
+}
+
+// CaptureActivityFrameContext captures the same history as status detection,
+// retaining blank screen rows so the classifier can reconstruct the viewport.
+func (c *Client) CaptureActivityFrameContext(ctx context.Context, target string) (string, error) {
+	started := time.Now()
+	output, err := c.runRawContext(ctx, "capture-pane", "-t", ExactTarget(target), "-p", "-S", strconv.Itoa(-LinesStatusDetection))
+	c.recordCaptureBackpressure(target, LinesStatusDetection, time.Since(started), err)
+	return output, err
 }
 
 // CaptureForStatusDetection captures for status detection (default client).

@@ -115,7 +115,7 @@ func defaultPatterns() []Pattern {
 		// the capture by StateClassifier.classifyInternal. Codex leaves
 		// historical "• Working (Xm Xs)" bullets in scrollback after tool
 		// calls finish, so matching them anywhere in the buffer would flip a
-		// long-idle pane into THINKING. See filterThinkingToLive().
+		// long-idle pane into THINKING. See filterCategoryToLive().
 		{Name: "codex_working", RegexStr: `(?m)^\s*[•·◐◑◒◓⬤]\s*Working\b`, Agent: "codex", State: StateThinking, Category: CategoryThinking, Priority: 115, Description: "Codex Working spinner (active tool/model call)"},
 		{Name: "codex_waiting_background", RegexStr: `(?m)^\s*[•·◐◑◒◓⬤]\s*Waiting\s+for\s+background\b`, Agent: "codex", State: StateThinking, Category: CategoryThinking, Priority: 115, Description: "Codex waiting-for-background spinner (active background tool call)"},
 		// codex_esc_interrupt tolerates TUI line truncation: codex shortens

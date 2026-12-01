@@ -423,7 +423,7 @@ func GetWaitContext(ctx context.Context, opts WaitOptions) (*WaitResponse, int) 
 				// Preserve the classifier's 20-line capture and three-second
 				// per-pane bound while also honoring this wait's context.
 				captureCtx, cancelCapture := context.WithTimeout(waitCtx, 3*time.Second)
-				output, captureErr := tmux.CaptureForStatusDetectionContext(captureCtx, pane.ID)
+				output, captureErr := tmux.DefaultClient.CaptureActivityFrameContext(captureCtx, pane.ID)
 				cancelCapture()
 				if response := interruptionResponse(); response != nil {
 					return response, 1

@@ -304,6 +304,13 @@ func (c *Client) Run(args ...string) (string, error) {
 // It checks the circuit breaker before executing and records the
 // result (success or failure) to update circuit state.
 func (c *Client) RunContext(ctx context.Context, args ...string) (string, error) {
+	out, err := c.runRawContext(ctx, args...)
+	return strings.TrimSpace(out), err
+}
+
+// runRawContext preserves capture geometry, including leading indentation
+// and blank rows at the bottom of a pane.
+func (c *Client) runRawContext(ctx context.Context, args ...string) (string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -478,7 +485,7 @@ func (c *Client) runLocalContext(ctx context.Context, args ...string) (string, e
 			Err:     err,
 		}
 	}
-	return strings.TrimSpace(stdout.String()), nil
+	return stdout.String(), nil
 }
 
 func runSSHContext(ctx context.Context, args ...string) (string, error) {
@@ -519,7 +526,7 @@ func runSSHContext(ctx context.Context, args ...string) (string, error) {
 			Err:     err,
 		}
 	}
-	return strings.TrimSpace(stdout.String()), nil
+	return stdout.String(), nil
 }
 
 // ValidateRemoteDirectoryContext checks the filesystem on this client's SSH
