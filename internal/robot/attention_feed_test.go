@@ -1456,6 +1456,30 @@ func TestBuildEventsOutput_IncidentReplayIncludesHistoricalMetadata(t *testing.T
 	}
 }
 
+type asOfSessionLookupErrorStore struct {
+	*stubAttentionStore
+}
+
+func (*asOfSessionLookupErrorStore) GetRuntimeSession(string) (*state.RuntimeSession, error) {
+	return nil, errors.New("session lookup unavailable")
+}
+
+func TestBuildEventsOutputAsOfPreservesCursorOnScopeFailure(t *testing.T) {
+	t.Parallel()
+
+	store := &asOfSessionLookupErrorStore{newStubAttentionStore()}
+	store.seed("already consumed")
+	feed := NewAttentionFeed(AttentionFeedConfig{JournalSize: 10, RetentionPeriod: time.Hour}, WithAttentionStore(store))
+	t.Cleanup(feed.Stop)
+
+	out, status := BuildEventsOutput(EventsOptions{
+		Feed: feed, AsOf: time.Now().UTC().Add(-time.Second), Session: "proj", SinceCursor: 1,
+	})
+	if status != 500 || out.Success || out.NextCursor != 1 || len(out.Events) != 0 {
+		t.Fatalf("as-of session lookup failure reset the cursor: status=%d output=%+v", status, out)
+	}
+}
+
 func TestBuildEventsOutputAsOfFindsLatestMatchesAcrossBusySessions(t *testing.T) {
 	t.Parallel()
 
