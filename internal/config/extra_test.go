@@ -1496,4 +1496,24 @@ func TestScannerConfig_ResolveScanLanguages(t *testing.T) {
 	if len(langs) != 0 || len(excludes) != 2 || excludes[0] != "rust" || excludes[1] != "js" {
 		t.Fatalf("unrestricted result langs=%v excludes=%v", langs, excludes)
 	}
+
+	// CSV entries inside Tools.Disabled and Tools.Enabled must normalize identically.
+	csvDisabledCfg := DefaultScannerConfig()
+	csvDisabledCfg.Tools.Disabled = []string{"rust, js"}
+	if csvDisabledCfg.Tools.IsToolEnabled("rust") || csvDisabledCfg.Tools.IsToolEnabled("JS") {
+		t.Fatalf("CSV Tools.Disabled must disable rust and js")
+	}
+	if _, _, err := csvDisabledCfg.ResolveScanLanguages([]string{"rust"}, nil); !errors.Is(err, ErrAllScanLanguagesDisabled) {
+		t.Fatalf("CSV Tools.Disabled expected ErrAllScanLanguagesDisabled, got %v", err)
+	}
+
+	csvEnabledCfg := DefaultScannerConfig()
+	csvEnabledCfg.Tools.Enabled = []string{"go, python"}
+	langs, excludes, err = csvEnabledCfg.ResolveScanLanguages(nil, nil)
+	if err != nil {
+		t.Fatalf("CSV Tools.Enabled ResolveScanLanguages: %v", err)
+	}
+	if len(langs) != 2 || langs[0] != "go" || langs[1] != "python" || len(excludes) != 0 {
+		t.Fatalf("CSV Tools.Enabled result langs=%v excludes=%v, want [go python] []", langs, excludes)
+	}
 }

@@ -7510,7 +7510,7 @@ func (m Model) executeReplayWithClient(entry history.HistoryEntry, client dashbo
 			// panes in the session rather than recording a no-op success.
 			for _, pane := range panes {
 				if pane.Type == "" || pane.Type == tmux.AgentUser || pane.Type == tmux.AgentUnknown ||
-					pane.Dead || pane.IsServicePane() ||
+					pane.Dead || pane.AgentCLIDead() || pane.IsServicePane() ||
 					agent.AgentType(pane.Type).ValidateAutomatedPromptDelivery() != nil {
 					continue
 				}
@@ -7523,6 +7523,18 @@ func (m Model) executeReplayWithClient(entry history.HistoryEntry, client dashbo
 		for _, pane := range targetPanes {
 			if strings.TrimSpace(pane.ID) == "" {
 				err = fmt.Errorf("replay target %s has no stable tmux pane ID", pane.Ref().Physical())
+				return failedDashboardReplayResult(m.session, entry, err)
+			}
+			if pane.Dead {
+				err = fmt.Errorf("replay target %s is a dead pane", pane.Ref().Physical())
+				return failedDashboardReplayResult(m.session, entry, err)
+			}
+			if pane.AgentCLIDead() {
+				err = fmt.Errorf("replay target %s agent CLI has exited to a bare shell", pane.Ref().Physical())
+				return failedDashboardReplayResult(m.session, entry, err)
+			}
+			if pane.IsServicePane() {
+				err = fmt.Errorf("replay target %s is a service pane", pane.Ref().Physical())
 				return failedDashboardReplayResult(m.session, entry, err)
 			}
 			if err := agent.AgentType(pane.Type).ValidateAutomatedPromptDelivery(); err != nil {

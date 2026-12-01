@@ -294,7 +294,7 @@ func TransferReservations(ctx context.Context, client ReservationTransferClient,
 			result.OutcomeUnknown = true
 			return fail(reserveErr)
 		}
-		retryable := transferRetryableConflict(reserveErr, 0)
+		retryable := agentmail.IsPureReservationConflict(reserveErr)
 		if !retryable {
 			result.OutcomeUnknown = true
 		}
@@ -520,35 +520,6 @@ func releaseGrantedReservations(ctx context.Context, client ReservationTransferC
 		return fmt.Errorf("released %d of %d partial grants for %s", released, len(granted), agentName)
 	}
 	return verifyTransferRelease(ctx, client, projectKey, projectID, ids)
-}
-
-// IsReservationConflict also matches joined errors carrying a failed ownership
-// readback or transport error. Those are NOT authorization to acquire again.
-// Only wrapped/joined conflict-only causes may take the propagation retry.
-func transferRetryableConflict(err error, depth int) bool {
-	if err == nil || depth > 32 {
-		return false
-	}
-	if err == agentmail.ErrReservationConflict {
-		return true
-	}
-	switch e := err.(type) {
-	case interface{ Unwrap() []error }:
-		causes := e.Unwrap()
-		if len(causes) == 0 {
-			return false
-		}
-		for _, cause := range causes {
-			if !transferRetryableConflict(cause, depth+1) {
-				return false
-			}
-		}
-		return true
-	case interface{ Unwrap() error }:
-		return transferRetryableConflict(e.Unwrap(), depth+1)
-	default:
-		return false
-	}
 }
 
 func newCleanupContext() (context.Context, context.CancelFunc) {

@@ -4,7 +4,6 @@ package watcher
 
 import (
 	"context"
-	"errors"
 	"log"
 	"os"
 	"path/filepath"
@@ -602,7 +601,7 @@ func (w *FileReservationWatcher) onFileEdit(
 	}
 
 	result, err := w.client.ReservePaths(ctx, opts)
-	if err != nil && (!agentmail.IsReservationConflict(err) || errors.Is(err, agentmail.ErrReservationUnverified)) {
+	if err != nil && !agentmail.IsPureReservationConflict(err) {
 		// A response can carry BOTH conflicts and failed ownership readback.
 		// Those handles are inspection evidence, never authority to renew or
 		// release. Only a verified partial grant may enter our owned set. The

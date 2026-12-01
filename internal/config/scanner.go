@@ -571,9 +571,9 @@ func (t *ScannerTools) IsToolEnabled(toolName string) bool {
 	if toolName == "" {
 		return false
 	}
-	// Check disabled list first
-	for _, d := range t.Disabled {
-		if strings.EqualFold(strings.TrimSpace(d), toolName) {
+	// Check disabled list first (normalizing CSV entries consistently with ResolveScanLanguages).
+	for _, d := range normalizeScanLanguageList(t.Disabled) {
+		if strings.EqualFold(d, toolName) {
 			return false
 		}
 	}
@@ -583,9 +583,9 @@ func (t *ScannerTools) IsToolEnabled(toolName string) bool {
 		return true
 	}
 
-	// Check enabled list
-	for _, e := range t.Enabled {
-		if strings.EqualFold(strings.TrimSpace(e), toolName) {
+	// Check enabled list (normalizing CSV entries consistently with ResolveScanLanguages).
+	for _, e := range normalizeScanLanguageList(t.Enabled) {
+		if strings.EqualFold(e, toolName) {
 			return true
 		}
 	}

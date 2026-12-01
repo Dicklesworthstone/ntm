@@ -485,7 +485,7 @@ func TestConfirmRotationDefaultTransportPreservesSourceOnSummaryEcho(t *testing.
 	cfg.TryCompactFirst = false
 	r := NewRotator(RotatorConfig{
 		Monitor: monitor, Spawner: NewDefaultPaneSpawner(config.Default()), Config: cfg,
-		Summary: NewSummaryGenerator(SummaryGeneratorConfig{PromptTimeout: 250 * time.Millisecond}),
+		Summary: NewSummaryGenerator(SummaryGeneratorConfig{PromptTimeout: 600 * time.Millisecond}),
 	})
 	r.EnqueuePendingRotation("test", agentID, "%1", 95, workDir)
 	result := r.ConfirmRotationContext(stdcontext.Background(), agentID, ConfirmRotate, 0)

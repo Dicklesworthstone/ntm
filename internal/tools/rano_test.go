@@ -350,7 +350,9 @@ func TestRanoAdapterCheckProcAccess(t *testing.T) {
 // reads it back through the adapter's export path. rano's own export of the
 // same database is the oracle for the count.
 func TestRanoStatsReadInstalledRanoObservation(t *testing.T) {
-	t.Parallel()
+	// Keep serial: rano --once --pid <os.Getpid()> walks /proc/<pid>/fd for this
+	// test process; concurrent tests closing FDs mid-scan trigger rano
+	// observation_errors=1.
 	if _, err := exec.LookPath("rano"); err != nil {
 		t.Skip("rano not installed")
 	}
