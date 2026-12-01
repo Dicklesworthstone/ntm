@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"log"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -285,6 +286,10 @@ func (j *AttentionJournal) Replay(sinceCursor int64, limit int) ([]AttentionEven
 // ReplayRecent returns up to limit newest retained events with cursor >= minCursor,
 // optionally filtered by session, in ascending cursor order.
 func (j *AttentionJournal) ReplayRecent(minCursor int64, limit int, scope AttentionScope) ([]AttentionEvent, int64) {
+	return j.replayRecentMatching(minCursor, limit, scope.Matches)
+}
+
+func (j *AttentionJournal) replayRecentMatching(minCursor int64, limit int, matches func(AttentionEvent) bool) ([]AttentionEvent, int64) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 
@@ -301,7 +306,7 @@ func (j *AttentionJournal) ReplayRecent(minCursor int64, limit int, scope Attent
 		if ev.Cursor < minCursor {
 			break
 		}
-		if !scope.Matches(ev) {
+		if !matches(ev) {
 			continue
 		}
 		events = append(events, cloneAttentionEvent(ev))
@@ -1553,66 +1558,91 @@ func (f *AttentionFeed) ReplayForStream(sinceCursor int64, limit int) ([]Attenti
 // which returns the oldest page from cursor 0, ReplayRecent always returns the
 // latest tail of the feed regardless of total cursor count.
 func (f *AttentionFeed) ReplayRecent(limit int, session string) ([]AttentionEvent, int64, error) {
+	return f.replayRecentMatching(limit, EventsOptions{Session: session})
+}
+
+// replayRecentMatching reads until it finds limit matches after applying
+// operator state, or exhausts the retained feed. The first page's head is
+// the continuation for live polling even when backfill takes several reads.
+func (f *AttentionFeed) replayRecentMatching(limit int, opts EventsOptions) ([]AttentionEvent, int64, error) {
 	if limit <= 0 {
 		limit = 100
 	}
-	session = strings.TrimSpace(session)
-	scope, err := f.Scope(session)
+	scope, err := f.Scope(opts.Session)
 	if err != nil {
 		return nil, 0, err
 	}
-	if f.store != nil {
-		f.appendMu.Lock()
-		defer f.appendMu.Unlock()
-		if f.ephemeralFromCursor.Load() != 0 {
-			return nil, 0, ErrAttentionDurabilityLost
-		}
-		type recentAttentionStore interface {
-			GetRecentAttentionEvents(limit int, sessionName, projectDir string) ([]state.StoredAttentionEvent, error)
-		}
-		window, err := f.store.GetAttentionReplayWindow()
-		if err != nil {
-			return nil, 0, fmt.Errorf("read recent attention replay window from store: %w", err)
-		}
-		var (
-			storedAsc []state.StoredAttentionEvent
-			queryErr  error
-		)
-		if rs, ok := f.store.(recentAttentionStore); ok {
-			storedDesc, err := rs.GetRecentAttentionEvents(limit, session, scope.ProjectDir)
-			queryErr = err
-			if queryErr == nil {
-				for i, j := 0, len(storedDesc)-1; i < j; i, j = i+1, j-1 {
-					storedDesc[i], storedDesc[j] = storedDesc[j], storedDesc[i]
-				}
-				storedAsc = storedDesc
-			}
-		} else {
-			allStored, err := f.store.GetAttentionEventsSince(0, maxInt(window.EventCount, limit))
-			queryErr = err
-			if queryErr == nil {
-				for _, ev := range allStored {
-					if !scope.Matches(attentionEventFromStored(ev)) {
-						continue
-					}
-					storedAsc = append(storedAsc, ev)
-				}
-				if len(storedAsc) > limit {
-					storedAsc = storedAsc[len(storedAsc)-limit:]
-				}
-			}
-		}
-		if queryErr != nil {
-			return nil, 0, fmt.Errorf("replay recent attention events from store: %w", queryErr)
-		}
-		events := f.hydrateStoredAttentionEvents(storedAsc)
-		_, _ = f.store.GCExpiredEvents()
-		return events, maxStoredAttentionCursor(storedAsc, window.NewestCursor), nil
+	matches := robotEventMatcher(opts, scope)
+	if f.store == nil {
+		events, head := f.journal.replayRecentMatching(0, limit, matches)
+		return events, head, nil
 	}
-
-	recent, newestCursor := f.journal.ReplayRecent(0, limit, scope)
-	events := f.hydrateReplayEvents(recent)
-	return events, newestCursor, nil
+	if f.ephemeralFromCursor.Load() != 0 {
+		return nil, 0, ErrAttentionDurabilityLost
+	}
+	window, err := f.store.GetAttentionReplayWindow()
+	if err != nil {
+		return nil, 0, fmt.Errorf("read recent attention replay window from store: %w", err)
+	}
+	type recentPageStore interface {
+		GetRecentAttentionEvents(limit int, sessionName, projectDir string) ([]state.StoredAttentionEvent, error)
+		GetRecentAttentionEventsBefore(beforeCursor int64, limit int, sessionName, projectDir string) ([]state.StoredAttentionEvent, error)
+	}
+	const pageSize = 256
+	head := window.NewestCursor
+	events := make([]AttentionEvent, 0, min(limit, pageSize))
+	if store, ok := f.store.(recentPageStore); ok {
+		pageLimit := min(limit, pageSize)
+		rows, err := store.GetRecentAttentionEvents(pageLimit, scope.Session, scope.ProjectDir)
+		if err != nil {
+			return nil, 0, fmt.Errorf("replay recent attention events from store: %w", err)
+		}
+		if len(rows) > 0 {
+			head = max(head, rows[0].Cursor)
+		}
+		for len(rows) > 0 {
+			for _, event := range f.hydrateStoredAttentionEvents(rows) {
+				if matches(event) {
+					events = append(events, event)
+					if len(events) == limit {
+						break
+					}
+				}
+			}
+			if len(events) == limit || len(rows) < pageLimit {
+				break
+			}
+			pageLimit = pageSize
+			rows, err = store.GetRecentAttentionEventsBefore(rows[len(rows)-1].Cursor, pageLimit, scope.Session, scope.ProjectDir)
+			if err != nil {
+				return nil, 0, fmt.Errorf("replay recent attention events from store: %w", err)
+			}
+		}
+		slices.Reverse(events)
+	} else {
+		// Forward-only stores can compute an exact tail with bounded pages.
+		// Stop at the captured head, even while other writers append.
+		for since := int64(0); since < head; {
+			rows, err := f.store.GetAttentionEventsSince(since, pageSize)
+			if err != nil {
+				return nil, 0, fmt.Errorf("replay recent attention events from store: %w", err)
+			}
+			if len(rows) == 0 {
+				break
+			}
+			for _, event := range f.hydrateStoredAttentionEvents(rows) {
+				if event.Cursor <= head && matches(event) {
+					events = append(events, event)
+				}
+			}
+			if len(events) > limit {
+				events = events[len(events)-limit:]
+			}
+			since = rows[len(rows)-1].Cursor
+		}
+	}
+	_, _ = f.store.GCExpiredEvents()
+	return events, head, nil
 }
 
 // ReplayForIncident returns replayable attention events around an incident's timeline.

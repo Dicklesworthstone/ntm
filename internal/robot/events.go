@@ -182,7 +182,6 @@ func BuildEventsOutput(opts EventsOptions) (EventsOutput, int) {
 		boundedness     *HistoricalBoundedness
 		incidentSummary *SnapshotIncident
 		tailMode        bool
-		tailFetchLimit  int
 	)
 
 	switch {
@@ -281,12 +280,7 @@ func BuildEventsOutput(opts EventsOptions) (EventsOutput, int) {
 		}
 	case opts.Tail && opts.SinceCursor == 0:
 		tailMode = true
-		fetchLimit := limit*4 + 1
-		if fetchLimit > 4001 {
-			fetchLimit = 4001
-		}
-		tailFetchLimit = fetchLimit
-		events, newestCursor, err = feed.ReplayRecent(fetchLimit, opts.Session)
+		events, newestCursor, err = feed.replayRecentMatching(limit+1, opts)
 		if err != nil {
 			return EventsOutput{
 				RobotResponse: NewErrorResponse(err, ErrCodeInternalError, ""),
@@ -323,24 +317,21 @@ func BuildEventsOutput(opts EventsOptions) (EventsOutput, int) {
 
 	// Apply filters
 	opts.Feed = feed
-	filtered, err := filterEventsForRobot(events, opts)
-	if err != nil {
-		return EventsOutput{
-			RobotResponse: NewErrorResponse(err, ErrCodeInternalError, ""),
-			Events:        []AttentionEvent{},
-			NextCursor:    opts.SinceCursor,
-		}, 500
+	filtered := events
+	if !tailMode {
+		filtered, err = filterEventsForRobot(events, opts)
+		if err != nil {
+			return EventsOutput{
+				RobotResponse: NewErrorResponse(err, ErrCodeInternalError, ""),
+				Events:        []AttentionEvent{},
+				NextCursor:    opts.SinceCursor,
+			}, 500
+		}
 	}
 
-	// Determine if there are more events. This must be judged on the replayed
-	// page, not the filtered subset: a page whose every event was filtered out
-	// still means more of the feed remains. In tail mode we over-fetch up to
-	// tailFetchLimit to absorb client-side filters, so hasMore only reflects
-	// hitting that fetch cap or having more matching events than limit.
+	// Forward replay may have another raw page even when filters exclude all
+	// its rows. Tail replay already fetched up to limit+1 matching events.
 	hasMore := len(events) > limit
-	if tailMode {
-		hasMore = len(events) >= tailFetchLimit
-	}
 	if len(filtered) > limit {
 		if tailMode {
 			filtered = filtered[len(filtered)-limit:]
@@ -426,16 +417,6 @@ func filterEventsForRobot(events []AttentionEvent, opts EventsOptions) ([]Attent
 		return events, nil
 	}
 
-	// Resolve profile filters (only if profile specified)
-	var resolved ResolvedFilters
-	if opts.Profile != "" {
-		resolved = ResolveEffectiveFilters(opts.Profile, ProfileFilters{})
-	}
-
-	// Build filter sets for explicit filters (exact match)
-	categorySet := toStringSetForEvents(opts.CategoryFilter)
-	actionabilitySet := toStringSetForEvents(opts.ActionabilityFilter)
-	severitySet := toStringSetForEvents(opts.SeverityFilter)
 	scope := AttentionScope{Session: opts.Session}
 	feed := opts.Feed
 	if feed == nil {
@@ -449,29 +430,34 @@ func filterEventsForRobot(events []AttentionEvent, opts EventsOptions) ([]Attent
 		}
 	}
 
+	matches := robotEventMatcher(opts, scope)
 	filtered := make([]AttentionEvent, 0, len(events))
 	for _, event := range events {
-		// Apply profile filters (minimum thresholds)
-		if opts.Profile != "" && !resolved.MatchesFilters(&event) {
-			continue
+		if matches(event) {
+			filtered = append(filtered, event)
 		}
-
-		// Apply explicit filters (exact match)
-		if len(categorySet) > 0 && !categorySet[string(event.Category)] {
-			continue
-		}
-		if len(actionabilitySet) > 0 && !actionabilitySet[string(event.Actionability)] {
-			continue
-		}
-		if len(severitySet) > 0 && !severitySet[string(event.Severity)] {
-			continue
-		}
-		if !scope.Matches(event) {
-			continue
-		}
-		filtered = append(filtered, event)
 	}
 	return filtered, nil
+}
+
+func robotEventMatcher(opts EventsOptions, scope AttentionScope) func(AttentionEvent) bool {
+	// Resolve profile filters (only if profile specified)
+	var resolved ResolvedFilters
+	if opts.Profile != "" {
+		resolved = ResolveEffectiveFilters(opts.Profile, ProfileFilters{})
+	}
+
+	// Build filter sets for explicit filters (exact match)
+	categorySet := toStringSetForEvents(opts.CategoryFilter)
+	actionabilitySet := toStringSetForEvents(opts.ActionabilityFilter)
+	severitySet := toStringSetForEvents(opts.SeverityFilter)
+	return func(event AttentionEvent) bool {
+		return (opts.Profile == "" || resolved.MatchesFilters(&event)) &&
+			(len(categorySet) == 0 || categorySet[string(event.Category)]) &&
+			(len(actionabilitySet) == 0 || actionabilitySet[string(event.Actionability)]) &&
+			(len(severitySet) == 0 || severitySet[string(event.Severity)]) &&
+			scope.Matches(event)
+	}
 }
 
 // toStringSetForEvents converts a slice of strings to a set (map[string]bool).
