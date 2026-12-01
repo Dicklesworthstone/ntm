@@ -970,7 +970,7 @@ func (s *AgentScorer) checkReservationExclusion(agent *ScoredAgent, prompt strin
 			}
 		}
 		if !heldByAgent {
-			return true, "files mentioned in prompt are reserved by another agent"
+			return true, excludeReasonReservedByAnother
 		}
 	}
 	return false, ""
@@ -1560,6 +1560,13 @@ func (r *Router) Route(agents []ScoredAgent, strategy StrategyName, ctx RoutingC
 	return result
 }
 
+const (
+	excludeReasonPaneDead          = "pane process exited (remain-on-exit)"
+	excludeReasonAgentCLIDead      = "agent CLI exited to a bare shell"
+	excludeReasonReservedByAnother = "files mentioned in prompt are reserved by another agent"
+	excludeReasonContextAbove      = "context usage above threshold"
+)
+
 const maxRelaxedContextUsage = 95.0
 
 func hasHardRoutingBlock(a ScoredAgent) bool {
@@ -1569,7 +1576,8 @@ func hasHardRoutingBlock(a ScoredAgent) bool {
 	if a.State == StateError || a.State == StateGenerating || a.State == StateStalled || a.State == StateWaitingOnJob || a.BackgroundJobCount > 0 {
 		return true
 	}
-	if a.ExcludeReason == "agent CLI exited to a bare shell" {
+	switch a.ExcludeReason {
+	case excludeReasonPaneDead, excludeReasonAgentCLIDead, excludeReasonReservedByAnother:
 		return true
 	}
 	if a.ContextUsage >= maxRelaxedContextUsage {
@@ -1582,14 +1590,14 @@ func canRelaxThinkingAgent(a ScoredAgent) bool {
 	if a.State != StateThinking || !a.Excluded {
 		return false
 	}
-	if a.ExcludeReason == "context usage above threshold" {
+	if a.ExcludeReason == excludeReasonContextAbove {
 		return false
 	}
 	return !hasHardRoutingBlock(a)
 }
 
 func canRelaxSoftContextAgent(a ScoredAgent) bool {
-	if !a.Excluded || a.ExcludeReason != "context usage above threshold" {
+	if !a.Excluded || a.ExcludeReason != excludeReasonContextAbove {
 		return false
 	}
 	if a.State != StateWaiting && a.State != StateThinking {

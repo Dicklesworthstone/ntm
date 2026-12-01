@@ -175,8 +175,14 @@ func TestKillProcessesGracefullyRefusesWithoutFreshEvidence(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("owned process and command fixture requires POSIX")
 	}
+	if !isIsolatedRobotTestChild() {
+		t.Parallel()
+	}
 	for _, mode := range []string{"cancelled", "process-failure", "pane-guard-failure"} {
 		t.Run(mode, func(t *testing.T) {
+			if runIsolatedRobotTest(t) {
+				return
+			}
 			cmd := exec.Command("sleep", "60")
 			if err := cmd.Start(); err != nil {
 				t.Fatal(err)

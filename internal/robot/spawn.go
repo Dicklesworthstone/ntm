@@ -2628,6 +2628,8 @@ func spawnModelHints(cfg *config.Config, opts SpawnOptions) []string {
 		{"oc", opts.OcModel},
 		{"aider", opts.AiderModel},
 		{"cursor", opts.CursorModel},
+		{"windsurf", opts.WindsurfModel},
+		{"ollama", opts.OllamaModel},
 	}
 	if len(opts.PluginAgents) > 0 {
 		pluginNames := make([]string, 0, len(opts.PluginAgents))

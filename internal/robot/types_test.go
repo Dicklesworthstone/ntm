@@ -1070,6 +1070,7 @@ func TestRestartErrorCodes(t *testing.T) {
 }
 
 func TestRobotPrintersDoNotReturnRawEnvelopeEncoder(t *testing.T) {
+	t.Parallel()
 	_, sourceFile, _, ok := runtime.Caller(0)
 	if !ok {
 		t.Fatal("locate robot test source")
@@ -1161,6 +1162,7 @@ func TestRobotPrintersDoNotReturnRawEnvelopeEncoder(t *testing.T) {
 }
 
 func TestRobotSourcesReserveLiteralExitTwoForNotImplemented(t *testing.T) {
+	t.Parallel()
 	_, sourceFile, _, ok := runtime.Caller(0)
 	if !ok {
 		t.Fatal("locate robot test source")

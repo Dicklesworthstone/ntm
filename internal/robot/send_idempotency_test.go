@@ -966,6 +966,7 @@ func TestRequestIdentityPinnedStatusDoesNotSwitchRecords(t *testing.T) {
 }
 
 func TestRequestIdentityWaitKeepsOriginalSession(t *testing.T) {
+	t.Parallel()
 	store := newRequestIdentityScopeStore(t)
 	const id = "wait-scoped"
 	original := claimRequestIdentityScope(t, store, id, "alpha")

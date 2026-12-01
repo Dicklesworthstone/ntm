@@ -55,8 +55,10 @@ func assertDurableCooldownMetadata(t *testing.T, event AttentionEvent, window ti
 }
 
 func TestDurableAttentionCooldownResurfacingMetadata(t *testing.T) {
+	t.Parallel()
 	for _, reopen := range []bool{false, true} {
 		t.Run(fmt.Sprintf("reopen_before_suppression=%t", reopen), func(t *testing.T) {
+			t.Parallel()
 			dbPath := filepath.Join(t.TempDir(), "attention.db")
 			feed, store := openDurableCooldownFeed(t, dbPath)
 			window := 2 * time.Minute
@@ -110,6 +112,7 @@ func TestDurableAttentionCooldownResurfacingMetadata(t *testing.T) {
 }
 
 func TestDurableAttentionCooldownConcurrentIndependentFeeds(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "attention.db")
 	feeds := make([]*AttentionFeed, 4)
 	stores := make([]*state.Store, len(feeds))
@@ -190,6 +193,7 @@ func TestDurableAttentionCooldownConcurrentIndependentFeeds(t *testing.T) {
 }
 
 func TestDurableAttentionCooldownReentrantSubscriber(t *testing.T) {
+	t.Parallel()
 	feed, store := openDurableCooldownFeed(t, filepath.Join(t.TempDir(), "attention.db"))
 	window := 2 * time.Minute
 	at := time.Now().UTC()

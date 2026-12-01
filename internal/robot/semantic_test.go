@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -182,6 +183,7 @@ func TestSemanticNeverFlipsIsWorking(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestGitTokenAttributionPerPane(t *testing.T) {
+	t.Parallel()
 	dir := initTempRepo(t)
 	now := time.Now()
 	tokenA := PaneWorkToken("sess", 0, 1)
@@ -210,6 +212,7 @@ func TestGitTokenAttributionPerPane(t *testing.T) {
 }
 
 func TestGitTokenAttributionPrefixCollision(t *testing.T) {
+	t.Parallel()
 	// Regression for the substring over-match bug: `git --grep` is a CONTAINS
 	// match, so a short pane token ("…/0.1") is a substring of a denser sibling's
 	// ("…/0.10"). The reader must require an EXACT token line; otherwise pane 0.1
@@ -250,6 +253,7 @@ func TestGitTokenAttributionPrefixCollision(t *testing.T) {
 }
 
 func TestGitTokenWindowExcludesStale(t *testing.T) {
+	t.Parallel()
 	dir := initTempRepo(t)
 	now := time.Now()
 	token := PaneWorkToken("sess", 0, 1)
@@ -387,14 +391,14 @@ func commitPlain(t *testing.T, dir, subject string, when time.Time) {
 	commitMsg(t, dir, subject+"\n", when)
 }
 
-var commitSeq int
+var commitSeq atomic.Int64
 
 func commitMsg(t *testing.T, dir, msg string, when time.Time) {
 	t.Helper()
-	commitSeq++
+	seq := commitSeq.Add(1)
 	// Make a unique change so each commit is non-empty.
-	fname := fmt.Sprintf("%s/f%d.txt", dir, commitSeq)
-	if err := os.WriteFile(fname, []byte(fmt.Sprintf("change %d\n", commitSeq)), 0o644); err != nil {
+	fname := fmt.Sprintf("%s/f%d.txt", dir, seq)
+	if err := os.WriteFile(fname, []byte(fmt.Sprintf("change %d\n", seq)), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	runGitInDir(t, dir, nil, "add", "-A")

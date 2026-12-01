@@ -118,48 +118,53 @@ esac
 }
 
 func TestRouteKeepsContextAndExclusionsWithPhysicalPane(t *testing.T) {
-	installRouteIdentityTmux(t)
-	prevProcess, prevCwd, prevPath := transcriptUsageForProcess, transcriptUsageForCwd, paneCurrentPath
-	t.Cleanup(func() {
-		transcriptUsageForProcess, transcriptUsageForCwd, paneCurrentPath = prevProcess, prevCwd, prevPath
-	})
-	paneCurrentPath = func(string) (string, bool) { return "", false }
-	transcriptUsageForCwd = func(string, string) (*ntmctx.TranscriptUsage, bool) { return nil, false }
-	transcriptUsageForProcess = func(_ string, pid int) (*ntmctx.TranscriptUsage, bool) {
-		tokens, ok := map[int]int{1041: 190000, 1051: 10000}[pid]
-		if !ok {
-			return nil, false
-		}
-		return &ntmctx.TranscriptUsage{Tokens: tokens, ContextWindow: 200000, UpdatedAt: time.Now()}, true
+	if !isIsolatedRobotTestChild() {
+		t.Parallel()
 	}
+	if isIsolatedRobotTestChild() {
+		installRouteIdentityTmux(t)
+		prevProcess, prevCwd, prevPath := transcriptUsageForProcess, transcriptUsageForCwd, paneCurrentPath
+		t.Cleanup(func() {
+			transcriptUsageForProcess, transcriptUsageForCwd, paneCurrentPath = prevProcess, prevCwd, prevPath
+		})
+		paneCurrentPath = func(string) (string, bool) { return "", false }
+		transcriptUsageForCwd = func(string, string) (*ntmctx.TranscriptUsage, bool) { return nil, false }
+		transcriptUsageForProcess = func(_ string, pid int) (*ntmctx.TranscriptUsage, bool) {
+			tokens, ok := map[int]int{1041: 190000, 1051: 10000}[pid]
+			if !ok {
+				return nil, false
+			}
+			return &ntmctx.TranscriptUsage{Tokens: tokens, ContextWindow: 200000, UpdatedAt: time.Now()}, true
+		}
 
-	contextOutput, err := GetContext("route-identity", 1000)
-	if err != nil || !contextOutput.Success || len(contextOutput.Agents) != 2 {
-		t.Fatalf("context = %+v, %v; want two agents", contextOutput, err)
-	}
-	for _, agent := range contextOutput.Agents {
-		wantPane, wantUsage := "0.1", 95.0
-		if agent.PaneID == "%51" {
-			wantPane, wantUsage = "1.1", 5
-		} else if agent.PaneID != "%41" {
-			t.Fatalf("context returned unexpected physical identity: %+v", agent)
+		contextOutput, err := GetContext("route-identity", 1000)
+		if err != nil || !contextOutput.Success || len(contextOutput.Agents) != 2 {
+			t.Fatalf("context = %+v, %v; want two agents", contextOutput, err)
 		}
-		if agent.Pane != wantPane || agent.PaneIdx != 1 || agent.UsagePercent != wantUsage || agent.Source != "transcript" {
-			t.Errorf("context agent = %+v, want %s at %.0f%%", agent, wantPane, wantUsage)
+		for _, agent := range contextOutput.Agents {
+			wantPane, wantUsage := "0.1", 95.0
+			if agent.PaneID == "%51" {
+				wantPane, wantUsage = "1.1", 5
+			} else if agent.PaneID != "%41" {
+				t.Fatalf("context returned unexpected physical identity: %+v", agent)
+			}
+			if agent.Pane != wantPane || agent.PaneIdx != 1 || agent.UsagePercent != wantUsage || agent.Source != "transcript" {
+				t.Errorf("context agent = %+v, want %s at %.0f%%", agent, wantPane, wantUsage)
+			}
 		}
-	}
 
-	scored, err := NewAgentScorer(DefaultRoutingConfig()).ScoreAgents("route-identity", "")
-	if err != nil || len(scored) != 2 {
-		t.Fatalf("scored agents = %+v, %v; want both physical panes", scored, err)
-	}
-	for _, agent := range scored {
-		wantUsage, wantExcluded := 95.0, true
-		if agent.PaneID == "%51" {
-			wantUsage, wantExcluded = 5, false
+		scored, err := NewAgentScorer(DefaultRoutingConfig()).ScoreAgents("route-identity", "")
+		if err != nil || len(scored) != 2 {
+			t.Fatalf("scored agents = %+v, %v; want both physical panes", scored, err)
 		}
-		if agent.ContextUsage != wantUsage || agent.Excluded != wantExcluded {
-			t.Errorf("scored agent = %+v, want context %.0f%% excluded=%t", agent, wantUsage, wantExcluded)
+		for _, agent := range scored {
+			wantUsage, wantExcluded := 95.0, true
+			if agent.PaneID == "%51" {
+				wantUsage, wantExcluded = 5, false
+			}
+			if agent.ContextUsage != wantUsage || agent.Excluded != wantExcluded {
+				t.Errorf("scored agent = %+v, want context %.0f%% excluded=%t", agent, wantUsage, wantExcluded)
+			}
 		}
 	}
 
@@ -180,6 +185,9 @@ func TestRouteKeepsContextAndExclusionsWithPhysicalPane(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			if runIsolatedRobotTest(t) {
+				return
+			}
 			cfg := config.Default()
 			cfg.Routing.ExcludeContextAbove = tt.threshold
 			opts := RouteOptions{
@@ -1110,6 +1118,9 @@ esac
 func TestGetRoute_RelaxPersistsEvidenceLedger(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("tmux fixture requires /bin/sh")
+	}
+	if runIsolatedRobotTest(t) {
+		return
 	}
 	hermeticGlobalConfig(t)
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())

@@ -116,8 +116,14 @@ func TestGetSendRequestGuardChecksInjectedPayload(t *testing.T) {
 }
 
 func TestGetSendCASSSelectedPaneCapacity(t *testing.T) {
+	if !isIsolatedRobotTestChild() {
+		t.Parallel()
+	}
 	for _, mode := range []string{"cool-selected", "hot-selected", "shared-broadcast", "excluded-hot", "explicit-stricter-usage"} {
 		t.Run(mode, func(t *testing.T) {
+			if runIsolatedRobotTest(t) {
+				return
+			}
 			root, opts := cassCapacitySendFixture(t, false)
 			wantDelivered, skipped := 1, ""
 			switch mode {

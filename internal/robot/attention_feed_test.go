@@ -2309,15 +2309,10 @@ func normalizedAttentionFixture(at time.Time, bead string, pending int) *adapter
 }
 
 func TestNormalizedAttentionObservationSurvivesRestartAndCooldown(t *testing.T) {
+	t.Parallel()
 	project, dbPath := t.TempDir(), filepath.Join(t.TempDir(), "attention.db")
 	openFeed := func() (*AttentionFeed, *state.Store) {
-		store, err := state.Open(dbPath)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := store.Migrate(); err != nil {
-			t.Fatal(err)
-		}
+		store := openFastRobotStateStore(t, dbPath)
 		feed := NewAttentionFeed(AttentionFeedConfig{JournalSize: 100, RetentionPeriod: time.Hour}, WithAttentionStore(store))
 		t.Cleanup(func() { feed.Stop(); _ = store.Close() })
 		return feed, store
@@ -2397,18 +2392,12 @@ func TestNormalizedAttentionObservationReactivationAndJournalGC(t *testing.T) {
 }
 
 func TestNormalizedAttentionConcurrentPublishersAndProjectIsolation(t *testing.T) {
+	t.Parallel()
 	project, dbPath := t.TempDir(), filepath.Join(t.TempDir(), "attention.db")
 	stores := make([]*state.Store, 4)
 	feeds := make([]*AttentionFeed, len(stores))
 	for i := range stores {
-		var err error
-		stores[i], err = state.Open(dbPath)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := stores[i].Migrate(); err != nil {
-			t.Fatal(err)
-		}
+		stores[i] = openFastRobotStateStore(t, dbPath)
 		feeds[i] = NewAttentionFeed(AttentionFeedConfig{JournalSize: 100, RetentionPeriod: time.Hour}, WithAttentionStore(stores[i]))
 		feed, store := feeds[i], stores[i]
 		t.Cleanup(func() { feed.Stop(); _ = store.Close() })

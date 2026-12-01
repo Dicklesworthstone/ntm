@@ -269,6 +269,9 @@ func TestGetSpawnConcurrentAdmissionWaiterCannotSpendLastSlot(t *testing.T) {
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		t.Skip("real cross-process admission is supported on Linux and macOS only")
 	}
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	isolateSpawnAdmissionTest(t)
 	var running, reads atomic.Int32
 	entered := make(chan struct{})

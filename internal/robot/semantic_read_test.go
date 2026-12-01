@@ -60,6 +60,9 @@ func TestSemanticCommandTimeoutAndInheritedPipes(t *testing.T) {
 }
 
 func TestSemanticContextCollectorPreservesPartialProgress(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	dir := installSemanticSchemaCommands(t)
 	t.Setenv("NTM_TEST_BR_JSON", `[{"status":"in_progress","updated_at":"2026-09-17T11:59:00Z"}]`)
 	if err := os.WriteFile(filepath.Join(dir, "git"), []byte("#!/bin/sh\nsleep 2\n"), 0o755); err != nil {
@@ -79,6 +82,7 @@ func TestSemanticContextCollectorPreservesPartialProgress(t *testing.T) {
 }
 
 func TestSemanticCommandRejectsOversizedOutput(t *testing.T) {
+	t.Parallel()
 	if _, err := os.Stat("/bin/sh"); err != nil {
 		t.Skip("subprocess fixture requires /bin/sh")
 	}

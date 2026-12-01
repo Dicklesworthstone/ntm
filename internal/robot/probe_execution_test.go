@@ -233,6 +233,9 @@ func TestProbeExecutionTransportFailuresNeverEscalate(t *testing.T) {
 }
 
 func TestProbeExecutionAggressiveTimeoutReportsActualMethod(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	client := newProbeExecutionClient(t, executionPane("%9", 0))
 	interrupted := false
 	client.send = func(_, text string) error { interrupted = interrupted || text == "C-c"; return nil }

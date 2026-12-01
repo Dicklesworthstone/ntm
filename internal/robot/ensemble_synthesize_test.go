@@ -14,6 +14,9 @@ import (
 )
 
 func TestGetEnsembleSynthesize_ValidationAndMissingSession(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	t.Setenv("NTM_CONFIG", "")
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
@@ -64,6 +67,9 @@ func TestGetEnsembleSynthesize_ValidationAndMissingSession(t *testing.T) {
 }
 
 func TestGetEnsembleSynthesize_ForceAndOutputPersistence(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	t.Setenv("NTM_CONFIG", "")
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())

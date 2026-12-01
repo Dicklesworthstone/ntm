@@ -213,6 +213,9 @@ func TestRobotSpawnORI_PersonaPromptCannotBeSilentlyDropped(t *testing.T) {
 }
 
 func TestRobotSpawnORI_WorktreesHooksAndGeminiSetupParity(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))

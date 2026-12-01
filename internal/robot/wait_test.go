@@ -99,6 +99,9 @@ func TestWaitForPollOrCancellationInterruptsPendingPoll(t *testing.T) {
 }
 
 func TestGetWaitCancelTargetsOnlyActiveHandle(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	t.Setenv("NTM_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
 	store := openFastRobotStateStore(t, "")
 	t.Cleanup(func() { _ = store.Close() })

@@ -59,6 +59,11 @@ type SupportBundleOptions struct {
 	// Encryption applies the operator-selected encryption policy. Robot and
 	// HTTP exports do not permit a plaintext downgrade of an enabled policy.
 	Encryption *config.EncryptionConfig
+
+	// RedactionConfig supplies optional base redaction rules (ExtraPatterns,
+	// Allowlist, DisabledCategories, and default Mode) before applying
+	// RedactMode/NoRedact overrides.
+	RedactionConfig *redaction.Config
 }
 
 // SupportBundleOutput represents the output for --robot-support-bundle.
@@ -156,23 +161,42 @@ func GenerateSupportBundle(opts SupportBundleOptions) (*SupportBundleOutput, err
 		sinceTime = &t
 	}
 
-	// Determine redaction mode
+	// Determine redaction mode and rules
 	redactConfig := redaction.DefaultConfig()
+	if opts.RedactionConfig != nil {
+		redactConfig = *opts.RedactionConfig
+		if len(opts.RedactionConfig.ExtraPatterns) > 0 {
+			redactConfig.ExtraPatterns = make(map[redaction.Category][]string, len(opts.RedactionConfig.ExtraPatterns))
+			for cat, pats := range opts.RedactionConfig.ExtraPatterns {
+				redactConfig.ExtraPatterns[cat] = append([]string(nil), pats...)
+			}
+		}
+		if len(opts.RedactionConfig.Allowlist) > 0 {
+			redactConfig.Allowlist = append([]string(nil), opts.RedactionConfig.Allowlist...)
+		}
+		if len(opts.RedactionConfig.DisabledCategories) > 0 {
+			redactConfig.DisabledCategories = append([]redaction.Category(nil), opts.RedactionConfig.DisabledCategories...)
+		}
+	}
 	if opts.NoRedact {
 		redactConfig.Mode = redaction.ModeOff
 	} else {
 		switch opts.RedactMode {
 		case "warn":
 			redactConfig.Mode = redaction.ModeWarn
-		case "redact", "":
+		case "redact":
 			redactConfig.Mode = redaction.ModeRedact
+		case "":
+			if redactConfig.Mode == "" {
+				redactConfig.Mode = redaction.ModeRedact
+			}
 		case "block":
 			redactConfig.Mode = redaction.ModeBlock
 		case "off":
 			redactConfig.Mode = redaction.ModeOff
 		default:
 			output.RobotResponse = NewErrorResponse(
-				nil,
+				fmt.Errorf("invalid redact mode %q", opts.RedactMode),
 				ErrCodeInvalidFlag,
 				"Invalid --bundle-redact mode: use warn, redact, block, or off",
 			)

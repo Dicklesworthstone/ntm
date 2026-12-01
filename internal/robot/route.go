@@ -564,17 +564,20 @@ func PrintRoute(opts RouteOptions) int {
 // delivery layer refuses it outright (PANE_AGENT_DEAD), so recommending it
 // would hand the caller a send that cannot succeed (bd-fresh-eyes-audit .8).
 func excludeRouteAgent(scorer *AgentScorer, agent *ScoredAgent, pane tmux.Pane, prompt string) (bool, string) {
+	// Evaluate non-relaxable pane and reservation blocks before soft scorer
+	// exclusions (such as context usage) so RouteWithRelaxation cannot clear a
+	// soft exclusion and route into a dead pane, bare shell, or reserved files.
 	if pane.Dead {
-		return true, "pane process exited (remain-on-exit)"
+		return true, excludeReasonPaneDead
 	}
-	if excluded, reason := scorer.checkExclusion(agent); excluded {
-		return true, reason
+	if pane.AgentCLIDead() {
+		return true, excludeReasonAgentCLIDead
 	}
 	if excluded, reason := scorer.checkReservationExclusion(agent, prompt); excluded {
 		return true, reason
 	}
-	if pane.AgentCLIDead() {
-		return true, "agent CLI exited to a bare shell"
+	if excluded, reason := scorer.checkExclusion(agent); excluded {
+		return true, reason
 	}
 	return false, ""
 }

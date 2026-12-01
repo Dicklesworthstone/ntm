@@ -436,6 +436,8 @@ func detectAgentType(title string) string {
 		return "gemini"
 	case strings.Contains(titleLower, "antigravity"):
 		return "antigravity"
+	case strings.Contains(titleLower, "grok"):
+		return "grok"
 	case strings.Contains(titleLower, "cursor"):
 		return "cursor"
 	case strings.Contains(titleLower, "windsurf"):

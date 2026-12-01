@@ -733,6 +733,9 @@ func bulkTestDeliverer(t *testing.T, deliver func(dispatchsvc.Delivery) error) d
 }
 
 func TestBulkAssignSequentialDeliveryOrdering(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	allocation := `{"2":"bd-2","1":"bd-1"}`
 	panes := mockPanes("proj", []int{1, 2})
 	callOrder := []string{}
@@ -864,6 +867,9 @@ func TestPlanBulkAssignFromAllocationRejectsDuplicateBeadAcrossPanes(t *testing.
 }
 
 func TestBulkAssignStaggerOnlyPacesBetweenAtomicDispatchAttempts(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	panes := mockPanes("proj", []int{1, 2})
 	plan := allocateBulkAssignBeads(panes, []bulkBead{{ID: "bd-1", Title: "One"}, {ID: "bd-2", Title: "Two"}})
 	var events []string
@@ -888,6 +894,9 @@ func TestBulkAssignStaggerOnlyPacesBetweenAtomicDispatchAttempts(t *testing.T) {
 }
 
 func TestBulkAssignSequentialCancellationStopsLaterClaimAndDispatch(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	panes := mockPanes("proj", []int{1, 2})
 	plan := allocateBulkAssignBeads(panes, []bulkBead{{ID: "bd-1", Title: "One"}, {ID: "bd-2", Title: "Two"}})
 	ctx, cancel := context.WithCancel(t.Context())
@@ -1018,6 +1027,9 @@ func TestBulkAssignCancellationPropagatesToLiveProjectLookup(t *testing.T) {
 }
 
 func TestBulkAssignParallelCancellationJoinsAllWorkers(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	panes := mockPanes("proj", []int{1, 2})
 	plan := allocateBulkAssignBeads(panes, []bulkBead{{ID: "bd-1", Title: "One"}, {ID: "bd-2", Title: "Two"}})
 	ctx, cancel := context.WithCancel(t.Context())
@@ -1065,6 +1077,9 @@ func TestBulkAssignParallelCancellationJoinsAllWorkers(t *testing.T) {
 }
 
 func TestBulkAssignUsesPaneTargetWhenAvailable(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	panes, err := filterBulkAssignPanes([]tmux.Pane{
 		{ID: "%11", Index: 1, Title: "proj__cc_1"},
 	}, nil)
@@ -1091,6 +1106,9 @@ func TestBulkAssignUsesPaneTargetWhenAvailable(t *testing.T) {
 }
 
 func TestBulkAssignUsesAgentAwareCanonicalDelivery(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	panes := []bulkPane{
 		{Ref: tmux.PaneRef{ID: "%21", WindowIndex: 0, PaneIndex: 1}, AgentType: "codex"},
 	}
@@ -1121,6 +1139,9 @@ func TestBulkAssignUsesAgentAwareCanonicalDelivery(t *testing.T) {
 }
 
 func TestBulkAssignCanonicalDelivererSubmitsPrompt(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	panes := []bulkPane{
 		{Ref: tmux.PaneRef{ID: "%31", WindowIndex: 0, PaneIndex: 1}, AgentType: "codex"},
 	}
@@ -1159,6 +1180,9 @@ func TestBulkAssignCanonicalDelivererSubmitsPrompt(t *testing.T) {
 }
 
 func TestBulkAssignFailedDelivery(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	panes := mockPanes("proj", []int{1, 2})
 	beads := []bulkBead{{ID: "bd-1", Title: "Title1"}, {ID: "bd-2", Title: "Title2"}}
 	plan := allocateBulkAssignBeads(panes, beads)
@@ -1215,6 +1239,9 @@ func TestBulkAssignDryRunSkipsPromptSend(t *testing.T) {
 }
 
 func TestBulkAssignAtomicOrderAndDurableReplay(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	t.Setenv("HOME", t.TempDir())
 	store := assignment.NewStore("bulk-atomic")
 	plan := allocateBulkAssignBeads(
@@ -1386,6 +1413,9 @@ func TestRobotAtomicStaleEligibilityRejectsGateBeforeLedgerOrExternalMutation(t 
 }
 
 func TestBulkAssignStalePlanUsesGuardedStaleClaimer(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	panes := []bulkPane{{Ref: tmux.PaneRef{ID: "%22", WindowIndex: 0, PaneIndex: 1}, AgentType: "codex"}}
 	plan := allocateBulkAssignBeads(panes, []bulkBead{{
 		ID: "bd-stale-adopt", Title: "Adopt abandoned work", Source: bulkSourceStale,
@@ -1496,6 +1526,9 @@ func TestRobotAtomicPaneDispatchRevalidatesFreshIdleBeforeActuation(t *testing.T
 }
 
 func TestRobotAtomicPaneDispatchPreservesDurableRetrySafety(t *testing.T) {
+	if !isIsolatedRobotTestChild() {
+		t.Parallel()
+	}
 	tests := []struct {
 		name      string
 		failure   error
@@ -1515,6 +1548,9 @@ func TestRobotAtomicPaneDispatchPreservesDurableRetrySafety(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
+			if runIsolatedRobotTest(t) {
+				return
+			}
 			t.Setenv("HOME", t.TempDir())
 			const session = "robot-dispatch-recovery"
 			pane := tmux.Pane{ID: "%31", WindowIndex: 0, Index: 1, Type: tmux.AgentCodex}
@@ -1707,6 +1743,9 @@ func TestRobotAtomicReplayMatchesRawIntentAgainstRedactedDurablePrompt(t *testin
 }
 
 func TestBulkDurableSentReplayIgnoresCurrentPolicyAndExternalServices(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	t.Setenv("HOME", t.TempDir())
 	const session = "sent-replay"
 	recovery := &assignment.Assignment{
@@ -1748,6 +1787,9 @@ func TestBulkDurableSentReplayIgnoresCurrentPolicyAndExternalServices(t *testing
 }
 
 func TestBulkDurableSentReplayCoexistsWithFreshPlanOutcomes(t *testing.T) {
+	if !isIsolatedRobotTestChild() {
+		t.Parallel()
+	}
 	tests := []struct {
 		name            string
 		freshOutcome    string
@@ -1776,6 +1818,9 @@ func TestBulkDurableSentReplayCoexistsWithFreshPlanOutcomes(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
+			if runIsolatedRobotTest(t) {
+				return
+			}
 			t.Setenv("HOME", t.TempDir())
 			const session = "mixed-sent-replay"
 			recovery := &assignment.Assignment{
@@ -1867,6 +1912,9 @@ func TestBulkDurableSentReplayCoexistsWithFreshPlanOutcomes(t *testing.T) {
 }
 
 func TestBulkDurableSentReplayRejectsChangedGenerationAfterPlanning(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	t.Setenv("HOME", t.TempDir())
 	const session = "sent-replay-generation-change"
 	const beadID = "bd-sent-replay-generation-change"
@@ -1910,6 +1958,9 @@ func TestBulkDurableSentReplayRejectsChangedGenerationAfterPlanning(t *testing.T
 }
 
 func TestBulkPendingRecoveryReusesValidReservationWithoutAgentMail(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	t.Setenv("HOME", t.TempDir())
 	const session = "bulk-valid-reservation-recovery"
 	const beadID = "bd-valid-reservation-recovery"
@@ -2830,6 +2881,9 @@ func TestBulkAssignTargetProjectCustomGateOverridesCallerCWD(t *testing.T) {
 }
 
 func TestBulkAssignVerifiedActionableSetRemovesOverlappingTriageCandidates(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	t.Setenv("HOME", t.TempDir())
 	const (
 		gatedID = "bd-overlap-gated"
@@ -2985,6 +3039,9 @@ func TestBulkAssignRejectsLiveSessionWithMultipleProjectRoots(t *testing.T) {
 }
 
 func TestBulkAssignUsesAuthoritativeSessionProjectForActuation(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	t.Setenv("HOME", t.TempDir())
 	authoritative := t.TempDir()
 	wrongCWD := t.TempDir()
@@ -3852,7 +3909,13 @@ func threeWayBulkAssign(t *testing.T, project, projectPolicy string) (*BulkAssig
 // committed tracker, an out-of-date br/bv view of it, and a concurrent
 // tracker write, through the bulk assignment dispatch surface.
 func TestBulkAssignThreeWayWorkSource(t *testing.T) {
+	if !isIsolatedRobotTestChild() {
+		t.Parallel()
+	}
 	t.Run("matching source dispatches only the eligible bead", func(t *testing.T) {
+		if runIsolatedRobotTest(t) {
+			return
+		}
 		project, jsonl, _ := newThreeWayWorkProject(t, threeWayCanonicalRows, false)
 		before, err := os.ReadFile(jsonl)
 		if err != nil {
@@ -3878,6 +3941,9 @@ func TestBulkAssignThreeWayWorkSource(t *testing.T) {
 	})
 
 	t.Run("tracker drift during collection stops dispatch with a receipt", func(t *testing.T) {
+		if runIsolatedRobotTest(t) {
+			return
+		}
 		project, jsonl, head := newThreeWayWorkProject(t, threeWayCanonicalRows, true)
 		committed, err := os.ReadFile(jsonl)
 		if err != nil {
@@ -3908,6 +3974,9 @@ func TestBulkAssignThreeWayWorkSource(t *testing.T) {
 	})
 
 	t.Run("all-excluded tracker is a drained queue with no side effects", func(t *testing.T) {
+		if runIsolatedRobotTest(t) {
+			return
+		}
 		project, _, _ := newThreeWayWorkProject(t, threeWayCanonicalRows[1:], false)
 		output, claimed, sent, reservations := threeWayBulkAssign(t, project, "")
 		if !output.Success || len(output.Assignments) != 0 || len(output.UnassignedBeads) != 0 {
@@ -3921,6 +3990,9 @@ func TestBulkAssignThreeWayWorkSource(t *testing.T) {
 	// [assign.work_source] in the project's .ntm/config.toml, through the
 	// production policy loader (bd-3vgvw).
 	t.Run("project program scope excludes the otherwise eligible bead", func(t *testing.T) {
+		if runIsolatedRobotTest(t) {
+			return
+		}
 		project, _, _ := newThreeWayWorkProject(t, threeWayCanonicalRows, false)
 		output, claimed, sent, reservations := threeWayBulkAssign(t, project, "[assign.work_source]\nprogram_labels = [\"program:lms\"]\n")
 		if !output.Success || len(output.Assignments) != 0 || len(claimed) != 0 || len(sent) != 0 || reservations != 0 {
@@ -3929,6 +4001,9 @@ func TestBulkAssignThreeWayWorkSource(t *testing.T) {
 	})
 
 	t.Run("project require_clean refuses a dirty checkout", func(t *testing.T) {
+		if runIsolatedRobotTest(t) {
+			return
+		}
 		project, _, _ := newThreeWayWorkProject(t, threeWayCanonicalRows, false)
 		if err := os.WriteFile(filepath.Join(project, "wip.txt"), []byte("uncommitted\n"), 0o600); err != nil {
 			t.Fatal(err)
@@ -4130,6 +4205,9 @@ func ownedOutputsDescription(owned ...string) string {
 // the bead exactly as `ntm assign` discovers it, claims before it reserves,
 // reserves before it dispatches, and reports the scope in assignments[].
 func TestBulkAssignReservesDiscoveredBeadPathsByDefault(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	owned := []string{"internal/api/server.go", "internal/api/server_test.go"}
 	h := newBulkReservationHarness(t, "bulk-discover", &bv.BeadAssignmentDetails{
 		ID: "bd-api", Title: "Harden the API server", Status: "open", Description: ownedOutputsDescription(owned...),
@@ -4188,6 +4266,9 @@ func TestBulkAssignReservesDiscoveredBeadPathsByDefault(t *testing.T) {
 // Explicit --reservation-paths replace discovery, as `ntm assign` callers
 // that name their own surface expect.
 func TestBulkAssignExplicitReservationPathsWinOverDiscovery(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	h := newBulkReservationHarness(t, "bulk-explicit", &bv.BeadAssignmentDetails{
 		ID: "bd-explicit", Title: "Fix internal/old/title.go", Status: "open", Description: ownedOutputsDescription("internal/discovered/file.go"),
 	})
@@ -4211,6 +4292,9 @@ func TestBulkAssignExplicitReservationPathsWinOverDiscovery(t *testing.T) {
 // --reserve-files=false opts out exactly as it does for `ntm assign`:
 // nothing is reserved and Agent Mail is never contacted.
 func TestBulkAssignReserveFilesFalseReservesNothing(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	h := newBulkReservationHarness(t, "bulk-optout", &bv.BeadAssignmentDetails{
 		ID: "bd-optout", Title: "Think about architecture", Status: "open", Description: "No files named here.",
 	})
@@ -4293,6 +4377,9 @@ func TestBulkAssignRefusesUnclaimedWhenAgentMailIsUnavailable(t *testing.T) {
 // same file, assigned to two agents in one robot run. The second agent cannot
 // take the lock, so it is never dispatched onto a file the first one holds.
 func TestBulkAssignOverlappingBeadsCannotBothHoldTheirFiles(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	shared := "internal/shared/state.go"
 	h := newBulkReservationHarness(t, "bulk-overlap",
 		&bv.BeadAssignmentDetails{ID: "bd-first", Title: "Refactor state", Status: "open", Description: ownedOutputsDescription(shared)},
@@ -4368,6 +4455,9 @@ func TestBulkAssignReservationReportRedactsLedgerPaths(t *testing.T) {
 // recorded with discovery and no input paths reserves the bead's discovered
 // scope at recovery time, whatever the current --reserve-files says.
 func TestBulkAssignRecoveryReplaysRecordedReservationDiscovery(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	owned := []string{"internal/api/server.go"}
 	const beadID = "bd-recover"
 	const actor = "Agent1/ntm-recover-key"
@@ -4811,7 +4901,7 @@ func TestBulkAssignImpactAndBalancedKeepDistinctRankingContracts(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		strategy string
-		want []string
+		want     []string
 	}{
 		{"impact", []string{"high", "low", "ready-a", "ready-b"}},
 		{"balanced", []string{"high", "stale", "low", "ready-a", "ready-b"}},

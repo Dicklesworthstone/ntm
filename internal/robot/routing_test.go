@@ -2397,3 +2397,106 @@ func TestAgentScorer_RespectReservationsAndReservationBonusFallback(t *testing.T
 		t.Fatalf("expired reservation must not exclude non-holder, got excluded=true reason=%q", reason)
 	}
 }
+
+func TestRouteRelaxationNeverBypassesDeadOrReservedHardBlocks(t *testing.T) {
+	t.Parallel()
+
+	cfg := DefaultRoutingConfig()
+	cfg.ExcludeContextAbove = 80.0
+	cfg.AgentMail.Enabled = true
+	cfg.AgentMail.RespectReservations = true
+	scorer := NewAgentScorer(cfg)
+	cache := NewReservationCache(nil, "/tmp/proj", time.Minute)
+	cache.reservations = []agentmail.FileReservation{
+		{PathPattern: "internal/robot/routing.go", AgentName: "GreenCastle", Exclusive: true, ExpiresTS: agentmail.FlexTime{Time: time.Now().Add(time.Hour)}},
+	}
+	cache.lastFetch = time.Now()
+	scorer.SetReservationCache(cache)
+	scorer.MapPaneToAgent("%2", "BlueLake")
+
+	prompt := "Edit internal/robot/routing.go"
+	cases := []struct {
+		name       string
+		agent      ScoredAgent
+		pane       tmux.Pane
+		wantReason string
+	}{
+		{
+			name: "soft context plus dead pane remains hard-blocked",
+			agent: ScoredAgent{
+				PaneID: "%1", State: StateWaiting, ContextUsage: 85.0,
+			},
+			pane:       tmux.Pane{ID: "%1", Dead: true},
+			wantReason: excludeReasonPaneDead,
+		},
+		{
+			name: "soft context plus exited agent CLI remains hard-blocked",
+			agent: ScoredAgent{
+				PaneID: "%3", State: StateWaiting, ContextUsage: 85.0,
+			},
+			pane:       tmux.Pane{ID: "%3", Type: tmux.AgentClaude, Command: "bash"},
+			wantReason: excludeReasonAgentCLIDead,
+		},
+		{
+			name: "soft context plus active reservation conflict remains hard-blocked",
+			agent: ScoredAgent{
+				PaneID: "%2", State: StateWaiting, ContextUsage: 85.0,
+			},
+			pane:       tmux.Pane{ID: "%2", Type: tmux.AgentClaude, Command: "claude"},
+			wantReason: excludeReasonReservedByAnother,
+		},
+		{
+			name: "thinking agent with reservation conflict remains hard-blocked",
+			agent: ScoredAgent{
+				PaneID: "%2", State: StateThinking, ContextUsage: 40.0,
+			},
+			pane:       tmux.Pane{ID: "%2", Type: tmux.AgentClaude, Command: "claude"},
+			wantReason: excludeReasonReservedByAnother,
+		},
+		{
+			name: "thinking agent with dead pane remains hard-blocked",
+			agent: ScoredAgent{
+				PaneID: "%1", State: StateThinking, ContextUsage: 40.0,
+			},
+			pane:       tmux.Pane{ID: "%1", Dead: true},
+			wantReason: excludeReasonPaneDead,
+		},
+	}
+
+	router := NewRouter()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a := tc.agent
+			excluded, reason := excludeRouteAgent(scorer, &a, tc.pane, prompt)
+			if !excluded || reason != tc.wantReason {
+				t.Fatalf("excludeRouteAgent() = (%v, %q), want (true, %q)", excluded, reason, tc.wantReason)
+			}
+			a.Excluded = excluded
+			a.ExcludeReason = reason
+			res := router.RouteWithRelaxation([]ScoredAgent{a}, StrategyLeastLoaded, RoutingContext{Prompt: prompt})
+			if res.Selected != nil {
+				t.Fatalf("RouteWithRelaxation unexpectedly selected hard-blocked pane %+v (reason=%q)", res.Selected, res.Reason)
+			}
+		})
+	}
+}
+
+func TestRobotPreparedDispatchPromotesTitleOnlyGrokAndGrokDetection(t *testing.T) {
+	t.Parallel()
+
+	allPanes := []tmux.Pane{
+		{ID: "%1", Index: 1, Title: "proj__cc_1", Type: tmux.AgentUnknown},
+		{ID: "%2", Index: 2, Title: "proj__cod_2", Type: tmux.AgentUnknown},
+		{ID: "%3", Index: 3, Title: "proj__gmi_3", Type: tmux.AgentUnknown},
+		{ID: "%4", Index: 4, Title: "custom-grok-worker", Type: tmux.AgentUnknown},
+	}
+	req := robotPreparedDispatchRequest(allPanes, allPanes, SendOptions{Session: "proj"}, "hello", true)
+	// Core harnesses keep AgentUnknown on planningPanes (matching TestRobotDispatchServiceAdapterParity;
+	// dispatchsvc resolves them from Title), while custom-titled grok promotes to AgentGrok.
+	if req.Panes[3].Type != tmux.AgentGrok {
+		t.Fatalf("planningPanes[3].Type = %q, want %q", req.Panes[3].Type, tmux.AgentGrok)
+	}
+	if got := detectAgentType("my-grok-pane"); got != "grok" {
+		t.Fatalf("detectAgentType(my-grok-pane) = %q, want grok", got)
+	}
+}

@@ -81,6 +81,9 @@ func TestProductivityCancellationCannotBecomeConvergence(t *testing.T) {
 }
 
 func TestProductivityLiveCollectorDoesNotMultiplyTimeoutByPaneCount(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	dir := installSemanticSchemaCommands(t)
 	t.Setenv("NTM_TEST_BR_JSON", `[]`)
 	t.Setenv("NTM_TEST_GIT_STARTS", filepath.Join(dir, "git-starts"))

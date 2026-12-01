@@ -173,6 +173,9 @@ func TestProjectionStatusStaleRowsFallsBackWhenTmuxCheckFails(t *testing.T) {
 }
 
 func TestProjectionStatusGenuinelyIdleServed(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	store := newProjectionTestStore(t)
 
 	withProjectionLiveSessions(t, func() ([]tmux.Session, error) {
@@ -189,6 +192,9 @@ func TestProjectionStatusGenuinelyIdleServed(t *testing.T) {
 }
 
 func TestProjectionStatusFreshRowsServedWithoutLiveCheck(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	store := newProjectionTestStore(t)
 	upsertProjectionSession(t, store, "alpha", time.Now().UTC().Add(time.Hour))
 

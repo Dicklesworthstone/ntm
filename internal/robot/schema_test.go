@@ -302,6 +302,7 @@ func TestGetSchema_SingleType(t *testing.T) {
 }
 
 func TestGetSchema_AllTypes(t *testing.T) {
+	t.Parallel()
 	output, err := GetSchema("all")
 	if err != nil {
 		t.Fatalf("GetSchema: %v", err)
@@ -440,6 +441,7 @@ func TestHumanizeRobotRegistryName_PreservesCommonInitialisms(t *testing.T) {
 // =============================================================================
 
 func TestSchemaCommand_AllEntriesGenerateValidSchemas(t *testing.T) {
+	t.Parallel()
 	for name, typ := range SchemaCommand {
 		t.Run(name, func(t *testing.T) {
 			schema := generateSchema(typ, name)

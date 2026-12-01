@@ -24,14 +24,7 @@ func writeAttentionTracker(t *testing.T, project, records string) {
 
 func openTrackerAttentionFeed(t *testing.T, path string) (*AttentionFeed, *state.Store) {
 	t.Helper()
-	store, err := state.Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := store.Migrate(); err != nil {
-		_ = store.Close()
-		t.Fatal(err)
-	}
+	store := openFastRobotStateStore(t, path)
 	feed := NewAttentionFeed(AttentionFeedConfig{JournalSize: 100, RetentionPeriod: time.Hour}, WithAttentionStore(store))
 	t.Cleanup(func() {
 		feed.Stop()
@@ -41,6 +34,7 @@ func openTrackerAttentionFeed(t *testing.T, path string) (*AttentionFeed, *state
 }
 
 func TestTrackerAttentionPublishesHandoffsCommentsAndUnassignedCloses(t *testing.T) {
+	t.Parallel()
 	project := t.TempDir()
 	feed, store := openTrackerAttentionFeed(t, filepath.Join(t.TempDir(), "state.db"))
 	// No assignment.Store entry exists for this self-picked bead.
@@ -96,6 +90,7 @@ func TestTrackerAttentionPublishesHandoffsCommentsAndUnassignedCloses(t *testing
 }
 
 func TestTrackerAttentionRestartAndUnchangedCommentsStayQuiet(t *testing.T) {
+	t.Parallel()
 	project := t.TempDir()
 	path := filepath.Join(t.TempDir(), "state.db")
 	feed, _ := openTrackerAttentionFeed(t, path)
@@ -134,6 +129,7 @@ func TestTrackerAttentionRestartAndUnchangedCommentsStayQuiet(t *testing.T) {
 }
 
 func TestTrackerAttentionMalformedReadDoesNotConsumeLaterChange(t *testing.T) {
+	t.Parallel()
 	project := t.TempDir()
 	feed, _ := openTrackerAttentionFeed(t, filepath.Join(t.TempDir(), "state.db"))
 	writeAttentionTracker(t, project, `{"id":"review","status":"in_progress"}`)
@@ -155,6 +151,7 @@ func TestTrackerAttentionMalformedReadDoesNotConsumeLaterChange(t *testing.T) {
 }
 
 func TestTrackerAttentionProjectsAreIndependentAndTextIsRedacted(t *testing.T) {
+	t.Parallel()
 	feed, store := openTrackerAttentionFeed(t, filepath.Join(t.TempDir(), "state.db"))
 	projects := []string{t.TempDir(), t.TempDir()}
 	for _, project := range projects {

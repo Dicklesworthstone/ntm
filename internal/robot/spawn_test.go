@@ -67,6 +67,9 @@ func TestPiSpawnAndRestartReadinessUsesSharedPluginPatterns(t *testing.T) {
 }
 
 func TestSpawnAssignmentCorruptionRecovery(t *testing.T) {
+	if !isIsolatedRobotTestChild() {
+		t.Parallel()
+	}
 	for _, test := range []struct {
 		name     string
 		dryRun   bool
@@ -77,6 +80,9 @@ func TestSpawnAssignmentCorruptionRecovery(t *testing.T) {
 		{name: "failed verification stops creation"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			if runIsolatedRobotTest(t) {
+				return
+			}
 			t.Setenv("HOME", t.TempDir())
 			w := newRobotRecoveryWorkspace(t, test.verified)
 			creates := 0
@@ -3094,6 +3100,9 @@ func TestLoadLatestHandoff_NoHandoff(t *testing.T) {
 // running when the agent CLI was missing from PATH. The verdict is now
 // corroborated with process liveness, matching the restart path.
 func TestWaitForAgentsReadyRequiresLiveProcess(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	originalLiveness := spawnPaneLiveness
 	t.Cleanup(func() { spawnPaneLiveness = originalLiveness })
 
@@ -3727,6 +3736,7 @@ func TestIsAgentReadyAntigravityWaitsForComposer(t *testing.T) {
 		t.Fatal("trust dialog reported Antigravity pane ready")
 	}
 }
+
 // The spawn work selector is the actual input to the atomic claim/dispatch
 // path. Duplicated recommendations and overlapping blocker rows must never
 // consume slots or cause a second claim, regardless of strategy. Dependency

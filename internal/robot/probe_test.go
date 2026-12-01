@@ -26,6 +26,9 @@ func TestGetProbeSessionFailureUsesGeneralErrorExit(t *testing.T) {
 // GH#251 phase 2: a mixed claude+grok batch passes the preflight and both
 // panes are probed like any supported agents.
 func TestGetProbeSession_MixedBatchProbesGrok(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	mock := setupMock(t)
 	mock.Panes = []tmux.Pane{
 		{ID: "%1", Index: 1, WindowIndex: 0, Type: tmux.AgentClaude},
@@ -52,6 +55,9 @@ func TestGetProbeSession_MixedBatchProbesGrok(t *testing.T) {
 }
 
 func TestPrintProbeSessionUnresponsiveForcesCanonicalFailureJSON(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	mock := setupMock(t)
 	mock.CaptureOutput = "static content"
 
@@ -1738,6 +1744,9 @@ func TestProbeKeystrokeEcho_Responsive(t *testing.T) {
 }
 
 func TestProbeKeystrokeEcho_Unresponsive(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	mock := setupMock(t)
 	mock.CaptureOutput = "static content"
 
@@ -1793,6 +1802,9 @@ func TestProbeInterruptTest_OmpUsesEscape(t *testing.T) {
 }
 
 func TestProbeInterruptTest_Unresponsive(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	mock := setupMock(t)
 	mock.CaptureOutput = "static content"
 
@@ -1835,6 +1847,9 @@ func (m *MockTmuxClientSequence) CaptureForStatusDetection(target string) (strin
 // batch collapse onto window 0's pane: three probes all hit the same agent
 // while the response reported results for panes that were never touched.
 func TestGetProbeSession_WindowPerAgentDoesNotCollapse(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	mock := setupMock(t)
 	mock.Panes = []tmux.Pane{
 		{ID: "%1", Index: 0, WindowIndex: 0, NTMIndex: 1, Title: "proj__cc_1", Type: tmux.AgentClaude},
@@ -1884,6 +1899,9 @@ func TestGetProbeSession_WindowPerAgentDoesNotCollapse(t *testing.T) {
 // agent index instead, so an agent that read pane numbers off
 // --robot-is-working and fed them to --robot-probe addressed different panes.
 func TestProbeSelectorMatchesCanonicalConvention(t *testing.T) {
+	if !isIsolatedRobotTestChild() {
+		t.Parallel()
+	}
 	windowPerAgent := []tmux.Pane{
 		{ID: "%1", Index: 0, WindowIndex: 0, NTMIndex: 1, Title: "proj__cc_1", Type: tmux.AgentClaude},
 		{ID: "%2", Index: 0, WindowIndex: 1, NTMIndex: 2, Title: "proj__cc_2", Type: tmux.AgentClaude},
@@ -1891,6 +1909,9 @@ func TestProbeSelectorMatchesCanonicalConvention(t *testing.T) {
 	}
 
 	t.Run("multi-window selector picks the window, matching tmux.PaneSelector", func(t *testing.T) {
+		if runIsolatedRobotTest(t) {
+			return
+		}
 		for _, selector := range []int{0, 1, 2} {
 			mock := setupMock(t)
 			mock.Panes = windowPerAgent
@@ -1918,6 +1939,9 @@ func TestProbeSelectorMatchesCanonicalConvention(t *testing.T) {
 	})
 
 	t.Run("a selector matching several panes probes every one of them", func(t *testing.T) {
+		if runIsolatedRobotTest(t) {
+			return
+		}
 		// A split window: one selector, two panes. Probing the selector once
 		// would silently cover only one of them.
 		split := []tmux.Pane{
@@ -1945,6 +1969,9 @@ func TestProbeSelectorMatchesCanonicalConvention(t *testing.T) {
 	})
 
 	t.Run("single-window sessions keep the window-local pane index", func(t *testing.T) {
+		if runIsolatedRobotTest(t) {
+			return
+		}
 		single := []tmux.Pane{
 			{ID: "%1", Index: 0, WindowIndex: 0, NTMIndex: 1, Type: tmux.AgentClaude},
 			{ID: "%2", Index: 1, WindowIndex: 0, NTMIndex: 2, Type: tmux.AgentClaude},
@@ -1965,6 +1992,9 @@ func TestProbeSelectorMatchesCanonicalConvention(t *testing.T) {
 	})
 
 	t.Run("overlapping selectors probe each pane exactly once", func(t *testing.T) {
+		if runIsolatedRobotTest(t) {
+			return
+		}
 		mock := setupMock(t)
 		mock.Panes = windowPerAgent
 		out, _ := GetProbeSession(ProbeSessionOptions{

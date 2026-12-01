@@ -56,6 +56,7 @@ func TestResolveLiveSessionProjectLivePaneWithEmptyPathFailsClosed(t *testing.T)
 }
 
 func TestResolveLiveSessionProjectDeadPanesDoNotMaskDistinctRepos(t *testing.T) {
+	t.Parallel()
 	first, _ := setupResolverRepoWithWorktrees(t, "dead-pane-distinct-a", 0)
 	second, _ := setupResolverRepoWithWorktrees(t, "dead-pane-distinct-b", 0)
 

@@ -156,6 +156,9 @@ func spawnIdentityPanes() []tmux.Pane {
 // identity file and registry binding already name its assigned identity, and
 // the envelope reports the same mapping in agent_mail.
 func TestGetSpawnPublishesAgentMailIdentityBeforeEachLaunch(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	isolateSpawnIdentityStorage(t)
 	mail := &spawnIdentityMailServer{names: []string{"BlueLake", "GreenCastle"}}
 	srv := mail.start(t)
@@ -266,6 +269,9 @@ func TestGetSpawnPublishesAgentMailIdentityBeforeEachLaunch(t *testing.T) {
 // canonical identity file instead of failing with "pane has no canonical
 // Agent Mail identity".
 func TestGetSpawnIdentityResolvesReservationRecipient(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	isolateSpawnIdentityStorage(t)
 	mail := &spawnIdentityMailServer{names: []string{"BlueLake"}}
 	srv := mail.start(t)

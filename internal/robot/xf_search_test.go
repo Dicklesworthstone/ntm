@@ -109,6 +109,9 @@ func TestGetXFSearch_PassesModeAndSortToInstalledXF(t *testing.T) {
 	if _, err := exec.LookPath("xf"); err != nil {
 		t.Skip("xf not installed")
 	}
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	root := t.TempDir()
 	data := filepath.Join(root, "archive", "data")
 	if err := os.MkdirAll(data, 0o755); err != nil {

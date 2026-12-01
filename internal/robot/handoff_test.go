@@ -138,6 +138,9 @@ func TestHandoffCreateManualAndInspectWithQualityReport(t *testing.T) {
 }
 
 func TestHandoffCreateAutoAndListAll(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	projectDir := t.TempDir()
 	t.Setenv("PATH", t.TempDir()) // keep external br/cass/tmux probes fast and deterministic
 
@@ -216,6 +219,9 @@ func TestHandoffCreateAutoEnrichesGitRepository(t *testing.T) {
 	gitBin, err := exec.LookPath("git")
 	if err != nil {
 		t.Skip("git not installed")
+	}
+	if runIsolatedRobotTest(t) {
+		return
 	}
 	repoDir := t.TempDir()
 	runGit := func(args ...string) {

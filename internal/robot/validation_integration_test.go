@@ -225,6 +225,7 @@ func TestIntegration_AttentionFeedCursorContinuity(t *testing.T) {
 }
 
 func TestIntegration_AttentionFeedSubscriptionDelivery(t *testing.T) {
+	t.Parallel()
 
 	scenarioID := NewScenarioID("subscription_delivery", 4)
 	recorder := NewTestRecorder(t, scenarioID, true)
@@ -411,6 +412,7 @@ func TestIntegration_DuplicateEventSuppression(t *testing.T) {
 }
 
 func TestIntegration_CooldownResurfacing(t *testing.T) {
+	t.Parallel()
 
 	scenarioID := NewScenarioID("cooldown_resurfacing", 8)
 	recorder := NewTestRecorder(t, scenarioID, true)

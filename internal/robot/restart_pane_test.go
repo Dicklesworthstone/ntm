@@ -23,6 +23,9 @@ import (
 )
 
 func TestRestartBeadCorruptionRecovery(t *testing.T) {
+	if !isIsolatedRobotTestChild() {
+		t.Parallel()
+	}
 	for _, corruptRead := range []string{"plan", "details"} {
 		for _, test := range []struct {
 			name     string
@@ -34,6 +37,9 @@ func TestRestartBeadCorruptionRecovery(t *testing.T) {
 			{name: "failed verification"},
 		} {
 			t.Run(corruptRead+"/"+test.name, func(t *testing.T) {
+				if runIsolatedRobotTest(t) {
+					return
+				}
 				t.Setenv("HOME", t.TempDir())
 				w := newRobotRecoveryWorkspace(t, test.verified)
 				pane := tmux.Pane{ID: "%7", Index: 1, Title: "restart-corrupt__cod_1", Type: tmux.AgentCodex}
@@ -695,6 +701,9 @@ func TestValidateRestartStorePreflightAcceptsReleasedRequiredTerminalAssignment(
 // --restart-bead on the same pane was refused as "already occupied" until an
 // operator ran `ntm assign --clear-pane`.
 func TestPreflightRestartBeadRetiresOccupantWhoseBeadIsClosed(t *testing.T) {
+	if !isIsolatedRobotTestChild() {
+		t.Parallel()
+	}
 	const (
 		session    = "restart-closed-occupant"
 		oldBead    = "demo-old"
@@ -771,6 +780,9 @@ func TestPreflightRestartBeadRetiresOccupantWhoseBeadIsClosed(t *testing.T) {
 		{"tombstone", assignment.StatusFailed},
 	} {
 		t.Run("live restart retires "+test.trackerStatus+" occupant", func(t *testing.T) {
+			if runIsolatedRobotTest(t) {
+				return
+			}
 			h := setup(t, occupant(), test.trackerStatus, nil, nil)
 			got, err := preflight(h, false)
 			if err != nil || got == nil || got.Coordinator == nil {
@@ -795,6 +807,9 @@ func TestPreflightRestartBeadRetiresOccupantWhoseBeadIsClosed(t *testing.T) {
 	}
 
 	t.Run("dry run reports a free pane without changing ledger or tracker", func(t *testing.T) {
+		if runIsolatedRobotTest(t) {
+			return
+		}
 		h := setup(t, occupant(), "closed", nil, nil)
 		got, err := preflight(h, true)
 		if err != nil || got == nil {
@@ -821,6 +836,9 @@ func TestPreflightRestartBeadRetiresOccupantWhoseBeadIsClosed(t *testing.T) {
 		{name: "unreadable tracker keeps the pane", trackerErr: errors.New("tracker unavailable"), want: "tracker unavailable"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			if runIsolatedRobotTest(t) {
+				return
+			}
 			h := setup(t, occupant(), test.trackerStatus, test.trackerErr, nil)
 			got, err := preflight(h, false)
 			if got != nil || err == nil || !strings.Contains(err.Error(), test.want) || !strings.Contains(err.Error(), "already occupied") {
@@ -848,6 +866,9 @@ func TestPreflightRestartBeadRetiresOccupantWhoseBeadIsClosed(t *testing.T) {
 		{name: "clear in progress", edit: func(a *assignment.Assignment) { a.ClearState = assignment.ClearStateReservationReleasing }},
 	} {
 		t.Run("closed bead but "+test.name, func(t *testing.T) {
+			if runIsolatedRobotTest(t) {
+				return
+			}
 			seeded := occupant()
 			test.edit(seeded)
 			h := setup(t, seeded, "closed", nil, nil)
@@ -862,6 +883,9 @@ func TestPreflightRestartBeadRetiresOccupantWhoseBeadIsClosed(t *testing.T) {
 	}
 
 	t.Run("failed claim release is resumed by the next restart", func(t *testing.T) {
+		if runIsolatedRobotTest(t) {
+			return
+		}
 		h := setup(t, occupant(), "closed", nil, errors.New("beads locked"))
 		if got, err := preflight(h, false); got != nil || err == nil || !strings.Contains(err.Error(), "beads locked") {
 			t.Fatalf("preflight = (%+v, %v), want the claim-release error", got, err)

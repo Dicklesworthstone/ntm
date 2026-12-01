@@ -110,6 +110,9 @@ func TestEnvelope_EnsemblePresets(t *testing.T) {
 }
 
 func TestGetEnsemble_UsesPersistedStateWhenSessionOffline(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	// bd-uizon: clear ambient NTM_CONFIG so DefaultPath uses the hermetic
 	// XDG_CONFIG_HOME below instead of inheriting a developer's local
 	// /nonexistent/config.toml fixture (parity with bd-ev740/bd-xkls4).
@@ -150,6 +153,9 @@ func TestGetEnsemble_UsesPersistedStateWhenSessionOffline(t *testing.T) {
 }
 
 func TestGetEnsembleStop_MarksOfflineActiveStateStopped(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	// bd-uizon: clear ambient NTM_CONFIG (see sibling test).
 	t.Setenv("NTM_CONFIG", "")
 	t.Setenv("HOME", t.TempDir())
@@ -193,6 +199,9 @@ func TestGetEnsembleStop_MarksOfflineActiveStateStopped(t *testing.T) {
 }
 
 func TestGetEnsembleStopCaptureFailureLeavesSessionRunning(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	t.Setenv("NTM_CONFIG", "")
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
@@ -437,9 +446,15 @@ func TestEnvelope_ModesArrayFieldsNotNil(t *testing.T) {
 }
 
 func TestGetEnsembleStopPaneInspectionFailureLeavesSessionRunning(t *testing.T) {
+	if !isIsolatedRobotTestChild() {
+		t.Parallel()
+	}
 	for _, force := range []bool{false, true} {
 		for _, noCollect := range []bool{false, true} {
 			t.Run(fmt.Sprintf("force=%t/no_collect=%t", force, noCollect), func(t *testing.T) {
+				if runIsolatedRobotTest(t) {
+					return
+				}
 				t.Setenv("HOME", t.TempDir())
 				t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 				t.Setenv("NTM_CONFIG", "")
@@ -502,6 +517,9 @@ func TestGetEnsembleStopPaneInspectionFailureLeavesSessionRunning(t *testing.T) 
 }
 
 func TestGetEnsembleStopFinalCaptureFailureKeepsFirstSnapshot(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("NTM_CONFIG", "")
@@ -570,6 +588,9 @@ func TestGetEnsembleStopFinalCaptureFailureKeepsFirstSnapshot(t *testing.T) {
 }
 
 func TestGetEnsemblePreservesSpawnBudgetAfterReopen(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	t.Setenv("NTM_CONFIG", "")
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())

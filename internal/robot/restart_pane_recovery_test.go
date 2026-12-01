@@ -373,6 +373,9 @@ func TestPrintRestartPaneOrdinaryPromptPolicyPreflight(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("recording tmux executable requires a POSIX shell")
 	}
+	if !isIsolatedRobotTestChild() {
+		t.Parallel()
+	}
 	const secret = "hunter2hunter2"
 	for _, test := range []struct {
 		name, mode, badConfig                                    string
@@ -393,6 +396,9 @@ func TestPrintRestartPaneOrdinaryPromptPolicyPreflight(t *testing.T) {
 	} {
 		for _, dryRun := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/dry-run=%t", test.name, dryRun), func(t *testing.T) {
+				if runIsolatedRobotTest(t) {
+					return
+				}
 				root := t.TempDir()
 				t.Setenv("HOME", root)
 				t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "config"))

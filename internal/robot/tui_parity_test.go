@@ -821,6 +821,9 @@ func TestGetPaletteIncludesStateAndRecentUsage(t *testing.T) {
 // =============================================================================
 
 func TestPrintFilesDefaultOptions(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	opts := FilesOptions{}
 
 	err := PrintFiles(opts)
@@ -830,10 +833,16 @@ func TestPrintFilesDefaultOptions(t *testing.T) {
 }
 
 func TestPrintFilesWithTimeWindow(t *testing.T) {
+	if !isIsolatedRobotTestChild() {
+		t.Parallel()
+	}
 	windows := []string{"5m", "15m", "1h", "all", "30m"}
 
 	for _, window := range windows {
 		t.Run(window, func(t *testing.T) {
+			if runIsolatedRobotTest(t) {
+				return
+			}
 			opts := FilesOptions{
 				TimeWindow: window,
 			}
@@ -2656,6 +2665,9 @@ func TestReplayOutputStructure(t *testing.T) {
 // =============================================================================
 
 func TestPrintBeadsListDefaultOptions(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	opts := BeadsListOptions{}
 
 	// This will fail if bd is not installed or .beads/ doesn't exist
@@ -2667,6 +2679,9 @@ func TestPrintBeadsListDefaultOptions(t *testing.T) {
 }
 
 func TestPrintBeadsListWithFilters(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	opts := BeadsListOptions{
 		Status:   "open",
 		Priority: "P2",
@@ -2681,6 +2696,9 @@ func TestPrintBeadsListWithFilters(t *testing.T) {
 }
 
 func TestPrintBeadsListPriorityNormalization(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	// Test that P0-P4 gets normalized to 0-4
 	opts := BeadsListOptions{
 		Priority: "P1",

@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -262,13 +263,25 @@ func stubRobotWork(t *testing.T, collect func(ctx context.Context, store *state.
 	t.Cleanup(func() { collectRobotWork = previous })
 }
 
+const (
+	isolatedRobotTestTargetEnv           = "NTM_ROBOT_TEST_ISOLATED_TARGET"
+	robotStateSchemaSnapshotEnvVar       = "NTM_ROBOT_STATE_SCHEMA_SNAPSHOT_PATH"
+	robotMemoryStateSchemaSnapshotEnvVar = "NTM_ROBOT_MEMORY_STATE_SCHEMA_SNAPSHOT_PATH"
+)
+
 var (
-	robotSchemaSnapshotOnce sync.Once
-	robotSchemaSnapshotData []byte
-	robotSchemaSnapshotErr  error
-	robotMemorySchemaOnce   sync.Once
-	robotMemorySchemaBytes  []byte
-	robotMemorySchemaErr    error
+	robotSchemaSnapshotOnce     sync.Once
+	robotSchemaSnapshotData     []byte
+	robotSchemaSnapshotErr      error
+	robotSchemaSnapshotFileOnce sync.Once
+	robotSchemaSnapshotFilePath string
+	robotSchemaSnapshotFileErr  error
+	robotMemorySchemaOnce       sync.Once
+	robotMemorySchemaBytes      []byte
+	robotMemorySchemaErr        error
+	robotMemorySchemaFileOnce   sync.Once
+	robotMemorySchemaFilePath   string
+	robotMemorySchemaFileErr    error
 )
 
 type robotSQLiteSerializer interface {
@@ -282,6 +295,12 @@ type robotSQLiteDeserializer interface {
 func robotMemorySchemaSnapshot(t testing.TB) []byte {
 	t.Helper()
 	robotMemorySchemaOnce.Do(func() {
+		if snapPath := os.Getenv(robotMemoryStateSchemaSnapshotEnvVar); snapPath != "" {
+			if data, err := os.ReadFile(snapPath); err == nil && len(data) > 0 {
+				robotMemorySchemaBytes = data
+				return
+			}
+		}
 		st, err := state.Open(":memory:")
 		if err != nil {
 			robotMemorySchemaErr = err
@@ -356,6 +375,12 @@ func openFastRobotMemoryStore(t testing.TB) *state.Store {
 func robotSchemaSnapshot(t testing.TB) []byte {
 	t.Helper()
 	robotSchemaSnapshotOnce.Do(func() {
+		if snapPath := os.Getenv(robotStateSchemaSnapshotEnvVar); snapPath != "" {
+			if data, err := os.ReadFile(snapPath); err == nil && len(data) > 0 {
+				robotSchemaSnapshotData = data
+				return
+			}
+		}
 		dir, err := os.MkdirTemp("", "ntm-robot-schema-*")
 		if err != nil {
 			robotSchemaSnapshotErr = err
@@ -383,6 +408,175 @@ func robotSchemaSnapshot(t testing.TB) []byte {
 		t.Fatalf("build robot state schema snapshot: %v", robotSchemaSnapshotErr)
 	}
 	return robotSchemaSnapshotData
+}
+
+func robotSchemaSnapshotFile(t testing.TB) string {
+	t.Helper()
+	if existing := os.Getenv(robotStateSchemaSnapshotEnvVar); existing != "" {
+		return existing
+	}
+	data := robotSchemaSnapshot(t)
+	robotSchemaSnapshotFileOnce.Do(func() {
+		f, err := os.CreateTemp("", "ntm-robot-schema-snap-*.db")
+		if err != nil {
+			robotSchemaSnapshotFileErr = err
+			return
+		}
+		path := f.Name()
+		if _, err := f.Write(data); err != nil {
+			_ = f.Close()
+			_ = os.Remove(path)
+			robotSchemaSnapshotFileErr = err
+			return
+		}
+		if err := f.Close(); err != nil {
+			_ = os.Remove(path)
+			robotSchemaSnapshotFileErr = err
+			return
+		}
+		robotSchemaSnapshotFilePath = path
+	})
+	if robotSchemaSnapshotFileErr != nil {
+		t.Fatalf("persist robot state schema snapshot: %v", robotSchemaSnapshotFileErr)
+	}
+	return robotSchemaSnapshotFilePath
+}
+
+func robotMemorySchemaSnapshotFile(t testing.TB) string {
+	t.Helper()
+	if existing := os.Getenv(robotMemoryStateSchemaSnapshotEnvVar); existing != "" {
+		return existing
+	}
+	data := robotMemorySchemaSnapshot(t)
+	robotMemorySchemaFileOnce.Do(func() {
+		f, err := os.CreateTemp("", "ntm-robot-mem-schema-snap-*.db")
+		if err != nil {
+			robotMemorySchemaFileErr = err
+			return
+		}
+		path := f.Name()
+		if _, err := f.Write(data); err != nil {
+			_ = f.Close()
+			_ = os.Remove(path)
+			robotMemorySchemaFileErr = err
+			return
+		}
+		if err := f.Close(); err != nil {
+			_ = os.Remove(path)
+			robotMemorySchemaFileErr = err
+			return
+		}
+		robotMemorySchemaFilePath = path
+	})
+	if robotMemorySchemaFileErr != nil {
+		t.Fatalf("persist robot memory state schema snapshot: %v", robotMemorySchemaFileErr)
+	}
+	return robotMemorySchemaFilePath
+}
+
+func isIsolatedRobotTestChild() bool {
+	return os.Getenv(isolatedRobotTestTargetEnv) != ""
+}
+
+func setRobotEnvSlice(env []string, key, value string) []string {
+	prefix := key + "="
+	out := make([]string, 0, len(env)+1)
+	for _, entry := range env {
+		if strings.HasPrefix(entry, prefix) {
+			continue
+		}
+		out = append(out, entry)
+	}
+	if value != "" {
+		out = append(out, prefix+value)
+	}
+	return out
+}
+
+func isolatedRobotTestRunPattern(testName string) string {
+	parts := strings.Split(testName, "/")
+	for i, part := range parts {
+		parts[i] = "^" + regexp.QuoteMeta(part) + "$"
+	}
+	return strings.Join(parts, "/")
+}
+
+// runIsolatedRobotTest runs the current test (or subtest) in a parallel
+// isolated child robot.test process so tests that mutate process-global state
+// (env vars, cwd, stdout, OutputFormat, tmux.DefaultClient, package hooks)
+// can execute concurrently with the rest of the suite without racing.
+//
+// In the parent process it calls t.Parallel(), spawns the isolated child,
+// verifies pass/skip fidelity, and returns true (caller should return).
+// In the matching child process it returns false so the test body runs.
+func runIsolatedRobotTest(t *testing.T) bool {
+	t.Helper()
+	return runIsolatedRobotTestWithOptions(t, false)
+}
+
+func runIsolatedRobotTestWithOptions(t *testing.T, privateTmux bool) bool {
+	t.Helper()
+	if os.Getenv(isolatedRobotTestTargetEnv) == t.Name() {
+		return false
+	}
+	t.Parallel()
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("locate test binary: %v", err)
+	}
+	args := []string{"-test.run=" + isolatedRobotTestRunPattern(t.Name()), "-test.v"}
+	if testing.Short() {
+		args = append(args, "-test.short")
+	}
+
+	childRoot, err := os.MkdirTemp("", "ntmr-")
+	if err != nil {
+		t.Fatalf("mkdir isolated child root: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(childRoot) })
+	childTmp := filepath.Join(childRoot, "t")
+	childData := filepath.Join(childRoot, "xdg-data")
+	childConfig := filepath.Join(childRoot, "xdg-config")
+	for _, dir := range []string{childTmp, childData, childConfig} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatalf("mkdir isolated child dir %s: %v", dir, err)
+		}
+	}
+	snapPath := robotSchemaSnapshotFile(t)
+	memSnapPath := robotMemorySchemaSnapshotFile(t)
+
+	env := os.Environ()
+	env = setRobotEnvSlice(env, "TMPDIR", childTmp)
+	env = setRobotEnvSlice(env, "GOTMPDIR", "")
+	env = setRobotEnvSlice(env, "XDG_DATA_HOME", childData)
+	env = setRobotEnvSlice(env, "XDG_CONFIG_HOME", childConfig)
+	env = setRobotEnvSlice(env, "NTM_STATE_DIR", "")
+	env = setRobotEnvSlice(env, "AGENT_MAIL_URL", "http://127.0.0.1:1/mcp/")
+	env = setRobotEnvSlice(env, robotStateSchemaSnapshotEnvVar, snapPath)
+	env = setRobotEnvSlice(env, robotMemoryStateSchemaSnapshotEnvVar, memSnapPath)
+	env = setRobotEnvSlice(env, isolatedRobotTestTargetEnv, t.Name())
+	if privateTmux {
+		env = setRobotEnvSlice(env, "NTM_ROBOT_TEST_ISOLATED", "")
+	} else {
+		env = setRobotEnvSlice(env, "NTM_ROBOT_TEST_ISOLATED", "1")
+	}
+
+	cmd := exec.CommandContext(t.Context(), exe, args...)
+	cmd.Env = env
+	cmd.WaitDelay = 5 * time.Second
+	out, err := cmd.CombinedOutput()
+	outStr := string(out)
+	if err != nil {
+		t.Fatalf("isolated test %s failed: %v\n%s", t.Name(), err, outStr)
+	}
+	if strings.Contains(outStr, "--- SKIP: "+t.Name()+" ") {
+		t.Skipf("isolated test %s skipped:\n%s", t.Name(), outStr)
+	}
+	if !strings.Contains(outStr, "--- PASS: "+t.Name()+" ") {
+		t.Fatalf("isolated test %s did not report PASS:\n%s", t.Name(), outStr)
+	}
+	return true
 }
 
 func seedRobotStateDB(t testing.TB, dbPath string) {
@@ -416,6 +610,17 @@ func openFastRobotStateStore(t testing.TB, dbPath string) *state.Store {
 }
 
 func TestMain(m *testing.M) {
+	// Under `go test -race`, LLVM TSAN defaults to atexit_sleep_ms=1000, causing
+	// every re-exec'd robot helper subprocess to sleep 1s inside os.Exit. Disable
+	// only the artificial teardown sleep for child helpers while keeping full
+	// race detection intact.
+	if gorace := os.Getenv("GORACE"); !strings.Contains(gorace, "atexit_sleep_ms=") {
+		if gorace == "" {
+			_ = os.Setenv("GORACE", "atexit_sleep_ms=0")
+		} else {
+			_ = os.Setenv("GORACE", gorace+" atexit_sleep_ms=0")
+		}
+	}
 	agentmail.AvailabilityProbeBackoff = 5 * time.Millisecond
 	tmux.PaneProcessStartPoll = 5 * time.Millisecond
 	tmux.DefaultClient.MaxSendDelay = 2 * time.Millisecond
@@ -486,6 +691,12 @@ func TestMain(m *testing.M) {
 	}
 	_ = os.Setenv("NTM_ROBOT_TEST_ISOLATED", "1")
 	code := m.Run()
+	if robotSchemaSnapshotFilePath != "" {
+		_ = os.Remove(robotSchemaSnapshotFilePath)
+	}
+	if robotMemorySchemaFilePath != "" {
+		_ = os.Remove(robotMemorySchemaFilePath)
+	}
 	_ = os.Unsetenv("NTM_ROBOT_TEST_ISOLATED")
 	_ = os.RemoveAll(dataHome)
 	if err := cleanupTmux(); err != nil {
@@ -945,6 +1156,9 @@ func TestRobotMSSearchAndShowReadInstalledMS(t *testing.T) {
 	if _, err := exec.LookPath("ms"); err != nil {
 		t.Skip("ms not installed")
 	}
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	root := t.TempDir()
 	skillDir := filepath.Join(root, "skills", "commit-workflow")
 	if err := os.MkdirAll(skillDir, 0o755); err != nil {
@@ -1022,6 +1236,9 @@ func TestRobotMSSearchAndShowReadInstalledMS(t *testing.T) {
 func TestRobotCASSInsightsMatchesInstalledCass(t *testing.T) {
 	if _, err := exec.LookPath("cass"); err != nil {
 		t.Skip("cass not installed")
+	}
+	if runIsolatedRobotTest(t) {
+		return
 	}
 
 	home := t.TempDir()
@@ -1113,6 +1330,9 @@ func TestRobotCASSInsightsMatchesInstalledCass(t *testing.T) {
 func TestRobotJFPReadsInstalledJFP(t *testing.T) {
 	if _, err := exec.LookPath("jfp"); err != nil {
 		t.Skip("jfp not installed")
+	}
+	if runIsolatedRobotTest(t) {
+		return
 	}
 	home := t.TempDir()
 	t.Setenv("HOME", home)
@@ -3353,6 +3573,9 @@ func TestGetStatusWithProjectionStoreUsesRuntimeProjection(t *testing.T) {
 }
 
 func TestGetStatusWithOptionsRespectsDisabledAlertsConfig(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	hermeticGlobalConfig(t)
 
 	tracker := alerts.GetGlobalTracker()
@@ -3397,6 +3620,9 @@ func TestGetStatusWithOptionsRespectsDisabledAlertsConfig(t *testing.T) {
 }
 
 func TestGetDashboardRespectsDisabledAlertsConfig(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	hermeticGlobalConfig(t)
 	tracker := alerts.GetGlobalTracker()
 	clearAlertTracker(tracker)
@@ -4060,6 +4286,9 @@ func TestRefreshPublishesVerifiedWorkForTheNextRead(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("tool fixtures require /bin/sh")
 	}
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	project, bin := t.TempDir(), t.TempDir()
 	if err := os.Mkdir(filepath.Join(project, ".beads"), 0o700); err != nil {
 		t.Fatal(err)
@@ -4212,6 +4441,9 @@ func TestSnapshotNeverCountsAnUntriagedBlockedBeadAsReady(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("tool fixtures require /bin/sh")
 	}
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	project, bin := t.TempDir(), t.TempDir()
 	if err := os.Mkdir(filepath.Join(project, ".beads"), 0o700); err != nil {
 		t.Fatal(err)
@@ -4271,6 +4503,9 @@ esac
 // still advertise a ready bead must not reach the snapshot, its beads summary
 // or its ready_work count once the verified read cannot vouch for them.
 func TestSnapshotNeverServesUnverifiedRuntimeWorkRows(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	store := newProjectionTestStore(t)
 	now := time.Now().UTC()
 	if err := store.UpsertRuntimeWork(&state.RuntimeWork{

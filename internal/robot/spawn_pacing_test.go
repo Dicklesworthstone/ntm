@@ -539,11 +539,17 @@ func TestGetSpawnHandoffHonorsRecoveryPolicy(t *testing.T) {
 }
 
 func TestPrintSpawnHandoffReportHonorsRedactionWithoutChangingDeliveryPolicy(t *testing.T) {
+	if !isIsolatedRobotTestChild() {
+		t.Parallel()
+	}
 	const secret = "sk-proj-FAKEtestkey1234567890123456789012345678901234"
 	const custom = "CUSTOM-RECOVERY-PRIVATE-583942"
 	for _, mode := range []string{"redact", "block", "warn", "off"} {
 		for _, outcome := range []string{"delivery", "preview", "not-ready"} {
 			t.Run(mode+"/"+outcome, func(t *testing.T) {
+				if runIsolatedRobotTest(t) {
+					return
+				}
 				world := newStaggerSpawnWorld(t, "handoff-report", tmux.AgentClaude)
 				opts := world.options(t)
 				opts.CCCount, opts.DryRun = 1, outcome == "preview"
@@ -608,6 +614,7 @@ func TestPrintSpawnHandoffReportHonorsRedactionWithoutChangingDeliveryPolicy(t *
 }
 
 func TestSpawnHandoffTruncationCannotHideSensitiveSource(t *testing.T) {
+	t.Parallel()
 	const secret = "BOUNDARY-SECRET-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 	for _, boundary := range []struct {
 		name      string
@@ -619,6 +626,7 @@ func TestSpawnHandoffTruncationCannotHideSensitiveSource(t *testing.T) {
 	} {
 		for _, mode := range []string{"redact", "block"} {
 			t.Run(boundary.name+"/"+mode, func(t *testing.T) {
+				t.Parallel()
 				world := newStaggerSpawnWorld(t, "handoff-boundary", tmux.AgentClaude)
 				opts := world.options(t)
 				opts.CCCount = 1
@@ -658,10 +666,12 @@ func TestSpawnHandoffTruncationCannotHideSensitiveSource(t *testing.T) {
 }
 
 func TestSpawnHandoffInspectionLimitsRefuseExecutionAndWithholdReport(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"redact", "block"} {
 		for _, preview := range []bool{false, true} {
 			for _, failure := range []string{"config limit", "invalid structured replacement"} {
 				t.Run(fmt.Sprintf("%s/preview=%t/%s", mode, preview, failure), func(t *testing.T) {
+					t.Parallel()
 					world := newStaggerSpawnWorld(t, "handoff-limits", tmux.AgentClaude)
 					opts := world.options(t)
 					opts.CCCount, opts.DryRun = 1, preview
@@ -777,10 +787,16 @@ func TestGetSpawnHandoffBudgetAndHistoricalReceipts(t *testing.T) {
 }
 
 func TestGetSpawnDeliveryKeepsLaunchedPaneIdentity(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	if !isIsolatedRobotTestChild() {
+		t.Parallel()
+	}
 	for _, assignWork := range []bool{false, true} {
 		for _, originalExists := range []bool{false, true} {
 			t.Run(fmt.Sprintf("assign=%t/original=%t", assignWork, originalExists), func(t *testing.T) {
+				if runIsolatedRobotTest(t) {
+					return
+				}
+				t.Setenv("HOME", t.TempDir())
 				session := fmt.Sprintf("spawn-id-%t-%t", assignWork, originalExists)
 				world := newStaggerSpawnWorld(t, session, tmux.AgentClaude)
 				opts := world.options(t)
@@ -1076,6 +1092,9 @@ func TestGetSpawnSmartStaggerUsesLearnedRateLimitDelay(t *testing.T) {
 // each agent's atomic claim+dispatch waits for its slot, and the initial
 // prompt prefixes the work prompt in that single delivery.
 func TestGetSpawnAssignWorkPacesWorkPromptsAndCarriesInitialPrompt(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	t.Setenv("HOME", t.TempDir())
 	const session = "stagger-assign"
 	world := newStaggerSpawnWorld(t, session, tmux.AgentClaude, tmux.AgentClaude)
@@ -1148,7 +1167,9 @@ func TestGetSpawnAssignWorkPacesWorkPromptsAndCarriesInitialPrompt(t *testing.T)
 // path. A planner-only test would miss a sparse match being reassigned to the
 // first agent or using the wrong agent's stagger slot during delivery.
 func TestGetSpawnSkillMatchedDispatchUsesOptimalAgentSlots(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	if !isIsolatedRobotTestChild() {
+		t.Parallel()
+	}
 	for _, tc := range []struct {
 		name string
 		recs []bv.TriageRecommendation
@@ -1171,6 +1192,10 @@ func TestGetSpawnSkillMatchedDispatchUsesOptimalAgentSlots(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if runIsolatedRobotTest(t) {
+				return
+			}
+			t.Setenv("HOME", t.TempDir())
 			session := "skill-spawn-" + tc.name
 			world := newStaggerSpawnWorld(t, session, tmux.AgentClaude, tmux.AgentCodex)
 			store := assignment.NewStore(session)
@@ -1279,6 +1304,9 @@ func TestGetSpawnSkillMatchedDispatchUsesOptimalAgentSlots(t *testing.T) {
 // ledger keeps the template checksum, and re-running the same assignment
 // replays the recorded prompt without delivering again or re-querying cass.
 func TestGetSpawnAssignWorkEnrichesWorkPromptAndReplaysWithoutRequery(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	t.Setenv("HOME", t.TempDir())
 	const session = "spawn-assign-context"
 	world := newStaggerSpawnWorld(t, session, tmux.AgentClaude)

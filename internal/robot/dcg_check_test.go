@@ -270,6 +270,9 @@ func TestGetDCGCheckReadsInstalledDCGRule(t *testing.T) {
 	if _, err := exec.LookPath("dcg"); err != nil {
 		t.Skip("dcg not installed")
 	}
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	tools.NewDCGAdapter().InvalidateAvailabilityCache()
 
 	out, err := GetDCGCheckWithOptions(DCGCheckOptions{Command: "git reset --hard"})

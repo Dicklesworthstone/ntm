@@ -49,6 +49,9 @@ func initTempGitRepoWithCommit(t *testing.T, subject string) string {
 }
 
 func TestReviewQueue_GetReviewQueueAndDispatch(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	tmpHome := t.TempDir()
 	t.Setenv("HOME", tmpHome)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmpHome, ".config"))
@@ -183,6 +186,9 @@ func TestReviewQueue_GetReviewQueueAndDispatch(t *testing.T) {
 }
 
 func TestWebhookOutbox_ListRetryArchiveAndValidation(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	outboxDir := filepath.Join(t.TempDir(), "outbox")
 	t.Setenv("NTM_WEBHOOK_OUTBOX_DIR", outboxDir)
 	projectDir := t.TempDir()

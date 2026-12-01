@@ -106,6 +106,9 @@ func TestGetSuggestReadsInstalledBV(t *testing.T) {
 	if _, err := exec.LookPath("bv"); err != nil {
 		t.Skip("bv not installed")
 	}
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	dir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(dir, ".beads"), 0o755); err != nil {
 		t.Fatal(err)
@@ -564,6 +567,9 @@ func TestRenderMarkdownFromSnapshotRejectsUnknownSections(t *testing.T) {
 // INTERNAL_ERROR; an unreadable workspace stays INTERNAL_ERROR. The fake bv
 // prints bv's real stderr for each case.
 func TestBVSurfacesWithoutBeadsWorkspace(t *testing.T) {
+	if !isIsolatedRobotTestChild() {
+		t.Parallel()
+	}
 	for _, tc := range []struct {
 		name, stderr, wantCode string
 	}{
@@ -571,6 +577,9 @@ func TestBVSurfacesWithoutBeadsWorkspace(t *testing.T) {
 		{"unreadable workspace", "Error loading beads: failed to inspect redirect file $PWD/.beads/redirect: stat $PWD/.beads/redirect: permission denied", ErrCodeInternalError},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if runIsolatedRobotTest(t) {
+				return
+			}
 			bin := t.TempDir()
 			script := "#!/bin/sh\necho \"" + tc.stderr + "\" >&2\necho \"Make sure you are in a project initialized with 'br init'.\" >&2\nexit 1\n"
 			if err := os.WriteFile(filepath.Join(bin, "bv"), []byte(script), 0o755); err != nil {

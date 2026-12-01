@@ -382,8 +382,10 @@ func TestCMFallbackPreservesParentDeadlineAndCancellation(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("CLI transport fixture requires a POSIX shell")
 	}
+	t.Parallel()
 	for _, mode := range []string{"short-parent-deadline", "caller-canceled", "explicit-client"} {
 		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
 			cfg := unavailableCMConfig(t)
 			cfg.SessionID = "session"
 			cfg.QueryTimeout = 10 * time.Second

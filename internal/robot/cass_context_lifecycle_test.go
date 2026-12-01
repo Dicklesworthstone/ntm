@@ -97,8 +97,10 @@ func TestCASSQueryOperationCancellationStopsRunningSearch(t *testing.T) {
 }
 
 func TestCASSQueryOperationAndSearchDeadlines(t *testing.T) {
+	t.Parallel()
 	for _, parentWins := range []bool{true, false} {
 		t.Run(fmt.Sprintf("parent_wins_%t", parentWins), func(t *testing.T) {
+			t.Parallel()
 			cfg := DefaultCASSConfig()
 			cfg.BinaryPath = lifecycleCASSBinary(t, "exec sleep 30")
 			cfg.Timeout = 30 * time.Second

@@ -84,6 +84,9 @@ func slbTestProject(t *testing.T) (requester, reviewer tools.SLBSession) {
 }
 
 func TestRobotSLBReviewsThroughInstalledSLB(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
 	requester, reviewer := slbTestProject(t)
 	adapter := tools.NewSLBAdapter()
 	file := func(command string) string {

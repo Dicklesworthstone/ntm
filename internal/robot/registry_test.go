@@ -1109,6 +1109,7 @@ func TestGetCapabilities_AttentionCapabilitiesPopulated(t *testing.T) {
 // =============================================================================
 
 func TestGetSchema_DiscoveryConsistency(t *testing.T) {
+	t.Parallel()
 
 	// Get all schema types
 	allOutput, err := GetSchema("all")
@@ -1145,6 +1146,7 @@ func TestGetSchema_DiscoveryConsistency(t *testing.T) {
 }
 
 func TestGetSchema_AllTypesMatchRegistry(t *testing.T) {
+	t.Parallel()
 
 	registry := GetRobotRegistry()
 	allOutput, err := GetSchema("all")
