@@ -157,7 +157,7 @@ type Model struct {
 
 	// Edit phase state
 	editInput textarea.Model
-	editDraft string // non-empty when user has modified the prompt
+	editDraft *string // nil until an edit is confirmed, including an empty edit
 	// editNotice, when set, is shown in the edit phase (e.g. after refusing to
 	// send an empty message). Cleared each time the editor is (re)entered.
 	editNotice string
@@ -850,7 +850,7 @@ func (m *Model) updateCommandPhase(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		// prompt and jumps straight into the editor.
 		m.composeCmd = config.PaletteCmd{Key: customMessageKey, Label: "Custom message", Prompt: ""}
 		m.selected = &m.composeCmd
-		m.editDraft = ""
+		m.editDraft = nil
 		editCmd := m.enterEditPhase()
 		return *m, editCmd
 
@@ -862,7 +862,7 @@ func (m *Model) updateCommandPhase(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				return *m, nil
 			}
 			m.selected = &m.filtered[m.cursor]
-			m.editDraft = ""
+			m.editDraft = nil
 			m.phase = PhaseTarget
 		}
 
@@ -887,7 +887,7 @@ func (m *Model) updateTargetPhase(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case key.Matches(msg, targetKeys.Back):
 		m.phase = PhaseCommand
 		m.selected = nil
-		m.editDraft = ""
+		m.editDraft = nil
 
 	case key.Matches(msg, targetKeys.Quit):
 		m.quitting = true
@@ -1047,10 +1047,7 @@ func (m *Model) enterEditPhase() tea.Cmd {
 	}
 	// Clear any stale notice; the send() empty-guard re-sets it after this call.
 	m.editNotice = ""
-	prompt := m.selected.Prompt
-	if m.editDraft != "" {
-		prompt = m.editDraft
-	}
+	prompt := m.selectedPrompt()
 
 	ta := textarea.New()
 	ta.SetValue(prompt)
@@ -1100,7 +1097,8 @@ func (m *Model) updateEditPhase(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch {
 	case key.Matches(msg, editKeys.ConfirmEdit):
 		// Save the draft and return to target selection.
-		m.editDraft = m.editInput.Value()
+		draft := m.editInput.Value()
+		m.editDraft = &draft
 		m.phase = PhaseTarget
 		return *m, nil
 
@@ -1143,7 +1141,7 @@ func (m *Model) reconcileSelectionAfterReload() {
 	}
 
 	m.selected = nil
-	m.editDraft = ""
+	m.editDraft = nil
 	if m.phase == PhaseTarget || m.phase == PhaseEdit {
 		m.phase = PhaseCommand
 	}
@@ -1402,10 +1400,7 @@ func (m *Model) sendWith(
 		return *m, nil
 	}
 
-	prompt := m.selected.Prompt
-	if m.editDraft != "" {
-		prompt = m.editDraft
-	}
+	prompt := m.selectedPrompt()
 	// Never dispatch an empty/whitespace message, and check this BEFORE touching
 	// tmux. The double-Enter submission protocol sends no text but two Enters,
 	// which would submit whatever half-typed input already sits in each target
@@ -1472,12 +1467,15 @@ func (m *Model) sendWith(
 	return *m, tea.Quit
 }
 
-func (m *Model) recordHistory(targetPanes, targetAgentTypes []string, start time.Time, err error) {
-	sentPrompt := m.selected.Prompt
-	if m.editDraft != "" {
-		sentPrompt = m.editDraft
+func (m *Model) selectedPrompt() string {
+	if m.editDraft != nil {
+		return *m.editDraft
 	}
-	entry := history.NewEntry(m.session, targetPanes, sentPrompt, history.SourcePalette)
+	return m.selected.Prompt
+}
+
+func (m *Model) recordHistory(targetPanes, targetAgentTypes []string, start time.Time, err error) {
+	entry := history.NewEntry(m.session, targetPanes, m.selectedPrompt(), history.SourcePalette)
 	entry.SetAgentTypes(targetAgentTypes)
 	entry.Template = m.selected.Key
 	entry.DurationMs = int(time.Since(start) / time.Millisecond)
@@ -2318,7 +2316,7 @@ func (m Model) viewTargetPhase() string {
 		Padding(0, 1).
 		Render(m.selected.Label)
 
-	if m.editDraft != "" {
+	if m.editDraft != nil {
 		editedBadge := lipgloss.NewStyle().
 			Foreground(t.Yellow).
 			Italic(true).
@@ -2554,7 +2552,7 @@ func (m Model) viewSelectAgentsPhase() string {
 		Foreground(t.Text).
 		Padding(0, 1).
 		Render(m.selected.Label)
-	if m.editDraft != "" {
+	if m.editDraft != nil {
 		editedBadge := lipgloss.NewStyle().Foreground(t.Yellow).Italic(true).Render("(edited)")
 		b.WriteString("  " + dimStyle.Render("Sending:") + " " + cmdBadge + " " + editedBadge + "\n\n")
 	} else {

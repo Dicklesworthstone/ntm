@@ -306,7 +306,6 @@ func TestQuestionMarkTypesIntoFilter(t *testing.T) {
 func TestEditPhaseTypingQDoesNotQuit(t *testing.T) {
 	m := New("test-session", testCommands)
 	m.selected = &testCommands[0]
-	m.editDraft = ""
 	_ = m.enterEditPhase()
 
 	newModel, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'q'}})

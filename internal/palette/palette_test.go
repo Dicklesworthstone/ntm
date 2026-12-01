@@ -153,7 +153,8 @@ func TestReloadMsgClearsSelectedCommandWhenRemoved(t *testing.T) {
 	m := New("test-session", testCommands)
 	m.selected = &m.commands[0]
 	m.phase = PhaseTarget
-	m.editDraft = "keep me?"
+	draft := "keep me?"
+	m.editDraft = &draft
 
 	updated, _ := m.Update(ReloadMsg{Commands: []config.PaletteCmd{
 		{Key: "other", Label: "Other", Category: "Quick Actions", Prompt: "Something else"},
@@ -166,8 +167,8 @@ func TestReloadMsgClearsSelectedCommandWhenRemoved(t *testing.T) {
 	if result.phase != PhaseCommand {
 		t.Fatalf("expected palette to return to command phase, got %v", result.phase)
 	}
-	if result.editDraft != "" {
-		t.Fatalf("expected edit draft to be cleared, got %q", result.editDraft)
+	if result.editDraft != nil {
+		t.Fatalf("expected edit draft to be cleared, got %q", *result.editDraft)
 	}
 }
 
@@ -1232,8 +1233,8 @@ func TestComposeCustomMessageShortcut(t *testing.T) {
 	if m.phase != PhaseTarget {
 		t.Fatalf("expected ctrl+s to advance to PhaseTarget, got %v", m.phase)
 	}
-	if m.editDraft != "please run the tests" {
-		t.Fatalf("expected composed text to be captured, got %q", m.editDraft)
+	if got := m.selectedPrompt(); got != "please run the tests" {
+		t.Fatalf("expected composed text to be captured, got %q", got)
 	}
 }
 
@@ -1268,12 +1269,36 @@ func TestSendRefusesEmptyMessage(t *testing.T) {
 	}
 
 	// A whitespace-only draft is likewise refused.
-	m.editDraft = "   \n\t "
+	draft := "   \n\t "
+	m.editDraft = &draft
 	m.phase = PhaseTarget
 	model, _ = m.send()
 	m = model.(Model)
 	if m.sent || m.phase != PhaseEdit {
 		t.Fatalf("whitespace-only message must be refused too (sent=%v phase=%v)", m.sent, m.phase)
+	}
+}
+
+func TestPaletteClearedTemplateCannotResendOriginal(t *testing.T) {
+	m := New("empty-edit", testCommands)
+	press := func(key tea.KeyMsg) {
+		out, _ := m.Update(key)
+		m = out.(Model)
+	}
+	press(tea.KeyMsg{Type: tea.KeyEnter})
+	original := m.selected.Prompt
+	press(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'e'}})
+	if original == "" || m.editInput.Value() != original {
+		t.Fatalf("editor did not open on template: %q", m.editInput.Value())
+	}
+	m.editInput.SetValue("")
+	press(tea.KeyMsg{Type: tea.KeyCtrlS})
+	press(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}})
+	if m.sent || m.err != nil || m.phase != PhaseEdit || m.editInput.Value() != "" || m.editNotice == "" {
+		t.Fatalf("cleared template send: phase=%v sent=%v err=%v editor=%q notice=%q", m.phase, m.sent, m.err, m.editInput.Value(), m.editNotice)
+	}
+	if m.selected.Prompt != original {
+		t.Fatal("editing mutated the underlying command template")
 	}
 }
 
