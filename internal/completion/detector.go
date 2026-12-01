@@ -569,7 +569,8 @@ func assignmentEligibleForCompletionScan(a *assignment.Assignment) bool {
 
 // checkAssignment checks a single assignment for completion
 func (d *CompletionDetector) checkAssignment(ctx context.Context, a *assignment.Assignment) (*CompletionEvent, error) {
-	if _, err := assignment.CanonicalPaneIdentity(a); err != nil {
+	physicalTarget, err := assignment.CanonicalPaneIdentity(a)
+	if err != nil {
 		return nil, err
 	}
 	startTime := a.AssignedAt
@@ -591,6 +592,20 @@ func (d *CompletionDetector) checkAssignment(ctx context.Context, a *assignment.
 	if err != nil {
 		if errors.Is(err, assignment.ErrPaneIdentityMigrationRequired) {
 			return nil, err
+		}
+		// Moving a pane to another session preserves its physical identity
+		// and running agent. Session-local absence cannot authorize releasing
+		// that agent's assignment, claim, or file reservations.
+		allPanes, inventoryErr := tmux.GetAllPanesContext(ctx)
+		if inventoryErr != nil {
+			return nil, fmt.Errorf("verify missing assignment pane %s across tmux sessions: %w", physicalTarget, inventoryErr)
+		}
+		for _, sessionPanes := range allPanes {
+			for _, candidate := range sessionPanes {
+				if candidate.ID == physicalTarget {
+					return nil, nil
+				}
+			}
 		}
 		return &CompletionEvent{
 			Pane:       a.Pane,

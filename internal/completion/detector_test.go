@@ -1855,6 +1855,104 @@ func TestCompletionPatternRequiresBeadClosedConfirmation(t *testing.T) {
 	}
 }
 
+func TestMissingSessionPaneRequiresServerWideAbsenceBeforeTerminalReconciliation(t *testing.T) {
+	const session = "completion-owner"
+	for _, tc := range []struct {
+		name           string
+		ownerSession   string
+		inventoryError bool
+		wantFailure    bool
+	}{
+		{name: "moved to another session", ownerSession: "another-session"},
+		{name: "returned before full inventory", ownerSession: session},
+		{name: "global inventory unavailable", inventoryError: true},
+		{name: "physical pane absent", wantFailure: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			dir := t.TempDir()
+			local := strings.Join([]string{
+				"%92", "2", session + "__cod_2", "codex", "120", "50", "1",
+				"1", "4242", "0", "codex", "", "", "0", "[]",
+			}, tmux.FieldSeparator) + "\n"
+			global := strings.Join([]string{
+				session, "%92", "2", session + "__cod_2", "codex", "120", "50", "1",
+				"4242", "0", "codex", "", "", "0", "[]",
+			}, tmux.FieldSeparator) + "\n"
+			if tc.ownerSession != "" {
+				global += strings.Join([]string{
+					tc.ownerSession, "%91", "1", "still-working", "codex", "120", "50", "1",
+					"4243", "0", "codex", "", "", "0", "[]",
+				}, tmux.FieldSeparator) + "\n"
+			}
+			script := "#!/bin/sh\ncase \"$1 $2\" in\n" +
+				"'list-panes -a') [ \"$NTM_TEST_COMPLETION_GLOBAL_ERROR\" != 1 ] || exit 1; cat \"$NTM_TEST_COMPLETION_GLOBAL\" ;;\n" +
+				"'list-panes -s') cat \"$NTM_TEST_COMPLETION_LOCAL\" ;;\n" +
+				"*) exit 1 ;;\nesac\n"
+			for name, data := range map[string]string{"local": local, "global": global, "tmux": script} {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Setenv("NTM_TMUX_BINARY", filepath.Join(dir, "tmux"))
+			t.Setenv("NTM_TEST_COMPLETION_LOCAL", filepath.Join(dir, "local"))
+			t.Setenv("NTM_TEST_COMPLETION_GLOBAL", filepath.Join(dir, "global"))
+			if tc.inventoryError {
+				t.Setenv("NTM_TEST_COMPLETION_GLOBAL_ERROR", "1")
+			}
+			if panes, err := tmux.GetPanesWithActivityContext(t.Context(), session); err != nil || len(panes) != 1 || panes[0].Pane.ID != "%92" {
+				t.Fatalf("local topology fixture: panes=%+v error=%v", panes, err)
+			}
+
+			store := assignment.NewStore(session)
+			const beadID = "bd-completion-owner"
+			store.Assignments[beadID] = &assignment.Assignment{
+				BeadID: beadID, Pane: 1, AgentType: "codex", AgentName: "CodexOne",
+				Status: assignment.StatusWorking, AssignedAt: time.Now().UTC(),
+				IdempotencyKey: "owner-key", ClaimActor: "CodexOne/owner-key",
+				DispatchTarget: "%91", OccupancyKey: "%91", DispatchState: assignment.DispatchSent,
+				DispatchReceiptID: "delivery-91", ReservationRequired: true,
+				ReservationState: assignment.ReservationReserved, ReservationCompleted: true,
+				ReservationAgent: "CodexOne", ReservationTarget: "%91", ReservationIDs: []int{911},
+				ReservedPaths: []string{"internal/completion/detector.go"},
+			}
+			if err := store.Save(); err != nil {
+				t.Fatal(err)
+			}
+			detector := NewWithConfig(session, store, DefaultConfig())
+			cleanupCalls := 0
+			detector.SetTerminalReconciler(func(ctx context.Context, current *assignment.Assignment) (bool, error) {
+				cleanupCalls++
+				if _, err := store.RecordClearLeasesReleased(ctx, beadID); err != nil {
+					return false, err
+				}
+				if _, err := store.RecordTerminalClaimReleased(ctx, beadID); err != nil {
+					return false, err
+				}
+				err := store.CompleteTerminalReconciliation(ctx, beadID, current.PendingTerminalStatus, current.PendingTerminalReason)
+				return err == nil, err
+			})
+			events := make(chan CompletionEvent, 1)
+			detector.checkAll(t.Context(), events)
+			current := store.Get(beadID)
+			if tc.wantFailure {
+				if cleanupCalls != 1 || current.Status != assignment.StatusFailed || len(events) != 1 {
+					t.Fatalf("missing owner did not release ownership: cleanup=%d current=%+v events=%d", cleanupCalls, current, len(events))
+				}
+				if event := <-events; !event.IsFailed || event.Method != MethodPaneLost {
+					t.Fatalf("missing owner event=%+v", event)
+				}
+				return
+			}
+			if cleanupCalls != 0 || len(events) != 0 || current.Status != assignment.StatusWorking ||
+				current.ClearState != assignment.ClearStateNone || current.PendingCompletionEventID != "" ||
+				current.ClaimActor != "CodexOne/owner-key" || !reflect.DeepEqual(current.ReservationIDs, []int{911}) {
+				t.Fatalf("unproven owner loss released work: cleanup=%d current=%+v events=%d", cleanupCalls, current, len(events))
+			}
+		})
+	}
+}
+
 // Failure wording in a prompt, old tool output, or a recovering agent's
 // transcript cannot authorize releasing the current assignment's claim and
 // reservations. Exercise the full polling and durable reconciliation path,
