@@ -497,8 +497,9 @@ func containsShortForm(title, short string) bool {
 // For example: "cc" -> "claude", "cod" -> "codex"
 func ResolveAgentType(t string) string {
 	trimmed := strings.TrimSpace(t)
+	canonical := agent.AgentType(trimmed).Canonical()
 
-	switch agent.AgentType(trimmed).Canonical() {
+	switch canonical {
 	case agent.AgentTypeClaudeCode:
 		return "claude"
 	case agent.AgentTypeCodex:
@@ -528,7 +529,7 @@ func ResolveAgentType(t string) string {
 	case agent.AgentTypeUnknown:
 		return "unknown"
 	default:
-		return strings.ToLower(trimmed)
+		return strings.ToLower(string(canonical))
 	}
 }
 
@@ -667,6 +668,7 @@ func encodeJSON(v interface{}) error {
 
 // agentTypeString converts AgentType to string for JSON
 func agentTypeString(t tmux.AgentType) string {
+	t = t.Canonical()
 	switch t {
 	case tmux.AgentClaude:
 		return "claude"

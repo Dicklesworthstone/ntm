@@ -25,6 +25,8 @@ type PluginPatterns struct {
 	Idle    []*regexp.Regexp
 	Working []*regexp.Regexp
 	Error   []*regexp.Regexp
+	// canonical keeps aliases attached to the pane type emitted at spawn.
+	canonical AgentType
 }
 
 // Declared reports whether the plugin supplied at least one pattern of any
@@ -47,10 +49,12 @@ func pluginKey(name string) AgentType {
 }
 
 // RegisterPlugin records name as a plugin agent type together with its
-// readiness patterns. Registering the same name again replaces the previous
-// patterns. An empty name is rejected; an invalid regexp is rejected with the
+// readiness patterns and optional aliases. Registering the same name again
+// replaces its patterns, including those of previously registered aliases.
+// Built-in names and aliases remain authoritative. An empty name is rejected;
+// an invalid regexp is rejected with the
 // offending pattern named, and nothing from that call is registered.
-func RegisterPlugin(name string, idle, working, errs []string) error {
+func RegisterPlugin(name string, idle, working, errs []string, aliases ...string) error {
 	key := pluginKey(name)
 	if key == "" {
 		return fmt.Errorf("plugin agent type must not be empty")
@@ -70,7 +74,7 @@ func RegisterPlugin(name string, idle, working, errs []string) error {
 		}
 		return out, nil
 	}
-	var pp PluginPatterns
+	pp := PluginPatterns{canonical: key}
 	var err error
 	if pp.Idle, err = compile("idle", idle); err != nil {
 		return err
@@ -82,7 +86,22 @@ func RegisterPlugin(name string, idle, working, errs []string) error {
 		return err
 	}
 	pluginPatternsMu.Lock()
+	for alias, previous := range pluginPatterns {
+		if previous.canonical == key {
+			pluginPatterns[alias] = pp
+		}
+	}
 	pluginPatterns[key] = pp
+	for _, name := range aliases {
+		alias := pluginKey(name)
+		if alias == "" || alias == AgentTypeUser || alias == AgentTypeUnknown {
+			continue
+		}
+		if _, builtIn := harnessAliasIndex[string(alias)]; builtIn {
+			continue
+		}
+		pluginPatterns[alias] = pp
+	}
 	pluginPatternsMu.Unlock()
 	return nil
 }

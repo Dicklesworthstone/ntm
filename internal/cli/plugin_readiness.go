@@ -19,17 +19,12 @@ import (
 // so callers that need the list (deps, send) can reuse them.
 func registerLoadedAgentPlugins(loaded []plugins.AgentPlugin) []plugins.AgentPlugin {
 	for _, p := range loaded {
-		for _, name := range []string{p.Name, p.Alias} {
-			if name == "" {
-				continue
-			}
-			if err := agentpkg.RegisterPlugin(name, p.Readiness.IdlePatterns, p.Readiness.WorkingPatterns, p.Readiness.ErrorPatterns); err != nil {
-				slog.Warn("agent plugin readiness patterns rejected; pane classification falls back to generic heuristics",
-					"plugin", p.Name, "error", err)
-				// The type itself must still be recognised (status, robot,
-				// send, deps) even when its patterns are unusable.
-				_ = agentpkg.RegisterPlugin(name, nil, nil, nil)
-			}
+		if err := agentpkg.RegisterPlugin(p.Name, p.Readiness.IdlePatterns, p.Readiness.WorkingPatterns, p.Readiness.ErrorPatterns, p.Alias); err != nil {
+			slog.Warn("agent plugin readiness patterns rejected; pane classification falls back to generic heuristics",
+				"plugin", p.Name, "error", err)
+			// The type and alias must still be recognised (status, robot,
+			// send, deps) even when their patterns are unusable.
+			_ = agentpkg.RegisterPlugin(p.Name, nil, nil, nil, p.Alias)
 		}
 	}
 	return loaded

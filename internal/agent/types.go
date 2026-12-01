@@ -72,6 +72,9 @@ func (t AgentType) Canonical() AgentType {
 	case "unknown":
 		return AgentTypeUnknown
 	default:
+		if patterns, ok := LookupPluginPatterns(AgentType(lower)); ok && patterns.canonical != "" {
+			return patterns.canonical
+		}
 		return AgentType(trimmed)
 	}
 }

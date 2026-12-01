@@ -1,13 +1,17 @@
 package cli
 
 import (
+	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
 	agentpkg "github.com/Dicklesworthstone/ntm/internal/agent"
 	"github.com/Dicklesworthstone/ntm/internal/plugins"
+	"github.com/Dicklesworthstone/ntm/internal/robot"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
 
@@ -94,6 +98,129 @@ func TestRegisterPluginSendFlags(t *testing.T) {
 	}
 	if targets.MatchesPane(tmux.Pane{Type: tmux.AgentClaude}) {
 		t.Fatal("plugin selector must not match other types")
+	}
+}
+
+// A configured plugin must be targetable through both public send surfaces.
+// Keep the same live pane through boot, busy/error refusal, and an idle retry;
+// the fake replaces only the external tmux executable, never the dispatcher.
+func TestPluginSendSurfacesHonorReadinessAndAliases(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("tmux fixture requires /bin/sh")
+	}
+	const pluginTOML = `[agent]
+name = "SendReady"
+alias = "srdy"
+command = "sendready"
+[agent.readiness]
+idle_patterns = ['^PLUGIN READY$']
+working_patterns = ['^WORKING$']
+error_patterns = ['^ERROR:']
+`
+	const message = "continue the plugin review"
+	for _, surface := range []struct {
+		name, filter string
+		robot, stage bool
+	}{
+		{name: "CLI alias", filter: "srdy"},
+		{name: "robot canonical name", filter: " SendReady ", robot: true},
+		{name: "robot alias staging", filter: "SRDY", robot: true, stage: true},
+	} {
+		t.Run(surface.name, func(t *testing.T) {
+			projectRoot, logPath := workflowCommandTmuxFixture(t, "stable")
+			cfg.Robot.Semantic.Stamp = false
+			t.Setenv("NTM_CONFIG", filepath.Join(projectRoot, "config.toml"))
+			agentsDir := filepath.Join(projectRoot, "agents")
+			writePluginTOML(t, agentsDir, pluginTOML)
+			registerAgentPluginTypes(agentsDir)
+			for name, content := range map[string]string{
+				"pane-kind": "SendReady", "pane-command": "sendready",
+			} {
+				if err := os.WriteFile(filepath.Join(projectRoot, name), []byte(content), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, frame := range []struct {
+				name, output, wantError string
+			}{
+				{name: "booting", wantError: "still booting"},
+				{name: "busy", output: "WORKING\nPLUGIN READY\n", wantError: "is working"},
+				{name: "error", output: "ERROR: authentication failed\nPLUGIN READY\n", wantError: "declared error"},
+				{name: "old ready marker", output: "PLUGIN READY\n" + strings.Repeat("Initializing...\n", 20), wantError: "idle composer not visible"},
+				{name: "idle retry", output: "PLUGIN READY\n"},
+			} {
+				t.Run(frame.name, func(t *testing.T) {
+					if err := os.WriteFile(filepath.Join(projectRoot, "pane-output"), []byte(frame.output), 0600); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(logPath, nil, 0600); err != nil {
+						t.Fatal(err)
+					}
+					var success bool
+					var delivered, failed int
+					var diagnostic string
+					if surface.robot {
+						enter := !surface.stage
+						result, err := robot.GetSend(robot.SendOptions{
+							Context: t.Context(), Session: "evidence-run", AgentTypes: []string{surface.filter},
+							Message: message, Enter: &enter,
+						})
+						if err != nil {
+							t.Fatal(err)
+						}
+						if len(result.Targets) != 1 || result.Targets[0] != "1" {
+							t.Fatalf("plugin type selector did not resolve the pane: %+v", result)
+						}
+						success, delivered, failed = result.Success, len(result.Successful), len(result.Failed)
+						diagnostic = result.Error
+						for _, failure := range result.Failed {
+							diagnostic += " " + failure.Error
+						}
+					} else {
+						cmd := newSendCmd()
+						cmd.SilenceErrors, cmd.SilenceUsage = true, true
+						cmd.SetOut(io.Discard)
+						cmd.SetErr(io.Discard)
+						cmd.SetArgs([]string{"evidence-run", message, "--" + surface.filter,
+							"--no-hooks", "--no-cass", "--no-cass-check", "--force-non-interactive"})
+						stdout, runErr := captureStdout(t, func() error { return cmd.ExecuteContext(t.Context()) })
+						var result SendResult
+						if err := json.Unmarshal([]byte(stdout), &result); err != nil {
+							t.Fatalf("decode send result: %v; stdout=%q; command error=%v", err, stdout, runErr)
+						}
+						if frame.wantError == "" && runErr != nil {
+							t.Fatal(runErr)
+						}
+						success, delivered, failed, diagnostic = result.Success, result.Delivered, result.Failed, result.Error
+					}
+					calls, err := os.ReadFile(logPath)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if frame.wantError != "" {
+						if success || delivered != 0 || failed != 1 || !strings.Contains(diagnostic, frame.wantError) {
+							t.Fatalf("not-ready send: success=%v delivered=%d failed=%d error=%q", success, delivered, failed, diagnostic)
+						}
+						for _, operation := range []string{"send-keys", "load-buffer", "paste-buffer"} {
+							if strings.Contains(string(calls), operation) {
+								t.Fatalf("refused send actuated %s: %s", operation, calls)
+							}
+						}
+						return
+					}
+					if !success || delivered != 1 || failed != 0 || strings.Count(string(calls), "send-keys -t %91 -l -- "+message+"\n") != 1 {
+						t.Fatalf("idle retry did not deliver exactly once: success=%v delivered=%d failed=%d error=%q calls=%s", success, delivered, failed, diagnostic, calls)
+					}
+					wantEnters := 2
+					if surface.stage {
+						wantEnters = 0
+					}
+					if strings.Count(string(calls), "send-keys -t %91 Enter\n") != wantEnters {
+						t.Fatalf("plugin delivery changed its submission protocol: %s", calls)
+					}
+				})
+			}
+		})
 	}
 }
 

@@ -19,6 +19,7 @@ import (
 
 	"github.com/Dicklesworthstone/ntm/internal/agent"
 	"github.com/Dicklesworthstone/ntm/internal/process"
+	"github.com/Dicklesworthstone/ntm/internal/util"
 )
 
 // bufferSeq is a monotonic counter that ensures unique tmux buffer names
@@ -3108,6 +3109,8 @@ func InspectComposer(capture string, agentType AgentType) ComposerState {
 // chrome for an agent type whose marker we know. Unknown agent types, empty
 // captures, and capture errors all return ready=true (fail open) so a
 // detection gap can never block deliveries that used to work.
+// Custom plugins with declared readiness patterns require an observable live
+// composer: those patterns are the plugin's explicit input-readiness contract.
 //
 // paneWidth is the real tmux pane width used by the width-adaptive working
 // detectors (bd-eeifh); pass 0 when unknown.
@@ -3148,6 +3151,34 @@ func (c *Client) ComposerReadyForDelivery(ctx context.Context, target string, ag
 			return true, ""
 		}
 		return false, "pi composer not visible: pane appears to be initializing or showing a dialog; a typed prompt would be swallowed"
+	}
+	if patterns, registered := agent.LookupPluginPatterns(canonical); registered && !canonical.IsValid() && patterns.Declared() {
+		capture, err := c.CapturePaneVisibleContext(ctx, target)
+		if err != nil {
+			return false, fmt.Sprintf("%s readiness cannot be verified: %v", canonical, err)
+		}
+		if strings.TrimSpace(capture) == "" {
+			return false, fmt.Sprintf("%s composer not drawn yet: pane is still booting", canonical)
+		}
+		if agent.TrustDialogVisible(capture) || agent.HasTrailingShellExitPrompt(capture) {
+			return false, fmt.Sprintf("%s composer unavailable: pane is showing a trust dialog or exited to shell", canonical)
+		}
+		if gate, gated := agent.DetectInteractiveGate(capture, paneWidth); gated {
+			return false, fmt.Sprintf("%s interactive gate active (%s): a typed prompt would be swallowed", canonical, gate)
+		}
+		capture = strings.TrimRight(capture, "\r\n \t")
+		liveTail := util.GetLastNLines(capture, util.WidthAdaptiveTailLines(paneWidth, 15))
+		if agent.PluginErrorShowing(liveTail, canonical) {
+			return false, fmt.Sprintf("%s is showing a declared error; inspect the pane before sending work", canonical)
+		}
+		if agent.PluginActivelyWorking(capture, canonical, paneWidth) {
+			return false, fmt.Sprintf("%s is working; wait for its idle composer before sending work", canonical)
+		}
+		idleTail := util.GetLastNLines(capture, util.WidthAdaptiveTailLines(paneWidth, 5))
+		if idle, declared := agent.PluginIdlePromptShowing(idleTail, canonical); declared && !idle {
+			return false, fmt.Sprintf("%s idle composer not visible: declared readiness pattern did not match", canonical)
+		}
+		return true, ""
 	}
 	markers := composerMarkersForAgent(canonical)
 	if len(markers) == 0 {

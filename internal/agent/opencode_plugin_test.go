@@ -194,6 +194,40 @@ func TestRegisterPlugin(t *testing.T) {
 	}
 }
 
+func TestPluginAliasesShareCanonicalTypeAndReadiness(t *testing.T) {
+	resetPluginPatternsForTest()
+	t.Cleanup(resetPluginPatternsForTest)
+	if err := RegisterPlugin(" Hermes ", []string{`^ready$`}, []string{`^working$`}, nil, " HM ", "cc", "user"); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []AgentType{"hermes", "HERMES", "hm", " HM "} {
+		if got := name.Canonical(); got != "hermes" || !name.IsRegisteredAgent() {
+			t.Fatalf("registered plugin %q resolves to %q", name, got)
+		}
+		if match, ok := MatchPluginReadiness("ready", name); !ok || !match.Idle {
+			t.Fatalf("alias %q lost its canonical readiness patterns: %+v, %v", name, match, ok)
+		}
+	}
+	if AgentType("cc").Canonical() != AgentTypeClaudeCode || IsPluginType("cc") || IsPluginType("user") {
+		t.Fatal("a plugin alias must not replace a built-in agent or operator type")
+	}
+	if err := RegisterPlugin("hermes", []string{`^next ready$`}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if match, ok := MatchPluginReadiness("next ready", "hm"); !ok || !match.Idle {
+		t.Fatalf("reloading the plugin left stale alias patterns: %+v, %v", match, ok)
+	}
+	if match, _ := MatchPluginReadiness("ready", "hm"); match.Idle {
+		t.Fatal("old readiness remained active through the alias after reload")
+	}
+	if err := RegisterPlugin("hermes", []string{"("}, nil, nil, "rejected-alias"); err == nil {
+		t.Fatal("invalid update must be rejected")
+	}
+	if IsPluginType("rejected-alias") || AgentType("hm").Canonical() != "hermes" {
+		t.Fatal("rejected update changed the registered identities")
+	}
+}
+
 // Chrome of a fictional plugin agent ("pix"): idle shows a ready bar; a turn
 // in flight adds a "[stop]" hint above it. The generic heuristics know
 // neither line, so any verdict below comes from the declared patterns.

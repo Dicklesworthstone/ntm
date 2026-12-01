@@ -501,7 +501,8 @@ func PrepareTMUXDelivery(ctx context.Context, delivery Delivery) (string, error)
 	// menu instead of its input box, silently swallows pasted prompts while
 	// the send reports success. The check fails open on capture problems and
 	// unknown agent types, so it can only refuse when the screen positively
-	// shows neither a composer nor working-state chrome.
+	// shows neither a composer nor working-state chrome. Plugins that declare
+	// readiness patterns require those checks to succeed before delivery.
 	if ready, reason := tmux.ComposerReadyForDelivery(ctx, target, delivery.Target.AgentType, delivery.Target.Pane.Width); !ready {
 		return "", GuaranteeNoDeliveryActuation(fmt.Errorf("pane %s not ready for delivery: %s", target, reason))
 	}
@@ -1176,7 +1177,7 @@ func normalizeAgentFilters(input []AgentFilter) ([]AgentFilter, error) {
 	seen := make(map[string]struct{}, len(input))
 	for _, filter := range input {
 		canonical := filter.Type.Canonical()
-		if canonical == "" || (!canonical.IsValid() && canonical != tmux.AgentUnknown) {
+		if canonical == "" || (!canonical.IsValid() && !canonical.IsRegisteredAgent() && canonical != tmux.AgentUnknown) {
 			return nil, &Error{Code: ErrInvalidRequest, Err: fmt.Errorf("unknown agent type %q", filter.Type)}
 		}
 		variant := strings.TrimSpace(filter.Variant)

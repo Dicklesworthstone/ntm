@@ -61,6 +61,7 @@ case " $* " in
     ;;
   *" capture-pane "*)
     : > "$NTM_TEST_TRUST_LOG.captured"
+    if [ "${NTM_TEST_CAPTURE_ERROR:-}" = 1 ]; then exit 1; fi
     cat "$NTM_TEST_TRUST_SCREEN"
     ;;
   *" send-keys "*)
@@ -92,6 +93,7 @@ esac
 	t.Setenv("NTM_TEST_COMPOSER_AFTER_CLEAR", "")
 	t.Setenv("NTM_TEST_ROTATION_TOKEN", "")
 	t.Setenv("NTM_TEST_PANE_CHANGED", "")
+	t.Setenv("NTM_TEST_CAPTURE_ERROR", "")
 	original := tmux.DefaultClient
 	tmux.DefaultClient = tmux.NewClient("")
 	t.Cleanup(func() { tmux.DefaultClient = original })
@@ -230,6 +232,62 @@ func TestPluginDeliveryChecksLiveProcess(t *testing.T) {
 			for _, call := range strings.FieldsFunc(string(calls), func(r rune) bool { return r == '\n' }) {
 				if !strings.HasPrefix(call, "display-message ") && !strings.HasPrefix(call, "list-panes ") && !strings.HasPrefix(call, "capture-pane ") {
 					t.Fatalf("unexpected mutation during plugin preflight: %s", call)
+				}
+			}
+		})
+	}
+}
+
+func TestPluginDeliveryRequiresDeclaredReadiness(t *testing.T) {
+	const plugin = "dispatch-ready-plugin"
+	if err := agent.RegisterPlugin(plugin, []string{`^PLUGIN READY$`}, []string{`^WORKING$`}, []string{`^ERROR:`}, "dispatch-ready-alias"); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, capture, wantError string
+		captureError             bool
+	}{
+		{name: "blank boot", wantError: "still booting"},
+		{name: "initializing", capture: "Loading plugin configuration...", wantError: "idle composer not visible"},
+		{name: "working vetoes persistent composer", capture: "WORKING\nPLUGIN READY", wantError: "is working"},
+		{name: "error vetoes composer", capture: "ERROR: authentication failed\nPLUGIN READY", wantError: "declared error"},
+		{name: "idle scrollback cannot authorize input", capture: "PLUGIN READY\n" + strings.Repeat("initializing\n", 20), wantError: "idle composer not visible"},
+		{name: "capture failure", capture: "PLUGIN READY", wantError: "readiness cannot be verified", captureError: true},
+		{name: "ready", capture: "\x1b[32mPLUGIN READY\x1b[0m\n\n   \n"},
+		{name: "historical error cleared", capture: "ERROR: recovered\n" + strings.Repeat("completed output\n", 20) + "PLUGIN READY\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, log := installTrustDialogTMUX(t, tc.capture)
+			t.Setenv("NTM_TEST_LIVE_COMMAND", plugin)
+			t.Setenv("NTM_TEST_LIVE_TYPE", plugin)
+			if tc.captureError {
+				t.Setenv("NTM_TEST_CAPTURE_ERROR", "1")
+			}
+			svc, err := NewService(Ports{Redactor: AllowAllRedactor{}, Deliverer: TMUXDeliverer{}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := svc.Execute(t.Context(), Request{
+				Session: "plugin-test", Message: "review this change", ClearInput: true,
+				Panes:        []tmux.Pane{{ID: "%12", Type: plugin, Command: plugin, Width: 120}},
+				AgentFilters: []AgentFilter{{Type: "dispatch-ready-alias"}},
+			})
+			calls, readErr := os.ReadFile(log)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if tc.wantError == "" {
+				if err != nil || !result.Success || result.Delivered != 1 || strings.Count(string(calls), "-l -- review this change\n") != 1 {
+					t.Fatalf("ready plugin did not receive exactly one prompt: result=%+v error=%v calls=%s", result, err, calls)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantError) || !IsGuaranteedNoDeliveryActuation(err) || result.Success || result.Delivered != 0 || result.Failed != 1 {
+				t.Fatalf("not-ready plugin: result=%+v err=%v; want retry-safe refusal %q", result, err, tc.wantError)
+			}
+			for _, operation := range []string{"send-keys", "load-buffer", "paste-buffer"} {
+				if strings.Contains(string(calls), operation) {
+					t.Fatalf("readiness refusal actuated %s: %s", operation, calls)
 				}
 			}
 		})

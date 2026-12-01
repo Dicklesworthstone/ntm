@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Dicklesworthstone/ntm/internal/agent"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
 
@@ -81,6 +82,26 @@ func TestPlanTargetsDeterministicTopologyAndDefaultUserExclusion(t *testing.T) {
 	if targets[0].AgentType != tmux.AgentUnknown || targets[1].AgentType != tmux.AgentClaude || targets[2].AgentType != tmux.AgentCodex {
 		t.Fatalf("agent types not topology-aligned: %+v", targets)
 	}
+}
+
+func TestPlanTargetsRegisteredPluginAliases(t *testing.T) {
+	const plugin = "plan-custom-agent"
+	if err := agent.RegisterPlugin(plugin, nil, nil, nil, "plan-custom-alias"); err != nil {
+		t.Fatal(err)
+	}
+	panes := []tmux.Pane{
+		testPane("%1", 0, 0, tmux.AgentClaude, "review"),
+		testPane("%2", 0, 1, "PLAN-CUSTOM-AGENT", "review"),
+		testPane("%3", 0, 2, plugin, "implement"),
+	}
+	for _, name := range []tmux.AgentType{plugin, " PLAN-CUSTOM-ALIAS "} {
+		targets, err := PlanTargets(Request{Panes: panes, AgentFilters: []AgentFilter{{Type: name, Variant: "Review"}}})
+		if err != nil || len(targets) != 1 || targets[0].Ref.ID != "%2" || targets[0].AgentType != plugin {
+			t.Fatalf("plugin filter %q: targets=%+v err=%v", name, targets, err)
+		}
+	}
+	_, err := PlanTargets(Request{Panes: panes, AgentFilters: []AgentFilter{{Type: "unregistered-agent"}}})
+	requireCode(t, err, ErrInvalidRequest)
 }
 
 func TestPlanTargetsRotationQuarantineHonorsSelection(t *testing.T) {
