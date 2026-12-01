@@ -825,7 +825,10 @@ func (c *SessionCoordinator) recoverPendingAssignment(ctx context.Context, store
 		IdempotencyKey: recorded.IdempotencyKey, RecoveredIntentSHA256: recoveredIntent,
 		RequireReservation:        recorded.ReservationRequired,
 		AllowReservationDiscovery: recorded.ReservationDiscovery,
-		RequestedPaths:            append([]string(nil), work.FilesToReserve...), ReservationTTL: time.Hour,
+		// Preserve the original request identity. The atomic coordinator
+		// restores discovered scope from ReservationRequested when resuming
+		// acquisition; promoting it to explicit input changes the intent.
+		RequestedPaths: append([]string(nil), recorded.ReservationInputPaths...), ReservationTTL: time.Hour,
 	}
 	return c.executeAtomicAssignment(ctx, store, work, request)
 }

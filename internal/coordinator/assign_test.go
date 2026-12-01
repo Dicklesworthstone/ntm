@@ -2482,77 +2482,94 @@ func TestAssignWorkAppliesLiveConfiguredOperatorGateBeforeClaimAndDispatch(t *te
 
 func TestAssignWorkRecoversKnownUnsentIntentWithOriginalIdentity(t *testing.T) {
 	t.Parallel()
-	session := testSessionName(t, "coordinator-recover-pending")
-	request := assignmentstore.AtomicRequest{
-		BeadID: "ntm-recover", BeadTitle: "Recover internal/coordinator/assign.go",
-		Target: "%91", OccupancyKey: "%91", Pane: 1, AgentType: "cod", AgentName: "BlueLake",
-		Actor: "BlueLake", Prompt: "durable coordinator recovery prompt", IdempotencyKey: "coordinator-recovery-key",
-		RequireReservation: true, RequestedPaths: []string{"internal/coordinator/assign.go"}, ReservationTTL: time.Hour,
-	}
-	store := assignmentstore.NewStore(session)
-	actor := assignmentstore.StableClaimActor(request.Actor, request.IdempotencyKey)
-	if _, err := store.RecordAtomicIntent(request, actor, time.Now().UTC()); err != nil {
-		t.Fatalf("RecordAtomicIntent: %v", err)
-	}
-	if _, err := store.RecordAtomicClaim(request, assignmentstore.ClaimReceipt{
-		BeadID: request.BeadID, Actor: actor, Status: "in_progress", ClaimedAt: time.Now().UTC(),
-	}); err != nil {
-		t.Fatalf("RecordAtomicClaim: %v", err)
-	}
-	if err := store.RecordAtomicReservation(request.BeadID, request.IdempotencyKey, assignmentstore.ReservationFailed,
-		assignmentstore.LeaseReceipt{AgentName: request.AgentName, Target: request.Target, Requested: request.RequestedPaths},
-		assignmentstore.GuaranteeNoReservation(errors.New("first reservation attempt was not granted"))); err != nil {
-		t.Fatalf("RecordAtomicReservation: %v", err)
-	}
-
-	c := New(session, t.TempDir(), &agentmail.Client{}, "CoordinatorAgent")
-	addEligibleCoordinatorAgent(c, request.Target, request.AgentName)
-	claimCalls := 0
-	reserveCalls := 0
-	dispatchCalls := 0
-	c.atomicCoordinatorFactory = func(store *assignmentstore.AssignmentStore) *assignmentstore.AtomicCoordinator {
-		claim := assignmentstore.ClaimFunc(func(context.Context, string, string) (assignmentstore.ClaimReceipt, error) {
-			claimCalls++
-			return assignmentstore.ClaimReceipt{}, errors.New("claim must not repeat for a claimed row")
-		})
-		reserve := assignmentstore.ReservationFunc(func(_ context.Context, req assignmentstore.ReservationRequest) (assignmentstore.LeaseReceipt, error) {
-			reserveCalls++
-			expiresAt := time.Now().UTC().Add(time.Hour)
-			return assignmentstore.LeaseReceipt{
-				AgentName: req.AgentName, Target: req.Target, Requested: append([]string(nil), req.RequestedPaths...),
-				Granted: append([]string(nil), req.RequestedPaths...), ReservationIDs: []int{911}, ExpiresAt: &expiresAt,
-			}, nil
-		})
-		dispatch := assignmentstore.DispatchFunc(func(_ context.Context, req assignmentstore.DispatchRequest) (assignmentstore.DispatchReceipt, error) {
-			dispatchCalls++
-			if req.IdempotencyKey != request.IdempotencyKey || req.Target != request.Target || req.AgentName != request.AgentName || req.Prompt != request.Prompt {
-				t.Fatalf("recovery dispatch request = %+v", req)
+	for _, discovery := range []bool{false, true} {
+		t.Run(fmt.Sprintf("discovery=%t", discovery), func(t *testing.T) {
+			t.Parallel()
+			session := testSessionName(t, "coordinator-recover-pending")
+			paths := []string{"internal/coordinator/assign.go"}
+			request := assignmentstore.AtomicRequest{
+				BeadID: "ntm-recover", BeadTitle: "Recover internal/coordinator/assign.go",
+				Target: "%91", OccupancyKey: "%91", Pane: 1, AgentType: "cod", AgentName: "BlueLake",
+				Actor: "BlueLake", Prompt: "durable coordinator recovery prompt", IdempotencyKey: "coordinator-recovery-key",
+				RequireReservation: true, RequestedPaths: paths, ReservationTTL: time.Hour,
 			}
-			return assignmentstore.DispatchReceipt{DeliveryID: "mail-recovered"}, nil
-		})
-		preflight := assignmentstore.PromptPreflightFunc(func(_ context.Context, req assignmentstore.DispatchRequest) (assignmentstore.PromptPreflightResult, error) {
-			return assignmentstore.PromptPreflightResult{DispatchPrompt: req.Prompt, DurablePrompt: req.Prompt}, nil
-		})
-		return assignmentstore.NewAtomicCoordinator(store, claim, reserve, dispatch, preflight)
-	}
+			if discovery {
+				request.RequestedPaths = nil
+				request.AllowReservationDiscovery = true
+			}
+			store := assignmentstore.NewStore(session)
+			actor := assignmentstore.StableClaimActor(request.Actor, request.IdempotencyKey)
+			if _, err := store.RecordAtomicIntent(request, actor, time.Now().UTC()); err != nil {
+				t.Fatalf("RecordAtomicIntent: %v", err)
+			}
+			if _, err := store.RecordAtomicClaim(request, assignmentstore.ClaimReceipt{
+				BeadID: request.BeadID, Actor: actor, Status: "in_progress", ClaimedAt: time.Now().UTC(),
+			}); err != nil {
+				t.Fatalf("RecordAtomicClaim: %v", err)
+			}
+			if err := store.RecordAtomicReservation(request.BeadID, request.IdempotencyKey, assignmentstore.ReservationFailed,
+				assignmentstore.LeaseReceipt{AgentName: request.AgentName, Target: request.Target, Requested: paths},
+				assignmentstore.GuaranteeNoReservation(errors.New("first reservation attempt was not granted"))); err != nil {
+				t.Fatalf("RecordAtomicReservation: %v", err)
+			}
 
-	results, err := c.AssignWork(t.Context())
-	if err != nil {
-		t.Fatalf("AssignWork error = %v", err)
-	}
-	if len(results) != 1 || !results[0].Success || results[0].IdempotencyKey != request.IdempotencyKey || results[0].ClaimActor != actor {
-		t.Fatalf("recovery results = %+v", results)
-	}
-	if claimCalls != 0 || reserveCalls != 1 || dispatchCalls != 1 {
-		t.Fatalf("recovery side effects claim=%d reserve=%d dispatch=%d", claimCalls, reserveCalls, dispatchCalls)
-	}
-	recovered, err := assignmentstore.LoadStoreStrict(session)
-	if err != nil {
-		t.Fatalf("reload recovery ledger: %v", err)
-	}
-	stored := recovered.Get(request.BeadID)
-	if stored == nil || stored.DispatchState != assignmentstore.DispatchSent || stored.DispatchReceiptID != "mail-recovered" || stored.IdempotencyKey != request.IdempotencyKey {
-		t.Fatalf("recovered ledger = %+v", stored)
+			c := New(session, t.TempDir(), &agentmail.Client{}, "CoordinatorAgent")
+			addEligibleCoordinatorAgent(c, request.Target, request.AgentName)
+			claimCalls := 0
+			reserveCalls := 0
+			dispatchCalls := 0
+			c.atomicCoordinatorFactory = func(store *assignmentstore.AssignmentStore) *assignmentstore.AtomicCoordinator {
+				claim := assignmentstore.ClaimFunc(func(context.Context, string, string) (assignmentstore.ClaimReceipt, error) {
+					claimCalls++
+					return assignmentstore.ClaimReceipt{}, errors.New("claim must not repeat for a claimed row")
+				})
+				reserve := assignmentstore.ReservationFunc(func(_ context.Context, req assignmentstore.ReservationRequest) (assignmentstore.LeaseReceipt, error) {
+					reserveCalls++
+					if !reflect.DeepEqual(req.RequestedPaths, paths) {
+						t.Fatalf("recovery reservation scope = %v, want original scope %v", req.RequestedPaths, paths)
+					}
+					expiresAt := time.Now().UTC().Add(time.Hour)
+					return assignmentstore.LeaseReceipt{
+						AgentName: req.AgentName, Target: req.Target, Requested: append([]string(nil), req.RequestedPaths...),
+						Granted: append([]string(nil), req.RequestedPaths...), ReservationIDs: []int{911}, ExpiresAt: &expiresAt,
+					}, nil
+				})
+				dispatch := assignmentstore.DispatchFunc(func(_ context.Context, req assignmentstore.DispatchRequest) (assignmentstore.DispatchReceipt, error) {
+					dispatchCalls++
+					if req.IdempotencyKey != request.IdempotencyKey || req.Target != request.Target || req.AgentName != request.AgentName || req.Prompt != request.Prompt {
+						t.Fatalf("recovery dispatch request = %+v", req)
+					}
+					return assignmentstore.DispatchReceipt{DeliveryID: "mail-recovered"}, nil
+				})
+				preflight := assignmentstore.PromptPreflightFunc(func(_ context.Context, req assignmentstore.DispatchRequest) (assignmentstore.PromptPreflightResult, error) {
+					return assignmentstore.PromptPreflightResult{DispatchPrompt: req.Prompt, DurablePrompt: req.Prompt}, nil
+				})
+				return assignmentstore.NewAtomicCoordinator(store, claim, reserve, dispatch, preflight)
+			}
+
+			results, err := c.AssignWork(t.Context())
+			if err != nil {
+				t.Fatalf("AssignWork error = %v", err)
+			}
+			if len(results) != 1 || !results[0].Success || results[0].IdempotencyKey != request.IdempotencyKey || results[0].ClaimActor != actor {
+				t.Fatalf("recovery results = %+v", results)
+			}
+			if claimCalls != 0 || reserveCalls != 1 || dispatchCalls != 1 {
+				t.Fatalf("recovery side effects claim=%d reserve=%d dispatch=%d", claimCalls, reserveCalls, dispatchCalls)
+			}
+			recovered, err := assignmentstore.LoadStoreStrict(session)
+			if err != nil {
+				t.Fatalf("reload recovery ledger: %v", err)
+			}
+			stored := recovered.Get(request.BeadID)
+			if stored == nil || stored.DispatchState != assignmentstore.DispatchSent || stored.DispatchReceiptID != "mail-recovered" || stored.IdempotencyKey != request.IdempotencyKey {
+				t.Fatalf("recovered ledger = %+v", stored)
+			}
+			if stored.ReservationDiscovery != discovery || !reflect.DeepEqual(stored.ReservationInputPaths, request.RequestedPaths) ||
+				!reflect.DeepEqual(stored.ReservationRequested, paths) {
+				t.Fatalf("recovery changed original reservation intent: %+v", stored)
+			}
+		})
 	}
 }
 
