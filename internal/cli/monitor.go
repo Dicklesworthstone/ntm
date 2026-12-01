@@ -172,7 +172,7 @@ func runMonitorContext(parent context.Context, session string) (runErr error) {
 	if timelineStarted || compaction != nil || durableAttention {
 		recordCtx, stopRecording := context.WithCancel(ctx)
 		recorded := make(chan struct{})
-		observer := statuspkg.NewSessionObserver(statuspkg.NewDetector())
+		observer := monitorSessionObserver()
 		observe := monitorRecoveryObserver(compaction, manifest.ProjectDir, observer.Observe)
 		observe = monitorAttentionObserver(manifest.ProjectDir, observe)
 		var refreshTracker func(context.Context) error
@@ -712,6 +712,17 @@ func pollMonitor(ctx context.Context, every time.Duration, sample func()) {
 	}
 }
 
+// monitorSessionObserver shares a geometry-preserving capture between the
+// canonical state detector and the activity classifier. Trimming blank bottom
+// rows first would move old scrollback markers back into the visible screen.
+func monitorSessionObserver() *statuspkg.SessionObserver {
+	detector := statuspkg.NewDetector()
+	return statuspkg.NewSessionObserverWithDependencies(detector,
+		statuspkg.DefaultSessionObserverConfig(detector.Config()), statuspkg.SessionObserverDependencies{
+			CapturePane: tmux.DefaultClient.CapturePaneFrameContext,
+		})
+}
+
 type monitorAttentionPane struct {
 	id  string
 	pid int
@@ -721,7 +732,11 @@ type monitorAttentionState struct {
 	agentType  tmux.AgentType
 	state      string
 	idle       bool
+	stalled    bool
 	observedAt time.Time
+	classifier *robot.StateClassifier
+	width      int
+	height     int
 }
 
 // monitorAttentionObserver publishes live availability changes using the same
@@ -735,7 +750,12 @@ type monitorAttentionState struct {
 // index from inheriting its predecessor's state. Capture failures preserve
 // known state; a successfully observed disappearance discards it.
 //
-// Delivery state is separate from observation state: once an idle edge is
+// The activity classifier retains output progress across polls so an unfinished
+// turn can also become stalled without depending on optional coordinator actions.
+// Capture outages preserve its evidence, and process or viewport replacement
+// starts a new output baseline.
+//
+// Delivery state is separate from observation state: once an attention edge is
 // observed, its original event must survive later work, capture failures and
 // pane replacement until it is durable. A failed batch pauses attention intake
 // while timeline/recovery observations continue, bounding the pending events
@@ -752,7 +772,7 @@ func monitorAttentionObserver(projectDir string,
 		for len(pending) > 0 && ctx.Err() == nil {
 			event := pending[0]
 			if _, err := feed.AppendDurable(event); err != nil {
-				slog.Warn("idle attention event could not be persisted", "session", event.Session,
+				slog.Warn("agent attention event could not be persisted", "session", event.Session,
 					"pane", event.Details["pane_id"], "error", err)
 				return
 			}
@@ -799,7 +819,7 @@ func monitorAttentionObserver(projectDir string,
 			if key.id == "" || key.pid <= 0 || counts[key.id] != 1 ||
 				pane.Metadata.ID != key.id || current.Status.PaneID != key.id ||
 				pane.Pane.PaneIndex != pane.Metadata.Index || pane.Pane.WindowIndex != pane.Metadata.WindowIndex ||
-				!agentType.IsValid() || agentType == tmux.AgentUser || agentType == tmux.AgentUnknown ||
+				!agentType.IsRegisteredAgent() ||
 				tmux.AgentType(pane.AgentType).Canonical() != agentType ||
 				pane.Metadata.Service != "" || pane.Metadata.AgentCLIDead() || pane.Metadata.RotationToken != "" {
 				// An in-place restart, ownership handoff or agent replacement
@@ -808,37 +828,71 @@ func monitorAttentionObserver(projectDir string,
 				continue
 			}
 			if current.Freshness != statuspkg.FreshnessFresh || current.Error != "" ||
-				!statuspkg.ObservationConfidenceIsActionable(current.Confidence) ||
 				current.ObservedAt.IsZero() || current.ObservedAt.After(now) ||
-				now.Sub(current.ObservedAt) > 2*timelineObservationInterval ||
-				current.Status.State == statuspkg.StateUnknown {
+				now.Sub(current.ObservedAt) > 2*timelineObservationInterval {
 				continue
 			}
 			prior, known := previous[key]
 			if known && !current.ObservedAt.After(prior.observedAt) {
 				continue
 			}
-			currentState := string(current.Status.State)
-			if current.Status.BackgroundJobCount > 0 {
-				currentState = "waiting_on_own_job"
+			if known && prior.agentType != agentType {
+				prior, known = monitorAttentionState{}, false
 			}
-			idle := pane.SafeToDispatch()
+			classifier := prior.classifier
+			if classifier == nil || prior.width != pane.Metadata.Width || prior.height != pane.Metadata.Height {
+				classifier = robot.NewStateClassifier(key.id, &robot.ClassifierConfig{
+					AgentType: string(agentType), PaneWidth: pane.Metadata.Width, PaneHeight: pane.Metadata.Height,
+				})
+			}
+			activity, classifyErr := classifier.ClassifyWithOutput(pane.RawOutput)
+			if classifyErr != nil {
+				continue
+			}
+			// A fresh capture can have uncertain presentation while its lack of
+			// output still proves a previously observed generation has stalled.
+			// Preserve the last confident idle decision through such samples.
+			currentState, idle := prior.state, prior.idle
+			confident := statuspkg.ObservationConfidenceIsActionable(current.Confidence) && current.Status.State != statuspkg.StateUnknown
+			if confident {
+				currentState, idle = string(current.Status.State), pane.SafeToDispatch()
+				if current.Status.BackgroundJobCount > 0 {
+					currentState = "waiting_on_own_job"
+				}
+			} else if statuspkg.ObservationConfidenceIsActionable(activity.Confidence) {
+				switch activity.State {
+				case robot.StateGenerating, robot.StateThinking, robot.StateError, robot.StateWaitingOnJob, robot.StateStalled:
+					currentState, idle = strings.ToLower(string(activity.State)), false
+				}
+			}
+			stalled := activity.State == robot.StateStalled && activity.Velocity == 0 &&
+				statuspkg.ObservationConfidenceIsActionable(activity.Confidence) &&
+				current.Status.BackgroundJobCount == 0 && !pane.SafeToDispatch()
 			next := monitorAttentionState{
-				agentType: agentType, state: currentState, idle: idle, observedAt: current.ObservedAt,
+				agentType: agentType, state: currentState, idle: idle, stalled: stalled, observedAt: current.ObservedAt,
+				classifier: classifier, width: pane.Metadata.Width, height: pane.Metadata.Height,
 			}
-			if !known || prior.agentType != agentType || prior.idle || !idle {
+			becameIdle := known && prior.state != "" && confident && !prior.idle && idle
+			becameStalled := known && !prior.stalled && stalled
+			if !becameIdle && !becameStalled {
 				previous[key] = next
 				continue
 			}
 
+			transition, eventType := "idle", robot.EventTypeAgentIdle
+			actionability, severity := robot.ActionabilityInteresting, robot.SeverityInfo
+			if becameStalled {
+				transition, currentState, next.state = "stalled", "stalled", "stalled"
+				eventType, actionability, severity = robot.EventTypeAgentStalled, robot.ActionabilityActionRequired, robot.SeverityWarning
+			}
 			at := current.ObservedAt.UTC().Format(time.RFC3339Nano)
 			paneRef := pane.Pane.Physical()
 			pending = append(pending, robot.AttentionEvent{
 				Ts: at, Session: session, Pane: pane.Metadata.Index,
-				Category: robot.EventCategoryAgent, Type: robot.EventTypeAgentIdle,
-				Source: "session_monitor", Actionability: robot.ActionabilityInteresting, Severity: robot.SeverityInfo,
-				ReasonCode: "monitor:state:idle",
-				Summary:    fmt.Sprintf("agent became idle in %s pane %s", session, paneRef),
+				Category: robot.EventCategoryAgent, Type: eventType,
+				Source: "session_monitor", Actionability: actionability, Severity: severity,
+				ReasonCode: "monitor:state:" + transition,
+				Summary:    fmt.Sprintf("agent became %s in %s pane %s", transition, session, paneRef),
 				Details: map[string]any{
 					"pane_id": key.id, "pane_pid": key.pid, "pane_ref": paneRef,
 					"pane_index": pane.Metadata.Index, "window_index": pane.Metadata.WindowIndex,
@@ -854,7 +908,7 @@ func monitorAttentionObserver(projectDir string,
 				// Each observed transition is a distinct occurrence. A later
 				// working -> idle edge must surface even if the preceding one
 				// was acknowledged, while steady idle samples emit nothing.
-				DedupKey: fmt.Sprintf("monitor:idle:%s:%s:%d:%s", session, key.id, key.pid, at),
+				DedupKey: fmt.Sprintf("monitor:%s:%s:%s:%d:%s", transition, session, key.id, key.pid, at),
 			})
 			previous[key] = next
 		}

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Dicklesworthstone/ntm/internal/config"
@@ -216,16 +217,185 @@ func monitorAttentionObservation(session string, state statuspkg.AgentState) sta
 	}
 }
 
-func monitorAttentionTestFeed(t *testing.T) *robot.AttentionFeed {
+func monitorAttentionTestFeed(t *testing.T, retentionOverride ...time.Duration) *robot.AttentionFeed {
 	t.Helper()
+	retention := time.Hour
+	if len(retentionOverride) > 0 {
+		retention = retentionOverride[0]
+	}
 	store := openFastCLIStateStore(t, filepath.Join(t.TempDir(), "state.db"))
-	feed := robot.NewAttentionFeed(robot.AttentionFeedConfig{JournalSize: 16, RetentionPeriod: time.Hour}, robot.WithAttentionStore(store))
+	feed := robot.NewAttentionFeed(robot.AttentionFeedConfig{JournalSize: 16, RetentionPeriod: retention}, robot.WithAttentionStore(store))
 	robot.SetAttentionFeed(feed)
 	t.Cleanup(func() {
 		robot.ReleaseAttentionFeed(feed)
 		store.Close()
 	})
 	return feed
+}
+
+func TestMonitorAttentionPreservesViewportRows(t *testing.T) {
+	dir := t.TempDir()
+	capture := "❯\nUnfinished output\n\n\n\n"
+	topology := strings.Join([]string{
+		"%34", "3", "monitor__cc_3", "claude", "80", "4", "1",
+		fmt.Sprint(time.Now().Unix()), "3034", "0", "cc", "", "", "0", "[]",
+	}, tmux.FieldSeparator)
+	script := "#!/bin/sh\ncase \"$1\" in\n" +
+		"list-panes) printf '%s\\n' \"$NTM_TEST_MONITOR_TOPOLOGY\" ;;\n" +
+		"capture-pane) cat \"$NTM_TEST_MONITOR_CAPTURE\" ;;\n" +
+		"*) exit 1 ;;\nesac\n"
+	for name, content := range map[string]string{"tmux": script, "capture": capture} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("NTM_TMUX_BINARY", filepath.Join(dir, "tmux"))
+	t.Setenv("NTM_TEST_MONITOR_TOPOLOGY", topology)
+	t.Setenv("NTM_TEST_MONITOR_CAPTURE", filepath.Join(dir, "capture"))
+	observation, err := monitorSessionObserver().Observe(t.Context(), "monitor")
+	if err != nil || len(observation.Panes) != 1 {
+		t.Fatalf("monitor observation: %+v, %v", observation, err)
+	}
+	pane := observation.Panes[0]
+	if pane.RawOutput != capture || pane.Current.Error != "" || pane.Current.Status.State == statuspkg.StateIdle {
+		t.Fatalf("old prompt became visible after capture: %+v", pane)
+	}
+	classifier := robot.NewStateClassifier(pane.Pane.ID, &robot.ClassifierConfig{
+		AgentType: pane.AgentType, PaneWidth: pane.Metadata.Width, PaneHeight: pane.Metadata.Height,
+	})
+	activity, err := classifier.ClassifyWithOutput(pane.RawOutput)
+	if err != nil || activity.State == robot.StateWaiting {
+		t.Fatalf("old prompt superseded unfinished output: %+v, %v", activity, err)
+	}
+}
+
+func TestMonitorAttentionStalledGenerationWakesTendingLoop(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// synctest starts Go's clock in 2000, while SQLite expiry GC reads
+		// the kernel clock. Keep this test's fake-time events alive for both.
+		store, feed, _ := monitorFailingAttentionTestFeed(t, 100*365*24*time.Hour)
+		current := monitorAttentionObservation("stalled-work", statuspkg.StateUnknown)
+		current.Panes[0].Current.Confidence = 0.5
+		current.Panes[0].RawOutput = "Initial transcript"
+		observe := monitorAttentionObserver("", func(context.Context, string) (statuspkg.SessionObservation, error) { return current, nil })
+		poll := func() {
+			t.Helper()
+			time.Sleep(time.Second)
+			current.ObservedAt = time.Now()
+			current.Panes[0].Current.ObservedAt = current.ObservedAt
+			if _, err := observe(t.Context(), current.Session); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for range 45 {
+			poll()
+		}
+		if feed.CurrentCursor() != 0 {
+			t.Fatal("unchanged initial transcript invented unfinished work")
+		}
+		current.Panes[0].RawOutput += strings.Repeat(" generated output", 10)
+		poll()
+		store.failAll = true
+		for range 45 {
+			poll()
+		}
+		if len(store.attempts) == 0 || store.attempts[0].EventType != string(robot.EventTypeAgentStalled) {
+			t.Fatalf("quiet generation never published a stall: %+v", store.attempts)
+		}
+		original := store.attempts[0]
+		// Once observed, the stall must remain deliverable even if the process
+		// recovers while the attention database cannot accept writes.
+		current.Panes[0].RawOutput += strings.Repeat(" resumed output", 10)
+		store.failAll = false
+		poll()
+		rows, _, err := feed.Replay(0, 100)
+		if err != nil || len(rows) != 1 || rows[0].DedupKey != original.DedupKey || rows[0].Pane != 3 ||
+			rows[0].Actionability != robot.ActionabilityActionRequired || rows[0].Details["pane_id"] != "%34" {
+			t.Fatalf("stall recovery lost its original durable wakeup: %+v, %v", rows, err)
+		}
+		var response robot.AttentionResponse
+		code := -1
+		raw, err := captureStdout(t, func() error {
+			code = robot.PrintAttention(robot.AttentionOptions{
+				Session: current.Session, Profile: "operator", Feed: feed, Store: store.Store, ExplicitStore: true,
+				Timeout: time.Second, PollInterval: time.Millisecond,
+			})
+			return nil
+		})
+		if err != nil || json.Unmarshal([]byte(raw), &response) != nil || code != 0 ||
+			response.TriggerEvent == nil || response.TriggerEvent.Type != robot.EventTypeAgentStalled {
+			t.Fatalf("operator attention did not wake on stalled work: code=%d output=%s err=%v", code, raw, err)
+		}
+		for range 4 {
+			current.Panes[0].RawOutput += strings.Repeat(" more progress", 10)
+			poll()
+		}
+		for range 45 {
+			poll()
+		}
+		rows, _, err = feed.Replay(0, 100)
+		if err != nil || len(rows) != 2 || rows[0].DedupKey == rows[1].DedupKey {
+			t.Fatalf("a new unfinished turn did not get a distinct stall: %+v, %v", rows, err)
+		}
+		current.Panes[0].Current.Status.State = statuspkg.StateIdle
+		current.Panes[0].Current.Confidence = 0.95
+		current.Panes[0].RawOutput += "\n❯ "
+		poll()
+		rows, _, err = feed.Replay(0, 100)
+		if err != nil || len(rows) != 3 || rows[2].Type != robot.EventTypeAgentIdle || rows[2].Details["previous_state"] != "stalled" {
+			t.Fatalf("stalled work did not announce recovered availability: %+v, %v", rows, err)
+		}
+	})
+}
+
+func TestMonitorAttentionStallRequiresCurrentUnfinishedWork(t *testing.T) {
+	for _, scenario := range []string{"prompt", "background job", "restarted process", "resized viewport", "failed capture"} {
+		t.Run(scenario, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				feed := monitorAttentionTestFeed(t, 100*365*24*time.Hour)
+				current := monitorAttentionObservation("stall-gates", statuspkg.StateWorking)
+				current.Panes[0].RawOutput = "Initial transcript"
+				observe := monitorAttentionObserver("", func(context.Context, string) (statuspkg.SessionObservation, error) { return current, nil })
+				poll := func() {
+					t.Helper()
+					time.Sleep(time.Second)
+					current.Panes[0].Current.ObservedAt = time.Now()
+					if _, err := observe(t.Context(), current.Session); err != nil {
+						t.Fatal(err)
+					}
+				}
+				poll()
+				current.Panes[0].RawOutput += strings.Repeat(" generated output", 10)
+				poll()
+				switch scenario {
+				case "prompt":
+					current.Panes[0].RawOutput += "\n❯ "
+					current.Panes[0].Current.Status.State = statuspkg.StateIdle
+				case "background job":
+					current.Panes[0].RawOutput += "\n↓ 1 background task · ctrl+t to show"
+					current.Panes[0].Current.Status.BackgroundJobCount = 1
+				case "restarted process":
+					current.Panes[0].Metadata.PID++
+				case "resized viewport":
+					current.Panes[0].Metadata.Width = 120
+				case "failed capture":
+					current.Panes[0].Current.Error = "capture unavailable"
+				}
+				for range 45 {
+					poll()
+				}
+				rows, _, err := feed.Replay(0, 100)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, row := range rows {
+					if row.Type == robot.EventTypeAgentStalled {
+						t.Fatalf("%s produced a false stall: %+v", scenario, row)
+					}
+				}
+			})
+		})
+	}
 }
 
 // Run the resident observation loop with all optional coordinator actions off,
@@ -369,9 +539,12 @@ func TestMonitorAttentionRejectsUnsafeIdleEvidence(t *testing.T) {
 
 func TestMonitorAttentionBaselinesRestartsAndPhysicalReplacements(t *testing.T) {
 	feed := monitorAttentionTestFeed(t)
-	current := monitorAttentionObservation("test", statuspkg.StateIdle)
+	current := monitorAttentionObservation("test", statuspkg.StateUnknown)
+	current.Panes[0].Current.Confidence = 0.5
 	read := func(context.Context, string) (statuspkg.SessionObservation, error) { return current, nil }
 	observe := monitorAttentionObserver("", read)
+	_, _ = observe(t.Context(), "test") // an uncertain startup capture is not work
+	current = monitorAttentionObservation("test", statuspkg.StateIdle)
 	_, _ = observe(t.Context(), "test") // already idle at startup is a baseline
 	observe = monitorAttentionObserver("", read)
 	_, _ = observe(t.Context(), "test") // restart must not invent a new edge
@@ -464,11 +637,15 @@ func (s *monitorFailingAttentionStore) AppendAttentionEvent(event *state.StoredA
 	return s.Store.AppendAttentionEvent(event)
 }
 
-func monitorFailingAttentionTestFeed(t *testing.T) (*monitorFailingAttentionStore, *robot.AttentionFeed, string) {
+func monitorFailingAttentionTestFeed(t *testing.T, retentionOverride ...time.Duration) (*monitorFailingAttentionStore, *robot.AttentionFeed, string) {
 	t.Helper()
+	retention := time.Hour
+	if len(retentionOverride) > 0 {
+		retention = retentionOverride[0]
+	}
 	path := filepath.Join(t.TempDir(), "state.db")
 	store := &monitorFailingAttentionStore{Store: openFastCLIStateStore(t, path)}
-	feed := robot.NewAttentionFeed(robot.AttentionFeedConfig{JournalSize: 64, RetentionPeriod: time.Hour}, robot.WithAttentionStore(store))
+	feed := robot.NewAttentionFeed(robot.AttentionFeedConfig{JournalSize: 64, RetentionPeriod: retention}, robot.WithAttentionStore(store))
 	robot.SetAttentionFeed(feed)
 	t.Cleanup(func() {
 		robot.ReleaseAttentionFeed(feed)

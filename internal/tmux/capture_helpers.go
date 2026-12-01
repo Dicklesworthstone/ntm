@@ -52,9 +52,23 @@ func (c *Client) CaptureForStatusDetectionContext(ctx context.Context, target st
 // CaptureActivityFrameContext captures the same history as status detection,
 // retaining blank screen rows so the classifier can reconstruct the viewport.
 func (c *Client) CaptureActivityFrameContext(ctx context.Context, target string) (string, error) {
+	return c.CapturePaneFrameContext(ctx, target, LinesStatusDetection)
+}
+
+// CapturePaneFrameContext retains the full screen geometry, including blank
+// bottom rows, while capturing the requested history. Observers must clip to
+// the viewport before trimming whitespace or interpreting transient UI markers.
+func (c *Client) CapturePaneFrameContext(ctx context.Context, target string, lines int) (string, error) {
+	if lines < 0 {
+		lines = -lines
+	}
+	args := []string{"capture-pane", "-t", ExactTarget(target), "-p"}
+	if lines > 0 {
+		args = append(args, "-S", strconv.Itoa(-lines))
+	}
 	started := time.Now()
-	output, err := c.runRawContext(ctx, "capture-pane", "-t", ExactTarget(target), "-p", "-S", strconv.Itoa(-LinesStatusDetection))
-	c.recordCaptureBackpressure(target, LinesStatusDetection, time.Since(started), err)
+	output, err := c.runRawContext(ctx, args...)
+	c.recordCaptureBackpressure(target, lines, time.Since(started), err)
 	return output, err
 }
 
