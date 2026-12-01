@@ -366,6 +366,36 @@ func TestStateClassifier_RollingOutputRemainsGenerating(t *testing.T) {
 	})
 }
 
+func TestStateClassifierScrollingBetweenFixedRows(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sc := NewStateClassifier("%7", &ClassifierConfig{AgentType: "codex", PaneHeight: 6})
+		// Every scroll evicts a longer line than the one it adds. The live
+		// composer stays on screen while the agent streams a response.
+		rows := []string{
+			strings.Repeat("a", 100), strings.Repeat("b", 90), strings.Repeat("c", 80),
+			strings.Repeat("d", 70), strings.Repeat("e", 60), strings.Repeat("f", 50),
+			strings.Repeat("g", 40),
+		}
+		for start := 0; start+3 <= len(rows); start++ {
+			frame := "session header\n" + strings.Join(rows[start:start+3], "\n") + "\n›\nstatus\n"
+			a, err := sc.ClassifyWithOutput(frame)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if start > 0 {
+				want := float64(len(rows[start+2]) + 1)
+				if a.Velocity != want || !a.LastOutput.Equal(time.Now()) {
+					t.Fatalf("scroll %d: got velocity %v last output %v, want %v at %v", start, a.Velocity, a.LastOutput, want, time.Now())
+				}
+			}
+			if start+3 == len(rows) && (!meetsSingleWaitCondition(a, WaitConditionGenerating) || meetsSingleWaitCondition(a, WaitConditionIdle)) {
+				t.Fatalf("active scroll between fixed rows was classified idle: %+v", a)
+			}
+			time.Sleep(time.Second)
+		}
+	})
+}
+
 func TestVelocityTracker_UpdateWithOutput_ANSI(t *testing.T) {
 	tracker := NewVelocityTracker("test")
 
