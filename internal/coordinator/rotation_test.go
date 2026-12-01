@@ -875,35 +875,31 @@ func TestRotationChecker_StorePendingFromAnotherProcess(t *testing.T) {
 // coordinator cycle invokes the rotation checker exactly when the threshold is
 // configured, and never touches it otherwise (default-off guarantee).
 func TestRunCycle_RotationTriggerGating(t *testing.T) {
-	origGetPanesWithActivity := getPanesWithActivity
-	origCaptureForHealthCheckWithCtx := captureForHealthCheckWithCtx
-	t.Cleanup(func() {
-		getPanesWithActivity = origGetPanesWithActivity
-		captureForHealthCheckWithCtx = origCaptureForHealthCheckWithCtx
-	})
-	getPanesWithActivity = func(_ context.Context, session string) ([]tmux.PaneActivity, error) {
-		return []tmux.PaneActivity{
-			{
-				Pane: tmux.Pane{
-					ID:    "%0",
-					Index: 0,
-					Title: "rot-tick__cc_1",
-					Type:  tmux.AgentClaude,
+	t.Parallel()
+	session := testSessionName(t, "rot-tick")
+	c := New(session, t.TempDir(), nil, "Coordinator")
+	setTestMonitorObserver(c,
+		func(_ context.Context, session string) ([]tmux.PaneActivity, error) {
+			return []tmux.PaneActivity{
+				{
+					Pane: tmux.Pane{
+						ID:    "%0",
+						Index: 0,
+						Title: session + "__cc_1",
+						Type:  tmux.AgentClaude,
+					},
+					LastActivity: time.Now().UTC(),
 				},
-				LastActivity: time.Now().UTC(),
-			},
-		}, nil
-	}
-	captureForHealthCheckWithCtx = func(_ context.Context, paneID string) (string, error) {
-		return idleCapture, nil
-	}
-
-	c := New("rot-tick", t.TempDir(), nil, "Coordinator")
-	c.monitor = NewAgentMonitor(c.session, nil, c.projectKey)
+			}, nil
+		},
+		func(_ context.Context, paneID string) (string, error) {
+			return idleCapture, nil
+		},
+	)
 
 	calls := 0
 	c.rotation = &rotationChecker{
-		session:   "rot-tick",
+		session:   session,
 		threshold: 90,
 		getPanes: func(context.Context, string) ([]tmux.Pane, error) {
 			calls++
@@ -939,6 +935,7 @@ func TestRunCycle_RotationTriggerGating(t *testing.T) {
 // guarantee at the construction level: no checker object is ever created when
 // the threshold is unset.
 func TestMaybeCheckContextRotation_DefaultOffBuildsNothing(t *testing.T) {
+	t.Parallel()
 	c := New("rot-off", t.TempDir(), nil, "Coordinator")
 	c.maybeCheckContextRotation(t.Context())
 	if c.rotation != nil {
@@ -1154,6 +1151,7 @@ func TestRotationTranscriptObservationsHonorCancellation(t *testing.T) {
 }
 
 func TestRotationChecker_UsageThresholdDoesNotLeakDisabledThresholdsAndSessionAgeResetsAfterRotation(t *testing.T) {
+	t.Parallel()
 	// 1. Setting UsagePercentThreshold alone with Rotation.Enabled=false must NOT
 	// activate DefaultRotationConfig's 100k-token or 8h session-age defaults.
 	cfg := config.Default()
@@ -1173,9 +1171,10 @@ func TestRotationChecker_UsageThresholdDoesNotLeakDisabledThresholdsAndSessionAg
 	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
 	sessionCreated := now.Add(-10 * time.Hour)
 	confirmCalls := 0
-	pane := ccPane("%11", "sess__cc_1")
+	session := testSessionName(t, "sess-age")
+	pane := ccPane(testPaneID(t), session+"__cc_1")
 	rc := &rotationChecker{
-		session:           "sess",
+		session:           session,
 		restartSessionAge: 8 * time.Hour,
 		autoConfirm:       true,
 		getPanes:          func(context.Context, string) ([]tmux.Pane, error) { return []tmux.Pane{pane}, nil },

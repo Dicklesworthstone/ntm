@@ -885,20 +885,17 @@ func TestRunCycleNativeHarnessNudgesAndOpenCodeRotation(t *testing.T) {
 	rot.rc.processUsage = func(string, int) (*ntmctx.TranscriptUsage, bool) { return nil, false }
 	rot.rc.transcriptUsage = func(string, string) (*ntmctx.TranscriptUsage, bool) { return nil, false }
 
-	originalList, originalCapture := getPanesWithActivity, captureForHealthCheckWithCtx
-	t.Cleanup(func() {
-		getPanesWithActivity, captureForHealthCheckWithCtx = originalList, originalCapture
-	})
-	getPanesWithActivity = func(context.Context, string) ([]tmux.PaneActivity, error) {
-		activity := make([]tmux.PaneActivity, len(panes))
-		for i, pane := range panes {
-			activity[i] = tmux.PaneActivity{Pane: pane, LastActivity: time.Now().UTC()}
-		}
-		return activity, nil
-	}
-	captureForHealthCheckWithCtx = func(_ context.Context, id string) (string, error) { return captures[id], nil }
 	c := New("mailsess", t.TempDir(), nil, "Coordinator")
-	c.monitor = NewAgentMonitor(c.session, nil, c.projectKey)
+	setTestMonitorObserver(c,
+		func(context.Context, string) ([]tmux.PaneActivity, error) {
+			activity := make([]tmux.PaneActivity, len(panes))
+			for i, pane := range panes {
+				activity[i] = tmux.PaneActivity{Pane: pane, LastActivity: time.Now().UTC()}
+			}
+			return activity, nil
+		},
+		func(_ context.Context, id string) (string, error) { return captures[id], nil },
+	)
 	c.mailClient = agentmail.NewClient(agentmail.WithBaseURL(server.URL + "/"))
 	c.config.MailNudge = true
 	c.config.RotationUsageThreshold = 80

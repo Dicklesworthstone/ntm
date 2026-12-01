@@ -278,8 +278,10 @@ func TestRotationServerScopedNativeAccounting(t *testing.T) {
 }
 
 func TestRotationTranscriptAttributionBoundsInitialLookup(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"unbounded caller", "earlier caller deadline", "caller cancellation"} {
 		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
 			parent, cancel := context.WithCancel(context.Background())
 			if kind == "earlier caller deadline" {
 				cancel()
@@ -346,6 +348,7 @@ func TestRotationTranscriptAttributionBoundsInitialLookup(t *testing.T) {
 }
 
 func TestRotationTranscriptAttributionSharesBudgetWithFleet(t *testing.T) {
+	t.Parallel()
 	pane := tmux.Pane{ID: "%1", PID: 101, Type: tmux.AgentGemini, Title: "bounded__gmi_1"}
 	cwd := t.TempDir()
 	var deadline time.Time
@@ -532,6 +535,7 @@ func TestRotationScopeRejectsCollidingClaudeStoreNames(t *testing.T) {
 }
 
 func TestRotationScopeFailureRetainsExactReadings(t *testing.T) {
+	t.Parallel()
 	known := map[string]*ntmctx.TranscriptUsage{"%1": {Tokens: 321}}
 	refs := []ntmctx.PaneTranscriptRef{
 		{PaneID: "%1", AgentType: "gemini", PID: 101, Cwd: t.TempDir()},

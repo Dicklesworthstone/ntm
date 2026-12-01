@@ -666,25 +666,21 @@ func TestStrandedDispatchWaitsForActiveSenderBeforeProbing(t *testing.T) {
 // plain shell is still a pane, and reading it as "gone" would license a second
 // dispatch into it.
 func TestUpdateAgentStatesRecordsEveryPhysicalPane(t *testing.T) {
-	origGetPanesWithActivity := getPanesWithActivity
-	origCaptureForHealthCheckWithCtx := captureForHealthCheckWithCtx
-	t.Cleanup(func() {
-		getPanesWithActivity = origGetPanesWithActivity
-		captureForHealthCheckWithCtx = origCaptureForHealthCheckWithCtx
-	})
-
+	t.Parallel()
 	lastActivity := time.Now().Add(-time.Minute).UTC()
-	getPanesWithActivity = func(context.Context, string) ([]tmux.PaneActivity, error) {
+	var listPanes func(context.Context, string) ([]tmux.PaneActivity, error)
+	listPanes = func(context.Context, string) ([]tmux.PaneActivity, error) {
 		return []tmux.PaneActivity{
 			{Pane: tmux.Pane{ID: "%0", Index: 0, Title: "test-session__cc_1", Type: tmux.AgentClaude}, LastActivity: lastActivity},
 			{Pane: tmux.Pane{ID: "%1", Index: 1, Title: "shell", Type: tmux.AgentUser}, LastActivity: lastActivity},
 			{Pane: tmux.Pane{ID: "%2", Index: 2, Title: "mystery", Type: tmux.AgentUnknown}, LastActivity: lastActivity},
 		}, nil
 	}
-	captureForHealthCheckWithCtx = func(context.Context, string) (string, error) { return "", nil }
 
-	c := New("test-session", t.TempDir(), nil, "TestAgent")
-	c.monitor = NewAgentMonitor(c.session, nil, c.projectKey)
+	c := New(testSessionName(t, "physical-panes"), t.TempDir(), nil, "TestAgent")
+	setTestMonitorObserver(c, func(ctx context.Context, session string) ([]tmux.PaneActivity, error) {
+		return listPanes(ctx, session)
+	}, func(context.Context, string) (string, error) { return "", nil })
 	_ = c.updateAgentStatesContext(context.Background())
 
 	topology, observedAt, ok := c.assignmentOwnerTopology()
@@ -705,7 +701,7 @@ func TestUpdateAgentStatesRecordsEveryPhysicalPane(t *testing.T) {
 
 	// A failed observation must clear the snapshot rather than let a stale one
 	// answer "does this pane exist?".
-	getPanesWithActivity = func(context.Context, string) ([]tmux.PaneActivity, error) { return nil, errors.New("topology failed") }
+	listPanes = func(context.Context, string) ([]tmux.PaneActivity, error) { return nil, errors.New("topology failed") }
 	_ = c.updateAgentStatesContext(context.Background())
 	if _, _, ok := c.assignmentOwnerTopology(); ok {
 		t.Fatal("a failed observation left the previous topology snapshot usable")

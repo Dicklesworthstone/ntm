@@ -40,6 +40,7 @@ func TestScoreAndSelectAssignmentsProducesLocalReservationPaths(t *testing.T) {
 // Ranking sees the first bead revision; the new intent must use the second
 // authoritative revision, even when all owned files are absent from the title.
 func TestAssignWorkResolvesLiveOwnedPathsBeforeClaimAndDispatch(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name        string
 		title       string
@@ -116,7 +117,7 @@ func TestAssignWorkResolvesLiveOwnedPathsBeforeClaimAndDispatch(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("HOME", t.TempDir())
+			t.Parallel()
 			projectDir := t.TempDir()
 			if err := os.Mkdir(filepath.Join(projectDir, "src"), 0o755); err != nil {
 				t.Fatal(err)
@@ -127,8 +128,8 @@ func TestAssignWorkResolvesLiveOwnedPathsBeforeClaimAndDispatch(t *testing.T) {
 			if err := bv.ConfigureProjectOperatorGatedLabels(projectDir, []string{"maintainer-approval"}); err != nil {
 				t.Fatal(err)
 			}
-			c := New("live-owned-scope", projectDir, &agentmail.Client{}, "CoordinatorAgent")
-			addEligibleCoordinatorAgent(c, "%9", "BlueLake")
+			c := New(testSessionName(t, "live-owned-scope"), projectDir, &agentmail.Client{}, "CoordinatorAgent")
+			addEligibleCoordinatorAgent(c, testPaneID(t), "BlueLake")
 			const beadID = "ntm-live-owned-scope"
 			c.actionableRecommendationsFn = func(context.Context, string, int) ([]bv.TriageRecommendation, error) {
 				return []bv.TriageRecommendation{{

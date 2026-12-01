@@ -174,13 +174,12 @@ func newAssignmentHeartbeatTestCoordinator(t *testing.T) (*SessionCoordinator, *
 }
 
 func TestRunCycleRenewsPendingContinuationReservations(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"source before boot", "accepted partial commit", "unreadable source", "source PID changed", "replacement PID changed", "replacement token changed", "foreign target", "foreign project", "foreign generation", "unaccepted handoff", "duplicate recipient", "replacement unavailable", "shell after exit", "missing journal"} {
 		t.Run(mode, func(t *testing.T) {
-			t.Setenv("XDG_CONFIG_HOME", filepath.Join(t.TempDir(), "config"))
+			t.Parallel()
 			c, store, client := newAssignmentHeartbeatTestCoordinator(t)
-			oldPending := ctxmon.DefaultPendingRotationStore
-			ctxmon.DefaultPendingRotationStore = ctxmon.NewPendingRotationStoreWithPath(filepath.Join(t.TempDir(), "pending.jsonl"))
-			t.Cleanup(func() { ctxmon.DefaultPendingRotationStore = oldPending })
+			pendingStore := ctxmon.NewPendingRotationStoreWithPath(filepath.Join(t.TempDir(), "pending.jsonl"))
 			const token = "lease-continuation"
 			source := tmux.Pane{ID: "%94", Index: 2, Title: "custom predecessor title", Type: tmux.AgentClaude, PID: 940000000, Command: "node", RotationToken: token}
 			replacement := tmux.Pane{ID: "%95", Index: 1, Title: "replacement title", Type: tmux.AgentClaude, PID: 950000000, Command: "node", RotationToken: token}
@@ -250,7 +249,7 @@ func TestRunCycleRenewsPendingContinuationReservations(t *testing.T) {
 				}
 			}
 			if mode != "missing journal" {
-				if err := ctxmon.AddPendingRotation(&ctxmon.PendingRotation{
+				if err := pendingStore.Add(&ctxmon.PendingRotation{
 					AgentID: "heartbeat-source", SessionName: c.session, PaneID: receipt.Source.ID, PanePID: receipt.Source.PID, PaneType: "cc",
 					CreatedAt: time.Now(), TimeoutAt: time.Now().Add(time.Hour), SelectedAction: ctxmon.ConfirmRotate,
 					ExecutionState: ctxmon.RotationStateFailed, ExecutionID: token, Continuation: receipt,
@@ -273,7 +272,8 @@ func TestRunCycleRenewsPendingContinuationReservations(t *testing.T) {
 				},
 			})
 			unrelatedExpiry := client.reservations[2].ExpiresTS.Time
-			_, runErr := c.RunCycle(t.Context())
+			cycleCtx := context.WithValue(t.Context(), ctxmon.PendingRotationStoreContextKey{}, pendingStore)
+			_, runErr := c.RunCycle(cycleCtx)
 			wantRenewal := mode == "source before boot" || mode == "accepted partial commit" || mode == "unreadable source"
 			if wantRenewal {
 				if len(client.renewRequests) != 1 || mode != "unreadable source" && runErr != nil {
@@ -310,6 +310,7 @@ func TestRunCycleRenewsPendingContinuationReservations(t *testing.T) {
 }
 
 func TestRunCycleRenewsAssignmentReservationsWithAutoAssignOff(t *testing.T) {
+	t.Parallel()
 	c, store, client := newAssignmentHeartbeatTestCoordinator(t)
 	before := store.Get("ntm-heartbeat")
 	unrelatedExpiry := client.reservations[2].ExpiresTS.Time
@@ -344,8 +345,10 @@ func TestRunCycleRenewsAssignmentReservationsWithAutoAssignOff(t *testing.T) {
 }
 
 func TestRunCycleMaintainsProvenAssignmentsDespiteObservationFailures(t *testing.T) {
+	t.Parallel()
 	for _, failure := range []string{"sibling_capture", "whole_topology", "capture_and_cleanup"} {
 		t.Run(failure, func(t *testing.T) {
+			t.Parallel()
 			c, store, client := newAssignmentHeartbeatTestCoordinator(t)
 			const unknownBead, closedBead = "ntm-unobservable", "ntm-finished"
 			for _, sibling := range []struct {
@@ -484,6 +487,7 @@ func TestRunCycleMaintainsProvenAssignmentsDespiteObservationFailures(t *testing
 }
 
 func TestMaintainAssignmentsDoesNotStartOtherConfiguredActions(t *testing.T) {
+	t.Parallel()
 	c, store, client := newAssignmentHeartbeatTestCoordinator(t)
 	c.mailClient = &agentmail.Client{}
 	c.config.AutoAssign, c.config.SendDigests, c.config.MailNudge = true, true, true
@@ -514,8 +518,10 @@ func TestMaintainAssignmentsDoesNotStartOtherConfiguredActions(t *testing.T) {
 }
 
 func TestMaintainAssignmentsCancellationDoesNotReleaseOrRenew(t *testing.T) {
+	t.Parallel()
 	for _, stage := range []string{"before_observation", "during_observation", "before_terminal_cleanup"} {
 		t.Run(stage, func(t *testing.T) {
+			t.Parallel()
 			c, store, client := newAssignmentHeartbeatTestCoordinator(t)
 			before := store.Get("ntm-heartbeat")
 			ctx, cancel := context.WithCancel(t.Context())
@@ -562,8 +568,10 @@ func TestMaintainAssignmentsCancellationDoesNotReleaseOrRenew(t *testing.T) {
 }
 
 func TestRunCycleRetiresTerminalAssignmentsWithAutoAssignOff(t *testing.T) {
+	t.Parallel()
 	for _, trackerStatus := range []string{"closed", "tombstone"} {
 		t.Run(trackerStatus, func(t *testing.T) {
+			t.Parallel()
 			c, store, client := newAssignmentHeartbeatTestCoordinator(t)
 			before := store.Get("ntm-heartbeat")
 			// A newly acquired lease still needs prompt release when its task
@@ -620,6 +628,7 @@ func TestRunCycleRetiresTerminalAssignmentsWithAutoAssignOff(t *testing.T) {
 }
 
 func TestMaintainAssignmentsPreservesCompletionOutboxThroughCleanupRetry(t *testing.T) {
+	t.Parallel()
 	c, store, client := newAssignmentHeartbeatTestCoordinator(t)
 	c.WithCompletionEvents()
 	c.workItemStatusFn = func(context.Context, string) (string, error) { return "closed", nil }
@@ -693,6 +702,7 @@ func TestMaintainAssignmentsPreservesCompletionOutboxThroughCleanupRetry(t *test
 }
 
 func TestMaintenanceDoesNotRecreateAcknowledgedCompletionFromStaleObservation(t *testing.T) {
+	t.Parallel()
 	c, store, client := newAssignmentHeartbeatTestCoordinator(t)
 	c.WithCompletionEvents()
 	observed := store.Get("ntm-heartbeat")
@@ -733,6 +743,7 @@ func TestMaintenanceDoesNotRecreateAcknowledgedCompletionFromStaleObservation(t 
 }
 
 func TestObservePreservesAssignmentsWithAutomaticActionsEnabled(t *testing.T) {
+	t.Parallel()
 	c, store, client := newAssignmentHeartbeatTestCoordinator(t)
 	before := store.Get("ntm-heartbeat")
 	c.config.AutoAssign = true
@@ -772,8 +783,10 @@ func TestObservePreservesAssignmentsWithAutomaticActionsEnabled(t *testing.T) {
 }
 
 func TestRunCycleMaintainsIndependentAssignmentsDespiteFailures(t *testing.T) {
+	t.Parallel()
 	for _, failure := range []string{"renewal", "terminal_cleanup", "both"} {
 		t.Run(failure, func(t *testing.T) {
+			t.Parallel()
 			c, store, client := newAssignmentHeartbeatTestCoordinator(t)
 			const closedBead = "ntm-terminal-maintenance"
 			terminal := store.Get("ntm-heartbeat")
@@ -877,6 +890,7 @@ func TestRunCycleMaintainsIndependentAssignmentsDespiteFailures(t *testing.T) {
 }
 
 func TestRunCycleReconcilesLostAssignmentRenewalResponse(t *testing.T) {
+	t.Parallel()
 	c, store, client := newAssignmentHeartbeatTestCoordinator(t)
 	renew := client.renewFn
 	client.renewFn = func(ctx context.Context, opts agentmail.RenewReservationsOptions) (*agentmail.RenewReservationsResult, error) {
@@ -895,8 +909,10 @@ func TestRunCycleReconcilesLostAssignmentRenewalResponse(t *testing.T) {
 }
 
 func TestRunCycleRefreshesStalePaneObservationBeforeReservationRenewal(t *testing.T) {
+	t.Parallel()
 	for _, stage := range []string{"claim", "lease", "replacement", "unrelated_capture"} {
 		t.Run(stage, func(t *testing.T) {
+			t.Parallel()
 			c, _, client := newAssignmentHeartbeatTestCoordinator(t)
 			observations := 0
 			c.monitor.observer = status.NewSessionObserverWithDependencies(status.NewDetector(), status.SessionObserverConfig{}, status.SessionObserverDependencies{
@@ -953,6 +969,7 @@ func TestRunCycleRefreshesStalePaneObservationBeforeReservationRenewal(t *testin
 }
 
 func TestRunCycleRetriesOnlyUnrenewedAssignmentReservationIDs(t *testing.T) {
+	t.Parallel()
 	c, store, client := newAssignmentHeartbeatTestCoordinator(t)
 	renew := client.renewFn
 	client.renewFn = func(ctx context.Context, opts agentmail.RenewReservationsOptions) (*agentmail.RenewReservationsResult, error) {
@@ -979,6 +996,7 @@ func TestRunCycleRetriesOnlyUnrenewedAssignmentReservationIDs(t *testing.T) {
 }
 
 func TestRunCycleRetainsAssignmentAfterPartialRenewalAndRecoversByReadback(t *testing.T) {
+	t.Parallel()
 	c, store, client := newAssignmentHeartbeatTestCoordinator(t)
 	before := store.Get("ntm-heartbeat")
 	c.config.AutoAssign = true
@@ -1018,8 +1036,10 @@ func TestRunCycleRetainsAssignmentAfterPartialRenewalAndRecoversByReadback(t *te
 }
 
 func TestRunCycleRejectsChangedAssignmentReservationBindings(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"project", "owner", "reason", "path", "missing", "expired", "released", "shared", "claim", "pane", "closed"} {
 		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
 			c, store, client := newAssignmentHeartbeatTestCoordinator(t)
 			switch kind {
 			case "project":
@@ -1079,6 +1099,7 @@ func TestRunCycleRejectsChangedAssignmentReservationBindings(t *testing.T) {
 }
 
 func TestWorkAssignmentStruct(t *testing.T) {
+	t.Parallel()
 	now := time.Now()
 	wa := WorkAssignment{
 		BeadID:         "ntm-1234",
@@ -1104,6 +1125,7 @@ func TestWorkAssignmentStruct(t *testing.T) {
 }
 
 func TestAssignmentResultStruct(t *testing.T) {
+	t.Parallel()
 	ar := AssignmentResult{
 		Success:      true,
 		MessageSent:  true,
@@ -1122,6 +1144,7 @@ func TestAssignmentResultStruct(t *testing.T) {
 }
 
 func TestCoordinatorWorkAssignedEventUsesOnlyDurableTitle(t *testing.T) {
+	t.Parallel()
 	planned := &WorkAssignment{BeadID: "ntm-event", BeadTitle: "token=raw-secret", Score: 0.75}
 	agentState := &AgentState{AgentType: "cod"}
 	details := coordinatorWorkAssignedEventDetails(AssignmentResult{
@@ -1141,6 +1164,7 @@ func TestCoordinatorWorkAssignedEventUsesOnlyDurableTitle(t *testing.T) {
 }
 
 func TestScoreAndSelectAssignmentsSkipsGatedRecommendations(t *testing.T) {
+	t.Parallel()
 	agent := &AgentState{
 		PaneID:        "%0",
 		AgentType:     "cc",
@@ -1171,6 +1195,7 @@ func TestScoreAndSelectAssignmentsSkipsGatedRecommendations(t *testing.T) {
 }
 
 func TestScoreAndSelectAssignmentsAllGated(t *testing.T) {
+	t.Parallel()
 	agent := &AgentState{
 		PaneID:    "%0",
 		AgentType: "cc",
@@ -1190,6 +1215,7 @@ func TestScoreAndSelectAssignmentsAllGated(t *testing.T) {
 }
 
 func TestAttemptAssignmentRequiresMailClient(t *testing.T) {
+	t.Parallel()
 	c := New("test-session", "/tmp/test", nil, "TestAgent")
 	assignment := &WorkAssignment{
 		BeadID:        "ntm-001",
@@ -1213,6 +1239,7 @@ func TestAttemptAssignmentRequiresMailClient(t *testing.T) {
 }
 
 func TestAttemptAssignmentRequiresAgentMailIdentity(t *testing.T) {
+	t.Parallel()
 	c := New("test-session", "/tmp/test", &agentmail.Client{}, "TestAgent")
 	assignment := &WorkAssignment{
 		BeadID:      "ntm-001",
@@ -1235,7 +1262,7 @@ func TestAttemptAssignmentRequiresAgentMailIdentity(t *testing.T) {
 }
 
 func TestAttemptAssignmentAtomicSuccessPersistsReceipt(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	projectDir := t.TempDir()
 	// Reservation candidates must resolve inside the repository (ntm#302), so
 	// the path this assignment reserves has to actually exist.
@@ -1245,7 +1272,7 @@ func TestAttemptAssignmentAtomicSuccessPersistsReceipt(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(projectDir, "internal", "coordinator", "assign.go"), []byte("package coordinator\n"), 0o600); err != nil {
 		t.Fatalf("write repository path: %v", err)
 	}
-	c := New("coordinator-atomic-success", projectDir, &agentmail.Client{}, "CoordinatorAgent")
+	c := New(testSessionName(t, "coordinator-atomic-success"), projectDir, &agentmail.Client{}, "CoordinatorAgent")
 	c.workItemDetailsFn = func(context.Context, string) (*bv.BeadAssignmentDetails, error) {
 		return &bv.BeadAssignmentDetails{
 			ID: "ntm-success", Title: "Atomic coordinator success", IssueType: "task", Status: "open", Priority: 1,
@@ -1335,7 +1362,7 @@ func readCoordinatorStubLog(t *testing.T, path string) string {
 // history before the durable intent is recorded, and that pending recovery
 // re-delivers the recorded enriched prompt without querying cass again.
 func TestAttemptAssignmentEnrichesPromptAndRecoveryReplaysRecordedPrompt(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	cassBin, cassLog := writeCoordinatorStubCass(t)
 	query := robot.DefaultCASSConfig()
 	query.BinaryPath = cassBin
@@ -1344,7 +1371,7 @@ func TestAttemptAssignmentEnrichesPromptAndRecoveryReplaysRecordedPrompt(t *test
 	filter.MinRelevance = 0
 	filter.MaxAgeDays = 0
 	projectDir := t.TempDir()
-	c := New("coordinator-prompt-context", projectDir, &agentmail.Client{}, "CoordinatorAgent").
+	c := New(testSessionName(t, "coordinator-prompt-context"), projectDir, &agentmail.Client{}, "CoordinatorAgent").
 		WithPromptContext(robot.PromptContextOptions{WithCASS: true, CASSConfig: &query, FilterConfig: &filter})
 	c.workItemDetailsFn = func(context.Context, string) (*bv.BeadAssignmentDetails, error) {
 		return &bv.BeadAssignmentDetails{
@@ -1434,8 +1461,8 @@ func TestAttemptAssignmentEnrichesPromptAndRecoveryReplaysRecordedPrompt(t *test
 }
 
 func TestExecuteAtomicAssignmentDoesNotProjectForeignTargetOwner(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	const session = "coordinator-foreign-occupant"
+	t.Parallel()
+	session := testSessionName(t, "coordinator-foreign-occupant")
 	store := assignmentstore.NewStore(session)
 	foreign, err := store.Assign("ntm-foreign", "foreign-secret-title", 4, "cod", "OtherAgent", "foreign prompt")
 	if err != nil {
@@ -1508,9 +1535,9 @@ func TestValidatedCoordinatorAgentMailProjectIDRequiresExactHumanKey(t *testing.
 }
 
 func TestCoordinatorAtomicPreflightBlocksSensitiveReservationPathBeforeClaim(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	projectDir := t.TempDir()
-	c := New("coordinator-sensitive-path", projectDir, &agentmail.Client{}, "CoordinatorAgent")
+	c := New(testSessionName(t, "coordinator-sensitive-path"), projectDir, &agentmail.Client{}, "CoordinatorAgent")
 	c.reservationClient = &fakeCoordinatorReservationClient{}
 	store := assignmentstore.NewStore(c.session)
 	coordinator := c.newAtomicAssignmentCoordinator(store)
@@ -1529,7 +1556,7 @@ func TestCoordinatorAtomicPreflightBlocksSensitiveReservationPathBeforeClaim(t *
 }
 
 func TestCoordinatorAtomicPolicySnapshotsRemainProjectIsolatedConcurrently(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := t.Context()
 	const (
 		gateA = "project-a-approval"
@@ -1556,7 +1583,7 @@ func TestCoordinatorAtomicPolicySnapshotsRemainProjectIsolatedConcurrently(t *te
 			name: name, ownBead: "ntm-" + name + "-own-gate", crossBead: "ntm-" + name + "-cross-gate",
 			ownGate: ownGate, crossGate: crossGate, claimStop: errors.New(name + " claim policy captured"),
 		}
-		run.coordinator = New("coordinator-policy-"+name, projectDir, &agentmail.Client{}, "CoordinatorAgent")
+		run.coordinator = New(testSessionName(t, "coordinator-policy-"+name), projectDir, &agentmail.Client{}, "CoordinatorAgent")
 		run.coordinator.workItemDetailsFn = func(_ context.Context, beadID string) (*bv.BeadAssignmentDetails, error) {
 			label := run.crossGate
 			if beadID == run.ownBead {
@@ -1589,7 +1616,7 @@ func TestCoordinatorAtomicPolicySnapshotsRemainProjectIsolatedConcurrently(t *te
 	runProject := func(run *projectRun) {
 		<-start
 		execute := func(beadID, key, target string) (*assignmentstore.AssignmentStore, error) {
-			store := assignmentstore.NewStore("coordinator-policy-" + run.name + "-" + key)
+			store := assignmentstore.NewStore(testSessionName(t, "coordinator-policy-"+run.name+"-"+key))
 			_, err := run.coordinator.newAtomicAssignmentCoordinator(store).Execute(ctx, assignmentstore.AtomicRequest{
 				BeadID: beadID, BeadTitle: "Project policy isolation", Target: target, OccupancyKey: target,
 				Pane: 1, AgentType: "cod", AgentName: "BlueLake", Actor: "BlueLake",
@@ -1634,6 +1661,7 @@ func TestCoordinatorAtomicPolicySnapshotsRemainProjectIsolatedConcurrently(t *te
 }
 
 func TestCoordinatorReservationPortPreservesPartialLeaseHandles(t *testing.T) {
+	t.Parallel()
 	client := &fakeCoordinatorReservationClient{reserveResult: &agentmail.ReservationResult{
 		Granted: []agentmail.FileReservation{{
 			ID: 71, PathPattern: "internal/coordinator/**", AgentName: "BlueLake", ProjectID: 9, Exclusive: true,
@@ -1656,6 +1684,7 @@ func TestCoordinatorReservationPortPreservesPartialLeaseHandles(t *testing.T) {
 }
 
 func TestCoordinatorReservationPortPreservesMalformedReceiptHandle(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name   string
 		mutate func(*agentmail.FileReservation)
@@ -1696,6 +1725,7 @@ func TestCoordinatorReservationPortPreservesMalformedReceiptHandle(t *testing.T)
 }
 
 func TestCoordinatorReservationPortReconcilesInterruptedLease(t *testing.T) {
+	t.Parallel()
 	client := &fakeCoordinatorReservationClient{reservations: []agentmail.FileReservation{
 		{ID: 81, PathPattern: "internal/coordinator/**", AgentName: "BlueLake", ProjectID: 9, Exclusive: true, Reason: "bead assignment: ntm-reconcile", ExpiresTS: agentmail.FlexTime{Time: time.Now().UTC().Add(time.Hour)}},
 		{ID: 82, PathPattern: "internal/robot/**", AgentName: "BlueLake", ProjectID: 9, Exclusive: true, Reason: "bead assignment: ntm-reconcile", ExpiresTS: agentmail.FlexTime{Time: time.Now().UTC().Add(time.Hour)}},
@@ -1714,6 +1744,7 @@ func TestCoordinatorReservationPortReconcilesInterruptedLease(t *testing.T) {
 }
 
 func TestCoordinatorReservationPortReconcilesPartialLeaseAsKnownReserved(t *testing.T) {
+	t.Parallel()
 	client := &fakeCoordinatorReservationClient{reservations: []agentmail.FileReservation{{
 		ID: 83, PathPattern: "internal/coordinator/**", AgentName: "BlueLake", ProjectID: 9, Exclusive: true,
 		Reason: "bead assignment: ntm-partial-reconcile", ExpiresTS: agentmail.FlexTime{Time: time.Now().UTC().Add(time.Hour)},
@@ -1733,6 +1764,7 @@ func TestCoordinatorReservationPortReconcilesPartialLeaseAsKnownReserved(t *test
 }
 
 func TestCoordinatorReservationPortReconcileMalformedReceiptRetainsHandle(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name   string
 		mutate func(*agentmail.FileReservation)
@@ -1767,6 +1799,7 @@ func TestCoordinatorReservationPortReconcileMalformedReceiptRetainsHandle(t *tes
 }
 
 func TestCoordinatorReservationPortPreflightFailureGuaranteesNoLease(t *testing.T) {
+	t.Parallel()
 	port := &coordinatorAgentMailReservationPort{client: &fakeCoordinatorReservationClient{}, projectKey: "/project"}
 	_, err := port.Reserve(t.Context(), assignmentstore.ReservationRequest{
 		AgentName: "BlueLake", RequestedPaths: []string{"internal/**", "internal/**"},
@@ -1910,8 +1943,8 @@ func TestReleaseCoordinatorLeaseRejectsIDPathBindingMismatch(t *testing.T) {
 }
 
 func TestAssignWorkSkipsPersistedActiveRecommendation(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	const session = "coordinator-active-filter"
+	t.Parallel()
+	session := testSessionName(t, "coordinator-active-filter")
 	store := assignmentstore.NewStore(session)
 	store.Assignments["ntm-active"] = &assignmentstore.Assignment{
 		BeadID: "ntm-active", BeadTitle: "Already assigned", Pane: 1,
@@ -1948,6 +1981,7 @@ func TestAssignWorkSkipsPersistedActiveRecommendation(t *testing.T) {
 }
 
 func TestAssignmentCandidatesHonorAssignOnlyIdle(t *testing.T) {
+	t.Parallel()
 	c := New("coordinator-candidate-policy", t.TempDir(), nil, "CoordinatorAgent")
 	now := time.Now().UTC()
 	c.config.IdleThreshold = 0
@@ -1974,8 +2008,8 @@ func TestAssignmentCandidatesHonorAssignOnlyIdle(t *testing.T) {
 }
 
 func TestAssignWorkReconcilesClosedAssignmentAndReusesPane(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	const session = "coordinator-terminal-reconciliation"
+	t.Parallel()
+	session := testSessionName(t, "coordinator-terminal-reconciliation")
 	store := assignmentstore.NewStore(session)
 	if _, err := store.Assign("ntm-closed", "Already completed", 1, "cod", "BlueLake", "old work"); err != nil {
 		t.Fatalf("seed closed assignment: %v", err)
@@ -2045,8 +2079,8 @@ func TestAssignWorkReconcilesClosedAssignmentAndReusesPane(t *testing.T) {
 }
 
 func TestAssignWorkReconcilesClosedAssignmentBeforeCandidateGate(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	const session = "coordinator-terminal-before-candidates"
+	t.Parallel()
+	session := testSessionName(t, "coordinator-terminal-before-candidates")
 	store := assignmentstore.NewStore(session)
 	if _, err := store.Assign("ntm-closed", "Already completed", 1, "cod", "BlueLake", "old work"); err != nil {
 		t.Fatalf("seed closed assignment: %v", err)
@@ -2093,6 +2127,9 @@ func addEligibleCoordinatorAgent(c *SessionCoordinator, paneID, agentName string
 }
 
 func TestAssignWorkRepairsCorruptPreclaimReadsBeforeDispatch(t *testing.T) {
+	if !isIsolatedCoordTestChild() {
+		t.Parallel()
+	}
 	for _, test := range []struct {
 		name       string
 		planning   bool
@@ -2109,6 +2146,9 @@ func TestAssignWorkRepairsCorruptPreclaimReadsBeforeDispatch(t *testing.T) {
 		{name: "unrelated error", planning: true, unrelated: true, wantError: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			if runIsolatedCoordTest(t) {
+				return
+			}
 			t.Setenv("HOME", t.TempDir())
 			projectDir := t.TempDir()
 			beadsDir := filepath.Join(projectDir, ".beads")
@@ -2276,7 +2316,7 @@ esac
 }
 
 func TestAssignWorkFailsClosedBeforePendingRecoveryWhenActionableVerificationFails(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	tests := []struct {
 		name string
 		err  error
@@ -2287,7 +2327,8 @@ func TestAssignWorkFailsClosedBeforePendingRecoveryWhenActionableVerificationFai
 
 	for index, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			session := fmt.Sprintf("coordinator-actionable-%s-failure", test.name)
+			t.Parallel()
+			session := testSessionName(t, fmt.Sprintf("coordinator-actionable-%s-failure", test.name))
 			request := assignmentstore.AtomicRequest{
 				BeadID:         "ntm-pending-" + test.name,
 				BeadTitle:      "Pending recovery must wait for verified " + test.name,
@@ -2365,12 +2406,12 @@ func TestAssignWorkFailsClosedBeforePendingRecoveryWhenActionableVerificationFai
 }
 
 func TestAssignWorkUsesPlanOnlyVerifiedRecommendationWithoutReintroducingStaleTriageRows(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	const (
 		planOnlyID    = "ntm-plan-only"
 		staleTriageID = "ntm-stale-triage-only"
 	)
-	c := New("coordinator-verified-membership", t.TempDir(), &agentmail.Client{}, "CoordinatorAgent")
+	c := New(testSessionName(t, "coordinator-verified-membership"), t.TempDir(), &agentmail.Client{}, "CoordinatorAgent")
 	addEligibleCoordinatorAgent(c, "%83", "BlueLake")
 	verificationCalls := 0
 	c.actionableRecommendationsFn = func(_ context.Context, projectKey string, limit int) ([]bv.TriageRecommendation, error) {
@@ -2402,13 +2443,13 @@ func TestAssignWorkUsesPlanOnlyVerifiedRecommendationWithoutReintroducingStaleTr
 }
 
 func TestAssignWorkAppliesLiveConfiguredOperatorGateBeforeClaimAndDispatch(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	projectDir := t.TempDir()
 	if err := bv.ConfigureProjectOperatorGatedLabels(projectDir, []string{"coordinator-approval-required"}); err != nil {
 		t.Fatalf("configure project policy: %v", err)
 	}
 
-	c := New("coordinator-live-operator-gate", projectDir, &agentmail.Client{}, "CoordinatorAgent")
+	c := New(testSessionName(t, "coordinator-live-operator-gate"), projectDir, &agentmail.Client{}, "CoordinatorAgent")
 	addEligibleCoordinatorAgent(c, "%84", "BlueLake")
 	c.actionableRecommendationsFn = func(context.Context, string, int) ([]bv.TriageRecommendation, error) {
 		return []bv.TriageRecommendation{{
@@ -2438,8 +2479,8 @@ func TestAssignWorkAppliesLiveConfiguredOperatorGateBeforeClaimAndDispatch(t *te
 }
 
 func TestAssignWorkRecoversKnownUnsentIntentWithOriginalIdentity(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	const session = "coordinator-recover-pending"
+	t.Parallel()
+	session := testSessionName(t, "coordinator-recover-pending")
 	request := assignmentstore.AtomicRequest{
 		BeadID: "ntm-recover", BeadTitle: "Recover internal/coordinator/assign.go",
 		Target: "%91", OccupancyKey: "%91", Pane: 1, AgentType: "cod", AgentName: "BlueLake",
@@ -2535,8 +2576,8 @@ func TestPendingRecoveryIdentityErrorRejectsReusedPaneIdentity(t *testing.T) {
 }
 
 func TestAssignWorkKeepsUnknownDispatchFailClosed(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	const session = "coordinator-dispatch-unknown"
+	t.Parallel()
+	session := testSessionName(t, "coordinator-dispatch-unknown")
 	request := assignmentstore.AtomicRequest{
 		BeadID: "ntm-sending", BeadTitle: "Sending", Target: "%92", OccupancyKey: "%92", Pane: 1,
 		AgentType: "cod", AgentName: "BlueLake", Actor: "BlueLake", Prompt: "ambiguous delivery",
@@ -2577,8 +2618,8 @@ func TestAssignWorkKeepsUnknownDispatchFailClosed(t *testing.T) {
 }
 
 func TestAssignWorkReleasesTerminalLeaseBeforePaneReuse(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	const session = "coordinator-terminal-lease-release"
+	t.Parallel()
+	session := testSessionName(t, "coordinator-terminal-lease-release")
 	const beadID = "ntm-terminal-lease"
 	store := assignmentstore.NewStore(session)
 	store.Assignments[beadID] = &assignmentstore.Assignment{
@@ -2633,11 +2674,9 @@ func TestAssignWorkReleasesTerminalLeaseBeforePaneReuse(t *testing.T) {
 }
 
 func TestTerminalReconciliationSerializesExternalCleanupAcrossCoordinators(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	const (
-		session = "coordinator-terminal-cleanup-lock"
-		beadID  = "ntm-coordinator-terminal-cleanup-lock"
-	)
+	t.Parallel()
+	session := testSessionName(t, "coordinator-terminal-cleanup-lock")
+	const beadID = "ntm-coordinator-terminal-cleanup-lock"
 	seed := assignmentstore.NewStore(session)
 	seed.Assignments[beadID] = &assignmentstore.Assignment{
 		BeadID: beadID, BeadTitle: "Concurrent coordinator cleanup", Pane: 1,
@@ -2726,8 +2765,8 @@ func TestTerminalReconciliationSerializesExternalCleanupAcrossCoordinators(t *te
 }
 
 func TestAssignWorkRetainsTerminalBarrierUntilLeaseReleaseSucceeds(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	const session = "coordinator-terminal-lease-retry"
+	t.Parallel()
+	session := testSessionName(t, "coordinator-terminal-lease-retry")
 	const beadID = "ntm-terminal-lease-retry"
 	store := assignmentstore.NewStore(session)
 	store.Assignments[beadID] = &assignmentstore.Assignment{
@@ -2778,8 +2817,8 @@ func TestAssignWorkRetainsTerminalBarrierUntilLeaseReleaseSucceeds(t *testing.T)
 }
 
 func TestAssignWorkResumesPendingTerminalBarrierWithoutTrackerAndReleasesLeaseOnce(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	const session = "coordinator-pending-terminal-resume"
+	t.Parallel()
+	session := testSessionName(t, "coordinator-pending-terminal-resume")
 	const beadID = "ntm-pending-terminal-resume"
 	store := assignmentstore.NewStore(session)
 	store.Assignments[beadID] = &assignmentstore.Assignment{
@@ -2852,8 +2891,8 @@ func TestAssignWorkResumesPendingTerminalBarrierWithoutTrackerAndReleasesLeaseOn
 }
 
 func TestAssignWorkReconcilesAndReleasesUnknownTerminalLease(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	const session = "coordinator-terminal-unknown-lease"
+	t.Parallel()
+	session := testSessionName(t, "coordinator-terminal-unknown-lease")
 	const beadID = "ntm-terminal-unknown-lease"
 	store := assignmentstore.NewStore(session)
 	store.Assignments[beadID] = &assignmentstore.Assignment{
@@ -3108,14 +3147,14 @@ func TestFilterActionableRecommendationsUsesLiveDependencyAndLabelTruth(t *testi
 }
 
 func TestAssignWorkDoesNotMutateSharedActionableRecommendations(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	shared := []bv.TriageRecommendation{{
 		ID: "ntm-cached", Title: "Cached recommendation", Type: "task", Status: "open", Priority: 1, Score: 1,
 	}}
 	original := append([]bv.TriageRecommendation(nil), shared...)
 
-	for i, session := range []string{"coordinator-cache-first", "coordinator-cache-second"} {
-		c := New(session, t.TempDir(), &agentmail.Client{}, "CoordinatorAgent")
+	for i, prefix := range []string{"coordinator-cache-first", "coordinator-cache-second"} {
+		c := New(testSessionName(t, prefix), t.TempDir(), &agentmail.Client{}, "CoordinatorAgent")
 		addEligibleCoordinatorAgent(c, fmt.Sprintf("%%%d", i+1), fmt.Sprintf("BlueLake%d", i+1))
 		c.workItemStatusFn = func(context.Context, string) (string, error) { return "open", nil }
 		c.workItemDetailsFn = func(context.Context, string) (*bv.BeadAssignmentDetails, error) {
@@ -3135,7 +3174,7 @@ func TestAssignWorkDoesNotMutateSharedActionableRecommendations(t *testing.T) {
 }
 
 func TestAssignWorkConcurrentCyclesDoNotRaceOnSharedActionableRecommendations(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	shared := []bv.TriageRecommendation{{
 		ID: "ntm-concurrent-cache", Title: "Shared concurrent recommendation", Type: "task", Status: "open", Priority: 1, Score: 1,
 	}}
@@ -3150,7 +3189,7 @@ func TestAssignWorkConcurrentCyclesDoNotRaceOnSharedActionableRecommendations(t 
 	start := make(chan struct{})
 	var wg sync.WaitGroup
 	for i := 0; i < workers; i++ {
-		c := New(fmt.Sprintf("coordinator-cache-concurrent-%d", i), t.TempDir(), &agentmail.Client{}, "CoordinatorAgent")
+		c := New(testSessionName(t, fmt.Sprintf("coordinator-cache-concurrent-%d", i)), t.TempDir(), &agentmail.Client{}, "CoordinatorAgent")
 		addEligibleCoordinatorAgent(c, fmt.Sprintf("%%%d", i+20), fmt.Sprintf("BlueLake%d", i+20))
 		c.workItemStatusFn = func(context.Context, string) (string, error) { return "open", nil }
 		c.workItemDetailsFn = func(context.Context, string) (*bv.BeadAssignmentDetails, error) {
@@ -3190,8 +3229,8 @@ func TestAssignWorkConcurrentCyclesDoNotRaceOnSharedActionableRecommendations(t 
 // complex feature (+0.15 cc affinity) and the Codex agent on the chore (+0.15
 // cod affinity), regardless of map iteration order.
 func TestAssignWorkSelectsByScoreNotFirstFit(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	c := New("coordinator-score-based", t.TempDir(), &agentmail.Client{}, "CoordinatorAgent")
+	t.Parallel()
+	c := New(testSessionName(t, "coordinator-score-based"), t.TempDir(), &agentmail.Client{}, "CoordinatorAgent")
 	addEligibleCoordinatorAgent(c, "%1", "BlueLakeClaude")
 	c.agents["%1"].AgentType = "cc"
 	addEligibleCoordinatorAgent(c, "%2", "BlueLakeCodex")

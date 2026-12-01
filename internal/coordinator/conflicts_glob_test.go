@@ -11,6 +11,7 @@ import (
 )
 
 func TestRunCycleDetectsIntersectingReservationGlobs(t *testing.T) {
+	t.Parallel()
 	now := time.Now().UTC()
 	payload, err := json.Marshal([]map[string]any{
 		{"id": 1, "agent": "AgentAlpha", "path_pattern": "src/*/main.go", "exclusive": true,

@@ -165,11 +165,9 @@ func conflictingPairReservationsJSON(pattern string) string {
 // phase succeeds without a live tmux server.
 func newConflictWireCoordinator(t *testing.T, client *agentmail.Client, cfg CoordinatorConfig) *SessionCoordinator {
 	t.Helper()
-	origGetPanes := getPanesWithActivity
-	t.Cleanup(func() { getPanesWithActivity = origGetPanes })
-	getPanesWithActivity = func(context.Context, string) ([]tmux.PaneActivity, error) { return nil, nil }
-
-	return New("conflict-wire-test", t.TempDir(), client, "TestCoordinator").WithConfig(cfg)
+	c := New(testSessionName(t, "conflict-wire"), t.TempDir(), client, "TestCoordinator").WithConfig(cfg)
+	setTestMonitorObserver(c, func(context.Context, string) ([]tmux.PaneActivity, error) { return nil, nil }, nil)
+	return c
 }
 
 // drainConflictEvents collects all currently queued coordinator events.
@@ -213,6 +211,7 @@ func detailString(t *testing.T, ev CoordinatorEvent, key string) string {
 // conflicting pair AND the engine's resolution decision, and the engine's
 // negotiation request actually reaches the losing holder over the wire.
 func TestRunCycle_ConflictNegotiate_PublishesOutcomeNamingPair(t *testing.T) {
+	t.Parallel()
 	const pattern = "internal/coordinator/coordinator.go"
 	client, recorder := newConflictWireMailServer(t, conflictingPairReservationsJSON(pattern))
 
@@ -274,6 +273,7 @@ func TestRunCycle_ConflictNegotiate_PublishesOutcomeNamingPair(t *testing.T) {
 // conflict detection or the negotiation engine at all — asserted both via
 // the detection seam and via the total absence of wire traffic.
 func TestRunCycle_ConflictFlagsOff_EngineNeverInvoked(t *testing.T) {
+	t.Parallel()
 	client, recorder := newConflictWireMailServer(t, conflictingPairReservationsJSON("internal/coordinator/assign.go"))
 
 	cfg := DefaultCoordinatorConfig()
@@ -309,6 +309,7 @@ func TestRunCycle_ConflictFlagsOff_EngineNeverInvoked(t *testing.T) {
 // are informed of the named conflict, but no release is requested and nothing
 // is mutated.
 func TestRunCycle_ConflictNotifyOnly_NotificationWithoutMutation(t *testing.T) {
+	t.Parallel()
 	const pattern = "internal/coordinator/monitor.go"
 	client, recorder := newConflictWireMailServer(t, conflictingPairReservationsJSON(pattern))
 
@@ -350,6 +351,7 @@ func TestRunCycle_ConflictNotifyOnly_NotificationWithoutMutation(t *testing.T) {
 // TestRunCycle_ConflictCooldown_BoundsRepeatedTicks: the same persisting
 // conflict must not re-trigger mail on every poll tick.
 func TestRunCycle_ConflictCooldown_BoundsRepeatedTicks(t *testing.T) {
+	t.Parallel()
 	const pattern = "internal/coordinator/digest.go"
 	client, recorder := newConflictWireMailServer(t, conflictingPairReservationsJSON(pattern))
 
@@ -371,6 +373,7 @@ func TestRunCycle_ConflictCooldown_BoundsRepeatedTicks(t *testing.T) {
 // TestRunConflictCycle_BoundedPerTick pins the per-tick work bound with many
 // simultaneous conflicts.
 func TestRunConflictCycle_BoundedPerTick(t *testing.T) {
+	t.Parallel()
 	cfg := DefaultCoordinatorConfig()
 	cfg.ConflictNotify = true // notify-only
 	c := newConflictWireCoordinator(t, nil, cfg)
@@ -401,6 +404,7 @@ func TestRunConflictCycle_BoundedPerTick(t *testing.T) {
 // outcome — never a spurious Detected+outcome pair, and never a
 // "resolved" claim for a request that only asked the holder to release.
 func TestRunCycle_ConflictNegotiate_SingleOutcomeEvent(t *testing.T) {
+	t.Parallel()
 	const pattern = "internal/coordinator/deadlock.go"
 	client, _ := newConflictWireMailServer(t, conflictingPairReservationsJSON(pattern))
 
@@ -431,6 +435,7 @@ func TestRunCycle_ConflictNegotiate_SingleOutcomeEvent(t *testing.T) {
 // failure must not silence the pair for the whole cooldown window; once a
 // send succeeds, the cooldown kicks in.
 func TestRunConflictCycle_FailedSendRetriesNextTick(t *testing.T) {
+	t.Parallel()
 	const pattern = "internal/coordinator/monitor.go"
 
 	var mu sync.Mutex

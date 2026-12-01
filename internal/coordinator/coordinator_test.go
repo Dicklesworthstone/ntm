@@ -215,33 +215,29 @@ func TestMaybeCheckMailNudgeDefaultOffConstructsNothing(t *testing.T) {
 }
 
 func TestUpdateAgentStates_CaptureFailureMarksCurrentUnavailableAndRetainsLastKnown(t *testing.T) {
-	origGetPanesWithActivity := getPanesWithActivity
-	origCaptureForHealthCheckWithCtx := captureForHealthCheckWithCtx
-	t.Cleanup(func() {
-		getPanesWithActivity = origGetPanesWithActivity
-		captureForHealthCheckWithCtx = origCaptureForHealthCheckWithCtx
-	})
-
+	t.Parallel()
+	session := testSessionName(t, "capture-failure")
 	lastActivity := time.Now().Add(-1 * time.Minute).UTC()
-	getPanesWithActivity = func(_ context.Context, session string) ([]tmux.PaneActivity, error) {
-		return []tmux.PaneActivity{
-			{
-				Pane: tmux.Pane{
-					ID:    "%0",
-					Index: 0,
-					Title: "test-session__cc_1",
-					Type:  tmux.AgentClaude,
-				},
-				LastActivity: lastActivity,
-			},
-		}, nil
-	}
-	captureForHealthCheckWithCtx = func(ctx context.Context, paneID string) (string, error) {
-		return "", errors.New("capture failed")
-	}
 
-	c := New("test-session", "/tmp/test", nil, "TestAgent")
-	c.monitor = NewAgentMonitor(c.session, nil, c.projectKey)
+	c := New(session, "/tmp/test", nil, "TestAgent")
+	setTestMonitorObserver(c,
+		func(_ context.Context, session string) ([]tmux.PaneActivity, error) {
+			return []tmux.PaneActivity{
+				{
+					Pane: tmux.Pane{
+						ID:    "%0",
+						Index: 0,
+						Title: session + "__cc_1",
+						Type:  tmux.AgentClaude,
+					},
+					LastActivity: lastActivity,
+				},
+			}, nil
+		},
+		func(ctx context.Context, paneID string) (string, error) {
+			return "", errors.New("capture failed")
+		},
+	)
 	c.mu.Lock()
 	c.agents["%0"] = &AgentState{
 		PaneID:                "%0",
@@ -284,25 +280,19 @@ func TestUpdateAgentStates_CaptureFailureMarksCurrentUnavailableAndRetainsLastKn
 }
 
 func TestUpdateAgentStates_TopologyFailureInvalidatesCurrentWithoutRefreshingLastUpdate(t *testing.T) {
-	origGetPanesWithActivity := getPanesWithActivity
-	origCaptureForHealthCheckWithCtx := captureForHealthCheckWithCtx
-	t.Cleanup(func() {
-		getPanesWithActivity = origGetPanesWithActivity
-		captureForHealthCheckWithCtx = origCaptureForHealthCheckWithCtx
-	})
-
-	getPanesWithActivity = func(context.Context, string) ([]tmux.PaneActivity, error) {
-		return nil, errors.New("topology failed")
-	}
-	captureForHealthCheckWithCtx = func(context.Context, string) (string, error) {
-		t.Fatal("capture must not run after topology failure")
-		return "", nil
-	}
-
+	t.Parallel()
 	priorObservedAt := time.Date(2026, 7, 11, 12, 0, 0, 0, time.UTC)
 	priorUpdate := priorObservedAt.Add(-time.Second)
-	c := New("test-session", "/tmp/test", nil, "TestAgent")
-	c.monitor = NewAgentMonitor(c.session, nil, c.projectKey)
+	c := New(testSessionName(t, "topology-failure"), "/tmp/test", nil, "TestAgent")
+	setTestMonitorObserver(c,
+		func(context.Context, string) ([]tmux.PaneActivity, error) {
+			return nil, errors.New("topology failed")
+		},
+		func(context.Context, string) (string, error) {
+			t.Fatal("capture must not run after topology failure")
+			return "", nil
+		},
+	)
 	c.mu.Lock()
 	c.lastUpdate = priorUpdate
 	c.agents["%0"] = &AgentState{
@@ -340,30 +330,26 @@ func TestUpdateAgentStates_TopologyFailureInvalidatesCurrentWithoutRefreshingLas
 }
 
 func TestUpdateAgentStates_UsesFreshObservationForDispatchSafety(t *testing.T) {
-	origGetPanesWithActivity := getPanesWithActivity
-	origCaptureForHealthCheckWithCtx := captureForHealthCheckWithCtx
-	t.Cleanup(func() {
-		getPanesWithActivity = origGetPanesWithActivity
-		captureForHealthCheckWithCtx = origCaptureForHealthCheckWithCtx
-	})
-
+	t.Parallel()
+	session := testSessionName(t, "fresh-observation")
 	lastActivity := time.Now().Add(-time.Minute).UTC()
-	getPanesWithActivity = func(context.Context, string) ([]tmux.PaneActivity, error) {
-		return []tmux.PaneActivity{
-			{Pane: tmux.Pane{ID: "%2", Index: 2, Title: "test-session__cc_2", Type: tmux.AgentClaude}, LastActivity: lastActivity},
-			{Pane: tmux.Pane{ID: "%1", Index: 1, Title: "test-session__cc_1", Type: tmux.AgentClaude}, LastActivity: lastActivity},
-		}, nil
-	}
-	captureForHealthCheckWithCtx = func(_ context.Context, paneID string) (string, error) {
-		if paneID == "%1" {
-			return "completed\n────────────\n❯ \n────────────", nil
-		}
-		return "processing a long task\n✻ Churning… (ctrl+c to interrupt · 4s)\n────────────\n❯ \n────────────", nil
-	}
 
-	c := New("test-session", "/tmp/test", nil, "TestAgent")
+	c := New(session, "/tmp/test", nil, "TestAgent")
 	c.config.IdleThreshold = 0
-	c.monitor = NewAgentMonitor(c.session, nil, c.projectKey)
+	setTestMonitorObserver(c,
+		func(context.Context, string) ([]tmux.PaneActivity, error) {
+			return []tmux.PaneActivity{
+				{Pane: tmux.Pane{ID: "%2", Index: 2, Title: session + "__cc_2", Type: tmux.AgentClaude}, LastActivity: lastActivity},
+				{Pane: tmux.Pane{ID: "%1", Index: 1, Title: session + "__cc_1", Type: tmux.AgentClaude}, LastActivity: lastActivity},
+			}, nil
+		},
+		func(_ context.Context, paneID string) (string, error) {
+			if paneID == "%1" {
+				return "completed\n────────────\n❯ \n────────────", nil
+			}
+			return "processing a long task\n✻ Churning… (ctrl+c to interrupt · 4s)\n────────────\n❯ \n────────────", nil
+		},
+	)
 	_ = c.updateAgentStatesContext(context.Background())
 
 	idle := c.GetAgents()["%1"]
@@ -381,37 +367,31 @@ func TestUpdateAgentStates_UsesFreshObservationForDispatchSafety(t *testing.T) {
 }
 
 func TestUpdateAgentStatesLoadsPersistedAgentMailIdentity(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	projectKey := t.TempDir()
-	const session = "registry-identity-session"
+	session := testSessionName(t, "registry-identity")
 	const paneID = "%17"
-	const paneTitle = "registry-identity-session__cod_1"
+	paneTitle := session + "__cod_1"
 	registry := agentmail.NewSessionAgentRegistry(session, projectKey)
 	registry.AddAgent(paneTitle, paneID, "BlueLake")
 	if err := agentmail.SaveSessionAgentRegistry(registry); err != nil {
 		t.Fatalf("SaveSessionAgentRegistry: %v", err)
 	}
 
-	originalGetPanes := getPanesWithActivity
-	originalCapture := captureForHealthCheckWithCtx
-	t.Cleanup(func() {
-		getPanesWithActivity = originalGetPanes
-		captureForHealthCheckWithCtx = originalCapture
-	})
 	lastActivity := time.Now().Add(-time.Minute).UTC()
-	getPanesWithActivity = func(context.Context, string) ([]tmux.PaneActivity, error) {
-		return []tmux.PaneActivity{{
-			Pane:         tmux.Pane{ID: paneID, Index: 1, Title: paneTitle, Type: tmux.AgentCodex},
-			LastActivity: lastActivity,
-		}}, nil
-	}
-	captureForHealthCheckWithCtx = func(context.Context, string) (string, error) {
-		return "completed\n────────────\n› \n────────────", nil
-	}
-
 	c := New(session, projectKey, nil, "TestAgent")
 	c.config.IdleThreshold = 0
-	c.monitor = NewAgentMonitor(session, nil, projectKey)
+	setTestMonitorObserver(c,
+		func(context.Context, string) ([]tmux.PaneActivity, error) {
+			return []tmux.PaneActivity{{
+				Pane:         tmux.Pane{ID: paneID, Index: 1, Title: paneTitle, Type: tmux.AgentCodex},
+				LastActivity: lastActivity,
+			}}, nil
+		},
+		func(context.Context, string) (string, error) {
+			return "completed\n────────────\n› \n────────────", nil
+		},
+	)
 	_ = c.updateAgentStatesContext(context.Background())
 	agent := c.GetAgents()[paneID]
 	if agent == nil || agent.AgentMailName != "BlueLake" {
@@ -423,16 +403,19 @@ func TestUpdateAgentStatesLoadsPersistedAgentMailIdentity(t *testing.T) {
 }
 
 func TestEmitEvent_PublishesToEventsBus(t *testing.T) {
-	c := New("test-session", "/tmp/test", nil, "TestAgent")
+	t.Parallel()
+	session := testSessionName(t, "emit-idle")
+	c := New(session, "/tmp/test", nil, "TestAgent")
 
-	var (
-		mu         sync.Mutex
-		eventsSeen []events.BusEvent
-	)
+	eventsCh := make(chan events.BusEvent, 1)
 	unsub := events.Subscribe("agent.idle", func(e events.BusEvent) {
-		mu.Lock()
-		eventsSeen = append(eventsSeen, e)
-		mu.Unlock()
+		if e.EventSession() != session {
+			return
+		}
+		select {
+		case eventsCh <- e:
+		default:
+		}
 	})
 	defer unsub()
 
@@ -444,53 +427,45 @@ func TestEmitEvent_PublishesToEventsBus(t *testing.T) {
 	}
 	c.emitEvent(agent, robot.StateGenerating)
 
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		mu.Lock()
-		n := len(eventsSeen)
-		var last events.BusEvent
-		if n > 0 {
-			last = eventsSeen[n-1]
+	select {
+	case last := <-eventsCh:
+		if last.EventType() != "agent.idle" {
+			t.Fatalf("EventType=%q, want %q", last.EventType(), "agent.idle")
 		}
-		mu.Unlock()
-
-		if last != nil {
-			if last.EventType() != "agent.idle" {
-				t.Fatalf("EventType=%q, want %q", last.EventType(), "agent.idle")
-			}
-			if last.EventSession() != "test-session" {
-				t.Fatalf("EventSession=%q, want %q", last.EventSession(), "test-session")
-			}
-
-			typed, ok := last.(busCoordinatorEvent)
-			if !ok {
-				t.Fatalf("event type=%T, want %T", last, busCoordinatorEvent{})
-			}
-			if typed.AgentID != "%0" {
-				t.Fatalf("AgentID=%q, want %q", typed.AgentID, "%0")
-			}
-			if typed.PrevType != string(robot.StateGenerating) {
-				t.Fatalf("PrevType=%q, want %q", typed.PrevType, string(robot.StateGenerating))
-			}
-			if typed.NewType != string(robot.StateWaiting) {
-				t.Fatalf("NewType=%q, want %q", typed.NewType, string(robot.StateWaiting))
-			}
-			return
+		if last.EventSession() != session {
+			t.Fatalf("EventSession=%q, want %q", last.EventSession(), session)
 		}
 
-		time.Sleep(10 * time.Millisecond)
+		typed, ok := last.(busCoordinatorEvent)
+		if !ok {
+			t.Fatalf("event type=%T, want %T", last, busCoordinatorEvent{})
+		}
+		if typed.AgentID != "%0" {
+			t.Fatalf("AgentID=%q, want %q", typed.AgentID, "%0")
+		}
+		if typed.PrevType != string(robot.StateGenerating) {
+			t.Fatalf("PrevType=%q, want %q", typed.PrevType, string(robot.StateGenerating))
+		}
+		if typed.NewType != string(robot.StateWaiting) {
+			t.Fatalf("NewType=%q, want %q", typed.NewType, string(robot.StateWaiting))
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timeout waiting for agent.idle bus event")
 	}
-
-	t.Fatal("timeout waiting for agent.idle bus event")
 }
 
 func TestStartStop(t *testing.T) {
-	originalGetPanes := getPanesWithActivity
-	t.Cleanup(func() { getPanesWithActivity = originalGetPanes })
-	getPanesWithActivity = func(context.Context, string) ([]tmux.PaneActivity, error) { return nil, nil }
-
-	c := New("test-session", "/tmp/test", nil, "TestAgent")
+	t.Parallel()
+	c := New(testSessionName(t, "start-stop"), "/tmp/test", nil, "TestAgent")
 	c.config.PollInterval = 100 * time.Millisecond
+	var calls atomic.Int32
+	ticked := make(chan struct{})
+	setTestMonitorObserver(c, func(context.Context, string) ([]tmux.PaneActivity, error) {
+		if calls.Add(1) == 2 {
+			close(ticked)
+		}
+		return nil, nil
+	}, nil)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -500,35 +475,42 @@ func TestStartStop(t *testing.T) {
 		t.Fatalf("Start failed: %v", err)
 	}
 
-	// Give the monitor loop a moment to start
-	time.Sleep(50 * time.Millisecond)
+	// Wait for the monitor loop to execute a tick after Start.
+	select {
+	case <-ticked:
+	case <-time.After(2 * time.Second):
+		c.Stop()
+		t.Fatal("monitor loop did not tick")
+	}
 
-	c.Stop()
-
-	// Verify stop completed without hanging
-	time.Sleep(50 * time.Millisecond)
+	// Verify Stop completes synchronously without hanging.
+	stopped := make(chan struct{})
+	go func() {
+		c.Stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Stop hung")
+	}
 }
 
 func TestAutoAssignCycleRunsAfterFreshMonitorUpdate(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	c := New("test-session", "/tmp/test", nil, "TestAgent")
+	t.Parallel()
+	c := New(testSessionName(t, "auto-assign-fresh"), t.TempDir(), nil, "TestAgent")
 	c.config.PollInterval = MinPollInterval
 	c.config.AutoAssign = true
 	c.config.SendDigests = false
 
-	originalGetPanes := getPanesWithActivity
-	defer func() {
-		getPanesWithActivity = originalGetPanes
-	}()
-
 	var mu sync.Mutex
 	monitorCalls := 0
-	getPanesWithActivity = func(context.Context, string) ([]tmux.PaneActivity, error) {
+	setTestMonitorObserver(c, func(context.Context, string) ([]tmux.PaneActivity, error) {
 		mu.Lock()
 		monitorCalls++
 		mu.Unlock()
 		return nil, nil
-	}
+	}, nil)
 	assignmentRan := make(chan int, 1)
 	c.assignWorkFn = func(context.Context) ([]AssignmentResult, error) {
 		mu.Lock()
@@ -559,12 +541,10 @@ func TestAutoAssignCycleRunsAfterFreshMonitorUpdate(t *testing.T) {
 }
 
 func TestStart_DoubleStartRejected(t *testing.T) {
-	originalGetPanes := getPanesWithActivity
-	t.Cleanup(func() { getPanesWithActivity = originalGetPanes })
-	getPanesWithActivity = func(context.Context, string) ([]tmux.PaneActivity, error) { return nil, nil }
-
-	c := New("test-session", "/tmp/test", nil, "TestAgent")
+	t.Parallel()
+	c := New(testSessionName(t, "double-start"), "/tmp/test", nil, "TestAgent")
 	c.config.PollInterval = 100 * time.Millisecond
+	setTestMonitorObserver(c, func(context.Context, string) ([]tmux.PaneActivity, error) { return nil, nil }, nil)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -580,14 +560,12 @@ func TestStart_DoubleStartRejected(t *testing.T) {
 }
 
 func TestRunCyclePropagatesTopologyObservationFailure(t *testing.T) {
-	originalGetPanes := getPanesWithActivity
-	t.Cleanup(func() { getPanesWithActivity = originalGetPanes })
-	getPanesWithActivity = func(context.Context, string) ([]tmux.PaneActivity, error) {
-		return nil, errors.New("topology unavailable")
-	}
-
-	c := New("test-session", "/tmp/test", nil, "TestAgent")
+	t.Parallel()
+	c := New(testSessionName(t, "topology-prop"), "/tmp/test", nil, "TestAgent")
 	c.config.AutoAssign = false
+	setTestMonitorObserver(c, func(context.Context, string) ([]tmux.PaneActivity, error) {
+		return nil, errors.New("topology unavailable")
+	}, nil)
 	results, err := c.RunCycle(t.Context())
 	if err == nil || !strings.Contains(err.Error(), "topology unavailable") {
 		t.Fatalf("RunCycle() = %+v, %v; want topology observation error", results, err)
@@ -598,15 +576,14 @@ func TestRunCyclePropagatesTopologyObservationFailure(t *testing.T) {
 }
 
 func TestMaintainAssignmentsCancelsCanonicalTopologyObservation(t *testing.T) {
-	originalGetPanes := getPanesWithActivity
-	t.Cleanup(func() { getPanesWithActivity = originalGetPanes })
+	t.Parallel()
 	started := make(chan struct{})
-	getPanesWithActivity = func(ctx context.Context, session string) ([]tmux.PaneActivity, error) {
+	c := New(testSessionName(t, "maintenance-cancel"), t.TempDir(), nil, "Coordinator")
+	setTestMonitorObserver(c, func(ctx context.Context, session string) ([]tmux.PaneActivity, error) {
 		close(started)
 		<-ctx.Done()
 		return nil, ctx.Err()
-	}
-	c := New("maintenance-cancellation", t.TempDir(), nil, "Coordinator")
+	}, nil)
 	c.workItemStatusFn = func(context.Context, string) (string, error) {
 		t.Error("canceled observation continued into assignment maintenance")
 		return "closed", nil
@@ -632,18 +609,21 @@ func TestMaintainAssignmentsCancelsCanonicalTopologyObservation(t *testing.T) {
 }
 
 func TestStartObservationFailureCanBeRetried(t *testing.T) {
-	originalGetPanes := getPanesWithActivity
-	t.Cleanup(func() { getPanesWithActivity = originalGetPanes })
-	getPanesWithActivity = func(context.Context, string) ([]tmux.PaneActivity, error) {
+	t.Parallel()
+	var listPanes func(context.Context, string) ([]tmux.PaneActivity, error)
+	listPanes = func(context.Context, string) ([]tmux.PaneActivity, error) {
 		return nil, errors.New("initial topology unavailable")
 	}
 
-	c := New("test-session", "/tmp/test", nil, "TestAgent")
+	c := New(testSessionName(t, "start-retry"), "/tmp/test", nil, "TestAgent")
+	setTestMonitorObserver(c, func(ctx context.Context, session string) ([]tmux.PaneActivity, error) {
+		return listPanes(ctx, session)
+	}, nil)
 	if err := c.Start(t.Context()); err == nil || !strings.Contains(err.Error(), "initial topology unavailable") {
 		t.Fatalf("first Start() error = %v, want initial observation failure", err)
 	}
 
-	getPanesWithActivity = func(context.Context, string) ([]tmux.PaneActivity, error) { return nil, nil }
+	listPanes = func(context.Context, string) ([]tmux.PaneActivity, error) { return nil, nil }
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	if err := c.Start(ctx); err != nil {
@@ -653,12 +633,9 @@ func TestStartObservationFailureCanBeRetried(t *testing.T) {
 }
 
 func TestStopCancelsInFlightAssignmentAndAllowsRestart(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	originalGetPanes := getPanesWithActivity
-	t.Cleanup(func() { getPanesWithActivity = originalGetPanes })
-	getPanesWithActivity = func(context.Context, string) ([]tmux.PaneActivity, error) { return nil, nil }
-	c := New("cancel-assignment", t.TempDir(), nil, "Coordinator")
+	t.Parallel()
+	c := New(testSessionName(t, "cancel-assignment"), t.TempDir(), nil, "Coordinator")
+	setTestMonitorObserver(c, func(context.Context, string) ([]tmux.PaneActivity, error) { return nil, nil }, nil)
 	c.config.PollInterval = MinPollInterval
 	c.config.AutoAssign = true
 	parent, cancel := context.WithCancel(t.Context())
@@ -715,15 +692,18 @@ func TestStopCancelsInFlightAssignmentAndAllowsRestart(t *testing.T) {
 }
 
 func TestStopCancelsInitialObservation(t *testing.T) {
-	originalGetPanes := getPanesWithActivity
-	t.Cleanup(func() { getPanesWithActivity = originalGetPanes })
+	t.Parallel()
 	entered := make(chan struct{})
-	getPanesWithActivity = func(ctx context.Context, _ string) ([]tmux.PaneActivity, error) {
+	var listPanes func(context.Context, string) ([]tmux.PaneActivity, error)
+	listPanes = func(ctx context.Context, _ string) ([]tmux.PaneActivity, error) {
 		close(entered)
 		<-ctx.Done()
 		return nil, ctx.Err()
 	}
-	c := New("cancel-startup", t.TempDir(), nil, "Coordinator")
+	c := New(testSessionName(t, "cancel-startup"), t.TempDir(), nil, "Coordinator")
+	setTestMonitorObserver(c, func(ctx context.Context, session string) ([]tmux.PaneActivity, error) {
+		return listPanes(ctx, session)
+	}, nil)
 	parent, cancel := context.WithCancel(t.Context())
 	t.Cleanup(func() { cancel(); c.Stop() })
 	started := make(chan error, 1)
@@ -751,7 +731,7 @@ func TestStopCancelsInitialObservation(t *testing.T) {
 	if parent.Err() != nil {
 		t.Fatal("Stop canceled the caller's context")
 	}
-	getPanesWithActivity = func(context.Context, string) ([]tmux.PaneActivity, error) { return nil, nil }
+	listPanes = func(context.Context, string) ([]tmux.PaneActivity, error) { return nil, nil }
 	if err := c.Start(parent); err != nil {
 		t.Fatalf("restart after canceled startup failed: %v", err)
 	}
@@ -759,12 +739,9 @@ func TestStopCancelsInitialObservation(t *testing.T) {
 }
 
 func TestRunCycleCancellationDoesNotAdmitWork(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	originalGetPanes := getPanesWithActivity
-	t.Cleanup(func() { getPanesWithActivity = originalGetPanes })
-	getPanesWithActivity = func(context.Context, string) ([]tmux.PaneActivity, error) { return nil, nil }
-	c := New("cancel-before-admission", t.TempDir(), nil, "Coordinator")
+	t.Parallel()
+	c := New(testSessionName(t, "cancel-before-admission"), t.TempDir(), nil, "Coordinator")
+	setTestMonitorObserver(c, func(context.Context, string) ([]tmux.PaneActivity, error) { return nil, nil }, nil)
 	c.config.AutoAssign = true
 	c.config.ConflictNotify = true
 	ctx, cancel := context.WithCancel(t.Context())
@@ -848,16 +825,19 @@ func TestStopCancelsAutomaticActionTmuxProbes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	originalGetPanes := getPanesWithActivity
-	originalClient := tmux.DefaultClient
-	t.Cleanup(func() {
-		getPanesWithActivity = originalGetPanes
-		tmux.DefaultClient = originalClient
-	})
-	getPanesWithActivity = func(context.Context, string) ([]tmux.PaneActivity, error) { return nil, nil }
+	if !isIsolatedCoordTestChild() {
+		t.Parallel()
+	}
 
 	for _, probe := range []string{"rotation-list", "rotation-capture", "rotation-age", "nudge-list", "nudge-capture"} {
 		t.Run(probe, func(t *testing.T) {
+			if runIsolatedCoordTest(t) {
+				return
+			}
+			originalClient := tmux.DefaultClient
+			t.Cleanup(func() {
+				tmux.DefaultClient = originalClient
+			})
 			t.Setenv("HOME", t.TempDir())
 			t.Setenv("XDG_STATE_HOME", t.TempDir())
 			binDir := t.TempDir()
@@ -871,6 +851,7 @@ func TestStopCancelsAutomaticActionTmuxProbes(t *testing.T) {
 			tmux.DefaultClient = tmux.NewClient("cancellation-probe.invalid")
 			client := agentmail.NewClient(agentmail.WithBaseURL("http://127.0.0.1:1"))
 			c := New("cancel-"+probe, t.TempDir(), client, "Coordinator")
+			setTestMonitorObserver(c, func(context.Context, string) ([]tmux.PaneActivity, error) { return nil, nil }, nil)
 			c.config.PollInterval = MinPollInterval
 			c.config.AutoAssign = true
 			var mutations atomic.Int32
@@ -959,20 +940,16 @@ func TestStopCancelsAutomaticActionTmuxProbes(t *testing.T) {
 }
 
 func TestStop_WaitsForInFlightMonitorCycle(t *testing.T) {
-	c := New("test-session", "/tmp/test", nil, "TestAgent")
+	t.Parallel()
+	c := New(testSessionName(t, "stop-in-flight"), "/tmp/test", nil, "TestAgent")
 	c.config.PollInterval = MinPollInterval
 	c.config.SendDigests = false
-
-	originalGetPanes := getPanesWithActivity
-	defer func() {
-		getPanesWithActivity = originalGetPanes
-	}()
 
 	var calls int
 	blocked := make(chan struct{})
 	release := make(chan struct{})
 
-	getPanesWithActivity = func(_ context.Context, session string) ([]tmux.PaneActivity, error) {
+	setTestMonitorObserver(c, func(_ context.Context, session string) ([]tmux.PaneActivity, error) {
 		calls++
 		if calls == 1 {
 			return nil, nil
@@ -980,7 +957,7 @@ func TestStop_WaitsForInFlightMonitorCycle(t *testing.T) {
 		close(blocked)
 		<-release
 		return nil, nil
-	}
+	}, nil)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1017,24 +994,20 @@ func TestStop_WaitsForInFlightMonitorCycle(t *testing.T) {
 }
 
 func TestStop_WaitsForConcurrentStartInitialization(t *testing.T) {
-	c := New("test-session", "/tmp/test", nil, "TestAgent")
+	t.Parallel()
+	c := New(testSessionName(t, "stop-concurrent-start"), "/tmp/test", nil, "TestAgent")
 	c.config.PollInterval = time.Hour
 	c.config.SendDigests = false
-
-	originalGetPanes := getPanesWithActivity
-	defer func() {
-		getPanesWithActivity = originalGetPanes
-	}()
 
 	blocked := make(chan struct{})
 	release := make(chan struct{})
 	var releaseOnce sync.Once
 
-	getPanesWithActivity = func(_ context.Context, session string) ([]tmux.PaneActivity, error) {
+	setTestMonitorObserver(c, func(_ context.Context, session string) ([]tmux.PaneActivity, error) {
 		close(blocked)
 		<-release
 		return nil, nil
-	}
+	}, nil)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1259,16 +1232,19 @@ func TestFormatDigestMarkdown_WithErrors(t *testing.T) {
 }
 
 func TestEmitEvent_AgentBusy(t *testing.T) {
-	c := New("test-session", "/tmp/test", nil, "TestAgent")
+	t.Parallel()
+	session := testSessionName(t, "emit-busy")
+	c := New(session, "/tmp/test", nil, "TestAgent")
 
-	var (
-		mu    sync.Mutex
-		found bool
-	)
+	found := make(chan struct{}, 1)
 	unsub := events.Subscribe("agent.busy", func(e events.BusEvent) {
-		mu.Lock()
-		found = true
-		mu.Unlock()
+		if e.EventSession() != session {
+			return
+		}
+		select {
+		case found <- struct{}{}:
+		default:
+		}
 	})
 	defer unsub()
 
@@ -1280,17 +1256,11 @@ func TestEmitEvent_AgentBusy(t *testing.T) {
 	}
 	c.emitEvent(agent, robot.StateWaiting)
 
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		mu.Lock()
-		done := found
-		mu.Unlock()
-		if done {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
+	select {
+	case <-found:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timeout waiting for agent.busy bus event")
 	}
-	t.Fatal("timeout waiting for agent.busy bus event")
 }
 
 func TestEmitEvent_AgentError(t *testing.T) {
@@ -1317,16 +1287,19 @@ func TestEmitEvent_AgentError(t *testing.T) {
 }
 
 func TestEmitEvent_AgentRecovered(t *testing.T) {
-	c := New("test-session", "/tmp/test", nil, "TestAgent")
+	t.Parallel()
+	session := testSessionName(t, "emit-recovered")
+	c := New(session, "/tmp/test", nil, "TestAgent")
 
-	var (
-		mu    sync.Mutex
-		found bool
-	)
+	found := make(chan struct{}, 1)
 	unsub := events.Subscribe("agent.recovered", func(e events.BusEvent) {
-		mu.Lock()
-		found = true
-		mu.Unlock()
+		if e.EventSession() != session {
+			return
+		}
+		select {
+		case found <- struct{}{}:
+		default:
+		}
 	})
 	defer unsub()
 
@@ -1339,17 +1312,11 @@ func TestEmitEvent_AgentRecovered(t *testing.T) {
 	// Previous was error, now stalled → recovered (not caught by earlier cases)
 	c.emitEvent(agent, robot.StateError)
 
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		mu.Lock()
-		done := found
-		mu.Unlock()
-		if done {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
+	select {
+	case <-found:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timeout waiting for agent.recovered bus event")
 	}
-	t.Fatal("timeout waiting for agent.recovered bus event")
 }
 
 func TestEmitEvent_AgentRecoveredTakesPrecedenceOverIdle(t *testing.T) {

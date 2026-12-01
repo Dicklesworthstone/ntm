@@ -3,6 +3,7 @@ package coordinator
 import (
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/Dicklesworthstone/ntm/internal/robot"
@@ -206,7 +207,7 @@ func DetectDeadlocks(edges []WaitEdge, opts DetectDeadlockOptions) DeadlockRepor
 
 	// Final sort over canonical participant tuple for stable JSON.
 	sort.Slice(cycles, func(i, j int) bool {
-		return cycleKey(cycles[i].Participants) < cycleKey(cycles[j].Participants)
+		return compareStringSlices(cycles[i].Participants, cycles[j].Participants) < 0
 	})
 	if cycles == nil {
 		// Arrays-never-null contract: the acyclic report must encode as
@@ -282,11 +283,37 @@ func cycleKey(path []string) string {
 	if len(path) == 0 {
 		return ""
 	}
-	out := path[0]
-	for _, p := range path[1:] {
-		out += "->" + p
+	var b strings.Builder
+	for i, p := range path {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, "%d:%s", len(p), p)
 	}
-	return out
+	return b.String()
+}
+
+func compareStringSlices(a, b []string) int {
+	n := len(a)
+	if len(b) < n {
+		n = len(b)
+	}
+	for i := 0; i < n; i++ {
+		if a[i] < b[i] {
+			return -1
+		}
+		if a[i] > b[i] {
+			return 1
+		}
+	}
+	switch {
+	case len(a) < len(b):
+		return -1
+	case len(a) > len(b):
+		return 1
+	default:
+		return 0
+	}
 }
 
 // buildCycle assembles a DeadlockCycle from a rotated participant

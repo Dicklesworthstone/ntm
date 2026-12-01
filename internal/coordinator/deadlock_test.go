@@ -372,6 +372,21 @@ func TestDetectDeadlocks_DenseCompleteGraphBoundedAndWarns(t *testing.T) {
 	}
 }
 
+func TestDetectDeadlocksDistinctCyclesWithArrowDelimiterInNames(t *testing.T) {
+	t.Parallel()
+
+	edges := []WaitEdge{
+		{Waiter: "a->b", Holder: "c", Since: deadlockClock()()},
+		{Waiter: "c", Holder: "a->b", Since: deadlockClock()()},
+		{Waiter: "a", Holder: "b->c", Since: deadlockClock()()},
+		{Waiter: "b->c", Holder: "a", Since: deadlockClock()()},
+	}
+	report := DetectDeadlocks(edges, DetectDeadlockOptions{Now: deadlockClock()})
+	if len(report.Cycles) != 2 {
+		t.Fatalf("Cycles = %+v, want 2 distinct cycles (delimiter collision must not drop cycles)", report.Cycles)
+	}
+}
+
 func equalSlice(a, b []string) bool {
 	if len(a) != len(b) {
 		return false

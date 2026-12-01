@@ -688,13 +688,24 @@ func TestAccountFailoverMonitorRechecksNativeBindingAfterFinalAccountQuery(t *te
 }
 
 func TestAccountFailoverMonitorRequiresNativeProofAfterReady(t *testing.T) {
+	t.Parallel()
 	f := newAccountRecoveryFixture(t, 1)
 	f.wrongConversation = true
-	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
+	origObserve := f.monitor.checker.observeBinding
+	postRespawnChecks := 0
+	f.monitor.checker.observeBinding = func(observeCtx context.Context, agentType, dir string, pid int) (agentsession.GlobalCredentialBinding, error) {
+		binding, err := origObserve(observeCtx, agentType, dir, pid)
+		if f.respawned > 0 {
+			postRespawnChecks++
+			cancel()
+		}
+		return binding, err
+	}
 	decisions := f.monitor.RunOnce(ctx)
-	if len(decisions) != 1 || !decisions[0].AccountActivated || decisions[0].ConversationRecovered || f.respawned != 1 {
-		t.Fatalf("readiness was mistaken for native conversation recovery: %+v", decisions)
+	if len(decisions) != 1 || !decisions[0].AccountActivated || decisions[0].ConversationRecovered || f.respawned != 1 || postRespawnChecks < 1 {
+		t.Fatalf("readiness was mistaken for native conversation recovery: %+v (postRespawnChecks=%d)", decisions, postRespawnChecks)
 	}
 }
 
@@ -1222,25 +1233,21 @@ func TestMaybeCheckCaamFailover_DefaultOffBuildsNothing(t *testing.T) {
 // coordinator cycle invokes the failover checker exactly when auto_failover
 // is configured, and never touches it otherwise.
 func TestRunCycle_CaamFailoverGating(t *testing.T) {
-	origGetPanesWithActivity := getPanesWithActivity
-	origCaptureForHealthCheckWithCtx := captureForHealthCheckWithCtx
-	t.Cleanup(func() {
-		getPanesWithActivity = origGetPanesWithActivity
-		captureForHealthCheckWithCtx = origCaptureForHealthCheckWithCtx
-	})
-	getPanesWithActivity = func(_ context.Context, session string) ([]tmux.PaneActivity, error) {
-		return nil, nil
-	}
-	captureForHealthCheckWithCtx = func(_ context.Context, paneID string) (string, error) {
-		return failoverIdleCapture, nil
-	}
-
-	c := New("fo-tick", t.TempDir(), nil, "Coordinator")
-	c.monitor = NewAgentMonitor(c.session, nil, c.projectKey)
+	t.Parallel()
+	session := testSessionName(t, "fo-tick")
+	c := New(session, t.TempDir(), nil, "Coordinator")
+	setTestMonitorObserver(c,
+		func(_ context.Context, session string) ([]tmux.PaneActivity, error) {
+			return nil, nil
+		},
+		func(_ context.Context, paneID string) (string, error) {
+			return failoverIdleCapture, nil
+		},
+	)
 
 	calls := 0
 	c.caamFailover = &failoverChecker{
-		session: "fo-tick",
+		session: session,
 		getPanes: func(context.Context, string) ([]tmux.Pane, error) {
 			calls++
 			return nil, nil
@@ -1279,6 +1286,7 @@ func TestRunCycle_CaamFailoverGating(t *testing.T) {
 // agy logins under their own tool, so an agy pane must never fail over by
 // activating a gemini profile, and a gemini allow-list entry must not cover it.
 func TestFailoverProviderKeepsAntigravityOnItsOwnCAAMTool(t *testing.T) {
+	t.Parallel()
 	if got := providerForAgentType(agent.AgentTypeAntigravity); got != "agy" {
 		t.Errorf("providerForAgentType(antigravity) = %q, want agy", got)
 	}
