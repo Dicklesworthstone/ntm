@@ -367,6 +367,13 @@ func (opts SpawnOptions) deliversPrompts() bool {
 	return opts.AssignWork || opts.hasInitialPrompt()
 }
 
+func (opts SpawnOptions) readinessTimeout() time.Duration {
+	if opts.ReadyTimeout > 0 {
+		return opts.ReadyTimeout
+	}
+	return 30 * time.Second
+}
+
 // composeSpawnWorkPrompt prefixes a work-assignment prompt with the initial
 // --spawn-prompt so both reach the agent in one paced, atomic delivery.
 func composeSpawnWorkPrompt(initialPrompt, workPrompt string) string {
@@ -1970,11 +1977,7 @@ func GetSpawn(ctx context.Context, opts SpawnOptions, cfg *config.Config) (*Spaw
 	// Wait for agents to be ready if requested. A --spawn-prompt is only ever
 	// delivered after this readiness wait, so it implies the wait.
 	if opts.WaitReady || opts.hasInitialPrompt() {
-		timeout := opts.ReadyTimeout
-		if timeout <= 0 {
-			timeout = 30 * time.Second
-		}
-		if err := deps.WaitForReady(ctx, output, timeout); err != nil {
+		if err := deps.WaitForReady(ctx, output, opts.readinessTimeout()); err != nil {
 			if cancelErr := spawnCancellationError(ctx, err); cancelErr != nil {
 				setSpawnCancellation(output, cancelErr)
 			} else {
@@ -1998,11 +2001,7 @@ func GetSpawn(ctx context.Context, opts SpawnOptions, cfg *config.Config) (*Spaw
 	if opts.AssignWork {
 		output.Mode = "orchestrator"
 		output.AssignStrategy = assignStrategy
-		assignments, assignmentErr := assignWorkToAgentsWithError(
-			ctx, output, dir, opts.Session, output.AssignStrategy, cfg,
-			opts.RequireReservation, opts.ReservationPaths, opts.AssignmentDeps, verifiedAssignmentPlan,
-			opts.Prompt, opts.PromptContext, pacer,
-		)
+		assignments, assignmentErr := assignWorkToAgentsWithError(ctx, output, dir, output.AssignStrategy, cfg, opts, verifiedAssignmentPlan, pacer)
 		output.Assignments = assignments
 		ensureSpawnAssignmentCoverage(output)
 		if cancelErr := spawnCancellationError(ctx, assignmentErr); cancelErr != nil {
@@ -3040,8 +3039,8 @@ func normalizeAssignStrategyStrict(strategy string) (string, error) {
 // assignWorkToAgentsWithError claims and dispatches one work item per agent.
 // Each agent's atomic claim+dispatch waits for its stagger slot (pacer; nil
 // never waits) so work prompts reach agents paced like `ntm spawn` prompts,
-// and initialPrompt, when set, prefixes every work prompt.
-func assignWorkToAgentsWithError(ctx context.Context, output *SpawnOutput, workDir, session, strategy string, cfg *config.Config, requireReservation bool, reservationPaths []string, customDeps *SpawnAssignmentDependencies, verifiedPlan *bv.TriageResponse, initialPrompt string, promptContext PromptContextOptions, pacer *spawnStaggerPacer) ([]SpawnAssignment, error) {
+// and opts.Prompt, when set, prefixes every work prompt.
+func assignWorkToAgentsWithError(ctx context.Context, output *SpawnOutput, workDir, strategy string, cfg *config.Config, opts SpawnOptions, verifiedPlan *bv.TriageResponse, pacer *spawnStaggerPacer) ([]SpawnAssignment, error) {
 	var assignments []SpawnAssignment
 	if ctx == nil {
 		return []SpawnAssignment{{ClaimError: "spawn assignment context is required"}}, nil
@@ -3049,16 +3048,21 @@ func assignWorkToAgentsWithError(ctx context.Context, output *SpawnOutput, workD
 	if err := ctx.Err(); err != nil {
 		return []SpawnAssignment{{ClaimError: fmt.Sprintf("spawn assignment canceled: %v", err)}}, err
 	}
-	deps := spawnAssignmentDeps(customDeps)
+	deps := spawnAssignmentDeps(opts.AssignmentDeps)
+	session := output.Session
+	requireReservation, reservationPaths := opts.RequireReservation, opts.ReservationPaths
+	startupDeadline := time.Now().Add(opts.readinessTimeout())
 
-	// Get non-user agents that are ready
+	// Strategy slots exclude the operator pane. Keep the original indices so
+	// readiness evidence updates the same launch receipt returned to the caller.
 	var readyAgents []SpawnedAgent
-	for _, agent := range output.Agents {
+	var launchSlots []int
+	for i, agent := range output.Agents {
 		if agent.Type == "user" {
 			continue
 		}
-		// Include agents even if not marked ready (best effort)
 		readyAgents = append(readyAgents, agent)
+		launchSlots = append(launchSlots, i)
 	}
 
 	if len(readyAgents) == 0 {
@@ -3199,7 +3203,7 @@ func assignWorkToAgentsWithError(ctx context.Context, output *SpawnOutput, workD
 		if target == "" {
 			target = pane.Ref().Physical()
 		}
-		basePrompt := composeSpawnWorkPrompt(initialPrompt, generateWorkPrompt(item))
+		basePrompt := composeSpawnWorkPrompt(opts.Prompt, generateWorkPrompt(item))
 		prompt := basePrompt
 		agentName := ""
 		idempotencyKey := ""
@@ -3228,6 +3232,21 @@ func assignWorkToAgentsWithError(ctx context.Context, output *SpawnOutput, workD
 			idempotencyKey = replay.IdempotencyKey
 		} else {
 			observation, observeErr := deps.ObserveSession(ctx, session)
+			// An assign-only spawn can reach the first claim while the agent is
+			// still booting. Give just this target the remaining startup budget.
+			// Recheck dispatch safety after the wait, before taking ownership.
+			if remaining := time.Until(startupDeadline); observeErr == nil && !observation.SafeToDispatch(target) &&
+				!agent.Ready && !opts.WaitReady && !opts.hasInitialPrompt() && remaining > 0 {
+				slot := launchSlots[i]
+				pending := &SpawnOutput{Session: session, WorkingDir: workDir, Agents: output.Agents[slot : slot+1 : slot+1]}
+				wait := spawnLifecycleDeps(opts.LifecycleDeps).WaitForReady
+				observeErr = wait(ctx, pending, remaining)
+				// A single slow pane must not cancel work on healthy peers.
+				// The fresh observation below decides if this pane can receive work.
+				if observeErr == nil || (errors.Is(observeErr, context.DeadlineExceeded) && ctx.Err() == nil) {
+					observation, observeErr = deps.ObserveSession(ctx, session)
+				}
+			}
 			if observeErr != nil {
 				spawnAssignment.ClaimError = fmt.Sprintf("observe pane %s before assignment: %v", spawnAssignment.Pane, observeErr)
 				assignments = append(assignments, spawnAssignment)
@@ -3317,10 +3336,10 @@ func assignWorkToAgentsWithError(ctx context.Context, output *SpawnOutput, workD
 					}
 					continue
 				}
-				if promptContext.Enabled() && !robotAtomicLiveKey(store, item.ID, idempotencyKey) {
+				if opts.PromptContext.Enabled() && !robotAtomicLiveKey(store, item.ID, idempotencyKey) {
 					// A fresh intent: enrich now, before Execute records it, so
 					// the ledger hashes and persists exactly what the agent gets.
-					prompt, baseIntentSHA256 = enrichSpawnWorkPrompt(ctx, deps.GetBeadDetails, workDir, session, item, agent.Type, prompt, promptContext, &spawnAssignment)
+					prompt, baseIntentSHA256 = enrichSpawnWorkPrompt(ctx, deps.GetBeadDetails, workDir, session, item, agent.Type, prompt, opts.PromptContext, &spawnAssignment)
 				}
 			}
 		}

@@ -24,6 +24,7 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/recovery"
 	"github.com/Dicklesworthstone/ntm/internal/redaction"
 	"github.com/Dicklesworthstone/ntm/internal/resilience"
+	statuspkg "github.com/Dicklesworthstone/ntm/internal/status"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
 
@@ -1236,6 +1237,31 @@ func TestGetSpawnSkillMatchedDispatchUsesOptimalAgentSlots(t *testing.T) {
 			opts := world.options(t)
 			opts.CCCount, opts.CodCount = 1, 1
 			opts.AssignWork, opts.AssignStrategy = true, "skill-matched"
+			// The assigned composers are still starting on the first observation.
+			// The later-agent-only case leaves the unmatched earlier pane unready.
+			started := make(map[string]bool)
+			observe := world.assignment.ObserveSession
+			world.assignment.ObserveSession = func(ctx context.Context, session string) (statuspkg.SessionObservation, error) {
+				obs, err := observe(ctx, session)
+				for i := range obs.Panes {
+					if !started[obs.Panes[i].Metadata.ID] {
+						obs.Panes[i].Current = statuspkg.StateObservation{}
+					}
+				}
+				return obs, err
+			}
+			world.lifecycle.WaitForReady = func(_ context.Context, pending *SpawnOutput, timeout time.Duration) error {
+				if len(pending.Agents) != 1 || timeout <= 0 || timeout > 30*time.Second {
+					t.Fatalf("expected a bounded wait on one matched agent: %+v, %v", pending, timeout)
+				}
+				id := pending.Agents[0].PaneID
+				if _, matched := tc.want[id]; !matched || started[id] {
+					t.Fatalf("unexpected startup wait for %q", id)
+				}
+				started[id] = true
+				pending.Agents[0].Ready = true
+				return nil
+			}
 			opts.StaggerMode, opts.StaggerDelay = config.SpawnStaggerFixed, 15*time.Second
 			out, err := GetSpawn(t.Context(), opts, testSpawnConfig())
 			if err != nil || len(out.Assignments) != 2 {
@@ -1248,6 +1274,11 @@ func TestGetSpawnSkillMatchedDispatchUsesOptimalAgentSlots(t *testing.T) {
 			}
 			if len(world.deliveries) != len(tc.want) || len(claimed) != len(tc.want) || keys != len(tc.want) {
 				t.Fatalf("unexpected effects: deliveries=%+v claims=%v keys=%d", world.deliveries, claimed, keys)
+			}
+			for _, launched := range out.Agents {
+				if launched.Type != "user" && launched.Ready != started[launched.PaneID] {
+					t.Fatalf("readiness receipt disagrees with startup: %+v", launched)
+				}
 			}
 			for _, delivery := range world.deliveries {
 				beadID, expected := tc.want[delivery.PaneID]
@@ -1283,9 +1314,8 @@ func TestGetSpawnSkillMatchedDispatchUsesOptimalAgentSlots(t *testing.T) {
 					t.Fatalf("unselected agent acquired work: %+v", result)
 				}
 			}
-			replayed, err := assignWorkToAgentsWithError(t.Context(), out, opts.WorkingDir, session,
-				"skill-matched", testSpawnConfig(), false, nil, world.assignment,
-				mockTriage(tc.recs, nil), "", PromptContextOptions{}, nil)
+			replayed, err := assignWorkToAgentsWithError(t.Context(), out, opts.WorkingDir, "skill-matched",
+				testSpawnConfig(), opts, mockTriage(tc.recs, nil), nil)
 			if err != nil || len(replayed) != len(tc.want) || len(world.deliveries) != len(tc.want) || keys != len(tc.want) {
 				t.Fatalf("retry changed the assignment or repeated delivery: replay=%+v deliveries=%+v keys=%d err=%v", replayed, world.deliveries, keys, err)
 			}
@@ -1293,6 +1323,67 @@ func TestGetSpawnSkillMatchedDispatchUsesOptimalAgentSlots(t *testing.T) {
 				if !receipt.Claimed || !receipt.PromptSent || receipt.ClaimError != "" || receipt.PromptError != "" {
 					t.Fatalf("retry failed to recover the recorded sparse match: %+v", receipt)
 				}
+			}
+		})
+	}
+}
+
+// A readiness report is only a startup hint. A busy or unidentified pane
+// must still fail the dispatch check, even after a waiter reports success.
+func TestGetSpawnAssignmentStartupDoesNotClaimUnsafePaneOrStopHealthyPeer(t *testing.T) {
+	for _, failure := range []string{"timeout", "still unsafe"} {
+		t.Run(failure, func(t *testing.T) {
+			if runIsolatedRobotTest(t) {
+				return
+			}
+			t.Setenv("HOME", t.TempDir())
+			const session = "assignment-startup"
+			world := newStaggerSpawnWorld(t, session, tmux.AgentClaude, tmux.AgentClaude)
+			opts := world.options(t)
+			opts.CCCount, opts.AssignWork, opts.AssignStrategy = 2, true, "top-n"
+			opts.ReadyTimeout = time.Minute
+			world.assignment.LoadAssignmentPolicy = func(string, string, bool) (*config.Config, error) { return testSpawnConfig(), nil }
+			world.assignment.FetchActionable = func(context.Context, string, int) ([]bv.TriageRecommendation, error) {
+				return []bv.TriageRecommendation{
+					{ID: "bd-first", Status: "open"}, {ID: "bd-second", Status: "open"},
+				}, nil
+			}
+			store := assignment.NewStore(session)
+			world.assignment.LoadStore = func(string) (*assignment.AssignmentStore, error) { return store, nil }
+			var claimed []string
+			world.assignment.ClaimBead = func(_ context.Context, _ string, id, actor string) (bv.BeadClaimResult, error) {
+				claimed = append(claimed, id)
+				return bv.BeadClaimResult{ID: id, Actor: actor, Status: "in_progress", ClaimedAt: time.Now().UTC()}, nil
+			}
+			world.assignment.GetBeadDetails = spawnOpenAssignmentDetails
+			world.assignment.GetBeadStatus = func(context.Context, string, string) (string, error) { return "open", nil }
+			world.assignment.NewIdempotencyKey = func() (string, error) { return "startup-assignment-key", nil }
+			observe := world.assignment.ObserveSession
+			world.assignment.ObserveSession = func(ctx context.Context, session string) (statuspkg.SessionObservation, error) {
+				obs, err := observe(ctx, session)
+				for i := range obs.Panes {
+					if obs.Panes[i].Metadata.ID == "%2" {
+						obs.Panes[i].Current = statuspkg.StateObservation{}
+					}
+				}
+				return obs, err
+			}
+			waits := 0
+			world.lifecycle.WaitForReady = func(_ context.Context, pending *SpawnOutput, timeout time.Duration) error {
+				waits++
+				if len(pending.Agents) != 1 || pending.Agents[0].PaneID != "%2" || timeout <= 0 || timeout > opts.ReadyTimeout {
+					t.Fatalf("wrong startup wait: %+v %v", pending, timeout)
+				}
+				if failure == "timeout" {
+					return context.DeadlineExceeded
+				}
+				pending.Agents[0].Ready = true
+				return nil
+			}
+			out, err := GetSpawn(t.Context(), opts, testSpawnConfig())
+			if err != nil || out.Success || out.ErrorCode != "ASSIGNMENT_FAILED" || waits != 1 ||
+				!reflect.DeepEqual(claimed, []string{"bd-second"}) || len(world.deliveries) != 1 || world.deliveries[0].PaneID != "%3" {
+				t.Fatalf("startup failure lost partial coverage: %+v, %v, waits=%d claims=%v deliveries=%+v", out, err, waits, claimed, world.deliveries)
 			}
 		})
 	}
@@ -1374,8 +1465,7 @@ func TestGetSpawnAssignWorkEnrichesWorkPromptAndReplaysWithoutRequery(t *testing
 	// checksum and replays it: no second delivery, no second cass query.
 	plan := mockTriage([]bv.TriageRecommendation{{ID: "bd-ctx", Title: "Rate limiting middleware", Status: "open", Priority: 1}}, nil)
 	replayed, err := assignWorkToAgentsWithError(
-		t.Context(), out, opts.WorkingDir, out.Session, "top-n", testSpawnConfig(),
-		false, nil, world.assignment, plan, "", opts.PromptContext, nil,
+		t.Context(), out, opts.WorkingDir, "top-n", testSpawnConfig(), opts, plan, nil,
 	)
 	if err != nil || len(replayed) != 1 {
 		t.Fatalf("replay assignments=%+v err=%v", replayed, err)

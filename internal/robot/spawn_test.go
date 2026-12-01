@@ -2571,8 +2571,8 @@ func TestAssignWorkEmptyVerifiedPlanReplaysOnlyExactDurableSentIntent(t *testing
 			emptyPlan := mockTriage([]bv.TriageRecommendation{}, nil)
 
 			got, err := assignWorkToAgentsWithError(
-				t.Context(), output, t.TempDir(), session, "top-n", config.Default(),
-				true, reservationPaths, deps, emptyPlan, "", PromptContextOptions{}, nil,
+				t.Context(), output, t.TempDir(), "top-n", config.Default(),
+				SpawnOptions{RequireReservation: true, ReservationPaths: reservationPaths, AssignmentDeps: deps}, emptyPlan, nil,
 			)
 			if err != nil {
 				t.Fatalf("assignWorkToAgentsWithError: %v", err)
@@ -2658,8 +2658,8 @@ func TestSpawnAssignmentReplayUsesCapturedPaneID(t *testing.T) {
 				Agents:   []SpawnedAgent{{Pane: "0.1", PaneID: "%2", Type: "claude"}},
 				Recovery: &SpawnRecovery{InjectedText: "new handoff", DeliveredTo: []string{}},
 			}
-			got, err := assignWorkToAgentsWithError(t.Context(), out, t.TempDir(), session, "top-n", config.Default(),
-				false, nil, deps, mockTriage([]bv.TriageRecommendation{}, nil), "", PromptContextOptions{}, nil)
+			got, err := assignWorkToAgentsWithError(t.Context(), out, t.TempDir(), "top-n", config.Default(),
+				SpawnOptions{AssignmentDeps: deps}, mockTriage([]bv.TriageRecommendation{}, nil), nil)
 			if err != nil || len(got) != 1 || got[0].PaneID != "%2" {
 				t.Fatalf("replay identity lost: %+v, %v", got, err)
 			}
