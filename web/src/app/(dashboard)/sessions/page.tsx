@@ -965,6 +965,7 @@ function SessionCheckpointsSection({
         `/api/v1/sessions/${encodedSessionId}/checkpoints`,
         {
           method: "POST",
+          timeoutMs: 60_000,
           headers: {
             "Idempotency-Key": createCheckpointIdempotencyKey("cp-create"),
           },

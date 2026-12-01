@@ -120,7 +120,10 @@ export function MemoryWorkbenchPanel({
 
   const insightsQuery = useQuery({
     queryKey: ["memory", "cass-insights"],
-    queryFn: () => apiFetch<CASSInsightsResponse>("/api/v1/cass/insights"),
+    queryFn: () =>
+      apiFetch<CASSInsightsResponse>("/api/v1/cass/insights", {
+        timeoutMs: 45_000,
+      }),
     enabled: insightsRequested,
     retry: false,
   });
@@ -155,7 +158,8 @@ export function MemoryWorkbenchPanel({
       >(
         `/api/v1/cass/timeline?since=${encodeURIComponent(
           cassTimelineSince.trim() || "7d"
-        )}&limit=15`
+        )}&limit=15`,
+        { timeoutMs: 45_000 }
       ),
     enabled: cassTimelineRequested,
     retry: false,
@@ -193,7 +197,8 @@ export function MemoryWorkbenchPanel({
     queryKey: ["memory", "privacy"],
     queryFn: async () => {
       const res = await apiFetch<MemoryPrivacyResponse>(
-        "/api/v1/memory/privacy"
+        "/api/v1/memory/privacy",
+        { timeoutMs: 45_000 }
       );
       const raw = res as Record<string, unknown>;
       const nestedData =
@@ -240,6 +245,7 @@ export function MemoryWorkbenchPanel({
     }) =>
       apiFetch<MemoryContextResponse>("/api/v1/memory/context", {
         method: "POST",
+        timeoutMs: 45_000,
         body: JSON.stringify(payload),
       }),
     onSuccess: (res) => {
@@ -293,6 +299,7 @@ export function MemoryWorkbenchPanel({
     mutationFn: (payload: { enabled: boolean; agents?: string[] }) =>
       apiFetch<MemoryPrivacyResponse>("/api/v1/memory/privacy", {
         method: "PUT",
+        timeoutMs: 45_000,
         headers: {
           "Idempotency-Key": createWorkbenchIdempotencyKey("cm-privacy"),
         },

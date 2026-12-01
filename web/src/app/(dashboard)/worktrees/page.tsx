@@ -131,6 +131,7 @@ export default function WorktreesPage() {
     mutationFn: (payload: CreateWorktreePayload) =>
       apiFetch<WorktreeCreateResponse>("/api/v1/worktrees", {
         method: "POST",
+        timeoutMs: 60_000,
         headers: {
           "Idempotency-Key": createIdempotencyKey("wt-create"),
         },
@@ -259,6 +260,7 @@ export default function WorktreesPage() {
         `/api/v1/worktrees/${encodeURIComponent(agentName)}${qs ? `?${qs}` : ""}`,
         {
           method: "DELETE",
+          timeoutMs: 60_000,
           headers: {
             "Idempotency-Key": createIdempotencyKey("wt-delete"),
           },

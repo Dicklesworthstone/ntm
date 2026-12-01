@@ -23,6 +23,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  apiRequestSignal,
   formatApiErrorMessage,
   typedGet,
   typedPost,
@@ -314,6 +315,7 @@ export function WorkflowsSequencesAndTemplatesPanel() {
       return typedPost("/api/v1/workflows/{name}/run", {
         params: { path: { name } },
         body,
+        signal: apiRequestSignal(60_000),
       }).then(
         (res) => ({
           res,

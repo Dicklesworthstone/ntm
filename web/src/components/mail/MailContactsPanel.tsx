@@ -135,7 +135,8 @@ export function MailContactsPanel({
   const threadSummaryMutation = useMutation({
     mutationFn: (threadId: string) =>
       apiFetch<ApiEnvelope & Record<string, unknown>>(
-        `/api/v1/mail/threads/${encodeURIComponent(threadId)}/summary?include_examples=true`
+        `/api/v1/mail/threads/${encodeURIComponent(threadId)}/summary?include_examples=true`,
+        { timeoutMs: 45_000 }
       ),
     onSuccess: (res) => {
       setThreadSummaryResult(res);

@@ -861,6 +861,8 @@ const SAFE_BARE_SHELL_ARG = /^[A-Za-z0-9_./:@-][A-Za-z0-9_./:@=-]*$/;
 const ACTIVE_AGENT_STATES = new Set(['active', 'working', 'busy', 'running']);
 const ACTION_REQUIRED_LEVELS = new Set(['action_required', 'urgent']);
 const MAX_EXEC_BUFFER_BYTES = 16 * 1024 * 1024;
+const DEFAULT_CLI_TIMEOUT_MS = 30_000;
+const LONG_CLI_TIMEOUT_MS = 120_000;
 
 /**
  * Quote a single argument for safe interpolation into a POSIX shell command line.
@@ -2321,10 +2323,15 @@ export class NtmClient {
         return resolveWorkspaceCwd(this.options.workspaceRoot);
     }
 
-    private async run(args: string[], opts?: { allowJsonErrorEnvelope?: boolean }): Promise<string> {
+    private async run(args: string[], opts?: { allowJsonErrorEnvelope?: boolean; timeoutMs?: number }): Promise<string> {
         const finalArgs = ensureRobotJsonArgs(args);
+        const timeoutMs =
+            typeof opts?.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+                ? opts.timeoutMs
+                : DEFAULT_CLI_TIMEOUT_MS;
         const execOptions: cp.ExecFileOptions = {
             maxBuffer: MAX_EXEC_BUFFER_BYTES,
+            timeout: timeoutMs,
         };
         const cwd = this.getWorkspaceCwd();
         if (cwd) {
@@ -2335,7 +2342,11 @@ export class NtmClient {
             const { stdout } = await this.execRunner(this.getBinaryPath(), finalArgs, execOptions);
             return stdout;
         } catch (err) {
-            const e = err as Error & { stdout?: string; stderr?: string };
+            const e = err as Error & { code?: string | number | null; stdout?: string; stderr?: string; killed?: boolean; signal?: string | null };
+            if (e.killed && e.code !== 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
+                const stderrDetail = e.stderr && e.stderr.trim().length > 0 ? `: ${e.stderr.trim()}` : '';
+                throw new Error(`ntm ${finalArgs.join(' ')} timed out after ${timeoutMs}ms${stderrDetail}`);
+            }
             if (opts?.allowJsonErrorEnvelope && typeof e.stdout === 'string' && e.stdout.trim().startsWith('{')) {
                 try {
                     const parsed = JSON.parse(e.stdout);
@@ -2436,7 +2447,7 @@ export class NtmClient {
         if (!finalArgs.includes('--json')) {
             finalArgs.push('--json');
         }
-        await this.run(finalArgs);
+        await this.run(finalArgs, { timeoutMs: LONG_CLI_TIMEOUT_MS });
     }
 
     async send(session: string, prompt: string, targets: string[] = []): Promise<void> {
@@ -2560,7 +2571,7 @@ export class NtmClient {
         }
         args.push('--robot-format=json');
 
-        const stdout = await this.run(args);
+        const stdout = await this.run(args, { timeoutMs: LONG_CLI_TIMEOUT_MS });
         return normalizeEnsembleSpawn(JSON.parse(stdout));
     }
 
@@ -2592,7 +2603,7 @@ export class NtmClient {
         }
         args.push('--robot-format=json');
 
-        const stdout = await this.run(args);
+        const stdout = await this.run(args, { timeoutMs: LONG_CLI_TIMEOUT_MS });
         return normalizeEnsembleSynthesize(JSON.parse(stdout));
     }
 
@@ -2936,7 +2947,7 @@ export class NtmClient {
         args.push(`--bundle-redact=${redactMode}`);
         args.push('--robot-format=json');
 
-        const stdout = await this.run(args);
+        const stdout = await this.run(args, { timeoutMs: LONG_CLI_TIMEOUT_MS });
         return normalizeSupportBundleResult(JSON.parse(stdout));
     }
 
@@ -2954,7 +2965,7 @@ export class NtmClient {
         }
         args.push('--robot-format=json');
 
-        const stdout = await this.run(args, { allowJsonErrorEnvelope: true });
+        const stdout = await this.run(args, { allowJsonErrorEnvelope: true, timeoutMs: LONG_CLI_TIMEOUT_MS });
         return normalizeDoctorResult(JSON.parse(stdout));
     }
 

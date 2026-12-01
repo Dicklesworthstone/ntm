@@ -211,6 +211,7 @@ export default function MemoryPage() {
     mutationFn: (payload: { query: string; agent?: string; limit: number }) =>
       apiFetch<CASSSearchResponse>("/api/v1/cass/search", {
         method: "POST",
+        timeoutMs: 45_000,
         body: JSON.stringify({
           query: payload.query,
           limit: payload.limit,

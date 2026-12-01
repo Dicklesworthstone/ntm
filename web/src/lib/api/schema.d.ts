@@ -12398,7 +12398,6 @@ export interface components {
                 [key: string]: unknown;
             };
             request_id?: string;
-            reset?: boolean;
             success: boolean;
             timestamp: string;
             updated: boolean;
@@ -25647,7 +25646,10 @@ export interface operations {
     };
     get_api_v1_robot_alerts: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Include resolved alerts alongside active alerts. */
+                include_resolved?: boolean;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -25703,7 +25705,22 @@ export interface operations {
     };
     get_api_v1_robot_attention: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Replay attention events strictly after this cursor (alias: since_cursor). */
+                cursor?: number;
+                /** @description Alias for cursor. */
+                since_cursor?: number;
+                /** @description Maximum events to return (default 100). */
+                limit?: number;
+                /** @description Optional session name filter. */
+                session?: string;
+                /** @description Optional attention routing profile. */
+                profile?: string;
+                /** @description Optional comma-separated event categories to include. */
+                category?: string;
+                /** @description Return only action-required attention events. */
+                action_required?: boolean;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -25815,7 +25832,24 @@ export interface operations {
     };
     get_api_v1_robot_digest: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Replay attention events strictly after this cursor (alias: since_cursor). */
+                cursor?: number;
+                /** @description Alias for cursor. */
+                since_cursor?: number;
+                /** @description Optional session name filter. */
+                session?: string;
+                /** @description Optional attention routing profile (e.g. operator, minimal, debug). */
+                profile?: string;
+                /** @description Maximum action-required items to include in the digest. */
+                action_required_limit?: number;
+                /** @description Maximum interesting items to include in the digest. */
+                interesting_limit?: number;
+                /** @description Maximum background items to include in the digest. */
+                background_limit?: number;
+                /** @description Include attention classification trace details. */
+                include_trace?: boolean;
+            };
             header?: never;
             path?: never;
             cookie?: never;

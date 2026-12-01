@@ -270,4 +270,51 @@ describe('Wave 16 VS Code Output, Validation, Plugins & Local Models Support', (
         assert.match(md, /Unavailable — connection refused/);
         assert.match(md, /Start ollama serve/);
     });
+
+    it('passes bounded execution timeouts to execFile and surfaces timeout errors clearly', async () => {
+        const seenTimeouts: Array<number | undefined> = [];
+        const client = new NtmClient({
+            execFile: async (_bin, _args, opts) => {
+                seenTimeouts.push(opts.timeout);
+                return { stdout: JSON.stringify({ success: true, plugins: [] }), stderr: '' };
+            },
+        });
+        await client.getPlugins();
+        await client.generateSupportBundle({});
+        assert.equal(seenTimeouts[0], 30_000);
+        assert.equal(seenTimeouts[1], 120_000);
+
+        const timedOutClient = new NtmClient({
+            execFile: async () => {
+                const err = Object.assign(new Error('Command failed'), {
+                    killed: true,
+                    signal: 'SIGTERM',
+                    stdout: '',
+                    stderr: '',
+                });
+                throw err;
+            },
+        });
+        await assert.rejects(
+            () => timedOutClient.getPlugins(),
+            /timed out after 30000ms/
+        );
+
+        const timedOutWithStderrClient = new NtmClient({
+            execFile: async () => {
+                const err = Object.assign(new Error('Command failed'), {
+                    killed: true,
+                    code: null,
+                    signal: 'SIGTERM',
+                    stdout: '',
+                    stderr: 'WARN slow probe waiting on daemon',
+                });
+                throw err;
+            },
+        });
+        await assert.rejects(
+            () => timedOutWithStderrClient.getPlugins(),
+            /timed out after 30000ms: WARN slow probe waiting on daemon/
+        );
+    });
 });

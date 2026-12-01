@@ -221,6 +221,7 @@ export default function AgentsPage() {
         `/api/v1/sessions/${encodeURIComponent(sessionId)}/agents/send`,
         {
           method: "POST",
+          timeoutMs: 45_000,
           body: JSON.stringify(body),
         }
       ),
@@ -253,6 +254,7 @@ export default function AgentsPage() {
         `/api/v1/sessions/${encodeURIComponent(sessionId)}/agents/interrupt`,
         {
           method: "POST",
+          timeoutMs: 45_000,
           body: JSON.stringify(body),
         }
       ),

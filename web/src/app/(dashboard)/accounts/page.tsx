@@ -283,8 +283,8 @@ export default function AccountsPage() {
       setStatusNotice({
         type: "success",
         message: autoRotateConfig.auto_rotate_enabled
-          ? "Auto-rotate disabled for this server session (update config.toml to persist across restarts)."
-          : "Auto-rotate enabled for this server session (update config.toml to persist across restarts).",
+          ? "Auto-rotate preference disabled in this server's runtime config (update config.toml for persistent coordinator failover)."
+          : "Auto-rotate preference enabled in this server's runtime config (update config.toml and run ntm coordinator for live background failover).",
       });
     } catch (error) {
       setStatusNotice({ type: "error", message: getErrorMessage(error) });

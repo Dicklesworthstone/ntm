@@ -15,10 +15,8 @@ import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   apiFetch,
-  apiRequestSignal,
+  apiFetchText,
   formatApiErrorMessage,
-  getAuthHeaders,
-  getBaseUrl,
   type ApiEnvelope,
 } from "@/lib/api/client";
 
@@ -130,7 +128,6 @@ export function EventAnalyticsPanel() {
     setPrometheusLoading(true);
     setPrometheusError(null);
     try {
-      const baseUrl = getBaseUrl();
       const promParams = new URLSearchParams();
       if (appliedSince) {
         promParams.set("since", appliedSince);
@@ -138,21 +135,13 @@ export function EventAnalyticsPanel() {
         promParams.set("days", String(days));
       }
       promParams.set("format", "prometheus");
-      const headers: Record<string, string> = {
-        ...getAuthHeaders(),
-        Accept: "text/plain",
-      };
-      const res = await fetch(
-        `${baseUrl}/api/v1/analytics?${promParams.toString()}`,
+      const text = await apiFetchText(
+        `/api/v1/analytics?${promParams.toString()}`,
         {
-          headers,
-          signal: apiRequestSignal(),
+          headers: { Accept: "text/plain" },
+          timeoutMs: 45_000,
         }
       );
-      const text = await res.text();
-      if (!res.ok) {
-        throw new Error(text || `HTTP ${res.status}`);
-      }
       setPrometheusPreview(text);
     } catch (err) {
       setPrometheusError(formatApiErrorMessage(err));

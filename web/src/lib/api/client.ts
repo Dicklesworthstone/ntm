@@ -204,9 +204,31 @@ export function handleUnauthorizedRedirect(): boolean {
 export function createNtmClient() {
   const authHeaders = getAuthHeaders();
 
+  // openapi-fetch builds `new Request(url, init)` before calling the custom
+  // fetch adapter. WHATWG Request always populates `request.signal` with a
+  // non-null AbortSignal even when the caller omitted `signal`, which would
+  // defeat `input.signal ?? apiRequestSignal()`. Attach the default timeout
+  // signal at Request construction whenever the caller left `signal` unset.
+  class TimeoutAwareRequest extends Request {
+    static [Symbol.hasInstance](instance: unknown): boolean {
+      return instance instanceof Request;
+    }
+
+    constructor(input: RequestInfo | URL, init?: RequestInit) {
+      const hasExplicitSignal =
+        (init !== undefined && init.signal !== undefined) ||
+        input instanceof Request;
+      super(
+        input,
+        hasExplicitSignal ? init : { ...init, signal: apiRequestSignal() }
+      );
+    }
+  }
+
   const client = createClient<paths>({
     baseUrl: getBaseUrl(),
     headers: Object.keys(authHeaders).length > 0 ? authHeaders : undefined,
+    Request: TimeoutAwareRequest,
     fetch: async (input: Request) => {
       const headers: Record<string, string> = {};
       input.headers.forEach((value, key) => {
@@ -221,7 +243,7 @@ export function createNtmClient() {
         method,
         headers,
         body,
-        signal: input.signal ?? apiRequestSignal(),
+        signal: input.signal,
       });
     },
   });
@@ -390,17 +412,25 @@ export async function apiFetch<T>(
  */
 export async function apiFetchText(
   path: string,
-  options: RequestInit = {}
+  options: ApiFetchOptions = {}
 ): Promise<string> {
+  const { timeoutMs, signal: explicitSignal, ...fetchOptions } = options;
   const baseUrl = getBaseUrl();
   const headers: HeadersInit = {
     ...getAuthHeaders(),
-    ...(options.headers || {}),
+    ...(fetchOptions.headers || {}),
   };
 
+  const resolvedSignal =
+    explicitSignal !== undefined
+      ? explicitSignal
+      : timeoutMs === null
+        ? undefined
+        : apiRequestSignal(timeoutMs);
+
   const response = await fetch(`${baseUrl}${path}`, {
-    ...options,
-    signal: options.signal ?? apiRequestSignal(),
+    ...fetchOptions,
+    signal: resolvedSignal,
     headers,
   });
 

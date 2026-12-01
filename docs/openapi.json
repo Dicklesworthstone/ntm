@@ -13159,6 +13159,16 @@
         "summary": "Robot alerts",
         "description": "Served route `GET /api/v1/robot/alerts`. Handler: `handleRobotAlertsV1`. Response shape joined from robot schema registry type `alerts`; the envelope fields success/timestamp/request_id are merged at the top level.",
         "operationId": "get_api_v1_robot_alerts",
+        "parameters": [
+          {
+            "name": "include_resolved",
+            "in": "query",
+            "description": "Include resolved alerts alongside active alerts.",
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful operation",
@@ -13221,6 +13231,64 @@
         "summary": "Robot attention",
         "description": "Served route `GET /api/v1/robot/attention`. Handler: `handleRobotAttentionV1`. Response shape joined from robot schema registry type `attention`; the envelope fields success/timestamp/request_id are merged at the top level.",
         "operationId": "get_api_v1_robot_attention",
+        "parameters": [
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "Replay attention events strictly after this cursor (alias: since_cursor).",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "since_cursor",
+            "in": "query",
+            "description": "Alias for cursor.",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Maximum events to return (default 100).",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "session",
+            "in": "query",
+            "description": "Optional session name filter.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "profile",
+            "in": "query",
+            "description": "Optional attention routing profile.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "category",
+            "in": "query",
+            "description": "Optional comma-separated event categories to include.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "action_required",
+            "in": "query",
+            "description": "Return only action-required attention events.",
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful operation",
@@ -13345,6 +13413,72 @@
         "summary": "Robot digest",
         "description": "Served route `GET /api/v1/robot/digest`. Handler: `handleRobotDigestV1`. Response shape joined from robot schema registry type `digest`; the envelope fields success/timestamp/request_id are merged at the top level.",
         "operationId": "get_api_v1_robot_digest",
+        "parameters": [
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "Replay attention events strictly after this cursor (alias: since_cursor).",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "since_cursor",
+            "in": "query",
+            "description": "Alias for cursor.",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "session",
+            "in": "query",
+            "description": "Optional session name filter.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "profile",
+            "in": "query",
+            "description": "Optional attention routing profile (e.g. operator, minimal, debug).",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "action_required_limit",
+            "in": "query",
+            "description": "Maximum action-required items to include in the digest.",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "interesting_limit",
+            "in": "query",
+            "description": "Maximum interesting items to include in the digest.",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "background_limit",
+            "in": "query",
+            "description": "Maximum background items to include in the digest.",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "include_trace",
+            "in": "query",
+            "description": "Include attention classification trace details.",
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful operation",
@@ -46083,9 +46217,6 @@
           },
           "request_id": {
             "type": "string"
-          },
-          "reset": {
-            "type": "boolean"
           },
           "success": {
             "type": "boolean"

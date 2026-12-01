@@ -35,6 +35,7 @@ import {
   browserNavigation,
   checkConnection,
   clearConnectionConfig,
+  createNtmClient,
   extractKernelPathParams,
   getBaseUrl,
   getConnectionConfig,
@@ -422,6 +423,52 @@ describe("API Client", () => {
       // Oversized timeoutMs must clamp safely without throwing RangeError.
       await apiFetch("/api/v1/requests/req-1/wait", { method: "POST", timeoutMs: 9e15 });
       expect(fetchSpy).toHaveBeenCalledTimes(3);
+    });
+
+    it("attaches a default AbortSignal.timeout on typedGet/createNtmClient and supports apiFetchText timeoutMs", async () => {
+      saveConnectionConfig({ baseUrl: "http://127.0.0.1:7337" });
+      const timeoutSpy = vi.spyOn(AbortSignal, "timeout");
+      const fetchSpy = vi.fn(async () =>
+        new Response(JSON.stringify({ success: true, status: "ok" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        })
+      );
+      vi.stubGlobal("fetch", fetchSpy);
+
+      await typedGet("/api/v1/health");
+      expect(timeoutSpy).toHaveBeenCalledWith(15_000);
+      const [, typedInit] = fetchSpy.mock.calls[0] as unknown as [string, RequestInit];
+      expect(typedInit.signal).toBeInstanceOf(AbortSignal);
+
+      // Caller-provided explicit AbortSignal must not trigger default AbortSignal.timeout.
+      timeoutSpy.mockClear();
+      const callerController = new AbortController();
+      await typedGet("/api/v1/health", { signal: callerController.signal });
+      expect(timeoutSpy).not.toHaveBeenCalled();
+
+      // apiFetchText honors custom timeoutMs and null timeoutMs.
+      timeoutSpy.mockClear();
+      await apiFetchText("/api/v1/analytics?format=prometheus", { timeoutMs: 45_000 });
+      expect(timeoutSpy).toHaveBeenCalledWith(45_000);
+      timeoutSpy.mockClear();
+      await apiFetchText("/api/v1/analytics?format=prometheus", { timeoutMs: null });
+      expect(timeoutSpy).not.toHaveBeenCalled();
+
+      // openapi-fetch onRequest middleware returning a standard new Request()
+      // must remain compatible with TimeoutAwareRequest's instanceof check.
+      const customClient = createNtmClient();
+      customClient.use({
+        onRequest({ request }) {
+          return new Request(request.url, {
+            method: request.method,
+            headers: { "X-Custom-Middleware": "1" },
+          });
+        },
+      });
+      const res = await customClient.GET("/api/v1/health");
+      expect(res.error).toBeUndefined();
+      expect(res.data).toMatchObject({ status: "ok" });
     });
   });
 });
