@@ -311,6 +311,7 @@ func BuildEventsOutput(opts EventsOptions) (EventsOutput, int) {
 			return EventsOutput{
 				RobotResponse: NewErrorResponse(err, ErrCodeInternalError, ""),
 				Events:        []AttentionEvent{},
+				NextCursor:    opts.SinceCursor,
 			}, 500
 		}
 	}

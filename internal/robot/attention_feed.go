@@ -1601,7 +1601,11 @@ func (f *AttentionFeed) replayRecentMatching(limit int, opts EventsOptions) ([]A
 			head = max(head, rows[0].Cursor)
 		}
 		for len(rows) > 0 {
-			for _, event := range f.hydrateStoredAttentionEvents(rows) {
+			page, err := f.hydrateStoredAttentionEvents(rows)
+			if err != nil {
+				return nil, 0, err
+			}
+			for _, event := range page {
 				if matches(event) {
 					events = append(events, event)
 					if len(events) == limit {
@@ -1630,7 +1634,11 @@ func (f *AttentionFeed) replayRecentMatching(limit int, opts EventsOptions) ([]A
 			if len(rows) == 0 {
 				break
 			}
-			for _, event := range f.hydrateStoredAttentionEvents(rows) {
+			page, err := f.hydrateStoredAttentionEvents(rows)
+			if err != nil {
+				return nil, 0, err
+			}
+			for _, event := range page {
 				if event.Cursor <= head && matches(event) {
 					events = append(events, event)
 				}
@@ -1702,7 +1710,11 @@ func (f *AttentionFeed) ReplayForIncident(incidentID string, windowBefore, windo
 	rangeEvents = filterStoredAttentionEventsByTimeRange(rangeEvents, start, end)
 
 	merged := mergeStoredAttentionEvents(rangeEvents, linkedEvents)
-	return f.hydrateStoredAttentionEvents(merged), maxStoredAttentionCursor(merged, f.cursor.Current()), nil
+	events, err := f.hydrateStoredAttentionEvents(merged)
+	if err != nil {
+		return nil, 0, err
+	}
+	return events, maxStoredAttentionCursor(merged, f.cursor.Current()), nil
 }
 
 // ReconstructAsOf returns the most recent bounded replayable attention context at or before a timestamp.
@@ -1751,7 +1763,10 @@ func (f *AttentionFeed) ReconstructAsOf(timestamp time.Time, limit int) ([]Atten
 		warnings = append(warnings, "PARTIAL_DATA")
 	}
 
-	events := f.hydrateStoredAttentionEvents(storedEvents)
+	events, err := f.hydrateStoredAttentionEvents(storedEvents)
+	if err != nil {
+		return nil, nil, err
+	}
 	completedAt := time.Now().UTC()
 	meta := &ReconstructionMeta{
 		RequestedAt:    requestedAt.Format(time.RFC3339Nano),
@@ -4218,23 +4233,29 @@ func (f *AttentionFeed) replayFromStore(sinceCursor int64, limit int) ([]Attenti
 			return nil, 0, fmt.Errorf("replay attention events from store: %w", err)
 		}
 	}
-	events := f.hydrateStoredAttentionEvents(storedEvents)
+	events, err := f.hydrateStoredAttentionEvents(storedEvents)
+	if err != nil {
+		return nil, 0, err
+	}
 	// SQLite provides an atomic page. Other store implementations may still
 	// read metadata and rows separately, so never report a head below a row
 	// just read. The allocator is not evidence of durable replay progress.
 	return events, maxStoredAttentionCursor(storedEvents, window.NewestCursor), nil
 }
 
-func (f *AttentionFeed) hydrateStoredAttentionEvents(storedEvents []state.StoredAttentionEvent) []AttentionEvent {
-	itemStates := map[int64]state.AttentionItemState{}
-	if len(storedEvents) > 0 {
-		cursors := make([]int64, 0, len(storedEvents))
-		for _, stored := range storedEvents {
-			cursors = append(cursors, stored.Cursor)
-		}
-		if loaded, err := f.store.GetAttentionItemStatesForCursors(cursors); err == nil {
-			itemStates = loaded
-		}
+// hydrateStoredAttentionEvents requires operator state for authoritative replay.
+// A missing state row means "new". A failed lookup cannot establish that.
+func (f *AttentionFeed) hydrateStoredAttentionEvents(storedEvents []state.StoredAttentionEvent) ([]AttentionEvent, error) {
+	if len(storedEvents) == 0 {
+		return []AttentionEvent{}, nil
+	}
+	cursors := make([]int64, len(storedEvents))
+	for i, stored := range storedEvents {
+		cursors[i] = stored.Cursor
+	}
+	itemStates, err := f.store.GetAttentionItemStatesForCursors(cursors)
+	if err != nil {
+		return nil, fmt.Errorf("load attention operator state for replay: %w", err)
 	}
 
 	events := make([]AttentionEvent, 0, len(storedEvents))
@@ -4245,7 +4266,7 @@ func (f *AttentionFeed) hydrateStoredAttentionEvents(storedEvents []state.Stored
 			events = append(events, AnnotateStoredAttentionEvent(stored, nil))
 		}
 	}
-	return events
+	return events, nil
 }
 
 // HydrateEvent clones and annotates a single attention event with its durable

@@ -1,6 +1,7 @@
 package robot
 
 import (
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -115,5 +116,75 @@ func TestEventsTailHydratesBeforeFilteringAndPinsContinuation(t *testing.T) {
 	next, status := BuildEventsOutput(EventsOptions{Feed: feed, SinceCursor: out.NextCursor})
 	if status != 200 || concurrent <= head || len(next.Events) != 1 || next.Events[0].Cursor != concurrent {
 		t.Fatalf("continuation: status=%d result=%+v", status, next)
+	}
+}
+
+type failingOperatorReplayStore struct {
+	*state.Store
+	failAt int
+	reads  int
+	fault  error
+}
+
+func (s *failingOperatorReplayStore) GetAttentionItemStatesForCursors(cursors []int64) (map[int64]state.AttentionItemState, error) {
+	s.reads++
+	if s.reads == s.failAt {
+		return nil, s.fault
+	}
+	return s.Store.GetAttentionItemStatesForCursors(cursors)
+}
+
+func TestEventsOperatorReadFailurePreservesReplay(t *testing.T) {
+	store := &failingOperatorReplayStore{Store: newTestAttentionStore(t), fault: errors.New("operator state unavailable")}
+	feed := NewAttentionFeed(AttentionFeedConfig{RetentionPeriod: time.Hour}, WithAttentionStore(store))
+	t.Cleanup(feed.Stop)
+	// Place one of the two matches in the first reverse page and the other
+	// on the next page. A failure on that page must discard the partial tail.
+	var older, latest int64
+	for i := 0; i < 10; i++ {
+		event := AttentionEvent{
+			Session: "proj", Category: EventCategoryPane, Type: EventTypeAlertWarning,
+			Severity: SeverityInfo, Actionability: ActionabilityInteresting, Source: "test",
+			Summary: fmt.Sprint(i), Ts: time.Now().UTC().Format(time.RFC3339Nano),
+		}
+		if i == 1 || i == 9 {
+			event.Category = EventCategoryAlert
+		}
+		row := attentionEventToStored(event, time.Hour)
+		cursor, err := store.AppendAttentionEvent(&row)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 1 {
+			older = cursor
+		}
+		latest = cursor
+	}
+	opts := EventsOptions{Feed: feed, Tail: true, Limit: 2, CategoryFilter: []string{string(EventCategoryAlert)}}
+	store.failAt = store.reads + 2
+	out, status := BuildEventsOutput(opts)
+	if status != 500 || out.Success || out.NextCursor != 0 || len(out.Events) != 0 {
+		t.Fatalf("tail exposed partial results: status=%d result=%+v", status, out)
+	}
+	out, status = BuildEventsOutput(opts)
+	if status != 200 || out.NextCursor != latest || out.HasMore || len(out.Events) != 2 || out.Events[0].Cursor != older || out.Events[1].Cursor != latest {
+		t.Fatalf("tail retry: status=%d result=%+v", status, out)
+	}
+
+	store.failAt = store.reads + 1
+	events, head, err := feed.ReplayForStream(older, 2)
+	if !errors.Is(err, store.fault) || len(events) != 0 || head != 0 {
+		t.Fatalf("stream returned incomplete page: events=%v head=%d err=%v", events, head, err)
+	}
+	opts = EventsOptions{Feed: feed, SinceCursor: older, Limit: 1}
+	store.failAt = store.reads + 1
+	out, status = BuildEventsOutput(opts)
+	if status != 500 || out.Success || out.NextCursor != older || len(out.Events) != 0 {
+		t.Fatalf("forward cursor after failure: status=%d result=%+v", status, out)
+	}
+	opts.SinceCursor = out.NextCursor
+	out, status = BuildEventsOutput(opts)
+	if status != 200 || len(out.Events) != 1 || out.Events[0].Cursor != older+1 {
+		t.Fatalf("forward retry: status=%d result=%+v", status, out)
 	}
 }
