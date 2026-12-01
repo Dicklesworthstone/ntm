@@ -3823,6 +3823,7 @@ func (r *sseTestRecorder) Flush() {
 }
 
 type sseTestFrame struct {
+	id    string
 	event string
 	data  json.RawMessage
 }
@@ -3835,6 +3836,15 @@ func readSSETestFrames(t *testing.T, body string) []sseTestFrame {
 			continue
 		}
 		lines := strings.Split(record, "\n")
+		id := ""
+		if len(lines) == 3 && strings.HasPrefix(lines[2], "id: ") {
+			id = strings.TrimPrefix(lines[2], "id: ")
+			parsed, err := strconv.ParseInt(id, 10, 64)
+			if err != nil || parsed < 0 {
+				t.Fatalf("invalid SSE cursor %q", id)
+			}
+			lines = lines[:2]
+		}
 		if len(lines) != 2 || !strings.HasPrefix(lines[0], "event: ") || !strings.HasPrefix(lines[1], "data: ") {
 			t.Fatal("invalid SSE frame boundaries")
 		}
@@ -3842,7 +3852,7 @@ func readSSETestFrames(t *testing.T, body string) []sseTestFrame {
 		if !json.Valid(data) {
 			t.Fatal("SSE frame contains invalid JSON")
 		}
-		frames = append(frames, sseTestFrame{event: strings.TrimPrefix(lines[0], "event: "), data: data})
+		frames = append(frames, sseTestFrame{id: id, event: strings.TrimPrefix(lines[0], "event: "), data: data})
 	}
 	return frames
 }
@@ -4143,7 +4153,7 @@ func TestAttentionSSEReplayRefusalPreservesLastDeliveredCursor(t *testing.T) {
 		t.Fatal("replay refusal lost the last delivered cursor or leaked error contents")
 	}
 	frames := readSSETestFrames(t, rec.Body.String())
-	if len(frames) != 1 || strings.Contains(rec.Body.String(), secret) {
+	if len(frames) != 1 || frames[0].id != strconv.FormatInt(exactCursor, 10) || strings.Contains(rec.Body.String(), secret) {
 		t.Fatal("replay emitted an unsafe or subsequent frame")
 	}
 	var event robot.AttentionEvent

@@ -607,15 +607,26 @@ All attention feed commands MUST produce identical JSON schemas across:
 ### 8.1 SSE Format
 
 ```
-event: ntm_event
+event: attention
 data: {"cursor":56,"type":"agent.state_change",...}
+id: 56
 
-event: ntm_event
+event: attention
 data: {"cursor":57,"type":"bead.ready",...}
+id: 57
 
-event: ntm_heartbeat
-data: {"cursor":57,"ts":"2026-03-21T02:31:00Z"}
+event: heartbeat
+data: {"cursor_position":57,...}
+id: 57
 ```
+
+A reconnecting EventSource sends the last complete frame ID in the
+`Last-Event-ID` header. It takes precedence over the original
+`since_cursor` query parameter, including `-1`. IDs are decimal int64
+cursors. The connection frame carries the requested starting position, or
+the captured boundary for a new live-only subscription. Heartbeats carry the
+last processed cursor, including rows excluded by the subscription filters.
+An expired reconnect cursor receives the usual resynchronization error.
 
 ### 8.2 WebSocket Format
 

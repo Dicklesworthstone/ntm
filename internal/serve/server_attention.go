@@ -50,7 +50,12 @@ const sseMaxFrameBytes = 10 << 20
 // Streaming middleware cannot safely scan arbitrary Write/Flush fragments, and
 // mutating the shared feed would corrupt replay for other subscribers. Snapshot
 // configuration for each frame so a long-lived stream observes policy changes.
-func (s *Server) writeSSEEvent(w io.Writer, eventType string, payload any) (err error) {
+func (s *Server) writeSSEEvent(w io.Writer, eventType string, payload any) error {
+	return s.writeSSEFrame(w, eventType, payload, -1)
+}
+
+// A non-negative cursor becomes the browser's Last-Event-ID on reconnect.
+func (s *Server) writeSSEFrame(w io.Writer, eventType string, payload any, cursor int64) (err error) {
 	defer func() {
 		if err != nil {
 			// All errors below are static: marshaler and transport errors can
@@ -88,7 +93,11 @@ func (s *Server) writeSSEEvent(w io.Writer, eventType string, payload any) (err 
 	if marshalErr != nil {
 		return errors.New("failed to encode SSE event")
 	}
-	frameOverhead := len("event: \ndata: \n\n") + len(eventType)
+	idLine := ""
+	if cursor >= 0 {
+		idLine = "id: " + strconv.FormatInt(cursor, 10) + "\n"
+	}
+	frameOverhead := len("event: \ndata: \n\n") + len(eventType) + len(idLine)
 	if len(data) > sseMaxFrameBytes-frameOverhead {
 		return errors.New("SSE event exceeds the frame size limit")
 	}
@@ -105,7 +114,7 @@ func (s *Server) writeSSEEvent(w io.Writer, eventType string, payload any) (err 
 	}
 	// A frame is one write, with the JSON payload and routing label already
 	// protected. Preserve caller-controlled replay batching and flush timing.
-	n, writeErr := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", eventType, data)
+	n, writeErr := fmt.Fprintf(w, "event: %s\ndata: %s\n%s\n", eventType, data, idLine)
 	if writeErr != nil || n != frameOverhead+len(data) {
 		return errors.New("failed to write SSE event")
 	}
@@ -371,7 +380,7 @@ func (s *Server) writeAttentionReplay(
 			replayCursor = max(replayCursor, event.Cursor)
 			continue
 		}
-		if err := s.writeSSEEvent(w, "attention", event); err != nil {
+		if err := s.writeSSEFrame(w, "attention", event, event.Cursor); err != nil {
 			return replayCursor, delivered, err
 		}
 		replayCursor = max(replayCursor, event.Cursor)
@@ -409,6 +418,21 @@ func (s *Server) handleAttentionStreamV1(w http.ResponseWriter, r *http.Request)
 		parsed, err := strconv.ParseInt(values[0], 10, 64)
 		if err != nil || parsed < -1 {
 			writeError(w, http.StatusBadRequest, "since_cursor must be -1 or a non-negative integer within int64 range")
+			return
+		}
+		sinceCursor = parsed
+	}
+
+	// EventSource reconnects to the original URL, even when that URL asked
+	// to start from now. Its last complete frame is the new replay position.
+	if ids := r.Header.Values("Last-Event-ID"); len(ids) > 0 {
+		if len(ids) != 1 {
+			writeError(w, http.StatusBadRequest, "Last-Event-ID must be supplied once")
+			return
+		}
+		parsed, err := strconv.ParseInt(ids[0], 10, 64)
+		if err != nil || parsed < 0 {
+			writeError(w, http.StatusBadRequest, "Last-Event-ID must be a non-negative integer within int64 range")
 			return
 		}
 		sinceCursor = parsed
@@ -485,7 +509,11 @@ func (s *Server) handleAttentionStreamV1(w http.ResponseWriter, r *http.Request)
 		"oldest_cursor": attentionReplayEarliestCursor(prepared.stats),
 		"newest_cursor": prepared.stats.NewestCursor,
 	}
-	if err := s.writeSSEEvent(w, "connected", connEvent); err != nil {
+	replayCursor := sinceCursor
+	if sinceCursor < 0 {
+		replayCursor = prepared.replayBoundary
+	}
+	if err := s.writeSSEFrame(w, "connected", connEvent, replayCursor); err != nil {
 		return
 	}
 	flusher.Flush()
@@ -495,7 +523,6 @@ func (s *Server) handleAttentionStreamV1(w http.ResponseWriter, r *http.Request)
 	streamID := fmt.Sprintf("watch_%s", streamStart.UTC().Format("20060102T150405Z"))
 
 	// Replay events from cursor if requested
-	replayCursor := max(sinceCursor, 0)
 	replayCursor, eventsSinceStart, err := s.writeAttentionReplay(
 		w,
 		flusher,
@@ -580,7 +607,7 @@ func (s *Server) handleAttentionStreamV1(w http.ResponseWriter, r *http.Request)
 				filteredSinceHeartbeat++
 				continue
 			}
-			if err := s.writeSSEEvent(w, "attention", event); err != nil {
+			if err := s.writeSSEFrame(w, "attention", event, event.Cursor); err != nil {
 				return
 			}
 			flusher.Flush()
@@ -636,7 +663,7 @@ func (s *Server) handleAttentionStreamV1(w http.ResponseWriter, r *http.Request)
 				heartbeat["last_event_time"] = lastEventTime.Format(time.RFC3339Nano)
 				heartbeat["idle_ms"] = time.Since(lastEventTime).Milliseconds()
 			}
-			if err := s.writeSSEEvent(w, "heartbeat", heartbeat); err != nil {
+			if err := s.writeSSEFrame(w, "heartbeat", heartbeat, replayCursor); err != nil {
 				return
 			}
 			flusher.Flush()
