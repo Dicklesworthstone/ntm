@@ -109,6 +109,14 @@ type AgentMailLockInfo struct {
 	ExpiresIn   string
 }
 
+// A broadcast message shares an ID across recipients, but each recipient has
+// their own read and acknowledgement receipts.
+type mailDelivery struct {
+	project   string
+	recipient string
+	id        int
+}
+
 // Model is the session dashboard model.
 type Model struct {
 	session      string
@@ -271,6 +279,7 @@ type Model struct {
 	agentMailUnread          int                 // Unread message count (requires agent context)
 	agentMailUrgent          int                 // Urgent unread count (subset of unread)
 	agentMailLockInfo        []AgentMailLockInfo // Lock details for display
+	agentMailInboxProject    string
 	agentMailInbox           map[string][]agentmail.InboxMessage
 	agentMailInboxErrors     map[string]error
 	agentMailInboxBodyCache  map[int]string
@@ -280,7 +289,7 @@ type Model struct {
 	lastMailInboxFetch       time.Time
 	mailInboxRefreshInterval time.Duration
 	showInboxDetails         bool
-	seenMailAttentionIDs     map[int]struct{} // Track messages with attention signals emitted
+	seenMailDeliveries       map[mailDelivery]struct{}
 
 	// Config watcher
 	configSub     chan *config.Config
@@ -625,7 +634,7 @@ func New(session, projectDir string) Model {
 		agentMailInboxBodyCache:    make(map[int]string),
 		agentMailInboxBodyKnown:    make(map[int]bool),
 		agentMailAgents:            make(map[string]string),
-		seenMailAttentionIDs:       make(map[int]struct{}),
+		seenMailDeliveries:         make(map[mailDelivery]struct{}),
 		helpVerbosity:              "full",
 		helpModel:                  newHelpModel(t),
 		cassSearch: components.NewCassSearch(func(hit cass.SearchHit) tea.Cmd {

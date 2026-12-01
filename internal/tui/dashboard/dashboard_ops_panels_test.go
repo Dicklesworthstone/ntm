@@ -592,14 +592,19 @@ func TestDashboardWaveF5ReliabilityAndParityFixes(t *testing.T) {
 			t.Fatalf("dashboardRestoreTargetName collided within same 10-min window: %q vs %q", name1, name2)
 		}
 
-		// Live unread mail IDs must be preserved when pruning seenMailAttentionIDs > 1024.
+		// Live unread mail IDs must be preserved when pruning seenMailDeliveries > 1024.
 		mMail := testDashboardWithPanes(160, 48)
 		mMail.agentMailInbox = map[string][]agentmail.InboxMessage{
 			"%1": {{ID: 42, Subject: "live"}},
 		}
-		mMail.seenMailAttentionIDs[42] = struct{}{}
+		mMail.agentMailInboxProject = "/proj"
+		mMail.agentMailAgents["%1"] = "RedFox"
+		live := mailDelivery{"/proj", "redfox", 42}
+		stale := mailDelivery{"/proj", "bluelake", 42}
+		mMail.seenMailDeliveries[live] = struct{}{}
+		mMail.seenMailDeliveries[stale] = struct{}{}
 		for i := 1000; i < 2100; i++ {
-			mMail.seenMailAttentionIDs[i] = struct{}{}
+			mMail.seenMailDeliveries[mailDelivery{id: i}] = struct{}{}
 		}
 		gen := mMail.nextGen(refreshSession)
 		updatedMail, _ := mMail.Update(SessionDataWithOutputMsg{
@@ -616,11 +621,11 @@ func TestDashboardWaveF5ReliabilityAndParityFixes(t *testing.T) {
 			}},
 		})
 		nextMail := updatedMail.(Model)
-		if _, ok := nextMail.seenMailAttentionIDs[42]; !ok {
-			t.Fatal("pruning wiped live unread mail ID 42 from seenMailAttentionIDs")
+		if _, ok := nextMail.seenMailDeliveries[live]; !ok {
+			t.Fatal("pruning wiped live unread mail ID 42 from seenMailDeliveries")
 		}
-		if _, stale := nextMail.seenMailAttentionIDs[1500]; stale {
-			t.Fatal("pruning failed to evict stale seenMailAttentionIDs entry 1500")
+		if _, ok := nextMail.seenMailDeliveries[stale]; ok || len(nextMail.seenMailDeliveries) != 1 {
+			t.Fatal("pruning retained deliveries outside the active inboxes")
 		}
 		if items := nextMail.paneList.Items(); len(items) > 0 {
 			if pi, ok := items[0].(paneItem); ok && pi.row.Status != string(status.StateWorking) {

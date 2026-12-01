@@ -3337,11 +3337,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					delete(m.costLastCosts, id)
 				}
 			}
-			if len(m.agentMailInboxBodyCache) > 512 || len(m.seenMailAttentionIDs) > 1024 {
+			if len(m.agentMailInboxBodyCache) > 512 || len(m.seenMailDeliveries) > 1024 {
 				activeMailIDs := make(map[int]struct{})
-				for _, msgs := range m.agentMailInbox {
+				activeDeliveries := make(map[mailDelivery]struct{})
+				for paneID, msgs := range m.agentMailInbox {
+					recipient := strings.ToLower(m.agentMailAgents[paneID])
 					for _, mm := range msgs {
 						activeMailIDs[mm.ID] = struct{}{}
+						activeDeliveries[mailDelivery{m.agentMailInboxProject, recipient, mm.ID}] = struct{}{}
 					}
 				}
 				if len(m.agentMailInboxBodyCache) > 512 {
@@ -3352,10 +3355,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						}
 					}
 				}
-				if len(m.seenMailAttentionIDs) > 1024 {
-					for id := range m.seenMailAttentionIDs {
-						if _, ok := activeMailIDs[id]; !ok {
-							delete(m.seenMailAttentionIDs, id)
+				if len(m.seenMailDeliveries) > 1024 {
+					for delivery := range m.seenMailDeliveries {
+						if _, ok := activeDeliveries[delivery]; !ok {
+							delete(m.seenMailDeliveries, delivery)
 						}
 					}
 				}
@@ -3813,6 +3816,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		now := time.Now()
 		m.fetchingMailInbox = false
 		m.lastMailInboxFetch = now
+		m.agentMailInboxProject = agentmail.CanonicalProjectKey(msg.ProjectKey)
 		m.agentMailInbox = make(map[string][]agentmail.InboxMessage, len(msg.Inboxes))
 		m.agentMailInboxErrors = make(map[string]error)
 		for paneID, inbox := range msg.Inboxes {
@@ -3846,26 +3850,30 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			paneUnread := 0
 			paneUrgent := 0
 			toAgent := m.agentMailAgents[paneID]
+			recipient := strings.ToLower(toAgent)
 			for _, mm := range msgs {
-				if mm.ReadAt != nil {
+				if mm.ReadAt == nil {
+					paneUnread++
+					if strings.EqualFold(mm.Importance, "urgent") {
+						paneUrgent++
+					}
+				} else if !mm.PendingAck() {
 					continue
 				}
-				paneUnread++
-				if strings.EqualFold(mm.Importance, "urgent") {
-					paneUrgent++
+
+				delivery := mailDelivery{m.agentMailInboxProject, recipient, mm.ID}
+				if _, seen := m.seenMailDeliveries[delivery]; seen {
+					continue
 				}
-				// Emit attention signals for new unread messages.
-				if _, seen := m.seenMailAttentionIDs[mm.ID]; !seen {
-					m.seenMailAttentionIDs[mm.ID] = struct{}{}
-					threadID := ""
-					if mm.ThreadID != nil {
-						threadID = *mm.ThreadID
-					}
-					if mm.PendingAck() {
-						attentionFeed.PublishMailAckRequired(msg.ProjectKey, mm.From, toAgent, mm.Subject, mm.ID, threadID)
-					} else {
-						attentionFeed.PublishMailPending(msg.ProjectKey, mm.From, toAgent, mm.Subject, mm.ID, threadID)
-					}
+				m.seenMailDeliveries[delivery] = struct{}{}
+				threadID := ""
+				if mm.ThreadID != nil {
+					threadID = *mm.ThreadID
+				}
+				if mm.PendingAck() {
+					attentionFeed.PublishMailAckRequired(msg.ProjectKey, mm.From, toAgent, mm.Subject, mm.ID, threadID)
+				} else {
+					attentionFeed.PublishMailPending(msg.ProjectKey, mm.From, toAgent, mm.Subject, mm.ID, threadID)
 				}
 			}
 			unread += paneUnread

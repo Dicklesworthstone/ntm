@@ -2598,67 +2598,79 @@ func TestDashboardAgentMailInboxSummaryCountsUnreadOnly(t *testing.T) {
 	}
 }
 
-func TestDashboardAgentMailInboxSummaryPublishesAttentionOnlyForUnread(t *testing.T) {
+func TestDashboardAgentMailAttentionTracksRecipientReceipts(t *testing.T) {
 	lockAttentionFeedForTest(t)
-
 	oldFeed := robot.GetAttentionFeed()
+	feed := robot.NewAttentionFeed(robot.AttentionFeedConfig{JournalSize: 16, RetentionPeriod: time.Hour})
+	robot.SetAttentionFeed(feed)
 	t.Cleanup(func() {
 		robot.SetAttentionFeed(oldFeed)
+		feed.Stop()
 	})
-
-	feed := robot.NewAttentionFeed(robot.AttentionFeedConfig{
-		JournalSize:       16,
-		RetentionPeriod:   time.Hour,
-		HeartbeatInterval: 0,
-	})
-	robot.SetAttentionFeed(feed)
 
 	m := newTestModel(200)
-	readAt := &agentmail.FlexTime{Time: time.Now()}
-
-	updated, _ := m.Update(AgentMailInboxSummaryMsg{
-		ProjectKey: "proj",
+	receipt := &agentmail.FlexTime{Time: time.Now()}
+	broadcast := agentmail.InboxMessage{ID: 10, AckRequired: true, ReadAt: receipt}
+	acked := broadcast
+	acked.ID = 11
+	acked.AcknowledgedAt = receipt
+	alreadyRead := agentmail.InboxMessage{ID: 12, ReadAt: receipt}
+	unread := agentmail.InboxMessage{ID: 13, Importance: "urgent"}
+	project := t.TempDir()
+	summary := AgentMailInboxSummaryMsg{
+		ProjectKey: project,
 		Inboxes: map[string][]agentmail.InboxMessage{
-			"1": {
-				{ID: 1, Subject: "already read", Importance: "normal", ReadAt: readAt},
-				{ID: 2, Subject: "needs ack", Importance: "normal", AckRequired: true},
-			},
+			"1": {broadcast, acked, alreadyRead, unread},
+			"2": {broadcast},
 		},
-		AgentMap: map[string]string{
-			"1": "proj__cod_1",
-		},
-		Gen: 1,
-	})
-	if _, ok := updated.(Model); !ok {
-		t.Fatalf("Update() returned %T, want dashboard.Model", updated)
+		AgentMap: map[string]string{"1": "BlueLake", "2": "RedFox"},
+	}
+	update := func() {
+		t.Helper()
+		updated, _ := m.Update(summary)
+		m = updated.(Model)
+	}
+	update()
+	if m.agentMailUnread != 1 || m.agentMailUrgent != 1 {
+		t.Fatalf("read pending acknowledgements counted as unread: %d unread, %d urgent", m.agentMailUnread, m.agentMailUrgent)
+	}
+	events, _, err := feed.Replay(0, 10)
+	if err != nil || len(events) != 3 {
+		t.Fatalf("expected two recipient acknowledgements and one unread message: events=%+v err=%v", events, err)
+	}
+	got := make(map[string]robot.EventType)
+	for _, event := range events {
+		got[fmt.Sprintf("%s/%v", event.Details["to"], event.Details["message_id"])] = event.Type
+	}
+	want := map[string]robot.EventType{
+		"BlueLake/10": robot.EventTypeMailAckRequired, "RedFox/10": robot.EventTypeMailAckRequired,
+		"BlueLake/13": robot.EventTypeMailReceived,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("delivery events = %v, want %v", got, want)
 	}
 
-	events, _, err := feed.Replay(0, 10)
-	if err != nil {
-		t.Fatalf("Replay() error = %v", err)
+	// Rotate the roster, remap a pane, and poll again with duplicate rows.
+	summary.Inboxes = map[string][]agentmail.InboxMessage{"3": {broadcast, broadcast}}
+	summary.AgentMap = map[string]string{"3": "RedFox"}
+	update()
+	summary.Inboxes["1"] = []agentmail.InboxMessage{broadcast, unread}
+	summary.AgentMap["1"] = "BlueLake"
+	update()
+	if feed.CurrentCursor() != 3 {
+		t.Fatalf("another poll repeated mail attention: cursor=%d", feed.CurrentCursor())
 	}
-	sawUnread := false
-	for _, event := range events {
-		var messageID int
-		switch value := event.Details["message_id"].(type) {
-		case int:
-			messageID = value
-		case int64:
-			messageID = int(value)
-		case float64:
-			messageID = int(value)
-		default:
-			continue
-		}
-		if messageID == 1 {
-			t.Fatalf("expected read message not to emit attention, got event %+v", event)
-		}
-		if messageID == 2 {
-			sawUnread = true
-		}
+
+	summary.ProjectKey = t.TempDir()
+	summary.Inboxes = map[string][]agentmail.InboxMessage{"3": {broadcast}}
+	update()
+	if feed.CurrentCursor() != 4 {
+		t.Fatalf("same ID and recipient in another project lost its alert: cursor=%d", feed.CurrentCursor())
 	}
-	if !sawUnread {
-		t.Fatalf("expected unread message to emit attention, got events %+v", events)
+	summary.ProjectKey = project
+	update()
+	if feed.CurrentCursor() != 4 {
+		t.Fatalf("returning to project repeated mail attention: cursor=%d", feed.CurrentCursor())
 	}
 }
 
