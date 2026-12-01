@@ -2206,7 +2206,7 @@ func (r *robotAgentMailReservationRuntime) Reserve(ctx context.Context, req assi
 	return lease, nil
 }
 
-func (r *robotAgentMailReservationRuntime) ReconcileReservation(ctx context.Context, req assignment.ReservationRequest, _ assignment.LeaseReceipt) (assignment.ReservationReconciliation, error) {
+func (r *robotAgentMailReservationRuntime) ReconcileReservation(ctx context.Context, req assignment.ReservationRequest, saved assignment.LeaseReceipt) (assignment.ReservationReconciliation, error) {
 	if r == nil {
 		return assignment.ReservationReconciliation{State: assignment.ReservationReconciliationUnknown}, errors.New("Agent Mail reservation runtime is nil")
 	}
@@ -2239,21 +2239,24 @@ func (r *robotAgentMailReservationRuntime) ReconcileReservation(ctx context.Cont
 		if _, wanted := requestedSet[reservation.PathPattern]; !wanted {
 			continue
 		}
-		if reservation.ID <= 0 {
+		if reservation.ProjectID != r.projectID || reservation.ID <= 0 {
 			return assignment.ReservationReconciliation{State: assignment.ReservationReconciliationUnknown, Lease: lease}, nil
 		}
 		if _, duplicate := seenIDs[reservation.ID]; duplicate {
 			return assignment.ReservationReconciliation{State: assignment.ReservationReconciliationUnknown, Lease: lease}, nil
 		}
-		if _, duplicate := seen[reservation.PathPattern]; duplicate {
-			return assignment.ReservationReconciliation{State: assignment.ReservationReconciliationUnknown, Lease: lease}, nil
-		}
 		seenIDs[reservation.ID] = struct{}{}
-		seen[reservation.PathPattern] = struct{}{}
-		lease.Granted = append(lease.Granted, reservation.PathPattern)
+		if _, covered := seen[reservation.PathPattern]; !covered {
+			seen[reservation.PathPattern] = struct{}{}
+			lease.Granted = append(lease.Granted, reservation.PathPattern)
+		}
 		lease.ReservationIDs = append(lease.ReservationIDs, reservation.ID)
+		if len(lease.ReservationIDs) > len(seen) && !saved.CoversReservationIDs(lease.ReservationIDs) {
+			// Do not turn an ambiguous group into saved proof on the next poll.
+			return assignment.ReservationReconciliation{State: assignment.ReservationReconciliationUnknown, Lease: saved}, nil
+		}
 		expiresAt := reservation.ExpiresTS.Time
-		if reservation.ProjectID != r.projectID || !reservation.Exclusive ||
+		if !reservation.Exclusive ||
 			expiresAt.IsZero() || !expiresAt.After(now) {
 			return assignment.ReservationReconciliation{State: assignment.ReservationReconciliationUnknown, Lease: lease}, nil
 		}

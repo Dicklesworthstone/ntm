@@ -260,6 +260,21 @@ type LeaseReceipt struct {
 	ExpiresAt      *time.Time
 }
 
+// CoversReservationIDs reports whether every supplied live handle is named
+// in this receipt. Callers separately verify the live rows' ownership.
+func (lease LeaseReceipt) CoversReservationIDs(ids []int) bool {
+	saved := make(map[int]struct{}, len(lease.ReservationIDs))
+	for _, id := range lease.ReservationIDs {
+		saved[id] = struct{}{}
+	}
+	for _, id := range ids {
+		if _, ok := saved[id]; !ok || id <= 0 {
+			return false
+		}
+	}
+	return true
+}
+
 // ReservationPort reserves the edit surface after the bead is claimed and
 // before the assignment is delivered.
 type ReservationPort interface {
@@ -1390,7 +1405,20 @@ func (c *AtomicCoordinator) ensureReservation(ctx context.Context, req AtomicReq
 			return lease, recorded, ErrReservationOutcomeUnknown
 		}
 		reconciliation, reconcileErr := reconciler.ReconcileReservation(ctx, reservationReq, lease)
-		if reconcileErr != nil {
+		observed := reconciliation.Lease
+		// The receipt lists covered paths and IDs separately. If several
+		// handles cover one path, a new ID cannot be assigned unambiguously
+		// to the saved receipt. Keep the original proof for exact cleanup.
+		if reconciliation.State == ReservationReconciliationReserved && leaseHasReservationHandles(lease) &&
+			len(observed.ReservationIDs) > len(observed.Granted) && !lease.CoversReservationIDs(observed.ReservationIDs) {
+			reconcileErr = errors.Join(reconcileErr, errors.New("ambiguous additional IDs in reservation readback"))
+		}
+		if reconcileErr != nil || reconciliation.State == ReservationReconciliationUnknown || reconciliation.State == "" {
+			// An interrupted acquisition may have no saved handles yet. Once
+			// present, a partial or failed read cannot replace or widen them.
+			if reconcileErr == nil && !leaseHasReservationHandles(lease) && leaseHasReservationHandles(observed) && validateLeaseReceipt(reservationReq, observed) == nil {
+				lease = observed
+			}
 			unknownErr := errors.Join(ErrReservationOutcomeUnknown, reconcileErr)
 			if persistErr := c.store.RecordAtomicReservation(req.BeadID, req.IdempotencyKey, ReservationUnknown, lease, unknownErr); persistErr != nil {
 				return lease, recorded, errors.Join(unknownErr, persistErr)
@@ -1418,15 +1446,6 @@ func (c *AtomicCoordinator) ensureReservation(ctx context.Context, req AtomicReq
 				return lease, recorded, persistErr
 			}
 			recorded = c.store.Get(req.BeadID)
-		case ReservationReconciliationUnknown, "":
-			unknownLease := reconciliation.Lease
-			if !leaseHasReservationHandles(unknownLease) {
-				unknownLease = lease
-			}
-			if persistErr := c.store.RecordAtomicReservation(req.BeadID, req.IdempotencyKey, ReservationUnknown, unknownLease, ErrReservationOutcomeUnknown); persistErr != nil {
-				return lease, recorded, errors.Join(ErrReservationOutcomeUnknown, persistErr)
-			}
-			return unknownLease, c.store.Get(req.BeadID), ErrReservationOutcomeUnknown
 		default:
 			return lease, recorded, fmt.Errorf("reconcile reservation for %s: invalid state %q", req.BeadID, reconciliation.State)
 		}
@@ -2122,7 +2141,11 @@ func (s *AssignmentStore) RecordAtomicReservation(beadID, idempotencyKey string,
 	}
 	a.ReservationAgent = lease.AgentName
 	a.ReservationTarget = lease.Target
-	a.ReservationRequested = append([]string(nil), lease.Requested...)
+	// Discovery requests have no explicit input paths. Preserve their original
+	// scope across a proved absence or an acquisition failure with no receipt.
+	if len(lease.Requested) > 0 {
+		a.ReservationRequested = append([]string(nil), lease.Requested...)
+	}
 	a.ReservedPaths = append([]string(nil), lease.Granted...)
 	a.ReservationIDs = append([]int(nil), lease.ReservationIDs...)
 	a.ReservationExpiresAt = cloneTimePtr(lease.ExpiresAt)

@@ -2609,6 +2609,9 @@ func TestAtomicAssignmentRechecksRequiredLeaseOnUnsentRetry(t *testing.T) {
 		{"unavailable", func(r *reconcilingReservationRecorder) {
 			r.reconcileErr = errors.New("Agent Mail unavailable")
 		}, 1, ErrReservationOutcomeUnknown},
+		{"extra handle", func(r *reconcilingReservationRecorder) {
+			r.lease.ReservationIDs = []int{91, 92, 93}
+		}, 1, ErrReservationOutcomeUnknown},
 		{"partial", func(r *reconcilingReservationRecorder) {
 			r.lease.Granted = r.lease.Granted[:1]
 		}, 1, ErrReservationReleaseRequired},
@@ -2633,6 +2636,9 @@ func TestAtomicAssignmentRechecksRequiredLeaseOnUnsentRetry(t *testing.T) {
 			out, err := coord.Execute(t.Context(), req)
 			if !errors.Is(err, tc.wantErr) || out.Sent != (tc.wantErr == nil) {
 				t.Fatalf("retry = %+v, %v; want error %v", out, err, tc.wantErr)
+			}
+			if tc.name == "extra handle" && !reflect.DeepEqual(store.Get(req.BeadID).ReservationIDs, []int{91}) {
+				t.Fatalf("ambiguous read changed original release IDs: %+v", store.Get(req.BeadID))
 			}
 			wantDispatches := int32(1)
 			if tc.wantErr == nil {
@@ -2864,6 +2870,7 @@ func TestAtomicAssignmentAmbiguousReservationWithoutInspectorFailsClosed(t *test
 
 type unknownReservationWithHandles struct {
 	lease LeaseReceipt
+	err   error
 }
 
 func (r unknownReservationWithHandles) Reserve(context.Context, ReservationRequest) (LeaseReceipt, error) {
@@ -2871,7 +2878,7 @@ func (r unknownReservationWithHandles) Reserve(context.Context, ReservationReque
 }
 
 func (r unknownReservationWithHandles) ReconcileReservation(context.Context, ReservationRequest, LeaseReceipt) (ReservationReconciliation, error) {
-	return ReservationReconciliation{State: ReservationReconciliationUnknown, Lease: r.lease}, nil
+	return ReservationReconciliation{State: ReservationReconciliationUnknown, Lease: r.lease}, r.err
 }
 
 func TestAtomicAssignmentPersistsHandlesDiscoveredDuringUnknownReconciliation(t *testing.T) {
@@ -2894,7 +2901,13 @@ func TestAtomicAssignmentPersistsHandlesDiscoveredDuringUnknownReconciliation(t 
 		AgentName: request.AgentName, Target: request.Target, Requested: append([]string(nil), request.RequestedPaths...),
 		Granted: []string{"internal/assignment/a.go"}, ReservationIDs: []int{2141},
 	}
-	result, err := NewAtomicCoordinator(store, &atomicClaimLedger{}, unknownReservationWithHandles{lease: partial}, &atomicDispatchRecorder{}).Execute(t.Context(), request)
+	failedRead := errors.New("incomplete reservation read")
+	result, err := NewAtomicCoordinator(store, &atomicClaimLedger{}, unknownReservationWithHandles{lease: partial, err: failedRead}, &atomicDispatchRecorder{}).Execute(t.Context(), request)
+	if stored := store.Get(request.BeadID); !errors.Is(err, failedRead) || result.Sent || stored == nil ||
+		len(stored.ReservationIDs) != 0 || len(stored.ReservedPaths) != 0 {
+		t.Fatalf("failed read seeded cleanup handles: stored=%+v result=%+v err=%v", stored, result, err)
+	}
+	result, err = NewAtomicCoordinator(store, &atomicClaimLedger{}, unknownReservationWithHandles{lease: partial}, &atomicDispatchRecorder{}).Execute(t.Context(), request)
 	if !errors.Is(err, ErrReservationOutcomeUnknown) || result.Sent {
 		t.Fatalf("Execute result=%+v error=%v, want unknown reservation failure", result, err)
 	}
@@ -2902,6 +2915,59 @@ func TestAtomicAssignmentPersistsHandlesDiscoveredDuringUnknownReconciliation(t 
 	if stored == nil || stored.ReservationState != ReservationUnknown || !reflect.DeepEqual(stored.ReservationIDs, []int{2141}) ||
 		!reflect.DeepEqual(stored.ReservedPaths, []string{"internal/assignment/a.go"}) {
 		t.Fatalf("unknown reconciliation lost discovered handles: %+v", stored)
+	}
+
+	// A later partial observation sees a different handle. It cannot replace
+	// the first receipt or widen the set used for exact cleanup.
+	partial.Granted = []string{"internal/assignment/b.go"}
+	partial.ReservationIDs = []int{2142}
+	result, err = NewAtomicCoordinator(store, &atomicClaimLedger{}, unknownReservationWithHandles{lease: partial}, &atomicDispatchRecorder{}).Execute(t.Context(), request)
+	stored = store.Get(request.BeadID)
+	if !errors.Is(err, ErrReservationOutcomeUnknown) || result.Sent || stored == nil ||
+		!reflect.DeepEqual(stored.ReservationIDs, []int{2141}) || !reflect.DeepEqual(stored.ReservedPaths, []string{"internal/assignment/a.go"}) {
+		t.Fatalf("later partial observation erased release evidence: stored=%+v result=%+v err=%v", stored, result, err)
+	}
+}
+
+func TestAtomicAssignmentRetainsDiscoveredScopeAcrossAbsentLeaseAndFailedRetry(t *testing.T) {
+	t.Parallel()
+	session := testSessionName(t, "atomic-discovery-absence")
+	store := NewStore(session)
+	req := atomicTestRequest("discovery-absence", "%221")
+	req.RequireReservation = true
+	req.AllowReservationDiscovery = true
+	scope := []string{"original/selected.go"}
+	claimer := &atomicClaimLedger{}
+	dispatcher := &atomicDispatchRecorder{}
+	dispatcher.failFirst.Store(true)
+	discover := ReservationFunc(func(_ context.Context, request ReservationRequest) (LeaseReceipt, error) {
+		expiry := time.Now().Add(time.Hour)
+		return LeaseReceipt{AgentName: request.AgentName, Target: request.Target, Requested: scope, Granted: scope,
+			ReservationIDs: []int{2211}, ExpiresAt: &expiry}, nil
+	})
+	if _, err := NewAtomicCoordinator(store, claimer, discover, dispatcher).Execute(t.Context(), req); !IsGuaranteedNoActuation(err) {
+		t.Fatalf("seed dispatch = %v", err)
+	}
+	unavailable := errors.New("cannot acquire reservation")
+	reserver := &reconcilingReservationRecorder{reserveErr: GuaranteeNoReservation(unavailable)}
+	retry, err := NewAtomicCoordinator(store, claimer, reserver, dispatcher).Execute(t.Context(), req)
+	if !errors.Is(err, unavailable) || retry.Sent {
+		t.Fatalf("failed reacquisition = %+v, %v", retry, err)
+	}
+
+	reopened, err := LoadStore(session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved := reopened.Get(req.BeadID)
+	if saved == nil || !reflect.DeepEqual(saved.ReservationRequested, scope) ||
+		len(saved.ReservationInputPaths) != 0 || len(saved.ReservationIDs) != 0 || len(saved.ReservedPaths) != 0 {
+		t.Fatalf("absent lease lost its requested scope or retained a grant: %+v", saved)
+	}
+	reserver.reserveErr = nil
+	result, err := NewAtomicCoordinator(reopened, claimer, reserver, dispatcher).Execute(t.Context(), req)
+	if err != nil || !result.Sent || !reflect.DeepEqual(result.Lease.Granted, scope) {
+		t.Fatalf("recovery did not reacquire the original scope: %+v, %v", result, err)
 	}
 }
 

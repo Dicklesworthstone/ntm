@@ -3196,6 +3196,10 @@ func TestRobotReservationReconciliationDistinguishesAbsentPartialAndReserved(t *
 	second := base
 	second.ID = 52
 	second.PathPattern = "internal/cli/**"
+	samePath := base
+	samePath.ID = 53
+	wrongProject := base
+	wrongProject.ProjectID++
 	missingExpiry := base
 	missingExpiry.ExpiresTS = agentmail.FlexTime{}
 	request := assignment.ReservationRequest{
@@ -3205,12 +3209,17 @@ func TestRobotReservationReconciliationDistinguishesAbsentPartialAndReserved(t *
 	for _, test := range []struct {
 		name         string
 		reservations []agentmail.FileReservation
+		savedIDs     []int
 		want         assignment.ReservationReconciliationState
 	}{
 		{name: "absent", want: assignment.ReservationReconciliationAbsent},
 		{name: "partial", reservations: []agentmail.FileReservation{base}, want: assignment.ReservationReconciliationUnknown},
+		{name: "wrong project", reservations: []agentmail.FileReservation{wrongProject}, want: assignment.ReservationReconciliationUnknown},
 		{name: "one missing expiry", reservations: []agentmail.FileReservation{missingExpiry, second}, want: assignment.ReservationReconciliationUnknown},
 		{name: "reserved", reservations: []agentmail.FileReservation{base, second}, want: assignment.ReservationReconciliationReserved},
+		{name: "distinct IDs on same path", savedIDs: []int{51, 52, 53}, reservations: []agentmail.FileReservation{samePath, second, base}, want: assignment.ReservationReconciliationReserved},
+		{name: "unknown extra ID on same path", savedIDs: []int{51, 52}, reservations: []agentmail.FileReservation{samePath, second, base}, want: assignment.ReservationReconciliationUnknown},
+		{name: "repeated ID", reservations: []agentmail.FileReservation{base, second, base}, want: assignment.ReservationReconciliationUnknown},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -3218,17 +3227,28 @@ func TestRobotReservationReconciliationDistinguishesAbsentPartialAndReserved(t *
 				client:     &fakeRobotReservationClient{reservations: test.reservations},
 				projectKey: "/project", projectID: 7,
 			}
-			got, err := runtime.ReconcileReservation(t.Context(), request, assignment.LeaseReceipt{})
+			got, err := runtime.ReconcileReservation(t.Context(), request, assignment.LeaseReceipt{ReservationIDs: test.savedIDs})
 			if err != nil {
 				t.Fatalf("ReconcileReservation: %v", err)
 			}
 			if got.State != test.want {
 				t.Fatalf("state = %q, want %q; lease=%+v", got.State, test.want, got.Lease)
 			}
+			if test.name == "wrong project" && (len(got.Lease.ReservationIDs) != 0 || len(got.Lease.Granted) != 0) {
+				t.Fatalf("wrong project seeded cleanup handles: %+v", got.Lease)
+			}
 			if test.name == "one missing expiry" && !reflect.DeepEqual(got.Lease.ReservationIDs, []int{51}) {
 				t.Fatalf("malformed reconciliation lost cleanup handle: %+v", got.Lease)
 			}
-			if test.want == assignment.ReservationReconciliationReserved && len(got.Lease.ReservationIDs) != 2 {
+			if test.name == "unknown extra ID on same path" && !reflect.DeepEqual(got.Lease.ReservationIDs, test.savedIDs) {
+				t.Fatalf("ambiguous read changed the saved ID set: %+v", got.Lease)
+			}
+			if test.name == "distinct IDs on same path" {
+				if !reflect.DeepEqual(got.Lease.ReservationIDs, []int{51, 52, 53}) ||
+					!reflect.DeepEqual(got.Lease.Granted, []string{"internal/cli/**", "internal/robot/**"}) {
+					t.Fatalf("lost lease handles or duplicated granted paths: %+v", got.Lease)
+				}
+			} else if test.want == assignment.ReservationReconciliationReserved && len(got.Lease.ReservationIDs) != 2 {
 				t.Fatalf("reserved lease = %+v", got.Lease)
 			}
 		})
