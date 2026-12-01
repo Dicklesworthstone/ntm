@@ -121,6 +121,9 @@ func TestBeadCloseQueueFreezesProjectAndSurvivesRequestCancellation(t *testing.T
 }
 
 func TestBeadClosePendingIdentityIsDurableBeforeAcceptance(t *testing.T) {
+	if runIsolatedServeTest(t) {
+		return
+	}
 	project, logPath := installCloseTestBR(t, "normal")
 	srv, _ := newJournalHTTPServer(t, filepath.Join(t.TempDir(), "state.db"))
 	defer srv.Stop()

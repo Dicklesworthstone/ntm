@@ -16,6 +16,7 @@ import (
 )
 
 func TestSwarmOpsOpenAPISchemaContracts(t *testing.T) {
+	t.Parallel()
 	spec, err := GenerateOpenAPISpecFromRouter("1.39.0-wave13", "http://127.0.0.1:7337")
 	if err != nil {
 		t.Fatalf("GenerateOpenAPISpecFromRouter: %v", err)
@@ -76,6 +77,7 @@ func TestSwarmOpsOpenAPISchemaContracts(t *testing.T) {
 }
 
 func TestSwarmOpsSummariesReviewQueueAndValidationREST(t *testing.T) {
+	t.Parallel()
 	projectDir := t.TempDir()
 	summariesDir := filepath.Join(projectDir, ".ntm", "summaries")
 	if err := os.MkdirAll(summariesDir, 0o755); err != nil {
@@ -201,6 +203,9 @@ func TestSwarmOpsSummariesReviewQueueAndValidationREST(t *testing.T) {
 }
 
 func TestWebhookOutboxRESTListAndArchive(t *testing.T) {
+	if runIsolatedServeTest(t) {
+		return
+	}
 	outboxDir := filepath.Join(t.TempDir(), "outbox")
 	t.Setenv("NTM_WEBHOOK_OUTBOX_DIR", outboxDir)
 	projectDir := t.TempDir()

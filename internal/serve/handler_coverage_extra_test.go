@@ -2641,6 +2641,9 @@ func TestApprovalEndToEnd(t *testing.T) {
 // ===========================================================================
 
 func TestHandleSafetyInstallV1(t *testing.T) {
+	if runIsolatedServeTest(t) {
+		return
+	}
 	srv, _ := setupTestServer(t)
 	t.Setenv("HOME", t.TempDir()) // never touch the developer's ~/.ntm or ~/.claude
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/safety/install",

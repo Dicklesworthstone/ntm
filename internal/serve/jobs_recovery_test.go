@@ -16,8 +16,11 @@ import (
 )
 
 func TestSwarmJobFailureRecoveryHTTP(t *testing.T) {
+	t.Parallel()
 	for _, failure := range []string{"returned error", "spawn error", "embedded error"} {
+		failure := failure
 		t.Run(failure, func(t *testing.T) {
+			t.Parallel()
 			srv := NewHermeticServer("test")
 			defer srv.Stop()
 			srv.spawnAgents = func(_ context.Context, opts robot.SpawnOptions) (*robot.SpawnOutput, error) {
@@ -48,6 +51,7 @@ func TestSwarmJobFailureRecoveryHTTP(t *testing.T) {
 }
 
 func TestSwarmJobLaunchControlsHTTP(t *testing.T) {
+	t.Parallel()
 	srv := NewHermeticServer("test")
 	defer srv.Stop()
 	options := make(chan robot.SpawnOptions, 1)
@@ -124,10 +128,13 @@ func TestSwarmJobLaunchControlsRejectInvalidInputHTTP(t *testing.T) {
 }
 
 func TestJobUnknownParametersFailClosedHTTP(t *testing.T) {
+	t.Parallel()
 	srv := NewHermeticServer("test")
-	defer srv.Stop()
+	t.Cleanup(srv.Stop)
 	for _, kind := range implementedJobTypes {
+		kind := kind
 		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
 			env := postJob(t, srv, fmt.Sprintf(`{"type":%q,"params":{"dry_rnu":true}}`, kind))
 			final := pollJobTerminal(t, srv, env.Job.ID)
 			if final.Job.Status != string(JobStatusFailed) || !strings.Contains(final.Job.Error, `unknown field "dry_rnu"`) {
@@ -138,6 +145,7 @@ func TestJobUnknownParametersFailClosedHTTP(t *testing.T) {
 }
 
 func TestDecodeJobParamsStrict(t *testing.T) {
+	t.Parallel()
 	type request struct {
 		DryRun    bool                   `json:"dry_run"`
 		Variables map[string]interface{} `json:"variables"`
@@ -184,6 +192,7 @@ func assertSpawnJobRecovery(t *testing.T, env jobEnvelope) {
 }
 
 func TestSwarmJobCancellationRecoveryHTTP(t *testing.T) {
+	t.Parallel()
 	srv := NewHermeticServer("test")
 	defer srv.Stop()
 	started := make(chan struct{})

@@ -90,6 +90,9 @@ func TestPersistenceWorkflowsOpenAPISchemaContracts(t *testing.T) {
 }
 
 func TestPersistenceWorkflowsRESTEndpointsEndToEnd(t *testing.T) {
+	if runIsolatedServeTest(t) {
+		return
+	}
 	homeDir := t.TempDir()
 	t.Setenv("HOME", homeDir)
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
@@ -642,6 +645,9 @@ func waitWorkflowStatusCondition(
 // GET /api/v1/workflows/{session}/status, advances live stages when
 // POST /api/v1/workflows/{session}/trigger is called, and completes cleanly.
 func TestWorkflowsRESTProductionTransportManualGateAndCompletion(t *testing.T) {
+	if runIsolatedServeTest(t) {
+		return
+	}
 	fx := setupWorkflowProductionTmuxFixture(t, "wf_prod_live")
 	repoDir := t.TempDir()
 	writeWorkflowFixtureTOML(t, repoDir, "prod-manual-flow.toml", `name = "prod-manual-flow"
@@ -787,6 +793,9 @@ label = "Ship release"
 //  4. Subsequent run with resume=true continues cleanly without resending the
 //     already-delivered stage prompt.
 func TestWorkflowsRESTStopCancelsActualRunningJobAndEnforcesProjectIdentity(t *testing.T) {
+	if runIsolatedServeTest(t) {
+		return
+	}
 	fx := setupWorkflowProductionTmuxFixture(t, "wf_stop_live")
 	projectA := t.TempDir()
 	projectB := t.TempDir()
@@ -911,6 +920,9 @@ label = "Complete build"
 // type="workflow_run" shares the exact same production engine, supports
 // dry_run validation, and cancels cleanly via DELETE /api/v1/jobs/{id}.
 func TestWorkflowsManagedJobsAPICancelAndDryRun(t *testing.T) {
+	if runIsolatedServeTest(t) {
+		return
+	}
 	fx := setupWorkflowProductionTmuxFixture(t, "wf_jobs_live")
 	repoDir := t.TempDir()
 	writeWorkflowFixtureTOML(t, repoDir, "jobs-flow.toml", `name = "jobs-flow"
@@ -1239,15 +1251,17 @@ label = "complete"
 		resp := client.handleAttentionSubscribeWithFeed(feed, WSMessage{
 			Data: map[string]interface{}{"since_cursor": int64(0)},
 		}, []string{"attention:ws_order_sess"})
+		defer client.cancelAttentionSubscription()
 		pubWG.Wait()
-		client.cancelAttentionSubscription()
 
 		if subscribed, _ := resp["subscribed"].(bool); !subscribed {
 			t.Fatalf("handleAttentionSubscribe failed: %+v", resp)
 		}
 		var prevSeq int64
 		count := 0
-		for {
+		deadline := time.NewTimer(2 * time.Second)
+		defer deadline.Stop()
+		for count < 25 {
 			select {
 			case raw := <-client.send:
 				var ev WSEvent
@@ -1265,7 +1279,7 @@ label = "complete"
 				}
 				prevSeq = ev.Seq
 				count++
-			default:
+			case <-deadline.C:
 				goto doneDrain
 			}
 		}
@@ -1277,6 +1291,9 @@ label = "complete"
 }
 
 func TestWorkflowsRESTRequestTimeoutPausesCheckpoint(t *testing.T) {
+	if runIsolatedServeTest(t) {
+		return
+	}
 	fx := setupWorkflowProductionTmuxFixture(t, "wf_timeout_sess")
 	repoDir := t.TempDir()
 	writeWorkflowFixtureTOML(t, repoDir, "timeout-flow.toml", `name = "timeout-flow"

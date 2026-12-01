@@ -389,14 +389,21 @@ func assertCheckpointScanLimitSourcesUnchanged(t *testing.T, snapshots map[strin
 }
 
 func TestCheckpointScanLimitRefusesExportAcrossWireForms(t *testing.T) {
-	var logs lockedBuffer
-	previous := log.Writer()
-	log.SetOutput(&logs)
-	t.Cleanup(func() { log.SetOutput(previous) })
+	if !isIsolatedServeTestChild() {
+		t.Parallel()
+	}
 	for _, mode := range []redaction.Mode{redaction.ModeRedact, redaction.ModeBlock} {
+		mode := mode
 		for _, aggregate := range []bool{false, true} {
+			aggregate := aggregate
 			t.Run(fmt.Sprintf("%s/aggregate=%t", mode, aggregate), func(t *testing.T) {
-				t.Parallel()
+				if runIsolatedServeTest(t) {
+					return
+				}
+				var logs lockedBuffer
+				previous := log.Writer()
+				log.SetOutput(&logs)
+				t.Cleanup(func() { log.SetOutput(previous) })
 				cfg := serveScanLimitConfig(mode)
 				cp, storage, snapshots := checkpointScanLimitFixture(t, cfg, aggregate)
 				s := newWiringTestServer(t, &RedactionConfig{Enabled: true, Config: cfg})
@@ -416,14 +423,21 @@ func TestCheckpointScanLimitRefusesExportAcrossWireForms(t *testing.T) {
 }
 
 func TestCheckpointScanLimitRefusesImportBeforeOverwriteAndCanRetry(t *testing.T) {
-	var logs lockedBuffer
-	previous := log.Writer()
-	log.SetOutput(&logs)
-	t.Cleanup(func() { log.SetOutput(previous) })
+	if !isIsolatedServeTestChild() {
+		t.Parallel()
+	}
 	for _, mode := range []redaction.Mode{redaction.ModeRedact, redaction.ModeBlock} {
+		mode := mode
 		for _, aggregate := range []bool{false, true} {
+			aggregate := aggregate
 			t.Run(fmt.Sprintf("%s/aggregate=%t", mode, aggregate), func(t *testing.T) {
-				t.Parallel()
+				if runIsolatedServeTest(t) {
+					return
+				}
+				var logs lockedBuffer
+				previous := log.Writer()
+				log.SetOutput(&logs)
+				t.Cleanup(func() { log.SetOutput(previous) })
 				cfg := serveScanLimitConfig(mode)
 				cp, storage, snapshots := checkpointScanLimitFixture(t, cfg, aggregate)
 				old := *cp
@@ -526,14 +540,21 @@ func TestCheckpointScanLimitRefusesImportBeforeOverwriteAndCanRetry(t *testing.T
 }
 
 func TestCheckpointImportPublicationOutcomeIsRetained(t *testing.T) {
-	var logs lockedBuffer
-	originalLogOutput := log.Writer()
-	log.SetOutput(&logs)
-	t.Cleanup(func() { log.SetOutput(originalLogOutput) })
+	if !isIsolatedServeTestChild() {
+		t.Parallel()
+	}
 	for _, mode := range []redaction.Mode{redaction.ModeRedact, redaction.ModeBlock, redaction.ModeOff} {
+		mode := mode
 		for _, published := range []bool{true, false} {
+			published := published
 			t.Run(fmt.Sprintf("%s/published=%t", mode, published), func(t *testing.T) {
-				t.Parallel()
+				if runIsolatedServeTest(t) {
+					return
+				}
+				var logs lockedBuffer
+				originalLogOutput := log.Writer()
+				log.SetOutput(&logs)
+				t.Cleanup(func() { log.SetOutput(originalLogOutput) })
 				cp, storage, _ := checkpointDisclosureFixture(t, "clean")
 				archivePath := filepath.Join(t.TempDir(), "source.zip")
 				if _, err := storage.Export(cp.SessionName, cp.ID, archivePath, checkpoint.ExportOptions{Format: checkpoint.FormatZip}); err != nil {
@@ -816,6 +837,9 @@ func checkpointRestoreRequest(ctx context.Context, cp *checkpoint.Checkpoint, bo
 }
 
 func TestRestoreCheckpointHTTP_TargetSessionPreservesSource(t *testing.T) {
+	if runIsolatedServeTest(t) {
+		return
+	}
 	cp, logPath := restoreCheckpointHTTPFixture(t, 1)
 	req := checkpointRestoreRequest(context.Background(), cp, `{"target_session":"restore-copy","skip_git_check":true}`)
 	rec := httptest.NewRecorder()
@@ -844,6 +868,9 @@ func TestRestoreCheckpointHTTP_TargetSessionPreservesSource(t *testing.T) {
 }
 
 func TestRestoreCheckpointHTTP_CancellationRetainsPartialProgress(t *testing.T) {
+	if runIsolatedServeTest(t) {
+		return
+	}
 	cp, logPath := restoreCheckpointHTTPFixture(t, 2)
 	t.Setenv("NTM_JOB_RESTORE_BLOCK", "split-window")
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1280,6 +1307,9 @@ func TestHandleExportCheckpointValidatesSessionName(t *testing.T) {
 }
 
 func TestCheckpointRestoreAndImportConfinement(t *testing.T) {
+	if runIsolatedServeTest(t) {
+		return
+	}
 	cp, logPath := restoreCheckpointHTTPFixture(t, 1)
 	outside := t.TempDir()
 
@@ -1324,8 +1354,15 @@ func TestCheckpointRestoreAndImportConfinement(t *testing.T) {
 }
 
 func TestCheckpointPaneDirectoriesCannotEscapeRESTProject(t *testing.T) {
+	if !isIsolatedServeTestChild() {
+		t.Parallel()
+	}
 	for _, symlink := range []bool{false, true} {
+		symlink := symlink
 		t.Run(fmt.Sprintf("symlink=%v", symlink), func(t *testing.T) {
+			if runIsolatedServeTest(t) {
+				return
+			}
 			cp, logPath := restoreCheckpointHTTPFixture(t, 2)
 			outside := t.TempDir()
 			paneDirectory := outside

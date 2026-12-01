@@ -3,6 +3,7 @@ package serve
 import (
 	"fmt"
 	"net/http"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -443,7 +444,11 @@ func (s *Server) handleConfigValidatePostV1(w http.ResponseWriter, r *http.Reque
 // handlePluginsListV1 handles GET /api/v1/plugins.
 func (s *Server) handlePluginsListV1(w http.ResponseWriter, r *http.Request) {
 	reqID := requestIDFromContext(r.Context())
-	out, err := robot.GetPlugins(robot.PluginsOptions{})
+	opts := robot.PluginsOptions{}
+	if mainCfg := strings.TrimSpace(s.mainConfigPath); mainCfg != "" {
+		opts.ConfigDir = filepath.Dir(mainCfg)
+	}
+	out, err := robot.GetPlugins(opts)
 	if err != nil {
 		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, err.Error(), nil, reqID)
 		return

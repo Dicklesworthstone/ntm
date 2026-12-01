@@ -63,14 +63,25 @@ func assertRequestScanLimit(t *testing.T, rec *httptest.ResponseRecorder, source
 }
 
 func TestRedactionScanLimitRefusesApprovalBeforeStorage(t *testing.T) {
-	padding := strings.Repeat("~", redaction.DefaultScanLimits().MaxCandidates+1)
+	if !isIsolatedServeTestChild() {
+		t.Parallel()
+	}
+	var padding string
+	if isIsolatedServeTestChild() {
+		padding = strings.Repeat("~", redaction.DefaultScanLimits().MaxCandidates+1)
+	}
 	for _, mode := range []redaction.Mode{redaction.ModeRedact, redaction.ModeBlock} {
+		mode := mode
 		for _, suffix := range []string{"", " " + wiringFakeSecret} {
+			suffix := suffix
 			name := "allowed candidates only"
 			if suffix != "" {
 				name = "late credential"
 			}
 			t.Run(string(mode)+"/"+name, func(t *testing.T) {
+				if runIsolatedServeTest(t) {
+					return
+				}
 				t.Setenv("HOME", t.TempDir())
 				cfg := serveScanLimitConfig(mode)
 				body := ApprovalRequestRequest{Action: "echo ordinary", Resource: "target", Reason: padding + suffix}
@@ -217,9 +228,19 @@ func TestRedactionScanLimitOmitsCachedLocationWithoutRepeatingOperation(t *testi
 }
 
 func TestRedactionScanLimitWithholdsStreamingFrames(t *testing.T) {
-	padding := strings.Repeat("~", redaction.DefaultScanLimits().MaxCandidates+1)
+	if !isIsolatedServeTestChild() {
+		t.Parallel()
+	}
+	var padding string
+	if isIsolatedServeTestChild() {
+		padding = strings.Repeat("~", redaction.DefaultScanLimits().MaxCandidates+1)
+	}
 	for _, mode := range []redaction.Mode{redaction.ModeRedact, redaction.ModeBlock} {
+		mode := mode
 		t.Run(string(mode), func(t *testing.T) {
+			if runIsolatedServeTest(t) {
+				return
+			}
 			cfg := serveScanLimitConfig(mode)
 			payload := map[string]string{"description": padding, "api_token": wiringFakeSecret}
 			encoded, err := json.Marshal(payload)
@@ -612,6 +633,9 @@ func TestRedactionRouterRefusesDecodedPolicyBeforeCreatingDestination(t *testing
 }
 
 func TestRedactionRouterDecodedPolicyPermittedModes(t *testing.T) {
+	if !isIsolatedServeTestChild() {
+		t.Parallel()
+	}
 	cases := []struct {
 		name string
 		cfg  redaction.Config
@@ -622,7 +646,11 @@ func TestRedactionRouterDecodedPolicyPermittedModes(t *testing.T) {
 		{"block with decoded allowlist", redaction.Config{Mode: redaction.ModeBlock, Allowlist: []string{"^" + regexp.QuoteMeta(wiringFakeSecret) + "$"}}},
 	}
 	for _, tc := range cases {
+		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
+			if runIsolatedServeTest(t) {
+				return
+			}
 			home := t.TempDir()
 			t.Setenv("HOME", home)
 			t.Setenv("USERPROFILE", home)
@@ -696,20 +724,31 @@ func TestRedactionRouterDecodedPolicyParseFailure(t *testing.T) {
 }
 
 func TestRedactionRouterDecodedPolicyInspectionLimit(t *testing.T) {
-	const sentinel = "SYNTHETIC-PRIVATE!"
-	decodedValue := strings.Repeat(sentinel, redaction.DefaultScanLimits().MaxCandidates+1)
-	content := "version: 1\nblocked:\n  - pattern: danger\n    reason: !!binary " +
-		base64.StdEncoding.EncodeToString([]byte(decodedValue)) + "\n"
-	decoded, err := policy.DecodeYAML([]byte(content))
-	if err != nil || len(decoded.Blocked) != 1 || decoded.Blocked[0].Reason != decodedValue {
-		t.Fatal("binary fixture did not decode to the full dense custom-pattern subject")
+	if !isIsolatedServeTestChild() {
+		t.Parallel()
 	}
-	decodedJSON, err := json.Marshal(decoded)
-	if err != nil {
-		t.Fatal(err)
+	const sentinel = "SYNTHETIC-PRIVATE!"
+	var content string
+	var decodedJSON []byte
+	if isIsolatedServeTestChild() {
+		decodedValue := strings.Repeat(sentinel, redaction.DefaultScanLimits().MaxCandidates+1)
+		content = "version: 1\nblocked:\n  - pattern: danger\n    reason: !!binary " +
+			base64.StdEncoding.EncodeToString([]byte(decodedValue)) + "\n"
+		decoded, err := policy.DecodeYAML([]byte(content))
+		if err != nil || len(decoded.Blocked) != 1 || decoded.Blocked[0].Reason != decodedValue {
+			t.Fatal("binary fixture did not decode to the full dense custom-pattern subject")
+		}
+		decodedJSON, err = json.Marshal(decoded)
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 	for _, mode := range []redaction.Mode{redaction.ModeRedact, redaction.ModeBlock} {
+		mode := mode
 		t.Run(string(mode), func(t *testing.T) {
+			if runIsolatedServeTest(t) {
+				return
+			}
 			home := t.TempDir()
 			t.Setenv("HOME", home)
 			t.Setenv("USERPROFILE", home)
@@ -877,13 +916,21 @@ func wiringReadAuditRecord(t *testing.T, audit *AuditStore, path string) (AuditR
 // surrounding admission. The actual handlers retain their original inputs;
 // only observations and the server's correlation ID may be made safe.
 func TestRedactionRouterProtectsRejectedRequestMetadata(t *testing.T) {
+	if !isIsolatedServeTestChild() {
+		t.Parallel()
+	}
 	requestSecret := "ghp_" + strings.Repeat("A", 36)
 	pathSecret := "ghp_" + strings.Repeat("B", 36)
 	querySecret := "ghp_" + strings.Repeat("C", 36)
 	const customSecret = "NTM_META_CREDENTIAL_SYNTHETIC12345"
 	for _, mode := range []redaction.Mode{redaction.ModeRedact, redaction.ModeBlock} {
+		mode := mode
 		for _, kind := range []string{"approval", "agent path", "configured metadata", "truncated request id"} {
+			kind := kind
 			t.Run(string(mode)+"/"+kind, func(t *testing.T) {
+				if runIsolatedServeTest(t) {
+					return
+				}
 				t.Setenv("HOME", t.TempDir())
 				s, store := setupTestServer(t)
 				cfg := redaction.Config{Mode: mode}
@@ -1012,6 +1059,9 @@ func TestRedactionRouterProtectsMetadataBeforeAdmission(t *testing.T) {
 }
 
 func TestRedactionRouterMetadataPolicyPreservesPermittedValues(t *testing.T) {
+	if !isIsolatedServeTestChild() {
+		t.Parallel()
+	}
 	secret := "ghp_" + strings.Repeat("E", 36)
 	tests := []struct {
 		name, id string
@@ -1029,7 +1079,11 @@ func TestRedactionRouterMetadataPolicyPreservesPermittedValues(t *testing.T) {
 		{"category disabled block", secret, true, redaction.Config{Mode: redaction.ModeBlock, DisabledCategories: []redaction.Category{redaction.CategoryGitHubToken}}},
 	}
 	for _, tt := range tests {
+		tt := tt
 		t.Run(tt.name, func(t *testing.T) {
+			if runIsolatedServeTest(t) {
+				return
+			}
 			t.Setenv("HOME", t.TempDir())
 			s, store := setupTestServer(t)
 			s.redactionCfg = &RedactionConfig{Enabled: tt.enabled, Config: tt.cfg}

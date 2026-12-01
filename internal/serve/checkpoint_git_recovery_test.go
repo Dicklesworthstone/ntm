@@ -159,6 +159,7 @@ func TestCheckpointAPIIncludeUntrackedRoundTrip(t *testing.T) {
 }
 
 func TestCheckpointAPIRejectsIncompatibleCaptureBeforeSessionLookup(t *testing.T) {
+	t.Parallel()
 	w := recoveryAPIRequest(t, &Server{}, "absent-session", `{"capture_git":false,"include_untracked":true}`, true)
 	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "include_untracked requires capture_git") {
 		t.Fatalf("incompatible options were not rejected first: HTTP %d: %s", w.Code, w.Body.String())
@@ -166,6 +167,9 @@ func TestCheckpointAPIRejectsIncompatibleCaptureBeforeSessionLookup(t *testing.T
 }
 
 func TestCheckpointAPIRollbackCorruptionFailsBeforeMutation(t *testing.T) {
+	if runIsolatedServeTest(t) {
+		return
+	}
 	root, commit := recoveryAPIRepo(t)
 	cp := recoveryAPICheckpoint(t, root, commit)
 	storage := checkpoint.NewStorage()
@@ -183,6 +187,9 @@ func TestCheckpointAPIRollbackCorruptionFailsBeforeMutation(t *testing.T) {
 }
 
 func TestCheckpointAPIRollbackApplyFailureIsNotSuccess(t *testing.T) {
+	if runIsolatedServeTest(t) {
+		return
+	}
 	root, commit := recoveryAPIRepo(t)
 	cp := recoveryAPICheckpoint(t, root, commit)
 	// A concurrent writer after preflight is modeled by a real checkout hook.
@@ -200,6 +207,9 @@ func TestCheckpointAPIRollbackApplyFailureIsNotSuccess(t *testing.T) {
 }
 
 func TestCheckpointAPIRollbackCannotEscapeSubdirectoryProject(t *testing.T) {
+	if runIsolatedServeTest(t) {
+		return
+	}
 	root, commit := recoveryAPIRepo(t)
 	cp := recoveryAPICheckpoint(t, root, commit)
 	cp.WorkingDir = filepath.Join(root, "sub")

@@ -17,6 +17,9 @@ import (
 )
 
 func TestEnsembleHTTPForceRecoversOnlySavedOutputsAfterRefreshFailure(t *testing.T) {
+	if !isIsolatedServeTestChild() {
+		t.Parallel()
+	}
 	for _, tc := range []struct {
 		name            string
 		force           bool
@@ -32,7 +35,11 @@ func TestEnsembleHTTPForceRecoversOnlySavedOutputsAfterRefreshFailure(t *testing
 		{name: "force canceled", force: true, contextError: context.Canceled},
 		{name: "force deadline", force: true, contextError: context.DeadlineExceeded},
 	} {
+		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
+			if runIsolatedServeTest(t) {
+				return
+			}
 			session, dir := setupStandaloneHTTPSynthesis(t, standaloneHTTPModeOutput)
 			state, err := ensemble.LoadSession(session)
 			if err != nil {

@@ -665,8 +665,24 @@ func (s *Server) handleRunScan(w http.ResponseWriter, r *http.Request) {
 
 	slog.Info("starting scan", "request_id", reqID, "scan_id", scanID, "path", path)
 
-	// Start scan in background
-	go s.runScanAsync(scan, opts)
+	// Start scan in background under the server's tracked detached task group so
+	// Stop()/Start() exit cleanly cancel and drain active scans.
+	if s.bgObservers != nil {
+		if !s.bgObservers.start(func(_ context.Context) {
+			s.runScanAsync(scan, opts)
+		}) {
+			now := time.Now()
+			scannerStore.UpdateScan(scan.ID, func(sr *ScanRecord) {
+				sr.State = ScanStateFailed
+				sr.Error = "server is shutting down"
+				sr.CompletedAt = &now
+			})
+			writeErrorResponse(w, http.StatusServiceUnavailable, ErrCodeServiceUnavail, "server is shutting down", nil, reqID)
+			return
+		}
+	} else {
+		go s.runScanAsync(scan, opts)
+	}
 
 	// Publish event
 	s.publishScannerEvent("scanner.started", map[string]interface{}{
@@ -720,6 +736,21 @@ func (s *Server) runScanAsync(scan *ScanRecord, opts ScanOptionsRequest) {
 	scannerStore.UpdateScan(scan.ID, func(sr *ScanRecord) {
 		sr.State = ScanStateRunning
 	})
+
+	if shutdownCh := s.shutdownChan(); shutdownCh != nil {
+		select {
+		case <-shutdownCh:
+			now := time.Now()
+			scannerStore.UpdateScan(scan.ID, func(sr *ScanRecord) {
+				sr.State = ScanStateFailed
+				sr.Error = context.Canceled.Error()
+				sr.CompletedAt = &now
+			})
+			completed = true
+			return
+		default:
+		}
+	}
 
 	// Create scanner (retaining effective project scanner config for defaults)
 	scanCfg := s.projectScannerConfig(scan.Path)

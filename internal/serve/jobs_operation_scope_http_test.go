@@ -80,6 +80,7 @@ func TestJobOperationHTTPProjectScopeAcrossRestart(t *testing.T) {
 }
 
 func TestJobHTTPProjectScopeTransportReplayCannotHideOperationConflict(t *testing.T) {
+	t.Parallel()
 	srv, _ := newJournalHTTPServer(t, filepath.Join(t.TempDir(), "state.db"))
 	projectA, projectB := t.TempDir(), t.TempDir()
 	jobScopeHTTPPatchProject(t, srv, projectA)

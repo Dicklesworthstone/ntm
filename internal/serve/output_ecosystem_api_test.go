@@ -17,6 +17,7 @@ import (
 )
 
 func TestOutputEcosystemOpenAPISchemaContracts(t *testing.T) {
+	t.Parallel()
 	spec, err := GenerateOpenAPISpecFromRouter("1.39.0-wave16", "http://127.0.0.1:7337")
 	if err != nil {
 		t.Fatalf("GenerateOpenAPISpecFromRouter: %v", err)

@@ -217,12 +217,13 @@ func (s *Server) registerEnsembleRoutes(r chi.Router) {
 }
 
 func (s *Server) loadEnsembleConfig(projectDir string) *config.Config {
+	mainConfigPath := strings.TrimSpace(s.mainConfigPath)
 	if strings.TrimSpace(projectDir) != "" {
-		if merged, err := config.LoadMerged(projectDir, ""); err == nil && merged != nil {
+		if merged, err := config.LoadMerged(projectDir, mainConfigPath); err == nil && merged != nil {
 			return merged
 		}
 	}
-	if loaded, err := config.Load(""); err == nil && loaded != nil {
+	if loaded, err := config.Load(mainConfigPath); err == nil && loaded != nil {
 		return loaded
 	}
 	return config.Default()
@@ -560,7 +561,7 @@ func (s *Server) executeEnsembleSpawn(ctx context.Context, req EnsembleSpawnRequ
 				status:  http.StatusForbidden,
 				code:    ErrCodeForbidden,
 				message: err.Error(),
-				cause:   errInvalidJobRequest,
+				cause:   errProjectDirOverrideForbidden,
 			}
 		}
 	}
@@ -644,7 +645,7 @@ func (s *Server) handleEnsembleSpawnV1(w http.ResponseWriter, r *http.Request) {
 	}
 
 	payload, err := s.executeEnsembleSpawn(r.Context(), req)
-	if !errors.Is(err, errInvalidJobRequest) {
+	if !errors.Is(err, errInvalidJobRequest) && !errors.Is(err, errProjectDirOverrideForbidden) {
 		if session := strings.TrimSpace(req.Session); session != "" {
 			SetAuditSession(r, session, "", "")
 			SetAuditResource(r, "ensemble", session)

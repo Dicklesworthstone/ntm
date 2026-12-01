@@ -12,6 +12,7 @@ import (
 )
 
 func TestOrchestrationAndSessionLifecycleOpenAPIReflection(t *testing.T) {
+	t.Parallel()
 	spec, err := GenerateOpenAPISpecFromRouter("dev", DefaultOpenAPIServerURL)
 	if err != nil {
 		t.Fatalf("GenerateOpenAPISpecFromRouter failed: %v", err)

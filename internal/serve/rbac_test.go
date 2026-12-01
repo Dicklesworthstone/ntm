@@ -699,6 +699,16 @@ func TestAuthorizeProjectDirOverride_ConfinesNonAdminCallers(t *testing.T) {
 		t.Fatalf("operator targeting child inside ProjectDir got 403 Forbidden: %s", rec.Body.String())
 	}
 
+	// Non-admin POST /api/v1/mail/contacts/request targeting foreign to_project must be rejected with 403.
+	contactRec := doOp(http.MethodPost, "/api/v1/mail/contacts/request", `{"from_agent":"BlueLake","to_agent":"GreenCastle","to_project":`+jsonQuoteString(t, foreignDir)+`}`)
+	if contactRec.Code != http.StatusForbidden {
+		t.Fatalf("operator mail contact request to foreign to_project got %d, want 403 (body=%s)", contactRec.Code, contactRec.Body.String())
+	}
+	contactRelRec := doOp(http.MethodPost, "/api/v1/mail/contacts/request", `{"from_agent":"BlueLake","to_agent":"GreenCastle","to_project":"foreign-slug"}`)
+	if contactRelRec.Code != http.StatusForbidden {
+		t.Fatalf("operator mail contact request to non-absolute foreign to_project got %d, want 403 (body=%s)", contactRelRec.Code, contactRelRec.Body.String())
+	}
+
 	// Non-admin ensemble_spawn job carrying shared operation_id (no foreign project_dir)
 	// must NOT be rejected with 400 unknown field "operation_id" during authorization.
 	opIDRec := doOp(http.MethodPost, "/api/v1/jobs", `{"type":"ensemble_spawn","params":{"operation_id":"op-rbac-ens-1","session":"ens","question":"q","preset":"project-diagnosis"}}`)
@@ -786,5 +796,13 @@ func TestHandleRobotSnapshotAndActivityQueryParams(t *testing.T) {
 	srv.handleRobotSnapshotV1(noStoreRec, noStoreReq)
 	if noStoreRec.Code != http.StatusNotImplemented {
 		t.Fatalf("GET /robot/snapshot?since=valid without store status = %d, want 501 (body=%s)", noStoreRec.Code, noStoreRec.Body.String())
+	}
+
+	// Nonexistent session on /robot/activity must map robot error to non-200 (404), never HTTP 200.
+	actReq := httptest.NewRequest(http.MethodGet, "/api/v1/robot/activity?session=definitely-nonexistent-session-xyz", nil)
+	actRec := httptest.NewRecorder()
+	srv.handleRobotActivityV1(actRec, actReq)
+	if actRec.Code == http.StatusOK {
+		t.Fatalf("GET /robot/activity for missing session returned HTTP 200, want non-200 error (body=%s)", actRec.Body.String())
 	}
 }

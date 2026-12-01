@@ -13,6 +13,9 @@ import (
 )
 
 func TestCheckpointJobRestoresIntoAnotherSession(t *testing.T) {
+	if runIsolatedServeTest(t) {
+		return
+	}
 	t.Setenv("HOME", t.TempDir())
 	dir := t.TempDir()
 	log := filepath.Join(dir, "calls")
@@ -61,6 +64,7 @@ esac
 }
 
 func TestCheckpointJobRejectsInvalidTargetBeforeLoading(t *testing.T) {
+	t.Parallel()
 	result, err := (&Server{}).jobCheckpointRestore(context.Background(), map[string]interface{}{
 		"session": "source", "checkpoint_id": "does-not-exist", "target_session": "bad:name",
 	})

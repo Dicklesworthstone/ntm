@@ -187,6 +187,7 @@ func TestHandleScannerStatus_NilScannerStore(t *testing.T) {
 }
 
 func TestHandleMetricsExportV1_FormatsAndValidation(t *testing.T) {
+	t.Parallel()
 	srv, store := setupTestServer(t)
 	createTestSessionForServe(t, store, "rest-export-sess")
 

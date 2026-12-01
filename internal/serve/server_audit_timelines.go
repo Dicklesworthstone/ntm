@@ -13,6 +13,7 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/audit"
 	"github.com/Dicklesworthstone/ntm/internal/bundle"
 	"github.com/Dicklesworthstone/ntm/internal/config"
+	"github.com/Dicklesworthstone/ntm/internal/redaction"
 	"github.com/Dicklesworthstone/ntm/internal/robot"
 	"github.com/Dicklesworthstone/ntm/internal/state"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
@@ -670,12 +671,9 @@ func (s *Server) handleCreateSupportBundleV1(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	// Enforce disclosure-safe redaction over HTTP: never emit unredacted archives.
 	redactMode := strings.ToLower(strings.TrimSpace(req.RedactMode))
 	switch redactMode {
-	case "":
-		redactMode = "redact"
-	case "redact", "block":
+	case "", "redact", "block":
 	default:
 		writeErrorResponse(w, http.StatusBadRequest, ErrCodeBadRequest, "redact_mode over HTTP must be redact or block", nil, reqID)
 		return
@@ -705,8 +703,12 @@ func (s *Server) handleCreateSupportBundleV1(w http.ResponseWriter, r *http.Requ
 	}
 	loadConfig := s.recoveryConfig
 	if loadConfig == nil {
+		configPath := strings.TrimSpace(s.mainConfigPath)
+		if configPath == "" {
+			configPath = config.DefaultPath()
+		}
 		loadConfig = func(project string) (*config.Config, error) {
-			return config.LoadAssignmentPolicyStrict(project, config.DefaultPath(), false)
+			return config.LoadAssignmentPolicyStrict(project, configPath, false)
 		}
 	}
 	effective, err := loadConfig(s.projectDirSnapshot())
@@ -715,17 +717,50 @@ func (s *Server) handleCreateSupportBundleV1(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
+	// Enforce disclosure-safe redaction over HTTP: never emit unredacted
+	// archives, preserve server custom redaction rules (ExtraPatterns,
+	// Allowlist, DisabledCategories), and never permit downgrading server
+	// redaction.mode = "block" to "redact".
+	reqRedactionCfg := s.requestRedactionConfig(r)
+	effectiveRedactionCfg := effective.Redaction.ToRedactionLibConfig()
+	bundleRedactionCfg := reqRedactionCfg
+	if bundleRedactionCfg.Mode == "" || bundleRedactionCfg.Mode == redaction.ModeOff {
+		bundleRedactionCfg = effectiveRedactionCfg
+	}
+	requireBlock := reqRedactionCfg.Mode == redaction.ModeBlock || effectiveRedactionCfg.Mode == redaction.ModeBlock
+
+	switch redactMode {
+	case "":
+		if requireBlock {
+			redactMode = "block"
+		} else {
+			redactMode = "redact"
+		}
+	case "redact":
+		if requireBlock {
+			writeErrorResponse(w, http.StatusForbidden, ErrCodeForbidden, "server redaction policy requires redact_mode=block", nil, reqID)
+			return
+		}
+	case "block":
+	}
+	if redactMode == "block" {
+		bundleRedactionCfg.Mode = redaction.ModeBlock
+	} else {
+		bundleRedactionCfg.Mode = redaction.ModeRedact
+	}
+
 	bundleOut, archiveBytes, err := robot.GenerateSupportBundleArchive(
 		robot.SupportBundleOptions{
-			Session:     session,
-			Format:      string(archiveFormat),
-			Since:       strings.TrimSpace(req.Since),
-			Lines:       lines,
-			MaxSizeMB:   maxSizeMB,
-			RedactMode:  redactMode,
-			AllSessions: session == "",
-			NTMVersion:  version,
-			Encryption:  &effective.Encryption,
+			Session:         session,
+			Format:          string(archiveFormat),
+			Since:           strings.TrimSpace(req.Since),
+			Lines:           lines,
+			MaxSizeMB:       maxSizeMB,
+			RedactMode:      redactMode,
+			RedactionConfig: &bundleRedactionCfg,
+			AllSessions:     session == "",
+			NTMVersion:      version,
+			Encryption:      &effective.Encryption,
 		},
 		maxServeSupportBundleReadBytes,
 	)

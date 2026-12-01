@@ -69,6 +69,7 @@ func TestReconnectContract_CursorExpirySignalsResetWithSequenceContext(t *testin
 }
 
 func TestReconnectContract_NoDuplicateEventsAcrossDisconnect(t *testing.T) {
+	t.Parallel()
 	db, cleanup := setupTestDB(t)
 	defer cleanup()
 
@@ -132,6 +133,7 @@ func TestReconnectContract_NoDuplicateEventsAcrossDisconnect(t *testing.T) {
 }
 
 func TestReconnectContract_BufferToDatabaseFallbackIsTransparent(t *testing.T) {
+	t.Parallel()
 	db, cleanup := setupTestDB(t)
 	defer cleanup()
 
@@ -181,6 +183,7 @@ func TestReconnectContract_BufferToDatabaseFallbackIsTransparent(t *testing.T) {
 }
 
 func TestReconnectContract_SlowConsumerDropEnvelopeShape(t *testing.T) {
+	t.Parallel()
 	db, cleanup := setupTestDB(t)
 	defer cleanup()
 

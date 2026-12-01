@@ -141,6 +141,9 @@ func savedRestoreHTTPRequest(t *testing.T, srv *Server, body, key string, ctx co
 }
 
 func TestSavedSessionRestoreHTTPModesAndReplay(t *testing.T) {
+	if !isIsolatedServeTestChild() {
+		t.Parallel()
+	}
 	cases := []struct {
 		name string
 		body string
@@ -153,7 +156,11 @@ func TestSavedSessionRestoreHTTPModesAndReplay(t *testing.T) {
 		{"legacy launch resumes natively", `{"target_name":"restored","launch":true,"native":true}`, "resume"},
 	}
 	for _, tc := range cases {
+		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
+			if runIsolatedServeTest(t) {
+				return
+			}
 			dir, snapshot := savedRestoreHTTPFixture(t)
 			if _, err := session.Save(snapshot, session.SaveOptions{Name: "recovery"}); err != nil {
 				t.Fatal(err)
@@ -203,8 +210,15 @@ func TestSavedSessionRestoreHTTPModesAndReplay(t *testing.T) {
 }
 
 func TestSavedSessionRestoreHTTPLegacyTargetName(t *testing.T) {
+	if !isIsolatedServeTestChild() {
+		t.Parallel()
+	}
 	for _, model := range []string{"", "saved-model"} {
+		model := model
 		t.Run("model="+model, func(t *testing.T) {
+			if runIsolatedServeTest(t) {
+				return
+			}
 			dir, snapshot := savedRestoreHTTPFixture(t)
 			snapshot.Panes[0].Command = ""
 			snapshot.Panes[0].Model = model
@@ -306,6 +320,9 @@ func TestSavedSessionRestoreHTTPRefusalsPreserveLiveSession(t *testing.T) {
 }
 
 func TestSavedSessionRestoreHTTPPartialFailureIsRetained(t *testing.T) {
+	if runIsolatedServeTest(t) {
+		return
+	}
 	dir, snapshot := savedRestoreHTTPFixture(t)
 	t.Setenv("NTM_RESTORE_FAIL_SEND", "1")
 	if _, err := session.Save(snapshot, session.SaveOptions{Name: "recovery"}); err != nil {
@@ -344,6 +361,9 @@ func TestSavedSessionRestoreHTTPPartialFailureIsRetained(t *testing.T) {
 }
 
 func TestSavedSessionRestoreHTTPFencesPaneReplacementRace(t *testing.T) {
+	if runIsolatedServeTest(t) {
+		return
+	}
 	dir, snapshot := savedRestoreHTTPFixture(t)
 	snapshot.Agents = session.AgentConfig{Codex: 2}
 	snapshot.Panes = []session.PaneState{

@@ -451,6 +451,9 @@ func TestSessionAgentsEndpoints_ReportLiveAgentsWithProjectedState(t *testing.T)
 // A wedged tmux server must neither hang the poll nor blank the roster: the
 // pane listing is bounded, and fresh projection rows stand in for it.
 func TestSessionAgentsEndpoints_FallBackToProjectionWhenTmuxHangs(t *testing.T) {
+	if runIsolatedServeTest(t) {
+		return
+	}
 	srv, store := setupTestServer(t)
 	isolateAgentRegistry(t, srv)
 	srv.liveSessionsTimeout = 35 * time.Millisecond
@@ -498,6 +501,9 @@ func TestSessionAgentsEndpoints_FallBackToProjectionWhenTmuxHangs(t *testing.T) 
 // whatever an unexpired projection row still says. A session the store
 // records is reported empty; any other session is not found.
 func TestSessionAgentsEndpoints_SessionNotRunning(t *testing.T) {
+	if runIsolatedServeTest(t) {
+		return
+	}
 	srv, store := setupTestServer(t)
 	isolateAgentRegistry(t, srv)
 	installFakeListPanesTmux(t, fakeTmuxNoSession)

@@ -14,6 +14,7 @@ import (
 )
 
 func TestAnalyticsOpenAPIReflection(t *testing.T) {
+	t.Parallel()
 	spec, err := GenerateOpenAPISpecFromRouter("dev", "http://127.0.0.1:7337")
 	if err != nil {
 		t.Fatalf("GenerateOpenAPISpecFromRouter: %v", err)

@@ -677,7 +677,6 @@ type ServerConfigPatchRequest struct {
 type ServerConfigPatchEnvelopeResponse struct {
 	APIResponse
 	Updated bool           `json:"updated"`
-	Reset   bool           `json:"reset,omitempty"`
 	Config  map[string]any `json:"config"`
 }
 
@@ -1159,6 +1158,34 @@ var servedRouteSchemasByHandler = map[string]routeSchemaSpec{
 			{Name: "session", Type: "string", Description: "Session name to inspect."},
 			{Name: "panes", Type: "string", Description: "Optional comma-separated pane selectors or indices to filter."},
 			{Name: "agent_type", Type: "string", Description: "Optional comma-separated agent types to filter (alias: type)."},
+		},
+	},
+	"handleRobotDigestV1": {
+		QueryParams: []routeQueryParam{
+			{Name: "cursor", Type: "integer", Description: "Replay attention events strictly after this cursor (alias: since_cursor)."},
+			{Name: "since_cursor", Type: "integer", Description: "Alias for cursor."},
+			{Name: "session", Type: "string", Description: "Optional session name filter."},
+			{Name: "profile", Type: "string", Description: "Optional attention routing profile (e.g. operator, minimal, debug)."},
+			{Name: "action_required_limit", Type: "integer", Description: "Maximum action-required items to include in the digest."},
+			{Name: "interesting_limit", Type: "integer", Description: "Maximum interesting items to include in the digest."},
+			{Name: "background_limit", Type: "integer", Description: "Maximum background items to include in the digest."},
+			{Name: "include_trace", Type: "boolean", Description: "Include attention classification trace details."},
+		},
+	},
+	"handleRobotAttentionV1": {
+		QueryParams: []routeQueryParam{
+			{Name: "cursor", Type: "integer", Description: "Replay attention events strictly after this cursor (alias: since_cursor)."},
+			{Name: "since_cursor", Type: "integer", Description: "Alias for cursor."},
+			{Name: "limit", Type: "integer", Description: "Maximum events to return (default 100)."},
+			{Name: "session", Type: "string", Description: "Optional session name filter."},
+			{Name: "profile", Type: "string", Description: "Optional attention routing profile."},
+			{Name: "category", Type: "string", Description: "Optional comma-separated event categories to include."},
+			{Name: "action_required", Type: "boolean", Description: "Return only action-required attention events."},
+		},
+	},
+	"handleRobotAlertsV1": {
+		QueryParams: []routeQueryParam{
+			{Name: "include_resolved", Type: "boolean", Description: "Include resolved alerts alongside active alerts."},
 		},
 	},
 	"handleAgentSpawnV1":       {Request: AgentSpawnRequest{}, RequestReq: true},

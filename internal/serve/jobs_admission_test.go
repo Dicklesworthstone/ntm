@@ -1109,6 +1109,9 @@ func TestJobHTTPProjectScopeSwarmExplicitAndRelativeTargets(t *testing.T) {
 }
 
 func TestJobHTTPProjectScopeKeepsCheckpointReplayGlobal(t *testing.T) {
+	if runIsolatedServeTest(t) {
+		return
+	}
 	logPath := installFakeTmux(t)
 	params := saveJobRestoreFixture(t, 1)
 	srv := NewHermeticServer("job-scope")

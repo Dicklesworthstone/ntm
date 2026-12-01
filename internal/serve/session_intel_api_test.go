@@ -14,6 +14,7 @@ import (
 )
 
 func TestSessionIntelOpenAPISchemaContracts(t *testing.T) {
+	t.Parallel()
 	spec, err := GenerateOpenAPISpecFromRouter("1.39.0-wave14", "http://127.0.0.1:7337")
 	if err != nil {
 		t.Fatalf("GenerateOpenAPISpecFromRouter: %v", err)
@@ -72,6 +73,7 @@ func TestSessionIntelOpenAPISchemaContracts(t *testing.T) {
 }
 
 func TestSessionIntelRESTEndpointsEndToEnd(t *testing.T) {
+	t.Parallel()
 	repoDir := t.TempDir()
 	gitInit := exec.Command("git", "init", repoDir)
 	if out, err := gitInit.CombinedOutput(); err != nil {

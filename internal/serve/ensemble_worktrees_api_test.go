@@ -198,19 +198,30 @@ func seedFastEnsembleStateStore(t *testing.T) {
 }
 
 func TestEnsembleAndWorktreesRESTEndpoints(t *testing.T) {
-	tmpHome := t.TempDir()
-	t.Setenv("HOME", tmpHome)
-	t.Setenv("XDG_CONFIG_HOME", "")
-	t.Setenv("NTM_CONFIG", "")
-	ensemble.CloseDefaultStateStore()
-	t.Cleanup(ensemble.CloseDefaultStateStore)
-	seedFastEnsembleStateStore(t)
+	if !isIsolatedServeTestChild() {
+		t.Parallel()
+	}
 
-	repoDir := initTempGitRepoForWorktreesTest(t)
+	var router http.Handler
+	var repoDir string
+	if isIsolatedServeTestChild() {
+		tmpHome := t.TempDir()
+		t.Setenv("HOME", tmpHome)
+		t.Setenv("XDG_CONFIG_HOME", "")
+		t.Setenv("NTM_CONFIG", "")
+		ensemble.CloseDefaultStateStore()
+		t.Cleanup(ensemble.CloseDefaultStateStore)
+		seedFastEnsembleStateStore(t)
 
-	srv := New(Config{ProjectDir: repoDir})
-	t.Cleanup(srv.Stop)
-	router := srv.Router()
+		repoDir = t.TempDir()
+		if strings.HasSuffix(os.Getenv(isolatedServeTestTargetEnv), "/WorktreesLifecycle") {
+			repoDir = initTempGitRepoForWorktreesTest(t)
+		}
+
+		srv := New(Config{ProjectDir: repoDir})
+		t.Cleanup(srv.Stop)
+		router = srv.Router()
+	}
 
 	doJSON := func(method, target string, body interface{}) (*httptest.ResponseRecorder, map[string]interface{}) {
 		t.Helper()
@@ -241,6 +252,9 @@ func TestEnsembleAndWorktreesRESTEndpoints(t *testing.T) {
 
 	// 1. GET /api/v1/ensemble/modes
 	t.Run("EnsembleModes", func(t *testing.T) {
+		if runIsolatedServeTest(t) {
+			return
+		}
 		rec, body := doJSON(http.MethodGet, "/api/v1/ensemble/modes?tier=core&limit=3", nil)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("GET /api/v1/ensemble/modes status=%d body=%v", rec.Code, body)
@@ -258,6 +272,9 @@ func TestEnsembleAndWorktreesRESTEndpoints(t *testing.T) {
 
 	// 2. GET /api/v1/ensemble/presets
 	t.Run("EnsemblePresets", func(t *testing.T) {
+		if runIsolatedServeTest(t) {
+			return
+		}
 		rec, body := doJSON(http.MethodGet, "/api/v1/ensemble/presets", nil)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("GET /api/v1/ensemble/presets status=%d body=%v", rec.Code, body)
@@ -270,6 +287,9 @@ func TestEnsembleAndWorktreesRESTEndpoints(t *testing.T) {
 
 	// 3. POST /api/v1/ensemble/suggest
 	t.Run("EnsembleSuggest", func(t *testing.T) {
+		if runIsolatedServeTest(t) {
+			return
+		}
 		badRec, badBody := doJSON(http.MethodPost, "/api/v1/ensemble/suggest", map[string]interface{}{
 			"question": "   ",
 		})
@@ -301,6 +321,9 @@ func TestEnsembleAndWorktreesRESTEndpoints(t *testing.T) {
 
 	// 4. POST /api/v1/ensemble/spawn validation
 	t.Run("EnsembleSpawnValidation", func(t *testing.T) {
+		if runIsolatedServeTest(t) {
+			return
+		}
 		cases := []map[string]interface{}{
 			{"question": "missing session", "preset": "project-diagnosis"},
 			{"session": "ens-val", "preset": "project-diagnosis"},
@@ -318,6 +341,9 @@ func TestEnsembleAndWorktreesRESTEndpoints(t *testing.T) {
 
 	// 5. Ensemble session GET, Synthesize, and Stop over real persisted ensemble state & outputs
 	t.Run("EnsembleSessionSynthesizeAndStop", func(t *testing.T) {
+		if runIsolatedServeTest(t) {
+			return
+		}
 		missRec, _ := doJSON(http.MethodGet, "/api/v1/ensemble/sessions/missing-ens-session", nil)
 		if missRec.Code != http.StatusNotFound {
 			t.Fatalf("expected 404 on missing ensemble session, got %d", missRec.Code)
@@ -474,6 +500,9 @@ func TestEnsembleAndWorktreesRESTEndpoints(t *testing.T) {
 
 	// 6. Worktrees lifecycle: unscoped 400 -> list empty -> create -> list -> dirty delete 409 -> merge preview -> merge -> delete -> list empty
 	t.Run("WorktreesLifecycle", func(t *testing.T) {
+		if runIsolatedServeTest(t) {
+			return
+		}
 		unscopedSrv := New(Config{})
 		t.Cleanup(unscopedSrv.Stop)
 		unscopedRec := httptest.NewRecorder()
@@ -775,19 +804,26 @@ func TestBackpressureAndSwarmLabRESTEndpoints(t *testing.T) {
 }
 
 func TestAsyncJobsEnsembleSpawnAndSynthesizeValidationAndLifecycle(t *testing.T) {
-	tmpHome := t.TempDir()
-	t.Setenv("HOME", tmpHome)
-	t.Setenv("XDG_CONFIG_HOME", "")
-	t.Setenv("NTM_CONFIG", "")
-	ensemble.CloseDefaultStateStore()
-	t.Cleanup(ensemble.CloseDefaultStateStore)
-	seedFastEnsembleStateStore(t)
+	if !isIsolatedServeTestChild() {
+		t.Parallel()
+	}
 
-	projectDir := t.TempDir()
-	srv, _ := newJournalHTTPServer(t, filepath.Join(t.TempDir(), "jobs-ensemble.db"))
-	srv.mu.Lock()
-	srv.projectDir = projectDir
-	srv.mu.Unlock()
+	var srv *Server
+	if isIsolatedServeTestChild() {
+		tmpHome := t.TempDir()
+		t.Setenv("HOME", tmpHome)
+		t.Setenv("XDG_CONFIG_HOME", "")
+		t.Setenv("NTM_CONFIG", "")
+		ensemble.CloseDefaultStateStore()
+		t.Cleanup(ensemble.CloseDefaultStateStore)
+		seedFastEnsembleStateStore(t)
+
+		projectDir := t.TempDir()
+		srv, _ = newJournalHTTPServer(t, filepath.Join(t.TempDir(), "jobs-ensemble.db"))
+		srv.mu.Lock()
+		srv.projectDir = projectDir
+		srv.mu.Unlock()
+	}
 
 	doRaw := func(method, target, rawBody string) (*httptest.ResponseRecorder, map[string]interface{}) {
 		t.Helper()
@@ -813,6 +849,9 @@ func TestAsyncJobsEnsembleSpawnAndSynthesizeValidationAndLifecycle(t *testing.T)
 	}
 
 	t.Run("Admission400EnvelopeAndSessionValidation", func(t *testing.T) {
+		if runIsolatedServeTest(t) {
+			return
+		}
 		badEnvelopes := []struct {
 			name string
 			body string
@@ -847,6 +886,9 @@ func TestAsyncJobsEnsembleSpawnAndSynthesizeValidationAndLifecycle(t *testing.T)
 	})
 
 	t.Run("ParameterValidationWrapsInvalidJobRequestAndFailsClosed", func(t *testing.T) {
+		if runIsolatedServeTest(t) {
+			return
+		}
 		invalidCases := []struct {
 			name     string
 			jobType  string
@@ -940,6 +982,9 @@ func TestAsyncJobsEnsembleSpawnAndSynthesizeValidationAndLifecycle(t *testing.T)
 	})
 
 	t.Run("MissingSessionSynthesizeReachesFailedOutcome", func(t *testing.T) {
+		if runIsolatedServeTest(t) {
+			return
+		}
 		rec, body := doRaw(http.MethodPost, "/api/v1/jobs", `{"type":"ensemble_synthesize","params":{"session":"missing-async-ens"}}`)
 		if rec.Code != http.StatusAccepted {
 			t.Fatalf("POST /api/v1/jobs status=%d body=%v, want 202", rec.Code, body)
@@ -960,6 +1005,9 @@ func TestAsyncJobsEnsembleSpawnAndSynthesizeValidationAndLifecycle(t *testing.T)
 	})
 
 	t.Run("SynthesizeCompletedFromPersistedEnsembleFixture", func(t *testing.T) {
+		if runIsolatedServeTest(t) {
+			return
+		}
 		outDir := t.TempDir()
 		outPathA := filepath.Join(outDir, "deductive.json")
 		outPathB := filepath.Join(outDir, "bayesian.json")
@@ -1061,6 +1109,9 @@ func TestAsyncJobsEnsembleSpawnAndSynthesizeValidationAndLifecycle(t *testing.T)
 	})
 
 	t.Run("DeleteJobCancelsEnsembleJobsAndRespectsContext", func(t *testing.T) {
+		if runIsolatedServeTest(t) {
+			return
+		}
 		cancelledCtx, cancelNow := context.WithCancel(context.Background())
 		cancelNow()
 		for _, jt := range []string{JobTypeEnsembleSpawn, JobTypeEnsembleSynthesize} {
@@ -1125,6 +1176,9 @@ func TestAsyncJobsEnsembleSpawnAndSynthesizeValidationAndLifecycle(t *testing.T)
 }
 
 func TestAsyncEnsembleSpawnCancellationStopsRunningTmuxWork(t *testing.T) {
+	if runIsolatedServeTest(t) {
+		return
+	}
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("XDG_CONFIG_HOME", "")
 	t.Setenv("NTM_CONFIG", "")
@@ -1202,6 +1256,9 @@ func TestAsyncEnsembleSpawnCancellationStopsRunningTmuxWork(t *testing.T) {
 }
 
 func TestEnsembleStopHTTPSavesRecoverableOutputsBeforeKill(t *testing.T) {
+	if !isIsolatedServeTestChild() {
+		t.Parallel()
+	}
 	for _, tc := range []struct {
 		name        string
 		status      ensemble.EnsembleStatus
@@ -1211,7 +1268,11 @@ func TestEnsembleStopHTTPSavesRecoverableOutputsBeforeKill(t *testing.T) {
 		{name: "live session after spawn failure", status: ensemble.EnsembleError},
 		{name: "output persistence failure", status: ensemble.EnsembleActive, failPersist: true},
 	} {
+		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
+			if runIsolatedServeTest(t) {
+				return
+			}
 			t.Setenv("HOME", t.TempDir())
 			t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 			t.Setenv("NTM_CONFIG", "")
@@ -1517,6 +1578,9 @@ func awaitStandaloneHTTPLead(t *testing.T, ctx context.Context, session, dir str
 }
 
 func TestStandaloneEnsembleSynthesisHTTPDispatchesLiveLeadWithoutForce(t *testing.T) {
+	if runIsolatedServeTest(t) {
+		return
+	}
 	session, dir := setupStandaloneHTTPSynthesis(t, standaloneHTTPModeOutput)
 	t.Setenv("NTM_SYNTH_HOLD", "1")
 	srv := NewHermeticServer("standalone-synthesis-test")
@@ -1565,6 +1629,9 @@ func TestStandaloneEnsembleSynthesisHTTPDispatchesLiveLeadWithoutForce(t *testin
 }
 
 func TestStandaloneEnsembleSynthesisAsyncJobUsesLiveLead(t *testing.T) {
+	if runIsolatedServeTest(t) {
+		return
+	}
 	session, dir := setupStandaloneHTTPSynthesis(t, standaloneHTTPModeOutput)
 	t.Setenv("NTM_SYNTH_HOLD", "1")
 	srv, _ := newJournalHTTPServer(t, filepath.Join(t.TempDir(), "standalone-synthesis-jobs.db"))
@@ -1589,6 +1656,9 @@ func TestStandaloneEnsembleSynthesisAsyncJobUsesLiveLead(t *testing.T) {
 }
 
 func TestStandaloneEnsembleSynthesisHTTPRefusesUnfinishedOutput(t *testing.T) {
+	if !isIsolatedServeTestChild() {
+		t.Parallel()
+	}
 	for _, tc := range []struct {
 		name   string
 		output string
@@ -1596,7 +1666,11 @@ func TestStandaloneEnsembleSynthesisHTTPRefusesUnfinishedOutput(t *testing.T) {
 		{name: "complete schema while still busy", output: strings.TrimSuffix(standaloneHTTPModeOutput, "claude>\n") + "Continuing analysis...\n"},
 		{name: "idle with incomplete output", output: "Partial analysis with no structured result.\nclaude>\n"},
 	} {
+		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
+			if runIsolatedServeTest(t) {
+				return
+			}
 			session, dir := setupStandaloneHTTPSynthesis(t, tc.output)
 			srv := NewHermeticServer("unfinished-synthesis-test")
 			t.Cleanup(srv.Stop)
@@ -1627,6 +1701,9 @@ func TestStandaloneEnsembleSynthesisHTTPRefusesUnfinishedOutput(t *testing.T) {
 }
 
 func TestStandaloneEnsembleSynthesisHTTPCancellationDoesNotDispatch(t *testing.T) {
+	if runIsolatedServeTest(t) {
+		return
+	}
 	session, dir := setupStandaloneHTTPSynthesis(t, standaloneHTTPModeOutput)
 	srv := NewHermeticServer("canceled-synthesis-test")
 	t.Cleanup(srv.Stop)
@@ -1653,18 +1730,26 @@ func TestStandaloneEnsembleSynthesisHTTPCancellationDoesNotDispatch(t *testing.T
 }
 
 func TestEnsembleAnalysisRESTEndpoints(t *testing.T) {
-	tmpHome := t.TempDir()
-	t.Setenv("HOME", tmpHome)
-	t.Setenv("XDG_CONFIG_HOME", "")
-	t.Setenv("NTM_CONFIG", "")
-	ensemble.CloseDefaultStateStore()
-	t.Cleanup(ensemble.CloseDefaultStateStore)
-	seedFastEnsembleStateStore(t)
+	if !isIsolatedServeTestChild() {
+		t.Parallel()
+	}
 
-	projectDir := t.TempDir()
-	srv := New(Config{ProjectDir: projectDir})
-	t.Cleanup(srv.Stop)
-	router := srv.Router()
+	var projectDir string
+	var router http.Handler
+	if isIsolatedServeTestChild() {
+		tmpHome := t.TempDir()
+		t.Setenv("HOME", tmpHome)
+		t.Setenv("XDG_CONFIG_HOME", "")
+		t.Setenv("NTM_CONFIG", "")
+		ensemble.CloseDefaultStateStore()
+		t.Cleanup(ensemble.CloseDefaultStateStore)
+		seedFastEnsembleStateStore(t)
+
+		projectDir = t.TempDir()
+		srv := New(Config{ProjectDir: projectDir})
+		t.Cleanup(srv.Stop)
+		router = srv.Router()
+	}
 
 	doJSON := func(method, target string, body interface{}) (*httptest.ResponseRecorder, map[string]interface{}) {
 		t.Helper()
@@ -1696,6 +1781,9 @@ func TestEnsembleAnalysisRESTEndpoints(t *testing.T) {
 
 	// 1. POST /api/v1/ensemble/estimate
 	t.Run("EstimatePresetModesAndValidation", func(t *testing.T) {
+		if runIsolatedServeTest(t) {
+			return
+		}
 		badRec, _ := doJSON(http.MethodPost, "/api/v1/ensemble/estimate", map[string]interface{}{})
 		if badRec.Code != http.StatusBadRequest {
 			t.Fatalf("expected 400 when neither preset nor modes given, got %d", badRec.Code)
@@ -1744,70 +1832,11 @@ func TestEnsembleAnalysisRESTEndpoints(t *testing.T) {
 	})
 
 	// Seed Run A (persisted EnsembleSession) and Run B (CheckpointStore run)
-	now := time.Now().UTC()
-	outDir := t.TempDir()
-	outPathA1 := filepath.Join(outDir, "runA-deductive.json")
-	writeModeOutputFile(t, outPathA1, ensemble.ModeOutput{
-		ModeID: "deductive",
-		Thesis: "Session lock contention dominates p99 latency under burst spawn.",
-		TopFindings: []ensemble.Finding{
-			{
-				Finding:         "Global mutex serializes unrelated session status polls",
-				Impact:          ensemble.ImpactHigh,
-				Confidence:      0.91,
-				EvidencePointer: "internal/serve/server.go:126",
-				Reasoning:       "Write lock held across tmux subprocess invocation",
-			},
-		},
-		Confidence:  0.89,
-		GeneratedAt: now.Add(-10 * time.Minute),
-	})
-
-	doneAt := now.Add(-9 * time.Minute)
-	if err := ensemble.SaveSession("analysis-run-a", &ensemble.EnsembleSession{
-		SessionName:       "analysis-run-a",
-		Question:          "What causes p99 spikes during swarm bursts?",
-		PresetUsed:        "project-diagnosis",
-		Status:            ensemble.EnsembleComplete,
-		SynthesisStrategy: ensemble.StrategyConsensus,
-		CreatedAt:         now.Add(-12 * time.Minute),
-		SynthesisOutput:   "Initial synthesis: lock contention in status polling.",
-		Assignments: []ensemble.ModeAssignment{
-			{
-				ModeID:      "deductive",
-				PaneName:    "analysis-run-a__cc_1",
-				AgentType:   "cc",
-				Status:      ensemble.AssignmentDone,
-				OutputPath:  outPathA1,
-				AssignedAt:  now.Add(-11 * time.Minute),
-				CompletedAt: &doneAt,
-			},
-		},
-	}); err != nil {
-		t.Fatalf("SaveSession(analysis-run-a): %v", err)
-	}
-
-	cpStore, err := ensemble.NewCheckpointStore(filepath.Join(projectDir, ".ntm"))
-	if err != nil {
-		t.Fatalf("NewCheckpointStore: %v", err)
-	}
-	if err := cpStore.SaveMetadata(ensemble.CheckpointMetadata{
-		RunID:        "checkpoint-run-b",
-		SessionName:  "analysis-run-b",
-		Question:     "What causes p99 spikes during swarm bursts?",
-		Status:       ensemble.EnsembleReady,
-		CreatedAt:    now.Add(-5 * time.Minute),
-		CompletedIDs: []string{"deductive", "abductive"},
-		TotalModes:   2,
-	}); err != nil {
-		t.Fatalf("SaveMetadata(checkpoint-run-b): %v", err)
-	}
-	if err := cpStore.SaveCheckpoint("checkpoint-run-b", ensemble.ModeCheckpoint{
-		ModeID:      "deductive",
-		Status:      string(ensemble.AssignmentDone),
-		CapturedAt:  now.Add(-4 * time.Minute),
-		ContextHash: "ctx-b",
-		Output: &ensemble.ModeOutput{
+	if isIsolatedServeTestChild() {
+		now := time.Now().UTC()
+		outDir := t.TempDir()
+		outPathA1 := filepath.Join(outDir, "runA-deductive.json")
+		writeModeOutputFile(t, outPathA1, ensemble.ModeOutput{
 			ModeID: "deductive",
 			Thesis: "Session lock contention dominates p99 latency under burst spawn.",
 			TopFindings: []ensemble.Finding{
@@ -1820,37 +1849,101 @@ func TestEnsembleAnalysisRESTEndpoints(t *testing.T) {
 				},
 			},
 			Confidence:  0.89,
-			GeneratedAt: now.Add(-4 * time.Minute),
-		},
-	}); err != nil {
-		t.Fatalf("SaveCheckpoint(deductive): %v", err)
-	}
-	if err := cpStore.SaveCheckpoint("checkpoint-run-b", ensemble.ModeCheckpoint{
-		ModeID:      "abductive",
-		Status:      string(ensemble.AssignmentDone),
-		CapturedAt:  now.Add(-3 * time.Minute),
-		ContextHash: "ctx-b",
-		Output: &ensemble.ModeOutput{
-			ModeID: "abductive",
-			Thesis: "Backpressure queue saturation amplifies retry storms.",
-			TopFindings: []ensemble.Finding{
+			GeneratedAt: now.Add(-10 * time.Minute),
+		})
+
+		doneAt := now.Add(-9 * time.Minute)
+		if err := ensemble.SaveSession("analysis-run-a", &ensemble.EnsembleSession{
+			SessionName:       "analysis-run-a",
+			Question:          "What causes p99 spikes during swarm bursts?",
+			PresetUsed:        "project-diagnosis",
+			Status:            ensemble.EnsembleComplete,
+			SynthesisStrategy: ensemble.StrategyConsensus,
+			CreatedAt:         now.Add(-12 * time.Minute),
+			SynthesisOutput:   "Initial synthesis: lock contention in status polling.",
+			Assignments: []ensemble.ModeAssignment{
 				{
-					Finding:         "Unjittered client retries synchronize on 429 Retry-After boundaries",
-					Impact:          ensemble.ImpactMedium,
-					Confidence:      0.84,
-					EvidencePointer: "internal/backpressure/evaluate.go:88",
-					Reasoning:       "Burst correlation matches retry interval",
+					ModeID:      "deductive",
+					PaneName:    "analysis-run-a__cc_1",
+					AgentType:   "cc",
+					Status:      ensemble.AssignmentDone,
+					OutputPath:  outPathA1,
+					AssignedAt:  now.Add(-11 * time.Minute),
+					CompletedAt: &doneAt,
 				},
 			},
-			Confidence:  0.84,
-			GeneratedAt: now.Add(-3 * time.Minute),
-		},
-	}); err != nil {
-		t.Fatalf("SaveCheckpoint(abductive): %v", err)
+		}); err != nil {
+			t.Fatalf("SaveSession(analysis-run-a): %v", err)
+		}
+
+		cpStore, err := ensemble.NewCheckpointStore(filepath.Join(projectDir, ".ntm"))
+		if err != nil {
+			t.Fatalf("NewCheckpointStore: %v", err)
+		}
+		if err := cpStore.SaveMetadata(ensemble.CheckpointMetadata{
+			RunID:        "checkpoint-run-b",
+			SessionName:  "analysis-run-b",
+			Question:     "What causes p99 spikes during swarm bursts?",
+			Status:       ensemble.EnsembleReady,
+			CreatedAt:    now.Add(-5 * time.Minute),
+			CompletedIDs: []string{"deductive", "abductive"},
+			TotalModes:   2,
+		}); err != nil {
+			t.Fatalf("SaveMetadata(checkpoint-run-b): %v", err)
+		}
+		if err := cpStore.SaveCheckpoint("checkpoint-run-b", ensemble.ModeCheckpoint{
+			ModeID:      "deductive",
+			Status:      string(ensemble.AssignmentDone),
+			CapturedAt:  now.Add(-4 * time.Minute),
+			ContextHash: "ctx-b",
+			Output: &ensemble.ModeOutput{
+				ModeID: "deductive",
+				Thesis: "Session lock contention dominates p99 latency under burst spawn.",
+				TopFindings: []ensemble.Finding{
+					{
+						Finding:         "Global mutex serializes unrelated session status polls",
+						Impact:          ensemble.ImpactHigh,
+						Confidence:      0.91,
+						EvidencePointer: "internal/serve/server.go:126",
+						Reasoning:       "Write lock held across tmux subprocess invocation",
+					},
+				},
+				Confidence:  0.89,
+				GeneratedAt: now.Add(-4 * time.Minute),
+			},
+		}); err != nil {
+			t.Fatalf("SaveCheckpoint(deductive): %v", err)
+		}
+		if err := cpStore.SaveCheckpoint("checkpoint-run-b", ensemble.ModeCheckpoint{
+			ModeID:      "abductive",
+			Status:      string(ensemble.AssignmentDone),
+			CapturedAt:  now.Add(-3 * time.Minute),
+			ContextHash: "ctx-b",
+			Output: &ensemble.ModeOutput{
+				ModeID: "abductive",
+				Thesis: "Backpressure queue saturation amplifies retry storms.",
+				TopFindings: []ensemble.Finding{
+					{
+						Finding:         "Unjittered client retries synchronize on 429 Retry-After boundaries",
+						Impact:          ensemble.ImpactMedium,
+						Confidence:      0.84,
+						EvidencePointer: "internal/backpressure/evaluate.go:88",
+						Reasoning:       "Burst correlation matches retry interval",
+					},
+				},
+				Confidence:  0.84,
+				GeneratedAt: now.Add(-3 * time.Minute),
+			},
+		}); err != nil {
+			t.Fatalf("SaveCheckpoint(abductive): %v", err)
+		}
 	}
 
 	// 2. GET /api/v1/ensemble/runs
 	t.Run("RunsAggregatesSessionsAndCheckpoints", func(t *testing.T) {
+		if runIsolatedServeTest(t) {
+			return
+		}
 		runsRec, runsBody := doJSON(http.MethodGet, "/api/v1/ensemble/runs", nil)
 		if runsRec.Code != http.StatusOK {
 			t.Fatalf("GET /api/v1/ensemble/runs status=%d body=%v", runsRec.Code, runsBody)
@@ -1876,6 +1969,9 @@ func TestEnsembleAnalysisRESTEndpoints(t *testing.T) {
 
 	// 3. GET /api/v1/ensemble/sessions/{session}/provenance
 	t.Run("ProvenanceForSessionAndCheckpointWithFilter", func(t *testing.T) {
+		if runIsolatedServeTest(t) {
+			return
+		}
 		missRec, _ := doJSON(http.MethodGet, "/api/v1/ensemble/sessions/no-such-run/provenance", nil)
 		if missRec.Code != http.StatusNotFound {
 			t.Fatalf("expected 404 on missing provenance session, got %d", missRec.Code)
@@ -1911,6 +2007,9 @@ func TestEnsembleAnalysisRESTEndpoints(t *testing.T) {
 
 	// 4. POST /api/v1/ensemble/compare
 	t.Run("CompareSessionAgainstCheckpoint", func(t *testing.T) {
+		if runIsolatedServeTest(t) {
+			return
+		}
 		badCmp, _ := doJSON(http.MethodPost, "/api/v1/ensemble/compare", map[string]interface{}{"run_a": "analysis-run-a"})
 		if badCmp.Code != http.StatusBadRequest {
 			t.Fatalf("expected 400 when run_b missing, got %d", badCmp.Code)

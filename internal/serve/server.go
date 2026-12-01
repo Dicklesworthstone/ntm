@@ -835,6 +835,11 @@ func (s *Server) Start(ctx context.Context) error {
 	// Wire WS event persistence/replay before the hub starts broadcasting so
 	// every published event is Store()d and carries a durable seq. Stopped
 	// after the hub (LIFO defers) so late drop-range flushes still land.
+	defer func() {
+		if s.idempotencyStore != nil {
+			s.idempotencyStore.Stop()
+		}
+	}()
 	s.ensureWSEventStore()
 	defer func() {
 		if st := s.wsHub.eventStore(); st != nil {
@@ -856,6 +861,8 @@ func (s *Server) Start(ctx context.Context) error {
 			slog.Warn("job workers still shutting down", "error", err)
 		}
 	}()
+	// Drain detached observers/scanners/daemon starters before wsHub & stores stop.
+	defer s.bgObservers.shutdownAndWait()
 
 	// Subscribe to events for SSE and WebSocket broadcasting
 	if s.eventBus != nil {

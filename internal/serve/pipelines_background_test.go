@@ -923,12 +923,20 @@ func TestRESTBackgroundResumeRejectsInvalidInputsBeforeLaunch(t *testing.T) {
 }
 
 func TestRESTBackgroundResumeRefusesUnacceptedStartup(t *testing.T) {
+	if !isIsolatedServeTestChild() {
+		t.Parallel()
+	}
 	// Run the two process-mutating cases (BackgroundWorkerFlags and Chdir)
-	// serially first so their cleanups finish before the three clean subtests
-	// execute in parallel.
+	// in isolated parallel subprocesses, while the three clean subtests
+	// execute concurrently in-process.
 	for _, failure := range []string{"launcher failure", "unconfigured project", "live owner", "cancelled request", "outside workflow"} {
+		failure := failure
 		t.Run(failure, func(t *testing.T) {
-			if failure == "live owner" || failure == "cancelled request" || failure == "outside workflow" {
+			if failure == "launcher failure" || failure == "unconfigured project" {
+				if runIsolatedServeTest(t) {
+					return
+				}
+			} else if !isIsolatedServeTestChild() {
 				t.Parallel()
 			}
 			root := t.TempDir()

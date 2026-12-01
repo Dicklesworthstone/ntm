@@ -66,7 +66,7 @@ func (s *Server) loadAccountsConfig(projectDir string) AccountsConfig {
 		if c, err := s.recoveryConfig(projectDir); err == nil {
 			loaded = c
 		}
-	} else if c, err := config.LoadMerged(projectDir, ""); err == nil {
+	} else if c, err := config.LoadMerged(projectDir, strings.TrimSpace(s.mainConfigPath)); err == nil {
 		loaded = c
 	}
 	if loaded != nil {

@@ -17,6 +17,7 @@ import (
 
 	"github.com/Dicklesworthstone/ntm/internal/audit"
 	"github.com/Dicklesworthstone/ntm/internal/encryption"
+	"github.com/Dicklesworthstone/ntm/internal/redaction"
 	"github.com/Dicklesworthstone/ntm/internal/state"
 )
 
@@ -128,6 +129,7 @@ func writeServedAuditJSONLFixture(t *testing.T, dir, session string, count int) 
 }
 
 func TestAuditTimelinesAndSupportBundleOpenAPIReflection(t *testing.T) {
+	t.Parallel()
 	spec, err := GenerateOpenAPISpecFromRouter("dev", "http://127.0.0.1:7337")
 	if err != nil {
 		t.Fatalf("GenerateOpenAPISpecFromRouter: %v", err)
@@ -187,6 +189,7 @@ func TestAuditTimelinesAndSupportBundleOpenAPIReflection(t *testing.T) {
 }
 
 func TestHTTPAuditAndSessionAuditVerifyRESTEndpoints(t *testing.T) {
+	t.Parallel()
 	auditDBDir := t.TempDir()
 	auditStore, err := NewAuditStore(AuditStoreConfig{
 		DBPath:    filepath.Join(auditDBDir, "audit.db"),
@@ -501,6 +504,119 @@ func TestTimelinesAndSupportBundleRESTEndpoints(t *testing.T) {
 		rec, _ = doServeJSONRequest(t, router, http.MethodPost, "/api/v1/support-bundle", badReq)
 		if rec.Code != http.StatusBadRequest {
 			t.Fatalf("POST /api/v1/support-bundle(%#v) code = %d, want 400", badReq, rec.Code)
+		}
+	}
+}
+
+func TestSupportBundleRESTEnforcesServerBlockPolicyAndCustomPatterns(t *testing.T) {
+	tmpHome := t.TempDir()
+	t.Setenv("HOME", tmpHome)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmpHome, ".config"))
+	t.Setenv("NTM_CONFIG", "")
+
+	ntmDir := filepath.Join(tmpHome, ".ntm")
+	if err := os.MkdirAll(ntmDir, 0o755); err != nil {
+		t.Fatalf("mkdir .ntm: %v", err)
+	}
+	const customSecret = "ACME_INTERNAL_TOKEN_9988776655"
+	if err := os.WriteFile(filepath.Join(ntmDir, "config.toml"), []byte("custom_token = \""+customSecret+"\"\n"), 0o600); err != nil {
+		t.Fatalf("write config.toml: %v", err)
+	}
+
+	// 1. Server with redaction.mode = "block" must reject explicit redact_mode="redact" downgrade (403)
+	// and automatically enforce "block" when redact_mode is omitted.
+	blockSrv := New(Config{
+		ProjectDir: t.TempDir(),
+		Redaction: &RedactionConfig{
+			Enabled: true,
+			Config: redaction.Config{
+				Mode: redaction.ModeBlock,
+				ExtraPatterns: map[redaction.Category][]string{
+					redaction.CategoryGenericAPIKey: {`ACME_INTERNAL_TOKEN_[0-9]+`},
+				},
+			},
+		},
+	})
+	t.Cleanup(blockSrv.Stop)
+	blockRouter := blockSrv.Router()
+
+	downgradeRec, _ := doServeJSONRequest(t, blockRouter, http.MethodPost, "/api/v1/support-bundle", map[string]any{
+		"format":      "zip",
+		"redact_mode": "redact",
+	})
+	if downgradeRec.Code != http.StatusForbidden {
+		t.Fatalf("downgrade redact_mode=redact under ModeBlock got %d, want 403 (body=%s)", downgradeRec.Code, downgradeRec.Body.String())
+	}
+
+	defaultRec, defaultPayload := doServeJSONRequest(t, blockRouter, http.MethodPost, "/api/v1/support-bundle", map[string]any{
+		"format": "zip",
+	})
+	if defaultRec.Code != http.StatusOK {
+		t.Fatalf("default ModeBlock bundle got %d, want 200 (body=%s)", defaultRec.Code, defaultRec.Body.String())
+	}
+	summary, _ := defaultPayload["redaction_summary"].(map[string]any)
+	if summary == nil || summary["mode"] != "block" {
+		t.Fatalf("expected redaction_summary.mode=block, got %#v", defaultPayload["redaction_summary"])
+	}
+	rawZip, err := base64.StdEncoding.DecodeString(defaultPayload["data"].(string))
+	if err != nil {
+		t.Fatalf("decode zip: %v", err)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(rawZip), int64(len(rawZip)))
+	if err != nil {
+		t.Fatalf("zip reader: %v", err)
+	}
+	for _, zf := range zr.File {
+		rc, openErr := zf.Open()
+		if openErr != nil {
+			t.Fatalf("open %s: %v", zf.Name, openErr)
+		}
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(rc)
+		_ = rc.Close()
+		if strings.Contains(buf.String(), customSecret) {
+			t.Fatalf("custom secret leaked into ModeBlock support bundle entry %s", zf.Name)
+		}
+	}
+
+	// 2. Server with redaction.mode = "redact" + ExtraPatterns must apply custom patterns inside bundle entries.
+	redactSrv := New(Config{
+		ProjectDir: t.TempDir(),
+		Redaction: &RedactionConfig{
+			Enabled: true,
+			Config: redaction.Config{
+				Mode: redaction.ModeRedact,
+				ExtraPatterns: map[redaction.Category][]string{
+					redaction.CategoryGenericAPIKey: {`ACME_INTERNAL_TOKEN_[0-9]+`},
+				},
+			},
+		},
+	})
+	t.Cleanup(redactSrv.Stop)
+	redactRec, redactPayload := doServeJSONRequest(t, redactSrv.Router(), http.MethodPost, "/api/v1/support-bundle", map[string]any{
+		"format": "zip",
+	})
+	if redactRec.Code != http.StatusOK {
+		t.Fatalf("custom-pattern redact bundle got %d, want 200 (body=%s)", redactRec.Code, redactRec.Body.String())
+	}
+	rawZip2, err := base64.StdEncoding.DecodeString(redactPayload["data"].(string))
+	if err != nil {
+		t.Fatalf("decode zip2: %v", err)
+	}
+	zr2, err := zip.NewReader(bytes.NewReader(rawZip2), int64(len(rawZip2)))
+	if err != nil {
+		t.Fatalf("zip2 reader: %v", err)
+	}
+	for _, zf := range zr2.File {
+		rc, openErr := zf.Open()
+		if openErr != nil {
+			t.Fatalf("open %s: %v", zf.Name, openErr)
+		}
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(rc)
+		_ = rc.Close()
+		if strings.Contains(buf.String(), customSecret) {
+			t.Fatalf("custom ExtraPatterns secret leaked into ModeRedact support bundle entry %s", zf.Name)
 		}
 	}
 }

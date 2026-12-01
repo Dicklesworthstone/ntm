@@ -273,16 +273,22 @@ func configuredSpawnHandoffHTTPFixture(t *testing.T, recoveryPolicy string, fail
 }
 
 func TestSpawnHandoffRecoveryThroughRESTAndJobs(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("NTM_CONFIG", "")
-	t.Setenv("NTM_RECOVERY_ENABLED", "")
-	t.Setenv("NTM_RECOVERY_AUTO_INJECT", "")
-	t.Setenv("HOME", home)
-	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
-	t.Setenv("XDG_STATE_HOME", filepath.Join(home, ".state"))
-	t.Setenv("XDG_DATA_HOME", filepath.Join(home, ".data"))
+	if !isIsolatedServeTestChild() {
+		t.Parallel()
+	}
+	if isIsolatedServeTestChild() {
+		home := t.TempDir()
+		t.Setenv("NTM_CONFIG", "")
+		t.Setenv("NTM_RECOVERY_ENABLED", "")
+		t.Setenv("NTM_RECOVERY_AUTO_INJECT", "")
+		t.Setenv("HOME", home)
+		t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+		t.Setenv("XDG_STATE_HOME", filepath.Join(home, ".state"))
+		t.Setenv("XDG_DATA_HOME", filepath.Join(home, ".data"))
+	}
 	const explicitPrompt = "Finish the newly requested task after recovery."
 	for _, asJob := range []bool{false, true} {
+		asJob := asJob
 		for _, tc := range []struct {
 			name       string
 			policy     string
@@ -296,7 +302,11 @@ func TestSpawnHandoffRecoveryThroughRESTAndJobs(t *testing.T) {
 			{name: "automatic injection disabled", policy: "[recovery]\nauto_inject_on_spawn = false\n"},
 			{name: "partial delivery", partial: true, want: true},
 		} {
+			tc := tc
 			t.Run(fmt.Sprintf("%s/job=%t", tc.name, asJob), func(t *testing.T) {
+				if runIsolatedServeTest(t) {
+					return
+				}
 				srv, capture, handoffPath := configuredSpawnHandoffHTTPFixture(t, tc.policy, tc.partial)
 				params := map[string]interface{}{"cc_count": 2, "no_hooks": true, "no_recovery": tc.noRecovery}
 				var raw []byte
@@ -394,19 +404,29 @@ func TestSpawnHandoffRecoveryThroughRESTAndJobs(t *testing.T) {
 }
 
 func TestSpawnHandoffReportsRedactSecretsThroughRESTAndJobs(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("NTM_CONFIG", "")
-	t.Setenv("NTM_RECOVERY_ENABLED", "")
-	t.Setenv("NTM_RECOVERY_AUTO_INJECT", "")
-	t.Setenv("HOME", home)
-	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
-	t.Setenv("XDG_STATE_HOME", filepath.Join(home, ".state"))
-	t.Setenv("XDG_DATA_HOME", filepath.Join(home, ".data"))
+	if !isIsolatedServeTestChild() {
+		t.Parallel()
+	}
+	if isIsolatedServeTestChild() {
+		home := t.TempDir()
+		t.Setenv("NTM_CONFIG", "")
+		t.Setenv("NTM_RECOVERY_ENABLED", "")
+		t.Setenv("NTM_RECOVERY_AUTO_INJECT", "")
+		t.Setenv("HOME", home)
+		t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+		t.Setenv("XDG_STATE_HOME", filepath.Join(home, ".state"))
+		t.Setenv("XDG_DATA_HOME", filepath.Join(home, ".data"))
+	}
 	const secret = "sk-proj-FAKEtestkey1234567890123456789012345678901234"
 	const custom = "CUSTOM-RECOVERY-PRIVATE-583942"
 	for _, asJob := range []bool{false, true} {
+		asJob := asJob
 		for _, mode := range []string{"redact", "block"} {
+			mode := mode
 			t.Run(fmt.Sprintf("%s/job=%t", mode, asJob), func(t *testing.T) {
+				if runIsolatedServeTest(t) {
+					return
+				}
 				policy := "[redaction]\nmode = \"" + mode + "\"\n[redaction.extra_patterns]\nRECOVERY_TOKEN = ['CUSTOM-RECOVERY-PRIVATE-[0-9]+']\n"
 				srv, capture, _ := configuredSpawnHandoffHTTPFixture(t, policy, false)
 				h := handoff.New("handoff-workers").WithGoalAndNow("Recovered credential: "+secret, "Continue migration: "+custom)

@@ -1369,7 +1369,9 @@ func (f paneInputTMUXFixture) assertNoInput(t *testing.T) {
 }
 
 func TestHandlePaneInputV1CanonicalDelivery(t *testing.T) {
-	reg := newPaneInputTMUXRegistry(t)
+	if !isIsolatedServeTestChild() {
+		t.Parallel()
+	}
 	for _, tc := range []struct {
 		name, text, command string
 		kind                tmux.AgentType
@@ -1384,7 +1386,10 @@ func TestHandlePaneInputV1CanonicalDelivery(t *testing.T) {
 	} {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
+			if runIsolatedServeTest(t) {
+				return
+			}
+			reg := newPaneInputTMUXRegistry(t)
 			paneID := reg.nextPaneID()
 			f := reg.fixture(t, tmux.Pane{ID: paneID, Index: 2, PID: 7007, Type: tc.kind, Command: tc.command})
 			srv, _ := setupTestServer(t)
@@ -1424,7 +1429,9 @@ func TestHandlePaneInputV1CanonicalDelivery(t *testing.T) {
 }
 
 func TestHandlePaneInputV1RefusesUnsafeTarget(t *testing.T) {
-	reg := newPaneInputTMUXRegistry(t)
+	if !isIsolatedServeTestChild() {
+		t.Parallel()
+	}
 	for _, tc := range []struct {
 		name   string
 		change func(*testing.T, paneInputTMUXFixture, *tmux.Pane, string)
@@ -1472,7 +1479,10 @@ func TestHandlePaneInputV1RefusesUnsafeTarget(t *testing.T) {
 	} {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
+			if runIsolatedServeTest(t) {
+				return
+			}
+			reg := newPaneInputTMUXRegistry(t)
 			paneID := reg.nextPaneID()
 			altPaneID := reg.nextPaneID()
 			pane := tmux.Pane{ID: paneID, Index: 2, PID: 7007, Type: tmux.AgentClaude, Command: "claude"}
@@ -1490,11 +1500,16 @@ func TestHandlePaneInputV1RefusesUnsafeTarget(t *testing.T) {
 }
 
 func TestHandlePaneInputV1UsesTargetProjectPolicy(t *testing.T) {
-	reg := newPaneInputTMUXRegistry(t)
+	if !isIsolatedServeTestChild() {
+		t.Parallel()
+	}
 	for _, malformed := range []bool{false, true} {
 		malformed := malformed
 		t.Run(fmt.Sprintf("malformed=%v", malformed), func(t *testing.T) {
-			t.Parallel()
+			if runIsolatedServeTest(t) {
+				return
+			}
+			reg := newPaneInputTMUXRegistry(t)
 			paneID := reg.nextPaneID()
 			f := reg.fixture(t, tmux.Pane{ID: paneID, Index: 2, PID: 7007, Type: tmux.AgentClaude, Command: "claude"})
 			policyDir := filepath.Join(f.project, ".ntm")
@@ -1532,18 +1547,26 @@ func TestHandlePaneInputV1UsesTargetProjectPolicy(t *testing.T) {
 }
 
 func TestHandlePaneInputV1DeliveryFailureDoesNotReportSent(t *testing.T) {
+	if !isIsolatedServeTestChild() {
+		t.Parallel()
+	}
 	for _, cancelAfterPaste := range []bool{false, true} {
+		cancelAfterPaste := cancelAfterPaste
 		t.Run(fmt.Sprintf("cancelAfterPaste=%v", cancelAfterPaste), func(t *testing.T) {
+			if runIsolatedServeTest(t) {
+				return
+			}
 			f := installPaneInputTMUX(t, tmux.Pane{ID: "%7", Index: 2, PID: 7007, Type: tmux.AgentClaude, Command: "claude"})
 			srv, _ := setupTestServer(t)
 			status, code := http.StatusInternalServerError, ErrCodeInternalError
 			if cancelAfterPaste {
 				// Canonical agent submission waits after typing before Enter.
-				// Keep a 400ms post-paste delay so a 150ms request timeout
-				// gives ample headroom for multi-exec fake tmux setup while still
-				// deterministically cancelling that wait without sending a late Enter.
-				tmux.DefaultClient.MaxSendDelay = 400 * time.Millisecond
-				srv.paneInputTimeout = 150 * time.Millisecond
+				// Keep a 900ms post-paste delay so a 350ms request timeout
+				// gives ample headroom for multi-exec fake tmux setup under heavy
+				// suite load while still deterministically cancelling that wait
+				// without sending a late Enter.
+				tmux.DefaultClient.MaxSendDelay = 900 * time.Millisecond
+				srv.paneInputTimeout = 350 * time.Millisecond
 				status, code = http.StatusGatewayTimeout, ErrCodeTimeout
 			} else {
 				t.Setenv("NTM_TEST_INPUT_FAIL", "send")
@@ -1572,10 +1595,17 @@ func TestHandlePaneInputV1DeliveryFailureDoesNotReportSent(t *testing.T) {
 }
 
 func TestHandlePaneInputV1CancellationAndOwnership(t *testing.T) {
-	// Run the two cases that mutate process-global PATH or DefaultClient.Remote
-	// serially first, then run the six clean keyed-tmux cases in parallel.
+	if !isIsolatedServeTestChild() {
+		t.Parallel()
+	}
+	// Run each subtest in its own parallel isolated subprocess so process-global
+	// PATH, tmux.DefaultClient, and env mutations execute concurrently without racing.
 	for _, mode := range []string{"hung git project lookup", "remote endpoint"} {
+		mode := mode
 		t.Run(mode, func(t *testing.T) {
+			if runIsolatedServeTest(t) {
+				return
+			}
 			f := installPaneInputTMUX(t, tmux.Pane{ID: "%7", Index: 2, PID: 7007, Type: tmux.AgentClaude, Command: "claude"})
 			srv, _ := setupTestServer(t)
 			srv.paneInputTimeout = 60 * time.Millisecond
@@ -1612,11 +1642,13 @@ func TestHandlePaneInputV1CancellationAndOwnership(t *testing.T) {
 		})
 	}
 
-	reg := newPaneInputTMUXRegistry(t)
 	for _, mode := range []string{"cancelled request", "hung topology", "assignment owner", "pipeline owner", "relative project path", "missing project path"} {
 		mode := mode
 		t.Run(mode, func(t *testing.T) {
-			t.Parallel()
+			if runIsolatedServeTest(t) {
+				return
+			}
+			reg := newPaneInputTMUXRegistry(t)
 			paneID := reg.nextPaneID()
 			f := reg.fixture(t, tmux.Pane{ID: paneID, Index: 2, PID: 7007, Type: tmux.AgentClaude, Command: "claude"})
 			srv, _ := setupTestServer(t)
@@ -1682,13 +1714,18 @@ func TestHandlePaneInputV1CancellationAndOwnership(t *testing.T) {
 }
 
 func TestAgentMessagePolicyUsesTargetProjectBeforeInput(t *testing.T) {
-	t.Chdir(t.TempDir())
-	reg := newPaneInputTMUXRegistry(t)
+	if !isIsolatedServeTestChild() {
+		t.Parallel()
+	}
 	for _, action := range []string{"send", "interrupt"} {
 		for _, mode := range []string{"blocked", "malformed", "invalid-path"} {
 			action, mode := action, mode
 			t.Run(action+"/"+mode, func(t *testing.T) {
-				t.Parallel()
+				if runIsolatedServeTest(t) {
+					return
+				}
+				t.Chdir(t.TempDir())
+				reg := newPaneInputTMUXRegistry(t)
 				paneID := reg.nextPaneID()
 				f := reg.fixture(t, tmux.Pane{ID: paneID, Index: 2, PID: os.Getpid(), Type: tmux.AgentType("aider"), Command: "aider"})
 				policyDir := filepath.Join(f.project, ".ntm")
@@ -1737,19 +1774,24 @@ func TestAgentMessagePolicyUsesTargetProjectBeforeInput(t *testing.T) {
 }
 
 func TestAgentMessagePolicyChecksEverySelectedProject(t *testing.T) {
-	daemonProject := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(daemonProject, ".ntm"), 0700); err != nil {
-		t.Fatal(err)
+	if !isIsolatedServeTestChild() {
+		t.Parallel()
 	}
-	if err := os.WriteFile(filepath.Join(daemonProject, ".ntm", "policy.yaml"), []byte("version: 1\nblocked:\n  - pattern: 'review this'\n    reason: 'this project forbids the task'\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	t.Chdir(daemonProject)
-	reg := newPaneInputTMUXRegistry(t)
 	for _, action := range []string{"send", "interrupt"} {
 		action := action
 		t.Run(action, func(t *testing.T) {
-			t.Parallel()
+			if runIsolatedServeTest(t) {
+				return
+			}
+			daemonProject := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(daemonProject, ".ntm"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(daemonProject, ".ntm", "policy.yaml"), []byte("version: 1\nblocked:\n  - pattern: 'review this'\n    reason: 'this project forbids the task'\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			t.Chdir(daemonProject)
+			reg := newPaneInputTMUXRegistry(t)
 			paneA := reg.nextPaneID()
 			paneB := reg.nextPaneID()
 			f := reg.fixture(t,
@@ -1804,12 +1846,17 @@ func TestAgentMessagePolicyChecksEverySelectedProject(t *testing.T) {
 }
 
 func TestAgentMessagePolicyRechecksBeforeDeliveryAndPreservesReceipts(t *testing.T) {
-	reg := newPaneInputTMUXRegistry(t)
+	if !isIsolatedServeTestChild() {
+		t.Parallel()
+	}
 	for _, action := range []string{"send", "interrupt"} {
 		for _, change := range []string{"respawn", "project policy"} {
 			action, change := action, change
 			t.Run(action+"/"+change, func(t *testing.T) {
-				t.Parallel()
+				if runIsolatedServeTest(t) {
+					return
+				}
+				reg := newPaneInputTMUXRegistry(t)
 				paneID := reg.nextPaneID()
 				pane := tmux.Pane{ID: paneID, Index: 2, PID: os.Getpid(), Type: tmux.AgentType("aider"), Command: "aider"}
 				f := reg.fixture(t, pane)
@@ -4132,6 +4179,9 @@ func TestHandleCASSSearch_EmptyQuery(t *testing.T) {
 // handleMemoryContext — validation
 
 func TestHandleMemoryContext_EmptySession(t *testing.T) {
+	if runIsolatedServeTest(t) {
+		return
+	}
 	// Isolate HOME/XDG so cm CLI fallback does not scan the developer's
 	// multi-gigabyte host CASS/CM stores during unit tests.
 	home := t.TempDir()
@@ -4779,6 +4829,9 @@ func TestHandleMemoryDaemonStart_CMNotInstalled(t *testing.T) {
 }
 
 func TestHandleMemoryDaemonStop_RunningDaemon(t *testing.T) {
+	if runIsolatedServeTest(t) {
+		return
+	}
 	tmpDir := t.TempDir()
 	pidsDir := filepath.Join(tmpDir, ".ntm", "pids")
 	if err := os.MkdirAll(pidsDir, 0o755); err != nil {
@@ -6701,6 +6754,9 @@ func TestLimitedLogBufferCapsOutput(t *testing.T) {
 }
 
 func TestStartMemoryDaemonAsync_KeepsDaemonAliveAfterStartup(t *testing.T) {
+	if runIsolatedServeTest(t) {
+		return
+	}
 	tmpDir := t.TempDir()
 	pidsDir := filepath.Join(tmpDir, ".ntm", "pids")
 	if err := os.MkdirAll(pidsDir, 0o755); err != nil {
@@ -6779,6 +6835,9 @@ func TestStartMemoryDaemonAsync_KeepsDaemonAliveAfterStartup(t *testing.T) {
 }
 
 func TestStartMemoryDaemonAsync_DoesNotAdoptDifferentDaemonPort(t *testing.T) {
+	if runIsolatedServeTest(t) {
+		return
+	}
 	tmpDir := t.TempDir()
 	pidsDir := filepath.Join(tmpDir, ".ntm", "pids")
 	if err := os.MkdirAll(pidsDir, 0o755); err != nil {
@@ -8601,6 +8660,9 @@ func TestHandlePolicyValidateV1_FileBased(t *testing.T) {
 // --- handleSafetyInstallV1 with force=true ---
 
 func TestHandleSafetyInstallV1_Force(t *testing.T) {
+	if runIsolatedServeTest(t) {
+		return
+	}
 	srv, _ := setupTestServer(t)
 	t.Setenv("HOME", t.TempDir()) // never touch the developer's ~/.ntm or ~/.claude
 
@@ -10444,6 +10506,9 @@ func TestInstallWrapperFile_ForceOverwrite(t *testing.T) {
 // --- handleSafetyInstallV1: success creates all files ---
 
 func TestHandleSafetyInstallV1_SuccessCreatesFiles(t *testing.T) {
+	if runIsolatedServeTest(t) {
+		return
+	}
 	s, _ := setupTestServer(t)
 
 	tmpHome := t.TempDir()
@@ -12313,6 +12378,9 @@ func TestHandleRollback_DryRunDirtyNoStash(t *testing.T) {
 // stash (success), checkout, success response path.
 
 func TestHandleRollback_FullGitIntegration(t *testing.T) {
+	if runIsolatedServeTest(t) {
+		return
+	}
 	s, _ := setupTestServer(t)
 
 	tmpHome := t.TempDir()
@@ -13446,6 +13514,9 @@ func TestDiscoverPipelineTemplates(t *testing.T) {
 // TestHandleSafetyInstallV1_FullFlow exercises handleSafetyInstallV1 end-to-end
 // with a fake HOME directory (lines 244-329 of safety.go).
 func TestHandleSafetyInstallV1_FullFlow(t *testing.T) {
+	if runIsolatedServeTest(t) {
+		return
+	}
 	tmpDir := t.TempDir()
 	t.Setenv("HOME", tmpDir)
 
@@ -14518,6 +14589,9 @@ func TestHandleSafetyInstallV1_MkdirAllError(t *testing.T) {
 // TestHandleSafetyInstallV1_PolicyWriteOnForce exercises the policy file
 // write path when force=true and policy already exists (line 306-311).
 func TestHandleSafetyInstallV1_PolicyWriteOnForce(t *testing.T) {
+	if runIsolatedServeTest(t) {
+		return
+	}
 	s, _ := setupTestServer(t)
 
 	tmpHome := t.TempDir()
@@ -14920,6 +14994,9 @@ func TestAuditMiddleware_RecordError(t *testing.T) {
 // TestHandleSafetyInstallV1_DefaultPolicyWriteError exercises the writeDefaultPolicyFile
 // error in handleSafetyInstallV1 (lines 307-311 of safety.go) by making policy.yaml a directory.
 func TestHandleSafetyInstallV1_DefaultPolicyWriteError(t *testing.T) {
+	if runIsolatedServeTest(t) {
+		return
+	}
 	tmpHome := t.TempDir()
 	t.Setenv("HOME", tmpHome)
 	s, _ := setupTestServer(t)

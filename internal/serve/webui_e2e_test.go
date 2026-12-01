@@ -125,6 +125,7 @@ func newWebUITestServer(t *testing.T) *httptest.Server {
 }
 
 func TestWebUIAllRoutesNonStub(t *testing.T) {
+	t.Parallel()
 	routes := webAppRoutes(t)
 
 	// Marker table and glob-derived inventory must agree in both directions.
@@ -177,6 +178,7 @@ func TestWebUIAllRoutesNonStub(t *testing.T) {
 }
 
 func TestWebUIDoesNotShadowAPIOr404(t *testing.T) {
+	t.Parallel()
 	ts := newWebUITestServer(t)
 
 	// API namespaces keep JSON semantics.
@@ -237,6 +239,7 @@ func TestWebUIDoesNotShadowAPIOr404(t *testing.T) {
 }
 
 func TestWebUINotMountedByDefault(t *testing.T) {
+	t.Parallel()
 	srv := New(Config{
 		Host:     "127.0.0.1",
 		Port:     0,
@@ -345,6 +348,9 @@ func waitForDOMCondition(ctx context.Context, desc, expr string) error {
 }
 
 func TestWebUIHeadlessChromeBrowserQualification(t *testing.T) {
+	if runIsolatedServeTest(t) {
+		return
+	}
 	chromeBin := lookupChromeBinary()
 	if chromeBin == "" {
 		t.Skip("no google-chrome/chromium/chromium-browser binary found in PATH")
@@ -718,6 +724,7 @@ func TestWebUIHeadlessChromeBrowserQualification(t *testing.T) {
 // internal/serve/server_ws.go isValidTopic() so the Web Cockpit can never
 // silently fail a subscription handshake.
 func TestWebSocketTopicParityGoAndWeb(t *testing.T) {
+	t.Parallel()
 	srcPath := filepath.Join("..", "..", "web", "src", "lib", "hooks", "use-query.tsx")
 	data, err := os.ReadFile(srcPath)
 	if err != nil {

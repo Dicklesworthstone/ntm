@@ -26,7 +26,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -49,6 +51,11 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
 
+const (
+	isolatedServeTestTargetEnv     = "NTM_SERVE_TEST_ISOLATED_TARGET"
+	serveStateSchemaSnapshotEnvVar = "NTM_SERVE_STATE_SCHEMA_SNAPSHOT_PATH"
+)
+
 var (
 	errServeTestAgentSpawnDisabled = errors.New("agent spawning disabled in serve unit tests")
 
@@ -57,17 +64,39 @@ var (
 	deadMailURLOnce sync.Once
 	deadMailBaseURL string
 
-	serveSchemaBootstrapOnce sync.Once
-	serveSchemaSnapshotBytes []byte
-	serveSchemaBootstrapErr  error
+	serveSchemaBootstrapOnce    sync.Once
+	serveSchemaSnapshotBytes    []byte
+	serveSchemaBootstrapErr     error
+	serveSchemaSnapshotFileOnce sync.Once
+	serveSchemaSnapshotFilePath string
+	serveSchemaSnapshotFileErr  error
 )
 
 func TestMain(m *testing.M) {
+	// Under `go test -race`, LLVM TSAN defaults to atexit_sleep_ms=1000, causing
+	// every re-exec'd serve helper subprocess to sleep 1s inside os.Exit. Disable
+	// only the artificial teardown sleep for child helpers while keeping full
+	// race detection intact.
+	if gorace := os.Getenv("GORACE"); !strings.Contains(gorace, "atexit_sleep_ms=") {
+		if gorace == "" {
+			_ = os.Setenv("GORACE", "atexit_sleep_ms=0")
+		} else {
+			_ = os.Setenv("GORACE", gorace+" atexit_sleep_ms=0")
+		}
+	}
 	agentmail.AvailabilityProbeBackoff = 5 * time.Millisecond
 	agentmail.ApplyRetryPolicy(3, 5)
 	tmux.PaneProcessStartPoll = 5 * time.Millisecond
 	tmux.DefaultClient.MaxSendDelay = 2 * time.Millisecond
+	pipeline.DefaultIdleDebounce = 15 * time.Millisecond
+	pipeline.StageIdlePollInterval = 15 * time.Millisecond
+	pipeline.BackgroundWorkerFlags = func() ([]string, error) {
+		return []string{"-test.run=^TestAPIDetachedPipelineProcess$", "--"}, nil
+	}
 	if os.Getenv("NTM_SERVE_TEST_ISOLATED") == "1" {
+		if os.Getenv("TMUX") == "" && os.Getenv("TMUX_PANE") == "" {
+			defaultServeTestTmuxTmpDir = os.Getenv("TMUX_TMPDIR")
+		}
 		os.Exit(m.Run())
 	}
 	socketRoot, err := os.MkdirTemp("", "ntmt")
@@ -86,15 +115,13 @@ func TestMain(m *testing.M) {
 		_ = os.Setenv("XDG_CONFIG_HOME", filepath.Join(dataHome, "config"))
 		_ = os.Setenv("XDG_STATE_HOME", filepath.Join(dataHome, "state"))
 	}
-	pipeline.DefaultIdleDebounce = 15 * time.Millisecond
-	pipeline.StageIdlePollInterval = 15 * time.Millisecond
-	pipeline.BackgroundWorkerFlags = func() ([]string, error) {
-		return []string{"-test.run=^TestAPIDetachedPipelineProcess$", "--"}, nil
-	}
 	_ = os.Setenv("AGENT_MAIL_URL", "http://127.0.0.1:1/mcp/")
 	_ = os.Setenv("NTM_SERVE_TEST_ISOLATED", "1")
 
 	code := m.Run()
+	if serveSchemaSnapshotFilePath != "" {
+		_ = os.Remove(serveSchemaSnapshotFilePath)
+	}
 	if dataHome != "" {
 		_ = os.RemoveAll(dataHome)
 	}
@@ -172,12 +199,144 @@ func buildSerializedMigratedStateImage() ([]byte, error) {
 func serveSchemaSnapshot(t testing.TB) []byte {
 	t.Helper()
 	serveSchemaBootstrapOnce.Do(func() {
+		if snapPath := os.Getenv(serveStateSchemaSnapshotEnvVar); snapPath != "" {
+			if data, err := os.ReadFile(snapPath); err == nil && len(data) > 0 {
+				serveSchemaSnapshotBytes = data
+				return
+			}
+		}
 		serveSchemaSnapshotBytes, serveSchemaBootstrapErr = buildSerializedMigratedStateImage()
 	})
 	if serveSchemaBootstrapErr != nil {
 		t.Fatalf("build serialized state schema image: %v", serveSchemaBootstrapErr)
 	}
 	return serveSchemaSnapshotBytes
+}
+
+func serveSchemaSnapshotFile(t testing.TB) string {
+	t.Helper()
+	if existing := os.Getenv(serveStateSchemaSnapshotEnvVar); existing != "" {
+		return existing
+	}
+	data := serveSchemaSnapshot(t)
+	serveSchemaSnapshotFileOnce.Do(func() {
+		f, err := os.CreateTemp("", "ntm-serve-schema-snap-*.db")
+		if err != nil {
+			serveSchemaSnapshotFileErr = err
+			return
+		}
+		path := f.Name()
+		if _, err := f.Write(data); err != nil {
+			_ = f.Close()
+			_ = os.Remove(path)
+			serveSchemaSnapshotFileErr = err
+			return
+		}
+		if err := f.Close(); err != nil {
+			_ = os.Remove(path)
+			serveSchemaSnapshotFileErr = err
+			return
+		}
+		serveSchemaSnapshotFilePath = path
+	})
+	if serveSchemaSnapshotFileErr != nil {
+		t.Fatalf("persist serve state schema snapshot: %v", serveSchemaSnapshotFileErr)
+	}
+	return serveSchemaSnapshotFilePath
+}
+
+func isIsolatedServeTestChild() bool {
+	return os.Getenv(isolatedServeTestTargetEnv) != ""
+}
+
+func setServeEnvSlice(env []string, key, value string) []string {
+	prefix := key + "="
+	out := make([]string, 0, len(env)+1)
+	for _, entry := range env {
+		if strings.HasPrefix(entry, prefix) {
+			continue
+		}
+		out = append(out, entry)
+	}
+	if value != "" {
+		out = append(out, prefix+value)
+	}
+	return out
+}
+
+func isolatedServeTestRunPattern(testName string) string {
+	parts := strings.Split(testName, "/")
+	for i, part := range parts {
+		parts[i] = "^" + regexp.QuoteMeta(part) + "$"
+	}
+	return strings.Join(parts, "/")
+}
+
+// runIsolatedServeTest runs the current test (or subtest) in a parallel
+// isolated child serve.test process so tests that mutate process-global state
+// (env vars, cwd, log/slog default writers, memoryStore, scannerStore,
+// tmux.DefaultClient, pipeline globals) execute concurrently with the rest of
+// the suite without racing.
+//
+// In the parent process it calls t.Parallel(), spawns the isolated child,
+// verifies pass/skip fidelity, and returns true (caller should return).
+// In the matching child process it returns false so the test body runs.
+func runIsolatedServeTest(t *testing.T) bool {
+	t.Helper()
+	if os.Getenv(isolatedServeTestTargetEnv) == t.Name() {
+		return false
+	}
+	t.Parallel()
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("locate test binary: %v", err)
+	}
+	args := []string{"-test.run=" + isolatedServeTestRunPattern(t.Name()), "-test.v"}
+	if testing.Short() {
+		args = append(args, "-test.short")
+	}
+
+	childRoot, err := os.MkdirTemp("", "ntms-")
+	if err != nil {
+		t.Fatalf("mkdir isolated child root: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(childRoot) })
+	childTmp := filepath.Join(childRoot, "t")
+	if err := os.MkdirAll(childTmp, 0o700); err != nil {
+		t.Fatalf("mkdir isolated child tmp: %v", err)
+	}
+	snapPath := serveSchemaSnapshotFile(t)
+
+	env := os.Environ()
+	env = setServeEnvSlice(env, "TMPDIR", childTmp)
+	env = setServeEnvSlice(env, "GOTMPDIR", "")
+	env = setServeEnvSlice(env, "XDG_DATA_HOME", filepath.Join(childRoot, "xdg-data"))
+	env = setServeEnvSlice(env, "XDG_CONFIG_HOME", filepath.Join(childRoot, "xdg-config"))
+	env = setServeEnvSlice(env, "XDG_STATE_HOME", filepath.Join(childRoot, "xdg-state"))
+	env = setServeEnvSlice(env, "NTM_STATE_DIR", "")
+	env = setServeEnvSlice(env, "TMUX", "")
+	env = setServeEnvSlice(env, "TMUX_PANE", "")
+	env = setServeEnvSlice(env, "AGENT_MAIL_URL", "http://127.0.0.1:1/mcp/")
+	env = setServeEnvSlice(env, serveStateSchemaSnapshotEnvVar, snapPath)
+	env = setServeEnvSlice(env, isolatedServeTestTargetEnv, t.Name())
+	env = setServeEnvSlice(env, "NTM_SERVE_TEST_ISOLATED", "1")
+
+	cmd := exec.CommandContext(t.Context(), exe, args...)
+	cmd.Env = env
+	cmd.WaitDelay = 5 * time.Second
+	out, err := cmd.CombinedOutput()
+	outStr := string(out)
+	if err != nil {
+		t.Fatalf("isolated test %s failed: %v\n%s", t.Name(), err, outStr)
+	}
+	if strings.Contains(outStr, "--- SKIP: "+t.Name()+" ") {
+		t.Skipf("isolated test %s skipped:\n%s", t.Name(), outStr)
+	}
+	if !strings.Contains(outStr, "--- PASS: "+t.Name()+" ") {
+		t.Fatalf("isolated test %s did not report PASS:\n%s", t.Name(), outStr)
+	}
+	return true
 }
 
 func openFastMigratedMemoryStore(t testing.TB) *state.Store {
@@ -6597,6 +6756,9 @@ steps:
 }
 
 func TestExecPipelineInline_UsesServerProjectDir(t *testing.T) {
+	if runIsolatedServeTest(t) {
+		return
+	}
 	srv, _ := setupTestServer(t)
 	projectDir := t.TempDir()
 	srv.projectDir = projectDir
@@ -8958,6 +9120,9 @@ func TestWSAttentionSubscription(t *testing.T) {
 }
 
 func TestServerAttentionSubscriptionDeliversLiveEventOnce(t *testing.T) {
+	if runIsolatedServeTest(t) {
+		return
+	}
 	feed := robot.NewAttentionFeed(robot.AttentionFeedConfig{JournalSize: 8, HeartbeatInterval: 0})
 	oldFeed := robot.GetAttentionFeed()
 	robot.SetAttentionFeed(feed)

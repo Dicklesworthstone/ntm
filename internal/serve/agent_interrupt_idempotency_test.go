@@ -21,6 +21,7 @@ import (
 // header into the durable operation ID and surfaces the idempotency refusals
 // as client conflicts (409), not server faults.
 func TestHandleAgentInterruptV1IdempotencyRefusalsAreConflicts(t *testing.T) {
+	t.Parallel()
 	srv, _ := setupTestServer(t)
 
 	for _, code := range []string{robot.ErrCodeIdempotencyConflict, robot.ErrCodeOperationInProgress, robot.ErrCodeOperationOutcomeUnknown} {
@@ -64,8 +65,11 @@ func TestHandleAgentInterruptV1IdempotencyRefusalsAreConflicts(t *testing.T) {
 // Without it, a caller recovering from a timeout loses the original targets
 // and cannot distinguish an unstarted operation from ambiguous delivery.
 func TestHandleAgentActuationV1PreservesUnknownOperationReceipt(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"send", "interrupt"} {
+		kind := kind
 		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
 			srv, _ := setupTestServer(t)
 			started := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 			op := &robot.OperationInfo{
@@ -233,6 +237,7 @@ func TestHandleAgentInterruptV1IdempotencyKeyIsDurable(t *testing.T) {
 }
 
 func TestRequestIdentityLifecycleEndpointsV1(t *testing.T) {
+	t.Parallel()
 	srv, _ := setupTestServer(t)
 	router := srv.Router()
 

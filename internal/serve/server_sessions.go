@@ -447,12 +447,28 @@ func (s *Server) handleSessionEventsV1(w http.ResponseWriter, r *http.Request, s
 	}, reqID)
 }
 
+func writeRobotResponseError(w http.ResponseWriter, resp robot.RobotResponse, reqID string) {
+	errCode := resp.ErrorCode
+	if errCode == "" {
+		errCode = ErrCodeInternalError
+	}
+	var details map[string]interface{}
+	if resp.Hint != "" {
+		details = map[string]interface{}{"hint": resp.Hint}
+	}
+	writeErrorResponse(w, robotErrorHTTPStatus(errCode), errCode, resp.Error, details, reqID)
+}
+
 // handleRobotStatusV1 handles GET /api/v1/robot/status.
 func (s *Server) handleRobotStatusV1(w http.ResponseWriter, r *http.Request) {
 	reqID := requestIDFromContext(r.Context())
 	output, err := robot.GetStatusWithOptions(s.robotPaginationOptions())
 	if err != nil {
 		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, err.Error(), nil, reqID)
+		return
+	}
+	if !output.Success {
+		writeRobotResponseError(w, output.RobotResponse, reqID)
 		return
 	}
 	data, err := toJSONMap(output)
@@ -474,6 +490,10 @@ func (s *Server) handleRobotHealthV1(w http.ResponseWriter, r *http.Request) {
 	output, err := robot.GetHealthContextForProject(r.Context(), s.projectDirSnapshot())
 	if err != nil {
 		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, err.Error(), nil, reqID)
+		return
+	}
+	if !output.Success {
+		writeRobotResponseError(w, output.RobotResponse, reqID)
 		return
 	}
 	data, err := toJSONMap(output)
@@ -536,6 +556,10 @@ func (s *Server) handleRobotSnapshotV1(w http.ResponseWriter, r *http.Request) {
 	output, err := robot.GetSnapshotWithOptions(nil, opts)
 	if err != nil {
 		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, err.Error(), nil, reqID)
+		return
+	}
+	if !output.Success {
+		writeRobotResponseError(w, output.RobotResponse, reqID)
 		return
 	}
 	data, err := toJSONMap(output)
@@ -623,28 +647,40 @@ func (s *Server) handleRobotDigestV1(w http.ResponseWriter, r *http.Request) {
 		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, err.Error(), nil, reqID)
 		return
 	}
-	if !output.Success && output.ErrorCode == robot.ErrCodeCursorExpired {
-		oldestCursor := int64(0)
-		newestCursor := int64(0)
-		retention := time.Duration(0)
-		if feed != nil {
-			newestCursor = feed.CurrentCursor()
-		}
-		if output.ReplayWindow != nil {
-			oldestCursor = output.ReplayWindow.OldestCursor
-			if parsed, err := time.ParseDuration(output.ReplayWindow.RetentionPeriod); err == nil {
-				retention = parsed
+	if !output.Success {
+		if output.ErrorCode == robot.ErrCodeCursorExpired {
+			oldestCursor := int64(0)
+			newestCursor := int64(0)
+			retention := time.Duration(0)
+			if feed != nil {
+				newestCursor = feed.CurrentCursor()
 			}
+			if output.ReplayWindow != nil {
+				oldestCursor = output.ReplayWindow.OldestCursor
+				if parsed, err := time.ParseDuration(output.ReplayWindow.RetentionPeriod); err == nil {
+					retention = parsed
+				}
+			}
+			payload := attentionCursorExpiredPayload(&robot.CursorExpiredError{
+				RequestedCursor: sinceCursor,
+				EarliestCursor:  oldestCursor,
+				RetentionPeriod: retention,
+			}, newestCursor)
+			if reqID != "" {
+				payload["request_id"] = reqID
+			}
+			writeJSON(w, http.StatusConflict, payload)
+			return
 		}
-		payload := attentionCursorExpiredPayload(&robot.CursorExpiredError{
-			RequestedCursor: sinceCursor,
-			EarliestCursor:  oldestCursor,
-			RetentionPeriod: retention,
-		}, newestCursor)
-		if reqID != "" {
-			payload["request_id"] = reqID
+		errCode := output.ErrorCode
+		if errCode == "" {
+			errCode = ErrCodeInternalError
 		}
-		writeJSON(w, http.StatusConflict, payload)
+		var details map[string]interface{}
+		if output.Hint != "" {
+			details = map[string]interface{}{"hint": output.Hint}
+		}
+		writeErrorResponse(w, robotErrorHTTPStatus(errCode), errCode, output.Error, details, reqID)
 		return
 	}
 	data, err := toJSONMap(output)
@@ -749,6 +785,10 @@ func (s *Server) handleRobotDashboardV1(w http.ResponseWriter, r *http.Request) 
 		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, err.Error(), nil, reqID)
 		return
 	}
+	if !output.Success {
+		writeRobotResponseError(w, output.RobotResponse, reqID)
+		return
+	}
 	data, err := toJSONMap(output)
 	if err != nil {
 		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to encode robot dashboard", map[string]interface{}{
@@ -768,6 +808,10 @@ func (s *Server) handleRobotTerseV1(w http.ResponseWriter, r *http.Request) {
 	output, err := robot.GetTerseForStoreWithProject(s.stateStore, nil, s.projectDirSnapshot(), s.getAttentionFeed())
 	if err != nil {
 		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, err.Error(), nil, reqID)
+		return
+	}
+	if !output.Success {
+		writeRobotResponseError(w, output.RobotResponse, reqID)
 		return
 	}
 	data, err := toJSONMap(output)
@@ -791,6 +835,10 @@ func (s *Server) handleRobotTriageV1(w http.ResponseWriter, r *http.Request) {
 		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, err.Error(), nil, reqID)
 		return
 	}
+	if !output.Success {
+		writeRobotResponseError(w, output.RobotResponse, reqID)
+		return
+	}
 	data, err := toJSONMap(output)
 	if err != nil {
 		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to encode robot triage", map[string]interface{}{
@@ -812,6 +860,10 @@ func (s *Server) handleRobotPlanV1(w http.ResponseWriter, r *http.Request) {
 		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, err.Error(), nil, reqID)
 		return
 	}
+	if !output.Success {
+		writeRobotResponseError(w, output.RobotResponse, reqID)
+		return
+	}
 	data, err := toJSONMap(output)
 	if err != nil {
 		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to encode robot plan", map[string]interface{}{
@@ -831,6 +883,10 @@ func (s *Server) handleRobotGraphV1(w http.ResponseWriter, r *http.Request) {
 	output, err := robot.GetGraphForProject(s.projectDirSnapshot())
 	if err != nil {
 		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, err.Error(), nil, reqID)
+		return
+	}
+	if !output.Success {
+		writeRobotResponseError(w, output.RobotResponse, reqID)
 		return
 	}
 	data, err := toJSONMap(output)
@@ -878,6 +934,10 @@ func (s *Server) handleRobotActivityV1(w http.ResponseWriter, r *http.Request) {
 		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, err.Error(), nil, reqID)
 		return
 	}
+	if !output.Success {
+		writeRobotResponseError(w, output.RobotResponse, reqID)
+		return
+	}
 	data, err := toJSONMap(output)
 	if err != nil {
 		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to encode robot activity", map[string]interface{}{
@@ -898,6 +958,10 @@ func (s *Server) handleRobotAlertsV1(w http.ResponseWriter, r *http.Request) {
 	output, err := robot.GetAlertsDetailedForProject(includeResolved, s.projectDirSnapshot())
 	if err != nil {
 		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, err.Error(), nil, reqID)
+		return
+	}
+	if !output.Success {
+		writeRobotResponseError(w, output.RobotResponse, reqID)
 		return
 	}
 	data, err := toJSONMap(output)

@@ -15,6 +15,7 @@ import (
 )
 
 func TestIncidentsAndHandoffsOpenAPIReflection(t *testing.T) {
+	t.Parallel()
 	spec, err := GenerateOpenAPISpecFromRouter("dev", "http://127.0.0.1:7337")
 	if err != nil {
 		t.Fatalf("GenerateOpenAPISpecFromRouter: %v", err)
@@ -127,6 +128,7 @@ func doServeJSONRequest(t *testing.T, router http.Handler, method, target string
 }
 
 func TestIncidentsRESTEndpointsLifecycle(t *testing.T) {
+	t.Parallel()
 	// 1. Nil StateStore -> 503 Service Unavailable
 	nilStoreSrv := New(Config{ProjectDir: t.TempDir()})
 	t.Cleanup(nilStoreSrv.Stop)

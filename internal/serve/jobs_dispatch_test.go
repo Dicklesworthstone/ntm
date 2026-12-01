@@ -269,6 +269,9 @@ exit 0
 // completes with the restored pane count and tmux received new-session for
 // the checkpoint's session.
 func TestJobDispatchCheckpointRestore(t *testing.T) {
+	if runIsolatedServeTest(t) {
+		return
+	}
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	tmuxLog := installFakeTmux(t)
@@ -324,8 +327,15 @@ func TestJobDispatchCheckpointRestore(t *testing.T) {
 }
 
 func TestJobCheckpointPaneDirectoriesRespectExplicitProjectScope(t *testing.T) {
+	if !isIsolatedServeTestChild() {
+		t.Parallel()
+	}
 	for _, explicit := range []bool{false, true} {
+		explicit := explicit
 		t.Run(fmt.Sprintf("custom_directory=%v", explicit), func(t *testing.T) {
+			if runIsolatedServeTest(t) {
+				return
+			}
 			cp, logPath := restoreCheckpointHTTPFixture(t, 1)
 			outside := t.TempDir()
 			cp.Session.Panes[0].WorkingDir = outside
@@ -366,6 +376,9 @@ func TestJobCheckpointPaneDirectoriesRespectExplicitProjectScope(t *testing.T) {
 // TestJobDispatchCheckpointRestoreFailure: restoring a checkpoint that does
 // not exist must land in FAILED with the real load error.
 func TestJobDispatchCheckpointRestoreFailure(t *testing.T) {
+	if runIsolatedServeTest(t) {
+		return
+	}
 	t.Setenv("HOME", t.TempDir())
 
 	srv := NewHermeticServer("test")
@@ -410,6 +423,9 @@ func saveJobRestoreFixture(t *testing.T, paneCount int) map[string]interface{} {
 }
 
 func TestCheckpointJobFailureRetainsPartialResult(t *testing.T) {
+	if runIsolatedServeTest(t) {
+		return
+	}
 	installFakeTmux(t)
 	t.Setenv("NTM_JOB_RESTORE_FAIL", "split-window")
 	params := saveJobRestoreFixture(t, 2)
@@ -423,6 +439,9 @@ func TestCheckpointJobFailureRetainsPartialResult(t *testing.T) {
 }
 
 func TestCheckpointJobCancellationStopsWorker(t *testing.T) {
+	if runIsolatedServeTest(t) {
+		return
+	}
 	log := installFakeTmux(t)
 	t.Setenv("NTM_JOB_RESTORE_BLOCK", "new-session")
 	params := saveJobRestoreFixture(t, 1)
@@ -478,6 +497,9 @@ func TestCheckpointJobCancellationStopsWorker(t *testing.T) {
 }
 
 func TestCheckpointJobHTTPPartialFailure(t *testing.T) {
+	if runIsolatedServeTest(t) {
+		return
+	}
 	installFakeTmux(t)
 	t.Setenv("NTM_JOB_RESTORE_FAIL", "split-window")
 	params := saveJobRestoreFixture(t, 2)

@@ -294,6 +294,29 @@ func bindJobExecutionProject(frozen CreateJobRequest, selection jobProjectSelect
 		if err != nil {
 			return frozen, fmt.Errorf("%w: resolve swarm project: %v", errInvalidJobRequest, err)
 		}
+	case JobTypeEnsembleSpawn:
+		projectDir := ""
+		value, supplied, err := lookupParamCaseInsensitive(frozen.Params, "project_dir")
+		if err != nil {
+			return frozen, err
+		}
+		if supplied && value != nil {
+			dir, ok := value.(string)
+			if !ok {
+				return frozen, fmt.Errorf("%w: project_dir must be a string", errInvalidJobRequest)
+			}
+			projectDir = strings.TrimSpace(dir)
+		}
+		if projectDir == "" {
+			projectDir = strings.TrimSpace(selection.projectDir)
+		}
+		if projectDir != "" {
+			resolved, err := ResolveProjectDir(projectDir)
+			if err != nil {
+				return frozen, fmt.Errorf("%w: resolve ensemble project: %v", errInvalidJobRequest, err)
+			}
+			frozen.executionProjectDir = resolved
+		}
 	}
 	return frozen, nil
 }
@@ -358,9 +381,12 @@ func (s *Server) authorizeJobProjectOverride(ctx context.Context, frozen CreateJ
 				return fmt.Errorf("%w: project_dir must be a string", errInvalidJobRequest)
 			}
 			if explicit := strings.TrimSpace(dir); explicit != "" {
-				resolved, err := ResolveProjectDir(explicit)
-				if err != nil {
-					return fmt.Errorf("%w: %v", errInvalidJobRequest, err)
+				resolved := frozen.executionProjectDir
+				if resolved == "" {
+					resolved, err = ResolveProjectDir(explicit)
+					if err != nil {
+						return fmt.Errorf("%w: %v", errInvalidJobRequest, err)
+					}
 				}
 				return s.authorizeProjectDirOverride(ctx, resolved)
 			}
@@ -392,10 +418,11 @@ func (s *Server) jobExecutionServer(req CreateJobRequest) *Server {
 		return s
 	}
 	view := &Server{
-		projectDir:  req.executionProjectDir,
-		wsHub:       s.wsHub,
-		shutdownCh:  s.shutdownCh,
-		bgObservers: s.bgObservers,
+		projectDir:     req.executionProjectDir,
+		mainConfigPath: s.mainConfigPath,
+		wsHub:          s.wsHub,
+		shutdownCh:     s.shutdownCh,
+		bgObservers:    s.bgObservers,
 	}
 	if req.Type == JobTypeWorkflowRun {
 		view.recoveryConfig = s.recoveryConfig

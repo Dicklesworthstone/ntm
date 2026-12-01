@@ -12,6 +12,7 @@ import (
 )
 
 func TestSwarmJobLaunchReadinessHTTP(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name    string
 		timeout string
@@ -24,7 +25,9 @@ func TestSwarmJobLaunchReadinessHTTP(t *testing.T) {
 		{name: "case folded key", timeout: "45s", field: "LAUNCH_READY_TIMEOUT"},
 		{name: "omitted"},
 	} {
+		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			srv := NewHermeticServer("test")
 			defer srv.Stop()
 			options := make(chan robot.SpawnOptions, 1)
@@ -97,8 +100,11 @@ func TestSwarmJobLaunchReadinessHTTP(t *testing.T) {
 }
 
 func TestSwarmJobLaunchReadinessRejectsInvalidInputHTTP(t *testing.T) {
+	t.Parallel()
 	for _, value := range []string{`"0s"`, `"-1s"`, `"invalid"`, `"999999999999999999h"`, `""`, `null`, `10`, `true`, `{}`} {
+		value := value
 		t.Run(value, func(t *testing.T) {
+			t.Parallel()
 			srv := NewHermeticServer("test")
 			defer srv.Stop()
 			called := make(chan struct{}, 1)
@@ -121,6 +127,7 @@ func TestSwarmJobLaunchReadinessRejectsInvalidInputHTTP(t *testing.T) {
 }
 
 func TestSpawnJobReadinessProgressRetainsEarlierAgents(t *testing.T) {
+	t.Parallel()
 	var snapshots []map[string]interface{}
 	ctx := context.WithValue(context.Background(), jobProgressContextKey{}, jobProgressReporter(func(result map[string]interface{}) error {
 		snapshots = append(snapshots, result)

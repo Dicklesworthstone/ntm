@@ -34,6 +34,9 @@ import (
 )
 
 func TestParallelServersProjectionStoreIsolation(t *testing.T) {
+	if runIsolatedServeTest(t) {
+		return
+	}
 	prepareRobotAPIContractEnv(t)
 
 	const serverCount = 4

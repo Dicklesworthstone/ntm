@@ -1031,9 +1031,12 @@ func probeMemoryDaemonPort(port int) bool {
 
 func (s *Server) waitForMemoryDaemon(port int, sessionID string, spawnedPID int, portBusyBeforeStart bool, exitCh <-chan struct{}, timeout time.Duration) *MemoryDaemonInfo {
 	deadline := time.Now().Add(timeout)
+	shutdownCh := s.shutdownChan()
 	for {
 		select {
 		case <-exitCh:
+			return &MemoryDaemonInfo{State: DaemonStateStopped}
+		case <-shutdownCh:
 			return &MemoryDaemonInfo{State: DaemonStateStopped}
 		default:
 		}
@@ -1050,6 +1053,8 @@ func (s *Server) waitForMemoryDaemon(port int, sessionID string, spawnedPID int,
 		if !portBusyBeforeStart && spawnedPID > 0 && process.IsAlive(spawnedPID) && probeMemoryDaemonPort(port) {
 			select {
 			case <-exitCh:
+				return &MemoryDaemonInfo{State: DaemonStateStopped}
+			case <-shutdownCh:
 				return &MemoryDaemonInfo{State: DaemonStateStopped}
 			default:
 			}
@@ -1071,6 +1076,9 @@ func (s *Server) waitForMemoryDaemon(port int, sessionID string, spawnedPID int,
 		timer := time.NewTimer(remaining)
 		select {
 		case <-exitCh:
+			timer.Stop()
+			return &MemoryDaemonInfo{State: DaemonStateStopped}
+		case <-shutdownCh:
 			timer.Stop()
 			return &MemoryDaemonInfo{State: DaemonStateStopped}
 		case <-timer.C:
@@ -1165,15 +1173,33 @@ func (s *Server) handleMemoryDaemonStart(w http.ResponseWriter, r *http.Request)
 
 	slog.Info("starting memory daemon", "request_id", reqID, "port", port, "session_id", sessionID)
 
+	// Start daemon in background under the server's tracked observer group,
+	// releasing it only after broadcasting "memory.daemon.starting" so
+	// immediate status/WS consumers see "starting" strictly before any terminal
+	// state while shutdown 503 rejections never publish a spurious start event.
+	startingPublished := make(chan struct{})
+	if s.bgObservers != nil {
+		if !s.bgObservers.start(func(_ context.Context) {
+			<-startingPublished
+			s.startMemoryDaemonAsync(port, sessionID, startGen)
+		}) {
+			memoryStore.MarkStoppedIfMatches(startGen, sessionID, 0)
+			writeErrorResponse(w, http.StatusServiceUnavailable, ErrCodeServiceUnavail, "server is shutting down", nil, reqID)
+			return
+		}
+	} else {
+		go func() {
+			<-startingPublished
+			s.startMemoryDaemonAsync(port, sessionID, startGen)
+		}()
+	}
+
 	// Publish event
 	s.publishMemoryEvent("memory.daemon.starting", map[string]interface{}{
 		"port":       port,
 		"session_id": sessionID,
 	})
-
-	// Start daemon in background after publishing the transitional state so
-	// immediate status checks do not race a failed startup and revert to "stopped".
-	go s.startMemoryDaemonAsync(port, sessionID, startGen)
+	close(startingPublished)
 
 	writeSuccessResponse(w, http.StatusAccepted, map[string]interface{}{
 		"state":      DaemonStateStarting,
@@ -1193,6 +1219,14 @@ func (s *Server) startMemoryDaemonAsync(port int, sessionID string, startGen uin
 	if startGen == 0 {
 		slog.Warn("skipping memory daemon start; another transition is active", "port", port, "session_id", sessionID)
 		return
+	}
+	if shutdownCh := s.shutdownChan(); shutdownCh != nil {
+		select {
+		case <-shutdownCh:
+			memoryStore.MarkStoppedIfMatches(startGen, sessionID, 0)
+			return
+		default:
+		}
 	}
 	// The daemon must outlive this startup helper, so use a plain exec.Cmd.
 	cmd := memoryDaemonCommand(s.projectDirSnapshot(), port)

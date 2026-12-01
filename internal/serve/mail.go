@@ -1302,6 +1302,28 @@ func (s *Server) handleRequestContact(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	projectKey := s.mailProjectKey(r)
+	toProject := strings.TrimSpace(req.ToProject)
+	if toProject != "" && !agentmail.ProjectKeysEquivalent(toProject, projectKey) {
+		rc := RoleFromContext(r.Context())
+		if rc != nil && !rc.Role.HasPermission(PermSystemConfig) {
+			if !filepath.IsAbs(toProject) {
+				writeErrorResponse(w, http.StatusForbidden, ErrCodeForbidden, errProjectDirOverrideForbidden.Error(), nil, reqID)
+				return
+			}
+			resolvedToProject, err := ResolveProjectDir(toProject)
+			if err != nil {
+				writeErrorResponse(w, http.StatusForbidden, ErrCodeForbidden, errProjectDirOverrideForbidden.Error(), nil, reqID)
+				return
+			}
+			if err := s.authorizeProjectDirOverride(r.Context(), resolvedToProject); err != nil {
+				writeErrorResponse(w, http.StatusForbidden, ErrCodeForbidden, err.Error(), nil, reqID)
+				return
+			}
+			toProject = resolvedToProject
+		}
+	}
+
 	client, err := s.getMailClient()
 	if err != nil {
 		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to create mail client", nil, reqID)
@@ -1316,10 +1338,10 @@ func (s *Server) handleRequestContact(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	result, err := client.RequestContact(ctx, agentmail.RequestContactOptions{
-		ProjectKey: s.mailProjectKey(r),
+		ProjectKey: projectKey,
 		FromAgent:  req.FromAgent,
 		ToAgent:    req.ToAgent,
-		ToProject:  req.ToProject,
+		ToProject:  toProject,
 		Reason:     req.Reason,
 		TTLSeconds: req.TTLSeconds,
 	})

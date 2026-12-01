@@ -400,6 +400,9 @@ func TestPipelineRemoteControlProcessHelper(t *testing.T) {
 }
 
 func TestPipelineResumeHTTPRecoversConfirmedDeliveryWithoutResending(t *testing.T) {
+	if runIsolatedServeTest(t) {
+		return
+	}
 	root := t.TempDir()
 	workflow := &pipeline.Workflow{SchemaVersion: pipeline.SchemaVersion, Name: "http-agent-recovery", Steps: []pipeline.Step{
 		{ID: "agent", Pane: pipeline.PaneSpec{Index: 1}, Prompt: "Work on this HTTP request", Wait: pipeline.WaitTime, Timeout: pipeline.Duration{Duration: 50 * time.Millisecond}},
@@ -807,11 +810,16 @@ func pipelineRecoveryHTTPAssertNoSend(t *testing.T, logPath string) {
 }
 
 func TestPipelineRecoverHTTPAcceptsThenResumesWithoutResending(t *testing.T) {
-	reg := newKeyedPipelineRecoveryHTTPTmux(t)
+	if !isIsolatedServeTestChild() {
+		t.Parallel()
+	}
 	for _, kind := range []string{"prompt", "template"} {
 		kind := kind
 		t.Run(kind, func(t *testing.T) {
-			t.Parallel()
+			if runIsolatedServeTest(t) {
+				return
+			}
+			reg := newKeyedPipelineRecoveryHTTPTmux(t)
 			srv, _ := setupTestServer(t)
 			srv.auth = AuthConfig{Mode: AuthModeAPIKey, APIKey: "pipeline-recovery-test-key", Role: RoleOperator}
 			root := srv.projectDir
@@ -890,11 +898,16 @@ func TestPipelineRecoverHTTPAcceptsThenResumesWithoutResending(t *testing.T) {
 }
 
 func TestPipelineRecoverHTTPRefusalsPreserveJournal(t *testing.T) {
-	reg := newKeyedPipelineRecoveryHTTPTmux(t)
+	if !isIsolatedServeTestChild() {
+		t.Parallel()
+	}
 	for _, scenario := range []string{"stale receipt", "changed pane lifetime", "lost output boundary", "live owner", "conflicting reason", "missing workflow"} {
 		scenario := scenario
 		t.Run(scenario, func(t *testing.T) {
-			t.Parallel()
+			if runIsolatedServeTest(t) {
+				return
+			}
+			reg := newKeyedPipelineRecoveryHTTPTmux(t)
 			srv, _ := setupTestServer(t)
 			srv.auth = AuthConfig{Mode: AuthModeAPIKey, APIKey: "pipeline-recovery-test-key", Role: RoleOperator}
 			root := srv.projectDir
@@ -1032,6 +1045,9 @@ func TestPipelineRecoverHTTPRejectsMalformedDecisions(t *testing.T) {
 }
 
 func TestPipelineRecoverHTTPAuthenticationAndProjectScope(t *testing.T) {
+	if runIsolatedServeTest(t) {
+		return
+	}
 	srv, _ := setupTestServer(t)
 	srv.auth = AuthConfig{Mode: AuthModeAPIKey, APIKey: "pipeline-recovery-test-key", Role: RoleViewer}
 	root := srv.projectDir
@@ -1078,6 +1094,9 @@ func TestPipelineRecoverHTTPAuthenticationAndProjectScope(t *testing.T) {
 }
 
 func TestPipelineRecoverHTTPIdempotencyIsProjectScoped(t *testing.T) {
+	if runIsolatedServeTest(t) {
+		return
+	}
 	srv, _ := setupTestServer(t)
 	srv.auth = AuthConfig{Mode: AuthModeAPIKey, APIKey: "pipeline-recovery-test-key", Role: RoleAdmin}
 	root := srv.projectDir
@@ -1165,6 +1184,9 @@ func TestPipelineRecoverHTTPIdempotencyIsProjectScoped(t *testing.T) {
 }
 
 func TestPipelineRecoverHTTPCancellationPreservesReceipt(t *testing.T) {
+	if runIsolatedServeTest(t) {
+		return
+	}
 	srv, _ := setupTestServer(t)
 	srv.auth = AuthConfig{Mode: AuthModeAPIKey, APIKey: "pipeline-recovery-test-key", Role: RoleOperator}
 	root := srv.projectDir
@@ -1224,6 +1246,9 @@ func TestPipelineRecoverHTTPCancellationPreservesReceipt(t *testing.T) {
 }
 
 func TestPipelineRecoverHTTPPreservesConfiguredRedaction(t *testing.T) {
+	if runIsolatedServeTest(t) {
+		return
+	}
 	srv, _ := setupTestServer(t)
 	srv.auth = AuthConfig{Mode: AuthModeAPIKey, APIKey: "pipeline-recovery-test-key", Role: RoleOperator}
 	srv.redactionCfg = &RedactionConfig{Enabled: true, Config: redaction.Config{Mode: redaction.ModeRedact}}
@@ -1648,6 +1673,9 @@ func pipelineScopeHTTPWriteWorkflow(t *testing.T, root, name string) {
 }
 
 func TestPipelineHTTPProjectScopeRunAndReplay(t *testing.T) {
+	if runIsolatedServeTest(t) {
+		return
+	}
 	srv, _ := setupTestServer(t)
 	srv.auth = AuthConfig{Mode: AuthModeAPIKey, APIKey: "pipeline-recovery-test-key", Role: RoleAdmin}
 	srv.redactionCfg = &RedactionConfig{Enabled: true, Config: redaction.Config{Mode: redaction.ModeRedact}}
@@ -1707,6 +1735,9 @@ func TestPipelineHTTPProjectScopeRunAndReplay(t *testing.T) {
 }
 
 func TestPipelineHTTPProjectScopePreservesUnconfiguredPolicy(t *testing.T) {
+	if runIsolatedServeTest(t) {
+		return
+	}
 	srv, _ := setupTestServer(t)
 	srv.auth = AuthConfig{Mode: AuthModeAPIKey, APIKey: "pipeline-recovery-test-key", Role: RoleAdmin}
 	project := srv.projectDir

@@ -66,6 +66,9 @@ func initParityGitRepo(t *testing.T) string {
 //   - Robot spawn (internal/robot.GetSpawn)
 //   - REST HTTP spawn (POST /api/v1/sessions/{id}/agents/spawn)
 func TestORISpawnParityAcrossCLIRobotAndREST(t *testing.T) {
+	if runIsolatedServeTest(t) {
+		return
+	}
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))

@@ -49,6 +49,27 @@ func (g *bgPipelineObserverGroup) shutdownAndWait() {
 	g.wg.Wait()
 }
 
+func (g *bgPipelineObserverGroup) start(fn func(ctx context.Context)) bool {
+	if g == nil {
+		return false
+	}
+	g.mu.Lock()
+	if g.closed {
+		g.mu.Unlock()
+		return false
+	}
+	taskCtx, cancelTask := context.WithCancel(g.ctx)
+	g.wg.Add(1)
+	g.mu.Unlock()
+
+	go func() {
+		defer g.wg.Done()
+		defer cancelTask()
+		fn(taskCtx)
+	}()
+	return true
+}
+
 // startBackgroundPipeline returns only after a separate worker has acquired
 // run ownership and published pending state. No parent registry entry or
 // Executor is created: either would shadow durable state after a server restart.
@@ -86,22 +107,7 @@ func (s *Server) startBackgroundPipelineObserver(projectDir, runID, workflowID, 
 	if s == nil || s.wsHub == nil {
 		return
 	}
-	g := s.bgObservers
-	if g == nil {
-		return
-	}
-	g.mu.Lock()
-	if g.closed {
-		g.mu.Unlock()
-		return
-	}
-	observerCtx, cancelObserver := context.WithCancel(g.ctx)
-	g.wg.Add(1)
-	g.mu.Unlock()
-
-	go func() {
-		defer g.wg.Done()
-		defer cancelObserver()
+	s.bgObservers.start(func(observerCtx context.Context) {
 		defer func() {
 			if recovered := recover(); recovered != nil {
 				slog.Error("background pipeline observer panicked", "run_id", runID, "panic", recovered)
@@ -113,7 +119,7 @@ func (s *Server) startBackgroundPipelineObserver(projectDir, runID, workflowID, 
 		if err != nil && !errors.Is(err, context.Canceled) {
 			slog.Warn("background pipeline event relay stopped", "run_id", runID, "error", err)
 		}
-	}()
+	})
 }
 
 func (s *Server) publishPipelineProgress(runID, workflowID, session string, event pipeline.ProgressEvent) {

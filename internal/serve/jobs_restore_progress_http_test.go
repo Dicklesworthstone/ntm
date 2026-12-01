@@ -14,6 +14,9 @@ import (
 )
 
 func TestRestoreJobProgressHTTPPersistsBeforeActuationAndSurvivesCancellation(t *testing.T) {
+	if runIsolatedServeTest(t) {
+		return
+	}
 	t.Setenv("HOME", t.TempDir())
 	dir := t.TempDir()
 	ready, calls := filepath.Join(dir, "ready"), filepath.Join(dir, "calls")
