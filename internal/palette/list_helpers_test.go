@@ -8,41 +8,6 @@ import (
 )
 
 // ---------------------------------------------------------------------------
-// intsToStrings
-// ---------------------------------------------------------------------------
-
-func TestIntsToStrings(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name  string
-		input []int
-		want  []string
-	}{
-		{"single", []int{42}, []string{"42"}},
-		{"multiple", []int{1, 2, 3}, []string{"1", "2", "3"}},
-		{"empty", []int{}, []string{}},
-		{"negative", []int{-1, 0, 1}, []string{"-1", "0", "1"}},
-		{"large", []int{1000000}, []string{"1000000"}},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			got := intsToStrings(tc.input)
-			if len(got) != len(tc.want) {
-				t.Fatalf("intsToStrings(%v) len = %d, want %d", tc.input, len(got), len(tc.want))
-			}
-			for i := range got {
-				if got[i] != tc.want[i] {
-					t.Errorf("intsToStrings(%v)[%d] = %q, want %q", tc.input, i, got[i], tc.want[i])
-				}
-			}
-		})
-	}
-}
-
-// ---------------------------------------------------------------------------
 // toggleListKey
 // ---------------------------------------------------------------------------
 

@@ -1,10 +1,12 @@
 package palette
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -13,6 +15,7 @@ import (
 
 	"github.com/Dicklesworthstone/ntm/internal/agent"
 	"github.com/Dicklesworthstone/ntm/internal/config"
+	"github.com/Dicklesworthstone/ntm/internal/dispatch"
 	"github.com/Dicklesworthstone/ntm/internal/history"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
@@ -1294,13 +1297,13 @@ func TestSendDeliversMixedGrokBatchToEveryPane(t *testing.T) {
 				{ID: "%2", Index: 2, Type: tmux.AgentGrok},
 			}, nil
 		},
-		func(target, prompt string, _ tmux.AgentType) error {
-			if strings.TrimSpace(prompt) == "" {
-				t.Fatalf("send() dispatched empty prompt to %s", target)
+		dispatch.DelivererFunc(func(_ context.Context, delivery dispatch.Delivery) error {
+			if strings.TrimSpace(delivery.Message) == "" {
+				t.Fatalf("send() dispatched empty prompt to %s", delivery.Target.Ref.ID)
 			}
-			sentTargets = append(sentTargets, target)
+			sentTargets = append(sentTargets, delivery.Target.Ref.ID)
 			return nil
-		},
+		}),
 	)
 
 	got := model.(Model)
@@ -1313,6 +1316,83 @@ func TestSendDeliversMixedGrokBatchToEveryPane(t *testing.T) {
 	}
 	if !got.sent || got.sentCount != 2 {
 		t.Fatalf("send() state = sent:%v count:%d, want both panes sent", got.sent, got.sentCount)
+	}
+}
+
+// Exercise the target key through live tmux inspection. A plugin can leave
+// its idle prompt visible during an active turn.
+func TestPaletteSendChecksLivePluginBeforeTyping(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("tmux fixture uses a POSIX shell")
+	}
+	const kind = "palette-plugin"
+	if err := agent.RegisterPlugin(kind, []string{"^READY$"}, []string{"^WORKING$"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	log := filepath.Join(dir, "invocations")
+	bin := filepath.Join(dir, "tmux")
+	if err := os.WriteFile(bin, []byte(`#!/bin/sh
+printf '%s\n' "$*" >> "$NTM_PALETTE_TEST_LOG"
+case "$1" in
+  list-panes)
+    printf '%%12_NTM_SEP_1_NTM_SEP_test_NTM_SEP_palette-plugin_NTM_SEP_120_NTM_SEP_30_NTM_SEP_1_NTM_SEP_2147483600_NTM_SEP_0_NTM_SEP_palette-plugin_NTM_SEP__NTM_SEP__NTM_SEP_0_NTM_SEP_[]\n' ;;
+  display-message) printf '[]\n' ;;
+  capture-pane) printf '%s\n' "$NTM_PALETTE_TEST_SCREEN" ;;
+esac
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("NTM_TMUX_BINARY", bin)
+	t.Setenv("NTM_PALETTE_TEST_LOG", log)
+	t.Setenv("XDG_DATA_HOME", dir)
+	original := tmux.DefaultClient
+	tmux.DefaultClient = tmux.NewClient("")
+	t.Cleanup(func() { tmux.DefaultClient = original })
+	m := New("palette-test", testCommands)
+	m.phase = PhaseTarget
+	m.selected = &testCommands[0]
+	sendAll := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}}
+	t.Setenv("NTM_PALETTE_TEST_SCREEN", "WORKING\nREADY")
+	out, _ := m.Update(sendAll)
+	refused := out.(Model)
+	if refused.sent || refused.err == nil || !strings.Contains(refused.err.Error(), "is working") {
+		t.Fatalf("working plugin send = %v, error = %v", refused.sent, refused.err)
+	}
+	calls, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, op := range []string{"send-keys", "paste-buffer", "load-buffer"} {
+		if strings.Contains(string(calls), op) {
+			t.Fatalf("refused send issued %s: %s", op, calls)
+		}
+	}
+	t.Setenv("NTM_PALETTE_TEST_SCREEN", "READY")
+	out, _ = m.Update(sendAll)
+	ready := out.(Model)
+	calls, err = os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ready.sent || ready.sentCount != 1 || ready.err != nil || strings.Count(string(calls), testCommands[0].Prompt) != 1 {
+		t.Fatalf("ready plugin send = %v (count %d), error = %v, calls:\n%s", ready.sent, ready.sentCount, ready.err, calls)
+	}
+}
+
+func TestPaletteLosingSelectedAgentDoesNotBroadcast(t *testing.T) {
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	m := newAgentSelectModel()
+	m.target = TargetSelected
+	model, _ := m.sendWith(func(string) ([]tmux.Pane, error) {
+		return []tmux.Pane{m.agentPanes[0], {ID: "%2", Index: 2, Type: tmux.AgentUser}}, nil
+	}, dispatch.DelivererFunc(func(context.Context, dispatch.Delivery) error {
+		t.Fatal("selection changed before send, no pane should receive a prompt")
+		return nil
+	}))
+	result := model.(Model)
+	if result.sent || result.err == nil {
+		t.Fatalf("stale selection reported sent=%v error=%v", result.sent, result.err)
 	}
 }
 
@@ -1366,13 +1446,13 @@ func TestOmpQuickTarget(t *testing.T) {
 				{ID: "%4", Index: 4, Type: tmux.AgentUser},
 			}, nil
 		},
-		func(target, _ string, agentType tmux.AgentType) error {
-			if agentType.Canonical() != tmux.AgentOmp {
-				t.Fatalf("omp target dispatched to %s (%s)", target, agentType)
+		dispatch.DelivererFunc(func(_ context.Context, delivery dispatch.Delivery) error {
+			if delivery.Target.AgentType != tmux.AgentOmp {
+				t.Fatalf("omp target dispatched to %+v", delivery.Target)
 			}
-			sentTargets = append(sentTargets, target)
+			sentTargets = append(sentTargets, delivery.Target.Ref.ID)
 			return nil
-		},
+		}),
 	)
 	got := model.(Model)
 	if got.err != nil || !reflect.DeepEqual(sentTargets, []string{"%2", "%3"}) {
@@ -1447,13 +1527,13 @@ func TestPaletteTargetGrokAndOpencodeSelectionAndCounts(t *testing.T) {
 	var grokSent []string
 	grokModel, _ := m.sendWith(
 		func(string) ([]tmux.Pane, error) { return panes, nil },
-		func(target, _ string, agentType tmux.AgentType) error {
-			if agentType.Canonical() != tmux.AgentGrok {
-				t.Fatalf("TargetGrok dispatched to %s (%s)", target, agentType)
+		dispatch.DelivererFunc(func(_ context.Context, delivery dispatch.Delivery) error {
+			if delivery.Target.AgentType != tmux.AgentGrok {
+				t.Fatalf("TargetGrok dispatched to %+v", delivery.Target)
 			}
-			grokSent = append(grokSent, target)
+			grokSent = append(grokSent, delivery.Target.Ref.ID)
 			return nil
-		},
+		}),
 	)
 	gotGrok := grokModel.(Model)
 	if gotGrok.err != nil || !reflect.DeepEqual(grokSent, []string{"%2", "%3"}) {
@@ -1468,13 +1548,13 @@ func TestPaletteTargetGrokAndOpencodeSelectionAndCounts(t *testing.T) {
 	var ocSent []string
 	ocModel, _ := m.sendWith(
 		func(string) ([]tmux.Pane, error) { return panes, nil },
-		func(target, _ string, agentType tmux.AgentType) error {
-			if agentType.Canonical() != tmux.AgentOpencode {
-				t.Fatalf("TargetOpencode dispatched to %s (%s)", target, agentType)
+		dispatch.DelivererFunc(func(_ context.Context, delivery dispatch.Delivery) error {
+			if delivery.Target.AgentType != tmux.AgentOpencode {
+				t.Fatalf("TargetOpencode dispatched to %+v", delivery.Target)
 			}
-			ocSent = append(ocSent, target)
+			ocSent = append(ocSent, delivery.Target.Ref.ID)
 			return nil
-		},
+		}),
 	)
 	gotOC := ocModel.(Model)
 	if gotOC.err != nil || !reflect.DeepEqual(ocSent, []string{"%4", "%5"}) {
@@ -1642,13 +1722,13 @@ func TestPalettePiParity(t *testing.T) {
 	var piSent []string
 	piModel, _ := m.sendWith(
 		func(string) ([]tmux.Pane, error) { return panes, nil },
-		func(target, _ string, agentType tmux.AgentType) error {
-			if agentType.Canonical() != tmux.AgentPi {
-				t.Fatalf("TargetPi dispatched to %s (%s)", target, agentType)
+		dispatch.DelivererFunc(func(_ context.Context, delivery dispatch.Delivery) error {
+			if delivery.Target.AgentType != tmux.AgentPi {
+				t.Fatalf("TargetPi dispatched to %+v", delivery.Target)
 			}
-			piSent = append(piSent, target)
+			piSent = append(piSent, delivery.Target.Ref.ID)
 			return nil
-		},
+		}),
 	)
 	gotPi := piModel.(Model)
 	if gotPi.err != nil || !reflect.DeepEqual(piSent, []string{"%1"}) {

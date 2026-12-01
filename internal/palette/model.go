@@ -1,6 +1,7 @@
 package palette
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"time"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/Dicklesworthstone/ntm/internal/agent"
 	"github.com/Dicklesworthstone/ntm/internal/config"
+	"github.com/Dicklesworthstone/ntm/internal/dispatch"
 	"github.com/Dicklesworthstone/ntm/internal/history"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 	"github.com/Dicklesworthstone/ntm/internal/tools"
@@ -115,6 +117,8 @@ type paletteStateSavedMsg struct {
 
 // Model is the Bubble Tea model for the palette
 type Model struct {
+	ctx       context.Context
+	redactor  dispatch.FinalMessageRedactor
 	session   string
 	commands  []config.PaletteCmd
 	filtered  []config.PaletteCmd
@@ -202,6 +206,8 @@ type Model struct {
 // same binding values, so help cannot advertise keys Update does not handle.
 
 type Options struct {
+	Context          context.Context
+	Redactor         dispatch.FinalMessageRedactor
 	PaletteState     config.PaletteState
 	PaletteStatePath string
 }
@@ -214,6 +220,12 @@ const customMessageKey = "custom-message"
 
 // NewWithOptions creates a new palette model with optional persisted state wiring.
 func NewWithOptions(session string, commands []config.PaletteCmd, opts Options) Model {
+	if opts.Context == nil {
+		opts.Context = context.Background()
+	}
+	if opts.Redactor == nil {
+		opts.Redactor = dispatch.AllowAllRedactor{}
+	}
 	ti := textinput.New()
 	ti.Placeholder = "Search commands..."
 	ti.Focus()
@@ -236,6 +248,8 @@ func NewWithOptions(session string, commands []config.PaletteCmd, opts Options) 
 	vp.Style = lipgloss.NewStyle()
 
 	m := Model{
+		ctx:          opts.Context,
+		redactor:     opts.Redactor,
 		session:      session,
 		commands:     commands,
 		filtered:     commands,
@@ -355,7 +369,7 @@ func countAgentPanes(panes []tmux.Pane) paneCounts {
 
 	for _, p := range panes {
 		canonical := p.Type.Canonical()
-		if canonical == tmux.AgentUser {
+		if !isPaletteAgent(p) {
 			continue
 		}
 
@@ -954,7 +968,7 @@ func (m *Model) enterSelectAgentsPhase() (tea.Model, tea.Cmd) {
 
 	agents := make([]tmux.Pane, 0, len(panes))
 	for _, p := range panes {
-		if p.Type == tmux.AgentUser {
+		if !isPaletteAgent(p) {
 			continue
 		}
 		agents = append(agents, p)
@@ -1355,12 +1369,33 @@ func (m *Model) buildVisualOrder() {
 }
 
 func (m *Model) send() (tea.Model, tea.Cmd) {
-	return m.sendWith(tmux.GetPanes, tmux.SendKeysForAgentDoubleEnter)
+	return m.sendWith(func(session string) ([]tmux.Pane, error) {
+		return tmux.GetPanesContext(m.ctx, session)
+	}, dispatch.TMUXDeliverer{})
+}
+
+func isPaletteAgent(p tmux.Pane) bool {
+	return !p.IsServicePane() && p.Type.IsRegisteredAgent()
+}
+
+var quickTargetTypes = map[Target]tmux.AgentType{
+	TargetClaude:      tmux.AgentClaude,
+	TargetCodex:       tmux.AgentCodex,
+	TargetGemini:      tmux.AgentGemini,
+	TargetAntigravity: tmux.AgentAntigravity,
+	TargetOmp:         tmux.AgentOmp,
+	TargetPi:          tmux.AgentPi,
+	TargetGrok:        tmux.AgentGrok,
+	TargetOpencode:    tmux.AgentOpencode,
+	TargetCursor:      tmux.AgentCursor,
+	TargetWindsurf:    tmux.AgentWindsurf,
+	TargetAider:       tmux.AgentAider,
+	TargetOllama:      tmux.AgentOllama,
 }
 
 func (m *Model) sendWith(
 	getPanes func(string) ([]tmux.Pane, error),
-	sendPrompt func(string, string, tmux.AgentType) error,
+	deliverer dispatch.Deliverer,
 ) (tea.Model, tea.Cmd) {
 	start := time.Now()
 	if m.selected == nil {
@@ -1390,92 +1425,59 @@ func (m *Model) sendWith(
 		return *m, tea.Quit
 	}
 
-	selectedPanes := make([]tmux.Pane, 0, len(panes))
+	req := dispatch.Request{Session: m.session, Message: prompt, Submit: true, StopOnFailure: true}
 	for _, p := range panes {
-		var shouldSend bool
-
-		switch m.target {
-		case TargetAll:
-			// Send to all agent panes
-			shouldSend = p.Type != tmux.AgentUser
-		case TargetClaude:
-			shouldSend = p.Type.Canonical() == tmux.AgentClaude
-		case TargetCodex:
-			shouldSend = p.Type.Canonical() == tmux.AgentCodex
-		case TargetGemini:
-			shouldSend = p.Type.Canonical() == tmux.AgentGemini
-		case TargetAntigravity:
-			shouldSend = p.Type.Canonical() == tmux.AgentAntigravity
-		case TargetOmp:
-			shouldSend = p.Type.Canonical() == tmux.AgentOmp
-		case TargetGrok:
-			shouldSend = p.Type.Canonical() == tmux.AgentGrok
-		case TargetOpencode:
-			shouldSend = p.Type.Canonical() == tmux.AgentOpencode
-		case TargetPi:
-			shouldSend = p.Type.Canonical() == tmux.AgentPi
-		case TargetCursor:
-			shouldSend = p.Type.Canonical() == tmux.AgentCursor
-		case TargetWindsurf:
-			shouldSend = p.Type.Canonical() == tmux.AgentWindsurf
-		case TargetAider:
-			shouldSend = p.Type.Canonical() == tmux.AgentAider
-		case TargetOllama:
-			shouldSend = p.Type.Canonical() == tmux.AgentOllama
-		case TargetSelected:
-			// Explicit per-pane selection (#205): send only to checked agent panes.
-			shouldSend = p.Type != tmux.AgentUser && m.agentChecked[p.ID]
-		}
-
-		if shouldSend {
-			selectedPanes = append(selectedPanes, p)
+		if isPaletteAgent(p) {
+			req.Panes = append(req.Panes, p)
 		}
 	}
-
-	intendedPanes := make([]int, 0, len(selectedPanes))
-	intendedAgentTypes := make([]string, 0, len(selectedPanes))
-	for _, p := range selectedPanes {
-		intendedPanes = append(intendedPanes, p.Index)
-		intendedAgentTypes = append(intendedAgentTypes, p.Type.String())
-	}
-	for _, p := range selectedPanes {
-		if err := agent.AgentType(p.Type).ValidateAutomatedPromptDelivery(); err != nil {
-			preflightErr := fmt.Errorf("palette target %s is %s: %w", p.ID, p.Type.ProfileName(), err)
-			m.err = preflightErr
-			m.recordHistory(intendedPanes, intendedAgentTypes, start, preflightErr)
+	if m.target == TargetSelected {
+		// Resolve the IDs checked in the picker against the refreshed list.
+		// A disappeared or ineligible recipient fails the entire selection.
+		for _, p := range m.agentPanes {
+			if m.agentChecked[p.ID] {
+				req.Selectors = append(req.Selectors, p.ID)
+			}
+		}
+		if len(req.Selectors) == 0 {
+			m.err = fmt.Errorf("no agent panes selected")
+			m.recordHistory(nil, nil, start, m.err)
 			return *m, tea.Quit
 		}
+	} else if m.target != TargetAll {
+		req.AgentFilters = []dispatch.AgentFilter{{Type: quickTargetTypes[m.target]}}
 	}
 
-	count := 0
-	targetPanes := make([]int, 0, len(selectedPanes))
-	targetAgentTypes := make([]string, 0, len(selectedPanes))
-	for _, p := range selectedPanes {
-		// Use double-Enter submission protocol (same as `ntm send`) which handles
-		// Codex/Gemini multi-line quirks and reliably submits to all agent types.
-		if err := sendPrompt(p.ID, prompt, p.Type); err != nil {
-			m.err = err
-			m.recordHistory(targetPanes, targetAgentTypes, start, err)
-			return *m, tea.Quit
+	service, err := dispatch.NewService(dispatch.Ports{Redactor: m.redactor, Deliverer: deliverer})
+	var result dispatch.Result
+	if err == nil {
+		result, err = service.Execute(m.ctx, req)
+	}
+	var targetPanes, targetAgentTypes []string
+	multiWindow := tmux.PanesSpanMultipleWindows(panes)
+	for _, receipt := range result.Receipts {
+		if receipt.Status == dispatch.ReceiptDelivered {
+			targetPanes = append(targetPanes, receipt.Target.Ref.Canonical(multiWindow))
+			targetAgentTypes = append(targetAgentTypes, receipt.Target.AgentType.String())
 		}
-		count++
-		targetPanes = append(targetPanes, p.Index)
-		targetAgentTypes = append(targetAgentTypes, p.Type.String())
 	}
-
-	m.recordHistory(targetPanes, targetAgentTypes, start, nil)
-	m.sent = true
-	m.sentCount = count
+	if err != nil && result.Delivered > 0 {
+		err = fmt.Errorf("already delivered to pane(s) %s before failure: %w", strings.Join(targetPanes, ", "), err)
+	}
+	m.recordHistory(targetPanes, targetAgentTypes, start, err)
+	m.err = err
+	m.sent = result.Success
+	m.sentCount = result.Delivered
 	m.quitting = true
 	return *m, tea.Quit
 }
 
-func (m *Model) recordHistory(targetPanes []int, targetAgentTypes []string, start time.Time, err error) {
+func (m *Model) recordHistory(targetPanes, targetAgentTypes []string, start time.Time, err error) {
 	sentPrompt := m.selected.Prompt
 	if m.editDraft != "" {
 		sentPrompt = m.editDraft
 	}
-	entry := history.NewEntry(m.session, intsToStrings(targetPanes), sentPrompt, history.SourcePalette)
+	entry := history.NewEntry(m.session, targetPanes, sentPrompt, history.SourcePalette)
 	entry.SetAgentTypes(targetAgentTypes)
 	entry.Template = m.selected.Key
 	entry.DurationMs = int(time.Since(start) / time.Millisecond)
@@ -1485,14 +1487,6 @@ func (m *Model) recordHistory(targetPanes []int, targetAgentTypes []string, star
 		entry.SetError(err)
 	}
 	_ = history.Append(entry)
-}
-
-func intsToStrings(ints []int) []string {
-	out := make([]string, 0, len(ints))
-	for _, v := range ints {
-		out = append(out, fmt.Sprintf("%d", v))
-	}
-	return out
 }
 
 func toggleListKey(list []string, key string, prepend bool) ([]string, bool) {

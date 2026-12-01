@@ -108,6 +108,8 @@ func runPalette(ctx context.Context, w io.Writer, errW io.Writer, session string
 	statePath := paletteStatePath(contextDir)
 
 	model := palette.NewWithOptions(session, paletteCommands, palette.Options{
+		Context:          ctx,
+		Redactor:         shellFinalMessageRedactor(paletteCfg.Redaction.ToRedactionLibConfig()),
 		PaletteState:     paletteCfg.PaletteState,
 		PaletteStatePath: statePath,
 	})
