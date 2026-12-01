@@ -2053,6 +2053,17 @@ func (s *Store) GetEventsForIncident(incidentID string, limit int) ([]StoredAtte
 
 // GetAttentionEventsInTimeRange returns replayable attention events between the provided timestamps.
 func (s *Store) GetAttentionEventsInTimeRange(start, end time.Time, limit int) ([]StoredAttentionEvent, error) {
+	return s.getAttentionEventsInTimeRange(start, end, limit, 0, nil, false)
+}
+
+// GetAttentionEventsAsOfPage reads newest observations first, breaking time
+// ties by cursor. head fences out concurrent inserts, including backdated ones.
+// Subsequent pages start strictly before the last row of the previous page.
+func (s *Store) GetAttentionEventsAsOfPage(start, end time.Time, limit int, head int64, before *StoredAttentionEvent) ([]StoredAttentionEvent, error) {
+	return s.getAttentionEventsInTimeRange(start, end, limit, head, before, true)
+}
+
+func (s *Store) getAttentionEventsInTimeRange(start, end time.Time, limit int, head int64, before *StoredAttentionEvent, asOf bool) ([]StoredAttentionEvent, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -2063,16 +2074,27 @@ func (s *Store) GetAttentionEventsInTimeRange(start, end time.Time, limit int) (
 		limit = 100
 	}
 
-	rows, err := s.db.Query(`
+	query := `
 		SELECT cursor, ts, COALESCE(session_name, ''), COALESCE(pane, ''),
 			category, event_type, source, actionability, severity, COALESCE(reason_code, ''),
 			summary, COALESCE(details, ''), COALESCE(next_actions, ''),
 			COALESCE(dedup_key, ''), dedup_count, expires_at
 		FROM attention_events
 		WHERE ts BETWEEN ? AND ?
-		  AND (expires_at IS NULL OR expires_at >= datetime('now'))
-		ORDER BY cursor ASC
-		LIMIT ?`, start.UTC(), end.UTC(), limit)
+		  AND (expires_at IS NULL OR expires_at >= datetime('now'))`
+	args := []any{start.UTC(), end.UTC()}
+	if asOf {
+		query += ` AND cursor <= ?`
+		args = append(args, head)
+		if before != nil {
+			query += ` AND (ts, cursor) < (?, ?)`
+			args = append(args, before.Ts.UTC(), before.Cursor)
+		}
+		query += ` ORDER BY ts DESC, cursor DESC`
+	} else {
+		query += ` ORDER BY cursor ASC`
+	}
+	rows, err := s.db.Query(query+` LIMIT ?`, append(args, limit)...)
 	if err != nil {
 		return nil, fmt.Errorf("get events in time range: %w", err)
 	}

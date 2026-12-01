@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1321,7 +1322,7 @@ func TestAttentionFeed_ReconstructAsOfReturnsRecentWindowAndMetadata(t *testing.
 	}, WithAttentionStore(store))
 	t.Cleanup(feed.Stop)
 
-	events, meta, err := feed.ReconstructAsOf(now.Add(-10*time.Second), 2)
+	events, meta, err := feed.ReconstructAsOf(EventsOptions{AsOf: now.Add(-10 * time.Second), Limit: 2})
 	if err != nil {
 		t.Fatalf("ReconstructAsOf() error: %v", err)
 	}
@@ -1452,6 +1453,58 @@ func TestBuildEventsOutput_IncidentReplayIncludesHistoricalMetadata(t *testing.T
 	}
 	if got := []int64{output.Events[0].Cursor, output.Events[1].Cursor, output.Events[2].Cursor, output.Events[3].Cursor}; got[0] != contextCursor || got[1] != firstIncidentCursor || got[2] != secondIncidentCursor || got[3] <= secondIncidentCursor {
 		t.Fatalf("output event cursors = %v", got)
+	}
+}
+
+func TestBuildEventsOutputAsOfFindsLatestMatchesAcrossBusySessions(t *testing.T) {
+	t.Parallel()
+
+	store := newTestAttentionStore(t)
+	asOf := time.Now().UTC().Truncate(time.Second).Add(-time.Minute)
+	appendEvent := func(ts time.Time, session, category, summary string) int64 {
+		t.Helper()
+		cursor, err := store.AppendAttentionEvent(&state.StoredAttentionEvent{
+			Ts: ts, SessionName: session, Category: category, EventType: "test.observation",
+			Source: "test", Summary: summary, Severity: state.SeverityWarning,
+			Actionability: state.ActionabilityInteresting,
+		})
+		if err != nil {
+			t.Fatalf("append %q: %v", summary, err)
+		}
+		return cursor
+	}
+
+	// A late-arriving observation has the higher cursor but an older time.
+	latest := appendEvent(asOf, "proj", "mail", "latest")
+	// Force the keyset to cross a page in the middle of an equal-timestamp run.
+	for i := 0; i < 270; i++ {
+		appendEvent(asOf, "other", "mail", "other session")
+	}
+	appendEvent(asOf, "proj", "agent", "wrong category")
+	older := appendEvent(asOf.Add(-time.Minute), "proj", "mail", "older")
+	appendEvent(asOf.Add(time.Second), "proj", "mail", "future")
+	appendEvent(asOf.Add(-2*time.Hour), "proj", "mail", "outside lookback")
+
+	feed := NewAttentionFeed(AttentionFeedConfig{
+		JournalSize:     100,
+		RetentionPeriod: time.Hour,
+	}, WithAttentionStore(store))
+	t.Cleanup(feed.Stop)
+	opts := EventsOptions{AsOf: asOf, Limit: 2, Feed: feed, Session: "proj", CategoryFilter: []string{"mail"}}
+	output, status := BuildEventsOutput(opts)
+	if status != 200 || len(output.Events) != 2 || output.Events[0].Cursor != older || output.Events[1].Cursor != latest {
+		t.Fatalf("as-of replay lost the most recent matching observations: %+v", output)
+	}
+	if output.Reconstruction == nil || output.Reconstruction.EventsReplayed != 2 || output.Reconstruction.Partial ||
+		output.Boundedness == nil || output.Boundedness.Truncated || output.NextCursor != older {
+		t.Fatalf("unrelated observations affected replay bounds: %+v", output)
+	}
+
+	opts.Limit = 1
+	output, status = BuildEventsOutput(opts)
+	if status != 200 || len(output.Events) != 1 || output.Events[0].Cursor != latest ||
+		output.Reconstruction == nil || !output.Reconstruction.Partial || output.Boundedness == nil || !output.Boundedness.Truncated {
+		t.Fatalf("bounded replay did not identify the newest observation and omitted match: %+v", output)
 	}
 }
 
@@ -3912,6 +3965,29 @@ func (s *stubAttentionStore) GetAttentionEventsInTimeRange(start, end time.Time,
 		}
 	}
 	return events, nil
+}
+
+func (s *stubAttentionStore) GetAttentionEventsAsOfPage(start, end time.Time, limit int, head int64, before *state.StoredAttentionEvent) ([]state.StoredAttentionEvent, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var page []state.StoredAttentionEvent
+	for _, event := range s.events {
+		if event.Cursor > head || event.Ts.Before(start) || event.Ts.After(end) {
+			continue
+		}
+		if before != nil && (event.Ts.After(before.Ts) || (event.Ts.Equal(before.Ts) && event.Cursor >= before.Cursor)) {
+			continue
+		}
+		page = append(page, event)
+	}
+	sort.Slice(page, func(i, j int) bool {
+		if page[i].Ts.Equal(page[j].Ts) {
+			return page[i].Cursor > page[j].Cursor
+		}
+		return page[i].Ts.After(page[j].Ts)
+	})
+	return page[:min(len(page), limit)], nil
 }
 
 func (s *stubAttentionStore) GetAttentionItemStatesForCursors(cursors []int64) (map[int64]state.AttentionItemState, error) {

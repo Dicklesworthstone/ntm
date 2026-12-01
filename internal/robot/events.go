@@ -259,7 +259,8 @@ func BuildEventsOutput(opts EventsOptions) (EventsOutput, int) {
 			}, 400
 		}
 
-		events, reconstruction, err = feed.ReconstructAsOf(asOf, limit)
+		opts.Limit = limit
+		events, reconstruction, err = feed.ReconstructAsOf(opts)
 		if err != nil {
 			return EventsOutput{
 				RobotResponse: NewErrorResponse(err, ErrCodeInternalError, ""),
@@ -319,7 +320,7 @@ func BuildEventsOutput(opts EventsOptions) (EventsOutput, int) {
 	// Apply filters
 	opts.Feed = feed
 	filtered := events
-	if !tailMode {
+	if !tailMode && opts.AsOf.IsZero() {
 		filtered, err = filterEventsForRobot(events, opts)
 		if err != nil {
 			return EventsOutput{
@@ -351,6 +352,10 @@ func BuildEventsOutput(opts EventsOptions) (EventsOutput, int) {
 	// next_cursor 500 and the match was never returned.
 	nextCursor := int64(0)
 	switch {
+	case !opts.AsOf.IsZero():
+		// Historical results are ordered by observation time, which can differ
+		// from insertion order when a producer reports an older observation.
+		nextCursor = newestCursor
 	case len(filtered) > 0:
 		nextCursor = filtered[len(filtered)-1].Cursor
 	case len(events) > 0:

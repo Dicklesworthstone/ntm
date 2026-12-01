@@ -35,6 +35,8 @@ type AttentionStore interface {
 	GetAttentionEventsSince(sinceCursor int64, limit int) ([]state.StoredAttentionEvent, error)
 	// GetAttentionEventsInTimeRange returns events inside a bounded time window.
 	GetAttentionEventsInTimeRange(start, end time.Time, limit int) ([]state.StoredAttentionEvent, error)
+	// GetAttentionEventsAsOfPage returns historical rows in descending (ts, cursor) order.
+	GetAttentionEventsAsOfPage(start, end time.Time, limit int, head int64, before *state.StoredAttentionEvent) ([]state.StoredAttentionEvent, error)
 	// GetAttentionItemStatesForCursors returns durable operator state keyed by cursor.
 	GetAttentionItemStatesForCursors(cursors []int64) (map[int64]state.AttentionItemState, error)
 	// GetAttentionReplayWindow returns the currently replayable cursor range.
@@ -1721,15 +1723,16 @@ func (f *AttentionFeed) ReplayForIncident(incidentID string, windowBefore, windo
 }
 
 // ReconstructAsOf returns the most recent bounded replayable attention context at or before a timestamp.
-func (f *AttentionFeed) ReconstructAsOf(timestamp time.Time, limit int) ([]AttentionEvent, *ReconstructionMeta, error) {
+func (f *AttentionFeed) ReconstructAsOf(opts EventsOptions) ([]AttentionEvent, *ReconstructionMeta, error) {
 	if f.store == nil {
 		return nil, nil, fmt.Errorf("attention replay store unavailable")
 	}
 
-	requestedAt := timestamp.UTC()
+	requestedAt := opts.AsOf.UTC()
 	if requestedAt.IsZero() {
 		requestedAt = time.Now().UTC()
 	}
+	limit := opts.Limit
 	if limit <= 0 {
 		limit = 100
 	}
@@ -1739,37 +1742,61 @@ func (f *AttentionFeed) ReconstructAsOf(timestamp time.Time, limit int) ([]Atten
 	if lookback <= 0 {
 		lookback = time.Hour
 	}
-	// queryOverfetchFactor accounts for filtering that reduces the result set post-query.
-	// absoluteMaxQueryLimit is the hard ceiling on any single time-range query.
-	const (
-		queryOverfetchFactor  = 4
-		absoluteMaxQueryLimit = 4096
-	)
-	queryLimit := minInt(maxInt(limit*queryOverfetchFactor, limit), absoluteMaxQueryLimit)
-
-	storedEvents, err := f.store.GetAttentionEventsInTimeRange(requestedAt.Add(-lookback), requestedAt, queryLimit)
+	scope, err := f.Scope(opts.Session)
 	if err != nil {
-		return nil, nil, fmt.Errorf("reconstruct attention as-of: %w", err)
+		return nil, nil, err
 	}
+	matches := robotEventMatcher(opts, scope)
+	head, err := f.store.GetLatestEventCursor()
+	if err != nil {
+		return nil, nil, fmt.Errorf("read attention as-of boundary: %w", err)
+	}
+
+	// Page backward through observation time. Later inserts may describe older
+	// observations, so cursor order alone cannot identify the latest matches.
+	// Read one extra matching event to establish whether the result is partial.
+	const pageSize = 256
+	start := requestedAt.Add(-lookback)
+	events := make([]AttentionEvent, 0, min(limit, pageSize))
+	var before *state.StoredAttentionEvent
+	partial := false
+	for head > 0 {
+		rows, err := f.store.GetAttentionEventsAsOfPage(start, requestedAt, pageSize, head, before)
+		if err != nil {
+			return nil, nil, fmt.Errorf("reconstruct attention as-of: %w", err)
+		}
+		page, err := f.hydrateStoredAttentionEvents(rows)
+		if err != nil {
+			return nil, nil, err
+		}
+		for _, event := range page {
+			if !matches(event) {
+				continue
+			}
+			if len(events) == limit {
+				partial = true
+				break
+			}
+			events = append(events, event)
+		}
+		if partial || len(rows) < pageSize {
+			break
+		}
+		before = &rows[len(rows)-1]
+	}
+	slices.Reverse(events)
 
 	confidence := ReconstructionConfidenceHigh
 	warnings := []string{"RECONSTRUCTED"}
-	partial := false
-	if len(storedEvents) > limit {
-		storedEvents = storedEvents[len(storedEvents)-limit:]
+	if partial {
 		confidence = ReconstructionConfidenceMedium
 		warnings = append(warnings, "PARTIAL_DATA")
-		partial = true
 	}
-	if len(storedEvents) == 0 {
+	if len(events) == 0 {
 		confidence = ReconstructionConfidenceUnavailable
 		warnings = append(warnings, "PARTIAL_DATA")
 	}
 
-	events, err := f.hydrateStoredAttentionEvents(storedEvents)
-	if err != nil {
-		return nil, nil, err
-	}
 	completedAt := time.Now().UTC()
 	meta := &ReconstructionMeta{
 		RequestedAt:    requestedAt.Format(time.RFC3339Nano),
