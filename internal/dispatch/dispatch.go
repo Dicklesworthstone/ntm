@@ -418,7 +418,7 @@ func checkLiveAgentDelivery(ctx context.Context, target string, delivery Deliver
 	}
 	observed := live.Type.Canonical()
 	if live.IsServicePane() || (prepared.RecordedType != "" && live.RecordedType != prepared.RecordedType) ||
-		(observed.IsValid() && observed != tmux.AgentUser && observed != tmux.AgentUnknown && observed != kind) {
+		(observed.IsRegisteredAgent() && observed != kind) {
 		return fmt.Errorf("pane %s ownership changed since planning: %w", target, tmux.ErrPaneIdentityChanged)
 	}
 	live.Type = kind
@@ -475,7 +475,7 @@ func PrepareTMUXDelivery(ctx context.Context, delivery Delivery) (string, error)
 	// This refusal is retry-safe; explicit dialog answers use a different
 	// surface and do not pass through normal prompt delivery.
 	canonical := delivery.Target.AgentType.Canonical()
-	agentTarget := canonical.IsValid() && canonical != tmux.AgentUser && canonical != tmux.AgentUnknown
+	agentTarget := canonical.IsRegisteredAgent()
 	if agentTarget {
 		if err := checkLiveAgentDelivery(ctx, target, delivery); err != nil {
 			return "", GuaranteeNoDeliveryActuation(err)

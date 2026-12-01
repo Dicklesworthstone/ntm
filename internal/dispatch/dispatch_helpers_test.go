@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Dicklesworthstone/ntm/internal/agent"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
 
@@ -56,7 +57,7 @@ case " $* " in
     if [ -f "$NTM_TEST_TRUST_LOG.captured" ] && [ -n "$NTM_TEST_AFTER_CAPTURE" ]; then
       command=$NTM_TEST_AFTER_CAPTURE
     fi
-    printf '%%12_NTM_SEP_1_NTM_SEP_agent_NTM_SEP_%s_NTM_SEP_120_NTM_SEP_30_NTM_SEP_1_NTM_SEP_%s_NTM_SEP_0_NTM_SEP__NTM_SEP__NTM_SEP__NTM_SEP_0_NTM_SEP_[]\n' "$command" "$NTM_TEST_LIVE_PID"
+    printf '%%12_NTM_SEP_1_NTM_SEP_agent_NTM_SEP_%s_NTM_SEP_120_NTM_SEP_30_NTM_SEP_1_NTM_SEP_%s_NTM_SEP_0_NTM_SEP_%s_NTM_SEP__NTM_SEP__NTM_SEP_0_NTM_SEP_[]\n' "$command" "$NTM_TEST_LIVE_PID" "$NTM_TEST_LIVE_TYPE"
     ;;
   *" capture-pane "*)
     : > "$NTM_TEST_TRUST_LOG.captured"
@@ -84,6 +85,7 @@ esac
 	t.Setenv("NTM_TEST_TRUST_LOG", log)
 	t.Setenv("NTM_TEST_TRUST_SCREEN", screen)
 	t.Setenv("NTM_TEST_LIVE_COMMAND", "agent")
+	t.Setenv("NTM_TEST_LIVE_TYPE", "")
 	t.Setenv("NTM_TEST_LIVE_PID", "2147483600")
 	t.Setenv("NTM_TEST_AFTER_CAPTURE", "")
 	t.Setenv("NTM_TEST_COMPOSER_AFTER_ESCAPE", "")
@@ -182,6 +184,52 @@ func TestTMUXDelivererRechecksAgentAfterPlanningAndBeforePaste(t *testing.T) {
 			for _, call := range strings.Split(strings.TrimSpace(string(data)), "\n") {
 				if !strings.HasPrefix(call, "display-message ") && !strings.HasPrefix(call, "list-panes ") && !strings.HasPrefix(call, "capture-pane ") {
 					t.Fatalf("expected only observation after planning, got %q", call)
+				}
+			}
+		})
+	}
+}
+
+func TestPluginDeliveryChecksLiveProcess(t *testing.T) {
+	const plugin = "dispatch-plugin-test"
+	const other = "dispatch-other-plugin-test"
+	for _, name := range []string{plugin, other} {
+		if err := agent.RegisterPlugin(name, nil, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name, plannedCommand, liveCommand, afterCapture, liveType, wantError string
+	}{
+		{"live plugin", plugin, plugin, "", plugin, ""},
+		{"already at shell", "bash", "bash", "", "", "PANE_AGENT_DEAD"},
+		{"exited after planning", plugin, "bash", "", "", "PANE_AGENT_DEAD"},
+		{"exited during preflight", plugin, plugin, "bash", "", "PANE_AGENT_DEAD"},
+		{"adopted by another plugin", plugin, "node", "", other, "ownership changed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, log := installTrustDialogTMUX(t, "Plugin ready")
+			t.Setenv("NTM_TEST_LIVE_COMMAND", tc.liveCommand)
+			t.Setenv("NTM_TEST_LIVE_TYPE", tc.liveType)
+			t.Setenv("NTM_TEST_AFTER_CAPTURE", tc.afterCapture)
+			pane := tmux.Pane{ID: "%12", PID: 2147483600, Type: plugin, Command: tc.plannedCommand}
+			target, err := PrepareTMUXDelivery(t.Context(), Delivery{Target: targetFromPane(pane, false)})
+			if tc.wantError == "" {
+				if err != nil || target != pane.ID {
+					t.Fatalf("live plugin preflight = %q, %v", target, err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantError) || !IsGuaranteedNoDeliveryActuation(err) {
+				t.Fatalf("preflight = %q, %v; want retry-safe refusal %q", target, err, tc.wantError)
+			}
+			calls, err := os.ReadFile(log)
+			if err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+			for _, call := range strings.FieldsFunc(string(calls), func(r rune) bool { return r == '\n' }) {
+				if !strings.HasPrefix(call, "display-message ") && !strings.HasPrefix(call, "list-panes ") && !strings.HasPrefix(call, "capture-pane ") {
+					t.Fatalf("unexpected mutation during plugin preflight: %s", call)
 				}
 			}
 		})

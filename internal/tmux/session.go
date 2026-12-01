@@ -785,8 +785,7 @@ func (p Pane) RunsBareShell() bool {
 // agent ("zsh: command not found" is one of the most-documented swarm failure
 // modes). User/unknown panes are never "dead": a shell is their normal state.
 func (p Pane) AgentCLIDead() bool {
-	agentType := p.Type.Canonical()
-	if !agentType.IsValid() || agentType == AgentUser || agentType == AgentUnknown {
+	if !p.Type.IsRegisteredAgent() {
 		return false
 	}
 	// Agent input requires positive evidence of a foreground job. A live

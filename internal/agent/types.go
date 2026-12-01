@@ -112,6 +112,16 @@ func (t AgentType) IsValid() bool {
 	return t.Canonical() == AgentTypeUser
 }
 
+// IsRegisteredAgent reports whether t identifies a built-in harness or a
+// registered plugin. Both require a live agent process for prompt delivery.
+func (t AgentType) IsRegisteredAgent() bool {
+	canonical := t.Canonical()
+	if canonical == AgentTypeUser || canonical == AgentTypeUnknown {
+		return false
+	}
+	return canonical.IsValid() || IsPluginType(canonical)
+}
+
 // ValidateAutomatedRelaunch fails closed for agent types whose interactive
 // lifecycle protocol is not implemented. Callers must run this preflight for
 // an entire target batch before mutating any pane or session.
