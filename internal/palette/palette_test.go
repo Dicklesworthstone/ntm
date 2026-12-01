@@ -2,6 +2,7 @@ package palette
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -17,6 +18,7 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/config"
 	"github.com/Dicklesworthstone/ntm/internal/dispatch"
 	"github.com/Dicklesworthstone/ntm/internal/history"
+	"github.com/Dicklesworthstone/ntm/internal/redaction"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
 
@@ -1402,6 +1404,68 @@ esac
 	}
 	if !ready.sent || ready.sentCount != 1 || ready.err != nil || strings.Count(string(calls), testCommands[0].Prompt) != 1 {
 		t.Fatalf("ready plugin send = %v (count %d), error = %v, calls:\n%s", ready.sent, ready.sentCount, ready.err, calls)
+	}
+}
+
+func TestPaletteRedactionReloadProtectsDeliveryAndHistory(t *testing.T) {
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	history.SetRedactionConfig(nil)
+	t.Cleanup(func() { history.SetRedactionConfig(nil) })
+	const secret = "sk-proj-FAKEtestkey1234567890123456789012345678901234"
+	commands := []config.PaletteCmd{{Key: "check", Label: "Check", Prompt: "Inspect " + secret}}
+	m := New("policy-test", commands)
+	m.selected = &commands[0]
+	m.target = TargetAll
+	projectCfg := redaction.Config{Mode: redaction.ModeBlock}
+	policy := RedactionPolicy{
+		History: &projectCfg,
+		Delivery: dispatch.FinalMessageRedactorFunc(func(context.Context, dispatch.Target, string) (dispatch.RedactionResult, error) {
+			return dispatch.RedactionResult{}, errors.New("refused " + secret)
+		}),
+	}
+	reloaded, _ := m.Update(ReloadMsg{Commands: commands, Redaction: &policy})
+	m = reloaded.(Model)
+	getPanes := func(string) ([]tmux.Pane, error) {
+		return []tmux.Pane{{ID: "%1", Index: 1, Type: tmux.AgentClaude}}, nil
+	}
+	calls := 0
+	deliver := dispatch.DelivererFunc(func(context.Context, dispatch.Delivery) error {
+		calls++
+		return nil
+	})
+	result, _ := m.sendWith(getPanes, deliver)
+	if result.(Model).err == nil || calls != 0 {
+		t.Fatal("reloaded delivery policy did not refuse the send")
+	}
+	entries, err := history.ReadAll()
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("failed send history: count=%d err=%v", len(entries), err)
+	}
+	if !strings.Contains(entries[0].Prompt, "[REDACTED:") || strings.Contains(entries[0].Prompt, secret) ||
+		strings.Contains(entries[0].Error, secret) {
+		t.Fatal("failed palette prompt or error was stored without project redaction")
+	}
+
+	// Turning the project policy off must still honor an active global
+	// history policy, independent of what was delivered to the pane.
+	globalCfg := redaction.Config{Mode: redaction.ModeWarn}
+	history.SetRedactionConfig(&globalCfg)
+	off := redaction.Config{Mode: redaction.ModeOff}
+	permissive := RedactionPolicy{Delivery: dispatch.AllowAllRedactor{}, History: &off}
+	reloaded, _ = m.Update(ReloadMsg{Commands: commands, Redaction: &permissive})
+	m = reloaded.(Model)
+	result, _ = m.sendWith(getPanes, deliver)
+	if result.(Model).err != nil || calls != 1 {
+		t.Fatalf("valid policy reload failed: %v", result.(Model).err)
+	}
+	entries, err = history.ReadAll()
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("successful send history: count=%d err=%v", len(entries), err)
+	}
+	for _, entry := range entries {
+		if !strings.Contains(entry.Prompt, "[REDACTED:") || strings.Contains(entry.Prompt, secret) {
+			t.Fatal("palette policy weakened global history redaction")
+		}
 	}
 }
 

@@ -19,6 +19,7 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/config"
 	"github.com/Dicklesworthstone/ntm/internal/dispatch"
 	"github.com/Dicklesworthstone/ntm/internal/history"
+	"github.com/Dicklesworthstone/ntm/internal/redaction"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 	"github.com/Dicklesworthstone/ntm/internal/tools"
 	"github.com/Dicklesworthstone/ntm/internal/tui/components"
@@ -65,9 +66,17 @@ const (
 	TargetOllama
 )
 
+// RedactionPolicy carries the delivery and persistence policies derived from
+// one loaded configuration. History additionally applies its global policy.
+type RedactionPolicy struct {
+	Delivery dispatch.FinalMessageRedactor
+	History  *redaction.Config
+}
+
 // ReloadMsg is emitted when palette commands are reloaded from config changes.
 type ReloadMsg struct {
-	Commands []config.PaletteCmd
+	Commands  []config.PaletteCmd
+	Redaction *RedactionPolicy
 }
 
 type paneCounts struct {
@@ -118,7 +127,7 @@ type paletteStateSavedMsg struct {
 // Model is the Bubble Tea model for the palette
 type Model struct {
 	ctx       context.Context
-	redactor  dispatch.FinalMessageRedactor
+	redaction RedactionPolicy
 	session   string
 	commands  []config.PaletteCmd
 	filtered  []config.PaletteCmd
@@ -207,7 +216,7 @@ type Model struct {
 
 type Options struct {
 	Context          context.Context
-	Redactor         dispatch.FinalMessageRedactor
+	Redaction        RedactionPolicy
 	PaletteState     config.PaletteState
 	PaletteStatePath string
 }
@@ -223,8 +232,8 @@ func NewWithOptions(session string, commands []config.PaletteCmd, opts Options) 
 	if opts.Context == nil {
 		opts.Context = context.Background()
 	}
-	if opts.Redactor == nil {
-		opts.Redactor = dispatch.AllowAllRedactor{}
+	if opts.Redaction.Delivery == nil {
+		opts.Redaction.Delivery = dispatch.AllowAllRedactor{}
 	}
 	ti := textinput.New()
 	ti.Placeholder = "Search commands..."
@@ -249,7 +258,7 @@ func NewWithOptions(session string, commands []config.PaletteCmd, opts Options) 
 
 	m := Model{
 		ctx:          opts.Context,
-		redactor:     opts.Redactor,
+		redaction:    opts.Redaction,
 		session:      session,
 		commands:     commands,
 		filtered:     commands,
@@ -598,6 +607,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case ReloadMsg:
+		if msg.Redaction != nil {
+			m.redaction = *msg.Redaction
+		}
 		m.commands = msg.Commands
 		m.updateFiltered()
 		m.reconcileSelectionAfterReload()
@@ -1443,7 +1455,7 @@ func (m *Model) sendWith(
 		req.AgentFilters = []dispatch.AgentFilter{{Type: quickTargetTypes[m.target]}}
 	}
 
-	service, err := dispatch.NewService(dispatch.Ports{Redactor: m.redactor, Deliverer: deliverer})
+	service, err := dispatch.NewService(dispatch.Ports{Redactor: m.redaction.Delivery, Deliverer: deliverer})
 	var result dispatch.Result
 	if err == nil {
 		result, err = service.Execute(m.ctx, req)
@@ -1484,7 +1496,7 @@ func (m *Model) recordHistory(targetPanes, targetAgentTypes []string, start time
 	} else {
 		entry.SetError(err)
 	}
-	_ = history.Append(entry)
+	_ = history.Append(history.RedactEntryWithConfig(entry, m.redaction.History))
 }
 
 func toggleListKey(list []string, key string, prepend bool) ([]string, bool) {

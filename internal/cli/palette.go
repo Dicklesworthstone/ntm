@@ -109,7 +109,7 @@ func runPalette(ctx context.Context, w io.Writer, errW io.Writer, session string
 
 	model := palette.NewWithOptions(session, paletteCommands, palette.Options{
 		Context:          ctx,
-		Redactor:         shellFinalMessageRedactor(paletteCfg.Redaction.ToRedactionLibConfig()),
+		Redaction:        paletteRedactionPolicy(paletteCfg),
 		PaletteState:     paletteCfg.PaletteState,
 		PaletteStatePath: statePath,
 	})
@@ -264,6 +264,11 @@ func paletteWatchPaths(cwd string, cfg *config.Config) []string {
 	return paths
 }
 
+func paletteRedactionPolicy(cfg *config.Config) palette.RedactionPolicy {
+	redactCfg := cfg.Redaction.ToRedactionLibConfig()
+	return palette.RedactionPolicy{Delivery: shellFinalMessageRedactor(redactCfg), History: &redactCfg}
+}
+
 func loadPaletteWatchConfig(cwd string) (*config.Config, error) {
 	return config.LoadMerged(cwd, selectedConfigPath())
 }
@@ -301,7 +306,8 @@ func watchPaletteConfig(p *tea.Program, cwd string) (func(), error) {
 		if err != nil {
 			return
 		}
-		p.Send(palette.ReloadMsg{Commands: commands})
+		policy := paletteRedactionPolicy(newCfg)
+		p.Send(palette.ReloadMsg{Commands: commands, Redaction: &policy})
 	}, watcher.WithEventFilter(watcher.Write|watcher.Chmod|watcher.Create|watcher.Remove))
 	if err != nil {
 		return nil, err

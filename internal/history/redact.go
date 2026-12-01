@@ -28,49 +28,30 @@ func SetRedactionConfig(cfg *redaction.Config) {
 	}
 }
 
-// redactPrompt applies redaction to a prompt if configured.
-// Returns the (potentially redacted) prompt.
-func redactPrompt(prompt string) string {
+// RedactEntry applies the global history policy to a copy of the entry.
+func RedactEntry(entry *HistoryEntry) *HistoryEntry {
 	redactionMu.RLock()
 	cfg := redactionConfig
 	redactionMu.RUnlock()
-
-	if cfg == nil || cfg.Mode == redaction.ModeOff {
-		return prompt
-	}
-
-	// For persistence, treat warn and block as "redact" so secrets are not written to disk.
-	cfgCopy := *cfg
-	if cfgCopy.Mode == redaction.ModeWarn || cfgCopy.Mode == redaction.ModeBlock {
-		cfgCopy.Mode = redaction.ModeRedact
-	}
-
-	result := redaction.ScanAndRedact(prompt, cfgCopy)
-	return result.Output
+	return RedactEntryWithConfig(entry, cfg)
 }
 
-// RedactEntry returns a copy of the entry with the prompt redacted.
-// For persistence, warn/redact/block modes all redact secrets so raw secrets never hit disk.
-// Off mode returns the original entry unchanged.
-func RedactEntry(entry *HistoryEntry) *HistoryEntry {
-	if entry == nil {
-		return nil
-	}
-
-	redactionMu.RLock()
-	cfg := redactionConfig
-	redactionMu.RUnlock()
-
-	if cfg == nil || cfg.Mode == redaction.ModeOff {
+// RedactEntryWithConfig also lets a project-scoped caller sanitize its entry
+// before Append applies the process-wide history policy. Both block and warn
+// redact for persistence, even when delivery is refused or allowed unchanged.
+func RedactEntryWithConfig(entry *HistoryEntry, cfg *redaction.Config) *HistoryEntry {
+	if entry == nil || cfg == nil || cfg.Mode == redaction.ModeOff {
 		return entry
 	}
 
-	// Create a copy with redacted fields.
-	// redactPrompt handles warn/redact/block modes.
+	policy := *cfg
+	if policy.Mode == redaction.ModeWarn || policy.Mode == redaction.ModeBlock {
+		policy.Mode = redaction.ModeRedact
+	}
 	redacted := *entry
-	redacted.Prompt = redactPrompt(entry.Prompt)
-	if redacted.Error != "" {
-		redacted.Error = redactPrompt(entry.Error)
+	redacted.Prompt = redaction.ScanAndRedact(entry.Prompt, policy).Output
+	if entry.Error != "" {
+		redacted.Error = redaction.ScanAndRedact(entry.Error, policy).Output
 	}
 	return &redacted
 }
