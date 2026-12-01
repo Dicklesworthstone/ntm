@@ -1265,18 +1265,8 @@ func annotateAttentionDedupResurfacing(event AttentionEvent, window time.Duratio
 	return event
 }
 
-func attentionItemKeyForStoredEvent(event state.StoredAttentionEvent) string {
-	if key := strings.TrimSpace(event.DedupKey); key != "" {
-		return "dedup:" + key
-	}
-	return fmt.Sprintf("cursor:%d", event.Cursor)
-}
-
 func attentionItemKeyForReplayEvent(event AttentionEvent) string {
-	if key := strings.TrimSpace(event.DedupKey); key != "" {
-		return "dedup:" + key
-	}
-	return fmt.Sprintf("cursor:%d", event.Cursor)
+	return (state.StoredAttentionEvent{DedupKey: event.DedupKey, Cursor: event.Cursor}).ItemKey()
 }
 
 func attentionEventFingerprint(event AttentionEvent) string {
@@ -4167,7 +4157,7 @@ func (f *AttentionFeed) hydrateStoredAttentionEvents(storedEvents []state.Stored
 	events := make([]AttentionEvent, 0, len(storedEvents))
 	for _, stored := range storedEvents {
 		event := attentionEventFromStored(stored)
-		itemKey := attentionItemKeyForStoredEvent(stored)
+		itemKey := stored.ItemKey()
 		if itemState, ok := itemStates[stored.Cursor]; ok {
 			itemStateCopy := itemState
 			event = annotateAttentionOperatorState(event, itemKey, &itemStateCopy)

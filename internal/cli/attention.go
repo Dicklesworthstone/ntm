@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -298,17 +297,9 @@ func runAttentionList(cmd *cobra.Command, sessionFilter string, limit int, inclu
 				continue
 			}
 		}
-		itemKey := st.ItemKey
-		if itemKey == "" {
-			if resolved, _ := store.ResolveAttentionItemKey(ev.Cursor); resolved != "" {
-				itemKey = resolved
-			} else {
-				itemKey = fmt.Sprintf("cursor:%d", ev.Cursor)
-			}
-		}
 		items = append(items, AttentionCLIItem{
 			Cursor:            ev.Cursor,
-			ItemKey:           itemKey,
+			ItemKey:           ev.ItemKey(),
 			DedupKey:          ev.DedupKey,
 			Session:           ev.SessionName,
 			Pane:              ev.Pane,
@@ -374,13 +365,13 @@ func runAttentionMutate(cmd *cobra.Command, action, ref string, opts attentionMu
 
 	var (
 		cursor      int64
-		itemKey     string
-		dedupKey    string
+		itemKey     = ref
+		dedupKey    = strings.TrimPrefix(ref, "dedup:")
 		fingerprint string
 		storedEvent *state.StoredAttentionEvent
 	)
 
-	if parsedCursor, parseErr := strconv.ParseInt(ref, 10, 64); parseErr == nil && parsedCursor > 0 {
+	if parsedCursor, parseErr := strconv.ParseInt(strings.TrimPrefix(ref, "cursor:"), 10, 64); parseErr == nil && parsedCursor > 0 {
 		cursor = parsedCursor
 		evs, evErr := store.GetAttentionEventsSince(cursor-1, 1)
 		if evErr != nil {
@@ -389,37 +380,25 @@ func runAttentionMutate(cmd *cobra.Command, action, ref string, opts attentionMu
 		if len(evs) == 0 || evs[0].Cursor != cursor {
 			return writeAttentionError(cmd, fmt.Errorf("attention cursor %d not found", cursor), "NOT_FOUND", emitJSON)
 		}
-		ev := evs[0]
-		storedEvent = &ev
-		dedupKey = ev.DedupKey
-		fingerprint = attentionFingerprintForCLI(ev)
-		resolvedKey, keyErr := store.ResolveAttentionItemKey(cursor)
-		if keyErr != nil {
-			return writeAttentionError(cmd, keyErr, "INTERNAL_ERROR", emitJSON)
-		}
-		itemKey = resolvedKey
+		storedEvent = &evs[0]
 	} else {
-		itemKey = ref
-		dedupKey = ref
+		// Both the listed item key and the raw dedup key refer to the latest
+		// occurrence, including when an earlier occurrence already has state.
+		storedEvent, err = store.GetLatestAttentionEventByDedupKey(dedupKey)
+		if err != nil {
+			return writeAttentionError(cmd, err, "INTERNAL_ERROR", emitJSON)
+		}
+	}
+	if storedEvent != nil {
+		cursor = storedEvent.Cursor
+		itemKey = storedEvent.ItemKey()
+		dedupKey = storedEvent.DedupKey
+		fingerprint = robot.AttentionEventFingerprintFromStored(*storedEvent)
 	}
 
 	prior, err := store.GetAttentionItemState(itemKey)
 	if err != nil {
 		return writeAttentionError(cmd, err, "INTERNAL_ERROR", emitJSON)
-	}
-	if storedEvent == nil && prior == nil {
-		// Check whether an attention event carries this dedup_key so cursor-less
-		// refs against real events attach their latest cursor & fingerprint
-		// regardless of how many earlier events exist in the store.
-		if ev, evErr := store.GetLatestAttentionEventByDedupKey(ref); evErr == nil && ev != nil {
-			storedEvent = ev
-			cursor = ev.Cursor
-			fingerprint = attentionFingerprintForCLI(*ev)
-			if resolvedKey, _ := store.ResolveAttentionItemKey(cursor); resolvedKey != "" {
-				itemKey = resolvedKey
-				prior, _ = store.GetAttentionItemState(itemKey)
-			}
-		}
 	}
 
 	now := time.Now().UTC()
@@ -607,14 +586,6 @@ func parseAttentionFutureTime(raw string, now time.Time) (time.Time, error) {
 		return now.Add(d).UTC(), nil
 	}
 	return time.Time{}, fmt.Errorf("invalid time %q: pass RFC3339 (2026-11-12T23:00:00Z) or duration (+30m)", raw)
-}
-
-func attentionFingerprintForCLI(ev state.StoredAttentionEvent) string {
-	payload := fmt.Sprintf("%s|%s|%s|%s|%s|%s|%s|%s",
-		ev.SessionName, ev.Pane, ev.Category, ev.EventType,
-		ev.Source, ev.Actionability, ev.Severity, ev.Summary)
-	sum := sha256.Sum256([]byte(payload))
-	return fmt.Sprintf("fp-%x", sum[:8])
 }
 
 func writeAttentionError(cmd *cobra.Command, err error, code string, emitJSON bool) error {

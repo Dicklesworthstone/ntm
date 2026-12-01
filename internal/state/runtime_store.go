@@ -2098,11 +2098,12 @@ func (s *Store) GetAttentionEventsInTimeRange(start, end time.Time, limit int) (
 	return events, rows.Err()
 }
 
-func attentionItemKeyForEvent(dedupKey string, cursor int64) string {
-	if key := strings.TrimSpace(dedupKey); key != "" {
+// ItemKey identifies the durable operator state shared by occurrences of this event.
+func (event StoredAttentionEvent) ItemKey() string {
+	if key := strings.TrimSpace(event.DedupKey); key != "" {
 		return "dedup:" + key
 	}
-	return fmt.Sprintf("cursor:%d", cursor)
+	return fmt.Sprintf("cursor:%d", event.Cursor)
 }
 
 func nullableTimePtr(value sql.NullTime) *time.Time {
@@ -2259,7 +2260,7 @@ func (s *Store) ResolveAttentionItemKey(cursor int64) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("resolve attention item key for cursor %d: %w", cursor, err)
 	}
-	return attentionItemKeyForEvent(dedupKey, cursor), nil
+	return (StoredAttentionEvent{DedupKey: dedupKey, Cursor: cursor}).ItemKey(), nil
 }
 
 // GetAttentionItemState returns durable operator state for a stable attention item key.

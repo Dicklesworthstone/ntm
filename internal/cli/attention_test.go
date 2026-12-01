@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Dicklesworthstone/ntm/internal/robot"
 	"github.com/Dicklesworthstone/ntm/internal/state"
 )
 
@@ -237,6 +238,64 @@ func TestAttentionCLIValidationErrors(t *testing.T) {
 	if errEnv["error_code"] != "NOT_FOUND" {
 		t.Fatalf("expected NOT_FOUND, got %+v", errEnv)
 	}
+}
+
+func TestAttentionCLIKeysAndCursorsAcknowledgeTheReplayedOccurrence(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
+	store, first := seedTestAttentionStore(t)
+	feed := robot.NewAttentionFeed(robot.AttentionFeedConfig{JournalSize: 100, RetentionPeriod: time.Hour}, robot.WithAttentionStore(store))
+	t.Cleanup(feed.Stop)
+
+	listed, err := execAttentionCLI(t, "list", "--robot")
+	var list AttentionListResponse
+	if err != nil || json.Unmarshal([]byte(listed), &list) != nil || len(list.Items) != 1 {
+		t.Fatalf("list: %v, %s", err, listed)
+	}
+	ack := func(ref string, cursor int64) {
+		t.Helper()
+		output, err := execAttentionCLI(t, "ack", ref, "--robot")
+		var result AttentionMutationResponse
+		if err != nil || json.Unmarshal([]byte(output), &result) != nil || result.Cursor != cursor || result.AttentionState.Fingerprint == "" {
+			t.Fatalf("ack %q should identify occurrence %d: %v, %s", ref, cursor, err, output)
+		}
+	}
+	checkReplay := func(cursor int64, want string) {
+		t.Helper()
+		events, _, err := feed.Replay(cursor-1, 1)
+		if err != nil || len(events) != 1 || events[0].Cursor != cursor || events[0].Details["attention_state"] != want {
+			t.Fatalf("replay of %d: got %+v, %v; want state %s", cursor, events, err, want)
+		}
+	}
+	ack(list.Items[0].ItemKey, first)
+	checkReplay(first, "acknowledged")
+
+	stored, err := store.GetAttentionEventsSince(first-1, 1)
+	if err != nil || len(stored) != 1 {
+		t.Fatalf("load first occurrence: %+v, %v", stored, err)
+	}
+	changed := stored[0]
+	changed.Details = `{"message_id":9007199254740993}`
+	second, err := store.AppendAttentionEvent(&changed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkReplay(second, "new")
+	ack(list.Items[0].ItemKey, second)
+	checkReplay(second, "acknowledged")
+	ack(list.Items[0].DedupKey, second)
+	checkReplay(second, "acknowledged")
+
+	changed.DedupKey = ""
+	oneOff, err := store.AppendAttentionEvent(&changed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ack(fmt.Sprintf("cursor:%d", oneOff), oneOff)
+	checkReplay(oneOff, "acknowledged")
+	ack(fmt.Sprint(first), first)
+	checkReplay(first, "acknowledged")
 }
 
 func TestAttentionIncidentsCLILifecycle(t *testing.T) {
