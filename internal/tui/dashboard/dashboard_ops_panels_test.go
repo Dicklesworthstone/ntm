@@ -597,15 +597,20 @@ func TestDashboardWaveF5ReliabilityAndParityFixes(t *testing.T) {
 		mMail.agentMailInbox = map[string][]agentmail.InboxMessage{
 			"%1": {{ID: 42, Subject: "live"}},
 		}
-		mMail.agentMailInboxProject = "/proj"
 		mMail.agentMailAgents["%1"] = "RedFox"
 		live := mailDelivery{"/proj", "redfox", 42}
-		stale := mailDelivery{"/proj", "bluelake", 42}
+		stale := mailDelivery{"/proj", "redfox", 43}
+		omitted := mailDelivery{"/proj", "bluelake", 42}
 		mMail.seenMailDeliveries[live] = struct{}{}
 		mMail.seenMailDeliveries[stale] = struct{}{}
+		mMail.seenMailDeliveries[omitted] = struct{}{}
 		for i := 1000; i < 2100; i++ {
-			mMail.seenMailDeliveries[mailDelivery{id: i}] = struct{}{}
+			mMail.seenMailDeliveries[mailDelivery{"/proj", "redfox", i}] = struct{}{}
 		}
+		observed, _ := mMail.Update(AgentMailInboxSummaryMsg{
+			ProjectKey: "/proj", AgentMap: mMail.agentMailAgents, Inboxes: mMail.agentMailInbox,
+		})
+		mMail = observed.(Model)
 		gen := mMail.nextGen(refreshSession)
 		updatedMail, _ := mMail.Update(SessionDataWithOutputMsg{
 			Gen:   gen,
@@ -624,7 +629,10 @@ func TestDashboardWaveF5ReliabilityAndParityFixes(t *testing.T) {
 		if _, ok := nextMail.seenMailDeliveries[live]; !ok {
 			t.Fatal("pruning wiped live unread mail ID 42 from seenMailDeliveries")
 		}
-		if _, ok := nextMail.seenMailDeliveries[stale]; ok || len(nextMail.seenMailDeliveries) != 1 {
+		if _, ok := nextMail.seenMailDeliveries[omitted]; !ok {
+			t.Fatal("pruning wiped an omitted recipient's delivery baseline")
+		}
+		if _, ok := nextMail.seenMailDeliveries[stale]; ok || len(nextMail.seenMailDeliveries) != 2 {
 			t.Fatal("pruning retained deliveries outside the active inboxes")
 		}
 		if items := nextMail.paneList.Items(); len(items) > 0 {

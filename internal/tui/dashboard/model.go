@@ -279,7 +279,6 @@ type Model struct {
 	agentMailUnread          int                 // Unread message count (requires agent context)
 	agentMailUrgent          int                 // Urgent unread count (subset of unread)
 	agentMailLockInfo        []AgentMailLockInfo // Lock details for display
-	agentMailInboxProject    string
 	agentMailInbox           map[string][]agentmail.InboxMessage
 	agentMailInboxErrors     map[string]error
 	agentMailInboxBodyCache  map[int]string

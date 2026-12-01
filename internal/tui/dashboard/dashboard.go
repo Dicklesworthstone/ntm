@@ -970,6 +970,36 @@ func (m *Model) fetchAgentMailInboxes() tea.Cmd {
 	}
 }
 
+// Drop old delivery IDs only for inboxes successfully read in this sweep.
+// Omitted recipients may still have unchanged actionable mail when they return.
+func (m *Model) pruneMailDeliveries(project string, summary AgentMailInboxSummaryMsg) {
+	if len(m.seenMailDeliveries) <= 1024 || len(summary.Inboxes) == 0 {
+		return
+	}
+	observed := make(map[string]map[int]struct{}, len(summary.Inboxes))
+	for paneID, inbox := range summary.Inboxes {
+		recipient := strings.ToLower(summary.AgentMap[paneID])
+		if recipient == "" {
+			continue
+		}
+		ids := observed[recipient]
+		if ids == nil {
+			ids = make(map[int]struct{}, len(inbox))
+			observed[recipient] = ids
+		}
+		for _, message := range inbox {
+			ids[message.ID] = struct{}{}
+		}
+	}
+	for delivery := range m.seenMailDeliveries {
+		if ids, ok := observed[delivery.recipient]; ok && delivery.project == project {
+			if _, present := ids[delivery.id]; !present {
+				delete(m.seenMailDeliveries, delivery)
+			}
+		}
+	}
+}
+
 // fetchAgentMailInboxDetails fetches message bodies for a single agent.
 func (m *Model) fetchAgentMailInboxDetails(pane tmux.Pane) tea.Cmd {
 	gen := m.nextGen(refreshAgentMailInboxDetail)
@@ -3337,29 +3367,17 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					delete(m.costLastCosts, id)
 				}
 			}
-			if len(m.agentMailInboxBodyCache) > 512 || len(m.seenMailDeliveries) > 1024 {
+			if len(m.agentMailInboxBodyCache) > 512 {
 				activeMailIDs := make(map[int]struct{})
-				activeDeliveries := make(map[mailDelivery]struct{})
-				for paneID, msgs := range m.agentMailInbox {
-					recipient := strings.ToLower(m.agentMailAgents[paneID])
+				for _, msgs := range m.agentMailInbox {
 					for _, mm := range msgs {
 						activeMailIDs[mm.ID] = struct{}{}
-						activeDeliveries[mailDelivery{m.agentMailInboxProject, recipient, mm.ID}] = struct{}{}
 					}
 				}
-				if len(m.agentMailInboxBodyCache) > 512 {
-					for id := range m.agentMailInboxBodyCache {
-						if _, ok := activeMailIDs[id]; !ok {
-							delete(m.agentMailInboxBodyCache, id)
-							delete(m.agentMailInboxBodyKnown, id)
-						}
-					}
-				}
-				if len(m.seenMailDeliveries) > 1024 {
-					for delivery := range m.seenMailDeliveries {
-						if _, ok := activeDeliveries[delivery]; !ok {
-							delete(m.seenMailDeliveries, delivery)
-						}
+				for id := range m.agentMailInboxBodyCache {
+					if _, ok := activeMailIDs[id]; !ok {
+						delete(m.agentMailInboxBodyCache, id)
+						delete(m.agentMailInboxBodyKnown, id)
 					}
 				}
 			}
@@ -3816,7 +3834,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		now := time.Now()
 		m.fetchingMailInbox = false
 		m.lastMailInboxFetch = now
-		m.agentMailInboxProject = agentmail.CanonicalProjectKey(msg.ProjectKey)
+		project := agentmail.CanonicalProjectKey(msg.ProjectKey)
 		m.agentMailInbox = make(map[string][]agentmail.InboxMessage, len(msg.Inboxes))
 		m.agentMailInboxErrors = make(map[string]error)
 		for paneID, inbox := range msg.Inboxes {
@@ -3861,7 +3879,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					continue
 				}
 
-				delivery := mailDelivery{m.agentMailInboxProject, recipient, mm.ID}
+				delivery := mailDelivery{project, recipient, mm.ID}
 				if _, seen := m.seenMailDeliveries[delivery]; seen {
 					continue
 				}
@@ -3887,6 +3905,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.paneStatus[paneKey] = ps
 			}
 		}
+		m.pruneMailDeliveries(project, msg)
 		m.agentMailUnread = unread
 		m.agentMailUrgent = urgent
 		m.markUpdated(refreshAgentMailInbox, now)

@@ -2650,6 +2650,20 @@ func TestDashboardAgentMailAttentionTracksRecipientReceipts(t *testing.T) {
 		t.Fatalf("delivery events = %v, want %v", got, want)
 	}
 
+	// Exercise pruning after a partial read. RedFox was requested, but its
+	// failed inbox must retain the baseline when BlueLake's history is evicted.
+	canonicalProject := agentmail.CanonicalProjectKey(project)
+	for i := 1000; i < 2100; i++ {
+		m.seenMailDeliveries[mailDelivery{canonicalProject, "bluelake", i}] = struct{}{}
+	}
+	delete(summary.Inboxes, "2")
+	summary.Err = errors.New("RedFox inbox unavailable")
+	update()
+	if len(m.seenMailDeliveries) != 3 {
+		t.Fatalf("partial sweep kept %d deliveries, want 3", len(m.seenMailDeliveries))
+	}
+	summary.Err = nil
+
 	// Rotate the roster, remap a pane, and poll again with duplicate rows.
 	summary.Inboxes = map[string][]agentmail.InboxMessage{"3": {broadcast, broadcast}}
 	summary.AgentMap = map[string]string{"3": "RedFox"}
