@@ -73,7 +73,7 @@ var (
 	// ErrDispatchOutcomeUnknown means a prior process stopped after recording the
 	// send intent but before recording the transport result. Retrying blindly
 	// could duplicate the prompt.
-	ErrDispatchOutcomeUnknown = errors.New("assignment dispatch outcome is unknown")
+	ErrDispatchOutcomeUnknown = errors.New("assignment dispatch outcome is unknown (inspect the pane before using ntm assign <session> --clear <bead> --force)")
 	// ErrTargetOccupied means another active assignment owns the exact pane or
 	// mail delivery target. It is detected before claiming or dispatching.
 	ErrTargetOccupied = errors.New("assignment target already has active work")
@@ -1084,7 +1084,7 @@ func (c *AtomicCoordinator) releaseWorkingReplacementWithOperationLocks(ctx cont
 	}
 
 	if current.ClearState == ClearStateNone {
-		clearing, err := c.store.beginClearWithOperationLock(req.BeadID, c.now(), false, []AssignmentStatus{StatusWorking})
+		clearing, err := c.store.beginClearWithOperationLock(req.BeadID, c.now(), clearOptions{expected: []AssignmentStatus{StatusWorking}})
 		if err != nil {
 			return receipt, c.store.Get(req.BeadID), err
 		}

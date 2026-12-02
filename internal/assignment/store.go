@@ -1241,7 +1241,7 @@ func (s *AssignmentStore) ListActive() []*Assignment {
 // release. The barrier retains exact reservation IDs and blocks new assignment
 // generations until CompleteClear removes the record.
 func (s *AssignmentStore) BeginClear(ctx context.Context, beadID string, startedAt time.Time) (*Assignment, error) {
-	return s.beginClear(ctx, beadID, startedAt, false, nil)
+	return s.beginClear(ctx, beadID, startedAt, clearOptions{})
 }
 
 // BeginClearForce establishes the clear barrier even when dispatch is stuck at
@@ -1251,7 +1251,7 @@ func (s *AssignmentStore) BeginClear(ctx context.Context, beadID string, started
 // be released so the bead and pane do not stay occupied forever. The dispatch
 // state is returned to pending so a later retry is possible.
 func (s *AssignmentStore) BeginClearForce(ctx context.Context, beadID string, startedAt time.Time) (*Assignment, error) {
-	return s.beginClear(ctx, beadID, startedAt, true, nil)
+	return s.beginClear(ctx, beadID, startedAt, clearOptions{force: true})
 }
 
 // BeginClearIfStatus establishes the clear barrier only if the status still
@@ -1262,7 +1262,7 @@ func (s *AssignmentStore) BeginClearIfStatus(ctx context.Context, beadID string,
 	if len(expected) == 0 {
 		return nil, errors.New("at least one expected assignment status is required")
 	}
-	return s.beginClear(ctx, beadID, startedAt, false, expected)
+	return s.beginClear(ctx, beadID, startedAt, clearOptions{expected: expected})
 }
 
 // BeginClearForceIfStatus is the status-guarded variant of BeginClearForce.
@@ -1270,7 +1270,23 @@ func (s *AssignmentStore) BeginClearForceIfStatus(ctx context.Context, beadID st
 	if len(expected) == 0 {
 		return nil, errors.New("at least one expected assignment status is required")
 	}
-	return s.beginClear(ctx, beadID, startedAt, true, expected)
+	return s.beginClear(ctx, beadID, startedAt, clearOptions{force: true, expected: expected})
+}
+
+type clearOptions struct {
+	force    bool
+	expected []AssignmentStatus
+	closed   *Assignment
+}
+
+// BeginClearForClosedBeadIfCurrent starts or resumes cleanup of an ambiguous
+// dispatch whose bead the caller verified closed under the external cleanup
+// lock. Keep the send barrier until CompleteClear removes the row.
+func (s *AssignmentStore) BeginClearForClosedBeadIfCurrent(ctx context.Context, observed *Assignment, startedAt time.Time, expected ...AssignmentStatus) (*Assignment, error) {
+	if observed == nil || observed.DispatchState != DispatchSending {
+		return nil, errors.New("an observed outcome-unknown assignment is required")
+	}
+	return s.beginClear(ctx, observed.BeadID, startedAt, clearOptions{closed: observed, expected: expected})
 }
 
 // BeginTerminalReconciliationIfCurrent durably records the desired terminal
@@ -1279,17 +1295,42 @@ func (s *AssignmentStore) BeginClearForceIfStatus(ctx context.Context, beadID st
 // does not create a completion outbox entry because most reconciliation callers
 // have no event consumer that can acknowledge one.
 func (s *AssignmentStore) BeginTerminalReconciliationIfCurrent(ctx context.Context, observed *Assignment, terminalStatus AssignmentStatus, reason string) (*Assignment, bool, error) {
-	return s.beginTerminalReconciliationIfCurrent(ctx, observed, terminalStatus, reason, false)
+	return s.beginTerminalReconciliationIfCurrent(ctx, observed, terminalStatus, reason, terminalReconciliationOptions{})
 }
 
 // BeginTerminalReconciliationWithCompletionEventIfCurrent establishes the same
 // exact-generation barrier and also creates a durable completion outbox entry.
 // Only callers with an acknowledge-capable completion-event consumer may use it.
 func (s *AssignmentStore) BeginTerminalReconciliationWithCompletionEventIfCurrent(ctx context.Context, observed *Assignment, terminalStatus AssignmentStatus, reason string) (*Assignment, bool, error) {
-	return s.beginTerminalReconciliationIfCurrent(ctx, observed, terminalStatus, reason, true)
+	return s.beginTerminalReconciliationIfCurrent(ctx, observed, terminalStatus, reason, terminalReconciliationOptions{completionEvent: true})
 }
 
-func (s *AssignmentStore) beginTerminalReconciliationIfCurrent(ctx context.Context, observed *Assignment, terminalStatus AssignmentStatus, reason string, createCompletionEvent bool) (*Assignment, bool, error) {
+type terminalReconciliationOptions struct {
+	completionEvent bool
+	trackerClosed   bool
+}
+
+// ClosedBeadOutcome maps tracker closure to the ledger outcome. A claim
+// alone does not establish that an interrupted assignment reached its agent.
+func (a *Assignment) ClosedBeadOutcome() (AssignmentStatus, string) {
+	if a.Status == StatusAssigned || a.Status == StatusWorking {
+		return StatusCompleted, ""
+	}
+	return StatusFailed, "tracker closed before assignment delivery completed"
+}
+
+// BeginClosedBeadReconciliationIfCurrent retires an ambiguous send only after
+// the caller has verified this bead is closed under its external cleanup lock.
+// Closure authorizes cleanup without asserting that the prompt was delivered.
+func (s *AssignmentStore) BeginClosedBeadReconciliationIfCurrent(ctx context.Context, observed *Assignment, createCompletionEvent bool) (*Assignment, bool, error) {
+	if observed == nil || observed.DispatchState != DispatchSending {
+		return nil, false, errors.New("an observed outcome-unknown assignment is required")
+	}
+	status, reason := observed.ClosedBeadOutcome()
+	return s.beginTerminalReconciliationIfCurrent(ctx, observed, status, reason, terminalReconciliationOptions{completionEvent: createCompletionEvent, trackerClosed: true})
+}
+
+func (s *AssignmentStore) beginTerminalReconciliationIfCurrent(ctx context.Context, observed *Assignment, terminalStatus AssignmentStatus, reason string, opts terminalReconciliationOptions) (*Assignment, bool, error) {
 	if observed == nil || strings.TrimSpace(observed.BeadID) == "" {
 		return nil, false, errors.New("observed assignment generation is required")
 	}
@@ -1311,17 +1352,24 @@ func (s *AssignmentStore) beginTerminalReconciliationIfCurrent(ctx context.Conte
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 	current := s.Assignments[observed.BeadID]
-	if !sameAssignmentOwner(observed, current) {
+	if !SameAssignmentOwner(observed, current) {
 		return nil, false, nil
 	}
 	if current.HasPendingPaneContinuation() {
 		return nil, false, fmt.Errorf("%w: cannot retire %s", ErrPaneContinuationPending, current.BeadID)
 	}
-	if current.DispatchState == DispatchSending {
+	if opts.trackerClosed {
+		if current.Status != observed.Status || current.DispatchState != DispatchSending || current.ClearState != ClearStateNone {
+			return nil, false, nil
+		}
+		if current.PendingCompletionEventID != "" {
+			return nil, false, fmt.Errorf("%w: cannot retire %s before event %s is acknowledged", ErrCompletionEventPending, current.BeadID, current.PendingCompletionEventID)
+		}
+	} else if current.DispatchState == DispatchSending {
 		return nil, false, fmt.Errorf("%w: cannot retire %s while dispatch outcome is unknown", ErrDispatchOutcomeUnknown, observed.BeadID)
 	}
 	ensureCompletionEvent := func() (bool, error) {
-		if !createCompletionEvent || strings.TrimSpace(current.PendingCompletionEventID) != "" {
+		if !opts.completionEvent || strings.TrimSpace(current.PendingCompletionEventID) != "" {
 			return true, nil
 		}
 		detectedAt := time.Now().UTC()
@@ -1354,7 +1402,7 @@ func (s *AssignmentStore) beginTerminalReconciliationIfCurrent(ctx context.Conte
 		}
 		return nil, false, nil
 	}
-	if createCompletionEvent && current.Status == terminalStatus {
+	if !opts.trackerClosed && opts.completionEvent && current.Status == terminalStatus {
 		if terminalStatus == StatusFailed && current.FailReason != reason {
 			return nil, false, nil
 		}
@@ -1374,12 +1422,18 @@ func (s *AssignmentStore) beginTerminalReconciliationIfCurrent(ctx context.Conte
 	current.ClearError = ""
 	current.PendingTerminalStatus = terminalStatus
 	current.PendingTerminalReason = reason
+	if opts.trackerClosed {
+		// Replace the send barrier only in the same save that fences all
+		// retries behind terminal reconciliation. Never invent a receipt.
+		current.DispatchState = DispatchPending
+		current.recordClosedDispatchEvidence(startedAt)
+	}
 	current.TerminalClaimReleased = false
 	current.PendingCompletionEventID = ""
 	current.CompletionDetectedAt = nil
 	current.CompletionConsumerToken = ""
 	current.CompletionLeaseExpiresAt = nil
-	if createCompletionEvent {
+	if opts.completionEvent {
 		current.PendingCompletionEventID = terminalCompletionEventID(current, terminalStatus)
 		current.CompletionDetectedAt = cloneTimePtr(&startedAt)
 	}
@@ -1399,7 +1453,12 @@ func (s *AssignmentStore) beginTerminalReconciliationIfCurrent(ctx context.Conte
 	return cloneAssignment(current), true, nil
 }
 
-func (s *AssignmentStore) beginClear(ctx context.Context, beadID string, startedAt time.Time, forceOutcomeUnknown bool, expected []AssignmentStatus) (*Assignment, error) {
+func (a *Assignment) recordClosedDispatchEvidence(at time.Time) {
+	a.StrandedDispatchReason = "Beads confirmed this bead closed while its dispatch outcome was unknown"
+	a.StrandedDispatchResolvedAt = &at
+}
+
+func (s *AssignmentStore) beginClear(ctx context.Context, beadID string, startedAt time.Time, opts clearOptions) (*Assignment, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1411,13 +1470,13 @@ func (s *AssignmentStore) beginClear(ctx context.Context, beadID string, started
 	if err := s.LoadStrict(); err != nil {
 		return nil, fmt.Errorf("refresh assignment clear %s: %w", beadID, err)
 	}
-	return s.beginClearWithOperationLock(beadID, startedAt, forceOutcomeUnknown, expected)
+	return s.beginClearWithOperationLock(beadID, startedAt, opts)
 }
 
 // beginClearWithOperationLock mutates clear state while the caller owns the
 // bead operation lock and has refreshed the store. Atomic replacement uses it
 // to avoid recursively acquiring the same cross-process lock.
-func (s *AssignmentStore) beginClearWithOperationLock(beadID string, startedAt time.Time, forceOutcomeUnknown bool, expected []AssignmentStatus) (*Assignment, error) {
+func (s *AssignmentStore) beginClearWithOperationLock(beadID string, startedAt time.Time, opts clearOptions) (*Assignment, error) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 	assignment := s.Assignments[beadID]
@@ -1427,10 +1486,13 @@ func (s *AssignmentStore) beginClearWithOperationLock(beadID string, startedAt t
 	if assignment.HasPendingPaneContinuation() {
 		return nil, fmt.Errorf("%w: cannot clear %s", ErrPaneContinuationPending, beadID)
 	}
-	if len(expected) > 0 && !assignmentStatusAllowed(assignment.Status, expected) {
-		return nil, fmt.Errorf("%w: %s is %s, expected %s", ErrAssignmentStatusMismatch, beadID, assignment.Status, formatAssignmentStatuses(expected))
+	if opts.closed != nil && (!SameAssignmentOwner(opts.closed, assignment) || assignment.DispatchState != DispatchSending || assignment.PendingTerminalStatus != "") {
+		return nil, fmt.Errorf("%w: outcome-unknown assignment %s changed before clear", ErrAssignmentStatusMismatch, beadID)
 	}
-	if assignment.DispatchState == DispatchSending && !forceOutcomeUnknown {
+	if len(opts.expected) > 0 && !assignmentStatusAllowed(assignment.Status, opts.expected) {
+		return nil, fmt.Errorf("%w: %s is %s, expected %s", ErrAssignmentStatusMismatch, beadID, assignment.Status, formatAssignmentStatuses(opts.expected))
+	}
+	if assignment.DispatchState == DispatchSending && !opts.force && opts.closed == nil {
 		return nil, fmt.Errorf("%w: cannot clear %s while dispatch outcome is unknown", ErrDispatchOutcomeUnknown, beadID)
 	}
 	if strings.TrimSpace(assignment.PendingCompletionEventID) != "" {
@@ -1443,7 +1505,9 @@ func (s *AssignmentStore) beginClearWithOperationLock(beadID string, startedAt t
 		startedAt = time.Now().UTC()
 	}
 	previous := cloneAssignment(assignment)
-	if assignment.DispatchState == DispatchSending {
+	if opts.closed != nil {
+		assignment.recordClosedDispatchEvidence(startedAt)
+	} else if assignment.DispatchState == DispatchSending {
 		// Force-clear only: terminalize the outcome-unknown dispatch barrier
 		// so the release below can proceed and a later retry stays possible.
 		assignment.DispatchState = DispatchPending
@@ -2208,7 +2272,7 @@ func (s *AssignmentStore) transitionIfCurrent(ctx context.Context, observed *Ass
 
 	s.mutex.Lock()
 	current := s.Assignments[observed.BeadID]
-	if !sameAssignmentOwner(observed, current) || current.HasPendingPaneContinuation() || current.ClearState != ClearStateNone || !isValidTransition(current.Status, newStatus) {
+	if !SameAssignmentOwner(observed, current) || current.HasPendingPaneContinuation() || current.ClearState != ClearStateNone || !isValidTransition(current.Status, newStatus) {
 		s.mutex.Unlock()
 		return false, nil
 	}
@@ -2289,7 +2353,7 @@ func (s *AssignmentStore) RefreshReservationIfCurrent(ctx context.Context, obser
 	}
 	current := s.Get(observed.BeadID)
 	eligible := func(a *Assignment) bool {
-		return sameAssignmentOwner(observed, a) && a.ClearState == ClearStateNone &&
+		return SameAssignmentOwner(observed, a) && a.ClearState == ClearStateNone &&
 			(a.Status == StatusAssigned || a.Status == StatusWorking) && a.DispatchState == DispatchSent &&
 			a.ReservationState == ReservationReserved && a.ReservationCompleted
 	}
@@ -2363,9 +2427,9 @@ func SameAssignmentGeneration(observed, current *Assignment) bool {
 	return !observed.AssignedAt.IsZero() && observed.AssignedAt.Equal(current.AssignedAt)
 }
 
-// A continuation intentionally retains the generation. Evidence collected for
-// its predecessor must nevertheless never retire or release the new owner.
-func sameAssignmentOwner(observed, current *Assignment) bool {
+// SameAssignmentOwner also compares physical ownership. A continuation keeps
+// its generation, but evidence about its predecessor cannot retire its owner.
+func SameAssignmentOwner(observed, current *Assignment) bool {
 	return SameAssignmentGeneration(observed, current) && sameAssignmentPhysicalOwner(observed, current)
 }
 

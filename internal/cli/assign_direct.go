@@ -527,6 +527,18 @@ func runDirectPaneAssignment(ctx context.Context, opts *AssignCommandOptions) er
 	atomicCoordinator := newCLIAtomicAssignmentCoordinator(store, projectDir, reservationMgr, opts.Force || opts.Relax)
 	assignmentCtx, cancel := context.WithTimeout(ctx, resolveAssignTimeout(opts.Timeout))
 	atomicResult, assignErr := atomicCoordinator.Execute(assignmentCtx, request)
+	if occupant := atomicResult.Assignment; errors.Is(assignErr, assignment.ErrTargetOccupied) && occupant != nil && occupant.DispatchState == assignment.DispatchSending {
+		// Execute has released the target lock. Clear only the exact closed
+		// occupant it observed, then compete for the pane again normally.
+		_, clearErr := clearStoredAssignmentWithOptions(assignmentCtx, store, opts.Session, occupant, assignmentClearOptions{
+			closedOccupantOnly: true, projectDir: projectDir,
+		})
+		if clearErr != nil {
+			assignErr = errors.Join(assignErr, clearErr)
+		} else {
+			atomicResult, assignErr = atomicCoordinator.Execute(assignmentCtx, request)
+		}
+	}
 	cancel()
 	if err := ctx.Err(); err != nil {
 		cancelErr := fmt.Errorf("direct assignment canceled while assigning %s: %w", beadID, err)

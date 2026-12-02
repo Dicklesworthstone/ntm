@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -1233,6 +1236,84 @@ func TestRunClearForceReleasesUnknownDispatchOutcome(t *testing.T) {
 	}
 	if releaseCalls != 1 || store.Get(beadID) != nil {
 		t.Fatalf("force clear release calls=%d remaining=%+v", releaseCalls, store.Get(beadID))
+	}
+}
+
+func TestRunClearSendingAssignmentRequiresClosedBead(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
+	isolateSessionAgentStorage(t)
+	const beadID = "ntm-interrupted"
+	project, _ := createAssignProjectRoot(t)
+	if err := os.Mkdir(filepath.Join(project, ".beads"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	oldRepo, oldForce, oldPanes := assignRepoPath, assignForce, getClearPanePanes
+	t.Cleanup(func() { assignRepoPath, assignForce, getClearPanePanes = oldRepo, oldForce, oldPanes })
+	assignRepoPath, assignForce = project, false
+	getClearPanePanes = func(context.Context, string) ([]tmux.Pane, error) {
+		return []tmux.Pane{{ID: "%77", Index: 0, Type: tmux.AgentClaude}}, nil
+	}
+
+	for _, tc := range []struct {
+		name, response string
+		byPane, clears bool
+	}{
+		{"closed-by-id", `[{"id":"ntm-interrupted","status":"closed"}]`, false, true},
+		{"closed-by-pane", `[{"id":"ntm-interrupted","status":"closed"}]`, true, true},
+		{"in-progress", `[{"id":"ntm-interrupted","status":"in_progress"}]`, false, false},
+		{"missing", "[]", true, false},
+		{"different-closed-bead", `[{"id":"ntm-other","status":"closed"}]`, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logPath := installFakeBrShow(t, beadID, tc.response)
+			session := "clear-sending-" + tc.name
+			store := assignment.NewStore(session)
+			store.Assignments[beadID] = &assignment.Assignment{
+				BeadID: beadID, Pane: 0, OccupancyKey: "%77", DispatchTarget: "%77",
+				AgentType: "claude", Status: assignment.StatusClaimed, AssignedAt: time.Now().UTC(),
+				ClaimState: assignment.ClaimClaimed, DispatchState: assignment.DispatchSending,
+				IdempotencyKey: "interrupted-dispatch",
+			}
+			if err := store.Save(); err != nil {
+				t.Fatal(err)
+			}
+			cmd := &cobra.Command{}
+			cmd.SetContext(t.Context())
+			output, err := captureStdout(t, func() error {
+				if tc.byPane {
+					return runClearPaneAssignments(cmd, session, "0")
+				}
+				return runClearSpecificBeads(cmd, session, beadID)
+			})
+			if (err == nil) != tc.clears {
+				t.Fatalf("clear err=%v, want cleared=%t; output=%s", err, tc.clears, output)
+			}
+			if tc.name == "in-progress" && (!errors.Is(err, assignment.ErrDispatchOutcomeUnknown) || !strings.Contains(output, "--force")) {
+				t.Fatalf("open dispatch needs a force-clear hint: err=%v output=%s", err, output)
+			}
+			calls, err := os.ReadFile(logPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, call := range strings.Split(strings.TrimSpace(string(calls)), "\n") {
+				if !strings.HasPrefix(call, project+"|") || !strings.Contains(call, "show "+beadID+" --json") {
+					t.Fatalf("expected only reads of %s in the selected repo, got %q", beadID, call)
+				}
+			}
+			if err := store.LoadStrict(); err != nil {
+				t.Fatal(err)
+			}
+			current := store.Get(beadID)
+			if tc.clears {
+				if current != nil || len(store.ListActive()) != 0 {
+					t.Fatalf("closed bead retained occupancy: %+v", current)
+				}
+			} else if current == nil || current.DispatchState != assignment.DispatchSending || current.ClearState != assignment.ClearStateNone {
+				t.Fatalf("unconfirmed closure changed the durable dispatch barrier: %+v", current)
+			}
+		})
 	}
 }
 

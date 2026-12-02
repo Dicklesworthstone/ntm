@@ -161,10 +161,19 @@ func runClearAssignments(cmd *cobra.Command, session string) error {
 }
 
 func clearStoredAssignment(ctx context.Context, store *assignment.AssignmentStore, session string, current *assignment.Assignment) ([]string, error) {
-	return clearStoredAssignmentIfStatus(ctx, store, session, current)
+	return clearStoredAssignmentWithOptions(ctx, store, session, current, assignmentClearOptions{force: assignForce})
 }
 
-func clearStoredAssignmentIfStatus(ctx context.Context, store *assignment.AssignmentStore, session string, current *assignment.Assignment, expected ...assignment.AssignmentStatus) ([]string, error) {
+type assignmentClearOptions struct {
+	force    bool
+	expected []assignment.AssignmentStatus
+	// A replacement may clear only a tracker-closed, outcome-unknown occupant
+	// of the selected pane. Its --force flag applies to pane activity alone.
+	closedOccupantOnly bool
+	projectDir         string
+}
+
+func clearStoredAssignmentWithOptions(ctx context.Context, store *assignment.AssignmentStore, session string, current *assignment.Assignment, opts assignmentClearOptions) ([]string, error) {
 	if current == nil {
 		return nil, errors.New("assignment is required")
 	}
@@ -183,8 +192,11 @@ func clearStoredAssignmentIfStatus(ctx context.Context, store *assignment.Assign
 	if refreshed == nil {
 		return nil, nil
 	}
-	if !assignment.SameAssignmentGeneration(current, refreshed) {
+	if !assignment.SameAssignmentOwner(current, refreshed) {
 		return nil, fmt.Errorf("assignment %s generation changed while waiting to clear", current.BeadID)
+	}
+	if opts.closedOccupantOnly && refreshed.DispatchState != assignment.DispatchSending {
+		return nil, fmt.Errorf("occupant of the selected pane changed while waiting to clear %s", current.BeadID)
 	}
 	if assignmentHasPendingTerminalReconciliation(refreshed) {
 		return nil, fmt.Errorf("assignment %s is awaiting terminal reconciliation", current.BeadID)
@@ -193,22 +205,41 @@ func clearStoredAssignmentIfStatus(ctx context.Context, store *assignment.Assign
 		return nil, fmt.Errorf("assignment %s reached terminal status %s while waiting to clear", current.BeadID, refreshed.Status)
 	}
 	current = refreshed
-	if assignForce && current.DispatchState == assignment.DispatchSending && !IsJSONOutput() {
+	if opts.force && current.DispatchState == assignment.DispatchSending && !IsJSONOutput() {
 		output.PrintWarningf(
 			"Force-clearing %s while its dispatch outcome is unknown: the original message may already have been delivered, so re-assigning can duplicate work. Verify pane %d before re-dispatching.",
 			current.BeadID, current.Pane,
 		)
 	}
 	var clearing *assignment.Assignment
+	startedAt := time.Now().UTC()
+	projectDir := opts.projectDir
 	switch {
-	case assignForce && len(expected) == 0:
-		clearing, err = store.BeginClearForce(ctx, current.BeadID, time.Now().UTC())
-	case assignForce:
-		clearing, err = store.BeginClearForceIfStatus(ctx, current.BeadID, time.Now().UTC(), expected...)
-	case len(expected) == 0:
-		clearing, err = store.BeginClear(ctx, current.BeadID, time.Now().UTC())
+	case opts.force && len(opts.expected) == 0:
+		clearing, err = store.BeginClearForce(ctx, current.BeadID, startedAt)
+	case opts.force:
+		clearing, err = store.BeginClearForceIfStatus(ctx, current.BeadID, startedAt, opts.expected...)
+	case current.DispatchState == assignment.DispatchSending:
+		if projectDir == "" {
+			projectDir, err = resolveAssignProjectDir(ctx, session)
+			if err != nil {
+				return nil, fmt.Errorf("%w: resolve project for %s: %w", assignment.ErrDispatchOutcomeUnknown, current.BeadID, err)
+			}
+		}
+		status, statusErr := bv.GetBeadStatusForMutation(ctx, projectDir, current.BeadID)
+		if statusErr != nil {
+			return nil, fmt.Errorf("%w: verify closure of %s: %w", assignment.ErrDispatchOutcomeUnknown, current.BeadID, statusErr)
+		}
+		if !strings.EqualFold(strings.TrimSpace(status), "closed") {
+			return nil, fmt.Errorf("%w: bead %s has tracker status %q", assignment.ErrDispatchOutcomeUnknown, current.BeadID, status)
+		}
+		// Keep the status read, durable clear barrier, and external cleanup
+		// serialized with dispatch and assignment replacement for this bead.
+		clearing, err = store.BeginClearForClosedBeadIfCurrent(ctx, current, startedAt, opts.expected...)
+	case len(opts.expected) == 0:
+		clearing, err = store.BeginClear(ctx, current.BeadID, startedAt)
 	default:
-		clearing, err = store.BeginClearIfStatus(ctx, current.BeadID, time.Now().UTC(), expected...)
+		clearing, err = store.BeginClearIfStatus(ctx, current.BeadID, startedAt, opts.expected...)
 	}
 	if err != nil {
 		return nil, err
@@ -232,9 +263,11 @@ func clearStoredAssignmentIfStatus(ctx context.Context, store *assignment.Assign
 		}
 	}
 	if strings.TrimSpace(clearing.ClaimActor) != "" {
-		projectDir, projectErr := resolveAssignProjectDir(ctx, session)
-		if projectErr != nil {
-			claimErr := fmt.Errorf("resolve project for Beads claim release: %w", projectErr)
+		if projectDir == "" {
+			projectDir, err = resolveAssignProjectDir(ctx, session)
+		}
+		if err != nil {
+			claimErr := fmt.Errorf("resolve project for Beads claim release: %w", err)
 			if persistErr := store.RecordClearReleaseFailed(ctx, current.BeadID, claimErr); persistErr != nil {
 				return released, errors.Join(claimErr, fmt.Errorf("persist clear failure: %w", persistErr))
 			}
@@ -368,7 +401,7 @@ func runClearSelectedAssignmentsFromStore(cmd *cobra.Command, store *assignment.
 			if a.BeadID != beadID {
 				continue
 			}
-			if a.Status != assignment.StatusCompleted || assignForce {
+			if a.Status != assignment.StatusCompleted || a.DispatchState == assignment.DispatchSending || assignForce {
 				foundAssignment = &a
 				break
 			}
@@ -409,7 +442,7 @@ func runClearSelectedAssignmentsFromStore(cmd *cobra.Command, store *assignment.
 			}
 			if clearErr == nil {
 				if subcommand == "clear-failed" {
-					releasedFiles, clearErr = clearStoredAssignmentIfStatus(ctx, store, session, foundAssignment, assignment.StatusFailed)
+					releasedFiles, clearErr = clearStoredAssignmentWithOptions(ctx, store, session, foundAssignment, assignmentClearOptions{force: assignForce, expected: []assignment.AssignmentStatus{assignment.StatusFailed}})
 				} else {
 					releasedFiles, clearErr = clearStoredAssignment(ctx, store, session, foundAssignment)
 				}
@@ -595,7 +628,7 @@ func runClearPaneAssignments(cmd *cobra.Command, session, selector string) error
 			wrapped := fmt.Errorf("resolve assignment %s physical pane: %w", a.BeadID, identityErr)
 			return emitTypedAssignmentFailure(wrapped, makeClearPaneErrorEnvelope("PANE_IDENTITY_MIGRATION_REQUIRED", wrapped.Error()))
 		}
-		if matches && (a.Status != assignment.StatusCompleted || assignForce) {
+		if matches && (a.Status != assignment.StatusCompleted || a.DispatchState == assignment.DispatchSending || assignForce) {
 			paneAssignments = append(paneAssignments, a)
 		}
 	}

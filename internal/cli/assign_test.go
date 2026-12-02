@@ -4187,27 +4187,30 @@ func TestDirectAssignCLIReplayIsDurableAndBypassesChangedPreflight(t *testing.T)
 	if err != nil {
 		t.Skip("br is required for guarded-claim replay coverage")
 	}
-	beadID := ""
-	for _, args := range [][]string{
-		{"init", "--quiet"},
-		{"create", "--title", "Direct assignment", "--type", "task", "--priority", "2", "--json"},
-	} {
-		cmd := exec.Command(realBR, args...)
+	runBR := func(args ...string) []byte {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), realBR, args...)
 		cmd.Dir = projectDir
 		output, runErr := cmd.CombinedOutput()
 		if runErr != nil {
 			t.Fatalf("br %s: %v\n%s", strings.Join(args, " "), runErr, output)
 		}
-		if args[0] == "create" {
-			var created struct {
-				ID string `json:"id"`
-			}
-			if err := json.Unmarshal(output, &created); err != nil || created.ID == "" {
-				t.Fatalf("parse br create output: id=%q err=%v output=%s", created.ID, err, output)
-			}
-			beadID = created.ID
-		}
+		return output
 	}
+	createBead := func(title string) string {
+		t.Helper()
+		output := runBR("create", "--title", title, "--type", "task", "--priority", "2", "--json")
+		var created struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(output, &created); err != nil || created.ID == "" {
+			t.Fatalf("parse br create output: id=%q err=%v output=%s", created.ID, err, output)
+		}
+		return created.ID
+	}
+	runBR("init", "--quiet")
+	beadID := createBead("Direct assignment")
+	predecessorID := createBead("Interrupted predecessor")
 
 	claimLog := filepath.Join(root, "claims.log")
 	brScript := fmt.Sprintf(`#!/bin/sh
@@ -4261,6 +4264,18 @@ sleep 300
 	}
 	waitForDirectAssignFixture(t, paneID, "❯")
 
+	// The interrupted predecessor owns this physical pane until Beads confirms closure.
+	store := assignment.NewStore(session)
+	store.Assignments[predecessorID] = &assignment.Assignment{
+		BeadID: predecessorID, Pane: expectedPane.Index, DispatchTarget: paneID, OccupancyKey: paneID,
+		AgentType: "claude", Status: assignment.StatusClaimed, AssignedAt: time.Now().UTC(),
+		ClaimState: assignment.ClaimClaimed, DispatchState: assignment.DispatchSending,
+		IdempotencyKey: "interrupted-dispatch", PendingPrompt: "old prompt must never be sent",
+	}
+	if err := store.Save(); err != nil {
+		t.Fatal(err)
+	}
+
 	baseArgs := []string{
 		"--json", "assign", session,
 		"--pane=" + paneID,
@@ -4270,12 +4285,24 @@ sleep 300
 		"--reserve-files=false",
 		"--repo=" + projectDir,
 	}
+	blocked, blockedCode, blockedStderr := runDirectAssignCLIProcess(t, append(baseArgs, "--force"))
+	if blockedCode == 0 || blocked.Error == nil || blocked.Error.Code != "TARGET_BUSY" {
+		t.Fatalf("open predecessor lost its dispatch barrier: code=%d err=%+v stderr=%q", blockedCode, blocked.Error, blockedStderr)
+	}
+	if got := countDirectAssignLogLines(t, dispatchLog); got != 0 {
+		t.Fatalf("blocked replacement dispatched %d times", got)
+	}
+	runBR("close", predecessorID)
+	runBR("sync", "--flush-only")
 	first, firstCode, firstStderr := runDirectAssignCLIProcess(t, baseArgs)
 	if firstCode != 0 || !first.Success || first.Data == nil || first.Data.Receipt == nil {
 		claimTrace, _ := os.ReadFile(claimLog)
 		t.Fatalf("first assign failed: code=%d stderr=%q error=%+v data=%+v claims=%q", firstCode, firstStderr, first.Error, first.Data, claimTrace)
 	}
 	waitForDirectAssignFileLines(t, dispatchLog, 1)
+	if prompt, err := os.ReadFile(dispatchLog); err != nil || !strings.Contains(string(prompt), "inspect durable replay") || strings.Contains(string(prompt), "old prompt") {
+		t.Fatalf("replacement dispatch sent %q, err=%v", prompt, err)
+	}
 	waitForDirectAssignFixture(t, paneID, "Working")
 	if output, captureErr := tmux.CapturePaneOutput(paneID, 20); captureErr != nil {
 		t.Fatalf("capture changed busy preflight: %v", captureErr)
@@ -4310,9 +4337,14 @@ sleep 300
 		t.Fatalf("changed-intent conflict actuated dispatch; count=%d", got)
 	}
 
-	store, err := assignment.LoadStoreStrict(session)
-	if err != nil {
+	if err := store.LoadStrict(); err != nil {
 		t.Fatalf("load durable ledger: %v", err)
+	}
+	if active := store.ListActive(); len(active) != 1 || active[0].BeadID != beadID {
+		t.Fatalf("replacement did not take sole ownership of the pane: %+v", active)
+	}
+	if status, err := bv.GetBeadStatusContext(t.Context(), projectDir, predecessorID); err != nil || status != "closed" {
+		t.Fatalf("interrupted predecessor tracker status=%q, err=%v", status, err)
 	}
 	durable := store.Get(beadID)
 	if durable == nil {

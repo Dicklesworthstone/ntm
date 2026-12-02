@@ -2862,6 +2862,92 @@ func TestAssignWorkKeepsUnknownDispatchFailClosed(t *testing.T) {
 	}
 }
 
+func TestMaintainAssignmentsRecoversClosedBeadWithUnknownDispatch(t *testing.T) {
+	t.Parallel()
+	c, store, client := newAssignmentHeartbeatTestCoordinator(t)
+	c.WithCompletionEvents()
+	const beadID = "ntm-heartbeat"
+	current := store.Assignments[beadID]
+	current.Status = assignmentstore.StatusClaimed
+	current.DispatchState = assignmentstore.DispatchSending
+	current.DispatchAttempts = 1
+	if err := store.Save(); err != nil {
+		t.Fatal(err)
+	}
+	before := store.Get(beadID)
+	// A sending assignment must wait for the cleanup lock before consulting
+	// the tracker, so its closure evidence cannot go stale behind a dispatch.
+	reads := 0
+	trackerStatus := "in_progress"
+	c.workItemStatusFn = func(_ context.Context, id string) (string, error) {
+		if id != beadID {
+			t.Fatalf("status lookup for unrelated bead %q", id)
+		}
+		reads++
+		return trackerStatus, nil
+	}
+	unlock, err := store.AcquireExternalCleanupLock(t.Context(), beadID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitCtx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	err = c.reconcileTerminalAssignments(waitCtx, store)
+	cancel()
+	unlock()
+	if !errors.Is(err, context.DeadlineExceeded) || reads != 0 {
+		t.Fatalf("status read before obtaining the cleanup lock: reads=%d err=%v", reads, err)
+	}
+	claimCalls := 0
+	c.releaseWorkItemClaimFn = func(_ context.Context, project, id, actor string) (bool, error) {
+		if project != c.projectKey || id != beadID || actor != before.ClaimActor {
+			t.Fatalf("release of unrelated claim %q %q %q", project, id, actor)
+		}
+		claimCalls++
+		if claimCalls == 1 {
+			return false, errors.New("claim release interrupted")
+		}
+		return true, nil
+	}
+	if err := c.MaintainAssignments(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.LoadStrict(); err != nil {
+		t.Fatal(err)
+	}
+	if after := store.Get(beadID); !reflect.DeepEqual(before, after) || len(client.releaseIDs) != 0 || claimCalls != 0 || reads != 1 {
+		t.Fatalf("live bead lost its sending assignment: %+v leases=%v claims=%d reads=%d", after, client.releaseIDs, claimCalls, reads)
+	}
+
+	trackerStatus = "closed"
+	if err := c.MaintainAssignments(t.Context()); err == nil || !strings.Contains(err.Error(), "claim release interrupted") {
+		t.Fatalf("expected interruption after releasing exact leases, got %v", err)
+	}
+	if err := store.LoadStrict(); err != nil {
+		t.Fatal(err)
+	}
+	checkpoint := store.Get(beadID)
+	if checkpoint.ClearState != assignmentstore.ClearStateLeasesReleased || checkpoint.PendingTerminalStatus != assignmentstore.StatusFailed ||
+		checkpoint.PendingCompletionEventID == "" || !reflect.DeepEqual(client.releaseIDs, [][]int{before.ReservationIDs}) {
+		t.Fatalf("lost cleanup checkpoint: %+v leases=%v", checkpoint, client.releaseIDs)
+	}
+	c.workItemStatusFn = func(context.Context, string) (string, error) {
+		t.Fatal("retried cleanup re-read a durable closure")
+		return "", nil
+	}
+	if err := c.MaintainAssignments(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.LoadStrict(); err != nil {
+		t.Fatal(err)
+	}
+	after := store.Get(beadID)
+	if after.Status != assignmentstore.StatusFailed || after.DispatchReceiptID != "" || after.DispatchAttempts != before.DispatchAttempts ||
+		after.PendingCompletionEventID != checkpoint.PendingCompletionEventID || len(store.ListPendingCompletionEvents()) != 1 ||
+		len(store.ListActive()) != 0 || len(client.releaseIDs) != 1 || claimCalls != 2 {
+		t.Fatalf("terminal cleanup result: %+v leases=%v claims=%d", after, client.releaseIDs, claimCalls)
+	}
+}
+
 func TestAssignWorkReleasesTerminalLeaseBeforePaneReuse(t *testing.T) {
 	t.Parallel()
 	session := testSessionName(t, "coordinator-terminal-lease-release")

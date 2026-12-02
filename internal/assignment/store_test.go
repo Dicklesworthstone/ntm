@@ -3127,6 +3127,24 @@ func TestAssignmentClearRejectsUnknownDispatchOutcome(t *testing.T) {
 		t.Fatalf("rejected clear mutated dispatch barrier: %+v", stored)
 	}
 
+	// Closure observed for a predecessor cannot release the current owner's
+	// pane, even when a continuation retained the same idempotency key.
+	priorGeneration := *stored
+	priorGeneration.IdempotencyKey = "previous-attempt"
+	priorOwner := *stored
+	priorOwner.OccupancyKey = "%72"
+	for _, stale := range []*Assignment{&priorGeneration, &priorOwner} {
+		if _, err := store.BeginClearForClosedBeadIfCurrent(t.Context(), stale, now); !errors.Is(err, ErrAssignmentStatusMismatch) {
+			t.Fatalf("clear from stale closure evidence: %v", err)
+		}
+		if _, applied, err := store.BeginClosedBeadReconciliationIfCurrent(t.Context(), stale, true); err != nil || applied {
+			t.Fatalf("retirement from stale closure evidence: applied=%t err=%v", applied, err)
+		}
+	}
+	if got := mustLoadAssignment(t, store.SessionName, beadID); !reflect.DeepEqual(got, stored) {
+		t.Fatalf("stale closure evidence changed the assignment: %+v", got)
+	}
+
 	// The explicit operator escape hatch does establish the barrier: dispatch
 	// returns to pending (retryable) and the reason is recorded.
 	forced, err := store.BeginClearForce(t.Context(), beadID, now.Add(2*time.Second))

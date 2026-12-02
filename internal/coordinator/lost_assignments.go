@@ -50,7 +50,12 @@ func (c *SessionCoordinator) reconcileLostAssignments(ctx context.Context, store
 			ownerLoss = "has retained dead physical pane"
 		}
 		reason := fmt.Sprintf("delivered assignment owner %s %s %s; exact ownership verified before recovery", current.AgentName, ownerLoss, target)
-		retired, err := c.reconcileTerminalAssignmentAuthorized(ctx, store, current, assignmentstore.StatusFailed, reason, c.verifyLostAssignmentOwner)
+		retired, err := c.reconcileTerminalAssignmentWith(ctx, store, current, func(owner *assignmentstore.Assignment) (*assignmentstore.Assignment, bool, error) {
+			if err := c.verifyLostAssignmentOwner(ctx, owner); err != nil {
+				return nil, false, fmt.Errorf("authorize terminal assignment %s: %w", owner.BeadID, err)
+			}
+			return c.beginTerminalReconciliation(ctx, store, owner, assignmentstore.StatusFailed, reason)
+		})
 		if err != nil {
 			failures = append(failures, err)
 			continue

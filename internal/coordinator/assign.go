@@ -948,13 +948,6 @@ func (c *SessionCoordinator) reconcileTerminalAssignments(ctx context.Context, s
 	if store == nil {
 		return errors.New("assignment store is not configured")
 	}
-	lookup := c.workItemStatusFn
-	if lookup == nil {
-		lookup = func(statusCtx context.Context, beadID string) (string, error) {
-			return bv.GetBeadStatusContext(statusCtx, c.projectKey, beadID)
-		}
-	}
-
 	var reconcileErrors []error
 	for _, active := range store.ListActive() {
 		if err := ctx.Err(); err != nil {
@@ -964,33 +957,7 @@ func (c *SessionCoordinator) reconcileTerminalAssignments(ctx context.Context, s
 		if active == nil {
 			continue
 		}
-		terminalStatus := active.PendingTerminalStatus
-		terminalReason := active.PendingTerminalReason
-		if terminalStatus != assignmentstore.StatusCompleted && terminalStatus != assignmentstore.StatusFailed {
-			trackerStatus, err := bv.ReadForMutationContext(ctx, c.projectKey, func() (string, error) {
-				return lookup(ctx, active.BeadID)
-			})
-			if err != nil {
-				reconcileErrors = append(reconcileErrors, fmt.Errorf("read %s status: %w", active.BeadID, err))
-				continue
-			}
-			switch strings.ToLower(strings.TrimSpace(trackerStatus)) {
-			case "closed":
-				if active.Status == assignmentstore.StatusAssigned || active.Status == assignmentstore.StatusWorking {
-					terminalStatus = assignmentstore.StatusCompleted
-				} else {
-					terminalStatus = assignmentstore.StatusFailed
-					terminalReason = "tracker closed before assignment delivery completed"
-				}
-			case "tombstone":
-				terminalStatus = assignmentstore.StatusFailed
-				terminalReason = "tracker work item was tombstoned"
-			default:
-				continue
-			}
-		}
-
-		completed, err := c.reconcileTerminalAssignment(ctx, store, active, terminalStatus, terminalReason)
+		completed, err := c.reconcileTrackerAssignment(ctx, store, active)
 		if err != nil {
 			reconcileErrors = append(reconcileErrors, err)
 			continue
@@ -1007,14 +974,76 @@ func (c *SessionCoordinator) reconcileTerminalAssignments(ctx context.Context, s
 	return errors.Join(reconcileErrors...)
 }
 
-func (c *SessionCoordinator) reconcileTerminalAssignment(ctx context.Context, store *assignmentstore.AssignmentStore, observed *assignmentstore.Assignment, terminalStatus assignmentstore.AssignmentStatus, terminalReason string) (bool, error) {
-	return c.reconcileTerminalAssignmentAuthorized(ctx, store, observed, terminalStatus, terminalReason, nil)
+func (c *SessionCoordinator) readTerminalTrackerStatus(ctx context.Context, beadID string, verifyIdentity bool) (string, error) {
+	if verifyIdentity && c.workItemStatusFn == nil {
+		return bv.GetBeadStatusForMutation(ctx, c.projectKey, beadID)
+	}
+	return bv.ReadForMutationContext(ctx, c.projectKey, func() (string, error) {
+		if c.workItemStatusFn != nil {
+			return c.workItemStatusFn(ctx, beadID)
+		}
+		return bv.GetBeadStatusContext(ctx, c.projectKey, beadID)
+	})
 }
 
-// authorize runs against the current generation under its external cleanup
+func (c *SessionCoordinator) reconcileTrackerAssignment(ctx context.Context, store *assignmentstore.AssignmentStore, observed *assignmentstore.Assignment) (bool, error) {
+	if observed.PendingTerminalStatus == assignmentstore.StatusCompleted || observed.PendingTerminalStatus == assignmentstore.StatusFailed {
+		return c.reconcileTerminalAssignment(ctx, store, observed, observed.PendingTerminalStatus, observed.PendingTerminalReason)
+	}
+	var trackerStatus string
+	if observed.DispatchState != assignmentstore.DispatchSending {
+		// Exclude ordinary live work before taking per-bead cleanup locks.
+		status, err := c.readTerminalTrackerStatus(ctx, observed.BeadID, false)
+		if err != nil {
+			return false, fmt.Errorf("read %s status: %w", observed.BeadID, err)
+		}
+		trackerStatus = strings.ToLower(strings.TrimSpace(status))
+		if trackerStatus != "closed" && trackerStatus != "tombstone" {
+			return false, nil
+		}
+	}
+	return c.reconcileTerminalAssignmentWith(ctx, store, observed, func(current *assignmentstore.Assignment) (*assignmentstore.Assignment, bool, error) {
+		if trackerStatus == "" || current.DispatchState == assignmentstore.DispatchSending {
+			// Verify the exact work item under its cleanup lock. A status read
+			// preceding this lock cannot authorize retiring an ambiguous send.
+			status, err := c.readTerminalTrackerStatus(ctx, current.BeadID, true)
+			if err != nil {
+				return nil, false, fmt.Errorf("read %s status: %w", current.BeadID, err)
+			}
+			trackerStatus = strings.ToLower(strings.TrimSpace(status))
+		}
+		switch trackerStatus {
+		case "closed":
+			if current.DispatchState == assignmentstore.DispatchSending {
+				return store.BeginClosedBeadReconciliationIfCurrent(ctx, current, c.completionEvents)
+			}
+			status, reason := current.ClosedBeadOutcome()
+			return c.beginTerminalReconciliation(ctx, store, current, status, reason)
+		case "tombstone":
+			return c.beginTerminalReconciliation(ctx, store, current, assignmentstore.StatusFailed, "tracker work item was tombstoned")
+		default:
+			return nil, false, nil
+		}
+	})
+}
+
+func (c *SessionCoordinator) reconcileTerminalAssignment(ctx context.Context, store *assignmentstore.AssignmentStore, observed *assignmentstore.Assignment, terminalStatus assignmentstore.AssignmentStatus, terminalReason string) (bool, error) {
+	return c.reconcileTerminalAssignmentWith(ctx, store, observed, func(current *assignmentstore.Assignment) (*assignmentstore.Assignment, bool, error) {
+		return c.beginTerminalReconciliation(ctx, store, current, terminalStatus, terminalReason)
+	})
+}
+
+func (c *SessionCoordinator) beginTerminalReconciliation(ctx context.Context, store *assignmentstore.AssignmentStore, current *assignmentstore.Assignment, status assignmentstore.AssignmentStatus, reason string) (*assignmentstore.Assignment, bool, error) {
+	if c.completionEvents {
+		return store.BeginTerminalReconciliationWithCompletionEventIfCurrent(ctx, current, status, reason)
+	}
+	return store.BeginTerminalReconciliationIfCurrent(ctx, current, status, reason)
+}
+
+// begin runs against the current generation under its external cleanup
 // lock, before the terminal barrier is persisted. Once a barrier exists its
 // recorded outcome owns retries, including retries after the proof disappears.
-func (c *SessionCoordinator) reconcileTerminalAssignmentAuthorized(ctx context.Context, store *assignmentstore.AssignmentStore, observed *assignmentstore.Assignment, terminalStatus assignmentstore.AssignmentStatus, terminalReason string, authorize func(context.Context, *assignmentstore.Assignment) error) (bool, error) {
+func (c *SessionCoordinator) reconcileTerminalAssignmentWith(ctx context.Context, store *assignmentstore.AssignmentStore, observed *assignmentstore.Assignment, begin func(*assignmentstore.Assignment) (*assignmentstore.Assignment, bool, error)) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
@@ -1027,7 +1056,7 @@ func (c *SessionCoordinator) reconcileTerminalAssignmentAuthorized(ctx context.C
 		return false, fmt.Errorf("refresh terminal assignment %s external cleanup: %w", observed.BeadID, err)
 	}
 	current := store.Get(observed.BeadID)
-	if current == nil || !assignmentstore.SameAssignmentGeneration(observed, current) {
+	if !assignmentstore.SameAssignmentOwner(observed, current) {
 		return false, nil
 	}
 	if current.ClearState == assignmentstore.ClearStateNone && (current.Status == assignmentstore.StatusCompleted || current.Status == assignmentstore.StatusFailed) {
@@ -1036,20 +1065,13 @@ func (c *SessionCoordinator) reconcileTerminalAssignmentAuthorized(ctx context.C
 		// do not resurrect one from an older active assignment observation.
 		return false, nil
 	}
+	var barrier *assignmentstore.Assignment
+	var applied bool
 	if current.PendingTerminalStatus == assignmentstore.StatusCompleted || current.PendingTerminalStatus == assignmentstore.StatusFailed {
-		terminalStatus = current.PendingTerminalStatus
-		terminalReason = current.PendingTerminalReason
-	} else if authorize != nil {
-		if err := authorize(ctx, current); err != nil {
-			return false, fmt.Errorf("authorize terminal assignment %s: %w", observed.BeadID, err)
-		}
+		barrier, applied, err = c.beginTerminalReconciliation(ctx, store, current, current.PendingTerminalStatus, current.PendingTerminalReason)
+	} else {
+		barrier, applied, err = begin(current)
 	}
-
-	begin := store.BeginTerminalReconciliationIfCurrent
-	if c.completionEvents {
-		begin = store.BeginTerminalReconciliationWithCompletionEventIfCurrent
-	}
-	barrier, applied, err := begin(ctx, current, terminalStatus, terminalReason)
 	if err != nil {
 		return false, fmt.Errorf("begin terminal reconciliation for %s: %w", observed.BeadID, err)
 	}

@@ -3121,6 +3121,26 @@ func GetBeadStatusContext(ctx context.Context, dir, beadID string) (string, erro
 	return parseBeadStatusOutput(output)
 }
 
+// GetBeadStatusForMutation confirms the exact bead in the selected project's
+// tracker. An inherited database override, ancestor tracker, or JSONL fallback
+// must not authorize releasing an assignment from this project.
+func GetBeadStatusForMutation(ctx context.Context, dir, beadID string) (string, error) {
+	return ReadForMutationContext(ctx, dir, func() (string, error) {
+		output, err := runBdContext(ctx, dir, false, "show", beadID, "--json")
+		if err != nil {
+			return "", err
+		}
+		row, err := parseBeadShowAssignmentRow(output)
+		if err != nil {
+			return "", err
+		}
+		if row.ID != beadID {
+			return "", fmt.Errorf("br show returned bead %q, want %q", row.ID, beadID)
+		}
+		return row.Status, nil
+	})
+}
+
 // BeadAssignmentDetails is the exact work-item state assignment gates need.
 // Unlike triage output, br show is keyed by the requested ID and is not capped
 // or ranking-dependent.
