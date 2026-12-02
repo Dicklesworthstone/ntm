@@ -15,6 +15,7 @@ import (
 
 	"github.com/Dicklesworthstone/ntm/internal/agent"
 	"github.com/Dicklesworthstone/ntm/internal/config"
+	"github.com/Dicklesworthstone/ntm/internal/process"
 	"github.com/Dicklesworthstone/ntm/internal/rotation"
 	"github.com/Dicklesworthstone/ntm/internal/swarm"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
@@ -105,7 +106,7 @@ func TestNewOrchestrator(t *testing.T) {
 
 type mockAuthFlow struct{}
 
-func (m *mockAuthFlow) InitiateAuth(paneID string) error { return nil }
+func (m *mockAuthFlow) InitiateAuth(context.Context, string) error { return nil }
 
 func TestRegisterAuthFlow(t *testing.T) {
 	t.Parallel()
@@ -145,6 +146,204 @@ func TestRegisterAuthFlow(t *testing.T) {
 			t.Errorf("got %d flows, want 1", len(orch3.authFlows))
 		}
 	})
+}
+
+func TestOrchestratorExecuteReauthRefusesInvalidTargetsBeforeInput(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*Orchestrator, *tmux.Pane, map[int]process.SnapshotProcess)
+	}{
+		{"non-Claude", func(_ *Orchestrator, p *tmux.Pane, _ map[int]process.SnapshotProcess) { p.Type = tmux.AgentCodex }},
+		{"dead pane", func(_ *Orchestrator, p *tmux.Pane, _ map[int]process.SnapshotProcess) { p.Dead = true }},
+		{"service pane", func(_ *Orchestrator, p *tmux.Pane, _ map[int]process.SnapshotProcess) { p.Service = "cass" }},
+		{"rotation owner", func(_ *Orchestrator, p *tmux.Pane, _ map[int]process.SnapshotProcess) {
+			p.RotationToken = "context-rotation"
+		}},
+		{"unknown foreground command", func(_ *Orchestrator, p *tmux.Pane, _ map[int]process.SnapshotProcess) { p.Command = "" }},
+		{"missing local root", func(_ *Orchestrator, p *tmux.Pane, procs map[int]process.SnapshotProcess) { delete(procs, p.PID) }},
+		{"missing local foreground", func(_ *Orchestrator, p *tmux.Pane, procs map[int]process.SnapshotProcess) {
+			delete(procs, procs[p.PID].TPGID)
+		}},
+		{"root shell owns terminal", func(_ *Orchestrator, p *tmux.Pane, procs map[int]process.SnapshotProcess) {
+			root := procs[p.PID]
+			root.TPGID = root.PGID
+			procs[p.PID] = root
+		}},
+		{"remote shell never probes local PID", func(o *Orchestrator, p *tmux.Pane, _ map[int]process.SnapshotProcess) {
+			o.client.Remote = "test-host"
+			p.Command = "bash"
+			o.snapshotProcess = func(context.Context, int) (process.SnapshotProcess, bool, error) {
+				t.Fatal("remote pane PID inspected locally")
+				return process.SnapshotProcess{}, false, nil
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o, pane, procs, _, path := newReauthTestOrchestrator(t, "", "old output", "Login successful")
+			tc.change(o, pane, procs)
+			if err := o.ExecuteReauthStrategy(t.Context(), "%42", time.Second, "continue-task", nil); err == nil {
+				t.Fatal("invalid target accepted for reauthentication")
+			}
+			calls, err := os.ReadFile(path)
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				t.Fatal(err)
+			}
+			if len(calls) != 0 {
+				t.Fatalf("invalid target reached tmux: %s", calls)
+			}
+		})
+	}
+}
+
+func TestOrchestratorExecuteReauthRefusesHeldLease(t *testing.T) {
+	o, _, _, _, path := newReauthTestOrchestrator(t, "", "old output", "Login successful")
+	lease, err := o.lifecycle.Acquire("%42", "context-rotation", "other-operation", "context_rotation")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = o.lifecycle.Abort(lease, "test cleanup") })
+	err = o.ExecuteReauthStrategy(t.Context(), "%42", time.Second, "continue-task", nil)
+	if !errors.Is(err, rotation.ErrLifecycleLeaseHeld) {
+		t.Fatalf("held lease = %v, want lifecycle conflict", err)
+	}
+	calls, readErr := os.ReadFile(path)
+	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+		t.Fatal(readErr)
+	}
+	if len(calls) != 0 {
+		t.Fatalf("lease conflict reached auth transport: %s", calls)
+	}
+	state, ok := o.lifecycle.Snapshot("%42")
+	if !ok || state.OwnerID != lease.OwnerID || state.OpID != lease.OpID || state.State != rotation.StateDraining {
+		t.Fatalf("conflicting owner changed another operation's lease: %+v", state)
+	}
+}
+
+func TestOrchestratorExecuteReauthRejectsReplacementDuringBrowserWait(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*tmux.Pane, map[int]process.SnapshotProcess)
+	}{
+		{"new pane process", func(p *tmux.Pane, _ map[int]process.SnapshotProcess) { p.PID++ }},
+		{"new agent type", func(p *tmux.Pane, _ map[int]process.SnapshotProcess) { p.Type = tmux.AgentCodex }},
+		{"cleared recorded type", func(p *tmux.Pane, _ map[int]process.SnapshotProcess) { p.RecordedType = "" }},
+		{"new rotation owner", func(p *tmux.Pane, _ map[int]process.SnapshotProcess) { p.RotationToken = "other-owner" }},
+		{"pane became service", func(p *tmux.Pane, _ map[int]process.SnapshotProcess) { p.Service = "cass" }},
+		{"pane died", func(p *tmux.Pane, _ map[int]process.SnapshotProcess) { p.Dead = true }},
+		{"shell generation changed", func(p *tmux.Pane, procs map[int]process.SnapshotProcess) {
+			root := procs[p.PID]
+			root.Started = "replacement shell"
+			procs[p.PID] = root
+		}},
+		{"Claude generation changed under same shell", func(p *tmux.Pane, procs map[int]process.SnapshotProcess) {
+			child := procs[procs[p.PID].TPGID]
+			child.Started = "replacement Claude"
+			procs[child.PID] = child
+		}},
+		{"new foreground process under same shell", func(p *tmux.Pane, procs map[int]process.SnapshotProcess) {
+			root := procs[p.PID]
+			child := procs[root.TPGID]
+			child.PID++
+			child.PGID = child.PID
+			root.TPGID = child.PID
+			procs[child.PID], procs[p.PID] = child, root
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o, pane, procs, _, path := newReauthTestOrchestrator(t, "", "old output", "Visit https://claude.ai/login?attempt=current", "Login successful")
+			progressed := false
+			err := o.ExecuteReauthStrategy(t.Context(), "%42", time.Second, "continue-task", func(result AuthResult) {
+				if result.State != AuthNeedsBrowser {
+					t.Fatalf("progress = %+v, want browser prompt", result)
+				}
+				progressed = true
+				if _, conflict := o.lifecycle.Acquire("%42", "another-owner", "other-op", "context_rotation"); !errors.Is(conflict, rotation.ErrLifecycleLeaseHeld) {
+					t.Fatalf("browser wait released its lease: %v", conflict)
+				}
+				tc.change(pane, procs)
+			})
+			if !progressed || !errors.Is(err, tmux.ErrPaneIdentityChanged) {
+				t.Fatalf("replacement accepted: progressed=%v err=%v", progressed, err)
+			}
+			calls, readErr := os.ReadFile(path)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if !strings.Contains(string(calls), "/login") || strings.Contains(string(calls), "continue-task") {
+				t.Fatalf("unexpected auth input after replacement: %s", calls)
+			}
+			state, ok := o.lifecycle.Snapshot("%42")
+			if !ok || state.State != rotation.StateFailedRecoverable || state.LastCheckpoint != "browser_auth" || o.lifecycle.IsActive("%42") {
+				t.Fatalf("replacement cleanup = %+v, want recoverable released browser checkpoint", state)
+			}
+		})
+	}
+}
+
+func TestOrchestratorExecuteReauthRejectsNewAuthFrameBeforeContinuation(t *testing.T) {
+	for _, later := range []string{"Login failed", "Enter code:", "Visit https://claude.ai/login?attempt=new"} {
+		t.Run(later, func(t *testing.T) {
+			o, _, _, _, path := newReauthTestOrchestrator(t, "", "old output", "Login successful", later)
+			err := o.ExecuteReauthStrategy(t.Context(), "%42", time.Second, "continue-task", nil)
+			if err == nil || !strings.Contains(err.Error(), "authentication changed") {
+				t.Fatalf("new auth frame accepted for continuation: %v", err)
+			}
+			calls, readErr := os.ReadFile(path)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if strings.Contains(string(calls), "continue-task") {
+				t.Fatalf("continuation reached a new auth prompt: %s", calls)
+			}
+			state, _ := o.lifecycle.Snapshot("%42")
+			if state.State != rotation.StateFailedRecoverable || state.LastCheckpoint != "continuation" || o.lifecycle.IsActive("%42") {
+				t.Fatalf("continuation refusal left incorrect lifecycle state: %+v", state)
+			}
+		})
+	}
+}
+
+func TestOrchestratorExecuteReauthRejectsAuthChangeBeforeContinuationEnter(t *testing.T) {
+	o, _, _, _, path := newReauthTestOrchestrator(t, "", "old output", "Login successful", "❯", "Enter code:")
+	err := o.ExecuteReauthStrategy(t.Context(), "%42", time.Second, "continue-task", nil)
+	if err == nil || !strings.Contains(err.Error(), "authentication changed") {
+		t.Fatalf("new challenge before Enter was accepted: %v", err)
+	}
+	calls, readErr := os.ReadFile(path)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if !strings.Contains(string(calls), "continue-task") {
+		t.Fatalf("fixture never reached continuation text: %s", calls)
+	}
+	enters := 0
+	for _, line := range strings.Split(string(calls), "\n") {
+		if strings.HasPrefix(line, "if-shell ") && strings.Contains(line, "'Enter'") {
+			enters++
+		}
+	}
+	if enters != 1 {
+		t.Fatalf("only /login should receive Enter after auth changed; got %d: %s", enters, calls)
+	}
+	state, _ := o.lifecycle.Snapshot("%42")
+	if state.State != rotation.StateFailedRecoverable || state.LastCheckpoint != "continuation" || o.lifecycle.IsActive("%42") {
+		t.Fatalf("interrupted continuation kept a live lease: %+v", state)
+	}
+}
+
+func TestOrchestratorExecuteReauthSupportsDirectAgentWithoutShellProof(t *testing.T) {
+	o, pane, procs, _, _ := newReauthTestOrchestrator(t, "", "old output", "Login successful")
+	root := procs[pane.PID]
+	root.Command = "claude"
+	root.TPGID = root.PGID
+	procs[pane.PID] = root
+	o.verifyShell = func(context.Context, tmux.Pane) error {
+		t.Fatal("in-place authentication required a persistent shell")
+		return nil
+	}
+	if err := o.ExecuteReauthStrategy(t.Context(), "%42", time.Second, "", nil); err != nil {
+		t.Fatalf("direct agent authentication: %v", err)
+	}
 }
 
 // =============================================================================
@@ -1317,5 +1516,196 @@ func TestAuthRestartDefaultClientGuardsExitAndInterrupt(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// newReauthTestOrchestrator keeps the production capture and queued input paths
+// while supplying stable, isolated pane and foreground-process observations.
+func newReauthTestOrchestrator(t *testing.T, mode string, outputs ...string) (*Orchestrator, *tmux.Pane, map[int]process.SnapshotProcess, *ClaudeAuthFlow, string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("fake tmux fixture requires a POSIX shell")
+	}
+	if len(outputs) == 0 {
+		outputs = []string{""}
+	}
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "calls.log")
+	if err := os.WriteFile(logPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for i, output := range outputs {
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("output-%d", i+1)), []byte(output), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	script := "#!/bin/sh\nset -eu\nroot=" + tmux.ShellQuote(dir) + "\nmode=" + tmux.ShellQuote(mode) + fmt.Sprintf("\nlast=%d\n", len(outputs)) + `
+printf '%s\n' "$*" >> "$root/calls.log"
+case "$1" in
+  capture-pane)
+    [ "$*" = 'capture-pane -t %42 -p -S -30' ] || exit 98
+    count=0
+    if [ -f "$root/count" ]; then read -r count < "$root/count"; fi
+    count=$((count + 1))
+    printf '%s\n' "$count" > "$root/count"
+    if [ "$mode" = baseline-error ] && [ "$count" -eq 1 ]; then
+      printf 'cannot capture pane\n' >&2
+      exit 1
+    fi
+    if [ "$mode" = block ]; then exec sleep 5; fi
+    if [ "$count" -gt "$last" ]; then count=$last; fi
+    cat "$root/output-$count"
+    ;;
+  display-message)
+    [ "$*" = 'display-message -p -t %42 [#{@ntm_agent_type}]' ] || exit 98
+    printf '[cc]\n'
+    ;;
+  if-shell)
+    [ "$2" = -F ] && [ "$3" = -t ] && [ "$4" = %42 ] || exit 98
+    for guard in '#{pane_pid},1073741824' '#{@ntm_agent_type},cc' '#{@ntm_rotation_token},' '#{pane_dead},0' '#{!=:#{pane_current_command},}'; do
+      case "$5" in *"$guard"*) ;; *) exit 98 ;; esac
+    done
+    case "$6" in
+      *"'send-keys' '-t' '%42' '-l' '--' '/login'"*) kind=login ;;
+      *"'send-keys' '-t' '%42' '-l' '--' "*) kind=continuation ;;
+      "'send-keys' '-t' '%42' 'Enter'") kind=enter ;;
+      *) printf 'UNGUARDED\n' >> "$root/calls.log"; exit 97 ;;
+    esac
+    if { [ "$mode" = text ] && [ "$kind" != enter ]; } || { [ "$mode" = enter ] && [ "$kind" = enter ]; }; then
+      printf 'ntm_pane_identity_changed\n'
+    else
+      printf 'INPUT %s\n' "$kind" >> "$root/calls.log"
+    fi
+    ;;
+  *)
+    printf 'UNGUARDED\n' >> "$root/calls.log"
+    exit 97
+    ;;
+esac
+`
+	binary := filepath.Join(dir, "tmux")
+	if err := os.WriteFile(binary, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	client := tmux.NewClient("")
+	client.Binary = binary
+	client.MaxSendDelay = time.Millisecond
+	cfg := config.Default()
+	fixture, pane := newRestartTestOrchestrator(t, cfg, "%42", tmux.AgentClaude, "claude")
+	orch := newOrchestratorWithClient(cfg, client)
+	orch.lookupPane = fixture.lookupPane
+	orch.verifyShell = fixture.verifyShell
+	orch.lifecycle = fixture.lifecycle
+	processes := map[int]process.SnapshotProcess{
+		pane.PID:     {PID: pane.PID, PGID: pane.PID, TPGID: pane.PID + 1, Started: "root1", Command: "bash", State: "Ss"},
+		pane.PID + 1: {PID: pane.PID + 1, PGID: pane.PID + 1, TPGID: pane.PID + 1, Started: "agent1", Command: "claude", State: "S+"},
+	}
+	orch.snapshotProcess = func(ctx context.Context, pid int) (process.SnapshotProcess, bool, error) {
+		if err := ctx.Err(); err != nil {
+			return process.SnapshotProcess{}, false, err
+		}
+		p, ok := processes[pid]
+		return p, ok, nil
+	}
+	flow := NewClaudeAuthFlow(false)
+	flow.pollInterval = time.Millisecond
+	flow.wait = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
+	orch.newClaudeAuthFlow = func(bool) *ClaudeAuthFlow { return flow }
+	return orch, pane, processes, flow, logPath
+}
+
+func TestOrchestratorExecuteReauthCompletesWithGuardedContinuation(t *testing.T) {
+	o, _, _, _, path := newReauthTestOrchestrator(t, "", "Login successful\nold conversation", "Visit https://claude.ai/login?attempt=current", "Login successful")
+	var progress []AuthResult
+	err := o.ExecuteReauthStrategy(t.Context(), "%42", time.Second, "continue-task", func(result AuthResult) {
+		progress = append(progress, result)
+		if !o.lifecycle.IsActive("%42") {
+			t.Error("browser authentication lost its lifecycle lease")
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(progress) != 1 || progress[0].State != AuthNeedsBrowser || progress[0].URL != "https://claude.ai/login?attempt=current" {
+		t.Fatalf("browser progress = %+v", progress)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := string(data)
+	if strings.Contains(calls, "UNGUARDED") || strings.Count(calls, "INPUT login\n") != 1 || strings.Count(calls, "INPUT continuation\n") != 1 || strings.Count(calls, "INPUT enter\n") != 2 {
+		t.Fatalf("unexpected guarded auth input:\n%s", calls)
+	}
+	if strings.Count(calls, "capture-pane -t %42 -p -S -30\n") != 5 {
+		t.Fatalf("auth did not check baseline, browser, success, and both continuation inputs:\n%s", calls)
+	}
+	state, ok := o.lifecycle.Snapshot("%42")
+	if !ok || state.State != rotation.StateIdle || o.lifecycle.IsActive("%42") {
+		t.Fatalf("successful auth retained its lease: %+v", state)
+	}
+}
+
+func TestOrchestratorExecuteReauthCancellationStopsContinuation(t *testing.T) {
+	for _, stage := range []string{"browser", "continuation delay"} {
+		t.Run(stage, func(t *testing.T) {
+			o, _, _, flow, path := newReauthTestOrchestrator(t, "", "old output", "Visit https://claude.ai/login?attempt=current", "Login successful")
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			progress := func(AuthResult) {
+				if stage == "browser" {
+					cancel()
+				}
+			}
+			if stage == "continuation delay" {
+				flow.wait = func(context.Context, time.Duration) error {
+					cancel()
+					return nil // The flow must recheck even when the wait returns nil.
+				}
+			}
+			err := o.ExecuteReauthStrategy(ctx, "%42", time.Second, "continue-task", progress)
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("cancellation = %v, want context.Canceled", err)
+			}
+			data, readErr := os.ReadFile(path)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			calls := string(data)
+			if strings.Contains(calls, "continue-task") || strings.Contains(calls, "UNGUARDED") || strings.Count(calls, "INPUT login\n") != 1 || strings.Count(calls, "INPUT enter\n") != 1 {
+				t.Fatalf("canceled auth sent unexpected input:\n%s", calls)
+			}
+			checkpoint := "browser_auth"
+			if stage == "continuation delay" {
+				checkpoint = "continuation"
+			}
+			state, ok := o.lifecycle.Snapshot("%42")
+			if !ok || state.State != rotation.StateFailedRecoverable || state.LastCheckpoint != checkpoint || o.lifecycle.IsActive("%42") {
+				t.Fatalf("canceled auth did not release a recoverable %s checkpoint: %+v", checkpoint, state)
+			}
+		})
+	}
+}
+
+func TestOrchestratorExecuteReauthTimeoutCancelsBaselineCapture(t *testing.T) {
+	o, _, _, _, path := newReauthTestOrchestrator(t, "block")
+	started := time.Now()
+	err := o.ExecuteReauthStrategy(t.Context(), "%42", time.Second, "continue-task", nil)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("blocked capture = %v, want context.DeadlineExceeded", err)
+	}
+	if elapsed := time.Since(started); elapsed >= 4*time.Second {
+		t.Fatalf("blocked capture ignored the auth deadline: %s", elapsed)
+	}
+	data, readErr := os.ReadFile(path)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if string(data) != "capture-pane -t %42 -p -S -30\n" {
+		t.Fatalf("timed-out preflight mutated pane:\n%s", data)
+	}
+	state, ok := o.lifecycle.Snapshot("%42")
+	if !ok || state.State != rotation.StateIdle || o.lifecycle.IsActive("%42") {
+		t.Fatalf("timed-out preflight retained its lease: %+v", state)
 	}
 }

@@ -32,11 +32,11 @@ type AuthResult struct {
 // ClaudeAuthFlow handles the authentication process for Claude Code
 type ClaudeAuthFlow struct {
 	isRemote      bool
-	sendKeys      func(string, string, bool) error
-	pasteKeys     func(string, string, bool) error
-	captureOutput func(string, int) (string, error)
+	sendKeys      func(context.Context, string, string, bool) error
+	pasteKeys     func(context.Context, string, string, bool) error
+	captureOutput func(context.Context, string, int) (string, error)
 	pollInterval  time.Duration
-	sleep         func(time.Duration)
+	wait          func(context.Context, time.Duration) error
 
 	baselineMu sync.Mutex
 	baselines  map[string]string // Last observed pane output, seeded before /login.
@@ -45,24 +45,47 @@ type ClaudeAuthFlow struct {
 // NewClaudeAuthFlow creates a new Claude auth flow handler
 func NewClaudeAuthFlow(isRemote bool) *ClaudeAuthFlow {
 	return &ClaudeAuthFlow{
-		isRemote:      isRemote,
-		sendKeys:      tmux.SendKeys,
-		pasteKeys:     tmux.PasteKeys,
-		captureOutput: tmux.CapturePaneOutput,
+		isRemote: isRemote,
+		sendKeys: tmux.SendKeysContext,
+		pasteKeys: func(ctx context.Context, paneID, prompt string, enter bool) error {
+			return tmux.DefaultClient.PasteKeysContext(ctx, paneID, prompt, enter)
+		},
+		captureOutput: tmux.CapturePaneOutputContext,
 		pollInterval:  time.Second,
-		sleep:         time.Sleep,
+		wait: func(ctx context.Context, delay time.Duration) error {
+			timer := time.NewTimer(delay)
+			defer timer.Stop()
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-timer.C:
+				return nil
+			}
+		},
 	}
 }
 
 // InitiateAuth starts the authentication process
-func (f *ClaudeAuthFlow) InitiateAuth(paneID string) error {
+func (f *ClaudeAuthFlow) InitiateAuth(ctx context.Context, paneID string) error {
+	if ctx == nil {
+		return fmt.Errorf("auth context is required")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	// Sending /login does not immediately erase scrollback. Capture the old
 	// output first so a previous login cannot authorize this attempt's work.
-	baseline, err := f.captureOutput(paneID, 30)
+	baseline, err := f.captureOutput(ctx, paneID, 30)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
 	if err != nil {
 		return fmt.Errorf("capture auth baseline for pane %q: %w", paneID, err)
 	}
-	if err := f.sendKeys(paneID, "/login", true); err != nil {
+	if err := f.sendKeys(ctx, paneID, "/login", true); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	f.baselineMu.Lock()
@@ -77,6 +100,9 @@ func (f *ClaudeAuthFlow) InitiateAuth(paneID string) error {
 // MonitorAuth watches pane output for auth prompts and terminal results.
 // After InitiateAuth, only newly observed output can advance the attempt.
 func (f *ClaudeAuthFlow) MonitorAuth(ctx context.Context, paneID string) (*AuthResult, error) {
+	if ctx == nil {
+		return nil, fmt.Errorf("auth context is required")
+	}
 	pollInterval := f.pollInterval
 	if pollInterval <= 0 {
 		pollInterval = time.Second
@@ -92,7 +118,7 @@ func (f *ClaudeAuthFlow) MonitorAuth(ctx context.Context, paneID string) (*AuthR
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case <-ticker.C:
-			output, err := f.captureOutput(paneID, 30)
+			output, err := f.captureOutput(ctx, paneID, 30)
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
@@ -135,6 +161,9 @@ func (f *ClaudeAuthFlow) WaitForAuth(ctx context.Context, paneID string, progres
 	for {
 		result, err := f.MonitorAuth(ctx, paneID)
 		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
 			return err
 		}
 		switch result.State {
@@ -181,12 +210,24 @@ func authOutputAfterBaseline(baseline, output string) string {
 }
 
 // SendContinuation sends a prompt to continue after auth is complete
-func (f *ClaudeAuthFlow) SendContinuation(paneID, prompt string) error {
-	// Wait briefly for prompt to be ready
-	f.sleep(500 * time.Millisecond)
+func (f *ClaudeAuthFlow) SendContinuation(ctx context.Context, paneID, prompt string) error {
+	if ctx == nil {
+		return fmt.Errorf("auth context is required")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Wait briefly for the prompt to be ready, without outliving a canceled
+	// rotation or sending into the pane after the caller has stopped waiting.
+	if err := f.wait(ctx, 500*time.Millisecond); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	// Send continuation prompt
-	return f.pasteKeys(paneID, prompt, true)
+	return f.pasteKeys(ctx, paneID, prompt, true)
 }
 
 // claudeLoginURLRegex matches the Claude login URL

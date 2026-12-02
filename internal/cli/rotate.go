@@ -27,10 +27,17 @@ type rotationOrchestrator interface {
 	StartNewAgentSession(ctx auth.RestartContext) error
 }
 
+type reauthRotationOrchestrator interface {
+	ExecuteReauthStrategy(context.Context, string, time.Duration, string, func(auth.AuthResult)) error
+}
+
 var (
 	rotateGetPanes         = tmux.GetPanes
 	rotateReadVisibleQuota = quota.ReadVisibleQuota
 	newRotateOrchestrator  = func(cfg *config.Config) rotationOrchestrator {
+		return auth.NewOrchestrator(cfg)
+	}
+	newReauthRotationOrchestrator = func(cfg *config.Config) reauthRotationOrchestrator {
 		return auth.NewOrchestrator(cfg)
 	}
 )
@@ -60,6 +67,19 @@ Examples:
   ntm rotate myproject --pane=0 --force    # Wedged CLI: bounded kill-and-relaunch`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if preserveContext && allLimited {
+				return fmt.Errorf("--all-limited uses the restart strategy and cannot be combined with --preserve-context; select a single pane to re-authenticate")
+			}
+			if preserveContext && force {
+				return fmt.Errorf("--force kills and relaunches the CLI, which discards session context; it cannot be combined with --preserve-context")
+			}
+			if preserveContext && timeout <= 0 {
+				return fmt.Errorf("--timeout must be positive for --preserve-context")
+			}
 			if err := tmux.EnsureInstalled(); err != nil {
 				return err
 			}
@@ -69,7 +89,7 @@ Examples:
 				session = args[0]
 			}
 
-			res, err := ResolveSession(session, cmd.OutOrStdout())
+			res, err := ResolveSessionWithOptionsContext(ctx, session, cmd.OutOrStdout(), SessionResolveOptions{})
 			if err != nil {
 				return err
 			}
@@ -88,7 +108,7 @@ Examples:
 			}
 
 			// Get pane info
-			panes, err := tmux.GetPanes(session)
+			panes, err := tmux.GetPanesContext(ctx, session)
 			if err != nil {
 				return fmt.Errorf("getting panes: %w", err)
 			}
@@ -131,13 +151,10 @@ Examples:
 			}
 
 			if force {
-				if preserveContext {
-					return fmt.Errorf("--force kills and relaunches the CLI, which discards session context; it cannot be combined with --preserve-context")
-				}
 				return executeForcedRotation(cmd.Context(), session, paneIndex, paneID, targetAccount)
 			}
 			if preserveContext {
-				return executeReauthRotation(session, paneIndex, paneID, provider, time.Duration(timeout)*time.Second)
+				return executeReauthRotation(ctx, session, paneIndex, paneID, provider, time.Duration(timeout)*time.Second)
 			}
 			return executeRestartRotation(cmd.Context(), session, paneIndex, paneID, provider, agentTypeStr, targetAccount, modelAlias, res.Inferred)
 		},
@@ -763,7 +780,7 @@ func lifecycleOutcomeForPane(results []robot.LifecyclePaneResult, paneID string)
 	return nil
 }
 
-func executeReauthRotation(session string, paneIdx int, paneID, provider string, timeout time.Duration) error {
+func executeReauthRotation(ctx context.Context, session string, paneIdx int, paneID, provider string, timeout time.Duration) error {
 	fmt.Printf("╔════════════════════════════════════════════════════════╗\n")
 	fmt.Printf("║  ACCOUNT ROTATION - Re-auth Strategy                   ║\n")
 	fmt.Printf("╠════════════════════════════════════════════════════════╣\n")
@@ -781,9 +798,6 @@ func executeReauthRotation(session string, paneIdx int, paneID, provider string,
 		return fmt.Errorf("re-auth strategy not supported for provider %s (try restart strategy)", prov.Name())
 	}
 
-	// Step 1: Send login command
-	fmt.Printf("Step 1/3: Sending %s command...\n", prov.LoginCommand())
-
 	// Claude is the only provider with a specialized re-auth flow; other
 	// providers get an explicit pending error below and are covered by the
 	// restart strategy instead.
@@ -791,23 +805,17 @@ func executeReauthRotation(session string, paneIdx int, paneID, provider string,
 		return fmt.Errorf("re-auth flow implementation pending for %s", prov.Name())
 	}
 
-	authFlow := auth.NewClaudeAuthFlow(false) // false = not remote/SSH
-	if err := authFlow.InitiateAuth(paneID); err != nil {
-		return fmt.Errorf("initiating auth: %w", err)
+	continuation := prov.ContinuationPrompt()
+	if cfg != nil && cfg.Rotation.ContinuationPrompt != "" {
+		continuation = cfg.Rotation.ContinuationPrompt
 	}
-	fmt.Println("  ✓ Login command sent")
-
-	// Step 2: Wait for auth completion
-	fmt.Println("\nStep 2/3: Waiting for authentication...")
-	fmt.Println("  Complete the browser authentication...")
+	fmt.Printf("Re-authenticating with %s...\n", prov.LoginCommand())
+	fmt.Println("  Complete the browser authentication when prompted...")
 	if patterns := prov.AuthSuccessPatterns(); len(patterns) > 0 {
 		fmt.Printf("  Watching for auth confirmation (%s)...\n", strings.Join(patterns, " / "))
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-
-	if err := authFlow.WaitForAuth(ctx, paneID, func(result auth.AuthResult) {
+	if err := newReauthRotationOrchestrator(cfg).ExecuteReauthStrategy(ctx, paneID, timeout, continuation, func(result auth.AuthResult) {
 		switch result.State {
 		case auth.AuthNeedsBrowser:
 			fmt.Printf("\n  Browser auth URL: %s\n", result.URL)
@@ -817,28 +825,8 @@ func executeReauthRotation(session string, paneIdx int, paneID, provider string,
 			fmt.Println("  Enter the code displayed in the browser into the agent pane")
 		}
 	}); err != nil {
-		return fmt.Errorf("monitoring auth: %w", err)
+		return fmt.Errorf("re-authenticating pane: %w", err)
 	}
-	if captured, captureErr := tmux.CapturePaneOutputContext(ctx, paneID, 40); captureErr == nil {
-		if matched, ok := rotation.MatchesAuthSuccess(prov, captured); ok {
-			fmt.Printf("  ✓ Authentication successful! (matched %q)\n", matched)
-		} else {
-			fmt.Println("  ✓ Authentication successful!")
-		}
-	} else {
-		fmt.Println("  ✓ Authentication successful!")
-	}
-
-	// Step 3: Send continuation prompt
-	fmt.Println("\nStep 3/3: Sending continuation prompt...")
-	continuation := prov.ContinuationPrompt()
-	if cfg != nil && cfg.Rotation.ContinuationPrompt != "" {
-		continuation = cfg.Rotation.ContinuationPrompt
-	}
-	if err := authFlow.SendContinuation(paneID, continuation); err != nil {
-		return fmt.Errorf("sending continuation: %w", err)
-	}
-	fmt.Println("  ✓ Continuation sent")
 
 	fmt.Println("\n✓ Re-auth complete! Session context preserved.")
 

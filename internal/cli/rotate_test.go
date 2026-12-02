@@ -1477,6 +1477,125 @@ func TestRotateCmdValidation(t *testing.T) {
 	}
 }
 
+func TestRotatePreserveContextRejectsUnsafeFlagsBeforeScanning(t *testing.T) {
+	for _, tc := range []struct {
+		name, want string
+		flags      []string
+	}{
+		{"batch", "--all-limited", []string{"--all-limited"}},
+		{"batch preview", "--all-limited", []string{"--all-limited", "--dry-run"}},
+		{"forced", "--force", []string{"--force"}},
+		{"forced preview", "--force", []string{"--force", "--dry-run"}},
+		{"zero timeout", "--timeout must be positive", []string{"--timeout=0"}},
+		{"negative timeout", "--timeout must be positive", []string{"--timeout=-1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			callsPath := setupQuotaCommandTransport(t, []quotaCommandPane{{index: 1, agentType: tmux.AgentClaude}})
+			cmd := newRotateCmd()
+			cmd.SetOut(io.Discard)
+			cmd.SetErr(io.Discard)
+			cmd.SetArgs(append([]string{"scan", "--pane=1", "--preserve-context"}, tc.flags...))
+			if err := cmd.ExecuteContext(t.Context()); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("rotation error = %v, want %q", err, tc.want)
+			}
+			calls, err := os.ReadFile(callsPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(calls) != 0 {
+				t.Fatalf("invalid rotation reached tmux: %s", calls)
+			}
+		})
+	}
+}
+
+func TestRotateCanceledCommandDoesNotScan(t *testing.T) {
+	callsPath := setupQuotaCommandTransport(t, []quotaCommandPane{{index: 1, agentType: tmux.AgentClaude}})
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	cmd := newRotateCmd()
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(io.Discard)
+	cmd.SetArgs([]string{"scan", "--pane=1", "--preserve-context"})
+	if err := cmd.ExecuteContext(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("rotation error = %v, want context cancellation", err)
+	}
+	calls, err := os.ReadFile(callsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 0 {
+		t.Fatalf("canceled rotation reached tmux: %s", calls)
+	}
+}
+
+type reauthRotationTestOrchestrator func(context.Context, string, time.Duration, string, func(auth.AuthResult)) error
+
+func (f reauthRotationTestOrchestrator) ExecuteReauthStrategy(ctx context.Context, paneID string, timeout time.Duration, continuation string, progress func(auth.AuthResult)) error {
+	return f(ctx, paneID, timeout, continuation, progress)
+}
+
+func TestRotatePreserveContextCommandUsesCallerContext(t *testing.T) {
+	for _, tc := range []struct {
+		name, prompt string
+		cancel       bool
+	}{
+		{"success with default continuation", "", false},
+		{"cancellation with configured continuation", "Resume the original task safely.", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setupQuotaCommandTransport(t, []quotaCommandPane{{index: 1, agentType: tmux.AgentClaude}})
+			previousFactory, previousCfg := newReauthRotationOrchestrator, cfg
+			t.Cleanup(func() {
+				newReauthRotationOrchestrator, cfg = previousFactory, previousCfg
+			})
+			cfg = &config.Config{}
+			cfg.Rotation.ContinuationPrompt = tc.prompt
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			defer cancel()
+			calls := 0
+			newReauthRotationOrchestrator = func(gotCfg *config.Config) reauthRotationOrchestrator {
+				if gotCfg != cfg {
+					t.Fatal("rotation did not use the active configuration")
+				}
+				return reauthRotationTestOrchestrator(func(gotCtx context.Context, paneID string, timeout time.Duration, continuation string, progress func(auth.AuthResult)) error {
+					calls++
+					if gotCtx != ctx || paneID != "%1" || timeout != 7*time.Second {
+						t.Fatalf("rotation changed caller context or target: ctx=%v pane=%q timeout=%s", gotCtx == ctx, paneID, timeout)
+					}
+					wantPrompt := tc.prompt
+					if wantPrompt == "" {
+						wantPrompt = rotation.GetProvider("claude").ContinuationPrompt()
+					}
+					if continuation != wantPrompt || progress == nil {
+						t.Fatalf("continuation = %q, want %q; progress callback missing = %v", continuation, wantPrompt, progress == nil)
+					}
+					if tc.cancel {
+						cancel()
+						return gotCtx.Err()
+					}
+					return nil
+				})
+			}
+			cmd := newRotateCmd()
+			cmd.SetOut(io.Discard)
+			cmd.SetErr(io.Discard)
+			cmd.SetArgs([]string{"scan", "--pane=1", "--preserve-context", "--timeout=7"})
+			out, err := captureStdout(t, func() error { return cmd.ExecuteContext(ctx) })
+			if tc.cancel {
+				if !errors.Is(err, context.Canceled) || strings.Contains(out, "Re-auth complete!") {
+					t.Fatalf("canceled re-auth reported completion: err=%v output=%s", err, out)
+				}
+			} else if err != nil || !strings.Contains(out, "Re-auth complete!") {
+				t.Fatalf("re-auth did not report success: err=%v output=%s", err, out)
+			}
+			if calls != 1 {
+				t.Fatalf("re-auth engine invoked %d times, want one", calls)
+			}
+		})
+	}
+}
+
 func errorMatchesAny(err string, matches []string) bool {
 	for _, match := range matches {
 		if match == "" {

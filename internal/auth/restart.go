@@ -18,6 +18,7 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/config"
 	"github.com/Dicklesworthstone/ntm/internal/plugins"
 	"github.com/Dicklesworthstone/ntm/internal/policy"
+	"github.com/Dicklesworthstone/ntm/internal/process"
 	"github.com/Dicklesworthstone/ntm/internal/rotation"
 	"github.com/Dicklesworthstone/ntm/internal/swarm"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
@@ -30,6 +31,8 @@ type Orchestrator struct {
 	client              *tmux.Client
 	lookupPane          func(context.Context, string) (tmux.Pane, error)
 	verifyShell         func(context.Context, tmux.Pane) error
+	snapshotProcess     func(context.Context, int) (process.SnapshotProcess, bool, error)
+	newClaudeAuthFlow   func(bool) *ClaudeAuthFlow
 	lifecycle           *rotation.LifecycleCoordinator
 	sendKeys            func(string, string, bool) error
 	sendKeysForAgent    func(string, string, bool, tmux.AgentType) error
@@ -46,7 +49,7 @@ type Orchestrator struct {
 
 // AuthFlow interface for provider-specific auth actions
 type AuthFlow interface {
-	InitiateAuth(paneID string) error
+	InitiateAuth(context.Context, string) error
 	// Add other methods as needed
 }
 
@@ -65,6 +68,8 @@ func newOrchestratorWithClient(cfg *config.Config, client *tmux.Client) *Orchest
 		client:              client,
 		panes:               make(map[string]tmux.Pane),
 		verifyShell:         client.ValidatePanePersistentShellContext,
+		snapshotProcess:     process.SnapshotPIDContext,
+		newClaudeAuthFlow:   NewClaudeAuthFlow,
 		buildPaneCommand:    tmux.BuildPaneCommand,
 		sanitizePaneCommand: tmux.SanitizePaneCommand,
 		readLaunchSpec:      client.ReadPaneLaunchSpecContext,
@@ -126,11 +131,27 @@ func newOrchestratorWithClient(cfg *config.Config, client *tmux.Client) *Orchest
 // whole restart, including an arbitrarily long browser confirmation. Never
 // adopt a replacement as a fresh target halfway through the operation.
 func (o *Orchestrator) observeRestartPane(ctx context.Context, paneID string) (tmux.Pane, error) {
+	return o.observeAuthPane(ctx, paneID, true)
+}
+
+// observeAuthPane keeps the original physical pane binding for both auth
+// strategies. In-place login does not require a persistent shell: it also works
+// with a directly launched agent and must never inspect remote PIDs locally.
+func (o *Orchestrator) observeAuthPane(ctx context.Context, paneID string, requirePersistentShell bool) (tmux.Pane, error) {
+	if ctx == nil {
+		return tmux.Pane{}, errors.New("auth context is required")
+	}
+	if err := ctx.Err(); err != nil {
+		return tmux.Pane{}, err
+	}
 	selector, err := tmux.ParsePaneSelector(paneID)
-	if err != nil || selector.Kind != tmux.PaneSelectorID || selector.Raw != paneID {
+	if err != nil || selector.Kind != tmux.PaneSelectorID || paneID != "%"+strconv.Itoa(selector.Index) {
 		return tmux.Pane{}, errors.New("auth restart requires an exact physical pane ID")
 	}
 	pane, err := o.lookupPane(ctx, paneID)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return tmux.Pane{}, ctxErr
+	}
 	if err != nil {
 		return tmux.Pane{}, fmt.Errorf("observe auth restart pane: %w", err)
 	}
@@ -149,12 +170,13 @@ func (o *Orchestrator) observeRestartPane(ctx context.Context, paneID string) (t
 		if previous.PID != pane.PID || previous.Type.Canonical() != pane.Type.Canonical() || previous.RecordedType != pane.RecordedType {
 			return tmux.Pane{}, fmt.Errorf("auth restart pane identity changed: %w", tmux.ErrPaneIdentityChanged)
 		}
-	} else {
+	}
+	if requirePersistentShell {
 		if err := o.verifyShell(ctx, pane); err != nil {
 			return tmux.Pane{}, err
 		}
-		o.panes[paneID] = pane
 	}
+	o.panes[paneID] = pane
 	return pane, nil
 }
 
@@ -171,13 +193,201 @@ func (o *Orchestrator) restartShell(ctx context.Context, paneID string) (tmux.Pa
 	if err != nil {
 		return tmux.Pane{}, err
 	}
-	if err := o.verifyShell(ctx, pane); err != nil {
-		return tmux.Pane{}, err
-	}
 	if !pane.IdleShell() {
 		return tmux.Pane{}, errors.New("auth restart requires the original foreground shell")
 	}
 	return pane, nil
+}
+
+// reauthProcessIdentity distinguishes a replacement agent launched under the
+// same shell from the Claude process whose conversation is being preserved.
+type reauthProcessIdentity struct {
+	rootStarted       string
+	foregroundPID     int
+	foregroundStarted string
+}
+
+func (o *Orchestrator) observeReauthProcess(ctx context.Context, pane tmux.Pane) (reauthProcessIdentity, error) {
+	if o.client.Remote != "" {
+		// Remote pane PIDs have no meaning in the local process table. The
+		// server-scoped lease and tmux mutation guards still pin remote panes.
+		return reauthProcessIdentity{}, nil
+	}
+	root, exists, err := o.snapshotProcess(ctx, pane.PID)
+	if err != nil {
+		return reauthProcessIdentity{}, fmt.Errorf("observe auth process: %w", err)
+	}
+	if !exists || root.Started == "" || root.State == "" || strings.ContainsAny(root.State[:1], "ZXx") || root.TPGID <= 0 {
+		return reauthProcessIdentity{}, fmt.Errorf("auth process has no live terminal owner: %w", tmux.ErrPaneIdentityChanged)
+	}
+	if root.TPGID == root.PGID && tmux.PaneCommandIsShell(root.Command) {
+		return reauthProcessIdentity{}, fmt.Errorf("auth target returned to its shell: %w", tmux.ErrPaneIdentityChanged)
+	}
+	foreground, exists, err := o.snapshotProcess(ctx, root.TPGID)
+	if err != nil {
+		return reauthProcessIdentity{}, fmt.Errorf("observe auth foreground process: %w", err)
+	}
+	if !exists || foreground.Started == "" || foreground.State == "" || strings.ContainsAny(foreground.State[:1], "ZXx") || foreground.PGID != root.TPGID {
+		return reauthProcessIdentity{}, fmt.Errorf("auth foreground process is unavailable: %w", tmux.ErrPaneIdentityChanged)
+	}
+	return reauthProcessIdentity{root.Started, root.TPGID, foreground.Started}, nil
+}
+
+// ExecuteReauthStrategy logs the existing Claude process into another account
+// while preserving its conversation. One caller deadline and one pane lease
+// cover observation, /login, browser waiting, and the optional continuation.
+func (o *Orchestrator) ExecuteReauthStrategy(ctx context.Context, paneID string, timeout time.Duration, continuation string, progress func(AuthResult)) (retErr error) {
+	if ctx == nil {
+		return errors.New("auth context is required")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if timeout <= 0 {
+		return errors.New("auth timeout must be positive")
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	pane, err := o.observeAuthPane(ctx, paneID, false)
+	if err != nil {
+		return err
+	}
+	if pane.Type.Canonical() != tmux.AgentClaude || strings.TrimSpace(pane.Command) == "" || (o.client.Remote != "" && pane.RunsBareShell()) {
+		return fmt.Errorf("preserve-context authentication requires a running Claude pane: %w", tmux.ErrPaneIdentityChanged)
+	}
+	originalProcess, err := o.observeReauthProcess(ctx, pane)
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	fsm := o.lifecycle
+	if fsm == nil {
+		fsm = rotation.DefaultLifecycleCoordinator()
+	}
+	lease, err := fsm.AcquireForClient(o.client, paneID, "auth-reauth", "", "auth_reauth")
+	if err != nil {
+		return fmt.Errorf("acquire auth lifecycle lease: %w", err)
+	}
+	phase := rotation.StateDraining
+	checkpoint := "preflight"
+	mutated, completed := false, false
+	defer func() {
+		if completed {
+			return
+		}
+		reason := "authentication interrupted before completion"
+		if retErr != nil {
+			reason = retErr.Error()
+		}
+		var cleanupErr error
+		if mutated {
+			cleanupErr = fsm.FailRecoverable(lease, checkpoint, reason, "inspect the existing Claude login and resume only after authentication succeeds")
+		} else {
+			cleanupErr = fsm.Abort(lease, reason)
+		}
+		if cleanupErr != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("release auth lifecycle lease: %w", cleanupErr))
+		}
+	}()
+
+	checkCurrent := func(checkCtx context.Context) error {
+		current, err := o.observeAuthPane(checkCtx, paneID, false)
+		if err != nil {
+			return err
+		}
+		if current.Type.Canonical() != tmux.AgentClaude || strings.TrimSpace(current.Command) == "" || (o.client.Remote != "" && current.RunsBareShell()) {
+			return fmt.Errorf("auth target is no longer a running Claude process: %w", tmux.ErrPaneIdentityChanged)
+		}
+		identity, err := o.observeReauthProcess(checkCtx, current)
+		if err != nil {
+			return err
+		}
+		if identity != originalProcess {
+			return fmt.Errorf("Claude process changed during authentication: %w", tmux.ErrPaneIdentityChanged)
+		}
+		if err := checkCtx.Err(); err != nil {
+			return err
+		}
+		return fsm.Transition(lease, phase, "verify_auth_target")
+	}
+	flow := o.newClaudeAuthFlow(o.client.Remote != "")
+	guarded, err := tmux.WithPaneMutationGuard(tmux.WithObservedPaneAgentType(ctx, pane), paneID, pane.PID, func(inputCtx context.Context) error {
+		if err := checkCurrent(inputCtx); err != nil {
+			return err
+		}
+		if phase == rotation.StateVerifying {
+			// A new auth prompt can appear during the continuation delay or
+			// between its text and Enter. Recheck before every queued input.
+			output, err := o.client.CapturePaneOutputContext(inputCtx, paneID, 30)
+			if err != nil {
+				return err
+			}
+			if err := checkCurrent(inputCtx); err != nil {
+				return err
+			}
+			switch flow.latestAuthResult(output) {
+			case AuthFailed, AuthNeedsBrowser, AuthNeedsChallenge:
+				return errors.New("authentication changed before continuation; inspect the current login prompt")
+			}
+		}
+		// A queued input can be refused or partially delivered. Once attempted,
+		// keep a recovery checkpoint rather than claiming no mutation occurred.
+		mutated = true
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	flow.sendKeys = o.client.SendKeysContext
+	flow.pasteKeys = o.client.PasteKeysContext
+	flow.captureOutput = func(captureCtx context.Context, target string, lines int) (string, error) {
+		if target != paneID {
+			return "", tmux.ErrPaneIdentityChanged
+		}
+		if err := checkCurrent(captureCtx); err != nil {
+			return "", err
+		}
+		output, err := o.client.CapturePaneOutputContext(captureCtx, target, lines)
+		if checkErr := checkCurrent(captureCtx); checkErr != nil {
+			return "", checkErr
+		}
+		return output, err
+	}
+	checkpoint = "initiate_auth"
+	if err := flow.InitiateAuth(guarded, paneID); err != nil {
+		return fmt.Errorf("initiate authentication: %w", err)
+	}
+	if err := fsm.Transition(lease, rotation.StateHandingOff, "await_browser_auth"); err != nil {
+		return err
+	}
+	phase = rotation.StateHandingOff
+	checkpoint = "browser_auth"
+	if err := flow.WaitForAuth(guarded, paneID, progress); err != nil {
+		return fmt.Errorf("wait for authentication: %w", err)
+	}
+	if err := checkCurrent(guarded); err != nil {
+		return err
+	}
+	if err := fsm.Transition(lease, rotation.StateVerifying, "auth_success_observed"); err != nil {
+		return err
+	}
+	phase = rotation.StateVerifying
+	checkpoint = "continuation"
+	if strings.TrimSpace(continuation) != "" {
+		if err := flow.SendContinuation(guarded, paneID, continuation); err != nil {
+			return fmt.Errorf("send continuation: %w", err)
+		}
+	}
+	if err := checkCurrent(guarded); err != nil {
+		return err
+	}
+	if err := fsm.Complete(lease, "reauth_completed"); err != nil {
+		return err
+	}
+	completed = true
+	return nil
 }
 
 // RestartContext holds context for restarting an agent

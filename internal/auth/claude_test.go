@@ -3,9 +3,14 @@ package auth
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
 
 // =============================================================================
@@ -49,21 +54,28 @@ func TestClaudeAuthFlow_InitiateAuth(t *testing.T) {
 	var gotPane string
 	var gotKeys string
 	var gotEnter bool
-	flow.captureOutput = func(paneID string, lines int) (string, error) {
+	ctx := t.Context()
+	flow.captureOutput = func(observed context.Context, paneID string, lines int) (string, error) {
+		if observed != ctx {
+			t.Fatal("baseline capture lost the caller context")
+		}
 		if paneID != "pane-1" || lines != 30 {
 			t.Fatalf("baseline capture = (%q, %d), want (pane-1, 30)", paneID, lines)
 		}
 		return "", nil
 	}
 
-	flow.sendKeys = func(paneID, keys string, enter bool) error {
+	flow.sendKeys = func(observed context.Context, paneID, keys string, enter bool) error {
+		if observed != ctx {
+			t.Fatal("login input lost the caller context")
+		}
 		gotPane = paneID
 		gotKeys = keys
 		gotEnter = enter
 		return nil
 	}
 
-	if err := flow.InitiateAuth("pane-1"); err != nil {
+	if err := flow.InitiateAuth(ctx, "pane-1"); err != nil {
 		t.Fatalf("InitiateAuth error: %v", err)
 	}
 	if gotPane != "pane-1" {
@@ -80,7 +92,7 @@ func TestClaudeAuthFlow_InitiateAuth(t *testing.T) {
 func TestClaudeAuthFlow_MonitorAuthReturnsCaptureFailure(t *testing.T) {
 	flow := NewClaudeAuthFlow(false)
 	flow.pollInterval = time.Millisecond
-	flow.captureOutput = func(paneID string, lines int) (string, error) {
+	flow.captureOutput = func(_ context.Context, paneID string, lines int) (string, error) {
 		if paneID != "%42" || lines != 30 {
 			t.Fatalf("capture args = (%q, %d), want (%%42, 30)", paneID, lines)
 		}
@@ -101,7 +113,7 @@ func TestClaudeAuthFlow_MonitorAuthReturnsCaptureFailure(t *testing.T) {
 func TestClaudeAuthFlow_MonitorAuthUsesLatestTerminalResult(t *testing.T) {
 	flow := NewClaudeAuthFlow(false)
 	flow.pollInterval = time.Millisecond
-	flow.captureOutput = func(string, int) (string, error) {
+	flow.captureOutput = func(context.Context, string, int) (string, error) {
 		return "Successfully logged in as the previous account\nAuthentication failed", nil
 	}
 
@@ -124,24 +136,34 @@ func TestClaudeAuthFlow_SendContinuation(t *testing.T) {
 	t.Parallel()
 
 	flow := NewClaudeAuthFlow(false)
-	var slept time.Duration
+	var waited time.Duration
 	var gotPane string
 	var gotPrompt string
 	var gotEnter bool
 
-	flow.sleep = func(d time.Duration) { slept = d }
-	flow.pasteKeys = func(paneID, prompt string, enter bool) error {
+	ctx := t.Context()
+	flow.wait = func(observed context.Context, d time.Duration) error {
+		if observed != ctx {
+			t.Fatal("continuation wait lost the caller context")
+		}
+		waited = d
+		return nil
+	}
+	flow.pasteKeys = func(observed context.Context, paneID, prompt string, enter bool) error {
+		if observed != ctx {
+			t.Fatal("continuation input lost the caller context")
+		}
 		gotPane = paneID
 		gotPrompt = prompt
 		gotEnter = enter
 		return nil
 	}
 
-	if err := flow.SendContinuation("pane-2", "continue now"); err != nil {
+	if err := flow.SendContinuation(ctx, "pane-2", "continue now"); err != nil {
 		t.Fatalf("SendContinuation error: %v", err)
 	}
-	if slept != 500*time.Millisecond {
-		t.Errorf("sleep = %v, want %v", slept, 500*time.Millisecond)
+	if waited != 500*time.Millisecond {
+		t.Errorf("wait = %v, want %v", waited, 500*time.Millisecond)
 	}
 	if gotPane != "pane-2" {
 		t.Errorf("paneID = %q, want %q", gotPane, "pane-2")
@@ -339,7 +361,7 @@ func TestClaudeAuthFlow_MonitorAuthUsesLatestPendingSignal(t *testing.T) {
 			t.Parallel()
 			flow := NewClaudeAuthFlow(false)
 			flow.pollInterval = time.Millisecond
-			flow.captureOutput = func(string, int) (string, error) { return tc.output, nil }
+			flow.captureOutput = func(context.Context, string, int) (string, error) { return tc.output, nil }
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
 			got, err := flow.MonitorAuth(ctx, "%42")
@@ -368,7 +390,7 @@ func TestClaudeAuthFlow_CancellationDuringCaptureIsNotSuccess(t *testing.T) {
 	flow.pollInterval = time.Millisecond
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	flow.captureOutput = func(string, int) (string, error) {
+	flow.captureOutput = func(context.Context, string, int) (string, error) {
 		cancel()
 		return "Login successful", nil
 	}
@@ -385,8 +407,8 @@ func TestClaudeAuthFlow_InitiateIgnoresPriorScrollback(t *testing.T) {
 	flow := NewClaudeAuthFlow(false)
 	flow.pollInterval = time.Millisecond
 	sent, polls := false, 0
-	flow.sendKeys = func(string, string, bool) error { sent = true; return nil }
-	flow.captureOutput = func(string, int) (string, error) {
+	flow.sendKeys = func(context.Context, string, string, bool) error { sent = true; return nil }
+	flow.captureOutput = func(context.Context, string, int) (string, error) {
 		if !sent {
 			return before, nil
 		}
@@ -397,7 +419,7 @@ func TestClaudeAuthFlow_InitiateIgnoresPriorScrollback(t *testing.T) {
 		// The viewport has scrolled and the prompt line has changed.
 		return "Login successful\n> /login\n" + url, nil
 	}
-	if err := flow.InitiateAuth("%42"); err != nil {
+	if err := flow.InitiateAuth(t.Context(), "%42"); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -412,10 +434,10 @@ func TestClaudeAuthFlow_InitiateFailsBeforeSendingWithoutBaseline(t *testing.T) 
 	t.Parallel()
 	flow := NewClaudeAuthFlow(false)
 	failure := errors.New("pane unavailable")
-	flow.captureOutput = func(string, int) (string, error) { return "", failure }
+	flow.captureOutput = func(context.Context, string, int) (string, error) { return "", failure }
 	sent := false
-	flow.sendKeys = func(string, string, bool) error { sent = true; return nil }
-	if err := flow.InitiateAuth("%42"); !errors.Is(err, failure) || sent {
+	flow.sendKeys = func(context.Context, string, string, bool) error { sent = true; return nil }
+	if err := flow.InitiateAuth(t.Context(), "%42"); !errors.Is(err, failure) || sent {
 		t.Fatalf("started auth without knowing previous output: sent=%v err=%v", sent, err)
 	}
 }
@@ -435,7 +457,7 @@ func TestClaudeAuthFlow_WaitForAuthHandlesRepeatedPromptsAndTransitions(t *testi
 		"Enter code:\nSuccessfully logged in as the new account",
 	}
 	captures := 0
-	flow.captureOutput = func(string, int) (string, error) {
+	flow.captureOutput = func(context.Context, string, int) (string, error) {
 		if captures >= len(frames) {
 			return "", errors.New("auth read beyond successful frame")
 		}
@@ -443,22 +465,22 @@ func TestClaudeAuthFlow_WaitForAuthHandlesRepeatedPromptsAndTransitions(t *testi
 		captures++
 		return frame, nil
 	}
-	flow.sendKeys = func(string, string, bool) error {
+	flow.sendKeys = func(context.Context, string, string, bool) error {
 		if captures != 1 {
 			t.Fatal("/login sent before baseline was captured")
 		}
 		return nil
 	}
-	flow.sleep = func(time.Duration) {}
+	flow.wait = func(context.Context, time.Duration) error { return nil }
 	continued := false
-	flow.pasteKeys = func(string, string, bool) error {
+	flow.pasteKeys = func(context.Context, string, string, bool) error {
 		if captures != len(frames) {
 			t.Fatal("continuation reached pane before current authentication completed")
 		}
 		continued = true
 		return nil
 	}
-	if err := flow.InitiateAuth("%42"); err != nil {
+	if err := flow.InitiateAuth(t.Context(), "%42"); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -471,7 +493,7 @@ func TestClaudeAuthFlow_WaitForAuthHandlesRepeatedPromptsAndTransitions(t *testi
 		prompts[1].URL != "https://claude.ai/login?state=second" || prompts[2].State != AuthNeedsChallenge {
 		t.Fatalf("pending transitions lost or spammed: %+v", prompts)
 	}
-	if err := flow.SendContinuation("%42", "continue"); err != nil || !continued {
+	if err := flow.SendContinuation(ctx, "%42", "continue"); err != nil || !continued {
 		t.Fatalf("successful auth did not continue: sent=%v err=%v", continued, err)
 	}
 }
@@ -483,7 +505,7 @@ func TestClaudeAuthFlow_WaitForAuthPropagatesFailure(t *testing.T) {
 		flow.pollInterval = time.Millisecond
 		captures := 0
 		failure := errors.New("pane disappeared during login")
-		flow.captureOutput = func(string, int) (string, error) {
+		flow.captureOutput = func(context.Context, string, int) (string, error) {
 			captures++
 			if captures == 1 {
 				return "Enter code:", nil
@@ -509,7 +531,7 @@ func TestClaudeAuthFlow_WaitForAuthKeepsPendingUntilDeadline(t *testing.T) {
 	t.Parallel()
 	flow := NewClaudeAuthFlow(true)
 	flow.pollInterval = time.Millisecond
-	flow.captureOutput = func(string, int) (string, error) {
+	flow.captureOutput = func(context.Context, string, int) (string, error) {
 		return "https://claude.ai/login?state=pending", nil
 	}
 	prompts := 0
@@ -526,7 +548,7 @@ func TestClaudeAuthFlow_WaitForAuthHonorsCancellationFromProgress(t *testing.T) 
 	flow := NewClaudeAuthFlow(false)
 	flow.pollInterval = time.Millisecond
 	captures := 0
-	flow.captureOutput = func(string, int) (string, error) {
+	flow.captureOutput = func(context.Context, string, int) (string, error) {
 		captures++
 		return "Enter code:", nil
 	}
@@ -560,10 +582,10 @@ func TestAuthOutputAfterBaseline(t *testing.T) {
 func TestClaudeAuthFlow_InitiatePreservesSendError(t *testing.T) {
 	t.Parallel()
 	flow := NewClaudeAuthFlow(false)
-	flow.captureOutput = func(string, int) (string, error) { return "Login successful", nil }
+	flow.captureOutput = func(context.Context, string, int) (string, error) { return "Login successful", nil }
 	failure := errors.New("could not send /login")
-	flow.sendKeys = func(string, string, bool) error { return failure }
-	if err := flow.InitiateAuth("%42"); !errors.Is(err, failure) {
+	flow.sendKeys = func(context.Context, string, string, bool) error { return failure }
+	if err := flow.InitiateAuth(t.Context(), "%42"); !errors.Is(err, failure) {
 		t.Fatalf("lost send failure: %v", err)
 	}
 	if len(flow.baselines) != 0 {
@@ -582,7 +604,7 @@ func TestClaudeAuthFlow_RecognizesRepeatedSuccessAfterRedraw(t *testing.T) {
 		"Login successful", // The new attempt legitimately uses the same text.
 	}
 	captures := 0
-	flow.captureOutput = func(string, int) (string, error) {
+	flow.captureOutput = func(context.Context, string, int) (string, error) {
 		if captures == len(frames) {
 			return "", errors.New("new success was ignored")
 		}
@@ -590,8 +612,8 @@ func TestClaudeAuthFlow_RecognizesRepeatedSuccessAfterRedraw(t *testing.T) {
 		captures++
 		return frame, nil
 	}
-	flow.sendKeys = func(string, string, bool) error { return nil }
-	if err := flow.InitiateAuth("%42"); err != nil {
+	flow.sendKeys = func(context.Context, string, string, bool) error { return nil }
+	if err := flow.InitiateAuth(t.Context(), "%42"); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -601,5 +623,130 @@ func TestClaudeAuthFlow_RecognizesRepeatedSuccessAfterRedraw(t *testing.T) {
 	}
 	if captures != len(frames) {
 		t.Fatalf("authenticated before the fresh success frame: captures=%d", captures)
+	}
+}
+
+func TestClaudeAuthFlowRejectsMissingOrCanceledContextBeforeTransport(t *testing.T) {
+	t.Parallel()
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+	}{
+		{"nil", nil},
+		{"canceled", canceled},
+	} {
+		for _, operation := range []struct {
+			name string
+			run  func(*ClaudeAuthFlow, context.Context) error
+		}{
+			{"initiate", func(f *ClaudeAuthFlow, ctx context.Context) error { return f.InitiateAuth(ctx, "%42") }},
+			{"monitor", func(f *ClaudeAuthFlow, ctx context.Context) error { _, err := f.MonitorAuth(ctx, "%42"); return err }},
+			{"wait", func(f *ClaudeAuthFlow, ctx context.Context) error { return f.WaitForAuth(ctx, "%42", nil) }},
+			{"continue", func(f *ClaudeAuthFlow, ctx context.Context) error { return f.SendContinuation(ctx, "%42", "continue") }},
+		} {
+			t.Run(tc.name+"/"+operation.name, func(t *testing.T) {
+				flow := NewClaudeAuthFlow(false)
+				called := false
+				flow.captureOutput = func(context.Context, string, int) (string, error) { called = true; return "", nil }
+				flow.sendKeys = func(context.Context, string, string, bool) error { called = true; return nil }
+				flow.pasteKeys = flow.sendKeys
+				flow.wait = func(context.Context, time.Duration) error { called = true; return nil }
+				err := operation.run(flow, tc.ctx)
+				if err == nil || called {
+					t.Fatalf("invalid context reached auth transport: called=%v err=%v", called, err)
+				}
+				if tc.ctx != nil && !errors.Is(err, context.Canceled) {
+					t.Fatalf("lost cancellation: %v", err)
+				}
+			})
+		}
+	}
+}
+
+func TestClaudeAuthFlowInitiateStopsAfterCanceledBaseline(t *testing.T) {
+	t.Parallel()
+	flow := NewClaudeAuthFlow(false)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	flow.captureOutput = func(observed context.Context, paneID string, lines int) (string, error) {
+		if observed != ctx {
+			t.Fatal("baseline capture did not receive caller context")
+		}
+		cancel()
+		return "Login successful", nil
+	}
+	sent := false
+	flow.sendKeys = func(context.Context, string, string, bool) error { sent = true; return nil }
+	if err := flow.InitiateAuth(ctx, "%42"); !errors.Is(err, context.Canceled) || sent || len(flow.baselines) != 0 {
+		t.Fatalf("canceled baseline advanced auth: sent=%v baselines=%v err=%v", sent, flow.baselines, err)
+	}
+}
+
+func TestClaudeAuthFlowBlockedCaptureHonorsCallerDeadline(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("recording tmux fixture requires a POSIX shell")
+	}
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "calls")
+	binary := filepath.Join(dir, "tmux")
+	const script = `#!/bin/sh
+printf '%s\n' "$*" >> "$NTM_AUTH_CAPTURE_LOG"
+[ "$1" = capture-pane ] || exit 91
+exec sleep 5
+`
+	if err := os.WriteFile(binary, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("NTM_AUTH_CAPTURE_LOG", logPath)
+	previous := tmux.DefaultClient
+	client := tmux.NewClient("")
+	client.Binary = binary
+	tmux.DefaultClient = client
+	t.Cleanup(func() { tmux.DefaultClient = previous })
+	flow := NewClaudeAuthFlow(false)
+	flow.pollInterval = time.Millisecond
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	started := time.Now()
+	result, err := flow.MonitorAuth(ctx, "%42")
+	if result != nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("blocked capture = (%+v, %v), want caller deadline", result, err)
+	}
+	if elapsed := time.Since(started); elapsed > 4*time.Second {
+		t.Fatalf("capture outlived the caller deadline: %v", elapsed)
+	}
+	calls, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(calls) != "capture-pane -t %42 -p -S -30\n" {
+		t.Fatalf("unexpected auth transport calls: %q", calls)
+	}
+}
+
+func TestClaudeAuthFlowContinuationStopsAcrossWaitBoundary(t *testing.T) {
+	t.Parallel()
+	for _, stage := range []string{"during wait", "after wait"} {
+		t.Run(stage, func(t *testing.T) {
+			flow := NewClaudeAuthFlow(false)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if stage == "during wait" {
+				wait := flow.wait
+				flow.wait = func(observed context.Context, delay time.Duration) error {
+					cancel()
+					return wait(observed, delay)
+				}
+			} else {
+				flow.wait = func(context.Context, time.Duration) error { cancel(); return nil }
+			}
+			sent := false
+			flow.pasteKeys = func(context.Context, string, string, bool) error { sent = true; return nil }
+			if err := flow.SendContinuation(ctx, "%42", "continue"); !errors.Is(err, context.Canceled) || sent {
+				t.Fatalf("continuation outlived cancellation: sent=%v err=%v", sent, err)
+			}
+		})
 	}
 }
