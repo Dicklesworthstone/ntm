@@ -686,6 +686,7 @@ func dispatchRobotActionsAndParity(cmd *cobra.Command, robotDryRunEffective bool
 				Session: session,
 				Panes:   paneFilter,
 				Choice:  robotDialogChoice,
+				DryRun:  robotDryRunEffective,
 			})
 		}
 		if err != nil {

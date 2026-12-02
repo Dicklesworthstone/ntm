@@ -28,11 +28,9 @@ type rotationOrchestrator interface {
 }
 
 var (
-	rotateGetPanes        = tmux.GetPanes
-	newRotateQuotaFetcher = func() quota.Fetcher {
-		return &quota.PTYFetcher{CommandTimeout: 5 * time.Second}
-	}
-	newRotateOrchestrator = func(cfg *config.Config) rotationOrchestrator {
+	rotateGetPanes         = tmux.GetPanes
+	rotateReadVisibleQuota = quota.ReadVisibleQuota
+	newRotateOrchestrator  = func(cfg *config.Config) rotationOrchestrator {
 		return auth.NewOrchestrator(cfg)
 	}
 )
@@ -348,7 +346,6 @@ func rotateAllLimited(ctx context.Context, session, targetAccount string, dryRun
 	}
 
 	var limitedPanes []tmux.Pane
-	fetcher := newRotateQuotaFetcher()
 	for _, p := range panes {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -364,7 +361,7 @@ func rotateAllLimited(ctx context.Context, session, targetAccount string, dryRun
 		}
 
 		fmt.Printf("  Checking %s (index %d)... ", p.Title, p.Index)
-		info, err := fetcher.FetchQuota(ctx, p.ID, provider)
+		info, err := rotateReadVisibleQuota(ctx, p, provider)
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
@@ -372,7 +369,11 @@ func rotateAllLimited(ctx context.Context, session, targetAccount string, dryRun
 			fmt.Printf("Error: %v\n", err)
 			continue
 		}
-		if info != nil && info.Unsupported != "" {
+		if info == nil {
+			fmt.Println("SKIPPED (no current quota evidence)")
+			continue
+		}
+		if info.Unsupported != "" {
 			// No quota reading exists; never report such a pane as "OK".
 			fmt.Printf("SKIPPED (%s)\n", info.Unsupported)
 			continue
@@ -384,7 +385,11 @@ func rotateAllLimited(ctx context.Context, session, targetAccount string, dryRun
 		// approaching the limit without rotating them.
 		switch quota.ClassifyRotation(info) {
 		case quota.RotationLimited:
-			fmt.Printf("LIMITED (usage %.0f%%)\n", info.HighestUsage())
+			if info.IsLimited {
+				fmt.Println("LIMITED (provider limit visible)")
+			} else {
+				fmt.Printf("LIMITED (usage %.0f%%)\n", info.HighestUsage())
+			}
 			limitedPanes = append(limitedPanes, p)
 		case quota.RotationWarning:
 			fmt.Printf("WARNING (usage %.0f%%)\n", info.HighestUsage())
@@ -394,7 +399,7 @@ func rotateAllLimited(ctx context.Context, session, targetAccount string, dryRun
 	}
 
 	if len(limitedPanes) == 0 {
-		fmt.Println("No rate-limited panes found.")
+		fmt.Println("No rate-limited panes detected in visible output.")
 		return nil
 	}
 
@@ -504,10 +509,27 @@ func rotateAllLimited(ctx context.Context, session, targetAccount string, dryRun
 	}
 	orchestrator := newRotateOrchestrator(activeCfg)
 
+	var terminated []int
 	fmt.Println("\nStep 1/3: Terminating sessions...")
 	for i, p := range limitedPanes {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		// A turn can resume while the other panes are being scanned or stopped.
+		// Recheck immediately before the first input to this physical pane.
+		provider, _ := quotaProviderForAgentType(p.Type)
+		info, err := rotateReadVisibleQuota(ctx, p, provider)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		if err != nil || quota.ClassifyRotation(info) != quota.RotationLimited {
+			reason := "limit no longer visible"
+			if err != nil {
+				reason = err.Error()
+			}
+			fmt.Printf("  Skipping %s (pane %d): %s\n", p.Title, p.Index, reason)
+			lifecycles[i].failure = errors.New(reason)
+			continue
 		}
 		fmt.Printf("  Terminating %s (pane %d)...\n", p.Title, p.Index)
 		lifecycles[i].mutated = true
@@ -515,10 +537,16 @@ func rotateAllLimited(ctx context.Context, session, targetAccount string, dryRun
 		if err := orchestrator.TerminateSession(p.ID, normalizedProviderName(p.Type)); err != nil {
 			return fmt.Errorf("terminate limited pane %d (%s): %w", p.Index, p.ID, err)
 		}
+		terminated = append(terminated, i)
+	}
+	if len(terminated) == 0 {
+		fmt.Println("No panes still eligible for rotation.")
+		return nil
 	}
 
 	fmt.Println("Step 2/3: Waiting for shell prompts...")
-	for i, p := range limitedPanes {
+	for _, i := range terminated {
+		p := limitedPanes[i]
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -527,7 +555,7 @@ func rotateAllLimited(ctx context.Context, session, targetAccount string, dryRun
 			return fmt.Errorf("wait for shell prompt in limited pane %d (%s): %w", p.Index, p.ID, err)
 		}
 	}
-	for i := range lifecycles {
+	for _, i := range terminated {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -539,7 +567,7 @@ func rotateAllLimited(ctx context.Context, session, targetAccount string, dryRun
 
 	// Reuse the single-pane confirmation contract: EOF or a read failure is
 	// not approval to relaunch agents under an unconfirmed browser account.
-	fmt.Printf("\nConfirm the browser account before restarting %d agents.\n", len(limitedPanes))
+	fmt.Printf("\nConfirm the browser account before restarting %d agents.\n", len(terminated))
 	if activeCfg.Rotation.AutoOpenBrowser {
 		openAccountsPage()
 	}
@@ -555,7 +583,8 @@ func rotateAllLimited(ctx context.Context, session, targetAccount string, dryRun
 
 	fmt.Println("\nStep 3/3: Starting new sessions...")
 	var startErrs []error
-	for i, p := range limitedPanes {
+	for _, i := range terminated {
+		p := limitedPanes[i]
 		if err := ctx.Err(); err != nil {
 			return errors.Join(append(startErrs, err)...)
 		}

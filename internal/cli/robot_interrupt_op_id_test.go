@@ -274,6 +274,46 @@ func TestRobotInterruptTypeFilterInterruptsOnlyThatAgentType(t *testing.T) {
 	claude.AssertQuiet(t, marker, 0, 0)
 }
 
+func TestRobotAnswerDialogDryRunLeavesOverlayOpen(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("tmux transport fixture requires /bin/sh")
+	}
+	const transport = `#!/bin/sh
+case "$1" in
+  -V) echo 'tmux 3.5a' ;;
+  has-session) ;;
+  list-sessions) echo 'demo_NTM_SEP_1_NTM_SEP_0_NTM_SEP_1700000000' ;;
+  list-panes) echo '%11_NTM_SEP_1_NTM_SEP_demo__cc_1_NTM_SEP_claude_NTM_SEP_80_NTM_SEP_24_NTM_SEP_1_NTM_SEP_0_NTM_SEP_0_NTM_SEP_cc_NTM_SEP__NTM_SEP__NTM_SEP_0_NTM_SEP_[]' ;;
+  capture-pane)
+    if [ -f "$KEY_LOG" ]; then echo '❯'; else printf 'Usage\nCurrent session: 42%% used\nEsc to cancel\n'; fi ;;
+  send-keys) echo "$*" >> "$KEY_LOG" ;;
+  *) exit 1 ;;
+esac
+`
+	dir := t.TempDir()
+	binary, log := filepath.Join(dir, "tmux"), filepath.Join(dir, "keys")
+	if err := os.WriteFile(binary, []byte(transport), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	run := newRobotProcessRunnerForSubtests(t, "NTM_TMUX_BINARY="+binary, "KEY_LOG="+log)
+	args := []string{"--robot-answer-dialog=demo", "--panes=%11", "--choice=dismiss"}
+	preview, code := run(t, append(args, "--dry-run")...)
+	keys, _ := preview["planned_keys"].([]any)
+	if code != 0 || preview["dry_run"] != true || preview["resolved"] != false ||
+		len(keys) != 1 || keys[0] != "Escape" || preview["keys_sent"] != nil {
+		t.Fatalf("unexpected preview (exit %d): %v", code, preview)
+	}
+	if _, err := os.Stat(log); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("preview touched the key log: stat error = %v", err)
+	}
+	live, code := run(t, args...)
+	sent, err := os.ReadFile(log)
+	if err != nil || code != 0 || live["resolved"] != true || string(sent) != "send-keys -t %11 Escape\n" {
+		t.Fatalf("dismiss (exit %d): %v, keys %q, log error %v", code, live, sent, err)
+	}
+}
+
 // Exercise the real Cobra, kernel and robot paths with only the tmux transport
 // controlled. The recorded key destinations prove Pi is actually interrupted,
 // user panes are untouched, and a failed sibling cannot end the sweep early.

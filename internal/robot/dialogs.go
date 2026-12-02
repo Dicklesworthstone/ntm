@@ -68,13 +68,15 @@ type DialogsOutput struct {
 // AnswerDialogOutput is the structured output for --robot-answer-dialog.
 type AnswerDialogOutput struct {
 	RobotResponse
-	Session  string      `json:"session"`
-	Pane     string      `json:"pane"`
-	Target   string      `json:"target"`
-	Before   DialogState `json:"before"`
-	Choice   string      `json:"choice"`
-	KeysSent []string    `json:"keys_sent,omitempty"`
-	After    DialogState `json:"after"`
+	Session     string      `json:"session"`
+	Pane        string      `json:"pane"`
+	Target      string      `json:"target"`
+	Before      DialogState `json:"before"`
+	Choice      string      `json:"choice"`
+	DryRun      bool        `json:"dry_run,omitempty"`
+	PlannedKeys []string    `json:"planned_keys,omitempty"`
+	KeysSent    []string    `json:"keys_sent,omitempty"`
+	After       DialogState `json:"after"`
 	// Resolved means the pane is CLEAR: no dialog is blocking it. It is not
 	// "the dialog changed" — a destructive confirm that, on declining, presents
 	// a follow-up usage overlay has changed class while the pane is still
@@ -89,26 +91,21 @@ type AnswerDialogOutput struct {
 }
 
 // dialogSignature declares the substring patterns (case-insensitive, ALL
-// required) that identify one dialog class for one agent family. The single
-// table IS the provider dialog vocabulary — fixtures pin each row.
+// required) that identify an option menu for one agent family.
 type dialogSignature struct {
-	class       string
-	agent       string // long agent name ("claude", "codex") or "*"
-	patterns    []string
-	needOptions bool // class requires extracted selectable options
+	class    string
+	agent    string // long agent name ("claude", "codex") or "*"
+	patterns []string
 }
 
 var dialogSignatures = []dialogSignature{
 	// Claude and Antigravity folder trust gates, numbered or cursor-driven.
-	{class: DialogTrustPrompt, agent: "*", patterns: []string{"trust"}, needOptions: true},
+	{class: DialogTrustPrompt, agent: "*", patterns: []string{"trust"}},
 	// Grok's workspace gate does not contain the word "trust" (GH#325).
-	{class: DialogTrustPrompt, agent: "grok", patterns: []string{"may run or modify contents", "security risks"}, needOptions: true},
+	{class: DialogTrustPrompt, agent: "grok", patterns: []string{"may run or modify contents", "security risks"}},
 	// Claude rate-limit choice dialog (/rate-limit-options or auto-shown).
-	{class: DialogRateLimitOptions, agent: "*", patterns: []string{"usage limit"}, needOptions: true},
-	{class: DialogRateLimitOptions, agent: "*", patterns: []string{"rate limit"}, needOptions: true},
-	// Usage overlay (claude /usage): a panel, not an option dialog.
-	{class: DialogUsageOverlay, agent: "claude", patterns: []string{"current session", "usage"}},
-	{class: DialogUsageOverlay, agent: "claude", patterns: []string{"esc to close", "usage"}},
+	{class: DialogRateLimitOptions, agent: "*", patterns: []string{"usage limit"}},
+	{class: DialogRateLimitOptions, agent: "*", patterns: []string{"rate limit"}},
 }
 
 // destructiveEvidence flags dialog bodies whose pending action is
@@ -296,6 +293,12 @@ func classifyDialog(capture string, agentType string) DialogState {
 			return state
 		}
 	}
+	if agentType == "claude" {
+		if panel := agentpkg.ClaudeUsageOverlay(capture, 0); panel != "" {
+			return DialogState{Class: DialogUsageOverlay, Evidence: strings.TrimSpace(strings.SplitN(panel, "\n", 2)[0])}
+		}
+	}
+
 	lower := strings.ToLower(capture)
 	options, inputMode := extractDialogOptions(capture)
 
@@ -316,6 +319,10 @@ func classifyDialog(capture string, agentType string) DialogState {
 		}
 	}
 
+	if len(options) == 0 {
+		return DialogState{Class: DialogNone}
+	}
+
 	for _, sig := range dialogSignatures {
 		if sig.agent != "*" && sig.agent != agentType {
 			continue
@@ -330,13 +337,10 @@ func classifyDialog(capture string, agentType string) DialogState {
 		if !matched {
 			continue
 		}
-		if sig.needOptions && len(options) == 0 {
-			continue
-		}
 		state := DialogState{Class: sig.class, Options: options, InputMode: inputMode, Evidence: firstDialogEvidenceLine(capture, sig.patterns)}
 		// A trust/rate-limit style dialog whose body shows destructive
 		// evidence is reclassified: the pending action dominates.
-		if destructiveEvidence.MatchString(capture) && len(options) > 0 && sig.class != DialogUsageOverlay {
+		if destructiveEvidence.MatchString(capture) {
 			state.Class = DialogDestructiveConfirm
 		}
 		return state
@@ -413,6 +417,7 @@ type AnswerDialogOptions struct {
 	Session string
 	Panes   []string // must resolve to exactly one pane
 	Choice  string   // decline | extra-usage | dismiss | option-K (display order)
+	DryRun  bool
 }
 
 var optionChoicePattern = regexp.MustCompile(`^option-(\d+)$`)
@@ -555,6 +560,7 @@ func AnswerDialog(ctx context.Context, opts AnswerDialogOptions) (*AnswerDialogO
 		RobotResponse: NewRobotResponse(true),
 		Session:       strings.TrimSpace(opts.Session),
 		Choice:        strings.TrimSpace(opts.Choice),
+		DryRun:        opts.DryRun,
 	}
 	if len(opts.Panes) == 0 {
 		output.RobotResponse = NewErrorResponse(fmt.Errorf("--panes is required"), ErrCodeInvalidFlag,
@@ -592,6 +598,11 @@ func AnswerDialog(ctx context.Context, opts AnswerDialogOptions) (*AnswerDialogO
 		return output, nil
 	}
 	keys = adaptDialogKeysForAgent(keys, output.Before, restartPaneAgentType(pane))
+	if opts.DryRun {
+		output.PlannedKeys = keys
+		output.After = output.Before
+		return output, nil
+	}
 	for i, key := range keys {
 		if i > 0 {
 			select {

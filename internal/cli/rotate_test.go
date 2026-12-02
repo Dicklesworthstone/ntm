@@ -1324,19 +1324,6 @@ case "$1" in
 esac
 `
 
-type rotateTestQuotaFetcher struct {
-	info       *quota.QuotaInfo
-	err        error
-	afterFetch func()
-}
-
-func (f rotateTestQuotaFetcher) FetchQuota(context.Context, string, quota.Provider) (*quota.QuotaInfo, error) {
-	if f.afterFetch != nil {
-		f.afterFetch()
-	}
-	return f.info, f.err
-}
-
 type rotateTestOrchestrator struct {
 	terminateErr   error
 	waitErr        error
@@ -1625,7 +1612,7 @@ func setupRotateAllLimitedTest(t *testing.T, panes []tmux.Pane, orch *rotateTest
 	isolateSessionAgentStorage(t)
 
 	previousGetPanes := rotateGetPanes
-	previousQuotaFetcher := newRotateQuotaFetcher
+	previousRead := rotateReadVisibleQuota
 	previousOrchestrator := newRotateOrchestrator
 	previousCfg := cfg
 	previousDir, err := os.Getwd()
@@ -1634,7 +1621,7 @@ func setupRotateAllLimitedTest(t *testing.T, panes []tmux.Pane, orch *rotateTest
 	}
 	t.Cleanup(func() {
 		rotateGetPanes = previousGetPanes
-		newRotateQuotaFetcher = previousQuotaFetcher
+		rotateReadVisibleQuota = previousRead
 		newRotateOrchestrator = previousOrchestrator
 		cfg = previousCfg
 		if err := os.Chdir(previousDir); err != nil {
@@ -1668,8 +1655,8 @@ func setupRotateAllLimitedTest(t *testing.T, panes []tmux.Pane, orch *rotateTest
 	rotateGetPanes = func(string) ([]tmux.Pane, error) {
 		return append([]tmux.Pane(nil), panes...), nil
 	}
-	newRotateQuotaFetcher = func() quota.Fetcher {
-		return rotateTestQuotaFetcher{info: &quota.QuotaInfo{IsLimited: true}}
+	rotateReadVisibleQuota = func(context.Context, tmux.Pane, quota.Provider) (*quota.QuotaInfo, error) {
+		return &quota.QuotaInfo{IsLimited: true}, nil
 	}
 	newRotateOrchestrator = func(*config.Config) rotationOrchestrator { return orch }
 	return workspace
@@ -1798,8 +1785,9 @@ func TestRotateAllLimitedHonorsCancellationAtActuationBoundaries(t *testing.T) {
 			case "before scan":
 				cancel()
 			case "quota":
-				newRotateQuotaFetcher = func() quota.Fetcher {
-					return rotateTestQuotaFetcher{info: &quota.QuotaInfo{IsLimited: true}, afterFetch: cancel}
+				rotateReadVisibleQuota = func(context.Context, tmux.Pane, quota.Provider) (*quota.QuotaInfo, error) {
+					cancel()
+					return &quota.QuotaInfo{IsLimited: true}, nil
 				}
 			case "terminate":
 				orch.afterTerminate = func(string) { cancel() }
@@ -1989,5 +1977,108 @@ func TestRotateAllLimitedPreservesMixedRestartOutcomes(t *testing.T) {
 	}
 	if completed.State != rotation.StateIdle || completed.LastCheckpoint != "completed" {
 		t.Fatalf("unrelated restart failure changed the completed pane: %+v", completed)
+	}
+}
+
+// Use the production quota reader and record its actual tmux commands. This
+// catches a scan that opens a menu even if it later reports the right count.
+func TestRotateAllLimitedObservesPanesWithoutInput(t *testing.T) {
+	for _, mode := range []string{"dry_run", "live"} {
+		t.Run(mode, func(t *testing.T) {
+			dryRun := mode == "dry_run"
+			panes := []tmux.Pane{
+				{ID: "%31", Index: 0, Type: tmux.AgentUser},
+				{ID: "%32", Index: 1, Type: tmux.AgentClaude},
+				{ID: "%33", Index: 2, Type: tmux.AgentAntigravity},
+				{ID: "%34", Index: 3, Type: tmux.AgentCodex},
+				{ID: "%35", Index: 4, Type: tmux.AgentClaude},
+				{ID: "%36", Index: 5, Type: tmux.AgentClaude},
+				{ID: "%37", Index: 6, Type: tmux.AgentOmp},
+				{ID: "%38", Index: 7, Type: tmux.AgentGemini},
+			}
+			orch := &rotateTestOrchestrator{}
+			setupRotateAllLimitedTest(t, panes, orch)
+			rotateReadVisibleQuota = quota.ReadVisibleQuota
+			cfg.Rotation.AutoOpenBrowser = false
+
+			dir := t.TempDir()
+			logPath := filepath.Join(dir, "commands")
+			t.Setenv("ROTATE_TRACE", logPath)
+			t.Setenv("ROTATE_CAPTURES", dir)
+			t.Setenv("ROTATE_SERVER", os.Getenv("NTM_TMUX_BINARY"))
+			stub := filepath.Join(dir, "tmux")
+			const recordingTmux = `#!/bin/sh
+echo "$*" >> "$ROTATE_TRACE"
+case "$1" in
+ capture-pane) cat "$ROTATE_CAPTURES/$3" ;;
+ *) exec "$ROTATE_SERVER" "$@" ;;
+esac
+`
+			if err := os.WriteFile(stub, []byte(recordingTmux), 0700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("NTM_TMUX_BINARY", stub)
+			writeCapture := func(id, output string) {
+				t.Helper()
+				if err := os.WriteFile(filepath.Join(dir, id), []byte(output), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			const limited = "You've hit your usage limit. Try again at 7:00 PM."
+			const busy = "✻ Monitoring agents… (ctrl+c to interrupt · 15m 52s · thought for 1s)\n────────────\n❯ \n────────────"
+			writeCapture("%32", limited+"\n"+busy)
+			writeCapture("%33", limited+"\nProcessing file changes\nesc to cancel")
+			// %38 fails capture. A failed read must never become an OK reading.
+			writeCapture("%34", limited)
+			writeCapture("%35", "Current session: 99% used\nprior tool output\nUsage\nCurrent session: 82% used\nEsc to cancel")
+			writeCapture("%36", "Usage\nCurrent session\n████░ 97% used\nEsc to cancel")
+			orch.afterTerminate = func(id string) {
+				if id != "%34" {
+					t.Fatalf("unexpected termination of %s", id)
+				}
+				// Work resumes between discovery and the destructive action.
+				writeCapture("%36", busy)
+			}
+			out, err := captureStdout(t, func() error {
+				return rotateAllLimited(t.Context(), "proj", "backup@example.com", dryRun, true)
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range []string{"Found 2 limited panes", "WARNING (usage 82%)", "no current quota evidence", "Error:", quota.OmpQuotaUnsupported} {
+				if !strings.Contains(out, want) {
+					t.Errorf("missing %q in report:\n%s", want, out)
+				}
+			}
+			trace, err := os.ReadFile(logPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var captures []string
+			for _, line := range strings.Split(strings.TrimSpace(string(trace)), "\n") {
+				if !dryRun && strings.HasPrefix(line, "display-message ") {
+					continue // The live rotation coordinator reads physical lease identity.
+				}
+				captures = append(captures, line)
+			}
+			var want []string
+			ids := []string{"%32", "%33", "%34", "%35", "%36", "%38"}
+			if !dryRun {
+				ids = append(ids, "%34", "%36")
+			}
+			for _, id := range ids {
+				want = append(want, "capture-pane -t "+id+" -p -S 0")
+			}
+			if !reflect.DeepEqual(captures, want) {
+				t.Fatalf("tmux commands = %q, want %q", captures, want)
+			}
+			if dryRun {
+				if orch.terminated+orch.waited+orch.prompted+orch.started != 0 {
+					t.Fatalf("dry run actuated a pane: %+v", orch)
+				}
+			} else if orch.terminated != 1 || orch.waited != 1 || orch.prompted != 1 || len(orch.restarts) != 1 || orch.restarts[0].PaneID != "%34" {
+				t.Fatalf("only the pane with persistent live evidence should rotate: %+v", orch)
+			}
+		})
 	}
 }

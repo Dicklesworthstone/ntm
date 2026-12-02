@@ -786,6 +786,17 @@ func (sc *StateClassifier) classifyInternal(sample *VelocitySample) (*AgentActiv
 		effectiveMatches = filterCategoryToLive(effectiveMatches, idleMatches, CategoryIdle)
 	}
 	effectiveMatches = filterErrorToLiveWithCurrentSignal(effectiveMatches, liveMatches)
+	// Quoting a provider refusal during a live Claude/Codex turn cannot
+	// establish a limit. Otherwise the stall check turns that same evidence
+	// into ERROR even after the health check rejects it (#403).
+	kind := agent.AgentType(sc.agentType).Canonical()
+	if isRateLimitPatternMatch(effectiveMatches) &&
+		((kind == agent.AgentTypeClaudeCode && agent.ClaudeActivelyWorking(visibleContent, sc.paneWidth)) ||
+			(kind == agent.AgentTypeCodex && agent.CodexActivelyWorking(visibleContent, sc.paneWidth))) {
+		effectiveMatches = slices.DeleteFunc(slices.Clone(effectiveMatches), func(m PatternMatch) bool {
+			return m.Category == CategoryError && rateLimitPatternNames[m.Pattern]
+		})
+	}
 	effectiveMatches = filterClaudeToolOutputErrors(effectiveMatches, visibleContent, sc.agentType, sc.paneWidth)
 	effectiveMatches = filterCodexConversationErrors(sc.patternLibrary, effectiveMatches, visibleContent, sc.agentType)
 	effectiveMatches = filterAntigravityToolOutputErrors(sc.patternLibrary, effectiveMatches, visibleContent, sc.agentType, sc.paneWidth)
@@ -799,7 +810,7 @@ func (sc *StateClassifier) classifyInternal(sample *VelocitySample) (*AgentActiv
 	// Calculate proposed state and confidence
 	proposedState, confidence, trigger := sc.classifyState(velocity, effectiveMatches)
 
-	jobCount := agent.BackgroundJobCount(visibleContent, agent.AgentType(sc.agentType), sc.paneWidth)
+	jobCount := agent.BackgroundJobCount(visibleContent, kind, sc.paneWidth)
 	switch {
 	case jobCount > 0 || proposedState == StateWaiting || proposedState == StateThinking || proposedState == StateError:
 		// Current prompt, thinking, error and owned-job evidence supersede the

@@ -188,3 +188,41 @@ func TestDetectInteractiveGateGrokTrustMenu(t *testing.T) {
 		t.Fatal("Grok menu remaining above the live composer is not a gate")
 	}
 }
+
+func TestClaudeUsageOverlayLiveFrame(t *testing.T) {
+	t.Parallel()
+	const tabs = "Status · Config · Usage\nCurrent session\n████░░ 42% used\nResets 6pm (America/New_York)"
+	const footer = "\nEsc to cancel"
+	for _, tc := range []struct {
+		name, capture, frame string
+	}{
+		{"tabbed", "Session: 99%\n❯ /usage\n" + tabs + footer, tabs + footer},
+		{"reset and footer in short viewport", "Resets in 3 hours" + footer, "Resets in 3 hours" + footer},
+		{"extra usage footer", tabs + "\nExtra usage\nExtra usage not enabled · /extra-usage to enable" + footer,
+			tabs + "\nExtra usage\nExtra usage not enabled · /extra-usage to enable" + footer},
+		{"reset at bottom", tabs, tabs},
+		{"legacy heading and current session without footer", "Usage\nCurrent session: 42% used", "Usage\nCurrent session: 42% used"},
+		{"closed overlay", tabs + footer + "\n❯ Try testing the changes", ""},
+		{"quoted frame", tabs + footer + "\n```", ""},
+		{"earlier overlay above another modal", tabs + "\nPick a model" + footer, ""},
+		{"different settings tab", "Status · Config · Usage\nModel: sonnet" + footer, ""},
+		{"other Escape footer", "Esc to cancel", ""},
+		{"older spinner above open panel", "✻ Simmering… (esc to interrupt · 12s)\n" + tabs + footer, tabs + footer},
+		{"active work below panel", tabs + footer + "\n✻ Simmering… (esc to interrupt · 12s)\n❯", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ClaudeUsageOverlay(tc.capture, 40); got != tc.frame {
+				t.Fatalf("frame = %q, want %q", got, tc.frame)
+			}
+		})
+	}
+}
+
+func TestClaudeParserUsageOverlayReplacesWorkAndLimitHistory(t *testing.T) {
+	t.Parallel()
+	capture := "Rate limit exceeded.\nRunning tests\n❯\nUsage\nCurrent session: 42% used\nEsc to cancel"
+	state, err := NewParser().ParseWithHint(capture, AgentTypeClaudeCode)
+	if err != nil || state.IsWorking || state.IsIdle || state.IsRateLimited {
+		t.Fatalf("state = %+v, err = %v; want a blocked composer without live work or rate limit", state, err)
+	}
+}

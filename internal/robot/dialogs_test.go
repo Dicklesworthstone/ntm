@@ -57,6 +57,15 @@ const usageOverlayFixture = `
  esc to close
 `
 
+const claudeUsageResetFixture = `
+  Running tests on the rate limit handler.
+  Status · Config · Usage
+  Current week (all models)
+  ███░░ 42% used
+  Resets Dec 5 at 3pm (UTC)
+  Esc to cancel
+`
+
 const idleClaudeFixture = `
  some transcript
 
@@ -75,6 +84,12 @@ func TestClassifyDialog_Fixtures(t *testing.T) {
 		{"destructive confirm", destructiveConfirmFixture, "claude", DialogDestructiveConfirm},
 		{"codex paste limbo", codexPasteLimboFixture, "codex", DialogPasteLimbo},
 		{"usage overlay", usageOverlayFixture, "claude", DialogUsageOverlay},
+		{"usage reset overlay", claudeUsageResetFixture, "claude", DialogUsageOverlay},
+		{"usage reset scrolled", "Resets in 3 hours\nEsc to cancel", "claude", DialogUsageOverlay},
+		{"old destructive menu above usage", destructiveConfirmFixture + claudeUsageResetFixture, "claude", DialogUsageOverlay},
+		{"new destructive menu below usage", claudeUsageResetFixture + destructiveConfirmFixture, "claude", DialogDestructiveConfirm},
+		{"usage overlay dismissed", claudeUsageResetFixture + idleClaudeFixture, "claude", DialogNone},
+		{"usage screen in another provider", claudeUsageResetFixture, "codex", DialogNone},
 		{"idle composer is none", idleClaudeFixture, "claude", DialogNone},
 	}
 	for _, tc := range cases {
@@ -134,7 +149,7 @@ func TestResolveDialogAnswer_ExtraUsage(t *testing.T) {
 }
 
 func TestResolveDialogAnswer_DismissAndNone(t *testing.T) {
-	keys, err := resolveDialogAnswer(classifyDialog(usageOverlayFixture, "claude"), "dismiss")
+	keys, err := resolveDialogAnswer(classifyDialog(rateLimitFixture+claudeUsageResetFixture, "claude"), "dismiss")
 	if err != nil || len(keys) != 1 || keys[0] != "Escape" {
 		t.Fatalf("dismiss = %v err=%v", keys, err)
 	}

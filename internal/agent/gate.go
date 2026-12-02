@@ -93,6 +93,9 @@ func DetectInteractiveGate(content string, paneWidth int) (gate string, found bo
 	if strings.TrimSpace(content) == "" {
 		return "", false
 	}
+	if ClaudeUsageOverlay(content, paneWidth) != "" {
+		return "usage overlay", true
+	}
 	if ClaudeActivelyWorking(content, paneWidth) || CodexActivelyWorking(content, paneWidth) {
 		return "", false
 	}
@@ -113,6 +116,61 @@ func DetectInteractiveGate(content string, paneWidth int) (gate string, found bo
 		return "workspace trust dialog", true
 	}
 	return "", false
+}
+
+var (
+	claudeUsageTabs    = regexp.MustCompile(`(?i)^(?:settings:?\s+)?status[ ·\t]+config[ ·\t]+usage\b`)
+	claudeUsageSection = regexp.MustCompile(`(?i)^(current session|current week(?:\s*\([^)]*\))?|weekly limit|extra usage)(?::?\s+[0-9]+(?:\.[0-9]+)?%\s*(?:used)?)?:?$`)
+	claudeUsageMeter   = regexp.MustCompile(`(?i)^[▁-▏░▒▓▰▱ ━─]*[0-9]+(?:\.[0-9]+)?%\s+used$`)
+	claudeUsageReset   = regexp.MustCompile(`(?i)^resets[: ]+(?:(?:in|at|on)\s+)?(?:[0-9]|(?:mon(?:day)?|tue(?:sday)?|wed(?:nesday)?|thu(?:rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?)\b|[a-z]{3,9}\s+[0-9])`)
+)
+
+// ClaudeUsageOverlay returns only the contiguous rows of a live /usage panel.
+// An Escape hint belongs to many dialogs. Require quota UI alongside it, or
+// a section/meter ending in a reset row when a short viewport clips the hint.
+// Stop at the first unrelated row so earlier limits cannot enter the reading.
+func ClaudeUsageOverlay(content string, paneWidth int) string {
+	tail := util.GetLastNLines(trimTrailingBlankLines(content), util.WidthAdaptiveTailLines(paneWidth, gateTailBaseLines))
+	lines := strings.Split(stripANSICodes(tail), "\n")
+	first := len(lines)
+	var footer, section, meter, reset, usageHeading bool
+scan:
+	for i := len(lines) - 1; i >= 0; i-- {
+		row := strings.TrimSpace(strings.Trim(strings.TrimSpace(lines[i]), "│╭╮╰╯─"))
+		switch {
+		case row == "":
+			continue
+		case strings.EqualFold(row, "Esc to cancel"), strings.EqualFold(row, "Esc to close"):
+			if first != len(lines) {
+				break scan
+			}
+			footer = true
+		case strings.EqualFold(row, "Usage"), claudeUsageTabs.MatchString(row):
+			usageHeading = strings.EqualFold(row, "Usage")
+			first = i
+			break scan
+		case claudeUsageSection.MatchString(row):
+			section = true
+		case strings.HasPrefix(strings.ToLower(row), "extra usage not enabled"),
+			strings.HasPrefix(strings.ToLower(row), "extra usage is not enabled"):
+			// This explanatory row sits between the last section and Escape.
+			// It can bridge those rows but never identifies the panel alone.
+		case claudeUsageMeter.MatchString(row):
+			meter = true
+		case claudeUsageReset.MatchString(row):
+			reset = true
+		default:
+			break scan
+		}
+		first = i
+	}
+	// A standalone Usage heading is specific to this panel. The shared
+	// Settings tab bar alone cannot distinguish Usage from Status or Config.
+	if (footer && (usageHeading || section || meter || reset)) ||
+		((usageHeading || reset) && (section || meter)) {
+		return strings.Join(lines[first:], "\n")
+	}
+	return ""
 }
 
 var (

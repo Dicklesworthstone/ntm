@@ -3566,3 +3566,21 @@ func (am *ActivityMonitor) Count() int {
 	defer am.mu.RUnlock()
 	return len(am.classifiers)
 }
+
+func TestActivityLiveTurnQuotesRateLimit(t *testing.T) {
+	for _, tc := range []struct{ kind, footer string }{
+		{"claude", "✻ Simmering… (esc to interrupt · 12s)\n ❯"},
+		{"codex", "• Working (esc to interrupt)"},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			classifier := NewStateClassifier("%1", &ClassifierConfig{AgentType: tc.kind, PaneWidth: 80, PaneHeight: 24})
+			activity, err := classifier.ClassifyWithOutput("Rate limit exceeded, retry in 60s\n" + tc.footer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if activity.State != StateThinking || activity.RateLimited {
+				t.Fatalf("active turn discussing limit classified as %s, rate_limited=%t", activity.State, activity.RateLimited)
+			}
+		})
+	}
+}

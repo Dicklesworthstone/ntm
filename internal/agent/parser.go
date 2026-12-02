@@ -298,6 +298,11 @@ func (p *parserImpl) extractMetrics(output string, state *AgentState) {
 
 // detectStateFlags sets qualitative state flags based on output patterns.
 func (p *parserImpl) detectStateFlags(output string, state *AgentState) {
+	if state.Type == AgentTypeClaudeCode && ClaudeUsageOverlay(output, 0) != "" {
+		// The overlay owns input. Transcript above it can contain work verbs,
+		// old prompts, and limit messages from a previous turn.
+		return
+	}
 	state.BackgroundJobCount = BackgroundJobCount(output, state.Type, 0)
 	// Rate limit detection (highest priority - agent is blocked)
 	state.IsRateLimited = p.detectRateLimit(output, state.Type)

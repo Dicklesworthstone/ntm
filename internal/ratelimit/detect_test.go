@@ -3,6 +3,8 @@ package ratelimit
 import (
 	"strings"
 	"testing"
+
+	"github.com/Dicklesworthstone/ntm/internal/agent"
 )
 
 // Realistic banner fixtures captured from (or modeled directly on) actual
@@ -213,6 +215,40 @@ func TestDetectRateLimitForAgentAntigravityLiveEvidence(t *testing.T) {
 			}
 			if !tc.wantLimited && got.ResetHint != "" {
 				t.Fatalf("historical reset hint survived: %+v", got)
+			}
+		})
+	}
+}
+
+func TestLiveRateLimitBanner(t *testing.T) {
+	const current = "You've hit your usage limit."
+	for _, tc := range []struct {
+		name    string
+		kind    agent.AgentType
+		output  string
+		limited bool
+	}{
+		{"Codex banner with footer", "cod", codexHitUsageLimitBanner, true},
+		{"Codex wrapped reset", "cod", codexHaveHitUsageLimitBanner, true},
+		{"Codex upgrade", "cod", codexUsageLimitReachedBanner, true},
+		{"Codex plan", "cod", codexPlanLimitReachedBanner, true},
+		{"Gemini wrapped quota error", "gmi", geminiQuotaBanner, true},
+		{"Claude reset", "cc", "You've hit your limit · resets 4pm\n  ❯", true},
+		{"standalone API status", "agy", "[API Error: 429]", true},
+		{"numeric transcript row", "cod", "429 files were updated.", false},
+		{"retry advice", "cod", "Please try again later", false},
+		{"user discussing quotas", "cc", "I hit rate limit testing the client", false},
+		{"real error before newer turn", "cc", current + "\nFinished the task.\n❯", false},
+		{"error before new draft", "cod", current + "\n› please analyze this code", false},
+		{"error before dialog", "cc", current + "\nDo you trust this workspace?\nYes\nNo", false},
+		{"active even with explicit text", "cc", "✻ Simmering… (esc to interrupt · 12s)\n" + current, false},
+		{"active Gemini", "gmi", "⠋ Thinking (esc to cancel)\n" + current, false},
+		{"Antigravity completed tool result", "agy", "● Ran 1 command\n  Quota exceeded\n>\n? for shortcuts", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := LiveRateLimitBanner(tc.output, tc.kind, 80)
+			if (got != "") != tc.limited {
+				t.Fatalf("LiveRateLimitBanner(%q)=%q, want limited %t", tc.output, got, tc.limited)
 			}
 		})
 	}

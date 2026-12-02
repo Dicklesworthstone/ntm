@@ -2,6 +2,7 @@ package robot
 
 import (
 	"os/exec"
+	"strings"
 	"testing"
 	"time"
 
@@ -605,7 +606,7 @@ func TestHealthErrorPatterns(t *testing.T) {
 	}
 
 	// Verify expected types exist
-	expectedTypes := []string{"rate_limit", "auth_error", "crash", "network_error"}
+	expectedTypes := []string{"auth_error", "crash", "network_error"}
 	for _, expectedType := range expectedTypes {
 		if types[expectedType] == 0 {
 			t.Errorf("Expected pattern type %q not found", expectedType)
@@ -880,10 +881,8 @@ func TestHealthCheckConcurrentAccess(t *testing.T) {
 func TestHealthErrorPatternsRejectProseAndBareNumbers(t *testing.T) {
 	classify := func(output string) map[string]bool {
 		kinds := make(map[string]bool)
-		for _, ep := range healthErrorPatterns {
-			if ep.Pattern.MatchString(output) {
-				kinds[ep.Type] = true
-			}
+		for _, kind := range classifyPaneErrors(output, "claude", 80, 24, false).Patterns {
+			kinds[kind] = true
 		}
 		return kinds
 	}
@@ -939,5 +938,37 @@ func TestCheckProcessPaneLiveness(t *testing.T) {
 	got := checkProcess(tmux.Pane{ID: "%1", PID: pid, Dead: true})
 	if got.Running || !got.Crashed || got.Reason != "pane process exited (pane is dead)" {
 		t.Fatalf("dead pane whose stale PID is live = %+v, want crashed", got)
+	}
+}
+
+// A switch-account recommendation consumes both RateLimited and the overall
+// health state; check both so fixing just the display cannot hide a bad input.
+func TestDiagnoseLiveRateLimitEvidence(t *testing.T) {
+	const banner = "Rate limit exceeded, retry in 45s"
+	for _, tc := range []struct {
+		name, agent, frame  string
+		height              int
+		generating, limited bool
+	}{
+		{"Claude in flight", "cc", banner + "\n✻ Simmering… (esc to interrupt · 12s)\n ❯", 24, false, false},
+		{"Codex in flight", "cod", banner + "\n• Working (esc to interrupt)", 24, false, false},
+		{"generating", "cc", banner, 24, true, false},
+		{"prose", "cc", "Rate limit handling was changed because a test hit rate limit", 24, false, false},
+		{"recovered", "cod", banner + "\nNext turn completed successfully.\n›", 24, false, false},
+		{"off screen", "cc", banner + "\n ❯\n\n\n", 3, false, false},
+		{"deep on screen", "cc", banner + strings.Repeat("\nnote", 20) + "\n ❯", 40, false, false},
+		{"provider error", "cc", banner + "\n ❯", 24, false, true},
+		{"Claude quota choices", "cc", rateLimitFixture, 24, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result := classifyPaneErrors(tc.frame, tc.agent, 80, tc.height, tc.generating)
+			state, _ := calculateHealthState(&HealthCheck{ErrorCheck: result})
+			if result.RateLimited != tc.limited || result.HasErrors != tc.limited || (state == HealthRateLimited) != tc.limited {
+				t.Fatalf("state=%s, errors=%+v; want rate limited %v", state, result, tc.limited)
+			}
+			if tc.name == "provider error" && result.WaitSeconds != 45 {
+				t.Errorf("WaitSeconds=%d, want 45", result.WaitSeconds)
+			}
+		})
 	}
 }

@@ -21,8 +21,10 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/errsig"
 	ntmevents "github.com/Dicklesworthstone/ntm/internal/events"
 	"github.com/Dicklesworthstone/ntm/internal/process"
+	"github.com/Dicklesworthstone/ntm/internal/ratelimit"
 	"github.com/Dicklesworthstone/ntm/internal/resilience"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
+	"github.com/Dicklesworthstone/ntm/internal/util"
 )
 
 // HealthOutput provides a focused project health summary for AI agents
@@ -454,11 +456,6 @@ var healthErrorPatterns = []struct {
 	Pattern *regexp.Regexp
 	Type    string
 }{
-	// Rate limit patterns
-	{regexp.MustCompile(errsig.Anchored(`(?i:rate[\s_-]?limit)`) + `|(?i)\brate[\s_-]?limits?\s+(?:exceeded|reached)\b|(?i)\brate_limit_error\b|(?i)\b(?:hit|hitting|reached)\s+(?:the\s+|a\s+|your\s+)?rate[\s_-]?limit\b`), "rate_limit"},
-	{regexp.MustCompile(errsig.HTTPStatus("429", "too many requests", "rate limit")), "rate_limit"},
-	{regexp.MustCompile(`(?i)\btoo many requests\b`), "rate_limit"},
-	{regexp.MustCompile(`(?i)\bquota exceeded\b`), "rate_limit"},
 	// Auth error patterns
 	{regexp.MustCompile(`(?i)\bauthentication (?:failed|error)\b`), "auth_error"},
 	{regexp.MustCompile(errsig.HTTPStatus("401", "unauthorized")), "auth_error"},
@@ -497,7 +494,8 @@ func CheckAgentHealthWithActivity(pane tmux.Pane, agentType string) (*HealthChec
 	check.StallCheck = checkStallWithActivity(pane.ID, agentType)
 
 	// 3. Error check - detect error patterns
-	check.ErrorCheck = checkErrors(pane.ID, agentType, pane.Width)
+	generating := check.StallCheck.ActivityState == string(StateGenerating) && check.StallCheck.Velocity > 0
+	check.ErrorCheck = checkErrors(pane, agentType, generating)
 
 	// Calculate overall health state
 	check.HealthState, check.Reason = calculateHealthState(check)
@@ -660,41 +658,40 @@ func checkStallWithActivity(paneID string, agentType string) *StallCheckResult {
 // user/unknown/empty types skip it (a user shell tailing a log that prints
 // a gate phrase must not read as blocked). paneWidth feeds the
 // width-adaptive gate scan; pass 0 when unknown.
-func checkErrors(paneID string, agentType string, paneWidth int) *ErrorCheckResult {
-	result := &ErrorCheckResult{
-		HasErrors:   false,
-		RateLimited: false,
-		Patterns:    []string{},
-	}
-
-	// Capture pane output
+func checkErrors(pane tmux.Pane, agentType string, generating bool) *ErrorCheckResult {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	output, err := tmux.CapturePaneOutputContext(ctx, paneID, 50)
+	frame, err := tmux.DefaultClient.CapturePaneFrameContext(ctx, pane.ID, tmux.LinesHealthCheck)
 	if err != nil {
-		result.Reason = "failed to capture pane output"
-		return result
+		return &ErrorCheckResult{Patterns: []string{}, Reason: "failed to capture pane output"}
+	}
+	return classifyPaneErrors(frame, agentType, pane.Width, pane.Height, generating)
+}
+
+func classifyPaneErrors(frame, agentType string, paneWidth, paneHeight int, generating bool) *ErrorCheckResult {
+	output := stripANSI(frame)
+	visible := output
+	if paneHeight > 0 {
+		// Blank rows belong to the screen. Clip before trimming them, or a
+		// nearly empty viewport can resurrect a banner from tmux history.
+		visible = util.GetLastNLines(output, paneHeight)
+	}
+	result := &ErrorCheckResult{Patterns: []string{}}
+	if !generating {
+		if banner := ratelimit.LiveRateLimitBanner(visible, agent.AgentType(agentType), paneWidth); banner != "" {
+			result.RateLimited = true
+			result.WaitSeconds = parseRateLimitWait(banner)
+			result.Patterns = append(result.Patterns, "rate_limit")
+		}
 	}
 
-	output = stripANSI(output)
-
-	// Check for error patterns
+	// Auth, crash and network diagnostics retain their historical lookback.
 	seenPatterns := make(map[string]bool)
 	for _, ep := range healthErrorPatterns {
-		if ep.Pattern.MatchString(output) {
-			if !seenPatterns[ep.Type] {
-				result.Patterns = append(result.Patterns, ep.Type)
-				seenPatterns[ep.Type] = true
-
-				if ep.Type == "rate_limit" {
-					result.RateLimited = true
-					result.WaitSeconds = parseRateLimitWait(output)
-				}
-
-				if ep.Type == "crash" || ep.Type == "auth_error" || ep.Type == "network_error" {
-					result.HasErrors = true
-				}
-			}
+		if !seenPatterns[ep.Type] && ep.Pattern.MatchString(output) {
+			result.Patterns = append(result.Patterns, ep.Type)
+			seenPatterns[ep.Type] = true
+			result.HasErrors = true
 		}
 	}
 
@@ -708,7 +705,7 @@ func checkErrors(paneID string, agentType string, paneWidth int) *ErrorCheckResu
 	var gate string
 	var gateFound bool
 	if isAIAgentPaneType(agentType) {
-		gate, gateFound = agent.DetectInteractiveGate(output, paneWidth)
+		gate, gateFound = agent.DetectInteractiveGate(visible, paneWidth)
 		if gateFound {
 			result.Patterns = append(result.Patterns, "interactive_gate")
 			result.Blocked = true

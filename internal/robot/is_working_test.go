@@ -203,6 +203,11 @@ esac
 		wantJobWait     bool
 	}{
 		{
+			name: "Claude usage overlay below stale work and limits", agentType: "cc", height: 20,
+			capture:         "Rate limit exceeded.\n✻ Simmering… (esc to interrupt · 12s)\n❯\n" + claudeUsageResetFixture,
+			wantObservation: "unknown", wantRecommend: string(RecommendManualIntervention), wantBasis: "interactive_gate",
+		},
+		{
 			name: "Claude permissions footer counts shells and monitors", agentType: "cc", height: 20,
 			capture:  "✻ Churned for 6s\n───────\n❯\n───────\n⏵⏵ bypass permissions on · 1 shell, 2 monitors · ↓ to manage",
 			wantJobs: 3, wantJobWait: true, wantWorking: true, wantObservation: "working", wantRecommend: string(agent.RecommendDoNotInterrupt), wantBasis: "background_job_footer",
@@ -294,7 +299,7 @@ esac
 		},
 		{
 			name: "Antigravity foreground turn supersedes old quota", agentType: "agy", height: 5,
-			capture: "Quota exceeded; retry in 60s\n" + agyBusy,
+			capture:     "Quota exceeded; retry in 60s\n" + agyBusy,
 			wantWorking: true, wantObservation: "working", wantRecommend: string(agent.RecommendDoNotInterrupt), wantBasis: "live_window_thinking",
 		},
 		{

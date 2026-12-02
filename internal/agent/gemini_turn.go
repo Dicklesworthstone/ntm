@@ -4,6 +4,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/Dicklesworthstone/ntm/internal/util"
 )
 
 // GeminiTurnState describes the current Gemini CLI input/response frame, not
@@ -40,6 +42,14 @@ var (
 	geminiContextUsedRe  = regexp.MustCompile(`(?:^|[ \t])([0-9]+(?:\.[0-9]+)?)%[ \t]*(?:used)?[ \t]*$`)
 )
 
+// GeminiActivelyWorking checks foreground chrome independently of quota text.
+// A decision that would interrupt the pane must honor the spinner even when the
+// transcript also contains a rate-limit banner.
+func GeminiActivelyWorking(cleanOutput string) bool {
+	tail := util.GetLastNLines(strings.TrimRight(cleanOutput, " \t\r\n"), geminiLiveTailLines)
+	return geminiLiveCancelRe.MatchString(tail) || geminiLiveSpinnerRe.MatchString(tail)
+}
+
 // DetectGeminiTurn classifies ANSI-stripped output. Both the agent parser and
 // status detector strip ANSI before calling it, so every consumer uses the
 // same live-work veto and composer recognition. The markers are grounded in
@@ -54,8 +64,7 @@ func DetectGeminiTurn(cleanOutput string) GeminiTurnState {
 	if len(lines) > geminiLiveTailLines {
 		lines = lines[len(lines)-geminiLiveTailLines:]
 	}
-	tail := strings.Join(lines, "\n")
-	if geminiLiveCancelRe.MatchString(tail) || geminiLiveSpinnerRe.MatchString(tail) {
+	if GeminiActivelyWorking(cleanOutput) {
 		return GeminiTurnWorking
 	}
 
