@@ -34,9 +34,9 @@ const (
 	// assignmentsDirName is the directory name for assignment storage
 	assignmentsDirName = "assignments"
 	fileExtension      = ".json"
-	// Version 11 fences older executables out of project-bound cleanup. They
-	// cannot safely resume it or recognize a previously recorded terminal event.
-	assignmentStoreVersion = 11
+	// Version 12 fences writers that could advance a closed dispatch's cleanup
+	// without discovering its unrecorded reservations in the verified project.
+	assignmentStoreVersion = 12
 
 	// assignmentStoreGenerationVersion is the first schema version whose
 	// snapshots carry a monotonic persistence generation. The generation makes
@@ -140,7 +140,7 @@ type Assignment struct {
 	PendingTerminalStatus    AssignmentStatus     `json:"pending_terminal_status,omitempty"`
 	PendingTerminalReason    string               `json:"pending_terminal_reason,omitempty"`
 	TerminalClaimReleased    bool                 `json:"terminal_claim_released,omitempty"`
-	TerminalCleanupProject   string               `json:"terminal_cleanup_project,omitempty"` // Project verified for cleanup of an already-terminal generation.
+	TerminalCleanupProject   string               `json:"terminal_cleanup_project,omitempty"`  // Project verified for cleanup of an already-terminal generation.
 	TerminalDispatchRetired  bool                 `json:"terminal_dispatch_retired,omitempty"` // This generation's original terminal outcome has already been recorded.
 	PendingCompletionEventID string               `json:"pending_completion_event_id,omitempty"`
 	CompletionDetectedAt     *time.Time           `json:"completion_detected_at,omitempty"`
@@ -1311,6 +1311,18 @@ func (a *Assignment) HasPendingClosedBeadClear() bool {
 		a.StrandedDispatchResolvedAt != nil && a.StrandedDispatchResolvedAt.Equal(*a.ClearStartedAt)
 }
 
+// ClosedCleanupProject is the Beads project whose closure authorized this
+// pending clear or terminal reconciliation.
+func (a *Assignment) ClosedCleanupProject() string {
+	if a == nil {
+		return ""
+	}
+	if a.TerminalCleanupProject != "" {
+		return a.TerminalCleanupProject
+	}
+	return a.ClosedBeadClearProject
+}
+
 // BeginClearForClosedBeadIfCurrent verifies closure before starting a clear.
 // Retries use the saved decision only for the same owner and project. The
 // caller holds the external cleanup lock through this call and claim release.
@@ -1387,11 +1399,12 @@ func (s *AssignmentStore) BeginClosedBeadReconciliationIfCurrent(ctx context.Con
 	return s.beginTerminalReconciliationIfCurrent(ctx, observed, status, reason, terminalReconciliationOptions{completionEvent: createCompletionEvent, trackerClosed: true})
 }
 
-// BeginTerminalDispatchCleanupIfCurrent releases ownership left by a send
-// that raced a local terminal transition, retaining the original outcome.
-func (s *AssignmentStore) BeginTerminalDispatchCleanupIfCurrent(ctx context.Context, observed *Assignment, projectDir string, readStatus func(context.Context, string, string) (string, error)) (*Assignment, bool, error) {
-	if observed == nil || observed.DispatchState != DispatchSending || (observed.Status != StatusFailed && observed.Status != StatusCompleted) || readStatus == nil {
-		return nil, false, errors.New("terminal dispatch cleanup requires a finished sending assignment and a tracker lookup")
+// BeginVerifiedClosedDispatchIfCurrent binds external cleanup to the exact
+// project that confirmed closure. An already-finished assignment keeps its
+// original outcome and event.
+func (s *AssignmentStore) BeginVerifiedClosedDispatchIfCurrent(ctx context.Context, observed *Assignment, projectDir string, readStatus func(context.Context, string, string) (string, error), createCompletionEvent bool) (*Assignment, bool, error) {
+	if observed == nil || observed.DispatchState != DispatchSending || readStatus == nil {
+		return nil, false, errors.New("closed dispatch cleanup requires a sending assignment and a tracker lookup")
 	}
 	project, err := worksource.ResolveBeadsProjectDir(projectDir)
 	if err != nil {
@@ -1405,7 +1418,7 @@ func (s *AssignmentStore) BeginTerminalDispatchCleanupIfCurrent(ctx context.Cont
 		return nil, false, nil
 	}
 	terminal, reason := observed.ClosedBeadOutcome()
-	return s.beginTerminalReconciliationIfCurrent(ctx, observed, terminal, reason, terminalReconciliationOptions{trackerClosed: true, cleanupProject: project})
+	return s.beginTerminalReconciliationIfCurrent(ctx, observed, terminal, reason, terminalReconciliationOptions{completionEvent: createCompletionEvent, trackerClosed: true, cleanupProject: project})
 }
 
 func (s *AssignmentStore) beginTerminalReconciliationIfCurrent(ctx context.Context, observed *Assignment, terminalStatus AssignmentStatus, reason string, opts terminalReconciliationOptions) (*Assignment, bool, error) {
@@ -1511,7 +1524,11 @@ func (s *AssignmentStore) beginTerminalReconciliationIfCurrent(ctx context.Conte
 	current.ClearError = ""
 	current.PendingTerminalStatus = terminalStatus
 	current.PendingTerminalReason = reason
-	current.TerminalCleanupProject = opts.cleanupProject
+	if cleanupOnly {
+		current.TerminalCleanupProject = opts.cleanupProject
+	} else {
+		current.ClosedBeadClearProject = opts.cleanupProject
+	}
 	if opts.trackerClosed {
 		// Replace the send barrier only in the same save that fences all
 		// retries behind terminal reconciliation. Never invent a receipt.
@@ -1919,6 +1936,7 @@ func (s *AssignmentStore) CompleteTerminalReconciliation(ctx context.Context, be
 		assignment.TerminalDispatchRetired = true
 	}
 	assignment.TerminalCleanupProject = ""
+	assignment.ClosedBeadClearProject = ""
 	if !cleanupOnly {
 		now := time.Now().UTC()
 		assignment.CompletedAt = nil

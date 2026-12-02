@@ -841,8 +841,8 @@ func releaseAssignmentReservationsForClear(ctx context.Context, session string, 
 
 // Reservation cleanup follows the same project as the persisted closure proof.
 func clearReservationProject(ctx context.Context, session string, current *assignment.Assignment) (string, error) {
-	if current != nil && current.HasPendingClosedBeadClear() && current.ClosedBeadClearProject != "" {
-		return current.ClosedBeadClearProject, nil
+	if project := current.ClosedCleanupProject(); project != "" {
+		return project, nil
 	}
 	return resolveAssignProjectDir(ctx, session)
 }

@@ -1642,7 +1642,7 @@ func restartOccupantTerminalOutcome(trackerStatus string) (assignment.Assignment
 // reservation evidence keeps the pane occupied: those need their own release
 // path (`ntm assign --clear-pane`, or the coordinator).
 func restartOccupantRetirable(occupant *assignment.Assignment) bool {
-	if occupant == nil || occupant.DispatchState == assignment.DispatchSending || occupant.HasPendingPaneContinuation() ||
+	if occupant == nil || occupant.ClosedCleanupProject() != "" || occupant.DispatchState == assignment.DispatchSending || occupant.HasPendingPaneContinuation() ||
 		strings.TrimSpace(occupant.PendingCompletionEventID) != "" ||
 		occupant.ReservationRequired || occupant.ReservationAttempts > 0 ||
 		len(occupant.ReservationIDs) > 0 || len(occupant.ReservedPaths) > 0 {

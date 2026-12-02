@@ -73,6 +73,14 @@ func (f *fakeCoordinatorReservationClient) ListReservations(context.Context, str
 	return append([]agentmail.FileReservation(nil), f.reservations...), f.listErr
 }
 
+func (f *fakeCoordinatorReservationClient) ReadReservationProject(ctx context.Context, key string) (*agentmail.Project, error) {
+	return f.EnsureProject(ctx, key)
+}
+
+func (f *fakeCoordinatorReservationClient) ReadActiveReservations(ctx context.Context, key string) ([]agentmail.FileReservation, error) {
+	return f.ListReservations(ctx, key, "", true)
+}
+
 func (f *fakeCoordinatorReservationClient) ReleaseReservations(_ context.Context, _ string, _ string, paths []string, ids []int) (*agentmail.ReleaseReservationsResult, error) {
 	if f.releaseStarted != nil {
 		f.releaseOnce.Do(func() { close(f.releaseStarted) })
@@ -2862,7 +2870,7 @@ func TestAssignWorkKeepsUnknownDispatchFailClosed(t *testing.T) {
 	}
 }
 
-func TestMaintenanceLeavesUndiscoveredLegacyClearReservationsForCLI(t *testing.T) {
+func TestMaintenanceRecoversUndiscoveredLegacyClearReservations(t *testing.T) {
 	t.Parallel()
 	c, store, client := newAssignmentHeartbeatTestCoordinator(t)
 	if err := os.Mkdir(filepath.Join(c.projectKey, ".beads"), 0o700); err != nil {
@@ -2873,6 +2881,10 @@ func TestMaintenanceLeavesUndiscoveredLegacyClearReservationsForCLI(t *testing.T
 	row.IdempotencyKey, row.ReservationState = "", ""
 	row.ReservationRequired, row.ReservationCompleted = false, false
 	row.ReservedPaths, row.ReservationIDs = nil, nil
+	row.ReservationRequested = nil
+	for i := range client.reservations {
+		client.reservations[i].CreatedTS.Time = row.AssignedAt.Add(time.Minute)
+	}
 	if err := store.Save(); err != nil {
 		t.Fatal(err)
 	}
@@ -2880,19 +2892,118 @@ func TestMaintenanceLeavesUndiscoveredLegacyClearReservationsForCLI(t *testing.T
 	if _, err := store.BeginClearForClosedBeadIfCurrent(t.Context(), store.Get(row.BeadID), time.Now().UTC(), c.projectKey, closed); err != nil {
 		t.Fatal(err)
 	}
+	claims := 0
 	c.releaseWorkItemClaimFn = func(context.Context, string, string, string) (bool, error) {
-		t.Fatal("maintenance released a legacy claim before reservation discovery")
-		return false, nil
+		claims++
+		if len(client.reservations) != 1 || client.reservations[0].ID != 999 {
+			t.Fatal("claim release preceded the authoritative lease cleanup")
+		}
+		return true, nil
 	}
+	c.reservationClient = New(c.session, c.projectKey, nil, "").reservationClient
+	if err := c.MaintainAssignments(t.Context()); err == nil {
+		t.Fatal("missing Agent Mail client allowed cleanup")
+	}
+	if err := store.LoadStrict(); err != nil {
+		t.Fatal(err)
+	}
+	if got := store.Get(row.BeadID); !got.HasPendingClosedBeadClear() || got.ClearState != assignmentstore.ClearStateReservationReleasing ||
+		claims != 0 || len(client.releaseIDs) != 0 || store.ClearedGeneration(row.BeadID) != 0 {
+		t.Fatalf("legacy clear prematurely advanced: %+v leases=%v", got, client.releaseIDs)
+	}
+	c.reservationClient = client
 	if err := c.MaintainAssignments(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.LoadStrict(); err != nil {
 		t.Fatal(err)
 	}
-	if got := store.Get(row.BeadID); !got.HasPendingClosedBeadClear() || got.ClearState != assignmentstore.ClearStateReservationReleasing ||
-		len(client.releaseIDs) != 0 || store.ClearedGeneration(row.BeadID) != 0 {
-		t.Fatalf("legacy clear prematurely advanced: %+v leases=%v", got, client.releaseIDs)
+	if store.Get(row.BeadID) != nil || store.ClearedGeneration(row.BeadID) != 1 || claims != 1 ||
+		!reflect.DeepEqual(client.releaseIDs, [][]int{{941, 942}}) {
+		t.Fatalf("legacy clear did not finish exactly once: claims=%d leases=%v", claims, client.releaseIDs)
+	}
+}
+
+func TestMaintainAssignmentsSettlesClosedClaimWithMissingLeaseScope(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"legacy", "partial atomic receipt", "reservations disabled"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			c, store, client := newAssignmentHeartbeatTestCoordinator(t)
+			c.WithCompletionEvents()
+			if err := os.Mkdir(filepath.Join(c.projectKey, ".beads"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			const beadID = "ntm-heartbeat"
+			row := store.Assignments[beadID]
+			row.Status, row.DispatchState = assignmentstore.StatusClaimed, assignmentstore.DispatchSending
+			row.ReservationIDs, row.ReservedPaths, row.ReservationRequested = nil, nil, nil
+			row.ReservationCompleted = false
+			for i := range client.reservations {
+				client.reservations[i].CreatedTS.Time = row.AssignedAt.Add(time.Minute)
+			}
+			switch mode {
+			case "legacy":
+				row.IdempotencyKey, row.ReservationState, row.ReservationRequired = "", "", false
+			case "partial atomic receipt":
+				row.ReservationState, row.ReservationAttempts = assignmentstore.ReservationUnknown, 1
+				row.ReservationIDs, row.ReservedPaths = []int{941}, []string{"internal/a.go"}
+			case "reservations disabled":
+				row.ReservationState, row.ReservationRequired = assignmentstore.ReservationPending, false
+				c.reservationClient = nil
+			}
+			if err := store.Save(); err != nil {
+				t.Fatal(err)
+			}
+			c.workItemStatusFn = func(context.Context, string) (string, error) { return "closed", nil }
+			claims := 0
+			c.releaseWorkItemClaimFn = func(context.Context, string, string, string) (bool, error) {
+				claims++
+				return true, nil
+			}
+			if mode != "reservations disabled" {
+				client.listErr = errors.New("lease inventory unavailable")
+				if err := c.MaintainAssignments(t.Context()); err == nil || claims != 0 || len(client.releaseIDs) != 0 {
+					t.Fatalf("unproven inventory advanced: err=%v claims=%d release=%v", err, claims, client.releaseIDs)
+				}
+				if err := store.LoadStrict(); err != nil {
+					t.Fatal(err)
+				}
+				barrier := store.Get(beadID)
+				if barrier.ClosedCleanupProject() == "" || barrier.TerminalCleanupProject != "" || barrier.ClearState != assignmentstore.ClearStateReservationReleasing ||
+					barrier.PendingTerminalStatus != assignmentstore.StatusFailed || barrier.PendingCompletionEventID == "" {
+					t.Fatalf("lost the active dispatch outcome or its project: %+v", barrier)
+				}
+				project := c.projectKey
+				c.projectKey = t.TempDir()
+				if err := os.Mkdir(filepath.Join(c.projectKey, ".beads"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				client.listErr = nil
+				if err := c.MaintainAssignments(t.Context()); err == nil || claims != 0 || len(client.releaseIDs) != 0 {
+					t.Fatalf("recovery in another project: err=%v claims=%d release=%v", err, claims, client.releaseIDs)
+				}
+				c.projectKey = project
+				c.workItemStatusFn = func(context.Context, string) (string, error) {
+					t.Fatal("recovery ignored the persisted closure")
+					return "", nil
+				}
+			}
+			if err := c.MaintainAssignments(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.LoadStrict(); err != nil {
+				t.Fatal(err)
+			}
+			got := store.Get(beadID)
+			if got.Status != assignmentstore.StatusFailed || got.FailedAt == nil || got.ClearState != assignmentstore.ClearStateNone || got.ClosedCleanupProject() != "" ||
+				got.TerminalDispatchRetired || got.DispatchReceiptID != "" || len(store.ListPendingCompletionEvents()) != 1 || claims != 1 {
+				t.Fatalf("closed unreleased claim outcome = %+v, claims=%d", got, claims)
+			}
+			if mode != "reservations disabled" && (!reflect.DeepEqual(client.releaseIDs, [][]int{{941, 942}}) || len(client.reservations) != 1 || client.reservations[0].ID != 999) {
+				t.Fatalf("release=%v remaining=%v", client.releaseIDs, client.reservations)
+			}
+		})
 	}
 }
 
@@ -3110,25 +3221,27 @@ func TestMaintainAssignmentsReleasesClosedSendingBeadAfterLocalTerminalTransitio
 
 			trackerStatus = "closed"
 			if terminal == assignmentstore.StatusCompleted {
-				// A legacy record without lease handles can still have external
-				// reservations. Only the CLI can discover their full scope.
+				// Older clients could finish an assignment without persisting
+				// its leases. An incomplete inventory must keep the outcome fenced.
 				row := store.Assignments[beadID]
 				row.IdempotencyKey, row.ReservationIDs, row.ReservedPaths = "", nil, nil
+				row.ReservationRequested = nil
 				if err := store.Save(); err != nil {
 					t.Fatal(err)
 				}
-				if err := c.MaintainAssignments(t.Context()); err != nil || claims != 0 || len(client.releaseIDs) != 0 {
+				client.listErr = errors.New("incomplete inventory")
+				if err := c.MaintainAssignments(t.Context()); err == nil || claims != 0 || len(client.releaseIDs) != 0 {
 					t.Fatalf("legacy reservations were retired without proof: err=%v releases=%v claims=%d", err, client.releaseIDs, claims)
 				}
 				if err := store.LoadStrict(); err != nil {
 					t.Fatal(err)
 				}
-				if got := store.Get(beadID); got.DispatchState != assignmentstore.DispatchSending || got.ClearState != assignmentstore.ClearStateNone {
-					t.Fatalf("unproven legacy scope lost its send barrier: %+v", got)
+				if got := store.Get(beadID); got.TerminalCleanupProject != project || got.ClearState != assignmentstore.ClearStateReservationReleasing || got.Status != terminal {
+					t.Fatalf("unproven legacy scope lost its terminal barrier: %+v", got)
 				}
-				store.Assignments[beadID] = before
-				if err := store.Save(); err != nil {
-					t.Fatal(err)
+				client.listErr = nil
+				for i := range client.reservations {
+					client.reservations[i].CreatedTS.Time = row.AssignedAt.Add(time.Minute)
 				}
 			}
 			if terminal == assignmentstore.StatusFailed {

@@ -250,11 +250,13 @@ func New(session, projectKey string, mailClient *agentmail.Client, agentName str
 		agentName:           agentName,
 		projectKey:          projectKey,
 		mailClient:          mailClient,
-		reservationClient:   mailClient,
 		operatorGatedLabels: append([]string(nil), bv.OperatorGatedLabelsForProject(projectKey)...),
 		agents:              make(map[string]*AgentState),
 		config:              DefaultCoordinatorConfig(),
 		events:              make(chan CoordinatorEvent, 100),
+	}
+	if mailClient != nil {
+		c.reservationClient = mailClient
 	}
 	return c
 }

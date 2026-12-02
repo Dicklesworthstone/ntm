@@ -23,6 +23,7 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/coordinator"
 	"github.com/Dicklesworthstone/ntm/internal/resilience"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
+	"github.com/Dicklesworthstone/ntm/internal/worksource"
 )
 
 // ============================================================================
@@ -884,13 +885,26 @@ func reconcilePendingTerminalAssignment(ctx context.Context, store *assignment.A
 	if refreshed == nil {
 		return true, nil
 	}
-	if !assignment.SameAssignmentGeneration(current, refreshed) {
+	if !assignment.SameAssignmentOwner(current, refreshed) {
 		return false, nil
 	}
 	if refreshed.PendingTerminalStatus != desiredStatus || refreshed.PendingTerminalReason != desiredReason {
 		return terminalReconciliationAlreadyCompleted(refreshed, desiredStatus, desiredReason), nil
 	}
 	current = refreshed
+	if bound := current.ClosedCleanupProject(); bound != "" {
+		selected, err := resolveAssignProjectDir(ctx, session)
+		if err != nil {
+			return false, err
+		}
+		project, err := worksource.ResolveBeadsProjectDir(selected)
+		if err != nil {
+			return false, err
+		}
+		if project != bound {
+			return false, fmt.Errorf("terminal cleanup of %s belongs to project %q", current.BeadID, bound)
+		}
+	}
 	if current.ClearState == assignment.ClearStateReservationReleasing {
 		if _, err := releaseAssignmentLeases(ctx, session, current); err != nil {
 			if persistErr := store.RecordClearReleaseFailed(ctx, current.BeadID, err); persistErr != nil {
@@ -909,7 +923,7 @@ func reconcilePendingTerminalAssignment(ctx context.Context, store *assignment.A
 	}
 	if !current.TerminalClaimReleased {
 		if strings.TrimSpace(current.ClaimActor) != "" {
-			projectDir, err := resolveAssignProjectDir(ctx, session)
+			projectDir, err := clearReservationProject(ctx, session, current)
 			if err != nil {
 				claimErr := fmt.Errorf("resolve project for terminal Beads claim release: %w", err)
 				if persistErr := store.RecordClearReleaseFailed(ctx, current.BeadID, claimErr); persistErr != nil {

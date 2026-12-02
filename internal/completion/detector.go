@@ -444,7 +444,7 @@ func terminalReconciliationNeedsExternalCleanup(current *assignment.Assignment) 
 	if current == nil {
 		return false
 	}
-	return strings.TrimSpace(current.ClaimActor) != "" || current.ReservationRequired ||
+	return current.ClosedCleanupProject() != "" || strings.TrimSpace(current.ClaimActor) != "" || current.ReservationRequired ||
 		len(current.ReservationIDs) > 0 || len(current.ReservedPaths) > 0 ||
 		current.ReservationState == assignment.ReservationReserving || current.ReservationState == assignment.ReservationReserved ||
 		current.ReservationState == assignment.ReservationUnknown

@@ -1428,6 +1428,64 @@ func TestRunClearResumesClosedDispatchInOriginalProject(t *testing.T) {
 	}
 }
 
+func TestWatchResumesTerminalDispatchCleanupOnlyInOriginalProject(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
+	isolateSessionAgentStorage(t)
+	const session, bead = "watch-terminal-release", "ntm-finished"
+	project, _ := createAssignProjectRoot(t)
+	foreign, _ := createAssignProjectRoot(t)
+	for _, dir := range []string{project, foreign} {
+		if err := os.Mkdir(filepath.Join(dir, ".beads"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store := assignment.NewStore(session)
+	store.Assignments[bead] = &assignment.Assignment{
+		BeadID: bead, Status: assignment.StatusFailed, FailReason: "original failure",
+		AssignedAt: time.Now().UTC(), DispatchState: assignment.DispatchSending,
+		IdempotencyKey: "original", ClaimActor: "BlueLake/original", DispatchTarget: "%77", OccupancyKey: "%77",
+	}
+	if err := store.Save(); err != nil {
+		t.Fatal(err)
+	}
+	barrier, applied, err := store.BeginVerifiedClosedDispatchIfCurrent(t.Context(), store.Get(bead), project,
+		func(context.Context, string, string) (string, error) { return "closed", nil }, true)
+	if err != nil || !applied {
+		t.Fatalf("begin cleanup: applied=%t err=%v", applied, err)
+	}
+	previousRepo, previousClaim := assignRepoPath, releaseBeadClaimForAssignment
+	t.Cleanup(func() { assignRepoPath, releaseBeadClaimForAssignment = previousRepo, previousClaim })
+	claimCalls := 0
+	releaseBeadClaimForAssignment = func(_ context.Context, dir, id, actor string) (bool, error) {
+		claimCalls++
+		if dir != project || id != bead || actor != "BlueLake/original" {
+			t.Fatalf("unexpected claim release in %q for %q by %q", dir, id, actor)
+		}
+		return true, nil
+	}
+	assignRepoPath = foreign
+	if applied, err := reconcilePendingTerminalAssignment(t.Context(), store, session, barrier); err == nil || applied {
+		t.Fatalf("wrong project resumed cleanup: applied=%t err=%v", applied, err)
+	}
+	if err := store.LoadStrict(); err != nil {
+		t.Fatal(err)
+	}
+	if claimCalls != 0 || store.Get(bead).ClearState != assignment.ClearStateReservationReleasing {
+		t.Fatalf("wrong project changed cleanup: calls=%d row=%+v", claimCalls, store.Get(bead))
+	}
+
+	assignRepoPath = project
+	if applied, err := reconcilePendingTerminalAssignment(t.Context(), store, session, barrier); err != nil || !applied {
+		t.Fatalf("original project could not resume: applied=%t err=%v", applied, err)
+	}
+	if row := store.Get(bead); claimCalls != 1 || row.Status != assignment.StatusFailed || row.FailReason != "original failure" ||
+		row.ClearState != assignment.ClearStateNone || row.PendingCompletionEventID != "" {
+		t.Fatalf("unexpected terminal result: calls=%d row=%+v", claimCalls, row)
+	}
+}
+
 func TestRunClearSpecificBeads_TypedErrorCodesAndEmptyCSV(t *testing.T) {
 	if runIsolatedCLITest(t) {
 		return
