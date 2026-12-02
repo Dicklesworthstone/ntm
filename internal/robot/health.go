@@ -476,8 +476,9 @@ var healthErrorPatterns = []struct {
 
 // CheckAgentHealthWithActivity performs a comprehensive health check using activity detection.
 // pane.PID (#{pane_pid}) drives authoritative PID-based liveness checking; a
-// zero PID falls back to text-based detection. pane.Width is the real tmux
-// pane width for the width-adaptive gate scan (bd-eeifh); zero when unknown.
+// zero PID falls back to text-based detection. pane.Width and pane.Height
+// keep activity and error checks scoped to the same visible screen; zero
+// dimensions retain the classifiers' fallback windows.
 func CheckAgentHealthWithActivity(pane tmux.Pane, agentType string) (*HealthCheck, error) {
 	check := &HealthCheck{
 		PaneID:      pane.ID,
@@ -491,7 +492,7 @@ func CheckAgentHealthWithActivity(pane tmux.Pane, agentType string) (*HealthChec
 	check.ProcessCheck = checkProcess(pane)
 
 	// 2. Stall check - use activity detection for stall detection
-	check.StallCheck = checkStallWithActivity(pane.ID, agentType)
+	check.StallCheck = checkStallWithActivity(pane, agentType)
 
 	// 3. Error check - detect error patterns
 	generating := check.StallCheck.ActivityState == string(StateGenerating) && check.StallCheck.Velocity > 0
@@ -605,15 +606,19 @@ func checkProcess(pane tmux.Pane) *ProcessCheckResult {
 }
 
 // checkStallWithActivity uses the StateClassifier for stall detection
-func checkStallWithActivity(paneID string, agentType string) *StallCheckResult {
+func checkStallWithActivity(pane tmux.Pane, agentType string) *StallCheckResult {
 	result := &StallCheckResult{
 		Stalled:    false,
 		Confidence: 0.5,
 	}
 
-	// Create a classifier for this pane
-	classifier := NewStateClassifier(paneID, &ClassifierConfig{
+	// Use the same geometry as the error check. Otherwise a wrapped working
+	// marker can fall outside the activity window, or an off-screen rate
+	// limit can make a recovered pane look stalled (#403).
+	classifier := NewStateClassifier(pane.ID, &ClassifierConfig{
 		AgentType:      agentType,
+		PaneWidth:      pane.Width,
+		PaneHeight:     pane.Height,
 		StallThreshold: DefaultStallThreshold,
 	})
 

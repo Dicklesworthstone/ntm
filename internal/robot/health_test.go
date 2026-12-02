@@ -1,7 +1,11 @@
 package robot
 
 import (
+	"context"
+	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -968,6 +972,131 @@ func TestDiagnoseLiveRateLimitEvidence(t *testing.T) {
 			}
 			if tc.name == "provider error" && result.WaitSeconds != 45 {
 				t.Errorf("WaitSeconds=%d, want 45", result.WaitSeconds)
+			}
+		})
+	}
+}
+
+// Exercise diagnosis through the real health and activity checks. Testing only
+// classifyPaneErrors misses cases where the stall classifier interprets the
+// same rate-limit text as an error and recommends investigating a healthy pane.
+func TestDiagnoseHealthUsesPaneGeometry(t *testing.T) {
+	const banner = "Rate limit exceeded, retry in 45s"
+	// A queued multiline composer can put a working marker more than 16
+	// physical rows from the bottom of a narrow pane without scrolling it off
+	// screen. Its wrapped task text is not a provider refusal.
+	queuedRows := strings.Repeat("│ queued task detail │\n", 18)
+	for _, tc := range []struct {
+		name          string
+		agentType     tmux.AgentType
+		frame         string
+		width, height int
+		wantHealth    HealthState
+	}{
+		{
+			name: "Claude working", agentType: tmux.AgentClaude,
+			frame: banner + "\n✻ Simmering… (esc to interrupt · 12s)\n ❯\n",
+			width: 80, height: 24, wantHealth: HealthHealthy,
+		},
+		{
+			name: "Codex working", agentType: tmux.AgentCodex,
+			frame: banner + "\n• Working (esc to interrupt)\n›\n",
+			width: 80, height: 24, wantHealth: HealthHealthy,
+		},
+		{
+			name: "narrow Claude working", agentType: tmux.AgentClaude,
+			frame: "✻ Simmering…\n  (esc to interrupt · 12s)\n" + queuedRows + "Rate limit handling\n ❯\n",
+			width: 26, height: 40, wantHealth: HealthHealthy,
+		},
+		{
+			name: "narrow Codex working", agentType: tmux.AgentCodex,
+			frame: "• Working\n  (esc to interrupt)\n" + queuedRows + "Rate limit handling\n›\n",
+			width: 26, height: 40, wantHealth: HealthHealthy,
+		},
+		{
+			name: "Claude recovered on short screen", agentType: tmux.AgentClaude,
+			frame: banner + "\nCompleted the current task.\n ❯\n\n\n",
+			width: 80, height: 4, wantHealth: HealthHealthy,
+		},
+		{
+			name: "Codex recovered on short screen", agentType: tmux.AgentCodex,
+			frame: banner + "\nCompleted the current task.\n›\n\n\n",
+			width: 80, height: 4, wantHealth: HealthHealthy,
+		},
+		{
+			name: "Claude current rate limit", agentType: tmux.AgentClaude,
+			frame: banner + "\n ❯\n",
+			width: 80, height: 24, wantHealth: HealthRateLimited,
+		},
+		{
+			name: "Codex current rate limit", agentType: tmux.AgentCodex,
+			frame: banner + "\n›\n",
+			width: 80, height: 24, wantHealth: HealthRateLimited,
+		},
+		{
+			name: "current network failure", agentType: tmux.AgentClaude,
+			frame: "dial tcp: connection refused\n ❯\n",
+			width: 80, height: 24, wantHealth: HealthUnhealthy,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			previous := tmux.DefaultClient
+			t.Cleanup(func() { tmux.DefaultClient = previous })
+			client := tmux.NewClient("")
+			client.Binary = filepath.Join(t.TempDir(), "tmux")
+			// Only the terminal transport is stubbed; no classification result
+			// is injected. Preserve trailing blank rows like capture-pane does.
+			script := fmt.Sprintf("#!/bin/sh\ncase \"$1\" in\n  capture-pane) printf '%%s' %s ;;\n  *) exit 2 ;;\nesac\n", tmux.ShellQuote(tc.frame))
+			if err := os.WriteFile(client.Binary, []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			tmux.DefaultClient = client
+			pane := tmux.Pane{
+				ID: "%7", Index: 1, PID: os.Getpid(), Type: tc.agentType,
+				Width: tc.width, Height: tc.height,
+			}
+			var checked *HealthCheck
+			out, err := getDiagnoseWithDependencies(t.Context(), DiagnoseOptions{Session: "health-test", Pane: -1}, diagnoseDependencies{
+				sessionExists: func(context.Context, string) (bool, error) { return true, nil },
+				listPanes:     func(context.Context, string) ([]tmux.Pane, error) { return []tmux.Pane{pane}, nil },
+				projectKey:    func() (string, error) { return "", nil },
+				checkHealth: func(pane tmux.Pane, agentType string) (*HealthCheck, error) {
+					var err error
+					checked, err = CheckAgentHealthWithActivity(pane, agentType)
+					return checked, err
+				},
+			})
+			if err != nil || out == nil || !out.Success || checked == nil {
+				t.Fatalf("diagnosis=%+v health=%+v err=%v", out, checked, err)
+			}
+			if checked.StallCheck == nil || checked.StallCheck.ActivityState == "" {
+				t.Fatalf("activity check did not classify the pane: %+v", checked.StallCheck)
+			}
+			if checked.HealthState != tc.wantHealth {
+				t.Errorf("health=%s, want %s; stall=%+v errors=%+v", checked.HealthState, tc.wantHealth, checked.StallCheck, checked.ErrorCheck)
+			}
+			if checked.ErrorCheck.RateLimited != (tc.wantHealth == HealthRateLimited) {
+				t.Errorf("rate-limit evidence disagrees with live pane: %+v", checked.ErrorCheck)
+			}
+			if out.Summary.TotalPanes != 1 {
+				t.Fatalf("diagnosis skipped pane: %+v", out.Summary)
+			}
+			switch tc.wantHealth {
+			case HealthHealthy:
+				if out.OverallHealth != "healthy" || out.Summary.Healthy != 1 || len(out.Recommendations) != 0 || out.AutoFixAvail {
+					t.Errorf("healthy pane received a false diagnosis: %+v", out)
+				}
+			case HealthRateLimited:
+				if checked.ErrorCheck.WaitSeconds != 45 || out.Summary.RateLimited != 1 ||
+					len(out.Recommendations) != 1 || out.Recommendations[0].Status != "rate_limited" ||
+					out.Recommendations[0].Action != "wait" {
+					t.Errorf("current provider refusal lost its wait recommendation: health=%+v diagnosis=%+v", checked.ErrorCheck, out)
+				}
+			case HealthUnhealthy:
+				if out.Summary.Unresponsive != 1 || out.Summary.RateLimited != 0 ||
+					len(out.Recommendations) != 1 || out.Recommendations[0].Status != "unresponsive" {
+					t.Errorf("non-rate-limit failure lost its diagnosis: %+v", out)
+				}
 			}
 		})
 	}
