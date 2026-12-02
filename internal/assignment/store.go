@@ -34,9 +34,9 @@ const (
 	// assignmentsDirName is the directory name for assignment storage
 	assignmentsDirName = "assignments"
 	fileExtension      = ".json"
-	// Version 10 makes older executables reject the continuation barrier rather
-	// than silently ignore it and release a still-owned assignment.
-	assignmentStoreVersion = 10
+	// Version 11 fences older executables out of project-bound cleanup. They
+	// cannot safely resume it or recognize a previously recorded terminal event.
+	assignmentStoreVersion = 11
 
 	// assignmentStoreGenerationVersion is the first schema version whose
 	// snapshots carry a monotonic persistence generation. The generation makes
@@ -140,6 +140,8 @@ type Assignment struct {
 	PendingTerminalStatus    AssignmentStatus     `json:"pending_terminal_status,omitempty"`
 	PendingTerminalReason    string               `json:"pending_terminal_reason,omitempty"`
 	TerminalClaimReleased    bool                 `json:"terminal_claim_released,omitempty"`
+	TerminalCleanupProject   string               `json:"terminal_cleanup_project,omitempty"` // Project verified for cleanup of an already-terminal generation.
+	TerminalDispatchRetired  bool                 `json:"terminal_dispatch_retired,omitempty"` // This generation's original terminal outcome has already been recorded.
 	PendingCompletionEventID string               `json:"pending_completion_event_id,omitempty"`
 	CompletionDetectedAt     *time.Time           `json:"completion_detected_at,omitempty"`
 	CompletionConsumerToken  string               `json:"completion_consumer_token,omitempty"`
@@ -520,6 +522,12 @@ func (s *AssignmentStore) saveLocked() error {
 		if durable.HasPendingPaneContinuation() && changed && s.continuationWrites[beadID] != durable.PaneContinuation.Token {
 			s.applySnapshotLocked(latestSnapshot)
 			return &PersistenceError{Operation: "save", Path: s.path, Cause: fmt.Errorf("%w: %s", ErrPaneContinuationPending, beadID)}
+		}
+		if changed && durable != nil && durable.TerminalCleanupProject != "" && (!SameAssignmentOwner(local, durable) || local.Status != durable.Status) {
+			// A legacy status writer can retry failed work without taking the
+			// bead lock. Keep this generation terminal until cleanup finishes.
+			s.applySnapshotLocked(latestSnapshot)
+			return &PersistenceError{Operation: "save", Path: s.path, Cause: &ConcurrentMutationError{BeadID: beadID, Operation: "change terminal assignment during cleanup"}}
 		}
 		if changed && s.baseline[beadID] != nil && !sameAssignmentPhysicalOwner(s.baseline[beadID], durable) {
 			s.applySnapshotLocked(latestSnapshot)
@@ -1225,14 +1233,25 @@ func (s *AssignmentStore) ListByStatus(status AssignmentStatus) []*Assignment {
 	return result
 }
 
-// ListActive returns all assignments that are assigned or working
+// ListActive returns active assignments and assignments already being cleared.
 func (s *AssignmentStore) ListActive() []*Assignment {
+	return s.listActive(false)
+}
+
+// ListForTerminalReconciliation also includes finished assignments that still
+// occupy a target because their final dispatch outcome was never recorded.
+func (s *AssignmentStore) ListForTerminalReconciliation() []*Assignment {
+	return s.listActive(true)
+}
+
+func (s *AssignmentStore) listActive(includeTerminalSending bool) []*Assignment {
 	s.mutex.RLock()
 	defer s.mutex.RUnlock()
 
 	var result []*Assignment
 	for _, a := range s.Assignments {
-		if a.ClearState != ClearStateNone || a.Status == StatusClaiming || a.Status == StatusClaimed || a.Status == StatusAssigned || a.Status == StatusWorking {
+		terminalSending := includeTerminalSending && a.DispatchState == DispatchSending && (a.Status == StatusCompleted || a.Status == StatusFailed)
+		if terminalSending || a.ClearState != ClearStateNone || a.Status == StatusClaiming || a.Status == StatusClaimed || a.Status == StatusAssigned || a.Status == StatusWorking {
 			result = append(result, cloneAssignment(a))
 		}
 	}
@@ -1341,15 +1360,20 @@ func (s *AssignmentStore) BeginTerminalReconciliationWithCompletionEventIfCurren
 type terminalReconciliationOptions struct {
 	completionEvent bool
 	trackerClosed   bool
+	cleanupProject  string
 }
 
 // ClosedBeadOutcome maps tracker closure to the ledger outcome. A claim
 // alone does not establish that an interrupted assignment reached its agent.
 func (a *Assignment) ClosedBeadOutcome() (AssignmentStatus, string) {
-	if a.Status == StatusAssigned || a.Status == StatusWorking {
+	switch a.Status {
+	case StatusAssigned, StatusWorking, StatusCompleted:
 		return StatusCompleted, ""
+	case StatusFailed:
+		return StatusFailed, a.FailReason
+	default:
+		return StatusFailed, "tracker closed before assignment delivery completed"
 	}
-	return StatusFailed, "tracker closed before assignment delivery completed"
 }
 
 // BeginClosedBeadReconciliationIfCurrent retires an ambiguous send only after
@@ -1361,6 +1385,27 @@ func (s *AssignmentStore) BeginClosedBeadReconciliationIfCurrent(ctx context.Con
 	}
 	status, reason := observed.ClosedBeadOutcome()
 	return s.beginTerminalReconciliationIfCurrent(ctx, observed, status, reason, terminalReconciliationOptions{completionEvent: createCompletionEvent, trackerClosed: true})
+}
+
+// BeginTerminalDispatchCleanupIfCurrent releases ownership left by a send
+// that raced a local terminal transition, retaining the original outcome.
+func (s *AssignmentStore) BeginTerminalDispatchCleanupIfCurrent(ctx context.Context, observed *Assignment, projectDir string, readStatus func(context.Context, string, string) (string, error)) (*Assignment, bool, error) {
+	if observed == nil || observed.DispatchState != DispatchSending || (observed.Status != StatusFailed && observed.Status != StatusCompleted) || readStatus == nil {
+		return nil, false, errors.New("terminal dispatch cleanup requires a finished sending assignment and a tracker lookup")
+	}
+	project, err := worksource.ResolveBeadsProjectDir(projectDir)
+	if err != nil {
+		return nil, false, err
+	}
+	status, err := readStatus(ctx, project, observed.BeadID)
+	if err != nil {
+		return nil, false, fmt.Errorf("read %s status: %w", observed.BeadID, err)
+	}
+	if !strings.EqualFold(strings.TrimSpace(status), "closed") {
+		return nil, false, nil
+	}
+	terminal, reason := observed.ClosedBeadOutcome()
+	return s.beginTerminalReconciliationIfCurrent(ctx, observed, terminal, reason, terminalReconciliationOptions{trackerClosed: true, cleanupProject: project})
 }
 
 func (s *AssignmentStore) beginTerminalReconciliationIfCurrent(ctx context.Context, observed *Assignment, terminalStatus AssignmentStatus, reason string, opts terminalReconciliationOptions) (*Assignment, bool, error) {
@@ -1402,7 +1447,7 @@ func (s *AssignmentStore) beginTerminalReconciliationIfCurrent(ctx context.Conte
 		return nil, false, fmt.Errorf("%w: cannot retire %s while dispatch outcome is unknown", ErrDispatchOutcomeUnknown, observed.BeadID)
 	}
 	ensureCompletionEvent := func() (bool, error) {
-		if !opts.completionEvent || strings.TrimSpace(current.PendingCompletionEventID) != "" {
+		if !opts.completionEvent || current.TerminalCleanupProject != "" || strings.TrimSpace(current.PendingCompletionEventID) != "" {
 			return true, nil
 		}
 		detectedAt := time.Now().UTC()
@@ -1428,6 +1473,9 @@ func (s *AssignmentStore) beginTerminalReconciliationIfCurrent(ctx context.Conte
 	}
 	if current.ClearState != ClearStateNone {
 		if current.PendingTerminalStatus == terminalStatus && current.PendingTerminalReason == reason {
+			if current.TerminalCleanupProject != "" && current.Status != terminalStatus {
+				return nil, false, fmt.Errorf("%w: %s changed from terminal status %s during cleanup", ErrAssignmentStatusMismatch, observed.BeadID, terminalStatus)
+			}
 			if persisted, err := ensureCompletionEvent(); err != nil || !persisted {
 				return nil, false, err
 			}
@@ -1436,6 +1484,11 @@ func (s *AssignmentStore) beginTerminalReconciliationIfCurrent(ctx context.Conte
 		return nil, false, nil
 	}
 	if !opts.trackerClosed && opts.completionEvent && current.Status == terminalStatus {
+		if current.TerminalDispatchRetired {
+			// A stale detector can request an outbox entry after cleanup. The
+			// original terminal transition still owns this generation's event.
+			return nil, false, nil
+		}
 		if terminalStatus == StatusFailed && current.FailReason != reason {
 			return nil, false, nil
 		}
@@ -1444,7 +1497,10 @@ func (s *AssignmentStore) beginTerminalReconciliationIfCurrent(ctx context.Conte
 		}
 		return cloneAssignment(current), true, nil
 	}
-	if current.Status != StatusClaiming && current.Status != StatusClaimed && current.Status != StatusAssigned && current.Status != StatusWorking {
+	// An already-terminal generation can still own a pane through its send
+	// barrier. Only verified tracker closure can release that ownership.
+	cleanupOnly := opts.cleanupProject != "" && current.Status == terminalStatus
+	if !cleanupOnly && current.Status != StatusClaiming && current.Status != StatusClaimed && current.Status != StatusAssigned && current.Status != StatusWorking {
 		return nil, false, nil
 	}
 
@@ -1455,6 +1511,7 @@ func (s *AssignmentStore) beginTerminalReconciliationIfCurrent(ctx context.Conte
 	current.ClearError = ""
 	current.PendingTerminalStatus = terminalStatus
 	current.PendingTerminalReason = reason
+	current.TerminalCleanupProject = opts.cleanupProject
 	if opts.trackerClosed {
 		// Replace the send barrier only in the same save that fences all
 		// retries behind terminal reconciliation. Never invent a receipt.
@@ -1462,13 +1519,15 @@ func (s *AssignmentStore) beginTerminalReconciliationIfCurrent(ctx context.Conte
 		current.recordClosedDispatchEvidence(startedAt)
 	}
 	current.TerminalClaimReleased = false
-	current.PendingCompletionEventID = ""
-	current.CompletionDetectedAt = nil
-	current.CompletionConsumerToken = ""
-	current.CompletionLeaseExpiresAt = nil
-	if opts.completionEvent {
-		current.PendingCompletionEventID = terminalCompletionEventID(current, terminalStatus)
-		current.CompletionDetectedAt = cloneTimePtr(&startedAt)
+	if !cleanupOnly {
+		current.PendingCompletionEventID = ""
+		current.CompletionDetectedAt = nil
+		current.CompletionConsumerToken = ""
+		current.CompletionLeaseExpiresAt = nil
+		if opts.completionEvent {
+			current.PendingCompletionEventID = terminalCompletionEventID(current, terminalStatus)
+			current.CompletionDetectedAt = cloneTimePtr(&startedAt)
+		}
 	}
 	if s.replace == nil {
 		s.replace = make(map[string]struct{})
@@ -1836,7 +1895,11 @@ func (s *AssignmentStore) CompleteTerminalReconciliation(ctx context.Context, be
 		return fmt.Errorf("%w: cannot retire %s while dispatch outcome is unknown", ErrDispatchOutcomeUnknown, beadID)
 	}
 
-	now := time.Now().UTC()
+	cleanupOnly := assignment.TerminalCleanupProject != ""
+	if cleanupOnly && assignment.Status != terminalStatus {
+		s.mutex.Unlock()
+		return fmt.Errorf("%w: %s changed from terminal status %s during cleanup", ErrAssignmentStatusMismatch, beadID, terminalStatus)
+	}
 	assignment.Status = terminalStatus
 	assignment.ReservationState = ReservationReleased
 	assignment.ReservationCompleted = false
@@ -1852,15 +1915,22 @@ func (s *AssignmentStore) CompleteTerminalReconciliation(ctx context.Context, be
 	assignment.PendingTerminalStatus = ""
 	assignment.PendingTerminalReason = ""
 	assignment.TerminalClaimReleased = false
-	assignment.CompletedAt = nil
-	assignment.FailedAt = nil
-	assignment.FailReason = ""
-	assignment.FailureReason = ""
-	if terminalStatus == StatusCompleted {
-		assignment.CompletedAt = &now
-	} else {
-		assignment.FailedAt = &now
-		assignment.FailReason = reason
+	if cleanupOnly {
+		assignment.TerminalDispatchRetired = true
+	}
+	assignment.TerminalCleanupProject = ""
+	if !cleanupOnly {
+		now := time.Now().UTC()
+		assignment.CompletedAt = nil
+		assignment.FailedAt = nil
+		assignment.FailReason = ""
+		assignment.FailureReason = ""
+		if terminalStatus == StatusCompleted {
+			assignment.CompletedAt = &now
+		} else {
+			assignment.FailedAt = &now
+			assignment.FailReason = reason
+		}
 	}
 	if err := s.saveLocked(); err != nil {
 		s.mutex.Unlock()
@@ -1869,7 +1939,9 @@ func (s *AssignmentStore) CompleteTerminalReconciliation(ctx context.Context, be
 	cloned := cloneAssignment(assignment)
 	s.mutex.Unlock()
 
-	emitAssignmentStatusEvent(s.SessionName, cloned, terminalStatus, reason)
+	if !cleanupOnly {
+		emitAssignmentStatusEvent(s.SessionName, cloned, terminalStatus, reason)
+	}
 	return nil
 }
 

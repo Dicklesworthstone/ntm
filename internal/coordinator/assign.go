@@ -22,6 +22,7 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/robot"
 	"github.com/Dicklesworthstone/ntm/internal/status"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
+	"github.com/Dicklesworthstone/ntm/internal/worksource"
 )
 
 // ScoreConfig controls how work assignments are scored.
@@ -949,7 +950,7 @@ func (c *SessionCoordinator) reconcileTerminalAssignments(ctx context.Context, s
 		return errors.New("assignment store is not configured")
 	}
 	var reconcileErrors []error
-	for _, active := range store.ListActive() {
+	for _, active := range store.ListForTerminalReconciliation() {
 		if err := ctx.Err(); err != nil {
 			reconcileErrors = append(reconcileErrors, err)
 			break
@@ -974,9 +975,18 @@ func (c *SessionCoordinator) reconcileTerminalAssignments(ctx context.Context, s
 	return errors.Join(reconcileErrors...)
 }
 
+func (c *SessionCoordinator) readExactTrackerStatus(ctx context.Context, project, beadID string) (string, error) {
+	if c.workItemStatusFn == nil {
+		return bv.GetBeadStatusForMutation(ctx, project, beadID)
+	}
+	return bv.ReadForMutationContext(ctx, project, func() (string, error) {
+		return c.workItemStatusFn(ctx, beadID)
+	})
+}
+
 func (c *SessionCoordinator) readTerminalTrackerStatus(ctx context.Context, beadID string, verifyIdentity bool) (string, error) {
-	if verifyIdentity && c.workItemStatusFn == nil {
-		return bv.GetBeadStatusForMutation(ctx, c.projectKey, beadID)
+	if verifyIdentity {
+		return c.readExactTrackerStatus(ctx, c.projectKey, beadID)
 	}
 	return bv.ReadForMutationContext(ctx, c.projectKey, func() (string, error) {
 		if c.workItemStatusFn != nil {
@@ -1006,20 +1016,19 @@ func (c *SessionCoordinator) reconcileTrackerAssignment(ctx context.Context, sto
 		if current.HasPendingClosedBeadClear() {
 			// Older ledgers can have leases discoverable only from the work
 			// item. Leave that phase to the CLI's legacy reservation lookup.
-			if current.ClearState == assignmentstore.ClearStateReservationReleasing && current.ReservationState != assignmentstore.ReservationReleased &&
-				len(current.ReservationIDs) == 0 && len(current.ReservedPaths) == 0 {
-				knownAtomicScope := current.IdempotencyKey != "" && (!current.ReservationRequired ||
-					current.ReservationState == assignmentstore.ReservationFailed ||
-					(current.ReservationState == assignmentstore.ReservationPending && current.ReservationAttempts == 0) ||
-					assignmentstore.ReservationOutcomeNeedsReconciliation(current))
-				if !knownAtomicScope {
-					return nil, false, nil
-				}
+			if current.ClearState == assignmentstore.ClearStateReservationReleasing && !coordinatorReservationScopeKnown(current) {
+				return nil, false, nil
 			}
 			// A clear removes the exact row and increments its clear generation.
 			// Keep that original operation when maintenance takes over.
 			barrier, err := store.BeginClearForClosedBeadIfCurrent(ctx, current, time.Now().UTC(), c.projectKey, bv.GetBeadStatusForMutation)
 			return barrier, err == nil, err
+		}
+		if current.DispatchState == assignmentstore.DispatchSending && (current.Status == assignmentstore.StatusFailed || current.Status == assignmentstore.StatusCompleted) {
+			if current.PendingCompletionEventID != "" || !coordinatorReservationScopeKnown(current) {
+				return nil, false, nil
+			}
+			return store.BeginTerminalDispatchCleanupIfCurrent(ctx, current, c.projectKey, c.readExactTrackerStatus)
 		}
 		if trackerStatus == "" || current.DispatchState == assignmentstore.DispatchSending {
 			// Verify the exact work item under its cleanup lock. A status read
@@ -1077,11 +1086,21 @@ func (c *SessionCoordinator) reconcileTerminalAssignmentWith(ctx context.Context
 	if !assignmentstore.SameAssignmentOwner(observed, current) {
 		return false, nil
 	}
-	if current.ClearState == assignmentstore.ClearStateNone && (current.Status == assignmentstore.StatusCompleted || current.Status == assignmentstore.StatusFailed) {
+	if current.ClearState == assignmentstore.ClearStateNone && current.DispatchState != assignmentstore.DispatchSending &&
+		(current.Status == assignmentstore.StatusCompleted || current.Status == assignmentstore.StatusFailed) {
 		// A competing watcher may already have consumed and acknowledged the
 		// completion. Its cleared outbox is not proof an event was never made;
 		// do not resurrect one from an older active assignment observation.
 		return false, nil
+	}
+	if current.TerminalCleanupProject != "" {
+		project, err := worksource.ResolveBeadsProjectDir(c.projectKey)
+		if err != nil {
+			return false, err
+		}
+		if project != current.TerminalCleanupProject {
+			return false, fmt.Errorf("terminal cleanup of %s belongs to project %q", current.BeadID, current.TerminalCleanupProject)
+		}
 	}
 	var barrier *assignmentstore.Assignment
 	var applied bool
@@ -1142,7 +1161,18 @@ func (c *SessionCoordinator) reconcileTerminalAssignmentWith(ctx context.Context
 	return true, nil
 }
 
+func coordinatorReservationScopeKnown(current *assignmentstore.Assignment) bool {
+	if current.ReservationState == assignmentstore.ReservationReleased || len(current.ReservationIDs) > 0 || len(current.ReservedPaths) > 0 {
+		return true
+	}
+	return current.IdempotencyKey != "" && (!current.ReservationRequired || current.ReservationState == assignmentstore.ReservationFailed ||
+		(current.ReservationState == assignmentstore.ReservationPending && current.ReservationAttempts == 0) || assignmentstore.ReservationOutcomeNeedsReconciliation(current))
+}
+
 func (c *SessionCoordinator) assignmentCleanupProject(current *assignmentstore.Assignment) string {
+	if current.TerminalCleanupProject != "" {
+		return current.TerminalCleanupProject
+	}
 	if current.HasPendingClosedBeadClear() && current.ClosedBeadClearProject != "" {
 		return current.ClosedBeadClearProject
 	}
@@ -1158,7 +1188,7 @@ func (c *SessionCoordinator) releaseTerminalAssignmentReservations(ctx context.C
 	}
 
 	lease := coordinatorLeaseFromAssignment(current)
-	if current.HasPendingClosedBeadClear() && current.IdempotencyKey == "" {
+	if (current.HasPendingClosedBeadClear() || current.TerminalCleanupProject != "") && current.IdempotencyKey == "" {
 		if current.ReservationState == assignmentstore.ReservationReleased {
 			return nil
 		}

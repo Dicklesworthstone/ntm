@@ -2708,6 +2708,47 @@ func TestWatchLoopShouldStopRequiresVerifiedEmptySnapshot(t *testing.T) {
 	}
 }
 
+func TestWatchLoopShouldStopWaitsForTerminalDispatchMaintenance(t *testing.T) {
+	isolateSourceChangeWatchTests(t)
+	previousActionable, previousIdle := getActionableRecommendationsForWatch, getIdleAgentsForWatchStop
+	t.Cleanup(func() {
+		getActionableRecommendationsForWatch, getIdleAgentsForWatchStop = previousActionable, previousIdle
+	})
+	getActionableRecommendationsForWatch = func(context.Context, string, int) ([]bv.TriageRecommendation, error) {
+		return nil, nil
+	}
+	getIdleAgentsForWatchStop = func(context.Context, string, string, bool) ([]assignAgentInfo, error) {
+		return nil, nil
+	}
+	loop := newSourceChangeTestWatchLoop(t)
+	const beadID = "ntm-terminal-send"
+	loop.store.Assignments[beadID] = &assignment.Assignment{
+		BeadID: beadID, Status: assignment.StatusFailed, DispatchState: assignment.DispatchSending,
+		DispatchTarget: "%77", OccupancyKey: "%77", AssignedAt: time.Now().UTC(),
+		ClaimState: assignment.ClaimClaimed, ClaimActor: "BlueLake/interrupted", IdempotencyKey: "interrupted",
+		ReservationRequired: true, ReservationState: assignment.ReservationReserved,
+		ReservationIDs: []int{81}, ReservedPaths: []string{"internal/cli/assign.go"},
+	}
+	if err := loop.store.Save(); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name                          string
+		reserveFiles, dryRun, canStop bool
+	}{
+		{"maintenance enabled", true, false, false},
+		{"dry run", true, true, true},
+		{"file reservations disabled", false, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			loop.opts.ReserveFiles, loop.opts.DryRun = tc.reserveFiles, tc.dryRun
+			if stop, err := loop.shouldStop(t.Context()); err != nil || stop != tc.canStop {
+				t.Fatalf("shouldStop = %v, %v; want %v, nil", stop, err, tc.canStop)
+			}
+		})
+	}
+}
+
 func TestWatchLoopShouldStopNeverTreatsCancellationAsCompletion(t *testing.T) {
 	isolateSourceChangeWatchTests(t)
 	previousActionable, previousIdle := getActionableRecommendationsForWatch, getIdleAgentsForWatchStop

@@ -3044,6 +3044,174 @@ func TestMaintainAssignmentsRecoversClosedBeadWithUnknownDispatch(t *testing.T) 
 	}
 }
 
+func TestMaintainAssignmentsReleasesClosedSendingBeadAfterLocalTerminalTransition(t *testing.T) {
+	t.Parallel()
+	for _, terminal := range []assignmentstore.AssignmentStatus{assignmentstore.StatusFailed, assignmentstore.StatusCompleted} {
+		t.Run(string(terminal), func(t *testing.T) {
+			t.Parallel()
+			c, store, client := newAssignmentHeartbeatTestCoordinator(t)
+			c.WithCompletionEvents()
+			if err := os.Mkdir(filepath.Join(c.projectKey, ".beads"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			project, err := filepath.EvalSymlinks(c.projectKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			const beadID = "ntm-heartbeat"
+			row := store.Assignments[beadID]
+			row.Status, row.DispatchState = assignmentstore.StatusClaimed, assignmentstore.DispatchSending
+			row.DispatchAttempts = 1
+			if err := store.Save(); err != nil {
+				t.Fatal(err)
+			}
+			if terminal == assignmentstore.StatusFailed {
+				if err := store.MarkFailed(beadID, "original failure"); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := store.UpdateStatus(beadID, assignmentstore.StatusAssigned); err != nil {
+					t.Fatal(err)
+				}
+				if err := store.MarkCompleted(beadID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := store.Get(beadID)
+			if len(store.ListActive()) != 0 {
+				t.Fatal("terminal send was exposed to ordinary dispatch recovery")
+			}
+			trackerStatus := "in_progress"
+			c.workItemStatusFn = func(context.Context, string) (string, error) { return trackerStatus, nil }
+			claims := 0
+			interrupted := errors.New("claim release interrupted")
+			c.releaseWorkItemClaimFn = func(_ context.Context, key, id, actor string) (bool, error) {
+				if id != beadID || key != project || actor != before.ClaimActor {
+					t.Fatalf("unexpected claim release: project=%q id=%q actor=%q", key, id, actor)
+				}
+				claims++
+				if claims == 1 {
+					return false, interrupted
+				}
+				return true, nil
+			}
+			for _, status := range []string{"in_progress", "tombstone"} {
+				trackerStatus = status
+				if err := c.MaintainAssignments(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				if err := store.LoadStrict(); err != nil {
+					t.Fatal(err)
+				}
+				if !reflect.DeepEqual(before, store.Get(beadID)) || len(client.releaseIDs) != 0 || claims != 0 {
+					t.Fatalf("maintenance released a sending bead with tracker status %q", status)
+				}
+			}
+
+			trackerStatus = "closed"
+			if terminal == assignmentstore.StatusCompleted {
+				// A legacy record without lease handles can still have external
+				// reservations. Only the CLI can discover their full scope.
+				row := store.Assignments[beadID]
+				row.IdempotencyKey, row.ReservationIDs, row.ReservedPaths = "", nil, nil
+				if err := store.Save(); err != nil {
+					t.Fatal(err)
+				}
+				if err := c.MaintainAssignments(t.Context()); err != nil || claims != 0 || len(client.releaseIDs) != 0 {
+					t.Fatalf("legacy reservations were retired without proof: err=%v releases=%v claims=%d", err, client.releaseIDs, claims)
+				}
+				if err := store.LoadStrict(); err != nil {
+					t.Fatal(err)
+				}
+				if got := store.Get(beadID); got.DispatchState != assignmentstore.DispatchSending || got.ClearState != assignmentstore.ClearStateNone {
+					t.Fatalf("unproven legacy scope lost its send barrier: %+v", got)
+				}
+				store.Assignments[beadID] = before
+				if err := store.Save(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if terminal == assignmentstore.StatusFailed {
+				// An outbox entry from the original transition belongs to its
+				// consumer, even while the send barrier still occupies the pane.
+				const eventID, consumer = "original-failure-event", "watch"
+				detected := time.Now().UTC()
+				row := store.Assignments[beadID]
+				row.PendingCompletionEventID, row.CompletionDetectedAt = eventID, &detected
+				if err := store.Save(); err != nil {
+					t.Fatal(err)
+				}
+				if err := c.MaintainAssignments(t.Context()); err != nil || claims != 0 || len(client.releaseIDs) != 0 {
+					t.Fatalf("maintenance crossed the unacknowledged event: err=%v releases=%v claims=%d", err, client.releaseIDs, claims)
+				}
+				if _, claimed, err := store.ClaimPendingCompletionEvent(t.Context(), beadID, eventID, consumer, time.Minute); err != nil || !claimed {
+					t.Fatalf("claim original completion event: claimed=%v err=%v", claimed, err)
+				}
+				if acked, err := store.AcknowledgeCompletionEvent(t.Context(), beadID, eventID, consumer); err != nil || !acked {
+					t.Fatalf("acknowledge original completion event: acked=%v err=%v", acked, err)
+				}
+				before = store.Get(beadID)
+			}
+			stale, err := assignmentstore.LoadStoreStrict(c.session)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := c.MaintainAssignments(t.Context()); !errors.Is(err, interrupted) {
+				t.Fatalf("expected interrupted claim release, got %v", err)
+			}
+			if err := store.LoadStrict(); err != nil {
+				t.Fatal(err)
+			}
+			if checkpoint := store.Get(beadID); checkpoint.TerminalCleanupProject != project || checkpoint.PendingTerminalStatus != terminal ||
+				checkpoint.PendingCompletionEventID != "" || checkpoint.ClearState != assignmentstore.ClearStateLeasesReleased {
+				t.Fatalf("cleanup lost the original terminal outcome checkpoint: %+v", checkpoint)
+			}
+			if terminal == assignmentstore.StatusFailed {
+				var conflict *assignmentstore.ConcurrentMutationError
+				if err := stale.UpdateStatus(beadID, assignmentstore.StatusAssigned); !errors.As(err, &conflict) {
+					t.Fatalf("stale retry advanced the terminal generation during cleanup: %v", err)
+				}
+			}
+			other := t.TempDir()
+			if err := os.Mkdir(filepath.Join(other, ".beads"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			originalProject := c.projectKey
+			c.projectKey = other
+			if err := c.reconcileTerminalAssignments(t.Context(), store); err == nil || claims != 1 || len(client.releaseIDs) != 1 {
+				t.Fatalf("another project resumed the checkpoint: err=%v releases=%v claims=%d", err, client.releaseIDs, claims)
+			}
+			c.projectKey = originalProject
+			c.workItemStatusFn = func(context.Context, string) (string, error) {
+				t.Fatal("durable terminal cleanup retried tracker lookup")
+				return "", nil
+			}
+			if err := c.MaintainAssignments(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.LoadStrict(); err != nil {
+				t.Fatal(err)
+			}
+			after := store.Get(beadID)
+			if after.Status != before.Status || !reflect.DeepEqual(after.FailedAt, before.FailedAt) ||
+				!reflect.DeepEqual(after.CompletedAt, before.CompletedAt) || after.FailReason != before.FailReason ||
+				after.FailureReason != before.FailureReason || after.PendingCompletionEventID != "" ||
+				!reflect.DeepEqual(after.CompletionDetectedAt, before.CompletionDetectedAt) || len(store.ListPendingCompletionEvents()) != 0 {
+				t.Fatalf("cleanup rewrote or reannounced a terminal outcome: before=%+v after=%+v", before, after)
+			}
+			if after.DispatchState == assignmentstore.DispatchSending || after.DispatchAttempts != before.DispatchAttempts ||
+				after.DispatchReceiptID != before.DispatchReceiptID || !after.TerminalDispatchRetired || after.TerminalCleanupProject != "" || after.ClearState != assignmentstore.ClearStateNone ||
+				len(store.ListForTerminalReconciliation()) != 0 || len(after.ReservationIDs) != 0 ||
+				!reflect.DeepEqual(client.releaseIDs, [][]int{before.ReservationIDs}) || claims != 2 {
+				t.Fatalf("cleanup retained occupancy or repeated external effects: %+v releases=%v claims=%d", after, client.releaseIDs, claims)
+			}
+			if _, applied, err := store.BeginTerminalReconciliationWithCompletionEventIfCurrent(t.Context(), before, terminal, before.FailReason); err != nil || applied || len(store.ListPendingCompletionEvents()) != 0 {
+				t.Fatalf("stale completion detector reannounced this generation: applied=%v err=%v", applied, err)
+			}
+		})
+	}
+}
+
 func TestAssignWorkReleasesTerminalLeaseBeforePaneReuse(t *testing.T) {
 	t.Parallel()
 	session := testSessionName(t, "coordinator-terminal-lease-release")

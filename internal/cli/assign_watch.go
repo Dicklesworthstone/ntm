@@ -1126,7 +1126,7 @@ func (w *WatchLoop) Run(ctx context.Context) error {
 	}
 
 	var maintainer assignWatchMaintainer
-	if w.opts != nil && w.opts.ReserveFiles && !w.opts.DryRun {
+	if w.assignmentMaintenanceEnabled() {
 		claim, claimErr := resilience.ClaimSessionCoordinator(ctx, w.session)
 		if claimErr != nil {
 			return fmt.Errorf("claim session coordination for assignment maintenance: %w", claimErr)
@@ -1321,6 +1321,10 @@ func (w *WatchLoop) Run(ctx context.Context) error {
 			return nil
 		}
 	}
+}
+
+func (w *WatchLoop) assignmentMaintenanceEnabled() bool {
+	return w.opts != nil && w.opts.ReserveFiles && !w.opts.DryRun
 }
 
 func (w *WatchLoop) assignmentMaintenanceTimeout() time.Duration {
@@ -1622,8 +1626,13 @@ func (w *WatchLoop) shouldStop(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("read assignment ledger before stopping watch: %w", err)
 	}
-	active := store.ListActive()
-	if len(active) > 0 {
+	listUnfinished := store.ListActive
+	if w.assignmentMaintenanceEnabled() {
+		// Maintenance can still release claims and leases for locally terminal
+		// assignments whose dispatch outcome was never recorded.
+		listUnfinished = store.ListForTerminalReconciliation
+	}
+	if len(listUnfinished()) > 0 {
 		return false, nil
 	}
 	if len(store.ListPendingCompletionEvents()) > 0 {
