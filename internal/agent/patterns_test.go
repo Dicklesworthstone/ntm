@@ -577,6 +577,41 @@ func TestAllPatternsCompile(t *testing.T) {
 	}
 }
 
+func TestClaudeLSPRecommendationOwnsCurrentInput(t *testing.T) {
+	const modal = "Install this LSP plugin?\n1. Yes, install\n2. Not now\n3. Never for this plugin\n4. Disable all LSP recommendations"
+	for _, tc := range []struct {
+		name     string
+		output   string
+		wantTurn ClaudeTurnState
+		wantIdle bool
+	}{
+		{"live menu", modal, ClaudeTurnUnknown, false},
+		{"stale spinner and composer", "✻ Working… (esc to interrupt)\n❯\n" + modal, ClaudeTurnUnknown, false},
+		{"stale completion", "✻ Cooked for 2s\n❯\n" + modal, ClaudeTurnUnknown, false},
+		{"stale tool error", "⎿ Error: previous tool failed\n❯\n" + modal, ClaudeTurnUnknown, false},
+		{"resumed turn", modal + "\n✻ Working… (esc to interrupt)\n❯", ClaudeTurnWorking, false},
+		{"dismissed menu", modal + "\n✻ Cooked for 2s\n❯", ClaudeTurnEnded, true},
+		{"new composer", modal + "\n❯", ClaudeTurnUnknown, true},
+		{"ordinary mention during work", "The menu asks Install this LSP plugin?\n✻ Working… (esc to interrupt)\n❯", ClaudeTurnWorking, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := DetectClaudeTurnState(tc.output, 80); got != tc.wantTurn {
+				t.Fatalf("DetectClaudeTurnState = %v, want %v", got, tc.wantTurn)
+			}
+			working := ClaudeActivelyWorking(tc.output, 80)
+			if working != (tc.wantTurn == ClaudeTurnWorking) {
+				t.Fatalf("ClaudeActivelyWorking = %v, want turn %v", working, tc.wantTurn)
+			}
+			// The idle helper is only valid after foreground work is ruled out.
+			if !working {
+				if got := ClaudeIdlePromptShowing(tc.output); got != tc.wantIdle {
+					t.Errorf("ClaudeIdlePromptShowing = %v, want %v", got, tc.wantIdle)
+				}
+			}
+		})
+	}
+}
+
 // Helper functions for creating pointers
 func floatPtr(v float64) *float64 {
 	return &v

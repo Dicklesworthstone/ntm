@@ -15,6 +15,38 @@ func TestNewParser(t *testing.T) {
 	}
 }
 
+func TestParserClaudeLSPRecommendationSupersedesHistory(t *testing.T) {
+	const modal = "Install this LSP plugin?\n1. Yes, install\n2. Not now\n3. Never for this plugin\n4. Disable all LSP recommendations"
+	for _, tc := range []struct {
+		name    string
+		output  string
+		working bool
+		idle    bool
+	}{
+		{name: "live menu", output: modal},
+		{name: "old work and prompt", output: "✻ Working… (esc to interrupt)\n❯\n" + modal},
+		{name: "old limit and tool error", output: "Rate limit exceeded\n⎿ Error: previous tool failed\n" + modal},
+		{name: "old background footer", output: "❯\n⏵⏵ bypass permissions on · 1 task · ↓ to manage\n" + modal},
+		{name: "resumed work", output: modal + "\n✻ Working… (esc to interrupt)\n❯", working: true},
+		{name: "dismissed menu", output: modal + "\n✻ Cooked for 2s\n❯", idle: true},
+		{name: "ordinary mention", output: "The menu asks Install this LSP plugin?\n✻ Working… (esc to interrupt)\n❯", working: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state, err := NewParser().ParseWithHint(tc.output, "claude")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if state.Type != AgentTypeClaudeCode || state.IsWorking != tc.working || state.IsIdle != tc.idle ||
+				state.IsRateLimited || state.IsInError || state.BackgroundJobCount != 0 {
+				t.Fatalf("state = %+v, want working=%v idle=%v without historical errors or jobs", state, tc.working, tc.idle)
+			}
+			if !tc.working && !tc.idle && (len(state.WorkIndicators) != 0 || len(state.LimitIndicators) != 0) {
+				t.Errorf("live modal retained historical indicators: %+v", state)
+			}
+		})
+	}
+}
+
 func TestParser_Parse_EmptyOutput(t *testing.T) {
 	p := NewParser()
 	state, err := p.Parse("")

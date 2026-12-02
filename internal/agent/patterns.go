@@ -1956,9 +1956,9 @@ func DetectClaudeTurnState(output string, paneWidth int) ClaudeTurnState {
 			latestState = ClaudeTurnError
 		}
 	}
-	// A usage panel at the bottom replaced the composer. Any turn marker
-	// above that panel belongs to the previous screen.
-	if latestState != ClaudeTurnUnknown && ClaudeUsageOverlay(clean, paneWidth) != "" {
+	// A current modal replaced the composer. Any turn marker above it belongs
+	// to the previous screen, even when the turn was waiting for this choice.
+	if latestState != ClaudeTurnUnknown && (ClaudeUsageOverlay(clean, paneWidth) != "" || ClaudeLSPRecommendation(clean, paneWidth) != "") {
 		return ClaudeTurnUnknown
 	}
 	return latestState
@@ -2051,7 +2051,8 @@ var claudeComposeBoxFooterRe = regexp.MustCompile(`⏵⏵`)
 // (the box is always drawn). Used alone it would false-idle a working pane.
 func ClaudeIdlePromptShowing(output string) bool {
 	clean := trimTrailingBlankLines(stripANSICodes(output))
-	if strings.TrimSpace(clean) == "" || HasTrailingShellExitPrompt(clean) || TrustDialogVisible(clean) {
+	if strings.TrimSpace(clean) == "" || HasTrailingShellExitPrompt(clean) || TrustDialogVisible(clean) ||
+		ClaudeUsageOverlay(clean, 0) != "" || ClaudeLSPRecommendation(clean, 0) != "" {
 		return false
 	}
 	// Bound the prompt scan to the same trailing window detectIdle uses for

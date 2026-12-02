@@ -27,6 +27,7 @@ const (
 	DialogTrustPrompt        = "trust_prompt"
 	DialogRateLimitOptions   = "rate_limit_options"
 	DialogUsageOverlay       = "usage_overlay"
+	DialogLSPRecommendation  = "lsp_recommendation"
 	DialogPasteLimbo         = "paste_limbo"
 	DialogDestructiveConfirm = "destructive_confirm"
 	DialogUnknown            = "unknown_dialog"
@@ -297,6 +298,13 @@ func classifyDialog(capture string, agentType string) DialogState {
 		if panel := agentpkg.ClaudeUsageOverlay(capture, 0); panel != "" {
 			return DialogState{Class: DialogUsageOverlay, Evidence: strings.TrimSpace(strings.SplitN(panel, "\n", 2)[0])}
 		}
+		if frame := agentpkg.ClaudeLSPRecommendation(capture, 0); frame != "" {
+			options, inputMode := extractDialogOptions(frame)
+			return DialogState{
+				Class: DialogLSPRecommendation, Options: options, InputMode: inputMode,
+				Evidence: strings.SplitN(frame, "\n", 2)[0],
+			}
+		}
 	}
 
 	lower := strings.ToLower(capture)
@@ -529,19 +537,27 @@ func describeOptions(options []DialogOption) string {
 	return strings.Join(parts, ", ")
 }
 
-// verifyCursorDialogSelection is the final precondition for Enter on a cursor
-// menu. Navigation keys can be dropped or a different modal can replace the
-// original; neither case permits accepting whatever happens to be selected.
-func verifyCursorDialogSelection(before, current DialogState, choice string) error {
+// verifyDialogFrame refuses to answer a different modal or option list.
+// Selection may change while navigating the same menu.
+func verifyDialogFrame(before, current DialogState) error {
 	if before.Class != current.Class || before.InputMode != current.InputMode ||
 		before.Evidence != current.Evidence || len(before.Options) != len(current.Options) {
-		return fmt.Errorf("dialog changed while navigating; re-inspect before answering")
+		return fmt.Errorf("dialog changed; re-inspect before answering")
 	}
 	for i, option := range before.Options {
 		other := current.Options[i]
 		if option.Number != other.Number || option.Label != other.Label || option.Key != other.Key {
 			return fmt.Errorf("dialog options changed while navigating; re-inspect before answering")
 		}
+	}
+	return nil
+}
+
+// verifyCursorDialogSelection also requires the requested option to be visibly
+// selected before Enter; a dropped navigation key must not accept another one.
+func verifyCursorDialogSelection(before, current DialogState, choice string) error {
+	if err := verifyDialogFrame(before, current); err != nil {
+		return err
 	}
 	keys, err := resolveDialogAnswer(current, choice)
 	if err != nil {
@@ -612,15 +628,24 @@ func AnswerDialog(ctx context.Context, opts AnswerDialogOptions) (*AnswerDialogO
 			case <-time.After(150 * time.Millisecond):
 			}
 		}
-		if output.Before.InputMode == "cursor" && key == "Enter" {
+		// The LSP recommendation may disappear when the agent resumes or another
+		// client answers it. Recheck before its choice and before Enter so a stale
+		// option cannot be submitted to the composer or a replacement dialog.
+		verifyCursor := output.Before.InputMode == "cursor" && key == "Enter"
+		verifyLSP := output.Before.Class == DialogLSPRecommendation && (i == 0 || key == "Enter")
+		if verifyCursor || verifyLSP {
 			current, captureErr := tmux.CapturePaneVisibleContext(ctx, pane.ID)
 			if captureErr != nil {
 				output.RobotResponse = NewErrorResponse(captureErr, ErrCodeInternalError, "Could not verify the selected option; Enter was not sent")
 				return output, nil
 			}
 			output.After = classifyDialog(current, restartPaneAgentType(pane))
-			if err := verifyCursorDialogSelection(output.Before, output.After, opts.Choice); err != nil {
-				output.RobotResponse = NewErrorResponse(err, ErrCodeInternalError, "Enter was not sent; re-run --robot-dialogs before retrying")
+			verifyErr := verifyDialogFrame(output.Before, output.After)
+			if verifyCursor {
+				verifyErr = verifyCursorDialogSelection(output.Before, output.After, opts.Choice)
+			}
+			if verifyErr != nil {
+				output.RobotResponse = NewErrorResponse(verifyErr, ErrCodeInternalError, "No further keys were sent; re-run --robot-dialogs before retrying")
 				return output, nil
 			}
 		}

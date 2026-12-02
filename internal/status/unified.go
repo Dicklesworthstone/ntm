@@ -113,7 +113,7 @@ func (d *UnifiedDetector) analyzeAt(paneID, paneName, agentType string, output s
 // the background-job count read from the agent's footer.
 func (d *UnifiedDetector) determineStateAt(output, agentType string, lastActivity, observedAt time.Time, paneWidth int) (AgentState, ErrorType, int) {
 	canonical := agent.AgentType(agentType).Canonical()
-	if canonical == agent.AgentTypeClaudeCode && agent.ClaudeUsageOverlay(output, paneWidth) != "" {
+	if canonical == agent.AgentTypeClaudeCode && (agent.ClaudeUsageOverlay(output, paneWidth) != "" || agent.ClaudeLSPRecommendation(output, paneWidth) != "") {
 		return StateUnknown, ErrorNone, 0
 	}
 	state, errType := d.foregroundStateAt(output, string(canonical), lastActivity, observedAt, paneWidth)

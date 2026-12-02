@@ -5,6 +5,55 @@ import (
 	"testing"
 )
 
+// Reported live Claude Code 2.1.333 menu in GH#404.
+const claudeLSPRecommendationFixture = `Install this LSP plugin?
+1. Yes, install
+2. Not now
+3. Never for this plugin
+4. Disable all LSP recommendations`
+
+func TestDetectInteractiveGateClaudeLSPRecommendation(t *testing.T) {
+	gate, ok := DetectInteractiveGate(claudeLSPRecommendationFixture, 80)
+	if !ok || gate != "lsp recommendation" {
+		t.Fatalf("LSP recommendation gate = (%q, %v), want a blocking recommendation", gate, ok)
+	}
+}
+
+func TestClaudeLSPRecommendationRequiresCurrentCompleteMenu(t *testing.T) {
+	t.Parallel()
+	selected := strings.Replace(claudeLSPRecommendationFixture, "1. Yes", "❯ 1. Yes", 1)
+	wrapped := "Install this LSP\nplugin?\n1. Yes, install\n2. Not now\n3. Never for this\nplugin\n4. Disable all LSP\nrecommendations"
+	for _, tc := range []struct {
+		name, capture, frame string
+	}{
+		{"reported menu", claudeLSPRecommendationFixture, claudeLSPRecommendationFixture},
+		{"selection and footer", selected + "\nEnter to confirm · Esc to cancel", selected + "\nEnter to confirm · Esc to cancel"},
+		{"narrow pane", wrapped, claudeLSPRecommendationFixture},
+		{"bordered ANSI menu", "╭────╮\n│ \x1b[32m" + strings.ReplaceAll(selected, "\n", "\x1b[0m │\n│ ") + "\x1b[0m │\n╰────╯", selected},
+		{"old spinner above menu", "✻ Simmering… (esc to interrupt · 12s)\n" + selected, selected},
+		{"old limit above menu", "You've hit your usage limit.\n" + selected, selected},
+		{"new composer", selected + "\n❯ Try refactoring a file", ""},
+		{"new response", selected + "\nThe requested update is complete.", ""},
+		{"new work", selected + "\n✻ Working… (esc to interrupt)\n❯", ""},
+		{"quoted menu", "```text\n" + selected + "\n```", ""},
+		{"discussion", "We should handle the Install this LSP plugin? menu.", ""},
+		{"clipped heading", strings.TrimPrefix(selected, "Install this LSP plugin?\n"), ""},
+		{"partial options", strings.TrimSuffix(selected, "\n4. Disable all LSP recommendations"), ""},
+		{"different menu", strings.Replace(selected, "4. Disable all LSP recommendations", "4. Delete this plugin", 1), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ClaudeLSPRecommendation(tc.capture, 28); got != tc.frame {
+				t.Fatalf("LSP frame = %q, want %q", got, tc.frame)
+			}
+			if tc.frame != "" {
+				if gate, ok := DetectInteractiveGate(tc.capture, 28); !ok || gate != "lsp recommendation" {
+					t.Fatalf("current LSP menu not blocking: gate=%q, found=%v", gate, ok)
+				}
+			}
+		})
+	}
+}
+
 // gateTrustDialogFixture mirrors the live pane content from GH#230: an
 // Antigravity pane parked on the first-run workspace-trust dialog.
 const gateTrustDialogFixture = `  /data/projects/agyhealth

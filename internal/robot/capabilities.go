@@ -1365,7 +1365,7 @@ func buildCommandRegistry() []RobotCommandInfo {
 			Flag:        "--robot-dialogs",
 			Category:    "state",
 			Summary:     "Classify interactive prompts and dialogs in panes.",
-			Description: "Classify in-pane interactive dialogs per pane (trust_prompt, rate_limit_options, usage_overlay, paste_limbo, destructive_confirm, unknown_dialog) with the extracted option list.",
+			Description: "Classify in-pane interactive dialogs per pane (trust_prompt, rate_limit_options, usage_overlay, lsp_recommendation, paste_limbo, destructive_confirm, unknown_dialog) with the extracted option list.",
 			Parameters: []RobotParameter{
 				{Name: "session", Flag: "--robot-dialogs", Type: "string", Required: true, Description: "Session name"},
 				{Name: "panes", Flag: "--panes", Type: "string", Required: false, Description: "Comma-separated N, W.P, or %N pane selectors (default: all agent panes)"},

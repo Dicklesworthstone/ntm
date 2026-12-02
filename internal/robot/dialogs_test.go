@@ -1,10 +1,168 @@
 package robot
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
+
+// Reported live Claude Code 2.1.333 menu in GH#404.
+const claudeLSPRecommendationFixture = `Install this LSP plugin?
+1. Yes, install
+2. Not now
+3. Never for this plugin
+4. Disable all LSP recommendations`
+
+func TestClassifyDialogClaudeLSPRecommendation(t *testing.T) {
+	state := classifyDialog(claudeLSPRecommendationFixture, "claude")
+	if state.Class != "lsp_recommendation" || len(state.Options) != 4 || state.InputMode != "numbered" {
+		t.Fatalf("LSP recommendation = %+v, want four actionable numbered choices", state)
+	}
+	for _, choice := range []string{"option-1", "option-2", "option-3", "option-4", "decline"} {
+		want := strings.TrimPrefix(choice, "option-")
+		if choice == "decline" {
+			want = "2"
+		}
+		keys, err := resolveDialogAnswer(state, choice)
+		if err != nil || !reflect.DeepEqual(keys, []string{want, "Enter"}) {
+			t.Errorf("%s = (%v, %v), want %s + Enter", choice, keys, err, want)
+		}
+	}
+	if got := classifyDialog("Earlier tool output: git reset --hard\n"+claudeLSPRecommendationFixture, "claude"); got.Class != "lsp_recommendation" {
+		t.Fatalf("old transcript contaminated current LSP recommendation: %+v", got)
+	}
+	if got := classifyDialog(claudeLSPRecommendationFixture, "codex"); got.Class == "lsp_recommendation" {
+		t.Fatalf("Claude-only recommendation assigned to another provider: %+v", got)
+	}
+}
+
+// The transport records every command, including rejected input. Captures are
+// restricted to the visible viewport, and a mode can replace the dialog before
+// the first key or between the numeric selection and Enter.
+func setupLSPDialogTransport(t *testing.T, mode string) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("recording tmux fixture requires a POSIX shell")
+	}
+	dir := t.TempDir()
+	const script = `#!/bin/sh
+set -eu
+root="$NTM_LSP_DIALOG_ROOT"
+printf '%s\n' "$*" >> "$root/calls"
+case "$1" in
+  has-session) ;;
+  list-panes)
+    printf '%%42_NTM_SEP_1_NTM_SEP_proj__cc_1_NTM_SEP_claude_NTM_SEP_80_NTM_SEP_30_NTM_SEP_1_NTM_SEP_123_NTM_SEP_0_NTM_SEP_cc_NTM_SEP__NTM_SEP__NTM_SEP_0_NTM_SEP_[]\n'
+    ;;
+  capture-pane)
+    [ "$*" = 'capture-pane -t %42 -p -S 0' ] || exit 91
+    if [ -f "$root/answered" ] ||
+       { [ "$NTM_LSP_DIALOG_MODE" = stale-before-input ] && [ -f "$root/captured" ]; } ||
+       { [ "$NTM_LSP_DIALOG_MODE" = stale-before-enter ] && [ -f "$root/choice" ]; }; then
+      printf 'The task has resumed.\n❯\n'
+    else
+      cat "$root/before"
+    fi
+    : > "$root/captured"
+    ;;
+  send-keys)
+    [ "$#" -eq 4 ] && [ "$2" = -t ] && [ "$3" = %42 ] || exit 92
+    case "$4" in
+      1|2|3|4) printf '%s' "$4" > "$root/choice" ;;
+      Enter) [ -s "$root/choice" ] || exit 93; : > "$root/answered" ;;
+      *) exit 94 ;;
+    esac
+    ;;
+  *) exit 95 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "tmux"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "before"), []byte(claudeLSPRecommendationFixture), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("NTM_LSP_DIALOG_ROOT", dir)
+	t.Setenv("NTM_LSP_DIALOG_MODE", mode)
+	previous := tmux.DefaultClient
+	client := tmux.NewClient("")
+	client.Binary = filepath.Join(dir, "tmux")
+	tmux.DefaultClient = client
+	t.Cleanup(func() { tmux.DefaultClient = previous })
+	return filepath.Join(dir, "calls")
+}
+
+func TestLSPDialogInspectionIsReadOnly(t *testing.T) {
+	logPath := setupLSPDialogTransport(t, "")
+	out, err := GetDialogs(t.Context(), "proj", []string{"%42"})
+	if err != nil || out == nil || !out.Success || len(out.Panes) != 1 || out.Panes[0].Dialog.Class != "lsp_recommendation" {
+		t.Fatalf("GetDialogs = (%+v, %v), want the current LSP dialog", out, err)
+	}
+	calls, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(calls)), "\n") {
+		if !strings.HasPrefix(line, "has-session ") && !strings.HasPrefix(line, "list-panes ") && line != "capture-pane -t %42 -p -S 0" {
+			t.Fatalf("dialog inspection sent unexpected command: %q", line)
+		}
+	}
+}
+
+func TestAnswerLSPDialogUsesCurrentChoices(t *testing.T) {
+	for _, tc := range []struct {
+		name, choice, mode string
+		dryRun, success    bool
+		keys               []string
+	}{
+		{"install", "option-1", "", false, true, []string{"1", "Enter"}},
+		{"not now", "option-2", "", false, true, []string{"2", "Enter"}},
+		{"never for this plugin", "option-3", "", false, true, []string{"3", "Enter"}},
+		{"disable recommendations", "option-4", "", false, true, []string{"4", "Enter"}},
+		{"decline", "decline", "", false, true, []string{"2", "Enter"}},
+		{"preview", "option-4", "", true, true, nil},
+		{"dialog gone before input", "option-4", "stale-before-input", false, false, nil},
+		{"dialog gone before enter", "option-4", "stale-before-enter", false, false, []string{"4"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logPath := setupLSPDialogTransport(t, tc.mode)
+			out, err := AnswerDialog(t.Context(), AnswerDialogOptions{
+				Session: "proj", Panes: []string{"%42"}, Choice: tc.choice, DryRun: tc.dryRun,
+			})
+			if err != nil || out == nil || out.Success != tc.success || out.Before.Class != "lsp_recommendation" {
+				t.Fatalf("AnswerDialog = (%+v, %v), want success=%v", out, err, tc.success)
+			}
+			if !reflect.DeepEqual(out.KeysSent, tc.keys) || out.Resolved != (tc.success && !tc.dryRun) {
+				t.Fatalf("answer result = %+v, want keys=%v", out, tc.keys)
+			}
+			if tc.dryRun && (!reflect.DeepEqual(out.PlannedKeys, []string{"4", "Enter"}) || out.After.Class != out.Before.Class) {
+				t.Fatalf("dry-run plan = %+v", out)
+			}
+			calls, err := os.ReadFile(logPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var sent []string
+			for _, line := range strings.Split(strings.TrimSpace(string(calls)), "\n") {
+				switch {
+				case strings.HasPrefix(line, "has-session "), strings.HasPrefix(line, "list-panes "), line == "capture-pane -t %42 -p -S 0":
+				case strings.HasPrefix(line, "send-keys -t %42 "):
+					sent = append(sent, strings.TrimPrefix(line, "send-keys -t %42 "))
+				default:
+					t.Fatalf("unexpected dialog command: %q", line)
+				}
+			}
+			if !reflect.DeepEqual(sent, tc.keys) {
+				t.Fatalf("tmux sent %v, want %v; trace:\n%s", sent, tc.keys, calls)
+			}
+		})
+	}
+}
 
 // Live fixture captured 2026-08-04 from a real Claude Code first boot.
 const trustPromptFixture = `

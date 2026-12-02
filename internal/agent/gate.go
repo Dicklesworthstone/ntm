@@ -96,6 +96,9 @@ func DetectInteractiveGate(content string, paneWidth int) (gate string, found bo
 	if ClaudeUsageOverlay(content, paneWidth) != "" {
 		return "usage overlay", true
 	}
+	if ClaudeLSPRecommendation(content, paneWidth) != "" {
+		return "lsp recommendation", true
+	}
 	if ClaudeActivelyWorking(content, paneWidth) || CodexActivelyWorking(content, paneWidth) {
 		return "", false
 	}
@@ -171,6 +174,40 @@ scan:
 		return strings.Join(lines[first:], "\n")
 	}
 	return ""
+}
+
+var claudeLSPRecommendationFrame = regexp.MustCompile(`(?i)(?:^|\n)(install\s+this\s+lsp\s+plugin\?)\s+` +
+	`((?:[❯>]\s*)?1\.\s+yes,\s+install)\s+` +
+	`((?:[❯>]\s*)?2\.\s+not\s+now)\s+` +
+	`((?:[❯>]\s*)?3\.\s+never\s+for\s+this\s+plugin)\s+` +
+	`((?:[❯>]\s*)?4\.\s+disable\s+all\s+lsp\s+recommendations)` +
+	`(?:\s+(enter\s+to\s+confirm(?:\s*[·•]\s*esc\s+to\s+cancel)?|esc\s+to\s+cancel))?\s*$`)
+
+// ClaudeLSPRecommendation returns the current LSP installation decision frame.
+// Require its heading and all four choices at the end of the visible capture;
+// a mention, a partial menu, or a menu above a newer composer is not actionable.
+// Normalize borders, ANSI colors and hard wraps so every surface uses the same
+// evidence and option labels, including on narrow panes.
+func ClaudeLSPRecommendation(content string, paneWidth int) string {
+	tail := util.GetLastNLines(trimTrailingBlankLines(content), util.WidthAdaptiveTailLines(paneWidth, gateTailBaseLines))
+	var rows []string
+	for _, row := range strings.Split(stripANSICodes(tail), "\n") {
+		row = strings.TrimSpace(strings.Trim(strings.TrimSpace(row), "│┃╭╮╰╯┌┐└┘─━"))
+		if row != "" {
+			rows = append(rows, row)
+		}
+	}
+	match := claudeLSPRecommendationFrame.FindStringSubmatch(strings.Join(rows, "\n"))
+	if match == nil {
+		return ""
+	}
+	frame := make([]string, 0, len(match)-1)
+	for _, row := range match[1:] {
+		if row != "" {
+			frame = append(frame, strings.Join(strings.Fields(row), " "))
+		}
+	}
+	return strings.Join(frame, "\n")
 }
 
 var (

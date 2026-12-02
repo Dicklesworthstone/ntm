@@ -33,6 +33,33 @@ func TestNewDetector(t *testing.T) {
 	}
 }
 
+func TestUnifiedDetectorClaudeLSPRecommendation(t *testing.T) {
+	const modal = "Install this LSP plugin?\n1. Yes, install\n2. Not now\n3. Never for this plugin\n4. Disable all LSP recommendations"
+	observedAt := time.Date(2026, 7, 11, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name   string
+		output string
+		state  AgentState
+	}{
+		{"live menu", modal, StateUnknown},
+		{"old work and composer", "✻ Working… (esc to interrupt)\n❯\n" + modal, StateUnknown},
+		{"old limit and error", "Rate limit exceeded\n⎿ Error: previous tool failed\n" + modal, StateUnknown},
+		{"old job footer", "❯\n⏵⏵ bypass permissions on · 1 task · ↓ to manage\n" + modal, StateUnknown},
+		{"resumed work", modal + "\n✻ Working… (esc to interrupt)\n❯", StateWorking},
+		{"dismissed menu", modal + "\n✻ Cooked for 2s\n❯", StateIdle},
+		{"ordinary mention", "The menu asks Install this LSP plugin?\n✻ Working… (esc to interrupt)\n❯", StateWorking},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, age := range []time.Duration{0, time.Minute} {
+				got := NewDetector().AnalyzeAt("%42", "project__cc_1", "claude", tc.output, observedAt.Add(-age), observedAt)
+				if got.State != tc.state || got.ErrorType != ErrorNone || got.BackgroundJobCount != 0 {
+					t.Errorf("activity age %s: status = %+v, want %s without historical errors or jobs", age, got, tc.state)
+				}
+			}
+		})
+	}
+}
+
 func TestDispatchObservationIsCurrent(t *testing.T) {
 	now := time.Date(2026, 7, 11, 12, 0, 0, 0, time.UTC)
 	for _, test := range []struct {
