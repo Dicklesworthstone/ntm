@@ -1191,9 +1191,7 @@ func (c *SessionCoordinator) releaseTerminalAssignmentReservations(ctx context.C
 			_, err := manager.ReleaseByBeadIdentity(ctx, current)
 			return err
 		}
-		if current.ReservationRequired || current.ReservationAttempts > 0 || len(current.ReservationRequested) > 0 || len(current.ReservationInputPaths) > 0 {
-			return fmt.Errorf("cannot discover reservations for %s without a verified closure project", current.BeadID)
-		}
+		return current.CheckUnboundReservationInventory()
 	}
 	if !current.ReservationRequired && len(current.ReservationIDs) == 0 && len(current.ReservedPaths) == 0 {
 		return nil

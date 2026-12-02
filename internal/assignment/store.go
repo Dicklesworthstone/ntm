@@ -1323,6 +1323,21 @@ func (a *Assignment) ClosedCleanupProject() string {
 	return a.ClosedBeadClearProject
 }
 
+// CheckUnboundReservationInventory handles a pending terminal cleanup that
+// lacks both a durable lease scope and the project that authorized discovery.
+// Older ordinary terminal transitions with no acquisition evidence can finish
+// without reading Agent Mail. A stranded send or possible acquisition must
+// retain its cleanup barrier.
+func (a *Assignment) CheckUnboundReservationInventory() error {
+	if a.StrandedDispatchResolvedAt != nil || a.ReservationRequired || a.ReservationAttempts > 0 ||
+		a.ReservationStartedAt != nil || a.ReservationCompleted || a.ReservationExpiresAt != nil ||
+		a.ReservationState == ReservationReserving || a.ReservationState == ReservationUnknown || a.ReservationState == ReservationReserved ||
+		len(a.ReservationRequested) > 0 || len(a.ReservationInputPaths) > 0 || len(a.ReservationIDs) > 0 || len(a.ReservedPaths) > 0 {
+		return fmt.Errorf("cannot discover reservations for %s without a verified closure project", a.BeadID)
+	}
+	return nil
+}
+
 // BeginClearForClosedBeadIfCurrent verifies closure before starting a clear.
 // Retries use the saved decision only for the same owner and project. The
 // caller holds the external cleanup lock through this call and claim release.

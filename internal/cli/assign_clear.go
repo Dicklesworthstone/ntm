@@ -956,6 +956,11 @@ func releaseFileReservations(ctx context.Context, session string, current *assig
 	if current == nil {
 		return nil, errors.New("assignment release barrier is required")
 	}
+	if assignmentHasPendingTerminalReconciliation(current) && current.ClosedCleanupProject() == "" {
+		// A watcher may have an explicit --repo override for another project.
+		// Its inventory cannot authorize release or establish absence here.
+		return nil, current.CheckUnboundReservationInventory()
+	}
 	projectKey, err := clearReservationProject(ctx, session, current)
 	if err != nil {
 		return nil, err

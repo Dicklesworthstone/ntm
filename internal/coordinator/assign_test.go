@@ -2870,6 +2870,51 @@ func TestAssignWorkKeepsUnknownDispatchFailClosed(t *testing.T) {
 	}
 }
 
+func TestMaintainAssignmentsRetainsUnboundReservationBarrier(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"closed dispatch", "recorded acquisition"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			c, store, client := newAssignmentHeartbeatTestCoordinator(t)
+			const beadID = "ntm-heartbeat"
+			startedAt := time.Now().UTC()
+			row := &assignmentstore.Assignment{
+				BeadID: beadID, Pane: 1, AgentName: "BlueLake", Status: assignmentstore.StatusClaimed,
+				AssignedAt: startedAt.Add(-time.Hour), ClaimActor: "BlueLake/original",
+				DispatchTarget: "%94", OccupancyKey: "%94", DispatchState: assignmentstore.DispatchPending,
+				ClearState: assignmentstore.ClearStateReservationReleasing, ClearStartedAt: &startedAt,
+				PendingTerminalStatus: assignmentstore.StatusFailed,
+			}
+			if mode == "closed dispatch" {
+				row.StrandedDispatchResolvedAt = &startedAt
+				row.StrandedDispatchReason = "Beads confirmed this bead closed while its dispatch outcome was unknown"
+			} else {
+				row.ReservationState, row.ReservationCompleted = assignmentstore.ReservationReserved, true
+			}
+			store.Assignments[beadID] = row
+			if err := store.Save(); err != nil {
+				t.Fatal(err)
+			}
+			claimCalls := 0
+			c.releaseWorkItemClaimFn = func(context.Context, string, string, string) (bool, error) {
+				claimCalls++
+				return true, nil
+			}
+			err := c.MaintainAssignments(t.Context())
+			if err == nil || !strings.Contains(err.Error(), "without a verified closure project") || claimCalls != 0 || len(client.releaseIDs) != 0 {
+				t.Fatalf("unbound maintenance err=%v claims=%d leases=%v", err, claimCalls, client.releaseIDs)
+			}
+			if err := store.LoadStrict(); err != nil {
+				t.Fatal(err)
+			}
+			if current := store.Get(beadID); current == nil || current.ClearState != assignmentstore.ClearStateReservationReleasing ||
+				current.TerminalClaimReleased || current.Status != assignmentstore.StatusClaimed {
+				t.Fatalf("unbound barrier advanced: %+v", current)
+			}
+		})
+	}
+}
+
 func TestMaintenanceRecoversUndiscoveredLegacyClearReservations(t *testing.T) {
 	t.Parallel()
 	c, store, client := newAssignmentHeartbeatTestCoordinator(t)

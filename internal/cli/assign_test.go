@@ -408,6 +408,87 @@ func TestReleaseFileReservationsWithIDsUsesResolvedProjectDir(t *testing.T) {
 	}
 }
 
+func TestWatchUnboundTerminalBarrierCannotUseAnotherProjectsInventory(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
+	isolateSessionAgentStorage(t)
+	const beadID, owner = "ntm-unbound-405", "BlueLake"
+	originalProject, _ := createAssignProjectRoot(t)
+	otherProject, _ := createAssignProjectRoot(t)
+	originalRepo, originalClaim := assignRepoPath, releaseBeadClaimForAssignment
+	t.Cleanup(func() { assignRepoPath, releaseBeadClaimForAssignment = originalRepo, originalClaim })
+	assignRepoPath = otherProject
+	claimCalls := 0
+	releaseBeadClaimForAssignment = func(context.Context, string, string, string) (bool, error) {
+		claimCalls++
+		return true, nil
+	}
+	for i, mode := range []string{"colliding lease", "empty foreign inventory", "partial unknown receipt", "ordinary legacy terminal"} {
+		t.Run(mode, func(t *testing.T) {
+			session := fmt.Sprintf("unbound-watch-%d", i)
+			saveSessionAgentForTest(t, session, originalProject, owner)
+			if selected, err := resolveAssignProjectDir(t.Context(), session); err != nil || selected != otherProject {
+				t.Fatalf("selected project %q, err=%v", selected, err)
+			}
+			startedAt := time.Now().UTC()
+			barrier := &assignment.Assignment{
+				BeadID: beadID, AgentName: owner, Pane: 1, Status: assignment.StatusClaimed,
+				AssignedAt: startedAt.Add(-time.Hour), ClearStartedAt: &startedAt, ClearState: assignment.ClearStateReservationReleasing,
+				DispatchTarget: "%77", OccupancyKey: "%77", DispatchState: assignment.DispatchPending,
+				PendingTerminalStatus: assignment.StatusFailed, ClaimActor: owner + "/original",
+			}
+			switch mode {
+			case "partial unknown receipt":
+				barrier.IdempotencyKey = "uncertain-acquisition"
+				barrier.ReservationRequired, barrier.ReservationState = true, assignment.ReservationUnknown
+				barrier.ReservationIDs, barrier.ReservedPaths = []int{41}, []string{"internal/collision.go"}
+			case "ordinary legacy terminal":
+				barrier.DispatchState, barrier.ClaimActor = assignment.DispatchSent, ""
+			default:
+				// Older versions persisted the closure evidence without its project.
+				barrier.StrandedDispatchResolvedAt = &startedAt
+				barrier.StrandedDispatchReason = "Beads confirmed this bead closed while its dispatch outcome was unknown"
+			}
+			store := assignment.NewStore(session)
+			store.Assignments[beadID] = barrier
+			if err := store.Save(); err != nil {
+				t.Fatal(err)
+			}
+			stub := newMailStub(t, nil)
+			defer stub.Close()
+			t.Setenv("AGENT_MAIL_URL", stub.server.URL)
+			if mode != "empty foreign inventory" {
+				stub.reservations = []agentmail.FileReservation{{
+					ID: 41, ProjectID: 1, AgentName: owner, PathPattern: "internal/collision.go", Reason: "bead assignment: " + beadID,
+					Exclusive: true, CreatedTS: agentmail.FlexTime{Time: startedAt.Add(-time.Minute)},
+					ExpiresTS: agentmail.FlexTime{Time: startedAt.Add(time.Hour)},
+				}}
+			}
+			before := len(stub.reservations)
+			completed, err := reconcilePendingTerminalAssignment(t.Context(), store, session, store.Get(beadID))
+			if len(stub.releaseCalls) != 0 || len(stub.reservations) != before || claimCalls != 0 {
+				t.Fatalf("foreign cleanup ran: releases=%v remaining=%v claims=%d", stub.releaseCalls, stub.reservations, claimCalls)
+			}
+			if loadErr := store.LoadStrict(); loadErr != nil {
+				t.Fatal(loadErr)
+			}
+			current := store.Get(beadID)
+			if mode == "ordinary legacy terminal" {
+				if err != nil || !completed || current == nil || current.Status != assignment.StatusFailed {
+					t.Fatalf("ordinary terminal transition completed=%v err=%v row=%+v", completed, err, current)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), "without a verified closure project") || completed || current == nil ||
+				current.ClearState != assignment.ClearStateReservationReleasing || current.TerminalClaimReleased ||
+				current.PendingTerminalStatus != assignment.StatusFailed || current.Status != assignment.StatusClaimed {
+				t.Fatalf("unbound terminal cleanup completed=%v err=%v row=%+v", completed, err, current)
+			}
+		})
+	}
+}
+
 func TestClearClosedLegacyAssignmentRecoversReservationsFromAgentMail(t *testing.T) {
 	if runIsolatedCLITest(t) {
 		return
