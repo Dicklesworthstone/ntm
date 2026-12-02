@@ -1884,6 +1884,33 @@ func TestSessionObserverObservePaneCaptureUsesSharedLastKnownState(t *testing.T)
 	}
 }
 
+func TestSessionObserverObservePaneCapturePreservesBlankRows(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
+	observer := NewSessionObserverWithDependencies(NewDetector(), SessionObserverConfig{}, SessionObserverDependencies{
+		Now: func() time.Time { return now },
+	})
+	pane := tmux.PaneActivity{
+		Pane:         tmux.Pane{ID: "%7", Index: 1, Type: tmux.AgentCodex, Width: 80, Height: 4},
+		LastActivity: now.Add(-time.Minute),
+	}
+	// Only the composer and three blank rows are visible. Trimming the
+	// capture before clipping to the screen resurrects the old work marker.
+	frame := "• Working (esc to interrupt)\n› Ask Codex to do anything\n\n\n\n"
+	idle := observer.ObservePaneCapture("s", pane, frame, nil)
+	if idle.RawOutput != frame || idle.Current.Status.State != StateIdle || !idle.SafeToDispatch() {
+		t.Fatalf("blank rows changed the observed viewport: %+v", idle)
+	}
+
+	// The same working marker still blocks dispatch when it is on screen.
+	workingFrame := "• Working (esc to interrupt)\n› Ask Codex to do anything\n\n"
+	working := observer.ObservePaneCapture("s", pane, workingFrame, nil)
+	if working.RawOutput != workingFrame || working.Current.Status.State != StateWorking || working.SafeToDispatch() {
+		t.Fatalf("current work marker was lost: %+v", working)
+	}
+}
+
 func TestSessionObserverObservePaneCaptureClassifiesCanonicalLiveWork(t *testing.T) {
 	t.Parallel()
 

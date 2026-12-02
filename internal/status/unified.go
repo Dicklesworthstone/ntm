@@ -648,7 +648,9 @@ func NewSessionObserverWithDependencies(detector *UnifiedDetector, config Sessio
 		deps.ListPanes = tmux.GetPanesWithActivityContext
 	}
 	if deps.CapturePane == nil {
-		deps.CapturePane = tmux.CapturePaneOutputContext
+		deps.CapturePane = func(ctx context.Context, target string, lines int) (string, error) {
+			return tmux.DefaultClient.CapturePaneFrameContext(ctx, target, lines)
+		}
 	}
 	if deps.Now == nil {
 		deps.Now = time.Now
@@ -775,7 +777,7 @@ func (o *SessionObserver) ObservePaneCapture(session string, pane tmux.PaneActiv
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
 	upsertCachedTopology(cache, pane)
-	return o.buildPaneObservation(cache, pane, truncateOutput(output, o.config.MaxCaptureBytes), captureErr, o.deps.Now().UTC())
+	return o.buildPaneObservation(cache, pane, truncateFrameOutput(output, o.config.MaxCaptureBytes), captureErr, o.deps.Now().UTC())
 }
 
 func (o *SessionObserver) sessionCache(session string) *sessionObservationCache {

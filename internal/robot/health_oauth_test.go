@@ -3,7 +3,16 @@ package robot
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
 	"testing"
+	"time"
+
+	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
 
 func TestAgentTypeToProvider(t *testing.T) {
@@ -154,100 +163,34 @@ func TestDetectOAuthStatusErrorMessage(t *testing.T) {
 }
 
 func TestDetectRateLimitStatusFromOutput(t *testing.T) {
-	tests := []struct {
-		name          string
-		agentType     string
-		output        string
-		expectStatus  RateLimitStatus
-		expectCountGt int
+	// A current refusal is limited immediately and contributes one observation.
+	// Diagnostic vocabulary and retry advice do not establish a refusal, and
+	// several synonyms in one banner must not manufacture several events.
+	for _, tt := range []struct {
+		name         string
+		agentType    string
+		output       string
+		expectStatus RateLimitStatus
+		expectCount  int
 	}{
-		{
-			name:          "rate limit hit",
-			agentType:     "cc",
-			output:        "error: rate limit exceeded, try again later",
-			expectStatus:  RateLimitWarning,
-			expectCountGt: 0,
-		},
-		{
-			name:          "429 error",
-			agentType:     "cc",
-			output:        "HTTP 429 too many requests",
-			expectStatus:  RateLimitWarning,
-			expectCountGt: 0,
-		},
-		{
-			name:          "multiple rate limit patterns",
-			agentType:     "cc",
-			output:        "rate limit exceeded (429), quota exceeded, too many requests",
-			expectStatus:  RateLimitLimited,
-			expectCountGt: 2,
-		},
-		{
-			name:          "clean output",
-			agentType:     "cc",
-			output:        "successfully completed the task",
-			expectStatus:  RateLimitOK,
-			expectCountGt: -1,
-		},
-		{
-			name:          "ratelimit single word",
-			agentType:     "cc",
-			output:        "ratelimit detected",
-			expectStatus:  RateLimitWarning,
-			expectCountGt: 0,
-		},
-		{
-			name:          "rate-limit hyphenated",
-			agentType:     "cc",
-			output:        "rate-limit error",
-			expectStatus:  RateLimitWarning,
-			expectCountGt: 0,
-		},
-		{
-			name:          "quota exceeded",
-			agentType:     "cc",
-			output:        "quota exceeded for this billing period",
-			expectStatus:  RateLimitWarning,
-			expectCountGt: 0,
-		},
-		{
-			name:          "retry after",
-			agentType:     "cc",
-			output:        "retry after 30s",
-			expectStatus:  RateLimitWarning,
-			expectCountGt: 0,
-		},
-		{
-			name:          "empty output",
-			agentType:     "cc",
-			output:        "",
-			expectStatus:  RateLimitOK,
-			expectCountGt: -1,
-		},
-		{
-			name:          "codex-specific insufficient quota alias",
-			agentType:     "openai-codex",
-			output:        "error: insufficient_quota",
-			expectStatus:  RateLimitWarning,
-			expectCountGt: 0,
-		},
-		{
-			name:          "codex-specific billing limit alias",
-			agentType:     "openai-codex",
-			output:        "billing limit reached",
-			expectStatus:  RateLimitWarning,
-			expectCountGt: 0,
-		},
-	}
-
-	for _, tt := range tests {
+		{"rate limit hit", "cc", "error: rate limit exceeded, try again later", RateLimitLimited, 1},
+		{"429 error", "cc", "HTTP 429 too many requests", RateLimitLimited, 1},
+		{"one refusal with several synonyms", "cc", "rate limit exceeded (429), quota exceeded, too many requests", RateLimitLimited, 1},
+		{"clean output", "cc", "successfully completed the task", RateLimitOK, 0},
+		{"diagnostic text", "cc", "ratelimit detected", RateLimitOK, 0},
+		{"rate-limit hyphenated", "cc", "rate-limit error", RateLimitLimited, 1},
+		{"quota exceeded", "cc", "quota exceeded for this billing period", RateLimitLimited, 1},
+		{"retry advice alone", "cc", "retry after 30s", RateLimitOK, 0},
+		{"empty output", "cc", "", RateLimitOK, 0},
+		{"Codex insufficient quota alias", "openai-codex", "error: insufficient_quota", RateLimitLimited, 1},
+		{"Codex billing limit alias", "openai-codex", "billing limit reached", RateLimitLimited, 1},
+		{"rate-limit implementation discussion", "cod", "Reading rate limit handling: 429, too many requests, quota exceeded, try again, retry after, backoff.", RateLimitOK, 0},
+	} {
 		t.Run(tt.name, func(t *testing.T) {
-			status, count := detectRateLimitStatusFromOutput(tt.output, tt.agentType)
-			if status != tt.expectStatus {
-				t.Errorf("detectRateLimitStatusFromOutput(%q, %q) status = %v, want %v", tt.output, tt.agentType, status, tt.expectStatus)
-			}
-			if count <= tt.expectCountGt && tt.expectCountGt >= 0 {
-				t.Errorf("detectRateLimitStatusFromOutput(%q, %q) count = %d, want > %d", tt.output, tt.agentType, count, tt.expectCountGt)
+			status, count := detectRateLimitStatusFromOutput(tt.output, tt.agentType, 100)
+			if status != tt.expectStatus || count != tt.expectCount {
+				t.Errorf("detectRateLimitStatusFromOutput(%q, %q) = (%v, %d), want (%v, %d)",
+					tt.output, tt.agentType, status, count, tt.expectStatus, tt.expectCount)
 			}
 		})
 	}
@@ -255,9 +198,172 @@ func TestDetectRateLimitStatusFromOutput(t *testing.T) {
 
 func TestDetectRateLimitStatusFromOutput_RespectsAgentContext(t *testing.T) {
 
-	status, count := detectRateLimitStatusFromOutput("error: insufficient_quota", "cc")
+	status, count := detectRateLimitStatusFromOutput("error: insufficient_quota", "cc", 100)
 	if status != RateLimitOK || count != 0 {
 		t.Fatalf("expected non-Codex agent to ignore Codex-specific limit pattern, got status=%v count=%d", status, count)
+	}
+}
+
+// Exercise the public aggregation path with the real tmux capture and rate
+// detector. Only terminal transport and recorded cooldown inputs are fixtures.
+func TestGetHealthOAuthCurrentRateLimitEvidence(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("deterministic tmux transport requires a POSIX shell")
+	}
+	script := "#!/bin/sh\nset -eu\ncase \"$1\" in\n" +
+		"  -V) printf 'tmux 3.6a\\n' ;;\n" +
+		"  has-session) ;;\n" +
+		"  list-panes) printf '%s\\n' \"$NTM_OAUTH_TEST_PANES\" ;;\n" +
+		"  display-message) printf '%s\\n' \"$NTM_OAUTH_TEST_ACTIVITY\" ;;\n" +
+		"  capture-pane)\n" +
+		"    if [ \"$NTM_OAUTH_TEST_CAPTURE_FAIL\" = 1 ]; then exit 1; fi\n" +
+		"    printf '%s' \"$NTM_OAUTH_TEST_FRAME\" ;;\n" +
+		"  *) exit 2 ;;\nesac\n"
+	client := tmux.NewClient("")
+	client.Binary = filepath.Join(t.TempDir(), "tmux")
+	if err := os.WriteFile(client.Binary, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	previousClient := tmux.DefaultClient
+	tmux.DefaultClient = client
+	t.Cleanup(func() { tmux.DefaultClient = previousClient })
+
+	const banner = "Rate limit exceeded (429), too many requests; retry in 60s"
+	const working = "• Working (esc to interrupt)\nError: insufficient_quota\n›\n"
+	queuedRows := strings.Repeat("│ queued task detail │\n", 18)
+	for i, tc := range []struct {
+		name          string
+		kind          string
+		frame         string
+		width, height int
+		recordedCount int
+		cooldown      bool
+		captureFails  bool
+		wantStatus    RateLimitStatus
+		wantCount     int
+	}{
+		{
+			name: "Claude working transcript", kind: "cc",
+			frame: banner + "\n✻ Simmering… (esc to interrupt · 12s)\n ❯\n",
+			width: 80, height: 24, wantStatus: RateLimitOK,
+		},
+		{
+			name: "Codex working transcript", kind: "cod", frame: working,
+			width: 80, height: 24, wantStatus: RateLimitOK,
+		},
+		{
+			name: "narrow Claude working", kind: "cc",
+			frame: "✻ Simmering…\n  (esc to interrupt · 12s)\n" + queuedRows + "Rate limit exceeded\n ❯\n",
+			width: 26, height: 40, wantStatus: RateLimitOK,
+		},
+		{
+			name: "narrow Codex working", kind: "cod",
+			frame: "• Working\n  (esc to interrupt)\n" + queuedRows + "Error: insufficient_quota\n›\n",
+			width: 26, height: 40, wantStatus: RateLimitOK,
+		},
+		{
+			name: "offscreen refusal above blank rows", kind: "cc",
+			frame: banner + "\n ❯\n\n\n",
+			width: 80, height: 3, wantStatus: RateLimitOK,
+		},
+		{
+			name: "current Claude refusal counts once", kind: "cc", frame: banner + "\n ❯\n",
+			width: 80, height: 24, wantStatus: RateLimitLimited, wantCount: 1,
+		},
+		{
+			name: "current Codex refusal", kind: "cod", frame: "Error: insufficient_quota\n›\n",
+			width: 80, height: 24, wantStatus: RateLimitLimited, wantCount: 1,
+		},
+		{
+			name: "offscreen work cannot hide current refusal", kind: "cc",
+			frame: "✻ Simmering… (esc to interrupt · 12s)\n" + banner + "\n ❯\n",
+			width: 80, height: 2, wantStatus: RateLimitLimited, wantCount: 1,
+		},
+		{
+			name: "Antigravity completed tool header above viewport", kind: "agy",
+			frame: "● Ran 1 command\n" + strings.Repeat("  tool detail\n", 5) + "  Quota exceeded\n>\n? for shortcuts · 1 task(s) · /tasks\n",
+			width: 80, height: 3, wantStatus: RateLimitOK,
+		},
+		{
+			name: "recorded cooldown remains authoritative", kind: "cod", frame: working,
+			width: 80, height: 24, recordedCount: 1, cooldown: true,
+			wantStatus: RateLimitLimited, wantCount: 1,
+		},
+		{
+			name: "capture failure retains recorded cooldown", kind: "cod",
+			width: 80, height: 24, recordedCount: 1, cooldown: true, captureFails: true,
+			wantStatus: RateLimitLimited, wantCount: 1,
+		},
+		{
+			name: "recorded events retain warning", kind: "cod", frame: working,
+			width: 80, height: 24, recordedCount: 3,
+			wantStatus: RateLimitWarning, wantCount: 3,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			session := fmt.Sprintf("oauth-evidence-%d-%d", time.Now().UnixNano(), i)
+			manager := GetBackoffManager(session)
+			t.Cleanup(func() {
+				backoffManagerRegistryMu.Lock()
+				delete(backoffManagerRegistry, session)
+				backoffManagerRegistryMu.Unlock()
+			})
+			if tc.recordedCount > 0 {
+				expires := time.Now().Add(-time.Minute)
+				if tc.cooldown {
+					expires = time.Now().Add(2 * time.Minute)
+				}
+				manager.mu.Lock()
+				manager.backoffs["%7"] = &RateLimitBackoff{
+					PaneID: "%7", BackoffEndsAt: expires,
+					LastRateLimitAt: time.Now(), TotalRateLimits: tc.recordedCount,
+				}
+				manager.mu.Unlock()
+			}
+			t.Setenv("NTM_OAUTH_TEST_PANES", strings.Join([]string{
+				"%7", "1", session + "__" + tc.kind + "_1", tc.kind,
+				strconv.Itoa(tc.width), strconv.Itoa(tc.height), "1",
+				strconv.Itoa(os.Getpid()), "0", tc.kind, "", "", "0",
+			}, tmux.FieldSeparator))
+			t.Setenv("NTM_OAUTH_TEST_ACTIVITY", strconv.FormatInt(time.Now().Unix(), 10))
+			t.Setenv("NTM_OAUTH_TEST_FRAME", tc.frame)
+			t.Setenv("NTM_OAUTH_TEST_CAPTURE_FAIL", "0")
+			if tc.captureFails {
+				t.Setenv("NTM_OAUTH_TEST_CAPTURE_FAIL", "1")
+			}
+
+			for range 2 {
+				out, err := GetHealthOAuth(session)
+				if err != nil || out == nil || !out.Success || len(out.Agents) != 1 || out.Summary.Total != 1 {
+					t.Fatalf("GetHealthOAuth() = %+v, %v", out, err)
+				}
+				health := out.Agents[0]
+				if health.RateLimitStatus != tc.wantStatus || health.RateLimitCount != tc.wantCount {
+					t.Fatalf("rate health = %+v, want status %s and count %d", health, tc.wantStatus, tc.wantCount)
+				}
+				if (health.CooldownRemaining > 0) != tc.cooldown {
+					t.Fatalf("CooldownRemaining = %d, want active cooldown %t", health.CooldownRemaining, tc.cooldown)
+				}
+				wantOK, wantWarn, wantLimited := 0, 0, 0
+				recommendation := "continue"
+				switch tc.wantStatus {
+				case RateLimitOK:
+					wantOK = 1
+				case RateLimitWarning:
+					wantWarn = 1
+				case RateLimitLimited:
+					wantLimited = 1
+					recommendation = "rotate_provider"
+				}
+				if out.Summary.RateLimitOK != wantOK || out.Summary.RateLimitWarn != wantWarn || out.Summary.RateLimited != wantLimited {
+					t.Fatalf("rate summary = %+v", out.Summary)
+				}
+				pool, ok := out.Pools[agentTypeToProvider(tc.kind)]
+				if !ok || pool.RateLimitedCount != wantLimited || pool.AllRateLimited != (wantLimited == 1) || pool.Recommendation != recommendation {
+					t.Fatalf("provider pool = %+v, want recommendation %s", pool, recommendation)
+				}
+			}
+		})
 	}
 }
 
@@ -383,7 +489,7 @@ func TestFormatOAuthHealthDisplay(t *testing.T) {
 		t.Error("display missing LIMITED rate label")
 	}
 	// Check rate limit count annotation
-	if !oauthContainsSubstr(display, "limits in 5m") {
+	if !oauthContainsSubstr(display, "rate-limit count:") {
 		t.Error("display missing rate limit count annotation")
 	}
 }

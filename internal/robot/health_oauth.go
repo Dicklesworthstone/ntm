@@ -13,6 +13,7 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/agent"
 	"github.com/Dicklesworthstone/ntm/internal/ratelimit"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
+	"github.com/Dicklesworthstone/ntm/internal/util"
 )
 
 // =============================================================================
@@ -50,7 +51,7 @@ type AgentOAuthHealth struct {
 	OAuthStatus       OAuthStatus     `json:"oauth_status"`
 	OAuthError        string          `json:"oauth_error,omitempty"`
 	RateLimitStatus   RateLimitStatus `json:"rate_limit_status"`
-	RateLimitCount    int             `json:"rate_limit_count"`   // limits in window
+	RateLimitCount    int             `json:"rate_limit_count"`   // current refusal or recorded total
 	CooldownRemaining int             `json:"cooldown_remaining"` // seconds
 	LastActivitySec   int             `json:"last_activity_sec"`
 	ErrorCount        int             `json:"error_count"` // errors in last 5 minutes
@@ -236,9 +237,10 @@ func getAgentOAuthHealth(session string, pane tmux.Pane, agentType string) Agent
 	// Capture recent output for OAuth/error detection
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	output, err := tmux.CapturePaneOutputContext(ctx, pane.ID, 50)
+	output, err := tmux.DefaultClient.CapturePaneFrameContext(ctx, pane.ID, 50)
 	if err != nil {
-		return health
+		// A failed scrape cannot negate an already recorded cooldown.
+		output = ""
 	}
 
 	output = stripANSI(output)
@@ -247,8 +249,18 @@ func getAgentOAuthHealth(session string, pane tmux.Pane, agentType string) Agent
 	// Detect OAuth status from output patterns
 	health.OAuthStatus, health.OAuthError = detectOAuthStatus(outputLower)
 
-	// Detect rate limit status
-	health.RateLimitStatus, health.RateLimitCount = detectRateLimitStatusFromOutput(outputLower, agentType)
+	// Transient provider refusals must belong to the visible frame. Preserve
+	// blank rows until after clipping so old scrollback cannot re-enter it.
+	visibleOutput := output
+	if agent.AgentType(agentType).Canonical() == agent.AgentTypeAntigravity {
+		// This clears tool-owned rows without removing them, preserving both
+		// ancestry from scrollback and the viewport's physical coordinates.
+		visibleOutput = agent.AntigravityOutputOutsideToolResults(visibleOutput)
+	}
+	if pane.Height > 0 {
+		visibleOutput = util.GetLastNLines(visibleOutput, pane.Height)
+	}
+	health.RateLimitStatus, health.RateLimitCount = detectRateLimitStatusFromOutput(visibleOutput, agentType, pane.Width)
 
 	// Check cooldown from backoff manager
 	manager := GetBackoffManager(session)
@@ -333,38 +345,12 @@ func detectOAuthStatus(outputLower string) (OAuthStatus, string) {
 	return OAuthUnknown, ""
 }
 
-// detectRateLimitStatusFromOutput detects rate limit status from output.
-func detectRateLimitStatusFromOutput(output string, agentType string) (RateLimitStatus, int) {
-	rateLimitPatterns := []string{
-		"rate limit", "ratelimit", "rate-limit",
-		"429", "too many requests", "quota exceeded",
-		"try again", "retry after", "backoff",
-	}
-	if agent.AgentType(agentType).Canonical() == agent.AgentTypeCodex {
-		rateLimitPatterns = append(rateLimitPatterns,
-			"insufficient_quota",
-			"billing limit",
-			"usage cap",
-			"tokens per min",
-			"requests per min",
-		)
-	}
-
-	count := 0
-	for _, p := range rateLimitPatterns {
-		if strings.Contains(output, p) {
-			count++
-		}
-	}
-	if count == 0 && ratelimit.DetectRateLimitForAgent(output, agentType).RateLimited {
-		count = 1
-	}
-
-	if count >= 3 {
-		return RateLimitLimited, count
-	}
-	if count >= 1 {
-		return RateLimitWarning, count
+// detectRateLimitStatusFromOutput reports a current provider refusal as one
+// observation. Synonyms and retry instructions in one banner are not separate
+// events; repeated-event warnings come from the backoff manager's records.
+func detectRateLimitStatusFromOutput(output string, agentType string, paneWidth int) (RateLimitStatus, int) {
+	if ratelimit.LiveRateLimitBanner(output, agent.AgentType(agentType), paneWidth) != "" {
+		return RateLimitLimited, 1
 	}
 	return RateLimitOK, 0
 }
@@ -401,7 +387,7 @@ func FormatOAuthHealthDisplay(output *OAuthHealthOutput) string {
 		line := fmt.Sprintf("  %s-%d: OAuth=%s Rate=%-7s Last=%s",
 			ag.AgentType, ag.Pane, oauthIcon, rateLabel, lastAgo)
 		if ag.RateLimitStatus == RateLimitWarning || ag.RateLimitStatus == RateLimitLimited {
-			line += fmt.Sprintf(" (%d limits in 5m)", ag.RateLimitCount)
+			line += fmt.Sprintf(" (rate-limit count: %d)", ag.RateLimitCount)
 		}
 		b.WriteString(line)
 		b.WriteByte('\n')

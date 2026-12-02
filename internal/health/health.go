@@ -120,8 +120,6 @@ type HealthSummary struct {
 const (
 	// Keep detection windows small so stale historical messages don't dominate
 	// health classification once an agent has recovered and is back at prompt.
-	rateLimitLookbackLines     = 20
-	rateLimitContextLines      = 50
 	errorLookbackLines         = 20
 	criticalErrorLookbackLines = 50
 	processExitLookbackLines   = 12
@@ -268,20 +266,37 @@ func newAgentHealth(pa tmux.PaneActivity) AgentHealth {
 	return agent
 }
 
-func analyzeAgentHealth(agent AgentHealth, pa tmux.PaneActivity, output string) AgentHealth {
+func analyzeAgentHealth(health AgentHealth, pa tmux.PaneActivity, output string) AgentHealth {
+	// Transient UI evidence belongs to the visible screen. Preserve blank
+	// bottom rows until after clipping so scrollback cannot become current.
+	visibleOutput := output
+	if pa.Pane.Height > 0 {
+		visibleOutput = util.GetLastNLines(output, pa.Pane.Height)
+	}
+	rateOutput := visibleOutput
+	if pa.Pane.Type.Canonical() == tmux.AgentAntigravity {
+		// Remove completed tool cells before clipping: their enclosing header
+		// may be offscreen. The filter preserves physical rows, so old provider
+		// refusals still cannot re-enter the viewport.
+		rateOutput = agent.AntigravityOutputOutsideToolResults(output)
+		if pa.Pane.Height > 0 {
+			rateOutput = util.GetLastNLines(rateOutput, pa.Pane.Height)
+		}
+	}
+
 	// Check for rate limit and parse wait time (preferred authoritative source)
-	detection := detectRateLimit(output, string(pa.Pane.Type), pa.Pane.Width)
+	detection := detectRateLimit(rateOutput, string(pa.Pane.Type), pa.Pane.Width)
 	if detection.RateLimited {
-		agent.Issues = append(agent.Issues, Issue{Type: "rate_limit", Message: "Rate limit detected"})
-		agent.RateLimited = true
-		agent.WaitSeconds = detection.WaitSeconds
+		health.Issues = append(health.Issues, Issue{Type: "rate_limit", Message: "Rate limit detected"})
+		health.RateLimited = true
+		health.WaitSeconds = detection.WaitSeconds
 	}
 
 	// Check for other error patterns (skipping rate limit since we already checked)
 	otherIssues := detectErrorsForAgent(output, string(pa.Pane.Type))
 	for _, issue := range otherIssues {
 		if issue.Type != "rate_limit" {
-			agent.Issues = append(agent.Issues, issue)
+			health.Issues = append(health.Issues, issue)
 		}
 	}
 
@@ -289,8 +304,8 @@ func analyzeAgentHealth(agent AgentHealth, pa tmux.PaneActivity, output string) 
 	// dialog). A pane parked on one of these is alive and looks "OK" by every
 	// other signal, but it is waiting on a keystroke and will never accept
 	// work — the worst failure mode for an unattended swarm (GH#230).
-	if issue, ok := detectBlockingPrompt(output, string(pa.Pane.Type)); ok {
-		agent.Issues = append(agent.Issues, issue)
+	if issue, ok := detectBlockingPrompt(visibleOutput, string(pa.Pane.Type)); ok {
+		health.Issues = append(health.Issues, issue)
 	}
 
 	// Generic interactive-gate screens (bd-jf22c): trust dialogs, auth/login
@@ -298,52 +313,43 @@ func analyzeAgentHealth(agent AgentHealth, pa tmux.PaneActivity, output string) 
 	// exact agent-type-gated signatures above. Skip when the specific
 	// signature already flagged the same dialog so the pane is not reported
 	// twice for one screen.
-	if !hasIssueType(agent.Issues, "trust_prompt") {
-		if issue, ok := detectInteractiveGateIssue(output, string(pa.Pane.Type), pa.Pane.Width); ok {
-			agent.Issues = append(agent.Issues, issue)
+	if !hasIssueType(health.Issues, "trust_prompt") {
+		if issue, ok := detectInteractiveGateIssue(visibleOutput, string(pa.Pane.Type), pa.Pane.Width); ok {
+			health.Issues = append(health.Issues, issue)
 		}
 	}
 
 	// Determine activity level
-	agent.Activity = detectActivity(output, pa.LastActivity, string(pa.Pane.Type))
+	health.Activity = detectActivity(output, pa.LastActivity, string(pa.Pane.Type))
 
 	// Determine process status using PID-based check (preferred) with text
 	// fallback. A dead agent pane (held open by remain-on-exit) has exited
 	// whatever its stale #{pane_pid} names now: that PID may already belong to
 	// an unrelated process.
 	if pa.Pane.Dead && paneRunsAgent(string(pa.Pane.Type)) {
-		agent.ProcessStatus = ProcessExited
+		health.ProcessStatus = ProcessExited
 	} else {
-		agent.ProcessStatus = detectProcessStatusForAgent(output, pa.Pane.Command, pa.Pane.PID, string(pa.Pane.Type))
+		health.ProcessStatus = detectProcessStatusForAgent(output, pa.Pane.Command, pa.Pane.PID, string(pa.Pane.Type))
 	}
 
 	// Detect work progress
-	agent.Progress = detectProgress(output, agent.Activity, agent.Issues)
+	health.Progress = detectProgress(output, health.Activity, health.Issues)
 
 	// Calculate overall status
-	agent.Status = calculateStatus(agent)
+	health.Status = calculateStatus(health)
 
-	return agent
+	return health
 }
 
 func detectRateLimit(output string, agentType string, paneWidth int) ratelimit.RateLimitDetection {
-	// Select evidence before truncating the capture: a completed tool cell
-	// may begin above the lookback window and own every apparent error in it.
-	if agent.AgentType(agentType).Canonical() == agent.AgentTypeAntigravity {
-		output = agent.AntigravityRateLimitOutput(output, paneWidth)
+	// Share current provider evidence with robot health and quota detection.
+	// Parsing transcript keywords here can impose a provider-wide cooldown
+	// through the resilience monitor, even while the agent is working.
+	banner := ratelimit.LiveRateLimitBanner(output, agent.AgentType(agentType), paneWidth)
+	if banner == "" {
+		return ratelimit.RateLimitDetection{}
 	}
-	recentOutput := util.GetLastNLines(output, rateLimitLookbackLines)
-	detection := ratelimit.DetectRateLimitForAgent(recentOutput, agentType)
-	if detection.RateLimited || !hasRateLimitChatter(recentOutput) {
-		return detection
-	}
-
-	contextOutput := util.GetLastNLines(output, rateLimitContextLines)
-	contextDetection := ratelimit.DetectRateLimitForAgent(contextOutput, agentType)
-	if contextDetection.RateLimited {
-		return contextDetection
-	}
-	return detection
+	return ratelimit.DetectRateLimitForAgent(banner, agentType)
 }
 
 // detectErrors scans output for error patterns
@@ -525,36 +531,6 @@ func issueForErrorType(et status.ErrorType) (Issue, bool) {
 func hasIssueType(issues []Issue, issueType string) bool {
 	for _, issue := range issues {
 		if issue.Type == issueType {
-			return true
-		}
-	}
-	return false
-}
-
-// hasRateLimitChatter is the cheap pre-filter that gates the
-// detectRateLimit second-chance scan over the larger 50-line context
-// window. The keyword list intentionally covers (a) generic
-// throttling phrases and (b) the explicit phrasings used by the major
-// agent CLIs (claude/cc, codex/cod, gemini/gmi) so we don't miss a
-// rate-limit signal that scrolled out of the trailing 20 lines.
-//
-// New markers should follow the existing form (lowercased, substring
-// safe, agent-CLI agnostic). Avoid adding terms so generic they
-// match arbitrary chatter (e.g. "wait" alone).
-func hasRateLimitChatter(output string) bool {
-	cleaned := strings.ToLower(status.StripANSI(output))
-	for _, marker := range []string{
-		"retry",
-		"try again",
-		"cooldown",
-		"throttl",
-		"rate limit",
-		"rate exceeded",
-		"quota",
-		"too many requests",
-		"resource exhausted",
-	} {
-		if strings.Contains(cleaned, marker) {
 			return true
 		}
 	}

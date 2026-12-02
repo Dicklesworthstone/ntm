@@ -2,8 +2,12 @@ package health
 
 import (
 	"errors"
+	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -215,7 +219,7 @@ func TestDetectRateLimit_IgnoresStaleHistoryBeyondLookback(t *testing.T) {
 	t.Parallel()
 
 	output := "Rate limit exceeded, try again in 60s\n" +
-		strings.Repeat("working normally\n", rateLimitLookbackLines+5)
+		strings.Repeat("working normally\n", 25)
 
 	detection := detectRateLimit(output, "cc", 0)
 	if detection.RateLimited {
@@ -226,7 +230,7 @@ func TestDetectRateLimit_IgnoresStaleHistoryBeyondLookback(t *testing.T) {
 func TestDetectRateLimit_DetectsCurrentRateLimitFromFullInput(t *testing.T) {
 	t.Parallel()
 
-	output := strings.Repeat("working normally\n", rateLimitLookbackLines+5) +
+	output := strings.Repeat("working normally\n", 25) +
 		"Rate limit exceeded, try again in 60s\n"
 
 	detection := detectRateLimit(output, "cc", 0)
@@ -242,7 +246,7 @@ func TestDetectRateLimit_ExtendsContextForRetryChatter(t *testing.T) {
 	t.Parallel()
 
 	output := "Rate limit exceeded, try again in 60s\n" +
-		strings.Repeat("retrying request\n", rateLimitLookbackLines+5)
+		strings.Repeat("retrying request\n", 25)
 
 	detection := detectRateLimit(output, "cc", 0)
 	if !detection.RateLimited {
@@ -656,11 +660,9 @@ func TestDetectProgress_ConfidenceAndIndicators(t *testing.T) {
 	}
 }
 
-// bd-v9sbz: hasRateLimitChatter must catch the phrasings of the
-// major agent CLIs (claude/cc, codex/cod, gemini/gmi) so the
-// 50-line second-chance scan in detectRateLimit doesn't miss
-// rate-limit messages that are common in the wild.
-func TestHasRateLimitChatter_CoversCommonAgentPhrasings(t *testing.T) {
+// Retry advice and task descriptions cannot manufacture provider refusals.
+// Only explicit current errors may trigger the resilience cooldown.
+func TestDetectRateLimitRequiresProviderRefusal(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
 		name, input string
@@ -668,23 +670,18 @@ func TestHasRateLimitChatter_CoversCommonAgentPhrasings(t *testing.T) {
 	}{
 		{"empty", "", false},
 		{"unrelated", "the build completed normally", false},
-
-		{"throttle marker", "API throttled, slow down", true},
-		{"retry word", "Please retry the request", true},
-		{"try again", "rate-limited; try again later", true},
-		{"cooldown", "in cooldown for 60s", true},
-
-		// New agent-specific phrasings added by bd-v9sbz.
+		{"retry advice", "Please retry the request", false},
+		{"task summary", "Rate limit handling was updated.", false},
+		{"cooldown discussion", "The cooldown should last 60s", false},
 		{"claude rate limit", "Rate limit reached; please retry", true},
 		{"openai too many", "429 Too Many Requests", true},
 		{"gemini quota", "Quota exceeded for this model", true},
 		{"google resource exhausted", "RESOURCE_EXHAUSTED: try again", true},
-		{"codex rate exceeded", "rate exceeded; backing off", true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			if got := hasRateLimitChatter(c.input); got != c.want {
-				t.Errorf("hasRateLimitChatter(%q) = %v, want %v", c.input, got, c.want)
+			if got := detectRateLimit(c.input, "cc", 0).RateLimited; got != c.want {
+				t.Errorf("detectRateLimit(%q).RateLimited = %v, want %v", c.input, got, c.want)
 			}
 		})
 	}
@@ -835,6 +832,131 @@ func TestCheckAgentObservationAntigravityRateLimitEvidence(t *testing.T) {
 			}
 			if !tc.wantLimited && (got.WaitSeconds != 0 || hasRateLimitIssue(got.Issues)) {
 				t.Fatalf("historical limit still affects health: %+v", got)
+			}
+		})
+	}
+}
+
+// CheckSession feeds both ntm health and the resilience monitor. Quoting a
+// refusal in an active turn must not record a provider cooldown, even when
+// the canonical observer already knows the pane is working. Exercise the
+// default observer and tmux transport so screen geometry is not supplied only
+// to a private helper while the public path still trims it away.
+func TestCheckSessionRateLimitsRequireCurrentProviderEvidence(t *testing.T) {
+	const banner = "Rate limit exceeded, retry in 60s"
+	const claudeWork = "✻ Simmering… (esc to interrupt · 12s)\n ❯\n"
+	const codexWork = "• Working (esc to interrupt)\n›\n"
+	queuedRows := strings.Repeat("│ queued task detail │\n", 18)
+	for _, tc := range []struct {
+		name          string
+		agentType     tmux.AgentType
+		frame         string
+		width, height int
+		working       bool
+		limited       bool
+	}{
+		{
+			name: "Claude working", agentType: tmux.AgentClaude,
+			frame: banner + "\n" + claudeWork, width: 80, height: 24, working: true,
+		},
+		{
+			name: "Codex working", agentType: tmux.AgentCodex,
+			frame: banner + "\n" + codexWork, width: 80, height: 24, working: true,
+		},
+		{
+			name: "narrow Claude working", agentType: tmux.AgentClaude,
+			frame: "✻ Simmering…\n  (esc to interrupt · 12s)\n" + queuedRows + "Rate limit handling\n ❯\n",
+			width: 26, height: 40, working: true,
+		},
+		{
+			name: "narrow Codex working", agentType: tmux.AgentCodex,
+			frame: "• Working\n  (esc to interrupt)\n" + queuedRows + "Rate limit handling\n›\n",
+			width: 26, height: 40, working: true,
+		},
+		{
+			name: "Claude limit above blank-padded screen", agentType: tmux.AgentClaude,
+			frame: banner + "\n ❯\n\n\n\n", width: 80, height: 4,
+		},
+		{
+			name: "Codex limit above blank-padded screen", agentType: tmux.AgentCodex,
+			frame: banner + "\n›\n\n\n\n", width: 80, height: 4,
+		},
+		{
+			name: "rate limit task summary", agentType: tmux.AgentClaude,
+			frame: "Rate limit handling was updated.\n ❯\n", width: 80, height: 24,
+		},
+		{
+			name: "Claude working without geometry", agentType: tmux.AgentClaude,
+			frame: banner + "\n" + claudeWork, working: true,
+		},
+		{
+			name: "Claude current refusal", agentType: tmux.AgentClaude,
+			frame: banner + "\n ❯\n", width: 80, height: 24, limited: true,
+		},
+		{
+			name: "Codex current refusal", agentType: tmux.AgentCodex,
+			frame: banner + "\n›\n", width: 80, height: 24, limited: true,
+		},
+		{
+			name: "current refusal below offscreen working marker", agentType: tmux.AgentClaude,
+			frame: "✻ Simmering… (esc to interrupt · 12s)\n" + banner + "\n ❯\n\n\n",
+			width: 80, height: 4, limited: true,
+		},
+		{
+			name: "Antigravity limit above blank-padded screen", agentType: tmux.AgentAntigravity,
+			frame: banner + "\n>\n? for shortcuts · Gemini 4 Neon\n\n\n\n", width: 160, height: 4,
+		},
+		{
+			name: "Antigravity tool owner above viewport", agentType: tmux.AgentAntigravity,
+			frame: "● Ran 1 command\n" + strings.Repeat("  checking configuration\n", 25) +
+				"  Rate limit exceeded; retry in 60s\n>\n? for shortcuts · Gemini 4 Neon · 1 task(s) · /tasks\n",
+			width: 160, height: 4,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			command := "claude"
+			switch tc.agentType {
+			case tmux.AgentCodex:
+				command = "codex"
+			case tmux.AgentAntigravity:
+				command = "agy"
+			}
+			paneRow := strings.Join([]string{
+				"%7", "1", "health-test__" + string(tc.agentType) + "_1", command,
+				strconv.Itoa(tc.width), strconv.Itoa(tc.height), "1",
+				strconv.FormatInt(time.Now().Unix(), 10), strconv.Itoa(os.Getpid()),
+				"0", string(tc.agentType), "", "", "0", "[]",
+			}, tmux.FieldSeparator)
+			previous := tmux.DefaultClient
+			t.Cleanup(func() { tmux.DefaultClient = previous })
+			client := tmux.NewClient("")
+			client.Binary = filepath.Join(t.TempDir(), "tmux")
+			script := fmt.Sprintf("#!/bin/sh\ncase \"$1\" in\n  list-panes) printf '%%s\\n' %s ;;\n  capture-pane) printf '%%s' %s ;;\n  *) exit 2 ;;\nesac\n", tmux.ShellQuote(paneRow), tmux.ShellQuote(tc.frame))
+			if err := os.WriteFile(client.Binary, []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			tmux.DefaultClient = client
+
+			result, err := CheckSession(t.Context(), "health-test")
+			if err != nil || result == nil || !result.ObservationComplete || len(result.Agents) != 1 {
+				t.Fatalf("CheckSession()=%+v err=%v", result, err)
+			}
+			got := result.Agents[0]
+			if got.ObservationFreshness != status.FreshnessFresh || got.ProcessStatus != ProcessRunning {
+				t.Fatalf("live pane was not observed successfully: %+v", got)
+			}
+			if tc.working && got.ObservedState != status.StateWorking {
+				t.Errorf("live work lost in the canonical observation: %+v", got)
+			}
+			if got.RateLimited != tc.limited || hasRateLimitIssue(got.Issues) != tc.limited {
+				t.Errorf("rate-limit evidence disagrees with current screen (want limited=%v): %+v", tc.limited, got)
+			}
+			if tc.limited {
+				if got.WaitSeconds != 60 || got.Status != StatusWarning || result.Summary.Warning != 1 {
+					t.Errorf("current provider refusal lost its cooldown: agent=%+v summary=%+v", got, result.Summary)
+				}
+			} else if got.WaitSeconds != 0 || got.Status != StatusOK || result.OverallStatus != StatusOK || result.Summary.Healthy != 1 {
+				t.Errorf("healthy pane retained a false cooldown or warning: agent=%+v summary=%+v", got, result.Summary)
 			}
 		})
 	}
