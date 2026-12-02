@@ -1,7 +1,9 @@
 package assign
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -425,6 +427,189 @@ func reconcileReservation(id int, agentName, path, reason string) agentmail.File
 func exactReleaseBarrier(beadID, agentName string) *assignmentstore.Assignment {
 	return &assignmentstore.Assignment{
 		BeadID: beadID, AgentName: agentName, ClearState: assignmentstore.ClearStateReservationReleasing,
+	}
+}
+
+type legacyReservationClient struct {
+	fakeReservationClient
+	projectKey string
+	inventory  [][]agentmail.FileReservation
+	projectErr error
+	reads      int
+	releases   [][]int
+}
+
+func (c *legacyReservationClient) ReadReservationProject(_ context.Context, key string) (*agentmail.Project, error) {
+	if key != c.projectKey {
+		return nil, errors.New("unexpected project")
+	}
+	return c.project, c.projectErr
+}
+
+func (c *legacyReservationClient) ReadActiveReservations(_ context.Context, key string) ([]agentmail.FileReservation, error) {
+	c.reads++
+	if key != c.projectKey || c.reads > len(c.inventory) {
+		return nil, errors.New("inventory unavailable")
+	}
+	return c.inventory[c.reads-1], nil
+}
+
+func (c *legacyReservationClient) ReleaseReservations(_ context.Context, key, agent string, paths []string, ids []int) (*agentmail.ReleaseReservationsResult, error) {
+	c.releases = append(c.releases, append([]int(nil), ids...))
+	if key != c.projectKey || agent != "BlueLake" || len(paths) != 0 || len(ids) == 0 {
+		panic("unexpected broad release or wrong binding")
+	}
+	return nil, errors.New("lost release reply")
+}
+
+func TestReleaseByBeadIdentityUsesOnlyOriginalIDsAndVerifiesTheInventory(t *testing.T) {
+	const project = "/test/project"
+	startedAt := time.Now().UTC()
+	barrier := exactReleaseBarrier("bd-405", "BlueLake")
+	barrier.AssignedAt = startedAt.Add(-time.Hour)
+	barrier.ClearStartedAt = &startedAt
+	barrier.ClosedBeadClearProject = project
+	target := reconcileReservation(78, "BlueLake", "pkg/renamed.go", "bead assignment: bd-405")
+	target.CreatedTS.Time = startedAt.Add(-time.Minute)
+	second := target
+	second.ID, second.PathPattern = 71, "cli/old.go"
+	otherBead := target
+	otherBead.ID, otherBead.Reason = 33, "bead assignment: bd-4050"
+	otherAgent := target
+	otherAgent.ID, otherAgent.AgentName = 34, "GoldLake"
+	foreign := []agentmail.FileReservation{otherBead, otherAgent}
+	together := []agentmail.FileReservation{target, otherBead, second, otherAgent}
+	swapped := target
+	swapped.ID = 99
+	rebound := target
+	rebound.Reason = "operator lease"
+	for _, tc := range []struct {
+		name      string
+		inventory [][]agentmail.FileReservation
+		wantIDs   [][]int
+		wantPaths []string
+		wantError string
+	}{
+		{"explicit absence", [][]agentmail.FileReservation{foreign}, nil, nil, ""},
+		{"lost reply after commit", [][]agentmail.FileReservation{together, foreign}, [][]int{{71, 78}}, []string{"cli/old.go", "pkg/renamed.go"}, ""},
+		{"list unavailable", nil, nil, nil, "inventory unavailable"},
+		{"lost reply without readback", [][]agentmail.FileReservation{together}, [][]int{{71, 78}}, nil, "inventory unavailable"},
+		{"partial release", [][]agentmail.FileReservation{together, {second}}, [][]int{{71, 78}}, nil, "remain active"},
+		{"new matching ID after discovery", [][]agentmail.FileReservation{{target}, {swapped}}, [][]int{{78}}, nil, "remain active"},
+		{"ID rebound after release", [][]agentmail.FileReservation{{target}, {rebound}}, [][]int{{78}}, nil, "still appears"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &legacyReservationClient{projectKey: project, inventory: tc.inventory}
+			client.project = &agentmail.Project{ID: 1, HumanKey: project}
+			got, err := NewFileReservationManager(client, project).ReleaseByBeadIdentity(t.Context(), barrier)
+			if (err == nil) != (tc.wantError == "") || err != nil && !strings.Contains(err.Error(), tc.wantError) {
+				t.Fatalf("release err=%v, want %q", err, tc.wantError)
+			}
+			if !reflect.DeepEqual(got, tc.wantPaths) || !reflect.DeepEqual(client.releases, tc.wantIDs) {
+				t.Fatalf("paths=%v, release calls=%v, want %v and %v", got, client.releases, tc.wantPaths, tc.wantIDs)
+			}
+		})
+	}
+}
+
+func TestReleaseByBeadIdentityRejectsAmbiguousOwnershipBeforeRelease(t *testing.T) {
+	const project = "/test/project"
+	startedAt := time.Now().UTC()
+	target := reconcileReservation(71, "BlueLake", "pkg/stale.go", "bead assignment: bd-405")
+	target.CreatedTS.Time = startedAt.Add(-time.Minute)
+	for _, tc := range []struct {
+		name string
+		edit func(*assignmentstore.Assignment, *agentmail.FileReservation, *legacyReservationClient)
+	}{
+		{"missing clear timestamp", func(b *assignmentstore.Assignment, _ *agentmail.FileReservation, _ *legacyReservationClient) {
+			b.ClearStartedAt = nil
+		}},
+		{"foreign project pin", func(b *assignmentstore.Assignment, _ *agentmail.FileReservation, _ *legacyReservationClient) {
+			b.TerminalCleanupProject = "/elsewhere"
+		}},
+		{"missing project proof", func(_ *assignmentstore.Assignment, _ *agentmail.FileReservation, c *legacyReservationClient) {
+			c.projectErr = errors.New("project unavailable")
+		}},
+		{"wrong project", func(_ *assignmentstore.Assignment, r *agentmail.FileReservation, _ *legacyReservationClient) {
+			r.ProjectID++
+		}},
+		{"unknown owner", func(_ *assignmentstore.Assignment, r *agentmail.FileReservation, _ *legacyReservationClient) {
+			r.AgentName = ""
+		}},
+		{"missing reason", func(_ *assignmentstore.Assignment, r *agentmail.FileReservation, _ *legacyReservationClient) {
+			r.Reason = ""
+		}},
+		{"missing ledger owner with candidate", func(b *assignmentstore.Assignment, _ *agentmail.FileReservation, _ *legacyReservationClient) {
+			b.AgentName = ""
+		}},
+		{"partial receipt path disagrees", func(b *assignmentstore.Assignment, r *agentmail.FileReservation, _ *legacyReservationClient) {
+			b.ReservationIDs = []int{r.ID}
+			b.ReservedPaths = []string{"pkg/another.go"}
+		}},
+		{"partial receipt owner disagrees", func(b *assignmentstore.Assignment, r *agentmail.FileReservation, _ *legacyReservationClient) {
+			b.ReservationIDs = []int{r.ID}
+			r.AgentName = "GoldLake"
+		}},
+		{"shared reservation", func(_ *assignmentstore.Assignment, r *agentmail.FileReservation, _ *legacyReservationClient) {
+			r.Exclusive = false
+		}},
+		{"missing creation", func(_ *assignmentstore.Assignment, r *agentmail.FileReservation, _ *legacyReservationClient) {
+			r.CreatedTS.Time = time.Time{}
+		}},
+		{"previous generation", func(b *assignmentstore.Assignment, r *agentmail.FileReservation, _ *legacyReservationClient) {
+			r.CreatedTS.Time = b.AssignedAt.Add(-time.Second)
+		}},
+		{"newer generation", func(b *assignmentstore.Assignment, r *agentmail.FileReservation, _ *legacyReservationClient) {
+			r.CreatedTS.Time = b.ClearStartedAt.Add(time.Second)
+		}},
+		{"duplicate path", func(_ *assignmentstore.Assignment, r *agentmail.FileReservation, c *legacyReservationClient) {
+			duplicate := *r
+			duplicate.ID++
+			c.inventory[0] = append(c.inventory[0], duplicate)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			barrier := exactReleaseBarrier("bd-405", "BlueLake")
+			barrier.AssignedAt = startedAt.Add(-time.Hour)
+			barrier.ClearStartedAt = &startedAt
+			client := &legacyReservationClient{projectKey: project, inventory: [][]agentmail.FileReservation{{target}}}
+			client.project = &agentmail.Project{ID: 1, HumanKey: project}
+			tc.edit(barrier, &client.inventory[0][0], client)
+			_, err := NewFileReservationManager(client, project).ReleaseByBeadIdentity(t.Context(), barrier)
+			if err == nil || len(client.releases) != 0 {
+				t.Fatalf("ambiguous recovery err=%v release calls=%v", err, client.releases)
+			}
+		})
+	}
+}
+
+func TestReleaseByBeadIdentityPartialReceiptAndMissingOwner(t *testing.T) {
+	const project = "/test/project"
+	startedAt := time.Now().UTC()
+	barrier := exactReleaseBarrier("bd-405", "BlueLake")
+	barrier.AssignedAt = startedAt.Add(-time.Hour)
+	barrier.ClearStartedAt = &startedAt
+	barrier.ReservationIDs = []int{71}
+	barrier.ReservedPaths = []string{"pkg/recorded.go"}
+	recorded := reconcileReservation(71, "BlueLake", "pkg/recorded.go", "bead assignment: bd-405")
+	recorded.CreatedTS.Time = startedAt.Add(-time.Minute)
+	other := recorded
+	other.ID, other.PathPattern = 78, "pkg/missing.go"
+	client := &legacyReservationClient{projectKey: project, inventory: [][]agentmail.FileReservation{{recorded, other}, {}}}
+	client.project = &agentmail.Project{ID: 1, HumanKey: project}
+	manager := NewFileReservationManager(client, project)
+	paths, err := manager.ReleaseByBeadIdentity(t.Context(), barrier)
+	if err != nil || !reflect.DeepEqual(paths, []string{"pkg/missing.go", "pkg/recorded.go"}) || !reflect.DeepEqual(client.releases, [][]int{{71, 78}}) {
+		t.Fatalf("partial receipt recovery paths=%v err=%v mutations=%v", paths, err, client.releases)
+	}
+	// The owner's name is needed to release a lease, but a complete
+	// inventory can establish absence independently of that old ledger field.
+	barrier.AgentName = ""
+	other.Reason = "bead assignment: bd-unrelated"
+	client.inventory = append(client.inventory, []agentmail.FileReservation{other})
+	paths, err = manager.ReleaseByBeadIdentity(t.Context(), barrier)
+	if err != nil || len(paths) != 0 || len(client.releases) != 1 {
+		t.Fatalf("missing-owner absence paths=%v err=%v mutations=%v", paths, err, client.releases)
 	}
 }
 

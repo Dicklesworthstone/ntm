@@ -408,6 +408,78 @@ func TestReleaseFileReservationsWithIDsUsesResolvedProjectDir(t *testing.T) {
 	}
 }
 
+func TestClearClosedLegacyAssignmentRecoversReservationsFromAgentMail(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
+	isolateSessionAgentStorage(t)
+	project, _ := createAssignProjectRoot(t)
+	if err := os.Mkdir(filepath.Join(project, ".beads"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const session, beadID, owner = "legacy-clear", "ntm-legacy-closed", "BlueLake"
+	originalRepo, originalClaim := assignRepoPath, releaseBeadClaimForAssignment
+	t.Cleanup(func() { assignRepoPath, releaseBeadClaimForAssignment = originalRepo, originalClaim })
+	assignRepoPath = project
+	installFakeBrShow(t, beadID, `[{"id":"ntm-legacy-closed","status":"closed","title":"Finished cleanup"}]`)
+	assignedAt := time.Now().UTC().Add(-time.Hour)
+	store := assignment.NewStore(session)
+	store.Assignments[beadID] = &assignment.Assignment{
+		BeadID: beadID, BeadTitle: "Finished cleanup", AgentName: owner, AssignedAt: assignedAt,
+		DispatchTarget: "%77", OccupancyKey: "%77", DispatchState: assignment.DispatchSending,
+		Status: assignment.StatusClaimed, ClaimActor: "BlueLake/original",
+	}
+	if err := store.Save(); err != nil {
+		t.Fatal(err)
+	}
+	claimCalls := 0
+	releaseBeadClaimForAssignment = func(_ context.Context, dir, id, actor string) (bool, error) {
+		claimCalls++
+		if dir != project || id != beadID || actor != "BlueLake/original" {
+			t.Fatalf("unexpected claim release for %q, %q, %q", dir, id, actor)
+		}
+		return true, nil
+	}
+	t.Setenv("AGENT_MAIL_URL", "http://127.0.0.1:1")
+	if _, err := clearStoredAssignment(t.Context(), store, session, store.Get(beadID)); err == nil {
+		t.Fatal("unavailable lease inventory allowed the clear")
+	}
+	if err := store.LoadStrict(); err != nil {
+		t.Fatal(err)
+	}
+	checkpoint := store.Get(beadID)
+	if checkpoint == nil || checkpoint.ClearState != assignment.ClearStateReservationReleasing || checkpoint.ClosedBeadClearProject != project || claimCalls != 0 {
+		t.Fatalf("clear lost ownership during outage: checkpoint=%+v claim releases=%d", checkpoint, claimCalls)
+	}
+
+	stub := newMailStub(t, nil)
+	defer stub.Close()
+	t.Setenv("AGENT_MAIL_URL", stub.server.URL)
+	const path = "internal/original.go"
+	lease := agentmail.FileReservation{
+		ID: 41, ProjectID: 1, AgentName: owner, PathPattern: path, Reason: "bead assignment: " + beadID,
+		Exclusive: true, CreatedTS: agentmail.FlexTime{Time: assignedAt.Add(time.Minute)},
+		ExpiresTS: agentmail.FlexTime{Time: time.Now().UTC().Add(time.Hour)},
+	}
+	other := lease
+	other.ID, other.Reason = 42, "bead assignment: ntm-other"
+	stub.reservations = []agentmail.FileReservation{lease, other}
+	released, err := clearStoredAssignment(t.Context(), store, session, checkpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(released, []string{path}) || len(stub.releaseCalls) != 1 ||
+		!slices.Equal(stub.releaseCalls[0].IDs, []int{lease.ID}) || len(stub.reservations) != 1 || stub.reservations[0].ID != other.ID {
+		t.Fatalf("released paths=%v calls=%+v remaining=%+v", released, stub.releaseCalls, stub.reservations)
+	}
+	if err := store.LoadStrict(); err != nil {
+		t.Fatal(err)
+	}
+	if claimCalls != 1 || store.Get(beadID) != nil || store.ClearedGeneration(beadID) != 1 {
+		t.Fatalf("claim releases=%d assignment=%+v generation=%d", claimCalls, store.Get(beadID), store.ClearedGeneration(beadID))
+	}
+}
+
 func TestCLIWorkingReplacementReleaseReceiptProvesFullDurableSurface(t *testing.T) {
 	t.Parallel()
 	current := &assignment.Assignment{

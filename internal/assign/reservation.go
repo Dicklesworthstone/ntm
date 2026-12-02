@@ -698,9 +698,12 @@ func (m *FileReservationManager) ReleaseExactForBead(ctx context.Context, barrie
 	if m == nil || m.client == nil {
 		return nil, errors.New("agent mail client not configured")
 	}
-	beadID, agentName, err := exactReleaseBarrierBinding(barrier)
+	beadID, agentName, err := releaseBarrierBinding(barrier)
 	if err != nil {
 		return nil, err
+	}
+	if agentName == "" {
+		return nil, errors.New("release barrier requires a reservation agent identity")
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -766,7 +769,7 @@ func (m *FileReservationManager) ReleaseExactForBead(ctx context.Context, barrie
 	return mapKeysSorted(releasedPaths), nil
 }
 
-func exactReleaseBarrierBinding(barrier *assignmentstore.Assignment) (string, string, error) {
+func releaseBarrierBinding(barrier *assignmentstore.Assignment) (string, string, error) {
 	if barrier == nil {
 		return "", "", errors.New("durable assignment release barrier is required")
 	}
@@ -778,10 +781,144 @@ func exactReleaseBarrierBinding(barrier *assignmentstore.Assignment) (string, st
 	if agentName == "" {
 		agentName = strings.TrimSpace(barrier.AgentName)
 	}
-	if beadID == "" || agentName == "" {
-		return "", "", errors.New("release barrier requires bead and reservation agent identity")
+	if beadID == "" {
+		return "", "", errors.New("release barrier requires a bead identity")
 	}
 	return beadID, agentName, nil
+}
+
+// ReleaseByBeadIdentity recovers an assignment whose full lease scope was
+// never recorded. The caller holds the assignment cleanup lock and has
+// established a durable release barrier. A retry takes a fresh inventory
+// against the same durable creation-time bounds.
+func (m *FileReservationManager) ReleaseByBeadIdentity(ctx context.Context, barrier *assignmentstore.Assignment) ([]string, error) {
+	beadID, agent, err := releaseBarrierBinding(barrier)
+	if err != nil {
+		return nil, err
+	}
+	if m == nil || m.client == nil || m.projectKey == "" || ctx == nil {
+		return nil, errors.New("legacy reservation cleanup requires an Agent Mail client, project and context")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	for _, pinned := range []string{barrier.ClosedBeadClearProject, barrier.TerminalCleanupProject} {
+		if pinned != "" && !agentmail.ProjectKeysEquivalent(pinned, m.projectKey) {
+			return nil, fmt.Errorf("legacy reservation cleanup for %s belongs to project %q", beadID, pinned)
+		}
+	}
+	reader, ok := m.client.(interface {
+		ReadReservationProject(context.Context, string) (*agentmail.Project, error)
+		ReadActiveReservations(context.Context, string) ([]agentmail.FileReservation, error)
+	})
+	if !ok {
+		return nil, errors.New("Agent Mail client cannot read authoritative project reservations")
+	}
+	projectID := 0
+	checkProject := func() error {
+		project, err := reader.ReadReservationProject(ctx, m.projectKey)
+		if err != nil {
+			return fmt.Errorf("read Agent Mail reservation project: %w", err)
+		}
+		if project == nil || project.ID <= 0 || !agentmail.ProjectKeysEquivalent(project.HumanKey, m.projectKey) {
+			return fmt.Errorf("Agent Mail reservation project does not match %q", m.projectKey)
+		}
+		if projectID != 0 && project.ID != projectID {
+			return fmt.Errorf("Agent Mail reservation project %q changed identity during cleanup", m.projectKey)
+		}
+		projectID = project.ID
+		return nil
+	}
+	if err := checkProject(); err != nil {
+		return nil, err
+	}
+	read := func() ([]agentmail.FileReservation, error) {
+		rows, err := reader.ReadActiveReservations(ctx, m.projectKey)
+		if err != nil {
+			return nil, fmt.Errorf("read active reservations for %s: %w", beadID, err)
+		}
+		if err := checkProject(); err != nil {
+			return nil, err
+		}
+		return rows, ctx.Err()
+	}
+	rows, err := read()
+	if err != nil {
+		return nil, err
+	}
+	ids, paths, err := legacyAssignmentReservations(rows, projectID, beadID, agent, barrier)
+	if err != nil || len(ids) == 0 {
+		return nil, err
+	}
+	// The release reply can be lost after committing. Verify all matching
+	// leases are gone, without chasing any ID that appeared after discovery.
+	_, releaseErr := m.client.ReleaseReservations(ctx, m.projectKey, agent, nil, sortedReservationIDs(ids))
+	after, err := read()
+	if err != nil {
+		return nil, errors.Join(releaseErr, err)
+	}
+	remaining, _, err := legacyAssignmentReservations(after, projectID, beadID, agent, barrier)
+	if err != nil {
+		return nil, errors.Join(releaseErr, err)
+	}
+	if len(remaining) > 0 {
+		return nil, errors.Join(releaseErr, fmt.Errorf("reservations for %s remain active after release: %v", beadID, sortedReservationIDs(remaining)))
+	}
+	for _, row := range after {
+		if _, selected := ids[row.ID]; selected && row.ReleasedTS == nil {
+			return nil, fmt.Errorf("released reservation %d still appears in the active inventory", row.ID)
+		}
+	}
+	return mapKeysSorted(paths), nil
+}
+
+func legacyAssignmentReservations(rows []agentmail.FileReservation, projectID int, beadID, agent string, barrier *assignmentstore.Assignment) (map[int]struct{}, map[string]struct{}, error) {
+	savedIDs, err := normalizeReservationIDs(barrier.ReservationIDs)
+	if err != nil {
+		return nil, nil, fmt.Errorf("invalid saved reservation receipt: %w", err)
+	}
+	savedPaths := normalizeReservationPathSet(barrier.ReservedPaths)
+	ids := make(map[int]struct{})
+	paths := make(map[string]struct{})
+	seen := make(map[int]bool, len(rows))
+	reason := "bead assignment: " + beadID
+	for _, row := range rows {
+		if row.ID <= 0 || seen[row.ID] || row.ProjectID != projectID || strings.TrimSpace(row.AgentName) == "" || strings.TrimSpace(row.PathPattern) == "" {
+			return nil, nil, fmt.Errorf("reservation %d has invalid, duplicate, or foreign ownership in the project inventory", row.ID)
+		}
+		seen[row.ID] = true
+		if row.ReleasedTS != nil {
+			continue
+		}
+		if _, saved := savedIDs[row.ID]; saved {
+			_, pathMatches := savedPaths[row.PathPattern]
+			if row.AgentName != agent || row.Reason != reason || len(savedPaths) != 0 && !pathMatches {
+				return nil, nil, fmt.Errorf("saved reservation %d no longer matches its assignment receipt for %s", row.ID, beadID)
+			}
+		}
+		if agent != "" && !strings.EqualFold(row.AgentName, agent) {
+			continue
+		}
+		if strings.TrimSpace(row.Reason) == "" {
+			return nil, nil, fmt.Errorf("reservation %d has no reason to establish bead ownership", row.ID)
+		}
+		if strings.TrimSpace(row.Reason) != reason {
+			continue
+		}
+		if row.AgentName != agent || row.Reason != reason || !row.Exclusive || row.ExpiresTS.IsZero() {
+			return nil, nil, fmt.Errorf("reservation %d does not have exact assignment lease evidence for %s", row.ID, beadID)
+		}
+		if barrier.AssignedAt.IsZero() || barrier.ClearStartedAt == nil || row.CreatedTS.IsZero() ||
+			row.CreatedTS.Before(barrier.AssignedAt) || !row.CreatedTS.Before(*barrier.ClearStartedAt) {
+			return nil, nil, fmt.Errorf("reservation %d cannot be attributed to the assignment generation for %s", row.ID, beadID)
+		}
+		if _, duplicate := paths[row.PathPattern]; duplicate {
+			return nil, nil, fmt.Errorf("multiple legacy reservations for %s on path %q are ambiguous", beadID, row.PathPattern)
+		}
+		ids[row.ID] = struct{}{}
+		paths[row.PathPattern] = struct{}{}
+	}
+	return ids, paths, nil
 }
 
 func selectExactReleaseReservations(

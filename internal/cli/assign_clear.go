@@ -848,26 +848,20 @@ func clearReservationProject(ctx context.Context, session string, current *assig
 }
 
 func reconcileAndReleaseAssignmentReservationsForClear(ctx context.Context, session string, current *assignment.Assignment) ([]string, error) {
+	requested := current.ReservationRequested
+	if len(requested) == 0 {
+		requested = current.ReservationInputPaths
+	}
+	if len(requested) == 0 {
+		return releaseReservations(ctx, session, current)
+	}
 	projectKey, err := clearReservationProject(ctx, session, current)
 	if err != nil {
 		return nil, err
 	}
 	amClient := newAgentMailClient(projectKey)
-	if !amClient.IsAvailable() {
-		return nil, fmt.Errorf("cannot reconcile reservation outcome for %s: Agent Mail is unavailable", current.BeadID)
-	}
-	requested := append([]string(nil), current.ReservationRequested...)
-	if len(requested) == 0 {
-		requested = append(requested, current.ReservationInputPaths...)
-	}
-	if len(requested) == 0 {
-		requested = assign.DiscoverReservationPaths(ctx, projectKey, assignment.ReservationRequest{
-			BeadID:    current.BeadID,
-			BeadTitle: current.BeadTitle,
-		}, bv.BeadTextReader(getBeadAssignmentDetailsForAssignment))
-	}
-	if len(requested) == 0 {
-		return nil, fmt.Errorf("cannot reconcile reservation outcome for %s without durable requested paths", current.BeadID)
+	if !amClient.IsAvailableContext(ctx) {
+		return nil, agentMailUnavailableError(ctx, amClient, fmt.Sprintf("cannot reconcile reservation outcome for %s: Agent Mail is unavailable", current.BeadID))
 	}
 	manager := assign.NewFileReservationManager(amClient, projectKey)
 	releaseCtx, cancel := context.WithTimeout(ctx, resolveAssignTimeout(assignTimeout))
@@ -957,54 +951,21 @@ func releaseFileReservationsByStoredPaths(ctx context.Context, session string, c
 	return releasedPaths, nil
 }
 
-// releaseFileReservations releases file reservations for a bead via Agent Mail
-// when no reservation IDs were persisted.
+// releaseFileReservations recovers leases when the ledger predates stored release handles.
 func releaseFileReservations(ctx context.Context, session string, current *assignment.Assignment) ([]string, error) {
 	if current == nil {
 		return nil, errors.New("assignment release barrier is required")
 	}
-	beadID := current.BeadID
 	projectKey, err := clearReservationProject(ctx, session, current)
 	if err != nil {
 		return nil, err
 	}
-
-	amClient := newAgentMailClient(projectKey)
-	if !amClient.IsAvailable() {
-		return nil, nil
-	}
-
-	details, detailsErr := getBeadAssignmentDetailsForAssignment(ctx, projectKey, beadID)
-	if detailsErr != nil {
-		return nil, fmt.Errorf("look up bead %s details for reservation release: %w", beadID, detailsErr)
-	}
-	if strings.TrimSpace(details.Title) == "" {
-		if assignHumanDiagnostics(assignVerbose) {
-			fmt.Fprintf(os.Stderr, "[RESERVE] No bead title found for %s, cannot determine paths to release\n", beadID)
-		}
-		return nil, nil
-	}
-
-	paths := assign.ReservationPathsForBead(details.Title, details.Description)
-	if len(paths) == 0 {
-		if assignHumanDiagnostics(assignVerbose) {
-			fmt.Fprintf(os.Stderr, "[RESERVE] No file paths found in bead %s title, nothing to release\n", beadID)
-		}
-		return nil, nil
-	}
-
-	manager := assign.NewFileReservationManager(amClient, projectKey)
 	releaseCtx, cancel := context.WithTimeout(ctx, resolveAssignTimeout(assignTimeout))
 	defer cancel()
-
-	releasedPaths, err := manager.ReleaseExactForBead(releaseCtx, current, nil, paths)
-	if err != nil {
-		return nil, fmt.Errorf("failed to release reservations by paths: %w", err)
+	client := newAgentMailClient(projectKey)
+	if !client.IsAvailableContext(releaseCtx) {
+		return nil, agentMailUnavailableError(releaseCtx, client, fmt.Sprintf("cannot verify reservations for %s: Agent Mail is unavailable", current.BeadID))
 	}
-
-	if assignHumanDiagnostics(assignVerbose) {
-		fmt.Fprintf(os.Stderr, "[RESERVE] Released reservations for paths: %v (bead: %s)\n", paths, beadID)
-	}
-
-	return releasedPaths, nil
+	manager := assign.NewFileReservationManager(client, projectKey)
+	return manager.ReleaseByBeadIdentity(releaseCtx, current)
 }

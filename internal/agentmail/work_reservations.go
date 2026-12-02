@@ -32,7 +32,7 @@ func (c *Client) ReadWorkReservations(ctx context.Context, projectKey string) (*
 	if c == nil {
 		return nil, errors.New("work reservation client is unavailable")
 	}
-	return readWorkReservations(ctx, projectKey, c.readReservationProject,
+	return readWorkReservations(ctx, projectKey, c.ReadReservationProject,
 		c.listActiveReservationsFromResource, time.Now)
 }
 

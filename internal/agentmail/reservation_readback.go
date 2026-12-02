@@ -62,10 +62,16 @@ func resourceJSONText(raw json.RawMessage, label string) ([]byte, error) {
 	return text, nil
 }
 
-// readReservationProject resolves numeric identity via a read-only resource.
+// ReadReservationProject resolves numeric identity via a read-only resource.
 // In particular this must not use ensure_project: inspection and failed
 // ownership verification must not create or repair a server-side project.
-func (c *Client) readReservationProject(ctx context.Context, projectKey string) (*Project, error) {
+func (c *Client) ReadReservationProject(ctx context.Context, projectKey string) (*Project, error) {
+	if c == nil || ctx == nil {
+		return nil, errors.New("reservation project read requires a client and context")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	key := strings.TrimSpace(projectKey)
 	if key == "" {
 		return nil, fmt.Errorf("reservation readback requires a project key")
@@ -185,7 +191,7 @@ func (c *Client) readReservationPages(ctx context.Context, projectKey, agentName
 	var project *Project
 	if needsProject {
 		var err error
-		project, err = c.readReservationProject(ctx, projectKey)
+		project, err = c.ReadReservationProject(ctx, projectKey)
 		if err != nil {
 			return nil, err
 		}
@@ -371,7 +377,7 @@ func (c *Client) completeReservationGrantOwnership(ctx context.Context, opts Fil
 	if strings.TrimSpace(opts.AgentName) == "" {
 		return fmt.Errorf("grant ownership readback requires an agent name")
 	}
-	project, err := c.readReservationProject(ctx, opts.ProjectKey)
+	project, err := c.ReadReservationProject(ctx, opts.ProjectKey)
 	if err != nil {
 		return err
 	}
@@ -454,7 +460,7 @@ func (c *Client) RenewOwnedReservations(ctx context.Context, projectKey, owner s
 		}
 		wanted[id] = true
 	}
-	project, err := c.readReservationProject(ctx, projectKey)
+	project, err := c.ReadReservationProject(ctx, projectKey)
 	if err != nil {
 		return nil, err
 	}
