@@ -1317,6 +1317,117 @@ func TestRunClearSendingAssignmentRequiresClosedBead(t *testing.T) {
 	}
 }
 
+func TestRunClearResumesClosedDispatchInOriginalProject(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
+	isolateSessionAgentStorage(t)
+	const (
+		session = "clear-closed-dispatch-retry"
+		beadID  = "ntm-interrupted"
+		actor   = "BlueLake/prior-generation"
+		path    = "internal/cli/assign.go"
+	)
+	project, _ := createAssignProjectRoot(t)
+	otherProject, _ := createAssignProjectRoot(t)
+	for _, dir := range []string{project, otherProject} {
+		if err := os.Mkdir(filepath.Join(dir, ".beads"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	alias := filepath.Join(t.TempDir(), "same-project")
+	if err := os.Symlink(project, alias); err != nil {
+		t.Fatal(err)
+	}
+
+	store := assignment.NewStore(session)
+	store.Assignments[beadID] = &assignment.Assignment{
+		BeadID: beadID, DispatchTarget: "%77", OccupancyKey: "%77", AgentType: "claude",
+		Status: assignment.StatusClaimed, AssignedAt: time.Now().UTC(), IdempotencyKey: "prior-generation",
+		ClaimState: assignment.ClaimClaimed, ClaimActor: actor, DispatchState: assignment.DispatchSending,
+		ReservationRequired: true, ReservationState: assignment.ReservationReserved,
+		ReservationCompleted: true, ReservedPaths: []string{path}, ReservationIDs: []int{81},
+	}
+	if err := store.Save(); err != nil {
+		t.Fatal(err)
+	}
+	oldRepo, oldForce := assignRepoPath, assignForce
+	oldLeases, oldClaim := releaseAssignmentLeases, releaseBeadClaimForAssignment
+	t.Cleanup(func() {
+		assignRepoPath, assignForce = oldRepo, oldForce
+		releaseAssignmentLeases, releaseBeadClaimForAssignment = oldLeases, oldClaim
+	})
+	leaseCalls, claimCalls := 0, 0
+	releaseAssignmentLeases = func(_ context.Context, gotSession string, a *assignment.Assignment) ([]string, error) {
+		leaseCalls++
+		if gotSession != session || a.BeadID != beadID || a.ClearState != assignment.ClearStateReservationReleasing ||
+			len(a.ReservationIDs) != 1 || a.ReservationIDs[0] != 81 || len(a.ReservedPaths) != 1 || a.ReservedPaths[0] != path {
+			t.Fatalf("unexpected lease release in %q: %+v", gotSession, a)
+		}
+		return []string{path}, nil
+	}
+	claimUnavailable := errors.New("claim release unavailable")
+	releaseBeadClaimForAssignment = func(_ context.Context, dir, id, owner string) (bool, error) {
+		claimCalls++
+		resolved, err := filepath.EvalSymlinks(dir)
+		if err != nil || resolved != project || id != beadID || owner != actor {
+			t.Fatalf("unexpected claim release: project=%q bead=%q actor=%q err=%v", dir, id, owner, err)
+		}
+		if claimCalls == 1 {
+			return false, claimUnavailable
+		}
+		return true, nil
+	}
+	clearBead := func(repo string, force bool) error {
+		t.Helper()
+		assignRepoPath, assignForce = repo, force
+		cmd := &cobra.Command{}
+		cmd.SetContext(t.Context())
+		_, err := captureStdout(t, func() error { return runClearSpecificBeads(cmd, session, beadID) })
+		return err
+	}
+
+	showLog := installFakeBrShow(t, beadID, `[{"id":"ntm-interrupted","status":"closed"}]`)
+	if err := clearBead(project, false); !errors.Is(err, claimUnavailable) {
+		t.Fatalf("first clear error = %v, want failed claim release", err)
+	}
+	if calls, err := os.ReadFile(showLog); err != nil || !strings.Contains(string(calls), "show "+beadID+" --json") {
+		t.Fatalf("first clear did not verify tracker closure: %q, %v", calls, err)
+	}
+	// Even a project that reports the same bead ID closed cannot take over
+	// cleanup of the first project's claim.
+	for _, force := range []bool{false, true} {
+		if err := clearBead(otherProject, force); !errors.Is(err, assignment.ErrDispatchOutcomeUnknown) {
+			t.Fatalf("clear in a different project (force=%t) returned %v", force, err)
+		}
+	}
+	if err := store.LoadStrict(); err != nil {
+		t.Fatal(err)
+	}
+	a := store.Get(beadID)
+	if a == nil || a.ClearState != assignment.ClearStateLeasesReleased || a.DispatchState != assignment.DispatchSending ||
+		a.ClaimActor != actor || store.ClearedGeneration(beadID) != 0 || leaseCalls != 1 || claimCalls != 1 {
+		t.Fatalf("claim-release checkpoint changed: %+v, lease calls=%d claim calls=%d", a, leaseCalls, claimCalls)
+	}
+
+	// A new command sees the same project through a symlink. Its status read
+	// would fail; the already recorded closure authorizes resuming the claim release.
+	retryLog := installFakeBrShow(t, "ntm-unrelated", "[]")
+	if err := clearBead(alias, false); err != nil {
+		t.Fatalf("resume clear after tracker lookup became unavailable: %v", err)
+	}
+	if _, err := os.Stat(retryLog); !os.IsNotExist(err) {
+		t.Fatalf("retry invoked br again, stat of call log returned %v", err)
+	}
+	if err := store.LoadStrict(); err != nil {
+		t.Fatal(err)
+	}
+	if store.Get(beadID) != nil || store.ClearedGeneration(beadID) != 1 || leaseCalls != 1 || claimCalls != 2 {
+		t.Fatalf("retry left assignment=%+v generation=%d lease calls=%d claim calls=%d",
+			store.Get(beadID), store.ClearedGeneration(beadID), leaseCalls, claimCalls)
+	}
+}
+
 func TestRunClearSpecificBeads_TypedErrorCodesAndEmptyCSV(t *testing.T) {
 	if runIsolatedCLITest(t) {
 		return

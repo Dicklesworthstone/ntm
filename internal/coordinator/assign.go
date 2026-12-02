@@ -801,7 +801,7 @@ func (c *SessionCoordinator) recoverPendingAssignments(ctx context.Context, stor
 
 	results := make([]AssignmentResult, 0)
 	for _, recorded := range active {
-		if recorded == nil || recorded.ClearState == assignmentstore.ClearStateReservationReleasing || recorded.DispatchState == assignmentstore.DispatchSent {
+		if recorded == nil || recorded.ClearState != assignmentstore.ClearStateNone || recorded.DispatchState == assignmentstore.DispatchSent {
 			continue
 		}
 		work := coordinatorWorkAssignmentFromRecord(recorded)
@@ -1003,6 +1003,24 @@ func (c *SessionCoordinator) reconcileTrackerAssignment(ctx context.Context, sto
 		}
 	}
 	return c.reconcileTerminalAssignmentWith(ctx, store, observed, func(current *assignmentstore.Assignment) (*assignmentstore.Assignment, bool, error) {
+		if current.HasPendingClosedBeadClear() {
+			// Older ledgers can have leases discoverable only from the work
+			// item. Leave that phase to the CLI's legacy reservation lookup.
+			if current.ClearState == assignmentstore.ClearStateReservationReleasing && current.ReservationState != assignmentstore.ReservationReleased &&
+				len(current.ReservationIDs) == 0 && len(current.ReservedPaths) == 0 {
+				knownAtomicScope := current.IdempotencyKey != "" && (!current.ReservationRequired ||
+					current.ReservationState == assignmentstore.ReservationFailed ||
+					(current.ReservationState == assignmentstore.ReservationPending && current.ReservationAttempts == 0) ||
+					assignmentstore.ReservationOutcomeNeedsReconciliation(current))
+				if !knownAtomicScope {
+					return nil, false, nil
+				}
+			}
+			// A clear removes the exact row and increments its clear generation.
+			// Keep that original operation when maintenance takes over.
+			barrier, err := store.BeginClearForClosedBeadIfCurrent(ctx, current, time.Now().UTC(), c.projectKey, bv.GetBeadStatusForMutation)
+			return barrier, err == nil, err
+		}
 		if trackerStatus == "" || current.DispatchState == assignmentstore.DispatchSending {
 			// Verify the exact work item under its cleanup lock. A status read
 			// preceding this lock cannot authorize retiring an ambiguous send.
@@ -1078,30 +1096,40 @@ func (c *SessionCoordinator) reconcileTerminalAssignmentWith(ctx context.Context
 	if !applied {
 		return false, nil
 	}
-	if err := c.releaseTerminalAssignmentReservations(ctx, barrier); err != nil {
-		if persistErr := store.RecordClearReleaseFailed(ctx, observed.BeadID, err); persistErr != nil {
-			err = errors.Join(err, persistErr)
+	leasesReleased := barrier
+	if barrier.ClearState != assignmentstore.ClearStateLeasesReleased {
+		if err := c.releaseTerminalAssignmentReservations(ctx, barrier); err != nil {
+			if persistErr := store.RecordClearReleaseFailed(ctx, observed.BeadID, err); persistErr != nil {
+				err = errors.Join(err, persistErr)
+			}
+			return false, fmt.Errorf("release terminal assignment %s reservations: %w", observed.BeadID, err)
 		}
-		return false, fmt.Errorf("release terminal assignment %s reservations: %w", observed.BeadID, err)
+		leasesReleased, err = store.RecordClearLeasesReleased(ctx, observed.BeadID)
+		if err != nil {
+			return false, fmt.Errorf("record terminal assignment %s lease release: %w", observed.BeadID, err)
+		}
 	}
-	leasesReleased, err := store.RecordClearLeasesReleased(ctx, observed.BeadID)
-	if err != nil {
-		return false, fmt.Errorf("record terminal assignment %s lease release: %w", observed.BeadID, err)
-	}
+	manualClear := leasesReleased.HasPendingClosedBeadClear()
 	claimReleased := leasesReleased
-	if !leasesReleased.TerminalClaimReleased {
+	if manualClear || !leasesReleased.TerminalClaimReleased {
 		claimActor := strings.TrimSpace(leasesReleased.ClaimActor)
 		if claimActor != "" {
 			releaseClaim := c.releaseWorkItemClaimFn
 			if releaseClaim == nil {
 				releaseClaim = bv.ReleaseBeadClaim
 			}
-			if _, err := releaseClaim(ctx, c.projectKey, observed.BeadID, claimActor); err != nil {
+			if _, err := releaseClaim(ctx, c.assignmentCleanupProject(leasesReleased), observed.BeadID, claimActor); err != nil {
 				if persistErr := store.RecordClearReleaseFailed(ctx, observed.BeadID, err); persistErr != nil {
 					err = errors.Join(err, persistErr)
 				}
 				return false, fmt.Errorf("release terminal assignment %s Beads claim: %w", observed.BeadID, err)
 			}
+		}
+		if manualClear {
+			if err := store.CompleteClear(ctx, observed.BeadID); err != nil {
+				return false, fmt.Errorf("complete interrupted clear of %s: %w", observed.BeadID, err)
+			}
+			return true, nil
 		}
 		claimReleased, err = store.RecordTerminalClaimReleased(ctx, observed.BeadID)
 		if err != nil {
@@ -1114,6 +1142,13 @@ func (c *SessionCoordinator) reconcileTerminalAssignmentWith(ctx context.Context
 	return true, nil
 }
 
+func (c *SessionCoordinator) assignmentCleanupProject(current *assignmentstore.Assignment) string {
+	if current.HasPendingClosedBeadClear() && current.ClosedBeadClearProject != "" {
+		return current.ClosedBeadClearProject
+	}
+	return c.projectKey
+}
+
 func (c *SessionCoordinator) releaseTerminalAssignmentReservations(ctx context.Context, current *assignmentstore.Assignment) error {
 	if current == nil {
 		return errors.New("assignment is required")
@@ -1123,6 +1158,15 @@ func (c *SessionCoordinator) releaseTerminalAssignmentReservations(ctx context.C
 	}
 
 	lease := coordinatorLeaseFromAssignment(current)
+	if current.HasPendingClosedBeadClear() && current.IdempotencyKey == "" {
+		if current.ReservationState == assignmentstore.ReservationReleased {
+			return nil
+		}
+		if len(lease.Granted) == 0 {
+			lease.Granted = lease.Requested
+		}
+		return c.releaseCoordinatorLease(ctx, current, lease)
+	}
 	switch current.ReservationState {
 	case assignmentstore.ReservationReleased, assignmentstore.ReservationFailed:
 		if !assignmentstore.ReservationOutcomeNeedsReconciliation(current) {
@@ -1149,7 +1193,7 @@ func (c *SessionCoordinator) releaseTerminalAssignmentReservations(ctx context.C
 		return fmt.Errorf("reconcile reservation for %s: %w", current.BeadID, err)
 	}
 	lease.Requested = requested
-	port := &coordinatorAgentMailReservationPort{client: c.reservationClient, projectKey: agentmail.CanonicalProjectKey(c.projectKey)}
+	port := &coordinatorAgentMailReservationPort{client: c.reservationClient, projectKey: agentmail.CanonicalProjectKey(c.assignmentCleanupProject(current))}
 	reconciled, err := port.ReconcileReservation(ctx, assignmentstore.ReservationRequest{
 		BeadID: current.BeadID, BeadTitle: current.BeadTitle, AgentName: lease.AgentName,
 		Target: lease.Target, RequestedPaths: requested, TTL: time.Hour,
@@ -1197,7 +1241,7 @@ func (c *SessionCoordinator) releaseCoordinatorLease(ctx context.Context, curren
 	if c.reservationClient == nil {
 		return errors.New("agent mail reservation client is not configured")
 	}
-	manager := assignpkg.NewFileReservationManager(c.reservationClient, c.projectKey)
+	manager := assignpkg.NewFileReservationManager(c.reservationClient, c.assignmentCleanupProject(current))
 	_, err := manager.ReleaseExactForBead(ctx, current, lease.ReservationIDs, lease.Granted)
 	return err
 }

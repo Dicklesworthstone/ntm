@@ -2862,6 +2862,102 @@ func TestAssignWorkKeepsUnknownDispatchFailClosed(t *testing.T) {
 	}
 }
 
+func TestMaintenanceLeavesUndiscoveredLegacyClearReservationsForCLI(t *testing.T) {
+	t.Parallel()
+	c, store, client := newAssignmentHeartbeatTestCoordinator(t)
+	if err := os.Mkdir(filepath.Join(c.projectKey, ".beads"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	row := store.Assignments["ntm-heartbeat"]
+	row.Status, row.DispatchState = assignmentstore.StatusClaimed, assignmentstore.DispatchSending
+	row.IdempotencyKey, row.ReservationState = "", ""
+	row.ReservationRequired, row.ReservationCompleted = false, false
+	row.ReservedPaths, row.ReservationIDs = nil, nil
+	if err := store.Save(); err != nil {
+		t.Fatal(err)
+	}
+	closed := func(context.Context, string, string) (string, error) { return "closed", nil }
+	if _, err := store.BeginClearForClosedBeadIfCurrent(t.Context(), store.Get(row.BeadID), time.Now().UTC(), c.projectKey, closed); err != nil {
+		t.Fatal(err)
+	}
+	c.releaseWorkItemClaimFn = func(context.Context, string, string, string) (bool, error) {
+		t.Fatal("maintenance released a legacy claim before reservation discovery")
+		return false, nil
+	}
+	if err := c.MaintainAssignments(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.LoadStrict(); err != nil {
+		t.Fatal(err)
+	}
+	if got := store.Get(row.BeadID); !got.HasPendingClosedBeadClear() || got.ClearState != assignmentstore.ClearStateReservationReleasing ||
+		len(client.releaseIDs) != 0 || store.ClearedGeneration(row.BeadID) != 0 {
+		t.Fatalf("legacy clear prematurely advanced: %+v leases=%v", got, client.releaseIDs)
+	}
+}
+
+func TestMaintainAssignmentsResumesInterruptedClosedBeadClear(t *testing.T) {
+	t.Parallel()
+	c, store, client := newAssignmentHeartbeatTestCoordinator(t)
+	c.WithCompletionEvents()
+	const beadID = "ntm-heartbeat"
+	if err := os.Mkdir(filepath.Join(c.projectKey, ".beads"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	row := store.Assignments[beadID]
+	row.Status = assignmentstore.StatusClaimed
+	row.DispatchState = assignmentstore.DispatchSending
+	if err := store.Save(); err != nil {
+		t.Fatal(err)
+	}
+
+	closed := func(context.Context, string, string) (string, error) { return "closed", nil }
+	before := store.Get(beadID)
+	barrier, err := store.BeginClearForClosedBeadIfCurrent(t.Context(), before, time.Now().UTC(), c.projectKey, closed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.workItemStatusFn = func(context.Context, string) (string, error) {
+		t.Fatal("maintenance requested fresh closure evidence for an authorized clear")
+		return "", nil
+	}
+	interrupted := errors.New("claim release interrupted")
+	claims := 0
+	c.releaseWorkItemClaimFn = func(_ context.Context, project, id, actor string) (bool, error) {
+		if project != barrier.ClosedBeadClearProject || id != beadID || actor != before.ClaimActor {
+			t.Fatalf("unexpected claim release: %q %q %q", project, id, actor)
+		}
+		claims++
+		if claims == 1 {
+			return false, interrupted
+		}
+		return true, nil
+	}
+	if err := c.MaintainAssignments(t.Context()); !errors.Is(err, interrupted) {
+		t.Fatalf("first maintenance error = %v", err)
+	}
+	if err := store.LoadStrict(); err != nil {
+		t.Fatal(err)
+	}
+	checkpoint := store.Get(beadID)
+	if !checkpoint.HasPendingClosedBeadClear() || checkpoint.ClearState != assignmentstore.ClearStateLeasesReleased ||
+		!reflect.DeepEqual(client.releaseIDs, [][]int{before.ReservationIDs}) {
+		t.Fatalf("interrupted clear = %+v, leases = %v", checkpoint, client.releaseIDs)
+	}
+	for i := 0; i < 2; i++ {
+		if err := c.MaintainAssignments(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.LoadStrict(); err != nil {
+		t.Fatal(err)
+	}
+	if store.Get(beadID) != nil || store.ClearedGeneration(beadID) != 1 || len(store.ListPendingCompletionEvents()) != 0 ||
+		claims != 2 || len(client.releaseIDs) != 1 {
+		t.Fatalf("remaining=%+v generation=%d claims=%d leases=%v", store.Get(beadID), store.ClearedGeneration(beadID), claims, client.releaseIDs)
+	}
+}
+
 func TestMaintainAssignmentsRecoversClosedBeadWithUnknownDispatch(t *testing.T) {
 	t.Parallel()
 	c, store, client := newAssignmentHeartbeatTestCoordinator(t)

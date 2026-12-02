@@ -205,7 +205,7 @@ func clearStoredAssignmentWithOptions(ctx context.Context, store *assignment.Ass
 		return nil, fmt.Errorf("assignment %s reached terminal status %s while waiting to clear", current.BeadID, refreshed.Status)
 	}
 	current = refreshed
-	if opts.force && current.DispatchState == assignment.DispatchSending && !IsJSONOutput() {
+	if opts.force && current.DispatchState == assignment.DispatchSending && current.ClosedBeadClearProject == "" && !current.HasPendingClosedBeadClear() && !IsJSONOutput() {
 		output.PrintWarningf(
 			"Force-clearing %s while its dispatch outcome is unknown: the original message may already have been delivered, so re-assigning can duplicate work. Verify pane %d before re-dispatching.",
 			current.BeadID, current.Pane,
@@ -215,27 +215,21 @@ func clearStoredAssignmentWithOptions(ctx context.Context, store *assignment.Ass
 	startedAt := time.Now().UTC()
 	projectDir := opts.projectDir
 	switch {
-	case opts.force && len(opts.expected) == 0:
-		clearing, err = store.BeginClearForce(ctx, current.BeadID, startedAt)
-	case opts.force:
-		clearing, err = store.BeginClearForceIfStatus(ctx, current.BeadID, startedAt, opts.expected...)
-	case current.DispatchState == assignment.DispatchSending:
+	case current.DispatchState == assignment.DispatchSending && (!opts.force || current.HasPendingClosedBeadClear() || current.ClosedBeadClearProject != ""):
 		if projectDir == "" {
 			projectDir, err = resolveAssignProjectDir(ctx, session)
 			if err != nil {
 				return nil, fmt.Errorf("%w: resolve project for %s: %w", assignment.ErrDispatchOutcomeUnknown, current.BeadID, err)
 			}
 		}
-		status, statusErr := bv.GetBeadStatusForMutation(ctx, projectDir, current.BeadID)
-		if statusErr != nil {
-			return nil, fmt.Errorf("%w: verify closure of %s: %w", assignment.ErrDispatchOutcomeUnknown, current.BeadID, statusErr)
+		clearing, err = store.BeginClearForClosedBeadIfCurrent(ctx, current, startedAt, projectDir, bv.GetBeadStatusForMutation, opts.expected...)
+		if err == nil {
+			projectDir = clearing.ClosedBeadClearProject
 		}
-		if !strings.EqualFold(strings.TrimSpace(status), "closed") {
-			return nil, fmt.Errorf("%w: bead %s has tracker status %q", assignment.ErrDispatchOutcomeUnknown, current.BeadID, status)
-		}
-		// Keep the status read, durable clear barrier, and external cleanup
-		// serialized with dispatch and assignment replacement for this bead.
-		clearing, err = store.BeginClearForClosedBeadIfCurrent(ctx, current, startedAt, opts.expected...)
+	case opts.force && len(opts.expected) == 0:
+		clearing, err = store.BeginClearForce(ctx, current.BeadID, startedAt)
+	case opts.force:
+		clearing, err = store.BeginClearForceIfStatus(ctx, current.BeadID, startedAt, opts.expected...)
 	case len(opts.expected) == 0:
 		clearing, err = store.BeginClear(ctx, current.BeadID, startedAt)
 	default:
@@ -845,8 +839,16 @@ func releaseAssignmentReservationsForClear(ctx context.Context, session string, 
 	return releaseReservations(ctx, session, current)
 }
 
+// Reservation cleanup follows the same project as the persisted closure proof.
+func clearReservationProject(ctx context.Context, session string, current *assignment.Assignment) (string, error) {
+	if current != nil && current.HasPendingClosedBeadClear() && current.ClosedBeadClearProject != "" {
+		return current.ClosedBeadClearProject, nil
+	}
+	return resolveAssignProjectDir(ctx, session)
+}
+
 func reconcileAndReleaseAssignmentReservationsForClear(ctx context.Context, session string, current *assignment.Assignment) ([]string, error) {
-	projectKey, err := resolveAssignProjectDir(ctx, session)
+	projectKey, err := clearReservationProject(ctx, session, current)
 	if err != nil {
 		return nil, err
 	}
@@ -902,7 +904,7 @@ func releaseFileReservationsWithIDs(ctx context.Context, session string, current
 		return nil, errors.New("assignment release barrier is required")
 	}
 	beadID := current.BeadID
-	projectKey, err := resolveAssignProjectDir(ctx, session)
+	projectKey, err := clearReservationProject(ctx, session, current)
 	if err != nil {
 		return nil, err
 	}
@@ -937,7 +939,7 @@ func releaseFileReservationsByStoredPaths(ctx context.Context, session string, c
 		return nil, errors.New("assignment release barrier is required")
 	}
 	beadID := current.BeadID
-	projectKey, err := resolveAssignProjectDir(ctx, session)
+	projectKey, err := clearReservationProject(ctx, session, current)
 	if err != nil {
 		return nil, err
 	}
@@ -962,7 +964,7 @@ func releaseFileReservations(ctx context.Context, session string, current *assig
 		return nil, errors.New("assignment release barrier is required")
 	}
 	beadID := current.BeadID
-	projectKey, err := resolveAssignProjectDir(ctx, session)
+	projectKey, err := clearReservationProject(ctx, session, current)
 	if err != nil {
 		return nil, err
 	}

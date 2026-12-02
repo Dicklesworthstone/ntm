@@ -3133,8 +3133,13 @@ func TestAssignmentClearRejectsUnknownDispatchOutcome(t *testing.T) {
 	priorGeneration.IdempotencyKey = "previous-attempt"
 	priorOwner := *stored
 	priorOwner.OccupancyKey = "%72"
+	project := t.TempDir()
+	if err := os.Mkdir(filepath.Join(project, ".beads"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	closed := func(context.Context, string, string) (string, error) { return "closed", nil }
 	for _, stale := range []*Assignment{&priorGeneration, &priorOwner} {
-		if _, err := store.BeginClearForClosedBeadIfCurrent(t.Context(), stale, now); !errors.Is(err, ErrAssignmentStatusMismatch) {
+		if _, err := store.BeginClearForClosedBeadIfCurrent(t.Context(), stale, now, project, closed); !errors.Is(err, ErrAssignmentStatusMismatch) {
 			t.Fatalf("clear from stale closure evidence: %v", err)
 		}
 		if _, applied, err := store.BeginClosedBeadReconciliationIfCurrent(t.Context(), stale, true); err != nil || applied {

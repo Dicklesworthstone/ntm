@@ -18,6 +18,7 @@ import (
 
 	"github.com/Dicklesworthstone/ntm/internal/events"
 	"github.com/Dicklesworthstone/ntm/internal/util"
+	"github.com/Dicklesworthstone/ntm/internal/worksource"
 )
 
 // ErrAssignmentStatusMismatch means a guarded mutation reloaded a different
@@ -135,6 +136,7 @@ type Assignment struct {
 	ClearState               AssignmentClearState `json:"clear_state,omitempty"`
 	ClearStartedAt           *time.Time           `json:"clear_started_at,omitempty"`
 	ClearError               string               `json:"clear_error,omitempty"`
+	ClosedBeadClearProject   string               `json:"closed_bead_clear_project,omitempty"`
 	PendingTerminalStatus    AssignmentStatus     `json:"pending_terminal_status,omitempty"`
 	PendingTerminalReason    string               `json:"pending_terminal_reason,omitempty"`
 	TerminalClaimReleased    bool                 `json:"terminal_claim_released,omitempty"`
@@ -1274,19 +1276,50 @@ func (s *AssignmentStore) BeginClearForceIfStatus(ctx context.Context, beadID st
 }
 
 type clearOptions struct {
-	force    bool
-	expected []AssignmentStatus
-	closed   *Assignment
+	force         bool
+	expected      []AssignmentStatus
+	closed        *Assignment
+	closedProject string
 }
 
-// BeginClearForClosedBeadIfCurrent starts or resumes cleanup of an ambiguous
-// dispatch whose bead the caller verified closed under the external cleanup
-// lock. Keep the send barrier until CompleteClear removes the row.
-func (s *AssignmentStore) BeginClearForClosedBeadIfCurrent(ctx context.Context, observed *Assignment, startedAt time.Time, expected ...AssignmentStatus) (*Assignment, error) {
+// HasPendingClosedBeadClear identifies an explicit clear that persisted its
+// closure evidence before releasing external resources. Older rows recorded
+// that evidence and the clear start in the same save, without a project path.
+func (a *Assignment) HasPendingClosedBeadClear() bool {
+	return a != nil && a.DispatchState == DispatchSending && a.PendingTerminalStatus == "" &&
+		(a.ClearState == ClearStateReservationReleasing || a.ClearState == ClearStateLeasesReleased) &&
+		a.StrandedDispatchReason == closedDispatchEvidence && a.ClearStartedAt != nil &&
+		a.StrandedDispatchResolvedAt != nil && a.StrandedDispatchResolvedAt.Equal(*a.ClearStartedAt)
+}
+
+// BeginClearForClosedBeadIfCurrent verifies closure before starting a clear.
+// Retries use the saved decision only for the same owner and project. The
+// caller holds the external cleanup lock through this call and claim release.
+func (s *AssignmentStore) BeginClearForClosedBeadIfCurrent(ctx context.Context, observed *Assignment, startedAt time.Time, projectDir string, readStatus func(context.Context, string, string) (string, error), expected ...AssignmentStatus) (*Assignment, error) {
 	if observed == nil || observed.DispatchState != DispatchSending {
 		return nil, errors.New("an observed outcome-unknown assignment is required")
 	}
-	return s.beginClear(ctx, observed.BeadID, startedAt, clearOptions{closed: observed, expected: expected})
+	project, err := worksource.ResolveBeadsProjectDir(projectDir)
+	if err != nil {
+		return nil, fmt.Errorf("%w: resolve project for %s: %w", ErrDispatchOutcomeUnknown, observed.BeadID, err)
+	}
+	if observed.ClosedBeadClearProject != "" {
+		if !observed.HasPendingClosedBeadClear() || observed.ClosedBeadClearProject != project {
+			return nil, fmt.Errorf("%w: clear of %s belongs to project %q", ErrDispatchOutcomeUnknown, observed.BeadID, observed.ClosedBeadClearProject)
+		}
+	} else {
+		if readStatus == nil {
+			return nil, fmt.Errorf("%w: no tracker lookup for %s", ErrDispatchOutcomeUnknown, observed.BeadID)
+		}
+		status, err := readStatus(ctx, project, observed.BeadID)
+		if err != nil {
+			return nil, fmt.Errorf("%w: verify closure of %s: %w", ErrDispatchOutcomeUnknown, observed.BeadID, err)
+		}
+		if !strings.EqualFold(strings.TrimSpace(status), "closed") {
+			return nil, fmt.Errorf("%w: bead %s has tracker status %q", ErrDispatchOutcomeUnknown, observed.BeadID, status)
+		}
+	}
+	return s.beginClear(ctx, observed.BeadID, startedAt, clearOptions{closed: observed, closedProject: project, expected: expected})
 }
 
 // BeginTerminalReconciliationIfCurrent durably records the desired terminal
@@ -1453,8 +1486,10 @@ func (s *AssignmentStore) beginTerminalReconciliationIfCurrent(ctx context.Conte
 	return cloneAssignment(current), true, nil
 }
 
+const closedDispatchEvidence = "Beads confirmed this bead closed while its dispatch outcome was unknown"
+
 func (a *Assignment) recordClosedDispatchEvidence(at time.Time) {
-	a.StrandedDispatchReason = "Beads confirmed this bead closed while its dispatch outcome was unknown"
+	a.StrandedDispatchReason = closedDispatchEvidence
 	a.StrandedDispatchResolvedAt = &at
 }
 
@@ -1486,8 +1521,19 @@ func (s *AssignmentStore) beginClearWithOperationLock(beadID string, startedAt t
 	if assignment.HasPendingPaneContinuation() {
 		return nil, fmt.Errorf("%w: cannot clear %s", ErrPaneContinuationPending, beadID)
 	}
-	if opts.closed != nil && (!SameAssignmentOwner(opts.closed, assignment) || assignment.DispatchState != DispatchSending || assignment.PendingTerminalStatus != "") {
-		return nil, fmt.Errorf("%w: outcome-unknown assignment %s changed before clear", ErrAssignmentStatusMismatch, beadID)
+	if assignment.ClosedBeadClearProject != "" && opts.closed == nil {
+		return nil, fmt.Errorf("%w: resume the clear of %s in project %q", ErrDispatchOutcomeUnknown, beadID, assignment.ClosedBeadClearProject)
+	}
+	if observed := opts.closed; observed != nil {
+		if !SameAssignmentOwner(observed, assignment) || observed.ClaimActor != assignment.ClaimActor ||
+			assignment.DispatchState != DispatchSending || assignment.PendingTerminalStatus != "" ||
+			observed.ClosedBeadClearProject != assignment.ClosedBeadClearProject || observed.ClearState != assignment.ClearState {
+			return nil, fmt.Errorf("%w: outcome-unknown assignment %s changed before clear", ErrAssignmentStatusMismatch, beadID)
+		}
+		if assignment.ClearState != ClearStateNone && (!assignment.HasPendingClosedBeadClear() ||
+			observed.ClearStartedAt == nil || !assignment.ClearStartedAt.Equal(*observed.ClearStartedAt)) {
+			return nil, fmt.Errorf("%w: clear of %s changed before resumption", ErrAssignmentStatusMismatch, beadID)
+		}
 	}
 	if len(opts.expected) > 0 && !assignmentStatusAllowed(assignment.Status, opts.expected) {
 		return nil, fmt.Errorf("%w: %s is %s, expected %s", ErrAssignmentStatusMismatch, beadID, assignment.Status, formatAssignmentStatuses(opts.expected))
@@ -1498,24 +1544,26 @@ func (s *AssignmentStore) beginClearWithOperationLock(beadID string, startedAt t
 	if strings.TrimSpace(assignment.PendingCompletionEventID) != "" {
 		return nil, fmt.Errorf("%w: cannot clear %s before event %s is acknowledged", ErrCompletionEventPending, beadID, assignment.PendingCompletionEventID)
 	}
-	if assignment.ClearState != ClearStateNone {
+	if assignment.ClearState != ClearStateNone && (opts.closed == nil || assignment.ClosedBeadClearProject != "") {
 		return cloneAssignment(assignment), nil
 	}
-	if startedAt.IsZero() {
-		startedAt = time.Now().UTC()
-	}
 	previous := cloneAssignment(assignment)
-	if opts.closed != nil {
-		assignment.recordClosedDispatchEvidence(startedAt)
-	} else if assignment.DispatchState == DispatchSending {
-		// Force-clear only: terminalize the outcome-unknown dispatch barrier
-		// so the release below can proceed and a later retry stays possible.
-		assignment.DispatchState = DispatchPending
-		assignment.LastDispatchError = "force-cleared after dispatch outcome became unknown"
+	if assignment.ClearState == ClearStateNone {
+		if startedAt.IsZero() {
+			startedAt = time.Now().UTC()
+		}
+		if opts.closed != nil {
+			assignment.recordClosedDispatchEvidence(startedAt)
+		} else if assignment.DispatchState == DispatchSending {
+			assignment.DispatchState = DispatchPending
+			assignment.LastDispatchError = "force-cleared after dispatch outcome became unknown"
+		}
+		assignment.ClearState = ClearStateReservationReleasing
+		assignment.ClearStartedAt = &startedAt
+		assignment.ClearError = ""
 	}
-	assignment.ClearState = ClearStateReservationReleasing
-	assignment.ClearStartedAt = &startedAt
-	assignment.ClearError = ""
+	// Upgrading a verified legacy barrier must preserve its release checkpoint.
+	assignment.ClosedBeadClearProject = opts.closedProject
 	if s.replace == nil {
 		s.replace = make(map[string]struct{})
 	}
