@@ -1,299 +1,57 @@
 package quota
 
 import (
-	"fmt"
 	"testing"
-	"time"
+
+	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
 
-func TestParseClaudeUsage(t *testing.T) {
-	tests := []struct {
-		name         string
-		input        string
-		wantSession  float64
-		wantWeekly   float64
-		wantPeriod   float64
-		wantSonnet   float64
-		wantResetStr string
-		wantLimited  bool
+func TestReadVisibleClaudeQuotaMeters(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		output  string
+		session float64
+		weekly  float64
+		sonnet  float64
 	}{
 		{
-			name: "standard usage output",
-			input: `Usage Information
-Session: 45%
-Weekly: 72%
-Period: 30%
-Sonnet: 38%
-Resets: Monday 00:00 UTC`,
-			wantSession:  45,
-			wantWeekly:   72,
-			wantPeriod:   30,
-			wantSonnet:   38,
-			wantResetStr: "Monday 00:00 UTC",
-			wantLimited:  false,
+			name:    "separate session weekly and sonnet meters",
+			output:  "Usage\nCurrent session: 42% used\nCurrent week (all models): 73% used\nCurrent week (Sonnet only): 91% used\nEsc to cancel",
+			session: 42, weekly: 73, sonnet: 91,
 		},
 		{
-			name: "verbose format",
-			input: `Session usage: 55.5%
-Weekly usage: 82.3%
-5-hour period: 40%
-Sonnet weekly: 25%`,
-			wantSession: 55.5,
-			wantWeekly:  82.3,
-			wantPeriod:  40,
-			wantSonnet:  25,
-			wantLimited: false,
+			name:    "split decimal meter",
+			output:  "Usage\nCurrent session\n████░ 42.5% used\nEsc to cancel",
+			session: 42.5,
 		},
 		{
-			name: "rate limited indicator",
-			input: `Session: 100%
-Weekly: 98%
-Rate limit exceeded. Please wait.`,
-			wantSession: 100,
-			wantWeekly:  98,
-			wantLimited: true,
+			name:   "highest general weekly meter",
+			output: "Usage\nCurrent week: 92% used\nWeekly limit: 64% used\nEsc to cancel",
+			weekly: 92,
 		},
 		{
-			name: "limited keyword",
-			input: `Session: 90%
-You are currently limited`,
-			wantSession: 90,
-			wantLimited: true,
+			name:   "invalid meter does not hide valid weekly evidence",
+			output: "Usage\nCurrent session: 101% used\nCurrent week: 35% used\nEsc to cancel",
+			weekly: 35,
 		},
 		{
-			name: "decimal percentages",
-			input: `Session: 45.7%
-Weekly: 72.333%`,
-			wantSession: 45.7,
-			wantWeekly:  72.333,
+			name:    "old refusal does not contaminate open panel",
+			output:  "You've hit your limit.\nUsage\nCurrent session: 20% used\nEsc to cancel",
+			session: 20,
 		},
-		{
-			name: "reset with in hours",
-			input: `Session: 50%
-Resets in 3 hours`,
-			wantSession:  50,
-			wantResetStr: "in 3 hours",
-		},
-		{
-			name:        "empty input",
-			input:       "",
-			wantSession: 0,
-			wantWeekly:  0,
-			wantLimited: false,
-		},
-		{
-			name:        "no matching patterns",
-			input:       "Some random output with no quota info",
-			wantSession: 0,
-			wantWeekly:  0,
-			wantLimited: false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			info := &QuotaInfo{}
-			_, err := parseClaudeUsage(info, tt.input)
-			if err != nil {
-				t.Errorf("parseClaudeUsage() error = %v", err)
-				return
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logPath := installVisibleQuotaTmux(t, tc.output, "")
+			info, err := ReadVisibleQuota(t.Context(), tmux.Pane{ID: "%42", Type: tmux.AgentClaude, Width: 80}, ProviderClaude)
+			assertVisibleQuotaCommands(t, logPath, "capture-pane -t %42 -p -S 0\n")
+			if err != nil || info == nil {
+				t.Fatalf("ReadVisibleQuota = (%+v, %v), want visible meters", info, err)
 			}
-
-			if info.SessionUsage != tt.wantSession {
-				t.Errorf("SessionUsage = %v, want %v", info.SessionUsage, tt.wantSession)
+			if info.SessionUsage != tc.session || info.WeeklyUsage != tc.weekly || info.SonnetUsage != tc.sonnet {
+				t.Fatalf("meters = %+v, want session=%v weekly=%v sonnet=%v", info, tc.session, tc.weekly, tc.sonnet)
 			}
-			if info.WeeklyUsage != tt.wantWeekly {
-				t.Errorf("WeeklyUsage = %v, want %v", info.WeeklyUsage, tt.wantWeekly)
-			}
-			if info.PeriodUsage != tt.wantPeriod {
-				t.Errorf("PeriodUsage = %v, want %v", info.PeriodUsage, tt.wantPeriod)
-			}
-			if info.SonnetUsage != tt.wantSonnet {
-				t.Errorf("SonnetUsage = %v, want %v", info.SonnetUsage, tt.wantSonnet)
-			}
-			if info.ResetString != tt.wantResetStr {
-				t.Errorf("ResetString = %v, want %v", info.ResetString, tt.wantResetStr)
-			}
-			if info.IsLimited != tt.wantLimited {
-				t.Errorf("IsLimited = %v, want %v", info.IsLimited, tt.wantLimited)
-			}
-		})
-	}
-}
-
-func TestParseClaudeStatus(t *testing.T) {
-	tests := []struct {
-		name        string
-		input       string
-		wantAccount string
-		wantOrg     string
-		wantLogin   string
-	}{
-		{
-			name: "full status output",
-			input: `Status Information
-Logged in as: user@example.com
-Organization: Personal
-Login method: Google OAuth`,
-			wantAccount: "user@example.com",
-			wantOrg:     "Personal",
-			wantLogin:   "Google OAuth",
-		},
-		{
-			name: "account format",
-			input: `Account: test@anthropic.com
-Org: Anthropic Inc`,
-			wantAccount: "test@anthropic.com",
-			wantOrg:     "Anthropic Inc",
-		},
-		{
-			name: "email format",
-			input: `Email: dev@company.io
-Organization: Company Workspace`,
-			wantAccount: "dev@company.io",
-			wantOrg:     "Company Workspace",
-		},
-		{
-			name: "authentication format",
-			input: `Auth: API Key
-Account: api-user@service.com`,
-			wantAccount: "api-user@service.com",
-			wantLogin:   "API Key",
-		},
-		{
-			name:        "empty input",
-			input:       "",
-			wantAccount: "",
-			wantOrg:     "",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			info := &QuotaInfo{}
-			parseClaudeStatus(info, tt.input)
-
-			if info.AccountID != tt.wantAccount {
-				t.Errorf("AccountID = %v, want %v", info.AccountID, tt.wantAccount)
-			}
-			if info.Organization != tt.wantOrg {
-				t.Errorf("Organization = %v, want %v", info.Organization, tt.wantOrg)
-			}
-			if info.LoginMethod != tt.wantLogin {
-				t.Errorf("LoginMethod = %v, want %v", info.LoginMethod, tt.wantLogin)
-			}
-		})
-	}
-}
-
-func TestParseResetTime(t *testing.T) {
-	tests := []struct {
-		name      string
-		input     string
-		wantValid bool
-	}{
-		{
-			name:      "in hours",
-			input:     "in 3 hours",
-			wantValid: true,
-		},
-		{
-			name:      "in minutes",
-			input:     "in 30 minutes",
-			wantValid: true,
-		},
-		{
-			name:      "monday",
-			input:     "Monday 00:00 UTC",
-			wantValid: true,
-		},
-		{
-			name:      "tomorrow",
-			input:     "tomorrow at midnight",
-			wantValid: true,
-		},
-		{
-			name:      "unparseable",
-			input:     "some random string",
-			wantValid: false,
-		},
-		{
-			name:      "empty",
-			input:     "",
-			wantValid: false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := parseResetTime(tt.input)
-
-			if tt.wantValid {
-				if result.IsZero() {
-					t.Errorf("Expected valid time for input %q, got zero time", tt.input)
-				}
-				// Note: Reset times are generally in the future,
-				// but we don't assert on that for edge cases
-			} else {
-				if !result.IsZero() {
-					t.Errorf("Expected zero time for input %q, got %v", tt.input, result)
-				}
-			}
-		})
-	}
-}
-
-func TestParseResetTimeInHours(t *testing.T) {
-	now := time.Now().UTC()
-
-	result := parseResetTime("in 5 hours")
-	if result.IsZero() {
-		t.Fatal("Expected valid time")
-	}
-
-	// Should be approximately 5 hours from now (within 1 minute tolerance)
-	expected := now.Add(5 * time.Hour)
-	diff := result.Sub(expected)
-	if diff < -time.Minute || diff > time.Minute {
-		t.Errorf("Reset time %v should be ~5 hours from now, diff = %v", result, diff)
-	}
-}
-
-func TestParseResetTimeInMinutes(t *testing.T) {
-	now := time.Now().UTC()
-
-	result := parseResetTime("in 45 mins")
-	if result.IsZero() {
-		t.Fatal("Expected valid time")
-	}
-
-	expected := now.Add(45 * time.Minute)
-	diff := result.Sub(expected)
-	if diff < -time.Minute || diff > time.Minute {
-		t.Errorf("Reset time should be ~45 mins from now, diff = %v", diff)
-	}
-}
-
-func TestParseLimitedIndicators(t *testing.T) {
-	limitedInputs := []string{
-		"Rate limit exceeded",
-		"You are rate limited",
-		"Please retry later",
-		"Quota exceeded, please wait",
-		"Session: 100%\nLimited until reset",
-	}
-
-	for i, input := range limitedInputs {
-		name := input
-		if len(name) > 30 {
-			name = name[:30]
-		}
-		t.Run(fmt.Sprintf("%d_%s", i, name), func(t *testing.T) {
-			info := &QuotaInfo{}
-			_, _ = parseClaudeUsage(info, input)
-
-			if !info.IsLimited {
-				t.Errorf("Expected IsLimited=true for input containing limited indicator")
+			if info.Provider != ProviderClaude || info.FetchedAt.IsZero() || info.IsLimited || info.Error != "" {
+				t.Fatalf("visible meter is a successful measurement, not a refusal: %+v", info)
 			}
 		})
 	}

@@ -1,5 +1,5 @@
-// Package quota provides real-time quota tracking for AI providers
-// by parsing CLI command outputs (e.g., `claude /usage`).
+// Package quota observes AI-provider quota evidence already visible in agent
+// panes. Inspecting quota never sends input to an agent.
 package quota
 
 import (
@@ -142,7 +142,8 @@ type pollerHandle struct {
 
 // Fetcher interface for quota fetching (allows mocking in tests)
 type Fetcher interface {
-	// FetchQuota fetches quota info for a pane running a specific provider
+	// FetchQuota reads quota info for a pane running a specific provider.
+	// It must not send input or otherwise change the pane's state.
 	FetchQuota(ctx context.Context, paneID string, provider Provider) (*QuotaInfo, error)
 }
 

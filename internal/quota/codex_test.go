@@ -1,223 +1,63 @@
 package quota
 
-import "testing"
+import (
+	"testing"
 
-// Fixture strings representing plausible Codex CLI output formats.
-// These are heuristic guesses — update when real output is captured.
-const (
-	codexFixtureUsageFull = `Codex CLI v0.9.1
-Usage: 42.7%
-Limit: 85%
-Rate limit warning: approaching threshold`
-
-	codexFixtureUsageOnly = `Usage: 18.3%`
-
-	codexFixtureLimitOnly = `Limit: 60%`
-
-	codexFixtureRateLimited = `Error: rate limit exceeded
-Please wait before retrying.`
-
-	codexFixtureStatusFull = `Account: user-abc123
-Organization: Acme Corp`
+	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
 
-func TestParseCodexUsage_FixtureFull(t *testing.T) {
-	t.Parallel()
-
-	info := &QuotaInfo{}
-	found, err := parseCodexUsage(info, codexFixtureUsageFull)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !found {
-		t.Fatal("expected found=true for full fixture; fail-closed would treat this as unknown")
-	}
-	if info.SessionUsage != 42.7 {
-		t.Errorf("SessionUsage = %v, want 42.7", info.SessionUsage)
-	}
-	if info.WeeklyUsage != 85 {
-		t.Errorf("WeeklyUsage = %v, want 85", info.WeeklyUsage)
-	}
-	if !info.IsLimited {
-		t.Error("expected IsLimited=true (fixture contains 'rate limit')")
-	}
-}
-
-func TestParseCodexUsage_FixtureUsageOnly(t *testing.T) {
-	t.Parallel()
-
-	info := &QuotaInfo{}
-	found, err := parseCodexUsage(info, codexFixtureUsageOnly)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !found {
-		t.Fatal("expected found=true for usage-only fixture")
-	}
-	if info.SessionUsage != 18.3 {
-		t.Errorf("SessionUsage = %v, want 18.3", info.SessionUsage)
-	}
-	if info.WeeklyUsage != 0 {
-		t.Errorf("WeeklyUsage = %v, want 0 (not present in fixture)", info.WeeklyUsage)
-	}
-}
-
-func TestParseCodexUsage_FixtureLimitOnly(t *testing.T) {
-	t.Parallel()
-
-	info := &QuotaInfo{}
-	found, err := parseCodexUsage(info, codexFixtureLimitOnly)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !found {
-		t.Fatal("expected found=true for limit-only fixture")
-	}
-	if info.SessionUsage != 0 {
-		t.Errorf("SessionUsage = %v, want 0 (not present in fixture)", info.SessionUsage)
-	}
-	if info.WeeklyUsage != 60 {
-		t.Errorf("WeeklyUsage = %v, want 60", info.WeeklyUsage)
-	}
-}
-
-func TestParseCodexUsage_FixtureRateLimited(t *testing.T) {
-	t.Parallel()
-
-	info := &QuotaInfo{}
-	found, err := parseCodexUsage(info, codexFixtureRateLimited)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !found {
-		t.Fatal("expected found=true when rate limited indicator present")
-	}
-	if !info.IsLimited {
-		t.Error("expected IsLimited=true for rate-limited fixture")
-	}
-}
-
-// --- Fail-closed behavior tests ---
-// When the parser cannot match any patterns, found must be false so callers
-// treat the result as "unknown" rather than "zero usage" (which would be
-// dangerously optimistic).
-
-func TestParseCodexUsage_FailClosed_GarbageInput(t *testing.T) {
-	t.Parallel()
-
-	info := &QuotaInfo{}
-	found, err := parseCodexUsage(info, "absolutely no recognizable content here 🚫🤖")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if found {
-		t.Fatal("expected found=false for garbage input (fail-closed: unknown, not zero)")
-	}
-	// All numeric fields must remain at zero-value — nothing was parsed.
-	if info.SessionUsage != 0 || info.WeeklyUsage != 0 {
-		t.Errorf("numeric fields should be zero when nothing parsed: session=%v weekly=%v",
-			info.SessionUsage, info.WeeklyUsage)
-	}
-	if info.IsLimited {
-		t.Error("IsLimited should be false when nothing matched")
-	}
-}
-
-func TestParseCodexUsage_FailClosed_EmptyString(t *testing.T) {
-	t.Parallel()
-
-	info := &QuotaInfo{}
-	found, err := parseCodexUsage(info, "")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if found {
-		t.Fatal("expected found=false for empty string (fail-closed: unknown, not zero)")
-	}
-	if info.SessionUsage != 0 || info.WeeklyUsage != 0 {
-		t.Errorf("numeric fields should be zero for empty input: session=%v weekly=%v",
-			info.SessionUsage, info.WeeklyUsage)
-	}
-	if info.IsLimited {
-		t.Error("IsLimited should be false for empty input")
-	}
-}
-
-func TestParseCodexUsage_FailClosed_NearMissPatterns(t *testing.T) {
-	t.Parallel()
-
-	// Strings that look similar to real patterns but should NOT match.
-	nearMisses := []struct {
-		name  string
-		input string
+func TestDetectUsageLimit(t *testing.T) {
+	for _, tc := range []struct {
+		output string
+		want   bool
 	}{
-		{"percentage without label", "42%"},
-		{"usage without percentage", "Usage: high"},
-		{"numeric without context", "12.5"},
-		{"html-like", "<usage>50</usage>"},
-		{"neutral quota prose", "Quota remaining is healthy"},
-		{"unlimited plan prose", "This account has unlimited quota"},
-		{"quota without codex limit label", "Quota: 80%"},
-	}
-
-	for _, nm := range nearMisses {
-		t.Run(nm.name, func(t *testing.T) {
-			t.Parallel()
-			info := &QuotaInfo{}
-			found, err := parseCodexUsage(info, nm.input)
-			if err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-			if found {
-				t.Errorf("expected found=false for near-miss %q (fail-closed)", nm.input)
+		{"rate limit exceeded", true},
+		{"RATE-LIMITED", true},
+		{"You've hit your usage limit. Try again later.", true},
+		{"You have reached your plan limit.", true},
+		{"quota exhausted", true},
+		{"exceeded quota", true},
+		{"limit reached", true},
+		{"The test fixture includes a rate limit error.", true},
+		{"", false},
+		{"Usage: 99%", false},
+		{"Limit: 100%", false},
+		{"Quota overview", false},
+		{"Rate plan overview", false},
+		{"Unlimited requests", false},
+	} {
+		t.Run(tc.output, func(t *testing.T) {
+			if got := DetectUsageLimit(tc.output); got != tc.want {
+				t.Errorf("DetectUsageLimit(%q) = %v, want %v", tc.output, got, tc.want)
 			}
 		})
 	}
 }
 
-func TestParseCodexUsage_NeutralQuotaTextDoesNotLookLimited(t *testing.T) {
-	t.Parallel()
-
-	info := &QuotaInfo{}
-	found, err := parseCodexUsage(info, "Limit: 60%\nQuota remaining is healthy\nThis account has unlimited quota")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !found {
-		t.Fatal("expected found=true from Limit percentage")
-	}
-	if info.WeeklyUsage != 60 {
-		t.Fatalf("WeeklyUsage = %v, want 60", info.WeeklyUsage)
-	}
-	if info.IsLimited {
-		t.Fatal("neutral quota/unlimited text must not set IsLimited")
-	}
-}
-
-// --- Status parsing tests ---
-
-func TestParseCodexStatus_FixtureFull(t *testing.T) {
-	t.Parallel()
-
-	info := &QuotaInfo{}
-	parseCodexStatus(info, codexFixtureStatusFull)
-	if info.AccountID != "user-abc123" {
-		t.Errorf("AccountID = %q, want %q", info.AccountID, "user-abc123")
-	}
-	if info.Organization != "Acme Corp" {
-		t.Errorf("Organization = %q, want %q", info.Organization, "Acme Corp")
-	}
-}
-
-func TestParseCodexStatus_EmptyInput(t *testing.T) {
-	t.Parallel()
-
-	info := &QuotaInfo{}
-	parseCodexStatus(info, "")
-	if info.AccountID != "" {
-		t.Errorf("AccountID should be empty for empty input, got %q", info.AccountID)
-	}
-	if info.Organization != "" {
-		t.Errorf("Organization should be empty for empty input, got %q", info.Organization)
+// Recognizing limit words is not enough to make an old or quoted error a
+// current quota observation.
+func TestReadVisibleCodexQuotaRequiresCurrentRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		output  string
+		limited bool
+	}{
+		{"current refusal above idle footer", "You've hit your usage limit.\n› Type a message", true},
+		{"new response supersedes refusal", "You've hit your usage limit.\nThe requested update is complete.\n›", false},
+		{"draft supersedes refusal", "You've hit your usage limit.\n› Continue with the next task", false},
+		{"quoted error in response", "The test fixture includes a rate limit error.\n›", false},
+		{"generic percentages are not quota", "Codex CLI\nUsage: 99%\nLimit: 100%\n›", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logPath := installVisibleQuotaTmux(t, tc.output, "")
+			info, err := ReadVisibleQuota(t.Context(), tmux.Pane{ID: "%42", Type: tmux.AgentCodex, Width: 80}, ProviderCodex)
+			assertVisibleQuotaCommands(t, logPath, "capture-pane -t %42 -p -S 0\n")
+			if err != nil || (info != nil) != tc.limited {
+				t.Fatalf("ReadVisibleQuota = (%+v, %v), want limited=%v", info, err, tc.limited)
+			}
+			if info != nil && (!info.IsLimited || info.Provider != ProviderCodex) {
+				t.Fatalf("current refusal = %+v", info)
+			}
+		})
 	}
 }

@@ -33,8 +33,9 @@ func newQuotaCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "quota [session]",
 		Short: "Check agent quota usage and manage provider cooldowns",
-		Long: `Query agents for their current quota usage and inspect or reset adaptive provider rate-limit cooldowns.
-Sends /usage command to supported agents (Claude) and parses the output.
+		Long: `Read visible agent quota usage and inspect or reset adaptive provider rate-limit cooldowns.
+Quota scanning only captures existing pane output; it never sends commands or opens
+agent menus. Working panes and panes without current quota evidence report unknown usage.
 
 Examples:
   ntm quota myproject
@@ -69,7 +70,7 @@ Examples:
 				session = args[0]
 			}
 
-			res, err := ResolveSession(session, cmd.OutOrStdout())
+			res, err := ResolveSessionWithOptionsContext(cmd.Context(), session, cmd.OutOrStdout(), SessionResolveOptions{})
 			if err != nil {
 				return err
 			}
@@ -79,7 +80,7 @@ Examples:
 			res.ExplainIfInferred(os.Stderr)
 
 			session = res.Session
-			return runQuota(session)
+			return runQuota(cmd.Context(), session)
 		},
 	}
 
@@ -195,28 +196,35 @@ func runQuotaRateLimitOps(out io.Writer, showOnly bool, clearCooldown, resetProv
 	return w.Flush()
 }
 
-func runQuota(session string) error {
+func runQuota(ctx context.Context, session string) error {
+	if ctx == nil {
+		return fmt.Errorf("quota scan context is required")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := tmux.EnsureInstalled(); err != nil {
 		return err
 	}
 
-	panes, err := tmux.GetPanes(session)
+	panes, err := tmux.GetPanesContext(ctx, session)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
 	if err != nil {
 		return err
 	}
 
-	fetcher := &quota.PTYFetcher{
-		CommandTimeout: 5 * time.Second,
-	}
-
-	var results []*quota.QuotaInfo
-	ctx := context.Background()
+	results := make([]*quota.QuotaInfo, 0, len(panes))
 
 	if !IsJSONOutput() {
-		fmt.Printf("Querying quota for session '%s'...\n", session)
+		fmt.Printf("Reading visible quota for session '%s'...\n", session)
 	}
 
 	for _, p := range panes {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		provider, ok := quotaProviderForAgentType(p.Type)
 		if !ok {
 			continue // Skip user/unknown panes
@@ -226,17 +234,22 @@ func runQuota(session string) error {
 			fmt.Printf("  Checking pane %d (%s)...\n", p.Index, provider)
 		}
 
-		info, err := fetcher.FetchQuota(ctx, p.ID, provider)
-		if err != nil {
-			if !IsJSONOutput() {
-				fmt.Printf("    Error: %v\n", err)
-			}
-			continue
+		info, err := quota.ReadVisibleQuota(ctx, p, provider)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
 		}
-		if info.Error != "" {
-			if !IsJSONOutput() {
-				fmt.Printf("    Error: %s\n", info.Error)
+		if info == nil {
+			info = &quota.QuotaInfo{
+				Provider:  provider,
+				FetchedAt: time.Now(),
+				Error:     "no current quota evidence in visible pane output",
 			}
+		}
+		if err != nil {
+			info.Error = err.Error()
+		}
+		if info.Error != "" && !IsJSONOutput() {
+			fmt.Printf("    Unknown: %s\n", info.Error)
 		}
 		if info.Unsupported != "" && !IsJSONOutput() {
 			fmt.Printf("    %s: %s\n", provider, info.Unsupported)
