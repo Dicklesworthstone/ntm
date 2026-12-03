@@ -634,13 +634,14 @@ var claudeSessionIDPattern = regexp.MustCompile(`^[A-Za-z0-9-]{8,128}$`)
 // kernel start time. Requiring that start time to match the live process
 // rejects a record left behind by an earlier process with the same PID. Panes
 // sharing one directory each resolve to their own session this way, where the
-// newest transcript in the directory cannot tell them apart. Off Linux the
-// start time cannot be checked, so no binding is made.
+// newest transcript in the directory cannot tell them apart. Where the start
+// time cannot be checked (platforms other than Linux and macOS), no binding
+// is made.
 func claudeProcessSession(agentType, home string, pid int) *Info {
 	if home == "" || pid <= 0 {
 		return nil
 	}
-	start, ok := linuxProcessStartTicks(pid)
+	start, ok := claudeProcessStart(pid)
 	if !ok {
 		return nil
 	}
@@ -675,6 +676,34 @@ func claudeProcessSession(agentType, home string, pid int) *Info {
 		}
 	}
 	return info
+}
+
+// claudeProcStartLayout is how Claude Code records procStart on macOS: the
+// `ps -o lstart=` rendering of the start time in UTC and the C locale, for
+// example "Wed Dec  2 04:33:14 2026".
+const claudeProcStartLayout = "Mon Jan _2 15:04:05 2006"
+
+// claudeProcessStart returns a live process's start time in the form Claude
+// Code writes as procStart: clock ticks since boot on Linux, and on macOS the
+// UTC lstart rendering, which has one-second resolution like the record. Before
+// macOS was handled here, every Claude pane there went without a session
+// binding, so neither `context status` nor rotation had its usage (ntm#410).
+func claudeProcessStart(pid int) (string, bool) {
+	switch runtime.GOOS {
+	case "linux":
+		return linuxProcessStartTicks(pid)
+	case "darwin":
+		if pid <= 0 {
+			return "", false
+		}
+		started, err := processutil.StartTime(pid)
+		if err != nil || started.IsZero() {
+			return "", false
+		}
+		return started.UTC().Format(claudeProcStartLayout), true
+	default:
+		return "", false
+	}
 }
 
 // linuxProcessStartTicks returns a process's start time in clock ticks since

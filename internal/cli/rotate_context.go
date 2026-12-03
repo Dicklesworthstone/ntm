@@ -1066,6 +1066,9 @@ func defaultRotateContextManualDeps(w io.Writer) rotateContextManualDeps {
 }
 
 func probeAgentMonitorUsage(ctx context.Context, monitor *ctxmon.ContextMonitor, agentID, paneID string, usage *ctxmon.TranscriptUsage, transcriptPath string) {
+	if usage != nil && usage.ContextWindow > 0 {
+		monitor.SetContextWindow(agentID, int64(usage.ContextWindow))
+	}
 	if paneID != "" {
 		if captured, err := tmux.CapturePaneOutputContext(ctx, paneID, 60); err == nil && captured != "" && ctxmon.ParseRobotModeContext(captured) != nil {
 			monitor.UpdateFromRobotMode(agentID, captured)
