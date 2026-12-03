@@ -972,8 +972,55 @@ func terminalReconciliationAlreadyCompleted(current *assignment.Assignment, stat
 	return status == assignment.StatusCompleted
 }
 
+// assignWatchMaintainer runs one session-coordination pass while watch mode
+// holds the session's coordination claim.
 type assignWatchMaintainer interface {
-	MaintainAssignments(context.Context) error
+	MaintainSession(context.Context) error
+}
+
+// assignWatchCoordinator is the session coordinator hosted by an
+// `assign --watch` that maintains reservations. Its claim pauses the session
+// monitor's coordinator, so it runs what that coordinator would have run
+// (assignment maintenance plus the configured [rotation] trigger,
+// [integrations.caam] auto_failover, mail nudges and conflict negotiation)
+// except auto-assignment, which the watch itself does. Before ntm#411 and
+// ntm#412 it ran only assignment maintenance, so those features stopped for as
+// long as the watch ran.
+type assignWatchCoordinator struct {
+	coord    *coordinator.SessionCoordinator
+	features []string
+	warning  string
+}
+
+// MaintainSession runs one coordinator cycle. With auto-assignment off, the
+// cycle maintains assignments first; a degraded observation still permits that
+// maintenance but skips the other actions for that pass.
+func (w *assignWatchCoordinator) MaintainSession(ctx context.Context) error {
+	_, err := w.coord.RunCycle(ctx)
+	return err
+}
+
+// hostedFeatures names the coordinator features this watch runs besides
+// assignment maintenance, and any reason the session's configured features
+// could not be loaded.
+func (w *assignWatchCoordinator) hostedFeatures() ([]string, string) {
+	return append([]string(nil), w.features...), w.warning
+}
+
+// assignWatchCoordinatorConfig derives the watch's coordinator settings from
+// the selected config the way the session monitor does, minus the features
+// the watch must not host: auto-assignment (the watch is the session's only
+// assigner), conflict notification (left to `ntm coordinator run`, as under
+// the monitor), and digests (sent only by a running coordinator loop).
+func assignWatchCoordinatorConfig() (coordinator.CoordinatorConfig, *config.Config, string) {
+	runtime, ntm, err := loadCoordinatorRuntimeConfigFrom(selectedConfigPath())
+	warning := ""
+	if err != nil {
+		runtime, ntm = coordinator.DefaultCoordinatorConfig(), nil
+		warning = fmt.Sprintf("config did not load; maintaining assignments only: %v", err)
+	}
+	runtime.AutoAssign, runtime.ConflictNotify, runtime.SendDigests = false, false, false
+	return runtime, ntm, warning
 }
 
 func newAssignWatchMaintainer(ctx context.Context, session, projectDir string) (assignWatchMaintainer, error) {
@@ -996,8 +1043,21 @@ func newAssignWatchMaintainer(ctx context.Context, session, projectDir string) (
 		return nil, fmt.Errorf("resolve assignment maintenance project: %w", err)
 	}
 	projectDir = agentmail.CanonicalProjectKey(projectDir)
-	name := resolveCoordinatorIdentity(ctx, nil, session, projectDir)
-	return coordinator.New(session, projectDir, newAgentMailClient(projectDir), name).WithCompletionEvents(), nil
+	runtime, ntm, warning := assignWatchCoordinatorConfig()
+	features := coordinatorEnabledFeatures(runtime, ntm)
+	mailClient := newAgentMailClient(projectDir)
+	// Like the session monitor: maintenance alone reads the saved coordinator
+	// identity and never registers one; an enabled feature may need to.
+	var identityClient *agentmail.Client
+	if len(features) > 0 {
+		identityClient = mailClient
+	}
+	name := resolveCoordinatorIdentity(ctx, identityClient, session, projectDir)
+	coord := coordinator.New(session, projectDir, mailClient, name).
+		WithConfig(runtime).
+		WithNTMConfig(ntm).
+		WithCompletionEvents()
+	return &assignWatchCoordinator{coord: coord, features: features, warning: warning}, nil
 }
 
 // WatchLoop manages the continuous auto-assignment watch mode.
@@ -1175,6 +1235,15 @@ func (w *WatchLoop) Run(ctx context.Context) error {
 		}
 		if maintainer == nil {
 			return errors.New("assignment maintenance is unavailable")
+		}
+		if hosted, ok := maintainer.(interface{ hostedFeatures() ([]string, string) }); ok {
+			features, warning := hosted.hostedFeatures()
+			if len(features) > 0 {
+				w.logf("Watch mode also runs the session coordinator's %s", strings.Join(features, ", "))
+			}
+			if warning != "" {
+				fmt.Fprintf(os.Stderr, "[%s] Warning: session coordinator features: %s\n", time.Now().Format("15:04:05"), warning)
+			}
 		}
 	}
 
@@ -1365,14 +1434,29 @@ func (w *WatchLoop) maintainAssignmentLeases(ctx context.Context, maintainer ass
 	if interval <= 0 || interval > 30*time.Second {
 		interval = 30 * time.Second
 	}
+	// A maintenance-only pass is bounded. A hosted feature may act inside the
+	// pass (an auto-confirmed context rotation replaces the agent), and, as in
+	// the session monitor's coordinator loop, only watch shutdown may cancel it.
+	bounded := true
+	if hosted, ok := maintainer.(interface{ hostedFeatures() ([]string, string) }); ok {
+		if features, _ := hosted.hostedFeatures(); len(features) > 0 {
+			bounded = false
+		}
+	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		passCtx, cancel := context.WithTimeout(ctx, w.assignmentMaintenanceTimeout())
-		err := maintainer.MaintainAssignments(passCtx)
+		var passCtx context.Context
+		var cancel context.CancelFunc
+		if bounded {
+			passCtx, cancel = context.WithTimeout(ctx, w.assignmentMaintenanceTimeout())
+		} else {
+			passCtx, cancel = context.WithCancel(ctx)
+		}
+		err := maintainer.MaintainSession(passCtx)
 		err = errors.Join(err, passCtx.Err())
 		cancel()
 		if ctx.Err() != nil {

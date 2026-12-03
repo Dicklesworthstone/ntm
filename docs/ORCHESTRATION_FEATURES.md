@@ -1339,7 +1339,12 @@ ntm coordinator status myproject --json
   at most one minute for the monitor to stop. `coordinator run --json` reports
   `monitor_yielded: true` when it paused the monitor. Ownership uses `flock`
   locks next to the monitor's control files, so a crashed process never wedges
-  the other side.
+  the other side. While `ntm assign --watch` holds the claim it runs what the
+  paused coordinator would have run every 30 seconds: assignment maintenance
+  plus the configured `[rotation]` trigger, `[integrations.caam]
+  auto_failover`, `mail-nudge` and `conflict-negotiate`, and logs which of
+  them it hosts. It never auto-assigns (the watch is the session's assigner),
+  never sends digests, and leaves `conflict-notify` to `ntm coordinator run`.
 - **Status.** `ntm coordinator status` shows a Runtime section, and its JSON
   carries `runtime`: `host` (`session-monitor` or `none`), `state`
   (`running`, `yielded`, or `not_running`), `mode` (`maintenance` or `full`),

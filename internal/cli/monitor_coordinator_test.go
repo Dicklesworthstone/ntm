@@ -635,3 +635,49 @@ func TestWatchLoopPausesMonitorCoordinatorWhileMaintaining(t *testing.T) {
 		t.Fatalf("monitor could not resume after watch mode exited: owned=%t err=%v", owned, err)
 	}
 }
+
+// TestAssignWatchHostsConfiguredCoordinatorFeatures covers ntm#411 and
+// ntm#412: an `assign --watch` that maintains reservations pauses the session
+// monitor's coordinator, so it must run that coordinator's configured
+// [rotation] trigger and [integrations.caam] auto_failover itself, while
+// staying the session's only assigner and leaving conflict notification to
+// `ntm coordinator run`.
+func TestAssignWatchHostsConfiguredCoordinatorFeatures(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
+	isolateSessionAgentStorage(t)
+	t.Setenv("AGENT_MAIL_URL", "http://127.0.0.1:1")
+	previousConfig := cfgFile
+	t.Cleanup(func() { cfgFile = previousConfig })
+	project := t.TempDir()
+	cfgFile = filepath.Join(t.TempDir(), "config.toml")
+
+	hosted := func(t *testing.T, body string) ([]string, string) {
+		t.Helper()
+		if err := os.WriteFile(cfgFile, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+		maintainer, err := newAssignWatchMaintainer(t.Context(), "watch-hosts-features", project)
+		if err != nil {
+			t.Fatalf("newAssignWatchMaintainer: %v", err)
+		}
+		watchCoordinator, ok := maintainer.(*assignWatchCoordinator)
+		if !ok {
+			t.Fatalf("maintainer = %T, want *assignWatchCoordinator", maintainer)
+		}
+		return watchCoordinator.hostedFeatures()
+	}
+
+	features, warning := hosted(t, "[coordinator]\nauto_assign = true\nconflict_notify = true\n\n"+
+		"[rotation]\nusage_percent_threshold = 60\nauto_confirm = true\n\n"+
+		"[integrations.caam]\nauto_failover = true\nfailover_providers = [\"claude\"]\n")
+	if warning != "" || !reflect.DeepEqual(features, []string{"context-rotation", "caam-failover"}) {
+		t.Fatalf("hosted features = %v (warning %q), want context-rotation and caam-failover without auto-assign or conflict-notify", features, warning)
+	}
+
+	// Nothing configured: the watch maintains assignments only, as before.
+	if features, warning := hosted(t, ""); warning != "" || len(features) != 0 {
+		t.Fatalf("default config hosted %v (warning %q), want maintenance only", features, warning)
+	}
+}

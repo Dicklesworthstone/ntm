@@ -299,7 +299,7 @@ func TestWatchEventMatchesPattern_RejectsOutsideWatchRoot(t *testing.T) {
 
 type watchAssignmentMaintainerFunc func(context.Context) error
 
-func (f watchAssignmentMaintainerFunc) MaintainAssignments(ctx context.Context) error {
+func (f watchAssignmentMaintainerFunc) MaintainSession(ctx context.Context) error {
 	return f(ctx)
 }
 
@@ -813,7 +813,7 @@ func TestWatchLoopMaintenanceBatch(t *testing.T) {
 				}
 				// Complete the real maintenance pass before Run creates its detector,
 				// deterministically selecting the maintenance-first race ordering.
-				if err := maintainer.MaintainAssignments(ctx); err != nil {
+				if err := maintainer.MaintainSession(ctx); err != nil {
 					return nil, err
 				}
 				latest, err := assignment.LoadStoreStrictReadOnly(session)
