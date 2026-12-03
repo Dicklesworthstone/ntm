@@ -257,6 +257,15 @@ func executeAssignmentsEnhanced(ctx context.Context, session string, out *Assign
 			if !opts.Quiet {
 				fmt.Printf("  Failed to assign %s to pane %s: %v\n", item.BeadID, item.PaneTarget, assignErr)
 			}
+			rolledBack, rollbackErr := rollbackUndeliveredAssignment(ctx, store, session, item.BeadID, idempotencyKey, opts.Timeout)
+			if rollbackErr != nil {
+				out.Errors = append(out.Errors, fmt.Sprintf("%s: release failed assignment: %v", item.BeadID, rollbackErr))
+				if !opts.Quiet {
+					fmt.Printf("  Could not release %s after the failed assignment (pane %s stays held; run 'ntm assign --clear %s'): %v\n", item.BeadID, item.PaneTarget, item.BeadID, rollbackErr)
+				}
+			} else if rolledBack && !opts.Quiet {
+				fmt.Printf("  Released %s and pane %s: nothing was delivered\n", item.BeadID, item.PaneTarget)
+			}
 			failCount++
 			continue
 		}
@@ -305,6 +314,44 @@ func executeAssignmentsEnhanced(ctx context.Context, session string, out *Assign
 	}
 
 	return nil
+}
+
+// rollbackUndeliveredAssignment undoes the generation this execution just
+// started when it failed before anything reached the pane: a claim that failed
+// or conflicted, a reservation that was refused or only partly granted, or a
+// dispatch known not to have actuated. The planner chose this bead and pane, so
+// nothing should keep holding either one: the leases and the tracker claim
+// are released and the ledger row removed, the same way `ntm assign --clear`
+// does it, and the next scan can plan both again (ntm#409).
+//
+// A send whose outcome is unknown (DispatchSending) or that was delivered is
+// never rolled back, and neither is any other generation of the bead. It
+// returns true when the row was removed.
+func rollbackUndeliveredAssignment(ctx context.Context, store *assignment.AssignmentStore, session, beadID, idempotencyKey string, timeout time.Duration) (bool, error) {
+	if store == nil || strings.TrimSpace(idempotencyKey) == "" {
+		return false, nil
+	}
+	if err := store.LoadStrict(); err != nil {
+		return false, fmt.Errorf("refresh assignment ledger: %w", err)
+	}
+	recorded := store.Get(beadID)
+	if recorded == nil || recorded.IdempotencyKey != idempotencyKey || recorded.ClearState != assignment.ClearStateNone {
+		return false, nil
+	}
+	if recorded.DispatchState == assignment.DispatchSending || recorded.DispatchState == assignment.DispatchSent {
+		return false, nil
+	}
+	if recorded.Status != assignment.StatusClaiming && recorded.Status != assignment.StatusClaimed {
+		return false, nil
+	}
+	rollbackCtx, cancel := context.WithTimeout(ctx, resolveAssignTimeout(timeout))
+	defer cancel()
+	if _, err := clearStoredAssignmentWithOptions(rollbackCtx, store, session, recorded, assignmentClearOptions{
+		expected: []assignment.AssignmentStatus{assignment.StatusClaiming, assignment.StatusClaimed},
+	}); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func newCLIAtomicReservationPort(reservationMgr *assign.FileReservationManager, projectDir string) *assign.AtomicReservationPort {

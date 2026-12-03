@@ -5,8 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,6 +18,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/Dicklesworthstone/ntm/internal/agentmail"
 	"github.com/Dicklesworthstone/ntm/internal/assignment"
 	"github.com/Dicklesworthstone/ntm/internal/bv"
 	"github.com/Dicklesworthstone/ntm/internal/config"
@@ -1483,4 +1487,344 @@ func TestResolvePromptContextOptionsMirrorsSendPrecedence(t *testing.T) {
 			}
 		}
 	}
+}
+
+// undeliveredAssignFixture drives executeAssignmentsEnhanced against a fake
+// tmux binary (one idle codex pane) and a stubbed tracker, so a test can make
+// an assignment fail before anything reaches the pane and then inspect what
+// the failure left behind.
+type undeliveredAssignFixture struct {
+	session    string
+	projectDir string
+	pane       tmux.Pane
+
+	mu       sync.Mutex
+	owners   map[string]string
+	released []string
+}
+
+func newUndeliveredAssignFixture(t *testing.T, refuseObservation func(call int32) bool) *undeliveredAssignFixture {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("fake tmux binary needs a POSIX shell")
+	}
+	snapshot := captureAssignGlobals()
+	t.Cleanup(snapshot.restore)
+	root := t.TempDir()
+	projectDir := filepath.Join(root, "project")
+	if err := os.MkdirAll(filepath.Join(projectDir, ".beads"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", root)
+	t.Setenv("XDG_DATA_HOME", filepath.Join(root, "xdg"))
+	t.Setenv("AGENT_MAIL_URL", "http://127.0.0.1:1")
+	cfg = config.Default()
+	cfg.CASS.Context.Enabled = false
+	cfg.Memory.SendInjection = false
+	// --clear resolves the project the same way; point it at the fixture.
+	assignRepoPath = projectDir
+
+	f := &undeliveredAssignFixture{
+		session:    fmt.Sprintf("undelivered-%d", time.Now().UnixNano()),
+		projectDir: projectDir,
+		owners:     map[string]string{},
+	}
+	f.pane = tmux.Pane{
+		ID: "%31", Index: 1, WindowIndex: 0, Title: f.session + "__cod_1",
+		Type: tmux.AgentCodex, RecordedType: tmux.AgentCodex, Command: "codex", Width: 120, Height: 40,
+	}
+	line := strings.Join([]string{
+		f.pane.ID, "1", f.pane.Title, "codex", "120", "40", "1", "4242", "0", "cod", "", "", "0", "[]",
+	}, tmux.FieldSeparator)
+	script := "#!/bin/sh\n" +
+		"for arg in \"$@\"; do\n" +
+		"  case \"$arg\" in\n" +
+		"    list-panes) printf '%s\\n' '" + line + "'; exit 0 ;;\n" +
+		"    send-keys|paste-buffer|load-buffer|set-buffer) echo \"unexpected delivery: $*\" >&2; exit 1 ;;\n" +
+		"  esac\n" +
+		"done\n" +
+		"exit 0\n"
+	binary := filepath.Join(root, "tmux")
+	if err := os.WriteFile(binary, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("NTM_TMUX_BINARY", binary)
+	previousClient := tmux.DefaultClient
+	tmux.DefaultClient = tmux.NewClient("")
+	t.Cleanup(func() { tmux.DefaultClient = previousClient })
+	installAssignContextObserver(t, f.session, f.pane, refuseObservation)
+
+	previousClaim, previousStatus := claimBeadForAssignmentWithPolicy, getBeadStatusForAssignment
+	previousDetails, previousRelease := getBeadAssignmentDetailsForAssignment, releaseBeadClaimForAssignment
+	t.Cleanup(func() {
+		claimBeadForAssignmentWithPolicy, getBeadStatusForAssignment = previousClaim, previousStatus
+		getBeadAssignmentDetailsForAssignment, releaseBeadClaimForAssignment = previousDetails, previousRelease
+	})
+	claimBeadForAssignmentWithPolicy = func(_ context.Context, _ string, beadID, actor string, _ []string) (bv.BeadClaimResult, error) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if owner := f.owners[beadID]; owner != "" {
+			return bv.BeadClaimResult{}, fmt.Errorf("%w: %s is owned by %s", bv.ErrBeadAlreadyClaimed, beadID, owner)
+		}
+		f.owners[beadID] = actor
+		return bv.BeadClaimResult{ID: beadID, Actor: actor, Status: "in_progress", ClaimedAt: time.Now().UTC()}, nil
+	}
+	getBeadStatusForAssignment = func(_ context.Context, _ string, beadID string) (string, error) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.owners[beadID] != "" {
+			return "in_progress", nil
+		}
+		return "open", nil
+	}
+	getBeadAssignmentDetailsForAssignment = func(_ context.Context, _ string, beadID string) (*bv.BeadAssignmentDetails, error) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		details := &bv.BeadAssignmentDetails{
+			ID: beadID, Title: "Tighten internal/gateway/limit.go and internal/gateway/limit_test.go",
+			IssueType: "task", Status: "open",
+			Description: "Edit `internal/gateway/limit.go` and `internal/gateway/limit_test.go`.",
+		}
+		if owner := f.owners[beadID]; owner != "" {
+			details.Status, details.Assignee = "in_progress", owner
+		}
+		return details, nil
+	}
+	releaseBeadClaimForAssignment = func(_ context.Context, _ string, beadID, actor string) (bool, error) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.owners[beadID] != actor {
+			return false, nil
+		}
+		delete(f.owners, beadID)
+		f.released = append(f.released, beadID)
+		return true, nil
+	}
+	return f
+}
+
+func (f *undeliveredAssignFixture) execute(t *testing.T, beadID string, reserveFiles bool) (*AssignOutputEnhanced, error) {
+	t.Helper()
+	out := &AssignOutputEnhanced{Assignments: []AssignmentItem{{
+		BeadID: beadID, BeadTitle: "Tighten the gateway limiter", Pane: f.pane.Index,
+		PaneTarget: assignmentPaneTarget(f.pane), PaneID: f.pane.ID, AgentType: "codex", AgentName: "BlueLake",
+	}}}
+	opts := &AssignCommandOptions{
+		Session: f.session, ProjectDir: f.projectDir, Template: "impl", Quiet: true,
+		Timeout: 10 * time.Second, NoCASS: true, ReserveFiles: reserveFiles, policyProject: f.projectDir,
+	}
+	return out, executeAssignmentsEnhanced(t.Context(), f.session, out, opts)
+}
+
+// assertReleased checks that a failed assignment left no ledger row, no
+// tracker claim, and no ownership of the pane.
+func (f *undeliveredAssignFixture) assertReleased(t *testing.T, beadID string) {
+	t.Helper()
+	store, err := assignment.LoadStoreStrict(f.session)
+	if err != nil {
+		t.Fatalf("load ledger: %v", err)
+	}
+	if row := store.Get(beadID); row != nil {
+		t.Fatalf("failed assignment still in the ledger: status=%s dispatch=%s reservation=%s", row.Status, row.DispatchState, row.ReservationState)
+	}
+	activePanes, err := loadActiveAssignmentPanes(f.session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if owner, held := activePanes[f.pane.ID]; held {
+		t.Fatalf("pane %s still held by %s after the failed assignment", f.pane.ID, owner)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if owner := f.owners[beadID]; owner != "" {
+		t.Fatalf("tracker claim on %s still held by %s", beadID, owner)
+	}
+}
+
+// TestExecuteAssignmentsReleasesUndeliveredAssignment covers ntm#409: when an
+// assignment fails before anything reaches the pane, the bead is released
+// back to ready and the pane stays placeable for the next scan, instead of
+// both being held by a claim nobody works.
+func TestExecuteAssignmentsReleasesUndeliveredAssignment(t *testing.T) {
+	t.Run("dispatch refused before actuation", func(t *testing.T) {
+		// Observation 1 is the execution gate, 2 the dispatch-time recheck.
+		f := newUndeliveredAssignFixture(t, func(call int32) bool { return call == 2 })
+		out, err := f.execute(t, "ntm-409-dispatch", false)
+		if err == nil || len(out.Errors) == 0 || !strings.Contains(out.Errors[0], "not freshly and confidently idle") &&
+			!strings.Contains(out.Errors[0], "pane became busy") {
+			t.Fatalf("err=%v errors=%v, want a refused dispatch", err, out.Errors)
+		}
+		if out.Assignments[0].PromptSent {
+			t.Fatal("refused dispatch reported as sent")
+		}
+		f.assertReleased(t, "ntm-409-dispatch")
+		if len(f.released) != 1 {
+			t.Fatalf("claim releases = %v, want exactly one", f.released)
+		}
+
+		// The next scan can place work on the same pane at once.
+		installAssignContextObserver(t, f.session, f.pane, func(call int32) bool { return call == 2 })
+		if _, err := f.execute(t, "ntm-409-next", false); err == nil {
+			t.Fatal("second attempt unexpectedly delivered through the refusing observer")
+		}
+		f.assertReleased(t, "ntm-409-next")
+	})
+
+	t.Run("reservation only partly granted", func(t *testing.T) {
+		f := newUndeliveredAssignFixture(t, nil)
+		am := newPartialGrantAgentMail(t)
+		t.Setenv("AGENT_MAIL_URL", am.server.URL+"/mcp/")
+		out, err := f.execute(t, "ntm-409-lease", true)
+		if err == nil || len(out.Errors) == 0 || !strings.Contains(out.Errors[0], "reserve files") {
+			t.Fatalf("err=%v errors=%v, want a reservation failure", err, out.Errors)
+		}
+		f.assertReleased(t, "ntm-409-lease")
+		am.mu.Lock()
+		defer am.mu.Unlock()
+		if len(am.active) != 0 || len(am.releasedIDs) == 0 {
+			t.Fatalf("partial lease not released: active=%v released=%v", am.active, am.releasedIDs)
+		}
+	})
+}
+
+// TestRollbackUndeliveredAssignmentKeepsOutcomeUnknownSends pins the safety
+// boundary of the ntm#409 rollback: a send whose outcome is unknown keeps its
+// barrier, claim and pane, and another generation's row is never touched.
+func TestRollbackUndeliveredAssignmentKeepsOutcomeUnknownSends(t *testing.T) {
+	f := newUndeliveredAssignFixture(t, nil)
+	store, err := assignment.LoadStoreStrict(f.session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	row := &assignment.Assignment{
+		BeadID: "ntm-409-sending", Pane: f.pane.Index, OccupancyKey: f.pane.ID, DispatchTarget: f.pane.ID,
+		AgentType: "codex", AgentName: "BlueLake", Status: assignment.StatusClaimed, AssignedAt: now,
+		IdempotencyKey: "key-sending", ClaimActor: "BlueLake/ntm-sending", DispatchState: assignment.DispatchSending,
+		DispatchStartedAt: &now,
+	}
+	store.Assignments[row.BeadID] = row
+	if err := store.Save(); err != nil {
+		t.Fatal(err)
+	}
+	f.owners[row.BeadID] = row.ClaimActor
+	for _, key := range []string{"key-sending", "another-generation"} {
+		removed, err := rollbackUndeliveredAssignment(t.Context(), store, f.session, row.BeadID, key, time.Second)
+		if err != nil || removed {
+			t.Fatalf("rollback(%s) = %v, %v; want the outcome-unknown row kept", key, removed, err)
+		}
+	}
+	if kept := store.Get(row.BeadID); kept == nil || kept.DispatchState != assignment.DispatchSending {
+		t.Fatalf("outcome-unknown barrier lost: %+v", kept)
+	}
+	if f.owners[row.BeadID] != row.ClaimActor || len(f.released) != 0 {
+		t.Fatalf("outcome-unknown claim released: owners=%v released=%v", f.owners, f.released)
+	}
+}
+
+// partialGrantAgentMail is a minimal Agent Mail JSON-RPC server that grants
+// the first requested path, reports the others as held by another agent, and
+// records releases.
+type partialGrantAgentMail struct {
+	server      *httptest.Server
+	mu          sync.Mutex
+	nextID      int
+	active      map[int]agentmail.FileReservation
+	releasedIDs []int
+}
+
+func newPartialGrantAgentMail(t *testing.T) *partialGrantAgentMail {
+	t.Helper()
+	am := &partialGrantAgentMail{nextID: 4090, active: map[int]agentmail.FileReservation{}}
+	am.server = httptest.NewServer(http.HandlerFunc(am.serve))
+	t.Cleanup(am.server.Close)
+	return am
+}
+
+func (am *partialGrantAgentMail) serve(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+		return
+	}
+	var req agentmail.JSONRPCRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	params, _ := req.Params.(map[string]any)
+	args, _ := params["arguments"].(map[string]any)
+	am.mu.Lock()
+	var result any = map[string]any{}
+	switch req.Method {
+	case "tools/call":
+		switch params["name"] {
+		case "health_check":
+			result = map[string]any{"status": "ok"}
+		case "ensure_project":
+			key, _ := args["human_key"].(string)
+			result = agentmail.Project{ID: 1, Slug: "project", HumanKey: key}
+		case "file_reservation_paths":
+			agentName, _ := args["agent_name"].(string)
+			reason, _ := args["reason"].(string)
+			paths, _ := args["paths"].([]any)
+			granted := []agentmail.FileReservation{}
+			conflicts := []agentmail.ReservationConflict{}
+			for i, raw := range paths {
+				path, _ := raw.(string)
+				if i > 0 {
+					conflicts = append(conflicts, agentmail.ReservationConflict{Path: path, Holders: []string{"OtherAgent"}})
+					continue
+				}
+				am.nextID++
+				now := time.Now().UTC()
+				grant := agentmail.FileReservation{
+					ID: am.nextID, ProjectID: 1, PathPattern: path, AgentName: agentName, Exclusive: true, Reason: reason,
+					CreatedTS: agentmail.FlexTime{Time: now}, ExpiresTS: agentmail.FlexTime{Time: now.Add(time.Hour)},
+				}
+				am.active[grant.ID] = grant
+				granted = append(granted, grant)
+			}
+			result = agentmail.ReservationResult{Granted: granted, Conflicts: conflicts}
+		case "release_file_reservations":
+			released := 0
+			ids, _ := args["file_reservation_ids"].([]any)
+			for _, raw := range ids {
+				id, _ := raw.(float64)
+				if _, ok := am.active[int(id)]; ok {
+					delete(am.active, int(id))
+					am.releasedIDs = append(am.releasedIDs, int(id))
+					released++
+				}
+			}
+			if len(ids) == 0 {
+				for id := range am.active {
+					am.releasedIDs = append(am.releasedIDs, id)
+					released++
+				}
+				am.active = map[int]agentmail.FileReservation{}
+			}
+			now := agentmail.FlexTime{Time: time.Now().UTC()}
+			result = agentmail.ReleaseReservationsResult{Released: released, ReleasedAt: &now}
+		}
+		raw, _ := json.Marshal(result)
+		result = map[string]any{"structuredContent": json.RawMessage(raw)}
+	case "resources/read":
+		uri, _ := params["uri"].(string)
+		var data any = map[string]any{}
+		switch {
+		case strings.HasPrefix(uri, "resource://project/"):
+			data = agentmail.Project{ID: 1, Slug: "project"}
+		case strings.HasPrefix(uri, "resource://file_reservations/"):
+			rows := []agentmail.FileReservation{}
+			for _, row := range am.active {
+				rows = append(rows, row)
+			}
+			data = rows
+		}
+		text, _ := json.Marshal(data)
+		result = map[string]any{"contents": []map[string]string{{"uri": uri, "text": string(text)}}}
+	}
+	am.mu.Unlock()
+	raw, _ := json.Marshal(result)
+	_ = json.NewEncoder(w).Encode(agentmail.JSONRPCResponse{JSONRPC: "2.0", ID: req.ID, Result: raw})
 }
