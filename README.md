@@ -1313,6 +1313,7 @@ for analysis or resumption.
 
 ```bash
 ntm checkpoint save payments -m "pre-migration"
+ntm checkpoint save payments --no-scrollback --no-git   # layout only: no terminal contents
 ntm checkpoint list payments
 ntm checkpoint restore payments
 ntm checkpoint restore payments last --as payments-recovered --directory /path/to/recovery-worktree
