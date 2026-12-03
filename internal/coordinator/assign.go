@@ -259,6 +259,12 @@ func (c *SessionCoordinator) maintainAssignments(ctx context.Context) error {
 }
 
 func (c *SessionCoordinator) refreshAssignmentReservation(ctx context.Context, current *assignmentstore.Assignment) (time.Time, error) {
+	// A completed optional reservation with no scope has no lease to renew.
+	// Recheck its durable evidence under the assignment operation lock; empty
+	// handles alone cannot exempt a required, partial or legacy lease.
+	if assignmentHasCompletedEmptyReservation(current) {
+		return time.Time{}, nil
+	}
 	// Another cycle may have renewed this generation while we waited for its
 	// external-operation lock. Recheck the persisted deadline under that lock.
 	now := time.Now().UTC()
@@ -365,6 +371,21 @@ func (c *SessionCoordinator) refreshAssignmentReservation(ctx context.Context, c
 		return time.Time{}, errors.Join(renewalErr, errors.New("renewal did not extend every assignment lease beyond the renewal window"))
 	}
 	return renewedExpiry, nil
+}
+
+func assignmentHasCompletedEmptyReservation(current *assignmentstore.Assignment) bool {
+	if current == nil || strings.TrimSpace(current.IdempotencyKey) == "" || strings.TrimSpace(current.IntentSHA256) == "" ||
+		current.ReservationRequired || current.ReservationDiscovery ||
+		current.ReservationState != assignmentstore.ReservationReserved || !current.ReservationCompleted || current.ReservationError != "" ||
+		current.ReservationAttempts <= 0 || current.ReservationStartedAt == nil || current.ReservationStartedAt.IsZero() ||
+		len(current.ReservationInputPaths) != 0 || len(current.ReservationRequested) != 0 ||
+		len(current.ReservedPaths) != 0 || len(current.ReservationIDs) != 0 || current.ReservationExpiresAt != nil ||
+		current.DispatchState != assignmentstore.DispatchSent || strings.TrimSpace(current.DispatchReceiptID) == "" || current.DispatchedAt == nil || current.DispatchedAt.IsZero() ||
+		strings.TrimSpace(current.AgentName) == "" || current.ReservationAgent != current.AgentName {
+		return false
+	}
+	target, err := assignmentstore.CanonicalPaneIdentity(current)
+	return err == nil && current.ReservationTarget == target && current.DispatchTarget == target && current.OccupancyKey == target
 }
 
 func (c *SessionCoordinator) checkAssignmentReservationOwner(ctx context.Context, current *assignmentstore.Assignment, lease assignmentstore.LeaseReceipt, target string) error {
