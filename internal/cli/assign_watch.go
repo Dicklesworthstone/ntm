@@ -265,6 +265,9 @@ func runWatchMode(cmd *cobra.Command, session, projectDir, policyProject string)
 			if execErr != nil {
 				watchLoop.logf("Warning: Failed to execute initial assignments: %v", execErr)
 			}
+			for _, assignErr := range initialOutput.Errors {
+				watchLoop.logf("Warning: Initial assignment error: %s", assignErr)
+			}
 			sent := 0
 			for _, assigned := range initialOutput.Assignments {
 				if assigned.PromptSent {
@@ -741,6 +744,7 @@ func PerformAutoReassignment(ctx context.Context, completedBeadID string, opts *
 		}
 
 		if err := executeAssignmentsEnhanced(ctx, opts.Session, enhancedOut, assignOpts); err != nil {
+			result.Errors = append(result.Errors, enhancedOut.Errors...)
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return result, fmt.Errorf("auto-reassignment canceled during assignment execution: %w", ctxErr)
 			}
@@ -905,15 +909,22 @@ func reconcilePendingTerminalAssignment(ctx context.Context, store *assignment.A
 			return false, fmt.Errorf("terminal cleanup of %s belongs to project %q", current.BeadID, bound)
 		}
 	}
+	persistReleaseFailed := func(err error) error {
+		persistCtx, cancel := assignmentLocalPersistContext(ctx)
+		defer cancel()
+		return store.RecordClearReleaseFailed(persistCtx, current.BeadID, err)
+	}
 	if current.ClearState == assignment.ClearStateReservationReleasing {
 		if _, err := releaseAssignmentLeases(ctx, session, current); err != nil {
-			if persistErr := store.RecordClearReleaseFailed(ctx, current.BeadID, err); persistErr != nil {
+			if persistErr := persistReleaseFailed(err); persistErr != nil {
 				return false, errors.Join(err, fmt.Errorf("persist terminal reservation-release failure: %w", persistErr))
 			}
 			return false, err
 		}
+		persistCtx, cancel := assignmentLocalPersistContext(ctx)
 		var err error
-		current, err = store.RecordClearLeasesReleased(ctx, current.BeadID)
+		current, err = store.RecordClearLeasesReleased(persistCtx, current.BeadID)
+		cancel()
 		if err != nil {
 			return false, fmt.Errorf("persist terminal reservation-release checkpoint: %w", err)
 		}
@@ -926,30 +937,35 @@ func reconcilePendingTerminalAssignment(ctx context.Context, store *assignment.A
 			projectDir, err := clearReservationProject(ctx, session, current)
 			if err != nil {
 				claimErr := fmt.Errorf("resolve project for terminal Beads claim release: %w", err)
-				if persistErr := store.RecordClearReleaseFailed(ctx, current.BeadID, claimErr); persistErr != nil {
+				if persistErr := persistReleaseFailed(claimErr); persistErr != nil {
 					return false, errors.Join(claimErr, fmt.Errorf("persist terminal claim-release failure: %w", persistErr))
 				}
 				return false, claimErr
 			}
 			if _, err := releaseBeadClaimForAssignment(ctx, projectDir, current.BeadID, current.ClaimActor); err != nil {
 				claimErr := fmt.Errorf("release terminal Beads claim for %s: %w", current.BeadID, err)
-				if persistErr := store.RecordClearReleaseFailed(ctx, current.BeadID, claimErr); persistErr != nil {
+				if persistErr := persistReleaseFailed(claimErr); persistErr != nil {
 					return false, errors.Join(claimErr, fmt.Errorf("persist terminal claim-release failure: %w", persistErr))
 				}
 				return false, claimErr
 			}
 		}
+		persistCtx, cancel := assignmentLocalPersistContext(ctx)
 		var err error
-		current, err = store.RecordTerminalClaimReleased(ctx, current.BeadID)
+		current, err = store.RecordTerminalClaimReleased(persistCtx, current.BeadID)
+		cancel()
 		if err != nil {
 			return false, fmt.Errorf("persist terminal claim-release checkpoint: %w", err)
 		}
 	}
-	if err := store.CompleteTerminalReconciliation(ctx, current.BeadID, current.PendingTerminalStatus, current.PendingTerminalReason); err != nil {
-		if persistErr := store.RecordClearReleaseFailed(ctx, current.BeadID, err); persistErr != nil {
-			return false, errors.Join(err, fmt.Errorf("persist terminal completion failure: %w", persistErr))
+	persistCtx, cancel := assignmentLocalPersistContext(ctx)
+	completeErr := store.CompleteTerminalReconciliation(persistCtx, current.BeadID, current.PendingTerminalStatus, current.PendingTerminalReason)
+	cancel()
+	if completeErr != nil {
+		if persistErr := persistReleaseFailed(completeErr); persistErr != nil {
+			return false, errors.Join(completeErr, fmt.Errorf("persist terminal completion failure: %w", persistErr))
 		}
-		return false, err
+		return false, completeErr
 	}
 	return true, nil
 }
@@ -1420,6 +1436,9 @@ func (w *WatchLoop) scanReadyWork(ctx context.Context) error {
 	}
 
 	execErr := executeAssignmentsEnhanced(ctx, w.session, out, w.scanOpts)
+	for _, detail := range out.Errors {
+		w.logf("Ready-work scan error: %s", detail)
+	}
 
 	w.mu.Lock()
 	for _, assigned := range out.Assignments {

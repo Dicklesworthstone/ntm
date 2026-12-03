@@ -98,7 +98,10 @@ func executeAssignmentsEnhanced(ctx context.Context, session string, out *Assign
 	var reservationMgr *assign.FileReservationManager
 	if opts.ReserveFiles {
 		amClient := newAgentMailClient(projectDir)
-		if !amClient.IsAvailable() {
+		if !amClient.IsAvailableContext(ctx) {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			return assignment.ErrReservationRequired
 		}
 		reservationMgr = assign.NewFileReservationManager(amClient, projectDir)
@@ -250,6 +253,10 @@ func executeAssignmentsEnhanced(ctx context.Context, session string, out *Assign
 		})
 		cancel()
 		if err := ctx.Err(); err != nil {
+			cancelRollbackTimeout := min(resolveAssignTimeout(opts.Timeout), 5*time.Second)
+			if _, rollbackErr := rollbackUndeliveredAssignment(context.WithoutCancel(ctx), store, session, projectDir, item.BeadID, idempotencyKey, cancelRollbackTimeout); rollbackErr != nil {
+				out.Errors = append(out.Errors, fmt.Sprintf("%s: release canceled assignment: %v", item.BeadID, rollbackErr))
+			}
 			return fmt.Errorf("assignment execution canceled while assigning %s: %w", item.BeadID, err)
 		}
 		if assignErr != nil {
@@ -257,7 +264,7 @@ func executeAssignmentsEnhanced(ctx context.Context, session string, out *Assign
 			if !opts.Quiet {
 				fmt.Printf("  Failed to assign %s to pane %s: %v\n", item.BeadID, item.PaneTarget, assignErr)
 			}
-			rolledBack, rollbackErr := rollbackUndeliveredAssignment(ctx, store, session, item.BeadID, idempotencyKey, opts.Timeout)
+			rolledBack, rollbackErr := rollbackUndeliveredAssignment(ctx, store, session, projectDir, item.BeadID, idempotencyKey, opts.Timeout)
 			if rollbackErr != nil {
 				out.Errors = append(out.Errors, fmt.Sprintf("%s: release failed assignment: %v", item.BeadID, rollbackErr))
 				if !opts.Quiet {
@@ -325,9 +332,11 @@ func executeAssignmentsEnhanced(ctx context.Context, session string, out *Assign
 // does it, and the next scan can plan both again (ntm#409).
 //
 // A send whose outcome is unknown (DispatchSending) or that was delivered is
-// never rolled back, and neither is any other generation of the bead. It
-// returns true when the row was removed.
-func rollbackUndeliveredAssignment(ctx context.Context, store *assignment.AssignmentStore, session, beadID, idempotencyKey string, timeout time.Duration) (bool, error) {
+// never rolled back, and neither is any other generation of the bead. All
+// eligibility checks are re-verified under AcquireExternalCleanupLock so a
+// concurrent retry or clear cannot race with rollback. It returns true when
+// the row was removed.
+func rollbackUndeliveredAssignment(ctx context.Context, store *assignment.AssignmentStore, session, projectDir, beadID, idempotencyKey string, timeout time.Duration) (bool, error) {
 	if store == nil || strings.TrimSpace(idempotencyKey) == "" {
 		return false, nil
 	}
@@ -344,11 +353,19 @@ func rollbackUndeliveredAssignment(ctx context.Context, store *assignment.Assign
 	if recorded.Status != assignment.StatusClaiming && recorded.Status != assignment.StatusClaimed {
 		return false, nil
 	}
-	rollbackCtx, cancel := context.WithTimeout(ctx, resolveAssignTimeout(timeout))
+	effectiveTimeout := resolveAssignTimeout(timeout)
+	rollbackCtx, cancel := context.WithTimeout(ctx, effectiveTimeout)
 	defer cancel()
 	if _, err := clearStoredAssignmentWithOptions(rollbackCtx, store, session, recorded, assignmentClearOptions{
-		expected: []assignment.AssignmentStatus{assignment.StatusClaiming, assignment.StatusClaimed},
+		expected:               []assignment.AssignmentStatus{assignment.StatusClaiming, assignment.StatusClaimed},
+		undeliveredOnly:        true,
+		expectedIdempotencyKey: idempotencyKey,
+		projectDir:             projectDir,
+		timeout:                effectiveTimeout,
 	}); err != nil {
+		if errors.Is(err, errAssignmentRollbackSkipped) {
+			return false, nil
+		}
 		return false, err
 	}
 	return true, nil

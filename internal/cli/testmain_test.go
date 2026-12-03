@@ -192,6 +192,7 @@ func runIsolatedCLITestWithOptions(t *testing.T, privateTmux bool) bool {
 	env = setEnvSlice(env, "GOTMPDIR", "")
 	env = setEnvSlice(env, "XDG_DATA_HOME", filepath.Join(childRoot, "xdg-data"))
 	env = setEnvSlice(env, "XDG_CONFIG_HOME", filepath.Join(childRoot, "xdg-config"))
+	env = setEnvSlice(env, "NTM_CONFIG", "")
 	env = setEnvSlice(env, "NTM_STATE_DIR", "")
 	env = setEnvSlice(env, "AGENT_MAIL_URL", "http://127.0.0.1:1/mcp/")
 	env = setEnvSlice(env, cliStateSchemaSnapshotEnvVar, snapPath)

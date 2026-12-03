@@ -1685,6 +1685,53 @@ func TestExecuteAssignmentsReleasesUndeliveredAssignment(t *testing.T) {
 			t.Fatalf("partial lease not released: active=%v released=%v", am.active, am.releasedIDs)
 		}
 	})
+	t.Run("explicit ProjectDir works without global assignRepoPath", func(t *testing.T) {
+		f := newUndeliveredAssignFixture(t, func(call int32) bool { return call == 2 })
+		// Clear the global --repo flag so rollback MUST honor opts.ProjectDir.
+		assignRepoPath = ""
+		am := newPartialGrantAgentMail(t)
+		am.grantAll = true
+		t.Setenv("AGENT_MAIL_URL", am.server.URL+"/mcp/")
+		out, err := f.execute(t, "ntm-409-projdir", true)
+		if err == nil || len(out.Errors) == 0 || !strings.Contains(out.Errors[0], "not freshly and confidently idle") &&
+			!strings.Contains(out.Errors[0], "pane became busy") {
+			t.Fatalf("err=%v errors=%v, want a refused dispatch", err, out.Errors)
+		}
+		f.assertReleased(t, "ntm-409-projdir")
+		am.mu.Lock()
+		defer am.mu.Unlock()
+		if len(am.active) != 0 || len(am.releasedIDs) != 2 {
+			t.Fatalf("full leases were not released using opts.ProjectDir: active=%v released=%v", am.active, am.releasedIDs)
+		}
+		if am.lastReleaseProject != f.projectDir {
+			t.Fatalf("release_file_reservations project_key = %q, want %q", am.lastReleaseProject, f.projectDir)
+		}
+	})
+
+	t.Run("parent context cancellation rolls back undelivered claim", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		f := newUndeliveredAssignFixture(t, func(call int32) bool {
+			if call == 2 {
+				cancel()
+			}
+			return false
+		})
+		assignRepoPath = ""
+		out := &AssignOutputEnhanced{Assignments: []AssignmentItem{{
+			BeadID: "ntm-409-cancel", BeadTitle: "Tighten the gateway limiter", Pane: f.pane.Index,
+			PaneTarget: assignmentPaneTarget(f.pane), PaneID: f.pane.ID, AgentType: "codex", AgentName: "BlueLake",
+		}}}
+		opts := &AssignCommandOptions{
+			Session: f.session, ProjectDir: f.projectDir, Template: "impl", Quiet: true,
+			Timeout: 10 * time.Second, NoCASS: true, ReserveFiles: false, policyProject: f.projectDir,
+		}
+		err := executeAssignmentsEnhanced(ctx, f.session, out, opts)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+		f.assertReleased(t, "ntm-409-cancel")
+	})
 }
 
 // TestRollbackUndeliveredAssignmentKeepsOutcomeUnknownSends pins the safety
@@ -1707,30 +1754,52 @@ func TestRollbackUndeliveredAssignmentKeepsOutcomeUnknownSends(t *testing.T) {
 	if err := store.Save(); err != nil {
 		t.Fatal(err)
 	}
+	f.mu.Lock()
 	f.owners[row.BeadID] = row.ClaimActor
+	f.mu.Unlock()
 	for _, key := range []string{"key-sending", "another-generation"} {
-		removed, err := rollbackUndeliveredAssignment(t.Context(), store, f.session, row.BeadID, key, time.Second)
+		removed, err := rollbackUndeliveredAssignment(t.Context(), store, f.session, f.projectDir, row.BeadID, key, time.Second)
 		if err != nil || removed {
 			t.Fatalf("rollback(%s) = %v, %v; want the outcome-unknown row kept", key, removed, err)
 		}
 	}
+	// Also verify the locked TOCTOU check: even if clearStoredAssignmentWithOptions
+	// is invoked with a stale pre-lock snapshot whose DispatchState was pending,
+	// undeliveredOnly re-checks the locked refreshed row and refuses without error.
+	stalePending := *row
+	stalePending.DispatchState = assignment.DispatchPending
+	if _, err := clearStoredAssignmentWithOptions(t.Context(), store, f.session, &stalePending, assignmentClearOptions{
+		expected:               []assignment.AssignmentStatus{assignment.StatusClaiming, assignment.StatusClaimed},
+		undeliveredOnly:        true,
+		expectedIdempotencyKey: row.IdempotencyKey,
+		projectDir:             f.projectDir,
+	}); !errors.Is(err, errAssignmentRollbackSkipped) {
+		t.Fatalf("locked undeliveredOnly guard = %v, want errAssignmentRollbackSkipped", err)
+	}
 	if kept := store.Get(row.BeadID); kept == nil || kept.DispatchState != assignment.DispatchSending {
 		t.Fatalf("outcome-unknown barrier lost: %+v", kept)
 	}
-	if f.owners[row.BeadID] != row.ClaimActor || len(f.released) != 0 {
-		t.Fatalf("outcome-unknown claim released: owners=%v released=%v", f.owners, f.released)
+	f.mu.Lock()
+	owner := f.owners[row.BeadID]
+	released := append([]string(nil), f.released...)
+	f.mu.Unlock()
+	if owner != row.ClaimActor || len(released) != 0 {
+		t.Fatalf("outcome-unknown claim released: owners=%q released=%v", owner, released)
 	}
 }
 
 // partialGrantAgentMail is a minimal Agent Mail JSON-RPC server that grants
-// the first requested path, reports the others as held by another agent, and
-// records releases.
+// the first requested path (or all paths when grantAll is set), reports any
+// remaining paths as held by another agent, and records releases.
 type partialGrantAgentMail struct {
-	server      *httptest.Server
-	mu          sync.Mutex
-	nextID      int
-	active      map[int]agentmail.FileReservation
-	releasedIDs []int
+	server             *httptest.Server
+	mu                 sync.Mutex
+	grantAll           bool
+	projectKey         string
+	lastReleaseProject string
+	nextID             int
+	active             map[int]agentmail.FileReservation
+	releasedIDs        []int
 }
 
 func newPartialGrantAgentMail(t *testing.T) *partialGrantAgentMail {
@@ -1762,8 +1831,12 @@ func (am *partialGrantAgentMail) serve(w http.ResponseWriter, r *http.Request) {
 			result = map[string]any{"status": "ok"}
 		case "ensure_project":
 			key, _ := args["human_key"].(string)
+			am.projectKey = key
 			result = agentmail.Project{ID: 1, Slug: "project", HumanKey: key}
 		case "file_reservation_paths":
+			if key, _ := args["project_key"].(string); key != "" {
+				am.projectKey = key
+			}
 			agentName, _ := args["agent_name"].(string)
 			reason, _ := args["reason"].(string)
 			paths, _ := args["paths"].([]any)
@@ -1771,7 +1844,7 @@ func (am *partialGrantAgentMail) serve(w http.ResponseWriter, r *http.Request) {
 			conflicts := []agentmail.ReservationConflict{}
 			for i, raw := range paths {
 				path, _ := raw.(string)
-				if i > 0 {
+				if !am.grantAll && i > 0 {
 					conflicts = append(conflicts, agentmail.ReservationConflict{Path: path, Holders: []string{"OtherAgent"}})
 					continue
 				}
@@ -1786,6 +1859,7 @@ func (am *partialGrantAgentMail) serve(w http.ResponseWriter, r *http.Request) {
 			}
 			result = agentmail.ReservationResult{Granted: granted, Conflicts: conflicts}
 		case "release_file_reservations":
+			am.lastReleaseProject, _ = args["project_key"].(string)
 			released := 0
 			ids, _ := args["file_reservation_ids"].([]any)
 			for _, raw := range ids {
@@ -1813,7 +1887,7 @@ func (am *partialGrantAgentMail) serve(w http.ResponseWriter, r *http.Request) {
 		var data any = map[string]any{}
 		switch {
 		case strings.HasPrefix(uri, "resource://project/"):
-			data = agentmail.Project{ID: 1, Slug: "project"}
+			data = agentmail.Project{ID: 1, Slug: "project", HumanKey: am.projectKey}
 		case strings.HasPrefix(uri, "resource://file_reservations/"):
 			rows := []agentmail.FileReservation{}
 			for _, row := range am.active {

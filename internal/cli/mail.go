@@ -984,7 +984,12 @@ func runMailInbox(cmd *cobra.Command, client mailInboxClient, session string, se
 	}
 
 	// Aggregated messages by ID (to dedupe across multiple agents)
-	agg := make(map[int]*aggregatedMessage)
+	type aggEntry struct {
+		msg     aggregatedMessage
+		allRead bool
+		allAck  bool
+	}
+	agg := make(map[int]*aggEntry)
 
 	for _, name := range targetAgents {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -1009,21 +1014,54 @@ func runMailInbox(cmd *cobra.Command, client mailInboxClient, session string, se
 			return fmt.Errorf("fetching inbox for %s: %w", name, ctxErr)
 		}
 		for _, msg := range msgs {
+			var readAt *time.Time
+			if msg.ReadAt != nil && !msg.ReadAt.Time.IsZero() {
+				ts := msg.ReadAt.Time.UTC()
+				readAt = &ts
+			}
+			var ackAt *time.Time
+			if msg.AcknowledgedAt != nil && !msg.AcknowledgedAt.Time.IsZero() {
+				ts := msg.AcknowledgedAt.Time.UTC()
+				ackAt = &ts
+			}
 			entry, ok := agg[msg.ID]
 			if !ok {
-				entry = &aggregatedMessage{
-					ID:          msg.ID,
-					Subject:     msg.Subject,
-					From:        msg.From,
-					CreatedTS:   msg.CreatedTS.Time,
-					Importance:  msg.Importance,
-					AckRequired: msg.AckRequired,
-					Kind:        msg.Kind,
-					BodyMD:      msg.BodyMD,
+				entry = &aggEntry{
+					msg: aggregatedMessage{
+						ID:             msg.ID,
+						Subject:        msg.Subject,
+						From:           msg.From,
+						CreatedTS:      msg.CreatedTS.Time,
+						Importance:     msg.Importance,
+						AckRequired:    msg.AckRequired,
+						Kind:           msg.Kind,
+						BodyMD:         msg.BodyMD,
+						ReadAt:         readAt,
+						AcknowledgedAt: ackAt,
+					},
+					allRead: readAt != nil,
+					allAck:  ackAt != nil,
 				}
 				agg[msg.ID] = entry
+			} else {
+				if entry.allRead && readAt != nil {
+					if entry.msg.ReadAt == nil || readAt.After(*entry.msg.ReadAt) {
+						entry.msg.ReadAt = readAt
+					}
+				} else {
+					entry.allRead = false
+					entry.msg.ReadAt = nil
+				}
+				if entry.allAck && ackAt != nil {
+					if entry.msg.AcknowledgedAt == nil || ackAt.After(*entry.msg.AcknowledgedAt) {
+						entry.msg.AcknowledgedAt = ackAt
+					}
+				} else {
+					entry.allAck = false
+					entry.msg.AcknowledgedAt = nil
+				}
 			}
-			entry.Recipients = append(entry.Recipients, name)
+			entry.msg.Recipients = append(entry.msg.Recipients, name)
 		}
 	}
 
@@ -1036,8 +1074,8 @@ func runMailInbox(cmd *cobra.Command, client mailInboxClient, session string, se
 	}
 
 	var msgs []aggregatedMessage
-	for _, m := range agg {
-		msgs = append(msgs, *m)
+	for _, entry := range agg {
+		msgs = append(msgs, entry.msg)
 	}
 
 	// Simple deterministic order: newest ID last not available; just sort by ID.
@@ -1751,13 +1789,15 @@ func openEditorForMessage(existingSubject string) (body string, subject string, 
 }
 
 type aggregatedMessage struct {
-	ID          int       `json:"id"`
-	Subject     string    `json:"subject"`
-	From        string    `json:"from"`
-	CreatedTS   time.Time `json:"created_ts"`
-	Importance  string    `json:"importance"`
-	AckRequired bool      `json:"ack_required"`
-	Kind        string    `json:"kind"`
-	BodyMD      string    `json:"body_md,omitempty"` // truncated for display
-	Recipients  []string  `json:"recipients"`
+	ID             int        `json:"id"`
+	Subject        string     `json:"subject"`
+	From           string     `json:"from"`
+	CreatedTS      time.Time  `json:"created_ts"`
+	Importance     string     `json:"importance"`
+	AckRequired    bool       `json:"ack_required"`
+	Kind           string     `json:"kind"`
+	BodyMD         string     `json:"body_md,omitempty"` // truncated for display
+	ReadAt         *time.Time `json:"read_at,omitempty"`
+	AcknowledgedAt *time.Time `json:"acknowledged_at,omitempty"`
+	Recipients     []string   `json:"recipients"`
 }

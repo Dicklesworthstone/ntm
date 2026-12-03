@@ -17,6 +17,8 @@ import (
 func seedTestAttentionStore(t *testing.T) (*state.Store, int64) {
 	t.Helper()
 	xdg := t.TempDir()
+	t.Setenv("NTM_CONFIG", "")
+	t.Setenv("NTM_STATE_DIR", "")
 	t.Setenv("XDG_CONFIG_HOME", xdg)
 	t.Setenv("HOME", xdg)
 
@@ -209,6 +211,7 @@ func TestAttentionCLILifecycle_ListAckSnoozePinDismissRestore(t *testing.T) {
 func TestAttentionCLIValidationErrors(t *testing.T) {
 	xdg := t.TempDir()
 	t.Setenv("NTM_CONFIG", "")
+	t.Setenv("NTM_STATE_DIR", "")
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(xdg, "cfg"))
 	t.Setenv("HOME", xdg)
 	seedCLIStateDB(t, "")
@@ -285,7 +288,7 @@ func TestAttentionCLIListFindsActionableItemsPastDismissedHistory(t *testing.T) 
 		t.Fatalf("lost changed or older actionable occurrence: %+v", items)
 	}
 	items = list("--all")
-	if items[0].Cursor != replacement || items[1].Cursor != lastDismissed || items[1].State != "dismissed" {
+	if items[0].Cursor != replacement || items[1].Cursor != lastDismissed || items[1].State != "dismissed" || items[1].HandledThroughCursor != lastDismissed {
 		t.Fatalf("unexpected unfiltered history: %+v", items)
 	}
 }
@@ -518,6 +521,7 @@ func TestAttentionIncidentsCLILifecycle(t *testing.T) {
 func TestAttentionIncidentsCLIValidationAndNotFound(t *testing.T) {
 	xdg := t.TempDir()
 	t.Setenv("NTM_CONFIG", "")
+	t.Setenv("NTM_STATE_DIR", "")
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(xdg, "cfg"))
 	t.Setenv("HOME", xdg)
 	seedCLIStateDB(t, "")
@@ -554,5 +558,87 @@ func TestAttentionIncidentsCLIValidationAndNotFound(t *testing.T) {
 		if errEnv["error_code"] != "NOT_FOUND" {
 			t.Fatalf("expected NOT_FOUND for %v, got %+v", action, errEnv)
 		}
+	}
+}
+
+func TestAttentionListCLIPropagatesSessionScopeLookupError(t *testing.T) {
+	xdg := t.TempDir()
+	projectDir := t.TempDir()
+	t.Setenv("NTM_CONFIG", "")
+	t.Setenv("NTM_STATE_DIR", "")
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(xdg, "cfg"))
+	t.Setenv("HOME", xdg)
+	seedCLIStateDB(t, "")
+
+	store, err := state.Open("")
+	if err != nil {
+		t.Fatalf("state.Open: %v", err)
+	}
+	at := time.Now().UTC()
+	if err := store.UpsertRuntimeSession(&state.RuntimeSession{
+		Name: "proj", ProjectPath: projectDir, HealthStatus: state.HealthStatusHealthy,
+		CollectedAt: at, StaleAfter: at.Add(time.Hour),
+	}); err != nil {
+		_ = store.Close()
+		t.Fatalf("UpsertRuntimeSession: %v", err)
+	}
+	feed := robot.NewAttentionFeed(robot.AttentionFeedConfig{JournalSize: 32, RetentionPeriod: time.Hour}, robot.WithAttentionStore(store))
+	mailEvt, err := feed.AppendDurable(robot.AttentionEvent{
+		Category: robot.EventCategoryMail, Type: robot.EventTypeMailAckRequired,
+		Actionability: robot.ActionabilityActionRequired, Severity: robot.SeverityWarning,
+		Summary: "project mail needs ack",
+		Details: map[string]any{"project_dir": projectDir},
+	})
+	feed.Stop()
+	if err != nil {
+		_ = store.Close()
+		t.Fatalf("AppendDurable: %v", err)
+	}
+
+	// Simulate runtime_sessions lookup failure while attention_events stays readable.
+	if _, err := store.DB().Exec("ALTER TABLE runtime_sessions RENAME TO runtime_sessions_offline"); err != nil {
+		_ = store.Close()
+		t.Fatalf("rename runtime_sessions: %v", err)
+	}
+	_ = store.Close()
+
+	out, err := execAttentionCLI(t, "--session", "proj", "--robot")
+	if err == nil {
+		t.Fatalf("expected CLI error when runtime_sessions lookup fails, got output: %s", out)
+	}
+	var errEnv map[string]any
+	if decErr := json.Unmarshal([]byte(out), &errEnv); decErr != nil {
+		t.Fatalf("decode CLI error JSON: %v\nraw: %s", decErr, out)
+	}
+	if errEnv["error_code"] != "INTERNAL_ERROR" {
+		t.Fatalf("expected INTERNAL_ERROR on scope lookup failure, got %+v", errEnv)
+	}
+
+	// Restore runtime_sessions and verify the project-scoped event surfaces cleanly.
+	store, err = state.Open("")
+	if err != nil {
+		t.Fatalf("reopen state: %v", err)
+	}
+	if _, err := store.DB().Exec("ALTER TABLE runtime_sessions_offline RENAME TO runtime_sessions"); err != nil {
+		_ = store.Close()
+		t.Fatalf("restore runtime_sessions: %v", err)
+	}
+	_ = store.Close()
+
+	out, err = execAttentionCLI(t, "--session", "proj", "--robot")
+	if err != nil {
+		t.Fatalf("expected CLI attention list to recover after runtime_sessions restored: %v\nraw: %s", err, out)
+	}
+	var okEnv struct {
+		Success bool `json:"success"`
+		Items   []struct {
+			Cursor int64 `json:"cursor"`
+		} `json:"items"`
+	}
+	if decErr := json.Unmarshal([]byte(out), &okEnv); decErr != nil {
+		t.Fatalf("decode CLI success JSON: %v\nraw: %s", decErr, out)
+	}
+	if !okEnv.Success || len(okEnv.Items) != 1 || okEnv.Items[0].Cursor != mailEvt.Cursor {
+		t.Fatalf("recovered CLI attention list = %+v, want single item cursor %d", okEnv, mailEvt.Cursor)
 	}
 }

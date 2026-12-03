@@ -205,7 +205,10 @@ func serveStateMaintenance(ctx context.Context, store *state.Store, projectDirFn
 // available, publishing its classification changes and alerts to feed (the
 // durable attention feed). Robot agent-health readers in this process see its
 // states. It returns the monitor's stop function, or nil when not started.
-func startServeProcessTriage(cfg *config.Config, feed *robot.AttentionFeed) func() {
+func startServeProcessTriage(ctx context.Context, cfg *config.Config, feed *robot.AttentionFeed) func() {
+	if ctx != nil && ctx.Err() != nil {
+		return nil
+	}
 	ptCfg := config.DefaultProcessTriageConfig()
 	ranoDatabase := config.DefaultRanoConfig().SQLitePath
 	if cfg != nil {
@@ -230,7 +233,7 @@ func startServeProcessTriage(cfg *config.Config, feed *robot.AttentionFeed) func
 			feed.PublishPTAlert(alert)
 		}),
 	)
-	if err := monitor.Start(); err != nil {
+	if err := monitor.StartContext(ctx); err != nil {
 		slog.Warn("process triage monitor start failed", "err", err)
 		return nil
 	}
@@ -319,10 +322,50 @@ func runServe(opts serveOptions) error {
 		}
 	}
 
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var (
+		srv         *serve.Server
+		bgStartOnce sync.Once
+		bgWG        sync.WaitGroup
+		ptMu        sync.Mutex
+		stopPT      func()
+	)
+	startBackground := func(string) {
+		bgStartOnce.Do(func() {
+			bgWG.Add(2)
+			go func() {
+				defer bgWG.Done()
+				if ctx.Err() != nil {
+					return
+				}
+				fn := startServeProcessTriage(ctx, cfg, feed)
+				if fn == nil {
+					return
+				}
+				ptMu.Lock()
+				if ctx.Err() != nil {
+					ptMu.Unlock()
+					fn()
+					return
+				}
+				stopPT = fn
+				ptMu.Unlock()
+			}()
+
+			go func() {
+				defer bgWG.Done()
+				serveStateMaintenance(ctx, stateStore, srv.ProjectDirSnapshot, 15*time.Second, time.Hour, srv.SetProjectionState)
+			}()
+		})
+	}
+
 	serverCfg := serve.Config{
 		JobConcurrency:   opts.JobConcurrency,
 		JobQueueCapacity: opts.JobQueueCapacity,
 		RateLimit:        rateLimit,
+		OnListening:      startBackground,
 
 		Host:           opts.Host,
 		Port:           opts.Port,
@@ -361,7 +404,7 @@ func runServe(opts serveOptions) error {
 		return err
 	}
 	// Create server with default event bus
-	srv := serve.New(serverCfg)
+	srv = serve.New(serverCfg)
 	// API launches must honor the same selected policy as robot CLI launches,
 	// including an explicit --config/NTM_CONFIG and per-project safety overlays.
 	if err := srv.ConfigureSpawnPolicy(selectedConfigPath(), selectedConfigIsExplicit()); err != nil {
@@ -385,52 +428,17 @@ func runServe(opts serveOptions) error {
 	}()
 
 	// Setup signal handling for graceful shutdown. Wait for background state
-	// maintenance and process triage init to observe cancellation before
-	// stateStore.Close() runs.
-	ctx, cancel := context.WithCancel(context.Background())
-	ptDone := make(chan struct{})
-	var (
-		ptMu   sync.Mutex
-		stopPT func()
-	)
+	// maintenance and process triage init (started on TCP bind via OnListening)
+	// to observe cancellation before srv.Stop() and stateStore.Close() run.
 	defer func() {
-		<-ptDone
+		cancel()
+		bgWG.Wait()
 		ptMu.Lock()
 		fn := stopPT
 		ptMu.Unlock()
 		if fn != nil {
 			fn()
 		}
-	}()
-
-	maintenanceDone := make(chan struct{})
-	defer func() {
-		cancel()
-		<-maintenanceDone
-	}()
-
-	go func() {
-		defer close(ptDone)
-		if ctx.Err() != nil {
-			return
-		}
-		fn := startServeProcessTriage(cfg, feed)
-		if fn == nil {
-			return
-		}
-		ptMu.Lock()
-		if ctx.Err() != nil {
-			ptMu.Unlock()
-			fn()
-			return
-		}
-		stopPT = fn
-		ptMu.Unlock()
-	}()
-
-	go func() {
-		defer close(maintenanceDone)
-		serveStateMaintenance(ctx, stateStore, srv.ProjectDirSnapshot, 15*time.Second, time.Hour, srv.SetProjectionState)
 	}()
 
 	sigCh := make(chan os.Signal, 1)

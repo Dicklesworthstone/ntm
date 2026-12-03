@@ -17,6 +17,7 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/plugins"
 	"github.com/Dicklesworthstone/ntm/internal/pressure"
 	"github.com/Dicklesworthstone/ntm/internal/robot"
+	"github.com/Dicklesworthstone/ntm/internal/spawnidentity"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 	"github.com/Dicklesworthstone/ntm/internal/tui/theme"
 )
@@ -27,14 +28,15 @@ type ScaleAction = robot.ScaleAction
 // ScaleResponse is the JSON response for the scale command.
 type ScaleResponse struct {
 	output.TimestampedResponse
-	Session   string         `json:"session"`
-	Before    map[string]int `json:"before"`
-	After     map[string]int `json:"after"`
-	Actions   []ScaleAction  `json:"actions"`
-	Success   bool           `json:"success"`
-	DryRun    bool           `json:"dry_run,omitempty"`
-	Errors    []string       `json:"errors,omitempty"`
-	ErrorCode string         `json:"error_code,omitempty"`
+	Session   string                              `json:"session"`
+	Before    map[string]int                      `json:"before"`
+	After     map[string]int                      `json:"after"`
+	Actions   []ScaleAction                       `json:"actions"`
+	Success   bool                                `json:"success"`
+	DryRun    bool                                `json:"dry_run,omitempty"`
+	Errors    []string                            `json:"errors,omitempty"`
+	ErrorCode string                              `json:"error_code,omitempty"`
+	AgentMail *spawnidentity.AgentMailSpawnStatus `json:"agent_mail,omitempty"`
 }
 
 // scaleTarget holds a parsed target count for one agent type.
@@ -238,6 +240,7 @@ type scalePlan struct {
 	scaleUpActions    []ScaleAction
 	scaleDownActions  []ScaleAction
 	allActions        []ScaleAction
+	agentMail         *spawnidentity.AgentMailSpawnStatus
 }
 
 func planScaleSession(ctx context.Context, session string, targets []scaleTarget) (*scalePlan, error) {
@@ -422,11 +425,13 @@ func applyScalePlan(ctx context.Context, session string, plan *scalePlan, emitHu
 			}
 		} else {
 			finalCounts[action.AgentType] += outcome.Added
+			plan.agentMail = mergeAgentMailSpawnStatus(plan.agentMail, outcome.AgentMail)
 			if emitHuman {
 				fmt.Printf("  Spawned %d %s agent(s)\n", outcome.Added, action.AgentType)
 				for _, skip := range outcome.SeatSkips {
 					output.PrintWarningf("%s", caamSeatSkipMessage(AgentType(skip.AgentType), skip.Reason))
 				}
+				warnAgentMailSpawnStatus(outcome.AgentMail)
 			}
 			for _, skip := range outcome.SeatSkips {
 				recordOperationError(
@@ -550,6 +555,52 @@ func applyScalePlan(ctx context.Context, session string, plan *scalePlan, emitHu
 	}
 
 	return finalCounts, operationErrors, cancellationErr
+}
+
+func mergeAgentMailSpawnStatus(dst, src *spawnidentity.AgentMailSpawnStatus) *spawnidentity.AgentMailSpawnStatus {
+	if src == nil {
+		return dst
+	}
+	if dst == nil {
+		cp := *src
+		if len(src.AgentMap) > 0 {
+			cp.AgentMap = make(map[string]string, len(src.AgentMap))
+			for k, v := range src.AgentMap {
+				cp.AgentMap[k] = v
+			}
+		}
+		if len(src.LocalAgentMap) > 0 {
+			cp.LocalAgentMap = make(map[string]string, len(src.LocalAgentMap))
+			for k, v := range src.LocalAgentMap {
+				cp.LocalAgentMap[k] = v
+			}
+		}
+		return &cp
+	}
+	dst.Available = dst.Available || src.Available
+	dst.ProjectRegistered = dst.ProjectRegistered || src.ProjectRegistered
+	dst.AgentsRegistered += src.AgentsRegistered
+	dst.AgentsFailed += src.AgentsFailed
+	if dst.SessionAgent == "" && src.SessionAgent != "" {
+		dst.SessionAgent = src.SessionAgent
+	}
+	if len(src.AgentMap) > 0 {
+		if dst.AgentMap == nil {
+			dst.AgentMap = make(map[string]string, len(src.AgentMap))
+		}
+		for k, v := range src.AgentMap {
+			dst.AgentMap[k] = v
+		}
+	}
+	if len(src.LocalAgentMap) > 0 {
+		if dst.LocalAgentMap == nil {
+			dst.LocalAgentMap = make(map[string]string, len(src.LocalAgentMap))
+		}
+		for k, v := range src.LocalAgentMap {
+			dst.LocalAgentMap[k] = v
+		}
+	}
+	return dst
 }
 
 func normalizeScaleTargetKey(raw string) (AgentType, bool) {
@@ -738,6 +789,7 @@ func executeScaleRobot(ctx context.Context, input robot.ScaleInput) (*robot.Scal
 		Before:        plan.before,
 		After:         finalCounts,
 		Actions:       plan.allActions,
+		AgentMail:     plan.agentMail,
 	}
 	if !success {
 		out.Errors = operationErrors
@@ -905,6 +957,7 @@ func runScale(ctx context.Context, session string, targets []scaleTarget, dryRun
 		After:               finalCounts,
 		Actions:             plan.allActions,
 		Success:             success,
+		AgentMail:           plan.agentMail,
 	}
 	if len(operationErrors) > 0 {
 		resp.Errors = operationErrors

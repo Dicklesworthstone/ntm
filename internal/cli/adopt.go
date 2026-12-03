@@ -272,13 +272,14 @@ type AdoptOptions struct {
 
 // AdoptResult represents the result of an adopt operation
 type AdoptResult struct {
-	Success      bool               `json:"success"`
-	Session      string             `json:"session"`
-	AdoptedPanes []AdoptedPaneInfo  `json:"adopted_panes"`
-	TotalPanes   int                `json:"total_panes"`
-	Agents       AdoptedAgentCounts `json:"agents"`
-	DryRun       bool               `json:"dry_run"`
-	Error        string             `json:"error,omitempty"`
+	Success      bool                                `json:"success"`
+	Session      string                              `json:"session"`
+	AdoptedPanes []AdoptedPaneInfo                   `json:"adopted_panes"`
+	TotalPanes   int                                 `json:"total_panes"`
+	Agents       AdoptedAgentCounts                  `json:"agents"`
+	DryRun       bool                                `json:"dry_run"`
+	AgentMail    *spawnidentity.AgentMailSpawnStatus `json:"agent_mail,omitempty"`
+	Error        string                              `json:"error,omitempty"`
 }
 
 // AdoptedPaneInfo describes a pane that was adopted.
@@ -474,7 +475,10 @@ func runAdopt(opts AdoptOptions) error {
 			}
 		} else {
 			registerSessionAgent(regCtx, opts.Session, projectDir)
-			registerSpawnedAgents(regCtx, projectDir, opts.Session, adoptedAgentMailRegistrations(adoptedPanes, opts.AutoName))
+			result.AgentMail = registerSpawnedAgents(regCtx, projectDir, opts.Session, adoptedAgentMailRegistrations(adoptedPanes, opts.AutoName))
+			if !quiet && !opts.suppressOutput {
+				warnAgentMailSpawnStatus(result.AgentMail)
+			}
 		}
 	}
 
@@ -616,6 +620,7 @@ func executeAdoptRobot(ctx context.Context, input robot.AdoptInput) (*robot.Adop
 		AutoName:      autoName,
 		ByWindow:      opts.ByWindow,
 		DryRun:        result.DryRun,
+		AgentMail:     result.AgentMail,
 		AgentHints: &robot.AgentHints{
 			Summary: summary,
 		},

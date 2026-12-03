@@ -1463,11 +1463,6 @@ func (c *Client) GetReservation(ctx context.Context, projectKey string, reservat
 	return nil, fmt.Errorf("%w: reservation %d not found", ErrNotFound, reservationID)
 }
 
-// RenewReservationsWithOptions is an alias for RenewReservations for backward compatibility.
-func (c *Client) RenewReservationsWithOptions(ctx context.Context, opts RenewReservationsOptions) (*RenewReservationsResult, error) {
-	return c.RenewReservations(ctx, opts)
-}
-
 // ListAgents is an alias for ListProjectAgents for convenience.
 func (c *Client) ListAgents(ctx context.Context, projectKey string) ([]Agent, error) {
 	return c.ListProjectAgents(ctx, projectKey)

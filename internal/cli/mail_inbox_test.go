@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -400,5 +401,95 @@ func TestResolveAgentName_GrokAndMultiHarness(t *testing.T) {
 		if got := resolveAgentName(tc.pane); got != tc.want {
 			t.Errorf("resolveAgentName(%+v) = %q, want %q", tc.pane, got, tc.want)
 		}
+	}
+}
+
+func TestRunMailInboxJSONPreservesReadAndAcknowledgedAt(t *testing.T) {
+	t1 := time.Date(2026, 8, 31, 4, 1, 0, 0, time.UTC)
+	t2 := time.Date(2026, 8, 31, 4, 2, 0, 0, time.UTC)
+	ack1 := time.Date(2026, 8, 31, 4, 5, 0, 0, time.UTC)
+	ack2 := time.Date(2026, 8, 31, 4, 6, 0, 0, time.UTC)
+
+	client := &MockMailClient{
+		Available: true,
+		ProjKey:   "/test/project",
+		Agents: []agentmail.Agent{
+			{Name: "BlueLake"},
+			{Name: "GreenCastle"},
+		},
+		Inboxes: map[string][]agentmail.InboxMessage{
+			"BlueLake": {
+				{
+					ID:             1,
+					Subject:        "Acked by both",
+					From:           "Sender",
+					CreatedTS:      agentmail.FlexTime{Time: t1},
+					Importance:     "urgent",
+					AckRequired:    true,
+					ReadAt:         &agentmail.FlexTime{Time: t1},
+					AcknowledgedAt: &agentmail.FlexTime{Time: ack1},
+				},
+				{
+					ID:             2,
+					Subject:        "Acked by one only",
+					From:           "Sender",
+					CreatedTS:      agentmail.FlexTime{Time: t1},
+					Importance:     "urgent",
+					AckRequired:    true,
+					ReadAt:         &agentmail.FlexTime{Time: t1},
+					AcknowledgedAt: &agentmail.FlexTime{Time: ack1},
+				},
+			},
+			"GreenCastle": {
+				{
+					ID:             1,
+					Subject:        "Acked by both",
+					From:           "Sender",
+					CreatedTS:      agentmail.FlexTime{Time: t1},
+					Importance:     "urgent",
+					AckRequired:    true,
+					ReadAt:         &agentmail.FlexTime{Time: t2},
+					AcknowledgedAt: &agentmail.FlexTime{Time: ack2},
+				},
+				{
+					ID:          2,
+					Subject:     "Acked by one only",
+					From:        "Sender",
+					CreatedTS:   agentmail.FlexTime{Time: t1},
+					Importance:  "urgent",
+					AckRequired: true,
+					ReadAt:      &agentmail.FlexTime{Time: t2},
+				},
+			},
+		},
+	}
+
+	cmd := &cobra.Command{}
+	cmd.SetContext(t.Context())
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+
+	if err := runMailInbox(cmd, client, "", false, "", false, 10, true); err != nil {
+		t.Fatalf("runMailInbox(json) error = %v", err)
+	}
+
+	var msgs []aggregatedMessage
+	if err := json.Unmarshal(buf.Bytes(), &msgs); err != nil {
+		t.Fatalf("unmarshal json inbox: %v\n%s", err, buf.String())
+	}
+	if len(msgs) != 2 {
+		t.Fatalf("len(msgs) = %d, want 2", len(msgs))
+	}
+	if msgs[0].ReadAt == nil || !msgs[0].ReadAt.Equal(t2) {
+		t.Fatalf("msg 1 ReadAt = %v, want %v", msgs[0].ReadAt, t2)
+	}
+	if msgs[0].AcknowledgedAt == nil || !msgs[0].AcknowledgedAt.Equal(ack2) {
+		t.Fatalf("msg 1 AcknowledgedAt = %v, want %v", msgs[0].AcknowledgedAt, ack2)
+	}
+	if msgs[1].ReadAt == nil || !msgs[1].ReadAt.Equal(t2) {
+		t.Fatalf("msg 2 ReadAt = %v, want %v", msgs[1].ReadAt, t2)
+	}
+	if msgs[1].AcknowledgedAt != nil {
+		t.Fatalf("msg 2 AcknowledgedAt = %v, want nil when one recipient has not acked", msgs[1].AcknowledgedAt)
 	}
 }

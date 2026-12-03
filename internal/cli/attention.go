@@ -18,23 +18,24 @@ import (
 // AttentionCLIItem represents a surfaced attention event annotated with its
 // durable operator state for `ntm attention list`.
 type AttentionCLIItem struct {
-	Cursor            int64      `json:"cursor"`
-	ItemKey           string     `json:"item_key"`
-	DedupKey          string     `json:"dedup_key,omitempty"`
-	Session           string     `json:"session,omitempty"`
-	Pane              string     `json:"pane,omitempty"`
-	Category          string     `json:"category"`
-	Type              string     `json:"type"`
-	Severity          string     `json:"severity"`
-	Actionability     string     `json:"actionability"`
-	Summary           string     `json:"summary"`
-	EventTimestamp    time.Time  `json:"event_timestamp"`
-	State             string     `json:"state"`
-	Pinned            bool       `json:"pinned"`
-	Muted             bool       `json:"muted"`
-	SnoozedUntil      *time.Time `json:"snoozed_until,omitempty"`
-	OverridePriority  string     `json:"override_priority,omitempty"`
-	ResurfacingPolicy string     `json:"resurfacing_policy,omitempty"`
+	Cursor               int64      `json:"cursor"`
+	ItemKey              string     `json:"item_key"`
+	DedupKey             string     `json:"dedup_key,omitempty"`
+	Session              string     `json:"session,omitempty"`
+	Pane                 string     `json:"pane,omitempty"`
+	Category             string     `json:"category"`
+	Type                 string     `json:"type"`
+	Severity             string     `json:"severity"`
+	Actionability        string     `json:"actionability"`
+	Summary              string     `json:"summary"`
+	EventTimestamp       time.Time  `json:"event_timestamp"`
+	State                string     `json:"state"`
+	Pinned               bool       `json:"pinned"`
+	Muted                bool       `json:"muted"`
+	SnoozedUntil         *time.Time `json:"snoozed_until,omitempty"`
+	OverridePriority     string     `json:"override_priority,omitempty"`
+	ResurfacingPolicy    string     `json:"resurfacing_policy,omitempty"`
+	HandledThroughCursor int64      `json:"handled_through_cursor,omitempty"`
 }
 
 // AttentionListResponse is the structured output of `ntm attention list`.
@@ -300,23 +301,24 @@ func runAttentionList(cmd *cobra.Command, sessionFilter string, limit int, inclu
 				}
 			}
 			items = append(items, AttentionCLIItem{
-				Cursor:            ev.Cursor,
-				ItemKey:           ev.ItemKey(),
-				DedupKey:          ev.DedupKey,
-				Session:           ev.SessionName,
-				Pane:              ev.Pane,
-				Category:          ev.Category,
-				Type:              ev.EventType,
-				Severity:          severity,
-				Actionability:     actionability,
-				Summary:           ev.Summary,
-				EventTimestamp:    ev.Ts.UTC(),
-				State:             stateLabel,
-				Pinned:            st.Pinned,
-				Muted:             st.Muted,
-				SnoozedUntil:      st.SnoozedUntil,
-				OverridePriority:  priority,
-				ResurfacingPolicy: st.ResurfacingPolicy,
+				Cursor:               ev.Cursor,
+				ItemKey:              ev.ItemKey(),
+				DedupKey:             ev.DedupKey,
+				Session:              ev.SessionName,
+				Pane:                 ev.Pane,
+				Category:             ev.Category,
+				Type:                 ev.EventType,
+				Severity:             severity,
+				Actionability:        actionability,
+				Summary:              ev.Summary,
+				EventTimestamp:       ev.Ts.UTC(),
+				State:                stateLabel,
+				Pinned:               st.Pinned,
+				Muted:                st.Muted,
+				SnoozedUntil:         st.SnoozedUntil,
+				OverridePriority:     priority,
+				ResurfacingPolicy:    st.ResurfacingPolicy,
+				HandledThroughCursor: st.HandledThroughCursor,
 			})
 		}
 		if len(events) < pageSize {

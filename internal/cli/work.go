@@ -1254,21 +1254,27 @@ func collectCommitReadyMail(projectDir string, agentName string) ([]commitlint.I
 		if importance == "urgent" || importance == "high" {
 			evidence.UrgentCount++
 		}
-		if msg.AckRequired {
+		if msg.PendingAck() {
 			evidence.AckRequiredCount++
 		}
 		var readAt *time.Time
-		if msg.ReadAt != nil {
+		if msg.ReadAt != nil && !msg.ReadAt.IsZero() {
 			t := msg.ReadAt.UTC()
 			readAt = &t
 		}
+		var acknowledgedAt *time.Time
+		if msg.AcknowledgedAt != nil && !msg.AcknowledgedAt.IsZero() {
+			t := msg.AcknowledgedAt.UTC()
+			acknowledgedAt = &t
+		}
 		views = append(views, commitlint.InboxView{
-			ID:          msg.ID,
-			Subject:     msg.Subject,
-			From:        msg.From,
-			Importance:  msg.Importance,
-			AckRequired: msg.AckRequired,
-			ReadAt:      readAt,
+			ID:             msg.ID,
+			Subject:        msg.Subject,
+			From:           msg.From,
+			Importance:     msg.Importance,
+			AckRequired:    msg.AckRequired,
+			ReadAt:         readAt,
+			AcknowledgedAt: acknowledgedAt,
 		})
 	}
 	return views, evidence

@@ -222,6 +222,19 @@ func TestRotateContextManualCmd_CompactionSkipAndFullManualRotate(t *testing.T) 
 	ctxmon.MaxRotationDelay = 5 * time.Millisecond
 	t.Cleanup(func() { ctxmon.MaxRotationDelay = oldRotDelay })
 	workDir := t.TempDir()
+	// Supply a deterministic fake tmux server identity for the shared
+	// DefaultLifecycleCoordinator lease without consulting any host tmux server.
+	serverDir := t.TempDir()
+	stub := filepath.Join(serverDir, "tmux")
+	script := "#!/bin/sh\n" +
+		"if [ \"$1\" = display-message ] && [ \"$2\" = -p ] && [ \"$3\" = -t ] && [ \"$5\" = '#{socket_path}\t#{pid}\t#{host}\t#{pane_id}' ]; then\n" +
+		"  printf '%s\\t31415\\tmanual-rotate-test\\t%s\\n' " + tmux.ShellQuote(filepath.Join(serverDir, "server.sock")) + " \"$4\"\n" +
+		"  exit 0\nfi\nexit 1\n"
+	if err := os.WriteFile(stub, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("NTM_TMUX_BINARY", stub)
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(serverDir, "cache"))
 
 	t.Run("compaction_reduces_below_threshold_skips_rotation", func(t *testing.T) {
 		spawner := &fakeContextPaneSpawner{

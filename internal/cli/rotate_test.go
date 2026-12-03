@@ -77,6 +77,7 @@ func TestContextConfirmCommandExecutesPersistedChoice(t *testing.T) {
 			t.Setenv("HOME", root)
 			t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "config"))
 			t.Setenv("XDG_DATA_HOME", filepath.Join(root, "data"))
+			t.Setenv("XDG_CACHE_HOME", filepath.Join(root, "cache"))
 			t.Setenv("NTM_CONFIRM_ROOT", root)
 			t.Setenv("NTM_CONFIRM_WORKDIR", workDir)
 			t.Setenv("NTM_CONFIRM_MODE", effectiveMode)
@@ -460,6 +461,7 @@ func TestContextConfirmCommandExecutesPersistedChoice(t *testing.T) {
 		t.Setenv("HOME", sharedRoot)
 		t.Setenv("XDG_CONFIG_HOME", filepath.Join(sharedRoot, "config"))
 		t.Setenv("XDG_DATA_HOME", filepath.Join(sharedRoot, "data"))
+		t.Setenv("XDG_CACHE_HOME", filepath.Join(sharedRoot, "cache"))
 		t.Setenv("NTM_CONFIRM_CASES_ROOT", sharedRoot)
 		keyedStub := filepath.Join(sharedRoot, "tmux")
 		if err := os.WriteFile(keyedStub, []byte(contextConfirmKeyedTmuxFixture), 0700); err != nil {
@@ -757,6 +759,7 @@ func TestContextConfirmCommandUsesBoundTranscriptSummary(t *testing.T) {
 		t.Setenv("HOME", sharedRoot)
 		t.Setenv("XDG_CONFIG_HOME", filepath.Join(sharedRoot, "config"))
 		t.Setenv("XDG_DATA_HOME", filepath.Join(sharedRoot, "data"))
+		t.Setenv("XDG_CACHE_HOME", filepath.Join(sharedRoot, "cache"))
 		t.Setenv("NTM_CONFIRM_CASES_ROOT", sharedRoot)
 		keyedStub := filepath.Join(sharedRoot, "tmux")
 		if err := os.WriteFile(keyedStub, []byte(contextConfirmKeyedTmuxFixture), 0700); err != nil {
@@ -818,9 +821,16 @@ func TestContextConfirmCommandUsesBoundTranscriptSummary(t *testing.T) {
 			if err := os.WriteFile(transcript, []byte("{}\n"), 0600); err != nil {
 				t.Fatal(err)
 			}
-			process := exec.Command(os.Args[0], "-test.run=^TestContextConfirmTranscriptAgentProcess$")
+			exe, exeErr := os.Executable()
+			if exeErr != nil {
+				t.Fatalf("resolve test executable: %v", exeErr)
+			}
+			process := exec.CommandContext(t.Context(), exe, "-test.run=^TestContextConfirmTranscriptAgentProcess$")
 			process.Args[0] = "claude"
+			process.WaitDelay = 5 * time.Second
 			process.Env = append(os.Environ(), "NTM_CONFIRM_AGENT_HELPER=1")
+			var helperStderr bytes.Buffer
+			process.Stderr = &helperStderr
 			readyPipe, pipeErr := process.StdoutPipe()
 			if pipeErr != nil {
 				t.Fatal(pipeErr)
@@ -835,8 +845,8 @@ func TestContextConfirmCommandUsesBoundTranscriptSummary(t *testing.T) {
 			// Wait until the helper finishes execve/create_elf_tables and enters
 			// Go user code so /proc/<pid>/cmdline is guaranteed populated under load.
 			var readyBuf [1]byte
-			if _, readErr := io.ReadFull(readyPipe, readyBuf[:]); readErr != nil {
-				t.Fatalf("wait for transcript agent helper readiness: %v", readErr)
+			if _, readErr := io.ReadFull(readyPipe, readyBuf[:]); readErr != nil || readyBuf[0] != 'R' {
+				t.Fatalf("wait for transcript agent helper readiness: err=%v byte=%q stderr=%s", readErr, readyBuf[0], helperStderr.String())
 			}
 			pid := process.Process.Pid
 			if tc.bound {
@@ -1783,7 +1793,7 @@ func setupRotateAllLimitedTest(t *testing.T, panes []tmux.Pane, orch *rotateTest
 
 func TestRotateAllLimitedStopsBeforePromptWhenTerminationFails(t *testing.T) {
 	orch := &rotateTestOrchestrator{terminateErr: errors.New("interrupt failed")}
-	setupRotateAllLimitedTest(t, []tmux.Pane{{ID: "%11", Index: 1, Title: "limited", Type: tmux.AgentClaude}}, orch)
+	setupRotateAllLimitedTest(t, []tmux.Pane{{ID: "%11", PID: 40011, Index: 1, Title: "limited", Type: tmux.AgentClaude}}, orch)
 
 	err := rotateAllLimited(t.Context(), "proj", "backup@example.com", false, true)
 	if err == nil || !strings.Contains(err.Error(), "terminate limited pane 1 (%11)") {
@@ -1796,7 +1806,7 @@ func TestRotateAllLimitedStopsBeforePromptWhenTerminationFails(t *testing.T) {
 
 func TestRotateAllLimitedStopsBeforePromptWhenShellIsNotReady(t *testing.T) {
 	orch := &rotateTestOrchestrator{waitErr: errors.New("shell still running")}
-	setupRotateAllLimitedTest(t, []tmux.Pane{{ID: "%12", Index: 2, Title: "limited", Type: tmux.AgentCodex}}, orch)
+	setupRotateAllLimitedTest(t, []tmux.Pane{{ID: "%12", PID: 40012, Index: 2, Title: "limited", Type: tmux.AgentCodex}}, orch)
 
 	err := rotateAllLimited(t.Context(), "proj", "backup@example.com", false, true)
 	if err == nil || !strings.Contains(err.Error(), "wait for shell prompt in limited pane 2 (%12)") {
@@ -1811,8 +1821,8 @@ func TestRotateAllLimitedReportsRestartFailure(t *testing.T) {
 	restartErr := errors.New("relaunch failed")
 	orch := &rotateTestOrchestrator{startErr: restartErr}
 	panes := []tmux.Pane{
-		{ID: "%13", Index: 3, Title: "limited claude", Type: tmux.AgentClaude},
-		{ID: "%14", Index: 4, Title: "limited codex", Type: tmux.AgentCodex},
+		{ID: "%13", PID: 40013, Index: 3, Title: "limited claude", Type: tmux.AgentClaude},
+		{ID: "%14", PID: 40014, Index: 4, Title: "limited codex", Type: tmux.AgentCodex},
 	}
 	setupRotateAllLimitedTest(t, panes, orch)
 
@@ -1833,7 +1843,7 @@ func TestRotateAllLimitedReportsRestartFailure(t *testing.T) {
 
 func TestRotateAllLimitedResolvesProjectBeforeStoppingAgents(t *testing.T) {
 	orch := &rotateTestOrchestrator{}
-	setupRotateAllLimitedTest(t, []tmux.Pane{{ID: "%7001", Index: 1, Title: "limited", Type: tmux.AgentClaude}}, orch)
+	setupRotateAllLimitedTest(t, []tmux.Pane{{ID: "%7001", PID: 47001, Index: 1, Title: "limited", Type: tmux.AgentClaude}}, orch)
 
 	err := rotateAllLimited(t.Context(), "ntm-rotation-missing-project-test", "backup@example.com", false, false)
 	if err == nil || !strings.Contains(err.Error(), "getting project root failed") {
@@ -1851,6 +1861,7 @@ func TestRotateAllLimitedPreflightsEntireTargetBatch(t *testing.T) {
 	}{
 		{name: "missing physical identity", change: func(panes []tmux.Pane) { panes[1].ID = "" }},
 		{name: "duplicate physical identity", change: func(panes []tmux.Pane) { panes[1].ID = panes[0].ID }},
+		{name: "missing root pid", change: func(panes []tmux.Pane) { panes[1].PID = 0 }},
 		{name: "dead pane", change: func(panes []tmux.Pane) { panes[1].Dead = true }},
 		{name: "pending context rotation", change: func(panes []tmux.Pane) { panes[1].RotationToken = "rotation-in-flight" }},
 		{name: "unsupported auth provider", change: func(panes []tmux.Pane) { panes[1].Type = tmux.AgentOmp }},
@@ -1858,8 +1869,8 @@ func TestRotateAllLimitedPreflightsEntireTargetBatch(t *testing.T) {
 	for i, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			panes := []tmux.Pane{
-				{ID: "%" + strconv.Itoa(7020+2*i), Index: 1, Title: "first", Type: tmux.AgentClaude},
-				{ID: "%" + strconv.Itoa(7021+2*i), Index: 2, Title: "second", Type: tmux.AgentCodex},
+				{ID: "%" + strconv.Itoa(7020+2*i), PID: 47020 + 2*i, Index: 1, Title: "first", Type: tmux.AgentClaude},
+				{ID: "%" + strconv.Itoa(7021+2*i), PID: 47021 + 2*i, Index: 2, Title: "second", Type: tmux.AgentCodex},
 			}
 			tt.change(panes)
 			orch := &rotateTestOrchestrator{}
@@ -1893,8 +1904,8 @@ func TestRotateAllLimitedHonorsCancellationAtActuationBoundaries(t *testing.T) {
 	for i, tt := range tests {
 		t.Run(tt.stage, func(t *testing.T) {
 			panes := []tmux.Pane{
-				{ID: "%" + strconv.Itoa(7100+2*i), Index: 1, Title: "first", Type: tmux.AgentClaude},
-				{ID: "%" + strconv.Itoa(7101+2*i), Index: 2, Title: "second", Type: tmux.AgentCodex},
+				{ID: "%" + strconv.Itoa(7100+2*i), PID: 47100 + 2*i, Index: 1, Title: "first", Type: tmux.AgentClaude},
+				{ID: "%" + strconv.Itoa(7101+2*i), PID: 47101 + 2*i, Index: 2, Title: "second", Type: tmux.AgentCodex},
 			}
 			orch := &rotateTestOrchestrator{}
 			setupRotateAllLimitedTest(t, panes, orch)
@@ -1956,8 +1967,8 @@ func TestRotateAllLimitedHonorsCancellationAtActuationBoundaries(t *testing.T) {
 
 func TestRotateAllLimitedLeaseConflictLeavesOtherOwnerUntouched(t *testing.T) {
 	panes := []tmux.Pane{
-		{ID: "%7201", Index: 1, Title: "first", Type: tmux.AgentClaude},
-		{ID: "%7202", Index: 2, Title: "second", Type: tmux.AgentCodex},
+		{ID: "%7201", PID: 47201, Index: 1, Title: "first", Type: tmux.AgentClaude},
+		{ID: "%7202", PID: 47202, Index: 2, Title: "second", Type: tmux.AgentCodex},
 	}
 	orch := &rotateTestOrchestrator{}
 	setupRotateAllLimitedTest(t, panes, orch)
@@ -1994,7 +2005,7 @@ func TestRotateAllLimitedRequiresExplicitBrowserConfirmation(t *testing.T) {
 		t.Run(strconv.Itoa(i), func(t *testing.T) {
 			paneID := "%" + strconv.Itoa(7300+i)
 			orch := &rotateTestOrchestrator{}
-			setupRotateAllLimitedTest(t, []tmux.Pane{{ID: paneID, Index: 1, Title: "limited", Type: tmux.AgentClaude}}, orch)
+			setupRotateAllLimitedTest(t, []tmux.Pane{{ID: paneID, PID: 47300 + i, Index: 1, Title: "limited", Type: tmux.AgentClaude}}, orch)
 			// Exercise the production confirmation method with EOF and with a
 			// partial line. Neither is the ENTER required by the auth contract.
 			orch.prompt = auth.NewOrchestrator(config.Default()).PromptBrowserAuth
@@ -2033,8 +2044,8 @@ func TestRotateAllLimitedRequiresExplicitBrowserConfirmation(t *testing.T) {
 
 func TestRotateAllLimitedSharesLifecycleThroughSuccessfulBatch(t *testing.T) {
 	panes := []tmux.Pane{
-		{ID: "%7401", Index: 1, Title: "first", Type: tmux.AgentClaude},
-		{ID: "%7402", Index: 2, Title: "second", Type: tmux.AgentCodex},
+		{ID: "%7401", PID: 47401, Index: 1, Title: "first", Type: tmux.AgentClaude},
+		{ID: "%7402", PID: 47402, Index: 2, Title: "second", Type: tmux.AgentCodex},
 	}
 	orch := &rotateTestOrchestrator{}
 	workspace := setupRotateAllLimitedTest(t, panes, orch)
@@ -2077,8 +2088,8 @@ func TestRotateAllLimitedSharesLifecycleThroughSuccessfulBatch(t *testing.T) {
 
 func TestRotateAllLimitedPreservesMixedRestartOutcomes(t *testing.T) {
 	panes := []tmux.Pane{
-		{ID: "%7501", Index: 1, Title: "first", Type: tmux.AgentClaude},
-		{ID: "%7502", Index: 2, Title: "second", Type: tmux.AgentCodex},
+		{ID: "%7501", PID: 47501, Index: 1, Title: "first", Type: tmux.AgentClaude},
+		{ID: "%7502", PID: 47502, Index: 2, Title: "second", Type: tmux.AgentCodex},
 	}
 	restartErr := errors.New("first pane command failed")
 	orch := &rotateTestOrchestrator{startErrors: map[string]error{panes[0].ID: restartErr}}
@@ -2106,14 +2117,14 @@ func TestRotateAllLimitedObservesPanesWithoutInput(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			dryRun := mode == "dry_run"
 			panes := []tmux.Pane{
-				{ID: "%31", Index: 0, Type: tmux.AgentUser},
-				{ID: "%32", Index: 1, Type: tmux.AgentClaude},
-				{ID: "%33", Index: 2, Type: tmux.AgentAntigravity},
-				{ID: "%34", Index: 3, Type: tmux.AgentCodex},
-				{ID: "%35", Index: 4, Type: tmux.AgentClaude},
-				{ID: "%36", Index: 5, Type: tmux.AgentClaude},
-				{ID: "%37", Index: 6, Type: tmux.AgentOmp},
-				{ID: "%38", Index: 7, Type: tmux.AgentGemini},
+				{ID: "%31", PID: 40031, Index: 0, Type: tmux.AgentUser},
+				{ID: "%32", PID: 40032, Index: 1, Type: tmux.AgentClaude},
+				{ID: "%33", PID: 40033, Index: 2, Type: tmux.AgentAntigravity},
+				{ID: "%34", PID: 40034, Index: 3, Type: tmux.AgentCodex},
+				{ID: "%35", PID: 40035, Index: 4, Type: tmux.AgentClaude},
+				{ID: "%36", PID: 40036, Index: 5, Type: tmux.AgentClaude},
+				{ID: "%37", PID: 40037, Index: 6, Type: tmux.AgentOmp},
+				{ID: "%38", PID: 40038, Index: 7, Type: tmux.AgentGemini},
 			}
 			orch := &rotateTestOrchestrator{}
 			setupRotateAllLimitedTest(t, panes, orch)

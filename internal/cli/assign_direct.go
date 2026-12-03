@@ -202,12 +202,15 @@ func (intent directAssignmentIntent) prompt(beadID, beadTitle string) string {
 	return renderPromptTemplate(beadID, beadTitle, intent.promptSource)
 }
 
-func directAssignmentReservationManager(opts *AssignCommandOptions, projectDir string) (*assign.FileReservationManager, error) {
+func directAssignmentReservationManager(ctx context.Context, opts *AssignCommandOptions, projectDir string) (*assign.FileReservationManager, error) {
 	if !opts.ReserveFiles {
 		return nil, nil
 	}
 	amClient := newAgentMailClient(projectDir)
-	if !amClient.IsAvailable() {
+	if !amClient.IsAvailableContext(ctx) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		return nil, assignment.ErrReservationRequired
 	}
 	manager := assign.NewFileReservationManager(amClient, projectDir)
@@ -516,11 +519,15 @@ func runDirectPaneAssignment(ctx context.Context, opts *AssignCommandOptions) er
 			}
 			return readErr
 		}
-		reservationMgr, err = directAssignmentReservationManager(opts, projectDir)
+		reservationMgr, err = directAssignmentReservationManager(ctx, opts, projectDir)
 	}
 	if err != nil {
 		if IsJSONOutput() {
-			return emitJSONFailureEnvelope(makeDirectAssignEnvelope(opts.Session, false, nil, "RESERVATION_REQUIRED", err.Error(), warnings))
+			code := "RESERVATION_REQUIRED"
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				code = robot.ErrCodeTimeout
+			}
+			return emitJSONFailureEnvelope(makeDirectAssignEnvelope(opts.Session, false, nil, code, err.Error(), warnings))
 		}
 		return err
 	}
@@ -531,7 +538,7 @@ func runDirectPaneAssignment(ctx context.Context, opts *AssignCommandOptions) er
 		// Execute has released the target lock. Clear only the exact closed
 		// occupant it observed, then compete for the pane again normally.
 		_, clearErr := clearStoredAssignmentWithOptions(assignmentCtx, store, opts.Session, occupant, assignmentClearOptions{
-			closedOccupantOnly: true, projectDir: projectDir,
+			closedOccupantOnly: true, projectDir: projectDir, timeout: resolveAssignTimeout(opts.Timeout),
 		})
 		if clearErr != nil {
 			assignErr = errors.Join(assignErr, clearErr)

@@ -952,7 +952,10 @@ func applyRebalanceTransfers(ctx context.Context, session, projectDir string, st
 	var reservationMgr *assign.FileReservationManager
 	if rebalanceRequiresReservationManager(store, transfers) {
 		amClient := newAgentMailClient(projectDir)
-		if !amClient.IsAvailable() {
+		if !amClient.IsAvailableContext(ctx) {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			return assignment.ErrReservationRequired
 		}
 		reservationMgr = assign.NewFileReservationManager(amClient, projectDir)

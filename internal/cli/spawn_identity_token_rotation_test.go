@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 
@@ -351,5 +352,27 @@ func TestBusyIdentityCreationCannotClaimAnotherPane(t *testing.T) {
 	registry := reloadRegistry(t, session, project)
 	if _, ok := registry.GetAgentByID("%8"); ok || readIdentity(t, project, "%8") != "" {
 		t.Fatal("unconfirmed identity was published for the new pane")
+	}
+	if warning := formatAgentMailSpawnWarning(status); !strings.Contains(warning, "failed for 1 agent(s)") {
+		t.Fatalf("formatAgentMailSpawnWarning(busy) = %q, want failure count", warning)
+	}
+}
+
+func TestFormatAgentMailSpawnWarningSurfacesLocalIdentities(t *testing.T) {
+	if got := formatAgentMailSpawnWarning(nil); got != "" {
+		t.Fatalf("nil status warning = %q, want empty", got)
+	}
+	if got := formatAgentMailSpawnWarning(&spawnidentity.AgentMailSpawnStatus{AgentsRegistered: 2}); got != "" {
+		t.Fatalf("clean status warning = %q, want empty", got)
+	}
+	got := formatAgentMailSpawnWarning(&spawnidentity.AgentMailSpawnStatus{
+		AgentsFailed: 2,
+		LocalAgentMap: map[string]string{
+			"%9": "OldTenant",
+			"%2": "CoralBay",
+		},
+	})
+	if !strings.Contains(got, "unconfirmed for 2 agent(s)") || !strings.Contains(got, "%2=CoralBay, %9=OldTenant") {
+		t.Fatalf("formatAgentMailSpawnWarning(local) = %q, want deterministic pane=name list", got)
 	}
 }

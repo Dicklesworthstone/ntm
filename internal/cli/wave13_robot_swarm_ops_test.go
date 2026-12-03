@@ -7,8 +7,10 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Dicklesworthstone/ntm/internal/kernel"
 	"github.com/Dicklesworthstone/ntm/internal/robot"
@@ -138,7 +140,10 @@ func TestRobotSwarmOpsFlagsAndDispatch(t *testing.T) {
 	}
 
 	projectDir := t.TempDir()
-	snapPath := cliSchemaSnapshotFile(t)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("resolve test executable: %v", err)
+	}
 
 	runRobotSubprocess := func(t *testing.T, args ...string) ([]byte, int) {
 		t.Helper()
@@ -149,14 +154,15 @@ func TestRobotSwarmOpsFlagsAndDispatch(t *testing.T) {
 		homeDir := t.TempDir()
 		configHome := t.TempDir()
 		dataHome := t.TempDir()
-		cmd := exec.Command(os.Args[0], "-test.run=^TestRobotProcessContractHelper$")
+		seedCLIStateDB(t, filepath.Join(configHome, "ntm", "state.db"))
+		cmd := exec.CommandContext(t.Context(), exe, "-test.run=^TestRobotProcessContractHelper$")
 		cmd.Dir = projectDir
+		cmd.WaitDelay = 5 * time.Second
 		cmd.Env = envWithOverrides(os.Environ(),
 			"HOME="+homeDir,
 			"XDG_CONFIG_HOME="+configHome,
 			"XDG_DATA_HOME="+dataHome,
 			"NTM_STATE_DIR=",
-			cliStateSchemaSnapshotEnvVar+"="+snapPath,
 			"NTM_NO_COLOR=1",
 			"NTM_CONFIG=",
 			"NTM_ROBOT_FORMAT=json",

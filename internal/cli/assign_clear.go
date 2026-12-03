@@ -170,7 +170,64 @@ type assignmentClearOptions struct {
 	// A replacement may clear only a tracker-closed, outcome-unknown occupant
 	// of the selected pane. Its --force flag applies to pane activity alone.
 	closedOccupantOnly bool
-	projectDir         string
+	// undeliveredOnly restricts clear to a single provably undelivered
+	// generation verified under AcquireExternalCleanupLock. If another actor
+	// already cleared, replaced, or began dispatching the row, clear returns
+	// errAssignmentRollbackSkipped instead of mutating or failing noisily.
+	undeliveredOnly        bool
+	expectedIdempotencyKey string
+	projectDir             string
+	timeout                time.Duration
+}
+
+var errAssignmentRollbackSkipped = errors.New("assignment no longer eligible for undelivered rollback")
+
+type assignClearProjectDirKey struct{}
+type assignClearTimeoutKey struct{}
+
+func withAssignClearProjectDir(ctx context.Context, projectDir string) context.Context {
+	if trimmed := strings.TrimSpace(projectDir); trimmed != "" {
+		return context.WithValue(ctx, assignClearProjectDirKey{}, trimmed)
+	}
+	return ctx
+}
+
+func assignClearProjectDirFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if projectDir, ok := ctx.Value(assignClearProjectDirKey{}).(string); ok {
+		return strings.TrimSpace(projectDir)
+	}
+	return ""
+}
+
+func withAssignClearTimeout(ctx context.Context, timeout time.Duration) context.Context {
+	if timeout > 0 {
+		return context.WithValue(ctx, assignClearTimeoutKey{}, timeout)
+	}
+	return ctx
+}
+
+func assignClearLeaseTimeout(ctx context.Context) time.Duration {
+	if ctx != nil {
+		if timeout, ok := ctx.Value(assignClearTimeoutKey{}).(time.Duration); ok && timeout > 0 {
+			return resolveAssignTimeout(timeout)
+		}
+	}
+	return resolveAssignTimeout(assignTimeout)
+}
+
+func assignmentStatusAllowed(status assignment.AssignmentStatus, expected []assignment.AssignmentStatus) bool {
+	if len(expected) == 0 {
+		return true
+	}
+	for _, candidate := range expected {
+		if status == candidate {
+			return true
+		}
+	}
+	return false
 }
 
 func clearStoredAssignmentWithOptions(ctx context.Context, store *assignment.AssignmentStore, session string, current *assignment.Assignment, opts assignmentClearOptions) ([]string, error) {
@@ -190,7 +247,20 @@ func clearStoredAssignmentWithOptions(ctx context.Context, store *assignment.Ass
 	}
 	refreshed := store.Get(current.BeadID)
 	if refreshed == nil {
+		if opts.undeliveredOnly {
+			return nil, errAssignmentRollbackSkipped
+		}
 		return nil, nil
+	}
+	if opts.undeliveredOnly {
+		if (opts.expectedIdempotencyKey != "" && refreshed.IdempotencyKey != opts.expectedIdempotencyKey) ||
+			!assignment.SameAssignmentOwner(current, refreshed) ||
+			refreshed.ClearState != assignment.ClearStateNone ||
+			refreshed.DispatchState == assignment.DispatchSending ||
+			refreshed.DispatchState == assignment.DispatchSent ||
+			!assignmentStatusAllowed(refreshed.Status, opts.expected) {
+			return nil, errAssignmentRollbackSkipped
+		}
 	}
 	if !assignment.SameAssignmentOwner(current, refreshed) {
 		return nil, fmt.Errorf("assignment %s generation changed while waiting to clear", current.BeadID)
@@ -242,16 +312,24 @@ func clearStoredAssignmentWithOptions(ctx context.Context, store *assignment.Ass
 		return nil, fmt.Errorf("assignment %s is awaiting terminal reconciliation", current.BeadID)
 	}
 	var released []string
+	persistReleaseFailed := func(err error) error {
+		persistCtx, cancel := assignmentLocalPersistContext(ctx)
+		defer cancel()
+		return store.RecordClearReleaseFailed(persistCtx, current.BeadID, err)
+	}
 	if clearing.ClearState != assignment.ClearStateLeasesReleased {
+		leaseCtx := withAssignClearTimeout(withAssignClearProjectDir(ctx, projectDir), opts.timeout)
 		var releaseErr error
-		released, releaseErr = releaseAssignmentLeases(ctx, session, clearing)
+		released, releaseErr = releaseAssignmentLeases(leaseCtx, session, clearing)
 		if releaseErr != nil {
-			if persistErr := store.RecordClearReleaseFailed(ctx, current.BeadID, releaseErr); persistErr != nil {
+			if persistErr := persistReleaseFailed(releaseErr); persistErr != nil {
 				return nil, errors.Join(releaseErr, fmt.Errorf("persist clear failure: %w", persistErr))
 			}
 			return nil, releaseErr
 		}
-		clearing, err = store.RecordClearLeasesReleased(ctx, current.BeadID)
+		persistCtx, cancel := assignmentLocalPersistContext(ctx)
+		clearing, err = store.RecordClearLeasesReleased(persistCtx, current.BeadID)
+		cancel()
 		if err != nil {
 			return released, fmt.Errorf("persist completed reservation release: %w", err)
 		}
@@ -262,27 +340,40 @@ func clearStoredAssignmentWithOptions(ctx context.Context, store *assignment.Ass
 		}
 		if err != nil {
 			claimErr := fmt.Errorf("resolve project for Beads claim release: %w", err)
-			if persistErr := store.RecordClearReleaseFailed(ctx, current.BeadID, claimErr); persistErr != nil {
+			if persistErr := persistReleaseFailed(claimErr); persistErr != nil {
 				return released, errors.Join(claimErr, fmt.Errorf("persist clear failure: %w", persistErr))
 			}
 			return released, claimErr
 		}
 		if _, claimErr := releaseBeadClaimForAssignment(ctx, projectDir, clearing.BeadID, clearing.ClaimActor); claimErr != nil {
 			claimErr = fmt.Errorf("release Beads claim for %s: %w", clearing.BeadID, claimErr)
-			if persistErr := store.RecordClearReleaseFailed(ctx, current.BeadID, claimErr); persistErr != nil {
+			if persistErr := persistReleaseFailed(claimErr); persistErr != nil {
 				return released, errors.Join(claimErr, fmt.Errorf("persist clear failure: %w", persistErr))
 			}
 			return released, claimErr
 		}
 	}
-	if err := store.CompleteClear(ctx, current.BeadID); err != nil {
-		removalErr := fmt.Errorf("reservations released but assignment removal failed: %w", err)
-		if persistErr := store.RecordClearReleaseFailed(ctx, current.BeadID, removalErr); persistErr != nil {
+	persistCtx, cancel := assignmentLocalPersistContext(ctx)
+	completeErr := store.CompleteClear(persistCtx, current.BeadID)
+	cancel()
+	if completeErr != nil {
+		removalErr := fmt.Errorf("reservations released but assignment removal failed: %w", completeErr)
+		if persistErr := persistReleaseFailed(removalErr); persistErr != nil {
 			return released, errors.Join(removalErr, fmt.Errorf("persist clear failure: %w", persistErr))
 		}
 		return released, removalErr
 	}
 	return released, nil
+}
+
+// assignmentLocalPersistContext derives a bounded non-canceled context for local
+// assignment-store checkpointing so a caller timeout/cancellation during external
+// lease or claim release does not discard durable rollback/failure state.
+func assignmentLocalPersistContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 }
 
 func assignmentHasPendingTerminalReconciliation(current *assignment.Assignment) bool {
@@ -839,9 +930,14 @@ func releaseAssignmentReservationsForClear(ctx context.Context, session string, 
 	return releaseReservations(ctx, session, current)
 }
 
-// Reservation cleanup follows the same project as the persisted closure proof.
+// Reservation cleanup follows the same project as the persisted closure proof,
+// then any explicit projectDir passed through clear options, before falling
+// back to session/CLI project resolution.
 func clearReservationProject(ctx context.Context, session string, current *assignment.Assignment) (string, error) {
 	if project := current.ClosedCleanupProject(); project != "" {
+		return project, nil
+	}
+	if project := assignClearProjectDirFromContext(ctx); project != "" {
 		return project, nil
 	}
 	return resolveAssignProjectDir(ctx, session)
@@ -859,13 +955,13 @@ func reconcileAndReleaseAssignmentReservationsForClear(ctx context.Context, sess
 	if err != nil {
 		return nil, err
 	}
+	releaseCtx, cancel := context.WithTimeout(ctx, assignClearLeaseTimeout(ctx))
+	defer cancel()
 	amClient := newAgentMailClient(projectKey)
-	if !amClient.IsAvailableContext(ctx) {
-		return nil, agentMailUnavailableError(ctx, amClient, fmt.Sprintf("cannot reconcile reservation outcome for %s: Agent Mail is unavailable", current.BeadID))
+	if !amClient.IsAvailableContext(releaseCtx) {
+		return nil, agentMailUnavailableError(releaseCtx, amClient, fmt.Sprintf("cannot reconcile reservation outcome for %s: Agent Mail is unavailable", current.BeadID))
 	}
 	manager := assign.NewFileReservationManager(amClient, projectKey)
-	releaseCtx, cancel := context.WithTimeout(ctx, resolveAssignTimeout(assignTimeout))
-	defer cancel()
 	result, err := manager.ReconcileForBead(releaseCtx, current.BeadID, current.AgentName, requested)
 	if err != nil {
 		return nil, fmt.Errorf("reconcile reservation outcome for %s: %w", current.BeadID, err)
@@ -903,14 +999,15 @@ func releaseFileReservationsWithIDs(ctx context.Context, session string, current
 		return nil, err
 	}
 
+	releaseCtx, cancel := context.WithTimeout(ctx, assignClearLeaseTimeout(ctx))
+	defer cancel()
+
 	amClient := newAgentMailClient(projectKey)
-	if !amClient.IsAvailable() {
-		return nil, fmt.Errorf("cannot release %d stored reservations for %s: Agent Mail is unavailable", len(reservationIDs), beadID)
+	if !amClient.IsAvailableContext(releaseCtx) {
+		return nil, agentMailUnavailableError(releaseCtx, amClient, fmt.Sprintf("cannot release %d stored reservations for %s: Agent Mail is unavailable", len(reservationIDs), beadID))
 	}
 
 	manager := assign.NewFileReservationManager(amClient, projectKey)
-	releaseCtx, cancel := context.WithTimeout(ctx, resolveAssignTimeout(assignTimeout))
-	defer cancel()
 
 	releasedPaths, releaseErr := manager.ReleaseExactForBead(releaseCtx, current, reservationIDs, paths)
 	if releaseErr != nil {
@@ -937,13 +1034,13 @@ func releaseFileReservationsByStoredPaths(ctx context.Context, session string, c
 	if err != nil {
 		return nil, err
 	}
+	releaseCtx, cancel := context.WithTimeout(ctx, assignClearLeaseTimeout(ctx))
+	defer cancel()
 	amClient := newAgentMailClient(projectKey)
-	if !amClient.IsAvailable() {
-		return nil, fmt.Errorf("cannot release stored reservation paths for %s: Agent Mail is unavailable", beadID)
+	if !amClient.IsAvailableContext(releaseCtx) {
+		return nil, agentMailUnavailableError(releaseCtx, amClient, fmt.Sprintf("cannot release stored reservation paths for %s: Agent Mail is unavailable", beadID))
 	}
 	manager := assign.NewFileReservationManager(amClient, projectKey)
-	releaseCtx, cancel := context.WithTimeout(ctx, resolveAssignTimeout(assignTimeout))
-	defer cancel()
 	releasedPaths, releaseErr := manager.ReleaseExactForBead(releaseCtx, current, nil, paths)
 	if releaseErr != nil {
 		return nil, fmt.Errorf("failed to release reservation paths: %w", releaseErr)
@@ -965,7 +1062,7 @@ func releaseFileReservations(ctx context.Context, session string, current *assig
 	if err != nil {
 		return nil, err
 	}
-	releaseCtx, cancel := context.WithTimeout(ctx, resolveAssignTimeout(assignTimeout))
+	releaseCtx, cancel := context.WithTimeout(ctx, assignClearLeaseTimeout(ctx))
 	defer cancel()
 	client := newAgentMailClient(projectKey)
 	if !client.IsAvailableContext(releaseCtx) {

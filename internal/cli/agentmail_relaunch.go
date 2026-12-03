@@ -50,7 +50,14 @@ func registerRelaunchedPanes(ctx context.Context, session string, panes []robot.
 		return collector.list()
 	}
 	registerSessionAgent(ctx, session, dir)
-	_ = registerSpawnedAgents(ctx, dir, session, relaunchRegistrationInputs(panes))
+	status := registerSpawnedAgents(ctx, dir, session, relaunchRegistrationInputs(panes))
+	if msg := formatAgentMailSpawnWarning(status); msg != "" {
+		if collector != nil {
+			collector.add(msg)
+		} else if !IsJSONOutput() && !isCLIIdentityOutputSuppressed(ctx) {
+			output.PrintWarningf("%s", msg)
+		}
+	}
 	return collector.list()
 }
 

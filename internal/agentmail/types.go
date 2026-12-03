@@ -140,7 +140,7 @@ type InboxMessage struct {
 
 // PendingAck reports whether this recipient still owes an acknowledgement.
 func (m InboxMessage) PendingAck() bool {
-	return m.AckRequired && m.AcknowledgedAt == nil
+	return m.AckRequired && (m.AcknowledgedAt == nil || m.AcknowledgedAt.Time.IsZero())
 }
 
 // UnmarshalJSON accepts both "read_at" and "read_ts" for the read timestamp.
@@ -160,10 +160,16 @@ func (m *InboxMessage) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &aux); err != nil {
 		return err
 	}
-	if row.ReadAt == nil {
+	if row.ReadAt != nil && row.ReadAt.Time.IsZero() {
+		row.ReadAt = nil
+	}
+	if row.ReadAt == nil && aux.ReadTS != nil && !aux.ReadTS.Time.IsZero() {
 		row.ReadAt = aux.ReadTS
 	}
-	if row.AcknowledgedAt == nil {
+	if row.AcknowledgedAt != nil && row.AcknowledgedAt.Time.IsZero() {
+		row.AcknowledgedAt = nil
+	}
+	if row.AcknowledgedAt == nil && aux.AckTS != nil && !aux.AckTS.Time.IsZero() {
 		row.AcknowledgedAt = aux.AckTS
 	}
 	*m = InboxMessage(row)

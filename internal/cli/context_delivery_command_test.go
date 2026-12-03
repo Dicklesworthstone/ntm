@@ -695,7 +695,7 @@ func TestContextInjectionRetainsPaneIdentityThroughPreparationAndSubmission(t *t
 								wantStatus := "delivered"
 								if scenario.fail {
 									wantStatus = "uncertain"
-									if scenario.name == "rotation_during_preparation" {
+									if !scenario.partial {
 										wantStatus = "not_attempted"
 									}
 								}

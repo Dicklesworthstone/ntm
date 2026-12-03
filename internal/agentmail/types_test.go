@@ -502,6 +502,30 @@ func TestInboxMessageUnmarshalJSON_ReadAtStillWorks(t *testing.T) {
 	if unread.ReadAt != nil {
 		t.Errorf("ReadAt for unread message = %v, want nil", unread.ReadAt)
 	}
+
+	// Empty-string timestamps must normalize to nil rather than non-nil zero FlexTimes,
+	// so PendingAck() and unread checks treat them as absent and fall back to *_ts aliases.
+	var emptyStrings InboxMessage
+	if err := json.Unmarshal([]byte(`{"id":4,"ack_required":true,"read_at":"","acknowledged_at":""}`), &emptyStrings); err != nil {
+		t.Fatalf("unmarshal empty timestamps: %v", err)
+	}
+	if emptyStrings.ReadAt != nil || emptyStrings.AcknowledgedAt != nil || !emptyStrings.PendingAck() {
+		t.Errorf("empty timestamps did not normalize to nil/pending: %+v", emptyStrings)
+	}
+
+	var fallbackFromEmpty InboxMessage
+	if err := json.Unmarshal([]byte(`{"id":5,"ack_required":true,"read_at":"","read_ts":"2026-08-19T11:00:00Z","acknowledged_at":"","ack_ts":"2026-08-19T11:05:00Z"}`), &fallbackFromEmpty); err != nil {
+		t.Fatalf("unmarshal fallback from empty timestamps: %v", err)
+	}
+	if fallbackFromEmpty.ReadAt == nil || fallbackFromEmpty.AcknowledgedAt == nil || fallbackFromEmpty.PendingAck() {
+		t.Errorf("empty primary timestamp blocked alias fallback: %+v", fallbackFromEmpty)
+	}
+
+	// Programmatic zero FlexTime must also still report PendingAck() == true.
+	zeroStruct := InboxMessage{ID: 6, AckRequired: true, AcknowledgedAt: &FlexTime{}}
+	if !zeroStruct.PendingAck() {
+		t.Errorf("zero FlexTime AcknowledgedAt should still report PendingAck() == true")
+	}
 }
 
 func mustTime(t *testing.T, s string) time.Time {

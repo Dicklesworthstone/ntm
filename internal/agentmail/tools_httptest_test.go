@@ -1404,7 +1404,7 @@ func TestCallToolWithTimeout(t *testing.T) {
 	}
 }
 
-func TestRenewReservationsWithOptions_Alias(t *testing.T) {
+func TestRenewReservations_Options(t *testing.T) {
 	t.Parallel()
 
 	server := httptest.NewServer(mockMCPHandler(t, map[string]func(args map[string]interface{}) (interface{}, *JSONRPCError){
@@ -1415,7 +1415,7 @@ func TestRenewReservationsWithOptions_Alias(t *testing.T) {
 	defer server.Close()
 
 	c := NewClient(WithBaseURL(server.URL + "/"))
-	result, err := c.RenewReservationsWithOptions(context.Background(), RenewReservationsOptions{
+	result, err := c.RenewReservations(context.Background(), RenewReservationsOptions{
 		ProjectKey:    "/test",
 		AgentName:     "TestAgent",
 		ExtendSeconds: 900,

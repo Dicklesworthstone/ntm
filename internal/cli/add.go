@@ -65,6 +65,9 @@ type AddOutcome struct {
 	// Admission is the shared fleet decision, including a refusal before any
 	// panes were added. Composed scale callers retain the same evidence.
 	Admission *pressure.SpawnAdmission
+	// AgentMail records the Agent Mail identity registration status for the
+	// panes launched by this add (nil when registration was disabled or skipped).
+	AgentMail *spawnidentity.AgentMailSpawnStatus
 }
 
 // promptSendFailure distinguishes a requested prompt delivery failure from
@@ -1235,6 +1238,9 @@ func executeAdd(ctx context.Context, opts AddOptions, emitResult bool) error {
 		registerSessionAgent(ctx, session, dir)
 		agentMailStatus = registerSpawnedAgents(ctx, dir, session, addedAgents)
 	}
+	if opts.Outcome != nil {
+		opts.Outcome.AgentMail = agentMailStatus
+	}
 
 	// Run post-add hooks
 	if hookExec.HasHooksForEvent(hooks.EventPostAdd) {
@@ -1300,6 +1306,7 @@ func executeAdd(ctx context.Context, opts AddOptions, emitResult bool) error {
 	}
 
 	fmt.Printf("✓ Added %d agent(s) (total %d panes now)\n", totalAgents, len(panes)+totalAgents)
+	warnAgentMailSpawnStatus(agentMailStatus)
 
 	// Show "What's next?" suggestions
 	output.SuccessFooter(output.AddSuggestions(session, totalAgents)...)

@@ -3856,10 +3856,11 @@ func spawnSessionLogicContextWithOutput(ctx context.Context, opts SpawnOptions, 
 
 			// Run assignment phase (even if ready wait timed out)
 			result, err := runAssignmentPhaseContext(ctx, opts.Session, opts)
+			if result != nil {
+				assignResult = result
+			}
 			if err != nil {
 				assignErrors = append(assignErrors, fmt.Sprintf("assignment failed: %v", err))
-			} else {
-				assignResult = result
 			}
 			_ = readyCount // Used for logging in non-JSON mode
 
@@ -3892,6 +3893,11 @@ func spawnSessionLogicContextWithOutput(ctx context.Context, opts SpawnOptions, 
 	// Register session coordinator with Agent Mail (creates agent.json for ntm lock)
 	registerSessionAgent(ctx, opts.Session, dir)
 
+	// Every agent is launched: reconcile the pane badges published as
+	// "starting" before each launch so they reflect the running agents
+	// (ntm#312). Best-effort by contract.
+	identityCoordinator.ReconcileBadges(ctx)
+
 	// Agent Mail identities were prepared and published per-pane before each
 	// launch (gh#255); no post-launch registration pass is needed here.
 	if err := ctx.Err(); err != nil {
@@ -3902,6 +3908,8 @@ func spawnSessionLogicContextWithOutput(ctx context.Context, opts SpawnOptions, 
 	if err := runPostSpawn(); err != nil {
 		return outputError(err)
 	}
+
+	warnAgentMailSpawnStatus(identityCoordinator.Status())
 
 	// NOTE: an earlier revision registered agents with Agent Mail a second
 	// time here, duplicating the registration above (gh#255). Identities are
@@ -4596,6 +4604,39 @@ func registerSpawnedAgents(parentCtx context.Context, workingDir, sessionName st
 	return spawnidentity.RegisterBatch(parentCtx, workingDir, sessionName, agents, spawnIdentityOptionsForContext(parentCtx))
 }
 
+func formatAgentMailSpawnWarning(status *spawnidentity.AgentMailSpawnStatus) string {
+	if status == nil || (status.AgentsFailed == 0 && len(status.LocalAgentMap) == 0) {
+		return ""
+	}
+	if len(status.LocalAgentMap) > 0 {
+		panes := make([]string, 0, len(status.LocalAgentMap))
+		for paneID := range status.LocalAgentMap {
+			panes = append(panes, paneID)
+		}
+		sort.Strings(panes)
+		entries := make([]string, 0, len(panes))
+		for _, paneID := range panes {
+			entries = append(entries, fmt.Sprintf("%s=%s", paneID, status.LocalAgentMap[paneID]))
+		}
+		unconfirmed := max(status.AgentsFailed, len(status.LocalAgentMap))
+		return fmt.Sprintf(
+			"Agent Mail registration unconfirmed for %d agent(s); retained local-only identities (%s)",
+			unconfirmed,
+			strings.Join(entries, ", "),
+		)
+	}
+	return fmt.Sprintf("Agent Mail registration failed for %d agent(s); panes were launched without confirmed Agent Mail identities", status.AgentsFailed)
+}
+
+func warnAgentMailSpawnStatus(status *spawnidentity.AgentMailSpawnStatus) {
+	if IsJSONOutput() {
+		return
+	}
+	if msg := formatAgentMailSpawnWarning(status); msg != "" {
+		output.PrintWarningf("%s", msg)
+	}
+}
+
 // Identity file path helpers moved to internal/agentmail/pane_identity.go so
 // they can be shared with the file reservation watcher and so they converge
 // on the same contract as the mcp-agent-mail Rust reference implementation.
@@ -4906,7 +4947,10 @@ func loadRecoveryMessages(ctx context.Context, sessionName, workingDir string) (
 	}
 	client := newAgentMailClient(workingDir)
 
-	if !client.IsAvailable() {
+	if !client.IsAvailableContext(ctx) {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, nil, err
+		}
 		return nil, nil, nil, nil // Graceful degradation
 	}
 
@@ -6170,9 +6214,11 @@ func runAssignmentPhaseContext(ctx context.Context, session string, opts SpawnOp
 		return nil, fmt.Errorf("failed to get assignments: %w", err)
 	}
 
-	// Execute assignments (send prompts to agents)
+	// Execute assignments (send prompts to agents). Return partial assignOutput
+	// alongside any execution error so callers preserve per-pane Errors and
+	// rollback diagnostics instead of discarding them.
 	if err := executeAssignmentsEnhanced(ctx, session, assignOutput, assignOpts); err != nil {
-		return nil, fmt.Errorf("failed to execute assignments: %w", err)
+		return assignOutput, fmt.Errorf("failed to execute assignments: %w", err)
 	}
 
 	return assignOutput, nil

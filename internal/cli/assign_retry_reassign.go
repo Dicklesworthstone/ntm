@@ -421,7 +421,10 @@ func runRetryAssignments(ctx context.Context, session string) error {
 		var retryReservationMgr *assign.FileReservationManager
 		if reservationRequired && reservationNeedsRefresh {
 			amClient := newAgentMailClient(projectDir)
-			if !amClient.IsAvailable() {
+			if !amClient.IsAvailableContext(ctx) {
+				if err := ctx.Err(); err != nil {
+					return emitRetryFailure(session, robot.ErrCodeTimeout, fmt.Errorf("assignment retry canceled while checking Agent Mail for %s: %w", failed.BeadID, err))
+				}
 				skippedItems = append(skippedItems, RetrySkippedItem{
 					BeadID: failed.BeadID,
 					Reason: "Agent Mail is unavailable; refusing to bypass the pending file reservation",
@@ -698,7 +701,10 @@ func runReassignment(ctx context.Context, session string) error {
 	var reservationMgr *assign.FileReservationManager
 	if reservationRequired {
 		amClient := newAgentMailClient(projectDir)
-		if !amClient.IsAvailable() {
+		if !amClient.IsAvailableContext(ctx) {
+			if err := ctx.Err(); err != nil {
+				return emitContextAwareReassignFailure(ctx, session, robot.ErrCodeTimeout, fmt.Errorf("reassignment canceled while checking Agent Mail: %w", err), nil)
+			}
 			return emitReassignFailure(session, "RESERVATION_REQUIRED", "Agent Mail is unavailable; refusing to transfer a reservation-required assignment", nil)
 		}
 		reservationMgr = assign.NewFileReservationManager(amClient, projectDir)

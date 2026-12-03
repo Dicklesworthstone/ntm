@@ -1060,10 +1060,14 @@ esac
 			if surface == "digest" {
 				cmd = newCoordinatorDigestCmd()
 			}
-			cmd.SetOut(io.Discard)
+			var cmdOut bytes.Buffer
+			cmd.SetOut(&cmdOut)
 			cmd.SetErr(io.Discard)
 			cmd.SetArgs([]string{session})
 			out, err := captureStdout(t, cmd.Execute)
+			if strings.TrimSpace(out) == "" {
+				out = cmdOut.String()
+			}
 			if err != nil {
 				t.Fatalf("coordinator %s: %v; output=%s", surface, err, out)
 			}

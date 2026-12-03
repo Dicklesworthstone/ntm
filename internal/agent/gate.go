@@ -121,6 +121,30 @@ func DetectInteractiveGate(content string, paneWidth int) (gate string, found bo
 	return "", false
 }
 
+// LiveDecisionModal reports whether content ends on a live, structurally
+// verified interactive modal that owns keyboard input (workspace trust dialog,
+// or for Claude/unknown agents a Claude /usage overlay or LSP recommendation
+// modal — matching --robot-dialogs scoping so non-Claude panes never deadlock
+// on Claude-only modal heuristics).
+func LiveDecisionModal(content string, agentType AgentType, paneWidth int) (modal string, active bool) {
+	if strings.TrimSpace(content) == "" {
+		return "", false
+	}
+	canonical := agentType.Canonical()
+	if canonical == AgentTypeClaudeCode || canonical == "" || canonical == AgentTypeUnknown {
+		if ClaudeUsageOverlay(content, paneWidth) != "" {
+			return "usage overlay", true
+		}
+		if ClaudeLSPRecommendation(content, paneWidth) != "" {
+			return "lsp recommendation", true
+		}
+	}
+	if TrustDialogVisible(trimTrailingBlankLines(content)) {
+		return "workspace trust dialog", true
+	}
+	return "", false
+}
+
 var (
 	claudeUsageTabs    = regexp.MustCompile(`(?i)^(?:settings:?\s+)?status[ ·\t]+config[ ·\t]+usage\b`)
 	claudeUsageSection = regexp.MustCompile(`(?i)^(current session|current week(?:\s*\([^)]*\))?|weekly limit|extra usage)(?::?\s+[0-9]+(?:\.[0-9]+)?%\s*(?:used)?)?:?$`)

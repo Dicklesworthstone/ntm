@@ -156,7 +156,7 @@ Examples:
 			if preserveContext {
 				return executeReauthRotation(ctx, session, paneIndex, paneID, provider, time.Duration(timeout)*time.Second)
 			}
-			return executeRestartRotation(cmd.Context(), session, paneIndex, paneID, provider, agentTypeStr, targetAccount, modelAlias, res.Inferred)
+			return executeRestartRotation(cmd.Context(), session, pane, provider, agentTypeStr, targetAccount, modelAlias, res.Inferred)
 		},
 	}
 
@@ -459,8 +459,8 @@ func rotateAllLimited(ctx context.Context, session, targetAccount string, dryRun
 			return fmt.Errorf("batch rotation requires distinct physical pane IDs (pane %d: %q)", p.Index, p.ID)
 		}
 		seenPanes[p.ID] = true
-		if p.Dead || p.IsServicePane() || p.RotationToken != "" {
-			return fmt.Errorf("limited pane %d (%s) is dead, a service pane, or owned by a context rotation", p.Index, p.ID)
+		if p.PID <= 0 || p.Dead || p.IsServicePane() || p.RotationToken != "" {
+			return fmt.Errorf("limited pane %d (%s) has no live root PID, is dead, a service pane, or owned by a context rotation", p.Index, p.ID)
 		}
 		if err := p.Type.ValidateAutomatedRelaunch(); err != nil {
 			return fmt.Errorf("limited pane %d (%s) cannot be relaunched: %w", p.Index, p.ID, err)
@@ -525,6 +525,13 @@ func rotateAllLimited(ctx context.Context, session, targetAccount string, dryRun
 		activeCfg = config.Default()
 	}
 	orchestrator := newRotateOrchestrator(activeCfg)
+	if binder, ok := orchestrator.(interface{ BindPane(tmux.Pane) error }); ok {
+		for _, p := range limitedPanes {
+			if err := binder.BindPane(p); err != nil {
+				return fmt.Errorf("bind batch rotation pane %d (%s): %w", p.Index, p.ID, err)
+			}
+		}
+	}
 
 	var terminated []int
 	fmt.Println("\nStep 1/3: Terminating sessions...")
@@ -656,13 +663,17 @@ func resolveRotationProjectDir(ctx context.Context, session string, inferred boo
 	return projectDir, nil
 }
 
-func executeRestartRotation(ctx context.Context, session string, paneIdx int, paneID, provider, agentType, targetAccount, modelAlias string, inferred bool) error {
+func executeRestartRotation(ctx context.Context, session string, pane tmux.Pane, provider, agentType, targetAccount, modelAlias string, inferred bool) error {
 	// Initialize Orchestrator
 	orchestrator := auth.NewOrchestrator(cfg)
 	projectDir, err := resolveRotationProjectDir(ctx, session, inferred)
 	if err != nil {
 		return err
 	}
+
+	paneIdx := pane.Index
+	paneID := pane.ID
+	expectedPane := pane
 
 	fmt.Printf("╔════════════════════════════════════════════════════════╗\n")
 	fmt.Printf("║  ACCOUNT ROTATION - Restart Strategy                   ║\n")
@@ -673,14 +684,15 @@ func executeRestartRotation(ctx context.Context, session string, paneIdx int, pa
 	fmt.Printf("╚════════════════════════════════════════════════════════╝\n\n")
 
 	restartCtx := auth.RestartContext{
-		PaneID:      paneID,
-		Provider:    provider,
-		AgentType:   agentType,
-		TargetEmail: targetAccount,
-		ModelAlias:  modelAlias,
-		SessionName: session,
-		PaneIndex:   paneIdx,
-		ProjectDir:  projectDir,
+		PaneID:       paneID,
+		Provider:     provider,
+		AgentType:    agentType,
+		TargetEmail:  targetAccount,
+		ModelAlias:   modelAlias,
+		SessionName:  session,
+		PaneIndex:    paneIdx,
+		ProjectDir:   projectDir,
+		ExpectedPane: &expectedPane,
 	}
 
 	if err := orchestrator.ExecuteRestartStrategy(restartCtx); err != nil {
@@ -701,7 +713,40 @@ func executeRestartRotation(ctx context.Context, session string, paneIdx int, pa
 // each step bounded in seconds and verified via the lifecycle verbs.
 var forcedRotationLifecycleTuning func(*robot.LifecycleOptions)
 
-func executeForcedRotation(ctx context.Context, session string, paneIdx int, paneID, targetAccount string) error {
+func executeForcedRotation(ctx context.Context, session string, paneIdx int, paneID, targetAccount string) (retErr error) {
+	if ctx == nil {
+		return fmt.Errorf("forced rotation context is required")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	fsm := rotation.DefaultLifecycleCoordinator()
+	lease, err := fsm.Acquire(paneID, "auth-force-rotate", "", "auth_force_rotate")
+	if err != nil {
+		return fmt.Errorf("acquire forced rotation lifecycle lease: %w", err)
+	}
+	mutated, completed := false, false
+	checkpoint := "preflight"
+	defer func() {
+		if completed {
+			return
+		}
+		reason := "forced rotation interrupted before completion"
+		if retErr != nil {
+			reason = retErr.Error()
+		}
+		var cleanupErr error
+		if mutated {
+			cleanupErr = fsm.FailRecoverable(lease, checkpoint, reason, "inspect the pane process state and retry forced rotation")
+		} else {
+			cleanupErr = fsm.Abort(lease, reason)
+		}
+		if cleanupErr != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("release forced rotation lifecycle lease: %w", cleanupErr))
+		}
+	}()
+
 	fmt.Printf("Forced rotation: session=%s pane=%d (%s)\n", session, paneIdx, paneID)
 
 	opts := robot.LifecycleOptions{
@@ -713,6 +758,8 @@ func executeForcedRotation(ctx context.Context, session string, paneIdx int, pan
 		forcedRotationLifecycleTuning(&opts)
 	}
 	fmt.Println("Step 1/2: Graceful exit (double Ctrl+C), hard kill if the CLI is wedged...")
+	checkpoint = "exit_cli"
+	mutated = true
 	result, err := robot.GetExitCLI(ctx, opts)
 	if err != nil {
 		return err
@@ -733,6 +780,7 @@ func executeForcedRotation(ctx context.Context, session string, paneIdx int, pan
 			return fmt.Errorf("refusing to escalate pane %s without a confirmed original live process", paneID)
 		}
 		fmt.Println("  CLI did not exit gracefully; escalating to process-tree kill...")
+		checkpoint = "kill_agent"
 		opts.ExpectedPane = &tmux.Pane{
 			ID: outcome.Target, PID: outcome.ShellPID, Type: tmux.AgentType(outcome.AgentType),
 		}
@@ -762,6 +810,17 @@ func executeForcedRotation(ctx context.Context, session string, paneIdx int, pan
 	if !outcome.Relaunched {
 		return fmt.Errorf("agent CLI was stopped but did not relaunch: %s", outcome.Detail)
 	}
+	checkpoint = "verifying"
+	if err := fsm.Transition(lease, rotation.StateHandingOff, "forced_relaunch_submitted"); err != nil {
+		return err
+	}
+	if err := fsm.Transition(lease, rotation.StateVerifying, "forced_relaunch_verified"); err != nil {
+		return err
+	}
+	if err := fsm.Complete(lease, "forced_rotation_completed"); err != nil {
+		return err
+	}
+	completed = true
 	fmt.Println("Step 2/2: Relaunched agent CLI under the currently active account")
 	if targetAccount != "" && !strings.HasPrefix(targetAccount, "<") {
 		fmt.Printf("\nTarget account: %s\n", targetAccount)

@@ -4318,10 +4318,16 @@ func TestShellDispatchRefusesCodexTranscriptBeforePrompt(t *testing.T) {
 		t.Run(fmt.Sprintf("clear-input=%v", clearInput), func(t *testing.T) {
 			projectRoot, logPath := workflowCommandTmuxFixture(t, "stable")
 			const capture = "› an earlier user prompt\nBrowsing transcript · ↑↓/jk scroll · ←→/hl prompts · ⌃t details · ↵ rewind · esc back\n"
-			if err := os.WriteFile(filepath.Join(projectRoot, "pane-output"), []byte(capture), 0600); err != nil {
-				t.Fatal(err)
+			for name, content := range map[string]string{
+				"pane-kind":    string(tmux.AgentCodex),
+				"pane-command": "codex",
+				"pane-output":  capture,
+			} {
+				if err := os.WriteFile(filepath.Join(projectRoot, name), []byte(content), 0600); err != nil {
+					t.Fatal(err)
+				}
 			}
-			panes := []tmux.Pane{{ID: "%91", Type: tmux.AgentCodex, Command: "codex", Width: 120}}
+			panes := []tmux.Pane{{ID: "%91", PID: 4242, Type: tmux.AgentCodex, Command: "codex", Width: 120}}
 			service, err := newShellDispatchService("proj", panes, activeShellDispatchRedactionConfig())
 			if err != nil {
 				t.Fatal(err)

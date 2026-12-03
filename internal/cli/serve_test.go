@@ -254,7 +254,7 @@ func TestServeProcessTriageFeedsAgentHealthAndAttention(t *testing.T) {
 	serveCfg := config.Default()
 	serveCfg.Integrations.ProcessTriage.CheckInterval = 5
 	serveCfg.Integrations.ProcessTriage.UseRanoData = false // keep any installed rano out of the sample
-	stop := startServeProcessTriage(serveCfg, feed)
+	stop := startServeProcessTriage(context.Background(), serveCfg, feed)
 	if stop == nil {
 		t.Fatal("serve did not start the monitor against pt's passive watch")
 	}
