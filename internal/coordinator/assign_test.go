@@ -3052,6 +3052,80 @@ func TestMaintainAssignmentsSettlesClosedClaimWithMissingLeaseScope(t *testing.T
 	}
 }
 
+// TestMaintainAssignmentsRetiresHandedOffAssignment covers ntm#407: a worker
+// that passes its finished bead on (to a review or batch status, clearing or
+// changing the assignee) instead of closing it must not keep its pane, leases
+// and claim until the bead eventually closes. Leaving in_progress alone, or
+// a cleared assignee alone, is not enough evidence.
+func TestMaintainAssignmentsRetiresHandedOffAssignment(t *testing.T) {
+	t.Parallel()
+	const beadID, actor = "ntm-heartbeat", "BlueLake:heartbeat-generation"
+	for _, tc := range []struct {
+		name     string
+		status   string
+		assignee string
+		retire   bool
+	}{
+		{name: "custom status, assignee cleared", status: "batch_pending", assignee: "", retire: true},
+		{name: "back to open, assignee cleared", status: "open", assignee: "", retire: true},
+		{name: "blocked, taken by someone else", status: "blocked", assignee: "OtherAgent", retire: true},
+		{name: "custom status, still ntm's claim", status: "batch_pending", assignee: actor, retire: false},
+		{name: "in progress, assignee cleared", status: "in_progress", assignee: "", retire: false},
+		{name: "in progress, taken by someone else", status: "in_progress", assignee: "OtherAgent", retire: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c, store, client := newAssignmentHeartbeatTestCoordinator(t)
+			c.WithCompletionEvents()
+			if err := os.Mkdir(filepath.Join(c.projectKey, ".beads"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			c.workItemStatusFn = func(context.Context, string) (string, error) { return tc.status, nil }
+			c.workItemDetailsFn = func(context.Context, string) (*bv.BeadAssignmentDetails, error) {
+				return &bv.BeadAssignmentDetails{ID: beadID, Status: tc.status, Assignee: tc.assignee}, nil
+			}
+			var claimReleases []string
+			c.releaseWorkItemClaimFn = func(_ context.Context, _ string, _ string, claimActor string) (bool, error) {
+				claimReleases = append(claimReleases, claimActor)
+				return false, nil // owner-guarded: the claim is not ntm's any more
+			}
+
+			err := c.MaintainAssignments(t.Context())
+			if err := store.LoadStrict(); err != nil {
+				t.Fatal(err)
+			}
+			got := store.Get(beadID)
+			if !tc.retire {
+				// The lease is not renewed for a custom status, so maintenance may
+				// report degraded protection; it must not retire the assignment.
+				if got.Status != assignmentstore.StatusWorking || len(client.releaseIDs) != 0 || len(claimReleases) != 0 {
+					t.Fatalf("retired without proof (err=%v): status=%s release=%v claims=%v", err, got.Status, client.releaseIDs, claimReleases)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("MaintainAssignments: %v", err)
+			}
+			if got.Status != assignmentstore.StatusCompleted || got.ClearState != assignmentstore.ClearStateNone ||
+				len(got.ReservationIDs) != 0 || got.ReservationState != assignmentstore.ReservationReleased {
+				t.Fatalf("handed-off assignment not retired: %+v", got)
+			}
+			if len(store.ListActive()) != 0 {
+				t.Fatalf("pane still occupied: %+v", store.ListActive())
+			}
+			if !reflect.DeepEqual(client.releaseIDs, [][]int{{941, 942}}) || len(client.reservations) != 1 || client.reservations[0].ID != 999 {
+				t.Fatalf("lease release = %v remaining=%v, want exactly the generation's 941 and 942", client.releaseIDs, client.reservations)
+			}
+			if !reflect.DeepEqual(claimReleases, []string{actor}) {
+				t.Fatalf("claim releases = %v, want one guarded release for %s", claimReleases, actor)
+			}
+			if len(store.ListPendingCompletionEvents()) != 1 {
+				t.Fatalf("watch was not told the pane is free: events=%v", store.ListPendingCompletionEvents())
+			}
+		})
+	}
+}
+
 func TestMaintainAssignmentsResumesInterruptedClosedBeadClear(t *testing.T) {
 	t.Parallel()
 	c, store, client := newAssignmentHeartbeatTestCoordinator(t)
