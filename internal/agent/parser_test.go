@@ -2120,3 +2120,65 @@ func TestParser_PiWorkingExitedToShellNotMisclassifiedWithShippedPlugin(t *testi
 		}
 	}
 }
+
+// GitHub #398: a Claude or Codex pane that is working, or waiting on its own
+// background job, was reported rate limited because diffs, test output and
+// prose above the live frame quoted "rate limit". Only a current provider
+// banner may mark such a pane limited.
+func TestParser_ServingClaudeCodexIgnoreRateLimitTranscript(t *testing.T) {
+	t.Parallel()
+	const ccTranscript = "● Update(internal/ratelimit/live.go)\n" +
+		"  ⎿  42 +  if strings.Contains(msg, \"Rate limit exceeded\") {\n" +
+		"  ⎿  detect_test.go:31: Rate limit exceeded, want limited\n" +
+		"● The detector reports rate limited on the wrong rows.\n\n"
+	const ccBox = "────────────────\n❯ \n────────────────\n"
+	const codTranscript = "• Ran go test ./internal/ratelimit/\n" +
+		"  └ detect_test.go:31: Rate limit exceeded, want limited\n" +
+		"• The detector reports rate limited on the wrong rows.\n\n"
+	const codComposer = "› Ask Codex to do anything\n"
+	cases := []struct {
+		name        string
+		agentType   AgentType
+		output      string
+		wantLimited bool
+		wantJobs    int
+	}{
+		{"claude live turn", AgentTypeClaudeCode,
+			ccTranscript + "✻ Simmering… (esc to interrupt · 9m 12s · ↓ 12.3k tokens)\n\n" + ccBox + "  ⏵⏵ bypass permissions on (shift+tab to cycle)\n",
+			false, 0},
+		{"claude waiting on its shell", AgentTypeClaudeCode,
+			ccTranscript + "✻ Churned for 6s · 1 shell still running\n\n" + ccBox + "  ⏵⏵ bypass permissions on · 1 shell · ↓ to manage\n",
+			false, 1},
+		{"claude banner while its shell runs", AgentTypeClaudeCode,
+			"● Waiting on the test run.\n\nRate limit exceeded, retry in 60s\n\n" + ccBox + "  ⏵⏵ bypass permissions on · 1 shell · ↓ to manage\n",
+			true, 1},
+		{"codex live turn", AgentTypeCodex,
+			codTranscript + "• Working (12s • esc to interrupt)\n\n" + codComposer,
+			false, 0},
+		{"codex waiting on its terminal", AgentTypeCodex,
+			codTranscript + "1 background terminal running · /ps to view\n\n" + codComposer,
+			false, 1},
+		{"codex banner while its terminal runs", AgentTypeCodex,
+			"Rate limit exceeded\n\n1 background terminal running · /ps to view\n\n" + codComposer,
+			true, 1},
+		{"claude idle banner keeps the broad patterns", AgentTypeClaudeCode,
+			"● Done.\n\nYou've hit your limit · resets 5pm\n\n" + ccBox,
+			true, 0},
+	}
+	p := NewParser()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st, err := p.ParseWithHint(tc.output, tc.agentType)
+			if err != nil {
+				t.Fatalf("ParseWithHint: %v", err)
+			}
+			if st.IsRateLimited != tc.wantLimited || st.BackgroundJobCount != tc.wantJobs {
+				t.Fatalf("state = {limited:%v jobs:%d working:%v indicators:%v}, want {limited:%v jobs:%d}",
+					st.IsRateLimited, st.BackgroundJobCount, st.IsWorking, st.LimitIndicators, tc.wantLimited, tc.wantJobs)
+			}
+			if !tc.wantLimited && !st.IsWorking {
+				t.Fatalf("serving pane lost its working state: %+v", st)
+			}
+		})
+	}
+}
