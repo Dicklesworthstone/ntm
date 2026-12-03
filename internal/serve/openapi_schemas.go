@@ -65,6 +65,19 @@ type AccountQuotaSummary struct {
 	RateLimited       bool   `json:"rate_limited"`
 }
 
+type HealthV1EnvelopeResponse struct {
+	APIResponse
+	Status          string `json:"status"`
+	ProjectionState string `json:"projection_state"`
+}
+
+type VersionV1EnvelopeResponse struct {
+	APIResponse
+	Version    string `json:"version"`
+	APIVersion string `json:"api_version"`
+	GoVersion  string `json:"go_version"`
+}
+
 type AccountsListEnvelopeResponse struct {
 	APIResponse
 	Accounts []robot.AccountInfo `json:"accounts"`
@@ -902,6 +915,10 @@ var servedRouteSchemasByRoute = map[string]routeSchemaSpec{
 }
 
 var servedRouteSchemasByHandler = map[string]routeSchemaSpec{
+	// System
+	"handleHealthV1":  {Response: HealthV1EnvelopeResponse{}, Envelope: true},
+	"handleVersionV1": {Response: VersionV1EnvelopeResponse{}, Envelope: true},
+
 	// Accounts
 	"handleListAccountsV1":           {Response: AccountsListEnvelopeResponse{}, Envelope: true},
 	"handleAccountStatusV1":          {Response: AccountStatusEnvelopeResponse{}, Envelope: true},
@@ -1069,7 +1086,7 @@ var servedRouteSchemasByHandler = map[string]routeSchemaSpec{
 	"handleListReservations":        {Response: ReservationsListEnvelopeResponse{}, Envelope: true, QueryParams: []routeQueryParam{{Name: "agent_name", Type: "string", Description: "Filter reservations by agent."}}},
 	"handleReservePaths":            {ComponentName: "ReservePathsEnvelopeResponse", Response: agentmail.ReservationResult{}, Envelope: true, Request: ReservePathsRequest{}, RequestReq: true},
 	"handleReleaseReservations":     {ComponentName: "ReleaseReservationsEnvelopeResponse", Response: agentmail.ReleaseReservationsResult{}, Envelope: true, Request: ReleaseReservationsRequest{}},
-	"handleReservationConflicts":    {Response: ReservationConflictsEnvelopeResponse{}, Envelope: true},
+	"handleReservationConflicts":    {Response: ReservationConflictsEnvelopeResponse{}, Envelope: true, QueryParams: []routeQueryParam{{Name: "paths", Type: "string", Description: "File path or glob pattern to check for conflicts (repeat parameter for multiple paths).", Required: true}}},
 	"handleGetReservation":          {Response: ReservationEnvelopeResponse{}, Envelope: true},
 	"handleReleaseReservationByID":  {ComponentName: "ReleaseReservationsEnvelopeResponse", Response: agentmail.ReleaseReservationsResult{}, Envelope: true, QueryParams: []routeQueryParam{{Name: "agent_name", Type: "string", Description: "Agent releasing reservation."}}},
 	"handleRenewReservation":        {Response: RenewReservationsEnvelopeResponse{}, Envelope: true, Request: RenewReservationsRequest{}},
@@ -1140,7 +1157,7 @@ var servedRouteSchemasByHandler = map[string]routeSchemaSpec{
 	"handleStartPaneStreamV1":   {Response: PaneStreamEnvelopeResponse{}, Envelope: true},
 	"handleStopPaneStreamV1":    {Response: PaneStreamEnvelopeResponse{}, Envelope: true},
 	"handleStreamingStatsV1":    {Response: StreamingStatsEnvelopeResponse{}, Envelope: true},
-	"handleMetricsExportV1":     {Response: MetricsExportEnvelopeResponse{}, Envelope: true},
+	"handleMetricsExportV1":     {Response: MetricsExportEnvelopeResponse{}, Envelope: true, QueryParams: []routeQueryParam{{Name: "format", Type: "string", Description: "Export format (json, csv, md, markdown, prometheus, prom; default json)."}, {Name: "session", Type: "string", Description: "Optional session name filter."}}},
 	"handleListAgentsV1":        {Response: SessionAgentsEnvelopeResponse{}, Envelope: true},
 	"handleListJobs":            {Response: JobsListEnvelopeResponse{}, Envelope: true},
 	"handleCreateJob":           {Response: JobEnvelopeResponse{}, Envelope: true, Request: CreateJobRequest{}, RequestReq: true},

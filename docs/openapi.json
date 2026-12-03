@@ -6632,7 +6632,7 @@
           "health"
         ],
         "summary": "Health",
-        "description": "Served route `GET /api/v1/health`. Handler: `handleHealthV1`. Response payload is not registered in the robot schema registry; the generic success envelope documents only the envelope fields.",
+        "description": "Served route `GET /api/v1/health`. Handler: `handleHealthV1`. Response shape reflected from Go type `HealthV1EnvelopeResponse`.",
         "operationId": "get_api_v1_health",
         "responses": {
           "200": {
@@ -6640,7 +6640,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/SuccessEnvelope"
+                  "$ref": "#/components/schemas/HealthV1EnvelopeResponse"
                 }
               }
             }
@@ -12604,6 +12604,15 @@
             "name": "project",
             "in": "query",
             "description": "Existing absolute project directory on the server host. Overrides the configured project for this mail or reservation request only; omitted uses the server default. The effective project is fixed before execution and idempotency replay, and scopes reservation approvals and events.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "paths",
+            "in": "query",
+            "description": "File path or glob pattern to check for conflicts (repeat parameter for multiple paths).",
+            "required": true,
             "schema": {
               "type": "string"
             }
@@ -21456,7 +21465,7 @@
           "version"
         ],
         "summary": "Version",
-        "description": "Served route `GET /api/v1/version`. Handler: `handleVersionV1`. Response payload is not registered in the robot schema registry; the generic success envelope documents only the envelope fields.",
+        "description": "Served route `GET /api/v1/version`. Handler: `handleVersionV1`. Response shape reflected from Go type `VersionV1EnvelopeResponse`.",
         "operationId": "get_api_v1_version",
         "responses": {
           "200": {
@@ -21464,7 +21473,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/SuccessEnvelope"
+                  "$ref": "#/components/schemas/VersionV1EnvelopeResponse"
                 }
               }
             }
@@ -24465,6 +24474,13 @@
             "type": "boolean",
             "description": "Available"
           },
+          "local_agent_map": {
+            "type": "object",
+            "description": "Local agent map",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
           "project_registered": {
             "type": "boolean",
             "description": "Project registered"
@@ -26325,6 +26341,10 @@
           },
           "fingerprint": {
             "type": "string"
+          },
+          "handled_through_cursor": {
+            "type": "integer",
+            "format": "int64"
           },
           "item_key": {
             "type": "string"
@@ -35570,6 +35590,32 @@
           "warning"
         ]
       },
+      "HealthV1EnvelopeResponse": {
+        "type": "object",
+        "properties": {
+          "projection_state": {
+            "type": "string"
+          },
+          "request_id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "success": {
+            "type": "boolean"
+          },
+          "timestamp": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "projection_state",
+          "status",
+          "success",
+          "timestamp"
+        ]
+      },
       "HistoricalBoundedness": {
         "type": "object",
         "properties": {
@@ -35924,6 +35970,10 @@
         "properties": {
           "ack_required": {
             "type": "boolean"
+          },
+          "acknowledged_at": {
+            "type": "string",
+            "format": "date-time"
           },
           "body_md": {
             "type": "string"
@@ -37389,6 +37439,10 @@
         "properties": {
           "ack_required": {
             "type": "boolean"
+          },
+          "acknowledged_at": {
+            "type": "string",
+            "format": "date-time"
           },
           "body_disclosure": {
             "$ref": "#/components/schemas/AdaptersDisclosureMetadata"
@@ -48078,6 +48132,10 @@
             "type": "integer",
             "description": "Pending mail"
           },
+          "pending_mail_observed": {
+            "type": "boolean",
+            "description": "Pending mail observed"
+          },
           "state": {
             "type": "string",
             "description": "State"
@@ -48107,7 +48165,8 @@
           "state",
           "last_output_age_sec",
           "output_tail_lines",
-          "pending_mail"
+          "pending_mail",
+          "pending_mail_observed"
         ]
       },
       "SnapshotAgentMail": {
@@ -48123,6 +48182,21 @@
           "available": {
             "type": "boolean",
             "description": "Available"
+          },
+          "complete": {
+            "type": "boolean",
+            "description": "Complete"
+          },
+          "inbox_errors": {
+            "type": "object",
+            "description": "Inbox errors",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "limit_per_inbox": {
+            "type": "integer",
+            "description": "Limit per inbox"
           },
           "project": {
             "type": "string",
@@ -48142,7 +48216,8 @@
           }
         },
         "required": [
-          "available"
+          "available",
+          "complete"
         ]
       },
       "SnapshotAgentMailStats": {
@@ -53130,6 +53205,36 @@
         },
         "required": [
           "session"
+        ]
+      },
+      "VersionV1EnvelopeResponse": {
+        "type": "object",
+        "properties": {
+          "api_version": {
+            "type": "string"
+          },
+          "go_version": {
+            "type": "string"
+          },
+          "request_id": {
+            "type": "string"
+          },
+          "success": {
+            "type": "boolean"
+          },
+          "timestamp": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "api_version",
+          "go_version",
+          "success",
+          "timestamp",
+          "version"
         ]
       },
       "WSError": {

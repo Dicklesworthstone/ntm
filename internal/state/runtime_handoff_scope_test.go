@@ -110,7 +110,7 @@ func TestRuntimeHandoff_UpsertSameScopeIsIdempotent(t *testing.T) {
 	}
 }
 
-func TestRuntimeHandoff_LegacyGetReturnsLatest(t *testing.T) {
+func TestRuntimeHandoff_ProjectGetReturnsLatest(t *testing.T) {
 	t.Parallel()
 	store := openMigratedStore(t)
 
@@ -120,7 +120,7 @@ func TestRuntimeHandoff_LegacyGetReturnsLatest(t *testing.T) {
 
 	if err := store.UpsertRuntimeHandoff(&RuntimeHandoff{
 		SessionName: "session-old",
-		WorkingDir:  "/old",
+		WorkingDir:  "/repo",
 		Status:      "old",
 		UpdatedAt:   &older,
 		CollectedAt: older,
@@ -130,7 +130,7 @@ func TestRuntimeHandoff_LegacyGetReturnsLatest(t *testing.T) {
 	}
 	if err := store.UpsertRuntimeHandoff(&RuntimeHandoff{
 		SessionName: "session-new",
-		WorkingDir:  "/new",
+		WorkingDir:  "/repo",
 		Status:      "newest",
 		UpdatedAt:   &now,
 		CollectedAt: now,
@@ -139,9 +139,9 @@ func TestRuntimeHandoff_LegacyGetReturnsLatest(t *testing.T) {
 		t.Fatalf("upsert newer: %v", err)
 	}
 
-	row, err := store.GetRuntimeHandoff()
+	row, err := store.GetRuntimeHandoffForProject("/repo")
 	if err != nil {
-		t.Fatalf("legacy get: %v", err)
+		t.Fatalf("project get: %v", err)
 	}
 	if row == nil {
 		t.Fatal("got nil; want most-recent row")
@@ -195,7 +195,7 @@ func TestProjectHandoffReadCannotSelectUnattributedLegacyRow(t *testing.T) {
 			t.Fatalf("handoff for project %q = %+v, err %v", project, row, err)
 		}
 	}
-	if row, err := store.GetRuntimeHandoff(); err != nil || row == nil || row.Goal != "unattributed" {
-		t.Fatalf("legacy unscoped read = %+v, err %v", row, err)
+	if row, err := store.GetRuntimeHandoffByScope("legacy", ""); err != nil || row == nil || row.Goal != "unattributed" {
+		t.Fatalf("scoped legacy row check = %+v, err %v", row, err)
 	}
 }

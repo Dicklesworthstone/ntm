@@ -2046,3 +2046,79 @@ func TestEnsembleAnalysisRESTEndpoints(t *testing.T) {
 		}
 	})
 }
+
+func TestJobEnsembleSpawnPinsAdmittedProjectAndRejectsDrift(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	subDir := filepath.Join(root, "subproj")
+	otherDir := filepath.Join(root, "otherproj")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatalf("mkdir subDir: %v", err)
+	}
+	if err := os.MkdirAll(otherDir, 0o755); err != nil {
+		t.Fatalf("mkdir otherDir: %v", err)
+	}
+	resolvedSub, err := ResolveProjectDir(subDir)
+	if err != nil {
+		t.Fatalf("ResolveProjectDir(subDir): %v", err)
+	}
+
+	// 1. Relative project_dir must resolve against selection.cwd, not process CWD.
+	frozen, err := prepareJobRequestAtSelection(CreateJobRequest{
+		Type: JobTypeEnsembleSpawn,
+		Params: map[string]interface{}{
+			"session":     "ens-rel",
+			"question":    "Test relative project_dir",
+			"preset":      "project-diagnosis",
+			"project_dir": "subproj",
+		},
+	}, jobProjectSelection{
+		projectDir: otherDir,
+		cwd:        root,
+	})
+	if err != nil {
+		t.Fatalf("prepareJobRequestAtSelection relative project_dir: %v", err)
+	}
+	if frozen.executionProjectDir != resolvedSub {
+		t.Fatalf("executionProjectDir = %q, want %q", frozen.executionProjectDir, resolvedSub)
+	}
+
+	// 2. Absolute symlink retargeted after admission must fail closed in jobEnsembleSpawn.
+	linkPath := filepath.Join(root, "linkproj")
+	if err := os.Symlink(subDir, linkPath); err != nil {
+		t.Fatalf("symlink initial: %v", err)
+	}
+	admittedReq, err := prepareJobRequestAtSelection(CreateJobRequest{
+		Type: JobTypeEnsembleSpawn,
+		Params: map[string]interface{}{
+			"session":     "ens-drift",
+			"question":    "Test symlink drift",
+			"preset":      "project-diagnosis",
+			"project_dir": linkPath,
+		},
+	}, jobProjectSelection{
+		projectDir: root,
+		cwd:        root,
+	})
+	if err != nil {
+		t.Fatalf("prepareJobRequestAtSelection symlink: %v", err)
+	}
+	if admittedReq.executionProjectDir != resolvedSub {
+		t.Fatalf("admitted executionProjectDir = %q, want %q", admittedReq.executionProjectDir, resolvedSub)
+	}
+
+	// Retarget the symlink before dispatch.
+	if err := os.Remove(linkPath); err != nil {
+		t.Fatalf("remove symlink: %v", err)
+	}
+	if err := os.Symlink(otherDir, linkPath); err != nil {
+		t.Fatalf("retarget symlink: %v", err)
+	}
+
+	srv := New(Config{ProjectDir: root})
+	t.Cleanup(srv.Stop)
+	view := srv.jobExecutionServer(admittedReq)
+	if _, err := view.jobEnsembleSpawn(context.Background(), admittedReq.Params); err == nil || !strings.Contains(err.Error(), "differs from admitted project") {
+		t.Fatalf("jobEnsembleSpawn with retargeted symlink err = %v, want drift rejection", err)
+	}
+}

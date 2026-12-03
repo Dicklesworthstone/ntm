@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -720,6 +721,21 @@ func (s *Server) jobEnsembleSpawn(ctx context.Context, params map[string]interfa
 	var req EnsembleSpawnRequest
 	if err := decodeJobParams(params, &req); err != nil {
 		return nil, fmt.Errorf("%w: %v", errInvalidJobRequest, err)
+	}
+	// Pin execution to the admitted project directory from the execution view
+	// so relative overrides or retargeted symlinks cannot drift between
+	// admission and dispatch.
+	if admitted := strings.TrimSpace(s.projectDirSnapshot()); admitted != "" {
+		if explicit := strings.TrimSpace(req.ProjectDir); explicit != "" && filepath.IsAbs(explicit) {
+			resolved, err := ResolveProjectDir(explicit)
+			if err != nil {
+				return nil, fmt.Errorf("resolve ensemble project_dir: %w", err)
+			}
+			if resolved != admitted {
+				return nil, fmt.Errorf("ensemble project_dir %q differs from admitted project %q", resolved, admitted)
+			}
+		}
+		req.ProjectDir = admitted
 	}
 	return s.executeEnsembleSpawn(ctx, req)
 }

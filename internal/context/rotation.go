@@ -3449,12 +3449,37 @@ func (r *Rotator) ConfirmRotationContext(ctx stdcontext.Context, agentID string,
 		return r.rotateAgentContext(ctx, pendingCopy.SessionName, agentID, pendingCopy.WorkDir)
 
 	case ConfirmCompact:
-		// Try compaction first
+		// Try compaction first under the shared pane lifecycle lease so manual
+		// compaction cannot race with auth restart, forced rotation, or CAAM failover.
 		if pendingCopy.PaneID == "" {
 			result.State = RotationStateFailed
 			result.Error = "cannot compact: pane ID unknown"
 			return result
 		}
+		fsm := r.lifecycle
+		if fsm == nil {
+			fsm = rotation.DefaultLifecycleCoordinator()
+		}
+		fsmLease, leaseErr := fsm.Acquire(pendingCopy.PaneID, "context-rotator", "", "context_compact")
+		if leaseErr != nil {
+			result.State = RotationStateFailed
+			result.Error = fmt.Sprintf("pane lifecycle lease conflict: %v", leaseErr)
+			return result
+		}
+		compactionAttempted := false
+		defer func() {
+			if result.Success || !compactionAttempted {
+				reason := result.Error
+				if reason == "" {
+					reason = "compaction_finished"
+				}
+				if abortErr := fsm.Abort(fsmLease, reason); abortErr != nil {
+					_ = fsm.FailRecoverable(fsmLease, "confirm_compact", result.Error, "inspect pane compaction status and retry")
+				}
+				return
+			}
+			_ = fsm.FailRecoverable(fsmLease, "confirm_compact", result.Error, "inspect pane compaction status or confirm rotation")
+		}()
 		agentType, err := r.resolveLiveAgentTypeContext(ctx, pendingCopy.SessionName, agentID, pendingCopy.PaneID)
 		if err == nil {
 			err = agentType.ValidateAutomatedPromptDelivery()
@@ -3464,6 +3489,7 @@ func (r *Rotator) ConfirmRotationContext(ctx stdcontext.Context, agentID string,
 			result.Error = err.Error()
 			return result
 		}
+		compactionAttempted = true
 		compactResult := r.tryCompactionContext(ctx, pendingCopy.SessionName, agentID, pendingCopy.PaneID, agentType)
 		if compactResult != nil && compactResult.Success {
 			result.Success = true

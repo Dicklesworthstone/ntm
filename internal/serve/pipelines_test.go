@@ -1,6 +1,7 @@
 package serve
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -112,7 +113,7 @@ func TestGetMailClientDoesNotBlockReadersDuringProbe(t *testing.T) {
 		}
 	}()
 
-	client, err := srv.getMailClient()
+	client, err := srv.getMailClient(context.Background())
 	if err != nil {
 		t.Fatalf("getMailClient: %v", err)
 	}
@@ -136,7 +137,7 @@ func TestGetMailClientDoesNotBlockReadersDuringProbe(t *testing.T) {
 	}
 
 	start := time.Now()
-	if _, err := srv.getMailClient(); err != nil {
+	if _, err := srv.getMailClient(context.Background()); err != nil {
 		t.Fatalf("second getMailClient: %v", err)
 	}
 	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {

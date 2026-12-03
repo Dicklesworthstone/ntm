@@ -668,8 +668,8 @@ func (s *Server) handleRunScan(w http.ResponseWriter, r *http.Request) {
 	// Start scan in background under the server's tracked detached task group so
 	// Stop()/Start() exit cleanly cancel and drain active scans.
 	if s.bgObservers != nil {
-		if !s.bgObservers.start(func(_ context.Context) {
-			s.runScanAsync(scan, opts)
+		if !s.bgObservers.start(func(taskCtx context.Context) {
+			s.runScanAsync(taskCtx, scan, opts)
 		}) {
 			now := time.Now()
 			scannerStore.UpdateScan(scan.ID, func(sr *ScanRecord) {
@@ -681,7 +681,7 @@ func (s *Server) handleRunScan(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else {
-		go s.runScanAsync(scan, opts)
+		go s.runScanAsync(context.Background(), scan, opts)
 	}
 
 	// Publish event
@@ -698,7 +698,10 @@ func (s *Server) handleRunScan(w http.ResponseWriter, r *http.Request) {
 }
 
 // runScanAsync runs the scan in the background
-func (s *Server) runScanAsync(scan *ScanRecord, opts ScanOptionsRequest) {
+func (s *Server) runScanAsync(parentCtx context.Context, scan *ScanRecord, opts ScanOptionsRequest) {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
 	completed := false
 	defer func() {
 		if r := recover(); r != nil {
@@ -737,6 +740,16 @@ func (s *Server) runScanAsync(scan *ScanRecord, opts ScanOptionsRequest) {
 		sr.State = ScanStateRunning
 	})
 
+	if err := parentCtx.Err(); err != nil {
+		now := time.Now()
+		scannerStore.UpdateScan(scan.ID, func(sr *ScanRecord) {
+			sr.State = ScanStateFailed
+			sr.Error = err.Error()
+			sr.CompletedAt = &now
+		})
+		completed = true
+		return
+	}
 	if shutdownCh := s.shutdownChan(); shutdownCh != nil {
 		select {
 		case <-shutdownCh:
@@ -820,9 +833,10 @@ func (s *Server) runScanAsync(scan *ScanRecord, opts ScanOptionsRequest) {
 		scanOpts.Timeout = maxScanTimeout
 	}
 
-	// Tie background scan lifetime to server shutdown and bounded timeout so
-	// Stop() cancels active scans instead of wedging SCAN_IN_PROGRESS.
-	ctx, cancel := context.WithTimeout(context.Background(), scanOpts.Timeout)
+	// Tie background scan lifetime to observer cancellation, server shutdown,
+	// and bounded timeout so Stop() cancels active scans instead of wedging
+	// SCAN_IN_PROGRESS.
+	ctx, cancel := context.WithTimeout(parentCtx, scanOpts.Timeout)
 	defer cancel()
 	if shutdownCh := s.shutdownChan(); shutdownCh != nil {
 		go func() {

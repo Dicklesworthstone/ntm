@@ -484,9 +484,11 @@ func PrepareTMUXDelivery(ctx context.Context, delivery Delivery) (string, error)
 		if err := contextError(ctx); err != nil {
 			return "", GuaranteeNoDeliveryActuation(err)
 		}
-		if captureErr == nil && agent.TrustDialogVisible(capture) {
-			return "", GuaranteeNoDeliveryActuation(fmt.Errorf(
-				"PANE_INTERACTIVE_GATE: pane %s is showing a workspace trust dialog; no prompt or clearing keys were sent; inspect with --robot-dialogs and explicitly answer with --robot-answer-dialog before retrying", target))
+		if captureErr == nil {
+			if modal, gated := agent.LiveDecisionModal(capture, agent.AgentType(canonical), delivery.Target.Pane.Width); gated {
+				return "", GuaranteeNoDeliveryActuation(fmt.Errorf(
+					"PANE_INTERACTIVE_GATE: pane %s is showing a %s; no prompt or clearing keys were sent; inspect with --robot-dialogs and explicitly answer with --robot-answer-dialog before retrying", target, modal))
+			}
 		}
 	}
 	// --clear-input may safely leave Codex transcript browsing with one

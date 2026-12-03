@@ -280,20 +280,37 @@ func TestRouterSpecRobotSchemaJoin(t *testing.T) {
 }
 
 // TestRouterSpecUnjoinedRoutesGetHonestGenerics verifies unmapped handlers
-// reference the generic envelope, never a fabricated specific schema.
+// reference the generic envelope, never a fabricated robot schema, while
+// explicitly typed REST handlers bind to their exact envelope schemas rather
+// than colliding with same-named robot outputs.
 func TestRouterSpecUnjoinedRoutesGetHonestGenerics(t *testing.T) {
 	t.Parallel()
 	spec := getSharedRouterOpenAPISpec(t)
 
-	// /api/v1/version returns a hand-built map, NOT robot.VersionOutput, so it
-	// must NOT join to the robot "version" schema despite the name similarity.
-	item, ok := spec.Paths["/api/v1/version"]
+	// Legacy /health is an unmapped liveness route and must stay on the generic
+	// SuccessEnvelope rather than falsely joining to robot.HealthOutput.
+	item, ok := spec.Paths["/health"]
 	if !ok || item.Get == nil {
-		t.Fatal("GET /api/v1/version missing from spec")
+		t.Fatal("GET /health missing from spec")
 	}
 	ref := item.Get.Responses["200"].Content["application/json"].Schema.Ref
 	if ref != "#/components/schemas/SuccessEnvelope" {
-		t.Errorf("GET /api/v1/version 200 ref = %q, want generic SuccessEnvelope (handler builds an ad hoc map)", ref)
+		t.Errorf("GET /health 200 ref = %q, want generic SuccessEnvelope (unmapped handler)", ref)
+	}
+
+	// /api/v1/version binds to its dedicated VersionV1EnvelopeResponse, NOT
+	// robot.VersionOutput, despite the name similarity.
+	item, ok = spec.Paths["/api/v1/version"]
+	if !ok || item.Get == nil {
+		t.Fatal("GET /api/v1/version missing from spec")
+	}
+	ref = item.Get.Responses["200"].Content["application/json"].Schema.Ref
+	if ref != "#/components/schemas/VersionV1EnvelopeResponse" {
+		t.Errorf("GET /api/v1/version 200 ref = %q, want VersionV1EnvelopeResponse", ref)
+	}
+	verSchema := spec.Components.Schemas["VersionV1EnvelopeResponse"]
+	if verSchema == nil || verSchema.Properties["version"] == nil || verSchema.Properties["api_version"] == nil || verSchema.Properties["go_version"] == nil {
+		t.Errorf("VersionV1EnvelopeResponse missing expected fields: %+v", verSchema)
 	}
 
 	// Legacy /api/robot/health delegates to robot.GetHealth() and joins to HealthOutput.
@@ -317,14 +334,19 @@ func TestRouterSpecUnjoinedRoutesGetHonestGenerics(t *testing.T) {
 		t.Errorf("GET /api/v1/robot/attention 200 ref = %q, want AttentionOutput (handler serves GetAttention)", ref)
 	}
 
-	// Same for /api/v1/health: {"status":"healthy"} envelope, not robot.HealthOutput.
+	// /api/v1/health binds to HealthV1EnvelopeResponse (status + projection_state),
+	// NOT robot.HealthOutput.
 	item, ok = spec.Paths["/api/v1/health"]
 	if !ok || item.Get == nil {
 		t.Fatal("GET /api/v1/health missing from spec")
 	}
 	ref = item.Get.Responses["200"].Content["application/json"].Schema.Ref
-	if ref != "#/components/schemas/SuccessEnvelope" {
-		t.Errorf("GET /api/v1/health 200 ref = %q, want generic SuccessEnvelope", ref)
+	if ref != "#/components/schemas/HealthV1EnvelopeResponse" {
+		t.Errorf("GET /api/v1/health 200 ref = %q, want HealthV1EnvelopeResponse", ref)
+	}
+	healthSchema := spec.Components.Schemas["HealthV1EnvelopeResponse"]
+	if healthSchema == nil || healthSchema.Properties["status"] == nil || healthSchema.Properties["projection_state"] == nil {
+		t.Errorf("HealthV1EnvelopeResponse missing expected fields: %+v", healthSchema)
 	}
 }
 
@@ -573,8 +595,8 @@ func TestRouterSpecCompletenessAndArtifactFreshness(t *testing.T) {
 	ratio := float64(v1Typed) * 100.0 / float64(v1Total)
 	t.Logf("OpenAPI /api/v1/* typed coverage: %d/%d (%.2f%%), components=%d",
 		v1Typed, v1Total, ratio, len(spec.Components.Schemas))
-	if ratio < 98.0 {
-		t.Fatalf("/api/v1/* typed schema coverage = %.2f%% (%d/%d), want >= 98.0%%", ratio, v1Typed, v1Total)
+	if v1Typed != v1Total {
+		t.Fatalf("/api/v1/* typed schema coverage = %.2f%% (%d/%d), want 100.00%%", ratio, v1Typed, v1Total)
 	}
 
 	// Verify SSE text/event-stream and WebSocket 101 + WSMessage contracts.

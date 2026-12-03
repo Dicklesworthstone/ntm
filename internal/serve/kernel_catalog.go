@@ -29,6 +29,7 @@ func EnsureKernelCatalogRegistered() {
 	syncKernelRobotCapabilities()
 	if !kernelRouterSynced.Load() {
 		srv := NewHermeticServer("dev")
+		syncKernelCatalogFromRouter(srv.router)
 		srv.Stop()
 	}
 }

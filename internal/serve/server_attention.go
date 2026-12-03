@@ -224,6 +224,7 @@ type preparedAttentionStream struct {
 	eventCh        chan robot.AttentionEvent
 	errorCh        chan error
 	doneCh         chan struct{}
+	followDone     chan struct{}
 	unsubscribe    func()
 }
 
@@ -255,6 +256,9 @@ func prepareAttentionStream(feed attentionStreamFeed, sinceCursor int64, bufferS
 		stopOnce.Do(func() {
 			close(prepared.doneCh)
 			unsubscribe()
+			if prepared.followDone != nil {
+				<-prepared.followDone
+			}
 		})
 	}
 
@@ -294,6 +298,7 @@ func prepareAttentionStream(feed attentionStreamFeed, sinceCursor int64, bufferS
 		}
 	}
 
+	prepared.followDone = make(chan struct{})
 	go prepared.follow(feed, wakeCh)
 	return prepared, nil
 }
@@ -303,6 +308,11 @@ func prepareAttentionStream(feed attentionStreamFeed, sinceCursor int64, bufferS
 // reader without blocking producers or dropping events. A quiet local process
 // still discovers other processes' commits on the independent poll interval.
 func (p *preparedAttentionStream) follow(feed attentionStreamFeed, wakeCh <-chan struct{}) {
+	defer func() {
+		if p.followDone != nil {
+			close(p.followDone)
+		}
+	}()
 	ticker := time.NewTicker(attentionStreamPollInterval)
 	defer ticker.Stop()
 	cursor := p.replayBoundary
@@ -407,17 +417,19 @@ func (s *Server) getAttentionFeed() *robot.AttentionFeed {
 }
 
 func (s *Server) handleAttentionStreamV1(w http.ResponseWriter, r *http.Request) {
+	reqID := requestIDFromContext(r.Context())
+
 	// Validate the replay cursor before preparing the feed. An explicit empty,
 	// repeated, or out-of-range value must not silently request other history.
 	sinceCursor := int64(0)
 	if values, supplied := r.URL.Query()["since_cursor"]; supplied {
 		if len(values) != 1 {
-			writeError(w, http.StatusBadRequest, "since_cursor must be supplied once")
+			writeErrorResponse(w, http.StatusBadRequest, ErrCodeBadRequest, "since_cursor must be supplied once", nil, reqID)
 			return
 		}
 		parsed, err := strconv.ParseInt(values[0], 10, 64)
 		if err != nil || parsed < -1 {
-			writeError(w, http.StatusBadRequest, "since_cursor must be -1 or a non-negative integer within int64 range")
+			writeErrorResponse(w, http.StatusBadRequest, ErrCodeBadRequest, "since_cursor must be -1 or a non-negative integer within int64 range", nil, reqID)
 			return
 		}
 		sinceCursor = parsed
@@ -427,12 +439,12 @@ func (s *Server) handleAttentionStreamV1(w http.ResponseWriter, r *http.Request)
 	// to start from now. Its last complete frame is the new replay position.
 	if ids := r.Header.Values("Last-Event-ID"); len(ids) > 0 {
 		if len(ids) != 1 {
-			writeError(w, http.StatusBadRequest, "Last-Event-ID must be supplied once")
+			writeErrorResponse(w, http.StatusBadRequest, ErrCodeBadRequest, "Last-Event-ID must be supplied once", nil, reqID)
 			return
 		}
 		parsed, err := strconv.ParseInt(ids[0], 10, 64)
 		if err != nil || parsed < 0 {
-			writeError(w, http.StatusBadRequest, "Last-Event-ID must be a non-negative integer within int64 range")
+			writeErrorResponse(w, http.StatusBadRequest, ErrCodeBadRequest, "Last-Event-ID must be a non-negative integer within int64 range", nil, reqID)
 			return
 		}
 		sinceCursor = parsed
@@ -445,27 +457,38 @@ func (s *Server) handleAttentionStreamV1(w http.ResponseWriter, r *http.Request)
 	const maxAttentionHeartbeatSeconds = 3600
 	heartbeatInterval := attentionHeartbeatIdleInterval
 	heartbeatOverride := false
-	if hb := r.URL.Query().Get("heartbeat"); hb != "" {
-		parsed, err := strconv.Atoi(hb)
-		if err != nil || parsed < 0 || parsed > maxAttentionHeartbeatSeconds {
-			writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid heartbeat: must be an integer between 0 and %d", maxAttentionHeartbeatSeconds))
+	if hb := strings.TrimSpace(r.URL.Query().Get("heartbeat")); hb != "" {
+		if parsed, err := strconv.Atoi(hb); err == nil {
+			if parsed < 0 || parsed > maxAttentionHeartbeatSeconds {
+				writeErrorResponse(w, http.StatusBadRequest, ErrCodeBadRequest, fmt.Sprintf("invalid heartbeat: must be 0 or between 1s and %ds", maxAttentionHeartbeatSeconds), nil, reqID)
+				return
+			}
+			heartbeatInterval = time.Duration(parsed) * time.Second
+			heartbeatOverride = true
+		} else if d, durErr := time.ParseDuration(hb); durErr == nil {
+			if d < 0 || (d > 0 && d < time.Second) || d > maxAttentionHeartbeatSeconds*time.Second {
+				writeErrorResponse(w, http.StatusBadRequest, ErrCodeBadRequest, fmt.Sprintf("invalid heartbeat: must be 0 or between 1s and %ds", maxAttentionHeartbeatSeconds), nil, reqID)
+				return
+			}
+			heartbeatInterval = d
+			heartbeatOverride = true
+		} else {
+			writeErrorResponse(w, http.StatusBadRequest, ErrCodeBadRequest, fmt.Sprintf("invalid heartbeat: must be an integer seconds or Go duration between 0 and %ds", maxAttentionHeartbeatSeconds), nil, reqID)
 			return
 		}
-		heartbeatInterval = time.Duration(parsed) * time.Second
-		heartbeatOverride = true
 	}
 
 	feed := s.getAttentionFeed()
 	scope, err := feed.Scope(sessionFilter)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "attention stream setup failed: "+err.Error())
+		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, "attention stream setup failed: "+err.Error(), nil, reqID)
 		return
 	}
 	prepared, err := prepareAttentionStream(feed, sinceCursor, 100)
 	if err != nil {
 		var cursorErr *robot.CursorExpiredError
 		if !errors.As(err, &cursorErr) {
-			writeError(w, http.StatusInternalServerError, "attention stream setup failed: "+err.Error())
+			writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, "attention stream setup failed: "+err.Error(), nil, reqID)
 			return
 		}
 
@@ -476,7 +499,7 @@ func (s *Server) handleAttentionStreamV1(w http.ResponseWriter, r *http.Request)
 
 		flusher, ok := w.(http.Flusher)
 		if !ok {
-			writeError(w, http.StatusInternalServerError, "streaming not supported")
+			writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, "streaming not supported", nil, reqID)
 			return
 		}
 
@@ -497,7 +520,7 @@ func (s *Server) handleAttentionStreamV1(w http.ResponseWriter, r *http.Request)
 
 	flusher, ok := w.(http.Flusher)
 	if !ok {
-		writeError(w, http.StatusInternalServerError, "streaming not supported")
+		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, "streaming not supported", nil, reqID)
 		return
 	}
 
@@ -769,6 +792,7 @@ func summarizeAttentionHeartbeatSources(section *adapters.SourceHealthSection) a
 //   - actionability: filter by actionability level (comma-separated)
 //   - limit: max events to return (default 100)
 func (s *Server) handleAttentionEventsV1(w http.ResponseWriter, r *http.Request) {
+	reqID := requestIDFromContext(r.Context())
 	opts := robot.EventsOptions{
 		Limit:               100,
 		Session:             r.URL.Query().Get("session"),
@@ -784,7 +808,7 @@ func (s *Server) handleAttentionEventsV1(w http.ResponseWriter, r *http.Request)
 	if sc := r.URL.Query().Get("since_cursor"); sc != "" {
 		parsed, err := strconv.ParseInt(sc, 10, 64)
 		if err != nil {
-			writeError(w, http.StatusBadRequest, "invalid since_cursor: "+err.Error())
+			writeErrorResponse(w, http.StatusBadRequest, ErrCodeBadRequest, "invalid since_cursor: "+err.Error(), nil, reqID)
 			return
 		}
 		opts.SinceCursor = parsed
@@ -800,13 +824,13 @@ func (s *Server) handleAttentionEventsV1(w http.ResponseWriter, r *http.Request)
 		case "false", "0":
 			opts.Tail = false
 		default:
-			writeError(w, http.StatusBadRequest, "invalid tail: expected true or false")
+			writeErrorResponse(w, http.StatusBadRequest, ErrCodeBadRequest, "invalid tail: expected true or false", nil, reqID)
 			return
 		}
 	}
 	if rawOrder := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("order"))); rawOrder != "" {
 		if rawOrder != "asc" && rawOrder != "desc" {
-			writeError(w, http.StatusBadRequest, "invalid order: expected asc or desc")
+			writeErrorResponse(w, http.StatusBadRequest, ErrCodeBadRequest, "invalid order: expected asc or desc", nil, reqID)
 			return
 		}
 		opts.Order = rawOrder
@@ -819,7 +843,7 @@ func (s *Server) handleAttentionEventsV1(w http.ResponseWriter, r *http.Request)
 	if l := r.URL.Query().Get("limit"); l != "" {
 		parsed, err := strconv.Atoi(l)
 		if err != nil {
-			writeError(w, http.StatusBadRequest, "invalid limit: "+err.Error())
+			writeErrorResponse(w, http.StatusBadRequest, ErrCodeBadRequest, "invalid limit: "+err.Error(), nil, reqID)
 			return
 		}
 		if parsed > 0 && parsed < 10000 {
@@ -831,7 +855,7 @@ func (s *Server) handleAttentionEventsV1(w http.ResponseWriter, r *http.Request)
 	if raw := strings.TrimSpace(r.URL.Query().Get("as_of")); raw != "" {
 		asOf, err := time.Parse(time.RFC3339, raw)
 		if err != nil {
-			writeError(w, http.StatusBadRequest, "invalid as_of: "+err.Error())
+			writeErrorResponse(w, http.StatusBadRequest, ErrCodeBadRequest, "invalid as_of: "+err.Error(), nil, reqID)
 			return
 		}
 		opts.AsOf = asOf
@@ -840,7 +864,7 @@ func (s *Server) handleAttentionEventsV1(w http.ResponseWriter, r *http.Request)
 	if raw := strings.TrimSpace(r.URL.Query().Get("window_before_ms")); raw != "" {
 		parsed, err := strconv.ParseInt(raw, 10, 64)
 		if err != nil || parsed < 0 || parsed > maxAttentionWindowMs {
-			writeError(w, http.StatusBadRequest, "invalid window_before_ms")
+			writeErrorResponse(w, http.StatusBadRequest, ErrCodeBadRequest, "invalid window_before_ms", nil, reqID)
 			return
 		}
 		opts.WindowBefore = time.Duration(parsed) * time.Millisecond
@@ -848,7 +872,7 @@ func (s *Server) handleAttentionEventsV1(w http.ResponseWriter, r *http.Request)
 	if raw := strings.TrimSpace(r.URL.Query().Get("window_after_ms")); raw != "" {
 		parsed, err := strconv.ParseInt(raw, 10, 64)
 		if err != nil || parsed < 0 || parsed > maxAttentionWindowMs {
-			writeError(w, http.StatusBadRequest, "invalid window_after_ms")
+			writeErrorResponse(w, http.StatusBadRequest, ErrCodeBadRequest, "invalid window_after_ms", nil, reqID)
 			return
 		}
 		opts.WindowAfter = time.Duration(parsed) * time.Millisecond
@@ -922,11 +946,12 @@ func (s *Server) handleAttentionEventsV1(w http.ResponseWriter, r *http.Request)
 //   - background_limit: max background items (default 5)
 //   - trace: include decision trace (default false)
 func (s *Server) handleAttentionDigestV1(w http.ResponseWriter, r *http.Request) {
+	reqID := requestIDFromContext(r.Context())
 	sinceCursor := int64(0)
 	if sc := r.URL.Query().Get("since_cursor"); sc != "" {
 		parsed, err := strconv.ParseInt(sc, 10, 64)
 		if err != nil {
-			writeError(w, http.StatusBadRequest, "invalid since_cursor: "+err.Error())
+			writeErrorResponse(w, http.StatusBadRequest, ErrCodeBadRequest, "invalid since_cursor: "+err.Error(), nil, reqID)
 			return
 		}
 		sinceCursor = parsed
@@ -982,7 +1007,12 @@ func (s *Server) handleAttentionDigestV1(w http.ResponseWriter, r *http.Request)
 
 	digest, err := feed.Digest(sinceCursor, opts)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "digest failed: "+err.Error())
+		var cursorErr *robot.CursorExpiredError
+		if errors.As(err, &cursorErr) {
+			writeJSON(w, http.StatusConflict, attentionCursorExpiredPayload(cursorErr, feed.Stats().NewestCursor))
+			return
+		}
+		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, "digest failed: "+err.Error(), nil, reqID)
 		return
 	}
 

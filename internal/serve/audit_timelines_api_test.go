@@ -619,4 +619,54 @@ func TestSupportBundleRESTEnforcesServerBlockPolicyAndCustomPatterns(t *testing.
 			t.Fatalf("custom ExtraPatterns secret leaked into ModeRedact support bundle entry %s", zf.Name)
 		}
 	}
+
+	// 3. Server with redaction.mode = "warn" (or "redact") WITHOUT custom ExtraPatterns
+	// must still preserve [redaction.extra_patterns] loaded from config.toml.
+	const configOnlySecret = "ACME_CONFIG_ONLY_TOKEN_4455667788"
+	if err := os.WriteFile(filepath.Join(ntmDir, "config.toml"), []byte("custom_token = \""+customSecret+"\"\nconfig_only_token = \""+configOnlySecret+"\"\n"), 0o600); err != nil {
+		t.Fatalf("write ~/.ntm/config.toml: %v", err)
+	}
+	policyCfgPath := filepath.Join(tmpHome, "policy-config.toml")
+	policyToml := "[redaction]\nmode = \"redact\"\n\n[redaction.extra_patterns]\nGENERIC_API_KEY = [\"ACME_CONFIG_ONLY_TOKEN_[0-9]+\"]\n"
+	if err := os.WriteFile(policyCfgPath, []byte(policyToml), 0o600); err != nil {
+		t.Fatalf("write policy config.toml: %v", err)
+	}
+	t.Setenv("NTM_CONFIG", policyCfgPath)
+
+	warnSrv := New(Config{
+		ProjectDir: t.TempDir(),
+		Redaction: &RedactionConfig{
+			Enabled: true,
+			Config: redaction.Config{
+				Mode: redaction.ModeWarn,
+			},
+		},
+	})
+	t.Cleanup(warnSrv.Stop)
+	warnRec, warnPayload := doServeJSONRequest(t, warnSrv.Router(), http.MethodPost, "/api/v1/support-bundle", map[string]any{
+		"format": "zip",
+	})
+	if warnRec.Code != http.StatusOK {
+		t.Fatalf("config extra_patterns bundle got %d, want 200 (body=%s)", warnRec.Code, warnRec.Body.String())
+	}
+	rawZip3, err := base64.StdEncoding.DecodeString(warnPayload["data"].(string))
+	if err != nil {
+		t.Fatalf("decode zip3: %v", err)
+	}
+	zr3, err := zip.NewReader(bytes.NewReader(rawZip3), int64(len(rawZip3)))
+	if err != nil {
+		t.Fatalf("zip3 reader: %v", err)
+	}
+	for _, zf := range zr3.File {
+		rc, openErr := zf.Open()
+		if openErr != nil {
+			t.Fatalf("open %s: %v", zf.Name, openErr)
+		}
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(rc)
+		_ = rc.Close()
+		if strings.Contains(buf.String(), configOnlySecret) {
+			t.Fatalf("config.toml ExtraPatterns secret leaked into ModeWarn support bundle entry %s", zf.Name)
+		}
+	}
 }

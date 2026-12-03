@@ -779,6 +779,7 @@ esac
 	t.Setenv("HOME", workDir)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(workDir, "config"))
 	t.Setenv("XDG_DATA_HOME", filepath.Join(workDir, "data"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(workDir, "cache"))
 	return workDir, logPath
 }
 

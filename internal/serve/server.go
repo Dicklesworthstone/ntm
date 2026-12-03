@@ -168,6 +168,9 @@ type Server struct {
 	// webUI is the embedded static dashboard; nil when not mounted.
 	webUI fs.FS
 
+	// onListening is invoked synchronously after TCP bind and server loop start.
+	onListening func(addr string)
+
 	// wsTicketsMu guards single-use short-lived WebSocket upgrade tickets issued
 	// via POST /api/v1/auth/ws-ticket.
 	wsTicketsMu sync.Mutex
@@ -236,6 +239,11 @@ type Config struct {
 	// These limits are fixed for the server lifetime, including after Stop.
 	JobConcurrency   int
 	JobQueueCapacity int
+
+	// OnListening is invoked synchronously right after the TCP listener binds
+	// and HTTP serving starts, allowing callers to defer background monitors
+	// until /health is reachable and skip them completely on bind failure.
+	OnListening func(addr string)
 }
 
 const (
@@ -444,6 +452,7 @@ func New(cfg Config) *Server {
 		auth:               cfg.Auth,
 		auditStore:         cfg.AuditStore,
 		webUI:              cfg.WebUI,
+		onListening:        cfg.OnListening,
 		projectionState:    initialProjectionState,
 		shutdownCh:         make(chan struct{}),
 		bgObservers:        newBGPipelineObserverGroup(),
@@ -490,7 +499,6 @@ func New(cfg Config) *Server {
 	}, streamCfg)
 
 	s.router = s.buildRouter()
-	syncKernelCatalogFromRouter(s.router)
 	return s
 }
 
@@ -928,6 +936,9 @@ func (s *Server) Start(ctx context.Context) error {
 			errCh <- serveErr
 		}
 	}()
+	if s.onListening != nil {
+		s.onListening(s.server.Addr)
+	}
 
 	// Reconcile state store with tmux reality asynchronously after binding TCP so
 	// slow tmux sockets never delay /health readiness.

@@ -133,13 +133,30 @@ func TestEvaluate_ReadAndAckedMailDoesNotBlock(t *testing.T) {
 	t.Parallel()
 	in := cleanInputs()
 	read := fixedClock().Add(-5 * time.Minute)
+	acked := fixedClock().Add(-4 * time.Minute)
 	in.Inbox = []InboxView{
-		{ID: 8, Subject: "checked", From: "Bob", Importance: "urgent", AckRequired: true, ReadAt: &read},
+		{ID: 8, Subject: "checked", From: "Bob", Importance: "urgent", AckRequired: true, ReadAt: &read, AcknowledgedAt: &acked},
 		{ID: 9, Subject: "info ping", From: "Bob", Importance: "normal", AckRequired: false},
 	}
 	r := Evaluate(in)
 	if !r.SafeToCommit {
-		t.Errorf("SafeToCommit = false, want true (mail is read or non-urgent): %+v", r.Findings)
+		t.Errorf("SafeToCommit = false, want true (mail is acknowledged or non-urgent): %+v", r.Findings)
+	}
+}
+
+func TestEvaluate_ReadButUnackedUrgentMailBlocks(t *testing.T) {
+	t.Parallel()
+	in := cleanInputs()
+	read := fixedClock().Add(-5 * time.Minute)
+	in.Inbox = []InboxView{
+		{ID: 10, Subject: "must ack before commit", From: "Bob", Importance: "urgent", AckRequired: true, ReadAt: &read, AcknowledgedAt: nil},
+	}
+	r := Evaluate(in)
+	if r.SafeToCommit {
+		t.Errorf("SafeToCommit = true, want false (read but unacknowledged urgent mail): %+v", r.Findings)
+	}
+	if !findHasCode(r.Findings, "urgent_unacked_mail") {
+		t.Errorf("missing 'urgent_unacked_mail' finding for read-but-unacked urgent mail: %+v", r.Findings)
 	}
 }
 

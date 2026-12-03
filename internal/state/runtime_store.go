@@ -413,15 +413,6 @@ func (tx *Tx) UpsertRuntimeSession(sess *RuntimeSession) error {
 	return nil
 }
 
-// DeleteRuntimeSession removes a runtime session projection in an existing transaction.
-func (tx *Tx) DeleteRuntimeSession(name string) error {
-	_, err := tx.tx.Exec("DELETE FROM runtime_sessions WHERE name = ?", name)
-	if err != nil {
-		return fmt.Errorf("delete runtime session: %w", err)
-	}
-	return nil
-}
-
 // ClaimRuntimeInventory records the start of a complete tmux census in the same
 // transaction as its row changes. An older census that finishes later must
 // never recreate sessions or panes removed by the newer observation.
@@ -796,15 +787,6 @@ func (tx *Tx) UpsertRuntimeAgent(agent *RuntimeAgent) error {
 	return nil
 }
 
-// DeleteRuntimeAgent removes a runtime agent projection in an existing transaction.
-func (tx *Tx) DeleteRuntimeAgent(id string) error {
-	_, err := tx.tx.Exec("DELETE FROM runtime_agents WHERE id = ?", id)
-	if err != nil {
-		return fmt.Errorf("delete runtime agent: %w", err)
-	}
-	return nil
-}
-
 // =============================================================================
 // Runtime Work Operations
 // =============================================================================
@@ -844,32 +826,6 @@ func (s *Store) UpsertRuntimeWork(work *RuntimeWork) error {
 		return fmt.Errorf("upsert runtime work: %w", err)
 	}
 	return nil
-}
-
-// GetRuntimeWork retrieves a runtime work projection by bead ID.
-func (s *Store) GetRuntimeWork(beadID string) (*RuntimeWork, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	work := &RuntimeWork{}
-	err := s.db.QueryRow(`
-		SELECT bead_id, title, COALESCE(title_disclosure, ''), status, priority, bead_type, COALESCE(assignee, ''),
-			claimed_at, blocked_by_count, unblocks_count, COALESCE(labels, ''),
-			score, COALESCE(score_reason, ''), collected_at, stale_after
-		FROM runtime_work
-		WHERE bead_id = ?`, beadID,
-	).Scan(
-		&work.BeadID, &work.Title, &work.TitleDisclosure, &work.Status, &work.Priority, &work.BeadType,
-		&work.Assignee, &work.ClaimedAt, &work.BlockedByCount, &work.UnblocksCount,
-		&work.Labels, &work.Score, &work.ScoreReason, &work.CollectedAt, &work.StaleAfter,
-	)
-	if err == sql.ErrNoRows {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("get runtime work: %w", err)
-	}
-	return work, nil
 }
 
 // ListFreshRuntimeWork returns fresh runtime work projections, optionally filtered by status.
@@ -1163,40 +1119,26 @@ func (s *Store) UpsertRuntimeHandoff(handoff *RuntimeHandoff) error {
 	return nil
 }
 
-// GetRuntimeHandoff retrieves the latest fresh handoff across all projects.
-func (s *Store) GetRuntimeHandoff() (*RuntimeHandoff, error) {
-	return s.getRuntimeHandoff(nil)
-}
-
 // GetRuntimeHandoffForProject retrieves a handoff only from the specified project.
 func (s *Store) GetRuntimeHandoffForProject(workingDir string) (*RuntimeHandoff, error) {
 	workingDir = CanonicalAttentionProject(workingDir)
 	if workingDir == "" {
 		return nil, nil
 	}
-	return s.getRuntimeHandoff(&workingDir)
-}
-
-func (s *Store) getRuntimeHandoff(workingDir *string) (*RuntimeHandoff, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
 	handoff := &RuntimeHandoff{}
-	query := `
+	err := s.db.QueryRow(`
 		SELECT session_name, working_dir, COALESCE(status, ''), COALESCE(goal, ''), COALESCE(goal_disclosure, ''),
 			COALESCE(now_text, ''), COALESCE(now_disclosure, ''), updated_at,
 			COALESCE(active_beads, ''), COALESCE(agent_mail_threads, ''), COALESCE(blockers, ''),
 			COALESCE(blocker_disclosures, ''), COALESCE(files, ''), collected_at, stale_after
 		FROM runtime_handoff
-		WHERE stale_after > datetime('now')
-	`
-	var args []interface{}
-	if workingDir != nil {
-		query += ` AND working_dir = ?`
-		args = append(args, *workingDir)
-	}
-	query += ` ORDER BY COALESCE(updated_at, collected_at) DESC, collected_at DESC, session_name, working_dir LIMIT 1`
-	err := s.db.QueryRow(query, args...).Scan(
+		WHERE stale_after > datetime('now') AND working_dir = ?
+		ORDER BY COALESCE(updated_at, collected_at) DESC, collected_at DESC, session_name, working_dir LIMIT 1`,
+		workingDir,
+	).Scan(
 		&handoff.SessionName, &handoff.WorkingDir, &handoff.Status, &handoff.Goal, &handoff.GoalDisclosure,
 		&handoff.NowText, &handoff.NowDisclosure, &handoff.UpdatedAt,
 		&handoff.ActiveBeads, &handoff.AgentMailThreads, &handoff.Blockers,
@@ -1260,23 +1202,6 @@ func (tx *Tx) DeleteRuntimeHandoffsForScope(workingDir, session string, observed
 	}
 	if _, err := tx.tx.Exec(query, args...); err != nil {
 		return fmt.Errorf("delete runtime handoffs for scope: %w", err)
-	}
-	return nil
-}
-
-// DeleteRuntimeHandoff removes ALL runtime handoff projections inside an
-// existing transaction.
-//
-// Since ntm#135 this table is keyed on (session_name, working_dir) and can hold a
-// row per scope, so this is a global truncation, not the singleton delete the
-// pre-#135 callers wrote. Only use it when the caller can state authoritatively
-// that no handoff exists for any scope — a full projection refresh whose source
-// reported successfully. A caller that merely failed to observe a handoff must
-// not call this; it would delete every other scope's row on a transient outage.
-func (tx *Tx) DeleteRuntimeHandoff() error {
-	_, err := tx.tx.Exec(`DELETE FROM runtime_handoff`)
-	if err != nil {
-		return fmt.Errorf("delete runtime handoff: %w", err)
 	}
 	return nil
 }
@@ -1413,15 +1338,6 @@ func (tx *Tx) UpsertRuntimeQuota(quota *RuntimeQuota) error {
 	)
 	if err != nil {
 		return fmt.Errorf("upsert runtime quota: %w", err)
-	}
-	return nil
-}
-
-// DeleteRuntimeQuota removes a runtime quota projection in an existing transaction.
-func (tx *Tx) DeleteRuntimeQuota(provider, account string) error {
-	_, err := tx.tx.Exec(`DELETE FROM runtime_quota WHERE provider = ? AND account = ?`, provider, account)
-	if err != nil {
-		return fmt.Errorf("delete runtime quota: %w", err)
 	}
 	return nil
 }
@@ -1584,15 +1500,6 @@ func (tx *Tx) UpsertSourceHealth(health *SourceHealth) error {
 	)
 	if err != nil {
 		return fmt.Errorf("upsert source health: %w", err)
-	}
-	return nil
-}
-
-// DeleteSourceHealth removes a source health record in an existing transaction.
-func (tx *Tx) DeleteSourceHealth(sourceName string) error {
-	_, err := tx.tx.Exec("DELETE FROM source_health WHERE source_name = ?", sourceName)
-	if err != nil {
-		return fmt.Errorf("delete source health: %w", err)
 	}
 	return nil
 }

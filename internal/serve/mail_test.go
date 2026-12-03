@@ -817,6 +817,68 @@ func TestMailRequestProjectIsolation(t *testing.T) {
 	}
 }
 
+func TestMailInboxPreservesAcknowledgedAt(t *testing.T) {
+	projectDir, err := ResolveProjectDir(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ackTime := time.Date(2026, 8, 31, 4, 8, 13, 0, time.UTC)
+	readTime := time.Date(2026, 8, 31, 4, 7, 53, 0, time.UTC)
+
+	srv := New(Config{ProjectDir: projectDir})
+	defer srv.Stop()
+	srv.mailClient = newMockAgentMailMCPClient(t, map[string]func(map[string]interface{}) (interface{}, *agentmail.JSONRPCError){
+		"fetch_inbox": func(args map[string]interface{}) (interface{}, *agentmail.JSONRPCError) {
+			return []map[string]any{
+				{
+					"id":           11,
+					"from":         "BlueLake",
+					"subject":      "Acked via ack_ts",
+					"created_ts":   "2026-08-31T04:00:00Z",
+					"importance":   "urgent",
+					"ack_required": true,
+					"kind":         "to",
+					"read_ts":      readTime.Format(time.RFC3339),
+					"ack_ts":       ackTime.Format(time.RFC3339),
+				},
+				{
+					"id":           12,
+					"from":         "GreenStone",
+					"subject":      "Still pending ack",
+					"created_ts":   "2026-08-31T04:01:00Z",
+					"importance":   "high",
+					"ack_required": true,
+					"kind":         "to",
+				},
+			}, nil
+		},
+	})
+
+	rec := httptest.NewRecorder()
+	srv.Router().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/mail/inbox?agent_name=BlueLake", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/mail/inbox = %d %s", rec.Code, rec.Body.String())
+	}
+	var payload struct {
+		Messages []MailInboxMessageResponse `json:"messages"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode inbox response: %v", err)
+	}
+	if len(payload.Messages) != 2 {
+		t.Fatalf("len(messages) = %d, want 2", len(payload.Messages))
+	}
+	if payload.Messages[0].AcknowledgedAt == nil || !payload.Messages[0].AcknowledgedAt.Time.Equal(ackTime) {
+		t.Fatalf("message 11 acknowledged_at = %v, want %v", payload.Messages[0].AcknowledgedAt, ackTime)
+	}
+	if payload.Messages[0].ReadAt == nil || !payload.Messages[0].ReadAt.Time.Equal(readTime) {
+		t.Fatalf("message 11 read_at = %v, want %v", payload.Messages[0].ReadAt, readTime)
+	}
+	if payload.Messages[1].AcknowledgedAt != nil {
+		t.Fatalf("message 12 acknowledged_at = %v, want nil", payload.Messages[1].AcknowledgedAt)
+	}
+}
+
 func TestMailRequestProjectIdempotencySurvivesDefaultChanges(t *testing.T) {
 	projectA, err := ResolveProjectDir(t.TempDir())
 	if err != nil {

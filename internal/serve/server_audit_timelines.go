@@ -723,9 +723,29 @@ func (s *Server) handleCreateSupportBundleV1(w http.ResponseWriter, r *http.Requ
 	// redaction.mode = "block" to "redact".
 	reqRedactionCfg := s.requestRedactionConfig(r)
 	effectiveRedactionCfg := effective.Redaction.ToRedactionLibConfig()
-	bundleRedactionCfg := reqRedactionCfg
+	bundleRedactionCfg := reqRedactionCfg.DeepCopy()
 	if bundleRedactionCfg.Mode == "" || bundleRedactionCfg.Mode == redaction.ModeOff {
-		bundleRedactionCfg = effectiveRedactionCfg
+		bundleRedactionCfg = effectiveRedactionCfg.DeepCopy()
+	} else if len(effectiveRedactionCfg.ExtraPatterns) > 0 {
+		// Monotonically retain custom secret patterns from config.toml even when
+		// the server middleware runs with a mode that did not duplicate ExtraPatterns.
+		if bundleRedactionCfg.ExtraPatterns == nil {
+			bundleRedactionCfg.ExtraPatterns = make(map[redaction.Category][]string, len(effectiveRedactionCfg.ExtraPatterns))
+		}
+		for cat, patterns := range effectiveRedactionCfg.ExtraPatterns {
+			existing := bundleRedactionCfg.ExtraPatterns[cat]
+			seen := make(map[string]struct{}, len(existing))
+			for _, pattern := range existing {
+				seen[pattern] = struct{}{}
+			}
+			for _, pattern := range patterns {
+				if _, ok := seen[pattern]; !ok {
+					existing = append(existing, pattern)
+					seen[pattern] = struct{}{}
+				}
+			}
+			bundleRedactionCfg.ExtraPatterns[cat] = existing
+		}
 	}
 	requireBlock := reqRedactionCfg.Mode == redaction.ModeBlock || effectiveRedactionCfg.Mode == redaction.ModeBlock
 

@@ -60,9 +60,9 @@ func (s *Server) handleListReservations(w http.ResponseWriter, r *http.Request) 
 	agentName := r.URL.Query().Get("agent_name")
 	slog.Info("list reservations", "request_id", reqID, "agent", agentName)
 
-	client, err := s.getMailClient()
+	client, err := s.getMailClient(r.Context())
 	if err != nil {
-		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to create mail client", nil, reqID)
+		writeMailClientError(w, err, reqID)
 		return
 	}
 	if client == nil {
@@ -108,9 +108,9 @@ func (s *Server) handleReservePaths(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	client, err := s.getMailClient()
+	client, err := s.getMailClient(r.Context())
 	if err != nil {
-		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to create mail client", nil, reqID)
+		writeMailClientError(w, err, reqID)
 		return
 	}
 	if client == nil {
@@ -207,9 +207,9 @@ func (s *Server) handleReleaseReservations(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	client, err := s.getMailClient()
+	client, err := s.getMailClient(r.Context())
 	if err != nil {
-		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to create mail client", nil, reqID)
+		writeMailClientError(w, err, reqID)
 		return
 	}
 	if client == nil {
@@ -265,9 +265,9 @@ func (s *Server) handleReservationConflicts(w http.ResponseWriter, r *http.Reque
 
 	slog.Info("check reservation conflicts", "request_id", reqID, "paths", paths)
 
-	client, err := s.getMailClient()
+	client, err := s.getMailClient(r.Context())
 	if err != nil {
-		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to create mail client", nil, reqID)
+		writeMailClientError(w, err, reqID)
 		return
 	}
 	if client == nil {
@@ -312,9 +312,9 @@ func (s *Server) handleGetReservation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	client, err := s.getMailClient()
+	client, err := s.getMailClient(r.Context())
 	if err != nil {
-		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to create mail client", nil, reqID)
+		writeMailClientError(w, err, reqID)
 		return
 	}
 	if client == nil {
@@ -356,9 +356,9 @@ func (s *Server) handleReleaseReservationByID(w http.ResponseWriter, r *http.Req
 
 	slog.Info("release reservation by ID", "request_id", reqID, "reservation_id", reservationID, "agent", agentName)
 
-	client, err := s.getMailClient()
+	client, err := s.getMailClient(r.Context())
 	if err != nil {
-		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to create mail client", nil, reqID)
+		writeMailClientError(w, err, reqID)
 		return
 	}
 	if client == nil {
@@ -429,9 +429,9 @@ func (s *Server) handleRenewReservation(w http.ResponseWriter, r *http.Request) 
 
 	slog.Info("renew reservation", "request_id", reqID, "reservation_id", reservationID, "agent", req.AgentName)
 
-	client, err := s.getMailClient()
+	client, err := s.getMailClient(r.Context())
 	if err != nil {
-		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to create mail client", nil, reqID)
+		writeMailClientError(w, err, reqID)
 		return
 	}
 	if client == nil {
@@ -523,7 +523,7 @@ func (s *Server) handleForceReleaseReservation(w http.ResponseWriter, r *http.Re
 			return nil
 		}
 		var err error
-		client, err = s.getMailClient()
+		client, err = s.getMailClient(ctx)
 		if err != nil {
 			return err
 		}

@@ -1605,6 +1605,7 @@ func TestConfirmRotation_CustomTitleGrokAdmitted(t *testing.T) {
 			Spawner: spawner,
 			Config:  config.DefaultContextRotationConfig(),
 		})
+		r.lifecycle = rotation.NewLifecycleCoordinator()
 		r.pending["operator-selected-title"] = &PendingRotation{
 			AgentID: "operator-selected-title", SessionName: "test-session", PaneID: "%7",
 		}
@@ -1642,6 +1643,7 @@ func TestConfirmRotation_CustomTitleGrokAdmitted(t *testing.T) {
 			Spawner: spawner,
 			Config:  config.DefaultContextRotationConfig(),
 		})
+		r.lifecycle = rotation.NewLifecycleCoordinator()
 		r.pending["operator-selected-title"] = &PendingRotation{
 			AgentID: "operator-selected-title", SessionName: "test-session", PaneID: "%7",
 		}
@@ -1658,6 +1660,39 @@ func TestConfirmRotation_CustomTitleGrokAdmitted(t *testing.T) {
 		}
 		if len(spawner.spawnedPanes) != 0 || len(spawner.killedPanes) != 0 {
 			t.Fatalf("ConfirmRotation(compact) spawned/killed panes: %+v", spawner)
+		}
+	})
+
+	t.Run("compact fenced by lifecycle lease", func(t *testing.T) {
+		monitor := NewContextMonitor(DefaultMonitorConfig())
+		monitor.RegisterAgent("operator-selected-title", "%7", "claude-opus-4")
+		monitor.RecordMessage("operator-selected-title", 1000, 1000)
+		spawner := NewMockPaneSpawner()
+		spawner.panes = []tmux.Pane{{
+			ID: "%7", Index: 7, Title: "operator-selected-title", Type: tmux.AgentClaude,
+		}}
+		r := NewRotator(RotatorConfig{
+			Monitor:   monitor,
+			Compactor: NewCompactor(monitor, DefaultCompactorConfig()),
+			Spawner:   spawner,
+			Config:    config.DefaultContextRotationConfig(),
+		})
+		r.lifecycle = rotation.NewLifecycleCoordinator()
+		held, err := r.lifecycle.Acquire("%7", "auth-restart", "op-1", "auth_restart")
+		if err != nil {
+			t.Fatalf("Acquire competing lease: %v", err)
+		}
+		defer func() { _ = r.lifecycle.Abort(held, "cleanup") }()
+
+		r.pending["operator-selected-title"] = &PendingRotation{
+			AgentID: "operator-selected-title", SessionName: "test-session", PaneID: "%7",
+		}
+		result := r.ConfirmRotationContext(stdcontext.Background(), "operator-selected-title", ConfirmCompact, 0)
+		if result.Success || result.State != RotationStateFailed || !strings.Contains(result.Error, "pane lifecycle lease conflict") {
+			t.Fatalf("ConfirmCompact bypassed active lifecycle lease: %+v", result)
+		}
+		if len(spawner.sentKeys) != 0 || len(spawner.sentBuffers) != 0 {
+			t.Fatalf("ConfirmCompact mutated pane while lease held: %+v", spawner)
 		}
 	})
 }

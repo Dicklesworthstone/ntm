@@ -102,6 +102,7 @@ type MailInboxMessageResponse struct {
 	AckRequired       bool                         `json:"ack_required"`
 	Kind              string                       `json:"kind"`
 	ReadAt            *agentmail.FlexTime          `json:"read_at,omitempty"`
+	AcknowledgedAt    *agentmail.FlexTime          `json:"acknowledged_at,omitempty"`
 }
 
 type MailMessageResponse struct {
@@ -212,6 +213,13 @@ func sanitizeInboxMessages(messages []agentmail.InboxMessage, includeBodies bool
 	return safeMessages
 }
 
+func nonZeroFlexTime(ts *agentmail.FlexTime) *agentmail.FlexTime {
+	if ts == nil || ts.Time.IsZero() {
+		return nil
+	}
+	return ts
+}
+
 func sanitizeInboxMessage(msg agentmail.InboxMessage, includeBodies bool) MailInboxMessageResponse {
 	subject, subjectDisclosure, preview, previewDisclosure, bodyMD, bodyDisclosure := sanitizeMailText(msg.Subject, msg.BodyMD, includeBodies)
 
@@ -229,7 +237,8 @@ func sanitizeInboxMessage(msg agentmail.InboxMessage, includeBodies bool) MailIn
 		Importance:        msg.Importance,
 		AckRequired:       msg.AckRequired,
 		Kind:              msg.Kind,
-		ReadAt:            msg.ReadAt,
+		ReadAt:            nonZeroFlexTime(msg.ReadAt),
+		AcknowledgedAt:    nonZeroFlexTime(msg.AcknowledgedAt),
 	}
 }
 
@@ -500,7 +509,10 @@ const mailUnavailableCacheTTL = 30 * time.Second
 // lock across that probe stalled every other request behind it — continuously,
 // once Agent Mail was down, because the previous code only cached the client on
 // the success path and so re-probed on every mail request.
-func (s *Server) getMailClient() (*agentmail.Client, error) {
+func (s *Server) getMailClient(ctx context.Context) (*agentmail.Client, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	s.mu.RLock()
 	cached := s.mailClient
 	projectDir := s.projectDir
@@ -513,13 +525,20 @@ func (s *Server) getMailClient() (*agentmail.Client, error) {
 	if !unavailableUntil.IsZero() && time.Now().Before(unavailableUntil) {
 		return nil, nil // Known unavailable; do not re-probe yet.
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	// Create client with project key derived from working directory, and probe
 	// without holding the server lock.
 	client := agentmail.NewClient(
 		agentmail.WithProjectKey(projectDir),
 	)
-	available := client.IsAvailable()
+	available := client.IsAvailableContext(ctx)
+	if !available && ctx.Err() != nil {
+		// Never poison the shared unavailability cache when only this request was canceled.
+		return nil, ctx.Err()
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -540,6 +559,17 @@ func (s *Server) getMailClient() (*agentmail.Client, error) {
 	s.mailUnavailableUntil = time.Time{}
 	s.mailClient = client
 	return client, nil
+}
+
+func writeMailClientError(w http.ResponseWriter, err error, reqID string) {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		writeErrorResponse(w, http.StatusGatewayTimeout, ErrCodeTimeout, "mail availability probe timed out", nil, reqID)
+	case errors.Is(err, context.Canceled):
+		writeErrorResponse(w, http.StatusRequestTimeout, "CANCELED", "request canceled while connecting to mail server", nil, reqID)
+	default:
+		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to create mail client", nil, reqID)
+	}
 }
 
 func (s *Server) publishMailEvent(agentName, eventType string, payload map[string]interface{}) {
@@ -573,9 +603,9 @@ func (s *Server) handleMailHealth(w http.ResponseWriter, r *http.Request) {
 	reqID := requestIDFromContext(r.Context())
 	slog.Info("mail health check", "request_id", reqID)
 
-	client, err := s.getMailClient()
+	client, err := s.getMailClient(r.Context())
 	if err != nil {
-		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to create mail client", nil, reqID)
+		writeMailClientError(w, err, reqID)
 		return
 	}
 
@@ -626,9 +656,9 @@ func (s *Server) handleListMailProjects(w http.ResponseWriter, r *http.Request) 
 	reqID := requestIDFromContext(r.Context())
 	slog.Info("list mail projects", "request_id", reqID)
 
-	client, err := s.getMailClient()
+	client, err := s.getMailClient(r.Context())
 	if err != nil {
-		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to create mail client", nil, reqID)
+		writeMailClientError(w, err, reqID)
 		return
 	}
 	if client == nil {
@@ -656,9 +686,9 @@ func (s *Server) handleListMailAgents(w http.ResponseWriter, r *http.Request) {
 	reqID := requestIDFromContext(r.Context())
 	slog.Info("list mail agents", "request_id", reqID)
 
-	client, err := s.getMailClient()
+	client, err := s.getMailClient(r.Context())
 	if err != nil {
-		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to create mail client", nil, reqID)
+		writeMailClientError(w, err, reqID)
 		return
 	}
 	if client == nil {
@@ -700,9 +730,9 @@ func (s *Server) handleCreateMailAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	client, err := s.getMailClient()
+	client, err := s.getMailClient(r.Context())
 	if err != nil {
-		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to create mail client", nil, reqID)
+		writeMailClientError(w, err, reqID)
 		return
 	}
 	if client == nil {
@@ -742,9 +772,9 @@ func (s *Server) handleGetMailAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	client, err := s.getMailClient()
+	client, err := s.getMailClient(r.Context())
 	if err != nil {
-		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to create mail client", nil, reqID)
+		writeMailClientError(w, err, reqID)
 		return
 	}
 	if client == nil {
@@ -778,9 +808,9 @@ func (s *Server) handleMailInbox(w http.ResponseWriter, r *http.Request) {
 
 	slog.Info("fetch mail inbox", "request_id", reqID, "agent", agentName)
 
-	client, err := s.getMailClient()
+	client, err := s.getMailClient(r.Context())
 	if err != nil {
-		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to create mail client", nil, reqID)
+		writeMailClientError(w, err, reqID)
 		return
 	}
 	if client == nil {
@@ -860,9 +890,9 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	client, err := s.getMailClient()
+	client, err := s.getMailClient(r.Context())
 	if err != nil {
-		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to create mail client", nil, reqID)
+		writeMailClientError(w, err, reqID)
 		return
 	}
 	if client == nil {
@@ -909,9 +939,9 @@ func (s *Server) handleGetMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	client, err := s.getMailClient()
+	client, err := s.getMailClient(r.Context())
 	if err != nil {
-		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to create mail client", nil, reqID)
+		writeMailClientError(w, err, reqID)
 		return
 	}
 	if client == nil {
@@ -959,9 +989,9 @@ func (s *Server) handleReplyMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	client, err := s.getMailClient()
+	client, err := s.getMailClient(r.Context())
 	if err != nil {
-		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to create mail client", nil, reqID)
+		writeMailClientError(w, err, reqID)
 		return
 	}
 	if client == nil {
@@ -1014,9 +1044,9 @@ func (s *Server) handleMarkMessageRead(w http.ResponseWriter, r *http.Request) {
 
 	slog.Info("mark message read", "request_id", reqID, "message_id", messageID, "agent", agentName)
 
-	client, err := s.getMailClient()
+	client, err := s.getMailClient(r.Context())
 	if err != nil {
-		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to create mail client", nil, reqID)
+		writeMailClientError(w, err, reqID)
 		return
 	}
 	if client == nil {
@@ -1075,9 +1105,9 @@ func (s *Server) handleAckMessage(w http.ResponseWriter, r *http.Request) {
 
 	slog.Info("acknowledge message", "request_id", reqID, "message_id", messageID, "agent", agentName)
 
-	client, err := s.getMailClient()
+	client, err := s.getMailClient(r.Context())
 	if err != nil {
-		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to create mail client", nil, reqID)
+		writeMailClientError(w, err, reqID)
 		return
 	}
 	if client == nil {
@@ -1133,9 +1163,9 @@ func (s *Server) handleSearchMessages(w http.ResponseWriter, r *http.Request) {
 
 	slog.Info("search messages", "request_id", reqID, "query", query)
 
-	client, err := s.getMailClient()
+	client, err := s.getMailClient(r.Context())
 	if err != nil {
-		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to create mail client", nil, reqID)
+		writeMailClientError(w, err, reqID)
 		return
 	}
 	if client == nil {
@@ -1185,9 +1215,9 @@ func (s *Server) handleThreadSummary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	client, err := s.getMailClient()
+	client, err := s.getMailClient(r.Context())
 	if err != nil {
-		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to create mail client", nil, reqID)
+		writeMailClientError(w, err, reqID)
 		return
 	}
 	if client == nil {
@@ -1258,9 +1288,9 @@ func (s *Server) handleListContacts(w http.ResponseWriter, r *http.Request) {
 
 	slog.Info("list contacts", "request_id", reqID, "agent", agentName)
 
-	client, err := s.getMailClient()
+	client, err := s.getMailClient(r.Context())
 	if err != nil {
-		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to create mail client", nil, reqID)
+		writeMailClientError(w, err, reqID)
 		return
 	}
 	if client == nil {
@@ -1324,9 +1354,9 @@ func (s *Server) handleRequestContact(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	client, err := s.getMailClient()
+	client, err := s.getMailClient(r.Context())
 	if err != nil {
-		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to create mail client", nil, reqID)
+		writeMailClientError(w, err, reqID)
 		return
 	}
 	if client == nil {
@@ -1381,9 +1411,9 @@ func (s *Server) handleRespondContact(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	client, err := s.getMailClient()
+	client, err := s.getMailClient(r.Context())
 	if err != nil {
-		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to create mail client", nil, reqID)
+		writeMailClientError(w, err, reqID)
 		return
 	}
 	if client == nil {
@@ -1450,9 +1480,9 @@ func (s *Server) handleSetContactPolicy(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	client, err := s.getMailClient()
+	client, err := s.getMailClient(r.Context())
 	if err != nil {
-		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to create mail client", nil, reqID)
+		writeMailClientError(w, err, reqID)
 		return
 	}
 	if client == nil {

@@ -219,6 +219,9 @@ func configuredSpawnHandoffHTTPFixture(t *testing.T, recoveryPolicy string, fail
 				return append([]tmux.Pane(nil), panes...), nil
 			},
 			ApplyTiledLayout: func(context.Context, string) error { return nil },
+			RecordWorktreeMode: func(context.Context, string, string, bool) error {
+				return nil
+			},
 			LaunchAgent: func(_ context.Context, pane tmux.Pane, _ string, kind string, _ int, _ string, _ string) (robot.SpawnedAgent, error) {
 				capture.record("launch:" + pane.ID)
 				return robot.SpawnedAgent{Pane: pane.Ref().Physical(), PaneID: pane.ID, Type: kind, Title: pane.Title}, nil

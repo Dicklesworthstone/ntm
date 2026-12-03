@@ -224,6 +224,15 @@ func NewAuditStore(cfg AuditStoreConfig) (*AuditStore, error) {
 
 // initSchema creates the audit table if it doesn't exist.
 func (s *AuditStore) initSchema() error {
+	// Fast path on restarts: skip write-lock DDL only when the table and all 7
+	// expected indexes already exist.
+	var existing int
+	if err := s.db.QueryRow(
+		`SELECT COUNT(*) FROM sqlite_master WHERE (type='table' AND name='audit_records') OR (type='index' AND name IN ('idx_audit_timestamp','idx_audit_user_id','idx_audit_request_id','idx_audit_action','idx_audit_resource','idx_audit_session','idx_audit_approval'))`,
+	).Scan(&existing); err == nil && existing == 8 {
+		return nil
+	}
+
 	schema := `
 	CREATE TABLE IF NOT EXISTS audit_records (
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -255,8 +264,15 @@ func (s *AuditStore) initSchema() error {
 	CREATE INDEX IF NOT EXISTS idx_audit_session ON audit_records(session_id);
 	CREATE INDEX IF NOT EXISTS idx_audit_approval ON audit_records(approval_id);
 	`
-	_, err := s.db.Exec(schema)
-	return err
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(schema); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	return tx.Commit()
 }
 
 // Record stores an audit record.

@@ -104,11 +104,14 @@ func TestTMUXDelivererTrustMenuRefusalIsPreActuationAndRetrySafe(t *testing.T) {
 	for _, tc := range []struct {
 		name, capture string
 		kind          tmux.AgentType
+		width         int
 	}{
-		{"claude cursor", "Quick safety check: Is this a project you created or one you trust?\n❯ No, exit\n  Yes, I trust this folder\nEnter to confirm · Esc to cancel", tmux.AgentClaude},
-		{"claude numbered", "Quick safety check: Is this a project you created or one you trust?\n❯ 1. Yes, I trust this folder\n  2. No, exit\nEnter to confirm · Esc to cancel", tmux.AgentClaude},
-		{"antigravity", "Do you trust the contents of this project?\n> Yes, I trust this folder\n  No, exit\n↑/↓ Navigate · enter Confirm", tmux.AgentAntigravity},
-		{"grok hotkeys", "Grok Build may run or modify contents in this directory,\nposing security risks.\nYes, proceed  y\nNo, quit  n", tmux.AgentGrok},
+		{"claude cursor", "Quick safety check: Is this a project you created or one you trust?\n❯ No, exit\n  Yes, I trust this folder\nEnter to confirm · Esc to cancel", tmux.AgentClaude, 120},
+		{"claude numbered", "Quick safety check: Is this a project you created or one you trust?\n❯ 1. Yes, I trust this folder\n  2. No, exit\nEnter to confirm · Esc to cancel", tmux.AgentClaude, 120},
+		{"claude usage overlay", "❯\nStatus · Config · Usage\nCurrent session\n███░░░░░ 40% used\nResets in 2 hours\nEsc to cancel", tmux.AgentClaude, 120},
+		{"claude narrow lsp modal", "❯\nInstall\nthis\nLSP\nplugin?\n\n1.\nYes,\ninstall\n\n2.\nNot\nnow\n\n3.\nNever\nfor\nthis\nplugin\n\n4.\nDisable\nall\nLSP\nrecommendations\n\nEnter\nto\nconfirm\n·\nEsc\nto\ncancel", tmux.AgentClaude, 28},
+		{"antigravity", "Do you trust the contents of this project?\n> Yes, I trust this folder\n  No, exit\n↑/↓ Navigate · enter Confirm", tmux.AgentAntigravity, 120},
+		{"grok hotkeys", "Grok Build may run or modify contents in this directory,\nposing security risks.\nYes, proceed  y\nNo, quit  n", tmux.AgentGrok, 120},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, log := installTrustDialogTMUX(t, tc.capture)
@@ -119,7 +122,7 @@ func TestTMUXDelivererTrustMenuRefusalIsPreActuationAndRetrySafe(t *testing.T) {
 			result, err := svc.Execute(context.Background(), Request{
 				Session: "trust-test",
 				Panes: []tmux.Pane{{
-					ID: "%12", WindowIndex: 0, Index: 1, Type: tc.kind,
+					ID: "%12", WindowIndex: 0, Index: 1, Type: tc.kind, Width: tc.width,
 					Command: string(tc.kind), Title: "trust-test__agent_1",
 				}},
 				Message: "never send this prompt into a trust menu", ClearInput: true,

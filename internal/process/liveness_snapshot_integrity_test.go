@@ -48,11 +48,11 @@ func TestProcFSSnapshotIncompleteObservationsAreNotAbsence(t *testing.T) {
 	}
 	t.Parallel()
 	for _, tc := range []struct {
-		name           string
-		readError      error
-		malformed      bool
-		wantFailure    bool
-		wantFragment   string
+		name         string
+		readError    error
+		malformed    bool
+		wantFailure  bool
+		wantFragment string
 	}{
 		{name: "readable", wantFailure: false},
 		{name: "vanished between readdir and open", readError: os.ErrNotExist, wantFailure: false},

@@ -308,10 +308,18 @@ func bindJobExecutionProject(frozen CreateJobRequest, selection jobProjectSelect
 			projectDir = strings.TrimSpace(dir)
 		}
 		if projectDir == "" {
-			projectDir = strings.TrimSpace(selection.projectDir)
+			if pinned := strings.TrimSpace(frozen.executionProjectDir); pinned != "" {
+				projectDir = pinned
+			} else {
+				projectDir = strings.TrimSpace(selection.projectDir)
+			}
 		}
 		if projectDir != "" {
-			resolved, err := ResolveProjectDir(projectDir)
+			absDir, err := selection.absolute(projectDir)
+			if err != nil {
+				return frozen, fmt.Errorf("%w: resolve ensemble project: %v", errInvalidJobRequest, err)
+			}
+			resolved, err := ResolveProjectDir(absDir)
 			if err != nil {
 				return frozen, fmt.Errorf("%w: resolve ensemble project: %v", errInvalidJobRequest, err)
 			}

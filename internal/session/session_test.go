@@ -1588,7 +1588,7 @@ case "$1" in
     fi ;;
   new-session)
     : > "$NTM_SESSION_TEST_RECORD_DIR/restored" ;;
-  list-sessions) printf 'saved_NTM_SEP_1_NTM_SEP_0\n' ;;
+  list-sessions) printf 'saved_NTM_SEP_1_NTM_SEP_0_NTM_SEP_1700000000\n' ;;
   list-windows) echo 0 ;;
   list-panes)
     i=0

@@ -216,6 +216,16 @@ func NewHealthMonitor(cfg *config.ProcessTriageConfig, opts ...HealthMonitorOpti
 // Start begins the monitoring loop.
 // It's safe to call Start multiple times; subsequent calls are no-ops.
 func (m *HealthMonitor) Start() error {
+	return m.StartContext(context.Background())
+}
+
+// StartContext begins the monitoring loop, honoring ctx cancellation while
+// probing pt availability so callers shutting down do not block for the full
+// probe timeout.
+func (m *HealthMonitor) StartContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	m.lifecycleMu.Lock()
 	defer m.lifecycleMu.Unlock()
 
@@ -228,15 +238,27 @@ func (m *HealthMonitor) Start() error {
 		m.mu.Unlock()
 		return fmt.Errorf("process_triage check interval must be positive")
 	}
+	adapter := m.ptAdapter
+	m.mu.Unlock()
 
-	// Verify pt is available
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if !m.ptAdapter.IsAvailable(ctx) {
-		m.mu.Unlock()
-		return fmt.Errorf("process_triage (pt) is not available")
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
+	// Verify pt is available without holding m.mu across subprocess execution.
+	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if !adapter.IsAvailable(probeCtx) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return fmt.Errorf("process_triage (pt) is not available")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	m.mu.Lock()
 	m.running = true
 	m.pollContext, m.cancelPoll = context.WithCancel(context.Background())
 	m.stopCh = make(chan struct{})

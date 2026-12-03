@@ -220,8 +220,9 @@ func cleanupCommandAfterObservationFailure(ctx context.Context, cmd *exec.Cmd, o
 	var cleanupErr error
 	handleErr := cmd.Process.WithHandle(func(handle uintptr) {
 		result.SignalSent, cleanupErr = cancelCommandLeaderWithHandle(int(handle), effectiveCommandCancelGracePeriodCtx(ctx), commandLeaderHandleOps{
-			signal: unix.PidfdSendSignal,
-			poll:   unix.Poll,
+			signal:       unix.PidfdSendSignal,
+			poll:         unix.Poll,
+			pollInterval: effectiveCommandGroupPollIntervalCtx(ctx),
 		})
 	})
 	if handleErr != nil {
@@ -234,8 +235,9 @@ func cleanupCommandAfterObservationFailure(ctx context.Context, cmd *exec.Cmd, o
 }
 
 type commandLeaderHandleOps struct {
-	signal func(int, unix.Signal, *unix.Siginfo, int) error
-	poll   func([]unix.PollFd, int) (int, error)
+	signal       func(int, unix.Signal, *unix.Siginfo, int) error
+	poll         func([]unix.PollFd, int) (int, error)
+	pollInterval time.Duration
 }
 
 // The caller holds Process.WithHandle throughout this operation. Polling the
@@ -250,6 +252,10 @@ func cancelCommandLeaderWithHandle(fd int, grace time.Duration, ops commandLeade
 	if termErr != nil {
 		termErr = fmt.Errorf("terminate command leader handle: %w", termErr)
 	}
+	pollInterval := ops.pollInterval
+	if pollInterval <= 0 {
+		pollInterval = effectiveCommandGroupPollIntervalCtx(nil)
+	}
 	deadline := time.Now().Add(grace)
 	var observationErr error
 	for {
@@ -257,7 +263,7 @@ func cancelCommandLeaderWithHandle(fd int, grace time.Duration, ops commandLeade
 		if remaining <= 0 {
 			break
 		}
-		interval := min(remaining, effectiveCommandGroupPollIntervalCtx(nil))
+		interval := min(remaining, pollInterval)
 		started := time.Now()
 		fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
 		_, err := ops.poll(fds, int((interval+time.Millisecond-1)/time.Millisecond))
@@ -597,12 +603,13 @@ func commandGroupHasLiveMembersContext(ctx context.Context, pgid int) (bool, err
 		return false, err
 	}
 
+	lastYield := time.Now()
 	for attempt := 0; ; attempt++ {
 		if attempt > 0 {
 			if ctx.Err() != nil {
 				return false, errCommandGroupBirthRace
 			}
-			if attempt%64 == 0 {
+			if attempt%64 == 0 && time.Since(lastYield) >= 50*time.Millisecond {
 				// Avoid unbounded 100% CPU spinning on long-lived caller
 				// contexts under sustained host fork storms, and refresh mount
 				// visibility + birth counters before the next retry wave.
@@ -617,6 +624,7 @@ func commandGroupHasLiveMembersContext(ctx context.Context, pgid int) (bool, err
 					return false, errCommandGroupBirthRace
 				case <-timer.C:
 				}
+				lastYield = time.Now()
 				refreshedMount, mountErr := readCommandProcfsVisibility(os.ReadFile)
 				if mountErr != nil {
 					return false, mountErr

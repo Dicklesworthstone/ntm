@@ -791,6 +791,7 @@ func (s *Server) handleKernelCommands(w http.ResponseWriter, r *http.Request) {
 	reqID := requestIDFromContext(r.Context())
 	slog.Info("kernel commands list", "request_id", reqID)
 
+	syncKernelCatalogFromRouter(s.router)
 	commands := kernel.List()
 	writeSuccessResponse(w, http.StatusOK, map[string]interface{}{
 		"commands": commands,

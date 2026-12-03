@@ -98,6 +98,9 @@ func TestConfiguredSwarmJobUsesSelectedLaunchCommand(t *testing.T) {
 				return []tmux.Pane{{ID: "%8", WindowIndex: 0, Index: 0}}, nil
 			},
 			ApplyTiledLayout: func(context.Context, string) error { return nil },
+			RecordWorktreeMode: func(context.Context, string, string, bool) error {
+				return nil
+			},
 			LaunchAgent: func(_ context.Context, _ tmux.Pane, _ string, kind string, _ int, _ string, command string) (robot.SpawnedAgent, error) {
 				commands <- command
 				return robot.SpawnedAgent{Pane: "0.0", Type: kind}, nil
@@ -191,6 +194,9 @@ func TestRESTSpawnProvisionsAgentMailIdentity(t *testing.T) {
 				return []tmux.Pane{{ID: "%4", Index: 0, PID: 40}, {ID: "%5", Index: 1, PID: 50}}, nil
 			},
 			ApplyTiledLayout: func(context.Context, string) error { return nil },
+			RecordWorktreeMode: func(context.Context, string, string, bool) error {
+				return nil
+			},
 			LaunchAgent: func(_ context.Context, pane tmux.Pane, _ string, kind string, _ int, _ string, _ string) (robot.SpawnedAgent, error) {
 				identityAtLaunch, _ = agentmail.ResolveIdentity(project, pane.ID)
 				return robot.SpawnedAgent{Pane: "0.1", Type: kind}, nil

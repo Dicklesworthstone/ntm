@@ -1029,11 +1029,16 @@ func probeMemoryDaemonPort(port int) bool {
 	return true
 }
 
-func (s *Server) waitForMemoryDaemon(port int, sessionID string, spawnedPID int, portBusyBeforeStart bool, exitCh <-chan struct{}, timeout time.Duration) *MemoryDaemonInfo {
+func (s *Server) waitForMemoryDaemon(ctx context.Context, port int, sessionID string, spawnedPID int, portBusyBeforeStart bool, exitCh <-chan struct{}, timeout time.Duration) *MemoryDaemonInfo {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	deadline := time.Now().Add(timeout)
 	shutdownCh := s.shutdownChan()
 	for {
 		select {
+		case <-ctx.Done():
+			return &MemoryDaemonInfo{State: DaemonStateStopped}
 		case <-exitCh:
 			return &MemoryDaemonInfo{State: DaemonStateStopped}
 		case <-shutdownCh:
@@ -1052,6 +1057,8 @@ func (s *Server) waitForMemoryDaemon(port int, sessionID string, spawnedPID int,
 		// work end-to-end without misattributing a pre-existing listener.
 		if !portBusyBeforeStart && spawnedPID > 0 && process.IsAlive(spawnedPID) && probeMemoryDaemonPort(port) {
 			select {
+			case <-ctx.Done():
+				return &MemoryDaemonInfo{State: DaemonStateStopped}
 			case <-exitCh:
 				return &MemoryDaemonInfo{State: DaemonStateStopped}
 			case <-shutdownCh:
@@ -1075,6 +1082,9 @@ func (s *Server) waitForMemoryDaemon(port int, sessionID string, spawnedPID int,
 		}
 		timer := time.NewTimer(remaining)
 		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return &MemoryDaemonInfo{State: DaemonStateStopped}
 		case <-exitCh:
 			timer.Stop()
 			return &MemoryDaemonInfo{State: DaemonStateStopped}
@@ -1179,9 +1189,14 @@ func (s *Server) handleMemoryDaemonStart(w http.ResponseWriter, r *http.Request)
 	// state while shutdown 503 rejections never publish a spurious start event.
 	startingPublished := make(chan struct{})
 	if s.bgObservers != nil {
-		if !s.bgObservers.start(func(_ context.Context) {
-			<-startingPublished
-			s.startMemoryDaemonAsync(port, sessionID, startGen)
+		if !s.bgObservers.start(func(taskCtx context.Context) {
+			select {
+			case <-startingPublished:
+			case <-taskCtx.Done():
+				memoryStore.MarkStoppedIfMatches(startGen, sessionID, 0)
+				return
+			}
+			s.startMemoryDaemonAsync(taskCtx, port, sessionID, startGen)
 		}) {
 			memoryStore.MarkStoppedIfMatches(startGen, sessionID, 0)
 			writeErrorResponse(w, http.StatusServiceUnavailable, ErrCodeServiceUnavail, "server is shutting down", nil, reqID)
@@ -1190,7 +1205,7 @@ func (s *Server) handleMemoryDaemonStart(w http.ResponseWriter, r *http.Request)
 	} else {
 		go func() {
 			<-startingPublished
-			s.startMemoryDaemonAsync(port, sessionID, startGen)
+			s.startMemoryDaemonAsync(context.Background(), port, sessionID, startGen)
 		}()
 	}
 
@@ -1212,12 +1227,19 @@ func (s *Server) handleMemoryDaemonStart(w http.ResponseWriter, r *http.Request)
 // startMemoryDaemonAsync starts the memory daemon in the background under the
 // monotonic generation token returned by TryBeginStart (or allocates one via
 // EnsureStarting when startGen == 0).
-func (s *Server) startMemoryDaemonAsync(port int, sessionID string, startGen uint64) {
+func (s *Server) startMemoryDaemonAsync(ctx context.Context, port int, sessionID string, startGen uint64) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if startGen == 0 {
 		startGen = memoryStore.EnsureStarting(port, sessionID)
 	}
 	if startGen == 0 {
 		slog.Warn("skipping memory daemon start; another transition is active", "port", port, "session_id", sessionID)
+		return
+	}
+	if ctx.Err() != nil {
+		memoryStore.MarkStoppedIfMatches(startGen, sessionID, 0)
 		return
 	}
 	if shutdownCh := s.shutdownChan(); shutdownCh != nil {
@@ -1266,7 +1288,7 @@ func (s *Server) startMemoryDaemonAsync(port int, sessionID string, startGen uin
 
 	// Wait for the exact daemon requested. A one-shot check is racy while the
 	// child initializes and a broad PID-file scan can misattribute another daemon.
-	daemonInfo := s.waitForMemoryDaemon(port, sessionID, spawnedPID, portBusyBeforeStart, exitCh, memoryDaemonStartupTimeout)
+	daemonInfo := s.waitForMemoryDaemon(ctx, port, sessionID, spawnedPID, portBusyBeforeStart, exitCh, memoryDaemonStartupTimeout)
 	if daemonInfo.State == DaemonStateRunning && memoryStore.MarkRunningIfStarting(startGen, daemonInfo, sessionID, spawnedPID) {
 		s.publishMemoryEvent("memory.daemon.started", map[string]interface{}{
 			"pid":        daemonInfo.PID,

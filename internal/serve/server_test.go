@@ -899,7 +899,7 @@ func TestServerProjectDirScopesMailAtStartup(t *testing.T) {
 	if mailResponse.Code != http.StatusOK || !mailBody.Success || len(mailBody.Projects) != 1 || mailBody.Projects[0].HumanKey != want {
 		t.Fatalf("first mail request lost startup scope: %d %s; want project %q", mailResponse.Code, mailResponse.Body, want)
 	}
-	client, err := srv.getMailClient()
+	client, err := srv.getMailClient(context.Background())
 	if err != nil || client == nil || client.ProjectKey() != want {
 		t.Fatalf("mail client did not inherit configured scope: client=%v, error=%v", client, err)
 	}
@@ -1001,7 +1001,7 @@ func TestPatchConfigResetsProjectDirToStartupValue(t *testing.T) {
 			if authRec.Code != http.StatusOK || srv.projectDirSnapshot() != other {
 				t.Fatalf("authenticated PATCH omitting project_dir = %d (project=%q), want 200 %q", authRec.Code, srv.projectDirSnapshot(), other)
 			}
-			if client, err := srv.getMailClient(); err != nil || client == nil || client.ProjectKey() != other {
+			if client, err := srv.getMailClient(context.Background()); err != nil || client == nil || client.ProjectKey() != other {
 				t.Fatalf("mail client not scoped to the selected project: client=%v err=%v", client, err)
 			}
 			srv.mu.Lock()
@@ -1016,7 +1016,7 @@ func TestPatchConfigResetsProjectDirToStartupValue(t *testing.T) {
 			}
 			// Mail must follow the reset like any other project change: no
 			// cached client or unavailability verdict for the previous project.
-			if client, err := srv.getMailClient(); err != nil || client == nil || client.ProjectKey() != startup {
+			if client, err := srv.getMailClient(context.Background()); err != nil || client == nil || client.ProjectKey() != startup {
 				t.Fatalf("mail client after reset: client=%v err=%v, want project %q", client, err, startup)
 			}
 		})
@@ -9718,5 +9718,133 @@ func TestAttentionStreamAcceptsExactInt64CursorRange(t *testing.T) {
 				t.Fatalf("missing connected cursor: %s", recorder.Body.String())
 			}
 		})
+	}
+}
+
+func TestAttentionStreamShutdownJoinsFollowerBeforeStoreClose(t *testing.T) {
+	t.Parallel()
+	store, err := state.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatalf("state.Open: %v", err)
+	}
+	if err := store.Migrate(); err != nil {
+		_ = store.Close()
+		t.Fatalf("store.Migrate: %v", err)
+	}
+	feed := robot.NewAttentionFeed(robot.AttentionFeedConfig{
+		JournalSize:     100,
+		RetentionPeriod: time.Hour,
+	}, robot.WithAttentionStore(store))
+
+	prepared, err := prepareAttentionStream(feed, 0, 16)
+	if err != nil {
+		feed.Stop()
+		_ = store.Close()
+		t.Fatalf("prepareAttentionStream: %v", err)
+	}
+
+	// Drive concurrent appends while the follower reads via ReplayForStream.
+	appendDone := make(chan struct{})
+	go func() {
+		defer close(appendDone)
+		for i := range 25 {
+			feed.Append(robot.AttentionEvent{
+				Session:  "demo",
+				Category: robot.EventCategorySystem,
+				Summary:  fmt.Sprintf("concurrent event %d", i),
+			})
+		}
+	}()
+	// Wait for at least one event to flow through the follower.
+	select {
+	case <-prepared.eventCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for streamed event")
+	}
+
+	// Unsubscribe must join the follower goroutine before returning so immediate
+	// feed.Stop() + store.Close() never races with a live ReplayForStream call.
+	prepared.unsubscribe()
+	select {
+	case <-prepared.followDone:
+	default:
+		t.Fatal("unsubscribe returned before follower goroutine exited")
+	}
+	<-appendDone
+	feed.Stop()
+	if err := store.Close(); err != nil {
+		t.Fatalf("store.Close: %v", err)
+	}
+}
+
+func TestAttentionV1ErrorsAndHeartbeatDurationAndDigestCursorExpired(t *testing.T) {
+	t.Parallel()
+	feed := robot.NewAttentionFeed(robot.AttentionFeedConfig{
+		JournalSize:       2,
+		RetentionPeriod:   time.Hour,
+		HeartbeatInterval: 0,
+	})
+	defer feed.Stop()
+	for i := range 5 {
+		feed.Append(robot.AttentionEvent{
+			Session:  "demo",
+			Category: robot.EventCategorySystem,
+			Summary:  fmt.Sprintf("ev-%d", i),
+		})
+	}
+	server := &Server{attentionFeed: feed}
+
+	// 1. v1 error envelope on bad since_cursor
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/attention/events?since_cursor=not-a-number", nil)
+	server.handleAttentionEventsV1(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("events status = %d, want 400: %s", rec.Code, rec.Body.String())
+	}
+	var errEnv APIError
+	if err := json.Unmarshal(rec.Body.Bytes(), &errEnv); err != nil {
+		t.Fatalf("unmarshal v1 error envelope: %v", err)
+	}
+	if errEnv.Success || errEnv.ErrorCode != ErrCodeBadRequest || errEnv.Timestamp == "" {
+		t.Fatalf("unexpected v1 error envelope: %+v", errEnv)
+	}
+
+	// 2. heartbeat accepts both integer seconds and Go duration strings, rejects sub-second/negative
+	for _, validHB := range []string{"0", "0s", "30", "30s", "1m"} {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		recHB := httptest.NewRecorder()
+		reqHB := httptest.NewRequest(http.MethodGet, "/api/v1/attention/stream?heartbeat="+validHB, nil).WithContext(ctx)
+		server.handleAttentionStreamV1(recHB, reqHB)
+		if recHB.Code != http.StatusOK {
+			t.Fatalf("heartbeat=%s status = %d, want 200: %s", validHB, recHB.Code, recHB.Body.String())
+		}
+	}
+	for _, invalidHB := range []string{"-1", "-5s", "500ms", "3601", "2h", "abc"} {
+		recHB := httptest.NewRecorder()
+		reqHB := httptest.NewRequest(http.MethodGet, "/api/v1/attention/stream?heartbeat="+invalidHB, nil)
+		server.handleAttentionStreamV1(recHB, reqHB)
+		if recHB.Code != http.StatusBadRequest {
+			t.Fatalf("heartbeat=%s status = %d, want 400: %s", invalidHB, recHB.Code, recHB.Body.String())
+		}
+		var hbErr APIError
+		if err := json.Unmarshal(recHB.Body.Bytes(), &hbErr); err != nil || hbErr.ErrorCode != ErrCodeBadRequest {
+			t.Fatalf("heartbeat=%s non-v1 error envelope: %s", invalidHB, recHB.Body.String())
+		}
+	}
+
+	// 3. Digest returns HTTP 409 CURSOR_EXPIRED for evicted cursor
+	recDigest := httptest.NewRecorder()
+	reqDigest := httptest.NewRequest(http.MethodGet, "/api/v1/attention/digest?since_cursor=1", nil)
+	server.handleAttentionDigestV1(recDigest, reqDigest)
+	if recDigest.Code != http.StatusConflict {
+		t.Fatalf("digest expired cursor status = %d, want 409: %s", recDigest.Code, recDigest.Body.String())
+	}
+	var payload map[string]interface{}
+	if err := json.Unmarshal(recDigest.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("unmarshal digest 409: %v", err)
+	}
+	if payload["error_code"] != robot.ErrCodeCursorExpired {
+		t.Fatalf("digest error_code = %v, want %s", payload["error_code"], robot.ErrCodeCursorExpired)
 	}
 }

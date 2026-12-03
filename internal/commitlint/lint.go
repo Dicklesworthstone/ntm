@@ -51,12 +51,13 @@ type ReservationView struct {
 
 // InboxView is the subset of agentmail.InboxMessage the lint uses.
 type InboxView struct {
-	ID          int
-	Subject     string
-	From        string
-	Importance  string // "urgent", "high", "normal"
-	AckRequired bool
-	ReadAt      *time.Time // nil means unread/unacked
+	ID             int
+	Subject        string
+	From           string
+	Importance     string // "urgent", "high", "normal"
+	AckRequired    bool
+	ReadAt         *time.Time
+	AcknowledgedAt *time.Time // nil means unacknowledged
 }
 
 // SyncView captures the beads JSONL/DB sync status — derived from the
@@ -199,7 +200,7 @@ func evalUrgentMail(inbox []InboxView) []Finding {
 		if !m.AckRequired {
 			continue
 		}
-		if m.ReadAt != nil {
+		if m.AcknowledgedAt != nil && !m.AcknowledgedAt.IsZero() {
 			continue
 		}
 		if !strings.EqualFold(m.Importance, "urgent") {
@@ -217,7 +218,7 @@ func evalUrgentMail(inbox []InboxView) []Finding {
 	return []Finding{{
 		Code:        "urgent_unacked_mail",
 		Severity:    SeverityCritical,
-		Summary:     "ack-required urgent mail is still unread; commit may proceed past a coordination signal",
+		Summary:     "ack-required urgent mail is still unacknowledged; commit may proceed past a coordination signal",
 		Remediation: "review the listed messages and acknowledge_message before committing",
 		Evidence:    evidence,
 	}}

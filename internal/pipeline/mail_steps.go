@@ -1299,7 +1299,7 @@ func (e *Executor) executeMailInboxCheckStep(ctx context.Context, step *Step, re
 
 	ackRequired := 0
 	for _, msg := range messages {
-		if msg.AckRequired {
+		if msg.PendingAck() {
 			ackRequired++
 		}
 	}

@@ -457,6 +457,8 @@ func setupWorkflowProductionTmuxFixture(t *testing.T, sessionName string) *workf
 set -eu
 ROOT=%q
 EXPECTED_SESS=%q
+PANE1=%q
+PANE2=%q
 printf '%%s\n' "$*" >> "$ROOT/tmux-calls.log"
 cmd="$1"
 shift
@@ -486,12 +488,22 @@ case "$cmd" in
         *) shift ;;
       esac
     done
-    if [ "$target" != "=$EXPECTED_SESS" ]; then
-      echo "can't find session: $target" >&2
-      exit 1
-    fi
-    printf '%%s\n' %q
-    printf '%%s\n' %q
+    case "$target" in
+      "=$EXPECTED_SESS")
+        printf '%%s\n' "$PANE1"
+        printf '%%s\n' "$PANE2"
+        ;;
+      %%1)
+        printf '%%s\n' "$PANE1"
+        ;;
+      %%2)
+        printf '%%s\n' "$PANE2"
+        ;;
+      *)
+        echo "can't find session: $target" >&2
+        exit 1
+        ;;
+    esac
     ;;
   display-message)
     fmt=""

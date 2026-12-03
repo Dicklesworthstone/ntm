@@ -62,7 +62,7 @@ func newShellGateWithSignal(t *testing.T, dir, name string) (waitSnippet, signal
 	})
 	qMarker := shellSingleQuote(markerPath)
 	qFifo := shellSingleQuote(fifoPath)
-	waitSnippet = fmt.Sprintf("[ -f %s ] || read _ < %s", qMarker, qFifo)
-	signalSnippet = fmt.Sprintf("printf go > %s && printf '\\n\\n\\n\\n\\n\\n\\n\\n' > %s", qMarker, qFifo)
+	waitSnippet = fmt.Sprintf("{ [ -f %s ] || read _ < %s; }", qMarker, qFifo)
+	signalSnippet = fmt.Sprintf("{ printf go > %s && printf '\\n\\n\\n\\n\\n\\n\\n\\n' > %s; }", qMarker, qFifo)
 	return waitSnippet, signalSnippet, release
 }
