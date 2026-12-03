@@ -1728,6 +1728,7 @@ func TestRollbackUndeliveredAssignmentKeepsOutcomeUnknownSends(t *testing.T) {
 type partialGrantAgentMail struct {
 	server      *httptest.Server
 	mu          sync.Mutex
+	projectKey  string
 	nextID      int
 	active      map[int]agentmail.FileReservation
 	releasedIDs []int
@@ -1762,6 +1763,7 @@ func (am *partialGrantAgentMail) serve(w http.ResponseWriter, r *http.Request) {
 			result = map[string]any{"status": "ok"}
 		case "ensure_project":
 			key, _ := args["human_key"].(string)
+			am.projectKey = key
 			result = agentmail.Project{ID: 1, Slug: "project", HumanKey: key}
 		case "file_reservation_paths":
 			agentName, _ := args["agent_name"].(string)
@@ -1813,7 +1815,7 @@ func (am *partialGrantAgentMail) serve(w http.ResponseWriter, r *http.Request) {
 		var data any = map[string]any{}
 		switch {
 		case strings.HasPrefix(uri, "resource://project/"):
-			data = agentmail.Project{ID: 1, Slug: "project"}
+			data = agentmail.Project{ID: 1, Slug: "project", HumanKey: am.projectKey}
 		case strings.HasPrefix(uri, "resource://file_reservations/"):
 			rows := []agentmail.FileReservation{}
 			for _, row := range am.active {
@@ -1827,6 +1829,100 @@ func (am *partialGrantAgentMail) serve(w http.ResponseWriter, r *http.Request) {
 	am.mu.Unlock()
 	raw, _ := json.Marshal(result)
 	_ = json.NewEncoder(w).Encode(agentmail.JSONRPCResponse{JSONRPC: "2.0", ID: req.ID, Result: raw})
+}
+
+// TestExecuteAssignmentsReleasesLeasesLeftOnTerminalGeneration covers ntm#413:
+// a bead whose previous generation is terminal but still holds lease handles
+// was refused on every scan ("reconcile and clear assignment ... before
+// starting a new generation") and nothing retired the row. The next
+// generation now releases the leftover leases first and proceeds.
+func TestExecuteAssignmentsReleasesLeasesLeftOnTerminalGeneration(t *testing.T) {
+	const beadID = "ntm-413-leftover"
+	seed := func(t *testing.T, pendingEvent string) (*undeliveredAssignFixture, *partialGrantAgentMail) {
+		t.Helper()
+		// Observation 2 is the dispatch-time recheck: refusing it shows the new
+		// generation got through claim and reservation to the dispatch stage.
+		f := newUndeliveredAssignFixture(t, func(call int32) bool { return call == 2 })
+		getBeadAssignmentDetailsForAssignment = func(_ context.Context, _ string, id string) (*bv.BeadAssignmentDetails, error) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			details := &bv.BeadAssignmentDetails{
+				ID: id, Title: "Tighten the gateway limiter", IssueType: "task", Status: "open",
+				Description: "Edit `internal/gateway/limit.go`.",
+			}
+			if owner := f.owners[id]; owner != "" {
+				details.Status, details.Assignee = "in_progress", owner
+			}
+			return details, nil
+		}
+		am := newPartialGrantAgentMail(t)
+		t.Setenv("AGENT_MAIL_URL", am.server.URL+"/mcp/")
+		now := time.Now().UTC()
+		expires, completedAt := now.Add(30*time.Minute), now.Add(-time.Hour)
+		am.active[701] = agentmail.FileReservation{
+			ID: 701, ProjectID: 1, PathPattern: "internal/gateway/limit.go", AgentName: "BlueLake", Exclusive: true,
+			Reason: "bead assignment: " + beadID, CreatedTS: agentmail.FlexTime{Time: now.Add(-2 * time.Hour)},
+			ExpiresTS: agentmail.FlexTime{Time: expires},
+		}
+		store, err := assignment.LoadStoreStrict(f.session)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var detectedAt *time.Time
+		if pendingEvent != "" {
+			detectedAt = &completedAt
+		}
+		store.Assignments[beadID] = &assignment.Assignment{
+			CompletionDetectedAt: detectedAt,
+			BeadID:               beadID, BeadTitle: "Tighten the gateway limiter", Pane: f.pane.Index, OccupancyKey: f.pane.ID, DispatchTarget: f.pane.ID,
+			AgentType: "codex", AgentName: "BlueLake", Status: assignment.StatusCompleted, AssignedAt: now.Add(-2 * time.Hour),
+			CompletedAt: &completedAt, IdempotencyKey: "previous-generation", ClaimActor: "BlueLake/ntm-previous",
+			DispatchState: assignment.DispatchSent, DispatchReceiptID: "previous-receipt", PendingCompletionEventID: pendingEvent,
+			ReservationRequired: true, ReservationState: assignment.ReservationReserved, ReservationCompleted: true,
+			ReservationAgent: "BlueLake", ReservationTarget: f.pane.ID, ReservationRequested: []string{"internal/gateway/limit.go"},
+			ReservedPaths: []string{"internal/gateway/limit.go"}, ReservationIDs: []int{701}, ReservationExpiresAt: &expires,
+		}
+		if err := store.Save(); err != nil {
+			t.Fatal(err)
+		}
+		return f, am
+	}
+
+	t.Run("leftover leases released before the next generation", func(t *testing.T) {
+		f, am := seed(t, "")
+		out, err := f.execute(t, beadID, true)
+		if err == nil || len(out.Errors) == 0 {
+			t.Fatalf("err=%v errors=%v, want the fixture's refused dispatch", err, out.Errors)
+		}
+		if strings.Contains(out.Errors[0], "before starting a new generation") || !strings.Contains(out.Errors[0], "pane became busy") {
+			t.Fatalf("next generation did not reach dispatch: %v", out.Errors)
+		}
+		am.mu.Lock()
+		defer am.mu.Unlock()
+		if _, held := am.active[701]; held || len(am.releasedIDs) == 0 || am.releasedIDs[0] != 701 {
+			t.Fatalf("leftover lease 701 not released first: active=%v released=%v", am.active, am.releasedIDs)
+		}
+	})
+
+	t.Run("unacknowledged completion event keeps its barrier", func(t *testing.T) {
+		f, am := seed(t, "completion-event-1")
+		out, err := f.execute(t, beadID, true)
+		if err == nil || len(out.Errors) == 0 || !strings.Contains(out.Errors[0], "completion-event-1") {
+			t.Fatalf("err=%v errors=%v, want the pending completion event named", err, out.Errors)
+		}
+		store, loadErr := assignment.LoadStoreStrict(f.session)
+		if loadErr != nil {
+			t.Fatal(loadErr)
+		}
+		if row := store.Get(beadID); row == nil || row.IdempotencyKey != "previous-generation" || len(row.ReservationIDs) != 1 {
+			t.Fatalf("previous generation changed before its event was acknowledged: %+v", row)
+		}
+		am.mu.Lock()
+		defer am.mu.Unlock()
+		if len(am.releasedIDs) != 0 {
+			t.Fatalf("released leases of an unacknowledged generation: %v", am.releasedIDs)
+		}
+	})
 }
 
 // TestAssignWatchSetsAsideBeadWithoutReservablePaths covers ntm#408: with

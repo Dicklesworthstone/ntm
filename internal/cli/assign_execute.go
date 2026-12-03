@@ -237,6 +237,16 @@ func executeAssignmentsEnhanced(ctx context.Context, session string, out *Assign
 			failCount++
 			continue
 		}
+		if released, leftoverErr := releaseLeftoverTerminalReservations(ctx, store, session, item.BeadID, opts.Timeout); leftoverErr != nil {
+			out.Errors = append(out.Errors, fmt.Sprintf("%s: release leases left by its previous assignment: %v", item.BeadID, leftoverErr))
+			if !opts.Quiet {
+				fmt.Printf("  Not assigning %s: its previous assignment still holds file reservations that could not be released: %v\n", item.BeadID, leftoverErr)
+			}
+			failCount++
+			continue
+		} else if released && !opts.Quiet {
+			fmt.Printf("  Released file reservations left by the previous assignment of %s\n", item.BeadID)
+		}
 		assignmentCtx, cancel := context.WithTimeout(ctx, resolveAssignTimeout(opts.Timeout))
 		atomicResult, assignErr := atomicCoordinator.Execute(assignmentCtx, assignment.AtomicRequest{
 			BeadID:             item.BeadID,
@@ -354,6 +364,43 @@ func rollbackUndeliveredAssignment(ctx context.Context, store *assignment.Assign
 	defer cancel()
 	if _, err := clearStoredAssignmentWithOptions(rollbackCtx, store, session, recorded, assignmentClearOptions{
 		expected: []assignment.AssignmentStatus{assignment.StatusClaiming, assignment.StatusClaimed},
+	}); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// releaseLeftoverTerminalReservations clears the bead's previous generation
+// when it is already terminal but still holds lease handles, the state ledgers
+// written by older ntm versions can carry. Such a row makes every new
+// generation of the bead fail with "reconcile and clear assignment ... before
+// starting a new generation", and nothing else retires it, so the watch
+// refuses the bead on every scan (ntm#413). The row is cleared the way
+// `ntm assign --clear --force` clears it: its leases are released, its claim
+// is released only if it still owns the bead, and the row is removed.
+//
+// A terminal row whose send outcome is unknown, that awaits a completion
+// acknowledgement, or that is mid-cleanup keeps its barrier; the atomic
+// coordinator refuses the new generation with its own reason. It returns true
+// when it cleared a row.
+func releaseLeftoverTerminalReservations(ctx context.Context, store *assignment.AssignmentStore, session, beadID string, timeout time.Duration) (bool, error) {
+	if store == nil {
+		return false, nil
+	}
+	if err := store.LoadStrict(); err != nil {
+		return false, fmt.Errorf("refresh assignment ledger: %w", err)
+	}
+	prior := store.Get(beadID)
+	if prior == nil || !prior.HasUnresolvedReservation() || !assignmentStatusIsTerminalForCleanup(prior.Status) ||
+		prior.DispatchState == assignment.DispatchSending || prior.ClearState != assignment.ClearStateNone ||
+		prior.PendingTerminalStatus != "" || strings.TrimSpace(prior.PendingCompletionEventID) != "" {
+		return false, nil
+	}
+	cleanupCtx, cancel := context.WithTimeout(ctx, resolveAssignTimeout(timeout))
+	defer cancel()
+	if _, err := clearStoredAssignmentWithOptions(cleanupCtx, store, session, prior, assignmentClearOptions{
+		force:    true,
+		expected: []assignment.AssignmentStatus{assignment.StatusCompleted, assignment.StatusFailed, assignment.StatusReassigned},
 	}); err != nil {
 		return false, err
 	}
