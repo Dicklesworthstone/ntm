@@ -104,9 +104,9 @@ func (s *AssignTestSuite) InitBeads(count int) error {
 	// Create test beads
 	for i := 0; i < count; i++ {
 		title := fmt.Sprintf("Assign test bead %d", i+1)
-		out, err := exec.Command("br", "create", title, "-t", "task", "-p", "2", "--json").CombinedOutput()
+		out, err := brStdout("create", title, "-t", "task", "-p", "2", "--json")
 		if err != nil {
-			return fmt.Errorf("br create failed: %w, output: %s", err, string(out))
+			return fmt.Errorf("br create failed: %w", err)
 		}
 
 		// Parse bead ID from output
