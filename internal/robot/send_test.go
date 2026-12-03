@@ -1495,7 +1495,11 @@ func TestGuardSendCommandRefusalCodes(t *testing.T) {
 	}
 }
 
-func TestRobotSendRefusesBackgroundAgentAtShell(t *testing.T) {
+// interactiveBashTestPane starts an interactive bash in a fresh tmux session
+// of the isolated test server and waits until the shell owns its terminal.
+// waitForPane polls the pane until ready holds, failing the test after 5s.
+func interactiveBashTestPane(t *testing.T, ctx context.Context, prefix string) (session, paneID, dir string, waitForPane func(ready func(tmux.Pane) bool) tmux.Pane) {
+	t.Helper()
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		t.Skip("terminal ownership inspection requires Linux or macOS")
 	}
@@ -1503,10 +1507,8 @@ func TestRobotSendRefusesBackgroundAgentAtShell(t *testing.T) {
 	if _, err := os.Stat("/bin/bash"); err != nil {
 		t.Skip("requires bash for controlled job-control transitions")
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
-	defer cancel()
-	session := fmt.Sprintf("ntm-send-background-%d", time.Now().UnixNano())
-	dir := t.TempDir()
+	session = fmt.Sprintf("%s-%d", prefix, time.Now().UnixNano())
+	dir = t.TempDir()
 	if err := tmux.CreateSessionContext(ctx, session, dir); err != nil {
 		t.Fatal(err)
 	}
@@ -1519,12 +1521,12 @@ func TestRobotSendRefusesBackgroundAgentAtShell(t *testing.T) {
 	if err != nil || len(panes) != 1 {
 		t.Fatalf("initial panes = %+v, %v", panes, err)
 	}
-	paneID := panes[0].ID
+	paneID = panes[0].ID
 	if err := tmux.DefaultClient.RunSilentContext(ctx, "respawn-pane", "-k", "-t", tmux.ExactTarget(paneID),
 		"/bin/bash", "--noprofile", "--norc", "-i"); err != nil {
 		t.Fatal(err)
 	}
-	waitForPane := func(ready func(tmux.Pane) bool) tmux.Pane {
+	waitForPane = func(ready func(tmux.Pane) bool) tmux.Pane {
 		t.Helper()
 		deadline := time.Now().Add(5 * time.Second)
 		for {
@@ -1538,7 +1540,8 @@ func TestRobotSendRefusesBackgroundAgentAtShell(t *testing.T) {
 				}
 			}
 			if time.Now().After(deadline) {
-				t.Fatalf("pane never reached the required job-control state: %+v", current)
+				screen, captureErr := tmux.CapturePaneVisibleContext(ctx, paneID)
+				t.Fatalf("pane never reached the required job-control state: %+v\nscreen (%v):\n%s", current, captureErr, screen)
 			}
 			time.Sleep(20 * time.Millisecond)
 		}
@@ -1547,6 +1550,24 @@ func TestRobotSendRefusesBackgroundAgentAtShell(t *testing.T) {
 		tpgid, pgrp, sid, ok := process.SessionTerminalForeground(pane.PID)
 		return tmux.PaneCommandIsShell(pane.Command) && ok && sid == pane.PID && tpgid > 0 && tpgid == pgrp
 	})
+	// Interactive bash 3.2 (macOS /bin/bash) history-expands "$!" inside
+	// double quotes ("event not found") and drops the whole line. Expansion
+	// happens before a line runs, so disable it on a line of its own.
+	historyOff := filepath.Join(dir, "history-off")
+	if err := tmux.SendKeysContext(ctx, paneID, "set +H; printf ok > "+tmux.ShellQuote(historyOff), true); err != nil {
+		t.Fatal(err)
+	}
+	waitForPane(func(tmux.Pane) bool {
+		_, err := os.Stat(historyOff)
+		return err == nil
+	})
+	return session, paneID, dir, waitForPane
+}
+
+func TestRobotSendRefusesBackgroundAgentAtShell(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	session, paneID, dir, waitForPane := interactiveBashTestPane(t, ctx, "ntm-send-background")
 
 	pidPath := filepath.Join(dir, "background.pid")
 	command := "set -m; sleep 60 & printf '%s\\n' \"$!\" > " + tmux.ShellQuote(pidPath)
@@ -1673,5 +1694,84 @@ func TestRobotSendRefusesBackgroundAgentAtShell(t *testing.T) {
 	sameGroup.Type = tmux.AgentCodex
 	if sameGroup.IdleShell() || sameGroup.AgentCLIDead() {
 		t.Fatalf("same-group foreground child was mistaken for shell input: %+v", sameGroup)
+	}
+}
+
+// GitHub #390: a real agent backgrounded at its shell keeps wrapper, tool and
+// MCP children. A job tree deeper than the bounded process walk, or with more
+// children than its process cap, is still background work: the prompt must be
+// refused instead of being typed into the shell that owns the terminal.
+func TestRobotSendRefusesDeepOrWideBackgroundAgentTreeAtShell(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	session, paneID, dir, waitForPane := interactiveBashTestPane(t, ctx, "ntm-send-bgtree")
+	if err := tmux.SetPaneAgentIdentityContext(ctx, paneID, session+"__cod_1", tmux.AgentCodex); err != nil {
+		t.Fatal(err)
+	}
+	// Subshells cannot hand off to exec while a command follows, so each
+	// level is a separate process. Job control is off inside the job, so
+	// every descendant stays in the job's group; closing the tmux session
+	// hangs up that whole group during cleanup. Like a background agent
+	// redrawing its TUI, the job then paints a Codex composer row below the
+	// shell prompt, so screen readiness alone cannot refuse the prompt and
+	// only process evidence stands between it and the shell.
+	const paintComposer = `sleep 0.5; printf '\n\342\200\272 Ask Codex to do anything\n'; `
+	for _, job := range []struct {
+		name  string
+		build func(ready string) string
+	}{
+		{"five levels deep", func(ready string) string {
+			return "( ( ( ( ( " + paintComposer + "printf ready > " + ready + "; sleep 30; : ); : ); : ); : ); : )"
+		}},
+		{"seventy children wide", func(ready string) string {
+			return "( for i in $(seq 70); do sleep 30 & done; " + paintComposer + "printf ready > " + ready + "; wait )"
+		}},
+	} {
+		t.Run(job.name, func(t *testing.T) {
+			name := strings.ReplaceAll(job.name, " ", "-")
+			pidPath := filepath.Join(dir, name+".pid")
+			readyPath := filepath.Join(dir, name+".ready")
+			command := "set -m; " + job.build(tmux.ShellQuote(readyPath)) + " & printf '%s\\n' \"$!\" > " + tmux.ShellQuote(pidPath)
+			if err := tmux.SendKeysContext(ctx, paneID, command, true); err != nil {
+				t.Fatal(err)
+			}
+			var leader int
+			waitForPane(func(pane tmux.Pane) bool {
+				if _, err := os.Stat(readyPath); err != nil {
+					return false
+				}
+				data, err := os.ReadFile(pidPath)
+				if err != nil {
+					return false
+				}
+				if _, err := fmt.Sscanf(string(data), "%d", &leader); err != nil || leader <= 0 {
+					return false
+				}
+				tpgid, pgrp, sid, ok := process.SessionTerminalForeground(pane.PID)
+				_, jobGroup, _, jobOK := process.SessionTerminalForeground(leader)
+				return ok && jobOK && sid == pane.PID && tpgid > 0 && tpgid == pgrp &&
+					jobGroup != pgrp && process.IsAlive(leader)
+			})
+
+			marker := filepath.Join(dir, name+"-unexpected-shell-input")
+			enter := true
+			response, err := GetSend(SendOptions{
+				Context: ctx, Session: session, Pane: paneID,
+				Message: "printf HIT > " + tmux.ShellQuote(marker), Enter: &enter, ClearInput: true,
+			})
+			if err != nil || response == nil {
+				t.Fatalf("GetSend: %+v, %v", response, err)
+			}
+			if response.Success || len(response.Successful) != 0 || len(response.Failed) != 1 ||
+				!strings.Contains(response.Failed[0].Error, "PANE_AGENT_DEAD") {
+				t.Fatalf("background agent job tree accepted prompt input: %+v", response)
+			}
+			if _, err := os.Stat(marker); !os.IsNotExist(err) {
+				t.Fatalf("refused prompt executed in the shell: %v", err)
+			}
+			if !process.IsAlive(leader) {
+				t.Fatal("prompt refusal killed the background job")
+			}
+		})
 	}
 }

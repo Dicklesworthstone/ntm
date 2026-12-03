@@ -3600,6 +3600,11 @@ func executeKill(ctx context.Context, req killRequest) (outcome killOutcome, err
 			if err := tmux.KillPane(p.ID); err != nil {
 				return outcome, fmt.Errorf("killing pane %s: %w", p.ID, err)
 			}
+			// Tell a resident monitor this was deliberate, not a crash (#398).
+			if err := resilience.RecordPaneRemovalContext(ctx, session, p.ID); err != nil {
+				slog.Warn("kill: could not record the removal for the session monitor",
+					"session", session, "pane", p.ID, "error", err)
+			}
 			events.DefaultEmitter().Emit(events.NewWebhookEvent(
 				events.WebhookAgentStopped,
 				session,

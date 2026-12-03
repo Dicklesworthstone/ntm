@@ -27,6 +27,53 @@ func (d stubStatusDetector) DetectAll(_ string) ([]statuspkg.AgentStatus, error)
 	return d.statuses, nil
 }
 
+// TestContextStatusUsesTranscriptReportedWindow covers ntm#410: Codex writes
+// its model_context_window into the rollout, and `context status` must measure
+// usage against that window rather than the model table's default when the
+// table does not know the model.
+func TestContextStatusUsesTranscriptReportedWindow(t *testing.T) {
+	deps := &contextStatusDeps{
+		resolve: func(_ context.Context, name string) (string, error) { return name, nil },
+		panes: func(_ string) ([]tmux.Pane, error) {
+			return []tmux.Pane{
+				{ID: "%7", Index: 0, Title: "demo__cod_1", Type: tmux.AgentCodex, PID: 701},
+				{ID: "%8", Index: 1, Title: "demo__cod_2", Type: tmux.AgentCodex, PID: 702},
+			}, nil
+		},
+		capture: func(context.Context, string, int) (string, error) { return "normal agent output", nil },
+		usage: func(_ context.Context, pane tmux.Pane) (*ntmctx.TranscriptUsage, bool) {
+			usage := &ntmctx.TranscriptUsage{InputTokens: 80000, OutputTokens: 20000, Model: "unlisted-codex-model"}
+			if pane.ID == "%7" {
+				usage.ContextWindow = 258400
+			}
+			return usage, true
+		},
+		detector: stubStatusDetector{},
+	}
+	prevJSON := jsonOutput
+	jsonOutput = true
+	t.Cleanup(func() { jsonOutput = prevJSON })
+
+	var out bytes.Buffer
+	cmd := newContextStatusCmdWithDeps(deps)
+	cmd.SetOut(&out)
+	cmd.SetArgs([]string{"demo"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("context status: %v", err)
+	}
+	var result ContextStatusResult
+	if err := json.Unmarshal(out.Bytes(), &result); err != nil || len(result.Agents) != 2 {
+		t.Fatalf("decode: %v\n%s", err, out.String())
+	}
+	reported, unreported := result.Agents[0].Estimate, result.Agents[1].Estimate
+	if reported == nil || reported.ContextLimit != 258400 {
+		t.Fatalf("estimate with a reported window = %+v, want context limit 258400", reported)
+	}
+	if unreported == nil || unreported.ContextLimit != ntmctx.GetContextLimit("unlisted-codex-model") {
+		t.Fatalf("estimate without a reported window = %+v, want the model table's limit", unreported)
+	}
+}
+
 func TestContextStatusCmd_EstimatesRobotAndTranscriptAndStatus(t *testing.T) {
 	transcriptPath := filepath.Join(t.TempDir(), "gemini-session.jsonl")
 	if err := os.WriteFile(transcriptPath, []byte(strings.Repeat("transcript line payload\n", 1500)), 0o600); err != nil {

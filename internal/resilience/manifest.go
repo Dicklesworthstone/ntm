@@ -42,6 +42,16 @@ type SpawnManifest struct {
 	MonitorGeneration string                     `json:"monitor_generation,omitempty"`
 	AccountRotation   *RotationMonitorOptions    `json:"account_rotation,omitempty"`
 	PaneReplacements  map[string]PaneReplacement `json:"pane_replacements,omitempty"`
+	PaneRemovals      map[string]PaneRemoval     `json:"pane_removals,omitempty"`
+}
+
+// PaneRemoval records that ntm removed a monitored pane on purpose (kill-pane,
+// a tag kill or scale-down), so a resident monitor retires it instead of
+// reporting a crash. The removed physical pane ID is the map key. Like a
+// replacement receipt it is bound to the tmux server incarnation that saw the
+// removal, so it can never retire a pane of a later server.
+type PaneRemoval struct {
+	SessionIdentity string `json:"session_identity,omitempty"`
 }
 
 // PaneReplacement records an explicit transfer of restart ownership. The old
@@ -273,12 +283,74 @@ func UpsertAgentConfig(session, projectDir string, agent AgentConfig) error {
 		} else {
 			manifest.Agents = append(manifest.Agents, agent)
 		}
+		// A pane monitored again is no longer a deliberate removal.
+		delete(manifest.PaneRemovals, agent.PaneID)
 		data, err := json.MarshalIndent(manifest, "", "  ")
 		if err != nil {
 			return fmt.Errorf("marshaling manifest: %w", err)
 		}
 		// Do not call SaveManifest here: it acquires the same fence. Keep the
 		// locked transaction on the exact path selected before reading.
+		return util.AtomicWriteFile(path, data, 0600)
+	})
+}
+
+// isPhysicalPaneID reports whether id is a tmux physical pane ID such as %12.
+func isPhysicalPaneID(id string) bool {
+	if len(id) < 2 || id[0] != '%' {
+		return false
+	}
+	for _, ch := range id[1:] {
+		if ch < '0' || ch > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// RecordPaneRemovalContext records that ntm removed paneID from session on
+// purpose (#398), after the pane is gone. The pane's restart record leaves the
+// manifest, and so does any predecessor whose role a rotation had handed to
+// it, so neither is re-adopted. Each receives a removal receipt for the
+// current server incarnation, which tells a resident monitor to retire the
+// pane instead of reporting "Pane no longer exists". A session without a
+// manifest has no monitor to inform.
+func RecordPaneRemovalContext(ctx context.Context, session, paneID string) error {
+	if !isPhysicalPaneID(paneID) {
+		return fmt.Errorf("pane removal requires a physical pane ID, got %q", paneID)
+	}
+	return mutateManifest(ctx, session, func(path string) error {
+		manifest, err := loadManifestFile(path, session)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		removed := map[string]bool{paneID: true}
+		for previous, receipt := range manifest.PaneReplacements {
+			if receipt.PaneID == paneID {
+				removed[previous] = true
+				delete(manifest.PaneReplacements, previous)
+			}
+		}
+		kept := make([]AgentConfig, 0, len(manifest.Agents))
+		for _, agent := range manifest.Agents {
+			if !removed[agent.PaneID] {
+				kept = append(kept, agent)
+			}
+		}
+		manifest.Agents = kept
+		if manifest.PaneRemovals == nil {
+			manifest.PaneRemovals = make(map[string]PaneRemoval)
+		}
+		for id := range removed {
+			manifest.PaneRemovals[id] = PaneRemoval{SessionIdentity: manifest.SessionIdentity}
+		}
+		data, err := json.MarshalIndent(manifest, "", "  ")
+		if err != nil {
+			return fmt.Errorf("marshaling manifest pane removal: %w", err)
+		}
 		return util.AtomicWriteFile(path, data, 0600)
 	})
 }
@@ -301,18 +373,7 @@ func RebindAgentPaneProcessContext(ctx context.Context, session string, expected
 }
 
 func rebindAgentPaneContext(ctx context.Context, session string, expected AgentConfig, newPaneID string, newPaneIndex, newShellPID int) (bool, error) {
-	validPaneID := func(id string) bool {
-		if len(id) < 2 || id[0] != '%' {
-			return false
-		}
-		for _, ch := range id[1:] {
-			if ch < '0' || ch > '9' {
-				return false
-			}
-		}
-		return true
-	}
-	if !validPaneID(expected.PaneID) || !validPaneID(newPaneID) || expected.PaneID == newPaneID || newPaneIndex < 0 {
+	if !isPhysicalPaneID(expected.PaneID) || !isPhysicalPaneID(newPaneID) || expected.PaneID == newPaneID || newPaneIndex < 0 {
 		return false, errors.New("manifest continuation requires distinct physical pane IDs and a non-negative pane index")
 	}
 	expected.LaunchBinding = CloneLaunchBinding(expected.LaunchBinding)

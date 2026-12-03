@@ -65,6 +65,20 @@ type ContextState struct {
 	cumulativeInputTokens  int64
 	cumulativeOutputTokens int64
 	predictor              *ContextPredictor
+	// contextWindow is the window the agent itself reported (Codex writes
+	// model_context_window into its rollout); it wins over the model table.
+	contextWindow int64
+}
+
+// contextLimit is the window token estimates are measured against: the one the
+// agent reported, else the model table's, else the default. Codex reports a
+// window for models the table does not know (ntm#410: 258400 rather than the
+// 128000 default).
+func (s *ContextState) contextLimit() int64 {
+	if s.contextWindow > 0 {
+		return s.contextWindow
+	}
+	return GetContextLimit(s.Model)
 }
 
 // ContextEstimator defines the interface for estimation strategies.
@@ -183,7 +197,7 @@ func (e *MessageCountEstimator) Estimate(state *ContextState) (*ContextEstimate,
 	}
 
 	estimatedTokens := int64(state.MessageCount * tokensPerMsg)
-	contextLimit := GetContextLimit(state.Model)
+	contextLimit := state.contextLimit()
 
 	return &ContextEstimate{
 		TokensUsed:   estimatedTokens,
@@ -220,7 +234,7 @@ func (e *CumulativeTokenEstimator) Estimate(state *ContextState) (*ContextEstima
 	}
 
 	estimatedTokens := int64(float64(totalTokens) * discount)
-	contextLimit := GetContextLimit(state.Model)
+	contextLimit := state.contextLimit()
 
 	return &ContextEstimate{
 		TokensUsed:   estimatedTokens,
@@ -282,7 +296,7 @@ func (e *DurationActivityEstimator) Estimate(state *ContextState) (*ContextEstim
 		estimatedTokens = int64(duration.Minutes() * float64(tokensPerMinInactive))
 	}
 
-	contextLimit := GetContextLimit(state.Model)
+	contextLimit := state.contextLimit()
 
 	return &ContextEstimate{
 		TokensUsed:   estimatedTokens,
@@ -634,6 +648,17 @@ func (m *ContextMonitor) RegisterAgentWithTranscript(agentID, paneID, model, age
 	return state
 }
 
+// SetContextWindow records the context window the agent itself reported for
+// its model. Estimates for that agent use it instead of the model table.
+// A non-positive window clears it.
+func (m *ContextMonitor) SetContextWindow(agentID string, window int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if state, ok := m.states[agentID]; ok {
+		state.contextWindow = max(window, 0)
+	}
+}
+
 // UpdateFromTranscript reads the agent's transcript file and estimates tokens from file size.
 // Uses ~4 bytes per token as approximation (conservative for safety).
 // Returns the estimated tokens, or 0 if the file doesn't exist or can't be read.
@@ -718,10 +743,10 @@ func (m *ContextMonitor) ShouldTriggerHandoff(agentID string, predictor *Context
 	implicitPredictor := false
 	m.mu.RLock()
 	st := m.states[agentID]
-	var stateModel string
+	var stateLimit int64
 	var statePredictor *ContextPredictor
 	if st != nil {
-		stateModel = st.Model
+		stateLimit = st.contextLimit()
 		statePredictor = st.predictor
 	}
 	m.mu.RUnlock()
@@ -733,7 +758,7 @@ func (m *ContextMonitor) ShouldTriggerHandoff(agentID string, predictor *Context
 
 	// Velocity-based prediction (if predictor available)
 	if predictor != nil && st != nil {
-		prediction := predictor.PredictExhaustion(GetContextLimit(stateModel))
+		prediction := predictor.PredictExhaustion(stateLimit)
 		if prediction != nil && (!implicitPredictor || prediction.WindowDuration >= 1.0/60.0) {
 			rec.TokenVelocity = prediction.TokenVelocity
 

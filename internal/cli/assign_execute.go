@@ -149,6 +149,12 @@ func executeAssignmentsEnhanced(ctx context.Context, session string, out *Assign
 		}
 		if skip := classifyLiveAssignmentDetailsForProject(projectDir, liveDetails, activeBeads); skip != nil {
 			out.Errors = append(out.Errors, fmt.Sprintf("%s: live bead validation: %s", item.BeadID, skip.Reason))
+			if skip.Reason == assign.SkipReasonParentWithOpenChildren {
+				if !opts.Quiet {
+					fmt.Printf("  Not assigning %s: it has open children (%s); their work is assigned instead\n", item.BeadID, strings.Join(liveDetails.OpenChildren, ", "))
+				}
+				deferRefusedBead(opts, item, skip.Reason)
+			}
 			failCount++
 			continue
 		}
@@ -165,6 +171,7 @@ func executeAssignmentsEnhanced(ctx context.Context, session string, out *Assign
 				if !opts.Quiet {
 					fmt.Printf("  Not assigning %s: %v\n", item.BeadID, reservationErr)
 				}
+				deferRefusedBead(opts, item, SkipReasonNoReservablePaths)
 				failCount++
 				continue
 			}
@@ -234,6 +241,16 @@ func executeAssignmentsEnhanced(ctx context.Context, session string, out *Assign
 			failCount++
 			continue
 		}
+		if released, leftoverErr := releaseLeftoverTerminalReservations(ctx, store, session, item.BeadID, opts.Timeout); leftoverErr != nil {
+			out.Errors = append(out.Errors, fmt.Sprintf("%s: release leases left by its previous assignment: %v", item.BeadID, leftoverErr))
+			if !opts.Quiet {
+				fmt.Printf("  Not assigning %s: its previous assignment still holds file reservations that could not be released: %v\n", item.BeadID, leftoverErr)
+			}
+			failCount++
+			continue
+		} else if released && !opts.Quiet {
+			fmt.Printf("  Released file reservations left by the previous assignment of %s\n", item.BeadID)
+		}
 		assignmentCtx, cancel := context.WithTimeout(ctx, resolveAssignTimeout(opts.Timeout))
 		atomicResult, assignErr := atomicCoordinator.Execute(assignmentCtx, assignment.AtomicRequest{
 			BeadID:             item.BeadID,
@@ -274,6 +291,12 @@ func executeAssignmentsEnhanced(ctx context.Context, session string, out *Assign
 				fmt.Printf("  Released %s and pane %s: nothing was delivered\n", item.BeadID, item.PaneTarget)
 			}
 			failCount++
+			if err := ctx.Err(); err != nil {
+				return errors.Join(
+					fmt.Errorf("assignment execution canceled while assigning %s: %w", item.BeadID, err),
+					assignErr, rollbackErr,
+				)
+			}
 			continue
 		}
 		if len(atomicResult.Lease.Granted) > 0 {
@@ -295,6 +318,10 @@ func executeAssignmentsEnhanced(ctx context.Context, session string, out *Assign
 		successCount++
 		out.Summary.AssignedCount = successCount
 
+		// Cancellation after a successful send must still report the delivery.
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("assignment execution canceled while assigning %s: %w", item.BeadID, err)
+		}
 		if !atomicResult.Replayed {
 			bestEffortStampBeadLabel(projectDir, item.BeadID, session, pn.WindowIndex, pn.Index)
 		}
@@ -323,6 +350,19 @@ func executeAssignmentsEnhanced(ctx context.Context, session string, out *Assign
 	return nil
 }
 
+// deferRefusedBead sets a bead refused for a reason in the bead itself aside
+// for the rest of a watch's scans, so the pane goes to the next ready bead.
+// Outside watch mode there is no deferral set and this does nothing.
+func deferRefusedBead(opts *AssignCommandOptions, item *AssignmentItem, reason string) {
+	if opts == nil || opts.beadDeferrals == nil || item == nil {
+		return
+	}
+	until := opts.beadDeferrals.deferBead(item.BeadID, reason, time.Now(), assignBeadDeferral)
+	if !opts.Quiet {
+		fmt.Printf("  Skipping %s until %s so other ready beads can use pane %s\n", item.BeadID, until.Format("15:04:05"), item.PaneTarget)
+	}
+}
+
 // rollbackUndeliveredAssignment undoes the generation this execution just
 // started when it failed before anything reached the pane: a claim that failed
 // or conflicted, a reservation that was refused or only partly granted, or a
@@ -331,11 +371,14 @@ func executeAssignmentsEnhanced(ctx context.Context, session string, out *Assign
 // are released and the ledger row removed, the same way `ntm assign --clear`
 // does it, and the next scan can plan both again (ntm#409).
 //
-// A send whose outcome is unknown (DispatchSending) or that was delivered is
-// never rolled back, and neither is any other generation of the bead. All
-// eligibility checks are re-verified under AcquireExternalCleanupLock so a
-// concurrent retry or clear cannot race with rollback. It returns true when
-// the row was removed.
+// Only an explicit DispatchPending state authorizes rollback. A send whose
+// outcome is unknown (DispatchSending), that was delivered, or that lacks a
+// recognized state is never rolled back, and neither is any other generation
+// of the bead. Eligibility is re-verified under AcquireExternalCleanupLock so
+// a concurrent retry or clear cannot race with rollback. Compensation uses a
+// context that is not cancelled with the failed attempt, so the claim cannot
+// be stranded, and projectDir is forwarded so reservation release stays on
+// the assignment's project. It returns true when the row was removed.
 func rollbackUndeliveredAssignment(ctx context.Context, store *assignment.AssignmentStore, session, projectDir, beadID, idempotencyKey string, timeout time.Duration) (bool, error) {
 	if store == nil || strings.TrimSpace(idempotencyKey) == "" {
 		return false, nil
@@ -347,14 +390,14 @@ func rollbackUndeliveredAssignment(ctx context.Context, store *assignment.Assign
 	if recorded == nil || recorded.IdempotencyKey != idempotencyKey || recorded.ClearState != assignment.ClearStateNone {
 		return false, nil
 	}
-	if recorded.DispatchState == assignment.DispatchSending || recorded.DispatchState == assignment.DispatchSent {
+	if recorded.DispatchState != assignment.DispatchPending {
 		return false, nil
 	}
 	if recorded.Status != assignment.StatusClaiming && recorded.Status != assignment.StatusClaimed {
 		return false, nil
 	}
 	effectiveTimeout := resolveAssignTimeout(timeout)
-	rollbackCtx, cancel := context.WithTimeout(ctx, effectiveTimeout)
+	rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), effectiveTimeout)
 	defer cancel()
 	if _, err := clearStoredAssignmentWithOptions(rollbackCtx, store, session, recorded, assignmentClearOptions{
 		expected:               []assignment.AssignmentStatus{assignment.StatusClaiming, assignment.StatusClaimed},
@@ -366,6 +409,43 @@ func rollbackUndeliveredAssignment(ctx context.Context, store *assignment.Assign
 		if errors.Is(err, errAssignmentRollbackSkipped) {
 			return false, nil
 		}
+		return false, err
+	}
+	return true, nil
+}
+
+// releaseLeftoverTerminalReservations clears the bead's previous generation
+// when it is already terminal but still holds lease handles, the state ledgers
+// written by older ntm versions can carry. Such a row makes every new
+// generation of the bead fail with "reconcile and clear assignment ... before
+// starting a new generation", and nothing else retires it, so the watch
+// refuses the bead on every scan (ntm#413). The row is cleared the way
+// `ntm assign --clear --force` clears it: its leases are released, its claim
+// is released only if it still owns the bead, and the row is removed.
+//
+// A terminal row whose send outcome is unknown, that awaits a completion
+// acknowledgement, or that is mid-cleanup keeps its barrier; the atomic
+// coordinator refuses the new generation with its own reason. It returns true
+// when it cleared a row.
+func releaseLeftoverTerminalReservations(ctx context.Context, store *assignment.AssignmentStore, session, beadID string, timeout time.Duration) (bool, error) {
+	if store == nil {
+		return false, nil
+	}
+	if err := store.LoadStrict(); err != nil {
+		return false, fmt.Errorf("refresh assignment ledger: %w", err)
+	}
+	prior := store.Get(beadID)
+	if prior == nil || !prior.HasUnresolvedReservation() || !assignmentStatusIsTerminalForCleanup(prior.Status) ||
+		prior.DispatchState == assignment.DispatchSending || prior.ClearState != assignment.ClearStateNone ||
+		prior.PendingTerminalStatus != "" || strings.TrimSpace(prior.PendingCompletionEventID) != "" {
+		return false, nil
+	}
+	cleanupCtx, cancel := context.WithTimeout(ctx, resolveAssignTimeout(timeout))
+	defer cancel()
+	if _, err := clearStoredAssignmentWithOptions(cleanupCtx, store, session, prior, assignmentClearOptions{
+		force:    true,
+		expected: []assignment.AssignmentStatus{assignment.StatusCompleted, assignment.StatusFailed, assignment.StatusReassigned},
+	}); err != nil {
 		return false, err
 	}
 	return true, nil

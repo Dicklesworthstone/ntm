@@ -181,6 +181,248 @@ func newAssignmentHeartbeatTestCoordinator(t *testing.T) (*SessionCoordinator, *
 	return c, store, client
 }
 
+// newPathlessAssignmentTestCoordinator exercises the real atomic receipt path:
+// an optional reservation port receives no paths, records an empty receipt and
+// delivers once. Maintenance must distinguish that receipt from a missing lease.
+func newPathlessAssignmentTestCoordinator(t *testing.T) (*SessionCoordinator, *assignmentstore.AssignmentStore, *fakeCoordinatorReservationClient) {
+	t.Helper()
+	session := testSessionName(t, "pathless-maintenance")
+	projectDir := t.TempDir()
+	const beadID, paneID, owner = "ntm-pathless", "%94", "BlueLake"
+	client := &fakeCoordinatorReservationClient{reservations: []agentmail.FileReservation{{
+		ID: 991, ProjectID: 9, AgentName: owner, PathPattern: "other.go",
+		Reason: "bead assignment: another-bead", Exclusive: true,
+		ExpiresTS: agentmail.FlexTime{Time: time.Now().UTC().Add(time.Hour)},
+	}}}
+	c := New(session, projectDir, &agentmail.Client{}, "Coordinator")
+	c.reservationClient = client
+	c.config.AutoAssign = true
+	c.config.IdleThreshold = 0
+	trackerStatus, claimActor := "open", ""
+	c.workItemStatusFn = func(context.Context, string) (string, error) { return trackerStatus, nil }
+	c.workItemDetailsFn = func(context.Context, string) (*bv.BeadAssignmentDetails, error) {
+		return &bv.BeadAssignmentDetails{
+			ID: beadID, Title: "Review the approach", IssueType: "task", Priority: 1,
+			Status: trackerStatus, Assignee: claimActor,
+		}, nil
+	}
+	c.actionableRecommendationsFn = func(context.Context, string, int) ([]bv.TriageRecommendation, error) { return nil, nil }
+	c.atomicCoordinatorFactory = func(store *assignmentstore.AssignmentStore) *assignmentstore.AtomicCoordinator {
+		claim := assignmentstore.ClaimFunc(func(_ context.Context, id, actor string) (assignmentstore.ClaimReceipt, error) {
+			trackerStatus, claimActor = "in_progress", actor
+			return assignmentstore.ClaimReceipt{BeadID: id, Actor: actor, Status: trackerStatus, ClaimedAt: time.Now().UTC()}, nil
+		})
+		reserve := &coordinatorAgentMailReservationPort{client: client, projectKey: agentmail.CanonicalProjectKey(projectDir)}
+		dispatch := assignmentstore.DispatchFunc(func(context.Context, assignmentstore.DispatchRequest) (assignmentstore.DispatchReceipt, error) {
+			return assignmentstore.DispatchReceipt{DeliveryID: "mail-pathless"}, nil
+		})
+		preflight := assignmentstore.PromptPreflightFunc(func(_ context.Context, req assignmentstore.DispatchRequest) (assignmentstore.PromptPreflightResult, error) {
+			return assignmentstore.PromptPreflightResult{DispatchPrompt: req.Prompt, DurablePrompt: req.Prompt}, nil
+		})
+		return assignmentstore.NewAtomicCoordinator(store, claim, reserve, dispatch, preflight)
+	}
+	work := &WorkAssignment{
+		BeadID: beadID, BeadTitle: "Review the approach", AgentPaneID: paneID,
+		AgentPaneIndex: 1, AgentMailName: owner, AgentType: "cc", Priority: 1,
+	}
+	result := c.attemptAssignment(t.Context(), work, &bv.TriageRecommendation{ID: beadID, Title: work.BeadTitle})
+	if !result.Success || !result.MessageSent {
+		t.Fatalf("pathless assignment: %+v", result)
+	}
+	store, err := assignmentstore.LoadStoreStrict(session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	registry := agentmail.NewSessionAgentRegistry(session, projectDir)
+	registry.AddAgent(session+"__cc_1", paneID, owner)
+	if err := agentmail.SaveSessionAgentRegistry(registry); err != nil {
+		t.Fatal(err)
+	}
+	c.monitor = NewAgentMonitor(session, nil, projectDir)
+	c.monitor.observer = status.NewSessionObserverWithDependencies(status.NewDetector(), status.SessionObserverConfig{}, status.SessionObserverDependencies{
+		ListPanes: func(context.Context, string) ([]tmux.PaneActivity, error) {
+			return []tmux.PaneActivity{{Pane: tmux.Pane{ID: paneID, Index: 1, Title: session + "__cc_1", Type: tmux.AgentClaude}, LastActivity: time.Now().Add(-time.Minute)}}, nil
+		},
+		CapturePane: func(context.Context, string, int) (string, error) { return idleCapture, nil },
+	})
+	// A later cycle must never replay a delivered pathless assignment.
+	c.atomicCoordinatorFactory = func(*assignmentstore.AssignmentStore) *assignmentstore.AtomicCoordinator {
+		t.Fatal("delivered pathless assignment was replayed")
+		return nil
+	}
+	return c, store, client
+}
+
+func TestRunCycleMaintainsAndCompletesPathlessAssignment(t *testing.T) {
+	t.Parallel()
+	c, store, client := newPathlessAssignmentTestCoordinator(t)
+	before := store.Get("ntm-pathless")
+	if before.ReservationRequired || len(before.ReservedPaths) != 0 || len(before.ReservationIDs) != 0 ||
+		before.ReservationState != assignmentstore.ReservationReserved || !before.ReservationCompleted {
+		t.Fatalf("fixture did not record a completed optional empty reservation: %+v", before)
+	}
+	unrelated := append([]agentmail.FileReservation(nil), client.reservations...)
+	client.beforeList = func() { t.Fatal("pathless maintenance queried unrelated leases") }
+	admissionPasses := 0
+	c.assignWorkFn = func(context.Context) ([]AssignmentResult, error) {
+		admissionPasses++
+		return nil, nil
+	}
+	for cycle := 0; cycle < 2; cycle++ {
+		if _, err := c.RunCycle(t.Context()); err != nil {
+			t.Fatalf("pathless maintenance cycle %d: %v", cycle, err)
+		}
+	}
+	if admissionPasses != 2 {
+		t.Fatalf("pathless assignment blocked admission: passes=%d", admissionPasses)
+	}
+	if err := store.LoadStrict(); err != nil {
+		t.Fatal(err)
+	}
+	if after := store.Get(before.BeadID); !reflect.DeepEqual(after, before) {
+		t.Fatalf("maintenance changed the completed empty receipt:\nbefore=%+v\nafter=%+v", before, after)
+	}
+
+	// Reuse the durable receipt after a coordinator restart; no in-memory
+	// exemption or extra dispatch is needed.
+	restarted := New(c.session, c.projectKey, c.mailClient, c.agentName)
+	restarted.monitor = c.monitor
+	restarted.reservationClient = client
+	restarted.workItemStatusFn = c.workItemStatusFn
+	restarted.workItemDetailsFn = c.workItemDetailsFn
+	if _, err := restarted.RunCycle(t.Context()); err != nil {
+		t.Fatalf("pathless maintenance after restart: %v", err)
+	}
+	restarted.workItemStatusFn = func(context.Context, string) (string, error) { return "closed", nil }
+	claimReleases := 0
+	restarted.releaseWorkItemClaimFn = func(_ context.Context, project, beadID, actor string) (bool, error) {
+		if project != c.projectKey || beadID != before.BeadID || actor != before.ClaimActor {
+			t.Fatalf("cleanup changed claim binding: %q %q %q", project, beadID, actor)
+		}
+		claimReleases++
+		return true, nil
+	}
+	if _, err := restarted.RunCycle(t.Context()); err != nil {
+		t.Fatalf("pathless completion: %v", err)
+	}
+	if err := store.LoadStrict(); err != nil {
+		t.Fatal(err)
+	}
+	completed := store.Get(before.BeadID)
+	if completed.Status != assignmentstore.StatusCompleted || completed.ClearState != assignmentstore.ClearStateNone ||
+		completed.DispatchReceiptID != before.DispatchReceiptID || claimReleases != 1 || len(store.ListActive()) != 0 {
+		t.Fatalf("pathless completion left a barrier or changed delivery: %+v releases=%d", completed, claimReleases)
+	}
+	if len(client.renewRequests) != 0 || len(client.releaseIDs) != 0 || len(client.releasePaths) != 0 ||
+		!reflect.DeepEqual(client.reservations, unrelated) {
+		t.Fatalf("pathless work touched unrelated reservations: %+v", client)
+	}
+}
+
+func TestRunCycleRetainsUnprovenEmptyReservation(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name   string
+		mutate func(*assignmentstore.Assignment)
+	}{
+		{name: "required lease", mutate: func(a *assignmentstore.Assignment) { a.ReservationRequired = true }},
+		{name: "legacy generation", mutate: func(a *assignmentstore.Assignment) { a.IdempotencyKey = "" }},
+		{name: "missing intent", mutate: func(a *assignmentstore.Assignment) { a.IntentSHA256 = "" }},
+		{name: "discovered scope", mutate: func(a *assignmentstore.Assignment) { a.ReservationDiscovery = true }},
+		{name: "input scope", mutate: func(a *assignmentstore.Assignment) { a.ReservationInputPaths = []string{"work.go"} }},
+		{name: "requested scope", mutate: func(a *assignmentstore.Assignment) { a.ReservationRequested = []string{"work.go"} }},
+		{name: "partial IDs", mutate: func(a *assignmentstore.Assignment) { a.ReservationIDs = []int{991} }},
+		{name: "partial paths", mutate: func(a *assignmentstore.Assignment) { a.ReservedPaths = []string{"work.go"} }},
+		{name: "recorded expiry", mutate: func(a *assignmentstore.Assignment) {
+			at := time.Now().Add(time.Minute)
+			a.ReservationExpiresAt = &at
+		}},
+		{name: "reservation failure", mutate: func(a *assignmentstore.Assignment) { a.ReservationError = "lease outcome unverified" }},
+		{name: "no attempt", mutate: func(a *assignmentstore.Assignment) { a.ReservationAttempts = 0 }},
+		{name: "missing reservation time", mutate: func(a *assignmentstore.Assignment) { a.ReservationStartedAt = nil }},
+		{name: "zero reservation time", mutate: func(a *assignmentstore.Assignment) { a.ReservationStartedAt = &time.Time{} }},
+		{name: "missing dispatch time", mutate: func(a *assignmentstore.Assignment) { a.DispatchedAt = nil }},
+		{name: "zero dispatch time", mutate: func(a *assignmentstore.Assignment) { a.DispatchedAt = &time.Time{} }},
+		{name: "missing receipt", mutate: func(a *assignmentstore.Assignment) { a.DispatchReceiptID = "" }},
+		{name: "different owner", mutate: func(a *assignmentstore.Assignment) { a.ReservationAgent = "RedLake" }},
+		{name: "different target", mutate: func(a *assignmentstore.Assignment) { a.ReservationTarget = "%95" }},
+		{name: "different dispatch target", mutate: func(a *assignmentstore.Assignment) { a.DispatchTarget = "%95" }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			c, store, client := newPathlessAssignmentTestCoordinator(t)
+			current := store.Get("ntm-pathless")
+			test.mutate(current)
+			store.Assignments[current.BeadID] = current
+			if err := store.Save(); err != nil {
+				t.Fatal(err)
+			}
+			c.assignWorkFn = func(context.Context) ([]AssignmentResult, error) {
+				t.Fatal("unproven lease admitted new work")
+				return nil, nil
+			}
+			if _, err := c.RunCycle(t.Context()); err == nil {
+				t.Fatal("unproven empty lease was exempted from maintenance")
+			}
+			if err := store.LoadStrict(); err != nil {
+				t.Fatal(err)
+			}
+			after := store.Get(current.BeadID)
+			if after.Status != current.Status || after.DispatchState != assignmentstore.DispatchSent ||
+				after.ClaimActor != current.ClaimActor || after.IdempotencyKey != current.IdempotencyKey ||
+				len(store.ListActive()) != 1 || len(client.renewRequests) != 0 || len(client.releaseIDs) != 0 || len(client.releasePaths) != 0 {
+				t.Fatalf("unproven receipt lost its barrier or touched leases: %+v client=%+v", after, client)
+			}
+		})
+	}
+}
+
+func TestRunCycleNudgesMailDespiteLeaseMaintenanceFailure(t *testing.T) {
+	t.Parallel()
+	for _, failure := range []string{"maintenance", "observation", "canceled before cycle", "canceled during maintenance"} {
+		t.Run(failure, func(t *testing.T) {
+			t.Parallel()
+			c, _, client := newAssignmentHeartbeatTestCoordinator(t)
+			client.listErr = errors.New("lease listing unavailable")
+			c.config.AutoAssign, c.config.MailNudge = true, true
+			c.mailClient = &agentmail.Client{}
+			c.assignWorkFn = func(context.Context) ([]AssignmentResult, error) {
+				t.Fatal("failed maintenance admitted new work")
+				return nil, nil
+			}
+			server := newMailInboxServer(t, map[string][]map[string]interface{}{"BlueLake": {unreadMessage(41)}})
+			defer server.Close()
+			title := c.session + "__cc_1"
+			env := newMailNudgeTestEnv(t, server.URL, []tmux.Pane{ccPane("%94", title)},
+				map[string]string{title: "BlueLake"}, func(string) (string, error) { return idleCapture, nil })
+			c.mailNudge = env.mc
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			switch failure {
+			case "observation":
+				c.monitor.observer = status.NewSessionObserverWithDependencies(status.NewDetector(), status.SessionObserverConfig{}, status.SessionObserverDependencies{
+					ListPanes: func(context.Context, string) ([]tmux.PaneActivity, error) { return nil, errors.New("topology unavailable") },
+					CapturePane: func(context.Context, string, int) (string, error) { return idleCapture, nil },
+				})
+			case "canceled before cycle":
+				cancel()
+			case "canceled during maintenance":
+				client.beforeList = cancel
+			}
+			if _, err := c.RunCycle(ctx); err == nil {
+				t.Fatal("cycle lost the maintenance, observation or cancellation error")
+			}
+			wantNudges := 0
+			if failure == "maintenance" {
+				wantNudges = 1
+			}
+			if len(env.dispatch) != wantNudges {
+				t.Fatalf("nudges=%v, want %d with %s failure", env.dispatch, wantNudges, failure)
+			}
+		})
+	}
+}
+
 func TestRefreshAssignmentReservationFollowsMovedPhysicalOwner(t *testing.T) {
 	t.Parallel()
 	for _, mode := range []string{
@@ -3052,6 +3294,80 @@ func TestMaintainAssignmentsSettlesClosedClaimWithMissingLeaseScope(t *testing.T
 	}
 }
 
+// TestMaintainAssignmentsRetiresHandedOffAssignment covers ntm#407: a worker
+// that passes its finished bead on (to a review or batch status, clearing or
+// changing the assignee) instead of closing it must not keep its pane, leases
+// and claim until the bead eventually closes. Leaving in_progress alone, or
+// a cleared assignee alone, is not enough evidence.
+func TestMaintainAssignmentsRetiresHandedOffAssignment(t *testing.T) {
+	t.Parallel()
+	const beadID, actor = "ntm-heartbeat", "BlueLake:heartbeat-generation"
+	for _, tc := range []struct {
+		name     string
+		status   string
+		assignee string
+		retire   bool
+	}{
+		{name: "custom status, assignee cleared", status: "batch_pending", assignee: "", retire: true},
+		{name: "back to open, assignee cleared", status: "open", assignee: "", retire: true},
+		{name: "blocked, taken by someone else", status: "blocked", assignee: "OtherAgent", retire: true},
+		{name: "custom status, still ntm's claim", status: "batch_pending", assignee: actor, retire: false},
+		{name: "in progress, assignee cleared", status: "in_progress", assignee: "", retire: false},
+		{name: "in progress, taken by someone else", status: "in_progress", assignee: "OtherAgent", retire: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c, store, client := newAssignmentHeartbeatTestCoordinator(t)
+			c.WithCompletionEvents()
+			if err := os.Mkdir(filepath.Join(c.projectKey, ".beads"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			c.workItemStatusFn = func(context.Context, string) (string, error) { return tc.status, nil }
+			c.workItemDetailsFn = func(context.Context, string) (*bv.BeadAssignmentDetails, error) {
+				return &bv.BeadAssignmentDetails{ID: beadID, Status: tc.status, Assignee: tc.assignee}, nil
+			}
+			var claimReleases []string
+			c.releaseWorkItemClaimFn = func(_ context.Context, _ string, _ string, claimActor string) (bool, error) {
+				claimReleases = append(claimReleases, claimActor)
+				return false, nil // owner-guarded: the claim is not ntm's any more
+			}
+
+			err := c.MaintainAssignments(t.Context())
+			if err := store.LoadStrict(); err != nil {
+				t.Fatal(err)
+			}
+			got := store.Get(beadID)
+			if !tc.retire {
+				// The lease is not renewed for a custom status, so maintenance may
+				// report degraded protection; it must not retire the assignment.
+				if got.Status != assignmentstore.StatusWorking || len(client.releaseIDs) != 0 || len(claimReleases) != 0 {
+					t.Fatalf("retired without proof (err=%v): status=%s release=%v claims=%v", err, got.Status, client.releaseIDs, claimReleases)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("MaintainAssignments: %v", err)
+			}
+			if got.Status != assignmentstore.StatusCompleted || got.ClearState != assignmentstore.ClearStateNone ||
+				len(got.ReservationIDs) != 0 || got.ReservationState != assignmentstore.ReservationReleased {
+				t.Fatalf("handed-off assignment not retired: %+v", got)
+			}
+			if len(store.ListActive()) != 0 {
+				t.Fatalf("pane still occupied: %+v", store.ListActive())
+			}
+			if !reflect.DeepEqual(client.releaseIDs, [][]int{{941, 942}}) || len(client.reservations) != 1 || client.reservations[0].ID != 999 {
+				t.Fatalf("lease release = %v remaining=%v, want exactly the generation's 941 and 942", client.releaseIDs, client.reservations)
+			}
+			if !reflect.DeepEqual(claimReleases, []string{actor}) {
+				t.Fatalf("claim releases = %v, want one guarded release for %s", claimReleases, actor)
+			}
+			if len(store.ListPendingCompletionEvents()) != 1 {
+				t.Fatalf("watch was not told the pane is free: events=%v", store.ListPendingCompletionEvents())
+			}
+		})
+	}
+}
+
 func TestMaintainAssignmentsResumesInterruptedClosedBeadClear(t *testing.T) {
 	t.Parallel()
 	c, store, client := newAssignmentHeartbeatTestCoordinator(t)
@@ -3787,6 +4103,38 @@ func TestFilterActionableRecommendationsSkipsDependencyAndOperatorGates(t *testi
 	}
 	if lookups["ntm-ready"] != 1 || lookups["ntm-dependency"] != 1 || lookups["ntm-operator"] != 1 || lookups["ntm-blocked"] != 1 {
 		t.Fatalf("status lookups=%v, want one authoritative lookup per recommendation", lookups)
+	}
+}
+
+// TestFilterActionableRecommendationsSkipsParentsWithOpenChildren covers
+// ntm#414 for `ntm coordinator run`: a task whose children are still open is a
+// grouping node like an epic; the children are dispatched instead. Once its
+// children are all closed it is ordinary work again.
+func TestFilterActionableRecommendationsSkipsParentsWithOpenChildren(t *testing.T) {
+	t.Parallel()
+	c := New("recommendation-parent-gate", t.TempDir(), nil, "CoordinatorAgent")
+	c.workItemDetailsFn = func(_ context.Context, beadID string) (*bv.BeadAssignmentDetails, error) {
+		details := &bv.BeadAssignmentDetails{ID: beadID, Title: beadID, IssueType: "task", Status: "open"}
+		if beadID == "ntm-parent" {
+			details.OpenChildren = []string{"ntm-parent.1"}
+		}
+		return details, nil
+	}
+	source := []bv.TriageRecommendation{
+		{ID: "ntm-parent", Type: "task", Status: "open"},
+		{ID: "ntm-parent.1", Type: "task", Status: "open"},
+		{ID: "ntm-finished-parent", Type: "task", Status: "open"},
+	}
+	filtered, terminal, err := c.filterActionableRecommendations(t.Context(), source, nil)
+	if err != nil || terminal {
+		t.Fatalf("filter: terminal=%v err=%v", terminal, err)
+	}
+	var ids []string
+	for _, recommendation := range filtered {
+		ids = append(ids, recommendation.ID)
+	}
+	if want := []string{"ntm-parent.1", "ntm-finished-parent"}; !reflect.DeepEqual(ids, want) {
+		t.Fatalf("filtered = %v, want %v", ids, want)
 	}
 }
 

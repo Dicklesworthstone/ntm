@@ -7547,12 +7547,15 @@ func (f *spawnAssignmentPreflightFixture) mustBR(t *testing.T, args ...string) [
 	cmd := exec.CommandContext(ctx, "br", args...)
 	cmd.Dir = f.projectDir
 	cmd.Env = append([]string(nil), f.env...)
-	output, err := cmd.CombinedOutput()
+	// Parse stdout only; br diagnostics on stderr are reported on failure.
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	output, err := cmd.Output()
 	if ctx.Err() == context.DeadlineExceeded {
-		t.Fatalf("spawn preflight br timed out: %q", args)
+		t.Fatalf("spawn preflight br timed out: %q stderr=%s", args, stderr.String())
 	}
 	if err != nil {
-		t.Fatalf("spawn preflight br %q: %v output=%s", args, err, output)
+		t.Fatalf("spawn preflight br %q: %v stdout=%s stderr=%s", args, err, output, stderr.String())
 	}
 	return output
 }
@@ -8463,12 +8466,15 @@ func (f *spawnAssignmentCLIFixture) mustBR(t *testing.T, args ...string) []byte 
 	cmd := exec.CommandContext(ctx, f.brPath, args...)
 	cmd.Dir = f.projectDir
 	cmd.Env = append([]string(nil), f.env...)
-	output, err := cmd.CombinedOutput()
+	// Parse stdout only; br diagnostics on stderr are reported on failure.
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	output, err := cmd.Output()
 	if ctx.Err() == context.DeadlineExceeded {
-		t.Fatalf("br command timed out: %q", args)
+		t.Fatalf("br command timed out: %q stderr=%s", args, stderr.String())
 	}
 	if err != nil {
-		t.Fatalf("br %q: %v output=%s", args, err, output)
+		t.Fatalf("br %q: %v stdout=%s stderr=%s", args, err, output, stderr.String())
 	}
 	return output
 }

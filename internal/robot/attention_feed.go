@@ -1285,7 +1285,16 @@ func attentionEventFingerprint(event AttentionEvent) string {
 		"summary":       strings.TrimSpace(event.Summary),
 	}
 	if details := attentionMaterialDetails(event.Details); len(details) > 0 {
-		payload["details"] = details
+		if strings.TrimSpace(event.ReasonCode) == string(adapters.ReasonWorkReadyTopRecommendation) {
+			// bv's triage score has time-based terms and drifts on every
+			// collection. Which bead is on top, and why, is the material
+			// state; a drifting score re-emitted the same top bead on every
+			// CLI refresh and woke --robot-attention at once (#395).
+			delete(details, "score")
+		}
+		if len(details) > 0 {
+			payload["details"] = details
+		}
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {

@@ -156,6 +156,55 @@ esac
 	}
 }
 
+// GitHub #402: the live Claude Code 2.1.335 /usage panel owns the pane's
+// input. Before the fix the narrow frame read as idle and safe to dispatch,
+// and the wide frame as rate limited from its per-model breakdown row.
+func TestGetIsWorkingClaudeSettingsUsagePanelOwnsInput(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("deterministic tmux transport requires a POSIX shell")
+	}
+	const transport = `#!/bin/sh
+set -eu
+case "$1" in
+  -V) printf 'tmux 3.6a\n' ;;
+  has-session) ;;
+  list-panes) printf '%s\n' "$NTM_WORK_FRAME_PANES" ;;
+  capture-pane) printf '%s' "$NTM_WORK_FRAME_CAPTURE" ;;
+  *) printf 'unexpected tmux command: %s\n' "$*" >&2; exit 1 ;;
+esac
+`
+	binary := filepath.Join(t.TempDir(), "tmux")
+	if err := os.WriteFile(binary, []byte(transport), 0o700); err != nil {
+		t.Fatalf("write tmux transport: %v", err)
+	}
+	t.Setenv("NTM_TMUX_BINARY", binary)
+	for _, tc := range []struct {
+		name    string
+		width   int
+		capture string
+	}{
+		{"wide", 110, claudeSettingsUsageWideFixture},
+		{"narrow", 46, claudeSettingsUsageNarrowFixture},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("NTM_WORK_FRAME_CAPTURE", "✻ Worked for 2m · done 9:41 PM\n"+tc.capture)
+			t.Setenv("NTM_WORK_FRAME_PANES", strings.Join([]string{
+				"%1", "1", "s__cc_1", "cc", strconv.Itoa(tc.width), "40", "0",
+				strconv.FormatInt(time.Now().Unix(), 10), strconv.Itoa(os.Getpid()), "0", "cc", "", "", "0",
+			}, tmux.FieldSeparator))
+			output, err := GetIsWorking(t.Context(), IsWorkingOptions{Session: "s", LinesCaptured: 100})
+			if err != nil || output == nil || !output.Success {
+				t.Fatalf("GetIsWorking() = %+v, err=%v", output, err)
+			}
+			pane, ok := output.Panes["1"]
+			if !ok || pane.IsWorking || pane.IsIdle || pane.IsRateLimited || pane.SafeToDispatch ||
+				pane.Recommendation != string(RecommendManualIntervention) || pane.IndicatorBasis != "interactive_gate" {
+				t.Fatalf("pane = %+v; want an input-owning usage panel: not working, idle or rate limited, MANUAL_INTERVENTION via interactive_gate", pane)
+			}
+		})
+	}
+}
+
 // A short pane's historical markers must not override the canonical visible
 // frame, and a final parser or modal blocker must veto SafeToDispatch even
 // when the canonical observation recognizes idle composer chrome.

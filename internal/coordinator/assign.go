@@ -259,6 +259,12 @@ func (c *SessionCoordinator) maintainAssignments(ctx context.Context) error {
 }
 
 func (c *SessionCoordinator) refreshAssignmentReservation(ctx context.Context, current *assignmentstore.Assignment) (time.Time, error) {
+	// A completed optional reservation with no scope has no lease to renew.
+	// Recheck its durable evidence under the assignment operation lock; empty
+	// handles alone cannot exempt a required, partial or legacy lease.
+	if assignmentHasCompletedEmptyReservation(current) {
+		return time.Time{}, nil
+	}
 	// Another cycle may have renewed this generation while we waited for its
 	// external-operation lock. Recheck the persisted deadline under that lock.
 	now := time.Now().UTC()
@@ -365,6 +371,21 @@ func (c *SessionCoordinator) refreshAssignmentReservation(ctx context.Context, c
 		return time.Time{}, errors.Join(renewalErr, errors.New("renewal did not extend every assignment lease beyond the renewal window"))
 	}
 	return renewedExpiry, nil
+}
+
+func assignmentHasCompletedEmptyReservation(current *assignmentstore.Assignment) bool {
+	if current == nil || strings.TrimSpace(current.IdempotencyKey) == "" || strings.TrimSpace(current.IntentSHA256) == "" ||
+		current.ReservationRequired || current.ReservationDiscovery ||
+		current.ReservationState != assignmentstore.ReservationReserved || !current.ReservationCompleted || current.ReservationError != "" ||
+		current.ReservationAttempts <= 0 || current.ReservationStartedAt == nil || current.ReservationStartedAt.IsZero() ||
+		len(current.ReservationInputPaths) != 0 || len(current.ReservationRequested) != 0 ||
+		len(current.ReservedPaths) != 0 || len(current.ReservationIDs) != 0 || current.ReservationExpiresAt != nil ||
+		current.DispatchState != assignmentstore.DispatchSent || strings.TrimSpace(current.DispatchReceiptID) == "" || current.DispatchedAt == nil || current.DispatchedAt.IsZero() ||
+		strings.TrimSpace(current.AgentName) == "" || current.ReservationAgent != current.AgentName {
+		return false
+	}
+	target, err := assignmentstore.CanonicalPaneIdentity(current)
+	return err == nil && current.ReservationTarget == target && current.DispatchTarget == target && current.OccupancyKey == target
 }
 
 func (c *SessionCoordinator) checkAssignmentReservationOwner(ctx context.Context, current *assignmentstore.Assignment, lease assignmentstore.LeaseReceipt, target string) error {
@@ -678,6 +699,7 @@ func (c *SessionCoordinator) filterActionableRecommendations(ctx context.Context
 		}
 		live := recommendation
 		var trackerStatus string
+		var openChildren []string
 		var err error
 		switch {
 		case c.workItemDetailsFn != nil:
@@ -692,6 +714,7 @@ func (c *SessionCoordinator) filterActionableRecommendations(ctx context.Context
 				live.Labels = append([]string(nil), details.Labels...)
 				live.BlockedBy = append([]string(nil), details.BlockedBy...)
 				live.Type = liveIssueType(details.IssueType, recommendation.Type)
+				openChildren = details.OpenChildren
 			}
 		case c.workItemStatusFn != nil:
 			trackerStatus, err = bv.ReadForMutationContext(ctx, c.projectKey, func() (string, error) {
@@ -710,6 +733,7 @@ func (c *SessionCoordinator) filterActionableRecommendations(ctx context.Context
 				live.Labels = append([]string(nil), details.Labels...)
 				live.BlockedBy = append([]string(nil), details.BlockedBy...)
 				live.Type = liveIssueType(details.IssueType, recommendation.Type)
+				openChildren = details.OpenChildren
 			}
 		}
 		if err != nil {
@@ -726,6 +750,11 @@ func (c *SessionCoordinator) filterActionableRecommendations(ctx context.Context
 			if strings.TrimSpace(live.Type) == "" {
 				return nil, terminalRecommendation, fmt.Errorf(
 					"recommendation %s has no verified issue type; refusing to auto-assign unverified work", recommendation.ID)
+			}
+			// A parent whose children are still open is a grouping node like an
+			// epic: its work is dispatched through the children (ntm#414).
+			if len(openChildren) > 0 {
+				continue
 			}
 			if recommendationPassesSemanticGatesWithOperatorLabels(live, c.operatorGatedLabels) {
 				filtered = append(filtered, live)
@@ -1009,7 +1038,10 @@ func (c *SessionCoordinator) reconcileTrackerAssignment(ctx context.Context, sto
 		}
 		trackerStatus = strings.ToLower(strings.TrimSpace(status))
 		if trackerStatus != "closed" && trackerStatus != "tombstone" {
-			return false, nil
+			if !assignmentMayHaveBeenHandedOff(observed, trackerStatus) {
+				return false, nil
+			}
+			return c.reconcileHandedOffAssignment(ctx, store, observed)
 		}
 	}
 	return c.reconcileTerminalAssignmentWith(ctx, store, observed, func(current *assignmentstore.Assignment) (*assignmentstore.Assignment, bool, error) {
@@ -1046,6 +1078,59 @@ func (c *SessionCoordinator) reconcileTrackerAssignment(ctx context.Context, sto
 		default:
 			return nil, false, nil
 		}
+	})
+}
+
+// assignmentMayHaveBeenHandedOff selects a delivered, still-owned assignment
+// whose bead has left in_progress without closing. Workflows that pass a
+// finished bead on (to a review or batch status, or back to open) instead of
+// closing it would otherwise keep the pane, the leases and the claim until the
+// bead eventually closes, possibly hours later (ntm#407). Leaving in_progress
+// alone is not proof: an agent may set its own bead to blocked while it waits.
+// The caller still has to prove the claim moved away from ntm's actor.
+func assignmentMayHaveBeenHandedOff(observed *assignmentstore.Assignment, trackerStatus string) bool {
+	if observed == nil || observed.ClearState != assignmentstore.ClearStateNone || observed.PendingTerminalStatus != "" ||
+		observed.DispatchState != assignmentstore.DispatchSent || strings.TrimSpace(observed.ClaimActor) == "" ||
+		strings.TrimSpace(observed.PendingCompletionEventID) != "" ||
+		(observed.Status != assignmentstore.StatusAssigned && observed.Status != assignmentstore.StatusWorking) {
+		return false
+	}
+	switch trackerStatus {
+	case "", "in_progress", "closed", "tombstone":
+		return false
+	default:
+		return true
+	}
+}
+
+// reconcileHandedOffAssignment retires a delivered assignment as completed
+// once the tracker shows both that its bead left in_progress and that ntm's
+// claim actor no longer holds it (the assignee was cleared or changed). Both
+// are rechecked with an exact read under the bead's cleanup lock. Retirement
+// releases the generation's leases and frees the pane; the claim release is
+// owner-guarded, so a new assignee keeps the bead.
+func (c *SessionCoordinator) reconcileHandedOffAssignment(ctx context.Context, store *assignmentstore.AssignmentStore, observed *assignmentstore.Assignment) (bool, error) {
+	return c.reconcileTerminalAssignmentWith(ctx, store, observed, func(current *assignmentstore.Assignment) (*assignmentstore.Assignment, bool, error) {
+		lookup := c.workItemDetailsFn
+		if lookup == nil {
+			lookup = func(ctx context.Context, beadID string) (*bv.BeadAssignmentDetails, error) {
+				return bv.GetBeadAssignmentDetailsContext(ctx, c.projectKey, beadID)
+			}
+		}
+		details, err := bv.ReadForMutationContext(ctx, c.projectKey, func() (*bv.BeadAssignmentDetails, error) {
+			return lookup(ctx, current.BeadID)
+		})
+		if err != nil {
+			return nil, false, fmt.Errorf("read %s claim: %w", current.BeadID, err)
+		}
+		if details == nil || details.ID != current.BeadID {
+			return nil, false, fmt.Errorf("read %s claim: tracker did not identify the assigned bead", current.BeadID)
+		}
+		status := strings.ToLower(strings.TrimSpace(details.Status))
+		if !assignmentMayHaveBeenHandedOff(current, status) || strings.TrimSpace(details.Assignee) == strings.TrimSpace(current.ClaimActor) {
+			return nil, false, nil
+		}
+		return c.beginTerminalReconciliation(ctx, store, current, assignmentstore.StatusCompleted, "")
 	})
 }
 

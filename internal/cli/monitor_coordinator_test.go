@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -633,5 +634,135 @@ func TestWatchLoopPausesMonitorCoordinatorWhileMaintaining(t *testing.T) {
 	}
 	if owned, err := host.Activate(); err != nil || !owned {
 		t.Fatalf("monitor could not resume after watch mode exited: owned=%t err=%v", owned, err)
+	}
+}
+
+// TestAssignWatchHostsConfiguredCoordinatorFeatures covers ntm#411 and
+// ntm#412: an `assign --watch` that maintains reservations pauses the session
+// monitor's coordinator, so it must run that coordinator's configured
+// [rotation] trigger and [integrations.caam] auto_failover itself, while
+// staying the session's only assigner and leaving conflict notification to
+// `ntm coordinator run`.
+func TestAssignWatchHostsConfiguredCoordinatorFeatures(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
+	isolateSessionAgentStorage(t)
+	t.Setenv("AGENT_MAIL_URL", "http://127.0.0.1:1")
+	previousConfig := cfgFile
+	t.Cleanup(func() { cfgFile = previousConfig })
+	project := t.TempDir()
+	cfgFile = filepath.Join(t.TempDir(), "config.toml")
+
+	hosted := func(t *testing.T, body string) ([]string, string) {
+		t.Helper()
+		if err := os.WriteFile(cfgFile, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+		maintainer, err := newAssignWatchMaintainer(t.Context(), "watch-hosts-features", project)
+		if err != nil {
+			t.Fatalf("newAssignWatchMaintainer: %v", err)
+		}
+		watchCoordinator, ok := maintainer.(*assignWatchCoordinator)
+		if !ok {
+			t.Fatalf("maintainer = %T, want *assignWatchCoordinator", maintainer)
+		}
+		return watchCoordinator.hostedFeatures()
+	}
+
+	features, warning := hosted(t, "[coordinator]\nauto_assign = true\nconflict_notify = true\n\n"+
+		"[rotation]\nusage_percent_threshold = 60\nauto_confirm = true\n\n"+
+		"[integrations.caam]\nauto_failover = true\nfailover_providers = [\"claude\"]\n")
+	if warning != "" || !reflect.DeepEqual(features, []string{"context-rotation", "caam-failover"}) {
+		t.Fatalf("hosted features = %v (warning %q), want context-rotation and caam-failover without auto-assign or conflict-notify", features, warning)
+	}
+
+	// Nothing configured: the watch maintains assignments only, as before.
+	if features, warning := hosted(t, ""); warning != "" || len(features) != 0 {
+		t.Fatalf("default config hosted %v (warning %q), want maintenance only", features, warning)
+	}
+}
+
+// TestAssignWatchPassRunsHostedRotationCheck pins the behaviour behind ntm#411
+// and ntm#412 rather than the hosted-features list: one pass of the watch's
+// maintainer must run the session's configured rotation check, not only
+// assignment maintenance. Within a pass, only the rotation check asks tmux for
+// a pane's working directory (to find its transcript), so a fake tmux that
+// records its calls shows whether the check ran.
+func TestAssignWatchPassRunsHostedRotationCheck(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake tmux binary needs a POSIX shell")
+	}
+	if runIsolatedCLITest(t) {
+		return
+	}
+	isolateSessionAgentStorage(t)
+	t.Setenv("AGENT_MAIL_URL", "http://127.0.0.1:1")
+	previousConfig := cfgFile
+	t.Cleanup(func() { cfgFile = previousConfig })
+	root := t.TempDir()
+	project := filepath.Join(root, "project")
+	if err := os.MkdirAll(project, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfgFile = filepath.Join(root, "config.toml")
+
+	const session = "watch-pass-rotation"
+	// One idle Codex pane whose PID is not a live process, so the check finds
+	// no transcript and never rotates anything. The session observation asks
+	// for window activity (a timestamp before the PID); pane listings do not.
+	head := strings.Join([]string{"%41", "1", session + "__cod_1", "codex", "120", "40", "1"}, tmux.FieldSeparator)
+	tail := strings.Join([]string{"2147483600", "0", "cod", "", "", "0", "[]"}, tmux.FieldSeparator)
+	calls := filepath.Join(root, "tmux-calls.log")
+	script := "#!/bin/sh\n" +
+		"printf '%s\\n' \"$*\" >> \"$NTM_TEST_TMUX_CALLS\"\n" +
+		"case \"$*\" in\n" +
+		"  *list-panes*window_activity*) printf '%s\\n' '" + head + tmux.FieldSeparator + "'\"$(date +%s)\"'" + tmux.FieldSeparator + tail + "'; exit 0 ;;\n" +
+		"  *list-panes*) printf '%s\\n' '" + head + tmux.FieldSeparator + tail + "'; exit 0 ;;\n" +
+		"  *send-keys*|*paste-buffer*|*load-buffer*|*set-buffer*|*respawn-pane*|*kill-pane*) echo \"unexpected actuation: $*\" >&2; exit 1 ;;\n" +
+		"esac\n" +
+		"exit 0\n"
+	binary := filepath.Join(root, "tmux")
+	if err := os.WriteFile(binary, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("NTM_TMUX_BINARY", binary)
+	t.Setenv("NTM_TEST_TMUX_CALLS", calls)
+	previousClient := tmux.DefaultClient
+	tmux.DefaultClient = tmux.NewClient("")
+	t.Cleanup(func() { tmux.DefaultClient = previousClient })
+
+	onePass := func(t *testing.T, body string) string {
+		t.Helper()
+		if err := os.WriteFile(cfgFile, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(calls, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		maintainer, err := newAssignWatchMaintainer(t.Context(), session, project)
+		if err != nil {
+			t.Fatalf("newAssignWatchMaintainer: %v", err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		if err := maintainer.MaintainSession(ctx); err != nil {
+			t.Fatalf("watch pass: %v", err)
+		}
+		data, err := os.ReadFile(calls)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+
+	// Without a rotation setting nothing in the pass looks up pane directories,
+	// which is what makes the lookup below evidence of the rotation check.
+	if got := onePass(t, ""); strings.Contains(got, "pane_current_path") {
+		t.Fatalf("maintenance-only pass looked up a pane directory; tmux calls:\n%s", got)
+	}
+	got := onePass(t, "[rotation]\nusage_percent_threshold = 60\n")
+	if !strings.Contains(got, "pane_current_path") {
+		t.Fatalf("watch pass with [rotation] usage_percent_threshold = 60 did not run the rotation check; tmux calls:\n%s", got)
 	}
 }

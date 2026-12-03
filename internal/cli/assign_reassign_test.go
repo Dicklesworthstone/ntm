@@ -1500,6 +1500,7 @@ type undeliveredAssignFixture struct {
 
 	mu       sync.Mutex
 	owners   map[string]string
+	claimed  []string
 	released []string
 }
 
@@ -1563,6 +1564,7 @@ func newUndeliveredAssignFixture(t *testing.T, refuseObservation func(call int32
 	claimBeadForAssignmentWithPolicy = func(_ context.Context, _ string, beadID, actor string, _ []string) (bv.BeadClaimResult, error) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
+		f.claimed = append(f.claimed, beadID)
 		if owner := f.owners[beadID]; owner != "" {
 			return bv.BeadClaimResult{}, fmt.Errorf("%w: %s is owned by %s", bv.ErrBeadAlreadyClaimed, beadID, owner)
 		}
@@ -1605,6 +1607,11 @@ func newUndeliveredAssignFixture(t *testing.T, refuseObservation func(call int32
 
 func (f *undeliveredAssignFixture) execute(t *testing.T, beadID string, reserveFiles bool) (*AssignOutputEnhanced, error) {
 	t.Helper()
+	return f.executeContext(t, t.Context(), beadID, reserveFiles)
+}
+
+func (f *undeliveredAssignFixture) executeContext(t *testing.T, ctx context.Context, beadID string, reserveFiles bool) (*AssignOutputEnhanced, error) {
+	t.Helper()
 	out := &AssignOutputEnhanced{Assignments: []AssignmentItem{{
 		BeadID: beadID, BeadTitle: "Tighten the gateway limiter", Pane: f.pane.Index,
 		PaneTarget: assignmentPaneTarget(f.pane), PaneID: f.pane.ID, AgentType: "codex", AgentName: "BlueLake",
@@ -1613,7 +1620,7 @@ func (f *undeliveredAssignFixture) execute(t *testing.T, beadID string, reserveF
 		Session: f.session, ProjectDir: f.projectDir, Template: "impl", Quiet: true,
 		Timeout: 10 * time.Second, NoCASS: true, ReserveFiles: reserveFiles, policyProject: f.projectDir,
 	}
-	return out, executeAssignmentsEnhanced(t.Context(), f.session, out, opts)
+	return out, executeAssignmentsEnhanced(ctx, f.session, out, opts)
 }
 
 // assertReleased checks that a failed assignment left no ledger row, no
@@ -1734,57 +1741,160 @@ func TestExecuteAssignmentsReleasesUndeliveredAssignment(t *testing.T) {
 	})
 }
 
+func TestExecuteAssignmentsCancellationReleasesUndeliveredAssignment(t *testing.T) {
+	cleanupFailure := errors.New("tracker unavailable during cleanup")
+	for _, test := range []struct {
+		name              string
+		cancelDuringClaim bool
+		cleanupErr        error
+	}{
+		{name: "canceled before dispatch"},
+		{name: "claim reply lost on cancellation", cancelDuringClaim: true},
+		{name: "cleanup failure retains barrier", cleanupErr: cleanupFailure},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			type cleanupContextKey struct{}
+			ctx, cancel := context.WithCancel(context.WithValue(t.Context(), cleanupContextKey{}, "assignment-cleanup"))
+			defer cancel()
+			f := newUndeliveredAssignFixture(t, func(call int32) bool {
+				if call == 2 {
+					cancel()
+					return true
+				}
+				return false
+			})
+			if test.cancelDuringClaim {
+				claim := claimBeadForAssignmentWithPolicy
+				claimBeadForAssignmentWithPolicy = func(claimCtx context.Context, projectDir, beadID, actor string, labels []string) (bv.BeadClaimResult, error) {
+					if _, err := claim(claimCtx, projectDir, beadID, actor, labels); err != nil {
+						return bv.BeadClaimResult{}, err
+					}
+					// The tracker accepted the claim, but cancellation hid its reply.
+					cancel()
+					return bv.BeadClaimResult{}, context.Canceled
+				}
+			}
+
+			release := releaseBeadClaimForAssignment
+			releaseCalls := 0
+			releaseBeadClaimForAssignment = func(releaseCtx context.Context, projectDir, beadID, actor string) (bool, error) {
+				releaseCalls++
+				if ctx.Err() == nil || releaseCtx.Err() != nil {
+					t.Fatalf("cleanup inherited canceled context: attempt=%v cleanup=%v", ctx.Err(), releaseCtx.Err())
+				}
+				if releaseCtx.Value(cleanupContextKey{}) != "assignment-cleanup" {
+					t.Fatal("cleanup lost the assignment context values")
+				}
+				deadline, ok := releaseCtx.Deadline()
+				if !ok || time.Until(deadline) <= 0 || time.Until(deadline) > 10*time.Second {
+					t.Fatalf("cleanup has no bounded fresh deadline: deadline=%v ok=%v", deadline, ok)
+				}
+				if test.cleanupErr != nil {
+					return false, test.cleanupErr
+				}
+				return release(releaseCtx, projectDir, beadID, actor)
+			}
+
+			const beadID = "ntm-409-canceled"
+			out, err := f.executeContext(t, ctx, beadID, false)
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("execution error=%v, want cancellation", err)
+			}
+			if releaseCalls != 1 {
+				t.Fatalf("claim release calls=%d, want 1", releaseCalls)
+			}
+			if out.Assignments[0].PromptSent || out.Summary.AssignedCount != 0 {
+				t.Fatalf("canceled unsent assignment reported as delivered: %+v", out)
+			}
+			if test.cleanupErr == nil {
+				f.assertReleased(t, beadID)
+				return
+			}
+			if !errors.Is(err, test.cleanupErr) || len(out.Errors) != 2 || !strings.Contains(out.Errors[1], test.cleanupErr.Error()) {
+				t.Fatalf("cleanup failure hidden by cancellation: err=%v errors=%v", err, out.Errors)
+			}
+			store, loadErr := assignment.LoadStoreStrict(f.session)
+			if loadErr != nil {
+				t.Fatal(loadErr)
+			}
+			kept := store.Get(beadID)
+			if kept == nil || kept.DispatchState != assignment.DispatchPending ||
+				kept.ClearState != assignment.ClearStateLeasesReleased || kept.ClearError == "" {
+				t.Fatalf("failed cleanup lost its durable barrier: %+v", kept)
+			}
+			if f.owners[beadID] != kept.ClaimActor || len(f.released) != 0 {
+				t.Fatalf("failed cleanup released its claim: owners=%v released=%v", f.owners, f.released)
+			}
+		})
+	}
+}
+
 // TestRollbackUndeliveredAssignmentKeepsOutcomeUnknownSends pins the safety
-// boundary of the ntm#409 rollback: a send whose outcome is unknown keeps its
-// barrier, claim and pane, and another generation's row is never touched.
+// boundary of the ntm#409 rollback, including cancellation: only the same
+// generation with explicit pending delivery can release its claim and pane.
 func TestRollbackUndeliveredAssignmentKeepsOutcomeUnknownSends(t *testing.T) {
-	f := newUndeliveredAssignFixture(t, nil)
-	store, err := assignment.LoadStoreStrict(f.session)
-	if err != nil {
-		t.Fatal(err)
-	}
-	now := time.Now().UTC()
-	row := &assignment.Assignment{
-		BeadID: "ntm-409-sending", Pane: f.pane.Index, OccupancyKey: f.pane.ID, DispatchTarget: f.pane.ID,
-		AgentType: "codex", AgentName: "BlueLake", Status: assignment.StatusClaimed, AssignedAt: now,
-		IdempotencyKey: "key-sending", ClaimActor: "BlueLake/ntm-sending", DispatchState: assignment.DispatchSending,
-		DispatchStartedAt: &now,
-	}
-	store.Assignments[row.BeadID] = row
-	if err := store.Save(); err != nil {
-		t.Fatal(err)
-	}
-	f.mu.Lock()
-	f.owners[row.BeadID] = row.ClaimActor
-	f.mu.Unlock()
-	for _, key := range []string{"key-sending", "another-generation"} {
-		removed, err := rollbackUndeliveredAssignment(t.Context(), store, f.session, f.projectDir, row.BeadID, key, time.Second)
-		if err != nil || removed {
-			t.Fatalf("rollback(%s) = %v, %v; want the outcome-unknown row kept", key, removed, err)
-		}
-	}
-	// Also verify the locked TOCTOU check: even if clearStoredAssignmentWithOptions
-	// is invoked with a stale pre-lock snapshot whose DispatchState was pending,
-	// undeliveredOnly re-checks the locked refreshed row and refuses without error.
-	stalePending := *row
-	stalePending.DispatchState = assignment.DispatchPending
-	if _, err := clearStoredAssignmentWithOptions(t.Context(), store, f.session, &stalePending, assignmentClearOptions{
-		expected:               []assignment.AssignmentStatus{assignment.StatusClaiming, assignment.StatusClaimed},
-		undeliveredOnly:        true,
-		expectedIdempotencyKey: row.IdempotencyKey,
-		projectDir:             f.projectDir,
-	}); !errors.Is(err, errAssignmentRollbackSkipped) {
-		t.Fatalf("locked undeliveredOnly guard = %v, want errAssignmentRollbackSkipped", err)
-	}
-	if kept := store.Get(row.BeadID); kept == nil || kept.DispatchState != assignment.DispatchSending {
-		t.Fatalf("outcome-unknown barrier lost: %+v", kept)
-	}
-	f.mu.Lock()
-	owner := f.owners[row.BeadID]
-	released := append([]string(nil), f.released...)
-	f.mu.Unlock()
-	if owner != row.ClaimActor || len(released) != 0 {
-		t.Fatalf("outcome-unknown claim released: owners=%q released=%v", owner, released)
+	for _, test := range []struct {
+		name     string
+		dispatch assignment.DispatchState
+		key      string
+	}{
+		{name: "outcome unknown", dispatch: assignment.DispatchSending, key: "key-sending"},
+		{name: "delivered", dispatch: assignment.DispatchSent, key: "key-sending"},
+		{name: "missing delivery evidence", key: "key-sending"},
+		{name: "unrecognized delivery evidence", dispatch: "unrecognized", key: "key-sending"},
+		{name: "other generation", dispatch: assignment.DispatchPending, key: "another-generation"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newUndeliveredAssignFixture(t, nil)
+			store, err := assignment.LoadStoreStrict(f.session)
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now().UTC()
+			row := &assignment.Assignment{
+				BeadID: "ntm-409-sending", Pane: f.pane.Index, OccupancyKey: f.pane.ID, DispatchTarget: f.pane.ID,
+				AgentType: "codex", AgentName: "BlueLake", Status: assignment.StatusClaimed, AssignedAt: now,
+				IdempotencyKey: "key-sending", ClaimActor: "BlueLake/ntm-sending", DispatchState: test.dispatch,
+				DispatchStartedAt: &now,
+			}
+			store.Assignments[row.BeadID] = row
+			if err := store.Save(); err != nil {
+				t.Fatal(err)
+			}
+			f.mu.Lock()
+			f.owners[row.BeadID] = row.ClaimActor
+			f.mu.Unlock()
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			removed, err := rollbackUndeliveredAssignment(ctx, store, f.session, f.projectDir, row.BeadID, test.key, time.Second)
+			if err != nil || removed {
+				t.Fatalf("rollback(%s) = %v, %v; want the protected row kept", test.key, removed, err)
+			}
+			if test.dispatch == assignment.DispatchSending {
+				// A stale pre-lock snapshot that still says pending must not
+				// pass undeliveredOnly once the locked row is outcome-unknown.
+				stalePending := *row
+				stalePending.DispatchState = assignment.DispatchPending
+				if _, err := clearStoredAssignmentWithOptions(t.Context(), store, f.session, &stalePending, assignmentClearOptions{
+					expected:               []assignment.AssignmentStatus{assignment.StatusClaiming, assignment.StatusClaimed},
+					undeliveredOnly:        true,
+					expectedIdempotencyKey: row.IdempotencyKey,
+					projectDir:             f.projectDir,
+				}); !errors.Is(err, errAssignmentRollbackSkipped) {
+					t.Fatalf("locked undeliveredOnly guard = %v, want errAssignmentRollbackSkipped", err)
+				}
+			}
+			if kept := store.Get(row.BeadID); kept == nil || kept.DispatchState != test.dispatch || kept.ClearState != assignment.ClearStateNone {
+				t.Fatalf("protected dispatch barrier lost: %+v", kept)
+			}
+			f.mu.Lock()
+			owner := f.owners[row.BeadID]
+			released := append([]string(nil), f.released...)
+			f.mu.Unlock()
+			if owner != row.ClaimActor || len(released) != 0 {
+				t.Fatalf("protected claim released: owners=%q released=%v", owner, released)
+			}
+		})
 	}
 }
 
@@ -1901,4 +2011,239 @@ func (am *partialGrantAgentMail) serve(w http.ResponseWriter, r *http.Request) {
 	am.mu.Unlock()
 	raw, _ := json.Marshal(result)
 	_ = json.NewEncoder(w).Encode(agentmail.JSONRPCResponse{JSONRPC: "2.0", ID: req.ID, Result: raw})
+}
+
+// TestExecuteAssignmentsReleasesLeasesLeftOnTerminalGeneration covers ntm#413:
+// a bead whose previous generation is terminal but still holds lease handles
+// was refused on every scan ("reconcile and clear assignment ... before
+// starting a new generation") and nothing retired the row. The next
+// generation now releases the leftover leases first and proceeds.
+func TestExecuteAssignmentsReleasesLeasesLeftOnTerminalGeneration(t *testing.T) {
+	const beadID = "ntm-413-leftover"
+	seed := func(t *testing.T, pendingEvent string) (*undeliveredAssignFixture, *partialGrantAgentMail) {
+		t.Helper()
+		// Observation 2 is the dispatch-time recheck: refusing it shows the new
+		// generation got through claim and reservation to the dispatch stage.
+		f := newUndeliveredAssignFixture(t, func(call int32) bool { return call == 2 })
+		getBeadAssignmentDetailsForAssignment = func(_ context.Context, _ string, id string) (*bv.BeadAssignmentDetails, error) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			details := &bv.BeadAssignmentDetails{
+				ID: id, Title: "Tighten the gateway limiter", IssueType: "task", Status: "open",
+				Description: "Edit `internal/gateway/limit.go`.",
+			}
+			if owner := f.owners[id]; owner != "" {
+				details.Status, details.Assignee = "in_progress", owner
+			}
+			return details, nil
+		}
+		am := newPartialGrantAgentMail(t)
+		t.Setenv("AGENT_MAIL_URL", am.server.URL+"/mcp/")
+		now := time.Now().UTC()
+		expires, completedAt := now.Add(30*time.Minute), now.Add(-time.Hour)
+		am.active[701] = agentmail.FileReservation{
+			ID: 701, ProjectID: 1, PathPattern: "internal/gateway/limit.go", AgentName: "BlueLake", Exclusive: true,
+			Reason: "bead assignment: " + beadID, CreatedTS: agentmail.FlexTime{Time: now.Add(-2 * time.Hour)},
+			ExpiresTS: agentmail.FlexTime{Time: expires},
+		}
+		store, err := assignment.LoadStoreStrict(f.session)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var detectedAt *time.Time
+		if pendingEvent != "" {
+			detectedAt = &completedAt
+		}
+		store.Assignments[beadID] = &assignment.Assignment{
+			CompletionDetectedAt: detectedAt,
+			BeadID:               beadID, BeadTitle: "Tighten the gateway limiter", Pane: f.pane.Index, OccupancyKey: f.pane.ID, DispatchTarget: f.pane.ID,
+			AgentType: "codex", AgentName: "BlueLake", Status: assignment.StatusCompleted, AssignedAt: now.Add(-2 * time.Hour),
+			CompletedAt: &completedAt, IdempotencyKey: "previous-generation", ClaimActor: "BlueLake/ntm-previous",
+			DispatchState: assignment.DispatchSent, DispatchReceiptID: "previous-receipt", PendingCompletionEventID: pendingEvent,
+			ReservationRequired: true, ReservationState: assignment.ReservationReserved, ReservationCompleted: true,
+			ReservationAgent: "BlueLake", ReservationTarget: f.pane.ID, ReservationRequested: []string{"internal/gateway/limit.go"},
+			ReservedPaths: []string{"internal/gateway/limit.go"}, ReservationIDs: []int{701}, ReservationExpiresAt: &expires,
+		}
+		if err := store.Save(); err != nil {
+			t.Fatal(err)
+		}
+		return f, am
+	}
+
+	t.Run("leftover leases released before the next generation", func(t *testing.T) {
+		f, am := seed(t, "")
+		out, err := f.execute(t, beadID, true)
+		if err == nil || len(out.Errors) == 0 {
+			t.Fatalf("err=%v errors=%v, want the fixture's refused dispatch", err, out.Errors)
+		}
+		if strings.Contains(out.Errors[0], "before starting a new generation") || !strings.Contains(out.Errors[0], "pane became busy") {
+			t.Fatalf("next generation did not reach dispatch: %v", out.Errors)
+		}
+		am.mu.Lock()
+		defer am.mu.Unlock()
+		if _, held := am.active[701]; held || len(am.releasedIDs) == 0 || am.releasedIDs[0] != 701 {
+			t.Fatalf("leftover lease 701 not released first: active=%v released=%v", am.active, am.releasedIDs)
+		}
+	})
+
+	t.Run("unacknowledged completion event keeps its barrier", func(t *testing.T) {
+		f, am := seed(t, "completion-event-1")
+		out, err := f.execute(t, beadID, true)
+		if err == nil || len(out.Errors) == 0 || !strings.Contains(out.Errors[0], "completion-event-1") {
+			t.Fatalf("err=%v errors=%v, want the pending completion event named", err, out.Errors)
+		}
+		store, loadErr := assignment.LoadStoreStrict(f.session)
+		if loadErr != nil {
+			t.Fatal(loadErr)
+		}
+		if row := store.Get(beadID); row == nil || row.IdempotencyKey != "previous-generation" || len(row.ReservationIDs) != 1 {
+			t.Fatalf("previous generation changed before its event was acknowledged: %+v", row)
+		}
+		am.mu.Lock()
+		defer am.mu.Unlock()
+		if len(am.releasedIDs) != 0 {
+			t.Fatalf("released leases of an unacknowledged generation: %v", am.releasedIDs)
+		}
+	})
+}
+
+// TestAssignWatchSkipsParentWithOpenChildren covers ntm#414 for `ntm assign`
+// and `assign --watch`: plan-time triage lists a parent task and its child as
+// ready, so the planner may pick the parent. The live read must refuse it
+// before any claim, and the watch must then offer the pane to the child.
+func TestAssignWatchSkipsParentWithOpenChildren(t *testing.T) {
+	f := newUndeliveredAssignFixture(t, nil)
+	const parent, child = "ntm-414", "ntm-414.1"
+	getBeadAssignmentDetailsForAssignment = func(_ context.Context, _ string, beadID string) (*bv.BeadAssignmentDetails, error) {
+		details := &bv.BeadAssignmentDetails{ID: beadID, Title: "Track B", IssueType: "task", Status: "open"}
+		if beadID == parent {
+			details.OpenChildren = []string{child}
+		} else {
+			details.Title = "Track B slice 1"
+		}
+		return details, nil
+	}
+	previousRecommendations, previousCycles := getActionableRecommendationsForAssign, checkAssignCycles
+	t.Cleanup(func() {
+		getActionableRecommendationsForAssign, checkAssignCycles = previousRecommendations, previousCycles
+	})
+	getActionableRecommendationsForAssign = func(context.Context, string, int) ([]bv.TriageRecommendation, error) {
+		return []bv.TriageRecommendation{
+			{ID: parent, Title: "Track B", Type: "task", Status: "open", Priority: 0, Score: 0.9},
+			{ID: child, Title: "Track B slice 1", Type: "task", Status: "open", Priority: 2, Score: 0.3},
+		}, nil
+	}
+	checkAssignCycles = func(context.Context, string, bool) ([][]string, error) { return nil, nil }
+	opts := &AssignCommandOptions{
+		Session: f.session, ProjectDir: f.projectDir, Template: "impl", Quiet: true, Auto: true,
+		Timeout: 10 * time.Second, NoCASS: true, policyProject: f.projectDir,
+		beadDeferrals: newAssignBeadDeferrals(),
+	}
+	plan := func(scan string) *AssignOutputEnhanced {
+		t.Helper()
+		out, err := getAssignOutputEnhanced(t.Context(), opts)
+		if err != nil || len(out.Assignments) != 1 {
+			t.Fatalf("%s scan: plan=%+v err=%v, want one assignment", scan, out, err)
+		}
+		return out
+	}
+
+	first := plan("first")
+	if first.Assignments[0].BeadID != parent {
+		t.Fatalf("first scan planned %s, want the top-ranked parent", first.Assignments[0].BeadID)
+	}
+	if err := executeAssignmentsEnhanced(t.Context(), f.session, first, opts); err == nil ||
+		len(first.Errors) == 0 || !strings.Contains(first.Errors[0], "parent_with_open_children") {
+		t.Fatalf("err=%v errors=%v, want the parent refused by live validation", err, first.Errors)
+	}
+	f.mu.Lock()
+	claimed := append([]string(nil), f.claimed...)
+	f.mu.Unlock()
+	if len(claimed) != 0 {
+		t.Fatalf("parent with open children was claimed: %v", claimed)
+	}
+
+	if second := plan("second"); second.Assignments[0].BeadID != child {
+		t.Fatalf("second scan planned %s, want the child %s", second.Assignments[0].BeadID, child)
+	}
+}
+
+// TestAssignWatchSetsAsideBeadWithoutReservablePaths covers ntm#408: with
+// reservations on, a top-ranked bead whose title and description name no file
+// is refused at execution. The watch must then plan the idle pane for the next
+// ready bead instead of offering it the same refused bead on every scan.
+func TestAssignWatchSetsAsideBeadWithoutReservablePaths(t *testing.T) {
+	f := newUndeliveredAssignFixture(t, nil)
+	am := newPartialGrantAgentMail(t)
+	t.Setenv("AGENT_MAIL_URL", am.server.URL+"/mcp/")
+	const pathless, listed = "ntm-408-pathless", "ntm-408-listed"
+	getBeadAssignmentDetailsForAssignment = func(_ context.Context, _ string, beadID string) (*bv.BeadAssignmentDetails, error) {
+		details := &bv.BeadAssignmentDetails{ID: beadID, IssueType: "task", Status: "open"}
+		if beadID == pathless {
+			details.Title, details.Description = "Decide the retry policy", "Pick a retry policy for the gateway and write it down."
+		} else {
+			details.Title, details.Description = "Fix the limiter", "Edit `internal/gateway/limit.go`."
+		}
+		return details, nil
+	}
+	previousRecommendations, previousCycles := getActionableRecommendationsForAssign, checkAssignCycles
+	t.Cleanup(func() {
+		getActionableRecommendationsForAssign, checkAssignCycles = previousRecommendations, previousCycles
+	})
+	getActionableRecommendationsForAssign = func(context.Context, string, int) ([]bv.TriageRecommendation, error) {
+		return []bv.TriageRecommendation{
+			{ID: pathless, Title: "Decide the retry policy", Type: "task", Status: "open", Priority: 0, Score: 0.9},
+			{ID: listed, Title: "Fix the limiter", Type: "task", Status: "open", Priority: 2, Score: 0.3},
+		}, nil
+	}
+	checkAssignCycles = func(context.Context, string, bool) ([][]string, error) { return nil, nil }
+
+	// The watch keeps one AssignCommandOptions, and so one deferral set, for
+	// all of its scans.
+	opts := &AssignCommandOptions{
+		Session: f.session, ProjectDir: f.projectDir, Template: "impl", Quiet: true, Auto: true,
+		Timeout: 10 * time.Second, ReserveFiles: true, NoCASS: true, policyProject: f.projectDir,
+		beadDeferrals: newAssignBeadDeferrals(),
+	}
+	plan := func(scan string) *AssignOutputEnhanced {
+		t.Helper()
+		out, err := getAssignOutputEnhanced(t.Context(), opts)
+		if err != nil {
+			t.Fatalf("%s scan: plan: %v", scan, err)
+		}
+		if len(out.Assignments) != 1 || out.Assignments[0].PaneID != f.pane.ID {
+			t.Fatalf("%s scan: assignments = %+v, want one bead on pane %s", scan, out.Assignments, f.pane.ID)
+		}
+		return out
+	}
+
+	first := plan("first")
+	if first.Assignments[0].BeadID != pathless {
+		t.Fatalf("first scan planned %s, want the top-ranked %s", first.Assignments[0].BeadID, pathless)
+	}
+	if err := executeAssignmentsEnhanced(t.Context(), f.session, first, opts); err == nil ||
+		len(first.Errors) == 0 || !strings.Contains(first.Errors[0], "no file paths to reserve") {
+		t.Fatalf("err=%v errors=%v, want the pathless bead refused", err, first.Errors)
+	}
+
+	second := plan("second")
+	if second.Assignments[0].BeadID != listed {
+		t.Fatalf("second scan planned %s again; want the idle pane offered to %s", second.Assignments[0].BeadID, listed)
+	}
+	setAside := false
+	for _, skipped := range second.Skipped {
+		if skipped.BeadID == pathless && skipped.Reason == SkipReasonNoReservablePaths {
+			setAside = true
+		}
+	}
+	if !setAside {
+		t.Fatalf("second scan skipped = %+v, want %s reported as %s", second.Skipped, pathless, SkipReasonNoReservablePaths)
+	}
+
+	// After the back-off the bead is considered again, so a description fixed
+	// in the meantime is picked up.
+	opts.beadDeferrals.deferBead(pathless, SkipReasonNoReservablePaths, time.Now(), -time.Second)
+	if third := plan("post-deferral"); third.Assignments[0].BeadID != pathless {
+		t.Fatalf("post-deferral scan planned %s, want %s considered again", third.Assignments[0].BeadID, pathless)
+	}
 }

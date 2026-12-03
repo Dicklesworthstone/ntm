@@ -976,6 +976,9 @@ func runContextStatus(ctx context.Context, opts contextStatusOptions, deps conte
 		}
 
 		monitor.RegisterAgentWithTranscript(monitorKey, pane.ID, model, agentType, session, transcriptPath)
+		if transcriptUsage != nil && transcriptUsage.ContextWindow > 0 {
+			monitor.SetContextWindow(monitorKey, int64(transcriptUsage.ContextWindow))
+		}
 
 		var captured string
 		if deps.capture != nil && pane.ID != "" {

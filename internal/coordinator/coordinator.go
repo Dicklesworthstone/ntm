@@ -491,17 +491,25 @@ func (c *SessionCoordinator) Observe(ctx context.Context) error {
 // unrelated cleanup. This entry point never starts background coordination,
 // sends digests or nudges, rotates agents, or admits new work.
 func (c *SessionCoordinator) MaintainAssignments(ctx context.Context) error {
+	observationErr, maintenanceErr := c.observeAndMaintainAssignments(ctx)
+	return errors.Join(observationErr, maintenanceErr)
+}
+
+// observeAndMaintainAssignments keeps observation failures distinct from lease
+// maintenance failures. A failed lease must hold new work admission, but it
+// does not invalidate a fresh pane observation used to deliver an inbox nudge.
+func (c *SessionCoordinator) observeAndMaintainAssignments(ctx context.Context) (error, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return err, nil
 	}
 	observationErr := c.Observe(ctx)
 	if err := ctx.Err(); err != nil {
-		return errors.Join(observationErr, err)
+		return errors.Join(observationErr, err), nil
 	}
-	return errors.Join(observationErr, c.maintainAssignments(ctx))
+	return observationErr, c.maintainAssignments(ctx)
 }
 
 // RunCycle refreshes the canonical session observation, maintains existing
@@ -513,12 +521,19 @@ func (c *SessionCoordinator) RunCycle(ctx context.Context) ([]AssignmentResult, 
 	// Protect existing work before potentially slow agent recovery and before
 	// admitting new work. Degraded observation still permits independently
 	// authorized maintenance, but blocks the other automatic actions below.
-	if err := c.MaintainAssignments(ctx); err != nil {
-		return nil, err
+	observationErr, maintenanceErr := c.observeAndMaintainAssignments(ctx)
+	if err := errors.Join(observationErr, ctx.Err()); err != nil {
+		return nil, errors.Join(err, maintenanceErr)
 	}
+	// Assignment mail may already have been delivered before a lease became
+	// unverifiable. Keep its independently gated inbox notification alive so
+	// one failing ledger row cannot silence the whole session (ntm#418).
 	c.maybeCheckMailNudge(ctx)
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, errors.Join(maintenanceErr, err)
+	}
+	if maintenanceErr != nil {
+		return nil, maintenanceErr
 	}
 	c.maybeCheckContextRotation(ctx)
 	if err := ctx.Err(); err != nil {

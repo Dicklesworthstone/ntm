@@ -108,6 +108,7 @@ Examples:
 func newCheckpointSaveCmd() *cobra.Command {
 	var description string
 	var scrollbackLines int
+	var noScrollback bool
 	var noGit bool
 	var includeUntracked bool
 
@@ -118,15 +119,20 @@ func newCheckpointSaveCmd() *cobra.Command {
 
 The checkpoint includes:
 - All pane configurations (titles, agent types, commands)
-- Pane scrollback buffers (configurable depth)
+- Pane scrollback buffers (configurable depth; none with --no-scrollback)
 - Git repository state (branch, commit, dirty status)
 - Binary-capable diff patch of tracked changes (optional)
 - Non-ignored untracked files when --include-untracked is specified
+
+--no-scrollback (or --scrollback=0) saves no terminal contents at all, not
+even the visible screen: the checkpoint keeps the layout and restores the
+panes without scrollback to inject.
 
 Examples:
   ntm checkpoint save myproject
   ntm checkpoint save myproject -m "Before major refactor"
   ntm checkpoint save myproject --scrollback=500
+  ntm checkpoint save myproject --no-scrollback --no-git
   ntm checkpoint save myproject --include-untracked
   ntm checkpoint save myproject --no-git`,
 		Args: cobra.ExactArgs(1),
@@ -134,6 +140,13 @@ Examples:
 			if includeUntracked && noGit {
 				return fmt.Errorf("--include-untracked cannot be combined with --no-git")
 			}
+			if scrollbackLines < 0 {
+				return fmt.Errorf("--scrollback must be >= 0")
+			}
+			if noScrollback && cmd.Flags().Changed("scrollback") && scrollbackLines > 0 {
+				return fmt.Errorf("--no-scrollback cannot be combined with --scrollback=%d", scrollbackLines)
+			}
+			captureScrollback := !noScrollback && scrollbackLines > 0
 			session, err := resolveCheckpointLiveSessionArg(args[0], cmd.OutOrStdout())
 			if err != nil {
 				return err
@@ -147,6 +160,7 @@ Examples:
 			// Build options
 			opts := []checkpoint.CheckpointOption{
 				checkpoint.WithScrollbackLines(scrollbackLines),
+				checkpoint.WithScrollbackCapture(captureScrollback),
 				checkpoint.WithGitCapture(!noGit),
 				checkpoint.WithUntrackedCapture(includeUntracked),
 			}
@@ -167,6 +181,7 @@ Examples:
 					"created_at":         cp.CreatedAt,
 					"description":        cp.Description,
 					"pane_count":         cp.PaneCount,
+					"scrollback_saved":   captureScrollback,
 					"working_dir":        cp.WorkingDir,
 					"working_dir_error":  cp.WorkingDirError,
 					"has_git":            cp.Git.HasState(),
@@ -183,6 +198,9 @@ Examples:
 			fmt.Printf("%s\u2713%s Checkpoint created: %s\n", colorize(t.Success), "\033[0m", cp.ID)
 			fmt.Printf("  Session: %s\n", session)
 			fmt.Printf("  Panes: %d\n", cp.PaneCount)
+			if !captureScrollback {
+				fmt.Println("  Terminal contents: not saved")
+			}
 			if cp.Git.Commit != "" {
 				commitPreview := cp.Git.Commit
 				if len(commitPreview) > 8 {
@@ -216,7 +234,8 @@ Examples:
 	}
 
 	cmd.Flags().StringVarP(&description, "message", "m", "", "checkpoint description")
-	cmd.Flags().IntVar(&scrollbackLines, "scrollback", 1000, "lines of scrollback to capture per pane")
+	cmd.Flags().IntVar(&scrollbackLines, "scrollback", 1000, "lines of scrollback to capture per pane (0 = no terminal contents)")
+	cmd.Flags().BoolVar(&noScrollback, "no-scrollback", false, "save no terminal contents (layout only)")
 	cmd.Flags().BoolVar(&noGit, "no-git", false, "skip capturing git state")
 	cmd.Flags().BoolVar(&includeUntracked, "include-untracked", false, "capture non-ignored untracked files in the git patch (may contain sensitive data)")
 

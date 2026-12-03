@@ -19,6 +19,7 @@ import (
 
 	"github.com/Dicklesworthstone/ntm/internal/agent"
 	"github.com/Dicklesworthstone/ntm/internal/process"
+	"github.com/Dicklesworthstone/ntm/internal/resilience"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 	"github.com/Dicklesworthstone/ntm/tests/testutil"
 )
@@ -1268,5 +1269,64 @@ func TestPiGrokOpencodeRoutingParity(t *testing.T) {
 	counts.Increment(agent.AgentTypePi)
 	if counts.Pi != 1 || counts.Total() != 1 || counts.CountFor(agent.AgentTypePi) != 1 || counts.Summary() != "pi:1" {
 		t.Fatalf("AdoptedAgentCounts pi tracking broken: %+v summary=%q", counts, counts.Summary())
+	}
+}
+
+// GitHub #398: --robot-kill-pane tells a resident session monitor that the
+// removal was deliberate, so the monitor retires the pane instead of reporting
+// "Pane no longer exists" as a crash. Sibling restart records stay put.
+func TestGetKillPaneRecordsDeliberateRemovalForMonitor(t *testing.T) {
+	testutil.RequireTmuxThrottled(t)
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	session := fmt.Sprintf("ntm-kill-receipt-%d", time.Now().UnixNano())
+	dir := t.TempDir()
+	if err := tmux.CreateSessionContext(ctx, session, dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := tmux.KillSession(session); err != nil {
+			t.Errorf("kill fixture session: %v", err)
+		}
+	})
+	removed, err := tmux.DefaultClient.SplitWindowContext(ctx, session, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	panes, err := tmux.GetPanesContext(ctx, session)
+	if err != nil || len(panes) != 2 {
+		t.Fatalf("fixture panes = %+v, %v", panes, err)
+	}
+	kept := panes[0].ID
+	if kept == removed {
+		kept = panes[1].ID
+	}
+	if err := tmux.SetPaneAgentIdentityContext(ctx, removed, session+"__cod_1", tmux.AgentCodex); err != nil {
+		t.Fatal(err)
+	}
+	if err := resilience.SaveManifest(&resilience.SpawnManifest{
+		Session: session, ProjectDir: dir,
+		Agents: []resilience.AgentConfig{
+			{PaneID: kept, PaneIndex: 0, Type: "cod", Command: "codex"},
+			{PaneID: removed, PaneIndex: 1, Type: "cod", Command: "codex"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := GetKillPane(ctx, KillPaneOptions{Session: session, Panes: []string{removed}})
+	if err != nil || out == nil || !out.Success || len(out.Removed) != 1 || out.Removed[0].Target != removed {
+		t.Fatalf("GetKillPane = %+v, %v", out, err)
+	}
+	manifest, err := resilience.LoadManifest(session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := manifest.PaneRemovals[removed]; !ok {
+		t.Fatalf("no removal receipt for %s: %+v", removed, manifest.PaneRemovals)
+	}
+	if len(manifest.Agents) != 1 || manifest.Agents[0].PaneID != kept {
+		t.Fatalf("manifest agents = %+v, want only the surviving pane %s", manifest.Agents, kept)
 	}
 }

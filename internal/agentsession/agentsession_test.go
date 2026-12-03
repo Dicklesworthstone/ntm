@@ -1,6 +1,7 @@
 package agentsession
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"os"
@@ -1520,22 +1521,58 @@ func TestDiscoverOmpNativeStore(t *testing.T) {
 
 // startFakeClaude runs a real process whose argv names it claude, so process
 // tree discovery and /proc start times are exercised for real.
+// recordedClaudeProcStart returns the procStart Claude Code would write for a
+// live process, read independently of the code under test: field 22 of
+// /proc/<pid>/stat on Linux, and `ps -o lstart=` in UTC with the C locale on
+// macOS, which is what Claude Code records there.
+func recordedClaudeProcStart(t *testing.T, pid int) string {
+	t.Helper()
+	switch runtime.GOOS {
+	case "linux":
+		data, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+		if err != nil {
+			t.Fatal(err)
+		}
+		fields := strings.Fields(string(data[bytes.LastIndexByte(data, ')')+1:]))
+		return fields[19]
+	case "darwin":
+		cmd := exec.Command("ps", "-o", "lstart=", "-p", strconv.Itoa(pid))
+		cmd.Env = append(os.Environ(), "TZ=UTC", "LC_ALL=C")
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("ps lstart: %v", err)
+		}
+		return strings.TrimSpace(string(out))
+	default:
+		t.Skip("Claude session records carry a verifiable start time only on Linux and macOS")
+		return ""
+	}
+}
+
 func startFakeClaude(t *testing.T) int {
 	t.Helper()
-	if runtime.GOOS != "linux" {
-		t.Skip("Claude session records are verified against /proc start times")
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("Claude session records are verified against process start times on Linux and macOS")
 	}
 	sleepPath, err := exec.LookPath("sleep")
 	if err != nil {
 		t.Skip("sleep unavailable")
 	}
-	data, err := os.ReadFile(sleepPath)
-	if err != nil {
-		t.Fatal(err)
-	}
 	claude := filepath.Join(t.TempDir(), "claude")
-	if err := os.WriteFile(claude, data, 0o755); err != nil {
-		t.Fatal(err)
+	if runtime.GOOS == "darwin" {
+		// macOS kills a copied Apple platform binary on exec; a symlink runs the
+		// signed original while argv[0] still names claude.
+		if err := os.Symlink(sleepPath, claude); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		data, err := os.ReadFile(sleepPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(claude, data, 0o755); err != nil {
+			t.Fatal(err)
+		}
 	}
 	cmd := exec.Command(claude, "60")
 	if err := cmd.Start(); err != nil {
@@ -1566,10 +1603,7 @@ func writeClaudeSessionRecord(t *testing.T, home string, pid int, sessionID, cwd
 // transcript in the directory belongs to whichever pane wrote last.
 func TestClaudeProcessSessionBindsThroughTheSessionRecord(t *testing.T) {
 	pid := startFakeClaude(t)
-	start, ok := linuxProcessStartTicks(pid)
-	if !ok {
-		t.Fatal("no /proc start time for a live process")
-	}
+	start := recordedClaudeProcStart(t, pid)
 	home, cwd := t.TempDir(), "/data/projects/demo"
 	const mine, newer = "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"
 	projDir := filepath.Join(home, ".claude", "projects", encodeClaudeProjectDir(cwd))
@@ -1596,10 +1630,7 @@ func TestClaudeProcessSessionBindsThroughTheSessionRecord(t *testing.T) {
 
 func TestClaudeProcessSessionRejectsRecordsItCannotTrust(t *testing.T) {
 	pid := startFakeClaude(t)
-	start, ok := linuxProcessStartTicks(pid)
-	if !ok {
-		t.Fatal("no /proc start time for a live process")
-	}
+	start := recordedClaudeProcStart(t, pid)
 	const id = "11111111-1111-4111-8111-111111111111"
 	for name, write := range map[string]func(home string){
 		// A record left by an earlier process that had this PID.

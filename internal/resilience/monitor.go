@@ -409,6 +409,29 @@ func observedPaneReplacement(manifest *SpawnManifest, previous *AgentState, pane
 	return provider != "" && agent.AgentType(current.Type).Canonical() == provider && agent.AgentType(observed.AgentType).Canonical() == provider
 }
 
+// observedPaneRemoval reports whether ntm removed the missing pane on purpose
+// (#398). The receipt must belong to the current manifest and tmux server
+// incarnation, and the pane must not have a restart record again; anything
+// else keeps the crash report.
+func observedPaneRemoval(manifest *SpawnManifest, previous *AgentState, sessionIdentity string) bool {
+	if manifest == nil || previous == nil {
+		return false
+	}
+	receipt, ok := manifest.PaneRemovals[previous.PaneID]
+	if !ok {
+		return false
+	}
+	if receipt.SessionIdentity != manifest.SessionIdentity || (receipt.SessionIdentity != "" && receipt.SessionIdentity != sessionIdentity) {
+		return false
+	}
+	for i := range manifest.Agents {
+		if manifest.Agents[i].PaneID == previous.PaneID {
+			return false
+		}
+	}
+	return true
+}
+
 // checkHealth performs a health check on all monitored agents
 func (m *Monitor) checkHealth(ctx context.Context) {
 	// Snapshot hooks under lock for thread-safe access
@@ -433,7 +456,7 @@ func (m *Monitor) checkHealth(ctx context.Context) {
 	// transfer during the health scan, after the earlier reconciliation.
 	manifest, _ := LoadManifest(session)
 	var sessionIdentity string
-	if manifest != nil && len(manifest.PaneReplacements) > 0 && manifest.SessionIdentity != "" {
+	if manifest != nil && (len(manifest.PaneReplacements) > 0 || len(manifest.PaneRemovals) > 0) && manifest.SessionIdentity != "" {
 		if identity, err := identityFn(ctx, session); err == nil {
 			sessionIdentity = identity
 		}
@@ -470,13 +493,18 @@ func (m *Monitor) checkHealth(ctx context.Context) {
 		agentHealth, exists := healthByPaneID[paneID]
 
 		if !exists {
-			if observedPaneReplacement(manifest, agentState, healthByPaneID, sessionIdentity) {
+			replaced := observedPaneReplacement(manifest, agentState, healthByPaneID, sessionIdentity)
+			if replaced || observedPaneRemoval(manifest, agentState, sessionIdentity) {
 				delete(m.agents, paneID)
 				if m.retired == nil {
 					m.retired = make(map[string]struct{})
 				}
 				m.retired[paneID] = struct{}{}
-				log.Printf("[resilience] Retired intentionally replaced pane %s", paneID)
+				if replaced {
+					log.Printf("[resilience] Retired intentionally replaced pane %s", paneID)
+				} else {
+					log.Printf("[resilience] Retired intentionally removed pane %s", paneID)
+				}
 				continue
 			}
 			// A successful health check includes every topology row, even

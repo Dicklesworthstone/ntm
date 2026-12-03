@@ -503,8 +503,42 @@ func piLiveChromePresent(output string, agentType AgentType) bool {
 	return false
 }
 
+// providerServingRateLimit decides a Claude or Codex rate limit from the
+// current frame when that frame shows the provider still serving the pane
+// (#398): a live turn, or a finished turn waiting on its own background job.
+// Diffs, test output and prose above such a frame routinely quote "rate
+// limit" text, so only an explicit provider banner row in the live window
+// counts. A live Claude turn speaks for itself, as the shared live-banner
+// detector assumes. Codex can print a usage-limit banner directly above a
+// "Working" row it has not cleared yet, so that banner stays blocking. decided
+// is false for every other frame, which keeps the broader idle-screen patterns.
+func providerServingRateLimit(output string, agentType AgentType) (limited, decided bool) {
+	var serving bool
+	var liveLines int
+	switch agentType {
+	case AgentTypeClaudeCode:
+		if ClaudeActivelyWorking(output, 0) {
+			return false, true
+		}
+		liveLines = claudeLiveTailLines
+	case AgentTypeCodex:
+		serving = CodexActivelyWorking(output, 0)
+		liveLines = codexLiveTailLines
+	default:
+		return false, false
+	}
+	if !serving && BackgroundJobCount(output, agentType, 0) == 0 {
+		return false, false
+	}
+	live := util.GetLastNLines(trimTrailingBlankLines(stripANSICodes(output)), liveLines)
+	return HasExplicitRateLimitBanner(live), true
+}
+
 func (p *parserImpl) detectRateLimit(output string, agentType AgentType) bool {
 	recentOutput := util.GetLastNLines(trimTrailingBlankLines(output), 50)
+	if limited, decided := providerServingRateLimit(output, agentType); decided {
+		return limited
+	}
 
 	switch agentType {
 	case AgentTypeClaudeCode:

@@ -137,7 +137,9 @@ func (c *Capturer) collectArtifacts(cp *Checkpoint, options checkpointOptions) {
 		MaxSizeMB: options.scrollbackMaxSizeMB,
 		Timeout:   30 * time.Second,
 	}
-	if err := c.captureScrollbackEnhanced(cp, scrollbackConfig); err != nil {
+	if !options.captureScrollback {
+		recordScrollbackNotCaptured(cp)
+	} else if err := c.captureScrollbackEnhanced(cp, scrollbackConfig); err != nil {
 		// Non-fatal, continue
 		slog.Warn("failed to capture some scrollback", "error", err)
 	}

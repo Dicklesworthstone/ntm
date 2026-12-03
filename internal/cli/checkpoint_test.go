@@ -1018,6 +1018,124 @@ func TestCheckpointRestoreCmd_AllowDegradedContextFlag(t *testing.T) {
 	}
 }
 
+// TestCheckpointSaveWithoutTerminalContents covers ntm#406: `checkpoint save
+// --no-scrollback` (or --scrollback=0) must not read or store any terminal
+// contents, not even the visible screen, and the checkpoint must still verify
+// and restore its layout.
+func TestCheckpointSaveWithoutTerminalContents(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
+	for _, flags := range [][]string{{"--no-scrollback"}, {"--scrollback=0"}} {
+		t.Run(flags[0], func(t *testing.T) {
+			resetFlags()
+			t.Cleanup(resetFlags)
+			jsonOutput = true
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			dir := t.TempDir()
+			logPath := filepath.Join(dir, "calls")
+			t.Setenv("NTM_CLI_SAVE_LOG", logPath)
+			t.Setenv("NTM_CLI_SAVE_WORKDIR", t.TempDir())
+			const marker = "SAVE-MARKER-406"
+			// The source session exists and its pane would print the marker if
+			// captured; the restore target does not exist yet.
+			script := `#!/bin/sh
+printf '%s\n' "$*" >> "$NTM_CLI_SAVE_LOG"
+case "$1" in
+  has-session) case "$*" in *nosb-source*) exit 0 ;; *) echo "can't find session" >&2; exit 1 ;; esac ;;
+  list-sessions) printf 'nosb-source_NTM_SEP_1_NTM_SEP_0_NTM_SEP_1700000000\n' ;;
+  display-message)
+    case "$*" in
+      *pane_current_path*) echo "$NTM_CLI_SAVE_WORKDIR" ;;
+      *pane_current_command*) echo bash ;;
+      *pane_id*) echo %7 ;;
+      *window_layout*) echo "b25d,80x24,0,0,7" ;;
+      *) echo "[]" ;;
+    esac ;;
+  list-windows) echo 0 ;;
+  list-panes) echo "%7_NTM_SEP_0_NTM_SEP_nosb-source__user_1_NTM_SEP_bash_NTM_SEP_80_NTM_SEP_24_NTM_SEP_1_NTM_SEP_0_NTM_SEP_0_NTM_SEP_user_NTM_SEP__NTM_SEP__NTM_SEP_0" ;;
+  capture-pane) echo "` + marker + `" ;;
+esac
+`
+			bin := filepath.Join(dir, "tmux")
+			if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("NTM_TMUX_BINARY", bin)
+			old := tmux.DefaultClient
+			tmux.DefaultClient = tmux.NewClient("")
+			t.Cleanup(func() { tmux.DefaultClient = old })
+
+			save := newCheckpointSaveCmd()
+			save.SetOut(io.Discard)
+			save.SetErr(io.Discard)
+			save.SetArgs(append([]string{"nosb-source", "--no-git"}, flags...))
+			out, err := captureStdout(t, save.Execute)
+			if err != nil {
+				t.Fatalf("save: %v; output=%s", err, out)
+			}
+			var saved struct {
+				ID              string `json:"id"`
+				ScrollbackSaved bool   `json:"scrollback_saved"`
+				PaneCount       int    `json:"pane_count"`
+			}
+			if err := json.Unmarshal([]byte(out), &saved); err != nil || saved.ID == "" || saved.ScrollbackSaved || saved.PaneCount != 1 {
+				t.Fatalf("save output = %s (%v), want one pane and scrollback_saved=false", out, err)
+			}
+			if calls, _ := os.ReadFile(logPath); strings.Contains(string(calls), "capture-pane") {
+				t.Fatalf("save read terminal contents:\n%s", calls)
+			}
+			storage := checkpoint.NewStorage()
+			cpDir := storage.CheckpointDir("nosb-source", saved.ID)
+			walkErr := filepath.WalkDir(cpDir, func(path string, entry os.DirEntry, err error) error {
+				if err != nil || entry.IsDir() {
+					return err
+				}
+				data, readErr := os.ReadFile(path)
+				if readErr != nil {
+					return readErr
+				}
+				if strings.Contains(string(data), marker) {
+					t.Errorf("terminal contents stored in %s", path)
+				}
+				return nil
+			})
+			if walkErr != nil {
+				t.Fatal(walkErr)
+			}
+			cp, err := storage.Load("nosb-source", saved.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if pane := cp.Session.Panes[0]; pane.ScrollbackFile != "" || pane.Scrollback == nil || !pane.Scrollback.Skipped || pane.Scrollback.Degraded {
+				t.Fatalf("pane scrollback record = %+v / %+v, want skipped by request, not degraded", pane, pane.Scrollback)
+			}
+
+			verify := newCheckpointVerifyCmd()
+			verify.SetOut(io.Discard)
+			verify.SetErr(io.Discard)
+			verify.SetArgs([]string{"nosb-source", saved.ID})
+			if out, err := captureStdout(t, verify.Execute); err != nil {
+				t.Fatalf("verify: %v; output=%s", err, out)
+			}
+
+			restore := newCheckpointRestoreCmd()
+			restore.SetOut(io.Discard)
+			restore.SetErr(io.Discard)
+			restore.SetArgs([]string{"nosb-source", saved.ID, "--as", "nosb-copy", "--skip-git-check"})
+			restoreOut, err := captureStdout(t, restore.Execute)
+			if err != nil {
+				t.Fatalf("restore: %v; output=%s", err, restoreOut)
+			}
+			var restored map[string]interface{}
+			if err := json.Unmarshal([]byte(restoreOut), &restored); err != nil || restored["success"] != true || restored["panes_restored"] != float64(1) {
+				t.Fatalf("restore output = %s (%v), want one pane restored", restoreOut, err)
+			}
+		})
+	}
+}
+
 func TestCheckpointListCmd_Flat(t *testing.T) {
 	resetFlags()
 	t.Cleanup(resetFlags)

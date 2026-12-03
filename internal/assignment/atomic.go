@@ -1738,6 +1738,13 @@ func assignmentHasReservationHandles(a *Assignment) bool {
 	return a != nil && (len(a.ReservationIDs) > 0 || len(a.ReservedPaths) > 0)
 }
 
+// HasUnresolvedReservation reports whether the assignment still holds lease
+// handles or a reservation outcome that has not been confirmed released. A
+// terminal generation in this state blocks the bead's next generation.
+func (a *Assignment) HasUnresolvedReservation() bool {
+	return assignmentHasUnresolvedReservation(a)
+}
+
 func assignmentHasUnresolvedReservation(a *Assignment) bool {
 	if a == nil {
 		return false

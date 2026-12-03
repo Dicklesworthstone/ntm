@@ -9,6 +9,7 @@
 package e2e
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -149,10 +150,24 @@ func (s *DepTestSuite) InitDependencyChain() error {
 	return nil
 }
 
-func (s *DepTestSuite) createBead(title string) (string, error) {
-	out, err := exec.Command("br", "create", title, "-t", "task", "-p", "1", "--json").CombinedOutput()
+// brStdout runs br in the current directory and returns its stdout only. br
+// writes diagnostics (for example storage-engine WARN lines) to stderr, and
+// they must not reach the JSON parsers; stderr is reported on failure.
+func brStdout(args ...string) ([]byte, error) {
+	cmd := exec.Command("br", args...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
 	if err != nil {
-		return "", fmt.Errorf("br create failed: %w, output: %s", err, string(out))
+		return out, fmt.Errorf("br %s: %w, stdout: %s, stderr: %s", strings.Join(args, " "), err, out, strings.TrimSpace(stderr.String()))
+	}
+	return out, nil
+}
+
+func (s *DepTestSuite) createBead(title string) (string, error) {
+	out, err := brStdout("create", title, "-t", "task", "-p", "1", "--json")
+	if err != nil {
+		return "", fmt.Errorf("br create failed: %w", err)
 	}
 
 	var result []map[string]interface{}
@@ -185,9 +200,9 @@ func (s *DepTestSuite) addDep(bead, blockedBy string) error {
 }
 
 func (s *DepTestSuite) getReadyBeads() ([]string, error) {
-	out, err := exec.Command("br", "ready", "--json").CombinedOutput()
+	out, err := brStdout("ready", "--json")
 	if err != nil {
-		return nil, fmt.Errorf("br ready failed: %w, output: %s", err, string(out))
+		return nil, fmt.Errorf("br ready failed: %w", err)
 	}
 
 	var beads []map[string]interface{}

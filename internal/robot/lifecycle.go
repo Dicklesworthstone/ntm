@@ -19,6 +19,7 @@ import (
 
 	"github.com/Dicklesworthstone/ntm/internal/config"
 	"github.com/Dicklesworthstone/ntm/internal/process"
+	"github.com/Dicklesworthstone/ntm/internal/resilience"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
 
@@ -1612,6 +1613,11 @@ func GetKillPane(ctx context.Context, opts KillPaneOptions) (*KillPaneOutput, er
 			output.Failed = append(output.Failed, identity)
 			output.Success = false
 			continue
+		}
+		// Tell a resident monitor this was deliberate, not a crash (#398).
+		if err := resilience.RecordPaneRemovalContext(ctx, session, pane.ID); err != nil {
+			slog.Warn("[robot.kill-pane] could not record the removal for the session monitor",
+				"session", session, "pane", pane.ID, "error", err)
 		}
 		output.Removed = append(output.Removed, identity)
 	}

@@ -6303,3 +6303,68 @@ func TestHandoffRefreshIsIsolatedByProjectAndSession(t *testing.T) {
 	check(b, "")
 	check(a, "A")
 }
+
+// GitHub #395: bv's triage score has time-based terms, so it differs on every
+// collection of an unchanged tracker. Every CLI startup refresh re-announced
+// the same top ready bead, and --robot-attention woke on its own refresh.
+func TestNormalizedAttentionTopRecommendationScoreDriftStaysQuiet(t *testing.T) {
+	t.Parallel()
+	project, dbPath := t.TempDir(), filepath.Join(t.TempDir(), "attention.db")
+	openFeed := func() (*AttentionFeed, *state.Store) {
+		store := openFastRobotStateStore(t, dbPath)
+		feed := NewAttentionFeed(AttentionFeedConfig{JournalSize: 100, RetentionPeriod: time.Hour}, WithAttentionStore(store))
+		t.Cleanup(func() { feed.Stop(); _ = store.Close() })
+		return feed, store
+	}
+	at := time.Now().UTC()
+	signals := func(step time.Duration, score float64, priority int) *adapters.AggregatedSignals {
+		s := normalizedAttentionFixture(at.Add(step), "bd-1", 0)
+		s.Work.Triage.TopRecommendation.Score = score
+		s.Work.Triage.TopRecommendation.Priority = priority
+		return s
+	}
+	feed, store := openFeed()
+	if err := store.UpsertRuntimeSession(&state.RuntimeSession{Name: "proj", ProjectPath: project, HealthStatus: state.HealthStatusHealthy, CollectedAt: at, StaleAfter: at.Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := publishNormalizedAttentionSignals(context.Background(), feed, store, project, signals(0, 0.26167873656949153, 1)); err != nil {
+		t.Fatal(err)
+	}
+	cursor := feed.Stats().NewestCursor
+	if cursor == 0 {
+		t.Fatal("initial top recommendation was not published")
+	}
+
+	// A later CLI process sees the same bead with a slightly different score.
+	restarted, reopened := openFeed()
+	if err := publishNormalizedAttentionSignals(context.Background(), restarted, reopened, project, signals(time.Second, 0.26167891260190185, 1)); err != nil {
+		t.Fatal(err)
+	}
+	if quiet := checkAttentionConditionsWithFeedAndState(restarted, []string{WaitConditionAttention}, cursor, "proj", "operator", nil); quiet == nil || quiet.Met || quiet.NextCursor != cursor {
+		t.Fatalf("score drift on an unchanged top bead woke attention: %+v", quiet)
+	}
+
+	// A material change to the same bead still wakes the loop.
+	if err := publishNormalizedAttentionSignals(context.Background(), restarted, reopened, project, signals(2*time.Second, 0.31, 0)); err != nil {
+		t.Fatal(err)
+	}
+	wake := checkAttentionConditionsWithFeedAndState(restarted, []string{WaitConditionAttention}, cursor, "proj", "operator", nil)
+	if wake == nil || !wake.Met || wake.TriggerEvent == nil || wake.TriggerEvent.Type != EventTypeBeadUpdated {
+		t.Fatalf("priority change of the top bead did not wake attention: %+v", wake)
+	}
+
+	// Operator ack/snooze state uses the same material fingerprint.
+	base := AttentionEvent{Category: EventCategoryBead, Type: EventTypeBeadUpdated,
+		ReasonCode: string(adapters.ReasonWorkReadyTopRecommendation), Summary: "top ready bead bd-1: Ready task",
+		Details: map[string]any{"bead_id": "bd-1", "priority": 1, "score": 0.2616787}}
+	drifted := base
+	drifted.Details = map[string]any{"bead_id": "bd-1", "priority": 1, "score": 0.2616789}
+	if attentionEventFingerprint(base) != attentionEventFingerprint(drifted) {
+		t.Fatal("score drift changed the material fingerprint of the top recommendation")
+	}
+	reprioritized := base
+	reprioritized.Details = map[string]any{"bead_id": "bd-1", "priority": 0, "score": 0.2616787}
+	if attentionEventFingerprint(base) == attentionEventFingerprint(reprioritized) {
+		t.Fatal("a priority change did not change the material fingerprint")
+	}
+}

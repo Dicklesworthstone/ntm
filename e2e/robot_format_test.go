@@ -1326,12 +1326,15 @@ func TestE2EAtomicRestartBeadPolicyAndDurabilityBuiltProcess(t *testing.T) {
 		cmd := exec.CommandContext(ctx, brPath, args...)
 		cmd.Dir = fixture.projectDir
 		cmd.Env = append([]string(nil), fixture.env...)
-		output, commandErr := cmd.CombinedOutput()
+		// Parse stdout only; br diagnostics on stderr are reported on failure.
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		output, commandErr := cmd.Output()
 		if ctx.Err() == context.DeadlineExceeded {
-			t.Fatalf("br %q timed out", args)
+			t.Fatalf("br %q timed out: stderr=%s", args, stderr.String())
 		}
 		if commandErr != nil {
-			t.Fatalf("br %q: %v output=%s", args, commandErr, output)
+			t.Fatalf("br %q: %v stdout=%s stderr=%s", args, commandErr, output, stderr.String())
 		}
 		return output
 	}

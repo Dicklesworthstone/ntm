@@ -11642,12 +11642,16 @@ func (f *atomicAssignmentCLIFixture) mustBRAt(t *testing.T, dir string, args ...
 	cmd := exec.CommandContext(ctx, f.brPath, args...)
 	cmd.Dir = dir
 	cmd.Env = append([]string(nil), f.env...)
-	output, err := cmd.CombinedOutput()
+	// Callers parse bead IDs and JSON from stdout. br's diagnostics (for
+	// example storage-engine WARN lines) go to stderr and must not reach them.
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	output, err := cmd.Output()
 	if ctx.Err() == context.DeadlineExceeded {
-		t.Fatalf("br command timed out: %q", args)
+		t.Fatalf("br command timed out: %q stderr=%s", args, stderr.String())
 	}
 	if err != nil {
-		t.Fatalf("br %q: %v output=%s", args, err, output)
+		t.Fatalf("br %q: %v stdout=%s stderr=%s", args, err, output, stderr.String())
 	}
 	return output
 }
