@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -50,8 +51,14 @@ type PromotionRecord struct {
 	Reason string    `json:"reason"` // "manual", "auto", "reset"
 }
 
-// proficiencyConfigPath returns the path to proficiency.json.
+// proficiencyConfigPath returns the path to proficiency.json. Ordinary
+// commands update it, so it is runtime state: NTM_STATE_DIR moves it out of
+// the config directory together with state.db and its markers (#400). The
+// lookup mirrors state.RuntimeDir, which this package cannot import (cycle).
 func proficiencyConfigPath() string {
+	if dir := ExpandHome(strings.TrimSpace(os.Getenv("NTM_STATE_DIR"))); dir != "" {
+		return filepath.Join(dir, "proficiency.json")
+	}
 	return filepath.Join(filepath.Dir(DefaultPath()), "proficiency.json")
 }
 

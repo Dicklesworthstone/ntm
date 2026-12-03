@@ -1706,9 +1706,10 @@ export NTM_STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/ntm"
 ntm --config=./team/ntm.toml --robot-status
 ```
 
-The runtime database (`state.db`), its SQLite sidecars, and the maintenance
-markers (`state.db.gc` and `.last-cleanup`) use that directory. With the
-variable unset, NTM keeps its existing config-relative database location.
+The runtime database (`state.db`), its SQLite sidecars, the maintenance
+markers (`state.db.gc` and `.last-cleanup`) and the command-usage file
+(`proficiency.json`) use that directory. With the variable unset, NTM keeps its
+existing config-relative locations.
 Choosing an empty directory starts a fresh database. Use the same setting
 for services that share this history.
 

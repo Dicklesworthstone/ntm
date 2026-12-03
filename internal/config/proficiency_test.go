@@ -520,3 +520,36 @@ func TestLoadProficiency_UsesSelectedConfigPath(t *testing.T) {
 		t.Fatalf("legacy XDG proficiency path should remain untouched, stat err = %v", err)
 	}
 }
+
+// GitHub #400: with NTM_STATE_DIR set, ordinary commands must not write
+// proficiency.json beside a config file that lives in a checkout.
+func TestProficiencyFollowsStateDirectory(t *testing.T) {
+	configDir, stateDir := t.TempDir(), filepath.Join(t.TempDir(), "state")
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("NTM_CONFIG", filepath.Join(configDir, "ntm.toml"))
+	t.Setenv("NTM_STATE_DIR", stateDir)
+
+	cfg := DefaultProficiencyConfig()
+	if err := cfg.RecordCommand("status"); err != nil {
+		t.Fatalf("RecordCommand: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(stateDir, "proficiency.json")); err != nil {
+		t.Fatalf("proficiency.json missing from NTM_STATE_DIR: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(configDir, "proficiency.json")); !os.IsNotExist(err) {
+		t.Fatalf("proficiency.json was written beside the config file, stat err = %v", err)
+	}
+	loaded, err := LoadProficiency()
+	if err != nil {
+		t.Fatalf("LoadProficiency: %v", err)
+	}
+	if loaded.UsageStats.UniqueCommands["status"] != 1 {
+		t.Fatalf("LoadProficiency did not read the state-directory file: %+v", loaded.UsageStats)
+	}
+
+	// Without the override the config-relative location is unchanged.
+	t.Setenv("NTM_STATE_DIR", "")
+	if got, want := proficiencyConfigPath(), filepath.Join(configDir, "proficiency.json"); got != want {
+		t.Fatalf("proficiencyConfigPath() without NTM_STATE_DIR = %q, want %q", got, want)
+	}
+}
