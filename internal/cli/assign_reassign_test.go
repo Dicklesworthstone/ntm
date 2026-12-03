@@ -1607,6 +1607,11 @@ func newUndeliveredAssignFixture(t *testing.T, refuseObservation func(call int32
 
 func (f *undeliveredAssignFixture) execute(t *testing.T, beadID string, reserveFiles bool) (*AssignOutputEnhanced, error) {
 	t.Helper()
+	return f.executeContext(t, t.Context(), beadID, reserveFiles)
+}
+
+func (f *undeliveredAssignFixture) executeContext(t *testing.T, ctx context.Context, beadID string, reserveFiles bool) (*AssignOutputEnhanced, error) {
+	t.Helper()
 	out := &AssignOutputEnhanced{Assignments: []AssignmentItem{{
 		BeadID: beadID, BeadTitle: "Tighten the gateway limiter", Pane: f.pane.Index,
 		PaneTarget: assignmentPaneTarget(f.pane), PaneID: f.pane.ID, AgentType: "codex", AgentName: "BlueLake",
@@ -1615,7 +1620,7 @@ func (f *undeliveredAssignFixture) execute(t *testing.T, beadID string, reserveF
 		Session: f.session, ProjectDir: f.projectDir, Template: "impl", Quiet: true,
 		Timeout: 10 * time.Second, NoCASS: true, ReserveFiles: reserveFiles, policyProject: f.projectDir,
 	}
-	return out, executeAssignmentsEnhanced(t.Context(), f.session, out, opts)
+	return out, executeAssignmentsEnhanced(ctx, f.session, out, opts)
 }
 
 // assertReleased checks that a failed assignment left no ledger row, no
@@ -1689,38 +1694,140 @@ func TestExecuteAssignmentsReleasesUndeliveredAssignment(t *testing.T) {
 	})
 }
 
+func TestExecuteAssignmentsCancellationReleasesUndeliveredAssignment(t *testing.T) {
+	cleanupFailure := errors.New("tracker unavailable during cleanup")
+	for _, test := range []struct {
+		name              string
+		cancelDuringClaim bool
+		cleanupErr        error
+	}{
+		{name: "canceled before dispatch"},
+		{name: "claim reply lost on cancellation", cancelDuringClaim: true},
+		{name: "cleanup failure retains barrier", cleanupErr: cleanupFailure},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			type cleanupContextKey struct{}
+			ctx, cancel := context.WithCancel(context.WithValue(t.Context(), cleanupContextKey{}, "assignment-cleanup"))
+			defer cancel()
+			f := newUndeliveredAssignFixture(t, func(call int32) bool {
+				if call == 2 {
+					cancel()
+					return true
+				}
+				return false
+			})
+			if test.cancelDuringClaim {
+				claim := claimBeadForAssignmentWithPolicy
+				claimBeadForAssignmentWithPolicy = func(claimCtx context.Context, projectDir, beadID, actor string, labels []string) (bv.BeadClaimResult, error) {
+					if _, err := claim(claimCtx, projectDir, beadID, actor, labels); err != nil {
+						return bv.BeadClaimResult{}, err
+					}
+					// The tracker accepted the claim, but cancellation hid its reply.
+					cancel()
+					return bv.BeadClaimResult{}, context.Canceled
+				}
+			}
+
+			release := releaseBeadClaimForAssignment
+			releaseCalls := 0
+			releaseBeadClaimForAssignment = func(releaseCtx context.Context, projectDir, beadID, actor string) (bool, error) {
+				releaseCalls++
+				if ctx.Err() == nil || releaseCtx.Err() != nil {
+					t.Fatalf("cleanup inherited canceled context: attempt=%v cleanup=%v", ctx.Err(), releaseCtx.Err())
+				}
+				if releaseCtx.Value(cleanupContextKey{}) != "assignment-cleanup" {
+					t.Fatal("cleanup lost the assignment context values")
+				}
+				deadline, ok := releaseCtx.Deadline()
+				if !ok || time.Until(deadline) <= 0 || time.Until(deadline) > 10*time.Second {
+					t.Fatalf("cleanup has no bounded fresh deadline: deadline=%v ok=%v", deadline, ok)
+				}
+				if test.cleanupErr != nil {
+					return false, test.cleanupErr
+				}
+				return release(releaseCtx, projectDir, beadID, actor)
+			}
+
+			const beadID = "ntm-409-canceled"
+			out, err := f.executeContext(t, ctx, beadID, false)
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("execution error=%v, want cancellation", err)
+			}
+			if releaseCalls != 1 {
+				t.Fatalf("claim release calls=%d, want 1", releaseCalls)
+			}
+			if out.Assignments[0].PromptSent || out.Summary.AssignedCount != 0 {
+				t.Fatalf("canceled unsent assignment reported as delivered: %+v", out)
+			}
+			if test.cleanupErr == nil {
+				f.assertReleased(t, beadID)
+				return
+			}
+			if !errors.Is(err, test.cleanupErr) || len(out.Errors) != 2 || !strings.Contains(out.Errors[1], test.cleanupErr.Error()) {
+				t.Fatalf("cleanup failure hidden by cancellation: err=%v errors=%v", err, out.Errors)
+			}
+			store, loadErr := assignment.LoadStoreStrict(f.session)
+			if loadErr != nil {
+				t.Fatal(loadErr)
+			}
+			kept := store.Get(beadID)
+			if kept == nil || kept.DispatchState != assignment.DispatchPending ||
+				kept.ClearState != assignment.ClearStateLeasesReleased || kept.ClearError == "" {
+				t.Fatalf("failed cleanup lost its durable barrier: %+v", kept)
+			}
+			if f.owners[beadID] != kept.ClaimActor || len(f.released) != 0 {
+				t.Fatalf("failed cleanup released its claim: owners=%v released=%v", f.owners, f.released)
+			}
+		})
+	}
+}
+
 // TestRollbackUndeliveredAssignmentKeepsOutcomeUnknownSends pins the safety
-// boundary of the ntm#409 rollback: a send whose outcome is unknown keeps its
-// barrier, claim and pane, and another generation's row is never touched.
+// boundary of the ntm#409 rollback, including cancellation: only the same
+// generation with explicit pending delivery can release its claim and pane.
 func TestRollbackUndeliveredAssignmentKeepsOutcomeUnknownSends(t *testing.T) {
-	f := newUndeliveredAssignFixture(t, nil)
-	store, err := assignment.LoadStoreStrict(f.session)
-	if err != nil {
-		t.Fatal(err)
-	}
-	now := time.Now().UTC()
-	row := &assignment.Assignment{
-		BeadID: "ntm-409-sending", Pane: f.pane.Index, OccupancyKey: f.pane.ID, DispatchTarget: f.pane.ID,
-		AgentType: "codex", AgentName: "BlueLake", Status: assignment.StatusClaimed, AssignedAt: now,
-		IdempotencyKey: "key-sending", ClaimActor: "BlueLake/ntm-sending", DispatchState: assignment.DispatchSending,
-		DispatchStartedAt: &now,
-	}
-	store.Assignments[row.BeadID] = row
-	if err := store.Save(); err != nil {
-		t.Fatal(err)
-	}
-	f.owners[row.BeadID] = row.ClaimActor
-	for _, key := range []string{"key-sending", "another-generation"} {
-		removed, err := rollbackUndeliveredAssignment(t.Context(), store, f.session, row.BeadID, key, time.Second)
-		if err != nil || removed {
-			t.Fatalf("rollback(%s) = %v, %v; want the outcome-unknown row kept", key, removed, err)
-		}
-	}
-	if kept := store.Get(row.BeadID); kept == nil || kept.DispatchState != assignment.DispatchSending {
-		t.Fatalf("outcome-unknown barrier lost: %+v", kept)
-	}
-	if f.owners[row.BeadID] != row.ClaimActor || len(f.released) != 0 {
-		t.Fatalf("outcome-unknown claim released: owners=%v released=%v", f.owners, f.released)
+	for _, test := range []struct {
+		name     string
+		dispatch assignment.DispatchState
+		key      string
+	}{
+		{name: "outcome unknown", dispatch: assignment.DispatchSending, key: "key-sending"},
+		{name: "delivered", dispatch: assignment.DispatchSent, key: "key-sending"},
+		{name: "missing delivery evidence", key: "key-sending"},
+		{name: "unrecognized delivery evidence", dispatch: "unrecognized", key: "key-sending"},
+		{name: "other generation", dispatch: assignment.DispatchPending, key: "another-generation"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newUndeliveredAssignFixture(t, nil)
+			store, err := assignment.LoadStoreStrict(f.session)
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now().UTC()
+			row := &assignment.Assignment{
+				BeadID: "ntm-409-sending", Pane: f.pane.Index, OccupancyKey: f.pane.ID, DispatchTarget: f.pane.ID,
+				AgentType: "codex", AgentName: "BlueLake", Status: assignment.StatusClaimed, AssignedAt: now,
+				IdempotencyKey: "key-sending", ClaimActor: "BlueLake/ntm-sending", DispatchState: test.dispatch,
+				DispatchStartedAt: &now,
+			}
+			store.Assignments[row.BeadID] = row
+			if err := store.Save(); err != nil {
+				t.Fatal(err)
+			}
+			f.owners[row.BeadID] = row.ClaimActor
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			removed, err := rollbackUndeliveredAssignment(ctx, store, f.session, row.BeadID, test.key, time.Second)
+			if err != nil || removed {
+				t.Fatalf("rollback(%s) = %v, %v; want the protected row kept", test.key, removed, err)
+			}
+			if kept := store.Get(row.BeadID); kept == nil || kept.DispatchState != test.dispatch || kept.ClearState != assignment.ClearStateNone {
+				t.Fatalf("protected dispatch barrier lost: %+v", kept)
+			}
+			if f.owners[row.BeadID] != row.ClaimActor || len(f.released) != 0 {
+				t.Fatalf("protected claim released: owners=%v released=%v", f.owners, f.released)
+			}
+		})
 	}
 }
 

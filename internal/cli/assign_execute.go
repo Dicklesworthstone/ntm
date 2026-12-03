@@ -266,9 +266,6 @@ func executeAssignmentsEnhanced(ctx context.Context, session string, out *Assign
 			ReservationTTL:     time.Hour,
 		})
 		cancel()
-		if err := ctx.Err(); err != nil {
-			return fmt.Errorf("assignment execution canceled while assigning %s: %w", item.BeadID, err)
-		}
 		if assignErr != nil {
 			out.Errors = append(out.Errors, fmt.Sprintf("%s: atomic assignment: %v", item.BeadID, assignErr))
 			if !opts.Quiet {
@@ -284,6 +281,12 @@ func executeAssignmentsEnhanced(ctx context.Context, session string, out *Assign
 				fmt.Printf("  Released %s and pane %s: nothing was delivered\n", item.BeadID, item.PaneTarget)
 			}
 			failCount++
+			if err := ctx.Err(); err != nil {
+				return errors.Join(
+					fmt.Errorf("assignment execution canceled while assigning %s: %w", item.BeadID, err),
+					assignErr, rollbackErr,
+				)
+			}
 			continue
 		}
 		if len(atomicResult.Lease.Granted) > 0 {
@@ -305,6 +308,10 @@ func executeAssignmentsEnhanced(ctx context.Context, session string, out *Assign
 		successCount++
 		out.Summary.AssignedCount = successCount
 
+		// Cancellation after a successful send must still report the delivery.
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("assignment execution canceled while assigning %s: %w", item.BeadID, err)
+		}
 		if !atomicResult.Replayed {
 			bestEffortStampBeadLabel(projectDir, item.BeadID, session, pn.WindowIndex, pn.Index)
 		}
@@ -354,9 +361,11 @@ func deferRefusedBead(opts *AssignCommandOptions, item *AssignmentItem, reason s
 // are released and the ledger row removed, the same way `ntm assign --clear`
 // does it, and the next scan can plan both again (ntm#409).
 //
-// A send whose outcome is unknown (DispatchSending) or that was delivered is
-// never rolled back, and neither is any other generation of the bead. It
-// returns true when the row was removed.
+// Only an explicit DispatchPending state authorizes rollback. A send whose
+// outcome is unknown, was delivered, or lacks a recognized state is retained,
+// as is any other generation of the bead. Compensation has its own bounded
+// context so cancellation of the failed attempt cannot strand its claim.
+// It returns true when the row was removed.
 func rollbackUndeliveredAssignment(ctx context.Context, store *assignment.AssignmentStore, session, beadID, idempotencyKey string, timeout time.Duration) (bool, error) {
 	if store == nil || strings.TrimSpace(idempotencyKey) == "" {
 		return false, nil
@@ -368,13 +377,13 @@ func rollbackUndeliveredAssignment(ctx context.Context, store *assignment.Assign
 	if recorded == nil || recorded.IdempotencyKey != idempotencyKey || recorded.ClearState != assignment.ClearStateNone {
 		return false, nil
 	}
-	if recorded.DispatchState == assignment.DispatchSending || recorded.DispatchState == assignment.DispatchSent {
+	if recorded.DispatchState != assignment.DispatchPending {
 		return false, nil
 	}
 	if recorded.Status != assignment.StatusClaiming && recorded.Status != assignment.StatusClaimed {
 		return false, nil
 	}
-	rollbackCtx, cancel := context.WithTimeout(ctx, resolveAssignTimeout(timeout))
+	rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), resolveAssignTimeout(timeout))
 	defer cancel()
 	if _, err := clearStoredAssignmentWithOptions(rollbackCtx, store, session, recorded, assignmentClearOptions{
 		expected: []assignment.AssignmentStatus{assignment.StatusClaiming, assignment.StatusClaimed},
