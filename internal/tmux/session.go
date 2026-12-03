@@ -1005,6 +1005,14 @@ func shellArgvLooksInteractive(argv []string) bool {
 // foreground group, only descendants proven to be in another group can be
 // ignored. Same-group children (job control disabled), unreadable metadata,
 // and an incomplete bounded traversal retain the busy classification.
+//
+// A descendant proven to lead or belong to another process group is a
+// background job, and its whole subtree is skipped: its children inherit that
+// group, and the caller has already proven that the terminal's foreground
+// group is the shell's own. Walking into the job would only let the depth and
+// process-count bounds report a deep or busy background agent (node wrappers,
+// tool and MCP children) as foreground work, which is how a suspended-then-
+// backgrounded agent still received prompts typed into its shell (#390).
 func shellHasLiveDescendant(pid, maxDepth, foregroundGroup int) bool {
 	if pid <= 0 {
 		return false
@@ -1041,6 +1049,7 @@ func shellHasLiveDescendant(pid, maxDepth, foregroundGroup int) bool {
 					if !ok || group == foregroundGroup {
 						return true
 					}
+					continue // background job: prune its subtree
 				}
 				next = append(next, child)
 			}
