@@ -258,10 +258,106 @@ func TestClaudeUsageOverlayLiveFrame(t *testing.T) {
 		{"other Escape footer", "Esc to cancel", ""},
 		{"older spinner above open panel", "✻ Simmering… (esc to interrupt · 12s)\n" + tabs + footer, tabs + footer},
 		{"active work below panel", tabs + footer + "\n✻ Simmering… (esc to interrupt · 12s)\n❯", ""},
+		// Narrow panes wrap reset times and the extra-usage hint (#402).
+		{"wrapped timezone", "Status · Config · Usage\nCurrent week (all models)\n███░░ 42% used\nResets Dec 5 at 3pm\n(Europe/Berlin)" + footer,
+			"Status · Config · Usage\nCurrent week (all models)\n███░░ 42% used\nResets Dec 5 at 3pm\n(Europe/Berlin)" + footer},
+		{"wrapped section reset", "Status · Config · Usage\nCurrent week (all models) · Resets Dec 6\nat 4pm (America/New_York)\n45% used" + footer,
+			"Status · Config · Usage\nCurrent week (all models) · Resets Dec 6\nat 4pm (America/New_York)\n45% used" + footer},
+		{"wrapped extra usage hint", tabs + "\nExtra usage\nExtra usage not enabled · /extra-usage\nto enable" + footer,
+			tabs + "\nExtra usage\nExtra usage not enabled · /extra-usage\nto enable" + footer},
+		{"resets today", "Status · Config · Usage\nCurrent session\n███░░ 42% used\nResets today at 5pm (UTC)" + footer,
+			"Status · Config · Usage\nCurrent session\n███░░ 42% used\nResets today at 5pm (UTC)" + footer},
+		{"extra usage spend row", tabs + "\nExtra usage\n$7.50 / $50.00 spent · Resets Jan 1 (Europe/Berlin)" + footer,
+			tabs + "\nExtra usage\n$7.50 / $50.00 spent · Resets Jan 1 (Europe/Berlin)" + footer},
+		{"timezone without a reset above it", "Status · Config · Usage\nCurrent session\n███░░ 42% used\n(Europe/Berlin)" + footer, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := ClaudeUsageOverlay(tc.capture, 40); got != tc.frame {
 				t.Fatalf("frame = %q, want %q", got, tc.frame)
+			}
+		})
+	}
+}
+
+// Live Claude Code 2.1.335 frames after "/usage", captured at 110 and 46
+// columns (#402). The tabbed settings panel holds session totals and a
+// per-model breakdown that mentions a rate limit between its quota rows and
+// a tab-switching footer.
+const (
+	claudeSettingsUsageHeader = "❯ /usage\n\n──────────────────────────────────────────────\n"
+	claudeSettingsUsageWide   = `  Settings  Status   Config   Usage   Stats
+
+  Session
+  Estimated cost:         $0.0000
+  Total duration (API):   0s
+  Total duration (wall):  9s
+  Total code changes:     0 lines added, 0 lines removed
+  Usage:                  0 input, 0 output, 0 cache read, 0 cache write
+
+  Current week (all models)
+  ███████████████████████                            46% used
+  Resets Dec 6 at 4pm (America/New_York)
+
+  What's contributing to your usage?
+  Approximate · sessions on this computer only
+
+  · Scanning local sessions…
+
+  Per-model breakdown unavailable (rate limited until 10:03pm)
+
+  ←/→ to switch · r to retry · Esc to close`
+	claudeSettingsUsageNarrow = `  Settings  Status   Config   Usage   Stats
+
+  Session
+  Estimated cost:        $0.0000
+  Total duration (API):  0s
+  Total duration (wall): 9s
+  Total code changes:    0 lines added, 0
+  lines removed
+  Usage:                 0 input, 0 output,
+  0 cache read, 0 cache write
+
+  Current week (all models) · Resets Dec 6
+  at 4pm (America/New_York)
+  ██████████████████▉
+  45% used
+
+  What's contributing to your usage?
+  Approximate · sessions on this computer
+  only
+
+  · Scanning local sessions…
+
+  Per-model breakdown unavailable (rate
+  limited until 10:03pm)
+
+  ←/→ to switch · r to retry · Esc to close`
+)
+
+func TestClaudeUsageOverlaySettingsPanel(t *testing.T) {
+	t.Parallel()
+	const statusTab = "  Settings  Status   Config   Usage   Stats\n\n  Version: 2.1.335\n  Model: Default\n\n  ←/→ to switch · Esc to close"
+	for _, tc := range []struct {
+		name, capture, frame string
+		width                int
+	}{
+		{"wide live frame", claudeSettingsUsageHeader + claudeSettingsUsageWide + "\n\n\n", claudeSettingsUsageWide, 110},
+		{"narrow live frame", claudeSettingsUsageHeader + claudeSettingsUsageNarrow + "\n\n", claudeSettingsUsageNarrow, 46},
+		{"width unknown", claudeSettingsUsageHeader + claudeSettingsUsageNarrow, claudeSettingsUsageNarrow, 0},
+		{"another settings tab", claudeSettingsUsageHeader + statusTab, "", 80},
+		{"closed panel above the composer", claudeSettingsUsageHeader + claudeSettingsUsageWide + "\n❯ ", "", 110},
+		{"composer inside the span", "  Settings  Status   Config   Usage   Stats\n  46% used\n❯ hello\n  ←/→ to switch · Esc to close", "", 80},
+		{"plain Escape footer of another modal", "  Settings  Status   Config   Usage   Stats\n  46% used\n  Pick a model\n  Esc to close", "", 80},
+		{"tab hint without Escape", "  Settings  Status   Config   Usage   Stats\n  46% used\n  ←/→ to switch", "", 80},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ClaudeUsageOverlay(tc.capture, tc.width); got != tc.frame {
+				t.Fatalf("frame = %q, want %q", got, tc.frame)
+			}
+			// Other gates may legitimately match the negative cases; only
+			// the usage-overlay verdict is under test here.
+			if gate, _ := DetectInteractiveGate(tc.capture, tc.width); (gate == "usage overlay") != (tc.frame != "") {
+				t.Fatalf("DetectInteractiveGate = %q, want usage overlay=%v", gate, tc.frame != "")
 			}
 		})
 	}

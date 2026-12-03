@@ -125,21 +125,59 @@ var (
 	claudeUsageTabs    = regexp.MustCompile(`(?i)^(?:settings:?\s+)?status[ ·\t]+config[ ·\t]+usage\b`)
 	claudeUsageSection = regexp.MustCompile(`(?i)^(current session|current week(?:\s*\([^)]*\))?|weekly limit|extra usage)(?::?\s+[0-9]+(?:\.[0-9]+)?%\s*(?:used)?)?:?$`)
 	claudeUsageMeter   = regexp.MustCompile(`(?i)^[▁-▏░▒▓▰▱ ━─]*[0-9]+(?:\.[0-9]+)?%\s+used$`)
-	claudeUsageReset   = regexp.MustCompile(`(?i)^resets[: ]+(?:(?:in|at|on)\s+)?(?:[0-9]|(?:mon(?:day)?|tue(?:sday)?|wed(?:nesday)?|thu(?:rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?)\b|[a-z]{3,9}\s+[0-9])`)
+	claudeUsageReset   = regexp.MustCompile(`(?i)^resets[: ]+(?:(?:in|at|on)\s+)?(?:[0-9]|(?:today|tomorrow|mon(?:day)?|tue(?:sday)?|wed(?:nesday)?|thu(?:rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?)\b|[a-z]{3,9}\s+[0-9])`)
+	// A section heading carrying its reset time, as narrow panels render it:
+	// "Current week (all models) · Resets Dec 6".
+	claudeUsageSectionReset = regexp.MustCompile(`(?i)^(current session|current week(?:\s*\([^)]*\))?|weekly limit|extra usage)\s*·\s*resets\b`)
+	// Extra-usage spend in place of a percentage meter: "$7.50 / $50.00 spent".
+	claudeUsageSpent = regexp.MustCompile(`(?i)^\p{Sc}\s*[0-9][0-9,]*(?:\.[0-9]+)?\s*/\s*\p{Sc}\s*[0-9][0-9,]*(?:\.[0-9]+)?\s+spent\b`)
+	// The wrapped tail of a reset time on a narrow pane: "at 4pm
+	// (America/New_York)" or just "(Europe/Berlin)".
+	claudeUsageResetWrap = regexp.MustCompile(`(?i)^(?:at\s+[0-9][0-9:.]*\s*(?:am|pm)?\s*)?\([a-z][a-z0-9_+-]*(?:/[a-z0-9_+-]+)*\)$`)
 )
 
-// ClaudeUsageOverlay returns only the contiguous rows of a live /usage panel.
-// An Escape hint belongs to many dialogs. Require quota UI alongside it, or
-// a section/meter ending in a reset row when a short viewport clips the hint.
-// Stop at the first unrelated row so earlier limits cannot enter the reading.
+// claudeUsageRow trims panel borders and indentation from one captured row.
+func claudeUsageRow(line string) string {
+	return strings.TrimSpace(strings.Trim(strings.TrimSpace(line), "│╭╮╰╯─"))
+}
+
+// claudeUsageRowAbove returns the nearest non-blank row above lines[i].
+func claudeUsageRowAbove(lines []string, i int) string {
+	for j := i - 1; j >= 0; j-- {
+		if row := claudeUsageRow(lines[j]); row != "" {
+			return row
+		}
+	}
+	return ""
+}
+
+// claudeUsageEvidence reports rows that only the Usage tab renders.
+func claudeUsageEvidence(row string) bool {
+	return claudeUsageSection.MatchString(row) || claudeUsageSectionReset.MatchString(row) ||
+		claudeUsageMeter.MatchString(row) || claudeUsageReset.MatchString(row) || claudeUsageSpent.MatchString(row)
+}
+
+// ClaudeUsageOverlay returns only the rows of a live /usage panel, or "".
 func ClaudeUsageOverlay(content string, paneWidth int) string {
+	if frame := claudeCompactUsageOverlay(content, paneWidth); frame != "" {
+		return frame
+	}
+	return claudeSettingsUsagePanel(content)
+}
+
+// claudeCompactUsageOverlay recognizes the compact panel, built only from
+// quota rows. An Escape hint belongs to many dialogs. Require quota UI
+// alongside it, or a section/meter ending in a reset row when a short viewport
+// clips the hint. Stop at the first unrelated row so earlier limits cannot
+// enter the reading.
+func claudeCompactUsageOverlay(content string, paneWidth int) string {
 	tail := util.GetLastNLines(trimTrailingBlankLines(content), util.WidthAdaptiveTailLines(paneWidth, gateTailBaseLines))
 	lines := strings.Split(stripANSICodes(tail), "\n")
 	first := len(lines)
 	var footer, section, meter, reset, usageHeading bool
 scan:
 	for i := len(lines) - 1; i >= 0; i-- {
-		row := strings.TrimSpace(strings.Trim(strings.TrimSpace(lines[i]), "│╭╮╰╯─"))
+		row := claudeUsageRow(lines[i])
 		switch {
 		case row == "":
 			continue
@@ -154,12 +192,28 @@ scan:
 			break scan
 		case claudeUsageSection.MatchString(row):
 			section = true
+		case claudeUsageSectionReset.MatchString(row):
+			section, reset = true, true
 		case strings.HasPrefix(strings.ToLower(row), "extra usage not enabled"),
 			strings.HasPrefix(strings.ToLower(row), "extra usage is not enabled"):
 			// This explanatory row sits between the last section and Escape.
 			// It can bridge those rows but never identifies the panel alone.
+		case strings.EqualFold(row, "to enable") &&
+			strings.HasPrefix(strings.ToLower(claudeUsageRowAbove(lines, i)), "extra usage"):
+			// The same explanation wrapped on a narrow pane.
+		case claudeUsageResetWrap.MatchString(row):
+			// Only the wrapped tail of a reset or spend row; a bare
+			// parenthetical anywhere else is unrelated transcript.
+			above := claudeUsageRowAbove(lines, i)
+			if !claudeUsageReset.MatchString(above) && !claudeUsageSectionReset.MatchString(above) &&
+				!claudeUsageSpent.MatchString(above) {
+				break scan
+			}
 		case claudeUsageMeter.MatchString(row):
 			meter = true
+		case claudeUsageSpent.MatchString(row):
+			meter = true
+			reset = reset || strings.Contains(strings.ToLower(row), "resets")
 		case claudeUsageReset.MatchString(row):
 			reset = true
 		default:
@@ -174,6 +228,67 @@ scan:
 		return strings.Join(lines[first:], "\n")
 	}
 	return ""
+}
+
+// claudeSettingsPanelRows bounds the upward search from the settings footer
+// to its tab bar. The Usage tab adds session totals, per-model breakdowns and
+// wrapped rows on narrow panes, so it is taller than the compact window.
+const claudeSettingsPanelRows = 80
+
+// claudeSettingsUsagePanel recognizes the tabbed settings panel with its
+// Usage tab selected (Claude Code 2.1: "Settings  Status  Config  Usage
+// Stats" above "←/→ to switch · r to retry · Esc to close"). The tab bar and
+// the tab-switching footer delimit the panel, so its body may hold rows the
+// compact scan does not know, such as session totals or a per-model breakdown
+// "unavailable (rate limited until 10:03pm)". The footer must be the last row
+// and the body must show quota rows, so another tab, a closed panel below a
+// composer, or a different modal is not reported.
+func claudeSettingsUsagePanel(content string) string {
+	tail := util.GetLastNLines(trimTrailingBlankLines(content), claudeSettingsPanelRows)
+	lines := strings.Split(stripANSICodes(tail), "\n")
+	bottom := len(lines) - 1
+	for bottom >= 0 && claudeUsageRow(lines[bottom]) == "" {
+		bottom--
+	}
+	if bottom < 0 || !claudeSettingsFooter(claudeUsageRow(lines[bottom])) {
+		return ""
+	}
+	evidence := false
+	for i := bottom - 1; i >= 0; i-- {
+		row := claudeUsageRow(lines[i])
+		switch {
+		case row == "":
+		case claudeUsageTabs.MatchString(row):
+			if !evidence {
+				return ""
+			}
+			return strings.Join(lines[i:bottom+1], "\n")
+		case strings.HasPrefix(row, "❯"), claudeSettingsFooter(row), claudeEscapeHint(row):
+			// A composer or another modal's footer inside the span means
+			// these rows are not one live panel.
+			return ""
+		case claudeUsageEvidence(row):
+			evidence = true
+		}
+	}
+	return ""
+}
+
+// claudeSettingsFooter matches the settings panel footer: a tab-switching hint
+// and an Escape hint among its "·"-separated segments.
+func claudeSettingsFooter(row string) bool {
+	var tabs, escape bool
+	for _, segment := range strings.Split(row, "·") {
+		segment = strings.ToLower(strings.TrimSpace(segment))
+		tabs = tabs || strings.HasSuffix(segment, " to switch")
+		escape = escape || segment == "esc to close" || segment == "esc to cancel"
+	}
+	return tabs && escape
+}
+
+// claudeEscapeHint matches a standalone Escape footer row of any modal.
+func claudeEscapeHint(row string) bool {
+	return strings.EqualFold(row, "Esc to cancel") || strings.EqualFold(row, "Esc to close")
 }
 
 var claudeLSPRecommendationFrame = regexp.MustCompile(`(?i)(?:^|\n)(install\s+this\s+lsp\s+plugin\?)\s+` +

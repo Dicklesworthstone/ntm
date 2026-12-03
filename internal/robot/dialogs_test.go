@@ -224,6 +224,65 @@ const claudeUsageResetFixture = `
   Esc to cancel
 `
 
+// Live Claude Code 2.1.335 "/usage" frames at 110 and 46 columns (#402): the
+// tabbed settings panel, whose per-model breakdown mentions a rate limit.
+const claudeSettingsUsageWideFixture = `❯ /usage
+
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Settings  Status   Config   Usage   Stats
+
+  Session
+  Estimated cost:         $0.0000
+  Total duration (API):   0s
+  Total duration (wall):  9s
+  Total code changes:     0 lines added, 0 lines removed
+  Usage:                  0 input, 0 output, 0 cache read, 0 cache write
+
+  Current week (all models)
+  ███████████████████████                            46% used
+  Resets Dec 6 at 4pm (America/New_York)
+
+  What's contributing to your usage?
+  Approximate · sessions on this computer only
+
+  · Scanning local sessions…
+
+  Per-model breakdown unavailable (rate limited until 10:03pm)
+
+  ←/→ to switch · r to retry · Esc to close
+`
+
+const claudeSettingsUsageNarrowFixture = `❯ /usage
+
+──────────────────────────────────────────────
+  Settings  Status   Config   Usage   Stats
+
+  Session
+  Estimated cost:        $0.0000
+  Total duration (API):  0s
+  Total duration (wall): 9s
+  Total code changes:    0 lines added, 0
+  lines removed
+  Usage:                 0 input, 0 output,
+  0 cache read, 0 cache write
+
+  Current week (all models) · Resets Dec 6
+  at 4pm (America/New_York)
+  ██████████████████▉
+  45% used
+
+  What's contributing to your usage?
+  Approximate · sessions on this computer
+  only
+
+  · Scanning local sessions…
+
+  Per-model breakdown unavailable (rate
+  limited until 10:03pm)
+
+  ←/→ to switch · r to retry · Esc to close
+`
+
 const idleClaudeFixture = `
  some transcript
 
@@ -244,6 +303,9 @@ func TestClassifyDialog_Fixtures(t *testing.T) {
 		{"usage overlay", usageOverlayFixture, "claude", DialogUsageOverlay},
 		{"usage reset overlay", claudeUsageResetFixture, "claude", DialogUsageOverlay},
 		{"usage reset scrolled", "Resets in 3 hours\nEsc to cancel", "claude", DialogUsageOverlay},
+		{"settings usage tab, wide", claudeSettingsUsageWideFixture, "claude", DialogUsageOverlay},
+		{"settings usage tab, narrow", claudeSettingsUsageNarrowFixture, "claude", DialogUsageOverlay},
+		{"settings usage tab dismissed", claudeSettingsUsageWideFixture + idleClaudeFixture, "claude", DialogNone},
 		{"old destructive menu above usage", destructiveConfirmFixture + claudeUsageResetFixture, "claude", DialogUsageOverlay},
 		{"new destructive menu below usage", claudeUsageResetFixture + destructiveConfirmFixture, "claude", DialogDestructiveConfirm},
 		{"usage overlay dismissed", claudeUsageResetFixture + idleClaudeFixture, "claude", DialogNone},
