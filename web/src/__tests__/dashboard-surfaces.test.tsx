@@ -969,6 +969,138 @@ describe("AttentionPage triage inbox & durable state mutations", () => {
       ).toBe(true);
     });
   });
+
+  it("clears stale optimistic overrides on server resurface/update and supports Restore", async () => {
+    const mutations: Array<{ cursor: string; body: Record<string, unknown> }> = [];
+    let serverEventState: Record<string, unknown> = {
+      attention_state: "snoozed",
+      attention_snoozed_until: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
+      attention_handled_through_cursor: 55,
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, options?: RequestInit) => {
+        const url = new URL(String(input));
+        const reply = (body: object) =>
+          new Response(JSON.stringify(body), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+
+        if (url.pathname === "/api/v1/attention/digest") {
+          return reply({
+            success: true,
+            timestamp: "2026-11-13T20:00:00Z",
+            version: "1.2.0",
+            output_format: "json",
+            by_actionability: { action_required: 1, interesting: 0, background: 0 },
+            suppressed: { total: 0 },
+          });
+        }
+
+        if (url.pathname === "/api/v1/attention/events") {
+          return reply({
+            success: true,
+            timestamp: "2026-11-13T20:00:01Z",
+            version: "1.2.0",
+            output_format: "json",
+            since_cursor: 0,
+            next_cursor: 55,
+            newest_cursor: 55,
+            oldest_cursor: 1,
+            event_count: 1,
+            truncated: false,
+            events: [
+              {
+                cursor: 55,
+                ts: "2026-11-13T20:00:00Z",
+                session: "alpha",
+                pane: 2,
+                category: "mail",
+                type: "mail.ack_required",
+                actionability: "action_required",
+                severity: "warning",
+                summary: "Needs operator acknowledgement",
+                details: serverEventState,
+              },
+            ],
+          });
+        }
+
+        if (
+          url.pathname === "/api/v1/attention/items/55/state" &&
+          options?.method === "POST"
+        ) {
+          const parsedBody = JSON.parse(String(options.body ?? "{}")) as Record<
+            string,
+            unknown
+          >;
+          mutations.push({ cursor: "55", body: parsedBody });
+          // Simulate server returning resurfaced state on next refetch after restore,
+          // including historical attention_snoozed_until (which Go retains on item state)
+          // and cleared handled_through_cursor.
+          serverEventState = {
+            attention_state: "new",
+            attention_snoozed_until: "2026-11-13T20:30:00Z",
+            resurfaced: true,
+            resurface_reason: "snooze_expired",
+          };
+          return reply({
+            success: true,
+            timestamp: "2026-11-13T20:00:02Z",
+            result: {
+              action: String(parsedBody.action),
+              previous_state: "snoozed",
+              new_state: "new",
+              attention_state: {
+                item_key: "cursor:55",
+                state: "new",
+                pinned: false,
+              },
+            },
+          });
+        }
+
+        if (url.pathname === "/api/v1/incidents") {
+          return reply({ success: true, incidents: [], count: 0 });
+        }
+
+        throw new Error(`Unexpected request: ${options?.method ?? "GET"} ${url.pathname}`);
+      })
+    );
+
+    const client = createTestQueryClient();
+    render(
+      <QueryClientProvider client={client}>
+        <AttentionPage />
+      </QueryClientProvider>
+    );
+
+    expect(
+      await screen.findByText("Needs operator acknowledgement")
+    ).toBeInTheDocument();
+    expect(screen.getByText("Handled through #55")).toBeInTheDocument();
+    expect(screen.getByText(/Snoozed until /)).toBeInTheDocument();
+
+    const restoreBtn = screen.getByRole("button", { name: "Restore item 55" });
+    fireEvent.click(restoreBtn);
+    await waitFor(() => {
+      expect(mutations).toContainEqual({
+        cursor: "55",
+        body: { action: "restore" },
+      });
+    });
+
+    expect(
+      await screen.findByText("resurfaced: snooze_expired")
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Restore item 55" })
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText(/Snoozed until /)).not.toBeInTheDocument();
+    expect(screen.queryByText("Handled through #55")).not.toBeInTheDocument();
+  });
 });
 
 describe("EnsemblePage reasoning studio, recommender & synthesis", () => {
@@ -2453,6 +2585,70 @@ describe("AgentsPage fleet spawn, broadcast send, and interrupt controls", () =>
     expect(
       fetchSpy.mock.calls.every(([, init]) => (init?.method ?? "GET") === "GET")
     ).toBe(true);
+  });
+
+  it("shows a warning alert when spawn succeeds with unconfirmed local Agent Mail identities", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(String(input));
+        const method = init?.method ?? "GET";
+        const reply = (body: object) =>
+          new Response(JSON.stringify({ success: true, ...body }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+
+        if (url.pathname === "/api/v1/sessions" && method === "GET") {
+          return reply({
+            sessions: [{ name: "alpha", status: "attached" }],
+            count: 1,
+          });
+        }
+        if (url.pathname === "/api/v1/sessions/alpha/agents" && method === "GET") {
+          return reply({ session_id: "alpha", agents: [], count: 0 });
+        }
+        if (
+          url.pathname === "/api/v1/sessions/alpha/agents/spawn" &&
+          method === "POST"
+        ) {
+          return reply({
+            session: "alpha",
+            agents: [{ pane: "%2", type: "claude" }],
+            agent_mail: {
+              available: true,
+              project_registered: true,
+              agents_registered: 0,
+              agents_failed: 1,
+              local_agent_map: { "%2": "CoralBay" },
+            },
+          });
+        }
+        throw new Error(`Unexpected request: ${method} ${url.pathname}`);
+      })
+    );
+
+    const client = createTestQueryClient();
+    render(
+      <QueryClientProvider client={client}>
+        <AgentsPage />
+      </QueryClientProvider>
+    );
+
+    const fleetOps = await screen.findByRole("region", {
+      name: "Fleet Operations",
+    });
+    fireEvent.change(within(fleetOps).getByLabelText("Target Session"), {
+      target: { value: "alpha" },
+    });
+    fireEvent.change(within(fleetOps).getByLabelText("Claude Code (cc)"), {
+      target: { value: "1" },
+    });
+    fireEvent.click(within(fleetOps).getByRole("button", { name: "Spawn Agents" }));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/Agent Mail registration was unconfirmed for 1 agent/);
+    expect(alert).toHaveTextContent(/%2=CoralBay/);
   });
 });
 

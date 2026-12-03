@@ -633,6 +633,14 @@ export function MailContactsPanel({
               Inspect Selected Agent
             </button>
           </div>
+          {agentDetailRequested && agentDetailQuery.error && (
+            <div
+              role="alert"
+              className="rounded border border-red-200 bg-red-50 px-2.5 py-1.5 text-xs text-red-700 dark:border-red-800 dark:bg-red-900/20 dark:text-red-300"
+            >
+              {formatApiErrorMessage(agentDetailQuery.error)}
+            </div>
+          )}
           {agentDetailRequested && agentDetailQuery.data && (
             <div
               data-testid="mail-agent-identity-detail"

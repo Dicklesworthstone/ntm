@@ -104,6 +104,9 @@ export function IncidentsTriagePanel() {
   });
 
   const statusMutation = useMutation({
+    onMutate: async () => {
+      await queryClient.cancelQueries({ queryKey: ["incidents"] });
+    },
     mutationFn: async ({
       incidentId,
       targetStatus,
@@ -140,6 +143,9 @@ export function IncidentsTriagePanel() {
   });
 
   const resolveMutation = useMutation({
+    onMutate: async () => {
+      await queryClient.cancelQueries({ queryKey: ["incidents"] });
+    },
     mutationFn: async ({
       incidentId,
       note,

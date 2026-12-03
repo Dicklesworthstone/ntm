@@ -1561,7 +1561,7 @@ export interface paths {
         };
         /**
          * Health
-         * @description Served route `GET /api/v1/health`. Handler: `handleHealthV1`. Response payload is not registered in the robot schema registry; the generic success envelope documents only the envelope fields.
+         * @description Served route `GET /api/v1/health`. Handler: `handleHealthV1`. Response shape reflected from Go type `HealthV1EnvelopeResponse`.
          */
         get: operations["get_api_v1_health"];
         put?: never;
@@ -4733,7 +4733,7 @@ export interface paths {
         };
         /**
          * Version
-         * @description Served route `GET /api/v1/version`. Handler: `handleVersionV1`. Response payload is not registered in the robot schema registry; the generic success envelope documents only the envelope fields.
+         * @description Served route `GET /api/v1/version`. Handler: `handleVersionV1`. Response shape reflected from Go type `VersionV1EnvelopeResponse`.
          */
         get: operations["get_api_v1_version"];
         put?: never;
@@ -5580,6 +5580,10 @@ export interface components {
             agents_registered: number;
             /** @description Available */
             available: boolean;
+            /** @description Local agent map */
+            local_agent_map?: {
+                [key: string]: string;
+            };
             /** @description Project registered */
             project_registered: boolean;
             /** @description Session agent */
@@ -6170,6 +6174,8 @@ export interface components {
             dismissed_at?: string;
             dismissed_by?: string;
             fingerprint?: string;
+            /** Format: int64 */
+            handled_through_cursor?: number;
             item_key: string;
             muted: boolean;
             /** Format: date-time */
@@ -9132,6 +9138,13 @@ export interface components {
             unknown: number;
             warning: number;
         };
+        HealthV1EnvelopeResponse: {
+            projection_state: string;
+            request_id?: string;
+            status: string;
+            success: boolean;
+            timestamp: string;
+        };
         HistoricalBoundedness: {
             /** Format: int64 */
             allowed_range_ms?: number;
@@ -9238,6 +9251,8 @@ export interface components {
         };
         InboxMessage: {
             ack_required: boolean;
+            /** Format: date-time */
+            acknowledged_at?: string;
             body_md?: string;
             /** Format: date-time */
             created_ts: string;
@@ -9705,6 +9720,8 @@ export interface components {
         };
         MailInboxMessageResponse: {
             ack_required: boolean;
+            /** Format: date-time */
+            acknowledged_at?: string;
             body_disclosure?: components["schemas"]["AdaptersDisclosureMetadata"];
             body_md?: string;
             /** Format: date-time */
@@ -12925,6 +12942,8 @@ export interface components {
             pane: string;
             /** @description Pending mail */
             pending_mail: number;
+            /** @description Pending mail observed */
+            pending_mail_observed: boolean;
             /** @description State */
             state: string;
             /** @description Type */
@@ -12943,6 +12962,14 @@ export interface components {
             };
             /** @description Available */
             available: boolean;
+            /** @description Complete */
+            complete: boolean;
+            /** @description Inbox errors */
+            inbox_errors?: {
+                [key: string]: string;
+            };
+            /** @description Limit per inbox */
+            limit_per_inbox?: number;
             /** @description Project */
             project?: string;
             /** @description Reason */
@@ -14658,6 +14685,14 @@ export interface components {
         };
         VerifySessionAuditRequest: {
             session: string;
+        };
+        VersionV1EnvelopeResponse: {
+            api_version: string;
+            go_version: string;
+            request_id?: string;
+            success: boolean;
+            timestamp: string;
+            version: string;
         };
         WSError: {
             code: string;
@@ -20455,7 +20490,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["SuccessEnvelope"];
+                    "application/json": components["schemas"]["HealthV1EnvelopeResponse"];
                 };
             };
             /** @description Bad request */
@@ -25224,9 +25259,11 @@ export interface operations {
     };
     get_api_v1_reservations_conflicts: {
         parameters: {
-            query?: {
+            query: {
                 /** @description Existing absolute project directory on the server host. Overrides the configured project for this mail or reservation request only; omitted uses the server default. The effective project is fixed before execution and idempotency replay, and scopes reservation approvals and events. */
                 project?: string;
+                /** @description File path or glob pattern to check for conflicts (repeat parameter for multiple paths). */
+                paths: string;
             };
             header?: never;
             path?: never;
@@ -32101,7 +32138,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["SuccessEnvelope"];
+                    "application/json": components["schemas"]["VersionV1EnvelopeResponse"];
                 };
             };
             /** @description Bad request */

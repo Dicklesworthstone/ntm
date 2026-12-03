@@ -599,6 +599,97 @@ describe("Wave 9 Web Cockpit Surfaces", () => {
     });
   });
 
+  it("distinguishes pending vs acknowledged messages using acknowledged_at on MailPage", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = new URL(String(input));
+        const reply = (body: object) =>
+          new Response(JSON.stringify({ success: true, ...body }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+
+        if (url.pathname === "/api/v1/mail/agents") {
+          return reply({
+            agents: [{ id: 1, name: "BlueLake", program: "claude-code", model: "opus" }],
+            count: 1,
+          });
+        }
+        if (url.pathname === "/api/v1/mail/inbox") {
+          return reply({
+            messages: [
+              {
+                id: 201,
+                subject: "Already acknowledged task",
+                from: "GreenCastle",
+                created_ts: "2026-11-20T10:05:00Z",
+                importance: "urgent",
+                ack_required: true,
+                read_at: "2026-11-20T10:06:00Z",
+                acknowledged_at: "2026-11-20T10:07:00Z",
+                body_md: "Done.",
+              },
+              {
+                id: 202,
+                subject: "Still pending ack task",
+                from: "AmberPeak",
+                created_ts: "2026-11-20T10:00:00Z",
+                importance: "high",
+                ack_required: true,
+                body_md: "Please acknowledge.",
+              },
+            ],
+            count: 2,
+          });
+        }
+        if (url.pathname === "/api/v1/reservations") {
+          return reply({ reservations: [], count: 0 });
+        }
+        if (url.pathname === "/api/v1/mail/health") {
+          return reply({ available: true, status: "healthy" });
+        }
+        if (url.pathname === "/api/v1/mail/projects") {
+          return reply({ projects: [], count: 0 });
+        }
+        if (url.pathname === "/api/v1/mail/contacts") {
+          return reply({ contacts: [], count: 0 });
+        }
+        throw new Error(`Unexpected request: ${url.pathname}`);
+      })
+    );
+
+    const client = createTestQueryClient();
+    render(
+      <QueryClientProvider client={client}>
+        <MailPage />
+      </QueryClientProvider>
+    );
+
+    // Newest message (id 201) is auto-selected and already acknowledged.
+    expect(
+      (await screen.findAllByText("Already acknowledged task")).length
+    ).toBeGreaterThan(0);
+    const ackBtn = screen.getByRole("button", { name: "Acknowledged" });
+    expect(ackBtn).toBeDisabled();
+    expect(screen.getAllByText("Acknowledged").length).toBeGreaterThan(0);
+
+    // Selecting the pending-ack message enables the Acknowledge button.
+    fireEvent.click(screen.getByText("Still pending ack task"));
+    const pendingAckBtn = await screen.findByRole("button", { name: "Acknowledge" });
+    expect(pendingAckBtn).not.toBeDisabled();
+
+    // Toggling Ack only filter hides the already-acknowledged message.
+    const ackOnlyCheckbox = screen.getByRole("checkbox", { name: /ack only/i });
+    fireEvent.click(ackOnlyCheckbox);
+    await waitFor(() => {
+      expect(
+        screen.queryByText("Already acknowledged task")
+      ).not.toBeInTheDocument();
+    });
+    expect(screen.getAllByText("Still pending ack task").length).toBeGreaterThan(0);
+  });
+
   it("renders BV parallel execution plan tracks, flushes JSONL sync, and creates beads via BeadsActionsAndPlan", async () => {
     const createCalls: Array<Record<string, unknown>> = [];
     let syncCount = 0;
@@ -690,5 +781,121 @@ describe("Wave 9 Web Cockpit Surfaces", () => {
         labels: ["vscode", "wave9"],
       });
     });
+  });
+
+  it("opens cross-thread search results via GET /api/v1/mail/messages/{id} even when absent from active inbox", async () => {
+    const requestedPaths: string[] = [];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = new URL(String(input));
+        requestedPaths.push(url.pathname + url.search);
+        const reply = (body: object) =>
+          new Response(JSON.stringify({ success: true, ...body }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+
+        if (url.pathname === "/api/v1/mail/agents") {
+          return reply({
+            agents: [{ id: 1, name: "BlueLake", program: "claude-code", model: "opus" }],
+            count: 1,
+          });
+        }
+        if (url.pathname === "/api/v1/mail/inbox") {
+          return reply({
+            messages: [
+              {
+                id: 101,
+                subject: "Inbox item only",
+                from: "RedPeak",
+                created_ts: "2026-11-20T09:00:00Z",
+                importance: "normal",
+                ack_required: false,
+                body_md: "Local inbox body.",
+              },
+            ],
+            count: 1,
+          });
+        }
+        if (url.pathname === "/api/v1/mail/search") {
+          return reply({
+            results: [
+              {
+                id: 999,
+                subject: "Archived cross-thread finding",
+                from: "GoldStone",
+                created_ts: "2026-11-19T12:00:00Z",
+                thread_id: "ARCHIVE-999",
+                importance: "high",
+                ack_required: false,
+              },
+            ],
+            count: 1,
+          });
+        }
+        if (url.pathname === "/api/v1/mail/messages/999") {
+          return reply({
+            message: {
+              id: 999,
+              subject: "Archived cross-thread finding",
+              from: "GoldStone",
+              created_ts: "2026-11-19T12:00:00Z",
+              thread_id: "ARCHIVE-999",
+              importance: "high",
+              ack_required: false,
+              body_md: "Fetched archived body from GET /messages/999.",
+            },
+          });
+        }
+        if (url.pathname === "/api/v1/mail/threads/ARCHIVE-999/summary") {
+          return reply({
+            summary: {
+              thread_id: "ARCHIVE-999",
+              participants: ["GoldStone"],
+              key_points: ["Archived detail"],
+              action_items: [],
+            },
+          });
+        }
+        if (url.pathname === "/api/v1/reservations") {
+          return reply({ reservations: [], count: 0 });
+        }
+        if (url.pathname === "/api/v1/mail/health") {
+          return reply({ available: true, status: "healthy" });
+        }
+        if (url.pathname === "/api/v1/mail/projects") {
+          return reply({ projects: [], count: 0 });
+        }
+        if (url.pathname === "/api/v1/mail/contacts") {
+          return reply({ contacts: [], count: 0 });
+        }
+        throw new Error(`Unexpected request: ${url.pathname}`);
+      })
+    );
+
+    const client = createTestQueryClient();
+    render(
+      <QueryClientProvider client={client}>
+        <MailPage />
+      </QueryClientProvider>
+    );
+
+    await screen.findAllByText("Inbox item only");
+    const searchBox = screen.getByLabelText("Search Agent Mail");
+    fireEvent.change(searchBox, { target: { value: "cross-thread" } });
+    fireEvent.submit(searchBox.closest("form")!);
+
+    const hitButton = await screen.findByText("Archived cross-thread finding");
+    fireEvent.click(hitButton);
+
+    expect(
+      await screen.findByText("Fetched archived body from GET /messages/999.")
+    ).toBeInTheDocument();
+    expect(requestedPaths).toContain("/api/v1/mail/messages/999");
+    expect(screen.getByText(/Read:\s*Not in selected inbox/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Mark read" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Acknowledge" })).toBeDisabled();
   });
 });

@@ -1,6 +1,7 @@
 import * as crypto from 'crypto';
 import * as vscode from 'vscode';
 import {
+    AgentMailStatus,
     AlertDetail,
     BeadsPreviewItem,
     BeadsStatus,
@@ -16,6 +17,7 @@ export interface DashboardRenderOptions {
     nonce?: string;
     workspaceName?: string;
     errorMessage?: string;
+    mailErrorMessage?: string;
 }
 
 /**
@@ -71,6 +73,11 @@ function renderSessionCard(session: SessionInfo): string {
             const statusClass = a.is_active ? 'status-active' : 'status-inactive';
             const stateBadge = a.state ? `<span class="tag">${escapeHtml(a.state)}</span>` : '';
             const beadBadge = a.current_bead ? `<span class="tag mono">${escapeHtml(a.current_bead)}</span>` : '';
+            const mailBadge = a.pending_mail_observed === false
+                ? '<span class="tag" title="Agent Mail inbox could not be observed for this agent">mail unobserved</span>'
+                : (typeof a.pending_mail === 'number' && a.pending_mail > 0
+                    ? `<span class="tag">${escapeHtml(a.pending_mail)} mail</span>`
+                    : '');
             return `<div class="agent">
                 <div style="display:flex; align-items:center; flex-wrap:wrap; gap:4px;">
                     <div class="status-dot ${statusClass}"></div>
@@ -78,6 +85,7 @@ function renderSessionCard(session: SessionInfo): string {
                     <span class="tag">${escapeHtml(a.type)}</span>
                     ${stateBadge}
                     ${beadBadge}
+                    ${mailBadge}
                 </div>
                 <span class="muted">${escapeHtml(a.variant ?? '')}</span>
             </div>`;
@@ -119,13 +127,17 @@ function renderSessionCard(session: SessionInfo): string {
 function renderMailAgent(agent: MailAgent): string {
     const urgent = agent.urgent_count || 0;
     const unread = agent.unread_count || 0;
-    const dotClass = urgent > 0 ? 'status-inactive' : unread > 0 ? 'status-active' : '';
+    const unobserved = agent.inbox_observed === false || Boolean(agent.inbox_error);
+    const dotClass = agent.inbox_error || urgent > 0 ? 'status-inactive' : unread > 0 ? 'status-active' : '';
     const displayName = agent.agent_name || agent.name || 'Unknown';
     const metaParts = [
         agent.program ? escapeHtml(agent.program) : '',
         agent.model ? escapeHtml(agent.model) : '',
         agent.pane ? escapeHtml(agent.pane) : '',
     ].filter(Boolean);
+    const countLabel = unobserved
+        ? (agent.inbox_error ? `inbox error: ${escapeHtml(agent.inbox_error)}` : 'inbox unobserved')
+        : `${escapeHtml(unread)} unread / ${escapeHtml(urgent)} urgent`;
 
     return `
         <div class="agent">
@@ -136,26 +148,100 @@ function renderMailAgent(agent: MailAgent): string {
                     <div class="muted">${metaParts.join(' · ')}</div>
                 </div>
             </div>
-            <div class="muted">${escapeHtml(unread)} unread / ${escapeHtml(urgent)} urgent</div>
+            <div class="muted">${countLabel}</div>
         </div>
     `;
 }
 
-function renderMail(mail?: RobotMail): string {
+function renderMail(mail?: RobotMail, fallbackStatus?: AgentMailStatus, mailErrorMessage?: string): string {
+    const prefixBlocks: string[] = [];
+    if (mailErrorMessage) {
+        prefixBlocks.push(`<div class="alert-banner">Mail fetch error: ${escapeHtml(mailErrorMessage)}</div>`);
+    }
     if (!mail) {
-        return '<div class="muted">Mail status unavailable.</div>';
+        if (!fallbackStatus) {
+            return prefixBlocks.length > 0
+                ? prefixBlocks.join('')
+                : '<div class="muted">Mail status unavailable.</div>';
+        }
+        if (!fallbackStatus.available) {
+            if (fallbackStatus.error) {
+                prefixBlocks.push(`<div class="alert-banner">Mail error: ${escapeHtml(fallbackStatus.error)}</div>`);
+            }
+            prefixBlocks.push('<div class="muted">Mail server offline.</div>');
+            return prefixBlocks.join('');
+        }
+        const blocks: string[] = [...prefixBlocks];
+        if (fallbackStatus.error) {
+            blocks.push(`<div class="alert-banner">Mail error: ${escapeHtml(fallbackStatus.error)}</div>`);
+        }
+        if (fallbackStatus.complete === false) {
+            const limitNote = typeof fallbackStatus.limit_per_inbox === 'number' && fallbackStatus.limit_per_inbox > 0
+                ? ` (limit ${escapeHtml(fallbackStatus.limit_per_inbox)} per inbox)`
+                : '';
+            blocks.push(`<div class="muted" style="margin-bottom:6px;">Inbox scan bounded${limitNote}; counts may be partial.</div>`);
+        }
+        const errorEntries = Object.entries(fallbackStatus.inbox_errors ?? {}).sort(([a], [b]) => a.localeCompare(b));
+        for (const [agentName, errText] of errorEntries) {
+            blocks.push(`<div class="muted">${escapeHtml(agentName)}: inbox error: ${escapeHtml(errText)}</div>`);
+        }
+        if (blocks.length === 0) {
+            return '<div class="muted">Mail status unavailable.</div>';
+        }
+        return blocks.join('');
     }
     if (!mail.available) {
-        return '<div class="muted">Mail server offline.</div>';
+        const blocks: string[] = [...prefixBlocks];
+        if (mail.error) {
+            blocks.push(`<div class="alert-banner">Mail error: ${escapeHtml(mail.error)}</div>`);
+        }
+        blocks.push('<div class="muted">Mail server offline.</div>');
+        return blocks.join('');
     }
+    const blocks: string[] = [...prefixBlocks];
     if (mail.error) {
-        return `<div class="muted">Mail error: ${escapeHtml(mail.error)}</div>`;
+        blocks.push(`<div class="alert-banner">Mail error: ${escapeHtml(mail.error)}</div>`);
+    }
+    for (const warning of mail.warnings ?? []) {
+        if (warning) {
+            blocks.push(`<div class="alert-banner">Mail warning: ${escapeHtml(warning)}</div>`);
+        }
+    }
+    if (mail.messages?.complete === false) {
+        const limitNote = typeof mail.messages.limit_per_inbox === 'number' && mail.messages.limit_per_inbox > 0
+            ? ` (limit ${escapeHtml(mail.messages.limit_per_inbox)} per inbox)`
+            : '';
+        blocks.push(`<div class="muted" style="margin-bottom:6px;">Inbox scan bounded${limitNote}; counts may be partial.</div>`);
+    }
+    if (typeof mail.messages?.pending_ack === 'number' && mail.messages.pending_ack > 0) {
+        blocks.push(`<div class="muted" style="margin-bottom:6px;">${escapeHtml(mail.messages.pending_ack)} message${mail.messages.pending_ack === 1 ? '' : 's'} pending ack</div>`);
     }
     const agents = mail.agents || [];
-    if (!agents.length) {
-        return '<div class="muted">No registered agents.</div>';
+    const unmapped = mail.unmapped_agents || [];
+    const renderedNames = new Set<string>();
+    for (const a of [...agents, ...unmapped]) {
+        const name = a.agent_name || a.name;
+        if (name) {
+            renderedNames.add(name);
+        }
     }
-    return agents.map(a => renderMailAgent(a)).join('');
+    if (agents.length > 0) {
+        blocks.push(agents.map(a => renderMailAgent(a)).join(''));
+    }
+    if (unmapped.length > 0) {
+        blocks.push('<div class="muted" style="margin:8px 0 4px;">Unmapped Agents</div>');
+        blocks.push(unmapped.map(a => renderMailAgent(a)).join(''));
+    }
+    const extraInboxErrors = Object.entries(fallbackStatus?.inbox_errors ?? {})
+        .filter(([agentName]) => !renderedNames.has(agentName))
+        .sort(([a], [b]) => a.localeCompare(b));
+    for (const [agentName, errText] of extraInboxErrors) {
+        blocks.push(`<div class="muted">${escapeHtml(agentName)}: inbox error: ${escapeHtml(errText)}</div>`);
+    }
+    if (agents.length === 0 && unmapped.length === 0 && extraInboxErrors.length === 0 && !mail.error && blocks.length === 0) {
+        blocks.push('<div class="muted">No registered agents.</div>');
+    }
+    return blocks.join('');
 }
 
 function formatReservationExpiry(res: MailReservation): string {
@@ -368,7 +454,7 @@ export function renderDashboardHtml(
     const primary = pickPrimarySession(status, options.workspaceName);
     const primarySessionAttr = escapeAttr(primary?.name ?? '');
     const mailOnline = mail?.available ?? status.agent_mail?.available ?? false;
-    const mailHtml = renderMail(mail);
+    const mailHtml = renderMail(mail, status.agent_mail, options.mailErrorMessage);
     const reservations = mail?.file_reservations || [];
     const lockHtml = renderReservations(reservations);
     const beadsCardHtml = renderBeadsCard(status.beads);
@@ -563,14 +649,18 @@ export class NtmDashboard {
         this.updateInFlight = true;
         const generation = ++this.renderGeneration;
         try {
+            let mailErrorMessage: string | undefined;
             const [status, mail] = await Promise.all([
                 this.client.getStatus(),
-                this.client.getMail().catch(() => undefined),
+                this.client.getMail().catch((mailErr: unknown) => {
+                    mailErrorMessage = mailErr instanceof Error ? mailErr.message : String(mailErr);
+                    return undefined;
+                }),
             ]);
             if (this.disposed || generation !== this.renderGeneration) {
                 return;
             }
-            this.panel.webview.html = this.getHtmlForWebview(status, mail);
+            this.panel.webview.html = this.getHtmlForWebview(status, mail, undefined, mailErrorMessage);
         } catch (e) {
             if (this.disposed || generation !== this.renderGeneration) {
                 return;
@@ -592,10 +682,11 @@ export class NtmDashboard {
         }
     }
 
-    public getHtmlForWebview(status: RobotStatus, mail?: RobotMail, errorMessage?: string): string {
+    public getHtmlForWebview(status: RobotStatus, mail?: RobotMail, errorMessage?: string, mailErrorMessage?: string): string {
         return renderDashboardHtml(status, mail, {
             workspaceName: vscode.workspace.name,
             errorMessage,
+            mailErrorMessage,
         });
     }
 }

@@ -247,6 +247,9 @@ export interface AgentMailStatus {
     urgent_messages?: number;
     total_locks?: number;
     threads_known?: number;
+    complete?: boolean;
+    limit_per_inbox?: number;
+    inbox_errors?: Record<string, string>;
     error?: string;
     agents?: Record<string, AgentMailSessionStats>;
 }
@@ -284,6 +287,7 @@ export interface AgentInfo {
     context_percent?: number;
     current_bead?: string | null;
     pending_mail?: number;
+    pending_mail_observed?: boolean;
     last_output_age_sec?: number;
 }
 
@@ -339,6 +343,8 @@ export interface MailMessageCounts {
     unread: number;
     urgent: number;
     pending_ack: number;
+    complete?: boolean;
+    limit_per_inbox?: number;
 }
 
 export interface MailAgent {
@@ -349,6 +355,8 @@ export interface MailAgent {
     model?: string;
     unread_count?: number;
     urgent_count?: number;
+    inbox_observed?: boolean;
+    inbox_error?: string;
     last_active_ts?: string;
 }
 
@@ -375,6 +383,7 @@ export const SUPPORTED_ATTENTION_ACTIONS = [
     'unpin',
     'snooze',
     'dismiss',
+    'restore',
 ] as const;
 
 export type AttentionMutationAction = typeof SUPPORTED_ATTENTION_ACTIONS[number];
@@ -519,8 +528,28 @@ export interface AttentionItem {
     pinned: boolean;
     muted: boolean;
     snoozed_until?: string;
+    handled_through_cursor?: number;
     override_priority?: string;
     resurfacing_policy?: string;
+}
+
+export interface SpawnAgentMailStatus {
+    available?: boolean;
+    project_registered?: boolean;
+    agents_registered?: number;
+    agents_failed?: number;
+    agent_map?: Record<string, string>;
+    local_agent_map?: Record<string, string>;
+    session_agent?: string;
+}
+
+export interface SpawnResult {
+    session?: string;
+    agent_mail?: SpawnAgentMailStatus;
+    spawn?: {
+        session?: string;
+        agent_mail?: SpawnAgentMailStatus;
+    };
 }
 
 export interface AttentionMutationResult {
@@ -957,6 +986,7 @@ function normalizeAgent(raw: unknown): AgentInfo {
         context_percent: typeof obj.context_percent === 'number' ? obj.context_percent : undefined,
         current_bead: typeof obj.current_bead === 'string' ? obj.current_bead : (obj.current_bead === null ? null : undefined),
         pending_mail: typeof obj.pending_mail === 'number' ? obj.pending_mail : undefined,
+        pending_mail_observed: typeof obj.pending_mail_observed === 'boolean' ? obj.pending_mail_observed : undefined,
         last_output_age_sec: typeof obj.last_output_age_sec === 'number' ? obj.last_output_age_sec : undefined,
     };
 }
@@ -1091,6 +1121,20 @@ function normalizeAgentMailStatus(raw: Record<string, unknown>): AgentMailStatus
         }
     }
 
+    let inboxErrors: Record<string, string> | undefined;
+    const rawInboxErrors = asRecord(rawMail.inbox_errors);
+    if (rawInboxErrors) {
+        const parsed: Record<string, string> = {};
+        for (const [name, errVal] of Object.entries(rawInboxErrors)) {
+            if (typeof errVal === 'string' && errVal.length > 0) {
+                parsed[name] = errVal;
+            }
+        }
+        if (Object.keys(parsed).length > 0) {
+            inboxErrors = parsed;
+        }
+    }
+
     return {
         available: Boolean(rawMail.available),
         server_url: typeof rawMail.server_url === 'string' ? rawMail.server_url : undefined,
@@ -1100,6 +1144,9 @@ function normalizeAgentMailStatus(raw: Record<string, unknown>): AgentMailStatus
         urgent_messages: urgentMessages,
         total_locks: typeof rawMail.total_locks === 'number' ? rawMail.total_locks : undefined,
         threads_known: typeof rawMail.threads_known === 'number' ? rawMail.threads_known : undefined,
+        complete: typeof rawMail.complete === 'boolean' ? rawMail.complete : undefined,
+        limit_per_inbox: typeof rawMail.limit_per_inbox === 'number' ? rawMail.limit_per_inbox : undefined,
+        inbox_errors: inboxErrors,
         error: typeof rawMail.error === 'string' ? rawMail.error : undefined,
         agents: agentsMap,
     };
@@ -1508,6 +1555,10 @@ export function normalizeAttentionList(raw: unknown): AttentionItem[] {
                 pinned: Boolean(it.pinned),
                 muted: Boolean(it.muted),
                 snoozed_until: typeof it.snoozed_until === 'string' ? it.snoozed_until : undefined,
+                handled_through_cursor:
+                    typeof it.handled_through_cursor === 'number' && Number.isFinite(it.handled_through_cursor) && it.handled_through_cursor > 0
+                        ? it.handled_through_cursor
+                        : undefined,
                 override_priority: typeof it.override_priority === 'string' ? it.override_priority : undefined,
                 resurfacing_policy: typeof it.resurfacing_policy === 'string' ? it.resurfacing_policy : undefined,
             };
@@ -2441,13 +2492,23 @@ export class NtmClient {
         return this.getSnapshot();
     }
 
-    async spawn(session: string, args: string[]): Promise<void> {
+    async spawn(session: string, args: string[]): Promise<SpawnResult | undefined> {
         const cleanArgs = args.filter(a => a.trim().length > 0);
         const finalArgs = ['spawn', session, ...cleanArgs];
         if (!finalArgs.includes('--json')) {
             finalArgs.push('--json');
         }
-        await this.run(finalArgs, { timeoutMs: LONG_CLI_TIMEOUT_MS });
+        const stdout = await this.run(finalArgs, { timeoutMs: LONG_CLI_TIMEOUT_MS });
+        const trimmed = stdout.trim();
+        if (!trimmed) {
+            return undefined;
+        }
+        try {
+            const parsed = JSON.parse(trimmed) as SpawnResult;
+            return parsed && typeof parsed === 'object' ? parsed : undefined;
+        } catch {
+            return undefined;
+        }
     }
 
     async send(session: string, prompt: string, targets: string[] = []): Promise<void> {

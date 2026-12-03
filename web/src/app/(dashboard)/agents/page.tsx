@@ -133,7 +133,7 @@ export default function AgentsPage() {
   const [forceInterrupt, setForceInterrupt] = useState(false);
 
   const [notice, setNotice] = useState<{
-    kind: "success" | "error";
+    kind: "success" | "warning" | "error";
     text: string;
   } | null>(null);
 
@@ -146,6 +146,7 @@ export default function AgentsPage() {
     queryFn: async () => {
       const sessionsResponse = await apiFetch<SessionsResponse>("/api/v1/sessions");
       const sessions = sessionsResponse.sessions ?? [];
+      const failedSessions: Array<{ name: string; error: string }> = [];
       const perSession = await Promise.all(
         sessions.map(async (session) => {
           try {
@@ -156,8 +157,13 @@ export default function AgentsPage() {
               ...agent,
               session_id: agent.session_id || session.name,
             }));
-          } catch {
-            // A single unreachable session must not blank the whole roster.
+          } catch (sessionErr) {
+            // A single unreachable session must not blank the whole roster,
+            // but operators must see which sessions could not be observed.
+            failedSessions.push({
+              name: session.name,
+              error: formatApiErrorMessage(sessionErr),
+            });
             return [] as AgentRecord[];
           }
         })
@@ -165,6 +171,7 @@ export default function AgentsPage() {
       return {
         sessions,
         agents: perSession.flat(),
+        failedSessions,
       };
     },
     refetchInterval: 10000,
@@ -175,6 +182,10 @@ export default function AgentsPage() {
     [fleetData?.sessions]
   );
   const agentList = useMemo(() => fleetData?.agents ?? [], [fleetData?.agents]);
+  const failedSessions = useMemo(
+    () => fleetData?.failedSessions ?? [],
+    [fleetData?.failedSessions]
+  );
 
   const spawnMutation = useMutation({
     mutationFn: ({
@@ -194,10 +205,29 @@ export default function AgentsPage() {
       ),
     onSuccess: (res, vars) => {
       const spawnedCount = res.agents?.length ?? 0;
-      setNotice({
-        kind: "success",
-        text: `Spawned ${spawnedCount} agent pane${spawnedCount === 1 ? "" : "s"} in session "${res.session || vars.sessionId}".`,
-      });
+      const sessionName = res.session || vars.sessionId;
+      const agentsFailed = res.agent_mail?.agents_failed ?? 0;
+      const localEntries = Object.entries(
+        res.agent_mail?.local_agent_map ?? {}
+      ).sort(([a], [b]) => a.localeCompare(b));
+      if (agentsFailed > 0 || localEntries.length > 0) {
+        const unconfirmedCount = Math.max(agentsFailed, localEntries.length);
+        const localSummary =
+          localEntries.length > 0
+            ? ` (local-only identities: ${localEntries
+                .map(([pane, name]) => `${pane}=${name}`)
+                .join(", ")})`
+            : "";
+        setNotice({
+          kind: "warning",
+          text: `Spawned ${spawnedCount} agent pane${spawnedCount === 1 ? "" : "s"} in session "${sessionName}", but Agent Mail registration was unconfirmed for ${unconfirmedCount} agent${unconfirmedCount === 1 ? "" : "s"}${localSummary}.`,
+        });
+      } else {
+        setNotice({
+          kind: "success",
+          text: `Spawned ${spawnedCount} agent pane${spawnedCount === 1 ? "" : "s"} in session "${sessionName}".`,
+        });
+      }
       void queryClient.invalidateQueries({ queryKey: ["agents"] });
       void queryClient.invalidateQueries({ queryKey: ["sessions"] });
     },
@@ -226,12 +256,32 @@ export default function AgentsPage() {
         }
       ),
     onSuccess: (res, vars) => {
-      const delivered = res.successful?.length ?? res.targets?.length ?? 0;
-      setNotice({
-        kind: "success",
-        text: `Sent prompt to ${delivered} pane${delivered === 1 ? "" : "s"} in session "${res.session || vars.sessionId}".`,
-      });
-      setPromptMessage("");
+      const failed = res.failed ?? [];
+      const delivered = Array.isArray(res.successful)
+        ? res.successful.length
+        : res.blocked || failed.length > 0
+          ? 0
+          : (res.targets?.length ?? 0);
+      const sessionName = res.session || vars.sessionId;
+      if (res.blocked || failed.length > 0) {
+        const failedSummary =
+          failed.length > 0
+            ? ` (${failed
+                .map((item) => `${item.pane || "pane"}: ${item.error}`)
+                .join("; ")})`
+            : "";
+        const blockedNote = res.blocked ? " [blocked by safety policy]" : "";
+        setNotice({
+          kind: delivered > 0 ? "warning" : "error",
+          text: `Sent prompt to ${delivered} pane${delivered === 1 ? "" : "s"} in session "${sessionName}", ${failed.length} failed${blockedNote}${failedSummary}.`,
+        });
+      } else {
+        setNotice({
+          kind: "success",
+          text: `Sent prompt to ${delivered} pane${delivered === 1 ? "" : "s"} in session "${sessionName}".`,
+        });
+        setPromptMessage("");
+      }
       void queryClient.invalidateQueries({ queryKey: ["agents"] });
     },
     onError: (err) => {
@@ -261,10 +311,22 @@ export default function AgentsPage() {
     onSuccess: (res, vars) => {
       const interruptedCount = res.interrupted?.length ?? 0;
       const readyCount = res.ready_for_input?.length ?? 0;
-      setNotice({
-        kind: "success",
-        text: `Interrupted ${interruptedCount} pane${interruptedCount === 1 ? "" : "s"} in session "${res.session || vars.sessionId}" (${readyCount} ready for input).`,
-      });
+      const failed = res.failed ?? [];
+      const sessionName = res.session || vars.sessionId;
+      if (failed.length > 0) {
+        const failedSummary = failed
+          .map((item) => `${item.pane || "pane"}: ${item.reason}`)
+          .join("; ");
+        setNotice({
+          kind: interruptedCount > 0 ? "warning" : "error",
+          text: `Interrupted ${interruptedCount} pane${interruptedCount === 1 ? "" : "s"} in session "${sessionName}" (${readyCount} ready for input), ${failed.length} failed (${failedSummary}).`,
+        });
+      } else {
+        setNotice({
+          kind: "success",
+          text: `Interrupted ${interruptedCount} pane${interruptedCount === 1 ? "" : "s"} in session "${sessionName}" (${readyCount} ready for input).`,
+        });
+      }
       void queryClient.invalidateQueries({ queryKey: ["agents"] });
     },
     onError: (err) => {
@@ -423,11 +485,13 @@ export default function AgentsPage() {
 
         {notice && (
           <div
-            role={notice.kind === "error" ? "alert" : "status"}
+            role={notice.kind === "success" ? "status" : "alert"}
             className={`rounded-lg border px-4 py-2.5 text-sm flex items-center justify-between gap-3 ${
               notice.kind === "error"
                 ? "bg-red-50 border-red-200 text-red-800 dark:bg-red-900/20 dark:border-red-800 dark:text-red-200"
-                : "bg-emerald-50 border-emerald-200 text-emerald-800 dark:bg-emerald-900/20 dark:border-emerald-800 dark:text-emerald-200"
+                : notice.kind === "warning"
+                  ? "bg-amber-50 border-amber-200 text-amber-900 dark:bg-amber-900/20 dark:border-amber-800 dark:text-amber-200"
+                  : "bg-emerald-50 border-emerald-200 text-emerald-800 dark:bg-emerald-900/20 dark:border-emerald-800 dark:text-emerald-200"
             }`}
           >
             <span>{notice.text}</span>
@@ -718,6 +782,18 @@ export default function AgentsPage() {
             Error loading agents:{" "}
             {error instanceof Error ? error.message : "Unknown error"}
           </p>
+        </div>
+      )}
+
+      {failedSessions.length > 0 && (
+        <div
+          role="alert"
+          className="p-3 bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 rounded-md text-xs text-amber-900 dark:text-amber-200"
+        >
+          Could not inspect agents for {failedSessions.length} session
+          {failedSessions.length === 1 ? "" : "s"}:{" "}
+          {failedSessions.map((s) => `${s.name} (${s.error})`).join("; ")}.
+          Displayed roster may be incomplete.
         </div>
       )}
 

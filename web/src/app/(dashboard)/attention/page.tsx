@@ -9,7 +9,7 @@
  *   - POST /api/v1/attention/items/{cursor}/state
  */
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   apiFetch,
@@ -93,19 +93,59 @@ function formatTimestamp(ts?: string): string {
   return parsed.toLocaleString();
 }
 
+interface StateOverrideEntry {
+  item: AttentionItemState;
+  appliedAt: number;
+}
+
 function readEventState(
   event: AttentionEvent,
-  overrides: Record<number, AttentionItemState>
-): { state: string; pinned: boolean; snoozedUntil?: string } {
-  const override = overrides[event.cursor];
-  if (override) {
+  overrides: Record<number, StateOverrideEntry>
+): {
+  state: string;
+  pinned: boolean;
+  snoozedUntil?: string;
+  handledThroughCursor?: number;
+  resurfaced: boolean;
+  resurfaceReason?: string;
+} {
+  const details = (event.details ?? {}) as Record<string, unknown>;
+  const detailHandled =
+    typeof details.attention_handled_through_cursor === "number" &&
+    details.attention_handled_through_cursor > 0
+      ? details.attention_handled_through_cursor
+      : undefined;
+  const resurfaced = Boolean(details.resurfaced);
+  const resurfaceReason =
+    typeof details.resurface_reason === "string" &&
+    details.resurface_reason.length > 0
+      ? details.resurface_reason
+      : undefined;
+
+  const override = overrides[event.cursor]?.item;
+  const snoozeExpired =
+    override?.state === "snoozed" &&
+    typeof override.snoozed_until === "string" &&
+    Number.isFinite(Date.parse(override.snoozed_until)) &&
+    Date.parse(override.snoozed_until) <= Date.now();
+  if (override && !snoozeExpired) {
+    const overrideState = override.state || "new";
+    const overrideHandled =
+      typeof override.handled_through_cursor === "number" &&
+      override.handled_through_cursor > 0
+        ? override.handled_through_cursor
+        : undefined;
+    const preserveResurfaced = overrideState === "new";
     return {
-      state: override.state || "new",
+      state: overrideState,
       pinned: Boolean(override.pinned),
-      snoozedUntil: override.snoozed_until,
+      snoozedUntil:
+        overrideState === "snoozed" ? override.snoozed_until : undefined,
+      handledThroughCursor: overrideHandled,
+      resurfaced: preserveResurfaced ? resurfaced : false,
+      resurfaceReason: preserveResurfaced ? resurfaceReason : undefined,
     };
   }
-  const details = (event.details ?? {}) as Record<string, unknown>;
   const detailState =
     typeof details.attention_state === "string" ? details.attention_state : "";
   const detailPinned = Boolean(details.attention_pinned);
@@ -113,10 +153,28 @@ function readEventState(
     typeof details.attention_snoozed_until === "string"
       ? details.attention_snoozed_until
       : undefined;
+  const detailSnoozeExpired =
+    detailState === "snoozed" &&
+    typeof detailSnoozed === "string" &&
+    Number.isFinite(Date.parse(detailSnoozed)) &&
+    Date.parse(detailSnoozed) <= Date.now();
+  if (detailSnoozeExpired) {
+    return {
+      state: "new",
+      pinned: detailPinned,
+      snoozedUntil: undefined,
+      handledThroughCursor: detailHandled,
+      resurfaced,
+      resurfaceReason,
+    };
+  }
   return {
     state: detailState || "new",
     pinned: detailPinned,
-    snoozedUntil: detailSnoozed,
+    snoozedUntil: detailState === "snoozed" ? detailSnoozed : undefined,
+    handledThroughCursor: detailHandled,
+    resurfaced,
+    resurfaceReason,
   };
 }
 
@@ -129,7 +187,7 @@ export default function AttentionPage() {
   const [sinceCursor, setSinceCursor] = useState<number>(0);
   const [hideDismissed, setHideDismissed] = useState<boolean>(true);
   const [stateOverrides, setStateOverrides] = useState<
-    Record<number, AttentionItemState>
+    Record<number, StateOverrideEntry>
   >({});
   const [notice, setNotice] = useState<{
     kind: "success" | "error";
@@ -176,7 +234,48 @@ export default function AttentionPage() {
     refetchInterval: 10_000,
   });
 
+  // Drop optimistic overrides once fresher server data arrives with
+  // authoritative annotations (or when an override's snooze has expired) so
+  // expired snoozes, resurfaced events, and external CLI mutations are never shadowed.
+  useEffect(() => {
+    const updatedAt = eventsQuery.dataUpdatedAt;
+    if (!updatedAt) return;
+    const eventsByCursor = new Map<number, AttentionEvent>();
+    for (const ev of eventsQuery.data?.events ?? []) {
+      eventsByCursor.set(ev.cursor, ev);
+    }
+    const now = Date.now();
+    setStateOverrides((prev) => {
+      const entries = Object.entries(prev);
+      if (entries.length === 0) return prev;
+      let changed = false;
+      const next: Record<number, StateOverrideEntry> = {};
+      for (const [key, entry] of entries) {
+        const cursor = Number(key);
+        const ev = eventsByCursor.get(cursor);
+        const details = (ev?.details ?? {}) as Record<string, unknown>;
+        const serverAnnotated =
+          typeof details.attention_state === "string" ||
+          Boolean(details.resurfaced);
+        const expired =
+          entry.item.state === "snoozed" &&
+          typeof entry.item.snoozed_until === "string" &&
+          Number.isFinite(Date.parse(entry.item.snoozed_until)) &&
+          Date.parse(entry.item.snoozed_until) <= now;
+        if (!ev || expired || (updatedAt >= entry.appliedAt && serverAnnotated)) {
+          changed = true;
+          continue;
+        }
+        next[cursor] = entry;
+      }
+      return changed ? next : prev;
+    });
+  }, [eventsQuery.dataUpdatedAt, eventsQuery.data]);
+
   const stateMutation = useMutation({
+    onMutate: async () => {
+      await queryClient.cancelQueries({ queryKey: ["attention", "events"] });
+    },
     mutationFn: async ({
       cursor,
       body,
@@ -192,12 +291,14 @@ export default function AttentionPage() {
         }
       );
     },
-    onSuccess: (response, variables) => {
+    onSuccess: async (response, variables) => {
+      await queryClient.cancelQueries({ queryKey: ["attention", "events"] });
       const updated = response.result?.attention_state;
       if (updated) {
+        const appliedAt = Date.now();
         setStateOverrides((prev) => ({
           ...prev,
-          [variables.cursor]: updated,
+          [variables.cursor]: { item: updated, appliedAt },
         }));
       }
       setNotice({
@@ -516,6 +617,17 @@ export default function AttentionPage() {
                           pinned
                         </span>
                       )}
+                      {itemState.resurfaced && (
+                        <span
+                          title={itemState.resurfaceReason || "Event resurfaced after prior handling"}
+                          className="px-2 py-0.5 text-xs font-medium rounded bg-orange-100 text-orange-800 dark:bg-orange-900/40 dark:text-orange-200"
+                        >
+                          resurfaced
+                          {itemState.resurfaceReason
+                            ? `: ${itemState.resurfaceReason}`
+                            : ""}
+                        </span>
+                      )}
                       {ev.session && (
                         <span className="text-xs font-mono text-blue-600 dark:text-blue-400">
                           {ev.session}
@@ -538,11 +650,29 @@ export default function AttentionPage() {
                           Snoozed until {formatTimestamp(itemState.snoozedUntil)}
                         </span>
                       )}
+                      {itemState.handledThroughCursor && (
+                        <span>
+                          Handled through #{itemState.handledThroughCursor}
+                        </span>
+                      )}
                     </div>
                   </div>
 
                   {/* Operator Actions */}
                   <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    {itemState.state !== "new" && (
+                      <button
+                        type="button"
+                        disabled={busyForCursor}
+                        onClick={() =>
+                          triggerAction(ev.cursor, { action: "restore" })
+                        }
+                        aria-label={`Restore item ${ev.cursor}`}
+                        className="px-2.5 py-1 text-xs font-medium rounded border border-sky-300 dark:border-sky-700 text-sky-700 dark:text-sky-300 hover:bg-sky-50 dark:hover:bg-sky-900/30 disabled:opacity-50"
+                      >
+                        Restore
+                      </button>
+                    )}
                     <button
                       type="button"
                       disabled={busyForCursor}

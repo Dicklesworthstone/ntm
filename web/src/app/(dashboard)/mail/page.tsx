@@ -12,7 +12,7 @@ import { apiFetch, type ApiEnvelope } from "@/lib/api/client";
 import { MailContactsPanel } from "@/components/mail/MailContactsPanel";
 
 interface Agent {
-  id: number;
+  id?: number;
   name: string;
   program?: string;
   model?: string;
@@ -36,6 +36,11 @@ interface InboxMessage {
   kind?: string;
   body_md?: string;
   read_at?: string | null;
+  acknowledged_at?: string | null;
+}
+
+function isPendingAck(message: InboxMessage): boolean {
+  return Boolean(message.ack_required && !message.acknowledged_at);
 }
 
 interface MailInboxResponse extends ApiEnvelope {
@@ -139,6 +144,8 @@ export default function MailPage() {
     useState<ImportanceFilter>("all");
   const [ackOnly, setAckOnly] = useState(false);
   const [selectedMessageId, setSelectedMessageId] = useState<number | null>(null);
+  const [selectedSearchHit, setSelectedSearchHit] =
+    useState<MailSearchResultItem | null>(null);
   const [replyBody, setReplyBody] = useState("");
   const [searchInput, setSearchInput] = useState("");
   const [submittedSearch, setSubmittedSearch] = useState("");
@@ -281,7 +288,7 @@ export default function MailPage() {
       if (importanceFilter !== "all" && message.importance !== importanceFilter) {
         return false;
       }
-      if (ackOnly && !message.ack_required) {
+      if (ackOnly && !isPendingAck(message)) {
         return false;
       }
       return true;
@@ -289,6 +296,9 @@ export default function MailPage() {
   }, [messageList, importanceFilter, ackOnly]);
 
   useEffect(() => {
+    if (selectedSearchHit && selectedSearchHit.id === selectedMessageId) {
+      return;
+    }
     if (selectedMessageId === null && filteredMessages.length > 0) {
       setSelectedMessageId(filteredMessages[0].id);
       return;
@@ -299,12 +309,52 @@ export default function MailPage() {
     ) {
       setSelectedMessageId(filteredMessages[0]?.id ?? null);
     }
-  }, [filteredMessages, selectedMessageId]);
+  }, [filteredMessages, selectedMessageId, selectedSearchHit]);
+
+  const inActiveInbox = useMemo(() => {
+    if (selectedMessageId === null) return false;
+    return messageList.some((message) => message.id === selectedMessageId);
+  }, [messageList, selectedMessageId]);
+
+  const selectedMessageDetailQuery = useQuery({
+    queryKey: ["mail", "message", selectedMessageId],
+    queryFn: () =>
+      apiFetch<ApiEnvelope & { message?: InboxMessage }>(
+        `/api/v1/mail/messages/${encodeURIComponent(String(selectedMessageId ?? ""))}`
+      ),
+    enabled:
+      selectedMessageId !== null &&
+      !inActiveInbox &&
+      selectedSearchHit?.id === selectedMessageId,
+    retry: false,
+  });
 
   const selectedMessage = useMemo(() => {
     if (selectedMessageId === null) return null;
-    return messageList.find((message) => message.id === selectedMessageId) ?? null;
-  }, [messageList, selectedMessageId]);
+    const fromInbox = messageList.find((message) => message.id === selectedMessageId);
+    if (fromInbox) return fromInbox;
+    const fromDetail = selectedMessageDetailQuery.data?.message;
+    if (fromDetail && fromDetail.id === selectedMessageId) {
+      return fromDetail;
+    }
+    if (selectedSearchHit && selectedSearchHit.id === selectedMessageId) {
+      return {
+        id: selectedSearchHit.id,
+        subject: selectedSearchHit.subject,
+        from: selectedSearchHit.from,
+        created_ts: selectedSearchHit.created_ts,
+        thread_id: selectedSearchHit.thread_id,
+        importance: selectedSearchHit.importance,
+        ack_required: selectedSearchHit.ack_required,
+      } satisfies InboxMessage;
+    }
+    return null;
+  }, [
+    messageList,
+    selectedMessageDetailQuery.data?.message,
+    selectedMessageId,
+    selectedSearchHit,
+  ]);
 
   const threadSummaryQuery = useQuery({
     queryKey: ["mail", "thread", selectedMessage?.thread_id],
@@ -322,7 +372,7 @@ export default function MailPage() {
   }, [messageList]);
 
   const ackRequiredCount = useMemo(() => {
-    return messageList.filter((message) => message.ack_required).length;
+    return messageList.filter((message) => isPendingAck(message)).length;
   }, [messageList]);
 
   const reservationGroups = useMemo(() => {
@@ -429,6 +479,7 @@ export default function MailPage() {
       );
       setReplyBody("");
       queryClient.invalidateQueries({ queryKey: ["mail", "inbox"] });
+      queryClient.invalidateQueries({ queryKey: ["mail", "thread"] });
       setStatusNotice({ type: "success", message: "Reply sent." });
     } catch (error) {
       setStatusNotice({ type: "error", message: getErrorMessage(error) });
@@ -666,13 +717,20 @@ export default function MailPage() {
             <input
               list="mail-agents"
               value={agentName}
-              onChange={(event) => setAgentName(event.target.value)}
+              onChange={(event) => {
+                setSelectedSearchHit(null);
+                setSelectedMessageId(null);
+                setAgentName(event.target.value);
+              }}
               placeholder="Select agent..."
               className="mt-1 w-56 rounded-md border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 px-3 py-2 text-sm text-gray-900 dark:text-white"
             />
             <datalist id="mail-agents">
               {(agentsQuery.data?.agents ?? []).map((agent) => (
-                <option key={agent.id} value={agent.name} />
+                <option
+                  key={agent.id != null ? `${agent.id}-${agent.name}` : agent.name}
+                  value={agent.name}
+                />
               ))}
             </datalist>
           </div>
@@ -1011,9 +1069,9 @@ export default function MailPage() {
                 key={hit.id}
                 type="button"
                 onClick={() => {
-                  if (messageList.some((m) => m.id === hit.id)) {
-                    setSelectedMessageId(hit.id);
-                  }
+                  const inFilteredInbox = filteredMessages.some((m) => m.id === hit.id);
+                  setSelectedSearchHit(inFilteredInbox ? null : hit);
+                  setSelectedMessageId(hit.id);
                 }}
                 className="text-left rounded border border-gray-200 dark:border-gray-700 bg-gray-50/70 dark:bg-gray-900/40 px-3 py-2 hover:border-blue-400 transition-colors"
               >
@@ -1096,7 +1154,10 @@ export default function MailPage() {
                   <button
                     key={message.id}
                     type="button"
-                    onClick={() => setSelectedMessageId(message.id)}
+                    onClick={() => {
+                      setSelectedSearchHit(null);
+                      setSelectedMessageId(message.id);
+                    }}
                     className={`w-full text-left rounded-md border px-3 py-3 transition-colors ${
                       isSelected
                         ? "border-blue-400 bg-blue-50 dark:bg-blue-900/20"
@@ -1126,9 +1187,14 @@ export default function MailPage() {
                         >
                           {message.importance}
                         </span>
-                        {message.ack_required && (
+                        {isPendingAck(message) && (
                           <span className="text-[10px] uppercase text-red-500">
                             Ack required
+                          </span>
+                        )}
+                        {message.ack_required && message.acknowledged_at && (
+                          <span className="text-[10px] uppercase text-emerald-600 dark:text-emerald-400">
+                            Acknowledged
                           </span>
                         )}
                       </div>
@@ -1176,9 +1242,14 @@ export default function MailPage() {
                     >
                       {selectedMessage.importance}
                     </span>
-                    {selectedMessage.ack_required && (
+                    {inActiveInbox && isPendingAck(selectedMessage) && (
                       <span className="text-[10px] uppercase text-red-500">
                         Ack required
+                      </span>
+                    )}
+                    {inActiveInbox && selectedMessage.ack_required && selectedMessage.acknowledged_at && (
+                      <span className="text-[10px] uppercase text-emerald-600 dark:text-emerald-400">
+                        Acknowledged
                       </span>
                     )}
                   </div>
@@ -1188,7 +1259,22 @@ export default function MailPage() {
                   <div>Recipients: Available in message threads and replies.</div>
                   <div>Thread: {selectedMessage.thread_id || "—"}</div>
                   <div>
-                    Read: {selectedMessage.read_at ? formatTimestamp(selectedMessage.read_at) : "Unread"}
+                    Read:{" "}
+                    {!inActiveInbox
+                      ? "Not in selected inbox"
+                      : selectedMessage.read_at
+                        ? formatTimestamp(selectedMessage.read_at)
+                        : "Unread"}
+                  </div>
+                  <div>
+                    Acknowledged:{" "}
+                    {!inActiveInbox
+                      ? "Not in selected inbox"
+                      : selectedMessage.acknowledged_at
+                        ? formatTimestamp(selectedMessage.acknowledged_at)
+                        : selectedMessage.ack_required
+                          ? "Pending"
+                          : "Not required"}
                   </div>
                 </div>
 
@@ -1196,7 +1282,12 @@ export default function MailPage() {
                   <button
                     type="button"
                     onClick={handleMarkRead}
-                    disabled={!agentName || actionBusy.read}
+                    disabled={!agentName || !inActiveInbox || actionBusy.read}
+                    title={
+                      !inActiveInbox
+                        ? "Select a recipient agent whose inbox contains this message to mark read"
+                        : undefined
+                    }
                     className="px-3 py-1.5 rounded-md text-xs font-medium border border-gray-200 dark:border-gray-700 text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-700 disabled:opacity-50"
                   >
                     Mark read
@@ -1204,10 +1295,15 @@ export default function MailPage() {
                   <button
                     type="button"
                     onClick={handleAck}
-                    disabled={!agentName || actionBusy.ack || !selectedMessage.ack_required}
+                    disabled={!agentName || !inActiveInbox || actionBusy.ack || !isPendingAck(selectedMessage)}
+                    title={
+                      !inActiveInbox
+                        ? "Select a recipient agent whose inbox contains this message to acknowledge"
+                        : undefined
+                    }
                     className="px-3 py-1.5 rounded-md text-xs font-medium border border-red-200 text-red-600 dark:border-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-900/20 disabled:opacity-50"
                   >
-                    Acknowledge
+                    {inActiveInbox && selectedMessage.acknowledged_at ? "Acknowledged" : "Acknowledge"}
                   </button>
                 </div>
 
@@ -1216,8 +1312,18 @@ export default function MailPage() {
                     Body
                   </div>
                   <div className="mt-2 whitespace-pre-wrap text-sm text-gray-800 dark:text-gray-100">
-                    {selectedMessage.body_md ||
-                      "No body content available."}
+                    {!inActiveInbox && selectedMessageDetailQuery.isLoading ? (
+                      <span className="text-gray-500 dark:text-gray-400">
+                        Loading archived message body...
+                      </span>
+                    ) : !inActiveInbox && selectedMessageDetailQuery.error ? (
+                      <span className="text-amber-700 dark:text-amber-300">
+                        Could not load archived message body:{" "}
+                        {getErrorMessage(selectedMessageDetailQuery.error)}
+                      </span>
+                    ) : (
+                      selectedMessage.body_md || "No body content available."
+                    )}
                   </div>
                 </div>
               </div>

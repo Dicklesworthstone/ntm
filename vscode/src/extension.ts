@@ -1469,9 +1469,22 @@ export function activate(context: vscode.ExtensionContext, clientOverride?: NtmC
         }
 
         try {
-            await client.spawn(session, spawnArgs);
+            const spawnResult = await client.spawn(session, spawnArgs);
             currentSession = session;
-            vscode.window.showInformationMessage(`Spawned session ${session} (${spawnArgs.join(' ')})`);
+            const agentMail = spawnResult?.agent_mail ?? spawnResult?.spawn?.agent_mail;
+            const agentsFailed = agentMail?.agents_failed ?? 0;
+            const localEntries = Object.entries(agentMail?.local_agent_map ?? {}).sort(([a], [b]) => a.localeCompare(b));
+            if (agentsFailed > 0 || localEntries.length > 0) {
+                const unconfirmedCount = Math.max(agentsFailed, localEntries.length);
+                const localSummary = localEntries.length > 0
+                    ? ` (local-only: ${localEntries.map(([pane, name]) => `${pane}=${name}`).join(', ')})`
+                    : '';
+                vscode.window.showWarningMessage(
+                    `Spawned session ${session} (${spawnArgs.join(' ')}), but Agent Mail registration was unconfirmed for ${unconfirmedCount} agent${unconfirmedCount === 1 ? '' : 's'}${localSummary}.`
+                );
+            } else {
+                vscode.window.showInformationMessage(`Spawned session ${session} (${spawnArgs.join(' ')})`);
+            }
             updateStatus(client, statusBarItem);
             treeProvider.refresh();
             fileDecorationProvider.refresh();

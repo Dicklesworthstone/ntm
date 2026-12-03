@@ -15,6 +15,7 @@ import {
     mapBackpressureLevel,
     normalizeAnalyticsResult,
     normalizeAssignWorkResult,
+    normalizeAttentionList,
     normalizeAuditResult,
     normalizeBackpressure,
     normalizeDoctorResult,
@@ -576,6 +577,91 @@ describe('Dashboard Webview CSP & XSS Remediation', () => {
         assert.ok(!escapeAttr(attrBreakout).includes('"'));
     });
 
+    it('surfaces partial mail errors alongside readable agents, bounded scan notices, and unobserved inboxes', async () => {
+        const snapshotPayload = {
+            ...REAL_SNAPSHOT_PAYLOAD,
+            sessions: [
+                {
+                    ...REAL_SNAPSHOT_PAYLOAD.sessions[0],
+                    agents: [
+                        {
+                            type: 'claude',
+                            pane: '%1',
+                            state: 'idle',
+                            is_active: true,
+                            pending_mail: 0,
+                            pending_mail_observed: false,
+                        },
+                    ],
+                },
+            ],
+            agent_mail: {
+                available: true,
+                complete: false,
+                limit_per_inbox: 25,
+                inbox_errors: { RedStone: 'timeout' },
+                total_unread: 2,
+                urgent_messages: 1,
+            },
+        };
+        const client = new NtmClient({
+            execFile: async () => ({ stdout: JSON.stringify(snapshotPayload), stderr: '' }),
+        });
+        const status = await client.getStatus();
+        assert.equal(status.sessions[0].agents[0].pending_mail_observed, false);
+        assert.equal(status.agent_mail?.complete, false);
+        assert.equal(status.agent_mail?.limit_per_inbox, 25);
+        assert.deepEqual(status.agent_mail?.inbox_errors, { RedStone: 'timeout' });
+
+        const partialMail: RobotMail = {
+            generated_at: '2026-11-12T20:24:30Z',
+            available: true,
+            error: 'RedStone inbox timed out',
+            messages: {
+                total: 25,
+                unread: 2,
+                urgent: 1,
+                pending_ack: 1,
+                complete: false,
+                limit_per_inbox: 25,
+            },
+            agents: [
+                {
+                    agent_name: 'BlueLake',
+                    program: 'claude-code',
+                    unread_count: 2,
+                    urgent_count: 1,
+                    inbox_observed: true,
+                },
+                {
+                    agent_name: 'RedStone',
+                    program: 'codex-cli',
+                    unread_count: 0,
+                    urgent_count: 0,
+                    inbox_observed: false,
+                    inbox_error: 'timeout',
+                },
+                {
+                    agent_name: 'GreenCove',
+                    program: 'gemini-cli',
+                    inbox_observed: false,
+                },
+            ],
+        };
+
+        const html = renderDashboardHtml(status, partialMail);
+        assert.ok(html.includes('Mail error: RedStone inbox timed out'), 'must keep partial mail error banner');
+        assert.ok(html.includes('Inbox scan bounded (limit 25 per inbox); counts may be partial.'), 'must render bounded scan notice');
+        assert.ok(html.includes('BlueLake') && html.includes('2 unread / 1 urgent'), 'must still render readable agents on partial error');
+        assert.ok(html.includes('RedStone') && html.includes('inbox error: timeout'), 'must render per-agent inbox error instead of 0 unread');
+        assert.ok(html.includes('GreenCove') && html.includes('inbox unobserved'), 'must render unobserved inbox state instead of 0 unread');
+
+        // When getMail() fails (mail === undefined), fallback status.agent_mail warnings still render.
+        const fallbackHtml = renderDashboardHtml(status, undefined);
+        assert.ok(fallbackHtml.includes('Inbox scan bounded (limit 25 per inbox); counts may be partial.'), 'fallback must surface bounded scan warning');
+        assert.ok(fallbackHtml.includes('RedStone: inbox error: timeout'), 'fallback must surface status.agent_mail.inbox_errors');
+    });
+
     it('dispatches delegated Webview button messages (attach, dashboard, refresh, spawn, send) to VS Code commands', async () => {
         let refreshCalls = 0;
         const client = new NtmClient({
@@ -1112,8 +1198,8 @@ describe('NtmClient Ensemble & Attention Methods (argv, JSON parsing, error hand
         assert.equal(urgentOnly.length, 2);
         assert.deepEqual(urgentOnly.map(i => i.cursor), [42, 41]);
 
-        // Verify all 5 attention mutation actions (ack, pin, unpin, snooze, dismiss)
-        assert.deepEqual(SUPPORTED_ATTENTION_ACTIONS, ['ack', 'pin', 'unpin', 'snooze', 'dismiss']);
+        // Verify all 6 attention mutation actions (ack, pin, unpin, snooze, dismiss, restore)
+        assert.deepEqual(SUPPORTED_ATTENTION_ACTIONS, ['ack', 'pin', 'unpin', 'snooze', 'dismiss', 'restore']);
 
         const expectedArgvByAction: Record<AttentionMutationAction, string[]> = {
             ack: ['attention', 'ack', '42', '--json'],
@@ -1121,6 +1207,7 @@ describe('NtmClient Ensemble & Attention Methods (argv, JSON parsing, error hand
             unpin: ['attention', 'unpin', '42', '--json'],
             snooze: ['attention', 'snooze', '42', '--until=30m', '--json'],
             dismiss: ['attention', 'dismiss', '42', '--json'],
+            restore: ['attention', 'restore', '42', '--json'],
         };
 
         for (const action of SUPPORTED_ATTENTION_ACTIONS) {
@@ -3019,6 +3106,125 @@ describe('Wave 12: VSCode ntm.runDoctor, ntm.preflightPrompt & ntm.assignWork', 
                 sub.dispose();
             }
         }
+    });
+
+    it('Wave AG: retains locks on unavailable mail, renders lock conflicts, mail diagnostics, handled_through_cursor, and spawn warnings', async () => {
+        resetVscodeMock();
+        mockState.workspaceFolders = [{ uri: vscode.Uri.file('/workspace') }];
+
+        // 1. NtmFileDecorationProvider retains previous reservations on offline/errored mail
+        //    and prioritizes multi-holder exclusive conflicts over single-holder badges.
+        let mailPayload: RobotMail = {
+            generated_at: '2026-12-03T00:00:00Z',
+            available: true,
+            file_reservations: [
+                { id: 1, pattern: 'src/**/*.ts', agent: 'BlueLake', exclusive: false, expires_in_seconds: 600, reason: 'reading' },
+                { id: 2, pattern: 'src/app.ts', agent: 'RedPeak', exclusive: true, expires_in_seconds: 600, reason: 'editing' },
+            ],
+        };
+        const fakeClient = {
+            getMail: async () => mailPayload,
+        } as unknown as NtmClient;
+        const provider = new NtmFileDecorationProvider(fakeClient);
+        await provider.refresh();
+        const conflictDeco = provider.provideFileDecoration(vscode.Uri.file('/workspace/src/app.ts'));
+        assert.equal(conflictDeco?.badge, '⚠');
+        assert.ok(conflictDeco?.tooltip?.includes('BlueLake'));
+        assert.ok(conflictDeco?.tooltip?.includes('RedPeak'));
+
+        // Offline/error mail or list_reservations warning must preserve previous reservations instead of blanking them.
+        mailPayload = {
+            generated_at: '2026-12-03T00:01:00Z',
+            available: false,
+            error: 'connection refused',
+            file_reservations: [],
+        };
+        await provider.refresh();
+        assert.equal(provider.provideFileDecoration(vscode.Uri.file('/workspace/src/app.ts'))?.badge, '⚠');
+
+        mailPayload = {
+            generated_at: '2026-12-03T00:01:30Z',
+            available: true,
+            warnings: ['list_reservations failed: timeout'],
+        };
+        await provider.refresh();
+        assert.equal(provider.provideFileDecoration(vscode.Uri.file('/workspace/src/app.ts'))?.badge, '⚠');
+
+        // Healthy response with omitted file_reservations (Go omitempty for 0 locks) must clear stale badges.
+        mailPayload = {
+            generated_at: '2026-12-03T00:02:00Z',
+            available: true,
+        };
+        await provider.refresh();
+        assert.equal(provider.provideFileDecoration(vscode.Uri.file('/workspace/src/app.ts')), undefined);
+        provider.dispose();
+
+        // 2. renderDashboardHtml renders mailErrorMessage, mail.error on offline mail,
+        //    unmapped_agents, warnings, pending_ack, and pending_mail_observed === false.
+        const html = renderDashboardHtml(
+            {
+                generated_at: '2026-12-03T00:00:00Z',
+                system: { version: '1.40.0', os: 'linux' },
+                sessions: [{
+                    name: 'demo',
+                    exists: true,
+                    attached: true,
+                    windows: 1,
+                    panes: 1,
+                    agent_count: 1,
+                    agents: [{
+                        type: 'claude',
+                        pane: '%1',
+                        is_active: true,
+                        pending_mail_observed: false,
+                    }],
+                }],
+                summary: { total_sessions: 1, total_agents: 1, attached_count: 1 },
+            },
+            {
+                generated_at: '2026-12-03T00:00:00Z',
+                available: true,
+                warnings: ['session map incomplete'],
+                messages: { total: 4, unread: 2, urgent: 1, pending_ack: 3, complete: true },
+                agents: [],
+                unmapped_agents: [{ agent_name: 'OrphanBear', unread_count: 1, urgent_count: 0 }],
+            },
+            { mailErrorMessage: 'rpc timeout' }
+        );
+        assert.ok(html.includes('mail unobserved'));
+        assert.ok(html.includes('Mail fetch error: rpc timeout'));
+        assert.ok(html.includes('Mail warning: session map incomplete'));
+        assert.ok(html.includes('3 messages pending ack'));
+        assert.ok(html.includes('OrphanBear'));
+
+        // 3. normalizeAttentionList preserves handled_through_cursor & NtmClient.spawn returns agent_mail.
+        const normalized = normalizeAttentionList({
+            success: true,
+            items: [{
+                cursor: 50,
+                category: 'mail',
+                type: 'ack_required',
+                severity: 'warning',
+                actionability: 'action_required',
+                summary: 'Ack pending',
+                state: 'acknowledged',
+                handled_through_cursor: 48,
+            }],
+        });
+        assert.equal(normalized[0].handled_through_cursor, 48);
+
+        const spawnClient = new NtmClient({
+            execFile: async () => ({
+                stdout: JSON.stringify({
+                    session: 'demo',
+                    agent_mail: { available: false, agents_failed: 1, local_agent_map: { '%1': 'BlueLake' } },
+                }),
+                stderr: '',
+            }),
+        });
+        const spawnRes = await spawnClient.spawn('demo', ['--cc=1']);
+        assert.equal(spawnRes?.agent_mail?.agents_failed, 1);
+        assert.equal(spawnRes?.agent_mail?.local_agent_map?.['%1'], 'BlueLake');
     });
 });
 

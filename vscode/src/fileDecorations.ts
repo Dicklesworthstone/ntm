@@ -77,7 +77,18 @@ export class NtmFileDecorationProvider implements vscode.FileDecorationProvider 
             if (this.disposed) {
                 return;
             }
-            this.reservations = mail.file_reservations || [];
+            const reservationReadFailed = (mail.warnings ?? []).some(w =>
+                w.startsWith('list_reservations failed')
+            );
+            if (mail.available === false || reservationReadFailed) {
+                return;
+            }
+            const isInboxOnlyError =
+                typeof mail.error === 'string' && mail.error.startsWith('fetch_inbox ');
+            if (mail.error && !isInboxOnlyError && !Array.isArray(mail.file_reservations)) {
+                return;
+            }
+            this.reservations = Array.isArray(mail.file_reservations) ? mail.file_reservations : [];
             this._onDidChangeFileDecorations.fire(undefined);
         } catch {
             // Preserve last known reservation decorations across transient errors.
@@ -117,19 +128,38 @@ export class NtmFileDecorationProvider implements vscode.FileDecorationProvider 
             return undefined;
         }
 
-        for (const res of this.reservations) {
-            if (matchesReservationPattern(relativePath, res.pattern)) {
-                return {
-                    badge: res.exclusive ? '🔒' : '👁',
-                    tooltip: `${res.exclusive ? 'Locked' : 'Watched'} by ${res.agent}${res.reason ? ` (${res.reason})` : ''}`,
-                    color: res.exclusive
-                        ? new vscode.ThemeColor('gitDecoration.modifiedResourceForeground')
-                        : new vscode.ThemeColor('gitDecoration.untrackedResourceForeground'),
-                };
-            }
+        const matches = this.reservations.filter(res =>
+            matchesReservationPattern(relativePath, res.pattern)
+        );
+        if (matches.length === 0) {
+            return undefined;
         }
 
-        return undefined;
+        const uniqueHolders = Array.from(
+            new Set(matches.map(res => res.agent).filter(Boolean))
+        ).sort((a, b) => a.localeCompare(b));
+        const hasExclusive = matches.some(res => res.exclusive);
+        const reasons = Array.from(
+            new Set(matches.map(res => res.reason).filter((r): r is string => Boolean(r)))
+        );
+        const reasonSuffix = reasons.length > 0 ? ` (${reasons.join('; ')})` : '';
+
+        if (hasExclusive && uniqueHolders.length > 1) {
+            return {
+                badge: '⚠',
+                tooltip: `Reservation conflict (${uniqueHolders.join(', ')})${reasonSuffix}`,
+                color: new vscode.ThemeColor('gitDecoration.conflictingResourceForeground'),
+            };
+        }
+
+        const holderLabel = uniqueHolders.join(', ') || matches[0].agent;
+        return {
+            badge: hasExclusive ? '🔒' : '👁',
+            tooltip: `${hasExclusive ? 'Locked' : 'Watched'} by ${holderLabel}${reasonSuffix}`,
+            color: hasExclusive
+                ? new vscode.ThemeColor('gitDecoration.modifiedResourceForeground')
+                : new vscode.ThemeColor('gitDecoration.untrackedResourceForeground'),
+        };
     }
 
     dispose(): void {
