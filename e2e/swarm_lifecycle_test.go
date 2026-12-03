@@ -822,12 +822,15 @@ func mustRunBeadClaimBR(t *testing.T, brPath, dir string, env []string, args ...
 	cmd := exec.CommandContext(ctx, brPath, args...)
 	cmd.Dir = dir
 	cmd.Env = append([]string(nil), env...)
-	output, err := cmd.CombinedOutput()
+	// Parse stdout only; br diagnostics on stderr are reported on failure.
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	output, err := cmd.Output()
 	if ctx.Err() == context.DeadlineExceeded {
-		t.Fatalf("br command timed out: %q", args)
+		t.Fatalf("br command timed out: %q stderr=%s", args, stderr.String())
 	}
 	if err != nil {
-		t.Fatalf("br %q: %v output=%s", args, err, output)
+		t.Fatalf("br %q: %v stdout=%s stderr=%s", args, err, output, stderr.String())
 	}
 	return output
 }
