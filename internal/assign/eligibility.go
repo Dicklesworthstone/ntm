@@ -31,7 +31,16 @@ type CandidateWorkItem struct {
 	Ephemeral  bool
 	Template   bool
 	Wisp       bool
+	// OpenChildren are the item's parent-child children that are not closed.
+	// Only a live tracker read knows them; plan-time triage leaves this empty.
+	OpenChildren []string
 }
+
+// SkipReasonParentWithOpenChildren marks a non-epic bead that still has open
+// children: its work is in those children, so dispatching it as well would
+// duplicate it (ntm#414). Once every child is closed the bead is ordinary
+// work again, so its own wrap-up can be assigned.
+const SkipReasonParentWithOpenChildren = "parent_with_open_children"
 
 // DependencyStatus represents one blocking dependency's ID and status.
 type DependencyStatus struct {
@@ -69,6 +78,9 @@ func ClassifyWorkItem(
 	// open unlabeled epic must never be dispatched to a worker pane.
 	if isContainerType != nil && isContainerType(item.Type) {
 		return &SkippedBead{BeadID: item.ID, BeadTitle: item.Title, Reason: "container_issue_type"}
+	}
+	if len(item.OpenChildren) > 0 {
+		return &SkippedBead{BeadID: item.ID, BeadTitle: item.Title, Reason: SkipReasonParentWithOpenChildren}
 	}
 
 	if operatorGated != nil {

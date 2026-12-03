@@ -678,6 +678,7 @@ func (c *SessionCoordinator) filterActionableRecommendations(ctx context.Context
 		}
 		live := recommendation
 		var trackerStatus string
+		var openChildren []string
 		var err error
 		switch {
 		case c.workItemDetailsFn != nil:
@@ -692,6 +693,7 @@ func (c *SessionCoordinator) filterActionableRecommendations(ctx context.Context
 				live.Labels = append([]string(nil), details.Labels...)
 				live.BlockedBy = append([]string(nil), details.BlockedBy...)
 				live.Type = liveIssueType(details.IssueType, recommendation.Type)
+				openChildren = details.OpenChildren
 			}
 		case c.workItemStatusFn != nil:
 			trackerStatus, err = bv.ReadForMutationContext(ctx, c.projectKey, func() (string, error) {
@@ -710,6 +712,7 @@ func (c *SessionCoordinator) filterActionableRecommendations(ctx context.Context
 				live.Labels = append([]string(nil), details.Labels...)
 				live.BlockedBy = append([]string(nil), details.BlockedBy...)
 				live.Type = liveIssueType(details.IssueType, recommendation.Type)
+				openChildren = details.OpenChildren
 			}
 		}
 		if err != nil {
@@ -726,6 +729,11 @@ func (c *SessionCoordinator) filterActionableRecommendations(ctx context.Context
 			if strings.TrimSpace(live.Type) == "" {
 				return nil, terminalRecommendation, fmt.Errorf(
 					"recommendation %s has no verified issue type; refusing to auto-assign unverified work", recommendation.ID)
+			}
+			// A parent whose children are still open is a grouping node like an
+			// epic: its work is dispatched through the children (ntm#414).
+			if len(openChildren) > 0 {
+				continue
 			}
 			if recommendationPassesSemanticGatesWithOperatorLabels(live, c.operatorGatedLabels) {
 				filtered = append(filtered, live)

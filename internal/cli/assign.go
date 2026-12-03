@@ -936,6 +936,8 @@ func classifyLiveAssignmentDetailsWithGate(details *bv.BeadAssignmentDetails, ac
 		Ephemeral:  details.Ephemeral,
 		Template:   details.Template,
 		Wisp:       details.Wisp,
+
+		OpenChildren: append([]string(nil), details.OpenChildren...),
 	}, activeAssignments, bv.IsContainerBeadType, operatorGated, time.Now()))
 }
 
@@ -1029,55 +1031,62 @@ type AssignCommandOptions struct {
 // because the last attempt to assign it found no file paths to reserve.
 const SkipReasonNoReservablePaths = "no_reservable_paths"
 
-// assignReservationPathDeferral is how long watch mode keeps planning around a
-// bead that names no reservable paths before reading it again.
-const assignReservationPathDeferral = 10 * time.Minute
+// assignBeadDeferral is how long watch mode keeps planning around a bead that
+// execution refused for a reason in the bead itself before reading it again.
+const assignBeadDeferral = 10 * time.Minute
 
 // assignBeadDeferrals remembers, for the lifetime of one `assign --watch`,
-// the beads that execution refused because their title and description name
-// no file to reserve. Without it the planner picks the same top-ranked bead
-// for the idle pane on every scan, the refusal repeats, and lower-ranked
-// beads that do list their files never reach an idle pane (ntm#408). The
-// watch's ready-work scan and its completion-triggered reassignment run
-// concurrently, so access is locked.
+// the beads that execution refused for a reason only the bead itself can
+// change: no file to reserve in its title or description (ntm#408), or open
+// children that hold its work (ntm#414). Plan-time triage cannot see either,
+// so without this the planner picks the same top-ranked bead for the idle pane
+// on every scan, the refusal repeats, and lower-ranked beads never reach an
+// idle pane. The watch's ready-work scan and its completion-triggered
+// reassignment run concurrently, so access is locked.
 type assignBeadDeferrals struct {
-	mu    sync.Mutex
-	until map[string]time.Time
+	mu      sync.Mutex
+	entries map[string]assignBeadDeferralEntry
+}
+
+type assignBeadDeferralEntry struct {
+	until  time.Time
+	reason string
 }
 
 func newAssignBeadDeferrals() *assignBeadDeferrals {
-	return &assignBeadDeferrals{until: make(map[string]time.Time)}
+	return &assignBeadDeferrals{entries: make(map[string]assignBeadDeferralEntry)}
 }
 
-// deferBead sets the bead aside until now+d and returns that time.
-func (d *assignBeadDeferrals) deferBead(beadID string, now time.Time, delay time.Duration) time.Time {
+// deferBead sets the bead aside for delay with the skip reason the planner
+// reports meanwhile, and returns when the deferral ends.
+func (d *assignBeadDeferrals) deferBead(beadID, reason string, now time.Time, delay time.Duration) time.Time {
 	until := now.Add(delay)
 	if d == nil || strings.TrimSpace(beadID) == "" {
 		return until
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.until[beadID] = until
+	d.entries[beadID] = assignBeadDeferralEntry{until: until, reason: reason}
 	return until
 }
 
-// deferredUntil reports whether the bead is still set aside at now, forgetting
+// deferredReason reports why the bead is still set aside at now, forgetting
 // deferrals that have run out.
-func (d *assignBeadDeferrals) deferredUntil(beadID string, now time.Time) (time.Time, bool) {
+func (d *assignBeadDeferrals) deferredReason(beadID string, now time.Time) (string, bool) {
 	if d == nil {
-		return time.Time{}, false
+		return "", false
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	until, ok := d.until[beadID]
+	entry, ok := d.entries[beadID]
 	if !ok {
-		return time.Time{}, false
+		return "", false
 	}
-	if !now.Before(until) {
-		delete(d.until, beadID)
-		return time.Time{}, false
+	if !now.Before(entry.until) {
+		delete(d.entries, beadID)
+		return "", false
 	}
-	return until, true
+	return entry.reason, true
 }
 
 // withoutDeferredBeads drops beads that are still set aside and reports each
@@ -1089,8 +1098,8 @@ func withoutDeferredBeads(beads []bv.BeadPreview, deferrals *assignBeadDeferrals
 	kept := make([]bv.BeadPreview, 0, len(beads))
 	var skipped []SkippedItem
 	for _, bead := range beads {
-		if _, deferred := deferrals.deferredUntil(bead.ID, now); deferred {
-			skipped = append(skipped, SkippedItem{BeadID: bead.ID, BeadTitle: bead.Title, Reason: SkipReasonNoReservablePaths})
+		if reason, deferred := deferrals.deferredReason(bead.ID, now); deferred {
+			skipped = append(skipped, SkippedItem{BeadID: bead.ID, BeadTitle: bead.Title, Reason: reason})
 			continue
 		}
 		kept = append(kept, bead)

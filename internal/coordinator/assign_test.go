@@ -3864,6 +3864,38 @@ func TestFilterActionableRecommendationsSkipsDependencyAndOperatorGates(t *testi
 	}
 }
 
+// TestFilterActionableRecommendationsSkipsParentsWithOpenChildren covers
+// ntm#414 for `ntm coordinator run`: a task whose children are still open is a
+// grouping node like an epic; the children are dispatched instead. Once its
+// children are all closed it is ordinary work again.
+func TestFilterActionableRecommendationsSkipsParentsWithOpenChildren(t *testing.T) {
+	t.Parallel()
+	c := New("recommendation-parent-gate", t.TempDir(), nil, "CoordinatorAgent")
+	c.workItemDetailsFn = func(_ context.Context, beadID string) (*bv.BeadAssignmentDetails, error) {
+		details := &bv.BeadAssignmentDetails{ID: beadID, Title: beadID, IssueType: "task", Status: "open"}
+		if beadID == "ntm-parent" {
+			details.OpenChildren = []string{"ntm-parent.1"}
+		}
+		return details, nil
+	}
+	source := []bv.TriageRecommendation{
+		{ID: "ntm-parent", Type: "task", Status: "open"},
+		{ID: "ntm-parent.1", Type: "task", Status: "open"},
+		{ID: "ntm-finished-parent", Type: "task", Status: "open"},
+	}
+	filtered, terminal, err := c.filterActionableRecommendations(t.Context(), source, nil)
+	if err != nil || terminal {
+		t.Fatalf("filter: terminal=%v err=%v", terminal, err)
+	}
+	var ids []string
+	for _, recommendation := range filtered {
+		ids = append(ids, recommendation.ID)
+	}
+	if want := []string{"ntm-parent.1", "ntm-finished-parent"}; !reflect.DeepEqual(ids, want) {
+		t.Fatalf("filtered = %v, want %v", ids, want)
+	}
+}
+
 func TestRecommendationPassesSemanticGatesUsesCanonicalOperatorLabels(t *testing.T) {
 	t.Parallel()
 

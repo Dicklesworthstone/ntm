@@ -146,6 +146,12 @@ func executeAssignmentsEnhanced(ctx context.Context, session string, out *Assign
 		}
 		if skip := classifyLiveAssignmentDetailsForProject(projectDir, liveDetails, activeBeads); skip != nil {
 			out.Errors = append(out.Errors, fmt.Sprintf("%s: live bead validation: %s", item.BeadID, skip.Reason))
+			if skip.Reason == assign.SkipReasonParentWithOpenChildren {
+				if !opts.Quiet {
+					fmt.Printf("  Not assigning %s: it has open children (%s); their work is assigned instead\n", item.BeadID, strings.Join(liveDetails.OpenChildren, ", "))
+				}
+				deferRefusedBead(opts, item, skip.Reason)
+			}
 			failCount++
 			continue
 		}
@@ -162,12 +168,7 @@ func executeAssignmentsEnhanced(ctx context.Context, session string, out *Assign
 				if !opts.Quiet {
 					fmt.Printf("  Not assigning %s: %v\n", item.BeadID, reservationErr)
 				}
-				if opts.beadDeferrals != nil {
-					until := opts.beadDeferrals.deferBead(item.BeadID, time.Now(), assignReservationPathDeferral)
-					if !opts.Quiet {
-						fmt.Printf("  Skipping %s until %s so other ready beads can use pane %s\n", item.BeadID, until.Format("15:04:05"), item.PaneTarget)
-					}
-				}
+				deferRefusedBead(opts, item, SkipReasonNoReservablePaths)
 				failCount++
 				continue
 			}
@@ -330,6 +331,19 @@ func executeAssignmentsEnhanced(ctx context.Context, session string, out *Assign
 	}
 
 	return nil
+}
+
+// deferRefusedBead sets a bead refused for a reason in the bead itself aside
+// for the rest of a watch's scans, so the pane goes to the next ready bead.
+// Outside watch mode there is no deferral set and this does nothing.
+func deferRefusedBead(opts *AssignCommandOptions, item *AssignmentItem, reason string) {
+	if opts == nil || opts.beadDeferrals == nil || item == nil {
+		return
+	}
+	until := opts.beadDeferrals.deferBead(item.BeadID, reason, time.Now(), assignBeadDeferral)
+	if !opts.Quiet {
+		fmt.Printf("  Skipping %s until %s so other ready beads can use pane %s\n", item.BeadID, until.Format("15:04:05"), item.PaneTarget)
+	}
 }
 
 // rollbackUndeliveredAssignment undoes the generation this execution just

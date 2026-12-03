@@ -111,6 +111,42 @@ func TestParseBeadAssignmentDetailsOutput(t *testing.T) {
 	}
 }
 
+// TestParseBeadAssignmentDetailsOutputOpenChildren pins ntm#414: `br show`
+// lists a parent's children under dependents with dependency_type
+// parent-child, and only the ones not yet closed hold the parent's work.
+func TestParseBeadAssignmentDetailsOutputOpenChildren(t *testing.T) {
+	t.Parallel()
+
+	details, err := parseBeadAssignmentDetailsOutput(`[{
+		"id":"ntm-parent",
+		"title":"Track B",
+		"issue_type":"task",
+		"status":"open",
+		"dependents":[
+			{"id":"ntm-parent.3","title":"Slice 3","status":"in_progress","dependency_type":"parent-child"},
+			{"id":"ntm-parent.1","title":"Slice 1","status":"open","dependency_type":"parent-child"},
+			{"id":"ntm-parent.2","title":"Slice 2","status":"closed","dependency_type":"parent-child"},
+			{"id":"ntm-parent.4","title":"Slice 4","status":"tombstone","dependency_type":"parent-child"},
+			{"id":"ntm-follow-up","title":"Waits on Track B","status":"open","dependency_type":"blocks"}
+		]
+	}]`)
+	if err != nil {
+		t.Fatalf("parse parent: %v", err)
+	}
+	if want := []string{"ntm-parent.1", "ntm-parent.3"}; !reflect.DeepEqual(details.OpenChildren, want) {
+		t.Fatalf("open children = %v, want %v", details.OpenChildren, want)
+	}
+
+	leaf, err := parseBeadAssignmentDetailsOutput(`[{"id":"ntm-leaf","title":"Leaf","issue_type":"task","status":"open",
+		"dependents":[{"id":"ntm-parent.2","status":"closed","dependency_type":"parent-child"}]}]`)
+	if err != nil {
+		t.Fatalf("parse leaf: %v", err)
+	}
+	if len(leaf.OpenChildren) != 0 {
+		t.Fatalf("parent with only closed children reported open children %v", leaf.OpenChildren)
+	}
+}
+
 func TestParseBeadAssignmentDetailsOutputReadyGates(t *testing.T) {
 	t.Parallel()
 

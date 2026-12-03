@@ -1500,6 +1500,7 @@ type undeliveredAssignFixture struct {
 
 	mu       sync.Mutex
 	owners   map[string]string
+	claimed  []string
 	released []string
 }
 
@@ -1563,6 +1564,7 @@ func newUndeliveredAssignFixture(t *testing.T, refuseObservation func(call int32
 	claimBeadForAssignmentWithPolicy = func(_ context.Context, _ string, beadID, actor string, _ []string) (bv.BeadClaimResult, error) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
+		f.claimed = append(f.claimed, beadID)
 		if owner := f.owners[beadID]; owner != "" {
 			return bv.BeadClaimResult{}, fmt.Errorf("%w: %s is owned by %s", bv.ErrBeadAlreadyClaimed, beadID, owner)
 		}
@@ -1925,6 +1927,67 @@ func TestExecuteAssignmentsReleasesLeasesLeftOnTerminalGeneration(t *testing.T) 
 	})
 }
 
+// TestAssignWatchSkipsParentWithOpenChildren covers ntm#414 for `ntm assign`
+// and `assign --watch`: plan-time triage lists a parent task and its child as
+// ready, so the planner may pick the parent. The live read must refuse it
+// before any claim, and the watch must then offer the pane to the child.
+func TestAssignWatchSkipsParentWithOpenChildren(t *testing.T) {
+	f := newUndeliveredAssignFixture(t, nil)
+	const parent, child = "ntm-414", "ntm-414.1"
+	getBeadAssignmentDetailsForAssignment = func(_ context.Context, _ string, beadID string) (*bv.BeadAssignmentDetails, error) {
+		details := &bv.BeadAssignmentDetails{ID: beadID, Title: "Track B", IssueType: "task", Status: "open"}
+		if beadID == parent {
+			details.OpenChildren = []string{child}
+		} else {
+			details.Title = "Track B slice 1"
+		}
+		return details, nil
+	}
+	previousRecommendations, previousCycles := getActionableRecommendationsForAssign, checkAssignCycles
+	t.Cleanup(func() {
+		getActionableRecommendationsForAssign, checkAssignCycles = previousRecommendations, previousCycles
+	})
+	getActionableRecommendationsForAssign = func(context.Context, string, int) ([]bv.TriageRecommendation, error) {
+		return []bv.TriageRecommendation{
+			{ID: parent, Title: "Track B", Type: "task", Status: "open", Priority: 0, Score: 0.9},
+			{ID: child, Title: "Track B slice 1", Type: "task", Status: "open", Priority: 2, Score: 0.3},
+		}, nil
+	}
+	checkAssignCycles = func(context.Context, string, bool) ([][]string, error) { return nil, nil }
+	opts := &AssignCommandOptions{
+		Session: f.session, ProjectDir: f.projectDir, Template: "impl", Quiet: true, Auto: true,
+		Timeout: 10 * time.Second, NoCASS: true, policyProject: f.projectDir,
+		beadDeferrals: newAssignBeadDeferrals(),
+	}
+	plan := func(scan string) *AssignOutputEnhanced {
+		t.Helper()
+		out, err := getAssignOutputEnhanced(t.Context(), opts)
+		if err != nil || len(out.Assignments) != 1 {
+			t.Fatalf("%s scan: plan=%+v err=%v, want one assignment", scan, out, err)
+		}
+		return out
+	}
+
+	first := plan("first")
+	if first.Assignments[0].BeadID != parent {
+		t.Fatalf("first scan planned %s, want the top-ranked parent", first.Assignments[0].BeadID)
+	}
+	if err := executeAssignmentsEnhanced(t.Context(), f.session, first, opts); err == nil ||
+		len(first.Errors) == 0 || !strings.Contains(first.Errors[0], "parent_with_open_children") {
+		t.Fatalf("err=%v errors=%v, want the parent refused by live validation", err, first.Errors)
+	}
+	f.mu.Lock()
+	claimed := append([]string(nil), f.claimed...)
+	f.mu.Unlock()
+	if len(claimed) != 0 {
+		t.Fatalf("parent with open children was claimed: %v", claimed)
+	}
+
+	if second := plan("second"); second.Assignments[0].BeadID != child {
+		t.Fatalf("second scan planned %s, want the child %s", second.Assignments[0].BeadID, child)
+	}
+}
+
 // TestAssignWatchSetsAsideBeadWithoutReservablePaths covers ntm#408: with
 // reservations on, a top-ranked bead whose title and description name no file
 // is refused at execution. The watch must then plan the idle pane for the next
@@ -1999,7 +2062,7 @@ func TestAssignWatchSetsAsideBeadWithoutReservablePaths(t *testing.T) {
 
 	// After the back-off the bead is considered again, so a description fixed
 	// in the meantime is picked up.
-	opts.beadDeferrals.deferBead(pathless, time.Now(), -time.Second)
+	opts.beadDeferrals.deferBead(pathless, SkipReasonNoReservablePaths, time.Now(), -time.Second)
 	if third := plan("post-deferral"); third.Assignments[0].BeadID != pathless {
 		t.Fatalf("post-deferral scan planned %s, want %s considered again", third.Assignments[0].BeadID, pathless)
 	}

@@ -3162,6 +3162,9 @@ type BeadAssignmentDetails struct {
 	Labels               []string
 	BlockedBy            []string
 	BlockingDependencies []BeadDependencyState
+	// OpenChildren lists the bead's parent-child children that are neither
+	// closed nor tombstoned. While any remain, the bead's work lives in them.
+	OpenChildren []string
 }
 
 // BeadAssignmentAuthorization defines the tracker ownership states an atomic
@@ -3421,8 +3424,28 @@ func parseBeadAssignmentDetailsOutput(output string) (*BeadAssignmentDetails, er
 		ID: row.ID, Title: row.Title, Description: row.Description, IssueType: row.IssueType, Status: row.Status, Priority: row.Priority,
 		Assignee: row.Assignee, DeferUntil: row.DeferUntil, Pinned: row.Pinned, Ephemeral: row.Ephemeral,
 		Template: row.Template, Wisp: strings.Contains(strings.ToLower(row.ID), "-wisp-"), Labels: labels,
-		BlockedBy: blockedBy, BlockingDependencies: dependencyStates,
+		BlockedBy: blockedBy, BlockingDependencies: dependencyStates, OpenChildren: openChildIDs(row.Dependents),
 	}, nil
+}
+
+// openChildIDs returns the parent-child dependents of a bead that are still
+// open in any sense (not closed or tombstoned), sorted.
+func openChildIDs(dependents []beadShowDependency) []string {
+	var children []string
+	for _, dependent := range dependents {
+		if !strings.EqualFold(strings.TrimSpace(dependent.DependencyType), "parent-child") {
+			continue
+		}
+		status := strings.ToLower(strings.TrimSpace(dependent.Status))
+		if status == "closed" || status == "tombstone" {
+			continue
+		}
+		if id := strings.TrimSpace(dependent.ID); id != "" {
+			children = append(children, id)
+		}
+	}
+	sort.Strings(children)
+	return children
 }
 
 func parseBeadShowAssignmentRow(output string) (beadShowAssignmentRow, error) {
