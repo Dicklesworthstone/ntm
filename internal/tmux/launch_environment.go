@@ -77,6 +77,7 @@ func ValidateLaunchEnvironment(environment map[string]string) error {
 // files. A caller must Close the handoff, including when only doing a dry run.
 type LaunchEnvironment struct {
 	mu          sync.Mutex
+	client      *Client
 	directory   string
 	pipe        string
 	environment map[string]string
@@ -95,6 +96,15 @@ func (*LaunchEnvironment) GoString() string { return "LaunchEnvironment{redacted
 // pane is mutated. Remote panes require recovery on the remote host; a local
 // FIFO must never be mistaken for a remote credential source.
 func NewLaunchEnvironment(ctx context.Context, environment map[string]string) (*LaunchEnvironment, error) {
+	return DefaultClient.NewLaunchEnvironment(ctx, environment)
+}
+
+// NewLaunchEnvironment performs the filesystem and platform preflight for c
+// before a pane is mutated.
+func (c *Client) NewLaunchEnvironment(ctx context.Context, environment map[string]string) (*LaunchEnvironment, error) {
+	if c == nil {
+		c = DefaultClient
+	}
 	if ctx == nil {
 		return nil, errors.New("recovery environment requires a context")
 	}
@@ -104,10 +114,10 @@ func NewLaunchEnvironment(ctx context.Context, environment map[string]string) (*
 	if err := ValidateLaunchEnvironment(environment); err != nil {
 		return nil, err
 	}
-	if DefaultClient.Remote != "" {
+	if c.Remote != "" {
 		return nil, errors.New("explicit environment recovery requires local tmux; run recovery on the remote host")
 	}
-	if err := DefaultClient.PreflightRestartShellContext(ctx); err != nil {
+	if err := c.PreflightRestartShellContext(ctx); err != nil {
 		return nil, err
 	}
 	base, err := filepath.Abs(os.TempDir())
@@ -124,6 +134,7 @@ func NewLaunchEnvironment(ctx context.Context, environment map[string]string) (*
 		return nil, errors.New("cannot create private recovery environment directory")
 	}
 	launch := &LaunchEnvironment{
+		client:      c,
 		directory:   directory,
 		pipe:        filepath.Join(directory, "launch"),
 		environment: make(map[string]string, len(environment)),
@@ -158,8 +169,12 @@ func (launch *LaunchEnvironment) SendIfCurrent(ctx context.Context, target, comm
 	if !enter {
 		return errors.New("recovery environment handoff requires an immediate launch")
 	}
+	client := launch.client
+	if client == nil {
+		client = DefaultClient
+	}
 	return launch.send(ctx, target, command, agentType, func(sendCtx context.Context, pane, keys string, submit bool, kind AgentType) error {
-		return DefaultClient.SendKeysForAgentIfCurrentContext(sendCtx, pane, keys, submit, kind, expectedPID, true)
+		return client.SendKeysForAgentIfCurrentContext(sendCtx, pane, keys, submit, kind, expectedPID, true)
 	})
 }
 

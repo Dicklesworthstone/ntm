@@ -285,12 +285,6 @@ func (j *AttentionJournal) Replay(sinceCursor int64, limit int) ([]AttentionEven
 	return events, j.newest, nil
 }
 
-// ReplayRecent returns up to limit newest retained events with cursor >= minCursor,
-// optionally filtered by session, in ascending cursor order.
-func (j *AttentionJournal) ReplayRecent(minCursor int64, limit int, scope AttentionScope) ([]AttentionEvent, int64) {
-	return j.replayRecentMatching(minCursor, limit, scope.Matches)
-}
-
 func (j *AttentionJournal) replayRecentMatching(minCursor int64, limit int, matches func(AttentionEvent) bool) ([]AttentionEvent, int64) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -1224,6 +1218,7 @@ const (
 	attentionDetailOverrideReason          = "attention_override_reason"
 	attentionDetailOverrideExpiresAt       = "attention_override_expires_at"
 	attentionDetailResurfacingPolicy       = "attention_resurfacing_policy"
+	attentionDetailHandledThroughCursor    = "attention_handled_through_cursor"
 	attentionDetailHiddenReason            = "attention_hidden_reason"
 	attentionDetailExplanationCode         = "attention_explanation_code"
 	attentionDetailResurfaced              = "resurfaced"
@@ -1438,6 +1433,9 @@ func annotateAttentionOperatorState(event AttentionEvent, itemKey string, itemSt
 	if itemState.ResurfacingPolicy != "" {
 		event.Details[attentionDetailResurfacingPolicy] = itemState.ResurfacingPolicy
 	}
+	if itemState.HandledThroughCursor > 0 {
+		event.Details[attentionDetailHandledThroughCursor] = itemState.HandledThroughCursor
+	}
 	if itemState.Pinned && attentionActionabilityRank(event.Actionability) < attentionActionabilityRank(ActionabilityInteresting) {
 		event.Actionability = ActionabilityInteresting
 	}
@@ -1548,22 +1546,21 @@ func (f *AttentionFeed) ReplayForStream(sinceCursor int64, limit int) ([]Attenti
 		return f.journal.Replay(sinceCursor, limit)
 	}
 
-	// Reject an already-diverged legacy feed before establishing a durable
-	// replay boundary. Queued writes do not allocate cursors or enter replay.
-	f.appendMu.Lock()
-	defer f.appendMu.Unlock()
+	// Reject an already-diverged legacy feed before and after reading the
+	// durable snapshot without serializing readers behind writer appendMu.
+	// Queued writes do not allocate cursors or enter replay, and store reads
+	// run concurrently against SQLite WAL snapshots.
 	if f.ephemeralFromCursor.Load() != 0 {
 		return nil, 0, ErrAttentionDurabilityLost
 	}
-	return f.replayFromStore(sinceCursor, limit)
-}
-
-// ReplayRecent returns up to limit newest non-expired attention events in
-// ascending cursor order, optionally scoped to session. Unlike Replay(0, limit),
-// which returns the oldest page from cursor 0, ReplayRecent always returns the
-// latest tail of the feed regardless of total cursor count.
-func (f *AttentionFeed) ReplayRecent(limit int, session string) ([]AttentionEvent, int64, error) {
-	return f.replayRecentMatching(limit, EventsOptions{Session: session})
+	events, newestCursor, err := f.replayFromStore(sinceCursor, limit)
+	if err != nil {
+		return nil, 0, err
+	}
+	if f.ephemeralFromCursor.Load() != 0 {
+		return nil, 0, ErrAttentionDurabilityLost
+	}
+	return events, newestCursor, nil
 }
 
 // replayRecentMatching reads until it finds limit matches after applying

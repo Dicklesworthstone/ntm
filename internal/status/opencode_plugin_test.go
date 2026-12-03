@@ -47,7 +47,7 @@ func TestDetermineState_Opencode(t *testing.T) {
 	if state, _ := d.determineState(ocWorking, "oc", recent.Add(-time.Hour)); state != StateWorking {
 		t.Fatalf("in-flight state = %v, want working even at low velocity", state)
 	}
-	if c := observationConfidence(AgentStatus{State: StateIdle, AgentType: "oc"}, ocIdle); c < 0.9 {
+	if c := observationConfidence(AgentStatus{State: StateIdle, AgentType: "oc"}, ocIdle, 0); c < 0.9 {
 		t.Fatalf("idle confidence = %v, want actionable", c)
 	}
 }
@@ -74,7 +74,7 @@ func TestPluginReadinessPatterns(t *testing.T) {
 	if state, _ := d.determineState(pixWork, "pix", time.Now().Add(-time.Hour)); state != StateWorking {
 		t.Fatalf("registered plugin working state = %v, want working", state)
 	}
-	if c := observationConfidence(AgentStatus{State: StateIdle, AgentType: "pix"}, pixIdle); c < 0.9 {
+	if c := observationConfidence(AgentStatus{State: StateIdle, AgentType: "pix"}, pixIdle, 0); c < 0.9 {
 		t.Fatalf("plugin idle confidence = %v, want actionable", c)
 	}
 }

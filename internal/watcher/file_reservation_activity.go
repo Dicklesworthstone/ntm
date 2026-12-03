@@ -35,12 +35,12 @@ func classifyReservationActivity(pane tmux.Pane, output string, now time.Time) r
 			output = strings.Join(lines[len(lines)-pane.Height:], "\n")
 		}
 	}
-	detected := status.NewDetector().AnalyzeAt(pane.ID, pane.Title, string(pane.Type), output, time.Time{}, now)
+	detected := status.NewDetector().AnalyzeAtWithGeometry(pane.ID, pane.Title, string(pane.Type), output, time.Time{}, now, pane.Width, pane.Height)
 	switch detected.State {
 	case status.StateWorking:
 		return reservationActivityWorking
 	case status.StateIdle:
-		if status.DetectIdleFromOutput(output, string(pane.Type)) {
+		if status.DetectIdleFromOutputWithWidth(output, string(pane.Type), pane.Width) {
 			return reservationActivityIdle
 		}
 	}

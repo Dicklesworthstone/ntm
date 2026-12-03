@@ -2075,7 +2075,7 @@ func TestGetInspectWorkUsesVerifiedProjectAndExactBead(t *testing.T) {
 		}
 		return &adapters.WorkSection{
 			Available: true, Verification: &adapters.WorkVerification{Source: &identity},
-			Ready: []adapters.WorkItem{{ID: "ready"}},
+			Ready:   []adapters.WorkItem{{ID: "ready"}},
 			Blocked: []adapters.WorkItem{{ID: "shared", Score: &score, Unblocks: 4}},
 		}, nil
 	})
@@ -2315,15 +2315,16 @@ func TestGetInspectIncidentUsesStore(t *testing.T) {
 	}
 	snoozedUntil := now.Add(15 * time.Minute)
 	if err := store.UpsertAttentionItemState(&state.AttentionItemState{
-		ItemKey:      itemKey,
-		DedupKey:     "incident:inc-demo",
-		State:        state.AttentionStateSnoozed,
-		SnoozedUntil: &snoozedUntil,
-		Pinned:       true,
-		PinnedAt:     &now,
-		PinnedBy:     "operator",
-		CreatedAt:    now,
-		UpdatedAt:    now,
+		ItemKey:              itemKey,
+		DedupKey:             "incident:inc-demo",
+		State:                state.AttentionStateSnoozed,
+		SnoozedUntil:         &snoozedUntil,
+		Pinned:               true,
+		PinnedAt:             &now,
+		PinnedBy:             "operator",
+		HandledThroughCursor: cursor,
+		CreatedAt:            now,
+		UpdatedAt:            now,
 	}); err != nil {
 		t.Fatalf("UpsertAttentionItemState: %v", err)
 	}
@@ -2367,6 +2368,18 @@ func TestGetInspectIncidentUsesStore(t *testing.T) {
 	attentionSection := diagnosticSectionByKind(output.Diagnostics, "attention_state")
 	if attentionSection == nil || len(attentionSection.Entries) < 2 {
 		t.Fatalf("Diagnostics = %+v, want attention_state section with cursor and state entries", output.Diagnostics)
+	}
+	wantHandledEvidence := fmt.Sprintf("handled_through_cursor=%d", cursor)
+	foundHandled := false
+	for _, entry := range attentionSection.Entries {
+		for _, ev := range entry.Evidence {
+			if ev == wantHandledEvidence {
+				foundHandled = true
+			}
+		}
+	}
+	if !foundHandled {
+		t.Fatalf("attention_state diagnostics %+v missing %q", attentionSection.Entries, wantHandledEvidence)
 	}
 }
 

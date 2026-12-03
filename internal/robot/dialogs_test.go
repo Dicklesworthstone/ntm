@@ -538,3 +538,74 @@ func TestCursorDialogRequiresVerifiedSelectionBeforeEnter(t *testing.T) {
 		t.Fatalf("already-selected decline refused: %v", err)
 	}
 }
+
+func TestClassifyDialogRespectsNarrowPaneWidth(t *testing.T) {
+	t.Parallel()
+	// Simulate a 28-column narrow pane where hard wrapping + spacing push the
+	// modal heading beyond the default 80-column 20-line gateTailBaseLines window.
+	narrowLSP := strings.Join([]string{
+		"Install",
+		"this",
+		"LSP",
+		"plugin?",
+		"",
+		"1.",
+		"Yes,",
+		"install",
+		"",
+		"2.",
+		"Not",
+		"now",
+		"",
+		"3.",
+		"Never",
+		"for",
+		"this",
+		"plugin",
+		"",
+		"4.",
+		"Disable",
+		"all",
+		"LSP",
+		"recommendations",
+		"",
+		"Enter",
+		"to",
+		"confirm",
+		"·",
+		"Esc",
+		"to",
+		"cancel",
+	}, "\n")
+	if got0 := classifyDialog(narrowLSP, "claude", 0); got0.Class == DialogLSPRecommendation {
+		t.Fatalf("expected width=0 to clip narrow %d-line LSP modal, got %+v", len(strings.Split(narrowLSP, "\n")), got0)
+	}
+	if got := classifyDialog(narrowLSP, "claude", 28); got.Class != DialogLSPRecommendation || len(got.Options) != 4 {
+		t.Fatalf("narrow pane LSP dialog = %+v, want %s with 4 options", got, DialogLSPRecommendation)
+	}
+
+	narrowUsage := strings.Join([]string{
+		"Status · Config · Usage",
+		"",
+		"Current session",
+		"███░░░░░ 40% used",
+		"Resets in 2 hours",
+		"",
+		"Current week (all models)",
+		"████░░░░ 52% used",
+		"Resets Dec 5 at 3pm (UTC)",
+		"",
+		"Current week (Sonnet only)",
+		"██░░░░░░ 25% used",
+		"Resets Dec 5 at 3pm (UTC)",
+		"",
+		"Extra usage",
+		"Extra usage not enabled",
+		"",
+		"Esc to cancel",
+	}, "\n")
+	gotUsage := classifyDialog(narrowUsage, "claude", 28)
+	if gotUsage.Class != DialogUsageOverlay || gotUsage.Evidence != "Status · Config · Usage" {
+		t.Fatalf("narrow pane usage overlay = %+v, want %s with full header evidence", gotUsage, DialogUsageOverlay)
+	}
+}

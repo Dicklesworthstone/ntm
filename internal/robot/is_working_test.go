@@ -169,7 +169,7 @@ case "$1" in
   -V) printf 'tmux 3.6a\n' ;;
   has-session) ;;
   list-panes) printf '%s\n' "$NTM_WORK_FRAME_PANES" ;;
-  capture-pane) printf '%s\n' "$NTM_WORK_FRAME_CAPTURE" ;;
+  capture-pane) printf '%s' "$NTM_WORK_FRAME_CAPTURE" ;;
   *) printf 'unexpected tmux command: %s\n' "$*" >&2; exit 1 ;;
 esac
 `

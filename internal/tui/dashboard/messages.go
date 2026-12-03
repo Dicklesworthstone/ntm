@@ -156,11 +156,12 @@ type AgentMailUpdateMsg struct {
 
 // AgentMailInboxSummaryMsg is sent when per-agent inbox summaries are fetched.
 type AgentMailInboxSummaryMsg struct {
-	ProjectKey string
-	Inboxes    map[string][]agentmail.InboxMessage
-	AgentMap   map[string]string
-	Err        error
-	Gen        uint64
+	ProjectKey  string
+	Inboxes     map[string][]agentmail.InboxMessage
+	InboxErrors map[string]error
+	AgentMap    map[string]string
+	Err         error
+	Gen         uint64
 }
 
 // AgentMailInboxDetailMsg is sent when message bodies are fetched for a single agent.
@@ -266,6 +267,7 @@ type TimelineLoadMsg struct {
 type HealthUpdateMsg struct {
 	Health map[string]PaneHealthInfo
 	Err    error
+	Gen    uint64
 }
 
 // PTHealthStatesMsg is sent when process_triage health states are fetched.

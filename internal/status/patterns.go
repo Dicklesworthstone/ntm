@@ -216,19 +216,26 @@ const maxIdleScanLines = 12
 // verdict if an active-work spinner appears on a line *below* the prompt — the
 // same "most recent marker wins" ordering rule used by internal/agent.detectIdle.
 func DetectIdleFromOutput(output string, agentType string) bool {
-	canonical := agent.AgentType(agentType).Canonical()
-	return agent.BackgroundJobCount(output, canonical, 0) == 0 && idlePromptShowing(output, string(canonical))
+	return DetectIdleFromOutputWithWidth(output, agentType, 0)
 }
 
-func idlePromptShowing(output, agentType string) bool {
+// DetectIdleFromOutputWithWidth analyzes output using the pane's actual column
+// width so narrow-pane wrapped spinners and modal overlays are not clipped out
+// of the inspection tail.
+func DetectIdleFromOutputWithWidth(output string, agentType string, paneWidth int) bool {
+	canonical := agent.AgentType(agentType).Canonical()
+	return agent.BackgroundJobCount(output, canonical, paneWidth) == 0 && idlePromptShowingWithWidth(output, string(canonical), paneWidth)
+}
+
+func idlePromptShowingWithWidth(output, agentType string, paneWidth int) bool {
 	// These composers remain visible during work. The unified detector
 	// already trusts their live markers, but health checks and startup wait
 	// loops also call this helper directly. A marker ABOVE the prompt must
 	// veto idle here too; activeWorkBelow alone cannot protect those callers.
-	if agentType == string(agent.AgentTypeCodex) && agent.CodexActivelyWorking(output, 0) {
+	if agentType == string(agent.AgentTypeCodex) && agent.CodexActivelyWorking(output, paneWidth) {
 		return false
 	}
-	if agentType == string(agent.AgentTypeAntigravity) && agent.AntigravityActivelyWorking(output, 0) {
+	if agentType == string(agent.AgentTypeAntigravity) && agent.AntigravityActivelyWorking(output, paneWidth) {
 		return false
 	}
 
@@ -247,7 +254,9 @@ func idlePromptShowing(output, agentType string) bool {
 	// biased to false-WORKING, so gating on it here can never report a busy
 	// Claude pane as idle.
 	if agentType == string(agent.AgentTypeClaudeCode) {
-		if agent.ClaudeActivelyWorking(output, 0) || agent.ClaudeUsageOverlay(output, 0) != "" {
+		if agent.ClaudeActivelyWorking(output, paneWidth) ||
+			agent.ClaudeUsageOverlay(output, paneWidth) != "" ||
+			agent.ClaudeLSPRecommendation(output, paneWidth) != "" {
 			return false
 		}
 		// Not actively working → idle iff a finished-turn prompt is showing.
@@ -268,7 +277,7 @@ func idlePromptShowing(output, agentType string) bool {
 	// "Esc:cancel" footer hint) must veto idle first. GrokActivelyWorking is
 	// biased to false-WORKING, so gating on it can never report a busy grok
 	// pane as idle (GH#251 phase 2).
-	if agentType == string(agent.AgentTypeGrok) && agent.GrokActivelyWorking(output, 0) {
+	if agentType == string(agent.AgentTypeGrok) && agent.GrokActivelyWorking(output, paneWidth) {
 		return false
 	}
 
@@ -292,10 +301,16 @@ func idlePromptShowing(output, agentType string) bool {
 	// Registered plugin agents: declared Working patterns veto idle; declared
 	// Idle patterns are consulted alongside the generic prompt scan (ntm#260).
 	pluginPatterns, isPlugin := agent.LookupPluginPatterns(agent.AgentType(agentType))
-	if isPlugin && agent.PluginActivelyWorking(output, agent.AgentType(agentType), 0) {
+	if isPlugin && agent.PluginActivelyWorking(output, agent.AgentType(agentType), paneWidth) {
 		return false
 	}
-	if (knownAgentTypes[agentType] || isPlugin) && (agent.HasTrailingShellExitPrompt(output) || agent.TrustDialogVisible(output)) {
+	canonical := agent.AgentType(agentType).Canonical()
+	if canonical != agent.AgentTypeUser {
+		if _, gated := agent.LiveDecisionModal(output, canonical, paneWidth); gated {
+			return false
+		}
+	}
+	if (knownAgentTypes[agentType] || isPlugin) && agent.HasTrailingShellExitPrompt(output) {
 		return false
 	}
 

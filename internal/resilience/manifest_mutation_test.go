@@ -40,7 +40,7 @@ func TestManifestMutationProcess(t *testing.T) {
 		if err := json.Unmarshal([]byte(os.Getenv("NTM_MANIFEST_REBIND_EXPECTED")), &expected); err != nil {
 			t.Fatal(err)
 		}
-		applied, err := RebindAgentPaneContext(context.Background(), "fleet", expected, "%31", 7)
+		applied, err := RebindAgentPaneProcessContext(context.Background(), "fleet", expected, "%31", 7, 321)
 		if err != nil || !applied {
 			t.Fatalf("manifest continuation = %v, %v", applied, err)
 		}
@@ -392,7 +392,7 @@ func TestManifestContinuationPreservesLaunchAndPolicy(t *testing.T) {
 	if err := SaveManifest(initial); err != nil {
 		t.Fatal(err)
 	}
-	applied, err := RebindAgentPaneContext(context.Background(), "fleet", expected, "%31", 7)
+	applied, err := RebindAgentPaneProcessContext(context.Background(), "fleet", expected, "%31", 7, 321)
 	if err != nil || !applied {
 		t.Fatalf("continuation = %v, %v", applied, err)
 	}
@@ -404,6 +404,9 @@ func TestManifestContinuationPreservesLaunchAndPolicy(t *testing.T) {
 	want.Agents = append([]AgentConfig(nil), initial.Agents...)
 	want.Agents[0].PaneID = "%31"
 	want.Agents[0].PaneIndex = 7
+	want.PaneReplacements = map[string]PaneReplacement{
+		"%1": {PaneID: "%31", ShellPID: 321, SessionIdentity: initial.SessionIdentity},
+	}
 	if !reflect.DeepEqual(got, &want) {
 		t.Fatalf("continuation changed launch metadata, neighbors, or policy:\ngot %+v\nwant %+v", got, &want)
 	}
@@ -416,7 +419,7 @@ func TestManifestContinuationPreservesLaunchAndPolicy(t *testing.T) {
 	}
 	// A crash can occur after the atomic write but before its journal receipt.
 	// Repeating that exact update must not strand an already-moved record.
-	applied, err = RebindAgentPaneContext(context.Background(), "fleet", expected, "%31", 7)
+	applied, err = RebindAgentPaneProcessContext(context.Background(), "fleet", expected, "%31", 7, 321)
 	if err != nil || !applied {
 		t.Fatalf("replayed continuation = %v, %v", applied, err)
 	}
@@ -454,7 +457,7 @@ func TestManifestContinuationRefusesChangedOrAmbiguousOwnership(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			applied, err := RebindAgentPaneContext(context.Background(), "fleet", expected, "%31", 7)
+			applied, err := RebindAgentPaneProcessContext(context.Background(), "fleet", expected, "%31", 7, 321)
 			if applied {
 				t.Fatalf("%s authorized ownership transfer", scenario)
 			}
@@ -506,6 +509,9 @@ func TestManifestContinuationWaitsForWriterAndKeepsIndependentUpdates(t *testing
 	}
 	initial.Agents[0].PaneID = "%31"
 	initial.Agents[0].PaneIndex = 7
+	initial.PaneReplacements = map[string]PaneReplacement{
+		"%1": {PaneID: "%31", ShellPID: 321, SessionIdentity: initial.SessionIdentity},
+	}
 	if !reflect.DeepEqual(got, initial) {
 		t.Fatalf("continuation lost an independent committed update: %+v", got)
 	}
@@ -520,7 +526,7 @@ func TestManifestContinuationCancellationAndMissingManifest(t *testing.T) {
 	defer lock.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 	defer cancel()
-	applied, err := RebindAgentPaneContext(ctx, "fleet", initial.Agents[0], "%31", 7)
+	applied, err := RebindAgentPaneProcessContext(ctx, "fleet", initial.Agents[0], "%31", 7, 321)
 	if applied || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("cancelled continuation = %v, %v", applied, err)
 	}
@@ -528,7 +534,7 @@ func TestManifestContinuationCancellationAndMissingManifest(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(got, initial) {
 		t.Fatalf("cancelled continuation changed manifest: %+v %v", got, err)
 	}
-	applied, err = RebindAgentPaneContext(context.Background(), "untracked", initial.Agents[0], "%31", 7)
+	applied, err = RebindAgentPaneProcessContext(context.Background(), "untracked", initial.Agents[0], "%31", 7, 321)
 	if applied || err != nil {
 		t.Fatalf("absent manifest continuation = %v, %v", applied, err)
 	}
@@ -715,9 +721,10 @@ func TestManifestProcessContinuationRequiresVerifiedPID(t *testing.T) {
 		t.Fatalf("unverified continuation changed the manifest: %v", err)
 	}
 
-	// Older callers move the restart record without a process receipt.
-	// Replaying such a handoff cannot manufacture retirement evidence.
-	applied, err := RebindAgentPaneContext(t.Context(), "fleet", initial.Agents[0], "%31", 7)
+	// Older persisted manifests may already have moved the restart record
+	// without a process receipt. Replaying such a handoff cannot manufacture
+	// retirement evidence.
+	applied, err := rebindAgentPaneContext(t.Context(), "fleet", initial.Agents[0], "%31", 7, 0)
 	if err != nil || !applied {
 		t.Fatalf("legacy continuation = %v, %v", applied, err)
 	}

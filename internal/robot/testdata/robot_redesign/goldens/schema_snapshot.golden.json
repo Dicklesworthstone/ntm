@@ -812,6 +812,10 @@
             "description": "Pending mail",
             "type": "integer"
           },
+          "pending_mail_observed": {
+            "description": "Pending mail observed",
+            "type": "boolean"
+          },
           "state": {
             "description": "State",
             "type": "string"
@@ -841,7 +845,8 @@
           "state",
           "last_output_age_sec",
           "output_tail_lines",
-          "pending_mail"
+          "pending_mail",
+          "pending_mail_observed"
         ],
         "type": "object"
       },
@@ -857,6 +862,21 @@
           "available": {
             "description": "Available",
             "type": "boolean"
+          },
+          "complete": {
+            "description": "Complete",
+            "type": "boolean"
+          },
+          "inbox_errors": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Inbox errors",
+            "type": "object"
+          },
+          "limit_per_inbox": {
+            "description": "Limit per inbox",
+            "type": "integer"
           },
           "project": {
             "description": "Project",
@@ -876,7 +896,8 @@
           }
         },
         "required": [
-          "available"
+          "available",
+          "complete"
         ],
         "type": "object"
       },

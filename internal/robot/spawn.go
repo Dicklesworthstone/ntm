@@ -1526,18 +1526,26 @@ func GetSpawn(ctx context.Context, opts SpawnOptions, cfg *config.Config) (*Spaw
 		return output, nil
 	}
 	if err := validateExistingSpawnPaneBaselines(ctx, panes, opts); err != nil {
-		output.Error = fmt.Sprintf("validating existing agent launch panes: %v", err)
-		output.RobotResponse = NewErrorResponse(
-			err,
-			ErrCodeInternalError,
-			"Agents only launch into idle shell panes; free the occupied pane or add agents with `ntm add <session>`",
-		)
+		if cancelErr := spawnCancellationError(ctx, err); cancelErr != nil {
+			setSpawnCancellation(output, cancelErr)
+		} else {
+			output.Error = fmt.Sprintf("validating existing agent launch panes: %v", err)
+			output.RobotResponse = NewErrorResponse(
+				err,
+				ErrCodeInternalError,
+				"Agents only launch into idle shell panes; free the occupied pane or add agents with `ntm add <session>`",
+			)
+		}
 		return output, nil
 	}
 
 	if err := deps.RecordWorktreeMode(ctx, opts.Session, dir, opts.UseWorktrees); err != nil {
-		output.Error = fmt.Sprintf("recording session worktree mode: %v", err)
-		output.RobotResponse = NewErrorResponse(err, ErrCodeInternalError, "Check tmux session state")
+		if cancelErr := spawnCancellationError(ctx, err); cancelErr != nil {
+			setSpawnCancellation(output, cancelErr)
+		} else {
+			output.Error = fmt.Sprintf("recording session worktree mode: %v", err)
+			output.RobotResponse = NewErrorResponse(err, ErrCodeInternalError, "Check tmux session state")
+		}
 		return output, nil
 	}
 	// Add more panes if needed

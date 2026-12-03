@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/Dicklesworthstone/ntm/internal/persona"
+	"github.com/Dicklesworthstone/ntm/internal/spawnidentity"
 	"github.com/Dicklesworthstone/ntm/internal/status"
 	"github.com/Dicklesworthstone/ntm/internal/swarm"
 )
@@ -49,15 +50,16 @@ type ScaleInput struct {
 // ScaleOutput is the canonical robot envelope for --robot-scale and sessions.scale.
 type ScaleOutput struct {
 	RobotResponse
-	SchemaID      string         `json:"schema_id"`
-	SchemaVersion string         `json:"schema_version"`
-	Session       string         `json:"session"`
-	Before        map[string]int `json:"before"`
-	After         map[string]int `json:"after"`
-	Actions       []ScaleAction  `json:"actions"`
-	DryRun        bool           `json:"dry_run,omitempty"`
-	Errors        []string       `json:"errors,omitempty"`
-	AgentHints    *AgentHints    `json:"_agent_hints,omitempty"`
+	SchemaID      string                              `json:"schema_id"`
+	SchemaVersion string                              `json:"schema_version"`
+	Session       string                              `json:"session"`
+	Before        map[string]int                      `json:"before"`
+	After         map[string]int                      `json:"after"`
+	Actions       []ScaleAction                       `json:"actions"`
+	DryRun        bool                                `json:"dry_run,omitempty"`
+	Errors        []string                            `json:"errors,omitempty"`
+	AgentMail     *spawnidentity.AgentMailSpawnStatus `json:"agent_mail,omitempty"`
+	AgentHints    *AgentHints                         `json:"_agent_hints,omitempty"`
 }
 
 // PrintScaleOutput writes the terminal JSON/TOON response for --robot-scale.

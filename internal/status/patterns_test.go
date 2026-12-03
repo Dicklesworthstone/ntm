@@ -392,6 +392,22 @@ func TestDetectIdleFromOutput_MultipleLines(t *testing.T) {
 			expected:  false,
 		},
 		{
+			// Claude LSP recommendation modal below a previous prompt/banner must
+			// veto idle so wait-for-ready and dispatch gates do not treat a
+			// modal-blocked pane as ready for work.
+			name: "cc LSP recommendation modal is not idle",
+			output: "Claude Code v2.1.0\n" +
+				"❯ \n" +
+				"Install this LSP plugin?\n" +
+				"1. Yes, install\n" +
+				"2. Not now\n" +
+				"3. Never for this plugin\n" +
+				"4. Disable all LSP recommendations\n" +
+				"Enter to confirm · Esc to cancel\n",
+			agentType: "cc",
+			expected:  false,
+		},
+		{
 			name:      "prompt as last line after work output",
 			output:    "exec /bin/bash --norc --noprofile\necho BASH_READY\nPS1='$ '; echo IDLE_MARKER\nIDLE_MARKER\n$",
 			agentType: "user",

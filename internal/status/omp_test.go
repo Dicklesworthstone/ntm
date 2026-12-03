@@ -86,7 +86,7 @@ func TestDetermineState_Omp(t *testing.T) {
 			t.Fatalf("determineState(%s) = (%v, %v), want (error, %v)", file, got, errType, wantType)
 		}
 	}
-	if c := observationConfidence(AgentStatus{State: StateIdle, AgentType: "omp"}, loadOmpFixture(t, "omp_nerd_idle_done.txt")); c < 0.9 {
+	if c := observationConfidence(AgentStatus{State: StateIdle, AgentType: "omp"}, loadOmpFixture(t, "omp_nerd_idle_done.txt"), 0); c < 0.9 {
 		t.Fatalf("idle omp confidence = %v, want actionable", c)
 	}
 }

@@ -23,13 +23,22 @@ type MailInboxItem struct {
 	Message   agentmail.InboxMessage
 }
 
+// MailInboxPreviewRequestMsg asks the dashboard to hydrate message bodies on
+// demand when the user expands or navigates to an uncached message preview.
+type MailInboxPreviewRequestMsg struct {
+	PaneID    string
+	AgentName string
+	MessageID int
+}
+
 // MailInboxData holds the aggregated Agent Mail inbox state for the session.
 type MailInboxData struct {
-	Items       []MailInboxItem
-	UnreadCount int
-	UrgentCount int
-	Available   bool
-	Error       error
+	Items           []MailInboxItem
+	UnreadCount     int
+	UrgentCount     int
+	PendingAckCount int
+	Available       bool
+	Error           error
 }
 
 // MailInboxPanel renders unread and urgent Agent Mail threads across session
@@ -69,6 +78,8 @@ func (p *MailInboxPanel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if !ok || !p.IsFocused() {
 		return p, nil
 	}
+	prevSelected := p.selected
+	prevExpanded := p.expanded
 	switch keyMsg.String() {
 	case "j", "down":
 		if p.selected < len(p.data.Items)-1 {
@@ -83,45 +94,78 @@ func (p *MailInboxPanel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			p.expanded = !p.expanded
 		}
 	}
+	if p.expanded && (p.expanded != prevExpanded || p.selected != prevSelected) &&
+		p.selected >= 0 && p.selected < len(p.data.Items) {
+		item := p.data.Items[p.selected]
+		if strings.TrimSpace(item.Message.BodyMD) == "" && item.PaneID != "" {
+			return p, func() tea.Msg {
+				return MailInboxPreviewRequestMsg{
+					PaneID:    item.PaneID,
+					AgentName: item.AgentName,
+					MessageID: item.Message.ID,
+				}
+			}
+		}
+	}
 	return p, nil
 }
 
-// SetData stores a sorted copy of inbox items (urgent first, then unread, then newest).
+// SetData stores a sorted copy of inbox items (unread urgent first, then pending
+// ack / unread, then read, newest first within each tier).
 func (p *MailInboxPanel) SetData(data MailInboxData) {
 	items := append([]MailInboxItem(nil), data.Items...)
 	sort.SliceStable(items, func(i, j int) bool {
-		ui := isUrgentImportance(items[i].Message.Importance)
-		uj := isUrgentImportance(items[j].Message.Importance)
-		if ui != uj {
-			return ui
-		}
-		if items[i].Message.ReadAt == nil && items[j].Message.ReadAt != nil {
-			return true
-		}
-		if items[i].Message.ReadAt != nil && items[j].Message.ReadAt == nil {
-			return false
+		pi := mailInboxSortRank(items[i].Message)
+		pj := mailInboxSortRank(items[j].Message)
+		if pi != pj {
+			return pi < pj
 		}
 		return items[i].Message.CreatedTS.After(items[j].Message.CreatedTS.Time)
 	})
 	data.Items = items
 	unread := 0
 	urgent := 0
+	pendingAck := 0
 	for _, item := range items {
 		if item.Message.ReadAt == nil {
 			unread++
+			if isUrgentImportance(item.Message.Importance) {
+				urgent++
+			}
 		}
-		if isUrgentImportance(item.Message.Importance) {
-			urgent++
+		if item.Message.PendingAck() {
+			pendingAck++
 		}
 	}
 	data.UnreadCount = unread
 	data.UrgentCount = urgent
+	data.PendingAckCount = pendingAck
 	p.data = data
 	if p.selected >= len(p.data.Items) {
 		p.selected = max(0, len(p.data.Items)-1)
 	}
 	if data.Error == nil {
 		p.SetLastUpdate(time.Now())
+	}
+}
+
+func mailInboxSortRank(msg agentmail.InboxMessage) int {
+	unread := msg.ReadAt == nil
+	urgent := isUrgentImportance(msg.Importance)
+	pendingAck := msg.PendingAck()
+	switch {
+	case unread && urgent:
+		return 0
+	case pendingAck && urgent:
+		return 1
+	case pendingAck:
+		return 2
+	case unread:
+		return 3
+	case urgent:
+		return 4
+	default:
+		return 5
 	}
 }
 
@@ -149,7 +193,7 @@ func (p *MailInboxPanel) View() string {
 	if p.IsFocused() {
 		borderColor = t.Primary
 		bgColor = t.Surface0
-	} else if p.data.UrgentCount > 0 {
+	} else if p.data.UrgentCount > 0 || p.HasError() {
 		borderColor = t.Red
 	}
 
@@ -167,6 +211,8 @@ func (p *MailInboxPanel) View() string {
 	title := p.Config().Title
 	if p.data.UrgentCount > 0 {
 		title += " " + lipgloss.NewStyle().Foreground(t.Red).Bold(true).Render(fmt.Sprintf("(%d urgent)", p.data.UrgentCount))
+	} else if p.data.PendingAckCount > 0 {
+		title += " " + lipgloss.NewStyle().Foreground(t.Yellow).Bold(true).Render(fmt.Sprintf("(%d ack)", p.data.PendingAckCount))
 	} else if p.data.UnreadCount > 0 {
 		title += " " + lipgloss.NewStyle().Foreground(t.Yellow).Bold(true).Render(fmt.Sprintf("(%d unread)", p.data.UnreadCount))
 	}
@@ -180,7 +226,7 @@ func (p *MailInboxPanel) View() string {
 		Align(lipgloss.Center)
 	content.WriteString(headerStyle.Render(layout.TruncateWidthDefault(title, innerW)) + "\n")
 
-	if p.HasError() {
+	if p.HasError() && len(p.data.Items) == 0 {
 		content.WriteString(components.ErrorState(p.data.Error.Error(), "Press m to retry", innerW) + "\n")
 		return boxStyle.Render(FitToHeight(content.String(), max(1, h-4)))
 	}
@@ -206,6 +252,14 @@ func (p *MailInboxPanel) View() string {
 	}
 
 	maxRows := max(1, h-6)
+	if p.HasError() {
+		errText := strings.Join(strings.Fields(p.data.Error.Error()), " ")
+		errBanner := layout.TruncateWidthDefault("! Partial inbox error: "+errText, innerW)
+		content.WriteString(lipgloss.NewStyle().Foreground(t.Red).Render(errBanner) + "\n")
+		if maxRows > 1 {
+			maxRows--
+		}
+	}
 	if p.expanded && maxRows > 2 {
 		maxRows -= 2
 	}
@@ -219,14 +273,21 @@ func (p *MailInboxPanel) View() string {
 		item := p.data.Items[i]
 		badge := "○"
 		color := t.Subtext
-		if isUrgentImportance(item.Message.Importance) {
+		if item.Message.ReadAt == nil && isUrgentImportance(item.Message.Importance) {
 			badge = "!"
 			color = t.Red
+		} else if item.Message.PendingAck() {
+			badge = "!"
+			color = t.Yellow
 		} else if item.Message.ReadAt == nil {
 			badge = "●"
 			color = t.Yellow
 		}
-		line := fmt.Sprintf("%s %s→%s: %s", badge, item.Message.From, item.AgentName, item.Message.Subject)
+		subject := item.Message.Subject
+		if item.Message.PendingAck() {
+			subject += " [ACK]"
+		}
+		line := fmt.Sprintf("%s %s→%s: %s", badge, item.Message.From, item.AgentName, subject)
 		line = layout.TruncateWidthDefault(line, innerW-2)
 
 		prefix := "  "

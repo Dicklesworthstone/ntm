@@ -738,7 +738,7 @@ func stateAgentTypeForPane(pane tmux.Pane, detectedType string) string {
 }
 
 func determinePaneState(pane tmux.Pane, output, detectedType string) string {
-	return determineState(output, stateAgentTypeForPane(pane, detectedType))
+	return determineStateWithWidth(output, stateAgentTypeForPane(pane, detectedType), pane.Width)
 }
 
 func modelNameForPane(pane tmux.Pane, cfg *config.Config) string {

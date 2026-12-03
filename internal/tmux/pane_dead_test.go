@@ -11,6 +11,11 @@ import (
 // recognised and no earlier field (PID, window, agent type, service tag)
 // shifts when it is present or absent.
 
+// parsePaneLine is a local-host test helper wrapping parsePaneLineOnHost.
+func parsePaneLine(line, sep string) (*Pane, error) {
+	return parsePaneLineOnHost(line, sep, true)
+}
+
 // fullPaneLine builds the 13-field format before rotation quarantine metadata.
 func fullPaneLine(id, index, title, command, pid, window, recordedType, acfsService, ntmService, dead string) string {
 	return strings.Join([]string{

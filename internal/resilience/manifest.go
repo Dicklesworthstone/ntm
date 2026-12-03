@@ -283,24 +283,16 @@ func UpsertAgentConfig(session, projectDir string, agent AgentConfig) error {
 	})
 }
 
-// RebindAgentPaneContext moves an observed restart record to its replacement
-// physical pane without changing its launch settings or session policy. A
-// rotation must not leave the resident monitor watching its retired pane, or
+// RebindAgentPaneProcessContext moves an observed restart record to its
+// replacement physical pane and records the verified replacement process PID
+// for a resident monitor without changing its launch settings or session policy.
+// A rotation must not leave the resident monitor watching its retired pane, or
 // replace launch metadata concurrently changed by another process.
 //
 // The caller owns the rotation's durable continuation barrier and must verify
-// the two live process identities before calling. A false result means the
-// observed record is no longer current; it does not authorize retiring either
-// process. Retrying an already-persisted, exactly matching replacement succeeds.
-func RebindAgentPaneContext(ctx context.Context, session string, expected AgentConfig, newPaneID string, newPaneIndex int) (bool, error) {
-	return rebindAgentPaneContext(ctx, session, expected, newPaneID, newPaneIndex, 0)
-}
-
-// RebindAgentPaneProcessContext additionally records the verified replacement
-// process for a resident monitor. The caller must verify this exact pane PID
-// using the same durable continuation barrier required by RebindAgentPaneContext.
-// Legacy callers without a verified PID still move the record, but cannot
-// create evidence authorizing the monitor to silently retire its predecessor.
+// the live process identities before calling. A false result means the observed
+// record is no longer current; it does not authorize retiring either process.
+// Retrying an already-persisted, exactly matching replacement succeeds.
 func RebindAgentPaneProcessContext(ctx context.Context, session string, expected AgentConfig, newPaneID string, newPaneIndex, newShellPID int) (bool, error) {
 	if newShellPID <= 0 {
 		return false, errors.New("manifest continuation requires a positive replacement pane PID")

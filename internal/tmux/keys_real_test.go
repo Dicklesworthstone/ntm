@@ -638,11 +638,11 @@ func TestRealSendKeysForAgentGemini(t *testing.T) {
 	SendKeys(paneID, "cat << 'GEMINITEST'", true)
 	time.Sleep(200 * time.Millisecond)
 
-	// Test SendKeysForAgent with Gemini type and multiline content
+	// Test SendKeysForAgentContext with Gemini type and multiline content
 	// This should use buffer-based paste internally
 	multilinePrompt := "First line of prompt\nSecond line of prompt\nThird line"
-	if err := SendKeysForAgent(paneID, multilinePrompt, true, AgentGemini); err != nil {
-		t.Fatalf("SendKeysForAgent for Gemini failed: %v", err)
+	if err := SendKeysForAgentContext(t.Context(), paneID, multilinePrompt, true, AgentGemini); err != nil {
+		t.Fatalf("SendKeysForAgentContext for Gemini failed: %v", err)
 	}
 	time.Sleep(300 * time.Millisecond)
 
@@ -668,11 +668,11 @@ func TestRealSendKeysForAgentClaude(t *testing.T) {
 	panes, _ := GetPanes(session)
 	paneID := panes[0].ID
 
-	// For Claude, SendKeysForAgent should use regular send-keys (not buffer)
+	// For Claude, SendKeysForAgentContext should use regular send-keys (not buffer)
 	// Test that simple text still works
 	marker := fmt.Sprintf("CLAUDE_TEST_%d", time.Now().UnixNano())
-	if err := SendKeysForAgent(paneID, fmt.Sprintf("echo %s", marker), true, AgentClaude); err != nil {
-		t.Fatalf("SendKeysForAgent for Claude failed: %v", err)
+	if err := SendKeysForAgentContext(t.Context(), paneID, fmt.Sprintf("echo %s", marker), true, AgentClaude); err != nil {
+		t.Fatalf("SendKeysForAgentContext for Claude failed: %v", err)
 	}
 	time.Sleep(400 * time.Millisecond)
 

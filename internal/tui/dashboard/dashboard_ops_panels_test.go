@@ -403,6 +403,67 @@ func TestDashboardOpsMailInboxPanelToggleUrgentSortAndPreview(t *testing.T) {
 	}
 }
 
+func TestDashboardOpsMailInboxPanelPartialErrorPendingAckAndUnreadUrgent(t *testing.T) {
+	m := testDashboardWithPanes(180, 50)
+	now := time.Now()
+	readTime := agentmail.FlexTime{Time: now.Add(-2 * time.Minute)}
+	ackTime := agentmail.FlexTime{Time: now.Add(-1 * time.Minute)}
+	gen := m.nextGen(refreshAgentMailInbox)
+
+	updated, _ := m.Update(AgentMailInboxSummaryMsg{
+		ProjectKey: "/tmp/ops-test",
+		AgentMap:   map[string]string{"%1": "BlueLake", "%2": "RedStone"},
+		Inboxes: map[string][]agentmail.InboxMessage{
+			"%1": {
+				{ID: 1, From: "GreenCove", Subject: "Already read urgent", Importance: "urgent", ReadAt: &readTime, CreatedTS: agentmail.FlexTime{Time: now.Add(-5 * time.Minute)}},
+				{ID: 2, From: "AmberPeak", Subject: "Needs ack review", Importance: "normal", AckRequired: true, ReadAt: &readTime, CreatedTS: agentmail.FlexTime{Time: now.Add(-3 * time.Minute)}},
+				{ID: 3, From: "SilverPine", Subject: "Already acked note", Importance: "normal", AckRequired: true, ReadAt: &readTime, AcknowledgedAt: &ackTime, CreatedTS: agentmail.FlexTime{Time: now.Add(-4 * time.Minute)}},
+			},
+		},
+		InboxErrors: map[string]error{
+			"%2": errors.New("pane %2 inbox timeout"),
+		},
+		Err: errors.New("pane %2 inbox timeout"),
+		Gen: gen,
+	})
+	next := updated.(Model)
+	next.agentMailAvailable = true
+	next.showMailInboxPanel = true
+	next.syncMailInboxPanel()
+
+	rendered := status.StripANSI(next.renderSidebar(72, 32))
+	for _, want := range []string{
+		"(1 ack)",
+		"Partial inbox error: pane %2 inbox timeout",
+		"Needs ack review [ACK]",
+		"Already acked note",
+	} {
+		if !strings.Contains(rendered, want) {
+			t.Errorf("mail inbox panel missing %q:\n%s", want, rendered)
+		}
+	}
+	if strings.Contains(rendered, "Already acked note [ACK]") {
+		t.Errorf("already acknowledged message should not display [ACK]:\n%s", rendered)
+	}
+	if strings.Contains(rendered, "(1 urgent)") {
+		t.Errorf("read urgent message should not inflate unread urgent count:\n%s", rendered)
+	}
+
+	// Recovering the single failing pane via detail fetch must clear the partial error banner.
+	detailGen := next.nextGen(refreshAgentMailInboxDetail)
+	updated, _ = next.Update(AgentMailInboxDetailMsg{
+		PaneID:   "%2",
+		Messages: nil,
+		Err:      nil,
+		Gen:      detailGen,
+	})
+	recovered := updated.(Model)
+	recoveredView := status.StripANSI(recovered.renderSidebar(72, 32))
+	if strings.Contains(recoveredView, "Partial inbox error") {
+		t.Errorf("partial inbox error banner should clear once failing pane recovers:\n%s", recoveredView)
+	}
+}
+
 func TestDashboardOpsPanelsResponsiveLayouts(t *testing.T) {
 	sizes := []struct {
 		name   string
@@ -700,6 +761,96 @@ func TestDashboardWaveF5ReliabilityAndParityFixes(t *testing.T) {
 		mq.focusedPanel = PanelDetail
 		if got := mq.focusedOperationalPanelForKeys(); got != nil {
 			t.Fatalf("non-interactive quota panel captured keys: %v", got.Config().ID)
+		}
+	})
+
+	t.Run("WaveAG_pause_workflow_gate_health_fencing_and_mail_preview", func(t *testing.T) {
+		// 1. refreshPaused stops workflow/quota/pipelines/approvals/worktrees ticks.
+		m := testDashboardWithPanes(160, 48)
+		m.refreshPaused = true
+		m.showWorkflowPanel = true
+		m.showQuotaPanel = true
+		m.showPipelinesPanel = true
+		m.showApprovalsPanel = true
+		m.showWorktreesPanel = true
+		m.lastWorkflowFetch = time.Time{}
+		m.lastQuotaFetch = time.Time{}
+		m.lastPipelinesFetch = time.Time{}
+		m.lastApprovalsFetch = time.Time{}
+		m.lastWorktreesFetch = time.Time{}
+		updated, _ := m.Update(DashboardTickMsg(time.Now()))
+		paused := updated.(Model)
+		if paused.fetchingWorkflow || paused.fetchingQuota || paused.fetchingPipelines || paused.fetchingApprovals || paused.fetchingWorktrees {
+			t.Fatalf("refreshPaused did not suppress operational panel ticks: wf=%v quota=%v pipe=%v appr=%v wt=%v",
+				paused.fetchingWorkflow, paused.fetchingQuota, paused.fetchingPipelines, paused.fetchingApprovals, paused.fetchingWorktrees)
+		}
+
+		// 2. Hidden workflow panel must not poll when unpaused.
+		mHidden := testDashboardWithPanes(160, 48)
+		mHidden.refreshPaused = false
+		mHidden.showWorkflowPanel = false
+		mHidden.lastWorkflowFetch = time.Time{}
+		updatedHidden, _ := mHidden.Update(DashboardTickMsg(time.Now()))
+		hidden := updatedHidden.(Model)
+		if hidden.fetchingWorkflow {
+			t.Fatal("hidden workflow panel scheduled fetchWorkflowState on tick")
+		}
+
+		// 3. Stale HealthUpdateMsg generation is ignored without clearing fresh health.
+		mh := testDashboardWithPanes(160, 48)
+		paneID := mh.panes[0].ID
+		paneKey := paneStatusKey(mh.panes[0])
+		updatedFresh, _ := mh.Update(HealthUpdateMsg{
+			Gen:    2,
+			Health: map[string]PaneHealthInfo{paneID: {Status: "ok", Uptime: 42}},
+		})
+		freshModel := updatedFresh.(Model)
+		if got := freshModel.paneStatus[paneKey].HealthStatus; got != "ok" {
+			t.Fatalf("fresh health status = %q, want ok", got)
+		}
+		updatedStale, _ := freshModel.Update(HealthUpdateMsg{
+			Gen:    1,
+			Health: map[string]PaneHealthInfo{paneID: {Status: "error"}},
+		})
+		afterStale := updatedStale.(Model)
+		if got := afterStale.paneStatus[paneKey].HealthStatus; got != "ok" {
+			t.Fatalf("stale HealthUpdateMsg overwrote newer health status: got %q, want ok", got)
+		}
+
+		// 4. Expanding an uncached mail item in MailInboxPanel emits MailInboxPreviewRequestMsg,
+		//    and Model.Update dispatches detail fetch when not yet cached (skips when cached).
+		mm := testDashboardWithPanes(160, 48)
+		mm.showMailInboxPanel = true
+		mm.mailInboxPanel.Focus()
+		mm.mailInboxPanel.SetData(panels.MailInboxData{
+			Available: true,
+			Items: []panels.MailInboxItem{{
+				AgentName: "BlueLake",
+				PaneID:    mm.panes[0].ID,
+				Message: agentmail.InboxMessage{
+					ID:         77,
+					Subject:    "Need body on demand",
+					From:       "GreenHill",
+					Importance: "high",
+				},
+			}},
+		})
+		_, reqCmd := mm.mailInboxPanel.Update(tea.KeyMsg{Type: tea.KeyEnter})
+		if reqCmd == nil {
+			t.Fatal("expected enter on uncached mail item to emit preview request cmd")
+		}
+		reqMsg, ok := reqCmd().(panels.MailInboxPreviewRequestMsg)
+		if !ok || reqMsg.PaneID != mm.panes[0].ID || reqMsg.MessageID != 77 {
+			t.Fatalf("preview request msg = %#v, want PaneID=%s MessageID=77", reqMsg, mm.panes[0].ID)
+		}
+		_, fetchCmd := mm.Update(reqMsg)
+		if fetchCmd == nil {
+			t.Fatal("expected dashboard Update(MailInboxPreviewRequestMsg) to dispatch inbox detail fetch")
+		}
+		mm.agentMailInboxBodyKnown[77] = true
+		_, cachedCmd := mm.Update(reqMsg)
+		if cachedCmd != nil {
+			t.Fatal("expected cached message preview request to skip redundant detail fetch")
 		}
 	})
 }

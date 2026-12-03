@@ -459,14 +459,18 @@ func IsPaneOutputIdle(output, agentType string) bool {
 }
 
 func determineState(output, agentType string) string {
-	state := determineForegroundState(output, agentType)
-	if state == "idle" && agent.BackgroundJobCount(output, agent.AgentType(agentType), 0) > 0 {
+	return determineStateWithWidth(output, agentType, 0)
+}
+
+func determineStateWithWidth(output, agentType string, paneWidth int) string {
+	state := determineForegroundStateWithWidth(output, agentType, paneWidth)
+	if state == "idle" && agent.BackgroundJobCount(output, agent.AgentType(agentType), paneWidth) > 0 {
 		return "active"
 	}
 	return state
 }
 
-func determineForegroundState(output, agentType string) string {
+func determineForegroundStateWithWidth(output, agentType string, paneWidth int) string {
 	normalizedType := normalizeAgentType(agentType)
 	// Normalize agent type for status package (expects "cc", "cod", etc.)
 	shortType := translateAgentTypeForStatus(normalizedType)
@@ -476,12 +480,16 @@ func determineForegroundState(output, agentType string) string {
 	if detectedError == status.ErrorRateLimit {
 		return "error"
 	}
+	// Live structural decision modals (workspace trust menus, Claude /usage
+	// overlays, Claude LSP recommendation dialogs) own keyboard input and must
+	// never classify as idle/ready for work.
+	_, liveModal := agent.LiveDecisionModal(output, agent.AgentType(normalizedType), paneWidth)
 	// Oh My Pi's composer-anchored chrome is authoritative in both directions:
 	// in-flight signals mean active whatever the transcript says, and a
 	// dismissable provider-error block framed above the quiet composer is the
 	// current (retryable) error, never idle-after-completion.
 	if normalizedType == "omp" {
-		if agent.OmpActivelyWorking(output, 0) {
+		if agent.OmpActivelyWorking(output, paneWidth) {
 			return "active"
 		}
 		if _, failed := agent.OmpProviderError(output); failed {
@@ -501,23 +509,26 @@ func determineForegroundState(output, agentType string) string {
 		// Claude's newest dynamic marker orders live spinners, completion, and
 		// glyph-led terminal errors. A completed turn may supersede an older
 		// generic tool failure, while rate limits remain sticky above.
-		// determineState receives only captured text; no pane metadata (and
-		// so no width) is in scope here, so keep the calibrated 0 budget.
-		switch agent.DetectClaudeTurnState(output, 0) {
+		switch agent.DetectClaudeTurnState(output, paneWidth) {
 		case agent.ClaudeTurnWorking:
 			return "active"
 		case agent.ClaudeTurnError:
 			return "error"
 		case agent.ClaudeTurnEnded:
-			return "idle"
+			if !liveModal {
+				return "idle"
+			}
 		}
 	}
 	if detectedError != status.ErrorNone {
 		return "error"
 	}
+	if liveModal && normalizedType != "" && normalizedType != "user" {
+		return "active"
+	}
 	// Other agents use position-blind live patterns. They may supersede idle
 	// chrome, but never a current error.
-	if normalizedType != "claude" && isAIAgentLiveBusy(output, normalizedType, 0) {
+	if normalizedType != "claude" && isAIAgentLiveBusy(output, normalizedType, paneWidth) {
 		return "active"
 	}
 	// A bare shell prompt in a known agent pane usually means the agent exited
@@ -530,7 +541,7 @@ func determineForegroundState(output, agentType string) string {
 		!HasIdlePattern(lastLine, normalizedType) {
 		return "active"
 	}
-	if status.DetectIdleFromOutput(output, shortType) {
+	if status.DetectIdleFromOutputWithWidth(output, shortType, paneWidth) {
 		return "idle"
 	}
 	// Also check the robot pattern library which has richer agent-specific
@@ -939,7 +950,7 @@ func GetContext(session string, lines int) (*ContextOutput, error) {
 
 		scrollback, _ := tmux.CapturePaneOutput(pane.ID, lines)
 		cleanText := stripANSI(scrollback)
-		state := determineState(cleanText, agentType)
+		state := determineStateWithWidth(cleanText, agentType, pane.Width)
 		if agentType == "grok" && paneLaunchModel(pane.ID) == "" {
 			if statusModel := agent.GrokStatusLineModel(cleanText); statusModel != "" {
 				model = statusModel

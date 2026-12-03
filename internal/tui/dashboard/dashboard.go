@@ -948,11 +948,16 @@ func (m *Model) fetchAgentMailInboxes() tea.Cmd {
 			close(results)
 		}()
 
+		var inboxErrors map[string]error
 		for res := range results {
 			if res.err != nil {
 				if firstErr == nil {
 					firstErr = res.err
 				}
+				if inboxErrors == nil {
+					inboxErrors = make(map[string]error)
+				}
+				inboxErrors[res.paneID] = res.err
 				continue
 			}
 			mu.Lock()
@@ -961,11 +966,12 @@ func (m *Model) fetchAgentMailInboxes() tea.Cmd {
 		}
 
 		return AgentMailInboxSummaryMsg{
-			ProjectKey: projectKey,
-			Inboxes:    inboxes,
-			AgentMap:   agentMap,
-			Err:        firstErr,
-			Gen:        gen,
+			ProjectKey:  projectKey,
+			Inboxes:     inboxes,
+			InboxErrors: inboxErrors,
+			AgentMap:    agentMap,
+			Err:         firstErr,
+			Gen:         gen,
 		}
 	}
 }
@@ -1870,11 +1876,20 @@ func (m *Model) syncMailInboxPanel() {
 		}
 	}
 	var firstErr error
-	for _, err := range m.agentMailInboxErrors {
-		if err != nil {
-			firstErr = err
-			break
+	if len(m.agentMailInboxErrors) > 0 {
+		errPanes := make([]string, 0, len(m.agentMailInboxErrors))
+		for paneID, err := range m.agentMailInboxErrors {
+			if err != nil {
+				errPanes = append(errPanes, paneID)
+			}
 		}
+		sort.Strings(errPanes)
+		if len(errPanes) > 0 {
+			firstErr = m.agentMailInboxErrors[errPanes[0]]
+		}
+	}
+	if firstErr == nil {
+		firstErr = m.agentMailInboxSummaryErr
 	}
 	m.mailInboxPanel.SetData(panels.MailInboxData{
 		Items:     items,
@@ -2415,7 +2430,8 @@ func (m *Model) fetchStatuses() tea.Cmd {
 }
 
 // fetchHealthCmd fetches health status for all agents in the session
-func (m Model) fetchHealthCmd() tea.Cmd {
+func (m *Model) fetchHealthCmd() tea.Cmd {
+	gen := m.nextGen(refreshHealth)
 	session := m.session
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -2424,7 +2440,7 @@ func (m Model) fetchHealthCmd() tea.Cmd {
 		// Get health check from health package
 		sessionHealth, err := health.CheckSession(ctx, session)
 		if err != nil {
-			return HealthUpdateMsg{Health: nil, Err: err}
+			return HealthUpdateMsg{Health: nil, Err: err, Gen: gen}
 		}
 
 		// Restarts and uptime come from the readers --robot-metrics and
@@ -2455,7 +2471,7 @@ func (m Model) fetchHealthCmd() tea.Cmd {
 			healthMap[agent.PaneID] = info
 		}
 
-		return HealthUpdateMsg{Health: healthMap, Err: nil}
+		return HealthUpdateMsg{Health: healthMap, Err: nil, Gen: gen}
 	}
 }
 
@@ -2987,78 +3003,79 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 		// Drive staggered refreshes on the animation ticker to avoid a single heavy burst.
+		// Honor refreshPaused across both core sources and operational/C6 panels.
 		if !m.refreshPaused {
 			cmds = append(cmds, m.scheduleRefreshes(now)...)
-		}
-		if !m.fetchingWorkflow && now.Sub(m.lastWorkflowFetch) >= 2*time.Second {
-			m.fetchingWorkflow = true
-			cmds = append(cmds, m.fetchWorkflowState())
-		}
-		// C6-wire panels refresh only while visible, at their configured
-		// cadence. On error, slow panels (quota 30s, accounts) retry faster
-		// (5s) so recovery is visible; ratelimit already polls at 5s, so it
-		// instead backs off to 2x to avoid hammering a failing source.
-		// [reality-bridge: bd-ws2-wire-or-delete-ykmcz.6]
-		if m.showQuotaPanel && m.quotaPanel != nil && !m.fetchingQuota {
-			interval := m.quotaPanel.Config().RefreshInterval
-			if m.quotaPanel.HasError() {
-				interval = 5 * time.Second
+			if m.showWorkflowPanel && !m.fetchingWorkflow && now.Sub(m.lastWorkflowFetch) >= 2*time.Second {
+				m.fetchingWorkflow = true
+				cmds = append(cmds, m.fetchWorkflowState())
 			}
-			if now.Sub(m.lastQuotaFetch) >= interval {
-				m.fetchingQuota = true
-				cmds = append(cmds, m.fetchQuotaStatus())
+			// C6-wire panels refresh only while visible, at their configured
+			// cadence. On error, slow panels (quota 30s, accounts) retry faster
+			// (5s) so recovery is visible; ratelimit already polls at 5s, so it
+			// instead backs off to 2x to avoid hammering a failing source.
+			// [reality-bridge: bd-ws2-wire-or-delete-ykmcz.6]
+			if m.showQuotaPanel && m.quotaPanel != nil && !m.fetchingQuota {
+				interval := m.quotaPanel.Config().RefreshInterval
+				if m.quotaPanel.HasError() {
+					interval = 5 * time.Second
+				}
+				if now.Sub(m.lastQuotaFetch) >= interval {
+					m.fetchingQuota = true
+					cmds = append(cmds, m.fetchQuotaStatus())
+				}
 			}
-		}
-		if m.showRateLimitPanel && m.rateLimitPanel != nil && !m.fetchingOAuthHealth {
-			interval := m.rateLimitPanel.Config().RefreshInterval
-			if m.rateLimitPanel.HasError() {
-				interval = 2 * interval
+			if m.showRateLimitPanel && m.rateLimitPanel != nil && !m.fetchingOAuthHealth {
+				interval := m.rateLimitPanel.Config().RefreshInterval
+				if m.rateLimitPanel.HasError() {
+					interval = 2 * interval
+				}
+				if now.Sub(m.lastOAuthFetch) >= interval {
+					m.fetchingOAuthHealth = true
+					cmds = append(cmds, m.fetchOAuthHealth())
+				}
 			}
-			if now.Sub(m.lastOAuthFetch) >= interval {
-				m.fetchingOAuthHealth = true
-				cmds = append(cmds, m.fetchOAuthHealth())
+			if m.showAccountsPanel && m.accountsPanel != nil && !m.fetchingAccounts {
+				interval := m.accountsPanel.Config().RefreshInterval
+				if m.accountsPanel.HasError() {
+					interval = 5 * time.Second
+				}
+				if now.Sub(m.lastAccountsFetch) >= interval {
+					m.fetchingAccounts = true
+					cmds = append(cmds, m.fetchAccountsStatus())
+				}
 			}
-		}
-		if m.showAccountsPanel && m.accountsPanel != nil && !m.fetchingAccounts {
-			interval := m.accountsPanel.Config().RefreshInterval
-			if m.accountsPanel.HasError() {
-				interval = 5 * time.Second
+			// Operational dashboard panels refresh only while visible.
+			// [reality-bridge: bd-rc2-track-2-harness-ori-3ydfr.8]
+			if m.showPipelinesPanel && m.pipelinesPanel != nil && !m.fetchingPipelines {
+				interval := m.pipelinesPanel.Config().RefreshInterval
+				if m.pipelinesPanel.HasError() {
+					interval = 2 * interval
+				}
+				if now.Sub(m.lastPipelinesFetch) >= interval {
+					m.fetchingPipelines = true
+					cmds = append(cmds, m.fetchPipelinesStatus())
+				}
 			}
-			if now.Sub(m.lastAccountsFetch) >= interval {
-				m.fetchingAccounts = true
-				cmds = append(cmds, m.fetchAccountsStatus())
+			if m.showApprovalsPanel && m.approvalsPanel != nil && !m.fetchingApprovals {
+				interval := m.approvalsPanel.Config().RefreshInterval
+				if m.approvalsPanel.HasError() {
+					interval = 2 * interval
+				}
+				if now.Sub(m.lastApprovalsFetch) >= interval {
+					m.fetchingApprovals = true
+					cmds = append(cmds, m.fetchApprovalsStatus())
+				}
 			}
-		}
-		// Operational dashboard panels refresh only while visible.
-		// [reality-bridge: bd-rc2-track-2-harness-ori-3ydfr.8]
-		if m.showPipelinesPanel && m.pipelinesPanel != nil && !m.fetchingPipelines {
-			interval := m.pipelinesPanel.Config().RefreshInterval
-			if m.pipelinesPanel.HasError() {
-				interval = 2 * interval
-			}
-			if now.Sub(m.lastPipelinesFetch) >= interval {
-				m.fetchingPipelines = true
-				cmds = append(cmds, m.fetchPipelinesStatus())
-			}
-		}
-		if m.showApprovalsPanel && m.approvalsPanel != nil && !m.fetchingApprovals {
-			interval := m.approvalsPanel.Config().RefreshInterval
-			if m.approvalsPanel.HasError() {
-				interval = 2 * interval
-			}
-			if now.Sub(m.lastApprovalsFetch) >= interval {
-				m.fetchingApprovals = true
-				cmds = append(cmds, m.fetchApprovalsStatus())
-			}
-		}
-		if m.showWorktreesPanel && m.worktreesPanel != nil && !m.fetchingWorktrees {
-			interval := m.worktreesPanel.Config().RefreshInterval
-			if m.worktreesPanel.HasError() {
-				interval = 5 * time.Second
-			}
-			if now.Sub(m.lastWorktreesFetch) >= interval {
-				m.fetchingWorktrees = true
-				cmds = append(cmds, m.fetchWorktreesCheckpoints())
+			if m.showWorktreesPanel && m.worktreesPanel != nil && !m.fetchingWorktrees {
+				interval := m.worktreesPanel.Config().RefreshInterval
+				if m.worktreesPanel.HasError() {
+					interval = 5 * time.Second
+				}
+				if now.Sub(m.lastWorktreesFetch) >= interval {
+					m.fetchingWorktrees = true
+					cmds = append(cmds, m.fetchWorktreesCheckpoints())
+				}
 			}
 		}
 
@@ -3720,6 +3737,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tea.Batch(cmds...)
 
 	case HealthUpdateMsg:
+		if !m.acceptUpdate(refreshHealth, msg.Gen) {
+			return m, nil
+		}
 		m.clearAllPaneHealthDetails()
 		if msg.Err != nil || msg.Health == nil {
 			m.refreshBackpressure()
@@ -3836,7 +3856,17 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.lastMailInboxFetch = now
 		project := agentmail.CanonicalProjectKey(msg.ProjectKey)
 		m.agentMailInbox = make(map[string][]agentmail.InboxMessage, len(msg.Inboxes))
-		m.agentMailInboxErrors = make(map[string]error)
+		m.agentMailInboxErrors = make(map[string]error, len(msg.InboxErrors))
+		for paneID, err := range msg.InboxErrors {
+			if err != nil {
+				m.agentMailInboxErrors[paneID] = err
+			}
+		}
+		if len(m.agentMailInboxErrors) > 0 {
+			m.agentMailInboxSummaryErr = nil
+		} else {
+			m.agentMailInboxSummaryErr = msg.Err
+		}
 		for paneID, inbox := range msg.Inboxes {
 			m.agentMailInbox[paneID] = m.hydrateInboxBodies(inbox)
 		}
@@ -3929,6 +3959,17 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.markUpdated(refreshAgentMailInboxDetail, time.Now())
 		}
 		m.syncMailInboxPanel()
+		return m, nil
+
+	case panels.MailInboxPreviewRequestMsg:
+		if msg.PaneID == "" || m.agentMailInboxBodyKnown[msg.MessageID] {
+			return m, nil
+		}
+		for _, pane := range m.panes {
+			if pane.ID == msg.PaneID {
+				return m, m.fetchAgentMailInboxDetails(pane)
+			}
+		}
 		return m, nil
 
 	case CheckpointUpdateMsg:
@@ -7268,17 +7309,21 @@ func (m Model) renderPaneDetail(width int) string {
 	}
 
 	// Inbox
-	if msgs, ok := m.agentMailInbox[p.ID]; ok && len(msgs) > 0 {
+	msgs, hasInbox := m.agentMailInbox[p.ID]
+	inboxErr, hasInboxErr := m.agentMailInboxErrors[p.ID]
+	if (hasInbox && len(msgs) > 0) || hasInboxErr {
 		lines = append(lines, "")
 		lines = append(lines, lipgloss.NewStyle().Bold(true).Foreground(t.Lavender).Render("Inbox"))
 		lines = append(lines, "")
 
-		if m.showInboxDetails {
-			if err, ok := m.agentMailInboxErrors[p.ID]; ok {
-				errLine := layout.TruncateWidthDefault("detail error: "+err.Error(), width-4)
-				lines = append(lines, lipgloss.NewStyle().Foreground(t.Red).Render("  "+errLine))
-				lines = append(lines, "")
+		if hasInboxErr {
+			prefix := "inbox error: "
+			if m.showInboxDetails && len(msgs) > 0 {
+				prefix = "detail error: "
 			}
+			errLine := layout.TruncateWidthDefault(prefix+inboxErr.Error(), width-4)
+			lines = append(lines, lipgloss.NewStyle().Foreground(t.Red).Render("  "+errLine))
+			lines = append(lines, "")
 		}
 
 		count := 0
@@ -7288,15 +7333,22 @@ func (m Model) renderPaneDetail(width int) string {
 			}
 			icon := "•"
 			style := t.Text
-			if strings.EqualFold(msg.Importance, "urgent") {
+			if msg.ReadAt == nil && strings.EqualFold(msg.Importance, "urgent") {
 				icon = "!"
 				style = t.Red
+			} else if msg.PendingAck() {
+				icon = "!"
+				style = t.Yellow
 			} else if msg.ReadAt == nil {
 				icon = "*"
 				style = t.Green
 			}
 
-			subject := layout.TruncateWidthDefault(msg.Subject, width-4)
+			subjectText := msg.Subject
+			if msg.PendingAck() {
+				subjectText += " [ACK]"
+			}
+			subject := layout.TruncateWidthDefault(subjectText, width-4)
 			lines = append(lines, lipgloss.NewStyle().Foreground(style).Render(fmt.Sprintf("  %s %s", icon, subject)))
 			if m.showInboxDetails {
 				preview := renderInboxBodyPreview(msg.BodyMD, width-6)

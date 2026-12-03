@@ -953,7 +953,7 @@ func interruptPaneStateFromObservation(observation status.PaneObservation, agent
 	cleanOutput := stripANSI(observation.RawOutput)
 	shortAgentType := translateAgentTypeForStatus(agentType)
 	result.LastOutput = status.LastMeaningfulOutputLines(splitLines(cleanOutput), shortAgentType, 200)
-	result.State = determineState(observation.RawOutput, agentType)
+	result.State = determineStateWithWidth(observation.RawOutput, agentType, observation.Metadata.Width)
 	switch observation.Current.Status.State {
 	case status.StateWorking:
 		if result.State == "idle" || result.State == "unknown" {

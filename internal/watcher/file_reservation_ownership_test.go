@@ -62,7 +62,7 @@ func TestWatcherNeverOwnsUnverifiedConflictGrants(t *testing.T) {
 		{"transport error", errors.New("connection lost"), nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			w := NewFileReservationWatcher(WithAgentName("BlueLake"), WithProjectDir("/test/project"))
+			w := NewFileReservationWatcher(withTestAgentName("BlueLake"), WithProjectDir("/test/project"))
 			w.capturePaneOutput = func(context.Context, string, int) (string, error) {
 				return "Edited src/main.go", nil
 			}
@@ -103,7 +103,7 @@ func TestWatcherNeverOwnsUnverifiedConflictGrants(t *testing.T) {
 // receipt still raises it, and that receipt's grant stays out of the owned set.
 func TestWatcherRaisesConflictsFromAnUnverifiedReceipt(t *testing.T) {
 	var raised []FileConflict
-	w := NewFileReservationWatcher(WithAgentName("BlueLake"), WithProjectDir("/test/project"),
+	w := NewFileReservationWatcher(withTestAgentName("BlueLake"), WithProjectDir("/test/project"),
 		WithConflictCallback(func(conflict FileConflict) { raised = append(raised, conflict) }))
 	w.capturePaneOutput = func(context.Context, string, int) (string, error) {
 		return "Edited src/main.go", nil
@@ -168,7 +168,7 @@ func TestWatcherCleanupSelectsOnlyRecordedIDs(t *testing.T) {
 }
 
 func TestWatcherDoesNotRelabelLeasesAfterIdentityChange(t *testing.T) {
-	w := NewFileReservationWatcher(WithAgentNameResolver(func(string) string { return "NewAgent" }))
+	w := NewFileReservationWatcher(withTestAgentNameResolver(func(string) string { return "NewAgent" }))
 	w.activeReservations["%7"] = &PaneReservation{
 		PaneID: "%7", AgentName: "OldAgent", Files: []string{"src/old.go"}, ReservationID: []int{101},
 	}
@@ -204,7 +204,7 @@ func newRecoveryWatcher(t *testing.T) (*FileReservationWatcher, *ownershipWatche
 	t.Helper()
 	output := "Edited src/main.go"
 	calls := 0
-	w := NewFileReservationWatcher(WithAgentName("BlueLake"), WithProjectDir("/test/project"), WithExtendOnActivity(false))
+	w := NewFileReservationWatcher(withTestAgentName("BlueLake"), WithProjectDir("/test/project"), WithExtendOnActivity(false))
 	client := &ownershipWatcherClient{
 		reserve: func(o agentmail.FileReservationOptions) (*agentmail.ReservationResult, error) {
 			calls++
@@ -704,7 +704,7 @@ func TestWatcherReplacementIdentityDoesNotReplayOldConflicts(t *testing.T) {
 }
 
 func TestWatcherRunRetriesConflictAndStopsWithExactCleanup(t *testing.T) {
-	w := NewFileReservationWatcher(WithProjectDir("/test/project"), WithAgentName("BlueLake"), WithReservationPollInterval(time.Millisecond))
+	w := NewFileReservationWatcher(WithProjectDir("/test/project"), withTestAgentName("BlueLake"), WithReservationPollInterval(time.Millisecond))
 	w.listAllPanes = func(context.Context) (map[string][]tmux.Pane, error) {
 		return map[string][]tmux.Pane{"demo": {{ID: "%7", Type: tmux.AgentClaude}}}, nil
 	}
@@ -756,7 +756,7 @@ func TestWatcherPollingRecoveryBehavior(t *testing.T) {
 			if lateIdentity {
 				name = ""
 			}
-			w := NewFileReservationWatcher(WithProjectDir("/test/project"), WithAgentNameResolver(func(string) string { return name }))
+			w := NewFileReservationWatcher(WithProjectDir("/test/project"), withTestAgentNameResolver(func(string) string { return name }))
 			w.capturePaneOutput = func(context.Context, string, int) (string, error) { return "Edited src/main.go", nil }
 			calls := 0
 			w.client = &ownershipWatcherClient{reserve: func(o agentmail.FileReservationOptions) (*agentmail.ReservationResult, error) {

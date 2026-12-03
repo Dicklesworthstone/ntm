@@ -33,7 +33,8 @@
           "output_tail_lines": 50,
           "context_percent": 20,
           "current_bead": "bd-corpus-00",
-          "pending_mail": 0
+          "pending_mail": 0,
+          "pending_mail_observed": false
         },
         {
           "pane": "2",
@@ -45,7 +46,8 @@
           "last_output_age_sec": 18,
           "output_tail_lines": 50,
           "context_percent": 27,
-          "pending_mail": 1
+          "pending_mail": 1,
+          "pending_mail_observed": false
         },
         {
           "pane": "3",
@@ -58,7 +60,8 @@
           "output_tail_lines": 50,
           "context_percent": 34,
           "current_bead": "bd-corpus-02",
-          "pending_mail": 2
+          "pending_mail": 2,
+          "pending_mail_observed": false
         }
       ]
     },
@@ -76,7 +79,8 @@
           "last_output_age_sec": 5,
           "output_tail_lines": 50,
           "context_percent": 27,
-          "pending_mail": 1
+          "pending_mail": 1,
+          "pending_mail_observed": false
         },
         {
           "pane": "2",
@@ -89,7 +93,8 @@
           "output_tail_lines": 50,
           "context_percent": 34,
           "current_bead": "bd-corpus-11",
-          "pending_mail": 2
+          "pending_mail": 2,
+          "pending_mail_observed": false
         },
         {
           "pane": "3",
@@ -100,7 +105,8 @@
           "last_output_age_sec": 31,
           "output_tail_lines": 50,
           "context_percent": 41,
-          "pending_mail": 0
+          "pending_mail": 0,
+          "pending_mail_observed": false
         }
       ]
     },
@@ -119,7 +125,8 @@
           "output_tail_lines": 50,
           "context_percent": 34,
           "current_bead": "bd-corpus-20",
-          "pending_mail": 2
+          "pending_mail": 2,
+          "pending_mail_observed": false
         },
         {
           "pane": "2",
@@ -130,7 +137,8 @@
           "last_output_age_sec": 18,
           "output_tail_lines": 50,
           "context_percent": 41,
-          "pending_mail": 0
+          "pending_mail": 0,
+          "pending_mail_observed": false
         },
         {
           "pane": "3",
@@ -142,7 +150,8 @@
           "output_tail_lines": 50,
           "context_percent": 48,
           "current_bead": "bd-corpus-22",
-          "pending_mail": 1
+          "pending_mail": 1,
+          "pending_mail_observed": false
         }
       ]
     },
@@ -159,7 +168,8 @@
           "last_output_age_sec": 5,
           "output_tail_lines": 50,
           "context_percent": 41,
-          "pending_mail": 0
+          "pending_mail": 0,
+          "pending_mail_observed": false
         },
         {
           "pane": "2",
@@ -171,7 +181,8 @@
           "output_tail_lines": 50,
           "context_percent": 48,
           "current_bead": "bd-corpus-31",
-          "pending_mail": 1
+          "pending_mail": 1,
+          "pending_mail_observed": false
         },
         {
           "pane": "3",
@@ -183,7 +194,8 @@
           "last_output_age_sec": 31,
           "output_tail_lines": 50,
           "context_percent": 55,
-          "pending_mail": 2
+          "pending_mail": 2,
+          "pending_mail_observed": false
         }
       ]
     },
@@ -201,7 +213,8 @@
           "output_tail_lines": 50,
           "context_percent": 48,
           "current_bead": "bd-corpus-40",
-          "pending_mail": 1
+          "pending_mail": 1,
+          "pending_mail_observed": false
         },
         {
           "pane": "2",
@@ -213,7 +226,8 @@
           "last_output_age_sec": 18,
           "output_tail_lines": 50,
           "context_percent": 55,
-          "pending_mail": 2
+          "pending_mail": 2,
+          "pending_mail_observed": false
         },
         {
           "pane": "3",
@@ -226,7 +240,8 @@
           "output_tail_lines": 50,
           "context_percent": 62,
           "current_bead": "bd-corpus-42",
-          "pending_mail": 0
+          "pending_mail": 0,
+          "pending_mail_observed": false
         }
       ]
     },
@@ -244,7 +259,8 @@
           "last_output_age_sec": 5,
           "output_tail_lines": 50,
           "context_percent": 55,
-          "pending_mail": 2
+          "pending_mail": 2,
+          "pending_mail_observed": false
         },
         {
           "pane": "2",
@@ -257,7 +273,8 @@
           "output_tail_lines": 50,
           "context_percent": 62,
           "current_bead": "bd-corpus-51",
-          "pending_mail": 0
+          "pending_mail": 0,
+          "pending_mail_observed": false
         },
         {
           "pane": "3",
@@ -268,7 +285,8 @@
           "last_output_age_sec": 31,
           "output_tail_lines": 50,
           "context_percent": 69,
-          "pending_mail": 1
+          "pending_mail": 1,
+          "pending_mail_observed": false
         }
       ]
     }

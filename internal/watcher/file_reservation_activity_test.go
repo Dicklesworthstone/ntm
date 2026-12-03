@@ -17,7 +17,7 @@ import (
 // external I/O are injected; all lifecycle decisions run in the watcher.
 func activityWatcher(t *testing.T) (*FileReservationWatcher, *int, *int) {
 	t.Helper()
-	w := NewFileReservationWatcher(WithProjectDir("/test/project"), WithAgentName("BlueLake"))
+	w := NewFileReservationWatcher(WithProjectDir("/test/project"), withTestAgentName("BlueLake"))
 	lease := agentmail.FileReservation{
 		ID: 101, AgentName: "BlueLake", ProjectID: 1, PathPattern: "src/main.go",
 		Exclusive: true, ExpiresTS: agentmail.FlexTime{Time: time.Now().Add(time.Minute)},
@@ -220,22 +220,23 @@ func TestWatcherQuietHeartbeatThroughRunLoop(t *testing.T) {
 func TestReservationActivityClassifierLiveFrames(t *testing.T) {
 	for _, tc := range []struct {
 		name, agent, output string
-		height              int
+		width, height       int
 		want                reservationActivity
 	}{
-		{"claude working", "cc", "✻ Working… (ctrl+c to interrupt · 2m 44s · thinking)\n❯", 30, reservationActivityWorking},
-		{"claude idle", "cc", "❯", 30, reservationActivityIdle},
-		{"codex working", "cod", "• Working (esc to interrupt)\n› Ask Codex to do anything", 30, reservationActivityWorking},
-		{"codex idle", "cod", "› Ask Codex to do anything\n47% context left", 30, reservationActivityIdle},
-		{"gemini working", "gmi", "⠋ Thinking... (esc to cancel, 90s)\n> Type your message or @path/to/file", 30, reservationActivityWorking},
-		{"gemini idle", "gmi", "> Type your message or @path/to/file\n/model context\ngemini-pro 14% used", 30, reservationActivityIdle},
-		{"rate limited is not idle", "gmi", "RESOURCE_EXHAUSTED\n> Type your message or @path/to/file", 30, reservationActivityUnknown},
-		{"short prose is not idle", "gmi", "done", 30, reservationActivityUnknown},
-		{"empty startup", "gmi", "", 30, reservationActivityUnknown},
-		{"stale spinner outside viewport", "cod", "• Working (esc to interrupt)\nold line\n› Ask Codex to do anything\n47% context left", 2, reservationActivityIdle},
+		{"claude working", "cc", "✻ Working… (ctrl+c to interrupt · 2m 44s · thinking)\n❯", 120, 30, reservationActivityWorking},
+		{"claude idle", "cc", "❯", 120, 30, reservationActivityIdle},
+		{"claude narrow lsp modal is not idle", "cc", "❯\nInstall\nthis\nLSP\nplugin?\n\n1.\nYes,\ninstall\n\n2.\nNot\nnow\n\n3.\nNever\nfor\nthis\nplugin\n\n4.\nDisable\nall\nLSP\nrecommendations\n\nEnter\nto\nconfirm\n·\nEsc\nto\ncancel", 28, 40, reservationActivityUnknown},
+		{"codex working", "cod", "• Working (esc to interrupt)\n› Ask Codex to do anything", 120, 30, reservationActivityWorking},
+		{"codex idle", "cod", "› Ask Codex to do anything\n47% context left", 120, 30, reservationActivityIdle},
+		{"gemini working", "gmi", "⠋ Thinking... (esc to cancel, 90s)\n> Type your message or @path/to/file", 120, 30, reservationActivityWorking},
+		{"gemini idle", "gmi", "> Type your message or @path/to/file\n/model context\ngemini-pro 14% used", 120, 30, reservationActivityIdle},
+		{"rate limited is not idle", "gmi", "RESOURCE_EXHAUSTED\n> Type your message or @path/to/file", 120, 30, reservationActivityUnknown},
+		{"short prose is not idle", "gmi", "done", 120, 30, reservationActivityUnknown},
+		{"empty startup", "gmi", "", 120, 30, reservationActivityUnknown},
+		{"stale spinner outside viewport", "cod", "• Working (esc to interrupt)\nold line\n› Ask Codex to do anything\n47% context left", 120, 2, reservationActivityIdle},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := classifyReservationActivity(tmux.Pane{ID: "%7", Type: tmux.AgentType(tc.agent), Height: tc.height}, tc.output, time.Now())
+			got := classifyReservationActivity(tmux.Pane{ID: "%7", Type: tmux.AgentType(tc.agent), Width: tc.width, Height: tc.height}, tc.output, time.Now())
 			if got != tc.want {
 				t.Fatalf("activity=%v, want %v", got, tc.want)
 			}

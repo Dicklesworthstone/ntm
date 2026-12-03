@@ -2614,7 +2614,7 @@ func TestAttentionFeed_ReplayRejectsConflictingEphemeralTail(t *testing.T) {
 			}
 		}
 	}
-	if events, head, err := feed.ReplayRecent(10, ""); !errors.Is(err, ErrAttentionDurabilityLost) || len(events) != 0 || head != 0 {
+	if events, head, err := feed.replayRecentMatching(10, EventsOptions{}); !errors.Is(err, ErrAttentionDurabilityLost) || len(events) != 0 || head != 0 {
 		t.Fatalf("recent replay merged conflicting cursor spaces: %+v head=%d err=%v", events, head, err)
 	}
 }
@@ -2655,7 +2655,7 @@ func TestAttentionFeed_ReplayRecentDoesNotFallBackOnReadFailure(t *testing.T) {
 				} else {
 					store.rowsErr = wantErr
 				}
-				events, head, err := feed.ReplayRecent(10, "proj")
+				events, head, err := feed.replayRecentMatching(10, EventsOptions{Session: "proj"})
 				if !errors.Is(err, wantErr) || len(events) != 0 || head != 0 {
 					t.Fatalf("failed recent replay returned progress: events=%+v head=%d err=%v", events, head, err)
 				}
@@ -2663,7 +2663,7 @@ func TestAttentionFeed_ReplayRecentDoesNotFallBackOnReadFailure(t *testing.T) {
 					t.Fatalf("failed recent replay changed cursor or ran GC: cursor=%d gc=%d", feed.CurrentCursor(), store.gcCalls)
 				}
 				store.windowErr, store.rowsErr = nil, nil
-				events, head, err = feed.ReplayRecent(10, "proj")
+				events, head, err = feed.replayRecentMatching(10, EventsOptions{Session: "proj"})
 				if err != nil || len(events) != 3 || events[0].Cursor != first || events[1].Cursor != local.Cursor || events[2].Cursor != last || head != last {
 					t.Fatalf("recent replay recovery lost external rows: events=%+v head=%d err=%v", events, head, err)
 				}
@@ -2715,7 +2715,7 @@ func TestAttentionFeed_ReplayBoundaryExcludesLaterAllocatorAdvance(t *testing.T)
 			case "stream", "stream_start_now":
 				events, head, err = feed.ReplayForStream(since, 10)
 			case "recent":
-				events, head, err = feed.ReplayRecent(10, "")
+				events, head, err = feed.replayRecentMatching(10, EventsOptions{})
 			}
 			wantCount := 0
 			if mode == "recent" {
@@ -3313,9 +3313,9 @@ func TestPersistNormalizedProjection_ReplacesRows(t *testing.T) {
 	if redCoordination.LastMessageAt == nil || !redCoordination.LastMessageAt.Equal(expectedRedTime) {
 		t.Fatalf("red LastMessageAt = %v, want %v", redCoordination.LastMessageAt, expectedRedTime)
 	}
-	handoffRow, err := store.GetRuntimeHandoff()
+	handoffRow, err := store.GetRuntimeHandoffForProject(canonicalAttentionProject(project))
 	if err != nil {
-		t.Fatalf("GetRuntimeHandoff(first) error: %v", err)
+		t.Fatalf("GetRuntimeHandoffForProject(first) error: %v", err)
 	}
 	if handoffRow == nil || handoffRow.SessionName != "ntm--proj" || handoffRow.Status != "blocked" {
 		t.Fatalf("unexpected handoff row: %+v", handoffRow)
@@ -3454,9 +3454,9 @@ func TestPersistNormalizedProjection_ReplacesRows(t *testing.T) {
 	if len(coordinationRows) != 0 {
 		t.Fatalf("expected coordination rows to be removed, got %+v", coordinationRows)
 	}
-	handoffRow, err = store.GetRuntimeHandoff()
+	handoffRow, err = store.GetRuntimeHandoffForProject(canonicalAttentionProject(project))
 	if err != nil {
-		t.Fatalf("GetRuntimeHandoff(second) error: %v", err)
+		t.Fatalf("GetRuntimeHandoffForProject(second) error: %v", err)
 	}
 	if handoffRow != nil {
 		t.Fatalf("expected handoff row to be removed, got %+v", handoffRow)
@@ -6045,13 +6045,15 @@ func TestPersistNormalizedProjectionKeepsHandoffWhenCoordinationUnavailable(t *t
 	t.Parallel()
 	store := newTestAttentionStore(t)
 
+	project := t.TempDir()
 	collectedAt := time.Now().UTC()
 	staleWindow := 10 * time.Minute
 
 	seeded := &adapters.AggregatedSignals{
 		CollectedAt: collectedAt,
 		Coordination: &adapters.CoordinationSection{
-			Available: true,
+			ProjectDir: project,
+			Available:  true,
 			Handoff: &adapters.HandoffSummary{
 				Session: "ntm--proj",
 				Status:  "blocked",
@@ -6063,14 +6065,14 @@ func TestPersistNormalizedProjectionKeepsHandoffWhenCoordinationUnavailable(t *t
 	if err := persistNormalizedProjection(store, seeded, nil, staleWindow); err != nil {
 		t.Fatalf("persistNormalizedProjection(seed) error: %v", err)
 	}
-	if row, err := store.GetRuntimeHandoff(); err != nil || row == nil {
+	if row, err := store.GetRuntimeHandoffForProject(canonicalAttentionProject(project)); err != nil || row == nil {
 		t.Fatalf("seed did not persist a handoff row: row=%+v err=%v", row, err)
 	}
 
 	degradedCases := map[string]*adapters.CoordinationSection{
 		"section absent":      nil,
-		"section unavailable": {Available: false, Reason: "agent mail unreachable"},
-		"only mail succeeded": {Available: true, MailComplete: true},
+		"section unavailable": {ProjectDir: project, Available: false, Reason: "agent mail unreachable"},
+		"only mail succeeded": {ProjectDir: project, Available: true, MailComplete: true},
 	}
 	for name, section := range degradedCases {
 		t.Run(name, func(t *testing.T) {
@@ -6081,9 +6083,9 @@ func TestPersistNormalizedProjectionKeepsHandoffWhenCoordinationUnavailable(t *t
 			if err := persistNormalizedProjection(store, degraded, nil, staleWindow); err != nil {
 				t.Fatalf("persistNormalizedProjection(degraded) error: %v", err)
 			}
-			row, err := store.GetRuntimeHandoff()
+			row, err := store.GetRuntimeHandoffForProject(canonicalAttentionProject(project))
 			if err != nil {
-				t.Fatalf("GetRuntimeHandoff() error: %v", err)
+				t.Fatalf("GetRuntimeHandoffForProject() error: %v", err)
 			}
 			if row == nil {
 				t.Fatal("handoff row was deleted on a tick whose coordination source was unavailable")
@@ -6097,14 +6099,14 @@ func TestPersistNormalizedProjectionKeepsHandoffWhenCoordinationUnavailable(t *t
 	// A successful handoff read is authoritative even when mail is unavailable.
 	authoritative := &adapters.AggregatedSignals{
 		CollectedAt:  time.Now().UTC(),
-		Coordination: &adapters.CoordinationSection{HandoffRead: true},
+		Coordination: &adapters.CoordinationSection{ProjectDir: project, HandoffRead: true},
 	}
 	if err := persistNormalizedProjection(store, authoritative, nil, staleWindow); err != nil {
 		t.Fatalf("persistNormalizedProjection(authoritative) error: %v", err)
 	}
-	row, err := store.GetRuntimeHandoff()
+	row, err := store.GetRuntimeHandoffForProject(canonicalAttentionProject(project))
 	if err != nil {
-		t.Fatalf("GetRuntimeHandoff() error: %v", err)
+		t.Fatalf("GetRuntimeHandoffForProject() error: %v", err)
 	}
 	if row != nil {
 		t.Fatalf("an available, handoff-free report must clear the projection, got %+v", row)
@@ -6188,10 +6190,10 @@ func TestAttentionJournal_ReplayRecentReturnsNewestTailBeyond100(t *testing.T) {
 		})
 	}
 
-	// Verify ReplayRecent returns the newest 10 events across >100 entries (not oldest 100!).
-	recent, newest, err := feed.ReplayRecent(10, "")
+	// Verify replayRecentMatching returns the newest 10 events across >100 entries (not oldest 100!).
+	recent, newest, err := feed.replayRecentMatching(10, EventsOptions{})
 	if err != nil {
-		t.Fatalf("ReplayRecent failed: %v", err)
+		t.Fatalf("replayRecentMatching failed: %v", err)
 	}
 	if newest != 150 {
 		t.Fatalf("newest cursor = %d, want 150", newest)
@@ -6203,10 +6205,10 @@ func TestAttentionJournal_ReplayRecentReturnsNewestTailBeyond100(t *testing.T) {
 		t.Fatalf("recent cursors = [%d..%d], want [141..150]", recent[0].Cursor, recent[9].Cursor)
 	}
 
-	// Verify session-filtered ReplayRecent returns newest 5 events for "alpha" (odd cursors 141..149).
-	alphaRecent, _, err := feed.ReplayRecent(5, "alpha")
+	// Verify session-filtered replayRecentMatching returns newest 5 events for "alpha" (odd cursors 141..149).
+	alphaRecent, _, err := feed.replayRecentMatching(5, EventsOptions{Session: "alpha"})
 	if err != nil {
-		t.Fatalf("ReplayRecent(alpha) failed: %v", err)
+		t.Fatalf("replayRecentMatching(alpha) failed: %v", err)
 	}
 	if len(alphaRecent) != 5 {
 		t.Fatalf("len(alphaRecent) = %d, want 5", len(alphaRecent))

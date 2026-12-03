@@ -54,7 +54,8 @@
               "state": "active",
               "last_output_age_sec": 0,
               "output_tail_lines": 50,
-              "pending_mail": 0
+              "pending_mail": 0,
+              "pending_mail_observed": false
             },
             {
               "pane": "2",
@@ -64,7 +65,8 @@
               "state": "idle",
               "last_output_age_sec": 10,
               "output_tail_lines": 50,
-              "pending_mail": 0
+              "pending_mail": 0,
+              "pending_mail_observed": false
             },
             {
               "pane": "3",
@@ -74,7 +76,8 @@
               "state": "unknown",
               "last_output_age_sec": 20,
               "output_tail_lines": 50,
-              "pending_mail": 0
+              "pending_mail": 0,
+              "pending_mail_observed": false
             },
             {
               "pane": "4",
@@ -84,7 +87,8 @@
               "state": "active",
               "last_output_age_sec": 30,
               "output_tail_lines": 50,
-              "pending_mail": 0
+              "pending_mail": 0,
+              "pending_mail_observed": false
             }
           ]
         },
@@ -100,7 +104,8 @@
               "state": "active",
               "last_output_age_sec": 0,
               "output_tail_lines": 50,
-              "pending_mail": 0
+              "pending_mail": 0,
+              "pending_mail_observed": false
             },
             {
               "pane": "2",
@@ -110,7 +115,8 @@
               "state": "idle",
               "last_output_age_sec": 10,
               "output_tail_lines": 50,
-              "pending_mail": 0
+              "pending_mail": 0,
+              "pending_mail_observed": false
             },
             {
               "pane": "3",
@@ -120,7 +126,8 @@
               "state": "unknown",
               "last_output_age_sec": 20,
               "output_tail_lines": 50,
-              "pending_mail": 0
+              "pending_mail": 0,
+              "pending_mail_observed": false
             },
             {
               "pane": "4",
@@ -130,7 +137,8 @@
               "state": "active",
               "last_output_age_sec": 30,
               "output_tail_lines": 50,
-              "pending_mail": 0
+              "pending_mail": 0,
+              "pending_mail_observed": false
             }
           ]
         },
@@ -146,7 +154,8 @@
               "state": "active",
               "last_output_age_sec": 0,
               "output_tail_lines": 50,
-              "pending_mail": 0
+              "pending_mail": 0,
+              "pending_mail_observed": false
             },
             {
               "pane": "2",
@@ -156,7 +165,8 @@
               "state": "idle",
               "last_output_age_sec": 10,
               "output_tail_lines": 50,
-              "pending_mail": 0
+              "pending_mail": 0,
+              "pending_mail_observed": false
             },
             {
               "pane": "3",
@@ -166,7 +176,8 @@
               "state": "unknown",
               "last_output_age_sec": 20,
               "output_tail_lines": 50,
-              "pending_mail": 0
+              "pending_mail": 0,
+              "pending_mail_observed": false
             },
             {
               "pane": "4",
@@ -176,7 +187,8 @@
               "state": "active",
               "last_output_age_sec": 30,
               "output_tail_lines": 50,
-              "pending_mail": 0
+              "pending_mail": 0,
+              "pending_mail_observed": false
             }
           ]
         },
@@ -192,7 +204,8 @@
               "state": "active",
               "last_output_age_sec": 0,
               "output_tail_lines": 50,
-              "pending_mail": 0
+              "pending_mail": 0,
+              "pending_mail_observed": false
             },
             {
               "pane": "2",
@@ -202,7 +215,8 @@
               "state": "idle",
               "last_output_age_sec": 10,
               "output_tail_lines": 50,
-              "pending_mail": 0
+              "pending_mail": 0,
+              "pending_mail_observed": false
             },
             {
               "pane": "3",
@@ -212,7 +226,8 @@
               "state": "unknown",
               "last_output_age_sec": 20,
               "output_tail_lines": 50,
-              "pending_mail": 0
+              "pending_mail": 0,
+              "pending_mail_observed": false
             },
             {
               "pane": "4",
@@ -222,7 +237,8 @@
               "state": "active",
               "last_output_age_sec": 30,
               "output_tail_lines": 50,
-              "pending_mail": 0
+              "pending_mail": 0,
+              "pending_mail_observed": false
             }
           ]
         },
@@ -238,7 +254,8 @@
               "state": "active",
               "last_output_age_sec": 0,
               "output_tail_lines": 50,
-              "pending_mail": 0
+              "pending_mail": 0,
+              "pending_mail_observed": false
             },
             {
               "pane": "2",
@@ -248,7 +265,8 @@
               "state": "idle",
               "last_output_age_sec": 10,
               "output_tail_lines": 50,
-              "pending_mail": 0
+              "pending_mail": 0,
+              "pending_mail_observed": false
             },
             {
               "pane": "3",
@@ -258,7 +276,8 @@
               "state": "unknown",
               "last_output_age_sec": 20,
               "output_tail_lines": 50,
-              "pending_mail": 0
+              "pending_mail": 0,
+              "pending_mail_observed": false
             },
             {
               "pane": "4",
@@ -268,7 +287,8 @@
               "state": "active",
               "last_output_age_sec": 30,
               "output_tail_lines": 50,
-              "pending_mail": 0
+              "pending_mail": 0,
+              "pending_mail_observed": false
             }
           ]
         },
@@ -284,7 +304,8 @@
               "state": "active",
               "last_output_age_sec": 0,
               "output_tail_lines": 50,
-              "pending_mail": 0
+              "pending_mail": 0,
+              "pending_mail_observed": false
             },
             {
               "pane": "2",
@@ -294,7 +315,8 @@
               "state": "idle",
               "last_output_age_sec": 10,
               "output_tail_lines": 50,
-              "pending_mail": 0
+              "pending_mail": 0,
+              "pending_mail_observed": false
             },
             {
               "pane": "3",
@@ -304,7 +326,8 @@
               "state": "unknown",
               "last_output_age_sec": 20,
               "output_tail_lines": 50,
-              "pending_mail": 0
+              "pending_mail": 0,
+              "pending_mail_observed": false
             },
             {
               "pane": "4",
@@ -314,7 +337,8 @@
               "state": "active",
               "last_output_age_sec": 30,
               "output_tail_lines": 50,
-              "pending_mail": 0
+              "pending_mail": 0,
+              "pending_mail_observed": false
             }
           ]
         },
@@ -330,7 +354,8 @@
               "state": "active",
               "last_output_age_sec": 0,
               "output_tail_lines": 50,
-              "pending_mail": 0
+              "pending_mail": 0,
+              "pending_mail_observed": false
             },
             {
               "pane": "2",
@@ -340,7 +365,8 @@
               "state": "idle",
               "last_output_age_sec": 10,
               "output_tail_lines": 50,
-              "pending_mail": 0
+              "pending_mail": 0,
+              "pending_mail_observed": false
             },
             {
               "pane": "3",
@@ -350,7 +376,8 @@
               "state": "unknown",
               "last_output_age_sec": 20,
               "output_tail_lines": 50,
-              "pending_mail": 0
+              "pending_mail": 0,
+              "pending_mail_observed": false
             },
             {
               "pane": "4",
@@ -360,7 +387,8 @@
               "state": "active",
               "last_output_age_sec": 30,
               "output_tail_lines": 50,
-              "pending_mail": 0
+              "pending_mail": 0,
+              "pending_mail_observed": false
             }
           ]
         },
@@ -376,7 +404,8 @@
               "state": "active",
               "last_output_age_sec": 0,
               "output_tail_lines": 50,
-              "pending_mail": 0
+              "pending_mail": 0,
+              "pending_mail_observed": false
             },
             {
               "pane": "2",
@@ -386,7 +415,8 @@
               "state": "idle",
               "last_output_age_sec": 10,
               "output_tail_lines": 50,
-              "pending_mail": 0
+              "pending_mail": 0,
+              "pending_mail_observed": false
             },
             {
               "pane": "3",
@@ -396,7 +426,8 @@
               "state": "unknown",
               "last_output_age_sec": 20,
               "output_tail_lines": 50,
-              "pending_mail": 0
+              "pending_mail": 0,
+              "pending_mail_observed": false
             },
             {
               "pane": "4",
@@ -406,7 +437,8 @@
               "state": "active",
               "last_output_age_sec": 30,
               "output_tail_lines": 50,
-              "pending_mail": 0
+              "pending_mail": 0,
+              "pending_mail_observed": false
             }
           ]
         },
@@ -422,7 +454,8 @@
               "state": "active",
               "last_output_age_sec": 0,
               "output_tail_lines": 50,
-              "pending_mail": 0
+              "pending_mail": 0,
+              "pending_mail_observed": false
             },
             {
               "pane": "2",
@@ -432,7 +465,8 @@
               "state": "idle",
               "last_output_age_sec": 10,
               "output_tail_lines": 50,
-              "pending_mail": 0
+              "pending_mail": 0,
+              "pending_mail_observed": false
             },
             {
               "pane": "3",
@@ -442,7 +476,8 @@
               "state": "unknown",
               "last_output_age_sec": 20,
               "output_tail_lines": 50,
-              "pending_mail": 0
+              "pending_mail": 0,
+              "pending_mail_observed": false
             },
             {
               "pane": "4",
@@ -452,7 +487,8 @@
               "state": "active",
               "last_output_age_sec": 30,
               "output_tail_lines": 50,
-              "pending_mail": 0
+              "pending_mail": 0,
+              "pending_mail_observed": false
             }
           ]
         },
@@ -468,7 +504,8 @@
               "state": "active",
               "last_output_age_sec": 0,
               "output_tail_lines": 50,
-              "pending_mail": 0
+              "pending_mail": 0,
+              "pending_mail_observed": false
             },
             {
               "pane": "2",
@@ -478,7 +515,8 @@
               "state": "idle",
               "last_output_age_sec": 10,
               "output_tail_lines": 50,
-              "pending_mail": 0
+              "pending_mail": 0,
+              "pending_mail_observed": false
             },
             {
               "pane": "3",
@@ -488,7 +526,8 @@
               "state": "unknown",
               "last_output_age_sec": 20,
               "output_tail_lines": 50,
-              "pending_mail": 0
+              "pending_mail": 0,
+              "pending_mail_observed": false
             },
             {
               "pane": "4",
@@ -498,7 +537,8 @@
               "state": "active",
               "last_output_age_sec": 30,
               "output_tail_lines": 50,
-              "pending_mail": 0
+              "pending_mail": 0,
+              "pending_mail_observed": false
             }
           ]
         }

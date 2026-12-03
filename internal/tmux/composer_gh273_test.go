@@ -161,7 +161,7 @@ func TestCodexTranscriptBrowsingFooterIsCurrent(t *testing.T) {
 			if !codexTranscriptBrowsing(capture) {
 				t.Fatalf("live transcript browsing footer was missed: %q", footer)
 			}
-			if composerVisibleForDelivery(capture, composerMarkersForAgent(AgentCodex)) {
+			if composerVisibleForDelivery(capture, AgentCodex, composerMarkersForAgent(AgentCodex)) {
 				t.Fatal("history selection was accepted as a live composer")
 			}
 			if state := InspectComposer(capture, AgentCodex); state.MarkerVisible || state.HoldsText {
@@ -184,7 +184,7 @@ func TestCodexTranscriptBrowsingFooterIsCurrent(t *testing.T) {
 	if !codexTranscriptBrowsing(wrapped) {
 		t.Fatal("wrapped live footer was missed")
 	}
-	if !composerVisibleForDelivery("❯ keep this draft\nBrowsing", []string{"❯"}) {
+	if !composerVisibleForDelivery("❯ keep this draft\nBrowsing", AgentClaude, []string{"❯"}) {
 		t.Fatal("Codex history detection affected another agent's composer")
 	}
 }

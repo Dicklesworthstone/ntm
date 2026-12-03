@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Dicklesworthstone/ntm/internal/agent"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 	"github.com/Dicklesworthstone/ntm/tests/testutil"
 )
@@ -2152,5 +2153,50 @@ func TestTruncateFrameOutputPreservesViewport(t *testing.T) {
 	}
 	if got := truncateOutput("  diagnostic text\n\n", 100); got != "diagnostic text" {
 		t.Fatalf("diagnostic trimming changed: %q", got)
+	}
+}
+
+func TestUnifiedDetectorLiveDecisionModalsNeverPromoteToIdle(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+	stale := now.Add(-15 * time.Second)
+
+	usageFrame := strings.Join([]string{
+		"Settings: Status   Config   Usage",
+		"Current session",
+		"████████░░ 80% used",
+		"Resets in 2h 15m",
+		"Esc to cancel",
+	}, "\n")
+
+	narrowLSPFrame := strings.Join([]string{
+		"Install this LSP plugin?",
+		"❯ 1. Yes, install",
+		"2. Not now",
+		"3. Never for this",
+		"plugin",
+		"4. Disable all LSP",
+		"recommendations",
+		"Enter to confirm · Esc to",
+		"cancel",
+	}, "\n")
+
+	d := NewDetector()
+	usageStatus := d.AnalyzeAtWithGeometry("%1", "proj__cc_1", "cc", usageFrame, stale, now, 80, 24)
+	if usageStatus.State == StateIdle {
+		t.Fatalf("Claude /usage overlay promoted to StateIdle by looksLikeIdle: %+v", usageStatus)
+	}
+
+	lspStatus := d.AnalyzeAtWithGeometry("%2", "proj__cc_2", "cc", narrowLSPFrame, stale, now, 28, 24)
+	if lspStatus.State == StateIdle {
+		t.Fatalf("narrow width=28 Claude LSP modal promoted to StateIdle: %+v", lspStatus)
+	}
+
+	// Non-Claude agent types must not be gated by Claude-only /usage or LSP heuristics.
+	if modal, gated := agent.LiveDecisionModal(usageFrame, agent.AgentTypeCodex, 80); gated {
+		t.Fatalf("Claude /usage overlay unexpectedly gated codex pane: modal=%q", modal)
+	}
+	if modal, gated := agent.LiveDecisionModal(narrowLSPFrame, agent.AgentTypeCodex, 28); gated {
+		t.Fatalf("Claude LSP modal unexpectedly gated codex pane: modal=%q", modal)
 	}
 }

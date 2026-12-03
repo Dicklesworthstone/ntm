@@ -698,6 +698,79 @@ func TestGetMailCheck_AggregatesProjectAgentsWhenAgentOmitted(t *testing.T) {
 	}
 }
 
+func TestGetMailCheck_AcknowledgedFields(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+			return
+		}
+		var req agentmail.JSONRPCRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatalf("decode request: %v", err)
+		}
+		params, _ := req.Params.(map[string]interface{})
+		switch req.Method {
+		case "tools/call":
+			switch params["name"] {
+			case "health_check":
+				_ = json.NewEncoder(w).Encode(agentmail.JSONRPCResponse{JSONRPC: "2.0", ID: req.ID, Result: json.RawMessage(`{"status":"ok"}`)})
+			case "fetch_inbox":
+				args, _ := params["arguments"].(map[string]interface{})
+				agentName, _ := args["agent_name"].(string)
+				var result json.RawMessage
+				switch agentName {
+				case "BlueLake":
+					result = json.RawMessage(`{"result":[
+						{"id":1,"subject":"Both acked","from":"Alice","created_ts":"2026-01-03T00:00:00Z","importance":"urgent","ack_required":true,"kind":"to","read_ts":"2026-01-03T01:00:00Z","ack_ts":"2026-01-03T01:05:00Z"},
+						{"id":2,"subject":"Only Blue acked","from":"Bob","created_ts":"2026-01-02T00:00:00Z","importance":"urgent","ack_required":true,"kind":"to","read_ts":"2026-01-02T01:00:00Z","ack_ts":"2026-01-02T01:05:00Z"}
+					]}`)
+				case "GreenStone":
+					result = json.RawMessage(`{"result":[
+						{"id":1,"subject":"Both acked","from":"Alice","created_ts":"2026-01-03T00:00:00Z","importance":"urgent","ack_required":true,"kind":"to","read_ts":"2026-01-03T02:00:00Z","ack_ts":"2026-01-03T02:10:00Z"},
+						{"id":2,"subject":"Only Blue acked","from":"Bob","created_ts":"2026-01-02T00:00:00Z","importance":"urgent","ack_required":true,"kind":"to"}
+					]}`)
+				default:
+					t.Fatalf("unexpected agent_name: %q", agentName)
+				}
+				_ = json.NewEncoder(w).Encode(agentmail.JSONRPCResponse{JSONRPC: "2.0", ID: req.ID, Result: result})
+			default:
+				t.Fatalf("unexpected tool: %v", params["name"])
+			}
+		case "resources/read":
+			_ = json.NewEncoder(w).Encode(agentmail.JSONRPCResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Result:  json.RawMessage(`{"contents":[{"text":"[{\"id\":1,\"name\":\"BlueLake\",\"program\":\"codex-cli\",\"model\":\"gpt-5\",\"project_id\":1},{\"id\":2,\"name\":\"GreenStone\",\"program\":\"claude-code\",\"model\":\"opus\",\"project_id\":1}]"}]}`),
+			})
+		}
+	}))
+	defer server.Close()
+	t.Setenv("AGENT_MAIL_URL", server.URL+"/")
+
+	agg, err := GetMailCheck(MailCheckOptions{Project: "/data/projects/test"})
+	if err != nil || !agg.Success {
+		t.Fatalf("aggregate GetMailCheck = %+v, err=%v", agg, err)
+	}
+	if len(agg.Messages) != 2 {
+		t.Fatalf("len(agg.Messages) = %d, want 2", len(agg.Messages))
+	}
+	if !agg.Messages[0].Acknowledged || agg.Messages[0].AcknowledgedAt == nil || *agg.Messages[0].AcknowledgedAt != "2026-01-03T02:10:00Z" {
+		t.Fatalf("message 1 ack = (%v, %v), want (true, 2026-01-03T02:10:00Z)", agg.Messages[0].Acknowledged, agg.Messages[0].AcknowledgedAt)
+	}
+	if agg.Messages[1].Acknowledged || agg.Messages[1].AcknowledgedAt != nil {
+		t.Fatalf("message 2 ack = (%v, %v), want (false, nil) when one recipient has not acknowledged", agg.Messages[1].Acknowledged, agg.Messages[1].AcknowledgedAt)
+	}
+
+	single, err := GetMailCheck(MailCheckOptions{Project: "/data/projects/test", Agent: "BlueLake"})
+	if err != nil || !single.Success || len(single.Messages) != 2 {
+		t.Fatalf("single-agent GetMailCheck = %+v, err=%v", single, err)
+	}
+	if !single.Messages[1].Acknowledged || single.Messages[1].AcknowledgedAt == nil || *single.Messages[1].AcknowledgedAt != "2026-01-02T01:05:00Z" {
+		t.Fatalf("single-agent message 2 ack = (%v, %v), want (true, 2026-01-02T01:05:00Z)", single.Messages[1].Acknowledged, single.Messages[1].AcknowledgedAt)
+	}
+}
+
 func TestGetMailCheck_BackfillsWhenThreadFilterNeedsOlderMatches(t *testing.T) {
 	fetchLimits := []int{}
 

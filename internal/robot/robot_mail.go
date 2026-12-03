@@ -88,7 +88,7 @@ func GetMail(opts MailOptions) (*MailOutput, error) {
 		Messages: AgentMailMessageCounts{LimitPerInbox: 50},
 	}
 
-	if !client.IsAvailable() {
+	if !client.IsAvailableContext(ctx) {
 		return output, nil
 	}
 	output.Available = true

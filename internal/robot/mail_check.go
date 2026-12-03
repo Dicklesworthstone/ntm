@@ -54,6 +54,8 @@ type MailCheckMessage struct {
 	ThreadID          *string                      `json:"thread_id,omitempty"`
 	Importance        string                       `json:"importance"`
 	AckRequired       bool                         `json:"ack_required"`
+	Acknowledged      bool                         `json:"acknowledged,omitempty"`
+	AcknowledgedAt    *string                      `json:"acknowledged_at,omitempty"`
 	Read              bool                         `json:"read"`
 	Timestamp         string                       `json:"timestamp"`
 }
@@ -88,9 +90,11 @@ type MailCheckOptions struct {
 }
 
 type mailCheckInboxEntry struct {
-	Message    agentmail.InboxMessage
-	Recipients []string
-	AllRead    bool
+	Message         agentmail.InboxMessage
+	Recipients      []string
+	AllRead         bool
+	AllAcknowledged bool
+	AcknowledgedAt  *time.Time
 }
 
 const mailCheckBackfillLimit = 1000
@@ -144,10 +148,17 @@ func fetchMailCheckEntries(ctx context.Context, client *agentmail.Client, opts M
 		}
 		entries := make([]mailCheckInboxEntry, 0, len(msgs))
 		for _, msg := range msgs {
+			var ackAt *time.Time
+			if msg.AcknowledgedAt != nil && !msg.AcknowledgedAt.Time.IsZero() {
+				ts := msg.AcknowledgedAt.Time.UTC()
+				ackAt = &ts
+			}
 			entries = append(entries, mailCheckInboxEntry{
-				Message:    msg,
-				Recipients: []string{opts.Agent},
-				AllRead:    msg.ReadAt != nil,
+				Message:         msg,
+				Recipients:      []string{opts.Agent},
+				AllRead:         msg.ReadAt != nil && !msg.ReadAt.Time.IsZero(),
+				AllAcknowledged: ackAt != nil,
+				AcknowledgedAt:  ackAt,
 			})
 		}
 		return entries, bounded, nil
@@ -180,18 +191,34 @@ func fetchMailCheckEntries(ctx context.Context, client *agentmail.Client, opts M
 
 		bounded = bounded || inboxBounded
 		for _, msg := range msgs {
+			var ackAt *time.Time
+			if msg.AcknowledgedAt != nil && !msg.AcknowledgedAt.Time.IsZero() {
+				ts := msg.AcknowledgedAt.Time.UTC()
+				ackAt = &ts
+			}
+			read := msg.ReadAt != nil && !msg.ReadAt.Time.IsZero()
 			entry, ok := byID[msg.ID]
 			if !ok {
 				msgCopy := msg
 				byID[msg.ID] = &mailCheckInboxEntry{
-					Message:    msgCopy,
-					Recipients: []string{agentName},
-					AllRead:    msg.ReadAt != nil,
+					Message:         msgCopy,
+					Recipients:      []string{agentName},
+					AllRead:         read,
+					AllAcknowledged: ackAt != nil,
+					AcknowledgedAt:  ackAt,
 				}
 				continue
 			}
 			entry.Recipients = append(entry.Recipients, agentName)
-			entry.AllRead = entry.AllRead && msg.ReadAt != nil
+			entry.AllRead = entry.AllRead && read
+			if entry.AllAcknowledged && ackAt != nil {
+				if entry.AcknowledgedAt == nil || ackAt.After(*entry.AcknowledgedAt) {
+					entry.AcknowledgedAt = ackAt
+				}
+			} else {
+				entry.AllAcknowledged = false
+				entry.AcknowledgedAt = nil
+			}
 		}
 	}
 
@@ -327,8 +354,11 @@ func GetMailCheck(opts MailCheckOptions) (*MailCheckOutput, error) {
 		client = agentmail.NewClient()
 	}
 
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
 	// Check availability
-	if !client.IsAvailable() {
+	if !client.IsAvailableContext(ctx) {
 		return &MailCheckOutput{
 			RobotResponse: NewErrorResponse(
 				fmt.Errorf("Agent Mail not available"),
@@ -366,9 +396,6 @@ func GetMailCheck(opts MailCheckOptions) (*MailCheckOutput, error) {
 		}
 		sinceTS = &parsedSince
 	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
 
 	entries, bounded, err := fetchMailCheckEntries(ctx, client, opts, fetchLimit, sinceTS)
 	if err != nil {
@@ -509,6 +536,12 @@ func mailCheckMessageFromEntry(entry mailCheckInboxEntry, includeBodies bool) Ma
 		body = &b
 	}
 
+	var acknowledgedAt *string
+	if entry.AllAcknowledged && entry.AcknowledgedAt != nil {
+		formatted := entry.AcknowledgedAt.UTC().Format(time.RFC3339)
+		acknowledgedAt = &formatted
+	}
+
 	recipient := strings.Join(entry.Recipients, ", ")
 	return MailCheckMessage{
 		ID:                msg.ID,
@@ -523,6 +556,8 @@ func mailCheckMessageFromEntry(entry mailCheckInboxEntry, includeBodies bool) Ma
 		ThreadID:          msg.ThreadID,
 		Importance:        msg.Importance,
 		AckRequired:       msg.AckRequired,
+		Acknowledged:      entry.AllAcknowledged,
+		AcknowledgedAt:    acknowledgedAt,
 		Read:              entry.AllRead,
 		Timestamp:         msg.CreatedTS.Format(time.RFC3339),
 	}

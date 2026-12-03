@@ -1296,10 +1296,10 @@ func normalizedRecipientMailEvents(ts time.Time, recipient string, stats adapter
 		case string(adapters.ReasonCoordinationPendingAck):
 			messageIDs = stats.PendingMessageIDs
 		}
-		if len(messageIDs) > 0 {
+		if messageIDs = sortedUniqueCompactStrings(messageIDs); len(messageIDs) > 0 {
 			// Membership is material even when counts stay unchanged. Keep
 			// decimal strings intact through generic JSON event details.
-			events[i].Details["message_ids"] = append([]string(nil), messageIDs...)
+			events[i].Details["message_ids"] = messageIDs
 		}
 	}
 	return events
@@ -1757,6 +1757,20 @@ func sortedCompactStrings(values []string) []string {
 		return nil
 	}
 	sort.Strings(out)
+	return out
+}
+
+func sortedUniqueCompactStrings(values []string) []string {
+	sorted := sortedCompactStrings(values)
+	if len(sorted) < 2 {
+		return sorted
+	}
+	out := sorted[:1]
+	for _, value := range sorted[1:] {
+		if value != out[len(out)-1] {
+			out = append(out, value)
+		}
+	}
 	return out
 }
 

@@ -354,7 +354,7 @@ func getAgentHealth(session string, pane tmux.Pane) AgentHealthInfo {
 	if err == nil {
 		agentType := paneAgentType(pane)
 		shortAgentType := translateAgentTypeForStatus(agentType)
-		state := determineState(captured, shortAgentType)
+		state := determineStateWithWidth(captured, shortAgentType, pane.Width)
 
 		if state == "error" {
 			health.Responsive = false

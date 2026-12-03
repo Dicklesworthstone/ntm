@@ -2981,6 +2981,17 @@ func TestDashboardRenderPaneDetailShowsInboxBodiesAndErrorsWhenEnabled(t *testin
 	}
 }
 
+func TestDashboardRenderPaneDetailShowsInboxErrorWithoutMessages(t *testing.T) {
+	m := newTestModel(200)
+	m.showInboxDetails = false
+	m.agentMailInboxErrors["1"] = errors.New("summary fetch timeout")
+
+	rendered := status.StripANSI(m.renderPaneDetail(60))
+	if !strings.Contains(rendered, "inbox error: summary fetch timeout") {
+		t.Fatalf("expected inbox error when pane has no cached messages, got:\n%s", rendered)
+	}
+}
+
 func TestDashboardMailRefreshAlsoSchedulesInboxSummary(t *testing.T) {
 
 	m := newTestModel(200)

@@ -130,6 +130,7 @@ type LifecycleCoordinator struct {
 	// in-memory FSM lease. Isolated coordinators leave these hooks nil.
 	scopePane   func(string) (string, error)
 	lockPane    func(string) (func() error, error)
+	probePane   func(string) (bool, error)
 	releasePane map[string]func() error
 }
 
@@ -148,6 +149,7 @@ func DefaultLifecycleCoordinator() *LifecycleCoordinator {
 		defaultLifecycle = NewLifecycleCoordinator()
 		defaultLifecycle.scopePane = lifecyclePaneScope
 		defaultLifecycle.lockPane = lockLifecyclePane
+		defaultLifecycle.probePane = probeLifecyclePane
 	})
 	return defaultLifecycle
 }
@@ -193,14 +195,11 @@ func lifecyclePaneScopeForClient(client *tmux.Client, paneKey string) (string, e
 	if err != nil {
 		return "", fmt.Errorf("resolve lifecycle tmux server identity: %w", err)
 	}
-	parts := strings.Split(strings.TrimSpace(output), "\t")
-	if len(parts) != 4 || !filepath.IsAbs(parts[0]) || parts[2] == "" || parts[3] != paneKey || strings.ContainsAny(output, "\x00\r") {
+	trimmed := strings.TrimRight(output, "\r\n")
+	parts := strings.Split(trimmed, "\t")
+	socketOK := len(parts) > 0 && (strings.HasPrefix(parts[0], "/") || filepath.IsAbs(parts[0]))
+	if len(parts) != 4 || !socketOK || parts[2] == "" || parts[3] != paneKey || strings.ContainsAny(trimmed, "\x00\r\n") {
 		return "", errors.New("tmux returned an invalid lifecycle server identity")
-	}
-	for _, part := range parts {
-		if strings.Contains(part, "\n") {
-			return "", errors.New("tmux returned an invalid lifecycle server identity")
-		}
 	}
 	pid, err := strconv.Atoi(parts[1])
 	if err != nil || pid <= 0 {
@@ -209,24 +208,51 @@ func lifecyclePaneScopeForClient(client *tmux.Client, paneKey string) (string, e
 	return strings.Join(parts, "\x00"), nil
 }
 
-func lockLifecyclePane(scopedKey string) (func() error, error) {
+func lifecycleLockPath(scopedKey string, createDir bool) (string, error) {
 	root, err := os.UserCacheDir()
 	if err != nil || !filepath.IsAbs(root) {
-		return nil, errors.New("lifecycle lease requires an absolute user cache directory")
+		return "", errors.New("lifecycle lease requires an absolute user cache directory")
 	}
 	dir := filepath.Join(root, "ntm", "pane-lifecycle")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, fmt.Errorf("create lifecycle lease directory: %w", err)
+	if createDir {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return "", fmt.Errorf("create lifecycle lease directory: %w", err)
+		}
 	}
 	info, err := os.Lstat(dir)
 	if err != nil {
-		return nil, fmt.Errorf("inspect lifecycle lease directory: %w", err)
+		if !createDir && errors.Is(err, os.ErrNotExist) {
+			return "", nil
+		}
+		return "", fmt.Errorf("inspect lifecycle lease directory: %w", err)
 	}
 	if !info.IsDir() || info.Mode().Perm()&0o022 != 0 {
-		return nil, errors.New("lifecycle lease directory must be a real, non-shared directory")
+		return "", errors.New("lifecycle lease directory must be a real, non-shared directory")
+	}
+	if err := validateLifecycleDirOwner(info); err != nil {
+		return "", err
 	}
 	digest := sha256.Sum256([]byte(scopedKey))
-	return tryLifecycleFileLock(filepath.Join(dir, fmt.Sprintf("%x.lock", digest)))
+	return filepath.Join(dir, fmt.Sprintf("%x.lock", digest)), nil
+}
+
+func lockLifecyclePane(scopedKey string) (func() error, error) {
+	path, err := lifecycleLockPath(scopedKey, true)
+	if err != nil {
+		return nil, err
+	}
+	return tryLifecycleFileLock(path)
+}
+
+func probeLifecyclePane(scopedKey string) (bool, error) {
+	path, err := lifecycleLockPath(scopedKey, false)
+	if err != nil {
+		return true, err
+	}
+	if path == "" {
+		return false, nil
+	}
+	return probeLifecycleFileLock(path)
 }
 
 func (c *LifecycleCoordinator) paneKey(paneKey string) (string, error) {
@@ -604,6 +630,10 @@ func (c *LifecycleCoordinator) IsActive(paneKey string) bool {
 	cur, ok := c.panes[key]
 	if ok && isInFlightState(cur.State) {
 		return true
+	}
+	if c.probePane != nil {
+		active, err := c.probePane(key)
+		return err != nil || active
 	}
 	if c.lockPane != nil {
 		release, err := c.lockPane(key)

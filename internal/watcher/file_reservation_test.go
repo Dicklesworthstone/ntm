@@ -18,6 +18,21 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
 
+// withTestAgentName configures a fallback agent name for unit tests without a
+// filesystem pane identity registry.
+func withTestAgentName(name string) FileReservationWatcherOption {
+	return func(w *FileReservationWatcher) {
+		w.agentName = name
+	}
+}
+
+// withTestAgentNameResolver configures a per-pane agent name resolver for unit tests.
+func withTestAgentNameResolver(resolver AgentNameResolver) FileReservationWatcherOption {
+	return func(w *FileReservationWatcher) {
+		w.agentNameResolver = resolver
+	}
+}
+
 type watcherToolHandler func(args map[string]interface{}) (interface{}, *agentmail.JSONRPCError)
 
 func newWatcherMCPServer(t *testing.T, handlers map[string]watcherToolHandler) *httptest.Server {
@@ -158,7 +173,7 @@ func TestNewFileReservationWatcher(t *testing.T) {
 		w := NewFileReservationWatcher(
 			WithWatcherClient(client),
 			WithProjectDir("/test/project"),
-			WithAgentName("TestAgent"),
+			withTestAgentName("TestAgent"),
 			WithSessionFilter("test-session"),
 			WithReservationPollInterval(5*time.Second),
 			WithIdleTimeout(5*time.Minute),
@@ -608,7 +623,7 @@ func TestCheckPaneOutputsScansAgentPanes(t *testing.T) {
 	w := NewFileReservationWatcher(
 		WithWatcherClient(client),
 		WithProjectDir("/test/project"),
-		WithAgentName("TestAgent"),
+		withTestAgentName("TestAgent"),
 	)
 
 	var captured []string
@@ -671,7 +686,7 @@ func TestCheckPaneOutputsRespectsSessionFilter(t *testing.T) {
 	w := NewFileReservationWatcher(
 		WithWatcherClient(client),
 		WithProjectDir("/test/project"),
-		WithAgentName("TestAgent"),
+		withTestAgentName("TestAgent"),
 		WithSessionFilter("target-session"),
 	)
 
@@ -710,7 +725,7 @@ func TestCheckPaneOutputsRespectsSessionFilter(t *testing.T) {
 func TestOnFileEditNoClient(t *testing.T) {
 	w := NewFileReservationWatcher(
 		WithProjectDir("/test/project"),
-		WithAgentName("TestAgent"),
+		withTestAgentName("TestAgent"),
 	)
 
 	// Should not panic when client is nil
@@ -793,7 +808,7 @@ func TestOnFileEditConflictInvokesCallbackAndTracksGrantedReservations(t *testin
 	w = NewFileReservationWatcher(
 		WithWatcherClient(client),
 		WithProjectDir("/test/project"),
-		WithAgentName("TestAgent"),
+		withTestAgentName("TestAgent"),
 		WithConflictCallback(func(conflict FileConflict) {
 			defer close(callbackDone)
 			if conflict.Path != "/blocked.go" {
@@ -867,7 +882,7 @@ func TestOnFileEditConflictInvokesCallbackAndTracksGrantedReservations(t *testin
 	wUnverified := NewFileReservationWatcher(
 		WithWatcherClient(agentmail.NewClient(agentmail.WithBaseURL(unverifiedServer.URL+"/"))),
 		WithProjectDir("/test/project"),
-		WithAgentName("TestAgent"),
+		withTestAgentName("TestAgent"),
 		WithConflictCallback(func(conflict FileConflict) {
 			defer close(unverifiedConflictDone)
 			if conflict.Path != "/blocked2.go" {
@@ -1035,7 +1050,7 @@ func TestFileReservationWatcherAutoReserveDisabledSkipsReservation(t *testing.T)
 	w := NewFileReservationWatcher(
 		WithWatcherClient(agentmail.NewClient(agentmail.WithBaseURL(server.URL+"/"))),
 		WithProjectDir("/test/project"),
-		WithAgentName("agent"),
+		withTestAgentName("agent"),
 		WithAutoReserve(false),
 	)
 	w.OnFileEdit(t.Context(), "test-session", tmux.Pane{ID: "%1"}, []string{"/file.go"})
@@ -1048,10 +1063,32 @@ func TestFileReservationWatcherAutoReserveDisabledSkipsReservation(t *testing.T)
 func TestFileReservationWatcherExtendsActiveReservationOnOutput(t *testing.T) {
 	t.Parallel()
 
+	now := time.Now().UTC().Truncate(time.Second)
 	renewCalls := 0
 	server := newWatcherMCPServer(t, map[string]watcherToolHandler{
+		"file_reservation_paths": func(args map[string]interface{}) (interface{}, *agentmail.JSONRPCError) {
+			reason, _ := args["reason"].(string)
+			return agentmail.ReservationResult{
+				Granted: []agentmail.FileReservation{{
+					ID:          1,
+					ProjectID:   1,
+					AgentName:   "agent",
+					PathPattern: "/file.go",
+					Exclusive:   true,
+					Reason:      reason,
+					CreatedTS:   agentmail.FlexTime{Time: now.Add(-14 * time.Minute)},
+					ExpiresTS:   agentmail.FlexTime{Time: now.Add(time.Minute)},
+				}},
+			}, nil
+		},
 		"renew_file_reservations": func(args map[string]interface{}) (interface{}, *agentmail.JSONRPCError) {
 			renewCalls++
+			if gotAgent, _ := args["agent_name"].(string); gotAgent != "agent" {
+				t.Errorf("renew agent_name = %q, want %q", gotAgent, "agent")
+			}
+			if ids, ok := args["file_reservation_ids"].([]interface{}); !ok || len(ids) != 1 || ids[0] != float64(1) {
+				t.Errorf("renew file_reservation_ids = %#v, want [1]", args["file_reservation_ids"])
+			}
 			return agentmail.RenewReservationsResult{Renewed: 1}, nil
 		},
 	})
@@ -1060,14 +1097,9 @@ func TestFileReservationWatcherExtendsActiveReservationOnOutput(t *testing.T) {
 	w := NewFileReservationWatcher(
 		WithWatcherClient(agentmail.NewClient(agentmail.WithBaseURL(server.URL+"/"))),
 		WithProjectDir("/test/project"),
+		withTestAgentName("agent"),
 	)
-	w.mu.Lock()
-	w.activeReservations["%1"] = &PaneReservation{
-		PaneID:        "%1",
-		AgentName:     "agent",
-		ReservationID: []int{1},
-	}
-	w.mu.Unlock()
+	w.OnFileEdit(t.Context(), "test-session", tmux.Pane{ID: "%1", Type: tmux.AgentClaude}, []string{"/file.go"})
 	w.capturePaneOutput = func(context.Context, string, int) (string, error) {
 		return "agent made progress", nil
 	}
@@ -1204,7 +1236,7 @@ func TestPrepareReservationAttemptSeedsLastOutputForNewReservation(t *testing.T)
 	// server rejected every reservation call. The watcher now takes an
 	// explicit resolver (or an AgentName fallback) and skips panes with no
 	// known identity.
-	w := NewFileReservationWatcher(WithAgentName("registered-agent-name"))
+	w := NewFileReservationWatcher(withTestAgentName("registered-agent-name"))
 	now := time.Now()
 	output := "Edited: /file.go"
 
@@ -1268,7 +1300,7 @@ func TestPrepareReservationAttemptUsesResolver(t *testing.T) {
 		}
 		return ""
 	}
-	w := NewFileReservationWatcher(WithAgentNameResolver(resolver))
+	w := NewFileReservationWatcher(withTestAgentNameResolver(resolver))
 	now := time.Now()
 
 	agentName, newFiles := w.prepareReservationAttempt("%3", "sess", "out", []string{"/a.go"}, now)

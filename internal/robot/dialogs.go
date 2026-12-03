@@ -288,17 +288,23 @@ func adaptDialogKeysForAgent(keys []string, state DialogState, agentType string)
 }
 
 // classifyDialog inspects one pane capture and returns its dialog state.
-func classifyDialog(capture string, agentType string) DialogState {
+// Callers with live tmux pane geometry should pass pane.Width so narrow-pane
+// wrapped overlays/modals are not clipped out of the inspection window.
+func classifyDialog(capture string, agentType string, paneWidth ...int) DialogState {
+	width := 0
+	if len(paneWidth) > 0 && paneWidth[0] > 0 {
+		width = paneWidth[0]
+	}
 	if agentType == "omp" {
 		if state, ok := classifyOmpDialog(capture); ok {
 			return state
 		}
 	}
 	if agentType == "claude" {
-		if panel := agentpkg.ClaudeUsageOverlay(capture, 0); panel != "" {
+		if panel := agentpkg.ClaudeUsageOverlay(capture, width); panel != "" {
 			return DialogState{Class: DialogUsageOverlay, Evidence: strings.TrimSpace(strings.SplitN(panel, "\n", 2)[0])}
 		}
-		if frame := agentpkg.ClaudeLSPRecommendation(capture, 0); frame != "" {
+		if frame := agentpkg.ClaudeLSPRecommendation(capture, width); frame != "" {
 			options, inputMode := extractDialogOptions(frame)
 			return DialogState{
 				Class: DialogLSPRecommendation, Options: options, InputMode: inputMode,
@@ -414,7 +420,7 @@ func GetDialogs(ctx context.Context, session string, selectors []string) (*Dialo
 			Pane:      paneTargetKey(pane, multiWindow),
 			Target:    pane.ID,
 			AgentType: restartPaneAgentType(pane),
-			Dialog:    classifyDialog(capture, restartPaneAgentType(pane)),
+			Dialog:    classifyDialog(capture, restartPaneAgentType(pane), pane.Width),
 		})
 	}
 	return output, nil
@@ -605,7 +611,7 @@ func AnswerDialog(ctx context.Context, opts AnswerDialogOptions) (*AnswerDialogO
 		output.RobotResponse = NewErrorResponse(err, ErrCodeInternalError, "Failed to capture the pane")
 		return output, nil
 	}
-	output.Before = classifyDialog(capture, restartPaneAgentType(pane))
+	output.Before = classifyDialog(capture, restartPaneAgentType(pane), pane.Width)
 
 	keys, err := resolveDialogAnswer(output.Before, opts.Choice)
 	if err != nil {
@@ -639,7 +645,7 @@ func AnswerDialog(ctx context.Context, opts AnswerDialogOptions) (*AnswerDialogO
 				output.RobotResponse = NewErrorResponse(captureErr, ErrCodeInternalError, "Could not verify the selected option; Enter was not sent")
 				return output, nil
 			}
-			output.After = classifyDialog(current, restartPaneAgentType(pane))
+			output.After = classifyDialog(current, restartPaneAgentType(pane), pane.Width)
 			verifyErr := verifyDialogFrame(output.Before, output.After)
 			if verifyCursor {
 				verifyErr = verifyCursorDialogSelection(output.Before, output.After, opts.Choice)
@@ -661,7 +667,7 @@ func AnswerDialog(ctx context.Context, opts AnswerDialogOptions) (*AnswerDialogO
 	case <-time.After(700 * time.Millisecond):
 	}
 	if after, err := tmux.CapturePaneVisibleContext(ctx, pane.ID); err == nil {
-		output.After = classifyDialog(after, restartPaneAgentType(pane))
+		output.After = classifyDialog(after, restartPaneAgentType(pane), pane.Width)
 	} else {
 		output.After = DialogState{Class: DialogUnknown, Evidence: fmt.Sprintf("post-answer capture failed: %v", err)}
 	}

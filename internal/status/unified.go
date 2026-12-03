@@ -68,6 +68,12 @@ func (d *UnifiedDetector) AnalyzeAt(paneID, paneName, agentType string, output s
 	return d.analyzeAt(paneID, paneName, agentType, output, lastActivity, observedAt, 0, 0)
 }
 
+// AnalyzeAtWithGeometry is AnalyzeAt with the live pane dimensions so narrow
+// viewports keep width-adaptive spinner and modal tail windows intact.
+func (d *UnifiedDetector) AnalyzeAtWithGeometry(paneID, paneName, agentType string, output string, lastActivity, observedAt time.Time, paneWidth, paneHeight int) AgentStatus {
+	return d.analyzeAt(paneID, paneName, agentType, output, lastActivity, observedAt, paneWidth, paneHeight)
+}
+
 func (d *UnifiedDetector) analyzeAt(paneID, paneName, agentType string, output string, lastActivity, observedAt time.Time, paneWidth, paneHeight int) AgentStatus {
 	if observedAt.IsZero() {
 		observedAt = time.Now()
@@ -165,7 +171,7 @@ func (d *UnifiedDetector) foregroundStateAt(output, agentType string, lastActivi
 		if agent.ClaudeActivelyWorking(output, paneWidth) {
 			return StateWorking, ErrorNone
 		}
-		if idlePromptShowing(output, agentType) {
+		if idlePromptShowingWithWidth(output, agentType, paneWidth) {
 			return StateIdle, ErrorNone
 		}
 		// Fall through to error/heuristic handling below.
@@ -189,7 +195,7 @@ func (d *UnifiedDetector) foregroundStateAt(output, agentType string, lastActivi
 		// CodexActivelyWorking is biased to false-WORKING and has already
 		// returned false here, so trusting the idle chrome cannot mask a live
 		// turn.
-		if idlePromptShowing(output, agentType) {
+		if idlePromptShowingWithWidth(output, agentType, paneWidth) {
 			return StateIdle, ErrorNone
 		}
 	}
@@ -203,7 +209,7 @@ func (d *UnifiedDetector) foregroundStateAt(output, agentType string, lastActivi
 		if agent.AntigravityActivelyWorking(output, paneWidth) {
 			return StateWorking, ErrorNone
 		}
-		if idlePromptShowing(output, agentType) {
+		if idlePromptShowingWithWidth(output, agentType, paneWidth) {
 			return StateIdle, ErrorNone
 		}
 	}
@@ -216,7 +222,7 @@ func (d *UnifiedDetector) foregroundStateAt(output, agentType string, lastActivi
 		if agent.GrokActivelyWorking(output, paneWidth) {
 			return StateWorking, ErrorNone
 		}
-		if idlePromptShowing(output, agentType) {
+		if idlePromptShowingWithWidth(output, agentType, paneWidth) {
 			return StateIdle, ErrorNone
 		}
 	}
@@ -228,7 +234,7 @@ func (d *UnifiedDetector) foregroundStateAt(output, agentType string, lastActivi
 		if agent.OpencodeActivelyWorking(output, paneWidth) {
 			return StateWorking, ErrorNone
 		}
-		if idlePromptShowing(output, agentType) {
+		if idlePromptShowingWithWidth(output, agentType, paneWidth) {
 			return StateIdle, ErrorNone
 		}
 	}
@@ -247,7 +253,7 @@ func (d *UnifiedDetector) foregroundStateAt(output, agentType string, lastActivi
 		if summary, failed := agent.OmpProviderError(output); failed {
 			return StateError, ompProviderErrorType(summary)
 		}
-		if idlePromptShowing(output, agentType) {
+		if idlePromptShowingWithWidth(output, agentType, paneWidth) {
 			return StateIdle, ErrorNone
 		}
 	}
@@ -260,7 +266,7 @@ func (d *UnifiedDetector) foregroundStateAt(output, agentType string, lastActivi
 		if agent.PiActivelyWorking(output, paneWidth) {
 			return StateWorking, ErrorNone
 		}
-		if DetectIdleFromOutput(output, agentType) {
+		if DetectIdleFromOutputWithWidth(output, agentType, paneWidth) {
 			return StateIdle, ErrorNone
 		}
 	} else if pp, ok := agent.LookupPluginPatterns(agent.AgentType(agentType)); ok && pp.Declared() {
@@ -271,13 +277,13 @@ func (d *UnifiedDetector) foregroundStateAt(output, agentType string, lastActivi
 		if agent.PluginActivelyWorking(output, agent.AgentType(agentType), paneWidth) {
 			return StateWorking, ErrorNone
 		}
-		if idlePromptShowing(output, agentType) {
+		if idlePromptShowingWithWidth(output, agentType, paneWidth) {
 			return StateIdle, ErrorNone
 		}
 	}
 
 	// Check if at prompt (idle) - prioritize this when velocity is low
-	isAtPrompt := idlePromptShowing(output, agentType)
+	isAtPrompt := idlePromptShowingWithWidth(output, agentType, paneWidth)
 	if isAtPrompt && isLowVelocity {
 		// Agent is at prompt and not actively outputting - clearly idle
 		return StateIdle, ErrorNone
@@ -326,10 +332,13 @@ func (d *UnifiedDetector) foregroundStateAt(output, agentType string, lastActivi
 	}
 
 	// Pi's pinned composer/footer is the sole idle signal when the agent type is
-	// known to be Pi (and an active trust dialog is never idle); generic short-line
-	// heuristics must not promote an exited Pi shell or partial redraw to StateIdle.
-	if (agent.AgentType(agentType).Canonical() == agent.AgentTypePi && !agent.PiIdlePromptShowing(output)) ||
-		(isKnownAgentType(agentType) && agent.TrustDialogVisible(output)) {
+	// known to be Pi (and an active structural decision modal is never idle);
+	// generic short-line heuristics must not promote an exited Pi shell, partial
+	// redraw, or live /usage / LSP / trust modal to StateIdle.
+	canonicalType := agent.AgentType(agentType).Canonical()
+	_, liveModal := agent.LiveDecisionModal(output, canonicalType, paneWidth)
+	if (canonicalType == agent.AgentTypePi && !agent.PiIdlePromptShowing(output)) ||
+		(canonicalType != agent.AgentTypeUser && liveModal) {
 		return StateUnknown, ErrorNone
 	}
 
@@ -930,7 +939,7 @@ func (o *SessionObserver) buildPaneObservation(cache *sessionObservationCache, p
 		classificationOutput = util.GetLastNLines(output, pane.Pane.Height)
 	}
 	status := o.detector.analyzeAt(pane.Pane.ID, pane.Pane.Title, normalizedAgentType, classificationOutput, lastActivity, observedAt, pane.Pane.Width, 0)
-	confidence := observationConfidence(status, classificationOutput)
+	confidence := observationConfidence(status, classificationOutput, pane.Pane.Width)
 	observation.Current = StateObservation{
 		Status:     status,
 		ObservedAt: observedAt,
@@ -995,11 +1004,11 @@ func (o *SessionObserver) buildUnavailablePaneObservation(cache *sessionObservat
 	}
 }
 
-func observationConfidence(status AgentStatus, output string) float64 {
+func observationConfidence(status AgentStatus, output string, paneWidth int) float64 {
 	if status.State == StateUnknown {
 		return 0.25
 	}
-	if status.State == StateIdle && !idlePromptShowing(output, status.AgentType) {
+	if status.State == StateIdle && !idlePromptShowingWithWidth(output, status.AgentType, paneWidth) {
 		// The detector's fallback idle heuristics intentionally improve display
 		// quality for quiet panes, but a short line or a generic "done" marker is
 		// not strong enough evidence to authorize dispatching more work.

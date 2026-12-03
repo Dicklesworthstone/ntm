@@ -3,6 +3,7 @@ package robot
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
@@ -490,5 +491,45 @@ func TestDetermineStateDeterminism(t *testing.T) {
 				t.Errorf("determineState is not deterministic: run %d returned %q, expected %q", i, result, firstResult)
 			}
 		}
+	}
+}
+
+func TestLiveDecisionModalsNeverClassifyAsIdleOrWaiting(t *testing.T) {
+	t.Parallel()
+	usageFrame := "Claude Code v2.1.0\n❯\nStatus · Config · Usage\nCurrent session\n███░░░░░ 40% used\nResets in 2 hours\nEsc to cancel"
+	narrowLSP := "Claude Code v2.1.0\n❯\nInstall\nthis\nLSP\nplugin?\n\n1.\nYes,\ninstall\n\n2.\nNot\nnow\n\n3.\nNever\nfor\nthis\nplugin\n\n4.\nDisable\nall\nLSP\nrecommendations\n\nEnter\nto\nconfirm\n·\nEsc\nto\ncancel"
+	trustFrame := "Claude Code v2.1.0\nQuick safety check: Is this a project you created or one you trust?\n❯ 1. Yes, I trust this folder\n  2. No, exit\nEnter to confirm · Esc to cancel"
+
+	for _, tc := range []struct {
+		name   string
+		output string
+		width  int
+	}{
+		{"claude usage overlay", usageFrame, 120},
+		{"claude narrow lsp modal", narrowLSP, 28},
+		{"claude trust dialog", trustFrame, 120},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := determineStateWithWidth(tc.output, "claude", tc.width); got == "idle" {
+				t.Fatalf("determineStateWithWidth = %q, want non-idle for modal-trapped pane", got)
+			}
+			sc := NewStateClassifier("modal-test", &ClassifierConfig{
+				AgentType: "claude",
+				PaneWidth: tc.width,
+			})
+			// Seed aged silence (> stallThreshold) AND prior WAITING hysteresis so
+			// both classifyState's idle_no_output fallback and applyHysteresis are exercised.
+			sc.currentState = StateWaiting
+			sc.stateSince = time.Now()
+			sc.velocityTracker.LastCapture = tc.output
+			sc.velocityTracker.LastCaptureAt = time.Now().Add(-2 * time.Minute)
+			act, err := sc.classifyInternal(&VelocitySample{Velocity: 0})
+			if err != nil {
+				t.Fatalf("classifyInternal: %v", err)
+			}
+			if act.State == StateWaiting {
+				t.Fatalf("StateClassifier state = %s, want non-WAITING for modal-trapped pane (aged silence + prior WAITING)", act.State)
+			}
+		})
 	}
 }

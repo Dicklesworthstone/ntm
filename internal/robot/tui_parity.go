@@ -1623,6 +1623,12 @@ func buildAttentionStateDiagnosticSection(cursor *int64, itemState *state.Attent
 				}
 				return fmt.Sprintf("resurfacing_policy=%s", itemState.ResurfacingPolicy)
 			}()),
+			robotFirstNonEmpty("", func() string {
+				if itemState.HandledThroughCursor <= 0 {
+					return ""
+				}
+				return fmt.Sprintf("handled_through_cursor=%d", itemState.HandledThroughCursor)
+			}()),
 			fmt.Sprintf("created_at=%s", FormatTimestamp(itemState.CreatedAt)),
 			fmt.Sprintf("updated_at=%s", FormatTimestamp(itemState.UpdatedAt)),
 		))

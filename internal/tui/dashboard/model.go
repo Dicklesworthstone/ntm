@@ -93,6 +93,7 @@ const (
 	refreshDCG
 	refreshPendingRotations
 	refreshPTHealth
+	refreshHealth
 	refreshSourceCount
 )
 
@@ -281,6 +282,7 @@ type Model struct {
 	agentMailLockInfo        []AgentMailLockInfo // Lock details for display
 	agentMailInbox           map[string][]agentmail.InboxMessage
 	agentMailInboxErrors     map[string]error
+	agentMailInboxSummaryErr error
 	agentMailInboxBodyCache  map[int]string
 	agentMailInboxBodyKnown  map[int]bool
 	agentMailAgents          map[string]string // paneID -> agent name

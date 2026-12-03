@@ -471,9 +471,9 @@
         {
           "name": "diagnose-pane",
           "flag": "--diagnose-pane",
-          "type": "int",
+          "type": "string",
           "required": false,
-          "description": "Diagnose specific pane only"
+          "description": "Diagnose specific pane only (N, W.P, or %N)"
         }
       ],
       "examples": [
@@ -491,7 +491,7 @@
       "flag": "--robot-dialogs",
       "category": "state",
       "summary": "Classify interactive prompts and dialogs in panes.",
-      "description": "Classify in-pane interactive dialogs per pane (trust_prompt, rate_limit_options, usage_overlay, paste_limbo, destructive_confirm, unknown_dialog) with the extracted option list.",
+      "description": "Classify in-pane interactive dialogs per pane (trust_prompt, rate_limit_options, usage_overlay, lsp_recommendation, paste_limbo, destructive_confirm, unknown_dialog) with the extracted option list.",
       "output_formats": [
         "json"
       ],
@@ -804,7 +804,7 @@
       "flag": "--robot-grep",
       "category": "state",
       "summary": "Search pane scrollback with regex.",
-      "description": "Search captured tmux pane output with regular expressions across one or all sessions, with 11-harness agent filtering and before/after context lines.",
+      "description": "Search captured tmux pane output with regular expressions across one or all sessions, with 12-harness agent filtering and before/after context lines.",
       "output_formats": [
         "json"
       ],
@@ -843,7 +843,7 @@
           "flag": "--type",
           "type": "string",
           "required": false,
-          "description": "Comma-separated harness filter (cc, cod, gmi, agy, grok, cursor, windsurf, aider, oc, omp, ollama)"
+          "description": "Comma-separated harness filter (cc, cod, gmi, agy, grok, cursor, windsurf, aider, oc, omp, pi, ollama)"
         },
         {
           "name": "grep-ignore-case",
@@ -1300,7 +1300,14 @@
           "flag": "--robot-inspect-pane",
           "type": "string",
           "required": true,
-          "description": "Session name"
+          "description": "Session name (or SESSION:SELECTOR)"
+        },
+        {
+          "name": "pane",
+          "flag": "--pane",
+          "type": "string",
+          "required": false,
+          "description": "Singular N, W.P, or %N pane selector"
         },
         {
           "name": "inspect-index",
@@ -1530,7 +1537,7 @@
           "flag": "--logs-panes",
           "type": "string",
           "required": false,
-          "description": "Comma-separated pane indices to filter"
+          "description": "Comma-separated N, W.P, or %N pane selectors to filter"
         },
         {
           "name": "logs-limit",
@@ -1965,7 +1972,7 @@
       "flag": "--robot-saved-sessions",
       "category": "state",
       "summary": "Manage saved session snapshots.",
-      "description": "List, inspect (with 11-harness counts and casr/native resume readiness), capture, archive, or unarchive saved session snapshots.",
+      "description": "List, inspect (with 12-harness counts and casr/native resume readiness), capture, archive, or unarchive saved session snapshots.",
       "output_formats": [
         "json"
       ],
@@ -3465,12 +3472,19 @@
           "description": "Include the user pane"
         },
         {
+          "name": "pane",
+          "flag": "--pane",
+          "type": "string",
+          "required": false,
+          "description": "Inject only into a specific pane using N, W.P, or %N selector (multi-window safe; conflicts with --inject-pane)"
+        },
+        {
           "name": "inject-pane",
           "flag": "--inject-pane",
           "type": "int",
           "required": false,
           "default": "-1",
-          "description": "Inject only into a specific pane index"
+          "description": "Legacy bare pane index to inject; rejected if ambiguous across windows"
         },
         {
           "name": "inject-dry-run",
@@ -4154,7 +4168,7 @@
           "flag": "--exclude",
           "type": "string",
           "required": false,
-          "description": "Exclude pane indices"
+          "description": "Exclude panes using comma-separated N, W.P, or %N selectors"
         },
         {
           "name": "last-agent",
@@ -4725,7 +4739,7 @@
       "flag": "--robot-adopt",
       "category": "spawn",
       "summary": "Adopt an external tmux session.",
-      "description": "Adopt an external tmux session into NTM management across all 11 agent harnesses plus user panes with 2D window.pane or --adopt-by-window addressing.",
+      "description": "Adopt an external tmux session into NTM management across all 12 agent harnesses plus user panes with 2D window.pane or --adopt-by-window addressing.",
       "output_formats": [
         "json"
       ],
@@ -4814,6 +4828,13 @@
           "type": "string",
           "required": false,
           "description": "Pane specs for Oh My Pi (omp) agents"
+        },
+        {
+          "name": "adopt-pi",
+          "flag": "--adopt-pi",
+          "type": "string",
+          "required": false,
+          "description": "Pane specs for Pi (pi) agents"
         },
         {
           "name": "adopt-ollama",
@@ -4927,7 +4948,7 @@
       "flag": "--robot-personas",
       "category": "spawn",
       "summary": "List agent personas and profile sets.",
-      "description": "List built-in, user, and project agent personas and profile sets with 11-harness alias and tag filtering.",
+      "description": "List built-in, user, and project agent personas and profile sets with 12-harness alias and tag filtering.",
       "output_formats": [
         "json"
       ],
@@ -4944,7 +4965,7 @@
           "flag": "--personas-agent",
           "type": "string",
           "required": false,
-          "description": "Filter personas by harness alias (cc, cod, gmi, agy, grok, cursor, windsurf, aider, oc, omp, ollama)"
+          "description": "Filter personas by harness alias (cc, cod, gmi, agy, grok, cursor, windsurf, aider, oc, omp, pi, ollama)"
         },
         {
           "name": "personas-tag",
@@ -5001,7 +5022,7 @@
       "flag": "--robot-scale",
       "category": "spawn",
       "summary": "Scale session agent counts per harness.",
-      "description": "Scale agent counts per harness up or down across all 11 built-in harnesses without interactive prompts.",
+      "description": "Scale agent counts per harness up or down across all 12 built-in harnesses without interactive prompts.",
       "output_formats": [
         "json"
       ],
@@ -5090,6 +5111,13 @@
           "type": "int",
           "required": false,
           "description": "Target Oh My Pi (omp) agent count"
+        },
+        {
+          "name": "scale-pi",
+          "flag": "--scale-pi",
+          "type": "int",
+          "required": false,
+          "description": "Target Pi (pi) agent count"
         },
         {
           "name": "scale-oc",
@@ -5262,6 +5290,13 @@
           "description": "Cursor Agent CLI (cursor-agent) agents: count[:model]"
         },
         {
+          "name": "spawn-windsurf",
+          "flag": "--spawn-windsurf",
+          "type": "string",
+          "required": false,
+          "description": "Windsurf agents: count[:model] (requires non-GUI [agents] windsurf override)"
+        },
+        {
           "name": "spawn-pi",
           "flag": "--spawn-pi",
           "type": "string",
@@ -5309,6 +5344,13 @@
           "type": "bool",
           "required": false,
           "description": "Disable pre-spawn and post-spawn command hooks"
+        },
+        {
+          "name": "spawn-no-recovery",
+          "flag": "--spawn-no-recovery",
+          "type": "bool",
+          "required": false,
+          "description": "Disable automatic session handoff injection. Otherwise enabled recovery prefixes the initial prompt or assignment after readiness; recovery.delivered_to reports confirmed dispatches"
         },
         {
           "name": "spawn-no-user",
@@ -7895,7 +7937,7 @@
           "flag": "--preflight-file",
           "type": "string",
           "required": false,
-          "description": "Read prompt text from file path"
+          "description": "Read prompt text from file path, or '-' for stdin"
         }
       ],
       "examples": [
@@ -8074,7 +8116,7 @@
           "flag": "--panes",
           "type": "string",
           "required": false,
-          "description": "Comma-separated pane indices to filter (applies across sessions)"
+          "description": "Comma-separated N, W.P, or %N pane selectors to filter (applies across sessions)"
         },
         {
           "name": "rano-window",
@@ -8944,7 +8986,7 @@
       "flag": "--robot-validate",
       "category": "utility",
       "summary": "Validate NTM config, recipes, personas, and policy.",
-      "description": "Validate main config.toml, project .ntm/config.toml, recipes.toml, personas.toml, and policy.yaml schemas, file references, and 11-harness agent executables.",
+      "description": "Validate main config.toml, project .ntm/config.toml, recipes.toml, personas.toml, and policy.yaml schemas, file references, and 12-harness agent executables.",
       "output_formats": [
         "json"
       ],
@@ -9294,7 +9336,7 @@
       "paginated": false,
       "paginated_reason": "bounded: regex matches across bounded per-pane scrollback (--lines)",
       "consumer_guidance": {
-        "intended_use": "Search captured tmux pane scrollback with regular expressions across one or all sessions and all 11 agent harnesses",
+        "intended_use": "Search captured tmux pane scrollback with regular expressions across one or all sessions and all 12 agent harnesses",
         "summary_hint": "Read matches, matching_panes, match_count, and panes_searched"
       },
       "boundedness": {
@@ -9510,7 +9552,7 @@
       "paginated": false,
       "paginated_reason": "bounded: saved session snapshots and per-session panes on local host",
       "consumer_guidance": {
-        "intended_use": "List, inspect (with 11-harness counts and casr/native resume readiness), capture, archive, or unarchive saved session snapshots",
+        "intended_use": "List, inspect (with 12-harness counts and casr/native resume readiness), capture, archive, or unarchive saved session snapshots",
         "summary_hint": "Read sessions and count on list, or state and resumable_panes on show/save"
       },
       "boundedness": {
@@ -9911,7 +9953,7 @@
       "paginated": false,
       "paginated_reason": "bounded: adopted pane descriptors for a single tmux session",
       "consumer_guidance": {
-        "intended_use": "Adopt an external tmux session into NTM management across all 11 agent harnesses plus user panes",
+        "intended_use": "Adopt an external tmux session into NTM management across all 12 agent harnesses plus user panes",
         "summary_hint": "Read adopted_panes, total_panes, and agents; pass --dry-run first or --adopt-by-window for window-per-agent sessions"
       },
       "boundedness": {
@@ -9926,7 +9968,7 @@
       "paginated": false,
       "paginated_reason": "bounded: configured built-in, user, and project persona catalog",
       "consumer_guidance": {
-        "intended_use": "List built-in, user, and project agent personas and profile sets with 11-harness alias and tag filtering",
+        "intended_use": "List built-in, user, and project agent personas and profile sets with 12-harness alias and tag filtering",
         "summary_hint": "Read personas, profile_sets, count, and builtin_count; filter with --personas-agent or --personas-tag"
       },
       "boundedness": {
@@ -9943,7 +9985,7 @@
       "paginated": false,
       "paginated_reason": "bounded: one scale action row per harness for a single session",
       "consumer_guidance": {
-        "intended_use": "Scale session agent counts up or down across all 11 built-in harnesses in one structured call",
+        "intended_use": "Scale session agent counts up or down across all 12 built-in harnesses in one structured call",
         "summary_hint": "Read before, after, actions, and errors; pass --dry-run to preview or --force when scaling down active panes"
       },
       "boundedness": {
@@ -10489,7 +10531,7 @@
       "paginated": false,
       "paginated_reason": "bounded: active user and project configuration files",
       "consumer_guidance": {
-        "intended_use": "Validate main config.toml, project .ntm/config.toml, recipes.toml, personas.toml, policy.yaml, and 11-harness executables",
+        "intended_use": "Validate main config.toml, project .ntm/config.toml, recipes.toml, personas.toml, policy.yaml, and 12-harness executables",
         "summary_hint": "Read valid, summary, and results[].errors / results[].warnings"
       },
       "boundedness": {
@@ -10686,7 +10728,7 @@
       "display_name": "Oh My Pi",
       "provider": "omp",
       "needs_double_enter": false,
-      "graceful_exit": "double_interrupt",
+      "graceful_exit": "escape_clear_eof",
       "supports_builtin_compact": true,
       "builtin_compact_command": "/compact",
       "supports_history_clear": true,

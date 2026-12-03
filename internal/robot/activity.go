@@ -801,6 +801,12 @@ func (sc *StateClassifier) classifyInternal(sample *VelocitySample) (*AgentActiv
 	effectiveMatches = filterCodexConversationErrors(sc.patternLibrary, effectiveMatches, visibleContent, sc.agentType)
 	effectiveMatches = filterAntigravityToolOutputErrors(sc.patternLibrary, effectiveMatches, visibleContent, sc.agentType, sc.paneWidth)
 	effectiveMatches = reconcileClaudeLiveness(effectiveMatches, visibleContent, sc.agentType, sc.paneWidth)
+	_, liveModal := agent.LiveDecisionModal(visibleContent, kind, sc.paneWidth)
+	if liveModal {
+		effectiveMatches = slices.DeleteFunc(slices.Clone(effectiveMatches), func(m PatternMatch) bool {
+			return m.Category == CategoryIdle
+		})
+	}
 	for _, m := range effectiveMatches {
 		if m.Pattern == claudeFinishedTurnPattern {
 			detectedPatterns = append(detectedPatterns, m.Pattern)
@@ -809,6 +815,11 @@ func (sc *StateClassifier) classifyInternal(sample *VelocitySample) (*AgentActiv
 
 	// Calculate proposed state and confidence
 	proposedState, confidence, trigger := sc.classifyState(velocity, effectiveMatches)
+	if liveModal && proposedState == StateWaiting {
+		// Silence past stallThreshold must never promote a pane parked on a live
+		// interactive modal to WAITING/ready-for-work.
+		proposedState, confidence, trigger = StateUnknown, 0.50, "live_decision_modal"
+	}
 
 	jobCount := agent.BackgroundJobCount(visibleContent, kind, sc.paneWidth)
 	switch {
@@ -828,6 +839,10 @@ func (sc *StateClassifier) classifyInternal(sample *VelocitySample) (*AgentActiv
 		if proposedState != StateThinking && proposedState != StateError {
 			proposedState, confidence, trigger = StateWaitingOnJob, 0.95, "background_jobs"
 		}
+		finalState = sc.transitionNow(proposedState, confidence, trigger)
+	} else if liveModal && sc.currentState == StateWaiting {
+		// A newly opened decision modal must immediately leave WAITING instead
+		// of letting hysteresis keep the pane dispatchable.
 		finalState = sc.transitionNow(proposedState, confidence, trigger)
 	} else {
 		finalState = sc.applyHysteresis(proposedState, confidence, trigger)

@@ -453,7 +453,8 @@ func buildCorrelationGraph(projectDir string) *GraphCorrelation {
 
 	agentMailClient := agentmail.NewClient(agentmail.WithProjectKey(wd))
 	var agents []agentmail.Agent
-	if agentMailClient.IsAvailable() {
+	mailAvailable := agentMailClient.IsAvailableContext(ctx)
+	if mailAvailable {
 		if _, err := agentMailClient.EnsureProject(ctx, wd); err != nil {
 			corr.Errors = append(corr.Errors, fmt.Sprintf("agent mail ensure_project: %v", err))
 		} else if list, err := agentMailClient.ListProjectAgents(ctx, wd); err != nil {
@@ -526,7 +527,7 @@ func buildCorrelationGraph(projectDir string) *GraphCorrelation {
 	}
 
 	// Gather mail threads from per-agent inboxes (best-effort, bounded).
-	if len(agents) > 0 && agentMailClient.IsAvailable() {
+	if len(agents) > 0 && mailAvailable && ctx.Err() == nil {
 		const inboxLimit = 50
 		for _, a := range agents {
 			if a.Name == "HumanOverseer" {

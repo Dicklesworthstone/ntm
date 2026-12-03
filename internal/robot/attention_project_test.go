@@ -73,7 +73,7 @@ func TestAttentionScopeLookupFailurePreservesReplayForRecovery(t *testing.T) {
 	if digest, err := feed.Digest(baseline.Cursor, AttentionDigestOptions{Session: "proj"}); !errors.Is(err, lookupErr) || digest != nil {
 		t.Fatalf("digest hid scope failure: digest=%+v err=%v", digest, err)
 	}
-	if events, cursor, err := feed.ReplayRecent(10, "proj"); !errors.Is(err, lookupErr) || len(events) != 0 || cursor != 0 {
+	if events, cursor, err := feed.replayRecentMatching(10, EventsOptions{Session: "proj"}); !errors.Is(err, lookupErr) || len(events) != 0 || cursor != 0 {
 		t.Fatalf("recent replay hid scope failure: events=%+v cursor=%d err=%v", events, cursor, err)
 	}
 
@@ -93,7 +93,7 @@ func TestAttentionScopeLookupFailurePreservesReplayForRecovery(t *testing.T) {
 	if code != 200 || !output.Success || len(output.Events) != 1 || output.Events[0].Cursor != mail.Cursor || output.NextCursor != mail.Cursor {
 		t.Fatalf("retry from preserved cursor lost project event: status=%d output=%+v", code, output)
 	}
-	if recent, _, err := feed.ReplayRecent(10, "proj"); err != nil || len(recent) != 1 || recent[0].Cursor != mail.Cursor {
+	if recent, _, err := feed.replayRecentMatching(10, EventsOptions{Session: "proj"}); err != nil || len(recent) != 1 || recent[0].Cursor != mail.Cursor {
 		t.Fatalf("recent replay did not recover project membership: events=%+v err=%v", recent, err)
 	}
 	if unknown, err := feed.Scope("unknown"); err != nil || unknown.ProjectDir != "" || unknown.Matches(mail) {

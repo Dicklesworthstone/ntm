@@ -554,7 +554,7 @@ func GetSnapshotWithOptions(cfg *config.Config, opts PaginationOptions) (*Snapsh
 			if capturedErr == nil {
 				lines := splitLines(status.StripANSI(captured))
 				agent.OutputTailLines = len(lines)
-				agent.State = determineState(captured, agent.Type)
+				agent.State = determineStateWithWidth(captured, agent.Type, pane.Width)
 				measured := Agent{Type: agent.Type}
 				enrichAgentContext(&measured, contextPaneModel(pane, agent.Type), captured, paneTranscripts[pane.ID])
 				agent.ContextPercent = contextPercentForAgent(&measured)

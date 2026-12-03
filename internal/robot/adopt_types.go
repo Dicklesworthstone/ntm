@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/Dicklesworthstone/ntm/internal/agent"
+	"github.com/Dicklesworthstone/ntm/internal/spawnidentity"
 )
 
 const (
@@ -160,16 +161,17 @@ type AdoptInput struct {
 // AdoptOutput is the canonical robot envelope for --robot-adopt and sessions.adopt.
 type AdoptOutput struct {
 	RobotResponse
-	SchemaID      string             `json:"schema_id"`
-	SchemaVersion string             `json:"schema_version"`
-	Session       string             `json:"session"`
-	AdoptedPanes  []AdoptedPaneInfo  `json:"adopted_panes"`
-	TotalPanes    int                `json:"total_panes"`
-	Agents        AdoptedAgentCounts `json:"agents"`
-	AutoName      bool               `json:"auto_name"`
-	ByWindow      bool               `json:"by_window,omitempty"`
-	DryRun        bool               `json:"dry_run,omitempty"`
-	AgentHints    *AgentHints        `json:"_agent_hints,omitempty"`
+	SchemaID      string                              `json:"schema_id"`
+	SchemaVersion string                              `json:"schema_version"`
+	Session       string                              `json:"session"`
+	AdoptedPanes  []AdoptedPaneInfo                   `json:"adopted_panes"`
+	TotalPanes    int                                 `json:"total_panes"`
+	Agents        AdoptedAgentCounts                  `json:"agents"`
+	AutoName      bool                                `json:"auto_name"`
+	ByWindow      bool                                `json:"by_window,omitempty"`
+	DryRun        bool                                `json:"dry_run,omitempty"`
+	AgentMail     *spawnidentity.AgentMailSpawnStatus `json:"agent_mail,omitempty"`
+	AgentHints    *AgentHints                         `json:"_agent_hints,omitempty"`
 }
 
 // PrintAdoptOutput writes the terminal JSON/TOON response for --robot-adopt.

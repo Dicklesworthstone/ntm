@@ -634,6 +634,63 @@ func TestLifecycleFileLockPreservesRendezvousAndRejectsUnsafeFiles(t *testing.T)
 				}
 				t.Fatalf("unsafe %s rendezvous admitted: %v", name, err)
 			}
+			if active, err := probeLifecycleFileLock(unsafePath); err == nil || !active {
+				t.Fatalf("probeLifecycleFileLock(%s) = (%t, %v), want fail-closed (true, non-nil)", name, active, err)
+			}
 		})
+	}
+}
+
+func TestLifecycleProbeFileLockSharedAndNonMutating(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix flock lease probes are tested on Unix platforms")
+	}
+	t.Parallel()
+	root := t.TempDir()
+	missingPath := filepath.Join(root, "never-created.lock")
+
+	// Probing a nonexistent lock must return inactive without creating the file.
+	active, err := probeLifecycleFileLock(missingPath)
+	if err != nil || active {
+		t.Fatalf("probeLifecycleFileLock(missing) = (%t, %v), want (false, nil)", active, err)
+	}
+	if _, statErr := os.Lstat(missingPath); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("probeLifecycleFileLock created %s: %v", missingPath, statErr)
+	}
+
+	// Acquire exclusive lease -> probe reports active.
+	lockPath := filepath.Join(root, "pane-probe.lock")
+	release, err := tryLifecycleFileLock(lockPath)
+	if err != nil {
+		t.Fatalf("tryLifecycleFileLock: %v", err)
+	}
+	if active, err := probeLifecycleFileLock(lockPath); err != nil || !active {
+		t.Fatalf("probeLifecycleFileLock(held) = (%t, %v), want (true, nil)", active, err)
+	}
+
+	// Release exclusive lease -> concurrent probes must all observe inactive without
+	// contending against one another via LOCK_EX.
+	if err := release(); err != nil {
+		t.Fatalf("release: %v", err)
+	}
+	var wg sync.WaitGroup
+	errs := make(chan error, 16)
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				a, probeErr := probeLifecycleFileLock(lockPath)
+				if probeErr != nil || a {
+					errs <- fmt.Errorf("concurrent probe = (%t, %v), want (false, nil)", a, probeErr)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for probeErr := range errs {
+		t.Fatal(probeErr)
 	}
 }

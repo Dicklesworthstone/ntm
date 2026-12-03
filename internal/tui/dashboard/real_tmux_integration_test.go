@@ -212,7 +212,8 @@ func TestRealTmuxDashboardHealthReadsUptimeAndRecordedRestarts(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	msg, ok := New(session, projectDir).fetchHealthCmd()().(HealthUpdateMsg)
+	model := New(session, projectDir)
+	msg, ok := model.fetchHealthCmd()().(HealthUpdateMsg)
 	if !ok || msg.Err != nil {
 		t.Fatalf("fetchHealthCmd = %+v (ok %v)", msg, ok)
 	}

@@ -520,6 +520,17 @@ func loadAgentMailCausalityEventsWithClient(opts CausalityOptions, since, until 
 			thread = strings.TrimSpace(*msg.ThreadID)
 		}
 		bead := findBeadID(thread, msg.Subject, msg.BodyMD)
+		details := map[string]interface{}{
+			"importance":   msg.Importance,
+			"ack_required": msg.AckRequired,
+			"kind":         msg.Kind,
+		}
+		if msg.ReadAt != nil && !msg.ReadAt.IsZero() {
+			details["read_at"] = msg.ReadAt.UTC().Format(time.RFC3339Nano)
+		}
+		if msg.AcknowledgedAt != nil && !msg.AcknowledgedAt.IsZero() {
+			details["acknowledged_at"] = msg.AcknowledgedAt.UTC().Format(time.RFC3339Nano)
+		}
 		events = append(events, CausalityEvent{
 			ID:        fmt.Sprintf("am-msg:%d", msg.ID),
 			Source:    "agentmail_inbox",
@@ -529,12 +540,8 @@ func loadAgentMailCausalityEventsWithClient(opts CausalityOptions, since, until 
 			BeadID:    bead,
 			ChainID:   thread,
 			Summary:   msg.Subject,
-			Details: map[string]interface{}{
-				"importance":   msg.Importance,
-				"ack_required": msg.AckRequired,
-				"kind":         msg.Kind,
-			},
-			ts: ts,
+			Details:   details,
+			ts:        ts,
 		})
 	}
 	statuses = append(statuses, CausalitySourceStatus{Name: "agentmail_inbox", Available: true, Events: kept})

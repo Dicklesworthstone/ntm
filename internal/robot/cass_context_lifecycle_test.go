@@ -97,12 +97,15 @@ func TestCASSQueryOperationCancellationStopsRunningSearch(t *testing.T) {
 }
 
 func TestCASSQueryOperationAndSearchDeadlines(t *testing.T) {
+	// Write the executable fixture before t.Parallel() so concurrent test forks
+	// cannot inherit its writable fd and trigger Linux ETXTBSY.
+	binary := lifecycleCASSBinary(t, "exec sleep 30")
 	t.Parallel()
 	for _, parentWins := range []bool{true, false} {
 		t.Run(fmt.Sprintf("parent_wins_%t", parentWins), func(t *testing.T) {
 			t.Parallel()
 			cfg := DefaultCASSConfig()
-			cfg.BinaryPath = lifecycleCASSBinary(t, "exec sleep 30")
+			cfg.BinaryPath = binary
 			cfg.Timeout = 30 * time.Second
 			parentTimeout := 50 * time.Millisecond
 			want := "context deadline exceeded"

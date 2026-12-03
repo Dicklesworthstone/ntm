@@ -78,7 +78,7 @@ type reservationWatcherClient interface {
 type FileReservationWatcher struct {
 	client               reservationWatcherClient
 	projectDir           string
-	agentName            string // legacy fallback only; real name comes from agentNameResolver
+	agentName            string // test-only fallback; production identities resolve via paneBindings
 	sessionFilter        string
 	pollInterval         time.Duration
 	idleTimeout          time.Duration
@@ -89,9 +89,9 @@ type FileReservationWatcher struct {
 	listSessionPanes     func(context.Context, string) ([]tmux.Pane, error)
 	listAllPanes         func(ctx context.Context) (map[string][]tmux.Pane, error)
 	capturePaneOutput    func(ctx context.Context, target string, lines int) (string, error)
-	agentNameResolver    AgentNameResolver // paneID -> registered agent name, or "" to skip
+	agentNameResolver    AgentNameResolver                 // paneID -> registered agent name, or "" to skip
 	paneBindings         map[string]reservationPaneBinding // configured watcher only
-	paneOutputs          map[string]string // paneID -> last captured output
+	paneOutputs          map[string]string                 // paneID -> last captured output
 	paneActivity         map[string]reservationActivityObservation
 	classifyPaneActivity func(tmux.Pane, string, time.Time) reservationActivity
 	pendingEdits         map[string]*pendingReservationEdits
@@ -124,31 +124,6 @@ func WithWatcherClient(client *agentmail.Client) FileReservationWatcherOption {
 func WithProjectDir(dir string) FileReservationWatcherOption {
 	return func(w *FileReservationWatcher) {
 		w.projectDir = dir
-	}
-}
-
-// WithAgentName sets the legacy fallback agent name for reservations. Most
-// callers should prefer WithAgentNameResolver; this option exists for tests
-// and for the rare case where a single agent name is appropriate for every
-// pane. When both are set, the resolver takes precedence; the fallback is
-// only used if the resolver returns "".
-func WithAgentName(name string) FileReservationWatcherOption {
-	return func(w *FileReservationWatcher) {
-		w.agentName = name
-	}
-}
-
-// WithAgentNameResolver sets a per-pane resolver that returns the registered
-// Agent Mail identity for a given tmux pane ID. The watcher calls this
-// resolver before every reservation attempt. If the resolver returns "", the
-// reservation is skipped (rather than being sent with a non-registered name,
-// which would cause the Agent Mail server to respond with an error and drive
-// the operator's error metrics red).
-//
-// See issue #107 for the original bug.
-func WithAgentNameResolver(resolver AgentNameResolver) FileReservationWatcherOption {
-	return func(w *FileReservationWatcher) {
-		w.agentNameResolver = resolver
 	}
 }
 

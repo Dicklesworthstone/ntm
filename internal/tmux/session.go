@@ -866,7 +866,7 @@ func (c *Client) ValidatePanePersistentShellContext(ctx context.Context, pane Pa
 	if err != nil {
 		return fmt.Errorf("verify pane %s root process: %w", pane.ID, err)
 	}
-	if !exists || strings.ContainsAny(root.State[:1], "ZXx") {
+	if !exists || len(root.State) == 0 || strings.ContainsAny(root.State[:1], "ZXx") {
 		return fmt.Errorf("pane %s root process is no longer alive", pane.ID)
 	}
 	// argv[0] alone is not executable identity: exec -a can make a direct
@@ -2513,14 +2513,6 @@ func SendBuffer(target, content string, enter bool) error {
 	return DefaultClient.SendBuffer(target, content, enter)
 }
 
-// SendKeysForAgent sends keys to a pane using the appropriate method for the agent type.
-// It uses buffer-based paste for agents/content combinations that misbehave with raw
-// send-keys (for example multiline Claude/Gemini prompts or large/multiline Codex prompts).
-// Other combinations use the standard send-keys path.
-func (c *Client) SendKeysForAgent(target, keys string, enter bool, agentType AgentType) error {
-	return c.SendKeysForAgentContext(context.Background(), target, keys, enter, agentType)
-}
-
 // SendKeysForAgentContext sends keys using the agent-appropriate mechanism
 // with caller cancellation.
 func (c *Client) SendKeysForAgentContext(ctx context.Context, target, keys string, enter bool, agentType AgentType) error {
@@ -2655,11 +2647,6 @@ func needsBufferSend(agentType AgentType, content string) bool {
 	}
 }
 
-// SendKeysForAgent sends keys using the appropriate method for the agent type (default client)
-func SendKeysForAgent(target, keys string, enter bool, agentType AgentType) error {
-	return DefaultClient.SendKeysForAgent(target, keys, enter, agentType)
-}
-
 // SendKeysForAgentContext sends keys with caller cancellation (default client).
 func SendKeysForAgentContext(ctx context.Context, target, keys string, enter bool, agentType AgentType) error {
 	return DefaultClient.SendKeysForAgentContext(ctx, target, keys, enter, agentType)
@@ -2676,14 +2663,6 @@ const (
 	// DoubleEnterSecondDelay is the pause between the first and second Enter.
 	DoubleEnterSecondDelay = 500 * time.Millisecond
 )
-
-// SendKeysForAgentDoubleEnter sends text to an agent pane using the double-Enter
-// submission protocol: send text (no enter), wait 1s, Enter, wait 500ms, Enter.
-// This is the reliable way to submit prompts to CLI agents (Claude, Codex, Gemini)
-// that need the double-Enter to confirm submission.
-func SendKeysForAgentDoubleEnter(target, keys string, agentType AgentType) error {
-	return SendKeysForAgentDoubleEnterContext(context.Background(), target, keys, agentType)
-}
 
 // SendKeysForAgentDoubleEnterContext runs the double-Enter submission protocol
 // with cancellation checks between staging and both Enter presses.
@@ -3085,7 +3064,7 @@ func InspectComposer(capture string, agentType AgentType) ComposerState {
 	if len(markers) == 0 {
 		return state
 	}
-	if !composerVisibleForDelivery(capture, markers) {
+	if !composerVisibleForDelivery(capture, agentType, markers) {
 		return state
 	}
 	// Block-aware: a Claude entry long enough to wrap puts its tail on the
@@ -3117,7 +3096,7 @@ func InspectComposer(capture string, agentType AgentType) ComposerState {
 func (c *Client) ComposerReadyForDelivery(ctx context.Context, target string, agentType AgentType, paneWidth int) (ready bool, reason string) {
 	canonical := agentType.Canonical()
 	if canonical == AgentOmp {
-		return c.ompComposerReadyForDelivery(ctx, target)
+		return c.ompComposerReadyForDelivery(ctx, target, paneWidth)
 	}
 	if canonical == AgentAntigravity {
 		return c.antigravityComposerReadyForDelivery(ctx, target, paneWidth)
@@ -3126,6 +3105,9 @@ func (c *Client) ComposerReadyForDelivery(ctx context.Context, target string, ag
 		capture, err := c.CapturePaneVisibleContext(ctx, target)
 		if err != nil || strings.TrimSpace(capture) == "" {
 			return true, ""
+		}
+		if modal, gated := agent.LiveDecisionModal(capture, agent.AgentType(canonical), paneWidth); gated {
+			return false, fmt.Sprintf("oc interactive modal active (%s): a typed prompt would be swallowed", modal)
 		}
 		if _, found := opencodeComposerDraft(capture); found {
 			return true, ""
@@ -3188,10 +3170,13 @@ func (c *Client) ComposerReadyForDelivery(ctx context.Context, target string, ag
 	if err != nil || strings.TrimSpace(capture) == "" {
 		return true, ""
 	}
+	if modal, gated := agent.LiveDecisionModal(capture, agent.AgentType(canonical), paneWidth); gated {
+		return false, fmt.Sprintf("%s interactive modal active (%s): a typed prompt would be swallowed", canonical, modal)
+	}
 	if canonical == AgentCodex && codexTranscriptBrowsing(capture) {
 		return false, ErrCodexTranscriptBrowsing.Error()
 	}
-	if composerVisibleForDelivery(capture, markers) {
+	if composerVisibleForDelivery(capture, canonical, markers) {
 		return true, ""
 	}
 	switch canonical {
@@ -3217,13 +3202,16 @@ func (c *Client) ComposerReadyForDelivery(ctx context.Context, target string, ag
 // arms a BLANK capture is positively "still booting" and refuses. A box with
 // rows under it is an open completion list: Enter there selects an entry, so
 // the pane must be cleared first. A capture error still fails open.
-func (c *Client) ompComposerReadyForDelivery(ctx context.Context, target string) (bool, string) {
+func (c *Client) ompComposerReadyForDelivery(ctx context.Context, target string, paneWidth int) (bool, string) {
 	capture, err := c.CapturePaneVisibleContext(ctx, target)
 	if err != nil {
 		return true, ""
 	}
 	if strings.TrimSpace(capture) == "" {
 		return false, "omp composer not drawn yet: pane is still booting; a typed prompt would be swallowed"
+	}
+	if modal, gated := agent.LiveDecisionModal(capture, agent.AgentTypeOmp, paneWidth); gated {
+		return false, fmt.Sprintf("omp interactive modal active (%s): a typed prompt would be swallowed", modal)
 	}
 	composer := agent.ParseOmpComposer(capture)
 	switch {
@@ -3403,13 +3391,13 @@ func ComposerVisibleForDelivery(capture string, agentType AgentType) bool {
 	case AgentOpencode:
 		return OpencodeComposerVisible(capture)
 	case AgentOmp:
-		if agent.TrustDialogVisible(capture) {
+		if _, gated := agent.LiveDecisionModal(capture, agent.AgentTypeOmp, 0); gated {
 			return false
 		}
 		composer := agent.ParseOmpComposer(capture)
 		return composer.Found && composer.RowsBelow == 0
 	}
-	return composerVisibleForDelivery(capture, composerMarkersForAgent(agentType))
+	return composerVisibleForDelivery(capture, agentType, composerMarkersForAgent(agentType))
 }
 
 // composerVisibleForDelivery reports whether the capture POSITIVELY shows a
@@ -3419,12 +3407,12 @@ func ComposerVisibleForDelivery(capture string, agentType AgentType) bool {
 // line whose text is a numbered dialog option, or whose frame shows "Press
 // enter to continue" at or just below the marker, is a selection cursor, not
 // an input box (GH#273 root cause 3).
-func composerVisibleForDelivery(capture string, markers []string) bool {
+func composerVisibleForDelivery(capture string, agentType AgentType, markers []string) bool {
 	if len(markers) == 0 {
 		return false
 	}
 	clean := strings.ReplaceAll(antigravityANSIRe.ReplaceAllString(capture, ""), "\r\n", "\n")
-	if agent.TrustDialogVisible(clean) || agent.HasTrailingShellExitPrompt(clean) {
+	if _, gated := agent.LiveDecisionModal(clean, agent.AgentType(agentType), 0); gated || agent.HasTrailingShellExitPrompt(clean) {
 		return false
 	}
 	for _, marker := range markers {
@@ -3598,7 +3586,7 @@ func (c *Client) ClearComposerContext(ctx context.Context, target string, agentT
 		// A marker that reads as dialog chrome is a selection cursor, not an
 		// input box. Never send line-kill keys there: they act as menu
 		// navigation, which is how a "recovery" can submit something.
-		if !composerVisibleForDelivery(capture, markers) {
+		if !composerVisibleForDelivery(capture, agentType, markers) {
 			result.Blocker = ComposerBlockerModal
 			result.Verified = true
 			result.Residual = ""
@@ -4767,11 +4755,6 @@ func (c *Client) GetPanesWithActivityContext(ctx context.Context, session string
 	}
 
 	return panes, nil
-}
-
-// parsePaneLine parses a single line from list-panes format into a Pane.
-func parsePaneLine(line, sep string) (*Pane, error) {
-	return parsePaneLineOnHost(line, sep, true)
 }
 
 func parsePaneLineOnHost(line, sep string, local bool) (*Pane, error) {
