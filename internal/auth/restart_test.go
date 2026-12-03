@@ -44,6 +44,9 @@ func newRestartTestOrchestrator(t *testing.T, cfg *config.Config, paneID string,
 		return *pane, nil
 	}
 	orch.verifyShell = func(context.Context, tmux.Pane) error { return nil }
+	orch.inspectShell = func(_ context.Context, p tmux.Pane) (restartShellState, error) {
+		return restartShellState{rootStarted: "fixture-start", idle: p.IdleShell()}, nil
+	}
 	orch.readLaunchSpec = func(context.Context, string) (*tmux.AgentLaunchSpec, error) { return nil, nil }
 	orch.sleep = func(time.Duration) {}
 	return orch, pane
@@ -1373,6 +1376,10 @@ func TestStartNewAgentSession_PreservesClaudeIsolationKeyAndSeparatesMultiWindow
 // ownership change would. It deliberately does not emulate tmux predicates;
 // their native semantics are covered by the tmux package's integration tests.
 func newRestartQueueClient(t *testing.T, reject string) (*tmux.Client, string) {
+	return newRestartQueueClientForType(t, reject, "cod")
+}
+
+func newRestartQueueClientForType(t *testing.T, reject, agentType string) (*tmux.Client, string) {
 	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("fake tmux fixture requires a POSIX shell")
@@ -1380,11 +1387,11 @@ func newRestartQueueClient(t *testing.T, reject string) (*tmux.Client, string) {
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "calls.log")
 	binary := filepath.Join(dir, "tmux")
-	script := "#!/bin/sh\nlog=" + tmux.ShellQuote(logPath) + "\nreject=" + tmux.ShellQuote(reject) + `
+	script := "#!/bin/sh\nlog=" + tmux.ShellQuote(logPath) + "\nreject=" + tmux.ShellQuote(reject) + "\nagent_type=" + tmux.ShellQuote(agentType) + `
 printf '%s\n' "$*" >> "$log"
 case "$1" in
   display-message)
-    printf '[cod]\n'
+    printf '[%s]\n' "$agent_type"
     ;;
   if-shell)
     case "$6" in
@@ -1439,6 +1446,7 @@ func TestAuthRestartDefaultClientGuardsQueuedLaunch(t *testing.T) {
 			orch := newOrchestratorWithClient(cfg, client)
 			orch.lookupPane = fixture.lookupPane
 			orch.verifyShell = fixture.verifyShell
+			orch.inspectShell = fixture.inspectShell
 			err := orch.StartNewAgentSession(RestartContext{
 				PaneID: "%42", Provider: "Codex", AgentType: "cod", SessionName: "proj", ProjectDir: t.TempDir(),
 			})
@@ -1496,6 +1504,7 @@ func TestAuthRestartDefaultClientGuardsExitAndInterrupt(t *testing.T) {
 			orch := newOrchestratorWithClient(config.Default(), client)
 			orch.lookupPane = fixture.lookupPane
 			orch.verifyShell = fixture.verifyShell
+			orch.inspectShell = fixture.inspectShell
 			if err := tc.send(orch); !errors.Is(err, tmux.ErrPaneIdentityChanged) {
 				t.Fatalf("queued %s refusal was not propagated: %v", tc.name, err)
 			}
@@ -1708,4 +1717,183 @@ func TestOrchestratorExecuteReauthTimeoutCancelsBaselineCapture(t *testing.T) {
 	if !ok || state.State != rotation.StateIdle || o.lifecycle.IsActive("%42") {
 		t.Fatalf("timed-out preflight retained its lease: %+v", state)
 	}
+}
+
+func TestAuthRestartShellLaunchUsesUserModeAndOversizedHandoff(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake tmux fixture requires a POSIX shell")
+	}
+	t.Parallel()
+
+	// 1. Claude and OpenCode commands containing '/' must NOT trigger
+	// paste-buffer -p (bracketed paste) when delivered to a bare shell.
+	for _, tc := range []struct {
+		name      string
+		provider  string
+		agentType tmux.AgentType
+	}{
+		{"claude", "Claude", tmux.AgentClaude},
+		{"opencode", "Claude", tmux.AgentOpencode},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			client, logPath := newRestartQueueClientForType(t, "", string(tc.agentType))
+			cfg := config.Default()
+			cfg.Agents.Claude = "/usr/local/bin/claude --model {{.Model}}"
+			cfg.Agents.Opencode = "/usr/local/bin/opencode --model {{.Model}}"
+			fixture, _ := newRestartTestOrchestrator(t, cfg, "%42", tc.agentType, "bash")
+			orch := newOrchestratorWithClient(cfg, client)
+			orch.lookupPane = fixture.lookupPane
+			orch.verifyShell = fixture.verifyShell
+			orch.inspectShell = fixture.inspectShell
+
+			if err := orch.StartNewAgentSession(RestartContext{
+				PaneID: "%42", Provider: tc.provider, AgentType: string(tc.agentType),
+				SessionName: "proj", ProjectDir: t.TempDir(),
+			}); err != nil {
+				t.Fatalf("StartNewAgentSession(%s): %v", tc.name, err)
+			}
+			data, err := os.ReadFile(logPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			calls := string(data)
+			if strings.Contains(calls, "paste-buffer") || strings.Contains(calls, "load-buffer") {
+				t.Fatalf("%s bare-shell launch triggered bracketed paste:\n%s", tc.name, calls)
+			}
+			if !strings.Contains(calls, "MUTATION input") || !strings.Contains(calls, "MUTATION enter") {
+				t.Fatalf("%s launch did not send literal shell input + enter:\n%s", tc.name, calls)
+			}
+		})
+	}
+
+	// 2. Oversized launch commands (> MaxTypedLaunchCommandBytes) must preflight
+	// the private FIFO handoff BEFORE setLaunchSpec mutates pane metadata.
+	t.Run("oversized preflight before setLaunchSpec on remote client", func(t *testing.T) {
+		t.Parallel()
+		cfg := config.Default()
+		cfg.Agents.Claude = "claude " + strings.Repeat("--flag-value-1234567890 ", 80)
+		remoteClient := tmux.NewClient("remote-host")
+		fixture, _ := newRestartTestOrchestrator(t, cfg, "%42", tmux.AgentClaude, "bash")
+		orch := newOrchestratorWithClient(cfg, remoteClient)
+		orch.lookupPane = fixture.lookupPane
+		orch.verifyShell = fixture.verifyShell
+		orch.inspectShell = fixture.inspectShell
+		setSpecCalled := false
+		orch.setLaunchSpec = func(context.Context, string, tmux.AgentLaunchSpec) error {
+			setSpecCalled = true
+			return nil
+		}
+
+		err := orch.StartNewAgentSession(RestartContext{
+			PaneID: "%42", Provider: "Claude", AgentType: "cc",
+			SessionName: "proj", ProjectDir: t.TempDir(),
+		})
+		if err == nil || !strings.Contains(err.Error(), "oversized auth restart launch handoff") {
+			t.Fatalf("oversized remote launch err = %v, want handoff preflight error", err)
+		}
+		if setSpecCalled {
+			t.Fatal("setLaunchSpec mutated pane metadata before oversized handoff preflight failed")
+		}
+	})
+}
+
+func TestAuthRestartPIDReuseAndCleanExitReconciliation(t *testing.T) {
+	t.Parallel()
+
+	t.Run("PID reuse across browser confirm refused", func(t *testing.T) {
+		t.Parallel()
+		cfg := config.Default()
+		orch, pane := newRestartTestOrchestrator(t, cfg, "%42", tmux.AgentClaude, "claude")
+		startedToken := "Tue Dec  1 10:00:00 2026"
+		orch.inspectShell = func(_ context.Context, p tmux.Pane) (restartShellState, error) {
+			return restartShellState{rootStarted: startedToken, idle: p.IdleShell()}, nil
+		}
+		orch.sendKeys = func(string, string, bool) error {
+			pane.Command = "bash"
+			return nil
+		}
+		orch.sendInterrupt = func(string) error { return nil }
+		orch.promptBrowserAuth = func(string) error {
+			// Same PID reused by a newly started shell during browser confirmation!
+			startedToken = "Tue Dec  1 10:05:00 2026"
+			return nil
+		}
+		launchCalled := false
+		orch.sendKeysForAgent = func(string, string, bool, tmux.AgentType) error {
+			launchCalled = true
+			return nil
+		}
+
+		err := orch.ExecuteRestartStrategy(RestartContext{
+			PaneID: "%42", Provider: "Claude", AgentType: "cc",
+			SessionName: "proj", ProjectDir: t.TempDir(),
+		})
+		if !errors.Is(err, tmux.ErrPaneIdentityChanged) {
+			t.Fatalf("PID reuse err = %v, want ErrPaneIdentityChanged", err)
+		}
+		if launchCalled {
+			t.Fatal("PID reuse across browser confirm still launched into recycled shell")
+		}
+	})
+
+	t.Run("TerminateSession reconciles clean exit TOCTOU", func(t *testing.T) {
+		t.Parallel()
+		orch, pane := newRestartTestOrchestrator(t, config.Default(), "%42", tmux.AgentClaude, "claude")
+		orch.sendKeys = func(string, string, bool) error {
+			// Agent exited right before tmux evaluated paneMutationAgent guard.
+			pane.Command = "bash"
+			return tmux.ErrPaneIdentityChanged
+		}
+		if err := orch.TerminateSession("%42", "Claude"); err != nil {
+			t.Fatalf("TerminateSession should succeed when agent exited cleanly to original shell: %v", err)
+		}
+
+		// Replacement pane (different PID) must STILL fail.
+		orch2, pane2 := newRestartTestOrchestrator(t, config.Default(), "%43", tmux.AgentClaude, "claude")
+		orch2.sendKeys = func(string, string, bool) error {
+			pane2.PID++
+			pane2.Command = "bash"
+			return tmux.ErrPaneIdentityChanged
+		}
+		if err := orch2.TerminateSession("%43", "Claude"); !errors.Is(err, tmux.ErrPaneIdentityChanged) {
+			t.Fatalf("TerminateSession accepted replaced PID: %v", err)
+		}
+	})
+
+	t.Run("unmutated preflight failure aborts to idle and ExpectedPane rejects drift", func(t *testing.T) {
+		t.Parallel()
+		orch, pane := newRestartTestOrchestrator(t, config.Default(), "%44", tmux.AgentClaude, "claude")
+		expected := *pane
+		pane.PID++ // Pane replaced between CLI selection and ExecuteRestartStrategy!
+		err := orch.ExecuteRestartStrategy(RestartContext{
+			PaneID: "%44", Provider: "Claude", AgentType: "cc",
+			SessionName: "proj", ProjectDir: t.TempDir(), ExpectedPane: &expected,
+		})
+		if !errors.Is(err, tmux.ErrPaneIdentityChanged) {
+			t.Fatalf("ExpectedPane drift err = %v, want ErrPaneIdentityChanged", err)
+		}
+		state, ok := orch.lifecycle.Snapshot("%44")
+		if !ok || state.State != rotation.StateIdle || state.LastCheckpoint != "aborted" || orch.lifecycle.IsActive("%44") {
+			t.Fatalf("unmutated preflight failure did not abort cleanly to idle: %+v", state)
+		}
+	})
+
+	t.Run("restartRootHasLiveDescendant rejects stopped and live children", func(t *testing.T) {
+		t.Parallel()
+		liveTable := map[int]process.SnapshotProcess{
+			100: {PID: 100, PPID: 1, PGID: 100, TPGID: 100, State: "Ss", Command: "bash", Started: "t0"},
+			101: {PID: 101, PPID: 100, PGID: 101, TPGID: 100, State: "T", Command: "claude", Started: "t1"}, // Ctrl+Z stopped child
+		}
+		if !restartRootHasLiveDescendant(liveTable, 100) {
+			t.Fatal("stopped (T) child was not detected as a live descendant")
+		}
+		zombieTable := map[int]process.SnapshotProcess{
+			100: {PID: 100, PPID: 1, PGID: 100, TPGID: 100, State: "Ss", Command: "bash", Started: "t0"},
+			101: {PID: 101, PPID: 100, PGID: 101, TPGID: 100, State: "Z", Command: "claude", Started: "t1"},
+		}
+		if restartRootHasLiveDescendant(zombieTable, 100) {
+			t.Fatal("reap-pending zombie child was misclassified as a live descendant")
+		}
+	})
 }

@@ -31,6 +31,7 @@ type Orchestrator struct {
 	client              *tmux.Client
 	lookupPane          func(context.Context, string) (tmux.Pane, error)
 	verifyShell         func(context.Context, tmux.Pane) error
+	inspectShell        func(context.Context, tmux.Pane) (restartShellState, error)
 	snapshotProcess     func(context.Context, int) (process.SnapshotProcess, bool, error)
 	newClaudeAuthFlow   func(bool) *ClaudeAuthFlow
 	lifecycle           *rotation.LifecycleCoordinator
@@ -45,6 +46,12 @@ type Orchestrator struct {
 	sleep               func(time.Duration)
 	paneMu              sync.Mutex
 	panes               map[string]tmux.Pane
+	rootStarted         map[string]string
+}
+
+type restartShellState struct {
+	rootStarted string
+	idle        bool
 }
 
 // AuthFlow interface for provider-specific auth actions
@@ -67,6 +74,7 @@ func newOrchestratorWithClient(cfg *config.Config, client *tmux.Client) *Orchest
 		authFlows:           make(map[string]AuthFlow),
 		client:              client,
 		panes:               make(map[string]tmux.Pane),
+		rootStarted:         make(map[string]string),
 		verifyShell:         client.ValidatePanePersistentShellContext,
 		snapshotProcess:     process.SnapshotPIDContext,
 		newClaudeAuthFlow:   NewClaudeAuthFlow,
@@ -78,17 +86,20 @@ func newOrchestratorWithClient(cfg *config.Config, client *tmux.Client) *Orchest
 		},
 		sleep: time.Sleep,
 	}
+	o.inspectShell = o.inspectLocalRestartShell
 	o.lookupPane = func(ctx context.Context, paneID string) (tmux.Pane, error) {
-		panes, err := client.GetPanesContext(ctx, paneID)
+		pane, err := client.ReadDeliveryPaneContext(ctx, paneID)
 		if err != nil {
+			if ctx.Err() != nil {
+				return tmux.Pane{}, ctx.Err()
+			}
+			msg := strings.ToLower(err.Error())
+			if strings.Contains(msg, "disappeared") || strings.Contains(msg, "can't find pane") {
+				return tmux.Pane{}, fmt.Errorf("pane %s no longer exists: %w", paneID, tmux.ErrPaneIdentityChanged)
+			}
 			return tmux.Pane{}, err
 		}
-		for _, pane := range panes {
-			if pane.ID == paneID {
-				return pane, nil
-			}
-		}
-		return tmux.Pane{}, fmt.Errorf("pane %s no longer exists: %w", paneID, tmux.ErrPaneIdentityChanged)
+		return pane, nil
 	}
 	o.sendKeys = func(paneID, keys string, enter bool) error {
 		ctx, cancel := context.WithTimeout(context.Background(), tmux.DefaultCommandTimeout)
@@ -115,69 +126,165 @@ func newOrchestratorWithClient(cfg *config.Config, client *tmux.Client) *Orchest
 		}
 		return client.SetPaneLaunchSpecIfCurrentContext(tmux.WithObservedPaneAgentType(ctx, pane), paneID, pane.PID, spec)
 	}
-	o.sendKeysForAgent = func(paneID, keys string, enter bool, agentType tmux.AgentType) error {
-		ctx, cancel := context.WithTimeout(context.Background(), tmux.DefaultCommandTimeout)
-		defer cancel()
-		pane, err := o.restartShell(ctx, paneID)
-		if err != nil {
-			return err
-		}
-		return client.SendKeysForAgentIfCurrentContext(tmux.WithObservedPaneAgentType(ctx, pane), paneID, keys, enter, agentType, pane.PID, true)
-	}
 	return o
 }
 
-// observeRestartPane pins the physical pane and its persistent shell for the
-// whole restart, including an arbitrarily long browser confirmation. Never
-// adopt a replacement as a fresh target halfway through the operation.
-func (o *Orchestrator) observeRestartPane(ctx context.Context, paneID string) (tmux.Pane, error) {
-	return o.observeAuthPane(ctx, paneID, true)
-}
-
-// observeAuthPane keeps the original physical pane binding for both auth
-// strategies. In-place login does not require a persistent shell: it also works
-// with a directly launched agent and must never inspect remote PIDs locally.
-func (o *Orchestrator) observeAuthPane(ctx context.Context, paneID string, requirePersistentShell bool) (tmux.Pane, error) {
-	if ctx == nil {
-		return tmux.Pane{}, errors.New("auth context is required")
+// BindPane pins the originally selected physical pane identity into the
+// orchestrator before quota rechecks, termination, or relaunch so a replacement
+// pane occupying the same physical ID cannot be adopted mid-flight.
+func (o *Orchestrator) BindPane(pane tmux.Pane) error {
+	selector, err := tmux.ParsePaneSelector(pane.ID)
+	if err != nil || selector.Kind != tmux.PaneSelectorID || pane.ID != "%"+strconv.Itoa(selector.Index) {
+		return errors.New("auth restart requires an exact physical pane ID")
 	}
-	if err := ctx.Err(); err != nil {
-		return tmux.Pane{}, err
-	}
-	selector, err := tmux.ParsePaneSelector(paneID)
-	if err != nil || selector.Kind != tmux.PaneSelectorID || paneID != "%"+strconv.Itoa(selector.Index) {
-		return tmux.Pane{}, errors.New("auth restart requires an exact physical pane ID")
-	}
-	pane, err := o.lookupPane(ctx, paneID)
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return tmux.Pane{}, ctxErr
-	}
-	if err != nil {
-		return tmux.Pane{}, fmt.Errorf("observe auth restart pane: %w", err)
-	}
-	if pane.ID != paneID || pane.PID <= 0 || pane.Dead || pane.IsServicePane() || pane.RotationToken != "" {
-		return tmux.Pane{}, fmt.Errorf("auth restart pane is unavailable or owned by another operation: %w", tmux.ErrPaneIdentityChanged)
+	if pane.PID <= 0 || pane.Dead || pane.IsServicePane() || pane.RotationToken != "" {
+		return fmt.Errorf("auth restart pane is unavailable or owned by another operation: %w", tmux.ErrPaneIdentityChanged)
 	}
 	if kind := pane.Type.Canonical(); !kind.IsValid() || kind == tmux.AgentUnknown || kind == tmux.AgentUser {
-		return tmux.Pane{}, fmt.Errorf("auth restart target is not an agent pane: %w", tmux.ErrPaneIdentityChanged)
+		return fmt.Errorf("auth restart target is not an agent pane: %w", tmux.ErrPaneIdentityChanged)
 	}
 	o.paneMu.Lock()
 	defer o.paneMu.Unlock()
 	if o.panes == nil {
 		o.panes = make(map[string]tmux.Pane)
 	}
-	if previous, ok := o.panes[paneID]; ok {
+	if previous, ok := o.panes[pane.ID]; ok {
 		if previous.PID != pane.PID || previous.Type.Canonical() != pane.Type.Canonical() || previous.RecordedType != pane.RecordedType {
-			return tmux.Pane{}, fmt.Errorf("auth restart pane identity changed: %w", tmux.ErrPaneIdentityChanged)
+			return fmt.Errorf("auth restart pane identity changed: %w", tmux.ErrPaneIdentityChanged)
 		}
 	}
+	o.panes[pane.ID] = pane
+	return nil
+}
+
+func (o *Orchestrator) inspectLocalRestartShell(ctx context.Context, pane tmux.Pane) (restartShellState, error) {
+	if o.client != nil && o.client.Remote != "" {
+		return restartShellState{idle: pane.IdleShell()}, nil
+	}
+	table, err := process.SnapshotContext(ctx)
+	if err != nil {
+		return restartShellState{}, fmt.Errorf("inspect restart shell process tree: %w", err)
+	}
+	root, ok := table[pane.PID]
+	if !ok || root.Started == "" || len(root.State) == 0 || strings.ContainsAny(root.State[:1], "ZXx") {
+		return restartShellState{}, fmt.Errorf("restart shell process %d is no longer alive: %w", pane.PID, tmux.ErrPaneIdentityChanged)
+	}
+	if !tmux.PaneCommandIsShell(root.Command) {
+		return restartShellState{}, fmt.Errorf("restart pane %s root process %q is no longer a shell: %w", pane.ID, root.Command, tmux.ErrPaneIdentityChanged)
+	}
+	idle := pane.IdleShell() && root.TPGID > 0 && root.TPGID == root.PGID && !restartRootHasLiveDescendant(table, pane.PID)
+	return restartShellState{
+		rootStarted: root.Started,
+		idle:        idle,
+	}, nil
+}
+
+func restartRootHasLiveDescendant(table map[int]process.SnapshotProcess, rootPID int) bool {
+	children := make(map[int][]int)
+	for pid, proc := range table {
+		if pid == rootPID || proc.PPID <= 0 {
+			continue
+		}
+		children[proc.PPID] = append(children[proc.PPID], pid)
+	}
+	queue := append([]int(nil), children[rootPID]...)
+	visited := map[int]bool{rootPID: true}
+	for len(queue) > 0 {
+		pid := queue[0]
+		queue = queue[1:]
+		if visited[pid] {
+			continue
+		}
+		visited[pid] = true
+		proc, ok := table[pid]
+		if ok && len(proc.State) > 0 && !strings.ContainsAny(proc.State[:1], "ZXx") {
+			return true
+		}
+		queue = append(queue, children[pid]...)
+	}
+	return false
+}
+
+// observeRestartPane pins the physical pane and its persistent shell for the
+// whole restart, including an arbitrarily long browser confirmation. Never
+// adopt a replacement as a fresh target halfway through the operation.
+func (o *Orchestrator) observeRestartPane(ctx context.Context, paneID string) (tmux.Pane, error) {
+	pane, _, err := o.observeRestartPaneState(ctx, paneID)
+	return pane, err
+}
+
+func (o *Orchestrator) observeRestartPaneState(ctx context.Context, paneID string) (tmux.Pane, restartShellState, error) {
+	return o.observeAuthPaneState(ctx, paneID, true)
+}
+
+// observeAuthPane keeps the original physical pane binding for both auth
+// strategies. In-place login does not require a persistent shell: it also works
+// with a directly launched agent and must never inspect remote PIDs locally.
+func (o *Orchestrator) observeAuthPane(ctx context.Context, paneID string, requirePersistentShell bool) (tmux.Pane, error) {
+	pane, _, err := o.observeAuthPaneState(ctx, paneID, requirePersistentShell)
+	return pane, err
+}
+
+func (o *Orchestrator) observeAuthPaneState(ctx context.Context, paneID string, requirePersistentShell bool) (tmux.Pane, restartShellState, error) {
+	if ctx == nil {
+		return tmux.Pane{}, restartShellState{}, errors.New("auth context is required")
+	}
+	if err := ctx.Err(); err != nil {
+		return tmux.Pane{}, restartShellState{}, err
+	}
+	selector, err := tmux.ParsePaneSelector(paneID)
+	if err != nil || selector.Kind != tmux.PaneSelectorID || paneID != "%"+strconv.Itoa(selector.Index) {
+		return tmux.Pane{}, restartShellState{}, errors.New("auth restart requires an exact physical pane ID")
+	}
+	pane, err := o.lookupPane(ctx, paneID)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return tmux.Pane{}, restartShellState{}, ctxErr
+	}
+	if err != nil {
+		return tmux.Pane{}, restartShellState{}, fmt.Errorf("observe auth restart pane: %w", err)
+	}
+	if pane.ID != paneID || pane.PID <= 0 || pane.Dead || pane.IsServicePane() || pane.RotationToken != "" {
+		return tmux.Pane{}, restartShellState{}, fmt.Errorf("auth restart pane is unavailable or owned by another operation: %w", tmux.ErrPaneIdentityChanged)
+	}
+	if kind := pane.Type.Canonical(); !kind.IsValid() || kind == tmux.AgentUnknown || kind == tmux.AgentUser {
+		return tmux.Pane{}, restartShellState{}, fmt.Errorf("auth restart target is not an agent pane: %w", tmux.ErrPaneIdentityChanged)
+	}
+	o.paneMu.Lock()
+	defer o.paneMu.Unlock()
+	if o.panes == nil {
+		o.panes = make(map[string]tmux.Pane)
+	}
+	if o.rootStarted == nil {
+		o.rootStarted = make(map[string]string)
+	}
+	if previous, ok := o.panes[paneID]; ok {
+		if previous.PID != pane.PID || previous.Type.Canonical() != pane.Type.Canonical() || previous.RecordedType != pane.RecordedType {
+			return tmux.Pane{}, restartShellState{}, fmt.Errorf("auth restart pane identity changed: %w", tmux.ErrPaneIdentityChanged)
+		}
+	}
+	var shellState restartShellState
 	if requirePersistentShell {
 		if err := o.verifyShell(ctx, pane); err != nil {
-			return tmux.Pane{}, err
+			return tmux.Pane{}, restartShellState{}, err
+		}
+		if o.inspectShell != nil {
+			shellState, err = o.inspectShell(ctx, pane)
+			if err != nil {
+				return tmux.Pane{}, restartShellState{}, err
+			}
+			if prevStarted, pinned := o.rootStarted[paneID]; pinned && prevStarted != "" {
+				if shellState.rootStarted != prevStarted {
+					return tmux.Pane{}, restartShellState{}, fmt.Errorf("auth restart shell process identity changed: %w", tmux.ErrPaneIdentityChanged)
+				}
+			} else if shellState.rootStarted != "" {
+				o.rootStarted[paneID] = shellState.rootStarted
+			}
+		} else {
+			shellState.idle = pane.IdleShell()
 		}
 	}
 	o.panes[paneID] = pane
-	return pane, nil
+	return pane, shellState, nil
 }
 
 func (o *Orchestrator) agentInputContext(ctx context.Context, paneID string) (context.Context, error) {
@@ -189,11 +296,11 @@ func (o *Orchestrator) agentInputContext(ctx context.Context, paneID string) (co
 }
 
 func (o *Orchestrator) restartShell(ctx context.Context, paneID string) (tmux.Pane, error) {
-	pane, err := o.observeRestartPane(ctx, paneID)
+	pane, shellState, err := o.observeRestartPaneState(ctx, paneID)
 	if err != nil {
 		return tmux.Pane{}, err
 	}
-	if !pane.IdleShell() {
+	if !pane.IdleShell() || !shellState.idle {
 		return tmux.Pane{}, errors.New("auth restart requires the original foreground shell")
 	}
 	return pane, nil
@@ -405,14 +512,26 @@ type RestartContext struct {
 	SessionName string
 	PaneIndex   int
 	ProjectDir  string
+	// ExpectedPane optionally pre-binds the originally selected tmux pane
+	// identity (PID, Type, RecordedType) before lease acquisition and input so
+	// a pane replaced between selection and execution is refused.
+	ExpectedPane *tmux.Pane
 }
 
 // ExecuteRestartStrategy performs the terminate-switch-restart flow under the
 // unified rotation.LifecycleCoordinator pane lease so auth restart cannot race
 // with context rotation or CAAM failover on the same pane.
-func (o *Orchestrator) ExecuteRestartStrategy(ctx RestartContext) error {
+func (o *Orchestrator) ExecuteRestartStrategy(ctx RestartContext) (retErr error) {
 	if err := validateAutomatedRestartContext(ctx); err != nil {
 		return err
+	}
+	if ctx.ExpectedPane != nil {
+		if ctx.ExpectedPane.ID != ctx.PaneID {
+			return fmt.Errorf("expected pane %s does not match restart target %s: %w", ctx.ExpectedPane.ID, ctx.PaneID, tmux.ErrPaneIdentityChanged)
+		}
+		if err := o.BindPane(*ctx.ExpectedPane); err != nil {
+			return err
+		}
 	}
 
 	fsm := o.lifecycle
@@ -427,16 +546,43 @@ func (o *Orchestrator) ExecuteRestartStrategy(ctx RestartContext) error {
 	if err != nil {
 		return fmt.Errorf("acquire auth restart lifecycle lease: %w", err)
 	}
+	mutated := false
 	leaseClosed := false
-	fsmCheckpoint := "draining"
+	fsmCheckpoint := "preflight"
 	defer func() {
-		if !leaseClosed {
-			_ = fsm.FailRecoverable(lease, fsmCheckpoint, "unexpected abort or panic during auth restart", "verify pane process state and retry auth restart")
+		if leaseClosed {
+			return
+		}
+		reason := "unexpected abort or panic during auth restart"
+		if retErr != nil {
+			reason = retErr.Error()
+		}
+		if mutated {
+			_ = fsm.FailRecoverable(lease, fsmCheckpoint, reason, "verify pane process state and retry auth restart")
+		} else {
+			_ = fsm.Abort(lease, reason)
 		}
 	}()
 
+	// Preflight pane identity and persistent shell BEFORE any mutation so
+	// untouched rejections abort cleanly back to idle instead of leaving a
+	// recoverable failure checkpoint.
+	preflightCtx, stopPreflight := context.WithTimeout(context.Background(), tmux.DefaultCommandTimeout)
+	_, preflightErr := o.observeRestartPane(preflightCtx, ctx.PaneID)
+	stopPreflight()
+	if preflightErr != nil {
+		abortErr := fsm.Abort(lease, preflightErr.Error())
+		leaseClosed = true
+		err := fmt.Errorf("terminating session: %w", preflightErr)
+		if abortErr != nil {
+			err = errors.Join(err, fmt.Errorf("release auth lifecycle lease: %w", abortErr))
+		}
+		return err
+	}
+
 	// 1. Terminate existing session gracefully (draining)
 	fsmCheckpoint = "terminate_session"
+	mutated = true
 	if err := o.TerminateSession(ctx.PaneID, ctx.Provider); err != nil {
 		_ = fsm.FailRecoverable(lease, "terminate_session", err.Error(), "verify pane process state and retry auth restart")
 		leaseClosed = true
@@ -495,15 +641,26 @@ func (o *Orchestrator) TerminateSession(paneID string, provider string) error {
 	}
 	for _, step := range steps {
 		ctx, cancel := context.WithTimeout(context.Background(), tmux.DefaultCommandTimeout)
-		pane, err := o.observeRestartPane(ctx, paneID)
+		pane, shellState, err := o.observeRestartPaneState(ctx, paneID)
 		cancel()
 		if err != nil {
 			return err
 		}
-		if pane.IdleShell() {
+		if pane.IdleShell() && shellState.idle {
 			return nil
 		}
 		if err := step(); err != nil {
+			// If the agent exited cleanly just before the queued live-agent
+			// input ran, tmux refuses the mutation with ErrPaneIdentityChanged.
+			// Reconcile against the original persistent idle shell before failing.
+			if errors.Is(err, tmux.ErrPaneIdentityChanged) {
+				checkCtx, checkCancel := context.WithTimeout(context.Background(), tmux.DefaultCommandTimeout)
+				_, shellErr := o.restartShell(checkCtx, paneID)
+				checkCancel()
+				if shellErr == nil {
+					return nil
+				}
+			}
 			return fmt.Errorf("terminate auth restart agent: %w", err)
 		}
 		o.sleep(time.Second)
@@ -521,11 +678,11 @@ func (o *Orchestrator) WaitForShellPrompt(paneID string, timeout time.Duration) 
 	defer ticker.Stop()
 
 	for {
-		pane, err := o.observeRestartPane(ctx, paneID)
+		pane, shellState, err := o.observeRestartPaneState(ctx, paneID)
 		if err != nil {
 			return err
 		}
-		if pane.IdleShell() {
+		if pane.IdleShell() && shellState.idle {
 			_, err := o.restartShell(ctx, paneID)
 			return err
 		}
@@ -738,13 +895,45 @@ func (o *Orchestrator) StartNewAgentSession(ctx RestartContext) error {
 	if err != nil {
 		return fmt.Errorf("building pane command: %w", err)
 	}
+
+	client := o.client
+	if client == nil {
+		client = tmux.DefaultClient
+	}
+
+	// Preflight oversized launch handoff BEFORE mutating pane metadata so
+	// failures never leave stale @ntm_agent_launch state behind.
+	var handoff *tmux.LaunchEnvironment
+	if o.sendKeysForAgent == nil && len(cmd) > tmux.MaxTypedLaunchCommandBytes {
+		handoff, err = client.NewLaunchEnvironment(metadataCtx, nil)
+		if err != nil {
+			return fmt.Errorf("prepare oversized auth restart launch handoff: %w", err)
+		}
+		defer handoff.Close()
+	}
+
 	if err := o.setLaunchSpec(metadataCtx, ctx.PaneID, launchSpec); err != nil {
 		return fmt.Errorf("record auth restart launch settings: %w", err)
 	}
 
-	// Launch agent command using the specialized robust sender
+	// Launch agent command into the bare foreground shell. Use tmux.AgentUser
+	// for real shell delivery so agent-specific paste rules (e.g. Claude /
+	// OpenCode bracketed paste on '/') never corrupt shell commands.
 	agentTypeEnum := tmux.AgentType(agentType)
-	return o.sendKeysForAgent(ctx.PaneID, cmd, true, agentTypeEnum)
+	if o.sendKeysForAgent != nil {
+		return o.sendKeysForAgent(ctx.PaneID, cmd, true, agentTypeEnum)
+	}
+	sendCtx, stopSend := context.WithTimeout(context.Background(), tmux.DefaultCommandTimeout)
+	defer stopSend()
+	pane, err := o.restartShell(sendCtx, ctx.PaneID)
+	if err != nil {
+		return err
+	}
+	guardedCtx := tmux.WithObservedPaneAgentType(sendCtx, pane)
+	if handoff != nil {
+		return handoff.SendIfCurrent(guardedCtx, ctx.PaneID, cmd, true, tmux.AgentUser, pane.PID)
+	}
+	return client.SendKeysForAgentIfCurrentContext(guardedCtx, ctx.PaneID, cmd, true, tmux.AgentUser, pane.PID, true)
 }
 
 func isValidRestartEnvKey(k string) bool {

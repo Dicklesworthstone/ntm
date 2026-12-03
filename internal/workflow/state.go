@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	randv2 "math/rand/v2"
 	"os"
 	"path/filepath"
 	"strings"
@@ -673,4 +674,14 @@ func (s *StateStore) RecordStage(state *WorkflowState, result, trigger string, n
 	record := StageRecord{Stage: state.CurrentStage, StartedAt: state.StageStartedAt, CompletedAt: now, DurationSec: int(now.Sub(state.StageStartedAt).Seconds()), Result: result, Trigger: trigger}
 	state.StageHistory = append(state.StageHistory, record)
 	return s.Save(state)
+}
+
+func nextSequenceLockWait() time.Duration {
+	// Uniform jittered interval [1ms, 3ms] avoids lockstep contention without
+	// exponential-backoff starvation against long-waiting contenders.
+	const (
+		minWait = time.Millisecond
+		span    = 2 * time.Millisecond
+	)
+	return minWait + time.Duration(randv2.Int64N(int64(span)+1))
 }

@@ -18,6 +18,7 @@ import (
 
 	"github.com/Dicklesworthstone/ntm/internal/process"
 	"github.com/Dicklesworthstone/ntm/internal/robot"
+	"github.com/Dicklesworthstone/ntm/internal/rotation"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 	"github.com/Dicklesworthstone/ntm/tests/testutil"
 )
@@ -622,6 +623,7 @@ case "$1" in
   display-message)
     [ "$4" = '%7' ] || exit 74
     case "$5" in
+      *'#{socket_path}'*) printf '%s\t4242\tforced-rotation-fixture\t%s\n' "$root/server.sock" "$4" ;;
       '[#{pane_current_path}]') printf '[%s]\n' "$root" ;;
       '[#{@ntm_agent_type}]') printf '[cc]\n' ;;
       *) exit 75 ;;
@@ -662,6 +664,7 @@ esac
 			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestForcedRotationLifecycleHelper$")
 			cmd.Env = envWithOverrides(os.Environ(),
 				"HOME="+root, "XDG_CONFIG_HOME="+filepath.Join(root, "config"), "XDG_DATA_HOME="+filepath.Join(root, "data"),
+				"XDG_CACHE_HOME="+filepath.Join(root, "cache"),
 				"NTM_CONFIG="+filepath.Join(root, "config.toml"), "NTM_TEST_TMUX_ENV_OWNED=1", "NTM_TMUX_BINARY="+tmuxPath,
 				"NTM_FORCED_ROTATION_TEST_ROOT="+root, "NTM_FORCED_ROTATION_TEST_MODE="+mode)
 			if output, err := cmd.CombinedOutput(); err != nil {
@@ -829,5 +832,34 @@ fi
 	}
 	if !errors.Is(fallbackErr, os.ErrNotExist) || !strings.Contains(err.Error(), "refusing to escalate") {
 		t.Fatalf("uncertain or replaced shell triggered kill fallback: result=%v marker=%v", err, fallbackErr)
+	}
+}
+
+func TestExecuteForcedRotationRespectsSharedLifecycleLease(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake tmux fixture requires a POSIX shell")
+	}
+	serverDir := t.TempDir()
+	stub := filepath.Join(serverDir, "tmux")
+	script := "#!/bin/sh\n" +
+		"if [ \"$1\" = display-message ] && [ \"$2\" = -p ] && [ \"$3\" = -t ] && [ \"$5\" = '#{socket_path}\t#{pid}\t#{host}\t#{pane_id}' ]; then\n" +
+		"  printf '%s\\t31415\\tforced-lease-test\\t%s\\n' " + tmux.ShellQuote(filepath.Join(serverDir, "server.sock")) + " \"$4\"\n" +
+		"  exit 0\nfi\nexit 1\n"
+	if err := os.WriteFile(stub, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("NTM_TMUX_BINARY", stub)
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(serverDir, "cache"))
+
+	fsm := rotation.DefaultLifecycleCoordinator()
+	held, err := fsm.Acquire("%79", "context-rotator-test", t.Name(), "context_rotation")
+	if err != nil {
+		t.Fatalf("Acquire competing lease: %v", err)
+	}
+	t.Cleanup(func() { _ = fsm.Abort(held, "test cleanup") })
+
+	err = executeForcedRotation(t.Context(), "session", 1, "%79", "")
+	if !errors.Is(err, rotation.ErrLifecycleLeaseHeld) {
+		t.Fatalf("executeForcedRotation() err = %v, want ErrLifecycleLeaseHeld", err)
 	}
 }

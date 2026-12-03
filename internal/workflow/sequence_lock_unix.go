@@ -18,8 +18,12 @@ func lockPaneSequenceFile(ctx context.Context, path string) (func(), error) {
 	if err != nil {
 		return nil, err
 	}
-	ticker := time.NewTicker(10 * time.Millisecond)
-	defer ticker.Stop()
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
 	for {
 		if err := ctx.Err(); err != nil {
 			_ = file.Close()
@@ -39,11 +43,17 @@ func lockPaneSequenceFile(ctx context.Context, path string) (func(), error) {
 			_ = file.Close()
 			return nil, err
 		}
+		wait := nextSequenceLockWait()
+		if timer == nil {
+			timer = time.NewTimer(wait)
+		} else {
+			timer.Reset(wait)
+		}
 		select {
 		case <-ctx.Done():
 			_ = file.Close()
 			return nil, ctx.Err()
-		case <-ticker.C:
+		case <-timer.C:
 		}
 	}
 }
