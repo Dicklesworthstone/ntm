@@ -308,6 +308,23 @@ func (s *Storage) LoadPaneScrollback(sessionName, checkpointID string, pane Pane
 	return s.LoadCompressedScrollback(sessionName, checkpointID, pane.ID)
 }
 
+// scrollbackNotCapturedReason is recorded on every pane of a checkpoint saved
+// without terminal contents.
+const scrollbackNotCapturedReason = "terminal contents not captured by request"
+
+// recordScrollbackNotCaptured marks every pane as deliberately saved without
+// terminal contents. Nothing is read from the panes and no artifact is
+// written; the summary says so, so the checkpoint is not mistaken for a
+// degraded capture.
+func recordScrollbackNotCaptured(cp *Checkpoint) {
+	for i := range cp.Session.Panes {
+		pane := &cp.Session.Panes[i]
+		pane.ScrollbackFile = ""
+		pane.ScrollbackLines = 0
+		pane.Scrollback = &ScrollbackArtifactSummary{Skipped: true, Reason: scrollbackNotCapturedReason}
+	}
+}
+
 // captureScrollbackEnhanced captures scrollback with compression support.
 func (c *Capturer) captureScrollbackEnhanced(cp *Checkpoint, config ScrollbackConfig) error {
 	if config.client == nil {

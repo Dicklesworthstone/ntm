@@ -338,6 +338,7 @@ type checkpointOptions struct {
 	description         string
 	captureGit          bool
 	captureUntracked    bool
+	captureScrollback   bool
 	scrollbackLines     int
 	scrollbackCompress  bool
 	scrollbackMaxSizeMB int
@@ -376,9 +377,20 @@ func WithScrollbackLines(lines int) CheckpointOption {
 	}
 }
 
+// WithScrollbackCapture enables/disables capturing pane contents. Disabled,
+// the checkpoint reads no terminal contents at all (not even the visible
+// screen) and writes no pane artifacts; it still records the layout, so a
+// restore rebuilds the panes without any scrollback to inject.
+func WithScrollbackCapture(capture bool) CheckpointOption {
+	return func(o *checkpointOptions) {
+		o.captureScrollback = capture
+	}
+}
+
 func defaultOptions() checkpointOptions {
 	return checkpointOptions{
 		captureGit:          true,
+		captureScrollback:   true,
 		scrollbackLines:     5000,
 		scrollbackCompress:  true,
 		scrollbackMaxSizeMB: 10,
