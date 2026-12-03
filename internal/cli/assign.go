@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/charmbracelet/lipgloss"
@@ -104,6 +105,7 @@ var (
 	runClearAssignmentsForCommand         = runClearAssignments
 	getActionableRecommendationsForAssign = bv.GetActionableRecommendationsContext
 	getActionableRecommendationsForWatch  = bv.GetActionableRecommendationsContext
+	checkAssignCycles                     = CheckCycles
 	getIdleAgentsForWatchStop             = getIdleAgents
 	startAssignWebhookForCommand          = func(projectDir, session string) (func() error, error) {
 		if cfg == nil {
@@ -1018,6 +1020,82 @@ type AssignCommandOptions struct {
 	policyProject               string
 	actionablePreflightVerified bool
 	verifiedActionable          []bv.TriageRecommendation
+	// beadDeferrals carries watch-mode memory of beads refused for a reason
+	// that only the bead's own text can fix. Nil outside watch mode.
+	beadDeferrals *assignBeadDeferrals
+}
+
+// SkipReasonNoReservablePaths marks a ready bead that watch mode set aside
+// because the last attempt to assign it found no file paths to reserve.
+const SkipReasonNoReservablePaths = "no_reservable_paths"
+
+// assignReservationPathDeferral is how long watch mode keeps planning around a
+// bead that names no reservable paths before reading it again.
+const assignReservationPathDeferral = 10 * time.Minute
+
+// assignBeadDeferrals remembers, for the lifetime of one `assign --watch`,
+// the beads that execution refused because their title and description name
+// no file to reserve. Without it the planner picks the same top-ranked bead
+// for the idle pane on every scan, the refusal repeats, and lower-ranked
+// beads that do list their files never reach an idle pane (ntm#408). The
+// watch's ready-work scan and its completion-triggered reassignment run
+// concurrently, so access is locked.
+type assignBeadDeferrals struct {
+	mu    sync.Mutex
+	until map[string]time.Time
+}
+
+func newAssignBeadDeferrals() *assignBeadDeferrals {
+	return &assignBeadDeferrals{until: make(map[string]time.Time)}
+}
+
+// deferBead sets the bead aside until now+d and returns that time.
+func (d *assignBeadDeferrals) deferBead(beadID string, now time.Time, delay time.Duration) time.Time {
+	until := now.Add(delay)
+	if d == nil || strings.TrimSpace(beadID) == "" {
+		return until
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.until[beadID] = until
+	return until
+}
+
+// deferredUntil reports whether the bead is still set aside at now, forgetting
+// deferrals that have run out.
+func (d *assignBeadDeferrals) deferredUntil(beadID string, now time.Time) (time.Time, bool) {
+	if d == nil {
+		return time.Time{}, false
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	until, ok := d.until[beadID]
+	if !ok {
+		return time.Time{}, false
+	}
+	if !now.Before(until) {
+		delete(d.until, beadID)
+		return time.Time{}, false
+	}
+	return until, true
+}
+
+// withoutDeferredBeads drops beads that are still set aside and reports each
+// one as skipped, so the planner offers the idle panes to the next ready bead.
+func withoutDeferredBeads(beads []bv.BeadPreview, deferrals *assignBeadDeferrals, now time.Time) ([]bv.BeadPreview, []SkippedItem) {
+	if deferrals == nil || len(beads) == 0 {
+		return beads, nil
+	}
+	kept := make([]bv.BeadPreview, 0, len(beads))
+	var skipped []SkippedItem
+	for _, bead := range beads {
+		if _, deferred := deferrals.deferredUntil(bead.ID, now); deferred {
+			skipped = append(skipped, SkippedItem{BeadID: bead.ID, BeadTitle: bead.Title, Reason: SkipReasonNoReservablePaths})
+			continue
+		}
+		kept = append(kept, bead)
+	}
+	return kept, skipped
 }
 
 // AssignOutputEnhanced is the enhanced output structure matching the spec.
@@ -1344,7 +1422,7 @@ func getAssignOutputEnhanced(ctx context.Context, opts *AssignCommandOptions) (*
 
 	var cycleWarnings int
 	var cyclicBeads []SkippedItem
-	cycles, err := CheckCycles(ctx, projectDir, false)
+	cycles, err := checkAssignCycles(ctx, projectDir, false)
 	if err != nil {
 		return nil, fmt.Errorf("inspect assignment dependency cycles: %w", err)
 	}
@@ -1368,11 +1446,14 @@ func getAssignOutputEnhanced(ctx context.Context, opts *AssignCommandOptions) (*
 		readyBeads = nonCyclic
 	}
 
+	var deferredBeads []SkippedItem
+	readyBeads, deferredBeads = withoutDeferredBeads(readyBeads, opts.beadDeferrals, time.Now())
+
 	if len(readyBeads) > 50 {
 		readyBeads = readyBeads[:50]
 	}
 
-	allSkipped := append(blockedBeads, cyclicBeads...)
+	allSkipped := append(append(blockedBeads, cyclicBeads...), deferredBeads...)
 
 	idleAgents, err = assignRoleEligibleAgents(idleAgents, projectDir, opts.Template)
 	if err != nil {
@@ -1401,7 +1482,7 @@ func getAssignOutputEnhanced(ctx context.Context, opts *AssignCommandOptions) (*
 		Skipped:            allSkipped,
 		Panes:              paneVerdicts,
 		Summary: AssignSummaryEnhanced{
-			TotalBeadCount:     len(readyBeads) + len(blockedBeads) + cycleWarnings,
+			TotalBeadCount:     len(readyBeads) + len(blockedBeads) + cycleWarnings + len(deferredBeads),
 			ActionableCount:    len(readyBeads),
 			BlockedCount:       countSkippedByReason(blockedBeads, "blocked_by_dependency"),
 			IdleAgents:         len(idleAgents),

@@ -162,6 +162,12 @@ func executeAssignmentsEnhanced(ctx context.Context, session string, out *Assign
 				if !opts.Quiet {
 					fmt.Printf("  Not assigning %s: %v\n", item.BeadID, reservationErr)
 				}
+				if opts.beadDeferrals != nil {
+					until := opts.beadDeferrals.deferBead(item.BeadID, time.Now(), assignReservationPathDeferral)
+					if !opts.Quiet {
+						fmt.Printf("  Skipping %s until %s so other ready beads can use pane %s\n", item.BeadID, until.Format("15:04:05"), item.PaneTarget)
+					}
+				}
 				failCount++
 				continue
 			}

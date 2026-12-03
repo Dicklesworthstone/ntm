@@ -68,6 +68,8 @@ type AutoReassignOptions struct {
 	WithMemory      bool
 
 	policyProject string
+	// beadDeferrals is shared by every assignment pass of one watch.
+	beadDeferrals *assignBeadDeferrals
 }
 
 // AutoReassignResult contains the result of an auto-reassignment operation.
@@ -238,6 +240,7 @@ func runWatchMode(cmd *cobra.Command, session, projectDir, policyProject string)
 		NoCASS:          assignNoCASS,
 		WithMemory:      assignWithMemory,
 		policyProject:   policyProject,
+		beadDeferrals:   opts.beadDeferrals,
 	}
 
 	initialScanDeferred := false
@@ -688,6 +691,10 @@ func PerformAutoReassignment(ctx context.Context, completedBeadID string, opts *
 		}
 	}
 
+	var deferred []SkippedItem
+	filteredBeads, deferred = withoutDeferredBeads(filteredBeads, opts.beadDeferrals, time.Now())
+	result.Skipped = append(result.Skipped, deferred...)
+
 	if len(filteredBeads) == 0 {
 		if assignHumanDiagnostics(opts.Verbose) {
 			fmt.Fprintf(os.Stderr, "[AUTO] No assignable beads after filtering cycles\n")
@@ -712,6 +719,7 @@ func PerformAutoReassignment(ctx context.Context, completedBeadID string, opts *
 		NoCASS:          opts.NoCASS,
 		WithMemory:      opts.WithMemory,
 		policyProject:   opts.policyProject,
+		beadDeferrals:   opts.beadDeferrals,
 	}
 
 	idleAgents, err = assignRoleEligibleAgents(idleAgents, projectDir, assignOpts.Template)
@@ -1045,6 +1053,9 @@ func NewWatchLoop(session string, store *assignment.AssignmentStore, opts *AutoR
 	if scanInterval <= 0 {
 		scanInterval = 30 * time.Second
 	}
+	if opts.beadDeferrals == nil {
+		opts.beadDeferrals = newAssignBeadDeferrals()
+	}
 
 	return &WatchLoop{
 		session:             session,
@@ -1078,6 +1089,7 @@ func NewWatchLoop(session string, store *assignment.AssignmentStore, opts *AutoR
 			NoCASS:          opts.NoCASS,
 			WithMemory:      opts.WithMemory,
 			policyProject:   opts.policyProject,
+			beadDeferrals:   opts.beadDeferrals,
 		},
 		stopCh:                  make(chan struct{}),
 		runDone:                 make(chan struct{}),

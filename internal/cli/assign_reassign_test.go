@@ -1828,3 +1828,83 @@ func (am *partialGrantAgentMail) serve(w http.ResponseWriter, r *http.Request) {
 	raw, _ := json.Marshal(result)
 	_ = json.NewEncoder(w).Encode(agentmail.JSONRPCResponse{JSONRPC: "2.0", ID: req.ID, Result: raw})
 }
+
+// TestAssignWatchSetsAsideBeadWithoutReservablePaths covers ntm#408: with
+// reservations on, a top-ranked bead whose title and description name no file
+// is refused at execution. The watch must then plan the idle pane for the next
+// ready bead instead of offering it the same refused bead on every scan.
+func TestAssignWatchSetsAsideBeadWithoutReservablePaths(t *testing.T) {
+	f := newUndeliveredAssignFixture(t, nil)
+	am := newPartialGrantAgentMail(t)
+	t.Setenv("AGENT_MAIL_URL", am.server.URL+"/mcp/")
+	const pathless, listed = "ntm-408-pathless", "ntm-408-listed"
+	getBeadAssignmentDetailsForAssignment = func(_ context.Context, _ string, beadID string) (*bv.BeadAssignmentDetails, error) {
+		details := &bv.BeadAssignmentDetails{ID: beadID, IssueType: "task", Status: "open"}
+		if beadID == pathless {
+			details.Title, details.Description = "Decide the retry policy", "Pick a retry policy for the gateway and write it down."
+		} else {
+			details.Title, details.Description = "Fix the limiter", "Edit `internal/gateway/limit.go`."
+		}
+		return details, nil
+	}
+	previousRecommendations, previousCycles := getActionableRecommendationsForAssign, checkAssignCycles
+	t.Cleanup(func() {
+		getActionableRecommendationsForAssign, checkAssignCycles = previousRecommendations, previousCycles
+	})
+	getActionableRecommendationsForAssign = func(context.Context, string, int) ([]bv.TriageRecommendation, error) {
+		return []bv.TriageRecommendation{
+			{ID: pathless, Title: "Decide the retry policy", Type: "task", Status: "open", Priority: 0, Score: 0.9},
+			{ID: listed, Title: "Fix the limiter", Type: "task", Status: "open", Priority: 2, Score: 0.3},
+		}, nil
+	}
+	checkAssignCycles = func(context.Context, string, bool) ([][]string, error) { return nil, nil }
+
+	// The watch keeps one AssignCommandOptions, and so one deferral set, for
+	// all of its scans.
+	opts := &AssignCommandOptions{
+		Session: f.session, ProjectDir: f.projectDir, Template: "impl", Quiet: true, Auto: true,
+		Timeout: 10 * time.Second, ReserveFiles: true, NoCASS: true, policyProject: f.projectDir,
+		beadDeferrals: newAssignBeadDeferrals(),
+	}
+	plan := func(scan string) *AssignOutputEnhanced {
+		t.Helper()
+		out, err := getAssignOutputEnhanced(t.Context(), opts)
+		if err != nil {
+			t.Fatalf("%s scan: plan: %v", scan, err)
+		}
+		if len(out.Assignments) != 1 || out.Assignments[0].PaneID != f.pane.ID {
+			t.Fatalf("%s scan: assignments = %+v, want one bead on pane %s", scan, out.Assignments, f.pane.ID)
+		}
+		return out
+	}
+
+	first := plan("first")
+	if first.Assignments[0].BeadID != pathless {
+		t.Fatalf("first scan planned %s, want the top-ranked %s", first.Assignments[0].BeadID, pathless)
+	}
+	if err := executeAssignmentsEnhanced(t.Context(), f.session, first, opts); err == nil ||
+		len(first.Errors) == 0 || !strings.Contains(first.Errors[0], "no file paths to reserve") {
+		t.Fatalf("err=%v errors=%v, want the pathless bead refused", err, first.Errors)
+	}
+
+	second := plan("second")
+	if second.Assignments[0].BeadID != listed {
+		t.Fatalf("second scan planned %s again; want the idle pane offered to %s", second.Assignments[0].BeadID, listed)
+	}
+	setAside := false
+	for _, skipped := range second.Skipped {
+		if skipped.BeadID == pathless && skipped.Reason == SkipReasonNoReservablePaths {
+			setAside = true
+		}
+	}
+	if !setAside {
+		t.Fatalf("second scan skipped = %+v, want %s reported as %s", second.Skipped, pathless, SkipReasonNoReservablePaths)
+	}
+
+	// After the back-off the bead is considered again, so a description fixed
+	// in the meantime is picked up.
+	opts.beadDeferrals.deferBead(pathless, time.Now(), -time.Second)
+	if third := plan("post-deferral"); third.Assignments[0].BeadID != pathless {
+		t.Fatalf("post-deferral scan planned %s, want %s considered again", third.Assignments[0].BeadID, pathless)
+	}
+}
