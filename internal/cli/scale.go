@@ -16,6 +16,7 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/output"
 	"github.com/Dicklesworthstone/ntm/internal/plugins"
 	"github.com/Dicklesworthstone/ntm/internal/pressure"
+	"github.com/Dicklesworthstone/ntm/internal/resilience"
 	"github.com/Dicklesworthstone/ntm/internal/robot"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 	"github.com/Dicklesworthstone/ntm/internal/tui/theme"
@@ -519,6 +520,11 @@ func applyScalePlan(ctx context.Context, session string, plan *scalePlan, emitHu
 					break
 				}
 			} else {
+				// Tell a resident monitor this was deliberate, not a crash (#398).
+				if err := resilience.RecordPaneRemovalContext(ctx, session, expected.ID); err != nil {
+					slog.Default().Warn("scale: could not record the removal for the session monitor",
+						"session", session, "pane_id", expected.ID, "error", err)
+				}
 				finalCounts[action.AgentType]--
 				if emitHuman {
 					fmt.Printf("  Terminated %s\n", expected.Title)

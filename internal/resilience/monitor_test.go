@@ -2468,3 +2468,124 @@ func TestCheckHealthRefreshesPaneIndexWithoutChangingRestartIdentity(t *testing.
 		t.Fatalf("state index=%d PID=%d, want current index 7 and original restart identity 111", current.PaneIndex, current.ShellPID)
 	}
 }
+
+// GitHub #398: a pane that ntm removed on purpose (kill-pane, a tag kill or
+// scale-down) must be retired, not reported as "Pane no longer exists". The
+// receipt only counts for the tmux server incarnation that saw the removal
+// and while the pane has no restart record again.
+func TestCheckHealthRetiresDeliberatelyRemovedPane(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		wantCrash string
+	}{
+		{name: "removed"},
+		{name: "removed-legacy-identity"},
+		{name: "rotation-predecessor-removed-with-successor"},
+		{name: "not-removed", wantCrash: "%1"},
+		{name: "server-restarted-since-removal", wantCrash: "%1"},
+		{name: "monitored-again-after-removal", wantCrash: "%1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			restore := saveHooks()
+			defer restore()
+			t.Setenv("XDG_DATA_HOME", t.TempDir())
+
+			const session = "removal-monitor"
+			const identity = "12:$4:567"
+			removedAgent := AgentConfig{PaneID: "%1", PaneIndex: 1, Type: "cod", Command: "codex"}
+			sibling := AgentConfig{PaneID: "%2", PaneIndex: 2, Type: "cod", Command: "codex"}
+			manifest := &SpawnManifest{
+				Session: session, SessionIdentity: identity, ProjectDir: t.TempDir(),
+				Agents: []AgentConfig{removedAgent, sibling},
+			}
+			if tc.name == "removed-legacy-identity" {
+				manifest.SessionIdentity = ""
+			}
+			if err := SaveManifest(manifest); err != nil {
+				t.Fatal(err)
+			}
+			monitored := []string{"%1"}
+			switch tc.name {
+			case "rotation-predecessor-removed-with-successor":
+				// The monitor missed the rotation %1 -> %31 before %31 was killed.
+				if applied, err := RebindAgentPaneProcessContext(t.Context(), session, removedAgent, "%31", 1, 321); err != nil || !applied {
+					t.Fatalf("rotation = %v, %v", applied, err)
+				}
+				if err := RecordPaneRemovalContext(t.Context(), session, "%31"); err != nil {
+					t.Fatal(err)
+				}
+				monitored = append(monitored, "%31")
+			case "not-removed":
+			default:
+				if err := RecordPaneRemovalContext(t.Context(), session, "%1"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.name == "monitored-again-after-removal" {
+				if err := UpsertAgentConfig(session, manifest.ProjectDir, removedAgent); err != nil {
+					t.Fatal(err)
+				}
+			}
+			currentIdentity := identity
+			if tc.name == "server-restarted-since-removal" {
+				currentIdentity = "99:$4:567"
+			}
+
+			var crashed []string
+			setHooksLocked(func() {
+				checkSessionFn = func(context.Context, string) (*health.SessionHealth, error) {
+					return &health.SessionHealth{
+						Session: session, ObservationComplete: true,
+						Agents: []health.AgentHealth{{
+							PaneID: "%2", Pane: 2, ShellPID: 222, AgentType: "codex",
+							Status: health.StatusOK, ProcessStatus: health.ProcessRunning,
+							ObservationFreshness: status.FreshnessFresh,
+						}},
+					}, nil
+				}
+				monitorSessionIdentityFn = func(context.Context, string) (string, error) {
+					return currentIdentity, nil
+				}
+				displayMessageFn = func(string, string, int) error { return nil }
+				recordLifecycleEventFn = func(kind events.EventType, _ string, data interface{}) {
+					if kind == events.EventAgentCrash {
+						crashed = append(crashed, data.(events.AgentLifecycleData).PaneID)
+					}
+				}
+			})
+			cfg := config.Default()
+			cfg.Notifications.Enabled = false
+			cfg.Resilience.RateLimit.Detect = false
+			cfg.Resilience.NotifyOnCrash = false
+			cfg.Resilience.NotifyOnMaxRestarts = false
+			m := NewMonitor(session, manifest.ProjectDir, cfg, false)
+			for _, paneID := range monitored {
+				m.RegisterAgent(paneID, 1, 111, "cod", "", "codex")
+			}
+			m.RegisterAgent("%2", 2, 222, "cod", "", "codex")
+			m.checkHealth(t.Context())
+			m.wg.Wait()
+			if got := strings.Join(crashed, ","); got != tc.wantCrash {
+				t.Fatalf("crash events for %q, want %q", got, tc.wantCrash)
+			}
+			if tc.wantCrash != "" {
+				return
+			}
+			// A retired pane stays retired: the next reconciliation and health
+			// check neither re-adopt it nor report it.
+			m.reconcileFromManifest()
+			m.checkHealth(t.Context())
+			m.wg.Wait()
+			if len(crashed) != 0 {
+				t.Fatalf("retired pane reported later: %v", crashed)
+			}
+			m.mu.RLock()
+			defer m.mu.RUnlock()
+			for _, paneID := range monitored {
+				if _, tracked := m.agents[paneID]; tracked {
+					t.Fatalf("removed pane %s is still monitored", paneID)
+				}
+			}
+		})
+	}
+}
