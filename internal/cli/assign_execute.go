@@ -270,11 +270,18 @@ func executeAssignmentsEnhanced(ctx context.Context, session string, out *Assign
 		})
 		cancel()
 		if err := ctx.Err(); err != nil {
+			if assignErr != nil {
+				out.Errors = append(out.Errors, fmt.Sprintf("%s: atomic assignment: %v", item.BeadID, assignErr))
+			}
 			cancelRollbackTimeout := min(resolveAssignTimeout(opts.Timeout), 5*time.Second)
-			if _, rollbackErr := rollbackUndeliveredAssignment(context.WithoutCancel(ctx), store, session, projectDir, item.BeadID, idempotencyKey, cancelRollbackTimeout); rollbackErr != nil {
+			_, rollbackErr := rollbackUndeliveredAssignment(context.WithoutCancel(ctx), store, session, projectDir, item.BeadID, idempotencyKey, cancelRollbackTimeout)
+			if rollbackErr != nil {
 				out.Errors = append(out.Errors, fmt.Sprintf("%s: release canceled assignment: %v", item.BeadID, rollbackErr))
 			}
-			return fmt.Errorf("assignment execution canceled while assigning %s: %w", item.BeadID, err)
+			return errors.Join(
+				fmt.Errorf("assignment execution canceled while assigning %s: %w", item.BeadID, err),
+				assignErr, rollbackErr,
+			)
 		}
 		if assignErr != nil {
 			out.Errors = append(out.Errors, fmt.Sprintf("%s: atomic assignment: %v", item.BeadID, assignErr))
