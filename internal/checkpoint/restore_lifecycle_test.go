@@ -15,6 +15,7 @@ import (
 
 	"github.com/Dicklesworthstone/ntm/internal/agent"
 	"github.com/Dicklesworthstone/ntm/internal/config"
+	"github.com/Dicklesworthstone/ntm/internal/testutil"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
 
@@ -287,6 +288,44 @@ func TestRestoreLifecycleCompletesRealStages(t *testing.T) {
 		if !strings.Contains(string(calls), op) {
 			t.Fatalf("restore skipped %s: %s", op, calls)
 		}
+	}
+}
+
+func TestRestoreLaunchForegroundLifecycle(t *testing.T) {
+	terminal := testutil.NewForegroundShellFixture(t)
+	f := restoreLifecycleFixture(t)
+	cp := lifecycleCheckpoint(t, 1)
+	cp.WorkingDir = terminal.WorkDir
+	cp.Session.Panes[0].WorkingDir = terminal.WorkDir
+	cp.Session.Panes[0].LaunchSpec = &tmux.AgentLaunchSpec{
+		Version: tmux.AgentLaunchSpecVersion, AgentType: tmux.AgentClaude, Command: terminal.Command,
+	}
+	out, err := f.restorer(nil).RestoreFromCheckpointContext(t.Context(), cp, RestoreOptions{SkipGitCheck: true})
+	if err != nil || out == nil || out.Stage != "completed" {
+		t.Fatalf("public restore did not prepare its launch: %+v, %v", out, err)
+	}
+	data, err := os.ReadFile(filepath.Join(f.dir, "launch-argv"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := strings.Split(strings.TrimSuffix(string(data), "\x00"), "\x00")
+	wantPrefix := []string{"respawn-pane", "-k", "-c", terminal.WorkDir, "-t", "%0", "/bin/sh", "-p", "-c"}
+	if len(args) != len(wantPrefix)+1 || !reflect.DeepEqual(args[:len(wantPrefix)], wantPrefix) {
+		t.Fatalf("restore did not preserve cwd and pinned shell argv: %q", args)
+	}
+	// Execute the exact argv emitted by the public restore at the tmux
+	// boundary. This checks real PTY/process behavior without requiring a
+	// tmux server or pretending a recorded transport is a live server.
+	command := make([]string, len(args)-6)
+	for i, arg := range args[6:] {
+		command[i] = tmux.ShellQuote(arg)
+	}
+	if err := terminal.Start(strings.Join(command, " ")); err != nil {
+		t.Fatal(err)
+	}
+	evidence := terminal.AssertLifecycle()
+	if tmux.PaneCommandIsShell(evidence.ProviderCommand) || !tmux.PaneCommandIsShell(evidence.ShellCommand) {
+		t.Fatalf("queued input cannot distinguish live provider from exited wrapper: %+v", evidence)
 	}
 }
 
@@ -633,7 +672,7 @@ func TestCheckpointLaunchSpecRoundTripPreservesCommandAndRecoveryDirectory(t *te
 		t.Fatal(err)
 	}
 	wantCommand := "AGENT_MAIL_PROJECT=" + tmux.ShellQuote(spec.AgentMailProject) + " " + spec.Command
-	if !strings.Contains(string(launches), "-c "+recoveryDir+" -t %0 "+wantCommand) {
+	if !strings.Contains(string(launches), "-c "+recoveryDir+" -t %0 /bin/sh -p -c "+tmux.ForegroundShellCommand(wantCommand)) {
 		t.Fatalf("recovery changed command/settings or ignored directory: %s", launches)
 	}
 	for _, warning := range out.Warnings {
@@ -712,7 +751,8 @@ func TestCheckpointCaptureRestorePreservesIndependentPaneWorktrees(t *testing.T)
 		t.Fatal(err)
 	}
 	for i, directory := range directories {
-		if !strings.Contains(string(launches), fmt.Sprintf("-c %s -t %%%d node /opt/agents/claude.js --model saved-worktree", directory, i)) {
+		if !strings.Contains(string(launches), fmt.Sprintf("-c %s -t %%%d /bin/sh -p -c %s", directory, i,
+			tmux.ForegroundShellCommand("node /opt/agents/claude.js --model saved-worktree"))) {
 			t.Fatalf("pane %d did not relaunch in its worktree: %s", i, launches)
 		}
 	}

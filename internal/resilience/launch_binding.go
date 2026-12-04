@@ -207,7 +207,7 @@ func wrapLaunchBindingCommand(binary string, binding *LaunchBinding, shell, comm
 	// Repeat the provider constraint at execution: preflight cannot authorize
 	// a profile whose provider changes before the saved command is launched.
 	return tmux.ShellQuote(binary) + " shallow-spawn --tool " + tmux.ShellQuote(caamLaunchProvider(binding.Provider)) + " " + tmux.ShellQuote(binding.Identifier) +
-		" -- " + shell + " -c " + tmux.ShellQuote(command)
+		" -- " + shell + " -c " + tmux.ShellQuote(tmux.ForegroundShellCommand(command))
 }
 
 // BindLaunchCommand renders a validated account-bound command without running

@@ -90,6 +90,7 @@ case "$1" in
     done ;;
   respawn-pane)
     printf '%s\n' "$*" >> "$DIR/launches"
+    printf '%s\000' "$@" > "$DIR/launch-argv"
     echo launched > "$DIR/launched"
     echo 0 > "$DIR/observations" ;;
   set-option)

@@ -768,7 +768,11 @@ func relaunchRestoredPane(ctx context.Context, client *tmux.Client, sessionName,
 	// observation failure is not evidence that the process failed to start.
 	// Retrying respawn-pane -k would kill that potentially healthy agent.
 	if _, err := runRestoreMutation(ctx, RestoreProgress{Stage: "launch_agent", PaneID: paneID}, func() (string, error) {
-		return "", client.RunSilentContext(ctx, "respawn-pane", "-k", "-c", workDir, "-t", tmux.ExactTarget(paneID), safeCommand)
+		// Multiple argv bypass the user's default-shell parser. The saved
+		// command is a POSIX shell program, and job control lets guarded input
+		// distinguish its live provider from the shell after provider exit.
+		return "", client.RunSilentContext(ctx, "respawn-pane", "-k", "-c", workDir, "-t", tmux.ExactTarget(paneID),
+			"/bin/sh", "-p", "-c", tmux.ForegroundShellCommand(safeCommand))
 	}); err != nil {
 		return fmt.Errorf("launching pane %s (inspect before retrying): %w", paneID, err)
 	}

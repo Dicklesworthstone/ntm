@@ -3,14 +3,24 @@
 package testutil
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
+
+	"github.com/Dicklesworthstone/ntm/internal/process"
 )
 
 var (
@@ -274,4 +284,203 @@ func countDirEntries(dir string) int {
 		return -1
 	}
 	return len(entries)
+}
+
+// ForegroundShellFixture exercises generated launch programs in a real
+// controlling terminal without a tmux server. Linux /proc supplies the same
+// foreground-process-group evidence used by tmux's pane_current_command.
+type ForegroundShellFixture struct {
+	Command             string
+	WorkDir             string
+	ExpectedEnvironment map[string]string
+
+	t          *testing.T
+	ctx        context.Context
+	script     string
+	sleep      string
+	wrapperPID string
+	status     string
+	cmd        *exec.Cmd
+	input      io.WriteCloser
+	output     bytes.Buffer
+	waited     bool
+}
+
+// ForegroundShellEvidence records the executable visible while the provider
+// runs and the shell visible after its exit, plus the completed terminal log.
+type ForegroundShellEvidence struct {
+	ProviderCommand string
+	ShellCommand    string
+	Output          string
+}
+
+func NewForegroundShellFixture(t *testing.T) *ForegroundShellFixture {
+	t.Helper()
+	if runtime.GOOS != "linux" {
+		t.Skip("foreground launch fixture requires Linux procfs and util-linux script")
+	}
+	script, err := exec.LookPath("script")
+	if err != nil {
+		t.Skip("foreground launch fixture requires util-linux script")
+	}
+	sleep, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Fatal("foreground launch fixture requires sleep")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	dir := t.TempDir()
+	f := &ForegroundShellFixture{
+		t: t, ctx: ctx, script: script, sleep: sleep, WorkDir: dir,
+		wrapperPID: filepath.Join(dir, "wrapper-pid"), status: filepath.Join(dir, "provider-status"),
+		ExpectedEnvironment: map[string]string{"NTM_FOREGROUND_TEST_VALUE": "literal value 'quoted'"},
+	}
+	quote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'" }
+	// sleep is a real non-shell provider stand-in. The trailing read keeps
+	// the wrapper alive after provider exit so terminal restoration is an
+	// observable state, rather than a race against shell termination.
+	f.Command = "printf '%s' \"$$\" > " + quote(f.wrapperPID) + "; cd " + quote(dir) +
+		" && NTM_FOREGROUND_TEST_VALUE=" + quote(f.ExpectedEnvironment["NTM_FOREGROUND_TEST_VALUE"]) + " " + quote(sleep) + " 30; " +
+		"ntm_provider_status=$?; printf '%s' \"$ntm_provider_status\" > " + quote(f.status) +
+		"; read -r ntm_fixture_release; exit \"$ntm_provider_status\""
+	t.Cleanup(func() {
+		if data, err := os.ReadFile(f.wrapperPID); !f.waited && err == nil {
+			if pid, err := strconv.Atoi(string(data)); err == nil {
+				for _, childPID := range process.GetChildPIDs(pid, 8) {
+					if child, err := os.FindProcess(childPID); err == nil {
+						_ = child.Kill()
+						_ = child.Release()
+					}
+				}
+			}
+		}
+		cancel()
+		if f.input != nil {
+			_ = f.input.Close()
+		}
+		if f.cmd != nil && f.cmd.Process != nil && !f.waited {
+			_ = f.cmd.Process.Kill()
+			_ = f.cmd.Wait()
+		}
+	})
+	return f
+}
+
+// Start evaluates the caller's exact public launch command in a controlling
+// PTY. SHELL pins script's outer parser without changing the generated command.
+func (f *ForegroundShellFixture) Start(command string) error {
+	if f.cmd != nil {
+		return errors.New("foreground fixture already started")
+	}
+	f.cmd = exec.CommandContext(f.ctx, f.script, "-q", "-e", "-c", command, "/dev/null")
+	f.cmd.Env = append(os.Environ(), "SHELL=/bin/sh")
+	f.cmd.Dir = f.WorkDir
+	f.cmd.Stdout, f.cmd.Stderr = &f.output, &f.output
+	f.cmd.WaitDelay = time.Second
+	var err error
+	f.input, err = f.cmd.StdinPipe()
+	if err != nil {
+		return err
+	}
+	return f.cmd.Start()
+}
+
+// WaitFile waits for an explicit fixture handshake, bounded by the same
+// context as the terminal process; it never treats a timing delay as evidence.
+func (f *ForegroundShellFixture) WaitFile(path string) string {
+	f.t.Helper()
+	for {
+		if data, err := os.ReadFile(path); err == nil && len(data) > 0 {
+			return string(data)
+		}
+		select {
+		case <-f.ctx.Done():
+			f.t.Fatalf("foreground launch did not publish %s: %v", filepath.Base(path), f.ctx.Err())
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+}
+
+// AssertLifecycle verifies provider foreground ownership, original cwd/env,
+// shell restoration after a failed provider, compound continuation, and the
+// final nonzero exit status. The provider is deliberately killed, not a shell
+// script that could accidentally satisfy the wrong foreground contract.
+func (f *ForegroundShellFixture) AssertLifecycle() ForegroundShellEvidence {
+	f.t.Helper()
+	wrapperPID, err := strconv.Atoi(f.WaitFile(f.wrapperPID))
+	if err != nil || wrapperPID <= 0 {
+		f.t.Fatal("invalid foreground wrapper identity")
+	}
+	providerPID := 0
+	for providerPID == 0 {
+		for _, pid := range process.GetChildPIDs(wrapperPID, 8) {
+			argv := process.GetCmdline(pid)
+			if len(argv) > 0 && argv[0] == f.sleep {
+				providerPID = pid
+				break
+			}
+		}
+		if providerPID == 0 {
+			select {
+			case <-f.ctx.Done():
+				f.t.Fatal("provider did not start under the launch wrapper")
+			case <-time.After(5 * time.Millisecond):
+			}
+		}
+	}
+	foreground, group, _, ok := process.SessionTerminalForeground(providerPID)
+	if !ok || foreground != providerPID || group != providerPID {
+		f.t.Fatalf("provider is hidden behind its shell: pid=%d group=%d foreground=%d observed=%t", providerPID, group, foreground, ok)
+	}
+	foreground, group, _, ok = process.SessionTerminalForeground(wrapperPID)
+	if !ok || foreground != providerPID || group == foreground {
+		f.t.Fatal("wrapper did not hand its terminal to the provider")
+	}
+	cwd, err := os.Readlink(fmt.Sprintf("/proc/%d/cwd", providerPID))
+	if err != nil || cwd != f.WorkDir {
+		f.t.Fatal("launch changed the provider working directory")
+	}
+	environment, err := os.ReadFile(fmt.Sprintf("/proc/%d/environ", providerPID))
+	if err != nil {
+		f.t.Fatal("cannot observe provider environment")
+	}
+	for name, value := range f.ExpectedEnvironment {
+		if !bytes.Contains(append([]byte{0}, environment...), []byte("\x00"+name+"="+value+"\x00")) {
+			f.t.Fatalf("launch lost the explicit %s environment value", name)
+		}
+	}
+	provider, err := os.FindProcess(providerPID)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	if err := provider.Kill(); err != nil {
+		f.t.Fatal(err)
+	}
+	_ = provider.Release()
+	if status := f.WaitFile(f.status); status != "137" {
+		f.t.Fatalf("compound continuation lost provider failure: status=%s", status)
+	}
+	foreground, group, _, ok = process.SessionTerminalForeground(wrapperPID)
+	if !ok || foreground != group || group <= 0 {
+		f.t.Fatal("shell did not regain the terminal after provider exit")
+	}
+	argv := process.GetCmdline(wrapperPID)
+	if len(argv) == 0 {
+		f.t.Fatal("wrapper disappeared before shell restoration was observed")
+	}
+	evidence := ForegroundShellEvidence{ProviderCommand: filepath.Base(f.sleep), ShellCommand: filepath.Base(argv[0])}
+	if _, err := io.WriteString(f.input, "release\n"); err != nil {
+		f.t.Fatal(err)
+	}
+	_ = f.input.Close()
+	err = f.cmd.Wait()
+	f.waited = true
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 137 {
+		f.t.Fatalf("launch wrapper changed the provider exit status: %v", err)
+	}
+	evidence.Output = f.output.String()
+	if strings.Contains(evidence.Output, "job control turned off") || strings.Contains(evidence.Output, "can't access tty") {
+		f.t.Fatal("launch wrapper could not acquire terminal job control")
+	}
+	return evidence
 }

@@ -16,6 +16,7 @@ import (
 
 	"github.com/Dicklesworthstone/ntm/internal/config"
 	"github.com/Dicklesworthstone/ntm/internal/swarm"
+	"github.com/Dicklesworthstone/ntm/internal/testutil"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
 
@@ -78,7 +79,7 @@ func TestPrepareLaunchCommandPreservesCreationProfile(t *testing.T) {
 		t.Fatalf("preflight used binary=%q profile=%q, want /opt/caam profile-a", gotBinary, gotIdentifier)
 	}
 	if !strings.Contains(command, "shallow-spawn --tool 'claude'") || !strings.Contains(command, "profile-a") ||
-		strings.Contains(command, "profile-b") || !strings.HasSuffix(command, " -- sh -c 'claude --model opus'") {
+		strings.Contains(command, "profile-b") || !strings.HasSuffix(command, " -- sh -c "+tmux.ShellQuote(tmux.ForegroundShellCommand("claude --model opus"))) {
 		t.Fatalf("prepared command did not preserve profile-a: %q", command)
 	}
 }
@@ -104,14 +105,64 @@ func TestPrepareLaunchCommandRunsWholeShellCommandInsideProfile(t *testing.T) {
 	if affinity != LaunchAffinityPreserved {
 		t.Fatalf("affinity = %q, want %q", affinity, LaunchAffinityPreserved)
 	}
-	want := "'caam' shallow-spawn --tool 'codex' 'profile-a' -- sh -c " + tmux.ShellQuote(original)
+	wantInner := tmux.ShellQuote(tmux.ForegroundShellCommand(original))
+	want := "'caam' shallow-spawn --tool 'codex' 'profile-a' -- sh -c " + wantInner
 	if command != want {
 		t.Fatalf("prepared command = %q, want %q", command, want)
 	}
 	// The command must be the single argument of sh -c, so nothing after the
 	// binding's "--" can be parsed by the pane shell as a separate command.
-	if idx := strings.Index(command, " -- sh -c "); idx < 0 || command[idx+len(" -- sh -c "):] != tmux.ShellQuote(original) {
+	if idx := strings.Index(command, " -- sh -c "); idx < 0 || command[idx+len(" -- sh -c "):] != wantInner {
 		t.Fatalf("shell command is not a single quoted sh -c argument: %q", command)
+	}
+}
+
+func TestCAAMLaunchForegroundLifecycle(t *testing.T) {
+	for _, mode := range []string{"fresh", "saved-replay", "legacy-replay"} {
+		t.Run(mode, func(t *testing.T) {
+			terminal := testutil.NewForegroundShellFixture(t)
+			terminal.ExpectedEnvironment["SHALLOW_PROFILE"] = "saved-profile"
+			binary := filepath.Join(t.TempDir(), "caam")
+			const script = `#!/bin/sh
+set -eu
+[ "$1" = shallow-spawn ] && [ "$2" = --tool ] && [ "$3" = codex ] && [ "$4" = saved-profile ] || exit 41
+if [ "$5" = --print-env ]; then exit 0; fi
+[ "$5" = -- ] || exit 42
+export SHALLOW_PROFILE="$4"
+shift 5
+exec "$@"
+`
+			if err := os.WriteFile(binary, []byte(script), 0700); err != nil {
+				t.Fatal(err)
+			}
+			binding := &LaunchBinding{Provider: "cod", Launcher: "caam", Identifier: "saved-profile"}
+			var command string
+			var err error
+			switch mode {
+			case "fresh":
+				command, err = BindLaunchCommand("cod", binary, binding, terminal.Command)
+			case "saved-replay":
+				cfg := config.Default()
+				cfg.Integrations.CAAM.BinaryPath = binary
+				spec := tmux.AgentLaunchSpec{
+					Version: tmux.AgentLaunchSpecVersion, AgentType: tmux.AgentCodex,
+					Command: terminal.Command, CAAMProfile: "saved-profile",
+				}
+				command, err = PrepareAgentLaunchSpec(t.Context(), cfg, spec, terminal.WorkDir, "recovered", 1)
+			case "legacy-replay":
+				command, _, err = PrepareLaunchCommand(t.Context(), "cod", binary, binding, terminal.Command)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := terminal.Start(command); err != nil {
+				t.Fatal(err)
+			}
+			evidence := terminal.AssertLifecycle()
+			if tmux.PaneCommandIsShell(evidence.ProviderCommand) || !tmux.PaneCommandIsShell(evidence.ShellCommand) {
+				t.Fatalf("queued input cannot distinguish live provider from exited wrapper: %+v", evidence)
+			}
+		})
 	}
 }
 
@@ -359,7 +410,7 @@ func TestAgentLaunchSpecReplayPreservesConfiguredCommandAndProfile(t *testing.T)
 		t.Fatal(err)
 	}
 	inside := "AGENT_MAIL_PROJECT=" + tmux.ShellQuote(original.AgentMailProject) + " " + original.Command
-	want := tmux.ShellQuote(caam) + " shallow-spawn --tool 'codex' 'original-profile' -- /bin/sh -c " + tmux.ShellQuote(inside)
+	want := tmux.ShellQuote(caam) + " shallow-spawn --tool 'codex' 'original-profile' -- /bin/sh -c " + tmux.ShellQuote(tmux.ForegroundShellCommand(inside))
 	if prepared != want {
 		t.Fatalf("saved launch settings changed:\n got %s\nwant %s", prepared, want)
 	}

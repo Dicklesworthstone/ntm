@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Dicklesworthstone/ntm/internal/testutil"
 )
 
 func TestValidateLaunchEnvironment(t *testing.T) {
@@ -306,6 +308,75 @@ func TestLaunchEnvironmentPrivateTransport(t *testing.T) {
 	}
 	if err := launch.Close(); err != nil {
 		t.Fatalf("second close is not idempotent: %v", err)
+	}
+}
+
+func TestLaunchEnvironmentForegroundLifecycle(t *testing.T) {
+	terminal := testutil.NewForegroundShellFixture(t)
+	dir := t.TempDir()
+	binary := filepath.Join(dir, "tmux")
+	launcherPath := filepath.Join(dir, "launcher")
+	readyPath := filepath.Join(dir, "submitted")
+	script := `#!/bin/sh
+case "$1" in
+  display-message) printf '[cod]\n' ;;
+  if-shell)
+    [ "$2" = -F ] && [ "$3" = -t ] && [ "$4" = %7 ] || exit 41
+    case "$5" in *'#{==:#{pane_pid},4242}'*) ;; *) exit 42 ;; esac
+    eval "set -- $6"
+    [ "$1" = send-keys ] && [ "$2" = -t ] && [ "$3" = %7 ] || exit 43
+    case "$4" in
+      -l) [ "$5" = -- ] || exit 44; printf '%s' "$6" > ` + ShellQuote(launcherPath) + ` ;;
+      Enter) printf ready > ` + ShellQuote(readyPath) + ` ;;
+      *) exit 45 ;;
+    esac ;;
+  *) exit 46 ;;
+esac
+`
+	if err := os.WriteFile(binary, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	client := NewClient("")
+	client.Binary = binary
+	client.MaxSendDelay = time.Millisecond
+	const secret = "private-foreground-'quoted'-$HOME"
+	terminal.ExpectedEnvironment["API_TOKEN"] = secret
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	launch, err := client.NewLaunchEnvironment(ctx, map[string]string{"API_TOKEN": secret})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = launch.Close() })
+	delivered := make(chan error, 1)
+	go func() {
+		delivered <- launch.SendIfCurrent(ctx, "%7", terminal.Command, true, AgentCodex, 4242)
+	}()
+	terminal.WaitFile(readyPath)
+	launcher := terminal.WaitFile(launcherPath)
+	if !strings.HasPrefix(launcher, "/bin/sh -p ") || strings.Contains(launcher, secret) {
+		t.Fatal("private launch changed its pinned interpreter or exposed environment values")
+	}
+	if err := terminal.Start(launcher); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-delivered:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("private launch did not complete its FIFO handoff")
+	}
+	evidence := terminal.AssertLifecycle()
+	if PaneCommandIsShell(evidence.ProviderCommand) || !PaneCommandIsShell(evidence.ShellCommand) {
+		t.Fatalf("queued input cannot distinguish live provider from exited wrapper: %+v", evidence)
+	}
+	if strings.Contains(evidence.Output, secret) {
+		t.Fatal("private environment appeared in terminal output")
+	}
+	if _, err := os.Stat(launch.directory); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("completed private launch left its handoff behind")
 	}
 }
 

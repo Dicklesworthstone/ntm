@@ -28,6 +28,16 @@ const (
 	launchEnvironmentTimeout  = 10 * time.Second
 )
 
+// ForegroundShellCommand enables job control in NTM-owned noninteractive
+// wrappers when they run in a pane. The provider then owns the foreground
+// process group, so tmux observes it while it runs and observes the shell again
+// after it exits. Keep the original shell program intact: prefixing exec would
+// change assignments, compound commands, and their continuation/exit behavior.
+// Nonterminal callers retain their existing shell behavior and diagnostics.
+func ForegroundShellCommand(command string) string {
+	return "if [ -t 0 ]; then set -m; fi; " + command
+}
+
 // ValidateLaunchEnvironment checks explicit recovery inputs without exposing
 // their values. The portable shell transport accepts single-line UTF-8 values,
 // including an explicitly empty value. Shell interpreter controls are excluded:
@@ -218,7 +228,7 @@ func (launch *LaunchEnvironment) send(ctx context.Context, target, command strin
 		// special variables. Never send assignment diagnostics to the pane.
 		script.WriteString(" 2>/dev/null || exit 1\n")
 	}
-	script.WriteString(command)
+	script.WriteString(ForegroundShellCommand(command))
 	script.WriteString("\n}\n")
 	pipe := launch.pipe
 	launch.mu.Unlock()
