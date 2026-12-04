@@ -2531,6 +2531,11 @@ func (e *Executor) executeAgentDelivery(ctx context.Context, step *Step, workflo
 		if !piEchoSupported {
 			return fail("not_dispatched", errors.New("pi prompt contains Markdown whose rendered echo cannot be attributed safely; simplify the prompt before retrying"))
 		}
+		guardedCtx, guardErr := e.guardAgentDelivery(ctx, pane, agentType, endpoint)
+		if guardErr != nil {
+			return fail("not_dispatched", guardErr)
+		}
+		ctx = guardedCtx
 		if err := e.tmuxClient().PrepareDelivery(ctx, pane, agentType); err != nil {
 			return fail("not_dispatched", err)
 		}
@@ -2592,7 +2597,7 @@ func (e *Executor) executeAgentDelivery(ctx context.Context, step *Step, workflo
 		if e.stopBeforeDispatch(ctx, &result) {
 			return result
 		}
-		if err := e.tmuxClient().PasteKeys(paneID, prompt, true); err != nil {
+		if err := e.pasteAgentPrompt(ctx, paneID, prompt); err != nil {
 			return fail("send", fmt.Errorf("failed to send prompt; delivery outcome is unknown: %w", err))
 		}
 		if err := e.confirmSubmission(ctx, paneID, prompt, agentType); err != nil {
@@ -2714,6 +2719,52 @@ func (e *Executor) agentDeliveryEndpoint() string {
 		return client.Endpoint()
 	}
 	return "local"
+}
+
+// Keep the original agent identity through composer preparation, prompt input,
+// and submission rescue. A successful readiness probe cannot authorize later
+// keystrokes in a replacement process or on a different tmux server.
+func (e *Executor) guardAgentDelivery(ctx context.Context, pane tmux.Pane, agentType, endpoint string) (context.Context, error) {
+	planned := tmux.AgentType(agentType).Canonical()
+	observed := pane.Type.Canonical()
+	if !planned.IsRegisteredAgent() {
+		planned = observed
+	}
+	if !planned.IsRegisteredAgent() {
+		return ctx, nil
+	}
+	if (observed.IsRegisteredAgent() && observed != planned) ||
+		(pane.RecordedType != "" && pane.RecordedType.Canonical() != planned) {
+		return ctx, fmt.Errorf("agent pane %s ownership changed before delivery: %w", pane.ID, tmux.ErrPaneIdentityChanged)
+	}
+	// Losing a self-authored title must not downgrade an already selected
+	// agent delivery into unguarded user-pane input.
+	pane.Type = planned
+	ctx = tmux.WithObservedPaneAgentType(ctx, pane)
+	return tmux.WithPaneMutationGuard(ctx, pane.ID, pane.PID, func(ctx context.Context) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if e.agentDeliveryEndpoint() != endpoint {
+			return fmt.Errorf("tmux endpoint changed from %q before pane input; refusing to redirect delivery", endpoint)
+		}
+		return nil
+	})
+}
+
+// Both workflow and shorthand delivery use the context-aware production
+// transport so cancellation and the pane guard reach paste and Enter. Injected
+// transports without that port retain their deterministic in-memory behavior.
+func (e *Executor) pasteAgentPrompt(ctx context.Context, paneID, prompt string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if client, ok := e.tmuxClient().(interface {
+		PasteKeysContext(context.Context, string, string, bool) error
+	}); ok {
+		return client.PasteKeysContext(ctx, paneID, prompt, true)
+	}
+	return e.tmuxClient().PasteKeys(paneID, prompt, true)
 }
 
 func (e *Executor) agentDeliveryPane(ctx context.Context, paneID string, expectedPID int, endpoint string) (tmux.Pane, error) {

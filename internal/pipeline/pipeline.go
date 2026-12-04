@@ -95,6 +95,10 @@ func (e *Executor) executeAdHocStage(ctx context.Context, stage Stage, paneID, p
 	if normalizeAgentType(string(pane.Type)) != agentType || pane.IsServicePane() {
 		return record, fmt.Errorf("selected pane %s no longer matches stage agent %s", paneID, stage.AgentType)
 	}
+	ctx, err = e.guardAgentDelivery(ctx, pane, agentType, record.Endpoint)
+	if err != nil {
+		return record, fmt.Errorf("stage not dispatched: %w", err)
+	}
 	if err := e.tmuxClient().PrepareDelivery(ctx, pane, agentType); err != nil {
 		return record, fmt.Errorf("stage not dispatched: %w", err)
 	}
@@ -138,13 +142,7 @@ func (e *Executor) executeAdHocStage(ctx context.Context, stage Stage, paneID, p
 	if err := ctx.Err(); err != nil {
 		return record, err
 	}
-	if client, ok := e.tmuxClient().(interface {
-		PasteKeysContext(context.Context, string, string, bool) error
-	}); ok {
-		err = client.PasteKeysContext(ctx, paneID, prompt, true)
-	} else {
-		err = e.tmuxClient().PasteKeys(paneID, prompt, true)
-	}
+	err = e.pasteAgentPrompt(ctx, paneID, prompt)
 	if err != nil {
 		return record, fmt.Errorf("sending stage prompt; inspect pane before retrying: %w", err)
 	}
@@ -199,8 +197,8 @@ func (e *Executor) executeAdHocStage(ctx context.Context, stage Stage, paneID, p
 	return record, ctx.Err()
 }
 
-// Shorthand stages must pass their deadline through the actual paste, not only
-// the surrounding preflight. Older injected TmuxClients still use PasteKeys.
+// The same guarded context must reach the actual paste and Enter, not only the
+// surrounding readiness probes and response capture.
 func (realTmuxClient) PasteKeysContext(ctx context.Context, target, content string, enter bool) error {
 	return tmux.DefaultClient.PasteKeysContext(ctx, target, content, enter)
 }

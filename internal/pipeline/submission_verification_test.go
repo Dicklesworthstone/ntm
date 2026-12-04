@@ -93,11 +93,28 @@ func sharedReadinessExecutor(t *testing.T, command, capture string) (*Executor, 
 	}
 	binary := filepath.Join(root, "tmux")
 	if err := os.WriteFile(binary, []byte(`#!/bin/sh
+printf '%s\n' "$*" >> "$NTM_PIPELINE_READY_UNEXPECTED.queued"
+if [ "$1" = if-shell ]; then
+  if [ -f "$NTM_PIPELINE_READY_UNEXPECTED.changed" ]; then
+    printf 'ntm_pane_identity_changed\n'
+    exit 0
+  fi
+  eval "set -- $6"
+fi
 case " $* " in
   " display-message -p -t %1 [#{@ntm_rotation_token}] ") printf '[]\n' ;;
+  " display-message -p -t %1 [#{@ntm_agent_type}] ") printf '[cod]\n' ;;
   *" list-panes "*)
     printf '%%1_NTM_SEP_1_NTM_SEP_preflight-pipeline__cod_1_NTM_SEP_codex_NTM_SEP_100_NTM_SEP_30_NTM_SEP_1_NTM_SEP_3131_NTM_SEP_0_NTM_SEP_cod_NTM_SEP__NTM_SEP__NTM_SEP_0_NTM_SEP_[]\n' ;;
   *" capture-pane "*) cat "$NTM_PIPELINE_READY_SCREEN" ;;
+  *" load-buffer "*) cat >/dev/null ;;
+  *" delete-buffer "*) ;;
+  *" paste-buffer "*|*" send-keys "*)
+    printf '%s\n' "$*" >> "$NTM_PIPELINE_READY_UNEXPECTED.inputs"
+    if [ "${NTM_PIPELINE_REPLACE_AFTER_INPUT:-}" = 1 ]; then
+      : > "$NTM_PIPELINE_READY_UNEXPECTED.changed"
+    fi
+    ;;
   *) printf '%s\n' "$*" >> "$NTM_PIPELINE_READY_UNEXPECTED"; exit 64 ;;
 esac
 `), 0700); err != nil {
@@ -106,6 +123,7 @@ esac
 	t.Setenv("NTM_TMUX_BINARY", binary)
 	t.Setenv("NTM_PIPELINE_READY_SCREEN", screen)
 	t.Setenv("NTM_PIPELINE_READY_UNEXPECTED", unexpected)
+	t.Setenv("NTM_PIPELINE_REPLACE_AFTER_INPUT", "")
 	oldClient := tmux.DefaultClient
 	tmux.DefaultClient = tmux.NewClient("")
 	t.Cleanup(func() { tmux.DefaultClient = oldClient })
@@ -118,6 +136,214 @@ esac
 	executor := NewExecutor(cfg)
 	executor.SetTmuxClient(client)
 	return executor, client, screen, unexpected
+}
+
+// Use the production transport and verifier after deterministic observation,
+// so these tests cross the actual tmux command-queue boundary. The fake server
+// can reject the second queued mutation after accepting the prompt bytes.
+type guardedPipelineDeliveryClient struct {
+	*sharedReadinessTmuxClient
+	beforePaste  func() error
+	beforeVerify func() error
+	observedType tmux.AgentType
+	legacyPastes int
+	pastes       int
+}
+
+func (c *guardedPipelineDeliveryClient) GetPanesContext(ctx context.Context, session string) ([]tmux.Pane, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	panes, err := c.GetPanes(session)
+	if c.observedType != "" {
+		for i := range panes {
+			panes[i].Type, panes[i].RecordedType = c.observedType, ""
+		}
+	}
+	return panes, err
+}
+
+func (c *guardedPipelineDeliveryClient) PasteKeys(string, string, bool) error {
+	c.legacyPastes++
+	return errors.New("pipeline used transport without its guarded context")
+}
+
+func (c *guardedPipelineDeliveryClient) PasteKeysContext(ctx context.Context, target, content string, enter bool) error {
+	c.pastes++
+	if c.beforePaste != nil {
+		if err := c.beforePaste(); err != nil {
+			return err
+		}
+	}
+	return (realTmuxClient{}).PasteKeysContext(ctx, target, content, enter)
+}
+
+func (c *guardedPipelineDeliveryClient) VerifySubmission(ctx context.Context, target, message, agentType string, width int) error {
+	if c.beforeVerify != nil {
+		if err := c.beforeVerify(); err != nil {
+			return err
+		}
+	}
+	return (realTmuxClient{}).VerifySubmission(ctx, target, message, agentType, width)
+}
+
+func TestPipelineDeliveryFencesInputAndRetainsUncertainReceipt(t *testing.T) {
+	for _, surface := range []string{"prompt", "template", "shorthand"} {
+		for _, phase := range []string{"before paste", "after paste", "rescue", "endpoint changed", "endpoint changed during rescue", "cancelled"} {
+			t.Run(surface+"/"+phase, func(t *testing.T) {
+				executor, client, screen, logPath := sharedReadinessExecutor(t, "codex", readyPipelineComposer)
+				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+				defer cancel()
+				transport := &guardedPipelineDeliveryClient{sharedReadinessTmuxClient: client}
+				executor.SetTmuxClient(transport)
+				const prompt = "Review the recovery path"
+				markReplaced := func() error {
+					return os.WriteFile(logPath+".changed", []byte("replacement"), 0600)
+				}
+				wantInputs := 0
+				switch phase {
+				case "before paste":
+					transport.beforePaste = markReplaced
+				case "after paste":
+					t.Setenv("NTM_PIPELINE_REPLACE_AFTER_INPUT", "1")
+					wantInputs = 1
+				case "rescue", "endpoint changed during rescue":
+					transport.beforeVerify = func() error {
+						if err := os.WriteFile(screen, []byte("› "+prompt+"\n47% context left\n"), 0600); err != nil {
+							return err
+						}
+						if phase == "endpoint changed during rescue" {
+							client.endpoint = "ssh:replacement"
+							return nil
+						}
+						return markReplaced()
+					}
+					wantInputs = 2 // Prompt and initial Enter, before the replacement.
+				case "endpoint changed":
+					transport.beforePaste = func() error { client.endpoint = "ssh:replacement"; return nil }
+				case "cancelled":
+					transport.beforePaste = func() error { cancel(); return nil }
+				}
+
+				var err error
+				var workflow *Workflow
+				var state *ExecutionState
+				if surface == "shorthand" {
+					_, err = executor.executeAdHocStage(ctx, Stage{AgentType: "cod", Prompt: prompt}, "%1", "", AgentDeliveryState{})
+				} else {
+					step := Step{ID: "work", Pane: PaneSpec{Index: 1}, Prompt: prompt, Wait: WaitNone}
+					if surface == "template" {
+						step.Template = filepath.Join(executor.config.ProjectDir, "instructions.md")
+						if err := os.WriteFile(step.Template, []byte(prompt), 0600); err != nil {
+							t.Fatal(err)
+						}
+						step.Prompt = ""
+					}
+					workflow = singleStepWorkflow("guarded-delivery", step)
+					state, err = executor.Run(ctx, workflow, nil, nil)
+				}
+				if err == nil || transport.legacyPastes != 0 {
+					t.Fatalf("unsafe delivery succeeded or lost context: error=%v legacy_pastes=%d", err, transport.legacyPastes)
+				}
+				if surface != "shorthand" {
+					if state == nil || state.Status == StatusCompleted {
+						t.Fatalf("unsafe workflow was accepted: state=%+v error=%v", state, err)
+					}
+					prior, loadErr := LoadState(executor.config.ProjectDir, state.RunID)
+					if loadErr != nil || prior.AgentDeliveries["work"].Status != agentDeliverySending {
+						t.Fatalf("uncertain receipt was lost: state=%+v error=%v", prior, loadErr)
+					}
+					resumed := NewExecutor(executor.config)
+					resumed.SetTmuxClient(transport)
+					state, err = resumed.Resume(t.Context(), workflow, prior, nil)
+					if err == nil || state == nil || state.Status == StatusCompleted {
+						t.Fatalf("ordinary resume retried uncertain delivery: state=%+v error=%v", state, err)
+					}
+				}
+				if transport.pastes != 1 {
+					t.Fatalf("prompt transport attempted %d times, want exactly one; ordinary resume must not replay", transport.pastes)
+				}
+				inputs, readErr := os.ReadFile(logPath + ".inputs")
+				if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+					t.Fatal(readErr)
+				}
+				var inputCount int
+				for _, line := range strings.Split(strings.TrimSpace(string(inputs)), "\n") {
+					if line != "" {
+						inputCount++
+					}
+				}
+				if inputCount != wantInputs {
+					t.Fatalf("input operations=%d, want %d; replacement received input or prompt was replayed:\n%s", inputCount, wantInputs, inputs)
+				}
+				queued, readErr := os.ReadFile(logPath + ".queued")
+				if readErr != nil {
+					t.Fatal(readErr)
+				}
+				for _, line := range strings.Split(string(queued), "\n") {
+					if strings.HasPrefix(line, "send-keys ") || strings.HasPrefix(line, "paste-buffer ") {
+						t.Fatalf("input bypassed the pane guard: %s", line)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestPipelineDeliveryRetainsPlannedAgentGuard(t *testing.T) {
+	for _, observedType := range []tmux.AgentType{tmux.AgentUnknown, tmux.AgentUser} {
+		t.Run(string(observedType), func(t *testing.T) {
+			executor, client, _, logPath := sharedReadinessExecutor(t, "codex", readyPipelineComposer)
+			transport := &guardedPipelineDeliveryClient{
+				sharedReadinessTmuxClient: client,
+				observedType:              observedType,
+				beforePaste: func() error {
+					return os.WriteFile(logPath+".changed", []byte("replacement"), 0600)
+				},
+			}
+			executor.SetTmuxClient(transport)
+			workflow := singleStepWorkflow("retained-agent-guard", Step{ID: "work", Pane: PaneSpec{Index: 1}, Prompt: "Keep this agent's ownership", Wait: WaitNone})
+			state, err := executor.Run(t.Context(), workflow, nil, nil)
+			if err == nil || state == nil || state.Status == StatusCompleted || transport.pastes != 1 || transport.legacyPastes != 0 {
+				t.Fatalf("lost title downgraded the selected agent guard: state=%+v error=%v pastes=%d legacy_pastes=%d", state, err, transport.pastes, transport.legacyPastes)
+			}
+			prior, err := LoadState(executor.config.ProjectDir, state.RunID)
+			if err != nil || prior.AgentDeliveries["work"].Status != agentDeliverySending {
+				t.Fatalf("failed guarded delivery lost its uncertain receipt: state=%+v error=%v", prior, err)
+			}
+			if inputs, err := os.ReadFile(logPath + ".inputs"); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("replacement received input after title changed: %s, %v", inputs, err)
+			}
+		})
+	}
+}
+
+func TestPipelineDeliveryRejectsConflictingGuardWithoutPanic(t *testing.T) {
+	executor, client, _, unexpected := sharedReadinessExecutor(t, "codex", readyPipelineComposer)
+	ctx, err := tmux.WithPaneMutationGuard(t.Context(), "%99", 9999)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workflow := singleStepWorkflow("conflicting-delivery", Step{ID: "work", Pane: PaneSpec{Index: 1}, Prompt: "Never redirect this", Wait: WaitNone})
+	state, err := executor.Run(ctx, workflow, nil, nil)
+	if err == nil || state == nil || state.Status != StatusFailed {
+		t.Fatalf("conflicting input guard was accepted: state=%+v error=%v", state, err)
+	}
+	result := state.Steps["work"]
+	if result.Error == nil || result.Error.Type != "not_dispatched" || !strings.Contains(result.Error.Message, "cannot replace an existing pane binding") {
+		t.Fatalf("guard refusal lost its diagnostic: %+v", result)
+	}
+	prior, err := LoadState(executor.config.ProjectDir, state.RunID)
+	if err != nil || prior.AgentDeliveries["work"].Status != agentDeliveryNotSent {
+		t.Fatalf("pre-transport refusal lost its non-delivery receipt: state=%+v error=%v", prior, err)
+	}
+	history, err := client.PasteHistory("%1")
+	if err != nil || len(history) != 0 || len(client.VerificationHistory()) != 0 {
+		t.Fatalf("conflicting guard sent or verified input: history=%+v error=%v", history, err)
+	}
+	if calls, err := os.ReadFile(unexpected + ".inputs"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("conflicting guard actuated tmux: %s, %v", calls, err)
+	}
 }
 
 func TestAgentDeliveryPreflightRefusalCanResume(t *testing.T) {
