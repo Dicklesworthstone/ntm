@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"sort"
 	"strconv"
 	"time"
@@ -94,18 +93,37 @@ func (m *UnifiedMessenger) isAgentMailAvailable(ctx context.Context, operation s
 	return available, nil
 }
 
-// Inbox fetches messages from both channels and merges them sorted by timestamp descending
+func (m *UnifiedMessenger) agentMailUnavailableError() error {
+	if diagnostic, ok := m.amClient.(interface{ LastAvailabilityError() error }); ok {
+		if err := diagnostic.LastAvailabilityError(); err != nil {
+			return fmt.Errorf("%w: %w", ErrServerUnavailable, err)
+		}
+	}
+	return ErrServerUnavailable
+}
+
+// Inbox fetches messages from configured channels and sorts them newest first.
+// A failed channel makes the result incomplete: return its error alongside any
+// messages from healthy channels so callers never mistake an outage for an
+// empty inbox. A successful empty inbox is always an empty, non-nil slice.
 func (m *UnifiedMessenger) Inbox(ctx context.Context) ([]UnifiedMessage, error) {
+	unified := make([]UnifiedMessage, 0)
 	if err := requireUnifiedContext(ctx, "read unified inbox"); err != nil {
-		return nil, err
+		return unified, err
 	}
 
-	var unified []UnifiedMessage
+	var failures []error
+	if m.amClient == nil && m.bdClient == nil {
+		return unified, errors.New("no message channels configured")
+	}
 
 	// Fetch from Agent Mail
 	amAvailable, err := m.isAgentMailAvailable(ctx, "check agent mail availability")
 	if err != nil {
-		return nil, err
+		return unified, err
+	}
+	if m.amClient != nil && !amAvailable {
+		failures = append(failures, fmt.Errorf("fetch agent mail inbox: %w", m.agentMailUnavailableError()))
 	}
 	if amAvailable {
 		opts := FetchInboxOptions{
@@ -116,10 +134,10 @@ func (m *UnifiedMessenger) Inbox(ctx context.Context) ([]UnifiedMessage, error) 
 		}
 		inbox, err := m.amClient.FetchInbox(ctx, opts)
 		if cancellationErr := unifiedCancellationError(ctx, err, "fetch agent mail inbox"); cancellationErr != nil {
-			return nil, cancellationErr
+			return unified, cancellationErr
 		}
 		if err != nil {
-			slog.Warn("agent mail inbox fetch failed", "error", err)
+			failures = append(failures, fmt.Errorf("fetch agent mail inbox: %w", err))
 		} else {
 			for _, msg := range inbox {
 				unified = append(unified, UnifiedMessage{
@@ -138,11 +156,11 @@ func (m *UnifiedMessenger) Inbox(ctx context.Context) ([]UnifiedMessage, error) 
 	if m.bdClient != nil {
 		bdInbox, err := m.bdClient.Inbox(ctx, false, false)
 		if cancellationErr := unifiedCancellationError(ctx, err, "fetch bd inbox"); cancellationErr != nil {
-			return nil, cancellationErr
+			failures = append(failures, cancellationErr)
+		} else if err != nil {
+			failures = append(failures, fmt.Errorf("fetch bd inbox: %w", err))
 		}
-		if err != nil {
-			slog.Warn("bd inbox fetch failed", "error", err)
-		} else {
+		if err == nil && ctx.Err() == nil {
 			for _, msg := range bdInbox {
 				unified = append(unified, UnifiedMessage{
 					ID:        fmt.Sprintf("bd-%s", msg.ID),
@@ -161,7 +179,7 @@ func (m *UnifiedMessenger) Inbox(ctx context.Context) ([]UnifiedMessage, error) 
 		return unified[i].Timestamp.After(unified[j].Timestamp)
 	})
 
-	return unified, nil
+	return unified, errors.Join(failures...)
 }
 
 // Send sends a message via the preferred channel: Agent Mail when available,
@@ -195,6 +213,7 @@ func (m *UnifiedMessenger) Send(ctx context.Context, to, subject, body string) e
 		// fails, surface the error instead of falling back to BD — a silent
 		// fallback would mask Agent Mail outages and split conversations
 		// across channels. BD is used only when AM is unavailable.
+		return fmt.Errorf("send agent mail message: %w", err)
 	}
 
 	if m.bdClient != nil {
@@ -205,6 +224,9 @@ func (m *UnifiedMessenger) Send(ctx context.Context, to, subject, body string) e
 		return err
 	}
 
+	if m.amClient != nil {
+		return m.agentMailUnavailableError()
+	}
 	return fmt.Errorf("no message channels available")
 }
 
@@ -242,23 +264,29 @@ func (m *UnifiedMessenger) Read(ctx context.Context, id string) (*UnifiedMessage
 			}
 
 			if found != nil {
-				// Mark as read
-				_, markErr := m.amClient.MarkMessageRead(ctx, m.projectKey, m.agentName, msgID)
-				if cancellationErr := unifiedCancellationError(ctx, markErr, "mark agent mail message read"); cancellationErr != nil {
-					return nil, cancellationErr
-				}
-				return &UnifiedMessage{
+				message := &UnifiedMessage{
 					ID:        id,
 					Channel:   "agentmail",
 					From:      found.From,
 					Subject:   found.Subject,
 					Body:      found.BodyMD,
 					Timestamp: found.CreatedTS.Time,
-				}, nil
+				}
+				// Reading content and recording its read receipt are separate
+				// outcomes. Keep the content useful, but do not claim the command
+				// completed when the receipt mutation failed.
+				_, markErr := m.amClient.MarkMessageRead(ctx, m.projectKey, m.agentName, msgID)
+				if cancellationErr := unifiedCancellationError(ctx, markErr, "mark agent mail message read"); cancellationErr != nil {
+					return message, cancellationErr
+				}
+				if markErr != nil {
+					return message, fmt.Errorf("mark agent mail message read: %w", markErr)
+				}
+				return message, nil
 			}
 			return nil, fmt.Errorf("message not found: %s", id)
 		}
-		return nil, fmt.Errorf("agent mail not available or not configured")
+		return nil, m.agentMailUnavailableError()
 
 	case "bd":
 		if m.bdClient != nil {
@@ -314,7 +342,7 @@ func (m *UnifiedMessenger) Ack(ctx context.Context, id string) error {
 			}
 			return err
 		}
-		return fmt.Errorf("agent mail not available")
+		return m.agentMailUnavailableError()
 
 	case "bd":
 		if m.bdClient != nil {

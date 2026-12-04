@@ -11,6 +11,7 @@ import (
 
 type fakeAMClient struct {
 	available           bool
+	availabilityErr     error
 	availabilityCalls   int
 	availabilityStarted chan struct{}
 	inboxResponses      [][]InboxMessage
@@ -42,6 +43,8 @@ func (f *fakeAMClient) IsAvailableContext(ctx context.Context) bool {
 	}
 	return f.available
 }
+
+func (f *fakeAMClient) LastAvailabilityError() error { return f.availabilityErr }
 
 func (f *fakeAMClient) GetMessage(ctx context.Context, projectKey string, messageID int) (*Message, error) {
 	f.getMessageCalls = append(f.getMessageCalls, messageID)
@@ -199,6 +202,90 @@ func TestUnifiedMessengerInbox_MergesAndSorts(t *testing.T) {
 	}
 }
 
+func TestUnifiedMessengerInboxDistinguishesEmptyUnavailableAndPartialResults(t *testing.T) {
+	amErr := errors.New("agent mail inbox rejected the identity")
+	bdErr := errors.New("bd inbox query failed")
+	healthErr := errors.New("mail health endpoint refused the credential")
+	message := InboxMessage{ID: 42, From: "BlueLake", Subject: "Keep this message", CreatedTS: FlexTime{time.Now()}}
+	tests := []struct {
+		name         string
+		am           *fakeAMClient
+		bd           *fakeBDClient
+		wantIDs      []string
+		wantErrors   []error
+		wantErrorMsg string
+	}{
+		{name: "confirmed empty inbox", am: &fakeAMClient{available: true}},
+		{name: "no configured channels", wantErrorMsg: "no message channels configured"},
+		{name: "unavailable agent mail", am: &fakeAMClient{availabilityErr: healthErr}, wantErrors: []error{ErrServerUnavailable, healthErr}},
+		{name: "failed agent mail query", am: &fakeAMClient{available: true, inboxErrors: []error{amErr}}, wantErrors: []error{amErr}},
+		{
+			name:    "healthy bd messages survive failed agent mail",
+			am:      &fakeAMClient{available: true, inboxErrors: []error{amErr}},
+			bd:      &fakeBDClient{inbox: []bd.Message{{ID: "kept", Body: "Still available"}}},
+			wantIDs: []string{"bd-kept"}, wantErrors: []error{amErr},
+		},
+		{
+			name:    "healthy bd messages survive unavailable agent mail",
+			am:      &fakeAMClient{availabilityErr: healthErr},
+			bd:      &fakeBDClient{inbox: []bd.Message{{ID: "kept", Body: "Still available"}}},
+			wantIDs: []string{"bd-kept"}, wantErrors: []error{ErrServerUnavailable, healthErr},
+		},
+		{
+			name:    "healthy agent mail messages survive failed bd",
+			am:      &fakeAMClient{available: true, inboxResponses: [][]InboxMessage{{message}}},
+			bd:      &fakeBDClient{inboxErr: bdErr},
+			wantIDs: []string{"am-42"}, wantErrors: []error{bdErr},
+		},
+		{
+			name:    "healthy agent mail messages survive bd cancellation",
+			am:      &fakeAMClient{available: true, inboxResponses: [][]InboxMessage{{message}}},
+			bd:      &fakeBDClient{inboxErr: context.Canceled},
+			wantIDs: []string{"am-42"}, wantErrors: []error{context.Canceled},
+		},
+		{
+			name:       "both channel errors remain inspectable",
+			am:         &fakeAMClient{available: true, inboxErrors: []error{amErr}},
+			bd:         &fakeBDClient{inboxErr: bdErr},
+			wantErrors: []error{amErr, bdErr},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			messenger := &UnifiedMessenger{projectKey: "proj", agentName: "agent"}
+			if tt.am != nil {
+				messenger.amClient = tt.am
+			}
+			if tt.bd != nil {
+				messenger.bdClient = tt.bd
+			}
+			messages, err := messenger.Inbox(context.Background())
+			if len(tt.wantErrors) == 0 && tt.wantErrorMsg == "" && err != nil {
+				t.Fatalf("Inbox() error = %v, want success", err)
+			}
+			if tt.wantErrorMsg != "" && (err == nil || err.Error() != tt.wantErrorMsg) {
+				t.Fatalf("Inbox() error = %v, want %q", err, tt.wantErrorMsg)
+			}
+			for _, cause := range tt.wantErrors {
+				if !errors.Is(err, cause) {
+					t.Errorf("Inbox() error = %v, want wrapped %v", err, cause)
+				}
+			}
+			if messages == nil {
+				t.Fatal("Inbox() returned nil messages, which encodes as null")
+			}
+			if len(messages) != len(tt.wantIDs) {
+				t.Fatalf("Inbox() messages = %+v, want IDs %v", messages, tt.wantIDs)
+			}
+			for i, id := range tt.wantIDs {
+				if messages[i].ID != id {
+					t.Errorf("message %d ID = %q, want %q", i, messages[i].ID, id)
+				}
+			}
+		})
+	}
+}
+
 func TestUnifiedMessengerSend_PrefersAgentMail(t *testing.T) {
 	am := &fakeAMClient{available: true}
 	bdClient := &fakeBDClient{}
@@ -305,22 +392,79 @@ func TestUnifiedMessengerAck_BD(t *testing.T) {
 	}
 }
 
-func TestUnifiedMessengerSend_FallsBackToBDWhenAgentMailFails(t *testing.T) {
-	am := &fakeAMClient{available: true, sendErr: errors.New("send failed")}
-	bdClient := &fakeBDClient{}
-
-	unified := &UnifiedMessenger{
-		amClient:   am,
-		bdClient:   bdClient,
-		projectKey: "proj",
-		agentName:  "agent",
+func TestUnifiedMessengerSendDoesNotReplayFailedAgentMailThroughAnotherChannel(t *testing.T) {
+	for _, withBD := range []bool{false, true} {
+		name := "agent mail only"
+		if withBD {
+			name = "alternate channel configured"
+		}
+		t.Run(name, func(t *testing.T) {
+			// A response failure does not prove that the server did not deliver
+			// the message. Sending again through BD could duplicate the work.
+			sendErr := errors.New("connection lost after delivery")
+			am := &fakeAMClient{available: true, sendErr: sendErr}
+			bdClient := &fakeBDClient{}
+			messenger := &UnifiedMessenger{amClient: am, projectKey: "proj", agentName: "agent"}
+			if withBD {
+				messenger.bdClient = bdClient
+			}
+			err := messenger.Send(context.Background(), "target", "subject", "body")
+			if !errors.Is(err, sendErr) {
+				t.Fatalf("Send() error = %v, want wrapped %v", err, sendErr)
+			}
+			if len(am.sendCalls) != 1 || len(bdClient.sendCalls) != 0 {
+				t.Fatalf("Send() calls: agent mail=%d bd=%d, want 1 and 0", len(am.sendCalls), len(bdClient.sendCalls))
+			}
+		})
 	}
+}
 
-	if err := unified.Send(context.Background(), "target", "subject", "body"); err != nil {
-		t.Fatalf("Send() error: %v", err)
+func TestUnifiedMessengerReadPreservesContentAndReadReceiptFailure(t *testing.T) {
+	for _, cause := range []error{ErrUnauthorized, context.Canceled, context.DeadlineExceeded} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			am := &fakeAMClient{
+				available: true,
+				markErr:   cause,
+				inboxResponses: [][]InboxMessage{{
+					{ID: 42, From: "BlueLake", Subject: "Recovery instructions", BodyMD: "Keep the checkpoint"},
+				}},
+			}
+			messenger := &UnifiedMessenger{amClient: am, projectKey: "proj", agentName: "agent"}
+			message, err := messenger.Read(context.Background(), "am-42")
+			if !errors.Is(err, cause) {
+				t.Fatalf("Read() error = %v, want wrapped %v", err, cause)
+			}
+			if message == nil || message.ID != "am-42" || message.Body != "Keep the checkpoint" {
+				t.Fatalf("Read() lost successfully fetched content: %+v", message)
+			}
+			if len(am.getMessageCalls) != 1 || len(am.readCalls) != 1 || am.fetchCalls != 0 {
+				t.Fatalf("Read() retried or fetched unrelated messages: %+v", am)
+			}
+		})
 	}
-	if len(bdClient.sendCalls) != 1 {
-		t.Fatalf("expected BD send called on agent mail error, got %d", len(bdClient.sendCalls))
+}
+
+func TestUnifiedMessengerUnavailableOperationsPreserveDiagnostic(t *testing.T) {
+	tests := []struct {
+		name string
+		call func(*UnifiedMessenger) error
+	}{
+		{name: "send", call: func(m *UnifiedMessenger) error { return m.Send(context.Background(), "target", "subject", "body") }},
+		{name: "read", call: func(m *UnifiedMessenger) error { _, err := m.Read(context.Background(), "am-42"); return err }},
+		{name: "ack", call: func(m *UnifiedMessenger) error { return m.Ack(context.Background(), "am-42") }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cause := errors.New("health endpoint failed")
+			am := &fakeAMClient{availabilityErr: cause}
+			err := tt.call(&UnifiedMessenger{amClient: am})
+			if !errors.Is(err, ErrServerUnavailable) || !errors.Is(err, cause) {
+				t.Fatalf("%s error = %v, want unavailable with diagnostic", tt.name, err)
+			}
+			if len(am.sendCalls)+len(am.getMessageCalls)+len(am.readCalls)+len(am.ackCalls) != 0 {
+				t.Fatalf("operation was attempted while unavailable: %+v", am)
+			}
+		})
 	}
 }
 
@@ -572,9 +716,12 @@ func TestUnifiedMessengerInbox_PreservesFetchCancellation(t *testing.T) {
 	bdClient := &fakeBDClient{}
 	messenger := &UnifiedMessenger{amClient: am, bdClient: bdClient}
 
-	_, err := messenger.Inbox(context.Background())
+	messages, err := messenger.Inbox(context.Background())
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("Inbox() error = %v, want context.Canceled", err)
+	}
+	if messages == nil || len(messages) != 0 {
+		t.Fatalf("Inbox() messages = %+v, want a non-nil empty array on cancellation", messages)
 	}
 	if bdClient.inboxCalls != 0 {
 		t.Fatalf("BD fallback called after canceled inbox fetch: %d", bdClient.inboxCalls)

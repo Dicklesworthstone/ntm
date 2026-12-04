@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -42,13 +43,19 @@ func newMessageInboxCmd() *cobra.Command {
 			amClient := newAgentMailClient(projectDir)
 			unified := agentmail.NewUnifiedMessenger(amClient, nil, projectDir, agentName)
 
-			msgs, err := unified.Inbox(cmd.Context())
-			if err != nil {
-				return err
-			}
-
+			msgs, inboxErr := unified.Inbox(cmd.Context())
 			if IsJSONOutput() {
-				return output.PrintJSON(msgs)
+				if inboxErr != nil {
+					writeErr := output.WriteJSON(cmd.OutOrStdout(), map[string]any{
+						"success": false, "timestamp": output.Timestamp(),
+						"error": inboxErr.Error(), "messages": msgs,
+					}, true)
+					return errors.Join(errJSONFailure, inboxErr, writeErr)
+				}
+				return output.WriteJSON(cmd.OutOrStdout(), msgs, true)
+			}
+			if inboxErr != nil && len(msgs) == 0 {
+				return inboxErr
 			}
 
 			t := output.NewTable(cmd.OutOrStdout(), "ID", "Channel", "From", "Subject", "Time")
@@ -56,7 +63,7 @@ func newMessageInboxCmd() *cobra.Command {
 				t.AddRow(m.ID, m.Channel, m.From, m.Subject, m.Timestamp.Format(time.Kitchen))
 			}
 			t.Render()
-			return nil
+			return inboxErr
 		},
 	}
 }
@@ -104,30 +111,38 @@ This marks the message as read.`,
 			amClient := newAgentMailClient(projectDir)
 			unified := agentmail.NewUnifiedMessenger(amClient, nil, projectDir, agentName)
 
-			msg, err := unified.Read(cmd.Context(), id)
-			if err != nil {
-				return err
+			msg, readErr := unified.Read(cmd.Context(), id)
+			if msg == nil {
+				return readErr
 			}
 
 			if IsJSONOutput() {
-				return output.PrintJSON(msg)
+				if readErr != nil {
+					writeErr := output.WriteJSON(cmd.OutOrStdout(), map[string]any{
+						"success": false, "timestamp": output.Timestamp(),
+						"error": readErr.Error(), "message": msg,
+					}, true)
+					return errors.Join(errJSONFailure, readErr, writeErr)
+				}
+				return output.WriteJSON(cmd.OutOrStdout(), msg, true)
 			}
 
-			fmt.Printf("ID:      %s\n", msg.ID)
-			fmt.Printf("Channel: %s\n", msg.Channel)
+			w := cmd.OutOrStdout()
+			fmt.Fprintf(w, "ID:      %s\n", msg.ID)
+			fmt.Fprintf(w, "Channel: %s\n", msg.Channel)
 			if msg.From != "" {
-				fmt.Printf("From:    %s\n", msg.From)
+				fmt.Fprintf(w, "From:    %s\n", msg.From)
 			}
 			if msg.Subject != "" {
-				fmt.Printf("Subject: %s\n", msg.Subject)
+				fmt.Fprintf(w, "Subject: %s\n", msg.Subject)
 			}
 			if !msg.Timestamp.IsZero() {
-				fmt.Printf("Time:    %s\n", msg.Timestamp.Format(time.RFC3339))
+				fmt.Fprintf(w, "Time:    %s\n", msg.Timestamp.Format(time.RFC3339))
 			}
 			if msg.Body != "" {
-				fmt.Printf("\n%s\n", msg.Body)
+				fmt.Fprintf(w, "\n%s\n", msg.Body)
 			}
-			return nil
+			return readErr
 		},
 	}
 }

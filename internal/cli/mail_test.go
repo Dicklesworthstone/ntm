@@ -64,6 +64,9 @@ type mailStub struct {
 	afterMark          func(int)
 	macroCalls         []mailMacroCall
 	macroHandler       func(string, map[string]interface{}) (interface{}, *agentmail.JSONRPCError)
+	messageHandler     func(string, map[string]interface{}) (interface{}, *agentmail.JSONRPCError)
+	healthStatus       int
+	mcpHealthStatus    int
 }
 
 type mailMacroCall struct {
@@ -195,7 +198,11 @@ func newMailStub(t *testing.T, inbox []agentmail.InboxMessage) *mailStub {
 	}
 
 	stub.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodGet && r.URL.Path == "/health/liveness" {
+		if r.Method == http.MethodGet && (r.URL.Path == "/"+agentmail.HealthCheckPath || r.URL.Path == "/health/liveness") {
+			if stub.healthStatus != 0 {
+				http.Error(w, "mail health rejected the credential", stub.healthStatus)
+				return
+			}
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"status":"ok"}`))
 			return
@@ -407,6 +414,16 @@ func newMailStub(t *testing.T, inbox []agentmail.InboxMessage) *mailStub {
 		name, _ := params["name"].(string)
 		args, _ := params["arguments"].(map[string]interface{})
 
+		if stub.messageHandler != nil && (name == "send_message" || name == "fetch_inbox" || name == "get_message" || name == "mark_message_read" || name == "acknowledge_message") {
+			result, rpcErr := stub.messageHandler(name, args)
+			if rpcErr != nil {
+				writeError(w, rpc.ID, rpcErr.Code, rpcErr.Message)
+				return
+			}
+			writeResponse(result)
+			return
+		}
+
 		switch name {
 		case "macro_start_session", "macro_prepare_thread", "macro_contact_handshake":
 			stub.macroCalls = append(stub.macroCalls, mailMacroCall{Name: name, Args: args})
@@ -498,6 +515,12 @@ func newMailStub(t *testing.T, inbox []agentmail.InboxMessage) *mailStub {
 				writeResponse(resp)
 			}
 		case "health_check":
+			// An auth-walled liveness route intentionally falls back to MCP.
+			// Keep the two probes independently configurable in the fixture.
+			if stub.mcpHealthStatus != 0 {
+				http.Error(w, "mail health rejected the credential", stub.mcpHealthStatus)
+				return
+			}
 			writeResponse(map[string]interface{}{"status": "ok"})
 		case "register_agent", "send_message":
 			stub.ordinarySendCalls = append(stub.ordinarySendCalls, name)
@@ -808,6 +831,120 @@ func execCommand(t *testing.T, args ...string) (string, error) {
 	rootCmd.SetErr(&buf)
 	err := rootCmd.Execute()
 	return buf.String(), err
+}
+
+func TestMessageTransportFailuresThroughCLI(t *testing.T) {
+	tests := []struct {
+		name             string
+		args             []string
+		failedTool       string
+		unavailable      bool
+		livenessAuthWall bool
+		failureDocument  bool
+		wantContent      bool
+		wantCalls        map[string]int
+	}{
+		{name: "confirmed empty inbox", args: []string{"message", "inbox", "--json"}, wantCalls: map[string]int{"fetch_inbox": 1}},
+		{name: "auth-walled liveness with healthy MCP", args: []string{"message", "inbox", "--json"}, livenessAuthWall: true, wantCalls: map[string]int{"fetch_inbox": 1}},
+		{name: "failed inbox", args: []string{"message", "inbox", "--json"}, failedTool: "fetch_inbox", failureDocument: true, wantCalls: map[string]int{"fetch_inbox": 1}},
+		{name: "unavailable inbox", args: []string{"message", "inbox", "--json"}, unavailable: true, failureDocument: true},
+		{name: "failed send", args: []string{"message", "send", "BlueLake", "body", "--json"}, failedTool: "send_message", wantCalls: map[string]int{"send_message": 1}},
+		{name: "failed read receipt JSON", args: []string{"message", "read", "am-42", "--json"}, failedTool: "mark_message_read", failureDocument: true, wantContent: true, wantCalls: map[string]int{"get_message": 1, "mark_message_read": 1}},
+		{name: "failed read receipt text", args: []string{"message", "read", "am-42"}, failedTool: "mark_message_read", wantContent: true, wantCalls: map[string]int{"get_message": 1, "mark_message_read": 1}},
+		{name: "failed message read", args: []string{"message", "read", "am-42", "--json"}, failedTool: "get_message", wantCalls: map[string]int{"get_message": 1}},
+		{name: "failed acknowledgement", args: []string{"message", "ack", "am-42", "--json"}, failedTool: "acknowledge_message", wantCalls: map[string]int{"acknowledge_message": 1}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stub, project := setupMailMacroTest(t)
+			if tt.unavailable || tt.livenessAuthWall {
+				stub.healthStatus = http.StatusUnauthorized
+			}
+			if tt.unavailable {
+				stub.mcpHealthStatus = http.StatusUnauthorized
+			}
+			var mu sync.Mutex
+			calls := make(map[string]int)
+			stub.messageHandler = func(name string, args map[string]interface{}) (interface{}, *agentmail.JSONRPCError) {
+				mu.Lock()
+				calls[name]++
+				mu.Unlock()
+				if args["project_key"] != project {
+					t.Errorf("%s project = %v, want %s", name, args["project_key"], project)
+				}
+				if name == tt.failedTool {
+					return nil, &agentmail.JSONRPCError{Code: -32000, Message: "wire failure for " + name}
+				}
+				switch name {
+				case "fetch_inbox":
+					return []agentmail.InboxMessage{}, nil
+				case "get_message":
+					return agentmail.Message{ID: 42, From: "BlueLake", Subject: "Recovery instructions", BodyMD: "Keep the checkpoint"}, nil
+				default:
+					t.Errorf("unexpected message operation %s", name)
+					return nil, &agentmail.JSONRPCError{Code: -32601, Message: "unexpected message operation"}
+				}
+			}
+
+			out, err := execCommand(t, tt.args...)
+			wantFailure := tt.failedTool != "" || tt.unavailable
+			if (err != nil) != wantFailure {
+				t.Fatalf("command error = %v, want failure %v; output=%q", err, wantFailure, out)
+			}
+			if wantFailure && ExitCode(err) != 1 {
+				t.Fatalf("command exit code = %d, want 1", ExitCode(err))
+			}
+			if tt.failedTool != "" && !strings.Contains(err.Error(), "wire failure for "+tt.failedTool) {
+				t.Fatalf("command dropped the transport error: %v", err)
+			}
+			if tt.unavailable && !errors.Is(err, agentmail.ErrServerUnavailable) {
+				t.Fatalf("command error = %v, want unavailable error", err)
+			}
+			if tt.unavailable && !errors.Is(err, agentmail.ErrUnauthorized) {
+				t.Fatalf("command dropped the availability diagnostic: %v", err)
+			}
+			if tt.failureDocument {
+				if !errors.Is(err, errJSONFailure) {
+					t.Fatalf("JSON failure lacks the sentinel that prevents a second document: %v", err)
+				}
+				var result struct {
+					Success  *bool                      `json:"success"`
+					Error    string                     `json:"error"`
+					Messages []agentmail.UnifiedMessage `json:"messages"`
+					Message  *agentmail.UnifiedMessage  `json:"message"`
+				}
+				if err := json.Unmarshal([]byte(out), &result); err != nil {
+					t.Fatalf("output is not one JSON document: %q: %v", out, err)
+				}
+				if result.Success == nil || *result.Success || result.Error == "" {
+					t.Fatalf("output hides incomplete operation: %s", out)
+				}
+				if tt.wantContent {
+					if result.Message == nil || result.Message.ID != "am-42" || result.Message.Body != "Keep the checkpoint" {
+						t.Fatalf("read receipt failure discarded fetched content: %s", out)
+					}
+				} else if result.Messages == nil || len(result.Messages) != 0 {
+					t.Fatalf("failed inbox did not preserve an empty messages array: %s", out)
+				}
+			} else if tt.wantContent {
+				if !strings.Contains(out, "Keep the checkpoint") {
+					t.Fatalf("read receipt failure discarded fetched text: %q", out)
+				}
+			} else if !wantFailure && strings.TrimSpace(out) != "[]" {
+				t.Fatalf("confirmed empty inbox output = %q, want []", out)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if len(calls) != len(tt.wantCalls) {
+				t.Fatalf("transport calls = %v, want %v", calls, tt.wantCalls)
+			}
+			for name, count := range tt.wantCalls {
+				if calls[name] != count {
+					t.Errorf("%s calls = %d, want %d", name, calls[name], count)
+				}
+			}
+		})
+	}
 }
 
 func setupMailMacroTest(t *testing.T) (*mailStub, string) {
