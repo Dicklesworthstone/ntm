@@ -1459,7 +1459,7 @@ func (s *Server) handlePaneInterruptV1(w http.ResponseWriter, r *http.Request) {
 
 	// Press the agent's interrupt KEY (Ctrl+C; Escape for omp). SendKeys is
 	// literal (-l) and would have typed the characters "C-c" instead.
-	if err := tmux.SendInterruptForAgent(paneTarget, pane.Type); err != nil {
+	if err := tmux.SendInterruptForPaneContext(r.Context(), pane); err != nil {
 		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, err.Error(), nil, reqID)
 		return
 	}

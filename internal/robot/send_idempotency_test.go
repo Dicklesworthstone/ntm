@@ -230,6 +230,7 @@ func TestOperationCrashRecoveryTransport(t *testing.T) {
 			"stale-started", "fresh-started", "stale-unstarted", "start-failure", "completion-failure", "message-guard",
 			"replay-missing-session", "replay-missing-pane", "conflict-missing-session", "canceled-missing-session",
 			"stale-unstarted-missing-session", "dry-run-missing-session", "new-missing-session",
+			"ownership-after-staging",
 		} {
 			t.Run(kind+"/"+scenario, func(t *testing.T) {
 				t.Parallel()
@@ -237,6 +238,13 @@ func TestOperationCrashRecoveryTransport(t *testing.T) {
 				const transport = `#!/bin/sh
 set -eu
 printf '%s\n' "$*" >> "$NTM_OPERATION_TEST_ROOT/calls"
+if [ "$1" = if-shell ]; then
+  if [ -f "$NTM_OPERATION_TEST_ROOT/ownership-changed" ]; then
+    printf 'ntm_pane_identity_changed\n'
+    exit 0
+  fi
+  eval "set -- $6"
+fi
 case "$1" in
   -V) printf 'tmux 3.4\n' ;;
   has-session) [ "${NTM_OPERATION_SESSION_MISSING:-0}" != 1 ] ;;
@@ -248,6 +256,7 @@ case "$1" in
   display-message)
     case "$*" in
       *'@ntm_rotation_token'*) printf '[]\n' ;;
+      *'@ntm_agent_type'*) printf '[aider]\n' ;;
       *) printf '%s\n' "$NTM_OPERATION_TEST_ROOT" ;;
     esac
     ;;
@@ -267,6 +276,9 @@ case "$1" in
     done
     if [ "$literal" = 1 ]; then
       printf '%s' "$argument" >> "$NTM_OPERATION_TEST_ROOT/payload"
+      if [ "$NTM_OPERATION_TEST_SCENARIO" = ownership-after-staging ]; then
+        : > "$NTM_OPERATION_TEST_ROOT/ownership-changed"
+      fi
     fi
     ;;
   delete-buffer) ;;
@@ -457,6 +469,30 @@ func TestOperationCrashRecoveryTransportHelper(t *testing.T) {
 	}
 
 	switch scenario {
+	case "ownership-after-staging":
+		result := invoke()
+		original := readOperation()
+		mutations, payload := readLog("mutations"), readLog("payload")
+		if result.response.Success || result.operation == nil || original.Status != state.SendOperationCompleted ||
+			len(payload) == 0 || !strings.Contains(original.OutcomeJSON, tmux.ErrPaneIdentityChanged.Error()) {
+			t.Fatalf("ownership change did not persist the failed submission: result=%+v operation=%+v payload=%q", result, original, payload)
+		}
+		if bytes.Contains(mutations, []byte(" Enter\n")) || bytes.Contains(payload, []byte("hunter2hunter2")) {
+			t.Fatalf("ownership change permitted Enter or unredacted input: mutations=%q payload=%q", mutations, payload)
+		}
+		calls := readLog("calls")
+		for attempt := 0; attempt < 2; attempt++ {
+			replayed := invoke()
+			if replayed.response.Success || replayed.operation == nil || !replayed.operation.Replayed ||
+				!bytes.Equal(readLog("calls"), calls) || !bytes.Equal(readLog("mutations"), mutations) || !bytes.Equal(readLog("payload"), payload) {
+				t.Fatalf("failed submission retry actuated the pane again: %+v", replayed)
+			}
+		}
+		receipt, err := GetSendReceiptForStore(store, operationID, session)
+		if err != nil || receipt == nil || !receipt.Success || receipt.Operation == nil || receipt.Operation.Status != state.SendOperationCompleted ||
+			readOperation().OutcomeJSON != original.OutcomeJSON {
+			t.Fatalf("failed submission lost its durable receipt: receipt=%+v err=%v", receipt, err)
+		}
 	case "replay-missing-session", "replay-missing-pane", "conflict-missing-session", "dry-run-missing-session":
 		original := assertDelivered(invoke(), state.SendOperationCompleted)
 		calls, mutations := readLog("calls"), readLog("mutations")

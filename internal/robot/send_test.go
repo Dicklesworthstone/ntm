@@ -17,6 +17,7 @@ import (
 	dispatchsvc "github.com/Dicklesworthstone/ntm/internal/dispatch"
 	"github.com/Dicklesworthstone/ntm/internal/process"
 	"github.com/Dicklesworthstone/ntm/internal/redaction"
+	"github.com/Dicklesworthstone/ntm/internal/state"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 	"github.com/Dicklesworthstone/ntm/tests/testutil"
 )
@@ -1694,6 +1695,101 @@ func TestRobotSendRefusesBackgroundAgentAtShell(t *testing.T) {
 	sameGroup.Type = tmux.AgentCodex
 	if sameGroup.IdleShell() || sameGroup.AgentCLIDead() {
 		t.Fatalf("same-group foreground child was mistaken for shell input: %+v", sameGroup)
+	}
+}
+
+func TestRobotSendFencesDelayedSubmissionAndReplaysFailure(t *testing.T) {
+	for _, transition := range []string{"agent exits to shell", "pane process replaced", "agent ownership changed"} {
+		t.Run(transition, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
+			defer cancel()
+			session, paneID, dir, waitForPane := interactiveBashTestPane(t, ctx, "ntm-send-fenced")
+			// TestMain caps ordinary send delays at 2ms. This regression needs
+			// the real staging-to-Enter interval to exercise the queue fence.
+			client := tmux.DefaultClient
+			oldDelay := client.MaxSendDelay
+			client.MaxSendDelay = 0
+			t.Cleanup(func() { client.MaxSendDelay = oldDelay })
+			installIdempotencyBranchFeed(t)
+			store := installIdempotencyBranchStore(t)
+			if err := tmux.SetPaneAgentIdentityContext(ctx, paneID, session+"__cod_1", tmux.AgentCodex); err != nil {
+				t.Fatal(err)
+			}
+			if err := tmux.SendKeysContext(ctx, paneID, "printf '\\n› Ask Codex to do anything\\n47%% context left\\n'; cat", true); err != nil {
+				t.Fatal(err)
+			}
+			original := waitForPane(func(pane tmux.Pane) bool { return pane.Command == "cat" })
+			marker := filepath.Join(dir, "unexpected-submission")
+			message := "printf NTM_FENCED_SUBMISSION > " + tmux.ShellQuote(marker)
+			opts := SendOptions{
+				Context: ctx, Session: session, Pane: paneID, Message: message,
+				IdempotencyKey: "fenced-send", Store: store, ExplicitStore: true,
+			}
+			type result struct {
+				output *SendOutput
+				err    error
+			}
+			finished := make(chan result, 1)
+			go func() {
+				output, err := GetSend(opts)
+				finished <- result{output, err}
+			}()
+			// The Codex protocol deliberately waits before Enter. Change the
+			// target after the exact payload was staged, so a preflight-only
+			// check cannot satisfy this regression.
+			waitForPane(func(tmux.Pane) bool {
+				capture, err := tmux.CapturePaneVisibleContext(ctx, paneID)
+				return err == nil && strings.Contains(capture, "NTM_FENCED_SUBMISSION")
+			})
+			switch transition {
+			case "agent exits to shell":
+				if err := tmux.DefaultClient.SendInterruptContext(ctx, paneID); err != nil {
+					t.Fatal(err)
+				}
+				waitForPane(func(pane tmux.Pane) bool { return pane.PID == original.PID && pane.IdleShell() })
+			case "pane process replaced":
+				if err := tmux.DefaultClient.RunSilentContext(ctx, "respawn-pane", "-k", "-t", paneID, "cat"); err != nil {
+					t.Fatal(err)
+				}
+				waitForPane(func(pane tmux.Pane) bool { return pane.PID != original.PID && pane.Command == "cat" })
+			case "agent ownership changed":
+				if err := tmux.SetPaneAgentIdentityContext(ctx, paneID, session+"__cc_1", tmux.AgentClaude); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var first result
+			select {
+			case first = <-finished:
+			case <-ctx.Done():
+				t.Fatal("send did not settle after target identity changed")
+			}
+			if first.err != nil || first.output == nil || first.output.Success || len(first.output.Successful) != 0 ||
+				len(first.output.Failed) != 1 || !strings.Contains(first.output.Failed[0].Error, tmux.ErrPaneIdentityChanged.Error()) {
+				t.Fatalf("changed target accepted delayed submission: output=%+v error=%v", first.output, first.err)
+			}
+			if first.output.Operation == nil || first.output.Operation.Status != state.SendOperationCompleted {
+				t.Fatalf("possibly staged send did not retain its terminal receipt: %+v", first.output.Operation)
+			}
+			before, err := tmux.CapturePaneVisibleContext(ctx, paneID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			replay, err := GetSend(opts)
+			if err != nil || replay == nil || replay.Success || replay.Operation == nil || !replay.Operation.Replayed {
+				t.Fatalf("failed delivery was not replayed: output=%+v error=%v", replay, err)
+			}
+			after, err := tmux.CapturePaneVisibleContext(ctx, paneID)
+			if err != nil || before != after {
+				t.Fatalf("identical retry changed the pane: before=%q after=%q error=%v", before, after, err)
+			}
+			if _, err := os.Stat(marker); !os.IsNotExist(err) {
+				t.Fatalf("prompt executed as a shell command: %v", err)
+			}
+			receipt, err := GetSendReceiptForStore(store, opts.IdempotencyKey, session)
+			if err != nil || receipt == nil || receipt.Outcome == nil || receipt.Outcome.Success || len(receipt.Outcome.Failed) != 1 {
+				t.Fatalf("durable receipt lost the failed submission: receipt=%+v error=%v", receipt, err)
+			}
+		})
 	}
 }
 

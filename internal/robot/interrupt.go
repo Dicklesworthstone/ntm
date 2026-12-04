@@ -358,7 +358,8 @@ func GetInterrupt(opts InterruptOptions) (*InterruptOutput, error) {
 		}
 
 		agentType := interruptPaneTMUXAgentType(pane)
-		err := tmux.SendInterruptForAgentContext(ctx, pane.ID, agentType)
+		pane.Type = agentType
+		err := tmux.SendInterruptForPaneContext(ctx, pane)
 		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				resp, timedOut := interruptContextErrorResponse(ctxErr, len(output.Interrupted) > 0, "Interrupt canceled by caller")

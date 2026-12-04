@@ -105,7 +105,8 @@ func sendContextToPane(ctx context.Context, pane tmux.Pane, content string) erro
 	}
 	// Explicit user/unknown targets keep their single-Enter, PID-bound
 	// transport. The agent-only mutation guard would reject their shell.
-	if _, err := dispatch.PrepareTMUXDelivery(ctx, delivery); err != nil {
+	ctx, _, err = dispatch.PrepareTMUXDelivery(ctx, delivery)
+	if err != nil {
 		return err
 	}
 	return tmux.DefaultClient.SendKeysForAgentIfCurrentContext(ctx, pane.ID, content, true, pane.Type, pane.PID, false)

@@ -17,6 +17,7 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/output"
 	"github.com/Dicklesworthstone/ntm/internal/robot"
 	"github.com/Dicklesworthstone/ntm/internal/state"
+	"github.com/Dicklesworthstone/ntm/internal/tmux"
 	"github.com/Dicklesworthstone/ntm/tests/testutil"
 )
 
@@ -323,6 +324,13 @@ func TestPiInterruptCLIAndRobotRespectTargets(t *testing.T) {
 		t.Skip("tmux transport fixture requires /bin/sh")
 	}
 	const script = `#!/bin/sh
+if [ "$1" = if-shell ]; then
+  if [ "$4" = "$NTM_PI_INTERRUPT_REPLACED" ]; then
+    printf 'ntm_pane_identity_changed\n'
+    exit 0
+  fi
+  eval "set -- $6"
+fi
 case "$1" in
   -V) printf 'tmux 3.5a\n' ;;
   has-session) ;;
@@ -338,6 +346,8 @@ case "$1" in
   display-message)
     case "$*" in
       *'@ntm_rotation_token'*) printf '[]\n' ;;
+      *'@ntm_agent_type'*)
+        case "$4" in %10) printf '[user]\n' ;; %11) printf '[cc]\n' ;; %12) printf '[pi-agent]\n' ;; esac ;;
       *'window_activity'*) printf '1700000000\n' ;;
       *) printf '%s\n' "$NTM_PI_INTERRUPT_ROOT" ;;
     esac
@@ -354,12 +364,13 @@ case "$1" in
 esac
 `
 	for _, tc := range []struct {
-		name       string
-		args       []string
-		json       bool
-		robot      bool
-		failTarget string
-		wantKeys   string
+		name           string
+		args           []string
+		json           bool
+		robot          bool
+		failTarget     string
+		replacedTarget string
+		wantKeys       string
 	}{
 		{name: "human mixed batch", args: []string{"interrupt", "pi-control"}, wantKeys: "send-keys -t %11 C-c\nsend-keys -t %12 C-c\n"},
 		{name: "human tagged Pi", args: []string{"interrupt", "pi-control", "--tag=focus"}, wantKeys: "send-keys -t %12 C-c\n"},
@@ -368,6 +379,9 @@ esac
 		{name: "kernel sibling fails", args: []string{"interrupt", "pi-control", "--json"}, json: true, failTarget: "%11", wantKeys: "send-keys -t %11 C-c\nsend-keys -t %12 C-c\n"},
 		{name: "robot Pi", args: []string{"--robot-interrupt=pi-control", "--type=pi", "--force", "--no-wait"}, json: true, robot: true, wantKeys: "send-keys -t %12 C-c\n"},
 		{name: "robot Pi alias", args: []string{"--robot-interrupt=pi-control", "--type=pi-agent", "--force", "--no-wait"}, json: true, robot: true, wantKeys: "send-keys -t %12 C-c\n"},
+		{name: "human replaced sibling", args: []string{"interrupt", "pi-control"}, replacedTarget: "%11", wantKeys: "send-keys -t %12 C-c\n"},
+		{name: "kernel replaced sibling", args: []string{"interrupt", "pi-control", "--json"}, json: true, replacedTarget: "%11", wantKeys: "send-keys -t %12 C-c\n"},
+		{name: "robot replaced Pi", args: []string{"--robot-interrupt=pi-control", "--type=pi", "--force", "--no-wait"}, json: true, robot: true, replacedTarget: "%12"},
 	} {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
@@ -388,12 +402,13 @@ esac
 			cmd.Env = envWithOverrides(os.Environ(),
 				"HOME="+root, "XDG_CONFIG_HOME="+filepath.Join(root, "config"), "XDG_DATA_HOME="+filepath.Join(root, "data"),
 				"NTM_TEST_TMUX_ENV_OWNED=1", "NTM_TMUX_BINARY="+binary, "NTM_PI_INTERRUPT_ROOT="+root, "NTM_PI_INTERRUPT_FAIL="+tc.failTarget,
+				"NTM_PI_INTERRUPT_REPLACED="+tc.replacedTarget,
 				"NTM_NO_COLOR=1", "NTM_CONFIG=", "NTM_ROBOT_FORMAT=", "NTM_OUTPUT_FORMAT=", "TOON_DEFAULT_FORMAT=", "NTM_ROBOT_VERBOSITY=",
 				"NTM_ROBOT_CONTRACT_ARGS="+string(args))
 			var stdout, stderr bytes.Buffer
 			cmd.Stdout, cmd.Stderr = &stdout, &stderr
 			runErr := cmd.Run()
-			if (runErr == nil) != (tc.failTarget == "") {
+			if (runErr == nil) != (tc.failTarget == "" && tc.replacedTarget == "") {
 				t.Fatalf("interrupt error=%v stdout=%s stderr=%s", runErr, stdout.String(), stderr.String())
 			}
 			if runErr != nil {
@@ -403,25 +418,35 @@ esac
 				}
 			}
 			keys, err := os.ReadFile(filepath.Join(root, "keys"))
-			if err != nil || string(keys) != tc.wantKeys {
+			if (err != nil && !(errors.Is(err, os.ErrNotExist) && tc.wantKeys == "")) || string(keys) != tc.wantKeys {
 				t.Fatalf("actual interrupt destinations=%q want=%q err=%v stdout=%s stderr=%s", keys, tc.wantKeys, err, stdout.String(), stderr.String())
 			}
 			wantCount := strings.Count(tc.wantKeys, "\n")
+			wantFailed, wantInterrupted := 0, wantCount
+			if tc.failTarget != "" {
+				wantFailed, wantInterrupted = 1, wantCount-1
+			}
+			if tc.replacedTarget != "" {
+				wantFailed = 1
+			}
 			if tc.robot {
 				var response robot.InterruptOutput
-				if err := json.Unmarshal(stdout.Bytes(), &response); err != nil || !response.Success || len(response.Interrupted) != 1 || response.Interrupted[0] != "2" {
+				if err := json.Unmarshal(stdout.Bytes(), &response); err != nil || response.Success != (wantFailed == 0) ||
+					len(response.Interrupted) != wantInterrupted || len(response.Failed) != wantFailed {
 					t.Fatalf("robot Pi interrupt response=%+v err=%v stdout=%s", response, err, stdout.String())
+				}
+				if wantInterrupted > 0 && response.Interrupted[0] != "2" {
+					t.Fatalf("robot Pi interrupt reached another pane: %+v", response)
+				}
+				if tc.replacedTarget != "" && !strings.Contains(response.Failed[0].Reason, tmux.ErrPaneIdentityChanged.Error()) {
+					t.Fatalf("robot Pi lost the ownership refusal: %+v", response)
 				}
 			} else if tc.json {
 				var response output.InterruptResponse
 				if err := json.Unmarshal(stdout.Bytes(), &response); err != nil {
 					t.Fatalf("decode kernel interrupt: %v stdout=%s", err, stdout.String())
 				}
-				wantFailed := 0
-				if tc.failTarget != "" {
-					wantFailed = 1
-				}
-				if response.Success != (wantFailed == 0) || response.Interrupted != wantCount-wantFailed || response.Failed != wantFailed || len(response.Panes) != wantCount {
+				if response.Success != (wantFailed == 0) || response.Interrupted != wantInterrupted || response.Failed != wantFailed || len(response.Panes) != wantInterrupted+wantFailed {
 					t.Fatalf("kernel interrupt response=%+v", response)
 				}
 				pi := response.Panes[len(response.Panes)-1]

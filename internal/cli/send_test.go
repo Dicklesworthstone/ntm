@@ -2100,6 +2100,9 @@ func installSmartRoutingIdentityTmux(t *testing.T) string {
 	t.Cleanup(func() { cfg, jsonOutput, tmux.DefaultClient = oldConfig, oldJSON, oldClient })
 	t.Setenv("NTM_SMART_ROUTE_TEST_ROOT", dir)
 	const script = `#!/bin/sh
+if [ "$1" = if-shell ]; then
+  eval "set -- $6"
+fi
 printf '%s\n' "$*" >> "$NTM_SMART_ROUTE_TEST_ROOT/tmux-calls"
 case "$1" in
   -V) printf 'tmux 3.4\n' ;;
@@ -2121,6 +2124,12 @@ case "$1" in
   display-message)
     case "$*" in
       *"@ntm_rotation_token"*) printf '[]\n' ;;
+      *"@ntm_agent_type"*)
+        case "$*" in
+          *'%52'*) printf '[grok]\n' ;;
+          *) printf '[cc]\n' ;;
+        esac
+        ;;
       *) printf '%s\n' "$NTM_SMART_ROUTE_TEST_ROOT" ;;
     esac
     ;;
@@ -4310,6 +4319,31 @@ func TestSendCommandRejectsMisusedTemplateFlags(t *testing.T) {
 				t.Fatalf("send error = %v, want it classified as invalid CLI input", err)
 			}
 		})
+	}
+}
+
+func TestShellDispatchFencesDelayedSubmission(t *testing.T) {
+	_, logPath := workflowCommandTmuxFixture(t, "replaced-after-input")
+	panes := []tmux.Pane{{ID: "%91", PID: 4242, Type: tmux.AgentClaude, RecordedType: tmux.AgentClaude, Command: "claude", Width: 120}}
+	result, err := executeShellDispatch(t.Context(), "proj", panes, panes, "review carefully", false)
+	if !errors.Is(err, tmux.ErrPaneIdentityChanged) || result.Success || result.Delivered != 0 || result.Failed != 1 {
+		t.Fatalf("shell dispatch did not refuse successor input: result=%+v error=%v", result, err)
+	}
+	commands, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(string(commands), "review carefully") != 1 || strings.Contains(string(commands), " Enter\n") {
+		t.Fatalf("shell dispatch did not stop after staging:\n%s", commands)
+	}
+	queued, err := os.ReadFile(logPath + ".queued")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, command := range strings.Split(string(queued), "\n") {
+		if strings.HasPrefix(command, "send-keys ") || strings.HasPrefix(command, "paste-buffer ") {
+			t.Fatalf("shell dispatch bypassed its queued input guard: %s", command)
+		}
 	}
 }
 

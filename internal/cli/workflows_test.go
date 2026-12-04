@@ -50,6 +50,14 @@ func workflowCommandTmuxFixture(t *testing.T, scenario string) (projectRoot, log
 	t.Setenv("NTM_WORKFLOW_TEST_ROOT", projectRoot)
 	t.Setenv("NTM_WORKFLOW_TEST_SCENARIO", scenario)
 	const script = `#!/bin/sh
+printf '%s\n' "$*" >> "$NTM_WORKFLOW_TEST_ROOT/tmux-calls.queued"
+if [ "$1" = if-shell ]; then
+  if [ -f "$NTM_WORKFLOW_TEST_ROOT/refuse-input" ]; then
+    printf 'ntm_pane_identity_changed\n'
+    exit 0
+  fi
+  eval "set -- $6"
+fi
 printf '%s\n' "$*" >> "$NTM_WORKFLOW_TEST_ROOT/tmux-calls"
 case "$1" in
   -V) echo 'tmux 3.4' ;;
@@ -76,6 +84,12 @@ case "$1" in
     ;;
   display-message)
     case "$*" in
+      *"@ntm_agent_type"*)
+        agent_kind=
+        IFS= read -r agent_kind < "$NTM_WORKFLOW_TEST_ROOT/pane-kind" || true
+        printf '[%s]\n' "$agent_kind"
+        exit 0
+        ;;
       *"@ntm_rotation_token"*)
         rtok=
         IFS= read -r rtok < "$NTM_WORKFLOW_TEST_ROOT/rotation-token" || true
@@ -91,6 +105,11 @@ case "$1" in
     printf '%s\n' "$NTM_WORKFLOW_TEST_ROOT"
     ;;
   load-buffer) cat > "$NTM_WORKFLOW_TEST_ROOT/delivered-prompt" ;;
+  send-keys|paste-buffer)
+    if [ "$NTM_WORKFLOW_TEST_SCENARIO" = replaced-after-input ]; then
+      : > "$NTM_WORKFLOW_TEST_ROOT/refuse-input"
+    fi
+    ;;
 esac
 `
 	bin := filepath.Join(projectRoot, "tmux")

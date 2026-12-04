@@ -54,7 +54,7 @@ func (realTmuxClient) GetPanesContext(ctx context.Context, session string) ([]tm
 }
 
 func (realTmuxClient) PrepareDelivery(ctx context.Context, pane tmux.Pane, agentType string) error {
-	_, err := dispatch.PrepareTMUXDelivery(ctx, dispatch.Delivery{Target: dispatch.Target{
+	_, _, err := dispatch.PrepareTMUXDelivery(ctx, dispatch.Delivery{Target: dispatch.Target{
 		Pane: pane, Ref: pane.Ref(), AgentType: tmux.AgentType(agentType),
 	}})
 	return err

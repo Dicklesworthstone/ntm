@@ -1290,7 +1290,7 @@ func TestDeliveryToRetainedDeadPane(t *testing.T) {
 		pane := testPane("%2", 1, 0, kind, "")
 		pane.Dead = true
 		target := targetFromPane(pane, true)
-		_, err := PrepareTMUXDelivery(context.Background(), Delivery{Target: target})
+		_, _, err := PrepareTMUXDelivery(context.Background(), Delivery{Target: target})
 		if !IsGuaranteedNoDeliveryActuation(err) || !strings.Contains(err.Error(), "pane 1.0 is dead") {
 			t.Fatalf("delivery to retained %s pane: %v", kind, err)
 		}

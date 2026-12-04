@@ -459,6 +459,23 @@ ROOT=%q
 EXPECTED_SESS=%q
 PANE1=%q
 PANE2=%q
+EXPECTED_PID=%d
+if [ "$1" = if-shell ]; then
+  printf '%%s\n' "$*" >> "$ROOT/tmux-queued.log"
+  case "$4" in
+    %%1|%%2) ;;
+    *) printf 'unexpected guarded pane: %%s\n' "$4" >&2; exit 21 ;;
+  esac
+  case "$5" in
+    *"#{==:#{pane_pid},$EXPECTED_PID}"*) ;;
+    *) printf 'missing original pane PID guard\n' >&2; exit 21 ;;
+  esac
+  case "$5" in
+    *'#{==:#{@ntm_agent_type},cc}'*) ;;
+    *) printf 'missing original agent ownership guard\n' >&2; exit 21 ;;
+  esac
+  eval "set -- $6"
+fi
 printf '%%s\n' "$*" >> "$ROOT/tmux-calls.log"
 cmd="$1"
 shift
@@ -515,6 +532,7 @@ case "$cmd" in
       esac
     done
     case "$fmt" in
+      '[#{@ntm_agent_type}]') printf '[cc]\n' ;;
       *ntm_rotation_token*) printf '[]\n' ;;
       *) printf '%%s\n' "$ROOT" ;;
     esac
@@ -572,7 +590,7 @@ case "$cmd" in
   delete-buffer)
     ;;
 esac
-`, root, sessionName, pane1, pane2)
+`, root, sessionName, pane1, pane2, pid)
 
 	binPath := filepath.Join(root, "fake-tmux")
 	if err := os.WriteFile(binPath, []byte(script), 0o700); err != nil {

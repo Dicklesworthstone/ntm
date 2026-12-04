@@ -5,10 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Dicklesworthstone/ntm/internal/agent"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
@@ -40,15 +43,21 @@ func installTrustDialogTMUX(t *testing.T, capture string) (screen, log string) {
 	}
 	binary := filepath.Join(dir, "tmux")
 	if err := os.WriteFile(binary, []byte(`#!/bin/sh
-printf '%s\n' "$*" >> "$NTM_TEST_TRUST_LOG"
-if [ "$1" = if-shell ] && [ "${NTM_TEST_PANE_CHANGED:-}" = 1 ]; then
-  printf 'ntm_pane_identity_changed\n'
-  exit 0
+printf '%s\n' "$*" >> "$NTM_TEST_TRUST_LOG.queued"
+if [ "$1" = if-shell ]; then
+  if [ "${NTM_TEST_PANE_CHANGED:-}" = 1 ] || [ -f "$NTM_TEST_TRUST_LOG.changed" ]; then
+    printf 'ntm_pane_identity_changed\n'
+    exit 0
+  fi
+  # The production transport quotes every argument. Interpret only its
+  # selected mutation to model tmux's command queue, without executing it.
+  eval "set -- $6"
 fi
+printf '%s\n' "$*" >> "$NTM_TEST_TRUST_LOG"
 case " $* " in
   *" display-message "*)
     case "$*" in
-      *"@ntm_agent_type"*) printf '[cod]\n' ;;
+      *"@ntm_agent_type"*) printf '[%s]\n' "${NTM_TEST_LIVE_TYPE:-}" ;;
       *"@ntm_rotation_token"*) printf '[%s]\n' "${NTM_TEST_ROTATION_TOKEN:-}" ;;
     esac
     ;;
@@ -77,6 +86,14 @@ case " $* " in
         fi
         ;;
     esac
+    if [ "${NTM_TEST_CHANGE_AFTER_INPUT:-}" = 1 ]; then
+      : > "$NTM_TEST_TRUST_LOG.changed"
+    fi
+    ;;
+  *" paste-buffer "*)
+    if [ "${NTM_TEST_CHANGE_AFTER_INPUT:-}" = 1 ]; then
+      : > "$NTM_TEST_TRUST_LOG.changed"
+    fi
     ;;
 esac
 `), 0700); err != nil {
@@ -93,6 +110,7 @@ esac
 	t.Setenv("NTM_TEST_COMPOSER_AFTER_CLEAR", "")
 	t.Setenv("NTM_TEST_ROTATION_TOKEN", "")
 	t.Setenv("NTM_TEST_PANE_CHANGED", "")
+	t.Setenv("NTM_TEST_CHANGE_AFTER_INPUT", "")
 	t.Setenv("NTM_TEST_CAPTURE_ERROR", "")
 	original := tmux.DefaultClient
 	tmux.DefaultClient = tmux.NewClient("")
@@ -218,7 +236,7 @@ func TestPluginDeliveryChecksLiveProcess(t *testing.T) {
 			t.Setenv("NTM_TEST_LIVE_TYPE", tc.liveType)
 			t.Setenv("NTM_TEST_AFTER_CAPTURE", tc.afterCapture)
 			pane := tmux.Pane{ID: "%12", PID: 2147483600, Type: plugin, Command: tc.plannedCommand}
-			target, err := PrepareTMUXDelivery(t.Context(), Delivery{Target: targetFromPane(pane, false)})
+			_, target, err := PrepareTMUXDelivery(t.Context(), Delivery{Target: targetFromPane(pane, false)})
 			if tc.wantError == "" {
 				if err != nil || target != pane.ID {
 					t.Fatalf("live plugin preflight = %q, %v", target, err)
@@ -530,7 +548,7 @@ func TestAgentSubmissionVerificationPreservesRestartIdentityRefusal(t *testing.T
 			if err := VerifyAgentSubmission(ctx, "%12", message, tc.kind, 120); !errors.Is(err, tmux.ErrPaneIdentityChanged) {
 				t.Fatalf("submission verifier hid restart ownership loss: %v", err)
 			}
-			calls, err := os.ReadFile(log)
+			calls, err := os.ReadFile(log + ".queued")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -541,6 +559,186 @@ func TestAgentSubmissionVerificationPreservesRestartIdentityRefusal(t *testing.T
 				if strings.HasPrefix(call, "send-keys ") {
 					t.Fatal("submission verifier sent an unguarded rescue key")
 				}
+			}
+		})
+	}
+}
+
+func TestAgentSubmissionVerificationPreservesRescueFailure(t *testing.T) {
+	const message = "review the next task"
+	for _, provider := range []struct {
+		kind       tmux.AgentType
+		capture    string
+		rescueKeys int
+	}{
+		{tmux.AgentCodex, "› " + message + "\n47% context left\n", 1},
+		{tmux.AgentClaude, "❯ " + message + "\n", 2},
+	} {
+		for _, phase := range []string{"guard refusal", "initial capture failure", "rescue readback failure"} {
+			t.Run(string(provider.kind)+"/"+phase, func(t *testing.T) {
+				_, log := installTrustDialogTMUX(t, provider.capture)
+				guardFailure := errors.New("original tmux endpoint is unavailable")
+				callbacks := 0
+				ctx, err := tmux.WithPaneMutationGuard(t.Context(), "%12", 2147483600, func(context.Context) error {
+					callbacks++
+					if phase == "rescue readback failure" {
+						t.Setenv("NTM_TEST_CAPTURE_ERROR", "1")
+						return nil
+					}
+					return guardFailure
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if phase == "initial capture failure" {
+					t.Setenv("NTM_TEST_CAPTURE_ERROR", "1")
+				}
+				err = VerifyAgentSubmission(ctx, "%12", message, provider.kind, 120)
+				wantKeys, wantCallbacks := 0, 0
+				switch phase {
+				case "guard refusal":
+					wantCallbacks = 1
+					if !errors.Is(err, guardFailure) {
+						t.Fatalf("submission verifier hid rescue refusal: %v", err)
+					}
+				case "initial capture failure":
+					if err != nil {
+						t.Fatalf("initial observation failure changed best-effort delivery: %v", err)
+					}
+				case "rescue readback failure":
+					wantKeys, wantCallbacks = provider.rescueKeys, provider.rescueKeys
+					if err == nil || !strings.Contains(err.Error(), "capture") {
+						t.Fatalf("unobserved rescue reported successful submission: %v", err)
+					}
+				}
+				calls, readErr := os.ReadFile(log)
+				if readErr != nil {
+					t.Fatal(readErr)
+				}
+				keys := 0
+				for _, call := range strings.Split(string(calls), "\n") {
+					if strings.HasPrefix(call, "send-keys ") {
+						keys++
+					}
+				}
+				if keys != wantKeys || callbacks != wantCallbacks {
+					t.Fatalf("unexpected rescue actuation: keys=%d want=%d callbacks=%d want=%d\n%s", keys, wantKeys, callbacks, wantCallbacks, calls)
+				}
+			})
+		}
+	}
+}
+
+func TestTMUXDelivererRefusesLiveShellWrapperBeforeInput(t *testing.T) {
+	_, log := installTrustDialogTMUX(t, "Ready for work\n")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	wrapper := exec.CommandContext(ctx, "/bin/sh", "-c", "read ignored; :")
+	input, err := wrapper.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := wrapper.Start(); err != nil {
+		input.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		input.Close()
+		_ = wrapper.Wait()
+	})
+	pane := tmux.Pane{ID: "%12", PID: wrapper.Process.Pid, Type: tmux.AgentAider, RecordedType: tmux.AgentAider, Command: "sh"}
+	if pane.AgentCLIDead() {
+		t.Fatal("fixture did not establish a live noninteractive shell wrapper")
+	}
+	t.Setenv("NTM_TEST_LIVE_COMMAND", "sh")
+	t.Setenv("NTM_TEST_LIVE_TYPE", string(tmux.AgentAider))
+	t.Setenv("NTM_TEST_LIVE_PID", strconv.Itoa(pane.PID))
+	err = (TMUXDeliverer{}).Deliver(t.Context(), Delivery{
+		Session: "wrapper-test", Target: Target{Ref: pane.Ref(), Pane: pane, AgentType: pane.Type},
+		Message: "do not submit to an ambiguous wrapper", Protocol: ProtocolStageOnly,
+	})
+	if err == nil || !strings.Contains(err.Error(), "PANE_AGENT_WRAPPER") || !strings.Contains(err.Error(), "exec the provider") || !IsGuaranteedNoDeliveryActuation(err) {
+		t.Fatalf("live wrapper refusal = %v, want actionable pre-input diagnosis", err)
+	}
+	commands, err := os.ReadFile(log + ".queued")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{"send-keys", "paste-buffer", "load-buffer"} {
+		if strings.Contains(string(commands), forbidden) {
+			t.Fatalf("wrapper refusal actuated %s:\n%s", forbidden, commands)
+		}
+	}
+}
+
+func TestTMUXDelivererFencesEveryInputAfterPreparation(t *testing.T) {
+	for _, tc := range []struct {
+		name, message string
+		protocol      DeliveryProtocol
+		enterDelay    time.Duration
+		secondDelay   time.Duration
+		changeAfter   bool
+		clearInput    bool
+	}{
+		{name: "ownership changes before staging", message: "review", protocol: ProtocolStageOnly},
+		{name: "composer clear loses ownership", message: "review", protocol: ProtocolStageOnly, clearInput: true},
+		{name: "single Enter after typed text", message: "review", protocol: ProtocolSingleEnter, enterDelay: time.Millisecond, changeAfter: true},
+		{name: "single Enter after buffered text", message: "review\nthe change", protocol: ProtocolSingleEnter, enterDelay: time.Millisecond, changeAfter: true},
+		{name: "double Enter after typed text", message: "review", protocol: ProtocolDoubleEnter, enterDelay: tmux.DoubleEnterFirstDelay, secondDelay: tmux.DoubleEnterSecondDelay, changeAfter: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			capture := "› Ask Codex to do anything\n47% context left\n"
+			if tc.clearInput {
+				capture = "› old draft\n47% context left\n"
+			}
+			_, log := installTrustDialogTMUX(t, capture)
+			t.Setenv("NTM_TEST_LIVE_TYPE", "cod")
+			if tc.changeAfter {
+				t.Setenv("NTM_TEST_CHANGE_AFTER_INPUT", "1")
+			} else {
+				t.Setenv("NTM_TEST_PANE_CHANGED", "1")
+			}
+			err := (TMUXDeliverer{}).Deliver(t.Context(), Delivery{
+				Session: "fenced", Message: tc.message, ClearInput: tc.clearInput,
+				Protocol: tc.protocol, EnterDelay: tc.enterDelay, SecondEnterDelay: tc.secondDelay,
+				Target: targetFromPane(tmux.Pane{
+					ID: "%12", PID: 2147483600, Type: tmux.AgentCodex, RecordedType: tmux.AgentCodex, Command: "codex", Width: 120,
+				}, false),
+			})
+			if !errors.Is(err, tmux.ErrPaneIdentityChanged) {
+				t.Fatalf("delivery after ownership loss = %v, want identity refusal", err)
+			}
+			if IsGuaranteedNoDeliveryActuation(err) != tc.clearInput {
+				t.Fatalf("retry-safe refusal = %t; only composer preflight proves no prompt was attempted", IsGuaranteedNoDeliveryActuation(err))
+			}
+			queued, readErr := os.ReadFile(log + ".queued")
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			for _, call := range strings.Split(string(queued), "\n") {
+				if strings.HasPrefix(call, "send-keys ") || strings.HasPrefix(call, "paste-buffer ") {
+					t.Fatalf("delivery sent unguarded input: %s", call)
+				}
+			}
+			calls, readErr := os.ReadFile(log)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			inputCount := 0
+			for _, call := range strings.Split(string(calls), "\n") {
+				if strings.HasPrefix(call, "send-keys ") || strings.HasPrefix(call, "paste-buffer ") {
+					inputCount++
+					if strings.HasSuffix(call, " Enter") || strings.HasSuffix(call, " C-u") {
+						t.Fatalf("replacement pane received a clearing or submission key: %s", call)
+					}
+				}
+			}
+			wantInputs := 0
+			if tc.changeAfter {
+				wantInputs = 1
+			}
+			if inputCount != wantInputs {
+				t.Fatalf("delivered input operations = %d, want %d:\n%s", inputCount, wantInputs, calls)
 			}
 		})
 	}

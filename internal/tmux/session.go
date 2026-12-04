@@ -4282,6 +4282,26 @@ func SendInterruptForAgentContext(ctx context.Context, target string, agentType 
 	return DefaultClient.SendInterruptForAgentContext(ctx, target, agentType)
 }
 
+// SendInterruptForPaneContext keeps an agent interrupt bound to the process and
+// ownership observed during target selection. Busy agents need no composer
+// readiness check, but a replacement shell or provider must not receive their
+// control key. Explicit user-pane interrupts retain ordinary shell behavior.
+func (c *Client) SendInterruptForPaneContext(ctx context.Context, pane Pane) error {
+	if pane.Type.Canonical().IsRegisteredAgent() {
+		var err error
+		ctx, err = WithPaneMutationGuard(WithObservedPaneAgentType(ctx, pane), pane.ID, pane.PID)
+		if err != nil {
+			return err
+		}
+	}
+	return c.SendInterruptForAgentContext(ctx, pane.ID, pane.Type)
+}
+
+// SendInterruptForPaneContext interrupts an observed pane using the default client.
+func SendInterruptForPaneContext(ctx context.Context, pane Pane) error {
+	return DefaultClient.SendInterruptForPaneContext(ctx, pane)
+}
+
 // SendInterruptForAgent interrupts an in-flight turn with the agent type's own
 // interrupt key (see InterruptKeyForAgent).
 func (c *Client) SendInterruptForAgent(target string, agentType AgentType) error {

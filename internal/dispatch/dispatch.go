@@ -381,7 +381,7 @@ func (TMUXDeliverer) Deliver(ctx context.Context, delivery Delivery) error {
 	if err := validateTMUXDeliveryProtocol(delivery); err != nil {
 		return GuaranteeNoDeliveryActuation(err)
 	}
-	target, err := PrepareTMUXDelivery(ctx, delivery)
+	ctx, target, err := PrepareTMUXDelivery(ctx, delivery)
 	if err != nil {
 		return err
 	}
@@ -403,56 +403,65 @@ func (TMUXDeliverer) Deliver(ctx context.Context, delivery Delivery) error {
 // checkLiveAgentDelivery reads the physical pane, keeping the original agent
 // type when testing for a shell. An exited agent can leave the shell with a
 // different title, which must not turn an agent send into a user-pane send.
-func checkLiveAgentDelivery(ctx context.Context, target string, delivery Delivery) error {
+func checkLiveAgentDelivery(ctx context.Context, target string, delivery Delivery) (tmux.Pane, error) {
 	live, err := tmux.DefaultClient.ReadDeliveryPaneContext(ctx, target)
 	if err != nil {
-		return fmt.Errorf("inspect live delivery pane %s: %w", target, err)
+		return tmux.Pane{}, fmt.Errorf("inspect live delivery pane %s: %w", target, err)
 	}
 	prepared := delivery.Target.Pane
 	kind := delivery.Target.AgentType.Canonical()
 	if live.RotationToken != "" {
-		return rotationPendingError(delivery.Target)
+		return tmux.Pane{}, rotationPendingError(delivery.Target)
 	}
 	if prepared.PID > 0 && prepared.PID != live.PID && !live.Dead {
-		return fmt.Errorf("pane %s root process changed since planning: %w", target, tmux.ErrPaneIdentityChanged)
+		return tmux.Pane{}, fmt.Errorf("pane %s root process changed since planning: %w", target, tmux.ErrPaneIdentityChanged)
 	}
 	observed := live.Type.Canonical()
 	if live.IsServicePane() || (prepared.RecordedType != "" && live.RecordedType != prepared.RecordedType) ||
 		(observed.IsRegisteredAgent() && observed != kind) {
-		return fmt.Errorf("pane %s ownership changed since planning: %w", target, tmux.ErrPaneIdentityChanged)
+		return tmux.Pane{}, fmt.Errorf("pane %s ownership changed since planning: %w", target, tmux.ErrPaneIdentityChanged)
 	}
 	live.Type = kind
+	processSnapshot := live
 	if tmux.DefaultClient.Remote != "" {
 		// A remote process group cannot be identified from a local PID.
-		live.PID = 0
+		processSnapshot.PID = 0
 	}
-	if err := RefuseDeadAgentPane(live); err != nil {
-		return err
+	if err := RefuseDeadAgentPane(processSnapshot); err != nil {
+		return tmux.Pane{}, err
 	}
 	if strings.TrimSpace(live.Command) == "" {
-		return fmt.Errorf("cannot verify foreground command for agent pane %s", target)
+		return tmux.Pane{}, fmt.Errorf("cannot verify foreground command for agent pane %s", target)
 	}
-	return nil
+	if tmux.PaneCommandIsShell(live.Command) {
+		// Process inspection can prove that a wrapper is busy right now, but
+		// tmux cannot distinguish it from a shell after the provider exits.
+		// Keep the queued guard strict and explain that refusal before input.
+		return tmux.Pane{}, fmt.Errorf("PANE_AGENT_WRAPPER: pane %s is running through shell %q; no prompt was sent because tmux cannot fence input to this wrapper; configure the wrapper to exec the provider and restart the pane before retrying", target, live.Command)
+	}
+	return live, nil
 }
 
 // PrepareTMUXDelivery checks the shared live-agent and composer gates before
-// any message bytes are sent. Pipelines call this same preflight around their
-// durable send intent while retaining ownership of paste and verification.
+// any message bytes are sent. For an agent target, the returned context fences
+// every clearing key, paste, delayed Enter, and submission rescue against the
+// original process and observed agent ownership inside tmux's command queue.
+// Callers must retain that context through all subsequent input and verification.
 // Every error guarantees no message actuation, so a still-live owner may
 // durably record non-delivery for its own intent; an interrupted owner cannot.
-func PrepareTMUXDelivery(ctx context.Context, delivery Delivery) (string, error) {
+func PrepareTMUXDelivery(ctx context.Context, delivery Delivery) (context.Context, string, error) {
 	if err := contextError(ctx); err != nil {
-		return "", GuaranteeNoDeliveryActuation(err)
+		return nil, "", GuaranteeNoDeliveryActuation(err)
 	}
 	snapshot := delivery.Target.Pane
 	if tmux.DefaultClient.Remote != "" {
 		snapshot.PID = 0
 	}
 	if err := RefuseDeadAgentPane(snapshot); err != nil {
-		return "", GuaranteeNoDeliveryActuation(err)
+		return nil, "", GuaranteeNoDeliveryActuation(err)
 	}
 	if delivery.Target.Pane.RotationToken != "" {
-		return "", GuaranteeNoDeliveryActuation(rotationPendingError(delivery.Target))
+		return nil, "", GuaranteeNoDeliveryActuation(rotationPendingError(delivery.Target))
 	}
 	target := delivery.Target.Ref.ID
 	if target == "" {
@@ -463,10 +472,10 @@ func PrepareTMUXDelivery(ctx context.Context, delivery Delivery) (string, error)
 	// treat a failed metadata read as proof that delivery is safe.
 	rotationToken, err := tmux.ReadPaneRotationTokenContext(ctx, target)
 	if err != nil {
-		return "", GuaranteeNoDeliveryActuation(fmt.Errorf("verify pane rotation quarantine: %w", err))
+		return nil, "", GuaranteeNoDeliveryActuation(fmt.Errorf("verify pane rotation quarantine: %w", err))
 	}
 	if rotationToken != "" {
-		return "", GuaranteeNoDeliveryActuation(rotationPendingError(delivery.Target))
+		return nil, "", GuaranteeNoDeliveryActuation(rotationPendingError(delivery.Target))
 	}
 	// An unnumbered trust menu can reuse the composer's cursor (GH#325),
 	// while Antigravity has no composer detector at all. Check the actual
@@ -477,16 +486,30 @@ func PrepareTMUXDelivery(ctx context.Context, delivery Delivery) (string, error)
 	canonical := delivery.Target.AgentType.Canonical()
 	agentTarget := canonical.IsRegisteredAgent()
 	if agentTarget {
-		if err := checkLiveAgentDelivery(ctx, target, delivery); err != nil {
-			return "", GuaranteeNoDeliveryActuation(err)
+		live, err := checkLiveAgentDelivery(ctx, target, delivery)
+		if err != nil {
+			return nil, "", GuaranteeNoDeliveryActuation(err)
+		}
+		// Some callers supply a selector rather than a full pane snapshot.
+		// Resolve that selector once, then retain its physical ID and PID. A
+		// remote PID is checked by the remote tmux server, never locally.
+		target = live.ID
+		if delivery.Target.Pane.PID <= 0 {
+			delivery.Target.Pane.PID = live.PID
+		}
+		observed := delivery.Target.Pane
+		observed.Type = canonical
+		ctx, err = tmux.WithPaneMutationGuard(tmux.WithObservedPaneAgentType(ctx, observed), target, observed.PID)
+		if err != nil {
+			return nil, "", GuaranteeNoDeliveryActuation(err)
 		}
 		capture, captureErr := tmux.CapturePaneVisibleContext(ctx, target)
 		if err := contextError(ctx); err != nil {
-			return "", GuaranteeNoDeliveryActuation(err)
+			return nil, "", GuaranteeNoDeliveryActuation(err)
 		}
 		if captureErr == nil {
 			if modal, gated := agent.LiveDecisionModal(capture, agent.AgentType(canonical), delivery.Target.Pane.Width); gated {
-				return "", GuaranteeNoDeliveryActuation(fmt.Errorf(
+				return nil, "", GuaranteeNoDeliveryActuation(fmt.Errorf(
 					"PANE_INTERACTIVE_GATE: pane %s is showing a %s; no prompt or clearing keys were sent; inspect with --robot-dialogs and explicitly answer with --robot-answer-dialog before retrying", target, modal))
 			}
 		}
@@ -495,7 +518,7 @@ func PrepareTMUXDelivery(ctx context.Context, delivery Delivery) (string, error)
 	// Escape; readiness is checked again after that verified recovery.
 	if canonical == tmux.AgentCodex {
 		if err := ClearComposerForDelivery(ctx, target, delivery); err != nil {
-			return "", GuaranteeNoDeliveryActuation(err)
+			return nil, "", GuaranteeNoDeliveryActuation(err)
 		}
 	}
 	// Fail closed on panes that cannot accept typed input yet (bd-dp9oy):
@@ -506,24 +529,24 @@ func PrepareTMUXDelivery(ctx context.Context, delivery Delivery) (string, error)
 	// shows neither a composer nor working-state chrome. Plugins that declare
 	// readiness patterns require those checks to succeed before delivery.
 	if ready, reason := tmux.ComposerReadyForDelivery(ctx, target, delivery.Target.AgentType, delivery.Target.Pane.Width); !ready {
-		return "", GuaranteeNoDeliveryActuation(fmt.Errorf("pane %s not ready for delivery: %s", target, reason))
+		return nil, "", GuaranteeNoDeliveryActuation(fmt.Errorf("pane %s not ready for delivery: %s", target, reason))
 	}
 	if canonical != tmux.AgentCodex {
 		if err := ClearComposerForDelivery(ctx, target, delivery); err != nil {
-			return "", GuaranteeNoDeliveryActuation(err)
+			return nil, "", GuaranteeNoDeliveryActuation(err)
 		}
 	}
 	if err := contextError(ctx); err != nil {
-		return "", GuaranteeNoDeliveryActuation(err)
+		return nil, "", GuaranteeNoDeliveryActuation(err)
 	}
 	// Capturing or clearing a composer can wait for multiple redraws. An old
 	// composer frame is still visible after its provider exits to a shell.
 	if agentTarget {
-		if err := checkLiveAgentDelivery(ctx, target, delivery); err != nil {
-			return "", GuaranteeNoDeliveryActuation(err)
+		if _, err := checkLiveAgentDelivery(ctx, target, delivery); err != nil {
+			return nil, "", GuaranteeNoDeliveryActuation(err)
 		}
 	}
-	return target, nil
+	return ctx, target, nil
 }
 
 // ClearComposerForDelivery runs the pre-send composer clear when the
@@ -540,7 +563,7 @@ func ClearComposerForDelivery(ctx context.Context, target string, delivery Deliv
 	if canonical == tmux.AgentUser || canonical == tmux.AgentUnknown || !canonical.IsValid() {
 		return nil
 	}
-	if err := checkLiveAgentDelivery(ctx, target, delivery); err != nil {
+	if _, err := checkLiveAgentDelivery(ctx, target, delivery); err != nil {
 		return err
 	}
 	result, err := tmux.ClearComposerContext(ctx, target, delivery.Target.AgentType)
@@ -587,8 +610,9 @@ func composerBlockerDetail(result tmux.ComposerClearResult) string {
 // The per-agent verifiers capture the visible screen, rescue a stranded
 // composer (codex: one Enter; claude: Escape then Enter), and this wrapper
 // fails the delivery loudly when submission remains unconfirmed so
-// "delivered" keeps meaning "submitted". Verification infrastructure errors
-// (a capture hiccup) are logged but do not fail an already-delivered send.
+// "delivered" keeps meaning "submitted". Observation errors before a rescue is
+// needed are logged without failing an already-delivered send. Once a rescue
+// is attempted, an input or readback failure leaves submission uncertain.
 // Agent types without a verifier return nil immediately.
 //
 // paneWidth is the real tmux pane width threaded into the width-adaptive
@@ -633,6 +657,11 @@ func VerifyAgentSubmission(ctx context.Context, target, message string, agentTyp
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if rescued {
+			// A stranded prompt required another key. Refusing that key or
+			// failing to observe its result cannot establish submission.
+			return err
 		}
 		slog.Warn("agent submission verification inconclusive", "agent", kind, "target", target, "error", err)
 		return nil

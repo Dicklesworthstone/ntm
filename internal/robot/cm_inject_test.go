@@ -812,7 +812,26 @@ func TestSendMemoryTargetScope(t *testing.T) {
 				root := t.TempDir()
 				const transport = `#!/bin/sh
 set -eu
+if [ "$1" = if-shell ]; then
+  printf '%s\n' "$*" >> "$NTM_CM_SCOPE_ROOT/tmux-queued"
+  [ "$4" = '%7' ] || { printf 'unexpected guarded pane: %s\n' "$4" >&2; exit 21; }
+  case "$5" in
+    *"#{==:#{pane_pid},$NTM_CM_SCOPE_PID}"*) ;;
+    *) printf 'missing original pane PID guard\n' >&2; exit 21 ;;
+  esac
+  case "$5" in
+    *'#{==:#{@ntm_agent_type},aider}'*) ;;
+    *) printf 'missing original agent ownership guard\n' >&2; exit 21 ;;
+  esac
+  eval "set -- $6"
+fi
 printf '%s\n' "$*" >> "$NTM_CM_SCOPE_ROOT/tmux-calls"
+buffer=''
+previous=''
+for arg do
+  if [ "$previous" = '-b' ]; then buffer="$arg"; fi
+  previous="$arg"
+done
 case "$1" in
   -V) printf 'tmux 3.4\n' ;;
   has-session) ;;
@@ -821,6 +840,7 @@ case "$1" in
     ;;
   display-message)
     case "$*" in
+      *"@ntm_agent_type"*) printf '[aider]\n' ;;
       *"@ntm_rotation_token"*) printf '[]\n' ;;
       *) if [ "$NTM_CM_SCOPE_MODE" = unknown ]; then printf 'relative/app\n'; else printf '%s\n' "$NTM_CM_SCOPE_TARGET"; fi ;;
     esac
@@ -829,8 +849,11 @@ case "$1" in
     printf 'Ready for work\n'
     if [ -f "$NTM_CM_SCOPE_ROOT/delivered" ]; then printf 'Understood; working on the requested task.\n'; fi
     ;;
-  load-buffer) cat >> "$NTM_CM_SCOPE_ROOT/payload" ;;
-  paste-buffer) : > "$NTM_CM_SCOPE_ROOT/delivered" ;;
+  load-buffer) cat > "$NTM_CM_SCOPE_ROOT/buffer-$buffer" ;;
+  paste-buffer)
+    cat "$NTM_CM_SCOPE_ROOT/buffer-$buffer" >> "$NTM_CM_SCOPE_ROOT/payload"
+    : > "$NTM_CM_SCOPE_ROOT/delivered"
+    ;;
   send-keys)
     printf '%s\n' "$@" >> "$NTM_CM_SCOPE_ROOT/payload"
     : > "$NTM_CM_SCOPE_ROOT/delivered"
@@ -1064,5 +1087,11 @@ func TestSendMemoryTargetScopeHelper(t *testing.T) {
 		}
 	} else if !strings.Contains(string(payload), "SCOPED_MEMORY_TASK") || (!skipped && mode != "daemon-empty" && mode != "fallback-error" && !strings.Contains(string(payload), "TARGET_PROJECT_RULE")) {
 		t.Fatalf("actual delivery omitted target memory/task: %s", payload)
+	}
+	if mode != "dry-run" {
+		queued, err := os.ReadFile(filepath.Join(root, "tmux-queued"))
+		if err != nil || !strings.Contains(string(queued), "if-shell -F -t %7 ") {
+			t.Fatalf("memory delivery bypassed the selected pane guard: queued=%s error=%v", queued, err)
+		}
 	}
 }

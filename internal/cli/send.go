@@ -2895,7 +2895,7 @@ Examples:
   ntm interrupt myproject --tag=frontend`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runInterrupt(args[0], tags)
+			return runInterrupt(cmd.Context(), args[0], tags)
 		},
 	}
 
@@ -2905,10 +2905,10 @@ Examples:
 	return cmd
 }
 
-func runInterrupt(session string, tags []string) error {
+func runInterrupt(ctx context.Context, session string, tags []string) error {
 	// Use kernel for JSON output mode
 	if IsJSONOutput() {
-		result, err := kernel.Run(context.Background(), "sessions.interrupt", SessionInterruptInput{
+		result, err := kernel.Run(ctx, "sessions.interrupt", SessionInterruptInput{
 			Session: session,
 			Tags:    tags,
 		})
@@ -2965,7 +2965,7 @@ func runInterrupt(session string, tags []string) error {
 			}
 
 			// Each TUI's own interrupt key: Escape for omp, Ctrl+C elsewhere.
-			if err := tmux.SendInterruptForAgent(p.ID, p.Type); err != nil {
+			if err := tmux.SendInterruptForPaneContext(ctx, p); err != nil {
 				failures = append(failures, fmt.Sprintf("pane %d: %v", p.Index, err))
 				continue
 			}
@@ -3038,7 +3038,7 @@ func buildInterruptResponse(ctx context.Context, session string, tags []string) 
 				PaneID:    p.ID,
 				AgentType: tmux.AgentType(p.Type).Canonical().String(),
 			}
-			if err := tmux.SendInterruptForAgent(p.ID, p.Type); err != nil {
+			if err := tmux.SendInterruptForPaneContext(ctx, p); err != nil {
 				result.Status = "failed"
 				result.Error = err.Error()
 				failed++
@@ -4185,7 +4185,7 @@ func newShellDispatchServiceWithGate(
 		Deliverer: dispatchsvc.DelivererFunc(func(ctx context.Context, delivery dispatchsvc.Delivery) error {
 			// Shell sends and workflow stages must pass the same live gates as
 			// robot delivery before clearing input or typing a prompt.
-			target, err := dispatchsvc.PrepareTMUXDelivery(ctx, delivery)
+			ctx, target, err := dispatchsvc.PrepareTMUXDelivery(ctx, delivery)
 			if err != nil {
 				return err
 			}

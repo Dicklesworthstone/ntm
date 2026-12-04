@@ -305,6 +305,27 @@ while [ "${1:-}" = "-L" ] || [ "${1:-}" = "-S" ] || [ "${1:-}" = "-f" ]; do shif
 action="${1:-}"
 shift
 printf '%s\n' "$action $*" >> "$root/commands"
+if [ "$action" = if-shell ]; then
+  guarded_target="$3"
+  case "$guarded_target" in
+    %91) expected_pid=4242 ;;
+    %92) expected_pid=4243 ;;
+    *) printf 'unexpected guarded pane: %s\n' "$guarded_target" >&2; exit 2 ;;
+  esac
+  case "$4" in
+    *"#{==:#{pane_pid},$expected_pid}"*) ;;
+    *) printf 'missing original pane PID guard\n' >&2; exit 2 ;;
+  esac
+  case "$4" in
+    *'#{==:#{@ntm_agent_type},cc}'*) ;;
+    *) printf 'missing original agent ownership guard\n' >&2; exit 2 ;;
+  esac
+  if [ ! -f "$root/launched-${guarded_target#%}" ]; then printf 'ntm_pane_identity_changed\n'; exit 0; fi
+  eval "set -- $5"
+  action="$1"
+  shift
+  printf '%s\n' "$action $*" >> "$root/commands"
+fi
 target='%91'
 buffer=''
 previous=''
@@ -339,6 +360,7 @@ case "$action" in
       '#{pane_id}') printf '%s\n' "$target" ;;
       '#{session_name}') printf '%s\n' "$session" ;;
       '#{pane_title}') printf '%s__cc_1\n' "$session" ;;
+      '[#{@ntm_agent_type}]') printf '[cc]\n' ;;
       '[#{@ntm_rotation_token}]') printf '[]\n' ;;
       *) printf '0\n' ;;
     esac ;;

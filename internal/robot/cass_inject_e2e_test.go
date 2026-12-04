@@ -37,12 +37,35 @@ func cassCapacitySendFixture(t *testing.T, waitForProbe bool) (root string, opts
 		t.Setenv("NTM_CASS_CAPACITY_WAIT", "1")
 	}
 	const transport = `#!/bin/sh
+if [ "$1" = if-shell ]; then
+  printf '%s\n' "$*" >> "$NTM_CASS_CAPACITY_ROOT/tmux-queued"
+  case "$4" in
+    %71) expected_pid=2147483571 ;;
+    %72) expected_pid=2147483572 ;;
+    *) printf 'unexpected guarded pane: %s\n' "$4" >&2; exit 21 ;;
+  esac
+  case "$5" in
+    *"#{==:#{pane_pid},$expected_pid}"*) ;;
+    *) printf 'missing original pane PID guard\n' >&2; exit 21 ;;
+  esac
+  case "$5" in
+    *'#{==:#{@ntm_agent_type},gmi}'*) ;;
+    *) printf 'missing original agent ownership guard\n' >&2; exit 21 ;;
+  esac
+  eval "set -- $6"
+fi
 printf '%s\n' "$*" >> "$NTM_CASS_CAPACITY_ROOT/tmux-calls"
+buffer=''
+previous=''
+for arg do
+  if [ "$previous" = '-b' ]; then buffer="$arg"; fi
+  previous="$arg"
+done
 case "$1" in
   -V) echo 'tmux 3.4' ;;
   list-panes)
-    echo '%71_NTM_SEP_1_NTM_SEP_capacity__gmi_1_NTM_SEP_gemini_NTM_SEP_120_NTM_SEP_40_NTM_SEP_1_NTM_SEP_0_NTM_SEP_0_NTM_SEP_gmi_NTM_SEP__NTM_SEP__NTM_SEP_0'
-    echo '%72_NTM_SEP_1_NTM_SEP_capacity__gmi_2_NTM_SEP_gemini_NTM_SEP_120_NTM_SEP_40_NTM_SEP_0_NTM_SEP_0_NTM_SEP_1_NTM_SEP_gmi_NTM_SEP__NTM_SEP__NTM_SEP_0'
+    echo '%71_NTM_SEP_1_NTM_SEP_capacity__gmi_1_NTM_SEP_gemini_NTM_SEP_120_NTM_SEP_40_NTM_SEP_1_NTM_SEP_2147483571_NTM_SEP_0_NTM_SEP_gmi_NTM_SEP__NTM_SEP__NTM_SEP_0'
+    echo '%72_NTM_SEP_1_NTM_SEP_capacity__gmi_2_NTM_SEP_gemini_NTM_SEP_120_NTM_SEP_40_NTM_SEP_0_NTM_SEP_2147483572_NTM_SEP_1_NTM_SEP_gmi_NTM_SEP__NTM_SEP__NTM_SEP_0'
     ;;
   capture-pane)
     : > "$NTM_CASS_CAPACITY_ROOT/probe-started"
@@ -52,11 +75,13 @@ case "$1" in
     ;;
   display-message)
     case "$*" in
+      *"@ntm_agent_type"*) printf '[gmi]\n' ;;
       *"@ntm_rotation_token"*) printf '[]\n' ;;
       *) printf '%s\n' "$NTM_CASS_CAPACITY_ROOT" ;;
     esac
     ;;
-  load-buffer) cat >> "$NTM_CASS_CAPACITY_ROOT/payload" ;;
+  load-buffer) cat > "$NTM_CASS_CAPACITY_ROOT/buffer-$buffer" ;;
+  paste-buffer) cat "$NTM_CASS_CAPACITY_ROOT/buffer-$buffer" >> "$NTM_CASS_CAPACITY_ROOT/payload" ;;
   send-keys) printf '%s\n' "$@" >> "$NTM_CASS_CAPACITY_ROOT/payload" ;;
 esac
 `
@@ -147,6 +172,10 @@ func TestGetSendCASSSelectedPaneCapacity(t *testing.T) {
 			payload, err := os.ReadFile(filepath.Join(root, "payload"))
 			if err != nil || !strings.Contains(string(payload), opts.Message) {
 				t.Fatalf("original task was not delivered: %s (%v)", payload, err)
+			}
+			queued, err := os.ReadFile(filepath.Join(root, "tmux-queued"))
+			if err != nil || !strings.Contains(string(queued), "if-shell -F -t %7") {
+				t.Fatalf("capacity-aware delivery bypassed its pane guard: queued=%s error=%v", queued, err)
 			}
 			_, queryErr := os.Stat(filepath.Join(root, "cass-started"))
 			if skipped != "" {

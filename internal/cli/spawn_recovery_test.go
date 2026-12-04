@@ -67,6 +67,28 @@ while [ "${1:-}" = "-L" ] || [ "${1:-}" = "-S" ] || [ "${1:-}" = "-f" ]; do shif
 action="${1:-}"
 shift
 printf '%s\n' "$action $*" >> "$root/commands"
+if [ "$action" = if-shell ]; then
+  [ "$3" = '%91' ] || { printf 'unexpected guarded pane: %s\n' "$3" >&2; exit 2; }
+  case "$4" in
+    *'#{==:#{pane_pid},4242}'*) ;;
+    *) printf 'missing original pane PID guard\n' >&2; exit 2 ;;
+  esac
+  case "$4" in
+    *'#{==:#{@ntm_agent_type},cc}'*) ;;
+    *) printf 'missing original agent ownership guard\n' >&2; exit 2 ;;
+  esac
+  if [ ! -f "$root/launched" ]; then printf 'ntm_pane_identity_changed\n'; exit 0; fi
+  eval "set -- $5"
+  action="$1"
+  shift
+  printf '%s\n' "$action $*" >> "$root/commands"
+fi
+buffer=''
+previous=''
+for arg do
+  if [ "$previous" = '-b' ]; then buffer="$arg"; fi
+  previous="$arg"
+done
 case "$action" in
   -V) printf 'tmux 3.4\n' ;;
   has-session)
@@ -85,6 +107,7 @@ case "$action" in
       '#{pane_id}') printf '%%91\n' ;;
       '#{session_name}') printf 'handoff-spawn\n' ;;
       '#{pane_title}') printf 'handoff-spawn__cc_1\n' ;;
+      '[#{@ntm_agent_type}]') printf '[cc]\n' ;;
       '[#{@ntm_rotation_token}]') printf '[]\n' ;;
       *) printf '0\n' ;;
     esac ;;
@@ -99,8 +122,9 @@ case "$action" in
       : > "$root/launched"
     fi ;;
   capture-pane) printf 'Claude Code v0.0.0\n❯ \n' ;;
-  load-buffer) cat >> "$root/deliveries" ;;
-  set-option|set-window-option|set-environment|select-pane|select-layout|resize-pane|show-options|show-option|show-environment|paste-buffer|delete-buffer) ;;
+  load-buffer) cat > "$root/buffer-$buffer" ;;
+  paste-buffer) cat "$root/buffer-$buffer" >> "$root/deliveries" ;;
+  set-option|set-window-option|set-environment|select-pane|select-layout|resize-pane|show-options|show-option|show-environment|delete-buffer) ;;
   *) printf 'unsupported test tmux action: %s\n' "$action" >&2; exit 2 ;;
 esac
 `

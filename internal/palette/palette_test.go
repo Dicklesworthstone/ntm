@@ -1360,12 +1360,30 @@ func TestPaletteSendChecksLivePluginBeforeTyping(t *testing.T) {
 	log := filepath.Join(dir, "invocations")
 	bin := filepath.Join(dir, "tmux")
 	if err := os.WriteFile(bin, []byte(`#!/bin/sh
+if [ "$1" = if-shell ]; then
+  printf '%s\n' "$*" >> "$NTM_PALETTE_TEST_LOG.queued"
+  [ "$4" = '%12' ] || { printf 'unexpected guarded pane: %s\n' "$4" >&2; exit 2; }
+  case "$5" in
+    *'#{==:#{pane_pid},2147483600}'*) ;;
+    *) printf 'missing original pane PID guard\n' >&2; exit 2 ;;
+  esac
+  case "$5" in
+    *'#{==:#{@ntm_agent_type},palette-plugin}'*) ;;
+    *) printf 'missing original plugin ownership guard\n' >&2; exit 2 ;;
+  esac
+  eval "set -- $6"
+fi
 printf '%s\n' "$*" >> "$NTM_PALETTE_TEST_LOG"
 case "$1" in
   list-panes)
     printf '%%12_NTM_SEP_1_NTM_SEP_test_NTM_SEP_palette-plugin_NTM_SEP_120_NTM_SEP_30_NTM_SEP_1_NTM_SEP_2147483600_NTM_SEP_0_NTM_SEP_palette-plugin_NTM_SEP__NTM_SEP__NTM_SEP_0_NTM_SEP_[]\n' ;;
-  display-message) printf '[]\n' ;;
+  display-message)
+    case "$*" in
+      *'@ntm_agent_type'*) printf '[palette-plugin]\n' ;;
+      *) printf '[]\n' ;;
+    esac ;;
   capture-pane) printf '%s\n' "$NTM_PALETTE_TEST_SCREEN" ;;
+  send-keys) ;;
 esac
 `), 0700); err != nil {
 		t.Fatal(err)
@@ -1404,6 +1422,10 @@ esac
 	}
 	if !ready.sent || ready.sentCount != 1 || ready.err != nil || strings.Count(string(calls), testCommands[0].Prompt) != 1 {
 		t.Fatalf("ready plugin send = %v (count %d), error = %v, calls:\n%s", ready.sent, ready.sentCount, ready.err, calls)
+	}
+	queued, err := os.ReadFile(log + ".queued")
+	if err != nil || !strings.Contains(string(queued), "if-shell -F -t %12 ") {
+		t.Fatalf("ready plugin input bypassed its ownership guard: queued=%s, error=%v", queued, err)
 	}
 }
 

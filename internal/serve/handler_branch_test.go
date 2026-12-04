@@ -1037,6 +1037,33 @@ if [ -z "$dir" ]; then
   exit 1
 fi
 
+if [ "$1" = if-shell ]; then
+  printf '%s\n' "$*" >> "$dir/commands.queued"
+  pane_file="$dir/panes"
+  if [ -f "$dir/listed.current" ]; then read -r pane_file < "$dir/listed.current"; fi
+  expected_pid=$(awk -F '_NTM_SEP_' -v target="$clean" '$1 == target { print $2 }' "$pane_file.policy")
+  expected_type=$(awk -F '_NTM_SEP_' -v target="$clean" '$1 == target { print $5 }' "$pane_file.policy")
+  case "$expected_pid" in ''|0) printf 'ntm_pane_identity_changed\n'; exit 0 ;; esac
+  case "$5" in
+    *"#{==:#{pane_pid},$expected_pid}"*) ;;
+    *) printf 'ntm_pane_identity_changed\n'; exit 0 ;;
+  esac
+  case "$5" in
+    *"#{==:#{@ntm_agent_type},$expected_type}"*) ;;
+    *) printf 'ntm_pane_identity_changed\n'; exit 0 ;;
+  esac
+  eval "set -- $6"
+  target=""
+  buf=""
+  prev=""
+  for arg in "$@"; do
+    if [ "$prev" = "-t" ]; then target="$arg"; fi
+    if [ "$prev" = "-b" ]; then buf="$arg"; fi
+    prev="$arg"
+  done
+  if [ "$target" != "$clean" ]; then printf 'ntm_pane_identity_changed\n'; exit 0; fi
+fi
+
 if [ "$1" = "paste-buffer" ]; then
   if [ -z "$buf" ]; then buf="default"; fi
   if [ -f "$reg/buffers/$buf.cmd" ]; then
@@ -1058,6 +1085,7 @@ case "$1" in
     else
       pane_file="$dir/panes"
     fi
+    printf '%s\n' "$pane_file" > "$dir/listed.current"
     case "$*" in *'#{window_activity}'*) pane_file="$pane_file.activity" ;; esac
     cat "$pane_file"
     : > "$dir/listed"
@@ -1070,6 +1098,11 @@ case "$1" in
     late_project=$(cat "$dir/late-project" 2>/dev/null)
     rotation=$(cat "$dir/rotation" 2>/dev/null)
     case "$*" in
+      *'[#{@ntm_agent_type}]'*)
+        pane_file="$dir/panes"
+        if [ -f "$dir/listed.current" ]; then read -r pane_file < "$dir/listed.current"; fi
+        awk -F '_NTM_SEP_' -v target="$clean" '$1 == target { print "[" $5 "]" }' "$pane_file.policy"
+        ;;
       *"@ntm_rotation_token"*) printf '[%s]\n' "$rotation" ;;
       *'#{pane_id}'*'pane_current_path'*)
         pane_file="$dir/panes"
@@ -1219,7 +1252,34 @@ func installPaneInputTMUX(t *testing.T, panes ...tmux.Pane) paneInputTMUXFixture
 	f.writePanes(t, f.panes, panes...)
 	binary := filepath.Join(dir, "tmux")
 	if err := os.WriteFile(binary, []byte(`#!/bin/sh
+if [ "$1" = if-shell ]; then
+  printf '%s\n' "$*" >> "$NTM_TEST_INPUT_LOG.queued"
+  if [ "$4" = "$NTM_TEST_INPUT_INTERRUPT_REPLACED" ]; then
+    printf 'ntm_pane_identity_changed\n'
+    exit 0
+  fi
+  pane_file=$NTM_TEST_INPUT_PANES
+  if [ -f "$NTM_TEST_INPUT_LISTED.current" ]; then read -r pane_file < "$NTM_TEST_INPUT_LISTED.current"; fi
+  expected_pid=$(awk -F '_NTM_SEP_' -v target="$4" '$1 == target { print $2 }' "$pane_file.policy")
+  expected_type=$(awk -F '_NTM_SEP_' -v target="$4" '$1 == target { print $5 }' "$pane_file.policy")
+  case "$expected_pid" in ''|0) printf 'ntm_pane_identity_changed\n'; exit 0 ;; esac
+  case "$5" in
+    *"#{==:#{pane_pid},$expected_pid}"*) ;;
+    *) printf 'ntm_pane_identity_changed\n'; exit 0 ;;
+  esac
+  case "$5" in
+    *"#{==:#{@ntm_agent_type},$expected_type}"*) ;;
+    *) printf 'ntm_pane_identity_changed\n'; exit 0 ;;
+  esac
+  eval "set -- $6"
+fi
 printf '%s\n' "$*" >> "$NTM_TEST_INPUT_LOG"
+buffer=""
+previous=""
+for arg in "$@"; do
+  if [ "$previous" = "-b" ]; then buffer="$arg"; fi
+  previous="$arg"
+done
 case "$1" in
   list-panes)
     if [ "${NTM_TEST_INPUT_HANG:-}" = list ]; then exec sleep 30; fi
@@ -1228,12 +1288,18 @@ case "$1" in
     else
       pane_file=$NTM_TEST_INPUT_PANES
     fi
+    printf '%s\n' "$pane_file" > "$NTM_TEST_INPUT_LISTED.current"
     case "$*" in *'#{window_activity}'*) pane_file=$pane_file.activity ;; esac
     cat "$pane_file"
     : > "$NTM_TEST_INPUT_LISTED"
     ;;
   display-message)
     case "$*" in
+      *'[#{@ntm_agent_type}]'*)
+        pane_file=$NTM_TEST_INPUT_PANES
+        if [ -f "$NTM_TEST_INPUT_LISTED.current" ]; then read -r pane_file < "$NTM_TEST_INPUT_LISTED.current"; fi
+        awk -F '_NTM_SEP_' -v target="$4" '$1 == target { print "[" $5 "]" }' "$pane_file.policy"
+        ;;
       *"@ntm_rotation_token"*) printf '[%s]\n' "${NTM_TEST_INPUT_ROTATION:-}" ;;
       *'#{pane_id}'*'pane_current_path'*)
         pane_file=$NTM_TEST_INPUT_PANES
@@ -1253,7 +1319,8 @@ case "$1" in
     esac
     ;;
   capture-pane) cat "$NTM_TEST_INPUT_SCREEN" ;;
-  load-buffer) cat > "$NTM_TEST_INPUT_PAYLOAD" ;;
+  load-buffer) cat > "$NTM_TEST_INPUT_PAYLOAD.buffer-$buffer" ;;
+  paste-buffer) cat "$NTM_TEST_INPUT_PAYLOAD.buffer-$buffer" > "$NTM_TEST_INPUT_PAYLOAD" ;;
   send-keys)
     if [ "${NTM_TEST_INPUT_FAIL:-}" = send ]; then echo 'transport failed' >&2; exit 1; fi
     case "$*" in
@@ -1270,8 +1337,9 @@ esac
 		"NTM_TEST_INPUT_LISTED": filepath.Join(dir, "listed"), "NTM_TEST_INPUT_SCREEN": f.screen,
 		"NTM_TEST_INPUT_LOG": f.log, "NTM_TEST_INPUT_PAYLOAD": f.payload,
 		"NTM_TEST_INPUT_ROTATION": "", "NTM_TEST_INPUT_HANG": "", "NTM_TEST_INPUT_FAIL": "",
-		"NTM_TEST_INPUT_SECOND_PROJECT": "",
-		"NTM_TEST_INPUT_LATE_CHANGE":    "", "NTM_TEST_INPUT_LATE_PROJECT": "",
+		"NTM_TEST_INPUT_SECOND_PROJECT":     "",
+		"NTM_TEST_INPUT_INTERRUPT_REPLACED": "",
+		"NTM_TEST_INPUT_LATE_CHANGE":        "", "NTM_TEST_INPUT_LATE_PROJECT": "",
 		"NTM_TEST_INPUT_POLICY_CHECKED": filepath.Join(dir, "policy-checked"),
 	} {
 		t.Setenv(key, value)
@@ -1970,6 +2038,48 @@ func TestAgentInterruptWithoutMessageDoesNotRequireProjectPolicy(t *testing.T) {
 	srv.Router().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/sessions/input-session/agents/interrupt", strings.NewReader(`{"panes":["%7"],"force":true,"no_wait":true}`)))
 	if rec.Code != http.StatusOK || strings.Count(f.commands(t), "send-keys -t %7 C-c\n") != 1 {
 		t.Fatalf("control-only interruption was blocked by message policy: %d %s; calls=%s", rec.Code, rec.Body, f.commands(t))
+	}
+}
+
+func TestPaneInterruptRetainsObservedOwnership(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		kind     tmux.AgentType
+		command  string
+		replaced bool
+	}{
+		{name: "live agent", kind: tmux.AgentClaude, command: "claude"},
+		{name: "replacement refused", kind: tmux.AgentClaude, command: "claude", replaced: true},
+		{name: "intentional user shell", kind: tmux.AgentUser, command: "bash"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pane := tmux.Pane{ID: "%7", Index: 2, PID: 7001, Type: tc.kind, Command: tc.command}
+			f := installPaneInputTMUX(t, pane)
+			if tc.replaced {
+				t.Setenv("NTM_TEST_INPUT_INTERRUPT_REPLACED", pane.ID)
+			}
+			srv, _ := setupTestServer(t)
+			rec := httptest.NewRecorder()
+			srv.Router().ServeHTTP(rec, httptest.NewRequest(http.MethodPost,
+				"/api/v1/sessions/input-session/panes/2/interrupt", nil))
+			wantStatus, wantKeys := http.StatusOK, 1
+			if tc.replaced {
+				wantStatus, wantKeys = http.StatusInternalServerError, 0
+			}
+			if rec.Code != wantStatus || strings.Count(f.commands(t), "send-keys -t %7 C-c\n") != wantKeys {
+				t.Fatalf("pane interrupt escaped its observed owner: status=%d body=%s commands=%s", rec.Code, rec.Body, f.commands(t))
+			}
+			if tc.replaced && !strings.Contains(rec.Body.String(), tmux.ErrPaneIdentityChanged.Error()) {
+				t.Fatalf("pane interrupt lost its ownership refusal: %s", rec.Body)
+			}
+			if tc.kind.IsRegisteredAgent() {
+				queued, err := os.ReadFile(f.log + ".queued")
+				if err != nil || !strings.Contains(string(queued), "if-shell -F -t %7 ") ||
+					!strings.Contains(string(queued), "#{==:#{pane_pid},7001}") {
+					t.Fatalf("REST interrupt lost its original pane guard: queued=%s error=%v", queued, err)
+				}
+			}
+		})
 	}
 }
 
