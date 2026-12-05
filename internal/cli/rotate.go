@@ -21,6 +21,8 @@ import (
 )
 
 type rotationOrchestrator interface {
+	BindPane(tmux.Pane) error
+	PreflightRestart(context.Context, string) (auth.RestartTargetCheck, error)
 	TerminateSession(paneID string, provider string) error
 	WaitForShellPrompt(paneID string, timeout time.Duration) error
 	PromptBrowserAuth(email string) error
@@ -56,7 +58,7 @@ func newRotateCmd() *cobra.Command {
 		Short: "Rotate to a different account when rate limited",
 		Long: `Helps switch AI agent accounts when hitting rate limits.
 
-By default, uses the restart strategy (quit session, switch browser account, start fresh).
+By default, confirm the browser account, then stop the agent and start a fresh session.
 Use --preserve-context to re-authenticate the existing session instead.
 
 Examples:
@@ -475,6 +477,7 @@ func rotateAllLimited(ctx context.Context, session, targetAccount string, dryRun
 	// the first termination so a conflict cannot leave earlier panes stopped.
 	type batchLifecycle struct {
 		lease      *rotation.LifecycleLease
+		check      auth.RestartTargetCheck
 		checkpoint string
 		mutated    bool
 		completed  bool
@@ -525,21 +528,45 @@ func rotateAllLimited(ctx context.Context, session, targetAccount string, dryRun
 		activeCfg = config.Default()
 	}
 	orchestrator := newRotateOrchestrator(activeCfg)
-	if binder, ok := orchestrator.(interface{ BindPane(tmux.Pane) error }); ok {
-		for _, p := range limitedPanes {
-			if err := binder.BindPane(p); err != nil {
-				return fmt.Errorf("bind batch rotation pane %d (%s): %w", p.Index, p.ID, err)
-			}
+	for i, p := range limitedPanes {
+		if err := orchestrator.BindPane(p); err != nil {
+			return fmt.Errorf("bind batch rotation pane %d (%s): %w", p.Index, p.ID, err)
 		}
+		check, err := orchestrator.PreflightRestart(ctx, p.ID)
+		if err != nil {
+			return fmt.Errorf("preflight batch rotation pane %d (%s): %w", p.Index, p.ID, err)
+		}
+		lifecycles[i].check = check
 	}
 
-	var terminated []int
-	fmt.Println("\nStep 1/3: Terminating sessions...")
+	// A browser prompt can block or fail on EOF. Keep every agent running
+	// until the operator confirms the account for the batch.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	fmt.Printf("\nConfirm the browser account before rotating %d limited panes.\n", len(limitedPanes))
+	if activeCfg.Rotation.AutoOpenBrowser {
+		openAccountsPage()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := orchestrator.PromptBrowserAuth(targetAccount); err != nil {
+		return fmt.Errorf("browser auth prompt: %w", err)
+	}
+
+	var startErrs []error
+	defer func() {
+		if len(startErrs) > 0 {
+			retErr = errors.Join(retErr, fmt.Errorf("batch rotation failed to restart one or more panes: %w", errors.Join(startErrs...)))
+		}
+	}()
+	rotated := 0
 	for i, p := range limitedPanes {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		// A turn can resume while the other panes are being scanned or stopped.
+		// A turn can resume during confirmation or while other panes restart.
 		// Recheck immediately before the first input to this physical pane.
 		provider, _ := quotaProviderForAgentType(p.Type)
 		info, err := rotateReadVisibleQuota(ctx, p, provider)
@@ -555,63 +582,43 @@ func rotateAllLimited(ctx context.Context, session, targetAccount string, dryRun
 			lifecycles[i].failure = errors.New(reason)
 			continue
 		}
+		lifecycle := &lifecycles[i]
+		idle, err := lifecycle.check(ctx)
+		if err != nil {
+			return fmt.Errorf("recheck batch rotation pane %d (%s): %w", p.Index, p.ID, err)
+		}
+		if idle {
+			lifecycle.failure = errors.New("agent already exited")
+			fmt.Printf("  Skipping %s (pane %d): %s\n", p.Title, p.Index, lifecycle.failure)
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		fmt.Printf("  Terminating %s (pane %d)...\n", p.Title, p.Index)
-		lifecycles[i].mutated = true
-		lifecycles[i].checkpoint = "terminate_session"
+		lifecycle.mutated = true
+		lifecycle.checkpoint = "terminate_session"
 		if err := orchestrator.TerminateSession(p.ID, normalizedProviderName(p.Type)); err != nil {
 			return fmt.Errorf("terminate limited pane %d (%s): %w", p.Index, p.ID, err)
 		}
-		terminated = append(terminated, i)
-	}
-	if len(terminated) == 0 {
-		fmt.Println("No panes still eligible for rotation.")
-		return nil
-	}
-
-	fmt.Println("Step 2/3: Waiting for shell prompts...")
-	for _, i := range terminated {
-		p := limitedPanes[i]
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		lifecycles[i].checkpoint = "wait_for_shell"
+		lifecycle.checkpoint = "wait_for_shell"
 		if err := orchestrator.WaitForShellPrompt(p.ID, 5*time.Second); err != nil {
 			return fmt.Errorf("wait for shell prompt in limited pane %d (%s): %w", p.Index, p.ID, err)
 		}
-	}
-	for _, i := range terminated {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := fsm.Transition(lifecycles[i].lease, rotation.StateHandingOff, "browser_auth_and_relaunch"); err != nil {
+		if err := fsm.Transition(lifecycle.lease, rotation.StateHandingOff, "relaunch_after_confirmation"); err != nil {
 			return err
 		}
-		lifecycles[i].checkpoint = "browser_auth"
-	}
-
-	// Reuse the single-pane confirmation contract: EOF or a read failure is
-	// not approval to relaunch agents under an unconfirmed browser account.
-	fmt.Printf("\nConfirm the browser account before restarting %d agents.\n", len(terminated))
-	if activeCfg.Rotation.AutoOpenBrowser {
-		openAccountsPage()
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := orchestrator.PromptBrowserAuth(targetAccount); err != nil {
-		return fmt.Errorf("browser auth prompt: %w", err)
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-
-	fmt.Println("\nStep 3/3: Starting new sessions...")
-	var startErrs []error
-	for _, i := range terminated {
-		p := limitedPanes[i]
 		if err := ctx.Err(); err != nil {
-			return errors.Join(append(startErrs, err)...)
+			return err
 		}
+		// Finish this restart before stopping the next agent. A later pane
+		// can fail to drain without leaving earlier panes at a shell.
 		fmt.Printf("  Starting %s...\n", p.Title)
 		restartCtx := auth.RestartContext{
 			PaneID:      p.ID,
@@ -623,7 +630,6 @@ func rotateAllLimited(ctx context.Context, session, targetAccount string, dryRun
 			PaneIndex:   p.Index,
 			ProjectDir:  projectDir,
 		}
-		lifecycle := &lifecycles[i]
 		lifecycle.checkpoint = "start_new_session"
 		if err := orchestrator.StartNewAgentSession(restartCtx); err != nil {
 			fmt.Printf("    Error starting: %v\n", err)
@@ -643,15 +649,18 @@ func rotateAllLimited(ctx context.Context, session, targetAccount string, dryRun
 			continue
 		}
 		lifecycle.completed = true
+		rotated++
 	}
 	if err := ctx.Err(); err != nil {
-		startErrs = append(startErrs, err)
+		return err
 	}
-	if len(startErrs) > 0 {
-		return fmt.Errorf("batch rotation failed to restart one or more panes: %w", errors.Join(startErrs...))
+	if len(startErrs) == 0 {
+		if rotated == 0 {
+			fmt.Println("No panes still eligible for rotation.")
+		} else {
+			fmt.Println("\n✓ Batch rotation complete.")
+		}
 	}
-
-	fmt.Println("\n✓ Batch rotation complete.")
 	return nil
 }
 
@@ -695,7 +704,7 @@ func executeRestartRotation(ctx context.Context, session string, pane tmux.Pane,
 		ExpectedPane: &expectedPane,
 	}
 
-	if err := orchestrator.ExecuteRestartStrategy(restartCtx); err != nil {
+	if err := orchestrator.ExecuteRestartStrategy(ctx, restartCtx); err != nil {
 		return err
 	}
 

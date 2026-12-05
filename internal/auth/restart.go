@@ -50,8 +50,10 @@ type Orchestrator struct {
 }
 
 type restartShellState struct {
-	rootStarted string
-	idle        bool
+	rootStarted       string
+	foregroundPID     int
+	foregroundStarted string
+	idle              bool
 }
 
 // AuthFlow interface for provider-specific auth actions
@@ -174,8 +176,10 @@ func (o *Orchestrator) inspectLocalRestartShell(ctx context.Context, pane tmux.P
 	}
 	idle := pane.IdleShell() && root.TPGID > 0 && root.TPGID == root.PGID && !restartRootHasLiveDescendant(table, pane.PID)
 	return restartShellState{
-		rootStarted: root.Started,
-		idle:        idle,
+		rootStarted:       root.Started,
+		foregroundPID:     root.TPGID,
+		foregroundStarted: table[root.TPGID].Started,
+		idle:              idle,
 	}, nil
 }
 
@@ -518,18 +522,51 @@ type RestartContext struct {
 	ExpectedPane *tmux.Pane
 }
 
-// ExecuteRestartStrategy performs the terminate-switch-restart flow under the
-// unified rotation.LifecycleCoordinator pane lease so auth restart cannot race
-// with context rotation or CAAM failover on the same pane.
-func (o *Orchestrator) ExecuteRestartStrategy(ctx RestartContext) (retErr error) {
-	if err := validateAutomatedRestartContext(ctx); err != nil {
+// RestartTargetCheck verifies that confirmation still applies to the observed
+// pane and foreground job. It reports an idle shell if the job has exited.
+type RestartTargetCheck func(context.Context) (idle bool, err error)
+
+// PreflightRestart observes the restart target before the browser prompt and
+// returns a check to run immediately before acting on the confirmation.
+func (o *Orchestrator) PreflightRestart(ctx context.Context, paneID string) (RestartTargetCheck, error) {
+	observe := func(ctx context.Context) (tmux.Pane, restartShellState, error) {
+		checkCtx, cancel := context.WithTimeout(ctx, tmux.DefaultCommandTimeout)
+		defer cancel()
+		return o.observeRestartPaneState(checkCtx, paneID)
+	}
+	original, originalState, err := observe(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return func(ctx context.Context) (bool, error) {
+		current, state, err := observe(ctx)
+		if err != nil {
+			return false, err
+		}
+		if !state.idle && (state != originalState || current.Command != original.Command) {
+			return false, fmt.Errorf("foreground process changed during browser confirmation: %w", tmux.ErrPaneIdentityChanged)
+		}
+		return state.idle, ctx.Err()
+	}, nil
+}
+
+// ExecuteRestartStrategy confirms the browser account before stopping the agent.
+// Its pane lease excludes concurrent context rotation and CAAM failover.
+func (o *Orchestrator) ExecuteRestartStrategy(ctx context.Context, restart RestartContext) (retErr error) {
+	if ctx == nil {
+		return errors.New("auth context is required")
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if ctx.ExpectedPane != nil {
-		if ctx.ExpectedPane.ID != ctx.PaneID {
-			return fmt.Errorf("expected pane %s does not match restart target %s: %w", ctx.ExpectedPane.ID, ctx.PaneID, tmux.ErrPaneIdentityChanged)
+	if err := validateAutomatedRestartContext(restart); err != nil {
+		return err
+	}
+	if restart.ExpectedPane != nil {
+		if restart.ExpectedPane.ID != restart.PaneID {
+			return fmt.Errorf("expected pane %s does not match restart target %s: %w", restart.ExpectedPane.ID, restart.PaneID, tmux.ErrPaneIdentityChanged)
 		}
-		if err := o.BindPane(*ctx.ExpectedPane); err != nil {
+		if err := o.BindPane(*restart.ExpectedPane); err != nil {
 			return err
 		}
 	}
@@ -539,96 +576,86 @@ func (o *Orchestrator) ExecuteRestartStrategy(ctx RestartContext) (retErr error)
 	var err error
 	if fsm == nil {
 		fsm = rotation.DefaultLifecycleCoordinator()
-		lease, err = fsm.AcquireForClient(o.client, ctx.PaneID, "auth-restart", "", "auth_restart")
+		lease, err = fsm.AcquireForClient(o.client, restart.PaneID, "auth-restart", "", "auth_restart")
 	} else {
-		lease, err = fsm.Acquire(ctx.PaneID, "auth-restart", "", "auth_restart")
+		lease, err = fsm.Acquire(restart.PaneID, "auth-restart", "", "auth_restart")
 	}
 	if err != nil {
 		return fmt.Errorf("acquire auth restart lifecycle lease: %w", err)
 	}
 	mutated := false
-	leaseClosed := false
+	completed := false
 	fsmCheckpoint := "preflight"
+	recoveryHint := "verify pane process state and retry auth restart"
 	defer func() {
-		if leaseClosed {
+		if completed {
 			return
 		}
 		reason := "unexpected abort or panic during auth restart"
 		if retErr != nil {
 			reason = retErr.Error()
 		}
+		var releaseErr error
 		if mutated {
-			_ = fsm.FailRecoverable(lease, fsmCheckpoint, reason, "verify pane process state and retry auth restart")
+			releaseErr = fsm.FailRecoverable(lease, fsmCheckpoint, reason, recoveryHint)
 		} else {
-			_ = fsm.Abort(lease, reason)
+			releaseErr = fsm.Abort(lease, reason)
+		}
+		if releaseErr != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("release auth lifecycle lease: %w", releaseErr))
 		}
 	}()
 
-	// Preflight pane identity and persistent shell BEFORE any mutation so
-	// untouched rejections abort cleanly back to idle instead of leaving a
-	// recoverable failure checkpoint.
-	preflightCtx, stopPreflight := context.WithTimeout(context.Background(), tmux.DefaultCommandTimeout)
-	_, preflightErr := o.observeRestartPane(preflightCtx, ctx.PaneID)
-	stopPreflight()
-	if preflightErr != nil {
-		abortErr := fsm.Abort(lease, preflightErr.Error())
-		leaseClosed = true
-		err := fmt.Errorf("terminating session: %w", preflightErr)
-		if abortErr != nil {
-			err = errors.Join(err, fmt.Errorf("release auth lifecycle lease: %w", abortErr))
-		}
-		return err
+	recheckTarget, err := o.PreflightRestart(ctx, restart.PaneID)
+	if err != nil {
+		return fmt.Errorf("preflight auth restart: %w", err)
 	}
-
-	// 1. Terminate existing session gracefully (draining)
-	fsmCheckpoint = "terminate_session"
-	mutated = true
-	if err := o.TerminateSession(ctx.PaneID, ctx.Provider); err != nil {
-		_ = fsm.FailRecoverable(lease, "terminate_session", err.Error(), "verify pane process state and retry auth restart")
-		leaseClosed = true
-		return fmt.Errorf("terminating session: %w", err)
-	}
-
-	// 2. Wait for shell prompt (draining)
-	fsmCheckpoint = "wait_for_shell"
-	if err := o.WaitForShellPrompt(ctx.PaneID, 10*time.Second); err != nil {
-		_ = fsm.FailRecoverable(lease, "wait_for_shell", err.Error(), "verify shell prompt in pane and retry auth restart")
-		leaseClosed = true
-		return fmt.Errorf("session did not terminate: %w", err)
-	}
-
-	// 3. Transition to handing_off before browser auth + relaunch
-	fsmCheckpoint = "browser_auth"
-	if err := fsm.Transition(lease, rotation.StateHandingOff, "browser_auth_and_relaunch"); err != nil {
-		_ = fsm.FailRecoverable(lease, "handing_off", err.Error(), "verify pane lifecycle state and retry auth restart")
-		leaseClosed = true
-		return err
-	}
-	if err := o.PromptBrowserAuth(ctx.TargetEmail); err != nil {
-		_ = fsm.FailRecoverable(lease, "browser_auth", err.Error(), "complete browser account switch and retry auth restart")
-		leaseClosed = true
+	if err := o.PromptBrowserAuth(restart.TargetEmail); err != nil {
 		return fmt.Errorf("browser auth prompt: %w", err)
 	}
 
-	// 4. Submit the relaunch. Completion records launch submission; provider
+	idle, err := recheckTarget(ctx)
+	if err != nil {
+		return fmt.Errorf("recheck auth restart target: %w", err)
+	}
+	if !idle {
+		fsmCheckpoint = "terminate_session"
+		mutated = true
+		if err := o.TerminateSession(restart.PaneID, restart.Provider); err != nil {
+			return fmt.Errorf("terminating session: %w", err)
+		}
+
+		fsmCheckpoint = "wait_for_shell"
+		recoveryHint = "verify shell prompt in pane and retry auth restart"
+		if err := o.WaitForShellPrompt(restart.PaneID, 10*time.Second); err != nil {
+			return fmt.Errorf("session did not terminate: %w", err)
+		}
+	}
+
+	fsmCheckpoint = "handing_off"
+	recoveryHint = "verify pane lifecycle state and retry auth restart"
+	if err := fsm.Transition(lease, rotation.StateHandingOff, "relaunch_confirmed"); err != nil {
+		return err
+	}
+
+	// Submit the relaunch. Completion records launch submission; provider
 	// startup and authentication remain observable through the agent monitors.
 	fsmCheckpoint = "start_new_session"
-	if err := o.StartNewAgentSession(ctx); err != nil {
-		_ = fsm.FailRecoverable(lease, "start_new_session", err.Error(), "relaunch agent command in pane")
-		leaseClosed = true
+	recoveryHint = "relaunch agent command in pane"
+	mutated = true
+	if err := o.StartNewAgentSession(restart); err != nil {
 		return err
 	}
 	fsmCheckpoint = "verifying"
+	recoveryHint = "verify pane lifecycle state"
 	if err := fsm.Transition(lease, rotation.StateVerifying, "relaunch_submitted"); err != nil {
-		_ = fsm.FailRecoverable(lease, "verifying", err.Error(), "verify pane lifecycle state")
-		leaseClosed = true
 		return err
 	}
-	completeErr := fsm.Complete(lease, "auth_restart_completed")
-	if completeErr == nil {
-		leaseClosed = true
+	if err := fsm.Complete(lease, "auth_restart_completed"); err != nil {
+		return err
 	}
-	return completeErr
+	completed = true
+	return nil
 }
 
 // TerminateSession stops input as soon as the original shell is foreground.
