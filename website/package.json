@@ -1,0 +1,25 @@
+{
+  "name": "ntm-tool-website",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "engine": "bash engine/build.sh",
+    "build": "bun src/build.ts && bun src/check.ts",
+    "dev": "bun run build && bun src/serve.ts",
+    "serve": "bun src/serve.ts",
+    "test": "tsc && bun test src",
+    "smoke": "bun src/smoke.ts",
+    "stills": "bun src/stills.ts",
+    "deploy": "bun run engine && bun run build && wrangler deploy"
+  },
+  "dependencies": {
+    "@fontsource-variable/inter": "5.2.8",
+    "@fontsource-variable/jetbrains-mono": "5.2.8"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.5",
+    "playwright-core": "1.65.1",
+    "typescript": "5.9.3",
+    "wrangler": "4.166.0"
+  }
+}

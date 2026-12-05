@@ -1,0 +1,6 @@
+node_modules/
+out/
+.wrangler/
+# Written by engine/build.sh from NTM's Go code; rebuilt on every deploy.
+engine/dist/
+src/generated/

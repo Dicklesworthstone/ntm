@@ -1,0 +1,34 @@
+{
+  "policy": [
+    { "label": "Hard reset", "command": "git reset --hard HEAD~3" },
+    { "label": "Hidden in a substitution", "command": "cd services/api && echo $(git -C . reset --hard)" },
+    { "label": "Wipe the home directory", "command": "rm -rf ~" },
+    { "label": "Force push", "command": "git push --force origin main" },
+    { "label": "Force push, safely", "command": "git push --force-with-lease origin feature/auth" },
+    { "label": "Delete a build folder", "command": "rm -rf ./build" },
+    { "label": "Amend a commit", "command": "git commit --amend --no-edit" },
+    { "label": "Drop a stash", "command": "git stash drop stash@{0}" },
+    { "label": "Clean, after a semicolon", "command": "make test; git clean -fdx" },
+    { "label": "Soft reset", "command": "git reset --soft HEAD~1" },
+    { "label": "Ordinary work", "command": "go test ./internal/... && git add -A && git commit -m 'fix: retry'" }
+  ],
+  "fixtures": [
+    { "file": "claude_working_monitor.txt", "hint": "cc", "label": "Claude Code, mid-turn" },
+    { "file": "cc_ratelimit.txt", "hint": "cc", "label": "Claude Code, out of quota" },
+    { "file": "cc_idle.txt", "hint": "cc", "label": "Claude Code, finished" },
+    { "file": "cod_working.txt", "hint": "cod", "label": "Codex, writing code" },
+    { "file": "cod_ratelimit.txt", "hint": "cod", "label": "Codex, rate limited" },
+    { "file": "omp_nerd_working_subagents.txt", "hint": "omp", "label": "Oh My Pi, running subagents" },
+    { "file": "omp_nerd_provider_error.txt", "hint": "omp", "label": "Oh My Pi, provider error" },
+    { "file": "omp_nerd_idle_done.txt", "hint": "omp", "label": "Oh My Pi, idle" },
+    { "file": "gmi_working.txt", "hint": "gmi", "label": "Gemini CLI, working" },
+    { "file": "opencode_idle.txt", "hint": "oc", "label": "OpenCode, idle" }
+  ],
+  "encodings": [
+    { "file": "status__21_scale1.json", "label": "--robot-status" },
+    { "file": "agent_names__33_scale2.json", "label": "--robot-agent-names" },
+    { "file": "alerts__27_scale1.json", "label": "--robot-alerts" },
+    { "file": "tail__43_scale1.json", "label": "--robot-tail" },
+    { "file": "error__36_session_not_found.json", "label": "an error" }
+  ]
+}

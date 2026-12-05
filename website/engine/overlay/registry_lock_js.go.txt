@@ -1,0 +1,15 @@
+//go:build js
+
+package agentmail
+
+import (
+	"context"
+	"errors"
+)
+
+// acquireRegistryFileLock exists only in the browser build of the ntm-tool.com
+// figures, which never open the Agent Mail registry. It is supplied through
+// `go build -overlay` (see ../build.sh) and is not part of NTM's source tree.
+func acquireRegistryFileLock(context.Context, string) (func(), error) {
+	return nil, errors.New("agentmail: registry file locks are unavailable in the browser build")
+}

@@ -1,0 +1,470 @@
+/* How NTM fits together: drivers on the left, the loop in the middle, the tmux session on the right, its stores underneath. */
+.arch-sec {
+  position: relative;
+  padding-block: clamp(4rem, 7vw, 6.4rem);
+  background:
+    radial-gradient(48rem 26rem at 50% 30%, rgb(137 180 250 / 0.05), transparent 70%),
+    linear-gradient(180deg, transparent, rgb(0 0 0 / 0.18));
+}
+.arch {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 5.5rem minmax(0, 1.05fr) 10rem minmax(0, 1fr);
+  grid-template-areas:
+    "drivers in core out session"
+    "stores stores stores stores stores";
+  align-items: center;
+  row-gap: 3.4rem;
+}
+.a-drivers {
+  grid-area: drivers;
+}
+.a-in {
+  grid-area: in;
+}
+.a-core {
+  grid-area: core;
+  align-self: stretch;
+}
+.a-out {
+  grid-area: out;
+}
+.a-session {
+  grid-area: session;
+}
+.a-stores {
+  grid-area: stores;
+}
+.arch .micro {
+  margin-bottom: 0.7rem;
+}
+.arch-col,
+.arch-stores {
+  display: grid;
+  gap: 0.6rem;
+  min-width: 0;
+}
+.arch .node {
+  display: grid;
+  gap: 0.25rem;
+  padding: 0.85rem 1rem;
+  border: 1px solid var(--line-2);
+  border-radius: 0.8rem;
+  background: linear-gradient(180deg, rgb(255 255 255 / 0.035), rgb(255 255 255 / 0.01));
+  transition:
+    border-color 0.2s,
+    transform 0.25s var(--ease),
+    background-color 0.2s;
+}
+.arch .node b {
+  font-size: 0.95rem;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  color: var(--head);
+}
+.arch .node span {
+  font-size: 0.82rem;
+  line-height: 1.42;
+  color: var(--muted);
+}
+.arch .node code {
+  font-size: 0.9em;
+  color: var(--soft);
+}
+.arch .node:hover {
+  border-color: var(--line-3);
+  background-color: rgb(255 255 255 / 0.03);
+  transform: translateY(-2px);
+}
+
+/* The loop: six stages, each a link to its chapter. */
+.arch-core {
+  position: relative;
+  padding: 1.1rem 1.1rem 0.9rem;
+  border: 1px solid rgb(166 227 161 / 0.34);
+  border-radius: 1.1rem;
+  background:
+    radial-gradient(22rem 14rem at 50% 0%, rgb(166 227 161 / 0.1), transparent 70%),
+    var(--raise);
+  box-shadow:
+    0 30px 70px -30px rgb(0 0 0 / 0.9),
+    0 0 60px -18px rgb(166 227 161 / 0.22);
+}
+.arch-core > .micro {
+  color: var(--green);
+}
+.arch-core ol {
+  display: grid;
+  gap: 0.15rem;
+}
+.arch-core a {
+  display: grid;
+  grid-template-columns: 1.7rem 5.4rem minmax(0, 1fr);
+  align-items: baseline;
+  padding: 0.5rem 0.55rem;
+  border-radius: 0.55rem;
+  transition: background-color 0.2s;
+}
+.arch-core a:hover {
+  background: color-mix(in srgb, var(--chapter) 10%, transparent);
+}
+.arch-core .num {
+  font: 600 0.7rem/1 var(--mono);
+  color: var(--chapter);
+}
+.arch-core b {
+  font-size: 0.95rem;
+  font-weight: 650;
+  color: var(--head);
+}
+.arch-core .what {
+  font-size: 0.82rem;
+  color: var(--muted);
+}
+/* The stub that joins the loop to its stores. */
+.arch-core::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 100%;
+  width: 1px;
+  height: 2.05rem;
+  background: linear-gradient(var(--line-3), rgb(205 214 244 / 0.22));
+}
+
+/* Wires: a line with a packet that travels along it, and a label above or below. */
+.wire {
+  display: grid;
+  align-content: center;
+  gap: 0.4rem;
+  padding-inline: 0.5rem;
+}
+.wire .lbl {
+  display: grid;
+  justify-items: center;
+  font: 600 0.66rem/1.2 var(--mono);
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--soft);
+  text-align: center;
+}
+.wire .lbl small {
+  margin-top: 0.2rem;
+  white-space: nowrap;
+  font-size: 0.6rem;
+  letter-spacing: 0.02em;
+  text-transform: none;
+  color: var(--faint);
+}
+.wire .line {
+  position: relative;
+  display: block;
+  height: 1px;
+  background: var(--line-3);
+}
+.wire .line::after {
+  content: "";
+  position: absolute;
+  right: -1px;
+  top: -3.5px;
+  border: 4px solid transparent;
+  border-left: 6px solid var(--line-3);
+  border-right: 0;
+}
+.wire .line.back::after {
+  right: auto;
+  left: -1px;
+  border-left: 0;
+  border-right: 6px solid var(--line-3);
+}
+.wire .pulse {
+  position: absolute;
+  top: -2px;
+  left: 0;
+  width: 1.4rem;
+  height: 5px;
+  border-radius: 3px;
+  background: linear-gradient(90deg, transparent, var(--green));
+  animation: wire 2.6s linear infinite;
+}
+.wire .back .pulse {
+  background: linear-gradient(270deg, transparent, var(--blue));
+  animation-name: wire-back;
+  animation-delay: -1.3s;
+}
+@keyframes wire {
+  from {
+    left: 0;
+    opacity: 0;
+  }
+  15% {
+    opacity: 1;
+  }
+  85% {
+    opacity: 1;
+  }
+  to {
+    left: calc(100% - 1.4rem);
+    opacity: 0;
+  }
+}
+@keyframes wire-back {
+  from {
+    left: calc(100% - 1.4rem);
+    opacity: 0;
+  }
+  15% {
+    opacity: 1;
+  }
+  85% {
+    opacity: 1;
+  }
+  to {
+    left: 0;
+    opacity: 0;
+  }
+}
+.a-out {
+  gap: 0.55rem;
+}
+
+/* The session: six panes drawn small, each with its agent's colour and state. */
+.mini-tmux {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1px;
+  padding: 1px;
+  border: 1px solid var(--line-2);
+  border-radius: 0.7rem;
+  background: var(--line-2);
+  overflow: hidden;
+  box-shadow: 0 24px 50px -24px rgb(0 0 0 / 0.9);
+}
+.mp {
+  position: relative;
+  display: grid;
+  gap: 0.3rem;
+  padding: 0.5rem 0.6rem 0.6rem;
+  background: var(--raise);
+}
+.mp span {
+  font: 600 0.68rem/1 var(--mono);
+  color: var(--agent);
+}
+.mp i {
+  position: absolute;
+  top: 0.55rem;
+  right: 0.6rem;
+  width: 0.42rem;
+  height: 0.42rem;
+  border-radius: 50%;
+  background: var(--faint);
+}
+.mp.s-working i {
+  background: var(--green);
+  box-shadow: 0 0 0 3px rgb(166 227 161 / 0.15);
+  animation: blink 1.8s ease-in-out infinite;
+}
+.mp.s-limited i {
+  background: var(--yellow);
+}
+.mp b {
+  display: block;
+  height: 3px;
+  border-radius: 2px;
+  background: rgb(205 214 244 / 0.12);
+}
+.mp b:nth-of-type(2) {
+  width: 72%;
+}
+.mp b:nth-of-type(3) {
+  width: 48%;
+}
+.mp.s-working b:first-of-type {
+  background: color-mix(in srgb, var(--agent) 45%, transparent);
+}
+.mp.s-limited b {
+  background: rgb(249 226 175 / 0.22);
+}
+@keyframes blink {
+  50% {
+    opacity: 0.45;
+  }
+}
+.arch-note {
+  margin-top: 0.3rem;
+  font-size: 0.8rem;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+/* The stores: three cards on a bus that the loop's stub drops onto. */
+.arch-stores {
+  position: relative;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.9rem;
+  padding-top: 0;
+}
+.arch-stores > .micro {
+  position: absolute;
+  top: -2.6rem;
+  left: 0;
+}
+.arch-stores::before {
+  content: "";
+  position: absolute;
+  top: -1.3rem;
+  left: calc(100% / 6);
+  right: calc(100% / 6);
+  height: 1px;
+  background: rgb(205 214 244 / 0.22);
+}
+.arch-stores .node {
+  position: relative;
+}
+.arch-stores .node::before {
+  content: "";
+  position: absolute;
+  left: 50%;
+  bottom: 100%;
+  width: 1px;
+  height: 1.3rem;
+  background: rgb(205 214 244 / 0.22);
+}
+
+/* Narrower screens: one column, top to bottom, with the wires turned vertical. */
+@media (max-width: 1099px) {
+  .arch {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas: "drivers" "in" "core" "out" "session" "stores";
+    row-gap: 0;
+    max-width: 38rem;
+  }
+  .a-drivers {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .a-drivers > .micro,
+  .a-session > .micro {
+    grid-column: 1 / -1;
+    margin-bottom: 0.1rem;
+  }
+  .wire {
+    grid-auto-flow: column;
+    justify-content: center;
+    align-items: center;
+    gap: 0.9rem;
+    height: 4.2rem;
+    padding: 0;
+  }
+  .wire .line {
+    width: 1px;
+    height: 100%;
+  }
+  .wire .line::after {
+    right: auto;
+    top: auto;
+    left: -3.5px;
+    bottom: -1px;
+    border: 4px solid transparent;
+    border-top: 6px solid var(--line-3);
+    border-bottom: 0;
+  }
+  .wire .line.back::after {
+    left: -3.5px;
+    top: -1px;
+    bottom: auto;
+    border-top: 0;
+    border-bottom: 6px solid var(--line-3);
+  }
+  .wire .pulse {
+    top: 0;
+    left: -2px;
+    width: 5px;
+    height: 1.4rem;
+    background: linear-gradient(180deg, transparent, var(--green));
+    animation-name: wire-v;
+  }
+  .wire .back .pulse {
+    background: linear-gradient(0deg, transparent, var(--blue));
+    animation-name: wire-v-back;
+  }
+  .a-out .lbl:first-child {
+    justify-items: end;
+    text-align: right;
+  }
+  .a-out .lbl:last-child {
+    justify-items: start;
+    text-align: left;
+  }
+  .a-out {
+    grid-template-columns: 1fr auto auto 1fr;
+  }
+  .arch-core::after {
+    display: none;
+  }
+  .a-stores {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.6rem;
+    margin-top: 2.4rem;
+  }
+  .arch-stores > .micro {
+    position: static;
+    margin-bottom: 0.1rem;
+  }
+  .arch-stores::before,
+  .arch-stores .node::before {
+    display: none;
+  }
+  .mini-tmux {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+@keyframes wire-v {
+  from {
+    top: 0;
+    opacity: 0;
+  }
+  15% {
+    opacity: 1;
+  }
+  85% {
+    opacity: 1;
+  }
+  to {
+    top: calc(100% - 1.4rem);
+    opacity: 0;
+  }
+}
+@keyframes wire-v-back {
+  from {
+    top: calc(100% - 1.4rem);
+    opacity: 0;
+  }
+  15% {
+    opacity: 1;
+  }
+  85% {
+    opacity: 1;
+  }
+  to {
+    top: 0;
+    opacity: 0;
+  }
+}
+@media (max-width: 599px) {
+  .a-drivers {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .arch-core a {
+    grid-template-columns: 1.6rem 4.9rem minmax(0, 1fr);
+    padding-inline: 0.3rem;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .wire .pulse,
+  .mp.s-working i {
+    animation: none;
+  }
+  .wire .pulse {
+    display: none;
+  }
+}

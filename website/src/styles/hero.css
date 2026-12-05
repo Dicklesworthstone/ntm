@@ -1,0 +1,864 @@
+/* ---------- Hero ---------- */
+.hero {
+  position: relative;
+  padding-top: calc(env(safe-area-inset-top) + clamp(6.2rem, 11vw, 8.4rem));
+  overflow: clip;
+  background:
+    radial-gradient(60rem 30rem at 78% 18%, rgb(166 227 161 / 0.07), transparent 70%),
+    radial-gradient(40rem 26rem at 10% 0%, rgb(137 180 250 / 0.06), transparent 70%);
+}
+.hero-grid {
+  display: grid;
+  gap: clamp(2rem, 4vw, 3.5rem);
+  align-items: center;
+}
+@media (min-width: 1100px) {
+  .hero-grid {
+    grid-template-columns: minmax(0, 0.92fr) minmax(0, 1.08fr);
+  }
+}
+.hero-copy .d1 {
+  margin-top: 1.5rem;
+  font-size: clamp(2.6rem, 8.6vw, 5.4rem);
+}
+/* One phrase to a line, so "in tmux" is never split from itself. */
+.hero-copy .d1 span {
+  display: block;
+}
+@media (min-width: 1100px) {
+  .hero-copy .d1 {
+    font-size: clamp(3.4rem, 5vw, 4.9rem);
+  }
+}
+.hero-copy .lede {
+  margin-top: 1.5rem;
+  max-width: 38rem;
+}
+/* What NTM does, one line per chapter, each a link into it. */
+.hero-points {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0 1.4rem;
+  max-width: 38rem;
+  margin-top: 1.6rem;
+}
+.hero-points a {
+  display: flex;
+  align-items: baseline;
+  gap: 0.6rem;
+  padding: 0.55rem 0;
+  border-top: 1px solid var(--line);
+  font-size: 0.86rem;
+  line-height: 1.35;
+  color: var(--muted);
+  transition: color 0.2s;
+}
+.hero-points b {
+  flex: none;
+  width: 4.4rem;
+  font: 600 0.7rem/1 var(--mono);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--chapter);
+}
+.hero-points b::before {
+  content: "";
+  display: inline-block;
+  width: 0.4rem;
+  height: 0.4rem;
+  margin: 0 0.45rem 0.08rem 0;
+  border-radius: 0.1rem;
+  background: var(--chapter);
+  box-shadow: 0 0 10px var(--chapter);
+}
+.hero-points a:hover {
+  color: var(--head);
+}
+@media (max-width: 599px) {
+  .hero-points {
+    display: none;
+  }
+}
+
+/* The window, its activity feed and two callouts that name what NTM just did. */
+.stage {
+  position: relative;
+  min-width: 0;
+}
+.feed {
+  margin-top: 0.9rem;
+  border: 1px solid var(--line-2);
+  border-radius: 0.8rem;
+  background: rgb(17 17 27 / 0.86);
+  -webkit-backdrop-filter: blur(14px) saturate(1.3);
+  backdrop-filter: blur(14px) saturate(1.3);
+  box-shadow: 0 24px 50px -18px rgb(0 0 0 / 0.9);
+  font: 500 0.72rem/1.3 var(--mono);
+  overflow: hidden;
+}
+.feed-head {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.55rem 0.8rem;
+  border-bottom: 1px solid var(--line);
+  font: 600 0.66rem/1 var(--mono);
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--soft);
+}
+.feed-head small {
+  margin-left: auto;
+  font-size: 0.62rem;
+  letter-spacing: 0.02em;
+  text-transform: none;
+  color: var(--faint);
+}
+.feed ol {
+  display: grid;
+  padding: 0.35rem 0;
+}
+.feed li {
+  display: grid;
+  grid-template-columns: 4.6rem 5.6rem minmax(0, 1fr);
+  align-items: baseline;
+  padding: 0.24rem 0.8rem;
+  white-space: nowrap;
+  color: var(--soft);
+}
+.feed li > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.feed time {
+  color: var(--faint);
+}
+.feed b {
+  font-weight: 600;
+}
+.feed .ev-assign b {
+  color: var(--blue);
+}
+.feed .ev-done b {
+  color: var(--green);
+}
+.feed .ev-limit b {
+  color: var(--yellow);
+}
+.feed .ev-back b {
+  color: var(--teal);
+}
+.feed li.new {
+  animation: feed-in 0.6s var(--ease);
+}
+@keyframes feed-in {
+  from {
+    opacity: 0;
+    transform: translateY(0.5rem);
+    background: rgb(166 227 161 / 0.12);
+  }
+}
+.callout {
+  display: none;
+}
+@media (max-width: 599px) {
+  .feed li:nth-last-child(n + 4) {
+    display: none;
+  }
+  .feed-head small {
+    display: none;
+  }
+}
+@media (min-width: 1100px) {
+  .stage {
+    margin-top: 2.2rem;
+    margin-bottom: 3.6rem;
+  }
+  .feed {
+    position: absolute;
+    z-index: 3;
+    left: -2.2rem;
+    bottom: -4.2rem;
+    width: min(25rem, 72%);
+    margin: 0;
+  }
+  .callout {
+    position: absolute;
+    z-index: 3;
+    display: flex;
+    align-items: center;
+    gap: 0.55rem;
+    padding: 0.5rem 0.8rem 0.5rem 0.6rem;
+    border: 1px solid var(--line-2);
+    border-radius: 99rem;
+    background: rgb(17 17 27 / 0.9);
+    -webkit-backdrop-filter: blur(12px);
+    backdrop-filter: blur(12px);
+    box-shadow: 0 16px 34px -14px rgb(0 0 0 / 0.9);
+    font: 500 0.72rem/1.2 var(--mono);
+    color: var(--soft);
+    white-space: nowrap;
+    animation: float 7s ease-in-out infinite;
+  }
+  .callout b {
+    font-weight: 700;
+    margin-right: 0.35rem;
+  }
+  .callout i {
+    width: 0.55rem;
+    height: 0.55rem;
+    border-radius: 50%;
+  }
+  .c-read {
+    top: -2.9rem;
+    right: 0.4rem;
+  }
+  .c-read b {
+    color: var(--green);
+  }
+  .c-read i {
+    background: var(--green);
+    box-shadow: 0 0 0 4px rgb(166 227 161 / 0.16);
+  }
+  .c-send {
+    right: 0.4rem;
+    bottom: -3.4rem;
+    animation-delay: -3.5s;
+  }
+  .c-send b {
+    color: var(--blue);
+  }
+  .c-send i {
+    background: var(--blue);
+    box-shadow: 0 0 0 4px rgb(137 180 250 / 0.16);
+  }
+}
+@keyframes float {
+  50% {
+    transform: translateY(-5px);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .callout,
+  .feed li.new {
+    animation: none;
+  }
+}
+.oneliner {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  max-width: 34rem;
+  margin-top: 1.4rem;
+  padding: 0.3rem 0.35rem 0.3rem 0.95rem;
+  border: 1px solid var(--line-2);
+  border-radius: 0.9rem;
+  background: rgb(0 0 0 / 0.35);
+}
+.oneliner code {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.8rem;
+  color: var(--text);
+}
+.oneliner .c,
+.cmdline .c {
+  color: var(--green);
+  margin-right: 0.5rem;
+}
+.copy {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-height: 2.25rem;
+  padding: 0.3rem 0.7rem;
+  border: 1px solid var(--line-2);
+  border-radius: 0.65rem;
+  background: rgb(255 255 255 / 0.04);
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--soft);
+  transition:
+    border-color 0.2s,
+    color 0.2s;
+}
+.copy svg {
+  width: 0.95rem;
+  height: 0.95rem;
+}
+.copy:hover {
+  border-color: var(--line-3);
+  color: var(--head);
+}
+.copy[data-done] {
+  border-color: rgb(166 227 161 / 0.6);
+  color: var(--green);
+}
+
+/* The tmux window. Pane borders are the 1px gaps of a grid laid on a lighter field, as tmux draws them. */
+.screen {
+  position: relative;
+  min-width: 0;
+}
+.tmux {
+  border: 1px solid var(--line-2);
+  border-radius: 0.9rem;
+  background: var(--raise);
+  overflow: hidden;
+  box-shadow:
+    0 40px 80px -30px rgb(0 0 0 / 0.85),
+    0 0 0 1px rgb(0 0 0 / 0.4),
+    0 0 80px -20px rgb(166 227 161 / 0.14);
+  font: 400 11.5px/1.5 var(--mono);
+}
+.tmux-bar {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 2.3em;
+  border-bottom: 1px solid rgb(0 0 0 / 0.5);
+  background: linear-gradient(180deg, #1e1e2e, #181825);
+  color: var(--muted);
+}
+.tmux-bar .dots {
+  position: absolute;
+  left: 0.9em;
+  display: flex;
+  gap: 0.5em;
+}
+.tmux-bar .dots i {
+  width: 0.85em;
+  height: 0.85em;
+  border-radius: 50%;
+  background: #45475a;
+}
+.tb-title {
+  font-size: 0.95em;
+  letter-spacing: 0.01em;
+}
+.tmux-panes {
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  grid-template-rows: repeat(var(--rows, 2), minmax(0, 1fr));
+  gap: 1px;
+  height: clamp(22rem, 33vw, 31rem);
+  background: #45475a;
+}
+.pane {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--raise);
+}
+.pane-head {
+  display: flex;
+  align-items: center;
+  gap: 0.5em;
+  min-width: 0;
+  padding: 0.35em 0.75em;
+  border-bottom: 1px dashed rgb(205 214 244 / 0.08);
+  white-space: nowrap;
+}
+.pane-title {
+  flex: none;
+  color: var(--agent);
+  font-weight: 600;
+}
+/* When a pane is narrow, the Agent Mail badge gives way before the pane's own name does. */
+.badge {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--soft);
+}
+.state {
+  margin-left: auto;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4em;
+  padding: 0 0.5em;
+  border-radius: 0.3em;
+  font-size: 0.92em;
+  color: var(--muted);
+  background: rgb(205 214 244 / 0.06);
+}
+.state b {
+  font-weight: inherit;
+}
+.state::before {
+  content: "";
+  width: 0.5em;
+  height: 0.5em;
+  border-radius: 50%;
+  background: currentColor;
+}
+.s-working .state {
+  color: var(--green);
+  background: rgb(166 227 161 / 0.1);
+}
+.s-limited .state {
+  color: var(--yellow);
+  background: rgb(249 226 175 / 0.1);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .s-working .state::before {
+    animation: pulse 1.4s ease-in-out infinite;
+  }
+}
+@keyframes pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+.pane-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 0.4em 0.75em 0.7em;
+  overflow: hidden;
+}
+.pane-body .log {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  overflow: hidden;
+}
+.pane-body p {
+  flex: none;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: pre;
+  color: #a6adc8;
+}
+.pane-body p.task {
+  color: var(--agent);
+  font-weight: 600;
+}
+.s-idle .log p:last-child,
+.s-limited .log p:last-child {
+  color: var(--head);
+}
+.s-limited .log p:first-child {
+  color: var(--yellow);
+}
+.pane .ctx {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  width: var(--c);
+  height: 2px;
+  background: color-mix(in srgb, var(--agent) 70%, transparent);
+  transition: width 0.6s var(--ease);
+}
+.tmux-status {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 0.2em 0.75em;
+  background: var(--green);
+  color: #11111b;
+  white-space: nowrap;
+}
+.tmux-status b {
+  font-weight: 700;
+}
+@media (max-width: 1099px) {
+  .tmux-panes {
+    height: clamp(20rem, 62vw, 30rem);
+  }
+}
+@media (max-width: 599px) {
+  .tmux {
+    font-size: 10px;
+  }
+  .badge,
+  .state b {
+    display: none;
+  }
+  .state {
+    padding: 0.2em 0.35em;
+  }
+  .tmux-panes {
+    height: clamp(21rem, 118vw, 28rem);
+  }
+}
+
+/* ---------- The console under the hero ---------- */
+.console-wrap {
+  margin-top: clamp(1.8rem, 3.5vw, 2.6rem);
+  padding-bottom: clamp(2rem, 4vw, 3rem);
+}
+.console {
+  position: relative;
+  display: grid;
+  gap: 1.3rem 2rem;
+  padding: 1.2rem 1.4rem 1.3rem;
+  border: 1px solid var(--line-2);
+  border-radius: 1.3rem;
+  background: rgb(17 17 27 / 0.82);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+}
+/* Wide: the mix on top, the command under it, and the live tally in its own column. */
+@media (min-width: 1100px) {
+  .console {
+    grid-template-columns: minmax(0, 1fr) 20rem;
+    grid-template-areas:
+      "mix out"
+      "cmd out";
+    align-items: center;
+    column-gap: 2.6rem;
+    padding: 1.4rem 4rem 1.5rem 1.6rem;
+  }
+  .console-mix {
+    grid-area: mix;
+  }
+  .console-cmd {
+    grid-area: cmd;
+    display: grid;
+    grid-template-columns: 9.5rem minmax(0, 1fr);
+    align-items: center;
+    gap: 0.55rem 1rem;
+  }
+  .console-cmd .micro {
+    margin: 0;
+  }
+  .console-cmd .micro + .cmdline + .micro {
+    margin-top: 0;
+  }
+  .console-out {
+    grid-area: out;
+    padding-left: 2rem;
+    border-left: 1px solid var(--line);
+  }
+}
+.console .micro {
+  margin-bottom: 0.6rem;
+}
+.steppers {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.45rem 0.6rem;
+}
+@media (min-width: 520px) {
+  .steppers {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (min-width: 640px) {
+  .steppers {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+@media (min-width: 1100px) {
+  .steppers {
+    grid-template-columns: repeat(2, minmax(0, 13rem));
+  }
+}
+@media (min-width: 1300px) {
+  .steppers {
+    grid-template-columns: repeat(4, auto);
+  }
+}
+.stepper {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  padding: 0.3rem 0.35rem 0.3rem 0.7rem;
+  border: 1px solid var(--line);
+  border-radius: 0.85rem;
+  background: rgb(0 0 0 / 0.25);
+}
+.st-label {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  column-gap: 0.45rem;
+  align-items: center;
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--head);
+  white-space: nowrap;
+}
+.st-label i {
+  grid-row: span 2;
+  width: 0.55rem;
+  height: 0.55rem;
+  border-radius: 2px;
+  background: var(--agent);
+}
+.st-label small {
+  font: 500 0.7rem/1.2 var(--mono);
+  color: var(--muted);
+}
+.st-ctl {
+  display: flex;
+  align-items: center;
+  gap: 0.15rem;
+}
+.st-ctl button {
+  display: grid;
+  place-items: center;
+  width: 2.2rem;
+  height: 2.2rem;
+  border: 1px solid var(--line-2);
+  border-radius: 0.6rem;
+  background: rgb(255 255 255 / 0.03);
+  font: 600 1.05rem/1 var(--sans);
+  color: var(--head);
+}
+.st-ctl button:hover:not(:disabled) {
+  border-color: var(--agent);
+}
+.st-ctl button:disabled {
+  opacity: 0.3;
+  cursor: default;
+}
+.st-ctl output {
+  min-width: 1.4rem;
+  text-align: center;
+  font: 700 1rem/1 var(--mono);
+  color: var(--head);
+}
+.cmdline {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-width: 0;
+  padding: 0.3rem 0.35rem 0.3rem 0.85rem;
+  border: 1px solid var(--line-2);
+  border-radius: 0.8rem;
+  background: rgb(0 0 0 / 0.35);
+}
+.cmdline code {
+  flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+  white-space: nowrap;
+  font-size: 0.82rem;
+  color: var(--head);
+  scrollbar-width: none;
+}
+.cmdline.big code {
+  font-size: 0.86rem;
+}
+.console-cmd .micro + .cmdline + .micro {
+  margin-top: 0.9rem;
+}
+.terse {
+  display: block;
+  overflow-x: auto;
+  white-space: nowrap;
+  font-size: 0.76rem;
+  color: var(--green);
+  scrollbar-width: none;
+}
+.console-out {
+  min-width: 15rem;
+}
+.console-out .tally .warn {
+  color: var(--yellow);
+}
+.tallybar {
+  display: flex;
+  height: 6px;
+  margin-top: 0.75rem;
+  border-radius: 9px;
+  overflow: hidden;
+  background: rgb(205 214 244 / 0.1);
+}
+.tallybar i {
+  height: 100%;
+  transition: width 0.5s var(--ease);
+}
+.tallybar [data-bar="working"] {
+  background: var(--green);
+}
+.tallybar [data-bar="idle"] {
+  background: var(--faint);
+}
+.tallybar [data-bar="limited"] {
+  background: var(--yellow);
+}
+.tallykeys {
+  display: flex;
+  gap: 1.2rem;
+  margin-top: 0.55rem;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+.tallykeys b {
+  color: var(--head);
+  font-variant-numeric: tabular-nums;
+}
+.console-pause {
+  position: absolute;
+  top: 0.8rem;
+  right: 0.8rem;
+  display: grid;
+  place-items: center;
+  width: 2.5rem;
+  height: 2.5rem;
+  border: 1px solid var(--line-2);
+  border-radius: 0.7rem;
+  background: none;
+  color: var(--soft);
+}
+.console-pause svg {
+  width: 1rem;
+  height: 1rem;
+}
+.console-pause .off,
+.console-pause[aria-pressed="true"] .on {
+  display: none;
+}
+.console-pause[aria-pressed="true"] .off {
+  display: block;
+}
+.console-note {
+  margin-top: 0.8rem;
+  font-size: 0.82rem;
+  color: var(--faint);
+  max-width: 62rem;
+}
+.hero + .wrap .stats {
+  margin-top: 0.5rem;
+}
+
+/* ---------- Install, at the end ---------- */
+.installs {
+  display: grid;
+  gap: 0.7rem;
+  margin-top: 2rem;
+}
+.installs > div {
+  display: grid;
+  gap: 0.45rem;
+}
+@media (min-width: 900px) {
+  .installs > div {
+    grid-template-columns: 12.5rem minmax(0, 1fr);
+    align-items: center;
+    gap: 1.2rem;
+  }
+}
+
+/* On a phone a command wraps instead of scrolling, so all of it can be read (and copied). */
+@media (max-width: 599px) {
+  .cmdline code,
+  .terse {
+    overflow-x: visible;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}
+
+/* ---------- Release cadence, by month ---------- */
+.ship {
+  display: grid;
+  grid-template-columns: minmax(0, 18rem) minmax(0, 1fr);
+  align-items: end;
+  gap: 2rem 3rem;
+  margin-top: 3rem;
+  padding: 1.5rem 1.6rem 1.3rem;
+  border: 1px solid var(--line-2);
+  border-radius: 1.1rem;
+  background: rgb(17 17 27 / 0.55);
+}
+.ship-n {
+  font-size: 0.95rem;
+  color: var(--soft);
+}
+.ship-n b {
+  display: block;
+  font: 800 clamp(2.6rem, 5vw, 3.4rem) / 1 var(--sans);
+  letter-spacing: -0.05em;
+  color: var(--head);
+}
+.ship-sub {
+  margin-top: 0.5rem;
+  font-size: 0.88rem;
+  line-height: 1.5;
+  color: var(--muted);
+}
+.ship .more {
+  display: inline-flex;
+  margin-top: 0.9rem;
+}
+.ship-bars {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: 0.45rem;
+  height: 10.5rem;
+}
+.ship-bars li {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  align-items: center;
+  min-width: 0;
+  height: 100%;
+}
+.ship-bars b {
+  font: 600 0.7rem/1 var(--mono);
+  color: var(--soft);
+  margin-bottom: 0.3rem;
+}
+.ship-bars i {
+  display: block;
+  align-self: end;
+  width: 100%;
+  max-width: 2.4rem;
+  height: max(3px, calc(var(--h) * 0.7));
+  border-radius: 0.35rem 0.35rem 0.1rem 0.1rem;
+  background: linear-gradient(180deg, rgb(166 227 161 / 0.75), rgb(166 227 161 / 0.18));
+}
+.ship-bars .now i {
+  background: linear-gradient(180deg, var(--green), rgb(148 226 213 / 0.5));
+  box-shadow: 0 0 18px -2px rgb(166 227 161 / 0.5);
+}
+.ship-bars span {
+  display: grid;
+  align-content: start;
+  justify-items: center;
+  min-height: 2.5em;
+  margin-top: 0.45rem;
+  font: 500 0.66rem/1.2 var(--mono);
+  color: var(--faint);
+}
+.ship-bars abbr {
+  text-decoration: none;
+}
+.ship-bars small {
+  font-size: 0.6rem;
+  color: var(--muted);
+}
+@media (max-width: 759px) {
+  .ship {
+    grid-template-columns: minmax(0, 1fr);
+    padding: 1.2rem 1.1rem;
+  }
+  .ship-bars {
+    gap: 0.2rem;
+    height: 8.5rem;
+  }
+  .ship-bars b {
+    font-size: 0.62rem;
+  }
+  .ship-bars span {
+    font-size: 0.58rem;
+  }
+}
