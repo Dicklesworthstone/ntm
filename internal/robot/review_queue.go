@@ -18,6 +18,7 @@ import (
 const (
 	reviewQueueSchemaID      = "ntm:robot:review-queue:v1"
 	reviewQueueSchemaVersion = "1.0.0"
+	reviewCompletedLimit     = 5
 )
 
 var (
@@ -144,6 +145,10 @@ func GetReviewQueue(ctx context.Context, opts ReviewQueueOptions) (*ReviewQueueO
 
 	idleAgents := DetectIdleAgents(store, panes, normalizedFilter, idleThreshold)
 	suggestions := GenerateReviewSuggestions(store, idleAgents, opts.ProjectDir, commitLimit)
+	dispatchBatch := ReviewDispatchBatch(session, suggestions)
+	if opts.Dispatch {
+		suggestions = dispatchBatch
+	}
 	if idleAgents == nil {
 		idleAgents = []IdleAgent{}
 	}
@@ -196,7 +201,7 @@ func GetReviewQueue(ctx context.Context, opts ReviewQueueOptions) (*ReviewQueueO
 		actions = append(actions, RobotAction{
 			Action:   "dispatch_reviews",
 			Target:   session,
-			Reason:   fmt.Sprintf("%d review prompt(s) ready for %d idle agent(s)", len(suggestions), len(idleAgents)),
+			Reason:   fmt.Sprintf("%d review prompt(s) ready for %d idle agent(s)", len(dispatchBatch), len(idleAgents)),
 			Priority: 1,
 			Details:  fmt.Sprintf("ntm --robot-review-queue=%s --review-dispatch", session),
 		})
@@ -400,7 +405,15 @@ func GenerateReviewSuggestions(store *assignment.AssignmentStore, idleAgents []I
 
 	var suggestions []ReviewSuggestion
 	if store != nil {
-		for _, a := range store.ListByStatus(assignment.StatusCompleted) {
+		completed := store.ListByStatus(assignment.StatusCompleted)
+		sort.Slice(completed, func(i, j int) bool {
+			a, b := completed[i], completed[j]
+			if cmp := reviewCompletionTime(a).Compare(reviewCompletionTime(b)); cmp != 0 {
+				return cmp > 0
+			}
+			return a.BeadID < b.BeadID
+		})
+		for _, a := range completed[:min(len(completed), reviewCompletedLimit)] {
 			suggestions = append(suggestions, ReviewSuggestion{
 				Prompt:    fmt.Sprintf("Review the changes for bead %s: %q", a.BeadID, a.BeadTitle),
 				Source:    "agent_work",
@@ -419,6 +432,13 @@ func GenerateReviewSuggestions(store *assignment.AssignmentStore, idleAgents []I
 	}
 
 	return AssignSuggestionsToAgents(suggestions, idleAgents)
+}
+
+func reviewCompletionTime(a *assignment.Assignment) time.Time {
+	if a.CompletedAt != nil && !a.CompletedAt.IsZero() {
+		return *a.CompletedAt
+	}
+	return a.AssignedAt // Legacy completed rows can lack the completion timestamp.
 }
 
 // AssignSuggestionsToAgents distributes review suggestions across idle agents round-robin.
@@ -564,6 +584,7 @@ func SendReviewPromptsContext(ctx context.Context, session string, suggestions [
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	suggestions = ReviewDispatchBatch(session, suggestions)
 	if err := ValidateReviewPromptDelivery(suggestions); err != nil {
 		return 0, 0, err
 	}
@@ -605,8 +626,24 @@ func reviewSuggestionTarget(session string, s ReviewSuggestion) string {
 	return fmt.Sprintf("%s:.%d", session, s.Pane)
 }
 
+// ReviewDispatchBatch takes the first proposed review for each distinct delivery target.
+// Idle status is sampled once, so a pane can accept only one prompt from that snapshot.
+func ReviewDispatchBatch(session string, suggestions []ReviewSuggestion) []ReviewSuggestion {
+	seen := make(map[string]bool)
+	var batch []ReviewSuggestion
+	for _, s := range suggestions {
+		target := reviewSuggestionTarget(session, s)
+		if !seen[target] {
+			seen[target] = true
+			batch = append(batch, s)
+		}
+	}
+	return batch
+}
+
 // SendReviewPromptsWithSender dispatches review suggestions using a custom sender.
 func SendReviewPromptsWithSender(session string, suggestions []ReviewSuggestion, sender ReviewPromptSender) (sent, skipped int, err error) {
+	suggestions = ReviewDispatchBatch(session, suggestions)
 	if err := ValidateReviewPromptDelivery(suggestions); err != nil {
 		return 0, 0, err
 	}
