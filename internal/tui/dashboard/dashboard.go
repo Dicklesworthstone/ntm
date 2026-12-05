@@ -82,13 +82,8 @@ func (m *Model) handleWindowSize(msg tea.WindowSizeMsg) (tea.Model, tea.Cmd) {
 
 	m.cycleFocus(0)
 
-	_, detailWidth := layout.SplitProportions(width)
-	contentWidth := detailWidth - 4
-	if contentWidth < 20 {
-		contentWidth = 20
-	}
 	if m.renderer != nil {
-		m.initRenderer(contentWidth)
+		m.initRenderer(m.detailContentWidth())
 	}
 
 	if prevWidth != m.width {
@@ -208,12 +203,7 @@ func (m *Model) applyConfig(cfg *config.Config) {
 	// rebuild; that init reads m.theme when it runs, so it picks the
 	// configured theme up on its own.
 	if m.renderer != nil {
-		_, detailWidth := layout.SplitProportions(m.width)
-		contentWidth := detailWidth - 4
-		if contentWidth < 20 {
-			contentWidth = 20
-		}
-		m.initRenderer(contentWidth)
+		m.initRenderer(m.detailContentWidth())
 	}
 
 	// If help verbosity changed, ensure focused panel remains valid.
@@ -7010,12 +7000,21 @@ func (m *Model) renderPaneList(width int) string {
 	m.paneDelegate.SetTick(m.animTick)
 	m.paneList.SetDelegate(m.paneDelegate)
 
-	// Set list dimensions to match the rendering context
-	listHeight := len(m.panes)
+	// Size the list to hold every pane. bubbles/list spends part of its height on
+	// its own filter and status lines (and rows can be two lines tall in wide
+	// layouts), so a height of len(m.panes) showed only the first few panes with
+	// pagination hidden. Start from the rows' height and grow until one page holds
+	// every visible item; the chrome is a few lines, so the loop is short.
+	rowHeight := m.paneDelegate.Height() + m.paneDelegate.Spacing()
+	listHeight := len(m.panes) * rowHeight
 	if listHeight < 1 {
 		listHeight = 1
 	}
 	m.paneList.SetSize(width, listHeight)
+	for grow := 0; grow < 8 && m.paneList.Paginator.PerPage < len(m.paneList.VisibleItems()); grow++ {
+		listHeight++
+		m.paneList.SetSize(width, listHeight)
+	}
 
 	// Sync cursor with list selection
 	if m.paneList.Index() != m.cursor && m.cursor < len(m.panes) {

@@ -8,9 +8,53 @@ import (
 
 	"github.com/charmbracelet/lipgloss"
 
+	"github.com/Dicklesworthstone/ntm/internal/status"
 	"github.com/Dicklesworthstone/ntm/internal/tui/dashboard/panels"
 	"github.com/Dicklesworthstone/ntm/internal/tui/layout"
 )
+
+// TestRecentOutputKeepsDashboardInsideTerminal guards the Recent Output width.
+// The markdown renderer pads every line to its wrap width, and it used to wrap
+// to the split layout's detail column at every tier. In the ultra and mega
+// layouts that is wider than the detail column, so the detail panel grew and
+// pushed the panels to its right past the edge of the terminal (at 280 columns
+// the detail panel drew 161 columns for a 140-column slot).
+func TestRecentOutputKeepsDashboardInsideTerminal(t *testing.T) {
+	output := strings.Repeat("The rotation ledger records each handoff phase before acting on it. ", 12)
+	widths := []int{150, layout.WideViewThreshold + 20, 280, layout.MegaWideViewThreshold + 20}
+	// Render as a color terminal does. Without a TTY glamour falls back to plain
+	// text, whose padded lines wrap harmlessly inside the panel; the styled lines a
+	// real terminal gets are what widened it.
+	t.Setenv("CLICOLOR_FORCE", "1")
+	t.Setenv("COLORTERM", "truecolor")
+	t.Setenv("NO_COLOR", "")
+	for _, width := range widths {
+		m := newBenchModel(width, 50, 7)
+		m.initRenderer(m.detailContentWidth())
+		p := m.panes[m.cursor]
+		m.agentStatuses[p.ID] = status.AgentStatus{PaneID: p.ID, LastOutput: output}
+
+		// The layout itself, not View(): View clamps every line to the terminal,
+		// which is how the overflow showed up as a sidebar with no right border.
+		var out string
+		switch {
+		case m.tier >= layout.TierMega:
+			out = m.renderMegaLayout()
+		case m.tier >= layout.TierUltra:
+			out = m.renderUltraLayout()
+		default:
+			out = m.renderSplitView()
+		}
+		if !strings.Contains(out, "rotation ledger") {
+			t.Fatalf("width=%d (%s): the Recent Output did not render; the test would prove nothing", width, tierLabel(m.tier))
+		}
+		for i, line := range strings.Split(out, "\n") {
+			if w := lipgloss.Width(line); w > width {
+				t.Fatalf("width=%d (%s): line %d is %d columns wide (overflows by %d):\n%q", width, tierLabel(m.tier), i, w, w-width, line)
+			}
+		}
+	}
+}
 
 // TestUltraSidebarPanelsFitTerminalWidth populates the sidebar panels GH#327
 // named (Attention, Activity & Locks, Network Activity, RCH Build Offload)

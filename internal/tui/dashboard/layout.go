@@ -847,7 +847,18 @@ func RenderTableHeader(dims LayoutDimensions, t theme.Theme) string {
 		parts = append(parts, hiddenIndicator)
 	}
 
-	return strings.Join(parts, " ")
+	// Each labelled cell carries its own bottom border, so it renders two lines
+	// tall. strings.Join would glue every underline to the next cell's label and
+	// stack the header into a staircase ("#", "── T", "─ TITLE"); set the cells
+	// side by side instead, one space apart as in the rows.
+	row := make([]string, 0, 2*len(parts))
+	for i, part := range parts {
+		if i > 0 {
+			row = append(row, " ")
+		}
+		row = append(row, part)
+	}
+	return lipgloss.JoinHorizontal(lipgloss.Top, row...)
 }
 
 // workingSpinnerFrames defines the animation frames for working state spinner

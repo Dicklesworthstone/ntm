@@ -315,6 +315,7 @@ func (m Model) renderMainContentSection() string {
 		}
 		// Responsive layout selection, gated by help verbosity.
 		// Minimal mode shows only core panels (activity/status) even on wide terminals.
+		// detailContentWidth mirrors this selection; keep the two in step.
 		if m.dashboardHelpOptions().Verbosity == components.DashboardHelpVerbosityMinimal {
 			if m.tier >= layout.TierSplit {
 				b.WriteString(m.renderSplitView() + "\n")
@@ -1502,4 +1503,30 @@ func (m Model) renderHeaderContextWarningLine(width int) string {
 // pane-title helper (internal/config/label.go, WS0-G6 single-definition contract).
 func formatPaneLabel(session string, pane tmux.Pane) string {
 	return config.PaneDisplayLabel(session, pane.Title, pane.Index)
+}
+
+// detailContentWidth is the width renderPaneDetail receives in the layout that
+// View selects for the current width, tier and help verbosity. The markdown
+// renderer for an agent's Recent Output wraps to it: glamour pads every line to
+// its wrap width, so wrapping to the split layout's column (as before) made the
+// output wider than the ultra and mega detail columns, which pushed the panels
+// to its right past the edge of the terminal.
+func (m Model) detailContentWidth() int {
+	full := m.dashboardHelpOptions().Verbosity != components.DashboardHelpVerbosityMinimal
+	var width int
+	switch {
+	case full && m.tier >= layout.TierMega:
+		_, detail, _, _, _, _ := layout.MegaProportions6(m.width)
+		width = detail - 4 // border and padding, as renderMegaLayout passes it
+	case full && m.tier >= layout.TierUltra:
+		_, detail, _ := layout.UltraProportions(m.width)
+		width = detail - 4 // border and padding, as renderUltraLayout passes it
+	default:
+		_, detail := layout.SplitProportions(m.width)
+		width = detail - 7 // renderSplitView trims 3 (margin, gap), then border and padding
+	}
+	if width < 20 {
+		width = 20
+	}
+	return width
 }

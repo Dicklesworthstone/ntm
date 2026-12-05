@@ -3395,6 +3395,53 @@ func TestRenderTableHeaderHiddenIndicator(t *testing.T) {
 	}
 }
 
+// TestRenderTableHeaderIsOneRow guards the staircase header: every labelled
+// cell renders two lines (label over underline), and joining the cells as text
+// glued each underline to the next label, stacking "#", "T" and "TITLE" down
+// the panel. The labels must share the first line, underlines the second.
+func TestRenderTableHeaderIsOneRow(t *testing.T) {
+	m := newTestModel(DesktopThreshold)
+	for _, width := range []int{80, TabletThreshold, DesktopThreshold, UltraWideThreshold} {
+		dims := CalculateLayout(width, 30)
+		lines := strings.Split(status.StripANSI(RenderTableHeader(dims, m.theme)), "\n")
+		if len(lines) != 2 {
+			t.Fatalf("width %d: header has %d lines, want 2 (labels, underline): %q", width, len(lines), lines)
+		}
+		at := 0
+		for _, label := range []string{"#", "T", "TITLE"} {
+			i := strings.Index(lines[0][at:], label)
+			if i < 0 {
+				t.Fatalf("width %d: label %q missing from the first header line after column %d: %q", width, label, at, lines[0])
+			}
+			at += i + len(label)
+		}
+		if rest := strings.Trim(lines[1], " ─"); rest != "" {
+			t.Errorf("width %d: underline line carries text %q: %q", width, rest, lines[1])
+		}
+	}
+}
+
+// TestRenderPaneListShowsEveryPane guards the list sizing: the list was given
+// len(panes) lines, but bubbles/list spends part of its height on its filter
+// and status lines, so only the first few panes rendered and, with pagination
+// hidden, the rest vanished without a trace.
+func TestRenderPaneListShowsEveryPane(t *testing.T) {
+	for _, width := range []int{80, DesktopThreshold, UltraWideThreshold} {
+		m := newTestModel(width)
+		m.panes = nil
+		for i := 0; i < 7; i++ {
+			m.panes = append(m.panes, tmux.Pane{ID: fmt.Sprintf("%%%d", 10+i), Index: i, Title: fmt.Sprintf("s__cc_%d", i+1), Type: tmux.AgentClaude})
+		}
+		_ = m.rebuildPaneList()
+		plain := status.StripANSI(m.renderPaneList(width))
+		for _, p := range m.panes {
+			if !strings.Contains(plain, p.Title) {
+				t.Errorf("width %d: pane %q missing from the rendered list:\n%s", width, p.Title, plain)
+			}
+		}
+	}
+}
+
 // TestRoutingUpdateMsgHandling verifies that RoutingUpdateMsg updates the model correctly.
 func TestRoutingUpdateMsgHandling(t *testing.T) {
 

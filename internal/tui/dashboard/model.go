@@ -866,11 +866,7 @@ func (m Model) startRendererInit() tea.Cmd {
 		return nil
 	}
 
-	_, detailWidth := layout.SplitProportions(m.width)
-	contentWidth := detailWidth - 4
-	if contentWidth < 20 {
-		contentWidth = 20
-	}
+	contentWidth := m.detailContentWidth()
 	t := m.theme
 
 	return func() tea.Msg {
