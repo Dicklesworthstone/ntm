@@ -94,7 +94,6 @@ export function renderTmux() {
         todo: "Uninstall a tool and see what NTM does without it",
         kind: "source",
         source: ["tools"],
-        scripted: true,
         body: `<div class="tk-bar"><p class="tk-sum" aria-live="polite"><b data-count>${TOOLS.length}</b> of ${TOOLS.length} installed</p><div class="btnrow"><button type="button" class="btn sm" data-all="on">All installed</button><button type="button" class="btn sm" data-all="off">Only tmux</button></div></div>
 <ul class="tk-grid">${TOOLS.map(([n, href, area, does, without]) => {
           const [label, colour] = AREA[area]!;
