@@ -144,5 +144,8 @@ storage.sqlite3-wal.corrupt-*
 **/zz_live_debug_test.go
 # br doctor per-run artifacts
 .doctor/
+
+# Cloudflare CLI cache (account id), written when deploying website/
+.cloudflare/
 .beads/.br-*.lock
 .beads/.br_recovery/
