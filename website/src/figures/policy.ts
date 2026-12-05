@@ -1,4 +1,4 @@
-import { $, $$, embedded, engine, engineStatus, esc } from "./lib";
+import { $, $$, embedded, engine, engineStatus, esc, latest } from "./lib";
 
 interface Verdict {
   command: string;
@@ -17,7 +17,7 @@ export default function mount(root: HTMLElement) {
   const big = $("[data-verdict]", root);
   const reason = $("[data-reason]", root);
   const status = engineStatus($("[data-engine]", root), "internal/policy");
-  let check: ((cmd: string) => Verdict) | undefined;
+  let check: ((cmd: string) => void) | undefined;
 
   function show(v: Verdict) {
     const [cls, label] = ACTION[v.action] ?? ACTION.allow!;
@@ -27,7 +27,7 @@ export default function mount(root: HTMLElement) {
   }
   function evaluate() {
     const cmd = input.value;
-    if (check) return show(check(cmd));
+    if (check) return check(cmd);
     const known = verdicts.find((v) => v.command === cmd);
     if (known) show(known);
   }
@@ -46,7 +46,8 @@ export default function mount(root: HTMLElement) {
 
   engine()
     .then((e) => {
-      check = (cmd) => ({ command: cmd, ...(JSON.parse(e.check(cmd)) as { action: string; reason?: string }) });
+      // The engine answers from its worker; while typing, only the answer for the newest command is shown.
+      check = latest(async (cmd: string): Promise<Verdict> => ({ command: cmd, ...(JSON.parse(await e.check(cmd)) as { action: string; reason?: string }) }), show);
       status.ok();
       root.dataset.live = "";
       evaluate();

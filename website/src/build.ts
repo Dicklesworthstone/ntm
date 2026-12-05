@@ -62,6 +62,21 @@ const figureNames = readdirSync(figureDir)
 const figuresModule = `export const figures = {\n${figureNames
   .map((n) => `  ${JSON.stringify(n)}: () => import(${JSON.stringify(join(figureDir, `${n}.ts`))}),`)
   .join("\n")}\n};\n`;
+// The engine runs in its own worker (a classic script, so importScripts can load wasm_exec.js), off the page's main thread.
+const engineWorker = await Bun.build({
+  entrypoints: [join(figureDir, "_engine-worker.ts")],
+  target: "browser",
+  format: "iife",
+  minify: true,
+  naming: { entry: "engine-[hash].[ext]" },
+  define: {
+    NTM_WASM: JSON.stringify(wasmPath),
+    NTM_WASM_EXEC: JSON.stringify(execPath),
+  },
+});
+if (!engineWorker.success) throw new AggregateError(engineWorker.logs, "The engine's worker did not bundle");
+const enginePath = `/assets/${engineWorker.outputs[0]!.path.replace(/^\.?\//, "")}`;
+emit(enginePath, new Uint8Array(await engineWorker.outputs[0]!.arrayBuffer()));
 const bundle = await Bun.build({
   plugins: [
     {
@@ -79,8 +94,7 @@ const bundle = await Bun.build({
   minify: true,
   naming: { entry: "[name]-[hash].[ext]", chunk: "[name]-[hash].[ext]" },
   define: {
-    NTM_WASM: JSON.stringify(wasmPath),
-    NTM_WASM_EXEC: JSON.stringify(execPath),
+    NTM_ENGINE: JSON.stringify(enginePath),
     NTM_WASM_BYTES: String(wasmTransfer),
   },
 });

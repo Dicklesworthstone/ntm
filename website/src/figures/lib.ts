@@ -1,7 +1,6 @@
 /** Helpers the figures share. */
 
-declare const NTM_WASM: string;
-declare const NTM_WASM_EXEC: string;
+declare const NTM_ENGINE: string;
 declare const NTM_WASM_BYTES: number;
 
 export const calm = typeof matchMedia !== "undefined" && matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -69,39 +68,54 @@ export function toggled(root: ParentNode, name: string, cb: (on: boolean) => voi
 
 /* ---------- NTM's Go code, compiled to WebAssembly ---------- */
 
+/** Each call returns the JSON string engine/wasm/main.go returns, once the engine's worker has answered. */
 export interface Engine {
-  check(command: string): string;
-  parse(capture: string, hint: string): string;
+  check(command: string): Promise<string>;
+  parse(capture: string, hint: string): Promise<string>;
 }
 let loading: Promise<Engine> | undefined;
 
-/** Loads internal/policy and internal/agent, compiled to WebAssembly (one module for both). */
+/**
+ * Loads internal/policy and internal/agent, compiled to WebAssembly (one module for both), in a worker
+ * (_engine-worker.ts): starting Go takes a few hundred milliseconds in one go, which on this thread would
+ * stall scrolling and input. Fails where workers or WebAssembly are missing.
+ */
 export function engine(): Promise<Engine> {
-  loading ??= (async () => {
-    const g = globalThis as unknown as { Go?: new () => { importObject: WebAssembly.Imports; run(i: WebAssembly.Instance): Promise<void> }; ntmEngine?: Engine };
-    if (!g.Go) {
-      await new Promise<void>((ok, fail) => {
-        const s = document.createElement("script");
-        s.src = NTM_WASM_EXEC;
-        s.onload = () => ok();
-        s.onerror = () => fail(Error("wasm_exec.js did not load"));
-        document.head.append(s);
+  loading ??= new Promise((ok, fail) => {
+    const worker = new Worker(NTM_ENGINE);
+    const waiting = new Map<number, { ok: (json: string) => void; fail: (err: Error) => void }>();
+    let next = 0;
+    const call = (fn: keyof Engine, args: string[]) =>
+      new Promise<string>((ok, fail) => {
+        waiting.set(++next, { ok, fail });
+        worker.postMessage({ id: next, fn, args });
       });
-    }
-    const go = new g.Go!();
-    const ready = new Promise<void>((ok) => addEventListener("ntm-engine-ready", () => ok(), { once: true }));
-    const res = fetch(NTM_WASM);
-    const { instance } =
-      "instantiateStreaming" in WebAssembly
-        ? await WebAssembly.instantiateStreaming(res, go.importObject).catch(async () =>
-            WebAssembly.instantiate(await (await fetch(NTM_WASM)).arrayBuffer(), go.importObject),
-          )
-        : await WebAssembly.instantiate(await (await res).arrayBuffer(), go.importObject);
-    void go.run(instance);
-    await ready;
-    return g.ntmEngine!;
-  })();
+    worker.onmessage = ({ data }: MessageEvent<{ id?: number; ready?: true; result?: string; error?: string }>) => {
+      const p = data.id === undefined ? undefined : waiting.get(data.id);
+      if (p) {
+        waiting.delete(data.id!);
+        if (data.error === undefined) p.ok(data.result!);
+        else p.fail(Error(data.error));
+      } else if (data.ready) ok({ check: (command) => call("check", [command]), parse: (capture, hint) => call("parse", [capture, hint]) });
+      else fail(Error(data.error));
+    };
+    worker.onerror = (e) => {
+      const err = Error(e.message || "the engine's worker did not start");
+      fail(err);
+      for (const p of waiting.values()) p.fail(err);
+      waiting.clear();
+    };
+  });
   return loading;
+}
+
+/** Shows only the answer to the newest question: an answer that arrives after a newer question was asked is dropped. */
+export function latest<A extends unknown[], R>(ask: (...args: A) => Promise<R>, show: (answer: R) => void) {
+  let asked = 0;
+  return (...args: A) => {
+    const n = ++asked;
+    ask(...args).then((answer) => n === asked && show(answer), console.error);
+  };
 }
 export const engineSize = () => `${(NTM_WASM_BYTES / 1e6).toFixed(1)} MB`;
 

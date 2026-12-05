@@ -1,0 +1,53 @@
+/**
+ * The engine's own thread: NTM's Go code (internal/policy and internal/agent, one WebAssembly module) runs in
+ * this dedicated worker. Starting it (Go's runtime and package init, and the first calls) takes a few hundred
+ * milliseconds in one go on a slow phone, which on the page's main thread would stall scrolling, animation
+ * and input. The page sends { id, fn, args } and gets back { id, result } or { id, error }; once Go is up it
+ * gets { ready: true }, or { error } if it could not start.
+ *
+ * src/build.ts bundles this file on its own, as a classic worker script, with NTM_WASM and NTM_WASM_EXEC defined.
+ */
+
+declare const NTM_WASM: string;
+declare const NTM_WASM_EXEC: string;
+
+type Call = { id: number; fn: "check" | "parse"; args: string[] };
+const scope = globalThis as unknown as {
+  Go: new () => { importObject: WebAssembly.Imports; run(i: WebAssembly.Instance): Promise<void> };
+  ntmEngine?: Record<Call["fn"], (...args: string[]) => string>;
+  importScripts(...urls: string[]): void;
+  postMessage(message: unknown): void;
+  addEventListener(type: string, cb: () => void, o?: AddEventListenerOptions): void;
+  onmessage: ((e: MessageEvent<Call>) => void) | null;
+};
+
+async function start() {
+  scope.importScripts(NTM_WASM_EXEC);
+  const go = new scope.Go();
+  // engine/wasm/main.go dispatches this on globalThis, which here is the worker.
+  const ready = new Promise<void>((ok) => scope.addEventListener("ntm-engine-ready", () => ok(), { once: true }));
+  const res = fetch(NTM_WASM);
+  const { instance } =
+    "instantiateStreaming" in WebAssembly
+      ? await WebAssembly.instantiateStreaming(res, go.importObject).catch(async () =>
+          WebAssembly.instantiate(await (await fetch(NTM_WASM)).arrayBuffer(), go.importObject),
+        )
+      : await WebAssembly.instantiate(await (await res).arrayBuffer(), go.importObject);
+  void go.run(instance);
+  await ready;
+  return scope.ntmEngine!;
+}
+
+start().then(
+  (engine) => {
+    scope.onmessage = ({ data: { id, fn, args } }) => {
+      try {
+        scope.postMessage({ id, result: engine[fn](...args) });
+      } catch (err) {
+        scope.postMessage({ id, error: String(err) });
+      }
+    };
+    scope.postMessage({ ready: true });
+  },
+  (err) => scope.postMessage({ error: String(err) }),
+);

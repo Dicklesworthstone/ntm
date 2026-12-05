@@ -1,4 +1,4 @@
-import { $, embedded, engine, engineStatus, esc } from "./lib";
+import { $, embedded, engine, engineStatus, esc, latest } from "./lib";
 
 interface Reading {
   file: string;
@@ -28,7 +28,7 @@ export default function mount(root: HTMLElement) {
   const file = $("[data-file]", root);
   const status = engineStatus($("[data-engine]", root), "internal/agent");
   let current = 0;
-  let live: ((capture: string, hint: string) => Reading) | undefined;
+  let live: ((capture: string, hint: string) => void) | undefined;
 
   function show(r: Reading) {
     const [cls, label] = state(r);
@@ -49,24 +49,21 @@ export default function mount(root: HTMLElement) {
     current = i;
     area.value = captures[i]!;
     file.textContent = readings[i]!.file;
-    if (live) show(live(area.value, readings[i]!.hint));
+    if (live) live(area.value, readings[i]!.hint);
     else show(readings[i]!);
   }
   select.addEventListener("change", () => pick(Number(select.value)));
 
-  let queued = 0;
-  area.addEventListener("input", () => {
-    if (!live) return;
-    cancelAnimationFrame(queued);
-    queued = requestAnimationFrame(() => show(live!(area.value, readings[current]!.hint)));
-  });
+  // Read as typed: the parse runs in the engine's worker, so nothing here needs to wait for a frame.
+  area.addEventListener("input", () => live?.(area.value, readings[current]!.hint));
 
   engine()
     .then((e) => {
-      live = (capture, hint) => JSON.parse(e.parse(capture, hint)) as Reading;
+      // While typing, only the reading of the newest capture is shown.
+      live = latest(async (capture: string, hint: string) => JSON.parse(await e.parse(capture, hint)) as Reading, show);
       status.ok();
       root.dataset.live = "";
-      show(live(area.value, readings[current]!.hint));
+      live(area.value, readings[current]!.hint);
     })
     .catch((err) => {
       console.error(err);
