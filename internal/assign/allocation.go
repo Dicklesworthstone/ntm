@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/Dicklesworthstone/ntm/internal/assignment"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
 
@@ -50,6 +51,7 @@ const (
 	AllocationReasonResourcePressure  AllocationReasonCode = "resource_pressure"
 	AllocationReasonAgentCapability   AllocationReasonCode = "agent_capability"
 	AllocationReasonAgentTypeMismatch AllocationReasonCode = "agent_type_mismatch"
+	AllocationReasonAgentTypeRequired AllocationReasonCode = "agent_type_required"
 	AllocationReasonFairnessBalance   AllocationReasonCode = "fairness_balance"
 	AllocationReasonStarvationRisk    AllocationReasonCode = "starvation_risk"
 	AllocationReasonBVMissing         AllocationReasonCode = "bv_missing"
@@ -88,6 +90,11 @@ type AllocationReadyBead struct {
 	CriticalPath        bool             `json:"critical_path,omitempty"`
 	ResourceCost        float64          `json:"resource_cost,omitempty"`
 	PreferredAgentTypes []tmux.AgentType `json:"preferred_agent_types,omitempty"`
+	// RequiredAgentTypes is the hard requirement from `[assign]
+	// label_agent_types` (ntm#415). Unlike PreferredAgentTypes it is never
+	// traded against score, and --relax does not lift it. A rejected
+	// candidate's reason already names the rule, so it is not serialized.
+	RequiredAgentTypes assignment.AgentTypeRequirement `json:"-"`
 }
 
 // AllocationAgent is the planner's normalized worker row.
@@ -449,6 +456,15 @@ func (p *AllocationPlanner) scoreCandidate(
 		Decision:   AllocationDecisionAlternative,
 	}
 
+	// Label routing is a property of the pair, not of the pane's state, so it
+	// is checked first: a pane of a disallowed agent type is never a
+	// candidate, whatever its score or the relaxation in force.
+	if !bead.RequiredAgentTypes.Allows(worker.AgentType) {
+		candidate.Decision = AllocationDecisionReject
+		candidate.ReasonCodes = []AllocationReasonCode{AllocationReasonAgentTypeRequired}
+		candidate.Reason = buildAllocationReason(candidate.ReasonCodes) + ": " + bead.RequiredAgentTypes.Reason()
+		return candidate
+	}
 	if !worker.Idle {
 		candidate.Decision = AllocationDecisionReject
 		candidate.ReasonCodes = []AllocationReasonCode{AllocationReasonAgentBusy}
@@ -830,6 +846,8 @@ func allocationReasonText(reason AllocationReasonCode) string {
 		return "agent capability matches task type"
 	case AllocationReasonAgentTypeMismatch:
 		return "agent type does not match preferred type"
+	case AllocationReasonAgentTypeRequired:
+		return "bead labels route it to another agent type"
 	case AllocationReasonFairnessBalance:
 		return "fairness favors a less-used agent"
 	case AllocationReasonStarvationRisk:

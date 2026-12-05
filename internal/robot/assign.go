@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -228,7 +229,7 @@ func GetAssignRecommendations(ctx context.Context, opts AssignOptions) ([]Distri
 
 	// Generate recommendations through the strategy planner, preserving the
 	// dependency graph (unblocks) signal for the graph-aware strategies.
-	recs := planAssignments(agents, readyBeads, unblocksIndex(assignableRecommendations), strategy, idleAgentPanes, opts.Relax)
+	recs := planAssignments(agents, readyBeads, unblocksIndex(assignableRecommendations), strategy, idleAgentPanes, opts.Relax, bv.LabelAgentTypesForProject(projectDir))
 
 	// Convert to DistributeRecommendation format
 	var result []DistributeRecommendation
@@ -365,6 +366,9 @@ func GetAssign(ctx context.Context, opts AssignOptions) (*AssignOutput, error) {
 	}
 	assignable, unassignable := classifyAssignableRecommendationsForProject(projectDir, actionable, 50)
 	readyBeads := filterAssignableBeadPreviewsForProject(projectDir, assignable, 0)
+	routing := bv.LabelAgentTypesForProject(projectDir)
+	readyBeads, unroutable := withoutUnroutableAssignBeads(readyBeads, idleAssignAgents(agents, idleAgentPanes), routing)
+	unassignable = append(unassignable, unroutable...)
 
 	// Assign --relax is the score floor inside planAssignments. Do not also
 	// widen this pool to thinking agents; that would undo the eligibility gate.
@@ -394,7 +398,7 @@ func GetAssign(ctx context.Context, opts AssignOptions) (*AssignOutput, error) {
 
 	// Generate recommendations through the strategy planner, preserving the
 	// dependency graph (unblocks) signal for the graph-aware strategies.
-	recommendations := planAssignments(agents, readyBeads, unblocksIndex(assignable), strategy, idleAgentPanes, opts.Relax)
+	recommendations := planAssignments(agents, readyBeads, unblocksIndex(assignable), strategy, idleAgentPanes, opts.Relax, routing)
 	if recommendations == nil {
 		recommendations = make([]AssignRecommend, 0)
 	}
@@ -747,6 +751,7 @@ func filterAssignableBeadPreviewsWithGate(recommendations []bv.TriageRecommendat
 			Title:    recommendation.Title,
 			Priority: fmt.Sprintf("P%d", recommendation.Priority),
 			Type:     recommendation.Type,
+			Labels:   append([]string(nil), recommendation.Labels...),
 		})
 	}
 	return previews
@@ -905,39 +910,86 @@ func filterDurablyOccupiedAssignAgents(idleAgentPanes []string, activeAssignment
 // bead -> next idle agent, no scoring). Every other strategy runs the real
 // planner in internal/assign, which scores agent/bead pairs against the
 // capability matrix and, for "dependency", the bead graph's unblocks fan-out.
-func planAssignments(agents []assignAgentInfo, beads []bv.BeadPreview, unblocks map[string][]string, strategy string, idleAgents []string, relax bool) []AssignRecommend {
-	// Create a map of idle agents for quick lookup
-	idleSet := make(map[string]bool)
+func planAssignments(agents []assignAgentInfo, beads []bv.BeadPreview, unblocks map[string][]string, strategy string, idleAgents []string, relax bool, routing assignmentstore.LabelAgentTypes) []AssignRecommend {
+	idleAgentDetails := idleAssignAgents(agents, idleAgents)
+	if normalizeAssignStrategy(strategy) == "simple" {
+		return sequentialAssignments(idleAgentDetails, beads, routing)
+	}
+	return plannerAssignments(idleAgentDetails, beads, unblocks, strategy, relax, routing)
+}
+
+// idleAssignAgents returns the details of the idle panes, in observation order.
+func idleAssignAgents(agents []assignAgentInfo, idleAgents []string) []assignAgentInfo {
+	idleSet := make(map[string]bool, len(idleAgents))
 	for _, a := range idleAgents {
 		idleSet[a] = true
 	}
-
-	// Get idle agent details
 	var idleAgentDetails []assignAgentInfo
 	for _, a := range agents {
 		if idleSet[a.paneID] {
 			idleAgentDetails = append(idleAgentDetails, a)
 		}
 	}
+	return idleAgentDetails
+}
 
-	if normalizeAssignStrategy(strategy) == "simple" {
-		return sequentialAssignments(idleAgentDetails, beads)
+// withoutUnroutableAssignBeads sets aside beads whose `[assign]
+// label_agent_types` labels allow none of the idle panes (ntm#415), reporting
+// each with reason no_matching_agent_type and the rule that excluded it. The
+// planners enforce the rule pair by pair; this only names beads that no idle
+// pane may take.
+func withoutUnroutableAssignBeads(beads []bv.BeadPreview, idleAgentDetails []assignAgentInfo, routing assignmentstore.LabelAgentTypes) ([]bv.BeadPreview, []UnassignableBead) {
+	if len(routing) == 0 || len(idleAgentDetails) == 0 {
+		return beads, nil
 	}
-	return plannerAssignments(idleAgentDetails, beads, unblocks, strategy, relax)
+	kept := make([]bv.BeadPreview, 0, len(beads))
+	var unroutable []UnassignableBead
+	for _, bead := range beads {
+		requirement := routing.Requirement(bead.Labels)
+		if !requirement.Constrained() || slices.ContainsFunc(idleAgentDetails, func(candidate assignAgentInfo) bool {
+			return requirement.Allows(tmux.AgentType(candidate.agentType))
+		}) {
+			kept = append(kept, bead)
+			continue
+		}
+		detail := requirement.Reason()
+		if len(requirement.Allowed) > 0 {
+			detail += "; no idle pane has that agent type"
+		}
+		unroutable = append(unroutable, UnassignableBead{
+			ID: bead.ID, Title: bead.Title,
+			Reason: assign.SkipReasonNoMatchingAgentType + ": " + detail,
+		})
+	}
+	return kept, unroutable
 }
 
 // sequentialAssignments implements the "simple" strategy: pair beads with
 // idle agents in order, with no strategy scoring. Confidence is the raw
 // capability score for the pairing and the reasoning says exactly that.
-func sequentialAssignments(idleAgentDetails []assignAgentInfo, beads []bv.BeadPreview) []AssignRecommend {
+// Each bead takes the first unused idle agent its routing labels allow, so
+// without routing labels bead i pairs with agent i.
+func sequentialAssignments(idleAgentDetails []assignAgentInfo, beads []bv.BeadPreview, routing assignmentstore.LabelAgentTypes) []AssignRecommend {
 	recommendations := make([]AssignRecommend, 0)
-	beadIdx := 0
-	for _, agent := range idleAgentDetails {
-		if beadIdx >= len(beads) {
-			break // No more beads to assign
+	used := make([]bool, len(idleAgentDetails))
+	for _, bead := range beads {
+		if len(recommendations) >= len(idleAgentDetails) {
+			break // Every idle agent has a bead
 		}
+		requirement := routing.Requirement(bead.Labels)
+		chosen := -1
+		for index, candidate := range idleAgentDetails {
+			if !used[index] && requirement.Allows(tmux.AgentType(candidate.agentType)) {
+				chosen = index
+				break
+			}
+		}
+		if chosen < 0 {
+			continue
+		}
+		used[chosen] = true
+		agent := idleAgentDetails[chosen]
 
-		bead := beads[beadIdx]
 		confidence := calculateConfidence(agent.agentType, bead)
 		reasoning := generateReasoning(agent.agentType, bead)
 
@@ -952,8 +1004,6 @@ func sequentialAssignments(idleAgentDetails []assignAgentInfo, beads []bv.BeadPr
 			Confidence: confidence,
 			Reasoning:  reasoning,
 		})
-
-		beadIdx++
 	}
 
 	return recommendations
@@ -962,7 +1012,7 @@ func sequentialAssignments(idleAgentDetails []assignAgentInfo, beads []bv.BeadPr
 // plannerAssignments routes the graph-aware strategies through the real
 // planner in internal/assign and adapts its output back to the robot
 // envelope, keeping at most one bead per pane (the bulk-assign contract).
-func plannerAssignments(idleAgentDetails []assignAgentInfo, beads []bv.BeadPreview, unblocks map[string][]string, strategy string, relax bool) []AssignRecommend {
+func plannerAssignments(idleAgentDetails []assignAgentInfo, beads []bv.BeadPreview, unblocks map[string][]string, strategy string, relax bool, routing assignmentstore.LabelAgentTypes) []AssignRecommend {
 	if len(idleAgentDetails) == 0 || len(beads) == 0 {
 		return []AssignRecommend{}
 	}
@@ -985,11 +1035,13 @@ func plannerAssignments(idleAgentDetails []assignAgentInfo, beads []bv.BeadPrevi
 	for _, b := range beads {
 		previewByID[b.ID] = b
 		planBeads = append(planBeads, assign.Bead{
-			ID:          b.ID,
-			Title:       b.Title,
-			Priority:    parsePriority(b.Priority),
-			TaskType:    planTaskType(b),
-			UnblocksIDs: unblocks[b.ID],
+			ID:                 b.ID,
+			Title:              b.Title,
+			Priority:           parsePriority(b.Priority),
+			TaskType:           planTaskType(b),
+			UnblocksIDs:        unblocks[b.ID],
+			Labels:             append([]string(nil), b.Labels...),
+			RequiredAgentTypes: routing.Requirement(b.Labels),
 		})
 	}
 

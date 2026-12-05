@@ -96,6 +96,8 @@ const (
 	assignWatchOverlayKey         = "F12"
 	assignObservationStageTimeout = statuspkg.DispatchObservationMaxAge - time.Second
 	handledBeadRecentWindow       = 90 * time.Second
+	// assignPlanningWindow caps how many ready beads one plan considers.
+	assignPlanningWindow = 50
 )
 
 var collectAssignAllocationPressure = collectLiveAssignAllocationPressure
@@ -578,6 +580,12 @@ func configureAuthoritativeAssignmentPolicy(projectDir string) error {
 	if err := bv.ConfigureProjectOperatorGatedLabels(projectDir, effective.Assign.OperatorGatedLabels); err != nil {
 		return markCLIInvalidInput(fmt.Errorf("register assignment safety policy for %s: %w", projectDir, err))
 	}
+	if err := config.ValidateLabelAgentTypes(effective.Assign.LabelAgentTypes); err != nil {
+		return markCLIInvalidInput(fmt.Errorf("assignment routing policy for %s: %w", projectDir, err))
+	}
+	if err := bv.ConfigureProjectLabelAgentTypes(projectDir, effective.Assign.LabelAgentTypes); err != nil {
+		return markCLIInvalidInput(fmt.Errorf("register assignment routing policy for %s: %w", projectDir, err))
+	}
 	if err := bv.ConfigureProjectWorkSourcePolicy(projectDir, effective.Assign.WorkSource.Policy()); err != nil {
 		return markCLIInvalidInput(fmt.Errorf("register work-source policy for %s: %w", projectDir, err))
 	}
@@ -910,6 +918,7 @@ func partitionActionableRecommendationsForAssignment(
 			ID:       rec.ID,
 			Title:    rec.Title,
 			Priority: fmt.Sprintf("P%d", rec.Priority),
+			Labels:   append([]string(nil), rec.Labels...),
 		})
 	}
 	slices.SortStableFunc(ready, func(a, b bv.BeadPreview) int {
@@ -1165,6 +1174,9 @@ type SkippedItem struct {
 	BeadTitle    string   `json:"bead_title"`
 	Reason       string   `json:"reason"`
 	BlockedByIDs []string `json:"blocked_by_ids,omitempty"`
+	// Detail explains a reason token in operator terms when the token alone
+	// does not, e.g. which label routes the bead to which agent type.
+	Detail string `json:"detail,omitempty"`
 }
 
 // AssignSummaryEnhanced contains summary statistics.
@@ -1463,10 +1475,6 @@ func getAssignOutputEnhanced(ctx context.Context, opts *AssignCommandOptions) (*
 	var deferredBeads []SkippedItem
 	readyBeads, deferredBeads = withoutDeferredBeads(readyBeads, opts.beadDeferrals, time.Now())
 
-	if len(readyBeads) > 50 {
-		readyBeads = readyBeads[:50]
-	}
-
 	allSkipped := append(append(blockedBeads, cyclicBeads...), deferredBeads...)
 
 	idleAgents, err = assignRoleEligibleAgents(idleAgents, projectDir, opts.Template)
@@ -1475,7 +1483,7 @@ func getAssignOutputEnhanced(ctx context.Context, opts *AssignCommandOptions) (*
 	}
 	markRoleIneligiblePanes(paneVerdicts, idleAgents, opts.Template)
 
-	neededCandidates := len(readyBeads)
+	neededCandidates := min(len(readyBeads), assignPlanningWindow)
 	if opts.Limit > 0 && opts.Limit < neededCandidates {
 		neededCandidates = opts.Limit
 	}
@@ -1484,6 +1492,17 @@ func getAssignOutputEnhanced(ctx context.Context, opts *AssignCommandOptions) (*
 	)
 	if err != nil {
 		return nil, err
+	}
+
+	// Set aside beads that label routing sends to no available pane before
+	// the planning window, so they cannot crowd routable work out of it.
+	var unroutableBeads []SkippedItem
+	if len(candidateAgents) > 0 {
+		readyBeads, unroutableBeads = withoutUnroutableBeads(readyBeads, candidateAgents, assignLabelAgentTypes(opts))
+		allSkipped = append(allSkipped, unroutableBeads...)
+	}
+	if len(readyBeads) > assignPlanningWindow {
+		readyBeads = readyBeads[:assignPlanningWindow]
 	}
 
 	result := &AssignOutputEnhanced{
@@ -1496,7 +1515,7 @@ func getAssignOutputEnhanced(ctx context.Context, opts *AssignCommandOptions) (*
 		Skipped:            allSkipped,
 		Panes:              paneVerdicts,
 		Summary: AssignSummaryEnhanced{
-			TotalBeadCount:     len(readyBeads) + len(blockedBeads) + cycleWarnings + len(deferredBeads),
+			TotalBeadCount:     len(readyBeads) + len(blockedBeads) + cycleWarnings + len(deferredBeads) + len(unroutableBeads),
 			ActionableCount:    len(readyBeads),
 			BlockedCount:       countSkippedByReason(blockedBeads, "blocked_by_dependency"),
 			IdleAgents:         len(idleAgents),
@@ -1590,6 +1609,46 @@ func generateAssignmentsEnhancedWithPlan(ctx context.Context, agents []assignAge
 	return generateAssignmentsLegacy(agents, beads, opts), nil
 }
 
+// assignLabelAgentTypes is the `[assign] label_agent_types` policy registered
+// for the command's authoritative project (ntm#415).
+func assignLabelAgentTypes(opts *AssignCommandOptions) assignment.LabelAgentTypes {
+	if opts == nil {
+		return bv.LabelAgentTypesForProject("")
+	}
+	return bv.LabelAgentTypesForProject(opts.ProjectDir)
+}
+
+// withoutUnroutableBeads sets aside beads whose routing labels allow none of
+// the given panes, naming the reason (ntm#415). The planners enforce the rule
+// pair by pair; this only reports beads that no available pane may take.
+func withoutUnroutableBeads(beads []bv.BeadPreview, agents []assignAgentInfo, routing assignment.LabelAgentTypes) ([]bv.BeadPreview, []SkippedItem) {
+	if len(routing) == 0 {
+		return beads, nil
+	}
+	kept := make([]bv.BeadPreview, 0, len(beads))
+	var skipped []SkippedItem
+	for _, bead := range beads {
+		requirement := routing.Requirement(bead.Labels)
+		if !requirement.Constrained() || slices.ContainsFunc(agents, func(candidate assignAgentInfo) bool {
+			return requirement.Allows(tmux.AgentType(candidate.agentType))
+		}) {
+			kept = append(kept, bead)
+			continue
+		}
+		detail := requirement.Reason()
+		if len(requirement.Allowed) > 0 {
+			detail += "; no available pane has that agent type"
+		}
+		skipped = append(skipped, SkippedItem{
+			BeadID:    bead.ID,
+			BeadTitle: bead.Title,
+			Reason:    assign.SkipReasonNoMatchingAgentType,
+			Detail:    detail,
+		})
+	}
+	return kept, skipped
+}
+
 func usesAllocationPlanner(opts *AssignCommandOptions) bool {
 	if opts == nil {
 		return true
@@ -1622,12 +1681,14 @@ func generateAssignmentsLegacy(agents []assignAgentInfo, beads []bv.BeadPreview,
 			AgentName: assignmentAgentIdentityForPane(opts.ProjectDir, opts.Session, ag.agentType, ag.pane, multiWindow),
 		})
 	}
+	routing := assignLabelAgentTypes(opts)
 	planBeads := make([]assign.LegacyPlanBead, 0, len(beads))
 	for _, bead := range beads {
 		planBeads = append(planBeads, assign.LegacyPlanBead{
-			ID:       bead.ID,
-			Title:    bead.Title,
-			Priority: bead.Priority,
+			ID:                 bead.ID,
+			Title:              bead.Title,
+			Priority:           bead.Priority,
+			RequiredAgentTypes: routing.Requirement(bead.Labels),
 		})
 	}
 
@@ -1719,7 +1780,7 @@ func buildAssignAllocationInput(ctx context.Context, agents []assignAgentInfo, b
 
 	return assign.AllocationInput{
 		Relax:      opts != nil && opts.Relax,
-		ReadyBeads: buildAssignAllocationBeads(beads),
+		ReadyBeads: buildAssignAllocationBeads(beads, assignLabelAgentTypes(opts)),
 		Agents:     allocationAgents,
 		Sessions: []assign.AllocationSession{{
 			Name:              session,
@@ -1770,16 +1831,18 @@ func loadAssignAllocationStats(session string) assignAllocationStats {
 	return stats
 }
 
-func buildAssignAllocationBeads(beads []bv.BeadPreview) []assign.AllocationReadyBead {
+func buildAssignAllocationBeads(beads []bv.BeadPreview, routing assignment.LabelAgentTypes) []assign.AllocationReadyBead {
 	out := make([]assign.AllocationReadyBead, 0, len(beads))
 	for _, bead := range beads {
 		taskType := assign.InferTaskType(bead.Title)
 		out = append(out, assign.AllocationReadyBead{
-			ID:           bead.ID,
-			Title:        bead.Title,
-			TaskType:     taskType,
-			Priority:     assign.ParsePriorityString(bead.Priority),
-			ResourceCost: assign.EstimateBeadResourceCost(bead.Title, taskType),
+			ID:                 bead.ID,
+			Title:              bead.Title,
+			TaskType:           taskType,
+			Priority:           assign.ParsePriorityString(bead.Priority),
+			Labels:             append([]string(nil), bead.Labels...),
+			ResourceCost:       assign.EstimateBeadResourceCost(bead.Title, taskType),
+			RequiredAgentTypes: routing.Requirement(bead.Labels),
 		})
 	}
 	return out

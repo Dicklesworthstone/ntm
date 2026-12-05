@@ -471,6 +471,30 @@ every candidate's labels from both `br ready` and `br list --status open` so
 epics are covered. Any plan command, parse, structure, ID, label lookup, or
 coverage failure stops automated assignment before dispatch.
 
+Labels can also route work to particular agent types. A bead carrying a mapped
+label goes only to a pane whose agent type is listed for that label; a bead
+with several mapped labels needs a pane that satisfies all of them. Labels that
+are not mapped change nothing:
+
+```toml
+[assign]
+label_agent_types = { "fam:neon" = ["agy"], "fam:sol" = ["cc", "cod"] }
+```
+
+Labels match case-insensitively and agent types accept aliases (`claude` for
+`cc`, `codex` for `cod`). A project `.ntm/config.toml` entry replaces the
+global entry for the same label and leaves the others in force. Every
+`ntm assign` strategy, `assign --watch`, `coordinator run`, `--robot-assign`,
+`ntm send --distribute`, `--robot-bulk-assign`, `--robot-spawn
+--spawn-assign-work`, and `--robot-restart-pane --restart-bead` honour the
+mapping. The check made just before each claim re-reads the bead's labels, so
+`ntm assign --pane` to a pane of the wrong type is refused with
+`BEAD_INELIGIBLE`. A bead that no available pane may take is listed under
+`skipped` with reason `no_matching_agent_type` and a `detail` naming the rule
+(`--robot-assign` lists it under `unassignable_beads` with a reason that starts
+with `no_matching_agent_type:`). `ntm config validate` rejects unknown agent
+types, empty lists, and blank labels.
+
 Executing assignment paths can recover a corrupt local Beads SQLite index
 before reading the evidence needed to claim work. This includes automatic and
 watch assignment, coordinator assignment, and robot assignment preparation.

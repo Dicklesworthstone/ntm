@@ -176,6 +176,10 @@ type BeadPreview struct {
 	Title    string `json:"title"`
 	Priority string `json:"priority"`       // e.g., "P0", "P1"
 	Type     string `json:"type,omitempty"` // task, bug, feature, epic, etc.
+	// Labels carries the verified plan's labels into assignment planning,
+	// where `[assign] label_agent_types` routes the bead (ntm#415). It is
+	// planning input only and not part of any output schema.
+	Labels []string `json:"-"`
 }
 
 // BeadInProgress represents an in-progress bead with assignee

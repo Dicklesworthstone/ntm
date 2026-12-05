@@ -118,10 +118,13 @@ type ProjectDefaults struct {
 // ProjectAssign holds the assignment settings that repositories may safely
 // add to the global configuration. Project labels can add operator gates but
 // cannot remove the user's global gates, and a project's work-source policy
-// can tighten the user's but never loosen it.
+// can tighten the user's but never loosen it. A project's label_agent_types
+// entry replaces the global entry for the same label; other global entries
+// stay in force.
 type ProjectAssign struct {
-	OperatorGatedLabels []string         `toml:"operator_gated_labels"`
-	WorkSource          WorkSourceConfig `toml:"work_source"`
+	OperatorGatedLabels []string            `toml:"operator_gated_labels"`
+	LabelAgentTypes     map[string][]string `toml:"label_agent_types"`
+	WorkSource          WorkSourceConfig    `toml:"work_source"`
 }
 
 // ProjectAlerts holds project-scoped alert overrides. Pointer fields preserve
@@ -464,6 +467,8 @@ cm = true
 # Additional approval labels for this repository. These extend the user's
 # global and NTM built-in gates; project config cannot remove a gate.
 # operator_gated_labels = ["security-review", "legal-approval"]
+# Send beads with these labels only to panes of the listed agent types.
+# label_agent_types = { "fam:neon" = ["agy"], "fam:sol" = ["cc", "cod"] }
 
 [palette]
 # file = "palette.md"  # Relative to .ntm/

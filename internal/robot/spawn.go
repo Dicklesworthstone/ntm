@@ -3144,8 +3144,10 @@ func assignWorkToAgentsWithError(ctx context.Context, output *SpawnOutput, workD
 		return spawnAssignmentPlanErrors(readyAgents, workItems, errors.New("spawn assignment guarded claim policy is unavailable")), nil
 	}
 	operatorGatedLabels := []string(nil)
+	var labelAgentTypes assignment.LabelAgentTypes
 	if cfg != nil {
 		operatorGatedLabels = append(operatorGatedLabels, cfg.Assign.OperatorGatedLabels...)
+		labelAgentTypes = assignment.NewLabelAgentTypes(cfg.Assign.LabelAgentTypes)
 	}
 	claimPort := newRobotAtomicClaimPort(workDir, func(ctx context.Context, dir, beadID, actor string) (bv.BeadClaimResult, error) {
 		return deps.ClaimBeadWithOperatorGatedLabels(ctx, dir, beadID, actor, operatorGatedLabels)
@@ -3372,7 +3374,7 @@ func assignWorkToAgentsWithError(ctx context.Context, output *SpawnOutput, workD
 				return deps.GetBeadStatus(statusCtx, workDir, beadID)
 			}))
 		coordinator = coordinator.WithAssignmentEligibilityAuthorizationPort(
-			newRobotAtomicEligibilityAuthorizationPort(workDir, operatorGatedLabels, deps.GetBeadDetails),
+			newRobotAtomicEligibilityAuthorizationPort(workDir, operatorGatedLabels, labelAgentTypes, deps.GetBeadDetails),
 		)
 		request := spawnAtomicRequest(
 			item, target, pane.Index, agent.Type, agentName, prompt, idempotencyKey, requireReservation, reservationPaths,

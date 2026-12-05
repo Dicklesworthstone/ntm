@@ -466,6 +466,7 @@ func newCLIAtomicReservationPort(reservationMgr *assign.FileReservationManager, 
 
 func newCLIAtomicAssignmentCoordinator(store *assignment.AssignmentStore, projectDir string, reservationMgr *assign.FileReservationManager, allowBusy ...bool) *assignment.AtomicCoordinator {
 	operatorGatedLabels := bv.OperatorGatedLabelsForProject(projectDir)
+	labelAgentTypes := bv.LabelAgentTypesForProject(projectDir)
 	claimPort := assignment.ClaimFunc(func(ctx context.Context, beadID, actor string) (assignment.ClaimReceipt, error) {
 		claim, err := claimBeadForAssignmentWithPolicy(ctx, projectDir, beadID, actor, operatorGatedLabels)
 		if err != nil {
@@ -521,7 +522,7 @@ func newCLIAtomicAssignmentCoordinator(store *assignment.AssignmentStore, projec
 				if err != nil {
 					return err
 				}
-				return validateCLIAtomicAssignmentDetailsWithPolicy(details, request, operatorGatedLabels)
+				return validateCLIAtomicAssignmentDetailsWithPolicy(details, request, operatorGatedLabels, labelAgentTypes)
 			},
 		)).
 		WithWorkingReplacementAuthorizationPort(assignment.WorkingReplacementAuthorizationFunc(
@@ -530,9 +531,11 @@ func newCLIAtomicAssignmentCoordinator(store *assignment.AssignmentStore, projec
 				if err != nil {
 					return assignment.WorkingReplacementAuthorization{}, err
 				}
+				// Ownership proof for the working generation only; the new
+				// generation's own eligibility check applies label routing.
 				if err := validateCLIAtomicAssignmentDetailsWithPolicy(details, assignment.AssignmentEligibilityAuthorizationRequest{
 					BeadID: beadID, ClaimActor: details.Assignee, AllowOwnedInProgress: true,
-				}, operatorGatedLabels); err != nil {
+				}, operatorGatedLabels, nil); err != nil {
 					return assignment.WorkingReplacementAuthorization{}, err
 				}
 				return assignment.WorkingReplacementAuthorization{Status: details.Status, Assignee: details.Assignee}, nil
@@ -546,12 +549,14 @@ func newCLIAtomicAssignmentCoordinator(store *assignment.AssignmentStore, projec
 	))
 }
 
-func validateCLIAtomicAssignmentDetailsWithPolicy(details *bv.BeadAssignmentDetails, request assignment.AssignmentEligibilityAuthorizationRequest, operatorGatedLabels []string) error {
+func validateCLIAtomicAssignmentDetailsWithPolicy(details *bv.BeadAssignmentDetails, request assignment.AssignmentEligibilityAuthorizationRequest, operatorGatedLabels []string, labelAgentTypes assignment.LabelAgentTypes) error {
 	err := bv.ValidateBeadAssignmentAuthorizationWithOperatorGatedLabels(details, bv.BeadAssignmentAuthorization{
 		BeadID: request.BeadID, ExpectedAssignee: request.ClaimActor,
 		AllowUnassignedOpen:  request.AllowUnassignedOpen,
 		AllowOwnedOpen:       request.AllowOwnedOpen,
 		AllowOwnedInProgress: request.AllowOwnedInProgress,
+		AgentType:            request.AgentType,
+		LabelAgentTypes:      labelAgentTypes,
 	}, operatorGatedLabels)
 	if errors.Is(err, bv.ErrBeadAssignmentIneligible) {
 		return fmt.Errorf("%w: %v", assignment.ErrClaimIneligible, err)

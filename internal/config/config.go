@@ -1343,6 +1343,13 @@ type AssignConfig struct {
 	// never dispatches beads carrying any of these labels. Matching is
 	// case-insensitive; extras extend the defaults and cannot remove them (#223).
 	OperatorGatedLabels []string `toml:"operator_gated_labels"`
+	// LabelAgentTypes routes labelled beads to agent types (ntm#415): a bead
+	// carrying a mapped label may go only to a pane whose agent type is listed,
+	// e.g. { "fam:neon" = ["agy"] }. Several mapped labels on one bead must all
+	// be satisfied. Labels are matched case-insensitively; agent types accept
+	// aliases (claude = cc). Every assign strategy, `assign --watch`,
+	// `coordinator run`, and the final pre-claim check apply it.
+	LabelAgentTypes map[string][]string `toml:"label_agent_types"`
 	// IdleThreshold sets how long an assigned agent may go without pane output
 	// before `assign --watch` declares the assignment stalled/failed and frees
 	// the pane for new work (GH#238). Duration string, e.g. "15m", "300s".
@@ -1439,6 +1446,32 @@ func ValidateAssignConfig(cfg *AssignConfig) error {
 		}
 		if d <= 0 {
 			return fmt.Errorf("idle_threshold: must be > 0, got %q", cfg.IdleThreshold)
+		}
+	}
+	return ValidateLabelAgentTypes(cfg.LabelAgentTypes)
+}
+
+// ValidateLabelAgentTypes rejects `[assign] label_agent_types` entries that
+// could never route anything: a blank label, an empty agent-type list, or an
+// agent type that is neither built in nor a registered agent plugin.
+func ValidateLabelAgentTypes(rules map[string][]string) error {
+	labels := make([]string, 0, len(rules))
+	for label := range rules {
+		labels = append(labels, label)
+	}
+	sort.Strings(labels)
+	for _, label := range labels {
+		if strings.TrimSpace(label) == "" {
+			return fmt.Errorf("label_agent_types: label must not be blank")
+		}
+		types := rules[label]
+		if len(types) == 0 {
+			return fmt.Errorf("label_agent_types: label %q must list at least one agent type", label)
+		}
+		for _, raw := range types {
+			if !agent.AgentType(raw).Canonical().IsRegisteredAgent() {
+				return fmt.Errorf("label_agent_types: label %q: unknown agent type %q (use an agent type such as cc, cod, gmi, agy, or a registered plugin name)", label, raw)
+			}
 		}
 	}
 	return nil
@@ -3733,6 +3766,24 @@ func renderTOMLStringArray(values []string) string {
 	return "[ " + strings.Join(parts, ", ") + " ]"
 }
 
+// renderTOMLLabelAgentTypes renders `[assign] label_agent_types` as a TOML
+// inline table with its labels in sorted order.
+func renderTOMLLabelAgentTypes(rules map[string][]string) string {
+	if len(rules) == 0 {
+		return "{}"
+	}
+	labels := make([]string, 0, len(rules))
+	for label := range rules {
+		labels = append(labels, label)
+	}
+	sort.Strings(labels)
+	parts := make([]string, 0, len(labels))
+	for _, label := range labels {
+		parts = append(parts, strconv.Quote(label)+" = "+renderTOMLStringArray(rules[label]))
+	}
+	return "{ " + strings.Join(parts, ", ") + " }"
+}
+
 // Print writes config to a writer in TOML format
 func Print(cfg *Config, w io.Writer) error {
 	// Write a nicely formatted config file
@@ -4446,6 +4497,9 @@ func Print(cfg *Config, w io.Writer) error {
 	fmt.Fprintf(w, "prompt_template_file = %q\n", cfg.Assign.PromptTemplateFile)
 	fmt.Fprintln(w, "# Extra labels (merged with the built-in operator-gate vocabulary) that block automated assignment.")
 	fmt.Fprintf(w, "operator_gated_labels = %s\n", renderTOMLStringArray(cfg.Assign.OperatorGatedLabels))
+	fmt.Fprintln(w, "# Send beads with a mapped label only to panes of the listed agent types,")
+	fmt.Fprintln(w, "# e.g. { \"fam:neon\" = [\"agy\"] }. Several mapped labels must all be satisfied.")
+	fmt.Fprintf(w, "label_agent_types = %s\n", renderTOMLLabelAgentTypes(cfg.Assign.LabelAgentTypes))
 	fmt.Fprintln(w)
 
 	fmt.Fprintln(w, "[assign.work_source]")
@@ -5305,6 +5359,12 @@ func GetValue(cfg *Config, path string) (interface{}, error) {
 			return cfg.Assign.PromptTemplateFile, nil
 		case "operator_gated_labels":
 			return append([]string(nil), cfg.Assign.OperatorGatedLabels...), nil
+		case "label_agent_types":
+			rules := make(map[string][]string, len(cfg.Assign.LabelAgentTypes))
+			for label, types := range cfg.Assign.LabelAgentTypes {
+				rules[label] = append([]string(nil), types...)
+			}
+			return rules, nil
 		case "work_source":
 			if len(parts) < 3 {
 				return cfg.Assign.WorkSource, nil
@@ -6054,6 +6114,9 @@ func Diff(cfg *Config) []ConfigDiff {
 	addDiff("assign.prompt_template", defaults.Assign.PromptTemplate, cfg.Assign.PromptTemplate)
 	addDiff("assign.prompt_template_file", defaults.Assign.PromptTemplateFile, cfg.Assign.PromptTemplateFile)
 	addDiff("assign.operator_gated_labels", defaults.Assign.OperatorGatedLabels, cfg.Assign.OperatorGatedLabels)
+	if len(cfg.Assign.LabelAgentTypes) > 0 {
+		addDiff("assign.label_agent_types", defaults.Assign.LabelAgentTypes, cfg.Assign.LabelAgentTypes)
+	}
 	addDiff("assign.work_source.required_ref", defaults.Assign.WorkSource.RequiredRef, cfg.Assign.WorkSource.RequiredRef)
 	addDiff("assign.work_source.require_clean", defaults.Assign.WorkSource.RequireClean, cfg.Assign.WorkSource.RequireClean)
 	addDiff("assign.work_source.program_labels", defaults.Assign.WorkSource.ProgramLabels, cfg.Assign.WorkSource.ProgramLabels)

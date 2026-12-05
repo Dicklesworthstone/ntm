@@ -34,6 +34,10 @@ type ScoreConfig struct {
 	ContextThreshold        float64 // Max context usage before penalizing (percentage 0-100, default 80)
 	ProfileTagBoostWeight   float64 // Weight for profile tag matches (default 0.15)
 	FocusPatternBoostWeight float64 // Weight for focus pattern matches (default 0.10)
+	// LabelAgentTypes is a hard filter, not a weight: a recommendation whose
+	// labels route it (`[assign] label_agent_types`, ntm#415) is never paired
+	// with an agent of a type its labels do not allow.
+	LabelAgentTypes assignmentstore.LabelAgentTypes
 }
 
 // DefaultScoreConfig returns a reasonable default configuration.
@@ -172,7 +176,9 @@ func (c *SessionCoordinator) AssignWork(ctx context.Context) ([]AssignmentResult
 	// recommendation regardless of fit. A failed attempt is not retried with
 	// another agent this cycle; the next RunCycle tick re-plans from a fresh
 	// snapshot.
-	for _, scored := range ScoreAndSelectAssignments(assignmentCandidates, recommendations, DefaultScoreConfig(), nil) {
+	scoreConfig := DefaultScoreConfig()
+	scoreConfig.LabelAgentTypes = c.labelAgentTypes
+	for _, scored := range ScoreAndSelectAssignments(assignmentCandidates, recommendations, scoreConfig, nil) {
 		result := c.attemptAssignment(ctx, scored.Assignment, scored.Recommendation)
 		results = append(results, result)
 
@@ -1425,6 +1431,7 @@ func (c *SessionCoordinator) attemptAssignment(ctx context.Context, assignment *
 	if err == nil {
 		err = bv.ValidateBeadAssignmentAuthorizationWithOperatorGatedLabels(details, bv.BeadAssignmentAuthorization{
 			BeadID: assignment.BeadID, AllowUnassignedOpen: true,
+			AgentType: assignment.AgentType, LabelAgentTypes: c.labelAgentTypes,
 		}, c.operatorGatedLabels)
 	}
 	if err != nil {
@@ -1952,12 +1959,15 @@ func (c *SessionCoordinator) newAtomicAssignmentCoordinator(store *assignmentsto
 		}
 		return details, nil
 	}
-	authorizeLiveDetails := func(details *bv.BeadAssignmentDetails, request assignmentstore.AssignmentEligibilityAuthorizationRequest) error {
+	labelAgentTypes := c.labelAgentTypes
+	authorizeLiveDetails := func(details *bv.BeadAssignmentDetails, request assignmentstore.AssignmentEligibilityAuthorizationRequest, routing assignmentstore.LabelAgentTypes) error {
 		err := bv.ValidateBeadAssignmentAuthorizationWithOperatorGatedLabels(details, bv.BeadAssignmentAuthorization{
 			BeadID: request.BeadID, ExpectedAssignee: request.ClaimActor,
 			AllowUnassignedOpen:  request.AllowUnassignedOpen,
 			AllowOwnedOpen:       request.AllowOwnedOpen,
 			AllowOwnedInProgress: request.AllowOwnedInProgress,
+			AgentType:            request.AgentType,
+			LabelAgentTypes:      routing,
 		}, operatorGatedLabels)
 		if errors.Is(err, bv.ErrBeadAssignmentIneligible) {
 			return fmt.Errorf("%w: %v", assignmentstore.ErrClaimIneligible, err)
@@ -1969,9 +1979,11 @@ func (c *SessionCoordinator) newAtomicAssignmentCoordinator(store *assignmentsto
 		if err != nil {
 			return assignmentstore.WorkingReplacementAuthorization{}, err
 		}
+		// Ownership proof for the working generation only; the new
+		// generation's own eligibility check applies label routing.
 		if err := authorizeLiveDetails(details, assignmentstore.AssignmentEligibilityAuthorizationRequest{
 			BeadID: beadID, ClaimActor: details.Assignee, AllowOwnedInProgress: true,
-		}); err != nil {
+		}, nil); err != nil {
 			return assignmentstore.WorkingReplacementAuthorization{}, err
 		}
 		return assignmentstore.WorkingReplacementAuthorization{
@@ -1988,7 +2000,7 @@ func (c *SessionCoordinator) newAtomicAssignmentCoordinator(store *assignmentsto
 				if err != nil {
 					return err
 				}
-				return authorizeLiveDetails(details, request)
+				return authorizeLiveDetails(details, request, labelAgentTypes)
 			},
 		)).
 		WithWorkingReplacementAuthorizationPort(replacementAuthorization)
@@ -2128,6 +2140,9 @@ func ScoreAndSelectAssignments(
 			// Skip dependency- or operator-gated items even when a stale triage
 			// payload ranked them highly.
 			if !recommendationPassesSemanticGates(*rec) {
+				continue
+			}
+			if !config.LabelAgentTypes.Requirement(rec.Labels).Allows(tmux.AgentType(agent.AgentType)) {
 				continue
 			}
 

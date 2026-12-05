@@ -390,8 +390,11 @@ func (f WorkItemStatusFunc) WorkItemStatus(ctx context.Context, beadID string) (
 // Production adapters must still perform an atomic claim compare-and-set after
 // this read-only proof because tracker state can change between the two calls.
 type AssignmentEligibilityAuthorizationRequest struct {
-	BeadID               string
-	ClaimActor           string
+	BeadID     string
+	ClaimActor string
+	// AgentType is the target pane's agent type, so the live check can apply
+	// `[assign] label_agent_types` routing to the bead's current labels.
+	AgentType            string
 	AllowUnassignedOpen  bool
 	AllowOwnedOpen       bool
 	AllowOwnedInProgress bool
@@ -1030,6 +1033,7 @@ func assignmentEligibilityAuthorizationRequest(prior *Assignment, req AtomicRequ
 	authorization := AssignmentEligibilityAuthorizationRequest{
 		BeadID:     req.BeadID,
 		ClaimActor: actor,
+		AgentType:  req.AgentType,
 	}
 	switch {
 	case replacementStart:

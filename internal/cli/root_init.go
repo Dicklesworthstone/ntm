@@ -529,6 +529,7 @@ func loadSelectedConfigOrDefault() *config.Config {
 	if err != nil {
 		loaded = config.Default()
 		bv.ConfigureOperatorGatedLabels(loaded.Assign.OperatorGatedLabels)
+		bv.ConfigureLabelAgentTypes(loaded.Assign.LabelAgentTypes)
 		bv.ConfigureWorkSourcePolicy(loaded.Assign.WorkSource.Policy())
 		bv.ConfigureCommandTimeout(loaded.Integrations.BV.TimeoutSeconds)
 		return loaded
@@ -536,6 +537,7 @@ func loadSelectedConfigOrDefault() *config.Config {
 	// Callers on this path bypassed the PersistentPreRun config application,
 	// so install config-driven package state here as well (#223).
 	bv.ConfigureOperatorGatedLabels(loaded.Assign.OperatorGatedLabels)
+	bv.ConfigureLabelAgentTypes(loaded.Assign.LabelAgentTypes)
 	bv.ConfigureWorkSourcePolicy(loaded.Assign.WorkSource.Policy())
 	bv.ConfigureCommandTimeout(loaded.Integrations.BV.TimeoutSeconds)
 	return loaded
@@ -743,6 +745,7 @@ Examples:
 						"prompt_template":       effectiveCfg.Assign.PromptTemplate,
 						"prompt_template_file":  effectiveCfg.Assign.PromptTemplateFile,
 						"operator_gated_labels": effectiveCfg.Assign.OperatorGatedLabels,
+						"label_agent_types":     effectiveCfg.Assign.LabelAgentTypes,
 					},
 					"scanner": map[string]interface{}{
 						"ubs_path": effectiveCfg.Scanner.UBSPath,

@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/Dicklesworthstone/ntm/internal/assignment"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
 
@@ -51,6 +52,10 @@ type Bead struct {
 	TaskType    TaskType // Inferred or explicit task type
 	UnblocksIDs []string // IDs of items this unblocks when completed
 	Labels      []string // Additional labels/tags
+	// RequiredAgentTypes is the `[assign] label_agent_types` requirement
+	// (ntm#415). Every strategy skips agents it does not allow, whatever
+	// their score or the relaxation in force.
+	RequiredAgentTypes assignment.AgentTypeRequirement
 }
 
 // Agent represents an available worker agent.
@@ -218,6 +223,9 @@ func (m *Matcher) assignBalanced(beads []Bead, agents []Agent) []Assignment {
 
 		for i := range agents {
 			agent := &agents[i]
+			if !bead.RequiredAgentTypes.Allows(agent.AgentType) {
+				continue
+			}
 			score := m.scoreAgentForBead(agent, &bead)
 			// Balance only among eligible agents. Selecting the least-loaded
 			// agent first and rejecting it afterward can strand every bead
@@ -260,7 +268,7 @@ func (m *Matcher) assignSpeed(beads []Bead, agents []Agent) []Assignment {
 		// Find first available agent with acceptable score
 		for i := range agents {
 			agent := &agents[i]
-			if usedAgents[agent.ID] {
+			if usedAgents[agent.ID] || !bead.RequiredAgentTypes.Allows(agent.AgentType) {
 				continue
 			}
 
@@ -318,6 +326,9 @@ func (m *Matcher) assignPriorityBatch(beads []Bead, agents []Agent, dependency b
 		}
 		seenBeads[bead.ID] = true
 		for agentIndex, agent := range agents {
+			if !bead.RequiredAgentTypes.Allows(agent.AgentType) {
+				continue
+			}
 			score := m.scoreAgentForBead(&agent, &bead)
 			if !(score >= 0 && score <= 1) {
 				continue
@@ -374,14 +385,30 @@ func (m *Matcher) assignRoundRobin(beads []Bead, agents []Agent) []Assignment {
 	assignments := make([]Assignment, 0, len(beads))
 	numAgents := len(agents)
 
-	for i, bead := range beads {
-		agent := agents[i%numAgents]
+	// The cursor advances past each agent that receives a bead, so without
+	// routing labels this is exactly bead i -> agent i mod n. A routed bead
+	// takes the next agent its labels allow, and gets none if no agent does.
+	next := 0
+	for _, bead := range beads {
+		chosen := -1
+		for offset := range numAgents {
+			index := (next + offset) % numAgents
+			if bead.RequiredAgentTypes.Allows(agents[index].AgentType) {
+				chosen = index
+				break
+			}
+		}
+		if chosen < 0 {
+			continue
+		}
+		next = chosen + 1
+		agent := agents[chosen]
 		assignments = append(assignments, Assignment{
 			Bead:       bead,
 			Agent:      agent,
 			Score:      1.0, // Round-robin assigns all equally
 			Confidence: 1.0, // Deterministic assignment
-			Reason:     fmt.Sprintf("round-robin assignment: bead %d → agent %d (%s)", i+1, (i%numAgents)+1, agent.AgentType),
+			Reason:     fmt.Sprintf("round-robin assignment: bead %d → agent %d (%s)", len(assignments)+1, chosen+1, agent.AgentType),
 		})
 	}
 

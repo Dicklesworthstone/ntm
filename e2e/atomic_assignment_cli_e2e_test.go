@@ -4697,6 +4697,179 @@ func TestE2EAtomicAssignmentPlanOnlyEpicHonorsProjectOperatorGate(t *testing.T) 
 	assertAtomicAssignmentMailUntouched(t, mail.snapshot())
 }
 
+// ntm#415: the built `ntm assign` reads `[assign] label_agent_types` from the
+// project config. Against a real cod pane and a real cc pane it plans each
+// labelled bead onto an allowed pane, reports a bead no pane may take as
+// no_matching_agent_type, and refuses a direct assignment to a disallowed pane
+// at the pre-claim check, before any ledger write, claim or prompt.
+func TestE2EAssignLabelAgentTypeRoutingBuiltProcess(t *testing.T) {
+	CommonE2EPrerequisites(t)
+	testutil.RequireTmuxThrottled(t)
+
+	fixture := newAtomicAssignmentCLIFixture(t)
+	mail := newAtomicAssignmentMailStub(fixture.projectDir)
+	defer mail.close()
+	codPane, ccPane := fixture.panes[0], fixture.panes[1]
+	createLabelled := func(title, label string) string {
+		t.Helper()
+		output := fixture.mustBR(t, "create", title, "--type=task", "--priority=1", "--labels="+label, "--silent")
+		beadID := strings.TrimSpace(string(output))
+		if beadID == "" || strings.ContainsAny(beadID, " \t\r\n") {
+			t.Fatalf("unexpected br create output %q", output)
+		}
+		return beadID
+	}
+	type routingPlan struct {
+		Success bool `json:"success"`
+		Data    *struct {
+			Assignments []struct {
+				BeadID     string `json:"bead_id"`
+				PaneID     string `json:"pane_id"`
+				AgentType  string `json:"agent_type"`
+				PromptSent bool   `json:"prompt_sent"`
+			} `json:"assignments"`
+			Skipped []struct {
+				BeadID string `json:"bead_id"`
+				Reason string `json:"reason"`
+				Detail string `json:"detail"`
+			} `json:"skipped"`
+		} `json:"data"`
+	}
+	dryRun := func(phase string) (map[string]string, map[string][2]string) {
+		t.Helper()
+		result := fixture.runNTM(t, mail.env(), "--json", "assign", fixture.session,
+			"--repo="+fixture.projectDir, "--dry-run", "--reserve-files=false")
+		if result.exitCode != 0 || len(bytes.TrimSpace(result.stderr)) != 0 {
+			t.Fatalf("%s dry-run exit=%d stdout=%s stderr=%s", phase, result.exitCode, result.stdout, result.stderr)
+		}
+		var plan routingPlan
+		decodeAtomicAssignmentJSON(t, result.stdout, &plan)
+		if !plan.Success || plan.Data == nil {
+			t.Fatalf("%s dry-run envelope: %s", phase, result.stdout)
+		}
+		placed := make(map[string]string)
+		for _, item := range plan.Data.Assignments {
+			if item.PromptSent {
+				t.Fatalf("%s dry-run reported a sent prompt: %s", phase, result.stdout)
+			}
+			placed[item.BeadID] = item.PaneID
+		}
+		skipped := make(map[string][2]string)
+		for _, item := range plan.Data.Skipped {
+			skipped[item.BeadID] = [2]string{item.Reason, item.Detail}
+		}
+		return placed, skipped
+	}
+	// --robot-assign recommends through a separate planner; it must route the
+	// same way and name unroutable beads under unassignable_beads.
+	robotAssign := func(phase string) (map[string]string, map[string]string) {
+		t.Helper()
+		result := fixture.runNTM(t, mail.env(), "--robot-format=json", "--robot-assign="+fixture.session, "--strategy=balanced")
+		if result.exitCode != 0 || len(bytes.TrimSpace(result.stderr)) != 0 {
+			t.Fatalf("%s robot assign exit=%d stdout=%s stderr=%s", phase, result.exitCode, result.stdout, result.stderr)
+		}
+		var envelope struct {
+			Success         bool `json:"success"`
+			Recommendations []struct {
+				PaneID     string `json:"pane_id"`
+				AssignBead string `json:"assign_bead"`
+			} `json:"recommendations"`
+			UnassignableBeads []struct {
+				ID     string `json:"id"`
+				Reason string `json:"reason"`
+			} `json:"unassignable_beads"`
+		}
+		decodeAtomicAssignmentJSON(t, result.stdout, &envelope)
+		if !envelope.Success {
+			t.Fatalf("%s robot assign envelope: %s", phase, result.stdout)
+		}
+		recommended := make(map[string]string)
+		for _, item := range envelope.Recommendations {
+			recommended[item.AssignBead] = item.PaneID
+		}
+		unassignable := make(map[string]string)
+		for _, item := range envelope.UnassignableBeads {
+			unassignable[item.ID] = item.Reason
+		}
+		return recommended, unassignable
+	}
+
+	// Without routing the balanced planner gives the refactor to Claude and
+	// the bug fix to Codex. The labels route each one the other way.
+	refactorID := createLabelled("Refactor billing module", "fam:codex")
+	bugfixID := createLabelled("Fix crash in parser", "fam:claude")
+	fixture.primePaneForSafeDispatch(t, 0)
+	fixture.primePaneForSafeDispatch(t, 1)
+	fixture.waitForEndpointIdle(t, codPane, 6*time.Second, 60*time.Second)
+
+	baseline, _ := dryRun("unrouted")
+	if baseline[refactorID] != ccPane.ID || baseline[bugfixID] != codPane.ID {
+		t.Fatalf("fixture premise: unrouted plan should put the refactor on cc %s and the bug fix on cod %s, got %v", ccPane.ID, codPane.ID, baseline)
+	}
+	if recommended, _ := robotAssign("unrouted"); recommended[refactorID] != ccPane.ID || recommended[bugfixID] != codPane.ID {
+		t.Fatalf("fixture premise: unrouted robot assign should recommend the refactor for cc %s and the bug fix for cod %s, got %v", ccPane.ID, codPane.ID, recommended)
+	}
+
+	projectConfigDir := filepath.Join(fixture.projectDir, ".ntm")
+	if err := os.MkdirAll(projectConfigDir, 0o700); err != nil {
+		t.Fatalf("create project config directory: %v", err)
+	}
+	projectConfig := "[assign]\nlabel_agent_types = { \"fam:codex\" = [\"cod\"], \"fam:claude\" = [\"claude\"], \"fam:neon\" = [\"agy\"] }\n"
+	if err := os.WriteFile(filepath.Join(projectConfigDir, "config.toml"), []byte(projectConfig), 0o600); err != nil {
+		t.Fatalf("write project routing config: %v", err)
+	}
+	neonID := createLabelled("Investigate neon renderer", "fam:neon")
+
+	placed, skipped := dryRun("routed")
+	if placed[refactorID] != codPane.ID || placed[bugfixID] != ccPane.ID {
+		t.Fatalf("routed plan put the refactor on %q and the bug fix on %q, want cod %s and cc %s", placed[refactorID], placed[bugfixID], codPane.ID, ccPane.ID)
+	}
+	if _, ok := placed[neonID]; ok {
+		t.Fatalf("bead routed to agy was planned onto %s", placed[neonID])
+	}
+	wantSkip := [2]string{"no_matching_agent_type", "label fam:neon requires agent type agy; no available pane has that agent type"}
+	if skipped[neonID] != wantSkip {
+		t.Fatalf("unroutable bead skip = %q, want %q (all skipped: %v)", skipped[neonID], wantSkip, skipped)
+	}
+	recommended, unassignable := robotAssign("routed")
+	if recommended[refactorID] != codPane.ID || recommended[bugfixID] != ccPane.ID {
+		t.Fatalf("routed robot assign recommended %v, want the refactor for cod %s and the bug fix for cc %s", recommended, codPane.ID, ccPane.ID)
+	}
+	if pane, ok := recommended[neonID]; ok {
+		t.Fatalf("robot assign recommended the bead routed to agy for %s", pane)
+	}
+	if want := "no_matching_agent_type: label fam:neon requires agent type agy; no idle pane has that agent type"; unassignable[neonID] != want {
+		t.Fatalf("robot assign unassignable reason = %q, want %q (all: %v)", unassignable[neonID], want, unassignable)
+	}
+	for _, beadID := range []string{refactorID, bugfixID, neonID} {
+		fixture.assertBead(t, beadID, "open", "")
+		fixture.assertLedgerReplicasHaveNoAssignment(t, beadID)
+	}
+
+	// A direct pane assignment skips planning, so only the pre-claim check
+	// stands between the bead and a disallowed pane.
+	marker := fmt.Sprintf("NTM_LABEL_ROUTING_MUST_NOT_DISPATCH_%d", time.Now().UnixNano())
+	before := mail.snapshot()
+	result := fixture.runNTM(t, mail.env(), atomicDirectArgsForSelector(fixture, ccPane.ID, refactorID, marker, false)...)
+	if result.exitCode == 0 || len(bytes.TrimSpace(result.stderr)) != 0 {
+		t.Fatalf("misrouted direct assign exit=%d stdout=%s stderr=%s", result.exitCode, result.stdout, result.stderr)
+	}
+	var envelope atomicAssignmentDirectEnvelope
+	decodeAtomicAssignmentJSON(t, result.stdout, &envelope)
+	if envelope.Success || envelope.Error == nil || envelope.Error.Code != "BEAD_INELIGIBLE" ||
+		!strings.Contains(envelope.Error.Message, "label fam:codex requires agent type cod") {
+		t.Fatalf("misrouted direct assign envelope = %s", result.stdout)
+	}
+	// The check runs before the durable intent is recorded, so the refusal
+	// leaves no ledger row, no claim, and nothing typed into either pane.
+	fixture.assertBead(t, refactorID, "open", "")
+	fixture.assertLedgerReplicasHaveNoAssignment(t, refactorID)
+	fixture.assertMarkerCounts(t, marker, map[int]int{0: 0, 1: 0})
+	if after := mail.snapshot(); after.ReserveCalls != before.ReserveCalls || after.SendCalls != before.SendCalls {
+		t.Fatalf("misrouted direct assign crossed the Agent Mail side-effect boundary: before=%+v after=%+v", before, after)
+	}
+}
+
 func TestE2EAtomicAssignmentEligibleBelowFormerPlanCapBuiltProcess(t *testing.T) {
 	CommonE2EPrerequisites(t)
 	testutil.RequireTmuxThrottled(t)

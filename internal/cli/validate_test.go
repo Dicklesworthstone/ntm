@@ -675,6 +675,56 @@ func TestFileAndDirExists(t *testing.T) {
 	}
 }
 
+// ntm#415: `ntm config validate` rejects `[assign] label_agent_types` entries
+// that can never route anything, in the main config and in .ntm/config.toml.
+func TestValidationRejectsUnroutableLabelAgentTypes(t *testing.T) {
+	originalJSON := jsonOutput
+	originalConfigFile := cfgFile
+	jsonOutput = true
+	t.Cleanup(func() {
+		jsonOutput = originalJSON
+		cfgFile = originalConfigFile
+	})
+
+	projectDir := t.TempDir()
+	chdirForTerminalJSONTest(t, projectDir)
+	if err := os.MkdirAll(filepath.Join(projectDir, ".ntm"), 0o755); err != nil {
+		t.Fatalf("mkdir .ntm: %v", err)
+	}
+	mainPath := filepath.Join(projectDir, "main-config.toml")
+	projectPath := filepath.Join(projectDir, ".ntm", "config.toml")
+	cfgFile = mainPath
+	write := func(path, content string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatalf("write %s: %v", path, err)
+		}
+	}
+
+	write(mainPath, "[assign]\nlabel_agent_types = { \"fam:neon\" = [\"banana\"] }\n")
+	write(projectPath, "[assign]\nlabel_agent_types = { \"fam:sol\" = [] }\n")
+	stdout, runErr := captureStdout(t, func() error { return runValidation(false, false) })
+	if !errors.Is(runErr, errJSONFailure) {
+		t.Fatalf("runValidation() error = %v, want errJSONFailure", runErr)
+	}
+	for _, want := range []string{
+		`label_agent_types: label \"fam:neon\": unknown agent type \"banana\"`,
+		`"field":"assign.label_agent_types"`,
+		`label_agent_types: label \"fam:sol\" must list at least one agent type`,
+	} {
+		if !strings.Contains(stdout, want) {
+			t.Fatalf("validation report lacks %s:\n%s", want, stdout)
+		}
+	}
+
+	write(mainPath, "[assign]\nlabel_agent_types = { \"fam:neon\" = [\"antigravity\"] }\n")
+	write(projectPath, "[assign]\nlabel_agent_types = { \"fam:sol\" = [\"claude\", \"cod\"] }\n")
+	stdout, runErr = captureStdout(t, func() error { return runValidation(false, false) })
+	if runErr != nil || strings.Contains(stdout, "label_agent_types") {
+		t.Fatalf("valid label_agent_types rejected: err=%v report=%s", runErr, stdout)
+	}
+}
+
 func TestValidateProjectConfig_AllowsRootPaletteFallback(t *testing.T) {
 	tmpDir := t.TempDir()
 	ntmDir := filepath.Join(tmpDir, ".ntm")

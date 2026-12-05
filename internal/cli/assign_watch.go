@@ -37,6 +37,9 @@ type UnblockedBead struct {
 	Priority      int      `json:"priority"`
 	PrevBlockers  []string `json:"previous_blockers"`
 	UnblockedByID string   `json:"unblocked_by_id"`
+	// Labels come from the verified plan and drive label routing (ntm#415).
+	// They are planning input only and not part of the watch output.
+	Labels []string `json:"-"`
 }
 
 // DependencyAwareResult contains the result of an unblock check.
@@ -672,6 +675,7 @@ func PerformAutoReassignment(ctx context.Context, completedBeadID string, opts *
 			ID:       unblocked.ID,
 			Title:    unblocked.Title,
 			Priority: fmt.Sprintf("P%d", unblocked.Priority),
+			Labels:   append([]string(nil), unblocked.Labels...),
 		})
 	}
 
@@ -731,6 +735,10 @@ func PerformAutoReassignment(ctx context.Context, completedBeadID string, opts *
 		return result, nil
 	}
 	result.IdleAgents = len(idleAgents)
+
+	var unroutable []SkippedItem
+	filteredBeads, unroutable = withoutUnroutableBeads(filteredBeads, idleAgents, assignLabelAgentTypes(assignOpts))
+	result.Skipped = append(result.Skipped, unroutable...)
 
 	assignments := generateAssignmentsEnhanced(ctx, idleAgents, filteredBeads, assignOpts)
 	if opts.Limit > 0 && len(assignments) > opts.Limit {
@@ -817,6 +825,7 @@ func filterNewlyUnblockedByVerifiedPlanWithGate(
 		candidate.ID = id
 		candidate.Title = recommendation.Title
 		candidate.Priority = recommendation.Priority
+		candidate.Labels = append([]string(nil), recommendation.Labels...)
 		authorized = append(authorized, candidate)
 	}
 	return authorized, skipped

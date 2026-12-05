@@ -924,7 +924,7 @@ func TestRestartAssignmentEligibilityPortRechecksAuthoritativeLiveState(t *testi
 		beadID     = "ntm-final-live-check"
 	)
 	var fetchCalls int
-	port := newRestartAssignmentEligibilityPort(projectDir, nil, func(_ context.Context, gotProject, gotBead string) (*bv.BeadAssignmentDetails, error) {
+	port := newRestartAssignmentEligibilityPort(projectDir, nil, nil, func(_ context.Context, gotProject, gotBead string) (*bv.BeadAssignmentDetails, error) {
 		fetchCalls++
 		if gotProject != projectDir || gotBead != beadID {
 			t.Fatalf("final live scope = %q %q", gotProject, gotBead)
@@ -938,6 +938,26 @@ func TestRestartAssignmentEligibilityPortRechecksAuthoritativeLiveState(t *testi
 	})
 	if !errors.Is(err, assignment.ErrClaimIneligible) || fetchCalls != 1 {
 		t.Fatalf("AuthorizeAssignment() error = %v calls=%d, want ErrClaimIneligible after one exact read", err, fetchCalls)
+	}
+}
+
+// ntm#415: `--robot-restart-pane --restart-bead` must not hand a labelled bead to a
+// restarted pane whose agent type the labels do not allow.
+func TestRestartAssignmentEligibilityPortEnforcesLabelAgentTypes(t *testing.T) {
+	t.Parallel()
+	routing := assignment.NewLabelAgentTypes(map[string][]string{"fam:neon": {"agy"}})
+	port := newRestartAssignmentEligibilityPort("/project", nil, routing, func(_ context.Context, _ string, beadID string) (*bv.BeadAssignmentDetails, error) {
+		return &bv.BeadAssignmentDetails{ID: beadID, Title: "Routed", Status: "open", Labels: []string{"fam:neon"}}, nil
+	})
+	request := assignment.AssignmentEligibilityAuthorizationRequest{
+		BeadID: "ntm-routed", ClaimActor: "restart-pane/ntm-key", AgentType: "cod", AllowUnassignedOpen: true,
+	}
+	if err := port.AuthorizeAssignment(t.Context(), request); !errors.Is(err, assignment.ErrClaimIneligible) || !strings.Contains(err.Error(), "label fam:neon requires agent type agy") {
+		t.Fatalf("misrouted restart error = %v, want routing refusal", err)
+	}
+	request.AgentType = "antigravity"
+	if err := port.AuthorizeAssignment(t.Context(), request); err != nil {
+		t.Fatalf("allowed restart agent type refused: %v", err)
 	}
 }
 
