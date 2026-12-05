@@ -165,8 +165,8 @@ func PreflightAccountRotation(ctx context.Context, cfg config.CAAMConfig) error 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if runtime.GOOS != "linux" {
-		return errors.New("automatic global account recovery requires Linux process and credential proof")
+	if err := accountRotationPlatformError(runtime.GOOS); err != nil {
+		return err
 	}
 	if len(cfg.FailoverProviders) == 0 {
 		return errors.New("account rotation requires an explicit provider allowlist")
@@ -177,7 +177,7 @@ func PreflightAccountRotation(ctx context.Context, cfg config.CAAMConfig) error 
 	}
 	for _, requested := range cfg.FailoverProviders {
 		provider := canonicalFailoverProvider(requested)
-		if provider != "claude" && provider != "openai" {
+		if !supportsAccountRotationProvider(provider) {
 			return fmt.Errorf("automatic account recovery does not support provider %q", requested)
 		}
 		accounts, err := r.ListAccountsContext(ctx, provider)
@@ -195,12 +195,24 @@ func PreflightAccountRotation(ctx context.Context, cfg config.CAAMConfig) error 
 	return nil
 }
 
+func accountRotationPlatformError(platform string) error {
+	if platform != "linux" {
+		return fmt.Errorf("automatic global account recovery requires Linux process and credential proof (running on %s)", platform)
+	}
+	return nil
+}
+
+func supportsAccountRotationProvider(provider string) bool {
+	return provider == "claude" || provider == "openai"
+}
+
 // failoverChecker performs the per-tick rate-limit failover check. All
 // collaborators are injectable for tests; production wiring is installed by
 // newFailoverChecker.
 type failoverChecker struct {
 	validateScope func(context.Context) error // resident session-generation guard
 	session       string
+	platform      string
 	workDir       string
 	config        *config.Config
 	forceGlobal   bool
@@ -283,6 +295,7 @@ func newFailoverChecker(session, workDir string, caamCfg config.CAAMConfig) *fai
 	fullConfig.Integrations.CAAM = caamCfg
 	fc := &failoverChecker{
 		session:   session,
+		platform:  runtime.GOOS,
 		workDir:   workDir,
 		config:    fullConfig,
 		horizon:   horizon,
@@ -974,7 +987,7 @@ func (fc *failoverChecker) runOnce(ctx context.Context) []failoverDecision {
 // failover. The bool result reports whether a decision was made.
 //
 // Gate order (documented invariant, mirrored by the tests): detection →
-// allow-list → working → cooldown → reset horizon → caam availability →
+// platform → allow-list → working → provider support → cooldown → reset horizon → caam availability →
 // rotation safety guard → verified alternate → switch.
 func (fc *failoverChecker) checkPane(ctx context.Context, pane tmux.Pane) (failoverDecision, bool) {
 	now := fc.now()
@@ -1014,6 +1027,10 @@ func (fc *failoverChecker) checkPane(ctx context.Context, pane tmux.Pane) (failo
 		return fc.decline(decision, "unsupported_agent_type", true), true
 	}
 
+	if err := accountRotationPlatformError(fc.platform); err != nil {
+		return fc.decline(decision, "unsupported_platform: "+err.Error(), true), true
+	}
+
 	// Gate: provider allow-list (the second opt-in).
 	if !fc.providers[decision.Provider] {
 		return fc.decline(decision, "provider_not_allowlisted", true), true
@@ -1023,6 +1040,10 @@ func (fc *failoverChecker) checkPane(ctx context.Context, pane tmux.Pane) (failo
 	// same fresh capture the detection ran on).
 	if agentWorking(canonical, captured, pane.Width) {
 		return fc.decline(decision, "working", true), true
+	}
+
+	if !supportsAccountRotationProvider(decision.Provider) {
+		return fc.decline(decision, "unsupported_provider:"+decision.Provider, true), true
 	}
 
 	// Gate: never within failoverSwitchCooldown of the last auto-switch
