@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/Dicklesworthstone/ntm/internal/agent"
@@ -46,6 +47,19 @@ func newRestartTestOrchestrator(t *testing.T, cfg *config.Config, paneID string,
 	orch.verifyShell = func(context.Context, tmux.Pane) error { return nil }
 	orch.inspectShell = func(_ context.Context, p tmux.Pane) (restartShellState, error) {
 		return restartShellState{rootStarted: "fixture-start", idle: p.IdleShell()}, nil
+	}
+	orch.snapshotProcess = func(_ context.Context, pid int) (process.SnapshotProcess, bool, error) {
+		if pid == pane.PID {
+			return process.SnapshotProcess{
+				PID: pid, PGID: pid, TPGID: pid + 1, State: "Ss", Command: "bash", Started: "fixture-start",
+			}, true, nil
+		}
+		if pid == pane.PID+1 {
+			return process.SnapshotProcess{
+				PID: pid, PPID: pane.PID, PGID: pid, TPGID: pid, State: "S+", Command: pane.Command, Started: "fixture-agent-start",
+			}, true, nil
+		}
+		return process.SnapshotProcess{}, false, nil
 	}
 	orch.readLaunchSpec = func(context.Context, string) (*tmux.AgentLaunchSpec, error) { return nil, nil }
 	orch.sleep = func(time.Duration) {}
@@ -578,6 +592,9 @@ func TestOrchestrator_ExecuteRestartStrategyConfirmsBeforeStopping(t *testing.T)
 		if email != "backup@example.com" {
 			t.Errorf("prompt email = %q, want backup@example.com", email)
 		}
+		if pane.Command != "claude" {
+			t.Errorf("agent was stopped before browser confirmation: command=%q", pane.Command)
+		}
 		events = append(events, "prompt")
 		return nil
 	}
@@ -605,7 +622,82 @@ func TestOrchestrator_ExecuteRestartStrategyConfirmsBeforeStopping(t *testing.T)
 	}
 
 	if got := strings.Join(events, ","); got != "prompt,exit,start" {
-		t.Fatalf("restart events = %s, want prompt,exit,start", got)
+		t.Fatalf("rotation must confirm before termination and relaunch, events: %v", events)
+	}
+}
+
+func TestOrchestrator_ExecuteRestartStrategyPromptFailureLeavesAgentRunning(t *testing.T) {
+	t.Parallel()
+	readErr := errors.New("confirmation input failed")
+	for _, agent := range []struct {
+		typ      tmux.AgentType
+		provider string
+		command  string
+	}{
+		{tmux.AgentClaude, "claude", "claude"},
+		{tmux.AgentCodex, "openai", "codex"},
+		{tmux.AgentAntigravity, "google", "antigravity"},
+	} {
+		for _, input := range []struct {
+			name string
+			read func() io.Reader
+			want error
+		}{
+			{"EOF", func() io.Reader { return strings.NewReader("") }, nil},
+			{"partial line", func() io.Reader { return strings.NewReader("ready") }, nil},
+			{"read failure", func() io.Reader { return iotest.ErrReader(readErr) }, readErr},
+		} {
+			t.Run(agent.command+"/"+input.name, func(t *testing.T) {
+				t.Parallel()
+				orch, pane := newRestartTestOrchestrator(t, config.Default(), "%1", agent.typ, agent.command)
+				var prompts, exits, interrupts, starts, metadata int
+				orch.sendKeys = func(string, string, bool) error {
+					exits++
+					pane.Command = "bash"
+					return nil
+				}
+				orch.sendInterrupt = func(string) error {
+					interrupts++
+					pane.Command = "bash"
+					return nil
+				}
+				orch.promptBrowserAuth = func(email string) error {
+					prompts++
+					return promptBrowserAuth(input.read(), io.Discard, email)
+				}
+				orch.setLaunchSpec = func(context.Context, string, tmux.AgentLaunchSpec) error {
+					metadata++
+					return nil
+				}
+				orch.sendKeysForAgent = func(string, string, bool, tmux.AgentType) error {
+					starts++
+					return nil
+				}
+
+				err := orch.ExecuteRestartStrategy(t.Context(), RestartContext{
+					PaneID: pane.ID, Provider: agent.provider, AgentType: string(agent.typ),
+					TargetEmail: "backup@example.com", SessionName: "proj", PaneIndex: 1,
+					ProjectDir: t.TempDir(),
+				})
+				if err == nil || !strings.Contains(err.Error(), "browser auth prompt") {
+					t.Fatalf("expected browser confirmation failure, got %v", err)
+				}
+				if input.want != nil && !errors.Is(err, input.want) {
+					t.Errorf("confirmation error = %v, want %v", err, input.want)
+				}
+				if prompts != 1 || exits != 0 || interrupts != 0 || starts != 0 || metadata != 0 {
+					t.Errorf("failed confirmation mutated pane: prompts=%d exits=%d interrupts=%d starts=%d metadata=%d",
+						prompts, exits, interrupts, starts, metadata)
+				}
+				if pane.Command != agent.command {
+					t.Errorf("agent was stopped on failed confirmation: command=%q", pane.Command)
+				}
+				state, ok := orch.lifecycle.Snapshot(pane.ID)
+				if !ok || state.State != rotation.StateIdle || state.LastCheckpoint != "aborted" || orch.lifecycle.IsActive(pane.ID) {
+					t.Errorf("untouched rejection must release its lease to idle: %+v", state)
+				}
+			})
+		}
 	}
 }
 
@@ -687,6 +779,118 @@ func TestOrchestrator_ExecuteRestartStrategyRechecksAfterBrowserAuth(t *testing.
 				t.Fatalf("unsafe restart side effects: metadata=%d starts=%d exits=%d", metadata, starts, exits)
 			}
 		})
+	}
+}
+
+func TestOrchestrator_ExecuteRestartStrategyRechecksForegroundAfterBrowserAuth(t *testing.T) {
+	t.Parallel()
+	for _, change := range []string{"replacement PID", "reused PID", "missing process", "read failure"} {
+		t.Run(change, func(t *testing.T) {
+			t.Parallel()
+			orch, pane := newRestartTestOrchestrator(t, config.Default(), "%12", tmux.AgentCodex, "codex")
+			foregroundPID := pane.PID + 1
+			foregroundStarted := "original-agent"
+			confirmed := false
+			readErr := errors.New("foreground process unavailable")
+			orch.snapshotProcess = func(_ context.Context, pid int) (process.SnapshotProcess, bool, error) {
+				if pid == pane.PID {
+					return process.SnapshotProcess{
+						PID: pid, PGID: pid, TPGID: foregroundPID, State: "Ss", Command: "bash", Started: "fixture-start",
+					}, true, nil
+				}
+				if pid == foregroundPID {
+					if confirmed && change == "missing process" {
+						return process.SnapshotProcess{}, false, nil
+					}
+					if confirmed && change == "read failure" {
+						return process.SnapshotProcess{}, false, readErr
+					}
+					return process.SnapshotProcess{
+						PID: pid, PPID: pane.PID, PGID: pid, State: "S+", Command: "codex", Started: foregroundStarted,
+					}, true, nil
+				}
+				return process.SnapshotProcess{}, false, nil
+			}
+			orch.promptBrowserAuth = func(string) error {
+				confirmed = true
+				switch change {
+				case "replacement PID":
+					foregroundPID++
+				case "reused PID":
+					foregroundStarted = "replacement-agent"
+				}
+				return nil
+			}
+			orch.sendKeys = func(string, string, bool) error {
+				t.Fatal("exit sent after the selected foreground process changed")
+				return nil
+			}
+			orch.sendInterrupt = func(string) error {
+				t.Fatal("replacement agent interrupted")
+				return nil
+			}
+			orch.setLaunchSpec = func(context.Context, string, tmux.AgentLaunchSpec) error {
+				t.Fatal("metadata written after the selected foreground process changed")
+				return nil
+			}
+			orch.sendKeysForAgent = func(string, string, bool, tmux.AgentType) error {
+				t.Fatal("replacement agent started after the selected foreground process changed")
+				return nil
+			}
+
+			err := orch.ExecuteRestartStrategy(t.Context(), RestartContext{
+				PaneID: pane.ID, Provider: "openai", AgentType: "cod", SessionName: "proj", ProjectDir: t.TempDir(),
+			})
+			want := tmux.ErrPaneIdentityChanged
+			if change == "read failure" {
+				want = readErr
+			}
+			if !confirmed || !errors.Is(err, want) {
+				t.Fatalf("changed foreground process must reject rotation: confirmed=%v err=%v, want %v", confirmed, err, want)
+			}
+			state, ok := orch.lifecycle.Snapshot(pane.ID)
+			if !ok || state.State != rotation.StateIdle || state.LastCheckpoint != "aborted" || orch.lifecycle.IsActive(pane.ID) {
+				t.Fatalf("unmutated process recheck failure must abort to idle: %+v", state)
+			}
+		})
+	}
+}
+
+func TestOrchestrator_ExecuteRestartStrategyAgentExitsDuringBrowserAuth(t *testing.T) {
+	t.Parallel()
+	orch, pane := newRestartTestOrchestrator(t, config.Default(), "%12", tmux.AgentCodex, "codex")
+	orch.promptBrowserAuth = func(string) error {
+		pane.Command = "bash"
+		return nil
+	}
+	orch.sendKeys = func(string, string, bool) error {
+		t.Fatal("exit command sent into the shell after the agent exited")
+		return nil
+	}
+	orch.sendInterrupt = func(string) error {
+		t.Fatal("shell interrupted after the agent exited")
+		return nil
+	}
+	orch.setLaunchSpec = func(_ context.Context, _ string, spec tmux.AgentLaunchSpec) error {
+		return spec.Validate(tmux.AgentCodex)
+	}
+	orch.sanitizePaneCommand = func(command string) (string, error) { return command, nil }
+	orch.buildPaneCommand = func(_, command string) (string, error) { return command, nil }
+	starts := 0
+	orch.sendKeysForAgent = func(string, string, bool, tmux.AgentType) error {
+		starts++
+		return nil
+	}
+
+	err := orch.ExecuteRestartStrategy(t.Context(), RestartContext{
+		PaneID: pane.ID, Provider: "openai", AgentType: "cod", SessionName: "proj", ProjectDir: t.TempDir(),
+	})
+	if err != nil || starts != 1 {
+		t.Fatalf("agent that exited during confirmation must relaunch once: starts=%d err=%v", starts, err)
+	}
+	state, ok := orch.lifecycle.Snapshot(pane.ID)
+	if !ok || state.State != rotation.StateIdle || state.LastCheckpoint != "completed" || orch.lifecycle.IsActive(pane.ID) {
+		t.Fatalf("successful relaunch must complete and release its lease: %+v", state)
 	}
 }
 

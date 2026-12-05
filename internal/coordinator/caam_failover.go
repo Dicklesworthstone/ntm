@@ -171,15 +171,18 @@ func PreflightAccountRotation(ctx context.Context, cfg config.CAAMConfig) error 
 	if len(cfg.FailoverProviders) == 0 {
 		return errors.New("account rotation requires an explicit provider allowlist")
 	}
+	// Check the entire requested capability set before the first CAAM probe.
+	for _, requested := range cfg.FailoverProviders {
+		if !supportsAccountRotationProvider(canonicalFailoverProvider(requested)) {
+			return fmt.Errorf("automatic account recovery does not support provider %q", requested)
+		}
+	}
 	r := swarm.NewAccountRotator()
 	if strings.TrimSpace(cfg.BinaryPath) != "" {
 		r = r.WithCaamPath(cfg.BinaryPath)
 	}
 	for _, requested := range cfg.FailoverProviders {
 		provider := canonicalFailoverProvider(requested)
-		if !supportsAccountRotationProvider(provider) {
-			return fmt.Errorf("automatic account recovery does not support provider %q", requested)
-		}
 		accounts, err := r.ListAccountsContext(ctx, provider)
 		if err != nil {
 			return fmt.Errorf("account rotation preflight for %s: %w", provider, err)
@@ -1028,7 +1031,8 @@ func (fc *failoverChecker) checkPane(ctx context.Context, pane tmux.Pane) (failo
 	}
 
 	if err := accountRotationPlatformError(fc.platform); err != nil {
-		return fc.decline(decision, "unsupported_platform: "+err.Error(), true), true
+		decision.Error = err.Error()
+		return fc.decline(decision, "unsupported_platform", true), true
 	}
 
 	// Gate: provider allow-list (the second opt-in).
@@ -1043,7 +1047,8 @@ func (fc *failoverChecker) checkPane(ctx context.Context, pane tmux.Pane) (failo
 	}
 
 	if !supportsAccountRotationProvider(decision.Provider) {
-		return fc.decline(decision, "unsupported_provider:"+decision.Provider, true), true
+		decision.Error = fmt.Sprintf("automatic account recovery does not support provider %q", decision.Provider)
+		return fc.decline(decision, "unsupported_provider", true), true
 	}
 
 	// Gate: never within failoverSwitchCooldown of the last auto-switch
@@ -1087,6 +1092,7 @@ func (fc *failoverChecker) checkPane(ctx context.Context, pane tmux.Pane) (failo
 			slog.Info("caam failover blocked by rotation safety guard",
 				"session", fc.session, "pane", pane.ID, "agent", agentID,
 				"provider", decision.Provider, "error", err)
+			decision.Error = err.Error()
 			return fc.decline(decision, "rotation_blocked", true), true
 		}
 	}
@@ -1220,14 +1226,18 @@ func (fc *failoverChecker) decline(decision failoverDecision, reason string, pub
 		"session", fc.session, "pane", decision.PaneID, "agent", decision.AgentID,
 		"provider", decision.Provider, "reason", reason,
 		"banner", decision.Banner, "reset_hint", decision.ResetHint,
-		"wait_seconds", decision.WaitSeconds)
+		"wait_seconds", decision.WaitSeconds, "error", decision.Error)
 	if !publish || !fc.shouldPublishDecline(decision.PaneID, reason) {
 		return decision
+	}
+	summary := fmt.Sprintf("caam auto-failover for %s declined: %s", fc.declineTarget(decision), reason)
+	if decision.Error != "" {
+		summary += ": " + decision.Error
 	}
 	fc.publishDecision(robot.ActuationRecord{
 		Stage:          robot.ActuationStageOutcome,
 		Targets:        []string{fc.declineTarget(decision)},
-		Summary:        fmt.Sprintf("caam auto-failover for %s declined: %s", fc.declineTarget(decision), reason),
+		Summary:        summary,
 		ReasonCode:     "caam_failover_declined",
 		MessagePreview: failoverEvidence(decision),
 		Blocked:        true,

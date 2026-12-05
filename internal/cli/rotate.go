@@ -59,6 +59,8 @@ func newRotateCmd() *cobra.Command {
 		Long: `Helps switch AI agent accounts when hitting rate limits.
 
 By default, confirm the browser account, then stop the agent and start a fresh session.
+Press ENTER when the browser account is ready. If confirmation cannot be read from
+stdin, the agent keeps running.
 Use --preserve-context to re-authenticate the existing session instead.
 
 Examples:
@@ -528,15 +530,44 @@ func rotateAllLimited(ctx context.Context, session, targetAccount string, dryRun
 		activeCfg = config.Default()
 	}
 	orchestrator := newRotateOrchestrator(activeCfg)
+	// Pin each original shell and foreground agent before the operator may
+	// spend an arbitrarily long time confirming the browser account.
 	for i, p := range limitedPanes {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := orchestrator.BindPane(p); err != nil {
 			return fmt.Errorf("bind batch rotation pane %d (%s): %w", p.Index, p.ID, err)
 		}
-		check, err := orchestrator.PreflightRestart(ctx, p.ID)
+		preflightCtx, cancel := context.WithTimeout(ctx, tmux.DefaultCommandTimeout)
+		check, err := orchestrator.PreflightRestart(preflightCtx, p.ID)
+		cancel()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		if err != nil {
 			return fmt.Errorf("preflight batch rotation pane %d (%s): %w", p.Index, p.ID, err)
 		}
+		if check == nil {
+			return fmt.Errorf("preflight batch rotation pane %d (%s) returned no process guard", p.Index, p.ID)
+		}
 		lifecycles[i].check = check
+	}
+	recheckPane := func(i int) (bool, error) {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		recheckCtx, cancel := context.WithTimeout(ctx, tmux.DefaultCommandTimeout)
+		defer cancel()
+		idle, err := lifecycles[i].check(recheckCtx)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return false, ctxErr
+		}
+		if err != nil {
+			p := limitedPanes[i]
+			return false, fmt.Errorf("recheck batch rotation pane %d (%s): %w", p.Index, p.ID, err)
+		}
+		return idle, nil
 	}
 
 	// A browser prompt can block or fail on EOF. Keep every agent running
@@ -553,6 +584,16 @@ func rotateAllLimited(ctx context.Context, session, targetAccount string, dryRun
 	}
 	if err := orchestrator.PromptBrowserAuth(targetAccount); err != nil {
 		return fmt.Errorf("browser auth prompt: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Recheck the whole batch before its first termination, so a replacement
+	// in a later pane cannot leave earlier, unchanged agents stopped.
+	for i := range limitedPanes {
+		if _, err := recheckPane(i); err != nil {
+			return err
+		}
 	}
 
 	var startErrs []error
@@ -583,9 +624,9 @@ func rotateAllLimited(ctx context.Context, session, targetAccount string, dryRun
 			continue
 		}
 		lifecycle := &lifecycles[i]
-		idle, err := lifecycle.check(ctx)
+		idle, err := recheckPane(i)
 		if err != nil {
-			return fmt.Errorf("recheck batch rotation pane %d (%s): %w", p.Index, p.ID, err)
+			return err
 		}
 		if idle {
 			lifecycle.failure = errors.New("agent already exited")

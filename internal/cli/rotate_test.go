@@ -1814,6 +1814,19 @@ func TestRotateAllLimitedStopsBeforeRelaunchWhenTerminationFails(t *testing.T) {
 	}
 }
 
+func TestRotateAllLimitedStopsBeforeRelaunchWhenShellIsNotReady(t *testing.T) {
+	orch := &rotateTestOrchestrator{waitErr: errors.New("shell still running")}
+	setupRotateAllLimitedTest(t, []tmux.Pane{{ID: "%12", PID: 40012, Index: 2, Title: "limited", Type: tmux.AgentCodex}}, orch)
+
+	err := rotateAllLimited(t.Context(), "proj", "backup@example.com", false, true)
+	if err == nil || !strings.Contains(err.Error(), "wait for shell prompt in limited pane 2 (%12)") {
+		t.Fatalf("rotateAllLimited() error = %v, want shell-readiness context", err)
+	}
+	if orch.terminated != 1 || orch.waited != 1 || orch.prompted != 1 || orch.started != 0 {
+		t.Fatalf("orchestrator calls = terminate:%d wait:%d prompt:%d start:%d, want 1:1:1:0", orch.terminated, orch.waited, orch.prompted, orch.started)
+	}
+}
+
 func TestRotateAllLimitedKeepsOtherAgentsRunningWhenShellIsNotReady(t *testing.T) {
 	panes := []tmux.Pane{
 		{ID: "%10", PID: 40010, Index: 1, Type: tmux.AgentCodex},
@@ -1913,6 +1926,104 @@ func TestRotateAllLimitedPreflightsEntireTargetBatch(t *testing.T) {
 	}
 }
 
+func TestRotateAllLimitedRejectsChangedProcessesBeforeInput(t *testing.T) {
+	preflightErr := errors.New("process snapshot unavailable")
+	for i, tt := range []struct {
+		name       string
+		stage      string
+		target     int
+		wantPrompt int
+	}{
+		{name: "later pane preflight fails", stage: "preflight", target: 1},
+		{name: "later pane has no guard", stage: "missing guard", target: 1},
+		{name: "first agent replaced during confirmation", stage: "prompt", target: 0, wantPrompt: 1},
+		{name: "later agent replaced during confirmation", stage: "prompt", target: 1, wantPrompt: 1},
+		{name: "agent replaced during final quota read", stage: "quota", target: 0, wantPrompt: 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			panes := []tmux.Pane{
+				{ID: "%" + strconv.Itoa(7700+2*i), PID: 47700 + 2*i, Index: 1, Title: "first", Type: tmux.AgentClaude},
+				{ID: "%" + strconv.Itoa(7701+2*i), PID: 47701 + 2*i, Index: 2, Title: "second", Type: tmux.AgentCodex},
+			}
+			orch := &rotateTestOrchestrator{}
+			setupRotateAllLimitedTest(t, panes, orch)
+			generations := map[string]int{panes[0].ID: 1, panes[1].ID: 1}
+			prepared := 0
+			target := panes[tt.target].ID
+			assertBounded := func(ctx context.Context) {
+				t.Helper()
+				deadline, ok := ctx.Deadline()
+				if !ok || time.Until(deadline) > tmux.DefaultCommandTimeout {
+					t.Fatalf("process inspection must have a bounded caller context: deadline=%v", deadline)
+				}
+			}
+			orch.preflight = func(ctx context.Context, paneID string) (auth.RestartTargetCheck, error) {
+				assertBounded(ctx)
+				prepared++
+				if paneID == target {
+					switch tt.stage {
+					case "preflight":
+						return nil, preflightErr
+					case "missing guard":
+						return nil, nil
+					}
+				}
+				original := generations[paneID]
+				return func(ctx context.Context) (bool, error) {
+					assertBounded(ctx)
+					if generations[paneID] != original {
+						return false, tmux.ErrPaneIdentityChanged
+					}
+					return false, nil
+				}, nil
+			}
+			orch.prompt = func(string) error {
+				if prepared != len(panes) {
+					t.Fatalf("confirmation started before all process identities were captured: %d", prepared)
+				}
+				if tt.stage == "prompt" {
+					generations[target]++
+				}
+				return nil
+			}
+			reads := make(map[string]int)
+			rotateReadVisibleQuota = func(_ context.Context, pane tmux.Pane, _ quota.Provider) (*quota.QuotaInfo, error) {
+				reads[pane.ID]++
+				if tt.stage == "quota" && pane.ID == target && reads[pane.ID] == 2 {
+					generations[target]++
+				}
+				return &quota.QuotaInfo{IsLimited: true}, nil
+			}
+
+			err := rotateAllLimited(t.Context(), "proj", "backup@example.com", false, true)
+			switch tt.stage {
+			case "preflight":
+				if !errors.Is(err, preflightErr) {
+					t.Fatalf("rotateAllLimited() error = %v, want preflight failure", err)
+				}
+			case "missing guard":
+				if err == nil || !strings.Contains(err.Error(), "no process guard") {
+					t.Fatalf("rotateAllLimited() error = %v, want missing process guard", err)
+				}
+			default:
+				if !errors.Is(err, tmux.ErrPaneIdentityChanged) {
+					t.Fatalf("rotateAllLimited() error = %v, want changed process refusal", err)
+				}
+			}
+			if orch.terminated != 0 || orch.waited != 0 || orch.prompted != tt.wantPrompt || orch.started != 0 {
+				t.Fatalf("unsafe process batch reached agent input: %+v", orch)
+			}
+			fsm := rotation.DefaultLifecycleCoordinator()
+			for _, pane := range panes {
+				snapshot, ok := fsm.Snapshot(pane.ID)
+				if !ok || snapshot.State != rotation.StateIdle || snapshot.LastCheckpoint != "aborted" || fsm.IsActive(pane.ID) {
+					t.Fatalf("changed process left untouched pane %s claimed: %+v", pane.ID, snapshot)
+				}
+			}
+		})
+	}
+}
+
 func TestRotateAllLimitedHonorsCancellationAtActuationBoundaries(t *testing.T) {
 	tests := []struct {
 		stage      string
@@ -1923,7 +2034,9 @@ func TestRotateAllLimitedHonorsCancellationAtActuationBoundaries(t *testing.T) {
 	}{
 		{stage: "before scan"},
 		{stage: "quota"},
+		{stage: "preflight"},
 		{stage: "prompt", prompted: 1},
+		{stage: "process recheck", prompted: 1},
 		{stage: "terminate", terminated: 1, prompted: 1},
 		{stage: "wait", terminated: 1, waited: 1, prompted: 1},
 		{stage: "start", terminated: 1, waited: 1, prompted: 1, started: 1},
@@ -1945,6 +2058,15 @@ func TestRotateAllLimitedHonorsCancellationAtActuationBoundaries(t *testing.T) {
 				rotateReadVisibleQuota = func(context.Context, tmux.Pane, quota.Provider) (*quota.QuotaInfo, error) {
 					cancel()
 					return &quota.QuotaInfo{IsLimited: true}, nil
+				}
+			case "preflight":
+				orch.preflight = func(context.Context, string) (auth.RestartTargetCheck, error) {
+					cancel()
+					return func(context.Context) (bool, error) { return false, nil }, nil
+				}
+			case "process recheck":
+				orch.preflight = func(context.Context, string) (auth.RestartTargetCheck, error) {
+					return func(context.Context) (bool, error) { cancel(); return false, nil }, nil
 				}
 			case "terminate":
 				orch.afterTerminate = func(string) { cancel() }
@@ -1970,6 +2092,12 @@ func TestRotateAllLimitedHonorsCancellationAtActuationBoundaries(t *testing.T) {
 			for _, pane := range panes {
 				if fsm.IsActive(pane.ID) {
 					t.Fatalf("cancellation left pane %s lifecycle active", pane.ID)
+				}
+				if tt.stage == "preflight" || tt.stage == "prompt" || tt.stage == "process recheck" {
+					snapshot, ok := fsm.Snapshot(pane.ID)
+					if !ok || snapshot.State != rotation.StateIdle || snapshot.LastCheckpoint != "aborted" {
+						t.Fatalf("cancellation during %s did not release untouched pane %s: %+v", tt.stage, pane.ID, snapshot)
+					}
 				}
 			}
 			if tt.stage == "terminate" {
@@ -2028,16 +2156,36 @@ func TestRotateAllLimitedLeaseConflictLeavesOtherOwnerUntouched(t *testing.T) {
 }
 
 func TestRotateAllLimitedRequiresExplicitBrowserConfirmation(t *testing.T) {
-	for i, input := range []string{"", "confirmed without newline"} {
-		t.Run(strconv.Itoa(i), func(t *testing.T) {
+	for i, tt := range []struct {
+		name       string
+		input      string
+		closeInput bool
+	}{
+		{name: "headless EOF"},
+		{name: "partial line", input: "confirmed without newline"},
+		{name: "read failure", closeInput: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
 			panes := []tmux.Pane{
-				{ID: "%" + strconv.Itoa(7300+2*i), PID: 47300 + 2*i, Index: 1, Title: "limited claude", Type: tmux.AgentClaude},
-				{ID: "%" + strconv.Itoa(7301+2*i), PID: 47301 + 2*i, Index: 2, Title: "limited codex", Type: tmux.AgentCodex},
+				{ID: "%" + strconv.Itoa(7300+3*i), PID: 47300 + 3*i, Index: 1, Title: "limited claude", Type: tmux.AgentClaude},
+				{ID: "%" + strconv.Itoa(7301+3*i), PID: 47301 + 3*i, Index: 2, Title: "limited codex", Type: tmux.AgentCodex},
+				{ID: "%" + strconv.Itoa(7302+3*i), PID: 47302 + 3*i, Index: 3, Title: "limited antigravity", Type: tmux.AgentAntigravity},
 			}
 			orch := &rotateTestOrchestrator{}
-			setupRotateAllLimitedTest(t, panes, orch)
-			// Exercise the production confirmation method with EOF and with a
-			// partial line. Neither is the ENTER required by the auth contract.
+			workspace := setupRotateAllLimitedTest(t, panes, orch)
+			// Route through Cobra's --all-limited entry point with one discoverable
+			// session, retaining the fixture's physical-pane lease transport.
+			stub := filepath.Join(t.TempDir(), "tmux")
+			sessionRow := strings.Join([]string{"proj", "1", "0", "1700000000", workspace}, tmux.FieldSeparator)
+			script := "#!/bin/sh\nif [ \"$1\" = list-sessions ]; then\n" +
+				"  printf '%s\\n' " + tmux.ShellQuote(sessionRow) + "\n  exit 0\nfi\n" +
+				"exec " + tmux.ShellQuote(os.Getenv("NTM_TMUX_BINARY")) + " \"$@\"\n"
+			if err := os.WriteFile(stub, []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("NTM_TMUX_BINARY", stub)
+			// Exercise the production confirmation reader. Missing ENTER and
+			// unreadable stdin must both leave the entire batch running.
 			orch.prompt = auth.NewOrchestrator(config.Default()).PromptBrowserAuth
 			reader, writer, err := os.Pipe()
 			if err != nil {
@@ -2049,26 +2197,39 @@ func TestRotateAllLimitedRequiresExplicitBrowserConfirmation(t *testing.T) {
 				_ = reader.Close()
 				_ = writer.Close()
 			})
-			if _, err := writer.WriteString(input); err != nil {
+			if _, err := writer.WriteString(tt.input); err != nil {
 				t.Fatal(err)
 			}
 			if err := writer.Close(); err != nil {
 				t.Fatal(err)
 			}
 			os.Stdin = reader
+			if tt.closeInput {
+				if err := reader.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
 
-			err = rotateAllLimited(t.Context(), "proj", "backup@example.com", false, true)
-			if err == nil || !strings.Contains(err.Error(), "confirmation not received") {
+			cmd := newRotateCmd()
+			cmd.SetOut(io.Discard)
+			cmd.SetErr(io.Discard)
+			cmd.SetArgs([]string{"--all-limited", "--account=backup@example.com"})
+			err = cmd.ExecuteContext(t.Context())
+			if tt.closeInput {
+				if !errors.Is(err, os.ErrClosed) {
+					t.Fatalf("rotateAllLimited() error = %v, want stdin read failure", err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "confirmation not received") {
 				t.Fatalf("rotateAllLimited() error = %v, want explicit confirmation failure", err)
 			}
 			if orch.terminated != 0 || orch.waited != 0 || orch.prompted != 1 || orch.started != 0 {
-				t.Fatalf("unconfirmed browser account affected agents: %+v", orch)
+				t.Fatalf("unconfirmed browser account stopped agents: %+v", orch)
 			}
 			fsm := rotation.DefaultLifecycleCoordinator()
-			for _, p := range panes {
-				snapshot, ok := fsm.Snapshot(p.ID)
-				if !ok || snapshot.State != rotation.StateIdle || snapshot.LastCheckpoint != "aborted" || fsm.IsActive(p.ID) {
-					t.Fatalf("confirmation failure left pane %s owned or in recovery: %+v", p.ID, snapshot)
+			for _, pane := range panes {
+				snapshot, ok := fsm.Snapshot(pane.ID)
+				if !ok || snapshot.State != rotation.StateIdle || snapshot.LastCheckpoint != "aborted" || fsm.IsActive(pane.ID) {
+					t.Fatalf("confirmation failure retained ownership of untouched pane %s: %+v", pane.ID, snapshot)
 				}
 			}
 		})
@@ -2082,6 +2243,25 @@ func TestRotateAllLimitedSharesLifecycleThroughSuccessfulBatch(t *testing.T) {
 	}
 	orch := &rotateTestOrchestrator{}
 	workspace := setupRotateAllLimitedTest(t, panes, orch)
+	// A piped ENTER is explicit confirmation too; no TTY is required.
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	previousStdin := os.Stdin
+	t.Cleanup(func() {
+		os.Stdin = previousStdin
+		_ = reader.Close()
+		_ = writer.Close()
+	})
+	if _, err := writer.WriteString("\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	os.Stdin = reader
+	prompt := auth.NewOrchestrator(config.Default()).PromptBrowserAuth
 	fsm := rotation.DefaultLifecycleCoordinator()
 	assertState := func(paneID string, want rotation.LifecycleState) {
 		t.Helper()
@@ -2090,13 +2270,22 @@ func TestRotateAllLimitedSharesLifecycleThroughSuccessfulBatch(t *testing.T) {
 			t.Fatalf("pane %s lifecycle = %+v, want %s auth_restart", paneID, snapshot, want)
 		}
 	}
+	var events []string
 	orch.afterTerminate = func(paneID string) {
 		assertState(paneID, rotation.StateDraining)
 		if orch.prompted != 1 || orch.started != orch.terminated-1 {
 			t.Fatalf("stopped %s out of order: %+v", paneID, orch)
 		}
+		events = append(events, "terminate:"+paneID)
 	}
-	orch.afterStart = func(restart auth.RestartContext) { assertState(restart.PaneID, rotation.StateHandingOff) }
+	orch.afterWait = func(paneID string) {
+		assertState(paneID, rotation.StateDraining)
+		events = append(events, "wait:"+paneID)
+	}
+	orch.afterStart = func(restart auth.RestartContext) {
+		assertState(restart.PaneID, rotation.StateHandingOff)
+		events = append(events, "start:"+restart.PaneID)
+	}
 	orch.prompt = func(email string) error {
 		if email != "backup@example.com" {
 			t.Fatalf("confirmation target = %q", email)
@@ -2104,7 +2293,8 @@ func TestRotateAllLimitedSharesLifecycleThroughSuccessfulBatch(t *testing.T) {
 		for _, p := range panes {
 			assertState(p.ID, rotation.StateDraining)
 		}
-		return nil
+		events = append(events, "prompt")
+		return prompt(email)
 	}
 
 	if err := rotateAllLimited(t.Context(), "proj", "backup@example.com", false, true); err != nil {
@@ -2112,6 +2302,10 @@ func TestRotateAllLimitedSharesLifecycleThroughSuccessfulBatch(t *testing.T) {
 	}
 	if orch.terminated != 2 || orch.waited != 2 || orch.prompted != 1 || orch.started != 2 {
 		t.Fatalf("successful batch calls = %+v", orch)
+	}
+	wantEvents := []string{"prompt", "terminate:%7401", "wait:%7401", "start:%7401", "terminate:%7402", "wait:%7402", "start:%7402"}
+	if !reflect.DeepEqual(events, wantEvents) {
+		t.Fatalf("batch rotation order = %v, want %v", events, wantEvents)
 	}
 	for i, restart := range orch.restarts {
 		if restart.PaneID != panes[i].ID || restart.ProjectDir != workspace ||
@@ -2162,6 +2356,49 @@ func TestRotateAllLimitedRechecksTargetAfterConfirmation(t *testing.T) {
 			snapshot, ok := fsm.Snapshot(pane.ID)
 			if !ok || snapshot.LastCheckpoint != "aborted" || fsm.IsActive(pane.ID) {
 				t.Fatalf("recheck left a lease or recovery checkpoint: %+v", snapshot)
+			}
+		})
+	}
+}
+
+func TestRotateAllLimitedRechecksQuotaAfterBrowserConfirmation(t *testing.T) {
+	for i, mode := range []string{"limit cleared", "quota unreadable"} {
+		t.Run(mode, func(t *testing.T) {
+			panes := []tmux.Pane{
+				{ID: "%" + strconv.Itoa(7600+2*i), PID: 47600 + 2*i, Index: 1, Title: "first", Type: tmux.AgentClaude},
+				{ID: "%" + strconv.Itoa(7601+2*i), PID: 47601 + 2*i, Index: 2, Title: "second", Type: tmux.AgentCodex},
+			}
+			orch := &rotateTestOrchestrator{}
+			setupRotateAllLimitedTest(t, panes, orch)
+			confirmed := false
+			orch.prompt = func(string) error { confirmed = true; return nil }
+			reads := make(map[string]int)
+			rotateReadVisibleQuota = func(_ context.Context, pane tmux.Pane, _ quota.Provider) (*quota.QuotaInfo, error) {
+				reads[pane.ID]++
+				if !confirmed {
+					return &quota.QuotaInfo{IsLimited: true}, nil
+				}
+				if mode == "quota unreadable" {
+					return nil, errors.New("pane quota no longer readable")
+				}
+				return &quota.QuotaInfo{IsLimited: false}, nil
+			}
+
+			if err := rotateAllLimited(t.Context(), "proj", "backup@example.com", false, true); err != nil {
+				t.Fatalf("rotateAllLimited() error = %v", err)
+			}
+			if orch.terminated != 0 || orch.waited != 0 || orch.prompted != 1 || orch.started != 0 {
+				t.Fatalf("batch stopped panes without current quota evidence after confirmation: %+v", orch)
+			}
+			fsm := rotation.DefaultLifecycleCoordinator()
+			for _, pane := range panes {
+				if reads[pane.ID] != 2 {
+					t.Fatalf("pane %s quota was not rechecked after confirmation: reads=%d", pane.ID, reads[pane.ID])
+				}
+				snapshot, ok := fsm.Snapshot(pane.ID)
+				if !ok || snapshot.State != rotation.StateIdle || snapshot.LastCheckpoint != "aborted" || fsm.IsActive(pane.ID) {
+					t.Fatalf("ineligible pane %s retained lifecycle ownership: %+v", pane.ID, snapshot)
+				}
 			}
 		})
 	}

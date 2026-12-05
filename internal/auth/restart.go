@@ -311,7 +311,7 @@ func (o *Orchestrator) restartShell(ctx context.Context, paneID string) (tmux.Pa
 }
 
 // reauthProcessIdentity distinguishes a replacement agent launched under the
-// same shell from the Claude process whose conversation is being preserved.
+// same shell during browser confirmation or in-place authentication.
 type reauthProcessIdentity struct {
 	rootStarted       string
 	foregroundPID     int
@@ -529,24 +529,41 @@ type RestartTargetCheck func(context.Context) (idle bool, err error)
 // PreflightRestart observes the restart target before the browser prompt and
 // returns a check to run immediately before acting on the confirmation.
 func (o *Orchestrator) PreflightRestart(ctx context.Context, paneID string) (RestartTargetCheck, error) {
-	observe := func(ctx context.Context) (tmux.Pane, restartShellState, error) {
+	observe := func(ctx context.Context) (tmux.Pane, restartShellState, reauthProcessIdentity, error) {
+		var identity reauthProcessIdentity
+		if ctx == nil {
+			return tmux.Pane{}, restartShellState{}, identity, errors.New("auth context is required")
+		}
 		checkCtx, cancel := context.WithTimeout(ctx, tmux.DefaultCommandTimeout)
 		defer cancel()
-		return o.observeRestartPaneState(checkCtx, paneID)
+		pane, state, err := o.observeRestartPaneState(checkCtx, paneID)
+		if err != nil {
+			return pane, state, identity, err
+		}
+		if !pane.IdleShell() || !state.idle {
+			// Empty or unreadable foreground evidence must not compare equal
+			// across confirmation and authorize stopping an unverified agent.
+			identity, err = o.observeReauthProcess(checkCtx, pane)
+			if err != nil {
+				return pane, state, identity, err
+			}
+		}
+		return pane, state, identity, checkCtx.Err()
 	}
-	original, originalState, err := observe(ctx)
+	original, originalState, originalProcess, err := observe(ctx)
 	if err != nil {
 		return nil, err
 	}
 	return func(ctx context.Context) (bool, error) {
-		current, state, err := observe(ctx)
+		current, state, currentProcess, err := observe(ctx)
 		if err != nil {
 			return false, err
 		}
-		if !state.idle && (state != originalState || current.Command != original.Command) {
+		idle := current.IdleShell() && state.idle
+		if !idle && (state != originalState || current.Command != original.Command || currentProcess != originalProcess) {
 			return false, fmt.Errorf("foreground process changed during browser confirmation: %w", tmux.ErrPaneIdentityChanged)
 		}
-		return state.idle, ctx.Err()
+		return idle, ctx.Err()
 	}, nil
 }
 
@@ -610,10 +627,17 @@ func (o *Orchestrator) ExecuteRestartStrategy(ctx context.Context, restart Resta
 	if err != nil {
 		return fmt.Errorf("preflight auth restart: %w", err)
 	}
+
+	// Confirmation is a precondition for stopping the agent. EOF (including
+	// headless stdin), read failures and incomplete lines must leave the pane
+	// running and release this untouched lease back to idle.
 	if err := o.PromptBrowserAuth(restart.TargetEmail); err != nil {
 		return fmt.Errorf("browser auth prompt: %w", err)
 	}
 
+	// The operator may take arbitrarily long to confirm. Recheck the pinned
+	// pane and process before sending any exit command or interrupt; a new
+	// agent under the same persistent shell is not the selected session.
 	idle, err := recheckTarget(ctx)
 	if err != nil {
 		return fmt.Errorf("recheck auth restart target: %w", err)
@@ -721,7 +745,8 @@ func (o *Orchestrator) WaitForShellPrompt(paneID string, timeout time.Duration) 
 	}
 }
 
-// PromptBrowserAuth asks the user to switch browser accounts before restart.
+// PromptBrowserAuth asks the user to confirm the browser account before the
+// existing agent is stopped.
 func (o *Orchestrator) PromptBrowserAuth(email string) error {
 	if o.promptBrowserAuth != nil {
 		return o.promptBrowserAuth(email)
