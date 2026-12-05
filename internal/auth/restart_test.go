@@ -554,7 +554,7 @@ func TestPromptBrowserAuthRequiresExplicitEnter(t *testing.T) {
 	}
 }
 
-func TestOrchestrator_ExecuteRestartStrategyPromptsBeforeStarting(t *testing.T) {
+func TestOrchestrator_ExecuteRestartStrategyConfirmsBeforeStopping(t *testing.T) {
 	cfg := config.Default()
 	cfg.Agents.Claude = "claude --model {{.Model}}"
 
@@ -592,7 +592,7 @@ func TestOrchestrator_ExecuteRestartStrategyPromptsBeforeStarting(t *testing.T) 
 		return nil
 	}
 
-	err := orch.ExecuteRestartStrategy(RestartContext{
+	err := orch.ExecuteRestartStrategy(t.Context(), RestartContext{
 		PaneID:      "%1",
 		Provider:    "claude",
 		TargetEmail: "backup@example.com",
@@ -604,63 +604,46 @@ func TestOrchestrator_ExecuteRestartStrategyPromptsBeforeStarting(t *testing.T) 
 		t.Fatalf("ExecuteRestartStrategy error: %v", err)
 	}
 
-	promptIndex := -1
-	startIndex := -1
-	for i, event := range events {
-		switch event {
-		case "prompt":
-			promptIndex = i
-		case "start":
-			startIndex = i
-		}
-	}
-	if promptIndex < 0 {
-		t.Fatalf("events missing prompt: %v", events)
-	}
-	if startIndex < 0 {
-		t.Fatalf("events missing start: %v", events)
-	}
-	if promptIndex > startIndex {
-		t.Fatalf("prompt should happen before start, events: %v", events)
+	if got := strings.Join(events, ","); got != "prompt,exit,start" {
+		t.Fatalf("restart events = %s, want prompt,exit,start", got)
 	}
 }
 
-func TestOrchestrator_ExecuteRestartStrategyPromptFailureStopsRestart(t *testing.T) {
-	cfg := config.Default()
-	cfg.Agents.Claude = "claude --model {{.Model}}"
+func TestOrchestrator_ExecuteRestartStrategyUnconfirmedLeavesAgentRunning(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{"EOF", "", "browser account confirmation not received"},
+		{"partial line", "ready", "browser account confirmation not received"},
+		{"canceled at confirmation", "\n", "context canceled"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			orch, _ := newRestartTestOrchestrator(t, config.Default(), "%1", tmux.AgentCodex, "codex")
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			orch.promptBrowserAuth = func(email string) error {
+				err := promptBrowserAuth(strings.NewReader(tc.input), io.Discard, email)
+				if err == nil {
+					cancel()
+				}
+				return err
+			}
+			orch.sendKeys = func(string, string, bool) error { t.Fatal("sent exit"); return nil }
+			orch.sendInterrupt = func(string) error { t.Fatal("sent interrupt"); return nil }
+			orch.setLaunchSpec = func(context.Context, string, tmux.AgentLaunchSpec) error { t.Fatal("wrote metadata"); return nil }
+			orch.sendKeysForAgent = func(string, string, bool, tmux.AgentType) error { t.Fatal("relaunched agent"); return nil }
 
-	orch, _ := newRestartTestOrchestrator(t, cfg, "%1", tmux.AgentClaude, "bash")
-	orch.sleep = func(time.Duration) {}
-	orch.sendKeys = func(string, string, bool) error { return nil }
-	orch.sendInterrupt = func(string) error { return nil }
-	orch.promptBrowserAuth = func(string) error {
-		return io.EOF
-	}
-	orch.sanitizePaneCommand = func(cmd string) (string, error) { return cmd, nil }
-	orch.buildPaneCommand = func(_, cmd string) (string, error) { return cmd, nil }
-
-	started := false
-	orch.sendKeysForAgent = func(string, string, bool, tmux.AgentType) error {
-		started = true
-		return nil
-	}
-
-	err := orch.ExecuteRestartStrategy(RestartContext{
-		PaneID:      "%1",
-		Provider:    "claude",
-		TargetEmail: "backup@example.com",
-		SessionName: "proj",
-		PaneIndex:   1,
-		ProjectDir:  "/data/projects/ntm",
-	})
-	if err == nil {
-		t.Fatal("expected ExecuteRestartStrategy to fail when browser confirmation fails")
-	}
-	if !strings.Contains(err.Error(), "browser auth prompt") {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if started {
-		t.Fatal("replacement agent started despite prompt failure")
+			err := orch.ExecuteRestartStrategy(ctx, RestartContext{PaneID: "%1", Provider: "codex"})
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("restart error = %v, want %q", err, tc.want)
+			}
+			state, ok := orch.lifecycle.Snapshot("%1")
+			if !ok || state.State != rotation.StateIdle || state.LastCheckpoint != "aborted" || orch.lifecycle.IsActive("%1") {
+				t.Fatalf("unconfirmed restart retained a lease or recovery checkpoint: %+v", state)
+			}
+		})
 	}
 }
 
@@ -693,7 +676,7 @@ func TestOrchestrator_ExecuteRestartStrategyRechecksAfterBrowserAuth(t *testing.
 			orch.sendKeysForAgent = func(string, string, bool, tmux.AgentType) error { starts++; return nil }
 			orch.sendKeys = func(string, string, bool) error { exits++; return nil }
 			orch.sendInterrupt = func(string) error { exits++; return nil }
-			err := orch.ExecuteRestartStrategy(RestartContext{
+			err := orch.ExecuteRestartStrategy(t.Context(), RestartContext{
 				PaneID: "%12", Provider: "claude", AgentType: "cc", TargetEmail: "backup@example.com",
 				SessionName: "proj", PaneIndex: 1, ProjectDir: t.TempDir(),
 			})
@@ -727,11 +710,35 @@ func TestOrchestrator_ExecuteRestartStrategyRejectsLostShellProof(t *testing.T) 
 		t.Fatal("launch sent after persistent-shell evidence became unavailable")
 		return nil
 	}
-	err := orch.ExecuteRestartStrategy(RestartContext{
+	err := orch.ExecuteRestartStrategy(t.Context(), RestartContext{
 		PaneID: "%12", Provider: "claude", AgentType: "cc", SessionName: "proj", ProjectDir: t.TempDir(),
 	})
 	if !confirmed || !errors.Is(err, want) {
 		t.Fatalf("lost process evidence must stop restart: confirmed=%v err=%v", confirmed, err)
+	}
+}
+
+func TestPreflightRestartRechecksTheForegroundJob(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*restartShellState)
+	}{
+		{"different foreground job", func(s *restartShellState) { s.foregroundPID++ }},
+		{"reused foreground PID", func(s *restartShellState) { s.foregroundStarted = "new-start" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			orch, _ := newRestartTestOrchestrator(t, config.Default(), "%12", tmux.AgentCodex, "codex")
+			state := restartShellState{rootStarted: "shell-start", foregroundPID: 42, foregroundStarted: "old-start"}
+			orch.inspectShell = func(context.Context, tmux.Pane) (restartShellState, error) { return state, nil }
+			check, err := orch.PreflightRestart(t.Context(), "%12")
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.change(&state)
+			if _, err := check(t.Context()); !errors.Is(err, tmux.ErrPaneIdentityChanged) {
+				t.Fatalf("recheck of replacement Codex process = %v, want ErrPaneIdentityChanged", err)
+			}
+		})
 	}
 }
 
@@ -785,7 +792,7 @@ func TestOrchestrator_GrokRestartFlowsLikeClaude(t *testing.T) {
 		ProjectDir:  "/data/projects/ntm",
 	}
 
-	err := orch.ExecuteRestartStrategy(ctx)
+	err := orch.ExecuteRestartStrategy(t.Context(), ctx)
 	if err != nil {
 		t.Fatalf("ExecuteRestartStrategy() error = %v, want grok restart to complete", err)
 	}
@@ -819,7 +826,7 @@ func TestOrchestrator_GrokRestartFlowsLikeClaude(t *testing.T) {
 	ctx.AgentType = ""
 	ctx.Provider = "xai-grok-build"
 	pane.Command = "grok"
-	err = orch.ExecuteRestartStrategy(ctx)
+	err = orch.ExecuteRestartStrategy(t.Context(), ctx)
 	if errors.Is(err, agent.ErrAutomatedRelaunchNotImplemented) {
 		t.Fatalf("ExecuteRestartStrategy(provider-only Grok) still returns the relaunch sentinel: %v", err)
 	}
@@ -846,7 +853,7 @@ func TestOrchestrator_ExecuteRestartStrategyRejectsUnknownProviderBeforeInput(t 
 		t.Fatal("began authentication for an unknown provider")
 		return nil
 	}
-	err := orch.ExecuteRestartStrategy(RestartContext{PaneID: "%13", Provider: "unknown", AgentType: "cc"})
+	err := orch.ExecuteRestartStrategy(t.Context(), RestartContext{PaneID: "%13", Provider: "unknown", AgentType: "cc"})
 	if err == nil || !strings.Contains(err.Error(), "unknown provider") {
 		t.Fatalf("explicit supported agent type must not bypass provider validation: %v", err)
 	}
@@ -1825,7 +1832,7 @@ func TestAuthRestartPIDReuseAndCleanExitReconciliation(t *testing.T) {
 			return nil
 		}
 
-		err := orch.ExecuteRestartStrategy(RestartContext{
+		err := orch.ExecuteRestartStrategy(t.Context(), RestartContext{
 			PaneID: "%42", Provider: "Claude", AgentType: "cc",
 			SessionName: "proj", ProjectDir: t.TempDir(),
 		})
@@ -1866,7 +1873,7 @@ func TestAuthRestartPIDReuseAndCleanExitReconciliation(t *testing.T) {
 		orch, pane := newRestartTestOrchestrator(t, config.Default(), "%44", tmux.AgentClaude, "claude")
 		expected := *pane
 		pane.PID++ // Pane replaced between CLI selection and ExecuteRestartStrategy!
-		err := orch.ExecuteRestartStrategy(RestartContext{
+		err := orch.ExecuteRestartStrategy(t.Context(), RestartContext{
 			PaneID: "%44", Provider: "Claude", AgentType: "cc",
 			SessionName: "proj", ProjectDir: t.TempDir(), ExpectedPane: &expected,
 		})

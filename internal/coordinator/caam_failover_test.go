@@ -72,6 +72,7 @@ func newFailoverTestEnv(t *testing.T, providers []string, horizonMinutes int, pa
 	fc := &failoverChecker{
 		lifecycle: rotation.NewLifecycleCoordinator(),
 		session:   "fosess",
+		platform:  "linux",
 		horizon:   time.Duration(horizonMinutes) * time.Minute,
 		providers: providerSet,
 		getPanes: func(context.Context, string) ([]tmux.Pane, error) {
@@ -562,7 +563,7 @@ func TestAccountFailoverMonitorDefersOwnedJobsWithoutBurningCooldown(t *testing.
 		}
 	})
 
-	// Multi-provider owned-job deferral & immediate recovery for Codex and Antigravity.
+	// Clearing owned jobs lets each provider reach its next recovery gate.
 	for _, tc := range []struct {
 		name        string
 		provider    string
@@ -603,6 +604,12 @@ func TestAccountFailoverMonitorDefersOwnedJobsWithoutBurningCooldown(t *testing.
 
 			captures[paneID] = limitedCapture + tc.clearFooter
 			decisions = env.fc.runOnce(t.Context())
+			if tc.agentType == "antigravity" {
+				if len(decisions) != 1 || decisions[0].DeclineReason != "unsupported_provider:agy" || len(env.switched) != 0 || len(env.queried) != 0 {
+					t.Fatalf("unsupported provider reached account recovery: decisions=%+v switched=%v queried=%v", decisions, env.switched, env.queried)
+				}
+				return
+			}
 			if len(decisions) != 1 || !decisions[0].AccountActivated || len(env.switched) != 1 {
 				t.Fatalf("cleared jobs did not release failover for %s: decisions=%+v switched=%v", tc.name, decisions, env.switched)
 			}
@@ -1075,6 +1082,7 @@ func TestFailoverChecker_HonorsAccountPins(t *testing.T) {
 	if fc == nil {
 		t.Fatal("checker not constructed")
 	}
+	fc.platform = "linux"
 
 	pane := foPane(testPaneID(t), "fosess__cc_1")
 	var published []robot.ActuationRecord
@@ -1107,6 +1115,37 @@ func TestFailoverChecker_HonorsAccountPins(t *testing.T) {
 	}
 	if len(published) != 1 {
 		t.Fatalf("published %d records, want 1", len(published))
+	}
+}
+
+func TestFailoverChecker_ReportsUnsupportedPlatformBeforeAccountProbe(t *testing.T) {
+	t.Parallel()
+	for _, agentType := range []tmux.AgentType{"codex", "antigravity"} {
+		t.Run(string(agentType), func(t *testing.T) {
+			pane := foPane(testPaneID(t), "fosess__"+string(agentType)+"_1")
+			pane.Type = agentType
+			env := newFailoverTestEnv(t, []string{"openai", "agy"}, 30, []tmux.Pane{pane}, map[string]string{pane.ID: limitedCapture})
+			env.fc.platform = "darwin"
+			env.fc.caamAvailable = func() bool {
+				t.Fatal("unsupported platform probed CAAM")
+				return false
+			}
+
+			decisions := env.fc.runOnce(t.Context())
+			if len(decisions) != 1 || decisions[0].Action != "declined" {
+				t.Fatalf("decisions = %+v, want a decline", decisions)
+			}
+			reason := decisions[0].DeclineReason
+			if !strings.Contains(reason, "requires Linux") || !strings.Contains(reason, "darwin") {
+				t.Errorf("decline reason does not identify the platform requirement: %q", reason)
+			}
+			if len(env.published) != 1 || !env.published[0].Blocked || !strings.Contains(env.published[0].Summary, reason) {
+				t.Errorf("platform decline missing from attention feed: %+v", env.published)
+			}
+			if len(env.watermark) != 0 || len(env.queried) != 0 || len(env.switched) != 0 {
+				t.Errorf("unsupported platform attempted recovery: %+v", env)
+			}
+		})
 	}
 }
 
