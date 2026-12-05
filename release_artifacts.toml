@@ -57,3 +57,18 @@ dir = "vscode"
 # without the vscode/package.json lockstep bump, or any compile rot, fails
 # here (and in the ci.yml vscode-extension job on every push).
 version_probe = 'bash scripts/build_vsix.sh'
+
+[artifact.website]
+kind = "website"
+dir = "website"
+# The site at https://ntm-tool.com, deployed from website/ with `bun run
+# deploy` to a Cloudflare Worker; it is not attached to the GitHub release.
+# Everything it states about NTM is read when it builds: VERSION, go.mod,
+# docs/openapi.json and git in website/src/data.ts, and the robot surface,
+# harness table, policy, parser and ensemble catalog through NTM's own
+# packages in website/engine (a nested Go module, outside ./...). A redeploy
+# therefore cannot advertise a version other than the tag. The probe asserts
+# that the version comes from VERSION and that the domain binding is intact,
+# then reports the expected version; it needs no Node or Bun on the release
+# host. Redeploy the site after tagging so its numbers match the release.
+version_probe = 'grep -q "read(\"VERSION\")" website/src/data.ts && grep -q "\"ntm-tool.com\"" website/wrangler.jsonc && echo "${EXPECTED_VERSION}"'
