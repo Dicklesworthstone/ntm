@@ -199,7 +199,7 @@ func (c *SessionCoordinator) SendDigest(ctx context.Context, digest DigestSummar
 		Importance:  importance,
 		AckRequired: false,
 	}
-	sent, err := c.mailClient.SendMessage(ctx, message)
+	sent, err := c.mailClient.SendSessionMessage(ctx, c.session, message)
 	if err != nil {
 		return fmt.Errorf("sending digest: %w", err)
 	}

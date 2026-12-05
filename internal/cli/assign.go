@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -910,6 +912,9 @@ func partitionActionableRecommendationsForAssignment(
 			Priority: fmt.Sprintf("P%d", rec.Priority),
 		})
 	}
+	slices.SortStableFunc(ready, func(a, b bv.BeadPreview) int {
+		return cmp.Compare(assign.ParsePriorityString(a.Priority), assign.ParsePriorityString(b.Priority))
+	})
 	return ready, skipped
 }
 

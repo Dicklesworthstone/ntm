@@ -3,11 +3,13 @@ package robot
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -182,6 +184,70 @@ func TestReviewQueue_GetReviewQueueAndDispatch(t *testing.T) {
 	}
 	if delivered[1].target != sessionName+":.2" || !delivered[1].enter {
 		t.Fatalf("unexpected second delivery target: %+v", delivered[1])
+	}
+}
+
+func TestReviewQueue_BoundsHistoryAndDispatchByPane(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
+	// Over a hundred historical rows, including a legacy completion without a
+	// completion timestamp and two equally recent completions.
+	store := &assignment.AssignmentStore{Assignments: make(map[string]*assignment.Assignment)}
+	now := time.Now()
+	for i := range 120 {
+		id := fmt.Sprintf("bd-%03d", i)
+		done := now.Add(time.Duration(i-120) * time.Minute)
+		store.Assignments[id] = &assignment.Assignment{
+			BeadID: id, Status: assignment.StatusCompleted, CompletedAt: &done, AssignedAt: now.Add(-24 * time.Hour),
+		}
+	}
+	store.Assignments["bd-000"].CompletedAt = &now
+	store.Assignments["bd-001"].CompletedAt = &now
+	store.Assignments["bd-002"].CompletedAt = nil
+	store.Assignments["bd-002"].AssignedAt = now.Add(-time.Second)
+
+	origExists, origLoad, origPanes := reviewQueueSessionExists, reviewQueueLoadAssignmentStore, reviewQueueGetPanes
+	t.Cleanup(func() {
+		reviewQueueSessionExists, reviewQueueLoadAssignmentStore, reviewQueueGetPanes = origExists, origLoad, origPanes
+	})
+	reviewQueueSessionExists = func(string) bool { return true }
+	reviewQueueLoadAssignmentStore = func(string) (*assignment.AssignmentStore, error) { return store, nil }
+	// Same pane index in different windows. Both IDs must be independently eligible.
+	reviewQueueGetPanes = func(string) ([]tmux.Pane, error) {
+		return []tmux.Pane{
+			{ID: "%21", Index: 1, WindowIndex: 1, Type: tmux.AgentClaude},
+			{ID: "%42", Index: 1, WindowIndex: 2, Type: tmux.AgentCodex},
+		}, nil
+	}
+	opts := ReviewQueueOptions{Session: "test", IdleThresholdSet: true, CommitLimitSet: true}
+	preview, err := GetReviewQueue(context.Background(), opts)
+	if err != nil || !preview.Success {
+		t.Fatalf("preview: %+v, %v", preview, err)
+	}
+	var refs []string
+	for _, s := range preview.Suggestions {
+		refs = append(refs, s.SourceRef)
+	}
+	if want := []string{"bd-000", "bd-001", "bd-002", "bd-119", "bd-118"}; !slices.Equal(refs, want) {
+		t.Fatalf("preview bead IDs = %v, want %v", refs, want)
+	}
+	if actions := preview.AgentHints.SuggestedActions; len(actions) != 1 || actions[0].Reason != "2 review prompt(s) ready for 2 idle agent(s)" {
+		t.Fatalf("preview dispatch hint = %+v", actions)
+	}
+
+	opts.Dispatch = true
+	var targets []string
+	opts.Sender = func(target, prompt string, enter bool) error {
+		targets = append(targets, target)
+		return nil
+	}
+	out, err := GetReviewQueue(context.Background(), opts)
+	if err != nil || !out.Success || !out.Dispatched || out.Sent != 2 || out.Skipped != 0 {
+		t.Fatalf("dispatch: %+v, %v", out, err)
+	}
+	if !slices.Equal(targets, []string{"%21", "%42"}) || !slices.Equal(out.Suggestions, preview.Suggestions[:2]) {
+		t.Fatalf("targets = %v, dispatched suggestions = %+v", targets, out.Suggestions)
 	}
 }
 

@@ -60,6 +60,28 @@ var codexLimitBanner = regexp.MustCompile(`(?i)^(?:[✕✖×■⚠!][ \t]*)?(?:`
 	`(?:\[(?:api[ \t]+)?error:[ \t]*|(?:api[ \t]+)?error:[ \t]*)(?:insufficient_quota\b|(?:tokens?|requests?)[ \t]+per[ \t]+min(?:ute)?[ \t]+(?:exceeded|limit)\b|exceeded[ \t]+(?:token|request)[ \t]+(?:limit|quota)\b)|` +
 	`(?:(?:api[ \t]+)?error:[ \t]*)?(?:(?:openai|codex)[ \t]+rate[ _-]*limit[ _-]*(?:exceeded|reached|hit|triggered)\b|billing[ \t]+limit[ \t]+(?:exceeded|reached|hit)\b|usage[ \t]+cap[ \t]+(?:exceeded|reached|hit)\b|api\.openai\.com[ \t]+returned[ \t]+429\b))`)
 
+// Antigravity's individual-quota banner is longer than an 80-column pane.
+// A wrapped duration can otherwise look like unrelated output below the refusal.
+// Reassemble only this complete provider message across physical row boundaries.
+var agyIndividualQuota = regexp.MustCompile(`(?i)^individual quota reached\. please upgrade your subscription\. resets in (?:[0-9]+[hms])+\.?$`)
+
+func wrappedIndividualQuota(lines []string, end, width int) string {
+	row := lines[end]
+	for i := end - 1; i >= 0 && len(row) < 160; i-- {
+		previous := lines[i]
+		// capture-pane may trim the space at the right edge.
+		missing := width - len(previous)
+		if missing < 0 || missing > 1 || previous == "" {
+			break
+		}
+		row = previous + strings.Repeat(" ", missing) + row
+		if agyIndividualQuota.MatchString(strings.TrimSpace(row)) {
+			return row
+		}
+	}
+	return ""
+}
+
 // LiveRateLimitBanner returns the provider's current error and its continuation
 // rows, excluding preceding transcript text even when extracting retry times.
 func LiveRateLimitBanner(visible string, agentType agent.AgentType, paneWidth int) string {
@@ -73,6 +95,9 @@ func LiveRateLimitBanner(visible string, agentType agent.AgentType, paneWidth in
 		}
 		if line != "" && !limitFrameFooter.MatchString(line) &&
 			!(agentType.Canonical() == agent.AgentTypeClaudeCode && claudeLimitOption.MatchString(line)) {
+			if agentType.Canonical() == agent.AgentTypeAntigravity && paneWidth > 0 {
+				return wrappedIndividualQuota(lines, i, paneWidth)
+			}
 			break
 		}
 	}

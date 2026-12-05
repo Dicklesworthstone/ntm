@@ -563,7 +563,8 @@ func TestAccountFailoverMonitorDefersOwnedJobsWithoutBurningCooldown(t *testing.
 		}
 	})
 
-	// Clearing owned jobs lets each provider reach its next recovery gate.
+	// Owned jobs defer recovery. Once clear, Codex may recover; Antigravity
+	// still requires native binding/resume support before any account switch.
 	for _, tc := range []struct {
 		name        string
 		provider    string
@@ -604,9 +605,9 @@ func TestAccountFailoverMonitorDefersOwnedJobsWithoutBurningCooldown(t *testing.
 
 			captures[paneID] = limitedCapture + tc.clearFooter
 			decisions = env.fc.runOnce(t.Context())
-			if tc.agentType == "antigravity" {
-				if len(decisions) != 1 || decisions[0].DeclineReason != "unsupported_provider:agy" || len(env.switched) != 0 || len(env.queried) != 0 {
-					t.Fatalf("unsupported provider reached account recovery: decisions=%+v switched=%v queried=%v", decisions, env.switched, env.queried)
+			if tc.agentType.Canonical() == tmux.AgentAntigravity {
+				if len(decisions) != 1 || decisions[0].DeclineReason != "unsupported_provider" || len(env.switched) != 0 || len(env.queried) != 0 {
+					t.Fatalf("unsupported provider reached failover after jobs cleared: decisions=%+v switched=%v queried=%v", decisions, env.switched, env.queried)
 				}
 				return
 			}
@@ -1082,7 +1083,7 @@ func TestFailoverChecker_HonorsAccountPins(t *testing.T) {
 	if fc == nil {
 		t.Fatal("checker not constructed")
 	}
-	fc.platform = "linux"
+	fc.platform = "linux" // Exercise pins independently of the host platform.
 
 	pane := foPane(testPaneID(t), "fosess__cc_1")
 	var published []robot.ActuationRecord
@@ -1135,11 +1136,12 @@ func TestFailoverChecker_ReportsUnsupportedPlatformBeforeAccountProbe(t *testing
 			if len(decisions) != 1 || decisions[0].Action != "declined" {
 				t.Fatalf("decisions = %+v, want a decline", decisions)
 			}
-			reason := decisions[0].DeclineReason
-			if !strings.Contains(reason, "requires Linux") || !strings.Contains(reason, "darwin") {
-				t.Errorf("decline reason does not identify the platform requirement: %q", reason)
+			reason, detail := decisions[0].DeclineReason, decisions[0].Error
+			if reason != "unsupported_platform" || !strings.Contains(detail, "requires Linux") || !strings.Contains(detail, "darwin") {
+				t.Errorf("decline does not identify the platform requirement: reason=%q detail=%q", reason, detail)
 			}
-			if len(env.published) != 1 || !env.published[0].Blocked || !strings.Contains(env.published[0].Summary, reason) {
+			if len(env.published) != 1 || !env.published[0].Blocked ||
+				!strings.Contains(env.published[0].Summary, reason) || !strings.Contains(env.published[0].Summary, detail) {
 				t.Errorf("platform decline missing from attention feed: %+v", env.published)
 			}
 			if len(env.watermark) != 0 || len(env.queried) != 0 || len(env.switched) != 0 {
@@ -1270,6 +1272,104 @@ func TestMaybeCheckCaamFailover_DefaultOffBuildsNothing(t *testing.T) {
 	}
 }
 
+// Unsupported recovery must produce an actionable event before the global
+// Codex guard, native binding, cooldown state, or CAAM can obscure the cause.
+// Drive the coordinator entry point with a production checker, substituting
+// only pane observations, platform, and the attention-feed sink (ntm#429).
+func TestMaybeCheckCaamFailover_UnsupportedRecoveryLeavesPanesAlone(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name       string
+		platform   string
+		agentType  tmux.AgentType
+		provider   string
+		wantReason string
+		wantDetail string
+	}{
+		{"darwin_codex", "darwin", tmux.AgentCodex, "openai", "unsupported_platform", "Linux process and credential proof"},
+		{"darwin_antigravity", "darwin", tmux.AgentAntigravity, "agy", "unsupported_platform", "Linux process and credential proof"},
+		{"windows_claude", "windows", tmux.AgentClaude, "claude", "unsupported_platform", "Linux process and credential proof"},
+		{"linux_antigravity", "linux", tmux.AgentAntigravity, "agy", "unsupported_provider", `provider "agy"`},
+		{"linux_gemini", "linux", tmux.AgentGemini, "gemini", "unsupported_provider", `provider "gemini"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := config.Default()
+			cfg.Integrations.CAAM.AutoFailover = true
+			cfg.Integrations.CAAM.FailoverProviders = []string{tc.provider}
+			c := New(testSessionName(t, "fo-support"), t.TempDir(), nil, "Coordinator")
+			c.ntmConfig = cfg
+			fc := newFailoverChecker(c.session, c.projectKey, cfg.Integrations.CAAM)
+			c.caamFailover = fc
+			t.Cleanup(func() { _ = fc.Close() })
+			fc.platform = tc.platform
+			fc.forceGlobal = true // An auth-clobber override cannot add platform support.
+			pane := foPane(testPaneID(t), "probe__"+string(tc.agentType)+"_1")
+			pane.Type = tc.agentType
+			fc.getPanes = func(context.Context, string) ([]tmux.Pane, error) { return []tmux.Pane{pane}, nil }
+			fc.capturePane = func(context.Context, string, int) (string, error) {
+				return "■ You've hit your usage limit. Upgrade to Pro or try again in 2 hours 10 minutes.\n\n> \n", nil
+			}
+			fc.caamAvailable = func() bool {
+				t.Fatal("unsupported recovery probed CAAM")
+				return true
+			}
+			fc.lastSwitchAt = func(string) (time.Time, bool) {
+				t.Fatal("unsupported recovery opened cooldown state")
+				return time.Time{}, false
+			}
+			fc.guardSwitch = func(context.Context, tmux.Pane, string) error {
+				t.Fatal("unsupported recovery reached the global-auth guard")
+				return swarm.ErrRotationBlocked
+			}
+			fc.lockProvider = func(context.Context, string) (func(), error) {
+				t.Fatal("unsupported recovery acquired a provider lock")
+				return func() {}, nil
+			}
+			fc.recoverPane = func(context.Context, tmux.Pane, string, accountRecoveryRequest) (accountRecoveryOutcome, error) {
+				t.Fatal("unsupported recovery attempted account activation or agent restart")
+				return accountRecoveryOutcome{}, nil
+			}
+			var published []robot.ActuationRecord
+			fc.publish = func(record robot.ActuationRecord) { published = append(published, record) }
+
+			c.maybeCheckCaamFailover(t.Context())
+			c.maybeCheckCaamFailover(t.Context())
+			if len(published) != 1 {
+				t.Fatalf("expected one deduplicated refusal, got %+v", published)
+			}
+			record := published[0]
+			if !record.Blocked || record.ReasonCode != "caam_failover_declined" ||
+				!strings.Contains(record.Summary, tc.wantReason) || !strings.Contains(record.Summary, tc.wantDetail) {
+				t.Fatalf("missing explicit capability refusal: %+v", record)
+			}
+			if tc.wantReason == "unsupported_platform" && !strings.Contains(record.Summary, tc.platform) {
+				t.Fatalf("platform missing from refusal: %+v", record)
+			}
+		})
+	}
+}
+
+func TestPreflightAccountRotationChecksSupportBeforeCAAM(t *testing.T) {
+	t.Parallel()
+	cfg := config.DefaultCAAMConfig()
+	cfg.BinaryPath = filepath.Join(t.TempDir(), "no-caam")
+	// Even a supported provider earlier in the allowlist must not cause CAAM
+	// probes before the entire requested capability set has been checked.
+	cfg.FailoverProviders = []string{"claude", "antigravity"}
+	err := PreflightAccountRotation(t.Context(), cfg)
+	if err == nil {
+		t.Fatal("preflight accepted unsupported account recovery")
+	}
+	want := `does not support provider "antigravity"`
+	if runtime.GOOS != "linux" {
+		want = "Linux process and credential proof"
+	}
+	if !strings.Contains(err.Error(), want) {
+		t.Fatalf("preflight did not reject unsupported recovery before probing CAAM: %v", err)
+	}
+}
+
 // TestRunCycle_CaamFailoverGating is the integration-shaped tick test: the
 // coordinator cycle invokes the failover checker exactly when auto_failover
 // is configured, and never touches it otherwise.
@@ -1363,6 +1463,9 @@ func TestNewFailoverChecker_ConstructionGate(t *testing.T) {
 	}
 	if fc.guardSwitch == nil {
 		t.Error("production checker missing the rotation safety guard seam")
+	}
+	if fc.platform != runtime.GOOS {
+		t.Errorf("production checker platform = %q, want %q", fc.platform, runtime.GOOS)
 	}
 	if fc.horizon != 45*time.Minute {
 		t.Errorf("horizon = %v, want 45m", fc.horizon)

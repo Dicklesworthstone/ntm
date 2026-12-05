@@ -769,6 +769,8 @@ type MCPContentBlock struct {
 	Text string `json:"text,omitempty"`
 }
 
+var errSenderTokenMismatch = errors.New("Agent Mail rejected the sender token (SENDER_TOKEN_MISMATCH)")
+
 // extractMCPContent extracts the actual tool output from an MCP envelope.
 // It prefers structuredContent (already parsed), falls back to content[0].text
 // (JSON string), and finally returns the raw result if not an MCP envelope.
@@ -786,6 +788,20 @@ func extractMCPContent(result json.RawMessage) (json.RawMessage, error) {
 
 	// Check for tool-level error
 	if envelope.IsError {
+		// Token recovery needs a server error code and a confirmed rejection.
+		// A mention of the code in free text is insufficient to replay a send.
+		detail := envelope.StructuredContent
+		if len(detail) == 0 && len(envelope.Content) > 0 {
+			detail = json.RawMessage(envelope.Content[0].Text)
+		}
+		var rejection struct {
+			Error struct {
+				Code string `json:"code"`
+			} `json:"error"`
+		}
+		if json.Unmarshal(detail, &rejection) == nil && rejection.Error.Code == "SENDER_TOKEN_MISMATCH" {
+			return nil, &ToolRejectionError{Err: errSenderTokenMismatch}
+		}
 		// Extract error message from content if available
 		if len(envelope.Content) > 0 && envelope.Content[0].Text != "" {
 			errMsg := envelope.Content[0].Text

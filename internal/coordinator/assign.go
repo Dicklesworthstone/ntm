@@ -1871,7 +1871,7 @@ func (c *SessionCoordinator) newAtomicAssignmentCoordinator(store *assignmentsto
 			)
 		}
 		subject := coordinatorAssignmentSubject(req.BeadID)
-		sent, err := c.mailClient.SendMessage(ctx, agentmail.SendMessageOptions{
+		sent, err := c.mailClient.SendSessionMessage(ctx, c.session, agentmail.SendMessageOptions{
 			ProjectKey:  c.projectKey,
 			SenderName:  c.agentName,
 			To:          []string{req.AgentName},

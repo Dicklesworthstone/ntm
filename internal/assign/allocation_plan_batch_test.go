@@ -129,3 +129,23 @@ func TestPlanAllocationsOptimizesWholeBatch(t *testing.T) {
 		t.Fatalf("one-slot plan did not optimize for its actual limit: %+v", plan)
 	}
 }
+
+func TestPlanAllocationsAdmitsFeasibleHigherPrioritiesFirst(t *testing.T) {
+	in := AllocationInput{
+		ReadyBeads: []AllocationReadyBead{
+			{ID: "polish", Priority: 2, GraphScore: 1, CriticalPath: true},
+			{ID: "urgent", Priority: 0, ResourceCost: 0.8},
+		},
+		BVAvailable: true,
+		Agents:      []AllocationAgent{{ID: "available", Session: "s", AgentType: "cod", Idle: true}},
+	}
+	plan := PlanAllocations(in)
+	if len(plan.Recommendations) != 1 || plan.Recommendations[0].BeadID != "urgent" {
+		t.Fatalf("expected the feasible P0 to take the only slot: %+v", plan)
+	}
+	in.MinScore = plan.Recommendations[0].Score + 0.001
+	plan = PlanAllocations(in)
+	if len(plan.Recommendations) != 1 || plan.Recommendations[0].BeadID != "polish" {
+		t.Fatalf("below-threshold P0 blocked eligible lower-priority work: %+v", plan)
+	}
+}

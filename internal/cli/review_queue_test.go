@@ -377,6 +377,27 @@ func TestSendReviewPromptsAcceptsMixedGrokBatch(t *testing.T) {
 	}
 }
 
+func TestSendReviewPromptsAttemptsEachPaneOnce(t *testing.T) {
+	t.Parallel()
+	suggestions := []ReviewSuggestion{
+		{Pane: 1, AgentType: "claude", Prompt: "first"},
+		{Pane: 1, AgentType: "claude", Prompt: "another for pane 1"},
+		{PaneID: "%23", Pane: 2, AgentType: "codex", Prompt: "second"},
+		{PaneID: "%23", Pane: 2, AgentType: "codex", Prompt: "another for %23"},
+	}
+	var attempts []string
+	sent, skipped, err := sendReviewPromptsWithSender("demo", suggestions, func(target, prompt string, enter bool) error {
+		attempts = append(attempts, target+" "+prompt)
+		if target == "demo:.1" {
+			return errors.New("delivery failed")
+		}
+		return nil
+	})
+	if err != nil || sent != 1 || skipped != 1 || strings.Join(attempts, ",") != "demo:.1 first,%23 second" {
+		t.Fatalf("sent=%d skipped=%d err=%v attempts=%v", sent, skipped, err, attempts)
+	}
+}
+
 // =============================================================================
 // matchesReviewQueueFilter (delegates to matchesRebalanceFilter)
 // =============================================================================

@@ -12,19 +12,20 @@ type allocationBatchWorker struct {
 // allocationBatchEdge is a feasible, scored bead-to-worker assignment. Edges
 // arrive in the planner's stable preference order; score is in thousandths.
 type allocationBatchEdge struct {
-	bead   string
-	worker allocationBatchWorker
-	score  int
+	bead     string
+	priority int
+	worker   allocationBatchWorker
+	score    int
 }
 
-// selectAllocationBatch maximizes the number of feasible assignments, then
-// their total score, and returns edge indexes in the original preference order.
+// selectAllocationBatch maximizes the number of P0 assignments, then P1,
+// through P4, then total score. It returns indexes in input preference order.
 // Eligibility and minimum scores have already been checked by the planner.
 // Each bead and worker may occur once, and session capacities apply to the
 // entire batch. A missing session limit is unbounded; an explicit zero means
 // no remaining capacity. Inputs are never mutated.
 //
-// A min-cost flow network (source -> bead -> worker -> session -> sink) lets
+// A min-cost flow network (priority -> bead -> worker -> session -> sink) lets
 // later assignments revise earlier choices. Greedy selection can strand a
 // specialist-only task, or fill a session with work another session could do.
 // Reverse residual edges repair both cases without relaxing any safety gate.
@@ -36,8 +37,8 @@ func selectAllocationBatch(edges []allocationBatchEdge, slots map[string]int, li
 		return selected
 	}
 
-	const source, sink = 0, 1
-	graph := make(allocationFlowGraph, 2)
+	const sink = 5 // nodes 0–4 supply the five priority tiers
+	graph := make(allocationFlowGraph, sink+1)
 	beads := make(map[string]int)
 	workers := make(map[allocationBatchWorker]int)
 	sessions := make(map[string]int)
@@ -70,7 +71,7 @@ func selectAllocationBatch(edges []allocationBatchEdge, slots map[string]int, li
 			bead = len(graph)
 			graph = append(graph, nil)
 			beads[candidate.bead] = bead
-			graph.addEdge(source, bead, 1, 0)
+			graph.addEdge(min(4, max(0, candidate.priority)), bead, 1, 0)
 		}
 		refs[i] = edgeRef{node: bead, edge: len(graph[bead])}
 		// Nonnegative initial costs allow zero initial potentials. A constant
@@ -79,9 +80,13 @@ func selectAllocationBatch(edges []allocationBatchEdge, slots map[string]int, li
 	}
 
 	potential := make([]int64, len(graph))
-	for flow := 0; flow < min(limit, len(workers), len(beads)); flow++ {
-		if !graph.augment(source, sink, potential) {
-			break
+	// Saturate higher tiers first. A lower-tier augmenting path may move
+	// earlier assignments through residual edges, including swapping which
+	// bead represents a tier, but preserves every earlier tier's flow.
+	remaining := min(limit, len(workers), len(beads))
+	for tier := 0; tier < sink && remaining > 0; tier++ {
+		for remaining > 0 && graph.augment(tier, sink, potential) {
+			remaining--
 		}
 	}
 	for i, ref := range refs {
@@ -141,12 +146,10 @@ func (g allocationFlowGraph) augment(source, sink int, potential []int64) bool {
 	if previousNode[sink] < 0 {
 		return false
 	}
-	// Run Dijkstra to completion before updating potentials: partial distances
-	// would make reduced costs negative on the next residual search.
+	// Cap distances at the sink distance, including for unreachable nodes.
+	// This keeps reduced costs nonnegative when the next tier becomes the source.
 	for node, dist := range distance {
-		if dist < infinity {
-			potential[node] += dist
-		}
+		potential[node] += min(dist, distance[sink])
 	}
 	for node := sink; node != source; node = previousNode[node] {
 		from, index := previousNode[node], previousEdge[node]

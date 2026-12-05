@@ -366,9 +366,10 @@ func (p *AllocationPlanner) plan(in AllocationInput) AllocationPlan {
 	edges := make([]allocationBatchEdge, len(allCandidates))
 	for i, candidate := range allCandidates {
 		edges[i] = allocationBatchEdge{
-			bead:   candidate.BeadID,
-			worker: allocationBatchWorker{session: candidate.Session, id: candidate.AgentID},
-			score:  int(candidate.Score*1000 + 0.5),
+			bead:     candidate.BeadID,
+			priority: candidate.Priority,
+			worker:   allocationBatchWorker{session: candidate.Session, id: candidate.AgentID},
+			score:    int(candidate.Score*1000 + 0.5),
 		}
 	}
 
@@ -714,11 +715,11 @@ func readyBeadIDs(beads []AllocationReadyBead) []string {
 
 func sortAllocationCandidates(candidates []AllocationCandidate) {
 	sort.SliceStable(candidates, func(i, j int) bool {
-		if candidates[i].Score != candidates[j].Score {
-			return candidates[i].Score > candidates[j].Score
-		}
 		if candidates[i].Priority != candidates[j].Priority {
 			return candidates[i].Priority < candidates[j].Priority
+		}
+		if candidates[i].Score != candidates[j].Score {
+			return candidates[i].Score > candidates[j].Score
 		}
 		if candidates[i].BeadID != candidates[j].BeadID {
 			return candidates[i].BeadID < candidates[j].BeadID

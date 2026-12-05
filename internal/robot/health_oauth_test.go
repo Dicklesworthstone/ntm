@@ -187,7 +187,9 @@ func TestDetectRateLimitStatusFromOutput(t *testing.T) {
 		{"rate-limit implementation discussion", "cod", "Reading rate limit handling: 429, too many requests, quota exceeded, try again, retry after, backoff.", RateLimitOK, 0},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			status, count := detectRateLimitStatusFromOutput(tt.output, tt.agentType, 100)
+			health := AgentOAuthHealth{AgentType: tt.agentType, RateLimitStatus: RateLimitOK}
+			health.observeVisibleRateLimit(tt.output, 100)
+			status, count := health.RateLimitStatus, health.RateLimitCount
 			if status != tt.expectStatus || count != tt.expectCount {
 				t.Errorf("detectRateLimitStatusFromOutput(%q, %q) = (%v, %d), want (%v, %d)",
 					tt.output, tt.agentType, status, count, tt.expectStatus, tt.expectCount)
@@ -198,7 +200,9 @@ func TestDetectRateLimitStatusFromOutput(t *testing.T) {
 
 func TestDetectRateLimitStatusFromOutput_RespectsAgentContext(t *testing.T) {
 
-	status, count := detectRateLimitStatusFromOutput("error: insufficient_quota", "cc", 100)
+	health := AgentOAuthHealth{AgentType: "cc", RateLimitStatus: RateLimitOK}
+	health.observeVisibleRateLimit("error: insufficient_quota", 100)
+	status, count := health.RateLimitStatus, health.RateLimitCount
 	if status != RateLimitOK || count != 0 {
 		t.Fatalf("expected non-Codex agent to ignore Codex-specific limit pattern, got status=%v count=%d", status, count)
 	}
@@ -229,18 +233,21 @@ func TestGetHealthOAuthCurrentRateLimitEvidence(t *testing.T) {
 	t.Cleanup(func() { tmux.DefaultClient = previousClient })
 
 	const banner = "Rate limit exceeded (429), too many requests; retry in 60s"
+	const agyQuota = "Individual quota reached. Please upgrade your subscription. Resets in 104h54m45s."
 	const working = "• Working (esc to interrupt)\nError: insufficient_quota\n›\n"
 	queuedRows := strings.Repeat("│ queued task detail │\n", 18)
 	for i, tc := range []struct {
-		name          string
-		kind          string
-		frame         string
-		width, height int
-		recordedCount int
-		cooldown      bool
-		captureFails  bool
-		wantStatus    RateLimitStatus
-		wantCount     int
+		name             string
+		kind             string
+		frame            string
+		width, height    int
+		recordedCount    int
+		cooldown         bool
+		captureFails     bool
+		wantStatus       RateLimitStatus
+		wantCount        int
+		wantResetHint    string
+		wantResetSeconds int
 	}{
 		{
 			name: "Claude working transcript", kind: "cc",
@@ -278,6 +285,29 @@ func TestGetHealthOAuthCurrentRateLimitEvidence(t *testing.T) {
 			name: "offscreen work cannot hide current refusal", kind: "cc",
 			frame: "✻ Simmering… (esc to interrupt · 12s)\n" + banner + "\n ❯\n",
 			width: 80, height: 2, wantStatus: RateLimitLimited, wantCount: 1,
+		},
+		{
+			name: "Antigravity individual quota", kind: "agy", frame: agyQuota,
+			width: 120, height: 24, wantStatus: RateLimitLimited, wantCount: 1,
+			wantResetHint: "Resets in 104h54m45s", wantResetSeconds: 104*3600 + 54*60 + 45,
+		},
+		{
+			name: "narrow Antigravity quota", kind: "agy", frame: agyQuota[:40] + "\n" + agyQuota[40:80] + "\n.",
+			width: 40, height: 24, wantStatus: RateLimitLimited, wantCount: 1,
+			wantResetHint: "Resets in 104h54m45s", wantResetSeconds: 104*3600 + 54*60 + 45,
+		},
+		{
+			name: "provider reset outlasts recorded backoff", kind: "agy", frame: agyQuota,
+			width: 120, height: 24, recordedCount: 1, cooldown: true, wantStatus: RateLimitLimited, wantCount: 1,
+			wantResetHint: "Resets in 104h54m45s", wantResetSeconds: 104*3600 + 54*60 + 45,
+		},
+		{
+			name: "Antigravity quota in tool transcript", kind: "agy", frame: "● Ran 1 command\n  " + agyQuota + "\n>\n? for shortcuts",
+			width: 120, height: 24, wantStatus: RateLimitOK,
+		},
+		{
+			name: "Antigravity resumed after quota", kind: "agy", frame: agyQuota + "\n>\nesc to cancel · Gemini 4 Neon",
+			width: 120, height: 24, wantStatus: RateLimitOK,
 		},
 		{
 			name: "Antigravity completed tool header above viewport", kind: "agy",
@@ -341,7 +371,10 @@ func TestGetHealthOAuthCurrentRateLimitEvidence(t *testing.T) {
 				if health.RateLimitStatus != tc.wantStatus || health.RateLimitCount != tc.wantCount {
 					t.Fatalf("rate health = %+v, want status %s and count %d", health, tc.wantStatus, tc.wantCount)
 				}
-				if (health.CooldownRemaining > 0) != tc.cooldown {
+				if health.ResetHint != tc.wantResetHint || (tc.wantResetSeconds != 0 && health.CooldownRemaining != tc.wantResetSeconds) {
+					t.Fatalf("visible reset = %q, cooldown = %d; want %q and %d seconds", health.ResetHint, health.CooldownRemaining, tc.wantResetHint, tc.wantResetSeconds)
+				}
+				if (health.CooldownRemaining > 0) != (tc.cooldown || tc.wantResetSeconds > 0) {
 					t.Fatalf("CooldownRemaining = %d, want active cooldown %t", health.CooldownRemaining, tc.cooldown)
 				}
 				wantOK, wantWarn, wantLimited := 0, 0, 0

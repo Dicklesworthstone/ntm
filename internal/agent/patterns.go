@@ -347,7 +347,7 @@ const agyLiveTailLines = 15
 const limitRowLead = `(?im)^[ \t]*(?:[✕✖×■⚠!][ \t]*)?`
 const limitErrorLead = `(?:\[(?:api[ \t]+)?error:[ \t]*|(?:api[ \t]+)?error:[ \t]*)`
 const limitRowMessage = `(?:api[ \t]+)?rate[ _-]*limit(?:[ _-]*(?:error|exceeded|reached|hit)|ed)\b|` +
-	`(?:your[ \t]+)?quota[ \t]+(?:has[ \t]+been[ \t]+)?(?:exceeded|exhausted|reached)\b|(?:you[ \t]+(?:have[ \t]+)?)?exceeded[ \t]+your[ \t]+(?:current[ \t]+)?quota\b|` +
+	`(?:(?:your|individual)[ \t]+)?quota[ \t]+(?:has[ \t]+been[ \t]+)?(?:exceeded|exhausted|reached)\b|(?:you[ \t]+(?:have[ \t]+)?)?exceeded[ \t]+your[ \t]+(?:current[ \t]+)?quota\b|` +
 	`you(?:['’.]ve|[ \t]+have)?[ \t]+(?:hit|reached)[ \t]+your[ \t]+(?:(?:usage|rate|plan)[ \t]+)?limits?\b|resource[ _-]*exhausted\b|too[ \t]+many[ \t]+requests\b|` +
 	`(?:claude[ \t]+)?(?:usage|request|plan)[ \t]+limits?[ \t]+(?:exceeded|reached|hit)\b`
 

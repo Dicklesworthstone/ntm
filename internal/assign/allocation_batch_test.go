@@ -2,6 +2,7 @@ package assign
 
 import (
 	"reflect"
+	"slices"
 	"testing"
 )
 
@@ -149,7 +150,7 @@ func TestSelectAllocationBatchRepairsGreedyChoices(t *testing.T) {
 
 // exhaustiveBatchObjective enumerates assignments by bead. It deliberately
 // uses no flow network, shortest-path code or production selection helper.
-func exhaustiveBatchObjective(edges []allocationBatchEdge, slots map[string]int, limit int) (int, int) {
+func exhaustiveBatchObjective(edges []allocationBatchEdge, slots map[string]int, limit int) ([5]int, int) {
 	beads := []string{}
 	choices := make(map[string][]allocationBatchEdge)
 	for _, edge := range edges {
@@ -160,12 +161,13 @@ func exhaustiveBatchObjective(edges []allocationBatchEdge, slots map[string]int,
 	}
 	workers := make(map[allocationBatchWorker]bool)
 	sessions := make(map[string]int)
-	bestCount, bestScore := 0, 0
+	var tiers, bestTiers [5]int
+	bestScore := 0
 	var visit func(int, int, int)
 	visit = func(bead, count, score int) {
 		if bead == len(beads) || count >= limit {
-			if count > bestCount || count == bestCount && score > bestScore {
-				bestCount, bestScore = count, score
+			if cmp := slices.Compare(tiers[:], bestTiers[:]); cmp > 0 || cmp == 0 && score > bestScore {
+				bestTiers, bestScore = tiers, score
 			}
 			return
 		}
@@ -186,13 +188,15 @@ func exhaustiveBatchObjective(edges []allocationBatchEdge, slots map[string]int,
 			} else if value > 1000 {
 				value = 1000
 			}
+			tiers[edge.priority]++
 			visit(bead+1, count+1, score+value)
+			tiers[edge.priority]--
 			workers[edge.worker] = false
 			sessions[edge.worker.session]--
 		}
 	}
 	visit(0, 0, 0)
-	return bestCount, bestScore
+	return bestTiers, bestScore
 }
 
 func TestSelectAllocationBatchMatchesExhaustiveOracle(t *testing.T) {
@@ -206,11 +210,13 @@ func TestSelectAllocationBatchMatchesExhaustiveOracle(t *testing.T) {
 		edges := []allocationBatchEdge{}
 		beads, workers := next(4)+1, next(4)+1
 		for bead := 0; bead < beads; bead++ {
+			priority := next(5)
 			for worker := 0; worker < workers; worker++ {
 				if next(4) == 0 {
 					continue
 				}
 				edge := batchTestEdge(string(rune('a'+bead)), string(rune('x'+worker%2)), string(rune('m'+worker/2)), next(1201)-100)
+				edge.priority = priority
 				edges = append(edges, edge)
 				if next(8) == 0 {
 					edges = append(edges, edge)
@@ -233,6 +239,7 @@ func TestSelectAllocationBatchMatchesExhaustiveOracle(t *testing.T) {
 		usedBeads := make(map[string]bool)
 		usedWorkers := make(map[allocationBatchWorker]bool)
 		usedSessions := make(map[string]int)
+		var tiers [5]int
 		score, previous := 0, -1
 		for _, index := range got {
 			if index <= previous || index >= len(edges) {
@@ -248,14 +255,15 @@ func TestSelectAllocationBatchMatchesExhaustiveOracle(t *testing.T) {
 			if capacity, bounded := slots[edge.worker.session]; bounded && usedSessions[edge.worker.session] > capacity {
 				t.Fatalf("trial %d: exceeded session capacity %v with %v", trial, slots, got)
 			}
+			tiers[edge.priority]++
 			score += min(1000, max(0, edge.score))
 		}
 		if len(got) > max(0, limit) {
 			t.Fatalf("trial %d: %d assignments exceed limit %d", trial, len(got), limit)
 		}
-		wantCount, wantScore := exhaustiveBatchObjective(edges, slots, limit)
-		if len(got) != wantCount || score != wantScore {
-			t.Fatalf("trial %d: got (%d,%d), oracle (%d,%d); edges=%+v slots=%v limit=%d selected=%v", trial, len(got), score, wantCount, wantScore, edges, slots, limit, got)
+		wantTiers, wantScore := exhaustiveBatchObjective(edges, slots, limit)
+		if tiers != wantTiers || score != wantScore {
+			t.Fatalf("trial %d: got (%v,%d), oracle (%v,%d); edges=%+v slots=%v limit=%d selected=%v", trial, tiers, score, wantTiers, wantScore, edges, slots, limit, got)
 		}
 		if !reflect.DeepEqual(edges, before) || !reflect.DeepEqual(slots, beforeSlots) {
 			t.Fatalf("trial %d: selection modified caller-owned inputs", trial)

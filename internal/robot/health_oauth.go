@@ -6,6 +6,7 @@ package robot
 import (
 	"context"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -51,8 +52,9 @@ type AgentOAuthHealth struct {
 	OAuthStatus       OAuthStatus     `json:"oauth_status"`
 	OAuthError        string          `json:"oauth_error,omitempty"`
 	RateLimitStatus   RateLimitStatus `json:"rate_limit_status"`
-	RateLimitCount    int             `json:"rate_limit_count"`   // current refusal or recorded total
-	CooldownRemaining int             `json:"cooldown_remaining"` // seconds
+	RateLimitCount    int             `json:"rate_limit_count"`     // current refusal or recorded total
+	CooldownRemaining int             `json:"cooldown_remaining"`   // seconds
+	ResetHint         string          `json:"reset_hint,omitempty"` // provider text from the current refusal
 	LastActivitySec   int             `json:"last_activity_sec"`
 	ErrorCount        int             `json:"error_count"` // errors in last 5 minutes
 }
@@ -260,13 +262,13 @@ func getAgentOAuthHealth(session string, pane tmux.Pane, agentType string) Agent
 	if pane.Height > 0 {
 		visibleOutput = util.GetLastNLines(visibleOutput, pane.Height)
 	}
-	health.RateLimitStatus, health.RateLimitCount = detectRateLimitStatusFromOutput(visibleOutput, agentType, pane.Width)
+	health.observeVisibleRateLimit(visibleOutput, pane.Width)
 
 	// Check cooldown from backoff manager
 	manager := GetBackoffManager(session)
 	remaining := manager.GetBackoffRemaining(pane.ID)
 	if remaining > 0 {
-		health.CooldownRemaining = int(remaining.Seconds())
+		health.CooldownRemaining = max(health.CooldownRemaining, int(remaining.Seconds()))
 		health.RateLimitStatus = RateLimitLimited
 	}
 
@@ -345,14 +347,20 @@ func detectOAuthStatus(outputLower string) (OAuthStatus, string) {
 	return OAuthUnknown, ""
 }
 
-// detectRateLimitStatusFromOutput reports a current provider refusal as one
-// observation. Synonyms and retry instructions in one banner are not separate
-// events; repeated-event warnings come from the backoff manager's records.
-func detectRateLimitStatusFromOutput(output string, agentType string, paneWidth int) (RateLimitStatus, int) {
-	if ratelimit.LiveRateLimitBanner(output, agent.AgentType(agentType), paneWidth) != "" {
-		return RateLimitLimited, 1
+// observeVisibleRateLimit counts one refusal and reads its reset evidence from
+// the same visible banner. Provider reset intervals can span several days.
+func (health *AgentOAuthHealth) observeVisibleRateLimit(output string, paneWidth int) {
+	banner := ratelimit.LiveRateLimitBanner(output, agent.AgentType(health.AgentType), paneWidth)
+	if banner == "" {
+		return
 	}
-	return RateLimitOK, 0
+	health.RateLimitStatus, health.RateLimitCount = RateLimitLimited, 1
+	health.ResetHint = ratelimit.ExtractResetHint(banner)
+	if interval, ok := strings.CutPrefix(strings.ToLower(health.ResetHint), "resets in "); ok {
+		if duration, err := util.ParseDuration(interval); err == nil && duration > 0 {
+			health.CooldownRemaining = int(min(duration/time.Second, time.Duration(math.MaxInt)))
+		}
+	}
 }
 
 // countErrorsInOutput counts error patterns in output.

@@ -261,6 +261,13 @@ func (c *Client) Whois(ctx context.Context, projectKey, agentName string, includ
 
 // SendMessage sends a message to one or more agents.
 func (c *Client) SendMessage(ctx context.Context, opts SendMessageOptions) (*SendResult, error) {
+	return c.SendSessionMessage(ctx, "", opts)
+}
+
+// SendSessionMessage sends as the session's coordinator. Another ntm process
+// may have refreshed its registration. Only replay an explicitly refused send
+// when the same session and project now hold a new token for the same sender.
+func (c *Client) SendSessionMessage(ctx context.Context, session string, opts SendMessageOptions) (*SendResult, error) {
 	args := map[string]interface{}{
 		"project_key": opts.ProjectKey,
 		"sender_name": opts.SenderName,
@@ -289,6 +296,15 @@ func (c *Client) SendMessage(ctx context.Context, opts SendMessageOptions) (*Sen
 
 	c.attachSenderToken(args)
 	result, err := c.callTool(ctx, "send_message", args)
+	if errors.Is(err, errSenderTokenMismatch) && session != "" && opts.ProjectKey != "" && ctx.Err() == nil {
+		saved, loadErr := LoadSessionAgent(session, opts.ProjectKey)
+		if loadErr == nil && saved != nil && saved.AgentName == opts.SenderName &&
+			saved.RegistrationToken != "" && saved.RegistrationToken != args["sender_token"] {
+			c.SetRegistrationToken(opts.ProjectKey, opts.SenderName, saved.RegistrationToken)
+			args["sender_token"] = saved.RegistrationToken
+			result, err = c.callTool(ctx, "send_message", args)
+		}
+	}
 	if err != nil {
 		return nil, err
 	}

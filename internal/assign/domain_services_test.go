@@ -376,3 +376,19 @@ func TestAllocationAlternatives_SameAgentIDDifferentSession(t *testing.T) {
 		t.Fatalf("allocationAlternatives dropped same-AgentID worker in different session: %+v", alts)
 	}
 }
+
+func TestLegacyStrategiesPreferUrgentWorkAndPreserveInputOrder(t *testing.T) {
+	agents := []LegacyPlanAgent{{Pane: tmux.Pane{ID: "%1"}, AgentType: "codex"}}
+	beads := []LegacyPlanBead{
+		{ID: "low", Priority: "P3"}, {ID: "urgent-first", Priority: "P0"}, {ID: "urgent-second", Priority: "P0"},
+	}
+	for _, strategy := range []string{"round-robin", "quality", "speed", "dependency", "balanced"} {
+		items := PlanLegacyStrategy(agents, beads, LegacyPlanOptions{Strategy: strategy})
+		if len(items) == 0 || items[0].BeadID != "urgent-first" {
+			t.Fatalf("%s assigned %+v, want first P0", strategy, items)
+		}
+		if beads[0].ID != "low" {
+			t.Fatalf("%s mutated caller's backlog: %+v", strategy, beads)
+		}
+	}
+}

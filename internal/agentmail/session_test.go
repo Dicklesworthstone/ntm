@@ -15,6 +15,71 @@ import (
 	"time"
 )
 
+func TestSendSessionMessageRecoversOnlyRotatedSessionSender(t *testing.T) {
+	const project, session, sender = "/project/session-mail", "coord", "PurpleFinch"
+	mismatch := MCPToolResult{IsError: true, Content: []MCPContentBlock{{Type: "text", Text: `{"error":{"code":"SENDER_TOKEN_MISMATCH"}}`}}}
+	for _, tc := range []struct {
+		name, savedSession, savedProject, savedName, savedToken string
+		firstResult                                             any
+		wantRetry, wantSuccess                                  bool
+	}{
+		{"rotated token", session, project, sender, "new", mismatch, true, true},
+		{"still rejected", session, project, sender, "also-stale", mismatch, true, false},
+		{"same token", session, project, sender, "old", mismatch, false, false},
+		{"different session", "other", project, sender, "new", mismatch, false, false},
+		{"different project", session, "/project/other", sender, "new", mismatch, false, false},
+		{"different sender", session, project, "GoldFox", "new", mismatch, false, false},
+		{"other rejection", session, project, sender, "new", MCPToolResult{IsError: true, Content: []MCPContentBlock{{Text: `{"error":{"code":"OTHER","message":"SENDER_TOKEN_MISMATCH"}}`}}}, false, false},
+		{"unreadable receipt", session, project, sender, "new", "malformed receipt", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+			t.Setenv("HOME", t.TempDir())
+			if err := SaveSessionAgent(tc.savedSession, tc.savedProject, &SessionAgentInfo{
+				AgentName: tc.savedName, ProjectKey: tc.savedProject, RegistrationToken: tc.savedToken,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			var tokens []string
+			server := httptest.NewServer(mockMCPHandler(t, map[string]func(args map[string]interface{}) (interface{}, *JSONRPCError){
+				"send_message": func(args map[string]interface{}) (interface{}, *JSONRPCError) {
+					token, _ := args["sender_token"].(string)
+					tokens = append(tokens, token)
+					if args["thread_id"] != "br-work" || args["body_md"] != "review" {
+						t.Error("send lost its assignment thread or body")
+					}
+					if len(tokens) == 1 {
+						return tc.firstResult, nil
+					}
+					if token != "new" {
+						return mismatch, nil
+					}
+					return SendResult{Count: 1}, nil
+				},
+			}))
+			t.Cleanup(server.Close)
+			client := NewClient(WithBaseURL(server.URL))
+			client.SetRegistrationToken(project, sender, "old")
+			result, err := client.SendSessionMessage(t.Context(), session, SendMessageOptions{
+				ProjectKey: project, SenderName: sender, To: []string{"BlueLake"}, BodyMD: "review", ThreadID: "br-work",
+			})
+			if (err == nil) != tc.wantSuccess || (tc.wantSuccess && result.Count != 1) {
+				t.Fatalf("send result = %+v, err = %v", result, err)
+			}
+			wantTokens := []string{"old"}
+			if tc.wantRetry {
+				wantTokens = append(wantTokens, tc.savedToken)
+			}
+			if !reflect.DeepEqual(tokens, wantTokens) {
+				t.Fatalf("tokens = %v, want %v", tokens, wantTokens)
+			}
+			if got := client.RegistrationToken(project, sender); got != wantTokens[len(wantTokens)-1] {
+				t.Fatalf("cached token = %q", got)
+			}
+		})
+	}
+}
+
 func TestSanitizeSessionName(t *testing.T) {
 	tests := []struct {
 		input    string

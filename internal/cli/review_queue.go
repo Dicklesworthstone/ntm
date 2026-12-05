@@ -84,8 +84,10 @@ Idle Detection:
   or "working"). The --idle-threshold flag sets the minimum idle time.
 
 Review Sources:
-  - Completed work by other agents (bead assignments marked completed)
+  - The five most recently completed bead assignments
   - Recent git commits in the project directory
+
+With --send, each idle pane receives at most one suggested review.
 
 Examples:
   ntm review-queue myproject                   # Show review suggestions
@@ -186,6 +188,9 @@ func runReviewQueue(session, filter string, idleThreshold time.Duration, send bo
 		suggestions = robot.GenerateReviewSuggestions(store, idleAgents, projectDir, commitLimit)
 	} else {
 		suggestions = generateReviewSuggestions(store, idleAgents, commitLimit)
+	}
+	if send {
+		suggestions = robot.ReviewDispatchBatch(session, suggestions)
 	}
 	if idleAgents == nil {
 		idleAgents = []IdleAgent{}
