@@ -3,7 +3,7 @@ import { blob } from "../site";
 import { chapterClose, chapterOpen, copy, escape, figure, section, type Chapter } from "../parts";
 
 const gh = (r: string) => `https://github.com/Dicklesworthstone/${r}`;
-const TOOLS: [name: string, href: string, area: string, does: string, without: string][] = [
+export const TOOLS: [name: string, href: string, area: string, does: string, without: string][] = [
   ["Beads (br)", gh("beads_rust"), "work", "The task database NTM claims work from, atomically, in its SQLite file.", "No task assignment; sessions and sending still work."],
   ["bv", gh("beads_viewer"), "work", "Graph ranking of ready work: what unblocks most, critical path, bottlenecks.", "`ntm work` and auto-assignment report it missing, with an install hint."],
   ["Agent Mail", gh("mcp_agent_mail_rust"), "coord", "Agent identities, messages, file reservations and build slots.", "No reservations; the commit guard warns and lets commits through unless strict mode is on."],

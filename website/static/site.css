@@ -628,6 +628,35 @@ kbd {
     display: none;
   }
 }
+/* The search button: a label and its key on wide screens, the icon alone on narrow ones. */
+.srch {
+  gap: 0.55rem;
+  color: var(--muted);
+}
+.srch svg {
+  width: 1rem;
+  height: 1rem;
+}
+.srch kbd {
+  min-width: 1.35rem;
+  padding: 0.18rem 0.35rem;
+  font-size: 0.66rem;
+  color: var(--muted);
+}
+.srch:hover {
+  color: var(--head);
+}
+@media (max-width: 1365px) {
+  .srch span,
+  .srch kbd {
+    display: none;
+  }
+  .srch {
+    width: 2.6rem;
+    padding-inline: 0;
+    justify-content: center;
+  }
+}
 /* ---------- Footer ---------- */
 footer.end {
   border-top: 1px solid var(--line);

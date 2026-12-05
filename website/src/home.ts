@@ -11,6 +11,7 @@ import { api, facts, goVersion, grouped, history, install, lines, releasesByMont
 import { blob, readmeUrl, repo } from "./layout";
 import { words } from "./words";
 import { arch } from "./arch";
+import { searchIndex } from "./search";
 import { escape, icon, title, type Chapter } from "./parts";
 import { command, create, DEFAULT_COUNTS, feedHtml, stepper, swarmFallback, tally } from "./figures/_swarm-model";
 
@@ -123,6 +124,10 @@ ntm --robot-snapshot</code></pre>
 <p class="fine">Facts on this page were read from commit <a class="txt" href="${repo}/commit/${history.commit}"><code>${escape(history.commit)}</code></a> (${escape(history.date)}) when the site was built.</p>
 </div></div></section>`;
 
+/** The search palette: opened with the header button, "/" or Ctrl/Cmd+K. */
+const palette = () => `<dialog class="pal" aria-label="Search the site"><div class="pal-box"><label class="pal-in">${icon("search")}<span class="sr">Search</span><input type="search" placeholder="Search chapters, robot commands, agents, modes…" autocomplete="off" spellcheck="false" data-pal-q role="combobox" aria-expanded="true" aria-controls="pal-list" aria-autocomplete="list"><kbd>esc</kbd></label>
+<ul class="pal-list" id="pal-list" role="listbox" aria-label="Results" data-pal-list></ul><p class="pal-foot"><span><kbd>↑</kbd><kbd>↓</kbd> move</span><span><kbd>↵</kbd> open</span><span data-pal-count></span></p></div></dialog>${searchIndex(chapters)}`;
+
 export function home() {
-  return hero() + parts.map(([, render]) => render()).join("") + close();
+  return hero() + parts.map(([, render]) => render()).join("") + close() + palette();
 }

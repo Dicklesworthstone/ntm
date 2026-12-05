@@ -1,7 +1,7 @@
 import { brotliCompressSync, constants } from "node:zlib";
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { history, version } from "./data";
+import { api, facts, history, version } from "./data";
 import { chapters, home, homeNav } from "./home";
 import { origin, shell, type Shell } from "./layout";
 import { icon } from "./parts";
@@ -108,7 +108,7 @@ const head = `${js}<link rel="stylesheet" href="${homeCss}"><link rel="modulepre
 const page = (o: Omit<Shell, "version">) => emit(`${o.path}index.html`, shell({ ...o, version: asset }));
 const plain = (s: string) => s.replace(/\*|`/g, "").replace(/\[(.+?)\]\(.+?\)/g, "$1");
 const body = home();
-const homeAlt = "A tmux window split into panes, one per coding agent, each titled with its type and Agent Mail name, beside the headline: Run a swarm of coding agents in tmux.";
+const homeAlt = `NTM: Run a swarm of coding agents in tmux. ${facts.harnesses.length} agent CLIs, ${facts.robot.commands.length} robot commands, ${api.operations} REST operations and no automatic resends after a crash, beside a tmux window of working agents and their activity feed.`;
 page({
   path: "/",
   share: share("home", homeAlt),
@@ -120,7 +120,7 @@ page({
 for (const c of chapters) {
   page({
     path: `/${c.id}/`,
-    share: share(c.id, `${c.number} ${c.label}: ${plain(c.title)}`),
+    share: share(c.id, `NTM ${c.number}, ${c.label}: ${plain(c.title)} ${c.facts.map(([v, l]) => `${v} ${plain(l)}`).join("; ")}. Beside it, the chapter’s figure from ntm-tool.com.`),
     title: `${c.label}: ${plain(c.title).replace(/\.$/, "")}`,
     description: c.blurb,
     body,

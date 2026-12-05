@@ -2,6 +2,7 @@
 
 import { figures } from "virtual:figures";
 import { copyText } from "../figures/lib";
+import { palette } from "./palette";
 
 // A chapter's own page (/watch/ and so on) is the whole site, opened at that chapter.
 // Figures above it mount and grow while it loads, so the chapter is held in place until the reader
@@ -92,3 +93,5 @@ const spy = () => {
 };
 addEventListener("scroll", () => (queued ||= requestAnimationFrame(spy)), { passive: true });
 spy();
+
+palette();

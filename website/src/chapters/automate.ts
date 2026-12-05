@@ -21,7 +21,7 @@ export const automate: Chapter = {
     [String(facts.robot.commands.length), "robot commands in " + String(facts.robot.categories.length) + " areas"],
     [String(api.operations), "REST operations, plus SSE and WebSocket streams"],
     ["3", "exit codes: ok, error, unavailable"],
-    [`${Math.round((1 - facts.encodings.reduce((a, e) => a + (e.toon_tokens ?? e.json_tokens), 0) / facts.encodings.reduce((a, e) => a + e.json_tokens, 0)) * 100)}%`, "fewer tokens as TOON, on the samples below"],
+    [`${Math.round((1 - facts.encodings.reduce((a, e) => a + (e.toon_tokens ?? e.json_tokens), 0) / facts.encodings.reduce((a, e) => a + e.json_tokens, 0)) * 100)}%`, "fewer tokens as TOON, on five corpus envelopes"],
   ],
 };
 
