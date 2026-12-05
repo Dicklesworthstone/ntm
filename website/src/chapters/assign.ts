@@ -40,7 +40,7 @@ export function renderAssign() {
         todo: "Play, or step through it one assignment at a time",
         kind: "example",
         source: ["bv"],
-        room: [820, 640, 560],
+        room: [1170, 880, 630],
         body: `<div class="graph-controls"><div class="btnrow"><button type="button" class="btn sm go playbtn" data-act="play" aria-pressed="false"><span class="when-off">${icon("play")}Play</span><span class="when-on">${icon("pause")}Pause</span><span class="when-done">${icon("check")}Done</span></button><button type="button" class="btn sm" data-act="step">${icon("step")}Step</button><button type="button" class="btn sm" data-act="reset">${icon("redo")}Reset</button></div><button type="button" class="btn sm ghost" data-act="approve" disabled>${icon("check")}Approve the vendor choice</button></div>
 <div class="graph-wrap"><svg class="chart graph-art" viewBox="0 0 760 360" role="img" aria-label="A dependency graph of twelve tasks, coloured by state, with the agent working on each."></svg>
 <div class="graph-side"><ul class="agents-now" data-agents></ul><ol class="events" data-events aria-live="polite"></ol></div></div>
@@ -61,7 +61,7 @@ export function renderAssign() {
         todo: "Play out a conflict, one step at a time",
         kind: "example",
         source: ["guards"],
-        room: [700, 620, 600],
+        room: [960, 670, 650],
         body: `<div class="locks">
 <ul class="tree" data-tree></ul>
 <div class="presets" role="group" aria-label="What happens next" data-actions></div>

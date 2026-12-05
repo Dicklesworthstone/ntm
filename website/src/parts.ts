@@ -144,7 +144,11 @@ export function figure(o: {
   note?: string;
   body: string;
   className?: string;
-  /** Height kept free until the script has drawn it: phone, tablet, desktop. */
+  /**
+   * Height kept free until the script has drawn it: phone (<640px), tablet, desktop (1000px and up).
+   * Measure the drawn .fig-body at 390, 820 and 1280 to 1440 px wide; a stale value moves everything
+   * below it when the figure mounts, and a jump to a section further down lands short.
+   */
   room?: [number, number, number];
   /** The figure is drawn by its script; worked examples always are. */
   scripted?: boolean;
@@ -171,8 +175,9 @@ export const seg = (name: string, label: string, options: [value: string, text: 
     .map(([v, text]) => `<button type="button" data-v="${escape(v)}" aria-pressed="${v === on}">${escape(text)}</button>`)
     .join("")}</div>`;
 
-export const range = (name: string, label: string, min: number, max: number, step: number, value: number, shown: string) =>
-  `<label class="range" data-range="${name}"><span><b>${escape(label)}</b><output aria-live="off">${escape(shown)}</output></span><input type="range" aria-label="${escape(label)}" min="${min}" max="${max}" step="${step}" value="${value}" style="--p:${((value - min) / (max - min)) * 100}%"></label>`;
+/** A labelled slider. `off` draws it dimmed, as a figure shows a control that its current mode ignores. */
+export const range = (name: string, label: string, min: number, max: number, step: number, value: number, shown: string, off = false) =>
+  `<label class="range${off ? " off" : ""}" data-range="${name}"><span><b>${escape(label)}</b><output aria-live="off">${escape(shown)}</output></span><input type="range" aria-label="${escape(label)}" min="${min}" max="${max}" step="${step}" value="${value}" style="--p:${((value - min) / (max - min)) * 100}%"></label>`;
 
 export const toggle = (name: string, label: string, on = false) =>
   `<button type="button" class="toggle" data-toggle="${name}" aria-pressed="${on}"><i></i>${escape(label)}</button>`;

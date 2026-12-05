@@ -6,6 +6,9 @@ const COMMIT = 4; // seconds from reading to the claim being committed
 const RETRY = 6; // seconds before a refused agent looks again
 const TASKS = ["bd-3u9", "bd-26s", "bd-3co", "bd-2aw", "bd-41k", "bd-1qz", "bd-4m7", "bd-0xe"];
 
+/** The chart's height in viewBox units for a number of agents, shared with the build so the first frame keeps its size. */
+export const chartHeight = (agents: number) => 22 + Math.min(34, 236 / agents) * agents + 34;
+
 interface Mark {
   t: number;
   kind: "prompt" | "claim" | "refused";
@@ -68,7 +71,7 @@ export default function mount(root: HTMLElement) {
     const lane = Math.min(34, 236 / agents);
     const top = 22;
     const x = (t: number) => left + (t / end) * (W - left - right);
-    const H = top + lane * agents + 34;
+    const H = chartHeight(agents);
     svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
     let out = "";
     // Time axis

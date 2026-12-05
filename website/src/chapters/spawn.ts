@@ -1,6 +1,7 @@
 import { agentColour, facts, verified } from "../data";
 import { blob } from "../site";
 import { chapterClose, chapterOpen, escape, figure, range, section, seg, spell, type Chapter } from "../parts";
+import { chartHeight } from "../figures/stagger";
 
 export const spawn: Chapter = {
   id: "spawn",
@@ -77,9 +78,9 @@ export function renderSpawn() {
         todo: "Change the spacing and watch who gets which task",
         kind: "example",
         source: ["spawn"],
-        room: [520, 470, 460],
-        body: `<div class="controls"><div class="full">${seg("mode", "Stagger mode", [["none", "No stagger"], ["fixed", "--stagger-mode=fixed"]], "none")}</div>${range("delay", "Delay between prompts", 15, 180, 15, 90, "90 s")}${range("agents", "Agents", 2, 8, 1, 5, "5")}</div>
-<svg class="chart stagger-art" viewBox="0 0 640 300" role="img" aria-label="A timeline with one lane per agent, showing when each agent receives its prompt and which task it claims."></svg>
+        room: [530, 540, 550],
+        body: `<div class="controls"><div class="full">${seg("mode", "Stagger mode", [["none", "No stagger"], ["fixed", "--stagger-mode=fixed"]], "none")}</div>${range("delay", "Delay between prompts", 15, 180, 15, 90, "90 s", true)}${range("agents", "Agents", 2, 8, 1, 5, "5")}</div>
+<svg class="chart stagger-art" viewBox="0 0 640 ${chartHeight(5)}" role="img" aria-label="A timeline with one lane per agent, showing when each agent receives its prompt and which task it claims."></svg>
 <p class="verdict-line" data-verdict aria-live="polite"></p>`,
         note: "Each agent reads the ready queue a few seconds after its prompt arrives and goes for the top task. Only one claim on a task can succeed; the others have to look again, which costs them a turn. The same `--spawn-stagger-*` flags pace `--robot-spawn` and assignment prompts.",
       }),

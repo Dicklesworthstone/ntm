@@ -71,7 +71,7 @@ export function renderAutomate() {
         kind: "source",
         source: ["capabilities"],
         scripted: true,
-        room: [900, 720, 640],
+        room: [2440, 1720, 720],
         body: `<div class="explorer">
 <div class="ex-bar"><label class="search"><span class="sr">Search commands</span><input type="search" placeholder="Search: send, context, mail, quota…" autocomplete="off" spellcheck="false" data-q></label><p class="ex-count" data-count aria-live="polite">${cmds.length} commands</p></div>
 <div class="chips" role="group" aria-label="Filter by area"><button type="button" class="chip" data-cat="" aria-pressed="true">All <small>${cmds.length}</small></button>${cats.map((c) => `<button type="button" class="chip" data-cat="${c}" aria-pressed="false">${escape(CATEGORY[c] ?? c)} <small>${counts.get(c)}</small></button>`).join("")}</div>
@@ -92,7 +92,7 @@ export function renderAutomate() {
         todo: "Compare one envelope in both encodings",
         kind: "source",
         source: ["corpus"],
-        room: [620, 560, 520],
+        room: [710, 660, 670],
         body: `<div class="controls stack">${seg("env", "Envelope", enc.map((e, i) => [String(i), e.label]), "0")}${seg("fmt", "Encoding", [["json", "JSON"], ["toon", "TOON"]], "json")}</div>
 <div class="enc-meter"><div><small>JSON</small><b data-jt>${first.jt}</b></div><div><small>TOON</small><b data-tt>${first.tt}</b></div><div><small>Saved</small><b data-save>${Math.round((1 - first.tt / first.jt) * 100)}%</b></div></div>
 <pre class="well enc" data-out tabindex="0" aria-label="Encoded output">${escape(first.json)}</pre>${embed("enc", enc)}`,

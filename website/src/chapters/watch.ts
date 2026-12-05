@@ -41,7 +41,7 @@ const parserFigure = () => {
     todo: "Pick a screen, then edit it and watch the reading change",
     kind: "live",
     source: ["parser", "fixtures"],
-    room: [900, 640, 560],
+    room: [840, 780, 475],
     body: `<div class="parser">
 <div class="parser-in"><label class="field"><span>Screen</span><select data-fixture>${options}</select></label>
 <label class="field grow"><span>Pane capture <small data-file>${escape(first.file)}</small></span><textarea class="capture" spellcheck="false" autocomplete="off" autocapitalize="off" rows="14" data-capture>${escape(first.capture)}</textarea></label></div>

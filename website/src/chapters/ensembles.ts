@@ -43,7 +43,7 @@ export function renderEnsembles() {
         todo: "Pick an ensemble, or point at a mode",
         kind: "source",
         source: ["ensemble"],
-        room: [900, 640, 560],
+        room: [1220, 720, 520],
         body: `<div class="ens">
 <div class="ens-presets" role="group" aria-label="Built-in ensembles">${presets.map((p, i) => `<button type="button" class="tag" data-p="${i}" aria-pressed="${i === 0}">${escape(p.d)}</button>`).join("")}</div>
 <div class="ens-grid" data-grid role="group" aria-label="The ${nModes} reasoning modes; arrow keys move between them">${facts.modes.categories

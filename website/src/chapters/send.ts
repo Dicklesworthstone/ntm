@@ -51,7 +51,7 @@ export function renderSend() {
         todo: "Choose an agent and a prompt, then add trouble",
         kind: "example",
         source: ["send", "dispatch"],
-        room: [1060, 760, 640],
+        room: [1520, 1070, 780],
         body: `<div class="delivery">
 <div class="delivery-in">
 <div class="field"><span>Agent</span>${seg("agent", "Agent", [["cc", "Claude Code"], ["cod", "Codex"], ["grok", "Grok Build"], ["oc", "OpenCode"], ["gmi", "Gemini CLI"]], "cc")}</div>
@@ -77,7 +77,7 @@ export function renderSend() {
         todo: "Send, then retry the way a flaky client would",
         kind: "example",
         source: ["idempotency"],
-        room: [520, 470, 440],
+        room: [500, 400, 410],
         body: `<div class="presets" role="group" aria-label="Requests">
 <button type="button" class="preset" data-op="send">Send with --op-id=deploy-42</button>
 <button type="button" class="preset" data-op="retry">Retry the same request</button>

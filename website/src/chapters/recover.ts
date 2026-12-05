@@ -51,7 +51,7 @@ export function renderRecover() {
         todo: "Run it, crash it, resume it",
         kind: "example",
         source: ["pipeline"],
-        room: [900, 700, 620],
+        room: [1000, 860, 330],
         body: `<div class="crash-controls"><div class="btnrow"><button type="button" class="btn sm go" data-act="run">${icon("play")}Run</button><button type="button" class="btn sm danger" data-act="crash" disabled>${icon("bolt")}Crash now</button><button type="button" class="btn sm" data-act="resume" disabled>${icon("redo")}Resume</button></div>${seg("who", "Who resumes", [["ntm", "NTM"], ["loop", "A retry loop"]], "ntm")}</div>
 <ol class="pipe" data-pipe></ol>
 <div class="report" data-report aria-live="polite"></div>`,
@@ -71,7 +71,7 @@ export function renderRecover() {
         todo: "Run a long task and watch the context meter",
         kind: "example",
         source: ["context", "rotation"],
-        room: [640, 600, 560],
+        room: [410, 450, 470],
         body: `<div class="btnrow"><button type="button" class="btn sm go" data-act="go">${icon("play")}Run</button><button type="button" class="btn sm" data-act="reset">${icon("redo")}Reset</button>${toggle("nocompact", "Compaction doesn’t free enough")}</div>
 <svg class="chart rot-art" viewBox="0 0 720 250" role="img" aria-label="Context used over time for one pane, with the warning and urgent thresholds."></svg>
 <ol class="fsm" data-fsm>${["idle", "draining", "handing_off", "verifying", "active"].map((s) => `<li data-s="${s}"><code>${s}</code></li>`).join("")}</ol>

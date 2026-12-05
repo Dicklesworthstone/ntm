@@ -137,6 +137,7 @@
   align-content: center;
   gap: 0.4rem;
   padding-inline: 0.5rem;
+  pointer-events: none;
 }
 .wire .lbl {
   display: grid;
@@ -176,24 +177,35 @@
   border-left: 0;
   border-right: 6px solid var(--line-3);
 }
+/* The packet rides on a box as long as the line, so it can travel by transform alone and never relayout. */
 .wire .pulse {
   position: absolute;
   top: -2px;
   left: 0;
-  width: 1.4rem;
+  width: 100%;
   height: 5px;
-  border-radius: 3px;
-  background: linear-gradient(90deg, transparent, var(--green));
   animation: wire 2.6s linear infinite;
 }
+.wire .pulse::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 1.4rem;
+  height: 100%;
+  border-radius: 3px;
+  background: linear-gradient(90deg, transparent, var(--green));
+}
 .wire .back .pulse {
-  background: linear-gradient(270deg, transparent, var(--blue));
   animation-name: wire-back;
   animation-delay: -1.3s;
 }
+.wire .back .pulse::before {
+  background: linear-gradient(270deg, transparent, var(--blue));
+}
 @keyframes wire {
   from {
-    left: 0;
+    transform: translateX(0);
     opacity: 0;
   }
   15% {
@@ -203,13 +215,13 @@
     opacity: 1;
   }
   to {
-    left: calc(100% - 1.4rem);
+    transform: translateX(calc(100% - 1.4rem));
     opacity: 0;
   }
 }
 @keyframes wire-back {
   from {
-    left: calc(100% - 1.4rem);
+    transform: translateX(calc(100% - 1.4rem));
     opacity: 0;
   }
   15% {
@@ -219,7 +231,7 @@
     opacity: 1;
   }
   to {
-    left: 0;
+    transform: translateX(0);
     opacity: 0;
   }
 }
@@ -262,7 +274,7 @@
 .mp.s-working i {
   background: var(--green);
   box-shadow: 0 0 0 3px rgb(166 227 161 / 0.15);
-  animation: blink 1.8s ease-in-out infinite;
+  animation: breathe 1.8s ease-in-out infinite;
 }
 .mp.s-limited i {
   background: var(--yellow);
@@ -285,7 +297,7 @@
 .mp.s-limited b {
   background: rgb(249 226 175 / 0.22);
 }
-@keyframes blink {
+@keyframes breathe {
   50% {
     opacity: 0.45;
   }
@@ -379,13 +391,19 @@
     top: 0;
     left: -2px;
     width: 5px;
-    height: 1.4rem;
-    background: linear-gradient(180deg, transparent, var(--green));
+    height: 100%;
     animation-name: wire-v;
   }
+  .wire .pulse::before {
+    width: 100%;
+    height: 1.4rem;
+    background: linear-gradient(180deg, transparent, var(--green));
+  }
   .wire .back .pulse {
-    background: linear-gradient(0deg, transparent, var(--blue));
     animation-name: wire-v-back;
+  }
+  .wire .back .pulse::before {
+    background: linear-gradient(0deg, transparent, var(--blue));
   }
   .a-out .lbl:first-child {
     justify-items: end;
@@ -420,7 +438,7 @@
 }
 @keyframes wire-v {
   from {
-    top: 0;
+    transform: translateY(0);
     opacity: 0;
   }
   15% {
@@ -430,13 +448,13 @@
     opacity: 1;
   }
   to {
-    top: calc(100% - 1.4rem);
+    transform: translateY(calc(100% - 1.4rem));
     opacity: 0;
   }
 }
 @keyframes wire-v-back {
   from {
-    top: calc(100% - 1.4rem);
+    transform: translateY(calc(100% - 1.4rem));
     opacity: 0;
   }
   15% {
@@ -446,7 +464,7 @@
     opacity: 1;
   }
   to {
-    top: 0;
+    transform: translateY(0);
     opacity: 0;
   }
 }

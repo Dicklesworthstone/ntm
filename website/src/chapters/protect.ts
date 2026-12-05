@@ -34,7 +34,7 @@ const ACTION: Record<string, [string, string]> = {
 /** A force-release, step by step: icon, step, the approval's state, what happens, and what stops it. */
 const FLOW: [icon: keyof typeof ICONS, name: string, state: string, what: string, no: string][] = [
   ["lock", "Request", "pending", "An agent asks to force-release another agent’s reservation. Nothing is released yet.", "Policy `never` refuses it outright."],
-  ["user", "Approve", "approved", "A different operator grants it with `ntm approve <id>`.", "Same OS user, pane, SLB session or Agent Mail name: refused."],
+  ["user", "Approve", "approved", "A different operator grants it with `ntm approve <id>`.", "The requester, or anyone in its pane, SLB session or Agent Mail identity: refused."],
   ["redo", "Re-run", "", "The original command finds the grant, bound to that exact reservation.", "The reservation changed since: `target_changed`."],
   ["check", "Spent", "consumed", "The release runs once and the grant is used up.", "Denied or expired first: it stays that way."],
 ];
@@ -59,7 +59,7 @@ export function renderProtect() {
         todo: "Pick an example or type your own command",
         kind: "live",
         source: ["policy"],
-        room: [760, 600, 520],
+        room: [1140, 720, 600],
         body: `<div class="policy">
 <div class="presets" role="group" aria-label="Example commands">${presets.policy.map((p, i) => `<button type="button" class="tag" data-i="${i}" aria-pressed="${i === 1}">${escape(p.label)}</button>`).join("")}</div>
 <label class="cmd-input"><span class="prompt" aria-hidden="true">$</span><input type="text" spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="Shell command" value="${escape(first.command)}" data-cmd></label>

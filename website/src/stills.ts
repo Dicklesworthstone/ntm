@@ -196,16 +196,22 @@ async function photograph(j: Job) {
   return `data:image/png;base64,${buf.toString("base64")}`;
 }
 
-const cardPage = await browser.newPage({ viewport: { width: 1200, height: 630 }, deviceScaleFactor: 1 });
-for (const j of jobs) {
-  if (only.length && !only.includes(j.id)) continue;
-  const shot = await photograph(j);
-  for (const wide of [false, true]) {
-    await cardPage.setViewportSize({ width: 1200, height: wide ? 600 : 630 });
-    await cardPage.setContent(card(j, shot, wide), { waitUntil: "networkidle" });
-    await cardPage.evaluate(() => document.fonts.ready);
-    await cardPage.screenshot({ path: join(out, `${j.id}${wide ? "-wide" : ""}.jpg`), type: "jpeg", quality: 90 });
+const unknown = only.filter((id) => !jobs.some((j) => j.id === id));
+if (unknown.length) throw new Error(`no share card named ${unknown.join(", ")}; known: ${jobs.map((j) => j.id).join(", ")}`);
+// Chrome is closed even when a figure fails to draw, so a failed run leaves no browser behind.
+try {
+  const cardPage = await browser.newPage({ viewport: { width: 1200, height: 630 }, deviceScaleFactor: 1 });
+  for (const j of jobs) {
+    if (only.length && !only.includes(j.id)) continue;
+    const shot = await photograph(j);
+    for (const wide of [false, true]) {
+      await cardPage.setViewportSize({ width: 1200, height: wide ? 600 : 630 });
+      await cardPage.setContent(card(j, shot, wide), { waitUntil: "networkidle" });
+      await cardPage.evaluate(() => document.fonts.ready);
+      await cardPage.screenshot({ path: join(out, `${j.id}${wide ? "-wide" : ""}.jpg`), type: "jpeg", quality: 90 });
+    }
+    console.log(`card ${j.id}`);
   }
-  console.log(`card ${j.id}`);
+} finally {
+  await browser.close();
 }
-await browser.close();

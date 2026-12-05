@@ -1357,22 +1357,10 @@
 .compare th[scope="row"] a:hover {
   text-decoration-color: var(--chapter);
 }
-.compare td:last-child {
-  color: var(--head);
-}
 .compare th,
-.compare td,
-.toolkit th,
-.toolkit td {
+.compare td {
   font-size: 0.9rem;
   min-width: 11rem;
-}
-.toolkit th[scope="row"] {
-  white-space: nowrap;
-  min-width: 9rem;
-}
-.toolkit td:nth-child(2) {
-  color: var(--head);
 }
 
 /* ---------- Two-person approvals: a flow, with what stops each step ---------- */
@@ -1669,6 +1657,14 @@
 .tk-core b {
   color: var(--chapter);
   margin-right: 0.3rem;
+}
+/* Without a script the switches would do nothing, so each card says both what the tool adds and what happens without it. */
+html:not(.js) .tk-bar .btnrow,
+html:not(.js) .sw {
+  display: none;
+}
+html:not(.js) .tk-without {
+  display: block;
 }
 
 /* ---------- tmux alone and with NTM: marks before each answer ---------- */
