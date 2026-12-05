@@ -483,7 +483,7 @@ func (c *SessionCoordinator) NegotiateConflict(ctx context.Context, conflict *Co
 
 	// Send negotiation request
 	body := c.formatNegotiationRequest(conflict, requester, lowestPriority)
-	_, err := c.mailClient.SendMessage(ctx, agentmail.SendMessageOptions{
+	_, err := c.mailClient.SendSessionMessage(ctx, c.session, agentmail.SendMessageOptions{
 		ProjectKey:  c.projectKey,
 		SenderName:  c.agentName,
 		To:          []string{lowestPriority.AgentName},
@@ -523,7 +523,7 @@ func (c *SessionCoordinator) NotifyConflict(ctx context.Context, conflict *Confl
 	}
 
 	body := c.formatConflictNotification(conflict)
-	_, err := c.mailClient.SendMessage(ctx, agentmail.SendMessageOptions{
+	_, err := c.mailClient.SendSessionMessage(ctx, c.session, agentmail.SendMessageOptions{
 		ProjectKey:  c.projectKey,
 		SenderName:  c.agentName,
 		To:          recipients,

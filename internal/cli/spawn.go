@@ -3506,6 +3506,10 @@ func spawnSessionLogicContextWithOutput(ctx context.Context, opts SpawnOptions, 
 		}
 	}
 
+	// Register before the monitor resolves its sender identity. Re-registering
+	// after startup can rotate the token out from under its coordinator (#417).
+	sessionAgent := registerSessionAgent(ctx, opts.Session, dir)
+
 	// Start session monitor (handles resilience and daemons)
 	// Always started regardless of auto-restart config
 	// Note: Started BEFORE waiting for staggered prompts so that resilience is active
@@ -3782,9 +3786,6 @@ func spawnSessionLogicContextWithOutput(ctx context.Context, opts SpawnOptions, 
 			}
 		}
 
-		// Register session coordinator with Agent Mail (creates agent.json for ntm lock)
-		sessionAgent := registerSessionAgent(ctx, opts.Session, dir)
-
 		// Every agent is launched: reconcile the pane badges published as
 		// "starting" before each launch so they reflect the running agents
 		// (ntm#312). Best-effort by contract.
@@ -3889,9 +3890,6 @@ func spawnSessionLogicContextWithOutput(ctx context.Context, opts SpawnOptions, 
 		}
 		return output.PrintJSON(spawnResponse)
 	}
-
-	// Register session coordinator with Agent Mail (creates agent.json for ntm lock)
-	registerSessionAgent(ctx, opts.Session, dir)
 
 	// Every agent is launched: reconcile the pane badges published as
 	// "starting" before each launch so they reflect the running agents
