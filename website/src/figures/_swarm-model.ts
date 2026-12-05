@@ -71,6 +71,8 @@ export interface Pane {
   step: number;
   /** Ticks left in the current state. */
   left: number;
+  /** The bead the pane is working on, as the feed and the pane name it. */
+  label?: string;
   ctx: number;
 }
 
@@ -83,21 +85,24 @@ export interface Swarm {
   tick: number;
   seed: number;
   /** What the session did, newest last: the activity feed beside the window. */
-  log: Event[];
+  log: FeedEvent[];
 }
 
 export type EventKind = "assign" | "done" | "limit" | "back";
-export interface Event {
+export interface FeedEvent {
   tick: number;
   kind: EventKind;
   pane: string;
   task?: string;
 }
 
-function note(s: Swarm, kind: EventKind, p: Pane, task?: number) {
-  s.log.push({ tick: s.tick, kind, pane: title(p), task: task === undefined ? undefined : TASKS[task]![0] });
+function note(s: Swarm, kind: EventKind, p: Pane, task?: string) {
+  s.log.push({ tick: s.tick, kind, pane: title(p), task });
   if (s.log.length > 8) s.log.splice(0, s.log.length - 8);
 }
+
+/** Beads closed before the window opens. None of them is in TASKS, so the feed never closes a task it assigns later. */
+const EARLIER = ["bd-1kx", "bd-3zn", "bd-2pe"];
 
 /** A small deterministic generator, so the first frame is the same in the build and in the page. */
 export function rand(s: Swarm) {
@@ -111,16 +116,20 @@ function start(s: Swarm, p: Pane) {
   if (s.next >= TASKS.length + 6) {
     p.state = "idle";
     p.task = undefined;
+    p.label = undefined;
     p.lines = IDLE[p.type].slice();
     p.left = 1e9;
     return;
   }
+  // Once the list has been worked through, the next round is follow-up beads: children of the first ones.
+  const round = Math.floor(s.next / TASKS.length);
   p.task = s.next++ % TASKS.length;
-  note(s, "assign", p, p.task);
+  const t = TASKS[p.task]!;
+  p.label = round ? `${t[0]}.${round}` : t[0];
+  note(s, "assign", p, p.label);
   p.state = "working";
   p.step = 0;
-  const t = TASKS[p.task]!;
-  p.lines = [`▶ ${t[0]} ${t[1]}`];
+  p.lines = [`▶ ${p.label} ${round ? "Follow-up: " : ""}${t[1]}`];
   p.left = 7 + Math.floor(rand(s) * 9);
 }
 
@@ -141,10 +150,9 @@ export function create(counts: Record<AgentKey, number>, seed = 7): Swarm {
     p.ctx = 18 + Math.floor(rand(s) * 50);
   });
   // The feed opens on the minutes before: the idle panes' last tasks closing, then the assignments, spaced out.
-  const closed: Event[] = s.panes
-    .map((p, i) => [p, i] as const)
-    .filter(([p]) => p.state === "idle")
-    .map(([p, i]) => ({ tick: 0, kind: "done", pane: title(p), task: TASKS[TASKS.length - 1 - i]![0] }));
+  const closed: FeedEvent[] = s.panes
+    .filter((p) => p.state === "idle")
+    .map((p, i) => ({ tick: 0, kind: "done", pane: title(p), task: EARLIER[i % EARLIER.length] }));
   s.log = [...s.log.slice(0, -2), ...closed, ...s.log.slice(-2)].slice(-8);
   s.log.forEach((e, i, all) => (e.tick = -(all.length - i) * 4 - Math.floor(rand(s) * 3)));
   return s;
@@ -191,7 +199,7 @@ export function step(s: Swarm) {
       advance(s, p);
       if (p.left <= 0) {
         s.done++;
-        note(s, "done", p, p.task);
+        note(s, "done", p, p.label);
         if (s.blocked > 0 && rand(s) < 0.5) s.blocked--;
         p.state = "idle";
         p.lines = IDLE[p.type].slice();
@@ -202,6 +210,7 @@ export function step(s: Swarm) {
         p.lines = LIMITED[p.type].slice();
         p.left = 9;
         p.task = undefined;
+        p.label = undefined;
       }
     } else if (p.left <= 0) {
       if (p.state === "limited") {
@@ -272,7 +281,7 @@ const clock = (tick: number) => {
   const t = 14 * 3600 + 6 * 60 + 10 + tick * 6;
   return [Math.floor(t / 3600) % 24, Math.floor(t / 60) % 60, t % 60].map((v) => String(v).padStart(2, "0")).join(":");
 };
-const EVENT: Record<EventKind, [label: string, say: (e: Event) => string]> = {
+const EVENT: Record<EventKind, [label: string, say: (e: FeedEvent) => string]> = {
   assign: ["assign", (e) => `${e.task} → ${e.pane}`],
   done: ["closed", (e) => `${e.task} · ${e.pane}`],
   limit: ["rate limit", (e) => `${e.pane} · wait for reset`],
