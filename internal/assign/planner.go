@@ -1,7 +1,9 @@
 package assign
 
 import (
+	"cmp"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -362,6 +364,10 @@ func ClampScore(score float64) float64 {
 // PlanLegacyStrategy plans assignments using the explicit strategy selector
 // (round-robin, quality, speed, dependency, or balanced fallback).
 func PlanLegacyStrategy(agents []LegacyPlanAgent, beads []LegacyPlanBead, opts LegacyPlanOptions) []LegacyPlanItem {
+	beads = slices.Clone(beads)
+	slices.SortStableFunc(beads, func(a, b LegacyPlanBead) int {
+		return cmp.Compare(ParsePriorityString(a.Priority), ParsePriorityString(b.Priority))
+	})
 	var items []LegacyPlanItem
 	assignedAt := opts.AssignedAt
 	if assignedAt == "" {

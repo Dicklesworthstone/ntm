@@ -4743,3 +4743,18 @@ func TestFilterAssignAgentsForTemplate(t *testing.T) {
 		t.Fatalf("custom candidates = %v, want all", got)
 	}
 }
+
+func TestAssignmentBacklogPriorityBeforeWindow(t *testing.T) {
+	var recommendations []bv.TriageRecommendation
+	for i := range 60 {
+		recommendations = append(recommendations, bv.TriageRecommendation{
+			ID: fmt.Sprintf("bd-%d", i), Priority: 2, Status: "open", Type: "task",
+		})
+	}
+	recommendations[58].Priority = 0
+	recommendations[59].Priority = 0
+	ready, skipped := partitionActionableRecommendationsForAssignment(recommendations, nil, func(string) bool { return false })
+	if len(skipped) != 0 || len(ready) != 60 || ready[0].ID != "bd-58" || ready[1].ID != "bd-59" || ready[2].ID != "bd-0" {
+		t.Fatalf("unexpected priority order before the 50-bead window: %+v, skipped %+v", ready, skipped)
+	}
+}
