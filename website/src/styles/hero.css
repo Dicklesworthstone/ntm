@@ -984,11 +984,34 @@ dialog.pal[open] {
   margin-left: auto;
 }
 .pal-foot kbd,
-.pal-in kbd {
+.pal-x kbd {
   min-width: 1.3rem;
   margin-right: 0.25rem;
   padding: 0.14rem 0.3rem;
   font-size: 0.64rem;
+}
+.pal-x {
+  flex: none;
+  display: grid;
+  place-items: center;
+  min-height: 2rem;
+  padding: 0 0.15rem;
+  border: 0;
+  border-radius: 0.45rem;
+  background: none;
+  color: var(--muted);
+  font: 500 0.86rem/1 var(--sans);
+}
+.pal-x kbd {
+  margin: 0;
+  cursor: pointer;
+}
+.pal-x span {
+  display: none;
+}
+.pal-x:hover kbd {
+  color: var(--head);
+  border-color: var(--line-3);
 }
 @media (max-width: 599px) {
   dialog.pal {
@@ -1005,8 +1028,16 @@ dialog.pal[open] {
     grid-column: 1;
   }
   .pal-foot span:not(:last-child),
-  .pal-in kbd {
+  .pal-x kbd {
     display: none;
+  }
+  .pal-x span {
+    display: inline;
+    padding: 0 0.4rem;
+    color: var(--green);
+  }
+  .pal-x {
+    min-height: 2.75rem;
   }
 }
 @media (prefers-reduced-motion: reduce) {

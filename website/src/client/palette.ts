@@ -9,6 +9,9 @@ interface Entry {
   m?: string;
 }
 
+/** The most results drawn at once; the count says how many more there are. */
+const LIMIT = 40;
+
 const esc = (s: string) => s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 
 export function palette() {
@@ -38,14 +41,14 @@ export function palette() {
 
   function render() {
     const terms = q.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
-    shown = terms.length
+    const hits = terms.length
       ? index
           .map((e, i) => [e, score(i, terms)] as const)
           .filter(([, s]) => s > 0)
           .sort((a, b) => b[1] - a[1])
-          .slice(0, 40)
           .map(([e]) => e)
       : index.filter((e) => e.k.endsWith("Chapter") || e.k === "Overview");
+    shown = hits.slice(0, LIMIT);
     at = 0;
     list.innerHTML = shown.length
       ? shown
@@ -54,9 +57,14 @@ export function palette() {
               `<li role="option" id="pal-${i}" aria-selected="${i === 0}" data-i="${i}"><span class="pal-k">${esc(e.k)}</span><b>${esc(e.t)}</b>${e.d ? `<span class="pal-d">${esc(e.d)}</span>` : ""}</li>`,
           )
           .join("")
-      : `<li class="pal-none">Nothing matches “${esc(q.value.trim())}”.</li>`;
-    count.textContent = terms.length ? `${shown.length}${shown.length === 40 ? "+" : ""} results` : `${index.length} things to find`;
-    q.setAttribute("aria-activedescendant", shown.length ? "pal-0" : "");
+      : `<li class="pal-none" role="option" aria-disabled="true" aria-selected="false">Nothing matches “${esc(q.value.trim())}”.</li>`;
+    count.textContent = !terms.length
+      ? `${index.length} things to find`
+      : hits.length > shown.length
+        ? `${shown.length} of ${hits.length} results`
+        : `${hits.length} result${hits.length === 1 ? "" : "s"}`;
+    if (shown.length) q.setAttribute("aria-activedescendant", "pal-0");
+    else q.removeAttribute("aria-activedescendant");
   }
 
   function move(to: number) {
@@ -75,21 +83,25 @@ export function palette() {
     let tries = 0;
     const go = () => {
       if (!fig?.hasAttribute("data-ready")) {
-        if (++tries < 40) setTimeout(go, 100);
+        // The figure mounts once it nears the viewport; give a long smooth scroll time to get there.
+        if (++tries < 80) setTimeout(go, 100);
         return;
       }
       if (e.q) {
         const input = fig.querySelector<HTMLInputElement>("[data-q]");
-        const all = fig.querySelector<HTMLButtonElement>('[data-cat=""]');
-        all?.click();
+        fig.querySelector<HTMLButtonElement>('[data-cat=""]')?.click();
         if (input) {
           input.value = e.q;
           input.dispatchEvent(new Event("input", { bubbles: true }));
-          fig.querySelector<HTMLElement>(".ex-list [data-n]")?.click();
+          // The filter matches substrings, so pick the command whose flag is the one asked for.
+          const buttons = [...fig.querySelectorAll<HTMLButtonElement>(".ex-list [data-n]")];
+          const exact = buttons.find((b) => b.querySelector("code")?.textContent === e.q) ?? buttons[0];
+          exact?.click();
+          exact?.focus({ preventScroll: true });
         }
       } else if (e.m) {
         const b = fig.querySelector<HTMLButtonElement>(`.mode[data-id="${CSS.escape(e.m)}"]`);
-        b?.focus();
+        b?.focus({ preventScroll: true });
         b?.click();
       }
     };
@@ -100,16 +112,24 @@ export function palette() {
     const e = shown[i];
     if (!e) return;
     dialog!.close();
-    const target = document.querySelector(e.h);
+    const target = document.querySelector<HTMLElement>(e.h);
     if (target) {
       history.pushState(null, "", e.h);
-      target.scrollIntoView({ block: "start" });
+      // A jump, not a glide: a smooth scroll would wake every figure it passes, and their drawing
+      // would move the target while the scroll is still heading for its old position.
+      target.scrollIntoView({ block: "start", behavior: "instant" });
+      // Keyboard and screen-reader users continue from where they landed, not from the search button.
+      if (!target.hasAttribute("tabindex")) target.setAttribute("tabindex", "-1");
+      target.focus({ preventScroll: true });
     } else location.hash = e.h;
     arrive(e);
   }
 
+  // The full placeholder is cut off on a phone; a short one reads whole.
+  const long = q.placeholder;
   function show() {
     if (dialog!.open) return;
+    q.placeholder = matchMedia("(max-width: 599px)").matches ? "Search the site…" : long;
     q.value = "";
     render();
     dialog!.showModal();
@@ -137,18 +157,26 @@ export function palette() {
     const li = (ev.target as Element).closest<HTMLElement>("[data-i]");
     if (li) open(Number(li.dataset.i));
   });
+  // Only a pointer that really moved changes the selection; scrolling the list under a resting
+  // pointer must not take it away from the keyboard.
+  let px = -1;
+  let py = -1;
   list.addEventListener("mousemove", (ev) => {
+    if (ev.clientX === px && ev.clientY === py) return;
+    px = ev.clientX;
+    py = ev.clientY;
     const li = (ev.target as Element).closest<HTMLElement>("[data-i]");
     if (li && Number(li.dataset.i) !== at) move(Number(li.dataset.i));
   });
+  dialog.querySelector("[data-pal-close]")?.addEventListener("click", () => dialog.close());
   // A click on the backdrop closes it.
   dialog.addEventListener("click", (ev) => {
     if (ev.target === dialog) dialog.close();
   });
   for (const b of document.querySelectorAll<HTMLElement>("[data-search]")) b.addEventListener("click", show);
-  addEventListener("keydown", (ev) => {
-    const t = ev.target as HTMLElement;
-    const typing = t.closest("input, textarea, select, [contenteditable=true]");
+  window.addEventListener("keydown", (ev) => {
+    const t = ev.target;
+    const typing = t instanceof Element && t.closest("input, textarea, select, [contenteditable]:not([contenteditable=false])");
     if ((ev.key === "k" && (ev.metaKey || ev.ctrlKey)) || (ev.key === "/" && !typing && !ev.metaKey && !ev.ctrlKey && !ev.altKey)) {
       ev.preventDefault();
       show();

@@ -154,6 +154,10 @@ button {
 :focus:not(:focus-visible) {
   outline: none;
 }
+/* A section the search palette lands on takes focus so reading continues there, without a ring around all of it. */
+:is(section, div)[tabindex="-1"]:focus {
+  outline: none;
+}
 .sr {
   position: absolute;
   width: 1px;
