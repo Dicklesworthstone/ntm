@@ -4276,12 +4276,6 @@ func (c *Client) SendInterruptForAgentContext(ctx context.Context, target string
 	return c.RunSilentContext(ctx, "send-keys", "-t", ExactTarget(target), InterruptKeyForAgent(agentType))
 }
 
-// SendInterruptForAgentContext interrupts a pane with its agent type's interrupt key
-// (default client) while honoring ctx cancellation.
-func SendInterruptForAgentContext(ctx context.Context, target string, agentType AgentType) error {
-	return DefaultClient.SendInterruptForAgentContext(ctx, target, agentType)
-}
-
 // SendInterruptForPaneContext keeps an agent interrupt bound to the process and
 // ownership observed during target selection. Busy agents need no composer
 // readiness check, but a replacement shell or provider must not receive their

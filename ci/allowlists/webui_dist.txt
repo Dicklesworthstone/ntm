@@ -5,7 +5,6 @@
 # remain tracked pending explicit written Rule-1 authorization to delete them
 # (tracked by bd-rc-track-d-release-docs-3ho85.2). Any NEW stale buildId or any
 # surface lockstep violation fails WS0-G8 immediately.
-stale_build_id:0OzV8_Jc2dCaC8GKyqJSR	bd-rc-track-d-release-docs-3ho85.2	Historical Next.js static export buildId from non-destructive rebuild awaiting Rule-1 deletion approval
 stale_build_id:1TOLzMgBho8FZAMr1TG_j	bd-rc-track-d-release-docs-3ho85.2	Historical Next.js static export buildId awaiting Rule-1 deletion approval
 stale_build_id:6IM2DzxGcoP8MKgZlwN59	bd-rc-track-d-release-docs-3ho85.2	Historical Next.js static export buildId awaiting Rule-1 deletion approval
 stale_build_id:CznI_AsmHT0HCxoSgUhdv	bd-rc-track-d-release-docs-3ho85.2	Historical Next.js static export buildId awaiting Rule-1 deletion approval
@@ -23,8 +22,6 @@ stale_build_id:Tr07DvBOmlsFuylqCFTed	bd-rc-track-d-release-docs-3ho85.2	Historic
 stale_build_id:WxWDwrFtWG_o82E2hSk6e	bd-rc-track-d-release-docs-3ho85.2	Historical Next.js static export buildId awaiting Rule-1 deletion approval
 stale_build_id:Ylb_U7VcoWSRthfE3GYow	bd-rc-track-d-release-docs-3ho85.2	Historical Next.js static export buildId awaiting Rule-1 deletion approval
 stale_build_id:Z0jJUE3RWqaoz0GDDssz3	bd-rc-track-d-release-docs-3ho85.2	Historical Next.js static export buildId from non-destructive rebuild awaiting Rule-1 deletion approval
-stale_build_id:_KSbS_7snjOQP6Ru-Bno-	bd-rc-track-d-release-docs-3ho85.2	Historical Next.js static export buildId from non-destructive rebuild awaiting Rule-1 deletion approval
-stale_build_id:amQNXotlfXnmyuwJlIqS_	bd-rc-track-d-release-docs-3ho85.2	Historical Next.js static export buildId from non-destructive rebuild awaiting Rule-1 deletion approval
 stale_build_id:bPyRhN8dQvv52m0yF6Gwe	bd-rc-track-d-release-docs-3ho85.2	Historical Next.js static export buildId from non-destructive rebuild awaiting Rule-1 deletion approval
 stale_build_id:g9MslAk5zUUD5Y764a5ua	bd-rc-track-d-release-docs-3ho85.2	Historical Next.js static export buildId from non-destructive rebuild awaiting Rule-1 deletion approval
 stale_build_id:h0fJyJ4f58MRvjI8qsbOZ	bd-rc-track-d-release-docs-3ho85.2	Historical Next.js static export buildId awaiting Rule-1 deletion approval
