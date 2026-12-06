@@ -34,7 +34,7 @@ export const tmux: Chapter = {
   short: "Terminal",
   icon: "terminal",
   colour: "#94e2d5",
-  title: "Every agent stays *a real terminal*.",
+  title: "Every agent stays a real *terminal*.",
   thesis:
     "Watch any agent live, take over, hand it back. tmux gives every agent a real terminal you can attach to over SSH that outlives a dropped connection; NTM makes it dependable to drive.",
   sections: [
@@ -68,7 +68,7 @@ export function renderTmux() {
     section({
       id: "compare",
       eyebrow: "ADR-0002",
-      title: "What tmux gives you, *and what NTM adds*.",
+      title: "What tmux gives you, and what *NTM adds*.",
       kicker:
         "Every pane is an ordinary tmux pane: `attach`, `zoom` in, type, and hand it back to the swarm.",
       more: ["Read ADR-0002", blob("docs/adr/0002-acp-vs-tmux-control-plane.md")],
@@ -86,7 +86,7 @@ export function renderTmux() {
     section({
       id: "integrations",
       eyebrow: "Plug-ins, not prerequisites",
-      title: "Besides your agent CLIs, *only tmux is required*.",
+      title: "Besides your agent CLIs, only *tmux* is required.",
       kicker:
         "Install any of these and NTM picks it up and adds its features. Leave one out and everything else keeps working.",
       body: figure({

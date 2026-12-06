@@ -204,6 +204,24 @@ export interface DemoCalls {
       warnings?: string[];
     },
   ];
+  /**
+   * One round of handing out work: eligibility over the beads (all candidates), the planner over the eligible ones
+   * and the given panes, and the files each recommended bead would reserve.
+   */
+  handOut: [
+    {
+      beads: Bead[];
+      gated_labels?: string[];
+      held_mutexes?: Record<string, string>;
+      agents: DemoCalls["planAllocations"][0]["agents"];
+      now: Time;
+    },
+    {
+      eligibility: DemoCalls["eligibility"][1];
+      plan: DemoCalls["planAllocations"][1];
+      reservations: Record<string, DemoCalls["reservationPaths"][1]>;
+    },
+  ];
   /** The files `ntm assign` reserves for a bead, or why it refuses the bead unclaimed (ntm#336). */
   reservationPaths: [
     { title: string; description: string },
@@ -307,6 +325,7 @@ const demoFns = [
   "paneHealth",
   "eligibility",
   "planAllocations",
+  "handOut",
   "reservationPaths",
   "globOverlap",
   "globMatch",
@@ -329,6 +348,11 @@ export type EngineFn = "check" | "parse" | DemoFn;
 export type Engine = {
   check(command: string): Promise<string>;
   parse(capture: string, hint: string): Promise<string>;
+  /** The same calls, each answer paired with how long NTM's Go took on it, in milliseconds, timed in the worker around the call. */
+  timed: {
+    check(command: string): Promise<[string, number]>;
+    parse(capture: string, hint: string): Promise<[string, number]>;
+  } & { [F in DemoFn]: (input: DemoCalls[F][0]) => Promise<[DemoCalls[F][1], number]> };
 } & { [F in DemoFn]: (input: DemoCalls[F][0]) => Promise<DemoCalls[F][1]> };
 
 /** The inputs demos.json holds (engine/demos/main.go), each taken from NTM's repository when the site is built. */
@@ -381,23 +405,31 @@ let loading: Promise<Engine> | undefined;
 export function engine(): Promise<Engine> {
   loading ??= new Promise((ok, fail) => {
     const worker = new Worker(NTM_ENGINE);
-    const waiting = new Map<number, { ok: (json: string) => void; fail: (err: Error) => void }>();
+    const waiting = new Map<number, { ok: (answer: [string, number]) => void; fail: (err: Error) => void }>();
     let next = 0;
-    const call = (fn: EngineFn, args: string[]) =>
-      new Promise<string>((ok, fail) => {
+    const timed = (fn: EngineFn, args: string[]) =>
+      new Promise<[string, number]>((ok, fail) => {
         waiting.set(++next, { ok, fail });
         worker.postMessage({ id: next, fn, args });
       });
+    const call = (fn: EngineFn, args: string[]) => timed(fn, args).then(([json]) => json);
     const ready = () => {
-      const e: Record<string, unknown> = { check: (command: string) => call("check", [command]), parse: (capture: string, hint: string) => call("parse", [capture, hint]) };
-      for (const fn of demoFns) e[fn] = (input: unknown) => call(fn, [JSON.stringify(input)]).then(answer);
+      const t: Record<string, unknown> = {
+        check: (command: string) => timed("check", [command]),
+        parse: (capture: string, hint: string) => timed("parse", [capture, hint]),
+      };
+      const e: Record<string, unknown> = { check: (command: string) => call("check", [command]), parse: (capture: string, hint: string) => call("parse", [capture, hint]), timed: t };
+      for (const fn of demoFns) {
+        e[fn] = (input: unknown) => call(fn, [JSON.stringify(input)]).then(answer);
+        t[fn] = (input: unknown) => timed(fn, [JSON.stringify(input)]).then(([json, ms]) => [answer(json), ms]);
+      }
       return e as Engine;
     };
-    worker.onmessage = ({ data }: MessageEvent<{ id?: number; ready?: true; result?: string; error?: string }>) => {
+    worker.onmessage = ({ data }: MessageEvent<{ id?: number; ready?: true; result?: string; ms?: number; error?: string }>) => {
       const p = data.id === undefined ? undefined : waiting.get(data.id);
       if (p) {
         waiting.delete(data.id!);
-        if (data.error === undefined) p.ok(data.result!);
+        if (data.error === undefined) p.ok([data.result!, data.ms ?? 0]);
         else p.fail(Error(data.error));
       } else if (data.ready) ok(ready());
       else fail(Error(data.error));

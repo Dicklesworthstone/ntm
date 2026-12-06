@@ -2,9 +2,10 @@
 .arch-sec {
   position: relative;
   padding-block: clamp(4rem, 7vw, 6.4rem);
+  border-top: 1px solid var(--edge);
   background:
-    radial-gradient(48rem 26rem at 50% 30%, rgb(137 180 250 / 0.05), transparent 70%),
-    linear-gradient(180deg, transparent, rgb(0 0 0 / 0.18));
+    radial-gradient(52rem 28rem at 50% 40%, rgb(34 197 94 / 0.08), transparent 70%),
+    linear-gradient(180deg, transparent, rgb(0 0 0 / 0.2));
 }
 .arch {
   display: grid;
@@ -47,9 +48,9 @@
   display: grid;
   gap: 0.25rem;
   padding: 0.85rem 1rem;
-  border: 1px solid var(--line-2);
+  border: 1px solid var(--edge);
   border-radius: 0.8rem;
-  background: linear-gradient(180deg, rgb(255 255 255 / 0.035), rgb(255 255 255 / 0.01));
+  background: linear-gradient(180deg, rgb(74 222 128 / 0.05), transparent), var(--glass);
   transition:
     border-color 0.2s,
     transform 0.25s var(--ease),
@@ -80,14 +81,14 @@
 .arch-core {
   position: relative;
   padding: 1.1rem 1.1rem 0.9rem;
-  border: 1px solid rgb(166 227 161 / 0.34);
+  border: 1px solid rgb(74 222 128 / 0.36);
   border-radius: 1.1rem;
   background:
-    radial-gradient(22rem 14rem at 50% 0%, rgb(166 227 161 / 0.1), transparent 70%),
-    var(--raise);
+    radial-gradient(22rem 14rem at 50% 0%, rgb(74 222 128 / 0.12), transparent 70%),
+    var(--glass-2);
   box-shadow:
     0 30px 70px -30px rgb(0 0 0 / 0.9),
-    0 0 60px -18px rgb(166 227 161 / 0.22);
+    0 0 60px -18px rgb(34 197 94 / 0.3);
 }
 .arch-core > .micro {
   color: var(--green);

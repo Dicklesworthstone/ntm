@@ -11,21 +11,28 @@
   font-display: swap;
 }
 
-/* NTM's own palette: the dashboard's default theme is Catppuccin Mocha, and tmux's status line is green. */
+/* The FrankenSuite lab: a green-black field, glass panels with green-tinted edges, one vivid green.
+   NTM's own palette lives inside its terminal renders: the dashboard's default theme is Catppuccin Mocha
+   (--raise, --panel, --panel-2 and the named colours below), and tmux's status line is green. */
 :root {
   color-scheme: dark;
-  --ink: #0b0b12;
+  --ink: #020a05;
   --raise: #11111b;
   --panel: #181825;
   --panel-2: #1e1e2e;
-  --line: rgb(205 214 244 / 0.09);
-  --line-2: rgb(205 214 244 / 0.16);
-  --line-3: rgb(205 214 244 / 0.28);
-  --text: #e2e6f6;
-  --head: #f5f7ff;
-  --soft: #bac2de;
-  --muted: #a6adc8;
-  --faint: #8a90a8;
+  --glass: rgb(5 18 10 / 0.74);
+  --glass-2: rgb(7 22 13 / 0.9);
+  --edge: rgb(74 222 128 / 0.13);
+  --line: rgb(134 239 172 / 0.085);
+  --line-2: rgb(134 239 172 / 0.15);
+  --line-3: rgb(134 239 172 / 0.27);
+  --text: #e2e8f0;
+  --head: #f8fafc;
+  --soft: #b9c4cf;
+  --muted: #98a6b7;
+  --faint: #7f8d9e;
+  --lime: #4ade80;
+  --go: #22c55e;
   --green: #a6e3a1;
   --teal: #94e2d5;
   --sky: #89dceb;
@@ -37,7 +44,7 @@
   --red: #f38ba8;
   --peach: #fab387;
   --yellow: #f9e2af;
-  --accent: var(--green);
+  --accent: var(--lime);
   --ok: var(--green);
   --refuse: var(--red);
   --warn: var(--yellow);
@@ -60,7 +67,7 @@ html {
   scroll-padding-top: 5.5rem;
   -webkit-text-size-adjust: 100%;
   text-size-adjust: 100%;
-  scrollbar-color: rgb(166 173 200 / 0.35) transparent;
+  scrollbar-color: rgb(74 222 128 / 0.3) transparent;
 }
 @media (min-width: 1921px) {
   html {
@@ -144,10 +151,10 @@ button {
   display: none !important;
 }
 ::selection {
-  background: rgb(166 227 161 / 0.28);
+  background: rgb(74 222 128 / 0.3);
 }
 :focus-visible {
-  outline: 2px solid var(--green);
+  outline: 2px solid var(--accent);
   outline-offset: 3px;
   border-radius: 0.5rem;
 }
@@ -174,17 +181,18 @@ button {
 }
 
 /* ---------- Type ---------- */
+/* Headings are black-weight and declarative, each with one word in green and a full stop. */
 .d1,
 .d2,
 .d3 {
-  font-weight: 800;
+  font-weight: 900;
   text-wrap: balance;
   color: var(--head);
 }
 .d1 {
   font-size: clamp(2.9rem, 6.4vw, 6.3rem);
   line-height: 0.95;
-  letter-spacing: -0.05em;
+  letter-spacing: -0.045em;
 }
 .d1 span {
   display: inline;
@@ -192,37 +200,35 @@ button {
 .d2 {
   font-size: clamp(2.35rem, 5.2vw, 4.7rem);
   line-height: 0.98;
-  letter-spacing: -0.045em;
+  letter-spacing: -0.04em;
 }
 .d3 {
   font-size: clamp(1.8rem, 3.2vw, 2.85rem);
-  line-height: 1.05;
-  letter-spacing: -0.038em;
+  line-height: 1.04;
+  letter-spacing: -0.034em;
 }
 em.g {
   font-style: normal;
   color: var(--accent);
 }
+/* The hero's green phrase sits on a bar of the same green, as the FrankenSuite heroes underline theirs. */
 .d1 em.g {
-  /* slop-ok(S2): one focal gradient, the tmux green running into Mocha teal and sky, on the hero only. */
-  background: linear-gradient(96deg, #d2f5ce 0%, #a6e3a1 32%, #94e2d5 66%, #89dceb 100%);
-  background-clip: text;
-  -webkit-background-clip: text;
-  color: transparent;
-  padding-bottom: 0.09em;
-  margin-bottom: -0.09em;
+  padding-bottom: 0.02em;
+  background: linear-gradient(rgb(34 197 94 / 0.55), rgb(34 197 94 / 0.55)) 0 92% / 100% 0.075em no-repeat;
   box-decoration-break: clone;
   -webkit-box-decoration-break: clone;
 }
 .lede {
   font-size: clamp(1.06rem, 1.4vw, 1.25rem);
+  font-weight: 450;
   line-height: 1.62;
   color: var(--soft);
   text-wrap: pretty;
 }
+/* Micro-labels: the instrument-panel readouts that eyebrows, stats and status lines share. */
 .micro {
-  font: 500 0.6875rem/1.4 var(--mono);
-  letter-spacing: 0.14em;
+  font: 800 0.66rem/1.4 var(--sans);
+  letter-spacing: 0.26em;
   text-transform: uppercase;
   color: var(--muted);
 }
@@ -231,15 +237,15 @@ em.g {
   font-variant-numeric: tabular-nums;
 }
 .txt {
-  color: var(--sky);
+  color: #86efac;
   text-decoration: underline;
-  text-decoration-color: rgb(137 220 235 / 0.35);
+  text-decoration-color: rgb(134 239 172 / 0.35);
   text-underline-offset: 0.22em;
   text-decoration-thickness: 1px;
   transition: text-decoration-color 0.2s;
 }
 .txt:hover {
-  text-decoration-color: var(--sky);
+  text-decoration-color: #86efac;
 }
 code {
   font-family: var(--mono);
@@ -253,7 +259,7 @@ td code,
 dd code {
   padding: 0.06em 0.36em;
   border-radius: 0.35rem;
-  background: rgb(205 214 244 / 0.07);
+  background: rgb(134 239 172 / 0.075);
   color: var(--head);
   white-space: nowrap;
 }
@@ -277,7 +283,7 @@ dd code {
   border: 1px solid var(--line-2);
   background: rgb(255 255 255 / 0.03);
   color: var(--head);
-  font-weight: 700;
+  font-weight: 800;
   font-size: 0.95rem;
   letter-spacing: -0.01em;
   white-space: nowrap;
@@ -298,16 +304,26 @@ dd code {
   transform: translateY(-1px);
 }
 .btn.go {
-  background: var(--green);
-  border-color: var(--green);
-  color: #0c1a0b;
+  background: var(--go);
+  border-color: var(--go);
+  color: #02130a;
   box-shadow:
-    0 0 0 1px rgb(255 255 255 / 0.1) inset,
-    0 10px 40px -10px rgb(166 227 161 / 0.45);
+    0 0 0 1px rgb(255 255 255 / 0.12) inset,
+    0 0 30px rgb(34 197 94 / 0.22);
 }
 .btn.go:hover {
-  background: #bdeeb8;
-  border-color: #bdeeb8;
+  background: var(--lime);
+  border-color: var(--lime);
+}
+/* The big calls to action: black-weight capitals, as the FrankenSuite heroes set theirs. */
+.btn.xl {
+  min-height: 3.75rem;
+  padding: 0.9rem 1.7rem;
+  border-radius: 1.05rem;
+  font-size: 0.98rem;
+  font-weight: 900;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
 }
 .btn.ghost {
   background: none;
@@ -331,20 +347,32 @@ dd code {
   pointer-events: none;
 }
 
+/* An eyebrow: a short rule, then a micro-label in green. */
 .kick {
   display: flex;
   align-items: center;
   gap: 0.7rem;
   margin-bottom: 1.2rem;
-  font: 500 0.72rem/1.4 var(--mono);
-  letter-spacing: 0.14em;
+  font: 800 0.68rem/1.4 var(--sans);
+  letter-spacing: 0.28em;
   text-transform: uppercase;
-  color: var(--soft);
+  color: var(--accent);
+}
+.kick::before {
+  content: "";
+  flex: none;
+  width: 2rem;
+  height: 1px;
+  background: currentColor;
+  opacity: 0.6;
 }
 .kick svg {
   width: 1.05rem;
   height: 1.05rem;
   color: var(--chapter);
+}
+.kick > .joint {
+  display: none;
 }
 .cta {
   display: flex;
@@ -359,8 +387,8 @@ dd code {
   left: 0.6rem;
   padding: 0.6rem 1rem;
   border-radius: 0.8rem;
-  background: var(--green);
-  color: #0c1a0b;
+  background: var(--go);
+  color: #02130a;
   font-weight: 700;
   transform: translateY(-5rem);
 }
@@ -381,8 +409,8 @@ dd code {
 }
 .scrolled .top,
 .solid .top {
-  background: rgb(11 11 18 / 0.92);
-  border-color: var(--line);
+  background: rgb(2 10 5 / 0.86);
+  border-color: var(--edge);
   backdrop-filter: blur(16px) saturate(1.3);
   -webkit-backdrop-filter: blur(16px) saturate(1.3);
 }
@@ -424,7 +452,7 @@ dd code {
   opacity: 0.75;
 }
 .mark .status {
-  stroke: var(--green);
+  stroke: var(--lime);
   stroke-width: 2.6;
   stroke-linecap: round;
 }
@@ -471,13 +499,27 @@ dd code {
     color 0.2s,
     background-color 0.2s;
 }
+.chapters a {
+  position: relative;
+}
 .chapters a:hover {
   color: var(--head);
-  background: rgb(255 255 255 / 0.04);
+  background: rgb(74 222 128 / 0.05);
 }
 .chapters a[aria-current] {
   color: var(--head);
-  background: rgb(255 255 255 / 0.065);
+  background: rgb(74 222 128 / 0.08);
+}
+/* The chapter being read is underlined in green. */
+.chapters a[aria-current]::after {
+  content: "";
+  position: absolute;
+  left: 0.7rem;
+  right: 0.7rem;
+  bottom: 0.15rem;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--accent);
 }
 .joint {
   position: relative;
@@ -539,7 +581,7 @@ kbd {
   height: 100%;
   transform-origin: left;
   transform: scaleX(0);
-  background: linear-gradient(90deg, var(--green), var(--teal) 60%, var(--sky));
+  background: linear-gradient(90deg, var(--go), var(--lime));
 }
 /* The bar is scrollY / (scrollHeight - innerHeight), drawn by the compositor from the scroll itself, so it
    stays exact while scripts run. A page that cannot scroll has no timeline and keeps scaleX(0). site.js
@@ -569,17 +611,20 @@ kbd {
     display: none;
   }
 }
-.menu {
+/* ---------- Tab bar ---------- */
+/* Nine chapters fit the header from 1180px. Below that a tab bar at the bottom of the screen holds the most
+   used ones within reach of a thumb, and its last tab opens a sheet with all of them. It is a fixed layer
+   with no backdrop filter, so scrolling never has to redraw what is behind it. */
+.tabbar {
   display: none;
 }
-/* Nine chapters fit the bar from 1180px; below that the menu holds them. */
 @media (max-width: 1179px) {
   .chapters {
     display: none;
   }
   .scrolled .top,
   .solid .top {
-    background: #0d0d15;
+    background: #03100a;
     backdrop-filter: none;
     -webkit-backdrop-filter: none;
   }
@@ -593,55 +638,93 @@ kbd {
   .tools .inst {
     display: inline-flex;
   }
-  .menu {
-    display: block;
-  }
-  .menu summary {
+  .tabbar {
+    position: fixed;
+    z-index: 85;
+    left: 0;
+    right: 0;
+    bottom: calc(0.55rem + env(safe-area-inset-bottom));
     display: grid;
-    place-items: center;
-    width: 2.75rem;
-    height: 2.75rem;
-    margin-right: -0.6rem;
-    border-radius: 0.85rem;
-    color: var(--head);
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(0, 1fr);
+    width: min(34rem, calc(100% - 1.1rem));
+    margin-inline: auto;
+    padding: 0.3rem;
+    border: 1px solid var(--edge);
+    border-radius: 1.35rem;
+    background: rgb(4 16 9 / 0.97);
+    box-shadow:
+      0 18px 40px -12px rgb(0 0 0 / 0.9),
+      inset 0 1px 0 rgb(255 255 255 / 0.05);
+  }
+  .tabbar > a,
+  .tabbar summary {
+    display: grid;
+    justify-items: center;
+    align-content: center;
+    gap: 0.3rem;
+    min-height: 3.2rem;
+    padding: 0.35rem 0.15rem;
+    border-radius: 1.05rem;
+    font: 800 0.56rem/1 var(--sans);
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--muted);
+    white-space: nowrap;
     cursor: pointer;
     list-style: none;
   }
-  .menu summary::-webkit-details-marker {
+  .tabbar summary::-webkit-details-marker {
     display: none;
   }
-  .menu summary svg {
-    width: 1.5rem;
-    height: 1.5rem;
+  .tabbar svg {
+    width: 1.25rem;
+    height: 1.25rem;
   }
-  .menu nav {
+  .tabbar > a[aria-current],
+  .tabbar .menu[open] summary {
+    color: var(--head);
+    background: rgb(74 222 128 / 0.11);
+  }
+  .tabbar > a[aria-current] svg,
+  .tabbar .menu[open] summary svg {
+    color: var(--accent);
+  }
+  .tabbar .menu nav {
     position: absolute;
-    inset: 100% 0 auto;
+    left: 0;
+    right: 0;
+    bottom: calc(100% + 0.5rem);
     display: grid;
-    max-height: calc(100svh - 4rem);
-    padding: 0.4rem var(--gutter) 1.2rem;
+    max-height: min(70svh, 36rem);
+    padding: 0.5rem 1rem 1rem;
     overflow: auto;
     overscroll-behavior: contain;
-    border-bottom: 1px solid var(--line-2);
-    background: #0d0d15;
-    box-shadow: 0 40px 60px -20px rgb(0 0 0 / 0.8);
+    border: 1px solid var(--edge);
+    border-radius: 1.35rem;
+    background: rgb(4 16 9 / 0.985);
+    box-shadow: 0 -30px 60px -20px rgb(0 0 0 / 0.85);
   }
-  .top:has(.menu[open]) {
-    background: #0d0d15;
-  }
-  .menu nav a:not(.btn) {
+  .tabbar .menu nav a:not(.btn) {
     display: flex;
     align-items: center;
     gap: 0.9rem;
-    min-height: 3.1rem;
+    min-height: 3rem;
     border-bottom: 1px solid var(--line);
-    font-size: 1.06rem;
-    font-weight: 600;
+    font-size: 1.02rem;
+    font-weight: 650;
     letter-spacing: -0.015em;
     color: var(--text);
   }
-  .menu nav .btn {
-    margin-top: 1.1rem;
+  .tabbar .menu nav a[aria-current] {
+    color: var(--accent);
+  }
+  .tabbar .menu nav .btn {
+    margin-top: 1rem;
+  }
+  /* Room under the last of the page for the bar to sit over. */
+  footer.end {
+    padding-bottom: calc(6rem + env(safe-area-inset-bottom));
   }
 }
 @media (max-width: 599px) {
@@ -680,16 +763,18 @@ kbd {
 }
 /* ---------- Footer ---------- */
 footer.end {
-  border-top: 1px solid var(--line);
-  padding: 2rem 0 2.4rem;
+  border-top: 1px solid var(--edge);
+  padding: 2.2rem 0 2.4rem;
+  background: linear-gradient(180deg, rgb(5 18 10 / 0.6), transparent 70%);
   color: var(--faint);
   font-size: 0.84rem;
 }
-.end .wrap {
+.end-row {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 0.7rem 1.6rem;
+  margin-top: 1.6rem;
 }
 .end a:hover {
   color: var(--head);
@@ -697,8 +782,61 @@ footer.end {
 .end .brand {
   font-size: 0.9rem;
 }
-.end .wrap > span {
+.end-row > span {
   margin-right: auto;
+}
+/* tmux's status line: a green bar with the session on the left and the numbers on the right. */
+.statusline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem 1.4rem;
+  padding: 0.45rem 0.85rem;
+  border-radius: 0.6rem;
+  background: var(--green);
+  color: #11111b;
+  font: 600 0.74rem/1.35 var(--mono);
+}
+.statusline b {
+  font-weight: 800;
+}
+.statusline a {
+  color: inherit;
+  text-decoration: underline;
+  text-decoration-color: rgb(17 17 27 / 0.35);
+  text-underline-offset: 0.2em;
+}
+.statusline a:hover {
+  color: inherit;
+  text-decoration-color: currentColor;
+}
+.statusline code {
+  font-size: 1em;
+}
+.sl-build {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+.sl-build i {
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 50%;
+  background: #11111b;
+  box-shadow: 0 0 0 3px rgb(17 17 27 / 0.18);
+}
+.sl-nums {
+  margin-left: auto;
+}
+.sl-nums i {
+  margin-inline: 0.55rem;
+  font-style: normal;
+  opacity: 0.55;
+}
+@media (max-width: 759px) {
+  .sl-nums {
+    margin-left: 0;
+  }
 }
 /* A word of a command never splits at its own hyphens (see src/words.ts). */
 code .w {

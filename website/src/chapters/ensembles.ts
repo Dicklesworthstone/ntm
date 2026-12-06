@@ -14,8 +14,8 @@ export const ensembles: Chapter = {
   short: "Ensembles",
   icon: "modes",
   colour: "#f5c2e7",
-  title: "Ask a hard question *several ways at once*.",
-  thesis: `\`ntm ensemble\` gives one question to several agents, each told to reason a different way, then merges what they find and can file the findings as Beads tasks.`,
+  title: "Ask a hard question several ways *at once*.",
+  thesis: `\`ntm ensemble\` gives one question to several agents, each told to reason a different way, then merges what they find and can file the findings as [[Beads]] tasks.`,
   sections: [["modes", "The mode catalog"]],
   blurb: `ntm ensemble puts one question to several agents, each in a different reasoning mode, and merges their findings. ${nModes} modes, ${nPresets} built-in ensembles.`,
   facts: [
@@ -35,7 +35,7 @@ export function renderEnsembles() {
     section({
       id: "modes",
       eyebrow: "ntm ensemble",
-      title: `${spell(nModes, true)} reasoning modes, *${spell(nPresets)} built-in ensembles*.`,
+      title: `${spell(nModes, true)} reasoning modes, ${spell(nPresets)} built-in *ensembles*.`,
       kicker: `Every square is a mode; brighter squares are the core tier. Pick an ensemble to light the modes it uses and see how it merges their answers.`,
       more: ["Read ensembles.go", blob("internal/ensemble/ensembles.go")],
       body: figure({
@@ -43,7 +43,7 @@ export function renderEnsembles() {
         todo: "Pick an ensemble, or point at a mode",
         kind: "source",
         source: ["ensemble"],
-        room: [1220, 720, 520],
+        room: [1220, 720, 675],
         body: `<div class="ens">
 <div class="ens-presets" role="group" aria-label="Built-in ensembles">${presets.map((p, i) => `<button type="button" class="tag" data-p="${i}" aria-pressed="${i === 0}">${escape(p.d)}</button>`).join("")}</div>
 <div class="ens-grid" data-grid role="group" aria-label="The ${nModes} reasoning modes; arrow keys move between them">${facts.modes.categories

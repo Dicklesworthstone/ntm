@@ -9,7 +9,7 @@ export const protect: Chapter = {
   short: "Protect",
   icon: "shield",
   colour: "#f38ba8",
-  title: "Destructive commands *stop at the hook*.",
+  title: "Destructive commands stop at the *hook*.",
   thesis:
     "Every Claude Code agent NTM launches checks each shell command against NTM’s policy before it runs, even under `--dangerously-skip-permissions`, and a `git reset --hard` hidden in `$(…)` is caught like the plain one.",
   sections: [
@@ -50,29 +50,32 @@ export function renderProtect() {
     section({
       id: "policy",
       eyebrow: "ntm safety check",
-      title: "Type what an agent might run. *NTM’s policy decides here.*",
-      kicker:
-        "NTM’s own `internal/policy` package and default rules, compiled to WebAssembly and running in this tab: the check `ntm safety check` and the Claude Code hook both run. Try hiding a dangerous command behind a safe one.",
+      title: "Type what an agent might run. NTM’s *policy* decides here.",
+      guide: {
+        see: "NTM’s own `internal/policy` package and default rules, compiled to WebAssembly and running in this tab: the check `ntm safety check` and the Claude Code hook both run.",
+        try: "Pick an example, or type your own. Try hiding a dangerous command behind a safe one.",
+        why: "Blocked commands stop with a reason before they reach the shell; risky ones need approval first.",
+      },
       more: ["Read policy.go", blob("internal/policy/policy.go")],
       body: figure({
         name: "policy",
         todo: "Pick an example or type your own command",
         kind: "live",
         source: ["policy"],
-        room: [1140, 720, 600],
+        room: [1140, 720, 740],
         body: `<div class="policy">
 <div class="presets" role="group" aria-label="Example commands">${presets.policy.map((p, i) => `<button type="button" class="tag" data-i="${i}" aria-pressed="${i === 1}">${escape(p.label)}</button>`).join("")}</div>
 <label class="cmd-input"><span class="prompt" aria-hidden="true">$</span><input type="text" spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="Shell command" value="${escape(first.command)}" data-cmd></label>
 <div class="policy-out" aria-live="polite"><p class="verdict-big ${ACTION[first.action]![0]}" data-verdict>${ACTION[first.action]![1]}</p><p class="verdict-reason" data-reason>${escape(first.reason ?? "No rule matched, so the command runs.")}</p><p class="engine-line" data-engine>Verdict from NTM’s own policy, internal/policy</p></div>
 <div class="rules"><div><p class="micro">Blocked by default</p><ul class="rule-list block">${list(blocked)}</ul></div><div><p class="micro">Need approval</p><ul class="rule-list approve">${list(approve)}</ul></div><div><p class="micro">Explicitly allowed</p><ul class="rule-list allow">${list(allowed)}</ul></div></div>
 </div>${embed("verdicts", facts.policy.verdicts)}`,
-        note: "Tune the rules per user or project with `ntm policy edit`. Turn on dcg and NTM also vets the command lines in every prompt it sends to Codex, Gemini and the rest.",
+        note: "Tune the rules per user or project with `ntm policy edit`. Turn on [[dcg]] and NTM also vets the command lines in every prompt it sends to Codex, Gemini and the rest.",
       }),
     }) +
     section({
       id: "approvals",
       eyebrow: "ntm approve",
-      title: "Some actions need *a second person*.",
+      title: "Some actions need a *second person*.",
       kicker:
         "Force-releasing another agent’s reservation files an approval request instead of running. Someone else must grant it, and the approval is spent on exactly one run.",
       body: `<ol class="flow reveal">${FLOW.map(

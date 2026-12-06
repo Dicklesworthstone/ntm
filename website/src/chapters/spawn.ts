@@ -10,9 +10,9 @@ export const spawn: Chapter = {
   short: "Spawn",
   icon: "panes",
   colour: "#a6e3a1",
-  title: "One command starts *the whole swarm*.",
+  title: "One command starts the whole *swarm*.",
   thesis:
-    "`ntm spawn payments --cc=3 --cod=2 --omp=1` opens a tmux session with one titled pane per agent (`payments__cc_1`, `payments__cod_2`), each launched with its own model, persona and Agent Mail name. Grow it later with `ntm add`, or give every agent its own git worktree with `--worktrees`.",
+    "`ntm spawn payments --cc=3 --cod=2 --omp=1` opens a tmux session with one titled pane per agent (`payments__cc_1`, `payments__cod_2`), each launched with its own model, persona and [[Agent Mail]] name. Grow it later with `ntm add`, or give every agent its own git worktree with `--worktrees`.",
   sections: [
     ["harnesses", "Twelve agent CLIs"],
     ["stagger", "Staggered prompts"],
@@ -70,9 +70,12 @@ export function renderSpawn() {
     section({
       id: "stagger",
       eyebrow: "Thundering herd",
-      title: "Agents that start together *shouldn’t chase one task*.",
-      kicker:
-        "Five agents told “pick the best ready task” at once all pick the same one. `--stagger-mode=fixed` spaces their first prompts so each claims its own; `smart` paces them from learned rate-limit timing.",
+      title: "Agents that start together shouldn’t chase *one task*.",
+      guide: {
+        see: "One lane per agent: when each gets its first prompt, and which ready task it claims.",
+        try: "Switch to “No stagger”: five agents told “pick the best ready task” at once all go for the same one.",
+        why: "`--stagger-mode=fixed` spaces their first prompts so each claims its own; `smart` paces them from learned rate-limit timing.",
+      },
       more: ["Spawn options in the README", blob("README.md#staggered-prompts-thundering-herd-prevention")],
       layout: "split",
       body: figure({
@@ -80,7 +83,7 @@ export function renderSpawn() {
         todo: "Change the spacing and watch who gets which task",
         kind: "example",
         source: ["spawn"],
-        room: [530, 540, 550],
+        room: [530, 540, 560],
         body: `<div class="controls"><div class="full">${seg("mode", "Stagger mode", [["fixed", "--stagger-mode=fixed"], ["none", "No stagger"]], "fixed")}</div>${range("delay", "Delay between prompts", 15, 180, 15, 90, "90 s")}${range("agents", "Agents", 2, 8, 1, 5, "5")}</div>
 <svg class="chart stagger-art" viewBox="0 0 640 ${chartHeight(5)}" role="img" aria-label="A timeline with one lane per agent, showing when each agent receives its prompt and which task it claims."></svg>
 <p class="verdict-line" data-verdict aria-live="polite"></p>`,

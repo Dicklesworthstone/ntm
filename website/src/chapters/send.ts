@@ -9,7 +9,7 @@ export const send: Chapter = {
   short: "Send",
   icon: "send",
   colour: "#89b4fa",
-  title: "A prompt is sent when *the agent has it*.",
+  title: "A prompt is sent when the agent *has it*.",
   thesis:
     "`tmux send-keys` types and returns; it can’t tell if the agent was ready, if a menu ate the Enter, or if the pane now runs something else. NTM checks all three before it reports a delivery.",
   sections: [
@@ -42,7 +42,7 @@ export function renderSend() {
     section({
       id: "delivery",
       eyebrow: "ntm send",
-      title: "Seven steps between *your prompt and Enter*.",
+      title: "Seven steps between your prompt and *Enter*.",
       kicker:
         "Pick an agent and a prompt, then break something. Every step follows the send path that `ntm send`, `--robot-send` and the REST API share.",
       more: ["Read the send path", blob("internal/tmux/session.go")],
@@ -51,7 +51,7 @@ export function renderSend() {
         todo: "Choose an agent and a prompt, then add trouble",
         kind: "example",
         source: ["send", "dispatch"],
-        room: [1520, 1070, 780],
+        room: [1520, 1070, 890],
         body: `<div class="delivery">
 <div class="delivery-in">
 <div class="field"><span>Agent</span>${seg("agent", "Agent", [["cc", "Claude Code"], ["cod", "Codex"], ["grok", "Grok Build"], ["oc", "OpenCode"], ["omp", "Oh My Pi"]], "cc")}</div>
@@ -67,9 +67,12 @@ export function renderSend() {
     section({
       id: "receipts",
       eyebrow: "Idempotent sends",
-      title: "Retry a send *without sending twice*.",
-      kicker:
-        "Agents retry when a call times out. With `--op-id`, NTM records the send in SQLite before touching a pane; a retry gets the recorded outcome back and types nothing, and a different message under the same id is refused.",
+      title: "Retry a send without sending *twice*.",
+      guide: {
+        see: "A send with `--op-id`, recorded in SQLite before NTM touches a pane, and what each request after it gets back.",
+        try: "Send, retry the same request, then send a new message under the same id.",
+        why: "Agents retry when a call times out. A retry gets the recorded outcome back and types nothing; a different message under the same id is refused.",
+      },
       more: ["Read send_idempotency.go", blob("internal/robot/send_idempotency.go")],
       layout: "split",
       body: figure({
@@ -77,7 +80,7 @@ export function renderSend() {
         todo: "Send, then retry the way a flaky client would",
         kind: "example",
         source: ["idempotency"],
-        room: [500, 400, 410],
+        room: [505, 400, 410],
         body: `<div class="presets" role="group" aria-label="Requests">
 <button type="button" class="preset" data-op="send">Send with --op-id=deploy-42</button>
 <button type="button" class="preset" data-op="retry">Retry the same request</button>

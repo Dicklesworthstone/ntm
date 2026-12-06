@@ -57,14 +57,26 @@ const month = (iso: string) => new Date(`${iso}T12:00:00Z`).toLocaleDateString("
 const copyButton = (text: string, label: string) =>
   `<button type="button" class="copy" data-copy="${escape(text)}" aria-label="${escape(label)}">${icon("copy")}<span>Copy</span></button>`;
 
+/** Where "Try it live" goes: the live console under the hero once the page has one, else the pane parser, which runs NTM's own Go code in the page. */
+const liveHref = () => (theater().includes('id="live"') ? "#live" : "#parser");
+
+/** What NTM does, a chip per chapter, each a link into it. */
+const points = () =>
+  `<ul class="hero-points" aria-label="What NTM does">${HERO_POINTS.map(([c, v]) => `<li style="--chapter:${c.colour}"><a href="#${c.id}">${icon(c.icon)}<b>${c.short}</b><span>${v}</span></a></li>`).join("")}</ul>`;
+
+/** The release record: how many releases, over how long, and a bar per month. */
+const ship = () => `<div class="ship"><div class="ship-head"><p class="ship-n"><b>${releaseCount}</b> releases</p><p class="ship-sub">in ${cadence.length} months, across ${grouped(history.commits)} commits. v${escape(version)} is current.</p><a class="more" href="${blob("CHANGELOG.md")}">Read the changelog${icon("right")}</a></div>
+<ol class="ship-bars" aria-label="Releases per month">${cadence
+  .map(([m, n], i) => `<li style="--h:${(n / cadenceMax) * 100}%"${i === cadence.length - 1 ? ' class="now"' : ""}><b>${n}</b><i aria-hidden="true"></i><span><abbr title="${escape(month(`${m}-15`))}">${escape(monthShort(m))}</abbr>${m.endsWith("-01") || i === 0 ? `<small>${m.slice(0, 4)}</small>` : ""}</span></li>`)
+  .join("")}</ol></div>`;
+
 const hero = () => `
 <section class="hero" aria-labelledby="hero-title" id="fig-swarm" data-fig="swarm">
 <div class="hero-grid wrap">
-<div class="hero-copy"><p class="pill"><span class="joint on" aria-hidden="true"></span>Open source<i></i>v${escape(version)}<i></i>Linux and macOS</p>
-<h1 class="d1" id="hero-title"><span>Run a swarm</span> <span>of coding agents</span> <span><em class="g">in tmux</em>.</span></h1>
-<p class="lede">Claude Code, Codex, Grok Build and nine more coding agents, working as one team in tmux. NTM reads every pane and hands each idle agent its next task.</p>
-<ul class="hero-points" aria-label="What NTM does">${HERO_POINTS.map(([c, v]) => `<li style="--chapter:${c.colour}"><a href="#${c.id}"><b>${c.short}</b><span>${v}</span></a></li>`).join("")}</ul>
-<div class="cta"><a class="btn go" href="#spawn">See how it works${icon("down")}</a><a class="btn" href="${repo}">${icon("star")}Star on GitHub</a></div>
+<div class="hero-head"><p class="pill"><span class="joint on" aria-hidden="true"></span>Open source<i></i>v${escape(version)}<i></i>Linux and macOS</p>
+<h1 class="d1" id="hero-title"><span>Run a swarm of coding agents</span> <span><em class="g">in tmux</em>.</span></h1></div>
+<div class="hero-copy"><p class="lede">Claude Code, Codex, Grok Build and nine more coding agents, working as one team in tmux. NTM reads every pane and hands each idle agent its next task.</p>
+<div class="cta"><a class="btn go xl" href="${liveHref()}">${icon("play")}Try it live</a><a class="btn xl" href="${repo}">${icon("star")}Star on GitHub</a></div>
 <div class="oneliner"><code><span class="c">$</span> curl -fsSL …/install.sh | bash -s -- --easy-mode</code>${copyButton(install, "Copy the install command")}</div></div>
 <div class="stage"><div class="screen" aria-label="An NTM session demo: a tmux window split into one pane per agent, each titled with its type, number and Agent Mail name, and a status line underneath.">${swarmFallback()}</div>
 <div class="feed" aria-hidden="true"><p class="feed-head"><span class="joint on"></span>Activity<small>ntm --robot-events</small></p><ol data-feed>${feedHtml(first)}</ol></div>
@@ -79,7 +91,7 @@ const hero = () => `
 </div>
 <p class="console-note"><span class="tagged example">Interactive demo</span> Change the mix and the window re-tiles. Each idle agent is handed the next ready task. Pane titles, Agent Mail names, states and the <code>--robot-terse</code> line are NTM’s own formats.</p></div>
 </section>
-<div class="wrap"><ul class="stats">${stats()
+<div class="wrap proof">${points()}${ship()}<ul class="stats" aria-label="NTM in numbers">${stats()
   .map(([n, label, note, to]) => `<li><a href="${to}"><b>${n}</b><strong>${label}</strong><span>${note}</span></a></li>`)
   .join("")}</ul></div>${theater()}${arch()}`;
 
@@ -95,7 +107,7 @@ const stats = (): [string, string, string, string][] => [
 const close = () => `
 <section class="libcta" id="install" aria-labelledby="install-title"><div class="lattice" aria-hidden="true"></div><div class="wrap"><div class="reveal">
 <p class="kick"><span class="joint on" aria-hidden="true"></span>Install</p>
-<h2 class="d2" id="install-title">${title("Install it and *start a swarm*.")}</h2>
+<h2 class="d2" id="install-title">${title("Install it and start a *swarm*.")}</h2>
 <p class="lede">One required dependency: tmux, plus the agent CLIs you run. ${escape(facts.harnesses.length === 12 ? "All twelve" : `All ${facts.harnesses.length}`)} harnesses are built in, and Beads, bv, Agent Mail, CASS and ${spell(TOOLS.length - 4)} more tools add features when they’re installed. <code>ntm deps -v</code> shows what NTM found.</p>
 <div class="installs">
 <div class="install-main"><p class="micro">Install script (Linux, macOS)</p><div class="cmdline big"><code>${words(escape(install))}</code>${copyButton(install, "Copy the install command")}</div></div>
@@ -118,10 +130,6 @@ ntm send payments --cc "Map the auth layer and propose a refactor plan."
 <span class="c"># What an agent would call instead</span>
 ntm --robot-snapshot</code></pre>
 <div class="cta"><a class="btn go" href="${repo}">${icon("star")}Star on GitHub</a><a class="btn" href="${readmeUrl}">Read the README${icon("right")}</a><a class="btn" href="${repo}/releases">Releases${icon("out")}</a></div>
-<div class="ship reveal"><div class="ship-head"><p class="ship-n"><b>${releaseCount}</b> releases</p><p class="ship-sub">in ${cadence.length} months, across ${grouped(history.commits)} commits. v${escape(version)} is current.</p><a class="more" href="${blob("CHANGELOG.md")}">Read the changelog${icon("right")}</a></div>
-<ol class="ship-bars" aria-label="Releases per month">${cadence
-  .map(([m, n], i) => `<li style="--h:${(n / cadenceMax) * 100}%"${i === cadence.length - 1 ? ' class="now"' : ""}><b>${n}</b><i aria-hidden="true"></i><span><abbr title="${escape(month(`${m}-15`))}">${escape(monthShort(m))}</abbr>${m.endsWith("-01") || i === 0 ? `<small>${m.slice(0, 4)}</small>` : ""}</span></li>`)
-  .join("")}</ol></div>
 <p class="fine">Every number on this page is computed from NTM’s source at commit <a class="txt" href="${repo}/commit/${history.commit}"><code>${escape(history.commit)}</code></a> (${escape(history.date)}), when this page was built.</p>
 </div></div></section>`;
 

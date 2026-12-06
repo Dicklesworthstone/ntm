@@ -10,7 +10,7 @@ export const watch: Chapter = {
   short: "Watch",
   icon: "eye",
   colour: "#89dceb",
-  title: "NTM reads each pane *the way you would*.",
+  title: "NTM reads each pane the way *you would*.",
   thesis:
     "NTM reads every agent’s screen the way you would: a spinner means working, a quiet composer means idle, a quota notice means rate limited. Assignment, restarts and rotation act on what it reads.",
   sections: [
@@ -41,7 +41,7 @@ const parserFigure = () => {
     todo: "Pick a screen, then edit it and watch the reading change",
     kind: "live",
     source: ["parser", "fixtures"],
-    room: [840, 780, 475],
+    room: [845, 780, 540],
     body: `<div class="parser">
 <div class="parser-in"><label class="field"><span>Screen</span><select data-fixture>${options}</select></label>
 <label class="field grow"><span>Pane capture <small data-file>${escape(first.file)}</small></span><textarea class="capture" spellcheck="false" autocomplete="off" autocapitalize="off" rows="14" data-capture>${escape(first.capture)}</textarea></label></div>
@@ -75,16 +75,19 @@ export function renderWatch() {
     section({
       id: "parser",
       eyebrow: "The parser",
-      title: "Paste a screen and *see what NTM decides*.",
-      kicker:
-        "This is NTM’s own `internal/agent` parser, compiled to WebAssembly and running in this tab. Delete the spinner line and a working agent goes idle; type “You’ve hit your limit” and it is rate limited.",
+      title: "Paste a screen and see what NTM *decides*.",
+      guide: {
+        see: "NTM’s own `internal/agent` parser, compiled to WebAssembly and running in this tab, reading pane captures from its test suite.",
+        try: "Delete the spinner line and a working agent goes idle; type “You’ve hit your limit” and it is rate limited.",
+        why: "What it reads decides whether NTM may type into the pane, restart it, rotate it or hand it new work.",
+      },
       more: ["Read parser.go", blob("internal/agent/parser.go")],
       body: parserFigure(),
     }) +
     section({
       id: "dashboard",
       eyebrow: "Operator views",
-      title: "A dashboard to watch, *a palette to steer*.",
+      title: "A dashboard to watch, a palette to *steer*.",
       kicker:
         "`ntm dashboard` shows every pane, its context, the ready work, alerts and locks on one screen. `ntm palette` sends a saved prompt to all agents, one type or chosen panes with a single key, and `ntm web` serves the same view in a browser.",
       more: ["The palette's prompt file", blob("command_palette.md")],

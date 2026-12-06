@@ -82,6 +82,22 @@ if (bar && !CSS.supports("(animation-timeline: scroll(root)) and (animation-dura
   fill();
 }
 
+// A defined word's definition opens above it (home.css). As a reader points at one or moves to it, the
+// definition is placed so that all of it is on the screen. This reads where that one word is, when the
+// reader reaches it; never while the page scrolls.
+function fit(event) {
+  const word = event.target.closest?.(".term");
+  if (!word) return;
+  const def = $(".def", word);
+  const at = word.getBoundingClientRect().left;
+  const room = document.documentElement.clientWidth;
+  const wide = Math.min(19 * 16, room - 32);
+  const left = Math.max(12, Math.min(at, room - 12 - wide));
+  def.style.left = `${Math.round(left - at)}px`;
+}
+addEventListener("pointerover", fit, { passive: true });
+addEventListener("focusin", fit);
+
 const menu = $(".menu");
 if (menu) {
   addEventListener("click", (event) => {

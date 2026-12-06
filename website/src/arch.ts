@@ -32,7 +32,7 @@ export function arch() {
   const n = facts.robot.commands.length;
   return `<section class="arch-sec" id="how" aria-labelledby="how-title"><div class="wrap">
 <div class="sec-head wide reveal"><div><p class="kick small"><span class="joint on" aria-hidden="true"></span>How it fits together</p>
-<h2 class="d3" id="how-title">${title("NTM sits between *you and the panes*.")}</h2>
+<h2 class="d3" id="how-title">${title("NTM sits between you and the *panes*.")}</h2>
 <p class="kicker">It drives each agent the way you would, by reading its screen and typing into its pane, and writes what it decides to local stores that scripts, agents and later runs can read.</p></div></div>
 <div class="arch reveal">
 <div class="arch-col a-drivers"><p class="micro">Who drives it</p>

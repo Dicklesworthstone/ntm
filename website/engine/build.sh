@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
 # Builds what the site takes from NTM's Go code:
-#   dist/ntm.wasm         NTM's own packages, compiled for the browser (wasm/main.go, wasm/api.go)
+#   dist/ntm.wasm         NTM's own packages behind ./api, compiled for the browser (./wasm)
 #   dist/wasm_exec.js     the Go toolchain's loader for it
 #   ../src/generated/facts.json   registries and verdicts, from ./facts run natively
 #   ../src/generated/demos.json   the demos' inputs, taken from the repo by ./demos run natively
+#   ../src/generated/theater.json the live console's samples and NTM's answers to them,
+#                                 from ./theater running ./api natively: the same code
+#                                 the browser runs, so the page can print them before
+#                                 the engine has started
 #
-# The browser build needs no change to NTM's sources. It goes through an overlay
+# Neither build changes NTM's sources. Both go through an overlay
 # (go build -overlay) generated here into dist/overlay, of five kinds:
 #  - retag:  a file that touches processes, FIFOs or file locks, which a browser
 #            lacks, kept for its own platforms by changing only its //go:build
@@ -16,8 +20,8 @@
 #            any of them;
 #  - drop:   internal/sqliteutil without its blank import of the SQLite driver,
 #            whose C runtime has no js port (nothing here opens a database);
-#  - shim:   one exported wrapper added to a package (overlay/*_web_js.go.txt),
-#            for an unexported function a demo runs;
+#  - shim:   one exported wrapper added to a package as site_export.go
+#            (overlay/*_web_js.go.txt), for an unexported function a demo runs;
 #  - virtual package: a file or two of internal/ compiled as their own package
 #            under web/ (a path that exists only in the overlay), so a demo can
 #            use them without linking everything their home package imports;
@@ -130,9 +134,9 @@ stub internal/assignment/store_lock_js.go assignment_store_lock_js.go.txt
 drop internal/sqliteutil/dsn.go internal/sqliteutil/dsn.go '	_ "modernc.org/sqlite"'
 
 # Shims for the demos.
-stub internal/health/web_js.go health_web_js.go.txt
-stub internal/tmux/web_js.go tmux_web_js.go.txt
-stub internal/worksource/web_js.go worksource_web_js.go.txt
+stub internal/health/site_export.go health_web_js.go.txt
+stub internal/tmux/site_export.go tmux_web_js.go.txt
+stub internal/worksource/site_export.go worksource_web_js.go.txt
 
 # Virtual packages for the demos.
 repackage $web/toonweb/toon.go internal/robot/toon.go toonweb
@@ -152,4 +156,5 @@ GOOS=js GOARCH=wasm go build -overlay "$ov/overlay.json" -trimpath -ldflags "-s 
 cp "$(go env GOROOT)/lib/wasm/wasm_exec.js" "$dist/wasm_exec.js"
 go run ./facts "$here/../src/presets.json" "$here/../src/generated/facts.json"
 go run ./demos "$here/../src/generated/demos.json"
+go run -overlay "$ov/overlay.json" ./theater "$here/../src/presets.json" "$here/../src/generated/demos.json" "$here/../src/generated/theater.json"
 echo "engine: $(wc -c < "$dist/ntm.wasm" | tr -d ' ') bytes of wasm"

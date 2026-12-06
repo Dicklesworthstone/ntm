@@ -1,5 +1,3 @@
-//go:build js
-
 package health
 
 import "github.com/Dicklesworthstone/ntm/internal/ratelimit"
@@ -9,8 +7,9 @@ import "github.com/Dicklesworthstone/ntm/internal/ratelimit"
 // testdata/calibration/manifest.json: the prompt, the provider's live
 // rate-limit banner, and errors (a crash among them).
 //
-// It exists only in the browser build of the ntm-tool.com figures, supplied
-// through `go build -overlay` (see ../build.sh); it is not part of NTM's source tree.
+// It exists only in the ntm-tool.com site's builds (website/engine/api, in the
+// browser and natively when the site is built), supplied through
+// `go build -overlay` (see ../build.sh); it is not part of NTM's source tree.
 func WebClassify(output, agentType string) (atPrompt bool, limit ratelimit.RateLimitDetection, issues []Issue, crashed bool) {
 	_, atPrompt = outputAfterMostRecentPrompt(output, agentType)
 	limit = detectRateLimit(output, agentType, 0)

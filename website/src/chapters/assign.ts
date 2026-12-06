@@ -9,7 +9,7 @@ export const assign: Chapter = {
   short: "Assign",
   icon: "graph",
   colour: "#fab387",
-  title: "Agents take their next task *from the graph*.",
+  title: "Agents take their next task from the *graph*.",
   thesis:
     "With Beads (`br`), an issue tracker that keeps tasks and their dependencies in the repo, NTM picks each idle agent’s next task, claims it atomically, reserves its files and sends it to the pane.",
   sections: [
@@ -31,16 +31,19 @@ export function renderAssign() {
     section({
       id: "graph",
       eyebrow: "ntm assign --watch --strategy=dependency",
-      title: "Idle agents get *the task that unblocks most*.",
-      kicker:
-        "Press play. Each idle agent gets the ready task that unblocks the most. `human-gated` work waits for a person, epics are never dispatched, and tasks sharing a `mutex:` label never run together.",
+      title: "Idle agents get the task that *unblocks most*.",
+      guide: {
+        see: "A dependency graph of twelve tasks, coloured by state, with the agent working on each.",
+        try: "Press play, and each idle agent gets the ready task that unblocks the most.",
+        why: "`human-gated` work waits for a person, epics are never dispatched, and tasks sharing a `mutex:` label never run together.",
+      },
       more: ["Assignment in the README", blob("README.md#3-work-graph-triage-and-assignment")],
       body: figure({
         name: "graph",
         todo: "Play, or step through it one assignment at a time",
         kind: "example",
         source: ["bv"],
-        room: [1170, 880, 630],
+        room: [1175, 880, 630],
         body: `<div class="graph-controls"><div class="btnrow"><button type="button" class="btn sm go playbtn" data-act="play" aria-pressed="false"><span class="when-off">${icon("play")}Play</span><span class="when-on">${icon("pause")}Pause</span><span class="when-done">${icon("check")}Done</span></button><button type="button" class="btn sm" data-act="step">${icon("step")}Step</button><button type="button" class="btn sm" data-act="reset">${icon("redo")}Reset</button></div><button type="button" class="btn sm ghost" data-act="approve" disabled>${icon("check")}Approve the vendor choice</button></div>
 <div class="graph-wrap"><svg class="chart graph-art" viewBox="0 0 760 360" role="img" aria-label="A dependency graph of twelve tasks, coloured by state, with the agent working on each."></svg>
 <div class="graph-side"><ul class="agents-now" data-agents></ul><ol class="events" data-events aria-live="polite"></ol></div></div>
@@ -53,7 +56,7 @@ export function renderAssign() {
       eyebrow: "Agent Mail reservations",
       title: "Two agents, one file, *one owner*.",
       kicker:
-        "Agents reserve paths through Agent Mail before editing, and NTM keeps the leases alive. The pre-commit guard refuses a commit that touches someone else’s reservation and names the holder.",
+        "Agents reserve paths through [[Agent Mail]] before editing, and NTM keeps the leases alive. The pre-commit guard refuses a commit that touches someone else’s reservation and names the holder.",
       more: ["Read guards_check.go", blob("internal/cli/guards_check.go")],
       layout: "split",
       body: figure({
@@ -61,7 +64,7 @@ export function renderAssign() {
         todo: "Play out a conflict, one step at a time",
         kind: "example",
         source: ["guards"],
-        room: [960, 670, 650],
+        room: [960, 670, 675],
         body: `<div class="locks">
 <ul class="tree" data-tree></ul>
 <div class="presets" role="group" aria-label="What happens next" data-actions></div>

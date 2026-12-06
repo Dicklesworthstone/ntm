@@ -9,7 +9,7 @@ export const recover: Chapter = {
   short: "Recover",
   icon: "lifebuoy",
   colour: "#f9e2af",
-  title: "After a crash, *nothing runs twice by accident*.",
+  title: "After a crash, nothing runs *twice* by accident.",
   thesis:
     "NTM records what it is about to do before doing it. On resume, finished work keeps its result and NTM never guesses about the rest, so a prompt is never sent twice by accident.",
   sections: [
@@ -43,15 +43,18 @@ export function renderRecover() {
       id: "crash",
       eyebrow: "ntm pipeline resume",
       title: "Pull the plug *anywhere*. Then resume.",
-      kicker:
-        "Run a five-step pipeline, crash it anywhere, then resume it the way NTM does. Switch to “A retry loop” to see what a plain rerun would repeat.",
+      guide: {
+        see: "A five-step pipeline in which each step records its intent before it acts, the way NTM’s pipelines do.",
+        try: "Run it, crash it anywhere, then resume it. Switch to “A retry loop” to see what a plain rerun would repeat.",
+        why: "Resume reuses finished work and holds any unconfirmed send until you check it.",
+      },
       more: ["Pipeline recovery in the README", blob("README.md#6-pipelines-templates-recipes-and-workflow-assets")],
       body: figure({
         name: "crash",
         todo: "Run it, crash it, resume it",
         kind: "example",
         source: ["pipeline"],
-        room: [1000, 860, 330],
+        room: [1000, 860, 380],
         body: `<div class="crash-controls"><div class="btnrow"><button type="button" class="btn sm go" data-act="run">${icon("play")}Run</button><button type="button" class="btn sm danger" data-act="crash" disabled>${icon("bolt")}Crash now</button><button type="button" class="btn sm" data-act="resume" disabled>${icon("redo")}Resume</button></div>${seg("who", "Who resumes", [["ntm", "NTM"], ["loop", "A retry loop"]], "ntm")}</div>
 <ol class="pipe" data-pipe></ol>
 <div class="report" data-report aria-live="polite"></div>`,
@@ -61,7 +64,7 @@ export function renderRecover() {
     section({
       id: "rotation",
       eyebrow: "ntm rotate context",
-      title: "When context runs low, *compact first, then hand off*.",
+      title: "When context runs low, *compact first*, then hand off.",
       kicker:
         "NTM forecasts when each agent’s context runs out, tries the agent’s own compaction first, and if that isn’t enough hands the task, identity and reservations to a fresh pane.",
       more: ["Read the forecast rules", blob("docs/context-forecast.md")],
@@ -71,7 +74,7 @@ export function renderRecover() {
         todo: "Run a long task and watch the context meter",
         kind: "example",
         source: ["context", "rotation"],
-        room: [410, 450, 470],
+        room: [410, 455, 500],
         body: `<div class="btnrow"><button type="button" class="btn sm go" data-act="go">${icon("play")}Run</button><button type="button" class="btn sm" data-act="reset">${icon("redo")}Reset</button>${toggle("nocompact", "Go all the way to a hand-off")}</div>
 <svg class="chart rot-art" viewBox="0 0 720 250" role="img" aria-label="Context used over time for one pane, with the warning and urgent thresholds."></svg>
 <ol class="fsm" data-fsm>${["idle", "draining", "handing_off", "verifying", "active"].map((s) => `<li data-s="${s}"><code>${s}</code></li>`).join("")}</ol>
@@ -82,7 +85,7 @@ export function renderRecover() {
     section({
       id: "saved",
       eyebrow: "Durable state",
-      title: "What NTM writes down *as it works*.",
+      title: "What NTM *writes down* as it works.",
       kicker: `These are the records NTM keeps, and what each one lets you get back. Its runtime store alone has ${tables} SQLite tables.`,
       body: `<div class="kit reveal">${KIT.map(
         ([ico, colour, name, what, keeps]) =>

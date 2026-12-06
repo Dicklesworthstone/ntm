@@ -9,7 +9,7 @@ export const automate: Chapter = {
   short: "Automate",
   icon: "robot",
   colour: "#b4befe",
-  title: "Anything you can do, *an agent can do in JSON*.",
+  title: "Anything you can do, an agent can do in *JSON*.",
   thesis: `NTM is built to be run by agents as much as by people: every \`--robot-*\` command prints one JSON envelope with fixed exit codes, the binary describes its own surface, and \`ntm serve\` puts the same operations behind REST and live streams.`,
   sections: [
     ["robot", `All ${facts.robot.commands.length} commands`],
@@ -71,7 +71,7 @@ export function renderAutomate() {
         kind: "source",
         source: ["capabilities"],
         scripted: true,
-        room: [2440, 1720, 720],
+        room: [2445, 1725, 760],
         body: `<div class="explorer">
 <div class="ex-bar"><label class="search"><span class="sr">Search commands</span><input type="search" placeholder="Search: send, context, mail, quota…" autocomplete="off" spellcheck="false" data-q></label><p class="ex-count" data-count aria-live="polite">${cmds.length} commands</p></div>
 <div class="chips" role="group" aria-label="Filter by area"><button type="button" class="chip" data-cat="" aria-pressed="true">All <small>${cmds.length}</small></button>${cats.map((c) => `<button type="button" class="chip" data-cat="${c}" aria-pressed="false">${escape(CATEGORY[c] ?? c)} <small>${counts.get(c)}</small></button>`).join("")}</div>
@@ -83,7 +83,7 @@ export function renderAutomate() {
     section({
       id: "encodings",
       eyebrow: "--robot-format=toon",
-      title: "The same answer *in fewer tokens*.",
+      title: "The same answer in *fewer tokens*.",
       kicker:
         "An agent pays for every token it reads, so robot output can also come as TOON: tab-separated rows under a schema header. Real envelopes from NTM’s token corpus, encoded by its production renderer.",
       layout: "split",
@@ -92,7 +92,7 @@ export function renderAutomate() {
         todo: "Compare one envelope in both encodings",
         kind: "source",
         source: ["corpus"],
-        room: [710, 660, 670],
+        room: [710, 660, 710],
         body: `<div class="controls stack">${seg("env", "Envelope", enc.map((e, i) => [String(i), e.label]), "0")}${seg("fmt", "Encoding", [["json", "JSON"], ["toon", "TOON"]], "json")}</div>
 <div class="enc-meter"><div><small>JSON</small><b data-jt>${first.jt}</b></div><div><small>TOON</small><b data-tt>${first.tt}</b></div><div><small>Saved</small><b data-save>${Math.round((1 - first.tt / first.jt) * 100)}%</b></div></div>
 <pre class="well enc" data-out tabindex="0" aria-label="Encoded output">${escape(first.json)}</pre>${embed("enc", enc)}`,
@@ -102,7 +102,7 @@ export function renderAutomate() {
     section({
       id: "api",
       eyebrow: "ntm serve",
-      title: `${api.operations} operations over *REST, SSE and WebSockets*.`,
+      title: `*${api.operations} operations* over REST, SSE and WebSockets.`,
       kicker: `\`ntm serve\` runs the same operations over HTTP, described by an OpenAPI ${api.openapi} document that NTM generates from its own router (${grouped(api.schemas)} schemas), with Swagger UI built in.`,
       more: ["Read openapi.json", blob("docs/openapi.json")],
       body: figure({

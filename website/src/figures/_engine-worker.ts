@@ -1,9 +1,9 @@
 /**
  * The engine's own thread: NTM's Go code (engine/wasm, one WebAssembly module: the policy, the pane parser and
- * the demos' functions in engine/wasm/api.go) runs in this dedicated worker. Starting it (Go's runtime and package init, and the first calls) takes a few hundred
+ * the demos' functions in engine/api) runs in this dedicated worker. Starting it (Go's runtime and package init, and the first calls) takes a few hundred
  * milliseconds in one go on a slow phone, which on the page's main thread would stall scrolling, animation
- * and input. The page sends { id, fn, args } and gets back { id, result } or { id, error }; once Go is up it
- * gets { ready: true }, or { error } if it could not start.
+ * and input. The page sends { id, fn, args } and gets back { id, result, ms } (ms: how long the Go call took,
+ * timed here around it) or { id, error }; once Go is up it gets { ready: true }, or { error } if it could not start.
  *
  * src/build.ts bundles this file on its own, as a classic worker script, with NTM_WASM and NTM_WASM_EXEC defined.
  */
@@ -44,7 +44,9 @@ start().then(
   (engine) => {
     scope.onmessage = ({ data: { id, fn, args } }) => {
       try {
-        scope.postMessage({ id, result: engine[fn](...args) });
+        const t0 = performance.now();
+        const result = engine[fn](...args);
+        scope.postMessage({ id, result, ms: performance.now() - t0 });
       } catch (err) {
         scope.postMessage({ id, error: String(err) });
       }

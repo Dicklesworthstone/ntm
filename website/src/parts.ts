@@ -84,10 +84,28 @@ export const ICONS = {
 /** A heading with one phrase picked out: `Run a swarm *in tmux*.` */
 export const title = (s: string) => escape(s).replace(/\*(.+?)\*/g, '<em class="g">$1</em>');
 
-/** Inline copy: `code`, **bold** and [links](url). The text is ours, and is escaped all the same.
+/**
+ * Words of the trade, defined where they first appear: `[[Agent Mail]]` in copy draws the word with a
+ * definition that opens on hover or focus. Each definition is the one the Terminal chapter's tool list gives.
+ */
+const GLOSSARY: Record<string, string> = {
+  "Agent Mail": "Agent identities, messages, file reservations and build slots.",
+  Beads: "The task database NTM claims work from, atomically, in its SQLite file.",
+  dcg: "A second destructive-command check, also on text NTM sends to non-Claude panes.",
+};
+let defined = 0;
+const term = (word: string) => {
+  const def = GLOSSARY[word];
+  if (!def) throw new Error(`No definition for [[${word}]]`);
+  const id = `def-${++defined}`;
+  return `<span class="term" tabindex="0" aria-describedby="${id}">${word}<span class="def" role="tooltip" id="${id}">${escape(def)}</span></span>`;
+};
+
+/** Inline copy: `code`, **bold**, [links](url) and [[defined words]]. The text is ours, and is escaped all the same.
  *  A long command is marked so that it may wrap on a phone; a short flag never splits. */
 export const copy = (s: string) =>
   escape(s)
+    .replace(/\[\[(.+?)\]\]/g, (_, w: string) => term(w))
     .replace(/`(.+?)`/g, (_, c: string) => (c.length > 22 ? `<code class="long">${words(c)}</code>` : `<code>${c}</code>`))
     .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
     .replace(/\[(.+?)\]\((.+?)\)/g, (_, text, to) => `<a class="txt" href="${to}">${text}</a>`);
@@ -108,14 +126,21 @@ export interface Chapter {
   facts: [value: string, label: string][];
 }
 
+/**
+ * A chapter: on wide screens its title, thesis and four numbers sit in a rail that stays pinned beside its
+ * figures as they scroll past (position: sticky, so nothing runs on scroll); on narrow ones they head it.
+ * `chapterClose` ends what `chapterOpen` starts, with the chapter's sections in between.
+ */
 export const chapterOpen = (c: Chapter) => `
 <div class="chapter" data-chapter="${c.id}" style="--chapter:${c.colour}">
-<section class="opener" aria-labelledby="${c.id}-title"><div class="wrap" id="${c.id}" data-num="${c.number}"><div class="reveal">
+<section class="wrap chapter-grid" id="${c.id}" aria-labelledby="${c.id}-title">
+<div class="rail"><div class="rail-in reveal" data-num="${c.number}">
 <p class="kick"><span class="num">${c.number}</span>${icon(c.icon)}${escape(c.label)}</p>
 <h2 class="d2" id="${c.id}-title">${title(c.title)}</h2><p class="lede">${copy(c.thesis)}</p>
 <dl class="facts">${c.facts.map(([v, l]) => `<div><dt>${escape(v)}</dt><dd>${copy(l)}</dd></div>`).join("")}</dl>
-<ul class="opener-index">${c.sections.map(([id, label]) => `<li><a href="#${id}">${escape(label)}</a></li>`).join("")}</ul></div></div></section>`;
-export const chapterClose = "</div>";
+<ol class="opener-index" aria-label="In this chapter">${c.sections.map(([id, label], i) => `<li><a href="#${id}"><span class="num">${c.number}.${i + 1}</span>${escape(label)}</a></li>`).join("")}</ol></div></div>
+<div class="chapter-body">`;
+export const chapterClose = "</div></section></div>";
 
 export function section(o: {
   id: string;
@@ -126,10 +151,24 @@ export function section(o: {
   more?: [text: string, href: string];
   body: string;
   layout?: "wide" | "split";
+  /** In place of the kicker, three short cards: what the figure shows, what to try in it, and why it matters. */
+  guide?: { see: string; try: string; why: string };
 }) {
   const head = `<p class="kick small"><span class="joint on" aria-hidden="true"></span>${escape(o.eyebrow)}</p><h3 class="d3" id="${o.id}-title">${title(o.title)}</h3>`;
   const more = o.more ? `<a class="more" href="${o.more[1]}">${escape(o.more[0])}${icon("right")}</a>` : "";
-  const kicker = o.kicker ? `<p class="kicker">${copy(o.kicker)}</p>` : "";
+  const kicker = o.guide
+    ? `<ul class="guide">${(
+        [
+          ["see", "eye", "What you see", o.guide.see],
+          ["try", "play", "What to try", o.guide.try],
+          ["why", "bolt", "Why it matters", o.guide.why],
+        ] as const
+      )
+        .map(([k, glyph, label, text]) => `<li class="g-${k}"><p class="micro">${icon(glyph)}${label}</p><p>${copy(text)}</p></li>`)
+        .join("")}</ul>`
+    : o.kicker
+      ? `<p class="kicker">${copy(o.kicker)}</p>`
+      : "";
   return o.layout === "split"
     ? `<section class="sec split" id="${o.id}" aria-labelledby="${o.id}-title"><div class="wrap split-grid"><div class="sec-head reveal">${head}${kicker}${more}</div><div class="sec-body">${o.body}</div></div></section>`
     : `<section class="sec" id="${o.id}" aria-labelledby="${o.id}-title"><div class="wrap"><div class="sec-head wide reveal"><div>${head}${kicker}</div>${more}</div><div class="sec-body">${o.body}</div></div></section>`;
