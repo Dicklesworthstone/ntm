@@ -38,6 +38,11 @@ const (
 	// that point, but we still need a short observation window to report whether
 	// respawn-pane changed the pane before returning the cancellation error.
 	restartPaneMutationObservationTimeout = 2 * time.Second
+	// restartPaneRecoveryTimeout bounds the entire confirmed replacement's
+	// recovery: shell settling, identity/spec restoration, launch, the existing
+	// 15s readiness gate, and any final read-only probes. Caller cancellation
+	// must not strand a shell whose original agent we already replaced.
+	restartPaneRecoveryTimeout = 45 * time.Second
 )
 
 var (
@@ -752,9 +757,8 @@ func GetRestartPaneContext(ctx context.Context, opts RestartPaneOptions) (*Resta
 		}
 	}
 
-	// Restart targets — track pane IDs for post-restart relaunch/liveness steps.
-	// The helper repeats the batch preflight defensively so no future caller can
-	// accidentally move validation after the first respawn.
+	// Reobserve the entire preflighted batch before its first mutation, then
+	// recheck each original target immediately before its guarded respawn.
 	if err := launchPlan.Preflight.observe(ctx, deps); err != nil {
 		output.RobotResponse = NewErrorResponse(err, ErrCodePaneNotFound, "Restart inputs changed before respawn; no pane was respawned")
 		return output, nil
@@ -769,200 +773,69 @@ func GetRestartPaneContext(ctx context.Context, opts RestartPaneOptions) (*Resta
 		}
 		return tmux.DefaultClient.RespawnPaneIfCurrentContext(respawnCtx, target, expected.pane.PID, kill, expected.workingDir, restartTargetIsAgent(restartPaneAgentType(expected.pane)))
 	}
-	restartedPaneInfo, err := respawnRestartPaneTargetsContext(
-		ctx,
-		targetPanes,
-		multiWindow,
-		output,
-		respawnPane,
-		paneShellPIDContext,
-	)
-	if err != nil {
-		if cancelErr := restartPaneCancellationError(ctx, err); cancelErr != nil {
-			setRestartPaneCancellation(output, cancelErr, "restart canceled during pane respawn")
-			return output, nil
-		}
-		output.RobotResponse = NewErrorResponse(err, ErrCodeNotImplemented, agent.GrokPhaseOneCapabilityHint)
-		return output, nil
+	// Finish each owned replacement before starting another target. Killing
+	// the entire batch first leaves every unfinished agent at a shell if the
+	// caller cancels during the first relaunch. All launch and delivery inputs
+	// were already preflighted above, before the first destructive operation.
+	restartedPaneInfo := make(map[string]restartPromptTarget, len(targetPanes))
+	agentPaneReady := make(map[string]bool, len(targetPanes))
+	output.AgentRelaunched = make(map[string]bool)
+	output.AgentRelaunchStatus = make(map[string]RestartAgentRelaunchStatus)
+	output.ProcessAlive = make(map[string]bool)
+	paneKeys := make([]string, len(targetPanes))
+	for i, pane := range targetPanes {
+		paneKeys[i] = paneTargetKey(pane, multiWindow)
 	}
-
-	// Relaunch agent CLIs in respawned agent panes (#187). respawn-pane -k
-	// only restores the pane's default command — the login shell. In ntm
-	// sessions the agent CLI is launched by keystroke after spawn, so without
-	// an explicit relaunch the pane is left at a bare shell and any restart
-	// prompt would be typed into zsh instead of an agent.
-	agentPaneReady := make(map[string]bool, len(output.Restarted))
-	if len(output.Restarted) > 0 {
-		// Let fresh shells initialize before typing into them.
-		if err := waitForRestartPaneDelay(ctx, restartPaneSettleDelay); err != nil {
-			appendRestartCancellationFailures(output, output.Restarted, 0, "agent relaunch canceled before shell settle completed", err)
-			setRestartPaneCancellation(output, err, "restart canceled while fresh panes settled")
+	var batchCancellation error
+	for paneIndex, pane := range targetPanes {
+		if err := ctx.Err(); err != nil {
+			batchCancellation = err
+			appendRestartCancellationFailures(output, paneKeys, paneIndex, "respawn skipped", err)
+			break
+		}
+		failuresBefore := len(output.Failed)
+		current, respawnErr := respawnRestartPaneTargetsContext(ctx, []tmux.Pane{pane}, multiWindow, output, respawnPane, paneShellPIDContext)
+		respawnCancellation := restartPaneCancellationError(ctx, respawnErr)
+		if respawnErr != nil && respawnCancellation == nil {
+			output.RobotResponse = NewErrorResponse(respawnErr, ErrCodeNotImplemented, agent.GrokPhaseOneCapabilityHint)
 			return output, nil
 		}
-
-		// Restore Agent Mail identities BEFORE any agent CLI is launched
-		// (ntm#321). The respawn replaced each pane's process, so this
-		// re-runs the same gated registration flow spawn uses: it reuses
-		// existing identities from the session registry (#69), refreshes the
-		// server's pane binding, persists any rotated registration token, and
-		// rewrites the identity files. Running it after the relaunch loop
-		// meant the agent had already booted and resolved (or failed to
-		// resolve) its identity — and had already inherited the previous
-		// credential — before any of that landed. Best-effort by
-		// construction: the hook must never fail the restart, and it is
-		// invoked exactly once per restart.
-		verifiedRestarts := make([]string, 0, len(output.Restarted))
-		verifiedTargets := make(map[string]bool, len(output.Restarted))
-		for _, paneKey := range output.Restarted {
+		paneKey := paneKeys[paneIndex]
+		if info, restarted := current[paneKey]; restarted {
+			restartedPaneInfo[paneKey] = info
+			if restartTargetIsAgent(info.ResolvedType) {
+				output.AgentRelaunched[paneKey] = false
+				output.AgentRelaunchStatus[paneKey] = RestartAgentRelaunchUnknown
+				output.ProcessAlive[paneKey] = false
+			}
 			pids := output.PaneShellPIDs[paneKey]
-			if pids.After > 0 && pids.After != pids.Before {
-				info := restartedPaneInfo[paneKey]
-				if restartTargetIsAgent(info.ResolvedType) {
-					if err := launchPlan.Preflight.observeReplacement(ctx, deps, info.Target, pids.After, true, nil); err != nil {
-						appendRestartFailureOnce(output, paneKey, fmt.Sprintf("agent relaunch withheld: %v", err))
-						continue
-					}
+			if pids.Before > 0 && pids.Before == pane.PID && pids.After > 0 && pids.After != pids.Before {
+				recoveryCtx, cancelRecovery := newRestartPaneRecoveryContext(ctx)
+				agentPaneReady[paneKey] = completeRestartedPaneContext(recoveryCtx, opts.Session, pane, info, multiWindow, deps, &launchPlan, output)
+				cancelRecovery()
+				// The lower-level respawn helper truthfully reported its unfinished
+				// lifecycle. A completed recovery supersedes that one failure;
+				// aggregate caller cancellation remains visible below.
+				if agentPaneReady[paneKey] && respawnCancellation != nil && len(output.Failed) == failuresBefore+1 && output.Failed[failuresBefore].Pane == paneKey {
+					output.Failed = output.Failed[:failuresBefore]
 				}
-				verifiedRestarts = append(verifiedRestarts, paneKey)
-				verifiedTargets[paneKey] = true
+			} else {
+				appendRestartFailureOnce(output, paneKey, "agent relaunch withheld: replacement pane PID was not verified; saved launch specification was left unchanged")
+				if restartTargetIsAgent(info.ResolvedType) {
+					output.AgentRelaunchStatus[paneKey] = RestartAgentRelaunchUnknown
+				}
 			}
 		}
-		output.Warnings = append(output.Warnings, notifyRestartPaneIdentityHook(ctx, opts.Session, targetPanes, verifiedRestarts, multiWindow)...)
-
-		output.AgentRelaunched = make(map[string]bool)
-		output.AgentRelaunchStatus = make(map[string]RestartAgentRelaunchStatus)
-		output.ProcessAlive = make(map[string]bool, len(output.Restarted))
-		for paneIndex, paneKey := range output.Restarted {
-			info := restartedPaneInfo[paneKey]
-
-			if !restartTargetIsAgent(info.ResolvedType) {
-				// User/unknown panes have no agent CLI to relaunch; the fresh
-				// shell is the fully restored state.
-				pid, pidErr := paneShellPIDContext(ctx, info.Target)
-				if cancelErr := restartPaneCancellationError(ctx, pidErr); cancelErr != nil {
-					output.Failed = append(output.Failed, RestartError{Pane: paneKey, Reason: cancelErr.Error()})
-					appendRestartCancellationFailures(output, output.Restarted, paneIndex+1, "agent relaunch skipped", cancelErr)
-					setRestartPaneCancellation(output, cancelErr, fmt.Sprintf("restart canceled while checking pane %s", paneKey))
-					return output, nil
-				}
-				output.ProcessAlive[paneKey] = pid > 0 && process.IsAlive(pid)
-				continue
-			}
-
-			launchCmd, ok := launchPlan.Commands[paneKey]
-			if !ok {
-				appendRestartFailureOnce(output, paneKey, "missing preflighted relaunch command")
-				output.AgentRelaunched[paneKey] = false
-				output.AgentRelaunchStatus[paneKey] = RestartAgentRelaunchFailed
-				continue
-			}
-			pids := output.PaneShellPIDs[paneKey]
-			if pids.After <= 0 || pids.After == pids.Before {
-				appendRestartFailureOnce(output, paneKey, "agent relaunch withheld: replacement pane PID was not verified; saved launch specification was left unchanged")
-				output.AgentRelaunched[paneKey] = false
-				output.AgentRelaunchStatus[paneKey] = RestartAgentRelaunchUnknown
-				continue
-			}
-			if !verifiedTargets[paneKey] {
-				output.AgentRelaunched[paneKey] = false
-				output.AgentRelaunchStatus[paneKey] = RestartAgentRelaunchUnknown
-				continue
-			}
-			if replay := launchPlan.Replay[paneKey]; replay != nil {
-				launchCmd, err = replay.PrepareInPlace(ctx, launchPlan.Directories[paneKey], opts.Session, launchPlan.Indices[paneKey])
-				if err == nil {
-					launchCmd, err = tmux.BuildPaneCommand(launchPlan.Directories[paneKey], launchCmd)
-				}
-				if err != nil {
-					appendRestartFailureOnce(output, paneKey, fmt.Sprintf("prepare saved launch after respawn: %v", err))
-					output.AgentRelaunched[paneKey] = false
-					output.AgentRelaunchStatus[paneKey] = RestartAgentRelaunchFailed
-					continue
-				}
-			}
-			if expected, exists := launchPlan.DeliveryCommands[paneKey]; !exists || expected != launchCmd {
-				appendRestartFailureOnce(output, paneKey, "saved launch preparation changed after delivery preflight; launch was withheld")
-				output.AgentRelaunched[paneKey] = false
-				output.AgentRelaunchStatus[paneKey] = RestartAgentRelaunchFailed
-				continue
-			}
-			// Respawn preserves pane options. Refresh the saved command only
-			// after it has replaced the old process, before delivering the new
-			// launch, so a failed respawn cannot mislabel a still-running agent.
-			if err := launchPlan.Preflight.observeReplacement(ctx, deps, info.Target, pids.After, true, nil); err != nil {
-				appendRestartFailureOnce(output, paneKey, fmt.Sprintf("agent relaunch withheld: %v", err))
-				output.AgentRelaunched[paneKey] = false
-				output.AgentRelaunchStatus[paneKey] = RestartAgentRelaunchUnknown
-				continue
-			}
-			if err := deps.SetLaunchSpec(ctx, info.Target, pids.After, launchPlan.Specs[paneKey]); err != nil {
-				appendRestartFailureOnce(output, paneKey, fmt.Sprintf("record launch specification after respawn: %v", err))
-				output.AgentRelaunched[paneKey] = false
-				output.AgentRelaunchStatus[paneKey] = RestartAgentRelaunchFailed
-				continue
-			}
-			sendLaunch := func(sendCtx context.Context, target, command string, enter bool, agentType tmux.AgentType) error {
-				spec := launchPlan.Specs[paneKey]
-				if err := launchPlan.Preflight.observeReplacement(sendCtx, deps, target, pids.After, true, &spec); err != nil {
-					return err
-				}
-				if handoff := launchPlan.handoffs[paneKey]; handoff != nil {
-					return handoff.SendIfCurrent(sendCtx, target, command, enter, agentType, pids.After)
-				}
-				return tmux.DefaultClient.SendKeysForAgentIfCurrentContext(sendCtx, target, command, enter, agentType, pids.After, true)
-			}
-			setAgentType := func(setCtx context.Context, target string, agentType tmux.AgentType) error {
-				return tmux.DefaultClient.SetPaneAgentTypeIfCurrentContext(setCtx, target, pids.After, agentType)
-			}
-			outcome, phase, lifecycleErr := relaunchRestartPaneAgentContext(
-				ctx,
-				info,
-				launchCmd,
-				restartPaneReadyTimeout,
-				setAgentType,
-				sendLaunch,
-				paneShellPIDContext,
-				func(readyCtx context.Context, target string, rootPID int, kind string, timeout time.Duration) (bool, error) {
-					return waitForPaneAgentReadyWithContext(readyCtx, target, rootPID, kind, timeout,
-						restartPaneReadyPollInterval, tmux.CapturePaneVisibleContext, deps.ObserveAgentProcess)
-				},
-				deps.ObserveAgentProcess,
-			)
-			if lifecycleErr == nil && outcome.Ready {
-				spec := launchPlan.Specs[paneKey]
-				if identityErr := launchPlan.Preflight.observeReplacement(ctx, deps, info.Target, pids.After, false, &spec); identityErr != nil {
-					outcome.Ready = false
-					outcome.ProcessAlive = false
-					outcome.Status = RestartAgentRelaunchUnknown
-					phase, lifecycleErr = "identity verification", identityErr
-				}
-			}
-			agentPaneReady[paneKey] = outcome.Ready
-			output.AgentRelaunched[paneKey] = outcome.Ready
-			output.AgentRelaunchStatus[paneKey] = outcome.Status
-			output.ProcessAlive[paneKey] = outcome.ProcessAlive
-			if lifecycleErr != nil {
-				reason := formatRestartAgentLifecycleError(phase, lifecycleErr, outcome)
-				appendRestartFailureOnce(output, paneKey, reason)
-				if cancelErr := restartPaneCancellationError(ctx, lifecycleErr); cancelErr != nil {
-					appendRestartCancellationFailures(output, output.Restarted, paneIndex+1, "agent relaunch skipped", cancelErr)
-					setRestartPaneCancellation(output, cancelErr, fmt.Sprintf("restart canceled during pane %s agent %s", paneKey, phase))
-					return output, nil
-				}
-				continue
-			}
-			if !outcome.Ready {
-				output.Failed = append(output.Failed, RestartError{
-					Pane:   paneKey,
-					Reason: fmt.Sprintf("agent not ready within %s after relaunch", restartPaneReadyTimeout),
-				})
-			}
+		if cancelErr := restartPaneCancellationError(ctx, respawnErr); cancelErr != nil {
+			batchCancellation = cancelErr
+			appendRestartCancellationFailures(output, paneKeys, paneIndex+1, "respawn skipped", cancelErr)
+			break
 		}
 	}
 
 	// Bead prompts cross the shared atomic claim-ledger-dispatch boundary.
 	// Ordinary restart prompts retain the direct best-effort behavior.
-	if err := ctx.Err(); err != nil {
+	if err := restartPaneCancellationError(ctx, batchCancellation); err != nil {
 		if beadPreflight != nil || promptToSend != "" {
 			appendRestartCancellationFailures(output, output.Restarted, 0, "prompt delivery skipped", err)
 		}
@@ -1127,6 +1000,126 @@ func GetRestartPaneContext(ctx context.Context, opts RestartPaneOptions) (*Resta
 	}
 
 	return output, nil
+}
+
+type restartPaneRecoveryContextKey struct{}
+
+func newRestartPaneRecoveryContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	bounded, cancel := context.WithTimeout(context.WithoutCancel(ctx), restartPaneRecoveryTimeout)
+	return context.WithValue(bounded, restartPaneRecoveryContextKey{}, true), cancel
+}
+
+// Ordinary canceled commands get an independent evidence window. Recovery of
+// an owned replacement already has a total deadline; its final observations
+// must retain that deadline instead of opening another recovery window.
+func restartPaneObservationContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if recovering, _ := ctx.Value(restartPaneRecoveryContextKey{}).(bool); recovering {
+		return context.WithTimeout(ctx, restartPaneMutationObservationTimeout)
+	}
+	return context.WithTimeout(context.WithoutCancel(ctx), restartPaneMutationObservationTimeout)
+}
+
+// completeRestartedPaneContext completes one positively confirmed respawn.
+// Every mutation remains bound to its recorded replacement PID, saved launch,
+// and working directory, even when the caller has canceled the batch.
+func completeRestartedPaneContext(ctx context.Context, session string, pane tmux.Pane, info restartPromptTarget, multiWindow bool,
+	deps RestartPaneDependencies, launchPlan *restartLaunchPlan, output *RestartPaneOutput) bool {
+	paneKey := info.Pane
+	pids := output.PaneShellPIDs[paneKey]
+	if err := waitForRestartPaneDelay(ctx, restartPaneSettleDelay); err != nil {
+		appendRestartFailureOnce(output, paneKey, fmt.Sprintf("replacement recovery expired before shell settle completed: %v", err))
+		return false
+	}
+	if !restartTargetIsAgent(info.ResolvedType) {
+		// A non-agent pane is restored once its fresh shell is alive.
+		pid, err := paneShellPIDContext(ctx, info.Target)
+		if err != nil || pid != pids.After {
+			appendRestartFailureOnce(output, paneKey, "replacement shell could not be confirmed")
+			return false
+		}
+		output.ProcessAlive[paneKey] = pid > 0 && process.IsAlive(pid)
+		return output.ProcessAlive[paneKey]
+	}
+	output.AgentRelaunchStatus[paneKey] = RestartAgentRelaunchUnknown
+	if err := launchPlan.Preflight.observeReplacement(ctx, deps, info.Target, pids.After, true, nil); err != nil {
+		appendRestartFailureOnce(output, paneKey, fmt.Sprintf("agent relaunch withheld: %v", err))
+		return false
+	}
+	// Restore Agent Mail identity before this agent boots (#321). The hook is
+	// best-effort and runs once for this confirmed pane, never for pending or
+	// unverified targets. Sequential recovery replaces the old batch callback.
+	output.Warnings = append(output.Warnings, notifyRestartPaneIdentityHook(ctx, session, []tmux.Pane{pane}, []string{paneKey}, multiWindow)...)
+	output.AgentRelaunchStatus[paneKey] = RestartAgentRelaunchFailed
+	launchCmd, ok := launchPlan.Commands[paneKey]
+	if !ok {
+		appendRestartFailureOnce(output, paneKey, "missing preflighted relaunch command")
+		return false
+	}
+	if replay := launchPlan.Replay[paneKey]; replay != nil {
+		var err error
+		launchCmd, err = replay.PrepareInPlace(ctx, launchPlan.Directories[paneKey], session, launchPlan.Indices[paneKey])
+		if err == nil {
+			launchCmd, err = tmux.BuildPaneCommand(launchPlan.Directories[paneKey], launchCmd)
+		}
+		if err != nil {
+			appendRestartFailureOnce(output, paneKey, fmt.Sprintf("prepare saved launch after respawn: %v", err))
+			return false
+		}
+	}
+	if expected, exists := launchPlan.DeliveryCommands[paneKey]; !exists || expected != launchCmd {
+		appendRestartFailureOnce(output, paneKey, "saved launch preparation changed after delivery preflight; launch was withheld")
+		return false
+	}
+	// Respawn preserves options. Publish the replacement's saved command only
+	// after rechecking its exact shell; failed respawns retain the old record.
+	if err := launchPlan.Preflight.observeReplacement(ctx, deps, info.Target, pids.After, true, nil); err != nil {
+		appendRestartFailureOnce(output, paneKey, fmt.Sprintf("agent relaunch withheld: %v", err))
+		output.AgentRelaunchStatus[paneKey] = RestartAgentRelaunchUnknown
+		return false
+	}
+	if err := deps.SetLaunchSpec(ctx, info.Target, pids.After, launchPlan.Specs[paneKey]); err != nil {
+		appendRestartFailureOnce(output, paneKey, fmt.Sprintf("record launch specification after respawn: %v", err))
+		return false
+	}
+	sendLaunch := func(sendCtx context.Context, target, command string, enter bool, agentType tmux.AgentType) error {
+		spec := launchPlan.Specs[paneKey]
+		if err := launchPlan.Preflight.observeReplacement(sendCtx, deps, target, pids.After, true, &spec); err != nil {
+			return err
+		}
+		if handoff := launchPlan.handoffs[paneKey]; handoff != nil {
+			return handoff.SendIfCurrent(sendCtx, target, command, enter, agentType, pids.After)
+		}
+		return tmux.DefaultClient.SendKeysForAgentIfCurrentContext(sendCtx, target, command, enter, agentType, pids.After, true)
+	}
+	setAgentType := func(setCtx context.Context, target string, agentType tmux.AgentType) error {
+		return tmux.DefaultClient.SetPaneAgentTypeIfCurrentContext(setCtx, target, pids.After, agentType)
+	}
+	outcome, phase, lifecycleErr := relaunchRestartPaneAgentContext(
+		ctx, info, launchCmd, restartPaneReadyTimeout, setAgentType, sendLaunch, paneShellPIDContext,
+		func(readyCtx context.Context, target string, rootPID int, kind string, timeout time.Duration) (bool, error) {
+			return waitForPaneAgentReadyWithContext(readyCtx, target, rootPID, kind, timeout,
+				restartPaneReadyPollInterval, tmux.CapturePaneVisibleContext, deps.ObserveAgentProcess)
+		}, deps.ObserveAgentProcess,
+	)
+	if lifecycleErr == nil && outcome.Ready {
+		spec := launchPlan.Specs[paneKey]
+		if identityErr := launchPlan.Preflight.observeReplacement(ctx, deps, info.Target, pids.After, false, &spec); identityErr != nil {
+			outcome.Ready, outcome.ProcessAlive = false, false
+			outcome.Status = RestartAgentRelaunchUnknown
+			phase, lifecycleErr = "identity verification", identityErr
+		}
+	}
+	output.AgentRelaunched[paneKey] = outcome.Ready
+	output.AgentRelaunchStatus[paneKey] = outcome.Status
+	output.ProcessAlive[paneKey] = outcome.ProcessAlive
+	if lifecycleErr != nil {
+		appendRestartFailureOnce(output, paneKey, formatRestartAgentLifecycleError(phase, lifecycleErr, outcome))
+		return false
+	}
+	if !outcome.Ready {
+		appendRestartFailureOnce(output, paneKey, fmt.Sprintf("agent not ready within %s after relaunch", restartPaneReadyTimeout))
+	}
+	return outcome.Ready
 }
 
 // prepareRestartPrompt applies the shared outgoing-message policy before a
@@ -2062,10 +2055,13 @@ func respawnRestartPaneTargetsContext(
 		// pane as restarted: respawn-pane can report success while the pane
 		// keeps its old process (a "soft restart"), which previously forced
 		// operators to diff pane PIDs by hand (ntm-tgkb / AP-39). The check
-		// runs only on a healthy context — cancellation falls through to the
-		// existing mutated-but-incomplete bookkeeping below, and a failed
-		// probe records Before-only evidence without blocking the restart.
+		// is independent if the caller canceled after the successful guarded
+		// command. A canceled/failed respawn above never gains this ownership
+		// evidence merely because an unrelated process changed the pane PID.
 		afterPID, afterErr := panePID(ctx, pane.ID)
+		if afterErr != nil && restartPaneCancellationError(ctx, afterErr) != nil {
+			afterPID, afterErr = observeRestartPanePIDAfterCancellation(ctx, pane.ID, panePID)
+		}
 		if output.PaneShellPIDs == nil {
 			output.PaneShellPIDs = make(map[string]RestartPanePIDs)
 		}
@@ -2108,7 +2104,7 @@ func observeRestartPanePIDAfterCancellation(
 	target string,
 	panePID func(context.Context, string) (int, error),
 ) (int, error) {
-	observationCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restartPaneMutationObservationTimeout)
+	observationCtx, cancel := restartPaneObservationContext(ctx)
 	defer cancel()
 	return panePID(observationCtx, target)
 }
@@ -2181,7 +2177,7 @@ func observeRestartPaneAgentAfterCancellation(
 	observeProcess func(context.Context, string, int) (int, error),
 ) restartAgentRelaunchOutcome {
 	outcome := restartAgentRelaunchOutcome{Status: RestartAgentRelaunchUnknown}
-	observationCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restartPaneMutationObservationTimeout)
+	observationCtx, cancel := restartPaneObservationContext(ctx)
 	defer cancel()
 
 	shellPID, err := panePID(observationCtx, info.Target)
@@ -2202,7 +2198,7 @@ func observeRestartPaneAgentAfterCancellation(
 	// until observationCtx expires, so the liveness probe gets its own window.
 	// On the spent context the probe always failed, and a live agent was
 	// reported as process_alive=false.
-	probeCtx, cancelProbe := context.WithTimeout(context.WithoutCancel(ctx), restartPaneMutationObservationTimeout)
+	probeCtx, cancelProbe := restartPaneObservationContext(ctx)
 	defer cancelProbe()
 	agentPID, processErr := observeProcess(probeCtx, info.Target, shellPID)
 	outcome.ProcessAlive = processErr == nil && agentPID > 0

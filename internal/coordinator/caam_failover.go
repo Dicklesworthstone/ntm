@@ -851,18 +851,30 @@ func (fc *failoverChecker) recoverLimitedPane(ctx context.Context, pane tmux.Pan
 	if err != nil {
 		return out, err
 	}
-	if restarted == nil || !restarted.Success || len(restarted.Restarted) != 1 || len(restarted.Failed) != 0 {
+	if restarted == nil || len(restarted.Restarted) != 1 || len(restarted.Failed) != 0 {
 		return out, errors.New("native pane restart did not complete")
 	}
 	key := restarted.Restarted[0]
 	pids := restarted.PaneShellPIDs[key]
-	if !restarted.AgentRelaunched[key] || pids.Before != pane.PID || pids.After <= 0 || pids.After == pane.PID {
+	if restarted.Session != fc.session ||
+		(key != tmux.PaneTargetKey(pane, false) && key != tmux.PaneTargetKey(pane, true)) ||
+		!restarted.AgentRelaunched[key] || restarted.AgentRelaunchStatus[key] != robot.RestartAgentRelaunchReady ||
+		!restarted.ProcessAlive[key] || pids.Before != pane.PID || pids.After <= 0 || pids.After == pane.PID {
 		return out, errors.New("native pane restart has no verified ready replacement process")
+	}
+	// The restart executor can finish its confirmed current-pane recovery and
+	// still report caller cancellation. Only that cancellation envelope and the
+	// complete replacement evidence above admit independent confirmation; an
+	// ambiguous respawn or unrelated executor failure remains recoverable.
+	if !restarted.Success && (ctx.Err() == nil || restarted.ErrorCode != robot.ErrCodeTimeout) {
+		return out, errors.New("native pane restart did not complete")
 	}
 	// Startup readiness can precede opening the transcript. Wait a bounded
 	// interval for independent native-session proof, retaining the provider
 	// lock so a sibling cannot activate another account during verification.
-	verifyCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	// This is read-only completion of the owned recovery, so cancellation after
+	// the executor returns must not discard a verified conversation either.
+	verifyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()

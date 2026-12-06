@@ -258,8 +258,9 @@ func newAccountRecoveryFixture(t *testing.T, count int) *accountRecoveryFixture 
 		}
 		f.specs[pane.ID] = spec
 		key := strconv.Itoa(pane.Index)
-		return &robot.RestartPaneOutput{RobotResponse: robot.NewRobotResponse(true), Restarted: []string{key},
-			AgentRelaunched: map[string]bool{key: true}, PaneShellPIDs: map[string]robot.RestartPanePIDs{key: {Before: beforePID, After: pane.PID}}}, nil
+		return &robot.RestartPaneOutput{RobotResponse: robot.NewRobotResponse(true), Session: opts.Session, Restarted: []string{key},
+			AgentRelaunched: map[string]bool{key: true}, AgentRelaunchStatus: map[string]robot.RestartAgentRelaunchStatus{key: robot.RestartAgentRelaunchReady},
+			ProcessAlive: map[string]bool{key: true}, PaneShellPIDs: map[string]robot.RestartPanePIDs{key: {Before: beforePID, After: pane.PID}}}, nil
 	}
 	fc.recoverPane = fc.recoverLimitedPane
 	return f
@@ -716,6 +717,120 @@ func TestAccountFailoverMonitorRequiresNativeProofAfterReady(t *testing.T) {
 	decisions := f.monitor.RunOnce(ctx)
 	if len(decisions) != 1 || !decisions[0].AccountActivated || decisions[0].ConversationRecovered || f.respawned != 1 || postRespawnChecks < 1 {
 		t.Fatalf("readiness was mistaken for native conversation recovery: %+v (postRespawnChecks=%d)", decisions, postRespawnChecks)
+	}
+}
+
+func TestAccountFailoverMonitorConfirmsCanceledRecoveryUnderProviderLock(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{
+		"recovered", "success-before-cancel", "cancel-during-confirmation", "no-caller-cancellation", "generic-error", "executor-error", "failed-pane",
+		"unverified-pid", "unknown-agent", "dead-agent", "unexpected-pane",
+		"replacement-changed", "account-changed", "conversation-changed",
+	} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			count := 2
+			if mode == "no-caller-cancellation" {
+				count = 1
+			}
+			f := newAccountRecoveryFixture(t, count)
+			fc := f.monitor.checker
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			locked, unlocks, confirmations := false, 0, 0
+			fc.lockProvider = func(context.Context, string) (func(), error) {
+				if locked {
+					t.Fatal("provider lock acquired twice")
+				}
+				locked = true
+				return func() { locked = false; unlocks++ }, nil
+			}
+			observe := fc.observeBinding
+			fc.observeBinding = func(observeCtx context.Context, kind, dir string, pid int) (agentsession.GlobalCredentialBinding, error) {
+				if f.respawned > 0 {
+					confirmations++
+					if mode == "cancel-during-confirmation" {
+						cancel()
+					}
+					if !locked || observeCtx.Err() != nil {
+						t.Fatalf("native confirmation lost its provider lock or inherited cancellation: locked=%t err=%v", locked, observeCtx.Err())
+					}
+					if deadline, ok := observeCtx.Deadline(); !ok || time.Until(deadline) > 10*time.Second {
+						t.Fatal("native confirmation must have its own bounded deadline")
+					}
+				}
+				return observe(observeCtx, kind, dir, pid)
+			}
+			restart := fc.restartPane
+			fc.restartPane = func(restartCtx context.Context, opts robot.RestartPaneOptions) (*robot.RestartPaneOutput, error) {
+				if restartCtx != ctx || !locked {
+					t.Fatal("activation and teardown lost the caller context or provider lock")
+				}
+				out, err := restart(restartCtx, opts)
+				if err != nil {
+					return out, err
+				}
+				key := out.Restarted[0]
+				out.Session = opts.Session
+				out.ProcessAlive = map[string]bool{key: true}
+				out.AgentRelaunchStatus = map[string]robot.RestartAgentRelaunchStatus{key: robot.RestartAgentRelaunchReady}
+				out.RobotResponse = robot.NewErrorResponse(context.Canceled, robot.ErrCodeTimeout, "caller canceled after the owned replacement recovered")
+				if mode != "no-caller-cancellation" && mode != "cancel-during-confirmation" {
+					cancel()
+				}
+				switch mode {
+				case "success-before-cancel", "cancel-during-confirmation":
+					out.RobotResponse = robot.NewRobotResponse(true)
+				case "generic-error":
+					out.RobotResponse = robot.NewErrorResponse(errors.New("unrelated restart failure"), robot.ErrCodeInternalError, "inspect")
+				case "executor-error":
+					return out, context.Canceled
+				case "failed-pane":
+					out.Failed = []robot.RestartError{{Pane: key, Reason: "respawn ownership is unknown"}}
+				case "unverified-pid":
+					pids := out.PaneShellPIDs[key]
+					pids.After = 0
+					out.PaneShellPIDs[key] = pids
+				case "unknown-agent":
+					out.AgentRelaunchStatus[key] = robot.RestartAgentRelaunchUnknown
+				case "dead-agent":
+					out.ProcessAlive[key] = false
+				case "unexpected-pane":
+					out.Restarted = []string{"999.999"}
+				case "replacement-changed":
+					pane := f.panes[opts.Panes[0]]
+					pane.PID++
+					f.panes[pane.ID] = pane
+				case "account-changed":
+					f.active = "acct-active"
+				case "conversation-changed":
+					f.queryHook = func() { f.wrongConversation = true }
+				}
+				return out, nil
+			}
+			decisions := f.monitor.RunOnce(ctx)
+			if len(decisions) != 1 || f.activated != 1 || f.respawned != 1 || locked || unlocks != 1 {
+				t.Fatalf("canceled recovery started another target or leaked its lock: decisions=%+v activated=%d respawned=%d locked=%t unlocks=%d", decisions, f.activated, f.respawned, locked, unlocks)
+			}
+			decision := decisions[0]
+			wantRecovered := mode == "recovered" || mode == "success-before-cancel" || mode == "cancel-during-confirmation"
+			if decision.ConversationRecovered != wantRecovered || !decision.AccountActivated || !decision.AccountActivationAttempted {
+				t.Fatalf("canceled recovery lost confirmed evidence or promoted uncertainty: mode=%s decision=%+v", mode, decision)
+			}
+			wantState := rotation.StateFailedRecoverable
+			if wantRecovered {
+				wantState = rotation.StateIdle
+				if confirmations < 2 || decision.Action != "recovered" {
+					t.Fatalf("canceled recovery skipped independent native confirmation: confirmations=%d decision=%+v", confirmations, decision)
+				}
+			}
+			if snapshot, ok := fc.lifecycle.Snapshot(decision.PaneID); !ok || snapshot.State != wantState {
+				t.Fatalf("lifecycle discarded recovery evidence: snapshot=%+v exists=%t want=%s", snapshot, ok, wantState)
+			}
+			if _, ok := fc.lastSwitchAt(fc.cooldownScope(f.panes[decision.PaneID])); !ok || f.provider.AttemptAt.IsZero() || f.provider.ActivatedAt.IsZero() {
+				t.Fatal("cancellation discarded the durable activation or pane cooldown")
+			}
+		})
 	}
 }
 

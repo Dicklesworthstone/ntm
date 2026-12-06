@@ -37,6 +37,8 @@ func TestGetRestartPaneNativeRecoveryBoundaries(t *testing.T) {
 		"stale-pane-after", "stale-spec-after", "stale-cwd-after",
 		"callback-error", "callback-cancel", "stale-final-pid", "stale-respawn-boundary",
 		"respawn-failure", "soft-respawn", "unverified-respawn", "metadata-failure", "delivery-failure",
+		"cancel-after-respawn", "cancel-after-metadata", "cancel-after-respawn-replaced",
+		"cancel-batch-after-metadata", "respawn-failure-after-mutation",
 	} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
@@ -45,11 +47,16 @@ func TestGetRestartPaneNativeRecoveryBoundaries(t *testing.T) {
 			const script = `#!/bin/sh
 set -eu
 if [ "$1" = if-shell ]; then printf '%s\n' "$1" >> "$NTM_NATIVE_RECOVERY_ROOT/calls"; else printf '%s\n' "$*" >> "$NTM_NATIVE_RECOVERY_ROOT/calls"; fi
+suffix=''
+case "$1" in
+  if-shell|display-message) [ "$4" != '%8' ] || suffix='-other' ;;
+  respawn-pane) [ "$3" != '%8' ] || suffix='-other' ;;
+esac
 case "$1" in
   -V) printf 'tmux 3.4\n' ;;
   has-session) ;;
   if-shell)
-    if [ -f "$NTM_NATIVE_RECOVERY_ROOT/respawned" ]; then
+    if [ -f "$NTM_NATIVE_RECOVERY_ROOT/respawned$suffix" ]; then
       pid="$NTM_NATIVE_RECOVERY_NEW_PID"
     elif [ "$NTM_NATIVE_RECOVERY_MODE" = 'stale-respawn-boundary' ] && [ -f "$NTM_NATIVE_RECOVERY_ROOT/first-pid-probe" ]; then
       pid=112
@@ -62,7 +69,7 @@ case "$1" in
     ;;
   display-message)
     case "$*" in *'@ntm_agent_type'*) printf '[cod]\n'; exit 0 ;; esac
-    if [ -f "$NTM_NATIVE_RECOVERY_ROOT/respawned" ]; then
+    if [ -f "$NTM_NATIVE_RECOVERY_ROOT/respawned$suffix" ]; then
       case "$NTM_NATIVE_RECOVERY_MODE" in
         unverified-respawn) exit 55 ;;
         soft-respawn) printf '111\n' ;;
@@ -87,7 +94,8 @@ case "$1" in
   respawn-pane)
     [ -f "$NTM_NATIVE_RECOVERY_ROOT/activated" ] || exit 51
     [ "$NTM_NATIVE_RECOVERY_MODE" != 'respawn-failure' ] || exit 52
-    : > "$NTM_NATIVE_RECOVERY_ROOT/respawned"
+    : > "$NTM_NATIVE_RECOVERY_ROOT/respawned$suffix"
+    [ "$NTM_NATIVE_RECOVERY_MODE" != 'respawn-failure-after-mutation' ] || exit 52
     ;;
   set-option) ;;
   send-keys)
@@ -169,7 +177,7 @@ func TestGetRestartPaneNativeRecoveryTransportHelper(t *testing.T) {
 		}
 	}
 	deps := &RestartPaneDependencies{
-		ListPanes: func(context.Context, string) ([]tmux.Pane, error) {
+		ListPanes: func(observeCtx context.Context, _ string) ([]tmux.Pane, error) {
 			listCalls++
 			if mode == "missing-target" {
 				return nil, nil
@@ -186,14 +194,31 @@ func TestGetRestartPaneNativeRecoveryTransportHelper(t *testing.T) {
 			}
 			if _, err := os.Stat(filepath.Join(root, "respawned")); err == nil {
 				livePane.PID, livePane.Command = os.Getpid(), "sh"
+				if mode == "cancel-after-respawn" || mode == "cancel-after-respawn-replaced" {
+					cancel()
+					if mode == "cancel-after-respawn-replaced" {
+						livePane.PID++
+					}
+				}
+				if strings.HasPrefix(mode, "cancel-after-") && observeCtx != ctx {
+					if observeCtx.Err() != nil {
+						t.Fatalf("replacement recovery inherited caller cancellation: %v", observeCtx.Err())
+					}
+					if deadline, ok := observeCtx.Deadline(); !ok || time.Until(deadline) > time.Minute {
+						t.Fatal("replacement recovery must have an independent bounded deadline")
+					}
+				}
 				if _, err := os.Stat(filepath.Join(root, "launched")); err == nil {
 					livePane.Command = "codex"
 				}
 			}
 			panes := []tmux.Pane{livePane}
-			if mode == "multiple-targets" {
+			if mode == "multiple-targets" || mode == "cancel-batch-after-metadata" {
 				other := pane
 				other.ID, other.Index, other.NTMIndex = "%8", 2, 3
+				if _, err := os.Stat(filepath.Join(root, "respawned-other")); err == nil {
+					other.PID, other.Command = os.Getpid(), "sh"
+				}
 				panes = append(panes, other)
 			}
 			return panes, nil
@@ -242,6 +267,9 @@ func TestGetRestartPaneNativeRecoveryTransportHelper(t *testing.T) {
 			}
 			recorded = &spec
 			appendEvent("metadata")
+			if mode == "cancel-after-metadata" || mode == "cancel-batch-after-metadata" {
+				cancel()
+			}
 			data, err := json.Marshal(spec)
 			if err != nil {
 				return err
@@ -283,6 +311,20 @@ func TestGetRestartPaneNativeRecoveryTransportHelper(t *testing.T) {
 	switch mode {
 	case "multiple-targets":
 		opts.Panes = nil
+	case "cancel-batch-after-metadata":
+		opts.Panes = []string{pane.ID, "%8"}
+		opts.Recovery = nil
+		opts.Prompt = "keep working on the existing task"
+		if err := os.WriteFile(filepath.Join(root, "activated"), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		SetRestartPaneIdentityHook(func(_ context.Context, _ string, targets []RestartedAgentPane) []string {
+			for _, target := range targets {
+				appendEvent("identity:" + target.PaneID)
+			}
+			return nil
+		})
+		t.Cleanup(func() { SetRestartPaneIdentityHook(nil) })
 	case "prompt-override":
 		opts.Prompt = "a different task"
 	case "model-override":
@@ -307,7 +349,31 @@ func TestGetRestartPaneNativeRecoveryTransportHelper(t *testing.T) {
 		}
 		return
 	}
-	if mode == "success" || mode == "delivery-failure" {
+	if mode == "cancel-batch-after-metadata" {
+		if ctx.Err() == nil || out.Success || out.ErrorCode != ErrCodeTimeout || !out.AgentRelaunched["1"] || !out.ProcessAlive["1"] ||
+			!reflect.DeepEqual(out.Restarted, []string{"1"}) || recorded == nil || !reflect.DeepEqual(*recorded, saved) {
+			t.Fatalf("batch cancellation stranded the current replacement or started another target: output=%+v recorded=%+v calls=%s", out, recorded, log)
+		}
+		if strings.Count(log, "respawn-pane") != 1 || strings.Count(log, "identity:%7") != 1 || strings.Contains(log, "identity:%8") ||
+			strings.Contains(log, opts.Prompt) || out.PromptSent || out.PromptDelivery["1"] != RestartPromptSkipped {
+			t.Fatalf("canceled batch mutated a later pane or dispatched new work: output=%+v calls=%s", out, log)
+		}
+		identityAt, metadataAt, sendAt := strings.Index(log, "identity:%7"), strings.Index(log, "metadata\n"), strings.Index(log, "send-keys")
+		if identityAt < 0 || metadataAt <= identityAt || sendAt <= metadataAt {
+			t.Fatalf("replacement launched before its identity and saved settings were restored: %s", log)
+		}
+		skipped := false
+		for _, failure := range out.Failed {
+			if failure.Pane == "2" && strings.Contains(failure.Reason, "respawn skipped") {
+				skipped = true
+			}
+		}
+		if !skipped {
+			t.Fatalf("canceled later target was not reported as untouched: %+v", out)
+		}
+		return
+	}
+	if mode == "success" || mode == "delivery-failure" || mode == "cancel-after-respawn" || mode == "cancel-after-metadata" {
 		expected := saved
 		expected.Command = "/opt/codex resume 'current-conversation' --model saved/model -c 'model_reasoning_effort=high' --custom=retained"
 		if recorded == nil || !reflect.DeepEqual(*recorded, expected) {
@@ -331,6 +397,16 @@ func TestGetRestartPaneNativeRecoveryTransportHelper(t *testing.T) {
 			}
 			return
 		}
+		if mode == "cancel-after-respawn" || mode == "cancel-after-metadata" {
+			if ctx.Err() == nil || out.Success || out.ErrorCode != ErrCodeTimeout ||
+				!out.AgentRelaunched["1"] || !out.ProcessAlive["1"] || out.AgentRelaunchStatus["1"] != RestartAgentRelaunchReady {
+				t.Fatalf("caller cancellation stranded the confirmed replacement or hid cancellation: %+v", out)
+			}
+			if strings.Count(log, "respawn-pane") != 1 || out.PromptSent || out.BeadAssigned != "" {
+				t.Fatalf("canceled recovery repeated teardown or dispatched new work: output=%+v calls=%s", out, log)
+			}
+			return
+		}
 	}
 	if out.Success {
 		t.Fatalf("incomplete native recovery reported success: mode=%s output=%+v calls=%s", mode, out, log)
@@ -347,14 +423,15 @@ func TestGetRestartPaneNativeRecoveryTransportHelper(t *testing.T) {
 	wantActivation := 0
 	switch mode {
 	case "stale-pane-after", "stale-spec-after", "stale-cwd-after", "callback-error", "callback-cancel",
-		"stale-final-pid", "stale-respawn-boundary", "respawn-failure", "soft-respawn", "unverified-respawn", "metadata-failure":
+		"stale-final-pid", "stale-respawn-boundary", "respawn-failure", "soft-respawn", "unverified-respawn", "metadata-failure",
+		"cancel-after-respawn-replaced", "respawn-failure-after-mutation":
 		wantActivation = 1
 	}
 	if activationCalls != wantActivation {
 		t.Fatalf("activation crossed a failed preflight: mode=%s got=%d want=%d calls=%s", mode, activationCalls, wantActivation, log)
 	}
 	switch mode {
-	case "respawn-failure", "soft-respawn", "unverified-respawn", "metadata-failure":
+	case "respawn-failure", "soft-respawn", "unverified-respawn", "metadata-failure", "cancel-after-respawn-replaced", "respawn-failure-after-mutation":
 		if !strings.Contains(log, "respawn-pane") || len(out.Failed) == 0 {
 			t.Fatalf("partial respawn effects disappeared: output=%+v calls=%s", out, log)
 		}
