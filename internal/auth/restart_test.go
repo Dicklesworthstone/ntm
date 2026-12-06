@@ -66,6 +66,15 @@ func newRestartTestOrchestrator(t *testing.T, cfg *config.Config, paneID string,
 	return orch, pane
 }
 
+func startPreparedRestartForTest(t *testing.T, orch *Orchestrator, restart RestartContext) error {
+	t.Helper()
+	launch, err := orch.PrepareNewAgentSession(t.Context(), restart)
+	if err != nil {
+		return err
+	}
+	return launch(t.Context())
+}
+
 // =============================================================================
 // NewOrchestrator
 // =============================================================================
@@ -615,7 +624,7 @@ func TestOrchestrator_ExecuteRestartStrategyConfirmsBeforeStopping(t *testing.T)
 		TargetEmail: "backup@example.com",
 		SessionName: "proj",
 		PaneIndex:   1,
-		ProjectDir:  "/data/projects/ntm",
+		ProjectDir:  t.TempDir(),
 	})
 	if err != nil {
 		t.Fatalf("ExecuteRestartStrategy error: %v", err)
@@ -993,7 +1002,7 @@ func TestOrchestrator_GrokRestartFlowsLikeClaude(t *testing.T) {
 		TargetEmail: "backup@example.com",
 		SessionName: "proj",
 		PaneIndex:   9,
-		ProjectDir:  "/data/projects/ntm",
+		ProjectDir:  t.TempDir(),
 	}
 
 	err := orch.ExecuteRestartStrategy(t.Context(), ctx)
@@ -1015,7 +1024,7 @@ func TestOrchestrator_GrokRestartFlowsLikeClaude(t *testing.T) {
 
 	// The relaunch step alone also admits grok panes.
 	calls = map[string]int{}
-	err = orch.StartNewAgentSession(ctx)
+	err = startPreparedRestartForTest(t, orch, ctx)
 	if err != nil {
 		t.Fatalf("StartNewAgentSession() error = %v, want grok relaunch to complete", err)
 	}
@@ -1060,6 +1069,137 @@ func TestOrchestrator_ExecuteRestartStrategyRejectsUnknownProviderBeforeInput(t 
 	err := orch.ExecuteRestartStrategy(t.Context(), RestartContext{PaneID: "%13", Provider: "unknown", AgentType: "cc"})
 	if err == nil || !strings.Contains(err.Error(), "unknown provider") {
 		t.Fatalf("explicit supported agent type must not bypass provider validation: %v", err)
+	}
+}
+
+func TestOrchestrator_ExecuteRestartStrategyPreflightsLaunchBeforeStopping(t *testing.T) {
+	t.Setenv(swarm.ClaudeCredentialStoreEnvVar, "file")
+	metadataErr := errors.New("launch metadata unavailable")
+	for _, tc := range []struct {
+		name      string
+		configure func(*testing.T, *config.Config, *RestartContext, *Orchestrator)
+		wantErr   error
+	}{
+		{
+			name: "invalid command template",
+			configure: func(_ *testing.T, cfg *config.Config, _ *RestartContext, _ *Orchestrator) {
+				cfg.Agents.Claude = "claude --model {{"
+			},
+		},
+		{
+			name: "empty command",
+			configure: func(_ *testing.T, cfg *config.Config, _ *RestartContext, _ *Orchestrator) {
+				cfg.Agents.Claude = ""
+			},
+		},
+		{
+			name: "unsafe command",
+			configure: func(_ *testing.T, cfg *config.Config, _ *RestartContext, _ *Orchestrator) {
+				cfg.Agents.Claude = "claude\nexit"
+			},
+		},
+		{
+			name: "unsafe project directory",
+			configure: func(_ *testing.T, _ *config.Config, restart *RestartContext, _ *Orchestrator) {
+				restart.ProjectDir += "\nother"
+			},
+		},
+		{
+			name: "missing project directory",
+			configure: func(_ *testing.T, _ *config.Config, restart *RestartContext, _ *Orchestrator) {
+				restart.ProjectDir = filepath.Join(restart.ProjectDir, "missing")
+			},
+		},
+		{
+			name: "project path is a regular file",
+			configure: func(t *testing.T, _ *config.Config, restart *RestartContext, _ *Orchestrator) {
+				restart.ProjectDir = filepath.Join(restart.ProjectDir, "file")
+				if err := os.WriteFile(restart.ProjectDir, []byte("not a directory"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "missing configured token",
+			configure: func(_ *testing.T, cfg *config.Config, restart *RestartContext, _ *Orchestrator) {
+				cfg.Agents.ClaudeIsolateCredentials = true
+				cfg.Agents.ClaudeTokenFile = filepath.Join(restart.ProjectDir, "missing-token")
+			},
+		},
+		{
+			name: "unreadable launch metadata",
+			configure: func(_ *testing.T, cfg *config.Config, _ *RestartContext, orch *Orchestrator) {
+				cfg.Agents.ClaudeIsolateCredentials = true
+				orch.readLaunchSpec = func(context.Context, string) (*tmux.AgentLaunchSpec, error) { return nil, metadataErr }
+			},
+			wantErr: metadataErr,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.Default()
+			orch, pane := newRestartTestOrchestrator(t, cfg, "%21", tmux.AgentClaude, "claude")
+			restart := RestartContext{
+				PaneID: pane.ID, Provider: "Claude", AgentType: "cc", SessionName: "proj", ProjectDir: t.TempDir(),
+			}
+			tc.configure(t, cfg, &restart, orch)
+			orch.promptBrowserAuth = func(string) error { return nil }
+			exits, interrupts, metadata, launches := 0, 0, 0, 0
+			orch.sendKeys = func(string, string, bool) error { exits++; pane.Command = "bash"; return nil }
+			orch.sendInterrupt = func(string) error { interrupts++; pane.Command = "bash"; return nil }
+			orch.setLaunchSpec = func(_ context.Context, _ string, spec tmux.AgentLaunchSpec) error {
+				metadata++
+				return spec.Validate(pane.Type)
+			}
+			orch.sendKeysForAgent = func(string, string, bool, tmux.AgentType) error { launches++; return nil }
+			err := orch.ExecuteRestartStrategy(t.Context(), restart)
+			if err == nil || tc.wantErr != nil && !errors.Is(err, tc.wantErr) {
+				t.Fatalf("launch preflight error = %v, want failure %v", err, tc.wantErr)
+			}
+			if pane.Command != "claude" || exits != 0 || interrupts != 0 || metadata != 0 || launches != 0 {
+				t.Fatalf("invalid relaunch stranded the original agent: command=%q exits=%d interrupts=%d metadata=%d launches=%d err=%v", pane.Command, exits, interrupts, metadata, launches, err)
+			}
+			state, ok := orch.lifecycle.Snapshot(pane.ID)
+			if !ok || state.State != rotation.StateIdle || state.LastCheckpoint != "aborted" || orch.lifecycle.IsActive(pane.ID) {
+				t.Fatalf("launch preflight failure did not release an untouched pane: %+v", state)
+			}
+		})
+	}
+}
+
+func TestOrchestrator_ExecuteRestartStrategyCompletesStoppedPaneAfterCancellation(t *testing.T) {
+	t.Parallel()
+	orch, pane := newRestartTestOrchestrator(t, config.Default(), "%21", tmux.AgentCodex, "codex")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	orch.promptBrowserAuth = func(string) error { return nil }
+	exits, interrupts, launches := 0, 0, 0
+	orch.sendKeys = func(string, string, bool) error {
+		exits++
+		pane.Command = "bash"
+		cancel()
+		return nil
+	}
+	orch.sendInterrupt = func(string) error { interrupts++; return nil }
+	orch.setLaunchSpec = func(metadataCtx context.Context, _ string, spec tmux.AgentLaunchSpec) error {
+		if err := metadataCtx.Err(); err != nil {
+			t.Fatalf("stopped pane inherited canceled context during recovery: %v", err)
+		}
+		return spec.Validate(pane.Type)
+	}
+	orch.sendKeysForAgent = func(string, string, bool, tmux.AgentType) error {
+		launches++
+		pane.Command = "codex"
+		return nil
+	}
+	err := orch.ExecuteRestartStrategy(ctx, RestartContext{
+		PaneID: pane.ID, Provider: "Codex", AgentType: "cod", SessionName: "proj", ProjectDir: t.TempDir(),
+	})
+	if !errors.Is(err, context.Canceled) || exits != 1 || interrupts != 0 || launches != 1 || pane.Command != "codex" {
+		t.Fatalf("cancellation left stopped pane unrecovered or was swallowed: exits=%d interrupts=%d launches=%d command=%q err=%v", exits, interrupts, launches, pane.Command, err)
+	}
+	state, ok := orch.lifecycle.Snapshot(pane.ID)
+	if !ok || state.State != rotation.StateIdle || state.LastCheckpoint != "completed" || orch.lifecycle.IsActive(pane.ID) {
+		t.Fatalf("recovered pane did not complete and release its lease: %+v", state)
 	}
 }
 
@@ -1350,7 +1490,7 @@ func TestOrchestrator_StartNewAgentSession(t *testing.T) {
 		t.Parallel()
 
 		orch := NewOrchestrator(config.Default())
-		if err := orch.StartNewAgentSession(RestartContext{Provider: "unknown"}); err == nil {
+		if err := startPreparedRestartForTest(t, orch, RestartContext{Provider: "unknown"}); err == nil {
 			t.Fatal("expected error for unknown provider")
 		}
 	})
@@ -1397,10 +1537,10 @@ func TestOrchestrator_StartNewAgentSession(t *testing.T) {
 			ModelAlias:  "",
 			SessionName: "proj",
 			PaneIndex:   2,
-			ProjectDir:  "/data/projects/ntm",
+			ProjectDir:  t.TempDir(),
 		}
 
-		if err := orch.StartNewAgentSession(ctx); err != nil {
+		if err := startPreparedRestartForTest(t, orch, ctx); err != nil {
 			t.Fatalf("StartNewAgentSession error: %v", err)
 		}
 		if sanitizeInput == "" {
@@ -1444,9 +1584,9 @@ func TestOrchestrator_StartNewAgentSession(t *testing.T) {
 			Provider:    "claude",
 			SessionName: "proj",
 			PaneIndex:   1,
-			ProjectDir:  "/data/projects/ntm",
+			ProjectDir:  t.TempDir(),
 		}
-		if err := orch.StartNewAgentSession(ctx); !errors.Is(err, want) {
+		if err := startPreparedRestartForTest(t, orch, ctx); !errors.Is(err, want) {
 			t.Fatalf("sanitize error = %v, want %v", err, want)
 		}
 	})
@@ -1469,9 +1609,9 @@ func TestOrchestrator_StartNewAgentSession(t *testing.T) {
 			Provider:    "claude",
 			SessionName: "proj",
 			PaneIndex:   1,
-			ProjectDir:  "/data/projects/ntm",
+			ProjectDir:  t.TempDir(),
 		}
-		if err := orch.StartNewAgentSession(ctx); !errors.Is(err, want) {
+		if err := startPreparedRestartForTest(t, orch, ctx); !errors.Is(err, want) {
 			t.Fatalf("build error = %v, want %v", err, want)
 		}
 	})
@@ -1516,7 +1656,7 @@ func TestStartNewAgentSession_ReappliesClaudeCredentialIsolation(t *testing.T) {
 		PaneIndex:   2,
 		ProjectDir:  projectDir,
 	}
-	err := orch.StartNewAgentSession(ctx)
+	err := startPreparedRestartForTest(t, orch, ctx)
 	if err != nil {
 		// On a platform where the credential is not in the config dir (macOS
 		// Keychain), isolation cannot be enforced and the restart must fail
@@ -1563,7 +1703,7 @@ func TestStartNewAgentSession_LeavesNonClaudeRelaunchAlone(t *testing.T) {
 		PaneIndex:   1,
 		ProjectDir:  t.TempDir(),
 	}
-	if err := orch.StartNewAgentSession(ctx); err != nil {
+	if err := startPreparedRestartForTest(t, orch, ctx); err != nil {
 		t.Fatalf("StartNewAgentSession: %v", err)
 	}
 	if strings.Contains(sent, "CLAUDE_CONFIG_DIR") {
@@ -1597,7 +1737,7 @@ func TestAuthRestartReplacesLaunchMetadataBeforeDelivery(t *testing.T) {
 				sent = command
 				return nil
 			}
-			err := orch.StartNewAgentSession(RestartContext{
+			err := startPreparedRestartForTest(t, orch, RestartContext{
 				PaneID: "%41", Provider: "Codex", AgentType: "cod", ModelAlias: "new-model",
 				SessionName: "reauthed", PaneIndex: 1, ProjectDir: t.TempDir(),
 			})
@@ -1654,7 +1794,7 @@ func TestStartNewAgentSession_PreservesClaudeIsolationKeyAndSeparatesMultiWindow
 			sent = cmd
 			return nil
 		}
-		err := orch.StartNewAgentSession(RestartContext{
+		err := startPreparedRestartForTest(t, orch, RestartContext{
 			PaneID:      paneID,
 			Provider:    "Claude",
 			AgentType:   "cc",
@@ -1766,7 +1906,7 @@ func TestAuthRestartDefaultClientGuardsQueuedLaunch(t *testing.T) {
 			orch.lookupPane = fixture.lookupPane
 			orch.verifyShell = fixture.verifyShell
 			orch.inspectShell = fixture.inspectShell
-			err := orch.StartNewAgentSession(RestartContext{
+			err := startPreparedRestartForTest(t, orch, RestartContext{
 				PaneID: "%42", Provider: "Codex", AgentType: "cod", SessionName: "proj", ProjectDir: t.TempDir(),
 			})
 			if tc.reject != "" {
@@ -1934,7 +2074,7 @@ func TestPreflightRestartRetiresForegroundProofOnlyAfterSuccessfulLaunch(t *test
 				}
 				return nil
 			}
-			err := orch.StartNewAgentSession(RestartContext{
+			err := startPreparedRestartForTest(t, orch, RestartContext{
 				PaneID: pane.ID, Provider: "Codex", AgentType: "cod", SessionName: "proj", ProjectDir: t.TempDir(),
 			})
 			if failDelivery && !errors.Is(err, launchErr) || !failDelivery && err != nil {
@@ -1947,6 +2087,123 @@ func TestPreflightRestartRetiresForegroundProofOnlyAfterSuccessfulLaunch(t *test
 				}
 			} else if err != nil {
 				t.Fatalf("successful launch retained an obsolete foreground binding: %v", err)
+			}
+		})
+	}
+}
+
+func TestPrepareNewAgentSessionDefersProvisioningAndKeepsValidatedInputs(t *testing.T) {
+	t.Setenv(swarm.ClaudeCredentialStoreEnvVar, "file")
+	for _, cancelLaunch := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cancel_launch=%t", cancelLaunch), func(t *testing.T) {
+			cfg := config.Default()
+			cfg.Agents.Claude = "claude --approved-flag"
+			cfg.Agents.ClaudeIsolateCredentials = true
+			cfg.Agents.ClaudeTokenFile = ""
+			orch, pane := newRestartTestOrchestrator(t, cfg, "%42", tmux.AgentClaude, "claude")
+			projectDir := t.TempDir()
+			isolationDir := filepath.Join(projectDir, ".ntm", "claude-homes", "proj", "controller")
+			orch.readLaunchSpec = func(context.Context, string) (*tmux.AgentLaunchSpec, error) {
+				return &tmux.AgentLaunchSpec{
+					Version: tmux.AgentLaunchSpecVersion, AgentType: tmux.AgentClaude, Command: "claude",
+					ClaudeIsolateCredentials: true, ClaudeIsolationKey: "controller",
+				}, nil
+			}
+			var saved tmux.AgentLaunchSpec
+			metadata, sends := 0, 0
+			orch.setLaunchSpec = func(_ context.Context, _ string, spec tmux.AgentLaunchSpec) error {
+				metadata++
+				saved = spec
+				return spec.Validate(pane.Type)
+			}
+			sent := ""
+			orch.sendKeysForAgent = func(_ string, command string, _ bool, _ tmux.AgentType) error {
+				sends++
+				sent = command
+				return nil
+			}
+			launch, err := orch.PrepareNewAgentSession(t.Context(), RestartContext{
+				PaneID: pane.ID, Provider: "Claude", AgentType: "cc", SessionName: "proj", ProjectDir: projectDir,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(isolationDir); !errors.Is(err, os.ErrNotExist) || metadata != 0 || sends != 0 || pane.Command != "claude" {
+				t.Fatalf("launch preparation changed the live pane or provisioned credentials: stat=%v metadata=%d sends=%d command=%q", err, metadata, sends, pane.Command)
+			}
+			cfg.Agents.Claude = "claude --unapproved-flag"
+			cfg.Agents.ClaudeIsolateCredentials = false
+			cfg.Agents.ClaudeTokenFile = filepath.Join(projectDir, "new-missing-token")
+			pane.Command = "bash"
+			launchCtx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if cancelLaunch {
+				cancel()
+			}
+			err = launch(launchCtx)
+			if cancelLaunch {
+				if !errors.Is(err, context.Canceled) || metadata != 0 || sends != 0 {
+					t.Fatalf("canceled launch reached pane mutation: metadata=%d sends=%d err=%v", metadata, sends, err)
+				}
+				if _, err := os.Stat(isolationDir); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("canceled launch provisioned credentials: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if metadata != 1 || sends != 1 || !saved.ClaudeIsolateCredentials || saved.ClaudeIsolationKey != "controller" || !strings.Contains(saved.Command, "--approved-flag") || strings.Contains(saved.Command, "--unapproved-flag") {
+				t.Fatalf("prepared launch adopted changed configuration: metadata=%d sends=%d saved=%+v", metadata, sends, saved)
+			}
+			if !strings.Contains(sent, isolationDir) || !strings.Contains(sent, "--approved-flag") || strings.Contains(sent, "--unapproved-flag") {
+				t.Fatalf("prepared delivery did not preserve validated command and isolation: %q", sent)
+			}
+			if info, err := os.Stat(isolationDir); err != nil || !info.IsDir() {
+				t.Fatalf("successful launch did not provision its isolated directory: %v", err)
+			}
+		})
+	}
+}
+
+func TestPrepareNewAgentSessionRejectsMismatchedAndRemoteInputs(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"relative project directory", "mismatched agent type", "remote Claude isolation", "remote oversized command"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			cfg := config.Default()
+			orch, pane := newRestartTestOrchestrator(t, cfg, "%42", tmux.AgentCodex, "codex")
+			restart := RestartContext{
+				PaneID: pane.ID, Provider: "Codex", AgentType: "cod", SessionName: "proj", ProjectDir: t.TempDir(),
+			}
+			wantMessage := ""
+			switch name {
+			case "relative project directory":
+				restart.ProjectDir = "."
+				wantMessage = "must be absolute"
+			case "mismatched agent type":
+				restart.Provider, restart.AgentType = "Claude", "cc"
+				wantMessage = "does not match"
+			case "remote Claude isolation":
+				pane.Type, pane.RecordedType, pane.Command = tmux.AgentClaude, tmux.AgentClaude, "claude"
+				restart.Provider, restart.AgentType = "Claude", "cc"
+				restart.ProjectDir = filepath.Join(restart.ProjectDir, "remote-only-project")
+				cfg.Agents.ClaudeIsolateCredentials = true
+				orch.client = tmux.NewClient("auth-test-host")
+				wantMessage = "remote host"
+			case "remote oversized command":
+				restart.ProjectDir = filepath.Join(restart.ProjectDir, "remote-only-project")
+				cfg.Agents.Codex = "codex --argument " + strings.Repeat("x", tmux.MaxTypedLaunchCommandBytes)
+				orch.client = tmux.NewClient("auth-test-host")
+				wantMessage = "requires local tmux"
+			}
+			orch.setLaunchSpec = func(context.Context, string, tmux.AgentLaunchSpec) error {
+				t.Fatal("invalid launch preparation mutated pane metadata")
+				return nil
+			}
+			launch, err := orch.PrepareNewAgentSession(t.Context(), restart)
+			if err == nil || launch != nil || !strings.Contains(err.Error(), wantMessage) {
+				t.Fatalf("unsupported launch preparation = %v, want %q", err, wantMessage)
 			}
 		})
 	}
@@ -2171,7 +2428,7 @@ func TestAuthRestartShellLaunchUsesUserModeAndOversizedHandoff(t *testing.T) {
 			orch.verifyShell = fixture.verifyShell
 			orch.inspectShell = fixture.inspectShell
 
-			if err := orch.StartNewAgentSession(RestartContext{
+			if err := startPreparedRestartForTest(t, orch, RestartContext{
 				PaneID: "%42", Provider: tc.provider, AgentType: string(tc.agentType),
 				SessionName: "proj", ProjectDir: t.TempDir(),
 			}); err != nil {
@@ -2209,7 +2466,7 @@ func TestAuthRestartShellLaunchUsesUserModeAndOversizedHandoff(t *testing.T) {
 			return nil
 		}
 
-		err := orch.StartNewAgentSession(RestartContext{
+		err := startPreparedRestartForTest(t, orch, RestartContext{
 			PaneID: "%42", Provider: "Claude", AgentType: "cc",
 			SessionName: "proj", ProjectDir: t.TempDir(),
 		})

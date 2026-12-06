@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -1341,6 +1342,7 @@ type rotateTestOrchestrator struct {
 	startErrors    map[string]error
 	prompt         func(string) error
 	preflight      func(context.Context, string) (auth.RestartTargetCheck, error)
+	prepareLaunch  func(context.Context, auth.RestartContext) (auth.RestartLaunch, error)
 	afterTerminate func(string)
 	afterWait      func(string)
 	afterStart     func(auth.RestartContext)
@@ -1348,6 +1350,7 @@ type rotateTestOrchestrator struct {
 	waited         int
 	prompted       int
 	started        int
+	prepared       []auth.RestartContext
 	restarts       []auth.RestartContext
 }
 
@@ -1382,6 +1385,19 @@ func (o *rotateTestOrchestrator) PromptBrowserAuth(email string) error {
 		return o.prompt(email)
 	}
 	return nil
+}
+
+func (o *rotateTestOrchestrator) PrepareNewAgentSession(ctx context.Context, restart auth.RestartContext) (auth.RestartLaunch, error) {
+	o.prepared = append(o.prepared, restart)
+	if o.prepareLaunch != nil {
+		return o.prepareLaunch(ctx, restart)
+	}
+	return func(launchCtx context.Context) error {
+		if err := launchCtx.Err(); err != nil {
+			return err
+		}
+		return o.StartNewAgentSession(restart)
+	}, nil
 }
 
 func (o *rotateTestOrchestrator) StartNewAgentSession(ctx auth.RestartContext) error {
@@ -1814,6 +1830,153 @@ func TestRotateAllLimitedStopsBeforeRelaunchWhenTerminationFails(t *testing.T) {
 	}
 }
 
+func TestRotateAllLimitedFinishesStoppedPaneAfterCancellation(t *testing.T) {
+	panes := []tmux.Pane{
+		{ID: "%7801", PID: 47801, Index: 1, Title: "first", Type: tmux.AgentClaude},
+		{ID: "%7802", PID: 47802, Index: 2, Title: "second", Type: tmux.AgentCodex},
+	}
+	orch := &rotateTestOrchestrator{}
+	setupRotateAllLimitedTest(t, panes, orch)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	orch.afterTerminate = func(paneID string) {
+		if paneID != panes[0].ID {
+			t.Fatalf("cancellation stopped another pane: %s", paneID)
+		}
+		cancel()
+	}
+
+	err := rotateAllLimited(ctx, "proj", "backup@example.com", false, true)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("rotation returned %v, want caller cancellation after recovery", err)
+	}
+	if orch.terminated != 1 || orch.waited != 1 || orch.prompted != 1 ||
+		len(orch.restarts) != 1 || orch.restarts[0].PaneID != panes[0].ID {
+		t.Fatalf("cancellation stranded the stopped pane or stopped its sibling: %+v", orch)
+	}
+	fsm := rotation.DefaultLifecycleCoordinator()
+	completed, _ := fsm.Snapshot(panes[0].ID)
+	untouched, _ := fsm.Snapshot(panes[1].ID)
+	if completed.State != rotation.StateIdle || completed.LastCheckpoint != "completed" ||
+		untouched.State != rotation.StateIdle || untouched.LastCheckpoint != "aborted" ||
+		fsm.IsActive(panes[0].ID) || fsm.IsActive(panes[1].ID) {
+		t.Fatalf("cancellation confused recovered and untouched panes: %+v / %+v", completed, untouched)
+	}
+}
+
+func TestRotateAllLimitedPreparesRelaunchesBeforeStopping(t *testing.T) {
+	for i, tc := range []struct {
+		name      string
+		wantError string
+	}{
+		{name: "later pane model cannot be preserved", wantError: "model override"},
+		{name: "later pane template becomes invalid during confirmation", wantError: "generating command"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			panes := []tmux.Pane{
+				{ID: "%" + strconv.Itoa(7820+2*i), PID: 47820 + 2*i, Index: 1, Type: tmux.AgentClaude},
+				{ID: "%" + strconv.Itoa(7821+2*i), PID: 47821 + 2*i, Index: 2, Type: tmux.AgentCodex},
+			}
+			if tc.wantError == "model override" {
+				panes[1].Variant = "fast"
+			}
+			orch := &rotateTestOrchestrator{}
+			workspace := setupRotateAllLimitedTest(t, panes, orch)
+			switch tc.wantError {
+			case "model override":
+				cfg.Agents.Codex = "codex"
+			case "generating command":
+				orch.prompt = func(string) error {
+					cfg.Agents.Codex = "codex {{.Model"
+					return nil
+				}
+			}
+			// Render real templates inside the preparation seam while keeping
+			// process observations isolated. The later pane's configuration
+			// error must prevent the first pane from ever reaching shutdown.
+			orch.prepareLaunch = func(ctx context.Context, restart auth.RestartContext) (auth.RestartLaunch, error) {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				template := cfg.Agents.Claude
+				if restart.AgentType == string(tmux.AgentCodex) {
+					template = cfg.Agents.Codex
+				}
+				_, err := config.GenerateAgentCommand(template, config.AgentTemplateVars{
+					AgentType: restart.AgentType, Model: cfg.Models.GetModelName(restart.AgentType, restart.ModelAlias),
+					ModelAlias: restart.ModelAlias, ModelRequested: restart.ModelAlias != "",
+					SessionName: restart.SessionName, PaneIndex: restart.PaneIndex, ProjectDir: restart.ProjectDir,
+				})
+				if err != nil {
+					return nil, fmt.Errorf("generating command: %w", err)
+				}
+				return func(launchCtx context.Context) error {
+					if err := launchCtx.Err(); err != nil {
+						return err
+					}
+					return orch.StartNewAgentSession(restart)
+				}, nil
+			}
+			// Exercise Cobra's real --all-limited path and session resolution.
+			stub := filepath.Join(t.TempDir(), "tmux")
+			sessionRow := strings.Join([]string{"proj", "1", "0", "1700000000", workspace}, tmux.FieldSeparator)
+			script := "#!/bin/sh\nif [ \"$1\" = list-sessions ]; then\n" +
+				"  printf '%s\\n' " + tmux.ShellQuote(sessionRow) + "\n  exit 0\nfi\n" +
+				"exec " + tmux.ShellQuote(os.Getenv("NTM_TMUX_BINARY")) + " \"$@\"\n"
+			if err := os.WriteFile(stub, []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("NTM_TMUX_BINARY", stub)
+			cmd := newRotateCmd()
+			cmd.SetOut(io.Discard)
+			cmd.SetErr(io.Discard)
+			cmd.SetArgs([]string{"--all-limited", "--account=backup@example.com"})
+			err := cmd.ExecuteContext(t.Context())
+			wantTarget := fmt.Sprintf("prepare limited pane %d (%s)", panes[1].Index, panes[1].ID)
+			if err == nil || !strings.Contains(err.Error(), wantTarget) ||
+				!strings.Contains(err.Error(), tc.wantError) {
+				t.Fatalf("rotation error = %v, want %s preparation failure (%s)", err, wantTarget, tc.wantError)
+			}
+			if orch.terminated != 0 || orch.waited != 0 || orch.prompted != 1 || orch.started != 0 ||
+				len(orch.prepared) != len(panes) {
+				t.Fatalf("invalid relaunch stranded agents or escaped preparation: %+v", orch)
+			}
+			fsm := rotation.DefaultLifecycleCoordinator()
+			for _, pane := range panes {
+				snapshot, ok := fsm.Snapshot(pane.ID)
+				if !ok || snapshot.State != rotation.StateIdle || snapshot.LastCheckpoint != "aborted" || fsm.IsActive(pane.ID) {
+					t.Fatalf("preparation failure retained untouched pane %s: %+v", pane.ID, snapshot)
+				}
+			}
+		})
+	}
+}
+
+func TestRotateAllLimitedRejectsMissingPreparedLaunch(t *testing.T) {
+	panes := []tmux.Pane{
+		{ID: "%7841", PID: 47841, Index: 1, Type: tmux.AgentClaude},
+		{ID: "%7842", PID: 47842, Index: 2, Type: tmux.AgentCodex},
+	}
+	orch := &rotateTestOrchestrator{}
+	setupRotateAllLimitedTest(t, panes, orch)
+	orch.prepareLaunch = func(_ context.Context, restart auth.RestartContext) (auth.RestartLaunch, error) {
+		if restart.PaneID == panes[1].ID {
+			return nil, nil
+		}
+		return func(context.Context) error { return orch.StartNewAgentSession(restart) }, nil
+	}
+	err := rotateAllLimited(t.Context(), "proj", "backup@example.com", false, true)
+	if err == nil || !strings.Contains(err.Error(), "returned no relaunch") ||
+		orch.terminated != 0 || orch.waited != 0 || orch.prompted != 1 || orch.started != 0 {
+		t.Fatalf("missing relaunch reached pane mutation: err=%v calls=%+v", err, orch)
+	}
+	for _, pane := range panes {
+		if rotation.DefaultLifecycleCoordinator().IsActive(pane.ID) {
+			t.Fatalf("missing launch retained pane %s lifecycle lease", pane.ID)
+		}
+	}
+}
+
 func TestRotateAllLimitedStopsBeforeRelaunchWhenShellIsNotReady(t *testing.T) {
 	orch := &rotateTestOrchestrator{waitErr: errors.New("shell still running")}
 	setupRotateAllLimitedTest(t, []tmux.Pane{{ID: "%12", PID: 40012, Index: 2, Title: "limited", Type: tmux.AgentCodex}}, orch)
@@ -2036,9 +2199,10 @@ func TestRotateAllLimitedHonorsCancellationAtActuationBoundaries(t *testing.T) {
 		{stage: "quota"},
 		{stage: "preflight"},
 		{stage: "prompt", prompted: 1},
+		{stage: "launch preparation", prompted: 1},
 		{stage: "process recheck", prompted: 1},
-		{stage: "terminate", terminated: 1, prompted: 1},
-		{stage: "wait", terminated: 1, waited: 1, prompted: 1},
+		{stage: "terminate", terminated: 1, waited: 1, prompted: 1, started: 1},
+		{stage: "wait", terminated: 1, waited: 1, prompted: 1, started: 1},
 		{stage: "start", terminated: 1, waited: 1, prompted: 1, started: 1},
 	}
 	for i, tt := range tests {
@@ -2068,6 +2232,11 @@ func TestRotateAllLimitedHonorsCancellationAtActuationBoundaries(t *testing.T) {
 				orch.preflight = func(context.Context, string) (auth.RestartTargetCheck, error) {
 					return func(context.Context) (bool, error) { cancel(); return false, nil }, nil
 				}
+			case "launch preparation":
+				orch.prepareLaunch = func(context.Context, auth.RestartContext) (auth.RestartLaunch, error) {
+					cancel()
+					return func(context.Context) error { return nil }, nil
+				}
 			case "terminate":
 				orch.afterTerminate = func(string) { cancel() }
 			case "wait":
@@ -2093,22 +2262,14 @@ func TestRotateAllLimitedHonorsCancellationAtActuationBoundaries(t *testing.T) {
 				if fsm.IsActive(pane.ID) {
 					t.Fatalf("cancellation left pane %s lifecycle active", pane.ID)
 				}
-				if tt.stage == "preflight" || tt.stage == "prompt" || tt.stage == "process recheck" {
+				if tt.stage == "preflight" || tt.stage == "prompt" || tt.stage == "launch preparation" || tt.stage == "process recheck" {
 					snapshot, ok := fsm.Snapshot(pane.ID)
 					if !ok || snapshot.State != rotation.StateIdle || snapshot.LastCheckpoint != "aborted" {
 						t.Fatalf("cancellation during %s did not release untouched pane %s: %+v", tt.stage, pane.ID, snapshot)
 					}
 				}
 			}
-			if tt.stage == "terminate" {
-				started, _ := fsm.Snapshot(panes[0].ID)
-				untouched, _ := fsm.Snapshot(panes[1].ID)
-				if started.State != rotation.StateFailedRecoverable || started.LastCheckpoint != "terminate_session" ||
-					untouched.State != rotation.StateIdle || untouched.LastCheckpoint != "aborted" {
-					t.Fatalf("cancellation confused changed and untouched panes: %+v / %+v", started, untouched)
-				}
-			}
-			if tt.stage == "start" {
+			if tt.stage == "terminate" || tt.stage == "wait" || tt.stage == "start" {
 				completed, _ := fsm.Snapshot(panes[0].ID)
 				unstarted, _ := fsm.Snapshot(panes[1].ID)
 				if completed.State != rotation.StateIdle || completed.LastCheckpoint != "completed" ||
@@ -2271,9 +2432,22 @@ func TestRotateAllLimitedSharesLifecycleThroughSuccessfulBatch(t *testing.T) {
 		}
 	}
 	var events []string
+	orch.prepareLaunch = func(_ context.Context, restart auth.RestartContext) (auth.RestartLaunch, error) {
+		assertState(restart.PaneID, rotation.StateDraining)
+		if orch.prompted != 1 || orch.terminated != 0 || orch.started != 0 {
+			t.Fatalf("prepared %s after mutation or before confirmation: %+v", restart.PaneID, orch)
+		}
+		events = append(events, "prepare:"+restart.PaneID)
+		return func(launchCtx context.Context) error {
+			if err := launchCtx.Err(); err != nil {
+				return err
+			}
+			return orch.StartNewAgentSession(restart)
+		}, nil
+	}
 	orch.afterTerminate = func(paneID string) {
 		assertState(paneID, rotation.StateDraining)
-		if orch.prompted != 1 || orch.started != orch.terminated-1 {
+		if orch.prompted != 1 || len(orch.prepared) != len(panes) || orch.started != orch.terminated-1 {
 			t.Fatalf("stopped %s out of order: %+v", paneID, orch)
 		}
 		events = append(events, "terminate:"+paneID)
@@ -2303,7 +2477,7 @@ func TestRotateAllLimitedSharesLifecycleThroughSuccessfulBatch(t *testing.T) {
 	if orch.terminated != 2 || orch.waited != 2 || orch.prompted != 1 || orch.started != 2 {
 		t.Fatalf("successful batch calls = %+v", orch)
 	}
-	wantEvents := []string{"prompt", "terminate:%7401", "wait:%7401", "start:%7401", "terminate:%7402", "wait:%7402", "start:%7402"}
+	wantEvents := []string{"prompt", "prepare:%7401", "prepare:%7402", "terminate:%7401", "wait:%7401", "start:%7401", "terminate:%7402", "wait:%7402", "start:%7402"}
 	if !reflect.DeepEqual(events, wantEvents) {
 		t.Fatalf("batch rotation order = %v, want %v", events, wantEvents)
 	}

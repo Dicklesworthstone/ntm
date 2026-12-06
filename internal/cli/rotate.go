@@ -26,7 +26,7 @@ type rotationOrchestrator interface {
 	TerminateSession(paneID string, provider string) error
 	WaitForShellPrompt(paneID string, timeout time.Duration) error
 	PromptBrowserAuth(email string) error
-	StartNewAgentSession(ctx auth.RestartContext) error
+	PrepareNewAgentSession(context.Context, auth.RestartContext) (auth.RestartLaunch, error)
 }
 
 type reauthRotationOrchestrator interface {
@@ -480,6 +480,7 @@ func rotateAllLimited(ctx context.Context, session, targetAccount string, dryRun
 	type batchLifecycle struct {
 		lease      *rotation.LifecycleLease
 		check      auth.RestartTargetCheck
+		launch     auth.RestartLaunch
 		checkpoint string
 		mutated    bool
 		completed  bool
@@ -588,6 +589,35 @@ func rotateAllLimited(ctx context.Context, session, targetAccount string, dryRun
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	// Validate every relaunch after confirmation, while all agents are still
+	// running. A later pane's invalid template, token or workspace must not
+	// strand an earlier pane that has already been stopped.
+	for i, p := range limitedPanes {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		restartCtx := auth.RestartContext{
+			PaneID:      p.ID,
+			Provider:    normalizedProviderName(p.Type),
+			AgentType:   string(p.Type.Canonical()),
+			TargetEmail: targetAccount,
+			ModelAlias:  p.Variant,
+			SessionName: session,
+			PaneIndex:   p.Index,
+			ProjectDir:  projectDir,
+		}
+		launch, err := orchestrator.PrepareNewAgentSession(ctx, restartCtx)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		if err != nil {
+			return fmt.Errorf("prepare limited pane %d (%s) relaunch: %w", p.Index, p.ID, err)
+		}
+		if launch == nil {
+			return fmt.Errorf("prepare limited pane %d (%s) returned no relaunch", p.Index, p.ID)
+		}
+		lifecycles[i].launch = launch
+	}
 	// Recheck the whole batch before its first termination, so a replacement
 	// in a later pane cannot leave earlier, unchanged agents stopped.
 	for i := range limitedPanes {
@@ -642,37 +672,22 @@ func rotateAllLimited(ctx context.Context, session, targetAccount string, dryRun
 		if err := orchestrator.TerminateSession(p.ID, normalizedProviderName(p.Type)); err != nil {
 			return fmt.Errorf("terminate limited pane %d (%s): %w", p.Index, p.ID, err)
 		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
+		// Once shutdown succeeds, finish this pane's bounded restart even if
+		// the caller cancels. Cancellation still prevents stopping later panes.
+		// Shell waiting and the prepared launcher retain their own deadlines.
+		recoveryCtx := context.WithoutCancel(ctx)
 		lifecycle.checkpoint = "wait_for_shell"
 		if err := orchestrator.WaitForShellPrompt(p.ID, 5*time.Second); err != nil {
 			return fmt.Errorf("wait for shell prompt in limited pane %d (%s): %w", p.Index, p.ID, err)
 		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
 		if err := fsm.Transition(lifecycle.lease, rotation.StateHandingOff, "relaunch_after_confirmation"); err != nil {
-			return err
-		}
-		if err := ctx.Err(); err != nil {
 			return err
 		}
 		// Finish this restart before stopping the next agent. A later pane
 		// can fail to drain without leaving earlier panes at a shell.
 		fmt.Printf("  Starting %s...\n", p.Title)
-		restartCtx := auth.RestartContext{
-			PaneID:      p.ID,
-			Provider:    normalizedProviderName(p.Type),
-			AgentType:   string(p.Type.Canonical()),
-			TargetEmail: targetAccount,
-			ModelAlias:  p.Variant,
-			SessionName: session,
-			PaneIndex:   p.Index,
-			ProjectDir:  projectDir,
-		}
 		lifecycle.checkpoint = "start_new_session"
-		if err := orchestrator.StartNewAgentSession(restartCtx); err != nil {
+		if err := lifecycle.launch(recoveryCtx); err != nil {
 			fmt.Printf("    Error starting: %v\n", err)
 			lifecycle.failure = fmt.Errorf("start limited pane %d (%s): %w", p.Index, p.ID, err)
 			startErrs = append(startErrs, lifecycle.failure)

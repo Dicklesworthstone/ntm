@@ -19,6 +19,7 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/plugins"
 	"github.com/Dicklesworthstone/ntm/internal/policy"
 	"github.com/Dicklesworthstone/ntm/internal/process"
+	"github.com/Dicklesworthstone/ntm/internal/resilience"
 	"github.com/Dicklesworthstone/ntm/internal/rotation"
 	"github.com/Dicklesworthstone/ntm/internal/swarm"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
@@ -541,6 +542,10 @@ type RestartContext struct {
 // pane and foreground job. It reports an idle shell if the job has exited.
 type RestartTargetCheck func(context.Context) (idle bool, err error)
 
+// RestartLaunch submits an already validated replacement into its original
+// foreground shell. Preparation does not stop agents or provision credentials.
+type RestartLaunch func(context.Context) error
+
 // PreflightRestart pins the restart target before the browser prompt. Repeated
 // calls retain that original proof through every shutdown input; a replacement
 // under the same shell must never become a fresh target midway through restart.
@@ -677,6 +682,10 @@ func (o *Orchestrator) ExecuteRestartStrategy(ctx context.Context, restart Resta
 	if err := o.PromptBrowserAuth(restart.TargetEmail); err != nil {
 		return fmt.Errorf("browser auth prompt: %w", err)
 	}
+	launch, err := o.PrepareNewAgentSession(ctx, restart)
+	if err != nil {
+		return fmt.Errorf("prepare auth restart launch: %w", err)
+	}
 
 	// The operator may take arbitrarily long to confirm. Recheck the pinned
 	// pane and process before sending any exit command or interrupt; a new
@@ -686,6 +695,9 @@ func (o *Orchestrator) ExecuteRestartStrategy(ctx context.Context, restart Resta
 		return fmt.Errorf("recheck auth restart target: %w", err)
 	}
 	if !idle {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		fsmCheckpoint = "terminate_session"
 		mutated = true
 		if err := o.TerminateSession(restart.PaneID, restart.Provider); err != nil {
@@ -709,8 +721,14 @@ func (o *Orchestrator) ExecuteRestartStrategy(ctx context.Context, restart Resta
 	// startup and authentication remain observable through the agent monitors.
 	fsmCheckpoint = "start_new_session"
 	recoveryHint = "relaunch agent command in pane"
+	launchCtx := ctx
+	if mutated {
+		// Once shutdown has started, finish this pane's bounded recovery even
+		// if the caller cancels. Returning first would strand its idle shell.
+		launchCtx = context.WithoutCancel(ctx)
+	}
 	mutated = true
-	if err := o.StartNewAgentSession(restart); err != nil {
+	if err := launch(launchCtx); err != nil {
 		return err
 	}
 	fsmCheckpoint = "verifying"
@@ -722,7 +740,7 @@ func (o *Orchestrator) ExecuteRestartStrategy(ctx context.Context, restart Resta
 		return err
 	}
 	completed = true
-	return nil
+	return ctx.Err()
 }
 
 // TerminateSession stops input as soon as the original shell is foreground.
@@ -822,21 +840,48 @@ func promptBrowserAuth(input io.Reader, output io.Writer, email string) error {
 	return nil
 }
 
-// StartNewAgentSession launches the agent command in the pane
-func (o *Orchestrator) StartNewAgentSession(ctx RestartContext) error {
+// PrepareNewAgentSession validates the replacement while the selected agent is
+// still running. The returned launch keeps those exact inputs and defers all
+// credential provisioning, pane metadata and input until the shell is ready.
+func (o *Orchestrator) PrepareNewAgentSession(parent context.Context, ctx RestartContext) (RestartLaunch, error) {
+	if parent == nil {
+		return nil, errors.New("auth launch preparation context is required")
+	}
+	if err := parent.Err(); err != nil {
+		return nil, err
+	}
 	if err := validateAutomatedRestartContext(ctx); err != nil {
-		return err
+		return nil, err
 	}
 
 	prov := rotation.GetProvider(ctx.Provider)
 	if prov == nil {
-		return fmt.Errorf("unknown provider: %s", ctx.Provider)
+		return nil, fmt.Errorf("unknown provider: %s", ctx.Provider)
 	}
-	preflight, stopPreflight := context.WithTimeout(context.Background(), tmux.DefaultCommandTimeout)
-	_, shellErr := o.restartShell(preflight, ctx.PaneID)
-	stopPreflight()
-	if shellErr != nil {
-		return shellErr
+	preflight, stopPreflight := context.WithTimeout(parent, tmux.DefaultCommandTimeout)
+	defer stopPreflight()
+	pane, err := o.observeRestartPane(preflight, ctx.PaneID)
+	if err != nil {
+		return nil, err
+	}
+	client := o.client
+	if client == nil {
+		client = tmux.DefaultClient
+	}
+	if strings.TrimSpace(ctx.ProjectDir) == "" {
+		return nil, errors.New("auth restart working directory is required")
+	}
+	if !filepath.IsAbs(ctx.ProjectDir) {
+		return nil, errors.New("auth restart working directory must be absolute")
+	}
+	if client.Remote == "" {
+		info, err := os.Stat(ctx.ProjectDir)
+		if err != nil {
+			return nil, fmt.Errorf("inspect auth restart working directory: %w", err)
+		}
+		if !info.IsDir() {
+			return nil, errors.New("auth restart working directory is not a directory")
+		}
 	}
 
 	var agentCmdTemplate string
@@ -898,8 +943,11 @@ func (o *Orchestrator) StartNewAgentSession(ctx RestartContext) error {
 		case "Gemini":
 			agentCmdTemplate, agentType = o.cfg.Agents.Gemini, "gmi"
 		default:
-			return fmt.Errorf("unsupported provider: %s", prov.Name())
+			return nil, fmt.Errorf("unsupported provider: %s", prov.Name())
 		}
+	}
+	if tmux.AgentType(agentType).Canonical() != pane.Type.Canonical() {
+		return nil, fmt.Errorf("auth restart command does not match the selected pane type: %w", tmux.ErrPaneIdentityChanged)
 	}
 
 	// Resolve model
@@ -921,7 +969,7 @@ func (o *Orchestrator) StartNewAgentSession(ctx RestartContext) error {
 	}
 	agentCmd, err := config.GenerateAgentCommand(agentCmdTemplate, vars)
 	if err != nil {
-		return fmt.Errorf("generating command: %w", err)
+		return nil, fmt.Errorf("generating command: %w", err)
 	}
 	if len(pluginEnv) > 0 {
 		keys := make([]string, 0, len(pluginEnv))
@@ -949,15 +997,15 @@ func (o *Orchestrator) StartNewAgentSession(ctx RestartContext) error {
 		Command: agentCmd, Model: resolvedModel, ModelAlias: ctx.ModelAlias,
 	}
 	if agentType == "cc" && o.cfg.Agents.ClaudeIsolateCredentials {
+		if client.Remote != "" {
+			return nil, errors.New("Claude credential isolation for auth restart must be prepared on the remote host")
+		}
 		launchSpec.ClaudeIsolateCredentials = true
 		launchSpec.ClaudeTokenFile, err = swarm.ResolveClaudeSetupTokenFile(o.cfg.Agents.ClaudeTokenFile)
 		if err != nil {
-			return fmt.Errorf("capture auth restart token file reference: %w", err)
+			return nil, fmt.Errorf("capture auth restart token file reference: %w", err)
 		}
 	}
-
-	metadataCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
 
 	// Per-pane Claude credential isolation (GH#237). Reuse the pane's recorded
 	// ClaudeIsolationKey when present so restarts keep the same isolated config
@@ -967,7 +1015,11 @@ func (o *Orchestrator) StartNewAgentSession(ctx RestartContext) error {
 	if agentType == "cc" && o.cfg.Agents.ClaudeIsolateCredentials {
 		isolationKey := ""
 		if o.readLaunchSpec != nil && strings.TrimSpace(ctx.PaneID) != "" {
-			if existing, readErr := o.readLaunchSpec(metadataCtx, ctx.PaneID); readErr == nil && existing != nil {
+			existing, readErr := o.readLaunchSpec(preflight, ctx.PaneID)
+			if readErr != nil {
+				return nil, fmt.Errorf("read auth restart isolation settings: %w", readErr)
+			}
+			if existing != nil {
 				isolationKey = strings.TrimSpace(existing.ClaudeIsolationKey)
 			}
 		}
@@ -979,72 +1031,106 @@ func (o *Orchestrator) StartNewAgentSession(ctx RestartContext) error {
 			}
 		}
 		launchSpec.ClaudeIsolationKey = isolationKey
-		claudeEnv, isoErr := swarm.ProvisionClaudeIsolationForKey(o.cfg, ctx.ProjectDir, ctx.SessionName, isolationKey)
-		if isoErr != nil {
-			return fmt.Errorf("isolating credentials for claude pane %s: %w", isolationKey, isoErr)
-		}
-		agentCmd = claudeEnv.ApplyToCommand(agentCmd)
+	}
+	plan, err := resilience.PreflightAgentLaunchSpec(preflight, o.cfg, launchSpec, ctx.ProjectDir)
+	if err != nil {
+		return nil, fmt.Errorf("preflight auth restart launch settings: %w", err)
+	}
+	preview, err := plan.PreviewInPlace(preflight, ctx.ProjectDir, ctx.SessionName, ctx.PaneIndex)
+	if err != nil {
+		return nil, fmt.Errorf("preview auth restart launch: %w", err)
 	}
 
 	// Sanitize and build proper shell command with cd
-	safeAgentCmd, err := o.sanitizePaneCommand(agentCmd)
+	safeAgentCmd, err := o.sanitizePaneCommand(preview)
 	if err != nil {
-		return fmt.Errorf("invalid agent command: %w", err)
+		return nil, fmt.Errorf("invalid agent command: %w", err)
 	}
 
 	cmd, err := o.buildPaneCommand(ctx.ProjectDir, safeAgentCmd)
 	if err != nil {
-		return fmt.Errorf("building pane command: %w", err)
+		return nil, fmt.Errorf("building pane command: %w", err)
 	}
-
-	client := o.client
-	if client == nil {
-		client = tmux.DefaultClient
-	}
-
-	// Preflight oversized launch handoff BEFORE mutating pane metadata so
-	// failures never leave stale @ntm_agent_launch state behind.
-	var handoff *tmux.LaunchEnvironment
 	if o.sendKeysForAgent == nil && len(cmd) > tmux.MaxTypedLaunchCommandBytes {
-		handoff, err = client.NewLaunchEnvironment(metadataCtx, nil)
+		if client.Remote != "" {
+			return nil, errors.New("oversized auth restart launch handoff requires local tmux; run rotation on the remote host")
+		}
+		if err := client.PreflightRestartShellContext(preflight); err != nil {
+			return nil, fmt.Errorf("preflight oversized auth restart launch: %w", err)
+		}
+	}
+	if err := preflight.Err(); err != nil {
+		return nil, err
+	}
+	return func(launchCtx context.Context) error {
+		if launchCtx == nil {
+			return errors.New("auth launch context is required")
+		}
+		metadataCtx, cancel := context.WithTimeout(launchCtx, 10*time.Second)
+		defer cancel()
+		if _, err := o.restartShell(metadataCtx, ctx.PaneID); err != nil {
+			return err
+		}
+		prepared, err := plan.PrepareInPlace(metadataCtx, ctx.ProjectDir, ctx.SessionName, ctx.PaneIndex)
 		if err != nil {
-			return fmt.Errorf("prepare oversized auth restart launch handoff: %w", err)
+			return fmt.Errorf("prepare auth restart credentials: %w", err)
 		}
-		defer handoff.Close()
-	}
-
-	if err := o.setLaunchSpec(metadataCtx, ctx.PaneID, launchSpec); err != nil {
-		return fmt.Errorf("record auth restart launch settings: %w", err)
-	}
-
-	// Launch agent command into the bare foreground shell. Use tmux.AgentUser
-	// for real shell delivery so agent-specific paste rules (e.g. Claude /
-	// OpenCode bracketed paste on '/') never corrupt shell commands.
-	agentTypeEnum := tmux.AgentType(agentType)
-	if o.sendKeysForAgent != nil {
-		err = o.sendKeysForAgent(ctx.PaneID, cmd, true, agentTypeEnum)
-	} else {
-		sendCtx, stopSend := context.WithTimeout(context.Background(), tmux.DefaultCommandTimeout)
-		defer stopSend()
-		pane, shellErr := o.restartShell(sendCtx, ctx.PaneID)
-		if shellErr != nil {
-			return shellErr
+		prepared, err = o.sanitizePaneCommand(prepared)
+		if err != nil {
+			return fmt.Errorf("invalid prepared agent command: %w", err)
 		}
-		guardedCtx := tmux.WithObservedPaneAgentType(sendCtx, pane)
-		if handoff != nil {
-			err = handoff.SendIfCurrent(guardedCtx, ctx.PaneID, cmd, true, tmux.AgentUser, pane.PID)
+		prepared, err = o.buildPaneCommand(ctx.ProjectDir, prepared)
+		if err != nil {
+			return fmt.Errorf("building prepared pane command: %w", err)
+		}
+		if prepared != cmd {
+			return errors.New("auth restart launch changed after preparation")
+		}
+
+		// Allocate the private transport only when launching, so an abandoned
+		// confirmation or failed batch preflight owns no provisioning resources.
+		var handoff *tmux.LaunchEnvironment
+		if o.sendKeysForAgent == nil && len(cmd) > tmux.MaxTypedLaunchCommandBytes {
+			handoff, err = client.NewLaunchEnvironment(metadataCtx, nil)
+			if err != nil {
+				return fmt.Errorf("prepare oversized auth restart launch handoff: %w", err)
+			}
+			defer handoff.Close()
+		}
+		if err := o.setLaunchSpec(metadataCtx, ctx.PaneID, launchSpec); err != nil {
+			return fmt.Errorf("record auth restart launch settings: %w", err)
+		}
+
+		// Deliver as shell input so agent-specific paste handling cannot
+		// corrupt the validated launch text.
+		if o.sendKeysForAgent != nil {
+			err = o.sendKeysForAgent(ctx.PaneID, cmd, true, tmux.AgentType(agentType))
 		} else {
-			err = client.SendKeysForAgentIfCurrentContext(guardedCtx, ctx.PaneID, cmd, true, tmux.AgentUser, pane.PID, true)
+			sendCtx, stopSend := context.WithTimeout(launchCtx, tmux.DefaultCommandTimeout)
+			defer stopSend()
+			pane, err := o.restartShell(sendCtx, ctx.PaneID)
+			if err != nil {
+				return err
+			}
+			guardedCtx := tmux.WithObservedPaneAgentType(sendCtx, pane)
+			if handoff != nil {
+				err = handoff.SendIfCurrent(guardedCtx, ctx.PaneID, cmd, true, tmux.AgentUser, pane.PID)
+			} else {
+				err = client.SendKeysForAgentIfCurrentContext(guardedCtx, ctx.PaneID, cmd, true, tmux.AgentUser, pane.PID, true)
+			}
+			if err != nil {
+				return err
+			}
 		}
-	}
-	if err == nil {
-		// Only a completed launch retires the original shutdown proof. Keep
-		// it on partial/failed delivery so a retry cannot adopt another agent.
-		o.paneMu.Lock()
-		delete(o.restartChecks, ctx.PaneID)
-		o.paneMu.Unlock()
-	}
-	return err
+		if err == nil {
+			// Keep the original proof on partial or failed delivery so a retry
+			// cannot adopt another agent under the same persistent shell.
+			o.paneMu.Lock()
+			delete(o.restartChecks, ctx.PaneID)
+			o.paneMu.Unlock()
+		}
+		return err
+	}, nil
 }
 
 func isValidRestartEnvKey(k string) bool {
