@@ -47,7 +47,7 @@ export function renderEnsembles() {
         kind: "source",
         source: ["ensemble"],
         body: `<div class="ens">
-<div class="ens-presets" role="group" aria-label="Built-in ensembles">${presets.map((p, i) => `<button type="button" class="tag" data-p="${i}" aria-pressed="${i === 0}">${escape(p.d)}</button>`).join("")}</div>
+<div class="ens-presets" role="group" aria-label="Built-in ensembles">${presets.map((p, i) => `<button type="button" class="chip" data-p="${i}" aria-pressed="${i === 0}">${escape(p.d)}</button>`).join("")}</div>
 <div class="ens-grid" data-grid role="group" aria-label="The ${nModes} reasoning modes; arrow keys move between them">${facts.modes.categories
           .map((cat) => {
             // Each family in code order: A1, A2, … A8.

@@ -3,6 +3,8 @@
  * makes of it, and the markdown --robot-markdown renders, each with its tokens and a bar against the JSON. Printed
  * at build by src/chapters/automate.ts and redrawn in the browser by figures/encodings.ts.
  */
+import { esc } from "./lib";
+
 export interface Snapshot {
   file: string;
   sessions: number;
@@ -15,7 +17,6 @@ export interface Snapshot {
   markdown_tokens: number;
 }
 
-const esc = (s: string) => s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 export const n = (v: number) => v.toLocaleString("en-US");
 export const saved = (part: number, whole: number) => Math.round((1 - part / whole) * 100);
 

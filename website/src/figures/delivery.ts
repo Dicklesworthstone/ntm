@@ -1,4 +1,5 @@
 import { $, embedded, engine, esc, segmented, type Engine } from "./lib";
+import { marks } from "./_live";
 
 /**
  * The send path, step by step. Whether a prompt goes in as typed keys or one bracketed paste is decided by NTM's own
@@ -99,8 +100,6 @@ export function sendPath(h: H, agent: string, text: string, trouble: Trouble, de
   };
 }
 
-const fmt = (ms: number) => `${ms < 0.1 ? "<0.1" : ms < 10 ? ms.toFixed(1) : ms.toFixed(0)} ms · Go → wasm`;
-
 export default function mount(root: HTMLElement) {
   const harness = embedded<Record<string, H>>(root, "harness");
   const prompts = embedded<[string, string][]>(root, "prompts");
@@ -109,8 +108,7 @@ export default function mount(root: HTMLElement) {
   const area = $<HTMLTextAreaElement>("[data-prompt-text]", root);
   const list = $("[data-steps]", root);
   const outcome = $("[data-outcome]", root);
-  const time = $("[data-time]", root);
-  const parity = $("[data-parity]", root);
+  const m = marks(root);
   let agent = "cc";
   let preset: number | undefined = 1;
   const trouble: Trouble = { busy: false, respawned: false, swallow: false };
@@ -137,10 +135,9 @@ export default function mount(root: HTMLElement) {
       ([r, ms]) => {
         if (n !== asked) return;
         decided = r.paste;
-        time.dataset.state = "live";
-        $("[data-ms]", time).textContent = fmt(ms);
-        parity.dataset.state = known === undefined ? "yours" : known === r.paste ? "match" : "differ";
-        parity.textContent = known === undefined ? "Your prompt, answered live" : known === r.paste ? "✓ Same answer as the build" : "Differs from the build";
+        m.time(ms);
+        if (known === undefined) m.parity("yours", "Your prompt, answered live");
+        else m.parity(known === r.paste ? "match" : "differ");
         draw();
       },
       (err) => console.error(err),

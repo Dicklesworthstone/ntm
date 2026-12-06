@@ -1,8 +1,9 @@
 /**
- * NTM's Go code at build time, for the Spawn, Watch, Send and Assign chapters: the same WebAssembly module the
- * page runs in its worker (engine/dist/ntm.wasm, built by engine/build.sh), started once in Bun while the site is
- * built. A figure prints the answers it computes here, so the page opens on NTM's own verdicts before the browser
- * has started the engine, and the browser's answers to the same inputs can be checked against them.
+ * NTM's Go code at build time, for every answer the site prints before the browser's engine is up: the live
+ * console under the hero (src/theater.ts) and every chapter figure that runs NTM. It is the WebAssembly module
+ * the page runs in its worker (engine/dist/ntm.wasm, built by engine/build.sh), started once in Bun while the
+ * site is built, so an answer printed at build and the answer the browser computes come from the same binary,
+ * and each figure builds its inputs with the same TypeScript in both places.
  *
  * Build-time only: it reads files from disk, so no figure module may import it.
  */
@@ -32,12 +33,23 @@ async function start() {
 
 const fns = g.ntmEngine ?? (await start());
 
-/** One of the engine's demo functions, answered by NTM's Go now; throws the engine's message when it refuses the input. */
-export function go<F extends DemoFn>(fn: F, input: DemoCalls[F][0]): DemoCalls[F][1] {
-  const out = JSON.parse(fns[fn]!(JSON.stringify(input))) as DemoCalls[F][1] & { error?: string };
+/** An answer, or the engine's message when it refused the input ({"error": "…"} and nothing else). */
+function answer<T>(fn: string, json: string): T {
+  const out = JSON.parse(json) as T & { error?: string };
   if (out && typeof out === "object" && Object.keys(out).length === 1 && typeof out.error === "string") throw Error(`${fn}: ${out.error}`);
   return out;
 }
 
-/** internal/agent's reading of a capture, as engine/wasm parse returns it. */
-export const parseAtBuild = (capture: string, hint: string) => JSON.parse(fns.parse!(capture, hint)) as Record<string, unknown>;
+/** One of the engine's demo functions, answered by NTM's Go now; throws the engine's message when it refuses the input. */
+export const go = <F extends DemoFn>(fn: F, input: DemoCalls[F][0]): DemoCalls[F][1] => answer(fn, fns[fn]!(JSON.stringify(input)));
+
+/** internal/agent's reading of a capture, as the engine's parse returns it. */
+export const parseAtBuild = <T>(capture: string, hint: string) => answer<T>("parse", fns.parse!(capture, hint));
+
+/** internal/policy's verdict on a command, as the engine's check returns it. */
+export const checkAtBuild = <T>(command: string) => answer<T>("check", fns.check!(command));
+
+/** Fails the build when a sample no longer shows what the page says about it. */
+export function must(ok: unknown, message: string): asserts ok {
+  if (!ok) throw Error(`build: ${message}`);
+}

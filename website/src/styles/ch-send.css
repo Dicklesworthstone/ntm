@@ -1,5 +1,10 @@
 /* Chapter 03, Send: tmux send-keys against ntm send, and the send path with NTM's own paste-or-type decision. */
 
+/* Without a script the trouble switches would do nothing; the printed send path stands alone. */
+html:not(.js) .delivery-in .field:has(.toggles) {
+  display: none;
+}
+
 /* ---------- send-keys against ntm send ---------- */
 .vs {
   margin-bottom: clamp(1.4rem, 2.6vw, 2rem);
@@ -151,9 +156,9 @@
   border-style: dashed;
   font-size: 0.66rem;
 }
-.delivery-in .gx-time {
+.delivery-in .lv-time {
   justify-self: start;
 }
-#fig-delivery .gx-foot {
+#fig-delivery .lv-foot {
   margin-top: 1.2rem;
 }

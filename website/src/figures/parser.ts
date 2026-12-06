@@ -1,6 +1,6 @@
 import { $, $$, embedded, engine, esc, latest } from "./lib";
 import { RECOMMEND } from "./_recommend";
-import { liveTabLinks } from "./_live-tab";
+import { liveLinks, marks, same } from "./_live";
 
 /**
  * One pane, read the way NTM reads it. internal/agent's parser (engine parse) sets the flags and
@@ -98,9 +98,6 @@ ${h.crashed ? `<p class="hl-note">A crashed pane is counted and, with <code>[res
 <p class="rp-match"><span class="micro">Matched on screen</span>${ev.length ? ev.map((e) => `<code>${esc(e)}</code>`).join(" ") : '<span class="t-dim">no work or limit indicator</span>'}</p></div>`;
 }
 
-const fmt = (ms: number) => `${ms < 0.1 ? "<0.1" : ms < 10 ? ms.toFixed(1) : ms.toFixed(0)} ms · Go → wasm`;
-const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
-
 export default function mount(root: HTMLElement) {
   const items = embedded<Capture[]>(root, "captures");
   const frames = embedded<Frame[]>(root, "frames");
@@ -108,8 +105,7 @@ export default function mount(root: HTMLElement) {
   const area = $<HTMLTextAreaElement>("[data-capture]", root);
   const file = $("[data-file]", root);
   const out = $("[data-out]", root);
-  const badge = $("[data-engine]", root);
-  const parity = $("[data-parity]", root);
+  const m = marks(root);
   const strip = $("[data-strip]", root);
   let current = frames[0]!.item;
   let edited = false;
@@ -143,7 +139,7 @@ export default function mount(root: HTMLElement) {
     live?.(area.value, items[current]!.hint);
   });
 
-  liveTabLinks(root);
+  liveLinks(root);
   engine()
     .then((e) => {
       // While typing, only the reading of the newest capture is shown.
@@ -154,12 +150,11 @@ export default function mount(root: HTMLElement) {
         },
         ({ parse, health, ms }) => {
           show(parse, health);
-          badge.dataset.state = "ok";
-          $("[data-ms]", badge).textContent = fmt(ms);
+          m.time(ms);
           const c = items[current]!;
-          const match = !edited && same(parse, c.parse) && same(health, c.health);
-          parity.dataset.state = edited ? "yours" : match ? "match" : "differ";
-          parity.textContent = edited ? "Your capture, read live" : match ? "✓ Same reading as the build" : "Differs from the build";
+          if (edited) m.parity("yours", "Your capture, read live");
+          else if (same(parse, c.parse) && same(health, c.health)) m.parity("match", "✓ Same reading as the build");
+          else m.parity("differ");
         },
       );
       root.dataset.live = "";

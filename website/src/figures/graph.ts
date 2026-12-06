@@ -1,6 +1,6 @@
 import { $, calm, embedded, engine, esc, onVisible, type Engine } from "./lib";
 import * as W from "./_work-run";
-import { liveTabLinks } from "./_live-tab";
+import { liveLinks, marks, same } from "./_live";
 
 /**
  * `ntm assign --watch` over two epics from NTM's own tracker. Each round is one call to NTM's Go (engine handOut):
@@ -239,21 +239,23 @@ export const scoreKey = (w: Work) =>
 
 /* ---------- The page ---------- */
 
-const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
-const fmt = (ms: number) => `${ms < 0.1 ? "<0.1" : ms < 10 ? ms.toFixed(1) : ms.toFixed(0)} ms · Go → wasm`;
-
 export default function mount(root: HTMLElement) {
   const w = embedded<Work>(root, "work");
   const agent = embedded<Record<string, string>>(root, "colours");
   const sc = w.sc;
   const end = w.rounds.at(-1)!.at;
-  const graph = $<SVGSVGElement>(".wg-graph", root);
-  const lanes = $<SVGSVGElement>(".wg-lanes", root);
+  // The build prints each chart twice, laid out wide and narrow, and CSS shows the one that fits the figure's
+  // width; the page redraws only the one on show.
+  const shown = (chart: "graph" | "lanes") => {
+    // The layout off show is emptied, so the figure holds one copy of each chart.
+    const off = $<SVGSVGElement>(`.wg-${chart}[data-layout="${narrow ? "wide" : "narrow"}"]`, root);
+    if (off.firstChild) off.replaceChildren();
+    return $<SVGSVGElement>(`.wg-${chart}[data-layout="${narrow ? "narrow" : "wide"}"]`, root);
+  };
   const panel = $("[data-round]", root);
   const events = $("[data-events]", root);
   const clock = $("[data-clock]", root);
-  const time = $("[data-time]", root);
-  const parity = $("[data-parity]", root);
+  const m = marks(root);
   const play = $<HTMLButtonElement>('[data-act="play"]', root);
   const approve = $<HTMLButtonElement>('[data-act="approve"]', root);
   const wrapEl = $(".wg", root);
@@ -286,9 +288,11 @@ export default function mount(root: HTMLElement) {
   function draw() {
     const r = rounds.at(-1)!;
     const g = graphSvg(sc, s, r, agent, narrow);
+    const graph = shown("graph");
     graph.setAttribute("viewBox", g.viewBox);
     graph.innerHTML = g.inner;
     const l = lanesSvg(sc, s, agent, end, narrow);
+    const lanes = shown("lanes");
     lanes.setAttribute("viewBox", l.viewBox);
     lanes.innerHTML = l.inner;
     panel.innerHTML = roundView(w, s, r, rounds.length - 1);
@@ -304,10 +308,8 @@ export default function mount(root: HTMLElement) {
   }
 
   function mark(ms: number | undefined, state: "match" | "differ" | "yours" | "build") {
-    time.dataset.state = ms === undefined ? "" : "live";
-    $("[data-ms]", time).textContent = ms === undefined ? "printed at build" : fmt(ms);
-    parity.dataset.state = state;
-    parity.textContent = { match: "✓ Same answer as the build", differ: "Differs from the build", yours: "Your run, answered live", build: "Printed at build by the same Go" }[state];
+    m.time(ms);
+    m.parity(state, state === "yours" ? "Your run, answered live" : undefined);
   }
 
   /** One round: NTM's answer for the panes as they are now, claimed. */
@@ -405,7 +407,7 @@ export default function mount(root: HTMLElement) {
     draw();
   }
 
-  liveTabLinks(root);
+  liveLinks(root);
 
   onVisible(root, (v) => {
     if (!v && playing) stop();

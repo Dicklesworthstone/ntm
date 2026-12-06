@@ -6,7 +6,9 @@ package toonweb
 // clause changed by ../build.sh, so the browser build does not link all of
 // internal/robot; in a browser there is no toon_rust binary to prefer.
 //
-// This file exists only in the browser build of the ntm-tool.com figures.
+// This file exists only in the ntm-tool.com site's builds: the browser's
+// engine, and ../facts, which measures the token corpus with it as
+// TestTokenCorpus_TOONFloor does.
 func Encode(payload any) (string, error) {
 	return toonEncodePureGo(payload, "\t")
 }

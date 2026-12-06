@@ -76,10 +76,16 @@ export default function mount(root: HTMLElement) {
     setCounts();
   });
 
-  let paused = false;
+  // With reduced motion asked for, the session holds still until the reader presses play.
+  let paused = calm;
   let visible = false;
   let timer = 0;
   const period = calm ? 1600 : 720;
+  const label = () => {
+    pause.setAttribute("aria-pressed", String(paused));
+    pause.setAttribute("aria-label", paused ? "Resume the demo" : "Pause the demo");
+  };
+  label();
   const run = () => {
     clearInterval(timer);
     if (!paused && visible && !document.hidden)
@@ -90,8 +96,7 @@ export default function mount(root: HTMLElement) {
   };
   pause.addEventListener("click", () => {
     paused = !paused;
-    pause.setAttribute("aria-pressed", String(paused));
-    pause.setAttribute("aria-label", paused ? "Resume the demo" : "Pause the demo");
+    label();
     run();
   });
   document.addEventListener("visibilitychange", run);

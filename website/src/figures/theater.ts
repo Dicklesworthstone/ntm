@@ -1,37 +1,13 @@
 /**
  * The live console under the hero (#live, printed by src/theater.ts). The page arrives with each tab's first
- * answer already printed, computed at build time by the same Go (engine/theater); this module starts the engine
- * in its worker as the section comes near, then answers every sample, edit and click with NTM's code running in
- * the browser, timing each call and checking each sample's answer against the printed one.
+ * answer already printed, computed at build by the same WebAssembly module; this module starts the engine in its
+ * worker as the section comes near, then answers every sample, edit and click with NTM's code running in the
+ * browser, timing each call and checking each sample's answer against the printed one.
  */
-import samples from "../generated/theater.json";
+import T from "virtual:theater";
 import * as V from "./_theater-view";
-import { $, $$, engine, type Engine } from "./lib";
-
-const T = samples as unknown as V.Theater;
-
-/** Shows only the newest answer: one that arrives after a newer question was asked is dropped. */
-function newest<A extends unknown[], R>(ask: (...a: A) => Promise<R>, show: (r: R) => void, oops: (e: Error) => void) {
-  let n = 0;
-  return (...a: A) => {
-    const k = ++n;
-    ask(...a).then(
-      (r) => k === n && show(r),
-      (e: Error) => k === n && oops(e),
-    );
-  };
-}
-/** Waits for a pause in typing before asking: answers come in well under a frame, but drawing each keystroke's is wasted work. */
-function soon<A extends unknown[]>(f: (...a: A) => void, ms = 110) {
-  let t = 0;
-  return (...a: A) => {
-    clearTimeout(t);
-    t = window.setTimeout(() => f(...a), ms);
-  };
-}
-const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
-/** The worker's clock reads in steps of 0.1 ms in most browsers, so one decimal is all it can honestly show. */
-const fmt = (ms: number) => `${ms < 0.1 ? "<0.1" : ms < 10 ? ms.toFixed(1) : ms.toFixed(0)} ms · Go → wasm`;
+import { $, $$, engine, latest, type Engine } from "./lib";
+import { marks, same, soon } from "./_live";
 
 export default function mount(root: HTMLElement) {
   const started = performance.now();
@@ -45,22 +21,13 @@ export default function mount(root: HTMLElement) {
     (err) => console.error(err),
   );
 
-  /** A panel's shared parts: its timing badge(s), size readout and parity line. */
+  /** A panel's shared parts: its timing badge(s) and parity line, and the size readout beside them. */
   function parts(panel: HTMLElement) {
-    const parity = $("[data-parity]", panel);
     return {
-      time(ms: number, key = "") {
-        const b = $(`[data-time${key ? `="${key}"` : ""}]`, panel);
-        b.dataset.state = "live";
-        $("[data-ms]", b).textContent = fmt(ms);
-      },
+      ...marks(panel),
       size(s: string) {
         $("[data-size]", panel).textContent = V.bytes(s);
         $("[data-lines]", panel).textContent = V.lines(s);
-      },
-      parity(state: "match" | "differ" | "yours" | "error", text?: string) {
-        parity.dataset.state = state;
-        parity.textContent = text ?? { match: "✓ Same answer as the build", differ: "Differs from the build", yours: "Your input, answered live", error: "" }[state];
       },
     };
   }
@@ -76,7 +43,7 @@ export default function mount(root: HTMLElement) {
     const note = $("[data-note]", panel);
     const out = $("[data-result]", panel);
     let sample: V.Sample<V.PaneIn, V.PaneOut> | undefined = T.pane[0];
-    const ask = newest(
+    const ask = latest(
       (e: Engine, capture: string, agent_type: string) =>
         Promise.all([e.timed.parse(capture, agent_type), e.timed.paneHealth({ capture, agent_type })]).then(
           ([[parse, a], [health, b]]): [V.PaneOut, number] => [{ parse: JSON.parse(parse) as V.Reading, health }, a + b],
@@ -128,7 +95,7 @@ export default function mount(root: HTMLElement) {
       if (focus) board.querySelector<HTMLElement>(focus)?.focus();
       focus = null;
     };
-    const ask = newest(
+    const ask = latest(
       (e: Engine, i: V.HandIn) => e.timed.handOut(i),
       ([o, ms]) => {
         draw(o);
@@ -180,7 +147,7 @@ export default function mount(root: HTMLElement) {
     const input = $<HTMLInputElement>("[data-input]", panel);
     const out = $("[data-result]", panel);
     let sample: V.Sample<{ command: string }, V.Verdict> | undefined = T.policy[0];
-    const ask = newest(
+    const ask = latest(
       (e: Engine, cmd: string) => e.timed.check(cmd).then(([json, ms]): [V.Verdict, number] => [JSON.parse(json) as V.Verdict, ms]),
       ([v, ms]) => {
         out.innerHTML = V.policyResult(v, input.value);
@@ -219,7 +186,7 @@ export default function mount(root: HTMLElement) {
     const out = $("[data-result]", panel);
     let sample: V.Sample<{ text: string }, V.RedactOut> | undefined = T.redact[0];
     let mode: "redact" | "warn" | "block" = "redact";
-    const ask = newest(
+    const ask = latest(
       (e: Engine, text: string, m: typeof mode) => e.timed.redact({ text, mode: m }),
       ([o, ms]) => {
         out.innerHTML = V.redactResult(o);
@@ -264,7 +231,7 @@ export default function mount(root: HTMLElement) {
     const note = $("[data-note]", panel);
     const out = $("[data-result]", panel);
     let sample: V.Sample<{ json: string }, V.ToonOut> | undefined = T.toon[0];
-    const ask = newest(
+    const ask = latest(
       (e: Engine, json: string) => e.timed.toon({ json }),
       ([o, ms]) => {
         out.innerHTML = V.toonResult(o);
@@ -310,7 +277,7 @@ export default function mount(root: HTMLElement) {
     let ov: V.Sample<V.OverlapIn, V.OverlapOut> | undefined = T.overlap[0];
     let dl: V.Sample<V.DeadIn, V.DeadOut> | undefined = T.deadlock[0];
     let edges = structuredClone(dl!.input.edges);
-    const askOverlap = newest(
+    const askOverlap = latest(
       (e: Engine, i: V.OverlapIn) => e.timed.globOverlap(i),
       ([o, ms]) => {
         ovOut.innerHTML = V.overlapResult(o, ov?.want);
@@ -319,7 +286,7 @@ export default function mount(root: HTMLElement) {
       },
       (err) => p.parity("error", err.message),
     );
-    const askDead = newest(
+    const askDead = latest(
       (e: Engine, i: V.DeadIn) => e.timed.detectDeadlocks(i),
       ([o, ms]) => {
         board.innerHTML = V.deadInput({ edges, now: T.now }, o);

@@ -283,8 +283,8 @@
   }
 }
 /* Wide screens: the rail is pinned beside the chapter's sections while they scroll past. Where the screen is
-   too short to hold the whole rail, it scrolls with the page instead. From 1280px, so a figure is never
-   narrower in the chapter's column than at 1280px, the width its reserved height (`room`) is measured at. */
+   too short to hold the whole rail, it scrolls with the page instead. From 1280px, so a figure in the
+   chapter's column is never narrower than it is at 1280px. */
 @media (min-width: 1280px) {
   .chapter-grid {
     display: grid;
@@ -679,19 +679,6 @@
 .fig-body > * + * {
   margin-top: 1.3rem;
 }
-.js .fig:not([data-ready]) > .fig-body {
-  min-height: var(--hp, auto);
-}
-@media (min-width: 640px) {
-  .js .fig:not([data-ready]) > .fig-body {
-    min-height: var(--ht, auto);
-  }
-}
-@media (min-width: 1000px) {
-  .js .fig:not([data-ready]) > .fig-body {
-    min-height: var(--hd, auto);
-  }
-}
 .fig-foot {
   padding: 0.95rem var(--inset) 1.05rem;
   border-top: 1px solid var(--line);
@@ -889,16 +876,18 @@ input[type="range"]:active::-webkit-slider-thumb {
   flex-wrap: wrap;
   gap: 0.5rem;
 }
-.tag,
-.preset {
+/* A chip: one of a set of samples, presets or filters, the pressed one shown. The live console and every chapter
+   use the same one, in their own accent (--chapter). Actions are buttons (.btn.sm), not chips. */
+.chip {
   display: inline-flex;
   align-items: center;
+  gap: 0.4rem;
   min-height: 2.4rem;
-  padding: 0.35rem 0.85rem;
+  padding: 0.35rem 0.95rem;
   border: 1px solid var(--line-2);
-  border-radius: 0.75rem;
+  border-radius: 99rem;
   background: rgb(255 255 255 / 0.02);
-  font-size: 0.85rem;
+  font-size: 0.84rem;
   font-weight: 600;
   letter-spacing: -0.01em;
   color: var(--soft);
@@ -908,24 +897,21 @@ input[type="range"]:active::-webkit-slider-thumb {
     background-color 0.2s,
     color 0.2s;
 }
-.tag:hover,
-.preset:hover {
+.chip:hover {
   border-color: color-mix(in srgb, var(--chapter) 60%, transparent);
   color: var(--head);
 }
-.tag[aria-pressed="true"] {
-  border-color: var(--chapter);
-  background: color-mix(in srgb, var(--chapter) 12%, transparent);
+.chip[aria-pressed="true"] {
+  border-color: color-mix(in srgb, var(--chapter) 75%, transparent);
+  background: color-mix(in srgb, var(--chapter) 13%, transparent);
   color: var(--head);
 }
-.preset.ghost {
-  border-style: dashed;
-  color: var(--muted);
+.chip small {
+  font: 500 0.72rem/1 var(--mono);
+  color: var(--faint);
 }
 /* Fingers need bigger targets than pointers: 44px on touch screens. */
 @media (pointer: coarse) {
-  .tag,
-  .preset,
   .chip,
   .copy,
   .toggle,
@@ -1150,45 +1136,6 @@ table.data {
 .chart .grid {
   stroke: var(--line);
   fill: none;
-}
-.engine-line {
-  display: flex;
-  align-items: center;
-  gap: 0.55rem;
-  font: 500 0.74rem/1.45 var(--mono);
-  color: var(--faint);
-}
-.engine-line::before {
-  content: "";
-  flex: none;
-  width: 0.5rem;
-  height: 0.5rem;
-  border-radius: 50%;
-  background: var(--faint);
-}
-.engine-line[data-state="loading"]::before {
-  background: var(--yellow);
-  animation: blink 1s steps(2, start) infinite;
-}
-.engine-line[data-state="ok"] {
-  color: var(--soft);
-}
-.engine-line[data-state="ok"]::before {
-  background: var(--green);
-  box-shadow: 0 0 8px var(--green);
-}
-.engine-line[data-state="fail"]::before {
-  background: var(--red);
-}
-@keyframes blink {
-  to {
-    visibility: hidden;
-  }
-}
-@media (prefers-reduced-motion: reduce) {
-  .engine-line[data-state="loading"]::before {
-    animation: none;
-  }
 }
 
 /* ---------- Closing ---------- */

@@ -2,9 +2,13 @@ import { api, facts, grouped } from "../data";
 import { blob } from "../site";
 import { chapterClose, chapterOpen, embed, escape, figure, section, type Chapter } from "../parts";
 import * as E from "../figures/_encodings-view";
-import { live, parity, timing, tryLive } from "./_live";
+import { detailHtml, opening } from "../figures/robot";
+import { go } from "./_go-at-build";
+import { foot, timing } from "./_live";
 
-const corpus = live.encodings.corpus;
+const corpus = facts.encodings.corpus;
+/** Two snapshots from the token corpus: the markdown NTM renders (facts.json), and the TOON its encoder makes, here at build as in the page. */
+const snapshots: E.Snapshot[] = facts.encodings.snapshots.map((s) => ({ ...s, ...go("toon", { json: s.json }) }));
 const toonSaved = E.saved(corpus.toon_tokens, corpus.toon_json);
 const mdSaved = E.saved(corpus.md_tokens, corpus.md_json);
 
@@ -61,7 +65,7 @@ const CODES: [code: string, cls: string, name: string, when: string, act: string
     "ok",
     "Success",
     "<code>success: true</code>",
-    "Proceed with the data",
+    "Use the data",
     envelope([
       ["success", bool(true)],
       ["timestamp", str("2026-08-16T12:00:00Z")],
@@ -74,7 +78,7 @@ const CODES: [code: string, cls: string, name: string, when: string, act: string
     "err",
     "Error",
     "an <code>error_code</code> says which",
-    "Handle it, maybe retry",
+    "Handle it, or retry",
     envelope([
       ["success", bool(false)],
       ["error_code", str("SESSION_NOT_FOUND")],
@@ -86,8 +90,8 @@ const CODES: [code: string, cls: string, name: string, when: string, act: string
     "2",
     "na",
     "Unavailable",
-    "<code>NOT_IMPLEMENTED</code>",
-    "Skip it gracefully",
+    "<code>NOT_<wbr>IMPLEMENTED</code>",
+    "Skip it and carry on",
     envelope([
       ["success", bool(false)],
       ["timestamp", str("2026-08-16T12:00:00Z")],
@@ -106,7 +110,7 @@ function contract() {
 }
 
 function encodingsFigure() {
-  const snaps = live.encodings.snapshots.slice(0, 2);
+  const snaps = snapshots;
   const s = snaps[0]!;
   const column = (id: string, name: string, flag: string, body: string, meter: string, extra = "") =>
     `<article class="ez-col ${id}" data-col="${id}"><header class="ez-head"><p class="ez-name">${name}</p><code>${flag}</code>${extra}</header><div class="ez-meter" data-meter>${meter}</div><pre class="ez-out" data-out tabindex="0" aria-label="${escape(name)} output">${body}</pre></article>`;
@@ -118,10 +122,10 @@ function encodingsFigure() {
     kind: "live",
     source: ["corpus"],
     body: `<div class="ez">
-<div class="ez-top"><div class="presets" role="group" aria-label="Snapshot size">${snaps.map((x, i) => `<button type="button" class="tag" data-snap="${i}" aria-pressed="${i === 0}">${E.label(x)}</button>`).join("")}</div>${timing("internal/robot · toon.go")}</div>
+<div class="ez-top"><div class="presets" role="group" aria-label="Snapshot size">${snaps.map((x, i) => `<button type="button" class="chip" data-snap="${i}" aria-pressed="${i === 0}">${E.label(x)}</button>`).join("")}</div>${timing("internal/robot · toon.go")}</div>
 <div class="ez-cols">${column("json", "JSON", "--robot-snapshot", E.text(s.json), E.meter(s.json_tokens, s.json_tokens))}${column("toon", "TOON", "--robot-format=toon", E.text(s.toon), E.meter(s.toon_tokens, s.json_tokens), `<span class="ez-live">live</span>`)}${column("md", "Markdown", "--robot-markdown", E.text(s.markdown), E.meter(s.markdown_tokens, s.json_tokens))}</div>
 <div class="ez-floors"><p class="micro">Across NTM’s whole token corpus, measured as its tests measure it</p><ul>${floor("TOON", toonSaved, corpus.toon_floor, `${corpus.toon_encodable} envelopes, every surface`, "TestTokenCorpus_TOONFloor")}${floor("Markdown", mdSaved, corpus.md_floor, `${corpus.snapshots} system snapshots`, "TestTokenCorpus_MarkdownFloor")}</ul></div>
-<div class="lv-foot">${parity()}${tryLive("toon", "Edit an envelope in the live console")}</div>
+${foot({ tab: ["toon", "Edit an envelope in the live console"] })}
 </div>${embed("snapshots", snaps)}`,
     note: "Tokens are counted by NTM’s own estimator, `internal/tokens`. NTM’s tests fail if either encoding’s savings drop below its floor, pinned ten points under what was measured.",
   });
@@ -150,21 +154,20 @@ export function renderAutomate() {
       eyebrow: "ntm --robot-capabilities",
       title: `${facts.robot.commands.length} commands, *one contract*.`,
       kicker:
-        "Every robot command answers with the same envelope and one of three exit codes. Below, straight from `ntm --robot-capabilities`: search it, filter by area, open any command for its parameters and examples.",
+        "Every robot command answers with the same envelope and one of three exit codes. The list comes straight from `ntm --robot-capabilities`: search it, filter by area, and open any command for its parameters and examples.",
       more: ["Robot mode in AGENTS.md", blob("AGENTS.md#robot-mode-api-design")],
       body: figure({
         name: "robot",
         todo: "Pick an exit code, then search the robot surface",
         kind: "source",
         source: ["capabilities"],
-        scripted: true,
-        room: [2836, 2072, 990],
+        noscript: "With JavaScript on, the list fills with every command: search it, filter it, and open any one.",
         body: `${contract()}<div class="explorer">
 <div class="ex-bar"><label class="search"><span class="sr">Search commands</span><input type="search" placeholder="Search: send, context, mail, quota…" autocomplete="off" spellcheck="false" data-q></label><p class="ex-count" data-count aria-live="polite">${cmds.length} commands</p></div>
-<div class="chips" role="group" aria-label="Filter by area"><button type="button" class="chip" data-cat="" aria-pressed="true">All <small>${cmds.length}</small></button>${cats.map((c) => `<button type="button" class="chip" data-cat="${c}" aria-pressed="false">${escape(CATEGORY[c] ?? c)} <small>${counts.get(c)}</small></button>`).join("")}</div>
-<div class="ex-grid"><ul class="ex-list" data-list aria-label="Robot commands"></ul><div class="ex-detail" data-detail tabindex="0" role="region" aria-label="The selected command" aria-live="polite"></div></div>
+<div class="presets" role="group" aria-label="Filter by area"><button type="button" class="chip" data-cat="" aria-pressed="true">All <small>${cmds.length}</small></button>${cats.map((c) => `<button type="button" class="chip" data-cat="${c}" aria-pressed="false">${escape(CATEGORY[c] ?? c)} <small>${counts.get(c)}</small></button>`).join("")}</div>
+<div class="ex-grid"><ul class="ex-list" data-list aria-label="Robot commands"></ul><div class="ex-detail" data-detail tabindex="0" role="region" aria-label="The selected command" aria-live="polite">${detailHtml(opening(cmds), CATEGORY)}</div></div>
 </div>${embed("commands", cmds)}${embed("cats", CATEGORY)}`,
-        note: "Key arrays are always present: an empty one means “checked, found nothing”, never “didn’t look”.",
+        note: "Key arrays are always present, so an empty one means NTM looked and found nothing.",
       }),
     }) +
     section({
@@ -172,7 +175,7 @@ export function renderAutomate() {
       eyebrow: "--robot-format=toon · --robot-markdown",
       title: "The same answer in *fewer tokens*.",
       guide: {
-        see: "One `--robot-snapshot` from NTM’s token corpus as JSON, as TOON (encoded live in this tab by NTM’s own encoder, compiled to WebAssembly) and as `--robot-markdown` renders it.",
+        see: "One `--robot-snapshot` from NTM’s token corpus as JSON, as TOON (encoded live by NTM’s own encoder) and as `--robot-markdown` renders it.",
         try: "Switch to the bigger snapshot and compare the three bars. Then edit an envelope of your own in the live console.",
         why: "An agent pays for every token it reads. TOON keeps every field in fewer tokens; markdown keeps the summary an agent acts on in far fewer.",
       },

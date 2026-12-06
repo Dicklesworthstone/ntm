@@ -3,11 +3,16 @@
  * of a fresh agent, the validator's errors, and the quality report. Printed at build by src/chapters/recover.ts and
  * redrawn in the browser by figures/handoff.ts.
  */
-import type { DemoCalls } from "./lib";
+import { esc, type DemoCalls } from "./lib";
 
 export type HandoffOut = DemoCalls["handoff"][1];
 
-const esc = (s: string) => s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
+/** When the next agent reads the handoff: minutes after its updated_at, else created_at; noDate when it has neither. */
+export function readAt(yaml: string, minutes: number, noDate: string) {
+  const stamp = (k: string) => yaml.match(new RegExp(`^${k}:[ \\t]*["']?([0-9][^"'\\s#]*)`, "m"))?.[1];
+  const base = Date.parse(stamp("updated_at") ?? stamp("created_at") ?? "");
+  return Number.isNaN(base) ? noDate : new Date(base + minutes * 60_000).toISOString().replace(/\.000Z$/, "Z");
+}
 
 /** The prompt as the agent receives it, character for character; only its **bold** and headings are drawn as such. */
 export function prompt(text: string) {

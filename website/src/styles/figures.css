@@ -1,3 +1,134 @@
+/* ---------- Live answers ----------
+   Every answer from NTM's Go wears the same marks, in the live console and in each chapter figure that runs the
+   engine (markup from src/chapters/_live.ts, updated by figures/_live.ts): a timing badge that names what runs and
+   turns green with the browser's own time ("1.2 ms · Go → wasm"), a parity line saying whether the browser's answer
+   equals the one printed at build, the packages it runs, and a link to the live console. */
+.lv-time {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  max-width: 100%;
+  padding: 0.3rem 0.7rem;
+  border: 1px solid var(--line-2);
+  border-radius: 99rem;
+  font: 600 0.68rem/1.2 var(--mono);
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.lv-time i {
+  flex: none;
+  width: 0.42rem;
+  height: 0.42rem;
+  border-radius: 50%;
+  background: var(--faint);
+}
+.lv-time span + span::before {
+  content: "· ";
+}
+.lv-time[data-state="live"] {
+  border-color: rgb(74 222 128 / 0.4);
+  color: #86efac;
+}
+.lv-time[data-state="live"] i {
+  background: var(--lime);
+  box-shadow: 0 0 8px var(--lime);
+}
+.lv-parity {
+  font: 700 0.62rem/1.4 var(--sans);
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--faint);
+}
+.lv-parity[data-state="match"] {
+  color: #86efac;
+}
+.lv-parity[data-state="yours"] {
+  color: var(--sky);
+}
+.lv-parity[data-state="error"],
+.lv-parity[data-state="differ"] {
+  color: var(--peach);
+  letter-spacing: 0.04em;
+  text-transform: none;
+}
+/* A panel header with the timing badge at its right. */
+.lv-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.9rem;
+}
+.lv-head .lv-time {
+  margin-left: auto;
+}
+.lv-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem 1.2rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--line);
+}
+.lv-pkgs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+.lv-try {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-height: 2.4rem;
+  margin-left: auto;
+  padding: 0.4rem 0.85rem 0.4rem 0.7rem;
+  border: 1px solid rgb(74 222 128 / 0.3);
+  border-radius: 99rem;
+  background: rgb(74 222 128 / 0.07);
+  font-size: 0.84rem;
+  font-weight: 650;
+  color: #86efac;
+  transition:
+    border-color 0.2s,
+    background-color 0.2s;
+}
+.lv-try:hover {
+  border-color: rgb(74 222 128 / 0.6);
+  background: rgb(74 222 128 / 0.12);
+}
+.lv-try svg {
+  flex: none;
+  width: 0.95rem;
+  height: 0.95rem;
+}
+.lv-try svg:last-child {
+  transition: transform 0.25s var(--ease);
+}
+.lv-try:hover svg:last-child {
+  transform: translateX(3px);
+}
+@media (max-width: 640px) {
+  .lv-try {
+    margin-left: 0;
+  }
+  .lv-head .lv-time {
+    margin-left: 0;
+  }
+  /* The packages are linked beside the figure; on a phone the badge keeps only the time. */
+  .lv-time > span:first-of-type {
+    display: none;
+  }
+  .lv-time span + span::before {
+    content: none;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .lv-try svg:last-child {
+    transition: none;
+  }
+}
+
 /* ---------- Harness table ---------- */
 .harness .agent {
   display: grid;
@@ -163,9 +294,6 @@
 }
 .facts-list dd code {
   white-space: normal;
-}
-.parser-out .engine-line {
-  margin-top: auto;
 }
 
 /* ---------- Dashboard screenshot ---------- */
@@ -578,6 +706,8 @@
 }
 .cmd-input:focus-within {
   border-color: var(--chapter);
+  outline: 2px solid color-mix(in srgb, var(--chapter) 75%, transparent);
+  outline-offset: 1px;
 }
 .cmd-input .prompt {
   font: 700 1rem/1 var(--mono);
@@ -1003,33 +1133,6 @@
   font: 500 0.8rem/1 var(--mono);
   color: var(--muted);
 }
-.chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.35rem;
-}
-.chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.4rem;
-  min-height: 2.2rem;
-  padding: 0.25rem 0.75rem;
-  border: 1px solid var(--line-2);
-  border-radius: 99rem;
-  background: none;
-  font-size: 0.82rem;
-  font-weight: 600;
-  color: var(--soft);
-}
-.chip small {
-  font: 500 0.72rem/1 var(--mono);
-  color: var(--faint);
-}
-.chip[aria-pressed="true"] {
-  border-color: var(--chapter);
-  background: color-mix(in srgb, var(--chapter) 13%, transparent);
-  color: var(--head);
-}
 .ex-grid {
   display: grid;
   gap: 1rem;
@@ -1040,17 +1143,18 @@
     height: 33rem;
   }
 }
+/* A fixed height, filled by the script or not, and however many commands a search leaves. */
 .ex-list {
   overflow-y: auto;
   overscroll-behavior: contain;
-  max-height: 22rem;
+  height: 22rem;
   border: 1px solid var(--line);
   border-radius: 0.9rem;
   background: rgb(0 0 0 / 0.22);
 }
 @media (min-width: 900px) {
   .ex-list {
-    max-height: none;
+    height: auto;
   }
 }
 .ex-list li {

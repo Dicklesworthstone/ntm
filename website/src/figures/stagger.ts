@@ -53,6 +53,41 @@ export function simulate(agents: number, stagger: boolean, delay: number) {
 
 const clock = (s: number) => `${Math.floor(s / 60)}:${String(Math.round(s % 60)).padStart(2, "0")}`;
 
+/** The chart and the line under it for one setting: the build prints the default, the page redraws each change. */
+export function view(agents: number, stagger: boolean, delay: number) {
+  const { lanes, refused, lastStart } = simulate(agents, stagger, delay);
+  const end = Math.max(60, ...lanes.flat().map((m) => m.t)) + 14;
+  const W = 640;
+  const left = 56;
+  const right = 16;
+  const lane = Math.min(34, 236 / agents);
+  const top = 22;
+  // A claim's pill runs 56 units right of its time, so the last one keeps that much room at the end.
+  const x = (t: number) => left + (t / end) * (W - left - right - 56);
+  let out = "";
+  // Time axis
+  const step = end > 600 ? 120 : end > 240 ? 60 : end > 90 ? 30 : 10;
+  for (let t = 0; t <= end; t += step) {
+    out += `<line class="grid" x1="${x(t)}" x2="${x(t)}" y1="${top - 8}" y2="${top + lane * agents}"/><text x="${x(t)}" y="${top + lane * agents + 18}" text-anchor="middle">${clock(t)}</text>`;
+  }
+  lanes.forEach((marks, i) => {
+    const y = top + lane * i + lane / 2;
+    out += `<text class="label" x="${left - 10}" y="${y + 4}" text-anchor="end">cc_${i + 1}</text><line class="axis" x1="${left}" x2="${W - right}" y1="${y}" y2="${y}"/>`;
+    for (const m of marks) {
+      const mx = x(m.t);
+      if (m.kind === "prompt") out += `<path class="prompt" d="M${mx - 5} ${y - 6}l5 6-5 6z"><title>Prompt delivered at ${clock(m.t)}</title></path>`;
+      else if (m.kind === "claim")
+        out += `<g class="claim"><rect x="${mx - 2}" y="${y - 9}" width="58" height="18" rx="9"/><text x="${mx + 27}" y="${y + 4}" text-anchor="middle">${esc(m.task!)}</text><title>Claimed ${m.task} at ${clock(m.t)}</title></g>`;
+      else out += `<g class="refused"><circle cx="${mx}" cy="${y}" r="7"/><path d="M${mx - 3} ${y - 3}l6 6M${mx + 3} ${y - 3}l-6 6"/><title>Claim on ${m.task} refused at ${clock(m.t)}: another agent had it</title></g>`;
+    }
+  });
+  const verdict =
+    refused === 0
+      ? `<b class="ok-text">No refused claims.</b> Each agent found a different task. The last one started work at ${clock(lastStart)}.`
+      : `<b class="no-text">${refused} refused claim${refused === 1 ? "" : "s"} without stagger.</b> Agents asked at the same moment and went for the same task. Switch on <code>--stagger-mode=fixed</code> to clear them.`;
+  return { viewBox: `0 0 ${W} ${chartHeight(agents)}`, inner: out, verdict };
+}
+
 export default function mount(root: HTMLElement) {
   const svg = $<SVGSVGElement>(".stagger-art", root);
   const verdict = $("[data-verdict]", root);
@@ -63,39 +98,10 @@ export default function mount(root: HTMLElement) {
 
   function draw() {
     delayInput.classList.toggle("off", mode === "none");
-    const { lanes, refused, lastStart } = simulate(agents, mode === "fixed", delay);
-    const end = Math.max(60, ...lanes.flat().map((m) => m.t)) + 14;
-    const W = 640;
-    const left = 56;
-    const right = 16;
-    const lane = Math.min(34, 236 / agents);
-    const top = 22;
-    // A claim's pill runs 56 units right of its time, so the last one keeps that much room at the end.
-    const x = (t: number) => left + (t / end) * (W - left - right - 56);
-    const H = chartHeight(agents);
-    svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
-    let out = "";
-    // Time axis
-    const step = end > 600 ? 120 : end > 240 ? 60 : end > 90 ? 30 : 10;
-    for (let t = 0; t <= end; t += step) {
-      out += `<line class="grid" x1="${x(t)}" x2="${x(t)}" y1="${top - 8}" y2="${top + lane * agents}"/><text x="${x(t)}" y="${top + lane * agents + 18}" text-anchor="middle">${clock(t)}</text>`;
-    }
-    lanes.forEach((marks, i) => {
-      const y = top + lane * i + lane / 2;
-      out += `<text class="label" x="${left - 10}" y="${y + 4}" text-anchor="end">cc_${i + 1}</text><line class="axis" x1="${left}" x2="${W - right}" y1="${y}" y2="${y}"/>`;
-      for (const m of marks) {
-        const mx = x(m.t);
-        if (m.kind === "prompt") out += `<path class="prompt" d="M${mx - 5} ${y - 6}l5 6-5 6z"><title>Prompt delivered at ${clock(m.t)}</title></path>`;
-        else if (m.kind === "claim")
-          out += `<g class="claim"><rect x="${mx - 2}" y="${y - 9}" width="58" height="18" rx="9"/><text x="${mx + 27}" y="${y + 4}" text-anchor="middle">${esc(m.task!)}</text><title>Claimed ${m.task} at ${clock(m.t)}</title></g>`;
-        else out += `<g class="refused"><circle cx="${mx}" cy="${y}" r="7"/><path d="M${mx - 3} ${y - 3}l6 6M${mx + 3} ${y - 3}l-6 6"/><title>Claim on ${m.task} refused at ${clock(m.t)}: another agent had it</title></g>`;
-      }
-    });
-    svg.innerHTML = out;
-    verdict.innerHTML =
-      refused === 0
-        ? `<b class="ok-text">No refused claims.</b> Each agent found a different task. The last one started work at ${clock(lastStart)}.`
-        : `<b class="no-text">${refused} refused claim${refused === 1 ? "" : "s"} without stagger.</b> Agents asked at the same moment and went for the same task. Switch on <code>--stagger-mode=fixed</code> to clear them.`;
+    const v = view(agents, mode === "fixed", delay);
+    svg.setAttribute("viewBox", v.viewBox);
+    svg.innerHTML = v.inner;
+    verdict.innerHTML = v.verdict;
   }
 
   segmented(root, "mode", (v) => {

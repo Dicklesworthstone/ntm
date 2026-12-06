@@ -270,14 +270,6 @@
 .rp-match .micro {
   margin-right: 0.3rem;
 }
-.rp .gx-time[data-state="ok"] {
-  border-color: rgb(74 222 128 / 0.4);
-  color: #86efac;
-}
-.rp .gx-time[data-state="ok"] i {
-  background: var(--lime);
-  box-shadow: 0 0 8px var(--lime);
-}
 @media (max-width: 599px) {
   .rp .capture {
     min-height: 15rem;

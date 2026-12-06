@@ -2,7 +2,8 @@ import { facts, presets } from "../data";
 import { blob } from "../site";
 import { chapterClose, chapterOpen, copy, embed, escape, figure, icon, section, spell, type Chapter, type ICONS } from "../parts";
 import * as P from "../figures/_policy-view";
-import { live, parity, timing, tryLive } from "./_live";
+import { go } from "./_go-at-build";
+import { foot, timing } from "./_live";
 
 const count = (a: string) => facts.policy.rules.filter((r) => r.action === a).length;
 
@@ -32,6 +33,11 @@ export const protect: Chapter = {
 
 /** The examples the figure offers: the presets that chain or nest, where taking the command apart matters. */
 const PICKS = [1, 8, 10, 4, 3];
+/** Each pick taken apart by NTM's policy at build, as the page asks it again. */
+const explained = PICKS.map((k) => {
+  const { label, command } = presets.policy[k]!;
+  return { id: `p${k}`, label, input: { command }, output: go("explain", { command }) };
+});
 
 /** A force-release, step by step: icon, step, the approval's state, what happens, and what guards it. */
 const FLOW: [icon: keyof typeof ICONS, name: string, state: string, what: string, guard: string][] = [
@@ -42,12 +48,12 @@ const FLOW: [icon: keyof typeof ICONS, name: string, state: string, what: string
 ];
 
 function policyFigure() {
-  const first = live.explain[PICKS[0]!]!;
+  const first = explained[0]!;
   const o = first.output;
   const [cls, label] = P.verdict(o);
   const lists: [string, string, string][] = [
     ["block", "Blocked", "stops it, with the reason"],
-    ["approve", "Needs approval", "waits for a second person"],
+    ["approve", "Needs approval", "stops it, flagged for approval"],
     ["allow", "Explicitly allowed", "the safe forms, checked first"],
   ];
   const hits = new Set(first.output.parts.map((p) => p.rule));
@@ -68,22 +74,22 @@ function policyFigure() {
     kind: "live",
     source: ["policy"],
     body: `<div class="policy pz">
-<div class="presets" role="group" aria-label="Example commands">${PICKS.map((k, i) => `<button type="button" class="tag" data-x="${k}" aria-pressed="${i === 0}">${escape(live.explain[k]!.label)}</button>`).join("")}</div>
+<div class="presets" role="group" aria-label="Example commands">${PICKS.map((k, i) => `<button type="button" class="chip" data-x="${k}" aria-pressed="${i === 0}">${escape(explained[i]!.label)}</button>`).join("")}</div>
 <label class="cmd-input"><span class="prompt" aria-hidden="true">$</span><input type="text" spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="Shell command" value="${escape(first.input.command)}" data-cmd></label>
 <div class="pz-grid">
 <div class="pz-parts"><div class="pz-head"><p class="micro">Taken apart into <b data-count>${P.counted(o)}</b>, each checked</p>${timing("internal/policy")}</div><ol class="pp-list" data-parts aria-live="polite">${P.pieces(o)}</ol></div>
-<div class="policy-out pz-out" aria-live="polite"><p class="micro">The strictest piece wins</p><p class="verdict-big ${cls}" data-verdict>${label}</p><p class="verdict-reason" data-reason>${escape(P.reason(o))}</p><p class="pz-why" data-why>${P.why(o, facts.policy.rules.length)}</p><p class="engine-line" data-engine>Verdict from NTM’s own policy, internal/policy</p></div>
+<div class="policy-out pz-out" aria-live="polite"><p class="micro">The strictest piece wins</p><p class="verdict-big ${cls}" data-verdict>${label}</p><p class="verdict-reason" data-reason>${escape(P.reason(o))}</p><p class="pz-why" data-why>${P.why(o, facts.policy.rules.length)}</p></div>
 </div>
 <div class="rulebook"><p class="micro rb-title">The default rulebook · ${facts.policy.rules.length} rules, the one that fired lit</p><div class="rb-cols">${rulebook}</div></div>
-<div class="lv-foot">${parity()}${tryLive("policy", `All ${spell(presets.policy.length)} examples in the live console`)}</div>
-</div>${embed("explain", PICKS.map((k) => live.explain[k]!))}`,
+${foot({ tab: ["policy", `All ${spell(presets.policy.length)} examples in the live console`] })}
+</div>${embed("explain", explained)}`,
     note: "Allowed forms are checked first, piece by piece, then blocked, then approval-required; a piece that runs a substitution never counts as safe. Tune the rules per user or project with `ntm policy edit`.",
   });
 }
 
 function lanes() {
   // A picked line shows the list or checkbox marks NTM strips dimmed, and the command dcg sees bright.
-  const lines = live.dcg.lines
+  const lines = facts.dcg.lines
     .map((l) => {
       if (!l.command) return `<li><code>${escape(l.text)}</code></li>`;
       const at = l.text.lastIndexOf(l.command);
@@ -112,7 +118,7 @@ export function renderProtect() {
       eyebrow: "ntm safety check",
       title: "A command is only as safe as *its worst piece*.",
       guide: {
-        see: "NTM’s `internal/policy`, compiled to WebAssembly, taking a command apart the way its hook does: on `&&`, `;`, `|` and newlines, past comments, and inside `$(…)` and backticks.",
+        see: "NTM’s `internal/policy` taking a command apart the way its hook does: on `&&`, `;`, `|` and newlines, past comments, and inside `$(…)` and backticks.",
         try: "Chain a few commands, or bury a hard reset inside a substitution. Watch which pieces it finds and which of the rules fires.",
         why: "Each piece gets its own verdict and the strictest one wins, so a safe-looking prefix can’t carry a destructive command through.",
       },
@@ -133,12 +139,12 @@ export function renderProtect() {
       eyebrow: "ntm approve",
       title: "Some actions need a *second person*.",
       kicker:
-        "Force-releasing another agent’s reservation files an approval request instead of running. Someone else must grant it, and the approval is spent on exactly one run.",
+        "Force-releasing another agent’s reservation files an approval request. Someone else must grant it, and the grant is spent on exactly one run.",
       body: `<ol class="flow reveal">${FLOW.map(
         ([ico, name, state, what, guard], i) =>
           `<li class="fl"><div class="fl-head"><span class="fl-ico">${icon(ico)}</span><span class="fl-n">0${i + 1}</span><b>${escape(name)}</b>${state ? `<code class="fl-state">${state}</code>` : ""}</div><p>${copy(what)}</p><p class="fl-guard">${icon("shield")}<span><b>Guard</b>${copy(guard)}</span></p></li>`,
       ).join("")}</ol>
-<ul class="keeps fl-foot reveal" aria-label="Guarantees"><li>A denial that lands first always wins</li><li>A crash mid-release reports <code>consumption_unknown</code>, never a second release</li><li><code>ntm policy automation --force-release</code>: <code>never</code>, <code>approval</code> (default) or <code>auto</code></li></ul>`,
+<ul class="keeps fl-foot reveal" aria-label="Guarantees"><li>A denial that lands first always wins</li><li>A grant NTM can’t confirm as spent reports <code>consumption_unknown</code> and holds for your check</li><li><code>ntm policy automation --force-release</code>: <code>never</code>, <code>approval</code> (default) or <code>auto</code></li></ul>`,
     }) +
     chapterClose
   );

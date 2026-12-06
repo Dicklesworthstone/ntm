@@ -4,11 +4,12 @@ import { agentColour, repoRoot } from "../data";
 import demos from "../generated/demos.json";
 import type { Bead, Demos } from "../figures/lib";
 import { graphSvg, historyItem, lanesSvg, roundView, scoreKey, type Work } from "../figures/graph";
-import { adviceInput, at, boardView, type Lease, type Printed, type Scene } from "../figures/locks";
+import { actionsHtml, adviceInput, at, boardView, type Lease, type Printed, type Scene } from "../figures/locks";
 import * as R from "../figures/_work-run";
-import { blob, tree } from "../site";
+import { blob } from "../site";
 import { chapterClose, chapterOpen, embed, figure, icon, section, toggle, type Chapter } from "../parts";
 import { go } from "./_go-at-build";
+import { foot, timing } from "./_live";
 
 /* ---------- Read from NTM's source ---------- */
 
@@ -111,26 +112,30 @@ const firstState = (() => {
 const colours = agentColour;
 
 const graphFigure = () => {
-  const g = graphSvg(sc, firstState, work.rounds[0], colours, false);
-  const l = lanesSvg(sc, firstState, colours, work.rounds.at(-1)!.at, false);
+  // Both layouts, wide and narrow: CSS shows the one that fits the figure, so it keeps its height when the page takes over.
+  const layouts = (["wide", "narrow"] as const).map((k) => [k, graphSvg(sc, firstState, work.rounds[0], colours, k === "narrow")] as const);
+  const lanes = (["wide", "narrow"] as const).map((k) => [k, lanesSvg(sc, firstState, colours, work.rounds.at(-1)!.at, k === "narrow")] as const);
   return figure({
     name: "graph",
     todo: "Play the run, or step through it one hand-out at a time",
     kind: "live",
-    source: ["bv"],
-    room: [2090, 1400, 1290],
+    source: ["bv", "worksource", "assign"],
     body: `<div class="wg">
 <div class="wg-bar"><div class="btnrow"><button type="button" class="btn sm go playbtn" data-act="play" aria-pressed="false"><span class="when-off">${icon("play")}Play</span><span class="when-on">${icon("pause")}Pause</span><span class="when-done">${icon("check")}Done</span></button><button type="button" class="btn sm" data-act="step">${icon("step")}Step</button><button type="button" class="btn sm" data-act="reset">${icon("redo")}Reset</button></div>
 <p class="wg-clock"><span class="micro">Session clock</span><b data-clock>${R.hhmm(sc, 0)}</b></p>
 <button type="button" class="btn sm ghost" data-act="approve" disabled>${icon("check")}Approve <code>${GATED}</code></button></div>
-<svg class="wg-graph" viewBox="${g.viewBox}" role="img" aria-label="The beads of two epics from NTM's tracker, joined by what each waits for, coloured by state, with the pane working on each.">${g.inner}</svg>
+${layouts
+  .map(([k, g]) => `<svg class="wg-graph" data-layout="${k}" viewBox="${g.viewBox}" role="img" aria-label="The beads of two epics from NTM's tracker, joined by what each waits for, coloured by state, with the pane working on each.">${g.inner}</svg>`)
+  .join("")}
 <ul class="legend wg-legend"><li class="k-ready">ready</li><li class="k-work">in progress</li><li class="k-done">closed</li><li class="k-blocked">waits for another</li><li class="k-gated">gated for a person</li><li class="k-mutex">mutex held</li></ul>
-<div class="wg-lane-box"><p class="micro">Who worked on what</p><svg class="wg-lanes" viewBox="${l.viewBox}" role="img" aria-label="One lane per pane, with a bar for each bead it worked on.">${l.inner}</svg></div>
+<div class="wg-lane-box"><p class="micro">Who worked on what</p>${lanes
+  .map(([k, l]) => `<svg class="wg-lanes" data-layout="${k}" viewBox="${l.viewBox}" role="img" aria-label="One lane per pane, with a bar for each bead it worked on.">${l.inner}</svg>`)
+  .join("")}</div>
 <div class="wg-grid">
-<div class="wg-round"><div class="gx-head"><p class="gx-time" data-time><i aria-hidden="true"></i><span>worksource + assign · handOut</span><span data-ms>printed at build</span></p></div><div data-round aria-live="polite">${roundView(work, firstState, work.rounds[0]!, 0)}</div></div>
+<div class="wg-round"><div class="lv-head">${timing("worksource + assign · handOut")}</div><div data-round aria-live="polite">${roundView(work, firstState, work.rounds[0]!, 0)}</div></div>
 <div class="wg-left"><p class="micro">How the planner scores a pick</p>${scoreKey(work)}<p class="micro">Rounds, newest first</p><ol class="wg-events events" data-events aria-live="polite">${historyItem(sc, work.rounds[0]!)}</ol></div>
 </div>
-<p class="gx-foot"><span class="gx-parity" data-parity>Printed at build by the same Go</span><span class="gx-pkgs"><a class="src" href="${tree("internal/worksource")}"><i></i>internal/worksource</a><a class="src" href="${tree("internal/assign")}"><i></i>internal/assign</a></span><a class="gx-try" href="#live" data-live-tab="assign">${icon("bolt")}<span>Hand out one round yourself in the live console</span>${icon("right")}</a></p>
+${foot({ tab: ["assign", "Hand out one round yourself in the live console"] })}
 </div>${embed("work", work)}${embed("colours", colours)}`,
     note: `Two epics from NTM’s own tracker, \`bd-3s2f\` and \`bd-hh0ac.6\`, reopened. For the example, \`${GATED}\` is labelled \`human-gated\`, the two config tasks share \`mutex:config\`, and each task’s length is made up. Every pick, score and hold is NTM’s. The score weights are read from \`allocationTotalScore\`.`,
   });
@@ -167,17 +172,16 @@ const locksFigure = () =>
     name: "locks",
     todo: "Commit, let time pass, or force a release",
     kind: "live",
-    source: ["guards"],
-    room: [2040, 1491, 1085],
+    source: ["guards", "reservations", "advisor", "deadlock"],
     body: `<div class="lk2">
-<div class="gx-head"><p class="micro"><code>ntm locks advise payments</code> · <b data-clock>15:00</b></p><p class="gx-time" data-time><i aria-hidden="true"></i><span data-what>reservationsim · adviseReservations</span><span data-ms>printed at build</span></p></div>
+<div class="lv-head"><p class="micro"><code>ntm locks advise payments</code> · <b data-clock>15:00</b></p>${timing("reservationsim · adviseReservations")}</div>
 <div data-board aria-live="polite">${boardView(scene, scene.leases, 0, printed.advice)}</div>
-<div class="lk-acts" data-actions></div>
-<div class="lk-row"><div class="toggles">${toggle("down", "Agent Mail goes down")}${toggle("strict", "NTM_GUARD_STRICT=1", true)}</div><button type="button" class="preset ghost" data-a="reset">Start over</button></div>
+<div class="lk-acts" data-actions>${actionsHtml(scene)}</div>
+<div class="lk-row"><div class="toggles">${toggle("down", "Agent Mail goes down")}${toggle("strict", "NTM_GUARD_STRICT=1", true)}</div><button type="button" class="btn sm ghost" data-a="reset">${icon("redo")}Start over</button></div>
 <pre class="well log" data-log aria-live="polite"><span class="note">${scene.leases.length} reservations in payments at 15:00. Commit, let time pass, or force a release.</span></pre>
-<p class="gx-foot"><span class="gx-parity" data-parity>Printed at build by the same Go</span><span class="gx-pkgs"><a class="src" href="${tree("internal/reservationpath")}"><i></i>internal/reservationpath</a><a class="src" href="${tree("internal/reservationsim")}"><i></i>internal/reservationsim</a><a class="src" href="${blob("internal/coordinator/deadlock.go")}"><i></i>deadlock.go</a></span><a class="gx-try" href="#live" data-live-tab="locks">${icon("bolt")}<span>Test two patterns in the live console</span>${icon("right")}</a></p>
+${foot({ tab: ["locks", "Test two patterns in the live console"] })}
 </div>${embed("scene", scene)}${embed("printed", printed)}`,
-    note: "Guard lines follow `guards_check.go`. NTM renews the hour-long lease of each assigned task 15 minutes before it lapses, and releases it when the task closes.",
+    note: "The guard’s messages follow `guards_check.go`.",
   });
 
 export const assign: Chapter = {
@@ -211,7 +215,7 @@ export function renderAssign() {
       eyebrow: "ntm assign --watch",
       title: "Every idle pane gets its next task, *round by round*.",
       guide: {
-        see: "Two epics from NTM’s own tracker, handed to four panes by NTM’s planner running in this tab: who takes what, when, and why the rest waits.",
+        see: "Two epics from NTM’s own tracker, handed to four panes by NTM’s planner: who takes what, when, and why the rest waits.",
         try: "Step, or press Play: each time a task closes, NTM is asked again. Approve the gated task and the run goes somewhere the build never printed.",
         why: "Epics are never dispatched, gated work waits for a person, and tasks that share a `mutex:` label never run at once. Each pick’s score weighs priority, fit, room and fairness.",
       },
@@ -223,7 +227,7 @@ export function renderAssign() {
       eyebrow: "Agent Mail reservations",
       title: "Two agents, one file, *one owner*.",
       guide: {
-        see: "Four reservations in one session: each lease’s hour, its holder, and the risk score `ntm locks advise` gives it, from NTM’s Go running here.",
+        see: "Four reservations in one session: each lease’s hour, its holder, and the risk score `ntm locks advise` gives it.",
         try: "Commit as GreenCastle, let fifteen minutes pass, or set two agents waiting on each other.",
         why: "The pre-commit guard refuses a commit into someone else’s reservation and names the holder. Leases renew while the task is open and free themselves when it closes.",
       },

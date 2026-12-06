@@ -1,15 +1,13 @@
 /**
  * How the live console under the hero (#live) draws NTM's answers, shared by the build (src/theater.ts prints
- * each tab's first sample with the answer engine/theater computed natively) and the page (figures/theater.ts
+ * each tab's first sample with the answer the engine gave at build) and the page (figures/theater.ts
  * draws the answers the engine computes in its worker). The same answer gives the same markup either way, so
  * the page's first answer replaces the printed one without a visible change.
  */
-import type { Bead, DemoCalls } from "./lib";
+import { esc, type Bead, type DemoCalls } from "./lib";
 import { RECOMMEND } from "./_recommend";
 
-export const esc = (s: string) => s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
-
-/* ---------- What engine/theater writes to src/generated/theater.json ---------- */
+/* ---------- The samples src/theater.ts builds and answers at build, and hands to figures/theater.ts ---------- */
 
 export interface Sample<I, O> {
   id: string;
@@ -51,7 +49,6 @@ export type OverlapOut = DemoCalls["globOverlap"][1];
 export type DeadIn = DemoCalls["detectDeadlocks"][0];
 export type DeadOut = DemoCalls["detectDeadlocks"][1];
 export interface Theater {
-  generator: string;
   now: string;
   pane: Sample<PaneIn, PaneOut>[];
   assign: Sample<HandIn, HandOut>[];

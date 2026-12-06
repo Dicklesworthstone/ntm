@@ -24,18 +24,18 @@ type Verdict = ["keep" | "run" | "watch" | "stop", string];
 
 /** What `ntm pipeline resume --mode=continue` does with a step interrupted at a given phase. */
 function ntmResume(step: Step, phase: number, done: boolean): Verdict {
-  if (done) return ["keep", "Finished before the crash. Its saved output is reused; it does not run again."];
+  if (done) return ["keep", "Finished before the crash. Resume reuses its saved output."];
   if (phase < 0) return ["run", "Never started. Runs normally."];
   if (phase === step.phases.length - 1)
-    return ["keep", step.kind === "command" ? "The receipt shows the process group settled with exit 0. Resume uses that result and does not run the command again." : "The outcome was saved before the step itself was marked finished. Resume restores it from the receipt without repeating anything."];
+    return ["keep", step.kind === "command" ? "The receipt shows the process group settled with exit 0. Resume uses that result as it stands." : "The outcome was saved before the step itself was marked finished. Resume restores it from the receipt without repeating anything."];
   if (step.kind === "prompt") {
     if (phase === 0)
-      return ["stop", "The receipt says <code>sending</code>, with no confirmed submission. Resume holds the step rather than risk sending it twice. Check the pane, then record what you saw with <code>ntm pipeline recover … --step-id " + step.id + " --accept-delivery</code>; resume then collects the response without resending."];
+      return ["stop", "The receipt says <code>sending</code>, with no confirmed submission, so resume holds the step for you. Check the pane, then record what you saw with <code>ntm pipeline recover … --step-id " + step.id + " --accept-delivery</code>; resume then collects the response without resending."];
     return ["watch", "The prompt was confirmed submitted. Resume goes back to the same tmux host and physical pane and keeps collecting the response. Nothing is resent."];
   }
   if (step.kind === "command")
-    return ["stop", "The launch was recorded but its finish wasn’t, so resume holds the command rather than start it twice. Once it and its children are done, supply the exit code and output with <code>--accept-command</code>."];
-  if (phase === 0) return ["stop", "The post was recorded but not confirmed, so resume holds it rather than post twice. Read the inbox, then choose <code>--mode=restart-failed</code> if it never arrived."];
+    return ["stop", "The launch was recorded but its finish wasn’t, so resume holds the command for you. Once it and its children are done, supply the exit code and output with <code>--accept-command</code>."];
+  if (phase === 0) return ["stop", "The post was recorded but not confirmed, so resume holds it for you. Read the inbox, then choose <code>--mode=restart-failed</code> if it never arrived."];
   return ["keep", "Delivered, and the receipt says so. Its output is restored without sending again."];
 }
 
@@ -47,6 +47,18 @@ function loopResume(step: Step, phase: number, done: boolean): Verdict {
   if (step.kind === "command") return ["stop", "Starts the migration again, possibly while the first run is still going."];
   return ["stop", "Posts the message again. The thread may get a duplicate."];
 }
+
+/** The pipeline with `done` steps finished and step `cur` at `phase`: printed at build in its first state, redrawn by the page. */
+export function pipeHtml(cur: number, phase: number, done: number, crashed: boolean) {
+  return STEPS.map((s, i) => {
+    const state = i < done ? "done" : i === cur ? (crashed ? "crashed" : "live") : "todo";
+    const p = i < done ? s.phases.length - 1 : i === cur ? phase : -1;
+    return `<li class="pstep ${state}"><div class="ph"><span class="sid">${s.id}</span><span class="kind">${s.kind}</span></div><p class="what">${esc(s.what)}</p><ol class="phases">${s.phases
+      .map((ph, k) => `<li class="${k < p || (k === p && state === "done") ? "past" : k === p ? "now" : ""}">${esc(ph)}</li>`)
+      .join("")}</ol></li>`;
+  }).join("");
+}
+export const firstHint = `<p class="hint">Press Run, then Crash now whenever you like.</p>`;
 
 export default function mount(root: HTMLElement) {
   const pipe = $("[data-pipe]", root);
@@ -63,15 +75,9 @@ export default function mount(root: HTMLElement) {
   let resumed = false;
 
   function draw() {
-    pipe.innerHTML = STEPS.map((s, i) => {
-      const state = i < done ? "done" : i === cur ? (crashed ? "crashed" : "live") : "todo";
-      const p = i < done ? s.phases.length - 1 : i === cur ? phase : -1;
-      return `<li class="pstep ${state}"><div class="ph"><span class="sid">${s.id}</span><span class="kind">${s.kind}</span></div><p class="what">${esc(s.what)}</p><ol class="phases">${s.phases
-        .map((ph, k) => `<li class="${k < p || (k === p && state === "done") ? "past" : k === p ? "now" : ""}">${esc(ph)}</li>`)
-        .join("")}</ol></li>`;
-    }).join("");
+    pipe.innerHTML = pipeHtml(cur, phase, done, crashed);
     if (!crashed) {
-      report.innerHTML = cur < 0 && done === 0 ? `<p class="hint">Press Run, then Crash now whenever you like.</p>` : done === STEPS.length ? `<p class="hint ok-text">The run finished without a crash. Press Run to try again.</p>` : `<p class="hint">Running ${STEPS[cur]?.id ?? ""}: ${esc(STEPS[cur]?.phases[phase] ?? "")}.</p>`;
+      report.innerHTML = cur < 0 && done === 0 ? firstHint : done === STEPS.length ? `<p class="hint ok-text">The run finished without a crash. Press Run to try again.</p>` : `<p class="hint">Running ${STEPS[cur]?.id ?? ""}: ${esc(STEPS[cur]?.phases[phase] ?? "")}.</p>`;
       return;
     }
     if (!resumed) {

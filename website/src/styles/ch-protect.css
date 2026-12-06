@@ -1,62 +1,3 @@
-/* ---------- Shared by the chapter figures that run NTM live (Protect, Recover, Automate) ---------- */
-/* The footer row of a live figure: whether the browser's answer matches the build's, and a link to the console. */
-.lv-foot {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.6rem 1.2rem;
-  padding-top: 1rem;
-  border-top: 1px solid var(--line);
-}
-.lv-foot .lv-parity {
-  margin-left: 0;
-  font: 700 0.62rem/1.4 var(--sans);
-  letter-spacing: 0.16em;
-  text-transform: uppercase;
-}
-.lv-try {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.5rem;
-  min-height: 2.4rem;
-  padding: 0.4rem 0.85rem 0.4rem 0.7rem;
-  border: 1px solid rgb(74 222 128 / 0.3);
-  border-radius: 99rem;
-  background: rgb(74 222 128 / 0.07);
-  font-size: 0.84rem;
-  font-weight: 650;
-  color: #86efac;
-  transition:
-    border-color 0.2s,
-    background-color 0.2s;
-}
-.lv-try:hover {
-  border-color: rgb(74 222 128 / 0.6);
-  background: rgb(74 222 128 / 0.12);
-}
-.lv-try svg {
-  flex: none;
-  width: 0.95rem;
-  height: 0.95rem;
-}
-.lv-try svg:last-child {
-  transition: transform 0.25s var(--ease);
-}
-.lv-try:hover svg:last-child {
-  transform: translateX(3px);
-}
-/* A panel header with a timing badge at its right. */
-.lv-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.5rem 0.9rem;
-}
-.lv-head .th-time {
-  margin-left: auto;
-}
-
 /* ---------- Protect: a command taken apart ---------- */
 /* Without a script the examples would do nothing; the printed answer stands alone. */
 html:not(.js) .pz .presets {
@@ -207,9 +148,6 @@ html:not(.js) .pz .presets {
 }
 .pz-t.allow {
   --a: var(--green);
-}
-.pz-out .engine-line {
-  padding-top: 0.4rem;
 }
 /* The rulebook: every default rule, in the order the policy checks them; the one that fired is lit. */
 .rulebook {

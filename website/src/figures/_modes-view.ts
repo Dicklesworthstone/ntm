@@ -2,6 +2,8 @@
  * How the Ensembles chapter's mode catalog draws an ensemble and a mode. Printed at build by
  * src/chapters/ensembles.ts and redrawn in the browser by figures/modes.ts.
  */
+import { esc } from "./lib";
+
 export interface Mode {
   id: string;
   code: string;
@@ -18,8 +20,6 @@ export interface Preset {
   m: string[];
   s: string;
 }
-
-const esc = (s: string) => s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 
 /** The ensemble: its command, what it is for, how it merges, and each mode it runs (one pane each). */
 export function preset(p: Preset, byId: Map<string, Mode>) {

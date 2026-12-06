@@ -4,7 +4,7 @@ package cli
 // maybeBlockSendWithDCG hands to dcg before NTM sends it to a non-Claude pane,
 // each with its list, checkbox and prompt decoration stripped.
 //
-// It exists only in the ntm-tool.com site's native build step (../chapters),
+// It exists only in the ntm-tool.com site's native build step (../facts),
 // supplied through `go build -overlay` (see ../build.sh); it is not part of
 // NTM's source tree, and the browser build never links internal/cli.
 func WebLikelyCommands(prompt string) []string {

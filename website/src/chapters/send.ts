@@ -1,8 +1,9 @@
 import { facts, verified } from "../data";
-import { blob, tree } from "../site";
+import { blob } from "../site";
 import { sendPath, type H } from "../figures/delivery";
-import { chapterClose, chapterOpen, embed, escape, figure, section, seg, spell, toggle, type Chapter } from "../parts";
+import { chapterClose, chapterOpen, embed, escape, figure, icon, section, seg, spell, toggle, type Chapter } from "../parts";
 import { go } from "./_go-at-build";
+import { foot, timing } from "./_live";
 
 export const send: Chapter = {
   id: "send",
@@ -12,7 +13,7 @@ export const send: Chapter = {
   icon: "send",
   colour: "#89b4fa",
   title: "A prompt is sent when the agent *has it*.",
-  thesis: "`tmux send-keys` types and returns. `ntm send` checks that the agent could take the prompt, that Enter landed and that the pane still runs the same agent before it reports a delivery.",
+  thesis: "`tmux send-keys` types and returns. `ntm send` reports a delivery once the agent has the prompt, and three checks stand behind that report.",
   sections: [
     ["delivery", "The send path"],
     ["receipts", "Retries and receipts"],
@@ -67,8 +68,7 @@ export function renderSend() {
       id: "delivery",
       eyebrow: "ntm send",
       title: "Seven steps between your prompt and *Enter*.",
-      kicker:
-        "Pick an agent and a prompt, then break something. Every step follows the send path that `ntm send`, `--robot-send` and the REST API share; the transport is chosen by NTM’s own Go, running in this tab.",
+      kicker: "Every step follows the send path that `ntm send`, `--robot-send` and the REST API share, and NTM’s own Go picks the transport for each prompt.",
       more: ["Read the send path", blob("internal/tmux/session.go")],
       body:
         versus() +
@@ -77,18 +77,17 @@ export function renderSend() {
           todo: "Choose an agent and a prompt, then add trouble",
           kind: "live",
           source: ["send", "dispatch"],
-          room: [1682, 1170, 967],
           body: `<div class="delivery">
 <div class="delivery-in">
 <div class="field"><span>Agent</span>${seg("agent", "Agent", AGENTS, "cc")}</div>
-<div class="field"><span>Prompt</span><div class="presets" role="group" aria-label="Example prompts">${PROMPTS.map(([l], i) => `<button type="button" class="tag" data-prompt="${i}" aria-pressed="${i === 1}">${l}</button>`).join("")}</div><textarea class="prompt-box" rows="3" spellcheck="false" aria-label="Prompt text" data-prompt-text>${escape(PROMPTS[1]![1])}</textarea></div>
+<div class="field"><span>Prompt</span><div class="presets" role="group" aria-label="Example prompts">${PROMPTS.map(([l], i) => `<button type="button" class="chip" data-prompt="${i}" aria-pressed="${i === 1}">${l}</button>`).join("")}</div><textarea class="prompt-box" rows="3" spellcheck="false" aria-label="Prompt text" data-prompt-text>${escape(PROMPTS[1]![1])}</textarea></div>
 <div class="field"><span>Trouble</span><div class="toggles">${toggle("busy", "Agent is mid-turn")}${toggle("respawned", "Pane was respawned")}${toggle("swallow", "A menu eats the Enter")}</div></div>
-<p class="gx-time" data-time><i aria-hidden="true"></i><span>internal/tmux · pasteOrType</span><span data-ms>printed at build</span></p>
+${timing("internal/tmux · pasteOrType")}
 </div>
 <ol class="steps" data-steps aria-live="polite">${first.list}</ol>
 <p class="outcome ${first.outcome[0]}" data-outcome>${escape(first.outcome[1])}</p>
 </div>
-<p class="gx-foot"><span class="gx-parity" data-parity>Printed at build by the same Go</span><span class="gx-pkgs"><a class="src" href="${tree("internal/tmux")}"><i></i>internal/tmux</a></span></p>${embed("harness", harness)}${embed("prompts", PROMPTS)}${embed("pastes", pastes)}`,
+${foot()}${embed("harness", harness)}${embed("prompts", PROMPTS)}${embed("pastes", pastes)}`,
           note: "Every send gets the transport choice and identity fence. Claude Code, Codex, Grok Build, OpenCode, Oh My Pi and Pi are also confirmed on screen.",
         }),
     }) +
@@ -108,16 +107,15 @@ export function renderSend() {
         todo: "Send, then retry the way a flaky client would",
         kind: "example",
         source: ["idempotency"],
-        room: [505, 400, 410],
-        body: `<div class="presets" role="group" aria-label="Requests">
-<button type="button" class="preset" data-op="send">Send with --op-id=deploy-42</button>
-<button type="button" class="preset" data-op="retry">Retry the same request</button>
-<button type="button" class="preset" data-op="conflict">Same id, new message</button>
-<button type="button" class="preset" data-op="receipt">Look up the receipt</button>
-<button type="button" class="preset ghost" data-op="reset">Start over</button></div>
-<pre class="well log" data-log aria-live="polite"></pre>
+        body: `<div class="btnrow" role="group" aria-label="Requests">
+<button type="button" class="btn sm" data-op="send">Send with --op-id=deploy-42</button>
+<button type="button" class="btn sm" data-op="retry">Retry the same request</button>
+<button type="button" class="btn sm" data-op="conflict">Same id, new message</button>
+<button type="button" class="btn sm" data-op="receipt">Look up the receipt</button>
+<button type="button" class="btn sm ghost" data-op="reset">${icon("redo")}Start over</button></div>
+<pre class="well log" data-log aria-live="polite"><span class="note">No operations yet. Send once, then retry.</span></pre>
 <p class="tally small"><b data-n="typed">0</b> prompts typed into panes <span class="sep"></span> <b data-n="calls">0</b> calls</p>`,
-        note: "Receipts keep a SHA-256 and length, never the text. `ntm --robot-send-receipt=deploy-42` reads one back.",
+        note: "A receipt stores the prompt’s SHA-256 and length in place of its text. `ntm --robot-send-receipt=deploy-42` reads one back.",
       }),
     }) +
     chapterClose

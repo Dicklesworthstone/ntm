@@ -3,11 +3,12 @@
  * advisories as a list, and the lease's steps as NTM answered them. Pure functions of their inputs, so
  * src/chapters/recover.ts prints the default state at build and figures/rotation.ts redraws it in the browser.
  */
-import type { DemoCalls, LifecycleStep } from "./lib";
+import { esc, type DemoCalls, type LifecycleStep } from "./lib";
 
 export type Forecast = DemoCalls["forecast"][1];
 export type Lifecycle = DemoCalls["lifecycle"][1];
 export type Reading = DemoCalls["forecast"][0]["readings"][number];
+/** The figure's pane: a steady climb sampled every step_seconds, and what follows the rotation threshold. */
 export interface Climb {
   key: string;
   generation: string;
@@ -17,7 +18,12 @@ export interface Climb {
   step_seconds: number;
   span_minutes: number;
   stop_at: number;
+  /** Tokens a minute, and the slider's range for it. */
   rate: number;
+  min_rate: number;
+  max_rate: number;
+  rate_step: number;
+  /** The rotation threshold the figure sets, and where usage lands after compaction, strong or weak. */
   threshold: number;
   compact_to: number;
   weak_to: number;
@@ -31,12 +37,11 @@ export interface Series {
   trigger: number;
 }
 
-const esc = (s: string) => s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 export const pct = (n: number) => `${Math.round(n * 100)}%`;
 export const num = (n: number) => Math.round(n).toLocaleString("en-US");
 const two = (n: number) => String(n).padStart(2, "0");
 
-/** The readings engine/chapters' series() builds, step for step: a steady climb, then compaction or a hand-off. */
+/** The pane's readings at a given rate: a steady climb, then compaction or a hand-off. The build and the page both ask with these. */
 export function series(c: Climb, rate: number, weak: boolean): Series {
   const of = (f: number) => Math.round(f * c.context_limit);
   const start = Date.parse(c.start);

@@ -189,11 +189,6 @@ html:not(.js) .th-title {
   background: rgb(255 255 255 / 0.06);
   color: var(--head);
 }
-.th-pkgs {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.4rem;
-}
 .th-chips {
   display: flex;
   gap: 0.45rem;
@@ -207,32 +202,12 @@ html:not(.js) .th-title {
 .th-chips::-webkit-scrollbar {
   display: none;
 }
-.th-chip {
+/* The console's samples sit in one row that scrolls sideways. */
+.th-chips .chip {
   flex: none;
-  min-height: 2.15rem;
-  padding: 0.4rem 0.85rem;
-  border: 1px solid var(--line-2);
-  border-radius: 999px;
-  background: rgb(255 255 255 / 0.02);
-  font: 650 0.78rem/1.2 var(--sans);
-  color: var(--soft);
   white-space: nowrap;
-  cursor: pointer;
-  transition:
-    color 0.2s,
-    border-color 0.2s,
-    background-color 0.2s;
 }
-.th-chip:hover {
-  color: var(--head);
-  border-color: var(--line-3);
-}
-.th-chip[aria-pressed="true"] {
-  color: #86efac;
-  border-color: rgb(74 222 128 / 0.55);
-  background: rgb(34 197 94 / 0.12);
-}
-.th-chip:focus-visible,
+.th-chips .chip:focus-visible,
 .th-seg button:focus-visible,
 .bd:focus-visible,
 .ag:focus-visible,
@@ -333,11 +308,18 @@ html:not(.js) .th-title {
   white-space: pre;
   overflow: auto;
 }
-.th-text:focus,
-.th-cmd input:focus,
-.lk-pair input:focus {
+/* Text fields take the same ring as every other control, drawn inside the panel's edge. */
+.th-text:focus-visible,
+.lk-pair input:focus-visible {
+  outline: 2px solid rgb(74 222 128 / 0.75);
+  outline-offset: -2px;
+}
+.th-cmd input:focus {
   outline: none;
-  box-shadow: inset 0 0 0 1px rgb(74 222 128 / 0.45);
+}
+.th-cmd:focus-within {
+  outline: 2px solid rgb(74 222 128 / 0.75);
+  outline-offset: 1px;
 }
 .th-cmd {
   display: flex;
@@ -363,33 +345,8 @@ html:not(.js) .th-title {
   font: 500 0.9rem/1.3 var(--mono);
   color: var(--head);
 }
-.th-time {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.45rem;
+.th-ph .lv-time {
   margin-left: auto;
-  padding: 0.3rem 0.65rem;
-  border: 1px solid var(--line-2);
-  border-radius: 999px;
-  font: 600 0.68rem/1.2 var(--mono);
-  color: var(--muted);
-  white-space: nowrap;
-}
-.th-time i {
-  width: 0.42rem;
-  height: 0.42rem;
-  border-radius: 50%;
-  background: var(--faint);
-}
-.th-time span + span::before {
-  content: "· ";
-}
-.th-time[data-state="live"] {
-  border-color: rgb(74 222 128 / 0.4);
-  color: #86efac;
-}
-.th-time[data-state="live"] i {
-  background: var(--lime);
 }
 .th-res {
   flex: 1;
@@ -420,21 +377,8 @@ html:not(.js) .th-title {
   text-transform: none;
   color: var(--soft);
 }
-.th-parity {
+.th-diag .lv-parity {
   margin-left: auto;
-  color: var(--faint);
-}
-.th-parity[data-state="match"] {
-  color: #86efac;
-}
-.th-parity[data-state="yours"] {
-  color: var(--sky);
-}
-.th-parity[data-state="error"],
-.th-parity[data-state="differ"] {
-  color: var(--peach);
-  letter-spacing: 0.04em;
-  text-transform: none;
 }
 
 /* Shared readouts */
@@ -901,8 +845,8 @@ html:not(.js) .th-title {
 .pv-counts div:nth-child(3) dd {
   color: #86efac;
 }
-.pv-counts p {
-  font-size: 0.72rem;
+.pv-counts div:nth-child(n) dd + dd {
+  font: 400 0.72rem/1.4 var(--sans);
   color: var(--muted);
 }
 
@@ -1144,7 +1088,7 @@ html:not(.js) .th-title {
   .th-res {
     min-height: 0;
   }
-  .th-parity {
+  .th-diag .lv-parity {
     margin-left: 0;
   }
 }
@@ -1156,7 +1100,7 @@ html:not(.js) .th-title {
     display: none;
   }
   .th-tab,
-  .th-chip,
+  .th-chips .chip,
   .th-seg button,
   .th-sel select {
     min-height: 2.75rem;
@@ -1185,16 +1129,8 @@ html:not(.js) .th-title {
   .th-ph {
     padding-inline: 0.8rem;
   }
-  .th-time {
+  .th-ph .lv-time {
     margin-left: 0;
-    max-width: 100%;
-  }
-  /* The packages are linked above the panel; on a phone the badge keeps only the time. */
-  .th-time > span:first-of-type {
-    display: none;
-  }
-  .th-time span + span::before {
-    content: none;
   }
   .th-text {
     min-height: 8.5rem;
@@ -1217,7 +1153,7 @@ html:not(.js) .th-title {
 }
 @media (prefers-reduced-motion: reduce) {
   .th-tab,
-  .th-chip,
+  .chip,
   .bd {
     transition: none;
   }

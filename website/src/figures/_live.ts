@@ -1,31 +1,44 @@
 /**
- * Shared by the chapter figures that run NTM's Go in the browser (policy, rotation, handoff, encodings): the
- * timing badge and parity line src/chapters/_live.ts prints, and links that open a tab of the live console.
+ * Shared by everything that runs NTM's Go in the browser, the live console and each chapter figure that runs the
+ * engine: the timing badge and parity line src/chapters/_live.ts prints, a pause before asking while someone
+ * types, and links that open a tab of the live console.
  */
 import { $ } from "./lib";
 
-/** The worker's clock reads in steps of 0.1 ms in most browsers, so one decimal is all it can honestly show. */
+/** The worker's clock reads in steps of 0.1 ms in most browsers, so one decimal is all it can show. */
 const fmt = (ms: number) => `${ms < 0.1 ? "<0.1" : ms < 10 ? ms.toFixed(1) : ms.toFixed(0)} ms · Go → wasm`;
 export const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
+export type Parity = "match" | "differ" | "yours" | "error" | "build";
+const PARITY: Record<Parity, string> = {
+  match: "✓ Same answer as the build",
+  differ: "Differs from the build",
+  yours: "Your input, answered live",
+  error: "",
+  build: "Printed at build by the same Go",
+};
+
+/** The marks inside root: its timing badges (one per key) and its parity line. */
 export function marks(root: HTMLElement) {
   const parity = root.querySelector<HTMLElement>("[data-parity]");
   return {
-    time(ms: number, key = "") {
+    /** The badge reads the Go call's time (and, when it changes, what ran); with no time it goes back to "printed at build". */
+    time(ms: number | undefined, key = "", runs?: string) {
       const b = root.querySelector<HTMLElement>(`[data-time${key ? `="${key}"` : ""}]`);
       if (!b) return;
-      b.dataset.state = "live";
-      $("[data-ms]", b).textContent = fmt(ms);
+      b.dataset.state = ms === undefined ? "" : "live";
+      $("[data-ms]", b).textContent = ms === undefined ? "printed at build" : fmt(ms);
+      if (runs !== undefined) $("[data-runs]", b).textContent = runs;
     },
-    parity(state: "match" | "differ" | "yours" | "error", text?: string) {
+    parity(state: Parity, text?: string) {
       if (!parity) return;
       parity.dataset.state = state;
-      parity.textContent = text ?? { match: "✓ Same answer as the build", differ: "Differs from the build", yours: "Your input, answered live", error: "" }[state];
+      parity.textContent = text ?? PARITY[state];
     },
   };
 }
 
-/** Waits for a pause in typing before asking. */
+/** Waits for a pause in typing before asking: answers come in well under a frame, but drawing each keystroke's is wasted work. */
 export function soon<A extends unknown[]>(f: (...a: A) => void, ms = 140) {
   let t = 0;
   return (...a: A) => {

@@ -1,7 +1,7 @@
 import { agentColour, facts, verified, type Harness } from "../data";
 import { blob } from "../site";
 import { chapterClose, chapterOpen, escape, figure, range, section, seg, spell, type Chapter } from "../parts";
-import { chartHeight } from "../figures/stagger";
+import { view } from "../figures/stagger";
 
 export const spawn: Chapter = {
   id: "spawn",
@@ -104,6 +104,8 @@ ${c.length ? `<ul class="hz-caps">${c.map(([cls, t, title]) => `<li class="${cls
 
 export function renderSpawn() {
   const gated = facts.harnesses.filter((h) => h.ComposerGated).length;
+  // The figure opens on its default, drawn here, so it keeps its size when its script takes over.
+  const chart = view(5, true, 90);
   return (
     chapterOpen(spawn) +
     section({
@@ -115,7 +117,7 @@ export function renderSpawn() {
       body:
         figure({
           name: "spawn-cmd",
-          todo: "One spawn command, taken apart",
+          todo: "The spawn command, taken apart",
           kind: "source",
           source: ["spawn"],
           body: annotated(),
@@ -146,10 +148,9 @@ export function renderSpawn() {
         todo: "Change the spacing and watch who gets which task",
         kind: "example",
         source: ["spawn"],
-        room: [530, 540, 560],
         body: `<div class="controls"><div class="full">${seg("mode", "Stagger mode", [["fixed", "--stagger-mode=fixed"], ["none", "No stagger"]], "fixed")}</div>${range("delay", "Delay between prompts", 15, 180, 15, 90, "90 s")}${range("agents", "Agents", 2, 8, 1, 5, "5")}</div>
-<svg class="chart stagger-art" viewBox="0 0 640 ${chartHeight(5)}" role="img" aria-label="A timeline with one lane per agent, showing when each agent receives its prompt and which task it claims."></svg>
-<p class="verdict-line" data-verdict aria-live="polite"></p>`,
+<svg class="chart stagger-art" viewBox="${chart.viewBox}" role="img" aria-label="A timeline with one lane per agent, showing when each agent receives its prompt and which task it claims.">${chart.inner}</svg>
+<p class="verdict-line" data-verdict aria-live="polite">${chart.verdict}</p>`,
         note: "Agents that spawn swarms get the same pacing: `--robot-spawn --spawn-stagger-mode=fixed`.",
       }),
     }) +

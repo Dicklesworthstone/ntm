@@ -1,8 +1,10 @@
 /* ---------- Recover: the context forecast and the pane's lifecycle lease ---------- */
 /* Without a script the controls would do nothing; the printed chart, advisories and lease story stand alone. */
+html:not(.js) .crash-controls,
+html:not(.js) #fig-crash [data-report],
 html:not(.js) .rz-bar,
 html:not(.js) .rz-scen,
-html:not(.js) .ho-top .presets,
+html:not(.js) .ho > .presets,
 html:not(.js) .ho-age {
   display: none;
 }
@@ -341,7 +343,7 @@ html:not(.js) .ho-age {
   margin-top: 0.55rem;
   gap: 0.35rem;
 }
-.rz-scen .tag {
+.rz-scen .chip {
   min-height: 2rem;
   padding: 0.25rem 0.65rem;
   font-size: 0.78rem;
@@ -380,18 +382,6 @@ html:not(.js) .ho-age {
 .ho {
   display: grid;
   gap: 1.1rem;
-}
-.ho-top {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.8rem 1.2rem;
-}
-.ho-src {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.4rem;
 }
 .ho-grid {
   display: grid;

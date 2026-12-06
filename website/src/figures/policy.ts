@@ -1,9 +1,9 @@
 /**
  * The Protect chapter's policy figure: NTM's internal/policy, compiled to WebAssembly, takes each command apart
  * the way its hook does and rules on every piece (the engine's `explain`). The page arrives with the first
- * example's answer printed at build (engine/chapters); once the engine is up, every edit is answered live.
+ * example's answer printed at build (src/chapters/protect.ts); once the engine is up, every edit is answered live.
  */
-import { $, $$, embedded, engine, engineStatus, esc, latest, type Engine } from "./lib";
+import { $, $$, embedded, engine, esc, latest, type Engine } from "./lib";
 import { liveLinks, marks, same } from "./_live";
 import * as P from "./_policy-view";
 
@@ -23,7 +23,6 @@ export default function mount(root: HTMLElement) {
   const count = $("[data-count]", root);
   const why = $("[data-why]", root);
   const rules = $$("[data-rule]", root);
-  const status = engineStatus($("[data-engine]", root), "internal/policy");
   const m = marks(root);
   liveLinks(root);
   let sample: Sample | undefined = samples[0];
@@ -74,13 +73,11 @@ export default function mount(root: HTMLElement) {
           m.parity(sample ? (same(o, sample.output) ? "match" : "differ") : "yours");
         },
       );
-      status.ok();
       root.dataset.live = "";
       ask(input.value);
     })
     .catch((err) => {
       console.error(err);
-      status.fail();
       input.readOnly = true;
     });
 }

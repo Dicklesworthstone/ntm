@@ -1,6 +1,6 @@
 import { facts } from "../data";
 import { blob } from "../site";
-import { chapterClose, chapterOpen, copy, escape, figure, icon, section, type Chapter } from "../parts";
+import { chapterClose, chapterOpen, copy, escape, figure, icon, section, spell, type Chapter } from "../parts";
 
 const gh = (r: string) => `https://github.com/Dicklesworthstone/${r}`;
 export const TOOLS: [name: string, href: string, area: string, does: string, without: string][] = [
@@ -98,8 +98,7 @@ export function renderTmux() {
       id: "compare",
       eyebrow: "ADR-0002",
       title: "What tmux gives you, and what *NTM adds*.",
-      kicker:
-        "Every pane is an ordinary tmux pane: `attach`, `zoom` in, type, and hand it back to the swarm.",
+      kicker: `${spell(ROWS.length, true)} jobs every swarm needs done, and who does each: you by hand, or NTM.`,
       more: ["Read ADR-0002", blob("docs/adr/0002-acp-vs-tmux-control-plane.md")],
       body: figure({
         name: "compare",
@@ -114,7 +113,7 @@ export function renderTmux() {
     }) +
     section({
       id: "integrations",
-      eyebrow: "Plug-ins, not prerequisites",
+      eyebrow: "ntm deps · optional tools",
       title: "Besides your agent CLIs, only *tmux* is required.",
       kicker:
         "Install any of these and NTM picks it up and adds its features. Leave one out and everything else keeps working.",

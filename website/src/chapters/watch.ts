@@ -1,11 +1,14 @@
-import { facts, fixtureCount, presets } from "../data";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { fixtureCount, presets, repoRoot } from "../data";
 import demos from "../generated/demos.json";
 import type { Demos } from "../figures/lib";
 import { RECOMMEND } from "../figures/_recommend";
-import { filmstrip, readingView, type Capture, type Frame, type Health, type Reading } from "../figures/parser";
-import { blob, tree } from "../site";
-import { chapterClose, chapterOpen, embed, escape, figure, icon, section, type Chapter } from "../parts";
+import { filmstrip, readingView, type Capture, type Frame, type Reading } from "../figures/parser";
+import { blob } from "../site";
+import { chapterClose, chapterOpen, embed, escape, figure, section, type Chapter } from "../parts";
 import { go, parseAtBuild } from "./_go-at-build";
+import { foot, timing } from "./_live";
 
 export const watch: Chapter = {
   id: "watch",
@@ -16,7 +19,7 @@ export const watch: Chapter = {
   colour: "#89dceb",
   title: "NTM reads each pane the way *you would*.",
   thesis:
-    "NTM reads every agent’s screen the way you would: a spinner means working, a quiet composer means idle, a quota notice means rate limited. Assignment, restarts and rotation act on what it reads.",
+    "A spinner means working, a quiet composer means idle, a quota notice means rate limited. NTM reads those signs on every agent’s screen, and assignment, restarts and rotation act on what it finds.",
   sections: [
     ["parser", "Read a pane"],
     ["dashboard", "Dashboard and palette"],
@@ -45,11 +48,11 @@ const read = (label: string, file: string, hint: string, capture: string): Captu
   file,
   hint,
   capture,
-  parse: parseAtBuild(capture, hint) as unknown as Reading,
-  health: go("paneHealth", { capture, agent_type: hint }) as Health,
+  parse: parseAtBuild<Reading>(capture, hint),
+  health: go("paneHealth", { capture, agent_type: hint }),
 });
 const items: Capture[] = [
-  ...facts.readings.map((r, i) => read(presets.fixtures[i]?.label ?? r.file, r.file, r.hint, r.capture)),
+  ...presets.fixtures.map((f) => read(f.label, f.file, f.hint, readFileSync(join(repoRoot, "internal/agent/testdata", f.file), "utf8"))),
   ...D.panes.calibration.map((c) => read(CALIBRATION[c.id] ?? c.id, `health/…/${c.file}`, c.agent_type, c.capture)),
 ];
 const at = (file: string) => {
@@ -74,8 +77,7 @@ const parserFigure = () => {
     name: "parser",
     todo: "Pick a moment in the pane’s day, then edit the screen",
     kind: "live",
-    source: ["parser", "fixtures"],
-    room: [1725, 1571, 1000],
+    source: ["parser", "health", "fixtures"],
     body: `<div class="rp">
 <div class="rp-strip"><p class="micro">One Claude Code pane, six screens from NTM’s tests</p><ol class="frames" data-strip>${filmstrip(items, frames, 0)}</ol></div>
 <div class="parser">
@@ -83,7 +85,7 @@ const parserFigure = () => {
 <label class="field grow"><span>Pane capture <small data-file>${escape(first.file)}</small></span><textarea class="capture" spellcheck="false" autocomplete="off" autocapitalize="off" rows="15" data-capture>${escape(first.capture)}</textarea></label></div>
 <div class="parser-out" aria-live="polite" data-out>${readingView(first.parse, first.health)}</div>
 </div>
-<p class="gx-foot"><span class="gx-time" data-engine><i aria-hidden="true"></i><span>agent + health · parse, paneHealth</span><span data-ms>printed at build</span></span><span class="gx-parity" data-parity>Printed at build by the same Go</span><span class="gx-pkgs"><a class="src" href="${tree("internal/agent")}"><i></i>internal/agent</a><a class="src" href="${tree("internal/health")}"><i></i>internal/health</a></span><a class="gx-try" href="#live" data-live-tab="pane">${icon("bolt")}<span>Compare other agents in the live console</span>${icon("right")}</a></p>
+${foot({ extra: timing("agent + health · parse, paneHealth"), tab: ["pane", "Compare other agents in the live console"] })}
 </div>${embed("captures", items)}${embed("frames", frames)}`,
     note: "Captures from NTM’s parser tests and internal/health’s calibration set, Oh My Pi’s from a live omp v18.2.3 session. The ladder is the order `GetRecommendation` checks the flags in.",
   });
@@ -124,7 +126,7 @@ export function renderWatch() {
       eyebrow: "The parser",
       title: "Watch NTM read one pane *all afternoon*.",
       guide: {
-        see: "Six real screens from one kind of pane, each read by NTM’s own `internal/agent` and `internal/health`, compiled to WebAssembly and running in this tab.",
+        see: "Six screens of a Claude Code pane from NTM’s tests, each read by its own `internal/agent` and `internal/health`.",
         try: "Step along the filmstrip: a crash outranks the work still on screen, and a rate limit names its reset. Then edit the screen and watch the ladder move.",
         why: "The first flag on the ladder decides whether NTM may type into the pane, restart it, rotate it or hand it new work.",
       },

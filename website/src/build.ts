@@ -5,6 +5,7 @@ import { api, facts, history, version } from "./data";
 import { chapters, home, homeNav } from "./home";
 import { origin, shell, type Shell } from "./layout";
 import { icon } from "./parts";
+import { samples as theaterSamples } from "./theater";
 
 const root = resolve(import.meta.dir, "..");
 // OUT_DIR lets two builds run side by side without clearing each other's output.
@@ -85,6 +86,10 @@ const bundle = await Bun.build({
       setup(b) {
         b.onResolve({ filter: /^virtual:figures$/ }, () => ({ path: "virtual:figures", namespace: "figures" }));
         b.onLoad({ filter: /.*/, namespace: "figures" }, () => ({ contents: figuresModule, loader: "js" }));
+        // The live console's samples and NTM's answers, as src/theater.ts printed them: they travel in the
+        // console's own lazily loaded script, not in the page.
+        b.onResolve({ filter: /^virtual:theater$/ }, () => ({ path: "virtual:theater", namespace: "theater" }));
+        b.onLoad({ filter: /.*/, namespace: "theater" }, () => ({ contents: JSON.stringify(theaterSamples), loader: "json" }));
       },
     },
   ],
@@ -96,7 +101,6 @@ const bundle = await Bun.build({
   naming: { entry: "[name]-[hash].[ext]", chunk: "[name]-[hash].[ext]" },
   define: {
     NTM_ENGINE: JSON.stringify(enginePath),
-    NTM_WASM_BYTES: String(wasmTransfer),
   },
 });
 if (!bundle.success) throw new AggregateError(bundle.logs, "The figures did not bundle");

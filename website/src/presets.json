@@ -23,12 +23,5 @@
     { "file": "omp_nerd_idle_done.txt", "hint": "omp", "label": "Oh My Pi, idle" },
     { "file": "gmi_working.txt", "hint": "gmi", "label": "Gemini CLI, working" },
     { "file": "opencode_idle.txt", "hint": "oc", "label": "OpenCode, idle" }
-  ],
-  "encodings": [
-    { "file": "status__21_scale1.json", "label": "--robot-status" },
-    { "file": "agent_names__33_scale2.json", "label": "--robot-agent-names" },
-    { "file": "alerts__27_scale1.json", "label": "--robot-alerts" },
-    { "file": "tail__43_scale1.json", "label": "--robot-tail" },
-    { "file": "error__36_session_not_found.json", "label": "an error" }
   ]
 }

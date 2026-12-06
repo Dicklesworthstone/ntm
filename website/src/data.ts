@@ -1,7 +1,8 @@
 /**
  * Every number and registry the site shows, read from the NTM repository when the site is built:
  * VERSION, docs/openapi.json, git, CHANGELOG.md and the Go sources, plus src/generated/facts.json,
- * which engine/facts writes by calling NTM's own packages. Nothing here is typed in by hand.
+ * which engine/facts writes by calling NTM's own packages. Nothing here is typed in by hand. The
+ * answers a figure prints from NTM's engine come from chapters/_go-at-build.ts instead.
  */
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -36,28 +37,6 @@ export interface Harness {
   DefaultContextWindow: number;
   SupportsAutomatedDelivery: boolean;
   SupportsAutomatedRelaunch: boolean;
-}
-export interface Reading {
-  file: string;
-  hint: string;
-  capture: string;
-  type: string;
-  working: boolean;
-  idle: boolean;
-  rate_limited: boolean;
-  context_low: boolean;
-  error: boolean;
-  confidence: number;
-  recommendation: string;
-  context_remaining?: number;
-  work_indicators?: string[];
-  limit_indicators?: string[];
-}
-export interface Verdict {
-  command: string;
-  action: "allow" | "block" | "approve";
-  reason?: string;
-  slb?: boolean;
 }
 export interface RobotParam {
   name: string;
@@ -94,13 +73,19 @@ export interface Preset {
   strategy: string;
 }
 interface Facts {
-  policy: { rules: { action: string; reason: string; slb?: boolean }[]; verdicts: Verdict[] };
-  readings: Reading[];
-  encodings: { file: string; json: string; toon?: string; toon_error?: string; json_tokens: number; toon_tokens?: number }[];
+  policy: { rules: { action: string; reason: string; slb?: boolean }[] };
   robot: { categories: string[]; commands: RobotCommand[] };
   harnesses: Harness[];
   modes: { categories: string[]; modes: Mode[]; presets: Preset[] };
   commands: { top_level: number; total: number; names: string[] };
+  /** A prompt to a non-Claude pane, line by line; command is what NTM hands to dcg from that line, if anything. */
+  dcg: { prompt: string; lines: { text: string; command?: string }[] };
+  /** The token corpus: what its two floor tests measure, and the snapshots the Automate chapter shows as markdown. */
+  encodings: {
+    source: string;
+    corpus: { envelopes: number; toon_encodable: number; toon_json: number; toon_tokens: number; toon_floor: number; snapshots: number; md_json: number; md_tokens: number; md_floor: number };
+    snapshots: { file: string; sessions: number; agents: number; json: string; markdown: string; markdown_tokens: number }[];
+  };
 }
 export const facts: Facts = JSON.parse(readFileSync(factsPath, "utf8"));
 

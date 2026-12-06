@@ -39,6 +39,14 @@ export const SOURCE = {
   readme: ["README", "the project README", `${blob("README.md")}`],
   adr: ["ADR-0002", "why tmux stays the control plane", blob("docs/adr/0002-acp-vs-tmux-control-plane.md")],
   tools: ["internal/tools", "one adapter per optional tool, each able to report itself missing", tree("internal/tools")],
+  health: ["internal/health", "pane health: at the prompt, crashed, or out of quota with a reset time", tree("internal/health")],
+  worksource: ["internal/worksource", "which beads may be dispatched, and why the rest wait", tree("internal/worksource")],
+  assign: ["internal/assign", "the planner that matches ready beads to idle panes", tree("internal/assign")],
+  reservations: ["internal/reservationpath", "whether two reservation patterns can name the same file", tree("internal/reservationpath")],
+  advisor: ["internal/reservationsim", "the risk score ntm locks advise gives each reservation", tree("internal/reservationsim")],
+  deadlock: ["deadlock.go", "agents waiting on each other in a circle", blob("internal/coordinator/deadlock.go")],
+  handoff: ["internal/handoff", "handoff files: parsed, validated and scored", tree("internal/handoff")],
+  recovery: ["internal/recovery", "the context a fresh agent starts with", tree("internal/recovery")],
 } as const satisfies Record<string, readonly [string, string, string]>;
 export type Source = keyof typeof SOURCE;
 
@@ -184,19 +192,13 @@ export function figure(o: {
   body: string;
   className?: string;
   /**
-   * Height kept free until the script has drawn it: phone (<640px), tablet, desktop (1000px and up).
-   * Measure the drawn .fig-body at 390, 820 and 1280 to 1440 px wide; a stale value moves everything
-   * below it when the figure mounts, and a jump to a section further down lands short.
+   * Every figure prints its first state at build, so it keeps its height when its script takes over (a jump to
+   * a section further down lands where it aims) and reads without scripts. Where part of one is drawn only by
+   * its script, this says to a reader without scripts what turning them on adds.
    */
-  room?: [number, number, number];
-  /** The figure is drawn by its script; worked examples always are. */
-  scripted?: boolean;
+  noscript?: string;
 }) {
-  const room = o.room ? ` style="--hp:${o.room[0]}px;--ht:${o.room[1]}px;--hd:${o.room[2]}px"` : "";
-  const noscript =
-    o.scripted || o.kind === "example"
-      ? `<noscript><p class="noscript">This figure is drawn in your browser and needs JavaScript. The text around it says what it shows.</p></noscript>`
-      : "";
+  const noscript = o.noscript ? `<noscript><p class="noscript">${escape(o.noscript)}</p></noscript>` : "";
   const sources = (o.source ?? [])
     .map((s) => {
       const [label, what, href] = SOURCE[s];
@@ -205,7 +207,7 @@ export function figure(o: {
     .join("");
   return `<figure class="fig reveal ${o.className ?? ""}" id="fig-${o.name}" data-fig="${o.name}">
 <header class="fig-head"><p class="todo">${escape(o.todo)}</p><div class="fig-tags">${sources}${o.kind ? `<span class="tagged ${o.kind}">${KIND[o.kind]}</span>` : ""}</div></header>
-<div class="fig-body"${room}>${noscript}${o.body}</div>${o.note ? `
+<div class="fig-body">${o.body}${noscript}</div>${o.note ? `
 <figcaption class="fig-foot">${copy(o.note)}</figcaption>` : ""}</figure>`;
 }
 

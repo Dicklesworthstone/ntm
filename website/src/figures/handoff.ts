@@ -1,8 +1,8 @@
 /**
  * A handoff file, read as NTM reads one (internal/handoff: parse, validate, score) and turned into the context
  * recovery puts at the top of a fresh agent's prompt (internal/recovery), by the engine's `handoff`. The page
- * arrives with each sample's answer printed at build (engine/chapters); the browser recomputes it, and answers
- * every edit to the YAML and every change of when the next agent reads it.
+ * arrives with each sample's answer printed at build (src/chapters/recover.ts); the browser recomputes it, and
+ * answers every edit to the YAML and every change of when the next agent reads it.
  */
 import { $, $$, embedded, engine, latest, type DemoCalls, type Engine } from "./lib";
 import { marks, same, soon } from "./_live";
@@ -20,13 +20,6 @@ interface Age {
   id: string;
   label: string;
   minutes: number;
-}
-
-/** When the next agent reads it: minutes after the YAML's updated_at, else created_at, as engine/chapters computes it. */
-function readAt(yaml: string, minutes: number, noDate: string) {
-  const stamp = (k: string) => yaml.match(new RegExp(`^${k}:[ \\t]*["']?([0-9][^"'\\s#]*)`, "m"))?.[1];
-  const base = Date.parse(stamp("updated_at") ?? stamp("created_at") ?? "");
-  return Number.isNaN(base) ? noDate : new Date(base + minutes * 60_000).toISOString().replace(/\.000Z$/, "Z");
 }
 
 export default function mount(root: HTMLElement) {
@@ -67,7 +60,7 @@ export default function mount(root: HTMLElement) {
       m.parity(sample && age === ages[0] ? (same(o, sample.output) ? "match" : "differ") : "yours");
     },
   );
-  const input = (): In => ({ yaml: area.value, now: readAt(area.value, age.minutes, noDate), path: sample?.input.path ?? "handoff.yaml" });
+  const input = (): In => ({ yaml: area.value, now: V.readAt(area.value, age.minutes, noDate), path: sample?.input.path ?? "handoff.yaml" });
   const run = () => e && ask(e, input());
 
   for (const b of $$<HTMLButtonElement>("[data-sample]", root))

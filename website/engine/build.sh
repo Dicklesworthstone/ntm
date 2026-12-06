@@ -2,16 +2,14 @@
 # Builds what the site takes from NTM's Go code:
 #   dist/ntm.wasm         NTM's own packages behind ./api, compiled for the browser (./wasm)
 #   dist/wasm_exec.js     the Go toolchain's loader for it
-#   ../src/generated/facts.json   registries and verdicts, from ./facts run natively
+#   ../src/generated/facts.json   registries, and the answers of packages the browser
+#                                 build does not link (--robot-markdown on the token
+#                                 corpus, the lines a send hands to dcg), from ./facts
+#                                 run natively
 #   ../src/generated/demos.json   the demos' inputs, taken from the repo by ./demos run natively
-#   ../src/generated/theater.json the live console's samples and NTM's answers to them,
-#                                 from ./theater running ./api natively: the same code
-#                                 the browser runs, so the page can print them before
-#                                 the engine has started
-#   ../src/generated/chapters.json the chapter figures' samples and NTM's answers, from
-#                                 ./chapters: ./api natively, as for theater.json, plus
-#                                 two answers the browser build does not link
-#                                 (--robot-markdown, and the lines a send hands to dcg)
+#
+# Every answer the page prints before its engine starts comes from dist/ntm.wasm
+# itself: src/chapters/_go-at-build.ts runs it in Bun while the site is built.
 #
 # Neither build changes NTM's sources. Both go through an overlay
 # (go build -overlay) generated here into dist/overlay, of five kinds:
@@ -142,7 +140,7 @@ stub internal/health/site_export.go health_web_js.go.txt
 stub internal/tmux/site_export.go tmux_web_js.go.txt
 stub internal/worksource/site_export.go worksource_web_js.go.txt
 stub internal/policy/site_export.go policy_web.go.txt
-# Two more, used only by ./chapters, run natively: the browser build never links these packages.
+# Two more, used only by ./facts, run natively: the browser build never links these packages.
 stub internal/robot/site_export.go robot_web.go.txt
 stub internal/cli/site_export.go cli_web.go.txt
 
@@ -162,8 +160,6 @@ types $web/robot/types.go internal/robot/swarm_ops_types.go robot time \
 
 GOOS=js GOARCH=wasm go build -overlay "$ov/overlay.json" -trimpath -ldflags "-s -w" -o "$dist/ntm.wasm" ./wasm
 cp "$(go env GOROOT)/lib/wasm/wasm_exec.js" "$dist/wasm_exec.js"
-go run ./facts "$here/../src/presets.json" "$here/../src/generated/facts.json"
+go run -overlay "$ov/overlay.json" ./facts "$here/../src/generated/facts.json"
 go run ./demos "$here/../src/generated/demos.json"
-go run -overlay "$ov/overlay.json" ./theater "$here/../src/presets.json" "$here/../src/generated/demos.json" "$here/../src/generated/theater.json"
-go run -overlay "$ov/overlay.json" ./chapters "$here/../src/presets.json" "$here/../src/generated/chapters.json"
 echo "engine: $(wc -c < "$dist/ntm.wasm" | tr -d ' ') bytes of wasm"

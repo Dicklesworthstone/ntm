@@ -1,7 +1,7 @@
 /**
  * One system snapshot three ways: the JSON envelope from NTM's token corpus, the TOON NTM's own encoder
  * (internal/robot/toon.go, the engine's `toon`) makes of it live in this tab, and the markdown --robot-markdown
- * renders (printed at build by engine/chapters: internal/robot is not in the browser build). The page arrives with
+ * renders (read natively by engine/facts: internal/robot is not in the browser build). The page arrives with
  * every column printed; the browser then recomputes the TOON column and checks it against the printed one.
  */
 import { $, $$, embedded, engine, latest, type Engine } from "./lib";

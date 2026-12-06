@@ -3,11 +3,9 @@
  * command apart into, each with its verdict, and the verdict that wins. Printed at build by src/chapters/protect.ts
  * and redrawn in the browser by figures/policy.ts, so both draw it the same way.
  */
-import type { DemoCalls } from "./lib";
+import { esc, type DemoCalls } from "./lib";
 
 export type Explained = DemoCalls["explain"][1];
-
-const esc = (s: string) => s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 
 export const ACTION: Record<string, [cls: string, label: string, short: string]> = {
   block: ["block", "Blocked", "blocked"],

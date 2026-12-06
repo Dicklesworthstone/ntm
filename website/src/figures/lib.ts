@@ -1,7 +1,6 @@
 /** Helpers the figures share. */
 
 declare const NTM_ENGINE: string;
-declare const NTM_WASM_BYTES: number;
 
 export const calm = typeof matchMedia !== "undefined" && matchMedia("(prefers-reduced-motion: reduce)").matches;
 
@@ -460,29 +459,15 @@ export function engine(): Promise<Engine> {
   return loading;
 }
 
-/** Shows only the answer to the newest question: an answer that arrives after a newer question was asked is dropped. */
-export function latest<A extends unknown[], R>(ask: (...args: A) => Promise<R>, show: (answer: R) => void) {
+/** Shows only the answer to the newest question: an answer, or a refusal, that arrives after a newer question was asked is dropped. */
+export function latest<A extends unknown[], R>(ask: (...args: A) => Promise<R>, show: (answer: R) => void, refused: (err: Error) => void = console.error) {
   let asked = 0;
   return (...args: A) => {
     const n = ++asked;
-    ask(...args).then((answer) => n === asked && show(answer), console.error);
-  };
-}
-export const engineSize = () => `${(NTM_WASM_BYTES / 1e6).toFixed(1)} MB`;
-
-/** A small status line for figures that run the engine. */
-export function engineStatus(el: HTMLElement, what: string) {
-  el.dataset.state = "loading";
-  el.textContent = `Loading ${what} (${engineSize()} of WebAssembly)…`;
-  return {
-    ok: () => {
-      el.dataset.state = "ok";
-      el.textContent = `${what} · running in this tab, compiled from Go to WebAssembly`;
-    },
-    fail: () => {
-      el.dataset.state = "fail";
-      el.textContent = `${what} runs live in most browsers; here, the verdicts shown come from the same code, run when this page was built.`;
-    },
+    ask(...args).then(
+      (answer) => n === asked && show(answer),
+      (err: Error) => n === asked && refused(err),
+    );
   };
 }
 

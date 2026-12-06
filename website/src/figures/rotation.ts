@@ -4,7 +4,7 @@
  * threshold, the rotation runs under internal/rotation's pane lifecycle lease (the engine's `lifecycle`), whose
  * steps and refusals are replayed on a fresh LifecycleCoordinator. The climb and what compaction frees are a
  * simulation; every advisory, state and refusal is NTM's answer. The page arrives with the default state printed
- * at build (engine/chapters, drawn by _rotation-view); the browser recomputes it, and any rate the reader picks.
+ * at build (src/chapters/recover.ts, drawn by _rotation-view); the browser recomputes it, and any rate the reader picks.
  */
 import { $, $$, calm, embedded, engine, latest, slider, type Engine, type LifecycleStep } from "./lib";
 import { marks, same } from "./_live";
@@ -127,7 +127,7 @@ export default function mount(root: HTMLElement) {
         const again = seenLevel.has(f.level);
         seenLevel.add(f.level);
         const head = f.level === "urgent" ? `<b class="no-text">${again ? "Still urgent" : "Urgent"}</b>` : `<b class="warn-text">${again ? "Still warning" : "Warning"}</b>`;
-        const tail = again ? "A reminder: at most one per five-minute window." : f.level === "urgent" ? "Still only an advisory: forecasts never act on a pane." : "An advisory in the attention feed; nothing is interrupted.";
+        const tail = again ? "A reminder: at most one per five-minute window." : f.level === "urgent" ? "An advisory still: the rotation threshold decides when NTM acts." : "An advisory in the attention feed, while the agent keeps working.";
         out.push({ k, hold: 1300, say: `${head} at ${V.pct(f.usage)}: ${f.minutes_to_exhaustion.toFixed(1)} minutes left at ${V.num(f.tokens_per_minute)} tokens a minute. ${tail}` });
       } else if (k === s.trigger) {
         out.push({ k, hold: 1200, say: `Usage passed the ${V.pct(climb.threshold)} rotation threshold, so NTM rotates the pane.` });

@@ -1,5 +1,5 @@
 import { $, embedded, engine, esc, type DemoCalls, type Engine } from "./lib";
-import { liveTabLinks } from "./_live-tab";
+import { liveLinks, marks } from "./_live";
 
 /**
  * Reservations in one session: leases that NTM renews and releases, the pre-commit guard, the risk advisor behind
@@ -100,19 +100,38 @@ ${
   return `<ol class="lz-list">${rows}</ol>${warn}`;
 }
 
-/* ---------- The page ---------- */
+/** The figure's actions, grouped: printed at build, and run by the page. */
+export function actionsHtml(sc: Scene) {
+  const list: [id: string, group: string, label: string][] = [
+    ["g-commit", "Commit guard", `GreenCastle commits ${sc.file.split("/").pop()}`],
+    ["b-commit", "Commit guard", "BlueLake commits the same file"],
+    ["wait", "Leases", "Fifteen minutes pass"],
+    ["close", "Leases", "GreenCastle’s task closes"],
+    ["dead", "Waits", "BlueLake and RedStone wait on each other"],
+    ["force", "Force release", "GreenCastle force-releases #41"],
+    ["self", "Force release", "GreenCastle approves its own request"],
+    ["you", "Force release", "You approve it"],
+  ];
+  return [...new Set(list.map((a) => a[1]))]
+    .map(
+      (g) =>
+        `<div class="lk-grp"><p class="micro">${esc(g)}</p><div class="btnrow">${list
+          .filter((a) => a[1] === g)
+          .map(([id, , label]) => `<button type="button" class="btn sm" data-a="${id}">${esc(label)}</button>`)
+          .join("")}</div></div>`,
+    )
+    .join("");
+}
 
-const fmt = (ms: number) => `${ms < 0.1 ? "<0.1" : ms < 10 ? ms.toFixed(1) : ms.toFixed(0)} ms · Go → wasm`;
+/* ---------- The page ---------- */
 
 export default function mount(root: HTMLElement) {
   const sc = embedded<Scene>(root, "scene");
   const printed = embedded<Printed>(root, "printed");
   const board = $("[data-board]", root);
-  const actions = $("[data-actions]", root);
   const log = $("[data-log]", root);
   const clockEl = $("[data-clock]", root);
-  const time = $("[data-time]", root);
-  const parity = $("[data-parity]", root);
+  const m = marks(root);
   const live: Promise<Engine | undefined> = engine().then(
     (e) => e,
     (err) => {
@@ -141,11 +160,8 @@ export default function mount(root: HTMLElement) {
   const note = (t: string) => `\n<span class="note">${esc(t)}</span>`;
 
   function badge(ms: number | undefined, what: string, state: "match" | "differ" | "yours" | "build") {
-    time.dataset.state = ms === undefined ? "" : "live";
-    $("[data-what]", time).textContent = what;
-    $("[data-ms]", time).textContent = ms === undefined ? "printed at build" : fmt(ms);
-    parity.dataset.state = state;
-    parity.textContent = { match: "✓ Same answer as the build", differ: "Differs from the build", yours: "Answered live", build: "Printed at build by the same Go" }[state];
+    m.time(ms, "", what);
+    m.parity(state, state === "yours" ? "Answered live" : undefined);
   }
 
   /** The advisor over the leases as they are now, once the engine answers; the board redraws with it. */
@@ -220,7 +236,7 @@ export default function mount(root: HTMLElement) {
         err("[ntm-guard] Resolve with the holder or release the reservation (ntm mail), then retry the commit.") +
         "\n" +
         err(`error: commit blocked: ${hits.length} staged file(s) conflict with active Agent Mail file reservations`) +
-        note(`NTM’s matcher found ${file} inside ${hits.map((h) => h.pattern).join(", ")}. The commit is refused and the holder named, so ${who} asks ${hits[0]!.holder} instead of overwriting their work.`)
+        note(`NTM’s matcher found ${file} inside ${hits.map((h) => h.pattern).join(", ")}. The commit is refused and the holder named, so ${who} knows to ask ${hits[0]!.holder} first.`)
       );
     const own = leases.find((l) => l.holder === who && l.exclusive);
     return (
@@ -287,95 +303,57 @@ export default function mount(root: HTMLElement) {
     );
   }
 
-  const ACTIONS: [id: string, group: string, label: string, run: () => string][] = [
-    [
-      "g-commit",
-      "Commit guard",
-      `GreenCastle commits ${sc.file.split("/").pop()}`,
-      () => {
-        if (!down) verifyCommit("GreenCastle");
-        return commit("GreenCastle");
-      },
-    ],
-    [
-      "b-commit",
-      "Commit guard",
-      "BlueLake commits the same file",
-      () => {
-        if (!down) verifyCommit("BlueLake");
-        return commit("BlueLake");
-      },
-    ],
-    ["wait", "Leases", "Fifteen minutes pass", tick],
-    [
-      "close",
-      "Leases",
-      "GreenCastle’s task closes",
-      () => {
-        const l = leases.find((x) => x.holder === "GreenCastle");
-        if (!l) return note("GreenCastle holds nothing now.").trimStart();
-        leases = leases.filter((x) => x !== l);
+  /** What each action button does: its line in the log, after changing the state. */
+  const RUN: Record<string, () => string> = {
+    "g-commit": () => {
+      if (!down) verifyCommit("GreenCastle");
+      return commit("GreenCastle");
+    },
+    "b-commit": () => {
+      if (!down) verifyCommit("BlueLake");
+      return commit("BlueLake");
+    },
+    wait: tick,
+    close: () => {
+      const l = leases.find((x) => x.holder === "GreenCastle");
+      if (!l) return note("GreenCastle holds nothing now.").trimStart();
+      leases = leases.filter((x) => x !== l);
+      advise();
+      return c(`${hhmm(sc, clock)}  ${l.bead ?? "task"} closed`) + "\n" + ok(`NTM released #${l.id} (GreenCastle, ${l.pattern}).`) + note("A finished task stops guarding its files the moment it closes.");
+    },
+    dead: () => deadlock(),
+    force: () => {
+      const cmd = c(`GreenCastle$ ntm locks force-release payments 41 --note "agent inactive"`) + "\n";
+      const lease = leases.find((l) => l.id === 41);
+      if (!lease) return cmd + err("error: reservation #41 is not active") + note("It was already released.");
+      if (approval === "approved") {
+        leases = leases.filter((l) => l.id !== 41);
+        approval = "spent";
         advise();
-        return c(`${hhmm(sc, clock)}  ${l.bead ?? "task"} closed`) + "\n" + ok(`NTM released #${l.id} (GreenCastle, ${l.pattern}).`) + note("A finished task stops guarding its files the moment it closes.");
-      },
-    ],
-    ["dead", "Waits", "BlueLake and RedStone wait on each other", () => deadlock()],
-    [
-      "force",
-      "Force release",
-      "GreenCastle force-releases #41",
-      () => {
-        const cmd = c(`GreenCastle$ ntm locks force-release payments 41 --note "agent inactive"`) + "\n";
-        const lease = leases.find((l) => l.id === 41);
-        if (!lease) return cmd + err("error: reservation #41 is not active") + note("It was already released.");
-        if (approval === "approved") {
-          leases = leases.filter((l) => l.id !== 41);
-          approval = "spent";
-          advise();
-          return cmd + ok(`Released reservation #41 (BlueLake, ${lease.pattern}). Approval ap-7f3 consumed.`) + note("The approval was spent on this one release. Running the command again would need a new one.");
-        }
-        if (approval === "pending") return cmd + warn("Approval ap-7f3 is still pending. Another operator must run: ntm approve ap-7f3") + note("Re-running the command does not bypass the pending request.");
-        approval = "pending";
-        return cmd + warn("Approval required (automation.force_release = approval). Filed request ap-7f3.") + "\n" + warn("Another operator must run: ntm approve ap-7f3") + note("Taking a lease from another agent waits for approval by default.");
-      },
-    ],
-    [
-      "self",
-      "Force release",
-      "GreenCastle approves its own request",
-      () => {
-        const cmd = c("GreenCastle$ ntm approve ap-7f3") + "\n";
-        if (approval !== "pending") return cmd + err("error: no pending approval ap-7f3") + note("File a force-release first.");
-        return cmd + err("error: SLB violation: approver cannot be the same as requester") + note("NTM compares the OS user, tmux pane, SLB session and agent name, so an agent cannot approve its own request from another shell.");
-      },
-    ],
-    [
-      "you",
-      "Force release",
-      "You approve it",
-      () => {
-        const cmd = c("you$ ntm approve ap-7f3") + "\n";
-        if (approval !== "pending") return cmd + err("error: no pending approval ap-7f3") + note(approval === "spent" ? "That approval was already used." : "File a force-release first.");
-        approval = "approved";
-        return cmd + ok("Approved ap-7f3: force_release of reservation #41 in payments.") + note("Now re-run the force-release. It executes exactly once.");
-      },
-    ],
-  ];
+        return cmd + ok(`Released reservation #41 (BlueLake, ${lease.pattern}). Approval ap-7f3 consumed.`) + note("The approval was spent on this one release. Running the command again would need a new one.");
+      }
+      if (approval === "pending") return cmd + warn("Approval ap-7f3 is still pending. Another operator must run: ntm approve ap-7f3") + note("The request stands until another operator approves it.");
+      approval = "pending";
+      return cmd + warn("Approval required (automation.force_release = approval). Filed request ap-7f3.") + "\n" + warn("Another operator must run: ntm approve ap-7f3") + note("Taking a lease from another agent waits for approval by default.");
+    },
+    self: () => {
+      const cmd = c("GreenCastle$ ntm approve ap-7f3") + "\n";
+      if (approval !== "pending") return cmd + err("error: no pending approval ap-7f3") + note("File a force-release first.");
+      return cmd + err("error: SLB violation: approver cannot be the same as requester") + note("NTM compares the OS user, tmux pane, SLB session and agent name, so an agent cannot approve its own request from another shell.");
+    },
+    you: () => {
+      const cmd = c("you$ ntm approve ap-7f3") + "\n";
+      if (approval !== "pending") return cmd + err("error: no pending approval ap-7f3") + note(approval === "spent" ? "That approval was already used." : "File a force-release first.");
+      approval = "approved";
+      return cmd + ok("Approved ap-7f3: force_release of reservation #41 in payments.") + note("Now re-run the force-release. It executes exactly once.");
+    },
+  };
 
   function draw() {
     board.innerHTML = boardView(sc, leases, clock, advice);
     clockEl.textContent = hhmm(sc, clock);
   }
 
-  const groups = [...new Set(ACTIONS.map((a) => a[1]))];
-  actions.innerHTML = groups
-    .map(
-      (g) =>
-        `<div class="lk-grp"><p class="micro">${esc(g)}</p><div class="presets">${ACTIONS.filter((a) => a[1] === g)
-          .map(([id, , label]) => `<button type="button" class="preset" data-a="${id}">${esc(label)}</button>`)
-          .join("")}</div></div>`,
-    )
-    .join("");
   root.addEventListener("click", (e) => {
     const b = (e.target as Element).closest<HTMLButtonElement>("[data-a]");
     if (!b) return;
@@ -387,8 +365,9 @@ export default function mount(root: HTMLElement) {
       first();
       return;
     }
-    const a = ACTIONS.find(([id]) => id === b.dataset.a)!;
-    log.innerHTML = a[3]().replace(/^\n/, "");
+    const run = RUN[b.dataset.a!];
+    if (!run) return;
+    log.innerHTML = run().replace(/^\n/, "");
     draw();
   });
   for (const [name, set] of [
@@ -422,7 +401,7 @@ export default function mount(root: HTMLElement) {
       }
     });
   }
-  liveTabLinks(root);
+  liveLinks(root);
   fresh();
   draw();
   first();

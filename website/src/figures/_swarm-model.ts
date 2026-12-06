@@ -5,6 +5,7 @@
  * is illustrative. Shared by the build (a still first frame, so the hero is never empty)
  * and the page (the running simulation).
  */
+import { esc } from "./lib";
 
 export type AgentKey = "cc" | "cod" | "grok" | "omp";
 export type PaneState = "working" | "idle" | "limited";
@@ -248,7 +249,6 @@ export function grid(n: number, maxCols = 4) {
   return { cols, rows };
 }
 
-const esc = (s: string) => s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 const LABEL: Record<PaneState, string> = { working: "working", idle: "idle", limited: "rate limited" };
 
 export function paneHtml(p: Pane, span = 12) {

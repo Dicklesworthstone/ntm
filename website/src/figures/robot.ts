@@ -1,7 +1,7 @@
 import { $, $$, embedded, esc } from "./lib";
 
 type Param = readonly [flag: string, type: string, required: number, description: string];
-interface Cmd {
+export interface Cmd {
   n: string;
   f: string;
   c: string;
@@ -11,6 +11,18 @@ interface Cmd {
   id: string;
 }
 
+/** One command's card: its area, schema, flag, summary, parameters and examples. The build prints the first one shown. */
+export function detailHtml(c: Cmd, cats: Record<string, string>) {
+  const params = c.p.length
+    ? `<table class="data params"><thead><tr><th scope="col">Flag</th><th scope="col">Type</th><th scope="col">What it does</th></tr></thead><tbody>${c.p
+        .map(([f, t, r, d]) => `<tr><td><code>${esc(f)}</code>${r ? ' <span class="req">required</span>' : ""}</td><td>${esc(t)}</td><td>${esc(d)}</td></tr>`)
+        .join("")}</tbody></table>`
+    : `<p class="muted">No parameters.</p>`;
+  return `<p class="micro">${esc(cats[c.c] ?? c.c)}${c.id ? ` · <code>${esc(c.id)}</code>` : ""}</p><h4><code>${esc(c.f)}</code></h4><p class="sum">${esc(c.s)}</p>${params}${c.e.length ? `<p class="micro">Examples</p><pre class="well">${c.e.map((x) => esc(x)).join("\n")}</pre>` : ""}`;
+}
+/** The command the figure opens on. */
+export const opening = (cmds: Cmd[]) => cmds.find((c) => c.n === "send") ?? cmds[0]!;
+
 export default function mount(root: HTMLElement) {
   const cmds = embedded<Cmd[]>(root, "commands");
   const cats = embedded<Record<string, string>>(root, "cats");
@@ -19,7 +31,7 @@ export default function mount(root: HTMLElement) {
   const detail = $("[data-detail]", root);
   const count = $("[data-count]", root);
   let cat = "";
-  let selected = cmds.find((c) => c.n === "send") ?? cmds[0]!;
+  let selected = opening(cmds);
   let shown: Cmd[] = [];
 
   function show(c: Cmd) {
@@ -28,12 +40,7 @@ export default function mount(root: HTMLElement) {
       if (b.dataset.n === c.n) b.setAttribute("aria-current", "true");
       else b.removeAttribute("aria-current");
     }
-    const params = c.p.length
-      ? `<table class="data params"><thead><tr><th scope="col">Flag</th><th scope="col">Type</th><th scope="col">What it does</th></tr></thead><tbody>${c.p
-          .map(([f, t, r, d]) => `<tr><td><code>${esc(f)}</code>${r ? ' <span class="req">required</span>' : ""}</td><td>${esc(t)}</td><td>${esc(d)}</td></tr>`)
-          .join("")}</tbody></table>`
-      : `<p class="muted">No parameters.</p>`;
-    detail.innerHTML = `<p class="micro">${esc(cats[c.c] ?? c.c)}${c.id ? ` · <code>${esc(c.id)}</code>` : ""}</p><h4><code>${esc(c.f)}</code></h4><p class="sum">${esc(c.s)}</p>${params}${c.e.length ? `<p class="micro">Examples</p><pre class="well">${c.e.map((x) => esc(x)).join("\n")}</pre>` : ""}`;
+    detail.innerHTML = detailHtml(c, cats);
   }
 
   function filter() {

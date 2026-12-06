@@ -1,5 +1,13 @@
 /* Chapter 04, Assign: the work graph (a run of `ntm assign --watch` answered by NTM's planner) and the
-   reservations board (leases, the commit guard, the risk advisor). Shared live-answer parts are in ch-spawn.css. */
+   reservations board (leases, the commit guard, the risk advisor). Shared live-answer parts are in figures.css. */
+
+/* Without a script the controls would do nothing; the printed first round and board stand alone. */
+html:not(.js) .wg-bar .btnrow,
+html:not(.js) .wg-bar [data-act="approve"],
+html:not(.js) .lk-acts,
+html:not(.js) .lk-row {
+  display: none;
+}
 
 /* ---------- The work graph ---------- */
 /* Every grid here is one shrinkable column unless it says otherwise, so a long line never widens the figure. */
@@ -50,6 +58,24 @@
   width: 100%;
   height: auto;
   overflow: visible;
+}
+/* Each chart is printed laid out wide and narrow; the figure's own width picks one (figures/graph.ts uses 600px too). */
+.wg {
+  container-type: inline-size;
+}
+.wg-graph[data-layout="narrow"],
+.wg-lanes[data-layout="narrow"] {
+  display: none;
+}
+@container (max-width: 599.98px) {
+  .wg-graph[data-layout="wide"],
+  .wg-lanes[data-layout="wide"] {
+    display: none;
+  }
+  .wg-graph[data-layout="narrow"],
+  .wg-lanes[data-layout="narrow"] {
+    display: block;
+  }
 }
 .wg-graph .band {
   font: 700 10px var(--mono);
@@ -455,13 +481,13 @@
 .lk2 > * + * {
   margin: 0;
 }
-.lk2 .gx-head .micro code {
+.lk2 .lv-head .micro code {
   font-size: 0.95em;
   letter-spacing: 0.02em;
   text-transform: none;
   color: var(--head);
 }
-.lk2 .gx-head .micro b {
+.lk2 .lv-head .micro b {
   font: 700 0.9rem var(--mono);
   letter-spacing: 0;
   color: var(--peach);
@@ -665,8 +691,12 @@
 .lk-grp .micro {
   font-size: 0.6rem;
 }
-.lk-grp .preset {
+.lk-grp .btn {
   width: 100%;
+  justify-content: flex-start;
+  font-weight: 650;
+  white-space: normal;
+  text-align: left;
 }
 .lk2 .log {
   min-height: 9.5rem;
