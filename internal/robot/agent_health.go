@@ -399,20 +399,7 @@ func GetAgentHealth(opts AgentHealthOptions) (*AgentHealthOutput, error) {
 		}
 
 		// Calculate health score and recommendation
-		if !paneObservationUsableForHealth(workStatus) && !paneShowsLiveInteractiveGate(workStatus) {
-			healthStatus.HealthScore = 0
-			healthStatus.HealthGrade = HealthGrade(healthStatus.HealthScore)
-			healthStatus.Issues = append(healthStatus.Issues, "Current pane observation unavailable")
-			healthStatus.Recommendation = string(RecommendMonitor)
-			healthStatus.RecommendationReason = "Live state is unavailable; inspect the pane before acting"
-		} else {
-			healthStatus.HealthScore = CalculateHealthScore(&workStatus, providerUsage)
-			healthStatus.HealthGrade = HealthGrade(healthStatus.HealthScore)
-			healthStatus.Issues = CollectIssues(&workStatus, providerUsage)
-			rec, reason := DeriveHealthRecommendation(&workStatus, providerUsage, healthStatus.HealthScore)
-			healthStatus.Recommendation = string(rec)
-			healthStatus.RecommendationReason = reason
-		}
+		applyHealthVerdict(&healthStatus, workStatus, providerUsage)
 
 		// Include raw sample if verbose
 		if opts.Verbose {
@@ -494,6 +481,27 @@ func ptAvailability(enabled, binaryAvailable, monitorRunning bool) (PTAvailabili
 		return PTAvailabilityMonitorNotRunning, false
 	}
 	return PTAvailabilityAvailable, true
+}
+
+// applyHealthVerdict sets a pane's health score, grade, issues and
+// recommendation from its live observation and provider usage. A pane whose
+// observation cannot be trusted gets MONITOR, unless its fresh frame shows an
+// interactive gate (see paneShowsLiveInteractiveGate).
+func applyHealthVerdict(healthStatus *PaneHealthStatus, workStatus PaneWorkStatus, providerUsage *caut.ProviderPayload) {
+	if !paneObservationUsableForHealth(workStatus) && !paneShowsLiveInteractiveGate(workStatus) {
+		healthStatus.HealthScore = 0
+		healthStatus.HealthGrade = HealthGrade(healthStatus.HealthScore)
+		healthStatus.Issues = append(healthStatus.Issues, "Current pane observation unavailable")
+		healthStatus.Recommendation = string(RecommendMonitor)
+		healthStatus.RecommendationReason = "Live state is unavailable; inspect the pane before acting"
+		return
+	}
+	healthStatus.HealthScore = CalculateHealthScore(&workStatus, providerUsage)
+	healthStatus.HealthGrade = HealthGrade(healthStatus.HealthScore)
+	healthStatus.Issues = CollectIssues(&workStatus, providerUsage)
+	rec, reason := DeriveHealthRecommendation(&workStatus, providerUsage, healthStatus.HealthScore)
+	healthStatus.Recommendation = string(rec)
+	healthStatus.RecommendationReason = reason
 }
 
 func paneObservationUsableForHealth(workStatus PaneWorkStatus) bool {

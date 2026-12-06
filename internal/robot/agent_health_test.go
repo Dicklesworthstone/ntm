@@ -562,12 +562,10 @@ func TestAgentHealthKeepsInteractiveGateVerdictUnderLiveModal(t *testing.T) {
 	if paneObservationUsableForHealth(gated) {
 		t.Fatalf("precondition: a live-modal observation is not generally usable")
 	}
-	if !paneShowsLiveInteractiveGate(gated) {
-		t.Fatalf("paneShowsLiveInteractiveGate(fresh gated frame) = false, want true")
-	}
-	rec, reason := DeriveHealthRecommendation(&gated, nil, CalculateHealthScore(&gated, nil))
-	if rec != RecommendManualIntervention || reason != gated.RecommendationReason {
-		t.Fatalf("DeriveHealthRecommendation(gated) = %q %q, want MANUAL_INTERVENTION with the gate text", rec, reason)
+	got := PaneHealthStatus{Issues: []string{}}
+	applyHealthVerdict(&got, gated, nil)
+	if got.Recommendation != string(RecommendManualIntervention) || got.RecommendationReason != gated.RecommendationReason {
+		t.Fatalf("applyHealthVerdict(gated) = %q %q, want MANUAL_INTERVENTION with the gate text", got.Recommendation, got.RecommendationReason)
 	}
 
 	for name, work := range map[string]PaneWorkStatus{
@@ -576,8 +574,10 @@ func TestAgentHealthKeepsInteractiveGateVerdictUnderLiveModal(t *testing.T) {
 		"unknown frame, no gate": {ObservationFreshness: "fresh", ObservationState: "unknown"},
 		"other indicator basis":  {ObservationFreshness: "fresh", ObservationState: "unknown", IndicatorBasis: "provider_error"},
 	} {
-		if paneShowsLiveInteractiveGate(work) {
-			t.Fatalf("paneShowsLiveInteractiveGate(%s) = true, want false", name)
+		got := PaneHealthStatus{Issues: []string{}}
+		applyHealthVerdict(&got, work, nil)
+		if got.Recommendation != string(RecommendMonitor) || got.HealthScore != 0 {
+			t.Fatalf("applyHealthVerdict(%s) = %q score %d, want MONITOR score 0", name, got.Recommendation, got.HealthScore)
 		}
 	}
 }
