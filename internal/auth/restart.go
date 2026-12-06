@@ -47,6 +47,7 @@ type Orchestrator struct {
 	paneMu              sync.Mutex
 	panes               map[string]tmux.Pane
 	rootStarted         map[string]string
+	restartChecks       map[string]RestartTargetCheck
 }
 
 type restartShellState struct {
@@ -77,6 +78,7 @@ func newOrchestratorWithClient(cfg *config.Config, client *tmux.Client) *Orchest
 		client:              client,
 		panes:               make(map[string]tmux.Pane),
 		rootStarted:         make(map[string]string),
+		restartChecks:       make(map[string]RestartTargetCheck),
 		verifyShell:         client.ValidatePanePersistentShellContext,
 		snapshotProcess:     process.SnapshotPIDContext,
 		newClaudeAuthFlow:   NewClaudeAuthFlow,
@@ -292,11 +294,24 @@ func (o *Orchestrator) observeAuthPaneState(ctx context.Context, paneID string, 
 }
 
 func (o *Orchestrator) agentInputContext(ctx context.Context, paneID string) (context.Context, error) {
+	check, err := o.PreflightRestart(ctx, paneID)
+	if err != nil {
+		return nil, err
+	}
 	pane, err := o.observeRestartPane(ctx, paneID)
 	if err != nil {
 		return nil, err
 	}
-	return tmux.WithPaneMutationGuard(tmux.WithObservedPaneAgentType(ctx, pane), paneID, pane.PID)
+	return tmux.WithPaneMutationGuard(tmux.WithObservedPaneAgentType(ctx, pane), paneID, pane.PID, func(inputCtx context.Context) error {
+		idle, err := check(inputCtx)
+		if err != nil {
+			return err
+		}
+		if idle {
+			return fmt.Errorf("auth target returned to its shell before input: %w", tmux.ErrPaneIdentityChanged)
+		}
+		return nil
+	})
 }
 
 func (o *Orchestrator) restartShell(ctx context.Context, paneID string) (tmux.Pane, error) {
@@ -526,9 +541,19 @@ type RestartContext struct {
 // pane and foreground job. It reports an idle shell if the job has exited.
 type RestartTargetCheck func(context.Context) (idle bool, err error)
 
-// PreflightRestart observes the restart target before the browser prompt and
-// returns a check to run immediately before acting on the confirmation.
+// PreflightRestart pins the restart target before the browser prompt. Repeated
+// calls retain that original proof through every shutdown input; a replacement
+// under the same shell must never become a fresh target midway through restart.
 func (o *Orchestrator) PreflightRestart(ctx context.Context, paneID string) (RestartTargetCheck, error) {
+	o.paneMu.Lock()
+	pinned := o.restartChecks[paneID]
+	o.paneMu.Unlock()
+	if pinned != nil {
+		if _, err := pinned(ctx); err != nil {
+			return nil, err
+		}
+		return pinned, nil
+	}
 	observe := func(ctx context.Context) (tmux.Pane, restartShellState, reauthProcessIdentity, error) {
 		var identity reauthProcessIdentity
 		if ctx == nil {
@@ -554,17 +579,35 @@ func (o *Orchestrator) PreflightRestart(ctx context.Context, paneID string) (Res
 	if err != nil {
 		return nil, err
 	}
-	return func(ctx context.Context) (bool, error) {
+	check := func(ctx context.Context) (bool, error) {
 		current, state, currentProcess, err := observe(ctx)
 		if err != nil {
 			return false, err
 		}
 		idle := current.IdleShell() && state.idle
 		if !idle && (state != originalState || current.Command != original.Command || currentProcess != originalProcess) {
-			return false, fmt.Errorf("foreground process changed during browser confirmation: %w", tmux.ErrPaneIdentityChanged)
+			return false, fmt.Errorf("foreground process changed during auth restart: %w", tmux.ErrPaneIdentityChanged)
 		}
 		return idle, ctx.Err()
-	}, nil
+	}
+	o.paneMu.Lock()
+	if o.restartChecks == nil {
+		o.restartChecks = make(map[string]RestartTargetCheck)
+	}
+	pinned = o.restartChecks[paneID]
+	if pinned == nil {
+		o.restartChecks[paneID] = check
+	}
+	o.paneMu.Unlock()
+	if pinned != nil {
+		// Another observation won the initial binding. Validate its proof
+		// outside paneMu; checks themselves acquire the pane observation lock.
+		if _, err := pinned(ctx); err != nil {
+			return nil, err
+		}
+		return pinned, nil
+	}
+	return check, nil
 }
 
 // ExecuteRestartStrategy confirms the browser account before stopping the agent.
@@ -685,6 +728,12 @@ func (o *Orchestrator) ExecuteRestartStrategy(ctx context.Context, restart Resta
 // TerminateSession stops input as soon as the original shell is foreground.
 // A stale exit command or second interrupt must never reach a replacement.
 func (o *Orchestrator) TerminateSession(paneID string, provider string) error {
+	preflightCtx, cancelPreflight := context.WithTimeout(context.Background(), tmux.DefaultCommandTimeout)
+	check, err := o.PreflightRestart(preflightCtx, paneID)
+	cancelPreflight()
+	if err != nil {
+		return err
+	}
 	prov := rotation.GetProvider(provider)
 	steps := []func() error{func() error { return o.sendInterrupt(paneID) }, func() error { return o.sendInterrupt(paneID) }}
 	if prov != nil && prov.ExitCommand() != "" {
@@ -692,12 +741,12 @@ func (o *Orchestrator) TerminateSession(paneID string, provider string) error {
 	}
 	for _, step := range steps {
 		ctx, cancel := context.WithTimeout(context.Background(), tmux.DefaultCommandTimeout)
-		pane, shellState, err := o.observeRestartPaneState(ctx, paneID)
+		idle, err := check(ctx)
 		cancel()
 		if err != nil {
 			return err
 		}
-		if pane.IdleShell() && shellState.idle {
+		if idle {
 			return nil
 		}
 		if err := step(); err != nil {
@@ -973,19 +1022,29 @@ func (o *Orchestrator) StartNewAgentSession(ctx RestartContext) error {
 	// OpenCode bracketed paste on '/') never corrupt shell commands.
 	agentTypeEnum := tmux.AgentType(agentType)
 	if o.sendKeysForAgent != nil {
-		return o.sendKeysForAgent(ctx.PaneID, cmd, true, agentTypeEnum)
+		err = o.sendKeysForAgent(ctx.PaneID, cmd, true, agentTypeEnum)
+	} else {
+		sendCtx, stopSend := context.WithTimeout(context.Background(), tmux.DefaultCommandTimeout)
+		defer stopSend()
+		pane, shellErr := o.restartShell(sendCtx, ctx.PaneID)
+		if shellErr != nil {
+			return shellErr
+		}
+		guardedCtx := tmux.WithObservedPaneAgentType(sendCtx, pane)
+		if handoff != nil {
+			err = handoff.SendIfCurrent(guardedCtx, ctx.PaneID, cmd, true, tmux.AgentUser, pane.PID)
+		} else {
+			err = client.SendKeysForAgentIfCurrentContext(guardedCtx, ctx.PaneID, cmd, true, tmux.AgentUser, pane.PID, true)
+		}
 	}
-	sendCtx, stopSend := context.WithTimeout(context.Background(), tmux.DefaultCommandTimeout)
-	defer stopSend()
-	pane, err := o.restartShell(sendCtx, ctx.PaneID)
-	if err != nil {
-		return err
+	if err == nil {
+		// Only a completed launch retires the original shutdown proof. Keep
+		// it on partial/failed delivery so a retry cannot adopt another agent.
+		o.paneMu.Lock()
+		delete(o.restartChecks, ctx.PaneID)
+		o.paneMu.Unlock()
 	}
-	guardedCtx := tmux.WithObservedPaneAgentType(sendCtx, pane)
-	if handoff != nil {
-		return handoff.SendIfCurrent(guardedCtx, ctx.PaneID, cmd, true, tmux.AgentUser, pane.PID)
-	}
-	return client.SendKeysForAgentIfCurrentContext(guardedCtx, ctx.PaneID, cmd, true, tmux.AgentUser, pane.PID, true)
+	return err
 }
 
 func isValidRestartEnvKey(k string) bool {

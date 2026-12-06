@@ -1214,6 +1214,114 @@ func TestOrchestrator_TerminateSessionRefusesReplacementBeforeInterrupt(t *testi
 	}
 }
 
+func TestOrchestrator_TerminateSessionKeepsConfirmedForeground(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name           string
+		replaceAfter   string
+		reusePID       bool
+		wantExits      int
+		wantInterrupts int
+	}{
+		{name: "replacement before termination", replaceAfter: "confirmation"},
+		{name: "replacement after exit", replaceAfter: "exit", wantExits: 1},
+		{name: "PID reuse after exit", replaceAfter: "exit", reusePID: true, wantExits: 1},
+		{name: "replacement after interrupt", replaceAfter: "interrupt", wantExits: 1, wantInterrupts: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			orch, pane := newRestartTestOrchestrator(t, config.Default(), "%10", tmux.AgentClaude, "claude")
+			foregroundPID := pane.PID + 1
+			foregroundStarted := "confirmed-agent"
+			orch.inspectShell = func(context.Context, tmux.Pane) (restartShellState, error) {
+				return restartShellState{rootStarted: "fixture-start", foregroundPID: foregroundPID, foregroundStarted: foregroundStarted}, nil
+			}
+			orch.snapshotProcess = func(_ context.Context, pid int) (process.SnapshotProcess, bool, error) {
+				if pid == pane.PID {
+					return process.SnapshotProcess{PID: pid, PGID: pid, TPGID: foregroundPID, State: "Ss", Command: "bash", Started: "fixture-start"}, true, nil
+				}
+				if pid == foregroundPID {
+					return process.SnapshotProcess{PID: pid, PPID: pane.PID, PGID: pid, TPGID: pid, State: "S+", Command: "claude", Started: foregroundStarted}, true, nil
+				}
+				return process.SnapshotProcess{}, false, nil
+			}
+			replace := func() {
+				if !tc.reusePID {
+					foregroundPID++
+				}
+				foregroundStarted = "replacement-agent"
+			}
+			check, err := orch.PreflightRestart(t.Context(), pane.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := check(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if tc.replaceAfter == "confirmation" {
+				replace()
+			}
+			exits, interrupts := 0, 0
+			orch.sendKeys = func(string, string, bool) error {
+				exits++
+				if tc.replaceAfter == "exit" {
+					replace()
+				}
+				return nil
+			}
+			orch.sendInterrupt = func(string) error {
+				interrupts++
+				if tc.replaceAfter == "interrupt" {
+					replace()
+				}
+				return nil
+			}
+			err = orch.TerminateSession(pane.ID, "claude")
+			if !errors.Is(err, tmux.ErrPaneIdentityChanged) || exits != tc.wantExits || interrupts != tc.wantInterrupts {
+				t.Fatalf("replacement received shutdown input: exits=%d interrupts=%d err=%v, want %d/%d and ErrPaneIdentityChanged", exits, interrupts, err, tc.wantExits, tc.wantInterrupts)
+			}
+		})
+	}
+}
+
+func TestOrchestrator_ExecuteRestartStrategyRejectsReplacementDuringShutdown(t *testing.T) {
+	t.Parallel()
+	orch, pane := newRestartTestOrchestrator(t, config.Default(), "%10", tmux.AgentClaude, "claude")
+	foregroundStarted := "confirmed-agent"
+	snapshot := orch.snapshotProcess
+	orch.snapshotProcess = func(ctx context.Context, pid int) (process.SnapshotProcess, bool, error) {
+		proc, exists, err := snapshot(ctx, pid)
+		if pid != pane.PID {
+			proc.Started = foregroundStarted
+		}
+		return proc, exists, err
+	}
+	orch.promptBrowserAuth = func(string) error { return nil }
+	exits, interrupts, launches := 0, 0, 0
+	orch.sendKeys = func(string, string, bool) error {
+		exits++
+		foregroundStarted = "replacement-agent"
+		return nil
+	}
+	orch.sendInterrupt = func(string) error {
+		interrupts++
+		pane.Command = "bash"
+		return nil
+	}
+	orch.setLaunchSpec = func(context.Context, string, tmux.AgentLaunchSpec) error { return nil }
+	orch.sendKeysForAgent = func(string, string, bool, tmux.AgentType) error { launches++; return nil }
+	err := orch.ExecuteRestartStrategy(t.Context(), RestartContext{
+		PaneID: pane.ID, Provider: "Claude", AgentType: "cc", SessionName: "proj", ProjectDir: t.TempDir(),
+	})
+	if !errors.Is(err, tmux.ErrPaneIdentityChanged) || exits != 1 || interrupts != 0 || launches != 0 {
+		t.Fatalf("shutdown replaced another agent: exits=%d interrupts=%d launches=%d err=%v", exits, interrupts, launches, err)
+	}
+	state, ok := orch.lifecycle.Snapshot(pane.ID)
+	if !ok || state.State != rotation.StateFailedRecoverable || state.LastCheckpoint != "terminate_session" || orch.lifecycle.IsActive(pane.ID) {
+		t.Fatalf("interrupted shutdown lost its recovery checkpoint or retained its lease: %+v", state)
+	}
+}
+
 func TestOrchestrator_RejectsNonPhysicalPaneSelectors(t *testing.T) {
 	t.Parallel()
 	for _, target := range []string{"pane-1", "1", "proj:0.1", "%1;send-keys", ""} {
@@ -1716,6 +1824,7 @@ func TestAuthRestartDefaultClientGuardsExitAndInterrupt(t *testing.T) {
 			orch.lookupPane = fixture.lookupPane
 			orch.verifyShell = fixture.verifyShell
 			orch.inspectShell = fixture.inspectShell
+			orch.snapshotProcess = fixture.snapshotProcess
 			if err := tc.send(orch); !errors.Is(err, tmux.ErrPaneIdentityChanged) {
 				t.Fatalf("queued %s refusal was not propagated: %v", tc.name, err)
 			}
@@ -1734,6 +1843,110 @@ func TestAuthRestartDefaultClientGuardsExitAndInterrupt(t *testing.T) {
 				if !strings.Contains(calls, guard) {
 					t.Fatalf("%s omitted queued live-agent guard %q:\n%s", tc.name, guard, calls)
 				}
+			}
+		})
+	}
+}
+
+func TestAuthRestartDefaultClientRejectsReplacementBeforeQueuedInput(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name       string
+		replaceAt  string
+		interrupt  bool
+		wantInputs int
+	}{
+		{name: "before exit text", replaceAt: "display-message"},
+		{name: "between exit text and Enter", replaceAt: "MUTATION input", wantInputs: 1},
+		{name: "before interrupt", replaceAt: "display-message", interrupt: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			client, logPath := newRestartQueueClient(t, "")
+			fixture, pane := newRestartTestOrchestrator(t, config.Default(), "%42", tmux.AgentCodex, "codex")
+			orch := newOrchestratorWithClient(config.Default(), client)
+			orch.lookupPane = fixture.lookupPane
+			orch.verifyShell = fixture.verifyShell
+			orch.inspectShell = fixture.inspectShell
+			orch.snapshotProcess = func(ctx context.Context, pid int) (process.SnapshotProcess, bool, error) {
+				proc, exists, err := fixture.snapshotProcess(ctx, pid)
+				if pid != pane.PID {
+					data, readErr := os.ReadFile(logPath)
+					if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+						return process.SnapshotProcess{}, false, readErr
+					}
+					if strings.Contains(string(data), tc.replaceAt) {
+						proc.Started = "replacement-agent"
+					}
+				}
+				return proc, exists, err
+			}
+			if _, err := orch.PreflightRestart(t.Context(), pane.ID); err != nil {
+				t.Fatal(err)
+			}
+			var err error
+			if tc.interrupt {
+				err = orch.sendInterrupt(pane.ID)
+			} else {
+				err = orch.sendKeys(pane.ID, "/exit", true)
+			}
+			if !errors.Is(err, tmux.ErrPaneIdentityChanged) {
+				t.Fatalf("queued input adopted a replacement foreground process: %v", err)
+			}
+			data, err := os.ReadFile(logPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			calls := string(data)
+			if strings.Count(calls, "MUTATION input") != tc.wantInputs || strings.Contains(calls, "MUTATION enter") || strings.Contains(calls, "UNGUARDED") {
+				t.Fatalf("queued input continued after replacement:\n%s", calls)
+			}
+		})
+	}
+}
+
+func TestPreflightRestartRetiresForegroundProofOnlyAfterSuccessfulLaunch(t *testing.T) {
+	t.Parallel()
+	for _, failDelivery := range []bool{false, true} {
+		t.Run(fmt.Sprintf("delivery_failure=%t", failDelivery), func(t *testing.T) {
+			t.Parallel()
+			orch, pane := newRestartTestOrchestrator(t, config.Default(), "%42", tmux.AgentCodex, "codex")
+			foregroundStarted := "original-agent"
+			snapshot := orch.snapshotProcess
+			orch.snapshotProcess = func(ctx context.Context, pid int) (process.SnapshotProcess, bool, error) {
+				proc, exists, err := snapshot(ctx, pid)
+				if pid != pane.PID {
+					proc.Started = foregroundStarted
+				}
+				return proc, exists, err
+			}
+			if _, err := orch.PreflightRestart(t.Context(), pane.ID); err != nil {
+				t.Fatal(err)
+			}
+			pane.Command = "bash"
+			orch.setLaunchSpec = func(context.Context, string, tmux.AgentLaunchSpec) error { return nil }
+			launchErr := errors.New("launch submission interrupted")
+			orch.sendKeysForAgent = func(string, string, bool, tmux.AgentType) error {
+				pane.Command = "codex"
+				foregroundStarted = "new-agent"
+				if failDelivery {
+					return launchErr
+				}
+				return nil
+			}
+			err := orch.StartNewAgentSession(RestartContext{
+				PaneID: pane.ID, Provider: "Codex", AgentType: "cod", SessionName: "proj", ProjectDir: t.TempDir(),
+			})
+			if failDelivery && !errors.Is(err, launchErr) || !failDelivery && err != nil {
+				t.Fatalf("launch error = %v, want delivery_failure=%t", err, failDelivery)
+			}
+			_, err = orch.PreflightRestart(t.Context(), pane.ID)
+			if failDelivery {
+				if !errors.Is(err, tmux.ErrPaneIdentityChanged) {
+					t.Fatalf("failed launch discarded its original process binding: %v", err)
+				}
+			} else if err != nil {
+				t.Fatalf("successful launch retained an obsolete foreground binding: %v", err)
 			}
 		})
 	}
