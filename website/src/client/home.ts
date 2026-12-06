@@ -71,18 +71,14 @@ addEventListener("click", (e) => {
   if (b) void copyText(b, b.dataset.copy!);
 });
 
-// Marks the chapter being read in the header.
+// Marks the chapter being read in the header: the one whose box spans the line 42% down the viewport,
+// its top at or above the line and its bottom below it.
 const spies = [...document.querySelectorAll<HTMLElement>("[data-spy]")];
 const chapters = [...document.querySelectorAll<HTMLElement>("[data-chapter]")];
+let line = 0;
 let current = "";
-let queued = 0;
-const spy = () => {
-  queued = 0;
-  const line = innerHeight * 0.42;
-  const hit = chapters.find((c) => {
-    const box = c.getBoundingClientRect();
-    return box.top <= line && box.bottom > line;
-  });
+const spans = (box: DOMRectReadOnly) => box.top <= line && box.bottom > line;
+const mark = (hit: HTMLElement | undefined) => {
   const id = hit?.dataset.chapter ?? "";
   if (id === current) return;
   current = id;
@@ -91,7 +87,71 @@ const spy = () => {
     else a.removeAttribute("aria-current");
   }
 };
-addEventListener("scroll", () => (queued ||= requestAnimationFrame(spy)), { passive: true });
-spy();
+
+// Nothing reads the layout while the page scrolls. Root margins are whole pixels, so two observers watch the
+// whole-pixel lines either side of the line, each root running from its line down past the page's end: a
+// chapter starts to intersect when its bottom reaches a line and is wholly inside once its top has, and each
+// time that changes the observer reports the chapter's box. The scroll moves in whole pixels too, so an edge
+// between the two lines can't have moved since its report, and anywhere else the test can't change answer
+// before the next report: testing the last box reported is the same as testing the box now.
+const reports = new Map<Element, IntersectionObserverEntry>();
+let lines: IntersectionObserver[] = [];
+// Takes what both observers have queued, so one decision sees both lines' reports from a frame.
+const take = (entries: IntersectionObserverEntry[] = []) => {
+  for (const o of lines) entries = entries.concat(o.takeRecords());
+  if (!entries.length) return;
+  for (const e of entries) {
+    const seen = reports.get(e.target);
+    if (!seen || seen.time <= e.time) reports.set(e.target, e);
+  }
+  mark(
+    chapters.find((c) => {
+      const r = reports.get(c);
+      return r !== undefined && spans(r.boundingClientRect);
+    }),
+  );
+};
+const watch = () => {
+  for (const o of lines) {
+    o.takeRecords();
+    o.disconnect();
+  }
+  line = innerHeight * 0.42;
+  lines = [0, 1].map(
+    (k) => new IntersectionObserver(take, { rootMargin: `${-(Math.floor(line) + k)}px 1000000px 1000000px`, threshold: [0, 1] }),
+  );
+  for (const o of lines) for (const c of chapters) o.observe(c);
+};
+watch();
+addEventListener("resize", watch);
+// The observers report after the frame that moved the page, in a task a busy page can hold past the next
+// frame. While the page scrolls, and for a frame after, each frame takes their reports itself, so the
+// mark is never more than a frame behind the scroll.
+let looking = 0;
+const look = () => {
+  take();
+  if (--looking > 0) requestAnimationFrame(look);
+};
+addEventListener(
+  "scroll",
+  () => {
+    if (looking <= 0) requestAnimationFrame(look);
+    looking = 2;
+  },
+  { passive: true },
+);
+// A box above a chapter that grows or shrinks moves it, perhaps by part of a pixel and so past the line
+// without crossing either whole-pixel one; observing the chapters afresh brings new reports.
+const moved = new ResizeObserver(() => {
+  for (const o of lines)
+    for (const c of chapters) {
+      o.unobserve(c);
+      o.observe(c);
+    }
+});
+const main = document.querySelector("main");
+for (const el of main ? [main, ...main.children] : []) moved.observe(el, { box: "border-box" });
+// As the page opens (perhaps scrolled to a chapter), read once so the mark is there from the first frame.
+mark(chapters.find((c) => spans(c.getBoundingClientRect())));
 
 palette();
