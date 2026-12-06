@@ -238,6 +238,37 @@
     transform: translateY(-5px);
   }
 }
+/* Endless loops hold still while their group (the stage here, the diagram in arch.css) is more than a screen
+   from view: Blink restyles every running animation on every frame it draws, on screen or not. A view timeline
+   decides in the same frame as the scroll, so nothing on screen is ever held, and a group holds and resumes as
+   one, its loops keeping their phase to each other. Only the timeline sets --far, and only beyond the reach:
+   before it has a position, or without support, the loops run as they always did. */
+@keyframes reach {
+  0%,
+  100% {
+    --far: 1;
+  }
+  0.001%,
+  99.999% {
+    --far: 0;
+  }
+}
+@supports (animation-timeline: view()) {
+  @media (prefers-reduced-motion: no-preference) {
+    .stage,
+    .arch {
+      animation: reach linear both;
+      animation-timeline: view();
+      animation-range: cover -100vh cover calc(100% + 100vh);
+    }
+  }
+}
+@container style(--far: 1) {
+  .stage .callout,
+  .stage .s-working .state::before {
+    animation-play-state: paused;
+  }
+}
 @media (prefers-reduced-motion: reduce) {
   .callout,
   .feed li.new {

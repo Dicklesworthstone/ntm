@@ -302,6 +302,13 @@
     opacity: 0.45;
   }
 }
+/* More than a screen from view (see "reach" in hero.css), the wires and pane dots hold their phase. */
+@container style(--far: 1) {
+  .arch .wire .pulse,
+  .arch .mp.s-working i {
+    animation-play-state: paused;
+  }
+}
 .arch-note {
   margin-top: 0.3rem;
   font-size: 0.8rem;
