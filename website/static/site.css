@@ -541,6 +541,23 @@ kbd {
   transform: scaleX(0);
   background: linear-gradient(90deg, var(--green), var(--teal) 60%, var(--sky));
 }
+/* The bar is scrollY / (scrollHeight - innerHeight), drawn by the compositor from the scroll itself, so it
+   stays exact while scripts run. A page that cannot scroll has no timeline and keeps scaleX(0). site.js
+   sets the bar each frame where this is not supported, and tests the same condition. */
+@supports (animation-timeline: scroll(root)) and (animation-duration: auto) {
+  .progress i {
+    animation: progress auto linear both;
+    animation-timeline: scroll(root);
+  }
+}
+@keyframes progress {
+  from {
+    transform: scaleX(0);
+  }
+  to {
+    transform: scaleX(1);
+  }
+}
 @media (max-width: 1365px) {
   .chapters a {
     padding-inline: 0.36rem;
