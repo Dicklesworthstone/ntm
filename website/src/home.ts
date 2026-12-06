@@ -11,6 +11,7 @@ import { api, facts, goVersion, grouped, history, install, lines, releasesByMont
 import { blob, readmeUrl, repo } from "./layout";
 import { words } from "./words";
 import { arch } from "./arch";
+import { theater } from "./theater";
 import { searchIndex } from "./search";
 import { escape, icon, spell, title, type Chapter } from "./parts";
 import { command, create, DEFAULT_COUNTS, feedHtml, stepper, swarmFallback, tally } from "./figures/_swarm-model";
@@ -80,7 +81,7 @@ const hero = () => `
 </section>
 <div class="wrap"><ul class="stats">${stats()
   .map(([n, label, note, to]) => `<li><a href="${to}"><b>${n}</b><strong>${label}</strong><span>${note}</span></a></li>`)
-  .join("")}</ul></div>${arch()}`;
+  .join("")}</ul></div>${theater()}${arch()}`;
 
 const stats = (): [string, string, string, string][] => [
   [String(facts.harnesses.length), "agent CLIs", "Claude Code, Codex, Gemini, Antigravity, Grok Build, OpenCode, Oh My Pi, Pi, Cursor, Windsurf, Aider and Ollama.", "#harnesses"],
