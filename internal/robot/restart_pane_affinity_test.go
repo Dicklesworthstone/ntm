@@ -1021,7 +1021,8 @@ exec "$@"
 		panes = append(panes, second)
 		opts.Panes = []string{"%7", "%8"}
 	case "native-recovery":
-		opts.Recovery = &NativeSessionRecovery{ExpectedPane: pane, ExpectedSpec: saved, WorkingDir: root, NativeSessionID: "original-conversation"}
+		opts.Recovery = &NativeSessionRecovery{ExpectedSession: opts.Session, ExpectedPane: pane, ExpectedSpec: saved,
+			WorkingDir: root, NativeSessionID: "original-conversation", RevalidateBinding: func(context.Context) error { return nil }}
 	case "non-agent":
 		panes[0].Type = tmux.AgentUser
 	}

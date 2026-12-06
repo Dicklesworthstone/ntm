@@ -1340,6 +1340,87 @@ func TestRespawnRestartPaneTargetsContextReportsMutationWhenCommandReturnsCancel
 	if !strings.Contains(output.Failed[1].Reason, "respawn skipped") {
 		t.Fatalf("remaining pane failure does not report skipped actuation: %+v", output.Failed[1])
 	}
+	if output.PaneShellPIDs["1"].After != 0 {
+		t.Fatal("a canceled respawn command must not authorize recovery from an arbitrary changed PID")
+	}
+}
+
+func TestRespawnRestartPaneTargetsContextRetainsConfirmedReplacementAfterCancellation(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	output := &RestartPaneOutput{}
+	observations := 0
+	info, err := respawnRestartPaneTargetsContext(ctx,
+		[]tmux.Pane{{ID: "%1", Index: 1, PID: 100, Type: tmux.AgentCodex}}, false, output,
+		func(gotCtx context.Context, target string, kill bool) error {
+			if gotCtx != ctx || target != "%1" || !kill {
+				t.Fatal("destructive respawn lost its caller context or physical target")
+			}
+			cancel()
+			return nil // The guarded command acknowledged a successful respawn.
+		},
+		func(observeCtx context.Context, target string) (int, error) {
+			observations++
+			if target != "%1" {
+				t.Fatal("PID observation changed its physical target")
+			}
+			switch observations {
+			case 1:
+				return 100, nil
+			case 2:
+				if observeCtx != ctx || observeCtx.Err() == nil {
+					t.Fatal("test did not cancel after the successful respawn")
+				}
+				return 0, observeCtx.Err()
+			case 3:
+				if observeCtx.Err() != nil {
+					t.Fatal("confirmed respawn evidence inherited caller cancellation")
+				}
+				if deadline, ok := observeCtx.Deadline(); !ok || time.Until(deadline) > restartPaneMutationObservationTimeout {
+					t.Fatal("independent replacement observation is unbounded")
+				}
+				return 200, nil
+			default:
+				t.Fatalf("unexpected PID observation %d", observations)
+				return 0, nil
+			}
+		},
+	)
+	if !errors.Is(err, context.Canceled) || observations != 3 || info["1"].ExpectedPID != 200 ||
+		output.PaneShellPIDs["1"] != (RestartPanePIDs{Before: 100, After: 200}) {
+		t.Fatalf("successful respawn lost its recoverable replacement evidence: observations=%d info=%+v output=%+v err=%v", observations, info, output, err)
+	}
+}
+
+func TestRestartPaneRecoveryObservationsRetainTotalDeadline(t *testing.T) {
+	t.Parallel()
+	recoveryCtx, cancelRecovery := newRestartPaneRecoveryContext(t.Context())
+	defer cancelRecovery()
+	expiredCtx, cancelExpired := context.WithDeadline(recoveryCtx, time.Now().Add(-time.Millisecond))
+	defer cancelExpired()
+	observations := 0
+	outcome := observeRestartPaneAgentAfterCancellation(expiredCtx,
+		restartPromptTarget{Pane: "1", Target: "%1", ExpectedPID: 200},
+		func(observeCtx context.Context, target string) (int, error) {
+			observations++
+			if !errors.Is(observeCtx.Err(), context.DeadlineExceeded) || target != "%1" {
+				t.Fatalf("final observation escaped the recovery deadline: target=%s err=%v", target, observeCtx.Err())
+			}
+			return 0, observeCtx.Err()
+		},
+		func(context.Context, string, int, string, time.Duration) (bool, error) {
+			t.Fatal("expired recovery started another readiness window")
+			return false, nil
+		},
+		func(context.Context, string, int) (int, error) {
+			t.Fatal("expired recovery started another process probe")
+			return 0, nil
+		},
+	)
+	if observations != 1 || outcome.Status != RestartAgentRelaunchUnknown || !errors.Is(outcome.ObservationError, context.DeadlineExceeded) {
+		t.Fatalf("expired recovery discarded its bounded unknown outcome: observations=%d outcome=%+v", observations, outcome)
+	}
 }
 
 func TestRestartPaneReadinessAndDelayHonorCancellation(t *testing.T) {

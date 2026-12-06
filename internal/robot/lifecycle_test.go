@@ -126,14 +126,14 @@ func TestKillProcessesGracefully_TermsCooperativeProcess(t *testing.T) {
 	if !ok {
 		t.Fatalf("owned sleep process %d absent from initial snapshot", pid)
 	}
-	killed, err := killProcessesGracefully(t.Context(), map[int]process.SnapshotProcess{pid: original}, lifecycleTermGrace, lifecycleKillGrace, lifecycleReconcileTimeout, nil)
+	killed, attempted, err := killProcessesGracefully(t.Context(), map[int]process.SnapshotProcess{pid: original}, lifecycleTermGrace, lifecycleKillGrace, lifecycleReconcileTimeout, nil)
 	if err != nil {
 		t.Fatalf("kill owned cooperative process: %v", err)
 	}
 	// Reap the zombie so IsAlive-based assertions see the true state.
 	_, _ = cmd.Process.Wait()
 
-	if len(killed) != 1 || killed[0] != pid {
+	if !attempted || len(killed) != 1 || killed[0] != pid {
 		t.Fatalf("expected killed=[%d], got %v", pid, killed)
 	}
 	deadline := time.Now().Add(2 * time.Second)
@@ -214,9 +214,9 @@ func TestKillProcessesGracefullyRefusesWithoutFreshEvidence(t *testing.T) {
 			case "pane-guard-failure":
 				guard = func(context.Context) error { return errors.New("original pane replaced") }
 			}
-			killed, err := killProcessesGracefully(ctx, map[int]process.SnapshotProcess{pid: original}, lifecycleTermGrace, lifecycleKillGrace, lifecycleReconcileTimeout, guard)
+			killed, attempted, err := killProcessesGracefully(ctx, map[int]process.SnapshotProcess{pid: original}, lifecycleTermGrace, lifecycleKillGrace, lifecycleReconcileTimeout, guard)
 			t.Setenv("PATH", path)
-			if err == nil || len(killed) != 0 || !process.IsAlive(pid) {
+			if err == nil || attempted || len(killed) != 0 || !process.IsAlive(pid) {
 				t.Fatalf("unverified kill signaled its target: killed=%v err=%v alive=%t", killed, err, process.IsAlive(pid))
 			}
 		})
@@ -610,6 +610,9 @@ func TestLifecycleAgentProcessHelper(t *testing.T) {
 	signal.Notify(interrupts, os.Interrupt)
 	defer signal.Stop(interrupts)
 	mode := os.Getenv("NTM_LIFECYCLE_AGENT_MODE")
+	if mode == "term-resistant" {
+		signal.Notify(interrupts, syscall.SIGTERM)
+	}
 	if mode == "kill-tree" {
 		// The parent exits on TERM; this already captured child ignores TERM
 		// and HUP, so the lifecycle operation must finish it after reparenting.
@@ -626,7 +629,12 @@ func TestLifecycleAgentProcessHelper(t *testing.T) {
 		t.Fatal(err)
 	}
 	for count := 1; ; count++ {
-		<-interrupts
+		if received := <-interrupts; received == syscall.SIGTERM {
+			if err := os.WriteFile(ready+"-term", []byte(strconv.Itoa(count)), 0600); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
 		if err := os.WriteFile(ready+"-interrupts", []byte(strconv.Itoa(count)), 0600); err != nil {
 			t.Fatal(err)
 		}

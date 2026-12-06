@@ -783,8 +783,11 @@ func (c *Client) PreflightRestartShellContext(ctx context.Context) error {
 // Agent callers request freshShell to prevent tmux from rerunning a stored
 // direct-provider command before the saved launch can be delivered. Other panes
 // retain ordinary respawn behavior. An observed working directory is preserved.
-func (c *Client) RespawnPaneIfCurrentContext(ctx context.Context, target string, expectedPID int, kill bool, workingDir string, freshShell bool) error {
-	return c.respawnPaneIfCurrentContext(ctx, target, expectedPID, kill, workingDir, freshShell, paneMutationAny)
+// An optional read-only check runs after ownership metadata is observed, before
+// the queued mutation. Native recovery uses it to pin a child process whose
+// parent shell PID can remain unchanged. It must not activate or claim anything.
+func (c *Client) RespawnPaneIfCurrentContext(ctx context.Context, target string, expectedPID int, kill bool, workingDir string, freshShell bool, beforeRespawn ...func(context.Context) error) error {
+	return c.respawnPaneIfCurrentContext(ctx, target, expectedPID, kill, workingDir, freshShell, paneMutationAny, beforeRespawn...)
 }
 
 // RespawnDeadPaneIfCurrentContext restores an observed retained pane to an
@@ -804,7 +807,14 @@ func (c *Client) RespawnDeadPaneIfCurrentContext(ctx context.Context, pane Pane,
 	return c.respawnPaneIfCurrentContext(ctx, pane.ID, pane.PID, false, workingDir, true, paneMutationDead)
 }
 
-func (c *Client) respawnPaneIfCurrentContext(ctx context.Context, target string, expectedPID int, kill bool, workingDir string, freshShell bool, mode paneMutationMode) error {
+func (c *Client) respawnPaneIfCurrentContext(ctx context.Context, target string, expectedPID int, kill bool, workingDir string, freshShell bool, mode paneMutationMode, beforeRespawn ...func(context.Context) error) error {
+	if len(beforeRespawn) > 1 {
+		return errors.New("guarded respawn accepts at most one observation callback")
+	}
+	var check func(context.Context) error
+	if len(beforeRespawn) == 1 {
+		check = beforeRespawn[0]
+	}
 	if err := validatePhysicalPaneTarget(ctx, target); err != nil {
 		return err
 	}
@@ -842,7 +852,7 @@ func (c *Client) respawnPaneIfCurrentContext(ctx context.Context, target string,
 		// replacement shell interactive for the saved launch and later input.
 		args = append(args, "/bin/sh", "-p", "-i")
 	}
-	return c.runPaneMutationIfCurrentContext(ctx, target, expectedPID, mode, args...)
+	return c.runPaneMutationWithCheckIfCurrentContext(ctx, target, expectedPID, mode, check, args...)
 }
 
 type paneMutationMode int
@@ -860,6 +870,10 @@ const (
 // publishing and typing a launch into the replacement shell; a foreground agent
 // that starts after the caller's observation must not receive those keystrokes.
 func (c *Client) runPaneMutationIfCurrentContext(ctx context.Context, target string, expectedPID int, mode paneMutationMode, args ...string) error {
+	return c.runPaneMutationWithCheckIfCurrentContext(ctx, target, expectedPID, mode, nil, args...)
+}
+
+func (c *Client) runPaneMutationWithCheckIfCurrentContext(ctx context.Context, target string, expectedPID int, mode paneMutationMode, beforeMutation func(context.Context) error, args ...string) error {
 	if err := validatePhysicalPaneTarget(ctx, target); err != nil {
 		return err
 	}
@@ -956,6 +970,14 @@ func (c *Client) runPaneMutationIfCurrentContext(ctx context.Context, target str
 			return err
 		}
 		if err := guard.beforeInput(ctx); err != nil {
+			return err
+		}
+	}
+	if beforeMutation != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := beforeMutation(ctx); err != nil {
 			return err
 		}
 	}

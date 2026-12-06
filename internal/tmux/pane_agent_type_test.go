@@ -70,6 +70,10 @@ func TestGuardedPaneMutationsRejectInvalidInputs(t *testing.T) {
 	if err := client.runPaneMutationIfCurrentContext(t.Context(), "%7", 0, paneMutationDead, "send-keys", "-t", "%7", "Enter"); err == nil {
 		t.Fatal("dead pane guard permitted terminal input with no process identity")
 	}
+	check := func(context.Context) error { return nil }
+	if err := client.RespawnPaneIfCurrentContext(t.Context(), "%7", 1, true, "", false, check, check); err == nil {
+		t.Fatal("guarded respawn accepted multiple observation callbacks")
+	}
 	for _, directory := range []string{"relative", "/private\npath", "/private\tpath"} {
 		if err := client.RespawnPaneIfCurrentContext(t.Context(), "%7", 1, true, directory, false); err == nil || strings.Contains(err.Error(), directory) {
 			t.Fatalf("unsafe working directory did not fail before mutation: %v", err)
@@ -434,6 +438,83 @@ func TestPaneMutationGuardRejectsUnboundTargetsAndCancellation(t *testing.T) {
 	cancel()
 	if err := client.RunSilentContext(canceled, "send-keys", "-t", "%7", "Enter"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("guard swallowed caller cancellation: %v", err)
+	}
+}
+
+func TestGuardedRespawnRevalidatesAfterOwnershipObservation(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("recording tmux fixture requires a POSIX shell")
+	}
+	for _, outcome := range []string{"allow", "refuse", "cancel", "ownership-error"} {
+		t.Run(outcome, func(t *testing.T) {
+			dir := t.TempDir()
+			logPath := filepath.Join(dir, "events")
+			binary := filepath.Join(dir, "tmux")
+			script := "#!/bin/sh\ncase \"$1\" in\n" +
+				"display-message) printf '%s\\n' observe >> \"$NTM_GUARD_EVENTS\"; [ \"$NTM_GUARD_OUTCOME\" != ownership-error ] || exit 1; printf '%s\\n' '[cod]' ;;\n" +
+				"if-shell) printf '%s\\n' respawn >> \"$NTM_GUARD_EVENTS\" ;;\n" +
+				"*) exit 2 ;;\nesac\n"
+			if err := os.WriteFile(binary, []byte(script), 0700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("NTM_TMUX_BINARY", binary)
+			t.Setenv("NTM_GUARD_EVENTS", logPath)
+			t.Setenv("NTM_GUARD_OUTCOME", outcome)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			refused := errors.New("native child process changed")
+			check := func(checkCtx context.Context) error {
+				if checkCtx != ctx {
+					t.Fatal("final respawn proof lost the original caller context")
+				}
+				observed, err := os.ReadFile(logPath)
+				if err != nil || string(observed) != "observe\n" {
+					t.Fatalf("proof ran before ownership observation or more than once: %q, %v", observed, err)
+				}
+				file, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0600)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, writeErr := file.WriteString("proof\n")
+				closeErr := file.Close()
+				if writeErr != nil || closeErr != nil {
+					t.Fatalf("record proof: write=%v close=%v", writeErr, closeErr)
+				}
+				if outcome == "refuse" {
+					return refused
+				}
+				if outcome == "cancel" {
+					cancel()
+				}
+				return nil
+			}
+			err := NewClient("").RespawnPaneIfCurrentContext(ctx, "%7", 123, true, "", false, check)
+			want := "observe\nproof\n"
+			switch outcome {
+			case "allow":
+				if err != nil {
+					t.Fatal(err)
+				}
+				want += "respawn\n"
+			case "refuse":
+				if !errors.Is(err, refused) {
+					t.Fatalf("native proof refusal was lost: %v", err)
+				}
+			case "cancel":
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("native proof cancellation was lost: %v", err)
+				}
+			case "ownership-error":
+				if err == nil {
+					t.Fatal("unobserved ownership reached the respawn proof")
+				}
+				want = "observe\n"
+			}
+			got, readErr := os.ReadFile(logPath)
+			if readErr != nil || string(got) != want {
+				t.Fatalf("respawn/proof ordering = %q, err=%v; want %q", got, readErr, want)
+			}
+		})
 	}
 }
 

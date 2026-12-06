@@ -7,12 +7,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -568,12 +571,21 @@ func TestForcedRotationEscalatesOnlyWithVerifiedOriginalShell(t *testing.T) {
 set -eu
 root="$NTM_FORCED_ROTATION_TEST_ROOT"
 mode="$NTM_FORCED_ROTATION_TEST_MODE"
+cancel_request() {
+  : > "$root/cancel"
+  tries=0
+  while [ ! -f "$root/cancel-observed" ]; do
+    tries=$((tries + 1))
+    [ "$tries" -lt 300 ] || exit 81
+    sleep 0.01
+  done
+}
 case "$1" in
   has-session)
     if [ -f "$root/exit-attempted" ]; then
       : > "$root/kill-fallback"
       case "$mode" in
-        replacement-at-fallback|provider-at-fallback|kill-unverified|kill-replaced|kill-exited-shell-lost) ;;
+        replacement-at-fallback|provider-at-fallback|kill-unverified|kill-replaced|kill-exited-shell-lost|kill-cancel-exited|kill-cancel-relaunch-failed|kill-cancel-late-exit|kill-cancel-late-capture|kill-cancel-late-replacement|kill-cancel-preflight-running) ;;
         *) printf 'stop fixture before process-tree inspection\n' >&2; exit 71 ;;
       esac
     fi
@@ -582,6 +594,8 @@ case "$1" in
     pid="$NTM_FORCED_ROTATION_SHELL_PID"
     agent=cc
     command=claude
+    if [ "$mode" = selected-shell ]; then pid="$NTM_FORCED_ROTATION_OTHER_PID"; fi
+    if [ "$mode" = selected-provider ]; then agent=cod; fi
     if [ -f "$root/kill-preflighted" ]; then
       case "$mode" in
         kill-unverified) printf 'temporary kill verification failure\n' >&2; exit 79 ;;
@@ -589,8 +603,18 @@ case "$1" in
         kill-exited-shell-lost)
           if ! kill -0 "$NTM_FORCED_ROTATION_AGENT_PID" 2>/dev/null; then exit 0; fi
           ;;
+        kill-cancel-exited|kill-cancel-relaunch-failed)
+          if ! kill -0 "$NTM_FORCED_ROTATION_AGENT_PID" 2>/dev/null; then
+            : > "$root/exited"
+            if [ ! -f "$root/cancel" ]; then cancel_request; fi
+          fi
+          ;;
       esac
     fi
+    if [ -f "$root/exited" ]; then command=sh; fi
+    if [ -f "$root/replacement-ready" ]; then command=claude; fi
+    if [ -f "$root/cancel-observed" ] && [ "$mode" = cancel-replaced ]; then pid="$NTM_FORCED_ROTATION_OTHER_PID"; fi
+    if [ -f "$root/launched" ]; then command=claude; fi
     if [ -f "$root/exit-attempted" ]; then
       case "$mode" in
         gone) exit 0 ;;
@@ -609,7 +633,32 @@ case "$1" in
   show-options)
     if [ -f "$root/kill-fallback" ]; then
       case "$mode" in
-        kill-unverified|kill-replaced|kill-exited-shell-lost) : > "$root/kill-preflighted" ;;
+        kill-unverified|kill-replaced|kill-exited-shell-lost|kill-cancel-exited|kill-cancel-relaunch-failed|kill-cancel-late-capture) : > "$root/kill-preflighted" ;;
+        kill-cancel-late-exit|kill-cancel-late-replacement|kill-cancel-preflight-running)
+          : > "$root/kill-preflighted"
+          if [ ! -f "$root/cancel" ]; then
+            if [ "$mode" != kill-cancel-preflight-running ]; then
+              : > "$root/allow-late-exit"
+              tries=0
+              while kill -0 "$NTM_FORCED_ROTATION_AGENT_PID" 2>/dev/null; do
+                tries=$((tries + 1))
+                [ "$tries" -lt 300 ] || exit 88
+                sleep 0.01
+              done
+              : > "$root/exited"
+            fi
+            if [ "$mode" = kill-cancel-late-replacement ]; then
+              : > "$root/start-replacement"
+              tries=0
+              while [ ! -s "$root/replacement-ready" ]; do
+                tries=$((tries + 1))
+                [ "$tries" -lt 300 ] || exit 89
+                sleep 0.01
+              done
+            fi
+            cancel_request
+          fi
+          ;;
         *)
           : > "$root/forbidden-fallback"
           printf 'replacement crossed lifecycle admission\n' >&2
@@ -618,6 +667,7 @@ case "$1" in
       esac
     fi
     [ "$5" = '%7' ] && [ "$6" = '@ntm_agent_launch' ] || exit 73
+    if [ "$mode" = cancel-before-stop ]; then cancel_request; fi
     cat "$root/original"
     ;;
   display-message)
@@ -632,10 +682,52 @@ case "$1" in
   if-shell)
     [ "$2" = '-F' ] && [ "$4" = '%7' ] || exit 76
     eval "set -- $6"
+    if [ "$1" = set-option ]; then
+      [ "$4" = '%7' ] && [ "$5" = '@ntm_agent_launch' ] || exit 82
+      case "$mode" in
+        cancel-relaunch-failed|kill-cancel-relaunch-failed) exit 83 ;;
+      esac
+      printf '%s' "$6" > "$root/recorded"
+      exit 0
+    fi
+    if [ "$1" = send-keys ] && [ "$4" = -l ]; then
+      [ "$3" = '%7' ] && [ -f "$root/recorded" ] || exit 84
+      printf '%s' "$6" > "$root/delivered"
+      printf 'text\n' >> "$root/launch-inputs"
+      if [ "$mode" = cancel-delivery ]; then cancel_request; fi
+      exit 0
+    fi
+    if [ "$1" = send-keys ] && [ "$4" = Enter ]; then
+      [ "$3" = '%7' ] && [ -f "$root/delivered" ] || exit 85
+      : > "$root/launched"
+      printf 'Enter\n' >> "$root/launch-inputs"
+      tries=0
+      while [ ! -s "$root/next-agent-ready" ]; do
+        tries=$((tries + 1))
+        [ "$tries" -lt 300 ] || exit 86
+        sleep 0.01
+      done
+      exit 0
+    fi
     [ "$1" = send-keys ] && [ "$3" = '%7' ] && [ "$4" = C-c ] || exit 80
     : > "$root/exit-attempted"
     printf 'C-c\n' >> "$root/keys"
     case "$mode" in
+      kill-cancel-late-exit|kill-cancel-late-capture|kill-cancel-late-replacement|kill-cancel-preflight-running)
+        kill -INT "$NTM_FORCED_ROTATION_AGENT_PID"
+        ;;
+      cancel-exited|cancel-delivery|cancel-replaced|cancel-relaunch-failed)
+        kill -TERM "$NTM_FORCED_ROTATION_AGENT_PID"
+        tries=0
+        while kill -0 "$NTM_FORCED_ROTATION_AGENT_PID" 2>/dev/null; do
+          tries=$((tries + 1))
+          [ "$tries" -lt 300 ] || exit 87
+          sleep 0.01
+        done
+        : > "$root/exited"
+        if [ "$mode" != cancel-delivery ]; then cancel_request; fi
+        ;;
+      cancel-running) cancel_request ;;
       gone|unverified|replaced|failed-send)
         # Failed delivery cannot authorize an automatic process-kill retry,
         # even when the original child remains positively observable.
@@ -650,7 +742,7 @@ case "$1" in
   *) printf 'unexpected fixture command %s\n' "$1" >&2; exit 77 ;;
 esac
 `
-	for _, mode := range []string{"gone", "unverified", "replaced", "failed-send", "still-running", "replacement-at-fallback", "provider-at-fallback", "kill-unverified", "kill-replaced", "kill-exited-shell-lost"} {
+	for _, mode := range []string{"gone", "unverified", "replaced", "failed-send", "still-running", "replacement-at-fallback", "provider-at-fallback", "kill-unverified", "kill-replaced", "kill-exited-shell-lost", "selected-shell", "selected-provider", "cancel-before-stop", "cancel-exited", "cancel-delivery", "cancel-replaced", "cancel-relaunch-failed", "kill-cancel-exited", "kill-cancel-relaunch-failed", "cancel-running", "kill-cancel-late-exit", "kill-cancel-late-capture", "kill-cancel-late-replacement", "kill-cancel-preflight-running"} {
 		mode := mode
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
@@ -679,7 +771,9 @@ func TestForcedRotationLifecycleHelper(t *testing.T) {
 	if root == "" {
 		return
 	}
-	startShell := func(active bool) (int, int) {
+	mode := os.Getenv("NTM_FORCED_ROTATION_TEST_MODE")
+	delayedExit := strings.HasPrefix(mode, "kill-cancel-late-") || mode == "kill-cancel-preflight-running"
+	startShell := func(active bool) (int, int, io.WriteCloser) {
 		t.Helper()
 		cmd := exec.Command("/bin/sh", "-i")
 		process.DetachControllingTerminal(cmd)
@@ -693,8 +787,8 @@ func TestForcedRotationLifecycleHelper(t *testing.T) {
 		}
 		var childPID int
 		t.Cleanup(func() {
-			if childPID > 0 {
-				if child, err := os.FindProcess(childPID); err == nil {
+			for _, pid := range process.GetChildPIDs(cmd.Process.Pid, 16) {
+				if child, err := os.FindProcess(pid); err == nil {
 					_ = child.Kill()
 				}
 			}
@@ -703,13 +797,18 @@ func TestForcedRotationLifecycleHelper(t *testing.T) {
 			_ = cmd.Wait()
 		})
 		if active {
-			if _, err := fmt.Fprintln(stdin, "sleep 60"); err != nil {
+			command := "sleep 60"
+			if delayedExit {
+				command = "env NTM_FORCED_ROTATION_DELAYED_AGENT_ROOT=" + tmux.ShellQuote(root) + " " + tmux.ShellQuote(os.Args[0]) + " -test.run=^TestForcedRotationDelayedExitAgentHelper$"
+			}
+			if _, err := fmt.Fprintln(stdin, command); err != nil {
 				t.Fatal(err)
 			}
 			deadline := time.Now().Add(5 * time.Second)
 			for time.Now().Before(deadline) {
 				children := process.GetChildPIDs(cmd.Process.Pid, 16)
-				if len(children) == 1 && process.IsAlive(children[0]) {
+				_, readyErr := os.Stat(filepath.Join(root, "delayed-agent-ready"))
+				if len(children) == 1 && process.IsAlive(children[0]) && (!delayedExit || readyErr == nil) {
 					childPID = children[0]
 					break
 				}
@@ -719,10 +818,10 @@ func TestForcedRotationLifecycleHelper(t *testing.T) {
 				t.Fatal("owned shell did not start the active fixture child")
 			}
 		}
-		return cmd.Process.Pid, childPID
+		return cmd.Process.Pid, childPID, stdin
 	}
-	shellPID, agentPID := startShell(true)
-	otherPID, _ := startShell(false)
+	shellPID, agentPID, shellInput := startShell(true)
+	otherPID, _, _ := startShell(false)
 	t.Setenv("NTM_FORCED_ROTATION_SHELL_PID", strconv.Itoa(shellPID))
 	t.Setenv("NTM_FORCED_ROTATION_AGENT_PID", strconv.Itoa(agentPID))
 	t.Setenv("NTM_FORCED_ROTATION_OTHER_PID", strconv.Itoa(otherPID))
@@ -736,6 +835,24 @@ func TestForcedRotationLifecycleHelper(t *testing.T) {
 set -eu
 if [ "$*" != '-ww -axo pid=,ppid=,pgid=,tpgid=,stat=,lstart=,ucomm=' ]; then
   exec "$NTM_FORCED_ROTATION_REAL_PS" "$@"
+fi
+root="$NTM_FORCED_ROTATION_TEST_ROOT"
+if [ "$NTM_FORCED_ROTATION_TEST_MODE" = kill-cancel-late-capture ] && [ -f "$root/kill-preflighted" ] && [ ! -f "$root/cancel" ]; then
+  : > "$root/allow-late-exit"
+  tries=0
+  while kill -0 "$NTM_FORCED_ROTATION_AGENT_PID" 2>/dev/null; do
+    tries=$((tries + 1))
+    [ "$tries" -lt 300 ] || exit 90
+    sleep 0.01
+  done
+  : > "$root/exited"
+  : > "$root/cancel"
+  tries=0
+  while [ ! -f "$root/cancel-observed" ]; do
+    tries=$((tries + 1))
+    [ "$tries" -lt 300 ] || exit 91
+    sleep 0.01
+  done
 fi
 "$NTM_FORCED_ROTATION_REAL_PS" "$@" | awk -v root="$NTM_FORCED_ROTATION_SHELL_PID" '
   { rows[NR] = $0; if ($2 == root && $5 !~ /^[ZX]/) child = $1 }
@@ -753,6 +870,52 @@ fi
 	}
 	t.Setenv("NTM_FORCED_ROTATION_REAL_PS", realPS)
 	t.Setenv("PATH", root+string(os.PathListSeparator)+os.Getenv("PATH"))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	watchCtx, stopWatch := context.WithCancel(t.Context())
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		ticker := time.NewTicker(5 * time.Millisecond)
+		defer ticker.Stop()
+		canceled, launched, replaced := false, false, false
+		for {
+			select {
+			case <-watchCtx.Done():
+				return
+			case <-ticker.C:
+				if _, err := os.Stat(filepath.Join(root, "start-replacement")); !replaced && err == nil {
+					_, _ = fmt.Fprintln(shellInput, "sleep 60")
+					replaced = true
+				}
+				if replaced && !canceled {
+					for _, pid := range process.GetChildPIDs(shellPID, 16) {
+						if pid != agentPID && process.IsAlive(pid) {
+							_ = os.WriteFile(filepath.Join(root, "replacement-ready"), []byte(strconv.Itoa(pid)), 0600)
+						}
+					}
+				}
+				if _, err := os.Stat(filepath.Join(root, "cancel")); !canceled && err == nil {
+					cancel()
+					canceled = true
+					_ = os.WriteFile(filepath.Join(root, "cancel-observed"), nil, 0600)
+				}
+				if _, err := os.Stat(filepath.Join(root, "launched")); !launched && err == nil {
+					_, _ = fmt.Fprintln(shellInput, "sleep 60")
+					launched = true
+				}
+				if launched {
+					for _, pid := range process.GetChildPIDs(shellPID, 16) {
+						if pid != agentPID && process.IsAlive(pid) {
+							_ = os.WriteFile(filepath.Join(root, "next-agent-ready"), []byte(strconv.Itoa(pid)), 0600)
+							return
+						}
+					}
+				}
+			}
+		}
+	}()
+	t.Cleanup(func() { stopWatch(); <-watchDone })
 	if err := os.WriteFile(filepath.Join(root, "config.toml"), []byte("[agents]\nclaude = \"cat\"\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -780,15 +943,83 @@ fi
 		opts.ReconcileTimeout = 100 * time.Millisecond
 	}
 	t.Cleanup(func() { forcedRotationLifecycleTuning = oldTuning })
-	err = executeForcedRotation(t.Context(), "session", 1, "%7", "")
+	err = executeForcedRotation(ctx, "session", tmux.Pane{ID: "%7", Index: 1, PID: shellPID, Type: tmux.AgentClaude}, "")
 	if err == nil {
 		t.Fatal("fixture must finish with a refusal, not claim a rotation completed")
+	}
+	if strings.HasPrefix(mode, "cancel-") || strings.HasPrefix(mode, "kill-cancel-") || strings.HasPrefix(mode, "selected-") {
+		fsm := rotation.DefaultLifecycleCoordinator()
+		state, ok := fsm.Snapshot("%7")
+		if !ok || fsm.IsActive("%7") || !process.IsAlive(shellPID) || !process.IsAlive(otherPID) {
+			t.Fatalf("forced rotation lost its lifecycle evidence or damaged a pane root: result=%v state=%+v", err, state)
+		}
+		if strings.HasPrefix(mode, "selected-") || mode == "cancel-before-stop" {
+			_, exitErr := os.Stat(filepath.Join(root, "exit-attempted"))
+			if !errors.Is(exitErr, os.ErrNotExist) || !process.IsAlive(agentPID) || state.State != rotation.StateIdle || state.LastCheckpoint != "aborted" {
+				t.Fatalf("preflight refusal crossed the selected-pane boundary or claimed a recoverable mutation: result=%v state=%+v exit=%v", err, state, exitErr)
+			}
+			if mode == "cancel-before-stop" {
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("canceled preflight lost caller cancellation: %v", err)
+				}
+			} else if !strings.Contains(err.Error(), "identity changed") {
+				t.Fatalf("selected pane replacement was not diagnosed: %v", err)
+			}
+			return
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("forced lifecycle outcome discarded caller cancellation: %v", err)
+		}
+		_, fallbackErr := os.Stat(filepath.Join(root, "kill-fallback"))
+		if strings.HasPrefix(mode, "kill-cancel-") != (fallbackErr == nil) {
+			t.Fatalf("cancellation changed the authorized escalation boundary: result=%v fallback=%v", err, fallbackErr)
+		}
+		recovered := mode == "cancel-exited" || mode == "cancel-delivery" || mode == "kill-cancel-exited" || mode == "kill-cancel-late-exit" || mode == "kill-cancel-late-capture"
+		if recovered {
+			data, readErr := os.ReadFile(filepath.Join(root, "next-agent-ready"))
+			pid, parseErr := strconv.Atoi(strings.TrimSpace(string(data)))
+			if readErr != nil || parseErr != nil || !process.IsAlive(pid) || process.IsAlive(agentPID) ||
+				state.State != rotation.StateIdle || state.LastCheckpoint != "completed" || !strings.Contains(err.Error(), "verified its replacement") {
+				t.Fatalf("verified recovery was abandoned or marked failed: result=%v state=%+v replacement=%q read=%v parse=%v", err, state, data, readErr, parseErr)
+			}
+			if delayedExit {
+				delivered, deliveryErr := os.ReadFile(filepath.Join(root, "delivered"))
+				inputs, inputsErr := os.ReadFile(filepath.Join(root, "launch-inputs"))
+				if deliveryErr != nil || inputsErr != nil || string(delivered) != "cd "+tmux.ShellQuote(root)+" && cat" || string(inputs) != "text\nEnter\n" {
+					t.Fatalf("late-exit recovery changed or duplicated the prepared launch: delivered=%q inputs=%q delivery=%v inputsErr=%v", delivered, inputs, deliveryErr, inputsErr)
+				}
+			}
+		} else {
+			_, launchErr := os.Stat(filepath.Join(root, "launched"))
+			if !errors.Is(launchErr, os.ErrNotExist) || state.State != rotation.StateFailedRecoverable || state.LastCheckpoint == "completed" ||
+				process.IsAlive(agentPID) != (mode == "cancel-running" || mode == "kill-cancel-preflight-running") {
+				t.Fatalf("failed recovery claimed completion or acted on a running agent: result=%v state=%+v launch=%v", err, state, launchErr)
+			}
+		}
+		if delayedExit {
+			_, signalErr := os.Stat(filepath.Join(root, "unexpected-kill-signal"))
+			if !errors.Is(signalErr, os.ErrNotExist) {
+				t.Fatalf("canceled fallback sent a new kill signal: %v", signalErr)
+			}
+			if mode != "kill-cancel-preflight-running" {
+				if _, exitErr := os.Stat(filepath.Join(root, "late-graceful-exit")); exitErr != nil {
+					t.Fatalf("fixture agent did not finish its original graceful exit: %v", exitErr)
+				}
+			}
+			if mode == "kill-cancel-late-replacement" {
+				data, readErr := os.ReadFile(filepath.Join(root, "replacement-ready"))
+				pid, parseErr := strconv.Atoi(strings.TrimSpace(string(data)))
+				if readErr != nil || parseErr != nil || !process.IsAlive(pid) {
+					t.Fatalf("fallback touched an unrelated foreground replacement: pid=%q read=%v parse=%v", data, readErr, parseErr)
+				}
+			}
+		}
+		return
 	}
 	if _, statErr := os.Stat(filepath.Join(root, "exit-attempted")); statErr != nil {
 		t.Fatalf("fixture did not reach graceful exit: result=%v observation=%v", err, statErr)
 	}
 	_, fallbackErr := os.Stat(filepath.Join(root, "kill-fallback"))
-	mode := os.Getenv("NTM_FORCED_ROTATION_TEST_MODE")
 	if !process.IsAlive(shellPID) || !process.IsAlive(otherPID) {
 		t.Fatal("forced rotation terminated an owned pane root")
 	}
@@ -835,6 +1066,44 @@ fi
 	}
 }
 
+// The owned agent acknowledges Ctrl+C but waits until fallback preflight to
+// finish its graceful exit. A still-running mode records any forbidden TERM;
+// it must survive cancellation without the fallback escalating to SIGKILL.
+func TestForcedRotationDelayedExitAgentHelper(t *testing.T) {
+	root := os.Getenv("NTM_FORCED_ROTATION_DELAYED_AGENT_ROOT")
+	if root == "" {
+		return
+	}
+	signals := make(chan os.Signal, 8)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(signals)
+	if err := os.WriteFile(filepath.Join(root, "delayed-agent-ready"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	interrupted := false
+	for {
+		select {
+		case received := <-signals:
+			if received == syscall.SIGTERM {
+				if err := os.WriteFile(filepath.Join(root, "unexpected-kill-signal"), nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				interrupted = true
+			}
+		case <-ticker.C:
+			if _, err := os.Stat(filepath.Join(root, "allow-late-exit")); interrupted && err == nil {
+				if err := os.WriteFile(filepath.Join(root, "late-graceful-exit"), nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+		}
+	}
+}
+
 func TestExecuteForcedRotationRespectsSharedLifecycleLease(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("fake tmux fixture requires a POSIX shell")
@@ -858,7 +1127,7 @@ func TestExecuteForcedRotationRespectsSharedLifecycleLease(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = fsm.Abort(held, "test cleanup") })
 
-	err = executeForcedRotation(t.Context(), "session", 1, "%79", "")
+	err = executeForcedRotation(t.Context(), "session", tmux.Pane{ID: "%79", Index: 1, Type: tmux.AgentClaude}, "")
 	if !errors.Is(err, rotation.ErrLifecycleLeaseHeld) {
 		t.Fatalf("executeForcedRotation() err = %v, want ErrLifecycleLeaseHeld", err)
 	}

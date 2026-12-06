@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Dicklesworthstone/ntm/internal/config"
@@ -101,6 +102,14 @@ type LifecyclePaneResult struct {
 	Refused         bool                      `json:"refused,omitempty"`
 	ProcessIdentity *LifecycleProcessIdentity `json:"-"`
 
+	// MutationAttempted lets compound in-process callers distinguish a safe
+	// preflight refusal from a stop or relaunch whose effects need recovery.
+	// A lost transport response does not prove that the mutation was withheld.
+	MutationAttempted bool `json:"-"`
+	// One replacement budget follows this pane through direct-exec shell
+	// recovery, launch preparation, delivery, and final process readback.
+	recoveryDeadline time.Time
+
 	// VerificationFailed distinguishes "the pane is gone" from "tmux could not
 	// be queried, so nothing was verified". Without it, shell_preserved:false
 	// told the operator the verb had destroyed the pane — the one outcome both
@@ -138,6 +147,9 @@ var (
 	lifecycleKillGrace        = 1 * time.Second
 	lifecycleRelaunchBoot     = 10 * time.Second
 	lifecycleReconcileTimeout = 2 * time.Second
+	// Allow the normal tmux command budget plus agent boot verification while
+	// keeping recovery finite after the caller has canceled its own context.
+	lifecycleRelaunchRecovery = 45 * time.Second
 )
 
 // Pane presence and the original process's lifetime are independent evidence.
@@ -156,6 +168,40 @@ const (
 type LifecycleProcessIdentity struct {
 	root   process.SnapshotProcess
 	agents map[int]process.SnapshotProcess
+	stop   *lifecycleStopOwnership
+}
+
+// A compound operation retains its attempted stop even when the original
+// agent finishes exiting between graceful-exit and kill preflight. This
+// capability is created only beside a guarded action and cannot be supplied
+// through flags or reconstructed from a PID. Successful relaunch retires it.
+type lifecycleStopOwnership struct {
+	session string
+	pane    tmux.Pane
+	pending atomic.Bool
+}
+
+func recordLifecycleStopAttempt(original *LifecycleProcessIdentity, session string, pane tmux.Pane) {
+	if original.stop != nil && original.stop.pending.Load() && original.stop.session == strings.TrimSpace(session) &&
+		lifecyclePaneIdentityMatches(original.stop.pane, pane) {
+		return
+	}
+	if original.stop != nil {
+		original.stop.pending.Store(false)
+	}
+	original.stop = &lifecycleStopOwnership{session: strings.TrimSpace(session), pane: pane}
+	original.stop.pending.Store(true)
+}
+
+func priorLifecycleStop(opts LifecycleOptions) *lifecycleStopOwnership {
+	original := opts.ExpectedProcesses
+	if !opts.Relaunch || opts.ExpectedPane == nil || original == nil || original.stop == nil || !original.stop.pending.Load() ||
+		len(original.agents) == 0 || len(opts.Panes) != 1 || strings.TrimSpace(opts.Panes[0]) != original.stop.pane.ID ||
+		strings.TrimSpace(opts.Session) != original.stop.session || original.root.PID != opts.ExpectedPane.PID ||
+		!lifecyclePaneIdentityMatches(original.stop.pane, *opts.ExpectedPane) {
+		return nil
+	}
+	return original.stop
 }
 
 func lifecycleProcessLive(p process.SnapshotProcess) bool {
@@ -212,18 +258,21 @@ func captureLifecycleProcesses(ctx context.Context, pane tmux.Pane, expected *Li
 				return nil, errors.New("agent lifetime changed since the preceding lifecycle action; replacement will not be signaled")
 			}
 		}
-		// A captured helper may outlive and be reparented from its agent.
-		// Its original lifetime is still part of a bound escalation.
+		// Preserve the complete preceding process set, including confirmed
+		// exits. A late graceful exit is still part of this compound stop, and
+		// a captured helper may outlive and be reparented from its agent.
 		for pid, previous := range expected.agents {
-			if p := snapshot[pid]; sameLifecycleProcess(previous, p) && lifecycleProcessLive(p) {
-				agents[pid] = p
-			}
+			agents[pid] = previous
 		}
 	}
 	if len(agents) == 0 && !tmux.PaneCommandIsShell(pane.Command) {
 		return nil, errors.New("foreground agent has no observable process beneath the shell")
 	}
-	return &LifecycleProcessIdentity{root: root, agents: agents}, nil
+	original := &LifecycleProcessIdentity{root: root, agents: agents}
+	if expected != nil {
+		original.stop = expected.stop
+	}
+	return original, nil
 }
 
 func lifecycleProcessIDs(processes map[int]process.SnapshotProcess) []int {
@@ -723,9 +772,25 @@ func verifyLifecycleRelaunchShell(ctx context.Context, session string, pane tmux
 	return true
 }
 
+// lifecycleRelaunchContext keeps every replacement stage inside one budget.
+func lifecycleRelaunchContext(ctx context.Context, result *LifecyclePaneResult) (context.Context, context.CancelFunc) {
+	// Once our stop attempt has positively returned the original pane to its
+	// idle shell, finish this pane's prepared replacement despite cancellation.
+	// Do not detach an already-idle target: we have no teardown to recover there.
+	if result.MutationAttempted && result.Exited {
+		if result.recoveryDeadline.IsZero() {
+			result.recoveryDeadline = time.Now().Add(lifecycleRelaunchRecovery)
+		}
+		return context.WithDeadline(context.WithoutCancel(ctx), result.recoveryDeadline)
+	}
+	return context.WithCancel(ctx)
+}
+
 // relaunchAgentCLI replays the preflighted command only after observing the
 // original pane back at a shell, recording that command before delivery.
 func relaunchAgentCLI(ctx context.Context, opts LifecycleOptions, pane tmux.Pane, original *LifecycleProcessIdentity, plan restartLaunchPlan, result *LifecyclePaneResult) {
+	ctx, cancelRecovery := lifecycleRelaunchContext(ctx, result)
+	defer cancelRecovery()
 	session := opts.Session
 	reconcileTimeout := opts.reconcileTimeout()
 	pollInterval := opts.pollInterval()
@@ -759,15 +824,21 @@ func relaunchAgentCLI(ctx context.Context, opts LifecycleOptions, pane tmux.Pane
 	// Both a lost send response and a pane disappearing during boot require
 	// fresh readback; never retain a pre-send shell_preserved:true by default.
 	defer func() {
-		readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), reconcileTimeout+5*time.Second)
+		// Readback shares the replacement deadline; it cannot silently extend
+		// recovery after a timed-out command or a full boot-verification wait.
+		readCtx, cancel := context.WithTimeout(ctx, reconcileTimeout+5*time.Second)
 		defer cancel()
 		observation := observeLifecycle(readCtx, session, pane, original)
 		applyLifecycleObservation(result, observation)
 		if !observation.shellPreserved || observation.verificationFailed || !lifecycleHasForegroundDescendant(observation) {
 			result.Relaunched = false
 		}
+		if result.Relaunched && original.stop != nil {
+			original.stop.pending.Store(false)
+		}
 	}()
 	guardedCtx := tmux.WithObservedPaneAgentType(ctx, pane)
+	result.MutationAttempted = true
 	if err := tmux.DefaultClient.SetPaneLaunchSpecIfCurrentContext(guardedCtx, pane.ID, pane.PID, spec); err != nil {
 		result.Detail = joinLifecycleDetail(result.Detail, fmt.Sprintf("record relaunch specification failed: %v", err))
 		return
@@ -989,7 +1060,14 @@ func exitDirectExecPane(ctx context.Context, opts LifecycleOptions, original tmu
 				}
 			}
 			exitErr = sendExitChoreography(ctx, refreshed, func(checkCtx context.Context) error {
-				return directExecExitInput(checkCtx, opts.Session, original, refreshed)
+				if err := directExecExitInput(checkCtx, opts.Session, original, refreshed); err != nil {
+					return err
+				}
+				if err := checkCtx.Err(); err != nil {
+					return err
+				}
+				result.MutationAttempted = true
+				return nil
 			})
 			obs, obsLookup, exited = waitForDirectExecExit(ctx, opts.Session, original.ID, original.PID, opts.exitTimeout(), opts.pollInterval(), true)
 			if ctx.Err() == nil && (obsLookup == paneAbsent || (obsLookup == paneFound && obs.Dead)) {
@@ -1059,7 +1137,14 @@ func exitDirectExecPane(ctx context.Context, opts LifecycleOptions, original tmu
 			}
 		}
 		exitErr = sendExitChoreography(ctx, refreshed, func(checkCtx context.Context) error {
-			return directExecExitInput(checkCtx, opts.Session, original, refreshed)
+			if err := directExecExitInput(checkCtx, opts.Session, original, refreshed); err != nil {
+				return err
+			}
+			if err := checkCtx.Err(); err != nil {
+				return err
+			}
+			result.MutationAttempted = true
+			return nil
 		})
 		obs, obsLookup, exited = waitForDirectExecExit(ctx, opts.Session, original.ID, original.PID, opts.exitTimeout(), opts.pollInterval(), true)
 		if ctx.Err() == nil && obsLookup == paneFound && lifecycleExitedPaneIdentityMatches(original, obs) {
@@ -1068,6 +1153,14 @@ func exitDirectExecPane(ctx context.Context, opts LifecycleOptions, original tmu
 		}
 		if exitErr != nil && !exited {
 			break
+		}
+	}
+	if opts.Relaunch && result.MutationAttempted && (exitErr != nil || ctx.Err() != nil) {
+		readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), opts.reconcileTimeout()+5*time.Second)
+		obs, obsLookup, exited = waitForDirectExecExit(readCtx, opts.Session, original.ID, original.PID, opts.reconcileTimeout(), opts.pollInterval(), true)
+		cancel()
+		if exited && obsLookup == paneFound && lifecycleExitedPaneIdentityMatches(original, obs) {
+			exitErr = nil
 		}
 	}
 	if !exited || exitErr != nil || obsLookup != paneFound || !obs.Dead {
@@ -1089,15 +1182,23 @@ func exitDirectExecPane(ctx context.Context, opts LifecycleOptions, original tmu
 		result.Detail = joinLifecycleDetail(result.Detail, "retained pane identity changed before replacement shell recovery")
 		return obs, false
 	}
+	result.Exited = true
+	result.ProcessState = lifecycleProcessExited
 
-	respawnCtx := tmux.WithObservedPaneAgentType(ctx, original)
+	recoveryCtx := ctx
+	if opts.Relaunch && result.MutationAttempted {
+		var cancel context.CancelFunc
+		recoveryCtx, cancel = lifecycleRelaunchContext(ctx, result)
+		defer cancel()
+	}
+	respawnCtx := tmux.WithObservedPaneAgentType(recoveryCtx, original)
 	if err := tmux.DefaultClient.RespawnDeadPaneIfCurrentContext(respawnCtx, obs, workingDir); err != nil {
 		result.Status = "failed"
 		result.Detail = joinLifecycleDetail(result.Detail, fmt.Sprintf("respawn shell failed: %v", err))
 		return obs, false
 	}
-	shellPane, shellReady := waitForBareShell(ctx, opts.Session, original.ID, opts.exitTimeout(), opts.pollInterval())
-	if !shellReady || tmux.DefaultClient.ValidatePanePersistentShellContext(ctx, shellPane) != nil {
+	shellPane, shellReady := waitForBareShell(recoveryCtx, opts.Session, original.ID, opts.exitTimeout(), opts.pollInterval())
+	if !shellReady || tmux.DefaultClient.ValidatePanePersistentShellContext(recoveryCtx, shellPane) != nil {
 		result.Status = "failed"
 		result.Detail = joinLifecycleDetail(result.Detail, "respawned shell could not be verified as an idle persistent shell")
 		return shellPane, false
@@ -1189,6 +1290,13 @@ func GetExitCLI(ctx context.Context, opts LifecycleOptions) (*ExitCLIOutput, err
 			PaneState:    lifecyclePaneUnknown,
 			ProcessState: lifecycleProcessUnknown,
 		}
+		if err := ctx.Err(); err != nil {
+			result.Status = "withheld"
+			result.Refused = true
+			result.Detail = "lifecycle action canceled before this pane was changed: " + err.Error()
+			output.Results = append(output.Results, result)
+			continue
+		}
 		relaunchTarget := pane
 		if lineage == "direct_exec" {
 			var canRelaunch bool
@@ -1202,8 +1310,10 @@ func GetExitCLI(ctx context.Context, opts LifecycleOptions) (*ExitCLIOutput, err
 					result.ProcessState = lifecycleProcessExited
 				}
 			}
-			if opts.Relaunch && canRelaunch && result.Exited && result.ShellPreserved && !result.Refused && ctx.Err() == nil {
-				shellIdentity, err := captureLifecycleProcesses(ctx, relaunchTarget, nil)
+			if opts.Relaunch && canRelaunch && result.Exited && result.ShellPreserved && !result.Refused {
+				readCtx, cancel := lifecycleRelaunchContext(ctx, &result)
+				shellIdentity, err := captureLifecycleProcesses(readCtx, relaunchTarget, nil)
+				cancel()
 				if err != nil {
 					result.Refused = true
 					result.Detail = joinLifecycleDetail(result.Detail, "relaunch withheld: "+err.Error())
@@ -1236,7 +1346,15 @@ func GetExitCLI(ctx context.Context, opts LifecycleOptions) (*ExitCLIOutput, err
 			for attempt := 0; attempt < 2 && observation.processState == lifecycleProcessRunning &&
 				observation.shellPreserved && !observation.verificationFailed && ctx.Err() == nil; attempt++ {
 				exitErr = sendExitChoreography(ctx, pane, func(checkCtx context.Context) error {
-					return checkLifecycleInput(checkCtx, opts.Session, pane, original)
+					if err := checkLifecycleInput(checkCtx, opts.Session, pane, original); err != nil {
+						return err
+					}
+					if err := checkCtx.Err(); err != nil {
+						return err
+					}
+					result.MutationAttempted = true
+					recordLifecycleStopAttempt(original, opts.Session, pane)
+					return nil
 				})
 				if exitErr != nil {
 					break
@@ -1248,7 +1366,8 @@ func GetExitCLI(ctx context.Context, opts LifecycleOptions) (*ExitCLIOutput, err
 			}
 			if exitErr != nil || ctx.Err() != nil || observation.verificationFailed {
 				// A failed/canceled send may have delivered its first key. This
-				// context is strictly read-only and must never reach a relaunch.
+				// context is strictly read-only. Only a confirmed owned stop may
+				// authorize a separate bounded replacement below.
 				// Give readCtx headroom beyond the settling window so an active
 				// process snapshot is never clipped mid-read by the loop timeout.
 				reconcileTimeout := opts.reconcileTimeout()
@@ -1260,8 +1379,8 @@ func GetExitCLI(ctx context.Context, opts LifecycleOptions) (*ExitCLIOutput, err
 			result.Refused = !observation.shellPreserved || observation.verificationFailed ||
 				(result.Exited && !observation.idle) || (exitErr != nil && !result.Exited) || ctx.Err() != nil
 			if result.Exited && observation.idle {
-				// Cancellation prevents further mutation, but does not invalidate
-				// a confirmed completed exit or imply that the caller should kill.
+				// A canceled stop can still have completed. Retain that evidence
+				// so callers neither kill again nor abandon an owned replacement.
 				result.Refused = false
 				result.Status = "exited"
 				if len(original.agents) == 0 {
@@ -1278,7 +1397,7 @@ func GetExitCLI(ctx context.Context, opts LifecycleOptions) (*ExitCLIOutput, err
 				result.Status = "failed"
 				result.Detail = joinLifecycleDetail(result.Detail, fmt.Sprintf("exit keystrokes stopped: %v", exitErr))
 			}
-			if opts.Relaunch && result.Exited && result.ShellPreserved && !result.Refused && ctx.Err() == nil {
+			if opts.Relaunch && result.Exited && result.ShellPreserved && !result.Refused {
 				relaunchAgentCLI(ctx, opts, pane, original, launchPlan, &result)
 			}
 		}
@@ -1302,6 +1421,10 @@ func GetExitCLI(ctx context.Context, opts LifecycleOptions) (*ExitCLIOutput, err
 			break
 		}
 	}
+	if opts.Relaunch && ctx.Err() != nil {
+		output.RobotResponse = NewErrorResponse(ctx.Err(), ErrCodeInternalError,
+			"Inspect per-pane recovery results before retrying; later panes were not changed")
+	}
 	return output, nil
 }
 
@@ -1317,7 +1440,17 @@ func GetKillAgent(ctx context.Context, opts LifecycleOptions) (*KillAgentOutput,
 		output.RobotResponse = NewErrorResponse(err, ErrCodeInvalidFlag, remoteAgentProcessOperationsHint)
 		return output, nil
 	}
-	targets, multiWindow, failure := resolveLifecycleTargets(ctx, opts, "kill-agent")
+	priorStop := priorLifecycleStop(opts)
+	preflightCtx := ctx
+	if priorStop != nil {
+		// The preceding graceful action may finish while fallback preflight
+		// is running. Keep only its reads alive after cancellation so we can
+		// prove that exit and recover the same pane. Signals always use ctx.
+		var cancel context.CancelFunc
+		preflightCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), opts.reconcileTimeout()+5*time.Second)
+		defer cancel()
+	}
+	targets, multiWindow, failure := resolveLifecycleTargets(preflightCtx, opts, "kill-agent")
 	if failure != nil {
 		output.RobotResponse = *failure
 		return output, nil
@@ -1327,7 +1460,7 @@ func GetKillAgent(ctx context.Context, opts LifecycleOptions) (*KillAgentOutput,
 			"Inspect the current pane before starting a new lifecycle operation; no agent was changed")
 		return output, nil
 	}
-	if err := validateLifecycleShells(ctx, targets); err != nil {
+	if err := validateLifecycleShells(preflightCtx, targets); err != nil {
 		output.RobotResponse = NewErrorResponse(err, ErrCodeInvalidFlag,
 			"Select agents running under a persistent interactive shell; no process was signaled")
 		return output, nil
@@ -1335,7 +1468,7 @@ func GetKillAgent(ctx context.Context, opts LifecycleOptions) (*KillAgentOutput,
 	var launchPlan restartLaunchPlan
 	if opts.Relaunch {
 		var err error
-		launchPlan, err = prepareLifecycleRelaunch(ctx, opts.Session, targets, multiWindow)
+		launchPlan, err = prepareLifecycleRelaunch(preflightCtx, opts.Session, targets, multiWindow)
 		if err != nil {
 			output.RobotResponse = NewErrorResponse(err, ErrCodeInternalError, "Fix the saved launch specification or its dependencies before retrying; no agent was killed")
 			return output, nil
@@ -1351,13 +1484,20 @@ func GetKillAgent(ctx context.Context, opts LifecycleOptions) (*KillAgentOutput,
 			PaneState:    lifecyclePaneUnknown,
 			ProcessState: lifecycleProcessUnknown,
 		}
-		current, verified := verifyLifecycleShell(ctx, opts.Session, pane, &result)
+		if err := ctx.Err(); err != nil && priorStop == nil {
+			result.Refused = true
+			result.Status = "withheld"
+			result.Detail = "lifecycle action canceled before this pane was changed: " + err.Error()
+			output.Results = append(output.Results, result)
+			continue
+		}
+		current, verified := verifyLifecycleShell(preflightCtx, opts.Session, pane, &result)
 		if !verified {
 			result.Refused = true
 			output.Results = append(output.Results, result)
 			continue
 		}
-		original, err := captureLifecycleProcesses(ctx, current, opts.ExpectedProcesses)
+		original, err := captureLifecycleProcesses(preflightCtx, current, opts.ExpectedProcesses)
 		if err != nil {
 			result.Refused = true
 			result.VerificationFailed = true
@@ -1367,7 +1507,11 @@ func GetKillAgent(ctx context.Context, opts LifecycleOptions) (*KillAgentOutput,
 		}
 		result.AgentPIDs = lifecycleProcessIDs(original.agents)
 		result.ProcessIdentity = original
-		result.Killed, err = killProcessesGracefully(ctx, original.agents, opts.termGrace(), opts.killGrace(), opts.reconcileTimeout(), func(checkCtx context.Context) error {
+		// Inherit ownership only after the physical pane, shell lifetime, and
+		// every surviving descendant passed the fresh continuation fences.
+		result.MutationAttempted = priorStop != nil && original.stop == priorStop && priorStop.pending.Load()
+		var signalAttempted bool
+		result.Killed, signalAttempted, err = killProcessesGracefully(ctx, original.agents, opts.termGrace(), opts.killGrace(), opts.reconcileTimeout(), func(checkCtx context.Context) error {
 			observation := observeLifecycle(checkCtx, opts.Session, pane, original)
 			if observation.verificationFailed || !observation.shellPreserved {
 				return errors.New("kill withheld: original persistent shell is unverified")
@@ -1377,6 +1521,10 @@ func GetKillAgent(ctx context.Context, opts LifecycleOptions) (*KillAgentOutput,
 			// stopped/background jobs do not require foreground ownership.
 			return checkCtx.Err()
 		})
+		if signalAttempted {
+			result.MutationAttempted = true
+			recordLifecycleStopAttempt(original, opts.Session, pane)
+		}
 		if len(original.agents) > 0 && len(result.Killed) == len(original.agents) {
 			result.ProcessState = lifecycleProcessExited
 		}
@@ -1398,7 +1546,7 @@ func GetKillAgent(ctx context.Context, opts LifecycleOptions) (*KillAgentOutput,
 		} else if result.ProcessState == lifecycleProcessRunning {
 			result.Detail = joinLifecycleDetail(result.Detail, "original agent process remains active")
 		}
-		if opts.Relaunch && result.Exited && result.ShellPreserved && !result.Refused && ctx.Err() == nil {
+		if opts.Relaunch && result.Exited && result.ShellPreserved && !result.Refused {
 			relaunchAgentCLI(ctx, opts, pane, original, launchPlan, &result)
 		}
 		output.Results = append(output.Results, result)
@@ -1409,13 +1557,17 @@ func GetKillAgent(ctx context.Context, opts LifecycleOptions) (*KillAgentOutput,
 			break
 		}
 	}
+	if opts.Relaunch && ctx.Err() != nil {
+		output.RobotResponse = NewErrorResponse(ctx.Err(), ErrCodeInternalError,
+			"Inspect per-pane recovery results before retrying; later panes were not changed")
+	}
 	return output, nil
 }
 
 // killProcessesGracefully SIGTERMs each PID, waits for exit, and escalates to
 // SIGKILL only after a complete grace period and positive survivor evidence.
 // Failed observations or cancellation stop signals, including escalation.
-func killProcessesGracefully(ctx context.Context, original map[int]process.SnapshotProcess, termGrace, killGrace, reconcileTimeout time.Duration, beforeSignal func(context.Context) error) (killed []int, signalErr error) {
+func killProcessesGracefully(ctx context.Context, original map[int]process.SnapshotProcess, termGrace, killGrace, reconcileTimeout time.Duration, beforeSignal func(context.Context) error) (killed []int, signalAttempted bool, signalErr error) {
 	if termGrace <= 0 {
 		termGrace = lifecycleTermGrace
 	}
@@ -1454,24 +1606,25 @@ func killProcessesGracefully(ctx context.Context, original map[int]process.Snaps
 	for phase, grace := range []time.Duration{termGrace, killGrace} {
 		for _, pid := range lifecycleProcessIDs(original) {
 			if err := ctx.Err(); err != nil {
-				return nil, err
+				return nil, signalAttempted, err
 			}
 			if beforeSignal != nil {
 				if err := beforeSignal(ctx); err != nil {
-					return nil, err
+					return nil, signalAttempted, err
 				}
 			}
 			snapshot, err := process.SnapshotContext(ctx)
 			if err != nil {
-				return nil, err
+				return nil, signalAttempted, err
 			}
 			rememberExits(snapshot)
 			if p := snapshot[pid]; !sameLifecycleProcess(original[pid], p) || !lifecycleProcessLive(p) {
 				continue
 			}
 			if err := ctx.Err(); err != nil {
-				return nil, err
+				return nil, signalAttempted, err
 			}
+			signalAttempted = true
 			if phase == 0 {
 				signalTerm(pid)
 			} else {
@@ -1480,14 +1633,14 @@ func killProcessesGracefully(ctx context.Context, original map[int]process.Snaps
 		}
 		snapshot, err := waitForProcessExit(ctx, original, grace)
 		if err != nil {
-			return nil, err
+			return nil, signalAttempted, err
 		}
 		rememberExits(snapshot)
 		if observeLifecycleProcesses(snapshot, original) == lifecycleProcessExited {
-			return nil, nil
+			return nil, signalAttempted, nil
 		}
 	}
-	return nil, nil
+	return nil, signalAttempted, nil
 }
 
 func waitForProcessExit(ctx context.Context, original map[int]process.SnapshotProcess, timeout time.Duration) (map[int]process.SnapshotProcess, error) {

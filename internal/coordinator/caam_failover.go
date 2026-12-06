@@ -732,15 +732,19 @@ func (fc *failoverChecker) recoverLimitedPane(ctx context.Context, pane tmux.Pan
 	resumedSpec := spec
 	resumedSpec.Command = command
 	checkBefore := func(checkCtx context.Context) error {
+		if _, _, err := fc.observeRecoveryPane(checkCtx, pane, &spec, dir); err != nil {
+			return err
+		}
+		// Snapshot, saved-input and policy reads may block. Observe the native
+		// child lifetime last: pane_pid can stay fixed when that child changes.
 		binding, err := fc.observeBinding(checkCtx, string(pane.Type), dir, pane.PID)
 		if err != nil || !sameRecoveryBinding(before, binding) {
 			return errors.New("native conversation changed before recovery")
 		}
-		_, _, err = fc.observeRecoveryPane(checkCtx, pane, &spec, dir)
-		return err
+		return checkCtx.Err()
 	}
-	requestRecovery := &robot.NativeSessionRecovery{ExpectedPane: pane, ExpectedSpec: spec,
-		WorkingDir: dir, NativeSessionID: out.NativeSessionID}
+	requestRecovery := &robot.NativeSessionRecovery{ExpectedSession: fc.session, ExpectedPane: pane, ExpectedSpec: spec,
+		WorkingDir: dir, NativeSessionID: out.NativeSessionID, RevalidateBinding: checkBefore}
 	claimed := false
 	claim := func() error {
 		if !claimed {
@@ -851,18 +855,30 @@ func (fc *failoverChecker) recoverLimitedPane(ctx context.Context, pane tmux.Pan
 	if err != nil {
 		return out, err
 	}
-	if restarted == nil || !restarted.Success || len(restarted.Restarted) != 1 || len(restarted.Failed) != 0 {
+	if restarted == nil || len(restarted.Restarted) != 1 || len(restarted.Failed) != 0 {
 		return out, errors.New("native pane restart did not complete")
 	}
 	key := restarted.Restarted[0]
 	pids := restarted.PaneShellPIDs[key]
-	if !restarted.AgentRelaunched[key] || pids.Before != pane.PID || pids.After <= 0 || pids.After == pane.PID {
+	if restarted.Session != fc.session ||
+		(key != tmux.PaneTargetKey(pane, false) && key != tmux.PaneTargetKey(pane, true)) ||
+		!restarted.AgentRelaunched[key] || restarted.AgentRelaunchStatus[key] != robot.RestartAgentRelaunchReady ||
+		!restarted.ProcessAlive[key] || pids.Before != pane.PID || pids.After <= 0 || pids.After == pane.PID {
 		return out, errors.New("native pane restart has no verified ready replacement process")
+	}
+	// The restart executor can finish its confirmed current-pane recovery and
+	// still report caller cancellation. Only that cancellation envelope and the
+	// complete replacement evidence above admit independent confirmation; an
+	// ambiguous respawn or unrelated executor failure remains recoverable.
+	if !restarted.Success && (ctx.Err() == nil || restarted.ErrorCode != robot.ErrCodeTimeout) {
+		return out, errors.New("native pane restart did not complete")
 	}
 	// Startup readiness can precede opening the transcript. Wait a bounded
 	// interval for independent native-session proof, retaining the provider
 	// lock so a sibling cannot activate another account during verification.
-	verifyCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	// This is read-only completion of the owned recovery, so cancellation after
+	// the executor returns must not discard a verified conversation either.
+	verifyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()

@@ -155,7 +155,7 @@ Examples:
 			}
 
 			if force {
-				return executeForcedRotation(cmd.Context(), session, paneIndex, paneID, targetAccount)
+				return executeForcedRotation(cmd.Context(), session, pane, targetAccount)
 			}
 			if preserveContext {
 				return executeReauthRotation(ctx, session, paneIndex, paneID, provider, time.Duration(timeout)*time.Second)
@@ -778,13 +778,14 @@ func executeRestartRotation(ctx context.Context, session string, pane tmux.Pane,
 // each step bounded in seconds and verified via the lifecycle verbs.
 var forcedRotationLifecycleTuning func(*robot.LifecycleOptions)
 
-func executeForcedRotation(ctx context.Context, session string, paneIdx int, paneID, targetAccount string) (retErr error) {
+func executeForcedRotation(ctx context.Context, session string, pane tmux.Pane, targetAccount string) (retErr error) {
 	if ctx == nil {
 		return fmt.Errorf("forced rotation context is required")
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	paneID := pane.ID
 
 	fsm := rotation.DefaultLifecycleCoordinator()
 	lease, err := fsm.Acquire(paneID, "auth-force-rotate", "", "auth_force_rotate")
@@ -794,6 +795,9 @@ func executeForcedRotation(ctx context.Context, session string, paneIdx int, pan
 	mutated, completed := false, false
 	checkpoint := "preflight"
 	defer func() {
+		if err := ctx.Err(); err != nil && !errors.Is(retErr, err) {
+			retErr = errors.Join(retErr, err)
+		}
 		if completed {
 			return
 		}
@@ -812,19 +816,19 @@ func executeForcedRotation(ctx context.Context, session string, paneIdx int, pan
 		}
 	}()
 
-	fmt.Printf("Forced rotation: session=%s pane=%d (%s)\n", session, paneIdx, paneID)
+	fmt.Printf("Forced rotation: session=%s pane=%d (%s)\n", session, pane.Index, paneID)
 
 	opts := robot.LifecycleOptions{
-		Session:  session,
-		Panes:    []string{paneID},
-		Relaunch: true,
+		Session:      session,
+		Panes:        []string{paneID},
+		Relaunch:     true,
+		ExpectedPane: &pane,
 	}
 	if forcedRotationLifecycleTuning != nil {
 		forcedRotationLifecycleTuning(&opts)
 	}
 	fmt.Println("Step 1/2: Graceful exit (double Ctrl+C), hard kill if the CLI is wedged...")
 	checkpoint = "exit_cli"
-	mutated = true
 	result, err := robot.GetExitCLI(ctx, opts)
 	if err != nil {
 		return err
@@ -833,9 +837,7 @@ func executeForcedRotation(ctx context.Context, session string, paneIdx int, pan
 	if outcome == nil {
 		return fmt.Errorf("pane %s produced no lifecycle result: %s", paneID, result.Error)
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
+	mutated = outcome.MutationAttempted
 	if outcome.Refused || outcome.VerificationFailed || outcome.PaneState != "present" ||
 		outcome.ProcessState == "unknown" || !outcome.ShellPreserved {
 		return fmt.Errorf("refusing to escalate or relaunch pane %s: the original shell was not verified after graceful exit (%s)", paneID, outcome.Detail)
@@ -844,6 +846,9 @@ func executeForcedRotation(ctx context.Context, session string, paneIdx int, pan
 		if outcome.ProcessState != "running" || outcome.ProcessIdentity == nil {
 			return fmt.Errorf("refusing to escalate pane %s without a confirmed original live process", paneID)
 		}
+		// A graceful stop can finish after its final observation. Carry its
+		// fenced identity into fallback even if cancellation arrives here;
+		// the kill verb may reconcile that exit, but canceled ctx forbids signals.
 		fmt.Println("  CLI did not exit gracefully; escalating to process-tree kill...")
 		checkpoint = "kill_agent"
 		opts.ExpectedPane = &tmux.Pane{
@@ -858,9 +863,7 @@ func executeForcedRotation(ctx context.Context, session string, paneIdx int, pan
 		if outcome == nil {
 			return fmt.Errorf("pane %s produced no lifecycle result: %s", paneID, killResult.Error)
 		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
+		mutated = mutated || outcome.MutationAttempted
 		if outcome.Refused || outcome.VerificationFailed || outcome.PaneState != "present" ||
 			outcome.ProcessState == "unknown" || !outcome.ShellPreserved {
 			return fmt.Errorf("could not verify the original shell after process-tree kill in pane %s (%s); further recovery requires fresh inspection", paneID, outcome.Detail)
@@ -868,7 +871,7 @@ func executeForcedRotation(ctx context.Context, session string, paneIdx int, pan
 		if !outcome.Exited {
 			return fmt.Errorf("original agent process remains active after process-tree kill (%s); inspect the pane before further recovery", outcome.Detail)
 		}
-		fmt.Printf("  ✓ Killed agent process tree %v (shell preserved: %v)\n", outcome.Killed, outcome.ShellPreserved)
+		fmt.Printf("  ✓ Agent process tree exited (shell preserved: %v)\n", outcome.ShellPreserved)
 	} else {
 		fmt.Println("  ✓ Agent CLI exited; pane and shell preserved")
 	}
@@ -887,6 +890,9 @@ func executeForcedRotation(ctx context.Context, session string, paneIdx int, pan
 	}
 	completed = true
 	fmt.Println("Step 2/2: Relaunched agent CLI under the currently active account")
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("forced rotation recovered pane %s and verified its replacement before reporting cancellation: %w", paneID, err)
+	}
 	if targetAccount != "" && !strings.HasPrefix(targetAccount, "<") {
 		fmt.Printf("\nTarget account: %s\n", targetAccount)
 		fmt.Println("If the relaunched CLI is still on the old account, switch the active browser account and rerun, or use 'ntm rotate' without --force once the CLI is responsive.")

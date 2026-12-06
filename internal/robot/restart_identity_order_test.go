@@ -10,11 +10,10 @@ package robot
 // while leaving the running process holding a superseded credential.
 //
 // The identity callback must run after the shell respawn and BEFORE any agent
-// CLI is launched, exactly once. The relaunch loop is driven by real tmux
-// functions passed as literals inside GetRestartPaneContext, so there is no
-// behavioral seam to drive this ordering from a test without a tmux server;
-// this pins the call order structurally, the same technique
-// internal/cli/spawn_identity_order_test.go uses for the spawn path (#255).
+// CLI is launched, exactly once per confirmed replacement. The recording
+// transport in restart_pane_recovery_test.go also checks this behavior during
+// batch cancellation. These structural assertions preserve the ordering across
+// the shared per-pane completion helper.
 
 import (
 	"go/ast"
@@ -49,11 +48,11 @@ func restartPaneFuncDecl(t *testing.T, funcName string) (*token.FileSet, *ast.Fu
 }
 
 // TestRestartPublishesIdentityBeforeAgentLaunch asserts that inside
-// GetRestartPaneContext the identity callback is invoked exactly once and
+// completeRestartedPaneContext the identity callback is invoked exactly once and
 // textually precedes the agent relaunch call, so a restarted worker never
 // starts before its refreshed identity and registration token are durable.
 func TestRestartPublishesIdentityBeforeAgentLaunch(t *testing.T) {
-	fset, fn := restartPaneFuncDecl(t, "GetRestartPaneContext")
+	fset, fn := restartPaneFuncDecl(t, "completeRestartedPaneContext")
 
 	var firstRelaunch, identityCall token.Pos
 	identityCalls := 0
@@ -81,10 +80,10 @@ func TestRestartPublishesIdentityBeforeAgentLaunch(t *testing.T) {
 	})
 
 	if identityCalls != 1 {
-		t.Fatalf("GetRestartPaneContext calls notifyRestartPaneIdentityHook %d time(s), want exactly 1 (the identity callback must fire once per restart, never twice)", identityCalls)
+		t.Fatalf("completeRestartedPaneContext calls notifyRestartPaneIdentityHook %d time(s), want exactly 1 per confirmed replacement", identityCalls)
 	}
 	if firstRelaunch == token.NoPos {
-		t.Fatal("GetRestartPaneContext must call relaunchRestartPaneAgentContext")
+		t.Fatal("completeRestartedPaneContext must call relaunchRestartPaneAgentContext")
 	}
 	if fset.Position(identityCall).Offset >= fset.Position(firstRelaunch).Offset {
 		t.Errorf("notifyRestartPaneIdentityHook (%v) must precede the first relaunchRestartPaneAgentContext (%v): a restarted agent may not launch before its Agent Mail identity and rotated registration token are persisted (#321)",
@@ -114,7 +113,7 @@ func TestRestartIdentityHookRunsAfterRespawn(t *testing.T) {
 			if respawnCall == token.NoPos {
 				respawnCall = call.Pos()
 			}
-		case "notifyRestartPaneIdentityHook":
+		case "completeRestartedPaneContext":
 			if identityCall == token.NoPos {
 				identityCall = call.Pos()
 			}
@@ -126,10 +125,10 @@ func TestRestartIdentityHookRunsAfterRespawn(t *testing.T) {
 		t.Fatal("GetRestartPaneContext must call respawnRestartPaneTargetsContext")
 	}
 	if identityCall == token.NoPos {
-		t.Fatal("GetRestartPaneContext must call notifyRestartPaneIdentityHook")
+		t.Fatal("GetRestartPaneContext must call completeRestartedPaneContext")
 	}
 	if fset.Position(identityCall).Offset <= fset.Position(respawnCall).Offset {
-		t.Errorf("notifyRestartPaneIdentityHook (%v) must follow respawnRestartPaneTargetsContext (%v): identities are refreshed for the new pane processes, not the ones being replaced",
+		t.Errorf("completeRestartedPaneContext (%v) must follow respawnRestartPaneTargetsContext (%v): identities are refreshed for the new pane processes, not the ones being replaced",
 			fset.Position(identityCall), fset.Position(respawnCall))
 	}
 }
