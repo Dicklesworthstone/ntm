@@ -1,0 +1,24 @@
+package policy
+
+import "strings"
+
+// WebExplain takes a command apart the way Check does: the subcommands
+// splitShellSubcommands finds (separators, comments, nested $(...) and
+// backticks), each with checkSingle's verdict on it (nil where no rule
+// matches). Check's own answer is the most restrictive of these.
+//
+// It exists only in the ntm-tool.com site's builds (website/engine/api, in the
+// browser and natively when the site is built), supplied through
+// `go build -overlay` (see ../build.sh); it is not part of NTM's source tree.
+func (p *Policy) WebExplain(command string) (parts []string, matches []*Match) {
+	cmd := strings.TrimSpace(command)
+	if cmd == "" {
+		return nil, nil
+	}
+	parts = splitShellSubcommands(cmd)
+	matches = make([]*Match, len(parts))
+	for i, part := range parts {
+		matches[i] = p.checkSingle(part, cmd)
+	}
+	return parts, matches
+}

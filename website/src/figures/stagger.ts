@@ -70,7 +70,8 @@ export default function mount(root: HTMLElement) {
     const right = 16;
     const lane = Math.min(34, 236 / agents);
     const top = 22;
-    const x = (t: number) => left + (t / end) * (W - left - right);
+    // A claim's pill runs 56 units right of its time, so the last one keeps that much room at the end.
+    const x = (t: number) => left + (t / end) * (W - left - right - 56);
     const H = chartHeight(agents);
     svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
     let out = "";

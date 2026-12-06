@@ -1,0 +1,694 @@
+/* Chapter 04, Assign: the work graph (a run of `ntm assign --watch` answered by NTM's planner) and the
+   reservations board (leases, the commit guard, the risk advisor). Shared live-answer parts are in ch-spawn.css. */
+
+/* ---------- The work graph ---------- */
+/* Every grid here is one shrinkable column unless it says otherwise, so a long line never widens the figure. */
+.wg,
+.wg-left,
+.wg-round,
+.wg-round [data-round],
+.wg-lane-box,
+.lk2,
+.lz-list {
+  grid-template-columns: minmax(0, 1fr);
+}
+.wg {
+  display: grid;
+  gap: 1.15rem;
+}
+.wg-lane-box {
+  display: grid;
+  gap: 0.5rem;
+}
+.wg > * + * {
+  margin: 0;
+}
+.wg-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.7rem 1.1rem;
+}
+.wg-clock {
+  display: flex;
+  align-items: baseline;
+  gap: 0.6rem;
+  margin-left: auto;
+}
+.wg-clock b {
+  font: 700 1.3rem/1 var(--mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--head);
+}
+.wg-bar [data-act="approve"] code {
+  font-size: 0.78em;
+  color: var(--pink);
+}
+.wg-graph,
+.wg-lanes {
+  display: block;
+  width: 100%;
+  height: auto;
+  overflow: visible;
+}
+.wg-graph .band {
+  font: 700 10px var(--mono);
+  letter-spacing: 0.04em;
+  fill: var(--faint);
+}
+.wg-graph .grp {
+  fill: rgb(255 255 255 / 0.015);
+  stroke: var(--line-2);
+  stroke-dasharray: 3 5;
+}
+.wg-graph .edge {
+  fill: none;
+  stroke: rgb(255 255 255 / 0.13);
+  stroke-width: 1.4;
+}
+.wg-graph .edge.done {
+  stroke: rgb(166 227 161 / 0.5);
+}
+.nd rect {
+  fill: rgb(0 0 0 / 0.38);
+  stroke: var(--line-2);
+  stroke-width: 1.2;
+}
+.nd .id {
+  font: 600 9.5px var(--mono);
+  fill: var(--muted);
+}
+.nd .tg {
+  font: 700 9px var(--mono);
+  letter-spacing: 0.04em;
+  fill: var(--faint);
+}
+.nd .tt {
+  font: 600 11px var(--sans);
+  fill: var(--soft);
+}
+.nd.s-ready rect {
+  stroke: var(--peach);
+  fill: rgb(250 179 135 / 0.08);
+}
+.nd.s-ready .tg {
+  fill: var(--peach);
+}
+.nd.s-work rect {
+  stroke: var(--agent);
+  stroke-width: 1.6;
+  fill: color-mix(in srgb, var(--agent) 17%, rgb(0 0 0 / 0.4));
+}
+.nd.s-work .tg,
+.nd.s-work .id {
+  fill: var(--agent);
+}
+.nd.s-work .tt {
+  fill: var(--head);
+}
+.nd.s-done rect {
+  fill: rgb(166 227 161 / 0.05);
+  stroke: rgb(166 227 161 / 0.3);
+}
+.nd.s-done .tt {
+  fill: var(--faint);
+}
+.nd.s-done .tg {
+  fill: var(--green);
+}
+.nd.s-blocked rect {
+  stroke: rgb(255 255 255 / 0.14);
+  stroke-dasharray: 4 4;
+  fill: rgb(0 0 0 / 0.2);
+}
+.nd.s-blocked .tt {
+  fill: var(--muted);
+}
+.nd.s-gated rect {
+  stroke: var(--pink);
+  stroke-dasharray: 5 4;
+  fill: rgb(245 194 231 / 0.06);
+}
+.nd.s-gated .tg {
+  fill: var(--pink);
+}
+.nd.s-mutex rect {
+  stroke: var(--yellow);
+  stroke-dasharray: 5 4;
+  fill: rgb(249 226 175 / 0.06);
+}
+.nd.s-mutex .tg {
+  fill: var(--yellow);
+}
+.wg-legend .k-ready {
+  --k: rgb(250 179 135 / 0.12);
+  --kb: var(--peach);
+}
+.wg-legend .k-work {
+  --k: var(--mauve);
+}
+.wg-legend .k-gated {
+  --kb: var(--pink);
+}
+.wg-legend .k-mutex {
+  --k: transparent;
+  --kb: var(--yellow);
+}
+
+.wg-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr);
+  gap: 1.2rem;
+  align-items: start;
+}
+.wg-left {
+  display: grid;
+  gap: 0.7rem;
+  min-width: 0;
+}
+.wg-lanes .grid {
+  stroke: rgb(255 255 255 / 0.05);
+}
+.wg-lanes .tick {
+  font: 600 9px var(--mono);
+  fill: var(--faint);
+}
+.wg-lanes .who {
+  font: 700 10px var(--mono);
+  fill: var(--soft);
+}
+.wg-lanes .bar rect {
+  fill: color-mix(in srgb, var(--agent) 26%, transparent);
+  stroke: var(--agent);
+  stroke-width: 1;
+}
+.wg-lanes .bar text {
+  font: 700 9px var(--mono);
+  fill: var(--head);
+  dominant-baseline: middle;
+}
+.wg-lanes .bar.now rect {
+  stroke-dasharray: 3 2;
+}
+.wg-lanes .clock {
+  stroke: var(--peach);
+  stroke-width: 1.4;
+  stroke-dasharray: 2 3;
+}
+/* Work in progress breathes only while the run plays; Play stops when the figure scrolls away. */
+@media (prefers-reduced-motion: no-preference) {
+  .wg[data-playing] .wg-lanes .bar.now rect,
+  .wg[data-playing] .nd.s-work rect {
+    animation: wg-pulse 1.6s ease-in-out infinite;
+  }
+}
+@keyframes wg-pulse {
+  50% {
+    opacity: 0.72;
+  }
+}
+
+.wg-events {
+  gap: 0.15rem;
+  font-size: 0.78rem;
+}
+.wg-events li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.25rem 0.7rem;
+  padding: 0.4rem 0 0.3rem;
+}
+.wg-events time {
+  font: 700 0.74rem/1 var(--mono);
+  color: var(--peach);
+  min-width: 2.8rem;
+}
+.wg-events span {
+  font-family: var(--mono);
+  font-size: 0.74rem;
+  color: var(--muted);
+}
+.wg-events b {
+  color: var(--soft);
+}
+.wg-events .h-close {
+  color: var(--green);
+}
+.wg-events .h-pick b {
+  color: var(--head);
+}
+.wg-events .h-ok {
+  color: var(--pink);
+}
+
+.wg-round {
+  display: grid;
+  gap: 0.75rem;
+  min-width: 0;
+  padding: 1rem 1.05rem 1.1rem;
+  border: 1px solid var(--line-2);
+  border-radius: 1rem;
+  background: rgb(0 0 0 / 0.24);
+}
+.wg-round [data-round] {
+  display: grid;
+  gap: 0.75rem;
+}
+.wr-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 0.3rem 1rem;
+}
+.wr-head .micro {
+  color: var(--peach);
+}
+.wr-count {
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+.wr-count b {
+  font-family: var(--mono);
+  color: var(--head);
+}
+.wr-closed {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  font-size: 0.8rem;
+  color: var(--soft);
+}
+.wr-closed span {
+  padding: 0.2rem 0.55rem;
+  border: 1px solid rgb(166 227 161 / 0.28);
+  border-radius: 99rem;
+  background: rgb(166 227 161 / 0.06);
+}
+.wr-closed b {
+  font: 600 0.78rem var(--mono);
+  color: var(--green);
+}
+.wr-picks {
+  display: grid;
+  gap: 0.55rem;
+}
+.wr-picks li {
+  display: grid;
+  gap: 0.4rem;
+  padding: 0.65rem 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: 0.8rem;
+  background: rgb(255 255 255 / 0.015);
+}
+.wr-pick {
+  display: grid;
+  grid-template-columns: auto auto auto minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: 0.45rem;
+  font-size: 0.82rem;
+}
+.wr-pick b {
+  font: 700 0.82rem var(--mono);
+  color: var(--head);
+}
+.wr-pick .arr {
+  color: var(--faint);
+}
+.wr-pick .wr-t {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--soft);
+}
+.wr-pick em {
+  font: 700 0.82rem var(--mono);
+  font-style: normal;
+  color: var(--peach);
+}
+.wr-stack {
+  display: flex;
+  height: 0.5rem;
+  border-radius: 99rem;
+  background: rgb(255 255 255 / 0.06);
+  overflow: hidden;
+}
+.wr-stack .sg {
+  display: block;
+  height: 100%;
+  box-shadow: inset -1px 0 0 rgb(0 0 0 / 0.45);
+}
+.sg-graph_value {
+  background: var(--sapphire);
+}
+.sg-priority {
+  background: var(--peach);
+}
+.sg-unblock_impact {
+  background: var(--pink);
+}
+.sg-resource_fit {
+  background: var(--green);
+}
+.sg-capability {
+  background: var(--mauve);
+}
+.sg-fairness {
+  background: var(--yellow);
+}
+.sg-starvation_risk {
+  background: var(--red);
+}
+.wr-res {
+  font-size: 0.74rem;
+  color: var(--muted);
+}
+.wr-res span {
+  color: var(--faint);
+}
+.wr-none {
+  padding: 0.6rem 0.75rem;
+  border: 1px dashed var(--line-2);
+  border-radius: 0.8rem;
+  font-size: 0.82rem;
+  color: var(--muted);
+}
+.wr-sub {
+  margin-top: 0.2rem;
+}
+.wr-held {
+  display: grid;
+  gap: 0.3rem;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+.wr-held li {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 0.5rem;
+  align-items: baseline;
+}
+.wr-held .ids {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+  max-width: 14rem;
+}
+.wr-held code {
+  font-size: 0.72rem;
+}
+.wr-key {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem 0.85rem;
+  font-size: 0.72rem;
+  color: var(--muted);
+}
+.wr-key li {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+.wr-key .sg {
+  width: 0.6rem;
+  height: 0.6rem;
+  border-radius: 0.15rem;
+}
+.wr-key span {
+  font-family: var(--mono);
+  color: var(--faint);
+}
+
+@media (max-width: 999px) {
+  .wg-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media (max-width: 599px) {
+  .wg-clock {
+    margin-left: 0;
+  }
+  .wg-bar .btnrow {
+    width: 100%;
+  }
+  .wr-pick {
+    grid-template-columns: auto auto auto minmax(0, 1fr);
+  }
+  .wr-pick .wr-t {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    white-space: normal;
+  }
+  .wr-pick em {
+    grid-column: 4;
+    justify-self: end;
+  }
+}
+
+/* ---------- Reservations ---------- */
+.lk2 {
+  display: grid;
+  gap: 1.1rem;
+}
+.lk2 > * + * {
+  margin: 0;
+}
+.lk2 .gx-head .micro code {
+  font-size: 0.95em;
+  letter-spacing: 0.02em;
+  text-transform: none;
+  color: var(--head);
+}
+.lk2 .gx-head .micro b {
+  font: 700 0.9rem var(--mono);
+  letter-spacing: 0;
+  color: var(--peach);
+}
+.lz-list {
+  display: grid;
+  gap: 0.5rem;
+}
+.lz {
+  display: grid;
+  grid-template-columns: minmax(9rem, 0.8fr) minmax(0, 1.5fr) minmax(9rem, 1fr) 7.2rem;
+  grid-template-areas:
+    "who what lease risk"
+    "who ev ev risk";
+  align-items: center;
+  gap: 0.2rem 1rem;
+  padding: 0.7rem 0.9rem;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--agent);
+  border-radius: 0.85rem;
+  background: rgb(0 0 0 / 0.22);
+}
+.lz-who {
+  grid-area: who;
+  display: grid;
+  grid-template-columns: auto 1fr;
+  column-gap: 0.5rem;
+  align-items: baseline;
+}
+.lz-id {
+  font: 700 0.78rem var(--mono);
+  color: var(--faint);
+}
+.lz-who b {
+  font-size: 0.92rem;
+  color: var(--head);
+}
+.lz-who span:last-child {
+  grid-column: 2;
+  font: 600 0.74rem var(--mono);
+  color: var(--agent);
+}
+.lz-what {
+  grid-area: what;
+  display: grid;
+  gap: 0.15rem;
+  min-width: 0;
+}
+.lz-what code {
+  justify-self: start;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.lz-what span {
+  font-size: 0.74rem;
+  color: var(--muted);
+}
+.lz-lease {
+  grid-area: lease;
+  display: grid;
+  gap: 0.3rem;
+}
+.lz-bar {
+  position: relative;
+  display: block;
+  height: 0.45rem;
+  border-radius: 99rem;
+  background: rgb(255 255 255 / 0.07);
+}
+.lz-bar i {
+  position: absolute;
+  inset: 0 auto 0 0;
+  border-radius: inherit;
+  background: var(--agent);
+}
+/* The renewal line: 15 of the lease's 60 minutes. */
+.lz-bar s {
+  position: absolute;
+  top: -0.2rem;
+  bottom: -0.2rem;
+  left: 25%;
+  width: 1px;
+  background: var(--peach);
+  opacity: 0.8;
+}
+.lz.low .lz-bar i {
+  background: var(--peach);
+}
+.lz-left {
+  font: 600 0.74rem var(--mono);
+  color: var(--muted);
+}
+.lz.low .lz-left {
+  color: var(--peach);
+}
+.lz-risk {
+  grid-area: risk;
+  display: grid;
+  justify-items: center;
+  gap: 0.15rem;
+  padding: 0.45rem 0.4rem;
+  border: 1px solid var(--line-2);
+  border-radius: 0.75rem;
+  text-align: center;
+}
+.lz-risk p:first-child {
+  display: flex;
+  align-items: baseline;
+  gap: 0.35rem;
+}
+.lz-risk b {
+  font: 800 1.15rem/1 var(--mono);
+  color: var(--head);
+}
+.lz-risk span {
+  font: 800 0.56rem/1 var(--sans);
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+}
+.lz-act {
+  font-size: 0.7rem;
+  color: var(--muted);
+}
+.lz-risk.r-low {
+  border-color: rgb(166 227 161 / 0.35);
+}
+.lz-risk.r-low span {
+  color: var(--green);
+}
+.lz-risk.r-medium {
+  border-color: rgb(249 226 175 / 0.4);
+  background: rgb(249 226 175 / 0.04);
+}
+.lz-risk.r-medium span {
+  color: var(--yellow);
+}
+.lz-risk.r-high {
+  border-color: rgb(250 179 135 / 0.5);
+  background: rgb(250 179 135 / 0.06);
+}
+.lz-risk.r-high span {
+  color: var(--peach);
+}
+.lz-risk.r-critical {
+  border-color: rgb(243 139 168 / 0.55);
+  background: rgb(243 139 168 / 0.08);
+}
+.lz-risk.r-critical span,
+.lz-risk.r-critical b {
+  color: var(--red);
+}
+.lz-ev {
+  grid-area: ev;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+}
+.lz-ev span {
+  padding: 0.12rem 0.45rem;
+  border: 1px solid var(--line);
+  border-radius: 99rem;
+  font-size: 0.68rem;
+  color: var(--muted);
+}
+.lz-warn {
+  margin-top: 0.5rem;
+  padding: 0.55rem 0.8rem;
+  border: 1px solid rgb(249 226 175 / 0.35);
+  border-radius: 0.75rem;
+  font: 500 0.78rem/1.5 var(--mono);
+  color: var(--yellow);
+}
+.lk-acts {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.8rem 1rem;
+}
+@media (max-width: 999px) {
+  .lk-acts {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 599px) {
+  .lk-acts {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.lk-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.6rem;
+}
+.lk-grp {
+  display: grid;
+  align-content: start;
+  gap: 0.45rem;
+}
+.lk-grp .micro {
+  font-size: 0.6rem;
+}
+.lk-grp .preset {
+  width: 100%;
+}
+.lk2 .log {
+  min-height: 9.5rem;
+}
+
+@media (max-width: 999px) {
+  .lz {
+    grid-template-columns: minmax(0, 1fr) 6.6rem;
+    grid-template-areas:
+      "who risk"
+      "what risk"
+      "lease lease"
+      "ev ev";
+    gap: 0.45rem 0.8rem;
+  }
+}
+@media (max-width: 599px) {
+  .lz {
+    grid-template-areas:
+      "who risk"
+      "what what"
+      "lease lease"
+      "ev ev";
+  }
+}

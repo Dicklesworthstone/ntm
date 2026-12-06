@@ -1,0 +1,293 @@
+/* ---------- Terminal: the optional tools as a hub around NTM and tmux ---------- */
+/* Narrow: the core first, then the tools as cards that say both what each adds and what NTM does without it.
+   Wide (a container of 760px or more): the core in the middle of a 4 by 4 grid, the tools around it, spokes behind. */
+.hub {
+  container-type: inline-size;
+}
+.hub-grid {
+  position: relative;
+  display: grid;
+  gap: 0.8rem;
+}
+.hub-spokes {
+  display: none;
+}
+.hub-tools {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.6rem;
+}
+@container (min-width: 520px) {
+  .hub-tools {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+.hub .tk {
+  position: relative;
+  z-index: 1;
+  grid-template-rows: none;
+  align-content: start;
+  gap: 0.35rem;
+  padding: 0.8rem 0.9rem 0.9rem;
+  background:
+    radial-gradient(14rem 7rem at 0% 0%, color-mix(in srgb, var(--k) 9%, transparent), transparent 70%),
+    #0c1410;
+  cursor: default;
+  outline: none;
+  transition:
+    border-color 0.25s,
+    box-shadow 0.25s,
+    opacity 0.25s;
+}
+.hub .tk:focus-visible {
+  box-shadow: 0 0 0 2px var(--k);
+}
+.hub .tk.picked {
+  border-color: color-mix(in srgb, var(--k) 70%, transparent);
+  box-shadow: 0 14px 34px -20px var(--k);
+}
+.hub .tk-name {
+  font-size: 0.95rem;
+}
+.hub .tk-with,
+.hub .tk-without {
+  font-size: 0.8rem;
+  line-height: 1.45;
+}
+.hub .tk-without {
+  display: block;
+  color: var(--muted);
+}
+.hub .tk[data-on="false"] {
+  background: #0a0f0c;
+}
+.hub .tk[data-on="false"] .tk-with {
+  display: block;
+  text-decoration: line-through;
+  text-decoration-color: rgb(255 255 255 / 0.25);
+  color: var(--faint);
+}
+/* The core: what tmux alone gets you, and the tool picked around it. */
+.hub-core {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  gap: 0.9rem;
+  padding: 1.1rem 1.15rem 1.2rem;
+  border: 1px solid color-mix(in srgb, var(--chapter) 45%, transparent);
+  border-radius: 1.1rem;
+  background:
+    radial-gradient(80% 70% at 50% 0%, color-mix(in srgb, var(--chapter) 13%, transparent), transparent 72%),
+    #08110c;
+  box-shadow:
+    0 0 0 1px rgb(148 226 213 / 0.06),
+    0 24px 60px -30px color-mix(in srgb, var(--chapter) 70%, transparent);
+}
+.hub-mark {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 0 0.75rem;
+}
+.hub-logo {
+  grid-row: span 2;
+  display: grid;
+  place-items: center;
+  width: 2.6rem;
+  height: 2.6rem;
+  border-radius: 0.8rem;
+  border: 1px solid color-mix(in srgb, var(--chapter) 50%, transparent);
+  background: color-mix(in srgb, var(--chapter) 14%, transparent);
+  color: var(--chapter);
+}
+.hub-logo svg {
+  width: 1.35rem;
+  height: 1.35rem;
+}
+.hub-mark p {
+  font-size: 1.15rem;
+  font-weight: 800;
+  letter-spacing: -0.03em;
+  color: var(--muted);
+}
+.hub-mark p b {
+  color: var(--head);
+}
+.hub-mark small {
+  font: 700 0.6rem/1.4 var(--sans);
+  letter-spacing: 0.2em;
+  text-transform: uppercase;
+  color: var(--chapter);
+}
+.hub-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+}
+.hub-list li {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.22rem 0.55rem 0.22rem 0.4rem;
+  border: 1px solid color-mix(in srgb, var(--chapter) 28%, transparent);
+  border-radius: 99rem;
+  background: color-mix(in srgb, var(--chapter) 6%, transparent);
+  font-size: 0.74rem;
+  color: var(--soft);
+}
+.hub-list svg {
+  flex: none;
+  width: 0.8rem;
+  height: 0.8rem;
+  color: var(--chapter);
+}
+.hub-detail {
+  display: none;
+  gap: 0.35rem;
+  padding: 0.8rem 0.9rem 0.85rem;
+  border: 1px solid color-mix(in srgb, var(--k) 40%, transparent);
+  border-radius: 0.8rem;
+  background: color-mix(in srgb, var(--k) 7%, rgb(0 0 0 / 0.3));
+  transition: border-color 0.25s;
+}
+.hub-area {
+  font: 700 0.6rem/1.3 var(--mono);
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--k);
+}
+.hub-name {
+  font-size: 1.02rem;
+  font-weight: 750;
+  color: var(--head);
+}
+.hub-with,
+.hub-without {
+  display: grid;
+  gap: 0.1rem;
+  font-size: 0.82rem;
+  line-height: 1.45;
+  color: var(--soft);
+}
+.hub-with b,
+.hub-without b {
+  font: 800 0.56rem/1.5 var(--sans);
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  color: var(--k);
+}
+.hub-without {
+  color: var(--muted);
+}
+.hub-without b {
+  color: var(--faint);
+}
+.hub-detail[data-on="false"] .hub-with span {
+  text-decoration: line-through;
+  text-decoration-color: rgb(255 255 255 / 0.25);
+  color: var(--faint);
+}
+.hub-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem 1rem;
+  margin-top: 1rem;
+}
+.hub-legend li {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  font: 600 0.64rem/1.3 var(--mono);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.hub-legend i {
+  width: 0.55rem;
+  height: 0.55rem;
+  border-radius: 2px;
+  background: var(--k);
+}
+@container (min-width: 760px) {
+  .hub-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-rows: repeat(4, 1fr);
+    gap: 1.1rem;
+  }
+  .hub-tools {
+    display: contents;
+  }
+  .hub-core {
+    grid-column: 2 / 4;
+    grid-row: 2 / 4;
+    align-content: start;
+  }
+  .hub-spokes {
+    position: absolute;
+    inset: 0;
+    z-index: 0;
+    display: block;
+    width: 100%;
+    height: 100%;
+    overflow: visible;
+  }
+  .hub-spokes line {
+    stroke: color-mix(in srgb, var(--k) 55%, transparent);
+    stroke-width: 1.5;
+    vector-effect: non-scaling-stroke;
+    transition:
+      stroke 0.25s,
+      opacity 0.25s;
+  }
+  .hub-spokes line.off {
+    stroke-dasharray: 3 5;
+    opacity: 0.45;
+  }
+  .hub-spokes line.picked {
+    stroke: var(--k);
+    stroke-width: 2.5;
+  }
+  .js .hub-detail {
+    display: grid;
+  }
+  /* With the hub to read from, each card keeps to what the tool adds; its full story shows in the middle. */
+  .js .hub .tk-without {
+    display: none;
+  }
+  .hub .tk.p0 {
+    grid-area: 1 / 1;
+  }
+  .hub .tk.p1 {
+    grid-area: 1 / 2;
+  }
+  .hub .tk.p2 {
+    grid-area: 1 / 3;
+  }
+  .hub .tk.p3 {
+    grid-area: 1 / 4;
+  }
+  .hub .tk.p4 {
+    grid-area: 2 / 1;
+  }
+  .hub .tk.p5 {
+    grid-area: 2 / 4;
+  }
+  .hub .tk.p6 {
+    grid-area: 3 / 1;
+  }
+  .hub .tk.p7 {
+    grid-area: 3 / 4;
+  }
+  .hub .tk.p8 {
+    grid-area: 4 / 1;
+  }
+  .hub .tk.p9 {
+    grid-area: 4 / 2;
+  }
+  .hub .tk.p10 {
+    grid-area: 4 / 3;
+  }
+  .hub .tk.p11 {
+    grid-area: 4 / 4;
+  }
+}

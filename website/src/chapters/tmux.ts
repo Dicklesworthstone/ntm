@@ -1,6 +1,6 @@
 import { facts } from "../data";
 import { blob } from "../site";
-import { chapterClose, chapterOpen, copy, escape, figure, section, type Chapter } from "../parts";
+import { chapterClose, chapterOpen, copy, escape, figure, icon, section, type Chapter } from "../parts";
 
 const gh = (r: string) => `https://github.com/Dicklesworthstone/${r}`;
 export const TOOLS: [name: string, href: string, area: string, does: string, without: string][] = [
@@ -26,6 +26,25 @@ const AREA: Record<string, [label: string, colour: string]> = {
   observe: ["Observability", "#94e2d5"],
   builds: ["Builds", "#fab387"],
 };
+
+/** What NTM does with tmux alone, before any optional tool. */
+const CORE = ["Swarms of agent CLIs","Pane state, parsed live", "Fenced, confirmed sends", "Claude Code policy hook", "Checkpoints and resume", `${facts.robot.commands.length} robot commands`, "REST API and dashboard"];
+
+/** Where each tool sits around the hub on a wide screen: four across the top, two each side, four along the bottom. */
+const SPOTS: [col: number, row: number][] = [
+  [0, 0],
+  [1, 0],
+  [2, 0],
+  [3, 0],
+  [0, 1],
+  [3, 1],
+  [0, 2],
+  [3, 2],
+  [0, 3],
+  [1, 3],
+  [2, 3],
+  [3, 3],
+];
 
 export const tmux: Chapter = {
   id: "tmux",
@@ -61,8 +80,18 @@ const ROWS: [need: string, plain: string, ntm: string, to: string][] = [
   ["Let a program drive it", "tmux commands and string parsing.", `${facts.robot.commands.length} robot commands and a REST API with one JSON contract.`, "#automate"],
 ];
 
+/** The hub's middle: what tmux alone gets you, and the tool picked around it. */
+function core() {
+  const [n, , area, does, without] = TOOLS[0]!;
+  const [label, colour] = AREA[area]!;
+  return `<div class="hub-core"><div class="hub-mark"><span class="hub-logo">${icon("terminal")}</span><p><b>NTM</b> + <b>tmux</b></p><small>the core, always on</small></div>
+<ul class="hub-list" aria-label="What tmux alone gets you">${CORE.map((c) => `<li>${icon("check")}${escape(c)}</li>`).join("")}</ul>
+<div class="hub-detail" data-detail style="--k:${colour}" aria-live="polite"><p class="hub-area" data-d="area">${escape(label)}</p><p class="hub-name" data-d="name">${escape(n)}</p><p class="hub-with"><b>Adds</b><span data-d="does">${copy(does)}</span></p><p class="hub-without"><b>Without it</b><span data-d="without">${copy(without)}</span></p></div></div>`;
+}
 
 export function renderTmux() {
+  const center = { x: 200, y: 200 };
+  const spokes = SPOTS.map(([c, r], i) => `<line data-spoke="${i}" style="--k:${AREA[TOOLS[i]![2]]![1]}" x1="${c * 100 + 50}" y1="${r * 100 + 50}" x2="${center.x}" y2="${center.y}"/>`).join("");
   return (
     chapterOpen(tmux) +
     section({
@@ -91,15 +120,20 @@ export function renderTmux() {
         "Install any of these and NTM picks it up and adds its features. Leave one out and everything else keeps working.",
       body: figure({
         name: "toolkit",
-        todo: "Flip a tool to see what it adds",
+        todo: "Point at a tool to see what it adds; switch it off to see NTM without it",
         kind: "source",
         source: ["tools"],
-        body: `<div class="tk-bar"><p class="tk-sum" aria-live="polite"><b data-count>${TOOLS.length}</b> of ${TOOLS.length} installed</p><div class="btnrow"><button type="button" class="btn sm" data-all="on">All installed</button><button type="button" class="btn sm" data-all="off">Only tmux</button></div></div>
-<ul class="tk-grid">${TOOLS.map(([n, href, area, does, without]) => {
+        body: `<div class="hub">
+<div class="tk-bar"><p class="tk-sum" aria-live="polite"><b data-count>${TOOLS.length}</b> of ${TOOLS.length} installed</p><div class="btnrow"><button type="button" class="btn sm" data-all="on">All installed</button><button type="button" class="btn sm" data-all="off">Only tmux</button></div></div>
+<div class="hub-grid"><svg class="hub-spokes" viewBox="0 0 400 400" preserveAspectRatio="none" aria-hidden="true">${spokes}</svg>${core()}
+<ul class="hub-tools">${TOOLS.map(([n, href, area, does, without], i) => {
           const [label, colour] = AREA[area]!;
-          return `<li class="tk" data-on="true" style="--k:${colour}"><div class="tk-head"><span class="tk-area">${escape(label)}</span><button type="button" class="sw" aria-pressed="true" aria-label="${escape(n)} installed"><i></i></button></div><p class="tk-name"><a class="txt" href="${href}">${escape(n)}</a></p><p class="tk-with">${copy(does)}</p><p class="tk-without"><b>Core NTM</b> ${copy(without)}</p></li>`;
-        }).join("")}</ul>
-<div class="tk-core"><b>tmux alone gets you</b> <ul class="keeps" aria-label="What tmux alone gets you"><li>swarms</li><li>pane state</li><li>fenced sends</li><li>Claude Code policy hook</li><li>checkpoints</li><li>robot mode</li><li>REST API</li></ul></div>`,
+          return `<li class="tk p${i}" data-on="true" data-i="${i}" tabindex="0" style="--k:${colour}"><div class="tk-head"><span class="tk-area">${escape(label)}</span><button type="button" class="sw" aria-pressed="true" aria-label="${escape(n)} installed"><i></i></button></div><p class="tk-name"><a class="txt" href="${href}">${escape(n)}</a></p><p class="tk-with">${copy(does)}</p><p class="tk-without"><b>Core NTM</b> ${copy(without)}</p></li>`;
+        }).join("")}</ul></div>
+<ul class="hub-legend" aria-label="Areas">${Object.values(AREA)
+          .map(([label, colour]) => `<li style="--k:${colour}"><i></i>${escape(label)}</li>`)
+          .join("")}</ul>
+</div>`,
         note: "`ntm deps -v` lists every tool NTM found on this machine.",
       }),
     }) +

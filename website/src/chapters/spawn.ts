@@ -1,4 +1,4 @@
-import { agentColour, facts, verified } from "../data";
+import { agentColour, facts, verified, type Harness } from "../data";
 import { blob } from "../site";
 import { chapterClose, chapterOpen, escape, figure, range, section, seg, spell, type Chapter } from "../parts";
 import { chartHeight } from "../figures/stagger";
@@ -12,7 +12,7 @@ export const spawn: Chapter = {
   colour: "#a6e3a1",
   title: "One command starts the whole *swarm*.",
   thesis:
-    "`ntm spawn payments --cc=3 --cod=2 --omp=1` opens a tmux session with one titled pane per agent (`payments__cc_1`, `payments__cod_2`), each launched with its own model, persona and [[Agent Mail]] name. Grow it later with `ntm add`, or give every agent its own git worktree with `--worktrees`.",
+    "One `ntm spawn` opens a tmux session with a titled pane per agent, each launched with its own model, persona and [[Agent Mail]] name. Grow it later with `ntm add`.",
   sections: [
     ["harnesses", "Twelve agent CLIs"],
     ["stagger", "Staggered prompts"],
@@ -26,6 +26,39 @@ export const spawn: Chapter = {
   ],
 };
 
+/* ---------- One command, taken apart ---------- */
+
+const SESSION = "payments";
+const PARTS: [cls: string, text: string, note: string][] = [
+  ["an-s", SESSION, "The tmux session, and the first half of every pane’s title."],
+  ["an-cc", "--cc=3", "Three Claude Code panes."],
+  ["an-cod", "--cod=2", "Two Codex panes."],
+  ["an-omp", "--omp=1", "One Oh My Pi pane."],
+  ["an-w", "--worktrees", "A git worktree per agent, each on its own branch."],
+];
+/** The panes that command makes: NTM's titles (session__type_n) and worktree branches (ntm/session/type_n). */
+const PANES: [type: string, n: number][] = [
+  ["cc", 1],
+  ["cc", 2],
+  ["cc", 3],
+  ["cod", 1],
+  ["cod", 2],
+  ["omp", 1],
+];
+const NAMES = ["BlueLake", "GreenCastle", "RedStone", "AmberRiver", "SilverPond", "CoralFox"];
+
+const annotated = () => `<div class="an">
+<p class="an-cmd" aria-label="ntm spawn ${SESSION} --cc=3 --cod=2 --omp=1 --worktrees"><span class="an-bin">$ ntm spawn</span> ${PARTS.map(([cls, t], i) => `<span class="an-tok ${cls}"><b>${escape(t)}</b><sup>${i + 1}</sup></span>`).join(" ")}</p>
+<ol class="an-notes">${PARTS.map(([cls, , note], i) => `<li class="${cls}"><span class="an-n">${i + 1}</span>${escape(note)}</li>`).join("")}</ol>
+<div class="an-out"><p class="micro">What you get: tmux session <code>${SESSION}</code>, ${spell(PANES.length + 1)} panes</p>
+<ol class="an-panes"><li class="an-user"><b>${SESSION}__user_0</b><span>your pane</span></li>${PANES.map(
+  ([t, n], i) =>
+    `<li style="--agent:${agentColour[t]}"><b>${SESSION}__${t}_${n}</b><span class="an-mail">${NAMES[i]}</span><code>ntm/${SESSION}/${t}_${n}</code></li>`,
+).join("")}</ol></div>
+</div>`;
+
+/* ---------- The harnesses, as capability cards ---------- */
+
 const EXIT: Record<string, string> = {
   double_interrupt: "Ctrl+C twice",
   slash_exit: "/exit",
@@ -34,19 +67,40 @@ const EXIT: Record<string, string> = {
   single_interrupt: "Ctrl+C",
 };
 const PROVIDER: Record<string, string> = { anthropic: "Anthropic", openai: "OpenAI", google: "Google", xai: "xAI" };
-const window = (n: number) => (n >= 1e6 ? `${n / 1e6}M` : `${Math.round(n / 1000)}K`);
-const yes = '<span class="yes" aria-label="yes">✓</span>';
-const no = '<span class="no" aria-label="no">–</span>';
+const NAME: Record<string, string> = { oc: "OpenCode" };
+const ctx = (n: number) => (n >= 1e6 ? `${n / 1e6}M` : `${Math.round(n / 1000)}K`);
 
-const harnessTable = () => `<div class="table-scroll" tabindex="0" role="region" aria-label="Built-in harnesses table"><table class="data harness">
-<thead><tr><th scope="col">Agent CLI</th><th scope="col">Provider</th><th scope="col">Enter</th><th scope="col">Exit</th><th scope="col">Compact</th><th scope="col">Waits for an empty composer</th><th scope="col">Context window</th><th scope="col">Send checked on screen</th></tr></thead>
-<tbody>${[...facts.harnesses]
-  // The most capable first: screen-confirmed sends, then composer gating. The sort is stable, so ties keep NTM's own order.
-  .sort((a, b) => Number(verified.has(b.Type)) * 2 + Number(b.ComposerGated) - (Number(verified.has(a.Type)) * 2 + Number(a.ComposerGated)))
-  .map(
-    (h) => `<tr style="--agent:${agentColour[h.Type] ?? "#cdd6f4"}"><th scope="row"><span class="agent"><i></i><b>${escape(h.DisplayName)}</b><code>--${escape(h.Type)}</code></span></th><td>${escape(PROVIDER[h.Provider] ?? h.Provider)}</td><td>${h.NeedsDoubleEnter ? "twice" : "once"}</td><td>${escape(EXIT[h.GracefulExit] ?? h.GracefulExit)}</td><td>${h.SupportsBuiltinCompact ? `<code>${escape(h.BuiltinCompactCommand)}</code>` : no}</td><td>${h.ComposerGated ? yes : no}</td><td class="num">${window(h.DefaultContextWindow)}</td><td>${verified.has(h.Type) ? yes : no}</td></tr>`,
-  )
-  .join("")}</tbody></table></div>`;
+/** What a harness can do, as NTM declares it: only what it has, most telling first. */
+const caps = (h: Harness): [cls: string, text: string, title: string][] => {
+  const out: [string, string, string][] = [];
+  if (verified.has(h.Type)) out.push(["c-verify", "checked on screen", "After Enter, NTM reads the pane again to confirm the prompt was submitted"]);
+  if (h.ComposerGated) out.push(["c-gate", "waits for composer", "A prompt goes in only once the agent’s composer is empty"]);
+  if (h.SupportsBuiltinCompact) out.push(["c-cmd", h.BuiltinCompactCommand, "Built-in compaction NTM can trigger"]);
+  if (h.SupportsHistoryClear) out.push(["c-cmd", h.HistoryClearCommand, "Built-in history clear NTM can trigger"]);
+  if (h.CAAMTool) out.push(["c-caam", "CAAM swap", "Accounts can be switched through CAAM when one runs out of quota"]);
+  return out;
+};
+const score = (h: Harness) => Number(verified.has(h.Type)) * 4 + Number(h.ComposerGated) * 2 + Number(h.SupportsBuiltinCompact) + Number(h.SupportsHistoryClear) + Number(Boolean(h.CAAMTool));
+
+const harnessCards = () => {
+  const max = Math.log(Math.max(...facts.harnesses.map((h) => h.DefaultContextWindow)));
+  const min = Math.log(Math.min(...facts.harnesses.map((h) => h.DefaultContextWindow))) - 0.6;
+  // Most capable first; the sort is stable, so ties keep NTM's own order.
+  const sorted = [...facts.harnesses].sort((a, b) => score(b) - score(a));
+  const all = facts.harnesses.every((h) => h.SupportsAutomatedDelivery && h.SupportsAutomatedRelaunch);
+  return `<ol class="hz">${sorted
+    .map((h) => {
+      const c = caps(h);
+      const w = ((Math.log(h.DefaultContextWindow) - min) / (max - min)) * 100;
+      return `<li class="hz-card" style="--agent:${agentColour[h.Type] ?? "#cdd6f4"}">
+<p class="hz-top"><i aria-hidden="true"></i><b>${escape(NAME[h.Type] ?? h.DisplayName)}</b><code>--${escape(h.Type)}</code></p>
+<p class="hz-ctx"><span class="hz-bar" aria-hidden="true"><i style="width:${w.toFixed(1)}%"></i></span><span>${ctx(h.DefaultContextWindow)} context${PROVIDER[h.Provider] ? ` · ${PROVIDER[h.Provider]}` : ""}</span></p>
+${c.length ? `<ul class="hz-caps">${c.map(([cls, t, title]) => `<li class="${cls}" title="${escape(title)}">${escape(t)}</li>`).join("")}</ul>` : `<p class="hz-plain">Plain prompt delivery</p>`}
+<p class="hz-keys">Exit <kbd>${escape(EXIT[h.GracefulExit] ?? h.GracefulExit)}</kbd>${h.NeedsDoubleEnter ? " · Enter twice" : ""}</p>
+</li>`;
+    })
+    .join("")}</ol>${all ? `<p class="hz-all">All ${spell(facts.harnesses.length)} take automated prompts and automated relaunches. Any other CLI joins as a TOML plugin with its own readiness patterns.</p>` : ""}`;
+};
 
 export function renderSpawn() {
   const gated = facts.harnesses.filter((h) => h.ComposerGated).length;
@@ -54,18 +108,27 @@ export function renderSpawn() {
     chapterOpen(spawn) +
     section({
       id: "harnesses",
-      eyebrow: "Built-in harnesses",
-      title: "Twelve agent CLIs, *one table*.",
-      kicker: `Launching, prompting, compacting, rotating and restarting all read this one declarative table. ${spell(gated, true)} CLIs get a prompt only once their composer is empty.`,
+      eyebrow: "ntm spawn",
+      title: "One command, a session of *named agents*.",
+      kicker: `Each flag is a kind of agent and a count. Launching, prompting, compacting, rotating and restarting all read one declarative table of twelve CLIs; ${spell(gated)} of them get a prompt only once their composer is empty.`,
       more: ["Read capabilities.go", blob("internal/agent/capabilities.go")],
-      body: figure({
-        name: "harnesses",
-        todo: "Every built-in harness, as NTM declares it",
-        kind: "source",
-        source: ["harnesses", "send"],
-        body: harnessTable(),
-        note: "Rows from `agent.AllHarnesses()`. Any other CLI joins as a TOML plugin with its own readiness patterns.",
-      }),
+      body:
+        figure({
+          name: "spawn-cmd",
+          todo: "One spawn command, taken apart",
+          kind: "source",
+          source: ["spawn"],
+          body: annotated(),
+          note: "Pane titles and branches follow NTM’s own formats (`session__type_n`, `ntm/session/type_n`). Agent Mail picks each agent’s name at spawn; these six are examples.",
+        }) +
+        figure({
+          name: "harnesses",
+          todo: "Every built-in harness, most capable first",
+          kind: "source",
+          source: ["harnesses", "send"],
+          body: harnessCards(),
+          note: "Cards from `agent.AllHarnesses()`; context bars on a log scale.",
+        }),
     }) +
     section({
       id: "stagger",

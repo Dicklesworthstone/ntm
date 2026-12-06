@@ -1,0 +1,159 @@
+/* Chapter 03, Send: tmux send-keys against ntm send, and the send path with NTM's own paste-or-type decision. */
+
+/* ---------- send-keys against ntm send ---------- */
+.vs {
+  margin-bottom: clamp(1.4rem, 2.6vw, 2rem);
+  border: 1px solid var(--edge);
+  border-radius: 1.1rem;
+  background:
+    linear-gradient(90deg, rgb(137 180 250 / 0.06), transparent 55%),
+    var(--glass);
+  overflow: clip;
+}
+.vs-t {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.9rem;
+}
+.vs-t caption {
+  padding: 1rem 1.2rem 0.2rem;
+  text-align: left;
+  color: var(--chapter);
+}
+.vs-t th,
+.vs-t td {
+  padding: 0.8rem 1.2rem;
+  text-align: left;
+  vertical-align: top;
+  line-height: 1.5;
+}
+.vs-t thead th {
+  padding-block: 0.5rem 0.7rem;
+  border-bottom: 1px solid var(--line);
+  font-weight: 600;
+}
+.vs-t thead th:nth-child(2) code {
+  color: var(--muted);
+  background: rgb(255 255 255 / 0.04);
+}
+.vs-t thead th:nth-child(3) code {
+  color: var(--head);
+  background: rgb(137 180 250 / 0.14);
+}
+.vs-t tbody tr + tr > * {
+  border-top: 1px solid var(--line);
+}
+.vs-t tbody th {
+  width: 26%;
+  font-weight: 650;
+  color: var(--head);
+}
+.vs-t td {
+  width: 37%;
+}
+.vs-no {
+  color: var(--faint);
+}
+.vs-yes {
+  color: var(--text);
+  background: rgb(137 180 250 / 0.045);
+}
+.vs-t td i {
+  display: inline-block;
+  width: 0.95rem;
+  height: 0.95rem;
+  margin: 0 0.55rem -0.15rem 0;
+  border-radius: 50%;
+  background: center / 0.62rem no-repeat;
+}
+.vs-t .vs-no i {
+  border: 1px solid var(--line-3);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'%3E%3Cpath d='M2 5h6' stroke='%237f8d9e' stroke-width='1.6' stroke-linecap='round'/%3E%3C/svg%3E");
+}
+.vs-t .vs-yes i {
+  background-color: var(--chapter);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'%3E%3Cpath d='m2 5.2 2 2L8 3' fill='none' stroke='%2302130a' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+}
+@media (max-width: 699px) {
+  .vs-t thead {
+    display: none;
+  }
+  .vs-t,
+  .vs-t tbody,
+  .vs-t tr,
+  .vs-t th,
+  .vs-t td {
+    display: block;
+    width: auto;
+  }
+  .vs-t tbody tr {
+    padding: 0.8rem 1rem;
+  }
+  .vs-t tbody tr + tr {
+    border-top: 1px solid var(--line);
+  }
+  .vs-t tbody tr + tr > * {
+    border-top: 0;
+  }
+  .vs-t caption {
+    display: block;
+  }
+  .vs-t tbody th,
+  .vs-t td {
+    width: auto;
+    padding: 0.2rem 0;
+  }
+  .vs-t td {
+    padding-left: 0;
+    font-size: 0.86rem;
+  }
+  .vs-no::before,
+  .vs-yes::before {
+    display: block;
+    font: 600 0.68rem/1.6 var(--mono);
+    color: var(--faint);
+  }
+  .vs-no::before {
+    content: "tmux send-keys";
+  }
+  .vs-yes::before {
+    content: "ntm send";
+    color: var(--chapter);
+  }
+  .vs-yes {
+    margin-top: 0.3rem;
+    padding: 0.35rem 0.6rem !important;
+    border-radius: 0.6rem;
+  }
+}
+
+/* ---------- The transport, decided by NTM's Go ---------- */
+.tp-pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+  margin: 0.15rem 0 0.45rem;
+}
+.tp-pills > span {
+  padding: 0.14rem 0.55rem;
+  border: 1px solid var(--line-2);
+  border-radius: 99rem;
+  font: 600 0.72rem/1.4 var(--mono);
+  color: var(--faint);
+}
+.tp-pills > span.on {
+  border-color: var(--chapter);
+  background: rgb(137 180 250 / 0.14);
+  color: var(--head);
+}
+.tp-pills .tp-go {
+  border-style: dashed;
+  font-size: 0.66rem;
+}
+.delivery-in .gx-time {
+  justify-self: start;
+}
+#fig-delivery .gx-foot {
+  margin-top: 1.2rem;
+}

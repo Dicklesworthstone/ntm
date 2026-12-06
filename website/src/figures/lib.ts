@@ -319,6 +319,21 @@ export interface DemoCalls {
   ];
   /** internal/tmux: whether NTM delivers this text to this agent as one bracketed paste (true) or as typed keys. */
   pasteOrType: [{ agent_type: string; text: string }, { paste: boolean }];
+  /**
+   * internal/policy's verdict on a command (as check gives it), with the subcommands Check took it apart into
+   * (separators, comments, nested `$(…)` and backticks) and the verdict on each; the most restrictive one wins.
+   * Rules are numbered as facts.json lists them: blocked, then approval_required, then allowed; -1 is no rule.
+   */
+  explain: [
+    { command: string },
+    {
+      action: "allow" | "block" | "approve";
+      reason?: string;
+      slb?: boolean;
+      rule_index: number;
+      parts: { text: string; action: "allow" | "block" | "approve" | "none"; reason?: string; rule: number; slb?: boolean }[];
+    },
+  ];
 }
 export type DemoFn = keyof DemoCalls;
 const demoFns = [
@@ -337,6 +352,7 @@ const demoFns = [
   "lifecycle",
   "forecast",
   "pasteOrType",
+  "explain",
 ] as const satisfies readonly DemoFn[];
 /** Every function the engine's worker answers. */
 export type EngineFn = "check" | "parse" | DemoFn;

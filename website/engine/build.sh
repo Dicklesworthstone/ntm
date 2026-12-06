@@ -8,6 +8,10 @@
 #                                 from ./theater running ./api natively: the same code
 #                                 the browser runs, so the page can print them before
 #                                 the engine has started
+#   ../src/generated/chapters.json the chapter figures' samples and NTM's answers, from
+#                                 ./chapters: ./api natively, as for theater.json, plus
+#                                 two answers the browser build does not link
+#                                 (--robot-markdown, and the lines a send hands to dcg)
 #
 # Neither build changes NTM's sources. Both go through an overlay
 # (go build -overlay) generated here into dist/overlay, of five kinds:
@@ -137,6 +141,10 @@ drop internal/sqliteutil/dsn.go internal/sqliteutil/dsn.go '	_ "modernc.org/sqli
 stub internal/health/site_export.go health_web_js.go.txt
 stub internal/tmux/site_export.go tmux_web_js.go.txt
 stub internal/worksource/site_export.go worksource_web_js.go.txt
+stub internal/policy/site_export.go policy_web.go.txt
+# Two more, used only by ./chapters, run natively: the browser build never links these packages.
+stub internal/robot/site_export.go robot_web.go.txt
+stub internal/cli/site_export.go cli_web.go.txt
 
 # Virtual packages for the demos.
 repackage $web/toonweb/toon.go internal/robot/toon.go toonweb
@@ -157,4 +165,5 @@ cp "$(go env GOROOT)/lib/wasm/wasm_exec.js" "$dist/wasm_exec.js"
 go run ./facts "$here/../src/presets.json" "$here/../src/generated/facts.json"
 go run ./demos "$here/../src/generated/demos.json"
 go run -overlay "$ov/overlay.json" ./theater "$here/../src/presets.json" "$here/../src/generated/demos.json" "$here/../src/generated/theater.json"
+go run -overlay "$ov/overlay.json" ./chapters "$here/../src/presets.json" "$here/../src/generated/chapters.json"
 echo "engine: $(wc -c < "$dist/ntm.wasm" | tr -d ' ') bytes of wasm"

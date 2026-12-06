@@ -1,0 +1,19 @@
+package robot
+
+import "encoding/json"
+
+// WebMarkdownFromSnapshot renders a --robot-snapshot envelope as
+// --robot-markdown does by default, the way TestTokenCorpus_MarkdownFloor
+// measures it: unmarshalled into SnapshotOutput, then renderMarkdownFromSnapshot
+// with DefaultMarkdownOptions.
+//
+// It exists only in the ntm-tool.com site's native build step (../chapters),
+// supplied through `go build -overlay` (see ../build.sh); it is not part of
+// NTM's source tree, and the browser build never links internal/robot.
+func WebMarkdownFromSnapshot(envelope string) (string, error) {
+	var snapshot SnapshotOutput
+	if err := json.Unmarshal([]byte(envelope), &snapshot); err != nil {
+		return "", err
+	}
+	return renderMarkdownFromSnapshot(&snapshot, DefaultMarkdownOptions())
+}

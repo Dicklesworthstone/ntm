@@ -1,152 +1,207 @@
-import { $, $$, calm } from "./lib";
-
 /**
- * One pane's context usage over a long task. Thresholds from docs/context-forecast.md
- * (warning above 70% with under 15 minutes left, urgent above 75% with under 8), the rotation
- * states from internal/rotation/fsm.go. Rates and timings are made up for the example.
+ * Context rotation, driven by NTM's own Go: a pane's context climbs, sampled every 30 seconds; internal/context's
+ * ExhaustionForecaster (the engine's `forecast`) raises its advisories on those readings; past the rotation
+ * threshold, the rotation runs under internal/rotation's pane lifecycle lease (the engine's `lifecycle`), whose
+ * steps and refusals are replayed on a fresh LifecycleCoordinator. The climb and what compaction frees are a
+ * simulation; every advisory, state and refusal is NTM's answer. The page arrives with the default state printed
+ * at build (engine/chapters, drawn by _rotation-view); the browser recomputes it, and any rate the reader picks.
  */
-const W = 720;
-const H = 250;
-const L = 40;
-const R = 10;
-const T = 12;
-const B = 26;
-const SPAN = 90; // minutes shown
+import { $, $$, calm, embedded, engine, latest, slider, type Engine, type LifecycleStep } from "./lib";
+import { marks, same } from "./_live";
+import * as V from "./_rotation-view";
+
+export { series } from "./_rotation-view";
+
+interface Scenario {
+  id: string;
+  label: string;
+  note?: string;
+  input: { steps: LifecycleStep[] };
+  output: V.Lifecycle;
+}
 
 export default function mount(root: HTMLElement) {
-  const svg = $<SVGSVGElement>(".rot-art", root);
+  const climb = embedded<V.Climb>(root, "climb");
+  const printed = embedded<Record<"compact" | "rotate", V.Forecast>>(root, "forecasts");
+  const scenarios = embedded<Scenario[]>(root, "scenarios");
+  // The build drew the chart twice: wide, and narrower and taller for a phone, so its labels stay readable there.
+  // CSS shows the one that fits; this script keeps that one up to date.
+  const narrow = matchMedia("(max-width: 639px)").matches;
+  const frame = narrow ? V.FRAMES.narrow : V.FRAMES.wide;
+  const svg = $<SVGSVGElement>(`.rz-art[data-frame="${narrow ? "narrow" : "wide"}"]`, root);
+  const ads = $("[data-ads]", root);
+  const log = $("[data-log]", root);
   const say = $("[data-say]", root);
   const go = $<HTMLButtonElement>('[data-act="go"]', root);
-  const toggleBtn = $<HTMLButtonElement>('[data-toggle="nocompact"]', root);
+  const weakBtn = $<HTMLButtonElement>('[data-toggle="nocompact"]', root);
+  const fsm = $$("[data-s]", root);
+  const m = marks(root);
+
+  let rate = climb.rate;
   let weak = false;
-  let pts: [number, number, number][] = []; // minute, used%, pane generation
-  let t = 0;
-  // A task already under way: the pane starts a third full.
-  const START = 38;
-  let used = START;
-  let gen = 1;
-  let phase: "run" | "compact" | "rotate" | "done" = "run";
-  let fsm = -1;
-  let compacted = false;
+  let s = V.series(climb, rate, weak);
+  let fc: V.Forecast = printed.compact;
+  let scen = scenarios.find((x) => x.id === "compact")!;
+  let e: Engine | undefined;
   let timer = 0;
-  // Ticks to keep an event's message up before the plain usage reading replaces it.
-  let hold = 0;
-  let rotWait = 0;
-  const rate = () => 1.35 + (Math.sin(t / 5) + 1) * 0.35;
-
-  const x = (m: number) => L + (m / SPAN) * (W - L - R);
-  const y = (p: number) => T + (1 - p / 100) * (H - T - B);
-
-  function forecast() {
-    const eta = (100 - used) / rate();
-    return used > 75 && eta < 8 ? "urgent" : used > 70 && eta < 15 ? "warning" : "ok";
-  }
+  let playing = false;
+  const ok = { forecast: true, lease: true };
+  const { x, y } = V.geometry(climb, frame);
+  const at = (r: V.Reading) => r.tokens / r.context_limit;
 
   function draw() {
-    let out = "";
-    for (const p of [0, 25, 50, 75, 100]) out += `<line class="grid" x1="${L}" x2="${W - R}" y1="${y(p)}" y2="${y(p)}"/><text x="${L - 6}" y="${y(p) + 4}" text-anchor="end">${p}%</text>`;
-    for (let m = 0; m <= SPAN; m += 15) out += `<text x="${x(m)}" y="${H - 6}" text-anchor="middle">${m}m</text>`;
-    out += `<line class="warn-line" x1="${L}" x2="${W - R}" y1="${y(70)}" y2="${y(70)}"/><text class="warn-text" x="${W - R}" y="${y(70) + 15}" text-anchor="end">warning · 70%</text>`;
-    out += `<line class="urgent-line" x1="${L}" x2="${W - R}" y1="${y(75)}" y2="${y(75)}"/><text class="urgent-text" x="${W - R}" y="${y(75) - 5}" text-anchor="end">urgent · 75%</text>`;
-    for (const g of [1, 2]) {
-      const seg = pts.filter((p) => p[2] === g);
-      if (seg.length > 1) out += `<path class="use g${g}" d="M${seg.map((p) => `${x(p[0])} ${y(p[1])}`).join("L")}"/>`;
+    svg.innerHTML = V.chart(climb, s, fc, frame);
+    ads.innerHTML = V.advisories(s, fc);
+  }
+  /** Shows the readings up to k: the lines to there, the playhead, and the markers reached. */
+  function show(k: number) {
+    V.panes(climb, s).forEach(([a, b], g) => svg.querySelector(`[data-pane="${g}"]`)?.setAttribute("d", k < a ? "" : V.path(climb, s, frame, a, Math.min(k, b))));
+    const r = s.readings[k];
+    const head = svg.querySelector(".head");
+    if (r && head) {
+      head.setAttribute("cx", x(k).toFixed(1));
+      head.setAttribute("cy", y(at(r)).toFixed(1));
+      head.setAttribute("class", `head g${r.key === climb.key ? 1 : 2}`);
     }
-    const last = pts.at(-1);
-    if (last) out += `<circle class="dot g${last[2]}" cx="${x(last[0])}" cy="${y(last[1])}" r="4.5"/>`;
-    svg.innerHTML = out;
-    $$("[data-s]", root).forEach((li, i) => {
-      li.className = i < fsm ? "past" : i === fsm ? "now" : "";
-    });
+    for (const el of [...svg.querySelectorAll<SVGElement>("[data-k]"), ...$$("[data-k]", ads)]) el.classList.toggle("on", Number(el.dataset.k) <= k);
+  }
+  function lane(upto: number) {
+    log.innerHTML = V.steps(scen.input.steps, scen.output, upto);
+    const { now, seen } = V.where(scen.output, upto);
+    for (const li of fsm) {
+      li.classList.toggle("now", li.dataset.s === now);
+      li.classList.toggle("past", seen.has(li.dataset.s!) && li.dataset.s !== now);
+    }
+  }
+  function pick(id: string) {
+    scen = scenarios.find((x) => x.id === id)!;
+    for (const b of $$<HTMLButtonElement>("[data-scen]", root)) b.setAttribute("aria-pressed", String(b.dataset.scen === id));
+    lane(scen.output.steps.length - 1);
+    if (e) askLease(e, structuredClone(scen.input.steps));
   }
 
-  function tick() {
-    if (phase === "run") {
-      t += 1;
-      used = Math.min(99, used + rate());
-      pts.push([t, used, gen]);
-      const f = forecast();
-      if (f === "warning") say.innerHTML = `<b class="warn-text">Warning.</b> ${Math.round(used)}% used, about ${Math.round((100 - used) / rate())} minutes left at this rate.`;
-      else if (f === "urgent") {
-        if (!compacted) {
-          phase = "compact";
-          say.innerHTML = `<b class="no-text">Urgent.</b> ${Math.round(used)}% used. NTM sends the agent’s own <code>/compact</code> and waits for a fresh reading.`;
-        } else {
-          phase = "rotate";
-          fsm = 0;
-          say.innerHTML = `<b class="no-text">Urgent again</b> after compaction. NTM rotates the pane.`;
-        }
-      } else if (--hold <= 0) say.innerHTML = `${Math.round(used)}% of the context window used.`;
-      if (t >= SPAN - 2) phase = "done";
-    } else if (phase === "compact") {
-      t += 1;
-      const before = used;
-      used = weak ? Math.max(68, used - 9) : 31;
-      compacted = true;
-      hold = 14;
-      pts.push([t, used, gen]);
-      say.innerHTML = weak
-        ? `Compaction freed ${Math.round(before - used)} points (${Math.round(before)}% → ${Math.round(used)}%). The next urgent reading hands the task to a fresh pane.`
-        : `Compaction verified: usage fell from ${Math.round(before)}% to ${Math.round(used)}%. The conversation continues in the same pane.`;
-      phase = "run";
-    } else if (phase === "rotate") {
-      // Each state holds for a few ticks so it can be read.
-      if (fsm > 0 && --rotWait > 0) return draw();
-      rotWait = 7;
-      fsm++;
-      const lines = [
-        "",
-        "<code>draining</code>: the pane takes no new work and its current turn is allowed to finish.",
-        "<code>handing_off</code>: the agent writes a handoff (goal, task, decisions, next steps) and a replacement pane starts.",
-        "<code>verifying</code>: the replacement is ready and confirms it has the handoff.",
-        "<code>active</code>: the task, the Agent Mail identity and the file reservations move to the replacement, and the old pane is retired.",
-      ];
-      say.innerHTML = lines[fsm] ?? "";
-      if (fsm >= 4) {
-        gen = 2;
-        used = 9;
-        compacted = false;
-        t += 1;
-        pts.push([t, used, gen]);
-        phase = "run";
-        fsm = 5;
-        hold = 14;
-      }
-    } else {
-      stop();
-      say.innerHTML += " Press Run to replay.";
-    }
+  /* ---------- The engine: the forecast for the readings shown, and the lease story picked ---------- */
+  function parity() {
+    if (!ok.forecast || !ok.lease) m.parity("differ");
+    else m.parity(rate === climb.rate ? "match" : "yours");
+  }
+  const askForecast = latest(
+    (en: Engine, readings: V.Reading[]) => en.timed.forecast({ readings }),
+    ([o, ms]) => {
+      fc = o;
+      m.time(ms, "forecast");
+      ok.forecast = rate === climb.rate ? same(o, printed[weak ? "rotate" : "compact"]) : true;
+      parity();
+      if (!playing) draw();
+    },
+  );
+  const askLease = latest(
+    (en: Engine, steps: LifecycleStep[]) => en.timed.lifecycle({ steps }),
+    ([o, ms]) => {
+      m.time(ms, "lease");
+      ok.lease = same(o, scen.output);
+      parity();
+    },
+  );
+  function recompute() {
+    stop();
+    s = V.series(climb, rate, weak);
+    // The printed answer where there is one; elsewhere no markers until the engine's answer arrives.
+    fc = rate === climb.rate ? printed[weak ? "rotate" : "compact"] : e ? fc : { forecasts: [] };
     draw();
+    if (e) askForecast(e, s.readings);
   }
 
+  /* ---------- A run: the climb replayed, each advisory read out, then the rotation step by step ---------- */
+  type Frame = { k: number; say?: string; hold: number; step?: number };
+  function frames(): Frame[] {
+    const out: Frame[] = [];
+    const byK = new Map(fc.forecasts.map((f) => [s.readings.findIndex((r) => r.observed_at === f.observed_at), f]));
+    const seenLevel = new Set<string>();
+    const stride = calm ? 3 : 1;
+    const tick = calm ? 260 : 55;
+    for (let k = 0; k < s.readings.length; k++) {
+      const r = s.readings[k]!;
+      const f = byK.get(k);
+      if (f) {
+        const again = seenLevel.has(f.level);
+        seenLevel.add(f.level);
+        const head = f.level === "urgent" ? `<b class="no-text">${again ? "Still urgent" : "Urgent"}</b>` : `<b class="warn-text">${again ? "Still warning" : "Warning"}</b>`;
+        const tail = again ? "A reminder: at most one per five-minute window." : f.level === "urgent" ? "Still only an advisory: forecasts never act on a pane." : "An advisory in the attention feed; nothing is interrupted.";
+        out.push({ k, hold: 1300, say: `${head} at ${V.pct(f.usage)}: ${f.minutes_to_exhaustion.toFixed(1)} minutes left at ${V.num(f.tokens_per_minute)} tokens a minute. ${tail}` });
+      } else if (k === s.trigger) {
+        out.push({ k, hold: 1200, say: `Usage passed the ${V.pct(climb.threshold)} rotation threshold, so NTM rotates the pane.` });
+        scen.output.steps.forEach((o, i) => {
+          const st = scen.input.steps[i]!;
+          let text = V.told(st, o);
+          if (i === 0) text += ` <b>Compaction</b> first: NTM asks the agent to compact.`;
+          if (st.op === "abort") text = `<b class="ok-text">Compaction verified:</b> usage fell to ${V.pct(climb.compact_to)}, so no hand-off is needed. ${text}`;
+          if (weak && i === 1) text = `Compaction freed only ${Math.round((at(r) - climb.weak_to) * 100)} points, so NTM hands off. ${text}`;
+          out.push({ k, step: i, hold: 1350, say: text });
+        });
+      } else if (k % stride === 0 || k === s.readings.length - 1) out.push({ k, hold: tick, say: s.trigger >= 0 && k > s.trigger ? undefined : `${V.pct(at(r))} of the context window used.` });
+    }
+    return out;
+  }
   function stop() {
-    clearInterval(timer);
-    timer = 0;
+    clearTimeout(timer);
+    playing = false;
     go.disabled = false;
   }
-  function reset() {
+  function run() {
     stop();
-    pts = [[0, START, 1]];
-    t = 0;
-    used = START;
-    gen = 1;
-    phase = "run";
-    fsm = -1;
-    compacted = false;
-    hold = 0;
-    rotWait = 0;
-    say.textContent = "Press Run.";
-    draw();
-  }
-  go.addEventListener("click", () => {
-    if (phase === "done") reset();
+    pick(weak ? "rotate" : "compact");
+    const fs = frames();
+    playing = true;
     go.disabled = true;
-    timer = window.setInterval(tick, calm ? 600 : 220);
+    lane(-1);
+    let i = 0;
+    const next = () => {
+      const f = fs[i++];
+      if (!f) {
+        stop();
+        show(s.readings.length - 1);
+        lane(scen.output.steps.length - 1);
+        say.innerHTML += " Press Run to replay.";
+        return;
+      }
+      show(f.k);
+      if (f.step !== undefined) lane(f.step);
+      if (f.say !== undefined) say.innerHTML = f.say;
+      timer = window.setTimeout(next, f.hold);
+    };
+    next();
+  }
+
+  go.addEventListener("click", run);
+  $<HTMLButtonElement>('[data-act="reset"]', root).addEventListener("click", () => {
+    stop();
+    show(0);
+    lane(-1);
+    say.textContent = "Press Run.";
   });
-  $<HTMLButtonElement>('[data-act="reset"]', root).addEventListener("click", reset);
-  toggleBtn.addEventListener("click", () => {
-    weak = toggleBtn.getAttribute("aria-pressed") !== "true";
-    toggleBtn.setAttribute("aria-pressed", String(weak));
+  weakBtn.addEventListener("click", () => {
+    weak = weakBtn.getAttribute("aria-pressed") !== "true";
+    weakBtn.setAttribute("aria-pressed", String(weak));
+    recompute();
+    pick(weak ? "rotate" : "compact");
   });
-  reset();
+  slider(root, "rate", (v) => `${V.num(v)} tok/min`, (v) => {
+    rate = v;
+    recompute();
+  });
+  for (const b of $$<HTMLButtonElement>("[data-scen]", root))
+    b.addEventListener("click", () => {
+      stop();
+      pick(b.dataset.scen!);
+    });
+
+  engine()
+    .then((en) => {
+      e = en;
+      root.dataset.live = "";
+      askForecast(en, s.readings);
+      askLease(en, structuredClone(scen.input.steps));
+    })
+    .catch((err) => console.error(err));
 }

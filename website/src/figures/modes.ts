@@ -1,60 +1,42 @@
-import { $, $$, embedded, esc } from "./lib";
-
-interface Mode {
-  id: string;
-  code: string;
-  name: string;
-  cat: string;
-  l: string;
-  tier: string;
-  s: string;
-}
-interface Preset {
-  n: string;
-  d: string;
-  desc: string;
-  m: string[];
-  s: string;
-}
+import { $, $$, embedded } from "./lib";
+import * as V from "./_modes-view";
 
 export default function mount(root: HTMLElement) {
-  const modes = embedded<Mode[]>(root, "modes");
-  const presets = embedded<Preset[]>(root, "presets");
+  const modes = embedded<V.Mode[]>(root, "modes");
+  const presets = embedded<V.Preset[]>(root, "presets");
   const byId = new Map(modes.map((m) => [m.id, m]));
   const presetEl = $("[data-preset]", root);
   const modeEl = $("[data-mode]", root);
+  let current = presets[0]!;
 
-  function pick(i: number) {
-    const p = presets[i]!;
-    for (const b of $$("[data-p]", root)) b.setAttribute("aria-pressed", String(Number(b.dataset.p) === i));
-    for (const b of $$<HTMLButtonElement>(".mode", root)) b.dataset.on = String(p.m.includes(b.dataset.id!));
-    presetEl.innerHTML = `<p class="micro"><code>ntm ensemble ${esc(p.n)} "…"</code></p><h4>${esc(p.d)}</h4><p>${esc(p.desc)}.</p><p class="strategy">Merged by the <code>${esc(p.s)}</code> strategy</p><ol class="mode-list">${p.m
-      .map((id) => {
-        const m = byId.get(id);
-        return m ? `<li><code>${esc(m.code)}</code> ${esc(m.name)}</li>` : "";
-      })
-      .join("")}</ol>`;
-  }
   function describe(id: string) {
     const m = byId.get(id);
     if (!m) return;
-    modeEl.innerHTML = `<p class="micro">${esc(m.code)} · ${esc(m.cat)} · ${esc(m.tier)}</p><h4>${esc(m.name)}</h4><p>${esc(m.s)}</p>`;
+    modeEl.innerHTML = V.mode(m, current.m.includes(id));
+    for (const b of $$<HTMLButtonElement>(".mode", root)) b.toggleAttribute("data-shown", b.dataset.id === id);
+  }
+  function pick(i: number) {
+    current = presets[i]!;
+    for (const b of $$("[data-p]", root)) b.setAttribute("aria-pressed", String(Number(b.dataset.p) === i));
+    for (const b of $$<HTMLButtonElement>(".mode", root)) b.dataset.on = String(current.m.includes(b.dataset.id!));
+    presetEl.innerHTML = V.preset(current, byId);
+    describe(current.m[0]!);
   }
 
   root.addEventListener("click", (e) => {
     const t = e.target as Element;
     const p = t.closest<HTMLButtonElement>("[data-p]");
     if (p) return pick(Number(p.dataset.p));
-    const m = t.closest<HTMLButtonElement>(".mode");
-    if (m) describe(m.dataset.id!);
+    const m = t.closest<HTMLButtonElement>(".mode, [data-mode-id]");
+    if (m) describe(m.dataset.id ?? m.dataset.modeId!);
   });
   root.addEventListener("pointerover", (e) => {
-    const m = (e.target as Element).closest<HTMLButtonElement>(".mode");
-    if (m) describe(m.dataset.id!);
+    const m = (e.target as Element).closest<HTMLButtonElement>(".mode, [data-mode-id]");
+    if (m) describe(m.dataset.id ?? m.dataset.modeId!);
   });
   root.addEventListener("focusin", (e) => {
-    const m = (e.target as Element).closest<HTMLButtonElement>(".mode");
-    if (m) describe(m.dataset.id!);
+    const m = (e.target as Element).closest<HTMLButtonElement>(".mode, [data-mode-id]");
+    if (m) describe(m.dataset.id ?? m.dataset.modeId!);
   });
   // Eighty squares are one stop in the tab order; the arrow keys move between them.
   const squares = $$<HTMLButtonElement>(".mode", root);

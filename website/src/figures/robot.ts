@@ -64,6 +64,15 @@ export default function mount(root: HTMLElement) {
     show(cmds.find((c) => c.n === next.dataset.n)!);
   });
   q.addEventListener("input", filter);
+  // The contract: each exit code shows the envelope that comes with it.
+  const envs = embedded<Record<string, string>>(root, "envelopes");
+  const env = $("[data-env]", root);
+  for (const b of $$<HTMLButtonElement>("[data-code]", root))
+    b.addEventListener("click", () => {
+      for (const o of $$("[data-code]", root)) o.setAttribute("aria-pressed", String(o === b));
+      env.innerHTML = envs[b.dataset.code!]!;
+      env.dataset.code = b.dataset.code;
+    });
   root.addEventListener("click", (e) => {
     const chip = (e.target as Element).closest<HTMLButtonElement>("[data-cat]");
     if (!chip) return;

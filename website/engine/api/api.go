@@ -71,6 +71,7 @@ var handlers = map[string]handler{
 	"lifecycle":          decode(lifecycle),
 	"forecast":           decode(forecast),
 	"pasteOrType":        decode(pasteOrType),
+	"explain":            decode(explain),
 }
 
 // Names lists every function Call answers.
@@ -141,6 +142,67 @@ func Check(command string) []byte {
 		return encode(verdict{Action: "allow"})
 	}
 	return encode(verdict{Action: string(m.Action), Reason: m.Reason, Rule: m.Pattern, SLB: m.SLB})
+}
+
+type explainIn struct {
+	Command string `json:"command"`
+}
+
+// explainPart is one subcommand the policy checks on its own: its action, or
+// "none" when no rule matches it, and which default rule decided it.
+type explainPart struct {
+	Text   string `json:"text"`
+	Action string `json:"action"`
+	Reason string `json:"reason,omitempty"`
+	Rule   int    `json:"rule"`
+	SLB    bool   `json:"slb,omitempty"`
+}
+
+type explainOut struct {
+	verdict
+	RuleIndex int           `json:"rule_index"`
+	Parts     []explainPart `json:"parts"`
+}
+
+// ruleIndex places a match in the default rules read as one list: blocked,
+// then approval_required, then allowed, as facts.json lists them. -1: no rule.
+func ruleIndex(m *policy.Match) int {
+	if m == nil {
+		return -1
+	}
+	lists := [][]policy.Rule{rules.Blocked, rules.ApprovalRequired, rules.Allowed}
+	pick := map[policy.Action]int{policy.ActionBlock: 0, policy.ActionApprove: 1, policy.ActionAllow: 2}[m.Action]
+	base := 0
+	for i := 0; i < pick; i++ {
+		base += len(lists[i])
+	}
+	for i, r := range lists[pick] {
+		if r.Pattern == m.Pattern {
+			return base + i
+		}
+	}
+	return -1
+}
+
+// explain is Check's verdict on a command together with the subcommands it
+// took the command apart into and the verdict on each: the most restrictive
+// one is the answer (block, then approve, then allow).
+func explain(in explainIn) (any, error) {
+	out := explainOut{verdict: verdict{Action: "allow"}, RuleIndex: -1, Parts: []explainPart{}}
+	if m := rules.Check(in.Command); m != nil {
+		// The rule is named by its place in the list (rule_index); its regex can run to a kilobyte.
+		out.verdict = verdict{Action: string(m.Action), Reason: m.Reason, SLB: m.SLB}
+		out.RuleIndex = ruleIndex(m)
+	}
+	parts, matches := rules.WebExplain(in.Command)
+	for i, text := range parts {
+		p := explainPart{Text: text, Action: "none", Rule: -1}
+		if m := matches[i]; m != nil {
+			p.Action, p.Reason, p.Rule, p.SLB = string(m.Action), m.Reason, ruleIndex(m), m.SLB
+		}
+		out.Parts = append(out.Parts, p)
+	}
+	return out, nil
 }
 
 type reading struct {

@@ -1,0 +1,91 @@
+/* ---------- Ensembles: the mode catalog, each square marked with its code ---------- */
+.ens-grid .mode {
+  display: grid;
+  place-items: center;
+  width: 1.75rem;
+  height: 1.75rem;
+}
+.mode-code {
+  font: 600 0.5rem/1 var(--mono);
+  letter-spacing: -0.02em;
+  color: var(--faint);
+  pointer-events: none;
+}
+.ens-grid .mode.core .mode-code {
+  color: var(--soft);
+}
+.ens-grid .mode[data-on="true"] .mode-code {
+  color: #1a0f17;
+  font-weight: 800;
+}
+.ens-grid .mode[data-shown] {
+  outline: 2px solid var(--head);
+  outline-offset: 1px;
+}
+.ens-preset,
+.ens-mode {
+  align-content: start;
+}
+.ens-chips {
+  gap: 0.35rem;
+}
+.ens-pick {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  min-height: 2rem;
+  padding: 0.25rem 0.65rem 0.25rem 0.35rem;
+  border: 1px solid color-mix(in srgb, var(--chapter) 30%, transparent);
+  border-radius: 99rem;
+  background: color-mix(in srgb, var(--chapter) 7%, transparent);
+  font-size: 0.8rem;
+  color: var(--soft);
+  transition:
+    border-color 0.2s,
+    color 0.2s;
+}
+.ens-pick:hover,
+.ens-pick:focus-visible {
+  border-color: var(--chapter);
+  color: var(--head);
+}
+.ens-pick code {
+  display: inline-grid;
+  place-items: center;
+  min-width: 1.6rem;
+  height: 1.35rem;
+  padding: 0 0.25rem;
+  border-radius: 99rem;
+  background: var(--chapter);
+  font: 800 0.6rem/1 var(--mono);
+  color: #1a0f17;
+}
+.ens-code {
+  display: inline-grid;
+  place-items: center;
+  min-width: 1.7rem;
+  height: 1.2rem;
+  margin-right: 0.5rem;
+  padding: 0 0.3rem;
+  border-radius: 0.35rem;
+  background: var(--chapter);
+  font: 800 0.62rem/1 var(--mono);
+  letter-spacing: 0;
+  color: #1a0f17;
+}
+.ens-in {
+  color: var(--chapter);
+}
+.ens-out .ens-mode p.micro {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.3rem 0;
+  font-size: 0.64rem;
+}
+@media (pointer: coarse) {
+  .ens-grid .mode {
+    width: 1.95rem;
+    height: 1.95rem;
+  }
+}

@@ -1,56 +1,82 @@
-import { $, $$, embedded, engine, engineStatus, esc, latest } from "./lib";
+/**
+ * The Protect chapter's policy figure: NTM's internal/policy, compiled to WebAssembly, takes each command apart
+ * the way its hook does and rules on every piece (the engine's `explain`). The page arrives with the first
+ * example's answer printed at build (engine/chapters); once the engine is up, every edit is answered live.
+ */
+import { $, $$, embedded, engine, engineStatus, esc, latest, type Engine } from "./lib";
+import { liveLinks, marks, same } from "./_live";
+import * as P from "./_policy-view";
 
-interface Verdict {
-  command: string;
-  action: string;
-  reason?: string;
+interface Sample {
+  id: string;
+  label: string;
+  input: { command: string };
+  output: P.Explained;
 }
-const ACTION: Record<string, [string, string]> = {
-  block: ["block", "Blocked"],
-  approve: ["approve", "Needs approval"],
-  allow: ["allow", "Allowed"],
-};
 
 export default function mount(root: HTMLElement) {
-  const verdicts = embedded<Verdict[]>(root, "verdicts");
+  const samples = embedded<Sample[]>(root, "explain");
   const input = $<HTMLInputElement>("[data-cmd]", root);
   const big = $("[data-verdict]", root);
   const reason = $("[data-reason]", root);
+  const parts = $("[data-parts]", root);
+  const count = $("[data-count]", root);
+  const why = $("[data-why]", root);
+  const rules = $$("[data-rule]", root);
   const status = engineStatus($("[data-engine]", root), "internal/policy");
-  let check: ((cmd: string) => void) | undefined;
+  const m = marks(root);
+  liveLinks(root);
+  let sample: Sample | undefined = samples[0];
+  let ask: ((cmd: string) => void) | undefined;
 
-  function show(v: Verdict) {
-    const [cls, label] = ACTION[v.action] ?? ACTION.allow!;
+  function show(o: P.Explained) {
+    const [cls, label] = P.verdict(o);
     big.className = `verdict-big ${cls}`;
     big.textContent = label;
-    reason.innerHTML = v.reason ? esc(v.reason) : input.value.trim() ? "No rule matched, so the command runs." : "Type a command.";
+    reason.innerHTML = esc(P.reason(o, input.value.trim() !== ""));
+    parts.innerHTML = P.pieces(o);
+    count.textContent = P.counted(o);
+    why.innerHTML = P.why(o, rules.length);
+    const hit = new Set(o.parts.map((p) => p.rule));
+    for (const li of rules) {
+      const i = Number(li.dataset.rule);
+      if (i === o.rule_index) li.dataset.hit = "win";
+      else if (hit.has(i)) li.dataset.hit = "also";
+      else delete li.dataset.hit;
+    }
   }
-  function evaluate() {
-    const cmd = input.value;
-    if (check) return check(cmd);
-    const known = verdicts.find((v) => v.command === cmd);
-    if (known) show(known);
-  }
+  const press = () => {
+    for (const b of $$<HTMLButtonElement>("[data-x]", root)) b.setAttribute("aria-pressed", String(samples.find((s) => s.id === `p${b.dataset.x}`) === sample));
+  };
 
-  for (const b of $$<HTMLButtonElement>("[data-i]", root)) {
+  for (const b of $$<HTMLButtonElement>("[data-x]", root))
     b.addEventListener("click", () => {
-      for (const o of $$("[data-i]", root)) o.setAttribute("aria-pressed", String(o === b));
-      input.value = verdicts[Number(b.dataset.i)]!.command;
-      evaluate();
+      sample = samples.find((s) => s.id === `p${b.dataset.x}`)!;
+      input.value = sample.input.command;
+      press();
+      show(sample.output);
+      ask?.(input.value);
     });
-  }
+  // The engine answers from its worker within a millisecond, so each keystroke is answered as it lands.
   input.addEventListener("input", () => {
-    for (const o of $$("[data-i]", root)) o.setAttribute("aria-pressed", String(verdicts[Number(o.dataset.i)]!.command === input.value));
-    if (check) evaluate();
+    sample = samples.find((s) => s.input.command === input.value);
+    press();
+    ask?.(input.value);
   });
 
   engine()
-    .then((e) => {
-      // The engine answers from its worker; while typing, only the answer for the newest command is shown.
-      check = latest(async (cmd: string): Promise<Verdict> => ({ command: cmd, ...(JSON.parse(await e.check(cmd)) as { action: string; reason?: string }) }), show);
+    .then((e: Engine) => {
+      ask = latest(
+        (cmd: string) => e.timed.explain({ command: cmd }),
+        ([o, ms]) => {
+          show(o);
+          m.time(ms);
+          m.parity(sample ? (same(o, sample.output) ? "match" : "differ") : "yours");
+        },
+      );
       status.ok();
       root.dataset.live = "";
-      evaluate();
+      ask(input.value);
     })
     .catch((err) => {
       console.error(err);

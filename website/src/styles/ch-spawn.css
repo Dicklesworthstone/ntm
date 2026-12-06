@@ -1,0 +1,375 @@
+/* ---------- Live answers in the Spawn, Watch, Send and Assign figures ----------
+   A figure that runs NTM's Go marks its answer the way the live console does: a timing badge that names the
+   package and turns green once the browser has answered ("1.2 ms · Go → wasm"), a parity line saying whether the
+   browser's answer equals the one printed at build, the packages it runs, and a link to the live console. */
+.gx-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 1rem;
+}
+.gx-time {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  max-width: 100%;
+  padding: 0.3rem 0.7rem;
+  border: 1px solid var(--line-2);
+  border-radius: 99rem;
+  font: 600 0.68rem/1.2 var(--mono);
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.gx-time i {
+  flex: none;
+  width: 0.42rem;
+  height: 0.42rem;
+  border-radius: 50%;
+  background: var(--faint);
+}
+.gx-time span + span::before {
+  content: "· ";
+}
+.gx-time[data-state="live"] {
+  border-color: rgb(74 222 128 / 0.4);
+  color: #86efac;
+}
+.gx-time[data-state="live"] i {
+  background: var(--lime);
+  box-shadow: 0 0 8px var(--lime);
+}
+.gx-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem 1.2rem;
+  padding-top: 0.9rem;
+  border-top: 1px solid var(--line);
+}
+.gx-parity {
+  font: 700 0.62rem/1.4 var(--sans);
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--faint);
+}
+.gx-parity[data-state="match"] {
+  color: #86efac;
+}
+.gx-parity[data-state="yours"] {
+  color: var(--sky);
+}
+.gx-parity[data-state="differ"] {
+  color: var(--peach);
+}
+.gx-pkgs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+.gx-try {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-height: 2.4rem;
+  margin-left: auto;
+  padding: 0.4rem 0.85rem 0.4rem 0.7rem;
+  border: 1px solid rgb(74 222 128 / 0.3);
+  border-radius: 99rem;
+  background: rgb(74 222 128 / 0.07);
+  font-size: 0.84rem;
+  font-weight: 650;
+  color: #86efac;
+  transition:
+    border-color 0.2s,
+    background-color 0.2s;
+}
+.gx-try:hover {
+  border-color: rgb(74 222 128 / 0.6);
+  background: rgb(74 222 128 / 0.12);
+}
+.gx-try svg {
+  flex: none;
+  width: 0.95rem;
+  height: 0.95rem;
+}
+.gx-try svg:last-child {
+  transition: transform 0.25s var(--ease);
+}
+.gx-try:hover svg:last-child {
+  transform: translateX(3px);
+}
+@media (max-width: 599px) {
+  .gx-try {
+    margin-left: 0;
+  }
+  /* The packages are linked under the figure; on a phone the badge keeps only the time. */
+  .gx-time > span:first-of-type {
+    display: none;
+  }
+  .gx-time span + span::before {
+    content: none;
+  }
+}
+
+/* ---------- Chapter 01, Spawn: one command taken apart ---------- */
+.an {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1.2rem;
+}
+.an > * + * {
+  margin: 0;
+}
+.an-cmd {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.5rem 0.65rem;
+  padding: 1rem 1.15rem;
+  border: 1px solid var(--line-2);
+  border-radius: 0.9rem;
+  background: #0d0d16;
+  font: 600 clamp(0.92rem, 1.5vw, 1.1rem)/1.5 var(--mono);
+  color: var(--soft);
+}
+.an-bin {
+  color: var(--faint);
+}
+.an-tok {
+  position: relative;
+  padding-bottom: 0.2rem;
+  border-bottom: 2px solid var(--tk);
+  color: var(--head);
+}
+.an-tok b {
+  font-weight: 650;
+}
+.an-tok sup {
+  margin-left: 0.2rem;
+  font-size: 0.62em;
+  color: var(--tk);
+}
+.an-s {
+  --tk: var(--green);
+}
+.an-cc {
+  --tk: #cba6f7;
+}
+.an-cod {
+  --tk: #89b4fa;
+}
+.an-omp {
+  --tk: #f5c2e7;
+}
+.an-w {
+  --tk: var(--peach);
+}
+.an-notes {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(8.5rem, 1fr));
+  gap: 0.5rem 1rem;
+  font-size: 0.86rem;
+  line-height: 1.45;
+  color: var(--soft);
+}
+.an-notes li {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 0.55rem;
+  align-items: start;
+}
+.an-n {
+  display: grid;
+  place-items: center;
+  width: 1.35rem;
+  height: 1.35rem;
+  border-radius: 50%;
+  background: var(--tk);
+  font: 800 0.7rem/1 var(--mono);
+  color: #06120b;
+}
+.an-out {
+  display: grid;
+  gap: 0.6rem;
+}
+.an-out .micro code {
+  font-size: 1em;
+  letter-spacing: 0.02em;
+  text-transform: none;
+  color: var(--head);
+}
+.an-panes {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.45rem;
+}
+.an-panes li {
+  display: grid;
+  gap: 0.2rem;
+  min-width: 0;
+  padding: 0.55rem 0.7rem 0.6rem;
+  border: 1px solid color-mix(in srgb, var(--agent, var(--line-3)) 45%, transparent);
+  border-top: 3px solid var(--agent, var(--line-3));
+  border-radius: 0.65rem;
+  background: color-mix(in srgb, var(--agent, transparent) 7%, rgb(0 0 0 / 0.3));
+}
+.an-panes b {
+  font: 650 0.78rem/1.3 var(--mono);
+  color: var(--head);
+  overflow-wrap: anywhere;
+}
+.an-panes span {
+  font-size: 0.76rem;
+  color: var(--agent, var(--muted));
+}
+.an-panes .an-mail::before {
+  content: "Agent Mail: ";
+  color: var(--faint);
+}
+.an-panes code {
+  justify-self: start;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 0.68rem;
+  color: var(--peach);
+  background: rgb(250 179 135 / 0.08);
+}
+.an-user {
+  border-style: dashed !important;
+  background: none !important;
+}
+@media (max-width: 899px) {
+  .an-panes {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+/* ---------- The harnesses, as capability cards ---------- */
+.hz {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.6rem;
+}
+.hz-card {
+  display: grid;
+  align-content: start;
+  gap: 0.45rem;
+  padding: 0.85rem 0.95rem 0.9rem;
+  border: 1px solid var(--line);
+  border-radius: 0.9rem;
+  background: rgb(0 0 0 / 0.22);
+  transition: border-color 0.2s;
+}
+.hz-card:hover {
+  border-color: color-mix(in srgb, var(--agent) 45%, transparent);
+}
+.hz-top {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+.hz-top i {
+  flex: none;
+  width: 0.6rem;
+  height: 0.6rem;
+  border-radius: 2px;
+  background: var(--agent);
+}
+.hz-top b {
+  font-size: 0.98rem;
+  color: var(--head);
+}
+.hz-top code {
+  margin-left: auto;
+  font-size: 0.74rem;
+  color: var(--agent);
+}
+.hz-sub {
+  margin-top: -0.3rem;
+  font-size: 0.76rem;
+  color: var(--faint);
+}
+.hz-ctx {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 0.6rem;
+  font: 600 0.72rem var(--mono);
+  color: var(--muted);
+}
+.hz-bar {
+  position: relative;
+  height: 0.32rem;
+  border-radius: 99rem;
+  background: rgb(255 255 255 / 0.06);
+}
+.hz-bar i {
+  position: absolute;
+  inset: 0 auto 0 0;
+  border-radius: inherit;
+  background: var(--agent);
+  opacity: 0.85;
+}
+.hz-caps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+}
+.hz-caps li {
+  padding: 0.16rem 0.55rem;
+  border: 1px solid var(--line-2);
+  border-radius: 99rem;
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--soft);
+}
+.hz-caps .c-verify {
+  border-color: rgb(166 227 161 / 0.5);
+  background: rgb(166 227 161 / 0.1);
+  color: var(--green);
+}
+.hz-caps .c-gate {
+  border-color: rgb(137 220 235 / 0.4);
+  color: var(--sky);
+}
+.hz-caps .c-cmd {
+  font-family: var(--mono);
+  font-size: 0.68rem;
+}
+.hz-caps .c-caam {
+  border-color: rgb(250 179 135 / 0.4);
+  color: var(--peach);
+}
+.hz-plain {
+  font-size: 0.76rem;
+  color: var(--faint);
+}
+.hz-keys {
+  margin-top: auto;
+  padding-top: 0.45rem;
+  border-top: 1px solid var(--line);
+  font-size: 0.74rem;
+  color: var(--faint);
+}
+.hz-keys kbd {
+  font-size: 0.68rem;
+}
+.hz-all {
+  margin-top: 0.9rem;
+  font-size: 0.86rem;
+  color: var(--muted);
+}
+@media (max-width: 999px) {
+  .hz {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 499px) {
+  .hz {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

@@ -1,0 +1,12 @@
+package cli
+
+// WebLikelyCommands is extractLikelyCommands: the lines of a prompt that
+// maybeBlockSendWithDCG hands to dcg before NTM sends it to a non-Claude pane,
+// each with its list, checkbox and prompt decoration stripped.
+//
+// It exists only in the ntm-tool.com site's native build step (../chapters),
+// supplied through `go build -overlay` (see ../build.sh); it is not part of
+// NTM's source tree, and the browser build never links internal/cli.
+func WebLikelyCommands(prompt string) []string {
+	return extractLikelyCommands(prompt)
+}
