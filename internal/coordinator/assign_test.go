@@ -401,7 +401,9 @@ func TestRunCycleNudgesMailDespiteLeaseMaintenanceFailure(t *testing.T) {
 			switch failure {
 			case "observation":
 				c.monitor.observer = status.NewSessionObserverWithDependencies(status.NewDetector(), status.SessionObserverConfig{}, status.SessionObserverDependencies{
-					ListPanes: func(context.Context, string) ([]tmux.PaneActivity, error) { return nil, errors.New("topology unavailable") },
+					ListPanes: func(context.Context, string) ([]tmux.PaneActivity, error) {
+						return nil, errors.New("topology unavailable")
+					},
 					CapturePane: func(context.Context, string, int) (string, error) { return idleCapture, nil },
 				})
 			case "canceled before cycle":
