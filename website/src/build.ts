@@ -1,10 +1,11 @@
 import { brotliCompressSync, constants } from "node:zlib";
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { api, facts, history, version } from "./data";
+import { history, version } from "./data";
 import { chapters, home, homeNav } from "./home";
 import { origin, shell, type Shell } from "./layout";
 import { icon } from "./parts";
+import { cardFacts, homeFacts } from "./share";
 import { samples as theaterSamples } from "./theater";
 
 const root = resolve(import.meta.dir, "..");
@@ -127,7 +128,9 @@ const head = `${js}<link rel="stylesheet" href="${homeCss}"><link rel="modulepre
 const page = (o: Omit<Shell, "version">) => emit(`${o.path}index.html`, shell({ ...o, version: asset }));
 const plain = (s: string) => s.replace(/\*|`/g, "").replace(/\[(.+?)\]\(.+?\)/g, "$1");
 const body = home();
-const homeAlt = `NTM: Run a swarm of coding agents in tmux. ${facts.harnesses.length} agent CLIs, ${facts.robot.commands.length} robot commands, ${api.operations} REST operations and zero duplicate prompts after a crash, beside a tmux window of working agents and their activity feed.`;
+const homeAlt = `NTM: Run a swarm of coding agents in tmux. ${homeFacts()
+  .map(([v, l]) => `${v} ${l}`)
+  .join("; ")}. Beside it, a tmux window of agents at work, and the live console, where NTM’s own Go blocks a hard reset hidden in a command.`;
 page({
   path: "/",
   share: share("home", homeAlt),
@@ -139,7 +142,7 @@ page({
 for (const c of chapters) {
   page({
     path: `/${c.id}/`,
-    share: share(c.id, `NTM ${c.number}, ${c.label}: ${plain(c.title)} ${c.facts.map(([v, l]) => `${v} ${plain(l)}`).join("; ")}. Beside it, the chapter’s figure from ntm-tool.com.`),
+    share: share(c.id, `NTM ${c.number}, ${c.label}: ${plain(c.title)} ${cardFacts(c).map(([v, l]) => `${v} ${plain(l)}`).join("; ")}. Beside it, the chapter’s figure from ntm-tool.com.`),
     title: `${c.label}: ${plain(c.title).replace(/\.$/, "")}`,
     description: c.blurb,
     body,
