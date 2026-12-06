@@ -42,6 +42,11 @@ type CandidateWorkItem struct {
 // work again, so its own wrap-up can be assigned.
 const SkipReasonParentWithOpenChildren = "parent_with_open_children"
 
+// SkipReasonNoMatchingAgentType marks a bead whose `[assign]
+// label_agent_types` labels allow none of the panes that could take work now,
+// or allow no agent type at all because they conflict (ntm#415).
+const SkipReasonNoMatchingAgentType = "no_matching_agent_type"
+
 // DependencyStatus represents one blocking dependency's ID and status.
 type DependencyStatus struct {
 	ID     string

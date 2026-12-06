@@ -5,8 +5,65 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/Dicklesworthstone/ntm/internal/assignment"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
+
+// TestMatcherHonoursLabelAgentTypeRouting pins `[assign] label_agent_types`
+// (ntm#415) in every matcher strategy, strict and relaxed. Without routing a
+// refactor goes to the Claude pane (best score, first listed, first slot);
+// a fam:codex label must move it to the Codex pane, and labels no idle agent
+// type satisfies must leave it unplaced.
+func TestMatcherHonoursLabelAgentTypeRouting(t *testing.T) {
+	t.Parallel()
+
+	policy := assignment.NewLabelAgentTypes(map[string][]string{
+		"fam:codex":  {"cod"},
+		"fam:claude": {"claude"},
+		"fam:neon":   {"agy"},
+	})
+	agents := []Agent{
+		{ID: "cc-1", AgentType: tmux.AgentClaude, Idle: true},
+		{ID: "cod-2", AgentType: tmux.AgentCodex, Idle: true},
+	}
+	refactor := func(labels ...string) []Bead {
+		return []Bead{{
+			ID: "bd-refactor", Title: "Refactor billing module", TaskType: TaskRefactor, Priority: 1,
+			Labels: labels, RequiredAgentTypes: policy.Requirement(labels),
+		}}
+	}
+	strategies := []Strategy{StrategyBalanced, StrategySpeed, StrategyQuality, StrategyDependency, StrategyRoundRobin}
+	plans := map[string]func(*Matcher, []Bead, []Agent, Strategy) []Assignment{
+		"strict":  (*Matcher).AssignTasks,
+		"relaxed": (*Matcher).AssignTasksWithRelaxation,
+	}
+	placement := func(assignments []Assignment) []string {
+		var out []string
+		for _, a := range assignments {
+			out = append(out, a.Bead.ID+"->"+a.Agent.ID)
+		}
+		return out
+	}
+
+	for name, plan := range plans {
+		for _, strategy := range strategies {
+			t.Run(name+"/"+string(strategy), func(t *testing.T) {
+				m := NewMatcher()
+				if got := placement(plan(m, refactor("backend"), agents, strategy)); !reflect.DeepEqual(got, []string{"bd-refactor->cc-1"}) {
+					t.Fatalf("premise: unrouted refactor placed %v, want [bd-refactor->cc-1]", got)
+				}
+				if got := placement(plan(m, refactor("Fam:Codex"), agents, strategy)); !reflect.DeepEqual(got, []string{"bd-refactor->cod-2"}) {
+					t.Fatalf("routed refactor placed %v, want [bd-refactor->cod-2]", got)
+				}
+				for _, labels := range [][]string{{"fam:neon"}, {"fam:codex", "fam:claude"}} {
+					if got := placement(plan(m, refactor(labels...), agents, strategy)); len(got) != 0 {
+						t.Fatalf("labels %v placed %v, want nothing", labels, got)
+					}
+				}
+			})
+		}
+	}
+}
 
 func TestMatcherRelaxationLowersOnlyScoreFloor(t *testing.T) {
 	for _, strategy := range []Strategy{StrategyBalanced, StrategyQuality, StrategyDependency, StrategySpeed} {

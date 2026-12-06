@@ -61,10 +61,12 @@ func init() {
 		config.RegisterReader(key, NewAgentScorerFromConfig)
 	}
 
-	// Bulk-assign prompt template + operator gating (bulk_assign.go).
+	// Bulk-assign prompt template, operator gating and label routing
+	// (bulk_assign.go).
 	config.RegisterReader("assign.prompt_template", GetBulkAssign)
 	config.RegisterReader("assign.prompt_template_file", GetBulkAssign)
 	config.RegisterReader("assign.operator_gated_labels", GetBulkAssign)
+	config.RegisterReader("assign.label_agent_types", GetBulkAssign)
 
 	// [assign.work_source] dispatch policy, registered by every assignment
 	// path's policy loader and applied by the shared actionable reader

@@ -1318,8 +1318,10 @@ func preflightRestartBead(
 		return nil, fmt.Errorf("load assignment safety policy: %w", err)
 	}
 	operatorGatedLabels := []string(nil)
+	var labelAgentTypes assignment.LabelAgentTypes
 	if policy != nil {
 		operatorGatedLabels = append(operatorGatedLabels, policy.Assign.OperatorGatedLabels...)
+		labelAgentTypes = assignment.NewLabelAgentTypes(policy.Assign.LabelAgentTypes)
 	}
 	actionable, err := readRobotAssignmentPreflight(ctx, projectDir, opts.DryRun, func() ([]bv.TriageRecommendation, error) {
 		return deps.FetchActionable(ctx, projectDir, 0)
@@ -1491,7 +1493,7 @@ func preflightRestartBead(
 	).WithWorkItemStatusPort(assignment.WorkItemStatusFunc(func(statusCtx context.Context, id string) (string, error) {
 		return deps.GetBeadStatus(statusCtx, projectDir, id)
 	})).WithAssignmentEligibilityAuthorizationPort(
-		newRestartAssignmentEligibilityPort(projectDir, operatorGatedLabels, deps.FetchBeadDetails),
+		newRestartAssignmentEligibilityPort(projectDir, operatorGatedLabels, labelAgentTypes, deps.FetchBeadDetails),
 	)
 	return &restartBeadPreflight{
 		Details: details, Prompt: prompt, Policy: policy, Store: store, Recovery: recovery,
@@ -1506,6 +1508,7 @@ func restartPaneAssignmentActor(session, target string) string {
 func newRestartAssignmentEligibilityPort(
 	projectDir string,
 	operatorGatedLabels []string,
+	labelAgentTypes assignment.LabelAgentTypes,
 	fetch func(context.Context, string, string) (*bv.BeadAssignmentDetails, error),
 ) assignment.AssignmentEligibilityAuthorizationPort {
 	operatorGatedLabels = append([]string(nil), operatorGatedLabels...)
@@ -1519,6 +1522,8 @@ func newRestartAssignmentEligibilityPort(
 			AllowUnassignedOpen:  request.AllowUnassignedOpen,
 			AllowOwnedOpen:       request.AllowOwnedOpen,
 			AllowOwnedInProgress: request.AllowOwnedInProgress,
+			AgentType:            request.AgentType,
+			LabelAgentTypes:      labelAgentTypes,
 		}, operatorGatedLabels)
 		if errors.Is(err, bv.ErrBeadAssignmentIneligible) {
 			return fmt.Errorf("%w: %v", assignment.ErrClaimIneligible, err)

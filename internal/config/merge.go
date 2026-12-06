@@ -125,6 +125,16 @@ func MergeConfig(global *Config, project *ProjectConfig, projectDir string) *Con
 		)
 	}
 
+	// Label routing is per label: a repository knows what its own labels
+	// mean, so its entry replaces the global entry for that label (compared
+	// case-insensitively), and every other global entry stays in force.
+	if len(project.Assign.LabelAgentTypes) > 0 {
+		global.Assign.LabelAgentTypes = mergeLabelAgentTypes(
+			project.Assign.LabelAgentTypes,
+			global.Assign.LabelAgentTypes,
+		)
+	}
+
 	// Likewise a repository may tighten its work-source policy but never
 	// loosen the user's: require_clean only turns on, and a project's
 	// required_ref or program_labels apply only where the user set none.
@@ -260,6 +270,25 @@ func mergeStringListPreferFirst(primary, secondary []string) []string {
 	}
 	if len(out) == 0 {
 		return nil
+	}
+	return out
+}
+
+// mergeLabelAgentTypes returns a fresh map holding every primary entry plus
+// each secondary entry whose label (trimmed, case-insensitive) primary does
+// not name. Neither input is modified.
+func mergeLabelAgentTypes(primary, secondary map[string][]string) map[string][]string {
+	out := make(map[string][]string, len(primary)+len(secondary))
+	named := make(map[string]struct{}, len(primary))
+	for label, types := range primary {
+		out[label] = append([]string(nil), types...)
+		named[strings.ToLower(strings.TrimSpace(label))] = struct{}{}
+	}
+	for label, types := range secondary {
+		if _, overridden := named[strings.ToLower(strings.TrimSpace(label))]; overridden {
+			continue
+		}
+		out[label] = append([]string(nil), types...)
 	}
 	return out
 }

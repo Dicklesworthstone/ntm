@@ -353,6 +353,8 @@ cm = true
 [assign]
 # Additional approval-gated bead labels for this repository:
 # operator_gated_labels = ["security-review", "legal-approval"]
+# Send beads with these labels only to panes of the listed agent types:
+# label_agent_types = { "fam:neon" = ["agy"], "fam:sol" = ["cc", "cod"] }
 
 [palette]
 # file = "palette.md"

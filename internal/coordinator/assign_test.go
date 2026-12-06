@@ -1670,6 +1670,44 @@ func TestScoreAndSelectAssignmentsSkipsGatedRecommendations(t *testing.T) {
 	}
 }
 
+// ntm#415: `coordinator run` matches work through ScoreAndSelectAssignments,
+// which must never pair a labelled bead with a pane of a disallowed type.
+func TestScoreAndSelectAssignmentsHonoursLabelAgentTypes(t *testing.T) {
+	t.Parallel()
+	claude := &AgentState{PaneID: "%0", AgentType: "cc", AgentMailName: "BlueFox", Status: robot.StateWaiting, Healthy: true}
+	codex := &AgentState{PaneID: "%1", AgentType: "cod", AgentMailName: "RedHawk", Status: robot.StateWaiting, Healthy: true}
+	recs := []bv.TriageRecommendation{
+		{ID: "ntm-routed", Title: "Routed task", Status: "open", Priority: 1, Labels: []string{"Fam:Codex"}, Score: 0.9},
+		{ID: "ntm-plain", Title: "Plain task", Status: "open", Priority: 2, Score: 0.5},
+	}
+	selectedIDs := func(selected []ScoredAssignment) map[string]string {
+		ids := make(map[string]string, len(selected))
+		for _, s := range selected {
+			ids[s.Assignment.BeadID] = s.Agent.AgentType
+		}
+		return ids
+	}
+
+	unrouted := selectedIDs(ScoreAndSelectAssignments([]*AgentState{claude}, recs, DefaultScoreConfig(), nil))
+	if unrouted["ntm-routed"] != "cc" {
+		t.Fatalf("fixture premise: without routing the claude pane should take ntm-routed, got %v", unrouted)
+	}
+
+	config := DefaultScoreConfig()
+	config.LabelAgentTypes = assignmentstore.NewLabelAgentTypes(map[string][]string{"fam:codex": {"codex"}, "fam:claude": {"cc"}})
+	if got := selectedIDs(ScoreAndSelectAssignments([]*AgentState{claude}, recs, config, nil)); len(got) != 1 || got["ntm-plain"] != "cc" {
+		t.Fatalf("claude-only pool selections = %v, want only ntm-plain", got)
+	}
+	if got := selectedIDs(ScoreAndSelectAssignments([]*AgentState{claude, codex}, recs, config, nil)); got["ntm-routed"] != "cod" || got["ntm-plain"] != "cc" {
+		t.Fatalf("mixed pool selections = %v, want ntm-routed on cod and ntm-plain on cc", got)
+	}
+
+	conflicting := []bv.TriageRecommendation{{ID: "ntm-conflict", Title: "Conflicting", Status: "open", Priority: 1, Labels: []string{"fam:codex", "fam:claude"}, Score: 0.9}}
+	if got := ScoreAndSelectAssignments([]*AgentState{claude, codex}, conflicting, config, nil); len(got) != 0 {
+		t.Fatalf("bead with disjoint routing labels was assigned: %+v", got)
+	}
+}
+
 func TestScoreAndSelectAssignmentsAllGated(t *testing.T) {
 	t.Parallel()
 	agent := &AgentState{
@@ -2953,6 +2991,93 @@ func TestAssignWorkAppliesLiveConfiguredOperatorGateBeforeClaimAndDispatch(t *te
 	}
 	if detailCalls != 1 || factoryCalls != 0 {
 		t.Fatalf("live detail calls=%d atomic factory calls=%d", detailCalls, factoryCalls)
+	}
+}
+
+// ntm#415: `coordinator run` re-reads each bead before it plans and again
+// before it claims. A routing label that arrived after triage keeps the bead
+// off a disallowed pane at each of those reads and at the atomic pre-claim
+// check.
+func TestCoordinatorLiveChecksEnforceLabelAgentTypes(t *testing.T) {
+	t.Parallel()
+	projectDir := t.TempDir()
+	if err := bv.ConfigureProjectLabelAgentTypes(projectDir, map[string][]string{"fam:claude": {"cc"}, "fam:codex": {"cod"}}); err != nil {
+		t.Fatalf("configure project routing: %v", err)
+	}
+
+	for _, test := range []struct {
+		name string
+		// labels returns the live labels for the nth details read (from 1).
+		labels      func(read int) []string
+		wantFactory int
+		wantRefusal bool
+	}{
+		{name: "allowed", labels: func(int) []string { return []string{"fam:codex"} }, wantFactory: 1},
+		{name: "routed-before-planning", labels: func(int) []string { return []string{"Fam:Claude"} }},
+		{name: "routed-before-claim", labels: func(read int) []string {
+			if read == 1 {
+				return nil
+			}
+			return []string{"Fam:Claude"}
+		}, wantRefusal: true},
+	} {
+		c := New(testSessionName(t, "coordinator-live-routing-"+test.name), projectDir, &agentmail.Client{}, "CoordinatorAgent")
+		addEligibleCoordinatorAgent(c, "%84", "BlueLake")
+		c.actionableRecommendationsFn = func(context.Context, string, int) ([]bv.TriageRecommendation, error) {
+			return []bv.TriageRecommendation{{
+				ID: "ntm-live-routing", Title: "Unlabelled at triage", Type: "task", Status: "open", Priority: 1, Score: 1,
+			}}, nil
+		}
+		reads := 0
+		c.workItemDetailsFn = func(context.Context, string) (*bv.BeadAssignmentDetails, error) {
+			reads++
+			return &bv.BeadAssignmentDetails{
+				ID: "ntm-live-routing", Title: "Labelled live", IssueType: "task", Status: "open", Labels: test.labels(reads),
+			}, nil
+		}
+		factoryCalls := 0
+		c.atomicCoordinatorFactory = func(store *assignmentstore.AssignmentStore) *assignmentstore.AtomicCoordinator {
+			factoryCalls++
+			// Reaching the factory is the evidence; stop at the claim.
+			return assignmentstore.NewAtomicCoordinator(store,
+				assignmentstore.ClaimFunc(func(context.Context, string, string) (assignmentstore.ClaimReceipt, error) {
+					return assignmentstore.ClaimReceipt{}, errors.New("routing test stops before the claim")
+				}),
+				nil,
+				assignmentstore.DispatchFunc(func(context.Context, assignmentstore.DispatchRequest) (assignmentstore.DispatchReceipt, error) {
+					t.Errorf("%s: dispatch ran", test.name)
+					return assignmentstore.DispatchReceipt{}, nil
+				}),
+			)
+		}
+		results, err := c.AssignWork(t.Context())
+		if err != nil {
+			t.Fatalf("%s: AssignWork error=%v", test.name, err)
+		}
+		if factoryCalls != test.wantFactory {
+			t.Fatalf("%s: atomic factory calls=%d, want %d (results %+v)", test.name, factoryCalls, test.wantFactory, results)
+		}
+		refused := len(results) == 1 && strings.Contains(results[0].Error, "label Fam:Claude requires agent type cc")
+		if test.wantRefusal != refused || (test.wantFactory == 0 && !test.wantRefusal && len(results) != 0) {
+			t.Fatalf("%s: results=%+v, want routing refusal=%t", test.name, results, test.wantRefusal)
+		}
+	}
+
+	c := New(testSessionName(t, "coordinator-atomic-routing"), projectDir, &agentmail.Client{}, "CoordinatorAgent")
+	c.workItemDetailsFn = func(_ context.Context, beadID string) (*bv.BeadAssignmentDetails, error) {
+		return &bv.BeadAssignmentDetails{ID: beadID, Title: "Routed", IssueType: "task", Status: "open", Labels: []string{"fam:claude"}}, nil
+	}
+	store := assignmentstore.NewStore(c.session)
+	_, err := c.newAtomicAssignmentCoordinator(store).Execute(t.Context(), assignmentstore.AtomicRequest{
+		BeadID: "ntm-atomic-routing", BeadTitle: "Routed", Target: "%41", OccupancyKey: "%41",
+		Pane: 1, AgentType: "cod", AgentName: "BlueLake", Actor: "BlueLake", Prompt: "routed prompt",
+		IdempotencyKey: "atomic-routing-key",
+	})
+	if !errors.Is(err, assignmentstore.ErrClaimIneligible) || !strings.Contains(err.Error(), "label fam:claude requires agent type cc") {
+		t.Fatalf("atomic pre-claim error=%v, want routing refusal", err)
+	}
+	if stored := store.Get("ntm-atomic-routing"); stored != nil {
+		t.Fatalf("misrouted bead reached the durable ledger: %+v", stored)
 	}
 }
 

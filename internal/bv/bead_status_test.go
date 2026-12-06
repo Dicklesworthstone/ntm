@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Dicklesworthstone/ntm/internal/agent"
 	assignmentstore "github.com/Dicklesworthstone/ntm/internal/assignment"
 	"github.com/Dicklesworthstone/ntm/internal/sqliteutil"
 )
@@ -500,6 +501,46 @@ func TestValidateBeadAssignmentAuthorizationAllowsExplicitStaleOwnershipState(t 
 	gated.Labels = []string{"project-approval"}
 	if err := ValidateBeadAssignmentAuthorizationWithOperatorGatedLabels(&gated, authorization, []string{"project-approval"}); !errors.Is(err, ErrBeadAssignmentIneligible) {
 		t.Fatalf("gated stale work error=%v, want ineligible", err)
+	}
+}
+
+// ntm#415: the live eligibility check every dispatch path runs before the
+// claim refuses a pane whose agent type the bead's labels do not allow.
+func TestValidateBeadAssignmentAuthorizationEnforcesLabelAgentTypes(t *testing.T) {
+	t.Parallel()
+	details := &BeadAssignmentDetails{ID: "ntm-routed", Status: "open", Labels: []string{"backend", "Fam:Claude"}}
+	routing := assignmentstore.NewLabelAgentTypes(map[string][]string{"fam:claude": {"cc"}})
+	authorization := BeadAssignmentAuthorization{BeadID: "ntm-routed", AllowUnassignedOpen: true, LabelAgentTypes: routing}
+
+	for _, agentType := range []string{"cc", "claude"} {
+		allowed := authorization
+		allowed.AgentType = agentType
+		if err := ValidateBeadAssignmentAuthorizationWithOperatorGatedLabels(details, allowed, nil); err != nil {
+			t.Fatalf("agent type %q refused: %v", agentType, err)
+		}
+	}
+
+	for _, agentType := range []string{"cod", ""} {
+		refused := authorization
+		refused.AgentType = agentType
+		err := ValidateBeadAssignmentAuthorizationWithOperatorGatedLabels(details, refused, nil)
+		var eligibility *AssignmentEligibilityError
+		if !errors.Is(err, ErrBeadAssignmentIneligible) || !errors.As(err, &eligibility) {
+			t.Fatalf("agent type %q error=%v, want an eligibility refusal", agentType, err)
+		}
+		if !reflect.DeepEqual(eligibility.AgentTypeRequirement.Allowed, []agent.AgentType{agent.AgentTypeClaudeCode}) {
+			t.Fatalf("agent type %q requirement=%+v", agentType, eligibility.AgentTypeRequirement)
+		}
+		if !strings.Contains(err.Error(), "label Fam:Claude requires agent type cc") {
+			t.Fatalf("agent type %q error text %q does not name the rule", agentType, err.Error())
+		}
+	}
+
+	ownership := authorization
+	ownership.AgentType = "cod"
+	ownership.LabelAgentTypes = nil
+	if err := ValidateBeadAssignmentAuthorizationWithOperatorGatedLabels(details, ownership, nil); err != nil {
+		t.Fatalf("a nil routing policy must not constrain the check: %v", err)
 	}
 }
 

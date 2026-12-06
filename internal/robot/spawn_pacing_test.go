@@ -1164,6 +1164,65 @@ func TestGetSpawnAssignWorkPacesWorkPromptsAndCarriesInitialPrompt(t *testing.T)
 	}
 }
 
+// ntm#415: `--robot-spawn --spawn-assign-work` pairs work with panes by position,
+// so the pre-claim check is what keeps a labelled bead off a pane of a
+// disallowed agent type. The same spawn without routing claims and delivers.
+func TestGetSpawnAssignWorkRefusesBeadRoutedToAnotherAgentType(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
+	t.Setenv("HOME", t.TempDir())
+	for _, routed := range []bool{false, true} {
+		session := fmt.Sprintf("spawn-routing-%t", routed)
+		world := newStaggerSpawnWorld(t, session, tmux.AgentClaude)
+		store := assignment.NewStore(session)
+		policy := testSpawnConfig()
+		if routed {
+			policy.Assign.LabelAgentTypes = map[string][]string{"fam:codex": {"cod"}}
+		}
+		world.assignment.LoadAssignmentPolicy = func(string, string, bool) (*config.Config, error) { return policy, nil }
+		world.assignment.FetchActionable = func(context.Context, string, int) ([]bv.TriageRecommendation, error) {
+			return []bv.TriageRecommendation{{ID: "bd-routed", Title: "Routed task", Status: "open", Priority: 1}}, nil
+		}
+		world.assignment.LoadStore = func(string) (*assignment.AssignmentStore, error) { return store, nil }
+		world.assignment.ClaimBead = func(_ context.Context, _ string, beadID, actor string) (bv.BeadClaimResult, error) {
+			world.record("claim:" + beadID)
+			return bv.BeadClaimResult{ID: beadID, Actor: actor, Status: "in_progress", ClaimedAt: time.Now().UTC()}, nil
+		}
+		world.assignment.GetBeadDetails = func(_ context.Context, _ string, beadID string) (*bv.BeadAssignmentDetails, error) {
+			return &bv.BeadAssignmentDetails{ID: beadID, Status: "open", Labels: []string{"fam:codex"}}, nil
+		}
+		world.assignment.GetBeadStatus = func(context.Context, string, string) (string, error) { return "open", nil }
+		world.assignment.NewIdempotencyKey = func() (string, error) { return "spawn-routing-key", nil }
+
+		opts := world.options(t)
+		opts.CCCount = 1
+		opts.AssignWork, opts.AssignStrategy = true, "top-n"
+		out, err := GetSpawn(t.Context(), opts, testSpawnConfig())
+		if err != nil || len(out.Assignments) != 1 {
+			t.Fatalf("routed=%t: GetSpawn output=%+v err=%v", routed, out, err)
+		}
+		got := out.Assignments[0]
+		if !routed {
+			if !got.Claimed || !got.PromptSent || len(world.deliveries) != 1 {
+				t.Fatalf("fixture premise: unrouted spawn should claim and deliver, got %+v deliveries=%d", got, len(world.deliveries))
+			}
+			continue
+		}
+		if got.Claimed || got.PromptSent || !strings.Contains(got.ClaimError, "label fam:codex requires agent type cod") {
+			t.Fatalf("misrouted spawn assignment = %+v", got)
+		}
+		for _, event := range world.events {
+			if strings.HasPrefix(event, "claim:") || strings.HasPrefix(event, "deliver:") {
+				t.Fatalf("misrouted spawn crossed a side-effect boundary: events=%v", world.events)
+			}
+		}
+		if row := store.Get("bd-routed"); row != nil {
+			t.Fatalf("misrouted spawn wrote a ledger row: %+v", row)
+		}
+	}
+}
+
 // Exercise the actual --robot-spawn assignment, dispatch, ledger, and replay
 // path. A planner-only test would miss a sparse match being reassigned to the
 // first agent or using the wrong agent's stagger slot during delivery.

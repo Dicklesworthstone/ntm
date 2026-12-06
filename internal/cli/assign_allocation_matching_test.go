@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/Dicklesworthstone/ntm/internal/assign"
+	"github.com/Dicklesworthstone/ntm/internal/assignment"
 	"github.com/Dicklesworthstone/ntm/internal/bv"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
@@ -83,6 +84,96 @@ func TestAssignRelaxFlagReachesBalancedPlanningAndJSON(t *testing.T) {
 	pressure = assign.AllocationPressure{Available: true, Level: "critical", AgentHeadroom: 0}
 	if got, _ := generateAssignmentsEnhancedWithPlan(t.Context(), agents, beads, opts, true); len(got) != 0 {
 		t.Fatalf("relaxation bypassed critical resource pressure: %+v", got)
+	}
+}
+
+// ntm#415: every `ntm assign` strategy reads the project's
+// `[assign] label_agent_types` policy and places each labelled bead only on a
+// pane of an allowed agent type. Each strategy first plans without routing;
+// each bead is then routed to the agent type it did not get, so the routed
+// plan can only match if the strategy applies the rule.
+func TestAssignPlanningRoutesLabelledBeadsForEveryStrategy(t *testing.T) {
+	previous := collectAssignAllocationPressure
+	collectAssignAllocationPressure = func(context.Context) assign.AllocationPressure {
+		return assign.AllocationPressure{Available: true, Level: "normal", AgentHeadroom: 2}
+	}
+	t.Cleanup(func() { collectAssignAllocationPressure = previous })
+
+	agents := []assignAgentInfo{
+		{pane: tmux.Pane{ID: "%41", Index: 1}, agentType: "claude", state: "idle", resourceHeadroom: 0.90},
+		{pane: tmux.Pane{ID: "%42", Index: 2}, agentType: "codex", state: "idle", resourceHeadroom: 0.90},
+	}
+	otherType := map[string]string{"%41": "cod", "%42": "cc"}
+	otherPane := map[string]string{"%41": "%42", "%42": "%41"}
+
+	for _, strategy := range []string{"balanced", "round-robin", "quality", "speed", "dependency"} {
+		t.Run(strategy, func(t *testing.T) {
+			projectDir := t.TempDir()
+			opts := &AssignCommandOptions{Strategy: strategy, ProjectDir: projectDir}
+			if err := bv.ConfigureProjectLabelAgentTypes(projectDir, nil); err != nil {
+				t.Fatal(err)
+			}
+			beads := []bv.BeadPreview{
+				{ID: "feature", Title: "Implement feature", Priority: "P0"},
+				{ID: "bug", Title: "Fix bug", Priority: "P1"},
+			}
+			baseline, _ := generateAssignmentsEnhancedWithPlan(t.Context(), agents, beads, opts, true)
+			if len(baseline) != 2 {
+				t.Fatalf("fixture premise: unrouted plan should place both beads, got %+v", baseline)
+			}
+			rules := make(map[string][]string)
+			want := make(map[string]string)
+			for _, item := range baseline {
+				rules["route:"+item.BeadID] = []string{otherType[item.PaneID]}
+				want[item.BeadID] = otherPane[item.PaneID]
+			}
+			for i := range beads {
+				beads[i].Labels = []string{"route:" + beads[i].ID}
+			}
+			if err := bv.ConfigureProjectLabelAgentTypes(projectDir, rules); err != nil {
+				t.Fatal(err)
+			}
+			items, _ := generateAssignmentsEnhancedWithPlan(t.Context(), agents, beads, opts, true)
+			got := make(map[string]string, len(items))
+			for _, item := range items {
+				got[item.BeadID] = item.PaneID
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("routed plan = %v, want %v (baseline %+v)", got, want, baseline)
+			}
+		})
+	}
+}
+
+// ntm#415: a bead whose routing labels match no available pane is reported
+// as skipped with reason no_matching_agent_type instead of being planned.
+func TestWithoutUnroutableBeadsReportsNoMatchingAgentType(t *testing.T) {
+	agents := []assignAgentInfo{
+		{pane: tmux.Pane{ID: "%41", Index: 1}, agentType: "claude", state: "idle"},
+		{pane: tmux.Pane{ID: "%42", Index: 2}, agentType: "codex", state: "idle"},
+	}
+	routing := assignment.NewLabelAgentTypes(map[string][]string{
+		"fam:neon": {"agy"}, "fam:sol": {"cc"}, "fam:codex": {"cod"},
+	})
+	beads := []bv.BeadPreview{
+		{ID: "plain", Title: "Plain"},
+		{ID: "sol", Title: "Sol", Labels: []string{"fam:sol"}},
+		{ID: "neon", Title: "Neon", Labels: []string{"fam:neon"}},
+		{ID: "conflict", Title: "Conflict", Labels: []string{"fam:sol", "fam:codex"}},
+	}
+	kept, skipped := withoutUnroutableBeads(beads, agents, routing)
+	if len(kept) != 2 || kept[0].ID != "plain" || kept[1].ID != "sol" {
+		t.Fatalf("kept = %+v, want plain and sol", kept)
+	}
+	want := []SkippedItem{
+		{BeadID: "neon", BeadTitle: "Neon", Reason: assign.SkipReasonNoMatchingAgentType, Detail: "label fam:neon requires agent type agy; no available pane has that agent type"},
+		{BeadID: "conflict", BeadTitle: "Conflict", Reason: assign.SkipReasonNoMatchingAgentType, Detail: "labels fam:codex, fam:sol allow no common agent type"},
+	}
+	if !reflect.DeepEqual(skipped, want) {
+		t.Fatalf("skipped = %+v, want %+v", skipped, want)
+	}
+	if kept, skipped := withoutUnroutableBeads(beads, agents, nil); len(kept) != len(beads) || len(skipped) != 0 {
+		t.Fatalf("without a policy kept=%d skipped=%+v, want every bead kept", len(kept), skipped)
 	}
 }
 

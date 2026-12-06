@@ -1426,6 +1426,80 @@ func TestAssignOperatorGatedLabelsConfigSurface(t *testing.T) {
 	}
 }
 
+// ntm#415: `[assign] label_agent_types` loads, reads back through
+// `ntm config get`, survives `ntm config show` as valid TOML, validates its
+// agent types, and merges per label with the project winning.
+func TestAssignLabelAgentTypesConfigSurface(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.toml")
+	content := "[assign]\nlabel_agent_types = { \"fam:neon\" = [\"agy\"], \"fam:sol\" = [\"claude\", \"cod\"] }\n"
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	want := map[string][]string{"fam:neon": {"agy"}, "fam:sol": {"claude", "cod"}}
+	if !reflect.DeepEqual(cfg.Assign.LabelAgentTypes, want) {
+		t.Fatalf("loaded label_agent_types = %#v, want %#v", cfg.Assign.LabelAgentTypes, want)
+	}
+	if err := ValidateAssignConfig(&cfg.Assign); err != nil {
+		t.Fatalf("valid label_agent_types rejected: %v", err)
+	}
+	got, err := GetValue(cfg, "assign.label_agent_types")
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("GetValue(assign.label_agent_types) = %#v, %v; want %#v", got, err, want)
+	}
+
+	var printed bytes.Buffer
+	if err := Print(cfg, &printed); err != nil {
+		t.Fatalf("Print: %v", err)
+	}
+	if !strings.Contains(printed.String(), `label_agent_types = { "fam:neon" = [ "agy" ], "fam:sol" = [ "claude", "cod" ] }`) {
+		t.Fatalf("printed config omitted label_agent_types:\n%s", printed.String())
+	}
+	reprinted := filepath.Join(dir, "printed.toml")
+	if err := os.WriteFile(reprinted, printed.Bytes(), 0o600); err != nil {
+		t.Fatalf("write printed config: %v", err)
+	}
+	reloaded, err := Load(reprinted)
+	if err != nil {
+		t.Fatalf("Load(printed config): %v", err)
+	}
+	if !reflect.DeepEqual(reloaded.Assign.LabelAgentTypes, want) {
+		t.Fatalf("printed label_agent_types reloaded as %#v, want %#v", reloaded.Assign.LabelAgentTypes, want)
+	}
+
+	for _, tc := range []struct {
+		name  string
+		rules map[string][]string
+		want  string
+	}{
+		{"unknown agent type", map[string][]string{"fam:neon": {"agy", "banana"}}, `unknown agent type "banana"`},
+		{"user is not an agent type", map[string][]string{"fam:neon": {"user"}}, `unknown agent type "user"`},
+		{"empty list", map[string][]string{"fam:neon": {}}, `label "fam:neon" must list at least one agent type`},
+		{"blank label", map[string][]string{"  ": {"cc"}}, "label must not be blank"},
+	} {
+		err := ValidateAssignConfig(&AssignConfig{LabelAgentTypes: tc.rules})
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: ValidateAssignConfig error = %v, want it to contain %q", tc.name, err, tc.want)
+		}
+	}
+
+	global := Default()
+	global.Assign.LabelAgentTypes = map[string][]string{"Fam:Neon": {"cc"}, "fam:global": {"cod"}}
+	project := &ProjectConfig{Assign: ProjectAssign{LabelAgentTypes: map[string][]string{"fam:neon": {"agy"}}}}
+	merged := MergeConfig(global, project, t.TempDir())
+	wantMerged := map[string][]string{"fam:neon": {"agy"}, "fam:global": {"cod"}}
+	if !reflect.DeepEqual(merged.Assign.LabelAgentTypes, wantMerged) {
+		t.Fatalf("merged label_agent_types = %#v, want %#v", merged.Assign.LabelAgentTypes, wantMerged)
+	}
+	if !reflect.DeepEqual(project.Assign.LabelAgentTypes, map[string][]string{"fam:neon": {"agy"}}) {
+		t.Fatalf("merge modified the project rules: %#v", project.Assign.LabelAgentTypes)
+	}
+}
+
 func TestPersistTOMLKeysPreservesStructuredConfig(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.toml")

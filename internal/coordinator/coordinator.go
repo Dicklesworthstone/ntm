@@ -49,6 +49,9 @@ type SessionCoordinator struct {
 	releaseWorkItemClaimFn      func(context.Context, string, string, string) (bool, error)
 	allPanesForRecoveryFn       func(context.Context) (map[string][]tmux.Pane, error)
 	operatorGatedLabels         []string
+	// labelAgentTypes is the `[assign] label_agent_types` routing policy,
+	// captured with the operator gates at construction (ntm#415).
+	labelAgentTypes assignmentstore.LabelAgentTypes
 
 	// dispatchDeliveryProbeFn is the test seam for the mailbox probe that
 	// decides whether a stranded dispatch actually landed (ntm#304). Nil uses
@@ -251,6 +254,7 @@ func New(session, projectKey string, mailClient *agentmail.Client, agentName str
 		projectKey:          projectKey,
 		mailClient:          mailClient,
 		operatorGatedLabels: append([]string(nil), bv.OperatorGatedLabelsForProject(projectKey)...),
+		labelAgentTypes:     bv.LabelAgentTypesForProject(projectKey),
 		agents:              make(map[string]*AgentState),
 		config:              DefaultCoordinatorConfig(),
 		events:              make(chan CoordinatorEvent, 100),

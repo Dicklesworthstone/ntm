@@ -217,6 +217,38 @@ func TestDomainPlannerScoringAndLegacyStrategies(t *testing.T) {
 	}
 }
 
+// ntm#415: every legacy strategy honours `[assign] label_agent_types`. The
+// routed bead would land on the claude pane under each strategy without the
+// rule (asserted first), so each strategy's filter is exercised.
+func TestLegacyStrategiesHonourLabelAgentTypeRouting(t *testing.T) {
+	t.Parallel()
+
+	claude := LegacyPlanAgent{Pane: tmux.Pane{ID: "%1", Index: 1}, AgentType: "claude", AgentName: "GreenLake"}
+	codex := LegacyPlanAgent{Pane: tmux.Pane{ID: "%2", Index: 2}, AgentType: "codex", AgentName: "BluePeak"}
+	routing := assignment.NewLabelAgentTypes(map[string][]string{"fam:codex": {"cod"}})
+	routed := LegacyPlanBead{ID: "bd-routed", Title: "Refactor auth layer", Priority: "P0", RequiredAgentTypes: routing.Requirement([]string{"fam:codex"})}
+	plain := LegacyPlanBead{ID: "bd-plain", Title: "Refactor billing layer", Priority: "P1"}
+	unrouted := routed
+	unrouted.RequiredAgentTypes = assignment.AgentTypeRequirement{}
+
+	for _, strategy := range []string{"round-robin", "quality", "speed", "dependency", "balanced"} {
+		t.Run(strategy, func(t *testing.T) {
+			opts := LegacyPlanOptions{Strategy: strategy, AssignedAt: "2026-12-05T00:00:00Z"}
+			baseline := PlanLegacyStrategy([]LegacyPlanAgent{claude, codex}, []LegacyPlanBead{unrouted}, opts)
+			if len(baseline) != 1 || baseline[0].PaneID != "%1" {
+				t.Fatalf("fixture premise: unrouted bead should take the claude pane, got %+v", baseline)
+			}
+			got := PlanLegacyStrategy([]LegacyPlanAgent{claude, codex}, []LegacyPlanBead{routed, plain}, opts)
+			if len(got) != 2 || got[0].BeadID != "bd-routed" || got[0].PaneID != "%2" || got[1].BeadID != "bd-plain" || got[1].PaneID != "%1" {
+				t.Fatalf("routed plan = %+v, want bd-routed on %%2 and bd-plain on %%1", got)
+			}
+			if onlyClaude := PlanLegacyStrategy([]LegacyPlanAgent{claude}, []LegacyPlanBead{routed}, opts); len(onlyClaude) != 0 {
+				t.Fatalf("routed bead placed on a claude-only pool: %+v", onlyClaude)
+			}
+		})
+	}
+}
+
 func TestDomainAtomicReservationPortAndReleaseReceipt(t *testing.T) {
 	t.Parallel()
 

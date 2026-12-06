@@ -18,6 +18,9 @@ type LegacyPlanBead struct {
 	ID       string
 	Title    string
 	Priority string
+	// RequiredAgentTypes is the `[assign] label_agent_types` requirement
+	// (ntm#415). Every strategy skips panes it does not allow.
+	RequiredAgentTypes assignment.AgentTypeRequirement
 }
 
 // LegacyPlanAgent is the normalized pane candidate for legacy strategy planning.
@@ -377,11 +380,28 @@ func PlanLegacyStrategy(agents []LegacyPlanAgent, beads []LegacyPlanBead, opts L
 
 	switch strings.ToLower(opts.Strategy) {
 	case "round-robin":
-		for i, bead := range beads {
+		// The cursor advances past each pane that receives a bead, so without
+		// routing labels this is exactly bead i -> pane i mod n. A routed bead
+		// takes the next pane its labels allow, and gets none if no pane does.
+		next := 0
+		for _, bead := range beads {
 			if len(agents) == 0 {
 				break
 			}
-			ag := agents[i%len(agents)]
+			chosen := -1
+			for offset := range len(agents) {
+				index := (next + offset) % len(agents)
+				if bead.RequiredAgentTypes.Allows(tmux.AgentType(agents[index].AgentType)) {
+					chosen = index
+					break
+				}
+			}
+			if chosen < 0 {
+				continue
+			}
+			next = chosen + 1
+			slot := len(items) + 1
+			ag := agents[chosen]
 			items = append(items, LegacyPlanItem{
 				BeadID:     bead.ID,
 				BeadTitle:  bead.Title,
@@ -393,7 +413,7 @@ func PlanLegacyStrategy(agents []LegacyPlanAgent, beads []LegacyPlanBead, opts L
 				Status:     defaultStatus,
 				AssignedAt: assignedAt,
 				Score:      1.0,
-				Reasoning:  fmt.Sprintf("round-robin slot %d → agent %d", i+1, i%len(agents)),
+				Reasoning:  fmt.Sprintf("round-robin slot %d → agent %d", slot, chosen),
 			})
 		}
 
@@ -404,7 +424,7 @@ func PlanLegacyStrategy(agents []LegacyPlanAgent, beads []LegacyPlanBead, opts L
 			var bestScore float64
 
 			for i := range agents {
-				if usedAgents[agents[i].Pane.Ref().StableKey()] {
+				if usedAgents[agents[i].Pane.Ref().StableKey()] || !bead.RequiredAgentTypes.Allows(tmux.AgentType(agents[i].AgentType)) {
 					continue
 				}
 				score := GetAgentScoreByString(agents[i].AgentType, string(InferTaskType(bead.Title)))
@@ -436,7 +456,7 @@ func PlanLegacyStrategy(agents []LegacyPlanAgent, beads []LegacyPlanBead, opts L
 		usedAgents := make(map[string]bool)
 		for _, bead := range beads {
 			for i := range agents {
-				if usedAgents[agents[i].Pane.Ref().StableKey()] {
+				if usedAgents[agents[i].Pane.Ref().StableKey()] || !bead.RequiredAgentTypes.Allows(tmux.AgentType(agents[i].AgentType)) {
 					continue
 				}
 				score := CalculateMatchConfidence(agents[i].AgentType, bead.Title, bead.Priority, "speed")
@@ -465,7 +485,7 @@ func PlanLegacyStrategy(agents []LegacyPlanAgent, beads []LegacyPlanBead, opts L
 			var bestScore float64
 
 			for i := range agents {
-				if usedAgents[agents[i].Pane.Ref().StableKey()] {
+				if usedAgents[agents[i].Pane.Ref().StableKey()] || !bead.RequiredAgentTypes.Allows(tmux.AgentType(agents[i].AgentType)) {
 					continue
 				}
 				score := CalculateMatchConfidence(agents[i].AgentType, bead.Title, bead.Priority, "dependency")
@@ -510,6 +530,9 @@ func PlanLegacyStrategy(agents []LegacyPlanAgent, beads []LegacyPlanBead, opts L
 			var leastRecentTime time.Time
 
 			for i := range agents {
+				if !bead.RequiredAgentTypes.Allows(tmux.AgentType(agents[i].AgentType)) {
+					continue
+				}
 				paneKey := agents[i].Pane.Ref().StableKey()
 				count := agentAssignCounts[paneKey]
 				score := CalculateMatchConfidence(agents[i].AgentType, bead.Title, bead.Priority, "balanced")

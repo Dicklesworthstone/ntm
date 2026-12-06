@@ -1830,6 +1830,52 @@ func OperatorGatedLabels() []string {
 	return labels
 }
 
+var (
+	labelAgentTypesMu sync.RWMutex
+	labelAgentTypes   assignmentstore.LabelAgentTypes
+	// projectLabelAgentTypes isolates `[assign] label_agent_types` by the
+	// authoritative Beads workspace, exactly like projectOperatorGatedLabels.
+	projectLabelAgentTypes sync.Map // map[string]assignmentstore.LabelAgentTypes
+)
+
+// ConfigureLabelAgentTypes installs the process-wide label -> agent type
+// routing policy (`[assign] label_agent_types`, ntm#415). Like the operator
+// gate it is part of the assignment authorization boundary: every planner and
+// every dispatch path reads the same policy.
+func ConfigureLabelAgentTypes(raw map[string][]string) {
+	policy := assignmentstore.NewLabelAgentTypes(raw)
+	labelAgentTypesMu.Lock()
+	labelAgentTypes = policy
+	labelAgentTypesMu.Unlock()
+}
+
+// ConfigureProjectLabelAgentTypes installs the routing policy for one
+// authoritative project. The stored policy is never mutated after publication.
+func ConfigureProjectLabelAgentTypes(projectDir string, raw map[string][]string) error {
+	key, err := operatorGateProjectKey(projectDir)
+	if err != nil {
+		return err
+	}
+	projectLabelAgentTypes.Store(key, assignmentstore.NewLabelAgentTypes(raw))
+	return nil
+}
+
+// LabelAgentTypesForProject returns the routing policy registered for one
+// authoritative project, falling back to the process policy when the project
+// has not registered a strict snapshot. Callers must not mutate the result.
+func LabelAgentTypesForProject(projectDir string) assignmentstore.LabelAgentTypes {
+	if key, err := operatorGateProjectKey(projectDir); err == nil {
+		if stored, ok := projectLabelAgentTypes.Load(key); ok {
+			if policy, valid := stored.(assignmentstore.LabelAgentTypes); valid {
+				return policy
+			}
+		}
+	}
+	labelAgentTypesMu.RLock()
+	defer labelAgentTypesMu.RUnlock()
+	return labelAgentTypes
+}
+
 // AssignmentEligibilityError reports the exact tracker preconditions that
 // rejected an automated assignment at the claim transaction boundary.
 type AssignmentEligibilityError struct {
@@ -1842,6 +1888,10 @@ type AssignmentEligibilityError struct {
 	Ephemeral          bool
 	Template           bool
 	Wisp               bool
+	// AgentType and AgentTypeRequirement are set when the bead's labels route
+	// it away from the target pane's agent type (`[assign] label_agent_types`).
+	AgentType            string
+	AgentTypeRequirement assignmentstore.AgentTypeRequirement
 }
 
 func (e *AssignmentEligibilityError) Error() string {
@@ -1872,6 +1922,13 @@ func (e *AssignmentEligibilityError) Error() string {
 	}
 	if e.Wisp {
 		reasons = append(reasons, "work is a wisp")
+	}
+	if e.AgentTypeRequirement.Constrained() {
+		agentType := strings.TrimSpace(e.AgentType)
+		if agentType == "" {
+			agentType = "unknown"
+		}
+		reasons = append(reasons, fmt.Sprintf("target agent type %s is not allowed: %s", agentType, e.AgentTypeRequirement.Reason()))
 	}
 	if len(reasons) == 0 {
 		reasons = append(reasons, "assignment eligibility changed")
@@ -3177,6 +3234,11 @@ type BeadAssignmentAuthorization struct {
 	AllowOwnedOpen            bool
 	AllowUnassignedInProgress bool
 	AllowOwnedInProgress      bool
+	// AgentType is the target pane's agent type. With a non-empty
+	// LabelAgentTypes policy, the live labels must allow it (ntm#415); a blank
+	// agent type never satisfies a label that routes the bead.
+	AgentType       string
+	LabelAgentTypes assignmentstore.LabelAgentTypes
 }
 
 // ValidateBeadAssignmentAuthorizationWithOperatorGatedLabels validates against
@@ -3234,12 +3296,17 @@ func validateBeadAssignmentAuthorization(details *BeadAssignmentDetails, authori
 	sort.Strings(operatorLabels)
 	deferred := details.DeferUntil != nil && details.DeferUntil.After(time.Now().UTC())
 	wisp := details.Wisp || strings.Contains(strings.ToLower(liveID), "-wisp-")
-	if len(blockers) > 0 || len(operatorLabels) > 0 || deferred || details.Pinned || details.Ephemeral || details.Template || wisp {
+	var misrouted assignmentstore.AgentTypeRequirement
+	if routing := authorization.LabelAgentTypes.Requirement(details.Labels); !routing.Allows(assignmentstore.CanonicalRoutingAgentType(authorization.AgentType)) {
+		misrouted = routing
+	}
+	if len(blockers) > 0 || len(operatorLabels) > 0 || deferred || details.Pinned || details.Ephemeral || details.Template || wisp || misrouted.Constrained() {
 		return &AssignmentEligibilityError{
 			BeadID: liveID, Status: details.Status,
 			UnresolvedBlockers: blockers, OperatorLabels: operatorLabels,
 			Deferred: deferred, Pinned: details.Pinned, Ephemeral: details.Ephemeral,
 			Template: details.Template, Wisp: wisp,
+			AgentType: authorization.AgentType, AgentTypeRequirement: misrouted,
 		}
 	}
 

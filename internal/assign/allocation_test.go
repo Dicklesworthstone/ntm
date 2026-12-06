@@ -5,6 +5,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/Dicklesworthstone/ntm/internal/assignment"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
 
@@ -346,4 +347,63 @@ func allocationTestEqual[T comparable](left, right T) bool {
 
 func allocationTestNotEqual[T comparable](left, right T) bool {
 	return !allocationTestEqual(left, right)
+}
+
+// ntm#415: `[assign] label_agent_types` is a hard requirement. The planner
+// must route a labelled bead to an allowed agent type even when another idle
+// pane scores higher, must not lift the rule under --relax, and must name it.
+func TestPlanAllocationsEnforcesLabelAgentTypeRouting(t *testing.T) {
+	routing := assignment.NewLabelAgentTypes(map[string][]string{"fam:claude": {"claude"}})
+	// A bug fix scores higher on codex than on claude in the default matrix,
+	// so without the rule the planner would pick the codex pane.
+	bead := AllocationReadyBead{
+		ID: "routed", Title: "Fix crash in parser", TaskType: TaskBug, Priority: 1,
+		Labels:             []string{"fam:claude"},
+		RequiredAgentTypes: routing.Requirement([]string{"fam:claude"}),
+	}
+	codex := AllocationAgent{ID: "cod-1", Session: "proj", PaneIndex: 0, AgentType: tmux.AgentCodex, Idle: true, ResourceHeadroom: 0.9}
+	claude := AllocationAgent{ID: "cc-2", Session: "proj", PaneIndex: 1, AgentType: tmux.AgentClaude, Idle: true, ResourceHeadroom: 0.9}
+	pressure := AllocationPressure{Available: true, Level: "normal", AgentHeadroom: 4}
+
+	unrouted := bead
+	unrouted.RequiredAgentTypes = assignment.AgentTypeRequirement{}
+	baseline := PlanAllocations(AllocationInput{BVAvailable: true, Pressure: pressure, ReadyBeads: []AllocationReadyBead{unrouted}, Agents: []AllocationAgent{codex, claude}})
+	if len(baseline.Recommendations) != 1 || baseline.Recommendations[0].AgentID != "cod-1" {
+		t.Fatalf("fixture premise: unrouted bug fix should prefer codex, got %+v", baseline.Recommendations)
+	}
+
+	plan := PlanAllocations(AllocationInput{BVAvailable: true, Pressure: pressure, ReadyBeads: []AllocationReadyBead{bead}, Agents: []AllocationAgent{codex, claude}})
+	if len(plan.Recommendations) != 1 || plan.Recommendations[0].AgentID != "cc-2" {
+		t.Fatalf("routed bead recommendations = %+v, want only cc-2", plan.Recommendations)
+	}
+	for _, alternative := range plan.Recommendations[0].Alternatives {
+		if alternative.AgentID == "cod-1" {
+			t.Fatalf("disallowed codex pane offered as an alternative: %+v", alternative)
+		}
+	}
+	var rejected bool
+	for _, row := range plan.Logs {
+		if row.AgentID == "cod-1" && row.Decision == AllocationDecisionReject && reflect.DeepEqual(row.ReasonCodes, []AllocationReasonCode{AllocationReasonAgentTypeRequired}) {
+			rejected = true
+		}
+	}
+	if !rejected {
+		t.Fatalf("plan logs did not reject codex with %q: %+v", AllocationReasonAgentTypeRequired, plan.Logs)
+	}
+
+	for _, relax := range []bool{false, true} {
+		onlyCodex := PlanAllocations(AllocationInput{BVAvailable: true, Relax: relax, Pressure: pressure, ReadyBeads: []AllocationReadyBead{bead}, Agents: []AllocationAgent{codex}})
+		if len(onlyCodex.Recommendations) != 0 || !reflect.DeepEqual(onlyCodex.UnassignedBeads, []string{"routed"}) {
+			t.Fatalf("relax=%v: routed bead placed on a codex-only pool: %+v unassigned=%v", relax, onlyCodex.Recommendations, onlyCodex.UnassignedBeads)
+		}
+	}
+
+	conflicting := bead
+	conflicting.RequiredAgentTypes = assignment.NewLabelAgentTypes(map[string][]string{
+		"fam:claude": {"cc"}, "fam:codex": {"cod"},
+	}).Requirement([]string{"fam:claude", "fam:codex"})
+	none := PlanAllocations(AllocationInput{BVAvailable: true, Relax: true, Pressure: pressure, ReadyBeads: []AllocationReadyBead{conflicting}, Agents: []AllocationAgent{codex, claude}})
+	if len(none.Recommendations) != 0 {
+		t.Fatalf("bead with disjoint routing labels was placed: %+v", none.Recommendations)
+	}
 }

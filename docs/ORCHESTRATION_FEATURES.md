@@ -1263,6 +1263,38 @@ operator_gated_labels = ["security-review", "legal-approval"]
 
 Project `.ntm/config.toml` values add to global values and cannot remove a gate.
 
+Labels can also route a bead to particular agent types:
+
+```toml
+[assign]
+label_agent_types = { "fam:neon" = ["agy"], "fam:sol" = ["cc", "cod"] }
+```
+
+- A bead carrying a mapped label is assigned only to a pane whose agent type is
+  listed; several mapped labels on one bead must all be satisfied. Unmapped
+  labels change nothing. Labels match case-insensitively; agent types accept
+  aliases (`claude` = `cc`, `codex` = `cod`) and registered agent plugins.
+- A project entry replaces the global entry for the same label; other global
+  entries stay in force.
+- The balanced planner rejects a disallowed pane with reason code
+  `agent_type_required`, and `--relax` does not lift it. The round-robin,
+  quality, speed, and dependency strategies skip disallowed panes, as do
+  `coordinator run`, `--robot-bulk-assign`, and every `--robot-assign` /
+  `ntm send --distribute` strategy.
+- The live check before every claim re-reads the bead's labels. Paths that
+  pair work with a fixed pane (`ntm assign --pane`, rebalance, retry,
+  `--robot-spawn --spawn-assign-work`, `--robot-restart-pane --restart-bead`)
+  are refused there before any claim, reservation, or prompt.
+- In `ntm assign` dry-run and JSON output, a bead that no available pane may
+  take appears in `skipped` with reason `no_matching_agent_type` and a `detail`
+  such as `label fam:neon requires agent type agy; no available pane has that
+  agent type`. Labels that map to disjoint agent-type sets report
+  `labels a, b allow no common agent type`. `--robot-assign` lists such a
+  bead under `unassignable_beads` with the reason
+  `no_matching_agent_type: <detail>`.
+- `ntm config validate` rejects an unknown agent type, an empty list, and a
+  blank label in the global or project config.
+
 ### Historical Proposal: Soft-Claim Files
 
 Automated `ntm assign` does not use a `.ntm/claims/` delay-and-check protocol;

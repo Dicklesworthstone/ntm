@@ -422,6 +422,13 @@ func ValidateProjectConfig(path string, result *ValidationResult, fix bool) {
 	ntmDir := filepath.Dir(path)
 	projectDir := filepath.Dir(ntmDir)
 
+	if err := config.ValidateLabelAgentTypes(cfg.Assign.LabelAgentTypes); err != nil {
+		result.Errors = append(result.Errors, ValidationIssue{
+			Field:   "assign.label_agent_types",
+			Message: err.Error(),
+		})
+	}
+
 	if cfg.Palette.File != "" {
 		palettePath, err := config.ResolveProjectPalettePath(projectDir, cfg)
 		if err != nil {

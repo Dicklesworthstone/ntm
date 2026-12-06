@@ -74,6 +74,7 @@ type BulkAssignOptions struct {
 	Deps                *BulkAssignDependencies
 	projectDir          string
 	operatorGatedLabels []string
+	labelAgentTypes     assignment.LabelAgentTypes
 }
 
 // BulkAssignDependencies allows tests to stub external interactions.
@@ -220,6 +221,11 @@ type bulkBead struct {
 	Status        string
 	UpdatedAt     time.Time
 	Source        bulkBeadSource
+	// Labels and RequiredAgentTypes route the bead to agent types under
+	// `[assign] label_agent_types` (ntm#415). Stale beads carry no plan
+	// labels; the live pre-claim check still applies routing to them.
+	Labels             []string
+	RequiredAgentTypes assignment.AgentTypeRequirement
 }
 
 type bulkPane struct {
@@ -333,6 +339,7 @@ func GetBulkAssign(ctx context.Context, opts BulkAssignOptions) (*BulkAssignOutp
 		opts.DefaultTemplate = effectiveConfig.Assign.PromptTemplate
 		opts.DefaultTemplatePath = effectiveConfig.Assign.PromptTemplateFile
 		opts.operatorGatedLabels = append([]string(nil), effectiveConfig.Assign.OperatorGatedLabels...)
+		opts.labelAgentTypes = assignment.NewLabelAgentTypes(effectiveConfig.Assign.LabelAgentTypes)
 		workSourcePolicy = effectiveConfig.Assign.WorkSource.Policy()
 	}
 	err = bv.ConfigureProjectOperatorGatedLabels(opts.projectDir, opts.operatorGatedLabels)
@@ -1006,6 +1013,9 @@ func planBulkAssignFromBV(opts BulkAssignOptions, deps BulkAssignDependencies, p
 	recovery, remainingPanes := planRecoverableStaleAssignments(opts, panes, inProgress, recoveryStore)
 	candidates := buildBulkAssignCandidates(triage, inProgress)
 	beads := selectBulkAssignBeads(opts.Strategy, candidates)
+	for i := range beads {
+		beads[i].RequiredAgentTypes = opts.labelAgentTypes.Requirement(beads[i].Labels)
+	}
 	planned := allocateBulkAssignBeads(remainingPanes, beads)
 	planned.Assignments = append(recovery.Assignments, planned.Assignments...)
 	planned.UnassignedBeads = append(recovery.UnassignedBeads, planned.UnassignedBeads...)
@@ -1360,6 +1370,12 @@ func buildBulkAssignCandidates(triage *bv.TriageResponse, inProgress []bv.BeadIn
 		}
 	}
 	if triage != nil {
+		// Blockers carry no labels of their own; the assignable triage pairs
+		// each one with its actionable recommendation, which does.
+		labelsByID := make(map[string][]string, len(triage.Triage.Recommendations))
+		for _, rec := range triage.Triage.Recommendations {
+			labelsByID[strings.TrimSpace(rec.ID)] = rec.Labels
+		}
 		for _, blocker := range triage.Triage.BlockersToClear {
 			if _, changed := inProgressIDs[strings.TrimSpace(blocker.ID)]; changed {
 				continue
@@ -1372,6 +1388,7 @@ func buildBulkAssignCandidates(triage *bv.TriageResponse, inProgress []bv.BeadIn
 				Title:         blocker.Title,
 				UnblocksCount: blocker.UnblocksCount,
 				Source:        bulkSourceImpact,
+				Labels:        append([]string(nil), labelsByID[strings.TrimSpace(blocker.ID)]...),
 			})
 		}
 
@@ -1390,6 +1407,7 @@ func buildBulkAssignCandidates(triage *bv.TriageResponse, inProgress []bv.BeadIn
 				Status:        strings.ToLower(rec.Status),
 				UnblocksCount: len(rec.UnblocksIDs),
 				Source:        bulkSourceReady,
+				Labels:        append([]string(nil), rec.Labels...),
 			})
 		}
 	}
@@ -1547,14 +1565,25 @@ func allocateBulkAssignBeads(panes []bulkPane, beads []bulkBead) bulkAssignPlan 
 		return plan
 	}
 
-	limit := len(panes)
-	if len(beads) < limit {
-		limit = len(beads)
-	}
-
-	for i := 0; i < limit; i++ {
-		pane := panes[i]
-		bead := beads[i]
+	// Beads take panes in order, each the first free pane its routing labels
+	// allow (ntm#415). Without routing labels this pairs bead i with pane i.
+	used := make([]bool, len(panes))
+	free := len(panes)
+	for _, bead := range beads {
+		chosen := -1
+		for index := 0; free > 0 && index < len(panes); index++ {
+			if !used[index] && bead.RequiredAgentTypes.Allows(tmux.AgentType(panes[index].AgentType)) {
+				chosen = index
+				break
+			}
+		}
+		if chosen < 0 {
+			plan.UnassignedBeads = append(plan.UnassignedBeads, bead.ID)
+			continue
+		}
+		used[chosen] = true
+		free--
+		pane := panes[chosen]
 		assignment := BulkAssignAssignment{
 			Pane:           pane.Ref.Canonical(multiWindow),
 			PaneID:         pane.Ref.ID,
@@ -1572,15 +1601,9 @@ func allocateBulkAssignBeads(panes []bulkPane, beads []bulkBead) bulkAssignPlan 
 		plan.assigned++
 	}
 
-	if len(beads) > limit {
-		for i := limit; i < len(beads); i++ {
-			plan.UnassignedBeads = append(plan.UnassignedBeads, beads[i].ID)
-		}
-	}
-
-	if len(panes) > limit {
-		for i := limit; i < len(panes); i++ {
-			plan.UnassignedPanes = append(plan.UnassignedPanes, panes[i].Ref.Canonical(multiWindow))
+	for index, pane := range panes {
+		if !used[index] {
+			plan.UnassignedPanes = append(plan.UnassignedPanes, pane.Ref.Canonical(multiWindow))
 		}
 	}
 
@@ -1777,7 +1800,7 @@ func applyBulkAssignPlan(ctx context.Context, opts BulkAssignOptions, deps BulkA
 		return
 	}
 
-	runtime, runtimeErr := newBulkAtomicRuntime(ctx, deps, output.Session, opts.projectDir, opts.operatorGatedLabels, opts.PromptContext)
+	runtime, runtimeErr := newBulkAtomicRuntime(ctx, deps, output.Session, opts.projectDir, opts.operatorGatedLabels, opts.labelAgentTypes, opts.PromptContext)
 	if runtimeErr != nil {
 		for i := range plan.Assignments {
 			if plan.Assignments[i].Status != "planned" {
@@ -2302,6 +2325,7 @@ type bulkAtomicRuntime struct {
 	deps                BulkAssignDependencies
 	workDir             string
 	operatorGatedLabels []string
+	labelAgentTypes     assignment.LabelAgentTypes
 	promptContext       PromptContextOptions
 	newKey              func() (string, error)
 	observeMu           sync.Mutex
@@ -2319,7 +2343,7 @@ func (r *bulkAtomicRuntime) observeSession(ctx context.Context, session string) 
 	return r.observation, r.observeErr
 }
 
-func newBulkAtomicRuntime(ctx context.Context, deps BulkAssignDependencies, session, workDir string, operatorGatedLabels []string, promptContext PromptContextOptions) (*bulkAtomicRuntime, error) {
+func newBulkAtomicRuntime(ctx context.Context, deps BulkAssignDependencies, session, workDir string, operatorGatedLabels []string, labelAgentTypes assignment.LabelAgentTypes, promptContext PromptContextOptions) (*bulkAtomicRuntime, error) {
 	if strings.TrimSpace(workDir) == "" {
 		var err error
 		workDir, err = deps.ResolveProject(ctx, session, nil)
@@ -2352,8 +2376,8 @@ func newBulkAtomicRuntime(ctx context.Context, deps BulkAssignDependencies, sess
 	)
 	return &bulkAtomicRuntime{
 		store: store, claimPort: claimPort, dispatchPort: dispatchPort,
-		deps: deps, workDir: workDir, operatorGatedLabels: capturedLabels, promptContext: promptContext,
-		newKey: deps.NewIdempotencyKey,
+		deps: deps, workDir: workDir, operatorGatedLabels: capturedLabels, labelAgentTypes: labelAgentTypes,
+		promptContext: promptContext, newKey: deps.NewIdempotencyKey,
 	}, nil
 }
 
@@ -2557,9 +2581,9 @@ func (r *bulkAtomicRuntime) execute(ctx context.Context, session string, output 
 		failBulkAssignment(output, errors.New("bulk assignment exact eligibility reader is unavailable"), ErrCodeInternalError)
 		return
 	}
-	eligibilityPort := newRobotAtomicEligibilityAuthorizationPort(r.workDir, r.operatorGatedLabels, r.deps.GetBeadAssignmentDetails)
+	eligibilityPort := newRobotAtomicEligibilityAuthorizationPort(r.workDir, r.operatorGatedLabels, r.labelAgentTypes, r.deps.GetBeadAssignmentDetails)
 	if output.stale {
-		eligibilityPort = newRobotAtomicStaleEligibilityAuthorizationPort(r.workDir, r.operatorGatedLabels, r.deps.GetBeadAssignmentDetails)
+		eligibilityPort = newRobotAtomicStaleEligibilityAuthorizationPort(r.workDir, r.operatorGatedLabels, r.labelAgentTypes, r.deps.GetBeadAssignmentDetails)
 	}
 	coordinator = coordinator.WithAssignmentEligibilityAuthorizationPort(eligibilityPort)
 	result, executeErr := coordinator.Execute(ctx, assignment.AtomicRequest{
@@ -2689,6 +2713,7 @@ func newRobotAtomicClaimPort(workDir string, claim func(context.Context, string,
 func newRobotAtomicEligibilityAuthorizationPort(
 	workDir string,
 	operatorGatedLabels []string,
+	labelAgentTypes assignment.LabelAgentTypes,
 	readDetails func(context.Context, string, string) (*bv.BeadAssignmentDetails, error),
 ) assignment.AssignmentEligibilityAuthorizationPort {
 	capturedLabels := append([]string(nil), operatorGatedLabels...)
@@ -2705,6 +2730,8 @@ func newRobotAtomicEligibilityAuthorizationPort(
 			AllowUnassignedOpen:  request.AllowUnassignedOpen,
 			AllowOwnedOpen:       request.AllowOwnedOpen,
 			AllowOwnedInProgress: request.AllowOwnedInProgress,
+			AgentType:            request.AgentType,
+			LabelAgentTypes:      labelAgentTypes,
 		}, capturedLabels)
 		if errors.Is(err, bv.ErrBeadAssignmentIneligible) {
 			return fmt.Errorf("%w: %v", assignment.ErrClaimIneligible, err)
@@ -2716,6 +2743,7 @@ func newRobotAtomicEligibilityAuthorizationPort(
 func newRobotAtomicStaleEligibilityAuthorizationPort(
 	workDir string,
 	operatorGatedLabels []string,
+	labelAgentTypes assignment.LabelAgentTypes,
 	readDetails func(context.Context, string, string) (*bv.BeadAssignmentDetails, error),
 ) assignment.AssignmentEligibilityAuthorizationPort {
 	capturedLabels := append([]string(nil), operatorGatedLabels...)
@@ -2731,6 +2759,8 @@ func newRobotAtomicStaleEligibilityAuthorizationPort(
 			BeadID: request.BeadID, ExpectedAssignee: request.ClaimActor,
 			AllowUnassignedInProgress: true,
 			AllowOwnedInProgress:      request.AllowOwnedInProgress,
+			AgentType:                 request.AgentType,
+			LabelAgentTypes:           labelAgentTypes,
 		}, capturedLabels)
 		if errors.Is(err, bv.ErrBeadAssignmentIneligible) {
 			return fmt.Errorf("%w: %v", assignment.ErrClaimIneligible, err)

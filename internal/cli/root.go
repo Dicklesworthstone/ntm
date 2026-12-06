@@ -888,6 +888,9 @@ Shell Integration:
 				// automated assignment surface honors project-specific gating
 				// labels (#223).
 				bv.ConfigureOperatorGatedLabels(cfg.Assign.OperatorGatedLabels)
+				// ...the label -> agent type routing every planner and
+				// dispatch path applies (ntm#415)...
+				bv.ConfigureLabelAgentTypes(cfg.Assign.LabelAgentTypes)
 				// ...and the [assign.work_source] policy dispatch and work
 				// snapshots apply (GH #283).
 				bv.ConfigureWorkSourcePolicy(cfg.Assign.WorkSource.Policy())

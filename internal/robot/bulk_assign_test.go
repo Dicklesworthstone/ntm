@@ -577,6 +577,44 @@ func TestBulkAssignExactCounts(t *testing.T) {
 	}
 }
 
+// ntm#415: `--robot-bulk-assign` plans labelled beads only onto panes of an
+// allowed agent type and leaves a bead with no such pane unassigned.
+func TestBulkAssignPlanHonoursLabelAgentTypes(t *testing.T) {
+	t.Parallel()
+	recs := []bv.TriageRecommendation{
+		{ID: "bd-routed", Title: "Routed", Status: "open", Priority: 0, Labels: []string{"Fam:Codex"}},
+		{ID: "bd-a", Title: "Plain A", Status: "open", Priority: 1},
+		{ID: "bd-b", Title: "Plain B", Status: "open", Priority: 2},
+		{ID: "bd-conflict", Title: "Conflicting", Status: "open", Priority: 3, Labels: []string{"fam:codex", "fam:claude"}},
+	}
+	panes := mockPanes("proj", []int{1, 2, 3, 4})
+	panes[1].AgentType = "cod"
+	placement := func(plan bulkAssignPlan) map[string]string {
+		got := make(map[string]string, len(plan.Assignments))
+		for _, a := range plan.Assignments {
+			got[a.Bead] = a.PaneID
+		}
+		return got
+	}
+
+	unrouted := placement(planBulkAssignFromBV(BulkAssignOptions{Strategy: "ready"}, BulkAssignDependencies{}, panes, mockTriage(recs, nil), nil))
+	if unrouted["bd-routed"] != "%1" || unrouted["bd-conflict"] != "%4" {
+		t.Fatalf("fixture premise: without routing bd-routed takes %%1 and bd-conflict %%4, got %v", unrouted)
+	}
+
+	opts := BulkAssignOptions{Strategy: "ready", labelAgentTypes: assignment.NewLabelAgentTypes(map[string][]string{
+		"fam:codex": {"cod"}, "fam:claude": {"cc"},
+	})}
+	plan := planBulkAssignFromBV(opts, BulkAssignDependencies{}, panes, mockTriage(recs, nil), nil)
+	want := map[string]string{"bd-routed": "%2", "bd-a": "%1", "bd-b": "%3"}
+	if got := placement(plan); !reflect.DeepEqual(got, want) {
+		t.Fatalf("routed plan = %v, want %v", got, want)
+	}
+	if !reflect.DeepEqual(plan.UnassignedBeads, []string{"bd-conflict"}) || len(plan.UnassignedPanes) != 1 {
+		t.Fatalf("unassigned beads=%v panes=%v, want bd-conflict and the fourth pane", plan.UnassignedBeads, plan.UnassignedPanes)
+	}
+}
+
 func TestBulkAssignTemplateSubstitution(t *testing.T) {
 	t.Parallel()
 	template := "{bead_id}:{bead_title}:{bead_type}:{bead_deps}:{session}:{pane}"
@@ -1343,6 +1381,7 @@ func TestRobotAtomicEligibilityAuthorizationCapturesOperatorGateSnapshot(t *test
 	port := newRobotAtomicEligibilityAuthorizationPort(
 		projectDir,
 		labels,
+		nil,
 		func(_ context.Context, gotProject, beadID string) (*bv.BeadAssignmentDetails, error) {
 			readCalls++
 			if gotProject != projectDir || beadID != "bd-gated" {
@@ -1366,6 +1405,35 @@ func TestRobotAtomicEligibilityAuthorizationCapturesOperatorGateSnapshot(t *test
 	}
 }
 
+// ntm#415: the robot pre-claim check refuses a pane whose agent type the
+// bead's routing labels do not allow, for fresh and stale work alike.
+func TestRobotAtomicEligibilityAuthorizationEnforcesLabelAgentTypes(t *testing.T) {
+	t.Parallel()
+	routing := assignment.NewLabelAgentTypes(map[string][]string{"fam:codex": {"cod"}})
+	read := func(status string) func(context.Context, string, string) (*bv.BeadAssignmentDetails, error) {
+		return func(_ context.Context, _ string, beadID string) (*bv.BeadAssignmentDetails, error) {
+			return &bv.BeadAssignmentDetails{ID: beadID, Status: status, Labels: []string{"fam:codex"}}, nil
+		}
+	}
+	ports := map[string]assignment.AssignmentEligibilityAuthorizationPort{
+		"fresh": newRobotAtomicEligibilityAuthorizationPort(t.TempDir(), nil, routing, read("open")),
+		"stale": newRobotAtomicStaleEligibilityAuthorizationPort(t.TempDir(), nil, routing, read("in_progress")),
+	}
+	for name, port := range ports {
+		request := assignment.AssignmentEligibilityAuthorizationRequest{
+			BeadID: "bd-routed", ClaimActor: "RoutingAgent", AgentType: "cc", AllowUnassignedOpen: true,
+		}
+		err := port.AuthorizeAssignment(t.Context(), request)
+		if !errors.Is(err, assignment.ErrClaimIneligible) || !strings.Contains(err.Error(), "label fam:codex requires agent type cod") {
+			t.Fatalf("%s: misrouted authorization error=%v, want routing refusal", name, err)
+		}
+		request.AgentType = "codex"
+		if err := port.AuthorizeAssignment(t.Context(), request); err != nil {
+			t.Fatalf("%s: allowed agent type refused: %v", name, err)
+		}
+	}
+}
+
 func TestRobotAtomicStaleEligibilityRejectsGateBeforeLedgerOrExternalMutation(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	const beadID = "bd-stale-gated"
@@ -1374,6 +1442,7 @@ func TestRobotAtomicStaleEligibilityRejectsGateBeforeLedgerOrExternalMutation(t 
 	port := newRobotAtomicStaleEligibilityAuthorizationPort(
 		t.TempDir(),
 		[]string{"stale-approval"},
+		nil,
 		func(context.Context, string, string) (*bv.BeadAssignmentDetails, error) {
 			return &bv.BeadAssignmentDetails{
 				ID: beadID, Status: "in_progress", Labels: []string{"STALE-APPROVAL"},
@@ -2877,6 +2946,71 @@ func TestBulkAssignTargetProjectCustomGateOverridesCallerCWD(t *testing.T) {
 	}
 	if mutationCalls != 0 {
 		t.Fatalf("target-gated candidate reached %d mutation surfaces", mutationCalls)
+	}
+}
+
+// ntm#415: `--robot-bulk-assign --from-bv` loads `[assign] label_agent_types`
+// from the target project's config and plans around it.
+func TestBulkAssignDryRunLoadsProjectLabelAgentTypes(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("NTM_CONFIG", "")
+
+	project := t.TempDir()
+	triage := mockTriage([]bv.TriageRecommendation{
+		{ID: "bd-routed", Title: "Routed work", Status: "open", Priority: 0, Labels: []string{"fam:codex"}},
+		{ID: "bd-plain", Title: "Plain work", Status: "open", Priority: 1},
+	}, nil)
+	mutationCalls := 0
+	deps := BulkAssignDependencies{
+		ListPanes: func(context.Context, string) ([]tmux.Pane, error) {
+			return []tmux.Pane{
+				{ID: "%1", Index: 1, Type: tmux.AgentClaude, Title: "proj__cc_1"},
+				{ID: "%2", Index: 2, Type: tmux.AgentCodex, Title: "proj__cod_1"},
+			}, nil
+		},
+		ResolveProject:  func(context.Context, string, []tmux.Pane) (string, error) { return project, nil },
+		FetchTriage:     func(context.Context, string) (*bv.TriageResponse, error) { return triage, nil },
+		FetchInProgress: func(context.Context, string, int) ([]bv.BeadInProgress, error) { return nil, nil },
+		ClaimBead: func(context.Context, string, string, string) (bv.BeadClaimResult, error) {
+			mutationCalls++
+			return bv.BeadClaimResult{}, nil
+		},
+		DispatchDeliverer: dispatchsvc.DelivererFunc(func(context.Context, dispatchsvc.Delivery) error {
+			mutationCalls++
+			return nil
+		}),
+	}
+	plan := func() map[string]string {
+		t.Helper()
+		output, err := GetBulkAssign(t.Context(), BulkAssignOptions{
+			Session: "bulk-routing", FromBV: true, Strategy: "ready", DryRun: true, Deps: &deps,
+		})
+		if err != nil || !output.Success {
+			t.Fatalf("GetBulkAssign output=%+v err=%v", output, err)
+		}
+		placed := make(map[string]string, len(output.Assignments))
+		for _, a := range output.Assignments {
+			placed[a.Bead] = a.PaneID
+		}
+		return placed
+	}
+
+	if placed := plan(); placed["bd-routed"] != "%1" {
+		t.Fatalf("fixture premise: without routing bd-routed should take the first pane, got %v", placed)
+	}
+	if err := os.MkdirAll(filepath.Join(project, ".ntm"), 0o700); err != nil {
+		t.Fatalf("create project config directory: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(project, ".ntm", "config.toml"),
+		[]byte("[assign]\nlabel_agent_types = { \"fam:codex\" = [\"cod\"] }\n"), 0o600); err != nil {
+		t.Fatalf("write project routing policy: %v", err)
+	}
+	if placed := plan(); placed["bd-routed"] != "%2" || placed["bd-plain"] != "%1" {
+		t.Fatalf("routed plan = %v, want bd-routed on %%2 and bd-plain on %%1", placed)
+	}
+	if mutationCalls != 0 {
+		t.Fatalf("dry run reached %d mutation surfaces", mutationCalls)
 	}
 }
 
