@@ -771,7 +771,16 @@ func GetRestartPaneContext(ctx context.Context, opts RestartPaneOptions) (*Resta
 		if err := expected.observeBeforeRespawn(respawnCtx, opts.Session, deps); err != nil {
 			return err
 		}
-		return tmux.DefaultClient.RespawnPaneIfCurrentContext(respawnCtx, target, expected.pane.PID, kill, expected.workingDir, restartTargetIsAgent(restartPaneAgentType(expected.pane)))
+		var revalidateBinding func(context.Context) error
+		if opts.Recovery != nil {
+			revalidateBinding = func(checkCtx context.Context) error {
+				if err := opts.Recovery.observeSnapshot(checkCtx, opts.Session, deps); err != nil {
+					return err
+				}
+				return opts.Recovery.RevalidateBinding(checkCtx)
+			}
+		}
+		return tmux.DefaultClient.RespawnPaneIfCurrentContext(respawnCtx, target, expected.pane.PID, kill, expected.workingDir, restartTargetIsAgent(restartPaneAgentType(expected.pane)), revalidateBinding)
 	}
 	// Finish each owned replacement before starting another target. Killing
 	// the entire batch first leaves every unfinished agent at a shell if the

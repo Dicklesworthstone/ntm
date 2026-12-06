@@ -143,6 +143,7 @@ type accountRecoveryFixture struct {
 	activated, respawned, queried int
 	queryHook                     func()
 	restartHook                   func()
+	respawnBoundaryHook           func()
 	activationHook                func()
 	bindingError                  error
 	activationError               error
@@ -238,10 +239,22 @@ func newAccountRecoveryFixture(t *testing.T, count int) *accountRecoveryFixture 
 		return agentsession.GlobalCredentialBinding{}, errors.New("process disappeared")
 	}
 	fc.restartPane = func(ctx context.Context, opts robot.RestartPaneOptions) (*robot.RestartPaneOutput, error) {
+		if opts.Recovery.ExpectedSession != opts.Session || opts.Recovery.RevalidateBinding == nil {
+			t.Fatal("native recovery omitted its original session or final binding verifier")
+		}
 		if f.restartHook != nil {
 			f.restartHook()
 		}
 		if err := opts.Recovery.BeforeRespawn(ctx); err != nil {
+			return nil, err
+		}
+		if f.respawnBoundaryHook != nil {
+			f.respawnBoundaryHook()
+		}
+		if err := opts.Recovery.RevalidateBinding(ctx); err != nil {
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		pane := f.panes[opts.Panes[0]]
@@ -695,6 +708,96 @@ func TestAccountFailoverMonitorRechecksNativeBindingAfterFinalAccountQuery(t *te
 	decisions := f.monitor.RunOnce(t.Context())
 	if len(decisions) != 1 || decisions[0].ConversationRecovered || !decisions[0].AccountActivated || f.respawned != 1 {
 		t.Fatalf("stale native proof reported recovery: %+v", decisions)
+	}
+}
+
+func TestAccountFailoverMonitorRevalidatesNativeChildAtRespawn(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"stable", "process-pid", "process-start", "conversation", "source", "credential-home", "unverified", "cancel", "changed-during-policy"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			f := newAccountRecoveryFixture(t, 1)
+			fc := f.monitor.checker
+			paneID := f.paneIDs[0]
+			originalPane, originalSpec := f.panes[paneID], f.specs[paneID]
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			atBoundary, policyObserved := false, false
+			bindingChecks, claims := 0, 0
+			claim := fc.claimSwitch
+			fc.claimSwitch = func(scope, provider string, at time.Time, observed *time.Time) bool {
+				claims++
+				return claim(scope, provider, at, observed)
+			}
+			f.respawnBoundaryHook = func() {
+				if f.activated != 1 {
+					t.Fatal("fixture did not reach the post-activation respawn boundary")
+				}
+				atBoundary = true
+			}
+			guard := fc.guardSwitch
+			fc.guardSwitch = func(checkCtx context.Context, pane tmux.Pane, provider string) error {
+				if atBoundary && f.respawned == 0 {
+					policyObserved = true
+					if mode == "changed-during-policy" {
+						f.started[paneID]++
+					}
+				}
+				return guard(checkCtx, pane, provider)
+			}
+			observe := fc.observeBinding
+			fc.observeBinding = func(checkCtx context.Context, kind, dir string, pid int) (agentsession.GlobalCredentialBinding, error) {
+				binding, err := observe(checkCtx, kind, dir, pid)
+				if !atBoundary || f.respawned != 0 {
+					return binding, err
+				}
+				bindingChecks++
+				if checkCtx != ctx || !policyObserved || pid != originalPane.PID {
+					t.Fatal("final native proof preceded policy reads or lost its caller/parent binding")
+				}
+				switch mode {
+				case "process-pid":
+					binding.ProcessPID++
+				case "process-start":
+					binding.ProcessStartedAt++
+				case "conversation":
+					binding.Session.SessionID = "22222222-2222-4222-8222-222222222222"
+				case "source":
+					binding.Session.SourcePath += ".replacement"
+				case "credential-home":
+					binding.CredentialHome += "/replacement"
+				case "unverified":
+					return agentsession.GlobalCredentialBinding{}, errors.New("native child proof unavailable")
+				case "cancel":
+					cancel()
+				}
+				return binding, err
+			}
+			decisions := f.monitor.RunOnce(ctx)
+			if len(decisions) != 1 || f.activated != 1 || claims != 1 || bindingChecks != 1 {
+				t.Fatalf("final proof was missing or repeated activation/claim: decisions=%+v activations=%d claims=%d proofs=%d", decisions, f.activated, claims, bindingChecks)
+			}
+			decision := decisions[0]
+			wantRecovered := mode == "stable"
+			if decision.ConversationRecovered != wantRecovered || !decision.AccountActivated || !decision.AccountActivationAttempted {
+				t.Fatalf("final native proof lost activation evidence or promoted uncertainty: %+v", decision)
+			}
+			wantState := rotation.StateFailedRecoverable
+			if wantRecovered {
+				wantState = rotation.StateIdle
+				if f.respawned != 1 {
+					t.Fatalf("stable child was not recovered: %+v", decision)
+				}
+			} else if f.respawned != 0 || f.panes[paneID].PID != originalPane.PID || f.specs[paneID].Command != originalSpec.Command {
+				t.Fatalf("changed child caused pane or saved-launch mutation: decision=%+v respawned=%d", decision, f.respawned)
+			}
+			if snapshot, ok := fc.lifecycle.Snapshot(paneID); !ok || snapshot.State != wantState {
+				t.Fatalf("final proof outcome was not retained: snapshot=%+v exists=%t", snapshot, ok)
+			}
+			if _, ok := fc.lastSwitchAt(fc.cooldownScope(originalPane)); !ok || f.provider.AttemptAt.IsZero() || f.provider.ActivatedAt.IsZero() {
+				t.Fatal("final proof discarded the activation receipt or claimed cooldown")
+			}
+		})
 	}
 }
 

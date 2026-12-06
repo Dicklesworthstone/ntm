@@ -732,15 +732,19 @@ func (fc *failoverChecker) recoverLimitedPane(ctx context.Context, pane tmux.Pan
 	resumedSpec := spec
 	resumedSpec.Command = command
 	checkBefore := func(checkCtx context.Context) error {
+		if _, _, err := fc.observeRecoveryPane(checkCtx, pane, &spec, dir); err != nil {
+			return err
+		}
+		// Snapshot, saved-input and policy reads may block. Observe the native
+		// child lifetime last: pane_pid can stay fixed when that child changes.
 		binding, err := fc.observeBinding(checkCtx, string(pane.Type), dir, pane.PID)
 		if err != nil || !sameRecoveryBinding(before, binding) {
 			return errors.New("native conversation changed before recovery")
 		}
-		_, _, err = fc.observeRecoveryPane(checkCtx, pane, &spec, dir)
-		return err
+		return checkCtx.Err()
 	}
-	requestRecovery := &robot.NativeSessionRecovery{ExpectedPane: pane, ExpectedSpec: spec,
-		WorkingDir: dir, NativeSessionID: out.NativeSessionID}
+	requestRecovery := &robot.NativeSessionRecovery{ExpectedSession: fc.session, ExpectedPane: pane, ExpectedSpec: spec,
+		WorkingDir: dir, NativeSessionID: out.NativeSessionID, RevalidateBinding: checkBefore}
 	claimed := false
 	claim := func() error {
 		if !claimed {

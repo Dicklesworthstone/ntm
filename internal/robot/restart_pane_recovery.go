@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 
 	"github.com/Dicklesworthstone/ntm/internal/agentsession"
 	"github.com/Dicklesworthstone/ntm/internal/config"
@@ -20,10 +21,15 @@ import (
 // the resulting binding after startup. Ordinary restart readiness alone does
 // not establish conversation recovery.
 type NativeSessionRecovery struct {
+	ExpectedSession string
 	ExpectedPane    tmux.Pane
 	ExpectedSpec    tmux.AgentLaunchSpec
 	WorkingDir      string
 	NativeSessionID string
+	// RevalidateBinding must reobserve the original native process lifetime,
+	// conversation and credential home without activating or claiming anything.
+	// It runs after the final pane metadata reads, immediately before respawn.
+	RevalidateBinding func(context.Context) error
 	// BeforeRespawn runs only after replay preflight and a fresh snapshot
 	// check, never for dry runs. Account failover uses it to revalidate its
 	// process/session proof, activate credentials under a provider lock, and
@@ -31,9 +37,15 @@ type NativeSessionRecovery struct {
 	BeforeRespawn func(context.Context) error
 }
 
-func (r *NativeSessionRecovery) validateSnapshot(pane tmux.Pane, spec *tmux.AgentLaunchSpec, dir string) error {
+func (r *NativeSessionRecovery) validateSnapshot(session string, pane tmux.Pane, spec *tmux.AgentLaunchSpec, dir string) error {
 	if r == nil {
 		return errors.New("native recovery request is missing")
+	}
+	if strings.TrimSpace(r.ExpectedSession) == "" || session != r.ExpectedSession {
+		return errors.New("native recovery session changed or is missing")
+	}
+	if r.RevalidateBinding == nil {
+		return errors.New("native recovery requires a read-only binding verifier")
 	}
 	expected := r.ExpectedPane
 	if expected.ID == "" || expected.PID <= 0 || pane.ID != expected.ID || pane.PID != expected.PID ||
@@ -80,7 +92,7 @@ func prepareNativeRecoveryLaunchPlan(ctx context.Context, pane tmux.Pane, multiW
 	if !exists || plan.Replay[key] == nil {
 		return errors.New("native recovery requires the pane's saved launch specification")
 	}
-	if err := recovery.validateSnapshot(pane, &spec, plan.Directories[key]); err != nil {
+	if err := recovery.validateSnapshot(plan.Preflight.session, pane, &spec, plan.Directories[key]); err != nil {
 		return err
 	}
 	spec, err := recovery.resumeSpec(spec)
@@ -117,7 +129,7 @@ func (r *NativeSessionRecovery) observeSnapshot(ctx context.Context, session str
 		if err != nil {
 			return fmt.Errorf("recheck native recovery directory: %w", err)
 		}
-		return r.validateSnapshot(pane, spec, dir)
+		return r.validateSnapshot(session, pane, spec, dir)
 	}
 	return errors.New("native recovery pane is no longer in the session")
 }

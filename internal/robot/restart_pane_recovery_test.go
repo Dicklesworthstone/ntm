@@ -39,6 +39,8 @@ func TestGetRestartPaneNativeRecoveryBoundaries(t *testing.T) {
 		"respawn-failure", "soft-respawn", "unverified-respawn", "metadata-failure", "delivery-failure",
 		"cancel-after-respawn", "cancel-after-metadata", "cancel-after-respawn-replaced",
 		"cancel-batch-after-metadata", "respawn-failure-after-mutation",
+		"binding-stable", "binding-replaced-after-metadata", "binding-cancel-after-metadata",
+		"missing-binding-proof", "missing-original-session", "wrong-original-session",
 	} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
@@ -68,7 +70,18 @@ case "$1" in
     exec "$0" "$@"
     ;;
   display-message)
-    case "$*" in *'@ntm_agent_type'*) printf '[cod]\n'; exit 0 ;; esac
+    case "$*" in
+      *'@ntm_agent_type'*)
+        if [ -f "$NTM_NATIVE_RECOVERY_ROOT/activated" ] && [ ! -f "$NTM_NATIVE_RECOVERY_ROOT/respawned$suffix" ]; then
+          : > "$NTM_NATIVE_RECOVERY_ROOT/respawn-ownership-observed"
+          if [ "$NTM_NATIVE_RECOVERY_MODE" = 'binding-replaced-after-metadata' ]; then
+            printf '20002\n' > "$NTM_NATIVE_RECOVERY_ROOT/native-child-pid"
+          fi
+        fi
+        printf '[cod]\n'
+        exit 0
+        ;;
+    esac
     if [ -f "$NTM_NATIVE_RECOVERY_ROOT/respawned$suffix" ]; then
       case "$NTM_NATIVE_RECOVERY_MODE" in
         unverified-respawn) exit 55 ;;
@@ -162,7 +175,10 @@ func TestGetRestartPaneNativeRecoveryTransportHelper(t *testing.T) {
 		t.Fatal(err)
 	}
 	livePane, liveSpec, liveDir := pane, saved, root
-	activationCalls, listCalls := 0, 0
+	activationCalls, bindingChecks, listCalls := 0, 0, 0
+	if err := os.WriteFile(filepath.Join(root, "native-child-pid"), []byte("20001\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	var recorded *tmux.AgentLaunchSpec
 	appendEvent := func(event string) {
 		t.Helper()
@@ -277,7 +293,25 @@ func TestGetRestartPaneNativeRecoveryTransportHelper(t *testing.T) {
 			return os.WriteFile(filepath.Join(root, "recorded"), data, 0600)
 		},
 	}
-	recovery := &NativeSessionRecovery{ExpectedPane: pane, ExpectedSpec: saved, WorkingDir: root, NativeSessionID: "current-conversation"}
+	recovery := &NativeSessionRecovery{ExpectedSession: "recovery", ExpectedPane: pane, ExpectedSpec: saved, WorkingDir: root, NativeSessionID: "current-conversation"}
+	recovery.RevalidateBinding = func(callbackCtx context.Context) error {
+		if callbackCtx != ctx || livePane.PID != pane.PID || livePane.Type != pane.Type {
+			t.Fatal("native child proof lost its original caller, parent shell or provider")
+		}
+		if _, err := os.Stat(filepath.Join(root, "respawn-ownership-observed")); err != nil {
+			t.Fatal("native child proof ran before the final tmux ownership observation")
+		}
+		bindingChecks++
+		appendEvent("native-binding-check")
+		if mode == "binding-cancel-after-metadata" {
+			cancel()
+		}
+		pid, err := os.ReadFile(filepath.Join(root, "native-child-pid"))
+		if err != nil || string(pid) != "20001\n" {
+			return errors.New("native child process changed under the original parent shell")
+		}
+		return nil
+	}
 	recovery.BeforeRespawn = func(callbackCtx context.Context) error {
 		if callbackCtx != ctx {
 			t.Fatal("account activation lost the caller's context")
@@ -301,8 +335,15 @@ func TestGetRestartPaneNativeRecoveryTransportHelper(t *testing.T) {
 		}
 		return nil
 	}
-	if mode == "missing-session-id" {
+	switch mode {
+	case "missing-session-id":
 		recovery.NativeSessionID = ""
+	case "missing-binding-proof":
+		recovery.RevalidateBinding = nil
+	case "missing-original-session":
+		recovery.ExpectedSession = ""
+	case "wrong-original-session":
+		recovery.ExpectedSession = "another-session"
 	}
 	settings := config.Default()
 	settings.Agents.Codex = "codex --model unrelated-default"
@@ -344,7 +385,7 @@ func TestGetRestartPaneNativeRecoveryTransportHelper(t *testing.T) {
 		t.Fatalf("native recovery changed its saved input: %s -> %s, %v", beforeSpec, afterSpec, err)
 	}
 	if mode == "dry-run" {
-		if !out.Success || !out.DryRun || len(out.WouldAffect) != 1 || activationCalls != 0 || recorded != nil || strings.Contains(log, "respawn-pane") {
+		if !out.Success || !out.DryRun || len(out.WouldAffect) != 1 || activationCalls != 0 || bindingChecks != 0 || recorded != nil || strings.Contains(log, "respawn-pane") {
 			t.Fatalf("dry run changed account or pane: output=%+v activations=%d calls=%s", out, activationCalls, log)
 		}
 		return
@@ -373,7 +414,7 @@ func TestGetRestartPaneNativeRecoveryTransportHelper(t *testing.T) {
 		}
 		return
 	}
-	if mode == "success" || mode == "delivery-failure" || mode == "cancel-after-respawn" || mode == "cancel-after-metadata" {
+	if mode == "success" || mode == "binding-stable" || mode == "delivery-failure" || mode == "cancel-after-respawn" || mode == "cancel-after-metadata" {
 		expected := saved
 		expected.Command = "/opt/codex resume 'current-conversation' --model saved/model -c 'model_reasoning_effort=high' --custom=retained"
 		if recorded == nil || !reflect.DeepEqual(*recorded, expected) {
@@ -384,14 +425,15 @@ func TestGetRestartPaneNativeRecoveryTransportHelper(t *testing.T) {
 			t.Fatalf("recovery delivered the wrong command or worktree: %s", log)
 		}
 		activateAt, respawnAt := strings.Index(log, "activate\n"), strings.Index(log, "respawn-pane")
+		bindingAt := strings.Index(log, "native-binding-check\n")
 		metadataAt, sendAt := strings.Index(log, "metadata\n"), strings.Index(log, "send-keys")
-		if activationCalls != 1 || activateAt < 0 || respawnAt <= activateAt || metadataAt <= respawnAt || sendAt <= metadataAt {
+		if activationCalls != 1 || bindingChecks != 1 || activateAt < 0 || bindingAt <= activateAt || respawnAt <= bindingAt || metadataAt <= respawnAt || sendAt <= metadataAt {
 			t.Fatalf("recovery crossed lifecycle boundaries out of order: activations=%d calls=%s", activationCalls, log)
 		}
 		if len(out.Restarted) != 1 || out.PaneShellPIDs["1"].Before != 111 || out.PaneShellPIDs["1"].After != os.Getpid() {
 			t.Fatalf("verified respawn evidence lost: %+v", out)
 		}
-		if mode == "success" {
+		if mode == "success" || mode == "binding-stable" {
 			if !out.Success || !out.AgentRelaunched["1"] || !out.ProcessAlive["1"] || len(out.Failed) != 0 {
 				t.Fatalf("ready native recovery was not reported: %+v", out)
 			}
@@ -420,11 +462,19 @@ func TestGetRestartPaneNativeRecoveryTransportHelper(t *testing.T) {
 	if recorded != nil || strings.Contains(log, "send-keys") {
 		t.Fatalf("failed recovery published or delivered a replacement command: mode=%s recorded=%+v calls=%s", mode, recorded, log)
 	}
+	if strings.HasPrefix(mode, "binding-") {
+		if bindingChecks != 1 || len(out.Restarted) != 0 || strings.Contains(log, "set-option") || strings.Contains(log, "load-buffer") || strings.Contains(log, "paste-buffer") {
+			t.Fatalf("native proof refusal crossed a mutation boundary: checks=%d output=%+v calls=%s", bindingChecks, out, log)
+		}
+		if mode == "binding-cancel-after-metadata" && (ctx.Err() == nil || out.ErrorCode != ErrCodeTimeout) {
+			t.Fatalf("final proof swallowed caller cancellation: %+v", out)
+		}
+	}
 	wantActivation := 0
 	switch mode {
 	case "stale-pane-after", "stale-spec-after", "stale-cwd-after", "callback-error", "callback-cancel",
 		"stale-final-pid", "stale-respawn-boundary", "respawn-failure", "soft-respawn", "unverified-respawn", "metadata-failure",
-		"cancel-after-respawn-replaced", "respawn-failure-after-mutation":
+		"cancel-after-respawn-replaced", "respawn-failure-after-mutation", "binding-replaced-after-metadata", "binding-cancel-after-metadata":
 		wantActivation = 1
 	}
 	if activationCalls != wantActivation {
