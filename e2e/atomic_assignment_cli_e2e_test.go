@@ -4868,6 +4868,53 @@ func TestE2EAssignLabelAgentTypeRoutingBuiltProcess(t *testing.T) {
 	if after := mail.snapshot(); after.ReserveCalls != before.ReserveCalls || after.SendCalls != before.SendCalls {
 		t.Fatalf("misrouted direct assign crossed the Agent Mail side-effect boundary: before=%+v after=%+v", before, after)
 	}
+
+	// The same pre-claim check must let correctly routed work through: a real
+	// assignment claims each labelled bead and types its prompt into the pane
+	// its label allows, and the bead no pane may take stays untouched.
+	dispatchMarker := fmt.Sprintf("NTM_LABEL_ROUTING_DISPATCH_%d", time.Now().UnixNano())
+	templatePath := filepath.Join(fixture.root, "label-routing-template.txt")
+	if err := os.WriteFile(templatePath, []byte(dispatchMarker+"::{BEAD_ID}"), 0o600); err != nil {
+		t.Fatalf("write routing dispatch template: %v", err)
+	}
+	fixture.waitForEndpointIdle(t, ccPane, 6*time.Second, 60*time.Second)
+	result = fixture.runNTM(t, mail.env(),
+		"--json", "assign", fixture.session,
+		"--repo="+fixture.projectDir,
+		"--auto",
+		"--template=custom",
+		"--template-file="+templatePath,
+		"--reserve-files=false",
+		"--timeout=60s",
+	)
+	if result.exitCode != 0 || len(bytes.TrimSpace(result.stderr)) != 0 {
+		t.Fatalf("routed assign exit=%d stdout=%s stderr=%s", result.exitCode, result.stdout, result.stderr)
+	}
+	var routed atomicAssignmentAutoEnvelope
+	decodeAtomicAssignmentJSON(t, result.stdout, &routed)
+	if !routed.Success || routed.Error != nil || routed.Data == nil || routed.Data.Summary.AssignedCount != 2 {
+		t.Fatalf("routed assign envelope = %s", result.stdout)
+	}
+	dispatched := make(map[string]string)
+	for _, item := range routed.Data.Assignments {
+		if item.PromptSent {
+			dispatched[item.BeadID] = item.PaneID
+		}
+	}
+	if len(dispatched) != 2 || dispatched[refactorID] != codPane.ID || dispatched[bugfixID] != ccPane.ID {
+		t.Fatalf("routed assign dispatched %v, want the refactor to cod %s and the bug fix to cc %s", dispatched, codPane.ID, ccPane.ID)
+	}
+	for beadID, pane := range map[string]atomicAssignmentPane{refactorID: codPane, bugfixID: ccPane} {
+		fixture.waitForMarkerCount(t, pane.Index, dispatchMarker+"::"+beadID, 1)
+		record := fixture.readLedgerAssignment(t, beadID)
+		if record.Pane != pane.Index || record.Status != "assigned" || record.ClaimStatus != "in_progress" || record.DispatchState != "sent" {
+			t.Fatalf("routed assignment record for %s = %+v, want sent to pane %d", beadID, record, pane.Index)
+		}
+		fixture.assertBead(t, beadID, "in_progress", record.ClaimActor)
+	}
+	fixture.assertMarkerCounts(t, dispatchMarker, map[int]int{0: 1, 1: 1})
+	fixture.assertBead(t, neonID, "open", "")
+	fixture.assertLedgerHasNoAssignment(t, neonID)
 }
 
 func TestE2EAtomicAssignmentEligibleBelowFormerPlanCapBuiltProcess(t *testing.T) {
