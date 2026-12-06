@@ -1,13 +1,17 @@
 //go:build js && wasm
 
-// Command wasm exposes two pieces of NTM to the ntm-tool.com figures, compiled
-// unchanged from internal/: the default destructive-command policy and the
-// pane-state parser. The page calls them through globalThis.ntmEngine; each
-// call takes a string and returns a JSON string.
+// Command wasm exposes pieces of NTM to the ntm-tool.com figures, compiled from
+// internal/: the default destructive-command policy and the pane-state parser
+// (check and parse, below), and the demos' entry points in api.go. The page
+// calls them through globalThis.ntmEngine; each call takes strings and returns
+// a JSON string.
 package main
 
 import (
 	"encoding/json"
+	"io"
+	"log"
+	"log/slog"
 	"syscall/js"
 
 	"github.com/Dicklesworthstone/ntm/internal/agent"
@@ -49,6 +53,11 @@ func jsonString(s string) string {
 }
 
 func main() {
+	// Some packages log as they work (rotation logs each FSM transition); in a
+	// browser that would only fill the worker's console.
+	slog.SetDefault(slog.New(slog.DiscardHandler))
+	log.SetOutput(io.Discard)
+
 	rules := policy.DefaultPolicy()
 	parser := agent.NewParser()
 
@@ -90,10 +99,14 @@ func main() {
 		})
 	})
 
-	js.Global().Set("ntmEngine", js.ValueOf(map[string]any{
+	fns := map[string]any{
 		"check": check,
 		"parse": parse,
-	}))
+	}
+	for name, fn := range api() {
+		fns[name] = fn
+	}
+	js.Global().Set("ntmEngine", js.ValueOf(fns))
 	js.Global().Call("dispatchEvent", js.Global().Get("Event").New("ntm-engine-ready"))
 	select {}
 }

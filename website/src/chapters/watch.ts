@@ -12,7 +12,7 @@ export const watch: Chapter = {
   colour: "#89dceb",
   title: "NTM reads each pane *the way you would*.",
   thesis:
-    "Agent CLIs have no API for their state, so NTM reads their screens: a spinner means working, a quiet composer means idle, a quota notice means rate limited. Assignment, restarts and rotation act on what it reads.",
+    "NTM reads every agent’s screen the way you would: a spinner means working, a quiet composer means idle, a quota notice means rate limited. Assignment, restarts and rotation act on what it reads.",
   sections: [
     ["parser", "Read a pane"],
     ["dashboard", "Dashboard and palette"],
@@ -50,9 +50,9 @@ const parserFigure = () => {
 <p class="rec"><code data-rec>${escape(first.recommendation)}</code></p><p class="rec-text" data-rec-text>${escape(RECOMMEND[first.recommendation] ?? "")}</p>
 <div class="conf"><span>Confidence</span><b data-conf>${first.confidence.toFixed(2)}</b><i><i data-conf-bar style="width:${first.confidence * 100}%"></i></i></div>
 <dl class="facts-list"><div><dt>Parsed as</dt><dd><code data-type>${escape(first.type)}</code></dd></div><div><dt>Context left</dt><dd data-ctx>${first.context_remaining !== undefined ? `${first.context_remaining}%` : "not shown on screen"}</dd></div><div><dt>Evidence</dt><dd data-evidence>${escape([...(first.work_indicators ?? []), ...(first.limit_indicators ?? [])].join(" · ") || "none matched")}</dd></div></dl>
-<p class="engine-line" data-engine>Verdict computed by internal/agent when this page was built</p></div>
+<p class="engine-line" data-engine>Verdict from NTM’s own parser, internal/agent</p></div>
 </div>${embed("readings", facts.readings.map((r) => ({ ...r, capture: undefined })))}${embed("captures", facts.readings.map((r) => r.capture))}`,
-    note: "The screens are captures from NTM's parser tests (internal/agent/testdata); the Oh My Pi ones were taken from a live omp v18.2.3 session. The pane's agent type is passed as a hint, as NTM does when it knows what it launched. The recommendation follows a fixed order: rate limited first, then error, then working, then idle.",
+    note: "Real pane captures from NTM’s parser tests, Oh My Pi’s from a live omp v18.2.3 session. Priority: rate limited, error, working, idle.",
   });
 };
 
@@ -95,7 +95,7 @@ export function renderWatch() {
           kind: "shot",
           className: "shot-fig",
           body: `<div class="shot-frame"><span class="scroll-hint" aria-hidden="true">Scroll →</span><div class="shot" tabindex="0" role="region" aria-label="Dashboard screenshot, scrollable sideways"><img src="/media/dashboard.webp" width="3300" height="1051" loading="lazy" decoding="async" alt="NTM's terminal dashboard in its six-panel layout: a list of seven panes (a user pane, three Claude Code, two Codex and one Gemini) with three working; details for a Claude Code pane with its context usage and recent output; the Beads pipeline with two ready tasks, one in progress, two blocked and 3,350 closed; active alerts and attention items, both clear; and a sidebar with file locks, network activity and estimated cost."></div></div><p class="shot-link"><a class="txt" href="/media/dashboard.webp">Open the screenshot at full size</a> (3300 × 1051)</p>`,
-          note: "Captured in December 2026 from the current source: `ntm dashboard` on a terminal wide enough for its six-panel layout, watching a live session of three Claude Code, two Codex and one Gemini agent answering questions about NTM's code in a copy of its repository. The Beads panel is NTM's own backlog. Rendered by a real terminal emulator (vhs) in the dashboard's default Catppuccin Mocha theme.",
+          note: "The real `ntm dashboard` on a live session of three Claude Code, two Codex and one Gemini agent working in a copy of NTM’s repo. Its Beads panel is NTM’s own backlog: 3,350 tasks closed.",
         }) +
         `<div class="keys reveal"><p class="micro">ntm palette · who receives the prompt</p><ul>${KEYS.map(([k, v]) => `<li><kbd>${k}</kbd>${escape(v)}</li>`).join("")}</ul></div>`,
     }) +

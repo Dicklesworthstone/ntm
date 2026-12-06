@@ -86,7 +86,7 @@ export default function mount(root: HTMLElement) {
       hold = 14;
       pts.push([t, used, gen]);
       say.innerHTML = weak
-        ? `Compaction freed only ${Math.round(before - used)} points (${Math.round(before)}% → ${Math.round(used)}%). Not enough: the next urgent reading triggers a rotation.`
+        ? `Compaction freed ${Math.round(before - used)} points (${Math.round(before)}% → ${Math.round(used)}%). The next urgent reading hands the task to a fresh pane.`
         : `Compaction verified: usage fell from ${Math.round(before)}% to ${Math.round(used)}%. The conversation continues in the same pane.`;
       phase = "run";
     } else if (phase === "rotate") {
@@ -114,7 +114,7 @@ export default function mount(root: HTMLElement) {
       }
     } else {
       stop();
-      say.innerHTML += " End of the example.";
+      say.innerHTML += " Press Run to replay.";
     }
     draw();
   }

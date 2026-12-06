@@ -1,0 +1,13 @@
+//go:build js
+
+package tmux
+
+// WebNeedsBufferSend reports whether NTM delivers content to this agent's pane
+// as one bracketed paste (true) or as typed keys (false): needsBufferSend, the
+// rule SendKeysForAgent applies.
+//
+// It exists only in the browser build of the ntm-tool.com figures, supplied
+// through `go build -overlay` (see ../build.sh); it is not part of NTM's source tree.
+func WebNeedsBufferSend(agentType AgentType, content string) bool {
+	return needsBufferSend(agentType, content)
+}

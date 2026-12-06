@@ -91,7 +91,7 @@ export default function mount(root: HTMLElement) {
   pause.addEventListener("click", () => {
     paused = !paused;
     pause.setAttribute("aria-pressed", String(paused));
-    pause.setAttribute("aria-label", paused ? "Resume the simulation" : "Pause the simulation");
+    pause.setAttribute("aria-label", paused ? "Resume the demo" : "Pause the demo");
     run();
   });
   document.addEventListener("visibilitychange", run);

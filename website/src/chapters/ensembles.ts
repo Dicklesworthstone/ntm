@@ -56,7 +56,7 @@ export function renderEnsembles() {
           .join("")}</div>
 <div class="ens-out" aria-live="polite"><div class="ens-preset" data-preset></div><div class="ens-mode" data-mode><p class="muted">Point at or tap a square to read the mode.</p></div></div>
 </div>${embed("modes", modes)}${embed("presets", presets)}`,
-        note: "From the embedded mode catalog and `EmbeddedEnsembles`, read when this page was built. Each mode runs in its own pane with its own instructions; `ntm ensemble synthesize` merges the outputs and `ntm ensemble export-findings` turns them into Beads.",
+        note: "Each mode runs in its own pane. `ntm ensemble synthesize` merges the answers; `ntm ensemble export-findings` files them as Beads tasks.",
       }),
     }) +
     chapterClose

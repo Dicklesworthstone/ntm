@@ -57,7 +57,7 @@ export default function mount(root: HTMLElement) {
   const svg = $<SVGSVGElement>(".stagger-art", root);
   const verdict = $("[data-verdict]", root);
   const delayInput = root.querySelector<HTMLElement>('[data-range="delay"]')!;
-  let mode = "none";
+  let mode = "fixed";
   let delay = 90;
   let agents = 5;
 
@@ -94,7 +94,7 @@ export default function mount(root: HTMLElement) {
     verdict.innerHTML =
       refused === 0
         ? `<b class="ok-text">No refused claims.</b> Each agent found a different task. The last one started work at ${clock(lastStart)}.`
-        : `<b class="no-text">${refused} refused claim${refused === 1 ? "" : "s"}.</b> Agents asked at the same moment and went for the same task; every refusal costs a turn. The last agent started at ${clock(lastStart)}.`;
+        : `<b class="no-text">${refused} refused claim${refused === 1 ? "" : "s"} without stagger.</b> Agents asked at the same moment and went for the same task. Switch on <code>--stagger-mode=fixed</code> to clear them.`;
   }
 
   segmented(root, "mode", (v) => {

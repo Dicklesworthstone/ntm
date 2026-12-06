@@ -63,7 +63,7 @@ export function renderAutomate() {
       eyebrow: "ntm --robot-capabilities",
       title: `${facts.robot.commands.length} commands, *one contract*.`,
       kicker:
-        "The list the binary reports about itself, read when this page was built. Search it, filter by area, open any command for its parameters and examples.",
+        "Straight from `ntm --robot-capabilities`. Search it, filter by area, open any command for its parameters and examples.",
       more: ["Robot mode in AGENTS.md", blob("AGENTS.md#robot-mode-api-design")],
       body: figure({
         name: "robot",
@@ -77,7 +77,7 @@ export function renderAutomate() {
 <div class="chips" role="group" aria-label="Filter by area"><button type="button" class="chip" data-cat="" aria-pressed="true">All <small>${cmds.length}</small></button>${cats.map((c) => `<button type="button" class="chip" data-cat="${c}" aria-pressed="false">${escape(CATEGORY[c] ?? c)} <small>${counts.get(c)}</small></button>`).join("")}</div>
 <div class="ex-grid"><ul class="ex-list" data-list aria-label="Robot commands"></ul><div class="ex-detail" data-detail tabindex="0" role="region" aria-label="The selected command" aria-live="polite"></div></div>
 </div>${embed("commands", cmds)}${embed("cats", CATEGORY)}`,
-        note: "From `robot.GetCapabilities()`. Exit codes: 0 success, 1 error (`success: false` with an `error_code` such as `SESSION_NOT_FOUND` or `TIMEOUT`), 2 unavailable (`NOT_IMPLEMENTED`, skip it gracefully). Critical arrays such as `sessions` and `panes` are always present, and empty means “checked, found nothing”.",
+        note: "Exit codes: 0 success, 1 error with a machine-readable `error_code`, 2 unavailable. Key arrays are always present: empty means “checked, found nothing”.",
       }),
     }) +
     section({
@@ -96,7 +96,7 @@ export function renderAutomate() {
         body: `<div class="controls stack">${seg("env", "Envelope", enc.map((e, i) => [String(i), e.label]), "0")}${seg("fmt", "Encoding", [["json", "JSON"], ["toon", "TOON"]], "json")}</div>
 <div class="enc-meter"><div><small>JSON</small><b data-jt>${first.jt}</b></div><div><small>TOON</small><b data-tt>${first.tt}</b></div><div><small>Saved</small><b data-save>${Math.round((1 - first.tt / first.jt) * 100)}%</b></div></div>
 <pre class="well enc" data-out tabindex="0" aria-label="Encoded output">${escape(first.json)}</pre>${embed("enc", enc)}`,
-        note: "Estimated tokens, at about 3.5 characters per token (internal/tokens); the corpus fixes its timestamps so the files never change. Across the whole corpus, the test suite holds TOON to at least 29.4% fewer tokens than JSON and markdown to at least 73.8% fewer. `--robot-terse` packs a session’s state into one line.",
+        note: "Across NTM’s whole token corpus, its tests hold TOON to at least 29.4% fewer tokens than JSON, and markdown to 73.8% fewer, by NTM’s own token estimator.",
       }),
     }) +
     section({
@@ -117,7 +117,7 @@ export function renderAutomate() {
           .sort((a, b) => b[1] - a[1])
           .map(([m, n]) => `<code>${m.toUpperCase()}</code> ${n}`)
           .join(" · ")}</p></div><div><small>Authentication</small><p>Local loopback by default. API keys, OIDC (RS256, PS256, ES256, ES384, EdDSA) or mutual TLS for remote use, with role-based scopes.</p></div><div><small>WebSockets</small><p>A credential buys a 30-second, single-use ticket, so tokens never appear in URLs or logs.</p></div><div><small>Limits</small><p>Per-IP and per-principal token buckets, 100 requests per second with a burst of 200 by default.</p></div></div></div>`,
-        note: "Counted from docs/openapi.json when this page was built. `ntm web` serves the browser dashboard together with the same API.",
+        note: "`ntm web` serves the browser dashboard together with the same API.",
       }),
     }) +
     chapterClose

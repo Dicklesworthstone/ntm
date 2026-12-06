@@ -20,8 +20,9 @@ const hash = (data: string | Uint8Array) => Bun.hash(data).toString(16).padStart
 
 /* ---------- The engine: NTM's Go code, compiled to WebAssembly by engine/build.sh ---------- */
 const dist = join(root, "engine/dist");
-for (const f of ["ntm.wasm", "wasm_exec.js"]) {
-  if (!existsSync(join(dist, f))) throw Error(`${join(dist, f)} is missing: run \`bun run engine\` first.`);
+// engine/build.sh also writes the demos' inputs, taken from NTM's repository, to src/generated/demos.json.
+for (const f of [join(dist, "ntm.wasm"), join(dist, "wasm_exec.js"), join(root, "src/generated/demos.json")]) {
+  if (!existsSync(f)) throw Error(`${f} is missing: run \`bun run engine\` first.`);
 }
 const wasmBytes = readFileSync(join(dist, "ntm.wasm"));
 const wasmPath = `/wasm/ntm.${hash(wasmBytes)}.wasm`;
@@ -122,7 +123,7 @@ const head = `${js}<link rel="stylesheet" href="${homeCss}"><link rel="modulepre
 const page = (o: Omit<Shell, "version">) => emit(`${o.path}index.html`, shell({ ...o, version: asset }));
 const plain = (s: string) => s.replace(/\*|`/g, "").replace(/\[(.+?)\]\(.+?\)/g, "$1");
 const body = home();
-const homeAlt = `NTM: Run a swarm of coding agents in tmux. ${facts.harnesses.length} agent CLIs, ${facts.robot.commands.length} robot commands, ${api.operations} REST operations and no automatic resends after a crash, beside a tmux window of working agents and their activity feed.`;
+const homeAlt = `NTM: Run a swarm of coding agents in tmux. ${facts.harnesses.length} agent CLIs, ${facts.robot.commands.length} robot commands, ${api.operations} REST operations and zero duplicate prompts after a crash, beside a tmux window of working agents and their activity feed.`;
 page({
   path: "/",
   share: share("home", homeAlt),
@@ -149,7 +150,7 @@ emit(
     path: "/404/",
     share: share("home", homeAlt),
     title: "Page not found",
-    body: `<section class="missing"><div class="wrap"><p class="kick"><span class="joint on" aria-hidden="true"></span>PANE_NOT_FOUND</p><h1 class="d2">No pane <em class="g">at this address</em>.</h1><p class="lede">The page you asked for isn’t here. It may have moved when the site was rebuilt.</p><pre class="install err"><code>{ "success": false, "error_code": "PANE_NOT_FOUND", "hint": "start from the overview" }</code></pre><div class="cta"><a class="btn go" href="/">Go to the overview${icon("right")}</a></div></div></section>`,
+    body: `<section class="missing"><div class="wrap"><p class="kick"><span class="joint on" aria-hidden="true"></span>PANE_NOT_FOUND</p><h1 class="d2">No pane <em class="g">at this address</em>.</h1><p class="lede">Nothing is running at this address. Every chapter starts from the overview.</p><pre class="install err"><code>{ "success": false, "error_code": "PANE_NOT_FOUND", "hint": "start from the overview" }</code></pre><div class="cta"><a class="btn go" href="/">Go to the overview${icon("right")}</a></div></div></section>`,
     head: `${js}<link rel="stylesheet" href="${homeCss}">`,
     solid: true,
     version: asset,

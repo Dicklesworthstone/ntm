@@ -32,7 +32,7 @@ export default function mount(root: HTMLElement) {
   const log = $("[data-log]", root);
   let s = fresh();
   let down = false;
-  let strict = false;
+  let strict = true;
 
   const c = (t: string) => `<span class="c">${esc(t)}</span>`;
   const err = (t: string) => `<span class="no-text">${esc(t)}</span>`;
@@ -46,7 +46,7 @@ export default function mount(root: HTMLElement) {
     if (down) {
       return strict
         ? head + err("[ntm-guard] BLOCKED: Agent Mail reservation check failed and NTM_GUARD_STRICT=1 (fail-closed): connection refused") + "\n" + err("error: commit blocked: Agent Mail unreachable and NTM_GUARD_STRICT=1 requires a completed reservation check") + note("Strict mode fails closed: no reservation check, no commit.")
-        : head + warn("[ntm-guard] WARN: Agent Mail unreachable (connection refused) — allowing commit WITHOUT reservation check (degraded mode)") + "\n" + warn("[ntm-guard] WARN: degraded runs are recorded; see 'ntm doctor'. Set NTM_GUARD_STRICT=1 to fail closed.") + note("By default the guard warns and lets the commit through when it cannot ask, and records the degraded run.");
+        : head + warn("[ntm-guard] WARN: Agent Mail unreachable (connection refused) — allowing commit WITHOUT reservation check (degraded mode)") + "\n" + warn("[ntm-guard] WARN: degraded runs are recorded; see 'ntm doctor'. Set NTM_GUARD_STRICT=1 to fail closed.") + note("Without strict mode the guard warns, lets the commit through and records the run for ntm doctor.");
     }
     const holder = s.leases.find((l) => glob(l.pattern, file) && l.holder !== who);
     if (holder)

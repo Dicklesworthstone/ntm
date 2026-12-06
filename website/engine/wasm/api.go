@@ -1,0 +1,643 @@
+//go:build js && wasm
+
+package main
+
+// The demos' entry points. Each takes one JSON object (a string) and returns one
+// JSON object (a string), or {"error": "..."} when the input cannot be used.
+// Anything that depends on the time takes it as "now" (RFC 3339) from the page,
+// so the same input gives the same answer on every visit and every machine.
+// Stateful coordinators are created afresh for every call.
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"syscall/js"
+	"time"
+
+	"gopkg.in/yaml.v3"
+
+	"github.com/Dicklesworthstone/ntm/internal/agent"
+	"github.com/Dicklesworthstone/ntm/internal/assign"
+	"github.com/Dicklesworthstone/ntm/internal/handoff"
+	"github.com/Dicklesworthstone/ntm/internal/health"
+	"github.com/Dicklesworthstone/ntm/internal/ratelimit"
+	"github.com/Dicklesworthstone/ntm/internal/recovery"
+	"github.com/Dicklesworthstone/ntm/internal/redaction"
+	"github.com/Dicklesworthstone/ntm/internal/reservationpath"
+	"github.com/Dicklesworthstone/ntm/internal/reservationsim"
+	"github.com/Dicklesworthstone/ntm/internal/rotation"
+	"github.com/Dicklesworthstone/ntm/internal/tmux"
+	"github.com/Dicklesworthstone/ntm/internal/tokens"
+	"github.com/Dicklesworthstone/ntm/internal/worksource"
+	"github.com/Dicklesworthstone/ntm/website/engine/web/deadlockweb"
+	"github.com/Dicklesworthstone/ntm/website/engine/web/forecastweb"
+	"github.com/Dicklesworthstone/ntm/website/engine/web/toonweb"
+)
+
+// api is merged into globalThis.ntmEngine beside check and parse.
+func api() map[string]any {
+	return map[string]any{
+		"paneHealth":         jsonCall(paneHealth),
+		"eligibility":        jsonCall(eligibility),
+		"planAllocations":    jsonCall(planAllocations),
+		"reservationPaths":   jsonCall(reservationPaths),
+		"globOverlap":        jsonCall(globOverlap),
+		"globMatch":          jsonCall(globMatch),
+		"adviseReservations": jsonCall(adviseReservations),
+		"detectDeadlocks":    jsonCall(detectDeadlocks),
+		"redact":             jsonCall(redact),
+		"toon":               jsonCall(toon),
+		"handoff":            jsonCall(readHandoff),
+		"lifecycle":          jsonCall(lifecycle),
+		"forecast":           jsonCall(forecast),
+		"pasteOrType":        jsonCall(pasteOrType),
+	}
+}
+
+type failure struct {
+	Error string `json:"error"`
+}
+
+func jsonCall[T any](f func(T) (any, error)) js.Func {
+	return js.FuncOf(func(_ js.Value, args []js.Value) any {
+		if len(args) < 1 || args[0].Type() != js.TypeString {
+			return encode(failure{"expected one argument: a JSON object as a string"})
+		}
+		var in T
+		if err := json.Unmarshal([]byte(args[0].String()), &in); err != nil {
+			return encode(failure{"input: " + err.Error()})
+		}
+		out, err := f(in)
+		if err != nil {
+			return encode(failure{err.Error()})
+		}
+		return encode(out)
+	})
+}
+
+func at(field, s string) (time.Time, error) {
+	if strings.TrimSpace(s) == "" {
+		return time.Time{}, fmt.Errorf("%s is required (RFC 3339, e.g. 2026-12-05T15:00:00Z)", field)
+	}
+	t, err := time.Parse(time.RFC3339, s)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("%s: %v", field, err)
+	}
+	return t, nil
+}
+
+/* ---------- 1. Pane reader: internal/health and internal/ratelimit ---------- */
+
+type paneIn struct {
+	Capture   string `json:"capture"`
+	AgentType string `json:"agent_type"`
+}
+
+type paneOut struct {
+	AtPrompt    bool           `json:"at_prompt"`
+	Crashed     bool           `json:"crashed"`
+	RateLimited bool           `json:"rate_limited"`
+	Issues      []health.Issue `json:"issues"`
+	Banner      string         `json:"banner,omitempty"`
+	WaitSeconds int            `json:"wait_seconds,omitempty"`
+	ResetHint   string         `json:"reset_hint,omitempty"`
+}
+
+func paneHealth(in paneIn) (any, error) {
+	atPrompt, limit, issues, crashed := health.WebClassify(in.Capture, in.AgentType)
+	if issues == nil {
+		issues = []health.Issue{}
+	}
+	out := paneOut{AtPrompt: atPrompt, Crashed: crashed, RateLimited: limit.RateLimited, Issues: issues}
+	if limit.RateLimited {
+		out.Banner = ratelimit.LiveRateLimitBanner(in.Capture, agent.AgentType(in.AgentType), 0)
+		out.WaitSeconds, out.ResetHint = limit.WaitSeconds, limit.ResetHint
+	}
+	return out, nil
+}
+
+/* ---------- 2. Ready work to agents: internal/worksource and internal/assign ---------- */
+
+type eligibilityIn struct {
+	Beads         []json.RawMessage   `json:"beads"`
+	Candidates    []string            `json:"candidates"`
+	GatedLabels   []string            `json:"gated_labels"`
+	ProgramLabels []string            `json:"program_labels"`
+	OwnedBeads    map[string]string   `json:"owned_beads"`
+	ReservedBeads map[string][]string `json:"reserved_beads"`
+	HeldMutexes   map[string]string   `json:"held_mutexes"`
+	Now           string              `json:"now"`
+}
+
+func eligibility(in eligibilityIn) (any, error) {
+	now, err := at("now", in.Now)
+	if err != nil {
+		return nil, err
+	}
+	// One bead per line, as `br` exports them: the snapshot reads JSONL.
+	var jsonl bytes.Buffer
+	candidates := in.Candidates
+	for i, raw := range in.Beads {
+		if err := json.Compact(&jsonl, raw); err != nil {
+			return nil, fmt.Errorf("beads[%d]: %v", i, err)
+		}
+		jsonl.WriteByte('\n')
+		if in.Candidates == nil {
+			var id struct {
+				ID string `json:"id"`
+			}
+			_ = json.Unmarshal(raw, &id)
+			candidates = append(candidates, id.ID)
+		}
+	}
+	snap, err := worksource.WebSnapshot(jsonl.Bytes())
+	if err != nil {
+		return nil, err
+	}
+	return snap.Filter(candidates, worksource.EligibilityPolicy{
+		GatedLabels:   in.GatedLabels,
+		ProgramLabels: in.ProgramLabels,
+		OwnedBeads:    in.OwnedBeads,
+		ReservedBeads: in.ReservedBeads,
+		HeldMutexes:   in.HeldMutexes,
+		Now:           now,
+	}), nil
+}
+
+type planBead struct {
+	ID       string   `json:"id"`
+	Title    string   `json:"title"`
+	Priority int      `json:"priority"`
+	Labels   []string `json:"labels"`
+}
+
+type planAgent struct {
+	ID                string  `json:"id"`
+	AgentType         string  `json:"agent_type"`
+	PaneIndex         int     `json:"pane_index"`
+	Idle              bool    `json:"idle"`
+	ContextUsage      float64 `json:"context_usage"`
+	ActiveAssignments int     `json:"active_assignments"`
+}
+
+type planIn struct {
+	Beads               []planBead  `json:"beads"`
+	Agents              []planAgent `json:"agents"`
+	Session             string      `json:"session"`
+	Relax               bool        `json:"relax"`
+	BVAvailable         bool        `json:"bv_available"`
+	MaxRecommendations  int         `json:"max_recommendations"`
+	AlternativesPerBead int         `json:"alternatives_per_bead"`
+}
+
+// planAllocations builds AllocationInput the way internal/cli/assign.go does
+// (buildAssignAllocationBeads and buildAssignAllocationInput) from rows a page
+// can supply, then runs NTM's planner.
+func planAllocations(in planIn) (any, error) {
+	session := in.Session
+	if session == "" {
+		session = "ntm"
+	}
+	beads := make([]assign.AllocationReadyBead, 0, len(in.Beads))
+	for _, b := range in.Beads {
+		taskType := assign.InferTaskType(b.Title)
+		beads = append(beads, assign.AllocationReadyBead{
+			ID:           b.ID,
+			Title:        b.Title,
+			TaskType:     taskType,
+			Priority:     b.Priority,
+			Labels:       append([]string(nil), b.Labels...),
+			ResourceCost: assign.EstimateBeadResourceCost(b.Title, taskType),
+		})
+	}
+	agents := make([]assign.AllocationAgent, 0, len(in.Agents))
+	totalActive, totalHeadroom := 0, 0.0
+	for _, a := range in.Agents {
+		headroom := assign.EstimateAgentResourceHeadroom(0, a.ContextUsage, "", a.ActiveAssignments)
+		totalActive += a.ActiveAssignments
+		totalHeadroom += headroom
+		agents = append(agents, assign.AllocationAgent{
+			ID:                a.ID,
+			Session:           session,
+			PaneIndex:         a.PaneIndex,
+			AgentType:         tmux.AgentType(a.AgentType).Canonical(),
+			Idle:              a.Idle,
+			ContextUsage:      a.ContextUsage,
+			ActiveAssignments: a.ActiveAssignments,
+			AssignmentLimit:   1,
+			ResourceHeadroom:  headroom,
+		})
+	}
+	sessionHeadroom := 0.0
+	if len(agents) > 0 {
+		sessionHeadroom = totalHeadroom / float64(len(agents))
+	}
+	return assign.PlanAllocations(assign.AllocationInput{
+		Relax:      in.Relax,
+		ReadyBeads: beads,
+		Agents:     agents,
+		Sessions: []assign.AllocationSession{{
+			Name:              session,
+			ActiveAssignments: totalActive,
+			AssignmentLimit:   totalActive + len(agents),
+			ResourceHeadroom:  sessionHeadroom,
+		}},
+		BVAvailable:         in.BVAvailable,
+		MaxRecommendations:  in.MaxRecommendations,
+		AlternativesPerBead: in.AlternativesPerBead,
+	}), nil
+}
+
+type pathsIn struct {
+	Title       string `json:"title"`
+	Description string `json:"description"`
+}
+
+type pathsOut struct {
+	Paths         []string `json:"paths"`
+	DeclaresOwned bool     `json:"declares_owned"`
+	Refusal       string   `json:"refusal,omitempty"`
+	RefusalCode   string   `json:"refusal_code,omitempty"`
+}
+
+// reservationPaths is the file scope `ntm assign` reserves for a bead, or the
+// reason it refuses the bead unclaimed (ntm#336).
+func reservationPaths(in pathsIn) (any, error) {
+	out := pathsOut{Paths: []string{}, DeclaresOwned: assign.DeclaresOwnedPaths(in.Description)}
+	paths, err := assign.ReservationPathsForAssignment(in.Title, in.Description)
+	switch {
+	case err == nil:
+		out.Paths = paths
+	case errors.Is(err, assign.ErrOwnedSectionHasNoPaths):
+		out.Refusal, out.RefusalCode = err.Error(), "owned_section_has_no_paths"
+	case errors.Is(err, assign.ErrNoReservationPaths):
+		out.Refusal, out.RefusalCode = err.Error(), "no_reservation_paths"
+	default:
+		return nil, err
+	}
+	return out, nil
+}
+
+/* ---------- 3. Reservations: internal/reservationpath, internal/reservationsim, coordinator deadlocks ---------- */
+
+type overlapIn struct {
+	A string `json:"a"`
+	B string `json:"b"`
+}
+
+func globOverlap(in overlapIn) (any, error) {
+	return map[string]bool{"may_overlap": reservationpath.MayOverlap(in.A, in.B)}, nil
+}
+
+type matchIn struct {
+	Pattern string `json:"pattern"`
+	Path    string `json:"path"`
+}
+
+func globMatch(in matchIn) (any, error) {
+	return map[string]bool{"matches": reservationpath.Matches(in.Pattern, in.Path)}, nil
+}
+
+type adviseIn struct {
+	Reservations            []reservationsim.ReservationRiskInput `json:"reservations"`
+	Now                     string                                `json:"now"`
+	HolderLastActive        map[string]time.Time                  `json:"holder_last_active"`
+	StaleInProgressByHolder map[string]bool                       `json:"stale_in_progress_by_holder"`
+	StaleInProgressByReason map[string]bool                       `json:"stale_in_progress_by_reason"`
+	AgentMailUnavailable    bool                                  `json:"agent_mail_unavailable"`
+	AgentMailError          string                                `json:"agent_mail_error"`
+}
+
+func adviseReservations(in adviseIn) (any, error) {
+	now, err := at("now", in.Now)
+	if err != nil {
+		return nil, err
+	}
+	return reservationsim.AdviseReservations(in.Reservations, reservationsim.ReservationAdvisorOptions{
+		Now:                     now,
+		AgentMailUnavailable:    in.AgentMailUnavailable,
+		AgentMailError:          in.AgentMailError,
+		HolderLastActive:        in.HolderLastActive,
+		StaleInProgressByHolder: in.StaleInProgressByHolder,
+		StaleInProgressByReason: in.StaleInProgressByReason,
+	}), nil
+}
+
+type deadlockIn struct {
+	Edges []deadlockweb.WaitEdge `json:"edges"`
+	Now   string                 `json:"now"`
+}
+
+func detectDeadlocks(in deadlockIn) (any, error) {
+	now, err := at("now", in.Now)
+	if err != nil {
+		return nil, err
+	}
+	return deadlockweb.DetectDeadlocks(in.Edges, deadlockweb.DetectDeadlockOptions{Now: func() time.Time { return now }}), nil
+}
+
+/* ---------- 4. Secret redaction: internal/redaction ---------- */
+
+type redactIn struct {
+	Text string `json:"text"`
+	Mode string `json:"mode"`
+}
+
+func redact(in redactIn) (any, error) {
+	cfg := redaction.DefaultConfig()
+	switch in.Mode {
+	case "", "redact":
+		cfg.Mode = redaction.ModeRedact
+	case "warn":
+		cfg.Mode = redaction.ModeWarn
+	case "block":
+		cfg.Mode = redaction.ModeBlock
+	default:
+		return nil, fmt.Errorf("mode %q: use redact, warn or block", in.Mode)
+	}
+	r := redaction.ScanAndRedact(in.Text, cfg)
+	if r.Findings == nil {
+		r.Findings = []redaction.Finding{}
+	}
+	redaction.AddLineInfo(in.Text, r.Findings)
+	return r, nil
+}
+
+/* ---------- 5. TOON: internal/robot/toon.go and internal/tokens ---------- */
+
+type toonIn struct {
+	JSON string `json:"json"`
+}
+
+type toonOut struct {
+	TOON       string `json:"toon"`
+	JSONTokens int    `json:"json_tokens"`
+	TOONTokens int    `json:"toon_tokens"`
+}
+
+// toon renders a robot payload as facts/main.go does for the encodings figure:
+// decoded into `any`, encoded as TOON, each side counted by tokens.EstimateTokens.
+func toon(in toonIn) (any, error) {
+	text := strings.TrimSpace(in.JSON)
+	var payload any
+	if err := json.Unmarshal([]byte(text), &payload); err != nil {
+		return nil, fmt.Errorf("json: %v", err)
+	}
+	t, err := toonweb.Encode(payload)
+	if err != nil {
+		return nil, err
+	}
+	return toonOut{TOON: t, JSONTokens: tokens.EstimateTokens(text), TOONTokens: tokens.EstimateTokens(t)}, nil
+}
+
+/* ---------- 6. Handoff to the prompt a fresh agent gets: internal/handoff and internal/recovery ---------- */
+
+type handoffIn struct {
+	YAML string `json:"yaml"`
+	Now  string `json:"now"`
+	Path string `json:"path"`
+}
+
+type fieldError struct {
+	Field   string `json:"field"`
+	Message string `json:"message"`
+}
+
+type handoffOut struct {
+	Valid     bool                  `json:"valid"`
+	Errors    []fieldError          `json:"errors"`
+	Quality   handoff.QualityReport `json:"quality"`
+	Injection struct {
+		FreshSpawn   string `json:"fresh_spawn"`
+		AfterClear   string `json:"after_clear"`
+		AfterCompact string `json:"after_compact"`
+	} `json:"injection"`
+}
+
+// readHandoff parses as handoff.Reader.Read does (yaml.Unmarshal, then Validate,
+// keeping a partial handoff), scores it, and renders what recovery injects.
+func readHandoff(in handoffIn) (any, error) {
+	now, err := at("now", in.Now)
+	if err != nil {
+		return nil, err
+	}
+	var h handoff.Handoff
+	if err := yaml.Unmarshal([]byte(in.YAML), &h); err != nil {
+		return nil, err // yaml.v3's errors begin "yaml: "
+	}
+	out := handoffOut{Errors: []fieldError{}}
+	for _, e := range h.Validate() {
+		out.Errors = append(out.Errors, fieldError{Field: e.Field, Message: e.Message})
+	}
+	out.Valid = len(out.Errors) == 0
+	out.Quality = h.ScoreQuality(now)
+	path := in.Path
+	if path == "" {
+		path = "handoff.yaml"
+	}
+	hc := recovery.HandoffContextFromHandoff(&h, path)
+	hc.Age = now.Sub(h.CreatedAt)
+	out.Injection.FreshSpawn = recovery.GetInjectionForType(recovery.SessionFreshSpawn, hc, nil)
+	out.Injection.AfterClear = recovery.GetInjectionForType(recovery.SessionAfterClear, hc, nil)
+	out.Injection.AfterCompact = recovery.GetInjectionForType(recovery.SessionAfterCompact, hc, nil)
+	return out, nil
+}
+
+/* ---------- 7. Rotation lifecycle (internal/rotation) and context forecast (internal/context) ---------- */
+
+type lifecycleStep struct {
+	Op           string `json:"op"` // acquire, transition, complete, abort, fail
+	Pane         string `json:"pane"`
+	Owner        string `json:"owner"`
+	OpID         string `json:"op_id"`
+	Kind         string `json:"kind"`
+	To           string `json:"to"`
+	Reason       string `json:"reason"`
+	Checkpoint   string `json:"checkpoint"`
+	RecoveryHint string `json:"recovery_hint"`
+}
+
+type lifecycleIn struct {
+	Steps []lifecycleStep `json:"steps"`
+}
+
+type paneState struct {
+	Pane           string   `json:"pane"`
+	State          string   `json:"state"`
+	Owner          string   `json:"owner,omitempty"`
+	OpID           string   `json:"op_id,omitempty"`
+	Kind           string   `json:"kind,omitempty"`
+	FailedFrom     string   `json:"failed_from,omitempty"`
+	LastCheckpoint string   `json:"last_checkpoint,omitempty"`
+	RecoveryHint   string   `json:"recovery_hint,omitempty"`
+	History        []string `json:"history"`
+}
+
+type stepOut struct {
+	Op        string     `json:"op"`
+	Pane      string     `json:"pane"`
+	Owner     string     `json:"owner"`
+	OK        bool       `json:"ok"`
+	Error     string     `json:"error,omitempty"`
+	ErrorCode string     `json:"error_code,omitempty"`
+	After     *paneState `json:"after,omitempty"`
+}
+
+type lifecycleOut struct {
+	States      []string    `json:"states"`
+	Transitions [][2]string `json:"transitions"`
+	Steps       []stepOut   `json:"steps"`
+}
+
+var lifecycleStates = []rotation.LifecycleState{
+	rotation.StateIdle, rotation.StateDraining, rotation.StateHandingOff,
+	rotation.StateVerifying, rotation.StateActive, rotation.StateFailedRecoverable,
+}
+
+// lifecycle replays steps against a new, in-memory LifecycleCoordinator (the
+// coordinator NTM uses to fence context rotation, account failover and auth
+// restarts on one pane). It also lists every transition ValidTransition allows.
+// Timestamps are left out so the answer does not depend on the clock.
+func lifecycle(in lifecycleIn) (any, error) {
+	out := lifecycleOut{Transitions: [][2]string{}, Steps: []stepOut{}}
+	for _, from := range lifecycleStates {
+		out.States = append(out.States, string(from))
+		for _, to := range lifecycleStates {
+			if rotation.ValidTransition(from, to) {
+				out.Transitions = append(out.Transitions, [2]string{string(from), string(to)})
+			}
+		}
+	}
+	c := rotation.NewLifecycleCoordinator()
+	leases := map[[2]string]*rotation.LifecycleLease{}
+	for _, s := range in.Steps {
+		key := [2]string{s.Pane, s.Owner}
+		var err error
+		switch s.Op {
+		case "acquire":
+			var lease *rotation.LifecycleLease
+			if lease, err = c.Acquire(s.Pane, s.Owner, s.OpID, s.Kind); err == nil {
+				leases[key] = lease
+			}
+		case "transition", "complete", "abort", "fail":
+			lease := leases[key]
+			if lease == nil {
+				err = fmt.Errorf("%s holds no lease on %s", s.Owner, s.Pane)
+				break
+			}
+			switch s.Op {
+			case "transition":
+				err = c.Transition(lease, rotation.LifecycleState(s.To), s.Reason)
+			case "complete":
+				err = c.Complete(lease, s.Reason)
+			case "abort":
+				err = c.Abort(lease, s.Reason)
+			case "fail":
+				err = c.FailRecoverable(lease, s.Checkpoint, s.Reason, s.RecoveryHint)
+			}
+		default:
+			return nil, fmt.Errorf("step op %q: use acquire, transition, complete, abort or fail", s.Op)
+		}
+		step := stepOut{Op: s.Op, Pane: s.Pane, Owner: s.Owner, OK: err == nil}
+		if err != nil {
+			step.Error = err.Error()
+			switch {
+			case errors.Is(err, rotation.ErrLifecycleLeaseHeld):
+				step.ErrorCode = "lease_held"
+			case errors.Is(err, rotation.ErrLeaseFenced):
+				step.ErrorCode = "lease_fenced"
+			case errors.Is(err, rotation.ErrInvalidTransition):
+				step.ErrorCode = "invalid_transition"
+			}
+		}
+		if snap, ok := c.Snapshot(s.Pane); ok {
+			ps := paneState{
+				Pane: snap.PaneKey, State: string(snap.State), Owner: snap.OwnerID, OpID: snap.OpID, Kind: snap.Kind,
+				FailedFrom: string(snap.FailedFrom), LastCheckpoint: snap.LastCheckpoint, RecoveryHint: snap.RecoveryHint,
+				History: []string{},
+			}
+			for _, t := range snap.History {
+				ps.History = append(ps.History, string(t.From)+"→"+string(t.To))
+			}
+			step.After = &ps
+		}
+		out.Steps = append(out.Steps, step)
+	}
+	return out, nil
+}
+
+type contextReading struct {
+	Key          string `json:"key"`
+	Generation   string `json:"generation"`
+	Tokens       int64  `json:"tokens"`
+	ContextLimit int64  `json:"context_limit"`
+	ObservedAt   string `json:"observed_at"`
+}
+
+type forecastIn struct {
+	Readings []contextReading `json:"readings"`
+}
+
+type forecastOut struct {
+	Key                 string  `json:"key"`
+	Level               string  `json:"level"`
+	ObservedAt          string  `json:"observed_at"`
+	Usage               float64 `json:"usage"`
+	Tokens              int64   `json:"tokens"`
+	ContextLimit        int64   `json:"context_limit"`
+	TokensPerMinute     float64 `json:"tokens_per_minute"`
+	MinutesToExhaustion float64 `json:"minutes_to_exhaustion"`
+	Samples             int     `json:"samples"`
+	WindowMinutes       float64 `json:"window_minutes"`
+}
+
+// forecast feeds readings, oldest first, to a new ExhaustionForecaster (the
+// coordinator's context forecaster), one observation pass per reading at that
+// reading's time, and returns every advisory it raises.
+func forecast(in forecastIn) (any, error) {
+	rs := append([]contextReading(nil), in.Readings...)
+	type timed struct {
+		r contextReading
+		t time.Time
+	}
+	ts := make([]timed, 0, len(rs))
+	for i, r := range rs {
+		t, err := at(fmt.Sprintf("readings[%d].observed_at", i), r.ObservedAt)
+		if err != nil {
+			return nil, err
+		}
+		ts = append(ts, timed{r, t})
+	}
+	sort.SliceStable(ts, func(i, j int) bool { return ts[i].t.Before(ts[j].t) })
+	f := forecastweb.NewExhaustionForecaster()
+	out := map[string][]forecastOut{"forecasts": {}}
+	for _, x := range ts {
+		for _, fc := range f.Observe([]forecastweb.ForecastObservation{{
+			Key: x.r.Key, Generation: x.r.Generation, Tokens: x.r.Tokens, ContextLimit: x.r.ContextLimit, ObservedAt: x.t,
+		}}, x.t) {
+			p := fc.Prediction
+			out["forecasts"] = append(out["forecasts"], forecastOut{
+				Key: fc.Key, Level: fc.Level, ObservedAt: fc.ObservedAt.UTC().Format(time.RFC3339),
+				Usage: p.CurrentUsage, Tokens: p.CurrentTokens, ContextLimit: p.ContextLimit,
+				TokensPerMinute: p.TokenVelocity, MinutesToExhaustion: p.MinutesToExhaustion,
+				Samples: p.SampleCount, WindowMinutes: p.WindowDuration,
+			})
+		}
+	}
+	return out, nil
+}
+
+/* ---------- 8. Paste or type: internal/tmux needsBufferSend ---------- */
+
+type pasteIn struct {
+	AgentType string `json:"agent_type"`
+	Text      string `json:"text"`
+}
+
+func pasteOrType(in pasteIn) (any, error) {
+	return map[string]bool{"paste": tmux.WebNeedsBufferSend(tmux.AgentType(in.AgentType), in.Text)}, nil
+}

@@ -5,14 +5,14 @@ import { protect, renderProtect } from "./chapters/protect";
 import { recover, renderRecover } from "./chapters/recover";
 import { renderSend, send } from "./chapters/send";
 import { renderSpawn, spawn } from "./chapters/spawn";
-import { renderTmux, tmux } from "./chapters/tmux";
+import { renderTmux, tmux, TOOLS } from "./chapters/tmux";
 import { renderWatch, watch } from "./chapters/watch";
 import { api, facts, goVersion, grouped, history, install, lines, releasesByMonth, thousands, version } from "./data";
 import { blob, readmeUrl, repo } from "./layout";
 import { words } from "./words";
 import { arch } from "./arch";
 import { searchIndex } from "./search";
-import { escape, icon, title, type Chapter } from "./parts";
+import { escape, icon, spell, title, type Chapter } from "./parts";
 import { command, create, DEFAULT_COUNTS, feedHtml, stepper, swarmFallback, tally } from "./figures/_swarm-model";
 
 const first = create(DEFAULT_COUNTS);
@@ -61,11 +61,11 @@ const hero = () => `
 <div class="hero-grid wrap">
 <div class="hero-copy"><p class="pill"><span class="joint on" aria-hidden="true"></span>Open source<i></i>v${escape(version)}<i></i>Linux and macOS</p>
 <h1 class="d1" id="hero-title"><span>Run a swarm</span> <span>of coding agents</span> <span><em class="g">in tmux</em>.</span></h1>
-<p class="lede">NTM runs Claude Code, Codex, Grok Build and nine other coding-agent CLIs as one team in tmux. It reads every pane, hands each idle agent its next task, keeps agents off each other’s files, and picks up where it left off after a crash.</p>
+<p class="lede">Claude Code, Codex, Grok Build and nine more coding agents, working as one team in tmux. NTM reads every pane and hands each idle agent its next task.</p>
 <ul class="hero-points" aria-label="What NTM does">${HERO_POINTS.map(([c, v]) => `<li style="--chapter:${c.colour}"><a href="#${c.id}"><b>${c.short}</b><span>${v}</span></a></li>`).join("")}</ul>
 <div class="cta"><a class="btn go" href="#spawn">See how it works${icon("down")}</a><a class="btn" href="${repo}">${icon("star")}Star on GitHub</a></div>
 <div class="oneliner"><code><span class="c">$</span> curl -fsSL …/install.sh | bash -s -- --easy-mode</code>${copyButton(install, "Copy the install command")}</div></div>
-<div class="stage"><div class="screen" aria-label="A simulated NTM session: a tmux window split into one pane per agent, each titled with its type, number and Agent Mail name, and a status line underneath.">${swarmFallback()}</div>
+<div class="stage"><div class="screen" aria-label="An NTM session demo: a tmux window split into one pane per agent, each titled with its type, number and Agent Mail name, and a status line underneath.">${swarmFallback()}</div>
 <div class="feed" aria-hidden="true"><p class="feed-head"><span class="joint on"></span>Activity<small>ntm --robot-events</small></p><ol data-feed>${feedHtml(first)}</ol></div>
 <p class="callout c-read" aria-hidden="true"><i></i><span><b>DO_NOT_INTERRUPT</b> read from the screen</span></p>
 <p class="callout c-send" aria-hidden="true"><i></i><span><b>delivered</b> checked on screen after Enter</span></p></div>
@@ -74,9 +74,9 @@ const hero = () => `
 <div class="console-mix"><p class="micro">Compose the swarm</p><div class="steppers">${stepper("cc", "Claude Code", first.counts.cc)}${stepper("cod", "Codex", first.counts.cod)}${stepper("grok", "Grok Build", first.counts.grok)}${stepper("omp", "Oh My Pi", first.counts.omp)}</div></div>
 <div class="console-cmd"><p class="micro">The command</p><div class="cmdline"><code data-cmd>${words(escape(firstCmd))}</code>${copyButton(firstCmd, "Copy the spawn command")}</div><p class="micro">ntm --robot-terse</p><code class="terse" data-terse aria-live="off">${escape(firstTally.terse)}</code></div>
 <div class="console-out"><p class="tally"><b data-n="working">${firstTally.working}</b> working <span class="sep"></span> <b data-n="idle">${firstTally.idle}</b> idle <span class="sep"></span> <b data-n="limited" class="warn">${firstTally.limited}</b> rate limited</p><div class="tallybar" aria-hidden="true"><i data-bar="working" style="width:${(firstTally.working / first.panes.length) * 100}%"></i><i data-bar="idle" style="width:${(firstTally.idle / first.panes.length) * 100}%"></i><i data-bar="limited"></i></div><p class="tallykeys"><span><b data-n="done">${firstTally.done}</b> tasks closed</span><span><b data-n="ready">${firstTally.ready}</b> ready</span></p></div>
-<button type="button" class="console-pause" data-pause aria-label="Pause the simulation" aria-pressed="false"><span class="on">${icon("pause")}</span><span class="off">${icon("play")}</span></button>
+<button type="button" class="console-pause" data-pause aria-label="Pause the demo" aria-pressed="false"><span class="on">${icon("pause")}</span><span class="off">${icon("play")}</span></button>
 </div>
-<p class="console-note">A simulated session. Pane titles, Agent Mail names, states and the status line follow NTM’s formats; the agents’ output and the activity feed are illustrative. Change the mix and the window re-tiles. When an agent goes idle it is handed the next ready task.</p></div>
+<p class="console-note"><span class="tagged example">Interactive demo</span> Change the mix and the window re-tiles. Each idle agent is handed the next ready task. Pane titles, Agent Mail names, states and the <code>--robot-terse</code> line are NTM’s own formats.</p></div>
 </section>
 <div class="wrap"><ul class="stats">${stats()
   .map(([n, label, note, to]) => `<li><a href="${to}"><b>${n}</b><strong>${label}</strong><span>${note}</span></a></li>`)
@@ -86,7 +86,7 @@ const stats = (): [string, string, string, string][] => [
   [String(facts.harnesses.length), "agent CLIs", "Claude Code, Codex, Gemini, Antigravity, Grok Build, OpenCode, Oh My Pi, Pi, Cursor, Windsurf, Aider and Ollama.", "#harnesses"],
   [String(facts.robot.commands.length), "robot commands", "One JSON envelope and three exit codes across all of them.", "#robot"],
   [String(api.operations), "REST operations", `OpenAPI ${api.openapi}, generated from the router that <code>ntm serve</code> runs.`, "#api"],
-  ["0", "automatic resends", "A prompt whose delivery is uncertain after a crash waits for you to check the pane.", "#crash"],
+  ["0", "duplicate prompts after a crash", "Resume reuses finished work and holds any unconfirmed send until you check it.", "#crash"],
   ["1", "Go binary", "Pure Go with no cgo. Besides your agent CLIs it needs only tmux; the other tools are optional.", "#integrations"],
   [thousands(lines.tests), "lines of tests", `${(lines.tests / lines.code).toFixed(1)} lines of test for every line of code, in ${grouped(lines.testFuncs)} test functions.`, `${repo}/tree/main/e2e`],
 ];
@@ -95,7 +95,7 @@ const close = () => `
 <section class="libcta" id="install" aria-labelledby="install-title"><div class="lattice" aria-hidden="true"></div><div class="wrap"><div class="reveal">
 <p class="kick"><span class="joint on" aria-hidden="true"></span>Install</p>
 <h2 class="d2" id="install-title">${title("Install it and *start a swarm*.")}</h2>
-<p class="lede">NTM needs tmux and whichever agent CLIs you want to run. ${escape(facts.harnesses.length === 12 ? "All twelve" : `All ${facts.harnesses.length}`)} harnesses are built in; Beads, bv, Agent Mail, CASS and the rest add features when they are installed and stay out of the way when they are not. <code>ntm deps -v</code> tells you what it found.</p>
+<p class="lede">One required dependency: tmux, plus the agent CLIs you run. ${escape(facts.harnesses.length === 12 ? "All twelve" : `All ${facts.harnesses.length}`)} harnesses are built in, and Beads, bv, Agent Mail, CASS and ${spell(TOOLS.length - 4)} more tools add features when they’re installed. <code>ntm deps -v</code> shows what NTM found.</p>
 <div class="installs">
 <div class="install-main"><p class="micro">Install script (Linux, macOS)</p><div class="cmdline big"><code>${words(escape(install))}</code>${copyButton(install, "Copy the install command")}</div></div>
 <div class="install-alt"><p class="micro">Homebrew</p><div class="cmdline"><code>brew install dicklesworthstone/tap/ntm</code>${copyButton("brew install dicklesworthstone/tap/ntm", "Copy the Homebrew command")}</div></div>
@@ -121,7 +121,7 @@ ntm --robot-snapshot</code></pre>
 <ol class="ship-bars" aria-label="Releases per month">${cadence
   .map(([m, n], i) => `<li style="--h:${(n / cadenceMax) * 100}%"${i === cadence.length - 1 ? ' class="now"' : ""}><b>${n}</b><i aria-hidden="true"></i><span><abbr title="${escape(month(`${m}-15`))}">${escape(monthShort(m))}</abbr>${m.endsWith("-01") || i === 0 ? `<small>${m.slice(0, 4)}</small>` : ""}</span></li>`)
   .join("")}</ol></div>
-<p class="fine">Facts on this page were read from commit <a class="txt" href="${repo}/commit/${history.commit}"><code>${escape(history.commit)}</code></a> (${escape(history.date)}) when the site was built.</p>
+<p class="fine">Every number on this page is computed from NTM’s source at commit <a class="txt" href="${repo}/commit/${history.commit}"><code>${escape(history.commit)}</code></a> (${escape(history.date)}), when this page was built.</p>
 </div></div></section>`;
 
 /** The search palette: opened with the header button, "/" or Ctrl/Cmd+K. */

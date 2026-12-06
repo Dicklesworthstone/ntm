@@ -45,7 +45,7 @@ export function renderAssign() {
 <div class="graph-wrap"><svg class="chart graph-art" viewBox="0 0 760 360" role="img" aria-label="A dependency graph of twelve tasks, coloured by state, with the agent working on each."></svg>
 <div class="graph-side"><ul class="agents-now" data-agents></ul><ol class="events" data-events aria-live="polite"></ol></div></div>
 <ul class="legend"><li class="k-ready">ready</li><li class="k-work">in progress</li><li class="k-done">closed</li><li class="k-blocked">waiting on a dependency</li><li class="k-gated">gated for a person</li></ul>`,
-        note: "A worked example drawn by the page. The rules are NTM's: `bv --robot-plan` supplies the ranking, and NTM claims inside one transaction on Beads' SQLite database, checking open status, blockers, operator-gated labels, deferred and template flags, and `mutex:` groups (internal/bv/bv.go). Built-in gate labels are `operator-gated`, `human-gated`, `needs-operator` and `business-input`; a project can add its own but not remove these.",
+        note: "Ranking from `bv --robot-plan`. Eight gate labels are built in, `human-gated` among them; projects add their own, and the built-ins always apply.",
       }),
     }) +
     section({
@@ -65,9 +65,9 @@ export function renderAssign() {
         body: `<div class="locks">
 <ul class="tree" data-tree></ul>
 <div class="presets" role="group" aria-label="What happens next" data-actions></div>
-<div class="toggles">${toggle("down", "Agent Mail is unreachable")}${toggle("strict", "NTM_GUARD_STRICT=1")}</div>
+<div class="toggles">${toggle("down", "Agent Mail goes down")}${toggle("strict", "NTM_GUARD_STRICT=1", true)}</div>
 <pre class="well log" data-log aria-live="polite"></pre></div>`,
-        note: "Guard output is quoted from internal/cli/guards_check.go. Leases last an hour and are renewed 15 minutes before they lapse while the task is open. Force-release is gated by `automation.force_release` (`never`, `approval` or `auto`; `approval` by default), and an approval is spent once, on the exact reservation it names.",
+        note: "Guard output quoted from guards_check.go. Leases run an hour and renew 15 minutes early while the task is open.",
       }),
     }) +
     chapterClose

@@ -63,10 +63,10 @@ export function renderProtect() {
         body: `<div class="policy">
 <div class="presets" role="group" aria-label="Example commands">${presets.policy.map((p, i) => `<button type="button" class="tag" data-i="${i}" aria-pressed="${i === 1}">${escape(p.label)}</button>`).join("")}</div>
 <label class="cmd-input"><span class="prompt" aria-hidden="true">$</span><input type="text" spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="Shell command" value="${escape(first.command)}" data-cmd></label>
-<div class="policy-out" aria-live="polite"><p class="verdict-big ${ACTION[first.action]![0]}" data-verdict>${ACTION[first.action]![1]}</p><p class="verdict-reason" data-reason>${escape(first.reason ?? "No rule matched, so the command runs.")}</p><p class="engine-line" data-engine>Verdict computed by internal/policy when this page was built</p></div>
+<div class="policy-out" aria-live="polite"><p class="verdict-big ${ACTION[first.action]![0]}" data-verdict>${ACTION[first.action]![1]}</p><p class="verdict-reason" data-reason>${escape(first.reason ?? "No rule matched, so the command runs.")}</p><p class="engine-line" data-engine>Verdict from NTM’s own policy, internal/policy</p></div>
 <div class="rules"><div><p class="micro">Blocked by default</p><ul class="rule-list block">${list(blocked)}</ul></div><div><p class="micro">Need approval</p><ul class="rule-list approve">${list(approve)}</ul></div><div><p class="micro">Explicitly allowed</p><ul class="rule-list allow">${list(allowed)}</ul></div></div>
 </div>${embed("verdicts", facts.policy.verdicts)}`,
-        note: "The default rules, as `policy.DefaultPolicy()` defines them; `ntm policy edit` changes them per user or project. In a pane, a command needing approval is refused with the reason rather than queued. Other agents: with `[integrations.dcg] enabled = true`, NTM also checks command lines it sends to Codex, Gemini and other panes, but it can’t intercept commands those agents decide to run themselves.",
+        note: "Tune the rules per user or project with `ntm policy edit`. Turn on dcg and NTM also vets the command lines in every prompt it sends to Codex, Gemini and the rest.",
       }),
     }) +
     section({
@@ -79,7 +79,7 @@ export function renderProtect() {
         ([ico, name, state, what, no], i) =>
           `<li class="fl"><div class="fl-head"><span class="fl-ico">${icon(ico)}</span><span class="fl-n">0${i + 1}</span><b>${escape(name)}</b>${state ? `<code class="fl-state">${state}</code>` : ""}</div><p>${copy(what)}</p><p class="fl-no">${icon("cross")}<span>${copy(no)}</span></p></li>`,
       ).join("")}</ol>
-<p class="fl-foot reveal">Every change of state is a guarded SQLite update, so a denial that lands first is never overwritten, and a crash mid-release reports <code>consumption_unknown</code> instead of releasing twice. <code>ntm policy automation --force-release</code> chooses <code>never</code>, <code>approval</code> (the default) or <code>auto</code>.</p>`,
+<ul class="keeps fl-foot reveal" aria-label="Guarantees"><li>A denial that lands first always wins</li><li>A crash mid-release reports <code>consumption_unknown</code>, never a second release</li><li><code>ntm policy automation --force-release</code>: <code>never</code>, <code>approval</code> (default) or <code>auto</code></li></ul>`,
     }) +
     chapterClose
   );

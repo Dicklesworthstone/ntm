@@ -1,0 +1,12 @@
+//go:build js
+
+package events
+
+import "os"
+
+// tryLockEventLogFile and unlockEventLogFile exist only in the browser build of
+// the ntm-tool.com figures, which never write NTM's event log. They are supplied
+// through `go build -overlay` (see ../build.sh) and are not part of NTM's source tree.
+func tryLockEventLogFile(*os.File) (bool, error) { return true, nil }
+
+func unlockEventLogFile(*os.File) {}

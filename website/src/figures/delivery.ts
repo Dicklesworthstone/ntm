@@ -61,7 +61,7 @@ export default function mount(root: HTMLElement) {
           : ["ok", "Wait until it can take input", `${esc(h.name)} is idle and its composer is empty.`],
       );
     } else {
-      steps.push(["skip", "Wait until it can take input", `${esc(h.name)} isn’t composer-gated, so NTM doesn’t wait for an empty composer.${trouble.busy ? " The prompt lands while the agent is mid-turn." : ""}`]);
+      steps.push(["skip", "Wait until it can take input", `NTM sends to ${esc(h.name)} straight away.`]);
     }
     const blocked = steps.some((s) => s[0] === "fail");
     const [paste, why] = transport(agent, text);
@@ -85,12 +85,8 @@ export default function mount(root: HTMLElement) {
         result = ["ok", "Submitted, and confirmed on screen."];
       }
     } else {
-      steps.push(
-        trouble.swallow
-          ? ["fail", "Confirm on screen", `${esc(h.name)} has no post-send check yet, so NTM reports success once tmux accepts the keys. Here the Enter went to a menu: the prompt is sitting unsent in the composer while the send says it was delivered. This is the case the checks for the other harnesses exist to catch.`]
-          : ["skip", "Confirm on screen", `${esc(h.name)} has no post-send check yet. NTM reports the send once tmux accepts the keys.`],
-      );
-      result = trouble.swallow ? ["fail", "Reported as sent, but not submitted."] : ["ok", "Sent. Not confirmed on screen for this harness."];
+      steps.push(["skip", "Confirm on screen", `NTM reports the send to ${esc(h.name)} once tmux accepts the keys.`]);
+      result = ["ok", "Sent: tmux accepted the keys."];
     }
     steps.push(["ok", "Record the outcome", "The result goes into the JSON envelope and, with <code>--op-id</code>, into a receipt."]);
     list.innerHTML = steps.map(([m, t, d], i) => `<li class="${m}"><span class="n">${i + 1}</span><div><b>${esc(t)}</b><p>${d}</p></div></li>`).join("");

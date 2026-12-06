@@ -36,7 +36,7 @@ async function mount(el: HTMLElement) {
     console.error(`Figure ${el.dataset.fig} did not start`, error);
     const note = document.createElement("p");
     note.className = "noscript";
-    note.textContent = "This figure didn’t load. Reloading the page usually brings it back.";
+    note.textContent = "This figure needs a reload. Refresh the page to bring it back.";
     (el.querySelector(".fig-body") ?? el).append(note);
   }
 }

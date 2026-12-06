@@ -30,12 +30,12 @@ function ntmResume(step: Step, phase: number, done: boolean): Verdict {
     return ["keep", step.kind === "command" ? "The receipt shows the process group settled with exit 0. Resume uses that result and does not run the command again." : "The outcome was saved before the step itself was marked finished. Resume restores it from the receipt without repeating anything."];
   if (step.kind === "prompt") {
     if (phase === 0)
-      return ["stop", "The receipt says <code>sending</code> and nothing confirmed submission, so the agent may or may not have the prompt. Resume refuses to send it again. Check the pane, then record what you saw with <code>ntm pipeline recover … --step-id " + step.id + " --accept-delivery</code>; resume then collects the response without resending."];
+      return ["stop", "The receipt says <code>sending</code>, with no confirmed submission. Resume holds the step rather than risk sending it twice. Check the pane, then record what you saw with <code>ntm pipeline recover … --step-id " + step.id + " --accept-delivery</code>; resume then collects the response without resending."];
     return ["watch", "The prompt was confirmed submitted. Resume goes back to the same tmux host and physical pane and keeps collecting the response. Nothing is resent."];
   }
   if (step.kind === "command")
-    return ["stop", "The launch was recorded and nobody saw the process group finish. The receipt is unresolved, so resume will not start the command again. Verify it and its children finished, then supply the exit code and output with <code>--accept-command</code>."];
-  if (phase === 0) return ["stop", "The message may have reached the thread. Resume refuses to post it again; read the inbox before choosing <code>--mode=restart-failed</code>."];
+    return ["stop", "The launch was recorded but its finish wasn’t, so resume holds the command rather than start it twice. Once it and its children are done, supply the exit code and output with <code>--accept-command</code>."];
+  if (phase === 0) return ["stop", "The post was recorded but not confirmed, so resume holds it rather than post twice. Read the inbox, then choose <code>--mode=restart-failed</code> if it never arrived."];
   return ["keep", "Delivered, and the receipt says so. Its output is restored without sending again."];
 }
 
@@ -81,7 +81,7 @@ export default function mount(root: HTMLElement) {
     const fn = who === "ntm" ? ntmResume : loopResume;
     report.innerHTML = `<p class="micro">${who === "ntm" ? "ntm pipeline resume run-… --mode=continue" : "while ! ./pipeline.sh; do sleep 5; done"}</p><ul class="verdicts">${STEPS.map((s, i) => {
       const [v, text] = fn(s, i === cur ? phase : -1, i < done);
-      return `<li class="${v}"><b>${s.id}</b><span class="vtag">${{ keep: "kept", run: "runs", watch: "resumes watching", stop: who === "ntm" ? "waits for you" : "repeats" }[v]}</span><p>${text}</p></li>`;
+      return `<li class="${v}"><b>${s.id}</b><span class="vtag">${{ keep: "kept", run: "runs", watch: "resumes watching", stop: who === "ntm" ? "held safely" : "repeats" }[v]}</span><p>${text}</p></li>`;
     }).join("")}</ul>`;
   }
 

@@ -1,0 +1,12 @@
+package toonweb
+
+// Encode renders a payload as TOON with NTM's pure-Go encoder, using the tab
+// delimiter that robot's TOONRenderer defaults to (renderer.go NewTOONRenderer).
+// toon.go beside this file is internal/robot/toon.go with only its package
+// clause changed by ../build.sh, so the browser build does not link all of
+// internal/robot; in a browser there is no toon_rust binary to prefer.
+//
+// This file exists only in the browser build of the ntm-tool.com figures.
+func Encode(payload any) (string, error) {
+	return toonEncodePureGo(payload, "\t")
+}

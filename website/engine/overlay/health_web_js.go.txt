@@ -1,0 +1,19 @@
+//go:build js
+
+package health
+
+import "github.com/Dicklesworthstone/ntm/internal/ratelimit"
+
+// WebClassify reads one pane capture with the three detectors that
+// calibration_test.go's classifyCalibration scores against
+// testdata/calibration/manifest.json: the prompt, the provider's live
+// rate-limit banner, and errors (a crash among them).
+//
+// It exists only in the browser build of the ntm-tool.com figures, supplied
+// through `go build -overlay` (see ../build.sh); it is not part of NTM's source tree.
+func WebClassify(output, agentType string) (atPrompt bool, limit ratelimit.RateLimitDetection, issues []Issue, crashed bool) {
+	_, atPrompt = outputAfterMostRecentPrompt(output, agentType)
+	limit = detectRateLimit(output, agentType, 0)
+	issues = detectErrorsForAgent(output, agentType)
+	return atPrompt, limit, issues, hasIssueType(issues, "crash")
+}

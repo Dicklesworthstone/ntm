@@ -54,14 +54,14 @@ export function renderSend() {
         room: [1520, 1070, 780],
         body: `<div class="delivery">
 <div class="delivery-in">
-<div class="field"><span>Agent</span>${seg("agent", "Agent", [["cc", "Claude Code"], ["cod", "Codex"], ["grok", "Grok Build"], ["oc", "OpenCode"], ["gmi", "Gemini CLI"]], "cc")}</div>
+<div class="field"><span>Agent</span>${seg("agent", "Agent", [["cc", "Claude Code"], ["cod", "Codex"], ["grok", "Grok Build"], ["oc", "OpenCode"], ["omp", "Oh My Pi"]], "cc")}</div>
 <div class="field"><span>Prompt</span><div class="presets" role="group" aria-label="Example prompts">${PROMPTS.map(([l], i) => `<button type="button" class="tag" data-prompt="${i}" aria-pressed="${i === 1}">${l}</button>`).join("")}</div><textarea class="prompt-box" rows="3" spellcheck="false" aria-label="Prompt text" data-prompt-text>${PROMPTS[1]![1]}</textarea></div>
 <div class="field"><span>Trouble</span><div class="toggles">${toggle("busy", "Agent is mid-turn")}${toggle("respawned", "Pane was respawned")}${toggle("swallow", "A menu eats the Enter")}</div></div>
 </div>
 <ol class="steps" data-steps aria-live="polite"></ol>
 <p class="outcome" data-outcome></p>
 </div>${embed("harness", harness)}${embed("prompts", PROMPTS)}`,
-        note: "A worked example drawn by the page, following internal/tmux/session.go (`needsBufferSend`, the guarded key sends and the `Verify…SubmissionContext` functions) and internal/dispatch. Gemini CLI, Antigravity, Cursor, Windsurf, Aider and Ollama have no post-send screen check yet; their sends are reported once tmux accepts the keys.",
+        note: "Every send gets the transport choice and identity fence. Claude Code, Codex, Grok Build, OpenCode, Oh My Pi and Pi are also confirmed on screen.",
       }),
     }) +
     section({
@@ -86,7 +86,7 @@ export function renderSend() {
 <button type="button" class="preset ghost" data-op="reset">Start over</button></div>
 <pre class="well log" data-log aria-live="polite"></pre>
 <p class="tally small"><b data-n="typed">0</b> prompts typed into panes <span class="sep"></span> <b data-n="calls">0</b> calls</p>`,
-        note: "Receipts store a SHA-256 of the message and its length, never the text. `ntm --robot-send-receipt=deploy-42` reads one back. Per target, the admission state is one of `submitted`, `rejected`, `not_attempted` or `unknown`.",
+        note: "Receipts keep a SHA-256 and length, never the text. `ntm --robot-send-receipt=deploy-42` reads one back.",
       }),
     }) +
     chapterClose

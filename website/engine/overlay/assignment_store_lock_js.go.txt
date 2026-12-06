@@ -1,0 +1,27 @@
+//go:build js
+
+package assignment
+
+import (
+	"context"
+	"errors"
+	"os"
+)
+
+// The assignment store's file lock, for the browser build of the ntm-tool.com
+// figures only, which never open the store on disk. Supplied through
+// `go build -overlay` (see ../build.sh); not part of NTM's source tree.
+type lockedFile struct {
+	path string
+	file *os.File
+}
+
+func openLockedFile(context.Context, string) (*lockedFile, error) {
+	return nil, errors.New("assignment: store locks are unavailable in the browser build")
+}
+
+func (l *lockedFile) unlockAndClose() {}
+
+func (l *lockedFile) release(bool) {}
+
+func syncAssignmentDirectory(string) error { return nil }

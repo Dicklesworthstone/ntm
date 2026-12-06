@@ -1,0 +1,19 @@
+//go:build js
+
+package worksource
+
+import "context"
+
+// WebSnapshot builds a Snapshot from Beads JSONL that is already in memory,
+// with the decoder Read uses on `br` export output. The browser has no br and
+// no checkout, so Identity stays empty; Filter does not consult it.
+//
+// It exists only in the browser build of the ntm-tool.com figures, supplied
+// through `go build -overlay` (see ../build.sh); it is not part of NTM's source tree.
+func WebSnapshot(jsonl []byte) (*Snapshot, error) {
+	issues, err := decodeIssues(context.Background(), jsonl, false)
+	if err != nil {
+		return nil, err
+	}
+	return &Snapshot{issues: issues}, nil
+}

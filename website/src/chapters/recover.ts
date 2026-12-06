@@ -11,7 +11,7 @@ export const recover: Chapter = {
   colour: "#f9e2af",
   title: "After a crash, *nothing runs twice by accident*.",
   thesis:
-    "NTM records what it is about to do before doing it. On resume, finished work keeps its result and anything uncertain waits for a person, so a prompt is never sent twice by accident.",
+    "NTM records what it is about to do before doing it. On resume, finished work keeps its result and NTM never guesses about the rest, so a prompt is never sent twice by accident.",
   sections: [
     ["crash", "Pull the plug"],
     ["rotation", "Context rotation"],
@@ -32,7 +32,7 @@ const KIT: [icon: keyof typeof ICONS, colour: string, name: string, what: string
   ["chat", "#cba6f7", "`ntm sessions save`", "`ntm sessions resume` puts each agent back into its own conversation, and stops rather than guess.", ["working directories", "launch settings", "conversation bindings"]],
   ["handoff", "#89b4fa", "Handoffs", "The next `ntm spawn` of the session hands the latest one to the new agents before your prompt.", ["goal", "current task", "decisions", "next steps"]],
   ["receipt", "#a6e3a1", "Pipeline receipts", "Resume reuses settled steps and stops on uncertain ones; cleanup keeps any run with an open receipt.", ["prompts", "commands", "selectors", "mail", "reservations"]],
-  ["chain", "#f38ba8", "Audit log", "Each entry carries the SHA-256 of the one before; `ntm audit verify` checks the chain. Tamper-evident, not signed.", ["actor", "event", "target", "prev_hash", "checksum"]],
+  ["chain", "#f38ba8", "Audit log", "Hash-chained and tamper-evident: each entry carries the SHA-256 of the one before, and `ntm audit verify` checks the chain.", ["actor", "event", "target", "prev_hash", "checksum"]],
   ["clock", "#94e2d5", "Timelines and history", "A cursor lets a dashboard or an agent ask for everything since the last event it saw.", ["session timeline", "prompt history", "attention feed"]],
 ];
 
@@ -55,7 +55,7 @@ export function renderRecover() {
         body: `<div class="crash-controls"><div class="btnrow"><button type="button" class="btn sm go" data-act="run">${icon("play")}Run</button><button type="button" class="btn sm danger" data-act="crash" disabled>${icon("bolt")}Crash now</button><button type="button" class="btn sm" data-act="resume" disabled>${icon("redo")}Resume</button></div>${seg("who", "Who resumes", [["ntm", "NTM"], ["loop", "A retry loop"]], "ntm")}</div>
 <ol class="pipe" data-pipe></ol>
 <div class="report" data-report aria-live="polite"></div>`,
-        note: "A worked example drawn by the page, following internal/pipeline: delivery, command, selector, mail and reservation receipts, and the `continue`, `restart-failed` and `force-iter` resume modes. An uncertain receipt is settled only by `ntm pipeline recover … --accept-delivery` (or `--accept-command`, `--accept-selector`) after a person has checked, and that records an observation without sending anything.",
+        note: "Settle a held step with one command after a look: `ntm pipeline recover … --accept-delivery` records what you saw and sends nothing.",
       }),
     }) +
     section({
@@ -72,11 +72,11 @@ export function renderRecover() {
         kind: "example",
         source: ["context", "rotation"],
         room: [410, 450, 470],
-        body: `<div class="btnrow"><button type="button" class="btn sm go" data-act="go">${icon("play")}Run</button><button type="button" class="btn sm" data-act="reset">${icon("redo")}Reset</button>${toggle("nocompact", "Compaction doesn’t free enough")}</div>
+        body: `<div class="btnrow"><button type="button" class="btn sm go" data-act="go">${icon("play")}Run</button><button type="button" class="btn sm" data-act="reset">${icon("redo")}Reset</button>${toggle("nocompact", "Go all the way to a hand-off")}</div>
 <svg class="chart rot-art" viewBox="0 0 720 250" role="img" aria-label="Context used over time for one pane, with the warning and urgent thresholds."></svg>
 <ol class="fsm" data-fsm>${["idle", "draining", "handing_off", "verifying", "active"].map((s) => `<li data-s="${s}"><code>${s}</code></li>`).join("")}</ol>
 <p class="verdict-line" data-say aria-live="polite"></p>`,
-        note: "Context rotation is opt-in in the config. Each phase of a rotation is journaled, so an interrupted one stops for `ntm rotate context recover … --action=accept` or `--action=abort` instead of starting again. Both panes are fenced against new work while ownership moves.",
+        note: "Switch it on in the config. Every phase is journaled: an interrupted rotation waits for `ntm rotate context recover` to accept or abort it, never starting over.",
       }),
     }) +
     section({
