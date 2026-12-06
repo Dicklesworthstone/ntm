@@ -350,6 +350,12 @@ func (d *CompletionDetector) checkAll(ctx context.Context, events chan<- Complet
 		default:
 			event, checkErr := d.checkAssignment(ctx, a)
 			if checkErr != nil {
+				if ctx.Err() != nil {
+					// Shutdown landed mid-check: the pane lookups failed
+					// because the scan was canceled, which says nothing
+					// about the assignment.
+					return
+				}
 				slog.Warn("completion detector rejected assignment", "bead", a.BeadID, "error", checkErr)
 				continue
 			}

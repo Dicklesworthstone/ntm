@@ -6,12 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1263,6 +1265,65 @@ func TestCheckAllContextCancelled(t *testing.T) {
 		// May or may not receive event depending on timing
 	default:
 		// Expected in most cases
+	}
+}
+
+// shutdownDuringCheckContext is live when checkAll decides whether to check
+// the next assignment and canceled from then on: a shutdown that lands while
+// that assignment is being checked.
+type shutdownDuringCheckContext struct {
+	context.Context // already canceled
+	live            chan struct{}
+	checking        atomic.Bool
+}
+
+func (c *shutdownDuringCheckContext) Done() <-chan struct{} {
+	if c.checking.CompareAndSwap(false, true) {
+		return c.live
+	}
+	return c.Context.Done()
+}
+
+func (c *shutdownDuringCheckContext) Err() error {
+	if !c.checking.Load() {
+		return nil
+	}
+	return c.Context.Err()
+}
+
+// TestCheckAllShutdownDuringCheckIsNotARejection: when the watcher stops while
+// an assignment's panes are being looked up, the canceled lookups are a
+// shutdown, not evidence against the assignment. The scan ends quietly instead
+// of logging "completion detector rejected assignment".
+func TestCheckAllShutdownDuringCheckIsNotARejection(t *testing.T) {
+	// Not parallel: it sets HOME and swaps the default slog logger.
+	t.Setenv("HOME", t.TempDir())
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	const session = "completion-shutdown-during-check"
+	const beadID = "ntm-completion-shutdown-during-check"
+	store := assignment.NewStore(session)
+	store.Assignments[beadID] = &assignment.Assignment{
+		BeadID: beadID, Pane: 0, Status: assignment.StatusAssigned, AssignedAt: time.Now().UTC(),
+		DispatchTarget: "%0", OccupancyKey: "%0",
+	}
+	if err := store.Save(); err != nil {
+		t.Fatalf("seed assignment: %v", err)
+	}
+
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	ctx := &shutdownDuringCheckContext{Context: canceled, live: make(chan struct{})}
+	NewWithConfig(session, store, DefaultConfig()).checkAll(ctx, make(chan CompletionEvent, 1))
+
+	if !ctx.checking.Load() {
+		t.Fatalf("precondition: the scan never reached the assignment check")
+	}
+	if strings.Contains(logs.String(), "rejected assignment") {
+		t.Fatalf("a shutdown during the check was logged as a rejection:\n%s", logs.String())
 	}
 }
 
