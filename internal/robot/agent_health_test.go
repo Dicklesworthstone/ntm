@@ -547,6 +547,41 @@ func TestPaneObservationUsableForHealthFailsClosed(t *testing.T) {
 	}
 }
 
+// TestAgentHealthKeepsInteractiveGateVerdictUnderLiveModal: a trust or login
+// gate is a live modal, which the canonical detector leaves in the unknown
+// state. agent-health must still route that pane to MANUAL_INTERVENTION with
+// the gate text, as is-working does, but only from a fresh, error-free frame.
+func TestAgentHealthKeepsInteractiveGateVerdictUnderLiveModal(t *testing.T) {
+	gated := PaneWorkStatus{
+		ObservationFreshness: "fresh",
+		ObservationState:     "unknown",
+		IndicatorBasis:       "interactive_gate",
+		Recommendation:       "MANUAL_INTERVENTION",
+		RecommendationReason: `Blocked on interactive gate screen ("do you trust the contents of this project"); needs a keystroke before the pane can accept work`,
+	}
+	if paneObservationUsableForHealth(gated) {
+		t.Fatalf("precondition: a live-modal observation is not generally usable")
+	}
+	if !paneShowsLiveInteractiveGate(gated) {
+		t.Fatalf("paneShowsLiveInteractiveGate(fresh gated frame) = false, want true")
+	}
+	rec, reason := DeriveHealthRecommendation(&gated, nil, CalculateHealthScore(&gated, nil))
+	if rec != RecommendManualIntervention || reason != gated.RecommendationReason {
+		t.Fatalf("DeriveHealthRecommendation(gated) = %q %q, want MANUAL_INTERVENTION with the gate text", rec, reason)
+	}
+
+	for name, work := range map[string]PaneWorkStatus{
+		"stale gated frame":      {ObservationFreshness: "unavailable", ObservationState: "unknown", IndicatorBasis: "interactive_gate"},
+		"gated frame with error": {ObservationFreshness: "fresh", ObservationState: "unknown", IndicatorBasis: "interactive_gate", ObservationError: "capture failed"},
+		"unknown frame, no gate": {ObservationFreshness: "fresh", ObservationState: "unknown"},
+		"other indicator basis":  {ObservationFreshness: "fresh", ObservationState: "unknown", IndicatorBasis: "provider_error"},
+	} {
+		if paneShowsLiveInteractiveGate(work) {
+			t.Fatalf("paneShowsLiveInteractiveGate(%s) = true, want false", name)
+		}
+	}
+}
+
 func TestConvertProviderUsage(t *testing.T) {
 	// Test nil input
 	if got := convertProviderUsage(nil); got != nil {

@@ -3545,6 +3545,26 @@ func TestInspectComposerReportsWrappedUnsubmittedInput(t *testing.T) {
 	}
 }
 
+// TestInspectComposerQueuedFooterAboveBlankFrameRows: a frame capture keeps
+// the pane's empty bottom rows, so when the agent UI does not reach the bottom
+// of the pane the queued footer sits above a run of blank rows. The footer is
+// still the live one and must be reported; a footer with more than the tail
+// window of real output below it has scrolled away and must not be.
+func TestInspectComposerQueuedFooterAboveBlankFrameRows(t *testing.T) {
+	live := claudeComposerBox("❯ ") + "  Press up to edit queued messages\n"
+	blankRows := strings.Repeat("\n", 2*queuedMarkerTailLines) + strings.Repeat("   \n", 3)
+	if state := InspectComposer(live+blankRows, AgentClaude); !state.QueuedMessages {
+		t.Fatalf("InspectComposer(footer above %d blank frame rows) = %+v, want QueuedMessages", 2*queuedMarkerTailLines+3, state)
+	}
+	if state := InspectComposer(live, AgentClaude); !state.QueuedMessages {
+		t.Fatalf("InspectComposer(footer on the last row) = %+v, want QueuedMessages", state)
+	}
+	scrolled := live + strings.Repeat("⏺ later output\n", queuedMarkerTailLines+1) + blankRows
+	if state := InspectComposer(scrolled, AgentClaude); state.QueuedMessages {
+		t.Fatalf("InspectComposer(footer scrolled above the tail window) = %+v, want no QueuedMessages", state)
+	}
+}
+
 // TestComposerClearEscalationIsBoundedAndKeyOnly pins the escalation ladder
 // ntm#300 needs: the per-agent ritual, then end-of-entry + line-kill rounds,
 // then a measured backspace drain that depends on no editor binding at all.

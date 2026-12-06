@@ -399,7 +399,7 @@ func GetAgentHealth(opts AgentHealthOptions) (*AgentHealthOutput, error) {
 		}
 
 		// Calculate health score and recommendation
-		if !paneObservationUsableForHealth(workStatus) {
+		if !paneObservationUsableForHealth(workStatus) && !paneShowsLiveInteractiveGate(workStatus) {
 			healthStatus.HealthScore = 0
 			healthStatus.HealthGrade = HealthGrade(healthStatus.HealthScore)
 			healthStatus.Issues = append(healthStatus.Issues, "Current pane observation unavailable")
@@ -499,6 +499,19 @@ func ptAvailability(enabled, binaryAvailable, monitorRunning bool) (PTAvailabili
 func paneObservationUsableForHealth(workStatus PaneWorkStatus) bool {
 	return workStatus.ObservationFreshness == "fresh" &&
 		workStatus.ObservationState != "unknown" &&
+		workStatus.ObservationError == ""
+}
+
+// paneShowsLiveInteractiveGate reports a fresh, error-free observation whose
+// live frame is-working matched to an interactive gate screen. The canonical
+// detector deliberately leaves a pane under a live modal in the unknown state,
+// so without this the gate's MANUAL_INTERVENTION verdict (see
+// DeriveHealthRecommendation) would be replaced by the generic "live state is
+// unavailable" MONITOR, and agent-health would disagree with is-working about
+// a pane that needs a keystroke.
+func paneShowsLiveInteractiveGate(workStatus PaneWorkStatus) bool {
+	return workStatus.IndicatorBasis == "interactive_gate" &&
+		workStatus.ObservationFreshness == "fresh" &&
 		workStatus.ObservationError == ""
 }
 

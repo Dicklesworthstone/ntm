@@ -3003,7 +3003,9 @@ var queuedMessagesMarkers = []string{
 // queuedMarkerTailLines bounds the queued-footer scan to the rows where the
 // live footer actually renders. Callers pass scrollback-inclusive captures
 // (50-500 lines), so an unanchored scan would resurrect a footer that
-// scrolled away hours ago.
+// scrolled away hours ago. The window is anchored at the last non-blank row:
+// frame captures keep the pane's empty bottom rows, which would otherwise
+// fill the window whenever the agent UI does not reach the bottom of the pane.
 const queuedMarkerTailLines = 10
 
 func isPiAgentType(agentType AgentType) bool {
@@ -3017,6 +3019,9 @@ func isPiAgentType(agentType AgentType) bool {
 func InspectComposer(capture string, agentType AgentType) ComposerState {
 	var state ComposerState
 	tailLines := strings.Split(capture, "\n")
+	for len(tailLines) > 0 && strings.TrimSpace(tailLines[len(tailLines)-1]) == "" {
+		tailLines = tailLines[:len(tailLines)-1]
+	}
 	if len(tailLines) > queuedMarkerTailLines {
 		tailLines = tailLines[len(tailLines)-queuedMarkerTailLines:]
 	}
