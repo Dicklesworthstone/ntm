@@ -532,6 +532,10 @@
   flex-direction: column;
   justify-content: flex-end;
   overflow: hidden;
+  /* Grok's spinner (⠋) is in none of the --mono fonts, so every step that draws it sent a Mac on a system font
+     search. The system answers Apple Braille: named last, it is found directly. The log's lines are all regular
+     weight; for bold the system picks another face, so the task line above keeps the plain stack. */
+  font-family: var(--mono), "Apple Braille";
 }
 .pane-body p {
   flex: none;

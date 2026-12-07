@@ -10,7 +10,6 @@ interface Drawn {
   log: HTMLElement;
   state: Pane["state"];
   task: string | undefined;
-  lines: string[];
   ctx: number;
 }
 
@@ -53,8 +52,7 @@ export default function mount(root: HTMLElement) {
       const p = swarm.panes[i]!;
       const head = el.firstElementChild as HTMLElement;
       const body = head.nextElementSibling as HTMLElement;
-      const { task, log } = paneText(p);
-      return { el, head, body, log: body.lastElementChild as HTMLElement, state: p.state, task, lines: log.slice(), ctx: p.ctx };
+      return { el, head, body, log: body.lastElementChild as HTMLElement, state: p.state, task: paneText(p).task, ctx: p.ctx };
     });
   }
   function patch(d: Drawn, p: Pane) {
@@ -63,20 +61,21 @@ export default function mount(root: HTMLElement) {
     // A working pane's chip is drawn anew each step, which restarts its pulse, as rewriting the window did.
     if (p.state !== d.state || p.state === "working") d.head.lastElementChild!.outerHTML = stateHtml(p.state);
     d.state = p.state;
-    if (task === undefined) {
-      if (d.task !== undefined) d.body.firstElementChild!.remove();
-    } else if (d.task === undefined) d.body.insertAdjacentHTML("afterbegin", taskHtml(task));
-    else putText(d.body.firstElementChild!, task);
-    d.task = task;
-    // The log scrolls: the lines it keeps move up and the new ones come in at the bottom.
-    let k = 0;
-    while (k < d.lines.length && !d.lines.slice(k).every((l, j) => l === log[j])) k++;
-    if (k === d.lines.length) d.log.innerHTML = log.map(lineHtml).join("");
-    else {
-      for (let j = 0; j < k; j++) d.log.firstElementChild!.remove();
-      if (log.length > d.lines.length - k) d.log.insertAdjacentHTML("beforeend", log.slice(d.lines.length - k).map(lineHtml).join(""));
+    // The log scrolls, but its lines stay where they are: a drawn line that moves counts as a layout shift. The log
+    // sits at the bottom of the pane, so its lines take the new text in place and lines come and go at the top. The
+    // task line comes or goes with a new log, which is then drawn anew rather than pushed down or pulled up.
+    if ((task === undefined) !== (d.task === undefined)) {
+      d.body.innerHTML = `${task === undefined ? "" : taskHtml(task)}<div class="log">${log.map(lineHtml).join("")}</div>`;
+      d.log = d.body.lastElementChild as HTMLElement;
+    } else {
+      if (task !== undefined) putText(d.body.firstElementChild!, task);
+      const more = log.length - d.log.childElementCount;
+      if (more > 0) d.log.insertAdjacentHTML("afterbegin", log.slice(0, more).map(lineHtml).join(""));
+      for (let j = more; j < 0; j++) d.log.firstElementChild!.remove();
+      const lines = d.log.children;
+      for (let j = Math.max(0, more); j < log.length; j++) putText(lines[j]!, log[j] || "\xa0");
     }
-    d.lines = log.slice();
+    d.task = task;
     // A new bar rather than a new width: a freshly drawn bar never ran its width transition, so this one must not either.
     if (p.ctx !== d.ctx) d.el.lastElementChild!.outerHTML = ctxHtml(p.ctx);
     d.ctx = p.ctx;
@@ -121,7 +120,14 @@ export default function mount(root: HTMLElement) {
       whole();
     } else {
       swarm.panes.forEach((p, i) => patch(drawn[i]!, p));
-      putText(status, statusText(swarm));
+      // The status ends flush right, so new text of another length would move its start: a new span is not a shift.
+      const text = statusText(swarm);
+      if (status.textContent !== text) {
+        const next = status.cloneNode() as HTMLElement;
+        next.textContent = text;
+        status.replaceWith(next);
+        status = next;
+      }
     }
     const t = tally(swarm);
     putText(n("working"), String(t.working));
