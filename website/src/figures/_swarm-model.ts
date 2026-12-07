@@ -252,13 +252,24 @@ export function grid(n: number, maxCols = 4) {
 const LABEL: Record<PaneState, string> = { working: "working", idle: "idle", limited: "rate limited" };
 
 export function paneHtml(p: Pane, span = 12) {
+  const { task, log } = paneText(p);
+  return `<div class="pane s-${p.state}" style="--agent:${AGENTS[p.type].colour};grid-column:span ${span}"><div class="pane-head"><span class="pane-title">${title(p)}</span><span class="badge">[${p.name}]</span>${stateHtml(p.state)}</div><div class="pane-body">${task !== undefined ? taskHtml(task) : ""}<div class="log">${log
+    .map(lineHtml)
+    .join("")}</div></div>${ctxHtml(p.ctx)}</div>`;
+}
+
+/** What a pane prints: the task line (while it works on one) and the log under it. The page patches a drawn pane from this. */
+export function paneText(p: Pane) {
   const task = p.task !== undefined && p.state === "working" ? TASKS[p.task]! : undefined;
   // The task line stays at the top; the log under it keeps its newest lines in view, as a terminal does.
-  const log = task ? p.lines.slice(1) : p.lines;
-  return `<div class="pane s-${p.state}" style="--agent:${AGENTS[p.type].colour};grid-column:span ${span}"><div class="pane-head"><span class="pane-title">${title(p)}</span><span class="badge">[${p.name}]</span><span class="state" title="${LABEL[p.state]}"><b>${LABEL[p.state]}</b></span></div><div class="pane-body">${task ? `<p class="task">${esc(p.lines[0]!)}</p>` : ""}<div class="log">${log
-    .map((l) => `<p>${esc(l) || "&nbsp;"}</p>`)
-    .join("")}</div></div><span class="ctx" style="--c:${p.ctx}%" title="Context used: ${p.ctx}%"></span></div>`;
+  return { task: task ? p.lines[0]! : undefined, log: task ? p.lines.slice(1) : p.lines };
 }
+export const stateHtml = (state: PaneState) => `<span class="state" title="${LABEL[state]}"><b>${LABEL[state]}</b></span>`;
+export const taskHtml = (line: string) => `<p class="task">${esc(line)}</p>`;
+export const lineHtml = (line: string) => `<p>${esc(line) || "&nbsp;"}</p>`;
+export const ctxHtml = (ctx: number) => `<span class="ctx" style="--c:${ctx}%" title="Context used: ${ctx}%"></span>`;
+/** The right end of the tmux status line. */
+export const statusText = (s: Swarm) => `${tally(s).ready} ready · ${s.panes.length} panes`;
 
 export function windowHtml(s: Swarm, maxCols = 4) {
   const { cols, rows } = grid(s.panes.length, maxCols);
@@ -266,8 +277,7 @@ export function windowHtml(s: Swarm, maxCols = 4) {
   const rem = n % cols;
   // Twelve grid columns: a pane spans 12/cols, and the panes of a short last row widen to fill it, as tmux's tiled layout does.
   const panes = s.panes.map((p, i) => paneHtml(p, rem && i >= n - rem ? 12 / rem : 12 / cols)).join("");
-  const t = tally(s);
-  return `<div class="tmux"><div class="tmux-bar" aria-hidden="true"><span class="dots"><i></i><i></i><i></i></span><span class="tb-title">ssh dev · tmux attach -t ${SESSION}</span></div><div class="tmux-panes" style="--rows:${rows}">${panes}</div><div class="tmux-status"><span class="ts-left"><b>[${SESSION}]</b> 0:agents*</span><span class="ts-right">${t.ready} ready · ${n} panes</span></div></div>`;
+  return `<div class="tmux"><div class="tmux-bar" aria-hidden="true"><span class="dots"><i></i><i></i><i></i></span><span class="tb-title">ssh dev · tmux attach -t ${SESSION}</span></div><div class="tmux-panes" style="--rows:${rows}">${panes}</div><div class="tmux-status"><span class="ts-left"><b>[${SESSION}]</b> 0:agents*</span><span class="ts-right">${statusText(s)}</span></div></div>`;
 }
 
 /** The first frame, rendered by the build so the hero has a picture before any script runs. */

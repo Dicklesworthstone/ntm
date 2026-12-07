@@ -185,14 +185,30 @@
 .feed .ev-back b {
   color: var(--teal);
 }
+/* A new entry rises in and its green wash fades, both on the compositor: the wash (an <i> swarm.ts adds) is a layer
+   under the text that fades out, as the background it replaces did (a background animation would repaint every frame). */
 .feed li.new {
+  position: relative;
+  z-index: 0;
   animation: feed-in 0.6s var(--ease);
+}
+.feed .wash {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background: rgb(166 227 161 / 0.12);
+  opacity: 0;
+  animation: feed-wash 0.6s var(--ease);
 }
 @keyframes feed-in {
   from {
     opacity: 0;
     transform: translateY(0.5rem);
-    background: rgb(166 227 161 / 0.12);
+  }
+}
+@keyframes feed-wash {
+  from {
+    opacity: 1;
   }
 }
 .callout {
@@ -308,7 +324,8 @@
 }
 @media (prefers-reduced-motion: reduce) {
   .callout,
-  .feed li.new {
+  .feed li.new,
+  .feed .wash {
     animation: none;
   }
 }
@@ -368,9 +385,12 @@
 }
 
 /* The tmux window. Pane borders are the 1px gaps of a grid laid on a lighter field, as tmux draws them. */
+/* Never a scroll anchor: a step moves lines inside the window, and the browser would scroll the page to hold an
+   anchored line still (rewriting the whole window never left an anchor in it to hold). */
 .screen {
   position: relative;
   min-width: 0;
+  overflow-anchor: none;
 }
 /* Inside the terminal, NTM's own theme: the dashboard's Catppuccin Mocha greys and rules. */
 .tmux,
@@ -773,7 +793,30 @@
 }
 .tallybar i {
   height: 100%;
-  transition: width 0.5s var(--ease);
+}
+/* While the counts change (0.5 s), the bars wait hidden at their new widths and a copy of them made of translated
+   strips (swarm.ts) slides from the old widths to the new: a width transition would lay out and repaint every frame.
+   The copy is the row's first item, as wide as the bar and taking no room (its margin cancels its width), so it lies
+   over the bars without the bar itself being positioned, which would change how its rounded ends are drawn. Hidden by
+   opacity, not visibility: a strip that is not painted when its transition starts cannot start it on the compositor. */
+.tb-move {
+  position: relative;
+  flex: none;
+  width: 100%;
+  margin-right: -100%;
+  opacity: 0;
+}
+.tb-move span,
+.tb-move i {
+  position: absolute;
+  inset: 0;
+  transition: transform 0.5s var(--ease);
+}
+.tallybar.moving > i {
+  visibility: hidden;
+}
+.tallybar.moving > .tb-move {
+  opacity: 1;
 }
 .tallybar [data-bar="working"] {
   background: var(--green);
