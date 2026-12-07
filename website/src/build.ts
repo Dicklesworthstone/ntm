@@ -32,8 +32,13 @@ emit(wasmPath, wasmBytes);
 const execBytes = readFileSync(join(dist, "wasm_exec.js"));
 const execPath = `/wasm/wasm_exec.${hash(execBytes)}.js`;
 emit(execPath, execBytes);
-// What a visitor downloads: Cloudflare serves the module brotli-compressed.
-const wasmTransfer = brotliCompressSync(wasmBytes, { params: { [constants.BROTLI_PARAM_QUALITY]: 9 } }).length;
+// What a visitor downloads: the module brotli-compressed at the highest setting, stored beside it for worker.js to
+// send as is (a quarter smaller than the edge's own on-the-fly zstd or brotli, which matches level 3).
+const wasmPacked = brotliCompressSync(wasmBytes, {
+  params: { [constants.BROTLI_PARAM_QUALITY]: 11, [constants.BROTLI_PARAM_LGWIN]: 24, [constants.BROTLI_PARAM_SIZE_HINT]: wasmBytes.length },
+});
+emit(`${wasmPath}.br`, wasmPacked);
+const wasmTransfer = wasmPacked.length;
 
 /* ---------- Styles: the shared components, then one file per area ---------- */
 const styles = join(root, "src/styles");

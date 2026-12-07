@@ -24,11 +24,13 @@ const scope = globalThis as unknown as {
 };
 
 async function start() {
+  // The module is asked for first, so its bytes are already coming while wasm_exec.js loads: one round trip less.
+  // At low priority, so the scripts and images of what the reader is looking at meanwhile go ahead of its 1.8 MB.
+  const res = fetch(NTM_WASM, { priority: "low" });
   scope.importScripts(NTM_WASM_EXEC);
   const go = new scope.Go();
   // engine/wasm/main.go dispatches this on globalThis, which here is the worker.
   const ready = new Promise<void>((ok) => scope.addEventListener("ntm-engine-ready", () => ok(), { once: true }));
-  const res = fetch(NTM_WASM);
   const { instance } =
     "instantiateStreaming" in WebAssembly
       ? await WebAssembly.instantiateStreaming(res, go.importObject).catch(async () =>
