@@ -155,8 +155,11 @@ function columns(beads: Bead[]) {
     if (b.issue_type === "epic") continue;
     (cols[d(b.id)] ??= []).push(b);
   }
-  return cols.filter(Boolean).map((c) => c.sort((a, b) => a.id.localeCompare(b.id, "en", { numeric: true })));
+  // The order localeCompare(…, "en", { numeric: true }) gives, from one collator rather than one per comparison.
+  const order = (byId ??= new Intl.Collator("en", { numeric: true }));
+  return cols.filter(Boolean).map((c) => c.sort((a, b) => order.compare(a.id, b.id)));
 }
+let byId: Intl.Collator | undefined;
 
 const STATE: Record<BeadView["state"], string> = { epic: "Epic", done: "Done", ready: "Ready", blocked: "Blocked", gated: "Held", held: "Held" };
 

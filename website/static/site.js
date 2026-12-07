@@ -97,10 +97,18 @@ function strip(top, height) {
   return el;
 }
 
-// Where the page opens (it may open scrolled), read once.
-const opened = scrollY;
-document.body.classList.toggle("scrolled", opened > 24);
-if (!calm) beat(Math.floor(opened / STEP));
+// Where the page opens (it may open scrolled), read once, in the first frame: an observer's first report comes then,
+// after the frame's layout and before its paint. Reading the scroll position any earlier would lay out the whole
+// page inside this script. The step marks are placed from what it finds.
+let place = () => {};
+const opening = new ResizeObserver(() => {
+  opening.disconnect();
+  const opened = scrollY;
+  document.body.classList.toggle("scrolled", opened > 24);
+  if (!calm) beat(Math.floor(opened / STEP));
+  place();
+});
+opening.observe(document.documentElement);
 
 // Scrolled means past 24px: the page's top 24px have left the viewport. An edge that only touches the
 // viewport still intersects, so at exactly 24px the header is not yet solid, as before.
@@ -114,7 +122,7 @@ new IntersectionObserver((entries) => document.body.classList.toggle("scrolled",
 if (!calm && panes.length) {
   const marks = [strip(0, 0), strip(0, 0)];
   const seen = new Map();
-  const place = () =>
+  place = () =>
     marks.forEach((m, i) => {
       m.style.transform = `translateY(${(last + i) * STEP}px)`;
       steps.unobserve(m);
@@ -135,7 +143,6 @@ if (!calm && panes.length) {
     },
     { rootMargin: `${2 * STEP}px 0px -100% 0px` },
   );
-  place();
 }
 
 // The progress bar: site.css drives it from the scroll where the browser supports that; elsewhere it is set

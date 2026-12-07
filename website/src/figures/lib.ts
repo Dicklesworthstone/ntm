@@ -9,6 +9,11 @@ export const $$ = <T extends Element = HTMLElement>(sel: string, root: ParentNod
 
 export const esc = (s: string) => s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 
+let enUS: Intl.NumberFormat | undefined;
+/** A number as en-US writes it (1,234,567), as toLocaleString("en-US") does; that makes a formatter on every call,
+ *  so the figures share one, made when first needed. */
+export const count = (v: number) => (enUS ??= new Intl.NumberFormat("en-US")).format(v);
+
 /**
  * Puts markup into el, unless el already holds exactly what it would make. The build prints each figure's first
  * state and the engine's answer usually matches it: writing the same nodes again costs layout and accessibility

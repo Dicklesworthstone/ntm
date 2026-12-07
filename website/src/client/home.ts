@@ -122,7 +122,7 @@ const watch = () => {
   );
   for (const o of lines) for (const c of chapters) o.observe(c);
 };
-watch();
+// First called as the page opens, below: innerHeight, on a phone, also lays out the page.
 addEventListener("resize", watch);
 // The observers report after the frame that moved the page, in a task a busy page can hold past the next
 // frame. While the page scrolls, and for a frame after, each frame takes their reports itself, so the
@@ -142,7 +142,18 @@ addEventListener(
 );
 // A box above a chapter that grows or shrinks moves it, perhaps by part of a pixel and so past the line
 // without crossing either whole-pixel one; observing the chapters afresh brings new reports.
+// As the page opens (perhaps scrolled to a chapter), the line is placed and the mark read once, so it is there
+// from the first frame. On a fresh load both wait for this observer's first report, which comes in that frame
+// after its layout and before its paint: any earlier, they would lay out the whole page inside this script.
+// The line observers still report first at the end of that frame.
+let opened = false;
+const open = () => {
+  opened = true;
+  watch();
+  mark(chapters.find((c) => spans(c.getBoundingClientRect())));
+};
 const moved = new ResizeObserver(() => {
+  if (!opened) open();
   for (const o of lines)
     for (const c of chapters) {
       o.unobserve(c);
@@ -151,7 +162,10 @@ const moved = new ResizeObserver(() => {
 });
 const main = document.querySelector("main");
 for (const el of main ? [main, ...main.children] : []) moved.observe(el, { box: "border-box" });
-// As the page opens (perhaps scrolled to a chapter), read once so the mark is there from the first frame.
-mark(chapters.find((c) => spans(c.getBoundingClientRect())));
+// A reload or a return through history restores the scroll position while the page loads, and only a layout made
+// after the page is parsed and before it has loaded puts it back exactly (later, it stays some pixels off). There
+// the read stays in this script, where it is that layout.
+const nav = performance.getEntriesByType?.("navigation")[0] as PerformanceNavigationTiming | undefined;
+if (nav?.type === "reload" || nav?.type === "back_forward") open();
 
 palette();

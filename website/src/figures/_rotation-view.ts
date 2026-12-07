@@ -3,7 +3,7 @@
  * advisories as a list, and the lease's steps as NTM answered them. Pure functions of their inputs, so
  * src/chapters/recover.ts prints the default state at build and figures/rotation.ts redraws it in the browser.
  */
-import { esc, type DemoCalls, type LifecycleStep } from "./lib";
+import { count, esc, type DemoCalls, type LifecycleStep } from "./lib";
 
 export type Forecast = DemoCalls["forecast"][1];
 export type Lifecycle = DemoCalls["lifecycle"][1];
@@ -38,7 +38,7 @@ export interface Series {
 }
 
 export const pct = (n: number) => `${Math.round(n * 100)}%`;
-export const num = (n: number) => Math.round(n).toLocaleString("en-US");
+export const num = (n: number) => count(Math.round(n));
 const two = (n: number) => String(n).padStart(2, "0");
 
 /** The pane's readings at a given rate: a steady climb, then compaction or a hand-off. The build and the page both ask with these. */

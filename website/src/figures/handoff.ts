@@ -4,7 +4,7 @@
  * arrives with each sample's answer printed at build (src/chapters/recover.ts); the browser recomputes it, and
  * answers every edit to the YAML and every change of when the next agent reads it.
  */
-import { $, $$, embedded, engine, latest, put, putText, type DemoCalls, type Engine } from "./lib";
+import { $, $$, count, embedded, engine, latest, put, putText, type DemoCalls, type Engine } from "./lib";
 import { marks, same, soon } from "./_live";
 import * as V from "./_handoff-view";
 
@@ -42,7 +42,7 @@ export default function mount(root: HTMLElement) {
     put(out, V.prompt(o.injection.fresh_spawn));
     put(q, V.quality(o));
     put(valid, V.validity(o));
-    putText(size, `${V.bytes(o.injection.fresh_spawn).toLocaleString("en-US")} of 2,000 bytes`);
+    putText(size, `${count(V.bytes(o.injection.fresh_spawn))} of 2,000 bytes`);
     root.removeAttribute("data-error");
   }
   const ask = latest(

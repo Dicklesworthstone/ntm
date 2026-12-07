@@ -853,6 +853,9 @@ footer.end {
   margin-inline: 0.55rem;
   font-style: normal;
   opacity: 0.55;
+  /* None of the --mono fonts has the bar (│), so a Mac asks the system for a font that does, a search that
+     cost the page's load ~50 ms on the main thread. The system answers Monaco: named last, it is found directly. */
+  font-family: var(--mono), Monaco;
 }
 @media (max-width: 759px) {
   .sl-nums {

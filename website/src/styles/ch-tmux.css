@@ -42,7 +42,8 @@
 .hub .tk:focus-visible {
   box-shadow: 0 0 0 2px var(--k);
 }
-.hub .tk.picked {
+/* Only with script: the build prints the first tool picked, which a page without script must not show. */
+.js .hub .tk.picked {
   border-color: color-mix(in srgb, var(--k) 70%, transparent);
   box-shadow: 0 14px 34px -20px var(--k);
 }
@@ -243,7 +244,7 @@
     stroke-dasharray: 3 5;
     opacity: 0.45;
   }
-  .hub-spokes line.picked {
+  .js .hub-spokes line.picked {
     stroke: var(--k);
     stroke-width: 2.5;
   }

@@ -86,12 +86,14 @@ function core() {
   const [label, colour] = AREA[area]!;
   return `<div class="hub-core"><div class="hub-mark"><span class="hub-logo">${icon("terminal")}</span><p><b>NTM</b> + <b>tmux</b></p><small>the core, always on</small></div>
 <ul class="hub-list" aria-label="What tmux alone gets you">${CORE.map((c) => `<li>${icon("check")}${escape(c)}</li>`).join("")}</ul>
-<div class="hub-detail" data-detail style="--k:${colour}" aria-live="polite"><p class="hub-area" data-d="area">${escape(label)}</p><p class="hub-name" data-d="name">${escape(n)}</p><p class="hub-with"><b>Adds</b><span data-d="does">${copy(does)}</span></p><p class="hub-without"><b>Without it</b><span data-d="without">${copy(without)}</span></p></div></div>`;
+<div class="hub-detail" data-detail data-on="true" style="--k:${colour}" aria-live="polite"><p class="hub-area" data-d="area">${escape(label)}</p><p class="hub-name" data-d="name">${escape(n)}</p><p class="hub-with"><b>Adds</b><span data-d="does">${copy(does)}</span></p><p class="hub-without"><b>Without it</b><span data-d="without">${copy(without)}</span></p></div></div>`;
 }
 
 export function renderTmux() {
   const center = { x: 200, y: 200 };
-  const spokes = SPOTS.map(([c, r], i) => `<line data-spoke="${i}" style="--k:${AREA[TOOLS[i]![2]]![1]}" x1="${c * 100 + 50}" y1="${r * 100 + 50}" x2="${center.x}" y2="${center.y}"/>`).join("");
+  // The first tool is printed picked, as the figure picks it when it starts (styled only with script, in ch-tmux.css),
+  // so starting it changes nothing and nothing fades in.
+  const spokes = SPOTS.map(([c, r], i) => `<line data-spoke="${i}"${i ? "" : ' class="picked"'} style="--k:${AREA[TOOLS[i]![2]]![1]}" x1="${c * 100 + 50}" y1="${r * 100 + 50}" x2="${center.x}" y2="${center.y}"/>`).join("");
   return (
     chapterOpen(tmux) +
     section({
@@ -127,7 +129,7 @@ export function renderTmux() {
 <div class="hub-grid"><svg class="hub-spokes" viewBox="0 0 400 400" preserveAspectRatio="none" aria-hidden="true">${spokes}</svg>${core()}
 <ul class="hub-tools">${TOOLS.map(([n, href, area, does, without], i) => {
           const [label, colour] = AREA[area]!;
-          return `<li class="tk p${i}" data-on="true" data-i="${i}" tabindex="0" style="--k:${colour}"><div class="tk-head"><span class="tk-area">${escape(label)}</span><button type="button" class="sw" aria-pressed="true" aria-label="${escape(n)} installed"><i></i></button></div><p class="tk-name"><a class="txt" href="${href}">${escape(n)}</a></p><p class="tk-with">${copy(does)}</p><p class="tk-without"><b>Core NTM</b> ${copy(without)}</p></li>`;
+          return `<li class="tk p${i}${i ? "" : " picked"}" data-on="true" data-i="${i}" tabindex="0" style="--k:${colour}"><div class="tk-head"><span class="tk-area">${escape(label)}</span><button type="button" class="sw" aria-pressed="true" aria-label="${escape(n)} installed"><i></i></button></div><p class="tk-name"><a class="txt" href="${href}">${escape(n)}</a></p><p class="tk-with">${copy(does)}</p><p class="tk-without"><b>Core NTM</b> ${copy(without)}</p></li>`;
         }).join("")}</ul></div>
 <ul class="hub-legend" aria-label="Areas">${Object.values(AREA)
           .map(([label, colour]) => `<li style="--k:${colour}"><i></i>${escape(label)}</li>`)
