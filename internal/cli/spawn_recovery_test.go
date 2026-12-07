@@ -1053,6 +1053,60 @@ func writeRecoveryFakeBR(t *testing.T, script string) string {
 	return dir
 }
 
+// An inherited selector can point to a valid second tracker. In that case br
+// succeeds and recovery can quietly inject the wrong project's tasks (#430).
+func TestLoadRecoveryBeads_UsesSpawnProject(t *testing.T) {
+	project := writeRecoveryFakeBR(t, `#!/bin/sh
+set -eu
+if [ -n "${BEADS_DB-}${BD_DB-}${BD_DATABASE-}${BEADS_JSONL-}${BEADS_CACHE_DIR-}" ]; then
+  echo "inherited Beads selector" >&2
+  exit 1
+fi
+read -r prefix < "$BEADS_DIR/prefix"
+case " $* " in
+  *' --status=in_progress '*) state=active ;;
+  *' --status=closed '*) state=closed ;;
+  *' blocked '*) state=blocked ;;
+  *) exit 2 ;;
+esac
+printf '[{"id":"%s-%s","title":"%s"}]\n' "$prefix" "$state" "$state"
+`)
+	other := t.TempDir()
+	foreign := filepath.Join(other, ".beads")
+	if err := os.Mkdir(foreign, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for dir, prefix := range map[string]string{filepath.Join(project, ".beads"): "target", foreign: "other"} {
+		if err := os.WriteFile(filepath.Join(dir, "prefix"), []byte(prefix+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Chdir(other)
+	t.Setenv("BEADS_DIR", foreign)
+	for _, key := range []string{"BEADS_DB", "BD_DB", "BD_DATABASE", "BEADS_JSONL", "BEADS_CACHE_DIR"} {
+		t.Setenv(key, filepath.Join(foreign, key))
+	}
+
+	active, closed, blocked, err := loadRecoveryBeads(context.Background(), project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id, rows := range map[string][]RecoveryBead{"target-active": active, "target-closed": closed, "target-blocked": blocked} {
+		if len(rows) != 1 || rows[0].ID != id {
+			t.Errorf("expected recovery bead %s, got %+v", id, rows)
+		}
+	}
+
+	child := filepath.Join(project, "child")
+	if err := os.Mkdir(child, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	active, closed, blocked, err = loadRecoveryBeads(context.Background(), child)
+	if err != nil || len(active)+len(closed)+len(blocked) != 0 {
+		t.Fatalf("recovery without local tracker: %+v/%+v/%+v, err %v", active, closed, blocked, err)
+	}
+}
+
 func TestLoadRecoveryBeads_BlockingBRHonorsDeadline(t *testing.T) {
 	dir := writeRecoveryFakeBR(t, "#!/bin/sh\nexec /bin/sleep 30\n")
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)

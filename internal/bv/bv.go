@@ -786,11 +786,11 @@ func GetDependencyContext(dir string, n int) (*DependencyContext, error) {
 // HasLocalBeadsDB returns true when `dir` itself contains a .beads directory.
 // Recovery callers use this to refuse to walk up into a parent repo's
 // work-item database when the child has none of its own (#130). Generic
-// list helpers (`GetInProgressList`, `GetRecentlyCompletedListContext`,
-// `GetBlockedListContext`) deliberately do not gate on this — they preserve br's
+// list helpers (`GetInProgressListContext`, `GetBlockedListContext`)
+// deliberately do not gate on this — they preserve br's
 // walk-up behavior so callers that *want* parent rows (alerts, status,
 // triage) keep working from a child directory. Recovery and other
-// trust-sensitive callers must pre-check.
+// trust-sensitive callers can use ProjectBeadLists to pin all three reads.
 //
 // This deliberately does NOT use normalizeTriageDir / ResolveProjectDir,
 // because those helpers walk UP the filesystem to find a beads/git root —
@@ -991,7 +991,7 @@ func runBdCommandContext(parent context.Context, dir string, options beadsComman
 	if err := parent.Err(); err != nil {
 		return "", err
 	}
-	// Guarded mutations must validate the literal selected workspace before
+	// Project-bound operations must validate the literal selected workspace before
 	// any discovery can replace it with a parent's tracker. Generic read
 	// helpers retain their intentional walk-up behavior.
 	var normalizedDir string
@@ -1046,17 +1046,14 @@ func runBdCommandContext(parent context.Context, dir string, options beadsComman
 		cmd := exec.CommandContext(ctx, brBin, args...)
 		cmd.WaitDelay = time.Second // Prevent hanging on open pipes
 		cmd.Dir = dir
+		if len(extraEnv) > 0 {
+			cmd.Env = append(cmd.Environ(), extraEnv...)
+		}
 		if options.projectBound {
 			if err := worksource.BindBeadsCommand(cmd, dir); err != nil {
 				cancel()
 				return "", err
 			}
-		}
-		if len(extraEnv) > 0 {
-			if len(cmd.Env) == 0 {
-				cmd.Env = os.Environ()
-			}
-			cmd.Env = append(cmd.Env, extraEnv...)
 		}
 		var stdout, stderr bytes.Buffer
 		cmd.Stdout = &stdout
@@ -3809,22 +3806,43 @@ func GetReadyPreviewContext(ctx context.Context, dir string, limit int) ([]BeadP
 	return previews, nil
 }
 
+// BeadListReader runs list queries using the selected directory and routing policy.
+type BeadListReader struct {
+	dir          string
+	projectBound bool
+}
+
+// ProjectBeadLists reads only the explicit project's tracker. Each br attempt
+// checks the local .beads directory and ignores inherited tracker selectors,
+// including when retrying an operation in JSONL-only mode.
+func ProjectBeadLists(dir string) BeadListReader {
+	return BeadListReader{dir: dir, projectBound: true}
+}
+
+func (r BeadListReader) run(ctx context.Context, args ...string) (string, error) {
+	return runBdCommandContext(ctx, r.dir, beadsCommandOptions{
+		allowNoDB: true, retryTransient: true, projectBound: r.projectBound,
+	}, args...)
+}
+
 // GetInProgressListContext returns in-progress beads with assignees without
 // erasing command, parse, or cancellation failures. A limit of zero requests
 // the full list.
 //
 // br walks the filesystem upward to find a workspace root, so this can
 // return rows from a parent repo when the caller's directory has no local
-// .beads/. Callers that need a strict "this directory only" contract
-// (recovery context, anywhere parent-row bleed would be incorrect) should
-// gate via [`HasLocalBeadsDB`] before calling this and refuse to surface
-// the result if it returns false. See #130.
+// .beads/. Use ProjectBeadLists for project-bound reads.
 func GetInProgressListContext(ctx context.Context, dir string, limit int) ([]BeadInProgress, error) {
+	return (BeadListReader{dir: dir}).InProgress(ctx, limit)
+}
+
+// InProgress lists in-progress beads with their assignees.
+func (r BeadListReader) InProgress(ctx context.Context, limit int) ([]BeadInProgress, error) {
 	if limit < 0 {
 		return nil, fmt.Errorf("in-progress limit must not be negative: %d", limit)
 	}
 	items := make([]BeadInProgress, 0)
-	output, err := RunBdContext(ctx, dir, "list", "--status=in_progress", "--json", "--limit", strconv.Itoa(limit))
+	output, err := r.run(ctx, "list", "--status=in_progress", "--json", "--limit", strconv.Itoa(limit))
 	if err != nil {
 		return nil, fmt.Errorf("list in-progress beads: %w", err)
 	}
@@ -3862,17 +3880,11 @@ func GetInProgressListContext(ctx context.Context, dir string, limit int) ([]Bea
 	return items, nil
 }
 
-// GetRecentlyCompletedListContext returns recently completed beads (beads with
-// status=closed, ordered by completion time descending) without erasing
-// command, parse, or cancellation failures.
-//
-// Like [`GetInProgressList`] this will walk up to a parent .beads/ when the
-// directory has none of its own; callers that need a strict per-directory
-// view should pre-check [`HasLocalBeadsDB`] (#130).
-func GetRecentlyCompletedListContext(ctx context.Context, dir string, limit int) ([]BeadPreview, error) {
+// RecentlyCompleted lists recently closed beads.
+func (r BeadListReader) RecentlyCompleted(ctx context.Context, limit int) ([]BeadPreview, error) {
 	items := make([]BeadPreview, 0)
 
-	output, err := RunBdContext(ctx, dir, "list", "--status=closed", "--json")
+	output, err := r.run(ctx, "list", "--status=closed", "--json")
 	if err != nil {
 		return nil, fmt.Errorf("list recently completed beads: %w", err)
 	}
@@ -3907,10 +3919,15 @@ func GetRecentlyCompletedListContext(ctx context.Context, dir string, limit int)
 //
 // Like [`GetInProgressList`] this will walk up to a parent .beads/ when the
 // directory has none of its own; callers that need a strict per-directory
-// view should pre-check [`HasLocalBeadsDB`] (#130).
+// view should use ProjectBeadLists.
 func GetBlockedListContext(ctx context.Context, dir string, limit int) ([]BeadPreview, error) {
+	return (BeadListReader{dir: dir}).Blocked(ctx, limit)
+}
+
+// Blocked lists beads with unresolved dependencies.
+func (r BeadListReader) Blocked(ctx context.Context, limit int) ([]BeadPreview, error) {
 	items := make([]BeadPreview, 0)
-	output, err := RunBdContext(ctx, dir, "blocked", "--json")
+	output, err := r.run(ctx, "blocked", "--json")
 	if err != nil {
 		return nil, fmt.Errorf("list blocked beads: %w", err)
 	}

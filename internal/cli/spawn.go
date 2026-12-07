@@ -4875,8 +4875,8 @@ func loadRecoveryHandoff(ctx context.Context, sessionName, workingDir string) (*
 // .beads/ to a child directory's spawn would steer the new agent toward
 // unrelated work. We refuse to walk up: if the spawn working directory has
 // no local .beads/, return empty lists rather than letting br discover the
-// parent workspace. Generic bv list helpers preserve the walk-up behavior
-// for non-recovery callers (alerts, status displays). See #130.
+// parent workspace. Bind every read to the selected project so an inherited
+// Beads environment cannot redirect recovery to another tracker (#130, #430).
 func loadRecoveryBeads(ctx context.Context, workingDir string) (inProgress, completed, blocked []RecoveryBead, err error) {
 	const limit = 10 // reasonable limit for recovery context
 
@@ -4890,8 +4890,10 @@ func loadRecoveryBeads(ctx context.Context, workingDir string) (inProgress, comp
 		return nil, nil, nil, nil
 	}
 
+	lists := bv.ProjectBeadLists(workingDir)
+
 	// Get in-progress beads
-	ipList, err := bv.GetInProgressListContext(ctx, workingDir, limit)
+	ipList, err := lists.InProgress(ctx, limit)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("load in-progress recovery beads: %w", err)
 	}
@@ -4904,7 +4906,7 @@ func loadRecoveryBeads(ctx context.Context, workingDir string) (inProgress, comp
 	}
 
 	// Get recently completed beads
-	completedList, err := bv.GetRecentlyCompletedListContext(ctx, workingDir, limit)
+	completedList, err := lists.RecentlyCompleted(ctx, limit)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("load recently completed recovery beads: %w", err)
 	}
@@ -4916,7 +4918,7 @@ func loadRecoveryBeads(ctx context.Context, workingDir string) (inProgress, comp
 	}
 
 	// Get blocked beads
-	blockedList, err := bv.GetBlockedListContext(ctx, workingDir, limit)
+	blockedList, err := lists.Blocked(ctx, limit)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("load blocked recovery beads: %w", err)
 	}
