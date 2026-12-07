@@ -491,7 +491,11 @@ func TestDefaultBrCommand_SeparatesStderrFromJSONStdout(t *testing.T) {
 	}
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	out, err := defaultBrCommand(context.Background(), t.TempDir(), "create", "--json")
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, ".beads"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	out, err := defaultBrCommand(context.Background(), dir, "create", "--json")
 	if err != nil {
 		t.Fatalf("defaultBrCommand success path: %v", err)
 	}
@@ -500,7 +504,7 @@ func TestDefaultBrCommand_SeparatesStderrFromJSONStdout(t *testing.T) {
 		t.Fatalf("parseBrCreateID(%q) = (%q, %v), want (bd-42, nil)", string(out), id, err)
 	}
 
-	errOut, err := defaultBrCommand(context.Background(), t.TempDir(), "fail")
+	errOut, err := defaultBrCommand(context.Background(), dir, "fail")
 	if err == nil || !strings.Contains(string(errOut), "fatal stderr diag") {
 		t.Fatalf("defaultBrCommand failure path = (%q, %v), want stderr diagnostic and error", string(errOut), err)
 	}
