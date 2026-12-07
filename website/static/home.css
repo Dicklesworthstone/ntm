@@ -147,6 +147,13 @@
   background:
     radial-gradient(56rem 36rem at 4% 0%, rgb(34 197 94 / 0.075), transparent 70%),
     radial-gradient(40rem 30rem at 100% 38%, color-mix(in srgb, var(--chapter) 5%, transparent), transparent 70%);
+  /* A chapter draws only inside its own box, so it is clipped to it, with a margin wider than any shadow, focus
+     ring or definition that reaches past it. While a clipped chapter lies wholly inside the area Chrome keeps
+     painted around the viewport, its cull rect stays put as the page scrolls, so a repaint of the page reuses
+     the chapter's paint instead of recording it again. overflow: clip makes no scroll container and no
+     formatting context: layout, the pinned rail and the observers are as they were. */
+  overflow: clip;
+  overflow-clip-margin: 2rem;
 }
 .chapter:nth-of-type(even) {
   background:
