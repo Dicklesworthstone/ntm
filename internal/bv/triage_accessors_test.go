@@ -23,6 +23,7 @@ func primeTriageCache(t *testing.T, dir string) func() {
 	triageCacheMu.Lock()
 	origCache := triageCache
 	origDir := triageCacheDir
+	origScope := triageCacheScope
 	origSource := triageCacheSource
 	origTime := triageCacheTime
 	origExpired := triageCacheExpired
@@ -30,6 +31,7 @@ func primeTriageCache(t *testing.T, dir string) func() {
 
 	triageCache = syntheticTriageResponse()
 	triageCacheDir = absDir
+	triageCacheScope = discoverTracker
 	triageCacheSource = worksource.Identity{}
 	triageCacheTime = time.Now()
 	triageCacheExpired = false
@@ -40,6 +42,7 @@ func primeTriageCache(t *testing.T, dir string) func() {
 		triageCacheMu.Lock()
 		triageCache = origCache
 		triageCacheDir = origDir
+		triageCacheScope = origScope
 		triageCacheSource = origSource
 		triageCacheTime = origTime
 		triageCacheExpired = origExpired

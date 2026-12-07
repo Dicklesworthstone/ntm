@@ -21,6 +21,15 @@ type controlledErrorContext struct {
 	err  error
 }
 
+func newAssignmentTestProject(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, ".beads"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
 func newControlledErrorContext() *controlledErrorContext {
 	return &controlledErrorContext{Context: context.Background(), done: make(chan struct{})}
 }
@@ -259,7 +268,7 @@ func TestInvalidateTriageCache(t *testing.T) {
 // bv --robot-plan must get its labels from the merged `br list --status open`
 // pass. Ready entries stay authoritative when a bead appears in both.
 func TestReadyBeadLabelsMergesOpenListForEpics(t *testing.T) {
-	dir := t.TempDir()
+	dir := newAssignmentTestProject(t)
 	binDir := t.TempDir()
 	script := `#!/bin/sh
 for arg in "$@"; do
@@ -305,7 +314,7 @@ echo '[]'
 // TestReadyBeadLabelsOpenListFillsEmptyReadyLabels protects the operator gate
 // when br ready covers a bead but omits labels that br list still reports.
 func TestReadyBeadLabelsOpenListFillsEmptyReadyLabels(t *testing.T) {
-	dir := t.TempDir()
+	dir := newAssignmentTestProject(t)
 	binDir := t.TempDir()
 	script := `#!/bin/sh
 for arg in "$@"; do
@@ -349,7 +358,7 @@ func TestReadyBeadLabelsRejectsMalformedReadyLabelsBeforeOpenListFallback(t *tes
 		{name: "blank", labels: `["   "]`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			dir := t.TempDir()
+			dir := newAssignmentTestProject(t)
 			binDir := t.TempDir()
 			script := `#!/bin/sh
 for arg in "$@"; do
@@ -385,7 +394,7 @@ echo '[]'
 // TestReadyBeadLabelsFailsClosedWhenOpenListFails asserts a br list failure is
 // fatal: an incomplete label map would silently bypass the operator gate.
 func TestReadyBeadLabelsFailsClosedWhenOpenListFails(t *testing.T) {
-	dir := t.TempDir()
+	dir := newAssignmentTestProject(t)
 	binDir := t.TempDir()
 	script := `#!/bin/sh
 for arg in "$@"; do
@@ -423,7 +432,7 @@ func TestGetActionableRecommendationsPreservesLabelCancellationIdentity(t *testi
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			dir := t.TempDir()
+			dir := newAssignmentTestProject(t)
 			binDir := t.TempDir()
 			marker := filepath.Join(t.TempDir(), "label-lookup-started")
 			bvScript := `#!/bin/sh
@@ -540,7 +549,7 @@ func TestClassifyActionableLabelsErrorPreservesWrappedCancellation(t *testing.T)
 }
 
 func TestGetActionableRecommendationsFailsClosedWhenPlanItemLabelsAreUnverified(t *testing.T) {
-	dir := t.TempDir()
+	dir := newAssignmentTestProject(t)
 	binDir := t.TempDir()
 	bvScript := `#!/bin/sh
 case "$1" in
@@ -671,7 +680,7 @@ func TestGetActionableRecommendationsFailsClosedOnUnverifiedPlan(t *testing.T) {
 				`[]`,
 			)
 
-			recs, err := GetActionableRecommendationsContext(context.Background(), t.TempDir(), 0)
+			recs, err := GetActionableRecommendationsContext(context.Background(), newAssignmentTestProject(t), 0)
 			if err == nil || recs != nil {
 				t.Fatalf("GetActionableRecommendationsContext() = recs:%+v err:%v, want fail-closed plan error", recs, err)
 			}
@@ -717,7 +726,7 @@ func TestGetActionableRecommendationsClassifiesTriageFailuresAsUnverifiedPlan(t 
 			InvalidateTriageCache()
 			t.Cleanup(InvalidateTriageCache)
 
-			recommendations, err := GetActionableRecommendationsContext(t.Context(), t.TempDir(), 0)
+			recommendations, err := GetActionableRecommendationsContext(t.Context(), newAssignmentTestProject(t), 0)
 			if recommendations != nil || err == nil || !errors.Is(err, ErrActionablePlanUnverified) ||
 				!strings.Contains(err.Error(), "load bv --robot-triage") || !strings.Contains(err.Error(), test.want) {
 				t.Fatalf("triage failure recommendations=%+v err=%v, want ErrActionablePlanUnverified containing %q", recommendations, err, test.want)
@@ -736,7 +745,7 @@ func TestGetActionableRecommendationsRejectsBlankPlanItemID(t *testing.T) {
 		`[]`,
 	)
 
-	recs, err := GetActionableRecommendationsContext(context.Background(), t.TempDir(), 0)
+	recs, err := GetActionableRecommendationsContext(context.Background(), newAssignmentTestProject(t), 0)
 	if err == nil || recs != nil {
 		t.Fatalf("GetActionableRecommendationsContext() = recs:%+v err:%v, want blank-ID error", recs, err)
 	}
@@ -764,7 +773,7 @@ func TestGetActionableRecommendationsRejectsUnverifiedPlanItemStatus(t *testing.
 				`[{"id":"br-covered","labels":[]}]`,
 			)
 
-			recs, err := GetActionableRecommendationsContext(t.Context(), t.TempDir(), 0)
+			recs, err := GetActionableRecommendationsContext(t.Context(), newAssignmentTestProject(t), 0)
 			if recs != nil || err == nil || !errors.Is(err, ErrActionablePlanUnverified) {
 				t.Fatalf("recommendations=%+v error=%v, want ErrActionablePlanUnverified", recs, err)
 			}
@@ -795,7 +804,7 @@ func TestGetActionableRecommendationsRejectsUnverifiedPlanItemPriority(t *testin
 				`[{"id":"br-covered","labels":[]}]`,
 			)
 
-			recs, err := GetActionableRecommendationsContext(t.Context(), t.TempDir(), 0)
+			recs, err := GetActionableRecommendationsContext(t.Context(), newAssignmentTestProject(t), 0)
 			if recs != nil || err == nil || !errors.Is(err, ErrActionablePlanUnverified) {
 				t.Fatalf("recommendations=%+v error=%v, want ErrActionablePlanUnverified", recs, err)
 			}
@@ -816,7 +825,7 @@ func TestGetActionableRecommendationsUsesPlanMembershipAndLiveBeadState(t *testi
 		`[{"id":"br-overlap","issue_type":"task","labels":["stale-list-value"]},{"id":"br-plan-only","issue_type":"feature","labels":["plan-only-live"]},{"id":"br-triage-only","issue_type":"task","labels":["irrelevant"]}]`,
 	)
 
-	recs, err := GetActionableRecommendationsContext(context.Background(), t.TempDir(), 0)
+	recs, err := GetActionableRecommendationsContext(context.Background(), newAssignmentTestProject(t), 0)
 	if err != nil {
 		t.Fatalf("GetActionableRecommendationsContext() error: %v", err)
 	}
@@ -872,7 +881,7 @@ func TestGetActionableRecommendationsExcludesNonOpenPlanRowsBeforeLabelVerificat
 		`[{"id":"br-open","issue_type":"task","labels":["verified-list-label"]}]`,
 	)
 
-	recs, err := GetActionableRecommendationsContext(t.Context(), t.TempDir(), 0)
+	recs, err := GetActionableRecommendationsContext(t.Context(), newAssignmentTestProject(t), 0)
 	if err != nil {
 		t.Fatalf("GetActionableRecommendationsContext() error: %v", err)
 	}
@@ -894,7 +903,7 @@ func TestGetActionableRecommendationsAcceptsEmptyPlanTracks(t *testing.T) {
 		`not valid json`,
 	)
 
-	recs, err := GetActionableRecommendationsContext(context.Background(), t.TempDir(), 0)
+	recs, err := GetActionableRecommendationsContext(context.Background(), newAssignmentTestProject(t), 0)
 	if err != nil {
 		t.Fatalf("GetActionableRecommendationsContext() empty plan error: %v", err)
 	}
@@ -916,7 +925,7 @@ func TestGetActionableRecommendationsFailsClosedWithoutIssueType(t *testing.T) {
 		`[{"id":"br-open","labels":["a-label"]}]`,
 	)
 
-	if _, err := GetActionableRecommendationsContext(t.Context(), t.TempDir(), 0); err == nil {
+	if _, err := GetActionableRecommendationsContext(t.Context(), newAssignmentTestProject(t), 0); err == nil {
 		t.Fatal("expected fail-closed error when issue type is absent from br ready and br list")
 	} else if !strings.Contains(err.Error(), "issue type") {
 		t.Fatalf("error %q should name the missing issue type", err.Error())
@@ -964,7 +973,7 @@ func TestGetActionableRecommendationsSkipsPlanRowsClosedSinceSnapshot(t *testing
 				`{"triage":{"recommendations":[{"id":"tracked","title":"tracked","status":"open","priority":1}]}}`,
 				`[{"id":"tracked","status":"`+status+`"}]`)
 
-			recs, err := GetActionableRecommendationsContext(t.Context(), t.TempDir(), 0)
+			recs, err := GetActionableRecommendationsContext(t.Context(), newAssignmentTestProject(t), 0)
 			if err != nil {
 				t.Fatalf("lifecycle %s: unexpected error: %v", status, err)
 			}
@@ -983,7 +992,7 @@ func TestGetActionableRecommendationsFailsClosedWhenRowStillOpenButUnlisted(t *t
 		`{"triage":{"recommendations":[]}}`,
 		`[{"id":"tracked","status":"open"}]`)
 
-	recs, err := GetActionableRecommendationsContext(t.Context(), t.TempDir(), 0)
+	recs, err := GetActionableRecommendationsContext(t.Context(), newAssignmentTestProject(t), 0)
 	if recs != nil || !errors.Is(err, ErrActionableLabelsUnverified) || !strings.Contains(err.Error(), "still open in br list --all") {
 		t.Fatalf("recommendations=%v error=%v, want fail-closed still-open error", recs, err)
 	}
@@ -996,7 +1005,7 @@ func TestGetActionableRecommendationsFailsClosedWhenRowAbsentEverywhere(t *testi
 		`{"triage":{"recommendations":[]}}`,
 		`[]`)
 
-	recs, err := GetActionableRecommendationsContext(t.Context(), t.TempDir(), 0)
+	recs, err := GetActionableRecommendationsContext(t.Context(), newAssignmentTestProject(t), 0)
 	if recs != nil || !errors.Is(err, ErrActionableLabelsUnverified) || !strings.Contains(err.Error(), "br list --all") {
 		t.Fatalf("recommendations=%v error=%v, want fail-closed absent-everywhere error", recs, err)
 	}

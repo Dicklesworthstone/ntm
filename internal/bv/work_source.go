@@ -95,7 +95,7 @@ func actionableWithWorkSource(ctx context.Context, dir string, n int, collect fu
 	if ctx == nil {
 		return nil, errors.New("actionable recommendations context is required")
 	}
-	dir, err := normalizeTriageDir(dir)
+	dir, err := projectTracker.resolveDir(dir)
 	if err != nil {
 		return nil, err
 	}

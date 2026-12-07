@@ -151,6 +151,35 @@ func runWithTimeout(dir string, timeout time.Duration, args ...string) (string, 
 }
 
 func runWithContextTimeout(parent context.Context, dir string, timeout time.Duration, args ...string) (string, error) {
+	return discoverTracker.runBV(parent, dir, timeout, args...)
+}
+
+// trackerScope separates ordinary discovery from commands that authorize work
+// for a selected project. The same scope also identifies triage cache entries.
+type trackerScope uint8
+
+const (
+	discoverTracker trackerScope = iota
+	projectTracker
+)
+
+func (scope trackerScope) resolveDir(dir string) (string, error) {
+	if scope == discoverTracker {
+		return normalizeTriageDir(dir)
+	}
+	// A caller without an explicit project may discover the current one.
+	// Once selected, that project owns all subprocesses in the collection.
+	if dir == "" {
+		var err error
+		dir, err = normalizeTriageDir(dir)
+		if err != nil {
+			return "", err
+		}
+	}
+	return worksource.ResolveBeadsProjectDir(dir)
+}
+
+func (scope trackerScope) runBV(parent context.Context, dir string, timeout time.Duration, args ...string) (string, error) {
 	if parent == nil {
 		return "", errors.New("bv command context is required")
 	}
@@ -164,7 +193,7 @@ func runWithContextTimeout(parent context.Context, dir string, timeout time.Dura
 		timeout = CommandTimeout()
 	}
 
-	normalizedDir, err := normalizeTriageDir(dir)
+	normalizedDir, err := scope.resolveDir(dir)
 	if err != nil {
 		return "", err
 	}
@@ -181,6 +210,12 @@ func runWithContextTimeout(parent context.Context, dir string, timeout time.Dura
 
 		cmd := exec.CommandContext(ctx, "bv", args...)
 		cmd.Dir = normalizedDir
+		if scope == projectTracker {
+			if err := worksource.BindBeadsCommand(cmd, normalizedDir); err != nil {
+				cancel()
+				return "", err
+			}
+		}
 		cmd.WaitDelay = time.Second // Prevent hanging on open pipes if child processes outlive context
 		var stdout, stderr bytes.Buffer
 		cmd.Stdout = &stdout
@@ -272,7 +307,11 @@ func GetPlan(dir string) (*PlanResponse, error) {
 
 // GetPlanContext returns the parallel execution plan with caller cancellation.
 func GetPlanContext(ctx context.Context, dir string) (*PlanResponse, error) {
-	output, err := runWithContextTimeout(ctx, dir, CommandTimeout(), "--robot-plan")
+	return discoverTracker.plan(ctx, dir)
+}
+
+func (scope trackerScope) plan(ctx context.Context, dir string) (*PlanResponse, error) {
+	output, err := scope.runBV(ctx, dir, CommandTimeout(), "--robot-plan")
 	if err != nil {
 		return nil, err
 	}
