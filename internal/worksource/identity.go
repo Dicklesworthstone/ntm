@@ -165,6 +165,9 @@ func ResolveBeadsProjectDir(projectDir string) (string, error) {
 		return "", fmt.Errorf("resolve Beads project directory: %w", err)
 	}
 	info, err := os.Stat(filepath.Join(root, ".beads"))
+	if os.IsNotExist(err) {
+		return "", fmt.Errorf("no .beads directory in %s: %w", root, err)
+	}
 	if err != nil {
 		return "", fmt.Errorf("inspect local Beads workspace: %w", err)
 	}

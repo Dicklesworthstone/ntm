@@ -940,6 +940,14 @@ func RunBdContext(ctx context.Context, dir string, args ...string) (string, erro
 	return runBdContext(ctx, dir, true, args...)
 }
 
+// RunProjectBdContext runs br against an explicitly selected project's local
+// tracker. An empty project retains ordinary discovery for unscoped callers.
+func RunProjectBdContext(ctx context.Context, projectDir string, args ...string) (string, error) {
+	return runBdCommandContext(ctx, projectDir, beadsCommandOptions{
+		allowNoDB: true, retryTransient: true, projectBound: projectDir != "",
+	}, args...)
+}
+
 // runBdContext executes br with the workspace serialization and retry policy
 // used by RunBd. allowNoDB must be false for compare-and-set mutations such as
 // claims because JSONL-only fallback cannot provide the SQLite transaction.
@@ -3162,13 +3170,14 @@ func GetBeadStatus(dir, beadID string) (string, error) {
 	return GetBeadStatusContext(context.Background(), dir, beadID)
 }
 
-// GetBeadStatusContext returns exact bead status with caller cancellation.
+// GetBeadStatusContext reads status from the selected project. An empty
+// directory retains br's normal discovery for unscoped watch commands.
 func GetBeadStatusContext(ctx context.Context, dir, beadID string) (string, error) {
 	if strings.TrimSpace(beadID) == "" {
 		return "", errors.New("bead ID is required")
 	}
 
-	output, err := RunBdContext(ctx, dir, "show", beadID, "--json")
+	output, err := RunProjectBdContext(ctx, dir, "show", beadID, "--json")
 	if err != nil {
 		return "", err
 	}
@@ -3388,13 +3397,14 @@ func IsBlockingDependencyType(dependencyType string) bool {
 
 // GetBeadAssignmentDetailsContext returns exact title, status, assignee,
 // labels, and unresolved blocking dependencies for one bead using
-// br show --json, with caller cancellation.
+// br show --json. An explicit project scopes these assignment inputs to
+// the same tracker as the subsequent claim, even when issue IDs overlap.
 func GetBeadAssignmentDetailsContext(ctx context.Context, dir, beadID string) (*BeadAssignmentDetails, error) {
 	beadID = strings.TrimSpace(beadID)
 	if beadID == "" {
 		return nil, errors.New("bead ID is required")
 	}
-	output, err := RunBdContext(ctx, dir, "show", beadID, "--json")
+	output, err := RunProjectBdContext(ctx, dir, "show", beadID, "--json")
 	if err != nil {
 		return nil, err
 	}
@@ -3436,7 +3446,7 @@ func GetBeadBlockingDependentsContext(ctx context.Context, dir, beadID string) (
 	if beadID == "" {
 		return nil, errors.New("bead ID is required")
 	}
-	output, err := RunBdContext(ctx, dir, "show", beadID, "--json")
+	output, err := RunProjectBdContext(ctx, dir, "show", beadID, "--json")
 	if err != nil {
 		return nil, err
 	}

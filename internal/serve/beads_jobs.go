@@ -48,7 +48,7 @@ func (s *Server) executeBeadCloseJob(ctx context.Context, params map[string]inte
 	if err := reportJobProgress(ctx, result); err != nil {
 		return result, err
 	}
-	result, err = runBeadClose(ctx, dir, req.BeadID, bv.RunBdContext)
+	result, err = runBeadClose(ctx, dir, req.BeadID, bv.RunProjectBdContext)
 	alreadyClosed := result["already_closed"] == true
 	if err == nil && !alreadyClosed && s.wsHub != nil {
 		s.wsHub.Publish("beads:*", "bead.closed", map[string]interface{}{
