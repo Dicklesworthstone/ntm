@@ -12,12 +12,81 @@ const panes = $$(".top .mark .pane");
 const STATES = ["working", "idle", "working", "waiting"];
 const STEP = 220;
 let last = -1;
+const doing = (n) => panes.map((_, i) => STATES[(n + i * 3) % STATES.length]);
 function beat(n) {
   if (n === last) return;
   last = n;
-  panes.forEach((p, i) => {
-    p.dataset.state = STATES[(n + i * 3) % STATES.length];
+  if (layers.length) show(layer(doing(n)));
+}
+
+// A change of colour is a crossfade the compositor runs (site.css .marks): fading the panes' fill instead would
+// repaint the whole page on every frame of it. The mark as served and a copy of it for each set of pane states
+// are stacked; their weights move the way CSS moves one transitioning value: from wherever the fade is to the
+// new copy, with the mark's ease and duration, and a fade sent straight back to where it started takes only as
+// long as it has run. Those are the colours the panes' own fill transitions showed, except that one pane alone
+// could be sent back (a second quick step) and so arrive a little sooner.
+const EASE = "cubic-bezier(0.19, 1, 0.22, 1)"; // --ease
+const FADE = 450;
+const layers = [];
+let stack = null;
+let shown = 0;
+let fade = null;
+const same = (a, b) => b.every((x, i) => (a[i] ?? 0) === x);
+// The copy of the mark whose panes are doing these things, made the first time it is needed.
+function layer(states) {
+  const key = states.join();
+  let i = layers.findIndex((l) => l.key === key);
+  if (i < 0) {
+    const copy = layers[0].el.cloneNode(true);
+    $$(".pane", copy).forEach((p, j) => {
+      p.dataset.state = states[j];
+    });
+    stack.append(copy);
+    i = layers.push({ key, el: copy }) - 1;
+  }
+  return i;
+}
+// Each copy's weight now. The fade's animations share their timing, so one eased progress serves them all.
+function weights() {
+  const a = fade?.anims[0];
+  const p = a && a.playState !== "finished" ? (a.effect.getComputedTiming().progress ?? 0) : 1;
+  return layers.map((_, i) => {
+    const end = i === shown ? 1 : 0;
+    return p === 1 ? end : (fade.from[i] ?? 0) + (end - (fade.from[i] ?? 0)) * p;
   });
+}
+function show(i) {
+  if (i === shown) return;
+  const now = weights();
+  const to = layers.map((_, j) => (j === i ? 1 : 0));
+  const a = fade?.anims[0];
+  let factor = 1;
+  let back = now;
+  if (a && a.playState !== "finished" && same(fade.back, to)) {
+    factor = Math.min(1, Math.abs((a.effect.getComputedTiming().progress ?? 0) * fade.factor + 1 - fade.factor));
+    back = layers.map((_, j) => (j === shown ? 1 : 0));
+  }
+  fade?.anims.forEach((x) => x.cancel());
+  shown = i;
+  const f = same(now, to) ? null : { from: now, back, factor, anims: [] };
+  fade = f;
+  stack.classList.toggle("fading", !!f);
+  layers.forEach((l, j) => {
+    if (l.el.style.opacity !== String(to[j])) l.el.style.opacity = to[j];
+    if (f && now[j] !== to[j]) f.anims.push(l.el.animate({ opacity: [now[j], to[j]] }, { duration: FADE * factor, easing: EASE }));
+  });
+  // Painted again once the fade is over (a fade a new step cuts short is cancelled, which does not finish it).
+  if (f) f.anims[0].onfinish = () => fade === f && stack.classList.remove("fading");
+}
+if (!calm && panes.length) {
+  const mark = panes[0].ownerSVGElement;
+  stack = document.createElement("span");
+  stack.className = "marks";
+  mark.replaceWith(stack);
+  stack.append(mark);
+  layers.push({ key: "", el: mark });
+  // The four sets the steps go through, made now rather than while the page scrolls.
+  for (let n = 0; n < STATES.length; n++) layer(doing(n));
 }
 // An empty strip of the page, placed in page coordinates for an observer to watch.
 function strip(top, height) {

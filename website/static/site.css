@@ -461,9 +461,6 @@ dd code {
 }
 .mark .pane {
   fill: var(--green);
-  transition:
-    fill 0.45s var(--ease),
-    opacity 0.45s;
 }
 .mark .pane[data-pane="1"] {
   fill: var(--blue);
@@ -476,6 +473,30 @@ dd code {
 }
 .mark .pane[data-state="waiting"] {
   fill: var(--yellow);
+}
+/* As the page scrolls, site.js crossfades the header's mark between copies of it coloured for each step. While
+   a fade runs, the copies are added together (plus-lighter; the first lands on the group's empty backdrop, where
+   that is the same as normal) in an isolated group, so weights that sum to 1 give the mixed colours exactly,
+   edges included, and each copy is its own small layer, so the compositor runs the fade and nothing repaints.
+   At rest the copy shown is painted as the mark always was: a group or layer around it moves a few edge pixels
+   at 1x and 3x. */
+.marks {
+  display: inline-grid;
+}
+.marks .mark {
+  grid-area: 1 / 1;
+}
+.marks .mark + .mark {
+  opacity: 0;
+}
+.marks.fading {
+  isolation: isolate;
+}
+.marks.fading .mark {
+  will-change: opacity;
+}
+.marks.fading .mark + .mark {
+  mix-blend-mode: plus-lighter;
 }
 .chapters {
   grid-column: 2;
