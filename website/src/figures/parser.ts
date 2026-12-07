@@ -1,4 +1,4 @@
-import { $, $$, embedded, engine, esc, latest } from "./lib";
+import { $, $$, embedded, engine, esc, latest, put } from "./lib";
 import { RECOMMEND } from "./_recommend";
 import { liveLinks, marks, same } from "./_live";
 
@@ -111,7 +111,8 @@ export default function mount(root: HTMLElement) {
   let edited = false;
   let live: ((capture: string, hint: string) => void) | undefined;
 
-  const show = (r: Reading, h: Health) => (out.innerHTML = readingView(r, h));
+  // A live reading that matches the one on show (the printed one, at first) leaves its nodes as they are.
+  const show = (r: Reading, h: Health) => put(out, readingView(r, h));
   const press = (i: number | null) => {
     for (const b of $$<HTMLButtonElement>("[data-frame]", strip)) b.setAttribute("aria-pressed", String(Number(b.dataset.frame) === i));
   };

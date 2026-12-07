@@ -1,4 +1,4 @@
-import { $, $$, embedded } from "./lib";
+import { $, $$, embedded, put } from "./lib";
 import * as V from "./_modes-view";
 
 export default function mount(root: HTMLElement) {
@@ -9,17 +9,18 @@ export default function mount(root: HTMLElement) {
   const modeEl = $("[data-mode]", root);
   let current = presets[0]!;
 
+  // Mounting, and pointing at the mode already described, write nothing: the panels hold that already.
   function describe(id: string) {
     const m = byId.get(id);
     if (!m) return;
-    modeEl.innerHTML = V.mode(m, current.m.includes(id));
+    put(modeEl, V.mode(m, current.m.includes(id)));
     for (const b of $$<HTMLButtonElement>(".mode", root)) b.toggleAttribute("data-shown", b.dataset.id === id);
   }
   function pick(i: number) {
     current = presets[i]!;
     for (const b of $$("[data-p]", root)) b.setAttribute("aria-pressed", String(Number(b.dataset.p) === i));
     for (const b of $$<HTMLButtonElement>(".mode", root)) b.dataset.on = String(current.m.includes(b.dataset.id!));
-    presetEl.innerHTML = V.preset(current, byId);
+    put(presetEl, V.preset(current, byId));
     describe(current.m[0]!);
   }
 

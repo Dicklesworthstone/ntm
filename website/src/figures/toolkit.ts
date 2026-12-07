@@ -1,4 +1,4 @@
-import { $, $$ } from "./lib";
+import { $, $$, put, putText } from "./lib";
 
 /**
  * Optional tools around NTM and tmux: point at or tap a tool to read, in the hub, what it adds and what NTM does
@@ -23,10 +23,11 @@ export default function mount(root: HTMLElement) {
     for (const l of $$("[data-spoke]", root)) l.classList.toggle("picked", l.dataset.spoke === card.dataset.i);
     detail.style.setProperty("--k", card.style.getPropertyValue("--k"));
     detail.dataset.on = card.dataset.on;
-    part("area").textContent = $(".tk-area", card).textContent;
-    part("name").textContent = $(".tk-name", card).textContent;
-    part("does").innerHTML = $(".tk-with", card).innerHTML;
-    part("without").innerHTML = $(".tk-without", card).innerHTML.replace(/^\s*<b>[^<]*<\/b>\s*/, "");
+    // Mounting, and pointing at the tool already shown, write nothing.
+    putText(part("area"), $(".tk-area", card).textContent!);
+    putText(part("name"), $(".tk-name", card).textContent!);
+    put(part("does"), $(".tk-with", card).innerHTML);
+    put(part("without"), $(".tk-without", card).innerHTML.replace(/^\s*<b>[^<]*<\/b>\s*/, ""));
   }
 
   root.addEventListener("click", (e) => {

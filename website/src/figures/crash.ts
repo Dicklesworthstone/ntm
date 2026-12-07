@@ -1,4 +1,4 @@
-import { $, calm, esc, segmented } from "./lib";
+import { $, calm, esc, put, segmented } from "./lib";
 
 /**
  * Receipts and resume, following internal/pipeline: each step records its intent before its
@@ -74,21 +74,25 @@ export default function mount(root: HTMLElement) {
   let crashed = false;
   let resumed = false;
 
+  // At mount this is what the build printed, so nothing is written.
   function draw() {
-    pipe.innerHTML = pipeHtml(cur, phase, done, crashed);
+    put(pipe, pipeHtml(cur, phase, done, crashed));
     if (!crashed) {
-      report.innerHTML = cur < 0 && done === 0 ? firstHint : done === STEPS.length ? `<p class="hint ok-text">The run finished without a crash. Press Run to try again.</p>` : `<p class="hint">Running ${STEPS[cur]?.id ?? ""}: ${esc(STEPS[cur]?.phases[phase] ?? "")}.</p>`;
+      put(report, cur < 0 && done === 0 ? firstHint : done === STEPS.length ? `<p class="hint ok-text">The run finished without a crash. Press Run to try again.</p>` : `<p class="hint">Running ${STEPS[cur]?.id ?? ""}: ${esc(STEPS[cur]?.phases[phase] ?? "")}.</p>`);
       return;
     }
     if (!resumed) {
-      report.innerHTML = `<p class="hint no-text">Crashed during <b>${STEPS[cur]!.id}</b> (${esc(STEPS[cur]!.phases[phase]!)}). Press Resume.</p>`;
+      put(report, `<p class="hint no-text">Crashed during <b>${STEPS[cur]!.id}</b> (${esc(STEPS[cur]!.phases[phase]!)}). Press Resume.</p>`);
       return;
     }
     const fn = who === "ntm" ? ntmResume : loopResume;
-    report.innerHTML = `<p class="micro">${who === "ntm" ? "ntm pipeline resume run-… --mode=continue" : "while ! ./pipeline.sh; do sleep 5; done"}</p><ul class="verdicts">${STEPS.map((s, i) => {
-      const [v, text] = fn(s, i === cur ? phase : -1, i < done);
-      return `<li class="${v}"><b>${s.id}</b><span class="vtag">${{ keep: "kept", run: "runs", watch: "resumes watching", stop: who === "ntm" ? "held safely" : "repeats" }[v]}</span><p>${text}</p></li>`;
-    }).join("")}</ul>`;
+    put(
+      report,
+      `<p class="micro">${who === "ntm" ? "ntm pipeline resume run-… --mode=continue" : "while ! ./pipeline.sh; do sleep 5; done"}</p><ul class="verdicts">${STEPS.map((s, i) => {
+        const [v, text] = fn(s, i === cur ? phase : -1, i < done);
+        return `<li class="${v}"><b>${s.id}</b><span class="vtag">${{ keep: "kept", run: "runs", watch: "resumes watching", stop: who === "ntm" ? "held safely" : "repeats" }[v]}</span><p>${text}</p></li>`;
+      }).join("")}</ul>`,
+    );
   }
 
   function tick() {

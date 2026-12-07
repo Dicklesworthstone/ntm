@@ -3,7 +3,7 @@
  * the way its hook does and rules on every piece (the engine's `explain`). The page arrives with the first
  * example's answer printed at build (src/chapters/protect.ts); once the engine is up, every edit is answered live.
  */
-import { $, $$, embedded, engine, esc, latest, type Engine } from "./lib";
+import { $, $$, embedded, engine, esc, latest, put, putText, type Engine } from "./lib";
 import { liveLinks, marks, same } from "./_live";
 import * as P from "./_policy-view";
 
@@ -28,14 +28,15 @@ export default function mount(root: HTMLElement) {
   let sample: Sample | undefined = samples[0];
   let ask: ((cmd: string) => void) | undefined;
 
+  // An answer that matches the one on show (the printed one, at first) leaves its nodes as they are.
   function show(o: P.Explained) {
     const [cls, label] = P.verdict(o);
     big.className = `verdict-big ${cls}`;
-    big.textContent = label;
-    reason.innerHTML = esc(P.reason(o, input.value.trim() !== ""));
-    parts.innerHTML = P.pieces(o);
-    count.textContent = P.counted(o);
-    why.innerHTML = P.why(o, rules.length);
+    putText(big, label);
+    put(reason, esc(P.reason(o, input.value.trim() !== "")));
+    put(parts, P.pieces(o));
+    putText(count, P.counted(o));
+    put(why, P.why(o, rules.length));
     const hit = new Set(o.parts.map((p) => p.rule));
     for (const li of rules) {
       const i = Number(li.dataset.rule);

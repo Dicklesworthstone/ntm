@@ -1,4 +1,4 @@
-import { $, embedded, engine, esc, type DemoCalls, type Engine } from "./lib";
+import { $, embedded, engine, esc, put, putText, type DemoCalls, type Engine } from "./lib";
 import { liveLinks, marks } from "./_live";
 
 /**
@@ -349,9 +349,10 @@ export default function mount(root: HTMLElement) {
     },
   };
 
+  // Mounting, and the engine's first risk report, draw what the build printed, so then nothing is written.
   function draw() {
-    board.innerHTML = boardView(sc, leases, clock, advice);
-    clockEl.textContent = hhmm(sc, clock);
+    put(board, boardView(sc, leases, clock, advice));
+    putText(clockEl, hhmm(sc, clock));
   }
 
   root.addEventListener("click", (e) => {

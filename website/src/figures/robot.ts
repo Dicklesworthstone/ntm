@@ -1,4 +1,4 @@
-import { $, $$, embedded, esc } from "./lib";
+import { $, $$, embedded, esc, put } from "./lib";
 
 type Param = readonly [flag: string, type: string, required: number, description: string];
 export interface Cmd {
@@ -88,5 +88,6 @@ export default function mount(root: HTMLElement) {
     filter();
   });
   filter();
-  show(selected);
+  // filter() marked the selected command in the list, and the build printed its card: write the card only if it differs.
+  put(detail, detailHtml(selected, cats));
 }

@@ -1,4 +1,4 @@
-import { $, esc, segmented, slider } from "./lib";
+import { $, esc, put, segmented, slider } from "./lib";
 
 /** How the first prompts of a fresh swarm land, with and without --stagger-mode=fixed. */
 const READ = 8; // seconds from prompt to reading the ready queue
@@ -96,12 +96,13 @@ export default function mount(root: HTMLElement) {
   let delay = 90;
   let agents = 5;
 
+  // At mount this is what the build printed, so nothing is written.
   function draw() {
     delayInput.classList.toggle("off", mode === "none");
     const v = view(agents, mode === "fixed", delay);
-    svg.setAttribute("viewBox", v.viewBox);
-    svg.innerHTML = v.inner;
-    verdict.innerHTML = v.verdict;
+    if (svg.getAttribute("viewBox") !== v.viewBox) svg.setAttribute("viewBox", v.viewBox);
+    put(svg, v.inner);
+    put(verdict, v.verdict);
   }
 
   segmented(root, "mode", (v) => {

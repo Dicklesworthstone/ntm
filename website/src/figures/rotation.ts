@@ -6,7 +6,7 @@
  * simulation; every advisory, state and refusal is NTM's answer. The page arrives with the default state printed
  * at build (src/chapters/recover.ts, drawn by _rotation-view); the browser recomputes it, and any rate the reader picks.
  */
-import { $, $$, calm, embedded, engine, latest, slider, type Engine, type LifecycleStep } from "./lib";
+import { $, $$, calm, embedded, engine, latest, put, slider, type Engine, type LifecycleStep } from "./lib";
 import { marks, same } from "./_live";
 import * as V from "./_rotation-view";
 
@@ -49,9 +49,10 @@ export default function mount(root: HTMLElement) {
   const { x, y } = V.geometry(climb, frame);
   const at = (r: V.Reading) => r.tokens / r.context_limit;
 
+  // The engine's forecast for the printed climb draws what the build printed, so then nothing is written.
   function draw() {
-    svg.innerHTML = V.chart(climb, s, fc, frame);
-    ads.innerHTML = V.advisories(s, fc);
+    put(svg, V.chart(climb, s, fc, frame));
+    put(ads, V.advisories(s, fc));
   }
   /** Shows the readings up to k: the lines to there, the playhead, and the markers reached. */
   function show(k: number) {

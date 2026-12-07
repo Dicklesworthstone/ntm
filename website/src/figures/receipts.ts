@@ -1,4 +1,4 @@
-import { $, esc } from "./lib";
+import { $, esc, put, putText } from "./lib";
 
 /**
  * --op-id semantics from internal/robot/operation_idempotency.go: the first call claims the
@@ -23,10 +23,11 @@ export default function mount(root: HTMLElement) {
   const op = (m: number, replayed: boolean) =>
     `  ${k('"operation"')}: { ${k('"operation_id"')}: ${str("deploy-42")}, ${k('"status"')}: ${str("completed")}, ${k('"replayed"')}: ${bool(replayed)},\n    ${k('"payload_sha256"')}: ${str(SHA[m]!)}, ${k('"payload_bytes"')}: <span class="n">${MESSAGES[m]!.length}</span>,\n    ${k('"admissions"')}: [{ ${k('"target"')}: ${str("%14")}, ${k('"state"')}: ${str("submitted")} }] }`;
 
+  // At mount this is what the build printed, so nothing is written.
   function write(html: string) {
-    log.innerHTML = html;
-    typed.textContent = String(nTyped);
-    calls.textContent = String(nCalls);
+    put(log, html);
+    putText(typed, String(nTyped));
+    putText(calls, String(nCalls));
   }
 
   function send(m: number) {

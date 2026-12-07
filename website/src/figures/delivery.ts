@@ -1,4 +1,4 @@
-import { $, embedded, engine, esc, segmented, type Engine } from "./lib";
+import { $, embedded, engine, esc, put, putText, segmented, type Engine } from "./lib";
 import { marks } from "./_live";
 
 /**
@@ -115,11 +115,12 @@ export default function mount(root: HTMLElement) {
   let decided: boolean | undefined = printed[agent]?.[1];
   let eng: Engine | undefined;
 
+  // Mounting, and the engine's answer for the printed prompt, draw what the build printed, so then nothing is written.
   function draw() {
     const r = sendPath(harness[agent]!, agent, area.value, trouble, decided);
-    list.innerHTML = r.list;
+    put(list, r.list);
     outcome.className = `outcome ${r.outcome[0]}`;
-    outcome.textContent = r.outcome[1];
+    putText(outcome, r.outcome[1]);
   }
 
   /** NTM's answer for this agent and text: the build's at once for a preset, then the engine's, checked against it. */

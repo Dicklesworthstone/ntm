@@ -4,7 +4,7 @@
  * renders (read natively by engine/facts: internal/robot is not in the browser build). The page arrives with
  * every column printed; the browser then recomputes the TOON column and checks it against the printed one.
  */
-import { $, $$, embedded, engine, latest, type Engine } from "./lib";
+import { $, $$, embedded, engine, latest, put, putText, type Engine } from "./lib";
 import { liveLinks, marks, same } from "./_live";
 import * as V from "./_encodings-view";
 
@@ -16,13 +16,14 @@ export default function mount(root: HTMLElement) {
   let i = 0;
   let e: Engine | undefined;
 
+  // The engine's TOON for the printed snapshot leaves the printed columns as they are when it matches.
   function show(s: V.Snapshot, toon = { toon: s.toon, toon_tokens: s.toon_tokens }) {
-    $("[data-out]", col("json")).textContent = s.json;
-    $("[data-meter]", col("json")).innerHTML = V.meter(s.json_tokens, s.json_tokens);
-    $("[data-out]", col("toon")).textContent = toon.toon;
-    $("[data-meter]", col("toon")).innerHTML = V.meter(toon.toon_tokens, s.json_tokens);
-    $("[data-out]", col("md")).textContent = s.markdown;
-    $("[data-meter]", col("md")).innerHTML = V.meter(s.markdown_tokens, s.json_tokens);
+    putText($("[data-out]", col("json")), s.json);
+    put($("[data-meter]", col("json")), V.meter(s.json_tokens, s.json_tokens));
+    putText($("[data-out]", col("toon")), toon.toon);
+    put($("[data-meter]", col("toon")), V.meter(toon.toon_tokens, s.json_tokens));
+    putText($("[data-out]", col("md")), s.markdown);
+    put($("[data-meter]", col("md")), V.meter(s.markdown_tokens, s.json_tokens));
   }
   const ask = latest(
     (en: Engine, json: string) => en.timed.toon({ json }),

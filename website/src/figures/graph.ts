@@ -1,4 +1,4 @@
-import { $, calm, embedded, engine, esc, onVisible, type Engine } from "./lib";
+import { $, calm, embedded, engine, esc, onVisible, put, putText, type Engine } from "./lib";
 import * as W from "./_work-run";
 import { liveLinks, marks, same } from "./_live";
 
@@ -285,23 +285,27 @@ export default function mount(root: HTMLElement) {
     deviated = false;
   }
 
+  // Mounting and the engine's check of the first round each draw what the build printed: only what differs is written.
   function draw() {
     const r = rounds.at(-1)!;
     const g = graphSvg(sc, s, r, agent, narrow);
     const graph = shown("graph");
-    graph.setAttribute("viewBox", g.viewBox);
-    graph.innerHTML = g.inner;
+    if (graph.getAttribute("viewBox") !== g.viewBox) graph.setAttribute("viewBox", g.viewBox);
+    put(graph, g.inner);
     const l = lanesSvg(sc, s, agent, end, narrow);
     const lanes = shown("lanes");
-    lanes.setAttribute("viewBox", l.viewBox);
-    lanes.innerHTML = l.inner;
-    panel.innerHTML = roundView(w, s, r, rounds.length - 1);
-    events.innerHTML = rounds
-      .slice(-8)
-      .reverse()
-      .map((x) => historyItem(sc, x))
-      .join("");
-    clock.textContent = W.hhmm(sc, s.clock);
+    if (lanes.getAttribute("viewBox") !== l.viewBox) lanes.setAttribute("viewBox", l.viewBox);
+    put(lanes, l.inner);
+    put(panel, roundView(w, s, r, rounds.length - 1));
+    put(
+      events,
+      rounds
+        .slice(-8)
+        .reverse()
+        .map((x) => historyItem(sc, x))
+        .join(""),
+    );
+    putText(clock, W.hhmm(sc, s.clock));
     const gated = s.beads.some((b) => (b.labels ?? []).some((l) => sc.gates.includes(l)) && b.status !== "closed");
     approve.disabled = !gated || !eng;
     play.toggleAttribute("data-done", finished);

@@ -6,7 +6,7 @@
  */
 import T from "virtual:theater";
 import * as V from "./_theater-view";
-import { $, $$, engine, latest, type Engine } from "./lib";
+import { $, $$, engine, latest, put, putText, type Engine } from "./lib";
 import { marks, same, soon } from "./_live";
 
 export default function mount(root: HTMLElement) {
@@ -21,13 +21,16 @@ export default function mount(root: HTMLElement) {
     (err) => console.error(err),
   );
 
-  /** A panel's shared parts: its timing badge(s) and parity line, and the size readout beside them. */
+  /**
+   * A panel's shared parts: its timing badge(s) and parity line, and the size readout beside them. Results go in with
+   * put: a tab's first answer is the printed sample's, and when it matches, the printed nodes stay.
+   */
   function parts(panel: HTMLElement) {
     return {
       ...marks(panel),
       size(s: string) {
-        $("[data-size]", panel).textContent = V.bytes(s);
-        $("[data-lines]", panel).textContent = V.lines(s);
+        putText($("[data-size]", panel), V.bytes(s));
+        putText($("[data-lines]", panel), V.lines(s));
       },
     };
   }
@@ -49,7 +52,7 @@ export default function mount(root: HTMLElement) {
           ([[parse, a], [health, b]]): [V.PaneOut, number] => [{ parse: JSON.parse(parse) as V.Reading, health }, a + b],
         ),
       ([o, ms]) => {
-        out.innerHTML = V.paneResult(o);
+        put(out, V.paneResult(o));
         p.time(ms);
         p.parity(sample ? (same(o, sample.output) ? "match" : "differ") : "yours");
       },
@@ -90,8 +93,8 @@ export default function mount(root: HTMLElement) {
     let input: V.HandIn = structuredClone(sample!.input);
     let focus: string | null = null;
     const draw = (o: V.HandOut) => {
-      board.innerHTML = V.handInput(input, o);
-      out.innerHTML = V.handResult(input, o);
+      put(board, V.handInput(input, o));
+      put(out, V.handResult(input, o));
       if (focus) board.querySelector<HTMLElement>(focus)?.focus();
       focus = null;
     };
@@ -150,7 +153,7 @@ export default function mount(root: HTMLElement) {
     const ask = latest(
       (e: Engine, cmd: string) => e.timed.check(cmd).then(([json, ms]): [V.Verdict, number] => [JSON.parse(json) as V.Verdict, ms]),
       ([v, ms]) => {
-        out.innerHTML = V.policyResult(v, input.value);
+        put(out, V.policyResult(v, input.value));
         p.time(ms);
         p.parity(sample ? (same(v, sample.output) ? "match" : "differ") : "yours");
       },
@@ -189,7 +192,7 @@ export default function mount(root: HTMLElement) {
     const ask = latest(
       (e: Engine, text: string, m: typeof mode) => e.timed.redact({ text, mode: m }),
       ([o, ms]) => {
-        out.innerHTML = V.redactResult(o);
+        put(out, V.redactResult(o));
         p.time(ms);
         p.parity(sample && mode === "redact" ? (same(o, sample.output) ? "match" : "differ") : "yours");
       },
@@ -234,7 +237,7 @@ export default function mount(root: HTMLElement) {
     const ask = latest(
       (e: Engine, json: string) => e.timed.toon({ json }),
       ([o, ms]) => {
-        out.innerHTML = V.toonResult(o);
+        put(out, V.toonResult(o));
         p.time(ms);
         p.parity(sample ? (same(o, sample.output) ? "match" : "differ") : "yours");
       },
@@ -280,7 +283,7 @@ export default function mount(root: HTMLElement) {
     const askOverlap = latest(
       (e: Engine, i: V.OverlapIn) => e.timed.globOverlap(i),
       ([o, ms]) => {
-        ovOut.innerHTML = V.overlapResult(o, ov?.want);
+        put(ovOut, V.overlapResult(o, ov?.want));
         p.time(ms, "overlap");
         p.parity(ov ? (same(o, ov.output) ? "match" : "differ") : "yours");
       },
@@ -289,8 +292,8 @@ export default function mount(root: HTMLElement) {
     const askDead = latest(
       (e: Engine, i: V.DeadIn) => e.timed.detectDeadlocks(i),
       ([o, ms]) => {
-        board.innerHTML = V.deadInput({ edges, now: T.now }, o);
-        dlOut.innerHTML = V.deadResult(o);
+        put(board, V.deadInput({ edges, now: T.now }, o));
+        put(dlOut, V.deadResult(o));
         p.time(ms, "deadlock");
         p.parity(dl ? (same(o, dl.output) ? "match" : "differ") : "yours");
       },

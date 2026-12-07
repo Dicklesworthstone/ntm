@@ -9,6 +9,22 @@ export const $$ = <T extends Element = HTMLElement>(sel: string, root: ParentNod
 
 export const esc = (s: string) => s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 
+/**
+ * Puts markup into el, unless el already holds exactly what it would make. The build prints each figure's first
+ * state and the engine's answer usually matches it: writing the same nodes again costs layout and accessibility
+ * work, and nothing on screen changes.
+ */
+export function put(el: Element, html: string) {
+  const next = el.cloneNode(false) as Element;
+  next.innerHTML = html;
+  if (!next.isEqualNode(el)) el.replaceChildren(...next.childNodes);
+}
+
+/** Sets el's text, unless it already reads exactly that. */
+export function putText(el: Element, text: string) {
+  if (el.childNodes.length !== 1 || el.firstChild!.nodeType !== Node.TEXT_NODE || el.textContent !== text) el.textContent = text;
+}
+
 /** Data the build embedded beside the figure. */
 export function embedded<T>(root: ParentNode, name: string): T {
   const el = root.querySelector(`script[data-embed="${name}"]`);

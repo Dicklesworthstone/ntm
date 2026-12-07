@@ -4,7 +4,7 @@
  * arrives with each sample's answer printed at build (src/chapters/recover.ts); the browser recomputes it, and
  * answers every edit to the YAML and every change of when the next agent reads it.
  */
-import { $, $$, embedded, engine, latest, type DemoCalls, type Engine } from "./lib";
+import { $, $$, embedded, engine, latest, put, putText, type DemoCalls, type Engine } from "./lib";
 import { marks, same, soon } from "./_live";
 import * as V from "./_handoff-view";
 
@@ -37,11 +37,12 @@ export default function mount(root: HTMLElement) {
   let age = ages[0]!;
   let e: Engine | undefined;
 
+  // An answer that matches the one on show (the printed one, at first) leaves the nodes as they are.
   function show(o: V.HandoffOut) {
-    out.innerHTML = V.prompt(o.injection.fresh_spawn);
-    q.innerHTML = V.quality(o);
-    valid.innerHTML = V.validity(o);
-    size.textContent = `${V.bytes(o.injection.fresh_spawn).toLocaleString("en-US")} of 2,000 bytes`;
+    put(out, V.prompt(o.injection.fresh_spawn));
+    put(q, V.quality(o));
+    put(valid, V.validity(o));
+    putText(size, `${V.bytes(o.injection.fresh_spawn).toLocaleString("en-US")} of 2,000 bytes`);
     root.removeAttribute("data-error");
   }
   const ask = latest(
