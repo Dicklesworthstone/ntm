@@ -3,10 +3,13 @@
 package scanner
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -25,6 +28,7 @@ const (
 
 // BridgeConfig configures the UBS→Beads bridge.
 type BridgeConfig struct {
+	ScanTarget string // Path passed to UBS by the caller.
 	// MinSeverity is the minimum severity threshold for auto-creating beads.
 	// Findings below this severity are ignored.
 	MinSeverity Severity
@@ -162,6 +166,31 @@ type BeadSpec struct {
 	Signature   string // For deduplication
 }
 
+// trackerProject uses the requested scan path for mutations. Only callers
+// importing a standalone report rely on its declared project. For a single
+// file, search its containing directories up to the nearest Git boundary.
+func (cfg BridgeConfig) trackerProject(reported string) string {
+	if cfg.ScanTarget == "" {
+		return reported
+	}
+	info, err := os.Stat(cfg.ScanTarget)
+	if err != nil || info.IsDir() {
+		return cfg.ScanTarget
+	}
+	start := filepath.Dir(cfg.ScanTarget)
+	for dir := start; ; dir = filepath.Dir(dir) {
+		if _, err := os.Lstat(filepath.Join(dir, ".beads")); !os.IsNotExist(err) {
+			return dir
+		}
+		if _, err := os.Lstat(filepath.Join(dir, ".git")); !os.IsNotExist(err) {
+			return dir
+		}
+		if dir == filepath.Dir(dir) {
+			return start
+		}
+	}
+}
+
 // CreateBeadsFromFindings creates beads from scan findings.
 func CreateBeadsFromFindings(result *ScanResult, cfg BridgeConfig) (*BridgeResult, error) {
 	if result == nil {
@@ -173,7 +202,8 @@ func CreateBeadsFromFindings(result *ScanResult, cfg BridgeConfig) (*BridgeResul
 	}
 
 	// Load existing beads for deduplication
-	existing, err := loadExistingSignatures(result.Project)
+	projectDir := cfg.trackerProject(result.Project)
+	existing, err := loadExistingSignatures(projectDir)
 	if err != nil {
 		br.Messages = append(br.Messages, fmt.Sprintf("Warning: could not load existing beads for dedup: %v", err))
 		existing = make(map[string]bool)
@@ -186,7 +216,7 @@ func CreateBeadsFromFindings(result *ScanResult, cfg BridgeConfig) (*BridgeResul
 			continue
 		}
 
-		spec := BeadFromFinding(f, result.Project)
+		spec := BeadFromFinding(f, projectDir)
 		if len(cfg.Labels) > 0 {
 			seenLabels := make(map[string]struct{}, len(spec.Labels)+len(cfg.Labels))
 			for _, lbl := range spec.Labels {
@@ -220,7 +250,7 @@ func CreateBeadsFromFindings(result *ScanResult, cfg BridgeConfig) (*BridgeResul
 			continue
 		}
 
-		beadID, err := createBead(result.Project, spec)
+		beadID, err := createBead(projectDir, spec)
 		if err != nil {
 			br.Errors++
 			br.Messages = append(br.Messages, fmt.Sprintf("Error creating bead: %v", err))
@@ -254,7 +284,7 @@ func createBead(projectDir string, spec BeadSpec) (string, error) {
 		args = append(args, "--labels", strings.Join(spec.Labels, ","))
 	}
 
-	output, err := bv.RunBd(projectDir, args...)
+	output, err := bv.RunProjectBdContext(context.Background(), projectDir, args...)
 	if err != nil {
 		return "", fmt.Errorf("br create failed: %w", err)
 	}
@@ -300,7 +330,7 @@ func ubsScanBeadListArgs() []string {
 // loadExistingSignatures loads signatures of existing UBS-created beads.
 func loadExistingSignatures(projectDir string) (map[string]bool, error) {
 	// Query beads with ubs-scan label that are open
-	output, err := bv.RunBd(projectDir, ubsScanBeadListArgs()...)
+	output, err := bv.RunProjectBdContext(context.Background(), projectDir, ubsScanBeadListArgs()...)
 	if err != nil {
 		return nil, fmt.Errorf("listing beads: %w", err)
 	}
@@ -419,7 +449,8 @@ func UpdateBeadsFromFindings(result *ScanResult, cfg BridgeConfig) (*BridgeResul
 	}
 
 	// Get existing UBS beads
-	output, err := bv.RunBd(result.Project, ubsScanBeadListArgs()...)
+	projectDir := cfg.trackerProject(result.Project)
+	output, err := bv.RunProjectBdContext(context.Background(), projectDir, ubsScanBeadListArgs()...)
 	if err != nil {
 		return nil, fmt.Errorf("listing beads: %w", err)
 	}
@@ -453,7 +484,7 @@ func UpdateBeadsFromFindings(result *ScanResult, cfg BridgeConfig) (*BridgeResul
 				continue
 			}
 
-			if err := closeBead(result.Project, b.ID); err != nil {
+			if err := closeBead(projectDir, b.ID); err != nil {
 				br.Errors++
 				br.Messages = append(br.Messages, fmt.Sprintf("Error closing %s: %v", b.ID, err))
 				continue
@@ -471,7 +502,7 @@ func UpdateBeadsFromFindings(result *ScanResult, cfg BridgeConfig) (*BridgeResul
 
 // closeBead closes a bead by ID in projectDir (process CWD when empty).
 func closeBead(projectDir, id string) error {
-	_, err := bv.RunBd(projectDir, "close", id)
+	_, err := bv.RunProjectBdContext(context.Background(), projectDir, "close", id)
 	if err != nil {
 		return fmt.Errorf("br close failed: %w", err)
 	}

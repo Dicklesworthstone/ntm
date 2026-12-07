@@ -216,6 +216,7 @@ Examples:
 			}
 
 			bridgeCfg := scanner.BridgeConfig{
+				ScanTarget:  absPath,
 				MinSeverity: parseSeverity(minSeverity),
 				Labels:      append([]string(nil), scanCfg.Beads.Labels...),
 				DryRun:      dryRun,
