@@ -123,7 +123,7 @@ case " $* " in
 esac
 case " $* " in
   *' --robot-triage '*) printf '{"triage":{"recommendations":[{"id":"shared","title":"%s","status":"open"}]}}\n' "$name" ;;
-  *' --robot-plan '*) printf '{"plan":{"tracks":[{"items":[{"id":"shared","title":"%s","status":"open"},{"id":"%s-old","status":"open"}]}]}}\n' "$name" "$name" ;;
+  *' --robot-plan '*) printf '{"plan":{"tracks":[{"items":[{"id":"shared","title":"%s","status":"open","priority":1},{"id":"%s-old","title":"old","status":"open","priority":2}]}]}}\n' "$name" "$name" ;;
   *' ready '*|*' --status open '*) printf '[{"id":"shared","issue_type":"task","labels":["%s"]}]\n' "$name" ;;
   *' list '*) printf '[{"id":"%s-old","status":"closed"}]\n' "$name" ;;
   *) exit 2 ;;
