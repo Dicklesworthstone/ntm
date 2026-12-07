@@ -550,13 +550,15 @@ func bulkAssignDeps(custom *BulkAssignDependencies) BulkAssignDependencies {
 	deps := BulkAssignDependencies{
 		LoadAssignmentPolicy: loadAuthoritativeAssignmentPolicy,
 		FetchActionable:      getAssignableActionableRecommendations,
-		FetchTriage:          bv.GetTriageContext,
-		FetchInProgress:      bv.GetInProgressListContext,
-		ListPanes:            tmux.GetPanesContext,
-		ReadFile:             os.ReadFile,
-		FetchBeadTitle:       fetchBeadTitle,
-		FetchBeadDetails:     fetchBeadDetails,
-		Cwd:                  os.Getwd,
+		FetchTriage:          bv.GetProjectTriageContext,
+		FetchInProgress: func(ctx context.Context, dir string, limit int) ([]bv.BeadInProgress, error) {
+			return bv.ProjectBeadLists(dir).InProgress(ctx, limit)
+		},
+		ListPanes:        tmux.GetPanesContext,
+		ReadFile:         os.ReadFile,
+		FetchBeadTitle:   fetchBeadTitle,
+		FetchBeadDetails: fetchBeadDetails,
+		Cwd:              os.Getwd,
 		PaneCurrentPath: func(ctx context.Context, paneID string) (string, error) {
 			return tmux.DefaultClient.RunContext(ctx, "display-message", "-p", "-t", tmux.ExactTarget(paneID), "#{pane_current_path}")
 		},
@@ -3224,7 +3226,7 @@ func fetchBeadDetails(ctx context.Context, dir, beadID string) (BeadDetails, err
 	}
 	// Keep the structured command failure intact so a mutating assignment's
 	// preflight can recover corruption without teaching preview reads to repair.
-	output, err := bv.RunBdContext(ctx, dir, "show", beadID, "--json")
+	output, err := bv.RunProjectBdContext(ctx, dir, "show", beadID, "--json")
 	if err != nil {
 		return BeadDetails{}, fmt.Errorf("br show %s failed: %w", beadID, err)
 	}

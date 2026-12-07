@@ -32,6 +32,44 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/worksource"
 )
 
+func TestBulkAssignReadsPromptAndInProgressFromSessionProject(t *testing.T) {
+	root := t.TempDir()
+	for _, project := range []string{"session", "foreign"} {
+		tracker := filepath.Join(root, project, ".beads")
+		if err := os.MkdirAll(tracker, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		// Both trackers contain the requested ID, with different task text and owners.
+		row := fmt.Sprintf(`[{"id":"bd-shared","title":"%[1]s work","issue_type":"task","assignee":"%[1]s owner","dependencies":[{"id":"%[1]s-dep","dep_type":"blocks"}]}]`, project)
+		if err := os.WriteFile(filepath.Join(tracker, "rows.json"), []byte(row), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	br := filepath.Join(root, "br")
+	if err := os.WriteFile(br, []byte("#!/bin/sh\ncat \"$BEADS_DIR/rows.json\"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", root+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("BEADS_DIR", filepath.Join(root, "foreign", ".beads"))
+
+	project := filepath.Join(root, "session")
+	deps := bulkAssignDeps(nil)
+	ctx := t.Context()
+	title, err := deps.FetchBeadTitle(ctx, project, "bd-shared")
+	if err != nil {
+		t.Fatal(err)
+	}
+	item := BulkAssignAssignment{Bead: "bd-shared", BeadTitle: title}
+	prompt, err := buildBulkAssignPrompt(ctx, "{bead_title} / {bead_deps}", deps, &item, "session", project, true)
+	if err != nil || prompt != "session work / session-dep" {
+		t.Fatalf("dispatch prompt = %q, err = %v", prompt, err)
+	}
+	active, err := deps.FetchInProgress(ctx, project, 10)
+	if err != nil || len(active) != 1 || active[0].Assignee != "session owner" {
+		t.Fatalf("in-progress candidates = %+v, err = %v", active, err)
+	}
+}
+
 // robotRecoveryWorkspace exercises the real br subprocess/error path while
 // keeping the corruption report deterministic. A real indexed SQLite database
 // and authoritative JSONL participate in the independent preservation check.
