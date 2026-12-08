@@ -371,7 +371,7 @@ func plan(in planIn) assign.AllocationPlan {
 	agents := make([]assign.AllocationAgent, 0, len(in.Agents))
 	totalActive, totalHeadroom := 0, 0.0
 	for _, a := range in.Agents {
-		headroom := assign.EstimateAgentResourceHeadroom(0, a.ContextUsage, "", a.ActiveAssignments)
+		headroom := assign.EstimateAgentResourceHeadroom(a.ContextUsage, "", a.ActiveAssignments)
 		totalActive += a.ActiveAssignments
 		totalHeadroom += headroom
 		agents = append(agents, assign.AllocationAgent{

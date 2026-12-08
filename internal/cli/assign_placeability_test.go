@@ -459,3 +459,85 @@ func TestApplyAssignRelaxationAndAllocation(t *testing.T) {
 		t.Fatalf("assignments = %+v, want bd-101 assigned to %%2", items)
 	}
 }
+
+// bd-97pwq: the allocation planner's context_high gate must read the context
+// usage the session observer measured, through the constructors `ntm assign`
+// actually uses. Each pane below is classified by the real observer from a
+// Codex footer, admitted by evaluateAssignPanePlaceability (strict) or
+// applyAssignRelaxation (--relax), and planned by the real allocation planner;
+// nothing sets contextUsage by hand. The fresh-context rows are the control:
+// the same pane, bead, and planner place the bead when context is available.
+func TestAssignContextHighGateReadsObservedContextUsage(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	withAssignAllocationPressure(t, assign.AllocationPressure{Available: true, Level: "normal", AgentHeadroom: 8})
+	observer := statuspkg.NewSessionObserver(statuspkg.NewDetector())
+	beads := []bv.BeadPreview{{ID: "bd-ctx", Title: "Implement feature", Priority: "P1"}}
+	const composer = "› Ask Codex to do anything\n"
+
+	for _, tc := range []struct {
+		name        string
+		relax       bool
+		output      string
+		wantContext float64
+		wantPlaced  bool
+	}{
+		{"idle pane with fresh context", false, composer + "60% context left\n", 0.40, true},
+		{"idle pane at 97% context", false, composer + "3% context left\n", 0.97, false},
+		{"relaxed thinking pane with fresh context", true, "◐ Thinking\n" + composer + "60% context left\n", 0.40, true},
+		{"relaxed thinking pane at 97% context", true, "◐ Thinking\n" + composer + "3% context left\n", 0.97, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pane := placeabilityPane("%61", 1, tmux.AgentCodex)
+			pane.Height, pane.Width = 6, 100
+			activity := tmux.PaneActivity{Pane: pane, LastActivity: time.Now().Add(-time.Hour)}
+			observed := observer.ObservePaneCapture("demo", activity, tc.output, nil)
+			now := observed.Current.ObservedAt
+			observation := placeabilityObservation(now, observed)
+			panes := []tmux.Pane{pane}
+
+			idle, verdicts, err := evaluateAssignPanePlaceability(panes, nil, observation, "", now)
+			if err != nil {
+				t.Fatalf("evaluateAssignPanePlaceability: %v", err)
+			}
+			candidates, _, _, _, _, err := applyAssignRelaxation(panes, observation, idle, verdicts, t.TempDir(), "impl", len(beads), tc.relax, now)
+			if err != nil {
+				t.Fatalf("applyAssignRelaxation: %v", err)
+			}
+			if len(candidates) != 1 || candidates[0].relaxed != tc.relax {
+				t.Fatalf("fixture premise: observed=%+v verdicts=%+v candidates=%+v, want one candidate with relaxed=%v",
+					observed.Current, verdicts, candidates, tc.relax)
+			}
+			if diff := candidates[0].contextUsage - tc.wantContext; diff > 1e-9 || diff < -1e-9 {
+				t.Errorf("candidate contextUsage = %v, want the observed %v (status context_usage=%v)",
+					candidates[0].contextUsage, tc.wantContext, observed.Current.Status.ContextUsage)
+			}
+
+			opts := &AssignCommandOptions{Strategy: "balanced", Template: "impl", Relax: tc.relax}
+			items, plan := generateAssignmentsEnhancedWithPlan(t.Context(), candidates, beads, opts, true)
+			if plan == nil {
+				t.Fatal("balanced strategy must return an allocation plan")
+			}
+			if tc.wantPlaced {
+				if len(items) != 1 || items[0].PaneID != "%61" || items[0].BeadID != "bd-ctx" {
+					t.Fatalf("control: items=%+v plan=%+v, want bd-ctx placed on %%61", items, plan)
+				}
+				return
+			}
+			if len(items) != 0 || len(plan.Recommendations) != 0 || plan.Decision != assign.AllocationDecisionNoCapacity {
+				t.Fatalf("pane at 97%% context was recommended: items=%+v decision=%s recommendations=%+v", items, plan.Decision, plan.Recommendations)
+			}
+			rejected := false
+			for _, row := range plan.Logs {
+				if row.BeadID != "bd-ctx" || row.Decision != assign.AllocationDecisionReject {
+					continue
+				}
+				for _, code := range row.ReasonCodes {
+					rejected = rejected || code == assign.AllocationReasonContextHigh
+				}
+			}
+			if !rejected {
+				t.Fatalf("plan logs = %+v, want a context_high rejection for bd-ctx", plan.Logs)
+			}
+		})
+	}
+}

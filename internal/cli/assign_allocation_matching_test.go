@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Dicklesworthstone/ntm/internal/assign"
 	"github.com/Dicklesworthstone/ntm/internal/assignment"
@@ -32,10 +33,14 @@ func TestAssignRelaxFlagReachesBalancedPlanningAndJSON(t *testing.T) {
 	if !assignRelax || assignStrategy != "balanced" {
 		t.Fatal("assign flags did not populate command options")
 	}
+	// The low score comes from what the observer reports for a busy pane:
+	// 94% context used (just under the context_high gate) and a full
+	// scrollback backlog, on a P4 refactor where codex is a middling match.
 	agents := []assignAgentInfo{{
-		pane: tmux.Pane{ID: "%41", Index: 1}, agentType: "codex", state: "idle", resourceHeadroom: 0.01,
+		pane: tmux.Pane{ID: "%41", Index: 1}, agentType: "codex", state: "idle",
+		contextUsage: 0.94, scrollback: strings.Repeat("build output\n", 800),
 	}}
-	beads := []bv.BeadPreview{{ID: "low-score", Title: "Implement feature", Priority: "P4"}}
+	beads := []bv.BeadPreview{{ID: "low-score", Title: "Refactor parser", Priority: "P4"}}
 	opts := &AssignCommandOptions{Strategy: assignStrategy}
 	strict, strictPlan := generateAssignmentsEnhancedWithPlan(t.Context(), agents, beads, opts, true)
 	if len(strict) != 0 || strictPlan == nil {
@@ -74,7 +79,6 @@ func TestAssignRelaxFlagReachesBalancedPlanningAndJSON(t *testing.T) {
 		{"NaN context", func(a *assignAgentInfo) { a.contextUsage = math.NaN() }},
 		{"infinite context", func(a *assignAgentInfo) { a.contextUsage = math.Inf(1) }},
 		{"negative infinite context", func(a *assignAgentInfo) { a.contextUsage = math.Inf(-1) }},
-		{"occupied", func(a *assignAgentInfo) { a.activeAssignments = 1 }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			candidate := agents[0]
@@ -84,6 +88,25 @@ func TestAssignRelaxFlagReachesBalancedPlanningAndJSON(t *testing.T) {
 			}
 		})
 	}
+	// Occupancy comes from the session's durable assignment store, the same
+	// record `ntm assign` reads; an active row on the pane fills its one slot.
+	t.Run("occupied", func(t *testing.T) {
+		t.Setenv("HOME", t.TempDir())
+		const session = "relax-occupied"
+		store := assignment.NewStore(session)
+		store.Assignments["bd-held"] = &assignment.Assignment{
+			BeadID: "bd-held", Pane: 1, Status: assignment.StatusWorking,
+			OccupancyKey: "%41", DispatchTarget: "%41", AssignedAt: time.Now().UTC(),
+		}
+		if err := store.Save(); err != nil {
+			t.Fatalf("save assignment store: %v", err)
+		}
+		occupied := *opts
+		occupied.Session = session
+		if got, _ := generateAssignmentsEnhancedWithPlan(t.Context(), agents, beads, &occupied, true); len(got) != 0 {
+			t.Fatalf("relaxation bypassed occupied: %+v", got)
+		}
+	})
 	pressure = assign.AllocationPressure{Available: true, Level: "critical", AgentHeadroom: 0}
 	if got, _ := generateAssignmentsEnhancedWithPlan(t.Context(), agents, beads, opts, true); len(got) != 0 {
 		t.Fatalf("relaxation bypassed critical resource pressure: %+v", got)
@@ -103,8 +126,8 @@ func TestAssignPlanningRoutesLabelledBeadsForEveryStrategy(t *testing.T) {
 	t.Cleanup(func() { collectAssignAllocationPressure = previous })
 
 	agents := []assignAgentInfo{
-		{pane: tmux.Pane{ID: "%41", Index: 1}, agentType: "claude", state: "idle", resourceHeadroom: 0.90},
-		{pane: tmux.Pane{ID: "%42", Index: 2}, agentType: "codex", state: "idle", resourceHeadroom: 0.90},
+		{pane: tmux.Pane{ID: "%41", Index: 1}, agentType: "claude", state: "idle"},
+		{pane: tmux.Pane{ID: "%42", Index: 2}, agentType: "codex", state: "idle"},
 	}
 	otherType := map[string]string{"%41": "cod", "%42": "cc"}
 	otherPane := map[string]string{"%41": "%42", "%42": "%41"}
@@ -191,8 +214,8 @@ func TestAssignBalancedPlanningUsesWholeBatchMatching(t *testing.T) {
 	t.Cleanup(func() { collectAssignAllocationPressure = previous })
 
 	agents := []assignAgentInfo{
-		{pane: tmux.Pane{ID: "%41", Index: 1}, agentType: "claude", state: "idle", resourceHeadroom: 0.90},
-		{pane: tmux.Pane{ID: "%42", Index: 2}, agentType: "codex", state: "idle", resourceHeadroom: 0.90},
+		{pane: tmux.Pane{ID: "%41", Index: 1}, agentType: "claude", state: "idle"},
+		{pane: tmux.Pane{ID: "%42", Index: 2}, agentType: "codex", state: "idle"},
 	}
 	beads := []bv.BeadPreview{
 		{ID: "feature", Title: "Implement feature", Priority: "P0"},
@@ -279,7 +302,7 @@ func TestAssignPlanningScoresBVGraphSignals(t *testing.T) {
 	if len(ready) != 2 || len(skipped) != 0 || ready[0].ID != "bd-leaf" {
 		t.Fatalf("fixture premise: ready=%+v skipped=%+v, want the leaf ranked before the hub", ready, skipped)
 	}
-	agents := []assignAgentInfo{{pane: tmux.Pane{ID: "%41", Index: 1}, agentType: "codex", state: "idle", resourceHeadroom: 0.90}}
+	agents := []assignAgentInfo{{pane: tmux.Pane{ID: "%41", Index: 1}, agentType: "codex", state: "idle"}}
 	opts := func(strategy string) *AssignCommandOptions {
 		return &AssignCommandOptions{Strategy: strategy, ProjectDir: projectDir}
 	}
@@ -352,7 +375,7 @@ func TestAssignPlanningTypesWorkFromVerifiedIssueType(t *testing.T) {
 	if len(ready) != 1 || len(skipped) != 0 {
 		t.Fatalf("ready=%+v skipped=%+v, want the one verified bead", ready, skipped)
 	}
-	agents := []assignAgentInfo{{pane: tmux.Pane{ID: "%51", Index: 1}, agentType: "claude", state: "idle", resourceHeadroom: 0.90}}
+	agents := []assignAgentInfo{{pane: tmux.Pane{ID: "%51", Index: 1}, agentType: "claude", state: "idle"}}
 	opts := func(strategy string) *AssignCommandOptions {
 		return &AssignCommandOptions{Strategy: strategy, ProjectDir: projectDir}
 	}

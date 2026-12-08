@@ -184,7 +184,7 @@ func TestDomainPlannerScoringAndLegacyStrategies(t *testing.T) {
 	if got := PressureAgentHeadroom("critical"); got != 0 {
 		t.Fatalf("PressureAgentHeadroom(critical) = %d, want 0", got)
 	}
-	if got := EstimateAgentResourceHeadroom(0, 0.5, strings.Repeat("line\n", 400), 1); got <= 0 || got >= 1 {
+	if got := EstimateAgentResourceHeadroom(0.5, strings.Repeat("line\n", 400), 1); got <= 0 || got >= 1 {
 		t.Fatalf("unexpected headroom %v", got)
 	}
 

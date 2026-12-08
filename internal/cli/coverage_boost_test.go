@@ -1143,10 +1143,12 @@ func TestGenerateAssignmentsEnhanced_Balanced_NoAgents(t *testing.T) {
 func TestGenerateAssignmentsEnhanced_BalancedPressurePrefersHeadroom(t *testing.T) {
 	withAssignAllocationPressure(t, assign.AllocationPressure{Available: true, Level: "high", AgentHeadroom: 1})
 
+	// Headroom is estimated from what the observer reports: pane 0 is at 90%
+	// context with a full scrollback backlog, pane 1 is fresh.
 	lowHeadroom := makeTestAgent(0, "codex")
-	lowHeadroom.resourceHeadroom = 0.05
+	lowHeadroom.contextUsage = 0.90
+	lowHeadroom.scrollback = strings.Repeat("build output\n", 800)
 	highHeadroom := makeTestAgent(1, "codex")
-	highHeadroom.resourceHeadroom = 0.95
 	agents := []assignAgentInfo{lowHeadroom, highHeadroom}
 	beads := []bv.BeadPreview{
 		makeTestBead("b1", "Performance benchmark load test", "P1"),

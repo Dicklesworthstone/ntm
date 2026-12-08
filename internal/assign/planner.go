@@ -349,11 +349,8 @@ func EstimateBeadResourceCost(title string, taskType TaskType) float64 {
 }
 
 // EstimateAgentResourceHeadroom computes normalized [0,1] headroom from context
-// usage, scrollback backlog, and active assignments unless explicitHeadroom is set.
-func EstimateAgentResourceHeadroom(explicitHeadroom, contextUsage float64, scrollback string, activeAssignments int) float64 {
-	if explicitHeadroom > 0 {
-		return ClampScore(explicitHeadroom)
-	}
+// usage, scrollback backlog, and active assignments.
+func EstimateAgentResourceHeadroom(contextUsage float64, scrollback string, activeAssignments int) float64 {
 	contextPenalty := ClampScore(contextUsage) * 0.35
 	backlogPenalty := ScrollbackBacklog(scrollback) * 0.25
 	activePenalty := min(float64(max(activeAssignments, 0))*0.20, 0.60)

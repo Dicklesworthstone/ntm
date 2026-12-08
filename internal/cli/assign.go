@@ -192,15 +192,29 @@ func currentAssignPaneObservation(observation statuspkg.SessionObservation, pane
 }
 
 type assignAgentInfo struct {
-	pane              tmux.Pane
-	agentType         string
-	model             string
-	state             string
-	scrollback        string
-	contextUsage      float64
-	activeAssignments int
-	resourceHeadroom  float64
-	relaxed           bool
+	pane         tmux.Pane
+	agentType    string
+	model        string
+	state        string
+	scrollback   string
+	contextUsage float64
+	relaxed      bool
+}
+
+// newObservedAssignAgentInfo builds an assignment candidate from the pane
+// observation that admitted it, so every planner input that observation
+// carries reaches the planner. Status.ContextUsage is a 0-100 percentage; the
+// allocation planner (and its context_high gate) works in [0,1], as the robot
+// assign path does.
+func newObservedAssignAgentInfo(pane tmux.Pane, agentType, state string, observed statuspkg.PaneObservation) assignAgentInfo {
+	return assignAgentInfo{
+		pane:         pane,
+		agentType:    agentType,
+		model:        detectModelFromTitle(agentType, pane.Title),
+		state:        state,
+		scrollback:   observed.RawOutput,
+		contextUsage: observed.Current.Status.ContextUsage / 100,
+	}
 }
 
 type assignPaneRoleSet struct {
@@ -332,14 +346,8 @@ func applyAssignRelaxation(
 			continue
 		}
 		paneObs, _ := observation.PaneByID(pane.ID)
-		candidate := assignAgentInfo{
-			pane:       pane,
-			agentType:  verdict.AgentType,
-			model:      detectModelFromTitle(verdict.AgentType, pane.Title),
-			state:      verdict.State,
-			scrollback: paneObs.RawOutput,
-			relaxed:    true,
-		}
+		candidate := newObservedAssignAgentInfo(pane, verdict.AgentType, verdict.State, paneObs)
+		candidate.relaxed = true
 		eligible, err := assignRoleEligibleAgents([]assignAgentInfo{candidate}, projectDir, template)
 		if err != nil {
 			return nil, false, make([]string, 0), 0, 0, err
@@ -1758,10 +1766,8 @@ func buildAssignAllocationInput(ctx context.Context, agents []assignAgentInfo, b
 
 	for _, agentInfo := range agents {
 		agentID := assignAllocationAgentID(projectDir, session, agentInfo, multiWindow)
-		paneKey := assignmentPaneStableKey(agentInfo.pane)
-		active := agentInfo.activeAssignments + stats.activeByPane[paneKey]
-		totalActive += agentInfo.activeAssignments
-		headroom := assign.EstimateAgentResourceHeadroom(agentInfo.resourceHeadroom, agentInfo.contextUsage, agentInfo.scrollback, active)
+		active := stats.activeByPane[assignmentPaneStableKey(agentInfo.pane)]
+		headroom := assign.EstimateAgentResourceHeadroom(agentInfo.contextUsage, agentInfo.scrollback, active)
 		totalHeadroom += headroom
 		allocationAgents = append(allocationAgents, assign.AllocationAgent{
 			ID:                agentID,

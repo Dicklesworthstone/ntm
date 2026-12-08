@@ -172,13 +172,8 @@ func evaluateAssignPane(
 
 	verdict.Placeable = true
 	verdict.Verdict = PlaceabilityPlaceable
-	return verdict, &assignAgentInfo{
-		pane:       pane,
-		agentType:  agentType,
-		model:      detectModelFromTitle(agentType, pane.Title),
-		state:      verdict.State,
-		scrollback: paneObservation.RawOutput,
-	}, nil
+	agent := newObservedAssignAgentInfo(pane, agentType, verdict.State, paneObservation)
+	return verdict, &agent, nil
 }
 
 // dispatchRefusalDetail explains a SafeToDispatch refusal with the value that
