@@ -92,6 +92,9 @@ function assignments(): V.Theater["assign"] {
     first.eligibility.excluded.some((x) => x.id === "bd-hh0ac.6.2" && x.reasons.includes("operator_gated")),
     "the default hand-out no longer holds the human-gated bead",
   );
+  // From the start, the design task unblocks the six migrations, and the planner's score counts it.
+  const design = out[1]!.output.plan.recommendations.find((r) => r.bead_id === "bd-hh0ac.6.1");
+  must(design && design.score_components.unblock_impact === 1 && out[1]!.output.graph["bd-hh0ac.6.1"]?.unblocks_ids.length === 6, "the from-the-start hand-out no longer scores what bd-hh0ac.6.1 unblocks");
   return out;
 }
 
@@ -324,7 +327,7 @@ function body(t: Tab) {
     case "assign": {
       const s = data.assign[0]!;
       return `${chips(data.assign)}<div class="th-grid wide-in"><div class="th-in">${head("The beads", `<code class="th-note" data-note>${escape(s.note ?? "")}</code>`)}<div class="as-in" data-board>${V.handInput(s.input, s.output)}</div></div>
-<div class="th-out">${head("The hand-out", timing(t.runs))}<div class="th-res" data-result aria-live="polite">${V.handResult(s.input, s.output)}</div></div></div>${diag(JSON.stringify(s.input), "<p>Calls <b>handOut</b>: eligibility, planner, reservations</p>")}`;
+<div class="th-out">${head("The hand-out", timing(t.runs))}<div class="th-res" data-result aria-live="polite">${V.handResult(s.input, s.output)}</div></div></div>${diag(JSON.stringify(s.input), "<p>Calls <b>handOut</b>: eligibility, bv’s graph signals for the epic, planner, reservations</p>")}`;
     }
     case "policy": {
       const s = data.policy[0]!;

@@ -202,7 +202,8 @@ export interface DemoCalls {
   /** internal/assign's planner, given ready beads and panes the way `ntm assign` builds them (internal/cli/assign.go). */
   planAllocations: [
     {
-      beads: Pick<Bead, "id" | "title" | "priority" | "labels">[];
+      /** unblocks_ids and pagerank: bv's graph signals, the beads each one's completion makes ready and its normalized PageRank. */
+      beads: (Pick<Bead, "id" | "title" | "priority" | "labels"> & { unblocks_ids?: string[]; pagerank?: number })[];
       /** agent_type: "cc", "cod", "gmi", …; context_usage is a fraction, 0–1. */
       agents: { id: string; agent_type: string; pane_index?: number; idle: boolean; context_usage?: number; active_assignments?: number }[];
       session?: string;
@@ -226,7 +227,9 @@ export interface DemoCalls {
   ];
   /**
    * One round of handing out work: eligibility over the beads (all candidates), the planner over the eligible ones
-   * and the given panes, and the files each recommended bead would reserve.
+   * and the given panes, with bv present, and the files each recommended bead would reserve. The planner gets bv's
+   * graph signals for each eligible bead, worked out from the beads given by bv's rules (engine/api bvUnblocks,
+   * bvPageRank); betweenness is 0, as bv reports it for a bead that waits on nothing open.
    */
   handOut: [
     {
@@ -238,6 +241,8 @@ export interface DemoCalls {
     },
     {
       eligibility: DemoCalls["eligibility"][1];
+      /** bv's graph signals for each eligible bead, as the planner was given them. */
+      graph: Record<string, { unblocks_ids: string[]; pagerank: number }>;
       plan: DemoCalls["planAllocations"][1];
       reservations: Record<string, DemoCalls["reservationPaths"][1]>;
     },

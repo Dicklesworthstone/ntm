@@ -204,7 +204,11 @@ export function roundView(w: Work, s: W.State, r: W.Round, n: number) {
             })
             .join("");
           const shown = p.paths.find((x) => /^(internal|cmd|tests|docs)\//.test(x)) ?? p.paths[0];
-          return `<li><p class="wr-pick"><b>${esc(p.pane)}</b><span class="arr" aria-hidden="true">←</span><code>${esc(p.bead)}</code><span class="wr-t">${esc(title.get(p.bead) ?? "")}</span><em>${p.score.toFixed(2)}</em></p><p class="wr-stack" role="img" aria-label="${esc(`Score ${p.score.toFixed(2)}: ${w.weights.map(([, l], i) => `${l} ${(p.parts[i] ?? 0).toFixed(2)}`).join(", ")}`)}">${segs}</p>${shown ? `<p class="wr-res">reserves <code>${esc(shown)}</code>${p.paths.length > 1 ? ` <span title="${esc(p.paths.join("  "))}">+${p.paths.length - 1} more</span>` : ""}</p>` : ""}</li>`;
+          const res = [
+            ...(p.unblocks ? [`unblocks <b>${p.unblocks}</b>`] : []),
+            ...(shown ? [`reserves <code>${esc(shown)}</code>${p.paths.length > 1 ? ` <span title="${esc(p.paths.join("  "))}">+${p.paths.length - 1} more</span>` : ""}`] : []),
+          ];
+          return `<li><p class="wr-pick"><b>${esc(p.pane)}</b><span class="arr" aria-hidden="true">←</span><code>${esc(p.bead)}</code><span class="wr-t">${esc(title.get(p.bead) ?? "")}</span><em>${p.score.toFixed(2)}</em></p><p class="wr-stack" role="img" aria-label="${esc(`Score ${p.score.toFixed(2)}: ${w.weights.map(([, l], i) => `${l} ${(p.parts[i] ?? 0).toFixed(2)}`).join(", ")}`)}">${segs}</p>${res.length ? `<p class="wr-res">${res.join(" · ")}</p>` : ""}</li>`;
         })
         .join("")}</ol>`
     : `<p class="wr-none">${r.eligible.length ? "Every pane is busy; the ready work waits for the next one to finish." : held.length ? "Nothing new can go out: what is left is waiting." : "No open work left."}</p>`;

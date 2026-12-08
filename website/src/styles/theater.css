@@ -730,7 +730,7 @@ html:not(.js) .th-title {
 }
 .as-bars {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 0.6rem;
   margin-top: 0.55rem;
 }

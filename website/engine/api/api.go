@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -322,11 +323,17 @@ func eligibility(in eligibilityIn) (any, error) {
 	return eligible(in)
 }
 
+// planBead is one ready bead. UnblocksIDs and PageRank are bv's graph signals
+// for it, which `ntm assign` copies into AllocationReadyBead: the beads its
+// completion makes ready, and its PageRank normalized to [0,1] across open
+// work.
 type planBead struct {
-	ID       string   `json:"id"`
-	Title    string   `json:"title"`
-	Priority int      `json:"priority"`
-	Labels   []string `json:"labels"`
+	ID          string   `json:"id"`
+	Title       string   `json:"title"`
+	Priority    int      `json:"priority"`
+	Labels      []string `json:"labels"`
+	UnblocksIDs []string `json:"unblocks_ids"`
+	PageRank    float64  `json:"pagerank"`
 }
 
 type planAgent struct {
@@ -365,6 +372,8 @@ func plan(in planIn) assign.AllocationPlan {
 			TaskType:     taskType,
 			Priority:     b.Priority,
 			Labels:       append([]string(nil), b.Labels...),
+			UnblocksIDs:  append([]string(nil), b.UnblocksIDs...),
+			PageRank:     b.PageRank,
 			ResourceCost: assign.EstimateBeadResourceCost(b.Title, taskType),
 		})
 	}
@@ -445,11 +454,16 @@ func reservationPaths(in pathsIn) (any, error) {
 }
 
 type handOutBead struct {
-	ID          string   `json:"id"`
-	Title       string   `json:"title"`
-	Description string   `json:"description"`
-	Priority    int      `json:"priority"`
-	Labels      []string `json:"labels"`
+	ID           string   `json:"id"`
+	Title        string   `json:"title"`
+	Description  string   `json:"description"`
+	Status       string   `json:"status"`
+	Priority     int      `json:"priority"`
+	Labels       []string `json:"labels"`
+	Dependencies []struct {
+		DependsOnID string `json:"depends_on_id"`
+		Type        string `json:"type"`
+	} `json:"dependencies"`
 }
 
 type handOutIn struct {
@@ -460,15 +474,32 @@ type handOutIn struct {
 	Now         string            `json:"now"`
 }
 
+// graphSignals is what bv tells the planner about one bead (bv.GraphSignals):
+// the beads its completion makes ready, and its PageRank normalized to [0,1]
+// across open work.
+type graphSignals struct {
+	UnblocksIDs []string `json:"unblocks_ids"`
+	PageRank    float64  `json:"pagerank"`
+}
+
 type handOutOut struct {
-	Eligibility  worksource.Eligibility `json:"eligibility"`
-	Plan         assign.AllocationPlan  `json:"plan"`
-	Reservations map[string]pathsOut    `json:"reservations"`
+	Eligibility worksource.Eligibility `json:"eligibility"`
+	// Graph is bv's graph signals for each dispatchable bead, as the planner
+	// was given them.
+	Graph        map[string]graphSignals `json:"graph"`
+	Plan         assign.AllocationPlan   `json:"plan"`
+	Reservations map[string]pathsOut     `json:"reservations"`
 }
 
 // handOut is one round of handing out work, in three of NTM's steps: which
 // beads may be dispatched (worksource), which idle pane takes which of those
-// (the allocation planner), and the files each pick would reserve.
+// (the allocation planner, with bv present), and the files each pick would
+// reserve. The planner gets bv's graph signals for each dispatchable bead,
+// worked out from the beads given by bv's own rules: what it unblocks
+// (bvUnblocks) and its PageRank (bvPageRank). Its betweenness stays 0, which
+// is what bv reports for it: bv measures betweenness over the beads not
+// closed, and a dispatchable bead waits on none of them, so no shortest path
+// runs through it.
 func handOut(in handOutIn) (any, error) {
 	el, err := eligible(eligibilityIn{Beads: in.Beads, GatedLabels: in.GatedLabels, HeldMutexes: in.HeldMutexes, Now: in.Now})
 	if err != nil {
@@ -478,19 +509,29 @@ func handOut(in handOutIn) (any, error) {
 	for _, id := range el.EligibleIDs {
 		ok[id] = true
 	}
+	beads := make([]handOutBead, len(in.Beads))
 	byID := map[string]handOutBead{}
-	var ready []planBead
 	for i, raw := range in.Beads {
-		var b handOutBead
-		if err := json.Unmarshal(raw, &b); err != nil {
+		if err := json.Unmarshal(raw, &beads[i]); err != nil {
 			return nil, fmt.Errorf("beads[%d]: %v", i, err)
 		}
-		byID[b.ID] = b
-		if ok[b.ID] {
-			ready = append(ready, planBead{ID: b.ID, Title: b.Title, Priority: b.Priority, Labels: b.Labels})
-		}
+		byID[beads[i].ID] = beads[i]
 	}
-	out := handOutOut{Eligibility: el, Plan: plan(planIn{Beads: ready, Agents: in.Agents}), Reservations: map[string]pathsOut{}}
+	out := handOutOut{Eligibility: el, Graph: map[string]graphSignals{}, Reservations: map[string]pathsOut{}}
+	rank := bvPageRank(beads)
+	var ready []planBead
+	for _, b := range beads {
+		if !ok[b.ID] {
+			continue
+		}
+		g := graphSignals{UnblocksIDs: bvUnblocks(beads, b.ID), PageRank: rank[b.ID]}
+		if g.UnblocksIDs == nil {
+			g.UnblocksIDs = []string{}
+		}
+		out.Graph[b.ID] = g
+		ready = append(ready, planBead{ID: b.ID, Title: b.Title, Priority: b.Priority, Labels: b.Labels, UnblocksIDs: g.UnblocksIDs, PageRank: g.PageRank})
+	}
+	out.Plan = plan(planIn{Beads: ready, Agents: in.Agents, BVAvailable: true})
 	for _, r := range out.Plan.Recommendations {
 		b := byID[r.BeadID]
 		if out.Reservations[b.ID], err = paths(pathsIn{Title: b.Title, Description: b.Description}); err != nil {
@@ -498,6 +539,160 @@ func handOut(in handOutIn) (any, error) {
 		}
 	}
 	return out, nil
+}
+
+// bvUnblocks is what bv reports a bead unblocks (beads_viewer pkg/analysis
+// computeUnblocks: the "unblocks" of each --robot-plan item, which `ntm
+// assign` hands the planner): the open or in-progress beads that are not ready
+// now and would be if that bead alone were closed. It applies bv's readiness
+// rules (beads_viewer pkg/model/readiness.go) to the beads' dependency edges:
+// a blocks, conditional-blocks or waits-for edge, or one with no type, holds a
+// bead until the bead it names is closed, and a parent-child edge makes a bead
+// inherit its open parent's readiness. A blocking edge to a bead outside the
+// sample holds it, as an unknown one does in bv; a parent outside the sample
+// does not, because the samples are epics cut from NTM's tracker, where their
+// parents are there and ready. Deferred, pinned and template rows, which the
+// samples do not have, are not modelled.
+func bvUnblocks(beads []handOutBead, id string) []string {
+	byID := make(map[string]*handOutBead, len(beads))
+	for i := range beads {
+		byID[beads[i].ID] = &beads[i]
+	}
+	closed := func(b *handOutBead) bool { return b.Status == "closed" || b.Status == "tombstone" }
+	if b := byID[id]; b == nil || closed(b) {
+		return nil
+	}
+	// clear reports whether every dependency of b is resolved once done is
+	// closed. seen holds the parent chain walked so far: a parent cycle never
+	// resolves, as in bv.
+	var clear func(b *handOutBead, done string, seen map[string]bool) bool
+	clear = func(b *handOutBead, done string, seen map[string]bool) bool {
+		for _, d := range b.Dependencies {
+			on := byID[d.DependsOnID]
+			switch {
+			case bvBlocking(d.Type):
+				if on == nil || (on.ID != done && !closed(on)) {
+					return false
+				}
+			case d.Type == "parent-child":
+				if on == nil || on.ID == done || closed(on) {
+					continue
+				}
+				if seen[on.ID] {
+					return false
+				}
+				seen[on.ID] = true
+				ok := clear(on, done, seen)
+				delete(seen, on.ID)
+				if !ok {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	ready := func(b *handOutBead, done string) bool {
+		return (b.Status == "open" || b.Status == "in_progress") && b.ID != done && clear(b, done, map[string]bool{b.ID: true})
+	}
+	var out []string
+	for i := range beads {
+		if b := &beads[i]; b.ID != id && !ready(b, "") && ready(b, id) {
+			out = append(out, b.ID)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// bvBlocking is bv's DependencyType.IsBlocking: the edges that hold a bead.
+func bvBlocking(t string) bool {
+	return t == "" || t == "blocks" || t == "conditional-blocks" || t == "waits-for"
+}
+
+// bvPageRank is bv's normalized PageRank of each bead (the pagerank_norm of
+// --robot-triage, which `ntm assign` hands the planner), computed as bv
+// computes it (beads_viewer pkg/analysis NewAnalyzer, computePageRank and
+// ComputeImpactScores) over the beads given: one node per bead in ID order,
+// an edge from each bead to every bead it is held by (bvBlocking), power
+// iteration from a uniform start with damping 0.85, the rank of beads held by
+// none spread over all, until the step is under 1e-6 or 1000 rounds; then
+// each rank divided by the highest among beads not closed.
+func bvPageRank(beads []handOutBead) map[string]float64 {
+	byID := make(map[string]*handOutBead, len(beads))
+	for i := range beads {
+		byID[beads[i].ID] = &beads[i]
+	}
+	ids := make([]string, 0, len(byID))
+	for id := range byID {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	index := make(map[string]int, len(ids))
+	for i, id := range ids {
+		index[id] = i
+	}
+	out := make([][]int, len(ids))
+	for u, id := range ids {
+		seen := map[int]bool{}
+		for _, d := range byID[id].Dependencies {
+			if v, ok := index[d.DependsOnID]; ok && bvBlocking(d.Type) && !seen[v] {
+				seen[v] = true
+				out[u] = append(out[u], v)
+			}
+		}
+		sort.Ints(out[u])
+	}
+	const damp, tol = 0.85, 1e-6
+	n := float64(len(ids))
+	rank := make([]float64, len(ids))
+	next := make([]float64, len(ids))
+	for i := range rank {
+		rank[i] = 1.0 / n
+	}
+	for iter := 0; iter < 1000; iter++ {
+		for i := range next {
+			next[i] = (1 - damp) / n
+		}
+		dangling := 0.0
+		for j := range ids {
+			if len(out[j]) == 0 {
+				dangling += rank[j]
+				continue
+			}
+			share := damp * rank[j] / float64(len(out[j]))
+			for _, i := range out[j] {
+				next[i] += share
+			}
+		}
+		if dangling != 0 {
+			add := damp * dangling / n
+			for i := range next {
+				next[i] += add
+			}
+		}
+		diff := 0.0
+		for i := range rank {
+			d := next[i] - rank[i]
+			diff += d * d
+		}
+		rank, next = next, rank
+		if math.Sqrt(diff) < tol {
+			break
+		}
+	}
+	top := 0.0
+	for i, id := range ids {
+		if s := byID[id].Status; s != "closed" && s != "tombstone" && rank[i] > top {
+			top = rank[i]
+		}
+	}
+	norm := make(map[string]float64, len(ids))
+	for i, id := range ids {
+		if top > 0 {
+			norm[id] = rank[i] / top
+		}
+	}
+	return norm
 }
 
 /* ---------- 3. Reservations: internal/reservationpath, internal/reservationsim, coordinator deadlocks ---------- */

@@ -102,6 +102,11 @@ const work: Work = (() => {
     R.claim(sc, s, r);
     closed = R.advance(sc, s);
   }
+  // The section says the score weighs what a task unblocks: the first round must show it.
+  const first = rounds[0]!.picks;
+  const design = first.find((p) => p.bead === "bd-hh0ac.6.1");
+  if (!design || design.unblocks !== 6 || !first.some((p) => p.bead === "bd-2o8r" && p.unblocks === 3))
+    throw Error("build: the work graph's first round no longer shows what bd-hh0ac.6.1 and bd-2o8r unblock");
   return { sc, rounds, weights };
 })();
 const firstState = (() => {
@@ -137,7 +142,7 @@ ${layouts
 </div>
 ${foot({ tab: ["assign", "Hand out one round yourself in the live console"] })}
 </div>${embed("work", work)}${embed("colours", colours)}`,
-    note: `Two epics from NTM’s own tracker, \`bd-3s2f\` and \`bd-hh0ac.6\`, reopened. For the example, \`${GATED}\` is labelled \`human-gated\`, the two config tasks share \`mutex:config\`, and each task’s length is made up. Every pick, score and hold is NTM’s. The score weights are read from \`allocationTotalScore\`.`,
+    note: `Two epics from NTM’s own tracker, \`bd-3s2f\` and \`bd-hh0ac.6\`, reopened. For the example, \`${GATED}\` is labelled \`human-gated\`, the two config tasks share \`mutex:config\`, and each task’s length is made up. Every pick, score and hold is NTM’s. The graph signals NTM takes from bv, what each ready task unblocks and its PageRank, are computed the way bv computes them, over these two epics; betweenness is 0 for ready work, as in bv. The score weights are read from \`allocationTotalScore\`.`,
   });
 };
 
@@ -217,7 +222,7 @@ export function renderAssign() {
       guide: {
         see: "Two epics from NTM’s own tracker, handed to four panes by NTM’s planner: who takes what, when, and why the rest waits.",
         try: "Step, or press Play: each time a task closes, NTM is asked again. Approve the gated task and the run goes somewhere the build never printed.",
-        why: "Epics are never dispatched, gated work waits for a person, and tasks that share a `mutex:` label never run at once. Each pick’s score weighs priority, fit, room and fairness.",
+        why: "Epics are never dispatched, gated work waits for a person, and tasks that share a `mutex:` label never run at once. Each pick’s score weighs how much the task unblocks and where it sits in the dependency graph, alongside priority, fit, room and fairness.",
       },
       more: ["Assignment in the README", blob("README.md#3-work-graph-triage-and-assignment")],
       body: graphFigure(),

@@ -185,6 +185,8 @@ export function handInput(input: HandIn, out: HandOut) {
 }
 
 const COMPONENTS: [keyof DemoCalls["handOut"][1]["plan"]["recommendations"][number]["score_components"], string][] = [
+  ["graph_value", "Graph value"],
+  ["unblock_impact", "Unblocks"],
   ["priority", "Priority"],
   ["capability", "Fit for the agent"],
   ["resource_fit", "Room in the pane"],
@@ -204,8 +206,9 @@ ${
     ? `<ol class="as-picks">${recs
         .map((r) => {
           const res = out.reservations[r.bead_id];
+          const frees = out.graph[r.bead_id]?.unblocks_ids.length ?? 0;
           return `<li><p class="as-line"><b class="as-agent">${esc(r.agent_id)}</b><span class="as-arrow" aria-hidden="true">←</span><span class="as-bead"><code>${esc(r.bead_id)}</code>${esc(title.get(r.bead_id) ?? r.bead_title ?? "")}</span><span class="as-score" title="Planner score">${r.score.toFixed(2)}</span></p>
-<ul class="as-bars">${COMPONENTS.map(([k, l]) => `<li><span>${l}</span><span class="th-meter"><i style="width:${Math.round(r.score_components[k] * 100)}%"></i></span></li>`).join("")}</ul>
+<ul class="as-bars">${COMPONENTS.map(([k, l]) => `<li><span>${k === "unblock_impact" ? `${l} ${frees}` : l}</span><span class="th-meter"><i style="width:${Math.round(r.score_components[k] * 100)}%"></i></span></li>`).join("")}</ul>
 <p class="as-res">${res && res.paths.length ? `Reserves ${res.paths.map((p) => `<code>${esc(p)}</code>`).join(" ")}` : res?.refusal ? `Refused unclaimed: ${esc(res.refusal)}` : ""}</p></li>`;
         })
         .join("")}</ol>`

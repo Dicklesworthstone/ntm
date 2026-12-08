@@ -1,7 +1,7 @@
 /**
  * The Assign chapter's work graph, as a run of `ntm assign --watch`: two epics from NTM's own tracker, handed out
  * round by round to four panes. Every round asks NTM's Go (engine handOut: internal/worksource's eligibility, the
- * internal/assign planner, and the files each pick reserves) which ready bead each idle pane takes; this module only
+ * internal/assign planner fed bv's graph signals, and the files each pick reserves) which ready bead each idle pane takes; this module only
  * keeps the clock, marks the picks in progress, and closes each one when its time is up. The build runs the whole
  * default run with the same Go (src/chapters/assign.ts) and prints it; the page replays it live and compares.
  */
@@ -51,8 +51,8 @@ export interface Round {
   approved?: boolean;
   eligible: string[];
   held: { id: string; reasons: string[]; blocked_by?: string[] }[];
-  /** parts: the planner's score components, in the order of PARTS. */
-  picks: { pane: string; bead: string; score: number; parts: number[]; paths: string[] }[];
+  /** parts: the planner's score components, in the order of PARTS; unblocks: how many beads finishing it makes ready. */
+  picks: { pane: string; bead: string; score: number; parts: number[]; unblocks: number; paths: string[] }[];
 }
 
 /** The planner's score components (internal/assign AllocationScoreComponents), in the order the figure stacks them. */
@@ -99,6 +99,7 @@ export function summarize(out: HandOut, at: number, closed: Round["closed"], app
       bead: r.bead_id,
       score: r.score,
       parts: PARTS.map((k) => r.score_components[k]),
+      unblocks: out.graph[r.bead_id]?.unblocks_ids.length ?? 0,
       paths: out.reservations[r.bead_id]?.paths ?? [],
     })),
   };
