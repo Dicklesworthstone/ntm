@@ -6,9 +6,7 @@
 #   binary:<path>    ELF, Mach-O, or PE/COFF executable tracked in git ls-files
 #   oversize:<path>  Non-binary tracked file > 2 MiB (excluding .beads/*.jsonl)
 #
-# Both entries below are pre-existing tracked binaries from GH #346 awaiting
-# explicit written operator confirmation under AGENTS.md Rule 1 before git rm.
-binary:cmd/ntm/ntm	bd-rc-track-d-release-docs-3ho85.2	pre-existing 59.8 MB ELF binary (GH #346); pending Rule-1 operator git rm approval
-binary:fakeshell	bd-rc-track-d-release-docs-3ho85.2	pre-existing 2.8 MB Mach-O arm64 binary (GH #346); replaced by e2e/fakeshell/main.go, pending Rule-1 operator git rm approval
+# The two GH #346 binaries (cmd/ntm/ntm, fakeshell) were untracked on
+# 2026-12-08 with the operator's written Rule-1 approval; no entries remain.
 
 # permanent:
