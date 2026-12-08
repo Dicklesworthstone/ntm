@@ -27,32 +27,47 @@ func TestGetResetTime_NonNil(t *testing.T) {
 	}
 }
 
-// TestGetWindowMinutes_NonNil tests the non-nil path returning the value.
-func TestGetWindowMinutes_NonNil(t *testing.T) {
+// TestQuotaWindowPicksTheMostUsedMeasuredWindow pins the binding window: the
+// most-used window caut measured, whichever slot it is in. bd-w9buu: real
+// caut reports codex with only a weekly (secondary) window, which a
+// primary-only reading turned into no percentage at all.
+func TestQuotaWindowPicksTheMostUsedMeasuredWindow(t *testing.T) {
 	t.Parallel()
 
-	mins := 480
-	p := &ProviderPayload{
-		Usage: UsageSnapshot{
-			PrimaryRateWindow: &RateWindow{
-				WindowMinutes: &mins,
-			},
-		},
+	window := func(pct float64, minutes int) *RateWindow {
+		return &RateWindow{UsedPercent: &pct, WindowMinutes: &minutes}
 	}
-
-	got := p.GetWindowMinutes()
-	if got == nil || *got != 480 {
-		t.Errorf("GetWindowMinutes() = %v, want 480", got)
+	for _, tc := range []struct {
+		name        string
+		usage       UsageSnapshot
+		wantPct     float64
+		wantMinutes int
+	}{
+		{name: "weekly only", usage: UsageSnapshot{SecondaryRateWindow: window(85, 10080)}, wantPct: 85, wantMinutes: 10080},
+		{name: "weekly binds over an idle session window", usage: UsageSnapshot{PrimaryRateWindow: window(4, 300), SecondaryRateWindow: window(98, 10080)}, wantPct: 98, wantMinutes: 10080},
+		{name: "session binds over a lighter weekly window", usage: UsageSnapshot{PrimaryRateWindow: window(30, 180), SecondaryRateWindow: window(15, 10080)}, wantPct: 30, wantMinutes: 180},
+		{name: "tertiary binds", usage: UsageSnapshot{PrimaryRateWindow: window(10, 300), SecondaryRateWindow: window(20, 10080), TertiaryRateWindow: window(70, 10080)}, wantPct: 70, wantMinutes: 10080},
+		{name: "a tie keeps the earlier window", usage: UsageSnapshot{PrimaryRateWindow: window(50, 300), SecondaryRateWindow: window(50, 10080)}, wantPct: 50, wantMinutes: 300},
+		{name: "an unmeasured primary is skipped", usage: UsageSnapshot{PrimaryRateWindow: &RateWindow{}, SecondaryRateWindow: window(0, 10080)}, wantPct: 0, wantMinutes: 10080},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := (&ProviderPayload{Usage: tc.usage}).QuotaWindow()
+			if got == nil || *got.UsedPercent != tc.wantPct || *got.WindowMinutes != tc.wantMinutes {
+				t.Fatalf("QuotaWindow() = %+v, want %v%% of a %d-minute window", got, tc.wantPct, tc.wantMinutes)
+			}
+		})
 	}
 }
 
-// TestGetWindowMinutes_NilRateWindow verifies nil return when PrimaryRateWindow is nil.
-func TestGetWindowMinutes_NilRateWindow(t *testing.T) {
+// TestQuotaWindow_NoMeasuredWindow verifies nil when no window carries a
+// used percentage.
+func TestQuotaWindow_NoMeasuredWindow(t *testing.T) {
 	t.Parallel()
 
-	p := &ProviderPayload{Usage: UsageSnapshot{}}
-	if got := p.GetWindowMinutes(); got != nil {
-		t.Errorf("GetWindowMinutes() = %v, want nil", got)
+	for _, usage := range []UsageSnapshot{{}, {PrimaryRateWindow: &RateWindow{}, SecondaryRateWindow: &RateWindow{}}} {
+		if got := (&ProviderPayload{Usage: usage}).QuotaWindow(); got != nil {
+			t.Errorf("QuotaWindow() = %+v for %+v, want nil", got, usage)
+		}
 	}
 }
 
@@ -159,19 +174,6 @@ func TestAgentTypeToProvider_AllCases(t *testing.T) {
 				t.Errorf("AgentTypeToProvider(%q) = %q, want %q", tt.agentType, got, tt.want)
 			}
 		})
-	}
-}
-
-func TestIsRateLimited_NilUsedPercent(t *testing.T) {
-	t.Parallel()
-
-	p := &ProviderPayload{
-		Usage: UsageSnapshot{
-			PrimaryRateWindow: &RateWindow{},
-		},
-	}
-	if p.IsRateLimited(50) {
-		t.Error("IsRateLimited should return false when UsedPercent is nil")
 	}
 }
 

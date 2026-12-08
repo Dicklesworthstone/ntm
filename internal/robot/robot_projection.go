@@ -29,6 +29,12 @@ const (
 	normalizedProjectionInProgStatus = "in_progress"
 )
 
+// refreshQuotaAdapter builds the refresh's quota source: caut's quota reading
+// when caut is installed, nil otherwise. A variable so the package's tests run
+// the refresh without reaching a developer's real caut; the quota adapter's
+// own test restores this production constructor.
+var refreshQuotaAdapter = newQuotaProjectionAdapter
+
 // RefreshNormalizedProjection collects normalized work/coordination state,
 // persists the current runtime projection slice atomically, and publishes
 // durable attention events derived from the normalized result.
@@ -61,7 +67,7 @@ func RefreshNormalizedProjection(ctx context.Context, store *state.Store, projec
 		alertCfg.PaneOutputQuietSince = paneOutputQuietSince(store)
 		aggregator.RegisterAdapter(adapters.NewAlertsAdapter(alertCfg))
 	}
-	if quota := newQuotaProjectionAdapter(resolvedProjectDir); quota != nil {
+	if quota := refreshQuotaAdapter(resolvedProjectDir); quota != nil {
 		aggregator.RegisterAdapter(quota)
 	}
 

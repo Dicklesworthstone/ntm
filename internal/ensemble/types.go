@@ -11,6 +11,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
 
 // ModeCategory represents the taxonomy categories (A-L) for reasoning modes.
@@ -380,6 +382,13 @@ type EnsembleSession struct {
 
 	// Error holds the error message if status = error.
 	Error string `json:"error,omitempty"`
+
+	// StopBinding is the physical tmux session (session ID plus server
+	// identity) the first stop of this ensemble observed under SessionName,
+	// recorded before that stop acted on it. See BindStopToSession. Nil until
+	// a stop observes a session; a new spawn under the name starts unbound.
+	// Kept out of JSON surfaces: it names server internals (PID, socket).
+	StopBinding *tmux.SessionLifetime `json:"-"`
 }
 
 // SynthesisStrategy defines how ensemble outputs are combined.

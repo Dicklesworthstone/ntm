@@ -1,6 +1,7 @@
 package ensemble
 
 import (
+	"errors"
 	"math"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Dicklesworthstone/ntm/internal/state"
+	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
 
 var (
@@ -396,5 +398,78 @@ func TestSessionStoreExecutionConfigLegacyAndCorruption(t *testing.T) {
 	}
 	if _, err := store.Load("invalid-encoding"); !os.IsNotExist(err) {
 		t.Fatalf("invalid configuration wrote a session: %v", err)
+	}
+}
+
+// bd-egla3: ensemble state is keyed by the session name, so after a stop was
+// refused because the session had been replaced, a second stop observed the
+// replacement under the same name and stopped it. The first stop now records
+// the session it observed; the binding survives a reopen of the store, a
+// different session under the name is refused, and a new spawn under the name
+// starts unbound.
+func TestBindStopToSessionSurvivesReopenAndRefusesAReplacement(t *testing.T) {
+	seedDefaultStateStoreHome(t)
+	const name = "bound-ensemble"
+	original := tmux.SessionLifetime{Name: name, ID: "$0", ServerPID: 4242, ServerStart: 1700000000, SocketPath: "/tmp/tmux-501/default"}
+	// A restarted server reuses the name and the session ID.
+	replacement := original
+	replacement.ServerPID, replacement.ServerStart = 5151, 1700000600
+
+	spawn := func() *EnsembleSession {
+		t.Helper()
+		state := &EnsembleSession{SessionName: name, Question: "Which session is ours?", Status: EnsembleActive, SynthesisStrategy: StrategyManual}
+		if err := SaveSession(name, state); err != nil {
+			t.Fatal(err)
+		}
+		return state
+	}
+	reload := func() *EnsembleSession {
+		t.Helper()
+		CloseDefaultStateStore()
+		state, err := LoadSession(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return state
+	}
+
+	spawn()
+	first := reload()
+	if first.StopBinding != nil {
+		t.Fatalf("a fresh ensemble is already bound: %+v", first.StopBinding)
+	}
+	if err := BindStopToSession(name, first, original); err != nil {
+		t.Fatalf("first stop could not bind: %v", err)
+	}
+
+	second := reload()
+	if second.StopBinding == nil || *second.StopBinding != original {
+		t.Fatalf("reopened binding = %+v, want %+v", second.StopBinding, original)
+	}
+	if err := BindStopToSession(name, second, original); err != nil {
+		t.Fatalf("a retry against the same session was refused: %v", err)
+	}
+	err := BindStopToSession(name, second, replacement)
+	if !errors.Is(err, tmux.ErrSessionIdentityChanged) || !strings.Contains(err.Error(), "server pid 4242") {
+		t.Fatalf("stop of a replacement = %v, want a refusal naming the bound session", err)
+	}
+	if after := reload(); after.StopBinding == nil || *after.StopBinding != original || after.Status != EnsembleActive {
+		t.Fatalf("a refused stop changed the durable state: %+v", after)
+	}
+
+	// Other writers load, change and save the state; the binding rides along.
+	carried := reload()
+	carried.Status = EnsembleStopped
+	if err := SaveSession(name, carried); err != nil {
+		t.Fatal(err)
+	}
+	if after := reload(); after.StopBinding == nil || *after.StopBinding != original {
+		t.Fatalf("a load-modify-save dropped the binding: %+v", after.StopBinding)
+	}
+
+	// A new ensemble spawned under the name is a different run.
+	spawn()
+	if respawned := reload(); respawned.StopBinding != nil {
+		t.Fatalf("a new spawn under the name inherited the old binding: %+v", respawned.StopBinding)
 	}
 }

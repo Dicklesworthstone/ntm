@@ -18,6 +18,7 @@ type EnsembleSession struct {
 	SynthesisStrategy   string           `json:"synthesis_strategy,omitempty"`
 	BudgetJSON          string           `json:"budget_json,omitempty"`
 	SynthesisConfigJSON string           `json:"synthesis_config_json,omitempty"`
+	StopBindingJSON     string           `json:"stop_binding_json,omitempty"`
 	CreatedAt           time.Time        `json:"created_at"`
 	SynthesizedAt       *time.Time       `json:"synthesized_at,omitempty"`
 	SynthesisOutput     string           `json:"synthesis_output,omitempty"`
@@ -82,9 +83,9 @@ func (s *EnsembleStore) SaveEnsemble(e *EnsembleSession) error {
 	if err := func() error {
 		result, err := tx.Exec(`
 			UPDATE ensemble_sessions
-			SET question = ?, preset_used = ?, status = ?, synthesis_strategy = ?, budget_json = ?, synthesis_config_json = ?, synthesized_at = ?, synthesis_output = ?, error = ?
+			SET question = ?, preset_used = ?, status = ?, synthesis_strategy = ?, budget_json = ?, synthesis_config_json = ?, stop_binding_json = ?, synthesized_at = ?, synthesis_output = ?, error = ?
 			WHERE session_name = ?`,
-			e.Question, e.PresetUsed, e.Status, e.SynthesisStrategy, e.BudgetJSON, e.SynthesisConfigJSON, e.SynthesizedAt, e.SynthesisOutput, e.Error, e.SessionName,
+			e.Question, e.PresetUsed, e.Status, e.SynthesisStrategy, e.BudgetJSON, e.SynthesisConfigJSON, e.StopBindingJSON, e.SynthesizedAt, e.SynthesisOutput, e.Error, e.SessionName,
 		)
 		if err != nil {
 			return fmt.Errorf("update ensemble session: %w", err)
@@ -97,9 +98,9 @@ func (s *EnsembleStore) SaveEnsemble(e *EnsembleSession) error {
 		if rows == 0 {
 			_, err := tx.Exec(`
 				INSERT INTO ensemble_sessions
-					(session_name, question, preset_used, status, synthesis_strategy, budget_json, synthesis_config_json, created_at, synthesized_at, synthesis_output, error)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-				e.SessionName, e.Question, e.PresetUsed, e.Status, e.SynthesisStrategy, e.BudgetJSON, e.SynthesisConfigJSON, e.CreatedAt, e.SynthesizedAt, e.SynthesisOutput, e.Error,
+					(session_name, question, preset_used, status, synthesis_strategy, budget_json, synthesis_config_json, stop_binding_json, created_at, synthesized_at, synthesis_output, error)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				e.SessionName, e.Question, e.PresetUsed, e.Status, e.SynthesisStrategy, e.BudgetJSON, e.SynthesisConfigJSON, e.StopBindingJSON, e.CreatedAt, e.SynthesizedAt, e.SynthesisOutput, e.Error,
 			)
 			if err != nil {
 				return fmt.Errorf("insert ensemble session: %w", err)
@@ -192,7 +193,7 @@ func (s *EnsembleStore) GetEnsemble(sessionName string) (*EnsembleSession, error
 
 	err := s.store.db.QueryRow(`
 		SELECT id, session_name, question, COALESCE(preset_used, ''), status,
-		       COALESCE(synthesis_strategy, ''), COALESCE(budget_json, ''), COALESCE(synthesis_config_json, ''), created_at, synthesized_at,
+		       COALESCE(synthesis_strategy, ''), COALESCE(budget_json, ''), COALESCE(synthesis_config_json, ''), COALESCE(stop_binding_json, ''), created_at, synthesized_at,
 		       COALESCE(synthesis_output, ''), COALESCE(error, '')
 		FROM ensemble_sessions
 		WHERE session_name = ?`, sessionName,
@@ -205,6 +206,7 @@ func (s *EnsembleStore) GetEnsemble(sessionName string) (*EnsembleSession, error
 		&session.SynthesisStrategy,
 		&session.BudgetJSON,
 		&session.SynthesisConfigJSON,
+		&session.StopBindingJSON,
 		&session.CreatedAt,
 		&synthesizedAt,
 		&session.SynthesisOutput,
@@ -240,7 +242,7 @@ func (s *EnsembleStore) ListEnsembles() ([]EnsembleSession, error) {
 
 	rows, err := s.store.db.Query(`
 		SELECT id, session_name, question, COALESCE(preset_used, ''), status,
-		       COALESCE(synthesis_strategy, ''), COALESCE(budget_json, ''), COALESCE(synthesis_config_json, ''), created_at, synthesized_at,
+		       COALESCE(synthesis_strategy, ''), COALESCE(budget_json, ''), COALESCE(synthesis_config_json, ''), COALESCE(stop_binding_json, ''), created_at, synthesized_at,
 		       COALESCE(synthesis_output, ''), COALESCE(error, '')
 		FROM ensemble_sessions
 		ORDER BY created_at DESC, id DESC`)
@@ -263,6 +265,7 @@ func (s *EnsembleStore) ListEnsembles() ([]EnsembleSession, error) {
 			&session.SynthesisStrategy,
 			&session.BudgetJSON,
 			&session.SynthesisConfigJSON,
+			&session.StopBindingJSON,
 			&session.CreatedAt,
 			&synthesizedAt,
 			&session.SynthesisOutput,

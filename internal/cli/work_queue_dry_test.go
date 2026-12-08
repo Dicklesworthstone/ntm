@@ -503,6 +503,35 @@ func TestCollectQueueDryReportWarnsWhenTriageUnavailable(t *testing.T) {
 	}
 }
 
+// bd-hsh9e: without br, bv triage is the only count source, and its
+// actionable_count includes in-progress beads. The counts are used (the
+// verdict stays on the conservative side) and the report names the gap.
+func TestCollectQueueDryReportNamesTheTriageCountGap(t *testing.T) {
+	oldGetTriage := queueDryGetTriage
+	t.Cleanup(func() { queueDryGetTriage = oldGetTriage })
+	queueDryGetTriage = func(string) (*bv.TriageResponse, error) {
+		resp := &bv.TriageResponse{}
+		resp.Triage.QuickRef = bv.TriageQuickRef{ActionableCount: 1, InProgressCount: 1}
+		return resp, nil
+	}
+
+	report := collectQueueDryReport(t.TempDir(), "", time.Now().UTC(), 24*time.Hour, 0, 10*time.Minute, 1)
+
+	if !report.Evidence.CountsVerified || report.Evidence.ActionableCount != 1 || report.Evidence.InProgressCount != 1 {
+		t.Fatalf("evidence = %+v, want bv's counts when br is unavailable", report.Evidence)
+	}
+	if report.Quiescence.SafeToStandDown || !containsReasonCode(report.Quiescence.ReasonCodes, assurance.ReasonQuiescenceReadyWork) {
+		t.Fatalf("quiescence = %+v, want the conservative ready_work verdict", report.Quiescence)
+	}
+	named := false
+	for _, gap := range report.Evidence.QuiescenceGaps {
+		named = named || strings.HasPrefix(gap, "ready_work: br counts unavailable")
+	}
+	if !named {
+		t.Fatalf("quiescence gaps = %q, want the bv actionable_count gap named", report.Evidence.QuiescenceGaps)
+	}
+}
+
 func TestAppendQueueDryReservationWarning(t *testing.T) {
 	t.Parallel()
 	report := QueueDryResponse{
@@ -931,7 +960,7 @@ func TestWorkQueueDryStandDownReadsWorktreeMailAndOwnership(t *testing.T) {
 	}
 	t.Chdir(projectDir)
 
-	queueDry := func(t *testing.T) QueueDryResponse {
+	queueDryReport := func(t *testing.T) (QueueDryResponse, string) {
 		t.Helper()
 		cmd := newWorkCmd()
 		cmd.SetArgs([]string{"queue-dry", "--format=json", "--agent=" + agent})
@@ -943,6 +972,11 @@ func TestWorkQueueDryStandDownReadsWorktreeMailAndOwnership(t *testing.T) {
 		if err := json.Unmarshal([]byte(out), &report); err != nil {
 			t.Fatalf("decode queue-dry JSON: %v\n%s", err, out)
 		}
+		return report, out
+	}
+	queueDry := func(t *testing.T) QueueDryResponse {
+		t.Helper()
+		report, out := queueDryReport(t)
 		if !report.QueueDry || !report.Evidence.Reservations.Available || !report.Evidence.Git.Available || !report.Evidence.Mail.Available {
 			t.Fatalf("fixture premise: want a verified dry queue with git and Agent Mail evidence, got %s", out)
 		}
@@ -984,25 +1018,54 @@ func TestWorkQueueDryStandDownReadsWorktreeMailAndOwnership(t *testing.T) {
 		inbox = nil
 	})
 
-	// bv's quick_ref.actionable_count includes in-progress beads while
-	// `br ready` does not, so while bv answers, any in-progress bead reads as
-	// ready work and the in-progress states are never reached. The br counts
-	// are what queue-dry uses when bv triage is unavailable; that path shows
-	// the operator's own bead reaching the evaluator as its own work.
-	t.Run("operator's own in-progress bead is blocked_by_self on br counts", func(t *testing.T) {
-		oldGetTriage := queueDryGetTriage
-		t.Cleanup(func() { queueDryGetTriage = oldGetTriage })
-		queueDryGetTriage = func(string) (*bv.TriageResponse, error) {
-			return nil, errors.New("bv triage unavailable in this subtest")
-		}
+	// bd-hsh9e: bv's quick_ref.actionable_count includes in-progress beads
+	// while `br ready` does not, so while bv answered, any in-progress bead
+	// read as ready work and the in-progress states were never reached. With
+	// the real bv answering, the operator's own bead is blocked_by_self, a
+	// peer's is blocked_by_peer, and only open unblocked work is ready_work.
+	t.Run("in-progress beads reach their own states while bv answers", func(t *testing.T) {
+		bv.InvalidateTriageCache()
+		t.Cleanup(bv.InvalidateTriageCache)
 		id := createQueueDryGateBead(t, projectDir, failurePath, "Operator-held work")
 		run("br", "update", id, "--status", "in_progress", "--assignee", agent)
 		run("br", "sync", "--flush-only")
 		commitAll()
+
+		// The field condition: bv counts the claimed bead as actionable.
+		triage, err := bv.GetTriageWithTimeout(projectDir, 30*time.Second)
+		if err != nil || triage.Triage.QuickRef.ActionableCount != 1 || triage.Triage.QuickRef.InProgressCount != 1 {
+			t.Fatalf("fixture premise: want bv to report the in-progress bead as actionable, got %+v, %v", triage, err)
+		}
+		bv.InvalidateTriageCache()
+
 		report := queueDry(t)
-		if report.Evidence.InProgressCount != 1 || report.Evidence.OwnedInProgressCount != 1 ||
+		if report.Evidence.TriageError != "" {
+			t.Fatalf("fixture premise: bv triage must answer, got %q", report.Evidence.TriageError)
+		}
+		if report.Evidence.ActionableCount != 0 || report.Evidence.ReadyCount != 0 || report.Evidence.InProgressCount != 1 || report.Evidence.OwnedInProgressCount != 1 ||
 			report.Quiescence.State != assurance.QuiescenceBlockedBySelf || report.Quiescence.SafeToStandDown {
-			t.Fatalf("in_progress=%d owned=%d quiescence=%+v, want blocked_by_self", report.Evidence.InProgressCount, report.Evidence.OwnedInProgressCount, report.Quiescence)
+			t.Fatalf("actionable=%d ready=%d in_progress=%d owned=%d quiescence=%+v, want blocked_by_self",
+				report.Evidence.ActionableCount, report.Evidence.ReadyCount, report.Evidence.InProgressCount, report.Evidence.OwnedInProgressCount, report.Quiescence)
+		}
+
+		run("br", "update", id, "--assignee", "QuietSpire")
+		run("br", "sync", "--flush-only")
+		commitAll()
+		bv.InvalidateTriageCache()
+		report = queueDry(t)
+		if report.Evidence.OwnedInProgressCount != 0 || report.Quiescence.State != assurance.QuiescenceBlockedByPeer || report.Quiescence.SafeToStandDown {
+			t.Fatalf("owned=%d quiescence=%+v, want blocked_by_peer for a peer's in-progress bead", report.Evidence.OwnedInProgressCount, report.Quiescence)
+		}
+
+		// Unclaimed work is still ready work.
+		createQueueDryGateBead(t, projectDir, failurePath, "Unclaimed work")
+		run("br", "sync", "--flush-only")
+		commitAll()
+		bv.InvalidateTriageCache()
+		report, out := queueDryReport(t)
+		if report.QueueDry || report.Evidence.ReadyCount != 1 || report.Quiescence.SafeToStandDown ||
+			!containsReasonCode(report.Quiescence.ReasonCodes, assurance.ReasonQuiescenceReadyWork) {
+			t.Fatalf("want unsafe with ready_work for an open unblocked bead, got %s", out)
 		}
 	})
 }

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -64,6 +65,15 @@ type SupportBundleOptions struct {
 	// Allowlist, DisabledCategories, and default Mode) before applying
 	// RedactMode/NoRedact overrides.
 	RedactionConfig *redaction.Config
+
+	// ConfigPath is the global config file the caller loaded (--config,
+	// NTM_CONFIG, or the XDG default). Empty means config.DefaultPath().
+	ConfigPath string
+
+	// ProjectDir is where the caller looked up its project config overlay
+	// (.ntm/config.toml in it or an ancestor). Empty means the working
+	// directory.
+	ProjectDir string
 }
 
 // SupportBundleOutput represents the output for --robot-support-bundle.
@@ -262,8 +272,8 @@ func GenerateSupportBundle(opts SupportBundleOptions) (*SupportBundleOutput, err
 		}
 	}
 
-	// Collect config files
-	if err := collectConfigFiles(gen); err != nil {
+	// Collect the config files the caller loaded
+	if err := collectConfigFiles(gen, opts.ConfigPath, opts.ProjectDir); err != nil {
 		// Non-fatal
 		gen.AddFile(
 			"errors/config.txt",
@@ -493,41 +503,65 @@ func bundlePaneFilename(pane tmux.Pane) string {
 	return strings.Join(parts, "_")
 }
 
-// collectConfigFiles adds relevant config files to the bundle.
-func collectConfigFiles(gen *bundle.Generator) error {
-	// Check for .ntm directory
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return err
+// collectConfigFiles adds the config files ntm loaded to the bundle, the way
+// config.LoadMerged finds them: the global config at configPath (empty means
+// config.DefaultPath(), which honors NTM_CONFIG and XDG_CONFIG_HOME) as
+// config/config.toml, and the project overlay found from projectDir (empty
+// means the working directory) as config/project.toml. A file that does not
+// exist was not loaded and is skipped.
+func collectConfigFiles(gen *bundle.Generator, configPath, projectDir string) error {
+	if strings.TrimSpace(configPath) == "" {
+		configPath = config.DefaultPath()
+	}
+	var errs []error
+	if err := addBundleConfigFile(gen, "config/config.toml", configPath); err != nil {
+		errs = append(errs, err)
 	}
 
-	ntmDir := home + "/.ntm"
-	configFiles := []string{"config.toml", "palettes.yaml", "themes.yaml"}
-	for _, name := range configFiles {
-		path := ntmDir + "/" + name
-		if data, err := os.ReadFile(path); err == nil {
-			if name == "config.toml" {
-				// Encryption credentials are not diagnostic content, including
-				// when general secret redaction is explicitly disabled.
-				var values map[string]any
-				if _, err := toml.Decode(string(data), &values); err != nil {
-					return fmt.Errorf("cannot safely export invalid config.toml")
-				}
-				if enc, ok := values["encryption"].(map[string]any); ok {
-					delete(enc, "keyring")
-					delete(enc, "key_command")
-				}
-				var sanitized bytes.Buffer
-				if err := toml.NewEncoder(&sanitized).Encode(values); err != nil {
-					return fmt.Errorf("cannot encode sanitized config.toml")
-				}
-				data = sanitized.Bytes()
-			}
-			if err := gen.AddFile("config/"+name, data, bundle.ContentTypeConfig, time.Now()); err != nil {
-				return err
-			}
+	if strings.TrimSpace(projectDir) == "" {
+		wd, err := os.Getwd()
+		if err != nil {
+			return errors.Join(append(errs, fmt.Errorf("locate project config: %w", err))...)
+		}
+		projectDir = wd
+	}
+	overlayDir, _, err := config.FindProjectConfig(projectDir)
+	switch {
+	case err != nil && overlayDir != "":
+		// ntm skipped this overlay with a warning; it was not loaded.
+		errs = append(errs, fmt.Errorf("project config %s was not loaded: %w", filepath.Join(overlayDir, ".ntm", "config.toml"), err))
+	case err != nil:
+		errs = append(errs, fmt.Errorf("locate project config: %w", err))
+	case overlayDir != "":
+		if err := addBundleConfigFile(gen, "config/project.toml", filepath.Join(overlayDir, ".ntm", "config.toml")); err != nil {
+			errs = append(errs, err)
 		}
 	}
+	return errors.Join(errs...)
+}
 
-	return nil
+// addBundleConfigFile adds one TOML config file as archivePath. Encryption
+// credentials are not diagnostic content and are dropped even when general
+// secret redaction is disabled; everything else is redacted with the bundle.
+func addBundleConfigFile(gen *bundle.Generator, archivePath, path string) error {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read %s: %w", path, err)
+	}
+	var values map[string]any
+	if _, err := toml.Decode(string(data), &values); err != nil {
+		return fmt.Errorf("cannot safely export invalid config %s", path)
+	}
+	if enc, ok := values["encryption"].(map[string]any); ok {
+		delete(enc, "keyring")
+		delete(enc, "key_command")
+	}
+	var sanitized bytes.Buffer
+	if err := toml.NewEncoder(&sanitized).Encode(values); err != nil {
+		return fmt.Errorf("cannot encode sanitized config %s", path)
+	}
+	return gen.AddFile(archivePath, sanitized.Bytes(), bundle.ContentTypeConfig, time.Now())
 }

@@ -1418,6 +1418,8 @@ func dispatchRobotInspectionAndOps(cmd *cobra.Command, args []string) bool {
 			AllSessions:  robotSendAll, // Reuse --all flag
 			AllowPersist: allowSecret,  // Reuse --allow-secret for persist override
 			NTMVersion:   Version,
+			// The bundle collects the config this process loaded.
+			ConfigPath: selectedConfigPath(),
 		}
 		if cfg != nil {
 			opts.Encryption = &cfg.Encryption

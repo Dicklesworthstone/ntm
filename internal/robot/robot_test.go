@@ -60,7 +60,10 @@ func TestGenerateSupportBundle_EncryptionPolicyAndCredentialScrubbing(t *testing
 	}
 	key := bytes.Repeat([]byte{0x44}, encryption.KeySize)
 	t.Setenv("NTM_ROBOT_BUNDLE_KEY", strings.Repeat("44", encryption.KeySize))
-	configDir := filepath.Join(dir, ".ntm")
+	// The config ntm loads: $XDG_CONFIG_HOME/ntm/config.toml (bd-4j22a).
+	t.Setenv("NTM_CONFIG", "")
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	configDir := filepath.Join(dir, "ntm")
 	if err := os.MkdirAll(configDir, 0700); err != nil {
 		t.Fatal(err)
 	}

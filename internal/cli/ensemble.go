@@ -259,6 +259,10 @@ Behavior:
   5. Update ensemble state to 'stopped'
   6. Show the capture summary (JSON/YAML includes saved_output_paths)
 
+The first stop records the tmux session it found under the name. A later
+stop refuses, and touches nothing, if a different session now holds the name
+(the original was renamed away, replaced, or its tmux server restarted).
+
 Flags:
   --force        Skip graceful shutdown, force kill immediately
   --no-collect   Don't attempt to collect partial outputs
@@ -397,6 +401,16 @@ func runEnsembleStop(ctx context.Context, w io.Writer, session string, opts ense
 	// A failed stop leaves the durable status as it was; outputs saved before
 	// the failure stay recorded.
 	progress := ensembleStopOutput{Session: session, FinalStatus: state.Status.String()}
+
+	// The durable state is keyed by the name, which other work can take over.
+	// The first stop records the session it observed before acting; a later
+	// stop refuses a different session under the name, so a stop that was
+	// refused because the session was replaced cannot be re-run into the
+	// replacement.
+	if err := ensemble.BindStopToSession(session, state, observed); err != nil {
+		return failEnsembleStop(w, progress, format, opts.Quiet,
+			fmt.Errorf("refusing to stop %q; nothing was stopped (if the session now under that name should go, kill it, then re-run the stop to mark the ensemble stopped): %w", session, err))
+	}
 	capture := ensemble.NewOutputCapture(client)
 	saveOutputs := func() error {
 		capturedOutputs, err := capture.CaptureAndSaveContext(ctx, state, observed)

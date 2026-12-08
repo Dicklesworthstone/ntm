@@ -75,12 +75,23 @@ type UsageResult struct {
 	FetchedAt     time.Time
 }
 
-// IsRateLimited returns true if primary window usage > threshold
-func (p *ProviderPayload) IsRateLimited(threshold float64) bool {
-	if p.Usage.PrimaryRateWindow == nil || p.Usage.PrimaryRateWindow.UsedPercent == nil {
-		return false
+// QuotaWindow returns the window that binds the account: the most-used of the
+// windows caut measured (primary session, secondary weekly, tertiary). An
+// account's headroom is its tightest window's, so a weekly cap at 98% binds
+// while the session window is idle, and an account caut reports with only a
+// weekly window still has a reading. Ties keep the earlier window. Nil when no
+// window carries a used percentage.
+func (p *ProviderPayload) QuotaWindow() *RateWindow {
+	var binding *RateWindow
+	for _, window := range []*RateWindow{p.Usage.PrimaryRateWindow, p.Usage.SecondaryRateWindow, p.Usage.TertiaryRateWindow} {
+		if window == nil || window.UsedPercent == nil {
+			continue
+		}
+		if binding == nil || *window.UsedPercent > *binding.UsedPercent {
+			binding = window
+		}
 	}
-	return *p.Usage.PrimaryRateWindow.UsedPercent >= threshold
+	return binding
 }
 
 // GetResetTime returns when the primary window resets
@@ -97,14 +108,6 @@ func (p *ProviderPayload) UsedPercent() *float64 {
 		return nil
 	}
 	return p.Usage.PrimaryRateWindow.UsedPercent
-}
-
-// GetWindowMinutes returns the primary rate window duration in minutes
-func (p *ProviderPayload) GetWindowMinutes() *int {
-	if p.Usage.PrimaryRateWindow == nil {
-		return nil
-	}
-	return p.Usage.PrimaryRateWindow.WindowMinutes
 }
 
 // GetResetDescription returns a human-readable description of when the window resets

@@ -869,6 +869,11 @@ type QueueDryIdeationReport struct {
 
 // QueueDryEvidence stores collected evidence for queue-dry analysis.
 //
+// The tracker counts come from br (ActionableCount and ReadyCount are `br
+// ready`'s, which excludes in-progress beads). bv triage supplies them only
+// when br did not answer; its actionable_count includes in-progress beads,
+// and QuiescenceGaps says so.
+//
 // OwnedInProgressCount is the part of InProgressCount assigned to the
 // operator's Agent Mail identity; it is only measured when that identity is
 // known. QuiescenceGaps names each stand-down input that was not measured and
@@ -1784,18 +1789,25 @@ func collectQueueDryReport(dir, agentName string, now time.Time, staleThreshold 
 		}
 	}
 
+	// br's counts are authoritative when br answered. bv's quick_ref
+	// actionable_count includes in-progress beads (br ready does not), so
+	// reading it as ready work turned the operator's own claimed bead into
+	// ready_work and left blocked_by_self unreachable whenever bv ran
+	// (bd-hsh9e). bv supplies the counts only when br did not answer.
+	countsFromTriage := false
 	triage, triageErr := queueDryGetTriage(dir)
 	if triageErr != nil {
 		report.Warnings = append(report.Warnings, fmt.Sprintf("bv triage unavailable: %v", triageErr))
 		report.Evidence.TriageError = triageErr.Error()
 	} else if triage != nil {
-		report.Evidence.OpenCount = triage.Triage.QuickRef.OpenCount
-		report.Evidence.ActionableCount = triage.Triage.QuickRef.ActionableCount
-		report.Evidence.BlockedCount = triage.Triage.QuickRef.BlockedCount
-		report.Evidence.InProgressCount = triage.Triage.QuickRef.InProgressCount
-		report.Evidence.CountsVerified = true
-		if report.Evidence.ReadyCount == 0 {
+		if !report.Evidence.CountsVerified {
+			countsFromTriage = true
+			report.Evidence.OpenCount = triage.Triage.QuickRef.OpenCount
+			report.Evidence.ActionableCount = triage.Triage.QuickRef.ActionableCount
+			report.Evidence.BlockedCount = triage.Triage.QuickRef.BlockedCount
+			report.Evidence.InProgressCount = triage.Triage.QuickRef.InProgressCount
 			report.Evidence.ReadyCount = triage.Triage.QuickRef.ActionableCount
+			report.Evidence.CountsVerified = true
 		}
 		for i, rec := range triage.Triage.Recommendations {
 			if i >= 3 {
@@ -1811,6 +1823,10 @@ func collectQueueDryReport(dir, agentName string, now time.Time, staleThreshold 
 	report.Evidence.Git, _ = collectCommitReadyGitEvidence(dir)
 	_, report.Evidence.Mail = collectCommitReadyMail(dir, agentName)
 	report.Evidence.QuiescenceGaps = queueDryQuiescenceGaps(report.Evidence, agentName, ownedMeasured)
+	if countsFromTriage {
+		report.Evidence.QuiescenceGaps = append(report.Evidence.QuiescenceGaps,
+			"ready_work: br counts unavailable; bv's actionable_count includes in-progress beads, so in-progress work reads as ready work and blocked_by_self/blocked_by_peer are not reached")
+	}
 
 	commits := getRecentGitCommits(commitLimit)
 	for _, c := range commits {

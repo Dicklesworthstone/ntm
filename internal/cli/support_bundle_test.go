@@ -382,65 +382,59 @@ func TestSupportBundleVerifyDetectsTamperedArchive(t *testing.T) {
 	}
 }
 
-// bd-tz651: `ntm --robot-support-bundle` must apply the operator's [redaction]
-// rules, as `ntm support-bundle` and the serve endpoint do. This runs the real
-// robot dispatch in a subprocess with only a config file: a custom
-// extra_patterns category the built-in detectors do not know, and a bundled
-// file (~/.ntm/palettes.yaml, collected verbatim) carrying a matching token.
-func TestRobotSupportBundleAppliesConfiguredRedactionPatterns(t *testing.T) {
-	t.Parallel()
-	const ticketRef = "ZZTOK-48151623" // synthetic; matches only the custom INTERNAL_TICKET pattern
-	root := t.TempDir()
-	homeDir := filepath.Join(root, "home")
-	configHome := filepath.Join(root, "config")
-	dataHome := filepath.Join(root, "data")
+// robotSupportBundleRun is one `ntm --robot-support-bundle` run in a
+// subprocess through the real robot dispatch, with its own HOME and
+// XDG_CONFIG_HOME, and the archive it wrote.
+type robotSupportBundleRun struct {
+	Success          bool   `json:"success"`
+	Path             string `json:"path"`
+	RedactionSummary *struct {
+		Mode           string         `json:"mode"`
+		CategoryCounts map[string]int `json:"category_counts"`
+	} `json:"redaction_summary"`
+	entries map[string]string
+}
+
+// runRobotSupportBundle runs the bundle with HOME=root/home,
+// XDG_CONFIG_HOME=root/config and cwd dir (root when empty), plus env
+// overrides and extra arguments.
+func runRobotSupportBundle(t *testing.T, root, dir string, env []string, args ...string) robotSupportBundleRun {
+	t.Helper()
 	emptyBin := filepath.Join(root, "bin")
-	for _, dir := range []string{filepath.Join(homeDir, ".ntm"), filepath.Join(configHome, "ntm"), dataHome, emptyBin} {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
+	for _, d := range []string{filepath.Join(root, "data"), emptyBin} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
-	configTOML := "[redaction.extra_patterns]\nINTERNAL_TICKET = [\"ZZTOK-[0-9]{8}\"]\n"
-	if err := os.WriteFile(filepath.Join(configHome, "ntm", "config.toml"), []byte(configTOML), 0o600); err != nil {
-		t.Fatal(err)
+	if dir == "" {
+		dir = root
 	}
-	if err := os.WriteFile(filepath.Join(homeDir, ".ntm", "palettes.yaml"), []byte("accent: "+ticketRef+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	bundlePath := filepath.Join(root, "bundle.zip")
-	rawArgs, err := json.Marshal([]string{"--robot-support-bundle", "--bundle-output=" + bundlePath})
+	bundlePath := filepath.Join(t.TempDir(), "bundle.zip")
+	rawArgs, err := json.Marshal(append([]string{"--robot-support-bundle", "--bundle-output=" + bundlePath}, args...))
 	if err != nil {
 		t.Fatal(err)
 	}
 	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestRobotProcessContractHelper$")
-	cmd.Dir = root
-	cmd.Env = envWithOverrides(os.Environ(),
-		"HOME="+homeDir,
-		"XDG_CONFIG_HOME="+configHome,
-		"XDG_DATA_HOME="+dataHome,
-		"PATH="+emptyBin,
+	cmd.Dir = dir
+	cmd.Env = envWithOverrides(os.Environ(), append([]string{
+		"HOME=" + filepath.Join(root, "home"),
+		"XDG_CONFIG_HOME=" + filepath.Join(root, "config"),
+		"XDG_DATA_HOME=" + filepath.Join(root, "data"),
+		"PATH=" + emptyBin,
 		"NTM_NO_COLOR=1",
 		"NTM_CONFIG=",
 		"NTM_ROBOT_FORMAT=json",
 		"NTM_OUTPUT_FORMAT=",
 		"TOON_DEFAULT_FORMAT=",
 		"NTM_ROBOT_VERBOSITY=",
-		"NTM_ROBOT_CONTRACT_ARGS="+string(rawArgs),
-	)
+		"NTM_ROBOT_CONTRACT_ARGS=" + string(rawArgs),
+	}, env...)...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {
 		t.Fatalf("robot support bundle: %v\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
 	}
-	var out struct {
-		Success          bool   `json:"success"`
-		Path             string `json:"path"`
-		RedactionSummary *struct {
-			Mode           string         `json:"mode"`
-			CategoryCounts map[string]int `json:"category_counts"`
-		} `json:"redaction_summary"`
-	}
+	var out robotSupportBundleRun
 	if err := json.Unmarshal(stdout.Bytes(), &out); err != nil || !out.Success || out.Path != bundlePath {
 		t.Fatalf("robot support bundle output = %s (decode err %v)", stdout.String(), err)
 	}
@@ -450,7 +444,7 @@ func TestRobotSupportBundleAppliesConfiguredRedactionPatterns(t *testing.T) {
 		t.Fatalf("open bundle: %v", err)
 	}
 	defer archive.Close()
-	collected := false
+	out.entries = map[string]string{}
 	for _, entry := range archive.File {
 		reader, err := entry.Open()
 		if err != nil {
@@ -461,15 +455,157 @@ func TestRobotSupportBundleAppliesConfiguredRedactionPatterns(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read %s: %v", entry.Name, err)
 		}
-		if strings.Contains(string(content), ticketRef) {
-			t.Errorf("bundle entry %s carries the custom-pattern match in clear:\n%s", entry.Name, content)
-		}
-		collected = collected || entry.Name == "config/palettes.yaml"
+		out.entries[entry.Name] = string(content)
 	}
-	if !collected {
-		t.Fatal("fixture premise: the bundle did not collect ~/.ntm/palettes.yaml")
+	return out
+}
+
+func writeBundleFixtureFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// bd-tz651: `ntm --robot-support-bundle` must apply the operator's [redaction]
+// rules, as `ntm support-bundle` and the serve endpoint do. This runs the real
+// robot dispatch in a subprocess with only a config file: a custom
+// extra_patterns category the built-in detectors do not know, and a value in
+// that same loaded config (collected as config/config.toml) carrying a
+// matching token.
+func TestRobotSupportBundleAppliesConfiguredRedactionPatterns(t *testing.T) {
+	t.Parallel()
+	const ticketRef = "ZZTOK-48151623" // synthetic; matches only the custom INTERNAL_TICKET pattern
+	root := t.TempDir()
+	configTOML := "projects_base = \"/srv/" + ticketRef + "\"\n\n[redaction.extra_patterns]\nINTERNAL_TICKET = [\"ZZTOK-[0-9]{8}\"]\n"
+	writeBundleFixtureFile(t, filepath.Join(root, "config", "ntm", "config.toml"), configTOML)
+
+	out := runRobotSupportBundle(t, root, "", nil)
+	for name, content := range out.entries {
+		if strings.Contains(content, ticketRef) {
+			t.Errorf("bundle entry %s carries the custom-pattern match in clear:\n%s", name, content)
+		}
+	}
+	if _, collected := out.entries["config/config.toml"]; !collected {
+		t.Fatalf("fixture premise: the bundle did not collect the loaded config; entries %v", mapKeys(out.entries))
 	}
 	if out.RedactionSummary == nil || out.RedactionSummary.Mode != "redact" || out.RedactionSummary.CategoryCounts["INTERNAL_TICKET"] == 0 {
 		t.Fatalf("redaction summary = %+v, want the custom INTERNAL_TICKET category counted in redact mode", out.RedactionSummary)
 	}
+}
+
+// bd-4j22a: the robot bundle collected ~/.ntm/config.toml (and palettes.yaml
+// and themes.yaml, which ntm never reads), while ntm loads its config from
+// --config, NTM_CONFIG, $XDG_CONFIG_HOME/ntm or ~/.config/ntm, so a bundle
+// omitted the live config. Through the real robot dispatch, each way of
+// selecting the config yields that file as config/config.toml, redacted and
+// without encryption credentials, never the ~/.ntm decoy; the project overlay
+// ntm merged from the working directory is config/project.toml.
+func TestRobotSupportBundleCollectsTheLoadedConfig(t *testing.T) {
+	t.Parallel()
+	const (
+		decoy  = "DOT-NTM-DECOY"
+		secret = "sk-ant-api03-" + "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789AbCdEfGhIjKl" // synthetic Anthropic-shaped key
+	)
+	live := func(marker string) string {
+		return "projects_base = \"/srv/" + marker + "\"\n\n[encryption]\nkey_command = \"echo " + secret + "\"\n\n[agents]\nclaude = \"claude --api-key " + secret + "\"\n"
+	}
+	seed := func(t *testing.T) string {
+		t.Helper()
+		root := t.TempDir()
+		writeBundleFixtureFile(t, filepath.Join(root, "home", ".ntm", "config.toml"), "projects_base = \"/srv/"+decoy+"\"\n")
+		writeBundleFixtureFile(t, filepath.Join(root, "home", ".ntm", "palettes.yaml"), "accent: "+decoy+"\n")
+		return root
+	}
+	assertLoaded := func(t *testing.T, out robotSupportBundleRun, marker string) {
+		t.Helper()
+		got, ok := out.entries["config/config.toml"]
+		if !ok || !strings.Contains(got, marker) {
+			t.Fatalf("config/config.toml = %q (present %t), want the loaded config carrying %s; entries %v", got, ok, marker, mapKeys(out.entries))
+		}
+		for name, content := range out.entries {
+			if strings.Contains(content, decoy) {
+				t.Errorf("bundle entry %s came from the ~/.ntm decoy:\n%s", name, content)
+			}
+			if strings.Contains(content, secret) {
+				t.Errorf("bundle entry %s carries the key in clear:\n%s", name, content)
+			}
+		}
+		if strings.Contains(got, "key_command") {
+			t.Errorf("config/config.toml exported the encryption key_command:\n%s", got)
+		}
+		for _, name := range []string{"config/palettes.yaml", "config/themes.yaml"} {
+			if _, ok := out.entries[name]; ok {
+				t.Errorf("bundle collected %s, a file ntm never loads", name)
+			}
+		}
+	}
+
+	t.Run("XDG_CONFIG_HOME", func(t *testing.T) {
+		t.Parallel()
+		root := seed(t)
+		writeBundleFixtureFile(t, filepath.Join(root, "config", "ntm", "config.toml"), live("XDG-LIVE"))
+		out := runRobotSupportBundle(t, root, "", nil)
+		assertLoaded(t, out, "XDG-LIVE")
+		if _, ok := out.entries["config/project.toml"]; ok {
+			t.Fatalf("a working directory with no project overlay produced config/project.toml: %v", mapKeys(out.entries))
+		}
+	})
+	t.Run("default ~/.config without XDG_CONFIG_HOME", func(t *testing.T) {
+		t.Parallel()
+		root := seed(t)
+		writeBundleFixtureFile(t, filepath.Join(root, "home", ".config", "ntm", "config.toml"), live("DOTCONFIG-LIVE"))
+		assertLoaded(t, runRobotSupportBundle(t, root, "", []string{"XDG_CONFIG_HOME="}), "DOTCONFIG-LIVE")
+	})
+	t.Run("NTM_CONFIG", func(t *testing.T) {
+		t.Parallel()
+		root := seed(t)
+		explicit := filepath.Join(root, "elsewhere", "ntm.toml")
+		writeBundleFixtureFile(t, explicit, live("NTM-CONFIG-LIVE"))
+		writeBundleFixtureFile(t, filepath.Join(root, "config", "ntm", "config.toml"), live("XDG-NOT-SELECTED"))
+		out := runRobotSupportBundle(t, root, "", []string{"NTM_CONFIG=" + explicit})
+		assertLoaded(t, out, "NTM-CONFIG-LIVE")
+		if strings.Contains(out.entries["config/config.toml"], "XDG-NOT-SELECTED") {
+			t.Fatal("bundle collected the XDG config although NTM_CONFIG selected another")
+		}
+	})
+	t.Run("--config flag", func(t *testing.T) {
+		t.Parallel()
+		root := seed(t)
+		explicit := filepath.Join(root, "elsewhere", "flag.toml")
+		writeBundleFixtureFile(t, explicit, live("FLAG-LIVE"))
+		writeBundleFixtureFile(t, filepath.Join(root, "config", "ntm", "config.toml"), live("XDG-NOT-SELECTED"))
+		out := runRobotSupportBundle(t, root, "", nil, "--config="+explicit)
+		assertLoaded(t, out, "FLAG-LIVE")
+		if strings.Contains(out.entries["config/config.toml"], "XDG-NOT-SELECTED") {
+			t.Fatal("bundle collected the XDG config although --config selected another")
+		}
+	})
+	t.Run("project overlay", func(t *testing.T) {
+		t.Parallel()
+		root := seed(t)
+		writeBundleFixtureFile(t, filepath.Join(root, "config", "ntm", "config.toml"), live("XDG-LIVE"))
+		project := filepath.Join(root, "work", "repo")
+		writeBundleFixtureFile(t, filepath.Join(project, ".ntm", "config.toml"), "[project]\nname = \"PROJECT-OVERLAY\"\n\n[agents]\nclaude = \"claude --api-key "+secret+"\"\n")
+		nested := filepath.Join(project, "internal", "pkg")
+		if err := os.MkdirAll(nested, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		out := runRobotSupportBundle(t, root, nested, nil)
+		assertLoaded(t, out, "XDG-LIVE")
+		if got := out.entries["config/project.toml"]; !strings.Contains(got, "PROJECT-OVERLAY") {
+			t.Fatalf("config/project.toml = %q, want the overlay ntm merged from the working directory's project", got)
+		}
+	})
+}
+
+func mapKeys(m map[string]string) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	return keys
 }

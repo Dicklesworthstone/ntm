@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Dicklesworthstone/ntm/internal/state"
+	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
 
 // StateStore provides SQLite-backed persistence for ensemble sessions.
@@ -159,7 +160,14 @@ func toStateSession(session *EnsembleSession) (*state.EnsembleSession, error) {
 		return nil, nil
 	}
 
-	var budgetJSON, synthesisJSON string
+	var budgetJSON, synthesisJSON, stopBindingJSON string
+	if session.StopBinding != nil {
+		encoded, err := json.Marshal(session.StopBinding)
+		if err != nil {
+			return nil, fmt.Errorf("encode ensemble stop binding: %w", err)
+		}
+		stopBindingJSON = string(encoded)
+	}
 	if session.Budget != nil {
 		encoded, err := json.Marshal(session.Budget)
 		if err != nil {
@@ -201,6 +209,7 @@ func toStateSession(session *EnsembleSession) (*state.EnsembleSession, error) {
 		SynthesisStrategy:   session.SynthesisStrategy.String(),
 		BudgetJSON:          budgetJSON,
 		SynthesisConfigJSON: synthesisJSON,
+		StopBindingJSON:     stopBindingJSON,
 		CreatedAt:           session.CreatedAt,
 		SynthesizedAt:       session.SynthesizedAt,
 		SynthesisOutput:     session.SynthesisOutput,
@@ -233,6 +242,16 @@ func fromStateSession(session *state.EnsembleSession) (*EnsembleSession, error) 
 		}
 	}
 
+	var stopBinding *tmux.SessionLifetime
+	if session.StopBindingJSON != "" {
+		if err := json.Unmarshal([]byte(session.StopBindingJSON), &stopBinding); err != nil {
+			return nil, fmt.Errorf("decode ensemble stop binding: %w", err)
+		}
+		if stopBinding == nil {
+			return nil, errors.New("decode ensemble stop binding: expected a session object")
+		}
+	}
+
 	assignments := make([]ModeAssignment, 0, len(session.Assignments))
 	for _, assignment := range session.Assignments {
 		assignments = append(assignments, ModeAssignment{
@@ -260,5 +279,6 @@ func fromStateSession(session *state.EnsembleSession) (*EnsembleSession, error) 
 		SynthesizedAt:     session.SynthesizedAt,
 		SynthesisOutput:   session.SynthesisOutput,
 		Error:             session.Error,
+		StopBinding:       stopBinding,
 	}, nil
 }

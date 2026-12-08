@@ -23,6 +23,16 @@ import (
 	"github.com/Dicklesworthstone/ntm/tests/testutil"
 )
 
+// The projection refresh registers caut's quota adapter whenever caut is on
+// PATH, so the package's refresh tests (some of which keep the developer's
+// PATH behind their stand-in tools) ran the real caut (bd-qhhip). Every test
+// binary process, isolated children included, starts with no quota source;
+// TestRefreshProjectsCautQuotaForInspect restores the production constructor
+// and drives it with a stand-in caut.
+func init() {
+	refreshQuotaAdapter = func(string) *quotaProjectionAdapter { return nil }
+}
+
 // projectionAdapterEnv isolates one RefreshNormalizedProjection run: its own
 // config file, a PATH holding only bin and the system directories (no real
 // br, bv, caut or caam), and Agent Mail pointed at a closed port. tmux is a
@@ -392,6 +402,11 @@ func TestRefreshProjectsCautQuotaForInspect(t *testing.T) {
 	if runIsolatedRobotTest(t) {
 		return
 	}
+	// The package's other refresh tests run with no quota source (bd-qhhip);
+	// this one exercises the production constructor.
+	oldQuotaAdapter := refreshQuotaAdapter
+	refreshQuotaAdapter = newQuotaProjectionAdapter
+	t.Cleanup(func() { refreshQuotaAdapter = oldQuotaAdapter })
 	cache := caut.GetGlobalPoller().GetCache()
 	cache.Clear()
 	t.Cleanup(cache.Clear)
@@ -422,6 +437,7 @@ case "$provider" in
   claude) pct=82.5 ;;
   codex) pct=30 ;;
   gemini) printf '{"schemaVersion":"caut.v1","generatedAt":"2026-10-06T00:00:00Z","command":"usage","data":[{"provider":"gemini","source":"cli","usage":{"primary":null,"secondary":{"usedPercent":85,"windowMinutes":10080},"updatedAt":"2026-10-06T00:00:00Z"}}],"errors":[],"meta":{"format":"json","flags":[],"runtime":"cli"}}\n'; exit 0 ;;
+  cursor) printf '{"schemaVersion":"caut.v1","generatedAt":"2026-10-06T00:00:00Z","command":"usage","data":[{"provider":"cursor","source":"cli","usage":{"updatedAt":"2026-10-06T00:00:00Z"}}],"errors":[],"meta":{"format":"json","flags":[],"runtime":"cli"}}\n'; exit 0 ;;
   *) printf '{"schemaVersion":"caut.v1","generatedAt":"2026-10-06T00:00:00Z","command":"usage","data":[],"errors":["%s: not configured"],"meta":{"format":"json","flags":[],"runtime":"cli"}}\n' "$provider"; exit 0 ;;
 esac
 printf '{"schemaVersion":"caut.v1","generatedAt":"2026-10-06T00:00:00Z","command":"usage","data":[{"provider":"%s","source":"cli","usage":{"primary":{"usedPercent":%s,"windowMinutes":300},"updatedAt":"2026-10-06T00:00:00Z"}}],"errors":[],"meta":{"format":"json","flags":[],"runtime":"cli"}}\n' "$provider" "$pct"
@@ -447,23 +463,33 @@ printf '{"schemaVersion":"caut.v1","generatedAt":"2026-10-06T00:00:00Z","command
 	if d := codex.Detail; d.Provider != "openai" || d.UsagePercent == nil || *d.UsagePercent != 30 || d.Status != "ok" {
 		t.Fatalf("codex quota detail = %+v, want caut's 30%% under openai", d)
 	}
-	// caut reported gemini with no primary window (only a weekly one, as real
-	// caut does for some subscriptions). That is no usage percentage, not 0%.
+	// caut reported gemini with no primary window, only a weekly one, as real
+	// caut does for some subscriptions (bd-w9buu). The weekly window is the
+	// reading, not 0%.
 	gemini, err := GetInspectQuota(InspectQuotaOptions{QuotaID: "gemini/gemini", Store: store})
 	if err != nil || !gemini.Success {
 		t.Fatalf("--robot-inspect-quota=gemini/gemini = %+v, %v", gemini, err)
 	}
-	if d := gemini.Detail; d.UsedPctKnown || d.UsagePercent != nil || d.Healthy || d.ReasonCode != "quota:unavailable" {
-		t.Fatalf("gemini quota detail = %+v, want an unknown (unavailable) percentage, not a measured or healthy 0%%", d)
+	if d := gemini.Detail; !d.UsedPctKnown || d.UsagePercent == nil || *d.UsagePercent != 85 || d.Status != "warning" {
+		t.Fatalf("gemini quota detail = %+v, want the weekly window's measured 85%% as a warning", d)
+	}
+	// caut reported cursor with no window at all. That is no usage
+	// percentage, not 0%.
+	cursor, err := GetInspectQuota(InspectQuotaOptions{QuotaID: "cursor/cursor", Store: store})
+	if err != nil || !cursor.Success {
+		t.Fatalf("--robot-inspect-quota=cursor/cursor = %+v, %v", cursor, err)
+	}
+	if d := cursor.Detail; d.UsedPctKnown || d.UsagePercent != nil || d.Healthy || d.ReasonCode != "quota:unavailable" {
+		t.Fatalf("cursor quota detail = %+v, want an unknown (unavailable) percentage, not a measured or healthy 0%%", d)
 	}
 
 	output, err := buildProjectionBackedSnapshot(store, config.Default(), PaginationOptions{ProjectDir: project}, newSnapshotOutput(config.Default()), nil, project)
 	if err != nil {
 		t.Fatalf("buildProjectionBackedSnapshot: %v", err)
 	}
-	if output.Quota == nil || !output.Quota.Available || len(output.Quota.Accounts) != 3 || output.Quota.Summary == nil ||
-		output.Quota.Summary.HealthyAccounts != 1 || output.Quota.Summary.WarningAccounts != 2 {
-		t.Fatalf("snapshot quota = %+v, want caut's three providers: openai ok, claude warning, gemini unavailable", output.Quota)
+	if output.Quota == nil || !output.Quota.Available || len(output.Quota.Accounts) != 4 || output.Quota.Summary == nil ||
+		output.Quota.Summary.HealthyAccounts != 1 || output.Quota.Summary.WarningAccounts != 3 {
+		t.Fatalf("snapshot quota = %+v, want caut's four providers: openai ok, claude and gemini warning, cursor unavailable", output.Quota)
 	}
 	if health, err := store.GetSourceHealth("caut"); err != nil || health == nil || !health.Healthy {
 		t.Fatalf("caut source health after a successful read = %+v, %v", health, err)

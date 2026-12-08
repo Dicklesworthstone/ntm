@@ -784,6 +784,9 @@ func TestGetEnsembleStopKillsOnlyTheObservedSession(t *testing.T) {
 				trigger = "kill-session"
 				hook += fmt.Sprintf("%s -f /dev/null new-session -d -s %s /bin/sleep 600\n", bin, q(session))
 				hook += fmt.Sprintf("%s set-option -s exit-empty off\n", bin)
+				// Titled like the ensemble's pane, so a stop that took the
+				// replacement for the ensemble could capture and kill it.
+				hook += fmt.Sprintf("%s select-pane -t %s -T %s\n", bin, q("="+session+":"), q(session+"__cc_1"))
 				hook += fmt.Sprintf("%s display-message -p -t %s '#{pane_pid}' > %s\n", bin, q("="+session+":"), q(pidFile))
 			}
 			race := testutil.NewTmuxRace(t, dir, realTmux, trigger, 1, hook)
@@ -831,6 +834,35 @@ func TestGetEnsembleStopKillsOnlyTheObservedSession(t *testing.T) {
 			}
 			if saved.Status != ensemble.EnsembleActive || saved.Assignments[0].Status != ensemble.AssignmentActive {
 				t.Fatalf("refused stop rewrote durable state: %+v", saved)
+			}
+
+			// bd-egla3: the durable state is keyed by the name, and the
+			// replacement now holds it. Running the stop again must refuse
+			// it too, touching nothing.
+			again := testutil.NewTmuxRace(t, t.TempDir(), realTmux, "", 0, "")
+			againClient := tmux.NewClient("")
+			againClient.Binary = again.Binary
+			tmux.DefaultClient = againClient
+			out, err = GetEnsembleStop(session, EnsembleStopOptions{Force: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if out.Success || !strings.Contains(out.Hint, "nothing was killed") || !strings.Contains(out.Error, tmux.ErrSessionIdentityChanged.Error()) ||
+				out.Result.FinalStatus != ensemble.EnsembleActive.String() {
+				t.Fatalf("second stop of the replacement was not refused: %+v", out)
+			}
+			calls := again.CallLog(t)
+			for _, verb := range []string{"capture-pane", "send-keys", "kill-session", "list-panes"} {
+				if strings.Contains(calls, verb) {
+					t.Fatalf("refused second stop ran %s against the replacement:\n%s", verb, calls)
+				}
+			}
+			if run("display-message", "-p", "-t", "="+session+":", "#{pane_pid}") != strings.TrimSpace(string(wantPID)) {
+				t.Fatal("the second stop disturbed the replacement")
+			}
+			ensemble.CloseDefaultStateStore()
+			if saved, err := ensemble.LoadSession(session); err != nil || saved.Status != ensemble.EnsembleActive {
+				t.Fatalf("refused second stop rewrote durable state: %+v, %v", saved, err)
 			}
 		})
 	}

@@ -583,6 +583,37 @@ func TestEnsembleStopFencesTheObservedSessionLifetime(t *testing.T) {
 			if assignment.Status != ensemble.AssignmentActive || assignment.Error != "" {
 				t.Fatalf("refused stop rewrote the assignment: %+v", assignment)
 			}
+
+			// bd-egla3: the durable state is keyed by the name, and the
+			// replacement now holds it. Running the stop again must refuse
+			// it too, touching nothing: no capture, no key, no kill.
+			if !tc.renameOnly {
+				again := testutil.NewTmuxRace(t, t.TempDir(), e.realTmux, "", 0, "")
+				client := tmux.NewClient("")
+				client.Binary = again.Binary
+				tmux.DefaultClient = client
+				againOut, againErr := e.stop(t, args...)
+				if !errors.Is(againErr, tmux.ErrSessionIdentityChanged) || againOut.Success || againOut.FinalStatus == ensemble.EnsembleStopped.String() {
+					t.Fatalf("second stop = %+v, %v; want a refusal of the replacement", againOut, againErr)
+				}
+				calls := again.CallLog(t)
+				for _, verb := range []string{"capture-pane", "send-keys", "kill-session", "list-panes"} {
+					if strings.Contains(calls, verb) {
+						t.Fatalf("refused second stop ran %s against the replacement:\n%s", verb, calls)
+					}
+				}
+				wantPID, err := os.ReadFile(replacementPIDFile)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !e.exists(e.session) || e.panePID(t, e.session) != strings.TrimSpace(string(wantPID)) || interruptCount(t, replacementLog) != 0 {
+					t.Fatal("the second stop disturbed the replacement")
+				}
+				if again := e.loadState(t); again.Status != before.Status || again.Assignments[0].Status != ensemble.AssignmentActive {
+					t.Fatalf("refused second stop rewrote durable state: %+v", again)
+				}
+			}
+
 			if !tc.savedBeforeChange {
 				if assignment.OutputPath != "" || len(out.SavedOutputPaths) != 0 {
 					t.Fatalf("output was recorded after the session changed: %+v %+v", assignment, out)

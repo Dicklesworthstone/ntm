@@ -245,6 +245,34 @@ func TestApplyLiveProviderQuotaLeavesCautNumbersAlone(t *testing.T) {
 	}
 }
 
+// bd-w9buu: caut's zero used to be the overlay's "no reading" sentinel, so a
+// percentage caut measured at 0% was replaced by caam's, while a provider caut
+// listed with no measured window kept a fake 0% and ok. The overlay now fills
+// exactly the providers caut graded unknown.
+func TestApplyLiveProviderQuotaFillsOnlyWhatCautDidNotMeasure(t *testing.T) {
+	stubLimits(t, func(context.Context, string) (*tools.CAAMLimitsResult, error) {
+		return codexPool(t), nil
+	})
+
+	for _, tc := range []struct {
+		name       string
+		caut       ProviderQuota
+		wantPct    float64
+		wantStatus string
+	}{
+		{name: "caut measured 0%", caut: ProviderQuota{UsagePercent: 0, Status: "ok"}, wantPct: 0, wantStatus: "ok"},
+		{name: "caut measured no window", caut: ProviderQuota{Status: quotaStatusUnknown}, wantPct: 34, wantStatus: "ok"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			quotaInfo := QuotaInfo{Providers: map[string]ProviderQuota{"openai": tc.caut}}
+			applyLiveProviderQuota(context.Background(), &quotaInfo)
+			if got := quotaInfo.Providers["openai"]; got.UsagePercent != tc.wantPct || got.Status != tc.wantStatus {
+				t.Fatalf("openai = %+v, want %v%% graded %s", got, tc.wantPct, tc.wantStatus)
+			}
+		})
+	}
+}
+
 // TestApplyLiveProviderQuotaFlagsAnExhaustedPool: every seat at its cap is the
 // single most important thing this surface can report, so it must be visible
 // even though nothing is eligible.
@@ -296,6 +324,9 @@ func TestGetQuotaCheckUsesTheCAAMOverlay(t *testing.T) {
 		}
 	})
 	cache.Clear()
+	// No caut, so the check's cache refill cannot reach a developer's real
+	// caut: a measured caut percentage would (rightly) win over caam's.
+	t.Setenv("PATH", t.TempDir())
 	var probed []string
 	stubLimits(t, func(_ context.Context, provider string) (*tools.CAAMLimitsResult, error) {
 		probed = append(probed, provider)

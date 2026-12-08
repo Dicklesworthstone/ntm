@@ -781,6 +781,9 @@ func (s *Server) handleCreateSupportBundleV1(w http.ResponseWriter, r *http.Requ
 			AllSessions:     session == "",
 			NTMVersion:      version,
 			Encryption:      &effective.Encryption,
+			// The config files the server loaded (empty path: the default).
+			ConfigPath: strings.TrimSpace(s.mainConfigPath),
+			ProjectDir: s.projectDirSnapshot(),
 		},
 		maxServeSupportBundleReadBytes,
 	)

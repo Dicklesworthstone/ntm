@@ -198,6 +198,27 @@ func getEnsembleStop(session string, opts EnsembleStopOptions, deps ensembleStop
 	}
 	ctx = tmux.WithObservedSessionLifetime(ctx, observed)
 
+	// The durable state is keyed by the name, which other work can take over.
+	// The first stop records the session it observed before acting; a later
+	// stop refuses a different session under the name, so a stop that was
+	// refused because the session was replaced cannot be re-run into the
+	// replacement.
+	if err := ensemble.BindStopToSession(session, state, observed); err != nil {
+		hint := "The ensemble state could not record the session this stop acts on; nothing was killed"
+		output.Result.Message = "Stop binding could not be recorded; nothing was stopped"
+		if errors.Is(err, tmux.ErrSessionIdentityChanged) {
+			hint = "The session now under this name is not the one an earlier stop bound this ensemble to; nothing was killed. If it should go, kill it, then re-run the stop to mark the ensemble stopped"
+			output.Result.Message = "Session is not the one bound to this ensemble; nothing was stopped"
+		}
+		output.RobotResponse = NewErrorResponse(
+			fmt.Errorf("refusing to stop ensemble session: %w", err),
+			ErrCodeInternalError,
+			hint,
+		)
+		output.Result.FinalStatus = state.Status.String()
+		return output, nil
+	}
+
 	// Preserve both structured results and unfinished transcripts before shutdown.
 	preserveOutputs := func() bool {
 		if opts.NoCollect {

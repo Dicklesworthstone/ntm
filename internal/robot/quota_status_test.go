@@ -1,6 +1,7 @@
 package robot
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -369,6 +370,79 @@ printf '{"schemaVersion":"caut.v1","generatedAt":"2026-10-06T00:00:00Z","command
 	}
 	if !strings.Contains(string(logged), "usage --format json --provider claude") {
 		t.Fatalf("caut was called as %q, want usage --format json --provider <name>", logged)
+	}
+}
+
+// bd-w9buu: on the reporting host real caut answered codex with only a weekly
+// window (85%, later 98%) and --robot-quota-status printed codex as 0% used
+// and ok. A stand-in answering with that payload shape now reads as the
+// weekly window: 98%, critical, rate limited, with that window's length and
+// reset. A weekly cap also binds over an idle session window (claude), and a
+// provider caut lists with no window at all is graded unknown, never ok. The
+// caam overlay must not replace a percentage caut measured.
+func TestGetQuotaStatusReportsTheBindingWindowNeverAFalseOK(t *testing.T) {
+	cache := caut.GetGlobalPoller().GetCache()
+	cache.Clear()
+	t.Cleanup(cache.Clear)
+	var probed []string
+	stubLimits(t, func(_ context.Context, provider string) (*tools.CAAMLimitsResult, error) {
+		probed = append(probed, provider)
+		return codexPool(t), nil // 34%: a different reading than caut's
+	})
+
+	binDir := t.TempDir()
+	script := `#!/bin/sh
+if [ "$1" = "--version" ]; then echo "caut 0.6.0"; exit 0; fi
+provider=
+while [ $# -gt 0 ]; do
+  case "$1" in --provider) provider=$2; shift 2 ;; *) shift ;; esac
+done
+case "$provider" in
+  codex) echo '{"schemaVersion":"caut.v1","generatedAt":"2026-12-08T08:19:40Z","command":"usage","data":[{"provider":"codex","account":"seat@example.com","source":"oauth","usage":{"ordinaryUsageAllowed":true,"secondary":{"usedPercent":98.0,"windowMinutes":10080,"resetsAt":"2026-12-14T20:55:36Z"},"updatedAt":"2026-12-08T08:19:40Z","identity":{"accountEmail":"seat@example.com","loginMethod":"pro"}}}],"errors":[],"meta":{"format":"json","flags":[],"runtime":"cli"}}' ;;
+  claude) echo '{"schemaVersion":"caut.v1","generatedAt":"2026-12-08T08:19:40Z","command":"usage","data":[{"provider":"claude","source":"oauth","usage":{"primary":{"usedPercent":4,"windowMinutes":300},"secondary":{"usedPercent":36.0,"windowMinutes":10080,"resetsAt":"2026-12-13T20:59:59Z","resetDescription":"in 5 days"}}}],"errors":[],"meta":{"format":"json","flags":[],"runtime":"cli"}}' ;;
+  gemini) echo '{"schemaVersion":"caut.v1","generatedAt":"2026-12-08T08:19:40Z","command":"usage","data":[{"provider":"gemini","source":"cli","usage":{"updatedAt":"2026-12-08T08:19:40Z"}}],"errors":[],"meta":{"format":"json","flags":[],"runtime":"cli"}}' ;;
+  *) printf '{"schemaVersion":"caut.v1","generatedAt":"2026-12-08T08:19:40Z","command":"usage","data":[],"errors":["%s: not configured"],"meta":{"format":"json","flags":[],"runtime":"cli"}}\n' "$provider" ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(binDir, "caut"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	adapter := tools.NewCautAdapter()
+	adapter.InvalidateAvailabilityCache()
+	t.Cleanup(adapter.InvalidateAvailabilityCache)
+	t.Chdir(t.TempDir()) // no rate-limit tracker overlay
+
+	output, err := GetQuotaStatus()
+	if err != nil || !output.Success {
+		t.Fatalf("GetQuotaStatus() = %+v, %v", output, err)
+	}
+	quota := output.Quota
+	if codex := quota.Providers["openai"]; codex.UsagePercent != 98 || codex.Status != "critical" || !codex.RateLimited ||
+		codex.WindowMinutes != 10080 || codex.ResetAt != "2026-12-14T20:55:36Z" || codex.AccountEmail != "seat@example.com" {
+		t.Fatalf("openai quota = %+v, want caut's weekly 98%% as critical and rate limited, with its window and reset", codex)
+	}
+	if claude := quota.Providers["claude"]; claude.UsagePercent != 36 || claude.Status != "ok" || claude.WindowMinutes != 10080 ||
+		claude.ResetDescription != "in 5 days" || claude.RateLimited {
+		t.Fatalf("claude quota = %+v, want the binding weekly window's 36%% over the 4%% session window", claude)
+	}
+	if gemini := quota.Providers["gemini"]; gemini.Status != "unknown" || gemini.UsagePercent != 0 || gemini.HasUsageData {
+		t.Fatalf("gemini quota = %+v, want status unknown for a provider caut measured no window for", gemini)
+	}
+	if !quota.HasCritical {
+		t.Fatalf("has_critical=%v, want the 98%% weekly window flagged", quota.HasCritical)
+	}
+	if len(probed) == 0 {
+		t.Fatal("caam overlay never ran; the check that it leaves caut's readings alone proved nothing")
+	}
+
+	check, err := GetQuotaCheck("gemini")
+	if err != nil || !check.Success || check.Quota.Status != "unknown" {
+		t.Fatalf("GetQuotaCheck(gemini) = %+v, %v; want status unknown, not ok", check, err)
+	}
+	check, err = GetQuotaCheck("codex")
+	if err != nil || !check.Success || check.Quota.UsagePercent != 98 || check.Quota.Status != "critical" {
+		t.Fatalf("GetQuotaCheck(codex) = %+v, %v; want the weekly 98%% as critical", check, err)
 	}
 }
 

@@ -30,8 +30,11 @@ type UsagePoller struct {
 
 // RefreshIfStale refills the cache from caut when its data is older than
 // maxAge, and leaves it untouched when caut is not installed. Each provider's
-// primary rate window becomes its quota percentage, and the overall
-// percentage is the most-used provider's. Without it the cache stayed empty:
+// binding window (ProviderPayload.QuotaWindow, its most-used measured window)
+// becomes its quota percentage, window, reset and rate-limited reading, and
+// the overall percentage is the most-used provider's. Reading only the
+// primary window reported an account caut measures at 85% weekly, with no
+// primary window, as 0% used and ok. Without it the cache stayed empty:
 // nothing wrote it once background polling was removed, so the dashboard and
 // --robot-quota-status never showed caut usage.
 func (p *UsagePoller) RefreshIfStale(ctx context.Context, maxAge time.Duration) {
@@ -75,28 +78,30 @@ func (p *UsagePoller) RefreshIfStale(ctx context.Context, maxAge time.Duration) 
 			continue
 		}
 		entry := tools.CautProvider{Name: payload.Provider, Enabled: true}
-		if used := payload.UsedPercent(); used != nil {
+		detail := ProviderDetail{
+			Provider:     payload.Provider,
+			AccountEmail: payload.GetAccountEmail(),
+			HasUsageData: payload.HasUsageData(),
+		}
+		if window := payload.QuotaWindow(); window != nil {
+			used := *window.UsedPercent
 			entry.HasQuota = true
-			entry.QuotaUsed = *used
-			if *used > status.QuotaPercent {
-				status.QuotaPercent = *used
+			entry.QuotaUsed = used
+			if used > status.QuotaPercent {
+				status.QuotaPercent = used
+			}
+			detail.RateLimited = used >= 95.0
+			if window.WindowMinutes != nil {
+				detail.WindowMinutes = *window.WindowMinutes
+			}
+			if window.ResetsAt != nil {
+				detail.ResetAt = window.ResetsAt.UTC().Format(time.RFC3339)
+			}
+			if window.ResetDescription != nil {
+				detail.ResetDescription = *window.ResetDescription
 			}
 		}
 		status.Providers = append(status.Providers, entry)
-
-		detail := ProviderDetail{
-			Provider:         payload.Provider,
-			AccountEmail:     payload.GetAccountEmail(),
-			HasUsageData:     payload.HasUsageData(),
-			RateLimited:      payload.IsRateLimited(95.0),
-			ResetDescription: payload.GetResetDescription(),
-		}
-		if wm := payload.GetWindowMinutes(); wm != nil {
-			detail.WindowMinutes = *wm
-		}
-		if rt := payload.GetResetTime(); rt != nil {
-			detail.ResetAt = rt.UTC().Format(time.RFC3339)
-		}
 		details = append(details, detail)
 	}
 	status.ProviderCount = len(status.Providers)

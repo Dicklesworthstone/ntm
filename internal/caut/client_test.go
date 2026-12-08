@@ -117,8 +117,9 @@ func TestFetchUsageParsesCautContractDocument(t *testing.T) {
 	if usedPct := payload.UsedPercent(); usedPct == nil || *usedPct != 30.0 {
 		t.Errorf("expected usedPercent 30, got %v", usedPct)
 	}
-	if got := payload.GetWindowMinutes(); got == nil || *got != 180 {
-		t.Errorf("GetWindowMinutes = %v, want 180", got)
+	// The 30% primary window binds; the 15% weekly window does not.
+	if window := payload.QuotaWindow(); window == nil || window.WindowMinutes == nil || *window.WindowMinutes != 180 || *window.UsedPercent != 30 {
+		t.Errorf("QuotaWindow = %+v, want the 180-minute primary window at 30%%", window)
 	}
 	if reset := payload.GetResetTime(); reset == nil || !reset.Equal(time.Date(2026, 1, 18, 12, 30, 0, 0, time.UTC)) {
 		t.Errorf("GetResetTime = %v, want 2026-01-18T12:30:00Z", reset)
@@ -134,9 +135,6 @@ func TestFetchUsageParsesCautContractDocument(t *testing.T) {
 	}
 	if !payload.IsOperational() || payload.Status.Description == nil || *payload.Status.Description != "All systems operational" {
 		t.Errorf("status = %+v, want operational with its description", payload.Status)
-	}
-	if !payload.IsRateLimited(25) || payload.IsRateLimited(35) {
-		t.Error("IsRateLimited should compare the primary window's 30% against the threshold")
 	}
 }
 
@@ -293,8 +291,8 @@ func TestProviderPayloadHelpers(t *testing.T) {
 		t.Error("HasUsageData should return true")
 	}
 
-	if got := payload.GetWindowMinutes(); got == nil || *got != 480 {
-		t.Errorf("GetWindowMinutes = %v, want 480", got)
+	if window := payload.QuotaWindow(); window == nil || window.WindowMinutes == nil || *window.WindowMinutes != 480 {
+		t.Errorf("QuotaWindow = %+v, want the 480-minute primary window", window)
 	}
 
 	if got := payload.GetResetDescription(); got != resetDesc {
@@ -329,8 +327,8 @@ func TestProviderPayloadNoData(t *testing.T) {
 		t.Error("GetResetTime should return nil")
 	}
 
-	if payload.IsRateLimited(50) {
-		t.Error("IsRateLimited should return false when no data")
+	if payload.QuotaWindow() != nil {
+		t.Error("QuotaWindow should return nil when no window was measured")
 	}
 }
 

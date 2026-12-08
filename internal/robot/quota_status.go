@@ -70,8 +70,15 @@ type ProviderQuota struct {
 	HasUsageData     bool                     `json:"has_usage_data,omitempty"`
 	RateLimited      bool                     `json:"rate_limited,omitempty"`
 	RateLimit        *ProviderRateLimitStatus `json:"rate_limit,omitempty"`
-	Status           string                   `json:"status"` // "ok", "warning", "critical"
+	// Status grades UsagePercent: "ok", "warning" or "critical". It is
+	// "unknown" when neither caut nor caam measured a percentage for the
+	// provider; UsagePercent is then 0 because nothing was read, not because
+	// the account is idle.
+	Status string `json:"status"`
 }
+
+// quotaStatusUnknown grades a provider whose usage percentage nobody measured.
+const quotaStatusUnknown = "unknown"
 
 // QuotaCheckOutput represents the response from --robot-quota-check
 type QuotaCheckOutput struct {
@@ -190,9 +197,9 @@ func GetQuotaStatusForProject(projectDir string) (*QuotaStatusOutput, error) {
 // error; the data it accompanies is still the best available reading.
 //
 // cautMeasured names the providers whose usage percent caut actually
-// reported (a primary rate window). Elsewhere a zero percent means no
-// reading, which ProviderQuota cannot tell apart from an idle account. It does
-// not cover percentages the caam overlay fills in.
+// reported (any measured window; the reading is the binding one). Elsewhere
+// a zero percent means no reading, and such a provider is graded "unknown",
+// never "ok". It does not cover percentages the caam overlay fills in.
 //
 // Its budgets are its own, never a caller's deadline: the caut refill and
 // availability probe write process-wide caches, and a read cut short by an
@@ -243,13 +250,11 @@ func collectQuotaInfo(projectDir string, liveSeatWindows bool) (info QuotaInfo, 
 				continue
 			}
 			providerName := canonicalRobotProvider(p.Name)
+			providerQuota := ProviderQuota{Status: quotaStatusUnknown}
 			if p.HasQuota {
 				cautMeasured[providerName] = true
-			}
-
-			providerQuota := ProviderQuota{
-				UsagePercent: p.QuotaUsed,
-				Status:       getQuotaStatus(p.QuotaUsed),
+				providerQuota.UsagePercent = p.QuotaUsed
+				providerQuota.Status = getQuotaStatus(p.QuotaUsed)
 			}
 
 			quotaInfo.Providers[providerName] = providerQuota
@@ -268,7 +273,7 @@ func collectQuotaInfo(projectDir string, liveSeatWindows bool) (info QuotaInfo, 
 		providerName := canonicalRobotProvider(detail.Provider)
 		providerQuota, exists := quotaInfo.Providers[providerName]
 		if !exists {
-			providerQuota = ProviderQuota{Status: "ok"}
+			providerQuota = ProviderQuota{Status: quotaStatusUnknown}
 		}
 		applyCautProviderDetail(&providerQuota, detail)
 		if detail.RateLimited {
@@ -282,9 +287,7 @@ func collectQuotaInfo(projectDir string, liveSeatWindows bool) (info QuotaInfo, 
 		providerName := canonicalRobotProvider(usage.Provider)
 		providerQuota, exists := quotaInfo.Providers[providerName]
 		if !exists {
-			providerQuota = ProviderQuota{
-				Status: "ok",
-			}
+			providerQuota = ProviderQuota{Status: quotaStatusUnknown}
 		}
 
 		providerQuota.RequestsUsed = usage.RequestCount
@@ -415,17 +418,16 @@ func applyLiveProviderQuotaFor(ctx context.Context, quotaInfo *QuotaInfo, provid
 
 	key := canonicalRobotProvider(provider)
 	quota, exists := quotaInfo.Providers[key]
-	if !exists {
-		quota = ProviderQuota{}
-	}
-	// caut owns the number when it has one; a zero there means it had none.
-	if quota.UsagePercent == 0 {
+	// caut owns the number when it measured one, including a measured 0%;
+	// caam fills only a provider caut did not measure (absent, or graded
+	// unknown).
+	if !exists || quota.Status == quotaStatusUnknown {
 		quota.UsagePercent = float64(governing.UsedPercent)
+		quota.Status = getQuotaStatus(quota.UsagePercent)
 	}
 	if quota.ResetAt == "" && governing.ResetsAt != nil {
 		quota.ResetAt = FormatTimestamp(*governing.ResetsAt)
 	}
-	quota.Status = getQuotaStatus(quota.UsagePercent)
 	quotaInfo.Providers[key] = quota
 
 	if quota.UsagePercent >= 95.0 {
@@ -495,15 +497,20 @@ func GetQuotaCheckForProject(provider, projectDir string) (*QuotaCheckOutput, er
 			RequestsUsed: usage.RequestCount,
 			TokensUsed:   usage.TokensIn + usage.TokensOut,
 			CostUSD:      usage.Cost,
-			Status:       "ok",
+			Status:       quotaStatusUnknown,
 		}
 	}
 	if status := cache.GetStatus(); status != nil {
 		for _, p := range status.Providers {
 			if quotaLookupProvider(p.Name) == lookupProvider {
-				quota := info.Providers[canonicalProvider]
-				quota.UsagePercent = p.QuotaUsed
-				quota.Status = getQuotaStatus(p.QuotaUsed)
+				quota, exists := info.Providers[canonicalProvider]
+				if !exists {
+					quota.Status = quotaStatusUnknown
+				}
+				if p.HasQuota {
+					quota.UsagePercent = p.QuotaUsed
+					quota.Status = getQuotaStatus(p.QuotaUsed)
+				}
 				info.Providers[canonicalProvider] = quota
 				break
 			}
@@ -513,7 +520,7 @@ func GetQuotaCheckForProject(provider, projectDir string) (*QuotaCheckOutput, er
 		if canonicalRobotProvider(detail.Provider) == canonicalProvider {
 			pq, exists := info.Providers[canonicalProvider]
 			if !exists {
-				pq = ProviderQuota{Status: "ok"}
+				pq = ProviderQuota{Status: quotaStatusUnknown}
 			}
 			applyCautProviderDetail(&pq, detail)
 			info.Providers[canonicalProvider] = pq
@@ -661,7 +668,9 @@ func applyRateLimitTrackerOverlay(dir string, quotaInfo *QuotaInfo) {
 		if pq, exists := quotaInfo.Providers[key]; exists {
 			rlCopy := rlStatus
 			pq.RateLimit = &rlCopy
-			if inCooldown && pq.Status == "ok" {
+			// An active cooldown is a measured warning, whether or not a
+			// usage percentage was read.
+			if inCooldown && (pq.Status == "ok" || pq.Status == quotaStatusUnknown) {
 				pq.Status = "warning"
 			}
 			quotaInfo.Providers[key] = pq
@@ -753,9 +762,8 @@ func quotaSectionFromInfo(info QuotaInfo, measured map[string]bool) *adapters.Qu
 			CostUSD:       pq.CostUSD,
 			ResetAt:       pq.ResetAt,
 		}
-		// Without a primary rate window caut leaves the percentage at zero
-		// (even when it has other windows); that is no reading, not an idle
-		// account.
+		// Without any measured window caut leaves the percentage at zero;
+		// that is no reading, not an idle account.
 		if measured[provider] {
 			pct := pq.UsagePercent
 			account.UsagePercent = &pct
