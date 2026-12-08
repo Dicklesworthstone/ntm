@@ -6,10 +6,77 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
+	"reflect"
 	"regexp"
+	"sort"
 	"strings"
 	"testing"
 )
+
+// TestCommittedOpenAPISpecMatchesServedRouter keeps docs/openapi.json equal to
+// what `ntm openapi generate` derives from the served router. The guard in
+// scripts/guards/openapi_drift_gate.sh checks the committed file's shape without
+// a Go toolchain, so it cannot see a served struct gaining or losing a field;
+// that is how bv.ScoreBreakdown's pagerank_norm/betweenness_norm shipped with a
+// stale spec. Regenerate with scripts/gen_web_types.sh.
+func TestCommittedOpenAPISpecMatchesServedRouter(t *testing.T) {
+	root := filepath.Join("..", "..")
+	versionBytes, err := os.ReadFile(filepath.Join(root, "VERSION"))
+	if err != nil {
+		t.Fatalf("read VERSION: %v", err)
+	}
+	committedBytes, err := os.ReadFile(filepath.Join(root, "docs", "openapi.json"))
+	if err != nil {
+		t.Fatalf("read docs/openapi.json: %v", err)
+	}
+	spec, err := GenerateOpenAPISpecFromRouter(strings.TrimSpace(string(versionBytes)), DefaultOpenAPIServerURL)
+	if err != nil {
+		t.Fatalf("generate spec from served router: %v", err)
+	}
+	generatedBytes, err := json.Marshal(spec)
+	if err != nil {
+		t.Fatalf("marshal generated spec: %v", err)
+	}
+
+	var committed, generated map[string]any
+	if err := json.Unmarshal(committedBytes, &committed); err != nil {
+		t.Fatalf("parse docs/openapi.json: %v", err)
+	}
+	if err := json.Unmarshal(generatedBytes, &generated); err != nil {
+		t.Fatalf("parse generated spec: %v", err)
+	}
+	if reflect.DeepEqual(committed, generated) {
+		return
+	}
+
+	// Name what drifted, so the failure says which served types changed.
+	var drift []string
+	for _, section := range []string{"paths", "components"} {
+		committedSection, _ := committed[section].(map[string]any)
+		generatedSection, _ := generated[section].(map[string]any)
+		if section == "components" {
+			committedSection, _ = committedSection["schemas"].(map[string]any)
+			generatedSection, _ = generatedSection["schemas"].(map[string]any)
+		}
+		for name := range generatedSection {
+			if !reflect.DeepEqual(committedSection[name], generatedSection[name]) {
+				drift = append(drift, section+":"+name)
+			}
+		}
+		for name := range committedSection {
+			if _, ok := generatedSection[name]; !ok {
+				drift = append(drift, section+":"+name+" (only in docs/openapi.json)")
+			}
+		}
+	}
+	sort.Strings(drift)
+	if len(drift) == 0 {
+		drift = append(drift, "top-level fields (info, servers, tags)")
+	}
+	t.Fatalf("docs/openapi.json is stale against the served router; regenerate with scripts/gen_web_types.sh. Drifted: %s", strings.Join(drift, ", "))
+}
 
 func TestExtractPathParams(t *testing.T) {
 	t.Parallel()
