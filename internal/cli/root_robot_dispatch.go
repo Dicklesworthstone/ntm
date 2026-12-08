@@ -247,6 +247,7 @@ func dispatchRobotInspectionAndOps(cmd *cobra.Command, args []string) bool {
 			SinceCursor:  sinceCursor,
 			Session:      session,
 			Timeout:      timeout,
+			TimeoutSet:   true,
 			PollInterval: poll,
 			Condition:    robotAttentionCondition,
 			Profile:      robotProfile,
