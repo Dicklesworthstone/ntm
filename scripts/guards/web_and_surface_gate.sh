@@ -256,8 +256,10 @@ awk '
 ' "$ALLOWLIST" > "$TMP/allowed_map.txt"
 
 printf '%s\n' "$live_out" | awk 'NF' | LC_ALL=C sort -u > "$TMP/live_entries.txt"
+# FILENAME, not NR==FNR: with an empty allowlist NR==FNR also holds for every
+# live entry, which would then be swallowed and the gate pass vacuously.
 awk -F'\t' '
-  NR==FNR { bead[$1] = $2; next }
+  FILENAME == ARGV[1] { bead[$1] = $2; next }
   { b = ($1 in bead) ? bead[$1] : "-"; print $1 "\t" b }
 ' "$TMP/allowed_map.txt" "$TMP/live_entries.txt" > "$TMP/live_pairs.txt"
 

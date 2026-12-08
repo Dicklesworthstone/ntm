@@ -187,8 +187,10 @@ comm -23 <(go list ./internal/... | sort) \
 # --- join violations with the allowlist's bead column, then ratchet ---------
 # permanent-section entries are exempt from the ratchet (tool blind spots);
 # a violation with no allowlist line becomes "<entry>\t-" => NEW DEBT.
+# FILENAME, not NR==FNR, so an allowlist with no lines cannot make every
+# dead entry read as an allowlist line.
 awk -F'\t' '
-  NR==FNR {
+  FILENAME == ARGV[1] {
     if ($0 ~ /^#[[:space:]]*permanent:/) { perm=1; next }
     if ($0 ~ /^#/ || $0 ~ /^[[:space:]]*$/) { next }
     if (perm && $2 == "permanent") { skip[$1]=1; next }

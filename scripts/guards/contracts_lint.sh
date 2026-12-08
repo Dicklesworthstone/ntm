@@ -86,7 +86,9 @@ ratchet_extract_pairs "$ALLOWLIST" '(label-split|manifest-writer):' > "$pair_all
 # current violations carry no bead association; compare entry-to-entry by joining
 # the allowlist's bead ids onto matching entries.
 join_tmp="$(mktemp)"
-awk -F'\t' 'NR==FNR { bead[$1]=$2; next } { e=$1; if (e in bead) print e "\t" bead[e]; else print e "\t-" }' \
+# FILENAME, not NR==FNR: with an empty allowlist NR==FNR also holds for every
+# current violation, which would then be swallowed and the lint pass vacuously.
+awk -F'\t' 'FILENAME == ARGV[1] { bead[$1]=$2; next } { e=$1; if (e in bead) print e "\t" bead[e]; else print e "\t-" }' \
   "$pair_allow_tmp" "$cur_tmp" | sort -u > "$join_tmp"
 
 rc=0

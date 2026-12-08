@@ -99,7 +99,9 @@ hit_count="$(wc -l < "$TMP/raw_hits.txt" | tr -d ' ')"
 
 cut -f1 "$TMP/raw_hits.txt" | LC_ALL=C sort -u | awk '{print $0 "\t-"}' > "$TMP/cur.txt"
 ratchet_extract_pairs "$ALLOWLIST" '(binary|oversize):' > "$TMP/allowed.txt"
-awk -F'\t' 'NR==FNR { bead[$1]=$2; next } { e=$1; if (e in bead) print e "\t" bead[e]; else print e "\t-" }' \
+# FILENAME, not NR==FNR: with an empty allowlist NR==FNR also holds for every
+# line of cur.txt, which would then be swallowed and the gate pass vacuously.
+awk -F'\t' 'FILENAME == ARGV[1] { bead[$1]=$2; next } { e=$1; if (e in bead) print e "\t" bead[e]; else print e "\t-" }' \
   "$TMP/allowed.txt" "$TMP/cur.txt" | LC_ALL=C sort -u > "$TMP/joined.txt"
 
 if ! ratchet_compare "$ALLOWLIST" "$TMP/joined.txt" '(binary|oversize):'; then
