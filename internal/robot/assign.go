@@ -950,30 +950,71 @@ func withoutUnroutableAssignBeads(beads []bv.BeadPreview, idleAgentDetails []ass
 	return kept, unroutable
 }
 
-// sequentialAssignments implements the "simple" strategy: pair beads with
-// idle agents in order, with no strategy scoring. Confidence is the raw
-// capability score for the pairing and the reasoning says exactly that.
-// Each bead takes the first unused idle agent its routing labels allow, so
-// without routing labels bead i pairs with agent i.
-func sequentialAssignments(idleAgentDetails []assignAgentInfo, beads []bv.BeadPreview, routing assignmentstore.LabelAgentTypes) []AssignRecommend {
-	recommendations := make([]AssignRecommend, 0)
-	used := make([]bool, len(idleAgentDetails))
-	for _, bead := range beads {
-		if len(recommendations) >= len(idleAgentDetails) {
-			break // Every idle agent has a bead
-		}
-		requirement := routing.Requirement(bead.Labels)
-		chosen := -1
-		for index, candidate := range idleAgentDetails {
-			if !used[index] && requirement.Allows(tmux.AgentType(candidate.agentType)) {
-				chosen = index
-				break
+// matchRankedBeads places beads in strategy order. Prefer a free pane, then
+// try to move already selected beads to other eligible panes. A failed search
+// leaves all earlier placements intact. The result maps bead to pane index,
+// with -1 for work that could not fit.
+func matchRankedBeads(beadCount, paneCount int, allows func(bead, pane int) bool) []int {
+	chosen := make([]int, beadCount)
+	for i := range chosen {
+		chosen[i] = -1
+	}
+	owner := make([]int, paneCount)
+	for i := range owner {
+		owner[i] = -1
+	}
+
+	var place func(int, []bool) bool
+	place = func(bead int, visited []bool) bool {
+		for pane, occupant := range owner {
+			if occupant == -1 && allows(bead, pane) {
+				owner[pane], chosen[bead] = bead, pane
+				return true
 			}
 		}
+		for pane, occupant := range owner {
+			if occupant < 0 || visited[pane] || !allows(bead, pane) {
+				continue
+			}
+			visited[pane] = true
+			if place(occupant, visited) {
+				owner[pane], chosen[bead] = bead, pane
+				return true
+			}
+		}
+		return false
+	}
+
+	free := paneCount
+	visited := make([]bool, paneCount)
+	for bead := range chosen {
+		if free == 0 {
+			break
+		}
+		clear(visited)
+		if place(bead, visited) {
+			free--
+		}
+	}
+	return chosen
+}
+
+// sequentialAssignments implements the "simple" strategy: pair beads with
+// idle agents in order, moving a flexible bead only to fit more routed work.
+func sequentialAssignments(idleAgentDetails []assignAgentInfo, beads []bv.BeadPreview, routing assignmentstore.LabelAgentTypes) []AssignRecommend {
+	recommendations := make([]AssignRecommend, 0)
+	requirements := make([]assignmentstore.AgentTypeRequirement, len(beads))
+	for i, bead := range beads {
+		requirements[i] = routing.Requirement(bead.Labels)
+	}
+	placements := matchRankedBeads(len(beads), len(idleAgentDetails), func(bead, pane int) bool {
+		return requirements[bead].Allows(tmux.AgentType(idleAgentDetails[pane].agentType))
+	})
+	for i, chosen := range placements {
 		if chosen < 0 {
 			continue
 		}
-		used[chosen] = true
+		bead := beads[i]
 		agent := idleAgentDetails[chosen]
 
 		confidence := calculateConfidence(agent.agentType, bead)

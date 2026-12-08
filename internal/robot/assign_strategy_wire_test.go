@@ -447,3 +447,39 @@ func TestWithoutUnroutableAssignBeadsNamesTheRule(t *testing.T) {
 		t.Fatalf("no routing policy: kept %d of %d, unroutable %v", len(kept), len(beads), unroutable)
 	}
 }
+
+func TestRankedAssignmentReroutesWithoutDroppingEarlierBeads(t *testing.T) {
+	agents, _, idle := strategyFixture()
+	routing := assignmentstore.NewLabelAgentTypes(map[string][]string{
+		"ab": {"claude", "codex"},
+		"bc": {"codex", "gemini"},
+		"a":  {"claude"},
+	})
+	beads := []bv.BeadPreview{
+		{ID: "first", Labels: []string{"ab"}},
+		{ID: "second", Labels: []string{"bc"}},
+		{ID: "third", Labels: []string{"a"}},
+		{ID: "fourth", Labels: []string{"a"}},
+	}
+	want := map[string]string{"first": "%2", "second": "%3", "third": "%1"}
+	if got := pairingOf(planAssignments(agents, beads, "simple", idle, false, routing)); !reflect.DeepEqual(got, want) {
+		t.Fatalf("simple assignment = %v, want %v", got, want)
+	}
+
+	var panes []bulkPane
+	for i, ag := range agents {
+		panes = append(panes, bulkPane{Ref: tmux.PaneRef{ID: ag.paneID, PaneIndex: i}, AgentType: ag.agentType})
+	}
+	var work []bulkBead
+	for _, bead := range beads {
+		work = append(work, bulkBead{ID: bead.ID, RequiredAgentTypes: routing.Requirement(bead.Labels)})
+	}
+	plan := allocateBulkAssignBeads(panes, work)
+	got := make(map[string]string)
+	for _, item := range plan.Assignments {
+		got[item.Bead] = item.PaneID
+	}
+	if !reflect.DeepEqual(got, want) || len(plan.UnassignedPanes) != 0 || !reflect.DeepEqual(plan.UnassignedBeads, []string{"fourth"}) {
+		t.Fatalf("bulk placement: assignments %v, unassigned beads %v, unassigned panes %v", got, plan.UnassignedBeads, plan.UnassignedPanes)
+	}
+}
