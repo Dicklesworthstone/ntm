@@ -748,9 +748,11 @@ func TestGetEnsembleStopKillsOnlyTheObservedSession(t *testing.T) {
 			}
 			// The child's private server, restarted without a user tmux.conf
 			// so the first session is $0 with pane %0.
-			_ = exec.Command(realTmux, "kill-server").Run()
-			t.Cleanup(func() { _ = exec.Command(realTmux, "kill-server").Run() })
+			testutil.KillTmuxServerAndWait(t, realTmux)
 			run("-f", "/dev/null", "new-session", "-d", "-s", session, "/bin/sleep", "600")
+			// The stop may kill the last session; the server must not exit
+			// under the child's final kill-server.
+			run("set-option", "-s", "exit-empty", "off")
 			run("select-pane", "-t", "="+session+":", "-T", session+"__cc_1")
 			const identityFormat = "#{session_id} #{pane_id}"
 			observedIdentity := run("display-message", "-p", "-t", "="+session+":", identityFormat)
@@ -776,11 +778,12 @@ func TestGetEnsembleStopKillsOnlyTheObservedSession(t *testing.T) {
 			case "replace":
 				hook += fmt.Sprintf("%s rename-session -t %s %s\n", bin, q("="+session), q(session+"-renamed"))
 			case "restart":
-				hook += fmt.Sprintf("%s kill-server\nwhile %s list-sessions >/dev/null 2>&1; do sleep 0.05; done\n", bin, bin)
+				hook += fmt.Sprintf("%s kill-server\nset -- %s\nuntil %s; do sleep 0.05; done\n", bin, bin, testutil.TmuxServerGoneShell)
 			}
 			if tc.change != "" {
 				trigger = "kill-session"
 				hook += fmt.Sprintf("%s -f /dev/null new-session -d -s %s /bin/sleep 600\n", bin, q(session))
+				hook += fmt.Sprintf("%s set-option -s exit-empty off\n", bin)
 				hook += fmt.Sprintf("%s display-message -p -t %s '#{pane_pid}' > %s\n", bin, q("="+session+":"), q(pidFile))
 			}
 			race := testutil.NewTmuxRace(t, dir, realTmux, trigger, 1, hook)

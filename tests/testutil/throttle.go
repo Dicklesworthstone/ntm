@@ -352,6 +352,27 @@ func (r TmuxRace) CallLog(t *testing.T) string {
 	return string(data)
 }
 
+// TmuxServerGoneShell is a /bin/sh condition that is true once the tmux
+// server behind the binary in $1 has fully exited. A server that is still
+// shutting down answers "server exited unexpectedly", which a following
+// command (or a cleanup kill-server) would trip over.
+const TmuxServerGoneShell = `"$1" list-sessions 2>&1 | grep -qE 'no server running|error connecting to'`
+
+// KillTmuxServerAndWait stops the tmux server behind realTmux and waits until
+// it has fully exited, so the next command starts a fresh server instead of
+// racing the old one's shutdown. Use it only on a test-private server.
+func KillTmuxServerAndWait(t *testing.T, realTmux string) {
+	t.Helper()
+	_ = exec.Command(realTmux, "kill-server").Run()
+	deadline := time.Now().Add(10 * time.Second)
+	for exec.Command("/bin/sh", "-c", TmuxServerGoneShell, "sh", realTmux).Run() != nil {
+		if time.Now().After(deadline) {
+			t.Fatalf("tmux server behind %s did not exit", realTmux)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 // DefaultStaleTmuxReapAge is the minimum age a leaked tmux socket root must
 // reach before ReapStaleTmuxTestServers will touch it. It is deliberately far
 // longer than any single suite: leaks accumulate over days, so a generous floor

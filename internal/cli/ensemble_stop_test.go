@@ -225,7 +225,7 @@ func newLiveEnsembleStop(t *testing.T, session string) *liveEnsembleStop {
 	e := &liveEnsembleStop{session: session, realTmux: tmux.BinaryPath(), exe: exe, dir: t.TempDir()}
 	// The child's private server is restarted without any user tmux.conf, so
 	// the first session gets session ID $0 and pane ID %0 deterministically.
-	_ = exec.Command(e.realTmux, "kill-server").Run()
+	testutil.KillTmuxServerAndWait(t, e.realTmux)
 	t.Cleanup(func() { _ = exec.Command(e.realTmux, "kill-session", "-t", "="+session).Run() })
 	return e
 }
@@ -254,6 +254,8 @@ func (e *liveEnsembleStop) panePID(t *testing.T, session string) string {
 func (e *liveEnsembleStop) startAgent(t *testing.T, session, interruptLog, transcript string) {
 	t.Helper()
 	e.tmux(t, "-f", "/dev/null", "new-session", "-d", "-s", session, "-x", "160", "-y", "50", e.exe, ensembleStopPaneFixtureArg, interruptLog, transcript)
+	// Killing the last session must not race the child's final kill-server.
+	e.tmux(t, "set-option", "-s", "exit-empty", "off")
 	if session != e.session {
 		t.Cleanup(func() { _ = exec.Command(e.realTmux, "kill-session", "-t", "="+session).Run() })
 	}
@@ -317,12 +319,13 @@ func (e *liveEnsembleStop) replaceHook(restartServer bool, interruptLog, pidFile
 	var b strings.Builder
 	b.WriteString("set -eu\n")
 	if restartServer {
-		fmt.Fprintf(&b, "%s kill-server\nwhile %s list-sessions >/dev/null 2>&1; do sleep 0.05; done\n", bin, bin)
+		fmt.Fprintf(&b, "%s kill-server\nset -- %s\nuntil %s; do sleep 0.05; done\n", bin, bin, testutil.TmuxServerGoneShell)
 	} else {
 		fmt.Fprintf(&b, "%s rename-session -t %s %s\n", bin, q("="+e.session), q(e.session+"-renamed"))
 	}
 	fmt.Fprintf(&b, "%s -f /dev/null new-session -d -s %s -x 160 -y 50 %s %s %s %s\n",
 		bin, q(e.session), q(e.exe), q(ensembleStopPaneFixtureArg), q(interruptLog), q(ensembleStopReplacementWork))
+	fmt.Fprintf(&b, "%s set-option -s exit-empty off\n", bin)
 	fmt.Fprintf(&b, "%s select-pane -t %s -T %s\n", bin, target, q(e.session+"__cc_1"))
 	fmt.Fprintf(&b, "%s set-option -p -t %s %s cc\n", bin, target, tmux.PaneAgentTypeOption)
 	fmt.Fprintf(&b, "i=0\nuntil %s capture-pane -p -t %s | grep -q %s; do\n  i=$((i+1)); [ \"$i\" -lt 200 ] || exit 1; sleep 0.05\ndone\n",
