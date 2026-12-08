@@ -3269,7 +3269,7 @@ func killResidentFixture(t *testing.T) string {
 printf '%s\n' "$*" >> "$NTM_KILL_TEST_LOG"
 case "$1" in
   list-sessions) echo 'shutdown-target_NTM_SEP_1_NTM_SEP_0_NTM_SEP_today' ;;
-  list-panes) echo '%91_NTM_SEP_1_NTM_SEP_shutdown-target__cc_1[work]_NTM_SEP_claude_NTM_SEP_80_NTM_SEP_24_NTM_SEP_1_NTM_SEP_0_NTM_SEP_0_NTM_SEP_cc_NTM_SEP__NTM_SEP__NTM_SEP_0' ;;
+  list-panes) echo '%91_NTM_SEP_1_NTM_SEP_shutdown-target__cc_1[work]_NTM_SEP_claude_NTM_SEP_80_NTM_SEP_24_NTM_SEP_1_NTM_SEP_2147483647_NTM_SEP_0_NTM_SEP_cc_NTM_SEP__NTM_SEP__NTM_SEP_0' ;;
   display-message)
     case "$*" in
       *'#{session_id}_NTM_SEP_#{pid}'*) echo '$0_NTM_SEP_91_NTM_SEP_100_NTM_SEP_/private/tmux' ;;
@@ -3441,10 +3441,47 @@ func TestKillTaggedPanesKeepsResidentRunning(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !strings.Contains(string(calls), "kill-pane -t %91") || strings.Contains(string(calls), "kill-session") {
+			if !strings.Contains(string(calls), "kill-pane -t '%91'") || strings.Contains(string(calls), "kill-session") {
 				t.Fatalf("partial kill did not keep the session: %s", calls)
 			}
 		})
+	}
+}
+
+func TestKillTagChangeBeforeQueuedMutationPreservesAgent(t *testing.T) {
+	if runIsolatedCLITestPrivateTmux(t) {
+		return
+	}
+	e := newLiveEnsembleStop(t, "kill-tagged")
+	e.startAgent(t, e.session, filepath.Join(e.dir, "agent.log"), ensembleStopOriginalWork)
+	target := "=" + e.session + ":"
+	// The title is untrusted pane output. Its punctuation and literal tmux
+	// expansion must remain data both in the comparison and in command argv.
+	title := e.session + `__cc_1[work,#{pane_id};'quoted'"title"]`
+	setTaggedTitle := func() {
+		e.tmux(t, "select-pane", "-t", target, "-T", title)
+		// Some tmux versions expand -T as a format themselves.
+		if got := e.tmux(t, "display-message", "-p", "-t", target, "#{pane_title}"); got != title {
+			e.tmux(t, "select-pane", "-t", target, "-T", strings.ReplaceAll(title, "#", "##"))
+		}
+		if got := e.tmux(t, "display-message", "-p", "-t", target, "#{pane_title}"); got != title {
+			t.Fatalf("fixture title = %q, want literal %q", got, title)
+		}
+	}
+	setTaggedTitle()
+	pid := e.panePID(t, e.session)
+	q := tmux.ShellQuote
+	e.raceAt(t, "kill-pane", 1, q(e.realTmux)+" select-pane -t "+q(target)+" -T "+q(e.session+"__cc_1[other]"))
+
+	_, err := buildKillResponse(t.Context(), e.session, true, []string{"work"}, true, false)
+	if !errors.Is(err, tmux.ErrPaneIdentityChanged) || !e.exists(e.session) || e.panePID(t, e.session) != pid {
+		t.Fatalf("kill after tag change: err=%v, calls:\n%s", err, e.race.CallLog(t))
+	}
+	// The surviving pane can still be killed when its literal title matches.
+	setTaggedTitle()
+	response, err := buildKillResponse(t.Context(), e.session, true, []string{"work"}, true, false)
+	if err != nil || response == nil || !response.Killed || e.exists(e.session) {
+		t.Fatalf("kill with matching tags: receipt=%+v err=%v, calls:\n%s", response, err, e.race.CallLog(t))
 	}
 }
 

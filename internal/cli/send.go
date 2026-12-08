@@ -3371,18 +3371,16 @@ func runKillProject(ctx context.Context, w io.Writer, project string, force bool
 		return fmt.Errorf("no sessions found for project %q", project)
 	}
 
-	// Pin every whole-session target before showing the batch confirmation.
+	// Pin every target before showing the batch confirmation.
 	// A later target may be replaced while an earlier one's hooks run.
 	lifetimes := make(map[string]tmux.SessionLifetime)
 	var names []string
 	for _, s := range targets {
-		if len(tags) == 0 {
-			observed, err := tmux.DefaultClient.ObserveSessionLifetimeContext(ctx, s.Name)
-			if err != nil {
-				return fmt.Errorf("observe project session %q: %w", s.Name, err)
-			}
-			lifetimes[s.Name] = observed
+		observed, err := tmux.DefaultClient.ObserveSessionLifetimeContext(ctx, s.Name)
+		if err != nil {
+			return fmt.Errorf("observe project session %q: %w", s.Name, err)
 		}
+		lifetimes[s.Name] = observed
 		names = append(names, s.Name)
 	}
 
@@ -3397,10 +3395,7 @@ func runKillProject(ctx context.Context, w io.Writer, project string, force bool
 
 	var killErrors []string
 	for _, s := range targets {
-		killCtx := ctx
-		if observed, ok := lifetimes[s.Name]; ok {
-			killCtx = tmux.WithObservedSessionLifetime(ctx, observed)
-		}
+		killCtx := tmux.WithObservedSessionLifetime(ctx, lifetimes[s.Name])
 		if err := runKill(killCtx, w, s.Name, true, tags, noHooks, summarize); err != nil {
 			killErrors = append(killErrors, fmt.Sprintf("%s: %v", s.Name, err))
 		}
@@ -3474,12 +3469,9 @@ type killOutcome struct {
 func executeKill(ctx context.Context, req killRequest) (outcome killOutcome, err error) {
 	session, force, tags, summarize := req.session, req.force, req.tags, req.summarize
 	client := tmux.DefaultClient
-	var observed tmux.SessionLifetime
-	if len(tags) == 0 {
-		observed, err = client.ObserveSessionLifetimeContext(ctx, session)
-		if err != nil {
-			return outcome, fmt.Errorf("observe session before kill: %w", err)
-		}
+	observed, err := client.ObserveSessionLifetimeContext(ctx, session)
+	if err != nil {
+		return outcome, fmt.Errorf("observe session before kill: %w", err)
 	}
 	notify := req.notify
 	if notify == nil {
@@ -3590,7 +3582,7 @@ func executeKill(ctx context.Context, req killRequest) (outcome killOutcome, err
 
 	// If tags are provided, kill specific panes
 	if len(tags) > 0 {
-		panes, err := tmux.GetPanes(session)
+		panes, err := client.ListSessionLifetimePanesContext(ctx, observed)
 		if err != nil {
 			return outcome, err
 		}
@@ -3618,9 +3610,12 @@ func executeKill(ctx context.Context, req killRequest) (outcome killOutcome, err
 		}
 
 		for _, p := range toKill {
-			if err := tmux.KillPane(p.ID); err != nil {
+			if err := client.KillTaggedPaneIfCurrentContext(ctx, observed, p); err != nil {
 				return outcome, fmt.Errorf("killing pane %s: %w", p.ID, err)
 			}
+			outcome.killed = true
+			outcome.killedPanes++
+			addTimelineStopMarkers(session, []tmux.Pane{p})
 			// Tell a resident monitor this was deliberate, not a crash (#398).
 			if err := resilience.RecordPaneRemovalContext(ctx, session, p.ID); err != nil {
 				slog.Warn("kill: could not record the removal for the session monitor",
@@ -3640,9 +3635,6 @@ func executeKill(ctx context.Context, req killRequest) (outcome killOutcome, err
 				},
 			))
 		}
-		addTimelineStopMarkers(session, toKill)
-		outcome.killed = true
-		outcome.killedPanes = len(toKill)
 		outcome.message = fmt.Sprintf("Killed %d pane(s) matching tags", len(toKill))
 	} else {
 		if req.confirm != nil {
