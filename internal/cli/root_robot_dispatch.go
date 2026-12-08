@@ -1420,6 +1420,11 @@ func dispatchRobotInspectionAndOps(cmd *cobra.Command, args []string) bool {
 		}
 		if cfg != nil {
 			opts.Encryption = &cfg.Encryption
+			// The operator's [redaction] rules (extra_patterns, allowlist,
+			// disabled_categories) apply here exactly as they do for
+			// `ntm support-bundle` and the serve export; --bundle-redact
+			// still selects the mode.
+			opts.RedactionConfig = buildBundleRedactionConfig(cfg)
 		}
 		if err := robot.PrintSupportBundle(opts); err != nil {
 			recordRobotProcessExit(err)

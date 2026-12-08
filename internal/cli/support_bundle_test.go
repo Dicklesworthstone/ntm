@@ -6,7 +6,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -377,5 +379,97 @@ func TestSupportBundleVerifyDetectsTamperedArchive(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "bundle verification failed") {
 		t.Fatalf("runSupportBundle(--verify tampered) error = %v, want verification failure", err)
+	}
+}
+
+// bd-tz651: `ntm --robot-support-bundle` must apply the operator's [redaction]
+// rules, as `ntm support-bundle` and the serve endpoint do. This runs the real
+// robot dispatch in a subprocess with only a config file: a custom
+// extra_patterns category the built-in detectors do not know, and a bundled
+// file (~/.ntm/palettes.yaml, collected verbatim) carrying a matching token.
+func TestRobotSupportBundleAppliesConfiguredRedactionPatterns(t *testing.T) {
+	t.Parallel()
+	const ticketRef = "ZZTOK-48151623" // synthetic; matches only the custom INTERNAL_TICKET pattern
+	root := t.TempDir()
+	homeDir := filepath.Join(root, "home")
+	configHome := filepath.Join(root, "config")
+	dataHome := filepath.Join(root, "data")
+	emptyBin := filepath.Join(root, "bin")
+	for _, dir := range []string{filepath.Join(homeDir, ".ntm"), filepath.Join(configHome, "ntm"), dataHome, emptyBin} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	configTOML := "[redaction.extra_patterns]\nINTERNAL_TICKET = [\"ZZTOK-[0-9]{8}\"]\n"
+	if err := os.WriteFile(filepath.Join(configHome, "ntm", "config.toml"), []byte(configTOML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(homeDir, ".ntm", "palettes.yaml"), []byte("accent: "+ticketRef+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	bundlePath := filepath.Join(root, "bundle.zip")
+	rawArgs, err := json.Marshal([]string{"--robot-support-bundle", "--bundle-output=" + bundlePath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestRobotProcessContractHelper$")
+	cmd.Dir = root
+	cmd.Env = envWithOverrides(os.Environ(),
+		"HOME="+homeDir,
+		"XDG_CONFIG_HOME="+configHome,
+		"XDG_DATA_HOME="+dataHome,
+		"PATH="+emptyBin,
+		"NTM_NO_COLOR=1",
+		"NTM_CONFIG=",
+		"NTM_ROBOT_FORMAT=json",
+		"NTM_OUTPUT_FORMAT=",
+		"TOON_DEFAULT_FORMAT=",
+		"NTM_ROBOT_VERBOSITY=",
+		"NTM_ROBOT_CONTRACT_ARGS="+string(rawArgs),
+	)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("robot support bundle: %v\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
+	}
+	var out struct {
+		Success          bool   `json:"success"`
+		Path             string `json:"path"`
+		RedactionSummary *struct {
+			Mode           string         `json:"mode"`
+			CategoryCounts map[string]int `json:"category_counts"`
+		} `json:"redaction_summary"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &out); err != nil || !out.Success || out.Path != bundlePath {
+		t.Fatalf("robot support bundle output = %s (decode err %v)", stdout.String(), err)
+	}
+
+	archive, err := zip.OpenReader(bundlePath)
+	if err != nil {
+		t.Fatalf("open bundle: %v", err)
+	}
+	defer archive.Close()
+	collected := false
+	for _, entry := range archive.File {
+		reader, err := entry.Open()
+		if err != nil {
+			t.Fatalf("open %s: %v", entry.Name, err)
+		}
+		content, err := io.ReadAll(reader)
+		_ = reader.Close()
+		if err != nil {
+			t.Fatalf("read %s: %v", entry.Name, err)
+		}
+		if strings.Contains(string(content), ticketRef) {
+			t.Errorf("bundle entry %s carries the custom-pattern match in clear:\n%s", entry.Name, content)
+		}
+		collected = collected || entry.Name == "config/palettes.yaml"
+	}
+	if !collected {
+		t.Fatal("fixture premise: the bundle did not collect ~/.ntm/palettes.yaml")
+	}
+	if out.RedactionSummary == nil || out.RedactionSummary.Mode != "redact" || out.RedactionSummary.CategoryCounts["INTERNAL_TICKET"] == 0 {
+		t.Fatalf("redaction summary = %+v, want the custom INTERNAL_TICKET category counted in redact mode", out.RedactionSummary)
 	}
 }
