@@ -1448,6 +1448,11 @@ type Rotator struct {
 	// leaves this nil and uses the shared process-safe lifecycle coordinator.
 	lifecycle *rotation.LifecycleCoordinator
 
+	// Facts the persisted history record needs that a rotation does not
+	// observe itself (see RotatorConfig).
+	sourcePersona   string
+	priorCompaction *CompactionResult
+
 	// History of rotations for audit
 	history []RotationEvent
 
@@ -2209,6 +2214,12 @@ type RotatorConfig struct {
 	Summary   *SummaryGenerator
 	Spawner   PaneSpawner
 	Config    config.ContextRotationConfig
+	// SourcePersona is the persona recorded in the source pane's launch
+	// specification, stamped on rotation history as its profile.
+	SourcePersona string
+	// PriorCompaction is a compaction the caller already ran before asking
+	// for this rotation; the rotation's history record reports it.
+	PriorCompaction *CompactionResult
 }
 
 // NewRotator creates a new Rotator with the given configuration.
@@ -2223,14 +2234,16 @@ func NewRotator(cfg RotatorConfig) *Rotator {
 	}
 
 	return &Rotator{
-		monitor:    cfg.Monitor,
-		compactor:  cfg.Compactor,
-		summary:    cfg.Summary,
-		spawner:    cfg.Spawner,
-		config:     cfg.Config,
-		history:    make([]RotationEvent, 0),
-		pending:    make(map[string]*PendingRotation),
-		confirming: make(map[string]bool),
+		monitor:         cfg.Monitor,
+		compactor:       cfg.Compactor,
+		summary:         cfg.Summary,
+		spawner:         cfg.Spawner,
+		config:          cfg.Config,
+		sourcePersona:   strings.TrimSpace(cfg.SourcePersona),
+		priorCompaction: cfg.PriorCompaction,
+		history:         make([]RotationEvent, 0),
+		pending:         make(map[string]*PendingRotation),
+		confirming:      make(map[string]bool),
 	}
 }
 
@@ -2306,6 +2319,8 @@ func (r *Rotator) rotateAgentContext(ctx stdcontext.Context, session, agentID, w
 		return result
 	}
 	contextUsage := 0.0
+	// The compaction attempt (if any) this rotation's history record reports.
+	compaction := r.priorCompaction
 	defer func() {
 		data := alerts.RotationAlertData{
 			AgentID:       result.OldAgentID,
@@ -2334,7 +2349,7 @@ func (r *Rotator) rotateAgentContext(ctx stdcontext.Context, session, agentID, w
 		result.State = RotationStateFailed
 		result.Error = "agent not found in monitor"
 		result.Duration = time.Since(startTime)
-		recordRotationToHistory(result, session, deriveAgentTypeFromID(agentID), 0)
+		r.recordRotationToHistory(result, session, deriveAgentTypeFromID(agentID), 0, compaction)
 		return result
 	}
 	if est := r.monitor.GetEstimate(agentID); est != nil {
@@ -2360,7 +2375,7 @@ func (r *Rotator) rotateAgentContext(ctx stdcontext.Context, session, agentID, w
 		if state.Estimate != nil {
 			contextBefore = state.Estimate.UsagePercent
 		}
-		recordRotationToHistory(result, session, deriveAgentTypeFromID(agentID), contextBefore)
+		r.recordRotationToHistory(result, session, deriveAgentTypeFromID(agentID), contextBefore, compaction)
 		return result
 	}
 
@@ -2374,7 +2389,7 @@ func (r *Rotator) rotateAgentContext(ctx stdcontext.Context, session, agentID, w
 		if state.Estimate != nil {
 			contextBefore = state.Estimate.UsagePercent
 		}
-		recordRotationToHistory(result, session, deriveAgentTypeFromID(agentID), contextBefore)
+		r.recordRotationToHistory(result, session, deriveAgentTypeFromID(agentID), contextBefore, compaction)
 		return result
 	}
 	oldPane := &oldPaneValue
@@ -2390,7 +2405,7 @@ func (r *Rotator) rotateAgentContext(ctx stdcontext.Context, session, agentID, w
 		result.State = RotationStateFailed
 		result.Error = "original agent is not a live agent process; refusing to type a summary request"
 		result.Duration = time.Since(startTime)
-		recordRotationToHistory(result, session, agentTypeLong(string(oldPane.Type)), contextUsage)
+		r.recordRotationToHistory(result, session, agentTypeLong(string(oldPane.Type)), contextUsage, compaction)
 		return result
 	}
 	if err := validateAutomatedRotation(oldPane.Type); err != nil {
@@ -2402,7 +2417,7 @@ func (r *Rotator) rotateAgentContext(ctx stdcontext.Context, session, agentID, w
 		if state.Estimate != nil {
 			contextBefore = state.Estimate.UsagePercent
 		}
-		recordRotationToHistory(result, session, agentTypeLong(string(oldPane.Type)), contextBefore)
+		r.recordRotationToHistory(result, session, agentTypeLong(string(oldPane.Type)), contextBefore, compaction)
 		return result
 	}
 
@@ -2442,6 +2457,9 @@ func (r *Rotator) rotateAgentContext(ctx stdcontext.Context, session, agentID, w
 	// Try compaction first if configured
 	if r.config.TryCompactFirst && r.compactor != nil {
 		compactResult := r.tryCompactionContext(ctx, session, agentID, oldPane.ID, oldPane.Type)
+		if compactResult != nil {
+			compaction = compactResult
+		}
 		if compactResult != nil && compactResult.Success {
 			// Check if we're now below threshold
 			if compactResult.UsageAfter < r.config.RotateThreshold*100 {
@@ -2450,6 +2468,7 @@ func (r *Rotator) rotateAgentContext(ctx stdcontext.Context, session, agentID, w
 				result.State = RotationStateAborted
 				result.Error = "compaction succeeded, rotation not needed"
 				result.Duration = time.Since(startTime)
+				r.recordAvertedRotation(startTime, session, agentID, agentTypeLong(string(oldPane.Type)), m, contextUsage, compactResult)
 				return result
 			}
 		}
@@ -2527,7 +2546,7 @@ func (r *Rotator) rotateAgentContext(ctx stdcontext.Context, session, agentID, w
 		if state.Estimate != nil {
 			contextBefore = state.Estimate.UsagePercent
 		}
-		recordRotationToHistory(result, session, agentTypeLong(string(oldPane.Type)), contextBefore)
+		r.recordRotationToHistory(result, session, agentTypeLong(string(oldPane.Type)), contextBefore, compaction)
 		return result
 	}
 
@@ -2540,7 +2559,7 @@ func (r *Rotator) rotateAgentContext(ctx stdcontext.Context, session, agentID, w
 			result.State = RotationStateFailed
 			result.Error = fmt.Sprintf("waiting for handoff summary; original agent preserved: %v", err)
 			result.Duration = time.Since(startTime)
-			recordRotationToHistory(result, session, agentTypeName, contextUsage)
+			r.recordRotationToHistory(result, session, agentTypeName, contextUsage, compaction)
 			return result
 		}
 	} else {
@@ -2550,7 +2569,7 @@ func (r *Rotator) rotateAgentContext(ctx stdcontext.Context, session, agentID, w
 			result.State = RotationStateFailed
 			result.Error = fmt.Sprintf("waiting for handoff summary; original agent preserved: %v", err)
 			result.Duration = time.Since(startTime)
-			recordRotationToHistory(result, session, agentTypeName, contextUsage)
+			r.recordRotationToHistory(result, session, agentTypeName, contextUsage, compaction)
 			return result
 		}
 		summaryText, captureErr := tmux.CapturePaneOutputContext(ctx, oldPane.ID, 100)
@@ -2607,7 +2626,7 @@ func (r *Rotator) rotateAgentContext(ctx stdcontext.Context, session, agentID, w
 		if state.Estimate != nil {
 			contextBefore = state.Estimate.UsagePercent
 		}
-		recordRotationToHistory(result, session, agentType, contextBefore)
+		r.recordRotationToHistory(result, session, agentType, contextBefore, compaction)
 		return result
 	}
 	result.NewAgentID = tmux.FormatPaneName(session, agentTypeShort(agentType), newIndex, oldPane.Variant)
@@ -2652,7 +2671,7 @@ func (r *Rotator) rotateAgentContext(ctx stdcontext.Context, session, agentID, w
 				result.Error += "; handoff outcome is uncertain, replacement pane preserved"
 			}
 			result.Duration = time.Since(startTime)
-			recordRotationToHistory(result, session, agentType, contextUsage)
+			r.recordRotationToHistory(result, session, agentType, contextUsage, compaction)
 			return result
 		}
 	}
@@ -2722,14 +2741,15 @@ func (r *Rotator) rotateAgentContext(ctx stdcontext.Context, session, agentID, w
 	result.Duration = time.Since(startTime)
 
 	// Record to persistent history (for audit log)
-	recordRotationToHistory(result, session, agentType, contextBefore)
+	r.recordRotationToHistory(result, session, agentType, contextBefore, compaction)
 
 	return result
 }
 
 // recordRotationToHistory persists a rotation result to the audit log.
+// compaction is the attempt made before this rotation (nil when none ran).
 // This is best-effort; history write failures don't affect the rotation result.
-func recordRotationToHistory(result RotationResult, session, agentType string, contextBefore float64) {
+func (r *Rotator) recordRotationToHistory(result RotationResult, session, agentType string, contextBefore float64, compaction *CompactionResult) {
 	historyRecord := &RotationRecord{
 		ID:               newRecordID(),
 		Timestamp:        result.Timestamp,
@@ -2738,6 +2758,7 @@ func recordRotationToHistory(result RotationResult, session, agentType string, c
 		NewAgentID:       result.NewAgentID,
 		NewPaneID:        result.NewPaneID,
 		AgentType:        agentType,
+		Profile:          r.sourcePersona,
 		ContextBefore:    contextBefore,
 		EstimationMethod: "token_count",
 		Method:           result.Method,
@@ -2746,12 +2767,26 @@ func recordRotationToHistory(result RotationResult, session, agentType string, c
 		ContextAfter:     0,
 		DurationMs:       result.Duration.Milliseconds(),
 	}
+	if compaction != nil {
+		historyRecord.CompactionTried = true
+		historyRecord.CompactionResult = compactionOutcome(compaction)
+		historyRecord.CompactionMethod = string(compaction.Method)
+	}
 	if !result.Success {
 		historyRecord.FailureReason = result.Error
 	}
 	// Best-effort persist - don't fail rotation if history write fails
 	if err := RecordRotation(historyRecord); err != nil {
 		slog.Warn("failed to persist rotation history", "agent", result.OldAgentID, "error", err)
+	}
+}
+
+// recordAvertedRotation persists a rotation request that compaction resolved
+// without replacing the agent. Best-effort, like every rotation history write.
+func (r *Rotator) recordAvertedRotation(started time.Time, session, agentID, agentType string, method RotationMethod, contextBefore float64, compaction *CompactionResult) {
+	record := NewAvertedRotationRecord(started, session, agentID, agentType, r.sourcePersona, method, contextBefore, compaction)
+	if err := RecordRotation(record); err != nil {
+		slog.Warn("failed to persist averted rotation history", "agent", agentID, "error", err)
 	}
 }
 
@@ -3361,6 +3396,8 @@ func confirmStoredRotation(ctx stdcontext.Context, agentID string, action Confir
 		return result
 	} else if spec != nil {
 		model = spec.Model
+		// The persona the source was launched with is its rotation profile.
+		rotCfg.SourcePersona = spec.Persona
 	}
 	if monitor.GetState(agentID) == nil {
 		monitor.RegisterAgent(agentID, observed.ID, model)
@@ -3495,6 +3532,8 @@ func (r *Rotator) ConfirmRotationContext(ctx stdcontext.Context, agentID string,
 			result.Success = true
 			result.State = RotationStateAborted
 			result.Error = "compaction succeeded, rotation not needed"
+			// A pending request is a threshold rotation; compaction resolved it.
+			r.recordAvertedRotation(result.Timestamp, pendingCopy.SessionName, agentID, agentTypeLong(string(agentType)), RotationThresholdExceeded, pendingCopy.ContextPercent, compactResult)
 		} else {
 			result.State = RotationStateFailed
 			result.Error = "compaction failed"

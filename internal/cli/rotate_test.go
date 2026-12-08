@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -88,6 +89,14 @@ func TestContextConfirmCommandExecutesPersistedChoice(t *testing.T) {
 			}
 			t.Setenv("NTM_TMUX_BINARY", stub)
 			transcript = filepath.Join(root, ".claude", "projects", ctxmon.MungeProjectPath(workDir), "agent.jsonl")
+			if mode == "compact" {
+				// The source pane was launched with a persona, recorded the
+				// way spawn records it: the pane-bound launch specification.
+				t.Setenv("NTM_CONFIRM_LAUNCH_RECORD", encodeConfirmLaunchRecord(t, "%1", tmux.AgentLaunchSpec{
+					Version: tmux.AgentLaunchSpecVersion, AgentType: tmux.AgentClaude, Command: "claude",
+					Model: "claude-opus-4", Persona: confirmCompactPersona,
+				}))
+			}
 		}
 		if err := os.MkdirAll(filepath.Dir(transcript), 0700); err != nil {
 			t.Fatal(err)
@@ -358,6 +367,9 @@ func TestContextConfirmCommandExecutesPersistedChoice(t *testing.T) {
 			after, _ := os.ReadFile(filepath.Join(root, "commands"))
 			if replayErr != nil || !replayed.Success || len(after) != before {
 				t.Fatalf("repeated confirmation executed again: %+v, %v\n%s", replayed, replayErr, after)
+			}
+			if mode == "compact" {
+				assertCompactionAvertedInStats(t, session, pending.AgentID, confirmCompactPersona)
 			}
 		} else {
 			if stored == nil {
@@ -1005,6 +1017,90 @@ func TestContextConfirmTranscriptAgentProcess(t *testing.T) {
 	time.Sleep(time.Minute)
 }
 
+// confirmCompactPersona is the persona the "compact" fixture's source pane was
+// launched with.
+const confirmCompactPersona = "architect"
+
+// encodeConfirmLaunchRecord produces the @ntm_agent_launch option value
+// tmux.SetPaneLaunchSpecContext stores: a pane-bound record, JSON then base64.
+func encodeConfirmLaunchRecord(t *testing.T, paneID string, spec tmux.AgentLaunchSpec) string {
+	t.Helper()
+	if err := spec.Validate(spec.AgentType); err != nil {
+		t.Fatalf("fixture launch spec is invalid: %v", err)
+	}
+	data, err := json.Marshal(struct {
+		PaneID string               `json:"pane_id"`
+		Spec   tmux.AgentLaunchSpec `json:"spec"`
+	}{PaneID: paneID, Spec: spec})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return base64.StdEncoding.EncodeToString(data)
+}
+
+// assertCompactionAvertedInStats checks bd-z92f0 after a real
+// `rotate context confirm --action=compact` whose compaction resolved the
+// request: the averted rotation is recorded once, with its compaction and the
+// source persona, and `rotate context stats` reports it in the compaction and
+// by-profile sections (JSON and text).
+func assertCompactionAvertedInStats(t *testing.T, session, agentID, persona string) {
+	t.Helper()
+	records, err := ctxmon.DefaultRotationHistoryStore.ReadAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(records) != 1 {
+		t.Fatalf("averted rotation produced %d history records (replay must not add one), want 1: %+v", len(records), records)
+	}
+	rec := records[0]
+	if !rec.Averted || !rec.Success || !rec.CompactionTried || rec.CompactionResult != "success" ||
+		rec.CompactionMethod != string(ctxmon.CompactionBuiltin) || rec.Profile != persona ||
+		rec.SessionName != session || rec.AgentID != agentID || rec.AgentType != "claude" ||
+		rec.Method != ctxmon.RotationThresholdExceeded || rec.NewPaneID != "" {
+		t.Fatalf("averted rotation record = %+v", rec)
+	}
+	if rec.ContextAfter <= 0 || rec.ContextAfter >= rec.ContextBefore {
+		t.Fatalf("averted rotation did not record measured compaction usage: before=%.1f after=%.1f", rec.ContextBefore, rec.ContextAfter)
+	}
+
+	oldJSON := jsonOutput
+	defer func() { jsonOutput = oldJSON }()
+	jsonOutput = true
+	raw, err := captureStdout(t, runContextRotationStats)
+	if err != nil {
+		t.Fatalf("rotate context stats --json: %v", err)
+	}
+	var stats ctxmon.RotationStats
+	if err := json.Unmarshal([]byte(raw), &stats); err != nil {
+		t.Fatalf("stats JSON %q: %v", raw, err)
+	}
+	if stats.TotalRotations != 0 || stats.SuccessCount != 0 || stats.AvertedRotations != 1 ||
+		stats.CompactionAttempts != 1 || stats.CompactionSuccesses != 1 ||
+		stats.RotationsByProfile[persona] != 1 || stats.RotationsByAgentType["claude"] != 1 {
+		t.Fatalf("stats after an averted rotation = %+v", stats)
+	}
+
+	jsonOutput = false
+	text, err := captureStdout(t, runContextRotationStats)
+	if err != nil {
+		t.Fatalf("rotate context stats: %v", err)
+	}
+	for _, want := range []string{
+		"Total rotations:      0",
+		"Averted (compaction): 1",
+		"Compaction:",
+		"Attempts:           1",
+		"Successes:          1",
+		"Rotations averted:  1",
+		"By profile:",
+		persona + ":",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("stats text missing %q:\n%s", want, text)
+		}
+	}
+}
+
 const contextConfirmTmuxFixture = `#!/bin/sh
 printf '%s\n' "$*" >> "$NTM_CONFIRM_ROOT/commands"
 target=
@@ -1096,7 +1192,9 @@ case "$1" in
       if [ "$NTM_CONFIRM_MODE" = handoff-unknown ]; then exit 1; fi
     fi
     ;;
-  show-options) printf 'invalid option: @ntm_agent_launch\n' >&2; exit 1 ;;
+  show-options)
+    if [ -n "$NTM_CONFIRM_LAUNCH_RECORD" ]; then printf '%s\n' "$NTM_CONFIRM_LAUNCH_RECORD"; exit 0; fi
+    printf 'invalid option: @ntm_agent_launch\n' >&2; exit 1 ;;
   split-window)
     if [ "$NTM_CONFIRM_MODE" = launch-failure ]; then exit 1; fi
     printf '1' > "$NTM_CONFIRM_ROOT/created"

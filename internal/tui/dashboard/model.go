@@ -436,12 +436,6 @@ type Model struct {
 	handoffStatus string
 	handoffError  error
 
-	// UBS bug scanner status
-	bugsCritical int  // Critical bugs from last scan
-	bugsWarning  int  // Warning bugs from last scan
-	bugsInfo     int  // Info bugs from last scan
-	bugsScanned  bool // Whether a scan has been run
-
 	// DCG (Destructive Command Guard) status
 	dcgEnabled         bool   // Whether DCG is enabled in config
 	dcgAvailable       bool   // Whether DCG binary is available

@@ -657,6 +657,112 @@ func TestConfirmRotationContextCancelsCompactionBeforeFurtherCommands(t *testing
 	}
 }
 
+// compactingPaneSpawner models an agent whose builtin /compact command shrinks
+// its reported context to afterStatus.
+type compactingPaneSpawner struct {
+	*MockPaneSpawner
+	monitor     *ContextMonitor
+	agentID     string
+	afterStatus string
+}
+
+func (s *compactingPaneSpawner) SendKeys(paneID, text string, enter bool) error {
+	if err := s.MockPaneSpawner.SendKeys(paneID, text, enter); err != nil {
+		return err
+	}
+	if strings.TrimSpace(text) == "/compact" {
+		s.monitor.UpdateFromRobotMode(s.agentID, s.afterStatus)
+	}
+	return nil
+}
+
+// bd-z92f0: the compaction-first path of a confirmed rotation (what the
+// coordinator's auto-confirm runs) records its compaction and the source
+// persona in rotation history, whether compaction averts the rotation or the
+// rotation goes ahead after compaction fell short.
+func TestConfirmRotationRecordsCompactionAndProfileInHistory(t *testing.T) {
+	savedDelay := MaxRotationDelay
+	MaxRotationDelay = 5 * time.Millisecond
+	t.Cleanup(func() { MaxRotationDelay = savedDelay })
+
+	const agentID = "test__cc_1"
+	for _, tc := range []struct {
+		name        string
+		afterStatus string
+		wantAverted bool
+	}{
+		{"compaction averts rotation", `{"context_used":40000,"context_limit":200000}`, true},
+		{"rotation after insufficient compaction", `{"context_used":175000,"context_limit":200000}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			originalHistory := DefaultRotationHistoryStore
+			DefaultRotationHistoryStore = NewRotationHistoryStoreWithPath(filepath.Join(t.TempDir(), "rotations.jsonl"))
+			t.Cleanup(func() { DefaultRotationHistoryStore = originalHistory })
+
+			monitor := NewContextMonitor(DefaultMonitorConfig())
+			monitor.RegisterAgent(agentID, "%1", "claude-opus-4")
+			monitor.UpdateFromRobotMode(agentID, `{"context_used":180000,"context_limit":200000}`)
+			spawner := &compactingPaneSpawner{MockPaneSpawner: NewMockPaneSpawner(), monitor: monitor, agentID: agentID, afterStatus: tc.afterStatus}
+			spawner.panes = []tmux.Pane{{ID: "%1", Title: agentID, Type: tmux.AgentClaude}}
+			cfg := config.DefaultContextRotationConfig()
+			if !cfg.TryCompactFirst {
+				t.Fatal("fixture must exercise the default compaction-first preference")
+			}
+			compactor := NewCompactor(monitor, CompactorConfig{MinReduction: 0.10, BuiltinTimeout: time.Millisecond, SummarizeTimeout: time.Millisecond})
+			r := NewRotator(RotatorConfig{Monitor: monitor, Compactor: compactor, Spawner: spawner, Config: cfg, SourcePersona: "reviewer"})
+			r.lifecycle = rotation.NewLifecycleCoordinator()
+			r.EnqueuePendingRotation("test", agentID, "%1", 90, t.TempDir())
+
+			result := r.ConfirmRotationContext(stdcontext.Background(), agentID, ConfirmRotate, 0)
+			if got := spawner.sentKeys["%1"]; len(got) == 0 || got[0] != "/compact" {
+				t.Fatalf("compaction was not attempted first: keys=%v result=%+v", spawner.sentKeys, result)
+			}
+
+			records, err := DefaultRotationHistoryStore.ReadAll()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(records) != 1 {
+				t.Fatalf("history records = %+v, want exactly 1 (result %+v)", records, result)
+			}
+			rec := records[0]
+			if rec.Profile != "reviewer" || !rec.CompactionTried || rec.AgentType != "claude" || rec.Averted != tc.wantAverted {
+				t.Fatalf("history record = %+v", rec)
+			}
+			stats, err := DefaultRotationHistoryStore.GetStats()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if stats.CompactionAttempts != 1 || stats.RotationsByProfile["reviewer"] != 1 || stats.RotationsByAgentType["claude"] != 1 {
+				t.Fatalf("stats = %+v", stats)
+			}
+
+			if tc.wantAverted {
+				if !result.Success || result.State != RotationStateAborted || len(spawner.spawnedPanes) != 0 {
+					t.Fatalf("compaction did not avert the rotation: %+v spawned=%v", result, spawner.spawnedPanes)
+				}
+				if rec.CompactionResult != "success" || rec.CompactionMethod != string(CompactionBuiltin) || !rec.Success ||
+					rec.Method != RotationThresholdExceeded || rec.ContextBefore != 90 || rec.ContextAfter != 20 {
+					t.Fatalf("averted record = %+v", rec)
+				}
+				if stats.AvertedRotations != 1 || stats.TotalRotations != 0 || stats.CompactionSuccesses != 1 {
+					t.Fatalf("averted stats = %+v", stats)
+				}
+				return
+			}
+			if len(spawner.spawnedPanes) != 1 {
+				t.Fatalf("rotation did not proceed after insufficient compaction: %+v spawned=%v", result, spawner.spawnedPanes)
+			}
+			if rec.CompactionResult != "failed" || rec.Method != RotationCompactionFailed || rec.Success != result.Success {
+				t.Fatalf("post-compaction rotation record = %+v (result %+v)", rec, result)
+			}
+			if stats.AvertedRotations != 0 || stats.TotalRotations != 1 || stats.CompactionSuccesses != 0 {
+				t.Fatalf("post-compaction rotation stats = %+v", stats)
+			}
+		})
+	}
+}
+
 // MockPaneSpawner is a test double for PaneSpawner.
 type MockPaneSpawner struct {
 	spawnedPanes  []string

@@ -13,8 +13,10 @@ import (
 	"time"
 
 	"github.com/Dicklesworthstone/ntm/internal/agentmail"
+	"github.com/Dicklesworthstone/ntm/internal/assignment"
 	"github.com/Dicklesworthstone/ntm/internal/bv"
 	"github.com/Dicklesworthstone/ntm/internal/cass"
+	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
 
 const (
@@ -171,10 +173,8 @@ func (g *Generator) EnrichWithGitState(ctx context.Context, h *Handoff) error {
 type analysisResult struct {
 	accomplishment string
 	nextStep       string
-	tasks          []TaskRecord
 	blockers       []string
 	decisions      map[string]string
-	todos          []string
 }
 
 // Compiled regex patterns for performance
@@ -508,13 +508,20 @@ func (g *Generator) GenerateHandoff(ctx context.Context, opts GenerateHandoffOpt
 		if h.Now == "" {
 			h.Now = analysis.nextStep
 		}
-		h.DoneThisSession = analysis.tasks
 		h.Blockers = analysis.blockers
 		h.Decisions = analysis.decisions
-		h.Next = analysis.todos
 	}
 	if err := requireGeneratorContext(ctx, "generate complete handoff"); err != nil {
 		return nil, err
+	}
+
+	// done_this_session and next come from the session's own assignment
+	// ledger, not from scraped pane text.
+	if err := g.enrichWithSessionAssignments(ctx, h); err != nil {
+		if cancelErr := requireGeneratorContext(ctx, "generate complete handoff"); cancelErr != nil {
+			return nil, cancelErr
+		}
+		g.warnEnrichment(h, "assignments", err) // Non-fatal - continue without ledger work items
 	}
 
 	// Enrich with git state
@@ -593,6 +600,120 @@ func (g *Generator) GenerateHandoff(ctx context.Context, opts GenerateHandoffOpt
 	}
 	h.UpdateQuality(time.Now())
 	return h, nil
+}
+
+// maxHandoffLedgerItems bounds each ledger-derived list: a handoff is a compact
+// first prompt for the next agent, not a copy of the session's whole ledger.
+const maxHandoffLedgerItems = 10
+
+// enrichWithSessionAssignments fills DoneThisSession and Next from the
+// session's durable assignment ledger (~/.ntm/sessions/<session>/assignments.json),
+// the record `ntm assign` and the work coordinator keep of which beads this
+// session's panes were given and how each ended:
+//   - completed assignments are work this session finished;
+//   - claimed, assigned and working assignments are work the next agent must
+//     continue (rows already being cleared are being released, not continued);
+//   - failed assignments still need a retry or reassignment decision.
+//
+// The read is side-effect free and fail-closed: a corrupt ledger is returned as
+// an error (recorded as an enrichment warning), never presented as a session
+// that did nothing.
+func (g *Generator) enrichWithSessionAssignments(ctx context.Context, h *Handoff) error {
+	if err := requireGeneratorContext(ctx, "enrich handoff with session assignments"); err != nil {
+		return err
+	}
+	if h == nil {
+		return errors.New("enrich handoff with session assignments: handoff is required")
+	}
+	// Only a name tmux accepts can own a session ledger; anything else
+	// would also be unsafe to join into the ledger path.
+	if tmux.ValidateSessionName(h.Session) != nil {
+		return nil
+	}
+	store, err := assignment.LoadStoreStrictReadOnly(h.Session)
+	if err != nil {
+		return fmt.Errorf("read assignment ledger: %w", err)
+	}
+
+	label := func(a *assignment.Assignment) string {
+		if title := strings.TrimSpace(a.BeadTitle); title != "" {
+			return fmt.Sprintf("%s: %s", a.BeadID, truncateGen(title, 60))
+		}
+		return a.BeadID
+	}
+
+	var completed, active, failed []*assignment.Assignment
+	for _, a := range store.List() {
+		switch a.Status {
+		case assignment.StatusCompleted:
+			completed = append(completed, a)
+		case assignment.StatusClaiming, assignment.StatusClaimed, assignment.StatusAssigned, assignment.StatusWorking:
+			if a.ClearState == assignment.ClearStateNone {
+				active = append(active, a)
+			}
+		case assignment.StatusFailed:
+			if a.ClearState == assignment.ClearStateNone {
+				failed = append(failed, a)
+			}
+		}
+	}
+
+	completedAt := func(a *assignment.Assignment) time.Time {
+		if a.CompletedAt != nil {
+			return *a.CompletedAt
+		}
+		return a.AssignedAt
+	}
+	sort.SliceStable(completed, func(i, j int) bool {
+		if ti, tj := completedAt(completed[i]), completedAt(completed[j]); !ti.Equal(tj) {
+			return ti.Before(tj)
+		}
+		return completed[i].BeadID < completed[j].BeadID
+	})
+	// Keep the most recent completions, still listed oldest first.
+	if len(completed) > maxHandoffLedgerItems {
+		completed = completed[len(completed)-maxHandoffLedgerItems:]
+	}
+	for _, a := range completed {
+		h.DoneThisSession = append(h.DoneThisSession, TaskRecord{Task: label(a)})
+	}
+
+	byAssigned := func(list []*assignment.Assignment) {
+		sort.SliceStable(list, func(i, j int) bool {
+			if !list[i].AssignedAt.Equal(list[j].AssignedAt) {
+				return list[i].AssignedAt.Before(list[j].AssignedAt)
+			}
+			return list[i].BeadID < list[j].BeadID
+		})
+	}
+	byAssigned(active)
+	byAssigned(failed)
+	var next []string
+	for _, a := range active {
+		next = append(next, fmt.Sprintf("Continue %s (%s, pane %d)", label(a), a.Status, a.Pane))
+	}
+	for _, a := range failed {
+		reason := strings.TrimSpace(a.FailureReason)
+		if reason == "" {
+			reason = strings.TrimSpace(a.FailReason)
+		}
+		entry := fmt.Sprintf("Retry or reassign failed %s", label(a))
+		if reason != "" {
+			entry += " (" + truncateGen(reason, 80) + ")"
+		}
+		next = append(next, entry)
+	}
+	if len(next) > maxHandoffLedgerItems {
+		next = next[:maxHandoffLedgerItems]
+	}
+	h.Next = uniqueStrings(append(h.Next, next...))
+
+	g.logger.Debug("enriched with session assignments",
+		"session", h.Session,
+		"done", len(h.DoneThisSession),
+		"next", len(h.Next),
+	)
+	return requireGeneratorContext(ctx, "enrich handoff with session assignments")
 }
 
 // enrichWithBeads adds BV bead information to the handoff.

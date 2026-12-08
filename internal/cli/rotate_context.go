@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
+	"sort"
 	"strings"
 	"time"
 
@@ -149,7 +151,9 @@ func (r *RotationHistoryResult) Text(w io.Writer) error {
 
 		// Result indicator
 		resultStr := colorize(t.Success) + "✓" + colorize(t.Text)
-		if !rec.Success {
+		if rec.Averted {
+			resultStr = colorize(t.Success) + "↺ averted by compaction" + colorize(t.Text)
+		} else if !rec.Success {
 			resultStr = colorize(t.Red) + "✗" + colorize(t.Text)
 			if rec.FailureReason != "" {
 				resultStr += " " + truncateStr(rec.FailureReason, 20)
@@ -242,6 +246,7 @@ func (r *RotationStatsResult) Text(w io.Writer) error {
 	fmt.Fprintf(w, "Total rotations:      %d\n", s.TotalRotations)
 	fmt.Fprintf(w, "Successful:           %s%d%s\n", colorize(t.Success), s.SuccessCount, colorize(t.Text))
 	fmt.Fprintf(w, "Failed:               %s%d%s\n", colorize(t.Red), s.FailureCount, colorize(t.Text))
+	fmt.Fprintf(w, "Averted (compaction): %d\n", s.AvertedRotations)
 	fmt.Fprintf(w, "Unique sessions:      %d\n", s.UniqueSessions)
 
 	if s.TotalRotations > 0 {
@@ -259,14 +264,25 @@ func (r *RotationStatsResult) Text(w io.Writer) error {
 		fmt.Fprintf(w, "\n%sCompaction:%s\n", colorize(t.Blue), colorize(t.Text))
 		fmt.Fprintf(w, "  Attempts:           %d\n", s.CompactionAttempts)
 		fmt.Fprintf(w, "  Successes:          %d\n", s.CompactionSuccesses)
+		fmt.Fprintf(w, "  Rotations averted:  %d\n", s.AvertedRotations)
 	}
 
-	if len(s.RotationsByAgentType) > 0 {
-		fmt.Fprintf(w, "\n%sBy agent type:%s\n", colorize(t.Blue), colorize(t.Text))
-		for agentType, count := range s.RotationsByAgentType {
-			fmt.Fprintf(w, "  %-18s %d\n", agentType+":", count)
+	writeCounts := func(title string, counts map[string]int) {
+		if len(counts) == 0 {
+			return
+		}
+		fmt.Fprintf(w, "\n%s%s:%s\n", colorize(t.Blue), title, colorize(t.Text))
+		keys := make([]string, 0, len(counts))
+		for key := range counts {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		for _, key := range keys {
+			fmt.Fprintf(w, "  %-18s %d\n", key+":", counts[key])
 		}
 	}
+	writeCounts("By agent type", s.RotationsByAgentType)
+	writeCounts("By profile", s.RotationsByProfile)
 
 	fmt.Fprintf(w, "\nFile size:            %s\n", formatBytes(s.FileSizeBytes))
 	fmt.Fprintf(w, "File location:        %s\n", ctxmon.RotationHistoryStoragePath())
@@ -878,6 +894,9 @@ type rotateContextManualDeps struct {
 	spawner             ctxmon.PaneSpawner
 	seedMonitor         func(ctx context.Context, monitor *ctxmon.ContextMonitor, session, agentID string) (paneID string, agentType string, err error)
 	refreshAfterCompact func(ctx context.Context, monitor *ctxmon.ContextMonitor, session, agentID, paneID string)
+	// sourcePersona returns the persona recorded in the pane's launch
+	// specification ("" when it was launched without one).
+	sourcePersona func(ctx context.Context, paneID string) (string, error)
 }
 
 // ManualRotationResult reports the outcome of `ntm rotate context manual`.
@@ -1062,6 +1081,13 @@ func defaultRotateContextManualDeps(w io.Writer) rotateContextManualDeps {
 				return
 			}
 		},
+		sourcePersona: func(ctx context.Context, paneID string) (string, error) {
+			spec, err := tmux.ReadPaneLaunchSpecContext(ctx, paneID)
+			if err != nil || spec == nil {
+				return "", err
+			}
+			return spec.Persona, nil
+		},
 	}
 }
 
@@ -1093,6 +1119,7 @@ func runRotateContextManual(ctx context.Context, opts rotateContextManualOptions
 	if err := ctx.Err(); err != nil {
 		return ManualRotationResult{}, err
 	}
+	started := time.Now()
 	session, err := deps.resolve(ctx, opts.Session)
 	if err != nil {
 		return ManualRotationResult{}, err
@@ -1147,7 +1174,24 @@ func runRotateContextManual(ctx context.Context, opts rotateContextManualOptions
 	}
 
 	shouldRotate, preCheckReason := compactor.PreRotationCheck(opts.AgentID, opts.RotateThreshold, compactResult)
+	// The persona the pane was launched with is its rotation-history profile.
+	// It annotates history only, so an unreadable launch record never blocks.
+	profile := ""
+	if deps.sourcePersona != nil && paneID != "" {
+		if persona, personaErr := deps.sourcePersona(ctx, paneID); personaErr != nil {
+			slog.Warn("rotation profile unavailable", "session", session, "agent", opts.AgentID, "pane", paneID, "error", personaErr)
+		} else {
+			profile = persona
+		}
+	}
 	if !shouldRotate && (opts.IfNeeded || (opts.CompactFirst && compactResult != nil && compactResult.Success)) {
+		if compactResult != nil && compactResult.Success {
+			// Compaction, not the threshold check, resolved this request.
+			record := ctxmon.NewAvertedRotationRecord(started, session, opts.AgentID, agentType, profile, ctxmon.RotationManual, 0, compactResult)
+			if recordErr := ctxmon.RecordRotation(record); recordErr != nil {
+				slog.Warn("failed to persist averted rotation history", "session", session, "agent", opts.AgentID, "error", recordErr)
+			}
+		}
 		return ManualRotationResult{
 			Success:        true,
 			Session:        session,
@@ -1170,10 +1214,12 @@ func runRotateContextManual(ctx context.Context, opts rotateContextManualOptions
 	rotCfg.TryCompactFirst = false
 
 	rotator := ctxmon.NewRotator(ctxmon.RotatorConfig{
-		Monitor:   monitor,
-		Compactor: compactor,
-		Spawner:   deps.spawner,
-		Config:    rotCfg,
+		Monitor:         monitor,
+		Compactor:       compactor,
+		Spawner:         deps.spawner,
+		Config:          rotCfg,
+		SourcePersona:   profile,
+		PriorCompaction: compactResult,
 	})
 
 	rotResult := rotator.ManualRotate(session, opts.AgentID, workDir)

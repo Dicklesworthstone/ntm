@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -49,11 +50,15 @@ type RotationRecord struct {
 	CompactionMethod string `json:"compaction_method,omitempty"` // "builtin", "summarize", etc.
 
 	// Rotation result
-	Method        RotationMethod `json:"method"` // threshold, manual, etc.
-	Success       bool           `json:"success"`
-	FailureReason string         `json:"failure_reason,omitempty"`
-	SummaryTokens int            `json:"summary_tokens"`
-	ContextAfter  float64        `json:"context_after_percent"` // Usage % after (should be ~0)
+	Method  RotationMethod `json:"method"` // threshold, manual, etc.
+	Success bool           `json:"success"`
+	// Averted marks a rotation request that compaction resolved: context fell
+	// below the threshold, so no replacement agent was started and the
+	// original conversation was kept. It is not a rotation of the pane.
+	Averted       bool    `json:"averted,omitempty"`
+	FailureReason string  `json:"failure_reason,omitempty"`
+	SummaryTokens int     `json:"summary_tokens"`
+	ContextAfter  float64 `json:"context_after_percent"` // Usage % after (should be ~0)
 
 	// Duration
 	DurationMs int64 `json:"duration_ms"`
@@ -312,10 +317,17 @@ func (s *RotationHistoryStore) Clear() error {
 }
 
 // RotationStats contains summary statistics about rotation history.
+//
+// TotalRotations, SuccessCount, FailureCount, the averages and the by-method
+// counts cover rotations that were actually attempted. Requests that compaction
+// resolved are counted in AvertedRotations instead, and appear in the
+// compaction counts and in the by-agent-type and by-profile breakdowns, which
+// count every recorded rotation request.
 type RotationStats struct {
 	TotalRotations   int     `json:"total_rotations"`
 	SuccessCount     int     `json:"success_count"`
 	FailureCount     int     `json:"failure_count"`
+	AvertedRotations int     `json:"averted_rotations"`
 	UniqueSessions   int     `json:"unique_sessions"`
 	AvgContextBefore float64 `json:"avg_context_before_percent"`
 	AvgDurationMs    int64   `json:"avg_duration_ms"`
@@ -325,14 +337,15 @@ type RotationStats struct {
 	ThresholdRotations int `json:"threshold_rotations"`
 	ManualRotations    int `json:"manual_rotations"`
 
-	// Compaction stats
+	// Compaction stats: every request where compaction ran first, whether it
+	// averted the rotation or the rotation went ahead.
 	CompactionAttempts  int `json:"compaction_attempts"`
 	CompactionSuccesses int `json:"compaction_successes"`
 
-	// By agent type
+	// By agent type (rotations and averted requests)
 	RotationsByAgentType map[string]int `json:"rotations_by_agent_type"`
 
-	// By profile
+	// By profile/persona of the source agent (rotations and averted requests)
 	RotationsByProfile map[string]int `json:"rotations_by_profile,omitempty"`
 }
 
@@ -344,7 +357,6 @@ func (s *RotationHistoryStore) GetStats() (*RotationStats, error) {
 	}
 
 	stats := &RotationStats{
-		TotalRotations:       len(records),
 		RotationsByAgentType: make(map[string]int),
 		RotationsByProfile:   make(map[string]int),
 	}
@@ -354,21 +366,26 @@ func (s *RotationHistoryStore) GetStats() (*RotationStats, error) {
 	var totalDuration int64
 
 	for _, r := range records {
-		if r.Success {
-			stats.SuccessCount++
-		} else {
-			stats.FailureCount++
-		}
-
 		sessions[r.SessionName] = true
-		totalContext += r.ContextBefore
-		totalDuration += r.DurationMs
 
-		switch r.Method {
-		case RotationThresholdExceeded:
-			stats.ThresholdRotations++
-		case RotationManual:
-			stats.ManualRotations++
+		if r.Averted {
+			stats.AvertedRotations++
+		} else {
+			stats.TotalRotations++
+			if r.Success {
+				stats.SuccessCount++
+			} else {
+				stats.FailureCount++
+			}
+			totalContext += r.ContextBefore
+			totalDuration += r.DurationMs
+
+			switch r.Method {
+			case RotationThresholdExceeded:
+				stats.ThresholdRotations++
+			case RotationManual:
+				stats.ManualRotations++
+			}
 		}
 
 		if r.CompactionTried {
@@ -389,9 +406,9 @@ func (s *RotationHistoryStore) GetStats() (*RotationStats, error) {
 
 	stats.UniqueSessions = len(sessions)
 
-	if len(records) > 0 {
-		stats.AvgContextBefore = totalContext / float64(len(records))
-		stats.AvgDurationMs = totalDuration / int64(len(records))
+	if stats.TotalRotations > 0 {
+		stats.AvgContextBefore = totalContext / float64(stats.TotalRotations)
+		stats.AvgDurationMs = totalDuration / int64(stats.TotalRotations)
 	}
 
 	// Get file size
@@ -421,6 +438,47 @@ var DefaultRotationHistoryStore = NewRotationHistoryStore()
 // RecordRotation is a convenience function to append a rotation to the default store.
 func RecordRotation(record *RotationRecord) error {
 	return DefaultRotationHistoryStore.Append(record)
+}
+
+// compactionOutcome is the history label for a compaction attempt.
+func compactionOutcome(result *CompactionResult) string {
+	if result != nil && result.Success {
+		return "success"
+	}
+	return "failed"
+}
+
+// NewAvertedRotationRecord builds the history record for a rotation request
+// that compaction resolved without starting a replacement agent. compaction
+// must be the successful attempt; its measured before/after usage is recorded.
+// contextBefore is the usage that triggered the request, used only when the
+// compaction did not report its own starting usage. agentType may be a short
+// or long name; it is recorded in the same long form as rotation records.
+func NewAvertedRotationRecord(started time.Time, session, agentID, agentType, profile string, method RotationMethod, contextBefore float64, compaction *CompactionResult) *RotationRecord {
+	record := &RotationRecord{
+		ID:               newRecordID(),
+		Timestamp:        started,
+		SessionName:      session,
+		AgentID:          agentID,
+		AgentType:        agentTypeLong(agentType),
+		Profile:          strings.TrimSpace(profile),
+		ContextBefore:    contextBefore,
+		EstimationMethod: "token_count",
+		CompactionTried:  true,
+		CompactionResult: compactionOutcome(compaction),
+		Method:           method,
+		Success:          true,
+		Averted:          true,
+		DurationMs:       time.Since(started).Milliseconds(),
+	}
+	if compaction != nil {
+		record.CompactionMethod = string(compaction.Method)
+		if compaction.UsageBefore > 0 {
+			record.ContextBefore = compaction.UsageBefore
+		}
+		record.ContextAfter = compaction.UsageAfter
+	}
+	return record
 }
 
 // GetRotationStats is a convenience function to get stats from the default store.

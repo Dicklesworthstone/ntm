@@ -237,6 +237,7 @@ func TestRotateContextManualCmd_CompactionSkipAndFullManualRotate(t *testing.T) 
 	t.Setenv("XDG_CACHE_HOME", filepath.Join(serverDir, "cache"))
 
 	t.Run("compaction_reduces_below_threshold_skips_rotation", func(t *testing.T) {
+		isolateContextRotationStores(t)
 		spawner := &fakeContextPaneSpawner{
 			panes: []tmux.Pane{
 				{ID: "%1", Index: 1, Title: "demo__cc_1", Type: tmux.AgentClaude},
@@ -253,6 +254,12 @@ func TestRotateContextManualCmd_CompactionSkipAndFullManualRotate(t *testing.T) 
 			},
 			refreshAfterCompact: func(_ context.Context, monitor *ctxmon.ContextMonitor, _, agentID, _ string) {
 				monitor.UpdateFromRobotMode(agentID, `status line {"context_used": 90000, "context_limit": 200000}`)
+			},
+			sourcePersona: func(_ context.Context, paneID string) (string, error) {
+				if paneID != "%1" {
+					t.Fatalf("persona read for pane %q, want %%1", paneID)
+				}
+				return "architect", nil
 			},
 		}
 
@@ -283,9 +290,74 @@ func TestRotateContextManualCmd_CompactionSkipAndFullManualRotate(t *testing.T) 
 		if len(spawner.sentKeys) != 1 || spawner.sentKeys[0] != "%1:/compact" {
 			t.Fatalf("expected builtin /compact sent to %%1, got %v", spawner.sentKeys)
 		}
+		// bd-z92f0: the averted rotation is recorded with its compaction and
+		// the pane's persona.
+		records, err := ctxmon.DefaultRotationHistoryStore.ReadAll()
+		if err != nil {
+			t.Fatalf("ReadAll: %v", err)
+		}
+		if len(records) != 1 {
+			t.Fatalf("expected 1 averted rotation record, got %+v", records)
+		}
+		rec := records[0]
+		if !rec.Averted || !rec.Success || rec.Method != ctxmon.RotationManual || rec.Profile != "architect" ||
+			!rec.CompactionTried || rec.CompactionResult != "success" || rec.CompactionMethod != string(ctxmon.CompactionBuiltin) ||
+			rec.AgentType != "claude" || rec.ContextBefore != 85 || rec.ContextAfter != 45 {
+			t.Fatalf("averted manual rotation record = %+v", rec)
+		}
+	})
+
+	t.Run("insufficient_compaction_rotation_records_prior_compaction", func(t *testing.T) {
+		isolateContextRotationStores(t)
+		spawner := &fakeContextPaneSpawner{
+			panes: []tmux.Pane{
+				{ID: "%1", Index: 1, Title: "demo__cc_1", Type: tmux.AgentClaude},
+			},
+			spawnedID: "%9",
+		}
+		deps := rotateContextManualDeps{
+			resolve:    func(_ context.Context, name string) (string, error) { return name, nil },
+			projectDir: func(_ context.Context, _ string) (string, error) { return workDir, nil },
+			spawner:    spawner,
+			seedMonitor: func(_ context.Context, monitor *ctxmon.ContextMonitor, session, agentID string) (string, string, error) {
+				monitor.RegisterAgentWithTranscript(agentID, "%1", "claude-sonnet-4", "claude", session, "")
+				monitor.UpdateFromRobotMode(agentID, `status line {"context_used": 176000, "context_limit": 200000}`)
+				return "%1", "claude", nil
+			},
+			refreshAfterCompact: func(_ context.Context, monitor *ctxmon.ContextMonitor, _, agentID, _ string) {
+				monitor.UpdateFromRobotMode(agentID, `status line {"context_used": 172000, "context_limit": 200000}`)
+			},
+			sourcePersona: func(_ context.Context, _ string) (string, error) { return "architect", nil },
+		}
+
+		jsonOutput = false
+		var out bytes.Buffer
+		cmd := newRotateContextManualCmdWithDeps(&deps)
+		cmd.SetOut(&out)
+		cmd.SetErr(&out)
+		cmd.SetArgs([]string{"demo", "demo__cc_1", "--compact-first"})
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("manual --compact-first rotate failed: %v\n%s", err, out.String())
+		}
+		if spawner.spawnCalls != 1 {
+			t.Fatalf("expected rotation to proceed after insufficient compaction, spawns=%d\n%s", spawner.spawnCalls, out.String())
+		}
+		records, err := ctxmon.DefaultRotationHistoryStore.ReadAll()
+		if err != nil {
+			t.Fatalf("ReadAll: %v", err)
+		}
+		if len(records) != 1 {
+			t.Fatalf("expected 1 rotation record, got %+v", records)
+		}
+		rec := records[0]
+		if rec.Averted || !rec.Success || rec.Method != ctxmon.RotationManual || rec.Profile != "architect" ||
+			!rec.CompactionTried || rec.CompactionResult != "failed" {
+			t.Fatalf("rotation-after-compaction record = %+v", rec)
+		}
 	})
 
 	t.Run("full_manual_rotate_records_history_and_formats_display", func(t *testing.T) {
+		isolateContextRotationStores(t)
 		spawner := &fakeContextPaneSpawner{
 			panes: []tmux.Pane{
 				{ID: "%1", Index: 1, Title: "demo__cc_1", Type: tmux.AgentClaude},

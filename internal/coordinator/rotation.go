@@ -165,7 +165,9 @@ func newRotationChecker(session, workDir string, coordCfg CoordinatorConfig, ntm
 			}
 			var latest time.Time
 			for _, rec := range records {
-				if !rec.Success {
+				// An averted request kept the original conversation, so it
+				// does not restart the pane's session age.
+				if !rec.Success || rec.Averted {
 					continue
 				}
 				if (agentID != "" && (rec.AgentID == agentID || rec.NewAgentID == agentID)) ||

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Dicklesworthstone/ntm/internal/agentmail"
+	"github.com/Dicklesworthstone/ntm/internal/assignment"
 	"github.com/Dicklesworthstone/ntm/internal/cass"
 )
 
@@ -522,6 +523,120 @@ func TestGenerateHandoffWithOutputAnalysis(t *testing.T) {
 	// Should extract goal from output
 	if h.Goal != "implementing the auth module" {
 		t.Errorf("Goal = %q, want 'implementing the auth module'", h.Goal)
+	}
+}
+
+// bd-mbcc8: a generated handoff (the next agent's first prompt) must carry
+// done_this_session and next drawn from the session's assignment ledger. The
+// ledger is written through the real assignment store, exactly as `ntm assign`
+// and the work coordinator write it, and read back by the production generator.
+func TestGenerateHandoffFillsDoneAndNextFromSessionLedger(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	const session = "handoff-ledger"
+
+	store := assignment.NewStore(session)
+	mustAssign := func(beadID, title string, pane int) {
+		t.Helper()
+		if _, err := store.Assign(beadID, title, pane, "claude", "", "work on "+beadID); err != nil {
+			t.Fatalf("Assign(%s): %v", beadID, err)
+		}
+	}
+	mustAssign("bd-first", "Wire the scan ticker to real totals", 1)
+	if err := store.MarkWorking("bd-first"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MarkCompleted("bd-first"); err != nil {
+		t.Fatal(err)
+	}
+	mustAssign("bd-second", "Record averted rotations", 1)
+	if err := store.MarkCompleted("bd-second"); err != nil {
+		t.Fatal(err)
+	}
+	mustAssign("bd-active", "Finish the handoff ledger", 2)
+	if err := store.MarkWorking("bd-active"); err != nil {
+		t.Fatal(err)
+	}
+	mustAssign("bd-queued", "Review the dashboard", 3)
+	mustAssign("bd-broken", "Port the scanner", 4)
+	if err := store.MarkFailed("bd-broken", "agent crashed"); err != nil {
+		t.Fatal(err)
+	}
+
+	opts := GenerateHandoffOptions{SessionName: session, Goal: "Shipped ledger work", Now: "Pick up the active bead"}
+	opts.DisableIntegrations()
+	h, err := NewGenerator(t.TempDir()).GenerateHandoff(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("GenerateHandoff: %v", err)
+	}
+
+	wantDone := []TaskRecord{
+		{Task: "bd-first: Wire the scan ticker to real totals"},
+		{Task: "bd-second: Record averted rotations"},
+	}
+	if len(h.DoneThisSession) != len(wantDone) {
+		t.Fatalf("DoneThisSession = %+v, want %+v", h.DoneThisSession, wantDone)
+	}
+	for i := range wantDone {
+		if h.DoneThisSession[i].Task != wantDone[i].Task {
+			t.Fatalf("DoneThisSession[%d] = %q, want %q (all: %+v)", i, h.DoneThisSession[i].Task, wantDone[i].Task, h.DoneThisSession)
+		}
+	}
+	wantNext := []string{
+		"Continue bd-active: Finish the handoff ledger (working, pane 2)",
+		"Continue bd-queued: Review the dashboard (assigned, pane 3)",
+		"Retry or reassign failed bd-broken: Port the scanner (agent crashed)",
+	}
+	if strings.Join(h.Next, "\n") != strings.Join(wantNext, "\n") {
+		t.Fatalf("Next = %q, want %q", h.Next, wantNext)
+	}
+	for _, w := range h.Warnings {
+		if w.Source == "assignments" {
+			t.Fatalf("readable ledger produced an enrichment warning: %+v", w)
+		}
+	}
+
+	data, err := MarshalYAML(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"done_this_session:", "bd-first: Wire the scan ticker", "next:", "Continue bd-active"} {
+		if !strings.Contains(string(data), want) {
+			t.Fatalf("serialized handoff missing %q:\n%s", want, data)
+		}
+	}
+}
+
+// A corrupt ledger must surface as an enrichment warning, never as a session
+// that completed nothing and has nothing next.
+func TestGenerateHandoffReportsUnreadableSessionLedger(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	const session = "handoff-corrupt"
+	ledger := filepath.Join(home, ".ntm", "sessions", session, "assignments.json")
+	if err := os.MkdirAll(filepath.Dir(ledger), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ledger, []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	opts := GenerateHandoffOptions{SessionName: session, Goal: "g", Now: "n"}
+	opts.DisableIntegrations()
+	h, err := NewGenerator(t.TempDir()).GenerateHandoff(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("GenerateHandoff: %v", err)
+	}
+	if len(h.DoneThisSession) != 0 || len(h.Next) != 0 {
+		t.Fatalf("corrupt ledger produced work items: done=%+v next=%q", h.DoneThisSession, h.Next)
+	}
+	found := false
+	for _, w := range h.Warnings {
+		if w.Source == "assignments" && strings.Contains(w.Message, "assignment ledger") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("corrupt ledger was not reported: warnings=%+v", h.Warnings)
 	}
 }
 

@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	tea "github.com/charmbracelet/bubbletea"
+
 	"github.com/Dicklesworthstone/ntm/internal/config"
 	"github.com/Dicklesworthstone/ntm/internal/ensemble"
 	"github.com/Dicklesworthstone/ntm/internal/persona"
@@ -402,6 +404,45 @@ func TestRenderScanBadge(t *testing.T) {
 			}
 			if tc.wantContains != "" && !strings.Contains(got, tc.wantContains) {
 				t.Errorf("renderScanBadge() = %q, missing %q", got, tc.wantContains)
+			}
+		})
+	}
+}
+
+// The ticker's Bugs segment must report the UBS scan the dashboard actually
+// received (bd-lytkc). Drives the production path: New, the ScanStatusMsg the
+// scan fetch emits, and the animation tick that rebuilds the ticker.
+func TestTickerBugsSegmentFollowsScanResult(t *testing.T) {
+	tests := []struct {
+		name   string
+		status string // "" sends no scan result at all
+		totals scanner.ScanTotals
+		want   string
+	}{
+		{"no scan yet", "", scanner.ScanTotals{}, "Bugs: --"},
+		{"critical and warning findings", "critical", scanner.ScanTotals{Critical: 2, Warning: 5, Info: 7}, "Bugs: 2!/5w"},
+		{"warnings only", "warning", scanner.ScanTotals{Warning: 3}, "Bugs: 3w"},
+		{"clean scan", "clean", scanner.ScanTotals{Info: 4}, "Bugs: OK"},
+		{"scanner unavailable", "unavailable", scanner.ScanTotals{}, "Bugs: --"},
+		{"scan failed", "error", scanner.ScanTotals{}, "Bugs: --"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			m := New("test", "")
+			updated, _ := m.Update(tea.WindowSizeMsg{Width: 400, Height: 50})
+			m = updated.(Model)
+			if tc.status != "" {
+				gen := m.nextGen(refreshScan)
+				updated, _ = m.Update(ScanStatusMsg{Status: tc.status, Totals: tc.totals, Duration: time.Second, Gen: gen})
+				m = updated.(Model)
+			}
+			updated, _ = m.Update(DashboardTickMsg(time.Now()))
+			m = updated.(Model)
+
+			ticker := status.StripANSI(m.tickerPanel.View())
+			if !strings.Contains(ticker, tc.want) {
+				t.Fatalf("ticker = %q, want segment %q", ticker, tc.want)
 			}
 		})
 	}

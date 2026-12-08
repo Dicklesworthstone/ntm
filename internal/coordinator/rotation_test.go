@@ -466,6 +466,35 @@ func TestRotationChecker_SharedCwdPanesBindThroughTheirProcess(t *testing.T) {
 	}
 }
 
+// bd-z92f0: rotation history now records requests that compaction averted. The
+// production checker's session-age clock must restart only at a real rotation,
+// because an averted request kept the original conversation.
+func TestRotationCheckerSessionAgeIgnoresAvertedRotations(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	const session, agentID, paneID = "agesess", "agesess__cc_1", "%1"
+	prod := newRotationChecker(session, t.TempDir(), CoordinatorConfig{RotationUsageThreshold: 50}, nil)
+	if prod == nil || prod.lastPaneRotatedAt == nil {
+		t.Fatal("production rotation checker has no rotation-history clock")
+	}
+
+	store := ntmctx.NewRotationHistoryStore()
+	rotatedAt := time.Now().Add(-2 * time.Hour).UTC().Truncate(time.Second)
+	if err := store.Append(&ntmctx.RotationRecord{ID: "rot-real", Timestamp: rotatedAt, SessionName: session,
+		AgentID: agentID, NewAgentID: agentID, NewPaneID: paneID, AgentType: "claude", Method: ntmctx.RotationThresholdExceeded, Success: true}); err != nil {
+		t.Fatal(err)
+	}
+	compaction := &ntmctx.CompactionResult{Success: true, Method: ntmctx.CompactionBuiltin, UsageBefore: 90, UsageAfter: 20}
+	averted := ntmctx.NewAvertedRotationRecord(time.Now().Add(-time.Minute), session, agentID, "cc", "", ntmctx.RotationThresholdExceeded, 90, compaction)
+	if err := store.Append(averted); err != nil {
+		t.Fatal(err)
+	}
+
+	got, ok := prod.lastPaneRotatedAt(session, paneID, agentID)
+	if !ok || !got.Equal(rotatedAt) {
+		t.Fatalf("lastPaneRotatedAt = %v, %v; want the real rotation at %v, not the averted request at %v", got, ok, rotatedAt, averted.Timestamp)
+	}
+}
+
 // ompGaugeCapture renders a live Oh My Pi composer (captured from omp v18.2.3,
 // unicode symbol preset) whose border gauge reports pct of a 262K window.
 // spinner is "" for an idle pane or e.g. "⠧ 1s > " for a running turn.

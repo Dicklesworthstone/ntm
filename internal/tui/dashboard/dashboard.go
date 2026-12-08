@@ -5076,6 +5076,16 @@ func (m *Model) updateTickerData() {
 		}
 	}
 
+	// The ticker's bug counts come from the same UBS scan result the scan
+	// badge renders. Only a completed scan has counts: an unavailable
+	// scanner, a failed scan, or no scan yet stays "Bugs: --" rather than
+	// claiming a clean tree.
+	bugsScanned := false
+	switch m.scanStatus {
+	case "clean", "warning", "critical":
+		bugsScanned = true
+	}
+
 	// Build ticker data from dashboard state
 	data := panels.TickerData{
 		TotalAgents:      len(m.panes),
@@ -5106,10 +5116,10 @@ func (m *Model) updateTickerData() {
 		MailArchiveFound: m.agentMailArchiveFound,
 		CheckpointCount:  m.checkpointCount,
 		CheckpointStatus: m.checkpointStatus,
-		BugsCritical:     m.bugsCritical,
-		BugsWarning:      m.bugsWarning,
-		BugsInfo:         m.bugsInfo,
-		BugsScanned:      m.bugsScanned,
+		BugsCritical:     m.scanTotals.Critical,
+		BugsWarning:      m.scanTotals.Warning,
+		BugsInfo:         m.scanTotals.Info,
+		BugsScanned:      bugsScanned,
 	}
 
 	m.tickerPanel.SetData(data)

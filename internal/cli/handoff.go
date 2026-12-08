@@ -66,6 +66,9 @@ func newHandoffCreateCmd() *cobra.Command {
 If --goal and --now are not provided, enters interactive mode.
 Use --auto to generate from recent agent output; an explicit --goal or
 --now combines with --auto and takes precedence over inferred values.
+--auto also fills done_this_session and next from the session's assignment
+ledger: completed beads, beads still claimed/assigned/working, and failed
+assignments awaiting a retry decision.
 Use --from-file to load from an existing YAML file.
 
 Examples:
