@@ -12,7 +12,9 @@ import (
 type AlertType string
 
 const (
-	// AlertAgentStuck indicates no output from agent for configured duration
+	// AlertAgentStuck indicates an agent that reads as busy (working, or a
+	// state the detector cannot tell) but has produced no new output for the
+	// configured duration. An agent idle at its prompt is not stuck.
 	AlertAgentStuck AlertType = "agent_stuck"
 	// AlertAgentCrashed indicates the agent's pane process has exited
 	AlertAgentCrashed AlertType = "agent_crashed"
@@ -109,7 +111,8 @@ func (a *Alert) Duration() time.Duration {
 
 // Config holds configuration for alert thresholds
 type Config struct {
-	// AgentStuckMinutes is how long without output before alerting
+	// AgentStuckMinutes is how long a busy agent may go without new output
+	// before alerting
 	AgentStuckMinutes int `toml:"agent_stuck_minutes" json:"agent_stuck_minutes"`
 	// DiskLowThresholdGB is minimum free disk space before alerting
 	DiskLowThresholdGB float64 `toml:"disk_low_threshold_gb" json:"disk_low_threshold_gb"`
@@ -133,6 +136,15 @@ type Config struct {
 	// this package cannot import (cycle via internal/context). Without it no
 	// context warning is generated.
 	PaneContextUsage func(session string, panes []tmux.Pane) map[string]float64 `toml:"-" json:"-"`
+	// PaneOutputQuietSince folds one freshly captured pane output into the
+	// pane's durable output-change record and reports the time from which
+	// that output has been unchanged. ok is false when no record could be
+	// read. internal/robot supplies it from the runtime store's
+	// output-sequence watermarks (#246), the only pane-local activity
+	// evidence that survives across processes (tmux's #{window_activity} is
+	// shared by every pane in a window). Without it the generator cannot judge
+	// agent_stuck_minutes, so it neither raises nor clears agent_stuck alerts.
+	PaneOutputQuietSince func(session string, pane tmux.Pane, output string) (since time.Time, ok bool) `toml:"-" json:"-"`
 }
 
 // DefaultConfig returns sensible default alert thresholds

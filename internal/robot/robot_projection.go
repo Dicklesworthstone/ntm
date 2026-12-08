@@ -45,10 +45,25 @@ func RefreshNormalizedProjection(ctx context.Context, store *state.Store, projec
 		return err
 	}
 
+	cfg, err := config.LoadMerged(resolvedProjectDir, config.DefaultPath())
+	if err != nil {
+		cfg = config.Default()
+	}
+
 	aggregator := adapters.NewSignalAggregator(0)
 	aggregator.RegisterAdapter(adapters.NewWorkCoordinationAdapter(
 		adapters.DefaultWorkCoordinationAdapterConfig(resolvedProjectDir),
 	))
+	// Active alerts are what the aggregator promotes to incidents. This is the
+	// one generation that holds the store, so it is the one that can judge
+	// agent_stuck_minutes from each pane's durable output-change record.
+	if alertCfg := AlertConfigForProject(cfg, resolvedProjectDir); alertCfg.Enabled {
+		alertCfg.PaneOutputQuietSince = paneOutputQuietSince(store)
+		aggregator.RegisterAdapter(adapters.NewAlertsAdapter(alertCfg))
+	}
+	if quota := newQuotaProjectionAdapter(resolvedProjectDir); quota != nil {
+		aggregator.RegisterAdapter(quota)
+	}
 
 	// The work (bv/br) and tmux (capture, process) collections are
 	// independent and each takes seconds on a busy host; run them together.
@@ -714,8 +729,29 @@ func persistNormalizedIncidents(store *state.Store, signals *adapters.Aggregated
 		return nil
 	}
 
+	var covering map[string]*state.Incident
 	for i := range signals.Incidents {
 		draft := runtimeIncidentFromAdapter(signals.Incidents[i])
+		if len(signals.Incidents[i].RelatedAlerts) > 0 {
+			if covering == nil {
+				var err error
+				if covering, err = unresolvedIncidentsByFingerprint(store); err != nil {
+					return err
+				}
+			}
+			// The aggregator restates every qualifying alert on every refresh.
+			// An unresolved incident with this fingerprint already covers it:
+			// had its source alert been confirmed cleared, the incident would
+			// have been resolved. The same ongoing alert is not a recurrence,
+			// so it must not bump alert_count or re-announce the incident each
+			// refresh, nor reopen one an operator muted. Only an escalation in
+			// severity is news.
+			if current := covering[draft.Fingerprint]; current != nil &&
+				(current.Status == state.IncidentStatusMuted || incidentSeverityRank(draft.Severity) <= incidentSeverityRank(current.Severity)) {
+				signals.Incidents[i] = adapterIncidentFromState(signals.Incidents[i], current)
+				continue
+			}
+		}
 		persisted, err := store.CreateOrUpdateIncident(draft)
 		if err != nil {
 			return fmt.Errorf("upsert incident %s: %w", robotFirstNonEmpty(signals.Incidents[i].ID, signals.Incidents[i].Title), err)
@@ -724,6 +760,41 @@ func persistNormalizedIncidents(store *state.Store, signals *adapters.Aggregated
 	}
 	active, resolved := alerts.GetGlobalTracker().GetAll()
 	return store.ResolveIncidentsForClearedAlerts(confirmedAlertClears(signals, active, resolved))
+}
+
+// unresolvedIncidentsByFingerprint indexes every incident that is not
+// resolved (open, investigating or muted) by fingerprint.
+func unresolvedIncidentsByFingerprint(store *state.Store) (map[string]*state.Incident, error) {
+	incidents, err := store.ListIncidents(true, 0)
+	if err != nil {
+		return nil, fmt.Errorf("list incidents for promotion: %w", err)
+	}
+	byFingerprint := make(map[string]*state.Incident, len(incidents))
+	for i := range incidents {
+		incident := &incidents[i]
+		if incident.Status == state.IncidentStatusResolved || strings.TrimSpace(incident.Fingerprint) == "" {
+			continue
+		}
+		if _, seen := byFingerprint[incident.Fingerprint]; !seen {
+			byFingerprint[incident.Fingerprint] = incident
+		}
+	}
+	return byFingerprint, nil
+}
+
+func incidentSeverityRank(severity state.Severity) int {
+	switch severity {
+	case state.SeverityCritical:
+		return 4
+	case state.SeverityError:
+		return 3
+	case state.SeverityWarning:
+		return 2
+	case state.SeverityInfo:
+		return 1
+	default:
+		return 0
+	}
 }
 
 func runtimeIncidentFromAdapter(item adapters.IncidentItem) *state.Incident {
@@ -799,6 +870,17 @@ func normalizedIncidentFingerprint(item adapters.IncidentItem) string {
 		"panes":         sortedCompactStrings(item.Panes),
 		"agents":        sortedCompactStrings(item.Agents),
 		"related_beads": sortedCompactStrings(item.RelatedBeads),
+	}
+	// A promoted incident is the same incident for as long as its source alert
+	// is. Its title is that alert's message, which carries live readings (free
+	// GB, context percent, quiet minutes); fingerprinting it would open a new
+	// incident whenever a reading moved. Alert IDs are deterministic over
+	// type, session and pane, so they are the stable identity.
+	if alertIDs := sortedUniqueCompactStrings(item.RelatedAlerts); len(alertIDs) > 0 {
+		payload = map[string]any{
+			"type":           strings.TrimSpace(item.Type),
+			"related_alerts": alertIDs,
+		}
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -1093,7 +1175,9 @@ func buildRuntimeQuotaRows(section *adapters.QuotaSection, collectedAt, staleAft
 		}
 
 		usedPct, usedPctKnown, usedPctSource := quotaUsedPercent(account)
-		healthy := !strings.EqualFold(account.Status, "critical") && !strings.EqualFold(account.Status, "exceeded")
+		// An account whose usage could not be read is not a healthy one.
+		healthy := !strings.EqualFold(account.Status, "critical") && !strings.EqualFold(account.Status, "exceeded") &&
+			account.ReasonCode != adapters.ReasonQuotaUnavailable
 		row := &state.RuntimeQuota{
 			Provider:      provider,
 			Account:       id,

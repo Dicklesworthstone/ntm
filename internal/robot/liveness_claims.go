@@ -4,6 +4,7 @@ package robot
 
 import (
 	"github.com/Dicklesworthstone/ntm/internal/config"
+	"github.com/Dicklesworthstone/ntm/internal/robot/adapters"
 )
 
 // WS0-G2 config-key liveness claims for keys consumed by internal/robot
@@ -17,9 +18,7 @@ func init() {
 	// dashboard paths.
 	for _, key := range []string{
 		"alerts.enabled",
-		"alerts.agent_stuck_minutes",
 		"alerts.disk_low_threshold_gb",
-		"alerts.mail_backlog_threshold",
 		"alerts.bead_stale_hours",
 		"alerts.resolved_prune_minutes",
 	} {
@@ -28,6 +27,12 @@ func init() {
 	// Acted on (not just copied) by the context-warning check; the usage it
 	// compares against comes from paneContextUsagePercents (bd-r0j1n).
 	config.RegisterReader("alerts.context_warning_threshold", paneContextUsagePercents)
+	// Acted on by the generator's agent_stuck check, against the quiet time
+	// paneOutputQuietSince reads from the durable output sequence (bd-1f1h6).
+	config.RegisterReader("alerts.agent_stuck_minutes", paneOutputQuietSince)
+	// The unread count at which the refresh's swarm backlog problem and
+	// --robot-inspect-coordination report mail backlog (bd-1f1h6).
+	config.RegisterReader("alerts.mail_backlog_threshold", adapters.MailBacklogThreshold)
 	// Disk-full trajectory horizon (disk.go).
 	config.RegisterReader("alerts.disk_full_horizon_hours", attachSnapshotDisk)
 

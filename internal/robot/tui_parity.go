@@ -1868,7 +1868,7 @@ func relatedIncidentIDsForCoordination(incidents []state.Incident, row state.Run
 	return related
 }
 
-func inspectCoordinationProblems(row state.RuntimeCoordination, handoff *state.RuntimeHandoff, incidentIDs []string) []adapters.CoordinationProblem {
+func inspectCoordinationProblems(row state.RuntimeCoordination, handoff *state.RuntimeHandoff, incidentIDs []string, mailBacklogThreshold int) []adapters.CoordinationProblem {
 	problems := make([]adapters.CoordinationProblem, 0)
 	agentName := strings.TrimSpace(row.AgentName)
 	if row.UrgentCount > 0 {
@@ -1887,7 +1887,7 @@ func inspectCoordinationProblems(row state.RuntimeCoordination, handoff *state.R
 			Agents:   []string{agentName},
 		})
 	}
-	if row.UnreadCount >= 5 {
+	if row.UnreadCount >= mailBacklogThreshold {
 		problems = append(problems, adapters.CoordinationProblem{
 			Kind:     "mail_backlog",
 			Severity: "warning",
@@ -1919,7 +1919,7 @@ func inspectCoordinationProblems(row state.RuntimeCoordination, handoff *state.R
 	return problems
 }
 
-func inspectCoordinationHealth(row state.RuntimeCoordination, handoff *state.RuntimeHandoff, incidentIDs []string) InspectHealth {
+func inspectCoordinationHealth(row state.RuntimeCoordination, handoff *state.RuntimeHandoff, incidentIDs []string, mailBacklogThreshold int) InspectHealth {
 	switch {
 	case !row.IsFresh():
 		return InspectHealth{
@@ -1941,7 +1941,7 @@ func inspectCoordinationHealth(row state.RuntimeCoordination, handoff *state.Run
 			Status: "warning",
 			Reason: fmt.Sprintf("%d acknowledgement(s) are still pending", row.PendingAckCount),
 		}
-	case row.UnreadCount >= 5:
+	case row.UnreadCount >= mailBacklogThreshold:
 		return InspectHealth{
 			Status: "warning",
 			Reason: fmt.Sprintf("Unread mail backlog is %d messages", row.UnreadCount),
@@ -1959,7 +1959,9 @@ func inspectCoordinationHealth(row state.RuntimeCoordination, handoff *state.Run
 	}
 }
 
-func inspectCoordinationDetailFromRuntime(row *state.RuntimeCoordination, handoff *state.RuntimeHandoff, incidents []state.Incident) InspectCoordinationDetail {
+// inspectCoordinationDetailFromRuntime grades one agent's projected
+// coordination; mailBacklogThreshold is [alerts] mail_backlog_threshold.
+func inspectCoordinationDetailFromRuntime(row *state.RuntimeCoordination, handoff *state.RuntimeHandoff, incidents []state.Incident, mailBacklogThreshold int) InspectCoordinationDetail {
 	relatedIncidents := relatedIncidentIDsForCoordination(incidents, *row)
 	detail := InspectCoordinationDetail{
 		AgentName:        strings.TrimSpace(row.AgentName),
@@ -1971,13 +1973,13 @@ func inspectCoordinationDetailFromRuntime(row *state.RuntimeCoordination, handof
 		LastReceivedAt:   FormatTimestampPtr(row.LastReceivedAt),
 		RelatedIncidents: relatedIncidents,
 		Problems:         []adapters.CoordinationProblem{},
-		Health:           inspectCoordinationHealth(*row, handoff, relatedIncidents),
+		Health:           inspectCoordinationHealth(*row, handoff, relatedIncidents, mailBacklogThreshold),
 		Projection:       inspectProjectionInfoWithReasons(row.CollectedAt, row.StaleAfter, inspectProjectionStaleReasons(row.IsFresh())...),
 	}
 	if handoff != nil && strings.TrimSpace(handoff.SessionName) == detail.Session {
 		detail.Handoff = statusHandoffFromRuntime(handoff)
 	}
-	detail.Problems = inspectCoordinationProblems(*row, handoff, relatedIncidents)
+	detail.Problems = inspectCoordinationProblems(*row, handoff, relatedIncidents, mailBacklogThreshold)
 	return detail
 }
 
@@ -2469,8 +2471,12 @@ func GetInspectCoordination(opts InspectCoordinationOptions) (*InspectCoordinati
 		return output, nil
 	}
 
+	cfg, cfgErr := config.LoadMerged(projectDir, config.DefaultPath())
+	if cfgErr != nil {
+		cfg = nil
+	}
 	output.AgentName = strings.TrimSpace(coord.AgentName)
-	output.Detail = inspectCoordinationDetailFromRuntime(coord, handoff, incidents)
+	output.Detail = inspectCoordinationDetailFromRuntime(coord, handoff, incidents, adapters.MailBacklogThreshold(cfg))
 	sourceRows, _ := store.GetAllSourceHealth()
 	output.Diagnostics = buildCoordinationDiagnostics(output.Detail, sourceRows)
 

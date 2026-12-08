@@ -15,6 +15,7 @@ import (
 	agentpkg "github.com/Dicklesworthstone/ntm/internal/agent"
 	"github.com/Dicklesworthstone/ntm/internal/bv"
 	"github.com/Dicklesworthstone/ntm/internal/errsig"
+	"github.com/Dicklesworthstone/ntm/internal/status"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
 
@@ -85,9 +86,16 @@ func (g *Generator) GenerateAll() ([]Alert, []string) {
 	var alerts []Alert
 	var failed []string
 
+	// Without output-change evidence this run cannot tell a quiet pane from
+	// a recovered one, so it must leave agent_stuck alerts as last judged
+	// rather than clear them.
+	if g.config.AgentStuckMinutes > 0 && !g.judgesStuck() {
+		failed = append(failed, stuckAlertSourceRoot)
+	}
+
 	// Check agent states
 	if agentAlerts, failedSources, err := g.checkAgentStates(); err != nil {
-		failed = append(failed, "agents")
+		failed = append(failed, "agents", stuckAlertSourceRoot)
 	} else {
 		alerts = append(alerts, agentAlerts...)
 		if len(failedSources) > 0 {
@@ -138,12 +146,18 @@ func (g *Generator) scanAgentSessions(
 			continue
 		}
 
-		panes, err := getPanes(sess.Name)
-		if err != nil {
-			source := agentAlertSource(sess.Name)
+		markFailed := func(source string) {
 			if !failedSet[source] {
 				failedSet[source] = true
 				failedSources = append(failedSources, source)
+			}
+		}
+
+		panes, err := getPanes(sess.Name)
+		if err != nil {
+			markFailed(agentAlertSource(sess.Name))
+			if g.judgesStuck() {
+				markFailed(stuckAlertSource(sess.Name))
 			}
 			slog.Warn("failed to list panes during alert generation", "session", sess.Name, "error", err)
 			continue
@@ -175,7 +189,19 @@ func (g *Generator) scanAgentSessions(
 					LastSeenAt: time.Now(),
 					Count:      1,
 				})
+				// Without a capture this run cannot read the pane's state
+				// or output, so it keeps the last agent_stuck judgement
+				// rather than raising or clearing one on no evidence.
+				if g.judgesStuck() {
+					markFailed(stuckAlertSource(sess.Name))
+				}
 				continue
+			}
+
+			if alert, observed := g.detectStuck(sess.Name, pane, output, time.Now()); alert != nil {
+				alerts = append(alerts, *alert)
+			} else if !observed {
+				markFailed(stuckAlertSource(sess.Name))
 			}
 
 			// Strip ANSI and analyze
@@ -246,6 +272,83 @@ func agentAlertSource(session string) string {
 		return "agents"
 	}
 	return "agents:" + session
+}
+
+// stuckAlertSourceRoot is the source family of agent_stuck alerts. They are
+// kept apart from a session's other agent alerts because only a generator
+// holding output-change evidence (Config.PaneOutputQuietSince) can judge
+// them; any other run reports the family unchecked, so the tracker keeps the
+// last judgement instead of clearing it.
+const stuckAlertSourceRoot = "agent_stuck"
+
+func stuckAlertSource(session string) string {
+	session = strings.TrimSpace(session)
+	if session == "" {
+		return stuckAlertSourceRoot
+	}
+	return stuckAlertSourceRoot + ":" + session
+}
+
+// judgesStuck reports whether this run decides agent_stuck: the check is on
+// (agent_stuck_minutes > 0) and output-change evidence was supplied.
+func (g *Generator) judgesStuck() bool {
+	return g.config.AgentStuckMinutes > 0 && g.config.PaneOutputQuietSince != nil
+}
+
+// detectStuck raises agent_stuck for a pane that reads as busy but whose
+// output has not changed for alerts.agent_stuck_minutes.
+//
+// The quiet time is the pane's own: it comes from PaneOutputQuietSince,
+// which compares this capture with the pane's durable output-change record,
+// not from tmux's window-wide activity clock. The state is read by the same
+// canonical detector the status observer behind --robot-is-working and
+// assignment uses, given that quiet time as the pane's activity clock. A pane
+// at its idle prompt is waiting for work, which is a normal state, not a stuck
+// one; a pane in error or rate-limited already has its own alert. A working
+// or unknown state with frozen output is what stuck means. observed is false
+// only when the output record could not be read for this pane.
+func (g *Generator) detectStuck(session string, pane tmux.Pane, output string, now time.Time) (alert *Alert, observed bool) {
+	if !g.judgesStuck() {
+		return nil, true
+	}
+	minutes := g.config.AgentStuckMinutes
+	since, ok := g.config.PaneOutputQuietSince(session, pane, output)
+	if !ok {
+		return nil, false
+	}
+	quiet := now.Sub(since)
+	if quiet < time.Duration(minutes)*time.Minute {
+		return nil, true
+	}
+	reading := status.NewDetector().AnalyzeAtWithGeometry(pane.ID, pane.Title, string(pane.Type), output, since, now, pane.Width, pane.Height)
+	switch reading.State {
+	case status.StateIdle, status.StateError:
+		return nil, true
+	}
+	label := strings.TrimSpace(pane.Title)
+	if label == "" {
+		label = pane.ID
+	}
+	quietMinutes := int(quiet / time.Minute)
+	return &Alert{
+		ID:       generateAlertID(AlertAgentStuck, session, pane.ID),
+		Type:     AlertAgentStuck,
+		Severity: SeverityWarning,
+		Source:   stuckAlertSource(session),
+		Message:  fmt.Sprintf("Agent %s reads as %s but has produced no new output for %d min (threshold %d min)", label, reading.State, quietMinutes, minutes),
+		Session:  session,
+		Pane:     pane.ID,
+		Context: map[string]interface{}{
+			"pane_state":        string(reading.State),
+			"quiet_since":       since.UTC().Format(time.RFC3339),
+			"quiet_minutes":     quietMinutes,
+			"threshold_minutes": minutes,
+			"agent_type":        string(pane.Type),
+		},
+		CreatedAt:  now,
+		LastSeenAt: now,
+		Count:      1,
+	}, true
 }
 
 // detectErrorState checks pane output for error patterns

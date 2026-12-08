@@ -16,7 +16,9 @@ type AlertsOutput struct {
 
 func generatorOwnsAlertSource(source string) bool {
 	source = strings.TrimSpace(source)
-	return source == "agents" || strings.HasPrefix(source, "agents:") || source == "disk" || source == "beads"
+	return source == "agents" || strings.HasPrefix(source, "agents:") ||
+		source == stuckAlertSourceRoot || strings.HasPrefix(source, stuckAlertSourceRoot+":") ||
+		source == "disk" || source == "beads"
 }
 
 func preserveUnmanagedAlertSources(active []Alert, failed []string) []string {

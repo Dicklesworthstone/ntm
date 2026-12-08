@@ -932,6 +932,35 @@ func AlertConfigForProject(cfg *config.Config, projectDir string) alerts.Config 
 	return alertCfg
 }
 
+// paneOutputQuietSince is the evidence behind alerts.agent_stuck_minutes: the
+// durable output-change sequence (#246) that status, tail and the projection
+// refresh already advance for every agent pane. It folds the generator's own
+// capture into that record, so a pane whose output moved since the last
+// observer reads as quiet since now, then reports the time the output last
+// changed, or, when it never has, the time it was first recorded unchanged.
+// Both bound the pane's real quiet time from below. A nil store yields no
+// source; the generator then leaves agent_stuck alerts as last judged.
+func paneOutputQuietSince(store *state.Store) func(session string, pane tmux.Pane, output string) (time.Time, bool) {
+	if store == nil {
+		return nil
+	}
+	return func(session string, pane tmux.Pane, output string) (time.Time, bool) {
+		scope := outputSeqScope(session, pane.ID)
+		info, err := advanceOutputSequence(store, scope, outputSeqContentHash(output), time.Now().UTC())
+		if err != nil || info == nil {
+			return time.Time{}, false
+		}
+		if changedAt, ok := outputSequenceChangedAt(info); ok {
+			return changedAt, true
+		}
+		wm, err := store.GetWatermark(WatermarkTypeOutputSeq, scope)
+		if err != nil || wm == nil || wm.CreatedAt.IsZero() {
+			return time.Time{}, false
+		}
+		return wm.CreatedAt.UTC(), true
+	}
+}
+
 // AlertsOutput provides machine-readable alert information
 type AlertsOutput struct {
 	RobotResponse

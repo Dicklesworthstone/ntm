@@ -2,7 +2,6 @@ package adapters
 
 import (
 	"context"
-	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -69,9 +68,6 @@ func TestCollectUnavailableErrorNamesSectionReasons(t *testing.T) {
 	}
 	if !strings.Contains(msg, "coordination: "+strings.TrimSpace(batch.Coordination.Reason)) || !strings.Contains(batch.Coordination.Reason, "agent mail unavailable") {
 		t.Fatalf("error %q does not carry the coordination reason %q", msg, batch.Coordination.Reason)
-	}
-	if last := adapter.LastError(); !errors.Is(err, last) {
-		t.Fatalf("LastError() = %v, want the returned error", last)
 	}
 }
 

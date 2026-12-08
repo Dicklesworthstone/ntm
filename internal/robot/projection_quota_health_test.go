@@ -15,7 +15,6 @@ type projectionQuotaFixture struct {
 }
 
 func (p projectionQuotaFixture) Name() string                   { return "quota_backend" }
-func (p projectionQuotaFixture) LastError() error               { return p.err }
 func (p projectionQuotaFixture) Available(context.Context) bool { return p.err == nil }
 func (p projectionQuotaFixture) Collect(context.Context) (*adapters.SignalBatch, error) {
 	return p.batch, p.err

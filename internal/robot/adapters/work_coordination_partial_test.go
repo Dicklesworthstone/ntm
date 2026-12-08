@@ -394,7 +394,6 @@ type partialBatchAdapter struct{}
 
 func (p *partialBatchAdapter) Name() string                   { return "partial" }
 func (p *partialBatchAdapter) Available(context.Context) bool { return true }
-func (p *partialBatchAdapter) LastError() error               { return nil }
 func (p *partialBatchAdapter) Collect(context.Context) (*SignalBatch, error) {
 	work := NewWorkSection()
 	work.Available = true

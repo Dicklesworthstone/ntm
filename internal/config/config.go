@@ -537,7 +537,7 @@ func DefaultCheckpointsConfig() CheckpointsConfig {
 // AlertsConfig holds configuration for the alert system
 type AlertsConfig struct {
 	Enabled                 bool    `toml:"enabled"`                   // Top-level toggle for alerts
-	AgentStuckMinutes       int     `toml:"agent_stuck_minutes"`       // Minutes without output before alerting
+	AgentStuckMinutes       int     `toml:"agent_stuck_minutes"`       // Minutes a busy agent may go without new output before alerting (idle agents never alert)
 	DiskLowThresholdGB      float64 `toml:"disk_low_threshold_gb"`     // Minimum free disk space (GB)
 	DiskFullHorizonHours    float64 `toml:"disk_full_horizon_hours"`   // Alert when disk is projected full within this many hours (0 = disabled)
 	MailBacklogThreshold    int     `toml:"mail_backlog_threshold"`    // Unread messages before alerting
@@ -4247,7 +4247,7 @@ func Print(cfg *Config, w io.Writer) error {
 	fmt.Fprintln(w, "[alerts]")
 	fmt.Fprintln(w, "# Alert system configuration for proactive problem detection")
 	fmt.Fprintf(w, "enabled = %t\n", cfg.Alerts.Enabled)
-	fmt.Fprintf(w, "agent_stuck_minutes = %d    # Minutes without output before alerting\n", cfg.Alerts.AgentStuckMinutes)
+	fmt.Fprintf(w, "agent_stuck_minutes = %d    # Minutes a busy agent may go without new output before alerting\n", cfg.Alerts.AgentStuckMinutes)
 	fmt.Fprintf(w, "disk_low_threshold_gb = %.1f  # Minimum free disk space (GB)\n", cfg.Alerts.DiskLowThresholdGB)
 	fmt.Fprintf(w, "disk_full_horizon_hours = %.1f # Alert when disk is projected full within this many hours (0 = disabled)\n", cfg.Alerts.DiskFullHorizonHours)
 	fmt.Fprintf(w, "mail_backlog_threshold = %d  # Unread messages before alerting\n", cfg.Alerts.MailBacklogThreshold)

@@ -27,9 +27,22 @@ const (
 	defaultThreadStaleAfter          = 24 * time.Hour
 	defaultReservationExpiringWithin = time.Hour
 	defaultConflictWindow            = 30 * time.Minute
-	defaultMailBacklogThreshold      = 5
 	defaultSafePreviewLimit          = 120
 )
+
+// defaultMailBacklogThreshold is [alerts] mail_backlog_threshold's default,
+// for collections that run without a loaded config.
+var defaultMailBacklogThreshold = config.DefaultAlertsConfig().MailBacklogThreshold
+
+// MailBacklogThreshold resolves [alerts] mail_backlog_threshold, the unread
+// count at which mail is a backlog problem, for every surface that grades it.
+// A nil config or a non-positive value means the default.
+func MailBacklogThreshold(cfg *config.Config) int {
+	if cfg != nil && cfg.Alerts.MailBacklogThreshold > 0 {
+		return cfg.Alerts.MailBacklogThreshold
+	}
+	return defaultMailBacklogThreshold
+}
 
 // WorkSection normalizes beads and bv state into one stable projection shape.
 type WorkSection struct {
@@ -273,10 +286,14 @@ func DefaultWorkCoordinationAdapterConfig(projectDir string) WorkCoordinationAda
 	// as interactive Agent Mail users. Fail closed on invalid global config.
 	mailCfg, mailErr := config.LoadMerged(projectDir, config.DefaultPath())
 	mailEnabled, mailURL, mailToken := false, "", ""
+	mailBacklogThreshold := MailBacklogThreshold(nil)
 	if mailErr == nil {
 		mailEnabled = mailCfg.AgentMail.Enabled
 		mailURL = mailCfg.AgentMail.URL
 		mailToken = mailCfg.AgentMail.Token
+		// The swarm-wide unread backlog problem is the operator's
+		// [alerts] mail_backlog_threshold, not a private constant.
+		mailBacklogThreshold = MailBacklogThreshold(mailCfg)
 	}
 	return WorkCoordinationAdapterConfig{
 		ProjectDir:                projectDir,
@@ -284,7 +301,7 @@ func DefaultWorkCoordinationAdapterConfig(projectDir string) WorkCoordinationAda
 		ThreadStaleAfter:          defaultThreadStaleAfter,
 		ReservationExpiringWithin: defaultReservationExpiringWithin,
 		ConflictWindow:            defaultConflictWindow,
-		MailBacklogThreshold:      defaultMailBacklogThreshold,
+		MailBacklogThreshold:      mailBacklogThreshold,
 		AgentMailEnabled:          mailEnabled,
 		AgentMailURL:              mailURL,
 		AgentMailToken:            mailToken,
@@ -297,8 +314,7 @@ func DefaultWorkCoordinationAdapterConfig(projectDir string) WorkCoordinationAda
 
 // WorkCoordinationAdapter collects work and coordination state from live sources.
 type WorkCoordinationAdapter struct {
-	config  WorkCoordinationAdapterConfig
-	lastErr error
+	config WorkCoordinationAdapterConfig
 }
 
 // NewWorkCoordinationAdapter constructs a live work/coordination adapter.
@@ -370,16 +386,13 @@ func (a *WorkCoordinationAdapter) Collect(ctx context.Context) (*SignalBatch, er
 	// false "queue dry" status. collectWork surfaces its own context errors;
 	// collectCoordination degrades in-section (Available=false + Reason).
 	if workErr != nil {
-		a.lastErr = workErr
 		return batch, workErr
 	}
 
 	if (work == nil || !work.Available) && (coordination == nil || !coordination.Available) {
-		a.lastErr = sourcesUnavailableError(work, coordination)
-		return batch, a.lastErr
+		return batch, sourcesUnavailableError(work, coordination)
 	}
 
-	a.lastErr = nil
 	return batch, nil
 }
 
@@ -398,11 +411,6 @@ func sourcesUnavailableError(work *WorkSection, coordination *CoordinationSectio
 		coordinationReason = firstNonEmpty(strings.TrimSpace(coordination.Reason), "coordination data unavailable")
 	}
 	return fmt.Errorf("work/coordination sources unavailable (work: %s; coordination: %s)", workReason, coordinationReason)
-}
-
-// LastError returns the most recent collection failure.
-func (a *WorkCoordinationAdapter) LastError() error {
-	return a.lastErr
 }
 
 func (a *WorkCoordinationAdapter) collectWork(ctx context.Context) (*WorkSection, error) {

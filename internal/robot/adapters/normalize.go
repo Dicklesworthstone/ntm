@@ -16,11 +16,9 @@ type SignalAdapter interface {
 	// Available returns true if the signal source is reachable
 	Available(ctx context.Context) bool
 
-	// Collect gathers current signal state
+	// Collect gathers current signal state. A failed collection reports its
+	// error here; the aggregator turns it into the source's health.
 	Collect(ctx context.Context) (*SignalBatch, error)
-
-	// LastError returns the most recent collection error
-	LastError() error
 }
 
 // SignalBatch contains normalized signals from a source

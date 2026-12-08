@@ -383,7 +383,7 @@ notify = true                # Send notification on rate limit
 
 [alerts]
 enabled = true                    # Top-level toggle for the alert system
-agent_stuck_minutes = 5           # Minutes without output before alerting
+agent_stuck_minutes = 5           # Minutes a busy agent may go without new output before alerting (idle agents never alert)
 disk_low_threshold_gb = 5.0       # Minimum free disk space (GB)
 mail_backlog_threshold = 10       # Unread messages before alerting
 bead_stale_hours = 24             # Hours before an in-progress bead is stale

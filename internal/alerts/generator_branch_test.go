@@ -3,6 +3,7 @@ package alerts
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
@@ -349,6 +350,121 @@ func TestScanAgentSessions_SkipsUserAndServicePanes(t *testing.T) {
 	}
 	if len(captured) != 1 || captured[0] != "%1" {
 		t.Fatalf("expected only agent pane %%1 to be captured (user %%2 and service %%3 skipped), got %v", captured)
+	}
+}
+
+// TestAgentStuckJudgement covers the branches of the agent_stuck check
+// (bd-1f1h6) that the projection-refresh test does not reach: the threshold
+// boundary, each pane state the canonical status detector can report, a pane
+// whose output record cannot be read or whose output cannot be captured, and
+// the tracker lifecycle that lets a run without evidence keep, and a run
+// with evidence clear, an earlier judgement.
+func TestAgentStuckJudgement(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+	const (
+		claudeWorking     = "✻ Thinking… (esc to interrupt · 12s)\n❯\n⏵⏵ bypass permissions on"
+		claudeIdle        = "✻ Cooked for 2s\n❯"
+		claudeRateLimited = "API Error: Rate limit reached for requests\nPlease try again later"
+		codexUnreadable   = "Applying edits to internal/robot/robot_projection.go across 14 hunks"
+	)
+	panes := []tmux.Pane{
+		{ID: "%1", Title: "proj__cc_1", Type: tmux.AgentClaude},
+		{ID: "%2", Title: "proj__cod_1", Type: tmux.AgentCodex},
+		{ID: "%3", Title: "proj__cc_2", Type: tmux.AgentClaude},
+		{ID: "%4", Title: "proj__cc_3", Type: tmux.AgentClaude},
+		{ID: "%5", Title: "proj__cc_4", Type: tmux.AgentClaude},
+		{ID: "%6", Title: "proj__cod_2", Type: tmux.AgentCodex},
+	}
+	output := map[string]string{
+		"%1": claudeWorking,     // working, frozen: stuck
+		"%2": claudeWorking,     // working, but quiet just short of the threshold
+		"%3": claudeWorking,     // its output record cannot be read
+		"%4": claudeIdle,        // at its idle prompt: waiting for work, not stuck
+		"%5": claudeRateLimited, // rate-limited: has its own alert
+		"%6": codexUnreadable,   // the detector cannot tell: unknown, frozen: stuck
+	}
+	quietSince := map[string]time.Time{
+		"%1": now.Add(-6 * time.Minute),               // past a 5 minute threshold
+		"%2": now.Add(-5*time.Minute + 2*time.Second), // just short of it
+		"%4": now.Add(-30 * time.Minute),
+		"%5": now.Add(-30 * time.Minute),
+		"%6": now.Add(-7 * time.Minute),
+	} // %3: its record cannot be read
+	scanPanes := func(minutes int, evidence bool, panes []tmux.Pane, capture func(string, int) (string, error)) ([]Alert, []string) {
+		cfg := Config{Enabled: true, AgentStuckMinutes: minutes}
+		if evidence {
+			cfg.PaneOutputQuietSince = func(session string, pane tmux.Pane, got string) (time.Time, bool) {
+				if session != "proj" || got != output[pane.ID] {
+					t.Errorf("evidence asked for session %q pane %s with output %q", session, pane.ID, got)
+				}
+				since, ok := quietSince[pane.ID]
+				return since, ok
+			}
+		}
+		g := &Generator{config: cfg}
+		return g.scanAgentSessions(
+			[]tmux.Session{{Name: "proj"}},
+			func(string) ([]tmux.Pane, error) { return panes, nil },
+			capture,
+		)
+	}
+	capture := func(paneID string, _ int) (string, error) { return output[paneID], nil }
+	scan := func(minutes int, evidence bool) ([]Alert, []string) {
+		return scanPanes(minutes, evidence, panes, capture)
+	}
+	stuckOnly := func(alerts []Alert) map[string]Alert {
+		byPane := map[string]Alert{}
+		for _, alert := range alerts {
+			if alert.Type == AlertAgentStuck {
+				byPane[alert.Pane] = alert
+			}
+		}
+		return byPane
+	}
+
+	all, failed := scan(5, true)
+	got := stuckOnly(all)
+	if len(got) != 2 || got["%1"].ID == "" || got["%6"].ID == "" {
+		t.Fatalf("stuck alerts = %+v, want %%1 (working) and %%6 (unknown) only", got)
+	}
+	working := got["%1"]
+	if working.Severity != SeverityWarning || working.Source != stuckAlertSource("proj") ||
+		working.ID != generateAlertID(AlertAgentStuck, "proj", "%1") || working.Context["pane_state"] != "working" ||
+		!strings.Contains(working.Message, "proj__cc_1 reads as working but has produced no new output for 6 min (threshold 5 min)") {
+		t.Fatalf("working-pane stuck alert = %+v", working)
+	}
+	if got["%6"].Context["pane_state"] != "unknown" {
+		t.Fatalf("unreadable-state stuck alert = %+v, want pane_state unknown", got["%6"])
+	}
+	if len(failed) != 1 || failed[0] != stuckAlertSource("proj") {
+		t.Fatalf("failed sources = %v, want the session's stuck family (pane %%3 unreadable)", failed)
+	}
+	// A pane whose output cannot be captured keeps the last judgement.
+	crashed, failed := scanPanes(5, true, panes[:1], func(string, int) (string, error) { return "", assertErr("capture failed") })
+	if len(stuckOnly(crashed)) != 0 || len(failed) != 1 || failed[0] != stuckAlertSource("proj") {
+		t.Fatalf("an uncapturable pane: alerts %+v, failed %v; want no stuck verdict and the stuck family unchecked", crashed, failed)
+	}
+	if all, failed := scan(0, true); len(stuckOnly(all)) != 0 || len(failed) != 0 {
+		t.Fatalf("agent_stuck_minutes = 0 must disable the check: %+v, %v", all, failed)
+	}
+	if all, failed := scan(5, false); len(stuckOnly(all)) != 0 || len(failed) != 0 {
+		t.Fatalf("a scan without evidence must neither raise nor fail per session: %+v, %v", all, failed)
+	}
+
+	// The tracker keeps a stuck alert through a run that could not judge it
+	// (GenerateAll reports the family root as failed) and clears it after a
+	// run that judged the pane active.
+	tracker := NewTracker(DefaultConfig())
+	stuck := []Alert{working}
+	tracker.Update(stuck, nil)
+	tracker.Update(nil, []string{stuckAlertSourceRoot})
+	if active := tracker.GetActive(); len(active) != 1 || active[0].Type != AlertAgentStuck {
+		t.Fatalf("an unjudged run cleared agent_stuck: %+v", active)
+	}
+	tracker.Update(nil, nil)
+	if active := tracker.GetActive(); len(active) != 0 {
+		t.Fatalf("a judging run that saw no stuck pane left %+v active", active)
 	}
 }
 

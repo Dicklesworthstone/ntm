@@ -12,6 +12,7 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/integrations/caut"
 	"github.com/Dicklesworthstone/ntm/internal/quota"
 	"github.com/Dicklesworthstone/ntm/internal/ratelimit"
+	"github.com/Dicklesworthstone/ntm/internal/robot/adapters"
 	"github.com/Dicklesworthstone/ntm/internal/tools"
 )
 
@@ -165,6 +166,44 @@ func GetQuotaStatus() (*QuotaStatusOutput, error) {
 // GetQuotaStatusForProject returns quota status information with rate-limit
 // tracker overlays loaded from projectDir (or the current working directory when empty).
 func GetQuotaStatusForProject(projectDir string) (*QuotaStatusOutput, error) {
+	quotaInfo, _, cacheErr := collectQuotaInfo(projectDir, true)
+	if cacheErr != nil {
+		output := &QuotaStatusOutput{
+			RobotResponse: NewErrorResponse(cacheErr, ErrCodeInternalError, "caut polling error - data may be stale"),
+			Quota:         quotaInfo,
+		}
+		// Still include the data even with error
+		output.Success = true // Partial success
+		return output, nil
+	}
+
+	return &QuotaStatusOutput{
+		RobotResponse: NewRobotResponse(true),
+		Quota:         quotaInfo,
+	}, nil
+}
+
+// collectQuotaInfo is the one quota read behind --robot-quota-status and the
+// runtime projection's quota rows: caut's usage cache (refilled when stale),
+// caut's provider details, optionally caam's live subscription windows, and
+// the project's rate-limit tracker overlay. The error is caut's last polling
+// error; the data it accompanies is still the best available reading.
+//
+// cautMeasured names the providers whose usage percent caut actually
+// reported (a primary rate window). Elsewhere a zero percent means no
+// reading, which ProviderQuota cannot tell apart from an idle account. It does
+// not cover percentages the caam overlay fills in.
+//
+// Its budgets are its own, never a caller's deadline: the caut refill and
+// availability probe write process-wide caches, and a read cut short by an
+// impatient caller would be recorded there as caut's own failure. Callers
+// that must answer sooner wait on it instead (quotaProjectionAdapter).
+//
+// liveSeatWindows runs `caam limits`, which reaches provider APIs and may take
+// most of a minute (caam allows itself 60s). Interactive quota queries pay
+// that; the projection refresh, which runs before robot commands on a 10s
+// budget, does not.
+func collectQuotaInfo(projectDir string, liveSeatWindows bool) (info QuotaInfo, cautMeasured map[string]bool, err error) {
 	poller := caut.GetGlobalPoller()
 	refreshCautQuotaCache(poller)
 	cache := poller.GetCache()
@@ -184,6 +223,7 @@ func GetQuotaStatusForProject(projectDir string) (*QuotaStatusOutput, error) {
 		CautAvailable: available,
 		Providers:     make(map[string]ProviderQuota),
 	}
+	cautMeasured = make(map[string]bool)
 
 	// Get cached status
 	status := snap.Status
@@ -203,6 +243,9 @@ func GetQuotaStatusForProject(projectDir string) (*QuotaStatusOutput, error) {
 				continue
 			}
 			providerName := canonicalRobotProvider(p.Name)
+			if p.HasQuota {
+				cautMeasured[providerName] = true
+			}
 
 			providerQuota := ProviderQuota{
 				UsagePercent: p.QuotaUsed,
@@ -266,9 +309,11 @@ func GetQuotaStatusForProject(projectDir string) (*QuotaStatusOutput, error) {
 	// caam allows itself 60s for them. Inheriting the 5s would make every
 	// overlay call time out and the fix silently do nothing in production
 	// while stubbed tests still passed.
-	limitsCtx, limitsCancel := context.WithTimeout(context.Background(), caamLimitsOverlayTimeout)
-	defer limitsCancel()
-	applyLiveProviderQuota(limitsCtx, &quotaInfo)
+	if liveSeatWindows {
+		limitsCtx, limitsCancel := context.WithTimeout(context.Background(), caamLimitsOverlayTimeout)
+		defer limitsCancel()
+		applyLiveProviderQuota(limitsCtx, &quotaInfo)
+	}
 
 	overlayDir := strings.TrimSpace(projectDir)
 	if overlayDir == "" {
@@ -282,19 +327,9 @@ func GetQuotaStatusForProject(projectDir string) (*QuotaStatusOutput, error) {
 
 	// Check for cache errors
 	if errTime, err := cache.GetLastError(); err != nil && !errTime.IsZero() {
-		output := &QuotaStatusOutput{
-			RobotResponse: NewErrorResponse(err, ErrCodeInternalError, "caut polling error - data may be stale"),
-			Quota:         quotaInfo,
-		}
-		// Still include the data even with error
-		output.Success = true // Partial success
-		return output, nil
+		return quotaInfo, cautMeasured, err
 	}
-
-	return &QuotaStatusOutput{
-		RobotResponse: NewRobotResponse(true),
-		Quota:         quotaInfo,
-	}, nil
+	return quotaInfo, cautMeasured, nil
 }
 
 // caamLimitsOverlayTimeout bounds the live-window overlay on the robot status
@@ -631,5 +666,128 @@ func applyRateLimitTrackerOverlay(dir string, quotaInfo *QuotaInfo) {
 			}
 			quotaInfo.Providers[key] = pq
 		}
+	}
+}
+
+// quotaProjectionAdapter feeds the runtime projection's quota rows (the
+// snapshot's quota section, --robot-inspect-quota) from the read
+// --robot-quota-status serves. Before it, those rows had no producer and both
+// surfaces were always empty.
+type quotaProjectionAdapter struct {
+	projectDir string
+}
+
+// newQuotaProjectionAdapter returns nil when caut is not installed. The
+// refresh then has no quota source it can afford to poll (caam's live windows
+// are left to --robot-quota-status, see collectQuotaInfo), and an adapter that
+// could only fail would mark every quota-less host degraded.
+func newQuotaProjectionAdapter(projectDir string) *quotaProjectionAdapter {
+	if _, installed := tools.NewCautAdapter().Detect(); !installed {
+		return nil
+	}
+	return &quotaProjectionAdapter{projectDir: projectDir}
+}
+
+// Name keys the adapter's source health; "caut" is the source the degraded
+// feature map ties to quota_status and account_rotation.
+func (a *quotaProjectionAdapter) Name() string {
+	return "caut"
+}
+
+// Available reports whether a collection can run; caut's presence was
+// established when the adapter was built.
+func (a *quotaProjectionAdapter) Available(ctx context.Context) bool {
+	return ctx == nil || ctx.Err() == nil
+}
+
+// Collect reads quota through collectQuotaInfo, without caam's live windows.
+// That read keeps its own budgets; when ctx ends first the adapter reports
+// the deadline and the read completes in the background, leaving its result
+// in caut's cache for the next refresh.
+func (a *quotaProjectionAdapter) Collect(ctx context.Context) (*adapters.SignalBatch, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	type reading struct {
+		info     QuotaInfo
+		measured map[string]bool
+		err      error
+	}
+	done := make(chan reading, 1)
+	go func() {
+		info, measured, err := collectQuotaInfo(a.projectDir, false)
+		done <- reading{info: info, measured: measured, err: err}
+	}()
+	select {
+	case got := <-done:
+		batch := &adapters.SignalBatch{
+			Source:      a.Name(),
+			CollectedAt: time.Now(),
+			Quota:       quotaSectionFromInfo(got.info, got.measured),
+		}
+		if got.err != nil {
+			return batch, fmt.Errorf("caut quota read: %w", got.err)
+		}
+		return batch, nil
+	case <-ctx.Done():
+		return nil, fmt.Errorf("collect quota: %w", ctx.Err())
+	}
+}
+
+// quotaSectionFromInfo maps the per-provider quota reading onto projection
+// accounts. The reading is per provider, so each provider is one account,
+// named by caut's account email when caut reports one and by the provider
+// otherwise (--robot-inspect-quota=claude/claude). Only a percentage caut
+// measured is projected as known (see collectQuotaInfo).
+func quotaSectionFromInfo(info QuotaInfo, measured map[string]bool) *adapters.QuotaSection {
+	section := &adapters.QuotaSection{Accounts: []adapters.AccountQuota{}}
+	for _, provider := range sortedMapKeys(info.Providers) {
+		pq := info.Providers[provider]
+		account := adapters.AccountQuota{
+			ID:            robotFirstNonEmpty(pq.AccountEmail, provider),
+			Provider:      provider,
+			TokensUsed:    pq.TokensUsed,
+			TokensLimit:   pq.TokensLimit,
+			RequestsUsed:  pq.RequestsUsed,
+			RequestsLimit: pq.RequestsLimit,
+			CostUSD:       pq.CostUSD,
+			ResetAt:       pq.ResetAt,
+		}
+		// Without a primary rate window caut leaves the percentage at zero
+		// (even when it has other windows); that is no reading, not an idle
+		// account.
+		if measured[provider] {
+			pct := pq.UsagePercent
+			account.UsagePercent = &pct
+		}
+		account.Status, account.ReasonCode = quotaAccountState(pq, account.UsagePercent != nil)
+		section.Accounts = append(section.Accounts, account)
+	}
+	section.Available = len(section.Accounts) > 0
+	if !section.Available {
+		section.Reason = "caut reported no provider quota"
+	}
+	section.Summary = snapshotQuotaSummary(section.Accounts)
+	return section
+}
+
+// quotaAccountState grades one provider reading in the projection's quota
+// vocabulary. Only a measured percentage can make it critical or exceeded,
+// and only a measured one can call it ok: without one the quota is
+// unavailable, whatever the provider's status field defaulted to.
+func quotaAccountState(pq ProviderQuota, usageKnown bool) (string, adapters.ReasonCode) {
+	switch {
+	case usageKnown && pq.UsagePercent >= 100:
+		return "exceeded", adapters.ReasonQuotaExceededTokens
+	case pq.RateLimited || (usageKnown && pq.UsagePercent >= 95):
+		return "critical", adapters.ReasonQuotaCriticalTokens
+	case usageKnown && pq.UsagePercent >= 80:
+		return "warning", adapters.ReasonQuotaWarningTokens
+	case pq.RateLimit != nil && pq.RateLimit.InCooldown:
+		return "warning", adapters.ReasonQuotaWarningRateLimit
+	case !usageKnown:
+		return "warning", adapters.ReasonQuotaUnavailable
+	default:
+		return "ok", adapters.ReasonQuotaOK
 	}
 }
