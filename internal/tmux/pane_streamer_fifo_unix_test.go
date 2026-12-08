@@ -4,9 +4,12 @@ package tmux
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime/pprof"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -19,10 +22,11 @@ func TestPaneStreamerRealFIFOStreamsUnterminatedAndJoinsIdleShutdown(t *testing.
 	if err := createFIFO(fifoPath); err != nil {
 		t.Fatalf("createFIFO: %v", err)
 	}
-	fifo, err := os.OpenFile(fifoPath, os.O_RDWR, os.ModeNamedPipe)
+	fifo, err := openPaneStreamFIFO(fifoPath)
 	if err != nil {
 		t.Fatalf("open FIFO: %v", err)
 	}
+	fifoFD, fifoStat := fifoDescriptorIdentity(t, fifo)
 	t.Cleanup(func() { _ = fifo.Close() })
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -90,8 +94,9 @@ func TestPaneStreamerRealFIFOStreamsUnterminatedAndJoinsIdleShutdown(t *testing.
 		t.Fatalf("giant output mismatch: got %d bytes, want %d bytes", assembled.Len(), len(giant))
 	}
 
-	// 4. Planted negative: shutting down an idle real Linux FIFO must unblock
-	// the reader goroutine and join promptly without hanging.
+	// 4. Shutting down an idle real FIFO must unblock the reader goroutine,
+	// join it promptly and close the descriptor. A FIFO opened with
+	// os.OpenFile on darwin stays in read(2) here (bd-9lap9).
 	close(stopCh)
 	_ = fifo.Close()
 	select {
@@ -100,8 +105,240 @@ func TestPaneStreamerRealFIFOStreamsUnterminatedAndJoinsIdleShutdown(t *testing.
 			t.Fatalf("idle FIFO shutdown returned error: %v", err)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("real Linux FIFO shutdown left reader goroutine blocked")
+		t.Fatalf("real FIFO shutdown left reader goroutine blocked (FIFO descriptor %d still open: %v)",
+			fifoFD, fifoDescriptorOpen(fifoFD, fifoStat))
 	}
+	if fifoDescriptorOpen(fifoFD, fifoStat) {
+		t.Fatalf("FIFO descriptor %d still open after the reader joined", fifoFD)
+	}
+}
+
+// TestPaneStreamerStopReleasesIdlePipePaneReader goes through Start, tmux
+// pipe-pane and runFIFOReader, lets the reader go idle inside Read, and then
+// requires Stop to return, close the FIFO descriptor and end every goroutine
+// the stream started. On darwin a FIFO opened with os.OpenFile sat in a
+// blocking read(2) that Close could not interrupt, so Stop never returned and
+// the reader goroutine and descriptor leaked (bd-9lap9).
+//
+// The target is a pane ID, as serve uses, so the FIFO name contains '%'; the
+// directory adds '#' and '%'. tmux expands both in the pipe-pane command, and
+// unescaped they sent the pane's output to some other file.
+func TestPaneStreamerStopReleasesIdlePipePaneReader(t *testing.T) {
+	t.Parallel()
+
+	session := createTestSession(t)
+	panes, err := GetPanes(session)
+	if err != nil {
+		t.Fatalf("GetPanes: %v", err)
+	}
+	if len(panes) == 0 {
+		t.Fatal("test session has no panes")
+	}
+	target := panes[0].ID
+	if !strings.HasPrefix(target, "%") {
+		t.Fatalf("pane ID %q is not a %%N pane ID", target)
+	}
+	marker := fmt.Sprintf("bd9lap9_%d_%d", os.Getpid(), time.Now().UnixNano())
+
+	events := make(chan StreamEvent, 256)
+	ps := NewPaneStreamer(nil, target, func(ev StreamEvent) {
+		select {
+		case events <- ev:
+		default:
+		}
+	}, PaneStreamerConfig{
+		FIFODir:       filepath.Join(t.TempDir(), "streams #S %H"),
+		FlushInterval: 10 * time.Millisecond,
+	})
+
+	// Goroutines inherit profiler labels from the goroutine that starts them,
+	// so this label marks exactly the goroutines this stream starts.
+	const labelKey = "ntm_test_pane_stream"
+	var startErr error
+	pprof.Do(context.Background(), pprof.Labels(labelKey, marker), func(ctx context.Context) {
+		startErr = ps.Start(ctx)
+	})
+	if startErr != nil {
+		t.Fatalf("Start: %v", startErr)
+	}
+	// Bounded so a regression fails this test instead of hanging the package.
+	t.Cleanup(func() { stopPaneStreamerWithin(ps, 5*time.Second) })
+	if ps.UsingFallback() {
+		t.Fatal("stream fell back to polling; the pipe-pane FIFO reader is not under test")
+	}
+
+	if err := SendKeys(target, "echo "+marker, true); err != nil {
+		t.Fatalf("SendKeys: %v", err)
+	}
+	deadline := time.After(10 * time.Second)
+	var output strings.Builder
+	for !strings.Contains(output.String(), marker) {
+		select {
+		case ev := <-events:
+			if ev.IsFull {
+				t.Fatalf("got a polling snapshot, want pipe-pane output: %+v", ev)
+			}
+			// The pane echoes keystrokes, so fragments are joined before matching.
+			output.WriteString(strings.Join(ev.Lines, "\n"))
+		case <-deadline:
+			t.Fatalf("pane output never arrived through the pipe-pane FIFO; received %q", output.String())
+		}
+	}
+	// Let the shell finish echoing so the reader is parked in an idle Read.
+	const quietPeriod = 300 * time.Millisecond
+	quiet := time.NewTimer(quietPeriod)
+	defer quiet.Stop()
+	for idle := false; !idle; {
+		select {
+		case <-events:
+			quiet.Reset(quietPeriod)
+		case <-quiet.C:
+			idle = true
+		}
+	}
+
+	ps.fifoMu.Lock()
+	fifo := ps.fifo
+	ps.fifoMu.Unlock()
+	if fifo == nil {
+		t.Fatal("reader delivered output without publishing its FIFO descriptor")
+	}
+	fifoFD, fifoStat := fifoDescriptorIdentity(t, fifo)
+	fifoPath := ps.fifoPath
+	// runFIFOReader and readOutputStream's reader goroutine.
+	if n := labelledGoroutines(t, labelKey, marker); n < 2 {
+		t.Fatalf("found %d labelled stream goroutines before Stop, want at least 2", n)
+	}
+
+	if !stopPaneStreamerWithin(ps, 5*time.Second) {
+		t.Fatalf("Stop did not return for an idle pipe-pane stream: FIFO descriptor %d open=%v, %d stream goroutines alive",
+			fifoFD, fifoDescriptorOpen(fifoFD, fifoStat), labelledGoroutines(t, labelKey, marker))
+	}
+	if fifoDescriptorOpen(fifoFD, fifoStat) {
+		t.Fatalf("FIFO descriptor %d still open after Stop", fifoFD)
+	}
+	if _, err := os.Lstat(fifoPath); !os.IsNotExist(err) {
+		t.Fatalf("FIFO %s not removed after Stop: %v", fifoPath, err)
+	}
+	// Stop joins the goroutines; each still has to return from its last
+	// deferred call before it leaves the profile.
+	for wait := time.Now().Add(2 * time.Second); ; {
+		n := labelledGoroutines(t, labelKey, marker)
+		if n == 0 {
+			break
+		}
+		if time.Now().After(wait) {
+			t.Fatalf("%d stream goroutines still alive after Stop", n)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// The stream reader opens only a FIFO at the exact path it created: never a
+// regular file or a symlink planted in its place, and never a missing path.
+func TestOpenPaneStreamFIFORejectsNonFIFOs(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	fifoPath := filepath.Join(dir, "real.fifo")
+	if err := createFIFO(fifoPath); err != nil {
+		t.Fatalf("createFIFO: %v", err)
+	}
+	regular := filepath.Join(dir, "regular")
+	if err := os.WriteFile(regular, []byte("not a pipe"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link.fifo")
+	if err := os.Symlink(fifoPath, link); err != nil {
+		t.Fatal(err)
+	}
+	for name, path := range map[string]string{
+		"regular file":    regular,
+		"symlink to FIFO": link,
+		"missing path":    filepath.Join(dir, "missing.fifo"),
+		"directory":       dir,
+	} {
+		if f, err := openPaneStreamFIFO(path); err == nil {
+			_ = f.Close()
+			t.Errorf("%s: openPaneStreamFIFO(%q) succeeded", name, path)
+		}
+	}
+	f, err := openPaneStreamFIFO(fifoPath)
+	if err != nil {
+		t.Fatalf("openPaneStreamFIFO(FIFO): %v", err)
+	}
+	_ = f.Close()
+}
+
+// stopPaneStreamerWithin reports whether Stop returned within d. A Stop that
+// does not return is left running in its goroutine.
+func stopPaneStreamerWithin(ps *PaneStreamer, d time.Duration) bool {
+	stopped := make(chan struct{})
+	go func() {
+		ps.Stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+		return true
+	case <-time.After(d):
+		return false
+	}
+}
+
+// fifoDescriptorIdentity returns the descriptor number behind f and what it
+// refers to, without the side effects of (*os.File).Fd.
+func fifoDescriptorIdentity(t *testing.T, f *os.File) (int, syscall.Stat_t) {
+	t.Helper()
+	conn, err := f.SyscallConn()
+	if err != nil {
+		t.Fatalf("SyscallConn: %v", err)
+	}
+	fd := -1
+	if err := conn.Control(func(raw uintptr) { fd = int(raw) }); err != nil {
+		t.Fatalf("Control: %v", err)
+	}
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil {
+		t.Fatalf("fstat descriptor %d: %v", fd, err)
+	}
+	if st.Mode&syscall.S_IFMT != syscall.S_IFIFO {
+		t.Fatalf("descriptor %d is not a FIFO (mode %#o)", fd, st.Mode)
+	}
+	return fd, st
+}
+
+// fifoDescriptorOpen reports whether fd still refers to the FIFO identified by
+// want. A closed descriptor fails fstat; a number already reused by another
+// open file refers to a different inode.
+func fifoDescriptorOpen(fd int, want syscall.Stat_t) bool {
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil {
+		return false
+	}
+	return st.Dev == want.Dev && st.Ino == want.Ino
+}
+
+// labelledGoroutines counts live goroutines carrying the profiler label
+// key=value.
+func labelledGoroutines(t *testing.T, key, value string) int {
+	t.Helper()
+	var profile strings.Builder
+	if err := pprof.Lookup("goroutine").WriteTo(&profile, 1); err != nil {
+		t.Fatalf("goroutine profile: %v", err)
+	}
+	label := fmt.Sprintf("%q:%q", key, value)
+	total := 0
+	for _, record := range strings.Split(profile.String(), "\n\n") {
+		if !strings.Contains(record, "\n# labels: {") || !strings.Contains(record, label) {
+			continue
+		}
+		var n int
+		if _, err := fmt.Sscanf(record, "%d @", &n); err != nil {
+			t.Fatalf("parse goroutine profile record %q: %v", record, err)
+		}
+		total += n
+	}
+	return total
 }
 
 func TestPaneStreamerClampsSubRuneMaxBytesPerEvent(t *testing.T) {

@@ -15,6 +15,10 @@ func createFIFO(path string) error {
 	return errors.New("FIFO/named pipes not supported on Windows (tmux is Unix-only)")
 }
 
+func openPaneStreamFIFO(string) (*os.File, error) {
+	return nil, errors.New("FIFO/named pipes not supported on Windows (tmux is Unix-only)")
+}
+
 func openLaunchEnvironmentWriter(context.Context, string) (*os.File, error) {
 	return nil, errors.New("recovery environment pipes are not supported on Windows")
 }

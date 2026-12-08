@@ -277,9 +277,16 @@ func (ps *PaneStreamer) nextSeq() int64 {
 	return atomic.AddInt64(&ps.seq, 1)
 }
 
+// pipePaneLiteral keeps tmux from rewriting a pipe-pane command: tmux expands
+// it as a format ('#') and through strftime(3) ('%') before a shell sees it.
+var pipePaneLiteral = strings.NewReplacer("#", "##", "%", "%%")
+
 func pipePaneCatCommand(fifoPath string) string {
 	// pipe-pane runs the command via a shell, so the FIFO path must be quoted.
-	return fmt.Sprintf("cat >> %s", ShellQuote(fifoPath))
+	// FIFO names carry pane IDs such as %3; unescaped, macOS strftime dropped
+	// "%3", so cat appended to a different, regular file and the stream FIFO
+	// never received output.
+	return pipePaneLiteral.Replace("cat >> " + ShellQuote(fifoPath))
 }
 
 // startPipePaneStreaming sets up pipe-pane streaming via a FIFO.
@@ -349,11 +356,10 @@ func (ps *PaneStreamer) runFIFOReader() {
 	}
 	stopCh := ps.stopCh
 
-	// Open FIFO with O_RDWR to prevent blocking on open when no writer.
-	// With O_RDONLY, the open() syscall blocks until a writer opens the FIFO.
-	// O_RDWR allows the reader to open immediately, and we use SetReadDeadline
-	// to implement non-blocking reads in the loop below.
-	fifo, err := os.OpenFile(ps.fifoPath, os.O_RDWR, os.ModeNamedPipe)
+	// The open does not wait for pipe-pane's writer, and closing the
+	// descriptor (closeFIFO, or readOutputStream on exit) wakes an idle Read on
+	// darwin as well as Linux, so Stop's join cannot hang.
+	fifo, err := openPaneStreamFIFO(ps.fifoPath)
 	if err != nil {
 		log.Printf("pipe-pane: failed to open fifo %s: %v, switching to fallback", ps.fifoPath, err)
 		ps.useFallback.Store(true)
