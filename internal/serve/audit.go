@@ -874,6 +874,17 @@ func SetAuditDetails(r *http.Request, details string) {
 	}
 }
 
+// SetAuditApproval sets the approval the request acted on, so the record is
+// found by GET /api/v1/audit?approval_id= and `ntm audit http --approval-id`.
+// Routes that carry the approval as /approvals/{id}/... get it from
+// enrichAuditFromRoute; handlers whose approval is not in the route (request,
+// force-release) must call this.
+func SetAuditApproval(r *http.Request, approvalID string) {
+	if ac := AuditContextFromRequest(r); ac != nil {
+		ac.ApprovalID = approvalID
+	}
+}
+
 // SetAuditAction sets the audit action type.
 func SetAuditAction(r *http.Request, action AuditAction) {
 	if ac := AuditContextFromRequest(r); ac != nil {
@@ -1057,5 +1068,11 @@ func enrichAuditFromRoute(ac *AuditContext, r *http.Request) {
 		if ac.ResourceID == "" {
 			ac.ResourceID = ac.SessionID
 		}
+	}
+	// An approve or deny names its approval in the route. Deriving it here
+	// also records attempts refused before the handler ran, such as an RBAC
+	// denial, under that approval_id.
+	if ac.ApprovalID == "" && strings.HasPrefix(rctx.RoutePattern(), "/api/v1/approvals/{id}/") {
+		ac.ApprovalID = param("id")
 	}
 }

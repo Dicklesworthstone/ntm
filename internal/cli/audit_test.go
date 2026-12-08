@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +17,7 @@ import (
 	"time"
 
 	"github.com/Dicklesworthstone/ntm/internal/audit"
+	"github.com/Dicklesworthstone/ntm/internal/events"
 	"github.com/Dicklesworthstone/ntm/internal/robot"
 	"github.com/Dicklesworthstone/ntm/internal/serve"
 	"github.com/Dicklesworthstone/ntm/internal/state"
@@ -798,6 +801,95 @@ func TestAuditHTTPSubcommand_MissingAndFilteredPagination(t *testing.T) {
 	}
 	if !strings.Contains(textRaw, "req-http-1") || !strings.Contains(textRaw, "alice") {
 		t.Fatalf("expected text table to contain req-http-1 and alice, got %q", textRaw)
+	}
+}
+
+// `ntm audit http --approval-id` filtered on a column the serve audit
+// middleware never wrote, so it found nothing (bd-9uqso). Decide an approval
+// through the router `ntm serve` builds, with the audit store opened where
+// `ntm serve` opens it, then query that approval with the CLI.
+func TestAuditHTTPApprovalIDFindsServeDecision(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	origJSON := jsonOutput
+	jsonOutput = true
+	t.Cleanup(func() { jsonOutput = origJSON })
+
+	auditDir, err := serve.DefaultAuditDir()
+	if err != nil {
+		t.Fatalf("serve.DefaultAuditDir: %v", err)
+	}
+	auditStore, err := serve.NewAuditStore(serve.DefaultAuditStoreConfig(auditDir))
+	if err != nil {
+		t.Fatalf("serve.NewAuditStore: %v", err)
+	}
+	t.Cleanup(func() { _ = auditStore.Close() })
+	stateStore, err := state.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatalf("state.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = stateStore.Close() })
+	if err := stateStore.Migrate(); err != nil {
+		t.Fatalf("state.Migrate: %v", err)
+	}
+	srv := serve.New(serve.Config{
+		EventBus:   events.NewEventBus(16),
+		StateStore: stateStore,
+		AuditStore: auditStore,
+		ProjectDir: t.TempDir(),
+	})
+	t.Cleanup(srv.Stop)
+	router := srv.Router()
+
+	post := func(user, target string, body string) map[string]any {
+		t.Helper()
+		t.Setenv("NTM_USER", user)
+		req := httptest.NewRequest(http.MethodPost, target, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST %s as %s: %d %s", target, user, rec.Code, rec.Body)
+		}
+		var decoded map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &decoded); err != nil {
+			t.Fatalf("decode POST %s: %v: %s", target, err, rec.Body)
+		}
+		return decoded
+	}
+	created := post("alice", "/api/v1/approvals/request", `{"action":"deploy","resource":"prod"}`)
+	approvalID, _ := created["id"].(string)
+	if approvalID == "" {
+		t.Fatalf("approval request returned no id: %+v", created)
+	}
+	approvePath := "/api/v1/approvals/" + approvalID + "/approve"
+	post("bob", approvePath, `{}`)
+	// An unrelated mutating request must not match the filter.
+	post("alice", "/api/v1/approvals/request", `{"action":"restart","resource":"staging"}`)
+
+	raw, err := captureStdout(t, func() error {
+		cmd := newAuditCmd()
+		cmd.SetArgs([]string{"http", "--approval-id=" + approvalID})
+		return cmd.Execute()
+	})
+	if err != nil {
+		t.Fatalf("audit http --approval-id: %v", err)
+	}
+	var out AuditHTTPQueryOutput
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		t.Fatalf("decode audit http output: %v (raw=%q)", err, raw)
+	}
+	if !out.Success || out.TotalMatches != 2 || len(out.Records) != 2 {
+		t.Fatalf("audit http --approval-id=%s = %d of %d records, want 2: %+v", approvalID, len(out.Records), out.TotalMatches, out)
+	}
+	paths := map[string]bool{}
+	for _, rec := range out.Records {
+		if rec.ApprovalID != approvalID || rec.StatusCode != http.StatusOK {
+			t.Fatalf("unexpected record for approval %s: %+v", approvalID, rec)
+		}
+		paths[rec.Path] = true
+	}
+	if !paths["/api/v1/approvals/request"] || !paths[approvePath] {
+		t.Fatalf("audit http --approval-id=%s paths = %v, want the request and its approval", approvalID, paths)
 	}
 }
 

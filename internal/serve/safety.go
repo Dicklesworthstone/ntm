@@ -1587,6 +1587,7 @@ func (s *Server) handleApprovalRequestV1(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	snapshot := approvalFromState(record)
+	SetAuditApproval(r, snapshot.ID)
 
 	log.Printf("Approval request %s created by %s for action '%s'", snapshot.ID, requestor, req.Action)
 	// WS push sourced from the durable insert: published only after

@@ -4,13 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/Dicklesworthstone/ntm/internal/events"
 )
 
 func TestAuditStore_Record(t *testing.T) {
@@ -1075,4 +1080,150 @@ func TestAuditStore_CloseConcurrentWithRecord(t *testing.T) {
 		t.Fatalf("AuditStore.Close during concurrent Record: %v", err)
 	}
 	wg.Wait()
+}
+
+// GET /api/v1/audit?approval_id= and `ntm audit http --approval-id` filtered on
+// a column the audit middleware never wrote, so they matched nothing (bd-9uqso).
+// Drive approval decisions through the router New builds around a real audit
+// store, as `ntm serve` does, then query each approval's trail by its ID.
+func TestAuditApprovalIDRecordedForApprovalDecisionsThroughRouter(t *testing.T) {
+	setForceReleasePolicy(t, "approval")
+	stateStore := openFastMigratedMemoryStore(t)
+	t.Cleanup(func() { _ = stateStore.Close() })
+	auditStore, err := NewAuditStore(DefaultAuditStoreConfig(t.TempDir()))
+	if err != nil {
+		t.Fatalf("NewAuditStore: %v", err)
+	}
+	t.Cleanup(func() { _ = auditStore.Close() })
+	project, err := ResolveProjectDir(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := New(Config{
+		EventBus:   events.NewEventBus(100),
+		StateStore: stateStore,
+		AuditStore: auditStore,
+		ProjectDir: project,
+	})
+	t.Cleanup(srv.Stop)
+	// Agent Mail is the only fixture. Routing, RBAC, the audit middleware and
+	// the approval engine are the ones `ntm serve` runs.
+	srv.mailClient = newReservationProjectClient(t, map[string]int{project: 1}, nil)
+	router := srv.Router()
+
+	as := func(user, method, target string, body any) (*httptest.ResponseRecorder, map[string]any) {
+		t.Helper()
+		t.Setenv("NTM_USER", user)
+		return doServeJSONRequest(t, router, method, target, body)
+	}
+	const releasePath = "/api/v1/reservations/17/force-release"
+	releaseBody := map[string]any{"agent_name": "RedStone", "note": "holder crashed"}
+
+	// Force-release: the approval ID comes from the gate decision, not the route.
+	rec, decoded := as("alice", http.MethodPost, releasePath, releaseBody)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("force-release before approval: %d %s", rec.Code, rec.Body)
+	}
+	releaseID := forceReleaseResponseApprovalID(t, decoded)
+	approvePath := "/api/v1/approvals/" + releaseID + "/approve"
+	if rec, _ = as("alice", http.MethodPost, approvePath, nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("self-approval of an SLB request: %d %s", rec.Code, rec.Body)
+	}
+	if rec, _ = as("bob", http.MethodPost, approvePath, nil); rec.Code != http.StatusOK {
+		t.Fatalf("second-operator approval: %d %s", rec.Code, rec.Body)
+	}
+	if rec, decoded = as("alice", http.MethodPost, releasePath, releaseBody); rec.Code != http.StatusOK || decoded["force_released"] != true {
+		t.Fatalf("approved force-release: %d %s", rec.Code, rec.Body)
+	}
+
+	// Request and deny: the ID is minted by the request and routed on deny.
+	rec, decoded = as("alice", http.MethodPost, "/api/v1/approvals/request", map[string]any{"action": "deploy", "resource": "prod"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("approval request: %d %s", rec.Code, rec.Body)
+	}
+	requestID, _ := decoded["id"].(string)
+	if requestID == "" {
+		t.Fatalf("approval request returned no id: %s", rec.Body)
+	}
+	denyPath := "/api/v1/approvals/" + requestID + "/deny"
+	if rec, _ = as("bob", http.MethodPost, denyPath, map[string]any{"reason": "not today"}); rec.Code != http.StatusOK {
+		t.Fatalf("deny: %d %s", rec.Code, rec.Body)
+	}
+
+	trail := func(approvalID string) []string {
+		t.Helper()
+		rec, payload := doServeJSONRequest(t, router, http.MethodGet, "/api/v1/audit?approval_id="+url.QueryEscape(approvalID), nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/v1/audit?approval_id=%s: %d %s", approvalID, rec.Code, rec.Body)
+		}
+		records, _ := payload["records"].([]any)
+		if payload["total_matches"] != float64(len(records)) {
+			t.Fatalf("approval %s: total_matches=%v for %d records", approvalID, payload["total_matches"], len(records))
+		}
+		got := make([]string, 0, len(records))
+		for _, raw := range records {
+			record, _ := raw.(map[string]any)
+			if record["approval_id"] != approvalID {
+				t.Fatalf("filter by %s returned a record for %v: %+v", approvalID, record["approval_id"], record)
+			}
+			got = append(got, fmt.Sprintf("%v %v %v", record["method"], record["path"], record["status_code"]))
+		}
+		sort.Strings(got)
+		return got
+	}
+
+	wantRelease := []string{
+		"POST " + approvePath + " 200",
+		"POST " + approvePath + " 403",
+		"POST " + releasePath + " 200",
+		"POST " + releasePath + " 403",
+	}
+	if got := trail(releaseID); strings.Join(got, "\n") != strings.Join(wantRelease, "\n") {
+		t.Fatalf("audit trail for force-release approval %s:\n got %q\nwant %q", releaseID, got, wantRelease)
+	}
+	wantRequest := []string{
+		"POST " + denyPath + " 200",
+		"POST /api/v1/approvals/request 200",
+	}
+	if got := trail(requestID); strings.Join(got, "\n") != strings.Join(wantRequest, "\n") {
+		t.Fatalf("audit trail for approval %s:\n got %q\nwant %q", requestID, got, wantRequest)
+	}
+}
+
+// A decision refused by RBAC never reaches the approval handler, so only the
+// routed {id} can name the approval in its audit record.
+func TestAuditApprovalIDRecordedWhenRBACRefusesDecision(t *testing.T) {
+	t.Parallel()
+	stateStore := openFastMigratedMemoryStore(t)
+	t.Cleanup(func() { _ = stateStore.Close() })
+	auditStore, err := NewAuditStore(DefaultAuditStoreConfig(t.TempDir()))
+	if err != nil {
+		t.Fatalf("NewAuditStore: %v", err)
+	}
+	t.Cleanup(func() { _ = auditStore.Close() })
+	srv := New(Config{
+		EventBus:   events.NewEventBus(100),
+		StateStore: stateStore,
+		AuditStore: auditStore,
+		ProjectDir: t.TempDir(),
+		Auth:       AuthConfig{Mode: AuthModeAPIKey, APIKey: "viewer-key", Role: RoleViewer},
+	})
+	t.Cleanup(srv.Stop)
+
+	const approvalID = "apr-viewer-attempt"
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/approvals/"+approvalID+"/approve", nil)
+	req.Header.Set("X-API-Key", "viewer-key")
+	rec := httptest.NewRecorder()
+	srv.Router().ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("viewer approve: %d %s, want 403 from RBAC", rec.Code, rec.Body)
+	}
+
+	records, total, err := auditStore.Query(context.Background(), AuditFilter{ApprovalID: approvalID})
+	if err != nil {
+		t.Fatalf("Query by approval_id: %v", err)
+	}
+	if total != 1 || len(records) != 1 || records[0].StatusCode != http.StatusForbidden || records[0].Role != RoleViewer {
+		t.Fatalf("refused decision on %s not in its audit trail: total=%d records=%+v", approvalID, total, records)
+	}
 }

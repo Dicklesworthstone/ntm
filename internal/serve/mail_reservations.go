@@ -557,6 +557,7 @@ func (s *Server) handleForceReleaseReservation(w http.ResponseWriter, r *http.Re
 	}
 	if decision.ApprovalID != "" {
 		details["approval_id"] = decision.ApprovalID
+		SetAuditApproval(r, decision.ApprovalID)
 	}
 	if decision.Created {
 		if record, err := engine.Check(ctx, decision.ApprovalID); err == nil {
