@@ -472,7 +472,7 @@ func TestCollectQueueDryReportWarnsWhenTriageUnavailable(t *testing.T) {
 		queueDryGetTriage = oldGetTriage
 	})
 
-	report := collectQueueDryReport(t.TempDir(), time.Now().UTC(), 24*time.Hour, 0, 10*time.Minute, 1)
+	report := collectQueueDryReport(t.TempDir(), "", time.Now().UTC(), 24*time.Hour, 0, 10*time.Minute, 1)
 
 	if report.Evidence.TriageError != "bv timed out after 2s" {
 		t.Fatalf("TriageError=%q, want timeout text", report.Evidence.TriageError)
@@ -770,7 +770,7 @@ func TestQueueDryIdeationTempWorkspaceGate(t *testing.T) {
 		t.Fatalf("ready before dry-run=%v, want empty queue", ready)
 	}
 
-	report := collectQueueDryReport(projectDir, time.Now().UTC(), 24*time.Hour, 0, time.Minute, 5)
+	report := collectQueueDryReport(projectDir, "", time.Now().UTC(), 24*time.Hour, 0, time.Minute, 5)
 	if !report.QueueDry {
 		t.Fatalf("QueueDry=false, evidence=%+v warnings=%v errors=%v", report.Evidence, report.Warnings, report.Errors)
 	}
@@ -879,6 +879,132 @@ func TestQueueDryIdeationTempWorkspaceGate(t *testing.T) {
 		artifact["duplicate_suppressed_count"],
 		artifactPath,
 	)
+}
+
+// bd-rezrw: `ntm work queue-dry` must feed its stand-down verdict the
+// worktree, inbox, and ownership evidence it can observe. This drives the
+// cobra command in a real git + br + bv workspace; only Agent Mail is
+// stubbed, through the command's own seams. The first run is the control: the
+// same workspace is safe to stand down until a file is left uncommitted,
+// urgent mail is left unacknowledged, or the operator holds a bead itself.
+func TestWorkQueueDryStandDownReadsWorktreeMailAndOwnership(t *testing.T) {
+	requireQueueDryGateCommand(t, "br")
+	requireQueueDryGateCommand(t, "bv")
+	requireQueueDryGateCommand(t, "git")
+	const agent = "TopazDeer"
+
+	projectDir := t.TempDir()
+	failurePath := filepath.Join(t.TempDir(), "failure.txt")
+	run := func(name string, args ...string) []byte {
+		t.Helper()
+		return runQueueDryGateCommand(t, projectDir, failurePath, name, args...)
+	}
+	commitAll := func() {
+		t.Helper()
+		run("git", "add", "-A")
+		run("git", "commit", "-q", "-m", "queue-dry stand-down fixture")
+	}
+	mustWriteFile(t, filepath.Join(projectDir, "README.md"), []byte("# queue-dry stand-down\n"))
+	run("git", "init", "-q")
+	run("git", "config", "user.email", "queue-dry@example.test")
+	run("git", "config", "user.name", "Queue Dry Test")
+	run("br", "init", "--json")
+	run("br", "sync", "--flush-only")
+	commitAll()
+
+	var inbox []agentmail.InboxMessage
+	oldNewClient, oldFetchReservations, oldFetchInbox := queueDryNewAgentMailClient, queueDryFetchActiveReservations, commitReadyFetchInbox
+	t.Cleanup(func() {
+		queueDryNewAgentMailClient, queueDryFetchActiveReservations, commitReadyFetchInbox = oldNewClient, oldFetchReservations, oldFetchInbox
+	})
+	queueDryNewAgentMailClient = func(string) *agentmail.Client {
+		return agentmail.NewClient(agentmail.WithBaseURL("http://127.0.0.1:1/"))
+	}
+	queueDryFetchActiveReservations = func(context.Context, *agentmail.Client, string, string, bool) ([]agentmail.FileReservation, error) {
+		return nil, nil
+	}
+	commitReadyFetchInbox = func(_ context.Context, _ *agentmail.Client, opts agentmail.FetchInboxOptions) ([]agentmail.InboxMessage, error) {
+		if opts.AgentName != agent {
+			t.Errorf("inbox fetched for %q, want the --agent identity %q", opts.AgentName, agent)
+		}
+		return inbox, nil
+	}
+	t.Chdir(projectDir)
+
+	queueDry := func(t *testing.T) QueueDryResponse {
+		t.Helper()
+		cmd := newWorkCmd()
+		cmd.SetArgs([]string{"queue-dry", "--format=json", "--agent=" + agent})
+		out, err := captureStdout(t, cmd.Execute)
+		if err != nil {
+			t.Fatalf("ntm work queue-dry: %v\n%s", err, out)
+		}
+		var report QueueDryResponse
+		if err := json.Unmarshal([]byte(out), &report); err != nil {
+			t.Fatalf("decode queue-dry JSON: %v\n%s", err, out)
+		}
+		if !report.QueueDry || !report.Evidence.Reservations.Available || !report.Evidence.Git.Available || !report.Evidence.Mail.Available {
+			t.Fatalf("fixture premise: want a verified dry queue with git and Agent Mail evidence, got %s", out)
+		}
+		return report
+	}
+	assertSafe := func(t *testing.T, report QueueDryResponse) {
+		t.Helper()
+		if !report.Quiescence.SafeToStandDown || report.Quiescence.State != assurance.QuiescenceQueueDry {
+			t.Fatalf("quiescence = %+v, want safe queue_dry (evidence %+v)", report.Quiescence, report.Evidence)
+		}
+	}
+
+	t.Run("clean worktree and quiet inbox stand down", func(t *testing.T) {
+		assertSafe(t, queueDry(t))
+	})
+
+	t.Run("uncommitted file blocks stand-down", func(t *testing.T) {
+		mustWriteFile(t, filepath.Join(projectDir, "notes.txt"), []byte("unfinished\n"))
+		report := queueDry(t)
+		if report.Quiescence.SafeToStandDown || !containsReasonCode(report.Quiescence.ReasonCodes, assurance.ReasonQuiescenceDirtyWorktree) {
+			t.Fatalf("quiescence = %+v, want unsafe with %s (git evidence %+v)", report.Quiescence, assurance.ReasonQuiescenceDirtyWorktree, report.Evidence.Git)
+		}
+		commitAll()
+		assertSafe(t, queueDry(t))
+	})
+
+	t.Run("urgent unacknowledged mail blocks stand-down", func(t *testing.T) {
+		inbox = []agentmail.InboxMessage{{ID: 41, Subject: "hold: schema change", From: "QuietSpire", Importance: "urgent", AckRequired: true}}
+		report := queueDry(t)
+		if report.Quiescence.SafeToStandDown ||
+			!containsReasonCode(report.Quiescence.ReasonCodes, assurance.ReasonQuiescenceUrgentMail) ||
+			!containsReasonCode(report.Quiescence.ReasonCodes, assurance.ReasonQuiescencePendingAckMail) {
+			t.Fatalf("quiescence = %+v, want unsafe with urgent_mail and pending_ack_mail (mail evidence %+v)", report.Quiescence, report.Evidence.Mail)
+		}
+		// Once acknowledged the same message no longer holds the swarm.
+		handled := agentmail.FlexTime{Time: time.Now().UTC()}
+		inbox[0].ReadAt, inbox[0].AcknowledgedAt = &handled, &handled
+		assertSafe(t, queueDry(t))
+		inbox = nil
+	})
+
+	// bv's quick_ref.actionable_count includes in-progress beads while
+	// `br ready` does not, so while bv answers, any in-progress bead reads as
+	// ready work and the in-progress states are never reached. The br counts
+	// are what queue-dry uses when bv triage is unavailable; that path shows
+	// the operator's own bead reaching the evaluator as its own work.
+	t.Run("operator's own in-progress bead is blocked_by_self on br counts", func(t *testing.T) {
+		oldGetTriage := queueDryGetTriage
+		t.Cleanup(func() { queueDryGetTriage = oldGetTriage })
+		queueDryGetTriage = func(string) (*bv.TriageResponse, error) {
+			return nil, errors.New("bv triage unavailable in this subtest")
+		}
+		id := createQueueDryGateBead(t, projectDir, failurePath, "Operator-held work")
+		run("br", "update", id, "--status", "in_progress", "--assignee", agent)
+		run("br", "sync", "--flush-only")
+		commitAll()
+		report := queueDry(t)
+		if report.Evidence.InProgressCount != 1 || report.Evidence.OwnedInProgressCount != 1 ||
+			report.Quiescence.State != assurance.QuiescenceBlockedBySelf || report.Quiescence.SafeToStandDown {
+			t.Fatalf("in_progress=%d owned=%d quiescence=%+v, want blocked_by_self", report.Evidence.InProgressCount, report.Evidence.OwnedInProgressCount, report.Quiescence)
+		}
+	})
 }
 
 func TestApplyCommitLintReportCopiesFindings(t *testing.T) {

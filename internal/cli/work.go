@@ -254,6 +254,7 @@ Examples:
 func newWorkQueueDryCmd() *cobra.Command {
 	var (
 		format          string
+		agentName       string
 		staleHours      int
 		commitLimit     int
 		syncLagMinutes  int
@@ -283,7 +284,7 @@ Examples:
   ntm work queue-dry --ideate --force --format=json
   ntm work queue-dry --stale-hours=24 --commits=5`,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runWorkQueueDry(format, staleHours, commitLimit, syncLagMinutes, maxStaleEntries, QueueDryIdeationOptions{
+			return runWorkQueueDry(format, agentName, staleHours, commitLimit, syncLagMinutes, maxStaleEntries, QueueDryIdeationOptions{
 				Requested:       ideate || createBeads,
 				Force:           force,
 				IncludeNextBest: includeNextBest,
@@ -296,6 +297,7 @@ Examples:
 	}
 
 	cmd.Flags().StringVar(&format, "format", "", "Output format: text, json, or markdown")
+	cmd.Flags().StringVar(&agentName, "agent", "", "Agent Mail identity whose urgent inbox and in-progress beads count toward stand-down (default: $AGENT_NAME)")
 	cmd.Flags().IntVar(&staleHours, "stale-hours", 24, "Mark in_progress beads older than this many hours as stale")
 	cmd.Flags().IntVar(&commitLimit, "commits", 5, "Number of recent commits to include in evidence")
 	cmd.Flags().IntVar(&syncLagMinutes, "sync-lag-minutes", 10, "Allowable mtime lag between .beads/beads.db and .beads/issues.jsonl")
@@ -866,20 +868,29 @@ type QueueDryIdeationReport struct {
 }
 
 // QueueDryEvidence stores collected evidence for queue-dry analysis.
+//
+// OwnedInProgressCount is the part of InProgressCount assigned to the
+// operator's Agent Mail identity; it is only measured when that identity is
+// known. QuiescenceGaps names each stand-down input that was not measured and
+// why, so a missing input is never read as a measured zero.
 type QueueDryEvidence struct {
-	OpenCount          int                  `json:"open_count"`
-	ActionableCount    int                  `json:"actionable_count"`
-	BlockedCount       int                  `json:"blocked_count"`
-	InProgressCount    int                  `json:"in_progress_count"`
-	ReadyCount         int                  `json:"ready_count"`
-	CountsVerified     bool                 `json:"counts_verified"`
-	TriageTopIDs       []string             `json:"triage_top_ids,omitempty"`
-	StaleInProgress    []QueueDryStaleIssue `json:"stale_in_progress,omitempty"`
-	Sync               QueueDrySyncStatus   `json:"sync"`
-	Reservations       QueueDryReservations `json:"reservations"`
-	RecentCommits      []QueueDryCommit     `json:"recent_commits,omitempty"`
-	BeadsSummaryReason string               `json:"beads_summary_reason,omitempty"`
-	TriageError        string               `json:"triage_error,omitempty"`
+	OpenCount            int                     `json:"open_count"`
+	ActionableCount      int                     `json:"actionable_count"`
+	BlockedCount         int                     `json:"blocked_count"`
+	InProgressCount      int                     `json:"in_progress_count"`
+	OwnedInProgressCount int                     `json:"owned_in_progress_count"`
+	ReadyCount           int                     `json:"ready_count"`
+	CountsVerified       bool                    `json:"counts_verified"`
+	TriageTopIDs         []string                `json:"triage_top_ids,omitempty"`
+	StaleInProgress      []QueueDryStaleIssue    `json:"stale_in_progress,omitempty"`
+	Sync                 QueueDrySyncStatus      `json:"sync"`
+	Reservations         QueueDryReservations    `json:"reservations"`
+	Git                  CommitReadyGitEvidence  `json:"git"`
+	Mail                 CommitReadyMailEvidence `json:"mail"`
+	QuiescenceGaps       []string                `json:"quiescence_gaps,omitempty"`
+	RecentCommits        []QueueDryCommit        `json:"recent_commits,omitempty"`
+	BeadsSummaryReason   string                  `json:"beads_summary_reason,omitempty"`
+	TriageError          string                  `json:"triage_error,omitempty"`
 }
 
 // QueueDryStaleIssue represents one stale in-progress bead candidate.
@@ -1001,21 +1012,26 @@ type CommitReadyReservationEvidence struct {
 	Diagnostics        []string                    `json:"diagnostics,omitempty"`
 }
 
-// CommitReadyMailEvidence summarizes urgent or acknowledgement-required inbox state.
+// CommitReadyMailEvidence summarizes urgent or acknowledgement-required inbox
+// state. The inbox is fetched urgent-only, so every count covers urgent and
+// high-importance mail. UrgentCount includes urgent mail already handled;
+// UnresolvedUrgentCount counts only the messages that still need the agent
+// (unacknowledged when an ack is required, unread otherwise).
 type CommitReadyMailEvidence struct {
-	Available          bool                        `json:"available"`
-	Agent              string                      `json:"agent,omitempty"`
-	CheckedCount       int                         `json:"checked_count"`
-	UrgentCount        int                         `json:"urgent_count"`
-	AckRequiredCount   int                         `json:"ack_required_count"`
-	Error              string                      `json:"error,omitempty"`
-	HealthReachable    bool                        `json:"health_reachable,omitempty"`
-	HealthStatus       string                      `json:"health_status,omitempty"`
-	HealthLevel        string                      `json:"health_level,omitempty"`
-	RecoveryMode       string                      `json:"recovery_mode,omitempty"`
-	RecoveryNextAction string                      `json:"recovery_next_action,omitempty"`
-	Coordination       *AgentMailCoordinationState `json:"coordination,omitempty"`
-	Diagnostics        []string                    `json:"diagnostics,omitempty"`
+	Available             bool                        `json:"available"`
+	Agent                 string                      `json:"agent,omitempty"`
+	CheckedCount          int                         `json:"checked_count"`
+	UrgentCount           int                         `json:"urgent_count"`
+	AckRequiredCount      int                         `json:"ack_required_count"`
+	UnresolvedUrgentCount int                         `json:"unresolved_urgent_count"`
+	Error                 string                      `json:"error,omitempty"`
+	HealthReachable       bool                        `json:"health_reachable,omitempty"`
+	HealthStatus          string                      `json:"health_status,omitempty"`
+	HealthLevel           string                      `json:"health_level,omitempty"`
+	RecoveryMode          string                      `json:"recovery_mode,omitempty"`
+	RecoveryNextAction    string                      `json:"recovery_next_action,omitempty"`
+	Coordination          *AgentMailCoordinationState `json:"coordination,omitempty"`
+	Diagnostics           []string                    `json:"diagnostics,omitempty"`
 }
 
 const (
@@ -1077,24 +1093,8 @@ func collectCommitReadyReport(dir string, agentName string, now time.Time, syncL
 		Findings:            []commitlint.Finding{},
 	}
 
-	gitInfo, gitErr := getGitInfo(dir)
-	if gitErr != nil {
-		report.Evidence.Git = CommitReadyGitEvidence{
-			Available: false,
-			Error:     gitErr.Error(),
-		}
-	} else {
-		changedFiles := commitReadyChangedFiles(gitInfo)
-		report.Evidence.Git = CommitReadyGitEvidence{
-			Available:       true,
-			Dirty:           gitInfo.Dirty || len(changedFiles) > 0,
-			ChangedFiles:    changedFiles,
-			StagedFiles:     sortedUniqueStrings(gitInfo.StagedFiles),
-			ModifiedFiles:   sortedUniqueStrings(gitInfo.ModifiedFiles),
-			UntrackedFiles:  sortedUniqueStrings(gitInfo.UntrackedFiles),
-			ConflictedFiles: sortedUniqueStrings(gitInfo.ConflictedFiles),
-		}
-	}
+	var gitErr error
+	report.Evidence.Git, gitErr = collectCommitReadyGitEvidence(dir)
 
 	report.Evidence.Sync = evaluateQueueDrySync(dir, syncLagThreshold)
 	reservations, reservationsEvidence := collectCommitReadyReservations(dir, len(report.Evidence.Git.ChangedFiles) > 0 || agentName != "")
@@ -1152,6 +1152,25 @@ func collectCommitReadyReport(dir string, agentName string, now time.Time, syncL
 		})
 	}
 	return report
+}
+
+// collectCommitReadyGitEvidence reports the worktree's uncommitted state, for
+// commit-ready and for queue-dry's stand-down check.
+func collectCommitReadyGitEvidence(dir string) (CommitReadyGitEvidence, error) {
+	gitInfo, err := getGitInfo(dir)
+	if err != nil {
+		return CommitReadyGitEvidence{Available: false, Error: err.Error()}, err
+	}
+	changedFiles := commitReadyChangedFiles(gitInfo)
+	return CommitReadyGitEvidence{
+		Available:       true,
+		Dirty:           gitInfo.Dirty || len(changedFiles) > 0,
+		ChangedFiles:    changedFiles,
+		StagedFiles:     sortedUniqueStrings(gitInfo.StagedFiles),
+		ModifiedFiles:   sortedUniqueStrings(gitInfo.ModifiedFiles),
+		UntrackedFiles:  sortedUniqueStrings(gitInfo.UntrackedFiles),
+		ConflictedFiles: sortedUniqueStrings(gitInfo.ConflictedFiles),
+	}, nil
 }
 
 func resolveCommitReadyAgentName(agentName string) string {
@@ -1251,7 +1270,8 @@ func collectCommitReadyMail(projectDir string, agentName string) ([]commitlint.I
 	views := make([]commitlint.InboxView, 0, len(messages))
 	for _, msg := range messages {
 		importance := strings.ToLower(strings.TrimSpace(msg.Importance))
-		if importance == "urgent" || importance == "high" {
+		urgent := importance == "urgent" || importance == "high"
+		if urgent {
 			evidence.UrgentCount++
 		}
 		if msg.PendingAck() {
@@ -1261,6 +1281,9 @@ func collectCommitReadyMail(projectDir string, agentName string) ([]commitlint.I
 		if msg.ReadAt != nil && !msg.ReadAt.IsZero() {
 			t := msg.ReadAt.UTC()
 			readAt = &t
+		}
+		if urgent && (msg.PendingAck() || (!msg.AckRequired && readAt == nil)) {
+			evidence.UnresolvedUrgentCount++
 		}
 		var acknowledgedAt *time.Time
 		if msg.AcknowledgedAt != nil && !msg.AcknowledgedAt.IsZero() {
@@ -1464,7 +1487,7 @@ func normalizeCommitReadyPath(value string) string {
 	return strings.Trim(value, "/")
 }
 
-func runWorkQueueDry(format string, staleHours, commitLimit, syncLagMinutes, maxStaleEntries int, ideationOpts QueueDryIdeationOptions) error {
+func runWorkQueueDry(format, agentName string, staleHours, commitLimit, syncLagMinutes, maxStaleEntries int, ideationOpts QueueDryIdeationOptions) error {
 	dir, err := os.Getwd()
 	if err != nil {
 		return fmt.Errorf("getting working directory: %w", err)
@@ -1483,7 +1506,7 @@ func runWorkQueueDry(format string, staleHours, commitLimit, syncLagMinutes, max
 		maxStaleEntries = 1
 	}
 
-	report := collectQueueDryReport(dir, time.Now().UTC(), time.Duration(staleHours)*time.Hour, commitLimit, time.Duration(syncLagMinutes)*time.Minute, maxStaleEntries)
+	report := collectQueueDryReport(dir, agentName, time.Now().UTC(), time.Duration(staleHours)*time.Hour, commitLimit, time.Duration(syncLagMinutes)*time.Minute, maxStaleEntries)
 	if ideationOpts.Requested {
 		ideationReport := collectQueueDryIdeationReport(dir, report, ideationOpts)
 		report.Ideation = &ideationReport
@@ -1725,12 +1748,14 @@ func commandForGuardRecommendation(rec ideaplan.GuardRecommendation) string {
 	}
 }
 
-func collectQueueDryReport(dir string, now time.Time, staleThreshold time.Duration, commitLimit int, syncLagThreshold time.Duration, staleLimit int) QueueDryResponse {
+func collectQueueDryReport(dir, agentName string, now time.Time, staleThreshold time.Duration, commitLimit int, syncLagThreshold time.Duration, staleLimit int) QueueDryResponse {
+	agentName = resolveCommitReadyAgentName(agentName)
 	report := QueueDryResponse{
 		TimestampedResponse: output.NewTimestamped(),
 		Success:             true,
 		Project:             dir,
 	}
+	ownedMeasured := false
 
 	summary := bv.GetBeadsSummary(dir, 5)
 	if summary == nil || !summary.Available {
@@ -1752,6 +1777,10 @@ func collectQueueDryReport(dir string, now time.Time, staleThreshold time.Durati
 			report.Warnings = append(report.Warnings, fmt.Sprintf("in-progress bead list unavailable: %v", listErr))
 		} else {
 			report.Evidence.StaleInProgress = findStaleInProgress(inProgress, now, staleThreshold, staleLimit)
+			if agentName != "" {
+				report.Evidence.OwnedInProgressCount = countOwnedInProgress(inProgress, agentName)
+				ownedMeasured = true
+			}
 		}
 	}
 
@@ -1779,6 +1808,9 @@ func collectQueueDryReport(dir string, now time.Time, staleThreshold time.Durati
 	report.Evidence.Sync = evaluateQueueDrySync(dir, syncLagThreshold)
 	report.Evidence.Reservations = collectQueueDryReservations(dir)
 	appendQueueDryReservationWarning(&report)
+	report.Evidence.Git, _ = collectCommitReadyGitEvidence(dir)
+	_, report.Evidence.Mail = collectCommitReadyMail(dir, agentName)
+	report.Evidence.QuiescenceGaps = queueDryQuiescenceGaps(report.Evidence, agentName, ownedMeasured)
 
 	commits := getRecentGitCommits(commitLimit)
 	for _, c := range commits {
@@ -1809,12 +1841,21 @@ func evaluateQueueDryQuiescence(report QueueDryResponse) assurance.QuiescenceAss
 			"restore br/bv tracker access before standing down or creating queue-dry follow-up work",
 		)
 	}
+	// The evaluator reads InProgressCount as peer-held work and
+	// LiveOwnedInProgressCount as the operator's own. ReviewRounds and
+	// RecentReviewFindings have no source; Evidence.QuiescenceGaps says so
+	// instead of passing a measured-looking zero.
+	owned := report.Evidence.OwnedInProgressCount
 	assessment := assurance.EvaluateQuiescence(assurance.QuiescenceInput{
-		ReadyCount:             report.Evidence.ReadyCount,
-		ActionableCount:        report.Evidence.ActionableCount,
-		InProgressCount:        report.Evidence.InProgressCount,
-		ActiveReservationCount: report.Evidence.Reservations.Count,
-		TrackerNeedsFlush:      report.Evidence.Sync.NeedsFlush,
+		ReadyCount:               report.Evidence.ReadyCount,
+		ActionableCount:          report.Evidence.ActionableCount,
+		InProgressCount:          max(report.Evidence.InProgressCount-owned, 0),
+		LiveOwnedInProgressCount: owned,
+		ActiveReservationCount:   report.Evidence.Reservations.Count,
+		UrgentMailCount:          report.Evidence.Mail.UnresolvedUrgentCount,
+		PendingAckCount:          report.Evidence.Mail.AckRequiredCount,
+		TrackerNeedsFlush:        report.Evidence.Sync.NeedsFlush,
+		DirtyWorktree:            report.Evidence.Git.Dirty,
 	})
 	if assessment.SafeToStandDown && !report.Evidence.Reservations.Available {
 		return queueDryUnsafeQuiescence(
@@ -1870,6 +1911,41 @@ func findStaleInProgress(items []bv.BeadInProgress, now time.Time, threshold tim
 		stale = stale[:limit]
 	}
 	return stale
+}
+
+// countOwnedInProgress counts the in-progress beads assigned to agentName.
+func countOwnedInProgress(items []bv.BeadInProgress, agentName string) int {
+	owned := 0
+	for _, item := range items {
+		if strings.EqualFold(strings.TrimSpace(item.Assignee), agentName) {
+			owned++
+		}
+	}
+	return owned
+}
+
+// queueDryQuiescenceGaps names each stand-down input this run did not measure.
+// Unmeasured inputs reach the evaluator as zero, so the report must say which
+// zeros are not observations.
+func queueDryQuiescenceGaps(evidence QueueDryEvidence, agentName string, ownedMeasured bool) []string {
+	gaps := []string{
+		"review_rounds: no ntm surface records review rounds or their findings, so saturated_review_loop is never reported",
+	}
+	if !evidence.Git.Available {
+		gaps = append(gaps, "dirty_worktree: "+evidence.Git.Error)
+	}
+	if agentName == "" {
+		return append(gaps, "urgent_mail, pending_ack, owned_in_progress: no Agent Mail identity; pass --agent or set AGENT_NAME")
+	}
+	if evidence.Mail.Available {
+		gaps = append(gaps, "pending_ack: only urgent and high-importance mail is fetched; normal-importance ack-required mail is not counted")
+	} else {
+		gaps = append(gaps, "urgent_mail, pending_ack: Agent Mail inbox unavailable: "+evidence.Mail.Error)
+	}
+	if !ownedMeasured {
+		gaps = append(gaps, "owned_in_progress: in-progress bead list unavailable")
+	}
+	return gaps
 }
 
 func evaluateQueueDrySync(projectDir string, lagThreshold time.Duration) QueueDrySyncStatus {
@@ -2316,6 +2392,9 @@ func renderQueueDry(report QueueDryResponse) error {
 			}
 			fmt.Printf("    Reasons: %s\n", strings.Join(reasons, ", "))
 		}
+		for _, gap := range report.Evidence.QuiescenceGaps {
+			fmt.Printf("    Not measured: %s\n", gap)
+		}
 	}
 
 	fmt.Printf("  Sync: %s\n", report.Evidence.Sync.Status)
@@ -2438,6 +2517,9 @@ func queueDryMarkdown(report QueueDryResponse) string {
 	fmt.Fprintf(&b, "- In progress: %d\n", report.Evidence.InProgressCount)
 	if report.Quiescence.State != "" {
 		fmt.Fprintf(&b, "- Quiescence: `%s` (safe_to_stand_down=%t)\n", report.Quiescence.State, report.Quiescence.SafeToStandDown)
+		for _, gap := range report.Evidence.QuiescenceGaps {
+			fmt.Fprintf(&b, "- Not measured: %s\n", gap)
+		}
 	}
 	if coordination := report.Evidence.Reservations.Coordination; coordination != nil {
 		fmt.Fprintf(&b, "- Coordination: `%s` (read_only_safe=%t mutation_blocked=%t)\n", coordination.Status, coordination.ReadOnlySafe, coordination.MutationBlocked)
