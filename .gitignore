@@ -149,3 +149,8 @@ storage.sqlite3-wal.corrupt-*
 .cloudflare/
 .beads/.br-*.lock
 .beads/.br_recovery/
+
+# Run logs (untracked 2026-12-08 with Rule-1 approval; they stay local)
+/e2e/logs/
+/scripts/logs/
+/.apr/logs/

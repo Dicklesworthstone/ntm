@@ -6,6 +6,7 @@ package cli
 // Beads: bd-1aae9.9.1, bd-1aae9.9.3, bd-1aae9.9.5
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -37,16 +38,14 @@ func TestRemediationMatrix(t *testing.T) {
 	rows := []matrixRow{
 		{
 			beadID:      "bd-1aae9.1.*",
-			description: "dummy_handlers.go should only contain package serve",
+			description: "the emptied dummy_handlers.go stays removed, so no dummy handlers can come back",
 			check: func(t *testing.T) {
 				t.Helper()
-				data, err := os.ReadFile(filepath.Join(repoRoot, "internal", "serve", "dummy_handlers.go"))
-				if err != nil {
-					t.Fatalf("read dummy_handlers.go: %v", err)
-				}
-				trimmed := strings.TrimSpace(string(data))
-				if trimmed != "package serve" {
-					t.Errorf("dummy_handlers.go should only contain 'package serve', got %d bytes", len(data))
+				_, err := os.Stat(filepath.Join(repoRoot, "internal", "serve", "dummy_handlers.go"))
+				if err == nil {
+					t.Error("internal/serve/dummy_handlers.go exists again; the dummy handlers were removed (bd-1aae9.1.*)")
+				} else if !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("stat dummy_handlers.go: %v", err)
 				}
 			},
 		},
@@ -163,7 +162,6 @@ func TestRemediatedFilesUseStructuredLogging(t *testing.T) {
 	// NOTE: diff.go and similar CLI commands use fmt.Printf/Println
 	// for user-facing output, which is fine and expected.
 	remediatedFiles := []string{
-		filepath.Join("internal", "serve", "dummy_handlers.go"),
 		filepath.Join("internal", "scanner", "bridge.go"),
 		filepath.Join("internal", "scanner", "dedup.go"),
 		filepath.Join("internal", "cli", "beads.go"),
