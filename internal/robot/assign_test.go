@@ -1175,3 +1175,32 @@ func TestResolveAssignCandidatePool_RelaxThinkingAndProvenance(t *testing.T) {
 		t.Fatalf("AssignOutput JSON = %s, want non-null relaxed_constraints array", raw)
 	}
 }
+
+func TestAssignPlanningCandidatesAppliesSelectionAndRoutingBeforeWindow(t *testing.T) {
+	projectDir := t.TempDir()
+	idle := []assignAgentInfo{{paneID: "%1", agentType: "cod"}}
+	routing := assignmentstore.NewLabelAgentTypes(map[string][]string{"claude-only": {"cc"}})
+	var recs []bv.TriageRecommendation
+	for i := 0; i < 50; i++ {
+		recs = append(recs, bv.TriageRecommendation{
+			ID: fmt.Sprintf("bd-claude-%d", i), Status: "open", Labels: []string{"claude-only"},
+		})
+	}
+	for i := 0; i < 51; i++ {
+		recs = append(recs, bv.TriageRecommendation{ID: fmt.Sprintf("bd-ready-%d", i), Status: "open"})
+	}
+
+	ready, excluded := assignPlanningCandidates(projectDir, recs, nil, idle, routing)
+	if len(ready) != 50 || ready[0].ID != "bd-ready-0" || ready[49].ID != "bd-ready-49" {
+		t.Fatalf("planning window should contain the first 50 routable beads, got %v", ready)
+	}
+	if len(excluded) != 51 || !strings.Contains(excluded[0].Reason, assign.SkipReasonNoMatchingAgentType) ||
+		excluded[50].ID != "bd-ready-50" || excluded[50].Reason != "recommendation limit reached" {
+		t.Fatalf("unexpected exclusions: %v", excluded)
+	}
+
+	ready, excluded = assignPlanningCandidates(projectDir, recs, []string{"bd-ready-50"}, idle, routing)
+	if len(ready) != 1 || ready[0].ID != "bd-ready-50" || len(excluded) != 0 {
+		t.Fatalf("explicit selection beyond window: got ready %v, excluded %v", ready, excluded)
+	}
+}
