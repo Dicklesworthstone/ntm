@@ -4,6 +4,7 @@ package watcher
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -72,8 +73,16 @@ func eventTypeFromFsnotify(op fsnotify.Op) EventType {
 // Multiple events may be coalesced into a single call due to debouncing.
 type Handler func(events []Event)
 
-// ErrorHandler is called when a watch error occurs.
+// ErrorHandler is called when a watch error occurs: a directory that cannot be
+// read or watched (that part of the tree then goes unwatched), fsnotify being
+// unavailable, an event-queue overflow, or a failed poll scan.
 type ErrorHandler func(err error)
+
+// logWatchError is the ErrorHandler a Watcher uses when the caller sets none,
+// so a watch that silently stops covering part of the tree is still reported.
+func logWatchError(err error) {
+	slog.Warn("watcher: filesystem watch error", "error", err)
+}
 
 // fileMeta stores file metadata for poll-based change detection.
 type fileMeta struct {
@@ -128,6 +137,9 @@ func New(handler Handler, opts ...Option) (*Watcher, error) {
 
 	for _, opt := range opts {
 		opt(w)
+	}
+	if w.errorHandler == nil {
+		w.errorHandler = logWatchError
 	}
 
 	if !w.forcePoll {
@@ -186,6 +198,15 @@ func WithDebouncer(d *Debouncer) Option {
 func WithEventFilter(filter EventType) Option {
 	return func(w *Watcher) {
 		w.eventFilter = filter
+	}
+}
+
+// WithErrorHandler routes watch errors to handler so a surface can report them
+// the way it reports its other problems. Without it, or with a nil handler,
+// errors are logged as slog warnings.
+func WithErrorHandler(handler ErrorHandler) Option {
+	return func(w *Watcher) {
+		w.errorHandler = handler
 	}
 }
 

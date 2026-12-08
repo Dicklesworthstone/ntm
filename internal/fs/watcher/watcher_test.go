@@ -1,8 +1,12 @@
 package watcher
 
 import (
+	"bytes"
+	"log"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -983,5 +987,66 @@ func TestPollingWatcherDetectsRemovedRootDirectory(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		t.Fatalf("pollOnce() after root removal did not emit Remove for %q (got %+v)", file, events)
+	}
+}
+
+// watchLogBuffer collects slog output, which watcher goroutines may also write.
+type watchLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *watchLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *watchLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// A watcher built without WithErrorHandler (the palette's config watcher is
+// one) discarded every watch error, so a subdirectory it could not read or
+// watch went unwatched without a trace (bd-munhl). New must default to a slog
+// warning.
+func TestNewWithoutErrorHandlerWarnsAboutUnreadableSubdirectory(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory permissions")
+	}
+	root := t.TempDir()
+	locked := filepath.Join(root, "locked")
+	if err := os.Mkdir(locked, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.Chmod(locked, 0o000); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o700) })
+
+	var logs watchLogBuffer
+	prevLogger, prevWriter, prevFlags := slog.Default(), log.Writer(), log.Flags()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() {
+		// slog.SetDefault also redirects the log package; undo both.
+		slog.SetDefault(prevLogger)
+		log.SetOutput(prevWriter)
+		log.SetFlags(prevFlags)
+	})
+
+	w, err := New(func([]Event) {}, WithRecursive(true))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer w.Close()
+	if err := w.Add(root); err != nil {
+		t.Fatalf("Add(%s): %v", root, err)
+	}
+
+	out := logs.String()
+	if !strings.Contains(out, "level=WARN") || !strings.Contains(out, locked) {
+		t.Fatalf("unreadable %s was skipped without a warning; slog output: %q", locked, out)
 	}
 }

@@ -19,6 +19,7 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/config"
 	dispatchsvc "github.com/Dicklesworthstone/ntm/internal/dispatch"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
+	"github.com/Dicklesworthstone/ntm/internal/tui/theme"
 )
 
 func TestAncillaryDispatchCancellationPreventsPostReturnEnter(t *testing.T) {
@@ -974,5 +975,63 @@ func TestWatchLoopStopWhenDoneUsesAssignmentsPersistedAfterStartup(t *testing.T)
 	}
 	if stop, err := loop.shouldStop(t.Context()); stop || err == nil || !strings.Contains(err.Error(), "read assignment ledger before stopping watch") || queries != 2 {
 		t.Fatalf("unreadable ledger was treated as drained: stop=%t err=%v ready_queries=%d", stop, err, queries)
+	}
+}
+
+// `ntm watch --pattern` built its watcher with no error handler, so a
+// subdirectory it could not read or watch was skipped, and changes under it
+// never triggered the command, with nothing on the stream to say so (bd-munhl).
+func TestRunFileWatchReportsUnreadableSubdirectory(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory permissions")
+	}
+	root := t.TempDir()
+	locked := filepath.Join(root, "locked")
+	if err := os.Mkdir(locked, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.Chmod(locked, 0o000); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o700) })
+
+	const session = "watch-errors"
+	opts := watchOptions{watchPattern: "*.go", watchCommand: "go test ./...", pollInterval: 250 * time.Millisecond}
+	run := func(jsonMode bool) string {
+		t.Helper()
+		prev := jsonOutput
+		jsonOutput = jsonMode
+		defer func() { jsonOutput = prev }()
+		// runFileWatch blocks until the context ends; the watcher reports
+		// directories it cannot watch while adding the root, before that.
+		ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+		defer cancel()
+		fetch := captureStdoutForTest(t)
+		err := runFileWatch(ctx, session, root, opts, theme.Current())
+		out := fetch()
+		if err != nil {
+			t.Fatalf("runFileWatch: %v (output %q)", err, out)
+		}
+		return out
+	}
+
+	reported := false
+	for _, frame := range parseNDJSONLines(t, run(true)) {
+		if frame["event"] != "watch_error" {
+			continue
+		}
+		if frame["session"] != session {
+			t.Fatalf("watch_error frame lost its session: %+v", frame)
+		}
+		if msg, _ := frame["error"].(string); strings.Contains(msg, locked) {
+			reported = true
+		}
+	}
+	if !reported {
+		t.Fatalf("--json stream has no watch_error frame naming unreadable %s", locked)
+	}
+
+	if out := run(false); !strings.Contains(out, "File watch error: ") || !strings.Contains(out, locked) {
+		t.Fatalf("text stream does not report unreadable %s: %q", locked, out)
 	}
 }

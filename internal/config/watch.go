@@ -48,7 +48,10 @@ func Watch(cwd string, onChange func(*Config)) (func(), error) {
 				onChange(cfg)
 			}
 		}
-	}, watcher.WithDebounceDuration(500*time.Millisecond))
+	}, watcher.WithDebounceDuration(500*time.Millisecond), watcher.WithErrorHandler(func(err error) {
+		// A watch error can stop config reloads; report it like a failed reload.
+		log.Printf("Warning: config watcher: %v", err)
+	}))
 
 	if err != nil {
 		return nil, fmt.Errorf("creating config watcher: %w", err)

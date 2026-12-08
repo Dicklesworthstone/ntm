@@ -4,10 +4,6 @@ import "time"
 
 // These test-only helpers live beside the filesystem implementation. They do
 // not pull agent reservation, status, or configuration packages into this layer.
-func WithErrorHandler(handler ErrorHandler) Option {
-	return func(w *Watcher) { w.errorHandler = handler }
-}
-
 func WithPolling(force bool) Option {
 	return func(w *Watcher) {
 		w.forcePoll = force

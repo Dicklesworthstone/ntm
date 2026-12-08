@@ -245,7 +245,7 @@ type paneState struct {
 // Previously `ntm watch` had no --json handling at all and painted the
 // human stream regardless (bd-ws7-docs-ux-truth-tqh3l.4).
 type watchJSONFrame struct {
-	Event     string   `json:"event"` // watch_started | pane_output | bead_mention | bead_status | file_change | dispatch | dispatch_error
+	Event     string   `json:"event"` // watch_started | pane_output | bead_mention | bead_status | file_change | dispatch | dispatch_error | watch_error
 	Timestamp string   `json:"timestamp"`
 	Session   string   `json:"session"`
 	Pane      string   `json:"pane,omitempty"`
@@ -859,7 +859,18 @@ func runFileWatch(ctx context.Context, session, watchRoot string, opts watchOpti
 		}
 	}
 
+	// A directory the watcher cannot read or watch is skipped, so changes under
+	// it never trigger the command. Say so on the stream instead of dropping it.
+	reportWatchError := func(err error) {
+		if IsJSONOutput() {
+			emitWatchJSONFrame(watchJSONFrame{Event: "watch_error", Session: session, Error: err.Error()})
+		} else {
+			fmt.Printf("File watch error: %v\n", err)
+		}
+	}
+
 	w, err := watcher.New(handler,
+		watcher.WithErrorHandler(reportWatchError),
 		watcher.WithRecursive(true),
 		watcher.WithPollInterval(opts.pollInterval),
 		watcher.WithIgnorePaths([]string{

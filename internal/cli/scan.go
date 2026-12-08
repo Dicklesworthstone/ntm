@@ -778,6 +778,11 @@ func runScanWatch(path string, opts scanner.ScanOptions, scanCfg *config.Scanner
 		}
 		fmt.Println("\nWaiting for changes... (Ctrl+C to stop)")
 	},
+		// A directory that cannot be read or watched is skipped; changes under
+		// it never trigger a re-scan, so report it like a failed scan.
+		watcher.WithErrorHandler(func(err error) {
+			fmt.Printf("\nWatch error: %v\n", err)
+		}),
 		watcher.WithDebouncer(watcher.NewDebouncer(500*time.Millisecond)),
 		watcher.WithRecursive(true),
 		watcher.WithEventFilter(watcher.Write|watcher.Create|watcher.Remove|watcher.Rename),
