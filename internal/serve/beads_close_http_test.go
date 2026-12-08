@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-// installCloseTestBR exercises the HTTP -> production RunBdContext seam using
+// installCloseTestBR exercises the HTTP -> production br execution path using
 // an executable protocol fixture, without a real tracker or agent processes.
 func installCloseTestBR(t *testing.T, mode string) (string, string) {
 	t.Helper()
@@ -28,6 +28,15 @@ func installCloseTestBR(t *testing.T, mode string) (string, string) {
 	if err := os.WriteFile(filepath.Join(project, ".beads", "issues.jsonl"), []byte("{\"id\":\"bd-task\",\"title\":\"test\",\"status\":\"open\",\"priority\":2,\"issue_type\":\"task\"}\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// The server may have been started from another valid tracker.
+	foreign := filepath.Join(root, "other", ".beads")
+	if err := os.MkdirAll(foreign, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BEADS_DIR", foreign)
+	for _, key := range []string{"BD_DB", "BD_DATABASE", "BEADS_DB", "BEADS_JSONL", "BEADS_CACHE_DIR"} {
+		t.Setenv(key, filepath.Join(foreign, key))
+	}
 	logPath := filepath.Join(root, "calls")
 	t.Setenv("NTM_CLOSE_TEST_LOG", logPath)
 	t.Setenv("NTM_CLOSE_TEST_MODE", mode)
@@ -38,6 +47,8 @@ for arg in "$@"; do
   case "$arg" in show|close) command="$arg";; esac
 done
 [ -n "$command" ] || { printf '{}\n'; exit 0; }
+[ "$BEADS_DIR" = "$PWD/.beads" ] || { echo "wrong tracker: $BEADS_DIR" >&2; exit 1; }
+[ -z "${BD_DB-}${BD_DATABASE-}${BEADS_DB-}${BEADS_JSONL-}${BEADS_CACHE_DIR-}" ] || exit 1
 printf '%s:%s\n' "$PWD" "$command" >> "$NTM_CLOSE_TEST_LOG"
 if [ "$command" = show ]; then
   if [ "$NTM_CLOSE_TEST_MODE" = block ]; then
@@ -146,5 +157,23 @@ func TestCloseBeadAsyncHTTPCancellationStopsTrackerWork(t *testing.T) {
 	job := srv.jobStore.Get(accepted.Job.ID)
 	if job == nil || job.Status != JobStatusCancelled || job.Error != "cancelled by user" {
 		t.Fatalf("worker overwrote cancellation: %+v", job)
+	}
+}
+
+func TestConfiguredBeadsProjectWithoutTracker(t *testing.T) {
+	project, calls := installCloseTestBR(t, "normal")
+	child := filepath.Join(project, "child")
+	if err := os.Mkdir(child, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	srv := NewHermeticServer("missing-local-tracker")
+	defer srv.Stop()
+	srv.projectDir = child
+	rec := admissionRequest(srv, http.MethodPost, "/api/v1/beads/", `{"title":"local only"}`)
+	if rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), ErrCodeBeadsNotInit) {
+		t.Fatalf("create without local tracker: %d %s", rec.Code, rec.Body.String())
+	}
+	if _, err := os.Stat(calls); !os.IsNotExist(err) {
+		t.Fatalf("unexpected br invocation: %v", err)
 	}
 }

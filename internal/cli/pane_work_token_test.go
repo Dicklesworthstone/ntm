@@ -1,6 +1,8 @@
 package cli
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -69,5 +71,49 @@ func TestSemanticStampEnabledReflectsConfig(t *testing.T) {
 	withSemanticStamp(t, true)
 	if !semanticStampEnabled() {
 		t.Fatal("expected enabled")
+	}
+}
+
+func TestProjectBoundBeadWrites(t *testing.T) {
+	withSemanticStamp(t, true)
+	// Emulate br's preference for BEADS_DIR over cwd. Each call leaves
+	// evidence in the tracker it would actually mutate.
+	project := writeRecoveryFakeBR(t, `#!/bin/sh
+set -eu
+printf '%s\n' "$1" >> "${BEADS_DIR:-$PWD/.beads}/writes"
+case "$1" in
+  create) echo '{"id":"found-1"}' ;;
+  update) ;;
+  *) exit 2 ;;
+esac
+`)
+	foreign := filepath.Join(t.TempDir(), ".beads")
+	if err := os.Mkdir(foreign, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(filepath.Dir(foreign))
+	t.Setenv("BEADS_DIR", foreign)
+
+	spec := beadSpec{Title: "a finding", Type: "task", Priority: 1}
+	if id, err := runBrCreate(t.Context(), project, spec); err != nil || id != "found-1" {
+		t.Fatalf("ensemble create: id=%q, err=%v", id, err)
+	}
+	bestEffortStampBeadLabel(project, "found-1", "session", 1, 2)
+	child := filepath.Join(project, "child")
+	if err := os.Mkdir(child, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, missing := range []string{child, ""} {
+		if _, err := runBrCreate(t.Context(), missing, spec); err == nil {
+			t.Errorf("ensemble create without local tracker in %q succeeded", missing)
+		}
+		bestEffortStampBeadLabel(missing, "found-1", "session", 1, 2)
+	}
+	writes, err := os.ReadFile(filepath.Join(project, ".beads", "writes"))
+	if err != nil || string(writes) != "create\nupdate\n" {
+		t.Errorf("target tracker writes=%q, err=%v", writes, err)
+	}
+	if _, err := os.Stat(filepath.Join(foreign, "writes")); !os.IsNotExist(err) {
+		t.Errorf("expected foreign tracker to remain untouched, stat err=%v", err)
 	}
 }

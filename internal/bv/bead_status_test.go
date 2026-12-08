@@ -63,6 +63,47 @@ func TestParseBeadStatusOutput_InvalidJSON(t *testing.T) {
 	}
 }
 
+func TestAssignmentReadsUseSelectedTrackerWithMatchingIDs(t *testing.T) {
+	requireRealBR(t)
+	selected, ids := seedRealBRDirWithOpenBeads(t, 2)
+	foreign, _ := seedRealBRDirWithOpenBeads(t, 2)
+	id, dependentID := ids[0], ids[1]
+	runRealBR(t, selected, "update", id, "--title", "Selected work", "--status", "in_progress", "--add-label", "backend")
+	runRealBR(t, selected, "dep", "add", dependentID, id)
+
+	foreignBeads := filepath.Join(foreign, ".beads")
+	foreignDB := realBRDatabasePath(t, foreign)
+	for key, value := range map[string]string{
+		"BEADS_DIR": foreignBeads, "BEADS_DB": foreignDB, "BD_DB": foreignDB, "BD_DATABASE": foreignDB,
+		"BEADS_JSONL": filepath.Join(foreignBeads, "issues.jsonl"), "BEADS_CACHE_DIR": foreignBeads,
+	} {
+		t.Setenv(key, value)
+	}
+	ctx := t.Context()
+	details, err := GetBeadAssignmentDetailsContext(ctx, selected, id)
+	if err != nil || details.Title != "Selected work" || !reflect.DeepEqual(details.Labels, []string{"backend"}) {
+		t.Fatalf("selected assignment details = %+v, err = %v", details, err)
+	}
+	status, err := GetBeadStatusContext(ctx, selected, id)
+	if err != nil || status != "in_progress" {
+		t.Fatalf("selected status = %q, err = %v", status, err)
+	}
+	dependents, err := GetBeadBlockingDependentsContext(ctx, selected, id)
+	if err != nil || len(dependents) != 1 || dependents[0].ID != dependentID {
+		t.Fatalf("selected dependents = %+v, err = %v", dependents, err)
+	}
+	if status, err := GetBeadStatusContext(ctx, "", id); err != nil || status != "open" {
+		t.Fatalf("unscoped status = %q, err = %v", status, err)
+	}
+	child := filepath.Join(selected, "child")
+	if err := os.Mkdir(child, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := GetBeadAssignmentDetailsContext(ctx, child, id); err == nil {
+		t.Fatal("expected an error for an explicit project without a local tracker")
+	}
+}
+
 func TestParseBeadAssignmentDetailsOutput(t *testing.T) {
 	t.Parallel()
 

@@ -1201,7 +1201,7 @@ func (s *Server) handleCreateBeadFromFinding(w http.ResponseWriter, r *http.Requ
 		args = append(args, "--labels="+strings.Join(labels, ","))
 	}
 
-	output, err := bv.RunBd(s.projectDirSnapshot(), append([]string{"create"}, args...)...)
+	output, err := bv.RunProjectBdContext(r.Context(), s.projectDirSnapshot(), append([]string{"create"}, args...)...)
 	if err != nil {
 		slog.Error("failed to create bead from finding", "request_id", reqID,
 			"finding_id", findingID, "error", err)

@@ -77,7 +77,7 @@ func TestActionableSourceFailsBeforeToolReadsWhenExistingSourceIsInvalid(t *test
 func TestActionableSourcePreservesDBOnlyOperation(t *testing.T) {
 	t.Parallel()
 	calls := 0
-	got, err := actionableWithWorkSource(context.Background(), t.TempDir(), 3, func(ctx context.Context, dir string, n int) ([]TriageRecommendation, error) {
+	got, err := actionableWithWorkSource(context.Background(), newAssignmentTestProject(t), 3, func(ctx context.Context, dir string, n int) ([]TriageRecommendation, error) {
 		calls++
 		if n != 3 {
 			t.Fatalf("DB-only limit = %d", n)
@@ -331,7 +331,7 @@ func TestActionableSourceAppliesProjectWorkSourcePolicy(t *testing.T) {
 	}
 
 	// A strict policy cannot be met by a workspace with no JSONL export.
-	dbOnly := t.TempDir()
+	dbOnly := newAssignmentTestProject(t)
 	t.Cleanup(func() { _ = ConfigureProjectWorkSourcePolicy(dbOnly, worksource.ProjectPolicy{}) })
 	if err := ConfigureProjectWorkSourcePolicy(dbOnly, worksource.ProjectPolicy{RequireClean: true}); err != nil {
 		t.Fatal(err)

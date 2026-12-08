@@ -103,6 +103,65 @@ func TestTriageSourceCacheInvalidatesBeforeTTL(t *testing.T) {
 	}
 }
 
+func TestAssignmentUsesLocalTrackerAcrossToolsAndCacheModes(t *testing.T) {
+	project := newAssignmentTestProject(t) // DB-only: no JSONL to filter foreign rows.
+	foreign := newAssignmentTestProject(t)
+	for dir, name := range map[string]string{project: "local", foreign: "foreign"} {
+		if err := os.WriteFile(filepath.Join(dir, ".beads", "name"), []byte(name+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bin := t.TempDir()
+	// Both trackers have a bead with the same ID. Each tool reports which
+	// tracker it actually read, including the full-status fallback.
+	script := `#!/bin/sh
+set -eu
+read -r name < "${BEADS_DB:-${BEADS_DIR:-$PWD/.beads}}/name"
+case " $* " in
+  *' --robot-triage '*) ;;
+  *) [ "$name" = local ] || { echo "foreign tracker: $*" >&2; exit 1; } ;;
+esac
+case " $* " in
+  *' --robot-triage '*) printf '{"triage":{"recommendations":[{"id":"shared","title":"%s","status":"open"}]}}\n' "$name" ;;
+  *' --robot-plan '*) printf '{"plan":{"tracks":[{"items":[{"id":"shared","title":"%s","status":"open","priority":1},{"id":"%s-old","title":"old","status":"open","priority":2}]}]}}\n' "$name" "$name" ;;
+  *' ready '*|*' --status open '*) printf '[{"id":"shared","issue_type":"task","labels":["%s"]}]\n' "$name" ;;
+  *' list '*) printf '[{"id":"%s-old","status":"closed"}]\n' "$name" ;;
+  *) exit 2 ;;
+esac
+`
+	for _, tool := range []string{"br", "bv"} {
+		if err := os.WriteFile(filepath.Join(bin, tool), []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin)
+	t.Setenv("BEADS_DB", filepath.Join(foreign, ".beads"))
+	t.Setenv("BEADS_DIR", filepath.Join(foreign, ".beads"))
+	InvalidateTriageCache()
+	t.Cleanup(InvalidateTriageCache)
+
+	generic := func() {
+		t.Helper()
+		got, err := GetTriageContext(t.Context(), project)
+		if err != nil || len(got.Triage.Recommendations) != 1 || got.Triage.Recommendations[0].Title != "foreign" {
+			t.Fatalf("generic triage = %+v, %v", got, err)
+		}
+	}
+	generic()
+	got, err := GetActionableRecommendationsContext(t.Context(), project, 0)
+	if err != nil || len(got) != 1 || got[0].Title != "local" || strings.Join(got[0].Labels, ",") != "local" {
+		t.Fatalf("assignment candidates = %+v, %v", got, err)
+	}
+	generic()
+	child := filepath.Join(project, "child")
+	if err := os.Mkdir(child, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if rows, err := GetActionableRecommendationsContext(t.Context(), child, 0); err == nil || len(rows) != 0 {
+		t.Fatalf("assignment borrowed ancestor tracker: %+v, %v", rows, err)
+	}
+}
+
 func TestTriageSourceDriftDuringExecutionFailsClosed(t *testing.T) {
 	dir, _, calls := sourceBoundTriageFixture(t)
 	t.Setenv("NTM_TRIAGE_SOURCE_MUTATE", "1")

@@ -151,6 +151,35 @@ func runWithTimeout(dir string, timeout time.Duration, args ...string) (string, 
 }
 
 func runWithContextTimeout(parent context.Context, dir string, timeout time.Duration, args ...string) (string, error) {
+	return discoverTracker.runBV(parent, dir, timeout, args...)
+}
+
+// trackerScope separates ordinary discovery from commands that authorize work
+// for a selected project. The same scope also identifies triage cache entries.
+type trackerScope uint8
+
+const (
+	discoverTracker trackerScope = iota
+	projectTracker
+)
+
+func (scope trackerScope) resolveDir(dir string) (string, error) {
+	if scope == discoverTracker {
+		return normalizeTriageDir(dir)
+	}
+	// A caller without an explicit project may discover the current one.
+	// Once selected, that project owns all subprocesses in the collection.
+	if dir == "" {
+		var err error
+		dir, err = normalizeTriageDir(dir)
+		if err != nil {
+			return "", err
+		}
+	}
+	return worksource.ResolveBeadsProjectDir(dir)
+}
+
+func (scope trackerScope) runBV(parent context.Context, dir string, timeout time.Duration, args ...string) (string, error) {
 	if parent == nil {
 		return "", errors.New("bv command context is required")
 	}
@@ -164,7 +193,7 @@ func runWithContextTimeout(parent context.Context, dir string, timeout time.Dura
 		timeout = CommandTimeout()
 	}
 
-	normalizedDir, err := normalizeTriageDir(dir)
+	normalizedDir, err := scope.resolveDir(dir)
 	if err != nil {
 		return "", err
 	}
@@ -181,6 +210,12 @@ func runWithContextTimeout(parent context.Context, dir string, timeout time.Dura
 
 		cmd := exec.CommandContext(ctx, "bv", args...)
 		cmd.Dir = normalizedDir
+		if scope == projectTracker {
+			if err := worksource.BindBeadsCommand(cmd, normalizedDir); err != nil {
+				cancel()
+				return "", err
+			}
+		}
 		cmd.WaitDelay = time.Second // Prevent hanging on open pipes if child processes outlive context
 		var stdout, stderr bytes.Buffer
 		cmd.Stdout = &stdout
@@ -272,7 +307,11 @@ func GetPlan(dir string) (*PlanResponse, error) {
 
 // GetPlanContext returns the parallel execution plan with caller cancellation.
 func GetPlanContext(ctx context.Context, dir string) (*PlanResponse, error) {
-	output, err := runWithContextTimeout(ctx, dir, CommandTimeout(), "--robot-plan")
+	return discoverTracker.plan(ctx, dir)
+}
+
+func (scope trackerScope) plan(ctx context.Context, dir string) (*PlanResponse, error) {
+	output, err := scope.runBV(ctx, dir, CommandTimeout(), "--robot-plan")
 	if err != nil {
 		return nil, err
 	}
@@ -786,11 +825,11 @@ func GetDependencyContext(dir string, n int) (*DependencyContext, error) {
 // HasLocalBeadsDB returns true when `dir` itself contains a .beads directory.
 // Recovery callers use this to refuse to walk up into a parent repo's
 // work-item database when the child has none of its own (#130). Generic
-// list helpers (`GetInProgressList`, `GetRecentlyCompletedListContext`,
-// `GetBlockedListContext`) deliberately do not gate on this — they preserve br's
+// list helpers (`GetInProgressListContext`, `GetBlockedListContext`)
+// deliberately do not gate on this — they preserve br's
 // walk-up behavior so callers that *want* parent rows (alerts, status,
 // triage) keep working from a child directory. Recovery and other
-// trust-sensitive callers must pre-check.
+// trust-sensitive callers can use ProjectBeadLists to pin all three reads.
 //
 // This deliberately does NOT use normalizeTriageDir / ResolveProjectDir,
 // because those helpers walk UP the filesystem to find a beads/git root —
@@ -940,6 +979,14 @@ func RunBdContext(ctx context.Context, dir string, args ...string) (string, erro
 	return runBdContext(ctx, dir, true, args...)
 }
 
+// RunProjectBdContext runs br against an explicitly selected project's local
+// tracker. An empty project retains ordinary discovery for unscoped callers.
+func RunProjectBdContext(ctx context.Context, projectDir string, args ...string) (string, error) {
+	return runBdCommandContext(ctx, projectDir, beadsCommandOptions{
+		allowNoDB: true, retryTransient: true, projectBound: projectDir != "",
+	}, args...)
+}
+
 // runBdContext executes br with the workspace serialization and retry policy
 // used by RunBd. allowNoDB must be false for compare-and-set mutations such as
 // claims because JSONL-only fallback cannot provide the SQLite transaction.
@@ -991,7 +1038,7 @@ func runBdCommandContext(parent context.Context, dir string, options beadsComman
 	if err := parent.Err(); err != nil {
 		return "", err
 	}
-	// Guarded mutations must validate the literal selected workspace before
+	// Project-bound operations must validate the literal selected workspace before
 	// any discovery can replace it with a parent's tracker. Generic read
 	// helpers retain their intentional walk-up behavior.
 	var normalizedDir string
@@ -1046,17 +1093,14 @@ func runBdCommandContext(parent context.Context, dir string, options beadsComman
 		cmd := exec.CommandContext(ctx, brBin, args...)
 		cmd.WaitDelay = time.Second // Prevent hanging on open pipes
 		cmd.Dir = dir
+		if len(extraEnv) > 0 {
+			cmd.Env = append(cmd.Environ(), extraEnv...)
+		}
 		if options.projectBound {
 			if err := worksource.BindBeadsCommand(cmd, dir); err != nil {
 				cancel()
 				return "", err
 			}
-		}
-		if len(extraEnv) > 0 {
-			if len(cmd.Env) == 0 {
-				cmd.Env = os.Environ()
-			}
-			cmd.Env = append(cmd.Env, extraEnv...)
 		}
 		var stdout, stderr bytes.Buffer
 		cmd.Stdout = &stdout
@@ -3165,13 +3209,14 @@ func GetBeadStatus(dir, beadID string) (string, error) {
 	return GetBeadStatusContext(context.Background(), dir, beadID)
 }
 
-// GetBeadStatusContext returns exact bead status with caller cancellation.
+// GetBeadStatusContext reads status from the selected project. An empty
+// directory retains br's normal discovery for unscoped watch commands.
 func GetBeadStatusContext(ctx context.Context, dir, beadID string) (string, error) {
 	if strings.TrimSpace(beadID) == "" {
 		return "", errors.New("bead ID is required")
 	}
 
-	output, err := RunBdContext(ctx, dir, "show", beadID, "--json")
+	output, err := RunProjectBdContext(ctx, dir, "show", beadID, "--json")
 	if err != nil {
 		return "", err
 	}
@@ -3391,13 +3436,14 @@ func IsBlockingDependencyType(dependencyType string) bool {
 
 // GetBeadAssignmentDetailsContext returns exact title, status, assignee,
 // labels, and unresolved blocking dependencies for one bead using
-// br show --json, with caller cancellation.
+// br show --json. An explicit project scopes these assignment inputs to
+// the same tracker as the subsequent claim, even when issue IDs overlap.
 func GetBeadAssignmentDetailsContext(ctx context.Context, dir, beadID string) (*BeadAssignmentDetails, error) {
 	beadID = strings.TrimSpace(beadID)
 	if beadID == "" {
 		return nil, errors.New("bead ID is required")
 	}
-	output, err := RunBdContext(ctx, dir, "show", beadID, "--json")
+	output, err := RunProjectBdContext(ctx, dir, "show", beadID, "--json")
 	if err != nil {
 		return nil, err
 	}
@@ -3439,7 +3485,7 @@ func GetBeadBlockingDependentsContext(ctx context.Context, dir, beadID string) (
 	if beadID == "" {
 		return nil, errors.New("bead ID is required")
 	}
-	output, err := RunBdContext(ctx, dir, "show", beadID, "--json")
+	output, err := RunProjectBdContext(ctx, dir, "show", beadID, "--json")
 	if err != nil {
 		return nil, err
 	}
@@ -3809,22 +3855,43 @@ func GetReadyPreviewContext(ctx context.Context, dir string, limit int) ([]BeadP
 	return previews, nil
 }
 
+// BeadListReader runs list queries using the selected directory and routing policy.
+type BeadListReader struct {
+	dir          string
+	projectBound bool
+}
+
+// ProjectBeadLists reads only the explicit project's tracker. Each br attempt
+// checks the local .beads directory and ignores inherited tracker selectors,
+// including when retrying an operation in JSONL-only mode.
+func ProjectBeadLists(dir string) BeadListReader {
+	return BeadListReader{dir: dir, projectBound: true}
+}
+
+func (r BeadListReader) run(ctx context.Context, args ...string) (string, error) {
+	return runBdCommandContext(ctx, r.dir, beadsCommandOptions{
+		allowNoDB: true, retryTransient: true, projectBound: r.projectBound,
+	}, args...)
+}
+
 // GetInProgressListContext returns in-progress beads with assignees without
 // erasing command, parse, or cancellation failures. A limit of zero requests
 // the full list.
 //
 // br walks the filesystem upward to find a workspace root, so this can
 // return rows from a parent repo when the caller's directory has no local
-// .beads/. Callers that need a strict "this directory only" contract
-// (recovery context, anywhere parent-row bleed would be incorrect) should
-// gate via [`HasLocalBeadsDB`] before calling this and refuse to surface
-// the result if it returns false. See #130.
+// .beads/. Use ProjectBeadLists for project-bound reads.
 func GetInProgressListContext(ctx context.Context, dir string, limit int) ([]BeadInProgress, error) {
+	return (BeadListReader{dir: dir}).InProgress(ctx, limit)
+}
+
+// InProgress lists in-progress beads with their assignees.
+func (r BeadListReader) InProgress(ctx context.Context, limit int) ([]BeadInProgress, error) {
 	if limit < 0 {
 		return nil, fmt.Errorf("in-progress limit must not be negative: %d", limit)
 	}
 	items := make([]BeadInProgress, 0)
-	output, err := RunBdContext(ctx, dir, "list", "--status=in_progress", "--json", "--limit", strconv.Itoa(limit))
+	output, err := r.run(ctx, "list", "--status=in_progress", "--json", "--limit", strconv.Itoa(limit))
 	if err != nil {
 		return nil, fmt.Errorf("list in-progress beads: %w", err)
 	}
@@ -3862,17 +3929,11 @@ func GetInProgressListContext(ctx context.Context, dir string, limit int) ([]Bea
 	return items, nil
 }
 
-// GetRecentlyCompletedListContext returns recently completed beads (beads with
-// status=closed, ordered by completion time descending) without erasing
-// command, parse, or cancellation failures.
-//
-// Like [`GetInProgressList`] this will walk up to a parent .beads/ when the
-// directory has none of its own; callers that need a strict per-directory
-// view should pre-check [`HasLocalBeadsDB`] (#130).
-func GetRecentlyCompletedListContext(ctx context.Context, dir string, limit int) ([]BeadPreview, error) {
+// RecentlyCompleted lists recently closed beads.
+func (r BeadListReader) RecentlyCompleted(ctx context.Context, limit int) ([]BeadPreview, error) {
 	items := make([]BeadPreview, 0)
 
-	output, err := RunBdContext(ctx, dir, "list", "--status=closed", "--json")
+	output, err := r.run(ctx, "list", "--status=closed", "--json")
 	if err != nil {
 		return nil, fmt.Errorf("list recently completed beads: %w", err)
 	}
@@ -3907,10 +3968,15 @@ func GetRecentlyCompletedListContext(ctx context.Context, dir string, limit int)
 //
 // Like [`GetInProgressList`] this will walk up to a parent .beads/ when the
 // directory has none of its own; callers that need a strict per-directory
-// view should pre-check [`HasLocalBeadsDB`] (#130).
+// view should use ProjectBeadLists.
 func GetBlockedListContext(ctx context.Context, dir string, limit int) ([]BeadPreview, error) {
+	return (BeadListReader{dir: dir}).Blocked(ctx, limit)
+}
+
+// Blocked lists beads with unresolved dependencies.
+func (r BeadListReader) Blocked(ctx context.Context, limit int) ([]BeadPreview, error) {
 	items := make([]BeadPreview, 0)
-	output, err := RunBdContext(ctx, dir, "blocked", "--json")
+	output, err := r.run(ctx, "blocked", "--json")
 	if err != nil {
 		return nil, fmt.Errorf("list blocked beads: %w", err)
 	}

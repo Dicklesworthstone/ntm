@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Dicklesworthstone/ntm/internal/robot"
+	"github.com/Dicklesworthstone/ntm/internal/worksource"
 )
 
 // pane_work_token.go implements the DISPATCH-TIME stamping half of the opt-in
@@ -76,7 +77,10 @@ func bestEffortStampBeadLabel(projectDir, beadID, session string, window, pane i
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "br", "update", beadID, "--add-label", label)
-	cmd.Dir = strings.TrimSpace(projectDir)
+	if err := worksource.BindBeadsCommand(cmd, projectDir); err != nil {
+		slog.Debug("semantic: skipping bead label stamp", "project", projectDir, "bead", beadID, "error", err)
+		return
+	}
 	if out, err := cmd.CombinedOutput(); err != nil {
 		slog.Debug("semantic: best-effort bead label stamp failed (non-fatal)",
 			"bead", beadID, "label", label, "error", err, "output", strings.TrimSpace(string(out)))

@@ -194,7 +194,7 @@ func (s *Server) handleListBeads(w http.ResponseWriter, r *http.Request) {
 		args = append(args, "--assignee", assignee)
 	}
 
-	output, err := bv.RunBd(s.projectDirSnapshot(), args...)
+	output, err := bv.RunProjectBdContext(r.Context(), s.projectDirSnapshot(), args...)
 	if err != nil {
 		writeBeadsCommandError(w, err, reqID)
 		return
@@ -283,7 +283,7 @@ func (s *Server) handleCreateBead(w http.ResponseWriter, r *http.Request) {
 		args = append(args, "--deps="+strings.Join(req.BlockedBy, ","))
 	}
 
-	output, err := bv.RunBd(s.projectDirSnapshot(), args...)
+	output, err := bv.RunProjectBdContext(r.Context(), s.projectDirSnapshot(), args...)
 	if err != nil {
 		writeBeadsCommandError(w, err, reqID)
 		return
@@ -327,7 +327,7 @@ func (s *Server) handleGetBead(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	output, err := bv.RunBd(s.projectDirSnapshot(), "show", beadID, "--json")
+	output, err := bv.RunProjectBdContext(r.Context(), s.projectDirSnapshot(), "show", beadID, "--json")
 	if err != nil {
 		writeErrorResponse(w, http.StatusNotFound, ErrCodeBeadNotFound, err.Error(), nil, reqID)
 		return
@@ -400,7 +400,7 @@ func (s *Server) handleUpdateBead(w http.ResponseWriter, r *http.Request) {
 		args = append(args, "--set-labels="+strings.Join(req.Labels, ","))
 	}
 
-	output, err := bv.RunBd(s.projectDirSnapshot(), args...)
+	output, err := bv.RunProjectBdContext(r.Context(), s.projectDirSnapshot(), args...)
 	if err != nil {
 		writeBeadsCommandError(w, err, reqID)
 		return
@@ -480,7 +480,7 @@ func (s *Server) handleCloseBead(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	result, err := runBeadClose(r.Context(), s.projectDirSnapshot(), beadID, bv.RunBdContext)
+	result, err := runBeadClose(r.Context(), s.projectDirSnapshot(), beadID, bv.RunProjectBdContext)
 	if err != nil {
 		writeErrorResponse(w, http.StatusInternalServerError, ErrCodeInternalError, err.Error(), result, reqID)
 		return
@@ -614,7 +614,7 @@ func (s *Server) handleBeadsStats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	output, err := bv.RunBd(s.projectDirSnapshot(), "stats", "--json")
+	output, err := bv.RunProjectBdContext(r.Context(), s.projectDirSnapshot(), "stats", "--json")
 	if err != nil {
 		writeBeadsCommandError(w, err, reqID)
 		return
@@ -641,7 +641,7 @@ func (s *Server) handleBeadsReady(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	output, err := bv.RunBd(s.projectDirSnapshot(), "ready", "--json")
+	output, err := bv.RunProjectBdContext(r.Context(), s.projectDirSnapshot(), "ready", "--json")
 	if err != nil {
 		writeBeadsCommandError(w, err, reqID)
 		return
@@ -669,7 +669,7 @@ func (s *Server) handleBeadsBlocked(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	output, err := bv.RunBd(s.projectDirSnapshot(), "blocked", "--json")
+	output, err := bv.RunProjectBdContext(r.Context(), s.projectDirSnapshot(), "blocked", "--json")
 	if err != nil {
 		writeBeadsCommandError(w, err, reqID)
 		return
@@ -697,7 +697,7 @@ func (s *Server) handleBeadsInProgress(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	output, err := bv.RunBd(s.projectDirSnapshot(), "list", "--status", "in_progress", "--json")
+	output, err := bv.RunProjectBdContext(r.Context(), s.projectDirSnapshot(), "list", "--status", "in_progress", "--json")
 	if err != nil {
 		writeBeadsCommandError(w, err, reqID)
 		return
@@ -731,7 +731,7 @@ func (s *Server) handleListBeadDeps(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	output, err := bv.RunBd(s.projectDirSnapshot(), "dep", "list", beadID, "--json")
+	output, err := bv.RunProjectBdContext(r.Context(), s.projectDirSnapshot(), "dep", "list", beadID, "--json")
 	if err != nil {
 		writeBeadsCommandError(w, err, reqID)
 		return
@@ -811,7 +811,7 @@ func (s *Server) handleAddBeadDep(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	output, err := bv.RunBd(s.projectDirSnapshot(), "dep", "add", beadID, req.BlockedBy, "--json")
+	output, err := bv.RunProjectBdContext(r.Context(), s.projectDirSnapshot(), "dep", "add", beadID, req.BlockedBy, "--json")
 	if err != nil {
 		writeBeadsCommandError(w, err, reqID)
 		return
@@ -850,7 +850,7 @@ func (s *Server) handleRemoveBeadDep(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	output, err := bv.RunBd(s.projectDirSnapshot(), "dep", "remove", beadID, depID, "--json")
+	output, err := bv.RunProjectBdContext(r.Context(), s.projectDirSnapshot(), "dep", "remove", beadID, depID, "--json")
 	if err != nil {
 		writeBeadsCommandError(w, err, reqID)
 		return
@@ -1011,7 +1011,7 @@ func (s *Server) handleBeadsSync(w http.ResponseWriter, r *http.Request) {
 	// import can overwrite .beads/issues.jsonl from a stale SQLite database,
 	// regressing issue status and destroying close reasons. Every other sync call
 	// site in the tree pins the same flags (internal/bv/bv.go, internal/hooks).
-	output, err := bv.RunBd(s.projectDirSnapshot(), "sync", "--flush-only", "--json", "--no-auto-import")
+	output, err := bv.RunProjectBdContext(r.Context(), s.projectDirSnapshot(), "sync", "--flush-only", "--json", "--no-auto-import")
 	if err != nil {
 		writeBeadsCommandError(w, err, reqID)
 		return

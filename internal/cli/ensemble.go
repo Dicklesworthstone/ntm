@@ -32,6 +32,7 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 	"github.com/Dicklesworthstone/ntm/internal/tui/theme"
 	"github.com/Dicklesworthstone/ntm/internal/util"
+	"github.com/Dicklesworthstone/ntm/internal/worksource"
 )
 
 type ensembleStatusCounts struct {
@@ -2432,8 +2433,8 @@ func parseBrCreateID(outputBytes []byte) (string, error) {
 func defaultBrCommand(ctx context.Context, dir string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "br", args...)
 	cmd.WaitDelay = 2 * time.Second
-	if strings.TrimSpace(dir) != "" {
-		cmd.Dir = dir
+	if err := worksource.BindBeadsCommand(cmd, dir); err != nil {
+		return nil, fmt.Errorf("bind ensemble Beads project: %w", err)
 	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout

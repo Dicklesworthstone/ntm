@@ -363,3 +363,60 @@ func TestUpdateBeadsFromFindingsClosesFixedFindingsOnlyAfterAScan(t *testing.T) 
 		t.Fatalf("br calls = %q, want the open ubs-scan list then close bd-gone", logged)
 	}
 }
+
+func TestUpdateBeadsClosesOnlyScannedProjectsFindings(t *testing.T) {
+	project := t.TempDir()
+	local := filepath.Join(project, ".beads")
+	other := t.TempDir()
+	foreign := filepath.Join(other, ".beads")
+	for _, tracker := range []string{local, foreign} {
+		if err := os.Mkdir(tracker, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bin := t.TempDir()
+	script := `#!/bin/sh
+set -eu
+case " $* " in
+  *" list "*) printf '[{"id":"bd-gone","description":"**Signature:** gone.go:3:old"}]\n' ;;
+  *" close bd-gone "*) echo bd-gone > "$BEADS_DIR/closed" ;;
+  *) exit 1 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(bin, "br"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("BEADS_DIR", foreign)
+	out, err := UpdateBeadsFromFindings(&ScanResult{Project: other}, BridgeConfig{ScanTarget: project})
+	if err != nil || out.Created != 1 || out.Errors != 0 {
+		t.Fatalf("update scanned project: %+v, %v", out, err)
+	}
+	if data, err := os.ReadFile(filepath.Join(local, "closed")); err != nil || string(data) != "bd-gone\n" {
+		t.Fatalf("selected tracker close = %q, %v", data, err)
+	}
+	if _, err := os.Stat(filepath.Join(foreign, "closed")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected foreign tracker write: %v", err)
+	}
+
+	// A single-file scan uses its enclosing tracker, stopping at a nested
+	// repository even if that repository has no tracker yet.
+	child := filepath.Join(project, "nested")
+	if err := os.Mkdir(child, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(child, "source.go")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := BridgeConfig{ScanTarget: file}
+	if got := cfg.trackerProject(other); got != project {
+		t.Fatalf("file scan selected %q, want %q", got, project)
+	}
+	if err := os.WriteFile(filepath.Join(child, ".git"), []byte("gitdir: elsewhere"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.trackerProject(other); got != child {
+		t.Fatalf("file scan crossed nested repository into %q", got)
+	}
+}

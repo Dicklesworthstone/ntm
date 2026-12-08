@@ -100,6 +100,16 @@ case "$NTM_TEST_FAKE_BR_MODE" in
         ;;
     esac
     ;;
+  project_jsonl)
+    if [ "$BEADS_DIR" != "$PWD/.beads" ]; then
+      echo "lookup escaped project: $BEADS_DIR" >&2
+      exit 1
+    fi
+    case " $* " in
+      *' --no-db '*) printf '[%s]\n' "$(cat "$BEADS_DIR/issues.jsonl")" ;;
+      *) echo "no beads database found" >&2; exit 1 ;;
+    esac
+    ;;
   blocking_sleep)
     : > "$NTM_TEST_FAKE_BR_MARKER"
     exec /bin/sleep 30
@@ -1283,7 +1293,7 @@ func TestRunBdContextStopsRetryingContentionAtTotalDeadline(t *testing.T) {
 	}
 }
 
-func TestGetRecentlyCompletedListContext(t *testing.T) {
+func TestProjectBeadListsRecentlyCompleted(t *testing.T) {
 	t.Parallel()
 	t.Run("returns_limited_completed_rows", func(t *testing.T) {
 		t.Parallel()
@@ -1295,9 +1305,9 @@ func TestGetRecentlyCompletedListContext(t *testing.T) {
 		}
 		ctx := withSharedFakeBR(t, context.Background(), "closed_list")
 
-		items, err := GetRecentlyCompletedListContext(ctx, dir, 1)
+		items, err := ProjectBeadLists(dir).RecentlyCompleted(ctx, 1)
 		if err != nil {
-			t.Fatalf("GetRecentlyCompletedListContext error: %v", err)
+			t.Fatalf("RecentlyCompleted error: %v", err)
 		}
 		if len(items) != 1 || items[0].ID != "ntm-done-1" || items[0].Title != "first" {
 			t.Fatalf("completed items=%+v, want first row only", items)
@@ -1323,7 +1333,7 @@ func TestGetRecentlyCompletedListContext(t *testing.T) {
 		}
 		result := make(chan completedResult, 1)
 		go func() {
-			items, listErr := GetRecentlyCompletedListContext(ctx, dir, 10)
+			items, listErr := ProjectBeadLists(dir).RecentlyCompleted(ctx, 10)
 			result <- completedResult{items: items, err: listErr}
 		}()
 		waitForTestFile(t, started, "blocking fake br startup")
@@ -1338,6 +1348,23 @@ func TestGetRecentlyCompletedListContext(t *testing.T) {
 			t.Fatal("blocking completed-list br process ignored cancellation")
 		}
 	})
+}
+
+func TestProjectBeadListsJSONLFallback(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	tracker := filepath.Join(dir, ".beads")
+	if err := os.Mkdir(tracker, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tracker, "issues.jsonl"), []byte(`{"id":"local-1"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx := withSharedFakeBR(t, t.Context(), "project_jsonl", "BEADS_DIR="+filepath.Join(t.TempDir(), ".beads"))
+	rows, err := ProjectBeadLists(dir).RecentlyCompleted(ctx, 1)
+	if err != nil || len(rows) != 1 || rows[0].ID != "local-1" {
+		t.Fatalf("JSONL-only completed rows = %+v, %v", rows, err)
+	}
 }
 
 func TestGetInProgressListContextZeroLimitReturnsFullList(t *testing.T) {

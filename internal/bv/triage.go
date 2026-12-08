@@ -38,6 +38,7 @@ var ErrStaleWorkCoordination = worksource.ErrChanged
 var (
 	triageCache        *TriageResponse
 	triageCacheDir     string
+	triageCacheScope   trackerScope
 	triageCacheSource  worksource.Identity
 	triageCacheTime    time.Time
 	triageCacheExpired bool
@@ -115,7 +116,7 @@ func normalizeTriageDir(dir string) (string, error) {
 // GetTriage returns the complete triage analysis from bv --robot-triage.
 // Results are cached for TriageCacheTTL (default 30 seconds).
 func GetTriage(dir string) (*TriageResponse, error) {
-	return getTriageContext(context.Background(), dir, CommandTimeout())
+	return discoverTracker.triage(context.Background(), dir, CommandTimeout())
 }
 
 // GetTriageContext returns cached or fresh triage while honoring caller
@@ -124,23 +125,28 @@ func GetTriageContext(ctx context.Context, dir string) (*TriageResponse, error) 
 	if ctx == nil {
 		return nil, fmt.Errorf("triage context is required")
 	}
-	return getTriageContext(ctx, dir, CommandTimeout())
+	return discoverTracker.triage(ctx, dir, CommandTimeout())
+}
+
+// GetProjectTriageContext ranks work only in the selected project's tracker.
+func GetProjectTriageContext(ctx context.Context, dir string) (*TriageResponse, error) {
+	return projectTracker.triage(ctx, dir, CommandTimeout())
 }
 
 // GetTriageWithTimeout returns complete triage analysis with a caller-scoped
 // command timeout. Cached results are still reused when valid.
 func GetTriageWithTimeout(dir string, timeout time.Duration) (*TriageResponse, error) {
-	return getTriageContext(context.Background(), dir, timeout)
+	return discoverTracker.triage(context.Background(), dir, timeout)
 }
 
-func getTriageContext(ctx context.Context, dir string, timeout time.Duration) (_ *TriageResponse, err error) {
+func (scope trackerScope) triage(ctx context.Context, dir string, timeout time.Duration) (_ *TriageResponse, err error) {
 	if ctx == nil {
 		return nil, fmt.Errorf("triage context is required")
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	normalizedDir, err := normalizeTriageDir(dir)
+	normalizedDir, err := scope.resolveDir(dir)
 	if err != nil {
 		return nil, err
 	}
@@ -164,7 +170,7 @@ func getTriageContext(ctx context.Context, dir string, timeout time.Duration) (_
 	}
 	// A TTL is a performance policy, not authority to reuse different work.
 	// Check the actual tracker bytes and checkout even during a cache hit.
-	if triageCache != nil && !triageCacheExpired && triageCacheDir == normalizedDir && triageCacheSource == source && time.Since(triageCacheTime) < triageCacheTTL {
+	if triageCache != nil && !triageCacheExpired && triageCacheScope == scope && triageCacheDir == normalizedDir && triageCacheSource == source && time.Since(triageCacheTime) < triageCacheTTL {
 		cached := triageCache
 		triageCacheMu.RUnlock()
 		return cached, nil
@@ -190,7 +196,7 @@ func getTriageContext(ctx context.Context, dir string, timeout time.Duration) (_
 		triageCacheMu.RUnlock()
 		return nil, fmt.Errorf("%w: previously bound tracker export is missing", ErrStaleWorkCoordination)
 	}
-	if triageCache != nil && !triageCacheExpired && triageCacheDir == normalizedDir && triageCacheSource == source && time.Since(triageCacheTime) < triageCacheTTL {
+	if triageCache != nil && !triageCacheExpired && triageCacheScope == scope && triageCacheDir == normalizedDir && triageCacheSource == source && time.Since(triageCacheTime) < triageCacheTTL {
 		cached := triageCache
 		triageCacheMu.RUnlock()
 		return cached, nil
@@ -201,7 +207,7 @@ func getTriageContext(ctx context.Context, dir string, timeout time.Duration) (_
 	if remaining <= 0 {
 		return nil, fmt.Errorf("bv timed out after %v", timeout)
 	}
-	output, err := runWithContextTimeout(ctx, normalizedDir, remaining, "--robot-triage")
+	output, err := scope.runBV(ctx, normalizedDir, remaining, "--robot-triage")
 	if err != nil {
 		return nil, err
 	}
@@ -223,6 +229,7 @@ func getTriageContext(ctx context.Context, dir string, timeout time.Duration) (_
 	triageCacheMu.Lock()
 	triageCache = &resp
 	triageCacheDir = normalizedDir
+	triageCacheScope = scope
 	triageCacheSource = source
 	triageCacheTime = time.Now()
 	triageCacheExpired = false
@@ -237,6 +244,7 @@ func InvalidateTriageCache() {
 	triageCacheMu.Lock()
 	triageCache = nil
 	triageCacheDir = ""
+	triageCacheScope = discoverTracker
 	triageCacheSource = worksource.Identity{}
 	triageCacheExpired = false
 	triageCacheTTL = TriageCacheTTL // Reset to default
@@ -291,16 +299,11 @@ func getActionableRecommendationsFromToolsContext(ctx context.Context, dir strin
 	if ctx == nil {
 		return nil, fmt.Errorf("actionable recommendations context is required")
 	}
-	resolvedDir, err := normalizeTriageDir(dir)
-	if err != nil {
-		return nil, err
-	}
-	dir = resolvedDir
 	source, err := captureTriageSource(ctx, dir)
 	if err != nil {
 		return nil, err
 	}
-	triage, err := GetTriageContext(ctx, dir)
+	triage, err := GetProjectTriageContext(ctx, dir)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
@@ -308,7 +311,7 @@ func getActionableRecommendationsFromToolsContext(ctx context.Context, dir strin
 		return nil, fmt.Errorf("%w: load bv --robot-triage: %w", ErrActionablePlanUnverified, err)
 	}
 
-	plan, planErr := GetPlanContext(ctx, dir)
+	plan, planErr := projectTracker.plan(ctx, dir)
 	if planErr != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
@@ -503,7 +506,7 @@ func readyBeadLabelsContext(ctx context.Context, dir string) (map[string][]strin
 		{"ready", "--json", "--limit", "100000"},
 		{"list", "--json", "--status", "open", "--limit", "100000"},
 	} {
-		output, err := RunBdContext(ctx, dir, args...)
+		output, err := RunProjectBdContext(ctx, dir, args...)
 		if err != nil {
 			return nil, nil, fmt.Errorf("read bead labels (br %s): %w", strings.Join(args, " "), err)
 		}
@@ -559,7 +562,7 @@ func readyBeadLabelsContext(ctx context.Context, dir string) (map[string][]strin
 // open-only label sources, so the common path stays at two br calls.
 func allBeadStatusesContext(ctx context.Context, dir string) (map[string]string, error) {
 	args := []string{"list", "--json", "--all", "--limit", "100000"}
-	output, err := RunBdContext(ctx, dir, args...)
+	output, err := RunProjectBdContext(ctx, dir, args...)
 	if err != nil {
 		return nil, fmt.Errorf("read bead lifecycle (br %s): %w", strings.Join(args, " "), err)
 	}
