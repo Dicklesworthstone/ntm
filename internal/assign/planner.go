@@ -166,14 +166,15 @@ func ParsePriorityString(p string) int {
 // ResolveTaskType types a bead for the capability matrix from its verified
 // tracker evidence: the issue type when it names a specific kind of work, else
 // a label that does, else the title's keywords. "task" is the tracker's
-// generic default, so it does not override the title. Every assignment
-// planner types work this way.
+// generic default, and a type ParseTaskType does not know (a project's own
+// "question" or "story") says no more than "task" does, so neither overrides
+// the labels or the title. Every assignment planner types work this way.
 func ResolveTaskType(issueType string, labels []string, title string) TaskType {
-	if explicit := strings.ToLower(strings.TrimSpace(issueType)); explicit != "" && explicit != string(TaskTask) {
-		return ParseTaskType(explicit)
+	if explicit := ParseTaskType(strings.TrimSpace(issueType)); explicit != TaskTask {
+		return explicit
 	}
 	for _, label := range labels {
-		if labelled := ParseTaskType(label); labelled != TaskTask {
+		if labelled := ParseTaskType(strings.TrimSpace(label)); labelled != TaskTask {
 			return labelled
 		}
 	}

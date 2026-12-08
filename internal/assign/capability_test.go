@@ -246,6 +246,37 @@ func TestParseTaskType(t *testing.T) {
 	}
 }
 
+// TestResolveTaskType pins the ladder every assignment planner types work with:
+// a specific issue type, else a specific label, else the title. A type that
+// says no more than "task" (the generic default, or one ParseTaskType does not
+// know) must not hide the labels and title.
+func TestResolveTaskType(t *testing.T) {
+	tests := []struct {
+		name      string
+		issueType string
+		labels    []string
+		title     string
+		want      TaskType
+	}{
+		{"specific type beats title", "bug", nil, "Add retry to the parser", TaskBug},
+		{"type is trimmed and case-folded", " Refactor ", nil, "Add retry", TaskRefactor},
+		{"chore is specific", "chore", nil, "Fix crash", TaskChore},
+		{"generic task falls to label", "task", []string{"lane", "docs"}, "misc", TaskDocs},
+		{"generic task falls to title", "task", nil, "Fix broken spawn crash", TaskBug},
+		{"unknown type falls to label", "question", []string{" testing "}, "misc", TaskTesting},
+		{"unknown type falls to title", "story", nil, "Investigate the slow sync", TaskAnalysis},
+		{"no type falls to title", "", nil, "Implement the new endpoint", TaskFeature},
+		{"nothing specific stays task", "question", []string{"lane"}, "misc chores galore", TaskTask},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ResolveTaskType(tc.issueType, tc.labels, tc.title); got != tc.want {
+				t.Errorf("ResolveTaskType(%q, %q, %q) = %s, want %s", tc.issueType, tc.labels, tc.title, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestGlobalMatrix(t *testing.T) {
 	// Verify global matrix is accessible and functional
 	gm := GlobalMatrix()

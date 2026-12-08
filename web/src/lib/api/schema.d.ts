@@ -12216,8 +12216,10 @@ export interface components {
         };
         ScoreBreakdown: {
             betweenness: number;
+            betweenness_norm: number;
             blocker_ratio: number;
             pagerank: number;
+            pagerank_norm: number;
             priority_boost: number;
             risk: number;
             risk_explanation?: string;

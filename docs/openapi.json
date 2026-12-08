@@ -45674,10 +45674,16 @@
           "betweenness": {
             "type": "number"
           },
+          "betweenness_norm": {
+            "type": "number"
+          },
           "blocker_ratio": {
             "type": "number"
           },
           "pagerank": {
+            "type": "number"
+          },
+          "pagerank_norm": {
             "type": "number"
           },
           "priority_boost": {
@@ -45707,8 +45713,10 @@
         },
         "required": [
           "betweenness",
+          "betweenness_norm",
           "blocker_ratio",
           "pagerank",
+          "pagerank_norm",
           "priority_boost",
           "risk",
           "staleness",
