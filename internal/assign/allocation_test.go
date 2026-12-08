@@ -72,7 +72,7 @@ func TestAllocationRelaxationPreservesPartiallyFulfilledStrictPlan(t *testing.T)
 		BVAvailable: true, MinScore: 0.6,
 		Pressure: AllocationPressure{Available: true, Level: "normal", AgentHeadroom: 2},
 		ReadyBeads: []AllocationReadyBead{
-			{ID: "high-score", Priority: 0, TaskType: TaskFeature, GraphScore: 1},
+			{ID: "high-score", Priority: 0, TaskType: TaskFeature, PageRank: 1, Betweenness: 1},
 			{ID: "low-score", Priority: 4, TaskType: TaskFeature},
 		},
 		Agents: []AllocationAgent{
@@ -122,8 +122,8 @@ func TestPlanAllocationsPriorityConflict(t *testing.T) {
 		MaxRecommendations: 1,
 		Pressure:           AllocationPressure{Available: true, Level: "normal", AgentHeadroom: 2},
 		ReadyBeads: []AllocationReadyBead{
-			{ID: "bd-urgent", Title: "Urgent fix", TaskType: TaskBug, Priority: 0, GraphScore: 0.60},
-			{ID: "bd-graph", Title: "High graph task", TaskType: TaskBug, Priority: 3, GraphScore: 0.70},
+			{ID: "bd-urgent", Title: "Urgent fix", TaskType: TaskBug, Priority: 0, PageRank: 0.6, Betweenness: 0.9},
+			{ID: "bd-graph", Title: "High graph task", TaskType: TaskBug, Priority: 3, PageRank: 1, Betweenness: 0.5},
 		},
 		Agents: []AllocationAgent{
 			{ID: "cod-1", Session: "alpha", AgentType: tmux.AgentCodex, Idle: true, ResourceHeadroom: 0.90},
@@ -147,7 +147,7 @@ func TestPlanAllocationsResourcePressurePrefersHeadroom(t *testing.T) {
 		BVAvailable: true,
 		Pressure:    AllocationPressure{Available: true, Level: "high", Limiting: []string{"proc_count"}, AgentHeadroom: 1},
 		ReadyBeads: []AllocationReadyBead{
-			{ID: "bd-heavy", Title: "Heavy feature", TaskType: TaskFeature, Priority: 2, GraphScore: 0.75, ResourceCost: 0.85},
+			{ID: "bd-heavy", Title: "Heavy feature", TaskType: TaskFeature, Priority: 2, PageRank: 0.9, Betweenness: 0.85, ResourceCost: 0.85},
 		},
 		Agents: []AllocationAgent{
 			{ID: "cod-low", Session: "packed", AgentType: tmux.AgentCodex, Idle: true, ResourceHeadroom: 0.20},
@@ -170,69 +170,6 @@ func TestPlanAllocationsResourcePressurePrefersHeadroom(t *testing.T) {
 	}
 }
 
-func TestPlanAllocationsAgentTypeMismatchPenalty(t *testing.T) {
-	plan := PlanAllocations(AllocationInput{
-		BVAvailable: true,
-		Pressure:    AllocationPressure{Available: true, Level: "normal", AgentHeadroom: 2},
-		ReadyBeads: []AllocationReadyBead{
-			{
-				ID:                  "bd-docs",
-				Title:               "Codex-only docs task",
-				TaskType:            TaskDocs,
-				Priority:            2,
-				GraphScore:          0.70,
-				PreferredAgentTypes: []tmux.AgentType{tmux.AgentCodex},
-			},
-		},
-		Agents: []AllocationAgent{
-			{ID: "gmi-1", Session: "docs", AgentType: tmux.AgentGemini, Idle: true, ResourceHeadroom: 0.90},
-			{ID: "cod-1", Session: "impl", AgentType: tmux.AgentCodex, Idle: true, ResourceHeadroom: 0.90},
-		},
-	})
-
-	if len(plan.Recommendations) != 1 {
-		t.Fatalf("recommendations = %d, want 1", len(plan.Recommendations))
-	}
-	got := plan.Recommendations[0]
-	if allocationTestNotEqual(got.AgentType, tmux.AgentCodex) {
-		t.Fatalf("recommended agent type = %s, want %s", got.AgentType, tmux.AgentCodex)
-	}
-	if len(got.Alternatives) == 0 || !hasReason(got.Alternatives[0].ReasonCodes, AllocationReasonAgentTypeMismatch) {
-		t.Fatalf("expected mismatch reason on alternative: %+v", got.Alternatives)
-	}
-}
-
-func TestPlanAllocationsCanonicalizesPreferredAgentTypeAliases(t *testing.T) {
-	plan := PlanAllocations(AllocationInput{
-		BVAvailable: true,
-		Pressure:    AllocationPressure{Available: true, Level: "normal", AgentHeadroom: 1},
-		ReadyBeads: []AllocationReadyBead{
-			{
-				ID:                  "bd-codex",
-				Title:               "Codex alias task",
-				TaskType:            TaskBug,
-				Priority:            1,
-				GraphScore:          0.80,
-				PreferredAgentTypes: []tmux.AgentType{tmux.AgentType("openai-codex")},
-			},
-		},
-		Agents: []AllocationAgent{
-			{ID: "cod-1", Session: "impl", AgentType: tmux.AgentCodex, Idle: true, ResourceHeadroom: 0.90},
-		},
-	})
-
-	if len(plan.Recommendations) != 1 {
-		t.Fatalf("recommendations = %d, want 1", len(plan.Recommendations))
-	}
-	got := plan.Recommendations[0]
-	if allocationTestNotEqual(got.AgentType, tmux.AgentCodex) {
-		t.Fatalf("recommended agent type = %s, want %s", got.AgentType, tmux.AgentCodex)
-	}
-	if hasReason(got.ReasonCodes, AllocationReasonAgentTypeMismatch) {
-		t.Fatalf("canonical alias was treated as a mismatch: %+v", got.ReasonCodes)
-	}
-}
-
 func TestPlanAllocationsStarvationAvoidance(t *testing.T) {
 	plan := PlanAllocations(AllocationInput{
 		BVAvailable: true,
@@ -242,7 +179,7 @@ func TestPlanAllocationsStarvationAvoidance(t *testing.T) {
 			StarvedAgents:          []string{"cod-starved"},
 		},
 		ReadyBeads: []AllocationReadyBead{
-			{ID: "bd-next", Title: "Next feature", TaskType: TaskFeature, Priority: 2, GraphScore: 0.70},
+			{ID: "bd-next", Title: "Next feature", TaskType: TaskFeature, Priority: 2, PageRank: 1, Betweenness: 0.5},
 		},
 		Agents: []AllocationAgent{
 			{ID: "cod-busy", Session: "alpha", AgentType: tmux.AgentCodex, Idle: true, ResourceHeadroom: 0.90},
@@ -295,7 +232,7 @@ func TestPlanAllocationsLogsRequiredFields(t *testing.T) {
 		BVAvailable: true,
 		Pressure:    AllocationPressure{Available: true, Level: "normal", AgentHeadroom: 2},
 		ReadyBeads: []AllocationReadyBead{
-			{ID: "bd-log", Title: "Log row", TaskType: TaskBug, Priority: 1, GraphScore: 0.80},
+			{ID: "bd-log", Title: "Log row", TaskType: TaskBug, Priority: 1, PageRank: 1, Betweenness: 0.5},
 		},
 		Agents: []AllocationAgent{
 			{ID: "cod-1", Session: "alpha", AgentType: tmux.AgentCodex, Idle: true, ResourceHeadroom: 0.90},

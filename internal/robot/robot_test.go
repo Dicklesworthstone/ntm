@@ -25,6 +25,7 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/agent"
 	"github.com/Dicklesworthstone/ntm/internal/agentmail"
 	"github.com/Dicklesworthstone/ntm/internal/alerts"
+	"github.com/Dicklesworthstone/ntm/internal/assign"
 	"github.com/Dicklesworthstone/ntm/internal/bundle"
 	"github.com/Dicklesworthstone/ntm/internal/bv"
 	"github.com/Dicklesworthstone/ntm/internal/cass"
@@ -5309,7 +5310,7 @@ func TestInferTaskType(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := inferTaskType(tc.bead)
+			got := string(assign.InferTaskType(tc.bead.Title))
 			if got != tc.expected {
 				t.Errorf("inferTaskType(%q) = %q, want %q", tc.bead.Title, got, tc.expected)
 			}

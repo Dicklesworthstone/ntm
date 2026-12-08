@@ -220,26 +220,15 @@ func TestAssignBalancedPlanningUsesWholeBatchMatching(t *testing.T) {
 	}
 }
 
-// installGraphSignalAssignmentTools puts fake bv and br first on PATH and
-// returns the project they serve. bv ranks a leaf bug fix above a hub that
-// unblocks three beads (breakdowns in bv v0.29.1's --robot-triage shape, where
-// pagerank/betweenness are weighted and the *_norm fields are [0,1]); br
-// verifies both as open work.
-func installGraphSignalAssignmentTools(t *testing.T) string {
+// installAssignmentTrackerTools puts fake bv and br first on PATH and returns
+// the project they serve: bv answers --robot-triage and --robot-plan with the
+// given JSON, and br answers ready and list with the tracked rows.
+func installAssignmentTrackerTools(t *testing.T, triage, plan, tracked string) string {
 	t.Helper()
 	projectDir := t.TempDir()
 	if err := os.Mkdir(filepath.Join(projectDir, ".beads"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	const triage = `{"triage":{"recommendations":[` +
-		`{"id":"bd-leaf","title":"Fix crash in config parser","type":"bug","status":"open","priority":2,"labels":[],"score":0.52,` +
-		`"breakdown":{"pagerank":0.0643,"betweenness":0,"blocker_ratio":0,"pagerank_norm":0.2922,"betweenness_norm":0,"blocker_ratio_norm":0},"reasons":["Stale"],"unblocks_ids":[]},` +
-		`{"id":"bd-hub","title":"Schema groundwork","type":"task","status":"open","priority":2,"labels":[],"score":0.40,` +
-		`"breakdown":{"pagerank":0.22,"betweenness":0.1,"blocker_ratio":0.13,"pagerank_norm":1,"betweenness_norm":0.5,"blocker_ratio_norm":1},"reasons":["High PageRank"],"unblocks_ids":["bd-a","bd-b","bd-c"]}]}}`
-	const plan = `{"plan":{"tracks":[{"track_id":"one","items":[` +
-		`{"id":"bd-leaf","title":"Fix crash in config parser","status":"open","priority":2,"unblocks":[]},` +
-		`{"id":"bd-hub","title":"Schema groundwork","status":"open","priority":2,"unblocks":["bd-a","bd-b","bd-c"]}]}]}}`
-	const tracked = `[{"id":"bd-leaf","issue_type":"bug","labels":[]},{"id":"bd-hub","issue_type":"task","labels":[]}]`
 	scripts := map[string]string{
 		"bv": "#!/bin/sh\ncase \" $* \" in\n" +
 			"  *' --robot-triage '*) printf '%s\\n' '" + triage + "' ;;\n" +
@@ -264,9 +253,21 @@ func installGraphSignalAssignmentTools(t *testing.T) string {
 // bd-7wmn6, bd-ggqrd, bd-k62mv: bv's unblocks, PageRank and betweenness reach
 // every CLI planner. The leaf bug fix is the better capability match for the
 // lone Codex pane and bv ranks it first, so a planner that drops the graph
-// signals gives it the pane; one that scores them picks the hub.
+// signals gives it the pane; one that scores them picks the hub. Breakdowns
+// are in bv v0.29.1's --robot-triage shape, where pagerank/betweenness are
+// weighted and the *_norm fields are [0,1].
 func TestAssignPlanningScoresBVGraphSignals(t *testing.T) {
-	projectDir := installGraphSignalAssignmentTools(t)
+	projectDir := installAssignmentTrackerTools(t,
+		`{"triage":{"recommendations":[`+
+			`{"id":"bd-leaf","title":"Fix crash in config parser","type":"bug","status":"open","priority":2,"labels":[],"score":0.52,`+
+			`"breakdown":{"pagerank":0.0643,"betweenness":0,"blocker_ratio":0,"pagerank_norm":0.2922,"betweenness_norm":0,"blocker_ratio_norm":0},"reasons":["Stale"],"unblocks_ids":[]},`+
+			`{"id":"bd-hub","title":"Schema groundwork","type":"task","status":"open","priority":2,"labels":[],"score":0.40,`+
+			`"breakdown":{"pagerank":0.22,"betweenness":0.1,"blocker_ratio":0.13,"pagerank_norm":1,"betweenness_norm":0.5,"blocker_ratio_norm":1},"reasons":["High PageRank"],"unblocks_ids":["bd-a","bd-b","bd-c"]}]}}`,
+		`{"plan":{"tracks":[{"track_id":"one","items":[`+
+			`{"id":"bd-leaf","title":"Fix crash in config parser","status":"open","priority":2,"unblocks":[]},`+
+			`{"id":"bd-hub","title":"Schema groundwork","status":"open","priority":2,"unblocks":["bd-a","bd-b","bd-c"]}]}]}}`,
+		`[{"id":"bd-leaf","issue_type":"bug","labels":[]},{"id":"bd-hub","issue_type":"task","labels":[]}]`,
+	)
 	withAssignAllocationPressure(t, assign.AllocationPressure{Available: true, Level: "normal", AgentHeadroom: 8})
 
 	recs, err := loadActionableRecommendationsForAssignment(t.Context(), projectDir, false)
@@ -320,6 +321,69 @@ func TestAssignPlanningScoresBVGraphSignals(t *testing.T) {
 		items := generateAssignmentsEnhanced(t.Context(), agents, ready, opts("dependency"))
 		if len(items) != 1 || items[0].BeadID != "bd-hub" || !strings.HasPrefix(items[0].Reasoning, "unblocks 3 items; ") {
 			t.Fatalf("dependency plan = %+v, want the lone pane on the hub, citing its 3 unblocks", items)
+		}
+	})
+}
+
+// bd-b9vny: every CLI planner types work from the issue type br verified, and
+// falls back to the title only without one. "Add retry to the flaky parser"
+// reads as a feature, and bv's stale triage row calls it a task, but br says it
+// is a bug, so it must be scored with Claude's bug capability, not its feature
+// capability.
+func TestAssignPlanningTypesWorkFromVerifiedIssueType(t *testing.T) {
+	const title = "Add retry to the flaky parser"
+	projectDir := installAssignmentTrackerTools(t,
+		`{"triage":{"recommendations":[{"id":"bd-typed","title":"`+title+`","type":"task","status":"open","priority":2,"labels":[],"score":0.5}]}}`,
+		`{"plan":{"tracks":[{"track_id":"one","items":[{"id":"bd-typed","title":"`+title+`","status":"open","priority":2,"unblocks":[]}]}]}}`,
+		`[{"id":"bd-typed","issue_type":"bug","labels":[]}]`,
+	)
+	withAssignAllocationPressure(t, assign.AllocationPressure{Available: true, Level: "normal", AgentHeadroom: 8})
+	bugCapability := assign.GlobalMatrix().GetScore(tmux.AgentClaude, assign.TaskBug)
+	if assign.InferTaskType(title) != assign.TaskFeature || bugCapability == assign.GlobalMatrix().GetScore(tmux.AgentClaude, assign.TaskFeature) {
+		t.Fatal("fixture premise: the title must read as a feature, and Claude must score bugs and features differently")
+	}
+
+	recs, err := loadActionableRecommendationsForAssignment(t.Context(), projectDir, false)
+	if err != nil {
+		t.Fatalf("load actionable work: %v", err)
+	}
+	noGate := func(string) bool { return false }
+	ready, skipped := partitionActionableRecommendationsForAssignment(recs, nil, noGate)
+	if len(ready) != 1 || len(skipped) != 0 {
+		t.Fatalf("ready=%+v skipped=%+v, want the one verified bead", ready, skipped)
+	}
+	agents := []assignAgentInfo{{pane: tmux.Pane{ID: "%51", Index: 1}, agentType: "claude", state: "idle", resourceHeadroom: 0.90}}
+	opts := func(strategy string) *AssignCommandOptions {
+		return &AssignCommandOptions{Strategy: strategy, ProjectDir: projectDir}
+	}
+	assertPlannedAsBug := func(t *testing.T, beads []bv.BeadPreview) {
+		t.Helper()
+		items, _ := generateAssignmentsEnhancedWithPlan(t.Context(), agents, beads, opts("balanced"), true)
+		if len(items) != 1 || items[0].ScoreComponents == nil || items[0].ScoreComponents.Capability != bugCapability {
+			t.Fatalf("plan = %+v, want capability %.2f (bug) for the bug-typed bead", items, bugCapability)
+		}
+	}
+
+	t.Run("assign", func(t *testing.T) { assertPlannedAsBug(t, ready) })
+
+	t.Run("watch auto-reassignment", func(t *testing.T) {
+		newlyUnblocked := []UnblockedBead{{ID: "bd-typed", PrevBlockers: []string{"bd-done"}, UnblockedByID: "bd-done"}}
+		authorized, skipped := filterNewlyUnblockedByVerifiedPlanWithGate(newlyUnblocked, recs, nil, nil, noGate)
+		if len(authorized) != 1 || len(skipped) != 0 {
+			t.Fatalf("authorized=%+v skipped=%+v, want the bead verified", authorized, skipped)
+		}
+		assertPlannedAsBug(t, unblockedBeadPreviews(authorized))
+	})
+
+	t.Run("legacy strategies", func(t *testing.T) {
+		quality := generateAssignmentsEnhanced(t.Context(), agents, ready, opts("quality"))
+		if len(quality) != 1 || quality[0].Score != bugCapability {
+			t.Fatalf("quality plan = %+v, want score %.2f (bug capability)", quality, bugCapability)
+		}
+		want := assign.CalculateMatchConfidence("claude", assign.TaskBug, "P2", "speed")
+		speed := generateAssignmentsEnhanced(t.Context(), agents, ready, opts("speed"))
+		if len(speed) != 1 || speed[0].Score != want {
+			t.Fatalf("speed plan = %+v, want confidence %.2f (bug)", speed, want)
 		}
 	})
 }

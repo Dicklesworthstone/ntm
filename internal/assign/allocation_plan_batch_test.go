@@ -133,7 +133,7 @@ func TestPlanAllocationsOptimizesWholeBatch(t *testing.T) {
 func TestPlanAllocationsAdmitsFeasibleHigherPrioritiesFirst(t *testing.T) {
 	in := AllocationInput{
 		ReadyBeads: []AllocationReadyBead{
-			{ID: "polish", Priority: 2, GraphScore: 1, CriticalPath: true},
+			{ID: "polish", Priority: 2, PageRank: 1, Betweenness: 1, UnblocksIDs: []string{"a", "b", "c", "d", "e"}},
 			{ID: "urgent", Priority: 0, ResourceCost: 0.8},
 		},
 		BVAvailable: true,

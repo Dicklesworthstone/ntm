@@ -116,7 +116,7 @@ func TestCalculateMatchConfidence(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := assign.CalculateMatchConfidence(tc.agentType, tc.bead.Title, tc.bead.Priority, tc.strategy)
+			got := assign.CalculateMatchConfidence(tc.agentType, assign.InferTaskType(tc.bead.Title), tc.bead.Priority, tc.strategy)
 			if got < tc.wantMin || got > tc.wantMax {
 				t.Errorf("CalculateMatchConfidence(%q, %q, %q) = %f; want [%f, %f]",
 					tc.agentType, tc.bead.Title, tc.strategy, got, tc.wantMin, tc.wantMax)

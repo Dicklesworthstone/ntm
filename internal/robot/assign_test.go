@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Dicklesworthstone/ntm/internal/assign"
 	assignmentstore "github.com/Dicklesworthstone/ntm/internal/assignment"
 	"github.com/Dicklesworthstone/ntm/internal/bv"
 	statuspkg "github.com/Dicklesworthstone/ntm/internal/status"
@@ -113,7 +114,7 @@ func TestInferTaskType_BugKeywords(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.title, func(t *testing.T) {
 			bead := bv.BeadPreview{ID: "bd-test", Title: tt.title, Priority: "P1"}
-			got := inferTaskType(bead)
+			got := string(assign.InferTaskType(bead.Title))
 			if got != tt.expected {
 				t.Errorf("inferTaskType(%q) = %q, want %q", tt.title, got, tt.expected)
 			}
@@ -134,7 +135,7 @@ func TestInferTaskType_TestKeywords(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.title, func(t *testing.T) {
 			bead := bv.BeadPreview{ID: "bd-test", Title: tt.title, Priority: "P2"}
-			got := inferTaskType(bead)
+			got := string(assign.InferTaskType(bead.Title))
 			if got != tt.expected {
 				t.Errorf("inferTaskType(%q) = %q, want %q", tt.title, got, tt.expected)
 			}
@@ -156,7 +157,7 @@ func TestInferTaskType_FeatureKeywords(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.title, func(t *testing.T) {
 			bead := bv.BeadPreview{ID: "bd-test", Title: tt.title, Priority: "P2"}
-			got := inferTaskType(bead)
+			got := string(assign.InferTaskType(bead.Title))
 			if got != tt.expected {
 				t.Errorf("inferTaskType(%q) = %q, want %q", tt.title, got, tt.expected)
 			}
@@ -178,7 +179,7 @@ func TestInferTaskType_RefactorKeywords(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.title, func(t *testing.T) {
 			bead := bv.BeadPreview{ID: "bd-test", Title: tt.title, Priority: "P2"}
-			got := inferTaskType(bead)
+			got := string(assign.InferTaskType(bead.Title))
 			if got != tt.expected {
 				t.Errorf("inferTaskType(%q) = %q, want %q", tt.title, got, tt.expected)
 			}
@@ -199,7 +200,7 @@ func TestInferTaskType_DocumentationKeywords(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.title, func(t *testing.T) {
 			bead := bv.BeadPreview{ID: "bd-test", Title: tt.title, Priority: "P3"}
-			got := inferTaskType(bead)
+			got := string(assign.InferTaskType(bead.Title))
 			if got != tt.expected {
 				t.Errorf("inferTaskType(%q) = %q, want %q", tt.title, got, tt.expected)
 			}
@@ -221,7 +222,7 @@ func TestInferTaskType_AnalysisKeywords(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.title, func(t *testing.T) {
 			bead := bv.BeadPreview{ID: "bd-test", Title: tt.title, Priority: "P2"}
-			got := inferTaskType(bead)
+			got := string(assign.InferTaskType(bead.Title))
 			if got != tt.expected {
 				t.Errorf("inferTaskType(%q) = %q, want %q", tt.title, got, tt.expected)
 			}
@@ -241,7 +242,7 @@ func TestInferTaskType_Default(t *testing.T) {
 	for _, title := range tests {
 		t.Run(title, func(t *testing.T) {
 			bead := bv.BeadPreview{ID: "bd-test", Title: title, Priority: "P2"}
-			got := inferTaskType(bead)
+			got := string(assign.InferTaskType(bead.Title))
 			if got != "task" {
 				t.Errorf("inferTaskType(%q) = %q, want %q", title, got, "task")
 			}
@@ -253,7 +254,7 @@ func TestInferTaskType_PriorityOrder(t *testing.T) {
 	// "Fix" matches bug before feature ("fix" contains no feature keyword)
 	// "Fix and add test coverage" should match "bug" because "fix" comes first in the rules
 	bead := bv.BeadPreview{ID: "bd-test", Title: "Fix and add test coverage", Priority: "P1"}
-	got := inferTaskType(bead)
+	got := string(assign.InferTaskType(bead.Title))
 	if got != "bug" {
 		t.Errorf("inferTaskType('Fix and add test coverage') = %q, want %q (bug should match before testing)", got, "bug")
 	}
@@ -261,7 +262,7 @@ func TestInferTaskType_PriorityOrder(t *testing.T) {
 
 func TestInferTaskType_CaseInsensitive(t *testing.T) {
 	bead := bv.BeadPreview{ID: "bd-test", Title: "BUG: Session Not Found", Priority: "P1"}
-	got := inferTaskType(bead)
+	got := string(assign.InferTaskType(bead.Title))
 	if got != "bug" {
 		t.Errorf("inferTaskType should be case-insensitive, got %q", got)
 	}
@@ -315,6 +316,22 @@ func TestCalculateConfidence_SimpleIsCapabilityScore(t *testing.T) {
 	// Simple strategy confidence is the raw capability score, no adjustments.
 	if want := AgentStrength("claude", "bug"); conf != want {
 		t.Errorf("confidence %f should equal capability score %f", conf, want)
+	}
+}
+
+// bd-b9vny: the simple strategy scores a pairing with the bead's verified
+// issue type, like every other planner, and uses the title only without one.
+func TestCalculateConfidence_SimpleUsesVerifiedType(t *testing.T) {
+	bead := bv.BeadPreview{ID: "bd-typed", Title: "Add retry to the flaky parser", Type: "bug", Priority: "P2"}
+	if AgentStrength("claude", "bug") == AgentStrength("claude", "feature") {
+		t.Fatal("fixture premise: claude must score bugs and features differently")
+	}
+	if got, want := calculateConfidence("claude", bead), AgentStrength("claude", "bug"); got != want {
+		t.Fatalf("confidence = %v, want the bug capability %v for a bug-typed bead with a feature-sounding title", got, want)
+	}
+	bead.Type = ""
+	if got, want := calculateConfidence("claude", bead), AgentStrength("claude", "feature"); got != want {
+		t.Fatalf("untyped confidence = %v, want the title's feature capability %v", got, want)
 	}
 }
 
@@ -474,7 +491,7 @@ func TestGenerateAssignments_BasicFlow(t *testing.T) {
 	idleAgents := []string{"%12", "%22"}
 
 	// "simple" pins the historical sequential pairing behavior.
-	recs := planAssignments(agents, beads, nil, "simple", idleAgents, false, nil)
+	recs := planAssignments(agents, beads, "simple", idleAgents, false, nil)
 
 	if len(recs) != 2 {
 		t.Fatalf("expected 2 recommendations, got %d", len(recs))
@@ -505,7 +522,7 @@ func TestGenerateAssignments_MoreAgentsThanBeads(t *testing.T) {
 	}
 	idleAgents := []string{"%12", "%13", "%14"}
 
-	recs := planAssignments(agents, beads, nil, "balanced", idleAgents, false, nil)
+	recs := planAssignments(agents, beads, "balanced", idleAgents, false, nil)
 
 	if len(recs) != 1 {
 		t.Fatalf("expected 1 recommendation (only 1 bead), got %d", len(recs))
@@ -523,7 +540,7 @@ func TestGenerateAssignments_MoreBeadsThanAgents(t *testing.T) {
 	}
 	idleAgents := []string{"%12"}
 
-	recs := planAssignments(agents, beads, nil, "balanced", idleAgents, false, nil)
+	recs := planAssignments(agents, beads, "balanced", idleAgents, false, nil)
 
 	if len(recs) != 1 {
 		t.Fatalf("expected 1 recommendation (only 1 idle agent), got %d", len(recs))
@@ -542,7 +559,7 @@ func TestGenerateAssignments_NoIdleAgents(t *testing.T) {
 	}
 	idleAgents := []string{} // None idle
 
-	recs := planAssignments(agents, beads, nil, "balanced", idleAgents, false, nil)
+	recs := planAssignments(agents, beads, "balanced", idleAgents, false, nil)
 
 	if len(recs) != 0 {
 		t.Errorf("expected 0 recommendations with no idle agents, got %d", len(recs))
@@ -555,7 +572,7 @@ func TestGenerateAssignments_NoBeads(t *testing.T) {
 	}
 	idleAgents := []string{"%12"}
 
-	recs := planAssignments(agents, nil, nil, "balanced", idleAgents, false, nil)
+	recs := planAssignments(agents, nil, "balanced", idleAgents, false, nil)
 
 	if len(recs) != 0 {
 		t.Errorf("expected 0 recommendations with no beads, got %d", len(recs))
@@ -571,7 +588,7 @@ func TestGenerateAssignments_RecommendationFields(t *testing.T) {
 	}
 	idleAgents := []string{"%25"}
 
-	recs := planAssignments(agents, beads, nil, "quality", idleAgents, false, nil)
+	recs := planAssignments(agents, beads, "quality", idleAgents, false, nil)
 
 	if len(recs) != 1 {
 		t.Fatalf("expected 1 recommendation, got %d", len(recs))

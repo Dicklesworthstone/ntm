@@ -227,9 +227,9 @@ func GetAssignRecommendations(ctx context.Context, opts AssignOptions) ([]Distri
 		return nil, nil
 	}
 
-	// Generate recommendations through the strategy planner, preserving the
-	// dependency graph (unblocks) signal for the graph-aware strategies.
-	recs := planAssignments(agents, readyBeads, unblocksIndex(assignableRecommendations), strategy, idleAgentPanes, opts.Relax, bv.LabelAgentTypesForProject(projectDir))
+	// Generate recommendations through the strategy planner; each ready bead
+	// carries its dependency-graph signals for the graph-aware strategies.
+	recs := planAssignments(agents, readyBeads, strategy, idleAgentPanes, opts.Relax, bv.LabelAgentTypesForProject(projectDir))
 
 	// Convert to DistributeRecommendation format
 	var result []DistributeRecommendation
@@ -247,18 +247,6 @@ func GetAssignRecommendations(ctx context.Context, opts AssignOptions) ([]Distri
 	}
 
 	return result, nil
-}
-
-// unblocksIndex extracts the dependency-graph "unblocks" signal from triage
-// recommendations, keyed by bead ID, for the graph-aware planner strategies.
-func unblocksIndex(recommendations []bv.TriageRecommendation) map[string][]string {
-	index := make(map[string][]string, len(recommendations))
-	for _, recommendation := range recommendations {
-		if len(recommendation.UnblocksIDs) > 0 {
-			index[recommendation.ID] = recommendation.UnblocksIDs
-		}
-	}
-	return index
 }
 
 // GetAssign generates work assignment recommendations and returns the result.
@@ -396,9 +384,9 @@ func GetAssign(ctx context.Context, opts AssignOptions) (*AssignOutput, error) {
 	// Build working agents set from in-progress beads
 	workingAgents := len(agents) - len(idleAgentPanes)
 
-	// Generate recommendations through the strategy planner, preserving the
-	// dependency graph (unblocks) signal for the graph-aware strategies.
-	recommendations := planAssignments(agents, readyBeads, unblocksIndex(assignable), strategy, idleAgentPanes, opts.Relax, routing)
+	// Generate recommendations through the strategy planner; each ready bead
+	// carries its dependency-graph signals for the graph-aware strategies.
+	recommendations := planAssignments(agents, readyBeads, strategy, idleAgentPanes, opts.Relax, routing)
 	if recommendations == nil {
 		recommendations = make([]AssignRecommend, 0)
 	}
@@ -752,6 +740,7 @@ func filterAssignableBeadPreviewsWithGate(recommendations []bv.TriageRecommendat
 			Priority: fmt.Sprintf("P%d", recommendation.Priority),
 			Type:     recommendation.Type,
 			Labels:   append([]string(nil), recommendation.Labels...),
+			Graph:    recommendation.GraphSignals(),
 		})
 	}
 	return previews
@@ -910,12 +899,12 @@ func filterDurablyOccupiedAssignAgents(idleAgentPanes []string, activeAssignment
 // bead -> next idle agent, no scoring). Every other strategy runs the real
 // planner in internal/assign, which scores agent/bead pairs against the
 // capability matrix and, for "dependency", the bead graph's unblocks fan-out.
-func planAssignments(agents []assignAgentInfo, beads []bv.BeadPreview, unblocks map[string][]string, strategy string, idleAgents []string, relax bool, routing assignmentstore.LabelAgentTypes) []AssignRecommend {
+func planAssignments(agents []assignAgentInfo, beads []bv.BeadPreview, strategy string, idleAgents []string, relax bool, routing assignmentstore.LabelAgentTypes) []AssignRecommend {
 	idleAgentDetails := idleAssignAgents(agents, idleAgents)
 	if normalizeAssignStrategy(strategy) == "simple" {
 		return sequentialAssignments(idleAgentDetails, beads, routing)
 	}
-	return plannerAssignments(idleAgentDetails, beads, unblocks, strategy, relax, routing)
+	return plannerAssignments(idleAgentDetails, beads, strategy, relax, routing)
 }
 
 // idleAssignAgents returns the details of the idle panes, in observation order.
@@ -1012,7 +1001,7 @@ func sequentialAssignments(idleAgentDetails []assignAgentInfo, beads []bv.BeadPr
 // plannerAssignments routes the graph-aware strategies through the real
 // planner in internal/assign and adapts its output back to the robot
 // envelope, keeping at most one bead per pane (the bulk-assign contract).
-func plannerAssignments(idleAgentDetails []assignAgentInfo, beads []bv.BeadPreview, unblocks map[string][]string, strategy string, relax bool, routing assignmentstore.LabelAgentTypes) []AssignRecommend {
+func plannerAssignments(idleAgentDetails []assignAgentInfo, beads []bv.BeadPreview, strategy string, relax bool, routing assignmentstore.LabelAgentTypes) []AssignRecommend {
 	if len(idleAgentDetails) == 0 || len(beads) == 0 {
 		return []AssignRecommend{}
 	}
@@ -1039,7 +1028,7 @@ func plannerAssignments(idleAgentDetails []assignAgentInfo, beads []bv.BeadPrevi
 			Title:              b.Title,
 			Priority:           parsePriority(b.Priority),
 			TaskType:           planTaskType(b),
-			UnblocksIDs:        unblocks[b.ID],
+			UnblocksIDs:        b.Graph.UnblocksIDs,
 			Labels:             append([]string(nil), b.Labels...),
 			RequiredAgentTypes: routing.Requirement(b.Labels),
 		})
@@ -1092,51 +1081,16 @@ func plannerAssignments(idleAgentDetails []assignAgentInfo, beads []bv.BeadPrevi
 	return recommendations
 }
 
-// planTaskType resolves the capability-matrix task type for a bead. An
-// explicit bead type wins unless it is the generic "task", in which case
-// the title heuristics may find something more specific.
+// planTaskType resolves the capability-matrix task type for a ready bead from
+// its verified type, labels and title (assign.ResolveTaskType).
 func planTaskType(bead bv.BeadPreview) assign.TaskType {
-	if t := strings.ToLower(strings.TrimSpace(bead.Type)); t != "" && t != "task" {
-		return assign.ParseTaskType(t)
-	}
-	return assign.ParseTaskType(inferTaskType(bead))
+	return assign.ResolveTaskType(bead.Type, bead.Labels, bead.Title)
 }
 
 // calculateConfidence determines assignment confidence for the "simple"
 // strategy: the raw capability score for the agent/task pairing.
 func calculateConfidence(agentType string, bead bv.BeadPreview) float64 {
-	return AgentStrength(agentType, inferTaskType(bead))
-}
-
-// inferTaskType attempts to determine task type from bead metadata
-func inferTaskType(bead bv.BeadPreview) string {
-	title := strings.ToLower(bead.Title)
-
-	// Check for common keywords in priority order
-	// Order matters! Check specific types before generic ones.
-	type rule struct {
-		typ string
-		kws []string
-	}
-
-	rules := []rule{
-		{"bug", []string{"bug", "fix", "broken", "error", "crash"}},
-		{"testing", []string{"test", "spec", "coverage"}},
-		{"documentation", []string{"doc", "readme", "comment", "documentation"}},
-		{"refactor", []string{"refactor", "cleanup", "improve", "consolidate"}},
-		{"analysis", []string{"analyze", "investigate", "research", "design"}},
-		{"feature", []string{"feature", "implement", "add", "new"}},
-	}
-
-	for _, r := range rules {
-		for _, kw := range r.kws {
-			if strings.Contains(title, kw) {
-				return r.typ
-			}
-		}
-	}
-
-	return "task" // Default
+	return AgentStrength(agentType, string(planTaskType(bead)))
 }
 
 // parsePriority converts "P0"-"P4" to integer
@@ -1152,7 +1106,7 @@ func parsePriority(p string) int {
 // generateReasoning creates an honest explanation for a "simple" strategy
 // assignment: sequential pairing, annotated with match and priority context.
 func generateReasoning(agentType string, bead bv.BeadPreview) string {
-	taskType := inferTaskType(bead)
+	taskType := string(planTaskType(bead))
 	priority := parsePriority(bead.Priority)
 
 	var reasons []string

@@ -609,7 +609,7 @@ func TestRuneWidth_Empty(t *testing.T) {
 func TestCalculateMatchConfidence_ClaudeAnalysis(t *testing.T) {
 	t.Parallel()
 	bead := bv.BeadPreview{ID: "b1", Title: "Analyze performance bottleneck", Priority: "P1"}
-	got := assign.CalculateMatchConfidence("claude", bead.Title, bead.Priority, "balanced")
+	got := assign.CalculateMatchConfidence("claude", assign.InferTaskType(bead.Title), bead.Priority, "balanced")
 	if got < 0.8 {
 		t.Errorf("claude+analysis confidence = %.2f, want >= 0.8", got)
 	}
@@ -618,7 +618,7 @@ func TestCalculateMatchConfidence_ClaudeAnalysis(t *testing.T) {
 func TestCalculateMatchConfidence_CodexFeature(t *testing.T) {
 	t.Parallel()
 	bead := bv.BeadPreview{ID: "b2", Title: "Implement user login feature", Priority: "P1"}
-	got := assign.CalculateMatchConfidence("codex", bead.Title, bead.Priority, "balanced")
+	got := assign.CalculateMatchConfidence("codex", assign.InferTaskType(bead.Title), bead.Priority, "balanced")
 	if got < 0.8 {
 		t.Errorf("codex+feature confidence = %.2f, want >= 0.8", got)
 	}
@@ -627,7 +627,7 @@ func TestCalculateMatchConfidence_CodexFeature(t *testing.T) {
 func TestCalculateMatchConfidence_GeminiDocs(t *testing.T) {
 	t.Parallel()
 	bead := bv.BeadPreview{ID: "b3", Title: "Update documentation for API", Priority: "P2"}
-	got := assign.CalculateMatchConfidence("gemini", bead.Title, bead.Priority, "balanced")
+	got := assign.CalculateMatchConfidence("gemini", assign.InferTaskType(bead.Title), bead.Priority, "balanced")
 	if got < 0.8 {
 		t.Errorf("gemini+docs confidence = %.2f, want >= 0.8", got)
 	}
@@ -636,7 +636,7 @@ func TestCalculateMatchConfidence_GeminiDocs(t *testing.T) {
 func TestCalculateMatchConfidence_SpeedStrategy(t *testing.T) {
 	t.Parallel()
 	bead := bv.BeadPreview{ID: "b4", Title: "Generic task", Priority: "P2"}
-	got := assign.CalculateMatchConfidence("claude", bead.Title, bead.Priority, "speed")
+	got := assign.CalculateMatchConfidence("claude", assign.InferTaskType(bead.Title), bead.Priority, "speed")
 	if got < 0.7 {
 		t.Errorf("speed strategy confidence = %.2f, want >= 0.7", got)
 	}
@@ -645,7 +645,7 @@ func TestCalculateMatchConfidence_SpeedStrategy(t *testing.T) {
 func TestCalculateMatchConfidence_DependencyHighPriority(t *testing.T) {
 	t.Parallel()
 	bead := bv.BeadPreview{ID: "b5", Title: "Generic task", Priority: "P0"}
-	got := assign.CalculateMatchConfidence("claude", bead.Title, bead.Priority, "dependency")
+	got := assign.CalculateMatchConfidence("claude", assign.InferTaskType(bead.Title), bead.Priority, "dependency")
 	if got < 0.7 {
 		t.Errorf("dependency+P0 confidence = %.2f, want >= 0.7", got)
 	}
@@ -654,7 +654,7 @@ func TestCalculateMatchConfidence_DependencyHighPriority(t *testing.T) {
 func TestCalculateMatchConfidence_UnknownAgent(t *testing.T) {
 	t.Parallel()
 	bead := bv.BeadPreview{ID: "b6", Title: "Some task", Priority: "P2"}
-	got := assign.CalculateMatchConfidence("unknown_agent", bead.Title, bead.Priority, "balanced")
+	got := assign.CalculateMatchConfidence("unknown_agent", assign.InferTaskType(bead.Title), bead.Priority, "balanced")
 	if got < 0.5 || got > 0.8 {
 		t.Errorf("unknown agent confidence = %.2f, want ~0.7 (base)", got)
 	}
@@ -663,7 +663,7 @@ func TestCalculateMatchConfidence_UnknownAgent(t *testing.T) {
 func TestCalculateMatchConfidence_BugTask(t *testing.T) {
 	t.Parallel()
 	bead := bv.BeadPreview{ID: "b7", Title: "Fix broken login", Priority: "P1"}
-	got := assign.CalculateMatchConfidence("codex", bead.Title, bead.Priority, "balanced")
+	got := assign.CalculateMatchConfidence("codex", assign.InferTaskType(bead.Title), bead.Priority, "balanced")
 	if got < 0.7 {
 		t.Errorf("codex+bug confidence = %.2f, want >= 0.7", got)
 	}
@@ -672,7 +672,7 @@ func TestCalculateMatchConfidence_BugTask(t *testing.T) {
 func TestCalculateMatchConfidence_TestingTask(t *testing.T) {
 	t.Parallel()
 	bead := bv.BeadPreview{ID: "b8", Title: "Add test coverage", Priority: "P2"}
-	got := assign.CalculateMatchConfidence("claude", bead.Title, bead.Priority, "balanced")
+	got := assign.CalculateMatchConfidence("claude", assign.InferTaskType(bead.Title), bead.Priority, "balanced")
 	// "test" → testing, claude has no specific testing strength → base
 	if got < 0.5 {
 		t.Errorf("claude+testing confidence = %.2f, want >= 0.5", got)

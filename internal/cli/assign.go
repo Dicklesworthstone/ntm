@@ -918,6 +918,7 @@ func partitionActionableRecommendationsForAssignment(
 			ID:       rec.ID,
 			Title:    rec.Title,
 			Priority: fmt.Sprintf("P%d", rec.Priority),
+			Type:     rec.Type,
 			Labels:   append([]string(nil), rec.Labels...),
 			Graph:    rec.GraphSignals(),
 		})
@@ -1689,6 +1690,8 @@ func generateAssignmentsLegacy(agents []assignAgentInfo, beads []bv.BeadPreview,
 			ID:                 bead.ID,
 			Title:              bead.Title,
 			Priority:           bead.Priority,
+			Type:               bead.Type,
+			Labels:             append([]string(nil), bead.Labels...),
 			UnblocksIDs:        append([]string(nil), bead.Graph.UnblocksIDs...),
 			RequiredAgentTypes: routing.Requirement(bead.Labels),
 		})
@@ -1836,7 +1839,7 @@ func loadAssignAllocationStats(session string) assignAllocationStats {
 func buildAssignAllocationBeads(beads []bv.BeadPreview, routing assignment.LabelAgentTypes) []assign.AllocationReadyBead {
 	out := make([]assign.AllocationReadyBead, 0, len(beads))
 	for _, bead := range beads {
-		taskType := assign.InferTaskType(bead.Title)
+		taskType := assign.ResolveTaskType(bead.Type, bead.Labels, bead.Title)
 		out = append(out, assign.AllocationReadyBead{
 			ID:                 bead.ID,
 			Title:              bead.Title,

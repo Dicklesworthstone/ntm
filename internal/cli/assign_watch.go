@@ -40,8 +40,10 @@ type UnblockedBead struct {
 	// Labels come from the verified plan and drive label routing (ntm#415).
 	// They are planning input only and not part of the watch output.
 	Labels []string `json:"-"`
-	// Graph comes from the verified plan too and feeds the planners' graph
-	// value and unblock impact. It is not part of the watch output either.
+	// Type and Graph come from the verified plan too: the issue type types
+	// the work for the capability matrix, and the graph signals feed graph
+	// value and unblock impact. Neither is part of the watch output.
+	Type  string          `json:"-"`
 	Graph bv.GraphSignals `json:"-"`
 }
 
@@ -771,7 +773,7 @@ func PerformAutoReassignment(ctx context.Context, completedBeadID string, opts *
 }
 
 // unblockedBeadPreviews turns verified newly unblocked beads into planner rows,
-// keeping the labels and graph signals the verified plan supplied.
+// keeping the type, labels and graph signals the verified plan supplied.
 func unblockedBeadPreviews(unblocked []UnblockedBead) []bv.BeadPreview {
 	previews := make([]bv.BeadPreview, 0, len(unblocked))
 	for _, bead := range unblocked {
@@ -779,6 +781,7 @@ func unblockedBeadPreviews(unblocked []UnblockedBead) []bv.BeadPreview {
 			ID:       bead.ID,
 			Title:    bead.Title,
 			Priority: fmt.Sprintf("P%d", bead.Priority),
+			Type:     bead.Type,
 			Labels:   append([]string(nil), bead.Labels...),
 			Graph:    bead.Graph,
 		})
@@ -835,6 +838,7 @@ func filterNewlyUnblockedByVerifiedPlanWithGate(
 		candidate.Title = recommendation.Title
 		candidate.Priority = recommendation.Priority
 		candidate.Labels = append([]string(nil), recommendation.Labels...)
+		candidate.Type = recommendation.Type
 		candidate.Graph = recommendation.GraphSignals()
 		authorized = append(authorized, candidate)
 	}

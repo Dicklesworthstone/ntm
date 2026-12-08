@@ -339,9 +339,9 @@ func TestDomainPlannerDeterminismAndSingleStrategyBoost(t *testing.T) {
 	t.Parallel()
 
 	// Multi-keyword titles must score deterministically across repeated calls.
-	first := CalculateMatchConfidence("claude", "Fix doc comment", "P1", "balanced")
+	first := CalculateMatchConfidence("claude", InferTaskType("Fix doc comment"), "P1", "balanced")
 	for i := 0; i < 100; i++ {
-		if got := CalculateMatchConfidence("claude", "Fix doc comment", "P1", "balanced"); got != first {
+		if got := CalculateMatchConfidence("claude", InferTaskType("Fix doc comment"), "P1", "balanced"); got != first {
 			t.Fatalf("non-deterministic CalculateMatchConfidence on iteration %d: got %v, want %v", i, got, first)
 		}
 	}
@@ -354,7 +354,7 @@ func TestDomainPlannerDeterminismAndSingleStrategyBoost(t *testing.T) {
 	speedPlan := PlanLegacyStrategy(agents, []LegacyPlanBead{
 		{ID: "bd-s1", Title: "Refactor router", Priority: "P2"},
 	}, LegacyPlanOptions{Strategy: "speed", AssignedAt: "2026-11-21T00:00:00Z"})
-	wantSpeed := CalculateMatchConfidence("codex", "Refactor router", "P2", "speed")
+	wantSpeed := CalculateMatchConfidence("codex", InferTaskType("Refactor router"), "P2", "speed")
 	if len(speedPlan) != 1 || speedPlan[0].Score != wantSpeed {
 		t.Fatalf("speed plan score = %+v, want %v (no double-boost)", speedPlan, wantSpeed)
 	}
@@ -372,13 +372,13 @@ func TestDomainPlannerDeterminismAndSingleStrategyBoost(t *testing.T) {
 	}
 
 	// Verify 12-harness confidence normalization and non-generic reasoning.
-	if got := CalculateMatchConfidence("agy", "Analyze architecture", "P1", "balanced"); got <= 0.7 {
+	if got := CalculateMatchConfidence("agy", InferTaskType("Analyze architecture"), "P1", "balanced"); got <= 0.7 {
 		t.Fatalf("expected agy analysis confidence > 0.7, got %v", got)
 	}
-	if got := CalculateMatchConfidence("grok", "Analyze crash", "P1", "balanced"); got <= 0.7 {
+	if got := CalculateMatchConfidence("grok", InferTaskType("Analyze crash"), "P1", "balanced"); got <= 0.7 {
 		t.Fatalf("expected grok analysis confidence > 0.7, got %v", got)
 	}
-	if got := CalculateMatchConfidence("pi", "Implement helper", "P2", "balanced"); got <= 0.7 {
+	if got := CalculateMatchConfidence("pi", InferTaskType("Implement helper"), "P2", "balanced"); got <= 0.7 {
 		t.Fatalf("expected pi feature confidence > 0.7, got %v", got)
 	}
 	if reason := BuildReasoning("agy", "Analyze router", "P1", "balanced"); !strings.Contains(reason, "Antigravity") {

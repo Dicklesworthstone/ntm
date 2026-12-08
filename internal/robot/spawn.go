@@ -4019,19 +4019,10 @@ func workItemFromRecommendation(rec bv.TriageRecommendation) workItem {
 }
 
 // spawnTaskTypeForRecommendation resolves the capability-matrix task type for
-// a triage recommendation. An explicit bead type wins unless it is the
-// generic "task"; then a label naming a specific type; then title keyword
-// inference (same ladder the C4 assign planners use).
+// a triage recommendation with the ladder every assign planner uses
+// (assign.ResolveTaskType).
 func spawnTaskTypeForRecommendation(rec bv.TriageRecommendation) assign.TaskType {
-	if t := strings.ToLower(strings.TrimSpace(rec.Type)); t != "" && t != "task" {
-		return assign.ParseTaskType(t)
-	}
-	for _, label := range rec.Labels {
-		if tt := assign.ParseTaskType(label); tt != assign.TaskTask {
-			return tt
-		}
-	}
-	return assign.ParseTaskType(inferTaskType(bv.BeadPreview{ID: rec.ID, Title: rec.Title, Type: rec.Type}))
+	return assign.ResolveTaskType(rec.Type, rec.Labels, rec.Title)
 }
 
 // getSkillMatchedWorkItems uses the shared assignment optimizer to maximize

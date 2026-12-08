@@ -67,10 +67,10 @@ func TestRobotAssignRelaxationPreservesEligibilityAndProvenance(t *testing.T) {
 				{ID: "ready-1", Title: "Implement feature one", Type: "feature", Priority: 2, Status: "open"},
 				{ID: "ready-2", Title: "Implement feature two", Type: "feature", Priority: 2, Status: "open"},
 			}, 0, func(label string) bool { return label == "operator-gated" })
-			if strict := planAssignments(agents, beads, nil, strategy, idle, false, nil); len(strict) != 0 {
+			if strict := planAssignments(agents, beads, strategy, idle, false, nil); len(strict) != 0 {
 				t.Fatalf("strict planning should reject low-score and unsafe candidates: %+v", strict)
 			}
-			recs := planAssignments(agents, beads, nil, strategy, idle, true, nil)
+			recs := planAssignments(agents, beads, strategy, idle, true, nil)
 			if len(recs) != 1 || recs[0].PaneID != "%41" || recs[0].PaneTarget != "1.1" || !strings.HasPrefix(recs[0].AssignBead, "ready-") {
 				t.Fatalf("relaxed planning bypassed eligibility or one-bead-per-pane: %+v", recs)
 			}
@@ -91,10 +91,10 @@ func TestRobotAssignRelaxationPreservesEligibilityAndProvenance(t *testing.T) {
 			if !reflect.DeepEqual(decoded.Recommendations[0].Relaxation, receipt) {
 				t.Fatalf("robot JSON lost relaxation provenance: %s", encoded)
 			}
-			if got := planAssignments(agents, beads, nil, strategy, nil, true, nil); len(got) != 0 {
+			if got := planAssignments(agents, beads, strategy, nil, true, nil); len(got) != 0 {
 				t.Fatalf("relaxation reintroduced panes excluded by the caller: %+v", got)
 			}
-			if got := planAssignments(agents, nil, nil, strategy, idle, true, nil); len(got) != 0 {
+			if got := planAssignments(agents, nil, strategy, idle, true, nil); len(got) != 0 {
 				t.Fatalf("relaxation reintroduced beads excluded by the caller: %+v", got)
 			}
 		})
@@ -104,8 +104,8 @@ func TestRobotAssignRelaxationPreservesEligibilityAndProvenance(t *testing.T) {
 func TestRobotAssignRelaxationPreservesExistingStrictPlans(t *testing.T) {
 	agents, beads, idle := strategyFixture()
 	for _, strategy := range []string{"simple", "balanced", "speed", "quality", "dependency"} {
-		strict := planAssignments(agents, beads, nil, strategy, idle, false, nil)
-		relaxed := planAssignments(agents, beads, nil, strategy, idle, true, nil)
+		strict := planAssignments(agents, beads, strategy, idle, false, nil)
+		relaxed := planAssignments(agents, beads, strategy, idle, true, nil)
 		if len(strict) == 0 || !reflect.DeepEqual(strict, relaxed) {
 			t.Fatalf("%s changed an existing strict plan: strict=%+v relaxed=%+v", strategy, strict, relaxed)
 		}
@@ -180,7 +180,7 @@ func pairingOf(recs []AssignRecommend) map[string]string {
 // regardless of capability fit.
 func TestPlanAssignments_SimpleIsSequential(t *testing.T) {
 	agents, beads, idle := strategyFixture()
-	recs := planAssignments(agents, beads, nil, "simple", idle, false, nil)
+	recs := planAssignments(agents, beads, "simple", idle, false, nil)
 	if len(recs) != 3 {
 		t.Fatalf("expected 3 recommendations, got %d", len(recs))
 	}
@@ -204,8 +204,8 @@ func TestPlanAssignments_SimpleIsSequential(t *testing.T) {
 func TestPlanAssignments_QualityDiffersFromSimple(t *testing.T) {
 	agents, beads, idle := strategyFixture()
 
-	simple := pairingOf(planAssignments(agents, beads, nil, "simple", idle, false, nil))
-	quality := pairingOf(planAssignments(agents, beads, nil, "quality", idle, false, nil))
+	simple := pairingOf(planAssignments(agents, beads, "simple", idle, false, nil))
+	quality := pairingOf(planAssignments(agents, beads, "quality", idle, false, nil))
 
 	// Best capability matches: bug -> codex, docs -> gemini, refactor -> claude.
 	want := map[string]string{"bd-bug": "%2", "bd-doc": "%3", "bd-ref": "%1"}
@@ -225,8 +225,8 @@ func TestPlanAssignments_QualityDiffersFromSimple(t *testing.T) {
 func TestPlanAssignments_BalancedDiffersFromSimple(t *testing.T) {
 	agents, beads, idle := strategyFixture()
 
-	simple := pairingOf(planAssignments(agents, beads, nil, "simple", idle, false, nil))
-	balanced := pairingOf(planAssignments(agents, beads, nil, "balanced", idle, false, nil))
+	simple := pairingOf(planAssignments(agents, beads, "simple", idle, false, nil))
+	balanced := pairingOf(planAssignments(agents, beads, "balanced", idle, false, nil))
 
 	// Balanced spreads work by assignment count then score; with equal counts
 	// the P0 bug goes to codex (0.90 beats claude's 0.80) — not to claude as
@@ -248,8 +248,8 @@ func TestPlanAssignments_BalancedDiffersFromSimple(t *testing.T) {
 func TestPlanAssignments_SpeedDiffersFromQuality(t *testing.T) {
 	agents, beads, idle := strategyFixture()
 
-	speed := pairingOf(planAssignments(agents, beads, nil, "speed", idle, false, nil))
-	quality := pairingOf(planAssignments(agents, beads, nil, "quality", idle, false, nil))
+	speed := pairingOf(planAssignments(agents, beads, "speed", idle, false, nil))
+	quality := pairingOf(planAssignments(agents, beads, "quality", idle, false, nil))
 
 	// Speed: the P0 bug goes to the first available agent (claude), even
 	// though codex scores higher.
@@ -274,14 +274,12 @@ func TestPlanAssignments_DependencyIsGraphAware(t *testing.T) {
 	idle := []string{"%1"}
 	beads := []bv.BeadPreview{
 		{ID: "bd-leaf", Title: "Improve pipeline logging", Priority: "P2"},
-		{ID: "bd-blocker", Title: "Improve cache layer", Priority: "P2"},
-	}
-	unblocks := map[string][]string{
-		"bd-blocker": {"bd-a", "bd-b", "bd-c"},
+		{ID: "bd-blocker", Title: "Improve cache layer", Priority: "P2",
+			Graph: bv.GraphSignals{UnblocksIDs: []string{"bd-a", "bd-b", "bd-c"}}},
 	}
 
-	simple := pairingOf(planAssignments(agents, beads, unblocks, "simple", idle, false, nil))
-	dependency := pairingOf(planAssignments(agents, beads, unblocks, "dependency", idle, false, nil))
+	simple := pairingOf(planAssignments(agents, beads, "simple", idle, false, nil))
+	dependency := pairingOf(planAssignments(agents, beads, "dependency", idle, false, nil))
 
 	if _, ok := simple["bd-leaf"]; !ok {
 		t.Fatalf("simple should assign the first listed bead bd-leaf, got %v", simple)
@@ -294,12 +292,30 @@ func TestPlanAssignments_DependencyIsGraphAware(t *testing.T) {
 	}
 }
 
+// bd-xrkta: the unblocks a verified recommendation carries reach the robot
+// planner on the bead preview built from it, the same way they reach the CLI
+// planners, so the dependency strategy sees them without a side channel.
+func TestPlanAssignments_DependencyReadsUnblocksFromVerifiedRecommendations(t *testing.T) {
+	agents := []assignAgentInfo{
+		{paneID: "%1", paneTarget: "0.1", agentType: "claude", state: "idle"},
+	}
+	beads := filterAssignableBeadPreviewsWithGate([]bv.TriageRecommendation{
+		{ID: "bd-leaf", Title: "Improve pipeline logging", Priority: 2, Status: "open"},
+		{ID: "bd-blocker", Title: "Improve cache layer", Priority: 2, Status: "open", UnblocksIDs: []string{"bd-a", "bd-b", "bd-c"}},
+	}, 0, func(string) bool { return false })
+
+	dependency := pairingOf(planAssignments(agents, beads, "dependency", []string{"%1"}, false, nil))
+	if _, ok := dependency["bd-blocker"]; !ok {
+		t.Fatalf("dependency should assign the verified blocker that unblocks 3 items, got %v", dependency)
+	}
+}
+
 // TestPlanAssignments_ConfidenceComesFromPlanner asserts confidence is the
 // planner's number, propagated instead of discarded.
 func TestPlanAssignments_ConfidenceComesFromPlanner(t *testing.T) {
 	agents, beads, idle := strategyFixture()
 
-	quality := planAssignments(agents, beads, nil, "quality", idle, false, nil)
+	quality := planAssignments(agents, beads, "quality", idle, false, nil)
 	for _, rec := range quality {
 		if rec.AssignBead == "bd-bug" {
 			// Quality confidence equals the raw pair score: codex bug = 0.90.
@@ -309,7 +325,7 @@ func TestPlanAssignments_ConfidenceComesFromPlanner(t *testing.T) {
 		}
 	}
 
-	speed := planAssignments(agents, beads, nil, "speed", idle, false, nil)
+	speed := planAssignments(agents, beads, "speed", idle, false, nil)
 	for _, rec := range speed {
 		if rec.AssignBead == "bd-bug" {
 			// Speed confidence uses the planner's (score+0.9)/2 formula:
@@ -342,7 +358,7 @@ func TestPlanAssignments_OneBeadPerPane(t *testing.T) {
 		{ID: "bd-4", Title: "Refactor auth flow", Priority: "P3"},
 	}
 	for _, strategy := range []string{"simple", "balanced", "speed", "quality", "dependency"} {
-		recs := planAssignments(agents, beads, nil, strategy, idle, false, nil)
+		recs := planAssignments(agents, beads, strategy, idle, false, nil)
 		seenPane := make(map[string]string)
 		seenBead := make(map[string]bool)
 		for _, rec := range recs {
@@ -381,12 +397,12 @@ func TestPlanAssignmentsHonoursLabelAgentTypes(t *testing.T) {
 
 	for _, strategy := range assignStrategyNames {
 		t.Run(strategy, func(t *testing.T) {
-			unrouted := pairingOf(planAssignments(agents, beads, nil, strategy, idle, false, nil))
+			unrouted := pairingOf(planAssignments(agents, beads, strategy, idle, false, nil))
 			if want := map[string]string{"bd-ref": "%1", "bd-bug": "%2", "bd-neon": "%3"}; !reflect.DeepEqual(unrouted, want) {
 				t.Fatalf("premise: unrouted pairing %v, want %v", unrouted, want)
 			}
 			for _, relax := range []bool{false, true} {
-				routed := pairingOf(planAssignments(agents, beads, nil, strategy, idle, relax, routing))
+				routed := pairingOf(planAssignments(agents, beads, strategy, idle, relax, routing))
 				if want := map[string]string{"bd-ref": "%2", "bd-bug": "%1"}; !reflect.DeepEqual(routed, want) {
 					t.Fatalf("relax=%v: routed pairing %v, want %v", relax, routed, want)
 				}

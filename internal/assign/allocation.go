@@ -50,7 +50,6 @@ const (
 	AllocationReasonResourceFit       AllocationReasonCode = "resource_fit"
 	AllocationReasonResourcePressure  AllocationReasonCode = "resource_pressure"
 	AllocationReasonAgentCapability   AllocationReasonCode = "agent_capability"
-	AllocationReasonAgentTypeMismatch AllocationReasonCode = "agent_type_mismatch"
 	AllocationReasonAgentTypeRequired AllocationReasonCode = "agent_type_required"
 	AllocationReasonFairnessBalance   AllocationReasonCode = "fairness_balance"
 	AllocationReasonStarvationRisk    AllocationReasonCode = "starvation_risk"
@@ -76,24 +75,23 @@ type AllocationInput struct {
 	Matrix              *CapabilityMatrix     `json:"-"`
 }
 
-// AllocationReadyBead is the planner's normalized ready-work row.
+// AllocationReadyBead is the planner's normalized ready-work row. UnblocksIDs,
+// PageRank and Betweenness are bv's graph signals for the bead, with PageRank
+// and Betweenness normalized to [0,1] across open work.
 type AllocationReadyBead struct {
-	ID                  string           `json:"id"`
-	Title               string           `json:"title,omitempty"`
-	TaskType            TaskType         `json:"task_type,omitempty"`
-	Priority            int              `json:"priority"`
-	Labels              []string         `json:"labels,omitempty"`
-	UnblocksIDs         []string         `json:"unblocks_ids,omitempty"`
-	GraphScore          float64          `json:"graph_score,omitempty"`
-	PageRank            float64          `json:"pagerank,omitempty"`
-	Betweenness         float64          `json:"betweenness,omitempty"`
-	CriticalPath        bool             `json:"critical_path,omitempty"`
-	ResourceCost        float64          `json:"resource_cost,omitempty"`
-	PreferredAgentTypes []tmux.AgentType `json:"preferred_agent_types,omitempty"`
+	ID           string   `json:"id"`
+	Title        string   `json:"title,omitempty"`
+	TaskType     TaskType `json:"task_type,omitempty"`
+	Priority     int      `json:"priority"`
+	Labels       []string `json:"labels,omitempty"`
+	UnblocksIDs  []string `json:"unblocks_ids,omitempty"`
+	PageRank     float64  `json:"pagerank,omitempty"`
+	Betweenness  float64  `json:"betweenness,omitempty"`
+	ResourceCost float64  `json:"resource_cost,omitempty"`
 	// RequiredAgentTypes is the hard requirement from `[assign]
-	// label_agent_types` (ntm#415). Unlike PreferredAgentTypes it is never
-	// traded against score, and --relax does not lift it. A rejected
-	// candidate's reason already names the rule, so it is not serialized.
+	// label_agent_types` (ntm#415). It is never traded against score, and
+	// --relax does not lift it. A rejected candidate's reason already names
+	// the rule, so it is not serialized.
 	RequiredAgentTypes assignment.AgentTypeRequirement `json:"-"`
 }
 
@@ -502,7 +500,7 @@ func (p *AllocationPlanner) scoreCandidate(
 	components.GraphValue = allocationGraphValue(bead, in.BVAvailable, &reasons)
 	components.Priority = allocationPriorityValue(bead.Priority, &reasons)
 	components.UnblockImpact = allocationUnblockImpact(bead, &reasons)
-	components.Capability = p.allocationCapability(bead, worker, &reasons)
+	components.Capability = p.allocationCapability(bead, worker)
 	components.ResourceFit = allocationResourceFit(in.Pressure, session, bead, worker, &reasons)
 	components.Fairness, components.StarvationRisk = allocationFairnessScore(in.Fairness, session, worker, &reasons)
 	components.Total = allocationTotalScore(components)
@@ -510,7 +508,7 @@ func (p *AllocationPlanner) scoreCandidate(
 	if components.ResourceFit >= 0.70 {
 		reasons = appendMissingReason(reasons, AllocationReasonResourceFit)
 	}
-	if components.Capability >= 0.75 && !hasReason(reasons, AllocationReasonAgentTypeMismatch) {
+	if components.Capability >= 0.75 {
 		reasons = appendMissingReason(reasons, AllocationReasonAgentCapability)
 	}
 
@@ -528,15 +526,9 @@ func allocationGraphValue(bead AllocationReadyBead, bvAvailable bool, reasons *[
 		return defaultAllocationGraphValue
 	}
 
-	score := clampScore(bead.GraphScore)
-	if score == 0 {
-		unblocks := min(float64(len(bead.UnblocksIDs))/5.0, 1.0)
-		score = clampScore(bead.PageRank*0.55 + bead.Betweenness*0.30 + unblocks*0.15)
-	}
-	if bead.CriticalPath && score < 0.80 {
-		score = 0.80
-	}
-	if score >= 0.65 || bead.CriticalPath {
+	unblocks := min(float64(len(bead.UnblocksIDs))/5.0, 1.0)
+	score := clampScore(bead.PageRank*0.55 + bead.Betweenness*0.30 + unblocks*0.15)
+	if score >= 0.65 {
 		*reasons = appendMissingReason(*reasons, AllocationReasonGraphValue)
 	}
 	return score
@@ -561,30 +553,18 @@ func allocationPriorityValue(priority int, reasons *[]AllocationReasonCode) floa
 
 func allocationUnblockImpact(bead AllocationReadyBead, reasons *[]AllocationReasonCode) float64 {
 	score := min(float64(len(bead.UnblocksIDs))/5.0, 1.0)
-	if bead.CriticalPath && score < 0.75 {
-		score = 0.75
-	}
 	if score > 0 {
 		*reasons = appendMissingReason(*reasons, AllocationReasonUnblockImpact)
 	}
 	return score
 }
 
-func (p *AllocationPlanner) allocationCapability(
-	bead AllocationReadyBead,
-	worker AllocationAgent,
-	reasons *[]AllocationReasonCode,
-) float64 {
+func (p *AllocationPlanner) allocationCapability(bead AllocationReadyBead, worker AllocationAgent) float64 {
 	taskType := bead.TaskType
 	if taskType == "" {
 		taskType = TaskTask
 	}
-	score := p.matrix.GetScore(worker.AgentType, taskType)
-	if len(bead.PreferredAgentTypes) > 0 && !allocationAgentTypeAllowed(worker.AgentType, bead.PreferredAgentTypes) {
-		*reasons = appendMissingReason(*reasons, AllocationReasonAgentTypeMismatch)
-		return clampScore(score * 0.35)
-	}
-	return clampScore(score)
+	return clampScore(p.matrix.GetScore(worker.AgentType, taskType))
 }
 
 func allocationResourceFit(
@@ -677,16 +657,6 @@ func allocationSessionsByName(sessions []AllocationSession) map[string]Allocatio
 
 func allocationLimitReached(active, limit int) bool {
 	return limit > 0 && active >= limit
-}
-
-func allocationAgentTypeAllowed(agentType tmux.AgentType, allowed []tmux.AgentType) bool {
-	canonicalAgentType := agentType.Canonical()
-	for _, item := range allowed {
-		if canonicalAgentType == item.Canonical() {
-			return true
-		}
-	}
-	return false
 }
 
 func allocationPressureFactor(level string) float64 {
@@ -844,8 +814,6 @@ func allocationReasonText(reason AllocationReasonCode) string {
 		return "resource pressure reduces fit"
 	case AllocationReasonAgentCapability:
 		return "agent capability matches task type"
-	case AllocationReasonAgentTypeMismatch:
-		return "agent type does not match preferred type"
 	case AllocationReasonAgentTypeRequired:
 		return "bead labels route it to another agent type"
 	case AllocationReasonFairnessBalance:

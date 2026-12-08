@@ -18,12 +18,20 @@ type LegacyPlanBead struct {
 	ID       string
 	Title    string
 	Priority string
+	// Type and Labels are the verified tracker issue type and labels; every
+	// strategy types the work from them before the title (ResolveTaskType).
+	Type   string
+	Labels []string
 	// UnblocksIDs are the beads this one unblocks when completed; the
 	// dependency strategy ranks on how many there are.
 	UnblocksIDs []string
 	// RequiredAgentTypes is the `[assign] label_agent_types` requirement
 	// (ntm#415). Every strategy skips panes it does not allow.
 	RequiredAgentTypes assignment.AgentTypeRequirement
+}
+
+func (b LegacyPlanBead) taskType() TaskType {
+	return ResolveTaskType(b.Type, b.Labels, b.Title)
 }
 
 // LegacyPlanAgent is the normalized pane candidate for legacy strategy planning.
@@ -155,7 +163,25 @@ func ParsePriorityString(p string) int {
 	return 2
 }
 
-// InferTaskType infers a canonical TaskType from a bead title.
+// ResolveTaskType types a bead for the capability matrix from its verified
+// tracker evidence: the issue type when it names a specific kind of work, else
+// a label that does, else the title's keywords. "task" is the tracker's
+// generic default, so it does not override the title. Every assignment
+// planner types work this way.
+func ResolveTaskType(issueType string, labels []string, title string) TaskType {
+	if explicit := strings.ToLower(strings.TrimSpace(issueType)); explicit != "" && explicit != string(TaskTask) {
+		return ParseTaskType(explicit)
+	}
+	for _, label := range labels {
+		if labelled := ParseTaskType(label); labelled != TaskTask {
+			return labelled
+		}
+	}
+	return InferTaskType(title)
+}
+
+// InferTaskType infers a canonical TaskType from a bead title. It is the last
+// rung of ResolveTaskType, for work whose tracker type and labels are generic.
 func InferTaskType(title string) TaskType {
 	lower := strings.ToLower(title)
 	rules := []struct {
@@ -165,8 +191,8 @@ func InferTaskType(title string) TaskType {
 		{TaskBug, []string{"bug", "fix", "broken", "error", "crash"}},
 		{TaskTesting, []string{"test", "spec", "coverage"}},
 		{TaskDocumentation, []string{"doc", "readme", "comment"}},
-		{TaskRefactor, []string{"refactor", "cleanup", "improve"}},
-		{TaskAnalysis, []string{"analyze", "investigate", "research"}},
+		{TaskRefactor, []string{"refactor", "cleanup", "improve", "consolidate"}},
+		{TaskAnalysis, []string{"analyze", "investigate", "research", "design"}},
 		{TaskFeature, []string{"feature", "implement", "add", "new"}},
 	}
 	for _, r := range rules {
@@ -210,11 +236,13 @@ func canonicalPlannerAgentName(agentType string) string {
 	}
 }
 
-// CalculateMatchConfidence scores how well agentType matches a bead under the
-// requested assignment strategy.
-func CalculateMatchConfidence(agentType, beadTitle, priority, strategy string) float64 {
+// CalculateMatchConfidence scores how well agentType matches work of taskType
+// under the requested assignment strategy.
+func CalculateMatchConfidence(agentType string, taskType TaskType, priority, strategy string) float64 {
 	baseConfidence := 0.7
-	taskType := string(InferTaskType(beadTitle))
+	if taskType == TaskDocs {
+		taskType = TaskDocumentation // the table below names documentation work once
+	}
 	canonical := canonicalPlannerAgentName(agentType)
 
 	strengths := map[string]map[string]float64{
@@ -233,7 +261,7 @@ func CalculateMatchConfidence(agentType, beadTitle, priority, strategy string) f
 	}
 
 	if agentStrengths, ok := strengths[canonical]; ok {
-		if strength, ok := agentStrengths[taskType]; ok {
+		if strength, ok := agentStrengths[string(taskType)]; ok {
 			baseConfidence = strength
 		}
 	}
@@ -430,7 +458,7 @@ func PlanLegacyStrategy(agents []LegacyPlanAgent, beads []LegacyPlanBead, opts L
 				if usedAgents[agents[i].Pane.Ref().StableKey()] || !bead.RequiredAgentTypes.Allows(tmux.AgentType(agents[i].AgentType)) {
 					continue
 				}
-				score := GetAgentScoreByString(agents[i].AgentType, string(InferTaskType(bead.Title)))
+				score := GetAgentScoreByString(agents[i].AgentType, string(bead.taskType()))
 				if score > bestScore {
 					bestScore = score
 					bestAgent = &agents[i]
@@ -462,7 +490,7 @@ func PlanLegacyStrategy(agents []LegacyPlanAgent, beads []LegacyPlanBead, opts L
 				if usedAgents[agents[i].Pane.Ref().StableKey()] || !bead.RequiredAgentTypes.Allows(tmux.AgentType(agents[i].AgentType)) {
 					continue
 				}
-				score := CalculateMatchConfidence(agents[i].AgentType, bead.Title, bead.Priority, "speed")
+				score := CalculateMatchConfidence(agents[i].AgentType, bead.taskType(), bead.Priority, "speed")
 				items = append(items, LegacyPlanItem{
 					BeadID:     bead.ID,
 					BeadTitle:  bead.Title,
@@ -499,7 +527,7 @@ func PlanLegacyStrategy(agents []LegacyPlanAgent, beads []LegacyPlanBead, opts L
 				if usedAgents[agents[i].Pane.Ref().StableKey()] || !bead.RequiredAgentTypes.Allows(tmux.AgentType(agents[i].AgentType)) {
 					continue
 				}
-				score := CalculateMatchConfidence(agents[i].AgentType, bead.Title, bead.Priority, "dependency")
+				score := CalculateMatchConfidence(agents[i].AgentType, bead.taskType(), bead.Priority, "dependency")
 				if score > bestScore {
 					bestScore = score
 					bestAgent = &agents[i]
@@ -550,7 +578,7 @@ func PlanLegacyStrategy(agents []LegacyPlanAgent, beads []LegacyPlanBead, opts L
 				}
 				paneKey := agents[i].Pane.Ref().StableKey()
 				count := agentAssignCounts[paneKey]
-				score := CalculateMatchConfidence(agents[i].AgentType, bead.Title, bead.Priority, "balanced")
+				score := CalculateMatchConfidence(agents[i].AgentType, bead.taskType(), bead.Priority, "balanced")
 				lastAssign := agentLastAssigned[paneKey]
 
 				shouldPick := false
