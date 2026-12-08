@@ -1,14 +1,20 @@
 package robot
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/Dicklesworthstone/ntm/internal/ensemble"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
+	"github.com/Dicklesworthstone/ntm/tests/testutil"
 )
 
 // TestEnvelope_EnsembleModes verifies envelope compliance for --robot-ensemble-modes.
@@ -198,6 +204,27 @@ func TestGetEnsembleStop_MarksOfflineActiveStateStopped(t *testing.T) {
 	}
 }
 
+// observedEnsembleStopDependencies reports a live session whose identity
+// never changes; tests replace the operations they exercise.
+func observedEnsembleStopDependencies(session string) ensembleStopDependencies {
+	observed := tmux.SessionLifetime{Name: session, ID: "$7", ServerPID: 4242, ServerStart: 1700000000, SocketPath: "/tmp/ntm-test/default"}
+	deps := defaultEnsembleStopDependencies()
+	deps.SessionExists = func(string) bool { return true }
+	deps.ObserveSession = func(_ context.Context, name string) (tmux.SessionLifetime, error) {
+		if name != session {
+			return tmux.SessionLifetime{}, fmt.Errorf("unexpected session %q", name)
+		}
+		return observed, nil
+	}
+	deps.CheckSession = func(_ context.Context, current tmux.SessionLifetime) error {
+		if current != observed {
+			return tmux.ErrSessionIdentityChanged
+		}
+		return nil
+	}
+	return deps
+}
+
 func TestGetEnsembleStopCaptureFailureLeavesSessionRunning(t *testing.T) {
 	if runIsolatedRobotTest(t) {
 		return
@@ -219,13 +246,14 @@ func TestGetEnsembleStopCaptureFailureLeavesSessionRunning(t *testing.T) {
 		t.Fatalf("SaveSession error: %v", err)
 	}
 
-	deps := defaultEnsembleStopDependencies()
-	deps.SessionExists = func(string) bool { return true }
-	deps.CaptureAndSave = func(*ensemble.EnsembleSession) ([]ensemble.CapturedOutput, error) {
+	deps := observedEnsembleStopDependencies(state.SessionName)
+	captures := 0
+	deps.CaptureAndSave = func(context.Context, *ensemble.EnsembleSession, tmux.SessionLifetime) ([]ensemble.CapturedOutput, error) {
+		captures++
 		return nil, errors.New("capture-pane failed")
 	}
 	killed := false
-	deps.KillSession = func(string) error {
+	deps.KillSession = func(context.Context, tmux.SessionLifetime) error {
 		killed = true
 		return nil
 	}
@@ -237,8 +265,8 @@ func TestGetEnsembleStopCaptureFailureLeavesSessionRunning(t *testing.T) {
 	if output.Success || output.ErrorCode != ErrCodeInternalError {
 		t.Fatalf("capture failure output = %+v, want typed failure", output.RobotResponse)
 	}
-	if killed {
-		t.Fatal("KillSession called after output capture failed")
+	if killed || captures != 1 {
+		t.Fatalf("killed=%t captures=%d, want one failed capture and no kill", killed, captures)
 	}
 	if output.Result.FinalStatus != ensemble.EnsembleActive.String() {
 		t.Fatalf("final status = %q, want active", output.Result.FinalStatus)
@@ -472,21 +500,20 @@ func TestGetEnsembleStopPaneInspectionFailureLeavesSessionRunning(t *testing.T) 
 					t.Fatal(err)
 				}
 
-				deps := defaultEnsembleStopDependencies()
-				deps.SessionExists = func(string) bool { return true }
-				deps.CaptureAndSave = func(*ensemble.EnsembleSession) ([]ensemble.CapturedOutput, error) {
+				deps := observedEnsembleStopDependencies(state.SessionName)
+				deps.CaptureAndSave = func(context.Context, *ensemble.EnsembleSession, tmux.SessionLifetime) ([]ensemble.CapturedOutput, error) {
 					return nil, nil
 				}
-				deps.GetPanes = func(string) ([]tmux.Pane, error) {
+				deps.GetPanes = func(context.Context, tmux.SessionLifetime) ([]tmux.Pane, error) {
 					return nil, errors.New("list-panes failed")
 				}
 				interrupted, slept, killed := false, false, false
-				deps.SendKeys = func(string, string, bool) error {
+				deps.SendInterrupt = func(context.Context, tmux.Pane) error {
 					interrupted = true
 					return nil
 				}
 				deps.Sleep = func(time.Duration) { slept = true }
-				deps.KillSession = func(string) error {
+				deps.KillSession = func(context.Context, tmux.SessionLifetime) error {
 					killed = true
 					return nil
 				}
@@ -540,27 +567,26 @@ func TestGetEnsembleStopFinalCaptureFailureKeepsFirstSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	deps := defaultEnsembleStopDependencies()
-	deps.SessionExists = func(string) bool { return true }
+	deps := observedEnsembleStopDependencies(state.SessionName)
 	captures := 0
-	deps.CaptureAndSave = func(*ensemble.EnsembleSession) ([]ensemble.CapturedOutput, error) {
+	deps.CaptureAndSave = func(context.Context, *ensemble.EnsembleSession, tmux.SessionLifetime) ([]ensemble.CapturedOutput, error) {
 		captures++
 		if captures > 1 {
 			return nil, errors.New("final capture failed")
 		}
 		return []ensemble.CapturedOutput{{ModeID: "deductive", PaneName: "%1", OutputPath: "/saved/first-transcript.txt"}}, nil
 	}
-	deps.GetPanes = func(string) ([]tmux.Pane, error) {
-		return []tmux.Pane{{ID: "%1"}}, nil
+	deps.GetPanes = func(context.Context, tmux.SessionLifetime) ([]tmux.Pane, error) {
+		return []tmux.Pane{{ID: "%1", Type: tmux.AgentClaude}}, nil
 	}
 	interrupts := 0
-	deps.SendKeys = func(string, string, bool) error {
+	deps.SendInterrupt = func(context.Context, tmux.Pane) error {
 		interrupts++
 		return nil
 	}
 	deps.Sleep = func(time.Duration) {}
 	killed := false
-	deps.KillSession = func(string) error {
+	deps.KillSession = func(context.Context, tmux.SessionLifetime) error {
 		killed = true
 		return nil
 	}
@@ -584,6 +610,226 @@ func TestGetEnsembleStopFinalCaptureFailureKeepsFirstSnapshot(t *testing.T) {
 	}
 	if saved.Status != ensemble.EnsembleActive {
 		t.Fatalf("saved status=%s, want active", saved.Status)
+	}
+}
+
+// TestGetEnsembleStopRefusesChangedSessionIdentity covers the robot stop's
+// reaction to a session whose identity changed: it neither waits out the
+// grace period nor records a stop, and only agent panes get interrupts.
+func TestGetEnsembleStopRefusesChangedSessionIdentity(t *testing.T) {
+	if !isIsolatedRobotTestChild() {
+		t.Parallel()
+	}
+	for _, tc := range []struct {
+		name       string
+		changedAt  string
+		wantSleeps int
+		wantKills  int
+	}{
+		{name: "after interrupts", changedAt: "check"},
+		{name: "at the queued kill", changedAt: "kill", wantSleeps: 1, wantKills: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if runIsolatedRobotTest(t) {
+				return
+			}
+			t.Setenv("HOME", t.TempDir())
+			t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+			t.Setenv("NTM_CONFIG", "")
+			ensemble.CloseDefaultStateStore()
+			t.Cleanup(ensemble.CloseDefaultStateStore)
+
+			state := &ensemble.EnsembleSession{
+				SessionName:       "changed-identity-ensemble-stop",
+				Question:          "Never stop a session that is no longer ours",
+				Status:            ensemble.EnsembleActive,
+				SynthesisStrategy: ensemble.StrategyConsensus,
+				CreatedAt:         time.Now().UTC(),
+				Assignments: []ensemble.ModeAssignment{
+					{ModeID: "deductive", PaneName: "%2", AgentType: "cc", Status: ensemble.AssignmentActive},
+				},
+			}
+			if err := ensemble.SaveSession("", state); err != nil {
+				t.Fatal(err)
+			}
+
+			deps := observedEnsembleStopDependencies(state.SessionName)
+			deps.CaptureAndSave = func(context.Context, *ensemble.EnsembleSession, tmux.SessionLifetime) ([]ensemble.CapturedOutput, error) {
+				return nil, nil
+			}
+			deps.GetPanes = func(context.Context, tmux.SessionLifetime) ([]tmux.Pane, error) {
+				return []tmux.Pane{{ID: "%1", Type: tmux.AgentUser, PID: 10}, {ID: "%2", Type: tmux.AgentClaude, PID: 20}}, nil
+			}
+			var interrupted []string
+			deps.SendInterrupt = func(_ context.Context, pane tmux.Pane) error {
+				interrupted = append(interrupted, pane.ID)
+				return nil
+			}
+			changed := fmt.Errorf("session %s: %w", state.SessionName, tmux.ErrSessionIdentityChanged)
+			if tc.changedAt == "check" {
+				deps.CheckSession = func(context.Context, tmux.SessionLifetime) error { return changed }
+			}
+			sleeps, kills := 0, 0
+			deps.Sleep = func(time.Duration) { sleeps++ }
+			deps.KillSession = func(context.Context, tmux.SessionLifetime) error {
+				kills++
+				if tc.changedAt == "kill" {
+					return changed
+				}
+				return nil
+			}
+
+			out, err := getEnsembleStop(state.SessionName, EnsembleStopOptions{}, deps)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if out.Success || out.ErrorCode != ErrCodeInternalError || !strings.Contains(out.Hint, "nothing was killed") {
+				t.Fatalf("changed identity was not reported as a refused stop: %+v", out.RobotResponse)
+			}
+			if len(interrupted) != 1 || interrupted[0] != "%2" {
+				t.Fatalf("interrupted panes %v, want only the agent pane %%2", interrupted)
+			}
+			if sleeps != tc.wantSleeps || kills != tc.wantKills {
+				t.Fatalf("sleeps=%d kills=%d, want %d and %d", sleeps, kills, tc.wantSleeps, tc.wantKills)
+			}
+			if out.Result.FinalStatus != ensemble.EnsembleActive.String() || out.Result.Stopped != 0 {
+				t.Fatalf("refused stop reported a stop: %+v", out.Result)
+			}
+			ensemble.CloseDefaultStateStore()
+			saved, err := ensemble.LoadSession(state.SessionName)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if saved.Status != ensemble.EnsembleActive || saved.Assignments[0].Status != ensemble.AssignmentActive {
+				t.Fatalf("refused stop rewrote durable state: %+v", saved)
+			}
+		})
+	}
+}
+
+// TestGetEnsembleStopKillsOnlyTheObservedSession drives the robot/REST stop
+// against a real tmux server. Unchanged, the observed session is killed
+// through the queued lifetime check. When, right before that queued kill, the
+// session is renamed and replaced, or the server restarts and the replacement
+// reuses the session ID, pane ID and name, the replacement survives and no
+// stop is recorded.
+func TestGetEnsembleStopKillsOnlyTheObservedSession(t *testing.T) {
+	if !isIsolatedRobotTestChild() {
+		t.Parallel()
+	}
+	for _, tc := range []struct {
+		name   string
+		change string
+	}{
+		{name: "unchanged"},
+		{name: "replaced at the queued kill", change: "replace"},
+		{name: "server restarted at the queued kill", change: "restart"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if runIsolatedRobotTestWithOptions(t, true) {
+				return
+			}
+			testutil.RequireTmux(t)
+			t.Setenv("HOME", t.TempDir())
+			t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+			t.Setenv("NTM_CONFIG", "")
+			ensemble.CloseDefaultStateStore()
+			t.Cleanup(ensemble.CloseDefaultStateStore)
+
+			const session = "robot-stop-fence"
+			realTmux, dir := tmux.BinaryPath(), t.TempDir()
+			run := func(args ...string) string {
+				t.Helper()
+				out, err := exec.Command(realTmux, args...).CombinedOutput()
+				if err != nil {
+					t.Fatalf("tmux %s: %v: %s", strings.Join(args, " "), err, out)
+				}
+				return strings.TrimSpace(string(out))
+			}
+			// The child's private server, restarted without a user tmux.conf
+			// so the first session is $0 with pane %0.
+			_ = exec.Command(realTmux, "kill-server").Run()
+			t.Cleanup(func() { _ = exec.Command(realTmux, "kill-server").Run() })
+			run("-f", "/dev/null", "new-session", "-d", "-s", session, "/bin/sleep", "600")
+			run("select-pane", "-t", "="+session+":", "-T", session+"__cc_1")
+			const identityFormat = "#{session_id} #{pane_id}"
+			observedIdentity := run("display-message", "-p", "-t", "="+session+":", identityFormat)
+
+			state := &ensemble.EnsembleSession{
+				SessionName:       session,
+				Question:          "Kill only the session that was observed",
+				Status:            ensemble.EnsembleActive,
+				SynthesisStrategy: ensemble.StrategyConsensus,
+				CreatedAt:         time.Now().UTC(),
+				Assignments: []ensemble.ModeAssignment{
+					{ModeID: "deductive", PaneName: session + "__cc_1", AgentType: "cc", Status: ensemble.AssignmentActive},
+				},
+			}
+			if err := ensemble.SaveSession(session, state); err != nil {
+				t.Fatal(err)
+			}
+
+			q := tmux.ShellQuote
+			bin, pidFile := q(realTmux), filepath.Join(dir, "replacement.pid")
+			hook, trigger := "set -eu\n", ""
+			switch tc.change {
+			case "replace":
+				hook += fmt.Sprintf("%s rename-session -t %s %s\n", bin, q("="+session), q(session+"-renamed"))
+			case "restart":
+				hook += fmt.Sprintf("%s kill-server\nwhile %s list-sessions >/dev/null 2>&1; do sleep 0.05; done\n", bin, bin)
+			}
+			if tc.change != "" {
+				trigger = "kill-session"
+				hook += fmt.Sprintf("%s -f /dev/null new-session -d -s %s /bin/sleep 600\n", bin, q(session))
+				hook += fmt.Sprintf("%s display-message -p -t %s '#{pane_pid}' > %s\n", bin, q("="+session+":"), q(pidFile))
+			}
+			race := testutil.NewTmuxRace(t, dir, realTmux, trigger, 1, hook)
+			oldClient := tmux.DefaultClient
+			client := tmux.NewClient("")
+			client.Binary = race.Binary
+			tmux.DefaultClient = client
+			t.Cleanup(func() { tmux.DefaultClient = oldClient })
+
+			out, err := GetEnsembleStop(session, EnsembleStopOptions{Force: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ensemble.CloseDefaultStateStore()
+			saved, err := ensemble.LoadSession(session)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sessionAlive := exec.Command(realTmux, "has-session", "-t", "="+session).Run() == nil
+			if tc.change == "" {
+				calls := race.CallLog(t)
+				if !out.Success || out.Result.Stopped != 1 || out.Result.FinalStatus != ensemble.EnsembleStopped.String() || sessionAlive || saved.Status != ensemble.EnsembleStopped {
+					t.Fatalf("unchanged session was not stopped: output=%+v alive=%t saved=%s", out, sessionAlive, saved.Status)
+				}
+				if strings.Count(calls, "kill-session") != 1 || !strings.Contains(calls, "if-shell -F -t $0 ") {
+					t.Fatalf("expected one queued kill of the observed session ID:\n%s", calls)
+				}
+				return
+			}
+			if ran, hookLog := race.HookRan(); !ran {
+				t.Fatalf("session change never ran (hook log %q):\n%s", hookLog, race.CallLog(t))
+			}
+			if out.Success || !strings.Contains(out.Hint, "nothing was killed") || out.Result.FinalStatus != ensemble.EnsembleActive.String() {
+				t.Fatalf("stop of a changed session was not refused: %+v", out)
+			}
+			wantPID, err := os.ReadFile(pidFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !sessionAlive || run("display-message", "-p", "-t", "="+session+":", "#{pane_pid}") != strings.TrimSpace(string(wantPID)) {
+				t.Fatal("replacement work under the ensemble's name was killed")
+			}
+			if tc.change == "restart" && run("display-message", "-p", "-t", "="+session+":", identityFormat) != observedIdentity {
+				t.Fatalf("restarted server did not reuse the observed identity %q", observedIdentity)
+			}
+			if saved.Status != ensemble.EnsembleActive || saved.Assignments[0].Status != ensemble.AssignmentActive {
+				t.Fatalf("refused stop rewrote durable state: %+v", saved)
+			}
+		})
 	}
 }
 

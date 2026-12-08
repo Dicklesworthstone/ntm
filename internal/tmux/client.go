@@ -25,6 +25,11 @@ var ErrCircuitOpen = errors.New("tmux circuit breaker open: too many consecutive
 // and ownership checked by a lifecycle operation. No guarded mutation ran.
 var ErrPaneIdentityChanged = errors.New("pane process identity or ownership changed")
 
+// ErrSessionIdentityChanged means a session name no longer resolves to the
+// physical session a caller observed: it was removed, renamed or replaced, or
+// its tmux server restarted. No guarded mutation ran.
+var ErrSessionIdentityChanged = errors.New("tmux session identity or server lifetime changed")
+
 // CommandErrorKind is the stable category for a tmux command failure.
 type CommandErrorKind string
 
@@ -581,8 +586,39 @@ func (c *Client) RunSilentContext(ctx context.Context, args ...string) error {
 		}
 		return c.runPaneMutationIfCurrentContext(ctx, guard.target, guard.pid, paneMutationAgent, args...)
 	}
+	if _, fenced := observedSessionLifetimeFromContext(ctx); fenced && isPaneInputCommand(args) {
+		return fmt.Errorf("pane input bound to an observed session requires a pane guard: %w", ErrPaneIdentityChanged)
+	}
 	_, err := c.RunContext(ctx, args...)
 	return err
+}
+
+type observedSessionLifetimeContextKey struct{}
+
+// WithObservedSessionLifetime binds guarded pane mutations executed with ctx
+// to the physical session they were observed in. Each guarded mutation checks
+// the session ID, name and server lifetime in tmux's command queue together
+// with its pane guard, and pane input without a pane guard is refused, so a
+// renamed, replaced or restarted session never receives it. A nested binding
+// to a different lifetime fails closed.
+func WithObservedSessionLifetime(ctx context.Context, observed SessionLifetime) context.Context {
+	if ctx == nil {
+		return nil
+	}
+	if existing, ok := observedSessionLifetimeFromContext(ctx); ok && existing != observed {
+		// The zero lifetime never renders a condition, so every guarded
+		// mutation under the conflicting binding is refused.
+		observed = SessionLifetime{}
+	}
+	return context.WithValue(ctx, observedSessionLifetimeContextKey{}, observed)
+}
+
+func observedSessionLifetimeFromContext(ctx context.Context) (SessionLifetime, bool) {
+	if ctx == nil {
+		return SessionLifetime{}, false
+	}
+	observed, ok := ctx.Value(observedSessionLifetimeContextKey{}).(SessionLifetime)
+	return observed, ok
 }
 
 type paneMutationGuardContextKey struct{}
@@ -893,6 +929,13 @@ func (c *Client) runPaneMutationWithCheckIfCurrentContext(ctx context.Context, t
 		}
 		mode = paneMutationAgent
 	}
+	sessionCondition := ""
+	if observed, fenced := observedSessionLifetimeFromContext(ctx); fenced {
+		var err error
+		if sessionCondition, err = observed.condition(); err != nil {
+			return fmt.Errorf("pane %s: %w", target, ErrSessionIdentityChanged)
+		}
+	}
 	// Adoption deliberately outranks old service tags. Observe the recorded
 	// type using the same parser as topology, then pin that exact option in
 	// the queued predicate before allowing a retained service tag. This also
@@ -960,6 +1003,12 @@ func (c *Client) runPaneMutationWithCheckIfCurrentContext(ctx context.Context, t
 			shellCondition = "#{&&:#{!=:#{pane_current_command},},#{==:" + shellCondition + ",0}}"
 		}
 		condition = "#{&&:" + condition + ",#{&&:#{==:#{pane_dead},0}," + shellCondition + "}}"
+	}
+	if sessionCondition != "" {
+		// Evaluated against the target pane's own session, so a pane whose
+		// session was renamed, replaced or recreated by a restarted server
+		// (which can reuse both the pane ID and the session ID) is refused.
+		condition = "#{&&:" + condition + "," + sessionCondition + "}"
 	}
 	quoted := make([]string, len(args))
 	for i, arg := range args {

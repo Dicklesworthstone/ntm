@@ -2207,7 +2207,7 @@ func TestRunEnsembleStop_MarksOfflineActiveStateStopped(t *testing.T) {
 	}
 
 	var buf bytes.Buffer
-	err := runEnsembleStop(&buf, state.SessionName, ensembleStopOptions{Format: "json", Yes: true})
+	err := runEnsembleStop(t.Context(), &buf, state.SessionName, ensembleStopOptions{Format: "json", Yes: true})
 	if err != nil {
 		t.Fatalf("runEnsembleStop error: %v", err)
 	}

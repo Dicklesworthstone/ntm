@@ -80,7 +80,12 @@ func (c *OutputCapture) CaptureAllContext(ctx context.Context, session *Ensemble
 	if err != nil {
 		return nil, fmt.Errorf("get panes: %w", err)
 	}
+	return c.capturePanes(ctx, session, panes)
+}
 
+// capturePanes reads each assignment from the pane whose ID or title it names
+// among panes, which the caller has already resolved.
+func (c *OutputCapture) capturePanes(ctx context.Context, session *EnsembleSession, panes []tmux.Pane) ([]CapturedOutput, error) {
 	paneIDs := make(map[string][]string, len(panes)*2)
 	for _, pane := range panes {
 		if pane.ID == "" {
@@ -179,17 +184,43 @@ func (c *OutputCapture) CaptureAllContext(ctx context.Context, session *Ensemble
 	return outputs, errors.Join(append(captureErrs, ctx.Err())...)
 }
 
-// CaptureAndSave captures every assignment and persists the outputs before
-// callers interrupt or destroy the session. Parse failures retain raw output;
-// only schema-valid outputs mark an assignment complete.
-func (c *OutputCapture) CaptureAndSave(session *EnsembleSession) ([]CapturedOutput, error) {
-	return c.CaptureAndSaveContext(context.Background(), session)
-}
+// CaptureAndSaveContext captures every assignment from the observed physical
+// session and persists the outputs before callers interrupt or destroy it.
+// Panes are listed through the session-lifetime fence, and the lifetime is
+// checked again after the last pane is read and before anything is saved, so
+// a renamed, replaced or restarted session's output is never recorded as this
+// ensemble's. Parse failures retain raw output; only schema-valid outputs
+// mark an assignment complete.
+func (c *OutputCapture) CaptureAndSaveContext(ctx context.Context, session *EnsembleSession, observed tmux.SessionLifetime) ([]CapturedOutput, error) {
+	if c == nil {
+		return nil, errors.New("output capture is nil")
+	}
+	if session == nil {
+		return nil, errors.New("ensemble session is nil")
+	}
+	if ctx == nil {
+		return nil, errors.New("output capture context is required")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if observed.Name != session.SessionName {
+		return nil, fmt.Errorf("observed session %q is not ensemble session %q", observed.Name, session.SessionName)
+	}
+	c.ensureDefaults()
 
-// CaptureAndSaveContext persists a complete capture unless the caller cancels.
-func (c *OutputCapture) CaptureAndSaveContext(ctx context.Context, session *EnsembleSession) ([]CapturedOutput, error) {
-	captured, err := c.CaptureAllContext(ctx, session)
+	panes, err := c.tmuxClient.ListSessionLifetimePanesContext(ctx, observed)
 	if err != nil {
+		return nil, fmt.Errorf("get panes: %w", err)
+	}
+	captured, err := c.capturePanes(ctx, session, panes)
+	if err != nil {
+		return captured, err
+	}
+	// Pane IDs are unique within one server lifetime, and a lifetime never
+	// recurs, so an unchanged lifetime here proves every read pane was one of
+	// the panes listed above.
+	if err := c.tmuxClient.CheckSessionLifetimeContext(ctx, observed); err != nil {
 		return captured, err
 	}
 	if err := ctx.Err(); err != nil {

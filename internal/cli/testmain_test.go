@@ -286,6 +286,9 @@ func TestMain(m *testing.M) {
 	if os.Getenv("NTM_PI_PANE_FIXTURE") == "1" && filepath.Base(os.Args[0]) == "pi" {
 		os.Exit(runPiPaneFixture())
 	}
+	if len(os.Args) == 4 && os.Args[1] == ensembleStopPaneFixtureArg {
+		os.Exit(runEnsembleStopPaneFixture(os.Args[2], os.Args[3]))
+	}
 	// Under `go test -race`, LLVM TSAN defaults to atexit_sleep_ms=1000, causing
 	// every re-exec'd CLI helper subprocess to sleep 1s inside os.Exit. Disable
 	// only the artificial teardown sleep for child helpers while keeping full

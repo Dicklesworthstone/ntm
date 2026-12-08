@@ -4301,18 +4301,6 @@ func SendInterruptForPaneContext(ctx context.Context, pane Pane) error {
 	return DefaultClient.SendInterruptForPaneContext(ctx, pane)
 }
 
-// SendInterruptForAgent interrupts an in-flight turn with the agent type's own
-// interrupt key (see InterruptKeyForAgent).
-func (c *Client) SendInterruptForAgent(target string, agentType AgentType) error {
-	return c.SendInterruptForAgentContext(context.Background(), target, agentType)
-}
-
-// SendInterruptForAgent interrupts a pane with its agent type's interrupt key
-// (default client).
-func SendInterruptForAgent(target string, agentType AgentType) error {
-	return DefaultClient.SendInterruptForAgent(target, agentType)
-}
-
 // ompExitInterruptSettle is the pause after the exit choreography's Escape so
 // an interrupted turn has unwound before the draft is cleared.
 const ompExitInterruptSettle = 500 * time.Millisecond
@@ -4434,6 +4422,173 @@ func (c *Client) KillSession(session string) error {
 // KillSession kills a tmux session (default client)
 func KillSession(session string) error {
 	return DefaultClient.KillSession(session)
+}
+
+// SessionLifetime is one physical tmux session as a caller observed it. tmux
+// never reuses a session ID within one server process, so the ID is bound to
+// that server's PID, start time and socket. A rename, a same-name replacement,
+// or a restarted server on the same socket each yield a different lifetime,
+// even when the name, the session ID and the whole-second creation time match.
+type SessionLifetime struct {
+	Name        string
+	ID          string // tmux session ID, such as "$12"
+	ServerPID   int
+	ServerStart int64 // server #{start_time}, Unix seconds
+	SocketPath  string
+}
+
+const sessionLifetimeFormat = "#{session_id}" + FieldSeparator + "#{pid}" + FieldSeparator + "#{start_time}" + FieldSeparator + "#{socket_path}"
+
+// formatLiteralEscaper escapes the characters tmux format expansion treats as
+// syntax, so the literal expands back to exactly the value that was read.
+var formatLiteralEscaper = strings.NewReplacer("#", "##", ",", "#,", "}", "#}")
+
+// condition renders the lifetime as a tmux format that is true only when it is
+// evaluated against this physical session or one of its panes.
+func (l SessionLifetime) condition() (string, error) {
+	if ValidateSessionName(l.Name) != nil {
+		return "", errors.New("session lifetime has no valid name")
+	}
+	if len(l.ID) < 2 || len(l.ID) > 21 || l.ID[0] != '$' || strings.Trim(l.ID[1:], "0123456789") != "" {
+		return "", errors.New("session lifetime has no valid session ID")
+	}
+	if l.ServerPID <= 0 || l.ServerStart <= 0 || l.SocketPath == "" {
+		return "", errors.New("session lifetime has no server identity")
+	}
+	for _, r := range l.SocketPath {
+		if unicode.IsControl(r) {
+			return "", errors.New("session lifetime socket cannot be compared safely")
+		}
+	}
+	return "#{&&:#{==:#{session_id}," + l.ID + "}," +
+		"#{&&:#{==:#{session_name}," + l.Name + "}," +
+		"#{&&:#{==:#{pid}," + strconv.Itoa(l.ServerPID) + "}," +
+		"#{&&:#{==:#{start_time}," + strconv.FormatInt(l.ServerStart, 10) + "}," +
+		"#{==:#{socket_path}," + formatLiteralEscaper.Replace(l.SocketPath) + "}}}}}", nil
+}
+
+// ObserveSessionLifetimeContext records the physical session that name
+// resolves to now. Destructive callers pass it to the guarded operations
+// below so later reads and mutations can reach only that session.
+func (c *Client) ObserveSessionLifetimeContext(ctx context.Context, name string) (SessionLifetime, error) {
+	if ctx == nil {
+		return SessionLifetime{}, errors.New("session observation requires a context")
+	}
+	if err := ValidateSessionName(name); err != nil {
+		return SessionLifetime{}, fmt.Errorf("cannot fence session %q: %w", name, err)
+	}
+	out, err := c.RunContext(ctx, "display-message", "-p", "-t", SessionPaneTarget(name), sessionLifetimeFormat)
+	if err != nil {
+		return SessionLifetime{}, err
+	}
+	observed := SessionLifetime{Name: name}
+	// Only the socket path can contain the separator; it is the last field.
+	if fields := strings.SplitN(out, FieldSeparator, 4); len(fields) == 4 {
+		observed.ID, observed.SocketPath = fields[0], fields[3]
+		observed.ServerPID, _ = strconv.Atoi(fields[1])
+		observed.ServerStart, _ = strconv.ParseInt(fields[2], 10, 64)
+	}
+	if _, err := observed.condition(); err != nil {
+		return SessionLifetime{}, fmt.Errorf("session %q identity is unreadable: %w", name, err)
+	}
+	return observed, nil
+}
+
+// CheckSessionLifetimeContext returns ErrSessionIdentityChanged unless the
+// observed name still resolves to the observed physical session.
+func (c *Client) CheckSessionLifetimeContext(ctx context.Context, observed SessionLifetime) error {
+	current, err := c.ObserveSessionLifetimeContext(ctx, observed.Name)
+	if err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		switch ClassifyCommandError(err).Kind {
+		case CommandErrorSessionNotFound, CommandErrorPaneNotFound, CommandErrorNoServer:
+			return fmt.Errorf("session %s: %w", observed.Name, ErrSessionIdentityChanged)
+		}
+		return err
+	}
+	if current != observed {
+		return fmt.Errorf("session %s: %w", observed.Name, ErrSessionIdentityChanged)
+	}
+	return nil
+}
+
+// ListSessionLifetimePanesContext lists the panes of the observed physical
+// session. tmux evaluates the lifetime for every row as it lists, so a
+// renamed, replaced or restarted session yields ErrSessionIdentityChanged
+// rather than the panes of whatever now holds the name or the session ID.
+func (c *Client) ListSessionLifetimePanesContext(ctx context.Context, observed SessionLifetime) ([]Pane, error) {
+	if ctx == nil {
+		return nil, errors.New("session pane listing requires a context")
+	}
+	condition, err := observed.condition()
+	if err != nil {
+		return nil, fmt.Errorf("session %s: %w", observed.Name, ErrSessionIdentityChanged)
+	}
+	out, err := c.RunContext(ctx, "list-panes", "-s", "-t", observed.ID, "-F", "#{?"+condition+","+paneInventoryFormat+",}")
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		switch ClassifyCommandError(err).Kind {
+		case CommandErrorSessionNotFound, CommandErrorPaneNotFound, CommandErrorNoServer:
+			return nil, fmt.Errorf("session %s: %w", observed.Name, ErrSessionIdentityChanged)
+		}
+		return nil, err
+	}
+	var panes []Pane
+	for lineNumber, line := range strings.Split(out, "\n") {
+		if line == "" {
+			continue
+		}
+		pane, err := parsePaneLineOnHost(line, FieldSeparator, c.Remote == "")
+		if err != nil {
+			return nil, fmt.Errorf("parse pane %d from session %q: %w", lineNumber+1, observed.Name, err)
+		}
+		panes = append(panes, *pane)
+	}
+	if len(panes) == 0 {
+		// A live session always has a pane: no matching row means the ID now
+		// names a renamed session or one from another server lifetime.
+		return nil, fmt.Errorf("session %s: %w", observed.Name, ErrSessionIdentityChanged)
+	}
+	return panes, nil
+}
+
+// KillSessionIfCurrentContext kills only the observed physical session. The
+// lifetime check and kill-session share tmux's command queue, so a session
+// that was renamed, replaced under the same name, or recreated by a restarted
+// server on the same socket is never killed.
+func (c *Client) KillSessionIfCurrentContext(ctx context.Context, observed SessionLifetime) error {
+	if ctx == nil {
+		return errors.New("guarded session kill requires a context")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	condition, err := observed.condition()
+	if err != nil {
+		return fmt.Errorf("session %s: %w", observed.Name, ErrSessionIdentityChanged)
+	}
+	// if-shell resolves a missing target to no session, which fails the
+	// condition, so a vanished session takes the refusal branch.
+	out, err := c.RunContext(ctx, "if-shell", "-F", "-t", observed.ID, condition,
+		"kill-session -t "+ShellQuote(observed.ID), "display-message -p ntm_session_identity_changed")
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		switch ClassifyCommandError(err).Kind {
+		case CommandErrorSessionNotFound, CommandErrorPaneNotFound, CommandErrorNoServer:
+			return fmt.Errorf("session %s: %w", observed.Name, ErrSessionIdentityChanged)
+		}
+		return fmt.Errorf("kill session %s: %w", observed.Name, err)
+	}
+	if out != "" {
+		return fmt.Errorf("session %s: %w", observed.Name, ErrSessionIdentityChanged)
+	}
+	return nil
 }
 
 // KillPane kills a tmux pane

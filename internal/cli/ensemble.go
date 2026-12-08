@@ -286,7 +286,7 @@ Flags:
 				return nil
 			}
 			res.ExplainIfInferredForOutput(os.Stderr, machineJSON)
-			return runEnsembleStop(cmd.OutOrStdout(), res.Session, opts)
+			return runEnsembleStop(cmd.Context(), cmd.OutOrStdout(), res.Session, opts)
 		},
 	}
 
@@ -299,7 +299,14 @@ Flags:
 	return cmd
 }
 
-func runEnsembleStop(w io.Writer, session string, opts ensembleStopOptions) error {
+// ensembleStopGracePeriod is how long interrupted agents get to flush their
+// final output before it is captured and the session is killed.
+var ensembleStopGracePeriod = 5 * time.Second
+
+func runEnsembleStop(ctx context.Context, w io.Writer, session string, opts ensembleStopOptions) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	format := strings.ToLower(strings.TrimSpace(opts.Format))
 	if format == "" {
 		format = "text"
@@ -376,73 +383,102 @@ func runEnsembleStop(w io.Writer, session string, opts ensembleStopOptions) erro
 		}
 	}
 
-	var captured int
-	var savedOutputPaths []string
+	// Every later read and mutation is bound to the physical session observed
+	// here rather than to its name: during the grace period the session can be
+	// renamed away, and another session (possibly on a restarted server, with
+	// the same session ID) can take the name.
+	client := tmux.DefaultClient
+	observed, err := client.ObserveSessionLifetimeContext(ctx, session)
+	if err != nil {
+		return fmt.Errorf("observe ensemble session %q before stopping: %w", session, err)
+	}
+	ctx = tmux.WithObservedSessionLifetime(ctx, observed)
+
+	// A failed stop leaves the durable status as it was; outputs saved before
+	// the failure stay recorded.
+	progress := ensembleStopOutput{Session: session, FinalStatus: state.Status.String()}
+	capture := ensemble.NewOutputCapture(client)
+	saveOutputs := func() error {
+		capturedOutputs, err := capture.CaptureAndSaveContext(ctx, state, observed)
+		if err != nil {
+			return err
+		}
+		progress.Captured = len(capturedOutputs)
+		for _, capturedOutput := range capturedOutputs {
+			progress.SavedOutputPaths = append(progress.SavedOutputPaths, capturedOutput.OutputPath)
+		}
+		return nil
+	}
 
 	// Capture is a precondition for a destructive stop. Otherwise a failed
 	// snapshot would silently destroy the only remaining partial output.
 	if !opts.NoCollect {
-		capture := ensemble.NewOutputCapture(tmux.DefaultClient)
-		capturedOutputs, err := capture.CaptureAndSave(state)
-		if err != nil {
+		if err := saveOutputs(); err != nil {
 			return fmt.Errorf("capture partial ensemble outputs before stopping %q: %w", session, err)
-		}
-		captured = len(capturedOutputs)
-		for _, capturedOutput := range capturedOutputs {
-			savedOutputPaths = append(savedOutputPaths, capturedOutput.OutputPath)
 		}
 		slog.Default().Info("captured partial outputs",
 			"session", session,
-			"count", captured,
+			"count", progress.Captured,
 		)
 	}
 
 	// A failed pane query is not evidence of zero panes. Do not send
 	// interrupts or kill a session when its targets cannot be observed.
-	panes, err := tmux.GetPanes(session)
+	panes, err := client.ListSessionLifetimePanesContext(ctx, observed)
 	if err != nil {
-		return fmt.Errorf("inspect ensemble panes before stopping %q: %w", session, err)
+		return failEnsembleStop(w, progress, format, opts.Quiet,
+			fmt.Errorf("inspect ensemble panes before stopping %q: %w", session, err))
 	}
 
 	stoppedCount := 0
 	var stopErrors []error
 
-	// Graceful shutdown: send each pane its agent's interrupt key
-	if !opts.Force && len(panes) > 0 {
+	// Graceful shutdown: send each agent its interrupt key
+	if !opts.Force {
 		for _, pane := range panes {
-			// Press the interrupt KEY (Ctrl+C; Escape for omp). SendKeys is
-			// literal and would type the characters "C-c" instead.
-			if err := tmux.SendInterruptForAgent(pane.ID, pane.Type); err != nil {
+			// Only agents have a turn to interrupt and output to flush. The
+			// session binding refuses unguarded input, so other panes are
+			// left to the kill.
+			if !pane.Type.Canonical().IsRegisteredAgent() {
+				continue
+			}
+			// The interrupt KEY (Ctrl+C; Escape for omp) reaches the pane only
+			// if its process, agent identity and session lifetime are all still
+			// the observed ones, checked in tmux's command queue.
+			if err := client.SendInterruptForPaneContext(ctx, pane); err != nil {
 				slog.Default().Warn("failed to send interrupt to pane",
 					"pane", pane.ID,
 					"error", err,
 				)
 			}
 		}
+		// Do not wait out the grace period for a session that is gone.
+		if err := client.CheckSessionLifetimeContext(ctx, observed); err != nil {
+			return failEnsembleStop(w, progress, format, opts.Quiet,
+				fmt.Errorf("ensemble session %q changed after interrupts: %w", session, err))
+		}
 
 		// Wait for graceful shutdown
-		time.Sleep(5 * time.Second)
+		time.Sleep(ensembleStopGracePeriod)
 
 		if !opts.NoCollect {
-			capture := ensemble.NewOutputCapture(tmux.DefaultClient)
-			capturedOutputs, err := capture.CaptureAndSave(state)
-			if err != nil {
-				return fmt.Errorf("save final ensemble outputs before stopping %q: %w", session, err)
-			}
-			captured = len(capturedOutputs)
-			for _, capturedOutput := range capturedOutputs {
-				savedOutputPaths = append(savedOutputPaths, capturedOutput.OutputPath)
+			if err := saveOutputs(); err != nil {
+				return failEnsembleStop(w, progress, format, opts.Quiet,
+					fmt.Errorf("save final ensemble outputs before stopping %q: %w", session, err))
 			}
 		}
 	}
 
 	// Kill must succeed before the durable state can say "stopped".
-	// A failed kill leaves the original status for retry/reconciliation.
-	if err := tmux.KillSession(session); err != nil {
-		return fmt.Errorf("kill ensemble session %q: %w", session, err)
+	// A failed or refused kill leaves the original status for retry or
+	// reconciliation.
+	if err := client.KillSessionIfCurrentContext(ctx, observed); err != nil {
+		return failEnsembleStop(w, progress, format, opts.Quiet,
+			fmt.Errorf("kill ensemble session %q: %w", session, err))
 	}
 	stoppedCount = len(panes)
-	slog.Default().Info("killed session", "session", session, "panes", stoppedCount)
+	captured, savedOutputPaths := progress.Captured, progress.SavedOutputPaths
+	slog.Default().Info("killed session", "session", session, "session_id", observed.ID, "panes", stoppedCount)
 
 	// Stopped agents cannot finish pending work. Preserve valid completed
 	// outputs, and make unfinished assignments explicit for recovery.
@@ -543,6 +579,23 @@ func renderEnsembleStopOutput(w io.Writer, payload ensembleStopOutput, format st
 	default:
 		return fmt.Errorf("invalid format %q (expected text, json, yaml)", format)
 	}
+}
+
+// failEnsembleStop reports a stop that did not terminate the observed
+// session. Durable state keeps its prior status. JSON callers receive the
+// paths of outputs saved before the failure; other formats name them in the
+// returned error.
+func failEnsembleStop(w io.Writer, progress ensembleStopOutput, format string, quiet bool, cause error) error {
+	if format != "json" {
+		if len(progress.SavedOutputPaths) > 0 {
+			return fmt.Errorf("%w (saved outputs kept: %s)", cause, strings.Join(progress.SavedOutputPaths, ", "))
+		}
+		return cause
+	}
+	progress.GeneratedAt = output.Timestamp()
+	progress.Success = false
+	progress.Error = cause.Error()
+	return renderEnsembleStopFailureOutput(w, progress, format, quiet, cause)
 }
 
 func renderEnsembleStopFailureOutput(w io.Writer, payload ensembleStopOutput, format string, quiet bool, cause error) error {

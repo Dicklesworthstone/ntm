@@ -1316,12 +1316,18 @@ func TestEnsembleStopHTTPSavesRecoverableOutputsBeforeKill(t *testing.T) {
 			t.Setenv("NTM_STOP_KILLED", killedPath)
 			t.Setenv("NTM_STOP_CAPTURE_A", captureA)
 			t.Setenv("NTM_STOP_CAPTURE_B", captureB)
+			// Output preservation only: the session identity never changes
+			// here, so the queued kill's identity check (if-shell) always
+			// passes. Real-tmux identity changes are covered by
+			// TestEnsembleStopFencesTheObservedSessionLifetime (internal/cli).
 			script := `#!/bin/sh
 printf '%s\n' "$*" >> "$NTM_STOP_LOG"
 case "$1" in
   -V) echo 'tmux 3.5a' ;;
   has-session) if [ -e "$NTM_STOP_KILLED" ]; then exit 1; fi ;;
   list-sessions) echo 'durable-ensemble-stop' ;;
+  display-message) printf '%s\n' '$3_NTM_SEP_4242_NTM_SEP_1700000000_NTM_SEP_/tmp/ntm-fake-tmux/default' ;;
+  if-shell) touch "$NTM_STOP_KILLED" ;;
   list-panes)
     printf '%s\n' '%1_NTM_SEP_0_NTM_SEP_durable-ensemble-stop__cc_1_NTM_SEP_claude_NTM_SEP_80_NTM_SEP_24_NTM_SEP_1_NTM_SEP_0_NTM_SEP_0_NTM_SEP_cc_NTM_SEP__NTM_SEP__NTM_SEP_0'
     printf '%s\n' '%2_NTM_SEP_1_NTM_SEP_durable-ensemble-stop__cod_1_NTM_SEP_codex_NTM_SEP_80_NTM_SEP_24_NTM_SEP_0_NTM_SEP_0_NTM_SEP_0_NTM_SEP_cod_NTM_SEP__NTM_SEP__NTM_SEP_0'

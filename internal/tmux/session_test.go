@@ -3920,3 +3920,121 @@ func TestZoomPaneByIDValidatesAndTargetsPhysicalPane(t *testing.T) {
 		t.Fatalf("tmux invocations =\n%s\nwant:\n%s", string(got), want)
 	}
 }
+
+func TestObservedSessionLifetimeFailsClosedBeforeContactingTmux(t *testing.T) {
+	t.Parallel()
+	// Any tmux invocation would fail as an unavailable binary instead of the
+	// sentinel errors asserted below.
+	client := NewClient("")
+	client.Binary = filepath.Join(t.TempDir(), "missing-tmux")
+	observed := SessionLifetime{Name: "ens", ID: "$3", ServerPID: 10, ServerStart: 20, SocketPath: "/tmp/ntm/default"}
+	ctx := WithObservedSessionLifetime(t.Context(), observed)
+
+	if err := client.SendKeyNameContext(ctx, "%1", "C-c"); !errors.Is(err, ErrPaneIdentityChanged) {
+		t.Fatalf("unguarded pane input bound to a session = %v, want ErrPaneIdentityChanged", err)
+	}
+	other := observed
+	other.ID = "$4"
+	conflicted, err := WithPaneMutationGuard(WithObservedSessionLifetime(ctx, other), "%1", 99)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.SendInterruptForAgentContext(conflicted, "%1", AgentClaude); !errors.Is(err, ErrSessionIdentityChanged) {
+		t.Fatalf("conflicting nested session binding = %v, want ErrSessionIdentityChanged", err)
+	}
+	for _, bad := range []SessionLifetime{
+		{},
+		{Name: "ens.bad", ID: "$3", ServerPID: 10, ServerStart: 20, SocketPath: "/tmp/s"},
+		{Name: "ens", ID: "3", ServerPID: 10, ServerStart: 20, SocketPath: "/tmp/s"},
+		{Name: "ens", ID: "$3;kill-server", ServerPID: 10, ServerStart: 20, SocketPath: "/tmp/s"},
+		{Name: "ens", ID: "$3", ServerStart: 20, SocketPath: "/tmp/s"},
+		{Name: "ens", ID: "$3", ServerPID: 10, SocketPath: "/tmp/s"},
+		{Name: "ens", ID: "$3", ServerPID: 10, ServerStart: 20},
+		{Name: "ens", ID: "$3", ServerPID: 10, ServerStart: 20, SocketPath: "/tmp/s\n#{pid}"},
+	} {
+		if _, err := client.ListSessionLifetimePanesContext(t.Context(), bad); !errors.Is(err, ErrSessionIdentityChanged) {
+			t.Fatalf("listing with unfenceable lifetime %+v = %v", bad, err)
+		}
+		if err := client.KillSessionIfCurrentContext(t.Context(), bad); !errors.Is(err, ErrSessionIdentityChanged) {
+			t.Fatalf("kill with unfenceable lifetime %+v = %v", bad, err)
+		}
+	}
+}
+
+// TestSessionLifetimeFenceOnRealServer observes a session through a socket
+// whose path contains tmux format syntax, then checks that only the exact
+// observed lifetime can list or kill it.
+func TestSessionLifetimeFenceOnRealServer(t *testing.T) {
+	t.Parallel()
+	realTmux := findInstalledTmuxBinaryPath()
+	if realTmux == "" {
+		t.Skip("tmux not installed")
+	}
+	root, err := os.MkdirTemp(tmuxTestTempBase(), "ntm-fence-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	socketDir := filepath.Join(root, "a,b}c#d")
+	if err := os.Mkdir(socketDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	shim := filepath.Join(root, "tmux")
+	script := "#!/bin/sh\nexec " + ShellQuote(realTmux) + " -S " + ShellQuote(filepath.Join(socketDir, "s")) + " -f /dev/null \"$@\"\n"
+	if err := os.WriteFile(shim, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	client := NewClient("")
+	client.Binary = shim
+	t.Cleanup(func() {
+		_ = exec.Command(shim, "kill-server").Run()
+		_ = os.RemoveAll(root)
+	})
+	const session = "fence-socket"
+	if err := client.RunSilent("new-session", "-d", "-s", session, "/bin/sleep", "600"); err != nil {
+		t.Fatal(err)
+	}
+
+	observed, err := client.ObserveSessionLifetimeContext(t.Context(), session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if observed.Name != session || !strings.HasPrefix(observed.ID, "$") || observed.ServerPID <= 0 || observed.ServerStart <= 0 || !strings.Contains(observed.SocketPath, "a,b}c#d") {
+		t.Fatalf("observed lifetime = %+v", observed)
+	}
+	if err := client.CheckSessionLifetimeContext(t.Context(), observed); err != nil {
+		t.Fatalf("unchanged lifetime check = %v", err)
+	}
+	panes, err := client.ListSessionLifetimePanesContext(t.Context(), observed)
+	if err != nil || len(panes) != 1 {
+		t.Fatalf("fenced listing = %+v, %v", panes, err)
+	}
+
+	// Each field of the lifetime is load-bearing on its own.
+	for _, stale := range []SessionLifetime{
+		{Name: "fence-other", ID: observed.ID, ServerPID: observed.ServerPID, ServerStart: observed.ServerStart, SocketPath: observed.SocketPath},
+		{Name: session, ID: "$999", ServerPID: observed.ServerPID, ServerStart: observed.ServerStart, SocketPath: observed.SocketPath},
+		{Name: session, ID: observed.ID, ServerPID: observed.ServerPID + 1, ServerStart: observed.ServerStart, SocketPath: observed.SocketPath},
+		{Name: session, ID: observed.ID, ServerPID: observed.ServerPID, ServerStart: observed.ServerStart - 1, SocketPath: observed.SocketPath},
+		{Name: session, ID: observed.ID, ServerPID: observed.ServerPID, ServerStart: observed.ServerStart, SocketPath: observed.SocketPath + "x"},
+	} {
+		if _, err := client.ListSessionLifetimePanesContext(t.Context(), stale); !errors.Is(err, ErrSessionIdentityChanged) {
+			t.Fatalf("listing with stale lifetime %+v = %v", stale, err)
+		}
+		if err := client.KillSessionIfCurrentContext(t.Context(), stale); !errors.Is(err, ErrSessionIdentityChanged) {
+			t.Fatalf("kill with stale lifetime %+v = %v", stale, err)
+		}
+		if !client.SessionExists(session) {
+			t.Fatalf("stale lifetime %+v killed the session", stale)
+		}
+	}
+
+	if err := client.KillSessionIfCurrentContext(t.Context(), observed); err != nil {
+		t.Fatalf("kill with the observed lifetime = %v", err)
+	}
+	if client.SessionExists(session) {
+		t.Fatal("observed session survived its guarded kill")
+	}
+	if err := client.KillSessionIfCurrentContext(t.Context(), observed); !errors.Is(err, ErrSessionIdentityChanged) {
+		t.Fatalf("second kill of a vanished session = %v, want ErrSessionIdentityChanged", err)
+	}
+}

@@ -3,8 +3,13 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
+	"io/fs"
 	"os"
+	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -13,6 +18,7 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/ensemble"
 	"github.com/Dicklesworthstone/ntm/internal/output"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
+	"github.com/Dicklesworthstone/ntm/tests/testutil"
 )
 
 func TestEnsembleStopOutput_JSON(t *testing.T) {
@@ -161,111 +167,433 @@ func TestNewEnsembleStopCmd(t *testing.T) {
 	t.Logf("TEST: %s - assertion: command created with correct flags", t.Name())
 }
 
+// ensembleStopPaneFixtureArg makes the cli test binary stand in for an
+// ensemble agent inside a real tmux pane (dispatched from TestMain).
+const ensembleStopPaneFixtureArg = "__ensemble_stop_pane_fixture"
+
+const (
+	ensembleStopOriginalWork    = "ORIGINAL-ENSEMBLE-WORK"
+	ensembleStopReplacementWork = "REPLACEMENT-WORK"
+)
+
+// runEnsembleStopPaneFixture is a real non-shell foreground process, so tmux
+// and NTM's agent guards see a live agent (on macOS a #!/bin/sh fake is
+// reported as its interpreter). It prints its transcript, survives its
+// interrupt key as agent CLIs do, and appends one line per SIGINT to logPath
+// so a test can tell exactly which panes received control keys.
+func runEnsembleStopPaneFixture(logPath, transcript string) int {
+	interrupts := make(chan os.Signal, 8)
+	signal.Notify(interrupts, os.Interrupt)
+	fmt.Printf("%s\n❯ \n", transcript)
+	for range interrupts {
+		f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			return 1
+		}
+		_, writeErr := f.WriteString("SIGINT\n")
+		if closeErr := f.Close(); writeErr != nil || closeErr != nil {
+			return 1
+		}
+		fmt.Printf("INTERRUPTED %s\n❯ \n", transcript)
+	}
+	return 0
+}
+
+// liveEnsembleStop runs `ntm ensemble stop` against a real tmux server (the
+// isolated child's private one) whose sessions run the pane fixture.
+type liveEnsembleStop struct {
+	session  string
+	realTmux string
+	exe      string
+	dir      string
+	race     testutil.TmuxRace
+}
+
+func newLiveEnsembleStop(t *testing.T, session string) *liveEnsembleStop {
+	t.Helper()
+	testutil.RequireTmux(t)
+	isolateSessionAgentStorageWithStateDB(t)
+	ensemble.CloseDefaultStateStore()
+	t.Cleanup(ensemble.CloseDefaultStateStore)
+	oldJSON, oldGrace, oldClient := jsonOutput, ensembleStopGracePeriod, tmux.DefaultClient
+	jsonOutput, ensembleStopGracePeriod = false, 300*time.Millisecond
+	t.Cleanup(func() { jsonOutput, ensembleStopGracePeriod, tmux.DefaultClient = oldJSON, oldGrace, oldClient })
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := &liveEnsembleStop{session: session, realTmux: tmux.BinaryPath(), exe: exe, dir: t.TempDir()}
+	// The child's private server is restarted without any user tmux.conf, so
+	// the first session gets session ID $0 and pane ID %0 deterministically.
+	_ = exec.Command(e.realTmux, "kill-server").Run()
+	t.Cleanup(func() { _ = exec.Command(e.realTmux, "kill-session", "-t", "="+session).Run() })
+	return e
+}
+
+// tmux runs the real tmux binary, bypassing NTM and the race passthrough.
+func (e *liveEnsembleStop) tmux(t *testing.T, args ...string) string {
+	t.Helper()
+	out, err := exec.Command(e.realTmux, args...).CombinedOutput()
+	if err != nil {
+		t.Fatalf("tmux %s: %v: %s", strings.Join(args, " "), err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func (e *liveEnsembleStop) exists(session string) bool {
+	return exec.Command(e.realTmux, "has-session", "-t", "="+session).Run() == nil
+}
+
+func (e *liveEnsembleStop) panePID(t *testing.T, session string) string {
+	t.Helper()
+	return e.tmux(t, "display-message", "-p", "-t", "="+session+":", "#{pane_pid}")
+}
+
+// startAgent creates session with one agent pane titled and tagged like an
+// NTM ensemble pane, and waits until the fixture handles interrupts.
+func (e *liveEnsembleStop) startAgent(t *testing.T, session, interruptLog, transcript string) {
+	t.Helper()
+	e.tmux(t, "-f", "/dev/null", "new-session", "-d", "-s", session, "-x", "160", "-y", "50", e.exe, ensembleStopPaneFixtureArg, interruptLog, transcript)
+	if session != e.session {
+		t.Cleanup(func() { _ = exec.Command(e.realTmux, "kill-session", "-t", "="+session).Run() })
+	}
+	e.tmux(t, "select-pane", "-t", "="+session+":", "-T", session+"__cc_1")
+	e.tmux(t, "set-option", "-p", "-t", "="+session+":", tmux.PaneAgentTypeOption, "cc")
+	deadline := time.Now().Add(10 * time.Second)
+	for !strings.Contains(e.tmux(t, "capture-pane", "-p", "-t", "="+session+":"), transcript) {
+		if time.Now().After(deadline) {
+			t.Fatalf("pane fixture in %s did not start", session)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func (e *liveEnsembleStop) seedState(t *testing.T, status ensemble.EnsembleStatus) {
+	t.Helper()
+	now := time.Now().UTC()
+	state := &ensemble.EnsembleSession{
+		SessionName:       e.session,
+		Question:          "Keep partial work after a stopped or interrupted run",
+		Status:            status,
+		SynthesisStrategy: ensemble.StrategyConsensus,
+		CreatedAt:         now,
+		Assignments: []ensemble.ModeAssignment{
+			{ModeID: "deductive", PaneName: e.session + "__cc_1", AgentType: "cc", Status: ensemble.AssignmentActive, AssignedAt: now},
+		},
+	}
+	if err := ensemble.SaveSession(e.session, state); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (e *liveEnsembleStop) loadState(t *testing.T) *ensemble.EnsembleSession {
+	t.Helper()
+	ensemble.CloseDefaultStateStore()
+	saved, err := ensemble.LoadSession(e.session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return saved
+}
+
+// raceAt routes NTM's tmux client through testutil.NewTmuxRace, which runs
+// hook immediately before the nth command whose argv contains trigger.
+func (e *liveEnsembleStop) raceAt(t *testing.T, trigger string, nth int, hook string) {
+	t.Helper()
+	e.race = testutil.NewTmuxRace(t, e.dir, e.realTmux, trigger, nth, hook)
+	client := tmux.NewClient("")
+	client.Binary = e.race.Binary
+	tmux.DefaultClient = client
+}
+
+// replaceHook moves the observed session out of the way, either by renaming
+// it or by restarting the tmux server on the same socket (where the new
+// session reuses the session ID and pane ID), then starts unrelated work under
+// the same name, titled like the ensemble's pane so a name-based capture would
+// attribute it. The replacement's pane PID is written to pidFile.
+func (e *liveEnsembleStop) replaceHook(restartServer bool, interruptLog, pidFile string) string {
+	q := tmux.ShellQuote
+	bin, target := q(e.realTmux), q("="+e.session+":")
+	var b strings.Builder
+	b.WriteString("set -eu\n")
+	if restartServer {
+		fmt.Fprintf(&b, "%s kill-server\nwhile %s list-sessions >/dev/null 2>&1; do sleep 0.05; done\n", bin, bin)
+	} else {
+		fmt.Fprintf(&b, "%s rename-session -t %s %s\n", bin, q("="+e.session), q(e.session+"-renamed"))
+	}
+	fmt.Fprintf(&b, "%s -f /dev/null new-session -d -s %s -x 160 -y 50 %s %s %s %s\n",
+		bin, q(e.session), q(e.exe), q(ensembleStopPaneFixtureArg), q(interruptLog), q(ensembleStopReplacementWork))
+	fmt.Fprintf(&b, "%s select-pane -t %s -T %s\n", bin, target, q(e.session+"__cc_1"))
+	fmt.Fprintf(&b, "%s set-option -p -t %s %s cc\n", bin, target, tmux.PaneAgentTypeOption)
+	fmt.Fprintf(&b, "i=0\nuntil %s capture-pane -p -t %s | grep -q %s; do\n  i=$((i+1)); [ \"$i\" -lt 200 ] || exit 1; sleep 0.05\ndone\n",
+		bin, target, q(ensembleStopReplacementWork))
+	fmt.Fprintf(&b, "%s display-message -p -t %s '#{pane_pid}' > %s\n", bin, target, q(pidFile))
+	return b.String()
+}
+
+func (e *liveEnsembleStop) renameHook() string {
+	q := tmux.ShellQuote
+	return fmt.Sprintf("set -eu\n%s rename-session -t %s %s\n", q(e.realTmux), q("="+e.session), q(e.session+"-renamed"))
+}
+
+func (e *liveEnsembleStop) stop(t *testing.T, args ...string) (ensembleStopOutput, error) {
+	t.Helper()
+	var buf bytes.Buffer
+	cmd := newEnsembleStopCmd()
+	// As under the real root command, stdout carries only the JSON envelope.
+	cmd.SilenceUsage, cmd.SilenceErrors = true, true
+	cmd.SetOut(&buf)
+	cmd.SetErr(io.Discard)
+	cmd.SetArgs(append([]string{e.session, "--format=json"}, args...))
+	err := cmd.ExecuteContext(t.Context())
+	var out ensembleStopOutput
+	if buf.Len() > 0 {
+		if decodeErr := json.Unmarshal(buf.Bytes(), &out); decodeErr != nil {
+			t.Fatalf("decode stop output: %v\n%s", decodeErr, buf.String())
+		}
+	}
+	return out, err
+}
+
+func interruptCount(t *testing.T, log string) int {
+	t.Helper()
+	data, err := os.ReadFile(log)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.Count(string(data), "SIGINT\n")
+}
+
+// savedEnsembleOutputs returns every transcript stop persisted for session.
+func savedEnsembleOutputs(t *testing.T, session string) map[string]string {
+	t.Helper()
+	root := filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "ntm", "ensemble-outputs", session)
+	files := map[string]string{}
+	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return err
+		}
+		data, readErr := os.ReadFile(path)
+		files[path] = string(data)
+		return readErr
+	})
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	return files
+}
+
+// TestEnsembleStopCommandPreservesPartialOutputFromLiveSessions stops a real
+// ensemble session next to an unrelated live session. Graceful and force
+// stop must save the agent's output, kill only the observed session through
+// the queued lifetime check, and record the stop.
 func TestEnsembleStopCommandPreservesPartialOutputFromLiveSessions(t *testing.T) {
 	if !isIsolatedCLITestChild() {
 		t.Parallel()
 	}
-	for _, status := range []ensemble.EnsembleStatus{ensemble.EnsembleActive, ensemble.EnsembleError} {
-		t.Run(status.String(), func(t *testing.T) {
-			if runIsolatedCLITest(t) {
+	for _, tc := range []struct {
+		name   string
+		status ensemble.EnsembleStatus
+		force  bool
+	}{
+		{name: "graceful", status: ensemble.EnsembleActive},
+		{name: "force", status: ensemble.EnsembleActive, force: true},
+		{name: "force after spawn failure", status: ensemble.EnsembleError, force: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if runIsolatedCLITestPrivateTmux(t) {
 				return
 			}
-			isolateSessionAgentStorageWithStateDB(t)
-			ensemble.CloseDefaultStateStore()
-			t.Cleanup(ensemble.CloseDefaultStateStore)
-			oldJSON := jsonOutput
-			jsonOutput = false
-			t.Cleanup(func() { jsonOutput = oldJSON })
+			e := newLiveEnsembleStop(t, "ens-stop-live")
+			agentLog, bystanderLog := filepath.Join(e.dir, "agent.sigint"), filepath.Join(e.dir, "bystander.sigint")
+			e.startAgent(t, e.session, agentLog, ensembleStopOriginalWork)
+			// Shares the name prefix, so a prefix-matched target would hit it.
+			bystander := e.session + "-bystander"
+			e.startAgent(t, bystander, bystanderLog, "BYSTANDER-WORK")
+			bystanderPID := e.panePID(t, bystander)
+			e.seedState(t, tc.status)
+			e.raceAt(t, "", 0, "")
 
-			const session = "cli-durable-stop"
-			const transcript = "Partial investigation: still checking the failing request path."
-			dir := t.TempDir()
-			capturePath := filepath.Join(dir, "capture.txt")
-			logPath := filepath.Join(dir, "tmux.log")
-			killedPath := filepath.Join(dir, "killed")
-			if err := os.WriteFile(capturePath, []byte(transcript+"\n"), 0o600); err != nil {
-				t.Fatal(err)
+			args := []string{"--yes"}
+			if tc.force {
+				args = []string{"--force"}
 			}
-			t.Setenv("NTM_CLI_STOP_CAPTURE", capturePath)
-			t.Setenv("NTM_CLI_STOP_LOG", logPath)
-			t.Setenv("NTM_CLI_STOP_KILLED", killedPath)
-			script := `#!/bin/sh
-printf '%s\n' "$*" >> "$NTM_CLI_STOP_LOG"
-case "$1" in
-  -V) echo 'tmux 3.5a' ;;
-  has-session) if [ -e "$NTM_CLI_STOP_KILLED" ]; then exit 1; fi ;;
-  list-sessions) echo 'cli-durable-stop' ;;
-  list-panes)
-    printf '%s\n' '%1_NTM_SEP_0_NTM_SEP_cli-durable-stop__cc_1_NTM_SEP_claude_NTM_SEP_80_NTM_SEP_24_NTM_SEP_1_NTM_SEP_0_NTM_SEP_0_NTM_SEP_cc_NTM_SEP__NTM_SEP__NTM_SEP_0'
-    ;;
-  capture-pane) cat "$NTM_CLI_STOP_CAPTURE" ;;
-  kill-session) touch "$NTM_CLI_STOP_KILLED" ;;
-esac
-exit 0
-`
-			binPath := filepath.Join(dir, "tmux")
-			if err := os.WriteFile(binPath, []byte(script), 0o755); err != nil {
-				t.Fatal(err)
+			out, err := e.stop(t, args...)
+			if err != nil {
+				t.Fatalf("ensemble stop failed: %v\n%+v\ncalls:\n%s", err, out, e.race.CallLog(t))
 			}
-			t.Setenv("NTM_TMUX_BINARY", binPath)
-			oldClient := tmux.DefaultClient
-			tmux.DefaultClient = tmux.NewClient("")
-			t.Cleanup(func() { tmux.DefaultClient = oldClient })
-
-			now := time.Now().UTC()
-			state := &ensemble.EnsembleSession{
-				SessionName:       session,
-				Question:          "Keep partial work after a stopped or interrupted run",
-				Status:            status,
-				SynthesisStrategy: ensemble.StrategyConsensus,
-				CreatedAt:         now,
-				Assignments: []ensemble.ModeAssignment{
-					{ModeID: "deductive", PaneName: session + "__cc_1", AgentType: "cc", Status: ensemble.AssignmentActive, AssignedAt: now},
-				},
+			wantSaved, wantInterrupts := 2, 1
+			if tc.force {
+				wantSaved, wantInterrupts = 1, 0
 			}
-			if err := ensemble.SaveSession(session, state); err != nil {
-				t.Fatal(err)
-			}
-
-			var buf bytes.Buffer
-			cmd := newEnsembleStopCmd()
-			cmd.SetOut(&buf)
-			cmd.SetErr(io.Discard)
-			cmd.SetArgs([]string{session, "--force", "--format=json"})
-			if err := cmd.Execute(); err != nil {
-				t.Fatalf("ensemble stop command failed: %v\n%s", err, buf.String())
-			}
-			var out ensembleStopOutput
-			if err := json.Unmarshal(buf.Bytes(), &out); err != nil {
-				t.Fatalf("decode stop output: %v\n%s", err, buf.String())
-			}
-			if !out.Success || out.FinalStatus != ensemble.EnsembleStopped.String() || out.Stopped != 1 || out.Captured != 1 || len(out.SavedOutputPaths) != 1 {
+			if !out.Success || out.FinalStatus != ensemble.EnsembleStopped.String() || out.Stopped != 1 || out.Captured != 1 || len(out.SavedOutputPaths) != wantSaved {
 				t.Fatalf("stop did not preserve the live ensemble: %+v", out)
 			}
-			raw, err := os.ReadFile(out.SavedOutputPaths[0])
-			if err != nil || string(raw) != transcript {
-				t.Fatalf("saved transcript=%q err=%v, want %q", raw, err, transcript)
+			for i, path := range out.SavedOutputPaths {
+				raw, err := os.ReadFile(path)
+				if err != nil || !strings.Contains(string(raw), ensembleStopOriginalWork) {
+					t.Fatalf("saved transcript %d = %q, err=%v", i, raw, err)
+				}
 			}
-			if _, err := os.Stat(killedPath); err != nil {
-				t.Fatalf("live session was not killed: %v", err)
-			}
-
-			ensemble.CloseDefaultStateStore()
-			saved, err := ensemble.LoadSession(session)
+			final, err := os.ReadFile(out.SavedOutputPaths[len(out.SavedOutputPaths)-1])
 			if err != nil {
 				t.Fatal(err)
 			}
-			if saved.Status != ensemble.EnsembleStopped || saved.Assignments[0].Status != ensemble.AssignmentError || saved.Assignments[0].OutputPath != out.SavedOutputPaths[0] {
+			if got := strings.Contains(string(final), "INTERRUPTED "+ensembleStopOriginalWork); got != !tc.force {
+				t.Fatalf("final transcript interrupted=%t, want %t:\n%s", got, !tc.force, final)
+			}
+			if got := interruptCount(t, agentLog); got != wantInterrupts {
+				t.Fatalf("agent received %d interrupts, want %d", got, wantInterrupts)
+			}
+			if e.exists(e.session) {
+				t.Fatal("observed ensemble session survived the stop")
+			}
+			if !e.exists(bystander) || e.panePID(t, bystander) != bystanderPID || interruptCount(t, bystanderLog) != 0 {
+				t.Fatal("stop disturbed an unrelated session")
+			}
+			saved := e.loadState(t)
+			if saved.Status != ensemble.EnsembleStopped || saved.Assignments[0].Status != ensemble.AssignmentError || saved.Assignments[0].OutputPath != out.SavedOutputPaths[len(out.SavedOutputPaths)-1] {
 				t.Fatalf("reopened state lost the unfinished output: %+v", saved)
 			}
-			calls, err := os.ReadFile(logPath)
-			if err != nil {
-				t.Fatal(err)
+			calls := e.race.CallLog(t)
+			killIndex := strings.Index(calls, "kill-session")
+			if strings.Count(calls, "kill-session") != 1 || killIndex < strings.LastIndex(calls, "capture-pane") ||
+				!strings.HasPrefix(calls[strings.LastIndex(calls[:killIndex], "\n")+1:], "if-shell -F -t $") {
+				t.Fatalf("expected captures, then one queued kill of the observed session ID:\n%s", calls)
 			}
-			captureIndex := strings.Index(string(calls), "capture-pane")
-			killIndex := strings.Index(string(calls), "kill-session")
-			if captureIndex < 0 || killIndex < captureIndex || strings.Count(string(calls), "kill-session") != 1 {
-				t.Fatalf("expected capture before one session kill:\n%s", calls)
+		})
+	}
+}
+
+// TestEnsembleStopFencesTheObservedSessionLifetime changes the observed
+// session at each point the stop acts on it: before its first pane listing,
+// at the queued interrupt, during the grace period, and at the queued kill,
+// by rename, by same-name replacement, and by a restarted tmux server that
+// reuses the session ID, pane ID and name. Replacement work must receive
+// neither a control key nor a kill, nothing it printed may be saved as the
+// ensemble's output, and the durable state must not claim a stop.
+func TestEnsembleStopFencesTheObservedSessionLifetime(t *testing.T) {
+	if !isIsolatedCLITestChild() {
+		t.Parallel()
+	}
+	for _, tc := range []struct {
+		name    string
+		force   bool
+		trigger string
+		nth     int
+		// rename only, no replacement work
+		renameOnly bool
+		// the replacement lives on a restarted server (same socket)
+		restart bool
+		// interrupts the original agent received before the change
+		originalInterrupts int
+		// outputs saved before the change stay recorded
+		savedBeforeChange bool
+	}{
+		{name: "replaced before first pane listing", trigger: "list-panes", nth: 1},
+		{name: "server restarted before first pane listing", trigger: "list-panes", nth: 1, restart: true},
+		{name: "replaced at the queued interrupt", trigger: "send-keys", nth: 1, savedBeforeChange: true},
+		{name: "replaced during grace period", trigger: "list-panes", nth: 3, originalInterrupts: 1, savedBeforeChange: true},
+		{name: "replaced at the queued kill", trigger: "kill-session", nth: 1, originalInterrupts: 1, savedBeforeChange: true},
+		{name: "renamed at the queued kill", force: true, trigger: "kill-session", nth: 1, renameOnly: true, savedBeforeChange: true},
+		{name: "server restarted at the queued kill", force: true, trigger: "kill-session", nth: 1, restart: true, savedBeforeChange: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if runIsolatedCLITestPrivateTmux(t) {
+				return
+			}
+			e := newLiveEnsembleStop(t, "ens-stop-fence")
+			originalLog, replacementLog := filepath.Join(e.dir, "original.sigint"), filepath.Join(e.dir, "replacement.sigint")
+			replacementPIDFile := filepath.Join(e.dir, "replacement.pid")
+			e.startAgent(t, e.session, originalLog, ensembleStopOriginalWork)
+			const identityFormat = "#{session_id} #{pane_id}"
+			originalIdentity := e.tmux(t, "display-message", "-p", "-t", "="+e.session+":", identityFormat)
+			e.seedState(t, ensemble.EnsembleActive)
+			before := e.loadState(t)
+			hook := e.replaceHook(tc.restart, replacementLog, replacementPIDFile)
+			if tc.renameOnly {
+				hook = e.renameHook()
+			}
+			e.raceAt(t, tc.trigger, tc.nth, hook)
+
+			args := []string{"--yes"}
+			if tc.force {
+				args = []string{"--force"}
+			}
+			out, err := e.stop(t, args...)
+			if ran, hookLog := e.race.HookRan(); !ran {
+				t.Fatalf("session change never ran (stop err=%v, hook log=%q):\n%s", err, hookLog, e.race.CallLog(t))
+			}
+			if !errors.Is(err, tmux.ErrSessionIdentityChanged) {
+				t.Fatalf("stop error = %v, want the session identity change; output=%+v\ncalls:\n%s", err, out, e.race.CallLog(t))
+			}
+			if out.Success || out.FinalStatus == ensemble.EnsembleStopped.String() {
+				t.Fatalf("failed stop reported a stop: %+v", out)
+			}
+
+			if !tc.renameOnly {
+				if !e.exists(e.session) {
+					t.Fatal("replacement work under the ensemble's name was killed")
+				}
+				wantPID, err := os.ReadFile(replacementPIDFile)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := e.panePID(t, e.session); got != strings.TrimSpace(string(wantPID)) {
+					t.Fatalf("replacement pane process changed: %s -> %s", strings.TrimSpace(string(wantPID)), got)
+				}
+				if got := interruptCount(t, replacementLog); got != 0 {
+					t.Fatalf("replacement work received %d interrupts", got)
+				}
+			}
+			if tc.restart {
+				// Only the server lifetime tells this replacement apart: its
+				// name, session ID and pane ID all equal the observed ones.
+				if got := e.tmux(t, "display-message", "-p", "-t", "="+e.session+":", identityFormat); got != originalIdentity {
+					t.Fatalf("restarted server did not reuse the observed identity %q: %q", originalIdentity, got)
+				}
+			}
+			if !tc.restart {
+				renamed := e.session + "-renamed"
+				t.Cleanup(func() { _ = exec.Command(e.realTmux, "kill-session", "-t", "="+renamed).Run() })
+				if !e.exists(renamed) {
+					t.Fatal("the renamed original session was killed after its identity changed")
+				}
+			}
+			if got := interruptCount(t, originalLog); got != tc.originalInterrupts {
+				t.Fatalf("original agent received %d interrupts, want %d", got, tc.originalInterrupts)
+			}
+
+			for path, raw := range savedEnsembleOutputs(t, e.session) {
+				if strings.Contains(raw, ensembleStopReplacementWork) {
+					t.Fatalf("replacement work was saved as ensemble output in %s", path)
+				}
+			}
+			saved := e.loadState(t)
+			if saved.Status != before.Status {
+				t.Fatalf("durable status changed to %s after a refused stop", saved.Status)
+			}
+			assignment := saved.Assignments[0]
+			if assignment.Status != ensemble.AssignmentActive || assignment.Error != "" {
+				t.Fatalf("refused stop rewrote the assignment: %+v", assignment)
+			}
+			if !tc.savedBeforeChange {
+				if assignment.OutputPath != "" || len(out.SavedOutputPaths) != 0 {
+					t.Fatalf("output was recorded after the session changed: %+v %+v", assignment, out)
+				}
+				return
+			}
+			if len(out.SavedOutputPaths) == 0 || assignment.OutputPath != out.SavedOutputPaths[len(out.SavedOutputPaths)-1] {
+				t.Fatalf("partial output saved before the change was not kept: assignment=%+v output=%+v", assignment, out)
+			}
+			for _, path := range out.SavedOutputPaths {
+				raw, err := os.ReadFile(path)
+				if err != nil || !strings.Contains(string(raw), ensembleStopOriginalWork) {
+					t.Fatalf("kept output %s = %q, err=%v", path, raw, err)
+				}
 			}
 		})
 	}

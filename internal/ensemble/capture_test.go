@@ -411,7 +411,9 @@ func TestOutputCaptureCanceledBeforeAnyObservation(t *testing.T) {
 	}
 	for _, run := range []func(context.Context, *EnsembleSession) ([]CapturedOutput, error){
 		capture.CaptureAllContext,
-		capture.CaptureAndSaveContext,
+		func(ctx context.Context, session *EnsembleSession) ([]CapturedOutput, error) {
+			return capture.CaptureAndSaveContext(ctx, session, tmux.SessionLifetime{Name: session.SessionName})
+		},
 		capture.CaptureForSynthesis,
 	} {
 		captured, err := run(ctx, session)

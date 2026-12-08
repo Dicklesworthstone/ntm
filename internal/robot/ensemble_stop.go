@@ -3,6 +3,7 @@
 package robot
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -38,29 +39,35 @@ type EnsembleStopResult struct {
 	Message          string   `json:"message,omitempty"`
 }
 
+// ensembleStopDependencies binds every tmux read and mutation after
+// ObserveSession to the observed physical session, never to its name.
 type ensembleStopDependencies struct {
 	SessionExists  func(string) bool
-	CaptureAndSave func(*ensemble.EnsembleSession) ([]ensemble.CapturedOutput, error)
-	GetPanes       func(string) ([]tmux.Pane, error)
-	SendKeys       func(string, string, bool) error
-	KillSession    func(string) error
+	ObserveSession func(context.Context, string) (tmux.SessionLifetime, error)
+	CaptureAndSave func(context.Context, *ensemble.EnsembleSession, tmux.SessionLifetime) ([]ensemble.CapturedOutput, error)
+	GetPanes       func(context.Context, tmux.SessionLifetime) ([]tmux.Pane, error)
+	SendInterrupt  func(context.Context, tmux.Pane) error
+	CheckSession   func(context.Context, tmux.SessionLifetime) error
+	KillSession    func(context.Context, tmux.SessionLifetime) error
 	Sleep          func(time.Duration)
 }
 
 func defaultEnsembleStopDependencies() ensembleStopDependencies {
+	client := tmux.DefaultClient
 	return ensembleStopDependencies{
-		SessionExists: tmux.SessionExists,
-		CaptureAndSave: func(state *ensemble.EnsembleSession) ([]ensemble.CapturedOutput, error) {
-			return ensemble.NewOutputCapture(tmux.DefaultClient).CaptureAndSave(state)
+		SessionExists:  tmux.SessionExists,
+		ObserveSession: client.ObserveSessionLifetimeContext,
+		CaptureAndSave: func(ctx context.Context, state *ensemble.EnsembleSession, observed tmux.SessionLifetime) ([]ensemble.CapturedOutput, error) {
+			return ensemble.NewOutputCapture(client).CaptureAndSaveContext(ctx, state, observed)
 		},
-		GetPanes: tmux.GetPanes,
-		// A key NAME ("C-c", "Escape"): tmux.SendKeys is literal (-l) and
-		// would type the characters instead of interrupting.
-		SendKeys: func(target, key string, _ bool) error {
-			return tmux.SendKeyName(target, key)
-		},
-		KillSession: tmux.KillSession,
-		Sleep:       time.Sleep,
+		GetPanes: client.ListSessionLifetimePanesContext,
+		// Presses the agent's interrupt KEY (Ctrl+C; Escape for omp) only if
+		// the pane's process, agent identity and session lifetime are all
+		// still the observed ones.
+		SendInterrupt: client.SendInterruptForPaneContext,
+		CheckSession:  client.CheckSessionLifetimeContext,
+		KillSession:   client.KillSessionIfCurrentContext,
+		Sleep:         time.Sleep,
 	}
 }
 
@@ -175,12 +182,28 @@ func getEnsembleStop(session string, opts EnsembleStopOptions, deps ensembleStop
 		return output, nil
 	}
 
+	// The name can be renamed away or reused by another session (possibly on
+	// a restarted server) while the stop runs; bind to what it names now.
+	ctx := context.Background()
+	observed, err := deps.ObserveSession(ctx, session)
+	if err != nil {
+		output.RobotResponse = NewErrorResponse(
+			fmt.Errorf("failed to observe ensemble session: %w", err),
+			ErrCodeInternalError,
+			"The ensemble was left running; retry once the session can be inspected",
+		)
+		output.Result.FinalStatus = state.Status.String()
+		output.Result.Message = "Session observation failed; ensemble was left running"
+		return output, nil
+	}
+	ctx = tmux.WithObservedSessionLifetime(ctx, observed)
+
 	// Preserve both structured results and unfinished transcripts before shutdown.
 	preserveOutputs := func() bool {
 		if opts.NoCollect {
 			return true
 		}
-		capturedOutputs, err := deps.CaptureAndSave(state)
+		capturedOutputs, err := deps.CaptureAndSave(ctx, state, observed)
 		if err != nil {
 			output.RobotResponse = NewErrorResponse(
 				fmt.Errorf("failed to preserve partial ensemble output: %w", err),
@@ -204,7 +227,7 @@ func getEnsembleStop(session string, opts EnsembleStopOptions, deps ensembleStop
 	}
 
 	// An inspection failure must not turn an unknown session into a successful stop.
-	panes, err := deps.GetPanes(session)
+	panes, err := deps.GetPanes(ctx, observed)
 	if err != nil {
 		output.RobotResponse = NewErrorResponse(
 			fmt.Errorf("failed to inspect ensemble panes: %w", err),
@@ -217,11 +240,24 @@ func getEnsembleStop(session string, opts EnsembleStopOptions, deps ensembleStop
 	}
 	stoppedCount := len(panes)
 
-	// Graceful shutdown: send each pane its agent's interrupt key (Ctrl+C;
-	// Escape for omp)
-	if !opts.Force && len(panes) > 0 {
+	// Graceful shutdown: send each agent its interrupt key (Ctrl+C; Escape
+	// for omp). Other panes have no turn to interrupt, and the session
+	// binding refuses unguarded input, so they are left to the kill.
+	if !opts.Force {
 		for _, pane := range panes {
-			_ = deps.SendKeys(pane.ID, tmux.InterruptKeyForAgent(pane.Type), false)
+			if pane.Type.Canonical().IsRegisteredAgent() {
+				_ = deps.SendInterrupt(ctx, pane)
+			}
+		}
+		if err := deps.CheckSession(ctx, observed); err != nil {
+			output.RobotResponse = NewErrorResponse(
+				fmt.Errorf("ensemble session changed after interrupts: %w", err),
+				ErrCodeInternalError,
+				"The session was removed, renamed or replaced, or its tmux server restarted; nothing was killed",
+			)
+			output.Result.FinalStatus = state.Status.String()
+			output.Result.Message = "Session identity changed; nothing was killed"
+			return output, nil
 		}
 		deps.Sleep(5 * time.Second)
 		// Agents may flush their final response after receiving the interrupt.
@@ -230,12 +266,17 @@ func getEnsembleStop(session string, opts EnsembleStopOptions, deps ensembleStop
 		}
 	}
 
-	// Kill the session
-	if err := deps.KillSession(session); err != nil {
+	// Kill only the observed session; a renamed, replaced or restarted
+	// session is refused inside tmux's command queue.
+	if err := deps.KillSession(ctx, observed); err != nil {
+		hint := "Session may require manual cleanup"
+		if errors.Is(err, tmux.ErrSessionIdentityChanged) {
+			hint = "The session was removed, renamed or replaced, or its tmux server restarted; nothing was killed"
+		}
 		output.RobotResponse = NewErrorResponse(
 			fmt.Errorf("failed to kill session: %w", err),
 			ErrCodeInternalError,
-			"Session may require manual cleanup",
+			hint,
 		)
 		output.Result.FinalStatus = state.Status.String()
 		return output, nil

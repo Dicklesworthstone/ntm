@@ -291,6 +291,67 @@ func ShortTmuxTempDir(t *testing.T) string {
 	return dir
 }
 
+// TmuxRace is a passthrough to the real tmux binary for race-injection tests.
+type TmuxRace struct {
+	// Binary is the passthrough; point a tmux.Client's Binary at it.
+	Binary string
+	// Calls logs the argv of every command that went through Binary.
+	Calls string
+	// Fired exists once the hook ran successfully.
+	Fired string
+}
+
+// NewTmuxRace writes a passthrough under dir that logs every command and execs
+// realTmux. Immediately before the nth command whose argv contains trigger, it
+// runs the /bin/sh script hook, which should drive realTmux directly: a
+// concurrent change that lands after every check the code under test made
+// before that command. A failing hook fails that command with exit 97. An
+// empty trigger only logs.
+func NewTmuxRace(t *testing.T, dir, realTmux, trigger string, nth int, hook string) TmuxRace {
+	t.Helper()
+	race := TmuxRace{
+		Binary: filepath.Join(dir, "tmux-race"),
+		Calls:  filepath.Join(dir, "tmux-race.calls"),
+		Fired:  filepath.Join(dir, "tmux-race.fired"),
+	}
+	hookPath, count := filepath.Join(dir, "tmux-race-hook.sh"), filepath.Join(dir, "tmux-race.count")
+	if err := os.WriteFile(hookPath, []byte(hook), 0o600); err != nil {
+		t.Fatalf("write tmux race hook: %v", err)
+	}
+	q := tmux.ShellQuote
+	var shim strings.Builder
+	shim.WriteString("#!/bin/sh\n")
+	fmt.Fprintf(&shim, "printf '%%s\\n' \"$*\" >> %s\n", q(race.Calls))
+	if trigger != "" {
+		fmt.Fprintf(&shim, "case \"$*\" in\n*%s*)\n", q(trigger))
+		fmt.Fprintf(&shim, "  n=$(( $(cat %s 2>/dev/null || echo 0) + 1 ))\n  printf '%%s\\n' \"$n\" > %s\n", q(count), q(count))
+		fmt.Fprintf(&shim, "  if [ \"$n\" -eq %d ]; then\n    /bin/sh %s > %s 2>&1 || exit 97\n    : > %s\n  fi\n  ;;\nesac\n",
+			nth, q(hookPath), q(filepath.Join(dir, "tmux-race-hook.log")), q(race.Fired))
+	}
+	fmt.Fprintf(&shim, "exec %s \"$@\"\n", q(realTmux))
+	if err := os.WriteFile(race.Binary, []byte(shim.String()), 0o700); err != nil {
+		t.Fatalf("write tmux race passthrough: %v", err)
+	}
+	return race
+}
+
+// HookRan reports whether the hook ran, with the hook's output for diagnostics.
+func (r TmuxRace) HookRan() (bool, string) {
+	_, err := os.Stat(r.Fired)
+	output, _ := os.ReadFile(filepath.Join(filepath.Dir(r.Binary), "tmux-race-hook.log"))
+	return err == nil, string(output)
+}
+
+// CallLog returns the argv of every command that went through the passthrough.
+func (r TmuxRace) CallLog(t *testing.T) string {
+	t.Helper()
+	data, err := os.ReadFile(r.Calls)
+	if err != nil {
+		t.Fatalf("read tmux race call log: %v", err)
+	}
+	return string(data)
+}
+
 // DefaultStaleTmuxReapAge is the minimum age a leaked tmux socket root must
 // reach before ReapStaleTmuxTestServers will touch it. It is deliberately far
 // longer than any single suite: leaks accumulate over days, so a generous floor
