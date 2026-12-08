@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Dicklesworthstone/ntm/tests/testutil"
 )
 
 func TestDefaultPolicy(t *testing.T) {
@@ -759,7 +761,9 @@ func TestResolveEffectivePath_PrefersProjectPolicyWhenNoHomePolicy(t *testing.T)
 	if !exists {
 		t.Fatal("ResolveEffectivePath did not see the project-local policy")
 	}
-	if path != DefaultPolicyPath && path != projectPolicy {
+	// The project policy is reported symlink-resolved (macOS t.TempDir() is a
+	// /var -> /private/var alias).
+	if path != DefaultPolicyPath && path != testutil.CanonicalPath(t, projectPolicy) {
 		t.Fatalf("resolved path = %q, want the project-local policy", path)
 	}
 

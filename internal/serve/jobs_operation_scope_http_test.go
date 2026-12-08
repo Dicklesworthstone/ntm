@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/Dicklesworthstone/ntm/internal/robot"
+	"github.com/Dicklesworthstone/ntm/tests/testutil"
 )
 
 // Exercise the actual POST/GET jobs surface, admission's project binding,
@@ -113,7 +114,9 @@ func TestJobHTTPProjectScopeTransportReplayCannotHideOperationConflict(t *testin
 	jobScopeHTTPPatchProject(t, srv, projectB)
 	rec := jobScopeHTTPPost(srv, body, key)
 	second := jobScopeHTTPReceipt(t, rec)
-	if second.ID == first.ID || second.ProjectDir != projectB || rec.Header().Get("X-Idempotent-Replay") != "" {
+	// The server admits the symlink-resolved project (ResolveProjectDir; macOS
+	// t.TempDir() is a /var -> /private/var alias).
+	if second.ID == first.ID || second.ProjectDir != testutil.CanonicalPath(t, projectB) || rec.Header().Get("X-Idempotent-Replay") != "" {
 		t.Fatalf("transport replay hid the new admitted project: %+v %v", second, rec.Header())
 	}
 	conflict := pollJobTerminal(t, srv, second.ID)

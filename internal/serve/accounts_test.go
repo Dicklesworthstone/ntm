@@ -16,6 +16,7 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/config"
 	"github.com/Dicklesworthstone/ntm/internal/robot"
 	"github.com/Dicklesworthstone/ntm/internal/tools"
+	"github.com/Dicklesworthstone/ntm/tests/testutil"
 )
 
 // TestAccountsEndpointsRegistered verifies that all account endpoints are registered.
@@ -604,6 +605,9 @@ func TestAccountsAutoRotateReseedsOnProjectDirPatch(t *testing.T) {
 	t.Parallel()
 	dirA := t.TempDir()
 	dirB := t.TempDir()
+	// PATCH /api/v1/config hands recoveryConfig the symlink-resolved project
+	// (ResolveProjectDir; macOS t.TempDir() is a /var -> /private/var alias).
+	resolvedB := testutil.CanonicalPath(t, dirB)
 	s := &Server{
 		auth:              AuthConfig{Mode: AuthModeLocal},
 		wsHub:             NewWSHub(),
@@ -611,7 +615,7 @@ func TestAccountsAutoRotateReseedsOnProjectDirPatch(t *testing.T) {
 		startupProjectDir: dirA,
 		recoveryConfig: func(dir string) (*config.Config, error) {
 			cfg := config.Default()
-			cfg.Integrations.CAAM.AutoFailover = (dir == dirB)
+			cfg.Integrations.CAAM.AutoFailover = (dir == resolvedB)
 			return cfg, nil
 		},
 	}

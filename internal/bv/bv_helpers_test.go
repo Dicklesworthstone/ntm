@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Dicklesworthstone/ntm/tests/testutil"
 )
 
 var (
@@ -289,7 +291,10 @@ func (w *beadsRecoveryTestWorkspace) context(parent context.Context) context.Con
 // workspace locking and the no-database cache all participate in recovery.
 func setupBeadsRecoveryCommands(t *testing.T, rebuild, doctor beadsRecoveryTestCommand) beadsRecoveryTestWorkspace {
 	t.Helper()
-	dir := t.TempDir()
+	// Recovery runs in the symlink-resolved workspace (localBeadsRecoveryDir,
+	// worksource.ResolveBeadsProjectDir), so the recorded command directory
+	// is the resolved one; macOS t.TempDir() is a /var -> /private/var alias.
+	dir := testutil.CanonicalTempDir(t)
 	databasePath := filepath.Join(dir, "beads.db")
 	if err := os.WriteFile(databasePath, beadsRecoveryFixtureBytes(t), 0o600); err != nil {
 		t.Fatalf("write recovery fixture db: %v", err)

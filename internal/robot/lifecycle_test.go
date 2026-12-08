@@ -1201,9 +1201,11 @@ func TestExitCLI_DirectExecProtectionAndOptInFlags(t *testing.T) {
 			panes[0].PID <= 0 || panes[0].PID == pane.PID || panes[0].PID != res.ShellPID {
 			t.Fatalf("recovery did not preserve the physical pane with a verified new process: panes=%+v result=%+v err=%v", panes, res, err)
 		}
+		// tmux reports pane_current_path symlink-resolved (macOS t.TempDir()
+		// is a /var -> /private/var alias).
 		gotCwd, err := restartPaneWorkingDirectory(t.Context(), pane.ID)
-		if err != nil || gotCwd != workDir {
-			t.Fatalf("respawned shell cwd = %q (err=%v), want %q", gotCwd, err, workDir)
+		if want := testutil.CanonicalPath(t, workDir); err != nil || gotCwd != want {
+			t.Fatalf("respawned shell cwd = %q (err=%v), want %q", gotCwd, err, want)
 		}
 	})
 

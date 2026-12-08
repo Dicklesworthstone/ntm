@@ -166,7 +166,9 @@ func TestGitRollbackPreflightAndApplyUseVerifiedBytes(t *testing.T) {
 	}
 	statusBefore := gitSnapshotTestCommand(t, root, "status", "--porcelain")
 	plan, err := PrepareGitRollback(context.Background(), storage, cp, filepath.Join(root, "sub"))
-	if err != nil || plan.WorkDir != root || plan.Commit != commit || plan.Patch != snapshot.Patch {
+	// The plan names the repository git reports (git rev-parse --show-toplevel),
+	// which resolves symlinks such as macOS /var -> /private/var.
+	if err != nil || plan.WorkDir != testutil.CanonicalPath(t, root) || plan.Commit != commit || plan.Patch != snapshot.Patch {
 		t.Fatalf("preflight = %+v, %v", plan, err)
 	}
 	indexAfter, _ := os.ReadFile(filepath.Join(root, ".git/index"))

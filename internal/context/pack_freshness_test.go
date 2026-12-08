@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/Dicklesworthstone/ntm/tests/testutil"
 )
 
 func TestBuildRefreshesEditedSourceAndGlobMatches(t *testing.T) {
@@ -77,7 +79,10 @@ func TestBuildCacheSeparatesWorkingDirectories(t *testing.T) {
 	b := NewContextPackBuilder(nil)
 	b.ClearCache()
 	t.Cleanup(b.ClearCache)
-	firstDir, secondDir := t.TempDir(), t.TempDir()
+	// os.Chdir leaves $PWD behind, so a relative build sees the kernel's
+	// symlink-resolved cwd (macOS /var -> /private/var); name the explicit
+	// project the same way so only relative-versus-absolute differs.
+	firstDir, secondDir := testutil.CanonicalTempDir(t), testutil.CanonicalTempDir(t)
 	cwd, err := os.Getwd()
 	if err != nil {
 		t.Fatal(err)

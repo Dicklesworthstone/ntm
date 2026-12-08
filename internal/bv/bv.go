@@ -120,7 +120,21 @@ func setNoDBState(dir string, val bool) {
 	noDBCache.Store(dir, val)
 }
 
+// canonicalWorkspaceKey resolves symlinks so every spelling of one workspace
+// (a symlinked alias such as /dp/ntm, macOS /var or /tmp, and the physical
+// directory) shares one registry entry. Generic reads keep the caller's
+// spelling while project-bound commands resolve it, so keying by the literal
+// string would split per-workspace state. A path that cannot be resolved
+// keeps its cleaned spelling.
+func canonicalWorkspaceKey(dir string) string {
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil && resolved != "" {
+		return filepath.Clean(resolved)
+	}
+	return filepath.Clean(dir)
+}
+
 func workspaceBDMutex(dir string) *workspaceBDGate {
+	dir = canonicalWorkspaceKey(dir)
 	if existing, ok := runBDMutexes.Load(dir); ok {
 		if mu, ok := existing.(*workspaceBDGate); ok {
 			return mu
@@ -1798,7 +1812,9 @@ func operatorGateProjectKey(projectDir string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("resolve operator-gate project directory %q: %w", projectDir, err)
 	}
-	return filepath.Clean(resolved), nil
+	// Callers register policy under their own spelling, while the planner
+	// looks it up after worksource.ResolveBeadsProjectDir resolves symlinks.
+	return canonicalWorkspaceKey(resolved), nil
 }
 
 func operatorGatedLabelsForProject(projectDir string) map[string]struct{} {

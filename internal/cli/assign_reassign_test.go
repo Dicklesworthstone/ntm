@@ -1710,8 +1710,11 @@ func TestExecuteAssignmentsReleasesUndeliveredAssignment(t *testing.T) {
 		if len(am.active) != 0 || len(am.releasedIDs) != 2 {
 			t.Fatalf("full leases were not released using opts.ProjectDir: active=%v released=%v", am.active, am.releasedIDs)
 		}
-		if am.lastReleaseProject != f.projectDir {
-			t.Fatalf("release_file_reservations project_key = %q, want %q", am.lastReleaseProject, f.projectDir)
+		// Reservations are keyed by the symlink-resolved project, as Agent Mail
+		// registers it (macOS t.TempDir() is a /var -> /private/var alias), and
+		// the release must use the key the leases were granted under.
+		if want := testutil.CanonicalPath(t, f.projectDir); am.lastReleaseProject != want || am.projectKey != want {
+			t.Fatalf("release_file_reservations project_key = %q (reserved under %q), want %q", am.lastReleaseProject, am.projectKey, want)
 		}
 	})
 

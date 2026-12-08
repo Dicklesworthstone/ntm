@@ -19,6 +19,7 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/session"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 	"github.com/Dicklesworthstone/ntm/internal/workflow"
+	"github.com/Dicklesworthstone/ntm/tests/testutil"
 )
 
 func TestPersistenceWorkflowsOpenAPISchemaContracts(t *testing.T) {
@@ -1066,7 +1067,9 @@ func TestWorkflowsPass3ReliabilityContracts(t *testing.T) {
 		defer srv.Stop()
 
 		ctx, cancel := context.WithCancel(context.Background())
-		active, err := srv.reserveWorkflowRun("prebind-wf", repoDir, "prebind_sess", cancel, true)
+		// Admission reserves runs under the server's symlink-resolved project
+		// (ResolveProjectDir; macOS t.TempDir() is a /var -> /private/var alias).
+		active, err := srv.reserveWorkflowRun("prebind-wf", testutil.CanonicalPath(t, repoDir), "prebind_sess", cancel, true)
 		if err != nil {
 			t.Fatalf("reserveWorkflowRun: %v", err)
 		}
@@ -1106,6 +1109,9 @@ func TestWorkflowsPass3ReliabilityContracts(t *testing.T) {
 		repoDir := t.TempDir()
 		srv := New(Config{Host: "127.0.0.1", Port: 0, ProjectDir: repoDir})
 		defer srv.Stop()
+		// Admission records jobs and runs under the server's symlink-resolved
+		// project (ResolveProjectDir; macOS t.TempDir() is a /var alias).
+		repoDir = testutil.CanonicalPath(t, repoDir)
 
 		store := workflowStateStoreForProject(repoDir)
 		if err := store.Save(&workflow.WorkflowState{

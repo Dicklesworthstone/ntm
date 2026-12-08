@@ -18,6 +18,7 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/config"
 	processutil "github.com/Dicklesworthstone/ntm/internal/process"
 	"github.com/Dicklesworthstone/ntm/internal/shellword"
+	"github.com/Dicklesworthstone/ntm/tests/testutil"
 )
 
 func (d *Discoverer) Discover(agentType, workDir string, panePID int) *Info {
@@ -2148,7 +2149,9 @@ func TestPiProcessEnvironmentBinding(t *testing.T) {
 		t.Skip("process transcript discovery uses Linux procfs or macOS process inspection")
 	}
 	clearPiSessionEnvironment(t)
-	home, cwd, envStore, argStore := t.TempDir(), t.TempDir(), t.TempDir(), t.TempDir()
+	// pi records process.cwd(), which the kernel reports symlink-resolved
+	// (macOS t.TempDir() is a /var -> /private/var alias).
+	home, cwd, envStore, argStore := t.TempDir(), testutil.CanonicalTempDir(t), t.TempDir(), t.TempDir()
 	now := time.Now()
 	envPath := writePiTranscript(t, envStore, "env.jsonl", "selected-id", cwd, now, now)
 	argPath := writePiTranscript(t, argStore, "arg.jsonl", "selected-id", cwd, now, now)

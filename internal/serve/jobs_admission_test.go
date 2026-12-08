@@ -21,6 +21,7 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/pipeline"
 	"github.com/Dicklesworthstone/ntm/internal/redaction"
 	"github.com/Dicklesworthstone/ntm/internal/robot"
+	"github.com/Dicklesworthstone/ntm/tests/testutil"
 )
 
 func admissionRequest(srv *Server, method, path, body string) *httptest.ResponseRecorder {
@@ -1074,7 +1075,9 @@ func TestJobHTTPProjectScopeSwarmExplicitAndRelativeTargets(t *testing.T) {
 			}
 			const key = "same-swarm-transport-key"
 			first := jobScopeHTTPReceipt(t, jobScopeHTTPPost(srv, string(body), key))
-			want := filepath.Join(projectA, directory)
+			// The server admits the symlink-resolved project (ResolveProjectDir;
+			// macOS t.TempDir() is a /var -> /private/var alias).
+			want := filepath.Join(testutil.CanonicalPath(t, projectA), directory)
 			if absolute {
 				want, err = ResolveProjectDir(directory)
 				if err != nil {
@@ -1093,7 +1096,7 @@ func TestJobHTTPProjectScopeSwarmExplicitAndRelativeTargets(t *testing.T) {
 					t.Fatalf("default-project change repeated explicit-target swarm: %+v %v calls=%d", second, rec.Header(), calls.Load())
 				}
 			} else {
-				want = filepath.Join(projectB, directory)
+				want = filepath.Join(testutil.CanonicalPath(t, projectB), directory)
 				other := pollJobTerminal(t, srv, second.ID)
 				if second.ID == first.ID || rec.Header().Get("X-Idempotent-Replay") != "" || second.ProjectDir != want || other.Job.Result["working_dir"] != want || other.Job.Status != string(JobStatusCompleted) || calls.Load() != 2 {
 					t.Fatalf("relative swarm replay escaped B's destination: %+v %+v calls=%d", second, other.Job, calls.Load())

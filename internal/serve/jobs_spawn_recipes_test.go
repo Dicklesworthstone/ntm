@@ -16,11 +16,14 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/resilience"
 	"github.com/Dicklesworthstone/ntm/internal/robot"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
+	"github.com/Dicklesworthstone/ntm/tests/testutil"
 )
 
 func TestSwarmJobRecipePreviewThroughSharedEngine(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	project := t.TempDir()
+	// srv.projectDir is assigned directly below; the server only ever holds a
+	// symlink-resolved project (ResolveProjectDir), so resolve it the same way.
+	project := testutil.CanonicalTempDir(t)
 	if err := os.MkdirAll(filepath.Join(project, ".ntm"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -248,7 +251,9 @@ func TestConfiguredSpawnPolicyFailureThroughBothHTTPPaths(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	for _, kind := range []string{"missing-global", "invalid-project"} {
 		t.Run(kind, func(t *testing.T) {
-			project := t.TempDir()
+			// srv.projectDir is assigned directly below; the server only ever
+			// holds a symlink-resolved project (ResolveProjectDir).
+			project := testutil.CanonicalTempDir(t)
 			selected := filepath.Join(t.TempDir(), "selected.toml")
 			if kind == "invalid-project" {
 				if err := os.WriteFile(selected, []byte("[spawn_pacing]\nenabled = false\n"), 0o600); err != nil {

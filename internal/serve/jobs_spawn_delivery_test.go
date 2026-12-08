@@ -24,6 +24,7 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/robot"
 	statuspkg "github.com/Dicklesworthstone/ntm/internal/status"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
+	"github.com/Dicklesworthstone/ntm/tests/testutil"
 )
 
 func TestJobSwarmSpawnDeliveryOptions(t *testing.T) {
@@ -179,7 +180,9 @@ func (c *spawnHandoffHTTPCapture) snapshot() ([]string, []spawnHandoffHTTPAttemp
 func configuredSpawnHandoffHTTPFixture(t *testing.T, recoveryPolicy string, failSecond bool) (*Server, *spawnHandoffHTTPCapture, string) {
 	t.Helper()
 	const session = "handoff-workers"
-	project := t.TempDir()
+	// srv.projectDir is assigned directly below; the server only ever holds a
+	// symlink-resolved project (ResolveProjectDir), so resolve it the same way.
+	project := testutil.CanonicalTempDir(t)
 	h := handoff.New(session).WithGoalAndNow("TARGET PROJECT migration", "Resume the interrupted migration")
 	h.Findings = map[string]string{"details": strings.Repeat("界", 2000)}
 	handoffPath, err := handoff.NewWriter(project).Write(h, "continuity")

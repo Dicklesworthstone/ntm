@@ -19,6 +19,7 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/agent"
 	assignmentstore "github.com/Dicklesworthstone/ntm/internal/assignment"
 	"github.com/Dicklesworthstone/ntm/internal/sqliteutil"
+	"github.com/Dicklesworthstone/ntm/tests/testutil"
 )
 
 func TestParseBeadStatusOutput_Object(t *testing.T) {
@@ -67,6 +68,10 @@ func TestAssignmentReadsUseSelectedTrackerWithMatchingIDs(t *testing.T) {
 	requireRealBR(t)
 	selected, ids := seedRealBRDirWithOpenBeads(t, 2)
 	foreign, _ := seedRealBRDirWithOpenBeads(t, 2)
+	// br rejects BEADS_DIR/BEADS_JSONL spelled through a symlink (macOS
+	// /var -> /private/var) as "outside .beads"; name the ambient foreign
+	// tracker by its resolved path so the overrides reach br intact.
+	foreign = testutil.CanonicalPath(t, foreign)
 	id, dependentID := ids[0], ids[1]
 	runRealBR(t, selected, "update", id, "--title", "Selected work", "--status", "in_progress", "--add-label", "backend")
 	runRealBR(t, selected, "dep", "add", dependentID, id)
@@ -1386,7 +1391,8 @@ func TestGuardedBeadMutationsRetainProjectWithForeignTrackerOverrides(t *testing
 			materializeRealBRDirTree(t, target, targetSeedEntries)
 			materializeRealBRDirTree(t, foreign, foreignSeedEntries)
 			if !corruptBeforeRelease {
-				wantTargetDatabase := filepath.Join(target, ".beads", "project-custom.db")
+				// br info runs in the symlink-resolved project (BindBeadsCommand).
+				wantTargetDatabase := filepath.Join(testutil.CanonicalPath(t, target), ".beads", "project-custom.db")
 				if got := realBRDatabasePathViaBRInfo(t, target); got != wantTargetDatabase {
 					t.Fatalf("configured database=%q, want %q", got, wantTargetDatabase)
 				}

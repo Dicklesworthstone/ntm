@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Dicklesworthstone/ntm/tests/testutil"
 )
 
 func provisionGit(t *testing.T, dir string, args ...string) string {
@@ -422,9 +424,12 @@ func TestProvisioningRelativeScopeAndIdempotentReuse(t *testing.T) {
 		}
 	}()
 	m := NewManager("repo", "provision-test")
+	// Provisioning reports the worktree under the symlink-resolved repository
+	// (macOS t.TempDir() is a /var -> /private/var alias).
+	wantPath := filepath.Join(testutil.CanonicalPath(t, repo), ".ntm", "worktrees", "provision-test", "agent")
 	for i := 0; i < 2; i++ {
 		info, err := m.CreateForAgent(context.Background(), "agent")
-		if err != nil || info.Created != (i == 0) || info.Path != filepath.Join(repo, ".ntm", "worktrees", "provision-test", "agent") {
+		if err != nil || info.Created != (i == 0) || info.Path != wantPath {
 			t.Fatalf("relative creation/reuse %d: %+v %v", i, info, err)
 		}
 	}

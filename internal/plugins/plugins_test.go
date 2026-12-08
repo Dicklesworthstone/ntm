@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/Dicklesworthstone/ntm/tests/testutil"
 )
 
 // --- CommandPlugin Tests ---
@@ -92,8 +94,10 @@ func TestLoadCommandPlugins_FindsExecutables(t *testing.T) {
 	if plugins[0].Name != "my-plugin" {
 		t.Errorf("expected name 'my-plugin', got: %s", plugins[0].Name)
 	}
-	if plugins[0].Path != path {
-		t.Errorf("expected path %s, got: %s", path, plugins[0].Path)
+	// Plugin paths are reported symlink-resolved (macOS t.TempDir() is a
+	// /var -> /private/var alias).
+	if want := testutil.CanonicalPath(t, path); plugins[0].Path != want {
+		t.Errorf("expected path %s, got: %s", want, plugins[0].Path)
 	}
 }
 

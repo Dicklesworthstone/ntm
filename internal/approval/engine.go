@@ -338,15 +338,20 @@ func (e *Engine) enqueueSLBRequest(ctx context.Context, params RequestParams) (*
 			return nil, fmt.Errorf("resolve SLB working directory: %w", err)
 		}
 	}
-	projectDir, err := filepath.Abs(projectDir)
+	runDir, err := filepath.Abs(projectDir)
 	if err != nil {
 		return nil, fmt.Errorf("resolve SLB project: %w", err)
 	}
-	projectDir, err = filepath.EvalSymlinks(projectDir)
+	identity, err := filepath.EvalSymlinks(runDir)
 	if err != nil {
 		return nil, fmt.Errorf("resolve SLB project identity: %w", err)
 	}
-	adapter.ProjectDir = projectDir
+	// slb admits a requester session only from the project path spelling the
+	// session was started under, which is the agent shell's logical $PWD (a
+	// symlinked /dp/ntm, or macOS /tmp and /var), not the resolved directory.
+	// Request from the caller's own spelling; link the resolved directory, which
+	// Check re-verifies and from which `slb status` finds the request.
+	adapter.ProjectDir = runDir
 
 	command := buildSLBCommand(params.Action, params.Resource)
 	raw, err := adapter.Request(ctx, session, command, params.Reason)
@@ -362,7 +367,7 @@ func (e *Engine) enqueueSLBRequest(ctx context.Context, params RequestParams) (*
 	if strings.TrimSpace(requestID) == "" || strings.TrimSpace(requestID) != requestID {
 		return nil, errors.New("SLB returned no exact request ID; native approval retained without automatic resubmission")
 	}
-	return &state.ApprovalSLBLink{RequestID: requestID, ProjectDir: projectDir}, nil
+	return &state.ApprovalSLBLink{RequestID: requestID, ProjectDir: identity}, nil
 }
 
 func buildSLBCommand(action, resource string) string {

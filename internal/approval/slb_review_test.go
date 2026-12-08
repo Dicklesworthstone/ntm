@@ -14,6 +14,7 @@ import (
 
 	"github.com/Dicklesworthstone/ntm/internal/state"
 	"github.com/Dicklesworthstone/ntm/internal/tools"
+	"github.com/Dicklesworthstone/ntm/tests/testutil"
 )
 
 func TestSLBDecisionRequiresBoundReviewerEvidence(t *testing.T) {
@@ -113,7 +114,8 @@ esac
 				t.Fatal(err)
 			}
 			if err := store.CreateApprovalSLBLink(context.Background(), state.ApprovalSLBLink{
-				ApprovalID: row.ID, RequestID: "req-1", ProjectDir: t.TempDir(),
+				// Links store the symlink-resolved project, as enqueueSLBRequest does.
+				ApprovalID: row.ID, RequestID: "req-1", ProjectDir: testutil.CanonicalTempDir(t),
 			}); err != nil {
 				t.Fatal(err)
 			}

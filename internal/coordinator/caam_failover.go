@@ -598,7 +598,7 @@ func (fc *failoverChecker) guardPaneSwitch(ctx context.Context, pane tmux.Pane, 
 	if err != nil || !filepath.IsAbs(dir) {
 		return errors.New("pane workspace is unavailable")
 	}
-	if target, ok := fc.targets[pane.ID]; ok && filepath.Clean(dir) != filepath.Clean(target.ProjectDir) {
+	if target, ok := fc.targets[pane.ID]; ok && !paneInMonitoredProject(dir, target.ProjectDir) {
 		return errors.New("pane left its monitored project")
 	}
 	rotator := swarm.NewAccountRotator()
@@ -609,6 +609,23 @@ func (fc *failoverChecker) guardPaneSwitch(ctx context.Context, pane tmux.Pane, 
 	}
 	rotator.ForceGlobalAuthClobber = fc.forceGlobal
 	return rotator.GuardAutoSwitch(provider)
+}
+
+// paneInMonitoredProject reports whether a pane's observed working directory
+// is its monitored project directory. tmux reports pane_current_path from the
+// kernel with symlinks resolved, while the monitored project keeps the
+// spelling it was launched with (a swarm base such as /dp, or macOS /tmp and
+// /var), so a literal comparison rejects every pane in a symlinked project.
+// Both sides are resolved; when either cannot be resolved the cleaned
+// spellings must match exactly, so an unverifiable workspace fails closed.
+func paneInMonitoredProject(observed, project string) bool {
+	observed, project = filepath.Clean(observed), filepath.Clean(project)
+	if observed == project {
+		return true
+	}
+	resolvedObserved, observedErr := filepath.EvalSymlinks(observed)
+	resolvedProject, projectErr := filepath.EvalSymlinks(project)
+	return observedErr == nil && projectErr == nil && resolvedObserved == resolvedProject
 }
 
 func sameRecoveryPane(expected, actual tmux.Pane) bool {
@@ -665,7 +682,7 @@ func (fc *failoverChecker) observeRecoveryPane(ctx context.Context, expected tmu
 	if err != nil || !filepath.IsAbs(dir) || (cwd != "" && cwd != dir) {
 		return empty, "", errors.New("pane workspace changed or is unavailable")
 	}
-	if target, ok := fc.targets[expected.ID]; ok && filepath.Clean(dir) != filepath.Clean(target.ProjectDir) {
+	if target, ok := fc.targets[expected.ID]; ok && !paneInMonitoredProject(dir, target.ProjectDir) {
 		return empty, "", errors.New("pane left its monitored project")
 	}
 	captured, err := fc.capturePane(ctx, expected.ID, failoverCaptureLines)

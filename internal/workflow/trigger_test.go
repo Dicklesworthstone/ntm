@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Dicklesworthstone/ntm/tests/testutil"
 )
 
 func TestTriggerRegistryCreatesStandardTriggers(t *testing.T) {
@@ -136,7 +138,9 @@ func TestFileModifiedTriggerWatchesNewNestedDirectories(t *testing.T) {
 	if err := os.MkdirAll(nested, 0o755); err != nil {
 		t.Fatalf("create nested directory: %v", err)
 	}
-	waitForDirectoryWatch(t, trigger, nested)
+	// The trigger watches the symlink-resolved project root (macOS
+	// t.TempDir() is a /var -> /private/var alias).
+	waitForDirectoryWatch(t, trigger, testutil.CanonicalPath(t, nested))
 	path := filepath.Join(nested, "trigger.go")
 	if err := os.WriteFile(path, []byte("package workflow\n"), 0o644); err != nil {
 		t.Fatalf("create nested file: %v", err)
@@ -217,11 +221,13 @@ func TestFileModifiedTriggerStatFallbackDetectsLaterWrite(t *testing.T) {
 		t.Fatalf("create empty file: %v", err)
 	}
 	// Wait until the Create event has been processed (pending or watch-based
-	// firing are both acceptable observations of the event).
+	// firing are both acceptable observations of the event). Events are named
+	// under the symlink-resolved project root.
+	pendingKey := testutil.CanonicalPath(t, path)
 	deadline := time.Now().Add(triggerWaitDeadline)
 	for {
 		trigger.mu.Lock()
-		_, tracked := trigger.pending[path]
+		_, tracked := trigger.pending[pendingKey]
 		fired := trigger.fired
 		trigger.mu.Unlock()
 		if tracked || fired {

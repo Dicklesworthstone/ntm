@@ -976,7 +976,9 @@ func TestMonitorAttentionObservesTrackerDespitePaneCaptureFailure(t *testing.T) 
 		t.Fatalf("tracker completed %d scans during capture failure: %v", scans, scanErr)
 	}
 	rows, _, err := feed.Replay(0, 100)
-	if err != nil || len(rows) != 1 || rows[0].Type != robot.EventTypeBeadClosed || rows[0].Details["project_dir"] != project {
+	// Attention records the symlink-resolved project (macOS t.TempDir() is a
+	// /var -> /private/var alias).
+	if err != nil || len(rows) != 1 || rows[0].Type != robot.EventTypeBeadClosed || rows[0].Details["project_dir"] != testutil.CanonicalPath(t, project) {
 		t.Fatalf("pane failure disabled durable tracker observation: %+v %v", rows, err)
 	}
 }

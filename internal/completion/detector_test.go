@@ -1714,7 +1714,13 @@ cat "$source"
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cwd, err := os.Getwd(); err != nil || cwd != wantAmbient || os.Getenv("BEADS_DB") != foreignSource {
+	// os.Getwd returns $PWD's spelling, which t.Chdir sets to the unresolved
+	// path (macOS /var -> /private/var); compare the resolved directories.
+	cwd, err := os.Getwd()
+	if err == nil {
+		cwd, err = filepath.EvalSymlinks(cwd)
+	}
+	if err != nil || cwd != wantAmbient || os.Getenv("BEADS_DB") != foreignSource {
 		t.Fatalf("scoped command changed process state: cwd=%q error=%v BEADS_DB=%q", cwd, err, os.Getenv("BEADS_DB"))
 	}
 }

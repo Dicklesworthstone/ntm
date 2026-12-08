@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Dicklesworthstone/ntm/internal/state"
+	"github.com/Dicklesworthstone/ntm/tests/testutil"
 )
 
 func writeAttentionTracker(t *testing.T, project, records string) {
@@ -59,8 +60,11 @@ func TestTrackerAttentionPublishesHandoffsCommentsAndUnassignedCloses(t *testing
 	if events[1].Type != EventTypeBeadCommentAdded || !strings.Contains(events[1].Summary, "QUESTION:") {
 		t.Fatalf("new comment did not reach the feed: %+v", events[1])
 	}
+	// Attention records the symlink-resolved project (macOS t.TempDir() is a
+	// /var -> /private/var alias).
+	wantProject := testutil.CanonicalPath(t, project)
 	for _, event := range events {
-		if event.Session != "" || event.Details["project_dir"] != project || event.Details["bead_id"] != "self-picked" {
+		if event.Session != "" || event.Details["project_dir"] != wantProject || event.Details["bead_id"] != "self-picked" {
 			t.Fatalf("tracker event was assigned a guessed session or lost project identity: %+v", event)
 		}
 	}
@@ -169,7 +173,7 @@ func TestTrackerAttentionProjectsAreIndependentAndTextIsRedacted(t *testing.T) {
 		t.Fatal(err)
 	}
 	events, _, err := feed.Replay(0, 100)
-	if err != nil || len(events) != 1 || events[0].Details["project_dir"] != projects[0] {
+	if err != nil || len(events) != 1 || events[0].Details["project_dir"] != testutil.CanonicalPath(t, projects[0]) {
 		t.Fatalf("project observations contaminated each other: %+v err=%v", events, err)
 	}
 	encoded, err := json.Marshal(events)
