@@ -862,6 +862,43 @@ func TestGetActionableRecommendationsUsesPlanMembershipAndLiveBeadState(t *testi
 	}
 }
 
+// The planners score centrality on a [0,1] scale. bv's breakdown pagerank and
+// betweenness are already multiplied by its factor weights (at most 0.22 and
+// 0.20), so the graph signals must come from the *_norm fields. The breakdown
+// below is bv v0.29.1 --robot-triage output for a bead that unblocks two others.
+func TestGetActionableRecommendationsCarriesNormalizedGraphSignals(t *testing.T) {
+	installActionableRecommendationTestTools(
+		t,
+		`{"triage":{"recommendations":[{"id":"br-hub","title":"Core schema refactor","type":"task","status":"open","priority":2,"labels":[],"score":0.4038,"breakdown":{"pagerank":0.22,"betweenness":0.1,"blocker_ratio":0.13,"staleness":0,"priority_boost":0.05,"time_to_impact":0.02625,"urgency":0,"risk":0.0154,"pagerank_norm":1,"betweenness_norm":0.5,"blocker_ratio_norm":1,"staleness_norm":0,"priority_boost_norm":0.5,"time_to_impact_norm":0.2625,"urgency_norm":0,"risk_norm":0.154},"action":"Start work on this issue","reasons":["High PageRank"],"unblocks_ids":["stale-unblock"],"claimable":true}]}}`,
+		`{"plan":{"tracks":[{"track_id":"one","items":[{"id":"br-hub","title":"Core schema refactor","status":"open","priority":2,"unblocks":["br-a","br-b"]},{"id":"br-plan-only","title":"Plan only","status":"open","priority":2,"unblocks":["br-c"]}]}]}}`,
+		0,
+		`[{"id":"br-hub","issue_type":"task","labels":[]},{"id":"br-plan-only","issue_type":"task","labels":[]}]`,
+		`[{"id":"br-hub","issue_type":"task","labels":[]},{"id":"br-plan-only","issue_type":"task","labels":[]}]`,
+	)
+
+	projectDir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(projectDir, ".beads"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	recs, err := GetActionableRecommendationsContext(t.Context(), projectDir, 0)
+	if err != nil {
+		t.Fatalf("GetActionableRecommendationsContext() error: %v", err)
+	}
+	if len(recs) != 2 || recs[0].ID != "br-hub" || recs[1].ID != "br-plan-only" {
+		t.Fatalf("recommendations = %+v, want ranked hub then plan-only row", recs)
+	}
+	want := GraphSignals{UnblocksIDs: []string{"br-a", "br-b"}, PageRank: 1, Betweenness: 0.5}
+	if got := recs[0].GraphSignals(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("ranked graph signals = %+v, want normalized centrality with plan unblocks %+v", got, want)
+	}
+	// bv did not rank the plan-only row, so it has no centrality to report;
+	// its unblocks still come from the plan.
+	want = GraphSignals{UnblocksIDs: []string{"br-c"}}
+	if got := recs[1].GraphSignals(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("plan-only graph signals = %+v, want unblocks only %+v", got, want)
+	}
+}
+
 func TestGetActionableRecommendationsExcludesNonOpenPlanRowsBeforeLabelVerification(t *testing.T) {
 	installActionableRecommendationTestTools(
 		t,

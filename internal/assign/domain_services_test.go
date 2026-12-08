@@ -306,6 +306,35 @@ func TestDomainAtomicReservationPortAndReleaseReceipt(t *testing.T) {
 	}
 }
 
+// bd-k62mv: the dependency strategy hands scarce panes to the bead that
+// unblocks the most downstream work, but never ahead of a more urgent bead.
+func TestLegacyDependencyStrategyRanksUnblocksWithinPriority(t *testing.T) {
+	t.Parallel()
+	agents := []LegacyPlanAgent{
+		{Pane: tmux.Pane{ID: "%1", Index: 1}, AgentType: "codex", AgentName: "BluePeak"},
+		{Pane: tmux.Pane{ID: "%2", Index: 2}, AgentType: "claude", AgentName: "GreenLake"},
+	}
+	beads := []LegacyPlanBead{
+		{ID: "bd-leaf", Title: "Tidy logging", Priority: "P2"},
+		{ID: "bd-one", Title: "Wire config", Priority: "P2", UnblocksIDs: []string{"bd-x"}},
+		{ID: "bd-hub", Title: "Schema groundwork", Priority: "P2", UnblocksIDs: []string{"bd-a", "bd-b"}},
+		{ID: "bd-urgent", Title: "Rotate keys", Priority: "P1"},
+	}
+	plan := PlanLegacyStrategy(agents, beads, LegacyPlanOptions{Strategy: "dependency", AssignedAt: "2026-12-07T00:00:00Z"})
+	if len(plan) != 2 || plan[0].BeadID != "bd-urgent" || plan[1].BeadID != "bd-hub" {
+		t.Fatalf("dependency plan = %+v, want the P1 bead then the P2 bead with the most unblocks", plan)
+	}
+	if want := BuildReasoning(plan[0].AgentType, "Rotate keys", "P1", "dependency"); plan[0].Reasoning != want {
+		t.Fatalf("reasoning for a bead that unblocks nothing = %q, want unchanged %q", plan[0].Reasoning, want)
+	}
+	if !strings.HasPrefix(plan[1].Reasoning, "unblocks 2 items; ") {
+		t.Fatalf("hub reasoning = %q, want its unblock count named", plan[1].Reasoning)
+	}
+	if beads[0].ID != "bd-leaf" || beads[3].ID != "bd-urgent" {
+		t.Fatalf("planning reordered the caller's beads: %+v", beads)
+	}
+}
+
 func TestDomainPlannerDeterminismAndSingleStrategyBoost(t *testing.T) {
 	t.Parallel()
 

@@ -180,6 +180,29 @@ type BeadPreview struct {
 	// where `[assign] label_agent_types` routes the bead (ntm#415). It is
 	// planning input only and not part of any output schema.
 	Labels []string `json:"-"`
+	// Graph carries the verified plan's dependency-graph signals into
+	// assignment planning the same way. It is not part of any output schema.
+	Graph GraphSignals `json:"-"`
+}
+
+// GraphSignals is the dependency-graph evidence that assignment planners
+// score: the beads this one unblocks, and its PageRank and betweenness
+// normalized to [0,1] across open work.
+type GraphSignals struct {
+	UnblocksIDs []string
+	PageRank    float64
+	Betweenness float64
+}
+
+// GraphSignals extracts the recommendation's planning signals. Rows bv did not
+// rank (plan-only work) have no breakdown, so their centrality stays zero.
+func (r TriageRecommendation) GraphSignals() GraphSignals {
+	signals := GraphSignals{UnblocksIDs: append([]string(nil), r.UnblocksIDs...)}
+	if r.Breakdown != nil {
+		signals.PageRank = r.Breakdown.PagerankNorm
+		signals.Betweenness = r.Breakdown.BetweennessNorm
+	}
+	return signals
 }
 
 // BeadInProgress represents an in-progress bead with assignee
@@ -261,10 +284,15 @@ type BlockerToClear struct {
 	BlockedBy     []string `json:"blocked_by,omitempty"`
 }
 
-// ScoreBreakdown contains the components of a recommendation score
+// ScoreBreakdown contains the components of a recommendation score. Pagerank
+// and Betweenness are bv's weighted contributions to Score (at most 0.22 and
+// 0.20 with default weights); the *Norm fields are the same metrics before
+// weighting, normalized to [0,1] across open work.
 type ScoreBreakdown struct {
 	Pagerank                float64 `json:"pagerank"`
 	Betweenness             float64 `json:"betweenness"`
+	PagerankNorm            float64 `json:"pagerank_norm"`
+	BetweennessNorm         float64 `json:"betweenness_norm"`
 	BlockerRatio            float64 `json:"blocker_ratio"`
 	Staleness               float64 `json:"staleness"`
 	PriorityBoost           float64 `json:"priority_boost"`

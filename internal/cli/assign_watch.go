@@ -40,6 +40,9 @@ type UnblockedBead struct {
 	// Labels come from the verified plan and drive label routing (ntm#415).
 	// They are planning input only and not part of the watch output.
 	Labels []string `json:"-"`
+	// Graph comes from the verified plan too and feeds the planners' graph
+	// value and unblock impact. It is not part of the watch output either.
+	Graph bv.GraphSignals `json:"-"`
 }
 
 // DependencyAwareResult contains the result of an unblock check.
@@ -669,17 +672,7 @@ func PerformAutoReassignment(ctx context.Context, completedBeadID string, opts *
 		return result, nil
 	}
 
-	var unblockedBeads []bv.BeadPreview
-	for _, unblocked := range result.NewlyUnblocked {
-		unblockedBeads = append(unblockedBeads, bv.BeadPreview{
-			ID:       unblocked.ID,
-			Title:    unblocked.Title,
-			Priority: fmt.Sprintf("P%d", unblocked.Priority),
-			Labels:   append([]string(nil), unblocked.Labels...),
-		})
-	}
-
-	filteredBeads, excluded, err := FilterCyclicBeads(ctx, projectDir, unblockedBeads, opts.Verbose)
+	filteredBeads, excluded, err := FilterCyclicBeads(ctx, projectDir, unblockedBeadPreviews(result.NewlyUnblocked), opts.Verbose)
 	if err != nil {
 		return result, fmt.Errorf("filter auto-reassignment dependency cycles: %w", err)
 	}
@@ -777,6 +770,22 @@ func PerformAutoReassignment(ctx context.Context, completedBeadID string, opts *
 	return result, nil
 }
 
+// unblockedBeadPreviews turns verified newly unblocked beads into planner rows,
+// keeping the labels and graph signals the verified plan supplied.
+func unblockedBeadPreviews(unblocked []UnblockedBead) []bv.BeadPreview {
+	previews := make([]bv.BeadPreview, 0, len(unblocked))
+	for _, bead := range unblocked {
+		previews = append(previews, bv.BeadPreview{
+			ID:       bead.ID,
+			Title:    bead.Title,
+			Priority: fmt.Sprintf("P%d", bead.Priority),
+			Labels:   append([]string(nil), bead.Labels...),
+			Graph:    bead.Graph,
+		})
+	}
+	return previews
+}
+
 func filterNewlyUnblockedByVerifiedPlanForProject(
 	projectDir string,
 	newlyUnblocked []UnblockedBead,
@@ -826,6 +835,7 @@ func filterNewlyUnblockedByVerifiedPlanWithGate(
 		candidate.Title = recommendation.Title
 		candidate.Priority = recommendation.Priority
 		candidate.Labels = append([]string(nil), recommendation.Labels...)
+		candidate.Graph = recommendation.GraphSignals()
 		authorized = append(authorized, candidate)
 	}
 	return authorized, skipped

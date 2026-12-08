@@ -919,6 +919,7 @@ func partitionActionableRecommendationsForAssignment(
 			Title:    rec.Title,
 			Priority: fmt.Sprintf("P%d", rec.Priority),
 			Labels:   append([]string(nil), rec.Labels...),
+			Graph:    rec.GraphSignals(),
 		})
 	}
 	slices.SortStableFunc(ready, func(a, b bv.BeadPreview) int {
@@ -1688,6 +1689,7 @@ func generateAssignmentsLegacy(agents []assignAgentInfo, beads []bv.BeadPreview,
 			ID:                 bead.ID,
 			Title:              bead.Title,
 			Priority:           bead.Priority,
+			UnblocksIDs:        append([]string(nil), bead.Graph.UnblocksIDs...),
 			RequiredAgentTypes: routing.Requirement(bead.Labels),
 		})
 	}
@@ -1841,6 +1843,9 @@ func buildAssignAllocationBeads(beads []bv.BeadPreview, routing assignment.Label
 			TaskType:           taskType,
 			Priority:           assign.ParsePriorityString(bead.Priority),
 			Labels:             append([]string(nil), bead.Labels...),
+			UnblocksIDs:        append([]string(nil), bead.Graph.UnblocksIDs...),
+			PageRank:           bead.Graph.PageRank,
+			Betweenness:        bead.Graph.Betweenness,
 			ResourceCost:       assign.EstimateBeadResourceCost(bead.Title, taskType),
 			RequiredAgentTypes: routing.Requirement(bead.Labels),
 		})

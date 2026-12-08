@@ -18,6 +18,9 @@ type LegacyPlanBead struct {
 	ID       string
 	Title    string
 	Priority string
+	// UnblocksIDs are the beads this one unblocks when completed; the
+	// dependency strategy ranks on how many there are.
+	UnblocksIDs []string
 	// RequiredAgentTypes is the `[assign] label_agent_types` requirement
 	// (ntm#415). Every strategy skips panes it does not allow.
 	RequiredAgentTypes assignment.AgentTypeRequirement
@@ -479,6 +482,14 @@ func PlanLegacyStrategy(agents []LegacyPlanAgent, beads []LegacyPlanBead, opts L
 		}
 
 	case "dependency":
+		// Within a priority level, the bead that unblocks the most downstream
+		// work picks its pane first, so it is the one assigned when panes run out.
+		slices.SortStableFunc(beads, func(a, b LegacyPlanBead) int {
+			if byPriority := cmp.Compare(ParsePriorityString(a.Priority), ParsePriorityString(b.Priority)); byPriority != 0 {
+				return byPriority
+			}
+			return cmp.Compare(len(b.UnblocksIDs), len(a.UnblocksIDs))
+		})
 		usedAgents := make(map[string]bool)
 		for _, bead := range beads {
 			var bestAgent *LegacyPlanAgent
@@ -496,6 +507,10 @@ func PlanLegacyStrategy(agents []LegacyPlanAgent, beads []LegacyPlanBead, opts L
 			}
 
 			if bestAgent != nil {
+				reasoning := BuildReasoning(bestAgent.AgentType, bead.Title, bead.Priority, "dependency")
+				if unblocks := len(bead.UnblocksIDs); unblocks > 0 {
+					reasoning = fmt.Sprintf("unblocks %d items; %s", unblocks, reasoning)
+				}
 				items = append(items, LegacyPlanItem{
 					BeadID:     bead.ID,
 					BeadTitle:  bead.Title,
@@ -507,7 +522,7 @@ func PlanLegacyStrategy(agents []LegacyPlanAgent, beads []LegacyPlanBead, opts L
 					Status:     defaultStatus,
 					AssignedAt: assignedAt,
 					Score:      bestScore,
-					Reasoning:  BuildReasoning(bestAgent.AgentType, bead.Title, bead.Priority, "dependency"),
+					Reasoning:  reasoning,
 				})
 				usedAgents[bestAgent.Pane.Ref().StableKey()] = true
 			}

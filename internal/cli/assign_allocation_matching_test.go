@@ -4,7 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"math"
+	"os"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/Dicklesworthstone/ntm/internal/assign"
@@ -215,4 +218,108 @@ func TestAssignBalancedPlanningUsesWholeBatchMatching(t *testing.T) {
 	if byBead["bug"].AgentType != string(tmux.AgentCodex) || byBead["bug"].PaneID != "%42" {
 		t.Fatalf("bug lost its specialist Codex target: %+v", byBead["bug"])
 	}
+}
+
+// installGraphSignalAssignmentTools puts fake bv and br first on PATH and
+// returns the project they serve. bv ranks a leaf bug fix above a hub that
+// unblocks three beads (breakdowns in bv v0.29.1's --robot-triage shape, where
+// pagerank/betweenness are weighted and the *_norm fields are [0,1]); br
+// verifies both as open work.
+func installGraphSignalAssignmentTools(t *testing.T) string {
+	t.Helper()
+	projectDir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(projectDir, ".beads"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const triage = `{"triage":{"recommendations":[` +
+		`{"id":"bd-leaf","title":"Fix crash in config parser","type":"bug","status":"open","priority":2,"labels":[],"score":0.52,` +
+		`"breakdown":{"pagerank":0.0643,"betweenness":0,"blocker_ratio":0,"pagerank_norm":0.2922,"betweenness_norm":0,"blocker_ratio_norm":0},"reasons":["Stale"],"unblocks_ids":[]},` +
+		`{"id":"bd-hub","title":"Schema groundwork","type":"task","status":"open","priority":2,"labels":[],"score":0.40,` +
+		`"breakdown":{"pagerank":0.22,"betweenness":0.1,"blocker_ratio":0.13,"pagerank_norm":1,"betweenness_norm":0.5,"blocker_ratio_norm":1},"reasons":["High PageRank"],"unblocks_ids":["bd-a","bd-b","bd-c"]}]}}`
+	const plan = `{"plan":{"tracks":[{"track_id":"one","items":[` +
+		`{"id":"bd-leaf","title":"Fix crash in config parser","status":"open","priority":2,"unblocks":[]},` +
+		`{"id":"bd-hub","title":"Schema groundwork","status":"open","priority":2,"unblocks":["bd-a","bd-b","bd-c"]}]}]}}`
+	const tracked = `[{"id":"bd-leaf","issue_type":"bug","labels":[]},{"id":"bd-hub","issue_type":"task","labels":[]}]`
+	scripts := map[string]string{
+		"bv": "#!/bin/sh\ncase \" $* \" in\n" +
+			"  *' --robot-triage '*) printf '%s\\n' '" + triage + "' ;;\n" +
+			"  *' --robot-plan '*) printf '%s\\n' '" + plan + "' ;;\n" +
+			"  *) printf 'unexpected bv args: %s\\n' \"$*\" >&2; exit 64 ;;\nesac\n",
+		"br": "#!/bin/sh\ncase \" $* \" in\n" +
+			"  *' ready '*|*' list '*) printf '%s\\n' '" + tracked + "' ;;\n" +
+			"  *) printf 'unexpected br args: %s\\n' \"$*\" >&2; exit 64 ;;\nesac\n",
+	}
+	binDir := t.TempDir()
+	for name, script := range scripts {
+		if err := os.WriteFile(filepath.Join(binDir, name), []byte(script), 0o700); err != nil {
+			t.Fatalf("write fake %s: %v", name, err)
+		}
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	bv.InvalidateTriageCache()
+	t.Cleanup(bv.InvalidateTriageCache)
+	return projectDir
+}
+
+// bd-7wmn6, bd-ggqrd, bd-k62mv: bv's unblocks, PageRank and betweenness reach
+// every CLI planner. The leaf bug fix is the better capability match for the
+// lone Codex pane and bv ranks it first, so a planner that drops the graph
+// signals gives it the pane; one that scores them picks the hub.
+func TestAssignPlanningScoresBVGraphSignals(t *testing.T) {
+	projectDir := installGraphSignalAssignmentTools(t)
+	withAssignAllocationPressure(t, assign.AllocationPressure{Available: true, Level: "normal", AgentHeadroom: 8})
+
+	recs, err := loadActionableRecommendationsForAssignment(t.Context(), projectDir, false)
+	if err != nil {
+		t.Fatalf("load actionable work: %v", err)
+	}
+	noGate := func(string) bool { return false }
+	ready, skipped := partitionActionableRecommendationsForAssignment(recs, nil, noGate)
+	if len(ready) != 2 || len(skipped) != 0 || ready[0].ID != "bd-leaf" {
+		t.Fatalf("fixture premise: ready=%+v skipped=%+v, want the leaf ranked before the hub", ready, skipped)
+	}
+	agents := []assignAgentInfo{{pane: tmux.Pane{ID: "%41", Index: 1}, agentType: "codex", state: "idle", resourceHeadroom: 0.90}}
+	opts := func(strategy string) *AssignCommandOptions {
+		return &AssignCommandOptions{Strategy: strategy, ProjectDir: projectDir}
+	}
+
+	assertGraphScored := func(t *testing.T, beads []bv.BeadPreview) {
+		t.Helper()
+		items, plan := generateAssignmentsEnhancedWithPlan(t.Context(), agents, beads, opts("balanced"), true)
+		if plan == nil || len(items) != 1 {
+			t.Fatalf("items=%+v plan=%+v, want one recommendation", items, plan)
+		}
+		hub := items[0]
+		if hub.BeadID != "bd-hub" {
+			t.Fatalf("lone pane went to %s (%s), want the hub that unblocks three beads", hub.BeadID, hub.Reasoning)
+		}
+		// graph value 1.0*0.55 + 0.5*0.30 + (3/5)*0.15; unblock impact 3/5.
+		if c := hub.ScoreComponents; c == nil || c.GraphValue != 0.79 || c.UnblockImpact != 0.6 {
+			t.Fatalf("hub score components = %+v, want graph_value 0.79 and unblock_impact 0.6", c)
+		}
+		if !hasAssignReasonCode(hub, "graph_value") || !hasAssignReasonCode(hub, "unblock_impact") {
+			t.Fatalf("hub reason codes = %v, want graph_value and unblock_impact", hub.ReasonCodes)
+		}
+	}
+
+	t.Run("assign", func(t *testing.T) { assertGraphScored(t, ready) })
+
+	t.Run("watch auto-reassignment", func(t *testing.T) {
+		newlyUnblocked := []UnblockedBead{
+			{ID: "bd-leaf", PrevBlockers: []string{"bd-done"}, UnblockedByID: "bd-done"},
+			{ID: "bd-hub", PrevBlockers: []string{"bd-done"}, UnblockedByID: "bd-done"},
+		}
+		authorized, skipped := filterNewlyUnblockedByVerifiedPlanWithGate(newlyUnblocked, recs, nil, nil, noGate)
+		if len(authorized) != 2 || len(skipped) != 0 {
+			t.Fatalf("authorized=%+v skipped=%+v, want both newly unblocked beads verified", authorized, skipped)
+		}
+		assertGraphScored(t, unblockedBeadPreviews(authorized))
+	})
+
+	t.Run("dependency strategy", func(t *testing.T) {
+		items := generateAssignmentsEnhanced(t.Context(), agents, ready, opts("dependency"))
+		if len(items) != 1 || items[0].BeadID != "bd-hub" || !strings.HasPrefix(items[0].Reasoning, "unblocks 3 items; ") {
+			t.Fatalf("dependency plan = %+v, want the lone pane on the hub, citing its 3 unblocks", items)
+		}
+	})
 }
