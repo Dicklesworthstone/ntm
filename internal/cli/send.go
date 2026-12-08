@@ -3355,7 +3355,7 @@ func runKillProject(ctx context.Context, w io.Writer, project string, force bool
 		return err
 	}
 
-	sessions, err := tmux.ListSessions()
+	sessions, err := tmux.ListSessionsContext(ctx)
 	if err != nil {
 		return err
 	}
@@ -3371,9 +3371,18 @@ func runKillProject(ctx context.Context, w io.Writer, project string, force bool
 		return fmt.Errorf("no sessions found for project %q", project)
 	}
 
-	// Show what will be killed and confirm
+	// Pin every whole-session target before showing the batch confirmation.
+	// A later target may be replaced while an earlier one's hooks run.
+	lifetimes := make(map[string]tmux.SessionLifetime)
 	var names []string
 	for _, s := range targets {
+		if len(tags) == 0 {
+			observed, err := tmux.DefaultClient.ObserveSessionLifetimeContext(ctx, s.Name)
+			if err != nil {
+				return fmt.Errorf("observe project session %q: %w", s.Name, err)
+			}
+			lifetimes[s.Name] = observed
+		}
 		names = append(names, s.Name)
 	}
 
@@ -3388,7 +3397,11 @@ func runKillProject(ctx context.Context, w io.Writer, project string, force bool
 
 	var killErrors []string
 	for _, s := range targets {
-		if err := runKill(ctx, w, s.Name, true, tags, noHooks, summarize); err != nil {
+		killCtx := ctx
+		if observed, ok := lifetimes[s.Name]; ok {
+			killCtx = tmux.WithObservedSessionLifetime(ctx, observed)
+		}
+		if err := runKill(killCtx, w, s.Name, true, tags, noHooks, summarize); err != nil {
 			killErrors = append(killErrors, fmt.Sprintf("%s: %v", s.Name, err))
 		}
 	}
@@ -3460,6 +3473,14 @@ type killOutcome struct {
 
 func executeKill(ctx context.Context, req killRequest) (outcome killOutcome, err error) {
 	session, force, tags, summarize := req.session, req.force, req.tags, req.summarize
+	client := tmux.DefaultClient
+	var observed tmux.SessionLifetime
+	if len(tags) == 0 {
+		observed, err = client.ObserveSessionLifetimeContext(ctx, session)
+		if err != nil {
+			return outcome, fmt.Errorf("observe session before kill: %w", err)
+		}
+	}
 	notify := req.notify
 	if notify == nil {
 		notify = func(string, ...any) {}
@@ -3625,7 +3646,7 @@ func executeKill(ctx context.Context, req killRequest) (outcome killOutcome, err
 		outcome.message = fmt.Sprintf("Killed %d pane(s) matching tags", len(toKill))
 	} else {
 		if req.confirm != nil {
-			panes, err := tmux.GetPanes(session)
+			panes, err := client.ListSessionLifetimePanesContext(ctx, observed)
 			if err != nil {
 				return outcome, err
 			}
@@ -3640,21 +3661,18 @@ func executeKill(ctx context.Context, req killRequest) (outcome killOutcome, err
 		// Join the owning resident before recording the process subtree or
 		// ending its timeline. Recovery must not create another agent during
 		// shutdown.
-		local := tmux.DefaultClient.Remote == ""
+		local := client.Remote == ""
 		if local {
+			if err := client.CheckSessionLifetimeContext(ctx, observed); err != nil {
+				return outcome, err
+			}
 			if err := stopKillSessionMonitor(ctx, session); err != nil {
 				return outcome, fmt.Errorf("stopping session monitor before kill: %w", err)
 			}
 		}
-		panesForStop, err := tmux.GetPanes(session)
-		if err == nil {
-			addTimelineStopMarkers(session, panesForStop)
-		}
-
-		// Finalize timeline persistence before killing the session; a
-		// failure is reported but does not stop the kill.
-		if err := state.EndSessionTimeline(session); err != nil {
-			notify("⚠ Timeline finalization failed: %v\n", err)
+		panesForStop, err := client.ListSessionLifetimePanesContext(ctx, observed)
+		if err != nil {
+			return outcome, fmt.Errorf("inspect session before kill: %w", err)
 		}
 
 		// Collect the agent process subtree of every pane BEFORE killing the
@@ -3675,10 +3693,14 @@ func executeKill(ctx context.Context, req killRequest) (outcome killOutcome, err
 			orphanCandidates = collectKillPaneDescendants(panePIDs)
 		}
 
-		if err := tmux.KillSession(session); err != nil {
+		if err := client.KillSessionIfCurrentContext(ctx, observed); err != nil {
 			return outcome, err
 		}
 		outcome.killed = true
+		addTimelineStopMarkers(session, panesForStop)
+		if err := state.EndSessionTimeline(session); err != nil {
+			notify("⚠ Timeline finalization failed: %v\n", err)
+		}
 
 		// Reap any agent process subtrees that survived kill-session.
 		if local {

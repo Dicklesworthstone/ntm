@@ -4491,6 +4491,11 @@ func (c *Client) ObserveSessionLifetimeContext(ctx context.Context, name string)
 	if _, err := observed.condition(); err != nil {
 		return SessionLifetime{}, fmt.Errorf("session %q identity is unreadable: %w", name, err)
 	}
+	// Batch operations may carry the lifetime observed before confirmation.
+	// A later observation must never silently rebind them to a replacement.
+	if expected, ok := observedSessionLifetimeFromContext(ctx); ok && expected != observed {
+		return SessionLifetime{}, fmt.Errorf("session %s: %w", name, ErrSessionIdentityChanged)
+	}
 	return observed, nil
 }
 
