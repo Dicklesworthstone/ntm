@@ -3,7 +3,9 @@ package robot
 import (
 	"encoding/json"
 	"path/filepath"
+	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Dicklesworthstone/ntm/internal/state"
@@ -527,4 +529,83 @@ func (s *attentionReplayReadHookStore) GetAttentionItemStatesForCursors(cursors 
 		hook()
 	}
 	return states, err
+}
+
+func TestAttentionNoDeadlinePreservesMatchAfterStartCursorExpires(t *testing.T) {
+	var exitCode int
+	var matchedCursor int64
+	stdout, err := captureStdout(t, func() error {
+		synctest.Test(t, func(t *testing.T) {
+			feed := NewAttentionFeed(AttentionFeedConfig{JournalSize: 2, RetentionPeriod: time.Hour})
+			defer feed.Stop()
+			start := feed.Append(waitStateActionEvent(0))
+			go func() {
+				for range 2 {
+					time.Sleep(2 * time.Minute)
+					feed.Append(waitStateActionEvent(0))
+				}
+				time.Sleep(2 * time.Minute)
+				mail := feed.PublishMailPending("/project", "sender", "recipient", "review ready", 42, "")
+				matchedCursor = mail.Cursor
+			}()
+			exitCode = PrintAttention(AttentionOptions{
+				Feed:         feed,
+				SinceCursor:  start.Cursor,
+				Condition:    WaitConditionMailPending,
+				TimeoutSet:   true,
+				PollInterval: 15 * time.Second,
+			})
+		})
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out AttentionResponse
+	if err := json.Unmarshal([]byte(stdout), &out); err != nil {
+		t.Fatal(err)
+	}
+	if exitCode != 0 || out.WakeReason != "attention" || out.MatchedCondition != WaitConditionMailPending ||
+		out.TriggerEvent == nil || out.TriggerEvent.Cursor != matchedCursor || out.CursorInfo.EndCursor < matchedCursor {
+		t.Fatalf("exit=%d, response=%s", exitCode, stdout)
+	}
+	if out.Digest == nil || out.Digest.EventCount == 0 || !strings.Contains(out.CursorInfo.NextCommand, "--attention-timeout=0") {
+		t.Fatalf("missing digest or unbounded continuation: %s", stdout)
+	}
+}
+
+func TestAttentionDigestKeepsEvictedTrigger(t *testing.T) {
+	feed := NewAttentionFeed(AttentionFeedConfig{JournalSize: 2, RetentionPeriod: time.Hour})
+	defer feed.Stop()
+	start := feed.Append(waitStateActionEvent(0))
+	trigger := feed.PublishMailPending("/project", "sender", "recipient", "review ready", 42, "")
+	for range 3 {
+		feed.Append(waitStateActionEvent(0))
+	}
+	opts := DefaultAttentionDigestOptions()
+	if _, err := digestAfterAttentionWait(feed, start.Cursor, nil, opts); err == nil {
+		t.Fatal("expected expired cursor without a witnessed match")
+	}
+	digest, err := digestAfterAttentionWait(feed, start.Cursor, &trigger, opts)
+	if err != nil || digest.CursorEnd != trigger.Cursor || digest.EventCount != 1 {
+		t.Fatalf("evicted trigger digest = %+v, err = %v", digest, err)
+	}
+}
+
+func TestAttentionRejectsNegativeTimeout(t *testing.T) {
+	var code int
+	stdout, err := captureStdout(t, func() error {
+		code = PrintAttention(AttentionOptions{Timeout: -time.Second, TimeoutSet: true})
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out AttentionResponse
+	if err := json.Unmarshal([]byte(stdout), &out); err != nil {
+		t.Fatal(err)
+	}
+	if code != 1 || out.Success || out.ErrorCode != ErrCodeInvalidFlag {
+		t.Fatalf("exit=%d, response=%s", code, stdout)
+	}
 }

@@ -192,29 +192,14 @@ func GetAssignRecommendations(ctx context.Context, opts AssignOptions) ([]Distri
 	if err != nil {
 		return nil, err
 	}
-	assignableRecommendations, err := getAssignableActionableRecommendations(ctx, projectDir, 50)
+	actionable, err := bv.GetActionableRecommendationsContext(ctx, projectDir, 0)
 	if err != nil {
 		return nil, fmt.Errorf("read actionable Beads work: %w", err)
 	}
-	readyBeads := filterAssignableBeadPreviewsForProject(projectDir, assignableRecommendations, 0)
-
+	routing := bv.LabelAgentTypesForProject(projectDir)
+	readyBeads, _ := assignPlanningCandidates(projectDir, actionable, opts.Beads, idleAssignAgents(agents, idleAgentPanes), routing)
 	if len(readyBeads) == 0 {
-		return nil, nil // No ready work
-	}
-
-	// Filter to specific beads if requested
-	if len(opts.Beads) > 0 {
-		beadSet := make(map[string]bool)
-		for _, b := range opts.Beads {
-			beadSet[b] = true
-		}
-		var filtered []bv.BeadPreview
-		for _, b := range readyBeads {
-			if beadSet[b.ID] {
-				filtered = append(filtered, b)
-			}
-		}
-		readyBeads = filtered
+		return nil, nil
 	}
 
 	// Assign --relax is the score floor inside planAssignments. Do not also
@@ -229,7 +214,7 @@ func GetAssignRecommendations(ctx context.Context, opts AssignOptions) ([]Distri
 
 	// Generate recommendations through the strategy planner; each ready bead
 	// carries its dependency-graph signals for the graph-aware strategies.
-	recs := planAssignments(agents, readyBeads, strategy, idleAgentPanes, opts.Relax, bv.LabelAgentTypesForProject(projectDir))
+	recs := planAssignments(agents, readyBeads, strategy, idleAgentPanes, opts.Relax, routing)
 
 	// Convert to DistributeRecommendation format
 	var result []DistributeRecommendation
@@ -338,25 +323,8 @@ func GetAssign(ctx context.Context, opts AssignOptions) (*AssignOutput, error) {
 		return output, nil
 	}
 
-	// Filter to specific beads if requested
-	if len(opts.Beads) > 0 {
-		beadSet := make(map[string]bool)
-		for _, b := range opts.Beads {
-			beadSet[b] = true
-		}
-		var filtered []bv.TriageRecommendation
-		for _, recommendation := range actionable {
-			if beadSet[recommendation.ID] {
-				filtered = append(filtered, recommendation)
-			}
-		}
-		actionable = filtered
-	}
-	assignable, unassignable := classifyAssignableRecommendationsForProject(projectDir, actionable, 50)
-	readyBeads := filterAssignableBeadPreviewsForProject(projectDir, assignable, 0)
 	routing := bv.LabelAgentTypesForProject(projectDir)
-	readyBeads, unroutable := withoutUnroutableAssignBeads(readyBeads, idleAssignAgents(agents, idleAgentPanes), routing)
-	unassignable = append(unassignable, unroutable...)
+	readyBeads, unassignable := assignPlanningCandidates(projectDir, actionable, opts.Beads, idleAssignAgents(agents, idleAgentPanes), routing)
 
 	// Assign --relax is the score floor inside planAssignments. Do not also
 	// widen this pool to thinking agents; that would undo the eligibility gate.
@@ -724,14 +692,43 @@ func getAssignableActionableRecommendations(ctx context.Context, projectDir stri
 	return filterAssignableActionableRecommendationsForProject(projectDir, recommendations, limit), nil
 }
 
-func filterAssignableBeadPreviewsForProject(projectDir string, recommendations []bv.TriageRecommendation, limit int) []bv.BeadPreview {
-	return filterAssignableBeadPreviewsWithGate(recommendations, limit, func(label string) bool {
-		return bv.IsOperatorGatedLabelForProject(projectDir, label)
-	})
+// assignPlanningCandidates preserves BV rank among eligible work. Both robot
+// entry points must apply the same selection and routing gates before the
+// planning window so a higher-ranked ineligible row cannot crowd out work.
+func assignPlanningCandidates(projectDir string, recommendations []bv.TriageRecommendation, requested []string, idle []assignAgentInfo, routing assignmentstore.LabelAgentTypes) ([]bv.BeadPreview, []UnassignableBead) {
+	if len(requested) > 0 {
+		ids := make(map[string]bool, len(requested))
+		for _, id := range requested {
+			ids[strings.TrimSpace(id)] = true
+		}
+		selected := make([]bv.TriageRecommendation, 0, len(requested))
+		for _, rec := range recommendations {
+			if ids[strings.TrimSpace(rec.ID)] {
+				selected = append(selected, rec)
+			}
+		}
+		recommendations = selected
+	}
+
+	assignable, excluded := classifyAssignableRecommendationsForProject(projectDir, recommendations, 0)
+	ready, unroutable := withoutUnroutableAssignBeads(assignmentBeadPreviews(assignable), idle, routing)
+	excluded = append(excluded, unroutable...)
+
+	const window = 50
+	if len(ready) > window {
+		for _, bead := range ready[window:] {
+			excluded = append(excluded, UnassignableBead{ID: bead.ID, Title: bead.Title, Reason: "recommendation limit reached"})
+		}
+		ready = ready[:window]
+	}
+	return ready, excluded
 }
 
 func filterAssignableBeadPreviewsWithGate(recommendations []bv.TriageRecommendation, limit int, operatorGated func(string) bool) []bv.BeadPreview {
-	assignable := filterAssignableActionableRecommendationsWithGate(recommendations, limit, operatorGated)
+	return assignmentBeadPreviews(filterAssignableActionableRecommendationsWithGate(recommendations, limit, operatorGated))
+}
+
+func assignmentBeadPreviews(assignable []bv.TriageRecommendation) []bv.BeadPreview {
 	previews := make([]bv.BeadPreview, 0, len(assignable))
 	for _, recommendation := range assignable {
 		previews = append(previews, bv.BeadPreview{
@@ -953,30 +950,71 @@ func withoutUnroutableAssignBeads(beads []bv.BeadPreview, idleAgentDetails []ass
 	return kept, unroutable
 }
 
-// sequentialAssignments implements the "simple" strategy: pair beads with
-// idle agents in order, with no strategy scoring. Confidence is the raw
-// capability score for the pairing and the reasoning says exactly that.
-// Each bead takes the first unused idle agent its routing labels allow, so
-// without routing labels bead i pairs with agent i.
-func sequentialAssignments(idleAgentDetails []assignAgentInfo, beads []bv.BeadPreview, routing assignmentstore.LabelAgentTypes) []AssignRecommend {
-	recommendations := make([]AssignRecommend, 0)
-	used := make([]bool, len(idleAgentDetails))
-	for _, bead := range beads {
-		if len(recommendations) >= len(idleAgentDetails) {
-			break // Every idle agent has a bead
-		}
-		requirement := routing.Requirement(bead.Labels)
-		chosen := -1
-		for index, candidate := range idleAgentDetails {
-			if !used[index] && requirement.Allows(tmux.AgentType(candidate.agentType)) {
-				chosen = index
-				break
+// matchRankedBeads places beads in strategy order. Prefer a free pane, then
+// try to move already selected beads to other eligible panes. A failed search
+// leaves all earlier placements intact. The result maps bead to pane index,
+// with -1 for work that could not fit.
+func matchRankedBeads(beadCount, paneCount int, allows func(bead, pane int) bool) []int {
+	chosen := make([]int, beadCount)
+	for i := range chosen {
+		chosen[i] = -1
+	}
+	owner := make([]int, paneCount)
+	for i := range owner {
+		owner[i] = -1
+	}
+
+	var place func(int, []bool) bool
+	place = func(bead int, visited []bool) bool {
+		for pane, occupant := range owner {
+			if occupant == -1 && allows(bead, pane) {
+				owner[pane], chosen[bead] = bead, pane
+				return true
 			}
 		}
+		for pane, occupant := range owner {
+			if occupant < 0 || visited[pane] || !allows(bead, pane) {
+				continue
+			}
+			visited[pane] = true
+			if place(occupant, visited) {
+				owner[pane], chosen[bead] = bead, pane
+				return true
+			}
+		}
+		return false
+	}
+
+	free := paneCount
+	visited := make([]bool, paneCount)
+	for bead := range chosen {
+		if free == 0 {
+			break
+		}
+		clear(visited)
+		if place(bead, visited) {
+			free--
+		}
+	}
+	return chosen
+}
+
+// sequentialAssignments implements the "simple" strategy: pair beads with
+// idle agents in order, moving a flexible bead only to fit more routed work.
+func sequentialAssignments(idleAgentDetails []assignAgentInfo, beads []bv.BeadPreview, routing assignmentstore.LabelAgentTypes) []AssignRecommend {
+	recommendations := make([]AssignRecommend, 0)
+	requirements := make([]assignmentstore.AgentTypeRequirement, len(beads))
+	for i, bead := range beads {
+		requirements[i] = routing.Requirement(bead.Labels)
+	}
+	placements := matchRankedBeads(len(beads), len(idleAgentDetails), func(bead, pane int) bool {
+		return requirements[bead].Allows(tmux.AgentType(idleAgentDetails[pane].agentType))
+	})
+	for i, chosen := range placements {
 		if chosen < 0 {
 			continue
 		}
-		used[chosen] = true
+		bead := beads[i]
 		agent := idleAgentDetails[chosen]
 
 		confidence := calculateConfidence(agent.agentType, bead)

@@ -1567,24 +1567,17 @@ func allocateBulkAssignBeads(panes []bulkPane, beads []bulkBead) bulkAssignPlan 
 		return plan
 	}
 
-	// Beads take panes in order, each the first free pane its routing labels
-	// allow (ntm#415). Without routing labels this pairs bead i with pane i.
+	placements := matchRankedBeads(len(beads), len(panes), func(bead, pane int) bool {
+		return beads[bead].RequiredAgentTypes.Allows(tmux.AgentType(panes[pane].AgentType))
+	})
 	used := make([]bool, len(panes))
-	free := len(panes)
-	for _, bead := range beads {
-		chosen := -1
-		for index := 0; free > 0 && index < len(panes); index++ {
-			if !used[index] && bead.RequiredAgentTypes.Allows(tmux.AgentType(panes[index].AgentType)) {
-				chosen = index
-				break
-			}
-		}
+	for i, chosen := range placements {
+		bead := beads[i]
 		if chosen < 0 {
 			plan.UnassignedBeads = append(plan.UnassignedBeads, bead.ID)
 			continue
 		}
 		used[chosen] = true
-		free--
 		pane := panes[chosen]
 		assignment := BulkAssignAssignment{
 			Pane:           pane.Ref.Canonical(multiWindow),

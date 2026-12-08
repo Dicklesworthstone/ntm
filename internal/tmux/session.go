@@ -4491,6 +4491,11 @@ func (c *Client) ObserveSessionLifetimeContext(ctx context.Context, name string)
 	if _, err := observed.condition(); err != nil {
 		return SessionLifetime{}, fmt.Errorf("session %q identity is unreadable: %w", name, err)
 	}
+	// Batch operations may carry the lifetime observed before confirmation.
+	// A later observation must never silently rebind them to a replacement.
+	if expected, ok := observedSessionLifetimeFromContext(ctx); ok && expected != observed {
+		return SessionLifetime{}, fmt.Errorf("session %s: %w", name, ErrSessionIdentityChanged)
+	}
 	return observed, nil
 }
 
@@ -4571,22 +4576,53 @@ func (c *Client) KillSessionIfCurrentContext(ctx context.Context, observed Sessi
 	if err != nil {
 		return fmt.Errorf("session %s: %w", observed.Name, ErrSessionIdentityChanged)
 	}
-	// if-shell resolves a missing target to no session, which fails the
-	// condition, so a vanished session takes the refusal branch.
-	out, err := c.RunContext(ctx, "if-shell", "-F", "-t", observed.ID, condition,
-		"kill-session -t "+ShellQuote(observed.ID), "display-message -p ntm_session_identity_changed")
+	return c.killIfCurrent(ctx, observed.ID, condition, "kill-session", "session "+observed.Name, ErrSessionIdentityChanged)
+}
+
+// KillTaggedPaneIfCurrentContext removes a pane only while its session, process,
+// and title (the source of NTM's tags) still match the selection.
+func (c *Client) KillTaggedPaneIfCurrentContext(ctx context.Context, observed SessionLifetime, pane Pane) error {
+	if err := validatePhysicalPaneTarget(ctx, pane.ID); err != nil {
+		return err
+	}
+	sessionCondition, err := observed.condition()
+	if err != nil {
+		return fmt.Errorf("session %s: %w", observed.Name, ErrSessionIdentityChanged)
+	}
+	if len(pane.Tags) == 0 || pane.Title == "" || strings.IndexFunc(pane.Title, unicode.IsControl) >= 0 {
+		return fmt.Errorf("pane %s has no comparable tagged title: %w", pane.ID, ErrPaneIdentityChanged)
+	}
+	// A remain-on-exit pane may have no PID. Pin its dead state so a
+	// subsequent respawn under the same physical pane ID is still refused.
+	processCondition := "#{==:#{pane_dead},1}"
+	if !pane.Dead {
+		if pane.PID <= 0 {
+			return fmt.Errorf("pane %s has no current process: %w", pane.ID, ErrPaneIdentityChanged)
+		}
+		processCondition = fmt.Sprintf("#{&&:#{==:#{pane_dead},0},#{==:#{pane_pid},%d}}", pane.PID)
+	}
+	condition := "#{&&:" + sessionCondition + ",#{&&:#{==:#{pane_id}," + pane.ID + "}," +
+		"#{&&:" + processCondition + ",#{==:#{pane_title}," + formatLiteralEscaper.Replace(pane.Title) + "}}}}"
+	return c.killIfCurrent(ctx, pane.ID, condition, "kill-pane", "pane "+pane.ID, ErrPaneIdentityChanged)
+}
+
+func (c *Client) killIfCurrent(ctx context.Context, target, condition, command, subject string, changed error) error {
+	// if-shell may use a fallback target if the selected one is gone. Both
+	// predicates include the physical target ID, so that branch cannot kill.
+	out, err := c.RunContext(ctx, "if-shell", "-F", "-t", target, condition,
+		command+" -t "+ShellQuote(target), "display-message -p ntm_session_identity_changed")
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		switch ClassifyCommandError(err).Kind {
 		case CommandErrorSessionNotFound, CommandErrorPaneNotFound, CommandErrorNoServer:
-			return fmt.Errorf("session %s: %w", observed.Name, ErrSessionIdentityChanged)
+			return fmt.Errorf("%s: %w", subject, changed)
 		}
-		return fmt.Errorf("kill session %s: %w", observed.Name, err)
+		return fmt.Errorf("kill %s: %w", subject, err)
 	}
 	if out != "" {
-		return fmt.Errorf("session %s: %w", observed.Name, ErrSessionIdentityChanged)
+		return fmt.Errorf("%s: %w", subject, changed)
 	}
 	return nil
 }

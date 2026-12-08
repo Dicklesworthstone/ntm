@@ -25,6 +25,7 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/redaction"
 	"github.com/Dicklesworthstone/ntm/internal/robot"
 	sessionPkg "github.com/Dicklesworthstone/ntm/internal/session"
+	"github.com/Dicklesworthstone/ntm/internal/state"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 	"github.com/Dicklesworthstone/ntm/internal/tools"
 	"github.com/Dicklesworthstone/ntm/tests/testutil"
@@ -3268,8 +3269,13 @@ func killResidentFixture(t *testing.T) string {
 printf '%s\n' "$*" >> "$NTM_KILL_TEST_LOG"
 case "$1" in
   list-sessions) echo 'shutdown-target_NTM_SEP_1_NTM_SEP_0_NTM_SEP_today' ;;
-  list-panes) echo '%91_NTM_SEP_1_NTM_SEP_shutdown-target__cc_1[work]_NTM_SEP_claude_NTM_SEP_80_NTM_SEP_24_NTM_SEP_1_NTM_SEP_0_NTM_SEP_0_NTM_SEP_cc_NTM_SEP__NTM_SEP__NTM_SEP_0' ;;
-  display-message) printf '%s\n' "$NTM_KILL_TEST_CWD" ;;
+  list-panes) echo '%91_NTM_SEP_1_NTM_SEP_shutdown-target__cc_1[work]_NTM_SEP_claude_NTM_SEP_80_NTM_SEP_24_NTM_SEP_1_NTM_SEP_2147483647_NTM_SEP_0_NTM_SEP_cc_NTM_SEP__NTM_SEP__NTM_SEP_0' ;;
+  display-message)
+    case "$*" in
+      *'#{session_id}_NTM_SEP_#{pid}'*) echo '$0_NTM_SEP_91_NTM_SEP_100_NTM_SEP_/private/tmux' ;;
+      *) printf '%s\n' "$NTM_KILL_TEST_CWD" ;;
+    esac
+    ;;
 esac
 `
 	bin := filepath.Join(dir, "tmux")
@@ -3355,12 +3361,60 @@ func TestKillWaitsForResidentShutdownBeforeSessionMutation(t *testing.T) {
 					return
 				}
 				joined := strings.Index(string(after), "monitor-joined")
-				killed := strings.Index(string(after), "kill-session -t =shutdown-target")
+				killed := strings.Index(string(after), "kill-session -t '$0'")
 				if err != nil || joined < 0 || killed <= joined || !strings.Contains(string(after)[joined:], "list-panes") {
 					t.Fatalf("kill must snapshot and mutate only after resident joined: err=%v calls=%s", err, after)
 				}
 			})
 		}
+	}
+}
+
+// Later sessions in a project kill inherit the identity selected before the
+// batch confirmation, even if the name was reused while earlier sessions quit.
+func TestKillHonorsPreviouslySelectedProjectSession(t *testing.T) {
+	logPath := killResidentFixture(t)
+	expected := tmux.SessionLifetime{
+		Name: "shutdown-target", ID: "$7", ServerPID: 91, ServerStart: 100, SocketPath: "/private/tmux",
+	}
+	ctx := tmux.WithObservedSessionLifetime(t.Context(), expected)
+	_, err := buildKillResponse(ctx, expected.Name, true, nil, true, false)
+	if !errors.Is(err, tmux.ErrSessionIdentityChanged) {
+		t.Fatalf("kill with replaced project target: got %v", err)
+	}
+	calls, err := os.ReadFile(logPath)
+	if err != nil || strings.Contains(string(calls), "kill-session") {
+		t.Fatalf("stale project kill attempted a mutation: %s, err=%v", calls, err)
+	}
+}
+
+// Replace the original at tmux's final mutation boundary. The new server
+// deliberately reuses its session ID, pane ID, and session name.
+func TestKillRefusesReusedSessionAtQueuedMutation(t *testing.T) {
+	if runIsolatedCLITestPrivateTmux(t) {
+		return
+	}
+	e := newLiveEnsembleStop(t, "kill-restarted")
+	e.startAgent(t, e.session, filepath.Join(e.dir, "original.log"), ensembleStopOriginalWork)
+	pidFile := filepath.Join(e.dir, "replacement.pid")
+	e.raceAt(t, "kill-session", 1, e.replaceHook(true, filepath.Join(e.dir, "replacement.log"), pidFile))
+
+	oldStop, oldReap := stopKillSessionMonitor, reapKillOrphans
+	t.Cleanup(func() { stopKillSessionMonitor, reapKillOrphans = oldStop, oldReap })
+	stopKillSessionMonitor = func(context.Context, string) error { return nil }
+	reapKillOrphans = func([]int) { t.Error("reaped descendants after refused kill") }
+	response, err := buildKillResponse(t.Context(), e.session, true, nil, true, false)
+	if !errors.Is(err, tmux.ErrSessionIdentityChanged) || response != nil {
+		t.Fatalf("replaced session: receipt=%+v err=%v, calls:\n%s", response, err, e.race.CallLog(t))
+	}
+	for _, marker := range state.GetGlobalTimelineTracker().GetMarkersForSession(e.session, time.Time{}, time.Time{}) {
+		if marker.Type == state.MarkerStop {
+			t.Fatal("refused kill marked the session stopped")
+		}
+	}
+	pid, err := os.ReadFile(pidFile)
+	if err != nil || !e.exists(e.session) || e.panePID(t, e.session) != strings.TrimSpace(string(pid)) {
+		t.Fatalf("replacement agent did not survive: pid=%q err=%v", pid, err)
 	}
 }
 
@@ -3387,10 +3441,47 @@ func TestKillTaggedPanesKeepsResidentRunning(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !strings.Contains(string(calls), "kill-pane -t %91") || strings.Contains(string(calls), "kill-session") {
+			if !strings.Contains(string(calls), "kill-pane -t '%91'") || strings.Contains(string(calls), "kill-session") {
 				t.Fatalf("partial kill did not keep the session: %s", calls)
 			}
 		})
+	}
+}
+
+func TestKillTagChangeBeforeQueuedMutationPreservesAgent(t *testing.T) {
+	if runIsolatedCLITestPrivateTmux(t) {
+		return
+	}
+	e := newLiveEnsembleStop(t, "kill-tagged")
+	e.startAgent(t, e.session, filepath.Join(e.dir, "agent.log"), ensembleStopOriginalWork)
+	target := "=" + e.session + ":"
+	// The title is untrusted pane output. Its punctuation and literal tmux
+	// expansion must remain data both in the comparison and in command argv.
+	title := e.session + `__cc_1[work,#{pane_id};'quoted'"title"]`
+	setTaggedTitle := func() {
+		e.tmux(t, "select-pane", "-t", target, "-T", title)
+		// Some tmux versions expand -T as a format themselves.
+		if got := e.tmux(t, "display-message", "-p", "-t", target, "#{pane_title}"); got != title {
+			e.tmux(t, "select-pane", "-t", target, "-T", strings.ReplaceAll(title, "#", "##"))
+		}
+		if got := e.tmux(t, "display-message", "-p", "-t", target, "#{pane_title}"); got != title {
+			t.Fatalf("fixture title = %q, want literal %q", got, title)
+		}
+	}
+	setTaggedTitle()
+	pid := e.panePID(t, e.session)
+	q := tmux.ShellQuote
+	e.raceAt(t, "kill-pane", 1, q(e.realTmux)+" select-pane -t "+q(target)+" -T "+q(e.session+"__cc_1[other]"))
+
+	_, err := buildKillResponse(t.Context(), e.session, true, []string{"work"}, true, false)
+	if !errors.Is(err, tmux.ErrPaneIdentityChanged) || !e.exists(e.session) || e.panePID(t, e.session) != pid {
+		t.Fatalf("kill after tag change: err=%v, calls:\n%s", err, e.race.CallLog(t))
+	}
+	// The surviving pane can still be killed when its literal title matches.
+	setTaggedTitle()
+	response, err := buildKillResponse(t.Context(), e.session, true, []string{"work"}, true, false)
+	if err != nil || response == nil || !response.Killed || e.exists(e.session) {
+		t.Fatalf("kill with matching tags: receipt=%+v err=%v, calls:\n%s", response, err, e.race.CallLog(t))
 	}
 }
 
@@ -3436,7 +3527,7 @@ exec /bin/sh -c "$3"
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !strings.Contains(string(calls), "remote-host operator@remote.example") || !strings.Contains(string(calls), "kill-session -t =shutdown-target") {
+			if !strings.Contains(string(calls), "remote-host operator@remote.example") || !strings.Contains(string(calls), "kill-session -t '$0'") {
 				t.Fatalf("remote session was not killed: %s", calls)
 			}
 		})

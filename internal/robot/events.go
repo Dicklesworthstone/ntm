@@ -538,6 +538,9 @@ func filterAttentionEventsByProfile(events []AttentionEvent, profile string) []A
 
 func buildAttentionNextCommand(opts AttentionOptions, cursor int64) string {
 	parts := []string{fmt.Sprintf("ntm --robot-attention --attention-cursor=%d", cursor)}
+	if opts.TimeoutSet && opts.Timeout == 0 {
+		parts = append(parts, "--attention-timeout=0")
+	}
 	if opts.Session != "" {
 		parts = append(parts, fmt.Sprintf("--attention-session=%s", opts.Session))
 	}
@@ -1102,8 +1105,9 @@ type AttentionOptions struct {
 	// Session filters attention to a specific session.
 	Session string
 
-	// Timeout is how long to wait for attention before returning (default: 5m).
-	Timeout time.Duration
+	// Timeout defaults to five minutes. An explicitly set zero waits indefinitely.
+	Timeout    time.Duration
+	TimeoutSet bool
 
 	// PollInterval is how often to check for attention (default: 1s).
 	PollInterval time.Duration
@@ -1191,7 +1195,15 @@ func printAttentionResponse(output AttentionResponse, exitCode int) int {
 // then wake with a compact digest. Returns exit code 0 on attention, 1 on timeout.
 func PrintAttention(opts AttentionOptions) int {
 	// Apply defaults
-	if opts.Timeout <= 0 {
+	if opts.Timeout < 0 {
+		return printAttentionResponse(AttentionResponse{
+			RobotResponse: NewErrorResponse(errors.New("attention timeout cannot be negative"), ErrCodeInvalidFlag, "Use --attention-timeout=0 for no deadline"),
+			WakeReason:    "error",
+			Digest:        &AttentionDigest{},
+			CursorInfo:    AttentionCursorInfo{StartCursor: opts.SinceCursor},
+		}, 1)
+	}
+	if opts.Timeout == 0 && !opts.TimeoutSet {
 		opts.Timeout = 5 * time.Minute
 	}
 	if opts.PollInterval <= 0 {
@@ -1262,7 +1274,7 @@ func PrintAttention(opts AttentionOptions) int {
 
 	// Polling loop for attention conditions
 	for {
-		if time.Now().After(deadline) {
+		if opts.Timeout > 0 && !time.Now().Before(deadline) {
 			wakeReason = "timeout"
 			break
 		}
@@ -1316,7 +1328,11 @@ func PrintAttention(opts AttentionOptions) int {
 			finalCursor = attentionCursor
 		}
 
-		time.Sleep(opts.PollInterval)
+		pause := opts.PollInterval
+		if opts.Timeout > 0 {
+			pause = min(pause, time.Until(deadline))
+		}
+		time.Sleep(pause)
 	}
 
 	waitedSeconds := time.Since(startTime).Seconds()
@@ -1332,7 +1348,7 @@ func PrintAttention(opts AttentionOptions) int {
 	}
 	digestOpts = applyProfileToDigestOptions(opts.Profile, digestOpts)
 
-	digest, err := feed.Digest(opts.SinceCursor, digestOpts)
+	digest, err := digestAfterAttentionWait(feed, opts.SinceCursor, triggerEvent, digestOpts)
 	if err != nil {
 		var cursorErr *CursorExpiredError
 		if errors.As(err, &cursorErr) {
@@ -1370,10 +1386,7 @@ func PrintAttention(opts AttentionOptions) int {
 
 	// Only inspected replay pages establish a continuation. A later Stats
 	// read may include an external event absent from this digest.
-	endCursor := digest.CursorEnd
-	if endCursor == 0 && finalCursor > 0 {
-		endCursor = finalCursor
-	}
+	endCursor := max(digest.CursorEnd, finalCursor)
 
 	cursorInfo := AttentionCursorInfo{
 		StartCursor:  opts.SinceCursor,
@@ -1405,6 +1418,27 @@ func PrintAttention(opts AttentionOptions) int {
 		CursorInfo:       cursorInfo,
 		ReplayWindow:     replayWindow,
 	}, exitCode)
+}
+
+// An armed wait can outlive its starting cursor even though it has kept up
+// with every replay page. Preserve the observed match and digest as much of
+// the original window as the feed can still replay.
+func digestAfterAttentionWait(feed *AttentionFeed, since int64, trigger *AttentionEvent, opts AttentionDigestOptions) (*AttentionDigest, error) {
+	digest, err := feed.Digest(since, opts)
+	var expired *CursorExpiredError
+	if trigger == nil || !errors.As(err, &expired) {
+		return digest, err
+	}
+	if expired.EarliestCursor <= trigger.Cursor {
+		digest, err = feed.Digest(expired.EarliestCursor-1, opts)
+		if !errors.As(err, &expired) {
+			return digest, err
+		}
+	}
+	// Retention advanced past the match itself. The poll already observed
+	// and scoped this event, including project-wide mail in a session wait.
+	opts.Session = ""
+	return BuildAttentionDigest([]AttentionEvent{*trigger}, trigger.Cursor-1, trigger.Cursor, opts), nil
 }
 
 // AttentionQueryOptions configures non-blocking cursor-based attention queries

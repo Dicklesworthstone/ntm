@@ -1511,6 +1511,7 @@ func getAssignOutputEnhanced(ctx context.Context, opts *AssignCommandOptions) (*
 		readyBeads, unroutableBeads = withoutUnroutableBeads(readyBeads, candidateAgents, assignLabelAgentTypes(opts))
 		allSkipped = append(allSkipped, unroutableBeads...)
 	}
+	candidatePool := readyBeads
 	if len(readyBeads) > assignPlanningWindow {
 		readyBeads = readyBeads[:assignPlanningWindow]
 	}
@@ -1550,7 +1551,18 @@ func getAssignOutputEnhanced(ctx context.Context, opts *AssignCommandOptions) (*
 		return redactAssignOutputForProjection(result), nil
 	}
 
-	assignments, allocationPlan := generateAssignmentsEnhancedWithPlan(ctx, candidateAgents, readyBeads, opts, true)
+	livePlan, err := readAssignmentPreflight(ctx, projectDir, opts.Auto, func() (liveAssignmentPlan, error) {
+		return planLiveAssignments(ctx, projectDir, candidateAgents, candidatePool, opts)
+	})
+	if err != nil {
+		return nil, err
+	}
+	result.Summary.TotalBeadCount += len(livePlan.candidates) + len(livePlan.skipped) - len(readyBeads)
+	result.Summary.ActionableCount = len(livePlan.candidates)
+	result.Summary.BlockedCount += countSkippedByReason(livePlan.skipped, "blocked_by_dependency")
+	result.Skipped = append(result.Skipped, livePlan.skipped...)
+	readyBeads = livePlan.candidates
+	assignments, allocationPlan := livePlan.assignments, livePlan.allocation
 	result.Allocation = assignAllocationView(allocationPlan)
 	if allocationPlan != nil && allocationPlan.Decision == assign.AllocationDecisionDefer && len(assignments) == 0 {
 		for _, bead := range readyBeads {
@@ -1608,6 +1620,65 @@ func redactAssignOutputForProjection(output *AssignOutputEnhanced) *AssignOutput
 func generateAssignmentsEnhanced(ctx context.Context, agents []assignAgentInfo, beads []bv.BeadPreview, opts *AssignCommandOptions) []AssignmentItem {
 	assignments, _ := generateAssignmentsEnhancedWithPlan(ctx, agents, beads, opts, true)
 	return assignments
+}
+
+type liveAssignmentPlan struct {
+	assignments []AssignmentItem
+	allocation  *assign.AllocationPlan
+	candidates  []bv.BeadPreview
+	skipped     []SkippedItem
+}
+
+// Recheck the proposed batch against br before presenting or dispatching it.
+// A stale candidate should free its seat for another recommendation in this
+// scan. The guarded claim still checks for changes after this read.
+func planLiveAssignments(ctx context.Context, projectDir string, agents []assignAgentInfo, candidates []bv.BeadPreview, opts *AssignCommandOptions) (liveAssignmentPlan, error) {
+	var plan liveAssignmentPlan
+	verified := make(map[string]bool)
+	for len(candidates) > 0 {
+		plan.candidates = candidates[:min(len(candidates), assignPlanningWindow)]
+		plan.assignments, plan.allocation = generateAssignmentsEnhancedWithPlan(ctx, agents, plan.candidates, opts, true)
+		batch := plan.assignments
+		if opts.Limit > 0 && opts.Limit < len(batch) {
+			batch = batch[:opts.Limit]
+		}
+		refused := make(map[string]bool)
+		for _, item := range batch {
+			if verified[item.BeadID] {
+				continue
+			}
+			details, err := getBeadAssignmentDetailsForAssignment(ctx, projectDir, item.BeadID)
+			if err != nil {
+				return liveAssignmentPlan{}, fmt.Errorf("verify proposed assignment %s: %w", item.BeadID, err)
+			}
+			if details == nil || details.ID != item.BeadID {
+				return liveAssignmentPlan{}, fmt.Errorf("tracker did not identify proposed assignment %s", item.BeadID)
+			}
+			if len(details.BlockedBy) > 0 {
+				plan.skipped = append(plan.skipped, SkippedItem{
+					BeadID:       item.BeadID,
+					Reason:       "blocked_by_dependency",
+					BlockedByIDs: append([]string(nil), details.BlockedBy...),
+				})
+				refused[item.BeadID] = true
+			}
+			verified[item.BeadID] = true
+		}
+		if len(refused) == 0 {
+			return plan, nil
+		}
+		remaining := make([]bv.BeadPreview, 0, len(candidates)-len(refused))
+		for _, candidate := range candidates {
+			if !refused[candidate.ID] {
+				remaining = append(remaining, candidate)
+			}
+		}
+		candidates = remaining
+	}
+	plan.candidates = nil
+	plan.assignments = []AssignmentItem{}
+	plan.allocation = nil
+	return plan, nil
 }
 
 func generateAssignmentsEnhancedWithPlan(ctx context.Context, agents []assignAgentInfo, beads []bv.BeadPreview, opts *AssignCommandOptions, bvAvailable bool) ([]AssignmentItem, *assign.AllocationPlan) {

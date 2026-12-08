@@ -2146,6 +2146,54 @@ func TestEnsureAuthoritativeAssignmentPolicyReusesExactProject(t *testing.T) {
 	}
 }
 
+// An unflushed dependency can leave an open bead at the front of BV's plan.
+// Preview and watch should find a replacement before touching the claim ledger.
+func TestPlanLiveAssignmentsReplacesBlockedCandidate(t *testing.T) {
+	original := getBeadAssignmentDetailsForAssignment
+	t.Cleanup(func() { getBeadAssignmentDetailsForAssignment = original })
+	project := t.TempDir()
+	var reads []string
+	getBeadAssignmentDetailsForAssignment = func(_ context.Context, dir, id string) (*bv.BeadAssignmentDetails, error) {
+		if dir != project {
+			t.Fatalf("read from %q, want %q", dir, project)
+		}
+		reads = append(reads, id)
+		details := &bv.BeadAssignmentDetails{ID: id, Status: "open", IssueType: "task"}
+		if id == "blocked" {
+			details.BlockedBy = []string{"prerequisite"}
+		}
+		return details, nil
+	}
+	agents := []assignAgentInfo{{pane: tmux.Pane{ID: "%1", Index: 1}, agentType: "cc", state: "idle"}}
+	candidates := []bv.BeadPreview{
+		{ID: "blocked", Title: "Blocked work", Priority: "P0", Type: "task"},
+		{ID: "available", Title: "Available work", Priority: "P1", Type: "task"},
+		{ID: "later", Title: "Later work", Priority: "P2", Type: "task"},
+	}
+	opts := &AssignCommandOptions{Strategy: "round-robin", Limit: 1}
+	got, err := planLiveAssignments(t.Context(), project, agents, candidates, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.assignments) == 0 || got.assignments[0].BeadID != "available" {
+		t.Fatalf("replacement batch = %+v", got.assignments)
+	}
+	if len(got.skipped) != 1 || got.skipped[0].BeadID != "blocked" || got.skipped[0].Reason != "blocked_by_dependency" ||
+		!reflect.DeepEqual(got.skipped[0].BlockedByIDs, []string{"prerequisite"}) {
+		t.Fatalf("skipped = %+v", got.skipped)
+	}
+	if !reflect.DeepEqual(reads, []string{"blocked", "available"}) {
+		t.Fatalf("live reads = %v", reads)
+	}
+
+	getBeadAssignmentDetailsForAssignment = func(context.Context, string, string) (*bv.BeadAssignmentDetails, error) {
+		return &bv.BeadAssignmentDetails{ID: "unrelated"}, nil
+	}
+	if plan, err := planLiveAssignments(t.Context(), project, agents, candidates, opts); err == nil || len(plan.assignments) != 0 {
+		t.Fatalf("mismatched tracker row produced plan=%+v error=%v", plan, err)
+	}
+}
+
 func TestWatchLoopShouldStopUsesFilteredActionableCandidates(t *testing.T) {
 	previousGetActionable := getActionableRecommendationsForWatch
 	previousGetIdle := getIdleAgentsForWatchStop
