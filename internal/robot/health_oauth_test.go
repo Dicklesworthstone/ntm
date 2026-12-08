@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Dicklesworthstone/ntm/internal/ratelimit"
+	"github.com/Dicklesworthstone/ntm/internal/resilience"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
 
@@ -332,23 +334,25 @@ func TestGetHealthOAuthCurrentRateLimitEvidence(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			session := fmt.Sprintf("oauth-evidence-%d-%d", time.Now().UnixNano(), i)
-			manager := GetBackoffManager(session)
-			t.Cleanup(func() {
-				backoffManagerRegistryMu.Lock()
-				delete(backoffManagerRegistry, session)
-				backoffManagerRegistryMu.Unlock()
-			})
+			t.Setenv("XDG_DATA_HOME", t.TempDir()) // resilience manifests
 			if tc.recordedCount > 0 {
-				expires := time.Now().Add(-time.Minute)
-				if tc.cooldown {
-					expires = time.Now().Add(2 * time.Minute)
+				// Recorded the way the session monitor records a rate limit,
+				// in the project its manifest names.
+				projectDir := t.TempDir()
+				tracker := ratelimit.NewRateLimitTracker(projectDir)
+				provider := ratelimit.NormalizeProvider(tc.kind)
+				for range tc.recordedCount {
+					tracker.RecordRateLimitWithCooldown(provider, "send", 120)
 				}
-				manager.mu.Lock()
-				manager.backoffs["%7"] = &RateLimitBackoff{
-					PaneID: "%7", BackoffEndsAt: expires,
-					LastRateLimitAt: time.Now(), TotalRateLimits: tc.recordedCount,
+				if !tc.cooldown {
+					tracker.ClearCooldown(provider) // as `ntm quota --clear` does
 				}
-				manager.mu.Unlock()
+				if err := tracker.SaveToDir(projectDir); err != nil {
+					t.Fatal(err)
+				}
+				if err := resilience.SaveManifest(&resilience.SpawnManifest{Session: session, ProjectDir: projectDir}); err != nil {
+					t.Fatal(err)
+				}
 			}
 			t.Setenv("NTM_OAUTH_TEST_PANES", strings.Join([]string{
 				"%7", "1", session + "__" + tc.kind + "_1", tc.kind,

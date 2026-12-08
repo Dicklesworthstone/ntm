@@ -293,6 +293,36 @@ func TestPersistence(t *testing.T) {
 	}
 }
 
+// Rate limits recorded within one second (several panes of a provider refused
+// in the same monitor pass) are distinct events. Reloading collapsed them into
+// one, so a reader of the persisted history undercounted them; reloading into
+// the tracker that saved them must still not double them.
+func TestLoadFromDir_KeepsSameSecondEventsWithoutDoublingInMemory(t *testing.T) {
+	dir := t.TempDir()
+	writer := NewRateLimitTracker(dir)
+	for range 3 {
+		writer.RecordRateLimitWithCooldown("openai", "send", 60)
+	}
+	if err := writer.SaveToDir(dir); err != nil {
+		t.Fatalf("SaveToDir: %v", err)
+	}
+
+	reader := NewRateLimitTracker(dir)
+	if err := reader.LoadFromDir(dir); err != nil {
+		t.Fatalf("LoadFromDir: %v", err)
+	}
+	if got := len(reader.GetRecentEvents("openai", 0)); got != 3 {
+		t.Fatalf("reloaded %d same-second events, want 3", got)
+	}
+
+	if err := writer.LoadFromDir(dir); err != nil {
+		t.Fatalf("LoadFromDir into the saving tracker: %v", err)
+	}
+	if got := len(writer.GetRecentEvents("openai", 0)); got != 3 {
+		t.Fatalf("reloading its own save left %d events, want 3", got)
+	}
+}
+
 func TestLoadFromDir_NoFile(t *testing.T) {
 	tmpDir := t.TempDir()
 	tracker := NewRateLimitTracker(tmpDir)

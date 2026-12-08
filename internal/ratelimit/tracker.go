@@ -411,19 +411,26 @@ func (t *RateLimitTracker) LoadFromDir(dir string) error {
 		}
 		sort.Strings(rawHistoryKeys)
 
+		// Deduplicate only against the events this tracker held before the
+		// load: a reload of what it saved must not double them. Events in the
+		// file are distinct records, even when several panes of one provider
+		// were refused within the same second.
+		inMemory := make(map[string][]RateLimitEvent, len(t.history))
+		for provider, events := range t.history {
+			inMemory[provider] = events
+		}
 		for _, rawProvider := range rawHistoryKeys {
 			events := pd.History[rawProvider]
 			provider := NormalizeProvider(rawProvider)
 			if provider == "" {
 				continue
 			}
-			existing := t.history[provider]
+			existing := append([]RateLimitEvent(nil), t.history[provider]...)
 			for _, newEv := range events {
 				newEv.Provider = provider
-				// Simple deduplication: avoid adding if an event with same action
-				// exists within 1 second of this timestamp.
+				// Same action within 1 second of an in-memory event is that event.
 				duplicate := false
-				for _, oldEv := range existing {
+				for _, oldEv := range inMemory[provider] {
 					if oldEv.Action == newEv.Action &&
 						oldEv.Time.Sub(newEv.Time).Abs() < time.Second {
 						duplicate = true

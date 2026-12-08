@@ -1226,4 +1226,88 @@ func TestAuditApprovalIDRecordedWhenRBACRefusesDecision(t *testing.T) {
 	if total != 1 || len(records) != 1 || records[0].StatusCode != http.StatusForbidden || records[0].Role != RoleViewer {
 		t.Fatalf("refused decision on %s not in its audit trail: total=%d records=%+v", approvalID, total, records)
 	}
+	if records[0].Action != AuditActionApprove {
+		t.Fatalf("refused approve on %s recorded as action %q, want %q", approvalID, records[0].Action, AuditActionApprove)
+	}
+}
+
+// Every approve and deny was recorded under the POST default, action=create,
+// so GET /api/v1/audit?action=approve|deny matched nothing (bd-vl313). Decide
+// approvals through the router `ntm serve` builds around a real audit store,
+// then query the trail by each action.
+func TestAuditActionRecordedForApprovalDecisionsThroughRouter(t *testing.T) {
+	stateStore := openFastMigratedMemoryStore(t)
+	t.Cleanup(func() { _ = stateStore.Close() })
+	auditStore, err := NewAuditStore(DefaultAuditStoreConfig(t.TempDir()))
+	if err != nil {
+		t.Fatalf("NewAuditStore: %v", err)
+	}
+	t.Cleanup(func() { _ = auditStore.Close() })
+	srv := New(Config{
+		EventBus:   events.NewEventBus(100),
+		StateStore: stateStore,
+		AuditStore: auditStore,
+		ProjectDir: t.TempDir(),
+	})
+	t.Cleanup(srv.Stop)
+	router := srv.Router()
+
+	as := func(user, target string, body any) map[string]any {
+		t.Helper()
+		t.Setenv("NTM_USER", user)
+		rec, decoded := doServeJSONRequest(t, router, http.MethodPost, target, body)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST %s as %s: %d %s", target, user, rec.Code, rec.Body)
+		}
+		return decoded
+	}
+	request := func(action string) string {
+		t.Helper()
+		decoded := as("alice", "/api/v1/approvals/request", map[string]any{"action": action, "resource": "prod"})
+		id, _ := decoded["id"].(string)
+		if id == "" {
+			t.Fatalf("approval request returned no id: %+v", decoded)
+		}
+		return id
+	}
+	approvePath := "/api/v1/approvals/" + request("deploy") + "/approve"
+	denyPath := "/api/v1/approvals/" + request("restart") + "/deny"
+	as("bob", approvePath, nil)
+	as("bob", denyPath, map[string]any{"reason": "not today"})
+
+	byAction := func(action AuditAction) []string {
+		t.Helper()
+		rec, payload := doServeJSONRequest(t, router, http.MethodGet, "/api/v1/audit?action="+url.QueryEscape(string(action)), nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/v1/audit?action=%s: %d %s", action, rec.Code, rec.Body)
+		}
+		records, _ := payload["records"].([]any)
+		if payload["total_matches"] != float64(len(records)) {
+			t.Fatalf("action %s: total_matches=%v for %d records", action, payload["total_matches"], len(records))
+		}
+		got := make([]string, 0, len(records))
+		for _, raw := range records {
+			record, _ := raw.(map[string]any)
+			if record["action"] != string(action) {
+				t.Fatalf("filter by %s returned a record for %v: %+v", action, record["action"], record)
+			}
+			got = append(got, fmt.Sprintf("%v %v %v", record["method"], record["path"], record["status_code"]))
+		}
+		sort.Strings(got)
+		return got
+	}
+
+	for _, tc := range []struct {
+		action AuditAction
+		want   []string
+	}{
+		{AuditActionApprove, []string{"POST " + approvePath + " 200"}},
+		{AuditActionDeny, []string{"POST " + denyPath + " 200"}},
+		// The decisions no longer hide among the requests that created them.
+		{AuditActionCreate, []string{"POST /api/v1/approvals/request 200", "POST /api/v1/approvals/request 200"}},
+	} {
+		if got := byAction(tc.action); strings.Join(got, "\n") != strings.Join(tc.want, "\n") {
+			t.Fatalf("audit trail for action=%s:\n got %q\nwant %q", tc.action, got, tc.want)
+		}
+	}
 }

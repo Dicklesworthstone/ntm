@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/bv"
 	"github.com/Dicklesworthstone/ntm/internal/config"
 	"github.com/Dicklesworthstone/ntm/internal/events"
+	"github.com/Dicklesworthstone/ntm/internal/persona"
 	"github.com/Dicklesworthstone/ntm/internal/robot"
 	"github.com/Dicklesworthstone/ntm/internal/status"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
@@ -698,6 +700,7 @@ func (c *SessionCoordinator) updateAgentStatesContext(ctx context.Context) error
 		paneTitle string
 		paneIndex int
 		agentType string
+		variant   string
 		status    AgentStatusResult
 	}
 	updates := make([]agentUpdate, 0, len(observation.Panes))
@@ -731,6 +734,7 @@ func (c *SessionCoordinator) updateAgentStatesContext(ctx context.Context) error
 			paneTitle: pane.Metadata.Title,
 			paneIndex: pane.Pane.PaneIndex,
 			agentType: pane.AgentType,
+			variant:   pane.Metadata.Variant,
 			status:    state,
 		})
 		if state.Freshness != status.FreshnessFresh || state.ErrorMessage != "" {
@@ -744,6 +748,19 @@ func (c *SessionCoordinator) updateAgentStatesContext(ctx context.Context) error
 	registry, registryErr := agentmail.LoadSessionAgentRegistry(c.session, c.projectKey)
 	if registryErr != nil {
 		slog.Warn("coordinator could not load Agent Mail pane registry", "session", c.session, "error", registryErr)
+	}
+	// Durable facts scoring and status read beside the live pane state
+	// (bd-6uy7e). Each is read outside the lock and is optional: a failed
+	// read leaves its field empty instead of failing the observation.
+	paneVariants := make(map[string]string, len(updates))
+	for _, update := range updates {
+		paneVariants[update.paneID] = update.variant
+	}
+	profiles := c.observePaneProfiles(paneVariants)
+	currentTasks := c.observePaneCurrentTasks()
+	var reservations map[string][]string
+	if len(updates) > 0 {
+		reservations = c.observeAgentReservations(ctx)
 	}
 
 	c.mu.Lock()
@@ -803,6 +820,12 @@ func (c *SessionCoordinator) updateAgentStatesContext(ctx context.Context) error
 				agent.AgentMailName = ""
 			}
 		}
+		agent.Profile = profiles[update.paneID]
+		agent.CurrentTask = currentTasks[update.paneID]
+		agent.Reservations = nil
+		if agent.AgentMailName != "" {
+			agent.Reservations = reservations[agent.AgentMailName]
+		}
 
 		// Track events for state transitions
 		if exists && prevStatus != agent.Status {
@@ -835,6 +858,104 @@ func (c *SessionCoordinator) updateAgentStatesContext(ctx context.Context) error
 		c.emitEvent(transition.agent, transition.prevStatus)
 	}
 	return errors.Join(observationErrors...)
+}
+
+// observedReservationReadTimeout bounds the Agent Mail read Observe makes on
+// every poll. Agent Mail is local, so a healthy server answers well inside it;
+// an unresponsive one must not consume the status and digest budgets.
+const observedReservationReadTimeout = 3 * time.Second
+
+// observePaneProfiles resolves each pane's persona the way spawn labels it: a
+// persona pane carries the persona name as its title variant. Variants can
+// also be model aliases, so only a name the project's merged persona registry
+// knows yields a profile (the same rule as `ntm assign` and the dashboard).
+func (c *SessionCoordinator) observePaneProfiles(paneVariants map[string]string) map[string]*persona.Persona {
+	var registry *persona.Registry
+	profiles := make(map[string]*persona.Persona)
+	for paneID, variant := range paneVariants {
+		name, _ := tmux.ParsePaneVariant(variant)
+		if name == "" {
+			continue
+		}
+		if registry == nil {
+			loaded, err := persona.LoadRegistry(c.projectKey)
+			if err != nil {
+				slog.Warn("coordinator could not load persona registry", "session", c.session, "error", err)
+				return nil
+			}
+			registry = loaded
+		}
+		if profile, ok := registry.Get(name); ok {
+			profiles[paneID] = profile
+		}
+	}
+	return profiles
+}
+
+// observePaneCurrentTasks maps each pane to the bead its live assignment
+// targets, read from the session's durable assignment ledger without
+// creating or promoting anything. Terminal generations still being cleared
+// are not current work. When a pane somehow holds two live generations, the
+// most recently assigned one is reported.
+func (c *SessionCoordinator) observePaneCurrentTasks() map[string]string {
+	store, err := assignmentstore.LoadStoreStrictReadOnly(c.session)
+	if err != nil {
+		slog.Warn("coordinator could not read assignment ledger", "session", c.session, "error", err)
+		return nil
+	}
+	tasks := make(map[string]string)
+	assignedAt := make(map[string]time.Time)
+	for _, active := range store.ListActive() {
+		switch active.Status {
+		case assignmentstore.StatusClaiming, assignmentstore.StatusClaimed, assignmentstore.StatusAssigned, assignmentstore.StatusWorking:
+		default:
+			continue
+		}
+		paneID, err := assignmentstore.CanonicalPaneIdentity(active)
+		if err != nil {
+			continue
+		}
+		if current, ok := tasks[paneID]; ok {
+			previous := assignedAt[paneID]
+			if active.AssignedAt.Before(previous) || (active.AssignedAt.Equal(previous) && active.BeadID > current) {
+				continue
+			}
+		}
+		tasks[paneID] = active.BeadID
+		assignedAt[paneID] = active.AssignedAt
+	}
+	return tasks
+}
+
+// observeAgentReservations returns the active file reservations in the project,
+// grouped by the Agent Mail identity holding them. It returns nil when Agent
+// Mail is not configured or cannot be read, so an unknown inventory is never
+// reported as an empty one.
+func (c *SessionCoordinator) observeAgentReservations(ctx context.Context) map[string][]string {
+	if c.reservationClient == nil {
+		return nil
+	}
+	readCtx, cancel := context.WithTimeout(ctx, observedReservationReadTimeout)
+	defer cancel()
+	rows, err := c.reservationClient.ListReservations(readCtx, agentmail.CanonicalProjectKey(c.projectKey), "", true)
+	if err != nil {
+		slog.Debug("coordinator could not read file reservations", "session", c.session, "error", err)
+		return nil
+	}
+	now := time.Now()
+	byAgent := make(map[string][]string)
+	for _, row := range rows {
+		holder, pattern := strings.TrimSpace(row.AgentName), strings.TrimSpace(row.PathPattern)
+		if holder == "" || pattern == "" || !reservationActiveAt(row, now) {
+			continue
+		}
+		byAgent[holder] = append(byAgent[holder], pattern)
+	}
+	for holder, patterns := range byAgent {
+		slices.Sort(patterns)
+		byAgent[holder] = slices.Compact(patterns)
+	}
+	return byAgent
 }
 
 // markAgentObservationsUnavailable makes a whole-session observation failure

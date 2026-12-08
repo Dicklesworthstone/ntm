@@ -35,6 +35,7 @@ type fakeCoordinatorReservationClient struct {
 	reserveFn      func(context.Context, agentmail.FileReservationOptions) (*agentmail.ReservationResult, error)
 	reservations   []agentmail.FileReservation
 	listErr        error
+	inventoryErr   error
 	beforeList     func()
 	releaseResult  *agentmail.ReleaseReservationsResult
 	releaseErr     error
@@ -66,7 +67,20 @@ func (f *fakeCoordinatorReservationClient) ReservePaths(ctx context.Context, opt
 	return f.reserveResult, f.reserveErr
 }
 
-func (f *fakeCoordinatorReservationClient) ListReservations(context.Context, string, string, bool) ([]agentmail.FileReservation, error) {
+// ListReservations serves two different coordinator reads. Observe takes the
+// unfiltered project inventory (no agent, all agents) every cycle to attach
+// each pane's reservations (bd-6uy7e); that read reports inventoryErr and
+// never runs beforeList. Every lease read that maintenance and assignment
+// make still runs beforeList and reports listErr, so hooks written against
+// those reads keep seeing only those reads.
+func (f *fakeCoordinatorReservationClient) ListReservations(_ context.Context, _ string, agentName string, allAgents bool) ([]agentmail.FileReservation, error) {
+	if agentName == "" && allAgents {
+		return append([]agentmail.FileReservation(nil), f.reservations...), f.inventoryErr
+	}
+	return f.listLeases()
+}
+
+func (f *fakeCoordinatorReservationClient) listLeases() ([]agentmail.FileReservation, error) {
 	if f.beforeList != nil {
 		f.beforeList()
 	}
@@ -77,8 +91,8 @@ func (f *fakeCoordinatorReservationClient) ReadReservationProject(ctx context.Co
 	return f.EnsureProject(ctx, key)
 }
 
-func (f *fakeCoordinatorReservationClient) ReadActiveReservations(ctx context.Context, key string) ([]agentmail.FileReservation, error) {
-	return f.ListReservations(ctx, key, "", true)
+func (f *fakeCoordinatorReservationClient) ReadActiveReservations(context.Context, string) ([]agentmail.FileReservation, error) {
+	return f.listLeases()
 }
 
 func (f *fakeCoordinatorReservationClient) ReleaseReservations(_ context.Context, _ string, _ string, paths []string, ids []int) (*agentmail.ReleaseReservationsResult, error) {

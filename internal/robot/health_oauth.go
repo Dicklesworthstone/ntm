@@ -13,6 +13,7 @@ import (
 
 	"github.com/Dicklesworthstone/ntm/internal/agent"
 	"github.com/Dicklesworthstone/ntm/internal/ratelimit"
+	"github.com/Dicklesworthstone/ntm/internal/resilience"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 	"github.com/Dicklesworthstone/ntm/internal/util"
 )
@@ -43,6 +44,10 @@ const (
 // RateLimitWarningThreshold is the number of rate limit events within the
 // observation window required to escalate from OK to warning.
 const RateLimitWarningThreshold = 3
+
+// RateLimitWarningWindow is that observation window: recorded rate limits
+// older than this no longer count toward a warning.
+const RateLimitWarningWindow = 5 * time.Minute
 
 // AgentOAuthHealth contains OAuth and rate limit status for a single agent.
 type AgentOAuthHealth struct {
@@ -146,13 +151,14 @@ func GetHealthOAuthWithOptions(opts OAuthHealthOptions) (*OAuthHealthOutput, err
 	}
 
 	// Check OAuth/rate limit status for each agent pane
+	recorded := sessionRateLimitTracker(opts.Session)
 	for _, pane := range panes {
 		agentType := detectAgentTypeFromPane(pane)
 		if agentType == "user" || agentType == "unknown" {
 			continue // Skip non-agent panes
 		}
 
-		agentHealth := getAgentOAuthHealth(opts.Session, pane, agentType)
+		agentHealth := getAgentOAuthHealth(pane, agentType, recorded)
 
 		output.Agents = append(output.Agents, agentHealth)
 
@@ -220,8 +226,28 @@ func summarizeOAuthProviderPools(agents []AgentOAuthHealth) map[string]OAuthProv
 	return pools
 }
 
-// getAgentOAuthHealth determines OAuth and rate limit status for a single agent.
-func getAgentOAuthHealth(session string, pane tmux.Pane, agentType string) AgentOAuthHealth {
+// sessionRateLimitTracker loads the rate limits recorded for the session's
+// project. The session monitor records each rate limit it detects in a pane
+// against that pane's provider in <project>/.ntm/rate_limits.json, the same
+// store spawn pacing waits on. Without a monitor manifest nothing has been
+// recorded for the session, and an unreadable store is treated the same way:
+// the visible frame remains the only evidence.
+func sessionRateLimitTracker(session string) *ratelimit.RateLimitTracker {
+	manifest, err := resilience.LoadManifest(session)
+	if err != nil || manifest == nil || strings.TrimSpace(manifest.ProjectDir) == "" {
+		return nil
+	}
+	tracker := ratelimit.NewRateLimitTracker(manifest.ProjectDir)
+	if err := tracker.LoadFromDir(manifest.ProjectDir); err != nil {
+		return nil
+	}
+	return tracker
+}
+
+// getAgentOAuthHealth determines OAuth and rate limit status for a single
+// agent. recorded is the session's persisted rate-limit tracker, or nil when
+// nothing was recorded for the session.
+func getAgentOAuthHealth(pane tmux.Pane, agentType string, recorded *ratelimit.RateLimitTracker) AgentOAuthHealth {
 	health := AgentOAuthHealth{
 		Pane:            pane.Index,
 		AgentType:       agentType,
@@ -264,19 +290,23 @@ func getAgentOAuthHealth(session string, pane tmux.Pane, agentType string) Agent
 	}
 	health.observeVisibleRateLimit(visibleOutput, pane.Width)
 
-	// Check cooldown from backoff manager
-	manager := GetBackoffManager(session)
-	remaining := manager.GetBackoffRemaining(pane.ID)
-	if remaining > 0 {
-		health.CooldownRemaining = max(health.CooldownRemaining, int(remaining.Seconds()))
-		health.RateLimitStatus = RateLimitLimited
-	}
-
-	// Count rate limits from backoff manager if we have data
-	if backoff := manager.GetBackoff(pane.ID); backoff != nil {
-		if backoff.TotalRateLimits > health.RateLimitCount {
-			health.RateLimitCount = backoff.TotalRateLimits
+	// A recorded cooldown outlives the banner that caused it. The tracker is
+	// keyed by provider, not pane or account: a cooldown recorded from any
+	// pane of this provider in the project is reported on each of them.
+	if recorded != nil {
+		provider := ratelimit.NormalizeProvider(agentType)
+		if remaining := recorded.CooldownRemaining(provider); remaining > 0 {
+			health.CooldownRemaining = max(health.CooldownRemaining, int(math.Ceil(remaining.Seconds())))
+			health.RateLimitStatus = RateLimitLimited
 		}
+		since := time.Now().Add(-RateLimitWarningWindow)
+		recent := 0
+		for _, event := range recorded.GetRecentEvents(provider, 0) {
+			if event.Time.After(since) {
+				recent++
+			}
+		}
+		health.RateLimitCount = max(health.RateLimitCount, recent)
 	}
 
 	// Count errors in output

@@ -954,10 +954,11 @@ func (s *Server) AuditMiddleware(store *AuditStore) func(http.Handler) http.Hand
 			start := time.Now()
 			cfg := s.requestRedactionConfig(r)
 
-			// Initialize audit context
+			// Initialize audit context. Action stays unset until the
+			// request finishes so the route can name it (approve, deny)
+			// when the handler did not; the method is only the fallback.
 			ac := &AuditContext{
 				Resource: inferResource(r.URL.Path),
-				Action:   inferAction(r.Method),
 			}
 			r = SetAuditContext(r, ac)
 
@@ -987,6 +988,9 @@ func (s *Server) AuditMiddleware(store *AuditStore) func(http.Handler) http.Hand
 			// Use context values if set by handler
 			resource := ac.Resource
 			action := ac.Action
+			if action == "" {
+				action = inferAction(r.Method)
+			}
 
 			rec := &AuditRecord{
 				Timestamp:  start,
@@ -1074,5 +1078,17 @@ func enrichAuditFromRoute(ac *AuditContext, r *http.Request) {
 	// denial, under that approval_id.
 	if ac.ApprovalID == "" && strings.HasPrefix(rctx.RoutePattern(), "/api/v1/approvals/{id}/") {
 		ac.ApprovalID = param("id")
+	}
+	// A decision is not a create. Without this every approve and deny was
+	// recorded as the POST default, so GET /api/v1/audit?action=approve|deny
+	// and `ntm audit http --action` never found one (bd-vl313). Keyed on the
+	// matched route like the approval id, so refused attempts carry it too.
+	if ac.Action == "" {
+		switch rctx.RoutePattern() {
+		case "/api/v1/approvals/{id}/approve":
+			ac.Action = AuditActionApprove
+		case "/api/v1/approvals/{id}/deny":
+			ac.Action = AuditActionDeny
+		}
 	}
 }

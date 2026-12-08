@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,6 +19,8 @@ import (
 	"time"
 
 	"github.com/Dicklesworthstone/ntm/internal/agentmail"
+	assignmentstore "github.com/Dicklesworthstone/ntm/internal/assignment"
+	"github.com/Dicklesworthstone/ntm/internal/bv"
 	ntmctx "github.com/Dicklesworthstone/ntm/internal/context"
 	"github.com/Dicklesworthstone/ntm/internal/events"
 	"github.com/Dicklesworthstone/ntm/internal/robot"
@@ -1609,5 +1612,160 @@ func TestGenerateDigest_StableOrderingAcrossCalls_AllSortFieldsCollide(t *testin
 		if current != prev {
 			t.Fatalf("digest drifted on call %d with full-field collision:\nprev: %s\nnow:  %s", i, prev, current)
 		}
+	}
+}
+
+// Auto-assign scoring reads each agent's Profile and Reservations, and the
+// digest and coordinator status read CurrentTask, but Observe built AgentState
+// without any of them, so persona routing, the reservation penalty and the
+// current task were all inert (bd-6uy7e). Build the coordinator with its
+// production constructor over a real Agent Mail client, observe the session,
+// and score work the way AssignWork does.
+func TestObserveFeedsPersonaReservationsAndCurrentTaskIntoScoring(t *testing.T) {
+	t.Parallel()
+	session := testSessionName(t, "observe-facts")
+	projectDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(projectDir, ".ntm"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	personas := "[[personas]]\nname = \"tester\"\nagent_type = \"claude\"\ntags = [\"testing\"]\n"
+	if err := os.WriteFile(filepath.Join(projectDir, ".ntm", "personas.toml"), []byte(personas), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Spawn titles a persona pane <session>__cc_<n>_<persona>; tmux parses
+	// the persona name into the pane variant.
+	personaPane, reservedPane, busyPane := testPaneID(t), testPaneID(t), testPaneID(t)
+	personaTitle, reservedTitle, busyTitle := session+"__cc_1_tester", session+"__cc_2", session+"__cc_3"
+	registry := agentmail.NewSessionAgentRegistry(session, projectDir)
+	registry.AddAgent(personaTitle, personaPane, "BlueLake")
+	registry.AddAgent(reservedTitle, reservedPane, "GreenCastle")
+	registry.AddAgent(busyTitle, busyPane, "RedStone")
+	if err := agentmail.SaveSessionAgentRegistry(registry); err != nil {
+		t.Fatalf("save pane registry: %v", err)
+	}
+
+	now := time.Now().UTC()
+	store := assignmentstore.NewStore(session)
+	store.Assignments["bd-busy"] = &assignmentstore.Assignment{
+		BeadID: "bd-busy", BeadTitle: "In flight", Pane: 3, AgentType: "cc", AgentName: "RedStone",
+		Status: assignmentstore.StatusWorking, AssignedAt: now.Add(-time.Hour),
+		DispatchTarget: busyPane, OccupancyKey: busyPane,
+	}
+	// A newer generation that already finished and is only releasing its
+	// leases still occupies the pane, but it is not the pane's current work.
+	store.Assignments["bd-finished"] = &assignmentstore.Assignment{
+		BeadID: "bd-finished", BeadTitle: "Done", Pane: 3, AgentType: "cc", AgentName: "RedStone",
+		Status: assignmentstore.StatusCompleted, AssignedAt: now.Add(-time.Minute),
+		ClearState: assignmentstore.ClearStateReservationReleasing, DispatchTarget: busyPane, OccupancyKey: busyPane,
+	}
+	if err := store.Save(); err != nil {
+		t.Fatalf("seed assignment ledger: %v", err)
+	}
+
+	future := agentmail.FlexTime{Time: now.Add(time.Hour)}
+	server := fakeAgentMailReservations(t, []agentmail.FileReservation{
+		{ID: 1, ProjectID: 1, AgentName: "GreenCastle", PathPattern: "internal/robot/*.go", Exclusive: true, ExpiresTS: future},
+		{ID: 2, ProjectID: 1, AgentName: "GreenCastle", PathPattern: "internal/robot/*.go", Exclusive: true, ExpiresTS: future},
+		// Released and expired leases are no longer held.
+		{ID: 3, ProjectID: 1, AgentName: "BlueLake", PathPattern: "docs/**", Exclusive: true, ExpiresTS: future,
+			ReleasedTS: &agentmail.FlexTime{Time: now.Add(-time.Minute)}},
+		{ID: 4, ProjectID: 1, AgentName: "BlueLake", PathPattern: "README.md", Exclusive: true,
+			ExpiresTS: agentmail.FlexTime{Time: now.Add(-time.Minute)}},
+	})
+	t.Cleanup(server.Close)
+
+	c := New(session, projectDir, agentmail.NewClient(agentmail.WithBaseURL(server.URL+"/")), "Coordinator")
+	setTestMonitorObserver(c, func(context.Context, string) ([]tmux.PaneActivity, error) {
+		idleSince := time.Now().Add(-time.Minute)
+		return []tmux.PaneActivity{
+			{Pane: tmux.Pane{ID: personaPane, Index: 1, Title: personaTitle, Type: tmux.AgentClaude, Variant: "tester"}, LastActivity: idleSince},
+			{Pane: tmux.Pane{ID: reservedPane, Index: 2, Title: reservedTitle, Type: tmux.AgentClaude}, LastActivity: idleSince},
+			{Pane: tmux.Pane{ID: busyPane, Index: 3, Title: busyTitle, Type: tmux.AgentClaude}, LastActivity: idleSince},
+		}, nil
+	}, func(context.Context, string) (string, error) { return idleCapture, nil })
+
+	if err := c.Observe(t.Context()); err != nil {
+		t.Fatalf("Observe: %v", err)
+	}
+	agents := c.GetAgents()
+	personaAgent, reservedAgent, busyAgent := agents[personaPane], agents[reservedPane], agents[busyPane]
+	if personaAgent == nil || reservedAgent == nil || busyAgent == nil {
+		t.Fatalf("observation lost a pane: %+v", agents)
+	}
+	if personaAgent.Profile == nil || personaAgent.Profile.Name != "tester" || reservedAgent.Profile != nil || busyAgent.Profile != nil {
+		t.Fatalf("profiles = %v/%v/%v, want only the persona pane to carry tester", personaAgent.Profile, reservedAgent.Profile, busyAgent.Profile)
+	}
+	if !slices.Equal(reservedAgent.Reservations, []string{"internal/robot/*.go"}) || personaAgent.Reservations != nil {
+		t.Fatalf("reservations = %q (GreenCastle) and %q (BlueLake), want GreenCastle's one held pattern only", reservedAgent.Reservations, personaAgent.Reservations)
+	}
+	if busyAgent.CurrentTask != "bd-busy" || personaAgent.CurrentTask != "" || reservedAgent.CurrentTask != "" {
+		t.Fatalf("current tasks = %q/%q/%q, want bd-busy on the busy pane only", personaAgent.CurrentTask, reservedAgent.CurrentTask, busyAgent.CurrentTask)
+	}
+
+	// The candidate set and scoring calls AssignWork makes after observing.
+	candidates, err := filterOccupiedAgents(c.getAssignmentCandidates(), store.ListActive())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(candidates) != 2 {
+		t.Fatalf("assignment candidates = %d, want the two unoccupied idle panes", len(candidates))
+	}
+	rec := bv.TriageRecommendation{
+		ID: "bd-tests", Title: "Add regression tests for internal/robot/health.go",
+		Type: "task", Status: "open", Priority: 2, Score: 0.5,
+	}
+	cfg := DefaultScoreConfig()
+	cfg.LabelAgentTypes = c.labelAgentTypes
+	breakdowns := make(map[string]AssignmentScoreBreakdown, len(candidates))
+	for _, candidate := range candidates {
+		breakdowns[candidate.PaneID] = scoreAssignment(candidate, &rec, cfg, nil).ScoreBreakdown
+	}
+	if got := breakdowns[personaPane]; got.ProfileTagBonus <= 0 || got.FileOverlapPenalty != 0 {
+		t.Fatalf("persona pane breakdown = %+v, want a profile tag bonus and no reservation penalty", got)
+	}
+	if got := breakdowns[reservedPane]; got.ProfileTagBonus != 0 || got.FileOverlapPenalty <= 0 {
+		t.Fatalf("reserved pane breakdown = %+v, want a reservation penalty and no profile bonus", got)
+	}
+	selected := ScoreAndSelectAssignments(candidates, []bv.TriageRecommendation{rec}, cfg, nil)
+	if len(selected) != 1 || selected[0].Agent.PaneID != personaPane {
+		t.Fatalf("selected %+v, want the testing bead routed to the tester persona pane %s", selected, personaPane)
+	}
+
+	// The digest and coordinator status report the busy pane's task.
+	digest := c.generateAgentDigest()
+	reported := ""
+	for _, row := range digest.AgentStatuses {
+		if row.PaneID == busyPane {
+			reported = row.Task
+		}
+	}
+	if reported != "bd-busy" {
+		t.Fatalf("digest task for %s = %q, want bd-busy: %+v", busyPane, reported, digest.AgentStatuses)
+	}
+	statusJSON, err := json.Marshal(c.GetAgents()[busyPane])
+	if err != nil || !strings.Contains(string(statusJSON), `"current_task":"bd-busy"`) {
+		t.Fatalf("coordinator status agent = %s (%v), want current_task bd-busy", statusJSON, err)
+	}
+}
+
+// An unreadable reservation inventory is unknown, not empty: Observe must not
+// keep reporting the previous cycle's reservations as current.
+func TestObserveDropsReservationsWhenInventoryIsUnreadable(t *testing.T) {
+	t.Parallel()
+	c, _, client := newAssignmentHeartbeatTestCoordinator(t)
+	if err := c.Observe(t.Context()); err != nil {
+		t.Fatalf("Observe: %v", err)
+	}
+	want := []string{"internal/a.go", "internal/b.go", "other.go"}
+	if got := c.GetAgents()["%94"].Reservations; !slices.Equal(got, want) {
+		t.Fatalf("reservations = %q, want %q", got, want)
+	}
+	client.inventoryErr = errors.New("agent mail unavailable")
+	if err := c.Observe(t.Context()); err != nil {
+		t.Fatalf("Observe with unreadable inventory: %v", err)
+	}
+	if got := c.GetAgents()["%94"].Reservations; got != nil {
+		t.Fatalf("unreadable inventory reported stale reservations %q", got)
 	}
 }

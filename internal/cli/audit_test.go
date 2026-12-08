@@ -893,6 +893,99 @@ func TestAuditHTTPApprovalIDFindsServeDecision(t *testing.T) {
 	}
 }
 
+// `ntm audit http --action=approve|deny` found nothing because serve recorded
+// every approval decision as action=create (bd-vl313). Approve one request and
+// deny another through the router `ntm serve` builds, with the audit store
+// opened where `ntm serve` opens it, then filter each decision with the CLI.
+func TestAuditHTTPActionFindsServeApprovalDecisions(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	origJSON := jsonOutput
+	jsonOutput = true
+	t.Cleanup(func() { jsonOutput = origJSON })
+
+	auditDir, err := serve.DefaultAuditDir()
+	if err != nil {
+		t.Fatalf("serve.DefaultAuditDir: %v", err)
+	}
+	auditStore, err := serve.NewAuditStore(serve.DefaultAuditStoreConfig(auditDir))
+	if err != nil {
+		t.Fatalf("serve.NewAuditStore: %v", err)
+	}
+	t.Cleanup(func() { _ = auditStore.Close() })
+	stateStore, err := state.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatalf("state.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = stateStore.Close() })
+	if err := stateStore.Migrate(); err != nil {
+		t.Fatalf("state.Migrate: %v", err)
+	}
+	srv := serve.New(serve.Config{
+		EventBus:   events.NewEventBus(16),
+		StateStore: stateStore,
+		AuditStore: auditStore,
+		ProjectDir: t.TempDir(),
+	})
+	t.Cleanup(srv.Stop)
+	router := srv.Router()
+
+	post := func(user, target string, body string) map[string]any {
+		t.Helper()
+		t.Setenv("NTM_USER", user)
+		req := httptest.NewRequest(http.MethodPost, target, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST %s as %s: %d %s", target, user, rec.Code, rec.Body)
+		}
+		var decoded map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &decoded); err != nil {
+			t.Fatalf("decode POST %s: %v: %s", target, err, rec.Body)
+		}
+		return decoded
+	}
+	request := func(action string) string {
+		t.Helper()
+		created := post("alice", "/api/v1/approvals/request", `{"action":"`+action+`","resource":"prod"}`)
+		id, _ := created["id"].(string)
+		if id == "" {
+			t.Fatalf("approval request returned no id: %+v", created)
+		}
+		return id
+	}
+	approvedID, deniedID := request("deploy"), request("restart")
+	post("bob", "/api/v1/approvals/"+approvedID+"/approve", `{}`)
+	post("bob", "/api/v1/approvals/"+deniedID+"/deny", `{"reason":"not today"}`)
+
+	for _, tc := range []struct {
+		action, approvalID, path string
+	}{
+		{"approve", approvedID, "/api/v1/approvals/" + approvedID + "/approve"},
+		{"deny", deniedID, "/api/v1/approvals/" + deniedID + "/deny"},
+	} {
+		raw, err := captureStdout(t, func() error {
+			cmd := newAuditCmd()
+			cmd.SetArgs([]string{"http", "--action=" + tc.action})
+			return cmd.Execute()
+		})
+		if err != nil {
+			t.Fatalf("audit http --action=%s: %v", tc.action, err)
+		}
+		var out AuditHTTPQueryOutput
+		if err := json.Unmarshal([]byte(raw), &out); err != nil {
+			t.Fatalf("decode audit http output: %v (raw=%q)", err, raw)
+		}
+		if !out.Success || out.TotalMatches != 1 || len(out.Records) != 1 {
+			t.Fatalf("audit http --action=%s = %d of %d records, want 1: %+v", tc.action, len(out.Records), out.TotalMatches, out)
+		}
+		got := out.Records[0]
+		if string(got.Action) != tc.action || got.Path != tc.path || got.ApprovalID != tc.approvalID || got.StatusCode != http.StatusOK {
+			t.Fatalf("audit http --action=%s returned %+v, want the %s decision on %s", tc.action, got, tc.action, tc.approvalID)
+		}
+	}
+}
+
 func TestRobotAuditAndTimelineSubprocess(t *testing.T) {
 	t.Parallel()
 	tmpRoot := t.TempDir()

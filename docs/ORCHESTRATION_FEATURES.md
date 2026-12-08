@@ -269,7 +269,7 @@ Activity detection enables:
 
 ## Feature 2: Agent Health & Resilience
 
-**Status: Shipped** — `ntm health`, `--robot-health[=SESSION]`, `[resilience]` auto-restart, and rate-limit backoff are live.
+**Status: Shipped** — `ntm health`, `--robot-health[=SESSION]`, `[resilience]` auto-restart, and rate-limit cooldown tracking are live. Cooldowns pace Codex launches and are reported by `--robot-health-oauth`; they do not block sends.
 
 ### Problem Statement
 
@@ -319,10 +319,16 @@ Has the agent hit an error?
 - Crash patterns: `panic`, `segfault`, `killed`
 
 **4. Rate Limit Tracking**
-Track rate limit events for backoff:
-- Count rate limits in sliding window
-- Calculate appropriate backoff delay
-- Prevent sending during backoff
+The session monitor records each rate limit it detects in a pane in the
+project's `.ntm/rate_limits.json`, keyed by the pane's provider (not by pane
+or account):
+- Record the event and set a provider cooldown
+- `--robot-health-oauth` reports the cooldown on every pane of that provider,
+  and counts the provider's recorded limits in the last 5 minutes (3 or more
+  is a warning)
+- `ntm spawn`, `ntm add` and local swarm launches wait out an OpenAI cooldown
+  before launching a Codex pane
+- Sends are not blocked during a cooldown
 
 ### Automatic Recovery
 
@@ -343,15 +349,16 @@ ON agent_health == unhealthy:
         ALERT "Max restarts exceeded, manual intervention needed"
 ```
 
-**Rate Limit Backoff:**
+**Rate Limit Cooldown:**
 ```
-ON rate_limit_detected:
-    SET agent_state = rate_limited
-    backoff = 30s * 2^(consecutive_rate_limits - 1)
-    backoff = min(backoff, 5m)  # Cap at 5 minutes
+ON rate_limit_detected in a pane ([resilience.rate_limit] detect, default on):
+    provider_delay = min(provider_delay * 1.5, 10m)   # learned per provider
+    cooldown = provider's stated wait (capped at 10m), else provider_delay
+    provider_cooldown_until = max(provider_cooldown_until, now + cooldown)
+    PERSIST to <project>/.ntm/rate_limits.json
 
-    BLOCK sends to this agent for backoff duration
-    AFTER backoff: CLEAR rate_limited state
+Sends are not gated on the cooldown. `ntm quota --rate-limits` shows it and
+`ntm quota --clear-cooldown=PROVIDER` clears it.
 ```
 
 ### Configuration
