@@ -1,19 +1,27 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Dicklesworthstone/ntm/internal/coordinator"
+	"github.com/Dicklesworthstone/ntm/internal/pressure"
 	"github.com/Dicklesworthstone/ntm/internal/swarmslo"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
+	"github.com/Dicklesworthstone/ntm/tests/testutil"
 )
 
 func TestBuildDispatchPacingDecisionRequiresOptIn(t *testing.T) {
 	t.Parallel()
 
-	got := buildDispatchPacingDecision(SendOptions{}, "proj", []tmux.Pane{
+	got := buildDispatchPacingDecision(t.Context(), SendOptions{}, "proj", []tmux.Pane{
 		{Index: 1, Type: tmux.AgentClaude},
 	})
 
@@ -25,11 +33,13 @@ func TestBuildDispatchPacingDecisionRequiresOptIn(t *testing.T) {
 func TestBuildDispatchPacingDecisionUsesInjectedSignals(t *testing.T) {
 	t.Parallel()
 
-	got := buildDispatchPacingDecision(SendOptions{
+	got := buildDispatchPacingDecision(t.Context(), SendOptions{
 		DispatchPacingInput: &coordinator.DispatchPacingInput{
 			SLO: swarmslo.Summary{
 				TimeToFirstAck: swarmslo.Distribution{Pending: 2},
 			},
+			// Injected so a loaded host cannot turn the stagger into a defer.
+			Pressure: pressure.RobotPressure{Overall: pressure.LevelNormal.String()},
 		},
 	}, "proj", []tmux.Pane{
 		{Index: 1, Type: tmux.AgentClaude},
@@ -52,6 +62,135 @@ func TestBuildDispatchPacingDecisionUsesInjectedSignals(t *testing.T) {
 		!sendPacingHasReason(got.ReasonCodes, coordinator.DispatchPacingReasonMixedAgents) {
 		t.Fatalf("ReasonCodes = %v, want pending ack and mixed agents", got.ReasonCodes)
 	}
+}
+
+// fixedPressureProvider replaces only the /proc probe. The governor, its
+// classification, the send command and the pacing reducer are production.
+type fixedPressureProvider struct{ readings []pressure.Reading }
+
+func (fixedPressureProvider) Name() string { return "fixed" }
+
+func (p fixedPressureProvider) Read(context.Context) ([]pressure.Reading, error) {
+	return p.readings, nil
+}
+
+// TestSendPaceDispatchReadsLivePressureAndPaneHealth runs `ntm send
+// --pace-dispatch --dry-run` through the cobra command against a real tmux
+// session holding a live agent pane and a dead one (bd-s0yuv). Pane health
+// comes from the session health check; host pressure comes from the pressure
+// governor fed a fixed reading, because macOS has no /proc and a real host's
+// load cannot be dialled to "high" on demand.
+func TestSendPaceDispatchReadsLivePressureAndPaneHealth(t *testing.T) {
+	testutil.RequireTmuxThrottled(t)
+
+	tmpDir := t.TempDir()
+	oldCfg, oldJSON, oldProviders := cfg, jsonOutput, dispatchPacingPressureProviders
+	t.Cleanup(func() {
+		cfg, jsonOutput, dispatchPacingPressureProviders = oldCfg, oldJSON, oldProviders
+	})
+	cfg = newTmuxIntegrationTestConfig(tmpDir)
+	cfg.Checkpoints.Enabled = false
+	jsonOutput = true
+
+	session := fmt.Sprintf("ntm-test-pace-dispatch-%d", time.Now().UnixNano())
+	if err := tmux.CreateSession(session, tmpDir); err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	t.Cleanup(func() { _ = tmux.KillSession(session) })
+
+	newAgentPane := func(title, command string) string {
+		t.Helper()
+		id, err := tmux.DefaultClient.Run("new-window", "-d", "-t", session, "-c", tmpDir, "-P", "-F", "#{pane_id}", command)
+		if err != nil {
+			t.Fatalf("new-window %q: %v", command, err)
+		}
+		id = strings.TrimSpace(id)
+		if err := tmux.SetPaneTitle(id, session+title); err != nil {
+			t.Fatalf("SetPaneTitle: %v", err)
+		}
+		return id
+	}
+	live := newAgentPane("__cc_1", "cat")
+	dead := newAgentPane("__cod_1", "sleep 1")
+	if _, err := tmux.DefaultClient.Run("set-option", "-p", "-t", dead, "remain-on-exit", "on"); err != nil {
+		t.Fatalf("remain-on-exit: %v", err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		out, err := tmux.DefaultClient.Run("display-message", "-p", "-t", dead, "#{pane_dead}")
+		if err == nil && strings.TrimSpace(out) == "1" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("pane %s never died (pane_dead=%q, err=%v)", dead, out, err)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	paceDispatch := func(t *testing.T, readings []pressure.Reading) coordinator.DispatchPacingDecision {
+		t.Helper()
+		dispatchPacingPressureProviders = func() []pressure.Provider {
+			return []pressure.Provider{fixedPressureProvider{readings: readings}}
+		}
+		cmd := newSendCmd()
+		cmd.SetContext(t.Context())
+		cmd.SetArgs([]string{session, "--pace-dispatch", "--dry-run", "--no-hooks", "--no-cass-check",
+			"--panes=" + live + "," + dead, "pacing proof"})
+
+		oldStdout := os.Stdout
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		os.Stdout = w
+		runErr := cmd.Execute()
+		_ = w.Close()
+		os.Stdout = oldStdout
+		out, readErr := io.ReadAll(r)
+		_ = r.Close()
+		if runErr != nil || readErr != nil {
+			t.Fatalf("send --pace-dispatch: %v / %v (stdout=%q)", runErr, readErr, out)
+		}
+		var result SendDryRunResult
+		if err := json.Unmarshal(out, &result); err != nil {
+			t.Fatalf("parse dry-run JSON: %v (stdout=%q)", err, out)
+		}
+		if result.DispatchPacing == nil {
+			t.Fatalf("--pace-dispatch produced no dispatch_pacing: %s", out)
+		}
+		return *result.DispatchPacing
+	}
+
+	t.Run("high host pressure and a dead target", func(t *testing.T) {
+		got := paceDispatch(t, []pressure.Reading{{Source: pressure.SourceCPU, Value: 0.85, Unit: "ratio"}})
+		if got.PressureLevel != pressure.LevelHigh.String() || !sendPacingHasReason(got.ReasonCodes, coordinator.DispatchPacingReasonPressureHigh) {
+			t.Fatalf("pressure not read: level=%q reasons=%v", got.PressureLevel, got.ReasonCodes)
+		}
+		if got.UnhealthyCount != 1 || !sendPacingHasReason(got.ReasonCodes, coordinator.DispatchPacingReasonUnhealthyPane) {
+			t.Fatalf("pane health not read: unhealthy=%d reasons=%v", got.UnhealthyCount, got.ReasonCodes)
+		}
+		if got.Decision != coordinator.DispatchPacingStagger || got.StaggerMS < coordinator.DefaultDispatchPacingThresholds().PressureStaggerMS {
+			t.Fatalf("decision = %s (stagger %dms), want pressure stagger", got.Decision, got.StaggerMS)
+		}
+		if strings.Join(got.MissingSources, ",") != dispatchPacingSourceAgentMail ||
+			!sendPacingHasReason(got.ReasonCodes, coordinator.DispatchPacingReasonMailMissing) {
+			t.Fatalf("ack evidence must be reported missing, not zero: missing=%v reasons=%v", got.MissingSources, got.ReasonCodes)
+		}
+	})
+
+	t.Run("critical host pressure defers", func(t *testing.T) {
+		got := paceDispatch(t, []pressure.Reading{{Source: pressure.SourceMemory, Value: 0.95, Unit: "ratio"}})
+		if got.Decision != coordinator.DispatchPacingDefer || !sendPacingHasReason(got.ReasonCodes, coordinator.DispatchPacingReasonPressureCrit) {
+			t.Fatalf("decision = %s reasons=%v, want defer on critical pressure", got.Decision, got.ReasonCodes)
+		}
+	})
+
+	t.Run("unmeasured pressure is missing, not low", func(t *testing.T) {
+		got := paceDispatch(t, nil)
+		if got.PressureLevel != "unknown" || !slices.Contains(got.MissingSources, dispatchPacingSourcePressure) {
+			t.Fatalf("pressure level=%q missing=%v, want unknown and named missing", got.PressureLevel, got.MissingSources)
+		}
+	})
 }
 
 func TestSendPacingJSONOmittedByDefault(t *testing.T) {

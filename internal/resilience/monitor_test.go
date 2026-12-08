@@ -1586,7 +1586,6 @@ func TestTriggerRotationAssistanceWithNotifier(t *testing.T) {
 
 	cfg := config.Default()
 	cfg.Notifications.Enabled = true
-	cfg.Rotation.AutoInitiate = true // Test this branch even though it's a no-op
 
 	m := NewMonitor("test-session", "/tmp/project", cfg, true)
 

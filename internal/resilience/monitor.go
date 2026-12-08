@@ -773,7 +773,13 @@ func (m *Monitor) recordRateLimitSuccess(agentType string) {
 	}()
 }
 
-// triggerRotationAssistance sends a notification with rotation command or auto-initiates rotation
+// triggerRotationAssistance tells the operator which `ntm rotate` command
+// would move a rate-limited pane to another account. It never starts that
+// rotation: `ntm rotate` stops the agent only after an operator confirms the
+// browser account, which this headless monitor cannot do (the former
+// rotation.auto_initiate key only logged here and was removed, bd-i9dpk).
+// Unattended account switching is the coordinator's CAAM failover
+// ([integrations.caam] auto_failover), which this same process runs.
 func (m *Monitor) triggerRotationAssistance(session, paneID string, paneIndex int, agentType string, rotateConfig config.RotationConfig) {
 	selector, err := tmux.ParsePaneSelector(paneID)
 	if err != nil || selector.Kind != tmux.PaneSelectorID {
@@ -791,12 +797,11 @@ func (m *Monitor) triggerRotationAssistance(session, paneID string, paneIndex in
 		agentType,
 		"Rotation recommended",
 		map[string]string{
-			"project_dir":   m.projectDir,
-			"rotate_cmd":    rotateCmd,
-			"pane_index":    fmt.Sprintf("%d", paneIndex),
-			"agent_type":    agentType,
-			"auto_trigger":  fmt.Sprintf("%t", rotateConfig.AutoTrigger),
-			"auto_initiate": fmt.Sprintf("%t", rotateConfig.AutoInitiate),
+			"project_dir":  m.projectDir,
+			"rotate_cmd":   rotateCmd,
+			"pane_index":   fmt.Sprintf("%d", paneIndex),
+			"agent_type":   agentType,
+			"auto_trigger": fmt.Sprintf("%t", rotateConfig.AutoTrigger),
 		},
 	))
 
@@ -812,14 +817,6 @@ func (m *Monitor) triggerRotationAssistance(session, paneID string, paneIndex in
 	if session != "" {
 		msg := fmt.Sprintf("⚠️ Rate limit! Run: %s", rotateCmd)
 		displayTmuxMessage(session, msg)
-	}
-
-	// Auto-initiate rotation if configured (aggressive mode)
-	if rotateConfig.AutoInitiate {
-		log.Printf("[resilience] Auto-rotation configured but currently requires user interaction. Use command: %s", rotateCmd)
-		// Note: Auto-initiate is disabled in this implementation because
-		// rotation requires user interaction (browser account switch).
-		// Instead, we just provide the notification with command.
 	}
 }
 

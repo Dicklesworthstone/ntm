@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Dicklesworthstone/ntm/internal/agent"
+	"github.com/Dicklesworthstone/ntm/internal/agentmail"
 	"github.com/Dicklesworthstone/ntm/internal/config"
 	"github.com/Dicklesworthstone/ntm/internal/models"
 	"github.com/Dicklesworthstone/ntm/internal/recipe"
@@ -1050,9 +1051,17 @@ func GetDiff(opts DiffOptions) (*DiffOutput, error) {
 			wd = ""
 		}
 	}
-	detector := NewConflictDetector(&ConflictDetectorConfig{
-		RepoPath: wd,
-	})
+	// The repository is also the Agent Mail project: its reservations are
+	// what reservation_violation is judged against. Agent Mail keys projects
+	// by their resolved path, so a symlinked checkout must not be sent as is.
+	detectorCfg := &ConflictDetectorConfig{RepoPath: wd}
+	if wd != "" {
+		projectKey := agentmail.CanonicalProjectKey(wd)
+		detectorCfg.ProjectKey = projectKey
+		detectorCfg.AMClient = agentmail.NewClient(agentmail.WithProjectKey(projectKey))
+		detectorCfg.PaneAgents = diffPaneAgentNames(opts.Session, projectKey, panes)
+	}
+	detector := NewConflictDetector(detectorCfg)
 
 	// Analyze activity windows per pane
 	for _, pane := range panes {
@@ -1099,9 +1108,14 @@ func GetDiff(opts DiffOptions) (*DiffOutput, error) {
 	}
 
 	// Detect potential conflicts
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
 	conflicts, conflictErr := detector.DetectConflicts(ctx)
-	if conflictErr != nil && wd != "" {
+	var reservationErr *ReservationReadError
+	if errors.As(conflictErr, &reservationErr) {
+		analysisIssues = append(analysisIssues,
+			fmt.Sprintf("Reservation check skipped (%v); reservation_violation cannot be reported", reservationErr.Err))
+	} else if conflictErr != nil && wd != "" {
 		analysisIssues = append(analysisIssues, "Conflict detection incomplete")
 	}
 	for _, c := range conflicts {
@@ -1111,6 +1125,10 @@ func GetDiff(opts DiffOptions) (*DiffOutput, error) {
 			Reason:          string(c.Reason),
 			Confidence:      c.Confidence,
 		})
+		if c.Reason == ReasonReservationViolation {
+			analysisIssues = append(analysisIssues, fmt.Sprintf("%s changed while reserved by %s; no pane in this session is registered as that agent",
+				c.Path, strings.Join(c.ReservationHolders, ", ")))
+		}
 	}
 
 	// Generate hints
@@ -1139,6 +1157,35 @@ func GetDiff(opts DiffOptions) (*DiffOutput, error) {
 	output.AgentHints = hints
 
 	return output, nil
+}
+
+// diffPaneAgentNames maps each live pane to the Agent Mail identity the
+// session registry bound to it, so a pane that holds a reservation is not
+// reported as violating it. A pane ID recorded with a different shell PID is
+// a recycled ID and is left unmapped.
+func diffPaneAgentNames(session, projectKey string, panes []tmux.Pane) map[string]string {
+	registry, err := agentmail.LoadBestSessionAgentRegistry(session, projectKey)
+	if err != nil || registry == nil {
+		return nil
+	}
+	livePIDs := make(map[string]int, len(panes))
+	for _, pane := range panes {
+		livePIDs[pane.ID] = pane.PID
+	}
+	isLive := func(paneID string, recordedPID int) bool {
+		pid, ok := livePIDs[paneID]
+		return ok && (recordedPID == 0 || pid == 0 || recordedPID == pid)
+	}
+	names := make(map[string]string, len(panes))
+	for _, pane := range panes {
+		if pane.ID == "" || !isLive(pane.ID, registry.PanePID(pane.ID)) {
+			continue
+		}
+		if name, _, ok := registry.ResolveForPane(pane.Title, pane.ID, isLive); ok && name != "" {
+			names[pane.ID] = name
+		}
+	}
+	return names
 }
 
 // PrintDiff handles the --robot-diff command.

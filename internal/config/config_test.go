@@ -2513,7 +2513,6 @@ func TestPrintIncludesRemainingLiveConfigSections(t *testing.T) {
 		"[integrations.rch]",
 		"[integrations.process_triage]",
 		"auto_trigger = ",
-		"auto_initiate = ",
 		"[[rotation.accounts]]",
 		"primary = ",
 		"fallback = ",

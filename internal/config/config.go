@@ -632,7 +632,6 @@ type RotationConfig struct {
 	Enabled            bool               `toml:"enabled"`             // Top-level toggle
 	AutoOpenBrowser    bool               `toml:"auto_open_browser"`   // Auto-open browser for auth
 	AutoTrigger        bool               `toml:"auto_trigger"`        // Show notification when rate limit detected
-	AutoInitiate       bool               `toml:"auto_initiate"`       // Automatically start rotation (aggressive)
 	ContinuationPrompt string             `toml:"continuation_prompt"` // Prompt template on rotation
 	Accounts           []RotationAccount  `toml:"accounts"`            // Configured accounts per provider
 	Thresholds         RotationThresholds `toml:"thresholds"`
@@ -4367,7 +4366,6 @@ func Print(cfg *Config, w io.Writer) error {
 	fmt.Fprintf(w, "enabled = %t               # Top-level toggle\n", cfg.Rotation.Enabled)
 	fmt.Fprintf(w, "auto_open_browser = %t     # Auto-open browser for auth\n", cfg.Rotation.AutoOpenBrowser)
 	fmt.Fprintf(w, "auto_trigger = %t          # Show notification when rate limit detected\n", cfg.Rotation.AutoTrigger)
-	fmt.Fprintf(w, "auto_initiate = %t         # Automatically start rotation when possible\n", cfg.Rotation.AutoInitiate)
 	fmt.Fprintf(w, "usage_percent_threshold = %.1f  # >0 enables coordinator context-rotation trigger on transcript-sourced usage %% (0 = off)\n", cfg.Rotation.UsagePercentThreshold)
 	fmt.Fprintf(w, "auto_confirm = %t          # Auto-execute context rotations enqueued by the usage trigger\n", cfg.Rotation.AutoConfirm)
 	fmt.Fprintf(w, "continuation_prompt = %q\n", cfg.Rotation.ContinuationPrompt)
@@ -5765,8 +5763,6 @@ func GetValue(cfg *Config, path string) (interface{}, error) {
 			return cfg.Rotation.AutoOpenBrowser, nil
 		case "auto_trigger":
 			return cfg.Rotation.AutoTrigger, nil
-		case "auto_initiate":
-			return cfg.Rotation.AutoInitiate, nil
 		case "usage_percent_threshold":
 			return cfg.Rotation.UsagePercentThreshold, nil
 		case "auto_confirm":
@@ -6237,7 +6233,6 @@ func Diff(cfg *Config) []ConfigDiff {
 	addDiff("rotation.enabled", defaults.Rotation.Enabled, cfg.Rotation.Enabled)
 	addDiff("rotation.auto_open_browser", defaults.Rotation.AutoOpenBrowser, cfg.Rotation.AutoOpenBrowser)
 	addDiff("rotation.auto_trigger", defaults.Rotation.AutoTrigger, cfg.Rotation.AutoTrigger)
-	addDiff("rotation.auto_initiate", defaults.Rotation.AutoInitiate, cfg.Rotation.AutoInitiate)
 	addDiff("rotation.continuation_prompt", defaults.Rotation.ContinuationPrompt, cfg.Rotation.ContinuationPrompt)
 	addDiff("rotation.accounts", defaults.Rotation.Accounts, cfg.Rotation.Accounts)
 	addDiff("rotation.usage_percent_threshold", defaults.Rotation.UsagePercentThreshold, cfg.Rotation.UsagePercentThreshold)

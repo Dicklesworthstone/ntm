@@ -769,7 +769,6 @@ Examples:
 					"rotation": map[string]interface{}{
 						"enabled":                 effectiveCfg.Rotation.Enabled,
 						"auto_trigger":            effectiveCfg.Rotation.AutoTrigger,
-						"auto_initiate":           effectiveCfg.Rotation.AutoInitiate,
 						"usage_percent_threshold": effectiveCfg.Rotation.UsagePercentThreshold,
 						"auto_confirm":            effectiveCfg.Rotation.AutoConfirm,
 					},

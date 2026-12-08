@@ -200,6 +200,11 @@ func TestReaderlessKnobsErrorScanAndMigrate(t *testing.T) {
 [agents.plugins]
 mytool = "mytool --run"
 
+[rotation]
+enabled = true
+auto_trigger = true
+auto_initiate = true
+
 [context_rotation]
 enabled = true
 warning_threshold = 0.80
@@ -218,6 +223,8 @@ default_confirm_action = "rotate"
 		"context_rotation.warning_threshold":      noReader,
 		"context_rotation.min_session_age_sec":    noReader,
 		"context_rotation.require_confirm":        readerlessKnobExact["context_rotation.require_confirm"],
+		// bd-i9dpk: only logged by the resilience monitor; never started a rotation.
+		"rotation.auto_initiate": readerlessKnobExact["rotation.auto_initiate"],
 	}
 
 	_, _, err := loadCapturingStderr(t, path)
@@ -255,6 +262,9 @@ default_confirm_action = "rotate"
 	}
 	if cfg.ContextRotation.RotateThreshold != 0.90 || cfg.ContextRotation.SummaryMaxTokens != 2000 || cfg.ContextRotation.ConfirmTimeoutSec != 60 {
 		t.Errorf("migrate must keep live [context_rotation] keys, got %+v", cfg.ContextRotation)
+	}
+	if !cfg.Rotation.Enabled || !cfg.Rotation.AutoTrigger {
+		t.Errorf("migrate must keep live [rotation] keys, got %+v", cfg.Rotation)
 	}
 }
 

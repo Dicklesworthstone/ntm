@@ -101,7 +101,10 @@ type DispatchPacingDecision struct {
 	StaggerMS        int                        `json:"stagger_ms,omitempty"`
 	SplitBatchSize   int                        `json:"split_batch_size,omitempty"`
 	ReasonCodes      []DispatchPacingReasonCode `json:"reason_codes"`
-	LogRows          []DispatchPacingLogRow     `json:"log_rows"`
+	// MissingSources names the inputs the caller could not observe, so an
+	// unmeasured signal is not read as a healthy zero.
+	MissingSources []string               `json:"missing_sources,omitempty"`
+	LogRows        []DispatchPacingLogRow `json:"log_rows"`
 }
 
 // DispatchPacingLogRow is shaped for structured logs and robot snapshots.
@@ -193,6 +196,7 @@ func EvaluateDispatchPacing(in DispatchPacingInput) DispatchPacingDecision {
 		StaggerMS:        staggerMS,
 		SplitBatchSize:   splitBatchSize,
 		ReasonCodes:      reasons,
+		MissingSources:   uniqueSortedStrings(in.MissingSources),
 	}
 	out.LogRows = []DispatchPacingLogRow{{
 		Session:          out.Session,

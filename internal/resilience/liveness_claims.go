@@ -37,7 +37,6 @@ func init() {
 	// Rotation assistance gates (monitor.go triggerRotationAssistance path).
 	config.RegisterReader("rotation.enabled", NewMonitor)
 	config.RegisterReader("rotation.auto_trigger", NewMonitor)
-	config.RegisterReader("rotation.auto_initiate", NewMonitor)
 
 	// notifications.* — consumed by internal/notify (notify.go).
 	for _, key := range []string{

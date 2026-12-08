@@ -33,11 +33,13 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/coordinator"
 	dispatchsvc "github.com/Dicklesworthstone/ntm/internal/dispatch"
 	"github.com/Dicklesworthstone/ntm/internal/events"
+	"github.com/Dicklesworthstone/ntm/internal/health"
 	"github.com/Dicklesworthstone/ntm/internal/history"
 	"github.com/Dicklesworthstone/ntm/internal/hooks"
 	"github.com/Dicklesworthstone/ntm/internal/integrations/dcg"
 	"github.com/Dicklesworthstone/ntm/internal/kernel"
 	"github.com/Dicklesworthstone/ntm/internal/output"
+	"github.com/Dicklesworthstone/ntm/internal/pressure"
 	"github.com/Dicklesworthstone/ntm/internal/process"
 	"github.com/Dicklesworthstone/ntm/internal/prompt"
 	"github.com/Dicklesworthstone/ntm/internal/redaction"
@@ -46,6 +48,7 @@ import (
 	sessionPkg "github.com/Dicklesworthstone/ntm/internal/session"
 	"github.com/Dicklesworthstone/ntm/internal/state"
 	"github.com/Dicklesworthstone/ntm/internal/summary"
+	"github.com/Dicklesworthstone/ntm/internal/swarmslo"
 	"github.com/Dicklesworthstone/ntm/internal/templates"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 	"github.com/Dicklesworthstone/ntm/internal/tools"
@@ -2323,7 +2326,7 @@ func runSendInternal(opts SendOptions) (err error) {
 	}
 	histTargets = targetPanes
 	histAgentTypes = targetAgentTypes
-	dispatchPacing := buildDispatchPacingDecision(opts, session, selectedPanes, multiWindow)
+	dispatchPacing := buildDispatchPacingDecision(ctx, opts, session, selectedPanes, multiWindow)
 
 	// Template sends render once per selected pane, in send order, before
 	// anything is delivered: a pane the template cannot be filled for fails
@@ -2806,53 +2809,116 @@ func buildSendDryRunEntries(panes []tmux.Pane, prompt string, source string, top
 	return entries
 }
 
-func buildDispatchPacingDecision(opts SendOptions, session string, panes []tmux.Pane, topology ...bool) *coordinator.DispatchPacingDecision {
+// Dispatch pacing input sources. A source that cannot be read is named in
+// MissingSources rather than defaulted to a healthy-looking zero value.
+const (
+	dispatchPacingSourcePressure   = "pressure"
+	dispatchPacingSourcePaneHealth = "pane_health"
+	// No production code computes time-to-first-ack from Agent Mail (swarmslo
+	// keeps only the summary types), so the SLO input is always reported
+	// missing instead of as zero ack latency.
+	dispatchPacingSourceAgentMail = "agent_mail"
+)
+
+// dispatchPacingPressureProviders are the host-pressure probes read for
+// --pace-dispatch: the same system provider spawn admission, assignment and
+// --robot-snapshot use.
+var dispatchPacingPressureProviders = func() []pressure.Provider {
+	return []pressure.Provider{pressure.NewSystemProvider()}
+}
+
+func buildDispatchPacingDecision(ctx context.Context, opts SendOptions, session string, panes []tmux.Pane, topology ...bool) *coordinator.DispatchPacingDecision {
 	if !opts.PaceDispatch && opts.DispatchPacingInput == nil {
 		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 
 	multiWindow := tmux.PanesSpanMultipleWindows(panes)
 	if len(topology) > 0 {
 		multiWindow = topology[0]
 	}
-	input := coordinator.DispatchPacingInput{
-		Session:          session,
-		RequestedTargets: len(panes),
-		PaneHealth:       dispatchPacingPaneHealth(panes, multiWindow),
-	}
+	var input coordinator.DispatchPacingInput
 	if opts.DispatchPacingInput != nil {
 		input = *opts.DispatchPacingInput
-		if strings.Compare(strings.TrimSpace(input.Session), "") == 0 {
-			input.Session = session
+		input.MissingSources = append([]string(nil), input.MissingSources...)
+	}
+	if strings.Compare(strings.TrimSpace(input.Session), "") == 0 {
+		input.Session = session
+	}
+	if input.RequestedTargets <= 0 {
+		input.RequestedTargets = len(panes)
+	}
+	if len(input.PaneHealth) == 0 {
+		paneHealth, err := collectDispatchPacingPaneHealth(ctx, session, panes, multiWindow)
+		if err != nil {
+			slog.Default().Debug("dispatch pacing: pane health unavailable", "session", session, "error", err)
+			input.MissingSources = append(input.MissingSources, dispatchPacingSourcePaneHealth)
+			for _, pane := range panes {
+				input.AgentTypes = append(input.AgentTypes, pane.Type.Canonical().String())
+			}
+		} else {
+			input.PaneHealth = paneHealth
 		}
-		if input.RequestedTargets <= 0 {
-			input.RequestedTargets = len(panes)
+	}
+	if strings.Compare(strings.TrimSpace(input.Pressure.Overall), "") == 0 {
+		if snapshot, ok := collectDispatchPacingPressure(ctx); ok {
+			input.Pressure = snapshot
+		} else {
+			input.MissingSources = append(input.MissingSources, dispatchPacingSourcePressure)
 		}
-		if len(input.PaneHealth) == 0 {
-			input.PaneHealth = dispatchPacingPaneHealth(panes, multiWindow)
-		}
+	}
+	if input.SLO.GeneratedAt.IsZero() && input.SLO.TimeToFirstAck == (swarmslo.Distribution{}) {
+		input.SLO.TimeToFirstAck.Missing = true
+		input.MissingSources = append(input.MissingSources, dispatchPacingSourceAgentMail)
 	}
 
 	decision := coordinator.EvaluateDispatchPacing(input)
 	return &decision
 }
 
-func dispatchPacingPaneHealth(panes []tmux.Pane, topology ...bool) []coordinator.DispatchPaneHealth {
-	multiWindow := tmux.PanesSpanMultipleWindows(panes)
-	if len(topology) > 0 {
-		multiWindow = topology[0]
+// collectDispatchPacingPaneHealth reads each target's health from the session
+// health check (the observer behind `ntm health` and the resilience monitor).
+// A target is healthy only when that check rates it ok and its pane process
+// is alive; a target the check did not observe is not reported healthy.
+func collectDispatchPacingPaneHealth(ctx context.Context, session string, panes []tmux.Pane, multiWindow bool) ([]coordinator.DispatchPaneHealth, error) {
+	sessionHealth, err := health.CheckSession(ctx, session)
+	if err != nil {
+		return nil, err
 	}
-	health := make([]coordinator.DispatchPaneHealth, 0, len(panes))
+	observed := make(map[string]health.AgentHealth, len(sessionHealth.Agents))
+	for _, agentHealth := range sessionHealth.Agents {
+		observed[agentHealth.PaneID] = agentHealth
+	}
+	paneHealth := make([]coordinator.DispatchPaneHealth, 0, len(panes))
 	for _, pane := range panes {
-		health = append(health, coordinator.DispatchPaneHealth{
+		agentHealth, ok := observed[pane.ID]
+		paneHealth = append(paneHealth, coordinator.DispatchPaneHealth{
 			PaneIndex: pane.Index,
 			Pane:      tmux.PaneTargetKey(pane, multiWindow),
 			PaneID:    pane.ID,
 			AgentType: pane.Type.Canonical().String(),
-			Healthy:   true,
+			Healthy:   ok && !agentHealth.PaneDead && agentHealth.Status == health.StatusOK,
 		})
 	}
-	return health
+	return paneHealth, nil
+}
+
+// collectDispatchPacingPressure samples host pressure. It reports false when
+// no provider produced a reading (no /proc on this host), so pacing names the
+// source as missing instead of claiming low pressure.
+func collectDispatchPacingPressure(ctx context.Context) (pressure.RobotPressure, bool) {
+	ctx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+	defer cancel()
+	g := pressure.New(pressure.Config{
+		Mode:      pressure.ModeObserve,
+		Providers: dispatchPacingPressureProviders(),
+	})
+	if snapshot := g.Refresh(ctx); len(snapshot.Readings) == 0 {
+		return pressure.RobotPressure{}, false
+	}
+	return g.RobotSnapshot(), true
 }
 
 func printSendDryRunResult(result SendDryRunResult) error {

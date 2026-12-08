@@ -104,6 +104,10 @@ type ConflictDetector struct {
 	activityWindows map[string][]ActivityWindow // paneID -> windows
 	amClient        *agentmail.Client
 	projectKey      string
+	// paneAgents maps a pane ID to the Agent Mail identity registered for
+	// it. Reservations name agents, activity windows name panes; without
+	// this a modifier could never be recognised as the reservation holder.
+	paneAgents map[string]string
 
 	mu sync.RWMutex
 }
@@ -113,7 +117,19 @@ type ConflictDetectorConfig struct {
 	RepoPath   string
 	ProjectKey string
 	AMClient   *agentmail.Client
+	// PaneAgents maps pane IDs to their Agent Mail agent names.
+	PaneAgents map[string]string
 }
+
+// ReservationReadError reports that conflict detection ran without Agent
+// Mail reservations, so reservation-based reasons could not be evaluated.
+type ReservationReadError struct{ Err error }
+
+func (e *ReservationReadError) Error() string {
+	return fmt.Sprintf("agent mail reservations unavailable: %v", e.Err)
+}
+
+func (e *ReservationReadError) Unwrap() error { return e.Err }
 
 // NewConflictDetector creates a new conflict detector.
 func NewConflictDetector(cfg *ConflictDetectorConfig) *ConflictDetector {
@@ -131,6 +147,7 @@ func NewConflictDetector(cfg *ConflictDetectorConfig) *ConflictDetector {
 		activityWindows: make(map[string][]ActivityWindow),
 		amClient:        cfg.AMClient,
 		projectKey:      cfg.ProjectKey,
+		paneAgents:      cfg.PaneAgents,
 	}
 }
 
@@ -237,6 +254,8 @@ func parseGitStatusPorcelain(output, repoPath string) ([]GitFileStatus, error) {
 }
 
 // DetectConflicts analyzes git status and activity windows to detect conflicts.
+// When an Agent Mail client is configured but its reservations cannot be read,
+// the conflicts found without them are returned with a *ReservationReadError.
 func (cd *ConflictDetector) DetectConflicts(ctx context.Context) ([]DetectedConflict, error) {
 	// Get current git status
 	gitStatus, err := cd.GetGitStatus()
@@ -248,11 +267,17 @@ func (cd *ConflictDetector) DetectConflicts(ctx context.Context) ([]DetectedConf
 		return nil, nil // No modified files
 	}
 
-	// Get file reservations from Agent Mail if available
+	// Every active reservation in the project, through the read-only resource
+	// view: reservation_violation needs to see other agents' holds.
 	var reservations []agentmail.FileReservation
+	var reservationErr error
 	if cd.amClient != nil && cd.projectKey != "" {
-		// List all reservations (not filtered by agent)
-		reservations, _ = cd.amClient.ListReservations(ctx, cd.projectKey, "", true)
+		if !cd.amClient.IsAvailableContext(ctx) {
+			reservationErr = &ReservationReadError{Err: errors.New("server not reachable")}
+		} else if reservations, err = cd.amClient.ReadActiveReservations(ctx, cd.projectKey); err != nil {
+			reservations = nil
+			reservationErr = &ReservationReadError{Err: err}
+		}
 	}
 
 	cd.mu.RLock()
@@ -267,7 +292,7 @@ func (cd *ConflictDetector) DetectConflicts(ctx context.Context) ([]DetectedConf
 		}
 	}
 
-	return conflicts, nil
+	return conflicts, reservationErr
 }
 
 // analyzeFileConflict analyzes a single file for conflicts.
@@ -451,10 +476,33 @@ func (cd *ConflictDetector) findLikelyModifiers(file GitFileStatus) []string {
 	return modifiers
 }
 
+// modifierAgents names each likely modifier by its Agent Mail identity, the
+// namespace reservation holders use. A pane with no registered identity keeps
+// its pane ID, which can never match a holder.
+func (cd *ConflictDetector) modifierAgents(modifiers []string) []string {
+	names := make([]string, 0, len(modifiers))
+	for _, paneID := range modifiers {
+		if name := cd.paneAgents[paneID]; name != "" {
+			names = append(names, name)
+			continue
+		}
+		names = append(names, paneID)
+	}
+	return names
+}
+
 // scoreConflict calculates the conflict confidence score.
 func (cd *ConflictDetector) scoreConflict(conflict *DetectedConflict, modifierCount, holderCount int) {
+	modifierHolds := containsAny(cd.modifierAgents(conflict.LikelyModifiers), conflict.ReservationHolders)
+
 	// Base confidence based on situation
 	switch {
+	case modifierCount > 0 && holderCount > 0 && !modifierHolds:
+		// Another agent holds the file and no active pane is that agent.
+		conflict.Confidence = 0.85
+		conflict.Reason = ReasonReservationViolation
+		conflict.Details = "File modified by agent without active reservation"
+
 	case modifierCount > 1:
 		// Multiple modifiers - high confidence of conflict
 		conflict.Confidence = 0.9
@@ -462,18 +510,10 @@ func (cd *ConflictDetector) scoreConflict(conflict *DetectedConflict, modifierCo
 		conflict.Details = "Multiple agents had activity when this file was modified"
 
 	case modifierCount == 1 && holderCount > 0:
-		// Single modifier with reservation holders
-		if !containsAny(conflict.LikelyModifiers, conflict.ReservationHolders) {
-			// Modifier doesn't hold the reservation
-			conflict.Confidence = 0.85
-			conflict.Reason = ReasonReservationViolation
-			conflict.Details = "File modified by agent without active reservation"
-		} else {
-			// Modifier holds reservation - likely OK
-			conflict.Confidence = 0.3
-			conflict.Reason = ReasonConcurrentActivity
-			conflict.Details = "File modified by reservation holder"
-		}
+		// The only modifier holds the reservation - likely OK
+		conflict.Confidence = 0.3
+		conflict.Reason = ReasonConcurrentActivity
+		conflict.Details = "File modified by reservation holder"
 
 	case modifierCount == 0 && holderCount > 1:
 		// No detected modifier but multiple reservation holders

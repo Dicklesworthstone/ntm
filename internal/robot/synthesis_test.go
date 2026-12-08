@@ -2,13 +2,23 @@ package robot
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Dicklesworthstone/ntm/internal/agentmail"
+	"github.com/Dicklesworthstone/ntm/internal/tmux"
+	"github.com/Dicklesworthstone/ntm/tests/testutil"
 )
 
 func TestNewConflictDetector(t *testing.T) {
@@ -233,6 +243,27 @@ func TestConflictDetector_ScoreConflict(t *testing.T) {
 			wantReason:     ReasonReservationViolation,
 		},
 		{
+			name:           "multiple modifiers, none holds the reservation",
+			modifiers:      []string{"%0", "%1"},
+			holders:        []string{"AgentB"},
+			wantConfidence: 0.85,
+			wantReason:     ReasonReservationViolation,
+		},
+		{
+			name:           "multiple modifiers, one registered as the holder",
+			modifiers:      []string{"%0", "%2"},
+			holders:        []string{"AgentB"},
+			wantConfidence: 0.9,
+			wantReason:     ReasonConcurrentActivity,
+		},
+		{
+			name:           "single modifier registered as the holder",
+			modifiers:      []string{"%2"},
+			holders:        []string{"AgentB"},
+			wantConfidence: 0.3,
+			wantReason:     ReasonConcurrentActivity,
+		},
+		{
 			name:           "no modifier, multiple holders",
 			modifiers:      nil,
 			holders:        []string{"AgentA", "AgentB"},
@@ -257,7 +288,8 @@ func TestConflictDetector_ScoreConflict(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cd := NewConflictDetector(nil)
+			// Pane %2 is registered in Agent Mail as AgentB.
+			cd := NewConflictDetector(&ConflictDetectorConfig{PaneAgents: map[string]string{"%2": "AgentB"}})
 			conflict := &DetectedConflict{
 				LikelyModifiers:    tt.modifiers,
 				ReservationHolders: tt.holders,
@@ -403,6 +435,174 @@ func TestConflictDetector_DetectConflicts_Integration(t *testing.T) {
 
 	// Just verify the function runs without panic
 	t.Logf("Detected %d potential conflicts", len(conflicts))
+}
+
+// TestGetDiffReportsReservationViolationFromAgentMail drives the --robot-diff
+// handler (GetDiff) over a real tmux session and a real git repository. Agent
+// Mail is an httptest server speaking the reservation resources/read protocol
+// of the Rust server (rows without project_id, then a project read), because a
+// test binary may not reach a developer's real server. Everything between the
+// handler and that server is production code (bd-g8ihy).
+func TestGetDiffReportsReservationViolationFromAgentMail(t *testing.T) {
+	testutil.RequireTmuxThrottled(t)
+	// os.UserConfigDir ignores XDG_CONFIG_HOME on macOS; HOME isolates the
+	// session agent registry on both platforms.
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+
+	repo, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repo, "-c", "user.email=t@example.com", "-c", "user.name=t", "-c", "commit.gpgsign=false"}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	git("init", "-q")
+	if err := os.MkdirAll(filepath.Join(repo, "src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "src", "app.go"), []byte("package src\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git("add", ".")
+	git("commit", "-q", "-m", "init")
+	if err := os.WriteFile(filepath.Join(repo, "src", "app.go"), []byte("package src\n\n// edited\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var holderMu sync.Mutex
+	holder := ""
+	var reservationReads atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+			return
+		}
+		var req agentmail.JSONRPCRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		params, _ := req.Params.(map[string]interface{})
+		uri, _ := params["uri"].(string)
+		var text string
+		switch {
+		case req.Method == "resources/read" && uri == "resource://project/"+url.PathEscape(repo):
+			text = fmt.Sprintf(`{"id":7,"slug":"diff-proof","human_key":%q}`, repo)
+		case req.Method == "resources/read" && strings.HasPrefix(uri, "resource://file_reservations/"+url.PathEscape(repo)+"?"):
+			reservationReads.Add(1)
+			holderMu.Lock()
+			agentName := holder
+			holderMu.Unlock()
+			text = fmt.Sprintf(`[{"id":11,"agent":%q,"path_pattern":"src/app.go","exclusive":true,"reason":"bd-proof","created_ts":"2026-01-01T00:00:00Z","expires_ts":"2099-01-01T00:00:00Z"}]`, agentName)
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(agentmail.JSONRPCResponse{JSONRPC: "2.0", ID: req.ID,
+				Error: &agentmail.JSONRPCError{Code: -32601, Message: "unexpected " + req.Method + " " + uri}})
+			return
+		}
+		raw, _ := json.Marshal(map[string]any{"contents": []map[string]any{{"text": text, "mimeType": "application/json"}}})
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(agentmail.JSONRPCResponse{JSONRPC: "2.0", ID: req.ID, Result: raw})
+	}))
+	t.Cleanup(server.Close)
+	t.Setenv("AGENT_MAIL_URL", server.URL+"/")
+
+	session := fmt.Sprintf("ntm-test-diff-reservation-%d", time.Now().UnixNano())
+	if err := tmux.CreateSession(session, repo); err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	t.Cleanup(func() { _ = tmux.KillSession(session) })
+	panes, err := tmux.GetPanes(session)
+	if err != nil || len(panes) != 1 {
+		t.Fatalf("GetPanes = %+v, %v; want one pane", panes, err)
+	}
+
+	diff := func(t *testing.T, reservedBy string) (*DiffConflict, *DiffOutput) {
+		t.Helper()
+		holderMu.Lock()
+		holder = reservedBy
+		holderMu.Unlock()
+		out, err := GetDiff(DiffOptions{Session: session, Since: 15 * time.Minute, ProjectDir: repo})
+		if err != nil || out == nil || !out.Success {
+			t.Fatalf("GetDiff = %+v, %v", out, err)
+		}
+		for i := range out.Files.PotentialConflicts {
+			if out.Files.PotentialConflicts[i].File == "src/app.go" {
+				return &out.Files.PotentialConflicts[i], out
+			}
+		}
+		return nil, out
+	}
+
+	t.Run("reserved by an agent outside the session", func(t *testing.T) {
+		before := reservationReads.Load()
+		conflict, out := diff(t, "OtherAgent")
+		if reservationReads.Load() == before {
+			t.Fatal("robot-diff never read Agent Mail reservations")
+		}
+		if conflict == nil || conflict.Reason != string(ReasonReservationViolation) || conflict.Confidence < 0.85 {
+			t.Fatalf("src/app.go conflict = %+v, want reservation_violation; files=%+v", conflict, out.Files)
+		}
+		if out.AgentHints == nil || !strings.Contains(strings.Join(out.AgentHints.ConflictWarnings, "\n"), "reserved by OtherAgent") {
+			t.Fatalf("warnings must name the holder: %+v", out.AgentHints)
+		}
+	})
+
+	// Live run on macOS: `ntm --robot-diff` from /dp/ntm (a symlink to the
+	// checkout) sent /dp/ntm as the project key and the real server answered
+	// "Project not found". The server keys projects by resolved path, as this
+	// fixture does.
+	t.Run("checkout reached through a symlink", func(t *testing.T) {
+		alias := filepath.Join(t.TempDir(), "checkout-link")
+		if err := os.Symlink(repo, alias); err != nil {
+			t.Fatal(err)
+		}
+		holderMu.Lock()
+		holder = "OtherAgent"
+		holderMu.Unlock()
+		out, err := GetDiff(DiffOptions{Session: session, Since: 15 * time.Minute, ProjectDir: alias})
+		if err != nil || out == nil || !out.Success {
+			t.Fatalf("GetDiff = %+v, %v", out, err)
+		}
+		var found bool
+		for _, c := range out.Files.PotentialConflicts {
+			found = found || (c.File == "src/app.go" && c.Reason == string(ReasonReservationViolation))
+		}
+		if !found {
+			t.Fatalf("symlinked checkout lost the reservation check: files=%+v hints=%+v", out.Files, out.AgentHints)
+		}
+	})
+
+	t.Run("reserved by the agent registered for the pane", func(t *testing.T) {
+		registry := agentmail.NewSessionAgentRegistry(session, repo)
+		registry.AddAgent(panes[0].Title, panes[0].ID, "HolderAgent")
+		registry.SetPanePID(panes[0].ID, panes[0].PID)
+		if err := agentmail.SaveSessionAgentRegistry(registry); err != nil {
+			t.Fatalf("SaveSessionAgentRegistry: %v", err)
+		}
+		conflict, out := diff(t, "HolderAgent")
+		if conflict != nil && conflict.Reason == string(ReasonReservationViolation) {
+			t.Fatalf("the holder's own pane was reported as violating its reservation: %+v (warnings %v)", conflict, out.AgentHints)
+		}
+	})
+
+	t.Run("Agent Mail unreachable is reported, not silent", func(t *testing.T) {
+		t.Setenv("AGENT_MAIL_URL", "http://127.0.0.1:1/mcp/")
+		conflict, out := diff(t, "OtherAgent")
+		if conflict != nil && conflict.Reason == string(ReasonReservationViolation) {
+			t.Fatalf("no reservations were readable, yet a violation was reported: %+v", conflict)
+		}
+		if out.AgentHints == nil || !strings.Contains(strings.Join(out.AgentHints.ConflictWarnings, "\n"), "Reservation check skipped") {
+			t.Fatalf("an unreadable Agent Mail must be disclosed: %+v", out.AgentHints)
+		}
+	})
 }
 
 func TestExtractCodeBlocks(t *testing.T) {

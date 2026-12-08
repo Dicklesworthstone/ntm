@@ -208,7 +208,8 @@ var deprecatedKnobPrefixes = map[string]string{
 const noReader = "removed, no replacement — nothing in ntm read this key"
 
 // readerlessKnobExact is the claims-audit batch (bd-syx9t). These keys looked
-// live only because a G2 claim pointed at a reader with no production caller:
+// live only because a G2 claim pointed at a reader with no production caller
+// (or, for rotation.auto_initiate, at a reader that only logged the value):
 // the [context_rotation] toggles were read solely by Rotator.CheckAndRotate,
 // NeedsRotation and NeedsWarning, and agents.plugins solely by the resilience
 // monitor's ScanAndRegisterAgents (bd-ir0li). Like the recovery-alias batch
@@ -223,6 +224,10 @@ var readerlessKnobExact = map[string]string{
 	// bd-fka4c: stored on each pending rotation and displayed, but no code ever
 	// ran it when the request lapsed.
 	"context_rotation.default_confirm_action": "removed, no replacement — a lapsed pending rotation never ran it; confirm with `ntm rotate context confirm` or the dashboard, or set [rotation] auto_confirm",
+	// bd-i9dpk: the resilience monitor only logged it. `ntm rotate` stops an
+	// agent only after an operator confirms the browser account, which a
+	// headless monitor cannot do.
+	"rotation.auto_initiate": "removed — it only logged and never started a rotation, because `ntm rotate` needs an operator to confirm the browser account; for unattended account switching set [integrations.caam] auto_failover",
 }
 
 // readerlessKnobPrefixes holds the claims-audit batch's tables.
@@ -293,7 +298,7 @@ var deadKeyTiers = []deadKeyTier{
 		prefixes: readerlessKnobPrefixes,
 		// Cites the bead, not a release, for the reason the recovery-alias
 		// batch gives above.
-		provenance: "removed in the reader-less key sweep (bd-syx9t, bd-fka4c); `ntm config migrate` deletes it",
+		provenance: "removed in the reader-less key sweep (bd-syx9t, bd-fka4c, bd-i9dpk); `ntm config migrate` deletes it",
 	},
 }
 
