@@ -28,7 +28,7 @@ func TestMappingCommand_PublishesRealPaneBadgesAndReportsDrift(t *testing.T) {
 	if err := tmux.CreateSession(session, workDir); err != nil {
 		t.Fatalf("CreateSession: %v", err)
 	}
-	t.Cleanup(func() { _ = tmux.KillSession(session) })
+	t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(session) })
 	if _, err := tmux.DefaultClient.Run("split-window", "-d", "-t", tmux.SessionOptionTarget(session), "-c", workDir); err != nil {
 		t.Fatalf("split-window: %v", err)
 	}

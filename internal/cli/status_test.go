@@ -42,7 +42,7 @@ func TestStatusRealSession(t *testing.T) {
 
 	sessionName := fmt.Sprintf("ntm-test-status-%d", time.Now().UnixNano())
 	defer func() {
-		_ = tmux.KillSession(sessionName)
+		_ = tmux.DefaultClient.KillSession(sessionName)
 	}()
 
 	// Define agents
@@ -125,7 +125,7 @@ func TestStatusPaneNumbersAreSendSelectors(t *testing.T) {
 
 	sessionName := fmt.Sprintf("ntm-test-selectors-%d", time.Now().UnixNano())
 	defer func() {
-		_ = tmux.KillSession(sessionName)
+		_ = tmux.DefaultClient.KillSession(sessionName)
 	}()
 
 	projectDir := filepath.Join(tmpDir, sessionName)

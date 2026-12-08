@@ -27,7 +27,7 @@ func uniqueSessionName(prefix string) string {
 // cleanupSession ensures a session is killed, logging but not failing on error
 func cleanupSession(t *testing.T, name string) {
 	t.Helper()
-	if err := KillSession(name); err != nil {
+	if err := DefaultClient.KillSession(name); err != nil {
 		t.Logf("cleanup: failed to kill session %s: %v (may not exist)", name, err)
 	}
 }
@@ -207,7 +207,7 @@ func TestRealSessionKillAndCleanup(t *testing.T) {
 	}
 
 	// Kill session
-	err = KillSession(name)
+	err = DefaultClient.KillSession(name)
 	if err != nil {
 		t.Errorf("KillSession failed: %v", err)
 	}
@@ -233,7 +233,7 @@ func TestRealSessionResurrectionAfterKill(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 
 	// Kill it
-	err = KillSession(name)
+	err = DefaultClient.KillSession(name)
 	if err != nil {
 		t.Fatalf("KillSession failed: %v", err)
 	}
@@ -290,7 +290,7 @@ func TestRealSessionNoOrphanProcesses(t *testing.T) {
 	}
 
 	// Kill session
-	err = KillSession(name)
+	err = DefaultClient.KillSession(name)
 	if err != nil {
 		t.Fatalf("KillSession failed: %v", err)
 	}
@@ -310,7 +310,7 @@ func TestRealSessionKillNonExistent(t *testing.T) {
 	skipIfNoTmux(t)
 
 	// Killing a non-existent session should return an error
-	err := KillSession("ntm_definitely_nonexistent_session_xyz")
+	err := DefaultClient.KillSession("ntm_definitely_nonexistent_session_xyz")
 	if err == nil {
 		t.Error("KillSession for non-existent session should return error")
 	} else {
@@ -584,7 +584,7 @@ func TestRealSessionPaneCleanupOnKill(t *testing.T) {
 	}
 
 	// Kill session
-	err = KillSession(name)
+	err = DefaultClient.KillSession(name)
 	if err != nil {
 		t.Fatalf("KillSession failed: %v", err)
 	}

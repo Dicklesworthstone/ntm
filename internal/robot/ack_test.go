@@ -25,7 +25,7 @@ func TestRobotSendSingularPaneRealTmux(t *testing.T) {
 	if err := tmux.CreateSession(session, ""); err != nil {
 		t.Fatalf("create tmux session: %v", err)
 	}
-	defer tmux.KillSession(session)
+	defer tmux.DefaultClient.KillSession(session)
 
 	if _, err := tmux.DefaultClient.Run("new-window", "-d", "-t", session); err != nil {
 		t.Fatalf("create second window: %v", err)
@@ -1082,7 +1082,7 @@ func createAckTestSession(t *testing.T, command string) (string, tmux.Pane) {
 	if _, err := tmux.DefaultClient.Run("new-session", "-d", "-s", session, "-x", "160", "-y", "24", command); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = tmux.KillSession(session) })
+	t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(session) })
 	panes, err := tmux.GetPanes(session)
 	if err != nil || len(panes) != 1 {
 		t.Fatalf("session panes = %+v, err=%v", panes, err)

@@ -1329,7 +1329,7 @@ func TestRestorePersistsAgentTypeAcrossWrapperTitleRewrite(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		if tmux.SessionExists(sessionName) {
-			_ = tmux.KillSession(sessionName)
+			_ = tmux.DefaultClient.KillSession(sessionName)
 		}
 	})
 
@@ -1360,8 +1360,8 @@ func TestRestoreLargeMultiWindowSessionPreservesGeometryAndIdentity(t *testing.T
 	source := "ntm-restore-large-src-" + time.Now().Format("150405000000")
 	destination := "ntm-restore-large-dst-" + time.Now().Format("150405000000")
 	t.Cleanup(func() {
-		_ = tmux.KillSession(source)
-		_ = tmux.KillSession(destination)
+		_ = tmux.DefaultClient.KillSession(source)
+		_ = tmux.DefaultClient.KillSession(destination)
 	})
 	if err := tmux.CreateSessionContext(t.Context(), source, workDir); err != nil {
 		t.Fatal(err)
@@ -1450,7 +1450,7 @@ func TestRestoreLeavesUserPaneReclassifiable(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		if tmux.SessionExists(sessionName) {
-			_ = tmux.KillSession(sessionName)
+			_ = tmux.DefaultClient.KillSession(sessionName)
 		}
 	})
 

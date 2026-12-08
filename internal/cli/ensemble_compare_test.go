@@ -356,7 +356,7 @@ func TestRunEnsembleResumeUsesConfiguredRunProjectWhenCWDDiffers(t *testing.T) {
 	}
 	env := setupIsolatedEnsembleTmuxEnv(t, nil)
 	sessionName := fmt.Sprintf("ens-resume-cwd-%d", time.Now().UnixNano())
-	t.Cleanup(func() { _ = tmux.KillSession(sessionName) })
+	t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(sessionName) })
 
 	projectsBase := t.TempDir()
 	sessionProject := filepath.Join(projectsBase, sessionName)
@@ -440,7 +440,7 @@ func TestRunEnsembleResumeSkipDoneFalseIncludesCompletedModes(t *testing.T) {
 	}
 	env := setupIsolatedEnsembleTmuxEnv(t, nil)
 	sessionName := fmt.Sprintf("ens-resume-all-%d", time.Now().UnixNano())
-	t.Cleanup(func() { _ = tmux.KillSession(sessionName) })
+	t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(sessionName) })
 
 	projectDir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(projectDir, ".ntm"), 0o755); err != nil {
@@ -591,7 +591,7 @@ func TestRunEnsembleRerunModeUsesConfiguredRunProjectWhenCWDDiffers(t *testing.T
 	}
 	env := setupIsolatedEnsembleTmuxEnv(t, nil)
 	sessionName := fmt.Sprintf("ens-rerun-cwd-%d", time.Now().UnixNano())
-	t.Cleanup(func() { _ = tmux.KillSession(sessionName) })
+	t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(sessionName) })
 
 	projectsBase := t.TempDir()
 	sessionProject := filepath.Join(projectsBase, sessionName)

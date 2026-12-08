@@ -407,7 +407,7 @@ func TestActivity_TwoWindowPaneIndexCollision(t *testing.T) {
 	if err := tmux.CreateSession(session, workDir); err != nil {
 		t.Fatalf("CreateSession: %v", err)
 	}
-	t.Cleanup(func() { _ = tmux.KillSession(session) })
+	t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(session) })
 
 	first, err := tmux.GetPanes(session)
 	if err != nil || len(first) != 1 {

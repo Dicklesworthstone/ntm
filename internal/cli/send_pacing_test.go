@@ -96,7 +96,7 @@ func TestSendPaceDispatchReadsLivePressureAndPaneHealth(t *testing.T) {
 	if err := tmux.CreateSession(session, tmpDir); err != nil {
 		t.Fatalf("CreateSession: %v", err)
 	}
-	t.Cleanup(func() { _ = tmux.KillSession(session) })
+	t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(session) })
 
 	newAgentPane := func(title, command string) string {
 		t.Helper()

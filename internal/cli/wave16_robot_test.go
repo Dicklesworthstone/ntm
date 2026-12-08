@@ -184,7 +184,7 @@ func TestWave16RobotSubprocessContractsAndLiveTmuxGrepExtract(t *testing.T) {
 	if err := tmux.CreateSession(sessName, repoDir); err != nil {
 		t.Fatalf("CreateSession: %v", err)
 	}
-	t.Cleanup(func() { _ = tmux.KillSession(sessName) })
+	t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(sessName) })
 
 	panes, err := tmux.GetPanes(sessName)
 	if err != nil || len(panes) == 0 {

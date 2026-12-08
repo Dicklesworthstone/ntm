@@ -1226,7 +1226,7 @@ func TestGetIsWorking_LiveAdoptedSessionIncludesPaneOne(t *testing.T) {
 	if err := tmux.CreateSession(session, ""); err != nil {
 		t.Fatalf("create tmux session: %v", err)
 	}
-	defer tmux.KillSession(session)
+	defer tmux.DefaultClient.KillSession(session)
 	if _, err := tmux.DefaultClient.Run("set-option", "-t", session, "pane-base-index", "1"); err != nil {
 		t.Fatalf("set pane-base-index: %v", err)
 	}

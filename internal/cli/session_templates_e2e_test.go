@@ -54,7 +54,7 @@ func TestSessionTemplateSpawn_Builtin(t *testing.T) {
 		t.Fatalf("MkdirAll(projectDir) failed: %v", err)
 	}
 	defer func() {
-		_ = tmux.KillSession(sessionName)
+		_ = tmux.DefaultClient.KillSession(sessionName)
 	}()
 
 	t.Logf("[E2E-TEMPLATE] Spawning session %s with template agents (cc=%d cod=%d gmi=%d)", sessionName, counts.cc, counts.cod, counts.gmi)
@@ -187,7 +187,7 @@ spec:
 		t.Fatalf("MkdirAll(projectDir) failed: %v", err)
 	}
 	defer func() {
-		_ = tmux.KillSession(sessionName)
+		_ = tmux.DefaultClient.KillSession(sessionName)
 	}()
 
 	t.Logf("[E2E-TEMPLATE] Spawning session %s with custom template", sessionName)

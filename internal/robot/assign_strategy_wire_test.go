@@ -60,13 +60,13 @@ func TestRobotAssignRelaxationPreservesEligibilityAndProvenance(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			beads := filterAssignableBeadPreviewsWithGate([]bv.TriageRecommendation{
+			beads := assignmentBeadPreviews(filterAssignableActionableRecommendationsWithGate([]bv.TriageRecommendation{
 				{ID: "blocked", Title: "Implement feature", Type: "feature", Priority: 2, Status: "open", BlockedBy: []string{"dependency"}},
 				{ID: "gated", Title: "Implement feature", Type: "feature", Priority: 2, Status: "open", Labels: []string{"operator-gated"}},
 				{ID: "closed", Title: "Implement feature", Type: "feature", Priority: 2, Status: "closed"},
 				{ID: "ready-1", Title: "Implement feature one", Type: "feature", Priority: 2, Status: "open"},
 				{ID: "ready-2", Title: "Implement feature two", Type: "feature", Priority: 2, Status: "open"},
-			}, 0, func(label string) bool { return label == "operator-gated" })
+			}, 0, func(label string) bool { return label == "operator-gated" }))
 			if strict := planAssignments(agents, beads, strategy, idle, false, nil); len(strict) != 0 {
 				t.Fatalf("strict planning should reject low-score and unsafe candidates: %+v", strict)
 			}
@@ -299,10 +299,10 @@ func TestPlanAssignments_DependencyReadsUnblocksFromVerifiedRecommendations(t *t
 	agents := []assignAgentInfo{
 		{paneID: "%1", paneTarget: "0.1", agentType: "claude", state: "idle"},
 	}
-	beads := filterAssignableBeadPreviewsWithGate([]bv.TriageRecommendation{
+	beads := assignmentBeadPreviews(filterAssignableActionableRecommendationsWithGate([]bv.TriageRecommendation{
 		{ID: "bd-leaf", Title: "Improve pipeline logging", Priority: 2, Status: "open"},
 		{ID: "bd-blocker", Title: "Improve cache layer", Priority: 2, Status: "open", UnblocksIDs: []string{"bd-a", "bd-b", "bd-c"}},
-	}, 0, func(string) bool { return false })
+	}, 0, func(string) bool { return false }))
 
 	dependency := pairingOf(planAssignments(agents, beads, "dependency", []string{"%1"}, false, nil))
 	if _, ok := dependency["bd-blocker"]; !ok {

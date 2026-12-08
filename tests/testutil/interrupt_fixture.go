@@ -69,7 +69,7 @@ func StartInterruptFixture(t *testing.T, tag string) *InterruptFixture {
 	if paneID == "" {
 		t.Fatal("create interrupt fixture session returned an empty pane ID")
 	}
-	t.Cleanup(func() { _ = tmux.KillSession(session) })
+	t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(session) })
 
 	waitInterruptFixtureReady(t, paneID)
 	return &InterruptFixture{Session: session, PaneID: paneID, LogPath: logPath, scriptPath: scriptPath}

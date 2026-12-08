@@ -4419,11 +4419,6 @@ func (c *Client) KillSession(session string) error {
 	return c.RunSilent("kill-session", "-t", TargetSession(session))
 }
 
-// KillSession kills a tmux session (default client)
-func KillSession(session string) error {
-	return DefaultClient.KillSession(session)
-}
-
 // SessionLifetime is one physical tmux session as a caller observed it. tmux
 // never reuses a session ID within one server process, so the ID is bound to
 // that server's PID, start time and socket. A rename, a same-name replacement,

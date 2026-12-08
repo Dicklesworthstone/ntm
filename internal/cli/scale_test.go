@@ -913,7 +913,7 @@ func newScaleJSONTestSession(t *testing.T, claudeTemplate string) string {
 	if err := tmux.CreateSession(session, projectDir); err != nil {
 		t.Fatalf("create scale test session: %v", err)
 	}
-	t.Cleanup(func() { _ = tmux.KillSession(session) })
+	t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(session) })
 	return session
 }
 

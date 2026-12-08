@@ -924,7 +924,7 @@ func newMetricsTestSession(t *testing.T) metricsTestSession {
 	if err := tmux.CreateSession(name, dir); err != nil {
 		t.Fatalf("create session: %v", err)
 	}
-	t.Cleanup(func() { _ = tmux.KillSession(name) })
+	t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(name) })
 	for i, title := range []string{name + "__cc_1", name + "__cod_2"} {
 		paneID, err := tmux.DefaultClient.Run("split-window", "-d", "-t", name, "-c", dir, "-P", "-F", "#{pane_id}", "cat")
 		if err != nil {
@@ -2581,7 +2581,7 @@ func TestPrintReplayRealTmuxDeliversOnce(t *testing.T) {
 	if paneID == "" {
 		t.Fatal("create replay session returned an empty pane ID")
 	}
-	t.Cleanup(func() { _ = tmux.KillSession(sessionName) })
+	t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(sessionName) })
 
 	shellDeadline := time.Now().Add(5 * time.Second)
 	var shellOutput string

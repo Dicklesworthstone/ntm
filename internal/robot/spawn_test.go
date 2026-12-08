@@ -1129,7 +1129,7 @@ func TestPrintSpawn(t *testing.T) {
 	cfg.SpawnPacing.Enabled = false
 
 	// Clean up potential session
-	defer tmux.KillSession(opts.Session)
+	defer tmux.DefaultClient.KillSession(opts.Session)
 
 	output, err := captureStdout(t, func() error { return PrintSpawn(t.Context(), opts, cfg) })
 	if err != nil {
@@ -1544,7 +1544,7 @@ func TestSpawnOptions_SafetyMode(t *testing.T) {
 	if err := tmux.CreateSession(sessionName, "/tmp"); err != nil {
 		t.Fatalf("[E2E-SPAWN] Failed to create test session: %v", err)
 	}
-	defer tmux.KillSession(sessionName)
+	defer tmux.DefaultClient.KillSession(sessionName)
 
 	opts := SpawnOptions{
 		Session:    sessionName,
@@ -1579,7 +1579,7 @@ func TestSpawnOptions_MultipleAgentTypes(t *testing.T) {
 	testutil.RequireTmuxThrottled(t)
 
 	sessionName := "test_multi_agent_spawn"
-	defer tmux.KillSession(sessionName)
+	defer tmux.DefaultClient.KillSession(sessionName)
 
 	opts := SpawnOptions{
 		Session:    sessionName,

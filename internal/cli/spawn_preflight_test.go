@@ -115,7 +115,7 @@ func TestSpawnMissingDirNonTTYFailsFast(t *testing.T) {
 	}
 	spawnErr := spawnSessionLogicContext(t.Context(), opts)
 	if spawnErr == nil {
-		_ = tmux.KillSession(opts.Session)
+		_ = tmux.DefaultClient.KillSession(opts.Session)
 		t.Fatal("spawn against missing directory succeeded; want fail-fast error")
 	}
 	if !strings.Contains(spawnErr.Error(), "--create-dir") {

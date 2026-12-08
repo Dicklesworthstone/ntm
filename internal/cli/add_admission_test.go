@@ -92,7 +92,7 @@ func TestAddCommandRejectsCappedFleetBeforeSplitting(t *testing.T) {
 	if err := tmux.CreateSession(session, project); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = tmux.KillSession(session) })
+	t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(session) })
 	panes, err := tmux.GetPanes(session)
 	if err != nil || len(panes) != 1 {
 		t.Fatalf("initial panes: %+v %v", panes, err)

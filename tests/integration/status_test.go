@@ -325,7 +325,7 @@ func createSessionWithTitle(t *testing.T, logger *testutil.TestLogger, titleSuff
 
 	t.Cleanup(func() {
 		logger.Log("Killing tmux session %s", session)
-		_ = tmux.KillSession(session)
+		_ = tmux.DefaultClient.KillSession(session)
 	})
 
 	panes, err := tmux.GetPanesWithActivity(session)

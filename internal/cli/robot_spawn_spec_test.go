@@ -98,7 +98,7 @@ func TestRobotPiSpawnThroughRootCommand(t *testing.T) {
 	}
 	root := os.Getenv(childEnv)
 	name := "ntm-robot-pi-" + strconv.FormatInt(time.Now().UnixNano(), 10)
-	t.Cleanup(func() { _ = tmux.KillSession(name) })
+	t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(name) })
 	run := func(args ...string) robot.SpawnOutput {
 		resetFlags()
 		rootCmd.Flags().VisitAll(func(f *pflag.Flag) {

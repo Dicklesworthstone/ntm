@@ -627,7 +627,7 @@ func createTestSession(t *testing.T) string {
 	}
 	name := fmt.Sprintf("ntm_test_%d_%d", os.Getpid(), testSessionCounter.Add(1))
 	t.Cleanup(func() {
-		_ = KillSession(name) // ignore error on cleanup
+		_ = DefaultClient.KillSession(name) // ignore error on cleanup
 	})
 	if err := CreateSession(name, os.TempDir()); err != nil {
 		// Skip instead of fail when tmux server has issues (common on CI)
@@ -683,7 +683,7 @@ func TestRealSessionPrivacyRoundTrip(t *testing.T) {
 		t.Fatal("clearing the settings left them recorded")
 	}
 
-	if err := KillSession(session); err != nil {
+	if err := DefaultClient.KillSession(session); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, recorded, err := SessionPrivacyContext(ctx, session); recorded || err != nil {
@@ -1087,13 +1087,13 @@ func TestPrivateServerSurvivesEmptySessionTransition(t *testing.T) {
 	first := fmt.Sprintf("ntm_test_empty_transition_first_%d", time.Now().UnixNano())
 	second := fmt.Sprintf("ntm_test_empty_transition_second_%d", time.Now().UnixNano())
 	t.Cleanup(func() {
-		_ = KillSession(first)
-		_ = KillSession(second)
+		_ = DefaultClient.KillSession(first)
+		_ = DefaultClient.KillSession(second)
 	})
 	if err := CreateSession(first, t.TempDir()); err != nil {
 		t.Fatalf("create first isolated session: %v", err)
 	}
-	if err := KillSession(first); err != nil {
+	if err := DefaultClient.KillSession(first); err != nil {
 		t.Fatalf("kill sole isolated session: %v", err)
 	}
 
@@ -1117,7 +1117,7 @@ func TestCreateSessionWithDir(t *testing.T) {
 	tmpDir := t.TempDir()
 
 	name := fmt.Sprintf("ntm_test_dir_%d_%d", os.Getpid(), testSessionCounter.Add(1))
-	t.Cleanup(func() { _ = KillSession(name) })
+	t.Cleanup(func() { _ = DefaultClient.KillSession(name) })
 
 	if err := CreateSession(name, tmpDir); err != nil {
 		t.Fatalf("CreateSession failed: %v", err)
@@ -1155,7 +1155,7 @@ func TestKillSession(t *testing.T) {
 		t.Fatalf("session %s should exist before kill", name)
 	}
 
-	if err := KillSession(name); err != nil {
+	if err := DefaultClient.KillSession(name); err != nil {
 		t.Errorf("KillSession failed: %v", err)
 	}
 

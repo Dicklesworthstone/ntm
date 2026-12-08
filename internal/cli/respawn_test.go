@@ -720,7 +720,7 @@ func TestRespawnDryRun(t *testing.T) {
 
 	// Clean up session after test
 	defer func() {
-		_ = tmux.KillSession(sessionName)
+		_ = tmux.DefaultClient.KillSession(sessionName)
 	}()
 
 	// Wait for session to be ready
@@ -782,7 +782,7 @@ func TestRespawnWithPaneFilter(t *testing.T) {
 
 	// Clean up session after test
 	defer func() {
-		_ = tmux.KillSession(sessionName)
+		_ = tmux.DefaultClient.KillSession(sessionName)
 	}()
 
 	// Wait for session to be ready
@@ -804,7 +804,7 @@ func TestRespawnRejectsMalformedPaneSelector(t *testing.T) {
 	if err := tmux.CreateSession(sessionName, t.TempDir()); err != nil {
 		t.Fatalf("create session: %v", err)
 	}
-	defer func() { _ = tmux.KillSession(sessionName) }()
+	defer func() { _ = tmux.DefaultClient.KillSession(sessionName) }()
 
 	for _, panes := range []string{"0,0.x", "all", "0,"} {
 		err := runRespawn(t.Context(), sessionName, true, panes, "", false, true, "")

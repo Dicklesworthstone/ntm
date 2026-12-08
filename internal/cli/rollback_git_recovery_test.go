@@ -190,7 +190,7 @@ func TestCheckpointSaveIncludeUntrackedFlagReachesCapture(t *testing.T) {
 	if err := tmux.CreateSession(session, root); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = tmux.KillSession(session) })
+	t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(session) })
 	cmd := newCheckpointSaveCmd()
 	if err := cmd.Flags().Set("include-untracked", "true"); err != nil {
 		t.Fatal(err)

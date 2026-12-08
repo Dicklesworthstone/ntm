@@ -984,7 +984,7 @@ func TestRealRestartReadinessRequiresRunningForegroundProcess(t *testing.T) {
 				"-c", root, "/bin/sh", "-p", "-i"); err != nil {
 				t.Fatal(err)
 			}
-			t.Cleanup(func() { _ = tmux.KillSession(session) })
+			t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(session) })
 
 			var pane tmux.Pane
 			deadline := time.Now().Add(5 * time.Second)

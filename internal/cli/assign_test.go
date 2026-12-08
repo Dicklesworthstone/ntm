@@ -4481,7 +4481,7 @@ sleep 300
 	if err := tmux.CreateSession(session, projectDir); err != nil {
 		t.Fatalf("create session: %v", err)
 	}
-	t.Cleanup(func() { _ = tmux.KillSession(session) })
+	t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(session) })
 	paneID, err := tmux.DefaultClient.Run("new-window", "-d", "-t", session, "-c", projectDir, "-P", "-F", "#{pane_id}", agentScriptPath)
 	if err != nil {
 		t.Fatalf("create agent window: %v", err)

@@ -310,7 +310,7 @@ func TestHealthJSONReportsUptimeAndRecordedRestarts(t *testing.T) {
 	if err := tmux.CreateSession(session, dir); err != nil {
 		t.Fatalf("create session: %v", err)
 	}
-	t.Cleanup(func() { _ = tmux.KillSession(session) })
+	t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(session) })
 	paneID, err := tmux.DefaultClient.Run("split-window", "-d", "-t", session, "-c", dir, "-P", "-F", "#{pane_id}", "cat")
 	if err != nil {
 		t.Fatalf("create agent pane: %v", err)

@@ -654,7 +654,7 @@ func TestSendRealSession(t *testing.T) {
 
 	sessionName := fmt.Sprintf("ntm-test-send-%d", time.Now().UnixNano())
 	defer func() {
-		_ = tmux.KillSession(sessionName)
+		_ = tmux.DefaultClient.KillSession(sessionName)
 	}()
 
 	// Define agents
@@ -1464,7 +1464,7 @@ func TestSendDryRunDoesNotSendToPane(t *testing.T) {
 
 	sessionName := fmt.Sprintf("ntm-test-send-dry-run-%d", time.Now().UnixNano())
 	defer func() {
-		_ = tmux.KillSession(sessionName)
+		_ = tmux.DefaultClient.KillSession(sessionName)
 	}()
 
 	projectDir := filepath.Join(tmpDir, sessionName)
@@ -1551,7 +1551,7 @@ func TestSendDefaultTargetsAllAgentsWithoutUserPane(t *testing.T) {
 
 	sessionName := fmt.Sprintf("ntm-test-send-no-user-%d", time.Now().UnixNano())
 	defer func() {
-		_ = tmux.KillSession(sessionName)
+		_ = tmux.DefaultClient.KillSession(sessionName)
 	}()
 
 	projectDir := filepath.Join(tmpDir, sessionName)
@@ -1714,7 +1714,7 @@ func TestSendDryRunTargetsRealMultiWindowSession(t *testing.T) {
 	if err := tmux.CreateSession(sessionName, tmpDir); err != nil {
 		t.Fatalf("CreateSession failed: %v", err)
 	}
-	defer func() { _ = tmux.KillSession(sessionName) }()
+	defer func() { _ = tmux.DefaultClient.KillSession(sessionName) }()
 
 	paneID, err := tmux.DefaultClient.Run("new-window", "-d", "-t", sessionName, "-c", tmpDir, "-P", "-F", "#{pane_id}", "cat")
 	if err != nil {
@@ -1911,7 +1911,7 @@ func TestSendRouteFlagImpliesSmartRouting(t *testing.T) {
 	if err := tmux.CreateSession(sessionName, tmpDir); err != nil {
 		t.Fatalf("CreateSession failed: %v", err)
 	}
-	t.Cleanup(func() { _ = tmux.KillSession(sessionName) })
+	t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(sessionName) })
 
 	var claudePaneIDs []string
 	for i := 1; i <= 2; i++ {
@@ -2017,7 +2017,7 @@ func TestSendSmartRoutingStaysWithinVariantTagAndTypeFilters(t *testing.T) {
 	if err := tmux.CreateSession(sessionName, tmpDir); err != nil {
 		t.Fatalf("CreateSession failed: %v", err)
 	}
-	t.Cleanup(func() { _ = tmux.KillSession(sessionName) })
+	t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(sessionName) })
 
 	newPane := func(title string) string {
 		t.Helper()
@@ -2348,7 +2348,7 @@ func TestSendSmartRouteIsDisabledWhenPanesSpecified(t *testing.T) {
 
 	sessionName := fmt.Sprintf("ntm-test-send-smart-route-panes-%d", time.Now().UnixNano())
 	defer func() {
-		_ = tmux.KillSession(sessionName)
+		_ = tmux.DefaultClient.KillSession(sessionName)
 	}()
 
 	projectDir := filepath.Join(tmpDir, sessionName)
@@ -3661,7 +3661,7 @@ func TestRobotSendAppliesDCGGuard(t *testing.T) {
 		t.Fatalf("create test session: %v", err)
 	}
 	paneID = strings.TrimSpace(paneID)
-	t.Cleanup(func() { _ = tmux.KillSession(session) })
+	t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(session) })
 	if _, err := tmux.DefaultClient.Run("select-pane", "-t", paneID, "-T", session+"__cod_1"); err != nil {
 		t.Fatalf("title pane as codex: %v", err)
 	}
@@ -3766,7 +3766,7 @@ func TestRobotSendAppliesDCGGuardToUserPane(t *testing.T) {
 		t.Fatalf("create test session: %v", err)
 	}
 	paneID = strings.TrimSpace(paneID)
-	t.Cleanup(func() { _ = tmux.KillSession(sessName) })
+	t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(sessName) })
 
 	panes, err := tmux.GetPanes(sessName)
 	if err != nil {
@@ -4003,7 +4003,7 @@ func TestSendTemplateRendersPerPaneAgentAndBeadContext(t *testing.T) {
 		`[{"id":"bd-tmpl7","title":"Wire template context","description":"Render the template once per pane.","status":"open","priority":1,"issue_type":"bug"}]`)
 
 	sessionName := fmt.Sprintf("ntm-test-send-template-%d", time.Now().UnixNano())
-	t.Cleanup(func() { _ = tmux.KillSession(sessionName) })
+	t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(sessionName) })
 	projectDir := filepath.Join(tmpDir, sessionName)
 	if err := os.MkdirAll(projectDir, 0o755); err != nil {
 		t.Fatal(err)

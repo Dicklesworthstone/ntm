@@ -40,7 +40,7 @@ func gitCaptureTestSession(t *testing.T, workDir string) string {
 	if err := tmux.CreateSession(session, workDir); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = tmux.KillSession(session) })
+	t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(session) })
 	return session
 }
 

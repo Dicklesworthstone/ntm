@@ -2178,7 +2178,7 @@ func TestWorkflowAgentFaultsDetectsRealPaneCrash(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("spawn: %v", err)
 	}
-	defer func() { _ = tmux.KillSession(sessionName) }()
+	defer func() { _ = tmux.DefaultClient.KillSession(sessionName) }()
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	panes, err := tmux.GetPanesContext(ctx, sessionName)
@@ -2257,7 +2257,7 @@ func TestHealthTreatsAgentRootPaneAsRunning(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("spawn: %v", err)
 	}
-	defer func() { _ = tmux.KillSession(sessionName) }()
+	defer func() { _ = tmux.DefaultClient.KillSession(sessionName) }()
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 

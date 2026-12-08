@@ -72,7 +72,7 @@ func createBadgeTestSession(t *testing.T) string {
 func createSecondBadgeTestSession(t *testing.T) string {
 	t.Helper()
 	name := fmt.Sprintf("ntm_test_badgelink_%d", time.Now().UnixNano())
-	t.Cleanup(func() { _ = KillSession(name) })
+	t.Cleanup(func() { _ = DefaultClient.KillSession(name) })
 	if err := CreateSession(name, t.TempDir()); err != nil {
 		t.Fatalf("CreateSession(%s): %v", name, err)
 	}

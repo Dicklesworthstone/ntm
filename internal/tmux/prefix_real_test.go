@@ -66,7 +66,7 @@ func TestRealPrefixCollisionSessionTargets(t *testing.T) {
 	}
 
 	// KillSession for the short name must not tear down the longer session.
-	if err := KillSession(base); err == nil {
+	if err := DefaultClient.KillSession(base); err == nil {
 		t.Errorf("KillSession(%q) succeeded with only %q present", base, longer)
 	}
 	if !SessionExists(longer) {
@@ -143,7 +143,7 @@ func TestRealPrefixCollisionSessionTargets(t *testing.T) {
 	}
 
 	// Killing the short session must leave the longer one alive.
-	if err := KillSession(base); err != nil {
+	if err := DefaultClient.KillSession(base); err != nil {
 		t.Fatalf("KillSession(%s): %v", base, err)
 	}
 	if !SessionExists(longer) {

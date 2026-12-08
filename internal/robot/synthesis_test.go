@@ -518,7 +518,7 @@ func TestGetDiffReportsReservationViolationFromAgentMail(t *testing.T) {
 	if err := tmux.CreateSession(session, repo); err != nil {
 		t.Fatalf("CreateSession: %v", err)
 	}
-	t.Cleanup(func() { _ = tmux.KillSession(session) })
+	t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(session) })
 	panes, err := tmux.GetPanes(session)
 	if err != nil || len(panes) != 1 {
 		t.Fatalf("GetPanes = %+v, %v; want one pane", panes, err)

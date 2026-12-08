@@ -159,7 +159,7 @@ func TestAgentLifecycleSpawnWorkKill(t *testing.T) {
 
 	// Track cleanup in case of test failure
 	defer func() {
-		_ = tmux.KillSession(sessionName)
+		_ = tmux.DefaultClient.KillSession(sessionName)
 	}()
 
 	// Create project dir
@@ -264,8 +264,8 @@ func TestAgentLifecycleSpawnWorkKill(t *testing.T) {
 	// ============================================================
 	t.Log("Phase 4: Killing session...")
 
-	// Use direct tmux.KillSession to avoid interactive prompts
-	err = tmux.KillSession(sessionName)
+	// Use tmux.DefaultClient.KillSession directly to avoid interactive prompts
+	err = tmux.DefaultClient.KillSession(sessionName)
 	if err != nil {
 		t.Fatalf("KillSession failed: %v", err)
 	}
@@ -319,7 +319,7 @@ func TestAgentLifecycleMultipleAgents(t *testing.T) {
 
 	sessionName := fmt.Sprintf("ntm-lifecycle-multi-%d", time.Now().UnixNano())
 	defer func() {
-		_ = tmux.KillSession(sessionName)
+		_ = tmux.DefaultClient.KillSession(sessionName)
 	}()
 
 	projectDir := filepath.Join(tmpDir, sessionName)
@@ -409,7 +409,7 @@ func TestAgentLifecycleMultipleAgents(t *testing.T) {
 	}
 
 	// Kill and verify cleanup
-	err = tmux.KillSession(sessionName)
+	err = tmux.DefaultClient.KillSession(sessionName)
 	if err != nil {
 		t.Fatalf("KillSession failed: %v", err)
 	}
@@ -468,7 +468,7 @@ func TestAgentLifecycleRapidSpawnKill(t *testing.T) {
 		}
 
 		// Kill
-		err = tmux.KillSession(sessionName)
+		err = tmux.DefaultClient.KillSession(sessionName)
 		if err != nil {
 			t.Fatalf("iteration %d: kill failed: %v", i, err)
 		}
@@ -541,7 +541,7 @@ func TestAgentLifecycleKillIdempotent(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 
 	// Kill first time
-	err = tmux.KillSession(sessionName)
+	err = tmux.DefaultClient.KillSession(sessionName)
 	if err != nil {
 		t.Fatalf("first kill failed: %v", err)
 	}
@@ -549,7 +549,7 @@ func TestAgentLifecycleKillIdempotent(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 
 	// Kill second time - should fail gracefully or return error
-	err = tmux.KillSession(sessionName)
+	err = tmux.DefaultClient.KillSession(sessionName)
 	// The second kill may or may not error depending on implementation,
 	// but it should not panic
 	if err != nil {

@@ -1408,11 +1408,11 @@ func TestResolveMailAgentIdentityUsesCurrentPaneRegistryIdentity(t *testing.T) {
 	t.Cleanup(func() { cfg = oldCfg })
 
 	session := "mailpaneidentity"
-	_ = tmux.KillSession(session)
+	_ = tmux.DefaultClient.KillSession(session)
 	if err := tmux.CreateSession(session, projectKey); err != nil {
 		t.Fatalf("CreateSession(%q): %v", session, err)
 	}
-	t.Cleanup(func() { _ = tmux.KillSession(session) })
+	t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(session) })
 
 	panes, err := tmux.GetPanes(session)
 	if err != nil {
@@ -2954,11 +2954,11 @@ func TestResolveAgentMailScopeWithPreferenceNormalizesExplicitPrefix(t *testing.
 	if err := os.MkdirAll(projectKey, 0o755); err != nil {
 		t.Fatalf("mkdir project: %v", err)
 	}
-	_ = tmux.KillSession(fullSession)
+	_ = tmux.DefaultClient.KillSession(fullSession)
 	if err := tmux.CreateSession(fullSession, projectKey); err != nil {
 		t.Fatalf("CreateSession(%q): %v", fullSession, err)
 	}
-	t.Cleanup(func() { _ = tmux.KillSession(fullSession) })
+	t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(fullSession) })
 
 	oldCfg := cfg
 	cfg = &config.Config{ProjectsBase: projectsBase}

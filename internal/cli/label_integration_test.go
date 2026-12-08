@@ -86,7 +86,7 @@ func TestLabelIntegration(t *testing.T) {
 		if err := json.Unmarshal([]byte(stdout), &resp); err != nil {
 			t.Fatalf("parse create JSON: %v\noutput=%s", err, stdout)
 		}
-		t.Cleanup(func() { _ = tmux.KillSession(resp.Session) })
+		t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(resp.Session) })
 
 		if resp.Session != base+"--staging" {
 			t.Fatalf("session = %q, want %q", resp.Session, base+"--staging")

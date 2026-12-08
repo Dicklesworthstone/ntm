@@ -143,7 +143,7 @@ func startOmpEmulatorPane(t *testing.T, script string) string {
 	if err := DefaultClient.RunSilent("new-session", "-d", "-s", name, "-x", "240", "-y", "60", "bash "+scriptPath); err != nil {
 		t.Skipf("failed to create omp emulator session: %v", err)
 	}
-	t.Cleanup(func() { _ = KillSession(name) })
+	t.Cleanup(func() { _ = DefaultClient.KillSession(name) })
 	paneID, err := DefaultClient.Run("display-message", "-p", "-t", name, "#{pane_id}")
 	if err != nil {
 		t.Fatalf("resolve emulator pane: %v", err)

@@ -289,7 +289,7 @@ func TestCapturer_captureSessionState_UsesSessionSelectedPaneAcrossWindows(t *te
 	}
 	t.Cleanup(func() {
 		if tmux.SessionExists(sessionName) {
-			_ = tmux.KillSession(sessionName)
+			_ = tmux.DefaultClient.KillSession(sessionName)
 		}
 	})
 
@@ -356,7 +356,7 @@ func TestCapturer_captureSessionState_CapturesPerWindowLayouts(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		if tmux.SessionExists(sessionName) {
-			_ = tmux.KillSession(sessionName)
+			_ = tmux.DefaultClient.KillSession(sessionName)
 		}
 	})
 

@@ -36,7 +36,7 @@ func newSelectorSurfaceSession(t *testing.T) selectorSurfaceSession {
 	if err := tmux.CreateSession(session, ""); err != nil {
 		t.Fatalf("create tmux session: %v", err)
 	}
-	t.Cleanup(func() { _ = tmux.KillSession(session) })
+	t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(session) })
 
 	if _, err := tmux.DefaultClient.Run("split-window", "-d", "-t", session); err != nil {
 		t.Fatalf("split first window: %v", err)

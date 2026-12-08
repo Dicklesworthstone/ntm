@@ -228,7 +228,7 @@ func TestRobotSendVerifyRenderRealTmux(t *testing.T) {
 		t.Fatalf("create tmux session: %v", err)
 	}
 	t.Cleanup(func() {
-		if err := tmux.KillSession(session); err != nil {
+		if err := tmux.DefaultClient.KillSession(session); err != nil {
 			t.Errorf("kill tmux session: %v", err)
 		}
 	})
@@ -1514,7 +1514,7 @@ func interactiveBashTestPane(t *testing.T, ctx context.Context, prefix string) (
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if err := tmux.KillSession(session); err != nil {
+		if err := tmux.DefaultClient.KillSession(session); err != nil {
 			t.Errorf("kill fixture session: %v", err)
 		}
 	})

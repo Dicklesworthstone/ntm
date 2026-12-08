@@ -334,11 +334,11 @@ func TestRunMailInboxSessionAgentsUsesSavedRegistryIdentity(t *testing.T) {
 	t.Cleanup(func() { cfg = oldCfg })
 
 	session := "mailinboxregistry"
-	_ = tmux.KillSession(session)
+	_ = tmux.DefaultClient.KillSession(session)
 	if err := tmux.CreateSession(session, projectKey); err != nil {
 		t.Fatalf("CreateSession(%q): %v", session, err)
 	}
-	t.Cleanup(func() { _ = tmux.KillSession(session) })
+	t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(session) })
 
 	panes, err := tmux.GetPanes(session)
 	if err != nil {

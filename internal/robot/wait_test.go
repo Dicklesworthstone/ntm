@@ -1037,7 +1037,7 @@ func newCodexWaitTestPane(t *testing.T) (session, paneID string) {
 	if err := tmux.CreateSession(sessName, ""); err != nil {
 		t.Fatalf("create tmux session: %v", err)
 	}
-	t.Cleanup(func() { _ = tmux.KillSession(sessName) })
+	t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(sessName) })
 	panes, err := tmux.GetPanes(sessName)
 	if err != nil || len(panes) != 1 {
 		t.Fatalf("panes = %+v, err = %v", panes, err)

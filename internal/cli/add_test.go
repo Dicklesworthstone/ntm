@@ -196,7 +196,7 @@ func TestAddAndScalePreserveWorktreeIsolation(t *testing.T) {
 	if err := tmux.CreateSession(session, repo); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = tmux.KillSession(session) })
+	t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(session) })
 	oldCfg, oldJSON := cfg, jsonOutput
 	t.Cleanup(func() { cfg, jsonOutput = oldCfg, oldJSON })
 	cfg = newTmuxIntegrationTestConfig(repo)
@@ -282,7 +282,7 @@ func TestAddPersistsAgentTypeAcrossWrapperTitleRewrite(t *testing.T) {
 	if err := tmux.CreateSession(sessionName, workDir); err != nil {
 		t.Fatalf("CreateSession: %v", err)
 	}
-	t.Cleanup(func() { _ = tmux.KillSession(sessionName) })
+	t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(sessionName) })
 
 	oldCfg, oldJSONOutput := cfg, jsonOutput
 	t.Cleanup(func() {
@@ -355,7 +355,7 @@ func TestAddWaitsForAgentToReplaceShell(t *testing.T) {
 	if err := tmux.CreateSession(sessionName, workDir); err != nil {
 		t.Fatalf("CreateSession: %v", err)
 	}
-	t.Cleanup(func() { _ = tmux.KillSession(sessionName) })
+	t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(sessionName) })
 
 	oldCfg, oldJSONOutput := cfg, jsonOutput
 	t.Cleanup(func() {

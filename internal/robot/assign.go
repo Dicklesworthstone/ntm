@@ -724,10 +724,6 @@ func assignPlanningCandidates(projectDir string, recommendations []bv.TriageReco
 	return ready, excluded
 }
 
-func filterAssignableBeadPreviewsWithGate(recommendations []bv.TriageRecommendation, limit int, operatorGated func(string) bool) []bv.BeadPreview {
-	return assignmentBeadPreviews(filterAssignableActionableRecommendationsWithGate(recommendations, limit, operatorGated))
-}
-
 func assignmentBeadPreviews(assignable []bv.TriageRecommendation) []bv.BeadPreview {
 	previews := make([]bv.BeadPreview, 0, len(assignable))
 	for _, recommendation := range assignable {

@@ -87,7 +87,7 @@ func recoveryAPISession(t *testing.T, root string) string {
 	if err := tmux.CreateSession(session, root); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = tmux.KillSession(session) })
+	t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(session) })
 	return session
 }
 
@@ -121,7 +121,7 @@ func TestCheckpointAPIIncludeUntrackedRoundTrip(t *testing.T) {
 	if err := tmux.CreateSession(session, filepath.Join(root, "sub")); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = tmux.KillSession(session) })
+	t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(session) })
 	savedBinary := []byte{0, 252, 3, 9, 255}
 	recoveryAPIWrite(t, root, "asset.bin", savedBinary)
 	recoveryAPIWrite(t, root, "new.go", []byte("package saved\n"))

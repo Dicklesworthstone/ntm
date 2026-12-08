@@ -1149,7 +1149,7 @@ func TestExitCLI_DirectExecProtectionAndOptInFlags(t *testing.T) {
 	t.Run("default refuses direct-exec root agent and leaves pane untouched", func(t *testing.T) {
 		t.Parallel()
 		session := fmt.Sprintf("ntm-direct-refuse-%d", time.Now().UnixNano())
-		t.Cleanup(func() { _ = tmux.KillSession(session) })
+		t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(session) })
 		if err := tmux.DefaultClient.RunSilent("new-session", "-d", "-s", session, "-c", workDir, directExecCmd); err != nil {
 			t.Fatalf("new-session: %v", err)
 		}
@@ -1173,7 +1173,7 @@ func TestExitCLI_DirectExecProtectionAndOptInFlags(t *testing.T) {
 	t.Run("respawn-shell replaces direct-exec single-pane agent with interactive shell in same cwd", func(t *testing.T) {
 		t.Parallel()
 		session := fmt.Sprintf("ntm-direct-respawn-%d", time.Now().UnixNano())
-		t.Cleanup(func() { _ = tmux.KillSession(session) })
+		t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(session) })
 		if err := tmux.DefaultClient.RunSilent("new-session", "-d", "-s", session, "-c", workDir, directExecCmd); err != nil {
 			t.Fatalf("new-session: %v", err)
 		}
@@ -1212,7 +1212,7 @@ func TestExitCLI_DirectExecProtectionAndOptInFlags(t *testing.T) {
 	t.Run("allow-pane-close exits direct-exec pane cleanly without false verification_failed", func(t *testing.T) {
 		t.Parallel()
 		session := fmt.Sprintf("ntm-direct-close-%d", time.Now().UnixNano())
-		t.Cleanup(func() { _ = tmux.KillSession(session) })
+		t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(session) })
 		if err := tmux.DefaultClient.RunSilent("new-session", "-d", "-s", session, "-c", workDir, directExecCmd); err != nil {
 			t.Fatalf("new-session: %v", err)
 		}
@@ -1296,7 +1296,7 @@ func TestGetKillPaneRecordsDeliberateRemovalForMonitor(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if err := tmux.KillSession(session); err != nil {
+		if err := tmux.DefaultClient.KillSession(session); err != nil {
 			t.Errorf("kill fixture session: %v", err)
 		}
 	})

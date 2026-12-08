@@ -1037,7 +1037,7 @@ func TestSpawnSessionLogic(t *testing.T) {
 
 	// Clean up session after test
 	defer func() {
-		_ = tmux.KillSession(sessionName)
+		_ = tmux.DefaultClient.KillSession(sessionName)
 	}()
 
 	// Define agents
@@ -1543,7 +1543,7 @@ func TestSpawnSessionLogic_Ollama(t *testing.T) {
 
 	// Clean up session after test
 	defer func() {
-		_ = tmux.KillSession(sessionName)
+		_ = tmux.DefaultClient.KillSession(sessionName)
 	}()
 
 	// Pre-create project directory to avoid interactive prompt
@@ -1620,7 +1620,7 @@ func TestSpawnPrivacyBindsOtherProcessWriters(t *testing.T) {
 		if err := tmux.CreateSession(name, t.TempDir()); err != nil {
 			t.Fatalf("CreateSession(%s): %v", name, err)
 		}
-		t.Cleanup(func() { _ = tmux.KillSession(name) })
+		t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(name) })
 	}
 	if err := tmux.SetSessionPrivacyContext(ctx, private, true, false); err != nil {
 		t.Fatal(err)
@@ -2102,7 +2102,7 @@ func TestPiManagedSpawnAndAddPreserveDistinctSessionBindings(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Chdir(project)
-			t.Cleanup(func() { _ = tmux.KillSession(name) })
+			t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(name) })
 			args := []string{name, "--pi=2", "--omp=1", "--no-hooks", "--no-cass-context", "--no-recovery"}
 			if source == "workflow" {
 				workflow := "name = 'pi-team'\ncoordination = 'parallel'\n[[agents]]\nprofile = 'pi'\nrole = 'worker'\ncount = 2\n[[agents]]\nprofile = 'omp'\nrole = 'reviewer'\ncount = 1\n"

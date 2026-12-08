@@ -81,7 +81,7 @@ func createTestSession(t *testing.T) string {
 		t.Skipf("failed to create test session (tmux issue): %v", err)
 	}
 	t.Cleanup(func() {
-		_ = tmux.KillSession(name)
+		_ = tmux.DefaultClient.KillSession(name)
 	})
 	return name
 }

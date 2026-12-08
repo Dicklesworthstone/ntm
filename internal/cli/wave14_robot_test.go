@@ -225,7 +225,7 @@ tags = ["wave14"]
 		sessName := "wave14_live_adopt"
 		if createErr := tmux.CreateSession(sessName, repoDir); createErr == nil {
 			t.Cleanup(func() {
-				_ = tmux.KillSession(sessName)
+				_ = tmux.DefaultClient.KillSession(sessName)
 			})
 			adoptLiveRaw, capErr := captureStdout(t, func() error {
 				out, execErr := executeAdoptRobot(context.Background(), robot.AdoptInput{

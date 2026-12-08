@@ -36,7 +36,7 @@ func newIsolatedTmuxSession(t *testing.T, prefix, workDir string) string {
 	}
 	t.Cleanup(func() {
 		if tmux.SessionExists(sessionName) {
-			_ = tmux.KillSession(sessionName)
+			_ = tmux.DefaultClient.KillSession(sessionName)
 		}
 	})
 	// Wait for tmux's forked pane process to complete chdir(workDir)+exec(shell)
@@ -173,7 +173,7 @@ func TestCheckpointWorkingDirectoriesAcrossWindowsAndGitWorktrees(t *testing.T) 
 		t.Fatalf("capture lost independent window/worktree cwd: %+v", saved)
 	}
 	destination := source + "-copy"
-	t.Cleanup(func() { _ = tmux.KillSession(destination) })
+	t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(destination) })
 	result, err := NewRestorerWithStorage(storage).RestoreFromCheckpointContext(t.Context(), loaded, RestoreOptions{
 		TargetSession: destination, SkipGitCheck: true,
 	})
@@ -435,7 +435,7 @@ func TestCheckpointLiveRestoreRelaunchesAgentsInDistinctWorktrees(t *testing.T) 
 	}
 
 	destination := source + "-restored"
-	t.Cleanup(func() { _ = tmux.KillSession(destination) })
+	t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(destination) })
 	result, err := NewRestorerWithStorage(storage).RestoreFromCheckpointContext(t.Context(), cp, RestoreOptions{
 		TargetSession: destination,
 		SkipGitCheck:  true,

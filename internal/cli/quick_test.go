@@ -118,7 +118,7 @@ func TestQuickCreatesSessionMatchingQpsAlias(t *testing.T) {
 	t.Setenv("NTM_PROJECTS_BASE", base)
 
 	name := fmt.Sprintf("ntmquick%d", time.Now().UnixNano()%1e9)
-	t.Cleanup(func() { _ = tmux.KillSession(name) })
+	t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(name) })
 
 	if err := runQuick(name, quickOptions{NoGit: true, NoVSCode: true, NoClaudeConfig: true}); err != nil {
 		t.Fatalf("runQuick: %v", err)
@@ -146,7 +146,7 @@ func TestQuickCreatesSessionMatchingQpsAlias(t *testing.T) {
 
 	// Opt-out path: --no-session scaffolds without touching tmux.
 	name2 := name + "b"
-	t.Cleanup(func() { _ = tmux.KillSession(name2) })
+	t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(name2) })
 	if err := runQuick(name2, quickOptions{NoGit: true, NoVSCode: true, NoClaudeConfig: true, NoSession: true}); err != nil {
 		t.Fatalf("runQuick --no-session: %v", err)
 	}

@@ -1876,7 +1876,7 @@ func TestGenerateSupportBundle_PrivacySuppressedHintUsesAllowSecret(t *testing.T
 	if err := tmux.CreateSession(sessionName, ""); err != nil {
 		t.Fatalf("failed to create test session: %v", err)
 	}
-	defer tmux.KillSession(sessionName)
+	defer tmux.DefaultClient.KillSession(sessionName)
 
 	original := privacy.GetDefaultManager()
 	t.Cleanup(func() { privacy.SetDefaultManager(original) })
@@ -2128,7 +2128,7 @@ func TestPrintSendWithSession(t *testing.T) {
 	if err := tmux.CreateSession(sessionName, ""); err != nil {
 		t.Fatalf("Failed to create test session: %v", err)
 	}
-	defer tmux.KillSession(sessionName)
+	defer tmux.DefaultClient.KillSession(sessionName)
 
 	output, err := captureStdout(t, func() error {
 		return PrintSend(SendOptions{
@@ -2165,7 +2165,7 @@ func TestPrintSend_AllIncludesUserPane(t *testing.T) {
 	if err := tmux.CreateSession(sessionName, ""); err != nil {
 		t.Fatalf("Failed to create test session: %v", err)
 	}
-	defer tmux.KillSession(sessionName)
+	defer tmux.DefaultClient.KillSession(sessionName)
 
 	// Ensure pane indices start at 0 for this session so user pane is index 0.
 	if err := tmux.DefaultClient.RunSilent("set-option", "-t", sessionName, "pane-base-index", "0"); err != nil {
@@ -2244,7 +2244,7 @@ func TestSendOptionsExclude(t *testing.T) {
 	if err := tmux.CreateSession(sessionName, ""); err != nil {
 		t.Fatalf("Failed to create test session: %v", err)
 	}
-	defer tmux.KillSession(sessionName)
+	defer tmux.DefaultClient.KillSession(sessionName)
 
 	panes, err := tmux.GetPanes(sessionName)
 	if err != nil || len(panes) == 0 {
@@ -2289,7 +2289,7 @@ func TestSendOptionsPaneFilter(t *testing.T) {
 	if err := tmux.CreateSession(sessionName, ""); err != nil {
 		t.Fatalf("Failed to create test session: %v", err)
 	}
-	defer tmux.KillSession(sessionName)
+	defer tmux.DefaultClient.KillSession(sessionName)
 
 	panes, err := tmux.GetPanes(sessionName)
 	if err != nil || len(panes) == 0 {
@@ -2334,7 +2334,7 @@ func TestPrintTailWithSession(t *testing.T) {
 	if err := tmux.CreateSession(sessionName, ""); err != nil {
 		t.Fatalf("Failed to create test session: %v", err)
 	}
-	defer tmux.KillSession(sessionName)
+	defer tmux.DefaultClient.KillSession(sessionName)
 
 	// Send some output to the pane
 	panes, _ := tmux.GetPanes(sessionName)
@@ -2376,7 +2376,7 @@ func TestPrintTailWithPaneFilter(t *testing.T) {
 	if err := tmux.CreateSession(sessionName, ""); err != nil {
 		t.Fatalf("Failed to create test session: %v", err)
 	}
-	defer tmux.KillSession(sessionName)
+	defer tmux.DefaultClient.KillSession(sessionName)
 
 	panes, err := tmux.GetPanes(sessionName)
 	if err != nil || len(panes) == 0 {
@@ -2993,7 +2993,7 @@ func TestSendOptionsDelay(t *testing.T) {
 	if err := tmux.CreateSession(sessionName, ""); err != nil {
 		t.Fatalf("Failed to create test session: %v", err)
 	}
-	defer tmux.KillSession(sessionName)
+	defer tmux.DefaultClient.KillSession(sessionName)
 
 	start := time.Now()
 	_, err := captureStdout(t, func() error {
@@ -7402,7 +7402,7 @@ func TestGetTailContentContract(t *testing.T) {
 	if err := tmux.CreateSession(sessionName, ""); err != nil {
 		t.Fatalf("Failed to create test session: %v", err)
 	}
-	defer tmux.KillSession(sessionName)
+	defer tmux.DefaultClient.KillSession(sessionName)
 
 	marker := "TAIL_CONTRACT_MARKER_ajeb"
 	// Address the pane by its tmux ID: hardcoding ":0.0" breaks on hosts
@@ -7485,7 +7485,7 @@ func TestGetPaneAddresses(t *testing.T) {
 	if err := tmux.CreateSession(sessionName, ""); err != nil {
 		t.Fatalf("create session: %v", err)
 	}
-	defer tmux.KillSession(sessionName)
+	defer tmux.DefaultClient.KillSession(sessionName)
 
 	out, err := GetPaneAddresses(sessionName)
 	if err != nil || !out.Success {

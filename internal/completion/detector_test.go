@@ -1869,7 +1869,7 @@ func TestCompletionPatternRequiresBeadClosedConfirmation(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 
 	session := "promptecho-session"
-	_ = tmux.KillSession(session)
+	_ = tmux.DefaultClient.KillSession(session)
 	if err := tmux.CreateSession(session, t.TempDir()); err != nil {
 		t.Skipf("CreateSession failed (host-sensitive): %v", err)
 	}
@@ -2334,7 +2334,7 @@ func TestIdleTimeoutWithOpenBeadReportsFailed(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 
 	session := "idlefail-session"
-	_ = tmux.KillSession(session)
+	_ = tmux.DefaultClient.KillSession(session)
 	if err := tmux.CreateSession(session, t.TempDir()); err != nil {
 		t.Skipf("CreateSession failed (host-sensitive): %v", err)
 	}
@@ -2473,7 +2473,7 @@ func killSessionAndWaitForTest(t *testing.T, session string) {
 		}
 	}
 
-	if err := tmux.KillSession(session); err != nil && tmux.SessionExists(session) {
+	if err := tmux.DefaultClient.KillSession(session); err != nil && tmux.SessionExists(session) {
 		t.Logf("kill session %s: %v", session, err)
 	}
 

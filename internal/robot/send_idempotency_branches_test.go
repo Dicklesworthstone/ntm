@@ -75,7 +75,7 @@ func createIdempotencyBranchSession(t *testing.T, tag string) (string, string) {
 	if paneID == "" {
 		t.Fatal("create idempotency test session returned an empty pane ID")
 	}
-	t.Cleanup(func() { _ = tmux.KillSession(session) })
+	t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(session) })
 
 	shellDeadline := time.Now().Add(5 * time.Second)
 	for {

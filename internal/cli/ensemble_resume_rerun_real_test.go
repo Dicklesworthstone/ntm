@@ -326,7 +326,7 @@ func TestEnsembleResumeAndRerunModeRealTmux(t *testing.T) {
 
 	const runID = "run-real-3mode"
 	sessionName := fmt.Sprintf("ens-real-resume-%d", time.Now().UnixNano())
-	t.Cleanup(func() { _ = tmux.KillSession(sessionName) })
+	t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(sessionName) })
 	seedTime := time.Now().UTC().Add(-2 * time.Minute).Truncate(time.Millisecond)
 
 	logger.LogSection("1. Seed 3-mode ensemble run (2 completed, 1 pending)")

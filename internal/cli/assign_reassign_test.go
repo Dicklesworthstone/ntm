@@ -127,7 +127,7 @@ func setupReassignSession(t *testing.T, tmpDir string) (string, tmux.Pane, tmux.
 
 	sessionName := fmt.Sprintf("ntm-test-reassign-%d", time.Now().UnixNano())
 	t.Cleanup(func() {
-		_ = tmux.KillSession(sessionName)
+		_ = tmux.DefaultClient.KillSession(sessionName)
 	})
 
 	agents := []FlatAgent{

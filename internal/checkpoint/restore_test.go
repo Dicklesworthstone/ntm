@@ -341,7 +341,7 @@ func TestRestorer_RestoreFromCheckpoint_SkipsLegacyLayoutForMultiWindowSession(t
 
 	t.Cleanup(func() {
 		if tmux.SessionExists(sessionName) {
-			_ = tmux.KillSession(sessionName)
+			_ = tmux.DefaultClient.KillSession(sessionName)
 		}
 	})
 
@@ -995,7 +995,7 @@ func TestRestorer_RestoreFromCheckpoint_RelaunchesCommandsAcrossWindows(t *testi
 
 	t.Cleanup(func() {
 		if tmux.SessionExists(sessionName) {
-			_ = tmux.KillSession(sessionName)
+			_ = tmux.DefaultClient.KillSession(sessionName)
 		}
 	})
 
@@ -1129,7 +1129,7 @@ func TestRestorer_RestoreFromCheckpoint_PreservesSparseWindowIndexes(t *testing.
 
 	t.Cleanup(func() {
 		if tmux.SessionExists(sessionName) {
-			_ = tmux.KillSession(sessionName)
+			_ = tmux.DefaultClient.KillSession(sessionName)
 		}
 	})
 
@@ -1199,10 +1199,10 @@ func TestRestorer_RestoreFromCheckpoint_PreservesPerWindowLayouts(t *testing.T) 
 	}
 	t.Cleanup(func() {
 		if tmux.SessionExists(templateSession) {
-			_ = tmux.KillSession(templateSession)
+			_ = tmux.DefaultClient.KillSession(templateSession)
 		}
 		if tmux.SessionExists(restoreSession) {
-			_ = tmux.KillSession(restoreSession)
+			_ = tmux.DefaultClient.KillSession(restoreSession)
 		}
 	})
 

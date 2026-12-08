@@ -1125,11 +1125,11 @@ func TestResolveMessageScopeInfersLabeledSessionFromCurrentProject(t *testing.T)
 	t.Cleanup(func() { cfg = oldCfg })
 
 	fullSession := "messageproject--frontend"
-	_ = tmux.KillSession(fullSession)
+	_ = tmux.DefaultClient.KillSession(fullSession)
 	if err := tmux.CreateSession(fullSession, projectDir); err != nil {
 		t.Fatalf("CreateSession(%q): %v", fullSession, err)
 	}
-	t.Cleanup(func() { _ = tmux.KillSession(fullSession) })
+	t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(fullSession) })
 
 	oldWd, _ := os.Getwd()
 	if err := os.Chdir(projectDir); err != nil {
@@ -1440,11 +1440,11 @@ func TestResolveRobotSessionProjectScopeNormalizesExplicitPrefix(t *testing.T) {
 		jsonOutput = oldJSON
 	})
 
-	_ = tmux.KillSession(fullSession)
+	_ = tmux.DefaultClient.KillSession(fullSession)
 	if err := tmux.CreateSession(fullSession, projectDir); err != nil {
 		t.Fatalf("CreateSession(%q): %v", fullSession, err)
 	}
-	t.Cleanup(func() { _ = tmux.KillSession(fullSession) })
+	t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(fullSession) })
 
 	oldWd, _ := os.Getwd()
 	otherDir := t.TempDir()
@@ -1510,11 +1510,11 @@ func TestResolveRobotLiveSessionNormalizesExplicitPrefix(t *testing.T) {
 	jsonOutput = false
 	t.Cleanup(func() { jsonOutput = oldJSON })
 
-	_ = tmux.KillSession(fullSession)
+	_ = tmux.DefaultClient.KillSession(fullSession)
 	if err := tmux.CreateSession(fullSession, projectDir); err != nil {
 		t.Fatalf("CreateSession(%q): %v", fullSession, err)
 	}
-	t.Cleanup(func() { _ = tmux.KillSession(fullSession) })
+	t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(fullSession) })
 
 	got, err := resolveRobotLiveSession(t.Context(), "robotlive")
 	if err != nil {
@@ -1631,11 +1631,11 @@ func TestResolveRobotSessionFilterNormalizesExplicitPrefix(t *testing.T) {
 	jsonOutput = false
 	t.Cleanup(func() { jsonOutput = oldJSON })
 
-	_ = tmux.KillSession(fullSession)
+	_ = tmux.DefaultClient.KillSession(fullSession)
 	if err := tmux.CreateSession(fullSession, projectDir); err != nil {
 		t.Fatalf("CreateSession(%q): %v", fullSession, err)
 	}
-	t.Cleanup(func() { _ = tmux.KillSession(fullSession) })
+	t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(fullSession) })
 
 	got, err := resolveRobotSessionFilter(t.Context(), "robotfilter")
 	if err != nil {
@@ -1745,11 +1745,11 @@ func TestResolveWorktreeScopeInfersLabeledSessionFromCurrentProject(t *testing.T
 	t.Cleanup(func() { cfg = oldCfg })
 
 	fullSession := "scopeproject--frontend"
-	_ = tmux.KillSession(fullSession)
+	_ = tmux.DefaultClient.KillSession(fullSession)
 	if err := tmux.CreateSession(fullSession, projectDir); err != nil {
 		t.Fatalf("CreateSession(%q): %v", fullSession, err)
 	}
-	t.Cleanup(func() { _ = tmux.KillSession(fullSession) })
+	t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(fullSession) })
 
 	oldWd, _ := os.Getwd()
 	if err := os.Chdir(projectDir); err != nil {
@@ -1868,11 +1868,11 @@ func TestResolveContextBuildScopeInfersLabeledSessionFromCurrentProject(t *testi
 	t.Cleanup(func() { cfg = oldCfg })
 
 	fullSession := "contextscope--frontend"
-	_ = tmux.KillSession(fullSession)
+	_ = tmux.DefaultClient.KillSession(fullSession)
 	if err := tmux.CreateSession(fullSession, projectDir); err != nil {
 		t.Fatalf("CreateSession(%q): %v", fullSession, err)
 	}
-	t.Cleanup(func() { _ = tmux.KillSession(fullSession) })
+	t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(fullSession) })
 
 	oldWd, _ := os.Getwd()
 	if err := os.Chdir(projectDir); err != nil {
@@ -2979,11 +2979,11 @@ func TestResolveRollbackSessionsNormalizesExplicitPrefix(t *testing.T) {
 	fullSession := "rollbackprefixsession"
 	prefix := "rollbackprefix"
 	workDir := t.TempDir()
-	_ = tmux.KillSession(fullSession)
+	_ = tmux.DefaultClient.KillSession(fullSession)
 	if err := tmux.CreateSession(fullSession, workDir); err != nil {
 		t.Fatalf("CreateSession(%q): %v", fullSession, err)
 	}
-	t.Cleanup(func() { _ = tmux.KillSession(fullSession) })
+	t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(fullSession) })
 
 	storageSession, liveSession, err := resolveRollbackSessions(prefix, nil, true)
 	if err != nil {
@@ -6204,7 +6204,7 @@ func startClaudePaneFixture(t *testing.T, prefix string) (string, tmux.Pane) {
 	if err := tmux.CreateSession(session, dir); err != nil {
 		t.Fatalf("create session: %v", err)
 	}
-	t.Cleanup(func() { _ = tmux.KillSession(session) })
+	t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(session) })
 	paneID, err := tmux.DefaultClient.Run("new-window", "-d", "-t", session, "-c", dir, "-P", "-F", "#{pane_id}", "sleep 300")
 	if err != nil {
 		t.Fatalf("create agent window: %v", err)
@@ -8204,11 +8204,11 @@ func TestResolveMessageScopeUsesCurrentPaneRegistryIdentity(t *testing.T) {
 	defer os.Chdir(oldWd)
 
 	session := "messagepaneidentity"
-	_ = tmux.KillSession(session)
+	_ = tmux.DefaultClient.KillSession(session)
 	if err := tmux.CreateSession(session, projectDir); err != nil {
 		t.Fatalf("CreateSession(%q): %v", session, err)
 	}
-	t.Cleanup(func() { _ = tmux.KillSession(session) })
+	t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(session) })
 
 	panes, err := tmux.GetPanes(session)
 	if err != nil {

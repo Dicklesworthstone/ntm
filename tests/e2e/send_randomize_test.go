@@ -76,7 +76,7 @@ claude = "bash"
 	}
 
 	t.Cleanup(func() {
-		_ = tmux.KillSession(sessionName)
+		_ = tmux.DefaultClient.KillSession(sessionName)
 	})
 
 	logger.LogSection("spawn session")

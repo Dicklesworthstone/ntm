@@ -734,7 +734,7 @@ func TestGetSendWithMemoryDeliversInjectedBlockRealTmux(t *testing.T) {
 		t.Fatalf("create tmux session: %v", err)
 	}
 	t.Cleanup(func() {
-		if err := tmux.KillSession(session); err != nil {
+		if err := tmux.DefaultClient.KillSession(session); err != nil {
 			t.Errorf("kill tmux session: %v", err)
 		}
 	})
