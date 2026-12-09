@@ -2,7 +2,6 @@
 package robot
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -10,8 +9,6 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
-
-	"github.com/BurntSushi/toml"
 
 	"github.com/Dicklesworthstone/ntm/internal/bundle"
 	"github.com/Dicklesworthstone/ntm/internal/config"
@@ -540,9 +537,11 @@ func collectConfigFiles(gen *bundle.Generator, configPath, projectDir string) er
 	return errors.Join(errs...)
 }
 
-// addBundleConfigFile adds one TOML config file as archivePath. Encryption
-// credentials are not diagnostic content and are dropped even when general
-// secret redaction is disabled; everything else is redacted with the bundle.
+// addBundleConfigFile adds one TOML config file as archivePath. Credentials
+// (encryption keys, tokens, webhook URLs and headers, hook env values) are
+// removed by key with bundle.ScrubConfigTOML whatever the redaction mode and
+// the operator's [redaction] rules; everything else is redacted with the
+// bundle.
 func addBundleConfigFile(gen *bundle.Generator, archivePath, path string) error {
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -551,17 +550,9 @@ func addBundleConfigFile(gen *bundle.Generator, archivePath, path string) error 
 	if err != nil {
 		return fmt.Errorf("read %s: %w", path, err)
 	}
-	var values map[string]any
-	if _, err := toml.Decode(string(data), &values); err != nil {
-		return fmt.Errorf("cannot safely export invalid config %s", path)
+	sanitized, err := bundle.ScrubConfigTOML(data)
+	if err != nil {
+		return fmt.Errorf("cannot safely export config %s: %w", path, err)
 	}
-	if enc, ok := values["encryption"].(map[string]any); ok {
-		delete(enc, "keyring")
-		delete(enc, "key_command")
-	}
-	var sanitized bytes.Buffer
-	if err := toml.NewEncoder(&sanitized).Encode(values); err != nil {
-		return fmt.Errorf("cannot encode sanitized config %s", path)
-	}
-	return gen.AddFile(archivePath, sanitized.Bytes(), bundle.ContentTypeConfig, time.Now())
+	return gen.AddFile(archivePath, sanitized, bundle.ContentTypeConfig, time.Now())
 }

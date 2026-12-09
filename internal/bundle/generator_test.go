@@ -5,10 +5,15 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"reflect"
+	"sort"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/BurntSushi/toml"
+
+	"github.com/Dicklesworthstone/ntm/internal/config"
 	"github.com/Dicklesworthstone/ntm/internal/encryption"
 	"github.com/Dicklesworthstone/ntm/internal/redaction"
 )
@@ -846,5 +851,324 @@ func TestGenerator_AddFile_RejectsDuplicateArchivePath(t *testing.T) {
 	vres, err := Verify(outPath)
 	if err != nil || !vres.Valid {
 		t.Fatalf("Verify failed: vres=%+v err=%v", vres, err)
+	}
+}
+
+// D2: config files in a support bundle lose their credentials by key, so the
+// result does not depend on the regex detectors recognizing each value or on
+// the operator leaving their categories enabled. Covers the credential keys
+// the ntm config structs define (TestScrubConfigTOMLKeyRulesMatchConfigCredentialFields
+// lists them) and a sample of credential-named keys a raw file can carry
+// that no struct does: singular and plural names, *_key names, header
+// tables, and URLs that carry a secret in their path under a key that does
+// not say "webhook". It is a sample of the name rules, not every name a
+// credential can have.
+func TestScrubConfigTOMLMasksCredentialsByKey(t *testing.T) {
+	t.Parallel()
+	input := `projects_base = "/srv/KEEP-BASE"
+
+[agent_mail]
+enabled = true
+url = "http://am-operator:AmUrlPw-61Qx@127.0.0.1:8765/mcp/?token=AmQryTok-83Lz#AmFrag-27Pq"
+token = "am.Zq3xY9.T7kP2mW8vR4n"
+pane_badge_format = "KEEP-BADGE"
+
+[agents]
+claude = "claude --dangerously-skip-permissions"
+claude_token_file = "/keep/claude/token-file"
+
+[notifications.webhook]
+enabled = true
+method = "POST"
+template = "KEEP-TEMPLATE"
+url = "https://hooks.slack.com/services/` + `T0ABCDEF1/B0ABCDEF2/WbHk9Zq3xY9T7kP2mW8vR4nL"
+
+[notifications.webhook.headers]
+Authorization = "Basic YWRtaW46aHVudGVyMjIyMjI="
+X-API-Key = "XkEy4Qm8Rt2Vw6Yz0Bn3Jc"
+
+[[command_hooks]]
+event = "pre-send"
+command = "KEEP-HOOK-COMMAND"
+env = { DEPLOY_KEY = "dpl7Hq2Lm9Px4Rs8Tv3Wk5", LOG_LEVEL = "dbgLvl-5Rw" }
+
+[encryption]
+enabled = true
+key_file = "/keep/key/file"
+key_command = "printf KeyCmdSecret-19Hd"
+
+[encryption.keyring]
+current = "4747474747474747474747474747474747474747474747474747474747474747"
+
+[legacy_integration]
+api_key = "LegacyApiKey-44Vn"
+client_secret = "LegacyClientSecret-90Gx"
+password = "LegacyPassword-12Ks"
+slack_webhook = "https://hooks.example.test/LegacyWebhook-73Mb"
+webhook_targets = ["https://hooks.example.test/LegacyListWebhook-58Tc"]
+auth_header = "LegacyAuthHeader-31Fy"
+pin = 4242
+oauth = { refresh_token = "LegacyRefresh-66Wd", expires_in = 3600 }
+empty_token = ""
+max_tokens = 8000
+tokens = ["LegacyTokens-15Rb"]
+api_keys = ["LegacyApiKeys-27Jn"]
+hmac_key = "LegacyHmacKey-38Ue"
+encryption_key = "LegacyEncKey-49Wo"
+openai_key = "LegacyOpenaiKey-50Xa"
+bearer = "LegacyBearer-61Yc"
+jwt = "LegacyJwt-72Ze"
+agent_mail_project_key = "/keep/project/key"
+endpoint = "https://api.telegram.org/botLegacyBotTok-83Ag/sendMessage"
+notify_url = "https://discord.com/api/webhooks/1234/LegacyDiscordTok-94Bi"
+docs_url = "https://example.test/keep/docs-page"
+
+[legacy_integration.secrets]
+prod = "LegacySecretsTable-05Ck"
+
+[legacy_integration.extra_headers]
+X-Api = "LegacyExtraHeader-16Dm"
+`
+	out, err := ScrubConfigTOML([]byte(input))
+	if err != nil {
+		t.Fatalf("ScrubConfigTOML: %v", err)
+	}
+	got := string(out)
+	for _, secret := range []string{
+		"AmUrlPw-61Qx", "AmQryTok-83Lz", "AmFrag-27Pq", "am.Zq3xY9.T7kP2mW8vR4n",
+		"WbHk9Zq3xY9T7kP2mW8vR4nL", "hooks.slack.com",
+		"YWRtaW46aHVudGVyMjIyMjI=", "XkEy4Qm8Rt2Vw6Yz0Bn3Jc",
+		"dpl7Hq2Lm9Px4Rs8Tv3Wk5", "dbgLvl-5Rw",
+		"KeyCmdSecret-19Hd", "4747474747", "key_command", "keyring",
+		"LegacyApiKey-44Vn", "LegacyClientSecret-90Gx", "LegacyPassword-12Ks",
+		"LegacyWebhook-73Mb", "LegacyListWebhook-58Tc", "LegacyAuthHeader-31Fy", "LegacyRefresh-66Wd",
+		"LegacyTokens-15Rb", "LegacyApiKeys-27Jn", "LegacyHmacKey-38Ue", "LegacyEncKey-49Wo",
+		"LegacyOpenaiKey-50Xa", "LegacyBearer-61Yc", "LegacyJwt-72Ze", "LegacyBotTok-83Ag",
+		"LegacyDiscordTok-94Bi", "LegacySecretsTable-05Ck", "LegacyExtraHeader-16Dm",
+	} {
+		if strings.Contains(got, secret) {
+			t.Errorf("scrubbed config still contains %q:\n%s", secret, got)
+		}
+	}
+
+	var decoded map[string]any
+	if _, err := toml.Decode(got, &decoded); err != nil {
+		t.Fatalf("scrubbed config is not valid TOML: %v\n%s", err, got)
+	}
+	lookup := func(path ...string) any {
+		var cur any = decoded
+		for _, key := range path {
+			table, ok := cur.(map[string]any)
+			if !ok {
+				return nil
+			}
+			cur = table[key]
+		}
+		return cur
+	}
+	for _, tc := range []struct {
+		path []string
+		want any
+	}{
+		// Masked credentials; names stay visible.
+		{[]string{"agent_mail", "token"}, ConfigCredentialMarker},
+		{[]string{"agent_mail", "url"}, "http://<set>@127.0.0.1:8765/mcp/?token=<set>#<set>"},
+		{[]string{"notifications", "webhook", "url"}, ConfigCredentialMarker},
+		{[]string{"notifications", "webhook", "headers", "Authorization"}, ConfigCredentialMarker},
+		{[]string{"notifications", "webhook", "headers", "X-API-Key"}, ConfigCredentialMarker},
+		{[]string{"legacy_integration", "api_key"}, ConfigCredentialMarker},
+		{[]string{"legacy_integration", "client_secret"}, ConfigCredentialMarker},
+		{[]string{"legacy_integration", "password"}, ConfigCredentialMarker},
+		{[]string{"legacy_integration", "slack_webhook"}, ConfigCredentialMarker},
+		{[]string{"legacy_integration", "auth_header"}, ConfigCredentialMarker},
+		{[]string{"legacy_integration", "oauth", "refresh_token"}, ConfigCredentialMarker},
+		{[]string{"legacy_integration", "empty_token"}, ""},
+		{[]string{"legacy_integration", "tokens"}, []any{ConfigCredentialMarker}},
+		{[]string{"legacy_integration", "api_keys"}, []any{ConfigCredentialMarker}},
+		{[]string{"legacy_integration", "hmac_key"}, ConfigCredentialMarker},
+		{[]string{"legacy_integration", "encryption_key"}, ConfigCredentialMarker},
+		{[]string{"legacy_integration", "openai_key"}, ConfigCredentialMarker},
+		{[]string{"legacy_integration", "bearer"}, ConfigCredentialMarker},
+		{[]string{"legacy_integration", "jwt"}, ConfigCredentialMarker},
+		{[]string{"legacy_integration", "secrets", "prod"}, ConfigCredentialMarker},
+		{[]string{"legacy_integration", "extra_headers", "X-Api"}, ConfigCredentialMarker},
+		// A secret in a URL path is masked under any key; the host stays.
+		{[]string{"legacy_integration", "endpoint"}, "https://api.telegram.org/<set>"},
+		{[]string{"legacy_integration", "notify_url"}, "https://discord.com/<set>"},
+		// Readable settings.
+		{[]string{"projects_base"}, "/srv/KEEP-BASE"},
+		{[]string{"agent_mail", "enabled"}, true},
+		{[]string{"agent_mail", "pane_badge_format"}, "KEEP-BADGE"},
+		{[]string{"agents", "claude"}, "claude --dangerously-skip-permissions"},
+		{[]string{"agents", "claude_token_file"}, "/keep/claude/token-file"},
+		{[]string{"notifications", "webhook", "enabled"}, true},
+		{[]string{"notifications", "webhook", "method"}, "POST"},
+		{[]string{"notifications", "webhook", "template"}, "KEEP-TEMPLATE"},
+		{[]string{"encryption", "enabled"}, true},
+		{[]string{"encryption", "key_file"}, "/keep/key/file"},
+		{[]string{"legacy_integration", "pin"}, int64(4242)},
+		{[]string{"legacy_integration", "oauth", "expires_in"}, int64(3600)},
+		{[]string{"legacy_integration", "max_tokens"}, int64(8000)},
+		// An Agent Mail project key is the project's path, not a secret.
+		{[]string{"legacy_integration", "agent_mail_project_key"}, "/keep/project/key"},
+		// A path of plain words stays readable.
+		{[]string{"legacy_integration", "docs_url"}, "https://example.test/keep/docs-page"},
+	} {
+		if got := lookup(tc.path...); !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%s = %#v, want %#v", strings.Join(tc.path, "."), got, tc.want)
+		}
+	}
+	if got := lookup("legacy_integration", "webhook_targets"); !reflect.DeepEqual(got, []any{ConfigCredentialMarker}) {
+		t.Errorf("legacy_integration.webhook_targets = %#v, want every URL masked", got)
+	}
+	hooks, _ := decoded["command_hooks"].([]map[string]any)
+	if len(hooks) != 1 || hooks[0]["command"] != "KEEP-HOOK-COMMAND" {
+		t.Fatalf("command_hooks = %#v, want the hook kept readable", decoded["command_hooks"])
+	}
+	env, _ := hooks[0]["env"].(map[string]any)
+	if !reflect.DeepEqual(env, map[string]any{"DEPLOY_KEY": ConfigCredentialMarker, "LOG_LEVEL": ConfigCredentialMarker}) {
+		t.Errorf("command_hooks[0].env = %#v, want every value masked under its name", env)
+	}
+}
+
+// A value that net/url could not parse, or that had no scheme or host, was
+// kept as written, so the URL rules (and even the webhook rule) never saw a
+// password with a character URLs do not allow, a URL with a leading space,
+// a webhook URL with a bad escape or without its scheme. Each must fail
+// closed. Strings that are not URLs stay readable.
+func TestScrubConfigTOMLFailsClosedOnURLsItCannotParse(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, input, secret string
+		path                []string
+	}{
+		{"password with caret", "[agent_mail]\nurl = \"http://am:Pw^Leak-01@127.0.0.1:8765/mcp/\"\n", "Leak-01", []string{"agent_mail", "url"}},
+		{"password with space", "[agent_mail]\nurl = \"http://am:Pw Leak-02@127.0.0.1:8765/mcp/\"\n", "Leak-02", []string{"agent_mail", "url"}},
+		{"password with braces", "[agent_mail]\nurl = \"https://am:Pw{Leak-03}@host/\"\n", "Leak-03", []string{"agent_mail", "url"}},
+		{"password with hash", "[agent_mail]\nurl = \"https://am:Pw#Leak-04@host/\"\n", "Leak-04", []string{"agent_mail", "url"}},
+		{"password with slash", "[agent_mail]\nurl = \"https://am:Pw/Leak-05@host/\"\n", "Leak-05", []string{"agent_mail", "url"}},
+		{"leading space", "[agent_mail]\nurl = \" https://am:Leak-06@host/\"\n", "Leak-06", []string{"agent_mail", "url"}},
+		{"no scheme under a URL key", "[agent_mail]\nurl = \"am:Leak-07@127.0.0.1:8765/mcp/\"\n", "Leak-07", []string{"agent_mail", "url"}},
+		{"webhook bad escape", "[notifications.webhook]\nurl = \"https://hooks.slack.com/services/T0/B0/Leak-08%zz\"\n", "Leak-08", []string{"notifications", "webhook", "url"}},
+		{"webhook without scheme", "[notifications.webhook]\nurl = \"hooks.slack.com/services/T0/B0/Leak-09\"\n", "Leak-09", []string{"notifications", "webhook", "url"}},
+		{"userinfo under any key", "[legacy]\nmirror = \"svc:Leak-10@mirror.example.test:22\"\n", "Leak-10", []string{"legacy", "mirror"}},
+	} {
+		out, err := ScrubConfigTOML([]byte(tc.input))
+		if err != nil {
+			t.Fatalf("%s: ScrubConfigTOML: %v", tc.name, err)
+		}
+		if strings.Contains(string(out), tc.secret) {
+			t.Errorf("%s: scrubbed config still contains %q:\n%s", tc.name, tc.secret, out)
+			continue
+		}
+		var decoded map[string]any
+		if _, err := toml.Decode(string(out), &decoded); err != nil {
+			t.Fatalf("%s: scrubbed config is not valid TOML: %v\n%s", tc.name, err, out)
+		}
+		var cur any = decoded
+		for _, key := range tc.path {
+			table, _ := cur.(map[string]any)
+			cur = table[key]
+		}
+		if cur != ConfigCredentialMarker {
+			t.Errorf("%s: %s = %#v, want the whole value masked", tc.name, strings.Join(tc.path, "."), cur)
+		}
+	}
+
+	// Values that are not URLs, or parse cleanly with nothing secret, stay.
+	out, err := ScrubConfigTOML([]byte(`[notifications.webhook]
+method = "POST"
+template = "{{.Message}} at {{.Timestamp}}"
+
+[agents]
+claude = "claude --model opus"
+contact = "ops@example.test"
+
+[agent_mail]
+url = "http://127.0.0.1:8765/mcp/"
+`))
+	if err != nil {
+		t.Fatalf("ScrubConfigTOML: %v", err)
+	}
+	for _, keep := range []string{`method = "POST"`, `template = "{{.Message}} at {{.Timestamp}}"`,
+		`claude = "claude --model opus"`, `contact = "ops@example.test"`, `url = "http://127.0.0.1:8765/mcp/"`} {
+		if !strings.Contains(string(out), keep) {
+			t.Errorf("scrubbed config lost readable %s:\n%s", keep, out)
+		}
+	}
+}
+
+func TestScrubConfigTOMLRejectsInvalidConfigWithoutQuotingIt(t *testing.T) {
+	t.Parallel()
+	_, err := ScrubConfigTOML([]byte("[agent_mail]\ntoken = \"UnterminatedTok-71Qe\n"))
+	if err == nil {
+		t.Fatal("ScrubConfigTOML accepted invalid TOML")
+	}
+	if strings.Contains(err.Error(), "UnterminatedTok-71Qe") {
+		t.Fatalf("error quotes the config content: %v", err)
+	}
+}
+
+// The key rules are derived from the config structs: this lists every
+// non-boolean config field they mask. A new field whose name matches (and
+// would be masked) or a renamed credential field fails here until the
+// expected list is reviewed.
+func TestScrubConfigTOMLKeyRulesMatchConfigCredentialFields(t *testing.T) {
+	t.Parallel()
+	var masked []string
+	seen := map[reflect.Type]bool{}
+	var walk func(prefix string, typ reflect.Type)
+	walk = func(prefix string, typ reflect.Type) {
+		for typ.Kind() == reflect.Pointer || typ.Kind() == reflect.Slice || typ.Kind() == reflect.Array || typ.Kind() == reflect.Map {
+			typ = typ.Elem()
+		}
+		if typ.Kind() != reflect.Struct || seen[typ] {
+			return
+		}
+		seen[typ] = true
+		defer delete(seen, typ)
+		for i := 0; i < typ.NumField(); i++ {
+			field := typ.Field(i)
+			name, _, _ := strings.Cut(field.Tag.Get("toml"), ",")
+			if !field.IsExported() || name == "-" {
+				continue
+			}
+			if name == "" {
+				if field.Anonymous {
+					walk(prefix, field.Type)
+					continue
+				}
+				name = field.Name
+			}
+			path := strings.TrimPrefix(prefix+"."+name, ".")
+			leaf := field.Type
+			for leaf.Kind() == reflect.Pointer {
+				leaf = leaf.Elem()
+			}
+			normalized := normalizeConfigKey(name)
+			if isCredentialConfigKey(normalized) && leaf.Kind() != reflect.Bool &&
+				!isConfigCount(normalized, reflect.Zero(leaf).Interface()) {
+				masked = append(masked, path)
+				continue
+			}
+			walk(path, field.Type)
+		}
+	}
+	walk("", reflect.TypeOf(config.Config{}))
+	walk("project", reflect.TypeOf(config.ProjectConfig{}))
+	sort.Strings(masked)
+	// palette.key names a palette command, not a secret, but a bare "key"
+	// in a raw config is as likely an API key, so it is masked too. The
+	// numeric *_tokens budgets (max_tokens) are counts and stay readable.
+	want := []string{
+		"agent_mail.token",
+		"command_hooks.env",
+		"encryption.key_command",
+		"encryption.keyring",
+		"notifications.webhook.headers",
+		"palette.key",
+	}
+	if !reflect.DeepEqual(masked, want) {
+		t.Fatalf("config fields masked by key = %v, want %v", masked, want)
 	}
 }

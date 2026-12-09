@@ -667,18 +667,20 @@ func collectBundleVersions(ctx context.Context) (*VersionsInfo, error) {
 }
 
 func exportBundleConfigTOML(cfg *config.Config, redactCfg *redaction.Config) ([]byte, error) {
-	// Encryption credentials must never be exported, even with --no-redact.
-	// A shallow copy is sufficient: only replace fields, never mutate the map.
-	safeConfig := *cfg
-	safeConfig.Encryption.Keyring = nil
-	safeConfig.Encryption.KeyCommand = ""
-	var buf strings.Builder
-	encoder := toml.NewEncoder(&buf)
-	if err := encoder.Encode(&safeConfig); err != nil {
+	var buf bytes.Buffer
+	if err := toml.NewEncoder(&buf).Encode(cfg); err != nil {
+		return nil, err
+	}
+	// Credentials (encryption keys, tokens, webhook URLs and headers, hook
+	// env values) never leave by key, even with --no-redact or with the
+	// operator's redaction categories disabled; the robot and serve bundles
+	// use the same scrubber.
+	scrubbed, err := bundle.ScrubConfigTOML(buf.Bytes())
+	if err != nil {
 		return nil, err
 	}
 
-	data := buf.String()
+	data := string(scrubbed)
 
 	// Apply redaction if enabled
 	if redactCfg != nil {

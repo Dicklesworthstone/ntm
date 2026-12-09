@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/BurntSushi/toml"
 	"github.com/spf13/cobra"
 
 	"github.com/Dicklesworthstone/ntm/internal/bundle"
@@ -608,4 +609,182 @@ func mapKeys(m map[string]string) []string {
 		keys = append(keys, k)
 	}
 	return keys
+}
+
+// Synthetic credentials for every credential-bearing key in the ntm config
+// (agent_mail.token and URL userinfo/query, notifications.webhook url and
+// headers, command_hooks env). Several have shapes the regex detectors do
+// not recognize (a dotted token, a Slack-style webhook path, a header value),
+// and the rest are detected only by GENERIC_SECRET, which an operator can
+// disable. The Slack URL is concatenated so the literal never appears whole.
+var bundleConfigCredentials = []string{
+	"am.Zq3xY9.T7kP2mW8vR4n",   // agent_mail.token, dotted
+	"AmUrlPw-61Qx",             // agent_mail.url userinfo password
+	"AmQryTok-83Lz",            // agent_mail.url ?token=
+	"WbHk9Zq3xY9T7kP2mW8vR4nL", // notifications.webhook.url path secret
+	"YWRtaW46aHVudGVyMjIyMjI=", // headers.Authorization (Basic)
+	"XkEy4Qm8Rt2Vw6Yz0Bn3Jc",   // headers.X-API-Key
+	"dpl7Hq2Lm9Px4Rs8Tv3Wk5",   // command_hooks[].env.DEPLOY_KEY
+}
+
+// bundleConfigReadable are non-secret settings next to those credentials that
+// a support bundle exists to show.
+var bundleConfigReadable = []string{
+	"/srv/KEEP-PROJECTS-BASE",
+	"127.0.0.1:1", // agent_mail.url host survives without its credentials
+	"KEEP-HOOK-COMMAND",
+	"DEPLOY_KEY", // env and header names stay visible, only values are masked
+	"X-API-Key",
+	"Authorization",
+	"<set>",
+}
+
+const bundleConfigCredentialTOML = `projects_base = "/srv/KEEP-PROJECTS-BASE"
+
+[agent_mail]
+enabled = true
+url = "http://am-operator:AmUrlPw-61Qx@127.0.0.1:1/mcp/?token=AmQryTok-83Lz"
+token = "am.Zq3xY9.T7kP2mW8vR4n"
+
+[notifications.webhook]
+enabled = true
+method = "POST"
+url = "https://hooks.slack.com/services/` + `T0ABCDEF1/B0ABCDEF2/WbHk9Zq3xY9T7kP2mW8vR4nL"
+
+[notifications.webhook.headers]
+Authorization = "Basic YWRtaW46aHVudGVyMjIyMjI="
+X-API-Key = "XkEy4Qm8Rt2Vw6Yz0Bn3Jc"
+
+[[command_hooks]]
+event = "pre-send"
+name = "deploy-gate"
+command = "echo KEEP-HOOK-COMMAND"
+env = { DEPLOY_KEY = "dpl7Hq2Lm9Px4Rs8Tv3Wk5", LOG_LEVEL = "debug" }
+`
+
+func assertBundleEntriesMaskCredentials(t *testing.T, entries map[string]string, configEntry string) {
+	t.Helper()
+	for name, content := range entries {
+		for _, credential := range bundleConfigCredentials {
+			if strings.Contains(content, credential) {
+				t.Errorf("bundle entry %s carries credential %q in clear:\n%s", name, credential, content)
+			}
+		}
+	}
+	got, ok := entries[configEntry]
+	if !ok {
+		t.Fatalf("bundle omitted %s; entries %v", configEntry, mapKeys(entries))
+	}
+	for _, readable := range bundleConfigReadable {
+		if !strings.Contains(got, readable) {
+			t.Errorf("%s lost the non-secret setting %q:\n%s", configEntry, readable, got)
+		}
+	}
+}
+
+// D2: the robot (and serve) support bundle collects the live config file and
+// relied on regex redaction for everything except the encryption keyring, so
+// credential-bearing values the detectors do not recognize, or that only
+// GENERIC_SECRET catches, shipped in clear. Through the real robot dispatch,
+// every credential value is masked under the default redaction, with the
+// operator's GENERIC_SECRET category disabled, and with --bundle-redact=off;
+// the surrounding settings and the project overlay stay readable.
+func TestRobotSupportBundleMasksConfigCredentials(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name  string
+		extra string
+		args  []string
+	}{
+		{name: "default redaction"},
+		{name: "GENERIC_SECRET disabled", extra: "\n[redaction]\nmode = \"redact\"\ndisabled_categories = [\"GENERIC_SECRET\"]\n"},
+		{name: "bundle-redact off", args: []string{"--bundle-redact=off"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			root := t.TempDir()
+			writeBundleFixtureFile(t, filepath.Join(root, "config", "ntm", "config.toml"), bundleConfigCredentialTOML+tc.extra)
+			project := filepath.Join(root, "work", "repo")
+			writeBundleFixtureFile(t, filepath.Join(project, ".ntm", "config.toml"), "[project]\nname = \"KEEP-PROJECT-OVERLAY\"\n\n[integrations]\nagent_mail_project_key = \"KEEP-PROJECT-KEY\"\n")
+			out := runRobotSupportBundle(t, root, project, nil, tc.args...)
+			assertBundleEntriesMaskCredentials(t, out.entries, "config/config.toml")
+			overlay := out.entries["config/project.toml"]
+			for _, readable := range []string{"KEEP-PROJECT-OVERLAY", "KEEP-PROJECT-KEY"} {
+				if !strings.Contains(overlay, readable) {
+					t.Errorf("config/project.toml lost %q:\n%s", readable, overlay)
+				}
+			}
+		})
+	}
+}
+
+// D2: `ntm support-bundle` exports the effective config and, by default
+// ([redaction] mode = "warn") or with --no-redact, ran no redaction over it at
+// all, so every credential in it shipped in clear. Every bundle entry must be
+// free of the credential values in each mode, with the settings around them
+// still readable in config_effective.toml.
+func TestSupportBundleMasksConfigCredentials(t *testing.T) {
+	isolateSupportBundleToolPATH(t)
+	cases := []struct {
+		name     string
+		noRedact bool
+		redact   func(*config.RedactionConfig)
+	}{
+		{name: "default warn mode"},
+		{name: "GENERIC_SECRET disabled", redact: func(r *config.RedactionConfig) {
+			r.Mode = "redact"
+			r.DisabledCategories = []string{"GENERIC_SECRET"}
+		}},
+		{name: "no-redact", noRedact: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			t.Setenv("HOME", tmpDir)
+			loaded := config.Default()
+			if _, err := toml.Decode(bundleConfigCredentialTOML, loaded); err != nil {
+				t.Fatalf("fixture config: %v", err)
+			}
+			if tc.redact != nil {
+				tc.redact(&loaded.Redaction)
+			}
+			origCfg := cfg
+			cfg = loaded
+			t.Cleanup(func() { cfg = origCfg })
+
+			outputPath := filepath.Join(tmpDir, "diag-bundle.zip")
+			if err := runSupportBundle(t.Context(), supportBundleOptions{
+				Output:        outputPath,
+				Lines:         50,
+				MaxSize:       10 * 1024 * 1024,
+				NoRedact:      tc.noRedact,
+				IncludeEvents: false,
+			}); err != nil {
+				t.Fatalf("runSupportBundle: %v", err)
+			}
+			archive, err := zip.OpenReader(outputPath)
+			if err != nil {
+				t.Fatalf("open bundle: %v", err)
+			}
+			defer archive.Close()
+			entries := map[string]string{}
+			for _, entry := range archive.File {
+				reader, err := entry.Open()
+				if err != nil {
+					t.Fatalf("open %s: %v", entry.Name, err)
+				}
+				content, err := io.ReadAll(reader)
+				_ = reader.Close()
+				if err != nil {
+					t.Fatalf("read %s: %v", entry.Name, err)
+				}
+				entries[entry.Name] = string(content)
+			}
+			assertBundleEntriesMaskCredentials(t, entries, "config_effective.toml")
+			if loaded.AgentMail.Token != "am.Zq3xY9.T7kP2mW8vR4n" || loaded.Notifications.Webhook.Headers["X-API-Key"] != "XkEy4Qm8Rt2Vw6Yz0Bn3Jc" || loaded.CommandHooks[0].Env["DEPLOY_KEY"] != "dpl7Hq2Lm9Px4Rs8Tv3Wk5" {
+				t.Fatal("export mutated the live configuration")
+			}
+		})
+	}
 }
