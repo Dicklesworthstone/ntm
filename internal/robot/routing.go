@@ -243,9 +243,11 @@ func (rc *ReservationCache) Refresh(ctx context.Context) error {
 
 	// Build index
 	pathToAgents := make(map[string][]string)
+	now := time.Now()
 	for _, r := range reservations {
-		// Skip expired reservations (server should filter, but double-check)
-		if r.ReleasedTS != nil || time.Now().After(r.ExpiresTS.Time) {
+		// Skip released and expired reservations (server should filter, but
+		// double-check); one with no expiry stays live, as in the guard.
+		if !r.ActiveAt(now) {
 			continue
 		}
 		pathToAgents[r.PathPattern] = append(pathToAgents[r.PathPattern], r.AgentName)
@@ -268,7 +270,9 @@ func (rc *ReservationCache) EnsureFresh(ctx context.Context) error {
 	return rc.Refresh(ctx)
 }
 
-// GetHoldersForPath returns agent names that have live reservations matching the given path.
+// GetHoldersForPath returns agent names that have live reservations matching
+// the given path. Liveness and coverage are the pre-commit guard's
+// (FileReservation.ActiveAt, agentmail.ReservationCoversPath).
 func (rc *ReservationCache) GetHoldersForPath(path string) []string {
 	return rc.holdersForPath(path, false)
 }
@@ -289,13 +293,13 @@ func (rc *ReservationCache) holdersForPath(path string, exclusiveOnly bool) []st
 	if len(rc.reservations) > 0 {
 		now := time.Now()
 		for _, r := range rc.reservations {
-			if r.ReleasedTS != nil || !now.Before(r.ExpiresTS.Time) {
+			if !r.ActiveAt(now) {
 				continue
 			}
 			if exclusiveOnly && !r.Exclusive {
 				continue
 			}
-			if matchesPattern(path, r.PathPattern) && !seen[r.AgentName] {
+			if agentmail.ReservationCoversPath(r.PathPattern, path, rc.projectKey) && !seen[r.AgentName] {
 				seen[r.AgentName] = true
 				holders = append(holders, r.AgentName)
 			}
@@ -305,7 +309,7 @@ func (rc *ReservationCache) holdersForPath(path string, exclusiveOnly bool) []st
 
 	// Fallback for callers/tests that populate pathToAgents directly without reservations.
 	for pattern, agents := range rc.pathToAgents {
-		if matchesPattern(path, pattern) { // matchesPattern takes (filePath, pattern)
+		if agentmail.ReservationCoversPath(pattern, path, rc.projectKey) {
 			for _, agent := range agents {
 				if !seen[agent] {
 					seen[agent] = true
@@ -334,8 +338,9 @@ func (rc *ReservationCache) GetReservedPathsForAgent(agentName string) []string 
 	defer rc.mu.RUnlock()
 
 	var paths []string
+	now := time.Now()
 	for _, r := range rc.reservations {
-		if r.AgentName == agentName && r.ReleasedTS == nil && time.Now().Before(r.ExpiresTS.Time) {
+		if r.AgentName == agentName && r.ActiveAt(now) {
 			paths = append(paths, r.PathPattern)
 		}
 	}
@@ -892,7 +897,7 @@ func (s *AgentScorer) affinityMatch(agent *ScoredAgent, prompt string) float64 {
 	matches := 0
 	for _, filePath := range filePaths {
 		for _, reserved := range reservedPaths {
-			if matchesPattern(filePath, reserved) { // matchesPattern takes (filePath, pattern)
+			if agentmail.ReservationCoversPath(reserved, filePath, s.reservationCache.projectKey) {
 				matches++
 				break // Count each file path only once
 			}

@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1625,6 +1627,178 @@ func TestFetchInboxSendsReadStateFilters(t *testing.T) {
 	}
 	if _, sent := calls[1]["unread_only"]; sent || calls[1]["urgent_only"] != true || calls[1]["mark_read"] != false {
 		t.Fatalf("retry args = %v, want urgent_only and mark_read=false kept, unread_only dropped", calls[1])
+	}
+}
+
+// resourceOnlyInboxServer stands in for the Python Agent Mail server
+// (mcp_agent_mail app.py): fetch_inbox rejects mark_read, and
+// resource://inbox/{agent} answers the newest messages (urgent_only,
+// since_ts, limit defaulting to 20 and clamped to 1000) in any read state,
+// with read_at but no acknowledgement field. It records each read's limit.
+func resourceOnlyInboxServer(t *testing.T, project, agent string, inbox []map[string]any) (*httptest.Server, func() []int) {
+	t.Helper()
+	var mu sync.Mutex
+	var limits []int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req JSONRPCRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("decode request: %v", err)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		params, _ := req.Params.(map[string]interface{})
+		reply := func(result any) {
+			raw, _ := json.Marshal(result)
+			_ = json.NewEncoder(w).Encode(JSONRPCResponse{JSONRPC: "2.0", ID: req.ID, Result: raw})
+		}
+		switch req.Method {
+		case "tools/call":
+			if params["name"] != "fetch_inbox" {
+				t.Errorf("unexpected tool %v", params["name"])
+			}
+			reply(MCPToolResult{IsError: true, Content: []MCPContentBlock{{Type: "text", Text: "mark_read: Unexpected keyword argument"}}})
+		case "resources/read":
+			uri, _ := params["uri"].(string)
+			u, err := url.Parse(uri)
+			if err != nil || u.Host != "inbox" || u.Path != "/"+agent || u.Query().Get("project") != project {
+				t.Errorf("unexpected resource %q", uri)
+			}
+			q := u.Query()
+			limit := 20
+			if v := q.Get("limit"); v != "" {
+				limit, _ = strconv.Atoi(v)
+			}
+			limit = min(limit, 1000)
+			mu.Lock()
+			limits = append(limits, limit)
+			mu.Unlock()
+			var since time.Time
+			if v := q.Get("since_ts"); v != "" {
+				since, _ = time.Parse(time.RFC3339, v)
+			}
+			messages := make([]map[string]any, 0, limit)
+			for _, msg := range inbox { // newest first
+				created, _ := time.Parse(time.RFC3339, msg["created_ts"].(string))
+				if q.Get("urgent_only") == "true" && msg["importance"] != "urgent" && msg["importance"] != "high" {
+					continue
+				}
+				if !since.IsZero() && !created.After(since) {
+					continue
+				}
+				if len(messages) == limit {
+					break
+				}
+				messages = append(messages, msg)
+			}
+			text, _ := json.Marshal(map[string]any{"project": project, "agent": agent, "count": len(messages), "messages": messages})
+			reply(map[string]any{"contents": []map[string]string{{"text": string(text)}}})
+		default:
+			t.Errorf("unexpected method %q", req.Method)
+		}
+	}))
+	t.Cleanup(server.Close)
+	return server, func() []int {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]int(nil), limits...)
+	}
+}
+
+// resourceOnlyInbox builds an inbox, newest first: read messages, then
+// unread ones, each a minute older than the one before.
+func resourceOnlyInbox(now time.Time, read, unread int, importance string, ackRequired bool) []map[string]any {
+	inbox := make([]map[string]any, 0, read+unread)
+	for i := range read + unread {
+		created := now.Add(-time.Duration(i+1) * time.Minute)
+		msg := map[string]any{"id": i + 1, "subject": "status", "importance": importance, "ack_required": ackRequired,
+			"created_ts": created.Format(time.RFC3339), "read_at": nil}
+		if i < read {
+			msg["read_at"] = created.Add(30 * time.Second).Format(time.RFC3339)
+		}
+		inbox = append(inbox, msg)
+	}
+	return inbox
+}
+
+// bd-f5ht1: on a server whose inbox resource ignores read state, every
+// read-state filtered page was the newest page, so an agent that had read 50
+// urgent messages read as a full page of unread mail, and commit-ready
+// blocked on inbox_truncated. FetchInbox must find the older unread mail,
+// return only it, and read the page as complete.
+func TestFetchInboxReadStateFiltersOnResourceOnlyServer(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC()
+	server, limits := resourceOnlyInboxServer(t, "/proj", "BlueLake", resourceOnlyInbox(now, 60, 3, "urgent", false))
+	client := NewClient(WithBaseURL(server.URL + "/"))
+	opts := FetchInboxOptions{ProjectKey: "/proj", AgentName: "BlueLake", UrgentOnly: true, UnreadOnly: true, Limit: 50}
+
+	rows, err := client.FetchInbox(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("FetchInbox: %v", err)
+	}
+	var ids []int
+	for _, row := range rows {
+		ids = append(ids, row.ID)
+	}
+	if fmt.Sprint(ids) != "[61 62 63]" {
+		t.Fatalf("unread page = %v, want only the three older unread messages [61 62 63]", ids)
+	}
+
+	page, err := client.FetchInboxPage(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("FetchInboxPage: %v", err)
+	}
+	if page.Truncated || page.ScanCapReached || !page.LocallyFiltered || page.Scanned != 63 || len(page.Messages) != 3 {
+		t.Fatalf("page = %+v, want a complete locally filtered page of 3 from 63 scanned", page)
+	}
+	// Each fetch reads the requested page, then widens to the server cap.
+	if got := fmt.Sprint(limits()); got != "[50 1000 50 1000]" {
+		t.Fatalf("resource limits = %s, want [50 1000 50 1000]", got)
+	}
+
+	// A full page of matches is a truncation on any server.
+	full, _ := resourceOnlyInboxServer(t, "/proj", "BlueLake", resourceOnlyInbox(now, 5, 70, "urgent", false))
+	page, err = NewClient(WithBaseURL(full.URL+"/")).FetchInboxPage(context.Background(), opts)
+	if err != nil || !page.Truncated || page.ScanCapReached || len(page.Messages) != 50 || page.Messages[0].ID != 6 {
+		t.Fatalf("70 unread behind 5 read: page=%+v err=%v, want the newest 50 unread and Truncated", page, err)
+	}
+}
+
+// When the scan reaches the server's 1000-message cap without filling the
+// page, older matching mail cannot be ruled out: FetchInboxPage says why, and
+// FetchInbox refuses to present the short page as the whole answer.
+func TestFetchInboxResourceOnlyScanCapIsATruncation(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC()
+	server, _ := resourceOnlyInboxServer(t, "/proj", "BlueLake", resourceOnlyInbox(now, InboxScanLimit, 2, "urgent", false))
+	client := NewClient(WithBaseURL(server.URL + "/"))
+	opts := FetchInboxOptions{ProjectKey: "/proj", AgentName: "BlueLake", UrgentOnly: true, UnreadOnly: true, Limit: 50}
+	page, err := client.FetchInboxPage(context.Background(), opts)
+	if err != nil || !page.Truncated || !page.ScanCapReached || !page.LocallyFiltered || page.Scanned != InboxScanLimit || len(page.Messages) != 0 {
+		t.Fatalf("1000 read messages ahead of 2 unread: page=%+v err=%v, want ScanCapReached with no proven matches", page, err)
+	}
+	if rows, err := client.FetchInbox(context.Background(), opts); err == nil || !strings.Contains(err.Error(), "cannot filter by read state") {
+		t.Fatalf("FetchInbox = %v, %v; an unproven short page must be an error naming the cause", rows, err)
+	}
+}
+
+// ack_overdue_only keeps unacknowledged ack-required mail older than 30
+// minutes. The resource reports no acknowledgements, so every ack-required
+// message is pending; only its age can exclude it.
+func TestFetchInboxAckOverdueOnResourceOnlyServer(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC()
+	inbox := resourceOnlyInbox(now, 0, 4, "urgent", true)
+	inbox[0]["created_ts"] = now.Add(-5 * time.Minute).Format(time.RFC3339) // not yet overdue
+	inbox[1]["ack_required"] = false
+	inbox[2]["created_ts"] = now.Add(-2 * time.Hour).Format(time.RFC3339)
+	inbox[3]["created_ts"] = now.Add(-3 * time.Hour).Format(time.RFC3339)
+	server, _ := resourceOnlyInboxServer(t, "/proj", "BlueLake", inbox)
+	page, err := NewClient(WithBaseURL(server.URL+"/")).FetchInboxPage(context.Background(), FetchInboxOptions{
+		ProjectKey: "/proj", AgentName: "BlueLake", UrgentOnly: true, AckOverdueOnly: true, Limit: 50,
+	})
+	if err != nil || page.Truncated || len(page.Messages) != 2 || page.Messages[0].ID != 3 || page.Messages[1].ID != 4 {
+		t.Fatalf("page=%+v err=%v, want the two overdue ack-required messages 3 and 4", page, err)
 	}
 }
 

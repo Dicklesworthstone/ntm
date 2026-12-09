@@ -440,15 +440,16 @@ func TestMailBacklogThresholdIsPerAgentAndZeroDisables(t *testing.T) {
 // R1-4: the coordination sweep read each inbox's 25 newest messages, so no
 // inbox could count more than 25 unread and a mail_backlog_threshold above 25
 // never fired, while the swarm-total check it replaced could. Agent Mail's
-// fetch_inbox reports no unread total; the sweep reads as many messages as
-// the threshold needs. The stand-in server honors fetch_inbox's limit over a
-// 40-message unread inbox, as Agent Mail does.
+// fetch_inbox reports no unread total; when the 25 newest fill the page, the
+// sweep reads an unread_only page as large as the threshold needs (bd-nfjuk).
+// The stand-in server honors fetch_inbox's limit over a 40-message unread
+// inbox, as Agent Mail does.
 func TestMailBacklogAboveTheDefaultWindowFires(t *testing.T) {
 	t.Parallel()
 	project := t.TempDir()
 	now := time.Now().UTC()
 	const unreadInInbox = 40
-	var limits []int
+	var limits []string
 	var mu sync.Mutex
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -484,7 +485,7 @@ func TestMailBacklogAboveTheDefaultWindowFires(t *testing.T) {
 		case req.Params.Name == "fetch_inbox":
 			requested, _ := req.Params.Arguments["limit"].(float64)
 			mu.Lock()
-			limits = append(limits, int(requested))
+			limits = append(limits, strconv.Itoa(int(requested))+map[bool]string{true: " unread_only", false: ""}[req.Params.Arguments["unread_only"] == true])
 			mu.Unlock()
 			limit := min(int(requested), unreadInInbox)
 			messages := make([]map[string]any, 0, limit)
@@ -517,11 +518,11 @@ func TestMailBacklogAboveTheDefaultWindowFires(t *testing.T) {
 		}
 		return nil, section
 	}
-	if problem, section := backlog(30); problem == nil || !slices.Equal(problem.Agents, []string{"BlueLake"}) {
-		t.Fatalf("BlueLake holds %d unread messages, at or above mail_backlog_threshold = 30, yet the backlog problem is %+v (unread counted %d)", unreadInInbox, problem, section.Mail.ByAgent["BlueLake"].Unread)
+	if problem, section := backlog(30); problem == nil || !slices.Equal(problem.Agents, []string{"BlueLake"}) || !section.Mail.ByAgent["BlueLake"].UnreadLowerBound {
+		t.Fatalf("BlueLake holds %d unread messages, at or above mail_backlog_threshold = 30, yet the backlog problem is %+v (unread counted %+v)", unreadInInbox, problem, section.Mail.ByAgent["BlueLake"])
 	}
-	if problem, _ := backlog(41); problem != nil {
-		t.Fatalf("40 unread messages are below mail_backlog_threshold = 41, yet %+v", problem)
+	if problem, section := backlog(41); problem != nil || section.Mail.ByAgent["BlueLake"].Unread != unreadInInbox || section.Mail.ByAgent["BlueLake"].UnreadLowerBound {
+		t.Fatalf("40 unread messages are below mail_backlog_threshold = 41, yet %+v (unread counted %+v, want exactly 40)", problem, section.Mail.ByAgent["BlueLake"])
 	}
 	// The default threshold keeps the default window.
 	if problem, _ := backlog(10); problem == nil {
@@ -529,8 +530,169 @@ func TestMailBacklogAboveTheDefaultWindowFires(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if !slices.Equal(limits, []int{30, 41, 25}) {
-		t.Fatalf("fetch_inbox limits = %v, want each threshold's window (30, 41), then the default 25", limits)
+	if want := []string{"25", "30 unread_only", "25", "41 unread_only", "25", "25 unread_only"}; !slices.Equal(limits, want) {
+		t.Fatalf("fetch_inbox requests = %q, want the 25 newest, then each threshold's unread window (30, 41, default 25): %q", limits, want)
+	}
+}
+
+// coordinationInboxServer serves one registered agent, BlueLake, whose inbox
+// (newest first) is inbox. Like the Rust Agent Mail server, fetch_inbox
+// applies unread_only and limit; with python set it stands in for the Python
+// server instead (mcp_agent_mail app.py): fetch_inbox rejects mark_read, and
+// resource://inbox answers the newest messages in any read state.
+func coordinationInboxServer(t *testing.T, inbox []map[string]any, python bool) *httptest.Server {
+	t.Helper()
+	page := func(limit int, unreadOnly bool) []map[string]any {
+		if limit <= 0 {
+			limit = 20
+		}
+		limit = min(limit, 1000)
+		out := []map[string]any{}
+		for _, msg := range inbox {
+			if len(out) == limit {
+				break
+			}
+			if unreadOnly && msg["read_at"] != nil {
+				continue
+			}
+			out = append(out, msg)
+		}
+		return out
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet {
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+			return
+		}
+		var req struct {
+			ID     any    `json:"id"`
+			Method string `json:"method"`
+			Params struct {
+				Name      string         `json:"name"`
+				URI       string         `json:"uri"`
+				Arguments map[string]any `json:"arguments"`
+			} `json:"params"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return
+		}
+		respond := func(result any) {
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
+		}
+		resource := func(result any) {
+			text, _ := json.Marshal(result)
+			respond(map[string]any{"contents": []map[string]any{{"text": string(text)}}})
+		}
+		switch {
+		case req.Params.Name == "health_check":
+			respond(map[string]any{"status": "ok"})
+		case req.Method == "resources/read" && strings.HasPrefix(req.Params.URI, "resource://agents/"):
+			resource(map[string]any{"agents": []map[string]any{{"id": 1, "name": "BlueLake", "last_active_ts": time.Now().UTC().Format(time.RFC3339)}}})
+		case req.Params.Name == "fetch_inbox" && python:
+			respond(map[string]any{"isError": true, "content": []map[string]string{{"type": "text", "text": "mark_read: Unexpected keyword argument"}}})
+		case req.Params.Name == "fetch_inbox":
+			limit, _ := req.Params.Arguments["limit"].(float64)
+			respond(map[string]any{"result": page(int(limit), req.Params.Arguments["unread_only"] == true)})
+		case python && req.Method == "resources/read" && strings.HasPrefix(req.Params.URI, "resource://inbox/BlueLake?"):
+			u := req.Params.URI[strings.Index(req.Params.URI, "?")+1:]
+			var limit int
+			for _, kv := range strings.Split(u, "&") {
+				if v, ok := strings.CutPrefix(kv, "limit="); ok {
+					limit, _ = strconv.Atoi(v)
+				}
+			}
+			messages := page(limit, false)
+			resource(map[string]any{"agent": "BlueLake", "count": len(messages), "messages": messages})
+		case req.Method == "resources/read" && strings.HasPrefix(req.Params.URI, "resource://file_reservations/"):
+			resource([]any{})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32601, "message": "unexpected request"}})
+		}
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+// coordinationInbox is read, then unread, then read messages, newest first.
+func coordinationInbox(now time.Time, newerRead, unread, olderRead int) []map[string]any {
+	var inbox []map[string]any
+	for i := range newerRead + unread + olderRead {
+		created := now.Add(-time.Duration(i+1) * time.Minute)
+		msg := map[string]any{"id": i + 1, "from": "GreenStone", "subject": "status", "importance": "normal",
+			"created_ts": created.Format(time.RFC3339), "read_at": nil}
+		if i < newerRead || i >= newerRead+unread {
+			msg["read_at"] = created.Add(time.Second).Format(time.RFC3339)
+		}
+		inbox = append(inbox, msg)
+	}
+	return inbox
+}
+
+// bd-nfjuk: the backlog check counted unread mail among the newest
+// max(25, threshold) messages, a lower bound reported as the count. Behind
+// 40 newer read messages, 15 unread ones went uncounted and the backlog
+// never fired. The count now comes from an unread_only read (filtered by the
+// client on a server without unread_only), and the evidence says whether it
+// is exact.
+func TestMailBacklogCountsUnreadBehindOldReadMail(t *testing.T) {
+	t.Parallel()
+	project := t.TempDir()
+	now := time.Now().UTC()
+	collect := func(t *testing.T, inbox []map[string]any, python bool, threshold int) (*CoordinationSection, map[string]any) {
+		t.Helper()
+		server := coordinationInboxServer(t, inbox, python)
+		adapter := NewWorkCoordinationAdapter(WorkCoordinationAdapterConfig{
+			ProjectDir: project, AgentMailEnabled: true, MailBacklogThreshold: threshold,
+			AgentMailClient: agentmail.NewClient(agentmail.WithBaseURL(server.URL+"/"), agentmail.WithProjectKey(project)),
+		})
+		section := adapter.collectCoordination(context.Background(), now)
+		if section.Mail == nil {
+			t.Fatalf("no mail summary: %q", section.Reason)
+		}
+		raw, _ := json.Marshal(section.Mail.ByAgent["BlueLake"])
+		var stats map[string]any
+		_ = json.Unmarshal(raw, &stats)
+		return section, stats
+	}
+	hasBacklog := func(section *CoordinationSection) bool {
+		for _, problem := range section.Problems {
+			if problem.Kind == "mail_backlog" {
+				return true
+			}
+		}
+		return false
+	}
+
+	for _, python := range []bool{false, true} {
+		server := map[bool]string{false: "unread_only server", true: "resource-only server"}[python]
+		// 15 unread messages behind 40 read ones, with older read mail after.
+		section, stats := collect(t, coordinationInbox(now, 40, 15, 45), python, 10)
+		if stats["unread"] != float64(15) || stats["unread_lower_bound"] != nil || !hasBacklog(section) || !section.MailComplete {
+			t.Errorf("%s: 15 unread behind 40 read: stats %v backlog=%v complete=%v, want exactly 15 and a backlog at threshold 10",
+				server, stats, hasBacklog(section), section.MailComplete)
+		}
+		// More unread than the unread window: a lower bound, still proof.
+		section, stats = collect(t, coordinationInbox(now, 40, 30, 0), python, 10)
+		if stats["unread"] != float64(25) || stats["unread_lower_bound"] != true || !hasBacklog(section) || !section.MailComplete {
+			t.Errorf("%s: 30 unread behind 40 read: stats %v backlog=%v complete=%v, want a lower bound of 25 and a backlog",
+				server, stats, hasBacklog(section), section.MailComplete)
+		}
+		// Old read mail only: exactly none unread.
+		section, stats = collect(t, coordinationInbox(now, 60, 0, 0), python, 10)
+		if stats["unread"] != float64(0) || stats["unread_lower_bound"] != nil || hasBacklog(section) || !section.MailComplete {
+			t.Errorf("%s: 60 read: stats %v backlog=%v complete=%v, want exactly 0", server, stats, hasBacklog(section), section.MailComplete)
+		}
+	}
+
+	// A resource-only server can be read only 1000 messages deep: unread mail
+	// behind 1000 read ones is unknown, and so is the backlog.
+	section, stats := collect(t, coordinationInbox(now, 1000, 15, 0), true, 10)
+	if stats["unread_lower_bound"] != true || hasBacklog(section) || section.MailComplete ||
+		!strings.Contains(section.Reason, "a backlog is not ruled out") {
+		t.Fatalf("unread behind the scan cap: stats %v complete=%v reason %q, want a lower bound that leaves the mail sweep incomplete",
+			stats, section.MailComplete, section.Reason)
 	}
 }
 

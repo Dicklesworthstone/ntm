@@ -223,6 +223,37 @@ func TestBugsReservationHolderGlobMatching(t *testing.T) {
 	}
 }
 
+// bd-53mbl: bugs watch borrowed the locks check liveness rule, which read a
+// reservation with no expiry as expired, so a finding in a file held under
+// a legacy listing (no expires_ts) went to the digest instead of its
+// holder. Liveness and coverage are now the guard's, for every spelling.
+func TestBugsReservationHolderProjectSpellingsAndUnknownExpiry(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 8, 15, 12, 0, 0, 0, time.UTC)
+	projectKey := "/work/proj"
+	noExpiry := func(r agentmail.FileReservation) agentmail.FileReservation {
+		r.ExpiresTS = agentmail.FlexTime{}
+		return r
+	}
+	for _, tc := range []struct {
+		name        string
+		reservation agentmail.FileReservation
+		path        string
+		want        string
+	}{
+		{"absolute directory, no expiry", noExpiry(activeReservation(1, "/work/proj/cmd", "AbsHolder", true, now)), "cmd/main.go", "AbsHolder"},
+		{"dot-slash glob", activeReservation(2, "./internal/*.go", "DotHolder", true, now), "/work/proj/internal/x.go", "DotHolder"},
+		{"project root, no expiry", noExpiry(activeReservation(3, "/work/proj", "RootHolder", true, now)), "docs/a.md", "RootHolder"},
+		{"glob, no expiry", noExpiry(activeReservation(4, "internal/**", "GlobHolder", false, now)), "internal/deep/x.go", "GlobHolder"},
+		{"outside the project", activeReservation(5, "/elsewhere/cmd", "Elsewhere", true, now), "cmd/main.go", ""},
+	} {
+		comparable := bugsComparableFindingPath(tc.path, projectKey, projectKey)
+		if got := bugsReservationHolder([]agentmail.FileReservation{tc.reservation}, comparable, projectKey, now); got != tc.want {
+			t.Errorf("%s: holder of %q under %q = %q, want %q", tc.name, tc.path, tc.reservation.PathPattern, got, tc.want)
+		}
+	}
+}
+
 func TestBugsWatchTickRoutesNewFindingToHolderAndDedupes(t *testing.T) {
 	t.Parallel()
 	store := newBugsWatchTestStore(t)

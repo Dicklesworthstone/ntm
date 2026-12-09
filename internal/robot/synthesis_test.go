@@ -116,83 +116,93 @@ func TestParseGitStatusPorcelain(t *testing.T) {
 	}
 }
 
-func TestMatchesPattern(t *testing.T) {
-
+// bd-53mbl: robot routing kept its own matcher (matchesPattern), which read
+// patterns as written and dropped reservations with no expiry, so it named
+// different holders than the pre-commit guard for the same reservation. The
+// routing cache and robot-diff now ask agentmail.ReservationCoversPath and
+// FileReservation.ActiveAt. The pattern cases matchesPattern was pinned on
+// keep their answers, except that a glob without '/' names root entries
+// only, as Agent Mail grants it (mcp-agent-mail-core pattern_overlap.rs
+// compiles globs with literal_separator); matchesPattern matched it against
+// basenames at any depth.
+func TestReservationCacheAndRobotDiffShareTheGuardMatcher(t *testing.T) {
+	const project = "/test"
+	live := agentmail.FlexTime{Time: time.Now().Add(time.Hour)}
 	tests := []struct {
 		filePath string
 		pattern  string
+		expires  agentmail.FlexTime
 		want     bool
 	}{
 		// Exact matches
-		{"file.go", "file.go", true},
-		{"dir/file.go", "dir/file.go", true},
-		{"file.go", "other.go", false},
+		{"file.go", "file.go", live, true},
+		{"dir/file.go", "dir/file.go", live, true},
+		{"file.go", "other.go", live, false},
 
 		// Directory prefix matches
-		{"dir/file.go", "dir", true},
-		{"dir/sub/file.go", "dir", true},
-		{"other/file.go", "dir", false},
-		{"dir/file.go", "dir/", true},
-		{"dir/sub/file.go", "dir/", true},
-		{"other/file.go", "dir/", false},
+		{"dir/file.go", "dir", live, true},
+		{"dir/sub/file.go", "dir", live, true},
+		{"other/file.go", "dir", live, false},
+		{"dir/file.go", "dir/", live, true},
+		{"dir/sub/file.go", "dir/", live, true},
+		{"other/file.go", "dir/", live, false},
 
 		// Glob patterns
-		{"file.go", "*.go", true},
-		{"file.txt", "*.go", false},
-		{"dir/file.go", "*.go", true}, // matches basename
-		{"dir/sub/file.go", "*.go", true},
-		{"dir/file.go", "dir/*.go", true},
-		{"dir/sub/file.go", "dir/*.go", false},
-		{"dir/sub/nested/file.go", "dir/*/*.go", false},
+		{"file.go", "*.go", live, true},
+		{"file.txt", "*.go", live, false},
+		{"dir/file.go", "*.go", live, false}, // root entries only, as Agent Mail grants it
+		{"dir/sub/file.go", "*.go", live, false},
+		{"dir/file.go", "dir/*.go", live, true},
+		{"dir/sub/file.go", "dir/*.go", live, false},
+		{"dir/sub/nested/file.go", "dir/*/*.go", live, false},
 
 		// Directory glob patterns
-		{"internal/robot/file.go", "internal/**", true},
-		{"internal/file.go", "internal/**", true},
-		{"external/file.go", "internal/**", false},
-		{"/tmp/ntm/file.go", "", false},
+		{"internal/robot/file.go", "internal/**", live, true},
+		{"internal/file.go", "internal/**", live, true},
+		{"external/file.go", "internal/**", live, false},
+		{"/tmp/ntm/file.go", "", live, false},
+
+		// Spellings the guard accepts, and a reservation with no expiry.
+		{"internal/robot/file.go", "/test/internal/robot/file.go", live, true},
+		{"internal/robot/file.go", "/test/internal/**", live, true},
+		{"internal/robot/file.go", "./internal/robot/*.go", live, true},
+		{"internal/robot/file.go", "/test", live, true},
+		{"./internal/robot/file.go", "internal/robot/file.go", live, true},
+		{"internal/robot/file.go", "internal/**", agentmail.FlexTime{}, true},
+		{"internal/robot/file.go", "/elsewhere/internal/**", live, false},
 	}
 
+	detector := NewConflictDetector(&ConflictDetectorConfig{RepoPath: project, ProjectKey: project})
 	for _, tt := range tests {
-		t.Run(tt.filePath+"_vs_"+tt.pattern, func(t *testing.T) {
-			if got := matchesPattern(tt.filePath, tt.pattern); got != tt.want {
-				t.Errorf("matchesPattern(%q, %q) = %v, want %v", tt.filePath, tt.pattern, got, tt.want)
-			}
-		})
+		reservations := []agentmail.FileReservation{{PathPattern: tt.pattern, AgentName: "GreenCastle", Exclusive: true, ExpiresTS: tt.expires}}
+		cache := NewReservationCache(nil, project, 30*time.Second)
+		cache.reservations = reservations
+		routed := slices.Equal(cache.GetExclusiveHoldersForPath(tt.filePath), []string{"GreenCastle"})
+		diffed := slices.Equal(detector.findReservationHolders(tt.filePath, reservations), []string{"GreenCastle"})
+		if routed != tt.want || diffed != tt.want {
+			t.Errorf("reservation %q on %q: routing holds=%v, robot-diff holds=%v, want %v", tt.pattern, tt.filePath, routed, diffed, tt.want)
+		}
 	}
 }
 
-func FuzzMatchesPattern(f *testing.F) {
-	seeds := [][2]string{
-		{"", ""},
-		{"/tmp/ntm/file.go", ""},
-		{"internal/robot/routing.go", "internal/robot/routing.go"},
-		{"internal/robot/routing.go", "internal/robot/*.go"},
-		{"internal/robot/routing.go", "internal/**"},
-		{"internal/robot/routing_test.go", "internal/**/*_test.go"},
-		{"dir/sub/file.go", "*.go"},
-		{"dir/sub/file.go", "dir/*.go"},
-		{"dir/sub/file.go", "[bad"},
+// Routing affinity scores an agent by the named files its live reservations
+// cover. A reservation spelled absolute inside the project, or listed with no
+// expiry, is the agent's as much as a relative live one.
+func TestAffinityMatchCountsGuardCoveredReservations(t *testing.T) {
+	cfg := DefaultRoutingConfig()
+	cfg.AgentMail.Enabled = true
+	scorer := NewAgentScorer(cfg)
+	cache := NewReservationCache(nil, "/test", 30*time.Second)
+	cache.reservations = []agentmail.FileReservation{
+		{AgentName: "GreenCastle", PathPattern: "/test/internal/robot/*.go", Exclusive: true, ExpiresTS: agentmail.FlexTime{Time: time.Now().Add(time.Hour)}},
+		{AgentName: "GreenCastle", PathPattern: "./docs", Exclusive: true}, // no expiry: live
 	}
-	for _, seed := range seeds {
-		f.Add(seed[0], seed[1])
+	scorer.SetReservationCache(cache)
+	scorer.MapPaneToAgent("%1", "GreenCastle")
+	agent := &ScoredAgent{PaneID: "%1"}
+	if got := scorer.affinityMatch(agent, "Fix internal/robot/routing.go and docs/README.md"); got != 1 {
+		t.Fatalf("affinityMatch = %v, want 1: GreenCastle holds both named files", got)
 	}
-
-	f.Fuzz(func(t *testing.T, filePath, pattern string) {
-		if len(filePath) > 1024 || len(pattern) > 1024 {
-			return
-		}
-
-		matched := matchesPattern(filePath, pattern)
-		if filePath == pattern && !matched {
-			t.Fatalf("matchesPattern(%q, %q) = false, want exact matches to match", filePath, pattern)
-		}
-		if pattern == "" && filePath != "" && matched {
-			t.Fatalf("matchesPattern(%q, empty pattern) = true, want false", filePath)
-		}
-		if strings.HasSuffix(pattern, "/") && !strings.Contains(pattern, "*") && strings.HasPrefix(filePath, pattern) && !matched {
-			t.Fatalf("matchesPattern(%q, %q) = false, want directory prefix match", filePath, pattern)
-		}
-	})
 }
 
 func TestContainsAny(t *testing.T) {
@@ -435,21 +445,30 @@ func TestConflictDetector_FindReservationHolders(t *testing.T) {
 			Exclusive:   true,
 			ExpiresTS:   agentmail.FlexTime{Time: now.Add(1 * time.Hour)},
 		},
+		{
+			PathPattern: "vendor/**", // listed with no expiry: live, as in the guard
+			AgentName:   "AgentI",
+			Exclusive:   true,
+		},
 	}
 
+	// *.go names Go files at the project root only, as Agent Mail grants it
+	// (bd-53mbl); it no longer makes AgentB a holder of internal/robot/file.go
+	// or cmd/app/main.go.
 	tests := []struct {
 		filePath string
 		want     []string
 	}{
-		{"internal/robot/file.go", []string{"AgentA", "AgentB"}}, // internal/** and *.go
-		{"main.go", []string{"AgentB"}},                          // *.go only
-		{"cmd/app/main.go", []string{"AgentB"}},                  // cmd/** expired
-		{"docs/readme.md", nil},                                  // docs/** released
-		{"external/lib.c", nil},                                  // only the shared ** hold
+		{"internal/robot/file.go", []string{"AgentA"}}, // internal/**
+		{"main.go", []string{"AgentB"}},                // *.go only
+		{"cmd/app/main.go", nil},                       // cmd/** expired
+		{"docs/readme.md", nil},                        // docs/** released
+		{"external/lib.c", nil},                        // only the shared ** hold
 		{"web/app.ts", []string{"AgentE"}},
 		{"scripts/build.sh", []string{"AgentF"}},
 		{"lib/app.rs", []string{"AgentG"}},
 		{"notes.txt", nil},
+		{"vendor/mod/x.go", []string{"AgentI"}},
 	}
 
 	for _, tt := range tests {

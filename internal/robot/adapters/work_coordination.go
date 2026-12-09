@@ -150,16 +150,23 @@ type CoordinationSection struct {
 
 // MailSummary captures unread and pending coordination load.
 type MailSummary struct {
-	TotalUnread   int                       `json:"total_unread"`
-	UrgentUnread  int                       `json:"urgent_unread"`
-	PendingAck    int                       `json:"pending_ack"`
-	ByAgent       map[string]AgentMailStats `json:"by_agent,omitempty"`
-	LatestMessage string                    `json:"latest_message,omitempty"`
+	TotalUnread int `json:"total_unread"`
+	// UnreadLowerBound: some agent's unread count, and so TotalUnread, is a
+	// lower bound (AgentMailStats.UnreadLowerBound).
+	UnreadLowerBound bool                      `json:"unread_lower_bound,omitempty"`
+	UrgentUnread     int                       `json:"urgent_unread"`
+	PendingAck       int                       `json:"pending_ack"`
+	ByAgent          map[string]AgentMailStats `json:"by_agent,omitempty"`
+	LatestMessage    string                    `json:"latest_message,omitempty"`
 }
 
 // AgentMailStats captures per-agent inbox load.
 type AgentMailStats struct {
+	// Unread is exact unless UnreadLowerBound: then the agent's unread mail
+	// filled the unread page the sweep reads, or could not be read, and
+	// more may exist.
 	Unread                  int                 `json:"unread"`
+	UnreadLowerBound        bool                `json:"unread_lower_bound,omitempty"`
 	Pending                 int                 `json:"pending"`
 	Urgent                  int                 `json:"urgent"`
 	Pane                    string              `json:"pane,omitempty"`
@@ -254,10 +261,13 @@ type WorkInputs struct {
 
 // CoordinationInputs supplies raw coordination data to NormalizeCoordination.
 type CoordinationInputs struct {
-	ProjectDir                string
-	HandoffSession            string
-	HandoffRead               bool
-	InboxByAgent              map[string][]agentmail.InboxMessage
+	ProjectDir     string
+	HandoffSession string
+	HandoffRead    bool
+	InboxByAgent   map[string][]agentmail.InboxMessage
+	// UnreadLowerBound names the inboxes whose unread mail could not all be
+	// read (fetchInboxes): their unread count is a lower bound.
+	UnreadLowerBound          map[string]bool
 	MailComplete              bool `json:"-"`
 	MailScopeRestricted       bool `json:"-"`
 	Reservations              []agentmail.FileReservation
@@ -496,8 +506,9 @@ func (a *WorkCoordinationAdapter) collectCoordination(ctx context.Context, now t
 		for _, agent := range active {
 			names = append(names, agent.Name)
 		}
-		inboxes, timedOut := a.fetchInboxes(ctx, client, names)
+		inboxes, lowerBound, timedOut := a.fetchInboxes(ctx, client, names)
 		inputs.InboxByAgent = inboxes
+		inputs.UnreadLowerBound = lowerBound
 		inputs.MailComplete = !timedOut && len(inboxes) == len(names)
 		if excluded > 0 {
 			inputs.Reason = fmt.Sprintf("agent mail inbox summary scoped to %d of %d registered agents", len(names), len(names)+excluded)
@@ -535,15 +546,17 @@ func (a *WorkCoordinationAdapter) collectCoordination(ctx context.Context, now t
 // routinely blew the shared collection deadline (#285).
 const statusInboxFetchConcurrency = 8
 
-// statusInboxFetchLimit is how many of an inbox's newest messages the sweep
-// reads when mail_backlog_threshold needs no more.
+// statusInboxFetchLimit is how many of an inbox's newest messages, in any
+// read state, the sweep reads for the mail summary.
 const statusInboxFetchLimit = 25
 
-// inboxFetchLimit is how many of an inbox's newest messages the sweep reads
-// for mail_backlog_threshold. Agent Mail's fetch_inbox reports no unread
-// total, so an inbox's unread count is the unread among the messages read:
-// a window narrower than the threshold could never reach it, and a threshold
-// above 25 never fired. It is never less than statusInboxFetchLimit.
+// inboxFetchLimit is how many unread messages the sweep reads to count an
+// inbox's unread mail for mail_backlog_threshold. Agent Mail's fetch_inbox
+// reports no unread total, so the count is the length of an unread_only page
+// (agentmail FetchInboxPage, which filters locally on servers without
+// unread_only): exact when the page is not full, and a lower bound of at
+// least the threshold when it is. A window narrower than the threshold could
+// never reach it. It is never less than statusInboxFetchLimit.
 func inboxFetchLimit(mailBacklogThreshold int) int {
 	if mailBacklogThreshold > statusInboxFetchLimit && mailBacklogThreshold != mailBacklogDisabled {
 		return mailBacklogThreshold
@@ -552,13 +565,21 @@ func inboxFetchLimit(mailBacklogThreshold int) int {
 }
 
 // fetchInboxes reads the given agents' inboxes with bounded concurrency,
-// stopping as soon as ctx expires. It returns whatever completed plus whether
-// the sweep was cut short; per-inbox errors are skipped as before. No fetch
-// outlives the call: the worker pool drains before returning.
-func (a *WorkCoordinationAdapter) fetchInboxes(ctx context.Context, client *agentmail.Client, names []string) (map[string][]agentmail.InboxMessage, bool) {
-	inboxes := make(map[string][]agentmail.InboxMessage, len(names))
+// stopping as soon as ctx expires. It returns whatever completed, the agents
+// whose unread count is a lower bound, and whether the sweep was cut short;
+// per-inbox errors are skipped as before. No fetch outlives the call: the
+// worker pool drains before returning.
+//
+// Each inbox is its statusInboxFetchLimit newest messages. When those fill
+// the page, older unread mail may exist, so an unread_only page of
+// inboxFetchLimit messages is read too and merged in (summarizeMail counts
+// each message once). The unread count is then exact unless that page is
+// truncated or cannot be read: those agents are in lowerBound.
+func (a *WorkCoordinationAdapter) fetchInboxes(ctx context.Context, client *agentmail.Client, names []string) (inboxes map[string][]agentmail.InboxMessage, lowerBound map[string]bool, cutShort bool) {
+	inboxes = make(map[string][]agentmail.InboxMessage, len(names))
+	lowerBound = make(map[string]bool)
 	if len(names) == 0 {
-		return inboxes, false
+		return inboxes, lowerBound, false
 	}
 
 	var (
@@ -572,7 +593,7 @@ func (a *WorkCoordinationAdapter) fetchInboxes(ctx context.Context, client *agen
 	if workers > len(names) {
 		workers = len(names)
 	}
-	limit := inboxFetchLimit(a.config.MailBacklogThreshold)
+	unreadLimit := inboxFetchLimit(a.config.MailBacklogThreshold)
 	for range workers {
 		wg.Add(1)
 		go func() {
@@ -585,7 +606,7 @@ func (a *WorkCoordinationAdapter) fetchInboxes(ctx context.Context, client *agen
 				inbox, err := client.FetchInbox(ctx, agentmail.FetchInboxOptions{
 					ProjectKey:    a.config.ProjectDir,
 					AgentName:     name,
-					Limit:         limit,
+					Limit:         statusInboxFetchLimit,
 					IncludeBodies: true,
 				})
 				if err != nil {
@@ -594,8 +615,29 @@ func (a *WorkCoordinationAdapter) fetchInboxes(ctx context.Context, client *agen
 					}
 					continue
 				}
+				partial := false
+				if len(inbox) >= statusInboxFetchLimit {
+					unread, err := client.FetchInboxPage(ctx, agentmail.FetchInboxOptions{
+						ProjectKey: a.config.ProjectDir,
+						AgentName:  name,
+						UnreadOnly: true,
+						Limit:      unreadLimit,
+					})
+					if err != nil {
+						if ctx.Err() != nil {
+							timedOut.Store(true)
+						}
+						partial = true
+					} else {
+						inbox = append(inbox, unread.Messages...)
+						partial = unread.Truncated
+					}
+				}
 				mu.Lock()
 				inboxes[name] = inbox
+				if partial {
+					lowerBound[name] = true
+				}
 				mu.Unlock()
 			}
 		}()
@@ -607,7 +649,7 @@ func (a *WorkCoordinationAdapter) fetchInboxes(ctx context.Context, client *agen
 	close(work)
 	wg.Wait()
 
-	return inboxes, timedOut.Load()
+	return inboxes, lowerBound, timedOut.Load()
 }
 
 func (a *WorkCoordinationAdapter) mailClient() *agentmail.Client {
@@ -734,9 +776,21 @@ func NormalizeCoordination(inputs CoordinationInputs) *CoordinationSection {
 		mailBacklogThreshold = defaultMailBacklogThreshold
 	}
 
+	var backlogUnknown []string
 	if inputs.MailComplete || len(inputs.InboxByAgent) > 0 {
-		section.Mail, section.Threads = summarizeMail(inputs.InboxByAgent, now, threadStaleAfter)
+		section.Mail, section.Threads = summarizeMail(inputs.InboxByAgent, inputs.UnreadLowerBound, now, threadStaleAfter)
 		section.Available = true
+		// A lower bound below the threshold cannot rule a backlog out, so
+		// the sweep cannot prove an earlier backlog cleared.
+		for agent, stats := range section.Mail.ByAgent {
+			if stats.UnreadLowerBound && stats.Unread < mailBacklogThreshold && mailBacklogThreshold != mailBacklogDisabled {
+				backlogUnknown = append(backlogUnknown, agent)
+			}
+		}
+		sort.Strings(backlogUnknown)
+		if len(backlogUnknown) > 0 {
+			section.MailComplete = false
+		}
 	}
 
 	reservationConflicts := inputs.ReservationConflicts
@@ -758,16 +812,22 @@ func NormalizeCoordination(inputs CoordinationInputs) *CoordinationSection {
 		section.Available = true
 	}
 
+	reason := inputs.Reason
+	if len(backlogUnknown) > 0 {
+		reason = strings.TrimPrefix(reason+"; ", "; ") + fmt.Sprintf(
+			"unread mail of %s could not all be read: the count is a lower bound below mail_backlog_threshold = %d, so a backlog is not ruled out",
+			strings.Join(backlogUnknown, ", "), mailBacklogThreshold)
+	}
 	if !section.Available {
-		section.Reason = firstNonEmpty(inputs.Reason, "coordination data unavailable")
-	} else if inputs.Reason != "" {
-		section.Reason = inputs.Reason
+		section.Reason = firstNonEmpty(reason, "coordination data unavailable")
+	} else if reason != "" {
+		section.Reason = reason
 	}
 
 	return section
 }
 
-func summarizeMail(inboxByAgent map[string][]agentmail.InboxMessage, now time.Time, threadStaleAfter time.Duration) (*MailSummary, *ThreadsSummary) {
+func summarizeMail(inboxByAgent map[string][]agentmail.InboxMessage, unreadLowerBound map[string]bool, now time.Time, threadStaleAfter time.Duration) (*MailSummary, *ThreadsSummary) {
 	mail := &MailSummary{
 		ByAgent: make(map[string]AgentMailStats),
 	}
@@ -780,7 +840,8 @@ func summarizeMail(inboxByAgent map[string][]agentmail.InboxMessage, now time.Ti
 	threadsByKey := make(map[string]*threadActivity)
 
 	for agentName, inbox := range inboxByAgent {
-		stats := AgentMailStats{}
+		stats := AgentMailStats{UnreadLowerBound: unreadLowerBound[agentName]}
+		mail.UnreadLowerBound = mail.UnreadLowerBound || stats.UnreadLowerBound
 		seenMessageIDs := make(map[int]struct{}, len(inbox))
 		var latestAt time.Time
 		for _, msg := range inbox {

@@ -112,12 +112,24 @@ func locksTextEqual(a, b string) bool {
 	return strings.Compare(a, b) == 0
 }
 
-// Test the path-matching helper that decides whether a configured
-// reservation pattern (which may include `/` directory prefixes or
-// `*`/`**` glob meta) covers a queried path. The wrapper-facing
-// contract from ntm#127 depends on this function being precise:
-// false positives would tell wrappers a path is held when it isn't,
-// false negatives would let wrappers proceed when they shouldn't.
+// locksCheckBlockedBy reports whether `ntm locks check` on path, for an
+// agent other than the holder, is decided by one live exclusive reservation
+// of pattern held by OtherAgent.
+func locksCheckBlockedBy(pattern, path, projectKey string) bool {
+	now := time.Date(2026, 5, 12, 12, 0, 0, 0, time.UTC)
+	reservations := []agentmail.FileReservation{{ID: 7, PathPattern: pattern, AgentName: "OtherAgent",
+		Exclusive: true, ExpiresTS: agentmail.FlexTime{Time: now.Add(time.Hour)}}}
+	holder := selectLocksCheckHolder(reservations, "BlueLake", path, projectKey, now)
+	return holder != nil && holder.ID == 7
+}
+
+// Whether a configured reservation pattern (which may include `/`
+// directory prefixes or `*`/`**` glob meta) covers a queried path decides
+// `ntm locks check`. The wrapper-facing contract from ntm#127 depends on
+// it being precise: false positives would tell wrappers a path is held
+// when it isn't, false negatives would let wrappers proceed when they
+// shouldn't. The cases run through selectLocksCheckHolder, the check's own
+// decision, since the matcher is agentmail.ReservationCoversPath.
 func TestLocksCheckPathMatches_ExactAndPrefixAndGlobs(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
@@ -172,9 +184,9 @@ func TestLocksCheckPathMatches_ExactAndPrefixAndGlobs(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := locksCheckPathMatches(tc.path, tc.pattern)
+			got := locksCheckBlockedBy(tc.pattern, tc.path, "")
 			if got != tc.want {
-				t.Fatalf("locksCheckPathMatches(%q, %q) = %v, want %v",
+				t.Fatalf("locks check of %q under reservation %q: blocked = %v, want %v",
 					tc.path, tc.pattern, got, tc.want)
 			}
 		})
@@ -259,18 +271,47 @@ func TestLocksComparableReservationPath_ProjectRelativeMatching(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			gotPath := locksComparableReservationPath(tc.path, projectKey)
-			gotPattern := locksComparableReservationPath(tc.pattern, projectKey)
+			gotPath := agentmail.ReservationPathKey(tc.path, projectKey)
+			gotPattern := agentmail.ReservationPathKey(tc.pattern, projectKey)
 			if gotPath != tc.wantPath {
 				t.Fatalf("comparable path = %q, want %q", gotPath, tc.wantPath)
 			}
 			if gotPattern != tc.wantPattern {
 				t.Fatalf("comparable pattern = %q, want %q", gotPattern, tc.wantPattern)
 			}
-			if got := locksCheckPathMatches(gotPath, gotPattern); got != tc.wantMatch {
-				t.Fatalf("locksCheckPathMatches(%q, %q) = %v, want %v", gotPath, gotPattern, got, tc.wantMatch)
+			if got := locksCheckBlockedBy(tc.pattern, tc.path, projectKey); got != tc.wantMatch {
+				t.Fatalf("locks check of %q under reservation %q: blocked = %v, want %v", tc.path, tc.pattern, got, tc.wantMatch)
 			}
 		})
+	}
+}
+
+// bd-53mbl: `ntm locks check` kept its own matcher and liveness rule. It
+// read a reservation with no expiry as expired, so a legacy listing that
+// omits expires_ts reported a held path as free, while the pre-commit guard
+// blocked the same commit (agentmail TestCheckStagedReservationsCovers-
+// ProjectSpellings pins the guard on the same spellings).
+func TestSelectLocksCheckHolderAgreesWithTheGuard(t *testing.T) {
+	t.Parallel()
+	const project = "/data/projects/ntm"
+	now := time.Date(2026, 5, 12, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name, pattern, path string
+		expires             agentmail.FlexTime
+		want                bool
+	}{
+		{"no expiry is active", "internal/cli/locks.go", "internal/cli/locks.go", agentmail.FlexTime{}, true},
+		{"expired", "internal/cli/locks.go", "internal/cli/locks.go", agentmail.FlexTime{Time: now.Add(-time.Second)}, false},
+		{"absolute inside the project", project + "/internal/cli/locks.go", "internal/cli/locks.go", agentmail.FlexTime{Time: now.Add(time.Hour)}, true},
+		{"dot-slash glob", "./internal/cli/*.go", "internal/cli/locks.go", agentmail.FlexTime{Time: now.Add(time.Hour)}, true},
+		{"project root", project, "internal/cli/locks.go", agentmail.FlexTime{Time: now.Add(time.Hour)}, true},
+		{"whitespace-padded reservation", " internal/cli/locks.go ", "internal/cli/locks.go", agentmail.FlexTime{Time: now.Add(time.Hour)}, true},
+		{"unqualified glob below the root", "*.go", "internal/cli/locks.go", agentmail.FlexTime{Time: now.Add(time.Hour)}, false},
+	} {
+		reservations := []agentmail.FileReservation{{ID: 3, PathPattern: tc.pattern, AgentName: "OtherAgent", Exclusive: true, ExpiresTS: tc.expires}}
+		if locked := selectLocksCheckHolder(reservations, "BlueLake", tc.path, project, now) != nil; locked != tc.want {
+			t.Errorf("%s: reservation %q on %q: locks check blocked=%v, want %v", tc.name, tc.pattern, tc.path, locked, tc.want)
+		}
 	}
 }
 
@@ -339,12 +380,6 @@ func TestSelectLocksCheckHolder_IgnoresInactiveReservations(t *testing.T) {
 	releasedAt := agentmail.FlexTime{Time: now.Add(-30 * time.Second)}
 	reservations := []agentmail.FileReservation{
 		{
-			ID:          1,
-			PathPattern: "internal/**",
-			AgentName:   "MissingExpiry",
-			Exclusive:   true,
-		},
-		{
 			ID:          2,
 			PathPattern: "internal/**",
 			AgentName:   "Expired",
@@ -364,6 +399,20 @@ func TestSelectLocksCheckHolder_IgnoresInactiveReservations(t *testing.T) {
 	holder := selectLocksCheckHolder(reservations, "BlueLake", "internal/cli/locks.go", "/data/projects/ntm", now)
 	if holder != nil {
 		t.Fatalf("inactive reservations must not decide locks check state; got holder %+v", *holder)
+	}
+
+	// A reservation with no expiry is not inactive: missing expiry evidence
+	// never clears an exclusive lease (bd-53mbl), as in the pre-commit guard.
+	// It decides the check even behind the inactive ones.
+	reservations = append(reservations, agentmail.FileReservation{
+		ID:          1,
+		PathPattern: "internal/**",
+		AgentName:   "MissingExpiry",
+		Exclusive:   true,
+	})
+	holder = selectLocksCheckHolder(reservations, "BlueLake", "internal/cli/locks.go", "/data/projects/ntm", now)
+	if holder == nil || holder.AgentName != "MissingExpiry" {
+		t.Fatalf("a reservation with no expiry must still block; got holder %+v", holder)
 	}
 }
 

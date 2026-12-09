@@ -11,9 +11,9 @@ package cli
 // working pane.
 //
 // Reuse notes:
-//   - Reservation glob matching reuses the `ntm locks check` matcher
-//     (locksCheckPathMatches / locksComparableReservationPath in locks.go),
-//     which mirrors the reservation API's own pattern semantics.
+//   - Reservation matching is the one every reservation surface uses
+//     (agentmail.ReservationCoversPath and FileReservation.ActiveAt), which
+//     follows Agent Mail's own pattern semantics.
 //   - Holder identity -> live pane mapping uses the session agent registry
 //     (agentmail.LoadBestSessionAgentRegistry + resolvePaneAgentName), the
 //     same lookup family the relaunch identity hook restores.
@@ -121,7 +121,7 @@ func bugsFindingFingerprint(f scanner.Finding) string {
 }
 
 // bugsComparableFindingPath maps a finding's file (absolute, or relative to
-// scanPath) to the project-relative comparable form the locks matcher uses.
+// scanPath) to the project-relative form reservations are compared in.
 func bugsComparableFindingPath(file, scanPath, projectKey string) string {
 	file = strings.TrimSpace(file)
 	if file == "" {
@@ -130,7 +130,7 @@ func bugsComparableFindingPath(file, scanPath, projectKey string) string {
 	if !filepath.IsAbs(file) && scanPath != "" {
 		file = filepath.Join(scanPath, file)
 	}
-	return locksComparableReservationPath(file, projectKey)
+	return agentmail.ReservationPathKey(file, projectKey)
 }
 
 // bugsWatchTick is the machine-readable per-tick summary.
@@ -280,11 +280,10 @@ func bugsReservationHolder(reservations []agentmail.FileReservation, comparableP
 	var exclusive, shared *agentmail.FileReservation
 	for i := range reservations {
 		r := &reservations[i]
-		if !locksReservationActiveAt(*r, now) {
+		if !r.ActiveAt(now) {
 			continue
 		}
-		pattern := locksComparableReservationPath(r.PathPattern, projectKey)
-		if !locksCheckPathMatches(comparablePath, pattern) {
+		if !agentmail.ReservationCoversPath(r.PathPattern, comparablePath, projectKey) {
 			continue
 		}
 		if r.Exclusive {

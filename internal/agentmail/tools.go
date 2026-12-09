@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	pathpkg "path"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -353,9 +354,111 @@ func (c *Client) ReplyMessage(ctx context.Context, opts ReplyMessageOptions) (*M
 	return &msg, nil
 }
 
+// InboxScanLimit is the most messages one fetch_inbox call or inbox resource
+// read returns: both Agent Mail servers clamp limit to 1000 (Rust
+// tools/src/messaging.rs fetch_inbox; Python app.py _validate_limit, shared
+// by the fetch_inbox tool and resource://inbox).
+const InboxScanLimit = 1000
+
+// defaultInboxLimit is both servers' page size when no limit is sent.
+const defaultInboxLimit = 20
+
+// inboxAckOverdueAfter is the age at which ack_overdue_only counts an
+// unacknowledged ack-required message (Rust tools/src/messaging.rs
+// FETCH_INBOX_ACK_OVERDUE_THRESHOLD_US).
+const inboxAckOverdueAfter = 30 * time.Minute
+
 // FetchInbox inspects messages. Read receipts are written by MarkMessageRead
 // or AcknowledgeMessage, never as a side effect of polling a pane or dashboard.
+// It returns FetchInboxPage's messages, except that a read-state filtered page
+// that cannot be shown complete and is not full is an error: a caller that
+// reads only a full page as possibly incomplete would take it as all the
+// matching mail.
 func (c *Client) FetchInbox(ctx context.Context, opts FetchInboxOptions) ([]InboxMessage, error) {
+	page, err := c.FetchInboxPage(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	if page.ScanCapReached && len(page.Messages) < inboxPageLimit(opts) {
+		return nil, fmt.Errorf("fetch_inbox: the server cannot filter by read state, and the newest %d messages held only %d matches; older matching mail was not read", page.Scanned, len(page.Messages))
+	}
+	return page.Messages, nil
+}
+
+// inboxPageLimit is the page size a fetch with opts asks the server for.
+func inboxPageLimit(opts FetchInboxOptions) int {
+	if opts.Limit <= 0 {
+		return defaultInboxLimit
+	}
+	return min(opts.Limit, InboxScanLimit)
+}
+
+// FetchInboxPage reads one page of an agent's inbox and reports whether more
+// messages may match opts than it holds.
+//
+// A server without UnreadOnly or AckOverdueOnly (see FetchInboxOptions)
+// answers with the newest messages in any read state, which fill a page with
+// mail the agent already handled. Then the client applies the filters to that
+// page, and when it is full without enough matches reads the newest
+// InboxScanLimit messages, keeping the other options, and filters those. Only
+// a scan that reads InboxScanLimit messages without reaching the end of the
+// inbox leaves the result short of proof (ScanCapReached). A server that does
+// not report acknowledgements (the Python inbox resource) leaves every
+// ack-required message pending.
+func (c *Client) FetchInboxPage(ctx context.Context, opts FetchInboxOptions) (*InboxPage, error) {
+	limit := inboxPageLimit(opts)
+	rows, serverFiltered, err := c.fetchInboxRows(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	if serverFiltered || (!opts.UnreadOnly && !opts.AckOverdueOnly) {
+		return &InboxPage{Messages: rows, Truncated: len(rows) >= limit}, nil
+	}
+	now := time.Now()
+	read := limit
+	matches := inboxReadStateMatches(rows, opts, now)
+	if len(matches) < limit && len(rows) >= read && read < InboxScanLimit {
+		scan := opts
+		scan.UnreadOnly, scan.AckOverdueOnly, scan.Limit = false, false, InboxScanLimit
+		if rows, _, err = c.fetchInboxRows(ctx, scan); err != nil {
+			return nil, err
+		}
+		read = InboxScanLimit
+		matches = inboxReadStateMatches(rows, opts, now)
+	}
+	page := &InboxPage{Messages: matches, LocallyFiltered: true, Scanned: len(rows)}
+	switch {
+	case len(matches) >= limit:
+		page.Messages, page.Truncated = matches[:limit], true
+	case len(rows) >= read:
+		page.Truncated, page.ScanCapReached = true, true
+	}
+	return page, nil
+}
+
+// inboxReadStateMatches applies the UnreadOnly and AckOverdueOnly filters to
+// rows a server returned without them, as the Rust server applies them: both
+// must hold. A message with no creation time is not shown to be younger than
+// the overdue age, so it stays.
+func inboxReadStateMatches(rows []InboxMessage, opts FetchInboxOptions, now time.Time) []InboxMessage {
+	matches := make([]InboxMessage, 0, len(rows))
+	for _, msg := range rows {
+		if opts.UnreadOnly && msg.ReadAt != nil && !msg.ReadAt.Time.IsZero() {
+			continue
+		}
+		if opts.AckOverdueOnly && (!msg.PendingAck() ||
+			(!msg.CreatedTS.Time.IsZero() && now.Sub(msg.CreatedTS.Time) <= inboxAckOverdueAfter)) {
+			continue
+		}
+		matches = append(matches, msg)
+	}
+	return matches
+}
+
+// fetchInboxRows reads one page of rows. serverFiltered reports whether the
+// server applied the read-state filters opts asks for; without them the rows
+// are the unfiltered page, a superset.
+func (c *Client) fetchInboxRows(ctx context.Context, opts FetchInboxOptions) ([]InboxMessage, bool, error) {
 	args := map[string]interface{}{
 		"project_key": opts.ProjectKey,
 		"agent_name":  opts.AgentName,
@@ -381,33 +484,36 @@ func (c *Client) FetchInbox(ctx context.Context, opts FetchInboxOptions) ([]Inbo
 	}
 
 	c.attachRegistrationToken(args)
+	serverFiltered := true
 	result, err := c.callTool(ctx, "fetch_inbox", args)
 	for _, filter := range []string{"unread_only", "ack_overdue_only"} {
 		if _, sent := args[filter]; sent && err != nil && toolArgumentUnsupported(err, filter) {
 			// A server without the read-state filters answers the
-			// unfiltered page, a superset; see FetchInboxOptions.
+			// unfiltered page, a superset; see FetchInboxPage.
 			delete(args, "unread_only")
 			delete(args, "ack_overdue_only")
+			serverFiltered = false
 			result, err = c.callTool(ctx, "fetch_inbox", args)
 			break
 		}
 	}
 	if err != nil && toolArgumentUnsupported(err, "mark_read") {
 		// The Python server rejects the Rust peek option. Its inbox resource
-		// preserves read state and leaves notification signals in place.
+		// preserves read state and leaves notification signals in place, but
+		// has no read-state filters.
 		inbox, err := c.readInboxResource(ctx, opts)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
-		return inbox.Messages, nil
+		return inbox.Messages, false, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	trimmed := bytes.TrimSpace(result)
 	if bytes.Equal(trimmed, []byte("null")) {
-		return nil, NewAPIError("fetch_inbox", 0, fmt.Errorf("unexpected null response"))
+		return nil, false, NewAPIError("fetch_inbox", 0, fmt.Errorf("unexpected null response"))
 	}
 
 	var wrapper struct {
@@ -416,21 +522,21 @@ func (c *Client) FetchInbox(ctx context.Context, opts FetchInboxOptions) ([]Inbo
 	if err := json.Unmarshal(result, &wrapper); err == nil && len(bytes.TrimSpace(wrapper.Result)) > 0 {
 		rawMessages := bytes.TrimSpace(wrapper.Result)
 		if bytes.Equal(rawMessages, []byte("null")) {
-			return nil, NewAPIError("fetch_inbox", 0, fmt.Errorf("unexpected null result field"))
+			return nil, false, NewAPIError("fetch_inbox", 0, fmt.Errorf("unexpected null result field"))
 		}
 
 		var messages []InboxMessage
 		if err := json.Unmarshal(rawMessages, &messages); err != nil {
-			return nil, NewAPIError("fetch_inbox", 0, fmt.Errorf("parsing result field: %w", err))
+			return nil, false, NewAPIError("fetch_inbox", 0, fmt.Errorf("parsing result field: %w", err))
 		}
-		return messages, nil
+		return messages, serverFiltered, nil
 	}
 
 	var messages []InboxMessage
 	if err := json.Unmarshal(result, &messages); err != nil {
-		return nil, NewAPIError("fetch_inbox", 0, fmt.Errorf("unexpected response shape: %w", err))
+		return nil, false, NewAPIError("fetch_inbox", 0, fmt.Errorf("unexpected response shape: %w", err))
 	}
-	return messages, nil
+	return messages, serverFiltered, nil
 }
 
 type inboxResource struct {
@@ -1402,7 +1508,7 @@ func (c *Client) CheckConflicts(ctx context.Context, projectKey string, paths []
 
 		matched := make([]FileReservation, 0, len(reservations))
 		for _, reservation := range reservations {
-			if !reservationActiveAt(reservation, now) {
+			if !reservation.ActiveAt(now) {
 				continue
 			}
 			if reservationPatternsOverlap(target, reservation.PathPattern) {
@@ -1448,18 +1554,6 @@ func (c *Client) CheckConflicts(ctx context.Context, projectKey string, paths []
 	return conflicts, nil
 }
 
-func reservationActiveAt(reservation FileReservation, now time.Time) bool {
-	if reservation.ReleasedTS != nil {
-		return false
-	}
-	// Missing expiry evidence cannot clear an exclusive lease. This also
-	// protects legacy listing responses, which may omit expires_ts.
-	if reservation.ExpiresTS.Time.IsZero() {
-		return true
-	}
-	return !now.After(reservation.ExpiresTS.Time)
-}
-
 func reservationsConflict(a, b FileReservation) bool {
 	if a.AgentName == b.AgentName {
 		return false
@@ -1474,37 +1568,78 @@ func reservationPatternsOverlap(a, b string) bool {
 	return reservationpath.MayOverlap(a, b)
 }
 
-func matchesReservationPattern(path, pattern string) bool {
-	return reservationpath.Matches(pattern, path)
-}
-
-// ReservationCoversPath reports whether a reservation pattern covers a file
-// of the project projectKey. Agents write reservations, and tools such as git
-// report files, in several spellings of one path: project-relative,
-// "./"-prefixed, with redundant separators, or absolute inside the project.
-// Both sides are reduced to their cleaned project-relative form and compared
-// with the matcher the pre-commit guard uses; a pattern naming the project
-// root covers every file in it. Whitespace is kept, as in the guard.
+// ReservationCoversPath reports whether a reservation pattern covers a path
+// of the project projectKey. It is the one matcher of every surface that
+// asks who holds a path: `ntm locks check`, the pre-commit guard
+// (CheckStagedReservations), robot-diff, robot routing and `ntm bugs watch`.
+// It follows what Agent Mail enforces when it grants conflicting
+// reservations (mcp_agent_mail_rust: core/src/pattern_overlap.rs,
+// tools/src/reservations.rs relativize_path, guard/src/lib.rs
+// check_path_conflicts):
+//
+//   - Spelling. Surrounding whitespace is not part of a pattern or a path:
+//     Agent Mail trims patterns when it grants and compares them, so a
+//     reservation asked for "a.go " is stored as "a.go" and must still cover
+//     the file "a.go ". Both sides are cleaned ("./x", "x//y", "x/../y"),
+//     and an absolute path inside projectKey is made project-relative.
+//   - A pattern naming the project root covers every path in the project.
+//   - Globs are reservationpath's: case-sensitive *, ?, [...] and \ escapes,
+//     where only ** crosses directories. A glob without '/'
+//     (such as "*.go") names entries of the project root only, as Agent Mail
+//     compiles globs with literal_separator; "**" alone covers everything.
+//   - A literal pattern covers its path and everything under it. Any pattern
+//     also covers the path its text names literally, and that path's
+//     subtree, as the guard does for file names with glob characters such as
+//     app/[slug]/page.tsx.
+//   - A path naming a directory that contains the pattern (the project root,
+//     or "src" for "src/main.go" or "src/**") is covered: changing it
+//     changes reserved files.
+//
+// Whether the reservation is still live is FileReservation.ActiveAt.
 func ReservationCoversPath(pattern, file, projectKey string) bool {
-	pattern = projectRelativeReservationPath(pattern, projectKey)
-	file = projectRelativeReservationPath(file, projectKey)
-	if pattern == "." {
-		return file != "" && !pathpkg.IsAbs(file) && file != ".." && !strings.HasPrefix(file, "../")
+	pattern = ReservationPathKey(pattern, projectKey)
+	file = ReservationPathKey(file, projectKey)
+	if pattern == "" || file == "" {
+		return false
 	}
-	return matchesReservationPattern(file, pattern)
+	if pattern == "." {
+		return projectRelativeKey(file)
+	}
+	if file == "." {
+		return projectRelativeKey(pattern)
+	}
+	if file == pattern || strings.HasPrefix(file, pattern+"/") || strings.HasPrefix(pattern, file+"/") {
+		return true
+	}
+	if !strings.Contains(pattern, "/") {
+		// reservationpath applies a glob without '/' to basenames at any
+		// depth. A leading separator on both sides anchors it at the root.
+		return reservationpath.Matches("/"+pattern, "/"+file)
+	}
+	return reservationpath.Matches(pattern, file)
 }
 
-// projectRelativeReservationPath cleans a reservation pattern or file path
-// and maps an absolute one inside projectKey to its project-relative form.
-func projectRelativeReservationPath(value, projectKey string) string {
+// projectRelativeKey reports whether a ReservationPathKey names a path inside
+// its project.
+func projectRelativeKey(key string) bool {
+	return !pathpkg.IsAbs(key) && key != ".." && !strings.HasPrefix(key, "../")
+}
+
+// ReservationPathKey is the spelling ReservationCoversPath compares: value
+// without surrounding whitespace, cleaned, and project-relative when it is
+// absolute inside projectKey ("." for the project root itself). Spellings of
+// one reservation pattern or path share one key.
+func ReservationPathKey(value, projectKey string) string {
+	value = strings.TrimSpace(value)
 	if value == "" {
 		return ""
 	}
-	value = pathpkg.Clean(value)
+	value = pathpkg.Clean(filepath.ToSlash(value))
+	projectKey = strings.TrimSpace(projectKey)
 	if projectKey == "" || !pathpkg.IsAbs(value) {
 		return value
 	}
-	root := pathpkg.Clean(projectKey)
+	root := pathpkg.Clean(filepath.ToSlash(projectKey))
 	if value == root {
 		return "."
 	}

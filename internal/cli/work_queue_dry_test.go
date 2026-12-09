@@ -5,6 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -662,13 +666,22 @@ func stubQueueDryAgentMail(t *testing.T, fetchInbox func(agentmail.FetchInboxOpt
 	queueDryAgentMailHealthCheck = func(context.Context, *agentmail.Client) (*agentmail.HealthStatus, error) {
 		return nil, errors.New("health_check: stubbed out")
 	}
-	commitReadyFetchInbox = func(_ context.Context, _ *agentmail.Client, opts agentmail.FetchInboxOptions) ([]agentmail.InboxMessage, error) {
+	commitReadyFetchInbox = func(_ context.Context, _ *agentmail.Client, opts agentmail.FetchInboxOptions) (*agentmail.InboxPage, error) {
 		if fetchInbox == nil {
 			t.Errorf("inbox fetched for %q, but this test runs without an Agent Mail identity", opts.AgentName)
-			return nil, nil
+			return &agentmail.InboxPage{}, nil
 		}
-		return fetchInbox(opts)
+		return serverFilteredInboxPage(fetchInbox(opts))
 	}
+}
+
+// serverFilteredInboxPage is the page a server applying every fetch_inbox
+// filter answers with messages: truncated when it holds the requested limit.
+func serverFilteredInboxPage(messages []agentmail.InboxMessage, err error) (*agentmail.InboxPage, error) {
+	if err != nil {
+		return nil, err
+	}
+	return &agentmail.InboxPage{Messages: messages, Truncated: len(messages) >= commitReadyInboxLimit}, nil
 }
 
 // `ntm work queue-dry` discarded the errors from reading git and the inbox,
@@ -1341,11 +1354,11 @@ func TestWorkQueueDryStandDownReadsWorktreeMailAndOwnership(t *testing.T) {
 	queueDryFetchActiveReservations = func(context.Context, *agentmail.Client, string, string, bool) ([]agentmail.FileReservation, error) {
 		return nil, nil
 	}
-	commitReadyFetchInbox = func(_ context.Context, _ *agentmail.Client, opts agentmail.FetchInboxOptions) ([]agentmail.InboxMessage, error) {
+	commitReadyFetchInbox = func(_ context.Context, _ *agentmail.Client, opts agentmail.FetchInboxOptions) (*agentmail.InboxPage, error) {
 		if opts.AgentName != agent {
 			t.Errorf("inbox fetched for %q, want the --agent identity %q", opts.AgentName, agent)
 		}
-		return inbox, nil
+		return serverFilteredInboxPage(inbox, nil)
 	}
 	t.Chdir(projectDir)
 
@@ -1635,7 +1648,7 @@ func TestCollectCommitReadyMailUnavailableBlocksMutation(t *testing.T) {
 	queueDryNewAgentMailClient = func(string) *agentmail.Client {
 		return agentmail.NewClient(agentmail.WithBaseURL("http://127.0.0.1:1/"))
 	}
-	commitReadyFetchInbox = func(ctx context.Context, client *agentmail.Client, opts agentmail.FetchInboxOptions) ([]agentmail.InboxMessage, error) {
+	commitReadyFetchInbox = func(ctx context.Context, client *agentmail.Client, opts agentmail.FetchInboxOptions) (*agentmail.InboxPage, error) {
 		if _, ok := ctx.Deadline(); !ok {
 			t.Fatal("inbox lookup should have a deadline")
 		}
@@ -1733,6 +1746,158 @@ func TestCommitReadyTextShowsATruncatedInboxFetch(t *testing.T) {
 	}
 	if report.SafeToCommit || !commitReadyHasFindingCode(report.Findings, "inbox_truncated") {
 		t.Fatalf("a full page of unread urgent mail did not block the commit: safe=%v findings %+v", report.SafeToCommit, report.Findings)
+	}
+}
+
+// pythonAgentMailInboxServer stands in for the Python Agent Mail server
+// (mcp_agent_mail app.py): fetch_inbox rejects the mark_read peek option, and
+// resource://inbox/{agent} answers the newest messages (urgent_only, since_ts,
+// limit clamped to 1000) in any read state, with read_at but no
+// acknowledgement field.
+func pythonAgentMailInboxServer(t *testing.T, inbox []map[string]any) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     any    `json:"id"`
+			Method string `json:"method"`
+			Params struct {
+				Name string `json:"name"`
+				URI  string `json:"uri"`
+			} `json:"params"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		respond := func(result any) {
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
+		}
+		switch {
+		case req.Method == "tools/call" && req.Params.Name == "fetch_inbox":
+			respond(map[string]any{"isError": true, "content": []map[string]string{{"type": "text", "text": "mark_read: Unexpected keyword argument"}}})
+		case req.Method == "resources/read" && strings.HasPrefix(req.Params.URI, "resource://inbox/"):
+			u, err := url.Parse(req.Params.URI)
+			if err != nil {
+				t.Errorf("resource URI %q: %v", req.Params.URI, err)
+				return
+			}
+			q := u.Query()
+			limit, _ := strconv.Atoi(q.Get("limit"))
+			limit = min(max(limit, 1), 1000)
+			since, _ := time.Parse(time.RFC3339, q.Get("since_ts"))
+			messages := []map[string]any{}
+			for _, msg := range inbox {
+				created, _ := time.Parse(time.RFC3339, msg["created_ts"].(string))
+				if (q.Get("urgent_only") == "true" && msg["importance"] != "urgent" && msg["importance"] != "high") ||
+					(!since.IsZero() && !created.After(since)) {
+					continue
+				}
+				if len(messages) == limit {
+					break
+				}
+				messages = append(messages, msg)
+			}
+			text, _ := json.Marshal(map[string]any{"project": q.Get("project"), "agent": strings.TrimPrefix(u.Path, "/"), "count": len(messages), "messages": messages})
+			respond(map[string]any{"contents": []map[string]string{{"text": string(text)}}})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32601, "message": "unexpected request"}})
+		}
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+// bd-f5ht1: against the Python Agent Mail server, whose inbox resource
+// ignores unread_only and ack_overdue_only, every filtered commit-ready fetch
+// was the newest urgent page, so an agent that had read 50 urgent messages
+// was blocked as inbox_truncated for good. The client now filters further
+// back itself: handled mail no longer truncates, the unread mail behind it
+// is still found, and only the scan cap is a truncation, named as the
+// server's missing read-state filters in the evidence, advice and finding.
+func TestCommitReadyMailOnServerWithoutReadStateFilters(t *testing.T) {
+	requireQueueDryGateCommand(t, "git")
+	const agent = "TopazDeer"
+	now := time.Now().UTC()
+	inbox := func(read, unread int) []map[string]any {
+		msgs := make([]map[string]any, 0, read+unread)
+		for i := range read + unread {
+			created := now.Add(-2*time.Hour - time.Duration(i)*time.Second)
+			msg := map[string]any{"id": i + 1, "subject": "status", "from": "QuietSpire", "importance": "urgent",
+				"ack_required": false, "created_ts": created.Format(time.RFC3339), "read_at": nil}
+			if i < read {
+				msg["read_at"] = now.Format(time.RFC3339)
+			}
+			msgs = append(msgs, msg)
+		}
+		return msgs
+	}
+	var serverURL string
+	oldNewClient := queueDryNewAgentMailClient
+	t.Cleanup(func() { queueDryNewAgentMailClient = oldNewClient })
+	queueDryNewAgentMailClient = func(string) *agentmail.Client {
+		return agentmail.NewClient(agentmail.WithBaseURL(serverURL + "/"))
+	}
+	evidenceJSON := func(t *testing.T, evidence CommitReadyMailEvidence) map[string]any {
+		t.Helper()
+		raw, err := json.Marshal(evidence)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fields map[string]any
+		if err := json.Unmarshal(raw, &fields); err != nil {
+			t.Fatal(err)
+		}
+		return fields
+	}
+
+	// 60 read urgent messages ahead of 2 older unread ones.
+	serverURL = pythonAgentMailInboxServer(t, inbox(commitReadyInboxLimit+10, 2)).URL
+	_, evidence := collectCommitReadyMail("/repo", agent, now)
+	fields := evidenceJSON(t, evidence)
+	if !evidence.Available || evidence.Truncated || evidence.UnresolvedUrgentCount != 2 || evidence.CheckedCount != 2 ||
+		fields["read_state_filtered_locally"] != true || fields["read_state_scan_capped"] != nil {
+		t.Fatalf("read mail ahead of 2 unread: evidence %s, want complete, the 2 unread found, filtered locally", fields)
+	}
+
+	// 1000 read urgent messages hide an older unread one: the scan cap.
+	serverURL = pythonAgentMailInboxServer(t, inbox(agentmail.InboxScanLimit, 1)).URL
+	_, evidence = collectCommitReadyMail("/repo", agent, now)
+	fields = evidenceJSON(t, evidence)
+	if !evidence.Truncated || fmt.Sprint(fields["read_state_scan_capped"]) != "[unread ack_overdue]" ||
+		len(evidence.Diagnostics) != 2 || !strings.Contains(evidence.Diagnostics[0], "no read-state filters") {
+		t.Fatalf("scan cap: evidence %s, want both filtered fetches truncated by the server's missing read-state filters", fields)
+	}
+
+	projectDir := t.TempDir()
+	failurePath := filepath.Join(t.TempDir(), "failure.txt")
+	mustWriteFile(t, filepath.Join(projectDir, "README.md"), []byte("# commit-ready\n"))
+	for _, args := range [][]string{
+		{"init", "-q"}, {"config", "user.email", "commit-ready@example.test"}, {"config", "user.name", "Commit Ready Test"},
+		{"add", "-A"}, {"commit", "-q", "-m", "commit-ready fixture"},
+	} {
+		runQueueDryGateCommand(t, projectDir, failurePath, "git", args...)
+	}
+	oldFetchReservations := queueDryFetchActiveReservations
+	t.Cleanup(func() { queueDryFetchActiveReservations = oldFetchReservations })
+	queueDryFetchActiveReservations = func(context.Context, *agentmail.Client, string, string, bool) ([]agentmail.FileReservation, error) {
+		return nil, nil
+	}
+	report := collectCommitReadyReport(projectDir, agent, now, time.Hour)
+	var finding *commitlint.Finding
+	for i := range report.Findings {
+		if report.Findings[i].Code == "inbox_truncated" {
+			finding = &report.Findings[i]
+		}
+	}
+	if report.SafeToCommit || finding == nil || !strings.Contains(finding.Summary, "no read-state filters") ||
+		!strings.Contains(finding.Remediation, "no read-state filters") {
+		t.Fatalf("scan cap must block naming the cause: safe=%v finding %+v", report.SafeToCommit, finding)
+	}
+
+	serverURL = pythonAgentMailInboxServer(t, inbox(commitReadyInboxLimit+10, 0)).URL
+	if report := collectCommitReadyReport(projectDir, agent, now, time.Hour); !report.SafeToCommit || commitReadyHasFindingCode(report.Findings, "inbox_truncated") {
+		t.Fatalf("an agent that read its 60 urgent messages must not be blocked: safe=%v findings %+v", report.SafeToCommit, report.Findings)
 	}
 }
 

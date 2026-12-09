@@ -123,6 +123,22 @@ type FileReservation struct {
 	ReleasedTS  *FlexTime `json:"released_ts,omitempty"`
 }
 
+// ActiveAt reports whether the reservation still holds its paths at now: it
+// is not released and has not expired. A reservation with no expiry is
+// active. Legacy listings can omit expires_ts, and missing expiry evidence
+// must never clear an exclusive lease (fail closed). Every surface that asks
+// whether a reservation holds a path (locks check, the pre-commit guard,
+// robot-diff, routing, bugs watch) decides liveness here.
+func (r FileReservation) ActiveAt(now time.Time) bool {
+	if r.ReleasedTS != nil {
+		return false
+	}
+	if r.ExpiresTS.Time.IsZero() {
+		return true
+	}
+	return !now.After(r.ExpiresTS.Time)
+}
+
 // InboxMessage represents a message in an agent's inbox.
 type InboxMessage struct {
 	ID             int       `json:"id"`
@@ -359,10 +375,11 @@ type ReplyMessageOptions struct {
 // UnreadOnly and AckOverdueOnly are filters of the fetch_inbox tool, applied
 // before the limit: UnreadOnly keeps rows with no read receipt;
 // AckOverdueOnly keeps ack-required rows with no acknowledgement created more
-// than 30 minutes ago, read or not. A server without them (the Python
-// server's inbox resource, an older server that rejects the argument) answers
-// with the unfiltered page instead, a superset, so a caller must still check
-// each row's state and must read a full page as possibly incomplete.
+// than 30 minutes ago, read or not. Some servers lack them: the Python
+// server's inbox resource (its fetch_inbox tool cannot peek without clearing
+// notification signals) and older servers that reject the arguments. There
+// the client reads the newest messages itself, up to InboxScanLimit, and
+// applies the filters to them; see FetchInboxPage for what that can prove.
 // ReadLiveInbox ignores both.
 type FetchInboxOptions struct {
 	ProjectKey     string
@@ -373,6 +390,24 @@ type FetchInboxOptions struct {
 	SinceTS        *time.Time
 	Limit          int
 	IncludeBodies  bool
+}
+
+// InboxPage is one FetchInboxPage read: the messages and whether more
+// messages may match the options than the page holds.
+type InboxPage struct {
+	Messages []InboxMessage
+	// Truncated: more matching messages may exist. The page holds the
+	// limit's worth of matches, or ScanCapReached.
+	Truncated bool
+	// LocallyFiltered: the server lacks the read-state filters asked for, so
+	// the client read the newest Scanned messages and filtered them itself.
+	LocallyFiltered bool
+	Scanned         int
+	// ScanCapReached: LocallyFiltered, and the scan read InboxScanLimit
+	// messages without reaching the end of the inbox. Matching mail older
+	// than them was not read, because the server cannot filter by read state
+	// and no request returns more. Implies Truncated.
+	ScanCapReached bool
 }
 
 // FileReservationOptions contains options for reserving file paths.

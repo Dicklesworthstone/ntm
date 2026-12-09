@@ -6,8 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	pathpkg "path"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -291,12 +289,13 @@ func runLocksCheck(ctx context.Context, session, path string, pane int, taskID s
 // selectLocksCheckHolder returns the exclusive reservation that decides
 // `ntm locks check` state for a path. Shared reservations are observe-only:
 // they are useful in list/advice output, but they neither authorize writes
-// for the caller nor block other agents.
+// for the caller nor block other agents. Coverage and liveness are Agent
+// Mail's (agentmail.ReservationCoversPath, FileReservation.ActiveAt), the
+// same as the pre-commit guard's.
 func selectLocksCheckHolder(reservations []agentmail.FileReservation, agentName, path, projectKey string, now time.Time) *agentmail.FileReservation {
 	// Prefer the caller's own exclusive reservation over any other-agent's.
 	// Without this priority, the first matching reservation could report
 	// `blocked` even when the caller also has a valid exclusive match.
-	matchPath := locksComparableReservationPath(path, projectKey)
 	var ownHolder *agentmail.FileReservation
 	var otherHolder *agentmail.FileReservation
 	for i := range reservations {
@@ -304,11 +303,10 @@ func selectLocksCheckHolder(reservations []agentmail.FileReservation, agentName,
 		if !r.Exclusive {
 			continue
 		}
-		if !locksReservationActiveAt(*r, now) {
+		if !r.ActiveAt(now) {
 			continue
 		}
-		matchPattern := locksComparableReservationPath(r.PathPattern, projectKey)
-		if !locksCheckPathMatches(matchPath, matchPattern) {
+		if !agentmail.ReservationCoversPath(r.PathPattern, path, projectKey) {
 			continue
 		}
 		if agentName != "" && r.AgentName == agentName {
@@ -323,128 +321,6 @@ func selectLocksCheckHolder(reservations []agentmail.FileReservation, agentName,
 		return ownHolder
 	}
 	return otherHolder
-}
-
-func locksReservationActiveAt(reservation agentmail.FileReservation, now time.Time) bool {
-	if reservation.ReleasedTS != nil {
-		return false
-	}
-	if reservation.ExpiresTS.IsZero() {
-		return false
-	}
-	return !now.After(reservation.ExpiresTS.Time)
-}
-
-// locksCheckPathMatches reports whether `path` falls under
-// `pattern`. Two cases:
-//   - Pattern with no glob meta — exact match OR `path` starts with
-//     `pattern + "/"` (caller asking about a file inside a reserved
-//     directory).
-//   - Pattern with glob meta — match by slash-separated path
-//     segments. A single `*` stays within one segment, while `**`
-//     spans zero or more segments, mirroring the reservation patterns
-//     wrappers already use for Agent Mail file reservations.
-func locksCheckPathMatches(path, pattern string) bool {
-	path = locksNormalizeReservationPath(path)
-	pattern = locksNormalizeReservationPath(pattern)
-
-	// Empty pattern: the loop below would compute `pattern+"/"` = "/"
-	// and HasPrefix(absolute_path, "/") would falsely match every
-	// absolute path. An empty pattern is meaningless (no actual
-	// reservation would carry one) but we guard explicitly so a
-	// future data anomaly can't silently flip every check to
-	// `blocked`.
-	if pattern == "" {
-		return false
-	}
-	if path == pattern {
-		return true
-	}
-	if pattern == "." {
-		return path != "" && !pathpkg.IsAbs(path) && path != ".." && !strings.HasPrefix(path, "../")
-	}
-	if pattern == "**" {
-		return path != ""
-	}
-	if strings.ContainsAny(pattern, "*?[") {
-		return locksMatchPatternSegments(
-			locksSplitPathSegments(pattern),
-			locksSplitPathSegments(path),
-		)
-	}
-	if strings.HasSuffix(pattern, "/") && strings.HasPrefix(path, pattern) {
-		return true
-	}
-	if strings.HasPrefix(path, pattern+"/") {
-		return true
-	}
-	return false
-}
-
-func locksNormalizeReservationPath(value string) string {
-	value = strings.TrimSpace(value)
-	if value == "" {
-		return ""
-	}
-	value = filepath.ToSlash(value)
-	return pathpkg.Clean(value)
-}
-
-// locksComparableReservationPath maps absolute paths inside projectKey
-// back to the project-relative form Agent Mail reservations usually store.
-func locksComparableReservationPath(value, projectKey string) string {
-	value = locksNormalizeReservationPath(value)
-	projectKey = locksNormalizeReservationPath(projectKey)
-	if value == "" || projectKey == "" {
-		return value
-	}
-	if value == projectKey {
-		return "."
-	}
-	if strings.HasPrefix(value, projectKey+"/") {
-		return strings.TrimPrefix(value, projectKey+"/")
-	}
-	return value
-}
-
-func locksSplitPathSegments(value string) []string {
-	parts := strings.Split(value, "/")
-	segments := make([]string, 0, len(parts))
-	for _, part := range parts {
-		if part == "" {
-			continue
-		}
-		segments = append(segments, part)
-	}
-	return segments
-}
-
-func locksMatchPatternSegments(patternSegs, pathSegs []string) bool {
-	if len(patternSegs) == 0 {
-		return len(pathSegs) == 0
-	}
-
-	if patternSegs[0] == "**" {
-		for i := 0; i <= len(pathSegs); i++ {
-			if locksMatchPatternSegments(patternSegs[1:], pathSegs[i:]) {
-				return true
-			}
-		}
-		return false
-	}
-
-	if len(pathSegs) == 0 {
-		return false
-	}
-	if !locksMatchSegment(patternSegs[0], pathSegs[0]) {
-		return false
-	}
-	return locksMatchPatternSegments(patternSegs[1:], pathSegs[1:])
-}
-
-func locksMatchSegment(pattern, segment string) bool {
-	matched, err := filepath.Match(pattern, segment)
-	return err == nil && matched
 }
 
 // newLocksCheckAuditToken produces an opaque stable identifier for

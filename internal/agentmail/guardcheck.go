@@ -34,17 +34,16 @@ func (c *Client) CheckStagedReservations(ctx context.Context, projectKey, selfAg
 		return nil, err
 	}
 
-	return stagedReservationConflicts(reservations, selfAgent, paths, time.Now()), nil
+	return stagedReservationConflicts(reservations, projectKey, selfAgent, paths, time.Now()), nil
 }
 
 // stagedReservationConflicts evaluates one collected reservation snapshot.
 // Transport errors are handled by the caller, never interpreted as no locks.
-func stagedReservationConflicts(reservations []FileReservation, selfAgent string, paths []string, now time.Time) []StagedReservationConflict {
+// Reservations are matched as ReservationCoversPath documents, so absolute,
+// "./"-prefixed and project-root exclusive reservations block a commit too.
+func stagedReservationConflicts(reservations []FileReservation, projectKey, selfAgent string, paths []string, now time.Time) []StagedReservationConflict {
 	var conflicts []StagedReservationConflict
 	for _, path := range paths {
-		// No TrimSpace: filenames with leading/trailing whitespace are legal
-		// on Unix, and trimming them would silently fail-open against their
-		// exact-path reservations.
 		if path == "" {
 			continue
 		}
@@ -52,15 +51,15 @@ func stagedReservationConflicts(reservations []FileReservation, selfAgent string
 			if !reservation.Exclusive {
 				continue
 			}
-			if !reservationActiveAt(reservation, now) {
+			if !reservation.ActiveAt(now) {
 				continue
 			}
 			if selfAgent != "" && reservation.AgentName == selfAgent {
 				continue
 			}
 			// A staged path is a concrete filename, not a second reservation
-			// glob or a subtree. Preserve its metacharacters and whitespace.
-			if !matchesReservationPattern(path, reservation.PathPattern) {
+			// glob: its metacharacters are literal characters.
+			if !ReservationCoversPath(reservation.PathPattern, path, projectKey) {
 				continue
 			}
 			conflicts = append(conflicts, StagedReservationConflict{

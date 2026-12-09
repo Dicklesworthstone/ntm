@@ -10,7 +10,6 @@ import (
 	"log"
 	"os"
 	"os/exec"
-	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -328,21 +327,16 @@ func (cd *ConflictDetector) analyzeFileConflict(file GitFileStatus, reservations
 
 // findReservationHolders returns agents with exclusive reservations covering
 // the file path. Shared reservations are observe-only: like `ntm locks check`
-// and the pre-commit guard, they neither authorize nor forbid a change.
+// and the pre-commit guard, they neither authorize nor forbid a change, and
+// liveness and coverage are decided as the guard decides them: a reservation
+// with no expiry is live.
 func (cd *ConflictDetector) findReservationHolders(filePath string, reservations []agentmail.FileReservation) []string {
 	var holders []string
 	seen := make(map[string]bool)
+	now := time.Now()
 
 	for _, r := range reservations {
-		if !r.Exclusive {
-			continue
-		}
-		// Skip released reservations
-		if r.ReleasedTS != nil {
-			continue
-		}
-		// Skip expired reservations
-		if r.ExpiresTS.Before(time.Now()) {
+		if !r.Exclusive || !r.ActiveAt(now) {
 			continue
 		}
 
@@ -355,109 +349,6 @@ func (cd *ConflictDetector) findReservationHolders(filePath string, reservations
 	}
 
 	return holders
-}
-
-// matchesPattern checks if a file path matches a glob pattern.
-// Supports:
-// - Exact match: "src/main.go"
-// - Prefix match: "src/" matches "src/main.go"
-// - Single * wildcard: "src/*.go" matches "src/main.go"
-// - Double ** wildcard: "src/**" matches any path under src/
-// - Combined: "src/**/test.go" matches "src/foo/bar/test.go"
-func matchesPattern(filePath, pattern string) bool {
-	// Exact match
-	if filePath == pattern {
-		return true
-	}
-	if pattern == "" {
-		return false
-	}
-
-	// Handle ** patterns (match any number of path segments)
-	if strings.Contains(pattern, "**") {
-		parts := strings.SplitN(pattern, "**", 2)
-		prefix := parts[0]
-		suffix := ""
-		if len(parts) > 1 {
-			suffix = strings.TrimPrefix(parts[1], "/")
-		}
-
-		// Path must start with prefix
-		if !strings.HasPrefix(filePath, prefix) {
-			return false
-		}
-
-		// If no suffix, just prefix match is enough
-		if suffix == "" {
-			return true
-		}
-
-		// Path must end with suffix (after stripping prefix)
-		remaining := strings.TrimPrefix(filePath, prefix)
-		if strings.Contains(suffix, "*") {
-			return matchesWildcardSuffix(remaining, suffix)
-		}
-		return strings.HasSuffix(remaining, suffix)
-	}
-
-	// Handle single * patterns (match single path segment)
-	if strings.Contains(pattern, "*") {
-		if strings.Contains(pattern, "/") {
-			normalizedPath := path.Clean(strings.TrimPrefix(filePath, "./"))
-			normalizedPattern := path.Clean(strings.TrimPrefix(pattern, "./"))
-			matched, err := path.Match(normalizedPattern, normalizedPath)
-			return err == nil && matched
-		}
-		matched, err := path.Match(pattern, path.Base(filePath))
-		return err == nil && matched
-	}
-
-	// Prefix match (pattern is a directory)
-	if strings.HasSuffix(pattern, "/") {
-		return strings.HasPrefix(filePath, pattern)
-	}
-	return strings.HasPrefix(filePath, pattern+"/")
-}
-
-func matchesWildcard(filePath, pattern string) bool {
-	parts := strings.Split(pattern, "*")
-	if !strings.HasPrefix(filePath, parts[0]) {
-		return false
-	}
-	if !strings.HasSuffix(filePath, parts[len(parts)-1]) {
-		return false
-	}
-
-	remaining := filePath
-	for _, part := range parts {
-		if part == "" {
-			continue
-		}
-		idx := strings.Index(remaining, part)
-		if idx == -1 {
-			return false
-		}
-		// Single * should not cross directory boundaries
-		if strings.Contains(remaining[:idx], "/") {
-			return false
-		}
-		remaining = remaining[idx+len(part):]
-	}
-	// Check if any remaining trailing portion matched by a trailing * contains a slash
-	if len(parts) > 0 && parts[len(parts)-1] == "" && strings.Contains(remaining, "/") {
-		return false
-	}
-	return true
-}
-
-func matchesWildcardSuffix(filePath, suffixPattern string) bool {
-	suffixSegments := strings.Count(suffixPattern, "/") + 1
-	pathParts := strings.Split(filePath, "/")
-	if len(pathParts) < suffixSegments {
-		return false
-	}
-	trailingPath := strings.Join(pathParts[len(pathParts)-suffixSegments:], "/")
-	return matchesWildcard(trailingPath, suffixPattern)
 }
 
 // findLikelyModifiers returns pane IDs with activity around the file modification time.
