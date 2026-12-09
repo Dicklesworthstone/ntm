@@ -612,8 +612,10 @@ esac
 			t.Fatalf("gemini Flash-Lite bucket = %+v, want 100%%", w)
 		}
 	}
-	if got, want := strings.Join(labels, ", "), "gemini-2.5-flash REQUESTS, gemini-2.5-flash-lite REQUESTS, gemini-2.5-pro INPUT_TOKENS, gemini-2.5-pro REQUESTS, gemini-future-model REQUESTS"; got != want {
-		t.Fatalf("gemini scoped windows = %q, want caut's buckets %q", got, want)
+	// gemini-2.5-pro INPUT_TOKENS (75%) is the bucket caut copied into the
+	// Pro slot, the window_label reading above; it is not listed twice.
+	if got, want := strings.Join(labels, ", "), "gemini-2.5-flash REQUESTS, gemini-2.5-flash-lite REQUESTS, gemini-2.5-pro REQUESTS, gemini-future-model REQUESTS"; got != want {
+		t.Fatalf("gemini scoped windows = %q, want caut's buckets but the binding one %q", got, want)
 	}
 	if served.Quota.HasCritical {
 		t.Fatal("has_critical set: a spent model window graded the account critical")

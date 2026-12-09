@@ -74,20 +74,23 @@ type ProviderUsageInfo struct {
 	Source   string `json:"source,omitempty"`
 	// PrimaryWindow is caut's primary slot, whatever binds the account.
 	PrimaryWindow *RateWindowInfo `json:"primary_window,omitempty"`
-	// BindingWindow is the window the health score and its quota issues
-	// read (caut.ProviderPayload.QuotaWindow): the most-used account-wide
-	// window, named as caut names it ("Weekly", "Session", gemini's "Pro").
-	BindingWindow *RateWindowInfo `json:"binding_window,omitempty"`
+	// QuotaWindow is the window the health score and its quota issues read
+	// (caut.ProviderPayload.QuotaWindow): the most-used account-wide window,
+	// named as caut names it ("Weekly", "Session", gemini's "Pro" or "All
+	// models"). It is not called binding_window: --robot-account-status and
+	// caam's limits use that name for a string label.
+	QuotaWindow *RateWindowInfo `json:"quota_window,omitempty"`
 	// ScopedWindows are the provider's model-scoped windows, each named by
-	// its model ("Opus", "gemini-2.5-flash-lite"). They bind one model, not
-	// the account, and do not enter the score.
+	// its model ("Opus", "gemini-2.5-flash-lite"), without quota_window. They
+	// bind one model, not the account, and do not enter the score.
 	ScopedWindows []RateWindowInfo    `json:"scoped_windows,omitempty"`
 	Status        *ProviderStatusInfo `json:"status,omitempty"`
 }
 
 // RateWindowInfo contains rate window details from caut.
 type RateWindowInfo struct {
-	// Label is caut's name for the window (binding and scoped windows only).
+	// Label is caut's name for the window (quota_window and scoped windows
+	// only).
 	Label            string   `json:"label,omitempty"`
 	Kind             string   `json:"kind,omitempty"`
 	Severity         string   `json:"severity,omitempty"`
@@ -585,7 +588,7 @@ func convertProviderUsage(payload *caut.ProviderPayload) *ProviderUsageInfo {
 	}
 	if binding := payload.BindingWindow(); binding != nil {
 		window := namedRateWindowInfo(*binding)
-		info.BindingWindow = &window
+		info.QuotaWindow = &window
 	}
 	for _, scoped := range payload.ScopedWindows() {
 		info.ScopedWindows = append(info.ScopedWindows, namedRateWindowInfo(scoped))

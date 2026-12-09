@@ -9,6 +9,7 @@ import (
 	"github.com/charmbracelet/bubbles/key"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/Dicklesworthstone/ntm/internal/integrations/caut"
 	"github.com/Dicklesworthstone/ntm/internal/tools"
@@ -157,12 +158,16 @@ func (q *QuotaPanel) View() string {
 		return boxStyle.Render(FitToHeight(content.String(), h-4))
 	}
 
-	content.WriteString("\n")
-
-	// Show total usage if status is available
+	// The body is the rows inside the border below the header. The overall
+	// reading and the provider lines come first; the bar, spend, spacing and
+	// freshness footer only take rows the lines leave free, so a short
+	// sidebar panel (the dashboard gives it 6 to 12 rows) still shows the
+	// providers closest to a limit.
+	bodyRows := h - 2 - strings.Count(content.String(), "\n")
 	sem := t.Semantic()
+
+	var statusLine, bar, spend string
 	if q.data.Status != nil {
-		// Overall quota bar
 		quotaPct := q.data.Status.QuotaPercent / 100.0
 		if quotaPct > 1.0 {
 			quotaPct = 1.0
@@ -171,87 +176,115 @@ func (q *QuotaPanel) View() string {
 		statusKind := quotaStatusKind(q.data.Status.QuotaPercent)
 		statusIcon := map[string]string{"success": "●", "warning": "⚠", "error": "!"}[statusKind]
 		statusColor := sem.StatusColor(statusKind)
-		barColor := string(statusColor)
-
-		bar := styles.ProgressBar(quotaPct, w-6, "█", "░", barColor)
 
 		statusBadge := lipgloss.NewStyle().Foreground(statusColor).Render(statusIcon)
 		quotaLabel := fmt.Sprintf("%.1f%% used", q.data.Status.QuotaPercent)
-		content.WriteString(statusBadge + " " + lipgloss.NewStyle().Foreground(t.Text).Render(quotaLabel) + "\n")
-		content.WriteString(bar + "\n")
-
-		// Total spend
+		statusLine = statusBadge + " " + lipgloss.NewStyle().Foreground(t.Text).Render(quotaLabel)
+		bar = styles.ProgressBar(quotaPct, w-6, "█", "░", string(statusColor))
 		if q.data.Status.TotalSpend > 0 {
 			spendStr := fmt.Sprintf("$%.2f today", q.data.Status.TotalSpend)
-			content.WriteString(lipgloss.NewStyle().Foreground(t.Subtext).Align(lipgloss.Right).Width(w-6).Render(spendStr) + "\n")
+			spend = lipgloss.NewStyle().Foreground(t.Subtext).Align(lipgloss.Right).Width(w - 6).Render(spendStr)
 		}
-		content.WriteString("\n")
-	}
-
-	// Per-provider usage
-	availHeight := h - 10
-	if availHeight < 2 {
-		availHeight = 2
 	}
 
 	// Each provider's reading and its model-scoped windows, named as caut
-	// names them. A spent model window (claude's Opus allowance, one gemini
-	// model's bucket) does not raise the reading above, but it stops an agent
-	// pinned to that model.
-	windowLines := q.providerWindowLines(w - 6)
-	if len(windowLines) > availHeight {
-		hidden := len(windowLines) - (availHeight - 1)
-		windowLines = append(windowLines[:availHeight-1],
-			lipgloss.NewStyle().Foreground(t.Overlay).Render(fmt.Sprintf("+%d more", hidden)))
+	// names them, the provider closest to a limit first. A spent model window
+	// (claude's Opus allowance, one gemini model's bucket) does not raise the
+	// reading above, but it stops an agent pinned to that model.
+	lines := q.providerWindowLines(w - 6)
+	lines = append(lines, q.usageLines(w-6)...)
+
+	footer := components.RenderFreshnessFooter(components.FreshnessOptions{
+		LastUpdate:      q.LastUpdate(),
+		RefreshInterval: q.Config().RefreshInterval,
+		Width:           w - 4,
+	})
+
+	used := len(lines)
+	if statusLine != "" {
+		used++
 	}
-	for _, line := range windowLines {
+	// fits reports whether one more row fits beside every line, and takes it.
+	fits := func(present bool) bool {
+		if !present || used+1 > bodyRows {
+			return false
+		}
+		used++
+		return true
+	}
+	showSpend := fits(spend != "")
+	showBar := fits(bar != "")
+	showGap := fits(statusLine != "" && len(lines) > 0)
+	showTop := fits(true)
+	showFooter := fits(footer != "")
+
+	listRows := bodyRows
+	if statusLine != "" {
+		listRows--
+	}
+	if len(lines) > listRows {
+		switch {
+		case listRows <= 0:
+			lines = nil
+		case listRows == 1:
+			// One row: the line closest to a limit, not a count of lines.
+			lines = lines[:1]
+		default:
+			hidden := len(lines) - (listRows - 1)
+			lines = append(lines[:listRows-1:listRows-1],
+				lipgloss.NewStyle().Foreground(t.Overlay).Render(fmt.Sprintf("+%d more", hidden)))
+		}
+	}
+
+	if showTop {
+		content.WriteString("\n")
+	}
+	if statusLine != "" {
+		content.WriteString(statusLine + "\n")
+	}
+	if showBar {
+		content.WriteString(bar + "\n")
+	}
+	if showSpend {
+		content.WriteString(spend + "\n")
+	}
+	if showGap {
+		content.WriteString("\n")
+	}
+	for _, line := range lines {
 		content.WriteString(line + "\n")
 	}
+	if showFooter {
+		content.WriteString(footer + "\n")
+	}
 
-	providerCount := 0
+	return boxStyle.Render(FitToHeight(content.String(), h-2))
+}
+
+// usageLines renders one line per caut usage record (q.data.Usages), width
+// cells wide: the provider, then its tokens and cost.
+func (q *QuotaPanel) usageLines(width int) []string {
+	t := q.theme
+	sem := t.Semantic()
+	var lines []string
 	for _, usage := range q.data.Usages {
-		if providerCount >= availHeight/2 {
-			remaining := len(q.data.Usages) - providerCount
-			if remaining > 0 {
-				content.WriteString(lipgloss.NewStyle().Foreground(t.Overlay).Render(fmt.Sprintf("+%d more", remaining)) + "\n")
-			}
-			break
-		}
-
-		// Provider name with semantic color
 		providerColor := sem.AgentColor(semanticProviderAgentKey(usage.Provider))
 		if providerColor == sem.AgentUnknown {
 			providerColor = t.Green
 		}
-
 		name := lipgloss.NewStyle().Foreground(providerColor).Bold(true).Render(usage.Provider)
 
-		// Cost and token info
 		costStr := fmt.Sprintf("$%.2f", usage.Cost)
 		tokenStr := fmt.Sprintf("%dk tok", (usage.TokensIn+usage.TokensOut)/1000)
 		info := lipgloss.NewStyle().Foreground(t.Overlay).Render(tokenStr + " " + costStr)
 
-		gap := w - 6 - lipgloss.Width(name) - lipgloss.Width(info)
+		gap := width - lipgloss.Width(name) - lipgloss.Width(info)
 		if gap < 1 {
 			gap = 1
 		}
-
-		line := name + strings.Repeat(" ", gap) + info
-		content.WriteString(line + "\n")
-
-		providerCount++
+		lines = append(lines, name+strings.Repeat(" ", gap)+info)
 	}
-
-	// Add freshness indicator at the bottom
-	if footer := components.RenderFreshnessFooter(components.FreshnessOptions{
-		LastUpdate:      q.LastUpdate(),
-		RefreshInterval: q.Config().RefreshInterval,
-		Width:           w - 4,
-	}); footer != "" {
-		content.WriteString(footer + "\n")
-	}
-
-	return boxStyle.Render(FitToHeight(content.String(), h-4))
+	return lines
 }
 
 // quotaStatusKind grades a used percentage as the panel colors it.
@@ -269,9 +302,15 @@ func quotaStatusKind(usedPercent float64) string {
 // providerWindowLines renders one line per provider, width cells wide: the
 // provider, its reading with caut's name for the window it comes from
 // ("Weekly 56%"), then its model-scoped windows, most used first ("Opus
-// 100%"), as many as fit, then how many did not. A label caut repeats for
-// one provider (gemini reports a model's REQUESTS and INPUT_TOKENS buckets)
-// carries its kind.
+// 100%"), as many as fit, then how many did not. The most-used window is
+// always shown; when it does not fit, its label loses its start ("…-flash-lite
+// 100%"), since a model id differs from its siblings at its end. A label caut
+// repeats for one provider (gemini reports a model's REQUESTS and
+// INPUT_TOKENS buckets) carries its kind.
+//
+// Providers come closest-to-a-limit first: by their most-used window, the
+// reading or any model-scoped one, then by the reading, so a provider at 98%
+// of its weekly cap or with a spent model bucket is never the one cut off.
 func (q *QuotaPanel) providerWindowLines(width int) []string {
 	t := q.theme
 	sem := t.Semantic()
@@ -290,8 +329,24 @@ func (q *QuotaPanel) providerWindowLines(width int) []string {
 		return "  " + labelStyle.Render(label+" ") + pct
 	}
 	more := func(n int) string { return fmt.Sprintf("  +%d more", n) }
+	// shortened is line with window's segment added, its label cut from the
+	// left to fit room cells, or false when not even a few label cells fit.
+	shortened := func(line, label string, usedPercent float64, room int) (string, bool) {
+		labelRoom := room - lipgloss.Width(line) - lipgloss.Width(segment("", usedPercent))
+		if labelRoom < 4 {
+			return "", false
+		}
+		if over := lipgloss.Width(label) - labelRoom; over > 0 {
+			label = ansi.TruncateLeft(label, over+1, "…")
+		}
+		return line + segment(label, usedPercent), true
+	}
 
-	var lines []string
+	type providerLine struct {
+		worst, reading float64
+		line           string
+	}
+	var rows []providerLine
 	for _, detail := range q.data.Providers {
 		reading, measured := used[detail.Provider]
 		measured = measured && detail.WindowLabel != ""
@@ -303,13 +358,16 @@ func (q *QuotaPanel) providerWindowLines(width int) []string {
 			providerColor = t.Green
 		}
 		line := lipgloss.NewStyle().Foreground(providerColor).Bold(true).Render(detail.Provider)
+		row := providerLine{worst: -1, reading: -1}
 		if measured {
 			line += segment(detail.WindowLabel, reading)
+			row.worst, row.reading = reading, reading
 		}
 
 		repeats := map[string]int{}
 		for _, scoped := range detail.ScopedWindows {
 			repeats[scoped.Label]++
+			row.worst = max(row.worst, scoped.UsedPercent)
 		}
 		scoped := append([]caut.WindowDetail(nil), detail.ScopedWindows...)
 		sort.SliceStable(scoped, func(i, j int) bool { return scoped[i].UsedPercent > scoped[j].UsedPercent })
@@ -319,23 +377,51 @@ func (q *QuotaPanel) providerWindowLines(width int) []string {
 				label += " " + strings.ToLower(window.Kind)
 			}
 			next := line + segment(label, window.UsedPercent)
+			rest := len(scoped) - i - 1
 			reserve := 0
-			if rest := len(scoped) - i - 1; rest > 0 {
+			if rest > 0 {
 				reserve = lipgloss.Width(more(rest))
 			}
-			fits := lipgloss.Width(next)+reserve <= width
-			// The most-used window matters most: it is shown whenever it
-			// fits at all, even if the count of the rest is then cut short.
-			if i == 0 && lipgloss.Width(next) <= width {
-				fits = true
+			if lipgloss.Width(next)+reserve <= width {
+				line = next
+				continue
 			}
-			if !fits {
-				line += moreStyle.Render(more(len(scoped) - i))
-				break
+			if i == 0 {
+				// The most-used window matters most: it is shown whole if
+				// it fits at all, even if the count of the rest is then cut
+				// short, and otherwise with a shortened label (with the
+				// count when that fits too) rather than dropped.
+				if lipgloss.Width(next) <= width {
+					line = next
+					break
+				}
+				if fitted, ok := shortened(line, label, window.UsedPercent, width-reserve); ok {
+					line = fitted
+					if rest > 0 {
+						line += moreStyle.Render(more(rest))
+					}
+					break
+				}
+				if fitted, ok := shortened(line, label, window.UsedPercent, width); ok {
+					line = fitted
+					break
+				}
 			}
-			line = next
+			line += moreStyle.Render(more(len(scoped) - i))
+			break
 		}
-		lines = append(lines, layout.TruncateWidthDefault(line, max(1, width)))
+		row.line = layout.TruncateWidthDefault(line, max(1, width))
+		rows = append(rows, row)
+	}
+	sort.SliceStable(rows, func(i, j int) bool {
+		if rows[i].worst != rows[j].worst {
+			return rows[i].worst > rows[j].worst
+		}
+		return rows[i].reading > rows[j].reading
+	})
+	lines := make([]string, len(rows))
+	for i, row := range rows {
+		lines[i] = row.line
 	}
 	return lines
 }

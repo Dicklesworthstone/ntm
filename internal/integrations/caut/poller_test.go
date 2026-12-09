@@ -230,13 +230,15 @@ esac`)
 	if gemini.WindowLabel != "Pro" || gemini.RateLimited {
 		t.Fatalf("gemini detail = %s, want the Pro window, not rate limited", raw)
 	}
+	// The gemini-2.5-pro INPUT_TOKENS bucket (75%) is the Pro reading
+	// itself (caut copies it into the Pro slot), so it is the window_label
+	// above and is not listed again (S4-N2).
 	wantGemini := []struct {
 		label, kind string
 		pct         float64
 	}{
 		{"gemini-2.5-flash", "REQUESTS", 0},
 		{"gemini-2.5-flash-lite", "REQUESTS", 100},
-		{"gemini-2.5-pro", "INPUT_TOKENS", 75},
 		{"gemini-2.5-pro", "REQUESTS", 25},
 		{"gemini-future-model", "REQUESTS", 50},
 	}
@@ -253,6 +255,58 @@ esac`)
 	codex := served[details["codex"]]
 	if codex.WindowLabel != "Weekly" || !codex.RateLimited || len(codex.ScopedWindows) != 0 {
 		t.Fatalf("codex detail = %s, want the Weekly window at 98%% rate limited and no scoped windows", raw)
+	}
+}
+
+// S4-N2: caut lists a gemini bucket that names no model as "All models"
+// (providers/gemini normalize_quota) and fills no slot with it. It covers
+// every model, yet NTM listed it as a one-model window, so a spent account
+// bucket never became the reading or marked gemini rate limited. And a
+// claude usage response whose limits[] held only model allowances reported
+// has_usage_data false although caut measured a window.
+func TestRefreshIfStaleReadsAllModelsBucketAsTheAccountLimit(t *testing.T) {
+	installFakeCaut(t, `case "$*" in
+  *"--provider gemini"*) echo '{"schemaVersion":"caut.v1","generatedAt":"2030-01-01T00:00:00Z","command":"usage","data":[{"provider":"gemini","source":"oauth","usage":{"primary":{"usedPercent":40.0,"resetsAt":"2030-01-02T03:04:05Z"},"scoped":[{"label":"All models","kind":"REQUESTS","isActive":false,"window":{"usedPercent":100.0,"resetsAt":"2030-01-02T05:00:00Z"}},{"label":"gemini-2.5-pro","kind":"REQUESTS","isActive":false,"window":{"usedPercent":40.0,"resetsAt":"2030-01-02T03:04:05Z"}}],"updatedAt":"2030-01-01T00:00:00Z"}}],"errors":[]}' ;;
+  *"--provider claude"*) echo '{"schemaVersion":"caut.v1","generatedAt":"2030-01-01T00:00:00Z","command":"usage","data":[{"provider":"claude","source":"oauth","usage":{"scoped":[{"label":"Fable","kind":"weekly_scoped","severity":"critical","isActive":true,"window":{"usedPercent":100.0,"windowMinutes":10080,"resetsAt":"2030-01-04T19:59:59Z"}}],"updatedAt":"2030-01-01T00:00:00Z"}}],"errors":[]}' ;;
+  *) echo '{"schemaVersion":"caut.v1","generatedAt":"2030-01-01T00:00:00Z","command":"usage","data":[],"errors":["not configured"]}' ;;
+esac`)
+	poller := NewUsagePoller()
+	poller.RefreshIfStale(context.Background(), time.Minute)
+
+	status := poller.GetCache().GetStatus()
+	if status == nil || status.ProviderCount != 2 || status.QuotaPercent != 100 {
+		t.Fatalf("status = %+v, want two providers with gemini's spent All models bucket as the overall reading", status)
+	}
+	for _, p := range status.Providers {
+		switch p.Name {
+		case "gemini":
+			if !p.HasQuota || p.QuotaUsed != 100 {
+				t.Fatalf("gemini = %+v, want the All models bucket's 100%%", p)
+			}
+		case "claude":
+			if p.HasQuota {
+				t.Fatalf("claude = %+v, want no account reading: Fable binds one model", p)
+			}
+		}
+	}
+
+	details := map[string]ProviderDetail{}
+	for _, d := range poller.GetCache().GetProviderDetails() {
+		details[d.Provider] = d
+	}
+	gemini := details["gemini"]
+	if gemini.WindowLabel != "All models" || !gemini.RateLimited || gemini.ResetAt != "2030-01-02T05:00:00Z" || !gemini.HasUsageData {
+		t.Fatalf("gemini detail = %+v, want the All models bucket as the binding window, rate limited, with its reset", gemini)
+	}
+	if len(gemini.ScopedWindows) != 1 || gemini.ScopedWindows[0].Label != "gemini-2.5-pro" || gemini.ScopedWindows[0].UsedPercent != 40 {
+		t.Fatalf("gemini scoped windows = %+v, want only the gemini-2.5-pro bucket (All models is the account's window)", gemini.ScopedWindows)
+	}
+	claude := details["claude"]
+	if !claude.HasUsageData || claude.RateLimited || claude.WindowLabel != "" {
+		t.Fatalf("claude detail = %+v, want usage data, no binding window and not rate limited", claude)
+	}
+	if len(claude.ScopedWindows) != 1 || claude.ScopedWindows[0].Label != "Fable" || claude.ScopedWindows[0].UsedPercent != 100 {
+		t.Fatalf("claude scoped windows = %+v, want the spent Fable allowance", claude.ScopedWindows)
 	}
 }
 

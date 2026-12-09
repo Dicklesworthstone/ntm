@@ -627,9 +627,14 @@ func TestConvertProviderUsage(t *testing.T) {
 // bd-b4p46: agent health's provider_usage showed only primary_window, so a
 // score read from the weekly window (the binding one) had no visible basis,
 // and a spent model allowance appeared nowhere. primary_window stays as it
-// was; binding_window names the window the score reads, and scoped_windows
+// was; quota_window names the window the score reads, and scoped_windows
 // lists the model-scoped ones by model. The payload is caut's
 // exhausted_fable_json shape: session 10%, weekly 92%, Fable spent.
+//
+// S4-N3: the window the score reads was served as binding_window, an
+// object, while --robot-account-status and caam's limits serve
+// binding_window as a string label. One robot field name must not carry two
+// types, so agent health names it quota_window and has no binding_window.
 func TestConvertProviderUsageNamesTheBindingAndScopedWindows(t *testing.T) {
 	payload := cautPayload(t, `{"provider":"claude","source":"oauth","usage":{"primary":{"usedPercent":10.0,"windowMinutes":300,"resetsAt":"2030-01-01T05:00:00Z","resetDescription":"in 5h"},"secondary":{"usedPercent":92.0,"windowMinutes":10080,"resetsAt":"2030-01-04T00:00:00Z","resetDescription":"in 3 days"},"scoped":[{"label":"Fable","kind":"weekly_scoped","severity":"critical","isActive":true,"window":{"usedPercent":100.0,"windowMinutes":10080,"resetsAt":"2030-01-04T19:59:59Z","resetDescription":"in 3 days"}}],"updatedAt":"2030-01-01T00:00:00Z"}}`)
 
@@ -649,11 +654,18 @@ func TestConvertProviderUsageNamesTheBindingAndScopedWindows(t *testing.T) {
 	}
 	var served struct {
 		PrimaryWindow *window  `json:"primary_window"`
-		BindingWindow *window  `json:"binding_window"`
+		QuotaWindow   *window  `json:"quota_window"`
 		ScopedWindows []window `json:"scoped_windows"`
 	}
 	if err := json.Unmarshal(raw, &served); err != nil {
 		t.Fatal(err)
+	}
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &keys); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := keys["binding_window"]; ok {
+		t.Fatalf("provider_usage = %s, want no binding_window: --robot-account-status serves that name as a string", raw)
 	}
 	pct := func(w *window) float64 {
 		if w == nil || w.UsedPercent == nil {
@@ -671,9 +683,9 @@ func TestConvertProviderUsageNamesTheBindingAndScopedWindows(t *testing.T) {
 	if p := served.PrimaryWindow; pct(p) != 10 || minutes(p) != 300 || p.ResetDescription != "in 5h" || p.Label != "" {
 		t.Fatalf("primary_window = %s, want the session window unchanged", raw)
 	}
-	if b := served.BindingWindow; b == nil || b.Label != "Weekly" || pct(b) != 92 || minutes(b) != 10080 ||
+	if b := served.QuotaWindow; b == nil || b.Label != "Weekly" || pct(b) != 92 || minutes(b) != 10080 ||
 		b.ResetsAt != "2030-01-04T00:00:00Z" || b.ResetDescription != "in 3 days" {
-		t.Fatalf("binding_window = %s, want the Weekly window at 92%% with its reset", raw)
+		t.Fatalf("quota_window = %s, want the Weekly window at 92%% with its reset", raw)
 	}
 	if score := CalculateHealthScore(&PaneWorkStatus{AgentType: "claude", IsWorking: true, Confidence: 0.9}, payload); score != 85 {
 		t.Fatalf("CalculateHealthScore = %d, want 85: the score reads the 92%% binding window it names", score)

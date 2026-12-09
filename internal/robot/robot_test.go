@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -38,6 +39,7 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/state"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 	"github.com/Dicklesworthstone/ntm/internal/tools"
+	ntmtracker "github.com/Dicklesworthstone/ntm/internal/tracker"
 	"github.com/Dicklesworthstone/ntm/internal/worksource"
 	"github.com/Dicklesworthstone/ntm/tests/testutil"
 )
@@ -3956,6 +3958,128 @@ func TestGetDashboardResolvesTheAlertProjectLikeStatus(t *testing.T) {
 		t.Fatalf("dashboard disk_low alert checked %v, want status's project %s (alerts %+v)", diskPath, statusProject, dashboard.Alerts)
 	}
 	assertDashboardAlertsMatchStatus(t, dashboard, status)
+}
+
+// bd-1ljjy: after bd-03lpc only the dashboard's configuration and alerts used
+// the resolved project. Run from a subdirectory of a repository, its fleet
+// name was the subdirectory, Agent Mail was keyed to the subdirectory (a
+// project no agent registers in), and recorded file changes were reported
+// against the subdirectory: a change at the repository root came out as an
+// absolute path and one in the subdirectory lost its directory. Every
+// project-keyed section now reads the project --robot-status and
+// --robot-snapshot resolve, the repository root.
+func TestGetDashboardReadsEveryProjectSectionForTheRepositoryRoot(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
+	hermeticGlobalConfig(t)
+
+	root := t.TempDir()
+	if out, err := exec.Command("git", "init", "-q", root).CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v\n%s", err, out)
+	}
+	sub := filepath.Join(root, "sub")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatalf("mkdir sub: %v", err)
+	}
+	t.Chdir(sub)
+	project, err := resolveNormalizedProjectDir("")
+	if err != nil {
+		t.Fatalf("resolveNormalizedProjectDir: %v", err)
+	}
+	if filepath.Base(project) == "sub" {
+		t.Fatalf("status project = %s, want the repository root", project)
+	}
+
+	// Two changes in the durable ledger the session monitor writes, keyed
+	// by the repository (the state store follows the hermetic NTM_CONFIG).
+	store, err := state.Open("")
+	if err != nil {
+		t.Fatalf("open state store: %v", err)
+	}
+	if err := store.Migrate(); err != nil {
+		t.Fatalf("migrate state store: %v", err)
+	}
+	now := time.Now().UTC()
+	if err := store.AppendFileChanges([]state.FileChangeRow{
+		{ProjectDir: ntmtracker.NormalizeProjectDir(root), Session: "fleet", Agent: "cc_1", Path: filepath.Join(project, "main.go"), ChangeType: "modified", CreatedAt: now},
+		{ProjectDir: ntmtracker.NormalizeProjectDir(root), Session: "fleet", Agent: "cc_2", Path: filepath.Join(project, "sub", "util.go"), ChangeType: "added", CreatedAt: now},
+	}); err != nil {
+		t.Fatalf("append file changes: %v", err)
+	}
+	_ = store.Close()
+
+	// An Agent Mail server that records the project each read is keyed to.
+	var mailProjects []string
+	var mu sync.Mutex
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet {
+			fmt.Fprint(w, `{"status":"ok"}`)
+			return
+		}
+		var req struct {
+			ID     int
+			Method string
+			Params struct {
+				Name      string
+				URI       string
+				Arguments map[string]any
+			}
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			return
+		}
+		var result any
+		switch {
+		case req.Method == "resources/read":
+			result = map[string]any{"contents": []map[string]string{{"text": "[]"}}}
+		case req.Params.Name == "ensure_project":
+			key, _ := req.Params.Arguments["human_key"].(string)
+			mu.Lock()
+			mailProjects = append(mailProjects, key)
+			mu.Unlock()
+			result = map[string]any{"id": 1, "slug": "project", "human_key": key}
+		default:
+			result = []any{}
+		}
+		if err := json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result}); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer server.Close()
+	t.Setenv("AGENT_MAIL_URL", server.URL+"/")
+
+	dashboard, err := GetDashboard()
+	if err != nil {
+		t.Fatalf("GetDashboard: %v", err)
+	}
+	if want := filepath.Base(project); dashboard.Fleet != want {
+		t.Errorf("fleet = %q, want the repository's name %q", dashboard.Fleet, want)
+	}
+	if dashboard.AgentMail == nil || dashboard.AgentMail.Project != project {
+		t.Errorf("agent_mail = %+v, want it read for %s", dashboard.AgentMail, project)
+	}
+	mu.Lock()
+	gotProjects := append([]string(nil), mailProjects...)
+	mu.Unlock()
+	for _, key := range gotProjects {
+		if key != project {
+			t.Errorf("Agent Mail ensure_project keyed to %q, want %q", key, project)
+		}
+	}
+	if len(gotProjects) == 0 {
+		t.Error("the dashboard never asked Agent Mail for its project")
+	}
+	var paths []string
+	for _, change := range dashboard.FileChanges {
+		paths = append(paths, change.Path)
+	}
+	sort.Strings(paths)
+	if got, want := strings.Join(paths, ","), "main.go,"+filepath.Join("sub", "util.go"); got != want {
+		t.Errorf("file_changes paths = %q, want %q: relative to the repository root", got, want)
+	}
 }
 
 func TestDashboardAgentTypeSkipsUserPane(t *testing.T) {

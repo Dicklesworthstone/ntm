@@ -42,25 +42,29 @@ func GetDashboard() (*DashboardOutput, error) {
 }
 
 // GetDashboardForProject retrieves a dashboard-oriented view scoped to
-// projectDir (falling back to the current working directory when empty) and
+// projectDir (falling back to the repository root of the current working
+// directory, or the directory itself outside a repository, when empty) and
 // optional attention feed.
 func GetDashboardForProject(projectDir string, feed *AttentionFeed) (*DashboardOutput, error) {
-	wd := strings.TrimSpace(projectDir)
-	if wd == "" {
-		wd, _ = os.Getwd()
+	// Every project-keyed section (fleet name, configuration, beads, alerts,
+	// conflicts, file changes, Agent Mail) reads the project as
+	// --robot-status and --robot-snapshot resolve it: the canonical path, or
+	// the repository root of the working directory. Run from a subdirectory,
+	// the raw working directory named the subdirectory as the fleet, keyed
+	// Agent Mail to a project no agent registered in, and reported file
+	// changes against the subdirectory rather than the repository.
+	project, err := resolveNormalizedProjectDir(projectDir)
+	if err != nil || project == "" {
+		project = strings.TrimSpace(projectDir)
+		if project == "" {
+			project, _ = os.Getwd()
+		}
 	}
 	fleet := "ntm"
-	if wd != "" {
-		fleet = filepath.Base(wd)
+	if project != "" {
+		fleet = filepath.Base(project)
 	}
-	// The configuration and alert project resolve as --robot-status resolves
-	// them (the canonical path, or the repository root of the working
-	// directory), so the dashboard's alerts come from the same generation.
-	alertProject, err := resolveNormalizedProjectDir(projectDir)
-	if err != nil {
-		alertProject = wd
-	}
-	cfg, err := config.LoadMerged(alertProject, config.DefaultPath())
+	cfg, err := config.LoadMerged(project, config.DefaultPath())
 	if err != nil {
 		cfg = config.Default()
 	}
@@ -154,7 +158,7 @@ func GetDashboardForProject(projectDir string, feed *AttentionFeed) (*DashboardO
 
 	// Beads summary (best-effort)
 	if bv.IsInstalled() {
-		output.Beads = bv.GetBeadsSummary(wd, BeadLimit)
+		output.Beads = bv.GetBeadsSummary(project, BeadLimit)
 		output.Progress = ComputeProgress(output.Beads)
 	}
 
@@ -162,7 +166,7 @@ func GetDashboardForProject(projectDir string, feed *AttentionFeed) (*DashboardO
 	// view, the one --robot-status and --robot-snapshot read: the process
 	// tracker's own summary can disagree with that view (an alert dismissed
 	// or re-judged since the generation the view serves).
-	alertView := alerts.GenerateAndTrack(AlertConfigForProject(cfg, alertProject))
+	alertView := alerts.GenerateAndTrack(AlertConfigForProject(cfg, project))
 	alertSummary := alertView.Summary()
 	for _, a := range alertView.Active {
 		output.Alerts = append(output.Alerts, AlertInfo{
@@ -188,16 +192,16 @@ func GetDashboardForProject(projectDir string, feed *AttentionFeed) (*DashboardO
 
 	// Conflicts and file changes (best-effort)
 	statusOutput := StatusOutput{}
-	appendConflictsForProject(&statusOutput, wd)
-	appendFileChangesForProject(&statusOutput, wd)
+	appendConflictsForProject(&statusOutput, project)
+	appendFileChangesForProject(&statusOutput, project)
 	output.Conflicts = statusOutput.Conflicts
 	output.FileChanges = statusOutput.FileChanges
 
 	// Agent Mail summary (best-effort)
-	if wd == "" {
+	if project == "" {
 		output.AgentMail = &SnapshotAgentMail{Available: false, Reason: "unable to determine working directory"}
 	} else {
-		output.AgentMail, _, _ = fetchAgentMailData(wd)
+		output.AgentMail, _, _ = fetchAgentMailData(project)
 	}
 
 	// Attention feed summary (best-effort)

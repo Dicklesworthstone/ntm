@@ -232,7 +232,8 @@ func TestBindingAndScopedWindowsFromCautOutput(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
 		payload      string
-		bindingLabel string
+		bindingLabel string // "" when caut measured no account-wide window
+		bindingKind  string
 		bindingPct   float64
 		scoped       []scoped
 	}{
@@ -262,10 +263,12 @@ func TestBindingAndScopedWindowsFromCautOutput(t *testing.T) {
 			payload:      `{"provider":"gemini","source":"oauth","usage":{"primary":{"usedPercent":75.0,"resetsAt":"2030-01-02T04:04:05Z"},"secondary":{"usedPercent":0.0,"resetsAt":"2030-01-02T03:04:05Z"},"tertiary":{"usedPercent":100.0,"resetsAt":"2030-01-02T03:04:05Z"},"scoped":[{"label":"gemini-2.5-flash","kind":"REQUESTS","isActive":false,"window":{"usedPercent":0.0,"resetsAt":"2030-01-02T03:04:05Z"}},{"label":"gemini-2.5-flash-lite","kind":"REQUESTS","isActive":false,"window":{"usedPercent":100.0,"resetsAt":"2030-01-02T03:04:05Z"}},{"label":"gemini-2.5-pro","kind":"INPUT_TOKENS","isActive":false,"window":{"usedPercent":75.0,"resetsAt":"2030-01-02T04:04:05Z"}},{"label":"gemini-2.5-pro","kind":"REQUESTS","isActive":false,"window":{"usedPercent":25.0,"resetsAt":"2030-01-02T03:04:05Z"}},{"label":"gemini-future-model","kind":"REQUESTS","isActive":false,"window":{"usedPercent":50.0}}],"updatedAt":"2030-01-01T00:00:00Z","identity":{"accountOrganization":"test-project","loginMethod":"oauth"}}}`,
 			bindingLabel: "Pro",
 			bindingPct:   75,
+			// The gemini-2.5-pro INPUT_TOKENS bucket (75%) is the one caut
+			// copied into the Pro slot: it is the binding window, not listed
+			// again (S4-N2). Pro's REQUESTS bucket is a window of its own.
 			scoped: []scoped{
 				{label: "gemini-2.5-flash", kind: "REQUESTS", pct: 0},
 				{label: "gemini-2.5-flash-lite", kind: "REQUESTS", pct: 100},
-				{label: "gemini-2.5-pro", kind: "INPUT_TOKENS", pct: 75},
 				{label: "gemini-2.5-pro", kind: "REQUESTS", pct: 25},
 				{label: "gemini-future-model", kind: "REQUESTS", pct: 50},
 			},
@@ -275,7 +278,37 @@ func TestBindingAndScopedWindowsFromCautOutput(t *testing.T) {
 			payload:      `{"provider":"gemini","source":"oauth","usage":{"primary":{"usedPercent":75.0,"resetsAt":"2030-01-02T04:04:05Z"},"secondary":{"usedPercent":0.0,"resetsAt":"2030-01-02T03:04:05Z"},"tertiary":{"usedPercent":100.0,"resetsAt":"2030-01-02T03:04:05Z"},"updatedAt":"2030-01-01T00:00:00Z"}}`,
 			bindingLabel: "Pro",
 			bindingPct:   75,
-			scoped:       []scoped{{label: "Pro", pct: 75}, {label: "Flash", pct: 0}, {label: "Flash Lite", pct: 100}},
+			// Pro is the binding window; listing its slot again showed
+			// "Pro 75%" twice (S4-N2).
+			scoped: []scoped{{label: "Flash", pct: 0}, {label: "Flash Lite", pct: 100}},
+		},
+		{
+			// caut labels a gemini bucket with no modelId "All models" and
+			// fills no slot with it (providers/gemini normalize_quota). It
+			// covers every model, so a spent one is the account's limit, not
+			// a model's (S4-N2).
+			name:         "gemini All models bucket binds the account (caut normalize_quota, bucket without modelId)",
+			payload:      `{"provider":"gemini","source":"oauth","usage":{"primary":{"usedPercent":40.0,"resetsAt":"2030-01-02T03:04:05Z"},"scoped":[{"label":"All models","kind":"REQUESTS","isActive":false,"window":{"usedPercent":100.0,"resetsAt":"2030-01-02T05:00:00Z"}},{"label":"gemini-2.5-pro","kind":"REQUESTS","isActive":false,"window":{"usedPercent":40.0,"resetsAt":"2030-01-02T03:04:05Z"}}],"updatedAt":"2030-01-01T00:00:00Z"}}`,
+			bindingLabel: "All models",
+			bindingKind:  "REQUESTS",
+			bindingPct:   100,
+			scoped:       []scoped{{label: "gemini-2.5-pro", kind: "REQUESTS", pct: 40}},
+		},
+		{
+			name:         "gemini with only an All models bucket",
+			payload:      `{"provider":"gemini","source":"oauth","usage":{"scoped":[{"label":"All models","kind":"INPUT_TOKENS","isActive":false,"window":{"usedPercent":30.0}}],"updatedAt":"2030-01-01T00:00:00Z"}}`,
+			bindingLabel: "All models",
+			bindingKind:  "INPUT_TOKENS",
+			bindingPct:   30,
+		},
+		{
+			// A usage response whose limits[] holds only weekly_scoped
+			// entries: caut fills no slot and lists the model allowance. It
+			// binds Fable work only, so there is no account reading, but the
+			// payload has usage data (S4-N2).
+			name:    "claude with only a model allowance (caut parse_oauth_usage_response, limits[] scoped only)",
+			payload: `{"provider":"claude","source":"oauth","usage":{"scoped":[{"label":"Fable","kind":"weekly_scoped","severity":"critical","isActive":true,"window":{"usedPercent":100.0,"windowMinutes":10080,"resetsAt":"2030-01-04T19:59:59Z"}}],"updatedAt":"2030-01-01T00:00:00Z"}}`,
+			scoped:  []scoped{{label: "Fable", kind: "weekly_scoped", severity: "critical", active: true, pct: 100}},
 		},
 		{
 			name:         "codex weekly only (live shape)",
@@ -295,12 +328,25 @@ func TestBindingAndScopedWindowsFromCautOutput(t *testing.T) {
 			if err := json.Unmarshal([]byte(tc.payload), &p); err != nil {
 				t.Fatalf("unmarshal caut payload: %v", err)
 			}
-			binding := p.BindingWindow()
-			if binding == nil || binding.Label != tc.bindingLabel || binding.Window.UsedPercent == nil || *binding.Window.UsedPercent != tc.bindingPct {
-				t.Fatalf("BindingWindow() = %+v (used %s), want %s at %v%%", binding, pctString(windowOf(binding)), tc.bindingLabel, tc.bindingPct)
+			if !p.HasUsageData() {
+				t.Fatalf("HasUsageData() = false for a payload caut measured windows for")
 			}
-			if binding.Window != p.QuotaWindow() {
-				t.Fatalf("BindingWindow() is not the window QuotaWindow() reads")
+			binding := p.BindingWindow()
+			if tc.bindingLabel == "" {
+				if binding != nil || p.QuotaWindow() != nil || p.UsedPercent() != nil {
+					t.Fatalf("BindingWindow() = %+v, want none: no window caut reported binds the account", binding)
+				}
+			} else {
+				if binding == nil || binding.Label != tc.bindingLabel || binding.Kind != tc.bindingKind ||
+					binding.Window.UsedPercent == nil || *binding.Window.UsedPercent != tc.bindingPct {
+					t.Fatalf("BindingWindow() = %+v (used %s), want %s %s at %v%%", binding, pctString(windowOf(binding)), tc.bindingLabel, tc.bindingKind, tc.bindingPct)
+				}
+				if binding.Window != p.QuotaWindow() {
+					t.Fatalf("BindingWindow() is not the window QuotaWindow() reads")
+				}
+				if pct := p.UsedPercent(); pct == nil || *pct != tc.bindingPct {
+					t.Fatalf("UsedPercent() = %s, want the binding window's %v%%", pctString(p.QuotaWindow()), tc.bindingPct)
+				}
 			}
 			got := p.ScopedWindows()
 			if len(got) != len(tc.scoped) {
@@ -311,6 +357,9 @@ func TestBindingAndScopedWindowsFromCautOutput(t *testing.T) {
 				if w.Label != want.label || w.Kind != want.kind || w.Severity != want.severity || w.IsActive != want.active ||
 					w.Window == nil || w.Window.UsedPercent == nil || *w.Window.UsedPercent != want.pct {
 					t.Fatalf("ScopedWindows()[%d] = %+v (used %s), want %+v", i, w, pctString(w.Window), want)
+				}
+				if binding != nil && w.Window == binding.Window {
+					t.Fatalf("ScopedWindows()[%d] = %+v is the binding window listed again", i, w)
 				}
 			}
 		})
@@ -477,6 +526,16 @@ func TestHasUsageData_SecondaryAndTertiary(t *testing.T) {
 			p: ProviderPayload{
 				Usage: UsageSnapshot{
 					TertiaryRateWindow: &RateWindow{},
+				},
+			},
+			want: true,
+		},
+		{
+			// caut's has_quota counts its scoped list (S4-N2).
+			name: "scoped list only",
+			p: ProviderPayload{
+				Usage: UsageSnapshot{
+					Scoped: []ScopedWindow{{Label: "Fable", Window: RateWindow{UsedPercent: float64Ptr(100)}}},
 				},
 			},
 			want: true,

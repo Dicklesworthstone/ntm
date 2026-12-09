@@ -4,10 +4,12 @@ import (
 	"archive/zip"
 	"bytes"
 	"fmt"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -1110,17 +1112,97 @@ func TestScrubConfigTOMLRejectsInvalidConfigWithoutQuotingIt(t *testing.T) {
 	}
 }
 
+// configFieldStep is one table step on the way to a config field: a table,
+// an array of tables ([[palette]]) or a table keyed by any name
+// (map[string]Struct).
+type configFieldStep struct {
+	name  string
+	array bool
+	keyed bool
+}
+
+// scrubConfigFieldProbe writes a probe value of leaf's type at the config
+// field path names, scrubs the document, and reports whether the probe was
+// masked or dropped.
+func scrubConfigFieldProbe(t *testing.T, path []configFieldStep, leaf reflect.Type) bool {
+	t.Helper()
+	var probe any = "probe-value"
+	switch leaf.Kind() {
+	case reflect.Map, reflect.Struct:
+		probe = map[string]any{"PROBE_NAME": "probe-value"}
+	case reflect.Slice, reflect.Array:
+		probe = []any{"probe-value"}
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Float32, reflect.Float64:
+		probe = int64(7)
+	}
+	doc := map[string]any{}
+	cur := doc
+	for _, step := range path[:len(path)-1] {
+		child := map[string]any{}
+		switch {
+		case step.array:
+			cur[step.name] = []map[string]any{child}
+		case step.keyed:
+			cur[step.name] = map[string]any{"probe": child}
+		default:
+			cur[step.name] = child
+		}
+		cur = child
+	}
+	cur[path[len(path)-1].name] = probe
+	var in bytes.Buffer
+	if err := toml.NewEncoder(&in).Encode(doc); err != nil {
+		t.Fatal(err)
+	}
+	out, err := ScrubConfigTOML(in.Bytes())
+	if err != nil {
+		t.Fatalf("ScrubConfigTOML: %v", err)
+	}
+	leafOf := func(data []byte) any {
+		var decoded map[string]any
+		if _, err := toml.Decode(string(data), &decoded); err != nil {
+			t.Fatalf("decode: %v\n%s", err, data)
+		}
+		var at any = decoded
+		for _, step := range path {
+			table, _ := at.(map[string]any)
+			at = table[step.name]
+			switch {
+			case step.array:
+				tables, _ := at.([]map[string]any)
+				if len(tables) == 0 {
+					return nil
+				}
+				at = tables[0]
+			case step.keyed:
+				table, _ := at.(map[string]any)
+				at = table["probe"]
+			}
+		}
+		return at
+	}
+	return !reflect.DeepEqual(leafOf(in.Bytes()), leafOf(out))
+}
+
 // The key rules are derived from the config structs: this lists every
-// non-boolean config field they mask. A new field whose name matches (and
-// would be masked) or a renamed credential field fails here until the
-// expected list is reviewed.
+// non-boolean config field named like a credential that the scrub masks,
+// each probed through ScrubConfigTOML at its real place in the config. A new
+// field whose name matches (and would be masked) or a renamed credential
+// field fails here until the expected list is reviewed.
+//
+// P2: palette.key is named like a credential but is a palette command's
+// keybinding (config.PaletteCmd.Key), and every [[palette]] entry's key was
+// masked; the scrub now keeps that one field by its path, while a bare key
+// anywhere else stays a credential. The numeric *_tokens budgets
+// (max_tokens) are counts and stay readable.
 func TestScrubConfigTOMLKeyRulesMatchConfigCredentialFields(t *testing.T) {
 	t.Parallel()
-	var masked []string
+	var masked, kept []string
 	seen := map[reflect.Type]bool{}
-	var walk func(prefix string, typ reflect.Type)
-	walk = func(prefix string, typ reflect.Type) {
-		for typ.Kind() == reflect.Pointer || typ.Kind() == reflect.Slice || typ.Kind() == reflect.Array || typ.Kind() == reflect.Map {
+	var walk func(path []configFieldStep, typ reflect.Type)
+	walk = func(path []configFieldStep, typ reflect.Type) {
+		for typ.Kind() == reflect.Pointer {
 			typ = typ.Elem()
 		}
 		if typ.Kind() != reflect.Struct || seen[typ] {
@@ -1136,12 +1218,16 @@ func TestScrubConfigTOMLKeyRulesMatchConfigCredentialFields(t *testing.T) {
 			}
 			if name == "" {
 				if field.Anonymous {
-					walk(prefix, field.Type)
+					walk(path, field.Type)
 					continue
 				}
 				name = field.Name
 			}
-			path := strings.TrimPrefix(prefix+"."+name, ".")
+			var names []string
+			for _, step := range path {
+				names = append(names, step.name)
+			}
+			dotted := strings.Join(append(names, name), ".")
 			leaf := field.Type
 			for leaf.Kind() == reflect.Pointer {
 				leaf = leaf.Elem()
@@ -1149,28 +1235,45 @@ func TestScrubConfigTOMLKeyRulesMatchConfigCredentialFields(t *testing.T) {
 			normalized := normalizeConfigKey(name)
 			if isCredentialConfigKey(normalized) && leaf.Kind() != reflect.Bool &&
 				!isConfigCount(normalized, reflect.Zero(leaf).Interface()) {
-				masked = append(masked, path)
+				if scrubConfigFieldProbe(t, append(append([]configFieldStep(nil), path...), configFieldStep{name: name}), leaf) {
+					masked = append(masked, dotted)
+				} else {
+					kept = append(kept, dotted)
+				}
 				continue
 			}
-			walk(path, field.Type)
+			step := configFieldStep{name: name}
+			elem := leaf
+			switch elem.Kind() {
+			case reflect.Slice, reflect.Array:
+				elem = elem.Elem()
+				step.array = true
+			case reflect.Map:
+				elem = elem.Elem()
+				step.keyed = true
+			}
+			for elem.Kind() == reflect.Pointer {
+				elem = elem.Elem()
+			}
+			walk(append(append([]configFieldStep(nil), path...), step), elem)
 		}
 	}
-	walk("", reflect.TypeOf(config.Config{}))
-	walk("project", reflect.TypeOf(config.ProjectConfig{}))
+	walk(nil, reflect.TypeOf(config.Config{}))
+	walk([]configFieldStep{{name: "project"}}, reflect.TypeOf(config.ProjectConfig{}))
 	sort.Strings(masked)
-	// palette.key names a palette command, not a secret, but a bare "key"
-	// in a raw config is as likely an API key, so it is masked too. The
-	// numeric *_tokens budgets (max_tokens) are counts and stay readable.
+	sort.Strings(kept)
 	want := []string{
 		"agent_mail.token",
 		"command_hooks.env",
 		"encryption.key_command",
 		"encryption.keyring",
 		"notifications.webhook.headers",
-		"palette.key",
 	}
 	if !reflect.DeepEqual(masked, want) {
 		t.Fatalf("config fields masked by key = %v, want %v", masked, want)
+	}
+	if wantKept := []string{"palette.key"}; !reflect.DeepEqual(kept, wantKept) {
+		t.Fatalf("credential-named config fields kept = %v, want %v", kept, wantKept)
 	}
 }
 
@@ -1432,6 +1535,257 @@ opus = "claude-opus-4-5"
 	} {
 		if !reflect.DeepEqual(tc.got, tc.want) {
 			t.Errorf("%s = %#v,\nwant %#v", tc.name, tc.got, tc.want)
+		}
+	}
+}
+
+// bd-bwjai, S4-N4/N5/P2: the masking rules failed closed on common
+// non-secret config (a Slack "@here" after a JSON colon read as
+// user:password@, Discord colours of more than 4 digits, GitHub/OpenAI/iOS,
+// "key" or "auth" in prose, camelCase or vendor-cased names, every palette
+// keybinding) while key names and template text a token hides in were kept
+// (a UUID or a dash-split token as a key name, a lowercase topic or token of
+// up to 24 characters). Each case is a realistic config fragment (Slack,
+// Discord, Telegram, ntfy and Pushover webhooks, header and alias tables,
+// the palette, agent commands): its non-secret parts stay readable and its
+// tokens are masked, and the result is valid TOML.
+func TestScrubConfigTOMLRealisticConfigsKeepNonSecretsAndMaskTokens(t *testing.T) {
+	t.Parallel()
+	set := ConfigCredentialMarker
+	webhook := func(template string) string {
+		// Split so the fake Slack webhook isn't flagged by secret scanners.
+		return "[notifications.webhook]\nenabled = true\nurl = \"https://hooks.slack.com/services/" + "T0ABCDEF1/B0ABCDEF2/WbHk9Zq3xY9T7kP2mW8vR4nL\"\ntemplate = '" + template + "'\n"
+	}
+	maskedTemplate := func(template, fields string) string {
+		return fmt.Sprintf("%s (%d-byte template; fields %s)", set, len(template), fields)
+	}
+	type check struct {
+		path []string // "0" indexes an array of tables
+		want any
+	}
+	for _, tc := range []struct {
+		name    string
+		input   string
+		checks  []check
+		secrets []string
+	}{
+		{
+			name:   "Slack @here after a JSON colon",
+			input:  webhook(`{"text":"@here NTM {{.Type}} in {{.Session}}: {{jsonEscape .Message}}"}`),
+			checks: []check{{[]string{"notifications", "webhook", "template"}, `{"text":"@here NTM {{.Type}} in {{.Session}}: {{jsonEscape .Message}}"}`}},
+		},
+		{
+			name:   "Slack attachment colour",
+			input:  webhook(`{"attachments":[{"color":"#d00000","title":"NTM {{.Type}}","text":"{{jsonEscape .Message}}"}]}`),
+			checks: []check{{[]string{"notifications", "webhook", "template"}, `{"attachments":[{"color":"#d00000","title":"NTM {{.Type}}","text":"{{jsonEscape .Message}}"}]}`}},
+		},
+		{
+			name:   "Discord embed colour",
+			input:  webhook(`{"username":"NTM","embeds":[{"title":"{{.Type}} in {{.Session}}","description":"{{jsonEscape .Message}}","color":15158332}]}`),
+			checks: []check{{[]string{"notifications", "webhook", "template"}, `{"username":"NTM","embeds":[{"title":"{{.Type}} in {{.Session}}","description":"{{jsonEscape .Message}}","color":15158332}]}`}},
+		},
+		{
+			name:   "Telegram parse mode and vendor names",
+			input:  webhook(`{"text":"*{{.Type}}* from GitHub Actions on macOS and iOS: OpenAI agent {{.Agent}}","parse_mode":"MarkdownV2"}`),
+			checks: []check{{[]string{"notifications", "webhook", "template"}, `{"text":"*{{.Type}}* from GitHub Actions on macOS and iOS: OpenAI agent {{.Agent}}","parse_mode":"MarkdownV2"}`}},
+		},
+		{
+			name:   "credential words in prose",
+			input:  webhook(`{"text":"Rotate the API key, then re-auth the {{.Agent}} pane"}`),
+			checks: []check{{[]string{"notifications", "webhook", "template"}, `{"text":"Rotate the API key, then re-auth the {{.Agent}} pane"}`}},
+		},
+		{
+			name:   "credential label filled by a field",
+			input:  webhook(`{"token":"{{.Message}}"}`),
+			checks: []check{{[]string{"notifications", "webhook", "template"}, `{"token":"{{.Message}}"}`}},
+		},
+		{
+			name: "header names",
+			input: "[notifications.webhook]\nenabled = true\n[notifications.webhook.headers]\n" +
+				"\"X-GitHub-Event\" = \"push\"\n\"OpenAI-Beta\" = \"assistants=v2\"\n\"Content-Type\" = \"application/json\"\n\"X-Hub-Signature-256\" = \"sha256=9f2c1d\"\n",
+			checks: []check{{[]string{"notifications", "webhook", "headers"}, map[string]any{
+				"X-GitHub-Event": set, "OpenAI-Beta": set, "Content-Type": set, "X-Hub-Signature-256": set,
+			}}},
+			secrets: []string{"9f2c1d", "assistants=v2"},
+		},
+		{
+			name: "palette keybinding, but a bare key elsewhere",
+			input: "[[palette]]\nkey = \"fix\"\nlabel = \"Fix the bug\"\nprompt = \"Fix the failing test\"\ncategory = \"Quick\"\n" +
+				"[[palette]]\nkey = \"review\"\nlabel = \"Review\"\nprompt = \"Review the diff\"\n" +
+				"[legacy_integration]\nkey = \"LegacyBareKey-71Qa\"\n",
+			checks: []check{
+				{[]string{"palette", "0", "key"}, "fix"},
+				{[]string{"palette", "0", "label"}, "Fix the bug"},
+				{[]string{"palette", "1", "key"}, "review"},
+				{[]string{"legacy_integration", "key"}, set},
+			},
+			secrets: []string{"LegacyBareKey-71Qa"},
+		},
+		{
+			name: "camelCase aliases, model names and agent commands",
+			input: "[agents]\nclaude = \"claude --dangerously-skip-permissions --model claude-opus-4-5\"\ncodex = \"codex --yolo -m gpt-5-codex\"\n" +
+				"[models.claude]\nopusWithExtendedThinking = \"claude-opus-4-5\"\n\"claude-3-5-sonnet-20241022\" = \"sonnet\"\n" +
+				"[models.context_limits]\n\"gpt-4o-2024-08-06\" = 128000\n\"meta-llama/Llama-3.1-405B-Instruct\" = 128000\n",
+			checks: []check{
+				{[]string{"agents", "claude"}, "claude --dangerously-skip-permissions --model claude-opus-4-5"},
+				{[]string{"agents", "codex"}, "codex --yolo -m gpt-5-codex"},
+				{[]string{"models", "claude"}, map[string]any{"opusWithExtendedThinking": "claude-opus-4-5", "claude-3-5-sonnet-20241022": "sonnet"}},
+				{[]string{"models", "context_limits"}, map[string]any{"gpt-4o-2024-08-06": int64(128000), "meta-llama/Llama-3.1-405B-Instruct": int64(128000)}},
+			},
+		},
+		{
+			name:    "UUID as a key name",
+			input:   "[models.claude]\nopus = \"claude-opus-4-5\"\n\"123e4567-e89b-12d3-a456-426614174000\" = \"claude-opus-4-5\"\n",
+			checks:  []check{{[]string{"models", "claude"}, map[string]any{"opus": "claude-opus-4-5", set: "claude-opus-4-5"}}},
+			secrets: []string{"426614174000", "123e4567"},
+		},
+		{
+			name:  "dash-split tokens as key names",
+			input: "[models.codex]\n\"xoxb-1234-5678-abcdEFGH-ijklMNOP-qrstUVWX\" = \"gpt-5-codex\"\n\"ghs-Ab1cD2eF-3gH4iJ5k-L6mN7oP8\" = \"o3\"\n\"gpt-5-codex\" = \"codex\"\n",
+			checks: []check{{[]string{"models", "codex"}, map[string]any{
+				set: "o3", "<set-2>": "gpt-5-codex", "gpt-5-codex": "codex",
+			}}},
+			secrets: []string{"abcdEFGH", "ijklMNOP", "Ab1cD2eF"},
+		},
+		{
+			name:    "lowercase token in template text",
+			input:   webhook(`{"text":"{{jsonEscape .Message}}","tags":"qwkdmzpxnflaeoruvbcy"}`),
+			checks:  []check{{[]string{"notifications", "webhook", "template"}, maskedTemplate(`{"text":"{{jsonEscape .Message}}","tags":"qwkdmzpxnflaeoruvbcy"}`, ".Message")}},
+			secrets: []string{"qwkdmzpxnflaeoruvbcy"},
+		},
+		{
+			name:    "ntfy topic in a JSON body",
+			input:   webhook(`{"topic":"jeffalerts","title":"NTM {{.Type}}","message":"{{jsonEscape .Message}}"}`),
+			checks:  []check{{[]string{"notifications", "webhook", "template"}, maskedTemplate(`{"topic":"jeffalerts","title":"NTM {{.Type}}","message":"{{jsonEscape .Message}}"}`, ".Message .Type")}},
+			secrets: []string{"jeffalerts"},
+		},
+		{
+			name:    "ntfy topic in a URL path",
+			input:   "[legacy_integration]\nntfy = \"https://ntfy.sh/ntmalertsforjeffrey\"\ndocs = \"https://ntfy.sh/docs/publish\"\n",
+			checks:  []check{{[]string{"legacy_integration", "ntfy"}, "https://ntfy.sh/" + set}, {[]string{"legacy_integration", "docs"}, "https://ntfy.sh/docs/publish"}},
+			secrets: []string{"ntmalertsforjeffrey"},
+		},
+		{
+			name:    "Pushover body",
+			input:   webhook(`{"token":"aPoTk7Zq3xY9T7kP2mW8vR4nLqE5sB","user":"uPoUs3Hd8Jk2Lm9Qw4Er6Ty1Ui0OpZ","title":"NTM {{.Type}}","message":"{{jsonEscape .Message}}"}`),
+			checks:  []check{{[]string{"notifications", "webhook", "template"}, maskedTemplate(`{"token":"aPoTk7Zq3xY9T7kP2mW8vR4nLqE5sB","user":"uPoUs3Hd8Jk2Lm9Qw4Er6Ty1Ui0OpZ","title":"NTM {{.Type}}","message":"{{jsonEscape .Message}}"}`, ".Message .Type")}},
+			secrets: []string{"aPoTk7Zq3xY9T7kP2mW8vR4nLqE5sB", "uPoUs3Hd8Jk2Lm9Qw4Er6Ty1Ui0OpZ"},
+		},
+		{
+			name:    "bearer token in a text body",
+			input:   webhook(`Authorization Bearer abc123 for {{.Message}}`),
+			checks:  []check{{[]string{"notifications", "webhook", "template"}, maskedTemplate(`Authorization Bearer abc123 for {{.Message}}`, ".Message")}},
+			secrets: []string{"abc123"},
+		},
+		{
+			name:    "plain word given to a credential label by a constant",
+			input:   webhook(`{"api_key":"{{"plainword"}}","text":"{{.Message}}"}`),
+			checks:  []check{{[]string{"notifications", "webhook", "template"}, maskedTemplate(`{"api_key":"{{"plainword"}}","text":"{{.Message}}"}`, ".Message")}},
+			secrets: []string{"plainword"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			out, err := ScrubConfigTOML([]byte(tc.input))
+			if err != nil {
+				t.Fatalf("ScrubConfigTOML: %v", err)
+			}
+			var decoded map[string]any
+			if _, err := toml.Decode(string(out), &decoded); err != nil {
+				t.Fatalf("scrubbed config is not valid TOML: %v\n%s", err, out)
+			}
+			for _, secret := range append(tc.secrets, "WbHk9Zq3xY9T7kP2mW8vR4nL") {
+				if strings.Contains(string(out), secret) {
+					t.Errorf("scrubbed config still contains %q:\n%s", secret, out)
+				}
+			}
+			for _, c := range tc.checks {
+				var at any = decoded
+				for _, key := range c.path {
+					switch v := at.(type) {
+					case map[string]any:
+						at = v[key]
+					case []map[string]any:
+						i, _ := strconv.Atoi(key)
+						at = nil
+						if i < len(v) {
+							at = v[i]
+						}
+					default:
+						at = nil
+					}
+				}
+				if !reflect.DeepEqual(at, c.want) {
+					t.Errorf("%s = %#v,\nwant %#v\n%s", strings.Join(c.path, "."), at, c.want, out)
+				}
+			}
+		})
+	}
+}
+
+// bd-bwjai: random tokens of the shapes services issue, generated from a
+// fixed seed, are masked wherever a config can carry one: as a key name in
+// an ordinary table, as a header name, and in webhook template text. Letting
+// GitHub, OpenAI and camelCase names through must not let a random token
+// that happens to mix case through; a lowercase token of 20 letters reads as
+// a word in a name and is checked in template text only.
+func TestScrubConfigTOMLMasksRandomTokensInEveryPosition(t *testing.T) {
+	t.Parallel()
+	r := rand.New(rand.NewSource(20261209))
+	const base62 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+	const hex = "0123456789abcdef"
+	gen := func(alphabet string, n int) string {
+		b := make([]byte, n)
+		for i := range b {
+			b[i] = alphabet[r.Intn(len(alphabet))]
+		}
+		return string(b)
+	}
+	dashed := func(groups, n int) func() string {
+		return func() string {
+			parts := make([]string, groups)
+			for i := range parts {
+				parts[i] = gen(base62, n)
+			}
+			return strings.Join(parts, "-")
+		}
+	}
+	positions := map[string]func(string) string{
+		"key name":    func(tok string) string { return fmt.Sprintf("[models.claude]\n%q = \"claude-opus-4-5\"\n", tok) },
+		"header name": func(tok string) string { return fmt.Sprintf("[notifications.webhook.headers]\n%q = \"1\"\n", tok) },
+		"template text": func(tok string) string {
+			return "[notifications.webhook]\ntemplate = '{\"t\":\"" + tok + "\",\"m\":\"{{.Message}}\"}'\n"
+		},
+	}
+	for _, shape := range []struct {
+		name      string
+		make      func() string
+		positions []string
+	}{
+		{"base62 20", func() string { return gen(base62, 20) }, []string{"key name", "header name", "template text"}},
+		{"base62 32", func() string { return gen(base62, 32) }, []string{"key name", "header name", "template text"}},
+		{"hex 40", func() string { return gen(hex, 40) }, []string{"key name", "header name", "template text"}},
+		{"uuid", func() string {
+			return gen(hex, 8) + "-" + gen(hex, 4) + "-" + gen(hex, 4) + "-" + gen(hex, 4) + "-" + gen(hex, 12)
+		}, []string{"key name", "header name", "template text"}},
+		{"slack bot token", func() string {
+			return "xoxb-" + gen("0123456789", 12) + "-" + gen("0123456789", 13) + "-" + gen(base62, 24)
+		}, []string{"key name", "header name", "template text"}},
+		{"dash-split 4x6", dashed(4, 6), []string{"header name", "template text"}},
+		{"dash-split 5x5", dashed(5, 5), []string{"header name", "template text"}},
+		{"lowercase 20", func() string { return gen("abcdefghijklmnopqrstuvwxyz", 20) }, []string{"template text"}},
+	} {
+		for i := 0; i < 200; i++ {
+			tok := shape.make()
+			for _, position := range shape.positions {
+				out, err := ScrubConfigTOML([]byte(positions[position](tok)))
+				if err != nil {
+					t.Fatalf("%s %q as %s: ScrubConfigTOML: %v", shape.name, tok, position, err)
+				}
+				if strings.Contains(string(out), tok) {
+					t.Fatalf("%s token %q kept as a %s:\n%s", shape.name, tok, position, out)
+				}
+			}
 		}
 	}
 }

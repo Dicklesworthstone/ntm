@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"text/template/parse"
+	"unicode"
 
 	"github.com/BurntSushi/toml"
 )
@@ -29,7 +30,10 @@ const ConfigCredentialMarker = "<set>"
 //     agent_mail_project_key, a project path), credential, authorization,
 //     bearer, jwt, cookie or header, singular or plural (a number under a
 //     plural name, such as max_tokens, is a count and stays), any auth*
-//     key, and every value of an env table (command_hooks[].env).
+//     key, and every value of an env table (command_hooks[].env). A field
+//     the config structs define as something else keeps its value
+//     (nonCredentialConfigFields: a [[palette]] entry's key is its
+//     keybinding).
 //   - Strings under a webhook table or key (notifications.webhook.url) that
 //     hold an address carry their secret in the path and become
 //     ConfigCredentialMarker.
@@ -43,16 +47,20 @@ const ConfigCredentialMarker = "<set>"
 //     it holds "://" or a user:password@ form, it becomes
 //     ConfigCredentialMarker whole.
 //   - A webhook payload template (notifications.webhook.template) stays
-//     readable only when its literal text and constants are plain words; a
-//     payload can carry a service's token in its text (a Pushover body), so
-//     any other template becomes ConfigCredentialMarker with its length and
-//     the fields it uses (scrubConfigTemplate).
+//     readable only when its literal text and constants are plain words
+//     (lower, UPPER, Capitalized or camelCase such as GitHub, numbers of up
+//     to 8 digits, #rrggbb colours, @mentions) and give no credential-named
+//     label (token, api_key, topic) a value; a payload can carry a
+//     service's token in its text (a Pushover body), so any other template
+//     becomes ConfigCredentialMarker with its length and the fields it uses
+//     (scrubConfigTemplate).
 //   - A table key name that may itself be a credential (a token used as a
-//     table name, a webhook URL as a key) becomes ConfigCredentialMarker,
-//     numbered <set-2>, <set-3>... when a table holds several; under a
-//     credential table (headers, env, secrets) any name that is not plain
-//     words does. Header and variable names such as Authorization and
-//     DEPLOY_KEY, and model names such as claude-3-5-sonnet-20241022, stay
+//     table name, a UUID, a webhook URL as a key) becomes
+//     ConfigCredentialMarker, numbered <set-2>, <set-3>... when a table holds
+//     several; under a credential table (headers, env, secrets) any name
+//     that is not plain words does. Header and variable names such as
+//     Authorization, X-GitHub-Event and DEPLOY_KEY, model names such as
+//     claude-3-5-sonnet-20241022, and camelCase names stay
 //     (configNameMayHoldCredential).
 //
 // Everything else is kept readable. Callers still run regex redaction over
@@ -71,7 +79,7 @@ func ScrubConfigTOML(data []byte) ([]byte, error) {
 		delete(enc, "keyring")
 		delete(enc, "key_command")
 	}
-	scrubConfigTable(values, false)
+	scrubConfigTable(values, "", false)
 	var out bytes.Buffer
 	if err := toml.NewEncoder(&out).Encode(values); err != nil {
 		return nil, fmt.Errorf("encode scrubbed config: %w", err)
@@ -91,6 +99,13 @@ var credentialConfigKeySuffixes = []string{
 // nonCredentialConfigKeySuffixes end like a credential key but name
 // something else: an Agent Mail project key is the project's path.
 var nonCredentialConfigKeySuffixes = []string{"projectkey", "projectkeys"}
+
+// nonCredentialConfigFields are config fields, by table path (an array of
+// tables adds no index), whose names end like a credential key's but that
+// the config structs define as something else: a [[palette]] entry's key is
+// the keybinding that runs its command (config.PaletteCmd.Key). A bare key
+// anywhere else is still read as a credential.
+var nonCredentialConfigFields = map[string]bool{"palette.key": true}
 
 // credentialConfigTables are tables whose every value is a credential.
 var credentialConfigTables = map[string]bool{
@@ -144,51 +159,129 @@ func isConfigCount(name string, value any) bool {
 	return false
 }
 
-func scrubConfigTable(table map[string]any, inWebhook bool) {
+// scrubConfigTable scrubs table, found at path (its table keys joined by
+// dots, "" for the document).
+func scrubConfigTable(table map[string]any, path string, inWebhook bool) {
 	var secretKeys []string
 	for key, value := range table {
 		name := normalizeConfigKey(key)
+		field := key
+		if path != "" {
+			field = path + "." + key
+		}
 		switch {
+		case nonCredentialConfigFields[field]:
+			table[key] = scrubConfigValue(value, field, inWebhook)
 		case isCredentialConfigKey(name) && !isConfigCount(name, value):
 			table[key] = maskConfigValue(value)
 		case strings.Contains(name, "webhook"):
 			if s, ok := value.(string); ok {
 				table[key] = maskConfigValue(s)
 			} else {
-				table[key] = scrubConfigValue(value, true)
+				table[key] = scrubConfigValue(value, field, true)
 			}
 		case inWebhook && strings.HasSuffix(name, "template"):
 			table[key] = scrubConfigTemplate(value)
 		case hasConfigKeySuffix(name, urlConfigKeySuffixes):
-			table[key] = scrubConfigAddress(value, inWebhook)
+			table[key] = scrubConfigAddress(value, field, inWebhook)
 		default:
-			table[key] = scrubConfigValue(value, inWebhook)
+			table[key] = scrubConfigValue(value, field, inWebhook)
 		}
-		if configNameMayHoldCredential(key, inWebhook, false) {
+		if configNameMayHoldCredential(key, inWebhook, configKeyName) {
 			secretKeys = append(secretKeys, key)
 		}
 	}
 	maskConfigKeys(table, secretKeys)
 }
 
-// configNameMayHoldCredential reports whether s, a table key name or text in
-// a webhook template, may carry a credential: the URL rules would change it
-// (a URL with a secret, a user:password@ form; with strict, any URL), or a
-// run of its letters and digits does not read as a word (plainConfigWord).
-// With strict, every run must be a word of at most 24 characters, the limit
-// for a plain URL path segment. Without it, only a run of 16 or more counts,
-// so model names (claude-3-5-sonnet-20241022, qwen2.5-coder:32b) and labels
-// stay while a token used as a name (a GitHub token, a Pushover key) does
-// not.
-func configNameMayHoldCredential(s string, inWebhook, strict bool) bool {
-	if scrubConfigURL(s, inWebhook || strict) != s {
+// configTextKind is where a string the credential rules judge appears.
+type configTextKind int
+
+const (
+	// configKeyName is the key of an ordinary table (a model name, an
+	// alias, a route) or a name a webhook template refers to.
+	configKeyName configTextKind = iota
+	// configCredentialName is the key of a credential table (headers, env,
+	// secrets): a header or variable name.
+	configCredentialName
+	// configPayloadText is literal text in a webhook payload template.
+	configPayloadText
+)
+
+// configTokenLength is how many characters of runs that do not read as
+// words (configWordShape) make a key name a possible credential, counted
+// over the whole name: a token split by dashes or underscores
+// (xoxb-...-abcdEFGH-ijklMNOP-...) has as much entropy as one unbroken run.
+const configTokenLength = 16
+
+// configNameMayHoldCredential reports whether s, a key name or text in a
+// webhook template (kind says which), may carry a credential:
+//
+//   - the URL rules would change it: a URL with a secret, a user:password@
+//     form; for anything but an ordinary key name, any URL;
+//   - it holds a UUID (8-4-4-4-12 hex digits), a common key shape;
+//   - one of its tokens (text between spaces, quotes and JSON punctuation)
+//     runs more than one camelCase word together (two in an ordinary key
+//     name): a real name has one (X-GitHub-Event), a random token split by
+//     dashes reads as several;
+//   - an ordinary key name: its runs of letters and digits that do not read
+//     as words (configWordShape) add up to configTokenLength characters or
+//     more, a camelCase run counting half, so model names
+//     (claude-3-5-sonnet-20241022, qwen2.5-coder:32b), camelCase names and
+//     labels stay while a token used as a name (a GitHub token, a Pushover
+//     key, a dash-split Slack token) does not;
+//   - a credential table's key or payload text: any run does not read as a
+//     word, or is longer than a word is: 24 characters for a header or
+//     variable name (PYTHONDONTWRITEBYTECODE), 15 in payload text, where a
+//     long lowercase run is as likely a topic or token as a word. In payload
+//     text a #rrggbb colour is not a run.
+func configNameMayHoldCredential(s string, inWebhook bool, kind configTextKind) bool {
+	if scrubConfigURL(s, inWebhook || kind != configKeyName) != s {
 		return true
 	}
-	for _, run := range configWordRuns(s) {
-		if plainConfigWord(run) && (!strict || len(run) <= 24) {
-			continue
+	if configHoldsUUID(s) {
+		return true
+	}
+	// A name or a word of prose runs at most one camelCase word into its
+	// dashes and dots (X-GitHub-Event); a random token split by dashes
+	// (XOPKH-TehmJ-yRsn0-OEYFz) reads as several.
+	maxCompounds := 1
+	if kind == configKeyName {
+		maxCompounds = 2
+	}
+	for _, chunk := range strings.FieldsFunc(s, isConfigChunkBreak) {
+		compounds := 0
+		for _, run := range configWordRuns(chunk) {
+			if configWordShape(run) == configCompoundWord {
+				compounds++
+			}
 		}
-		if strict || len(run) >= 16 {
+		if compounds > maxCompounds {
+			return true
+		}
+	}
+	if kind == configKeyName {
+		// Twice the characters of runs that are not words, plus those of
+		// camelCase runs, which a random run matches by chance more often
+		// than a plain word.
+		weight := 0
+		for _, run := range configWordRuns(s) {
+			switch configWordShape(run) {
+			case configNotAWord:
+				weight += 2 * len(run)
+			case configCompoundWord:
+				weight += len(run)
+			}
+		}
+		return weight >= 2*configTokenLength
+	}
+	longestWord := 24
+	if kind == configPayloadText {
+		longestWord = 15
+		s = withoutConfigColours(s)
+	}
+	for _, run := range configWordRuns(s) {
+		if !plainConfigWord(run) || len(run) > longestWord {
 			return true
 		}
 	}
@@ -197,27 +290,174 @@ func configNameMayHoldCredential(s string, inWebhook, strict bool) bool {
 
 // configWordRuns splits s into its runs of ASCII letters and digits.
 func configWordRuns(s string) []string {
-	return strings.FieldsFunc(s, func(r rune) bool {
-		return (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9')
-	})
+	return strings.FieldsFunc(s, func(r rune) bool { return !isConfigWordByte(r) })
+}
+
+func isConfigWordByte[T byte | rune](c T) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+// isConfigChunkBreak reports whether r separates the tokens of a text:
+// space, a quote, or JSON punctuation other than ':'. A token keeps its
+// dashes, dots, slashes, colons and base64 characters.
+func isConfigChunkBreak(r rune) bool {
+	return unicode.IsSpace(r) || strings.ContainsRune("\"'`,;{}[]()<>", r)
+}
+
+func isConfigHexByte[T byte | rune](c T) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+// configHoldsUUID reports whether s holds a UUID: hex groups of 8, 4, 4, 4
+// and 12 digits joined by dashes.
+func configHoldsUUID(s string) bool {
+	pieces := strings.FieldsFunc(s, func(r rune) bool { return r != '-' && !isConfigHexByte(r) })
+	for _, piece := range pieces {
+		groups := strings.Split(piece, "-")
+		for i := 0; i+5 <= len(groups); i++ {
+			if len(groups[i]) == 8 && len(groups[i+1]) == 4 && len(groups[i+2]) == 4 &&
+				len(groups[i+3]) == 4 && len(groups[i+4]) == 12 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// withoutConfigColours blanks the CSS colours (#36a64f, #fff) in s: a Slack
+// attachment's colour is not a credential.
+func withoutConfigColours(s string) string {
+	b := []byte(s)
+	for i := 0; i < len(b); i++ {
+		if b[i] != '#' {
+			continue
+		}
+		j := i + 1
+		for j < len(b) && isConfigHexByte(b[j]) {
+			j++
+		}
+		if n := j - i - 1; (n == 3 || n == 4 || n == 6 || n == 8) && (j == len(b) || !isConfigWordByte(b[j])) {
+			for k := i; k < j; k++ {
+				b[k] = ' '
+			}
+		}
+		i = j - 1
+	}
+	return string(b)
 }
 
 // plainConfigWord reports whether run, letters and digits only, reads as a
-// word rather than a random token: its letters keep one case pattern (lower,
-// UPPER or Capitalized) and at most three digits follow them (S3, HTTP2,
-// SHA256, v1), or it is a number of at most four digits. A token mixes case
-// or interleaves digits (azGDORePK8gMaC0, 16C7e42F292c).
+// word rather than a random token (configWordShape).
 func plainConfigWord(run string) bool {
+	return configWordShape(run) != configNotAWord
+}
+
+// configWordKind is how a run of letters and digits reads (configWordShape).
+type configWordKind int
+
+const (
+	// configNotAWord is a random-looking run: digits inside letters
+	// (azGDORePK8gMaC0, 16C7e42F292c), case mixed at random
+	// (xKqPzLmNwRtYvBcDfGhJ, abcdEFGH), or a number of more than 8 digits.
+	configNotAWord configWordKind = iota
+	// configSimpleWord keeps one case pattern (lower, UPPER, Capitalized)
+	// with at most three digits after it (S3, HTTP2, SHA256, v1), or is a
+	// number of at most 8 digits (a count, a date such as 20241022, a colour
+	// such as 15158332).
+	configSimpleWord
+	// configCompoundWord runs words together in camelCase or PascalCase
+	// (configCompoundLetters), with at most three digits after them
+	// (MarkdownV2).
+	configCompoundWord
+)
+
+// configWordShape classes run, letters and digits only.
+func configWordShape(run string) configWordKind {
 	letters := strings.TrimRight(run, "0123456789")
 	digits := len(run) - len(letters)
 	if letters == "" {
-		return digits <= 4
+		if digits <= 8 {
+			return configSimpleWord
+		}
+		return configNotAWord
 	}
 	if digits > 3 || strings.ContainsAny(letters, "0123456789") {
-		return false
+		return configNotAWord
 	}
 	lower := strings.ToLower(letters)
-	return letters == lower || letters == strings.ToUpper(letters) || letters[1:] == lower[1:]
+	if letters == lower || letters == strings.ToUpper(letters) || letters[1:] == lower[1:] {
+		return configSimpleWord
+	}
+	if configCompoundLetters(letters) {
+		return configCompoundWord
+	}
+	return configNotAWord
+}
+
+// configCompoundLetters reports whether letters, mixed case, read as at most
+// four words run together: an optional lowercase word, then Capitalized
+// words and acronyms (at most four capitals before a word, three at the
+// end), with at most one of them short (a lowercase or Capitalized word of
+// one or two letters, a one-capital acronym): GitHub, OpenAI, iOS, macOS,
+// eBay, MySQL, OAuth, LinkedIn, ChatGPT, JSONPath, XMLHttpRequest,
+// dangerouslySkipPermissions. A random run changes case more often and in
+// shorter steps (xKqPzLmNwRtYvBcDfGhJ, wAVzAw, azPyI) or ends in a long
+// capital run (abcdEFGH).
+func configCompoundLetters(letters string) bool {
+	isUpper := func(c byte) bool { return c >= 'A' && c <= 'Z' }
+	words, short := 0, 0
+	for i := 0; i < len(letters); words++ {
+		start := i
+		if !isUpper(letters[i]) {
+			// Only the first word starts lowercase; every later one
+			// starts at a capital and takes the lowercase after it.
+			if i > 0 {
+				return false
+			}
+			for i < len(letters) && !isUpper(letters[i]) {
+				i++
+			}
+			if i-start < 3 {
+				short++
+			}
+			continue
+		}
+		j := i
+		for j < len(letters) && isUpper(letters[j]) {
+			j++
+		}
+		switch {
+		case j-i == 1 && j < len(letters):
+			// A Capitalized word.
+			for j < len(letters) && !isUpper(letters[j]) {
+				j++
+			}
+			if j-start < 3 {
+				short++
+			}
+			i = j
+		case j == len(letters):
+			// An acronym that ends the run (OpenAI, iOS).
+			if j-i > 3 {
+				return false
+			}
+			if j-i == 1 {
+				short++
+			}
+			i = j
+		default:
+			// Capitals before a lowercase letter: an acronym whose last
+			// capital starts the next word (XMLHttp, OAuth).
+			if j-1-i > 4 {
+				return false
+			}
+			if j-1-i == 1 {
+				short++
+			}
+			i = j - 1
+		}
+	}
+	return words <= 4 && short <= 1
 }
 
 // maskConfigKeys renames each of keys in table to ConfigCredentialMarker,
@@ -283,19 +523,68 @@ func scrubConfigTemplate(value any) any {
 }
 
 // plainConfigTemplateText reports whether text, literal text or a constant
-// in a webhook template, holds only plain words: configNameMayHoldCredential
-// finds nothing in it in strict mode, and no word is credential-named (the
-// "token" of {"token":"..."}).
-func plainConfigTemplateText(text string) bool {
-	if configNameMayHoldCredential(text, true, true) {
-		return false
+// in a webhook template, holds only plain words (configNameMayHoldCredential
+// finds nothing in it as payload text) and gives no credential-named label a
+// value of its own (configCredentialLabel: the "token" of {"token":"abc"}).
+// openLabel reports that text ends where such a label's value begins, so
+// the template's next piece is that value.
+func plainConfigTemplateText(text string) (plain, openLabel bool) {
+	if configNameMayHoldCredential(text, true, configPayloadText) {
+		return false, false
 	}
-	for _, run := range configWordRuns(text) {
-		if isCredentialConfigKey(strings.ToLower(run)) {
-			return false
+	literal, open := configCredentialLabel(text)
+	return !literal, open
+}
+
+// configCredentialLabel finds the credential-named words in text
+// (isCredentialConfigKey, or an ntfy "topic", which is the topic's only
+// secret) used as labels: followed, past a closing quote, by ':' or '=', or
+// for "Bearer" by a space. literal reports a label whose value text itself
+// carries: a scalar, not an empty string, an object or a list, and not a
+// count under a plural name (tokens: 1200). open reports that text ends with
+// a label, so its value is whatever comes next. A credential word in prose
+// ("rotate the API key") labels nothing.
+func configCredentialLabel(text string) (literal, open bool) {
+	for i := 0; i < len(text); {
+		if !isConfigWordByte(text[i]) {
+			i++
+			continue
+		}
+		j := i
+		for j < len(text) && isConfigWordByte(text[j]) {
+			j++
+		}
+		word := strings.ToLower(text[i:j])
+		i = j
+		if !isCredentialConfigKey(word) && word != "topic" {
+			continue
+		}
+		if word == "bearer" {
+			// An HTTP auth scheme: its credential follows after a space.
+			if after := strings.TrimLeft(text[j:], " \t"); after != text[j:] && after != "" && isConfigWordByte(after[0]) {
+				return true, false
+			}
+		}
+		rest := strings.TrimLeft(text[j:], "\"'` \t")
+		if rest == "" || (rest[0] != ':' && rest[0] != '=') {
+			continue
+		}
+		value := strings.TrimLeft(rest[1:], " \t")
+		if value != "" && strings.ContainsRune("\"'`", rune(value[0])) {
+			value = value[1:]
+		}
+		switch {
+		case value == "":
+			open = true
+		case strings.ContainsRune("\"'`{[,}]", rune(value[0])):
+			// An empty string, an object or a list: no value here.
+		case strings.HasSuffix(word, "s") && value[0] >= '0' && value[0] <= '9':
+			// A count under a plural name.
+		default:
+			return true, false
 		}
 	}
-	return true
+	return false, open
 }
 
 // configTemplateScan walks a parsed webhook template. Every piece of the
@@ -304,10 +593,24 @@ func plainConfigTemplateText(text string) bool {
 type configTemplateScan struct {
 	secret bool
 	fields map[string]bool
+	// openLabel is set while the last literal text ended with a
+	// credential-named label, so a constant that follows is its value.
+	openLabel bool
 }
 
 func (s *configTemplateScan) text(text string) {
-	if !plainConfigTemplateText(text) {
+	plain, open := plainConfigTemplateText(text)
+	if !plain {
+		s.secret = true
+	}
+	s.openLabel = open
+}
+
+// constant checks a constant the template writes ({{"..."}}, a number, a
+// template name): plain words, and not the value of a credential label the
+// text before it opened.
+func (s *configTemplateScan) constant(text string) {
+	if plain, _ := plainConfigTemplateText(text); !plain || s.openLabel {
 		s.secret = true
 	}
 }
@@ -316,7 +619,7 @@ func (s *configTemplateScan) text(text string) {
 // which a writer could also fill with a token.
 func (s *configTemplateScan) idents(idents ...string) bool {
 	for _, ident := range idents {
-		if configNameMayHoldCredential(ident, false, false) {
+		if configNameMayHoldCredential(ident, false, configKeyName) {
 			s.secret = true
 			return false
 		}
@@ -337,9 +640,9 @@ func (s *configTemplateScan) node(node parse.Node) {
 	case *parse.CommentNode:
 		s.text(n.Text)
 	case *parse.StringNode:
-		s.text(n.Text)
+		s.constant(n.Text)
 	case *parse.NumberNode:
-		s.text(n.Text)
+		s.constant(n.Text)
 	case *parse.ActionNode:
 		s.node(n.Pipe)
 	case *parse.PipeNode:
@@ -373,7 +676,7 @@ func (s *configTemplateScan) node(node parse.Node) {
 	case *parse.WithNode:
 		s.branch(&n.BranchNode)
 	case *parse.TemplateNode:
-		s.text(n.Name)
+		s.constant(n.Name)
 		s.node(n.Pipe)
 	case *parse.DotNode, *parse.NilNode, *parse.BoolNode, *parse.BreakNode, *parse.ContinueNode:
 	default:
@@ -390,7 +693,7 @@ func (s *configTemplateScan) branch(n *parse.BranchNode) {
 
 // scrubConfigAddress scrubs the value of a URL-named key: a string, or a list
 // of them, that is not a full URL is masked whole.
-func scrubConfigAddress(value any, inWebhook bool) any {
+func scrubConfigAddress(value any, path string, inWebhook bool) any {
 	switch v := value.(type) {
 	case string:
 		if _, ok := parseFullConfigURL(v); !ok {
@@ -399,24 +702,25 @@ func scrubConfigAddress(value any, inWebhook bool) any {
 		return scrubConfigURL(v, inWebhook)
 	case []any:
 		for i, elem := range v {
-			v[i] = scrubConfigAddress(elem, inWebhook)
+			v[i] = scrubConfigAddress(elem, path, inWebhook)
 		}
 		return v
 	}
-	return scrubConfigValue(value, inWebhook)
+	return scrubConfigValue(value, path, inWebhook)
 }
 
-func scrubConfigValue(value any, inWebhook bool) any {
+// scrubConfigValue scrubs value, found at path (see scrubConfigTable).
+func scrubConfigValue(value any, path string, inWebhook bool) any {
 	switch v := value.(type) {
 	case map[string]any:
-		scrubConfigTable(v, inWebhook)
+		scrubConfigTable(v, path, inWebhook)
 	case []map[string]any:
 		for _, table := range v {
-			scrubConfigTable(table, inWebhook)
+			scrubConfigTable(table, path, inWebhook)
 		}
 	case []any:
 		for i, elem := range v {
-			v[i] = scrubConfigValue(elem, inWebhook)
+			v[i] = scrubConfigValue(elem, path, inWebhook)
 		}
 	case string:
 		return scrubConfigURL(v, inWebhook)
@@ -440,7 +744,7 @@ func maskConfigValue(value any) any {
 		var secretKeys []string
 		for key, elem := range v {
 			v[key] = maskConfigValue(elem)
-			if configNameMayHoldCredential(key, true, true) {
+			if configNameMayHoldCredential(key, true, configCredentialName) {
 				secretKeys = append(secretKeys, key)
 			}
 		}
@@ -472,20 +776,35 @@ func parseFullConfigURL(s string) (*url.URL, bool) {
 // mayHoldConfigCredential reports whether s, which is not a full URL, may
 // still carry a credential: it holds "://" (a URL net/url rejected, such as
 // a password with a character URLs do not allow, or one after a leading
-// space), or a user:password@ form. An address such as ops@example.test or
-// git@host:repo has no colon before its "@" and stays readable.
+// space), or a user:password@ form: an "@" right after a character that is
+// not a space or a quote, with a colon before it since the last quote (a
+// JSON string's start), so a password with a space or a comma still counts.
+// An address such as ops@example.test or git@host:repo has no colon before
+// its "@", and a mention ({"text":"@here ..."}, "Alert: @channel") has no
+// user or password right before it; both stay readable.
 func mayHoldConfigCredential(s string) bool {
 	if strings.Contains(s, "://") {
 		return true
 	}
-	at := strings.LastIndex(s, "@")
-	return at > 0 && strings.Contains(s[:at], ":")
+	for at := 1; at < len(s); at++ {
+		if s[at] != '@' || strings.ContainsRune(" \t\r\n\"'`", rune(s[at-1])) {
+			continue
+		}
+		start := strings.LastIndexAny(s[:at], "\"'`@") + 1
+		if strings.Contains(s[start:at], ":") {
+			return true
+		}
+	}
+	return false
 }
 
 // plainConfigURLPath reports whether every segment of an escaped URL path is
 // a plain lowercase word (letters, '.', '-', '_') or a version tag such as
 // v1, and so cannot hold a token. Anything else may be a secret: Telegram
-// puts its bot token in the path, Discord and Slack their webhook tokens.
+// puts its bot token in the path, Discord and Slack their webhook tokens. A
+// word longer than 15 letters is as likely an ntfy topic (whose name is its
+// only secret) or a lowercase token as a word, and a segment of more than
+// 24 characters is not plain either.
 func plainConfigURLPath(path string) bool {
 	for _, segment := range strings.Split(strings.Trim(path, "/"), "/") {
 		if segment == "" {
@@ -493,6 +812,11 @@ func plainConfigURLPath(path string) bool {
 		}
 		if len(segment) > 24 {
 			return false
+		}
+		for _, word := range configWordRuns(segment) {
+			if len(word) > 15 {
+				return false
+			}
 		}
 		version := len(segment) > 1 && segment[0] == 'v'
 		for i, r := range segment {

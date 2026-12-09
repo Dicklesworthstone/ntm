@@ -164,6 +164,74 @@ esac
 	}
 }
 
+// S4-R1: the sidebar gives the quota panel at most 12 rows, and the panel kept
+// 2 of them for provider lines, so with four providers it showed one and "+3
+// more", the providers in alphabetical order: codex at 98% of its weekly cap
+// was hidden behind an idle claude. Through the real fetch (caut's poller)
+// and the real sidebar, every provider now has its line, closest to a limit
+// first.
+func TestDashboardSidebarQuotaPanelShowsEveryProviderClosestToALimitFirst(t *testing.T) {
+	binDir := t.TempDir()
+	script := `#!/bin/sh
+provider=
+while [ $# -gt 0 ]; do
+  case "$1" in --provider) provider=$2; shift 2 ;; *) shift ;; esac
+done
+case "$provider" in
+  claude) echo '{"schemaVersion":"caut.v1","generatedAt":"2030-01-01T00:00:00Z","command":"usage","data":[{"provider":"claude","source":"oauth","usage":{"primary":{"usedPercent":4.0,"windowMinutes":300},"secondary":{"usedPercent":36.0,"windowMinutes":10080},"updatedAt":"2030-01-01T00:00:00Z"}}],"errors":[]}' ;;
+  codex) echo '{"schemaVersion":"caut.v1","generatedAt":"2026-12-08T08:19:40Z","command":"usage","data":[{"provider":"codex","source":"oauth","usage":{"ordinaryUsageAllowed":true,"secondary":{"usedPercent":98.0,"windowMinutes":10080,"resetsAt":"2026-12-14T20:55:36Z"},"updatedAt":"2026-12-08T08:19:40Z"}}],"errors":[]}' ;;
+  cursor) echo '{"schemaVersion":"caut.v1","generatedAt":"2026-11-15T00:00:00Z","command":"usage","data":[{"provider":"cursor","source":"web","usage":{"primary":{"usedPercent":44.0,"windowMinutes":43200},"updatedAt":"2026-11-15T00:00:00Z"}}],"errors":[]}' ;;
+  gemini) echo '{"schemaVersion":"caut.v1","generatedAt":"2030-01-01T00:00:00Z","command":"usage","data":[{"provider":"gemini","source":"oauth","usage":{"primary":{"usedPercent":75.0,"resetsAt":"2030-01-02T04:04:05Z"},"tertiary":{"usedPercent":100.0,"resetsAt":"2030-01-02T03:04:05Z"},"scoped":[{"label":"gemini-2.5-flash-lite","kind":"REQUESTS","isActive":false,"window":{"usedPercent":100.0,"resetsAt":"2030-01-02T03:04:05Z"}},{"label":"gemini-2.5-pro","kind":"INPUT_TOKENS","isActive":false,"window":{"usedPercent":75.0,"resetsAt":"2030-01-02T04:04:05Z"}}],"updatedAt":"2030-01-01T00:00:00Z"}}],"errors":[]}' ;;
+  *) printf '{"schemaVersion":"caut.v1","generatedAt":"2030-01-01T00:00:00Z","command":"usage","data":[],"errors":["%s: not configured"]}\n' "$provider" ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(binDir, "caut"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	cache := caut.GetGlobalPoller().GetCache()
+	cache.Clear()
+	t.Cleanup(cache.Clear)
+
+	m := newTestModel(140)
+	updated, cmd := m.Update(keyRune('$'))
+	next := updated.(Model)
+	if !next.showQuotaPanel || cmd == nil {
+		t.Fatal("expected '$' to show the quota panel and fetch its data")
+	}
+	quotaMsg, ok := cmd().(QuotaStatusMsg)
+	if !ok {
+		t.Fatal("quota fetch did not return a QuotaStatusMsg")
+	}
+	updated, _ = next.Update(quotaMsg)
+	next = updated.(Model)
+
+	rendered := status.StripANSI(next.renderSidebar(90, 60))
+	var order []string
+	for _, line := range strings.Split(rendered, "\n") {
+		for _, want := range []struct{ provider, reading string }{
+			{"gemini", "Pro 75%  gemini-2.5-flash-lite 100%"},
+			{"codex", "Weekly 98%"},
+			{"cursor", "Total 44%"},
+			{"claude", "Weekly 36%"},
+		} {
+			if strings.Contains(line, want.provider+"  "+want.reading) {
+				order = append(order, want.provider)
+			}
+		}
+		if strings.Contains(line, " more") {
+			t.Errorf("quota panel cut a provider: %q\n%s", line, rendered)
+		}
+	}
+	if got, want := strings.Join(order, ","), "gemini,codex,cursor,claude"; got != want {
+		t.Fatalf("quota panel provider lines = %q, want %q (each provider, closest to a limit first):\n%s", got, want, rendered)
+	}
+	// The gemini-2.5-pro bucket is the Pro reading itself (S4-N2).
+	if strings.Contains(rendered, "gemini-2.5-pro") {
+		t.Errorf("quota panel lists gemini's Pro bucket beside the Pro reading it is:\n%s", rendered)
+	}
+}
+
 func TestDashboardRateLimitToggleShowsPanelWithFixtureData(t *testing.T) {
 	oldFetch := dashboardFetchOAuthHealth
 	defer func() { dashboardFetchOAuthHealth = oldFetch }()

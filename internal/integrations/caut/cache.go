@@ -14,7 +14,9 @@ import (
 // ProviderDetail captures rate-window and account metadata parsed from caut
 // payloads. WindowMinutes, RateLimited, ResetAt and ResetDescription are the
 // binding window's (caut.ProviderPayload.QuotaWindow), the one the provider's
-// quota percentage is read from; WindowLabel names it.
+// quota percentage is read from; WindowLabel names it ("Weekly", gemini's
+// "Pro" or its "All models" bucket). HasUsageData is caut reporting any
+// window, a model-scoped one included.
 type ProviderDetail struct {
 	Provider         string `json:"provider"`
 	AccountEmail     string `json:"account_email,omitempty"`
@@ -27,7 +29,8 @@ type ProviderDetail struct {
 	// ScopedWindows are the provider's model-scoped windows
 	// (caut.ProviderPayload.ScopedWindows): each binds one model, never the
 	// account, so none of them sets the quota percentage or RateLimited. A
-	// spent one still stops an agent pinned to that model.
+	// spent one still stops an agent pinned to that model. The binding
+	// window is not among them.
 	ScopedWindows []WindowDetail `json:"scoped_windows,omitempty"`
 }
 
