@@ -75,13 +75,13 @@ type CreateSessionResult struct {
 	// tmux may have created the session before a later configuration error or
 	// cancellation. The caller must inspect it rather than assuming no effect.
 	CreationUncertain bool
-	// Lifetime is the physical session new-session created, observed right
-	// after it returned. Every later step (pane splits, staggers, layout)
-	// addresses the session by name, which other work can take over in the
-	// meantime, so a caller that must act only on the session it created
-	// binds to this rather than to whatever the name resolves to afterwards.
-	// Nil when the session was not created or the observation failed
-	// (LifetimeErr).
+	// Lifetime is the physical session new-session created, as new-session
+	// itself reported it (tmux.Client.CreateSessionLifetimeContext). Every
+	// later step (pane splits, staggers, layout) addresses the session by
+	// name, which other work can take over in the meantime, so a caller that
+	// must act only on the session it created binds to this rather than to
+	// whatever the name resolves to afterwards. Nil when the session was not
+	// created or new-session's report of it could not be read (LifetimeErr).
 	Lifetime    *tmux.SessionLifetime
 	LifetimeErr error
 	PaneIDs     []string
@@ -180,19 +180,17 @@ func (o *SessionOrchestrator) createSession(ctx context.Context, client *tmux.Cl
 		directory = spec.Panes[0].Project
 	}
 
-	// Create the session
-	if err := client.CreateSessionContext(ctx, spec.Name, directory); err != nil {
+	// Create the session. new-session itself reports the session it created,
+	// so no session that takes the name right after can be recorded instead.
+	lifetime, err := client.CreateSessionLifetimeContext(ctx, spec.Name, directory)
+	if err != nil && !errors.Is(err, tmux.ErrSessionLifetimeUnreadable) {
 		result.CreationUncertain = true
 		result.Error = fmt.Errorf("failed to create session %q: %w", spec.Name, err)
 		return result
 	}
 	result.Created = true
-	// The session exists even if ctx is canceled from here on.
-	observeCtx, cancelObserve := context.WithTimeout(context.WithoutCancel(ctx), tmux.DefaultCommandTimeout)
-	lifetime, err := client.ObserveSessionLifetimeContext(observeCtx, spec.Name)
-	cancelObserve()
 	if err != nil {
-		result.LifetimeErr = fmt.Errorf("observe the session created as %q: %w", spec.Name, err)
+		result.LifetimeErr = fmt.Errorf("identify the session created as %q: %w", spec.Name, err)
 	} else {
 		result.Lifetime = &lifetime
 	}

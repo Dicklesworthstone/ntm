@@ -1392,30 +1392,69 @@ func (c *Client) CreateSessionWithHistoryLimit(name, directory string, historyLi
 // CreateSessionWithHistoryLimitContext creates a new tmux session with a
 // custom scrollback limit and cancellation support.
 func (c *Client) CreateSessionWithHistoryLimitContext(ctx context.Context, name, directory string, historyLimit int) error {
+	_, err := c.createSessionContext(ctx, name, directory, historyLimit, false)
+	return err
+}
+
+// ErrSessionLifetimeUnreadable means tmux created the session, but what
+// new-session reported about it could not be read as a SessionLifetime.
+var ErrSessionLifetimeUnreadable = errors.New("new-session did not report a readable session identity")
+
+// CreateSessionLifetimeContext creates a session as CreateSessionContext does
+// and returns the physical session that new-session created. tmux reports it
+// from new-session itself (-P -F), so it is that session even if it is killed
+// or renamed and other work takes the name before this returns; observing the
+// name afterwards (ObserveSessionLifetimeContext) could see that work instead.
+//
+// Errors mean what CreateSessionContext's mean, except one wrapping
+// ErrSessionLifetimeUnreadable: the session was created and configured, but
+// its identity is unknown.
+func (c *Client) CreateSessionLifetimeContext(ctx context.Context, name, directory string) (SessionLifetime, error) {
+	out, err := c.createSessionContext(ctx, name, directory, DefaultHistoryLimit, true)
+	if err != nil {
+		return SessionLifetime{}, err
+	}
+	created, err := parseSessionLifetime(name, out)
+	if err != nil {
+		return SessionLifetime{}, fmt.Errorf("tmux session %q was created, but %w: %w", name, ErrSessionLifetimeUnreadable, err)
+	}
+	return created, nil
+}
+
+// createSessionContext runs new-session and sets the history limit. With
+// reportLifetime, new-session prints the created session's lifetime fields
+// (sessionLifetimeFormat), which are returned.
+func (c *Client) createSessionContext(ctx context.Context, name, directory string, historyLimit int, reportLifetime bool) (string, error) {
 	if ctx == nil {
-		return errors.New("tmux session creation context is required")
+		return "", errors.New("tmux session creation context is required")
 	}
 	if err := ValidateSessionName(name); err != nil {
-		return fmt.Errorf("invalid session name: %w", err)
+		return "", fmt.Errorf("invalid session name: %w", err)
 	}
-	if err := c.RunSilentContext(ctx, "new-session", "-d", "-s", name, "-c", directory,
-		"-x", strconv.Itoa(DefaultSessionWidth), "-y", strconv.Itoa(DefaultSessionHeight)); err != nil {
-		return err
+	args := []string{"new-session", "-d"}
+	if reportLifetime {
+		args = append(args, "-P", "-F", sessionLifetimeFormat)
+	}
+	args = append(args, "-s", name, "-c", directory,
+		"-x", strconv.Itoa(DefaultSessionWidth), "-y", strconv.Itoa(DefaultSessionHeight))
+	out, err := c.RunContext(ctx, args...)
+	if err != nil {
+		return "", err
 	}
 	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("tmux session %q was created before cancellation: %w", name, err)
+		return "", fmt.Errorf("tmux session %q was created before cancellation: %w", name, err)
 	}
 	if historyLimit > 0 {
 		// Set history-limit on the session so all panes (including those created
 		// later via split-window) inherit the larger scrollback buffer.
 		if err := c.RunSilentContext(ctx, "set-option", "-t", SessionOptionTarget(name), "history-limit", fmt.Sprintf("%d", historyLimit)); err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
-				return fmt.Errorf("tmux session %q was created before cancellation: %w", name, ctxErr)
+				return "", fmt.Errorf("tmux session %q was created before cancellation: %w", name, ctxErr)
 			}
-			return fmt.Errorf("tmux session %q was created but setting history limit failed: %w", name, err)
+			return "", fmt.Errorf("tmux session %q was created but setting history limit failed: %w", name, err)
 		}
 	}
-	return nil
+	return out, nil
 }
 
 // CreateSession creates a new tmux session (default client)
@@ -4462,6 +4501,22 @@ func (l SessionLifetime) condition() (string, error) {
 		"#{==:#{socket_path}," + formatLiteralEscaper.Replace(l.SocketPath) + "}}}}}", nil
 }
 
+// parseSessionLifetime reads sessionLifetimeFormat as tmux expanded it for the
+// session named name.
+func parseSessionLifetime(name, out string) (SessionLifetime, error) {
+	lifetime := SessionLifetime{Name: name}
+	// Only the socket path can contain the separator; it is the last field.
+	if fields := strings.SplitN(out, FieldSeparator, 4); len(fields) == 4 {
+		lifetime.ID, lifetime.SocketPath = fields[0], fields[3]
+		lifetime.ServerPID, _ = strconv.Atoi(fields[1])
+		lifetime.ServerStart, _ = strconv.ParseInt(fields[2], 10, 64)
+	}
+	if _, err := lifetime.condition(); err != nil {
+		return SessionLifetime{}, fmt.Errorf("session %q identity is unreadable: %w", name, err)
+	}
+	return lifetime, nil
+}
+
 // ObserveSessionLifetimeContext records the physical session that name
 // resolves to now. Destructive callers pass it to the guarded operations
 // below so later reads and mutations can reach only that session.
@@ -4476,15 +4531,9 @@ func (c *Client) ObserveSessionLifetimeContext(ctx context.Context, name string)
 	if err != nil {
 		return SessionLifetime{}, err
 	}
-	observed := SessionLifetime{Name: name}
-	// Only the socket path can contain the separator; it is the last field.
-	if fields := strings.SplitN(out, FieldSeparator, 4); len(fields) == 4 {
-		observed.ID, observed.SocketPath = fields[0], fields[3]
-		observed.ServerPID, _ = strconv.Atoi(fields[1])
-		observed.ServerStart, _ = strconv.ParseInt(fields[2], 10, 64)
-	}
-	if _, err := observed.condition(); err != nil {
-		return SessionLifetime{}, fmt.Errorf("session %q identity is unreadable: %w", name, err)
+	observed, err := parseSessionLifetime(name, out)
+	if err != nil {
+		return SessionLifetime{}, err
 	}
 	// Batch operations may carry the lifetime observed before confirmation.
 	// A later observation must never silently rebind them to a replacement.

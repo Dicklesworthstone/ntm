@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -4043,5 +4044,94 @@ func TestSessionLifetimeFenceOnRealServer(t *testing.T) {
 	}
 	if err := client.KillSessionIfCurrentContext(t.Context(), observed); !errors.Is(err, ErrSessionIdentityChanged) {
 		t.Fatalf("second kill of a vanished session = %v, want ErrSessionIdentityChanged", err)
+	}
+}
+
+// TestCreateSessionLifetimeIsReportedByNewSession creates sessions on a
+// private server, directly and through the SSH transport (an ssh stand-in
+// that runs the remote command on this host, against the same server), and
+// checks that the identity new-session reported (-P -F) is the session's own,
+// as observing its name reads it, with the history limit set. A report that
+// cannot be read is ErrSessionLifetimeUnreadable, which says the session was
+// created; a failed new-session is not.
+func TestCreateSessionLifetimeIsReportedByNewSession(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires a POSIX shell for the tmux and SSH transports")
+	}
+	realTmux := findInstalledTmuxBinaryPath()
+	if realTmux == "" {
+		t.Skip("tmux not installed")
+	}
+	root, err := os.MkdirTemp(tmuxTestTempBase(), "ntm-created-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(root, "bin")
+	if err := os.Mkdir(bin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	privateTmux, sshCalls := filepath.Join(bin, "tmux"), filepath.Join(root, "ssh.calls")
+	wrapper := "#!/bin/sh\nexec env SHELL=/bin/sh " + ShellQuote(realTmux) + " -S " + ShellQuote(filepath.Join(root, "s")) + " -f /dev/null \"$@\"\n"
+	if err := os.WriteFile(privateTmux, []byte(wrapper), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// ssh -- HOST COMMAND runs COMMAND here, as the remote host's shell
+	// would; its tmux is the private server's wrapper, first on PATH.
+	ssh := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + ShellQuote(sshCalls) + "\n[ \"$1\" = -- ] && shift\nshift\nexec /bin/sh -c \"$1\"\n"
+	if err := os.WriteFile(filepath.Join(bin, "ssh"), []byte(ssh), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	local := NewClient("")
+	local.Binary = privateTmux
+	t.Cleanup(func() {
+		_ = exec.Command(privateTmux, "kill-server").Run()
+		_ = os.RemoveAll(root)
+	})
+
+	for _, tc := range []struct {
+		session string
+		client  *Client
+	}{
+		{session: "created-local", client: local},
+		{session: "created-remote", client: NewClient("created-session-host.invalid")},
+	} {
+		created, err := tc.client.CreateSessionLifetimeContext(t.Context(), tc.session, root)
+		if err != nil {
+			t.Fatalf("create %s: %v", tc.session, err)
+		}
+		observed, err := local.ObserveSessionLifetimeContext(t.Context(), tc.session)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if created != observed || created.Name != tc.session {
+			t.Fatalf("new-session reported %+v for %s, which is %+v", created, tc.session, observed)
+		}
+		history, err := local.RunContext(t.Context(), "show-options", "-v", "-t", SessionOptionTarget(tc.session), "history-limit")
+		if err != nil || history != strconv.Itoa(DefaultHistoryLimit) {
+			t.Fatalf("history limit of %s = %q, %v", tc.session, history, err)
+		}
+	}
+	if calls, err := os.ReadFile(sshCalls); err != nil || !strings.Contains(string(calls), "new-session") || !strings.Contains(string(calls), "-P") {
+		t.Fatalf("the remote session was not created over ssh with -P: %q, %v", calls, err)
+	}
+
+	// A stand-in tmux whose new-session prints NEW_SESSION_OUTPUT and exits
+	// NEW_SESSION_EXIT; set-option succeeds.
+	stub := filepath.Join(root, "tmux-stub")
+	script := "#!/bin/sh\ncase \"$1\" in\n  new-session) printf '%s\\n' \"$NEW_SESSION_OUTPUT\"; exit \"$NEW_SESSION_EXIT\" ;;\n  set-option) exit 0 ;;\nesac\nexit 64\n"
+	if err := os.WriteFile(stub, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stubbed := NewClient("")
+	stubbed.Binary = stub
+	t.Setenv("NEW_SESSION_OUTPUT", "$3")
+	t.Setenv("NEW_SESSION_EXIT", "0")
+	if _, err := stubbed.CreateSessionLifetimeContext(t.Context(), "unreadable", root); !errors.Is(err, ErrSessionLifetimeUnreadable) {
+		t.Fatalf("created session with an unreadable report = %v, want ErrSessionLifetimeUnreadable", err)
+	}
+	t.Setenv("NEW_SESSION_EXIT", "1")
+	if _, err := stubbed.CreateSessionLifetimeContext(t.Context(), "refused", root); err == nil || errors.Is(err, ErrSessionLifetimeUnreadable) {
+		t.Fatalf("failed new-session = %v, want a creation error", err)
 	}
 }

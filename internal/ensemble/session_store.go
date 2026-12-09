@@ -65,8 +65,15 @@ func BindStopToSession(sessionName string, state *EnsembleSession, observed tmux
 		return errors.New("record the session this stop acts on: the state store kept no binding")
 	}
 	state.StopBinding = bound
+	return checkBoundSession(sessionName, *bound, observed)
+}
+
+// checkBoundSession returns nil if observed, the session sessionName resolves
+// to, is bound, the session the ensemble is bound to, and otherwise an error
+// naming both that wraps tmux.ErrSessionIdentityChanged.
+func checkBoundSession(sessionName string, bound, observed tmux.SessionLifetime) error {
 	switch {
-	case *bound == observed:
+	case bound == observed:
 		return nil
 	case bound.ID == "":
 		return fmt.Errorf("ensemble %q has no record of the tmux session NTM created for it (creating it failed or did not finish), so the session the name now resolves to (%s, server pid %d) is not one this ensemble ran in: %w",

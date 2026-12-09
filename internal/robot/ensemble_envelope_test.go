@@ -209,7 +209,7 @@ func TestGetEnsembleStop_MarksOfflineActiveStateStopped(t *testing.T) {
 func observedEnsembleStopDependencies(session string) ensembleStopDependencies {
 	observed := tmux.SessionLifetime{Name: session, ID: "$7", ServerPID: 4242, ServerStart: 1700000000, SocketPath: "/tmp/ntm-test/default"}
 	deps := defaultEnsembleStopDependencies()
-	deps.SessionExists = func(string) bool { return true }
+	deps.SessionExists = func(context.Context, string) (bool, error) { return true, nil }
 	deps.ObserveSession = func(_ context.Context, name string) (tmux.SessionLifetime, error) {
 		if name != session {
 			return tmux.SessionLifetime{}, fmt.Errorf("unexpected session %q", name)
@@ -884,6 +884,111 @@ func TestGetEnsembleStopKillsOnlyTheObservedSession(t *testing.T) {
 			ensemble.CloseDefaultStateStore()
 			if saved, err := ensemble.LoadSession(session); err != nil || saved.Status != ensemble.EnsembleActive {
 				t.Fatalf("refused second stop rewrote durable state: %+v, %v", saved, err)
+			}
+		})
+	}
+}
+
+// bd-uco4p: the robot/REST stop read a failed has-session as "no session". A
+// transient tmux failure marked a live ensemble stopped in its durable state
+// while its agents kept running, and with no saved state it was reported as
+// SESSION_NOT_FOUND. A failed check is now reported as a failure that changes
+// nothing. The check fails because the tmux command does (the race hook makes
+// the real has-session exit 97 without asking the server).
+func TestGetEnsembleStopReportsAFailedExistenceCheck(t *testing.T) {
+	if !isIsolatedRobotTestChild() {
+		t.Parallel()
+	}
+	for _, tc := range []struct {
+		name  string
+		saved bool
+	}{
+		{name: "saved ensemble", saved: true},
+		{name: "no saved ensemble", saved: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if runIsolatedRobotTestWithOptions(t, true) {
+				return
+			}
+			testutil.RequireTmux(t)
+			t.Setenv("HOME", t.TempDir())
+			t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+			t.Setenv("NTM_CONFIG", "")
+			ensemble.CloseDefaultStateStore()
+			t.Cleanup(ensemble.CloseDefaultStateStore)
+
+			const session = "robot-stop-exists"
+			realTmux := tmux.BinaryPath()
+			run := func(args ...string) string {
+				t.Helper()
+				out, err := exec.Command(realTmux, args...).CombinedOutput()
+				if err != nil {
+					t.Fatalf("tmux %s: %v: %s", strings.Join(args, " "), err, out)
+				}
+				return strings.TrimSpace(string(out))
+			}
+			// The child's private server.
+			testutil.KillTmuxServerAndWait(t, realTmux)
+			run("-f", "/dev/null", "new-session", "-d", "-s", session, "/bin/sleep", "600")
+			run("set-option", "-s", "exit-empty", "off")
+			panePID := run("display-message", "-p", "-t", "="+session+":", "#{pane_pid}")
+			if tc.saved {
+				if err := ensemble.SaveSession(session, &ensemble.EnsembleSession{
+					SessionName:       session,
+					Question:          "Is the ensemble still running?",
+					Status:            ensemble.EnsembleActive,
+					SynthesisStrategy: ensemble.StrategyConsensus,
+					CreatedAt:         time.Now().UTC(),
+					Assignments: []ensemble.ModeAssignment{
+						{ModeID: "deductive", PaneName: session + "__cc_1", AgentType: "cc", Status: ensemble.AssignmentActive},
+					},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			race := testutil.NewTmuxRace(t, t.TempDir(), realTmux, "has-session", 1, "echo has-session-failed\nexit 1\n")
+			oldClient := tmux.DefaultClient
+			client := tmux.NewClient("")
+			client.Binary = race.Binary
+			tmux.DefaultClient = client
+			t.Cleanup(func() { tmux.DefaultClient = oldClient })
+
+			out, err := GetEnsembleStop(session, EnsembleStopOptions{Force: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			calls := race.CallLog(t)
+			// A failing hook leaves no "fired" mark, only its log.
+			if _, hookLog := race.HookRan(); !strings.Contains(hookLog, "has-session-failed") {
+				t.Fatalf("the existence check did not fail (hook log %q):\n%s", hookLog, calls)
+			}
+			if out.Success || out.ErrorCode != ErrCodeInternalError || !strings.Contains(out.Error, "could not check whether ensemble session") ||
+				!strings.Contains(out.Hint, "nothing was stopped and the ensemble state was not changed") ||
+				out.Result.FinalStatus == ensemble.EnsembleStopped.String() {
+				t.Fatalf("a failed existence check was not reported as a failure: %+v %+v", out.RobotResponse, out.Result)
+			}
+			for _, verb := range []string{"capture-pane", "send-keys", "kill-session", "list-panes"} {
+				if strings.Contains(calls, verb) {
+					t.Fatalf("stop ran %s after a failed existence check:\n%s", verb, calls)
+				}
+			}
+			if run("display-message", "-p", "-t", "="+session+":", "#{pane_pid}") != panePID {
+				t.Fatal("the ensemble session was disturbed")
+			}
+			ensemble.CloseDefaultStateStore()
+			saved, err := ensemble.LoadSession(session)
+			if !tc.saved {
+				if !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("a stop without saved state saved some: %+v, %v", saved, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if saved.Status != ensemble.EnsembleActive || saved.Assignments[0].Status != ensemble.AssignmentActive {
+				t.Fatalf("a failed existence check rewrote durable state: %+v", saved)
 			}
 		})
 	}

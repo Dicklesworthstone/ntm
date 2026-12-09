@@ -756,52 +756,35 @@ func TestFailedRecoveredRunIsNotLeftActive(t *testing.T) {
 // after the whole creation (every pane split, the stagger, the layout), so a
 // session killed or renamed and replaced by other work in that time was bound
 // as the ensemble's, and its stops would act on that work. The binding is
-// now the session new-session created, observed right after it, and a
-// creation whose session no longer holds the name at the end fails without
-// binding the ensemble to what does.
+// now the session new-session created, and a creation whose session no
+// longer holds the name at the end fails without binding the ensemble to
+// what does.
 //
-// No-Claim: the replacement happens at the first pane split, inside the
-// window this closes; a replacement between new-session and the observation
-// right after it is not exercised.
+// bd-uco4p: the replacement also lands right after new-session returns, before
+// the command that follows it, the window in which a separate observation of
+// the name (display-message) saw the replacement and the ensemble was bound to
+// it. The identity now comes from new-session itself (-P -F).
 func TestEnsembleIsBoundToTheSessionNewSessionCreated(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("tmux test requires a POSIX shell")
-	}
-	realTmux := tmux.BinaryPath()
-	if _, err := exec.LookPath(realTmux); err != nil {
-		t.Skip("tmux not installed")
-	}
 	for _, tc := range []struct {
-		name    string
-		replace bool
+		name string
+		// replaceAt is the command before which the created session is
+		// renamed and other work takes its name; empty for no change.
+		replaceAt string
 	}{
 		{name: "unchanged"},
-		{name: "renamed and replaced while its panes are split", replace: true},
+		{name: "renamed and replaced while its panes are split", replaceAt: "split-window"},
+		// new-session is followed directly by setting the history limit.
+		{name: "renamed and replaced right after new-session", replaceAt: "history-limit"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			seedDefaultStateStoreHome(t)
 			const name = "created-lifetime"
-			// A private server: every command, the race hook's included,
-			// goes to its socket, and no user tmux.conf is read. Its pane
-			// shells get a home of their own, removed best-effort: a shell
-			// still exiting after kill-server may write its history there.
-			socket := filepath.Join(testutil.ShortTmuxTempDir(t), "s")
-			paneHome, err := os.MkdirTemp("", "ntm-ensemble-pane-home-")
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = os.RemoveAll(paneHome) })
-			privateTmux := filepath.Join(t.TempDir(), "tmux-private")
+			privateTmux := privateEnsembleTmux(t)
 			q := tmux.ShellQuote
-			wrapper := fmt.Sprintf("#!/bin/sh\nexec env HOME=%s SHELL=/bin/sh %s -f /dev/null -S %s \"$@\"\n", q(paneHome), q(realTmux), q(socket))
-			if err := os.WriteFile(privateTmux, []byte(wrapper), 0o700); err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = exec.Command(privateTmux, "kill-server").Run() })
 
 			trigger, hook := "", ""
-			if tc.replace {
-				trigger = "split-window"
+			if tc.replaceAt != "" {
+				trigger = tc.replaceAt
 				hook = fmt.Sprintf("set -eu\n%s rename-session -t %s %s\n%s new-session -d -s %s /bin/sleep 600\n",
 					q(privateTmux), q("="+name), q(name+"-renamed"), q(privateTmux), q(name))
 			}
@@ -832,7 +815,7 @@ func TestEnsembleIsBoundToTheSessionNewSessionCreated(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			if !tc.replace {
+			if tc.replaceAt == "" {
 				if createErr != nil {
 					t.Fatalf("createEnsembleSession: %v", createErr)
 				}
@@ -861,6 +844,171 @@ func TestEnsembleIsBoundToTheSessionNewSessionCreated(t *testing.T) {
 			}
 			if createErr == nil || !errors.Is(createErr, tmux.ErrSessionIdentityChanged) || !strings.Contains(createErr.Error(), createdID) {
 				t.Fatalf("creation whose session %s was replaced = %v, want a refusal naming it", createdID, createErr)
+			}
+		})
+	}
+}
+
+// privateEnsembleTmux returns a tmux wrapper for a private server: every
+// command through it, race hooks' included, goes to its socket, and no user
+// tmux.conf is read. Its pane shells get a home of their own, removed
+// best-effort: a shell still exiting after kill-server may write its history
+// there.
+func privateEnsembleTmux(t *testing.T) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("tmux test requires a POSIX shell")
+	}
+	realTmux := tmux.BinaryPath()
+	if _, err := exec.LookPath(realTmux); err != nil {
+		t.Skip("tmux not installed")
+	}
+	socket := filepath.Join(testutil.ShortTmuxTempDir(t), "s")
+	paneHome, err := os.MkdirTemp("", "ntm-ensemble-pane-home-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(paneHome) })
+	privateTmux := filepath.Join(t.TempDir(), "tmux-private")
+	q := tmux.ShellQuote
+	wrapper := fmt.Sprintf("#!/bin/sh\nexec env HOME=%s SHELL=/bin/sh %s -f /dev/null -S %s \"$@\"\n", q(paneHome), q(realTmux), q(socket))
+	if err := os.WriteFile(privateTmux, []byte(wrapper), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = exec.Command(privateTmux, "kill-server").Run() })
+	return privateTmux
+}
+
+// bd-uco4p: when the ensemble's session name was already held, resume and
+// rerun added the ensemble's panes to whatever held it, without checking the
+// stop binding: after the ensemble's own session ended, unrelated work that
+// took the name had its window resized and the ensemble's agents launched
+// into it. Panes are now added only to the session the ensemble is bound to;
+// anything else under the name is refused, untouched, with an error naming
+// both sessions. An ensemble with no binding (saved before bindings were
+// recorded) keeps the old behaviour.
+//
+// The split-window that adds a pane is failed by the race hook in every case,
+// so no agent is ever launched into the private server: a logged split-window
+// is the proof that panes were being added, and its failure ends the run.
+//
+// No-Claim: a session that replaces the bound one between the check and the
+// split (or between two panes of one run) is not exercised; each pane is
+// checked again before it is added, which narrows but does not close that
+// window.
+func TestResumeAddsPanesOnlyToTheSessionTheEnsembleIsBoundTo(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// binding is what the ensemble is bound to when unrelated work holds
+		// its name: "ended", a session NTM created for it that has since
+		// ended; "pending", none, because NTM's creation of its session did
+		// not finish; "holder", the session holding the name; "none", no
+		// binding at all (legacy state).
+		binding    string
+		wantRefuse string
+	}{
+		{name: "the ensemble's session ended and other work took the name", binding: "ended", wantRefuse: "is bound to tmux session"},
+		{name: "the ensemble's session was never recorded", binding: "pending", wantRefuse: "no record of the tmux session NTM created"},
+		{name: "the ensemble's own session holds the name", binding: "holder"},
+		{name: "legacy state without a binding", binding: "none"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			seedDefaultStateStoreHome(t)
+			const name = "resume-bound"
+			privateTmux := privateEnsembleTmux(t)
+			run := func(args ...string) string {
+				t.Helper()
+				out, err := exec.Command(privateTmux, args...).CombinedOutput()
+				if err != nil {
+					t.Fatalf("tmux %s: %v: %s", strings.Join(args, " "), err, out)
+				}
+				return strings.TrimSpace(string(out))
+			}
+			direct := tmux.NewClient("")
+			direct.Binary = privateTmux
+			observe := func() tmux.SessionLifetime {
+				t.Helper()
+				lifetime, err := direct.ObserveSessionLifetimeContext(context.Background(), name)
+				if err != nil {
+					t.Fatalf("observe what holds %q: %v", name, err)
+				}
+				return lifetime
+			}
+			if err := SaveSession(name, &EnsembleSession{SessionName: name, Question: "Whose session is this?", Status: EnsembleActive, SynthesisStrategy: StrategyManual}); err != nil {
+				t.Fatal(err)
+			}
+
+			var ended tmux.SessionLifetime
+			switch tc.binding {
+			case "ended":
+				run("new-session", "-d", "-s", name, "/bin/sleep", "600")
+				run("set-option", "-s", "exit-empty", "off")
+				ended = observe()
+				if err := recordCreatedSession(name, ended); err != nil {
+					t.Fatal(err)
+				}
+				run("kill-session", "-t", "="+name)
+			case "pending":
+				if err := recordSessionCreationPending(name); err != nil {
+					t.Fatal(err)
+				}
+			}
+			run("new-session", "-d", "-s", name, "/bin/sleep", "600")
+			run("set-option", "-s", "exit-empty", "off")
+			holder := observe()
+			panesOf := func() string {
+				t.Helper()
+				return run("list-panes", "-s", "-t", "="+name, "-F", "#{pane_id} #{pane_pid}")
+			}
+			holderPanes := panesOf()
+			if tc.binding == "holder" {
+				if err := recordCreatedSession(name, holder); err != nil {
+					t.Fatal(err)
+				}
+			}
+			CloseDefaultStateStore()
+			before, err := LoadSession(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			race := testutil.NewTmuxRace(t, t.TempDir(), privateTmux, "split-window", 1, "echo split-failed-by-test\nexit 1\n")
+			client := tmux.NewClient("")
+			client.Binary = race.Binary
+			m := NewEnsembleManager()
+			m.TmuxClient = client
+			_, _, err = m.ensureSessionPanesForModes(context.Background(), name, t.TempDir(), "Whose session is this?", StrategyManual, []string{"deductive"}, "cc")
+			calls := race.CallLog(t)
+
+			if tc.wantRefuse == "" {
+				if errors.Is(err, tmux.ErrSessionIdentityChanged) || !strings.Contains(calls, "split-window") {
+					t.Fatalf("adding panes to %s session = %v; want them added (a split-window):\n%s", tc.binding, err, calls)
+				}
+				// A failing hook leaves no "fired" mark, only its log.
+				if _, hookLog := race.HookRan(); !strings.Contains(hookLog, "split-failed-by-test") || err == nil {
+					t.Fatalf("the failed split did not end the run: %v (hook log %q)", err, hookLog)
+				}
+			} else {
+				if !errors.Is(err, tmux.ErrSessionIdentityChanged) || !strings.Contains(err.Error(), tc.wantRefuse) ||
+					!strings.Contains(err.Error(), holder.ID) || (tc.binding == "ended" && !strings.Contains(err.Error(), ended.ID)) {
+					t.Fatalf("adding panes to unrelated work under the name = %v; want a refusal naming the bound session %q and the holder %s", err, ended.ID, holder.ID)
+				}
+				for _, verb := range []string{"split-window", "resize-window", "set-option -p", "send-keys"} {
+					if strings.Contains(calls, verb) {
+						t.Fatalf("a refused resume ran %s against unrelated work:\n%s", verb, calls)
+					}
+				}
+			}
+			if now := panesOf(); observe() != holder || now != holderPanes {
+				t.Fatalf("the session under the name changed: panes now %q, were %q", now, holderPanes)
+			}
+			CloseDefaultStateStore()
+			after, err := LoadSession(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if (before.StopBinding == nil) != (after.StopBinding == nil) || (after.StopBinding != nil && *after.StopBinding != *before.StopBinding) || after.Status != before.Status {
+				t.Fatalf("adding panes changed the ensemble's binding or status: %+v -> %+v", before, after)
 			}
 		})
 	}

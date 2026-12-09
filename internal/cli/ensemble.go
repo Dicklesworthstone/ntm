@@ -322,15 +322,27 @@ func runEnsembleStop(ctx context.Context, w io.Writer, session string, opts ense
 		return fmt.Errorf("invalid argument: JSON ensemble stop requires --yes or --force")
 	}
 
-	state, sessionLive, err := loadEnsembleStateWithRuntimePresence(session)
+	// An absent session is marked stopped without being killed, so a failed
+	// existence check must not read as absence: it fails the stop, and the
+	// ensemble's state is left as it is.
+	state, err := ensemble.LoadSession(session)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			if !sessionLive {
+			exists, existsErr := ensembleSessionRuntimeExistsContext(ctx, session)
+			if existsErr != nil {
+				return fmt.Errorf("could not check whether session %q exists: %w", session, existsErr)
+			}
+			if !exists {
 				return fmt.Errorf("session '%s' not found", session)
 			}
 			return fmt.Errorf("no ensemble running in session '%s'", session)
 		}
 		return fmt.Errorf("load session: %w", err)
+	}
+	sessionLive, err := ensembleSessionRuntimeExistsContext(ctx, session)
+	if err != nil {
+		return failEnsembleStop(w, ensembleStopOutput{Session: session, FinalStatus: state.Status.String()}, format, opts.Quiet,
+			fmt.Errorf("could not check whether ensemble session %q exists; nothing was stopped and the ensemble state was not changed (retry once tmux responds): %w", session, err))
 	}
 
 	// A terminal record can still have live agents after an interrupted spawn.
@@ -722,14 +734,23 @@ func runEnsembleStatus(w io.Writer, session string, opts ensembleStatusOptions) 
 	return renderEnsembleStatus(w, outputData, format)
 }
 
+// ensembleSessionRuntimeExists reports whether session is live for read-only
+// views; a failed tmux check reads as absent.
 func ensembleSessionRuntimeExists(session string) bool {
+	exists, _ := ensembleSessionRuntimeExistsContext(context.Background(), session)
+	return exists
+}
+
+// ensembleSessionRuntimeExistsContext reports whether session is live, and a
+// failed tmux check as an error rather than as absence.
+func ensembleSessionRuntimeExistsContext(ctx context.Context, session string) (bool, error) {
 	if strings.TrimSpace(session) == "" {
-		return false
+		return false, nil
 	}
 	if !tmux.IsInstalled() {
-		return false
+		return false, nil
 	}
-	return tmux.SessionExists(session)
+	return tmux.SessionExistsContext(ctx, session)
 }
 
 func loadEnsembleStateWithRuntimePresence(session string) (*ensemble.EnsembleSession, bool, error) {

@@ -1700,9 +1700,9 @@ func (m *EnsembleManager) loadOrBuildCheckpointContext(
 // ensemble and binds the ensemble's stops to it (see BindStopToSession). The
 // ensemble's state must already be saved under the session name.
 //
-// The binding is the session new-session created, observed by the
-// orchestrator right after it (swarm.CreateSessionResult.Lifetime), not
-// whatever the name resolves to once every pane is split and laid out: the
+// The binding is the session new-session created, as new-session itself
+// reported it (swarm.CreateSessionResult.Lifetime), not whatever the name
+// resolves to then or once every pane is split and laid out: the
 // session can be killed or renamed and other work can take the name in that
 // time. If the name no longer resolves to the created session at the end,
 // the creation fails without binding the ensemble to it, so the ensemble's
@@ -1746,6 +1746,46 @@ func (m *EnsembleManager) createEnsembleSession(ctx context.Context, orchestrato
 		return result, errors.Join(createErr, fmt.Errorf("confirm the tmux session created for ensemble %q is still under its name: %w", name, checkErr))
 	}
 	return result, createErr
+}
+
+// boundSessionCheck returns a check that a resume or rerun runs before it
+// adds panes to the tmux session that already holds sessionName. The check
+// fails, wrapping tmux.ErrSessionIdentityChanged and naming both sessions,
+// unless the name resolves to the session the ensemble saved under
+// sessionName is bound to (see BindStopToSession): the one NTM last created
+// for it, or the one its first stop observed. Whatever else holds the name,
+// such as work that took it after the ensemble's session ended or a
+// replacement on a restarted server, is not the ensemble's: adding the
+// ensemble's panes would launch agents into it and resize its window, and a
+// stop would refuse it. A binding with no session ID (NTM's creation of the
+// session failed or did not finish) matches no session.
+//
+// An ensemble that has no binding, because it was saved before NTM recorded
+// one or because the run is resumed without saved ensemble state, keeps the
+// behaviour from before bindings existed: nothing records which session it
+// ran in, so panes are added to whatever holds the name.
+func boundSessionCheck(client *tmux.Client, sessionName string) (func(context.Context) error, error) {
+	state, err := LoadSession(sessionName)
+	if errors.Is(err, os.ErrNotExist) {
+		return func(context.Context) error { return nil }, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("load the tmux session ensemble %q is bound to: %w", sessionName, err)
+	}
+	if state.StopBinding == nil {
+		return func(context.Context) error { return nil }, nil
+	}
+	bound := *state.StopBinding
+	return func(ctx context.Context) error {
+		current, err := client.ObserveSessionLifetimeContext(ctx, sessionName)
+		if err != nil {
+			return fmt.Errorf("identify the tmux session holding ensemble name %q: %w", sessionName, err)
+		}
+		if err := checkBoundSession(sessionName, bound, current); err != nil {
+			return fmt.Errorf("refusing to add the ensemble's panes to the tmux session now under %q; nothing was added to it (if that session is not needed, end it and retry, so NTM creates a session for the ensemble): %w", sessionName, err)
+		}
+		return nil
+	}, nil
 }
 
 // newRecoveredSession is the state saved for an ensemble run that is resumed
@@ -1866,13 +1906,28 @@ func (m *EnsembleManager) ensureSessionPanesForModes(
 		return assignments, targets, nil
 	}
 
+	// The name is held: add panes only if it is held by the ensemble's own
+	// session, checked again before each pane.
+	requireBound, err := boundSessionCheck(client, sessionName)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := requireBound(ctx); err != nil {
+		return nil, nil, err
+	}
+
 	if firstWin, winErr := client.GetFirstWindowContext(ctx, sessionName); winErr == nil {
 		_, _ = client.RunContext(ctx, "resize-window", "-t", tmux.ExactTarget(fmt.Sprintf("%s:%d", sessionName, firstWin)), "-x", "240", "-y", "80")
 	}
 
 	assignments := make([]ModeAssignment, 0, len(modeIDs))
 	targets := make(map[string]string, len(modeIDs)*2)
-	for _, modeID := range modeIDs {
+	for i, modeID := range modeIDs {
+		if i > 0 {
+			if err := requireBound(ctx); err != nil {
+				return nil, nil, err
+			}
+		}
 		title, paneID, err := m.spawnIsolatedModePane(ctx, sessionName, projectDir, agentType)
 		if err != nil {
 			return nil, nil, err

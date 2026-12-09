@@ -978,6 +978,45 @@ func TestEnsembleStopReportsAFailedSessionCheckAsUnconfirmed(t *testing.T) {
 	}
 }
 
+// bd-uco4p: the stop read a failed has-session as "no session" and marked the
+// live ensemble stopped in its durable state, leaving its agents running. A
+// failed existence check now fails the stop and changes nothing. The race hook
+// makes the real has-session exit 97 without asking the server.
+func TestEnsembleStopReportsAFailedExistenceCheck(t *testing.T) {
+	if runIsolatedCLITestPrivateTmux(t) {
+		return
+	}
+	e := newLiveEnsembleStop(t, "ens-stop-exists")
+	agentLog := filepath.Join(e.dir, "agent.sigint")
+	e.startAgent(t, e.session, agentLog, ensembleStopOriginalWork)
+	agentPID := e.panePID(t, e.session)
+	e.seedState(t, ensemble.EnsembleActive)
+	e.raceAt(t, "has-session", 1, "echo has-session-failed\nexit 1\n")
+
+	out, err := e.stop(t, "--force")
+	calls := e.race.CallLog(t)
+	if _, hookLog := e.race.HookRan(); !strings.Contains(hookLog, "has-session-failed") || err == nil {
+		t.Fatalf("stop = %+v, %v (hook log %q); want the existence check to fail the stop:\n%s", out, err, hookLog, calls)
+	}
+	if !strings.Contains(err.Error(), "could not check whether ensemble session") || !strings.Contains(err.Error(), "ensemble state was not changed") {
+		t.Fatalf("a failed existence check was reported as %q", err)
+	}
+	if out.Success || out.FinalStatus != ensemble.EnsembleActive.String() {
+		t.Fatalf("stop reported %+v after a failed existence check", out)
+	}
+	for _, verb := range []string{"capture-pane", "send-keys", "kill-session"} {
+		if strings.Contains(calls, verb) {
+			t.Fatalf("stop ran %s after a failed existence check:\n%s", verb, calls)
+		}
+	}
+	if !e.exists(e.session) || e.panePID(t, e.session) != agentPID || interruptCount(t, agentLog) != 0 {
+		t.Fatal("the ensemble session was disturbed after a failed existence check")
+	}
+	if saved := e.loadState(t); saved.Status != ensemble.EnsembleActive || saved.Assignments[0].Status != ensemble.AssignmentActive {
+		t.Fatalf("a failed existence check rewrote durable state: %+v", saved)
+	}
+}
+
 func TestEnsembleSynthesizeCommandReconcilesFinishedLiveModes(t *testing.T) {
 	if !isIsolatedCLITestChild() {
 		t.Parallel()

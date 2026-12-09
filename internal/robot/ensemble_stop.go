@@ -51,7 +51,9 @@ type EnsembleStopResult struct {
 // ensembleStopDependencies binds every tmux read and mutation after
 // ObserveSession to the observed physical session, never to its name.
 type ensembleStopDependencies struct {
-	SessionExists  func(string) bool
+	// SessionExists reports a failed check as an error, never as absence:
+	// an absent session is marked stopped without being killed.
+	SessionExists  func(context.Context, string) (bool, error)
 	ObserveSession func(context.Context, string) (tmux.SessionLifetime, error)
 	CaptureAndSave func(context.Context, *ensemble.EnsembleSession, tmux.SessionLifetime) ([]ensemble.CapturedOutput, error)
 	GetPanes       func(context.Context, tmux.SessionLifetime) ([]tmux.Pane, error)
@@ -64,7 +66,7 @@ type ensembleStopDependencies struct {
 func defaultEnsembleStopDependencies() ensembleStopDependencies {
 	client := tmux.DefaultClient
 	return ensembleStopDependencies{
-		SessionExists:  tmux.SessionExists,
+		SessionExists:  client.SessionExistsContext,
 		ObserveSession: client.ObserveSessionLifetimeContext,
 		CaptureAndSave: func(ctx context.Context, state *ensemble.EnsembleSession, observed tmux.SessionLifetime) ([]ensemble.CapturedOutput, error) {
 			return ensemble.NewOutputCapture(client).CaptureAndSaveContext(ctx, state, observed)
@@ -133,10 +135,28 @@ func getEnsembleStop(session string, opts EnsembleStopOptions, deps ensembleStop
 		return output, nil
 	}
 
+	ctx := context.Background()
+	// A failed existence check says nothing about the session: it is reported
+	// as a failure, and the ensemble's state is left as it is.
+	sessionCheckFailed := func(err error) *EnsembleStopOutput {
+		output.RobotResponse = NewErrorResponse(
+			fmt.Errorf("could not check whether ensemble session %q exists: %w", session, err),
+			ErrCodeInternalError,
+			"tmux could not be asked about the session; nothing was stopped and the ensemble state was not changed. Retry once tmux responds",
+		)
+		output.Result.FinalStatus = output.Result.PrevStatus
+		output.Result.Message = "Session check failed; nothing was stopped"
+		return output
+	}
+
 	state, err := ensemble.LoadSession(session)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			if !deps.SessionExists(session) {
+			exists, existsErr := deps.SessionExists(ctx, session)
+			if existsErr != nil {
+				return sessionCheckFailed(existsErr), nil
+			}
+			if !exists {
 				output.RobotResponse = NewErrorResponse(
 					fmt.Errorf("session '%s' not found", session),
 					ErrCodeSessionNotFound,
@@ -160,7 +180,10 @@ func getEnsembleStop(session string, opts EnsembleStopOptions, deps ensembleStop
 	}
 
 	output.Result.PrevStatus = state.Status.String()
-	sessionLive := deps.SessionExists(session)
+	sessionLive, err := deps.SessionExists(ctx, session)
+	if err != nil {
+		return sessionCheckFailed(err), nil
+	}
 
 	// A failed spawn can leave a live tmux session even after state becomes terminal.
 	if state.Status.IsTerminal() && !sessionLive {
@@ -193,7 +216,6 @@ func getEnsembleStop(session string, opts EnsembleStopOptions, deps ensembleStop
 
 	// The name can be renamed away or reused by another session (possibly on
 	// a restarted server) while the stop runs; bind to what it names now.
-	ctx := context.Background()
 	observed, err := deps.ObserveSession(ctx, session)
 	if err != nil {
 		output.RobotResponse = NewErrorResponse(
