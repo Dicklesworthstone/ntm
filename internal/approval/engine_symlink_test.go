@@ -61,10 +61,10 @@ func symlinkedSLBProject(t *testing.T) (alias, identity string) {
 	return alias, identity
 }
 
-// rejectInSLB records a real reviewer rejection of requestID. slb refuses
-// approvals from local sessions but accepts their rejections, so a rejection is
-// the decision a test can make that Check only observes if `slb status` found
-// this exact request.
+// rejectInSLB records a real reviewer rejection of requestID. Under its default
+// "independent" approval policy slb refuses approvals from local sessions but
+// accepts their rejections, so a rejection is the decision a test can make that
+// Check only observes if `slb status` found this exact request.
 func rejectInSLB(t *testing.T, reviewer slbTestSession, requestID, reason string) {
 	t.Helper()
 	out, err := exec.Command("slb", "reject", "--json", "--session-id", reviewer.ID, "--session-key", reviewer.Key, "--reason", reason, "--", requestID).CombinedOutput()

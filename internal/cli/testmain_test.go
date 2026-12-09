@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -129,6 +130,131 @@ func setEnvSlice(env []string, key, value string) []string {
 		out = append(out, prefix+value)
 	}
 	return out
+}
+
+// hostCautBinary is the host tool the CLI test process hides from its PATH.
+// Root's projection refresh registers caut's quota reading whenever caut is
+// on PATH, so every robot-contract child (TestRobotProcessContractHelper
+// running --robot-status, --robot-route, ...) ran the developer's real caut,
+// five times per refresh (bd-qhhip). internal/robot covers that adapter with
+// a stand-in caut (TestRefreshProjectsCautQuotaForInspect); a CLI test that
+// needs caut prepends its own stand-in, which still resolves first.
+const hostCautBinary = "caut"
+
+// pathWithoutBinary returns pathList with each absolute directory that holds
+// an entry named name replaced by a directory under shadowRoot linking all of
+// that directory's other entries. Every other tool still resolves, in the
+// same PATH order, to the same file; name no longer resolves from those
+// directories. Directories without name are kept as they are.
+func pathWithoutBinary(pathList, name, shadowRoot string) (string, error) {
+	dirs := filepath.SplitList(pathList)
+	shadows := make(map[string]string)
+	for i, dir := range dirs {
+		if !filepath.IsAbs(dir) {
+			continue
+		}
+		dir = filepath.Clean(dir)
+		if _, err := os.Lstat(filepath.Join(dir, name)); err != nil {
+			continue
+		}
+		if shadow, ok := shadows[dir]; ok {
+			dirs[i] = shadow
+			continue
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return "", fmt.Errorf("list PATH directory %s: %w", dir, err)
+		}
+		shadow := filepath.Join(shadowRoot, strconv.Itoa(len(shadows)))
+		if err := os.MkdirAll(shadow, 0o700); err != nil {
+			return "", fmt.Errorf("create PATH directory without %s: %w", name, err)
+		}
+		for _, entry := range entries {
+			if entry.Name() == name {
+				continue
+			}
+			if err := os.Symlink(filepath.Join(dir, entry.Name()), filepath.Join(shadow, entry.Name())); err != nil {
+				return "", fmt.Errorf("link %s into PATH without %s: %w", entry.Name(), name, err)
+			}
+		}
+		shadows[dir] = shadow
+		dirs[i] = shadow
+	}
+	return strings.Join(dirs, string(os.PathListSeparator)), nil
+}
+
+// bd-qhhip: this test process, and so every child it starts with os.Environ(),
+// cannot resolve the host's caut, while each other tool in caut's directory
+// still resolves to the same file in the same PATH order and a stand-in caut
+// a test prepends still resolves first.
+//
+// No-Claim: green on a host without caut proves only the PATH rewriting; it
+// does not show that a robot-contract child never runs a caut, since a test
+// may put a stand-in on the child's PATH on purpose.
+func TestCLITestPathHidesHostCaut(t *testing.T) {
+	if path, err := exec.LookPath(hostCautBinary); err == nil {
+		t.Fatalf("CLI test process resolves %s to %s; robot-contract children would run it in root's projection refresh", hostCautBinary, path)
+	}
+
+	root := canonicalTempDir(t)
+	withCaut, withoutCaut, standIn := filepath.Join(root, "with-caut"), filepath.Join(root, "without-caut"), filepath.Join(root, "stand-in")
+	for path, content := range map[string]string{
+		filepath.Join(withCaut, "caut"):     "#!/bin/sh\nexit 0\n",
+		filepath.Join(withCaut, "br"):       "#!/bin/sh\necho with-caut\n",
+		filepath.Join(withoutCaut, "br"):    "#!/bin/sh\necho without-caut\n",
+		filepath.Join(withoutCaut, "bv"):    "#!/bin/sh\nexit 0\n",
+		filepath.Join(standIn, "caut"):      "#!/bin/sh\nexit 0\n",
+		filepath.Join(withCaut, "lib", "x"): "data\n",
+	} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sep := string(os.PathListSeparator)
+	hermetic, err := pathWithoutBinary(strings.Join([]string{withCaut, withoutCaut, withCaut + "/"}, sep), "caut", filepath.Join(root, "shadow"))
+	if err != nil {
+		t.Fatalf("pathWithoutBinary: %v", err)
+	}
+	dirs := filepath.SplitList(hermetic)
+	if len(dirs) != 3 || dirs[0] == withCaut || dirs[1] != withoutCaut || dirs[2] != dirs[0] {
+		t.Fatalf("PATH without caut = %q; want caut's directory replaced in place (both spellings by one shadow) and the other kept", dirs)
+	}
+
+	t.Setenv("PATH", hermetic)
+	if path, err := exec.LookPath("caut"); err == nil {
+		t.Fatalf("caut still resolves to %s", path)
+	}
+	br, err := exec.LookPath("br")
+	if err != nil || filepath.Dir(br) != dirs[0] {
+		t.Fatalf("br resolves to %q (%v); want the link in caut's former PATH slot %s, ahead of %s", br, err, dirs[0], withoutCaut)
+	}
+	if target, err := filepath.EvalSymlinks(br); err != nil || target != filepath.Join(withCaut, "br") {
+		t.Fatalf("br link resolves to %q (%v); want %s", target, err, filepath.Join(withCaut, "br"))
+	}
+	if out, err := exec.Command("br").Output(); err != nil || strings.TrimSpace(string(out)) != "with-caut" {
+		t.Fatalf("br through the PATH without caut printed %q (%v); want the with-caut tool", out, err)
+	}
+	if target, err := filepath.EvalSymlinks(filepath.Join(dirs[0], "lib")); err != nil || target != filepath.Join(withCaut, "lib") {
+		t.Fatalf("lib link resolves to %q (%v); want caut's sibling directory kept", target, err)
+	}
+	if bv, err := exec.LookPath("bv"); err != nil || bv != filepath.Join(withoutCaut, "bv") {
+		t.Fatalf("bv resolves to %q (%v); want %s", bv, err, filepath.Join(withoutCaut, "bv"))
+	}
+
+	t.Setenv("PATH", standIn+sep+hermetic)
+	if path, err := exec.LookPath("caut"); err != nil || path != filepath.Join(standIn, "caut") {
+		t.Fatalf("a prepended stand-in caut resolves to %q (%v); want %s", path, err, filepath.Join(standIn, "caut"))
+	}
+
+	if unchanged, err := pathWithoutBinary(withoutCaut, "caut", filepath.Join(root, "unused")); err != nil || unchanged != withoutCaut {
+		t.Fatalf("PATH with no caut became %q (%v); want it unchanged", unchanged, err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "unused")); !os.IsNotExist(err) {
+		t.Fatalf("a PATH with no caut created a shadow directory: %v", err)
+	}
 }
 
 func isolatedCLITestRunPattern(testName string) string {
@@ -368,8 +494,23 @@ func TestMain(m *testing.M) {
 	_ = os.Setenv("XDG_CONFIG_HOME", filepath.Join(isolatedTmp, "xdg-config"))
 	_ = os.Setenv("AGENT_MAIL_URL", "http://127.0.0.1:1/mcp/")
 	_ = os.Setenv("NTM_CLI_TEST_ISOLATED", "1")
+	// Hide the host's caut from this process and from every child it starts
+	// with os.Environ() (robot-contract and isolated children included).
+	origPATH, hadPATH := os.LookupEnv("PATH")
+	hermeticPATH, err := pathWithoutBinary(origPATH, hostCautBinary, filepath.Join(isolatedTmp, "path-without-"+hostCautBinary))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "hide host %s from CLI test PATH: %v\n", hostCautBinary, err)
+		os.Exit(1)
+	}
+	_ = os.Setenv("PATH", hermeticPATH)
 
 	code := m.Run()
+
+	if hadPATH {
+		_ = os.Setenv("PATH", origPATH)
+	} else {
+		_ = os.Unsetenv("PATH")
+	}
 
 	if overseerSessionProbeDir != "" {
 		_ = os.RemoveAll(overseerSessionProbeDir)

@@ -48,7 +48,19 @@ func setupTestStore(t *testing.T) *state.Store {
 
 // TestRequestMirrorsToInstalledSLB files SLB-required approvals in a temp slb
 // project and checks that a requester session in the environment is what
-// makes the engine mirror them into slb.
+// makes the engine mirror them into slb, and that a second session's approval
+// and rejection in slb come back as the ntm decision.
+//
+// Since slb 0.6.0 the default general.approval_policy ("independent") refuses
+// every approval from a local session ("local sessions cannot authorize
+// approvals") and slb has no external reviewer identity yet. Its documented
+// way for cooperating local agents to approve is a project opted into
+// "same_host" peer review, which slb labels low assurance (bd-eebmp). The
+// project here opts in before any request, as slb requires.
+//
+// No-Claim: green does not prove ntm handles an independent-policy approval
+// (slb cannot produce one locally), and ntm does not record that an slb
+// approval was a low-assurance same-host review.
 func TestRequestMirrorsToInstalledSLB(t *testing.T) {
 	if _, err := exec.LookPath("slb"); err != nil {
 		t.Skip("slb not installed")
@@ -59,7 +71,14 @@ func TestRequestMirrorsToInstalledSLB(t *testing.T) {
 	if out, err := exec.Command("slb", "init", "--json").CombinedOutput(); err != nil {
 		t.Fatalf("slb init: %v\n%s", err, out)
 	}
-	raw, err := exec.Command("slb", "session", "start", "--agent", "requester", "--program", "ntm-test", "--model", "test", "--json").Output()
+	raw, err := exec.Command("slb", "config", "set", "general.approval_policy", "same_host", "--json").Output()
+	var policy struct {
+		ApprovalPolicy string `json:"approval_policy"`
+	}
+	if err != nil || json.Unmarshal(raw, &policy) != nil || policy.ApprovalPolicy != "same_host" {
+		t.Fatalf("slb config set general.approval_policy same_host: %s, %v", raw, err)
+	}
+	raw, err = exec.Command("slb", "session", "start", "--agent", "requester", "--program", "ntm-test", "--model", "test", "--json").Output()
 	var session struct {
 		SessionID string `json:"session_id"`
 	}
@@ -113,18 +132,27 @@ func TestRequestMirrorsToInstalledSLB(t *testing.T) {
 	}
 	reviewer.ID, _ = started["session_id"].(string)
 	reviewer.Key, _ = started["session_key"].(string)
-	review := func(verb, slbRequest string, extra ...string) {
+	// slb itself must have resolved the request, so what Check reads back is
+	// the reviewer's decision rather than a status slb never reached.
+	review := func(verb, slbRequest, wantStatus string, extra ...string) {
 		t.Helper()
 		args := append([]string{verb, "--json", "--session-id", reviewer.ID, "--session-key", reviewer.Key}, extra...)
-		if out, err := exec.Command("slb", append(args, "--", slbRequest)...).CombinedOutput(); err != nil {
-			t.Fatalf("slb %s: %v\n%s", verb, err, out)
+		cmd := exec.Command("slb", append(args, "--", slbRequest)...)
+		var stderr strings.Builder
+		cmd.Stderr = &stderr
+		out, err := cmd.Output()
+		var result struct {
+			RequestStatus string `json:"request_status"`
+		}
+		if err != nil || json.Unmarshal(out, &result) != nil || result.RequestStatus != wantStatus {
+			t.Fatalf("slb %s: %v\n%s%s\nwant request_status %q", verb, err, out, stderr.String(), wantStatus)
 		}
 	}
 
 	if checked, err := engine.Check(ctx, mirrored.ID); err != nil || checked.Status != state.ApprovalPending {
 		t.Fatalf("before any slb review: %+v, %v; want pending", checked, err)
 	}
-	review("approve", requestID)
+	review("approve", requestID, "approved")
 	approved, err := engine.Check(ctx, mirrored.ID)
 	if err != nil || approved.Status != state.ApprovalApproved || approved.ApprovedBy != "slb:reviewer" {
 		t.Fatalf("after slb approve: %+v, %v; want approved by slb:reviewer", approved, err)
@@ -132,7 +160,7 @@ func TestRequestMirrorsToInstalledSLB(t *testing.T) {
 
 	rejected := request("internal/c.go")
 	rejectedRequest, _ := strings.CutPrefix(rejected.CorrelationID, "slb:")
-	review("reject", rejectedRequest, "--reason", "holder is still active")
+	review("reject", rejectedRequest, "rejected", "--reason", "holder is still active")
 	denied, err := engine.Check(ctx, rejected.ID)
 	if err != nil || denied.Status != state.ApprovalDenied || denied.DeniedReason != "holder is still active" {
 		t.Fatalf("after slb reject: %+v, %v; want denied with the reviewer's reason", denied, err)
