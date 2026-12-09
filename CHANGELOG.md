@@ -13,6 +13,10 @@ NTM is a tmux session management tool for orchestrating multiple AI coding agent
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- **`[rotation] auto_initiate` now fails to load.** It only logged and never started a rotation, because `ntm rotate` stops an agent only after an operator confirms the browser account. Config files written by `ntm config init` before this change contain `auto_initiate = false`, so most existing configs are affected: robot commands exit with the key named, and human commands fall back to defaults with a warning. `ntm doctor` lists the key and `ntm config migrate` deletes it, keeping a backup. For unattended account switching, set `[integrations.caam] auto_failover = true` and list the providers in `failover_providers` ([9ba775b9](https://github.com/Dicklesworthstone/ntm/commit/9ba775b9)).
+
 ---
 
 ## [1.41.0] - 2026-12-06 [GitHub Release]

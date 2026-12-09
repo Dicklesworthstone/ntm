@@ -227,7 +227,7 @@ var readerlessKnobExact = map[string]string{
 	// bd-i9dpk: the resilience monitor only logged it. `ntm rotate` stops an
 	// agent only after an operator confirms the browser account, which a
 	// headless monitor cannot do.
-	"rotation.auto_initiate": "removed — it only logged and never started a rotation, because `ntm rotate` needs an operator to confirm the browser account; for unattended account switching set [integrations.caam] auto_failover",
+	"rotation.auto_initiate": "removed — it only logged and never started a rotation, because `ntm rotate` needs an operator to confirm the browser account; for unattended account switching set [integrations.caam] auto_failover = true and list the providers in failover_providers",
 }
 
 // readerlessKnobPrefixes holds the claims-audit batch's tables.
