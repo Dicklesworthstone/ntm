@@ -197,7 +197,8 @@ func GetQuotaStatusForProject(projectDir string) (*QuotaStatusOutput, error) {
 // error; the data it accompanies is still the best available reading.
 //
 // cautMeasured names the providers whose usage percent caut actually
-// reported (any measured window; the reading is the binding one). Elsewhere
+// reported (an account-wide window, the binding one; a one-model window such
+// as gemini's Flash-Lite bucket is not the account's reading). Elsewhere
 // a zero percent means no reading, and such a provider is graded "unknown",
 // never "ok". It does not cover percentages the caam overlay fills in.
 //

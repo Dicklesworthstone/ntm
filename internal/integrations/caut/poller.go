@@ -30,11 +30,13 @@ type UsagePoller struct {
 
 // RefreshIfStale refills the cache from caut when its data is older than
 // maxAge, and leaves it untouched when caut is not installed. Each provider's
-// binding window (ProviderPayload.QuotaWindow, its most-used measured window)
-// becomes its quota percentage, window, reset and rate-limited reading, and
-// the overall percentage is the most-used provider's. Reading only the
-// primary window reported an account caut measures at 85% weekly, with no
-// primary window, as 0% used and ok. Without it the cache stayed empty:
+// binding window (ProviderPayload.QuotaWindow: its most-used account-wide
+// window) becomes its quota percentage, window, reset and rate-limited
+// reading, and the overall percentage is the most-used provider's. Reading
+// only the primary window reported an account caut measures at 85% weekly,
+// with no primary window, as 0% used and ok; reading every window reported
+// gemini as 100% and rate limited when only its Flash-Lite bucket was spent.
+// Without it the cache stayed empty:
 // nothing wrote it once background polling was removed, so the dashboard and
 // --robot-quota-status never showed caut usage.
 func (p *UsagePoller) RefreshIfStale(ctx context.Context, maxAge time.Duration) {

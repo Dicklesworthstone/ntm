@@ -1,7 +1,11 @@
 package robot
 
 import (
+	"encoding/json"
+	"strings"
 	"testing"
+
+	"github.com/Dicklesworthstone/ntm/internal/caut"
 )
 
 // =============================================================================
@@ -456,5 +460,105 @@ func TestHealthRecommendationConstants_Distinct(t *testing.T) {
 		if string(rec) == "" {
 			t.Error("recommendation constant should not be empty")
 		}
+	}
+}
+
+// =============================================================================
+// Provider usage: the binding quota window
+// =============================================================================
+
+// Provider payloads in caut's v1 output shape. codexWeekly98 is the shape live
+// caut prints for a codex subscription: a weekly window and no session window.
+// geminiFlashLiteSpent is what caut makes of its tests/fixtures/gemini/quota.json
+// (Pro 75%, Flash 0%, Flash-Lite 100%). claudeWeekly92OpusSpent has the
+// all-models weekly window at 92% and the one-model Opus allowance spent.
+const (
+	codexWeekly98           = `{"provider":"codex","source":"oauth","usage":{"ordinaryUsageAllowed":true,"secondary":{"usedPercent":98.0,"windowMinutes":10080,"resetsAt":"2026-12-14T20:55:36Z"},"updatedAt":"2026-12-08T08:19:40Z","identity":{"loginMethod":"pro"}}}`
+	geminiFlashLiteSpent    = `{"provider":"gemini","source":"oauth","usage":{"primary":{"usedPercent":75.0,"resetsAt":"2030-01-02T04:04:05Z"},"secondary":{"usedPercent":0.0,"resetsAt":"2030-01-02T03:04:05Z"},"tertiary":{"usedPercent":100.0,"resetsAt":"2030-01-02T03:04:05Z"},"scoped":[{"label":"gemini-2.5-flash-lite","kind":"REQUESTS","isActive":false,"window":{"usedPercent":100.0,"resetsAt":"2030-01-02T03:04:05Z"}}],"updatedAt":"2030-01-01T00:00:00Z"}}`
+	claudeWeekly92OpusSpent = `{"provider":"claude","source":"oauth","usage":{"primary":{"usedPercent":10.0,"windowMinutes":300,"resetsAt":"2030-01-01T05:00:00Z"},"secondary":{"usedPercent":92.0,"windowMinutes":10080,"resetsAt":"2030-01-04T00:00:00Z"},"tertiary":{"usedPercent":100.0,"windowMinutes":10080,"resetsAt":"2030-01-04T19:59:59Z"},"updatedAt":"2030-01-01T00:00:00Z"}}`
+)
+
+func cautPayload(t *testing.T, raw string) *caut.ProviderPayload {
+	t.Helper()
+	var payload caut.ProviderPayload
+	if err := json.Unmarshal([]byte(raw), &payload); err != nil {
+		t.Fatalf("unmarshal caut payload: %v", err)
+	}
+	return &payload
+}
+
+// Agent health reads the provider's binding window, the same one the quota
+// surfaces read (caut.ProviderPayload.QuotaWindow). With codex at 98% of its
+// weekly cap and no session window, a primary-only reading deducted nothing,
+// raised no issue and never recommended switching account; a spent one-model
+// window (gemini Flash-Lite, claude Opus) is not the account's reading.
+func TestHealthScoreReadsTheBindingQuotaWindow(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		payload   string
+		wantScore int
+		wantIssue string // "" = no provider usage issue
+		wantRec   HealthRecommendation
+		wantWhy   string
+	}{
+		{
+			name:      "codex weekly 98% with no session window",
+			payload:   codexWeekly98,
+			wantScore: 70,
+			wantIssue: "Provider at 98% usage, near cap",
+			wantRec:   RecommendSwitchAccount,
+			wantWhy:   "Provider at 98% usage, consider account switch",
+		},
+		{
+			name:      "claude weekly 92% over an idle session; the spent Opus allowance does not count",
+			payload:   claudeWeekly92OpusSpent,
+			wantScore: 85,
+			wantIssue: "Provider at 92% usage, approaching limit",
+			wantRec:   RecommendSwitchAccount,
+			wantWhy:   "Provider at 92% usage, consider account switch",
+		},
+		{
+			name:      "gemini reads Pro's 75%, not its spent Flash-Lite bucket",
+			payload:   geminiFlashLiteSpent,
+			wantScore: 95,
+			wantRec:   RecommendHealthy,
+			wantWhy:   "Agent working normally, account has capacity",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := &PaneWorkStatus{AgentType: "codex", IsWorking: true, Confidence: 0.9}
+			usage := cautPayload(t, tc.payload)
+
+			score := CalculateHealthScore(state, usage)
+			if score != tc.wantScore {
+				t.Errorf("CalculateHealthScore = %d, want %d", score, tc.wantScore)
+			}
+			var usageIssues []string
+			for _, issue := range CollectIssues(state, usage) {
+				if strings.HasPrefix(issue, "Provider at ") {
+					usageIssues = append(usageIssues, issue)
+				}
+			}
+			switch {
+			case tc.wantIssue == "" && len(usageIssues) != 0:
+				t.Errorf("CollectIssues provider issues = %q, want none", usageIssues)
+			case tc.wantIssue != "" && (len(usageIssues) != 1 || usageIssues[0] != tc.wantIssue):
+				t.Errorf("CollectIssues provider issues = %q, want [%q]", usageIssues, tc.wantIssue)
+			}
+			rec, why := DeriveHealthRecommendation(state, usage, score)
+			if rec != tc.wantRec || why != tc.wantWhy {
+				t.Errorf("DeriveHealthRecommendation = %q %q, want %q %q", rec, why, tc.wantRec, tc.wantWhy)
+			}
+		})
+	}
+}
+
+// A rate-limited pane is told when the window that limits it resets: for
+// codex reporting only a weekly window, that window's reset.
+func TestDeriveHealthRecommendation_RateLimitedNamesTheBindingWindowReset(t *testing.T) {
+	state := &PaneWorkStatus{AgentType: "codex", IsRateLimited: true, Confidence: 0.9}
+	rec, why := DeriveHealthRecommendation(state, cautPayload(t, codexWeekly98), 50)
+	if rec != RecommendWaitForReset || why != "Rate limited, resets at 2026-12-14T20:55:36Z" {
+		t.Fatalf("DeriveHealthRecommendation = %q %q, want %q with the weekly window's reset", rec, why, RecommendWaitForReset)
 	}
 }

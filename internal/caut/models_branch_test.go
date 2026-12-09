@@ -1,19 +1,25 @@
 package caut
 
 import (
+	"encoding/json"
+	"fmt"
 	"testing"
 	"time"
 )
 
-// TestGetResetTime_NonNil verifies the non-nil PrimaryRateWindow branch.
+// TestGetResetTime_NonNil verifies the non-nil branch: the reset of the
+// measured primary window. caut's schema requires usedPercent on every window,
+// so the window carries one.
 func TestGetResetTime_NonNil(t *testing.T) {
 	t.Parallel()
 
 	now := time.Now()
+	used := 10.0
 	p := &ProviderPayload{
 		Usage: UsageSnapshot{
 			PrimaryRateWindow: &RateWindow{
-				ResetsAt: &now,
+				UsedPercent: &used,
+				ResetsAt:    &now,
 			},
 		},
 	}
@@ -28,9 +34,11 @@ func TestGetResetTime_NonNil(t *testing.T) {
 }
 
 // TestQuotaWindowPicksTheMostUsedMeasuredWindow pins the binding window: the
-// most-used window caut measured, whichever slot it is in. bd-w9buu: real
-// caut reports codex with only a weekly (secondary) window, which a
-// primary-only reading turned into no percentage at all.
+// most-used account-wide window caut measured, whichever of claude's or
+// codex's session (primary) and weekly (secondary) slots it is in. bd-w9buu:
+// real caut reports codex with only a weekly (secondary) window, which a
+// primary-only reading turned into no percentage at all. claude's tertiary is
+// a one-model allowance and never binds the account.
 func TestQuotaWindowPicksTheMostUsedMeasuredWindow(t *testing.T) {
 	t.Parallel()
 
@@ -39,36 +47,177 @@ func TestQuotaWindowPicksTheMostUsedMeasuredWindow(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name        string
+		provider    string
 		usage       UsageSnapshot
 		wantPct     float64
 		wantMinutes int
 	}{
-		{name: "weekly only", usage: UsageSnapshot{SecondaryRateWindow: window(85, 10080)}, wantPct: 85, wantMinutes: 10080},
-		{name: "weekly binds over an idle session window", usage: UsageSnapshot{PrimaryRateWindow: window(4, 300), SecondaryRateWindow: window(98, 10080)}, wantPct: 98, wantMinutes: 10080},
-		{name: "session binds over a lighter weekly window", usage: UsageSnapshot{PrimaryRateWindow: window(30, 180), SecondaryRateWindow: window(15, 10080)}, wantPct: 30, wantMinutes: 180},
-		{name: "tertiary binds", usage: UsageSnapshot{PrimaryRateWindow: window(10, 300), SecondaryRateWindow: window(20, 10080), TertiaryRateWindow: window(70, 10080)}, wantPct: 70, wantMinutes: 10080},
-		{name: "a tie keeps the earlier window", usage: UsageSnapshot{PrimaryRateWindow: window(50, 300), SecondaryRateWindow: window(50, 10080)}, wantPct: 50, wantMinutes: 300},
-		{name: "an unmeasured primary is skipped", usage: UsageSnapshot{PrimaryRateWindow: &RateWindow{}, SecondaryRateWindow: window(0, 10080)}, wantPct: 0, wantMinutes: 10080},
+		{name: "weekly only", provider: "codex", usage: UsageSnapshot{SecondaryRateWindow: window(85, 10080)}, wantPct: 85, wantMinutes: 10080},
+		{name: "weekly binds over an idle session window", provider: "codex", usage: UsageSnapshot{PrimaryRateWindow: window(4, 300), SecondaryRateWindow: window(98, 10080)}, wantPct: 98, wantMinutes: 10080},
+		{name: "session binds over a lighter weekly window", provider: "claude", usage: UsageSnapshot{PrimaryRateWindow: window(30, 180), SecondaryRateWindow: window(15, 10080)}, wantPct: 30, wantMinutes: 180},
+		{name: "claude's Opus tertiary does not bind", provider: "claude", usage: UsageSnapshot{PrimaryRateWindow: window(10, 300), SecondaryRateWindow: window(20, 10080), TertiaryRateWindow: window(70, 10080)}, wantPct: 20, wantMinutes: 10080},
+		{name: "a tie keeps the earlier window", provider: "claude", usage: UsageSnapshot{PrimaryRateWindow: window(50, 300), SecondaryRateWindow: window(50, 10080)}, wantPct: 50, wantMinutes: 300},
+		{name: "an unmeasured primary is skipped", provider: "codex", usage: UsageSnapshot{PrimaryRateWindow: &RateWindow{}, SecondaryRateWindow: window(0, 10080)}, wantPct: 0, wantMinutes: 10080},
+		{name: "provider names are matched case-insensitively", provider: " Codex ", usage: UsageSnapshot{SecondaryRateWindow: window(98, 10080)}, wantPct: 98, wantMinutes: 10080},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := (&ProviderPayload{Usage: tc.usage}).QuotaWindow()
+			got := (&ProviderPayload{Provider: tc.provider, Usage: tc.usage}).QuotaWindow()
 			if got == nil || *got.UsedPercent != tc.wantPct || *got.WindowMinutes != tc.wantMinutes {
-				t.Fatalf("QuotaWindow() = %+v, want %v%% of a %d-minute window", got, tc.wantPct, tc.wantMinutes)
+				t.Fatalf("QuotaWindow() used = %s, want %v%% of a %d-minute window", pctString(got), tc.wantPct, tc.wantMinutes)
 			}
 		})
 	}
 }
 
-// TestQuotaWindow_NoMeasuredWindow verifies nil when no window carries a
-// used percentage.
+// TestQuotaWindow_NoMeasuredWindow verifies nil when no account-wide window
+// carries a used percentage, including when only model-scoped or plan-slice
+// windows were measured.
 func TestQuotaWindow_NoMeasuredWindow(t *testing.T) {
 	t.Parallel()
 
-	for _, usage := range []UsageSnapshot{{}, {PrimaryRateWindow: &RateWindow{}, SecondaryRateWindow: &RateWindow{}}} {
-		if got := (&ProviderPayload{Usage: usage}).QuotaWindow(); got != nil {
-			t.Errorf("QuotaWindow() = %+v for %+v, want nil", got, usage)
+	pct := func(v float64) *RateWindow { return &RateWindow{UsedPercent: &v} }
+	for _, p := range []ProviderPayload{
+		{Provider: "claude"},
+		{Provider: "codex", Usage: UsageSnapshot{PrimaryRateWindow: &RateWindow{}, SecondaryRateWindow: &RateWindow{}}},
+		// claude with only its Opus allowance measured.
+		{Provider: "claude", Usage: UsageSnapshot{TertiaryRateWindow: pct(100)}},
+		// gemini with Flash and Flash-Lite buckets but no Pro bucket.
+		{Provider: "gemini", Usage: UsageSnapshot{SecondaryRateWindow: pct(40), TertiaryRateWindow: pct(100)}},
+		// cursor's Auto/API breakdown without a plan total (caut does not
+		// invent a total from the slices).
+		{Provider: "cursor", Usage: UsageSnapshot{SecondaryRateWindow: pct(20), TertiaryRateWindow: pct(80)}},
+	} {
+		if got := p.QuotaWindow(); got != nil {
+			t.Errorf("QuotaWindow() used = %s for %s, want no reading", pctString(got), p.Provider)
+		}
+		if got := p.UsedPercent(); got != nil {
+			t.Errorf("UsedPercent() = %v for %s, want nil", *got, p.Provider)
 		}
 	}
+}
+
+// TestQuotaWindowPerProviderFromCautOutput reads each provider's payload in
+// caut's v1 output shape and checks the binding window. The window values are
+// caut's own: the claude, gemini and cursor payloads are what caut's
+// normalizers produce from the fixtures in coding_agent_usage_tracker
+// (claude parse_usage_response_full_data and exhausted_fable_json,
+// tests/fixtures/gemini/quota.json, cursor modern_summary and
+// partial_breakdowns), and the codex and second claude payloads are the
+// shapes live caut printed on this host (codex weekly only; claude weekly
+// plus a Fable scope). Before the fix, gemini read its spent Flash-Lite
+// bucket (100%, rate limited) instead of Pro's 75%, cursor read its API slice
+// over the plan total, and claude read a spent Opus allowance as the account.
+func TestQuotaWindowPerProviderFromCautOutput(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name        string
+		payload     string
+		wantPct     *float64
+		wantMinutes int
+		wantReset   string
+	}{
+		{
+			name:        "codex weekly only, at 98% (live shape)",
+			payload:     `{"provider":"codex","source":"oauth","usage":{"ordinaryUsageAllowed":true,"secondary":{"usedPercent":98.0,"windowMinutes":10080,"resetsAt":"2026-12-14T20:55:36Z"},"updatedAt":"2026-12-08T08:19:40Z","identity":{"loginMethod":"pro"}}}`,
+			wantPct:     float64Ptr(98),
+			wantMinutes: 10080,
+			wantReset:   "2026-12-14T20:55:36Z",
+		},
+		{
+			name:        "codex weekly at 98% binds over a 4% session",
+			payload:     `{"provider":"codex","source":"oauth","usage":{"ordinaryUsageAllowed":true,"primary":{"usedPercent":4.0,"windowMinutes":300,"resetsAt":"2026-12-08T12:00:00Z"},"secondary":{"usedPercent":98.0,"windowMinutes":10080,"resetsAt":"2026-12-14T20:55:36Z"},"updatedAt":"2026-12-08T08:19:40Z"}}`,
+			wantPct:     float64Ptr(98),
+			wantMinutes: 10080,
+			wantReset:   "2026-12-14T20:55:36Z",
+		},
+		{
+			name:        "claude session, weekly and Opus/Sonnet (caut full_data)",
+			payload:     `{"provider":"claude","source":"oauth","usage":{"primary":{"usedPercent":18.0,"windowMinutes":300,"resetsAt":"2030-01-01T05:00:00Z","resetDescription":"in 5h"},"secondary":{"usedPercent":42.0,"windowMinutes":10080,"resetsAt":"2030-01-04T00:00:00Z"},"tertiary":{"usedPercent":7.5,"windowMinutes":10080,"resetsAt":"2030-01-04T00:00:00Z"},"scoped":[{"label":"Sonnet","kind":"weekly_scoped","isActive":false,"window":{"usedPercent":12.0,"windowMinutes":10080,"resetsAt":"2030-01-04T00:00:00Z"}},{"label":"Opus","kind":"weekly_scoped","isActive":false,"window":{"usedPercent":7.5,"windowMinutes":10080,"resetsAt":"2030-01-04T00:00:00Z"}}],"updatedAt":"2030-01-01T00:00:00Z","identity":{"loginMethod":"oauth"}}}`,
+			wantPct:     float64Ptr(42),
+			wantMinutes: 10080,
+			wantReset:   "2030-01-04T00:00:00Z",
+		},
+		{
+			name:        "claude with its Opus allowance spent reads the weekly window",
+			payload:     `{"provider":"claude","source":"oauth","usage":{"primary":{"usedPercent":0.0,"windowMinutes":300,"resetsAt":"2030-01-01T05:00:00Z"},"secondary":{"usedPercent":56.0,"windowMinutes":10080,"resetsAt":"2030-01-04T00:00:00Z"},"tertiary":{"usedPercent":100.0,"windowMinutes":10080,"resetsAt":"2030-01-04T19:59:59Z"},"scoped":[{"label":"Opus","kind":"weekly_scoped","severity":"critical","isActive":true,"window":{"usedPercent":100.0,"windowMinutes":10080,"resetsAt":"2030-01-04T19:59:59Z"}}],"updatedAt":"2030-01-01T00:00:00Z"}}`,
+			wantPct:     float64Ptr(56),
+			wantMinutes: 10080,
+			wantReset:   "2030-01-04T00:00:00Z",
+		},
+		{
+			name:        "claude weekly only plus a Fable scope (live shape)",
+			payload:     `{"provider":"claude","source":"oauth","usage":{"secondary":{"usedPercent":72.0,"windowMinutes":10080,"resetsAt":"2026-12-13T20:59:59.556704Z","resetDescription":"in 5 days"},"scoped":[{"label":"Fable","kind":"weekly_scoped","severity":"normal","isActive":false,"window":{"usedPercent":38.0,"windowMinutes":10080,"resetsAt":"2026-12-13T20:59:59.556862Z","resetDescription":"in 5 days"}}],"updatedAt":"2026-12-08T20:10:27.624617Z"}}`,
+			wantPct:     float64Ptr(72),
+			wantMinutes: 10080,
+			wantReset:   "2026-12-13T20:59:59.556704Z",
+		},
+		{
+			name:      "gemini Pro 75%, Flash 0%, Flash-Lite 100% (caut quota.json) reads Pro",
+			payload:   `{"provider":"gemini","source":"oauth","usage":{"primary":{"usedPercent":75.0,"resetsAt":"2030-01-02T04:04:05Z"},"secondary":{"usedPercent":0.0,"resetsAt":"2030-01-02T03:04:05Z"},"tertiary":{"usedPercent":100.0,"resetsAt":"2030-01-02T03:04:05Z"},"scoped":[{"label":"gemini-2.5-flash","kind":"REQUESTS","isActive":false,"window":{"usedPercent":0.0,"resetsAt":"2030-01-02T03:04:05Z"}},{"label":"gemini-2.5-flash-lite","kind":"REQUESTS","isActive":false,"window":{"usedPercent":100.0,"resetsAt":"2030-01-02T03:04:05Z"}},{"label":"gemini-2.5-pro","kind":"INPUT_TOKENS","isActive":false,"window":{"usedPercent":75.0,"resetsAt":"2030-01-02T04:04:05Z"}},{"label":"gemini-2.5-pro","kind":"REQUESTS","isActive":false,"window":{"usedPercent":25.0,"resetsAt":"2030-01-02T03:04:05Z"}},{"label":"gemini-future-model","kind":"REQUESTS","isActive":false,"window":{"usedPercent":50.0}}],"updatedAt":"2030-01-01T00:00:00Z","identity":{"accountOrganization":"test-project","loginMethod":"oauth"}}}`,
+			wantPct:   float64Ptr(75),
+			wantReset: "2030-01-02T04:04:05Z",
+		},
+		{
+			name:        "cursor plan total over its Auto and API slices (caut modern_summary)",
+			payload:     `{"provider":"cursor","source":"web","usage":{"primary":{"usedPercent":0.441025641025641,"windowMinutes":43200,"resetsAt":"2026-12-01T00:00:00Z"},"secondary":{"usedPercent":0.36,"windowMinutes":43200,"resetsAt":"2026-12-01T00:00:00Z"},"tertiary":{"usedPercent":0.7111111111111111,"windowMinutes":43200,"resetsAt":"2026-12-01T00:00:00Z"},"updatedAt":"2026-11-15T00:00:00Z","identity":{"loginMethod":"Cursor pro"}}}`,
+			wantPct:     float64Ptr(0.441025641025641),
+			wantMinutes: 43200,
+			wantReset:   "2026-12-01T00:00:00Z",
+		},
+		{
+			name:    "cursor Auto/API breakdown without a total has no reading (caut partial_breakdowns)",
+			payload: `{"provider":"cursor","source":"web","usage":{"secondary":{"usedPercent":20.0},"tertiary":{"usedPercent":80.0},"updatedAt":"2026-11-15T00:00:00Z","identity":{"loginMethod":"Cursor pro"}}}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var p ProviderPayload
+			if err := json.Unmarshal([]byte(tc.payload), &p); err != nil {
+				t.Fatalf("unmarshal caut payload: %v", err)
+			}
+			got := p.QuotaWindow()
+			if tc.wantPct == nil {
+				if got != nil || p.UsedPercent() != nil || p.GetResetTime() != nil {
+					t.Fatalf("QuotaWindow() used = %s, want no reading", pctString(got))
+				}
+				return
+			}
+			if got == nil || got.UsedPercent == nil || *got.UsedPercent != *tc.wantPct {
+				t.Fatalf("QuotaWindow() used = %s, want %v%%", pctString(got), *tc.wantPct)
+			}
+			gotMinutes := 0
+			if got.WindowMinutes != nil {
+				gotMinutes = *got.WindowMinutes
+			}
+			if gotMinutes != tc.wantMinutes {
+				t.Fatalf("QuotaWindow() minutes = %d, want %d", gotMinutes, tc.wantMinutes)
+			}
+			wantReset, err := time.Parse(time.RFC3339Nano, tc.wantReset)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.ResetsAt == nil || !got.ResetsAt.Equal(wantReset) {
+				t.Fatalf("QuotaWindow() reset = %v, want %s", got.ResetsAt, tc.wantReset)
+			}
+			// UsedPercent and GetResetTime read the same window.
+			if used := p.UsedPercent(); used == nil || *used != *tc.wantPct {
+				t.Fatalf("UsedPercent() = %s, want %v%%", pctString(&RateWindow{UsedPercent: used}), *tc.wantPct)
+			}
+			if reset := p.GetResetTime(); reset == nil || !reset.Equal(wantReset) {
+				t.Fatalf("GetResetTime() = %v, want %s", reset, tc.wantReset)
+			}
+		})
+	}
+}
+
+func float64Ptr(v float64) *float64 { return &v }
+
+// pctString renders a window's used percentage for failure messages.
+func pctString(w *RateWindow) string {
+	if w == nil || w.UsedPercent == nil {
+		return "none"
+	}
+	return fmt.Sprintf("%v%%", *w.UsedPercent)
 }
 
 // TestGetResetDescription_NilSubFields tests the intermediate nil branches.

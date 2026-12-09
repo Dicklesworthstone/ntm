@@ -75,15 +75,36 @@ type UsageResult struct {
 	FetchedAt     time.Time
 }
 
-// QuotaWindow returns the window that binds the account: the most-used of the
-// windows caut measured (primary session, secondary weekly, tertiary). An
-// account's headroom is its tightest window's, so a weekly cap at 98% binds
-// while the session window is idle, and an account caut reports with only a
-// weekly window still has a reading. Ties keep the earlier window. Nil when no
-// window carries a used percentage.
+// QuotaWindow returns the window that binds the provider's account: the
+// most-used of the account-wide windows caut measured for it. A weekly cap at
+// 98% binds while the session window is idle, and an account caut reports with
+// only a weekly window still has a reading. Ties keep the earlier window. Nil
+// when no account-wide window carries a used percentage.
+//
+// Which slots are account-wide depends on the provider, because caut fills
+// primary/secondary/tertiary per provider (coding_agent_usage_tracker:
+// Provider::session_label/weekly_label/tertiary_label, and each provider's
+// normalizer):
+//
+//   - claude: primary is the 5-hour session and secondary the 7-day window over
+//     all models. tertiary is the 7-day Opus (else Sonnet) allowance, which
+//     limits one model, not the account.
+//   - codex: primary is the 5-hour session and secondary the weekly window;
+//     caut moves a weekly-only reading into secondary. No tertiary.
+//   - cursor: primary is the plan total. secondary and tertiary are its Auto
+//     and API slices, which the total already counts.
+//   - gemini: every slot is one model family's bucket (primary Pro, secondary
+//     Flash, tertiary Flash-Lite); no window covers the account. The reading
+//     is Pro's, the family NTM's gemini agents run (models.default_gemini).
+//     A spent Flash-Lite bucket does not stop a Pro agent.
+//   - any other provider: primary, the slot every caut provider fills first.
+//
+// caut's forecasts draw the same line: of these four providers only claude's
+// and codex's secondary is forecast as an account-wide allowance
+// (forecast_account_secondary), and gemini's slots as per-model summaries.
 func (p *ProviderPayload) QuotaWindow() *RateWindow {
 	var binding *RateWindow
-	for _, window := range []*RateWindow{p.Usage.PrimaryRateWindow, p.Usage.SecondaryRateWindow, p.Usage.TertiaryRateWindow} {
+	for _, window := range p.accountWindows() {
 		if window == nil || window.UsedPercent == nil {
 			continue
 		}
@@ -94,23 +115,39 @@ func (p *ProviderPayload) QuotaWindow() *RateWindow {
 	return binding
 }
 
-// GetResetTime returns when the primary window resets
+// accountWindows lists, in slot order, the windows caut fills for p.Provider
+// that limit the account as a whole. See QuotaWindow.
+func (p *ProviderPayload) accountWindows() []*RateWindow {
+	switch strings.ToLower(strings.TrimSpace(p.Provider)) {
+	case "claude", "codex":
+		return []*RateWindow{p.Usage.PrimaryRateWindow, p.Usage.SecondaryRateWindow}
+	default: // gemini (Pro), cursor (plan total), and providers NTM does not query
+		return []*RateWindow{p.Usage.PrimaryRateWindow}
+	}
+}
+
+// GetResetTime returns when the binding window (QuotaWindow) resets: nil when
+// no account-wide window was measured or caut gave no reset time.
 func (p *ProviderPayload) GetResetTime() *time.Time {
-	if p.Usage.PrimaryRateWindow == nil {
-		return nil
+	if window := p.QuotaWindow(); window != nil {
+		return window.ResetsAt
 	}
-	return p.Usage.PrimaryRateWindow.ResetsAt
+	return nil
 }
 
-// UsedPercent returns primary window usage percentage
+// UsedPercent returns the binding window's (QuotaWindow) used percentage, nil
+// when caut measured no account-wide window. A primary-only reading saw no
+// usage at all for a codex account at 98% of its weekly cap with no session
+// window, so agent health and the monitor never flagged it.
 func (p *ProviderPayload) UsedPercent() *float64 {
-	if p.Usage.PrimaryRateWindow == nil {
-		return nil
+	if window := p.QuotaWindow(); window != nil {
+		return window.UsedPercent
 	}
-	return p.Usage.PrimaryRateWindow.UsedPercent
+	return nil
 }
 
-// GetResetDescription returns a human-readable description of when the window resets
+// GetResetDescription returns caut's human-readable reset description for the
+// primary window (agent health reports that window as primary_window).
 func (p *ProviderPayload) GetResetDescription() string {
 	if p.Usage.PrimaryRateWindow == nil || p.Usage.PrimaryRateWindow.ResetDescription == nil {
 		return ""

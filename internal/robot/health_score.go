@@ -46,7 +46,9 @@ const (
 //   - Context low + working: -10 (working but limited runway)
 //   - Unknown agent type: -15 (uncertainty penalty)
 //
-// Provider usage deductions:
+// Provider usage deductions, from the account's binding window
+// (caut.ProviderPayload.UsedPercent, e.g. codex's weekly cap when it is the
+// most used; never a one-model window such as gemini's Flash-Lite bucket):
 //   - Usage >= 95%: -30 (near cap)
 //   - Usage >= 80%: -15 (approaching limit)
 //   - Usage >= 60%: -5 (moderate usage)

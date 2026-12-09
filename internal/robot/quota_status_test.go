@@ -446,6 +446,68 @@ esac
 	}
 }
 
+// A window caut reports for one model or one plan slice is not the account's
+// quota. With the payload caut makes of its own gemini fixture (Pro 75%,
+// Flash 0%, Flash-Lite 100%), reading every window printed gemini as 100%,
+// critical and rate limited; claude's spent Opus allowance and cursor's API
+// slice did the same. Each provider reads its account-wide window and nothing
+// is critical.
+func TestGetQuotaStatusDoesNotGradeAModelScopedWindowAsTheAccount(t *testing.T) {
+	cache := caut.GetGlobalPoller().GetCache()
+	cache.Clear()
+	t.Cleanup(cache.Clear)
+	stubLimits(t, func(context.Context, string) (*tools.CAAMLimitsResult, error) {
+		return nil, errors.New("no caam seats")
+	})
+
+	binDir := t.TempDir()
+	script := `#!/bin/sh
+if [ "$1" = "--version" ]; then echo "caut 0.6.0"; exit 0; fi
+provider=
+while [ $# -gt 0 ]; do
+  case "$1" in --provider) provider=$2; shift 2 ;; *) shift ;; esac
+done
+case "$provider" in
+  gemini) echo '{"schemaVersion":"caut.v1","generatedAt":"2030-01-01T00:00:00Z","command":"usage","data":[{"provider":"gemini","source":"oauth","usage":{"primary":{"usedPercent":75.0,"resetsAt":"2030-01-02T04:04:05Z"},"secondary":{"usedPercent":0.0,"resetsAt":"2030-01-02T03:04:05Z"},"tertiary":{"usedPercent":100.0,"resetsAt":"2030-01-02T03:04:05Z"},"scoped":[{"label":"gemini-2.5-flash-lite","kind":"REQUESTS","isActive":false,"window":{"usedPercent":100.0,"resetsAt":"2030-01-02T03:04:05Z"}}],"updatedAt":"2030-01-01T00:00:00Z"}}],"errors":[],"meta":{"format":"json","flags":[],"runtime":"cli"}}' ;;
+  claude) echo '{"schemaVersion":"caut.v1","generatedAt":"2030-01-01T00:00:00Z","command":"usage","data":[{"provider":"claude","source":"oauth","usage":{"primary":{"usedPercent":0.0,"windowMinutes":300,"resetsAt":"2030-01-01T05:00:00Z"},"secondary":{"usedPercent":56.0,"windowMinutes":10080,"resetsAt":"2030-01-04T00:00:00Z"},"tertiary":{"usedPercent":100.0,"windowMinutes":10080,"resetsAt":"2030-01-04T19:59:59Z"},"updatedAt":"2030-01-01T00:00:00Z"}}],"errors":[],"meta":{"format":"json","flags":[],"runtime":"cli"}}' ;;
+  cursor) echo '{"schemaVersion":"caut.v1","generatedAt":"2026-11-15T00:00:00Z","command":"usage","data":[{"provider":"cursor","source":"web","usage":{"primary":{"usedPercent":44.0,"windowMinutes":43200,"resetsAt":"2026-12-01T00:00:00Z"},"secondary":{"usedPercent":12.0,"windowMinutes":43200},"tertiary":{"usedPercent":97.0,"windowMinutes":43200},"updatedAt":"2026-11-15T00:00:00Z"}}],"errors":[],"meta":{"format":"json","flags":[],"runtime":"cli"}}' ;;
+  *) printf '{"schemaVersion":"caut.v1","generatedAt":"2030-01-01T00:00:00Z","command":"usage","data":[],"errors":["%s: not configured"],"meta":{"format":"json","flags":[],"runtime":"cli"}}\n' "$provider" ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(binDir, "caut"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	adapter := tools.NewCautAdapter()
+	adapter.InvalidateAvailabilityCache()
+	t.Cleanup(adapter.InvalidateAvailabilityCache)
+	t.Chdir(t.TempDir()) // no rate-limit tracker overlay
+
+	output, err := GetQuotaStatus()
+	if err != nil || !output.Success {
+		t.Fatalf("GetQuotaStatus() = %+v, %v", output, err)
+	}
+	quota := output.Quota
+	if gemini := quota.Providers["gemini"]; gemini.UsagePercent != 75 || gemini.Status != "ok" || gemini.RateLimited ||
+		gemini.ResetAt != "2030-01-02T04:04:05Z" {
+		t.Fatalf("gemini quota = %+v, want Pro's 75%%, ok and not rate limited, with Pro's reset", gemini)
+	}
+	if claude := quota.Providers["claude"]; claude.UsagePercent != 56 || claude.Status != "ok" || claude.RateLimited || claude.WindowMinutes != 10080 {
+		t.Fatalf("claude quota = %+v, want the all-models weekly 56%%, not the spent Opus allowance", claude)
+	}
+	if cursor := quota.Providers["cursor"]; cursor.UsagePercent != 44 || cursor.Status != "ok" || cursor.RateLimited {
+		t.Fatalf("cursor quota = %+v, want the plan total's 44%%, not its API slice", cursor)
+	}
+	if quota.HasCritical || quota.HasWarning {
+		t.Fatalf("has_critical=%v has_warning=%v, want neither: no account-wide window is at 80%%", quota.HasCritical, quota.HasWarning)
+	}
+
+	check, err := GetQuotaCheck("gemini")
+	if err != nil || !check.Success || check.Quota.UsagePercent != 75 || check.Quota.Status != "ok" || check.Quota.RateLimited {
+		t.Fatalf("GetQuotaCheck(gemini) = %+v, %v; want Pro's 75%% as ok", check, err)
+	}
+}
+
 // TestGetQuotaCheck_OmpReportsNoQuotaAPI pins that omp (and its aliases) gets
 // an explicit NOT_IMPLEMENTED answer naming the provider-error fallback, not
 // "provider not found".

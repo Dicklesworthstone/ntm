@@ -2,9 +2,13 @@
 package robot
 
 import (
+	"bytes"
+	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/Dicklesworthstone/ntm/internal/caut"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
 
@@ -585,6 +589,47 @@ func TestFormatProviderUsageMessage(t *testing.T) {
 	expected := "Provider usage above 80%"
 	if msg != expected {
 		t.Errorf("message = %s, want %s", msg, expected)
+	}
+}
+
+// The monitor's provider-usage alert reads the account's binding window. A
+// codex account at 98% of its weekly cap, with no session window, alerts; a
+// primary-only reading saw no usage and stayed silent. One-model windows
+// (gemini's spent Flash-Lite bucket, claude's spent Opus allowance) do not
+// alert while the account-wide windows are below the threshold.
+func TestMonitorProviderUsageAlertReadsTheBindingWindow(t *testing.T) {
+	var out bytes.Buffer
+	m := &Monitor{
+		config: MonitorConfig{Session: "proj", AlertThreshold: 95},
+		output: &out,
+		cautCache: map[string]*caut.ProviderPayload{
+			"codex":  cautPayload(t, codexWeekly98),
+			"gemini": cautPayload(t, geminiFlashLiteSpent),
+			"claude": cautPayload(t, claudeWeekly92OpusSpent),
+		},
+	}
+
+	m.checkProviderUsage(2, "gmi")
+	m.checkProviderUsage(3, "cc")
+	if out.Len() != 0 {
+		t.Fatalf("one-model windows raised a provider alert: %s", out.String())
+	}
+
+	m.checkProviderUsage(1, "cod")
+	if out.Len() == 0 {
+		t.Fatal("no provider alert for codex at 98% of its weekly cap")
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("emitted %d lines, want one provider alert for codex: %q", len(lines), out.String())
+	}
+	var w Warning
+	if err := json.Unmarshal([]byte(lines[0]), &w); err != nil {
+		t.Fatalf("alert is not JSON: %v: %s", err, lines[0])
+	}
+	if w.Level != LevelAlert || w.Provider != "codex" || w.ProviderUsedPct == nil || *w.ProviderUsedPct != 98 ||
+		w.Pane != 1 || w.Session != "proj" || w.Message != "Provider usage above 95%" {
+		t.Fatalf("alert = %+v, want codex's weekly 98%% as an ALERT for pane 1", w)
 	}
 }
 

@@ -296,19 +296,29 @@ func (m *Monitor) checkPane(ctx context.Context, pane tmux.Pane) error {
 
 	// Check provider usage if caut is enabled
 	if m.cautClient != nil {
-		provider := caut.AgentTypeToProvider(string(state.Type))
-		if payload, ok := m.cautCache[provider]; ok {
-			if pct := payload.UsedPercent(); pct != nil && *pct >= m.config.AlertThreshold {
-				w := NewWarning(LevelAlert, m.config.Session, pane.Index, string(state.Type),
-					formatProviderUsageMessage(m.config.AlertThreshold),
-					"Consider caam account switch")
-				w = w.WithProvider(provider, pct)
-				m.emitWarning(w)
-			}
-		}
+		m.checkProviderUsage(pane.Index, string(state.Type))
 	}
 
 	return nil
+}
+
+// checkProviderUsage emits an alert when caut's reading for the pane's
+// provider is at or above the alert threshold. The reading is the account's
+// binding window (caut.ProviderPayload.UsedPercent), so a codex account at 98%
+// of its weekly cap alerts even when caut reports no session window.
+func (m *Monitor) checkProviderUsage(paneIndex int, agentType string) {
+	provider := caut.AgentTypeToProvider(agentType)
+	payload, ok := m.cautCache[provider]
+	if !ok || payload == nil {
+		return
+	}
+	if pct := payload.UsedPercent(); pct != nil && *pct >= m.config.AlertThreshold {
+		w := NewWarning(LevelAlert, m.config.Session, paneIndex, agentType,
+			formatProviderUsageMessage(m.config.AlertThreshold),
+			"Consider caam account switch")
+		w = w.WithProvider(provider, pct)
+		m.emitWarning(w)
+	}
 }
 
 func (m *Monitor) getThresholdForLevel(level WarningLevel) float64 {
