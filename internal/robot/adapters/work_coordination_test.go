@@ -3,6 +3,7 @@ package adapters
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -595,9 +596,26 @@ func TestMailSweepWindowFollowsTheThresholdAndSkipsUnreadScanWhenDisabled(t *tes
 // (newest first) is inbox. Like the Rust Agent Mail server, fetch_inbox
 // applies unread_only and limit; with python set it stands in for the Python
 // server instead (mcp_agent_mail app.py): fetch_inbox rejects mark_read, and
-// resource://inbox answers the newest messages in any read state. observe
-// sees each inbox resource URI read.
+// resource://inbox answers the newest messages in any read state, without
+// acknowledgements. Its resource://views/ack-required answers with an error:
+// coordinationPythonServerWithAckView serves it. observe sees each inbox
+// resource URI read.
 func coordinationInboxServer(t *testing.T, inbox []map[string]any, python bool, observe ...func(uri string)) *httptest.Server {
+	t.Helper()
+	return coordinationServer(t, inbox, python, false, observe...)
+}
+
+// coordinationPythonServerWithAckView is coordinationInboxServer standing in
+// for the Python server with its resource://views/ack-required/{agent}
+// (ack_required_view): ack-required messages with no acknowledgement, newest
+// first, message fields only. A message's "ack_ts" key marks it
+// acknowledged; no inbox row shows it.
+func coordinationPythonServerWithAckView(t *testing.T, inbox []map[string]any) *httptest.Server {
+	t.Helper()
+	return coordinationServer(t, inbox, true, true)
+}
+
+func coordinationServer(t *testing.T, inbox []map[string]any, python, ackView bool, observe ...func(uri string)) *httptest.Server {
 	t.Helper()
 	page := func(limit int, unreadOnly bool) []map[string]any {
 		if limit <= 0 {
@@ -612,7 +630,9 @@ func coordinationInboxServer(t *testing.T, inbox []map[string]any, python bool, 
 			if unreadOnly && msg["read_at"] != nil {
 				continue
 			}
-			out = append(out, msg)
+			row := maps.Clone(msg)
+			delete(row, "ack_ts")
+			out = append(out, row)
 		}
 		return out
 	}
@@ -664,6 +684,15 @@ func coordinationInboxServer(t *testing.T, inbox []map[string]any, python bool, 
 				}
 			}
 			messages := page(limit, false)
+			resource(map[string]any{"agent": "BlueLake", "count": len(messages), "messages": messages})
+		case python && ackView && req.Method == "resources/read" && strings.HasPrefix(req.Params.URI, "resource://views/ack-required/BlueLake?"):
+			messages := []map[string]any{}
+			for _, msg := range inbox {
+				if msg["ack_required"] == true && msg["ack_ts"] == nil {
+					messages = append(messages, map[string]any{"id": msg["id"], "subject": msg["subject"], "importance": msg["importance"],
+						"ack_required": true, "created_ts": msg["created_ts"], "sender_id": 7, "kind": "to"})
+				}
+			}
 			resource(map[string]any{"agent": "BlueLake", "count": len(messages), "messages": messages})
 		case req.Method == "resources/read" && strings.HasPrefix(req.Params.URI, "resource://file_reservations/"):
 			resource([]any{})
@@ -753,6 +782,52 @@ func TestMailBacklogCountsUnreadBehindOldReadMail(t *testing.T) {
 		!strings.Contains(section.Reason, "a backlog is not ruled out") {
 		t.Fatalf("unread behind the scan cap: stats %v complete=%v reason %q, want a lower bound that leaves the mail sweep incomplete",
 			stats, section.MailComplete, section.Reason)
+	}
+}
+
+// bd-qwihy: the status sweep counted every read ack-required message on the
+// Python server as a pending acknowledgement, though its inbox reports no
+// acknowledgements and the agent may have acknowledged it. It now takes the
+// state from the server's ack-required view; where that cannot be read, the
+// message is counted as of unknown acknowledgement, not pending, as
+// commit-ready reports it.
+func TestMailSweepReadsPythonAckStateOrMarksItUnknown(t *testing.T) {
+	t.Parallel()
+	project := t.TempDir()
+	now := time.Now().UTC()
+	inbox := coordinationInbox(now, 4, 1, 0)
+	for _, msg := range inbox {
+		msg["ack_required"] = true
+	}
+	inbox[0]["ack_ts"] = now.Format(time.RFC3339) // read, acknowledged
+	inbox[1]["ack_ts"] = now.Format(time.RFC3339) // read, acknowledged
+	// 3 and 4 are read and unacknowledged; 5 is unread, so unacknowledged.
+	sweep := func(t *testing.T, server *httptest.Server) (*MailSummary, AgentMailStats) {
+		t.Helper()
+		adapter := NewWorkCoordinationAdapter(WorkCoordinationAdapterConfig{
+			ProjectDir: project, AgentMailEnabled: true, MailBacklogThreshold: 10,
+			AgentMailClient: agentmail.NewClient(agentmail.WithBaseURL(server.URL+"/"), agentmail.WithProjectKey(project)),
+		})
+		section := adapter.collectCoordination(context.Background(), now)
+		if section.Mail == nil {
+			t.Fatalf("no mail summary: %q", section.Reason)
+		}
+		return section.Mail, section.Mail.ByAgent["BlueLake"]
+	}
+
+	mail, stats := sweep(t, coordinationPythonServerWithAckView(t, inbox))
+	if mail.PendingAck != 3 || stats.Pending != 3 || !slices.Equal(stats.PendingMessageIDs, []string{"3", "4", "5"}) ||
+		mail.AckUnknown != 0 || stats.AckUnknown != 0 {
+		t.Fatalf("with the ack-required view: mail %+v stats %+v, want 3, 4 and 5 pending and none unknown", mail, stats)
+	}
+
+	mail, stats = sweep(t, coordinationInboxServer(t, inbox, true))
+	if mail.PendingAck != 1 || !slices.Equal(stats.PendingMessageIDs, []string{"5"}) || mail.AckUnknown != 4 || stats.AckUnknown != 4 {
+		t.Fatalf("without the view: mail %+v stats %+v, want only the unread 5 pending and the 4 read ones unknown", mail, stats)
+	}
+	raw, _ := json.Marshal(stats)
+	if !strings.Contains(string(raw), `"ack_unknown":4`) {
+		t.Fatalf("stats JSON %s must report the unknown acknowledgements", raw)
 	}
 }
 

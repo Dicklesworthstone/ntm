@@ -1444,6 +1444,7 @@ func buildRuntimeCoordinationRows(section *adapters.CoordinationSection, collect
 			SessionName:                  "",
 			Pane:                         strings.TrimSpace(stats.Pane),
 			UnreadCount:                  stats.Unread,
+			UnreadLowerBound:             stats.UnreadLowerBound,
 			PendingAckCount:              stats.Pending,
 			UrgentCount:                  stats.Urgent,
 			LastMessageSubject:           strings.TrimSpace(stats.LatestSubject),

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -1630,18 +1631,36 @@ func TestFetchInboxSendsReadStateFilters(t *testing.T) {
 	}
 }
 
-// resourceOnlyInboxServer stands in for the Python Agent Mail server
+// resourceOnlyInboxServer is pythonInboxServer answering its views with an
+// error, as when a view read fails: the client's fallback path.
+func resourceOnlyInboxServer(t *testing.T, project, agent string, inbox []map[string]any, stall ...func(limit int) bool) (*httptest.Server, func() []int) {
+	t.Helper()
+	server, limits, _ := pythonInboxServer(t, project, agent, inbox, false, stall...)
+	return server, limits
+}
+
+// pythonInboxServer stands in for the Python Agent Mail server
 // (mcp_agent_mail app.py): fetch_inbox rejects mark_read, and
 // resource://inbox/{agent} answers the newest messages (urgent_only,
 // since_ts, limit defaulting to 20 and clamped to 1000) in any read state,
-// with read_at but no acknowledgement field. It records each read's limit.
-// A read whose limit stall reports true answers only when its request is
-// abandoned, as the Python server's per-message git enrichment outlasts a
+// with read_at but no acknowledgement field. A message's "ack_ts" key marks
+// it acknowledged; no inbox row shows it. It records each inbox read's limit.
+// An inbox read whose limit stall reports true answers only when its request
+// is abandoned, as the Python server's per-message git enrichment outlasts a
 // short deadline on a large page.
-func resourceOnlyInboxServer(t *testing.T, project, agent string, inbox []map[string]any, stall ...func(limit int) bool) (*httptest.Server, func() []int) {
+//
+// With views set it also answers, as one query without enrichment,
+// resource://views/urgent-unread/{agent} (urgent_unread_view: urgent or
+// high, read_at null, newest first, limit) and
+// resource://views/ack-required/{agent} (ack_required_view: ack_required and
+// no ack_ts, newest first, limit; message fields only, so neither read_at
+// nor from). Without views a view read is a JSON-RPC error. The third result
+// lists the view URIs read.
+func pythonInboxServer(t *testing.T, project, agent string, inbox []map[string]any, views bool, stall ...func(limit int) bool) (*httptest.Server, func() []int, func() []string) {
 	t.Helper()
 	var mu sync.Mutex
 	var limits []int
+	var viewReads []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req JSONRPCRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -1663,7 +1682,8 @@ func resourceOnlyInboxServer(t *testing.T, project, agent string, inbox []map[st
 		case "resources/read":
 			uri, _ := params["uri"].(string)
 			u, err := url.Parse(uri)
-			if err != nil || u.Host != "inbox" || u.Path != "/"+agent || u.Query().Get("project") != project {
+			resource := u.Host + strings.TrimSuffix(u.Path, "/"+agent)
+			if err != nil || !strings.HasSuffix(u.Path, "/"+agent) || u.Query().Get("project") != project || u.Query().Get("format") != "json" {
 				t.Errorf("unexpected resource %q", uri)
 			}
 			q := u.Query()
@@ -1672,32 +1692,69 @@ func resourceOnlyInboxServer(t *testing.T, project, agent string, inbox []map[st
 				limit, _ = strconv.Atoi(v)
 			}
 			limit = min(limit, 1000)
-			mu.Lock()
-			limits = append(limits, limit)
-			mu.Unlock()
-			for _, stalls := range stall {
-				if stalls(limit) {
-					<-r.Context().Done()
-					return
-				}
-			}
-			var since time.Time
-			if v := q.Get("since_ts"); v != "" {
-				since, _ = time.Parse(time.RFC3339, v)
+			// row is msg as _list_inbox (app.py) reports it: no
+			// acknowledgement.
+			row := func(msg map[string]any) map[string]any {
+				out := maps.Clone(msg)
+				delete(out, "ack_ts")
+				return out
 			}
 			messages := make([]map[string]any, 0, limit)
-			for _, msg := range inbox { // newest first
-				created, _ := time.Parse(time.RFC3339, msg["created_ts"].(string))
-				if q.Get("urgent_only") == "true" && msg["importance"] != "urgent" && msg["importance"] != "high" {
-					continue
+			switch resource {
+			case "inbox":
+				mu.Lock()
+				limits = append(limits, limit)
+				mu.Unlock()
+				for _, stalls := range stall {
+					if stalls(limit) {
+						<-r.Context().Done()
+						return
+					}
 				}
-				if !since.IsZero() && !created.After(since) {
-					continue
+				var since time.Time
+				if v := q.Get("since_ts"); v != "" {
+					since, _ = time.Parse(time.RFC3339, v)
 				}
-				if len(messages) == limit {
-					break
+				for _, msg := range inbox { // newest first
+					created, _ := time.Parse(time.RFC3339, msg["created_ts"].(string))
+					if q.Get("urgent_only") == "true" && msg["importance"] != "urgent" && msg["importance"] != "high" {
+						continue
+					}
+					if !since.IsZero() && !created.After(since) {
+						continue
+					}
+					if len(messages) == limit {
+						break
+					}
+					messages = append(messages, row(msg))
 				}
-				messages = append(messages, msg)
+			case "views/urgent-unread", "views/ack-required":
+				mu.Lock()
+				viewReads = append(viewReads, uri)
+				mu.Unlock()
+				if !views {
+					_ = json.NewEncoder(w).Encode(JSONRPCResponse{JSONRPC: "2.0", ID: req.ID,
+						Error: &JSONRPCError{Code: -32002, Message: "Unknown resource: " + uri}})
+					return
+				}
+				for _, msg := range inbox { // newest first
+					if len(messages) == limit {
+						break
+					}
+					if resource == "views/urgent-unread" {
+						if (msg["importance"] == "urgent" || msg["importance"] == "high") && msg["read_at"] == nil {
+							messages = append(messages, row(msg))
+						}
+						continue
+					}
+					if msg["ack_required"] == true && msg["ack_ts"] == nil {
+						// _message_to_dict plus kind: no read_at or from.
+						messages = append(messages, map[string]any{"id": msg["id"], "subject": msg["subject"], "importance": msg["importance"],
+							"ack_required": true, "created_ts": msg["created_ts"], "sender_id": 7, "kind": "to"})
+					}
+				}
+			default:
+				t.Errorf("unexpected resource %q", uri)
 			}
 			text, _ := json.Marshal(map[string]any{"project": project, "agent": agent, "count": len(messages), "messages": messages})
 			reply(map[string]any{"contents": []map[string]string{{"text": string(text)}}})
@@ -1707,10 +1764,14 @@ func resourceOnlyInboxServer(t *testing.T, project, agent string, inbox []map[st
 	}))
 	t.Cleanup(server.Close)
 	return server, func() []int {
-		mu.Lock()
-		defer mu.Unlock()
-		return append([]int(nil), limits...)
-	}
+			mu.Lock()
+			defer mu.Unlock()
+			return append([]int(nil), limits...)
+		}, func() []string {
+			mu.Lock()
+			defer mu.Unlock()
+			return append([]string(nil), viewReads...)
+		}
 }
 
 // resourceOnlyInbox builds an inbox, newest first: read messages, then
@@ -1847,9 +1908,11 @@ func TestFetchInboxPageScanDeadlineReturnsWhatWasRead(t *testing.T) {
 
 // The Python server's inbox resource reports read_at but no acknowledgement.
 // Counting every read ack-required message as unacknowledged made
-// commit-ready block forever on mail already acknowledged. Acknowledging
-// marks a message read there, so an unread one is pending and a read one is
-// set aside as unknown; a server that reports acknowledgements is unchanged.
+// commit-ready block forever on mail already acknowledged. Where its
+// ack-required view cannot be read (this server answers it with an error):
+// acknowledging marks a message read there, so an unread one is pending and
+// a read one is set aside as unknown; a server that reports acknowledgements
+// is unchanged.
 func TestFetchInboxPageAckStateOnResourceOnlyServer(t *testing.T) {
 	t.Parallel()
 	now := time.Now().UTC()
@@ -1873,7 +1936,7 @@ func TestFetchInboxPageAckStateOnResourceOnlyServer(t *testing.T) {
 	if err != nil || !all.AckStateUnavailable || len(all.Messages) != 4 {
 		t.Fatalf("unfiltered page = %+v, %v; want all 4 rows with the acknowledgement state marked unavailable", all, err)
 	}
-	if !all.AckStateUnknown(all.Messages[0]) || all.AckStateUnknown(all.Messages[3]) {
+	if !all.Messages[0].AckStateUnknown() || all.Messages[3].AckStateUnknown() || !all.Messages[3].PendingAck() {
 		t.Fatalf("AckStateUnknown: read %+v must be unknown, unread %+v pending", all.Messages[0], all.Messages[3])
 	}
 
@@ -1887,8 +1950,143 @@ func TestFetchInboxPageAckStateOnResourceOnlyServer(t *testing.T) {
 	rustPage, err := NewClient(WithBaseURL(rust.URL)).FetchInboxPage(context.Background(), FetchInboxOptions{
 		ProjectKey: "/proj", AgentName: "BlueLake", UrgentOnly: true, AckOverdueOnly: true, Limit: 50,
 	})
-	if err != nil || rustPage.AckStateUnavailable || len(rustPage.Messages) != 1 || rustPage.AckStateUnknown(rustPage.Messages[0]) {
+	if err != nil || rustPage.AckStateUnavailable || len(rustPage.Messages) != 1 || rustPage.Messages[0].AckStateUnknown() ||
+		!rustPage.Messages[0].PendingAck() {
 		t.Fatalf("Rust page = %+v, %v; a server that reports acknowledgements keeps its pending ack", rustPage, err)
+	}
+}
+
+// bd-qwihy: the Python server reports acknowledgements through
+// resource://views/ack-required/{agent} (app.py ack_required_view: the
+// agent's ack-required messages with ack_ts NULL). Read after the inbox rows,
+// it says which read ack-required messages are still pending and which were
+// acknowledged, so neither is reported as unknown.
+func TestFetchInboxPageReadsAckStateFromPythonAckRequiredView(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC()
+	inbox := resourceOnlyInbox(now, 4, 1, "urgent", true)
+	for _, msg := range inbox {
+		msg["created_ts"] = now.Add(-2 * time.Hour).Add(-time.Duration(msg["id"].(int)) * time.Minute).Format(time.RFC3339)
+	}
+	inbox[0]["ack_ts"] = now.Format(time.RFC3339) // read and acknowledged
+	inbox[2]["ack_ts"] = now.Format(time.RFC3339) // read and acknowledged
+	// 2 and 4 are read and pending; 5 is unread and pending.
+	server, _, viewReads := pythonInboxServer(t, "/proj", "BlueLake", inbox, true)
+	client := NewClient(WithBaseURL(server.URL + "/"))
+
+	page, err := client.FetchInboxPage(context.Background(), FetchInboxOptions{
+		ProjectKey: "/proj", AgentName: "BlueLake", UrgentOnly: true, AckOverdueOnly: true, Limit: 50,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []int
+	for _, msg := range page.Messages {
+		ids = append(ids, msg.ID)
+	}
+	if page.AckStateUnavailable || len(page.AckStateUnknownIDs) != 0 || page.Truncated || fmt.Sprint(ids) != "[2 4 5]" {
+		t.Fatalf("overdue page = %+v, want the pending 2, 4 and 5 with every acknowledgement known", page)
+	}
+
+	all, err := client.FetchInboxPage(context.Background(), FetchInboxOptions{ProjectKey: "/proj", AgentName: "BlueLake", UrgentOnly: true, Limit: 50})
+	if err != nil || all.AckStateUnavailable || len(all.Messages) != 5 {
+		t.Fatalf("unfiltered page = %+v, %v; want all 5 rows with known acknowledgements", all, err)
+	}
+	for _, msg := range all.Messages {
+		wantPending := msg.ID == 2 || msg.ID == 4 || msg.ID == 5
+		if msg.AckStateUnknown() || msg.PendingAck() != wantPending {
+			t.Errorf("message %d: pending=%v unknown=%v, want pending=%v", msg.ID, msg.PendingAck(), msg.AckStateUnknown(), wantPending)
+		}
+	}
+	for _, uri := range viewReads() {
+		u, _ := url.Parse(uri)
+		if u.Host+u.Path != "views/ack-required/BlueLake" || u.Query().Get("limit") != "1000" {
+			t.Errorf("view read %q, want the ack-required view of BlueLake at the 1000 cap", uri)
+		}
+	}
+	if len(viewReads()) != 2 {
+		t.Errorf("view reads %q, want one per page", viewReads())
+	}
+}
+
+// The ack-required view lists at most InboxScanLimit messages, newest first.
+// A full one speaks only for messages newer than the oldest it lists.
+func TestAckRequiredViewStateNeedsTheViewToReachTheMessage(t *testing.T) {
+	t.Parallel()
+	at := func(minutes int) FlexTime { return FlexTime{Time: time.Date(2026, 12, 1, 12, minutes, 0, 0, time.UTC)} }
+	full := &ackRequiredView{rows: []InboxMessage{{ID: 9, CreatedTS: at(30)}, {ID: 8, CreatedTS: at(20)}}, pending: map[int]bool{9: true, 8: true}}
+	complete := &ackRequiredView{rows: full.rows, pending: full.pending, complete: true}
+	for _, tc := range []struct {
+		name string
+		view *ackRequiredView
+		msg  InboxMessage
+		want ackState
+	}{
+		{"listed", full, InboxMessage{ID: 8, CreatedTS: at(20)}, ackReported},
+		{"newer than the oldest listed, absent", full, InboxMessage{ID: 7, CreatedTS: at(25)}, ackConfirmed},
+		{"as old as the oldest listed, absent", full, InboxMessage{ID: 6, CreatedTS: at(20)}, ackUnknown},
+		{"older, absent", full, InboxMessage{ID: 5, CreatedTS: at(10)}, ackUnknown},
+		{"no creation time", full, InboxMessage{ID: 4}, ackUnknown},
+		{"complete view, absent", complete, InboxMessage{ID: 5, CreatedTS: at(10)}, ackConfirmed},
+		{"no view", nil, InboxMessage{ID: 8, CreatedTS: at(20)}, ackUnknown},
+	} {
+		if got := tc.view.state(tc.msg); got != tc.want {
+			t.Errorf("%s: state = %d, want %d", tc.name, got, tc.want)
+		}
+	}
+}
+
+// bd-qwihy: an agent with 50 or more urgent messages made commit-ready's
+// unread and overdue fetches scan the Python server's newest 1000 inbox
+// messages, each enriched with git lookups, and the scan outlasted its 2s
+// budget: inbox_truncated on every run. The Python server's views answer
+// both questions in one query each, so the scan is not read at all (here it
+// would never answer) and the pages are complete.
+func TestFetchInboxBusyAgentOnPythonServerReadsViewsNotTheScan(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC()
+	// 60 read urgent ack-required messages (40 acknowledged, 20 not, all
+	// overdue), then 2 older unread ones.
+	inbox := resourceOnlyInbox(now, 60, 2, "urgent", true)
+	for i, msg := range inbox {
+		msg["created_ts"] = now.Add(-time.Hour - time.Duration(i)*time.Minute).Format(time.RFC3339)
+		if i < 60 && i%3 != 0 {
+			msg["ack_ts"] = now.Format(time.RFC3339)
+		}
+	}
+	server, limits, _ := pythonInboxServer(t, "/proj", "BlueLake", inbox, true, func(limit int) bool { return limit == InboxScanLimit })
+	client := NewClient(WithBaseURL(server.URL + "/"))
+	fetch := func(opts FetchInboxOptions) *InboxPage {
+		t.Helper()
+		opts.ProjectKey, opts.AgentName, opts.UrgentOnly, opts.Limit = "/proj", "BlueLake", true, 50
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		page, err := client.FetchInboxPage(ctx, opts)
+		if err != nil {
+			t.Fatalf("FetchInboxPage(%+v): %v", opts, err)
+		}
+		return page
+	}
+
+	unread := fetch(FetchInboxOptions{UnreadOnly: true})
+	if unread.Truncated || unread.ScanTimedOut || len(unread.Messages) != 2 || unread.Messages[0].ID != 61 || unread.Messages[1].ID != 62 ||
+		!unread.Messages[0].PendingAck() {
+		t.Fatalf("unread page = %+v, want the 2 older unread messages, pending, complete", unread)
+	}
+	overdue := fetch(FetchInboxOptions{AckOverdueOnly: true})
+	var ids []int
+	for _, msg := range overdue.Messages {
+		ids = append(ids, msg.ID)
+	}
+	if overdue.Truncated || overdue.ScanTimedOut || overdue.AckStateUnavailable ||
+		fmt.Sprint(ids) != "[1 4 7 10 13 16 19 22 25 28 31 34 37 40 43 46 49 52 55 58 61 62]" {
+		t.Fatalf("overdue page = %+v (ids %v), want the 20 read and 2 unread unacknowledged messages, complete", overdue, ids)
+	}
+	if overdue.Messages[0].ReadAt == nil {
+		t.Fatalf("message 1 is on the first page; its read_at must come from the inbox row: %+v", overdue.Messages[0])
+	}
+	if got := fmt.Sprint(limits()); got != "[50 50]" {
+		t.Fatalf("inbox reads = %s, want one 50-message page per fetch and no 1000-message scan", got)
 	}
 }
 

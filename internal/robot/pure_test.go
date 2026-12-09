@@ -196,8 +196,8 @@ func TestSummarizeReservations(t *testing.T) {
 	if got[0].Exclusive {
 		t.Error("got[0].Exclusive = true, want false")
 	}
-	if got[0].ExpiresInSeconds <= 0 {
-		t.Errorf("got[0].ExpiresInSeconds = %d, want > 0", got[0].ExpiresInSeconds)
+	if got[0].ExpiresInSeconds == nil || *got[0].ExpiresInSeconds <= 0 || got[0].NoExpiry {
+		t.Errorf("got[0] expiry = %v (no_expiry %v), want > 0 seconds", got[0].ExpiresInSeconds, got[0].NoExpiry)
 	}
 }
 
@@ -222,8 +222,37 @@ func TestSummarizeReservations_ExpiredClampedToZero(t *testing.T) {
 	if len(got) != 1 {
 		t.Fatalf("expected 1 result, got %d", len(got))
 	}
-	if got[0].ExpiresInSeconds != 0 {
-		t.Errorf("expired reservation ExpiresInSeconds = %d, want 0", got[0].ExpiresInSeconds)
+	if got[0].ExpiresInSeconds == nil || *got[0].ExpiresInSeconds != 0 || got[0].NoExpiry {
+		t.Errorf("expired reservation expiry = %v (no_expiry %v), want 0 seconds", got[0].ExpiresInSeconds, got[0].NoExpiry)
+	}
+}
+
+// bd-wyyz2: a reservation listed with no expiry holds its paths until
+// released, but --robot-mail showed it as expires_in_seconds 0, which reads
+// as expired. Through the JSON agents read, it now has no seconds count and
+// says no_expiry.
+func TestSummarizeReservations_NoExpiryIsNotExpired(t *testing.T) {
+	future := time.Now().Add(time.Hour)
+	got := summarizeReservations([]agentmail.FileReservation{
+		{ID: 1, PathPattern: "src/a.go", AgentName: "Alpha", Exclusive: true},
+		{ID: 2, PathPattern: "src/b.go", AgentName: "Beta", Exclusive: true, ExpiresTS: agentmail.FlexTime{Time: future}},
+	})
+	data, err := json.Marshal(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rows []map[string]any
+	if err := json.Unmarshal(data, &rows); err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 2 || rows[0]["agent"] != "Alpha" || rows[1]["agent"] != "Beta" {
+		t.Fatalf("summaries = %s", data)
+	}
+	if _, ok := rows[0]["expires_in_seconds"]; ok || rows[0]["no_expiry"] != true {
+		t.Errorf("no-expiry reservation = %s, want no expires_in_seconds and no_expiry true", data)
+	}
+	if seconds, ok := rows[1]["expires_in_seconds"].(float64); !ok || seconds <= 0 || rows[1]["no_expiry"] != nil {
+		t.Errorf("expiring reservation = %s, want positive expires_in_seconds and no no_expiry", data)
 	}
 }
 

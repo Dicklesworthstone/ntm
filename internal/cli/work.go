@@ -1036,22 +1036,28 @@ type CommitReadyReservationEvidence struct {
 //
 // An Agent Mail server without the read-state filters (the Python server's
 // inbox resource) answers the unread and ack_overdue fetches with its newest
-// urgent mail in any state. NTM then filters it itself
-// (ReadStateFilteredLocally), reading up to agentmail.InboxScanLimit messages:
-// a fetch is truncated only when those hold a full page of matches, when the
-// scan reached that cap with older mail unread (ReadStateScanCapped), or when
-// the scan did not finish within the fetch's time budget
-// (ReadStateScanTimedOut): the matches among the first page are kept, and
-// the evidence names the server's missing filters as the cause.
+// urgent mail in any state. When that first page is not enough, the client
+// reads the Python server's views instead (urgent-unread and ack-required,
+// one query each; agentmail FetchInboxPage), so a busy agent's fetches
+// complete within their budget. Where a view cannot be read, NTM filters the
+// inbox itself (ReadStateFilteredLocally), reading up to
+// agentmail.InboxScanLimit messages: a fetch is truncated only when those
+// hold a full page of matches, when the scan reached that cap with older
+// mail unread (ReadStateScanCapped), or when the scan did not finish within
+// the fetch's time budget (ReadStateScanTimedOut): the matches among the
+// first page are kept, and the evidence names the server's missing filters
+// as the cause.
 //
-// A server that reports no acknowledgement state (the Python server's inbox
-// resource; AckStateUnavailable) cannot show that a read ack-required message
-// was acknowledged. Such messages are not counted as pending
-// acknowledgements: counting them blocked commit-ready and queue-dry on mail
-// already acknowledged, and no acknowledgement could ever clear the block.
-// AckStateUnknownCount counts them, and a warning names the server as the
-// reason. Acknowledging marks a message read on that server, so unread
-// ack-required urgent mail still counts, and blocks, as before.
+// The Python server's inbox reports no acknowledgement state; its
+// ack-required view does, and a read ack-required message is pending or
+// acknowledged as that view says. Where the view cannot be read
+// (AckStateUnavailable), a read ack-required message's acknowledgement is
+// unknown. Such messages are not counted as pending acknowledgements:
+// counting them blocked commit-ready and queue-dry on mail already
+// acknowledged, and no acknowledgement could ever clear the block.
+// AckStateUnknownCount counts them, and a warning names the cause.
+// Acknowledging marks a message read on that server, so unread ack-required
+// urgent mail still counts, and blocks, as before.
 type CommitReadyMailEvidence struct {
 	Available                bool                        `json:"available"`
 	Agent                    string                      `json:"agent,omitempty"`
@@ -1091,7 +1097,7 @@ func (m CommitReadyMailEvidence) readStateScanTimedOut(fetch string) bool {
 // ackStateUnavailableSummary says why AckStateUnknownCount messages are not
 // counted as pending acknowledgements.
 func (m CommitReadyMailEvidence) ackStateUnavailableSummary() string {
-	return fmt.Sprintf("the Agent Mail server reports no acknowledgement state (the Python server's inbox resource), so %d read ack-required urgent message(s) of %s were not counted as pending acknowledgements; unread ones still are",
+	return fmt.Sprintf("the Agent Mail server reports no acknowledgement state for %d read ack-required urgent message(s) of %s (the Python server's inbox resource, with its resource://views/ack-required view unreadable or not reaching them), so they were not counted as pending acknowledgements; unread ones still are",
 		m.AckStateUnknownCount, m.Agent)
 }
 
@@ -1258,7 +1264,7 @@ func collectCommitReadyReport(dir string, agentName string, now time.Time, syncL
 			Code:        "ack_state_unavailable",
 			Severity:    commitlint.SeverityWarning,
 			Summary:     mailEvidence.ackStateUnavailableSummary(),
-			Remediation: "acknowledge ack-required urgent mail in Agent Mail as usual; NTM can verify acknowledgements only on an Agent Mail server that reports them (the Rust server)",
+			Remediation: "acknowledge ack-required urgent mail in Agent Mail as usual; NTM verifies acknowledgements on an Agent Mail server that reports them (the Rust server, or a Python server whose resource://views/ack-required view answers)",
 		})
 	}
 	return report
@@ -1358,12 +1364,13 @@ func collectCommitReadyReservations(projectDir string, needed bool) ([]commitlin
 // fetch_inbox has no filter for "ack required and not acknowledged" at any
 // age, so read but unacknowledged mail younger than the overdue age is seen
 // only through the recent fetch. Against a server without the read-state
-// filters the client applies them itself (agentmail FetchInboxPage), and
-// each message's own state still decides. A fetch is truncated when its page
-// is full, or when that local filtering reached the scan cap with older mail
-// unread or ran out of time: the evidence names the server's missing filters
-// as the cause. Against a server that reports no acknowledgement state, read
-// ack-required mail is not counted as pending (CommitReadyMailEvidence).
+// filters the client answers them from the Python server's views or applies
+// them itself (agentmail FetchInboxPage), and each message's own state still
+// decides. A fetch is truncated when its page is full, or when that local
+// filtering reached the scan cap with older mail unread or ran out of time:
+// the evidence names the server's missing filters as the cause. Read
+// ack-required mail whose acknowledgement the server cannot report is not
+// counted as pending (CommitReadyMailEvidence).
 func collectCommitReadyMail(projectDir string, agentName string, now time.Time) ([]commitlint.InboxView, CommitReadyMailEvidence) {
 	evidence := CommitReadyMailEvidence{
 		Agent: agentName,
@@ -1430,7 +1437,7 @@ func collectCommitReadyMail(projectDir string, agentName string, now time.Time) 
 			evidence.Diagnostics = append(evidence.Diagnostics, commitReadyTruncationDiagnostic(evidence, fetch.name))
 		}
 		for _, msg := range page.Messages {
-			unknown := page.AckStateUnknown(msg)
+			unknown := msg.AckStateUnknown()
 			if unknown {
 				ackUnknown[msg.ID] = true
 			}
@@ -1478,6 +1485,13 @@ func collectCommitReadyMail(projectDir string, agentName string, now time.Time) 
 		if msg.AcknowledgedAt != nil && !msg.AcknowledgedAt.IsZero() {
 			t := msg.AcknowledgedAt.UTC()
 			acknowledgedAt = &t
+		}
+		if msg.AckRequired && !msg.PendingAck() && acknowledgedAt == nil {
+			// Acknowledged at a time the server did not report (the
+			// Python server's ack-required view no longer lists it):
+			// resolved, and commitlint would read the missing time as
+			// unacknowledged.
+			continue
 		}
 		views = append(views, commitlint.InboxView{
 			ID:             msg.ID,

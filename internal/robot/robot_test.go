@@ -7352,6 +7352,126 @@ func TestRobotMailReportsInboxCoverage(t *testing.T) {
 	}
 }
 
+// bd-qwihy: on the Python Agent Mail server, --robot-mail and the snapshot
+// counted every read ack-required message as a pending acknowledgement,
+// though that server's inbox reports no acknowledgements. They now take the
+// state from its resource://views/ack-required view, and where that cannot
+// be read they report such a message as ack_unknown, not pending, as the
+// status sweep and commit-ready do.
+func TestRobotMailAndSnapshotDoNotCountUnknownAcksAsPending(t *testing.T) {
+	project := tempDirCanonical(t)
+	t.Chdir(project)
+	now := time.Now().UTC()
+	// Four ack-required messages: 1 and 2 read and acknowledged, 3 read and
+	// pending, 4 unread (so pending: acknowledging marks a message read).
+	inbox := make([]map[string]any, 0, 4)
+	for i := range 4 {
+		created := now.Add(-time.Duration(i+1) * time.Minute)
+		msg := map[string]any{"id": i + 1, "subject": "please ack", "from": "QuietSpire", "importance": "normal",
+			"ack_required": true, "created_ts": created.Format(time.RFC3339), "read_at": created.Add(time.Second).Format(time.RFC3339)}
+		if i < 2 {
+			msg["ack_ts"] = created.Add(2 * time.Second).Format(time.RFC3339)
+		}
+		if i == 3 {
+			msg["read_at"] = nil
+		}
+		inbox = append(inbox, msg)
+	}
+	// pythonServer stands in for the Python server (mcp_agent_mail app.py):
+	// fetch_inbox rejects mark_read; resource://inbox answers rows without
+	// an acknowledgement field; resource://views/ack-required answers the
+	// unacknowledged ack-required messages (message fields only) or, without
+	// ackView, an error.
+	pythonServer := func(ackView bool) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.Method == http.MethodGet {
+				fmt.Fprint(w, `{"status":"ok"}`)
+				return
+			}
+			var req struct {
+				ID     any
+				Method string
+				Params struct {
+					Name string
+					URI  string
+				}
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Error(err)
+				return
+			}
+			resource := func(body any) any {
+				text, _ := json.Marshal(body)
+				return map[string]any{"contents": []map[string]string{{"text": string(text)}}}
+			}
+			var result any
+			switch {
+			case req.Params.Name == "ensure_project":
+				result = map[string]any{"id": 1, "slug": "project", "human_key": project}
+			case req.Params.Name == "fetch_inbox":
+				result = map[string]any{"isError": true, "content": []map[string]string{{"type": "text", "text": "mark_read: Unexpected keyword argument"}}}
+			case strings.HasPrefix(req.Params.URI, "resource://agents/"):
+				result = resource([]map[string]any{{"name": "BlueLake", "program": "codex", "last_active_ts": now.Format(time.RFC3339)}})
+			case strings.HasPrefix(req.Params.URI, "resource://inbox/BlueLake?"):
+				rows := make([]map[string]any, 0, len(inbox))
+				for _, msg := range inbox {
+					row := make(map[string]any, len(msg))
+					for k, v := range msg {
+						if k != "ack_ts" {
+							row[k] = v
+						}
+					}
+					rows = append(rows, row)
+				}
+				result = resource(map[string]any{"project": project, "agent": "BlueLake", "count": len(rows), "messages": rows})
+			case ackView && strings.HasPrefix(req.Params.URI, "resource://views/ack-required/BlueLake?"):
+				rows := []map[string]any{}
+				for _, msg := range inbox {
+					if msg["ack_ts"] == nil {
+						rows = append(rows, map[string]any{"id": msg["id"], "subject": msg["subject"], "importance": msg["importance"],
+							"ack_required": true, "created_ts": msg["created_ts"], "sender_id": 7, "kind": "to"})
+					}
+				}
+				result = resource(map[string]any{"project": project, "agent": "BlueLake", "count": len(rows), "messages": rows})
+			case req.Method == "resources/read" && strings.HasPrefix(req.Params.URI, "resource://file_reservations/"):
+				result = resource([]any{})
+			default:
+				_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID,
+					"error": map[string]any{"code": -32002, "message": "Unknown resource: " + req.Params.URI}})
+				return
+			}
+			if err := json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result}); err != nil {
+				t.Error(err)
+			}
+		}))
+	}
+
+	for _, tc := range []struct {
+		name                string
+		ackView             bool
+		pending, ackUnknown int
+	}{
+		{"with the ack-required view", true, 2, 0},
+		{"without the view", false, 1, 3},
+	} {
+		server := pythonServer(tc.ackView)
+		t.Setenv("AGENT_MAIL_URL", server.URL+"/")
+		out, err := GetMail(MailOptions{ProjectKey: project})
+		if err != nil || out == nil {
+			t.Fatalf("%s: GetMail = %+v, %v", tc.name, out, err)
+		}
+		if out.Messages.PendingAck != tc.pending || out.Messages.AckUnknown != tc.ackUnknown {
+			t.Errorf("%s: robot-mail messages %+v, want pending_ack %d and ack_unknown %d", tc.name, out.Messages, tc.pending, tc.ackUnknown)
+		}
+		_, _, stats := fetchAgentMailData(project)
+		if got := stats["BlueLake"]; got.PendingAck != tc.pending || got.AckUnknown != tc.ackUnknown {
+			t.Errorf("%s: snapshot stats %+v, want pending_ack %d and ack_unknown %d", tc.name, got, tc.pending, tc.ackUnknown)
+		}
+		server.Close()
+	}
+}
+
 func TestFetchAgentMailDataIgnoresReadMessagesForUnreadCounts(t *testing.T) {
 	projectKey := t.TempDir()
 	threadRead := "bd-read"

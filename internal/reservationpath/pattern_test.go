@@ -49,7 +49,7 @@ func TestMayOverlap(t *testing.T) {
 		{"src", "src-extra/main.go", false},
 		{"src", "other", false},
 		{"src/file.go", "src/file.go", true},
-		{"Src/*.go", "src/*.go", foldCase}, // Case-insensitive on macOS and Windows only.
+		{"Src/*.go", "src/*.go", FoldCase}, // Case-insensitive on macOS and Windows only.
 		{`src/\*.go`, "src/?.go", true},
 		{`src/\*.go`, "src/a.go", false},
 		{`src/[\]\-].go`, `src/\].go`, true},
@@ -373,11 +373,11 @@ func TestCaseFolding(t *testing.T) {
 		t.Error("case-sensitive overlap matched a case alias")
 	}
 	// The public API folds exactly where the servers do.
-	if got := Matches("src/Main.go", "src/main.go"); got != foldCase {
-		t.Errorf("Matches on %s = %v, want %v", runtime.GOOS, got, foldCase)
+	if got := Matches("src/Main.go", "src/main.go"); got != FoldCase {
+		t.Errorf("Matches on %s = %v, want %v", runtime.GOOS, got, FoldCase)
 	}
-	if got := MayOverlap("Docs/**", "docs/a.md"); got != foldCase {
-		t.Errorf("MayOverlap on %s = %v, want %v", runtime.GOOS, got, foldCase)
+	if got := MayOverlap("Docs/**", "docs/a.md"); got != FoldCase {
+		t.Errorf("MayOverlap on %s = %v, want %v", runtime.GOOS, got, FoldCase)
 	}
 }
 

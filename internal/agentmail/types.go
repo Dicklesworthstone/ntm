@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"time"
 )
 
@@ -152,11 +153,49 @@ type InboxMessage struct {
 	BodyMD         string    `json:"body_md,omitempty"` // Only if include_bodies=true
 	ReadAt         *FlexTime `json:"read_at,omitempty"`
 	AcknowledgedAt *FlexTime `json:"acknowledged_at,omitempty"`
+
+	// ack is what FetchInboxPage learned of an acknowledgement the row does
+	// not report (the Python server's inbox resource; markInboxAcks).
+	ack ackState
 }
 
+// ackState is what is known of an acknowledgement beyond AcknowledgedAt.
+type ackState uint8
+
+const (
+	// ackReported: AcknowledgedAt decides.
+	ackReported ackState = iota
+	// ackConfirmed: acknowledged, at a time the server did not report.
+	ackConfirmed
+	// ackUnknown: the server could not say whether it was acknowledged.
+	ackUnknown
+)
+
 // PendingAck reports whether this recipient still owes an acknowledgement.
+// It holds for a message whose acknowledgement is unknown
+// (AckStateUnknown), which a caller that can tell the two apart should
+// report as unknown rather than pending.
 func (m InboxMessage) PendingAck() bool {
-	return m.AckRequired && (m.AcknowledgedAt == nil || m.AcknowledgedAt.Time.IsZero())
+	return m.AckRequired && m.ack != ackConfirmed && !m.acknowledgedAtReported()
+}
+
+// AckStateUnknown reports whether the server could not say whether this
+// ack-required message was acknowledged: the Python server's inbox resource
+// reports no acknowledgement, and its ack-required view could not be read or
+// does not reach the message (FetchInboxPage).
+func (m InboxMessage) AckStateUnknown() bool {
+	return m.ack == ackUnknown
+}
+
+// isRead reports whether the message has a read receipt.
+func (m InboxMessage) isRead() bool {
+	return m.ReadAt != nil && !m.ReadAt.Time.IsZero()
+}
+
+// acknowledgedAtReported reports whether the server reported when the
+// message was acknowledged.
+func (m InboxMessage) acknowledgedAtReported() bool {
+	return m.AcknowledgedAt != nil && !m.AcknowledgedAt.Time.IsZero()
 }
 
 // UnmarshalJSON accepts both "read_at" and "read_ts" for the read timestamp.
@@ -376,11 +415,12 @@ type ReplyMessageOptions struct {
 // before the limit: UnreadOnly keeps rows with no read receipt;
 // AckOverdueOnly keeps ack-required rows with no acknowledgement created more
 // than 30 minutes ago, read or not. Some servers lack them: the Python
-// server's inbox resource (its fetch_inbox tool cannot peek without clearing
-// notification signals) and older servers that reject the arguments. There
-// the client reads the newest messages itself, up to InboxScanLimit, and
-// applies the filters to them; see FetchInboxPage for what that can prove.
-// ReadLiveInbox ignores both.
+// server's inbox resource (its fetch_inbox tool has unread_only but no
+// ack_overdue_only, and cannot peek without clearing notification signals:
+// app.py fetch_inbox calls clear_notification_signal) and older servers that
+// reject the arguments. There the client reads the Python server's views, or
+// the newest messages itself, up to InboxScanLimit, and applies the filters;
+// see FetchInboxPage for what that can prove. ReadLiveInbox ignores both.
 type FetchInboxOptions struct {
 	ProjectKey     string
 	AgentName      string
@@ -400,37 +440,38 @@ type InboxPage struct {
 	// limit's worth of matches, or ScanCapReached, or ScanTimedOut.
 	Truncated bool
 	// LocallyFiltered: the server lacks the read-state filters asked for, so
-	// the client read the newest Scanned messages and filtered them itself.
+	// the client read the newest Scanned messages, or for AckOverdueOnly the
+	// Python server's Scanned unacknowledged messages, and filtered them
+	// itself.
 	LocallyFiltered bool
 	Scanned         int
 	// ScanCapReached: LocallyFiltered, and the scan read InboxScanLimit
-	// messages without reaching the end of the inbox. Matching mail older
-	// than them was not read, because the server cannot filter by read state
-	// and no request returns more. Implies Truncated.
+	// messages without reaching the end of the inbox (or of the unacknowledged
+	// mail). Matching mail older than them was not read, because the server
+	// cannot filter by read state and no request returns more. Implies
+	// Truncated.
 	ScanCapReached bool
 	// ScanTimedOut: LocallyFiltered, and the wider scan of InboxScanLimit
 	// messages did not finish before the context's deadline (the Python
 	// server enriches each message with git lookups). Messages are the
 	// matches among the first Scanned messages. Implies Truncated.
 	ScanTimedOut bool
-	// AckStateUnavailable: the server's rows carry no acknowledgement state
-	// (the Python server's inbox resource), so an ack-required message's
-	// PendingAck reads true whether or not it was acknowledged. Acknowledging
-	// marks a message read (the Python server's acknowledge_message sets both
-	// read_ts and ack_ts), so an unread ack-required message is pending; a
-	// read one's acknowledgement is unknown.
+	// AckStateUnavailable: the acknowledgement of a message read here is
+	// unknown (InboxMessage.AckStateUnknown, AckStateUnknownIDs). The Python
+	// server's inbox resource reports none, and its ack-required view could
+	// not be read or does not reach the message. Acknowledging marks a message
+	// read there (acknowledge_message sets both read_ts and ack_ts), so an
+	// unread ack-required message is pending; only a read one can be unknown.
 	AckStateUnavailable bool
 	// AckStateUnknownIDs lists the read ack-required messages that
-	// AckOverdueOnly set aside on such a server instead of returning them as
-	// pending: their acknowledgement is unknown.
+	// AckOverdueOnly set aside instead of returning them as pending: their
+	// acknowledgement is unknown.
 	AckStateUnknownIDs []int
 }
 
-// AckStateUnknown reports whether the page cannot say if the agent
-// acknowledged msg, one of its messages: AckStateUnavailable, and msg is ack
-// required and read.
-func (p *InboxPage) AckStateUnknown(msg InboxMessage) bool {
-	return p.AckStateUnavailable && msg.AckRequired && msg.ReadAt != nil && !msg.ReadAt.Time.IsZero()
+// noteAckState sets AckStateUnavailable from the page's messages.
+func (p *InboxPage) noteAckState() {
+	p.AckStateUnavailable = len(p.AckStateUnknownIDs) > 0 || slices.ContainsFunc(p.Messages, InboxMessage.AckStateUnknown)
 }
 
 // FileReservationOptions contains options for reserving file paths.

@@ -276,11 +276,10 @@ type StatusSummary struct {
 	AlertsActive     int            `json:"alerts_active"`
 	MailUnread       int            `json:"mail_unread"`
 	// MailUnreadLowerBound: some inbox's unread mail could not all be read,
-	// so MailUnread is a lower bound (the live mail sweep's
-	// MailSummary.UnreadLowerBound). Counts projected from runtime
-	// coordination rows cannot say: those rows store no such flag (adding a
-	// column needs a schema migration), so there its absence does not prove
-	// MailUnread exact.
+	// so MailUnread is a lower bound (the mail sweep's
+	// MailSummary.UnreadLowerBound, live or as stored in the runtime
+	// coordination rows). Rows stored before the flag had a column read as
+	// exact.
 	MailUnreadLowerBound bool `json:"mail_unread_lower_bound,omitempty"`
 	MailUrgent           int  `json:"mail_urgent"`
 }
@@ -457,10 +456,10 @@ func buildProjectionBackedStatus(store *state.Store, cfg *config.Config, opts Pa
 		output.Summary.InProgress = work.Summary.InProgress
 	}
 
-	// The rows store no lower-bound flag (StatusSummary.MailUnreadLowerBound
-	// says why), so this path cannot set it.
+	// One inbox whose count is a lower bound makes the sum one.
 	for _, item := range coordinationRows {
 		output.Summary.MailUnread += item.UnreadCount
+		output.Summary.MailUnreadLowerBound = output.Summary.MailUnreadLowerBound || item.UnreadLowerBound
 		output.Summary.MailUrgent += item.UrgentCount
 	}
 	output.Handoff = statusHandoffFromRuntime(handoffRow)

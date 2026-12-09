@@ -18,10 +18,10 @@ const (
 	maxRangeChecks   = 1 << 20
 )
 
-// foldCase: on macOS and Windows patterns compare case-insensitively, as the
+// FoldCase: on macOS and Windows patterns compare case-insensitively, as the
 // Rust Agent Mail server compiles them there and as the Python server's
 // guard does under git's core.ignorecase, which those filesystems default to.
-const foldCase = runtime.GOOS == "darwin" || runtime.GOOS == "windows"
+const FoldCase = runtime.GOOS == "darwin" || runtime.GOOS == "windows"
 
 type span struct{ lo, hi rune }
 type edge struct {
@@ -58,7 +58,7 @@ var (
 // This is read-only planning evidence, not an atomic reservation or a release
 // authorization. In particular, callers must never use it to broaden releases.
 func MayOverlap(a, b string) bool {
-	return overlap(a, b, foldCase)
+	return overlap(a, b, FoldCase)
 }
 
 // Escape returns the literal reservation of the path name: a pattern whose
@@ -100,7 +100,7 @@ func overlap(a, b string, fold bool) bool {
 // they do in MayOverlap. Neither input is trimmed: whitespace is part of a
 // filename, not syntax.
 func Matches(pattern, name string) bool {
-	return matches(pattern, name, foldCase)
+	return matches(pattern, name, FoldCase)
 }
 
 func matches(pattern, name string, fold bool) bool {

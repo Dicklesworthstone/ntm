@@ -165,7 +165,11 @@ func TestReservationCoversPathProjectSpellings(t *testing.T) {
 		{"whitespace-padded pattern", "  ./src/app.go\t", "src/app.go", true},
 		{"whitespace inside a name is kept", "src/app.go", "src/ app.go", false},
 		{"project root query is covered", "src/app.go", "/work/repo", true},
-		{"outside pattern does not cover the root query", "/other/repo/src/app.go", ".", false},
+		// bd-wyyz2: the Python server reads an absolute pattern without its
+		// leading '/', so this one also names the project path
+		// other/repo/src/app.go, which the root holds.
+		{"outside pattern, read project-relative, is under the root query", "/other/repo/src/app.go", ".", true},
+		{"absolute path outside the project is not a project path", "src/app.go", "/other/repo/src/app.go", false},
 		{"empty pattern", "", "src/app.go", false},
 		{"blank pattern", "   ", "src/app.go", false},
 		{"empty path", "**", "", false},
@@ -182,6 +186,97 @@ func TestReservationCoversPathProjectSpellings(t *testing.T) {
 	// Without a project key an absolute reservation cannot be placed.
 	if ReservationCoversPath("/work/repo/src/app.go", "src/app.go", "") {
 		t.Error("an absolute pattern matched a relative file with no project to anchor it")
+	}
+}
+
+// bd-wyyz2: the server differences ReservationCoversPath once listed as not
+// followed. Each reading below is one a server applies (cited in the doc
+// comment), so NTM reporting the path free let a server's guard block it.
+func TestReservationCoversWhatEitherServerReads(t *testing.T) {
+	t.Parallel()
+	const project = "/work/repo"
+	for _, tc := range []struct {
+		name, pattern, file string
+		want                bool
+	}{
+		// Both servers read '\' as a directory separator; NTM's escape
+		// reading is kept as well.
+		{"backslash separator in a literal", `src\main.go`, "src/main.go", true},
+		{"backslash separator in a glob", `src\*.go`, "src/a.go", true},
+		{"backslash escape still read", `src/\*.go`, "src/*.go", true},
+		{"backslash separator in a staged path", "src/*.go", `src\a.go`, true},
+		{"backslash separator stays in its directory", `src\*.go`, "lib/a.go", false},
+		// gitignore: a pattern written without '/' names that entry at any
+		// depth, glob or not, and what lies under it.
+		{"unqualified literal below the root", "main.go", "cmd/ntm/main.go", true},
+		{"unqualified literal's subtree below the root", "main.go", "cmd/main.go/child", true},
+		{"unqualified literal, other name", "main.go", "cmd/notmain.go", false},
+		{"unqualified directory below the root", "testdata", "internal/x/testdata/a.golden", true},
+		{"braces read literally at any depth", "{a,b}.go", "deep/{a,b}.go", true},
+		{"dot-slash literal stays at the root", "./main.go", "cmd/main.go", false},
+		{"absolute literal inside the project is qualified", "/work/repo/main.go", "cmd/main.go", false},
+		// The Python server strips an absolute pattern's leading '/'.
+		{"absolute glob outside the project, read project-relative", "/src/*.go", "src/a.go", true},
+		{"absolute literal outside the project, read project-relative", "/src/a.go", "src/a.go", true},
+		{"absolute outside the project, relative reading elsewhere", "/elsewhere/src/*.go", "src/a.go", false},
+		{"absolute unqualified literal, read at any depth", "/main.go", "cmd/main.go", true},
+	} {
+		if got := ReservationCoversPath(tc.pattern, tc.file, project); got != tc.want {
+			t.Errorf("%s: ReservationCoversPath(%q, %q, %q) = %v, want %v", tc.name, tc.pattern, tc.file, project, got, tc.want)
+		}
+		// A path a pattern covers always overlaps it as a pattern.
+		if tc.want && !ReservationPatternsOverlap(tc.pattern, tc.file, project) {
+			t.Errorf("%s: %q covers %q, but the overlap check calls them disjoint", tc.name, tc.pattern, tc.file)
+		}
+	}
+	for _, tc := range []struct {
+		a, b string
+		want bool
+	}{
+		{`src\**`, "src/deep/a.go", true},
+		{"main.go", "cmd/main.go", true},
+		{"main.go", "cmd/**", false}, // Compared as Python does: with the other's text as a path.
+		{"go.mod", "internal/cli", false},
+		{"README.md", "AGENTS.md", false},
+		{"/src/**", "src/a.go", true},
+		{"/**", "deep/a.go", true}, // The repository-wide spelling the advisor once aliased.
+		{"/elsewhere/**", "src/a.go", false},
+	} {
+		if got := ReservationPatternsOverlap(tc.a, tc.b, project); got != tc.want {
+			t.Errorf("ReservationPatternsOverlap(%q, %q) = %v, want %v", tc.a, tc.b, got, tc.want)
+		}
+		if got := ReservationPatternsOverlap(tc.b, tc.a, project); got != tc.want {
+			t.Errorf("reverse ReservationPatternsOverlap(%q, %q) = %v, want %v", tc.b, tc.a, got, tc.want)
+		}
+	}
+}
+
+// bd-wyyz2: on macOS and Windows a differently-cased spelling of the project
+// root names the same directory (and the Rust server compares the root
+// case-insensitively on Windows), so an absolute path under it is read
+// project-relative there. Releases bind to ReservationPatternKey, which still
+// compares the root exactly: a release is never broadened by it.
+func TestReservationProjectRootCase(t *testing.T) {
+	t.Parallel()
+	const project = "/work/repo"
+	folds := runtime.GOOS == "darwin" || runtime.GOOS == "windows"
+	if got := ReservationCoversPath("/WORK/Repo/src/a.go", "src/a.go", project); got != folds {
+		t.Errorf("differently-cased absolute pattern on %s: covered %v, want %v", runtime.GOOS, got, folds)
+	}
+	if got := ReservationCoversPath("src/a.go", "/Work/Repo/src/a.go", project); got != folds {
+		t.Errorf("differently-cased absolute path on %s: covered %v, want %v", runtime.GOOS, got, folds)
+	}
+	if got := ReservationCoversPath("/WORK/Repo", "src/a.go", project); got != folds {
+		t.Errorf("differently-cased project root on %s: covered %v, want %v", runtime.GOOS, got, folds)
+	}
+	if got := ReservationPatternsOverlap("/WORK/Repo/src/**", "src/a.go", project); got != folds {
+		t.Errorf("differently-cased absolute glob on %s: overlap %v, want %v", runtime.GOOS, got, folds)
+	}
+	if ReservationCoversPath("/work/repository/src/a.go", "src/a.go", project) {
+		t.Error("a sibling directory with the root as a name prefix was read as the project")
+	}
+	if got := ReservationPatternKey("/WORK/Repo/src/a.go", project); got != "/WORK/Repo/src/a.go" {
+		t.Errorf("ReservationPatternKey = %q: the release key must keep comparing the root exactly", got)
 	}
 }
 

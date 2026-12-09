@@ -365,7 +365,10 @@ export interface MailReservation {
     pattern: string;
     agent: string;
     exclusive: boolean;
-    expires_in_seconds: number;
+    /** Seconds left, 0 once expired; absent when no_expiry is set. */
+    expires_in_seconds?: number;
+    /** The reservation has no expiry: it holds its paths until released. */
+    no_expiry?: boolean;
     expires_in?: string | number;
     reason?: string;
 }

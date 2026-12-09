@@ -938,7 +938,7 @@ func (s *Store) GetRuntimeCoordination(projectDir, agentName string) (*RuntimeCo
 	coord := &RuntimeCoordination{}
 	err := s.db.QueryRow(`
 		SELECT project_dir, agent_name, COALESCE(session_name, ''), COALESCE(pane, ''),
-			unread_count, pending_ack_count, urgent_count,
+			unread_count, unread_lower_bound, pending_ack_count, urgent_count,
 			COALESCE(last_message_subject, ''), COALESCE(last_message_subject_disclosure, ''),
 			COALESCE(last_message_preview, ''), COALESCE(last_message_preview_disclosure, ''),
 			last_message_at, last_sent_at, last_received_at, collected_at, stale_after
@@ -946,7 +946,7 @@ func (s *Store) GetRuntimeCoordination(projectDir, agentName string) (*RuntimeCo
 		WHERE project_dir = ? AND agent_name = ?`, projectDir, agentName,
 	).Scan(
 		&coord.ProjectDir, &coord.AgentName, &coord.SessionName, &coord.Pane,
-		&coord.UnreadCount, &coord.PendingAckCount, &coord.UrgentCount,
+		&coord.UnreadCount, &coord.UnreadLowerBound, &coord.PendingAckCount, &coord.UrgentCount,
 		&coord.LastMessageSubject, &coord.LastMessageSubjectDisclosure,
 		&coord.LastMessagePreview, &coord.LastMessagePreviewDisclosure,
 		&coord.LastMessageAt, &coord.LastSentAt, &coord.LastReceivedAt,
@@ -972,7 +972,7 @@ func (s *Store) ListFreshRuntimeCoordination(projectDir, sessionName string) ([]
 
 	query := `
 		SELECT project_dir, agent_name, COALESCE(session_name, ''), COALESCE(pane, ''),
-			unread_count, pending_ack_count, urgent_count,
+			unread_count, unread_lower_bound, pending_ack_count, urgent_count,
 			COALESCE(last_message_subject, ''), COALESCE(last_message_subject_disclosure, ''),
 			COALESCE(last_message_preview, ''), COALESCE(last_message_preview_disclosure, ''),
 			last_message_at, last_sent_at, last_received_at, collected_at, stale_after
@@ -996,7 +996,7 @@ func (s *Store) ListFreshRuntimeCoordination(projectDir, sessionName string) ([]
 		var coord RuntimeCoordination
 		if err := rows.Scan(
 			&coord.ProjectDir, &coord.AgentName, &coord.SessionName, &coord.Pane,
-			&coord.UnreadCount, &coord.PendingAckCount, &coord.UrgentCount,
+			&coord.UnreadCount, &coord.UnreadLowerBound, &coord.PendingAckCount, &coord.UrgentCount,
 			&coord.LastMessageSubject, &coord.LastMessageSubjectDisclosure,
 			&coord.LastMessagePreview, &coord.LastMessagePreviewDisclosure,
 			&coord.LastMessageAt, &coord.LastSentAt, &coord.LastReceivedAt,
@@ -1020,15 +1020,16 @@ func (tx *Tx) UpsertRuntimeCoordination(coord *RuntimeCoordination) error {
 	}
 	_, err := tx.tx.Exec(`
 		INSERT INTO runtime_coordination (
-			project_dir, agent_name, session_name, pane, unread_count, pending_ack_count, urgent_count,
+			project_dir, agent_name, session_name, pane, unread_count, unread_lower_bound, pending_ack_count, urgent_count,
 			last_message_subject, last_message_subject_disclosure,
 			last_message_preview, last_message_preview_disclosure,
 			last_message_at, last_sent_at, last_received_at, collected_at, stale_after
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(project_dir, agent_name) DO UPDATE SET
 			session_name = excluded.session_name,
 			pane = excluded.pane,
 			unread_count = excluded.unread_count,
+			unread_lower_bound = excluded.unread_lower_bound,
 			pending_ack_count = excluded.pending_ack_count,
 			urgent_count = excluded.urgent_count,
 			last_message_subject = excluded.last_message_subject,
@@ -1042,7 +1043,7 @@ func (tx *Tx) UpsertRuntimeCoordination(coord *RuntimeCoordination) error {
 			stale_after = excluded.stale_after
 		WHERE excluded.collected_at >= runtime_coordination.collected_at`,
 		projectDir, coord.AgentName, nullableString(coord.SessionName), nullableString(coord.Pane),
-		coord.UnreadCount, coord.PendingAckCount, coord.UrgentCount,
+		coord.UnreadCount, boolToInt(coord.UnreadLowerBound), coord.PendingAckCount, coord.UrgentCount,
 		nullableString(coord.LastMessageSubject), nullableString(coord.LastMessageSubjectDisclosure),
 		nullableString(coord.LastMessagePreview), nullableString(coord.LastMessagePreviewDisclosure),
 		coord.LastMessageAt, coord.LastSentAt, coord.LastReceivedAt,

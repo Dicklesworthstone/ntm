@@ -9,6 +9,12 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/agentmail"
 )
 
+// detectReservationConflictsAt is detectProjectReservationConflicts with no
+// project key, for tests whose reservations are all project-relative.
+func detectReservationConflictsAt(reservations []agentmail.FileReservation, now time.Time) []Conflict {
+	return detectProjectReservationConflicts(reservations, "", now)
+}
+
 func TestSanitizeForID(t *testing.T) {
 	t.Parallel()
 	tests := []struct {

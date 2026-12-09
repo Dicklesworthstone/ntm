@@ -129,6 +129,7 @@ func GetMail(opts MailOptions) (*MailOutput, error) {
 			output.Messages.Unread += tally.Unread
 			output.Messages.Urgent += tally.Urgent
 			output.Messages.PendingAck += tally.PendingAck
+			output.Messages.AckUnknown += tally.AckUnknown
 			if tally.Total == output.Messages.LimitPerInbox {
 				output.Messages.Complete = false
 			}
@@ -246,20 +247,30 @@ type AgentMailAgent struct {
 }
 
 type AgentMailMessageCounts struct {
-	Total         int  `json:"total"`
-	Unread        int  `json:"unread"`
-	Urgent        int  `json:"urgent"`
-	PendingAck    int  `json:"pending_ack"`
+	Total      int `json:"total"`
+	Unread     int `json:"unread"`
+	Urgent     int `json:"urgent"`
+	PendingAck int `json:"pending_ack"`
+	// AckUnknown counts read ack-required messages whose acknowledgement the
+	// server could not report (agentmail InboxMessage.AckStateUnknown: the
+	// Python server's ack-required view could not be read or does not reach
+	// them). PendingAck excludes them, as the status sweep and commit-ready
+	// do.
+	AckUnknown    int  `json:"ack_unknown,omitempty"`
 	Complete      bool `json:"complete"`
 	LimitPerInbox int  `json:"limit_per_inbox"`
 }
 
 type AgentMailReservation struct {
-	ID               int    `json:"id"`
-	Pattern          string `json:"pattern"`
-	Agent            string `json:"agent"`
-	Exclusive        bool   `json:"exclusive"`
-	ExpiresInSeconds int    `json:"expires_in_seconds"`
+	ID        int    `json:"id"`
+	Pattern   string `json:"pattern"`
+	Agent     string `json:"agent"`
+	Exclusive bool   `json:"exclusive"`
+	// ExpiresInSeconds is the time left, 0 once expired. It is omitted, and
+	// NoExpiry set, for a reservation listed with no expiry, which holds its
+	// paths until released (agentmail FileReservation.ActiveAt).
+	ExpiresInSeconds *int   `json:"expires_in_seconds,omitempty"`
+	NoExpiry         bool   `json:"no_expiry,omitempty"`
 	Reason           string `json:"reason,omitempty"`
 }
 
@@ -273,6 +284,22 @@ type inboxTally struct {
 	Unread     int
 	Urgent     int
 	PendingAck int
+	AckUnknown int
+}
+
+// ackCounts counts msgs' pending acknowledgements and those whose
+// acknowledgement the server could not report, which are not pending
+// (agentmail InboxMessage.AckStateUnknown).
+func ackCounts(msgs []agentmail.InboxMessage) (pending, unknown int) {
+	for _, msg := range msgs {
+		switch {
+		case msg.AckStateUnknown():
+			unknown++
+		case msg.PendingAck():
+			pending++
+		}
+	}
+	return pending, unknown
 }
 
 func readRobotInboxPage(ctx context.Context, client *agentmail.Client, projectKey, agentName string, limit int) ([]agentmail.InboxMessage, error) {
@@ -306,10 +333,8 @@ func getInboxTally(ctx context.Context, client *agentmail.Client, projectKey, ag
 	}
 
 	tally := inboxTally{Total: len(msgs)}
+	tally.PendingAck, tally.AckUnknown = ackCounts(msgs)
 	for _, msg := range msgs {
-		if msg.PendingAck() {
-			tally.PendingAck++
-		}
 		if !isUnreadInboxMessage(msg) {
 			continue
 		}
@@ -525,18 +550,20 @@ func summarizeReservations(reservations []agentmail.FileReservation) []AgentMail
 	now := time.Now()
 	out := make([]AgentMailReservation, 0, len(reservations))
 	for _, r := range reservations {
-		expiresIn := int(r.ExpiresTS.Sub(now).Seconds())
-		if expiresIn < 0 {
-			expiresIn = 0
+		summary := AgentMailReservation{
+			ID:        r.ID,
+			Pattern:   r.PathPattern,
+			Agent:     r.AgentName,
+			Exclusive: r.Exclusive,
+			Reason:    r.Reason,
 		}
-		out = append(out, AgentMailReservation{
-			ID:               r.ID,
-			Pattern:          r.PathPattern,
-			Agent:            r.AgentName,
-			Exclusive:        r.Exclusive,
-			ExpiresInSeconds: expiresIn,
-			Reason:           r.Reason,
-		})
+		if r.ExpiresTS.Time.IsZero() {
+			summary.NoExpiry = true
+		} else {
+			expiresIn := max(int(r.ExpiresTS.Sub(now).Seconds()), 0)
+			summary.ExpiresInSeconds = &expiresIn
+		}
+		out = append(out, summary)
 	}
 
 	sort.SliceStable(out, func(i, j int) bool {
@@ -703,11 +730,8 @@ func fetchAgentMailDataContext(parent context.Context, projectKey string) (*Snap
 			summary.Complete = false
 		}
 		unread := 0
-		pendingAck := 0
+		pendingAck, ackUnknown := ackCounts(inbox)
 		for _, msg := range inbox {
-			if msg.PendingAck() {
-				pendingAck++
-			}
 			if !isUnreadInboxMessage(msg) {
 				continue
 			}
@@ -719,6 +743,7 @@ func fetchAgentMailDataContext(parent context.Context, projectKey string) (*Snap
 		stats := SnapshotAgentMailStats{
 			Unread:     unread,
 			PendingAck: pendingAck,
+			AckUnknown: ackUnknown,
 		}
 		summary.Agents[agent.Name] = stats
 		statsMap[agent.Name] = stats

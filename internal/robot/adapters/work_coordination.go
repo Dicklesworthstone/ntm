@@ -152,11 +152,15 @@ type MailSummary struct {
 	TotalUnread int `json:"total_unread"`
 	// UnreadLowerBound: some agent's unread count, and so TotalUnread, is a
 	// lower bound (AgentMailStats.UnreadLowerBound).
-	UnreadLowerBound bool                      `json:"unread_lower_bound,omitempty"`
-	UrgentUnread     int                       `json:"urgent_unread"`
-	PendingAck       int                       `json:"pending_ack"`
-	ByAgent          map[string]AgentMailStats `json:"by_agent,omitempty"`
-	LatestMessage    string                    `json:"latest_message,omitempty"`
+	UnreadLowerBound bool `json:"unread_lower_bound,omitempty"`
+	UrgentUnread     int  `json:"urgent_unread"`
+	PendingAck       int  `json:"pending_ack"`
+	// AckUnknown counts ack-required messages whose acknowledgement the
+	// server could not report (AgentMailStats.AckUnknown); PendingAck
+	// excludes them.
+	AckUnknown    int                       `json:"ack_unknown,omitempty"`
+	ByAgent       map[string]AgentMailStats `json:"by_agent,omitempty"`
+	LatestMessage string                    `json:"latest_message,omitempty"`
 }
 
 // AgentMailStats captures per-agent inbox load.
@@ -165,9 +169,15 @@ type AgentMailStats struct {
 	// filled the unread page the sweep reads, or could not all be read (the
 	// read failed or ran out of time, or mail_backlog_threshold is disabled
 	// and the sweep read only the newest messages), and more may exist.
-	Unread                  int                 `json:"unread"`
-	UnreadLowerBound        bool                `json:"unread_lower_bound,omitempty"`
-	Pending                 int                 `json:"pending"`
+	Unread           int  `json:"unread"`
+	UnreadLowerBound bool `json:"unread_lower_bound,omitempty"`
+	Pending          int  `json:"pending"`
+	// AckUnknown counts read ack-required messages whose acknowledgement
+	// the server could not report: the Python server's inbox has none, and
+	// its ack-required view could not be read or does not reach them
+	// (agentmail InboxMessage.AckStateUnknown). They are not counted as
+	// Pending, as commit-ready does not: no acknowledgement would clear them.
+	AckUnknown              int                 `json:"ack_unknown,omitempty"`
 	Urgent                  int                 `json:"urgent"`
 	Pane                    string              `json:"pane,omitempty"`
 	LatestMessage           string              `json:"latest_message,omitempty"`
@@ -868,7 +878,11 @@ func summarizeMail(inboxByAgent map[string][]agentmail.InboxMessage, unreadLower
 				seenMessageIDs[msg.ID] = struct{}{}
 				messageID = strconv.Itoa(msg.ID)
 			}
-			if msg.PendingAck() {
+			switch {
+			case msg.AckStateUnknown():
+				stats.AckUnknown++
+				mail.AckUnknown++
+			case msg.PendingAck():
 				stats.Pending++
 				mail.PendingAck++
 				if messageID != "" {

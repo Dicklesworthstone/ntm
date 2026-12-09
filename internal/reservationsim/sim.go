@@ -10,8 +10,6 @@ package reservationsim
 
 import (
 	"time"
-
-	"github.com/Dicklesworthstone/ntm/internal/reservationpath"
 )
 
 // Outcome is the documented result token for a single Acquire call.
@@ -88,21 +86,3 @@ type Clock interface {
 
 // fixedClock is a small Clock used by tests.
 type fixedClock struct{ now time.Time }
-
-// patternsOverlap uses the same bounded path-language intersection as live
-// Agent Mail and coordinator conflict checks. Matching one glob's spelling
-// against another misses crossing scopes, basename globs and literal subtrees.
-// Invalid or overly complex patterns cannot establish disjointness, so advice
-// conservatively surfaces them as potential conflicts. This is read-only risk
-// evidence, never authorization to release another holder's reservation.
-func patternsOverlap(a, b string) bool {
-	// Preserve the advisor's historical repository-wide /** alias. Apart
-	// from this alias, pass patterns verbatim: whitespace belongs to paths.
-	if a == "/**" {
-		a = "**"
-	}
-	if b == "/**" {
-		b = "**"
-	}
-	return reservationpath.MayOverlap(a, b)
-}

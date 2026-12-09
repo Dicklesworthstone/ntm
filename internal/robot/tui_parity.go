@@ -1818,6 +1818,7 @@ func inspectWorkDetailFromRuntime(row *state.RuntimeWork) InspectWorkDetail {
 func inspectCoordinationMailFromRuntime(row state.RuntimeCoordination) adapters.AgentMailStats {
 	return adapters.AgentMailStats{
 		Unread:                  row.UnreadCount,
+		UnreadLowerBound:        row.UnreadLowerBound,
 		Pending:                 row.PendingAckCount,
 		Urgent:                  row.UrgentCount,
 		Pane:                    strings.TrimSpace(row.Pane),

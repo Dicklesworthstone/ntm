@@ -246,7 +246,11 @@ type RuntimeCoordination struct {
 	Pane        string `json:"pane,omitempty"`
 
 	// Mail state
-	UnreadCount                  int    `json:"unread_count"`
+	UnreadCount int `json:"unread_count"`
+	// UnreadLowerBound: the sweep could not read all of this inbox's unread
+	// mail, so UnreadCount is a lower bound (adapters
+	// AgentMailStats.UnreadLowerBound). Rows from before the column read false.
+	UnreadLowerBound             bool   `json:"unread_lower_bound,omitempty"`
 	PendingAckCount              int    `json:"pending_ack_count"`
 	UrgentCount                  int    `json:"urgent_count"`
 	LastMessageSubject           string `json:"last_message_subject,omitempty"`

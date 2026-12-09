@@ -12,7 +12,9 @@ import (
 	"net/url"
 	pathpkg "path"
 	"path/filepath"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -404,41 +406,57 @@ func inboxPageLimit(opts FetchInboxOptions) int {
 // A server without UnreadOnly or AckOverdueOnly (see FetchInboxOptions)
 // answers with the newest messages in any read state, which fill a page with
 // mail the agent already handled. Then the client applies the filters to that
-// page, and when it is full without enough matches reads the newest
+// page, and when it is full without enough matches reads further. On the
+// Python server it reads the view that holds the answer (pythonInboxView),
+// one database query without the inbox resource's per-message git lookups;
+// otherwise, or where that view cannot be read, it reads the newest
 // InboxScanLimit messages, keeping the other options, and filters those. Only
-// a scan that reads InboxScanLimit messages without reaching the end of the
-// inbox (ScanCapReached), or that ctx's deadline cuts short (ScanTimedOut:
-// the first page's matches are returned, not an error), leaves the result
-// short of proof.
+// a read that reaches InboxScanLimit messages without reaching the end
+// (ScanCapReached), or that ctx's deadline cuts short (ScanTimedOut: the
+// first page's matches are returned, not an error), leaves the result short
+// of proof.
 //
-// A server that does not report acknowledgements (the Python inbox resource)
-// sets AckStateUnavailable. There AckOverdueOnly keeps only unread
-// ack-required messages, which cannot have been acknowledged, and sets the
-// read ones aside in AckStateUnknownIDs rather than call them pending: no
-// acknowledgement would ever clear them.
+// The Python server's inbox rows carry no acknowledgement state; it comes
+// from that server's ack-required view (markInboxAcks), so PendingAck holds
+// only for unacknowledged mail. Where the view cannot say, a read
+// ack-required message is AckStateUnknown and the page AckStateUnavailable;
+// AckOverdueOnly sets such messages aside in AckStateUnknownIDs rather than
+// call them pending: no acknowledgement would ever clear them.
 func (c *Client) FetchInboxPage(ctx context.Context, opts FetchInboxOptions) (*InboxPage, error) {
 	limit := inboxPageLimit(opts)
 	rows, source, err := c.fetchInboxRows(ctx, opts)
 	if err != nil {
 		return nil, err
 	}
-	page := &InboxPage{AckStateUnavailable: !source.acksReported}
+	if !source.acksReported {
+		c.markInboxAcks(ctx, opts, rows)
+	}
+	page := &InboxPage{}
+	defer page.noteAckState()
 	if source.serverFiltered || (!opts.UnreadOnly && !opts.AckOverdueOnly) {
 		page.Messages, page.Truncated = rows, len(rows) >= limit
 		return page, nil
 	}
 	now := time.Now()
 	read := limit
-	matches, unknown := inboxReadStateMatches(rows, opts, page.AckStateUnavailable, now)
+	matches, unknown := inboxReadStateMatches(rows, opts, now)
 	if len(matches) < limit && len(rows) >= read && read < InboxScanLimit {
+		if source.inboxResource {
+			if view := c.pythonInboxView(ctx, opts, rows, now); view != nil {
+				*page = *view
+				return page, nil
+			}
+		}
 		scan := opts
 		scan.UnreadOnly, scan.AckOverdueOnly, scan.Limit = false, false, InboxScanLimit
 		scanned, scanSource, err := c.fetchInboxRows(ctx, scan)
 		switch {
 		case err == nil:
+			if !scanSource.acksReported {
+				c.markInboxAcks(ctx, opts, scanned)
+			}
 			rows, read = scanned, InboxScanLimit
-			page.AckStateUnavailable = page.AckStateUnavailable || !scanSource.acksReported
-			matches, unknown = inboxReadStateMatches(rows, opts, page.AckStateUnavailable, now)
+			matches, unknown = inboxReadStateMatches(rows, opts, now)
 		case errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) || IsTimeout(err):
 			page.ScanTimedOut = true
 		default:
@@ -460,28 +478,168 @@ func (c *Client) FetchInboxPage(ctx context.Context, opts FetchInboxOptions) (*I
 // inboxReadStateMatches applies the UnreadOnly and AckOverdueOnly filters to
 // rows a server returned without them, as the Rust server applies them: both
 // must hold. A message with no creation time is not shown to be younger than
-// the overdue age, so it stays. When the rows carry no acknowledgement state
-// (acksUnknown), AckOverdueOnly keeps unread messages only and returns the
-// IDs of the read ones it set aside (InboxPage.AckStateUnknownIDs).
-func inboxReadStateMatches(rows []InboxMessage, opts FetchInboxOptions, acksUnknown bool, now time.Time) ([]InboxMessage, []int) {
+// the overdue age, so it stays. AckOverdueOnly sets aside a message whose
+// acknowledgement is unknown (InboxMessage.AckStateUnknown) and returns its
+// ID (InboxPage.AckStateUnknownIDs).
+func inboxReadStateMatches(rows []InboxMessage, opts FetchInboxOptions, now time.Time) ([]InboxMessage, []int) {
 	matches := make([]InboxMessage, 0, len(rows))
 	var unknown []int
 	for _, msg := range rows {
-		read := msg.ReadAt != nil && !msg.ReadAt.Time.IsZero()
-		if opts.UnreadOnly && read {
+		if opts.UnreadOnly && msg.isRead() {
 			continue
 		}
 		if opts.AckOverdueOnly && (!msg.PendingAck() ||
 			(!msg.CreatedTS.Time.IsZero() && now.Sub(msg.CreatedTS.Time) <= inboxAckOverdueAfter)) {
 			continue
 		}
-		if opts.AckOverdueOnly && acksUnknown && read {
+		if opts.AckOverdueOnly && msg.AckStateUnknown() {
 			unknown = append(unknown, msg.ID)
 			continue
 		}
 		matches = append(matches, msg)
 	}
 	return matches, unknown
+}
+
+// pythonInboxView answers a read-state filtered page the Python server's
+// inbox resource could not, its first page full without enough matches, from
+// the view that holds the answer, or returns nil where no view applies or
+// it cannot be read (the caller then scans). Both views are one database
+// query, without the per-message git lookups that make the inbox resource's
+// InboxScanLimit scan outlast a short deadline.
+//
+//   - UnreadOnly urgent mail: resource://views/urgent-unread/{agent}
+//     (mcp_agent_mail app.py urgent_unread_view), urgent and high-importance
+//     messages with no read receipt, newest first. It filters before its
+//     limit since mcp_agent_mail 2c8e253 (May 2026), older than the read_at
+//     its inbox rows report (e8701f3, August 2026), so a first page showing
+//     a read message proves the view complete. It has no since_ts or bodies.
+//   - AckOverdueOnly: the ack-required view (readAckRequiredView), every
+//     unacknowledged message, filtered here by urgency, since_ts and age. Its
+//     rows carry no read_at or sender; those of the first page's messages are
+//     kept.
+func (c *Client) pythonInboxView(ctx context.Context, opts FetchInboxOptions, first []InboxMessage, now time.Time) *InboxPage {
+	limit := inboxPageLimit(opts)
+	switch {
+	case opts.UnreadOnly && !opts.AckOverdueOnly && opts.UrgentOnly && opts.SinceTS == nil && !opts.IncludeBodies &&
+		slices.ContainsFunc(first, InboxMessage.isRead):
+		view, err := c.readAgentResource(ctx, "views/urgent-unread", opts.ProjectKey, opts.AgentName,
+			url.Values{"limit": {strconv.Itoa(limit)}})
+		if err != nil || len(view.Messages) > limit || slices.ContainsFunc(view.Messages, func(msg InboxMessage) bool {
+			return msg.isRead() || !urgentImportance(msg.Importance)
+		}) {
+			return nil
+		}
+		// Unread, so pending if ack-required: acknowledging marks a
+		// message read there.
+		return &InboxPage{Messages: view.Messages, Truncated: len(view.Messages) >= limit}
+	case opts.AckOverdueOnly && !opts.UnreadOnly:
+		view, err := c.readAckRequiredView(ctx, opts)
+		if err != nil {
+			return nil
+		}
+		firstRows := make(map[int]InboxMessage, len(first))
+		for _, msg := range first {
+			firstRows[msg.ID] = msg
+		}
+		matches := make([]InboxMessage, 0, len(view.rows))
+		for _, msg := range view.rows {
+			if (opts.UrgentOnly && !urgentImportance(msg.Importance)) ||
+				(opts.SinceTS != nil && !msg.CreatedTS.After(*opts.SinceTS)) ||
+				(!msg.CreatedTS.Time.IsZero() && now.Sub(msg.CreatedTS.Time) <= inboxAckOverdueAfter) {
+				continue
+			}
+			if row, ok := firstRows[msg.ID]; ok {
+				row.ack = ackReported // The view lists it: unacknowledged.
+				msg = row
+			}
+			matches = append(matches, msg)
+		}
+		page := &InboxPage{Messages: matches, LocallyFiltered: true, Scanned: len(view.rows)}
+		switch {
+		case len(matches) >= limit:
+			page.Messages, page.Truncated = matches[:limit], true
+		case !view.complete:
+			page.Truncated, page.ScanCapReached = true, true
+		}
+		return page
+	}
+	return nil
+}
+
+// urgentImportance reports whether importance is one urgent_only keeps.
+func urgentImportance(importance string) bool {
+	return importance == "urgent" || importance == "high"
+}
+
+// markInboxAcks gives rows that carry no acknowledgement state (the Python
+// server's inbox resource) the state its ack-required view reports. An unread
+// ack-required row needs none: acknowledging marks a message read there
+// (app.py acknowledge_message sets read_ts and ack_ts), so it is pending. A
+// read one is pending if the view lists it, acknowledged if the view would
+// list it but does not, and AckStateUnknown otherwise, including when the
+// view cannot be read. The view is read after the rows, so a row it omits had
+// been acknowledged by then.
+func (c *Client) markInboxAcks(ctx context.Context, opts FetchInboxOptions, rows []InboxMessage) {
+	var view *ackRequiredView
+	consulted := false
+	for i := range rows {
+		msg := &rows[i]
+		if !msg.AckRequired || msg.acknowledgedAtReported() || !msg.isRead() {
+			continue
+		}
+		if !consulted {
+			consulted = true
+			view, _ = c.readAckRequiredView(ctx, opts)
+		}
+		msg.ack = view.state(*msg)
+	}
+}
+
+// ackRequiredView is the Python server's resource://views/ack-required/{agent}
+// (mcp_agent_mail app.py ack_required_view): the agent's ack-required
+// messages with no acknowledgement (ack_ts NULL), newest first, read up to
+// InboxScanLimit, the server's limit cap. Its rows are the message fields
+// (no read_at or sender name).
+type ackRequiredView struct {
+	rows    []InboxMessage
+	pending map[int]bool
+	// complete: fewer rows than were asked for, so it lists every
+	// unacknowledged message.
+	complete bool
+}
+
+func (c *Client) readAckRequiredView(ctx context.Context, opts FetchInboxOptions) (*ackRequiredView, error) {
+	resource, err := c.readAgentResource(ctx, "views/ack-required", opts.ProjectKey, opts.AgentName,
+		url.Values{"limit": {strconv.Itoa(InboxScanLimit)}})
+	if err != nil {
+		return nil, err
+	}
+	view := &ackRequiredView{rows: resource.Messages, pending: make(map[int]bool, len(resource.Messages)),
+		complete: len(resource.Messages) < InboxScanLimit}
+	for _, msg := range resource.Messages {
+		if msg.ID <= 0 || view.pending[msg.ID] || !msg.AckRequired {
+			return nil, fmt.Errorf("ack-required view row %d is not a distinct ack-required message", msg.ID)
+		}
+		view.pending[msg.ID] = true
+	}
+	return view, nil
+}
+
+// state is the acknowledgement of an ack-required message read before the
+// view: unacknowledged when the view lists it; acknowledged when the view
+// would list it but does not, because the view is complete or the message is
+// newer than the oldest one it lists; unknown otherwise, or without a view.
+func (v *ackRequiredView) state(msg InboxMessage) ackState {
+	switch {
+	case v == nil:
+		return ackUnknown
+	case v.pending[msg.ID]:
+		return ackReported
+	case v.complete || (len(v.rows) > 0 && msg.CreatedTS.After(v.rows[len(v.rows)-1].CreatedTS.Time)):
+		return ackConfirmed
+	}
+	return ackUnknown
 }
 
 // inboxRowSource says what a fetchInboxRows page can show.
@@ -492,6 +650,8 @@ type inboxRowSource struct {
 	// acksReported: the rows carry acknowledgement state. The Python
 	// server's inbox resource reports read_at only.
 	acksReported bool
+	// inboxResource: the rows are the Python server's inbox resource.
+	inboxResource bool
 }
 
 // fetchInboxRows reads one page of rows and says what they can show.
@@ -542,7 +702,7 @@ func (c *Client) fetchInboxRows(ctx context.Context, opts FetchInboxOptions) ([]
 		if err != nil {
 			return nil, inboxRowSource{}, err
 		}
-		return inbox.Messages, inboxRowSource{}, nil
+		return inbox.Messages, inboxRowSource{inboxResource: true}, nil
 	}
 	if err != nil {
 		return nil, inboxRowSource{}, err
@@ -602,7 +762,7 @@ func (c *Client) ReadLiveInbox(ctx context.Context, opts FetchInboxOptions) ([]I
 }
 
 func (c *Client) readInboxResource(ctx context.Context, opts FetchInboxOptions) (*inboxResource, error) {
-	query := url.Values{"project": {opts.ProjectKey}, "format": {"json"}}
+	query := url.Values{}
 	if opts.Limit > 0 {
 		query.Set("limit", fmt.Sprint(opts.Limit))
 	}
@@ -615,28 +775,39 @@ func (c *Client) readInboxResource(ctx context.Context, opts FetchInboxOptions) 
 	if opts.IncludeBodies {
 		query.Set("include_bodies", "true")
 	}
-	token := c.RegistrationToken(opts.ProjectKey, opts.AgentName)
+	return c.readAgentResource(ctx, "inbox", opts.ProjectKey, opts.AgentName, query)
+}
+
+// readAgentResource reads one of the Python server's per-agent message
+// resources, resource://{name}/{agent}: the inbox and its views, each
+// {project, agent, count, messages}. It sets query's project, format and
+// agent_token (app.py inbox_resource, urgent_unread_view,
+// ack_required_view).
+func (c *Client) readAgentResource(ctx context.Context, name, projectKey, agentName string, query url.Values) (*inboxResource, error) {
+	query.Set("project", projectKey)
+	query.Set("format", "json")
+	token := c.RegistrationToken(projectKey, agentName)
 	if token != "" {
 		query.Set("agent_token", token)
 	}
-	raw, err := c.ReadResource(ctx, "resource://inbox/"+url.PathEscape(opts.AgentName)+"?"+query.Encode())
+	raw, err := c.ReadResource(ctx, "resource://"+name+"/"+url.PathEscape(agentName)+"?"+query.Encode())
 	if err != nil {
 		// A server error can echo the resource URI, including its credential.
 		if token != "" && (strings.Contains(err.Error(), token) || strings.Contains(err.Error(), url.QueryEscape(token))) {
-			return nil, errors.New("authenticated inbox resource read failed")
+			return nil, fmt.Errorf("authenticated %s resource read failed", name)
 		}
 		return nil, err
 	}
-	text, err := resourceJSONText(raw, "inbox")
+	text, err := resourceJSONText(raw, name)
 	if err != nil {
 		return nil, err
 	}
 	var inbox inboxResource
 	if err := json.Unmarshal(text, &inbox); err != nil {
-		return nil, fmt.Errorf("decode inbox resource: %w", err)
+		return nil, fmt.Errorf("decode %s resource: %w", name, err)
 	}
 	if inbox.Messages == nil {
-		return nil, errors.New("inbox resource requires a messages array")
+		return nil, fmt.Errorf("%s resource requires a messages array", name)
 	}
 	return &inbox, nil
 }
@@ -1620,11 +1791,12 @@ func ReservationsConflict(a, b FileReservation, projectKey string) bool {
 // alternation, case-insensitive on macOS and Windows; mcp_agent_mail_rust
 // core/src/pattern_overlap.rs), and the Python server, when it grants
 // reservations and in its pre-commit guard, matches them as gitignore lines
-// (an unqualified glob at any depth, braces literal, case folded under git's
-// core.ignorecase; mcp_agent_mail app.py _file_reservations_conflict,
-// guard.py). A path is covered when either server would treat it as covered,
-// so that, but for the differences listed last, NTM never reports a path free
-// that a server's guard blocks (fail closed):
+// (a pattern without '/' at any depth, braces literal, case folded under
+// git's core.ignorecase; mcp_agent_mail app.py _file_reservations_conflict
+// and _patterns_overlap, guard.py render_precommit_script). A path is covered
+// when either server would treat it as covered, so that, but for the
+// difference listed last, NTM never reports a path free that a server's
+// guard blocks (fail closed):
 //
 //   - Spelling. A pattern is trimmed of surrounding whitespace, as both
 //     servers store it (ReservationPatternKey). A path is not: whitespace is
@@ -1634,6 +1806,19 @@ func ReservationsConflict(a, b FileReservation, projectKey string) bool {
 //     (stored "a.go") still covers the file "a.go ". Both sides are cleaned
 //     ("./x", "x//y", "x/../y"), and an absolute path inside projectKey is
 //     made project-relative.
+//   - Both servers read '\' as a directory separator (Rust core
+//     pattern_overlap.rs normalize_pattern and tools reservations.rs
+//     relativize_path split on it; Python replaces it with '/'), where
+//     reservationpath reads it as an escape: a pattern or path containing
+//     '\' is read both ways.
+//   - The Python server strips the leading '/' of an absolute pattern and
+//     reads the rest as project-relative (app.py _normalize_pathspec_pattern;
+//     the guard's gitignore lines anchor a leading '/' at the root), so an
+//     absolute pattern also names that relative path: "/src/*.go" covers
+//     src/a.go. Inside the project it also names the project-relative path,
+//     as the Rust server relativizes it.
+//   - On macOS and Windows the project root of an absolute path is also
+//     recognized in another letter case (reservationRelativeKey).
 //   - A pattern naming the project root covers every path in the project.
 //   - Globs are reservationpath's: *, ?, [...], {a,b} alternation and \
 //     escapes, where only ** crosses directories. A glob written without
@@ -1646,28 +1831,33 @@ func ReservationsConflict(a, b FileReservation, projectKey string) bool {
 //   - A literal pattern covers its path and everything under it. Any pattern
 //     also covers the path its text names literally, and that path's
 //     subtree, as the Python server does for braces and the guard for file
-//     names with glob characters such as app/[slug]/page.tsx.
+//     names with glob characters such as app/[slug]/page.tsx. Written
+//     without '/' ("main.go"), that text also names the entry at any depth,
+//     and its subtree, as gitignore reads it: "main.go" covers
+//     src/main.go.
 //   - A path naming a directory that contains the pattern (the project root,
 //     or "src" for "src/main.go" or "src/**") is covered: changing it
 //     changes reserved files.
 //
-// Not followed: both servers also read '\' as a directory separator, where
-// NTM reads it as an escape; the Python server also reads an unqualified
-// literal ("main.go") at any depth, and an absolute pattern outside the
-// project as project-relative. The project-root prefix of an absolute path
-// is compared case-sensitively everywhere.
+// Not followed: gitignore also covers what lies under a directory a glob
+// matches ("*.go" covers x.go/y); here, as on the Rust server, a glob covers
+// only the paths it matches, and pathspec itself does not do so for every
+// glob ("src/*" does not cover src/a/b there).
 //
 // Whether the reservation is still live is FileReservation.ActiveAt.
 func ReservationCoversPath(pattern, file, projectKey string) bool {
-	key, glob := reservationPattern(pattern, projectKey)
-	if key == "" {
+	readings := reservationReadings(pattern, projectKey)
+	if len(readings) == 0 {
 		return false
 	}
-	if reservationCoversKey(key, glob, ReservationPathKey(file, projectKey)) {
-		return true
+	for _, path := range reservationPathReadings(file, projectKey) {
+		for _, reading := range readings {
+			if reading.covers(path) {
+				return true
+			}
+		}
 	}
-	trimmed := strings.TrimSpace(file)
-	return trimmed != file && reservationCoversKey(key, glob, ReservationPathKey(trimmed, projectKey))
+	return false
 }
 
 // ReservationPatternsOverlap reports whether two reservation patterns of the
@@ -1675,53 +1865,170 @@ func ReservationCoversPath(pattern, file, projectKey string) bool {
 // ReservationCoversPath reads a pattern: as a glob, and as the path its text
 // names literally. Invalid or too complex patterns overlap
 // (reservationpath.MayOverlap): false is evidence of disjointness.
+//
+// A pattern written without '/' is compared at any depth as the Python
+// server compares it (app.py _patterns_overlap): against the path the other
+// pattern's text names. Read as a pattern, every literal reservation could
+// hold that name somewhere beneath it ("go.mod" and "README.md" share
+// go.mod/README.md), which neither server reports as a conflict.
 func ReservationPatternsOverlap(a, b, projectKey string) bool {
-	keyA, globA := reservationPattern(a, projectKey)
-	keyB, globB := reservationPattern(b, projectKey)
-	switch {
-	case keyA == "" || keyB == "":
-		return false
-	case keyA == ".":
-		return projectRelativeKey(keyB)
-	case keyB == ".":
-		return projectRelativeKey(keyA)
+	readingsB := reservationReadings(b, projectKey)
+	for _, ra := range reservationReadings(a, projectKey) {
+		for _, rb := range readingsB {
+			if ra.overlaps(rb) {
+				return true
+			}
+		}
 	}
-	literalA, literalB := reservationpath.Escape(keyA), reservationpath.Escape(keyB)
-	return reservationpath.MayOverlap(globA, globB) || reservationpath.MayOverlap(literalA, literalB) ||
-		reservationpath.MayOverlap(globA, literalB) || reservationpath.MayOverlap(literalA, globB)
+	return false
 }
 
-// reservationCoversKey is ReservationCoversPath for one spelling of the path,
-// a ReservationPathKey, against a pattern read by reservationPattern.
-func reservationCoversKey(key, glob, file string) bool {
+// reservationReading is one way a reservation pattern can be read (see
+// reservationReadings). key is the project-relative path its text names.
+// glob and literal are the reservationpath patterns for key as a glob and as
+// that path: "./"-rooted when the pattern was written with a directory part
+// that key no longer shows ("./*.go", "/project/*.go"), so a pattern without
+// '/' stays at the root. anyDepth, for a pattern written without '/', is the
+// gitignore reading of its text at any depth ("**/main.go"); it is empty
+// otherwise.
+type reservationReading struct {
+	key, glob, literal, anyDepth string
+}
+
+func newReservationReading(key string, rooted bool) reservationReading {
+	r := reservationReading{key: key, glob: key, literal: reservationpath.Escape(key)}
 	switch {
-	case file == "":
-		return false
-	case key == ".":
-		return projectRelativeKey(file)
-	case file == ".":
-		return projectRelativeKey(key)
+	case strings.Contains(key, "/") || key == "." || key == "..":
+	case rooted:
+		r.glob, r.literal = "./"+r.glob, "./"+r.literal
+	default:
+		r.anyDepth = "**/" + r.literal
 	}
-	return reservationpath.Matches(glob, file) ||
+	return r
+}
+
+// covers is ReservationCoversPath for one reading of the pattern and one
+// spelling of the path (reservationPathReadings).
+func (r reservationReading) covers(path string) bool {
+	switch {
+	case path == "":
+		return false
+	case r.key == ".":
+		return projectRelativeKey(path)
+	case path == ".":
+		return projectRelativeKey(r.key)
+	}
+	return reservationpath.Matches(r.glob, path) ||
 		// The path the pattern's text names, and its subtree.
-		reservationpath.Matches(reservationpath.Escape(key), file) ||
+		reservationpath.Matches(r.literal, path) ||
+		// That name at any depth, as gitignore reads it.
+		r.coversAtAnyDepth(path) ||
 		// A directory holding that path.
-		reservationpath.Matches(reservationpath.Escape(file), key)
+		reservationpath.Matches(reservationpath.Escape(path), r.key)
 }
 
-// reservationPattern reads a reservation pattern as ReservationCoversPath
-// documents. key is its ReservationPatternKey. glob is the reservationpath
-// pattern for it: "./"-rooted when the pattern was written with a directory
-// part that key no longer shows ("./*.go", "/project/*.go"), so a glob
-// without '/' stays at the root.
-func reservationPattern(pattern, projectKey string) (key, glob string) {
-	written := strings.TrimSpace(pattern)
-	key = ReservationPathKey(written, projectKey)
-	glob = key
-	if key != "" && !strings.Contains(key, "/") && strings.Contains(strings.TrimRight(filepath.ToSlash(written), "/"), "/") {
-		glob = "./" + key
+// overlaps is ReservationPatternsOverlap for one reading of each pattern.
+func (r reservationReading) overlaps(o reservationReading) bool {
+	switch {
+	case r.key == ".":
+		return projectRelativeKey(o.key)
+	case o.key == ".":
+		return projectRelativeKey(r.key)
 	}
-	return key, glob
+	return reservationpath.MayOverlap(r.glob, o.glob) || reservationpath.MayOverlap(r.literal, o.literal) ||
+		reservationpath.MayOverlap(r.glob, o.literal) || reservationpath.MayOverlap(r.literal, o.glob) ||
+		r.coversAtAnyDepth(o.key) || o.coversAtAnyDepth(r.key)
+}
+
+// coversAtAnyDepth reports whether the gitignore reading of an unqualified
+// pattern's text covers path: an entry of that name at any depth, or what
+// lies under it.
+func (r reservationReading) coversAtAnyDepth(path string) bool {
+	return r.anyDepth != "" &&
+		(reservationpath.Matches(r.anyDepth, path) || reservationpath.Matches(r.anyDepth+"/**", path))
+}
+
+// reservationReadings returns the readings of a reservation pattern that
+// ReservationCoversPath documents, NTM's own first; none for a blank
+// pattern. Each spelling of the pattern (as written, and with '\' as a
+// separator) is read project-relative (reservationRelativeKey), and an
+// absolute spelling also without its leading '/', as the Python server reads
+// it.
+func reservationReadings(pattern, projectKey string) []reservationReading {
+	written := strings.TrimSpace(pattern)
+	if written == "" {
+		return nil
+	}
+	spellings := []string{written}
+	if strings.Contains(written, `\`) {
+		spellings = append(spellings, strings.ReplaceAll(written, `\`, "/"))
+	}
+	var readings []reservationReading
+	add := func(key string, rooted bool) {
+		if key == "" {
+			return
+		}
+		if r := newReservationReading(key, rooted); !slices.Contains(readings, r) {
+			readings = append(readings, r)
+		}
+	}
+	for _, spelling := range spellings {
+		slashed := filepath.ToSlash(spelling)
+		add(reservationRelativeKey(spelling, projectKey), strings.Contains(strings.TrimRight(slashed, "/"), "/"))
+		if cleaned := pathpkg.Clean(slashed); pathpkg.IsAbs(cleaned) {
+			add(strings.TrimLeft(cleaned, "/"), false)
+		}
+	}
+	return readings
+}
+
+// reservationPathReadings returns the spellings a path is compared in: as
+// written and without its surrounding whitespace, each also with '\' as a
+// directory separator, as the Python server's guard reads a path, and each
+// project-relative (reservationRelativeKey).
+func reservationPathReadings(file, projectKey string) []string {
+	var keys []string
+	add := func(spelling string) {
+		if key := reservationRelativeKey(spelling, projectKey); key != "" && !slices.Contains(keys, key) {
+			keys = append(keys, key)
+		}
+	}
+	for _, spelling := range []string{file, strings.TrimSpace(file)} {
+		add(spelling)
+		if strings.Contains(spelling, `\`) {
+			add(strings.ReplaceAll(spelling, `\`, "/"))
+		}
+	}
+	return keys
+}
+
+// reservationRelativeKey is ReservationPathKey, except that on macOS and
+// Windows (reservationpath.FoldCase), whose filesystems ignore case, the
+// project root of an absolute path is also recognized in another letter
+// case: it names the same directory, and the Rust server compares the root
+// that way on Windows (tools/src/reservations.rs relativize_path). Only the
+// coverage and overlap checks read paths so; a release binds to
+// ReservationPatternKey and is never broadened by it.
+func reservationRelativeKey(path, projectKey string) string {
+	key := ReservationPathKey(path, projectKey)
+	projectKey = strings.TrimSpace(projectKey)
+	if !reservationpath.FoldCase || projectKey == "" || !pathpkg.IsAbs(key) {
+		return key
+	}
+	keyParts := strings.Split(key, "/")
+	rootParts := strings.Split(pathpkg.Clean(filepath.ToSlash(projectKey)), "/")
+	if len(keyParts) < len(rootParts) {
+		return key
+	}
+	for i, part := range rootParts {
+		if !strings.EqualFold(part, keyParts[i]) {
+			return key
+		}
+	}
+	if len(keyParts) == len(rootParts) {
+		return "."
+	}
+	return strings.Join(keyParts[len(rootParts):], "/")
 }
 
 // projectRelativeKey reports whether a reservation key names a path inside

@@ -903,6 +903,10 @@
       },
       "SnapshotAgentMailStats": {
         "properties": {
+          "ack_unknown": {
+            "description": "Ack unknown",
+            "type": "integer"
+          },
           "pane": {
             "description": "Pane",
             "type": "string"
@@ -1029,6 +1033,10 @@
           "mail_unread": {
             "description": "Mail unread",
             "type": "integer"
+          },
+          "mail_unread_lower_bound": {
+            "description": "Mail unread lower bound",
+            "type": "boolean"
           },
           "mail_urgent": {
             "description": "Mail urgent",

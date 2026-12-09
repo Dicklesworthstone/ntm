@@ -152,7 +152,11 @@ func TestAdviseReservations_IntersectionEvidence(t *testing.T) {
 		{"literal subtree", "src", "src/nested/main.go", true, true, false, true},
 		{"invalid is unverified", "[broken", "src/main.go", true, true, false, true},
 		{"disjoint", "src/*.go", "docs/*.md", true, true, false, false},
-		{"whitespace is data", " src/*.go", "src/main.go", true, true, false, false},
+		// bd-wyyz2: Agent Mail trims patterns when it grants them, so the
+		// padded spelling is the stored "src/*.go" (agentmail
+		// ReservationPatternKey).
+		{"padded pattern is the trimmed one", " src/*.go", "src/main.go", true, true, false, true},
+		{"padded disjoint pattern", " docs/*.md", "src/main.go", true, true, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

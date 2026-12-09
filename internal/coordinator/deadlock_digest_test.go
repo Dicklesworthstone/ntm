@@ -62,7 +62,7 @@ func TestWaitEdgesFromReservations_TwoCycleDetected(t *testing.T) {
 	t.Parallel()
 
 	now := deadlockT1.Add(time.Minute)
-	edges := WaitEdgesFromReservations(twoCycleReservations(), now)
+	edges := WaitEdgesFromReservations(twoCycleReservations(), "", now)
 	report := DetectDeadlocks(edges, DetectDeadlockOptions{Now: func() time.Time { return now }})
 	t.Logf("edges=%+v cycles=%+v", edges, report.Cycles)
 
@@ -82,7 +82,7 @@ func TestWaitEdgesFromReservations_AcyclicNoFalsePositive(t *testing.T) {
 	t.Parallel()
 
 	now := deadlockT1.Add(time.Minute)
-	edges := WaitEdgesFromReservations(acyclicReservations(), now)
+	edges := WaitEdgesFromReservations(acyclicReservations(), "", now)
 	report := DetectDeadlocks(edges, DetectDeadlockOptions{Now: func() time.Time { return now }})
 	t.Logf("edges=%+v cycles=%+v", edges, report.Cycles)
 
@@ -101,9 +101,35 @@ func TestWaitEdgesFromReservations_TiedTimestampsProduceNoEdge(t *testing.T) {
 		deadlockReservation(1, "AgentA", "src/a/**", deadlockT0),
 		deadlockReservation(2, "AgentB", "src/a/core.go", deadlockT0),
 	}
-	edges := WaitEdgesFromReservations(reservations, deadlockT0.Add(time.Minute))
+	edges := WaitEdgesFromReservations(reservations, "", deadlockT0.Add(time.Minute))
 	if len(edges) != 0 {
 		t.Fatalf("unorderable contention must not fabricate edges, got %+v", edges)
+	}
+}
+
+// bd-wyyz2: WaitEdgesFromReservations had no project key, so a reservation
+// spelled absolute inside the project was compared as written and missed
+// its contention with the project-relative spelling of the same path: the
+// cycle went unreported. With the project key both spellings name one path.
+func TestWaitEdgesFromReservations_AbsoluteSpellingsInsideTheProject(t *testing.T) {
+	t.Parallel()
+
+	const project = "/work/repo"
+	reservations := []agentmail.FileReservation{
+		deadlockReservation(1, "AgentA", project+"/src/a/**", deadlockT0),
+		deadlockReservation(2, "AgentB", "src/a/core.go", deadlockT1), // B waits on A
+		deadlockReservation(3, "AgentB", "docs/**", deadlockT0),
+		deadlockReservation(4, "AgentA", project+"/docs/x.md", deadlockT1), // A waits on B
+	}
+	now := deadlockT1.Add(time.Minute)
+	report := DetectDeadlocks(WaitEdgesFromReservations(reservations, project, now), DetectDeadlockOptions{Now: func() time.Time { return now }})
+	if len(report.Cycles) != 1 || strings.Join(report.Cycles[0].Participants, "->") != "AgentA->AgentB" {
+		t.Fatalf("absolute spellings inside the project: cycles %+v, want AgentA->AgentB", report.Cycles)
+	}
+	// Outside the project the spellings name other paths: no cycle.
+	report = DetectDeadlocks(WaitEdgesFromReservations(reservations, "/elsewhere", now), DetectDeadlockOptions{Now: func() time.Time { return now }})
+	if len(report.Cycles) != 0 {
+		t.Fatalf("another project's absolute paths formed a cycle: %+v", report.Cycles)
 	}
 }
 

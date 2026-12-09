@@ -556,6 +556,7 @@ func buildLocksAdviceResult(
 
 	reservationReport := reservationsim.AdviseReservations(reservationInputs, reservationsim.ReservationAdvisorOptions{
 		Now:                  now,
+		ProjectKey:           projectKey,
 		AgentMailUnavailable: agentMailUnavailable,
 		AgentMailError:       agentMailErr,
 	})
@@ -772,7 +773,7 @@ func runLocks(ctx context.Context, session string, allAgents, checkDeadlocks boo
 			}
 		}
 		if result.Success {
-			report := locksDeadlockReport(analysisReservations, time.Now())
+			report := locksDeadlockReport(analysisReservations, projectKey, time.Now())
 			result.Deadlocks = &report
 		}
 	}
@@ -793,11 +794,11 @@ func runLocks(ctx context.Context, session string, allAgents, checkDeadlocks boo
 }
 
 // locksDeadlockReport runs the coordinator's deadlock detector over raw
-// reservations: derive the wait-for graph, then find every cycle. Pure
-// and deterministic given (reservations, now) so tests and the robot
-// envelope get byte-stable output.
-func locksDeadlockReport(reservations []agentmail.FileReservation, now time.Time) coordinator.DeadlockReport {
-	edges := coordinator.WaitEdgesFromReservations(reservations, now)
+// reservations of the project projectKey: derive the wait-for graph, then
+// find every cycle. Pure and deterministic given (reservations, projectKey,
+// now) so tests and the robot envelope get byte-stable output.
+func locksDeadlockReport(reservations []agentmail.FileReservation, projectKey string, now time.Time) coordinator.DeadlockReport {
+	edges := coordinator.WaitEdgesFromReservations(reservations, projectKey, now)
 	return coordinator.DetectDeadlocks(edges, coordinator.DetectDeadlockOptions{
 		Now: func() time.Time { return now },
 		Sources: []coordinator.SourceStatus{{

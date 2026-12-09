@@ -7,7 +7,7 @@ package coordinator
 // wait-edge construction shared with `ntm locks list --check-deadlocks`,
 // and the coordinator digest line — WITHOUT touching C1's concurrent
 // territory (coordinator.go, conflicts.go). It only CALLS package
-// helpers defined there (detectReservationConflictsAt,
+// helpers defined there (detectProjectReservationConflicts,
 // EdgesFromConflicts); it never redefines or edits them.
 
 import (
@@ -20,8 +20,10 @@ import (
 )
 
 // WaitEdgesFromReservations derives a wait-for graph from raw Agent Mail
-// file reservations. Two active reservations by different agents whose
-// patterns overlap (with at least one exclusive) contest the same
+// file reservations of the project projectKey. Two active reservations by
+// different agents whose patterns overlap (with at least one exclusive;
+// agentmail.ReservationsConflict, which reads an absolute spelling inside
+// the project as the project-relative path it names) contest the same
 // resource; the reservation reserved strictly LATER is modeled as
 // waiting on every earlier holder in that conflict group. A pair whose
 // timestamps tie carries no usable ordering, so it contributes no edge —
@@ -32,12 +34,12 @@ import (
 // opposite creation order — A grabbed X first and now overlaps B's Y,
 // while B grabbed Y first and now overlaps A's X — which DetectDeadlocks
 // reports as the cycle A -> B -> A.
-func WaitEdgesFromReservations(reservations []agentmail.FileReservation, now time.Time) []WaitEdge {
-	conflicts := detectReservationConflictsAt(reservations, now)
+func WaitEdgesFromReservations(reservations []agentmail.FileReservation, projectKey string, now time.Time) []WaitEdge {
+	conflicts := detectProjectReservationConflicts(reservations, projectKey, now)
 	waiters := make(map[string]string, len(conflicts))
 	for i := range conflicts {
 		c := &conflicts[i]
-		// detectReservationConflictsAt labels the contested resource in
+		// detectProjectReservationConflicts labels the contested resource in
 		// Pattern; EdgesFromConflicts reads FilePath. Bridge the two so
 		// cycle diagnostics name the contested pattern.
 		if c.FilePath == "" {
@@ -121,7 +123,7 @@ func (c *SessionCoordinator) populateDeadlockAlerts(ctx context.Context, digest 
 		return
 	}
 	now := time.Now()
-	edges := WaitEdgesFromReservations(reservations, now)
+	edges := WaitEdgesFromReservations(reservations, c.projectKey, now)
 	report := DetectDeadlocks(edges, DetectDeadlockOptions{
 		Now: func() time.Time { return now },
 		Sources: []SourceStatus{{

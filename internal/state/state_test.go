@@ -3100,12 +3100,15 @@ func TestRuntimeInboxMigrationKeepsUnattributedMailOutOfProjectReads(t *testing.
 		VALUES ('BlueLake', 19, 'legacy subject', datetime('now', '+1 hour'))`); err != nil {
 		t.Fatal(err)
 	}
-	ddl, err := ReadMigration("033_project_inboxes.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.DB().Exec(ddl); err != nil {
-		t.Fatal(err)
+	// Then the later migrations of this table, which the store's readers need.
+	for _, file := range []string{"033_project_inboxes.sql", "037_runtime_coordination_unread_lower_bound.sql"} {
+		ddl, err := ReadMigration(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.DB().Exec(ddl); err != nil {
+			t.Fatal(err)
+		}
 	}
 	project := t.TempDir()
 	for _, scope := range []string{"", project} {
@@ -3127,5 +3130,106 @@ func TestRuntimeInboxMigrationKeepsUnattributedMailOutOfProjectReads(t *testing.
 	var legacy string
 	if err := store.DB().QueryRow(`SELECT last_message_subject FROM runtime_coordination WHERE project_dir = ''`).Scan(&legacy); err != nil || legacy != "legacy subject" {
 		t.Fatalf("legacy row changed: %q, %v", legacy, err)
+	}
+}
+
+// bd-0p1kz: runtime_coordination records whether an inbox's unread count is a
+// lower bound (migration 037). A database last migrated before 037 keeps its
+// rows, which read as exact; migrating again changes nothing; a fresh schema
+// has the same column; and the mark round-trips through insert, update and
+// both readers on either.
+func TestRuntimeCoordinationUnreadLowerBoundMigration(t *testing.T) {
+	t.Parallel()
+	project := t.TempDir()
+	key := CanonicalAttentionProject(project)
+	now := time.Now().UTC().Truncate(time.Second)
+
+	legacy, err := Open(filepath.Join(t.TempDir(), "legacy.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = legacy.Close() })
+	if _, err := legacy.DB().Exec(`
+		CREATE TABLE _migrations (
+			version INTEGER PRIMARY KEY,
+			name TEXT NOT NULL,
+			applied_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+		)`); err != nil {
+		t.Fatal(err)
+	}
+	files, err := GetMigrationFiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range files {
+		if name >= "037_" {
+			continue
+		}
+		migration, err := ReadMigration(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := legacy.DB().Exec(migration); err != nil {
+			t.Fatalf("apply old migration %s: %v", name, err)
+		}
+		var version int
+		if n, _ := fmt.Sscanf(name, "%03d_", &version); n != 1 {
+			t.Fatalf("invalid migration name %q", name)
+		}
+		if _, err := legacy.DB().Exec("INSERT INTO _migrations (version, name) VALUES (?, ?)", version, name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// An inbox the projection stored before the column existed.
+	if _, err := legacy.DB().Exec(`INSERT INTO runtime_coordination
+		(project_dir, agent_name, unread_count, collected_at, stale_after)
+		VALUES (?, 'BlueLake', 7, ?, ?)`, key, now, now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2 {
+		if err := legacy.Migrate(); err != nil {
+			t.Fatalf("migrate existing database (pass %d): %v", i+1, err)
+		}
+	}
+	var applied int
+	if err := legacy.DB().QueryRow("SELECT COUNT(*) FROM _migrations").Scan(&applied); err != nil || applied != len(files) {
+		t.Fatalf("applied migrations = %d, %v; want %d", applied, err, len(files))
+	}
+	old, err := legacy.GetRuntimeCoordination(project, "BlueLake")
+	if err != nil || old == nil || old.UnreadCount != 7 || old.UnreadLowerBound {
+		t.Fatalf("pre-037 inbox after migration: %+v, %v; want 7 unread, exact", old, err)
+	}
+	if rows, err := legacy.ListFreshRuntimeCoordination(project, ""); err != nil || len(rows) != 1 || rows[0].UnreadCount != 7 || rows[0].UnreadLowerBound {
+		t.Fatalf("pre-037 inbox listed after migration: %+v, %v; want 7 unread, exact", rows, err)
+	}
+
+	fresh := testFreshMemoryStore(t)
+	for name, store := range map[string]*Store{"migrated": legacy, "fresh": fresh} {
+		var colType, dflt string
+		var notNull int
+		if err := store.DB().QueryRow(`
+			SELECT type, "notnull", COALESCE(dflt_value, '')
+			FROM pragma_table_info('runtime_coordination') WHERE name = 'unread_lower_bound'`,
+		).Scan(&colType, &notNull, &dflt); err != nil || colType != "INTEGER" || notNull != 1 || dflt != "0" {
+			t.Fatalf("%s schema unread_lower_bound: type %q notnull %d default %q, %v; want INTEGER NOT NULL DEFAULT 0", name, colType, notNull, dflt, err)
+		}
+
+		for i, lowerBound := range []bool{true, false} {
+			collectedAt := now.Add(time.Duration(i+1) * time.Second)
+			if err := store.UpsertRuntimeCoordination(&RuntimeCoordination{
+				ProjectDir: project, AgentName: "BlueLake", UnreadCount: 25 + i, UnreadLowerBound: lowerBound,
+				CollectedAt: collectedAt, StaleAfter: collectedAt.Add(time.Hour),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			got, err := store.GetRuntimeCoordination(project, "BlueLake")
+			if err != nil || got == nil || got.UnreadCount != 25+i || got.UnreadLowerBound != lowerBound {
+				t.Fatalf("%s inbox after upsert %d: %+v, %v; want %d unread, lower bound %v", name, i+1, got, err, 25+i, lowerBound)
+			}
+			rows, err := store.ListFreshRuntimeCoordination(project, "")
+			if err != nil || len(rows) != 1 || rows[0].UnreadCount != 25+i || rows[0].UnreadLowerBound != lowerBound {
+				t.Fatalf("%s inboxes listed after upsert %d: %+v, %v; want %d unread, lower bound %v", name, i+1, rows, err, 25+i, lowerBound)
+			}
+		}
 	}
 }

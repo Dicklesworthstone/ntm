@@ -342,27 +342,28 @@ type SnapshotAgentMailStats struct {
 	Pane       string `json:"pane,omitempty"`
 	Unread     int    `json:"unread"`
 	PendingAck int    `json:"pending_ack"`
+	// AckUnknown counts read ack-required messages whose acknowledgement the
+	// server could not report (AgentMailMessageCounts.AckUnknown); PendingAck
+	// excludes them.
+	AckUnknown int `json:"ack_unknown,omitempty"`
 }
 
 // SnapshotCoordinationSummary is the compact projection-backed coordination
 // section surfaced by snapshot. It intentionally summarizes the normalized
 // runtime coordination model rather than duplicating full Agent Mail details.
-//
-// MailUnread sums runtime_coordination rows, which do not record whether the
-// mail sweep's unread count was a lower bound (adapters
-// MailSummary.UnreadLowerBound): that table has no column for it, and adding
-// one needs a schema migration. So this section cannot say whether
-// MailUnread is exact; --robot-status run live (summary
-// mail_unread_lower_bound) can.
 type SnapshotCoordinationSummary struct {
-	Available      bool   `json:"available"`
-	MailUnread     int    `json:"mail_unread"`
-	MailUrgent     int    `json:"mail_urgent"`
-	PendingAck     int    `json:"pending_ack"`
-	AgentsWithMail int    `json:"agents_with_mail,omitempty"`
-	HasHandoff     bool   `json:"has_handoff"`
-	HandoffSession string `json:"handoff_session,omitempty"`
-	HandoffStatus  string `json:"handoff_status,omitempty"`
+	Available  bool `json:"available"`
+	MailUnread int  `json:"mail_unread"`
+	// MailUnreadLowerBound: some row's unread count is a lower bound (the
+	// sweep could not read all of that inbox's unread mail), so MailUnread is
+	// one too. Rows stored before the flag had a column read as exact.
+	MailUnreadLowerBound bool   `json:"mail_unread_lower_bound,omitempty"`
+	MailUrgent           int    `json:"mail_urgent"`
+	PendingAck           int    `json:"pending_ack"`
+	AgentsWithMail       int    `json:"agents_with_mail,omitempty"`
+	HasHandoff           bool   `json:"has_handoff"`
+	HandoffSession       string `json:"handoff_session,omitempty"`
+	HandoffStatus        string `json:"handoff_status,omitempty"`
 }
 
 type SwarmSnapshot struct {
@@ -822,6 +823,7 @@ func buildSnapshotSummary(output *SnapshotOutput) StatusSummary {
 	}
 	if output.Coordination != nil {
 		summary.MailUnread = output.Coordination.MailUnread
+		summary.MailUnreadLowerBound = output.Coordination.MailUnreadLowerBound
 		summary.MailUrgent = output.Coordination.MailUrgent
 	} else if output.AgentMail != nil {
 		summary.MailUnread = output.AgentMail.TotalUnread
@@ -920,6 +922,7 @@ func snapshotCoordinationFromRuntime(rows []state.RuntimeCoordination, handoff *
 	}
 	for _, row := range rows {
 		summary.MailUnread += row.UnreadCount
+		summary.MailUnreadLowerBound = summary.MailUnreadLowerBound || row.UnreadLowerBound
 		summary.MailUrgent += row.UrgentCount
 		summary.PendingAck += row.PendingAckCount
 		if row.UnreadCount > 0 || row.UrgentCount > 0 || row.PendingAckCount > 0 {

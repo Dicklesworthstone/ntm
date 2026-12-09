@@ -5,6 +5,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/Dicklesworthstone/ntm/internal/agentmail"
 )
 
 const (
@@ -38,7 +40,10 @@ type ReservationRiskInput struct {
 
 // ReservationAdvisorOptions configures proof-mode reservation advice.
 type ReservationAdvisorOptions struct {
-	Now                     time.Time
+	Now time.Time
+	// ProjectKey is the project the reservations belong to, so an absolute
+	// pattern inside it compares as the project-relative path it names.
+	ProjectKey              string
 	AgentMailUnavailable    bool
 	AgentMailError          string
 	HolderLastActive        map[string]time.Time
@@ -212,7 +217,7 @@ func scoreReservation(r ReservationRiskInput, all []ReservationRiskInput, opts R
 		action = ReservationActionMessageHolder
 	}
 
-	overlaps := overlappingReservationCount(r, all)
+	overlaps := overlappingReservationCount(r, all, opts.ProjectKey)
 	if overlaps > 0 {
 		score += 25
 		confidence += 0.1
@@ -264,7 +269,11 @@ func reservationBreadthRisk(pattern string) (int, string) {
 	return 0, "narrow"
 }
 
-func overlappingReservationCount(target ReservationRiskInput, all []ReservationRiskInput) int {
+// overlappingReservationCount counts the other reservations that contend with
+// target under the semantics every reservation surface shares
+// (agentmail.ReservationsConflict), with patterns read in the project
+// projectKey.
+func overlappingReservationCount(target ReservationRiskInput, all []ReservationRiskInput, projectKey string) int {
 	count := 0
 	for _, other := range all {
 		if target.ID != 0 && other.ID == target.ID {
@@ -273,17 +282,17 @@ func overlappingReservationCount(target ReservationRiskInput, all []ReservationR
 		if target.ID == 0 && reservationTextEqual(target.PathPattern, other.PathPattern) && reservationTextEqual(target.AgentName, other.AgentName) {
 			continue
 		}
-		if reservationTextEqual(target.AgentName, other.AgentName) {
-			continue
-		}
-		if !target.Exclusive && !other.Exclusive {
-			continue
-		}
-		if patternsOverlap(target.PathPattern, other.PathPattern) {
+		if agentmail.ReservationsConflict(target.fileReservation(), other.fileReservation(), projectKey) {
 			count++
 		}
 	}
 	return count
+}
+
+// fileReservation is the reservation as agentmail.ReservationsConflict reads
+// it: holder, exclusivity and pattern.
+func (r ReservationRiskInput) fileReservation() agentmail.FileReservation {
+	return agentmail.FileReservation{ID: r.ID, PathPattern: r.PathPattern, AgentName: r.AgentName, Exclusive: r.Exclusive}
 }
 
 func riskLevel(score int) string {

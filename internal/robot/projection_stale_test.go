@@ -8,16 +8,19 @@ package robot
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/Dicklesworthstone/ntm/internal/agentmail"
 	"github.com/Dicklesworthstone/ntm/internal/config"
 	"github.com/Dicklesworthstone/ntm/internal/robot/adapters"
 	"github.com/Dicklesworthstone/ntm/internal/state"
@@ -509,6 +512,91 @@ func TestInboxProjectionSeparatesProjectsWithIdenticalRecipients(t *testing.T) {
 	if err != nil || other == nil || other.LastMessageSubject != "second project" || !other.CollectedAt.Equal(now.Add(time.Second)) {
 		t.Fatalf("second project's inbox after first was cleared: %+v, %v", other, err)
 	}
+}
+
+// bd-0p1kz: the mail sweep marks an inbox's unread count a lower bound when it
+// could not read all of that inbox's unread mail, but the runtime coordination
+// rows dropped the mark, so projection-backed --robot-status, the snapshot's
+// coordination section and its summary, and coordination inspect printed the
+// count as exact.
+func TestInboxProjectionCarriesUnreadLowerBound(t *testing.T) {
+	store := newProjectionTestStore(t)
+	project := t.TempDir()
+	now := time.Now().UTC().Truncate(time.Second)
+	cfg := config.Default()
+	cfg.Alerts.Enabled = false
+	stubRobotWork(t, func(context.Context, *state.Store, adapters.WorkCoordinationAdapterConfig, bool) (*adapters.WorkSection, error) {
+		return &adapters.WorkSection{Available: true, Summary: &adapters.WorkSummary{}}, nil
+	})
+	// Keep status on its projection path without contacting a running tmux server.
+	if err := store.UpsertRuntimeSession(&state.RuntimeSession{
+		Name: "active", ProjectPath: project, CollectedAt: now, StaleAfter: now.Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	unread := func(at time.Time, ids ...int) []agentmail.InboxMessage {
+		messages := make([]agentmail.InboxMessage, 0, len(ids))
+		for _, id := range ids {
+			messages = append(messages, agentmail.InboxMessage{ID: id, Subject: "work", CreatedTS: agentmail.FlexTime{Time: at}})
+		}
+		return messages
+	}
+	// The sweep's own normalization produces the stats the projection stores.
+	refresh := func(at time.Time, lowerBound map[string]bool) {
+		t.Helper()
+		section := adapters.NormalizeCoordination(adapters.CoordinationInputs{
+			ProjectDir: project,
+			InboxByAgent: map[string][]agentmail.InboxMessage{
+				"BlueLake": unread(at, 1, 2, 3),
+				"RedHill":  unread(at, 4),
+			},
+			UnreadLowerBound: lowerBound,
+			MailComplete:     true,
+			Now:              at,
+		})
+		if section.Mail == nil || section.Mail.UnreadLowerBound != lowerBound["BlueLake"] {
+			t.Fatalf("sweep mail summary %+v, want BlueLake's lower bound %v", section.Mail, lowerBound["BlueLake"])
+		}
+		if err := persistNormalizedProjection(store, &adapters.AggregatedSignals{CollectedAt: at, Coordination: section}, nil, time.Hour); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(stage string, blueLakeLowerBound bool) {
+		t.Helper()
+		status, err := buildProjectionBackedStatus(store, cfg, PaginationOptions{ProjectDir: project})
+		if err != nil || status.Summary.MailUnread != 4 || status.Summary.MailUnreadLowerBound != blueLakeLowerBound {
+			t.Fatalf("%s: projection-backed status summary %+v, %v; want mail_unread 4, lower bound %v", stage, status.Summary, err, blueLakeLowerBound)
+		}
+		snap, err := buildProjectionBackedSnapshot(store, cfg, PaginationOptions{ProjectDir: project}, nil, nil, project)
+		if err != nil || snap.Coordination == nil || snap.Coordination.MailUnread != 4 {
+			t.Fatalf("%s: snapshot coordination %+v, %v; want mail_unread 4", stage, snap, err)
+		}
+		raw, err := json.Marshal(snap.Coordination)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(raw), `"mail_unread_lower_bound":true`) != blueLakeLowerBound {
+			t.Fatalf("%s: snapshot coordination %s, want mail_unread_lower_bound set exactly when %v", stage, raw, blueLakeLowerBound)
+		}
+		if snap.Summary.MailUnread != 4 || snap.Summary.MailUnreadLowerBound != blueLakeLowerBound {
+			t.Fatalf("%s: snapshot summary %+v, want mail_unread 4, lower bound %v", stage, snap.Summary, blueLakeLowerBound)
+		}
+		for agent, want := range map[string]struct {
+			unread     int
+			lowerBound bool
+		}{"BlueLake": {3, blueLakeLowerBound}, "RedHill": {1, false}} {
+			inspect, err := GetInspectCoordination(InspectCoordinationOptions{AgentName: agent, ProjectDir: project, Store: store})
+			if err != nil || !inspect.Success || inspect.Detail.Mail.Unread != want.unread || inspect.Detail.Mail.UnreadLowerBound != want.lowerBound {
+				t.Fatalf("%s: inspect %s mail %+v, %v; want unread %d, lower bound %v", stage, agent, inspect.Detail.Mail, err, want.unread, want.lowerBound)
+			}
+		}
+	}
+
+	refresh(now, map[string]bool{"BlueLake": true})
+	check("lower-bound sweep", true)
+	// A later complete read replaces the mark along with the count.
+	refresh(now.Add(time.Second), nil)
+	check("exact sweep", false)
 }
 
 func TestDelayedTmuxCensusCannotResurrectRemovedPanes(t *testing.T) {

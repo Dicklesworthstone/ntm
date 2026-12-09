@@ -66,7 +66,7 @@ func TestLocksDeadlockReport_JSONEnvelopeNamesCycle(t *testing.T) {
 	t.Parallel()
 
 	now := locksDeadlockT1.Add(time.Minute)
-	report := locksDeadlockReport(locksTwoCycleFixture(), now)
+	report := locksDeadlockReport(locksTwoCycleFixture(), "", now)
 	if len(report.Cycles) != 1 {
 		t.Fatalf("expected one cycle, got %+v", report.Cycles)
 	}
@@ -96,7 +96,7 @@ func TestLocksDeadlockReport_AcyclicAndOmittedWhenUnchecked(t *testing.T) {
 	t.Parallel()
 
 	now := locksDeadlockT1.Add(time.Minute)
-	report := locksDeadlockReport(locksAcyclicFixture(), now)
+	report := locksDeadlockReport(locksAcyclicFixture(), "", now)
 	if len(report.Cycles) != 0 {
 		t.Fatalf("acyclic fixture must yield no cycles, got %+v", report.Cycles)
 	}
@@ -143,7 +143,7 @@ func captureLocksStdout(t *testing.T, fn func() error) string {
 
 func TestPrintLocksResult_CheckDeadlocksNamesCycle(t *testing.T) {
 	now := locksDeadlockT1.Add(time.Minute)
-	report := locksDeadlockReport(locksTwoCycleFixture(), now)
+	report := locksDeadlockReport(locksTwoCycleFixture(), "", now)
 	result := LocksResult{
 		Success:      true,
 		Session:      "sess",
@@ -164,7 +164,7 @@ func TestPrintLocksResult_CheckDeadlocksNamesCycle(t *testing.T) {
 
 func TestPrintLocksResult_CheckDeadlocksAcyclicAllClear(t *testing.T) {
 	now := locksDeadlockT1.Add(time.Minute)
-	report := locksDeadlockReport(locksAcyclicFixture(), now)
+	report := locksDeadlockReport(locksAcyclicFixture(), "", now)
 	result := LocksResult{
 		Success:      true,
 		Session:      "sess",
@@ -190,6 +190,13 @@ func TestPrintLocksResult_CheckDeadlocksAcyclicAllClear(t *testing.T) {
 // end-to-end through runLocks, returning the decoded robot envelope.
 func setupLocksDeadlockE2E(t *testing.T, reservations []agentmail.FileReservation) LocksResult {
 	t.Helper()
+	return runLocksDeadlockE2E(t, func(string) []agentmail.FileReservation { return reservations })
+}
+
+// runLocksDeadlockE2E is setupLocksDeadlockE2E with reservations built for
+// the session's project key.
+func runLocksDeadlockE2E(t *testing.T, build func(projectKey string) []agentmail.FileReservation) LocksResult {
+	t.Helper()
 	resetFlags()
 	isolateSessionAgentStorage(t)
 
@@ -203,7 +210,7 @@ func setupLocksDeadlockE2E(t *testing.T, reservations []agentmail.FileReservatio
 
 	stub := newMailStub(t, nil)
 	defer stub.Close()
-	stub.reservations = reservations
+	stub.reservations = build(projectKey)
 
 	oldCfg := cfg
 	cfg = &config.Config{ProjectsBase: projectsBase}
@@ -240,6 +247,26 @@ func TestRunLocks_CheckDeadlocksE2E_CycleNamed(t *testing.T) {
 	got := strings.Join(result.Deadlocks.Cycles[0].Participants, "->")
 	if got != "AgentA->AgentB" {
 		t.Fatalf("cycle does not name the deadlocked agents: %q", got)
+	}
+}
+
+// bd-wyyz2: `ntm locks list --check-deadlocks` derived its wait-for graph
+// with no project key, so reservations spelled absolute inside the project
+// were compared as written and a real cycle went unreported.
+func TestRunLocks_CheckDeadlocksE2E_AbsoluteSpellingsInsideTheProject(t *testing.T) {
+	result := runLocksDeadlockE2E(t, func(projectKey string) []agentmail.FileReservation {
+		return []agentmail.FileReservation{
+			locksDeadlockReservation(1, "AgentA", projectKey+"/src/a/**", locksDeadlockT0),
+			locksDeadlockReservation(2, "AgentB", "src/a/core.go", locksDeadlockT1),
+			locksDeadlockReservation(3, "AgentB", "docs/**", locksDeadlockT0),
+			locksDeadlockReservation(4, "AgentA", projectKey+"/docs/x.md", locksDeadlockT1),
+		}
+	})
+	if !result.Success || result.Deadlocks == nil {
+		t.Fatalf("expected a success envelope with a deadlocks report, got %+v", result)
+	}
+	if len(result.Deadlocks.Cycles) != 1 || strings.Join(result.Deadlocks.Cycles[0].Participants, "->") != "AgentA->AgentB" {
+		t.Fatalf("absolute spellings inside %s: cycles %+v, want AgentA->AgentB", result.ProjectKey, result.Deadlocks.Cycles)
 	}
 }
 

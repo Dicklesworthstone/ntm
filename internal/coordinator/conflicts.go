@@ -71,13 +71,6 @@ func (d *ConflictDetector) DetectConflicts(ctx context.Context) ([]Conflict, err
 	return conflicts, nil
 }
 
-// detectReservationConflictsAt is detectProjectReservationConflicts for a
-// caller with no project key (WaitEdgesFromReservations): absolute
-// reservation spellings inside the project are then compared as written.
-func detectReservationConflictsAt(reservations []agentmail.FileReservation, now time.Time) []Conflict {
-	return detectProjectReservationConflicts(reservations, "", now)
-}
-
 // detectProjectReservationConflicts groups the active reservations of the
 // project projectKey that contend (agentmail.ReservationsConflict, the
 // overlap semantics every reservation surface shares).

@@ -98,6 +98,36 @@ func TestBuildLocksAdviceResult_CombinesReservationAndWorktreeLogRows(t *testing
 	}
 }
 
+// bd-wyyz2: `ntm locks advise` gave the reservation advisor no project key,
+// so an absolute spelling inside the project and the project-relative
+// spelling of the same files were advised as disjoint.
+func TestBuildLocksAdviceResult_AbsoluteSpellingInsideTheProjectOverlaps(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 5, 8, 12, 0, 0, 0, time.UTC)
+	reservation := func(id int, pattern, agent string) agentmail.FileReservation {
+		return agentmail.FileReservation{ID: id, PathPattern: pattern, AgentName: agent, Exclusive: true,
+			CreatedTS: agentmail.FlexTime{Time: now.Add(-time.Minute)}, ExpiresTS: agentmail.FlexTime{Time: now.Add(time.Hour)}}
+	}
+	result, err := buildLocksAdviceResult(t.Context(), "proj", "", "/repo",
+		[]agentmail.FileReservation{reservation(1, "/repo/src/*.go", "BlueLake"), reservation(2, "src/main.go", "GreenHill")},
+		nil, nil, now, false, "")
+	if err != nil {
+		t.Fatalf("buildLocksAdviceResult() error = %v", err)
+	}
+	if len(result.Reservations.Recommendations) != 2 {
+		t.Fatalf("recommendations = %+v, want 2", result.Reservations.Recommendations)
+	}
+	for _, rec := range result.Reservations.Recommendations {
+		overlapping := false
+		for _, code := range rec.ReasonCodes {
+			overlapping = overlapping || locksTextEqual(code, "overlapping_reservation")
+		}
+		if !overlapping {
+			t.Errorf("reservation %d (%s): reasons %v, want overlapping_reservation", rec.ReservationID, rec.PathPattern, rec.ReasonCodes)
+		}
+	}
+}
+
 func TestBuildLocksAdviceResultRejectsCanceledContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
