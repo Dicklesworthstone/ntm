@@ -40,6 +40,12 @@ func TestBuildDispatchPacingDecisionUsesInjectedSignals(t *testing.T) {
 			},
 			// Injected so a loaded host cannot turn the stagger into a defer.
 			Pressure: pressure.RobotPressure{Overall: pressure.LevelNormal.String()},
+			// Injected so the builder never asks the host's tmux server about
+			// a session named "proj".
+			PaneHealth: []coordinator.DispatchPaneHealth{
+				{PaneIndex: 1, AgentType: "cc", Healthy: true},
+				{PaneIndex: 2, AgentType: "cod", Healthy: true},
+			},
 		},
 	}, "proj", []tmux.Pane{
 		{Index: 1, Type: tmux.AgentClaude},
@@ -48,6 +54,10 @@ func TestBuildDispatchPacingDecisionUsesInjectedSignals(t *testing.T) {
 
 	if got == nil {
 		t.Fatal("buildDispatchPacingDecision returned nil, want decision")
+	}
+	// Every input was injected, so nothing was read or reported missing.
+	if len(got.MissingSources) != 0 || got.UnhealthyCount != 0 {
+		t.Fatalf("injected signals were not used: missing=%v unhealthy=%d", got.MissingSources, got.UnhealthyCount)
 	}
 	if strings.Compare(got.Session, "proj") != 0 {
 		t.Fatalf("Session = %q, want proj", got.Session)
@@ -61,6 +71,34 @@ func TestBuildDispatchPacingDecisionUsesInjectedSignals(t *testing.T) {
 	if !sendPacingHasReason(got.ReasonCodes, coordinator.DispatchPacingReasonAckPending) ||
 		!sendPacingHasReason(got.ReasonCodes, coordinator.DispatchPacingReasonMixedAgents) {
 		t.Fatalf("ReasonCodes = %v, want pending ack and mixed agents", got.ReasonCodes)
+	}
+}
+
+// NTM has no time-to-first-ack collector, so send names ack latency as
+// unmeasured. That is not evidence that Agent Mail is down, and the decision
+// must not say so. The wire values are pinned literally: they are the robot
+// contract.
+func TestBuildDispatchPacingDecisionNamesUnmeasuredAckLatency(t *testing.T) {
+	t.Parallel()
+
+	got := buildDispatchPacingDecision(t.Context(), SendOptions{
+		DispatchPacingInput: &coordinator.DispatchPacingInput{
+			Pressure:   pressure.RobotPressure{Overall: pressure.LevelNormal.String()},
+			PaneHealth: []coordinator.DispatchPaneHealth{{PaneIndex: 1, AgentType: "cc", Healthy: true}},
+		},
+	}, "proj", []tmux.Pane{{Index: 1, Type: tmux.AgentClaude}})
+
+	if got == nil {
+		t.Fatal("buildDispatchPacingDecision returned nil, want decision")
+	}
+	if !slices.Equal(got.MissingSources, []string{"ack_latency"}) {
+		t.Fatalf("MissingSources = %v, want exactly [ack_latency]", got.MissingSources)
+	}
+	if !slices.Equal(got.ReasonCodes, []coordinator.DispatchPacingReasonCode{"dispatch.ack_latency.unmeasured"}) {
+		t.Fatalf("ReasonCodes = %v, want exactly [dispatch.ack_latency.unmeasured] (no dispatch.mail.missing)", got.ReasonCodes)
+	}
+	if got.Decision != coordinator.DispatchPacingSendNow || got.StaggerMS != 0 {
+		t.Fatalf("decision = %s (stagger %dms), want send_now: an unmeasured input is advisory", got.Decision, got.StaggerMS)
 	}
 }
 
@@ -98,11 +136,11 @@ func TestSendPaceDispatchReadsLivePressureAndPaneHealth(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(session) })
 
-	newAgentPane := func(title, command string) string {
+	newAgentPane := func(title, verb, target, command string) string {
 		t.Helper()
-		id, err := tmux.DefaultClient.Run("new-window", "-d", "-t", session, "-c", tmpDir, "-P", "-F", "#{pane_id}", command)
+		id, err := tmux.DefaultClient.Run(verb, "-d", "-t", target, "-c", tmpDir, "-P", "-F", "#{pane_id}", command)
 		if err != nil {
-			t.Fatalf("new-window %q: %v", command, err)
+			t.Fatalf("%s %q: %v", verb, command, err)
 		}
 		id = strings.TrimSpace(id)
 		if err := tmux.SetPaneTitle(id, session+title); err != nil {
@@ -110,11 +148,15 @@ func TestSendPaceDispatchReadsLivePressureAndPaneHealth(t *testing.T) {
 		}
 		return id
 	}
-	live := newAgentPane("__cc_1", "cat")
-	dead := newAgentPane("__cod_1", "sleep 1")
-	if _, err := tmux.DefaultClient.Run("set-option", "-p", "-t", dead, "remain-on-exit", "on"); err != nil {
+	live := newAgentPane("__cc_1", "new-window", session, "cat")
+	// remain-on-exit is on the window before the dead pane is split into it.
+	// Set afterwards, the command can exit and tmux remove the pane first; an
+	// instantly exiting command makes any regression of that order fail
+	// every run instead of only on a loaded host.
+	if err := tmux.DefaultClient.RunSilent("set-option", "-w", "-t", tmux.SessionOptionTarget(session), "remain-on-exit", "on"); err != nil {
 		t.Fatalf("remain-on-exit: %v", err)
 	}
+	dead := newAgentPane("__cod_1", "split-window", tmux.SessionOptionTarget(session), "exit 0")
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		out, err := tmux.DefaultClient.Run("display-message", "-p", "-t", dead, "#{pane_dead}")
@@ -172,9 +214,12 @@ func TestSendPaceDispatchReadsLivePressureAndPaneHealth(t *testing.T) {
 		if got.Decision != coordinator.DispatchPacingStagger || got.StaggerMS < coordinator.DefaultDispatchPacingThresholds().PressureStaggerMS {
 			t.Fatalf("decision = %s (stagger %dms), want pressure stagger", got.Decision, got.StaggerMS)
 		}
-		if strings.Join(got.MissingSources, ",") != dispatchPacingSourceAgentMail ||
-			!sendPacingHasReason(got.ReasonCodes, coordinator.DispatchPacingReasonMailMissing) {
-			t.Fatalf("ack evidence must be reported missing, not zero: missing=%v reasons=%v", got.MissingSources, got.ReasonCodes)
+		// Ack latency is unmeasured (reported, not read as zero); Agent Mail
+		// was never consulted, so it is not reported missing.
+		if strings.Join(got.MissingSources, ",") != "ack_latency" ||
+			!sendPacingHasReason(got.ReasonCodes, "dispatch.ack_latency.unmeasured") ||
+			sendPacingHasReason(got.ReasonCodes, coordinator.DispatchPacingReasonMailMissing) {
+			t.Fatalf("ack latency must be reported unmeasured, not as zero or as an Agent Mail outage: missing=%v reasons=%v", got.MissingSources, got.ReasonCodes)
 		}
 	})
 

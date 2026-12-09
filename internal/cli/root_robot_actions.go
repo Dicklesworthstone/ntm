@@ -1216,9 +1216,33 @@ func dispatchRobotActionsAndParity(cmd *cobra.Command, robotDryRunEffective bool
 			failRobotCommand(err, robot.ErrCodeInvalidFlag, "Use a duration or supported timestamp", "robot-diff")
 			return true
 		}
+		// A missing session is SESSION_NOT_FOUND, as GetDiff reports it; checked
+		// before resolving its project, which would otherwise fail first with a
+		// generic project-root error.
+		if exists, existsErr := tmux.SessionExistsContext(cmd.Context(), session); existsErr != nil {
+			failRobotCommand(existsErr, robot.ErrCodeInternalError, "Check that tmux is running and reachable", "robot-diff")
+			return true
+		} else if !exists {
+			failRobotCommand(fmt.Errorf("session '%s' not found", session), robot.ErrCodeSessionNotFound, "Use 'ntm list' to see available sessions", "robot-diff")
+			return true
+		}
+		// The session's project, not the caller's working directory: its git
+		// state and its Agent Mail reservations are what the panes changed.
+		projectDir, err := resolveExplicitProjectDirForSessionContext(cmd.Context(), session)
+		if err != nil {
+			code := robot.ErrCodeInternalError
+			hint := "Ensure the target session has one authoritative project directory"
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				code = robot.ErrCodeTimeout
+				hint = "Retry after the cancellation or timeout condition clears"
+			}
+			failRobotCommand(err, code, hint, "robot-diff")
+			return true
+		}
 		opts := robot.DiffOptions{
-			Session: session,
-			Since:   since,
+			Session:    session,
+			Since:      since,
+			ProjectDir: projectDir,
 		}
 		if err := robot.PrintDiff(opts); err != nil {
 			recordRobotProcessExit(err)

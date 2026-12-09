@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -264,6 +265,20 @@ func TestConflictDetector_ScoreConflict(t *testing.T) {
 			wantReason:     ReasonConcurrentActivity,
 		},
 		{
+			name:           "single modifier, held by the session's own identity",
+			modifiers:      []string{"%1"},
+			holders:        []string{"SessionLock"},
+			wantConfidence: 0.3,
+			wantReason:     ReasonConcurrentActivity,
+		},
+		{
+			name:           "multiple modifiers, held by the session's own identity",
+			modifiers:      []string{"%0", "%1"},
+			holders:        []string{"SessionLock"},
+			wantConfidence: 0.9,
+			wantReason:     ReasonConcurrentActivity,
+		},
+		{
 			name:           "no modifier, multiple holders",
 			modifiers:      nil,
 			holders:        []string{"AgentA", "AgentB"},
@@ -288,8 +303,12 @@ func TestConflictDetector_ScoreConflict(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			// Pane %2 is registered in Agent Mail as AgentB.
-			cd := NewConflictDetector(&ConflictDetectorConfig{PaneAgents: map[string]string{"%2": "AgentB"}})
+			// Pane %2 is registered in Agent Mail as AgentB; the session
+			// itself (`ntm lock <session>`) as SessionLock.
+			cd := NewConflictDetector(&ConflictDetectorConfig{
+				PaneAgents:   map[string]string{"%2": "AgentB"},
+				SessionAgent: "SessionLock",
+			})
 			conflict := &DetectedConflict{
 				LikelyModifiers:    tt.modifiers,
 				ReservationHolders: tt.holders,
@@ -355,7 +374,8 @@ func TestConflictDetector_FindLikelyModifiers(t *testing.T) {
 
 func TestConflictDetector_FindReservationHolders(t *testing.T) {
 
-	cd := NewConflictDetector(nil)
+	const project = "/work/repo"
+	cd := NewConflictDetector(&ConflictDetectorConfig{RepoPath: project, ProjectKey: project})
 	now := time.Now()
 
 	ftNow := agentmail.FlexTime{Time: now}
@@ -363,42 +383,80 @@ func TestConflictDetector_FindReservationHolders(t *testing.T) {
 		{
 			PathPattern: "internal/**",
 			AgentName:   "AgentA",
+			Exclusive:   true,
 			ExpiresTS:   agentmail.FlexTime{Time: now.Add(1 * time.Hour)},
 		},
 		{
 			PathPattern: "*.go",
 			AgentName:   "AgentB",
+			Exclusive:   true,
 			ExpiresTS:   agentmail.FlexTime{Time: now.Add(1 * time.Hour)},
 		},
 		{
 			PathPattern: "cmd/**",
 			AgentName:   "AgentC",
+			Exclusive:   true,
 			ExpiresTS:   agentmail.FlexTime{Time: now.Add(-1 * time.Hour)}, // expired
 		},
 		{
 			PathPattern: "docs/**",
 			AgentName:   "AgentD",
+			Exclusive:   true,
 			ExpiresTS:   agentmail.FlexTime{Time: now.Add(1 * time.Hour)},
 			ReleasedTS:  &ftNow, // released
+		},
+		{
+			PathPattern: "**",
+			AgentName:   "Observer",
+			Exclusive:   false, // shared: observe-only, never a holder
+			ExpiresTS:   agentmail.FlexTime{Time: now.Add(1 * time.Hour)},
+		},
+		{
+			PathPattern: "/work/repo/web/app.ts", // absolute inside the project
+			AgentName:   "AgentE",
+			Exclusive:   true,
+			ExpiresTS:   agentmail.FlexTime{Time: now.Add(1 * time.Hour)},
+		},
+		{
+			PathPattern: "./scripts/build.sh",
+			AgentName:   "AgentF",
+			Exclusive:   true,
+			ExpiresTS:   agentmail.FlexTime{Time: now.Add(1 * time.Hour)},
+		},
+		{
+			PathPattern: "lib/ap?.rs",
+			AgentName:   "AgentG",
+			Exclusive:   true,
+			ExpiresTS:   agentmail.FlexTime{Time: now.Add(1 * time.Hour)},
+		},
+		{
+			PathPattern: "/elsewhere/repo/notes.txt", // another project's path
+			AgentName:   "AgentH",
+			Exclusive:   true,
+			ExpiresTS:   agentmail.FlexTime{Time: now.Add(1 * time.Hour)},
 		},
 	}
 
 	tests := []struct {
-		filePath  string
-		wantCount int
+		filePath string
+		want     []string
 	}{
-		{"internal/robot/file.go", 2}, // matches internal/** and *.go
-		{"main.go", 1},                // matches *.go only
-		{"cmd/app/main.go", 1},        // would match cmd/** but expired
-		{"docs/readme.md", 0},         // would match docs/** but released
-		{"external/lib.c", 0},         // no matches
+		{"internal/robot/file.go", []string{"AgentA", "AgentB"}}, // internal/** and *.go
+		{"main.go", []string{"AgentB"}},                          // *.go only
+		{"cmd/app/main.go", []string{"AgentB"}},                  // cmd/** expired
+		{"docs/readme.md", nil},                                  // docs/** released
+		{"external/lib.c", nil},                                  // only the shared ** hold
+		{"web/app.ts", []string{"AgentE"}},
+		{"scripts/build.sh", []string{"AgentF"}},
+		{"lib/app.rs", []string{"AgentG"}},
+		{"notes.txt", nil},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.filePath, func(t *testing.T) {
 			holders := cd.findReservationHolders(tt.filePath, reservations)
-			if len(holders) != tt.wantCount {
-				t.Errorf("found %d holders, want %d: %v", len(holders), tt.wantCount, holders)
+			if !slices.Equal(holders, tt.want) {
+				t.Errorf("holders = %v, want %v", holders, tt.want)
 			}
 		})
 	}
@@ -475,8 +533,15 @@ func TestGetDiffReportsReservationViolationFromAgentMail(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var holderMu sync.Mutex
-	holder := ""
+	// The one active reservation the server reports; each subtest sets it.
+	var rowMu sync.Mutex
+	var row map[string]any
+	reserve := func(agentName, pattern string, exclusive bool) {
+		rowMu.Lock()
+		defer rowMu.Unlock()
+		row = map[string]any{"id": 11, "agent": agentName, "path_pattern": pattern, "exclusive": exclusive,
+			"reason": "bd-proof", "created_ts": "2026-01-01T00:00:00Z", "expires_ts": "2099-01-01T00:00:00Z"}
+	}
 	var reservationReads atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
@@ -497,10 +562,10 @@ func TestGetDiffReportsReservationViolationFromAgentMail(t *testing.T) {
 			text = fmt.Sprintf(`{"id":7,"slug":"diff-proof","human_key":%q}`, repo)
 		case req.Method == "resources/read" && strings.HasPrefix(uri, "resource://file_reservations/"+url.PathEscape(repo)+"?"):
 			reservationReads.Add(1)
-			holderMu.Lock()
-			agentName := holder
-			holderMu.Unlock()
-			text = fmt.Sprintf(`[{"id":11,"agent":%q,"path_pattern":"src/app.go","exclusive":true,"reason":"bd-proof","created_ts":"2026-01-01T00:00:00Z","expires_ts":"2099-01-01T00:00:00Z"}]`, agentName)
+			rowMu.Lock()
+			rows, _ := json.Marshal([]map[string]any{row})
+			rowMu.Unlock()
+			text = string(rows)
 		default:
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(agentmail.JSONRPCResponse{JSONRPC: "2.0", ID: req.ID,
@@ -524,11 +589,11 @@ func TestGetDiffReportsReservationViolationFromAgentMail(t *testing.T) {
 		t.Fatalf("GetPanes = %+v, %v; want one pane", panes, err)
 	}
 
-	diff := func(t *testing.T, reservedBy string) (*DiffConflict, *DiffOutput) {
+	// diffReserved runs GetDiff with src/app.go reserved as given and returns
+	// the conflict reported for it (nil when none).
+	diffReserved := func(t *testing.T, agentName, pattern string, exclusive bool) (*DiffConflict, *DiffOutput) {
 		t.Helper()
-		holderMu.Lock()
-		holder = reservedBy
-		holderMu.Unlock()
+		reserve(agentName, pattern, exclusive)
 		out, err := GetDiff(DiffOptions{Session: session, Since: 15 * time.Minute, ProjectDir: repo})
 		if err != nil || out == nil || !out.Success {
 			t.Fatalf("GetDiff = %+v, %v", out, err)
@@ -540,18 +605,62 @@ func TestGetDiffReportsReservationViolationFromAgentMail(t *testing.T) {
 		}
 		return nil, out
 	}
+	diff := func(t *testing.T, reservedBy string) (*DiffConflict, *DiffOutput) {
+		t.Helper()
+		return diffReserved(t, reservedBy, "src/app.go", true)
+	}
+	// requireReservationsJudged fails unless the run read the reservations and
+	// did not skip the check, so an absent violation is a verdict rather than
+	// a read that never happened.
+	requireReservationsJudged := func(t *testing.T, readsBefore int32, out *DiffOutput) {
+		t.Helper()
+		if reservationReads.Load() == readsBefore {
+			t.Fatal("robot-diff never read Agent Mail reservations")
+		}
+		if out.AgentHints != nil && strings.Contains(strings.Join(out.AgentHints.ConflictWarnings, "\n"), "Reservation check skipped") {
+			t.Fatalf("reservation check was skipped: %v", out.AgentHints.ConflictWarnings)
+		}
+	}
+	requireViolation := func(t *testing.T, conflict *DiffConflict, out *DiffOutput, holderName string) {
+		t.Helper()
+		if conflict == nil || conflict.Reason != string(ReasonReservationViolation) || conflict.Confidence < 0.85 {
+			t.Fatalf("src/app.go conflict = %+v, want reservation_violation; files=%+v hints=%+v", conflict, out.Files, out.AgentHints)
+		}
+		if out.AgentHints == nil || !strings.Contains(strings.Join(out.AgentHints.ConflictWarnings, "\n"), "reserved by "+holderName) {
+			t.Fatalf("warnings must name the holder %s: %+v", holderName, out.AgentHints)
+		}
+	}
 
 	t.Run("reserved by an agent outside the session", func(t *testing.T) {
 		before := reservationReads.Load()
 		conflict, out := diff(t, "OtherAgent")
-		if reservationReads.Load() == before {
-			t.Fatal("robot-diff never read Agent Mail reservations")
-		}
-		if conflict == nil || conflict.Reason != string(ReasonReservationViolation) || conflict.Confidence < 0.85 {
-			t.Fatalf("src/app.go conflict = %+v, want reservation_violation; files=%+v", conflict, out.Files)
-		}
-		if out.AgentHints == nil || !strings.Contains(strings.Join(out.AgentHints.ConflictWarnings, "\n"), "reserved by OtherAgent") {
-			t.Fatalf("warnings must name the holder: %+v", out.AgentHints)
+		requireReservationsJudged(t, before, out)
+		requireViolation(t, conflict, out, "OtherAgent")
+	})
+
+	// git reports src/app.go; agents also reserve it absolute, ./-prefixed or
+	// as a ?/[ glob, which `ntm locks` and the pre-commit guard both honour.
+	for _, spelling := range []struct{ name, pattern string }{
+		{"absolute in the project", repo + "/src/app.go"},
+		{"dot-slash prefixed", "./src/app.go"},
+		{"question glob", "src/ap?.go"},
+		{"bracket glob", "src/[a]pp.go"},
+	} {
+		t.Run("reservation spelled "+spelling.name, func(t *testing.T) {
+			before := reservationReads.Load()
+			conflict, out := diffReserved(t, "OtherAgent", spelling.pattern, true)
+			requireReservationsJudged(t, before, out)
+			requireViolation(t, conflict, out, "OtherAgent")
+		})
+	}
+
+	// A shared hold is observe-only, as in `ntm locks check` and the guard.
+	t.Run("shared reservation by an agent outside the session", func(t *testing.T) {
+		before := reservationReads.Load()
+		conflict, out := diffReserved(t, "OtherAgent", "src/app.go", false)
+		requireReservationsJudged(t, before, out)
+		if conflict != nil && conflict.Reason == string(ReasonReservationViolation) {
+			t.Fatalf("a shared reservation was reported as violated: %+v (warnings %v)", conflict, out.AgentHints)
 		}
 	})
 
@@ -564,9 +673,7 @@ func TestGetDiffReportsReservationViolationFromAgentMail(t *testing.T) {
 		if err := os.Symlink(repo, alias); err != nil {
 			t.Fatal(err)
 		}
-		holderMu.Lock()
-		holder = "OtherAgent"
-		holderMu.Unlock()
+		reserve("OtherAgent", "src/app.go", true)
 		out, err := GetDiff(DiffOptions{Session: session, Since: 15 * time.Minute, ProjectDir: alias})
 		if err != nil || out == nil || !out.Success {
 			t.Fatalf("GetDiff = %+v, %v", out, err)
@@ -587,10 +694,46 @@ func TestGetDiffReportsReservationViolationFromAgentMail(t *testing.T) {
 		if err := agentmail.SaveSessionAgentRegistry(registry); err != nil {
 			t.Fatalf("SaveSessionAgentRegistry: %v", err)
 		}
+		before := reservationReads.Load()
 		conflict, out := diff(t, "HolderAgent")
+		requireReservationsJudged(t, before, out)
 		if conflict != nil && conflict.Reason == string(ReasonReservationViolation) {
 			t.Fatalf("the holder's own pane was reported as violating its reservation: %+v (warnings %v)", conflict, out.AgentHints)
 		}
+	})
+
+	// `ntm lock <session> <paths>` reserves under the session's own identity
+	// (agent.json), not under any pane's. One recorded for another project
+	// holds nothing here and must not hide a violation.
+	t.Run("session identity recorded for another project", func(t *testing.T) {
+		other, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := agentmail.SaveSessionAgent(session, other, &agentmail.SessionAgentInfo{AgentName: "ForeignLock", ProjectKey: other}); err != nil {
+			t.Fatalf("SaveSessionAgent: %v", err)
+		}
+		before := reservationReads.Load()
+		conflict, out := diff(t, "ForeignLock")
+		requireReservationsJudged(t, before, out)
+		requireViolation(t, conflict, out, "ForeignLock")
+	})
+
+	t.Run("reserved by the session's own ntm lock identity", func(t *testing.T) {
+		if err := agentmail.SaveSessionAgent(session, repo, &agentmail.SessionAgentInfo{AgentName: "SessionLock", ProjectKey: repo}); err != nil {
+			t.Fatalf("SaveSessionAgent: %v", err)
+		}
+		before := reservationReads.Load()
+		conflict, out := diff(t, "SessionLock")
+		requireReservationsJudged(t, before, out)
+		if conflict != nil && conflict.Reason == string(ReasonReservationViolation) {
+			t.Fatalf("the session's own lock was reported as violated by its pane: %+v (warnings %v)", conflict, out.AgentHints)
+		}
+		// The session identity covers its own panes only, not other holders.
+		before = reservationReads.Load()
+		conflict, out = diff(t, "OtherAgent")
+		requireReservationsJudged(t, before, out)
+		requireViolation(t, conflict, out, "OtherAgent")
 	})
 
 	t.Run("Agent Mail unreachable is reported, not silent", func(t *testing.T) {

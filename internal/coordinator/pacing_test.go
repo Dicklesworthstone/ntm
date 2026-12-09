@@ -99,6 +99,29 @@ func TestEvaluateDispatchPacingMissingMailDataStaysAdvisory(t *testing.T) {
 	}
 }
 
+// An unmeasured ack latency is its own advisory reason. It neither claims an
+// Agent Mail outage nor lets the decision read as healthy; a real Agent Mail
+// gap still reports as dispatch.mail.missing.
+func TestEvaluateDispatchPacingUnmeasuredAckLatencyIsNotMissingMail(t *testing.T) {
+	t.Parallel()
+	in := healthyDispatchPacingInput()
+	in.MissingSources = []string{"ack_latency"}
+
+	got := EvaluateDispatchPacing(in)
+
+	requirePacingDecision(t, got, DispatchPacingSendNow)
+	if len(got.ReasonCodes) != 1 || got.ReasonCodes[0] != "dispatch.ack_latency.unmeasured" {
+		t.Fatalf("ReasonCodes = %v, want exactly [dispatch.ack_latency.unmeasured]", got.ReasonCodes)
+	}
+
+	in.MissingSources = []string{"ack_latency", "agent_mail"}
+	got = EvaluateDispatchPacing(in)
+	if !containsPacingReason(got.ReasonCodes, DispatchPacingReasonMailMissing) ||
+		containsPacingReason(got.ReasonCodes, "dispatch.ack_latency.unmeasured") {
+		t.Fatalf("ReasonCodes = %v, want the Agent Mail gap reported once as mail missing", got.ReasonCodes)
+	}
+}
+
 func TestEvaluateDispatchPacingLargeFanoutSplitsBatch(t *testing.T) {
 	t.Parallel()
 	in := healthyDispatchPacingInput()

@@ -1,6 +1,7 @@
 package coordinator
 
 import (
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -30,6 +31,7 @@ const (
 	DispatchPacingReasonHealthy        DispatchPacingReasonCode = "dispatch.healthy"
 	DispatchPacingReasonAckLatencyHigh DispatchPacingReasonCode = "dispatch.ack_latency.high_p95"
 	DispatchPacingReasonAckPending     DispatchPacingReasonCode = "dispatch.ack.pending"
+	DispatchPacingReasonAckUnmeasured  DispatchPacingReasonCode = "dispatch.ack_latency.unmeasured"
 	DispatchPacingReasonMailMissing    DispatchPacingReasonCode = "dispatch.mail.missing"
 	DispatchPacingReasonPressureHigh   DispatchPacingReasonCode = "dispatch.pressure.high"
 	DispatchPacingReasonPressureCrit   DispatchPacingReasonCode = "dispatch.pressure.critical"
@@ -37,6 +39,12 @@ const (
 	DispatchPacingReasonMixedAgents    DispatchPacingReasonCode = "dispatch.agent_type.mixed"
 	DispatchPacingReasonLargeFanout    DispatchPacingReasonCode = "dispatch.fanout.large"
 )
+
+// DispatchPacingSourceAckLatency names the time-to-first-ack input in
+// DispatchPacingInput.MissingSources when the caller did not measure it. It
+// yields DispatchPacingReasonAckUnmeasured, not dispatch.mail.missing: an
+// unmeasured latency says nothing about whether Agent Mail is reachable.
+const DispatchPacingSourceAckLatency = "ack_latency"
 
 // DispatchPacingThresholds controls the advisory policy. Zero values are filled
 // from DefaultDispatchPacingThresholds.
@@ -140,6 +148,8 @@ func EvaluateDispatchPacing(in DispatchPacingInput) DispatchPacingDecision {
 	reasons := make([]DispatchPacingReasonCode, 0, 6)
 	if ack.Missing || dispatchHasMissingMail(in.MissingSources, in.SLO.Warnings) {
 		reasons = append(reasons, DispatchPacingReasonMailMissing)
+	} else if slices.Contains(in.MissingSources, DispatchPacingSourceAckLatency) {
+		reasons = append(reasons, DispatchPacingReasonAckUnmeasured)
 	}
 	if ack.Count > 0 && ackP95 > thresholds.AckP95Seconds {
 		reasons = append(reasons, DispatchPacingReasonAckLatencyHigh)

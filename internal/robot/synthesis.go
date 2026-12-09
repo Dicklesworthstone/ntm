@@ -13,6 +13,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -108,6 +109,9 @@ type ConflictDetector struct {
 	// it. Reservations name agents, activity windows name panes; without
 	// this a modifier could never be recognised as the reservation holder.
 	paneAgents map[string]string
+	// sessionAgent is the session-level Agent Mail identity. `ntm lock
+	// <session>` reserves under it on behalf of every pane of the session.
+	sessionAgent string
 
 	mu sync.RWMutex
 }
@@ -119,6 +123,9 @@ type ConflictDetectorConfig struct {
 	AMClient   *agentmail.Client
 	// PaneAgents maps pane IDs to their Agent Mail agent names.
 	PaneAgents map[string]string
+	// SessionAgent is the session's own Agent Mail identity, whose
+	// reservations cover every pane of the session.
+	SessionAgent string
 }
 
 // ReservationReadError reports that conflict detection ran without Agent
@@ -148,6 +155,7 @@ func NewConflictDetector(cfg *ConflictDetectorConfig) *ConflictDetector {
 		amClient:        cfg.AMClient,
 		projectKey:      cfg.ProjectKey,
 		paneAgents:      cfg.PaneAgents,
+		sessionAgent:    cfg.SessionAgent,
 	}
 }
 
@@ -318,12 +326,17 @@ func (cd *ConflictDetector) analyzeFileConflict(file GitFileStatus, reservations
 	return conflict
 }
 
-// findReservationHolders returns agents with reservations matching the file path.
+// findReservationHolders returns agents with exclusive reservations covering
+// the file path. Shared reservations are observe-only: like `ntm locks check`
+// and the pre-commit guard, they neither authorize nor forbid a change.
 func (cd *ConflictDetector) findReservationHolders(filePath string, reservations []agentmail.FileReservation) []string {
 	var holders []string
 	seen := make(map[string]bool)
 
 	for _, r := range reservations {
+		if !r.Exclusive {
+			continue
+		}
 		// Skip released reservations
 		if r.ReleasedTS != nil {
 			continue
@@ -333,7 +346,9 @@ func (cd *ConflictDetector) findReservationHolders(filePath string, reservations
 			continue
 		}
 
-		if matchesPattern(filePath, r.PathPattern) && !seen[r.AgentName] {
+		// git reports project-relative paths; a reservation may be written
+		// absolute, "./"-prefixed or as a ?/[ glob.
+		if agentmail.ReservationCoversPath(r.PathPattern, filePath, cd.projectKey) && !seen[r.AgentName] {
 			holders = append(holders, r.AgentName)
 			seen[r.AgentName] = true
 		}
@@ -493,7 +508,10 @@ func (cd *ConflictDetector) modifierAgents(modifiers []string) []string {
 
 // scoreConflict calculates the conflict confidence score.
 func (cd *ConflictDetector) scoreConflict(conflict *DetectedConflict, modifierCount, holderCount int) {
-	modifierHolds := containsAny(cd.modifierAgents(conflict.LikelyModifiers), conflict.ReservationHolders)
+	// Every likely modifier is a pane of this session, so a reservation held
+	// by the session's own identity covers whichever of them changed the file.
+	modifierHolds := containsAny(cd.modifierAgents(conflict.LikelyModifiers), conflict.ReservationHolders) ||
+		(modifierCount > 0 && cd.sessionAgent != "" && slices.Contains(conflict.ReservationHolders, cd.sessionAgent))
 
 	// Base confidence based on situation
 	switch {

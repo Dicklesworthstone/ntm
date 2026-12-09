@@ -6434,6 +6434,7 @@ func TestRobotProcessErrorContract(t *testing.T) {
 		{name: "robot send rejects route strategy modifier", args: []string{"--robot-send=proj", "--msg=work", "--strategy=least-loaded"}, errorCode: robot.ErrCodeInvalidFlag, expectedExit: 1, expectedCommand: "robot-send", expectedHint: "--robot-route=SESSION"},
 		{name: "robot send rejects last-agent modifier", args: []string{"--robot-send=proj", "--msg=work", "--last-agent=%1"}, errorCode: robot.ErrCodeInvalidFlag, expectedExit: 1, expectedCommand: "robot-send", expectedHint: "--robot-route=SESSION"},
 		{name: "missing session", args: []string{"--robot-agent-names=ntm-robot-contract-missing-session"}, errorCode: robot.ErrCodeSessionNotFound, expectedExit: 1},
+		{name: "missing diff session", args: []string{"--robot-diff=ntm-robot-contract-missing-session"}, errorCode: robot.ErrCodeSessionNotFound, expectedExit: 1, expectedCommand: "robot-diff"},
 		{name: "unknown docs topic", args: []string{"--robot-docs=not-a-topic"}, errorCode: robot.ErrCodeInvalidFlag, expectedExit: 1},
 		{name: "unknown docs topic forces json from toon", args: []string{"--robot-docs=not-a-topic", "--robot-format=toon"}, errorCode: robot.ErrCodeInvalidFlag, expectedExit: 1},
 		{name: "unknown schema type", args: []string{"--robot-schema=not-a-schema"}, errorCode: robot.ErrCodeInvalidFlag, expectedExit: 1},

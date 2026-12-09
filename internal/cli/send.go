@@ -2814,10 +2814,10 @@ func buildSendDryRunEntries(panes []tmux.Pane, prompt string, source string, top
 const (
 	dispatchPacingSourcePressure   = "pressure"
 	dispatchPacingSourcePaneHealth = "pane_health"
-	// No production code computes time-to-first-ack from Agent Mail (swarmslo
-	// keeps only the summary types), so the SLO input is always reported
-	// missing instead of as zero ack latency.
-	dispatchPacingSourceAgentMail = "agent_mail"
+	// No production code computes time-to-first-ack (swarmslo keeps only the
+	// summary types), so ack latency is always reported unmeasured instead of
+	// as zero latency. That is NTM's gap, not an Agent Mail outage.
+	dispatchPacingSourceAckLatency = coordinator.DispatchPacingSourceAckLatency
 )
 
 // dispatchPacingPressureProviders are the host-pressure probes read for
@@ -2870,8 +2870,7 @@ func buildDispatchPacingDecision(ctx context.Context, opts SendOptions, session 
 		}
 	}
 	if input.SLO.GeneratedAt.IsZero() && input.SLO.TimeToFirstAck == (swarmslo.Distribution{}) {
-		input.SLO.TimeToFirstAck.Missing = true
-		input.MissingSources = append(input.MissingSources, dispatchPacingSourceAgentMail)
+		input.MissingSources = append(input.MissingSources, dispatchPacingSourceAckLatency)
 	}
 
 	decision := coordinator.EvaluateDispatchPacing(input)

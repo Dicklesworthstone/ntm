@@ -1060,6 +1060,7 @@ func GetDiff(opts DiffOptions) (*DiffOutput, error) {
 		detectorCfg.ProjectKey = projectKey
 		detectorCfg.AMClient = agentmail.NewClient(agentmail.WithProjectKey(projectKey))
 		detectorCfg.PaneAgents = diffPaneAgentNames(opts.Session, projectKey, panes)
+		detectorCfg.SessionAgent = diffSessionAgentName(opts.Session, projectKey)
 	}
 	detector := NewConflictDetector(detectorCfg)
 
@@ -1126,7 +1127,7 @@ func GetDiff(opts DiffOptions) (*DiffOutput, error) {
 			Confidence:      c.Confidence,
 		})
 		if c.Reason == ReasonReservationViolation {
-			analysisIssues = append(analysisIssues, fmt.Sprintf("%s changed while reserved by %s; no pane in this session is registered as that agent",
+			analysisIssues = append(analysisIssues, fmt.Sprintf("%s changed while reserved by %s; neither this session nor any of its panes is registered as that agent",
 				c.Path, strings.Join(c.ReservationHolders, ", ")))
 		}
 	}
@@ -1186,6 +1187,17 @@ func diffPaneAgentNames(session, projectKey string, panes []tmux.Pane) map[strin
 		}
 	}
 	return names
+}
+
+// diffSessionAgentName returns the session-level Agent Mail identity recorded
+// for projectKey, the one `ntm lock <session>` reserves under. An identity
+// recorded for another project holds nothing in this one and is ignored.
+func diffSessionAgentName(session, projectKey string) string {
+	info, err := agentmail.LoadSessionAgent(session, projectKey)
+	if err != nil || info == nil {
+		return ""
+	}
+	return strings.TrimSpace(info.AgentName)
 }
 
 // PrintDiff handles the --robot-diff command.
