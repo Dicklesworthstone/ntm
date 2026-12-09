@@ -112,6 +112,12 @@ const (
 	ReasonQuiescenceTrackerUnknown  ReasonCode = "quiescence.tracker_unknown"
 	ReasonQuiescenceDirtyWorktree   ReasonCode = "quiescence.dirty_worktree"
 	ReasonQuiescenceReviewSaturated ReasonCode = "quiescence.review_saturated"
+	// The worktree or the inbox could not be read (or read in full), so
+	// whether it is dirty, or holds urgent or unacknowledged mail, is
+	// unknown. Distinct from dirty_worktree, urgent_mail and
+	// pending_ack_mail, which report an observation.
+	ReasonQuiescenceWorktreeUnknown ReasonCode = "quiescence.worktree_unknown"
+	ReasonQuiescenceMailUnknown     ReasonCode = "quiescence.mail_unknown"
 
 	// provider_degraded
 	ReasonProviderRateLimited ReasonCode = "provider.rate_limited"
@@ -246,6 +252,8 @@ var allReasonCodes = []ReasonCode{
 	ReasonQuiescenceTrackerUnknown,
 	ReasonQuiescenceDirtyWorktree,
 	ReasonQuiescenceReviewSaturated,
+	ReasonQuiescenceWorktreeUnknown,
+	ReasonQuiescenceMailUnknown,
 
 	ReasonProviderRateLimited,
 	ReasonProviderTimeout,

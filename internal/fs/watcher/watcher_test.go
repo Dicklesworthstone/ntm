@@ -2,12 +2,16 @@ package watcher
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
+	"io/fs"
 	"log"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -469,7 +473,7 @@ func TestWatcherClose_WaitsForPollingLoopExit(t *testing.T) {
 	}()
 
 	originalSnapshotEntries := w.snapshotEntries
-	w.snapshotEntries = func(root string, recursive bool, isIgnored func(string) bool) (map[string]fileMeta, error) {
+	w.snapshotEntries = func(root string, recursive bool, isIgnored func(string) bool) (map[string]fileMeta, map[string]error, error) {
 		select {
 		case started <- struct{}{}:
 		default:
@@ -1049,4 +1053,328 @@ func TestNewWithoutErrorHandlerWarnsAboutUnreadableSubdirectory(t *testing.T) {
 	if !strings.Contains(out, "level=WARN") || !strings.Contains(out, locked) {
 		t.Fatalf("unreadable %s was skipped without a warning; slog output: %q", locked, out)
 	}
+}
+
+// watchErrorLog collects the errors a Watcher reports and the events it
+// delivers; both arrive from watcher goroutines.
+type watchErrorLog struct {
+	mu     sync.Mutex
+	errs   []string
+	events []Event
+}
+
+func (l *watchErrorLog) onError(err error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.errs = append(l.errs, err.Error())
+}
+
+func (l *watchErrorLog) onEvents(events []Event) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.events = append(l.events, events...)
+}
+
+func (l *watchErrorLog) errors() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string(nil), l.errs...)
+}
+
+func (l *watchErrorLog) delivered() []Event {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]Event(nil), l.events...)
+}
+
+// sawEvent waits up to a second for an event on path with type typ.
+func (l *watchErrorLog) sawEvent(path string, typ EventType) bool {
+	deadline := time.Now().Add(time.Second)
+	for {
+		l.mu.Lock()
+		for _, ev := range l.events {
+			if ev.Path == path && ev.Type&typ != 0 {
+				l.mu.Unlock()
+				return true
+			}
+		}
+		l.mu.Unlock()
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// requireOneErrorNaming fails unless exactly one error was reported and it
+// names path.
+func requireOneErrorNaming(t *testing.T, errs []string, path, when string) {
+	t.Helper()
+	if len(errs) != 1 || !strings.Contains(errs[0], path) {
+		t.Fatalf("%s: want exactly one error naming %s, got %d: %q", when, path, len(errs), errs)
+	}
+}
+
+// In poll mode (used when fsnotify is unavailable) every watched directory
+// is also scanned as a root, so one unreadable folder failed the scans of
+// all its ancestors on every tick: `ntm watch --json` emitted a watch_error
+// per ancestor per poll, forever, and a file created directly in the watched
+// root was never delivered because the root's whole scan failed. The folder
+// must be reported once and skipped, and the rest of the tree still watched.
+func TestPollReportsUnreadableSubdirOnceAndKeepsWatchingTheRest(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory permissions")
+	}
+	root := t.TempDir()
+	locked := filepath.Join(root, "a", "b")
+	inside := filepath.Join(locked, "inside.go")
+	if err := os.MkdirAll(locked, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(inside, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var rec watchErrorLog
+	// The hour-long interval keeps the poll goroutine idle; the test runs
+	// each scan itself so it can count reports per scan.
+	w, err := New(rec.onEvents, WithPolling(true), WithRecursive(true),
+		WithPollInterval(time.Hour), WithDebounceDuration(5*time.Millisecond), WithErrorHandler(rec.onError))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer w.Close()
+	if err := w.Add(root); err != nil {
+		t.Fatalf("Add(%s): %v", root, err)
+	}
+	if got := rec.errors(); len(got) != 0 {
+		t.Fatalf("premise: readable tree reported errors %q", got)
+	}
+
+	if err := os.Chmod(locked, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
+	for range 5 {
+		w.pollOnce()
+	}
+	requireOneErrorNaming(t, rec.errors(), locked, "five polls with a/b unreadable")
+
+	created := filepath.Join(root, "after.go")
+	if err := os.WriteFile(created, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	w.pollOnce()
+	if !rec.sawEvent(created, Create) {
+		t.Fatalf("file created in the watched root while a/b is unreadable was not delivered (events %+v)", rec.delivered())
+	}
+	// The file under the unreadable folder is unseen, not removed.
+	if rec.sawEvent(inside, Remove) {
+		t.Fatalf("%s was reported removed while its folder was only unreadable", inside)
+	}
+
+	// Readable again: nothing to report. Unreadable again: reported again.
+	if err := os.Chmod(locked, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	w.pollOnce()
+	requireOneErrorNaming(t, rec.errors(), locked, "a/b readable again")
+	if err := os.Chmod(locked, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	w.pollOnce()
+	w.pollOnce()
+	if got := rec.errors(); len(got) != 2 || !strings.Contains(got[1], locked) {
+		t.Fatalf("a/b unreadable again: want the error reported a second time, got %q", got)
+	}
+}
+
+// Adding a tree in poll mode failed outright when any folder in it was
+// unreadable, though fsnotify mode skips that folder and watches the rest.
+func TestPollAddSkipsUnreadableSubdir(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory permissions")
+	}
+	root := t.TempDir()
+	locked := filepath.Join(root, "locked")
+	if err := os.Mkdir(locked, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(locked, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o700) })
+
+	var rec watchErrorLog
+	w, err := New(rec.onEvents, WithPolling(true), WithRecursive(true),
+		WithPollInterval(time.Hour), WithDebounceDuration(5*time.Millisecond), WithErrorHandler(rec.onError))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer w.Close()
+	if err := w.Add(root); err != nil {
+		t.Fatalf("Add(%s) with an unreadable subfolder: %v", root, err)
+	}
+	requireOneErrorNaming(t, rec.errors(), locked, "Add")
+
+	// The first poll meets the same folder; it was already reported.
+	created := filepath.Join(root, "new.go")
+	if err := os.WriteFile(created, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	w.pollOnce()
+	requireOneErrorNaming(t, rec.errors(), locked, "first poll after Add")
+	if !rec.sawEvent(created, Create) {
+		t.Fatalf("file created in the watched root was not delivered (events %+v)", rec.delivered())
+	}
+}
+
+// fsnotify mode reported one unreadable folder twice: once when the watch on
+// it failed and again when the walk could not list it.
+func TestRecursiveAddReportsUnreadableDirOnce(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory permissions")
+	}
+	root := t.TempDir()
+	locked := filepath.Join(root, "locked")
+	open := filepath.Join(root, "open")
+	for _, dir := range []string{locked, open} {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(locked, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o700) })
+
+	var rec watchErrorLog
+	w, err := New(rec.onEvents, WithRecursive(true), WithErrorHandler(rec.onError))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer w.Close()
+	if w.pollMode {
+		t.Skip("fsnotify unavailable here; poll mode is covered by TestPollAddSkipsUnreadableSubdir")
+	}
+	if err := w.Add(root); err != nil {
+		t.Fatalf("Add(%s): %v", root, err)
+	}
+	requireOneErrorNaming(t, rec.errors(), locked, "Add")
+	watched := false
+	for _, p := range w.WatchedPaths() {
+		watched = watched || p == open
+	}
+	if !watched {
+		t.Fatalf("readable sibling %s is not watched (watched %v)", open, w.WatchedPaths())
+	}
+}
+
+// On macOS, kqueue fails the watch on a directory when any one entry in it
+// cannot be opened: here a symlink loop (ELOOP). That failure says nothing
+// about the readable folders below, yet the walk stopped descending after
+// any failed watch, so this whole tree went unwatched. On Linux the watch on
+// root succeeds and the test only checks the folders are watched.
+func TestRecursiveAddWatchesBelowADirWhoseWatchFailedForAnEntry(t *testing.T) {
+	root := t.TempDir()
+	sub := filepath.Join(root, "sub")
+	deeper := filepath.Join(sub, "deeper")
+	if err := os.MkdirAll(deeper, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("loop", filepath.Join(root, "loop")); err != nil {
+		t.Fatal(err)
+	}
+
+	var rec watchErrorLog
+	w, err := New(rec.onEvents, WithRecursive(true), WithErrorHandler(rec.onError))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer w.Close()
+	if w.pollMode {
+		t.Skip("fsnotify unavailable here; the skip-on-failed-watch rule is fsnotify-only")
+	}
+	if err := w.Add(root); err != nil {
+		t.Fatalf("Add(%s): %v", root, err)
+	}
+	watched := make(map[string]bool)
+	for _, p := range w.WatchedPaths() {
+		watched[p] = true
+	}
+	for _, dir := range []string{sub, deeper} {
+		if !watched[dir] {
+			t.Fatalf("readable %s is not watched (watched %v, errors %q)", dir, w.WatchedPaths(), rec.errors())
+		}
+	}
+	// A failed watch on root must still be reported, not swallowed.
+	if !watched[root] {
+		requireOneErrorNaming(t, rec.errors(), root, "Add with root's watch failing")
+	}
+}
+
+// Only a failure that also dooms the subdirectories stops the walk: no read
+// access, or an exhausted watch or descriptor limit. The errors arrive
+// wrapped, as fsnotify returns them.
+func TestAddErrorCoversSubtree(t *testing.T) {
+	wrap := func(errno syscall.Errno) error {
+		return fmt.Errorf("%q: %w", "/x/entry", &fs.PathError{Op: "open", Path: "/x/entry", Err: errno})
+	}
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"permission denied", wrap(syscall.EACCES), true},
+		{"operation not permitted", wrap(syscall.EPERM), true},
+		{"inotify watch limit", syscall.ENOSPC, true},
+		{"process descriptor limit", wrap(syscall.EMFILE), true},
+		{"system descriptor limit", wrap(syscall.ENFILE), true},
+		{"symlink loop in an entry", wrap(syscall.ELOOP), false},
+		{"entry vanished mid-listing", wrap(syscall.ENOENT), false},
+		{"other", errors.New("boom"), false},
+	}
+	for _, tc := range cases {
+		if got := addErrorCoversSubtree(tc.err); got != tc.want {
+			t.Errorf("%s (%v): addErrorCoversSubtree = %v, want %v", tc.name, tc.err, got, tc.want)
+		}
+	}
+}
+
+// In recursive poll mode a folder that is readable but not searchable (r--)
+// is met by several roots: the scans of root and of a list a/b but cannot
+// stat it, and the scan of a/b as its own root cannot stat it either. Each
+// gave different error text, and the roots were scanned in map order, so
+// the error kept for a/b changed from poll to poll and was reported again
+// each time it changed.
+func TestPollReportsANonSearchableDirOnceAcrossRoots(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory permissions")
+	}
+	root := t.TempDir()
+	a := filepath.Join(root, "a")
+	b := filepath.Join(a, "b")
+	if err := os.MkdirAll(b, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var rec watchErrorLog
+	w, err := New(rec.onEvents, WithPolling(true), WithRecursive(true),
+		WithPollInterval(time.Hour), WithDebounceDuration(5*time.Millisecond), WithErrorHandler(rec.onError))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer w.Close()
+	if err := w.Add(root); err != nil {
+		t.Fatalf("Add(%s): %v", root, err)
+	}
+	if err := os.Chmod(a, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(a, 0o755) })
+
+	for range 40 {
+		w.pollOnce()
+	}
+	requireOneErrorNaming(t, rec.errors(), b, "40 polls with a readable but not searchable")
 }

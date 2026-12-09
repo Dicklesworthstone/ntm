@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	pathpkg "path"
 	"sort"
 	"strings"
 	"time"
@@ -363,6 +364,12 @@ func (c *Client) FetchInbox(ctx context.Context, opts FetchInboxOptions) ([]Inbo
 	if opts.UrgentOnly {
 		args["urgent_only"] = true
 	}
+	if opts.UnreadOnly {
+		args["unread_only"] = true
+	}
+	if opts.AckOverdueOnly {
+		args["ack_overdue_only"] = true
+	}
 	if opts.SinceTS != nil {
 		args["since_ts"] = opts.SinceTS.Format("2006-01-02T15:04:05Z07:00")
 	}
@@ -375,6 +382,16 @@ func (c *Client) FetchInbox(ctx context.Context, opts FetchInboxOptions) ([]Inbo
 
 	c.attachRegistrationToken(args)
 	result, err := c.callTool(ctx, "fetch_inbox", args)
+	for _, filter := range []string{"unread_only", "ack_overdue_only"} {
+		if _, sent := args[filter]; sent && err != nil && toolArgumentUnsupported(err, filter) {
+			// A server without the read-state filters answers the
+			// unfiltered page, a superset; see FetchInboxOptions.
+			delete(args, "unread_only")
+			delete(args, "ack_overdue_only")
+			result, err = c.callTool(ctx, "fetch_inbox", args)
+			break
+		}
+	}
 	if err != nil && toolArgumentUnsupported(err, "mark_read") {
 		// The Python server rejects the Rust peek option. Its inbox resource
 		// preserves read state and leaves notification signals in place.
@@ -1459,6 +1476,42 @@ func reservationPatternsOverlap(a, b string) bool {
 
 func matchesReservationPattern(path, pattern string) bool {
 	return reservationpath.Matches(pattern, path)
+}
+
+// ReservationCoversPath reports whether a reservation pattern covers a file
+// of the project projectKey. Agents write reservations, and tools such as git
+// report files, in several spellings of one path: project-relative,
+// "./"-prefixed, with redundant separators, or absolute inside the project.
+// Both sides are reduced to their cleaned project-relative form and compared
+// with the matcher the pre-commit guard uses; a pattern naming the project
+// root covers every file in it. Whitespace is kept, as in the guard.
+func ReservationCoversPath(pattern, file, projectKey string) bool {
+	pattern = projectRelativeReservationPath(pattern, projectKey)
+	file = projectRelativeReservationPath(file, projectKey)
+	if pattern == "." {
+		return file != "" && !pathpkg.IsAbs(file) && file != ".." && !strings.HasPrefix(file, "../")
+	}
+	return matchesReservationPattern(file, pattern)
+}
+
+// projectRelativeReservationPath cleans a reservation pattern or file path
+// and maps an absolute one inside projectKey to its project-relative form.
+func projectRelativeReservationPath(value, projectKey string) string {
+	if value == "" {
+		return ""
+	}
+	value = pathpkg.Clean(value)
+	if projectKey == "" || !pathpkg.IsAbs(value) {
+		return value
+	}
+	root := pathpkg.Clean(projectKey)
+	if value == root {
+		return "."
+	}
+	if rest, ok := strings.CutPrefix(value, root+"/"); ok {
+		return rest
+	}
+	return value
 }
 
 // GetReservation retrieves a specific file reservation by ID.

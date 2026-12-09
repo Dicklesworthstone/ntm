@@ -98,6 +98,44 @@ func TestStagedReservationOwnershipAndUnknownExpiry(t *testing.T) {
 	}
 }
 
+// ReservationCoversPath compares a git-style project-relative file with the
+// spellings agents reserve under: absolute inside the project, "./"-prefixed,
+// redundant separators, and the guard's ?/[ globs.
+func TestReservationCoversPathProjectSpellings(t *testing.T) {
+	t.Parallel()
+	const project = "/work/repo"
+	for _, tc := range []struct {
+		name, pattern, file string
+		want                bool
+	}{
+		{"relative exact", "src/app.go", "src/app.go", true},
+		{"absolute inside the project", "/work/repo/src/app.go", "src/app.go", true},
+		{"absolute file against relative pattern", "src/app.go", "/work/repo/src/app.go", true},
+		{"dot-slash prefix", "./src/app.go", "src/app.go", true},
+		{"redundant separators", "src//./app.go", "src/app.go", true},
+		{"question glob", "src/ap?.go", "src/app.go", true},
+		{"bracket glob", "src/[a]pp.go", "src/app.go", true},
+		{"absolute glob inside the project", "/work/repo/src/*.go", "src/app.go", true},
+		{"absolute directory inside the project", "/work/repo/src", "src/app.go", true},
+		{"project root covers everything", "/work/repo", "src/app.go", true},
+		{"dot covers everything", "./", "src/app.go", true},
+		{"absolute outside the project", "/other/repo/src/app.go", "src/app.go", false},
+		{"sibling with the project as a name prefix", "/work/repo2/src/app.go", "src/app.go", false},
+		{"different file", "src/ap?.go", "src/apps.go", false},
+		{"qualified star stays in one directory", "src/*.go", "src/nested/app.go", false},
+		{"whitespace still does not alias", "src/app.go", " src/app.go", false},
+		{"empty pattern", "", "src/app.go", false},
+	} {
+		if got := ReservationCoversPath(tc.pattern, tc.file, project); got != tc.want {
+			t.Errorf("%s: ReservationCoversPath(%q, %q, %q) = %v, want %v", tc.name, tc.pattern, tc.file, project, got, tc.want)
+		}
+	}
+	// Without a project key an absolute reservation cannot be placed.
+	if ReservationCoversPath("/work/repo/src/app.go", "src/app.go", "") {
+		t.Error("an absolute pattern matched a relative file with no project to anchor it")
+	}
+}
+
 // Exercise the real public APIs and legacy ListReservations transport, which
 // may omit expiry fields. No send, reserve, renew or release tool is installed
 // in this fixture, so any attempted mutation fails the test.

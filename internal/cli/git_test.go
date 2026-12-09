@@ -117,6 +117,52 @@ func TestRunGitPullWithoutUpstreamIsFailure(t *testing.T) {
 	}
 }
 
+// getGitInfo reported every git refusal as "not a git repository", so
+// commit-ready and queue-dry told an operator whose repository git refused
+// for dubious ownership (fixed with safe.directory) that it was not a
+// repository at all. Git's own reason must reach the error.
+func TestGetGitInfoKeepsGitsReasonForRefusing(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skipf("git not available: %v", err)
+	}
+
+	t.Run("not a repository", func(t *testing.T) {
+		_, err := getGitInfo(t.TempDir())
+		if err == nil || !strings.Contains(err.Error(), "not a git repository") {
+			t.Fatalf("getGitInfo(plain dir) error = %v, want git's not-a-repository reason", err)
+		}
+	})
+
+	t.Run("dubious ownership", func(t *testing.T) {
+		repo := initGitSyncTestRepo(t)
+		if _, err := getGitInfo(repo); err != nil {
+			t.Fatalf("premise: getGitInfo(%s) = %v, want a readable repository", repo, err)
+		}
+		// Keep a safe.directory in the user's or system config from
+		// overriding the refusal.
+		t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+		t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+		t.Setenv("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+		if out, err := exec.Command("git", "-C", repo, "status").CombinedOutput(); err == nil || !strings.Contains(string(out), "dubious ownership") {
+			t.Skipf("this git does not apply GIT_TEST_ASSUME_DIFFERENT_OWNER (err=%v): %s", err, out)
+		}
+		_, err := getGitInfo(repo)
+		if err == nil {
+			t.Fatal("getGitInfo on a repository git refuses = nil error")
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "dubious ownership") || !strings.Contains(msg, "safe.directory") {
+			t.Fatalf("getGitInfo error = %q, want git's dubious-ownership reason and its safe.directory fix", msg)
+		}
+		if strings.Contains(msg, "not a git repository") {
+			t.Fatalf("getGitInfo error = %q calls a refused repository not a repository", msg)
+		}
+		if strings.Contains(msg, "\n") {
+			t.Fatalf("getGitInfo error = %q, want one line for warnings and findings", msg)
+		}
+	})
+}
+
 func TestRunGitPullFetchFailureIsFailure(t *testing.T) {
 	result := runGitPull(context.Background(), filepath.Join(t.TempDir(), "missing-repository"), false)
 	if result.Success || result.AlreadyUpToDate {

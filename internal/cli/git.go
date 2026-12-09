@@ -626,11 +626,11 @@ func getGitInfoContext(ctx context.Context, dir string) (*GitInfo, error) {
 	}
 	// Check if it's a git repo
 	cmd := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "--git-dir")
-	if err := cmd.Run(); err != nil {
+	if _, err := cmd.Output(); err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		return nil, fmt.Errorf("not a git repository")
+		return nil, gitRefusalError(err)
 	}
 
 	info := &GitInfo{}
@@ -675,6 +675,20 @@ func getGitInfoContext(ctx context.Context, dir string) (*GitInfo, error) {
 	}
 
 	return info, nil
+}
+
+// gitRefusalError turns a failed git command into an error that keeps git's
+// own reason, on one line. Git refuses a directory for reasons that need
+// different fixes: "not a git repository", or "detected dubious ownership"
+// (fixed with safe.directory, which git's message spells out).
+func gitRefusalError(err error) error {
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		if reason := strings.Join(strings.Fields(string(exitErr.Stderr)), " "); reason != "" {
+			return fmt.Errorf("git: %s", reason)
+		}
+	}
+	return fmt.Errorf("git: %w", err)
 }
 
 func parseGitStatus(info *GitInfo, output string) {

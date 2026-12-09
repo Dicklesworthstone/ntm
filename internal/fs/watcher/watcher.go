@@ -4,11 +4,14 @@ package watcher
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
@@ -76,6 +79,12 @@ type Handler func(events []Event)
 // ErrorHandler is called when a watch error occurs: a directory that cannot be
 // read or watched (that part of the tree then goes unwatched), fsnotify being
 // unavailable, an event-queue overflow, or a failed poll scan.
+//
+// It runs on the goroutine that called Add, or on the Watcher's own event or
+// poll goroutine. It may call Add. It must not call Close synchronously when
+// it runs on the Watcher's goroutine: Close waits for that goroutine to exit,
+// so it would block forever. Call Close from another goroutine instead (for
+// example `go w.Close()`).
 type ErrorHandler func(err error)
 
 // logWatchError is the ErrorHandler a Watcher uses when the caller sets none,
@@ -102,12 +111,17 @@ type Watcher struct {
 	recursive    bool
 
 	// Poll mode fields (for environments where fsnotify is unavailable)
-	pollMode          bool
-	pollInterval      time.Duration
-	snapshots         map[string]fileMeta
-	closeCh           chan struct{}
-	forcePoll         bool
-	snapshotEntries   func(string, bool, func(string) bool) (map[string]fileMeta, error)
+	pollMode        bool
+	pollInterval    time.Duration
+	snapshots       map[string]fileMeta
+	closeCh         chan struct{}
+	forcePoll       bool
+	snapshotEntries func(string, bool, func(string) bool) (map[string]fileMeta, map[string]error, error)
+	// pollErrs holds, for each path a scan could not read, the error last
+	// reported for it (guarded by mu). Polling meets the same unreadable
+	// directory on every tick; this keeps it to one report until the error
+	// changes, or clears and later recurs.
+	pollErrs          map[string]string
 	wg                sync.WaitGroup
 	deliveryMu        sync.Mutex
 	deliveryCond      *sync.Cond
@@ -161,6 +175,7 @@ func New(handler Handler, opts ...Option) (*Watcher, error) {
 			w.pollInterval = DefaultPollInterval
 		}
 		w.snapshots = make(map[string]fileMeta)
+		w.pollErrs = make(map[string]string)
 		w.closeCh = make(chan struct{})
 		w.wg.Add(1)
 		go w.runPoll()
@@ -249,10 +264,16 @@ func (w *Watcher) Add(path string) error {
 	// For poll mode, generate the snapshot before acquiring the lock
 	// to minimize lock contention time.
 	var pollSnapshot map[string]fileMeta
+	var pollUnreadable map[string]error
 	if w.pollMode {
-		pollSnapshot, err = entriesForPath(absPath, info, w.recursive, w.isIgnored)
+		pollSnapshot, pollUnreadable, err = entriesForPath(absPath, info, w.recursive, w.isIgnored)
 		if err != nil {
 			return err
+		}
+		// A root that cannot be listed is not watchable; an unreadable
+		// directory below it is skipped and reported, as in fsnotify mode.
+		if rootErr := pollUnreadable[absPath]; rootErr != nil {
+			return rootErr
 		}
 	}
 
@@ -279,7 +300,9 @@ func (w *Watcher) Add(path string) error {
 		}
 		// Always add the root path
 		w.watchedPaths[absPath] = true
+		reports := w.notePollErrorsLocked(pollUnreadable, false)
 		w.mu.Unlock()
+		w.reportErrors(reports)
 		return nil
 	}
 
@@ -345,6 +368,9 @@ func (w *Watcher) addRecursive(root string) error {
 				if errHandler != nil {
 					errHandler(fmt.Errorf("watching %s: %w", path, err))
 				}
+				if addErrorCoversSubtree(err) {
+					return filepath.SkipDir
+				}
 				return nil
 			}
 			w.watchedPaths[path] = true
@@ -352,6 +378,25 @@ func (w *Watcher) addRecursive(root string) error {
 		}
 		return nil
 	})
+}
+
+// addErrorCoversSubtree reports whether a failed watch on a directory also
+// dooms everything below it, so the recursive walk should not descend:
+//   - no read access: watching a directory needs it, as listing does, so the
+//     walk would fail on the directory again and report it a second time;
+//   - an exhausted inotify watch limit (ENOSPC) or descriptor limit (EMFILE,
+//     ENFILE; kqueue holds one per watched entry): every directory below
+//     would fail the same way, one report each.
+//
+// Any other failure says nothing about the subdirectories. On macOS, kqueue
+// fails the watch on a directory when a single entry in it cannot be opened
+// (a symlink loop gives ELOOP; an entry deleted mid-listing gives ENOENT),
+// and the readable folders below must still be walked and watched.
+func addErrorCoversSubtree(err error) bool {
+	return errors.Is(err, fs.ErrPermission) ||
+		errors.Is(err, syscall.ENOSPC) ||
+		errors.Is(err, syscall.EMFILE) ||
+		errors.Is(err, syscall.ENFILE)
 }
 
 // Close stops the watcher and releases resources.
@@ -508,18 +553,33 @@ func (w *Watcher) pollOnce() {
 		w.mu.Unlock()
 		return
 	}
-	// Snapshot the roots we intend to scan
+	// Snapshot the roots we intend to scan, in a fixed order (see unreadable).
 	roots := make([]string, 0, len(w.watchedPaths))
 	for p := range w.watchedPaths {
 		roots = append(roots, p)
 	}
 	w.mu.Unlock()
+	sort.Strings(roots)
 
 	// Scan the filesystem (slow operation, done without lock)
 	currentSnapshot := make(map[string]fileMeta)
 	scannedRoots := make([]string, 0, len(roots))
+	// unreadable collects every path this scan could not read, from all
+	// roots. In recursive mode each directory is also a root, so one
+	// unreadable directory is met once per watched ancestor, and the scans
+	// may fail on it differently (a folder under a readable but not
+	// searchable parent fails "open" from the parent's scan and "stat" as
+	// its own root). The first error met is kept, with roots scanned in sorted
+	// order, so each poll records the same error and notePollErrorsLocked
+	// does not report it again as a change.
+	unreadable := make(map[string]error)
+	noteUnreadable := func(path string, err error) {
+		if _, seen := unreadable[path]; !seen {
+			unreadable[path] = err
+		}
+	}
 	for _, root := range roots {
-		entries, err := w.snapshotEntries(root, w.recursive, w.isIgnored)
+		entries, skipped, err := w.snapshotEntries(root, w.recursive, w.isIgnored)
 		if err != nil {
 			if os.IsNotExist(err) {
 				// Root itself was removed: treat it as scanned so previously
@@ -527,16 +587,30 @@ func (w *Watcher) pollOnce() {
 				scannedRoots = append(scannedRoots, root)
 				continue
 			}
-			if w.errorHandler != nil {
-				w.errorHandler(err)
-			}
+			noteUnreadable(root, err)
 			continue
 		}
 		scannedRoots = append(scannedRoots, root)
 		for p, meta := range entries {
 			currentSnapshot[p] = meta
 		}
+		for p, skipErr := range skipped {
+			noteUnreadable(p, skipErr)
+		}
 	}
+	unreadablePaths := make([]string, 0, len(unreadable))
+	for p := range unreadable {
+		unreadablePaths = append(unreadablePaths, p)
+	}
+
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return
+	}
+	reports := w.notePollErrorsLocked(unreadable, true)
+	w.mu.Unlock()
+	w.reportErrors(reports)
 
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -589,8 +663,9 @@ func (w *Watcher) pollOnce() {
 		}
 
 		// Check if this path belongs to one of the roots we successfully scanned
-		// (or whose root vanished). Failed scans must not trigger spurious Remove storms.
-		if isPathUnderRoots(path, scannedRoots) {
+		// (or whose root vanished). Failed scans must not trigger spurious Remove storms,
+		// and neither may a skipped unreadable subtree: its entries are unseen, not gone.
+		if isPathUnderRoots(path, scannedRoots) && !isPathUnderRoots(path, unreadablePaths) {
 			if Remove&w.eventFilter != 0 {
 				events = append(events, Event{Path: path, Type: Remove, IsDir: prev.IsDir})
 			}
@@ -605,6 +680,50 @@ func (w *Watcher) pollOnce() {
 	w.pendingEvents = append(w.pendingEvents, events...)
 
 	w.triggerPendingEvents()
+}
+
+// notePollErrorsLocked records the paths a poll-mode scan could not read and
+// returns the errors to report: those for a path with no error on record, or
+// with a different one. With clearStale (a full poll of every root), a
+// recorded path missing from errs was read cleanly, so it is forgotten and a
+// later failure there is reported again. Call with w.mu held, and report the
+// returned errors after releasing it.
+func (w *Watcher) notePollErrorsLocked(errs map[string]error, clearStale bool) []error {
+	if clearStale {
+		for path := range w.pollErrs {
+			if _, ok := errs[path]; !ok {
+				delete(w.pollErrs, path)
+			}
+		}
+	}
+	paths := make([]string, 0, len(errs))
+	for path := range errs {
+		paths = append(paths, path)
+	}
+	sort.Strings(paths)
+	var reports []error
+	for _, path := range paths {
+		err := fmt.Errorf("walking %s: %w", path, errs[path])
+		if w.pollErrs[path] == err.Error() {
+			continue
+		}
+		w.pollErrs[path] = err.Error()
+		reports = append(reports, err)
+	}
+	return reports
+}
+
+// reportErrors passes errs to the error handler. Call it without w.mu held,
+// so a handler that calls Add, or Close from the goroutine that called Add,
+// does not deadlock on w.mu. It does not make Close safe on the poll
+// goroutine: see ErrorHandler.
+func (w *Watcher) reportErrors(errs []error) {
+	if w.errorHandler == nil {
+		return
+	}
+	for _, err := range errs {
+		w.errorHandler(err)
+	}
 }
 
 func (w *Watcher) triggerPendingEvents() {
@@ -693,16 +812,23 @@ func isPathUnderRoots(path string, roots []string) bool {
 }
 
 // snapshotEntries returns the current metadata for the watched root (and children if recursive).
-func snapshotEntries(root string, recursive bool, isIgnored func(string) bool) (map[string]fileMeta, error) {
+func snapshotEntries(root string, recursive bool, isIgnored func(string) bool) (map[string]fileMeta, map[string]error, error) {
 	info, err := os.Stat(root)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	return entriesForPath(root, info, recursive, isIgnored)
 }
 
-func entriesForPath(root string, info os.FileInfo, recursive bool, isIgnored func(string) bool) (map[string]fileMeta, error) {
+// entriesForPath lists root and its children (all descendants when
+// recursive). A directory that cannot be listed, or an entry that cannot be
+// stat'ed, is left out and returned in unreadable with its error, and the
+// scan goes on, so one unreadable subtree does not hide the rest of root. An
+// unlistable directory itself stays in entries. The error result is for a
+// root that could not be scanned at all.
+func entriesForPath(root string, info os.FileInfo, recursive bool, isIgnored func(string) bool) (map[string]fileMeta, map[string]error, error) {
 	entries := make(map[string]fileMeta)
+	unreadable := make(map[string]error)
 
 	add := func(path string, fi os.FileInfo) {
 		entries[path] = fileMeta{
@@ -715,22 +841,29 @@ func entriesForPath(root string, info os.FileInfo, recursive bool, isIgnored fun
 
 	// Don't add if root itself is ignored (though unlikely if called explicitly)
 	if isIgnored != nil && isIgnored(root) {
-		return entries, nil
+		return entries, unreadable, nil
 	}
 
 	add(root, info)
 
 	if !info.IsDir() {
-		return entries, nil
+		return entries, unreadable, nil
 	}
 
 	if recursive {
 		err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
 			if err != nil {
-				if path != root && os.IsNotExist(err) {
+				// d is nil only when root itself could not be lstat'ed.
+				if d == nil || (path == root && os.IsNotExist(err)) {
+					return err
+				}
+				if os.IsNotExist(err) {
 					return nil
 				}
-				return err
+				// The directory at path could not be listed. It was added
+				// on its first visit; skip only what lies under it.
+				unreadable[path] = err
+				return filepath.SkipDir
 			}
 			if path == root {
 				return nil
@@ -743,24 +876,28 @@ func entriesForPath(root string, info os.FileInfo, recursive bool, isIgnored fun
 			}
 			fi, statErr := d.Info()
 			if statErr != nil {
-				if os.IsNotExist(statErr) {
-					return nil
+				if !os.IsNotExist(statErr) {
+					unreadable[path] = statErr
 				}
-				return statErr
+				return nil
 			}
 			add(path, fi)
 			return nil
 		})
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		return entries, nil
+		return entries, unreadable, nil
 	}
 
 	// Non-recursive: include immediate children
 	dirEntries, err := os.ReadDir(root)
 	if err != nil {
-		return nil, err
+		if os.IsNotExist(err) {
+			return nil, nil, err
+		}
+		// Keep whatever was read before the error.
+		unreadable[root] = err
 	}
 	for _, d := range dirEntries {
 		path := filepath.Join(root, d.Name())
@@ -769,12 +906,12 @@ func entriesForPath(root string, info os.FileInfo, recursive bool, isIgnored fun
 		}
 		fi, statErr := d.Info()
 		if statErr != nil {
-			if os.IsNotExist(statErr) {
-				continue
+			if !os.IsNotExist(statErr) {
+				unreadable[path] = statErr
 			}
-			return nil, statErr
+			continue
 		}
 		add(path, fi)
 	}
-	return entries, nil
+	return entries, unreadable, nil
 }

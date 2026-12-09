@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -163,6 +164,9 @@ func TestEvaluateQueueDryQuiescenceQueueDry(t *testing.T) {
 			Reservations: QueueDryReservations{
 				Available: true,
 			},
+			Git: CommitReadyGitEvidence{
+				Available: true,
+			},
 		},
 	}
 
@@ -225,6 +229,106 @@ func TestEvaluateQueueDryQuiescenceUnsafeReservationUnknown(t *testing.T) {
 	}
 	if !containsReasonCode(got.ReasonCodes, assurance.ReasonReservationUnknown) {
 		t.Fatalf("reason codes = %v, want reservation unknown marker", got.ReasonCodes)
+	}
+}
+
+// Git state, or a known agent's inbox, that could not be read reached the
+// evaluator as a measured zero (a clean worktree, no urgent mail), so a dry
+// queue reported safe_to_stand_down=true over what it never saw. Each case
+// starts from a fully read dry queue, which stands down, and removes one input.
+func TestEvaluateQueueDryQuiescenceRefusesUnreadGitAndMail(t *testing.T) {
+	t.Parallel()
+	readDry := func() QueueDryResponse {
+		return QueueDryResponse{
+			QueueDry: true,
+			Evidence: QueueDryEvidence{
+				CountsVerified: true,
+				Reservations:   QueueDryReservations{Available: true},
+				Git:            CommitReadyGitEvidence{Available: true},
+				Mail:           CommitReadyMailEvidence{Available: true, Agent: "TopazDeer", CheckedCount: commitReadyInboxLimit - 1},
+			},
+		}
+	}
+	if got := evaluateQueueDryQuiescence(readDry()); !got.SafeToStandDown || got.State != assurance.QuiescenceQueueDry {
+		t.Fatalf("control: fully read dry queue = %+v, want safe queue_dry", got)
+	}
+
+	// An unread input is reported as unknown, never as what reading it
+	// would have shown: those codes claim an observation.
+	observed := []assurance.ReasonCode{assurance.ReasonQuiescenceDirtyWorktree,
+		assurance.ReasonQuiescenceUrgentMail, assurance.ReasonQuiescencePendingAckMail}
+	cases := []struct {
+		name    string
+		edit    func(*QueueDryEvidence)
+		reasons []assurance.ReasonCode
+		marker  string
+	}{
+		{
+			name: "git unreadable",
+			edit: func(e *QueueDryEvidence) {
+				e.Git = CommitReadyGitEvidence{Available: false, Error: "not a git repository"}
+			},
+			reasons: []assurance.ReasonCode{assurance.ReasonQuiescenceWorktreeUnknown},
+			marker:  "git_unavailable",
+		},
+		{
+			name: "inbox unreadable for a known agent",
+			edit: func(e *QueueDryEvidence) {
+				e.Mail = CommitReadyMailEvidence{Available: false, Agent: "TopazDeer", Error: "fetch_inbox: agent not registered"}
+			},
+			reasons: []assurance.ReasonCode{assurance.ReasonQuiescenceMailUnknown},
+			marker:  "mail_unavailable",
+		},
+		{
+			name: "inbox fetch stopped at its limit",
+			edit: func(e *QueueDryEvidence) {
+				e.Mail.CheckedCount = commitReadyInboxLimit
+				e.Mail.Truncated = true
+				e.Mail.TruncatedFetches = []string{commitReadyFetchRecent}
+			},
+			reasons: []assurance.ReasonCode{assurance.ReasonQuiescenceMailUnknown},
+			marker:  "mail_truncated",
+		},
+		{
+			name: "git and reservations both unreadable",
+			edit: func(e *QueueDryEvidence) {
+				e.Git = CommitReadyGitEvidence{Available: false, Error: "not a git repository"}
+				e.Reservations = QueueDryReservations{Available: false, Error: "connection refused"}
+			},
+			reasons: []assurance.ReasonCode{assurance.ReasonReservationUnknown, assurance.ReasonQuiescenceWorktreeUnknown},
+			marker:  "reservations_unavailable,git_unavailable",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			report := readDry()
+			tc.edit(&report.Evidence)
+			got := evaluateQueueDryQuiescence(report)
+			if got.SafeToStandDown || got.State != assurance.QuiescenceUnsafeToStandDown {
+				t.Fatalf("quiescence = %+v, want unsafe_to_stand_down", got)
+			}
+			for _, reason := range tc.reasons {
+				if !containsReasonCode(got.ReasonCodes, reason) {
+					t.Fatalf("reason codes = %v, want %s", got.ReasonCodes, reason)
+				}
+			}
+			for _, reason := range observed {
+				if containsReasonCode(got.ReasonCodes, reason) {
+					t.Fatalf("reason codes = %v claim %s for an input that was not read", got.ReasonCodes, reason)
+				}
+			}
+			if got.Signal.Evidence != tc.marker {
+				t.Fatalf("signal evidence = %q, want %q naming the unread input", got.Signal.Evidence, tc.marker)
+			}
+		})
+	}
+
+	// Without an Agent Mail identity the inbox is not read at all; that gap
+	// is named in QuiescenceGaps and does not block stand-down.
+	report := readDry()
+	report.Evidence.Mail = CommitReadyMailEvidence{}
+	if got := evaluateQueueDryQuiescence(report); !got.SafeToStandDown {
+		t.Fatalf("no agent identity: quiescence = %+v, want safe", got)
 	}
 }
 
@@ -464,6 +568,8 @@ func TestQueueDryTriageTimeoutIsInteractive(t *testing.T) {
 }
 
 func TestCollectQueueDryReportWarnsWhenTriageUnavailable(t *testing.T) {
+	t.Setenv("AGENT_NAME", "")
+	stubQueueDryAgentMail(t, nil)
 	oldGetTriage := queueDryGetTriage
 	queueDryGetTriage = func(string) (*bv.TriageResponse, error) {
 		return nil, errors.New("bv timed out after 2s")
@@ -507,6 +613,10 @@ func TestCollectQueueDryReportWarnsWhenTriageUnavailable(t *testing.T) {
 // actionable_count includes in-progress beads. The counts are used (the
 // verdict stays on the conservative side) and the report names the gap.
 func TestCollectQueueDryReportNamesTheTriageCountGap(t *testing.T) {
+	// Without these the run read AGENT_NAME (set inside NTM panes) and made
+	// real reservation and inbox calls, so its evidence varied by host.
+	t.Setenv("AGENT_NAME", "")
+	stubQueueDryAgentMail(t, nil)
 	oldGetTriage := queueDryGetTriage
 	t.Cleanup(func() { queueDryGetTriage = oldGetTriage })
 	queueDryGetTriage = func(string) (*bv.TriageResponse, error) {
@@ -530,6 +640,285 @@ func TestCollectQueueDryReportNamesTheTriageCountGap(t *testing.T) {
 	if !named {
 		t.Fatalf("quiescence gaps = %q, want the bv actionable_count gap named", report.Evidence.QuiescenceGaps)
 	}
+}
+
+// stubQueueDryAgentMail replaces queue-dry's Agent Mail seams for one test:
+// reservations read as none held, and fetchInbox answers the urgent inbox
+// fetch. With a nil fetchInbox the test fails if the inbox is fetched at all.
+func stubQueueDryAgentMail(t *testing.T, fetchInbox func(agentmail.FetchInboxOptions) ([]agentmail.InboxMessage, error)) {
+	t.Helper()
+	oldNewClient, oldFetchReservations := queueDryNewAgentMailClient, queueDryFetchActiveReservations
+	oldHealthCheck, oldFetchInbox := queueDryAgentMailHealthCheck, commitReadyFetchInbox
+	t.Cleanup(func() {
+		queueDryNewAgentMailClient, queueDryFetchActiveReservations = oldNewClient, oldFetchReservations
+		queueDryAgentMailHealthCheck, commitReadyFetchInbox = oldHealthCheck, oldFetchInbox
+	})
+	queueDryNewAgentMailClient = func(string) *agentmail.Client {
+		return agentmail.NewClient(agentmail.WithBaseURL("http://127.0.0.1:1/"))
+	}
+	queueDryFetchActiveReservations = func(context.Context, *agentmail.Client, string, string, bool) ([]agentmail.FileReservation, error) {
+		return nil, nil
+	}
+	queueDryAgentMailHealthCheck = func(context.Context, *agentmail.Client) (*agentmail.HealthStatus, error) {
+		return nil, errors.New("health_check: stubbed out")
+	}
+	commitReadyFetchInbox = func(_ context.Context, _ *agentmail.Client, opts agentmail.FetchInboxOptions) ([]agentmail.InboxMessage, error) {
+		if fetchInbox == nil {
+			t.Errorf("inbox fetched for %q, but this test runs without an Agent Mail identity", opts.AgentName)
+			return nil, nil
+		}
+		return fetchInbox(opts)
+	}
+}
+
+// `ntm work queue-dry` discarded the errors from reading git and the inbox,
+// so an input it could not read reached the stand-down verdict as a measured
+// zero: a repository git refused (dubious ownership) passed as a clean
+// worktree over uncommitted files, and an inbox that could not be fetched for
+// the operator's agent passed as no urgent mail. Git is real here;
+// GIT_TEST_ASSUME_DIFFERENT_OWNER makes it apply its own dubious-ownership
+// refusal. Agent Mail answers through the command's seams. The control run
+// shows the same workspace stands down when everything is readable.
+func TestCollectQueueDryReportRefusesToStandDownOnUnreadGitOrMail(t *testing.T) {
+	requireQueueDryGateCommand(t, "git")
+	const agent = "TopazDeer"
+	t.Setenv("AGENT_NAME", "")
+
+	oldGetTriage := queueDryGetTriage
+	t.Cleanup(func() { queueDryGetTriage = oldGetTriage })
+	queueDryGetTriage = func(string) (*bv.TriageResponse, error) {
+		return &bv.TriageResponse{}, nil // verified counts, all zero: a dry queue
+	}
+	var inbox []agentmail.InboxMessage
+	var inboxErr error
+	stubQueueDryAgentMail(t, func(opts agentmail.FetchInboxOptions) ([]agentmail.InboxMessage, error) {
+		if opts.AgentName != agent || opts.Limit != commitReadyInboxLimit {
+			t.Errorf("inbox fetch opts = %+v, want agent %s with limit %d", opts, agent, commitReadyInboxLimit)
+		}
+		if inboxErr != nil {
+			return nil, inboxErr
+		}
+		return agentMailInboxPage(inbox, opts, time.Now()), nil
+	})
+
+	projectDir := t.TempDir()
+	failurePath := filepath.Join(t.TempDir(), "failure.txt")
+	git := func(args ...string) {
+		t.Helper()
+		runQueueDryGateCommand(t, projectDir, failurePath, "git", args...)
+	}
+	mustWriteFile(t, filepath.Join(projectDir, "README.md"), []byte("# queue-dry\n"))
+	git("init", "-q")
+	git("config", "user.email", "queue-dry@example.test")
+	git("config", "user.name", "Queue Dry Test")
+	git("add", "-A")
+	git("commit", "-q", "-m", "queue-dry fixture")
+
+	collect := func(agentName string) QueueDryResponse {
+		return collectQueueDryReport(projectDir, agentName, time.Now().UTC(), 24*time.Hour, 0, 10*time.Minute, 1)
+	}
+	requireUnsafe := func(t *testing.T, report QueueDryResponse, marker, warning string, reasons ...assurance.ReasonCode) {
+		t.Helper()
+		if report.Quiescence.SafeToStandDown || report.Quiescence.State != assurance.QuiescenceUnsafeToStandDown {
+			t.Fatalf("quiescence = %+v, want unsafe_to_stand_down (evidence %+v)", report.Quiescence, report.Evidence)
+		}
+		for _, reason := range reasons {
+			if !containsReasonCode(report.Quiescence.ReasonCodes, reason) {
+				t.Fatalf("reason codes = %v, want %s", report.Quiescence.ReasonCodes, reason)
+			}
+		}
+		if !strings.Contains(report.Quiescence.Signal.Evidence, marker) {
+			t.Fatalf("signal evidence = %q, want %q", report.Quiescence.Signal.Evidence, marker)
+		}
+		if !containsWarning(report.Warnings, warning) {
+			t.Fatalf("warnings = %q, want one starting %q", report.Warnings, warning)
+		}
+	}
+
+	if report := collect(agent); !report.QueueDry || !report.Evidence.Git.Available || !report.Evidence.Mail.Available ||
+		!report.Quiescence.SafeToStandDown || report.Quiescence.State != assurance.QuiescenceQueueDry {
+		t.Fatalf("control: want a dry, fully read queue that stands down, got quiescence %+v evidence %+v", report.Quiescence, report.Evidence)
+	}
+
+	t.Run("git refuses the repository", func(t *testing.T) {
+		notes := filepath.Join(projectDir, "notes.txt")
+		mustWriteFile(t, notes, []byte("unfinished\n"))
+		t.Cleanup(func() { _ = os.Remove(notes) })
+		if report := collect(agent); !report.Evidence.Git.Available ||
+			!containsReasonCode(report.Quiescence.ReasonCodes, assurance.ReasonQuiescenceDirtyWorktree) {
+			t.Fatalf("premise: readable git must see the uncommitted file, got quiescence %+v git %+v", report.Quiescence, report.Evidence.Git)
+		}
+
+		// Keep a safe.directory in the user's or system config from
+		// overriding the refusal.
+		t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+		t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+		t.Setenv("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+		if out, err := exec.Command("git", "-C", projectDir, "status").CombinedOutput(); err == nil || !strings.Contains(string(out), "dubious ownership") {
+			t.Skipf("this git does not apply GIT_TEST_ASSUME_DIFFERENT_OWNER (err=%v): %s", err, out)
+		}
+		report := collect(agent)
+		if report.Evidence.Git.Available {
+			t.Fatalf("premise: git evidence = %+v, want unavailable", report.Evidence.Git)
+		}
+		requireUnsafe(t, report, "git_unavailable", "git_unavailable: ", assurance.ReasonQuiescenceWorktreeUnknown)
+		if containsReasonCode(report.Quiescence.ReasonCodes, assurance.ReasonQuiescenceDirtyWorktree) {
+			t.Fatalf("reason codes = %v claim a dirty worktree git never reported", report.Quiescence.ReasonCodes)
+		}
+		// The warning carries git's reason, so the operator sees the
+		// safe.directory fix instead of "not a git repository".
+		if !containsWarning(report.Warnings, "git_unavailable: git: fatal: detected dubious ownership") ||
+			strings.Contains(report.Evidence.Git.Error, "not a git repository") {
+			t.Fatalf("warnings = %q git error = %q, want git's dubious-ownership reason", report.Warnings, report.Evidence.Git.Error)
+		}
+	})
+
+	t.Run("inbox cannot be read for the agent", func(t *testing.T) {
+		inboxErr = errors.New("fetch_inbox: agent 'TopazDeer' is not registered in this project")
+		t.Cleanup(func() { inboxErr = nil })
+		report := collect(agent)
+		if report.Evidence.Mail.Available || report.Evidence.Mail.Agent != agent {
+			t.Fatalf("premise: mail evidence = %+v, want unavailable for %s", report.Evidence.Mail, agent)
+		}
+		requireUnsafe(t, report, "mail_unavailable", "mail_unavailable: fetch_inbox", assurance.ReasonQuiescenceMailUnknown)
+		if containsReasonCode(report.Quiescence.ReasonCodes, assurance.ReasonQuiescenceUrgentMail) ||
+			containsReasonCode(report.Quiescence.ReasonCodes, assurance.ReasonQuiescencePendingAckMail) {
+			t.Fatalf("reason codes = %v claim urgent or unacknowledged mail in an inbox that was not read", report.Quiescence.ReasonCodes)
+		}
+	})
+
+	// One page of the newest urgent mail, whatever its state, was read, and a
+	// full page made stand-down unsafe for good: an agent that had ever
+	// received that much urgent mail could never stand down, and reading or
+	// acknowledging it could not clear the verdict. The read now covers what
+	// still needs the agent: unread mail, overdue acknowledgements and recent
+	// mail. The fake server applies Agent Mail's filters.
+	t.Run("inbox fetch returns a full page", func(t *testing.T) {
+		t.Cleanup(func() { inbox = nil })
+		now := time.Now().UTC()
+		urgent := func(id int, age time.Duration, ackRequired, read, acked bool) agentmail.InboxMessage {
+			msg := agentmail.InboxMessage{ID: id, Subject: "urgent " + strconv.Itoa(id), From: "QuietSpire", Importance: "urgent",
+				AckRequired: ackRequired, CreatedTS: agentmail.FlexTime{Time: now.Add(-age)}}
+			handled := agentmail.FlexTime{Time: now}
+			if read {
+				msg.ReadAt = &handled
+			}
+			if acked {
+				msg.AcknowledgedAt = &handled
+			}
+			return msg
+		}
+		handledMail := func(firstID int, age time.Duration) []agentmail.InboxMessage {
+			msgs := make([]agentmail.InboxMessage, 0, commitReadyInboxLimit+10)
+			for i := range commitReadyInboxLimit + 10 {
+				msgs = append(msgs, urgent(firstID+i, age+time.Duration(i)*time.Second, true, true, true))
+			}
+			return msgs
+		}
+
+		// More handled urgent mail than one page holds, none of it recent.
+		inbox = handledMail(1, 2*time.Hour)
+		if report := collect(agent); report.Evidence.Mail.Truncated || !report.Quiescence.SafeToStandDown {
+			t.Fatalf("handled mail blocked stand-down: quiescence %+v mail %+v", report.Quiescence, report.Evidence.Mail)
+		}
+
+		// A full page of unread urgent mail still blocks, and reading it clears.
+		inbox = nil
+		for i := range commitReadyInboxLimit {
+			inbox = append(inbox, urgent(100+i, 2*time.Hour+time.Duration(i)*time.Second, false, false, false))
+		}
+		report := collect(agent)
+		mail := report.Evidence.Mail
+		if !mail.Truncated || len(mail.TruncatedFetches) != 1 || mail.TruncatedFetches[0] != commitReadyFetchUnread ||
+			mail.UnresolvedUrgentCount != commitReadyInboxLimit {
+			t.Fatalf("mail evidence = %+v, want a full unread page of %d unresolved messages", mail, commitReadyInboxLimit)
+		}
+		requireUnsafe(t, report, "", "mail_truncated: ", assurance.ReasonQuiescenceUrgentMail)
+		named := false
+		for _, gap := range report.Evidence.QuiescenceGaps {
+			named = named || strings.Contains(gap, "unread urgent fetch returned its")
+		}
+		if !named {
+			t.Fatalf("quiescence gaps = %q, want the full unread fetch named", report.Evidence.QuiescenceGaps)
+		}
+		for i := range inbox {
+			inbox[i].ReadAt = &agentmail.FlexTime{Time: now}
+		}
+		if report := collect(agent); report.Evidence.Mail.Truncated || !report.Quiescence.SafeToStandDown {
+			t.Fatalf("read mail still blocked stand-down: quiescence %+v mail %+v", report.Quiescence, report.Evidence.Mail)
+		}
+
+		// A read but unacknowledged message older than a page of handled mail
+		// is overdue, and one younger than the overdue age is recent: both
+		// are caught, and acknowledging them clears the verdict.
+		for _, tc := range []struct {
+			name string
+			age  time.Duration
+		}{{"overdue", 3 * time.Hour}, {"recent", 5 * time.Minute}} {
+			inbox = append(handledMail(200, time.Hour), urgent(999, tc.age, true, true, false))
+			report := collect(agent)
+			if report.Evidence.Mail.Truncated || report.Evidence.Mail.AckRequiredCount != 1 {
+				t.Fatalf("%s pending ack: mail evidence = %+v, want the one pending ack and no truncation", tc.name, report.Evidence.Mail)
+			}
+			if report.Quiescence.SafeToStandDown || !containsReasonCode(report.Quiescence.ReasonCodes, assurance.ReasonQuiescencePendingAckMail) {
+				t.Fatalf("%s pending ack: quiescence = %+v, want unsafe with pending_ack_mail", tc.name, report.Quiescence)
+			}
+			inbox[len(inbox)-1].AcknowledgedAt = &agentmail.FlexTime{Time: now}
+			if report := collect(agent); !report.Quiescence.SafeToStandDown {
+				t.Fatalf("%s pending ack acknowledged: quiescence = %+v, want safe", tc.name, report.Quiescence)
+			}
+		}
+
+		// A page-filling burst of recent urgent mail can hide a read but
+		// unacknowledged message that is not overdue yet: unknown, not safe,
+		// until the burst ages into the overdue read.
+		inbox = handledMail(300, time.Minute)
+		report = collect(agent)
+		if !report.Evidence.Mail.Truncated || len(report.Evidence.Mail.TruncatedFetches) != 1 ||
+			report.Evidence.Mail.TruncatedFetches[0] != commitReadyFetchRecent || report.Evidence.Mail.UnresolvedUrgentCount != 0 {
+			t.Fatalf("mail evidence = %+v, want only the recent fetch full, nothing unresolved", report.Evidence.Mail)
+		}
+		requireUnsafe(t, report, "mail_truncated", "mail_truncated: ", assurance.ReasonQuiescenceMailUnknown)
+		if containsReasonCode(report.Quiescence.ReasonCodes, assurance.ReasonQuiescenceUrgentMail) ||
+			containsReasonCode(report.Quiescence.ReasonCodes, assurance.ReasonQuiescencePendingAckMail) {
+			t.Fatalf("reason codes = %v claim urgent or unacknowledged mail; every message read was handled", report.Quiescence.ReasonCodes)
+		}
+		if next := report.Quiescence.SuggestedNextAction; !strings.Contains(next, "burst of recent urgent mail") {
+			t.Fatalf("suggested next action = %q, want it to say the burst must age past the recent read", next)
+		}
+	})
+}
+
+// agentMailInboxPage answers a fetch_inbox call as the Agent Mail server does
+// (fetch_inbox_filtered in mcp_agent_mail_rust): urgent_only keeps high and
+// urgent importance; unread_only keeps rows with no read receipt;
+// ack_overdue_only keeps ack-required rows with no acknowledgement created
+// more than 30 minutes before now; since_ts keeps rows created after it.
+// Rows come newest first, then the limit applies.
+func agentMailInboxPage(messages []agentmail.InboxMessage, opts agentmail.FetchInboxOptions, now time.Time) []agentmail.InboxMessage {
+	var page []agentmail.InboxMessage
+	for _, msg := range messages {
+		importance := strings.ToLower(msg.Importance)
+		created := msg.CreatedTS.Time
+		switch {
+		case opts.UrgentOnly && importance != "urgent" && importance != "high":
+		case opts.UnreadOnly && msg.ReadAt != nil:
+		case opts.AckOverdueOnly && (!msg.PendingAck() || !created.Before(now.Add(-30*time.Minute))):
+		case opts.SinceTS != nil && !created.After(*opts.SinceTS):
+		default:
+			page = append(page, msg)
+		}
+	}
+	sort.SliceStable(page, func(i, j int) bool {
+		if !page[i].CreatedTS.Time.Equal(page[j].CreatedTS.Time) {
+			return page[i].CreatedTS.Time.After(page[j].CreatedTS.Time)
+		}
+		return page[i].ID > page[j].ID
+	})
+	if opts.Limit > 0 && len(page) > opts.Limit {
+		page = page[:opts.Limit]
+	}
+	return page
 }
 
 func TestAppendQueueDryReservationWarning(t *testing.T) {
@@ -1259,7 +1648,7 @@ func TestCollectCommitReadyMailUnavailableBlocksMutation(t *testing.T) {
 		return nil, errors.New("health_check: connection refused")
 	}
 
-	views, evidence := collectCommitReadyMail("/repo", "TopazDeer")
+	views, evidence := collectCommitReadyMail("/repo", "TopazDeer", time.Now().UTC())
 	if len(views) != 0 {
 		t.Fatalf("views=%+v, want none on inbox failure", views)
 	}
@@ -1277,6 +1666,76 @@ func TestCollectCommitReadyMailUnavailableBlocksMutation(t *testing.T) {
 	}
 }
 
+// commit-ready reported a truncated inbox fetch only in JSON (the text view
+// printed the counts from a capped page as if they were complete) and never
+// let it block. A page of handled mail must not truncate the read at all; a
+// full page of unread urgent mail must show in the text and block the commit,
+// since unacknowledged urgent mail past it cannot be ruled out. The fake
+// server applies Agent Mail's filters.
+func TestCommitReadyTextShowsATruncatedInboxFetch(t *testing.T) {
+	requireQueueDryGateCommand(t, "git")
+	const agent = "TopazDeer"
+	now := time.Now().UTC()
+	handled := agentmail.FlexTime{Time: now}
+	page := make([]agentmail.InboxMessage, commitReadyInboxLimit+10)
+	for i := range page {
+		page[i] = agentmail.InboxMessage{ID: i + 1, Subject: "handled", From: "QuietSpire", Importance: "urgent",
+			AckRequired: true, ReadAt: &handled, AcknowledgedAt: &handled,
+			CreatedTS: agentmail.FlexTime{Time: now.Add(-2*time.Hour - time.Duration(i)*time.Second)}}
+	}
+	var inbox []agentmail.InboxMessage
+	stubQueueDryAgentMail(t, func(opts agentmail.FetchInboxOptions) ([]agentmail.InboxMessage, error) {
+		return agentMailInboxPage(inbox, opts, time.Now()), nil
+	})
+
+	projectDir := t.TempDir()
+	failurePath := filepath.Join(t.TempDir(), "failure.txt")
+	mustWriteFile(t, filepath.Join(projectDir, "README.md"), []byte("# commit-ready\n"))
+	for _, args := range [][]string{
+		{"init", "-q"}, {"config", "user.email", "commit-ready@example.test"}, {"config", "user.name", "Commit Ready Test"},
+		{"add", "-A"}, {"commit", "-q", "-m", "commit-ready fixture"},
+	} {
+		runQueueDryGateCommand(t, projectDir, failurePath, "git", args...)
+	}
+	render := func(t *testing.T) (CommitReadyResponse, string) {
+		t.Helper()
+		report := collectCommitReadyReport(projectDir, agent, time.Now().UTC(), time.Hour)
+		out, err := captureStdout(t, func() error { return renderCommitReady(report) })
+		if err != nil {
+			t.Fatalf("renderCommitReady: %v", err)
+		}
+		return report, out
+	}
+
+	inbox = page
+	if report, out := render(t); report.Evidence.Mail.Truncated || strings.Contains(out, "inbox_truncated") || !report.SafeToCommit {
+		t.Fatalf("more handled mail than a page: truncated=%v safe=%v findings %+v text:\n%s",
+			report.Evidence.Mail.Truncated, report.SafeToCommit, report.Findings, out)
+	}
+
+	// Unread FYI mail alone does not block a commit; a full page of it
+	// does, because ack-required mail past the page cannot be ruled out.
+	for i := range page[:commitReadyInboxLimit] {
+		page[i].AckRequired, page[i].ReadAt, page[i].AcknowledgedAt = false, nil, nil
+	}
+	inbox = page[:commitReadyInboxLimit-1]
+	if report, out := render(t); report.Evidence.Mail.Truncated || !report.SafeToCommit {
+		t.Fatalf("control: one short of a full unread page: truncated=%v safe=%v findings %+v text:\n%s",
+			report.Evidence.Mail.Truncated, report.SafeToCommit, report.Findings, out)
+	}
+	inbox = page
+	report, out := render(t)
+	if !report.Evidence.Mail.Truncated {
+		t.Fatalf("premise: mail evidence = %+v, want truncated", report.Evidence.Mail)
+	}
+	if !strings.Contains(out, "inbox_truncated: the unread urgent fetch returned its") {
+		t.Fatalf("commit-ready text does not show the truncated inbox fetch:\n%s", out)
+	}
+	if report.SafeToCommit || !commitReadyHasFindingCode(report.Findings, "inbox_truncated") {
+		t.Fatalf("a full page of unread urgent mail did not block the commit: safe=%v findings %+v", report.SafeToCommit, report.Findings)
+	}
+}
+
 func fixtureQueueDryDiagnostic(dry bool) QueueDryResponse {
 	report := QueueDryResponse{
 		Success:  true,
@@ -1288,6 +1747,9 @@ func fixtureQueueDryDiagnostic(dry bool) QueueDryResponse {
 				Status: "in_sync",
 			},
 			Reservations: QueueDryReservations{
+				Available: true,
+			},
+			Git: CommitReadyGitEvidence{
 				Available: true,
 			},
 		},

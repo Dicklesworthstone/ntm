@@ -355,13 +355,24 @@ type ReplyMessageOptions struct {
 }
 
 // FetchInboxOptions contains options for fetching inbox messages.
+//
+// UnreadOnly and AckOverdueOnly are filters of the fetch_inbox tool, applied
+// before the limit: UnreadOnly keeps rows with no read receipt;
+// AckOverdueOnly keeps ack-required rows with no acknowledgement created more
+// than 30 minutes ago, read or not. A server without them (the Python
+// server's inbox resource, an older server that rejects the argument) answers
+// with the unfiltered page instead, a superset, so a caller must still check
+// each row's state and must read a full page as possibly incomplete.
+// ReadLiveInbox ignores both.
 type FetchInboxOptions struct {
-	ProjectKey    string
-	AgentName     string
-	UrgentOnly    bool
-	SinceTS       *time.Time
-	Limit         int
-	IncludeBodies bool
+	ProjectKey     string
+	AgentName      string
+	UrgentOnly     bool
+	UnreadOnly     bool
+	AckOverdueOnly bool
+	SinceTS        *time.Time
+	Limit          int
+	IncludeBodies  bool
 }
 
 // FileReservationOptions contains options for reserving file paths.

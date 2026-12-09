@@ -1567,6 +1567,67 @@ func TestFetchInboxStrictServerUsesReadOnlyResource(t *testing.T) {
 	}
 }
 
+// queue-dry and commit-ready read an agent's unresolved urgent mail. Without
+// the read-state filters a page of the newest urgent messages fills up with
+// mail the agent already handled. FetchInbox must send them, send nothing it
+// was not asked for, and fall back to the unfiltered page (a superset) when a
+// server rejects them.
+func TestFetchInboxSendsReadStateFilters(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		opts FetchInboxOptions
+		want map[string]bool
+	}{
+		{"none", FetchInboxOptions{UrgentOnly: true}, map[string]bool{"unread_only": false, "ack_overdue_only": false}},
+		{"unread", FetchInboxOptions{UrgentOnly: true, UnreadOnly: true}, map[string]bool{"unread_only": true, "ack_overdue_only": false}},
+		{"ack overdue", FetchInboxOptions{UrgentOnly: true, AckOverdueOnly: true}, map[string]bool{"unread_only": false, "ack_overdue_only": true}},
+	} {
+		var received map[string]interface{}
+		server := httptest.NewServer(mockMCPHandler(t, map[string]func(args map[string]interface{}) (interface{}, *JSONRPCError){
+			"fetch_inbox": func(args map[string]interface{}) (interface{}, *JSONRPCError) {
+				received = args
+				return map[string]interface{}{"result": []InboxMessage{{ID: 7}}}, nil
+			},
+		}))
+		opts := tc.opts
+		opts.ProjectKey, opts.AgentName, opts.Limit = "/test", "TestAgent", 50
+		rows, err := NewClient(WithBaseURL(server.URL+"/")).FetchInbox(context.Background(), opts)
+		server.Close()
+		if err != nil || len(rows) != 1 {
+			t.Fatalf("%s: FetchInbox rows=%v err=%v", tc.name, rows, err)
+		}
+		for arg, want := range tc.want {
+			got, sent := received[arg]
+			if sent != want || (want && got != true) {
+				t.Errorf("%s: fetch_inbox %s = %v (sent %v), want sent=%v", tc.name, arg, got, sent, want)
+			}
+		}
+	}
+
+	var calls []map[string]interface{}
+	server := httptest.NewServer(mockMCPHandler(t, map[string]func(args map[string]interface{}) (interface{}, *JSONRPCError){
+		"fetch_inbox": func(args map[string]interface{}) (interface{}, *JSONRPCError) {
+			calls = append(calls, args)
+			if _, ok := args["unread_only"]; ok {
+				return MCPToolResult{IsError: true, Content: []MCPContentBlock{{Type: "text", Text: "unread_only: Unexpected keyword argument"}}}, nil
+			}
+			return map[string]interface{}{"result": []InboxMessage{{ID: 8}}}, nil
+		},
+	}))
+	defer server.Close()
+	rows, err := NewClient(WithBaseURL(server.URL+"/")).FetchInbox(context.Background(), FetchInboxOptions{
+		ProjectKey: "/test", AgentName: "TestAgent", UrgentOnly: true, UnreadOnly: true, Limit: 50,
+	})
+	if err != nil || len(rows) != 1 || rows[0].ID != 8 || len(calls) != 2 {
+		t.Fatalf("server without unread_only: rows=%v err=%v calls=%d, want the unfiltered page on a retry", rows, err, len(calls))
+	}
+	if _, sent := calls[1]["unread_only"]; sent || calls[1]["urgent_only"] != true || calls[1]["mark_read"] != false {
+		t.Fatalf("retry args = %v, want urgent_only and mark_read=false kept, unread_only dropped", calls[1])
+	}
+}
+
 func TestCallTool_ServerDown(t *testing.T) {
 	t.Parallel()
 

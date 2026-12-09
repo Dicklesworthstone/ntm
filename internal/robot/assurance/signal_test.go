@@ -90,6 +90,40 @@ func TestSignalEffectiveStatusAndConfidence(t *testing.T) {
 	}
 }
 
+// queue-dry reported an unreadable worktree as quiescence.dirty_worktree and
+// an unreadable inbox as quiescence.urgent_mail plus pending_ack_mail: codes
+// for things it never observed. The unknown states need codes of their own,
+// registered once, in the quiescence group.
+func TestQuiescenceUnknownInputReasonCodes(t *testing.T) {
+	want := map[ReasonCode]string{
+		ReasonQuiescenceWorktreeUnknown: "quiescence.worktree_unknown",
+		ReasonQuiescenceMailUnknown:     "quiescence.mail_unknown",
+	}
+	observed := []ReasonCode{ReasonQuiescenceDirtyWorktree, ReasonQuiescenceUrgentMail, ReasonQuiescencePendingAckMail}
+	registered := make(map[ReasonCode]int)
+	for _, code := range allReasonCodes {
+		registered[code]++
+	}
+	for code, str := range want {
+		if string(code) != str {
+			t.Errorf("reason code = %q, want %q", code, str)
+		}
+		if registered[code] != 1 {
+			t.Errorf("%s appears %d times in allReasonCodes, want once", code, registered[code])
+		}
+		for _, obs := range observed {
+			if code == obs {
+				t.Errorf("%s reuses the observation code %s", code, obs)
+			}
+		}
+	}
+	for code, n := range registered {
+		if n != 1 {
+			t.Errorf("%s appears %d times in allReasonCodes, want once", code, n)
+		}
+	}
+}
+
 func mustMarshalSignal(t *testing.T, signal Signal) string {
 	t.Helper()
 

@@ -869,10 +869,10 @@ type QueueDryIdeationReport struct {
 
 // QueueDryEvidence stores collected evidence for queue-dry analysis.
 //
-// The tracker counts come from br (ActionableCount and ReadyCount are `br
-// ready`'s, which excludes in-progress beads). bv triage supplies them only
-// when br did not answer; its actionable_count includes in-progress beads,
-// and QuiescenceGaps says so.
+// The tracker counts come from br: ActionableCount and ReadyCount are both
+// summary.ready_issues from `br stats --json`, which excludes in-progress
+// beads. bv triage supplies them only when br did not answer; its
+// actionable_count includes in-progress beads, and QuiescenceGaps says so.
 //
 // OwnedInProgressCount is the part of InProgressCount assigned to the
 // operator's Agent Mail identity; it is only measured when that identity is
@@ -1019,13 +1019,25 @@ type CommitReadyReservationEvidence struct {
 
 // CommitReadyMailEvidence summarizes urgent or acknowledgement-required inbox
 // state. The inbox is fetched urgent-only, so every count covers urgent and
-// high-importance mail. UrgentCount includes urgent mail already handled;
-// UnresolvedUrgentCount counts only the messages that still need the agent
-// (unacknowledged when an ack is required, unread otherwise).
+// high-importance mail. CheckedCount and UrgentCount cover every message
+// read, including recent mail already handled; UnresolvedUrgentCount counts
+// only the messages that still need the agent (unacknowledged when an ack is
+// required, unread otherwise). See collectCommitReadyMail for the fetches.
+//
+// Each fetch reads at most commitReadyInboxLimit messages and Agent Mail
+// cannot page past them. TruncatedFetches names each fetch that came back
+// full, and Truncated is set when any did: mail past that page that still
+// needs the agent was not read, so every count is a lower bound. A full page
+// holds mail that needs the agent (or a burst of recent urgent mail), so it
+// blocks both queue-dry's stand-down and commit-ready's SafeToCommit until
+// the agent reads and acknowledges it, or the burst ages into the overdue
+// fetch.
 type CommitReadyMailEvidence struct {
 	Available             bool                        `json:"available"`
 	Agent                 string                      `json:"agent,omitempty"`
 	CheckedCount          int                         `json:"checked_count"`
+	Truncated             bool                        `json:"truncated,omitempty"`
+	TruncatedFetches      []string                    `json:"truncated_fetches,omitempty"`
 	UrgentCount           int                         `json:"urgent_count"`
 	AckRequiredCount      int                         `json:"ack_required_count"`
 	UnresolvedUrgentCount int                         `json:"unresolved_urgent_count"`
@@ -1043,6 +1055,24 @@ const (
 	queueDryReservationTimeout       = 2 * time.Second
 	queueDryReservationHealthTimeout = 1 * time.Second
 	queueDryTriageTimeout            = 2 * time.Second
+	// commitReadyInboxLimit caps each urgent inbox fetch. fetch_inbox only
+	// filters forward (since_ts), so a full page cannot be paged past.
+	commitReadyInboxLimit = 50
+	// agentMailAckOverdueAfter is how old an unacknowledged ack-required
+	// message is before fetch_inbox's ack_overdue_only returns it
+	// (FETCH_INBOX_ACK_OVERDUE_THRESHOLD_US in the Agent Mail server).
+	agentMailAckOverdueAfter = 30 * time.Minute
+	// commitReadyRecentMargin widens the recent-mail window past that age so
+	// that, with the Agent Mail server's clock up to this far behind ours, no
+	// message falls between the recent fetch and the overdue fetch.
+	commitReadyRecentMargin = 10 * time.Minute
+)
+
+// Inbox fetches of collectCommitReadyMail, as named in TruncatedFetches.
+const (
+	commitReadyFetchUnread     = "unread"
+	commitReadyFetchAckOverdue = "ack_overdue"
+	commitReadyFetchRecent     = "recent"
 )
 
 var queueDryGetTriage = func(dir string) (*bv.TriageResponse, error) {
@@ -1104,7 +1134,7 @@ func collectCommitReadyReport(dir string, agentName string, now time.Time, syncL
 	report.Evidence.Sync = evaluateQueueDrySync(dir, syncLagThreshold)
 	reservations, reservationsEvidence := collectCommitReadyReservations(dir, len(report.Evidence.Git.ChangedFiles) > 0 || agentName != "")
 	report.Evidence.Reservations = reservationsEvidence
-	inbox, mailEvidence := collectCommitReadyMail(dir, agentName)
+	inbox, mailEvidence := collectCommitReadyMail(dir, agentName, now)
 	report.Evidence.Mail = mailEvidence
 
 	lintReport := commitlint.Evaluate(commitlint.Inputs{
@@ -1154,6 +1184,21 @@ func collectCommitReadyReport(dir string, agentName string, now time.Time, syncL
 			Summary:     "Agent Mail inbox could not be checked",
 			Remediation: remediation,
 			Evidence:    evidenceList(mailEvidence.Error),
+		})
+	}
+	if mailEvidence.Truncated {
+		// A full page of unread or overdue mail is mail the agent has not
+		// dealt with; past it, unacknowledged urgent mail cannot be ruled out.
+		actions := make([]string, 0, len(mailEvidence.TruncatedFetches))
+		for _, fetch := range mailEvidence.TruncatedFetches {
+			actions = append(actions, commitReadyTruncationAction(fetch, agentName))
+		}
+		appendCommitReadyFinding(&report, commitlint.Finding{
+			Code:        "inbox_truncated",
+			Severity:    commitlint.SeverityCritical,
+			Summary:     "urgent mail past the inbox fetch limit was not read; unacknowledged urgent mail cannot be ruled out",
+			Remediation: strings.Join(actions, "; ") + ", then rerun ntm work commit-ready",
+			Evidence:    mailEvidence.Diagnostics,
 		})
 	}
 	return report
@@ -1239,7 +1284,24 @@ func collectCommitReadyReservations(projectDir string, needed bool) ([]commitlin
 	return views, evidence
 }
 
-func collectCommitReadyMail(projectDir string, agentName string) ([]commitlint.InboxView, CommitReadyMailEvidence) {
+// collectCommitReadyMail reads the urgent mail that still needs agentName.
+// One page of the newest urgent mail fills up with mail the agent already
+// handled, so three filtered fetches cover what is unresolved instead:
+//
+//   - unread: urgent mail with no read receipt, of any age;
+//   - ack_overdue: ack-required urgent mail not yet acknowledged, read or not,
+//     once it is agentMailAckOverdueAfter old;
+//   - recent: all urgent mail newer than that age plus
+//     commitReadyRecentMargin, which holds any read but unacknowledged
+//     message not yet overdue.
+//
+// fetch_inbox has no filter for "ack required and not acknowledged" at any
+// age, so read but unacknowledged mail younger than the overdue age is seen
+// only through the recent fetch. A server without the read-state filters
+// answers the unread and ack_overdue fetches with its newest urgent page, a
+// superset: each message's own state still decides, and a full page still
+// marks the read truncated.
+func collectCommitReadyMail(projectDir string, agentName string, now time.Time) ([]commitlint.InboxView, CommitReadyMailEvidence) {
 	evidence := CommitReadyMailEvidence{
 		Agent: agentName,
 	}
@@ -1248,30 +1310,58 @@ func collectCommitReadyMail(projectDir string, agentName string) ([]commitlint.I
 	}
 
 	client := queueDryNewAgentMailClient(projectDir)
-
-	ctx, cancel := context.WithTimeout(context.Background(), queueDryReservationTimeout)
-	defer cancel()
-
-	messages, err := commitReadyFetchInbox(ctx, client, agentmail.FetchInboxOptions{
+	recentSince := now.Add(-(agentMailAckOverdueAfter + commitReadyRecentMargin))
+	base := agentmail.FetchInboxOptions{
 		ProjectKey:    projectDir,
 		AgentName:     agentName,
 		UrgentOnly:    true,
-		Limit:         50,
+		Limit:         commitReadyInboxLimit,
 		IncludeBodies: false,
-	})
-	if err != nil {
-		evidence.Error = err.Error()
-		applyAgentMailHealthToMailEvidence(client, &evidence)
-		evidence.Coordination = agentMailCoordinationBlocked(
-			"Agent Mail inbox state could not be verified",
-			agentMailCoordinationRemediation(evidence.RecoveryNextAction, classifyQueueDryReservationError(err), true),
-		)
-		return nil, evidence
+	}
+	fetches := []struct {
+		name string
+		opts agentmail.FetchInboxOptions
+	}{
+		{commitReadyFetchUnread, base},
+		{commitReadyFetchAckOverdue, base},
+		{commitReadyFetchRecent, base},
+	}
+	fetches[0].opts.UnreadOnly = true
+	fetches[1].opts.AckOverdueOnly = true
+	fetches[2].opts.SinceTS = &recentSince
+
+	var messages []agentmail.InboxMessage
+	seen := make(map[int]bool)
+	for _, fetch := range fetches {
+		ctx, cancel := context.WithTimeout(context.Background(), queueDryReservationTimeout)
+		page, err := commitReadyFetchInbox(ctx, client, fetch.opts)
+		cancel()
+		if err != nil {
+			evidence.Error = err.Error()
+			applyAgentMailHealthToMailEvidence(client, &evidence)
+			evidence.Coordination = agentMailCoordinationBlocked(
+				"Agent Mail inbox state could not be verified",
+				agentMailCoordinationRemediation(evidence.RecoveryNextAction, classifyQueueDryReservationError(err), true),
+			)
+			return nil, evidence
+		}
+		if len(page) >= commitReadyInboxLimit {
+			evidence.TruncatedFetches = append(evidence.TruncatedFetches, fetch.name)
+			evidence.Diagnostics = append(evidence.Diagnostics, commitReadyTruncationDiagnostic(fetch.name))
+		}
+		for _, msg := range page {
+			if msg.ID != 0 && seen[msg.ID] {
+				continue
+			}
+			seen[msg.ID] = true
+			messages = append(messages, msg)
+		}
 	}
 
 	evidence.Available = true
 	evidence.Coordination = agentMailCoordinationAvailable()
 	evidence.CheckedCount = len(messages)
+	evidence.Truncated = len(evidence.TruncatedFetches) > 0
 	views := make([]commitlint.InboxView, 0, len(messages))
 	for _, msg := range messages {
 		importance := strings.ToLower(strings.TrimSpace(msg.Importance))
@@ -1306,6 +1396,38 @@ func collectCommitReadyMail(projectDir string, agentName string) ([]commitlint.I
 		})
 	}
 	return views, evidence
+}
+
+// commitReadyTruncationDiagnostic says what a full page of the named fetch
+// left unread.
+func commitReadyTruncationDiagnostic(fetch string) string {
+	switch fetch {
+	case commitReadyFetchUnread:
+		return fmt.Sprintf("the unread urgent fetch returned its %d-message limit; older unread urgent mail was not read", commitReadyInboxLimit)
+	case commitReadyFetchAckOverdue:
+		return fmt.Sprintf("the overdue-acknowledgement fetch returned its %d-message limit; older unacknowledged urgent mail was not read", commitReadyInboxLimit)
+	default:
+		return fmt.Sprintf("%d or more urgent messages arrived in the last %d minutes; read but unacknowledged mail older than them and not yet overdue was not read",
+			commitReadyInboxLimit, commitReadyRecentMinutes())
+	}
+}
+
+// commitReadyRecentMinutes is the span of the recent fetch, in minutes.
+func commitReadyRecentMinutes() int {
+	return int((agentMailAckOverdueAfter + commitReadyRecentMargin) / time.Minute)
+}
+
+// commitReadyTruncationAction says how the agent clears the named full fetch.
+func commitReadyTruncationAction(fetch, agent string) string {
+	switch fetch {
+	case commitReadyFetchUnread:
+		return "read the unread urgent mail in " + agent + "'s inbox"
+	case commitReadyFetchAckOverdue:
+		return "acknowledge the overdue ack-required urgent mail in " + agent + "'s inbox"
+	default:
+		return fmt.Sprintf("acknowledge any ack-required urgent mail in %s's inbox and rerun once the burst of recent urgent mail is over %d minutes old",
+			agent, commitReadyRecentMinutes())
+	}
 }
 
 func agentMailCoordinationAvailable() *AgentMailCoordinationState {
@@ -1790,10 +1912,11 @@ func collectQueueDryReport(dir, agentName string, now time.Time, staleThreshold 
 	}
 
 	// br's counts are authoritative when br answered. bv's quick_ref
-	// actionable_count includes in-progress beads (br ready does not), so
-	// reading it as ready work turned the operator's own claimed bead into
-	// ready_work and left blocked_by_self unreachable whenever bv ran
-	// (bd-hsh9e). bv supplies the counts only when br did not answer.
+	// actionable_count includes in-progress beads (br stats' ready_issues
+	// does not), so reading it as ready work turned the operator's own
+	// claimed bead into ready_work and left blocked_by_self unreachable
+	// whenever bv ran (bd-hsh9e). bv supplies the counts only when br did
+	// not answer.
 	countsFromTriage := false
 	triage, triageErr := queueDryGetTriage(dir)
 	if triageErr != nil {
@@ -1820,8 +1943,11 @@ func collectQueueDryReport(dir, agentName string, now time.Time, staleThreshold 
 	report.Evidence.Sync = evaluateQueueDrySync(dir, syncLagThreshold)
 	report.Evidence.Reservations = collectQueueDryReservations(dir)
 	appendQueueDryReservationWarning(&report)
+	// A failure here leaves the input unavailable rather than failing the
+	// report; evaluateQueueDryQuiescence will not stand down on it.
 	report.Evidence.Git, _ = collectCommitReadyGitEvidence(dir)
-	_, report.Evidence.Mail = collectCommitReadyMail(dir, agentName)
+	_, report.Evidence.Mail = collectCommitReadyMail(dir, agentName, now)
+	appendQueueDryGitMailWarnings(&report)
 	report.Evidence.QuiescenceGaps = queueDryQuiescenceGaps(report.Evidence, agentName, ownedMeasured)
 	if countsFromTriage {
 		report.Evidence.QuiescenceGaps = append(report.Evidence.QuiescenceGaps,
@@ -1851,7 +1977,7 @@ func collectQueueDryReport(dir, agentName string, now time.Time, staleThreshold 
 func evaluateQueueDryQuiescence(report QueueDryResponse) assurance.QuiescenceAssessment {
 	if !report.Evidence.CountsVerified {
 		return queueDryUnsafeQuiescence(
-			assurance.ReasonQuiescenceTrackerUnknown,
+			[]assurance.ReasonCode{assurance.ReasonQuiescenceTrackerUnknown},
 			"tracker_counts_unavailable",
 			"queue state is unknown because tracker counts were unavailable",
 			"restore br/bv tracker access before standing down or creating queue-dry follow-up work",
@@ -1873,19 +1999,66 @@ func evaluateQueueDryQuiescence(report QueueDryResponse) assurance.QuiescenceAss
 		TrackerNeedsFlush:        report.Evidence.Sync.NeedsFlush,
 		DirtyWorktree:            report.Evidence.Git.Dirty,
 	})
-	if assessment.SafeToStandDown && !report.Evidence.Reservations.Available {
-		return queueDryUnsafeQuiescence(
-			assurance.ReasonReservationUnknown,
-			"reservations_unavailable",
-			"queue appears dry, but reservation state could not be verified",
-			"restore Agent Mail reservation visibility before standing down",
-		)
+	if assessment.SafeToStandDown {
+		if unsafe, ok := queueDryUnmeasuredQuiescence(report.Evidence); ok {
+			return unsafe
+		}
 	}
 	return assessment
 }
 
-func queueDryUnsafeQuiescence(reason assurance.ReasonCode, evidence, summary, nextAction string) assurance.QuiescenceAssessment {
-	reasons := []assurance.ReasonCode{reason}
+// queueDryUnmeasuredQuiescence returns the unsafe verdict for a report whose
+// stand-down inputs were not all read, and false when every one was.
+// EvaluateQuiescence reads an input it was not given as a measured zero, so
+// reservations, git state, or (for a known agent) an inbox that could not be
+// read would otherwise pass as no reservations, a clean worktree, and no
+// urgent mail.
+func queueDryUnmeasuredQuiescence(evidence QueueDryEvidence) (assurance.QuiescenceAssessment, bool) {
+	var reasons []assurance.ReasonCode
+	var markers, unread, actions []string
+	if !evidence.Reservations.Available {
+		reasons = append(reasons, assurance.ReasonReservationUnknown)
+		markers = append(markers, "reservations_unavailable")
+		unread = append(unread, "reservation state")
+		actions = append(actions, "restore Agent Mail reservation visibility")
+	}
+	// An unread input gets an *_unknown code, not the code for what reading
+	// it would have shown (dirty_worktree, urgent_mail, pending_ack_mail).
+	if !evidence.Git.Available {
+		reasons = append(reasons, assurance.ReasonQuiescenceWorktreeUnknown)
+		markers = append(markers, "git_unavailable")
+		unread = append(unread, "git worktree state")
+		actions = append(actions, "make `git status` work in this project")
+	}
+	if agent := evidence.Mail.Agent; agent != "" && (!evidence.Mail.Available || evidence.Mail.Truncated) {
+		reasons = append(reasons, assurance.ReasonQuiescenceMailUnknown)
+		if !evidence.Mail.Available {
+			markers = append(markers, "mail_unavailable")
+			unread = append(unread, "the Agent Mail inbox of "+agent)
+			actions = append(actions, "restore Agent Mail inbox access for "+agent)
+		} else {
+			markers = append(markers, "mail_truncated")
+			unread = append(unread, fmt.Sprintf("urgent mail past the %d-message fetch limit for %s", commitReadyInboxLimit, agent))
+			for _, fetch := range evidence.Mail.TruncatedFetches {
+				actions = append(actions, commitReadyTruncationAction(fetch, agent))
+			}
+			if len(evidence.Mail.TruncatedFetches) == 0 {
+				actions = append(actions, "read and acknowledge the urgent mail in "+agent+"'s inbox")
+			}
+		}
+	}
+	if len(reasons) == 0 {
+		return assurance.QuiescenceAssessment{}, false
+	}
+	return queueDryUnsafeQuiescence(
+		reasons,
+		strings.Join(markers, ","),
+		"queue appears dry, but "+strings.Join(unread, ", ")+" could not be verified",
+		strings.Join(actions, "; ")+" before standing down",
+	), true
+}
+
+func queueDryUnsafeQuiescence(reasons []assurance.ReasonCode, evidence, summary, nextAction string) assurance.QuiescenceAssessment {
 	return assurance.QuiescenceAssessment{
 		State:           assurance.QuiescenceUnsafeToStandDown,
 		SafeToStandDown: false,
@@ -1955,6 +2128,9 @@ func queueDryQuiescenceGaps(evidence QueueDryEvidence, agentName string, ownedMe
 	}
 	if evidence.Mail.Available {
 		gaps = append(gaps, "pending_ack: only urgent and high-importance mail is fetched; normal-importance ack-required mail is not counted")
+		for _, fetch := range evidence.Mail.TruncatedFetches {
+			gaps = append(gaps, "urgent_mail, pending_ack: "+commitReadyTruncationDiagnostic(fetch))
+		}
 	} else {
 		gaps = append(gaps, "urgent_mail, pending_ack: Agent Mail inbox unavailable: "+evidence.Mail.Error)
 	}
@@ -2168,6 +2344,44 @@ func appendQueueDryReservationWarning(report *QueueDryResponse) {
 	report.Warnings = append(report.Warnings, strings.Join(parts, " "))
 }
 
+// appendQueueDryGitMailWarnings warns when git state could not be read, when
+// a known agent's inbox could not be read, or when the inbox fetch stopped at
+// its limit. Each one also keeps the queue from standing down.
+func appendQueueDryGitMailWarnings(report *QueueDryResponse) {
+	if report == nil {
+		return
+	}
+	if git := report.Evidence.Git; !git.Available {
+		errText := strings.TrimSpace(git.Error)
+		if errText == "" {
+			errText = "unknown error"
+		}
+		report.Warnings = append(report.Warnings, "git_unavailable: "+errText)
+	}
+	mail := report.Evidence.Mail
+	switch {
+	case mail.Agent == "":
+		return
+	case !mail.Available:
+		errText := strings.TrimSpace(mail.Error)
+		if errText == "" {
+			errText = "unknown error"
+		}
+		parts := []string{"mail_unavailable: " + errText, "agent=" + mail.Agent}
+		if mode := strings.TrimSpace(mail.RecoveryMode); mode != "" {
+			parts = append(parts, "recovery_mode="+mode)
+		}
+		if coordination := mail.Coordination; coordination != nil {
+			parts = append(parts, fmt.Sprintf("mutation_blocked=%t", coordination.MutationBlocked))
+		}
+		report.Warnings = append(report.Warnings, strings.Join(parts, " "))
+	case mail.Truncated:
+		report.Warnings = append(report.Warnings, fmt.Sprintf(
+			"mail_truncated: agent=%s full_fetches=%s; urgent mail past the %d-message limit was not read",
+			mail.Agent, strings.Join(mail.TruncatedFetches, ","), commitReadyInboxLimit))
+	}
+}
+
 func buildQueueDryRecommendations(report QueueDryResponse) []QueueDryRecommendation {
 	recs := make([]QueueDryRecommendation, 0, 8)
 
@@ -2325,6 +2539,9 @@ func renderCommitReady(report CommitReadyResponse) error {
 
 	if report.Evidence.Mail.Available {
 		fmt.Printf("  Agent Mail: checked=%d urgent=%d ack_required=%d\n", report.Evidence.Mail.CheckedCount, report.Evidence.Mail.UrgentCount, report.Evidence.Mail.AckRequiredCount)
+		for _, fetch := range report.Evidence.Mail.TruncatedFetches {
+			fmt.Printf("    %s\n", warnStyle.Render("inbox_truncated: "+commitReadyTruncationDiagnostic(fetch)+"; the counts are lower bounds"))
+		}
 	} else if report.Evidence.Mail.Error != "" {
 		fmt.Printf("  Agent Mail: %s\n", warnStyle.Render(report.Evidence.Mail.Error))
 	}
