@@ -533,6 +533,8 @@ func TestGenerateHandoffWithOutputAnalysis(t *testing.T) {
 func TestGenerateHandoffFillsDoneAndNextFromSessionLedger(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	const session = "handoff-ledger"
+	// The tmux session started before any of this ledger's rows.
+	installSessionCreatedTmux(t, time.Now().Add(-time.Hour))
 
 	store := assignment.NewStore(session)
 	mustAssign := func(beadID, title string, pane int) {
@@ -603,6 +605,149 @@ func TestGenerateHandoffFillsDoneAndNextFromSessionLedger(t *testing.T) {
 		if !strings.Contains(string(data), want) {
 			t.Fatalf("serialized handoff missing %q:\n%s", want, data)
 		}
+	}
+}
+
+// installSessionCreatedTmux points the tmux client at a stub tmux whose only
+// answer is #{session_created}: created as Unix seconds, or, for a zero
+// created, a failure like tmux's for a session that does not exist. The
+// generator's real tmux.SessionCreatedAtContext call runs against it.
+func installSessionCreatedTmux(t *testing.T, created time.Time) {
+	t.Helper()
+	answer := `printf "can't find session\n" >&2; exit 1`
+	if !created.IsZero() {
+		answer = fmt.Sprintf("printf '%%s\\n' %d; exit 0", created.Unix())
+	}
+	script := "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = '#{session_created}' ]; then\n    " + answer + "\n  fi\ndone\nexit 1\n"
+	stub := filepath.Join(t.TempDir(), "tmux")
+	if err := os.WriteFile(stub, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("NTM_TMUX_BINARY", stub)
+}
+
+// Review E2: the assignment ledger is keyed by session name and outlives the
+// tmux session (re-spawn relies on that), so a session re-spawned under the
+// same name finds the earlier incarnation's rows. Only rows whose state began
+// at or after this tmux session was created are its done and next work.
+func TestGenerateHandoffScopesLedgerToCurrentTmuxSession(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	const session = "handoff-respawn"
+	sessionStart := time.Now().Add(-time.Hour).Truncate(time.Second)
+	installSessionCreatedTmux(t, sessionStart)
+	lastWeek := sessionStart.Add(-7 * 24 * time.Hour)
+	thisSession := sessionStart.Add(10 * time.Minute)
+
+	store := assignment.NewStore(session)
+	for _, row := range []struct {
+		beadID, title string
+		pane          int
+		status        assignment.AssignmentStatus
+		assignedAt    time.Time
+		endedAt       time.Time // completion or failure time
+	}{
+		{"bd-old-done", "Finished last week", 1, assignment.StatusCompleted, lastWeek, lastWeek.Add(time.Hour)},
+		{"bd-old-working", "Abandoned last week", 2, assignment.StatusWorking, lastWeek, time.Time{}},
+		{"bd-old-failed", "Failed last week", 3, assignment.StatusFailed, lastWeek, lastWeek.Add(time.Hour)},
+		{"bd-carried-done", "Assigned last week, finished now", 1, assignment.StatusCompleted, lastWeek, thisSession},
+		{"bd-new-done", "Finished this session", 1, assignment.StatusCompleted, thisSession, thisSession.Add(time.Minute)},
+		{"bd-new-working", "Working this session", 2, assignment.StatusWorking, thisSession, time.Time{}},
+		{"bd-new-failed", "Failed this session", 3, assignment.StatusFailed, thisSession, thisSession.Add(time.Minute)},
+	} {
+		if _, err := store.Assign(row.beadID, row.title, row.pane, "claude", "", "work on "+row.beadID); err != nil {
+			t.Fatalf("Assign(%s): %v", row.beadID, err)
+		}
+		var err error
+		switch row.status {
+		case assignment.StatusWorking:
+			err = store.MarkWorking(row.beadID)
+		case assignment.StatusCompleted:
+			err = store.MarkCompleted(row.beadID)
+		case assignment.StatusFailed:
+			err = store.MarkFailed(row.beadID, "agent crashed")
+		}
+		if err != nil {
+			t.Fatalf("mark %s %s: %v", row.beadID, row.status, err)
+		}
+		// Backdate the row to when it happened.
+		a := store.Assignments[row.beadID]
+		a.AssignedAt = row.assignedAt
+		ended := row.endedAt
+		switch row.status {
+		case assignment.StatusCompleted:
+			a.CompletedAt = &ended
+		case assignment.StatusFailed:
+			a.FailedAt = &ended
+		}
+	}
+	if err := store.Save(); err != nil {
+		t.Fatal(err)
+	}
+
+	opts := GenerateHandoffOptions{SessionName: session, Goal: "g", Now: "n"}
+	opts.DisableIntegrations()
+	h, err := NewGenerator(t.TempDir()).GenerateHandoff(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("GenerateHandoff: %v", err)
+	}
+	var done []string
+	for _, rec := range h.DoneThisSession {
+		done = append(done, rec.Task)
+	}
+	wantDone := []string{
+		"bd-carried-done: Assigned last week, finished now",
+		"bd-new-done: Finished this session",
+	}
+	if strings.Join(done, "\n") != strings.Join(wantDone, "\n") {
+		t.Fatalf("DoneThisSession = %q, want only this session's completions %q", done, wantDone)
+	}
+	wantNext := []string{
+		"Continue bd-new-working: Working this session (working, pane 2)",
+		"Retry or reassign failed bd-new-failed: Failed this session (agent crashed)",
+	}
+	if strings.Join(h.Next, "\n") != strings.Join(wantNext, "\n") {
+		t.Fatalf("Next = %q, want only this session's rows %q", h.Next, wantNext)
+	}
+	for _, w := range h.Warnings {
+		if w.Source == "assignments" {
+			t.Fatalf("readable ledger and session start produced an enrichment warning: %+v", w)
+		}
+	}
+}
+
+// Without the running session's start the ledger cannot be scoped to it: the
+// handoff reports that instead of presenting every earlier incarnation's rows
+// as this session's work.
+func TestGenerateHandoffReportsUnscopableSessionLedger(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	const session = "handoff-gone"
+	installSessionCreatedTmux(t, time.Time{})
+
+	store := assignment.NewStore(session)
+	if _, err := store.Assign("bd-row", "Some earlier work", 1, "claude", "", "work on bd-row"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MarkCompleted("bd-row"); err != nil {
+		t.Fatal(err)
+	}
+
+	opts := GenerateHandoffOptions{SessionName: session, Goal: "g", Now: "n"}
+	opts.DisableIntegrations()
+	h, err := NewGenerator(t.TempDir()).GenerateHandoff(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("GenerateHandoff: %v", err)
+	}
+	if len(h.DoneThisSession) != 0 || len(h.Next) != 0 {
+		t.Fatalf("unscoped ledger produced work items: done=%+v next=%q", h.DoneThisSession, h.Next)
+	}
+	found := false
+	for _, w := range h.Warnings {
+		if w.Source == "assignments" && strings.Contains(w.Message, "session start") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("missing session start was not reported: warnings=%+v", h.Warnings)
 	}
 }
 

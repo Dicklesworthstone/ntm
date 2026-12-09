@@ -708,6 +708,9 @@ func TestConfirmRotationRecordsCompactionAndProfileInHistory(t *testing.T) {
 			if !cfg.TryCompactFirst {
 				t.Fatal("fixture must exercise the default compaction-first preference")
 			}
+			// The request is due: usage (90%) is at or above the rotate
+			// threshold, so a compaction that ends below it averts it.
+			cfg.RotateThreshold = 0.85
 			compactor := NewCompactor(monitor, CompactorConfig{MinReduction: 0.10, BuiltinTimeout: time.Millisecond, SummarizeTimeout: time.Millisecond})
 			r := NewRotator(RotatorConfig{Monitor: monitor, Compactor: compactor, Spawner: spawner, Config: cfg, SourcePersona: "reviewer"})
 			r.lifecycle = rotation.NewLifecycleCoordinator()
@@ -741,7 +744,10 @@ func TestConfirmRotationRecordsCompactionAndProfileInHistory(t *testing.T) {
 				if !result.Success || result.State != RotationStateAborted || len(spawner.spawnedPanes) != 0 {
 					t.Fatalf("compaction did not avert the rotation: %+v spawned=%v", result, spawner.spawnedPanes)
 				}
-				if rec.CompactionResult != "success" || rec.CompactionMethod != string(CompactionBuiltin) || !rec.Success ||
+				// No replacement took over, so the averted record is not
+				// written as a successful rotation; builds that read only
+				// success must not count it as one.
+				if rec.CompactionResult != "success" || rec.CompactionMethod != string(CompactionBuiltin) || rec.Success ||
 					rec.Method != RotationThresholdExceeded || rec.ContextBefore != 90 || rec.ContextAfter != 20 {
 					t.Fatalf("averted record = %+v", rec)
 				}
@@ -758,6 +764,104 @@ func TestConfirmRotationRecordsCompactionAndProfileInHistory(t *testing.T) {
 			}
 			if stats.AvertedRotations != 0 || stats.TotalRotations != 1 || stats.CompactionSuccesses != 0 {
 				t.Fatalf("post-compaction rotation stats = %+v", stats)
+			}
+		})
+	}
+}
+
+// A compaction averts a rotation only if it takes usage from at or above the
+// rotate threshold to below it. Meeting the compactor's 10-point reduction
+// target is not enough: 95% -> 85% under an 80% threshold averts nothing (the
+// coordinator asks again next tick), and compacting an agent already under the
+// threshold averts a rotation that was never due. Neither may be recorded as
+// averted. Covers both compaction paths a pending request can take: confirm
+// --action=compact and the compaction-first preference of a confirmed rotate.
+func TestCompactionRecordsAvertedOnlyWhenUsageCrossesRotateThreshold(t *testing.T) {
+	savedDelay := MaxRotationDelay
+	MaxRotationDelay = 5 * time.Millisecond
+	t.Cleanup(func() { MaxRotationDelay = savedDelay })
+
+	const agentID = "test__cc_1"
+	for _, tc := range []struct {
+		name           string
+		action         ConfirmAction
+		pendingPercent float64
+		beforeStatus   string
+		afterStatus    string
+		wantAverted    bool
+		wantError      string
+	}{
+		{"compact leaves usage above threshold", ConfirmCompact, 95,
+			`{"context_used":190000,"context_limit":200000}`, `{"context_used":170000,"context_limit":200000}`, false,
+			"compaction succeeded but usage 85.0% is still at or above the rotation threshold 80.0%; rotation was not averted"},
+		{"compact takes usage below threshold", ConfirmCompact, 95,
+			`{"context_used":190000,"context_limit":200000}`, `{"context_used":100000,"context_limit":200000}`, true,
+			"compaction succeeded, rotation not needed"},
+		{"compact on a request that was not due", ConfirmCompact, 75,
+			`{"context_used":150000,"context_limit":200000}`, `{"context_used":60000,"context_limit":200000}`, false,
+			"compaction succeeded, rotation not needed"},
+		{"compaction-first rotate on a request that was not due", ConfirmRotate, 75,
+			`{"context_used":150000,"context_limit":200000}`, `{"context_used":60000,"context_limit":200000}`, false,
+			"compaction succeeded, rotation not needed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			originalHistory := DefaultRotationHistoryStore
+			DefaultRotationHistoryStore = NewRotationHistoryStoreWithPath(filepath.Join(t.TempDir(), "rotations.jsonl"))
+			t.Cleanup(func() { DefaultRotationHistoryStore = originalHistory })
+
+			monitor := NewContextMonitor(DefaultMonitorConfig())
+			monitor.RegisterAgent(agentID, "%1", "claude-opus-4")
+			monitor.UpdateFromRobotMode(agentID, tc.beforeStatus)
+			spawner := &compactingPaneSpawner{MockPaneSpawner: NewMockPaneSpawner(), monitor: monitor, agentID: agentID, afterStatus: tc.afterStatus}
+			spawner.panes = []tmux.Pane{{ID: "%1", Title: agentID, Type: tmux.AgentClaude}}
+			cfg := config.DefaultContextRotationConfig()
+			cfg.RotateThreshold = 0.80
+			compactor := NewCompactor(monitor, CompactorConfig{MinReduction: 0.10, BuiltinTimeout: time.Millisecond, SummarizeTimeout: time.Millisecond})
+			r := NewRotator(RotatorConfig{Monitor: monitor, Compactor: compactor, Spawner: spawner, Config: cfg})
+			r.lifecycle = rotation.NewLifecycleCoordinator()
+			r.EnqueuePendingRotation("test", agentID, "%1", tc.pendingPercent, t.TempDir())
+
+			result := r.ConfirmRotationContext(stdcontext.Background(), agentID, tc.action, 0)
+			if got := spawner.sentKeys["%1"]; len(got) == 0 || got[0] != "/compact" {
+				t.Fatalf("compaction was not attempted: keys=%v result=%+v", spawner.sentKeys, result)
+			}
+			// Every case's compaction met the 10-point target and no
+			// replacement was started.
+			if !result.Success || result.State != RotationStateAborted || result.Error != tc.wantError || len(spawner.spawnedPanes) != 0 {
+				t.Fatalf("result = %+v spawned=%v, want aborted success with %q", result, spawner.spawnedPanes, tc.wantError)
+			}
+
+			records, err := DefaultRotationHistoryStore.ReadAll()
+			if err != nil {
+				t.Fatal(err)
+			}
+			stats, err := DefaultRotationHistoryStore.GetStats()
+			if err != nil {
+				t.Fatal(err)
+			}
+			failed, err := DefaultRotationHistoryStore.ReadFailed()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(failed) != 0 || stats.TotalRotations != 0 || stats.SuccessCount != 0 || stats.FailureCount != 0 {
+				t.Fatalf("no rotation was attempted, yet history reports one: failed=%+v stats=%+v", failed, stats)
+			}
+			if !tc.wantAverted {
+				if len(records) != 0 || stats.AvertedRotations != 0 {
+					t.Fatalf("compaction that averted nothing was recorded: records=%+v stats=%+v", records, stats)
+				}
+				return
+			}
+			if len(records) != 1 {
+				t.Fatalf("history records = %+v, want exactly the averted request", records)
+			}
+			rec := records[0]
+			if !rec.Averted || rec.Success || rec.Method != RotationThresholdExceeded || !rec.CompactionTried ||
+				rec.CompactionResult != "success" || rec.ContextBefore != 95 || rec.ContextAfter != 50 || rec.NewPaneID != "" {
+				t.Fatalf("averted record = %+v", rec)
+			}
+			if stats.AvertedRotations != 1 || stats.CompactionAttempts != 1 || stats.CompactionSuccesses != 1 {
+				t.Fatalf("averted stats = %+v", stats)
 			}
 		})
 	}

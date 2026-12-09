@@ -488,10 +488,17 @@ func TestRotationCheckerSessionAgeIgnoresAvertedRotations(t *testing.T) {
 	if err := store.Append(averted); err != nil {
 		t.Fatal(err)
 	}
+	// Earlier builds of the averted feature wrote averted requests with
+	// success true; the history file may still hold them.
+	legacy := *averted
+	legacy.ID, legacy.Timestamp, legacy.Success = "rot-legacy-averted", time.Now().Add(-30*time.Second), true
+	if err := store.Append(&legacy); err != nil {
+		t.Fatal(err)
+	}
 
 	got, ok := prod.lastPaneRotatedAt(session, paneID, agentID)
 	if !ok || !got.Equal(rotatedAt) {
-		t.Fatalf("lastPaneRotatedAt = %v, %v; want the real rotation at %v, not the averted request at %v", got, ok, rotatedAt, averted.Timestamp)
+		t.Fatalf("lastPaneRotatedAt = %v, %v; want the real rotation at %v, not an averted request (%v, legacy %v)", got, ok, rotatedAt, averted.Timestamp, legacy.Timestamp)
 	}
 }
 

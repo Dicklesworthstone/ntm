@@ -473,7 +473,9 @@ func (m *Model) fetchScanStatusWithContext(ctx context.Context) tea.Cmd {
 		if scanCfg != nil {
 			langs, excludes, policyErr := scanCfg.ResolveScanLanguages(opts.Languages, opts.ExcludeLanguages)
 			if errors.Is(policyErr, config.ErrAllScanLanguagesDisabled) {
-				return ScanStatusMsg{Status: "clean", Gen: gen}
+				// Policy disabled every language, so no scan ran: there is
+				// no result, which is not a clean tree.
+				return ScanStatusMsg{Status: "unavailable", Gen: gen}
 			}
 			if policyErr != nil {
 				return ScanStatusMsg{Status: "error", Err: policyErr, Gen: gen}

@@ -134,6 +134,12 @@ func TestContextConfirmCommandExecutesPersistedChoice(t *testing.T) {
 			if !cfg.ContextRotation.TryCompactFirst {
 				t.Fatal("fixture must preserve the default automatic compaction preference")
 			}
+			if mode == "compact" {
+				// The pending request (75%) is due under this threshold, so
+				// the compaction to 15% averts it. Under the default 95% it
+				// was never due and compaction averts nothing.
+				cfg.ContextRotation.RotateThreshold = 0.70
+			}
 			ctxmon.DefaultPendingRotationStore = ctxmon.NewPendingRotationStoreWithPath(pendingPath)
 			ctxmon.DefaultRotationHistoryStore = ctxmon.NewRotationHistoryStore()
 			t.Cleanup(func() {
@@ -1053,7 +1059,9 @@ func assertCompactionAvertedInStats(t *testing.T, session, agentID, persona stri
 		t.Fatalf("averted rotation produced %d history records (replay must not add one), want 1: %+v", len(records), records)
 	}
 	rec := records[0]
-	if !rec.Averted || !rec.Success || !rec.CompactionTried || rec.CompactionResult != "success" ||
+	// No replacement took over, so the averted record is written with success
+	// false and counts as neither a successful nor a failed rotation.
+	if !rec.Averted || rec.Success || !rec.CompactionTried || rec.CompactionResult != "success" ||
 		rec.CompactionMethod != string(ctxmon.CompactionBuiltin) || rec.Profile != persona ||
 		rec.SessionName != session || rec.AgentID != agentID || rec.AgentType != "claude" ||
 		rec.Method != ctxmon.RotationThresholdExceeded || rec.NewPaneID != "" {

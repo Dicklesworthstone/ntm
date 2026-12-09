@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Dicklesworthstone/ntm/internal/config"
 	ctxmon "github.com/Dicklesworthstone/ntm/internal/context"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
@@ -300,12 +302,90 @@ func TestRotateContextManualCmd_CompactionSkipAndFullManualRotate(t *testing.T) 
 			t.Fatalf("expected 1 averted rotation record, got %+v", records)
 		}
 		rec := records[0]
-		if !rec.Averted || !rec.Success || rec.Method != ctxmon.RotationManual || rec.Profile != "architect" ||
+		// An averted request replaced no agent: success is false, averted true.
+		if !rec.Averted || rec.Success || rec.Method != ctxmon.RotationManual || rec.Profile != "architect" ||
 			!rec.CompactionTried || rec.CompactionResult != "success" || rec.CompactionMethod != string(ctxmon.CompactionBuiltin) ||
 			rec.AgentType != "claude" || rec.ContextBefore != 85 || rec.ContextAfter != 45 {
 			t.Fatalf("averted manual rotation record = %+v", rec)
 		}
 	})
+
+	// Review E1(b): --if-needed compacts whenever usage reaches the warn
+	// threshold, but a rotation was due only at the rotate threshold. Compacting
+	// an agent already under it averted nothing and must not be recorded as
+	// averted. A plain manual rotation replaces the agent whatever its usage,
+	// so a compaction that skips it did avert it.
+	for _, tc := range []struct {
+		name          string
+		loadConfig    bool // config.Default(): rotate_threshold 0.95, try_compact_first on
+		args          []string
+		before, after int
+		wantAverted   bool
+	}{
+		// The reviewer's case: --if-needed takes compact-first and the 95%
+		// threshold from config; the agent is at 85%.
+		{"if_needed_with_config_compacts_agent_under_threshold", true, []string{"--if-needed"}, 170000, 90000, false},
+		{"if_needed_compacts_agent_under_flag_threshold", false, []string{"--compact-first", "--if-needed"}, 150000, 60000, false},
+		{"explicit_manual_rotation_averted_by_compaction", false, []string{"--compact-first"}, 150000, 60000, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			isolateContextRotationStores(t)
+			if tc.loadConfig {
+				cfg = config.Default()
+				if cfg.ContextRotation.RotateThreshold != 0.95 || !cfg.ContextRotation.TryCompactFirst {
+					t.Fatalf("fixture expects the default 0.95 threshold with compact-first, got %+v", cfg.ContextRotation)
+				}
+			}
+			spawner := &fakeContextPaneSpawner{panes: []tmux.Pane{{ID: "%1", Index: 1, Title: "demo__cc_1", Type: tmux.AgentClaude}}}
+			deps := rotateContextManualDeps{
+				resolve:    func(_ context.Context, name string) (string, error) { return name, nil },
+				projectDir: func(_ context.Context, _ string) (string, error) { return workDir, nil },
+				spawner:    spawner,
+				seedMonitor: func(_ context.Context, monitor *ctxmon.ContextMonitor, session, agentID string) (string, string, error) {
+					monitor.RegisterAgentWithTranscript(agentID, "%1", "claude-sonnet-4", "claude", session, "")
+					monitor.UpdateFromRobotMode(agentID, fmt.Sprintf(`status line {"context_used": %d, "context_limit": 200000}`, tc.before))
+					return "%1", "claude", nil
+				},
+				refreshAfterCompact: func(_ context.Context, monitor *ctxmon.ContextMonitor, _, agentID, _ string) {
+					monitor.UpdateFromRobotMode(agentID, fmt.Sprintf(`status line {"context_used": %d, "context_limit": 200000}`, tc.after))
+				},
+				sourcePersona: func(_ context.Context, _ string) (string, error) { return "architect", nil },
+			}
+
+			jsonOutput = false
+			var out bytes.Buffer
+			cmd := newRotateContextManualCmdWithDeps(&deps)
+			cmd.SetOut(&out)
+			cmd.SetErr(&out)
+			cmd.SetArgs(append([]string{"demo", "demo__cc_1"}, tc.args...))
+			if err := cmd.Execute(); err != nil {
+				t.Fatalf("manual %v failed: %v\n%s", tc.args, err, out.String())
+			}
+			if !strings.Contains(out.String(), "✓ Compaction successful") || !strings.Contains(out.String(), "Replacement rotation skipped for demo__cc_1") ||
+				spawner.spawnCalls != 0 || len(spawner.sentKeys) != 1 || spawner.sentKeys[0] != "%1:/compact" {
+				t.Fatalf("expected a successful compaction and a skipped rotation: spawns=%d keys=%v\n%s", spawner.spawnCalls, spawner.sentKeys, out.String())
+			}
+
+			records, err := ctxmon.DefaultRotationHistoryStore.ReadAll()
+			if err != nil {
+				t.Fatalf("ReadAll: %v", err)
+			}
+			if !tc.wantAverted {
+				if len(records) != 0 {
+					t.Fatalf("compaction of an agent under the rotate threshold was recorded: %+v", records)
+				}
+				return
+			}
+			if len(records) != 1 {
+				t.Fatalf("expected 1 averted manual rotation record, got %+v", records)
+			}
+			rec := records[0]
+			if !rec.Averted || rec.Success || rec.Method != ctxmon.RotationManual || rec.Profile != "architect" ||
+				rec.ContextBefore != 75 || rec.ContextAfter != 30 {
+				t.Fatalf("averted manual rotation record = %+v", rec)
+			}
+		})
+	}
 
 	t.Run("insufficient_compaction_rotation_records_prior_compaction", func(t *testing.T) {
 		isolateContextRotationStores(t)
@@ -411,4 +491,59 @@ func TestRotateContextManualCmd_CompactionSkipAndFullManualRotate(t *testing.T) 
 			t.Fatalf("expected 1 persisted manual rotation record, got %+v", records)
 		}
 	})
+}
+
+// Review E3/E6: an averted request is neither a rotation nor a failure. Earlier
+// builds of the averted feature wrote it with success true, this build with
+// success false; `rotate context history --failed` must list neither encoding,
+// both must display as averted, and the list footer must not call history
+// entries rotations.
+func TestRotateContextHistorySeparatesAvertedRequests(t *testing.T) {
+	isolateContextRotationStores(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	for i, rec := range []ctxmon.RotationRecord{
+		{ID: "rot-ok", SessionName: "demo", AgentID: "demo__cc_1", Method: ctxmon.RotationThresholdExceeded, Success: true},
+		{ID: "rot-failed", SessionName: "demo", AgentID: "demo__cc_2", Method: ctxmon.RotationThresholdExceeded, FailureReason: "spawn failed"},
+		// This build's encoding: no replacement took over.
+		{ID: "rot-averted", SessionName: "demo", AgentID: "demo__cc_3", Method: ctxmon.RotationThresholdExceeded, Averted: true, CompactionTried: true, CompactionResult: "success"},
+		// The encoding earlier builds of the averted feature wrote.
+		{ID: "rot-averted-legacy", SessionName: "demo", AgentID: "demo__cc_4", Method: ctxmon.RotationThresholdExceeded, Success: true, Averted: true, CompactionTried: true, CompactionResult: "success"},
+	} {
+		rec.Timestamp = now.Add(time.Duration(i) * time.Second)
+		if err := ctxmon.DefaultRotationHistoryStore.Append(&rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	jsonOutput = true
+	for name, args := range map[string][]string{"all sessions": nil, "one session": {"demo"}} {
+		raw, err := captureStdout(t, func() error { return runContextRotationHistory(args, 20, true) })
+		if err != nil {
+			t.Fatalf("%s: history --failed: %v", name, err)
+		}
+		var got RotationHistoryResult
+		if err := json.Unmarshal([]byte(raw), &got); err != nil {
+			t.Fatalf("%s: history JSON %q: %v", name, raw, err)
+		}
+		if len(got.Records) != 1 || got.Records[0].ID != "rot-failed" || got.TotalCount != 1 {
+			t.Fatalf("%s: history --failed = %+v, want only the failed rotation", name, got)
+		}
+	}
+
+	records, err := ctxmon.DefaultRotationHistoryStore.ReadAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var text bytes.Buffer
+	if err := (&RotationHistoryResult{Records: records, TotalCount: 9, Showing: len(records)}).Text(&text); err != nil {
+		t.Fatal(err)
+	}
+	rendered := text.String()
+	if n := strings.Count(rendered, "averted by compaction"); n != 2 {
+		t.Fatalf("history shows %d averted rows, want both encodings shown as averted:\n%s", n, rendered)
+	}
+	if !strings.Contains(rendered, "Showing 4 of 9 history entries (rotations and compaction-averted requests).") ||
+		strings.Contains(rendered, "rotations. Use --last") {
+		t.Fatalf("history footer does not label entries correctly:\n%s", rendered)
+	}
 }

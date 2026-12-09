@@ -50,11 +50,17 @@ type RotationRecord struct {
 	CompactionMethod string `json:"compaction_method,omitempty"` // "builtin", "summarize", etc.
 
 	// Rotation result
-	Method  RotationMethod `json:"method"` // threshold, manual, etc.
-	Success bool           `json:"success"`
-	// Averted marks a rotation request that compaction resolved: context fell
-	// below the threshold, so no replacement agent was started and the
-	// original conversation was kept. It is not a rotation of the pane.
+	Method RotationMethod `json:"method"` // threshold, manual, etc.
+	// Success reports whether a replacement agent took over. An averted
+	// request replaced nothing, so it is written with success false; history
+	// files from earlier builds may hold averted records with success true.
+	// Readers must test Averted before Success (see RotationFailed).
+	Success bool `json:"success"`
+	// Averted marks a rotation request that compaction resolved (decided by
+	// RotationAvertedByCompaction): the rotation was due, compaction brought
+	// context below the rotation threshold, so no replacement agent was
+	// started and the original conversation was kept. It is not a rotation of
+	// the pane, and not a failed one.
 	Averted       bool    `json:"averted,omitempty"`
 	FailureReason string  `json:"failure_reason,omitempty"`
 	SummaryTokens int     `json:"summary_tokens"`
@@ -264,6 +270,13 @@ func (s *RotationHistoryStore) ReadForSession(session string) ([]RotationRecord,
 	return result, nil
 }
 
+// RotationFailed reports whether the record is a rotation that was attempted
+// and failed. An averted request is not a failure, however its Success field
+// was written (false now, true by earlier builds).
+func (r *RotationRecord) RotationFailed() bool {
+	return !r.Averted && !r.Success
+}
+
 // ReadFailed reads only failed rotation records.
 func (s *RotationHistoryStore) ReadFailed() ([]RotationRecord, error) {
 	records, err := s.ReadAll()
@@ -273,7 +286,7 @@ func (s *RotationHistoryStore) ReadFailed() ([]RotationRecord, error) {
 
 	var result []RotationRecord
 	for _, r := range records {
-		if !r.Success {
+		if r.RotationFailed() {
 			result = append(result, r)
 		}
 	}
@@ -320,7 +333,8 @@ func (s *RotationHistoryStore) Clear() error {
 //
 // TotalRotations, SuccessCount, FailureCount, the averages and the by-method
 // counts cover rotations that were actually attempted. Requests that compaction
-// resolved are counted in AvertedRotations instead, and appear in the
+// resolved (Averted records, whatever their Success field) are counted in
+// AvertedRotations instead, and appear in the
 // compaction counts and in the by-agent-type and by-profile breakdowns, which
 // count every recorded rotation request.
 type RotationStats struct {
@@ -448,12 +462,47 @@ func compactionOutcome(result *CompactionResult) string {
 	return "failed"
 }
 
+// compactionUsageBefore is the usage a compaction started from: its own
+// measurement, or contextBefore (the usage that triggered the request) when
+// it reported none.
+func compactionUsageBefore(compaction *CompactionResult, contextBefore float64) float64 {
+	if compaction != nil && compaction.UsageBefore > 0 {
+		return compaction.UsageBefore
+	}
+	return contextBefore
+}
+
+// RotationAvertedByCompaction reports whether compaction is what resolved a
+// rotation request, the condition for recording it as averted. Compaction must
+// have met its reduction target and left usage below rotateThreshold, and the
+// rotation must have been due when compaction began. A threshold request
+// (pending confirmation, coordinator compact-first, --if-needed) is due only
+// if usage was at or above rotateThreshold; an explicit request, a manual
+// rotation that replaces the agent whatever its usage, is due by itself.
+// rotateThreshold is a fraction (0.95 = 95%); usages are percentages, and
+// contextBefore stands in when the compaction measured no starting usage.
+func RotationAvertedByCompaction(compaction *CompactionResult, rotateThreshold, contextBefore float64, explicit bool) bool {
+	if compaction == nil || !compaction.Success || rotateThreshold <= 0 {
+		return false
+	}
+	thresholdPercent := rotateThreshold * 100
+	if compaction.UsageAfter >= thresholdPercent {
+		return false
+	}
+	return explicit || compactionUsageBefore(compaction, contextBefore) >= thresholdPercent
+}
+
 // NewAvertedRotationRecord builds the history record for a rotation request
-// that compaction resolved without starting a replacement agent. compaction
-// must be the successful attempt; its measured before/after usage is recorded.
+// that compaction resolved without starting a replacement agent; callers
+// decide that with RotationAvertedByCompaction. compaction must be the
+// successful attempt; its measured before/after usage is recorded.
 // contextBefore is the usage that triggered the request, used only when the
 // compaction did not report its own starting usage. agentType may be a short
 // or long name; it is recorded in the same long form as rotation records.
+//
+// The record is written with success false: no rotation took place. Builds
+// that predate the averted field read only success, and must neither count it
+// as a completed rotation nor restart the pane's session-age clock from it.
 func NewAvertedRotationRecord(started time.Time, session, agentID, agentType, profile string, method RotationMethod, contextBefore float64, compaction *CompactionResult) *RotationRecord {
 	record := &RotationRecord{
 		ID:               newRecordID(),
@@ -462,20 +511,17 @@ func NewAvertedRotationRecord(started time.Time, session, agentID, agentType, pr
 		AgentID:          agentID,
 		AgentType:        agentTypeLong(agentType),
 		Profile:          strings.TrimSpace(profile),
-		ContextBefore:    contextBefore,
+		ContextBefore:    compactionUsageBefore(compaction, contextBefore),
 		EstimationMethod: "token_count",
 		CompactionTried:  true,
 		CompactionResult: compactionOutcome(compaction),
 		Method:           method,
-		Success:          true,
+		Success:          false,
 		Averted:          true,
 		DurationMs:       time.Since(started).Milliseconds(),
 	}
 	if compaction != nil {
 		record.CompactionMethod = string(compaction.Method)
-		if compaction.UsageBefore > 0 {
-			record.ContextBefore = compaction.UsageBefore
-		}
 		record.ContextAfter = compaction.UsageAfter
 	}
 	return record

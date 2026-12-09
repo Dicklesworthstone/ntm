@@ -1,7 +1,10 @@
 package context
 
 import (
+	"encoding/json"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -208,6 +211,83 @@ func TestRotationHistoryStore_ReadFailed(t *testing.T) {
 		if r.Success {
 			t.Error("ReadFailed() returned a successful record")
 		}
+	}
+}
+
+// An averted request replaced no agent, so it is written with success false.
+// Builds that predate the averted field read only success: from a true value
+// they count a completed rotation and restart the pane's session-age clock.
+// This build must also read the success-true averted records that earlier
+// builds of the averted feature wrote, as averted and never as failures.
+func TestAvertedRotationRecordEncodingAcrossBuilds(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "rotations.jsonl")
+	store := NewRotationHistoryStoreWithPath(path)
+	compaction := &CompactionResult{Success: true, Method: CompactionBuiltin, UsageBefore: 96, UsageAfter: 40}
+	for _, record := range []*RotationRecord{
+		{ID: "rot-ok", Timestamp: time.Now(), SessionName: "s", AgentID: "s__cc_1", Method: RotationThresholdExceeded, Success: true},
+		{ID: "rot-failed", Timestamp: time.Now(), SessionName: "s", AgentID: "s__cc_2", Method: RotationThresholdExceeded, FailureReason: "spawn failed"},
+		NewAvertedRotationRecord(time.Now(), "s", "s__cc_3", "cc", "", RotationThresholdExceeded, 96, compaction),
+	} {
+		if err := store.Append(record); err != nil {
+			t.Fatal(err)
+		}
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// What a build without the averted field decodes from each line.
+	oldBuildSuccesses := 0
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		var old struct {
+			ID      string `json:"id"`
+			Success bool   `json:"success"`
+		}
+		if err := json.Unmarshal([]byte(line), &old); err != nil {
+			t.Fatal(err)
+		}
+		if old.Success {
+			oldBuildSuccesses++
+			if old.ID != "rot-ok" {
+				t.Fatalf("a build that reads only success sees %s as a completed rotation: %s", old.ID, line)
+			}
+		}
+		if strings.Contains(line, `"averted":true`) && !strings.Contains(line, `"success":false`) {
+			t.Fatalf("averted record is not written with success false: %s", line)
+		}
+	}
+	if oldBuildSuccesses != 1 {
+		t.Fatalf("a build that reads only success counts %d completed rotations, want 1", oldBuildSuccesses)
+	}
+
+	// The averted encoding written by earlier builds of this feature.
+	legacy := `{"id":"rot-legacy-averted","timestamp":"2026-12-08T04:00:00Z","session_name":"s","agent_id":"s__cc_4","agent_type":"claude","context_before_percent":97,"estimation_method":"token_count","compaction_tried":true,"compaction_result":"success","compaction_method":"builtin","method":"threshold_exceeded","success":true,"averted":true,"summary_tokens":0,"context_after_percent":30,"duration_ms":5}` + "\n"
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(legacy); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	failed, err := store.ReadFailed()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(failed) != 1 || failed[0].ID != "rot-failed" {
+		t.Fatalf("ReadFailed = %+v, want only the failed rotation", failed)
+	}
+	stats, err := store.GetStats()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.TotalRotations != 2 || stats.SuccessCount != 1 || stats.FailureCount != 1 || stats.AvertedRotations != 2 {
+		t.Fatalf("stats = %+v, want 2 rotations (1 ok, 1 failed) and 2 averted requests", stats)
 	}
 }
 

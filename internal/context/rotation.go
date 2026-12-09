@@ -2468,7 +2468,11 @@ func (r *Rotator) rotateAgentContext(ctx stdcontext.Context, session, agentID, w
 				result.State = RotationStateAborted
 				result.Error = "compaction succeeded, rotation not needed"
 				result.Duration = time.Since(startTime)
-				r.recordAvertedRotation(startTime, session, agentID, agentTypeLong(string(oldPane.Type)), m, contextUsage, compactResult)
+				// Usage already under the threshold before compaction means
+				// compaction averted nothing; such a request records nothing.
+				if RotationAvertedByCompaction(compactResult, r.config.RotateThreshold, contextUsage, m == RotationManual) {
+					r.recordAvertedRotation(startTime, session, agentID, agentTypeLong(string(oldPane.Type)), m, contextUsage, compactResult)
+				}
 				return result
 			}
 		}
@@ -3532,8 +3536,16 @@ func (r *Rotator) ConfirmRotationContext(ctx stdcontext.Context, agentID string,
 			result.Success = true
 			result.State = RotationStateAborted
 			result.Error = "compaction succeeded, rotation not needed"
-			// A pending request is a threshold rotation; compaction resolved it.
-			r.recordAvertedRotation(result.Timestamp, pendingCopy.SessionName, agentID, agentTypeLong(string(agentType)), RotationThresholdExceeded, pendingCopy.ContextPercent, compactResult)
+			// A pending request is a threshold rotation. Compaction resolved
+			// it only if it took usage from at or above the rotation
+			// threshold to below it; a reduction that met the compactor's
+			// target but left usage over the threshold averted nothing.
+			if RotationAvertedByCompaction(compactResult, r.config.RotateThreshold, pendingCopy.ContextPercent, false) {
+				r.recordAvertedRotation(result.Timestamp, pendingCopy.SessionName, agentID, agentTypeLong(string(agentType)), RotationThresholdExceeded, pendingCopy.ContextPercent, compactResult)
+			} else if thresholdPercent := r.config.RotateThreshold * 100; r.config.RotateThreshold > 0 && compactResult.UsageAfter >= thresholdPercent {
+				result.Error = fmt.Sprintf("compaction succeeded but usage %.1f%% is still at or above the rotation threshold %.1f%%; rotation was not averted",
+					compactResult.UsageAfter, thresholdPercent)
+			}
 		} else {
 			result.State = RotationStateFailed
 			result.Error = "compaction failed"

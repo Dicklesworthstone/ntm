@@ -606,6 +606,18 @@ func (g *Generator) GenerateHandoff(ctx context.Context, opts GenerateHandoffOpt
 // first prompt for the next agent, not a copy of the session's whole ledger.
 const maxHandoffLedgerItems = 10
 
+// ledgerRowTime is when a ledger row's current state began: its completion or
+// failure time when recorded, else when it was assigned.
+func ledgerRowTime(a *assignment.Assignment) time.Time {
+	switch {
+	case a.Status == assignment.StatusCompleted && a.CompletedAt != nil:
+		return *a.CompletedAt
+	case a.Status == assignment.StatusFailed && a.FailedAt != nil:
+		return *a.FailedAt
+	}
+	return a.AssignedAt
+}
+
 // enrichWithSessionAssignments fills DoneThisSession and Next from the
 // session's durable assignment ledger (~/.ntm/sessions/<session>/assignments.json),
 // the record `ntm assign` and the work coordinator keep of which beads this
@@ -615,9 +627,15 @@ const maxHandoffLedgerItems = 10
 //     continue (rows already being cleared are being released, not continued);
 //   - failed assignments still need a retry or reassignment decision.
 //
-// The read is side-effect free and fail-closed: a corrupt ledger is returned as
-// an error (recorded as an enrichment warning), never presented as a session
-// that did nothing.
+// The ledger is keyed by session name and outlives the tmux session, so a
+// session re-spawned under the same name inherits every earlier incarnation's
+// rows. Only rows whose state began at or after the running tmux session was
+// created belong to this session.
+//
+// The read is side-effect free and fail-closed: a corrupt ledger, or a session
+// whose start cannot be read, is returned as an error (recorded as an
+// enrichment warning), never presented as a session that did nothing or as
+// earlier sessions' work.
 func (g *Generator) enrichWithSessionAssignments(ctx context.Context, h *Handoff) error {
 	if err := requireGeneratorContext(ctx, "enrich handoff with session assignments"); err != nil {
 		return err
@@ -642,8 +660,24 @@ func (g *Generator) enrichWithSessionAssignments(ctx context.Context, h *Handoff
 		return a.BeadID
 	}
 
+	rows := store.List()
+	if len(rows) == 0 {
+		return requireGeneratorContext(ctx, "enrich handoff with session assignments")
+	}
+	sessionStart, err := tmux.SessionCreatedAtContext(ctx, h.Session)
+	if err != nil {
+		if cancelErr := requireGeneratorContext(ctx, "enrich handoff with session assignments"); cancelErr != nil {
+			return cancelErr
+		}
+		return fmt.Errorf("read tmux session start to scope the assignment ledger to this session: %w", err)
+	}
+
 	var completed, active, failed []*assignment.Assignment
-	for _, a := range store.List() {
+	for _, a := range rows {
+		if ledgerRowTime(a).Before(sessionStart) {
+			// An earlier incarnation of this session name.
+			continue
+		}
 		switch a.Status {
 		case assignment.StatusCompleted:
 			completed = append(completed, a)
@@ -658,14 +692,8 @@ func (g *Generator) enrichWithSessionAssignments(ctx context.Context, h *Handoff
 		}
 	}
 
-	completedAt := func(a *assignment.Assignment) time.Time {
-		if a.CompletedAt != nil {
-			return *a.CompletedAt
-		}
-		return a.AssignedAt
-	}
 	sort.SliceStable(completed, func(i, j int) bool {
-		if ti, tj := completedAt(completed[i]), completedAt(completed[j]); !ti.Equal(tj) {
+		if ti, tj := ledgerRowTime(completed[i]), ledgerRowTime(completed[j]); !ti.Equal(tj) {
 			return ti.Before(tj)
 		}
 		return completed[i].BeadID < completed[j].BeadID

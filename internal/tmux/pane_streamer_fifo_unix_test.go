@@ -185,15 +185,20 @@ func TestPaneStreamerStopReleasesIdlePipePaneReader(t *testing.T) {
 		}
 	}
 	// Let the shell finish echoing so the reader is parked in an idle Read.
+	// Bounded: a pane that never stops producing output fails the test
+	// instead of hanging the package.
 	const quietPeriod = 300 * time.Millisecond
 	quiet := time.NewTimer(quietPeriod)
 	defer quiet.Stop()
+	quietDeadline := time.After(10 * time.Second)
 	for idle := false; !idle; {
 		select {
 		case <-events:
 			quiet.Reset(quietPeriod)
 		case <-quiet.C:
 			idle = true
+		case <-quietDeadline:
+			t.Fatalf("pane output did not pause for %s within 10s, so the reader never went idle", quietPeriod)
 		}
 	}
 
@@ -326,19 +331,50 @@ func labelledGoroutines(t *testing.T, key, value string) int {
 	if err := pprof.Lookup("goroutine").WriteTo(&profile, 1); err != nil {
 		t.Fatalf("goroutine profile: %v", err)
 	}
+	total, err := countLabelledGoroutines(profile.String(), key, value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return total
+}
+
+// countLabelledGoroutines sums the goroutine counts of the records in a debug=1
+// goroutine profile that carry the label key=value. Records are separated by
+// blank lines; the first one starts with the "goroutine profile: total N"
+// header, which is not part of the record.
+func countLabelledGoroutines(profile, key, value string) (int, error) {
 	label := fmt.Sprintf("%q:%q", key, value)
 	total := 0
-	for _, record := range strings.Split(profile.String(), "\n\n") {
+	for _, record := range strings.Split(profile, "\n\n") {
+		if strings.HasPrefix(record, "goroutine profile:") {
+			_, record, _ = strings.Cut(record, "\n")
+		}
 		if !strings.Contains(record, "\n# labels: {") || !strings.Contains(record, label) {
 			continue
 		}
 		var n int
 		if _, err := fmt.Sscanf(record, "%d @", &n); err != nil {
-			t.Fatalf("parse goroutine profile record %q: %v", record, err)
+			return 0, fmt.Errorf("parse goroutine profile record %q: %w", record, err)
 		}
 		total += n
 	}
-	return total
+	return total, nil
+}
+
+// The labelled record may sort first in the profile, right after its header.
+func TestCountLabelledGoroutinesSkipsProfileHeader(t *testing.T) {
+	t.Parallel()
+	const profile = "goroutine profile: total 4\n" +
+		"2 @ 0x1 0x2\n# labels: {\"ntm_test_pane_stream\":\"m1\"}\n#\t0x1\tmain.reader+0x10\t/x.go:1\n\n" +
+		"1 @ 0x3\n#\t0x3\tmain.other+0x10\t/x.go:2\n\n" +
+		"1 @ 0x4\n# labels: {\"ntm_test_pane_stream\":\"m1\"}\n#\t0x4\tmain.flusher+0x10\t/x.go:3\n"
+	got, err := countLabelledGoroutines(profile, "ntm_test_pane_stream", "m1")
+	if err != nil || got != 3 {
+		t.Fatalf("countLabelledGoroutines = %d, %v; want 3 labelled goroutines", got, err)
+	}
+	if got, err := countLabelledGoroutines(profile, "ntm_test_pane_stream", "m2"); err != nil || got != 0 {
+		t.Fatalf("countLabelledGoroutines(other marker) = %d, %v; want 0", got, err)
+	}
 }
 
 func TestPaneStreamerClampsSubRuneMaxBytesPerEvent(t *testing.T) {

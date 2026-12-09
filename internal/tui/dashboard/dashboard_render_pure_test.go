@@ -1,7 +1,10 @@
 package dashboard
 
 import (
+	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -445,6 +448,50 @@ func TestTickerBugsSegmentFollowsScanResult(t *testing.T) {
 				t.Fatalf("ticker = %q, want segment %q", ticker, tc.want)
 			}
 		})
+	}
+}
+
+// Review E5: when scanner policy disables every language the dashboard's scan
+// fetch runs no scan. That is not a clean tree, so the ticker must keep the
+// not-scanned "Bugs: --" instead of "Bugs: OK". Drives the production fetch
+// with a configured UBS path the policy check refuses to run.
+func TestScanFetchWithEveryLanguageDisabledReportsNoScan(t *testing.T) {
+	dir := t.TempDir()
+	ubs := filepath.Join(dir, "ubs")
+	// Present so the scanner counts as installed; a run would fail loudly.
+	if err := os.WriteFile(ubs, []byte("#!/bin/sh\necho 'ubs must not run when every language is disabled' >&2\nexit 99\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	cfg.Scanner.UBSPath = ubs
+	cfg.Scanner.Defaults.Languages = []string{"go"}
+	cfg.Scanner.Tools.Disabled = []string{"go"}
+	if _, _, err := cfg.Scanner.ResolveScanLanguages(nil, nil); !errors.Is(err, config.ErrAllScanLanguagesDisabled) {
+		t.Fatalf("fixture policy must disable every language, got %v", err)
+	}
+
+	m := New("test", "")
+	m.cfg = cfg
+	m.projectDir = t.TempDir()
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 400, Height: 50})
+	m = updated.(Model)
+
+	msg, ok := m.fetchScanStatusWithContext(context.Background())().(ScanStatusMsg)
+	if !ok {
+		t.Fatal("scan fetch did not return a ScanStatusMsg")
+	}
+	if msg.Status == "clean" || msg.Status == "" || msg.Err != nil {
+		t.Fatalf("scan fetch with every language disabled = %+v, want a not-scanned status", msg)
+	}
+	updated, _ = m.Update(msg)
+	m = updated.(Model)
+	updated, _ = m.Update(DashboardTickMsg(time.Now()))
+	m = updated.(Model)
+	if ticker := status.StripANSI(m.tickerPanel.View()); !strings.Contains(ticker, "Bugs: --") {
+		t.Fatalf("ticker = %q, want the not-scanned segment %q", ticker, "Bugs: --")
+	}
+	if badge := m.renderScanBadge(); strings.Contains(status.StripANSI(badge), "clean") {
+		t.Fatalf("scan badge = %q claims a clean scan", badge)
 	}
 }
 

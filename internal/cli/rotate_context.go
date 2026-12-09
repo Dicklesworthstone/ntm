@@ -169,7 +169,9 @@ func (r *RotationHistoryResult) Text(w io.Writer) error {
 	}
 
 	if r.TotalCount > r.Showing {
-		fmt.Fprintf(w, "\n%sShowing %d of %d rotations. Use --last for more.%s\n",
+		// History holds averted requests as well as rotations, so the counts
+		// are of entries.
+		fmt.Fprintf(w, "\n%sShowing %d of %d history entries (rotations and compaction-averted requests). Use --last for more.%s\n",
 			colorize(t.Surface1), r.Showing, r.TotalCount, colorize(t.Text))
 	}
 
@@ -197,7 +199,7 @@ func runContextRotationHistory(args []string, limit int, failedOnly bool) error 
 		if failedOnly {
 			var filtered []ctxmon.RotationRecord
 			for _, r := range records {
-				if !r.Success {
+				if r.RotationFailed() {
 					filtered = append(filtered, r)
 				}
 			}
@@ -1185,8 +1187,11 @@ func runRotateContextManual(ctx context.Context, opts rotateContextManualOptions
 		}
 	}
 	if !shouldRotate && (opts.IfNeeded || (opts.CompactFirst && compactResult != nil && compactResult.Success)) {
-		if compactResult != nil && compactResult.Success {
-			// Compaction, not the threshold check, resolved this request.
+		// A plain manual rotation replaces the agent whatever its usage, so a
+		// compaction that skips it averted it. Under --if-needed a rotation
+		// was due only if usage was at or above --rotate-threshold before
+		// compaction; compacting an agent already under it averted nothing.
+		if ctxmon.RotationAvertedByCompaction(compactResult, opts.RotateThreshold, 0, !opts.IfNeeded) {
 			record := ctxmon.NewAvertedRotationRecord(started, session, opts.AgentID, agentType, profile, ctxmon.RotationManual, 0, compactResult)
 			if recordErr := ctxmon.RecordRotation(record); recordErr != nil {
 				slog.Warn("failed to persist averted rotation history", "session", session, "agent", opts.AgentID, "error", recordErr)
