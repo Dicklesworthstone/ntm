@@ -212,6 +212,9 @@ func (e *Engine) EvaluateForceRelease(ctx context.Context, mode string, op Force
 	decision.Allowed = true
 	decision.ApprovalStatus = string(state.ApprovalConsumed)
 	decision.Message = "approval " + record.ID + " consumed for this force-release attempt"
+	if DecisionSLBEvidence(record).Label() != "" {
+		decision.Message += "; approved by " + DecidedBy(record)
+	}
 	return decision, nil
 }
 

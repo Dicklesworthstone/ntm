@@ -498,15 +498,24 @@ func (e *Engine) syncSLBDecision(ctx context.Context, approval *state.Approval) 
 		slog.Warn("slb decision lacks bound reviewer evidence; approval stays pending", "approval", approval.ID, "slb_request", requestID)
 		return false
 	}
+	// The decision is applied whatever its assurance (bd-4tam8: record and
+	// surface, never gate); the evidence travels in the decision's provenance.
+	evidence := slbReviewEvidence(status, deciding)
+	verifiedCtx := context.WithValue(
+		WithActorProvenance(ctx, "slb_verified=1;reviewer="+sanitizeProvenanceValue(deciding.Reviewer)+evidence),
+		slbVerifiedContextKey{},
+		true,
+	)
 	if status.Status == "approved" {
-		verifiedCtx := context.WithValue(
-			WithActorProvenance(ctx, "slb_verified=1;reviewer="+sanitizeProvenanceValue(deciding.Reviewer)),
-			slbVerifiedContextKey{},
-			true,
-		)
 		err = e.Approve(verifiedCtx, approval.ID, "slb:"+deciding.Reviewer)
 	} else {
-		err = e.Deny(ctx, approval.ID, "slb:"+deciding.Reviewer, deciding.Comments)
+		// Older slb reports no assurance; its rejections stay recorded as
+		// before, without provenance.
+		denyCtx := ctx
+		if evidence != "" {
+			denyCtx = verifiedCtx
+		}
+		err = e.Deny(denyCtx, approval.ID, "slb:"+deciding.Reviewer, deciding.Comments)
 	}
 	if err != nil {
 		slog.Warn("could not apply slb decision to approval", "approval", approval.ID, "slb_request", requestID, "slb_status", status.Status, "error", err)
@@ -552,6 +561,95 @@ func slbDecisionReview(requestID, requester string, status *tools.SLBRequestStat
 		}
 	}
 	return review, true
+}
+
+// Provenance keys for the review evidence slb 0.6+ reports with a decision.
+const (
+	slbPolicyProvenanceKey    = "slb_approval_policy"
+	slbAssuranceProvenanceKey = "slb_assurance"
+)
+
+// slbReviewEvidence renders the deciding review's approval policy (falling
+// back to the request's) and assurance as provenance fields, so a same-host
+// approval, which slb labels low assurance, is never recorded as plain
+// authorization. It is empty for slb releases that report neither.
+func slbReviewEvidence(status *tools.SLBRequestStatus, review tools.SLBReview) string {
+	policy := review.ApprovalPolicy
+	if policy == "" && status != nil {
+		policy = status.ApprovalPolicy
+	}
+	var b strings.Builder
+	if v := sanitizeProvenanceValue(policy); v != "" {
+		b.WriteString(";" + slbPolicyProvenanceKey + "=" + v)
+	}
+	if v := sanitizeProvenanceValue(review.Assurance); v != "" {
+		b.WriteString(";" + slbAssuranceProvenanceKey + "=" + v)
+	}
+	return b.String()
+}
+
+// SLBEvidence is the review policy and assurance slb recorded for a decision
+// ntm applied from an slb review. Both are empty for native decisions and for
+// slb releases before 0.6, which report neither.
+type SLBEvidence struct {
+	ApprovalPolicy string
+	Assurance      string
+}
+
+// DecisionSLBEvidence reads the slb evidence recorded with a's decision. Only
+// provenance written by an slb-verified decision is read; the values of every
+// other provenance source are sanitized and cannot spell these keys.
+func DecisionSLBEvidence(a *state.Approval) SLBEvidence {
+	if a == nil {
+		return SLBEvidence{}
+	}
+	prov := parseActorProvenance(a.ApprovedProvenance)
+	if prov["slb_verified"] != "1" {
+		return SLBEvidence{}
+	}
+	return SLBEvidence{ApprovalPolicy: prov[slbPolicyProvenanceKey], Assurance: prov[slbAssuranceProvenanceKey]}
+}
+
+// Label describes the evidence for a decision line: "low assurance: same_host"
+// for anything slb did not record as independent review, "assurance:
+// independent" for independent review, and "" when slb reported nothing.
+func (s SLBEvidence) Label() string {
+	switch {
+	case s.Assurance == "independent":
+		return "assurance: independent"
+	case s.Assurance != "":
+		return "low assurance: " + s.Assurance
+	case s.ApprovalPolicy != "":
+		return "low assurance: unreported, policy " + s.ApprovalPolicy
+	default:
+		return ""
+	}
+}
+
+// DecidedBy names who decided a and, for an slb review, the assurance slb
+// recorded, e.g. "slb:reviewer (low assurance: same_host)".
+func DecidedBy(a *state.Approval) string {
+	if a == nil || a.ApprovedBy == "" {
+		return ""
+	}
+	if label := DecisionSLBEvidence(a).Label(); label != "" {
+		return a.ApprovedBy + " (" + label + ")"
+	}
+	return a.ApprovedBy
+}
+
+// Record is the JSON view of an approval: the durable record plus the slb
+// review evidence recorded with its decision.
+type Record struct {
+	state.Approval
+	SLBApprovalPolicy string `json:"slb_approval_policy,omitempty"`
+	SLBAssurance      string `json:"slb_assurance,omitempty"`
+}
+
+// NewRecord builds the JSON view of a.
+func NewRecord(a state.Approval) Record {
+	evidence := DecisionSLBEvidence(&a)
+	return Record{Approval: a, SLBApprovalPolicy: evidence.ApprovalPolicy, SLBAssurance: evidence.Assurance}
 }
 
 // Approve grants an approval request.
@@ -667,6 +765,11 @@ func (e *Engine) Deny(ctx context.Context, id string, approverID string, reason 
 	approval.ApprovedBy = approverID // Record who denied
 	approval.ApprovedAt = &now
 	approval.DeniedReason = reason
+	// A rejection applied from an slb review keeps that review's evidence,
+	// including its assurance; other denials record no provenance.
+	if ctx != nil && ctx.Value(slbVerifiedContextKey{}) == true {
+		approval.ApprovedProvenance = resolveActorProvenance(ctx, "")
+	}
 
 	ok, err := e.store.UpdateApprovalFrom(approval, state.ApprovalPending)
 	if err != nil {

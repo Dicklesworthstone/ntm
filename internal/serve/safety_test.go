@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -342,6 +343,111 @@ func TestApprovalSLBRuleSurfacesThroughHTTP(t *testing.T) {
 	}
 	if a.Status != state.ApprovalApproved || a.ApprovedBy != "approver-b" {
 		t.Fatalf("durable record = status %q approved_by %q, want approved by approver-b", a.Status, a.ApprovedBy)
+	}
+}
+
+// TestApprovalRESTSurfacesSLBAssurance: an approval a reviewer granted in the
+// installed slb under its same_host policy, which slb labels low assurance,
+// reports that policy and assurance through GET /approvals/{id}, the list and
+// the history (bd-4tam8). The server never runs slb itself (EnableSLB=false);
+// the CLI's engine applies slb's decision to the state store they share.
+func TestApprovalRESTSurfacesSLBAssurance(t *testing.T) {
+	if _, err := exec.LookPath("slb"); err != nil {
+		t.Skip("slb not installed")
+	}
+	s, store := setupTestServer(t)
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("AGENT_NAME", "")
+	t.Chdir(t.TempDir())
+	slbJSON := func(args ...string) map[string]any {
+		t.Helper()
+		cmd := exec.Command("slb", args...)
+		var stderr strings.Builder
+		cmd.Stderr = &stderr
+		out, err := cmd.Output()
+		var doc map[string]any
+		if err != nil || json.Unmarshal(out, &doc) != nil {
+			t.Fatalf("slb %s: %v\n%s%s", args[0], err, out, stderr.String())
+		}
+		return doc
+	}
+	slbJSON("init", "--json")
+	if set := slbJSON("config", "set", "general.approval_policy", "same_host", "--json"); set["approval_policy"] != "same_host" {
+		t.Fatalf("slb config set general.approval_policy same_host = %v", set)
+	}
+	requester := slbJSON("session", "start", "--agent", "requester", "--program", "ntm-test", "--model", "test", "--json")
+	reviewer := slbJSON("session", "start", "--agent", "reviewer", "--program", "ntm-test", "--model", "test", "--json")
+	requesterID, _ := requester["session_id"].(string)
+	reviewerID, _ := reviewer["session_id"].(string)
+	reviewerKey, _ := reviewer["session_key"].(string)
+	if requesterID == "" || reviewerID == "" || reviewerKey == "" {
+		t.Fatalf("slb sessions: requester %v, reviewer %v", requester, reviewer)
+	}
+
+	cliEngine := approvalpkg.New(store, nil, nil, approvalpkg.DefaultConfig())
+	t.Setenv("SLB_SESSION_ID", requesterID)
+	requested, err := cliEngine.Request(context.Background(), approvalpkg.RequestParams{
+		Action: "force_release", Resource: "internal/b.go", Reason: "holder is stale", RequestedBy: "alice", RequiresSLB: true,
+	})
+	if err != nil {
+		t.Fatalf("Request: %v", err)
+	}
+	t.Setenv("SLB_SESSION_ID", "")
+	slbRequest, mirrored := strings.CutPrefix(requested.CorrelationID, "slb:")
+	if !mirrored || slbRequest == "" {
+		t.Fatalf("CorrelationID = %q, want slb:<request_id>", requested.CorrelationID)
+	}
+	if decided := slbJSON("approve", "--json", "--session-id", reviewerID, "--session-key", reviewerKey, "--", slbRequest); decided["request_status"] != "approved" || decided["assurance"] != "same_host" {
+		t.Fatalf("slb approve = %v, want an approved request with same_host assurance", decided)
+	}
+	if checked, err := cliEngine.Check(context.Background(), requested.ID); err != nil || checked.Status != state.ApprovalApproved {
+		t.Fatalf("Check after slb approve = %+v, %v; want approved", checked, err)
+	}
+
+	serve := func(handler http.HandlerFunc, path, id string) string {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		if id != "" {
+			rctx := chi.NewRouteContext()
+			rctx.URLParams.Add("id", id)
+			req = req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rctx))
+		}
+		rec := httptest.NewRecorder()
+		handler(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s: %d %s", path, rec.Code, rec.Body.String())
+		}
+		return rec.Body.String()
+	}
+	wantEvidence := func(record map[string]any, body string) {
+		t.Helper()
+		if record["id"] != requested.ID || record["status"] != "approved" || record["approved_by"] != "slb:reviewer" ||
+			record["slb_approval_policy"] != "same_host" || record["slb_assurance"] != "same_host" {
+			t.Fatalf("approval %s\nwant %s approved by slb:reviewer with slb_approval_policy and slb_assurance same_host", body, requested.ID)
+		}
+	}
+
+	body := serve(s.handleApprovalGetV1, "/api/v1/approvals/"+requested.ID, requested.ID)
+	var got map[string]any
+	if err := json.Unmarshal([]byte(body), &got); err != nil {
+		t.Fatalf("decode get: %v\n%s", err, body)
+	}
+	wantEvidence(got, body)
+	for _, listing := range []struct {
+		path    string
+		handler http.HandlerFunc
+	}{
+		{"/api/v1/approvals", s.handleApprovalsListV1},
+		{"/api/v1/approvals/history", s.handleApprovalsHistoryV1},
+	} {
+		body := serve(listing.handler, listing.path, "")
+		var list struct {
+			Approvals []map[string]any `json:"approvals"`
+		}
+		if err := json.Unmarshal([]byte(body), &list); err != nil || len(list.Approvals) != 1 {
+			t.Fatalf("GET %s: %v\n%s\nwant one approval", listing.path, err, body)
+		}
+		wantEvidence(list.Approvals[0], body)
 	}
 }
 

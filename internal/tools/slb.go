@@ -206,9 +206,13 @@ func (a *SLBAdapter) Request(ctx context.Context, session SLBSession, command, r
 
 // SLBRequestStatus is the part of `slb status <request-id> --json` ntm acts on.
 type SLBRequestStatus struct {
-	RequestID string      `json:"request_id"`
-	Status    string      `json:"status"` // pending, approved, rejected, ...
-	Reviews   []SLBReview `json:"reviews"`
+	RequestID string `json:"request_id"`
+	Status    string `json:"status"` // pending, approved, rejected, ...
+	// ApprovalPolicy is the review policy slb 0.6+ fixed on the request:
+	// "independent", or "same_host", which slb labels low assurance. Older slb
+	// reports none.
+	ApprovalPolicy string      `json:"approval_policy,omitempty"`
+	Reviews        []SLBReview `json:"reviews"`
 }
 
 // SLBReview is one reviewer's decision on a request.
@@ -216,6 +220,12 @@ type SLBReview struct {
 	Reviewer string `json:"reviewer"`
 	Decision string `json:"decision"` // approve, reject
 	Comments string `json:"comments"`
+	// ApprovalPolicy and Assurance are the evidence slb 0.6+ records with each
+	// review. Assurance "independent" is independently authenticated review;
+	// "same_host" (same-host peer review), "legacy_local" and the rest are not.
+	// Older slb reports neither.
+	ApprovalPolicy string `json:"approval_policy,omitempty"`
+	Assurance      string `json:"assurance,omitempty"`
 }
 
 // RequestStatus reports where an slb request stands and who reviewed it. slb

@@ -249,6 +249,10 @@ func TestForceReleaseSLBLinkSurvivesRestartAndDifferentWorkingDirectory(t *testi
 	if err != nil || !approved.Allowed || approved.Created || approved.ApprovalStatus != "consumed" || approved.ApprovalID != first.ApprovalID {
 		t.Fatalf("external approval did not authorize the original operation: %+v %v", approved, err)
 	}
+	// An slb reporting no review assurance (before 0.6) reads as it always has.
+	if want := "approval " + first.ApprovalID + " consumed for this force-release attempt"; approved.Message != want {
+		t.Fatalf("message = %q, want %q", approved.Message, want)
+	}
 	spent, err := engine.EvaluateForceRelease(context.Background(), "approval", op, "", load)
 	if err != nil || spent.Allowed || spent.Created || spent.ApprovalStatus != "consumed" {
 		t.Fatalf("consumed external grant authorized another attempt: %+v %v", spent, err)
@@ -366,5 +370,148 @@ func TestSLBLinkRefusesRedirectedProject(t *testing.T) {
 	calls, err := os.ReadFile(callsPath)
 	if err != nil || strings.Contains(string(calls), "status|") {
 		t.Fatalf("queried substituted project: %q %v", calls, err)
+	}
+}
+
+// slb 0.7.0 `slb status --json` output for a same-host approval and for a
+// local-session rejection under the default independent policy, with only the
+// request and reviewer names changed.
+const (
+	slb070SameHostApproval = `{"approval_policy":"same_host","approval_policy_label":"same-host peer review (low assurance; not independently authenticated authorization)","request_id":"req-1","command":"ntm approval: force_release x","risk_tier":"dangerous","status":"approved","min_approvals":1,"approval_count":1,"rejection_count":0,"reviews":[{"approval_policy":"same_host","approval_policy_label":"same-host peer review (low assurance; not independently authenticated authorization)","assurance":"same_host","review_id":"c30fbf7d-1a33-446f-8f80-7532c3160d37","reviewer":"bob","model":"m","decision":"approve","created_at":"2026-12-09T07:32:34Z"}]}`
+	slb070LocalRejection   = `{"approval_policy":"independent","approval_policy_label":"independently authenticated authorization required","request_id":"req-1","command":"ntm approval: force_release z","risk_tier":"dangerous","status":"rejected","min_approvals":1,"approval_count":0,"rejection_count":1,"reviews":[{"approval_policy":"independent","approval_policy_label":"independently authenticated authorization required","assurance":"legacy_local","review_id":"70ab5271-fb30-4013-b07f-e419cb832563","reviewer":"bob","model":"m","decision":"reject","comments":"still active","created_at":"2026-12-09T07:32:34Z"}]}`
+)
+
+// TestCheckRecordsSLBReviewAssurance parses `slb status --json` as Check
+// reads it: the policy and assurance slb 0.6+ reports for the deciding review
+// are recorded with the decision (bd-4tam8), never gate it, and an slb that
+// reports neither is recorded exactly as before.
+func TestCheckRecordsSLBReviewAssurance(t *testing.T) {
+	installSLBLinkFixture(t)
+	store := openSLBLinkStore(t, filepath.Join(t.TempDir(), "state.db"))
+	engine := New(store, nil, nil, Config{EnableSLB: true})
+	for _, tc := range []struct {
+		name, response, provenance string
+		want                       state.ApprovalStatus
+	}{
+		{"same_host approval", slb070SameHostApproval,
+			"slb_verified=1;reviewer=bob;slb_approval_policy=same_host;slb_assurance=same_host", state.ApprovalApproved},
+		{"local rejection under independent policy", slb070LocalRejection,
+			"slb_verified=1;reviewer=bob;slb_approval_policy=independent;slb_assurance=legacy_local", state.ApprovalDenied},
+		{"request policy when the review has none",
+			`{"approval_policy":"same_host","request_id":"req-1","status":"approved","reviews":[{"assurance":"same_host","reviewer":"bob","decision":"approve"}]}`,
+			"slb_verified=1;reviewer=bob;slb_approval_policy=same_host;slb_assurance=same_host", state.ApprovalApproved},
+		{"evidence cannot add provenance keys",
+			`{"request_id":"req-1","status":"approved","reviews":[{"approval_policy":"same_host","assurance":"same_host;slb_assurance=independent","reviewer":"bob","decision":"approve"}]}`,
+			"slb_verified=1;reviewer=bob;slb_approval_policy=same_host;slb_assurance=same_host_slb_assurance_independent", state.ApprovalApproved},
+		{"pre-0.6 approval",
+			`{"request_id":"req-1","status":"approved","reviews":[{"reviewer":"bob","decision":"approve"}]}`,
+			"slb_verified=1;reviewer=bob", state.ApprovalApproved},
+		{"pre-0.6 rejection",
+			`{"request_id":"req-1","status":"rejected","reviews":[{"reviewer":"bob","decision":"reject","comments":"still active"}]}`,
+			"", state.ApprovalDenied},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// One slb project per request: a link is unique per project and
+			// request, and the fixture answers status from its project.
+			projectDir := testutil.CanonicalTempDir(t)
+			now := time.Now().UTC()
+			row := &state.Approval{
+				ID: tc.name, Action: "force_release", Resource: "reservation 17", RequestedBy: "alice",
+				RequiresSLB: true, Status: state.ApprovalPending, CreatedAt: now, ExpiresAt: now.Add(time.Hour),
+			}
+			if err := store.CreateApproval(row); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.CreateApprovalSLBLink(context.Background(), state.ApprovalSLBLink{
+				ApprovalID: row.ID, RequestID: "req-1", ProjectDir: projectDir,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(projectDir, "status-response.json"), []byte(tc.response), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if checked, err := engine.Check(context.Background(), row.ID); err != nil || checked.Status != tc.want {
+				t.Fatalf("Check() = %+v, %v; want %s", checked, err, tc.want)
+			}
+			durable, err := store.GetApproval(row.ID)
+			if err != nil || durable == nil || durable.Status != tc.want || durable.ApprovedBy != "slb:bob" {
+				t.Fatalf("durable row = %+v, %v; want %s by slb:bob", durable, err, tc.want)
+			}
+			if durable.ApprovedProvenance != tc.provenance {
+				t.Fatalf("recorded provenance = %q, want %q", durable.ApprovedProvenance, tc.provenance)
+			}
+		})
+	}
+}
+
+// A force-release admitted by a same-host slb approval goes ahead (low
+// assurance is recorded, not gated) and says who approved it at what assurance.
+func TestForceReleaseReportsSLBApprovalAssurance(t *testing.T) {
+	projectDir, _ := installSLBLinkFixture(t)
+	store := openSLBLinkStore(t, filepath.Join(t.TempDir(), "state.db"))
+	engine := New(store, nil, nil, Config{EnableSLB: true})
+	op := ForceReleaseOperation{ProjectKey: projectDir, ReservationID: 17, RequestedBy: "alice", AgentName: "RedStone", Note: "holder crashed"}
+	load := func(context.Context) (ForceReleaseLease, error) {
+		return ForceReleaseLease{Holder: "BlueLake", Path: "internal/auth/*", ProjectID: 4, CreatedAt: "2026-01-01", Exclusive: true}, nil
+	}
+	first, err := engine.EvaluateForceRelease(context.Background(), "approval", op, "", load)
+	if err != nil || !first.Created || first.Allowed || first.ApprovalStatus != "pending" {
+		t.Fatalf("initial request=%+v error=%v", first, err)
+	}
+	if err := os.WriteFile(filepath.Join(projectDir, "status-response.json"), []byte(slb070SameHostApproval), 0600); err != nil {
+		t.Fatal(err)
+	}
+	approved, err := engine.EvaluateForceRelease(context.Background(), "approval", op, "", load)
+	want := "approval " + first.ApprovalID + " consumed for this force-release attempt; approved by slb:bob (low assurance: same_host)"
+	if err != nil || !approved.Allowed || approved.ApprovalStatus != "consumed" || approved.Message != want {
+		t.Fatalf("same-host approval admission = %+v, %v; want allowed with message %q", approved, err, want)
+	}
+}
+
+func TestSLBDecisionEvidenceDisplay(t *testing.T) {
+	for _, tc := range []struct {
+		name, approvedBy, provenance string
+		wantPolicy, wantAssurance    string
+		wantDecidedBy                string
+	}{
+		{"same_host", "slb:bob", "slb_verified=1;reviewer=bob;slb_approval_policy=same_host;slb_assurance=same_host",
+			"same_host", "same_host", "slb:bob (low assurance: same_host)"},
+		{"legacy_local", "slb:bob", "slb_verified=1;reviewer=bob;slb_approval_policy=independent;slb_assurance=legacy_local",
+			"independent", "legacy_local", "slb:bob (low assurance: legacy_local)"},
+		{"independent", "slb:bob", "slb_verified=1;reviewer=bob;slb_approval_policy=independent;slb_assurance=independent",
+			"independent", "independent", "slb:bob (assurance: independent)"},
+		{"policy without assurance", "slb:bob", "slb_verified=1;reviewer=bob;slb_approval_policy=same_host",
+			"same_host", "", "slb:bob (low assurance: unreported, policy same_host)"},
+		{"pre-0.6 slb", "slb:bob", "slb_verified=1;reviewer=bob", "", "", "slb:bob"},
+		{"native approval", "carol", "uid=501;pane=%3", "", "", "carol"},
+		{"keys outside an slb-verified decision", "carol", "auth=oidc;principal=carol;slb_assurance=independent", "", "", "carol"},
+		{"undecided", "", "", "", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := state.Approval{ID: "appr-1", Status: state.ApprovalApproved, ApprovedBy: tc.approvedBy, ApprovedProvenance: tc.provenance}
+			if got := DecisionSLBEvidence(&a); got.ApprovalPolicy != tc.wantPolicy || got.Assurance != tc.wantAssurance {
+				t.Fatalf("DecisionSLBEvidence = %+v, want policy %q assurance %q", got, tc.wantPolicy, tc.wantAssurance)
+			}
+			if got := DecidedBy(&a); got != tc.wantDecidedBy {
+				t.Fatalf("DecidedBy = %q, want %q", got, tc.wantDecidedBy)
+			}
+			raw, err := json.Marshal(NewRecord(a))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var view map[string]any
+			if err := json.Unmarshal(raw, &view); err != nil {
+				t.Fatal(err)
+			}
+			if view["id"] != "appr-1" || view["status"] != "approved" {
+				t.Fatalf("record JSON lost the approval's own fields: %s", raw)
+			}
+			for key, want := range map[string]string{"slb_approval_policy": tc.wantPolicy, "slb_assurance": tc.wantAssurance} {
+				got, present := view[key]
+				if (want == "") == present || (present && got != want) {
+					t.Fatalf("record JSON %s = %v (present %t), want %q: %s", key, got, present, want, raw)
+				}
+			}
+		})
 	}
 }

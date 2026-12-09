@@ -56,11 +56,12 @@ func setupTestStore(t *testing.T) *state.Store {
 // approvals") and slb has no external reviewer identity yet. Its documented
 // way for cooperating local agents to approve is a project opted into
 // "same_host" peer review, which slb labels low assurance (bd-eebmp). The
-// project here opts in before any request, as slb requires.
+// project here opts in before any request, as slb requires. ntm records the
+// policy and assurance slb reports for each review with the decision, and
+// does not gate on them (bd-4tam8).
 //
 // No-Claim: green does not prove ntm handles an independent-policy approval
-// (slb cannot produce one locally), and ntm does not record that an slb
-// approval was a low-assurance same-host review.
+// (slb cannot produce one locally).
 func TestRequestMirrorsToInstalledSLB(t *testing.T) {
 	if _, err := exec.LookPath("slb"); err != nil {
 		t.Skip("slb not installed")
@@ -148,6 +149,31 @@ func TestRequestMirrorsToInstalledSLB(t *testing.T) {
 			t.Fatalf("slb %s: %v\n%s%s\nwant request_status %q", verb, err, out, stderr.String(), wantStatus)
 		}
 	}
+	// The decision ntm records must carry the policy and assurance slb itself
+	// reports for the review, read here from slb rather than assumed.
+	wantEvidence := func(decided *state.Approval, slbRequest string) {
+		t.Helper()
+		cmd := exec.Command("slb", "status", "--json", "--", slbRequest)
+		var stderr strings.Builder
+		cmd.Stderr = &stderr
+		out, err := cmd.Output()
+		var status struct {
+			Reviews []struct {
+				ApprovalPolicy string `json:"approval_policy"`
+				Assurance      string `json:"assurance"`
+			} `json:"reviews"`
+		}
+		if err != nil || json.Unmarshal(out, &status) != nil || len(status.Reviews) != 1 ||
+			status.Reviews[0].ApprovalPolicy != "same_host" || status.Reviews[0].Assurance != "same_host" {
+			t.Fatalf("slb status %s: %v\n%s%s\nwant one same_host review", slbRequest, err, out, stderr.String())
+		}
+		prov := parseActorProvenance(decided.ApprovedProvenance)
+		if prov["slb_verified"] != "1" || prov["reviewer"] != "reviewer" ||
+			prov["slb_approval_policy"] != status.Reviews[0].ApprovalPolicy || prov["slb_assurance"] != status.Reviews[0].Assurance {
+			t.Fatalf("recorded provenance %q, want slb's review evidence (policy %q, assurance %q)",
+				decided.ApprovedProvenance, status.Reviews[0].ApprovalPolicy, status.Reviews[0].Assurance)
+		}
+	}
 
 	if checked, err := engine.Check(ctx, mirrored.ID); err != nil || checked.Status != state.ApprovalPending {
 		t.Fatalf("before any slb review: %+v, %v; want pending", checked, err)
@@ -157,6 +183,10 @@ func TestRequestMirrorsToInstalledSLB(t *testing.T) {
 	if err != nil || approved.Status != state.ApprovalApproved || approved.ApprovedBy != "slb:reviewer" {
 		t.Fatalf("after slb approve: %+v, %v; want approved by slb:reviewer", approved, err)
 	}
+	wantEvidence(approved, requestID)
+	if durable, err := store.GetApproval(mirrored.ID); err != nil || durable == nil || durable.ApprovedProvenance != approved.ApprovedProvenance {
+		t.Fatalf("durable approval %+v, %v; want the recorded evidence %q", durable, err, approved.ApprovedProvenance)
+	}
 
 	rejected := request("internal/c.go")
 	rejectedRequest, _ := strings.CutPrefix(rejected.CorrelationID, "slb:")
@@ -165,6 +195,7 @@ func TestRequestMirrorsToInstalledSLB(t *testing.T) {
 	if err != nil || denied.Status != state.ApprovalDenied || denied.DeniedReason != "holder is still active" {
 		t.Fatalf("after slb reject: %+v, %v; want denied with the reviewer's reason", denied, err)
 	}
+	wantEvidence(denied, rejectedRequest)
 }
 
 func TestNewEngine(t *testing.T) {

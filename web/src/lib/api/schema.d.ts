@@ -5857,6 +5857,8 @@ export interface components {
             reason: string;
             requestor: string;
             resource: string;
+            slb_approval_policy?: string;
+            slb_assurance?: string;
             slb_required: boolean;
             status: string;
         };
@@ -5892,6 +5894,8 @@ export interface components {
             request_id?: string;
             requestor: string;
             resource: string;
+            slb_approval_policy?: string;
+            slb_assurance?: string;
             slb_required: boolean;
             status: string;
             /** @description Whether the operation succeeded. */
@@ -12986,6 +12990,8 @@ export interface components {
             total_unread?: number;
         };
         SnapshotAgentMailStats: {
+            /** @description Ack unknown */
+            ack_unknown?: number;
             /** @description Pane */
             pane?: string;
             /** @description Pending ack */
@@ -13036,6 +13042,8 @@ export interface components {
             has_handoff: boolean;
             /** @description Mail unread */
             mail_unread: number;
+            /** @description Mail unread lower bound */
+            mail_unread_lower_bound?: boolean;
             /** @description Mail urgent */
             mail_urgent: number;
             /** @description Pending ack */

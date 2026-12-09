@@ -1128,21 +1128,30 @@ type Approval struct {
 	ExpiresAt   time.Time `json:"expires_at"`
 	ApprovedBy  string    `json:"approved_by,omitempty"`
 	ApprovedAt  time.Time `json:"approved_at,omitempty"`
+	// SLBApprovalPolicy and SLBAssurance are the evidence slb 0.6+ recorded
+	// with a decision taken from an slb review. Assurance "same_host" is slb's
+	// low-assurance same-host peer review, not independent authorization.
+	// Both are absent for native decisions and older slb.
+	SLBApprovalPolicy string `json:"slb_approval_policy,omitempty"`
+	SLBAssurance      string `json:"slb_assurance,omitempty"`
 }
 
 // approvalFromState converts a durable approval record to its REST shape.
 func approvalFromState(a *state.Approval) Approval {
+	evidence := approvalpkg.DecisionSLBEvidence(a)
 	out := Approval{
-		ID:          a.ID,
-		Action:      a.Action,
-		Resource:    a.Resource,
-		Requestor:   a.RequestedBy,
-		Reason:      a.Reason,
-		SLBRequired: a.RequiresSLB,
-		Status:      string(a.Status),
-		CreatedAt:   a.CreatedAt,
-		ExpiresAt:   a.ExpiresAt,
-		ApprovedBy:  a.ApprovedBy,
+		ID:                a.ID,
+		Action:            a.Action,
+		Resource:          a.Resource,
+		Requestor:         a.RequestedBy,
+		Reason:            a.Reason,
+		SLBRequired:       a.RequiresSLB,
+		Status:            string(a.Status),
+		CreatedAt:         a.CreatedAt,
+		ExpiresAt:         a.ExpiresAt,
+		ApprovedBy:        a.ApprovedBy,
+		SLBApprovalPolicy: evidence.ApprovalPolicy,
+		SLBAssurance:      evidence.Assurance,
 	}
 	if a.ApprovedAt != nil {
 		out.ApprovedAt = *a.ApprovedAt

@@ -251,7 +251,7 @@ func runApprove(token string, jsonOutput bool) error {
 	fmt.Printf("✓ Approved: %s\n", token)
 	fmt.Printf("  Action:   %s\n", appr.Action)
 	fmt.Printf("  Resource: %s\n", appr.Resource)
-	fmt.Printf("  Approved by: %s at %s\n", appr.ApprovedBy, appr.ApprovedAt.Format(time.RFC3339))
+	fmt.Printf("  Approved by: %s at %s\n", approval.DecidedBy(appr), appr.ApprovedAt.Format(time.RFC3339))
 	return nil
 }
 
@@ -499,7 +499,7 @@ func runApproveShow(token string, jsonOutput bool) error {
 	if jsonOutput {
 		return json.NewEncoder(os.Stdout).Encode(map[string]interface{}{
 			"success":  true,
-			"approval": appr,
+			"approval": approval.NewRecord(*appr),
 		})
 	}
 
@@ -518,7 +518,7 @@ func runApproveShow(token string, jsonOutput bool) error {
 	fmt.Printf("  Expires At:   %s\n", appr.ExpiresAt.Format(time.RFC3339))
 
 	if appr.ApprovedBy != "" {
-		fmt.Printf("  Decided By:   %s\n", appr.ApprovedBy)
+		fmt.Printf("  Decided By:   %s\n", approval.DecidedBy(appr))
 	}
 	if appr.ApprovedAt != nil {
 		fmt.Printf("  Decided At:   %s\n", appr.ApprovedAt.Format(time.RFC3339))
@@ -550,13 +550,14 @@ func runApproveHistory(jsonOutput bool) error {
 	}
 
 	if jsonOutput {
-		if history == nil {
-			history = []state.Approval{}
+		records := make([]approval.Record, 0, len(history))
+		for _, appr := range history {
+			records = append(records, approval.NewRecord(appr))
 		}
 		return json.NewEncoder(os.Stdout).Encode(map[string]interface{}{
 			"success":   true,
-			"approvals": history,
-			"count":     len(history),
+			"approvals": records,
+			"count":     len(records),
 		})
 	}
 
@@ -571,7 +572,7 @@ func runApproveHistory(jsonOutput bool) error {
 		fmt.Printf("    Resource:  %s\n", appr.Resource)
 		fmt.Printf("    Requested: %s by %s\n", appr.CreatedAt.Format(time.RFC3339), appr.RequestedBy)
 		if appr.ApprovedBy != "" {
-			fmt.Printf("    Decided:   by %s\n", appr.ApprovedBy)
+			fmt.Printf("    Decided:   by %s\n", approval.DecidedBy(&appr))
 		}
 		if appr.ApprovedAt != nil {
 			fmt.Printf("    Decided At: %s\n", appr.ApprovedAt.Format(time.RFC3339))

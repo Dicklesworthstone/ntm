@@ -25361,6 +25361,12 @@
           "resource": {
             "type": "string"
           },
+          "slb_approval_policy": {
+            "type": "string"
+          },
+          "slb_assurance": {
+            "type": "string"
+          },
           "slb_required": {
             "type": "boolean"
           },
@@ -25457,6 +25463,12 @@
             "type": "string"
           },
           "resource": {
+            "type": "string"
+          },
+          "slb_approval_policy": {
+            "type": "string"
+          },
+          "slb_assurance": {
             "type": "string"
           },
           "slb_required": {
@@ -48286,6 +48298,10 @@
       "SnapshotAgentMailStats": {
         "type": "object",
         "properties": {
+          "ack_unknown": {
+            "type": "integer",
+            "description": "Ack unknown"
+          },
           "pane": {
             "type": "string",
             "description": "Pane"
@@ -48412,6 +48428,10 @@
           "mail_unread": {
             "type": "integer",
             "description": "Mail unread"
+          },
+          "mail_unread_lower_bound": {
+            "type": "boolean",
+            "description": "Mail unread lower bound"
           },
           "mail_urgent": {
             "type": "integer",
