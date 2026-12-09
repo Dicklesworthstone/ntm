@@ -258,7 +258,7 @@ func (m *EnsembleManager) SpawnEnsemble(ctx context.Context, cfg *EnsembleConfig
 	orchestrator.TmuxClient = m.tmuxClient()
 
 	plan := &swarm.SwarmPlan{Sessions: []swarm.SessionSpec{sessionSpec}}
-	createResult, createErr := orchestrator.CreateSessionsContext(ctx, plan)
+	createResult, createErr := m.createEnsembleSession(ctx, orchestrator, plan)
 	if err := ctx.Err(); err != nil {
 		return interrupted(err)
 	}

@@ -1167,7 +1167,7 @@ func (m *EnsembleManager) ResumeRun(ctx context.Context, store *CheckpointStore,
 			agentType = string(tmux.AgentClaude)
 		}
 
-		assignments, targets, err := m.ensureSessionPanesForModes(ctx, sessionName, opts.ProjectDir, canonicalToRun, agentType)
+		assignments, targets, err := m.ensureSessionPanesForModes(ctx, sessionName, opts.ProjectDir, meta.Question, opts.Synthesis.Strategy, canonicalToRun, agentType)
 		if err != nil {
 			meta.Status = EnsembleError
 			_ = store.SaveMetadata(*meta)
@@ -1493,7 +1493,7 @@ func (m *EnsembleManager) RerunMode(ctx context.Context, store *CheckpointStore,
 		return nil, fmt.Errorf("update metadata active: %w", err)
 	}
 
-	assignments, targets, err := m.ensureSessionPanesForModes(ctx, sessionName, opts.ProjectDir, []string{mode.ID}, agentType)
+	assignments, targets, err := m.ensureSessionPanesForModes(ctx, sessionName, opts.ProjectDir, meta.Question, opts.Synthesis.Strategy, []string{mode.ID}, agentType)
 	if err != nil {
 		return nil, err
 	}
@@ -1696,10 +1696,79 @@ func (m *EnsembleManager) loadOrBuildCheckpointContext(
 	return pack, nil
 }
 
+// createEnsembleSession creates the one tmux session plan describes for an
+// ensemble and binds the ensemble's stops to it (see BindStopToSession). The
+// ensemble's state must already be saved under the session name.
+//
+// The binding is the session new-session created, observed by the
+// orchestrator right after it (swarm.CreateSessionResult.Lifetime), not
+// whatever the name resolves to once every pane is split and laid out: the
+// session can be killed or renamed and other work can take the name in that
+// time. If the name no longer resolves to the created session at the end,
+// the creation fails without binding the ensemble to it, so the ensemble's
+// panes are not launched into, and its stops cannot reach, what now holds
+// the name.
+//
+// Until a created session is recorded, stops act only on the session the
+// ensemble was already bound to, or on none (recordSessionCreationPending).
+// A session that was created but cannot be recorded is reported as a creation
+// error; stops refuse it.
+func (m *EnsembleManager) createEnsembleSession(ctx context.Context, orchestrator *swarm.SessionOrchestrator, plan *swarm.SwarmPlan) (*swarm.OrchestrationResult, error) {
+	if plan == nil || len(plan.Sessions) != 1 {
+		return nil, errors.New("an ensemble plan must describe exactly one tmux session")
+	}
+	name := plan.Sessions[0].Name
+	if err := recordSessionCreationPending(name); err != nil {
+		return nil, fmt.Errorf("record that ensemble session %q is being created: %w", name, err)
+	}
+	result, createErr := orchestrator.CreateSessionsContext(ctx, plan)
+	if result == nil || len(result.Sessions) == 0 || !result.Sessions[0].Created {
+		return result, createErr
+	}
+	created := result.Sessions[0].Lifetime
+	if created == nil {
+		return result, errors.Join(createErr, fmt.Errorf("record the tmux session created for ensemble %q (stops will refuse it): %w", name, result.Sessions[0].LifetimeErr))
+	}
+	// The session exists even if ctx was canceled after creating it; it is
+	// the ensemble's, so check and record it regardless.
+	observeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), tmux.DefaultCommandTimeout)
+	defer cancel()
+	checkErr := m.tmuxClient().CheckSessionLifetimeContext(observeCtx, *created)
+	if errors.Is(checkErr, tmux.ErrSessionIdentityChanged) {
+		return result, errors.Join(createErr, fmt.Errorf("the tmux session created for ensemble %q (%s) was killed or renamed while it was being set up, and the name no longer resolves to it; the ensemble was not bound to what holds the name now: %w", name, created.ID, checkErr))
+	}
+	// A check that failed for another reason says nothing about the session;
+	// it is still the one this attempt created, so stops may act on it.
+	if err := recordCreatedSession(name, *created); err != nil {
+		return result, errors.Join(createErr, fmt.Errorf("record the tmux session created for ensemble %q (stops will refuse it): %w", name, err))
+	}
+	if checkErr != nil {
+		return result, errors.Join(createErr, fmt.Errorf("confirm the tmux session created for ensemble %q is still under its name: %w", name, checkErr))
+	}
+	return result, createErr
+}
+
+// newRecoveredSession is the state saved for an ensemble run that is resumed
+// or rerun under sessionName without saved state.
+func newRecoveredSession(sessionName, question string, strategy SynthesisStrategy) *EnsembleSession {
+	if strategy == "" {
+		strategy = DefaultSynthesisConfig().Strategy
+	}
+	return &EnsembleSession{
+		SessionName:       sessionName,
+		Question:          question,
+		Status:            EnsembleActive,
+		SynthesisStrategy: strategy,
+		CreatedAt:         time.Now().UTC(),
+	}
+}
+
 func (m *EnsembleManager) ensureSessionPanesForModes(
 	ctx context.Context,
 	sessionName string,
 	projectDir string,
+	question string,
+	strategy SynthesisStrategy,
 	modeIDs []string,
 	agentType string,
 ) ([]ModeAssignment, map[string]string, error) {
@@ -1722,7 +1791,34 @@ func (m *EnsembleManager) ensureSessionPanesForModes(
 
 	now := time.Now().UTC()
 
-	if !client.SessionExists(sessionName) {
+	// A failed check is not an absent session: the ensemble's own session
+	// may hold the name, and creating one would only be refused.
+	exists, err := client.SessionExistsContext(ctx, sessionName)
+	if err != nil {
+		return nil, nil, fmt.Errorf("check whether ensemble session %q exists: %w", sessionName, err)
+	}
+	if !exists {
+		// The binding to the session created below is kept with the
+		// ensemble's saved state, which a run that is resumed or rerun
+		// without one does not have yet. If no session comes of it, that
+		// state must not claim an active ensemble.
+		var recovered *EnsembleSession
+		if _, err := LoadSession(sessionName); errors.Is(err, os.ErrNotExist) {
+			recovered = newRecoveredSession(sessionName, question, strategy)
+			if err := SaveSession(sessionName, recovered); err != nil {
+				return nil, nil, fmt.Errorf("save ensemble state for session %q: %w", sessionName, err)
+			}
+		}
+		fail := func(err error) ([]ModeAssignment, map[string]string, error) {
+			if recovered != nil {
+				recovered.Status = EnsembleError
+				recovered.Error = err.Error()
+				if saveErr := SaveSession(sessionName, recovered); saveErr != nil {
+					err = errors.Join(err, fmt.Errorf("mark the ensemble state saved for session %q failed: %w", sessionName, saveErr))
+				}
+			}
+			return nil, nil, err
+		}
 		paneSpecs := make([]swarm.PaneSpec, len(modeIDs))
 		for i := range modeIDs {
 			paneSpecs[i] = swarm.PaneSpec{
@@ -1738,22 +1834,22 @@ func (m *EnsembleManager) ensureSessionPanesForModes(
 			Panes:     paneSpecs,
 		}
 		plan := &swarm.SwarmPlan{Sessions: []swarm.SessionSpec{spec}}
-		createRes, createErr := orchestrator.CreateSessionsContext(ctx, plan)
+		createRes, createErr := m.createEnsembleSession(ctx, orchestrator, plan)
 		if createErr != nil || createRes == nil || len(createRes.Sessions) == 0 || createRes.Sessions[0].Error != nil {
 			if createErr == nil && createRes != nil && len(createRes.Sessions) > 0 {
 				createErr = createRes.Sessions[0].Error
 			}
-			return nil, nil, fmt.Errorf("create ensemble session %q: %w", sessionName, createErr)
+			return fail(fmt.Errorf("create ensemble session %q: %w", sessionName, createErr))
 		}
 		if firstWin, winErr := client.GetFirstWindowContext(ctx, sessionName); winErr == nil {
 			_, _ = client.RunContext(ctx, "resize-window", "-t", tmux.ExactTarget(fmt.Sprintf("%s:%d", sessionName, firstWin)), "-x", "240", "-y", "80")
 		}
 		if _, launchErr := launcher.LaunchSession(ctx, spec, 150*time.Millisecond); launchErr != nil {
-			return nil, nil, fmt.Errorf("launch agents in session %q: %w", sessionName, launchErr)
+			return fail(fmt.Errorf("launch agents in session %q: %w", sessionName, launchErr))
 		}
 		panes, err := client.GetPanesContext(ctx, sessionName)
 		if err != nil {
-			return nil, nil, fmt.Errorf("get panes for session %q: %w", sessionName, err)
+			return fail(fmt.Errorf("get panes for session %q: %w", sessionName, err))
 		}
 		targets := buildPaneTargetMap(sessionName, panes)
 		assignments := make([]ModeAssignment, 0, len(modeIDs))
@@ -2219,16 +2315,7 @@ func (m *EnsembleManager) syncSessionAssignments(sessionName, question string, s
 	}
 	state, err := LoadSession(sessionName)
 	if err != nil || state == nil {
-		if strategy == "" {
-			strategy = DefaultSynthesisConfig().Strategy
-		}
-		state = &EnsembleSession{
-			SessionName:       sessionName,
-			Question:          question,
-			Status:            EnsembleActive,
-			SynthesisStrategy: strategy,
-			CreatedAt:         time.Now().UTC(),
-		}
+		state = newRecoveredSession(sessionName, question, strategy)
 	}
 	for _, u := range updated {
 		replaced := false

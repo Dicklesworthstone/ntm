@@ -387,6 +387,7 @@ results for remediation instead of reporting a verified outcome.
 | Code | Meaning |
 |------|---------|
 | `SESSION_NOT_FOUND` | Session does not exist |
+| `SESSION_IDENTITY_CHANGED` | The name no longer resolves to the tmux session the operation is bound to (killed or renamed away, possibly replaced; server restarted; or NTM has no record of creating it). A session may exist under the name; nothing was done to it. REST 409 |
 | `PANE_NOT_FOUND` | Pane does not exist |
 | `TOOL_NOT_FOUND` | External tool not installed |
 | `PROJECT_NOT_FOUND` | Project does not exist |

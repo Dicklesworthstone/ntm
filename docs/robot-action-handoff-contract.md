@@ -48,6 +48,10 @@ All robot errors use the `error_code` field with stable string identifiers.
 ```go
 // Resource errors - target doesn't exist
 SESSION_NOT_FOUND      // Session name not found in tmux
+SESSION_IDENTITY_CHANGED // The name does not resolve to the tmux session the operation
+                       // is bound to (killed or renamed away, maybe replaced by other
+                       // work; server restarted; or NTM never recorded creating it).
+                       // A session may exist under the name; nothing was done to it.
 PANE_NOT_FOUND         // Pane index doesn't exist
 BEAD_NOT_FOUND         // Bead ID not found
 ENSEMBLE_NOT_FOUND     // Ensemble doesn't exist
@@ -127,6 +131,7 @@ All error responses include:
 | `RESOURCE_BUSY` | Yes | Short delay (100-500ms), max 5 attempts |
 | `CURSOR_EXPIRED` | No | Requires resync (not retry) |
 | `*_NOT_FOUND` | No | Different action required |
+| `SESSION_IDENTITY_CHANGED` | No | Inspect what holds the name; act on it explicitly if it should go |
 | `INVALID_*` | No | Fix input, then retry |
 | `DEPENDENCY_MISSING` | No | Install dependency first |
 | `INTERNAL_ERROR` | Maybe | Single retry with delay |
@@ -329,6 +334,7 @@ All transports (CLI JSON, REST, SSE, WebSocket) MUST:
 | `RATE_LIMITED` | 429 |
 | `TIMEOUT` | 504 |
 | `RESOURCE_BUSY` | 409 |
+| `SESSION_IDENTITY_CHANGED` | 409 |
 | `DEPENDENCY_MISSING` | 503 |
 | `INTERNAL_ERROR` | 500 |
 

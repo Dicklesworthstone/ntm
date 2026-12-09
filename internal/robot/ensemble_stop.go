@@ -15,6 +15,15 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
 
+// ErrCodeSessionIdentityChanged means a session name no longer resolves to
+// the physical tmux session the operation is bound to: that session was
+// killed or renamed away (other work may hold the name now, and a renamed
+// session's agents may still run), its tmux server restarted, or NTM has no
+// record of having created it (its creation failed or is still running).
+// Nothing was done to whatever holds the name. Unlike SESSION_NOT_FOUND, a
+// session may well exist under the name. REST maps it to 409 Conflict.
+const ErrCodeSessionIdentityChanged = "SESSION_IDENTITY_CHANGED"
+
 // EnsembleStopOptions configures --robot-ensemble-stop behavior.
 type EnsembleStopOptions struct {
 	Force     bool // Skip graceful shutdown
@@ -199,20 +208,25 @@ func getEnsembleStop(session string, opts EnsembleStopOptions, deps ensembleStop
 	ctx = tmux.WithObservedSessionLifetime(ctx, observed)
 
 	// The durable state is keyed by the name, which other work can take over.
-	// The first stop records the session it observed before acting; a later
-	// stop refuses a different session under the name, so a stop that was
-	// refused because the session was replaced cannot be re-run into the
-	// replacement.
+	// The ensemble is bound to the session NTM created for it (or, for state
+	// saved before creation recorded that, to the session its first stop
+	// observed); a stop refuses any other session under the name, so neither
+	// unrelated work that took the name nor a replacement that made an
+	// earlier stop fail can be stopped as the ensemble.
 	if err := ensemble.BindStopToSession(session, state, observed); err != nil {
+		code := ErrCodeInternalError
 		hint := "The ensemble state could not record the session this stop acts on; nothing was killed"
 		output.Result.Message = "Stop binding could not be recorded; nothing was stopped"
 		if errors.Is(err, tmux.ErrSessionIdentityChanged) {
-			hint = "The session now under this name is not the one an earlier stop bound this ensemble to; nothing was killed. If it should go, kill it, then re-run the stop to mark the ensemble stopped"
+			// The ensemble's own session is no longer under the name, or
+			// NTM has no record of creating it.
+			code = ErrCodeSessionIdentityChanged
+			hint = "The session now under this name is not the one this ensemble ran in; nothing was killed. If it should go, kill it, then re-run the stop to mark the ensemble stopped"
 			output.Result.Message = "Session is not the one bound to this ensemble; nothing was stopped"
 		}
 		output.RobotResponse = NewErrorResponse(
 			fmt.Errorf("refusing to stop ensemble session: %w", err),
-			ErrCodeInternalError,
+			code,
 			hint,
 		)
 		output.Result.FinalStatus = state.Status.String()
@@ -271,13 +285,22 @@ func getEnsembleStop(session string, opts EnsembleStopOptions, deps ensembleStop
 			}
 		}
 		if err := deps.CheckSession(ctx, observed); err != nil {
-			output.RobotResponse = NewErrorResponse(
-				fmt.Errorf("ensemble session changed after interrupts: %w", err),
-				ErrCodeInternalError,
-				"The session was removed, renamed or replaced, or its tmux server restarted; nothing was killed",
-			)
+			if errors.Is(err, tmux.ErrSessionIdentityChanged) {
+				output.RobotResponse = NewErrorResponse(
+					fmt.Errorf("ensemble session changed after interrupts: %w", err),
+					ErrCodeSessionIdentityChanged,
+					"The session was removed, renamed or replaced, or its tmux server restarted; nothing was killed",
+				)
+				output.Result.Message = "Session identity changed; nothing was killed"
+			} else {
+				output.RobotResponse = NewErrorResponse(
+					fmt.Errorf("could not confirm the ensemble session after interrupts: %w", err),
+					ErrCodeInternalError,
+					"tmux could not confirm the session after the interrupts; nothing was killed and the ensemble may still be running. Retry the stop once tmux responds",
+				)
+				output.Result.Message = "Session check failed; nothing was killed"
+			}
 			output.Result.FinalStatus = state.Status.String()
-			output.Result.Message = "Session identity changed; nothing was killed"
 			return output, nil
 		}
 		deps.Sleep(5 * time.Second)
@@ -290,13 +313,14 @@ func getEnsembleStop(session string, opts EnsembleStopOptions, deps ensembleStop
 	// Kill only the observed session; a renamed, replaced or restarted
 	// session is refused inside tmux's command queue.
 	if err := deps.KillSession(ctx, observed); err != nil {
-		hint := "Session may require manual cleanup"
+		code, hint := ErrCodeInternalError, "Session may require manual cleanup"
 		if errors.Is(err, tmux.ErrSessionIdentityChanged) {
+			code = ErrCodeSessionIdentityChanged
 			hint = "The session was removed, renamed or replaced, or its tmux server restarted; nothing was killed"
 		}
 		output.RobotResponse = NewErrorResponse(
 			fmt.Errorf("failed to kill session: %w", err),
-			ErrCodeInternalError,
+			code,
 			hint,
 		)
 		output.Result.FinalStatus = state.Status.String()

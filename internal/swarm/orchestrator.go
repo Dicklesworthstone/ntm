@@ -75,8 +75,17 @@ type CreateSessionResult struct {
 	// tmux may have created the session before a later configuration error or
 	// cancellation. The caller must inspect it rather than assuming no effect.
 	CreationUncertain bool
-	PaneIDs           []string
-	Error             error
+	// Lifetime is the physical session new-session created, observed right
+	// after it returned. Every later step (pane splits, staggers, layout)
+	// addresses the session by name, which other work can take over in the
+	// meantime, so a caller that must act only on the session it created
+	// binds to this rather than to whatever the name resolves to afterwards.
+	// Nil when the session was not created or the observation failed
+	// (LifetimeErr).
+	Lifetime    *tmux.SessionLifetime
+	LifetimeErr error
+	PaneIDs     []string
+	Error       error
 }
 
 // OrchestrationResult contains the complete result of session orchestration.
@@ -178,6 +187,15 @@ func (o *SessionOrchestrator) createSession(ctx context.Context, client *tmux.Cl
 		return result
 	}
 	result.Created = true
+	// The session exists even if ctx is canceled from here on.
+	observeCtx, cancelObserve := context.WithTimeout(context.WithoutCancel(ctx), tmux.DefaultCommandTimeout)
+	lifetime, err := client.ObserveSessionLifetimeContext(observeCtx, spec.Name)
+	cancelObserve()
+	if err != nil {
+		result.LifetimeErr = fmt.Errorf("observe the session created as %q: %w", spec.Name, err)
+	} else {
+		result.Lifetime = &lifetime
+	}
 
 	// Get the initial pane ID
 	panes, err := client.GetPanesContext(ctx, spec.Name)

@@ -5976,6 +5976,16 @@
               }
             }
           },
+          "409": {
+            "description": "SESSION_IDENTITY_CHANGED: the session name no longer resolves to the tmux session this ensemble ran in; nothing was killed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "429": {
             "description": "Request rate limit exceeded (RATE_LIMITED). Retry-After gives the retry delay in seconds; X-RateLimit-Limit, X-RateLimit-Remaining and X-RateLimit-Reset describe the limiting bucket.",
             "content": {

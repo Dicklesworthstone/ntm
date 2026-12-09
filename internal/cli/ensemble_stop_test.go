@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Dicklesworthstone/ntm/internal/config"
 	"github.com/Dicklesworthstone/ntm/internal/ensemble"
 	"github.com/Dicklesworthstone/ntm/internal/output"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
@@ -630,6 +631,350 @@ func TestEnsembleStopFencesTheObservedSessionLifetime(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// setupEnsembleProjectInRealTmux makes a project the current directory and
+// configures the mock ensemble agent, so `ntm ensemble` commands create the
+// ensemble's tmux session sessionName on the isolated child's private server.
+func setupEnsembleProjectInRealTmux(t *testing.T, sessionName string) (string, *isolatedEnsembleTmuxEnv) {
+	t.Helper()
+	env := setupIsolatedEnsembleTmuxEnv(t, nil)
+	projectDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(projectDir, ".ntm"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(projectDir, ".ntm", "config.toml"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(projectDir, "README.md"), []byte("# Ensemble stop binding\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	oldCfg := cfg
+	testCfg := config.Default()
+	testCfg.Agents.Claude = env.AgentScript
+	cfg = testCfg
+	t.Cleanup(func() { cfg = oldCfg })
+	oldWd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(projectDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(oldWd) })
+	t.Cleanup(func() { _ = exec.Command(tmux.BinaryPath(), "kill-session", "-t", "="+sessionName).Run() })
+	return projectDir, env
+}
+
+// keepPrivateTmuxServerAlive stops the private server from exiting when a
+// stop kills its last session, so the next command cannot race its exit.
+func keepPrivateTmuxServerAlive(t *testing.T) {
+	t.Helper()
+	if out, err := exec.Command(tmux.BinaryPath(), "set-option", "-s", "exit-empty", "off").CombinedOutput(); err != nil {
+		t.Fatalf("keep the private tmux server alive: %v: %s", err, out)
+	}
+}
+
+// resumeEnsembleRunInRealTmux seeds a checkpoint run with one completed and
+// one pending mode and runs `ntm ensemble resume`, so NTM itself creates the
+// ensemble's tmux session and runs the pending mode there with the mock agent.
+func resumeEnsembleRunInRealTmux(t *testing.T, sessionName, runID string) {
+	t.Helper()
+	seedPendingEnsembleRun(t, sessionName, runID)
+	out, err := executeEnsembleCLICmd(t, "ensemble", "resume", runID, "--timeout=20s", "--json")
+	if err != nil {
+		t.Fatalf("ensemble resume: %v\n%s", err, out)
+	}
+	if !tmux.SessionExists(sessionName) {
+		t.Fatalf("resume did not create tmux session %q:\n%s", sessionName, out)
+	}
+	keepPrivateTmuxServerAlive(t)
+}
+
+// seedPendingEnsembleRun sets up the project and a checkpoint run of
+// sessionName with one completed and one pending mode.
+func seedPendingEnsembleRun(t *testing.T, sessionName, runID string) {
+	t.Helper()
+	projectDir, env := setupEnsembleProjectInRealTmux(t, sessionName)
+	store, err := newEnsembleCheckpointStoreForProject(projectDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seeded := time.Now().UTC().Add(-time.Minute).Truncate(time.Millisecond)
+	if err := store.SaveMetadata(ensemble.CheckpointMetadata{
+		RunID:        runID,
+		SessionName:  sessionName,
+		Question:     "Which tmux session may a stop of this ensemble act on?",
+		Status:       ensemble.EnsembleActive,
+		CreatedAt:    seeded,
+		CompletedIDs: []string{"deductive"},
+		PendingIDs:   []string{"systems-thinking"},
+		TotalModes:   2,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	seedCompletedModeCheckpoint(t, store, runID, "deductive", "Deductive thesis", "Deductive seeded finding", 0.88, seeded)
+	writeModeYAMLResponse(t, env.ResponseDir, "systems-thinking", "Systems thesis", "Systems live finding", 0.9)
+}
+
+// TestEnsembleStopActsOnlyOnTheSessionNTMCreated covers review findings A1
+// and A3. The stop binding used to be written by the first stop only, so a
+// session that resume or rerun recreated under the name was refused forever
+// once an earlier stop had bound the old one (A1), and the first stop bound
+// and killed whatever held the name, even unrelated work that took it after
+// the ensemble's own session ended (A3). Creating the session now binds the
+// ensemble to it.
+func TestEnsembleStopActsOnlyOnTheSessionNTMCreated(t *testing.T) {
+	if !isIsolatedCLITestChild() {
+		t.Parallel()
+	}
+	stopJSON := func(t *testing.T, session string, args ...string) (ensembleStopOutput, error) {
+		t.Helper()
+		ensemble.CloseDefaultStateStore()
+		return (&liveEnsembleStop{session: session}).stop(t, args...)
+	}
+	stateOf := func(t *testing.T, session string) *ensemble.EnsembleSession {
+		t.Helper()
+		ensemble.CloseDefaultStateStore()
+		saved, err := ensemble.LoadSession(session)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return saved
+	}
+
+	t.Run("sessions recreated by resume and rerun are stopped", func(t *testing.T) {
+		if runIsolatedCLITestPrivateTmux(t) {
+			return
+		}
+		const session, runID = "ens-stop-recreated", "run-stop-recreated"
+		resumeEnsembleRunInRealTmux(t, session, runID)
+
+		out, err := stopJSON(t, session, "--force")
+		if err != nil || !out.Success || out.FinalStatus != ensemble.EnsembleStopped.String() || tmux.SessionExists(session) {
+			t.Fatalf("stop of the resumed session = %+v, %v (alive=%t)", out, err, tmux.SessionExists(session))
+		}
+
+		// rerun-mode recreates the session under the same name.
+		rerunOut, err := executeEnsembleCLICmd(t, "ensemble", "rerun-mode", runID, "deductive", "--timeout=20s", "--json")
+		if err != nil {
+			t.Fatalf("ensemble rerun-mode: %v\n%s", err, rerunOut)
+		}
+		recreated, err := tmux.DefaultClient.ObserveSessionLifetimeContext(t.Context(), session)
+		if err != nil {
+			t.Fatalf("rerun-mode did not recreate the session: %v", err)
+		}
+		out, err = stopJSON(t, session, "--force")
+		if err != nil || !out.Success || out.FinalStatus != ensemble.EnsembleStopped.String() {
+			t.Fatalf("stop of the session rerun-mode recreated = %+v, %v; want it stopped", out, err)
+		}
+		if tmux.SessionExists(session) {
+			t.Fatal("the recreated session survived its stop")
+		}
+		if saved := stateOf(t, session); saved.Status != ensemble.EnsembleStopped || saved.StopBinding == nil || *saved.StopBinding != recreated {
+			t.Fatalf("after the second stop: status=%s binding=%+v, want stopped and bound to %+v", saved.Status, saved.StopBinding, recreated)
+		}
+	})
+
+	t.Run("work that took the name while NTM was creating the session is refused", func(t *testing.T) {
+		if runIsolatedCLITestPrivateTmux(t) {
+			return
+		}
+		const session, runID = "ens-stop-collide", "run-stop-collide"
+		seedPendingEnsembleRun(t, session, runID)
+		// The run's state is saved (an earlier spawn), its session is gone.
+		if err := ensemble.SaveSession(session, &ensemble.EnsembleSession{
+			SessionName: session, Question: "Which tmux session may a stop of this ensemble act on?",
+			Status: ensemble.EnsembleActive, SynthesisStrategy: ensemble.StrategyConsensus,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Unrelated work takes the name between NTM's existence check and
+		// its new-session, so NTM's creation of the session fails.
+		realTmux := tmux.BinaryPath()
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		work := &liveEnsembleStop{session: session, realTmux: realTmux, exe: exe, dir: t.TempDir()}
+		q := tmux.ShellQuote
+		hook := fmt.Sprintf("set -eu\n%s -f /dev/null new-session -d -s %s -x 160 -y 50 %s %s %s %s\n%s set-option -s exit-empty off\n",
+			q(realTmux), q(session), q(exe), q(ensembleStopPaneFixtureArg), q(filepath.Join(work.dir, "work.sigint")), q(ensembleStopReplacementWork), q(realTmux))
+		race := testutil.NewTmuxRace(t, work.dir, realTmux, "new-session", 1, hook)
+		raced := tmux.NewClient("")
+		raced.Binary = race.Binary
+		raced.MaxSendDelay = time.Millisecond
+		tmux.DefaultClient = raced
+		resumeOut, err := executeEnsembleCLICmd(t, "ensemble", "resume", runID, "--timeout=20s", "--json")
+		tmux.DefaultClient = tmux.NewClient("")
+		if ran, hookLog := race.HookRan(); !ran || err == nil {
+			t.Fatalf("resume = %v (hook ran=%t %q); want its session creation to fail:\n%s", err, ran, hookLog, resumeOut)
+		}
+		for deadline := time.Now().Add(10 * time.Second); !strings.Contains(work.tmux(t, "capture-pane", "-p", "-t", "="+session+":"), ensembleStopReplacementWork); {
+			if time.Now().After(deadline) {
+				t.Fatal("unrelated work did not start")
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		workPID := work.panePID(t, session)
+
+		out, err := stopJSON(t, session, "--force")
+		if !errors.Is(err, tmux.ErrSessionIdentityChanged) || !strings.Contains(err.Error(), "no record of the tmux session NTM created") || out.Success {
+			t.Fatalf("stop after a failed creation = %+v, %v; want a refusal", out, err)
+		}
+		if !work.exists(session) || work.panePID(t, session) != workPID {
+			t.Fatal("the stop killed unrelated work that holds the ensemble's name")
+		}
+	})
+
+	t.Run("each spawn under the name binds the session it created", func(t *testing.T) {
+		if runIsolatedCLITestPrivateTmux(t) {
+			return
+		}
+		const session = "ens-stop-respawn"
+		setupEnsembleProjectInRealTmux(t, session)
+		spawn := func(t *testing.T) {
+			t.Helper()
+			out, err := executeEnsembleCLICmd(t, "ensemble", "spawn", session, "--question=Which session may a stop act on?", "--modes=deductive,inductive", "--no-inject", "--json")
+			if err != nil {
+				t.Fatalf("ensemble spawn: %v\n%s", err, out)
+			}
+			keepPrivateTmuxServerAlive(t)
+			created, err := tmux.DefaultClient.ObserveSessionLifetimeContext(t.Context(), session)
+			if err != nil {
+				t.Fatalf("spawn did not create the session: %v\n%s", err, out)
+			}
+			if saved := stateOf(t, session); saved.StopBinding == nil || *saved.StopBinding != created {
+				t.Fatalf("spawned ensemble is bound to %+v, want the session the spawn created, %+v", saved.StopBinding, created)
+			}
+		}
+
+		// A run spawned again under the name after a stop is a new run.
+		for i := 1; i <= 2; i++ {
+			spawn(t)
+			out, err := stopJSON(t, session, "--force")
+			if err != nil || !out.Success || out.FinalStatus != ensemble.EnsembleStopped.String() || tmux.SessionExists(session) {
+				t.Fatalf("stop of spawn %d = %+v, %v (alive=%t)", i, out, err, tmux.SessionExists(session))
+			}
+		}
+
+		// The spawned session ends outside NTM and unrelated work takes the
+		// name before the first stop of this run.
+		spawn(t)
+		realTmux := tmux.BinaryPath()
+		if out, err := exec.Command(realTmux, "kill-session", "-t", "="+session).CombinedOutput(); err != nil {
+			t.Fatalf("end the spawned session: %v: %s", err, out)
+		}
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		work := &liveEnsembleStop{session: session, realTmux: realTmux, exe: exe, dir: t.TempDir()}
+		work.startAgent(t, session, filepath.Join(work.dir, "work.sigint"), ensembleStopReplacementWork)
+		workPID := work.panePID(t, session)
+		out, err := stopJSON(t, session, "--force")
+		if !errors.Is(err, tmux.ErrSessionIdentityChanged) || out.Success {
+			t.Fatalf("first stop of unrelated work under the name = %+v, %v; want a refusal", out, err)
+		}
+		if !work.exists(session) || work.panePID(t, session) != workPID {
+			t.Fatal("the stop killed unrelated work under the ensemble's name")
+		}
+	})
+
+	t.Run("work that took the name after the ensemble's session ended is refused", func(t *testing.T) {
+		if runIsolatedCLITestPrivateTmux(t) {
+			return
+		}
+		const session, runID = "ens-stop-taken", "run-stop-taken"
+		resumeEnsembleRunInRealTmux(t, session, runID)
+		oldGrace := ensembleStopGracePeriod
+		ensembleStopGracePeriod = 300 * time.Millisecond
+		t.Cleanup(func() { ensembleStopGracePeriod = oldGrace })
+		before := stateOf(t, session)
+
+		// The ensemble's session ends outside NTM, and unrelated work takes
+		// the name, titled like the ensemble's pane.
+		realTmux := tmux.BinaryPath()
+		if out, err := exec.Command(realTmux, "kill-session", "-t", "="+session).CombinedOutput(); err != nil {
+			t.Fatalf("end the ensemble's session: %v: %s", err, out)
+		}
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		work := &liveEnsembleStop{session: session, realTmux: realTmux, exe: exe, dir: t.TempDir()}
+		workLog := filepath.Join(work.dir, "work.sigint")
+		work.startAgent(t, session, workLog, ensembleStopReplacementWork)
+		workPID := work.panePID(t, session)
+
+		out, err := stopJSON(t, session, "--yes")
+		if !errors.Is(err, tmux.ErrSessionIdentityChanged) || out.Success || out.FinalStatus == ensemble.EnsembleStopped.String() {
+			t.Fatalf("stop of unrelated work under the name = %+v, %v; want a refusal", out, err)
+		}
+		if !work.exists(session) || work.panePID(t, session) != workPID || interruptCount(t, workLog) != 0 {
+			t.Fatal("the stop disturbed unrelated work under the ensemble's name")
+		}
+		for path, raw := range savedEnsembleOutputs(t, session) {
+			if strings.Contains(raw, ensembleStopReplacementWork) {
+				t.Fatalf("unrelated work was saved as ensemble output in %s", path)
+			}
+		}
+		if after := stateOf(t, session); after.Status != before.Status {
+			t.Fatalf("refused stop changed the durable status %s -> %s", before.Status, after.Status)
+		}
+
+		// Once the work is gone, nothing is under the name and the stop
+		// succeeds without touching tmux (the resume left the run complete).
+		work.tmux(t, "kill-session", "-t", "="+session)
+		out, err = stopJSON(t, session, "--yes")
+		if err != nil || !out.Success || out.FinalStatus != before.Status.String() {
+			t.Fatalf("stop after the work ended = %+v, %v", out, err)
+		}
+	})
+}
+
+// TestEnsembleStopReportsAFailedSessionCheckAsUnconfirmed covers review
+// finding A4: an error from the post-interrupt session check that is not an
+// identity change (here the tmux command itself fails) was reported as the
+// session having changed.
+func TestEnsembleStopReportsAFailedSessionCheckAsUnconfirmed(t *testing.T) {
+	if runIsolatedCLITestPrivateTmux(t) {
+		return
+	}
+	e := newLiveEnsembleStop(t, "ens-stop-check")
+	agentLog := filepath.Join(e.dir, "agent.sigint")
+	e.startAgent(t, e.session, agentLog, ensembleStopOriginalWork)
+	agentPID := e.panePID(t, e.session)
+	e.seedState(t, ensemble.EnsembleActive)
+	// The lifetime format is read by the observation before the stop acts
+	// (1), by the check that closes the first capture (2), and by the check
+	// after the interrupts (3); fail the third. A failing hook fails that
+	// tmux command (exit 97, no tmux stderr).
+	e.raceAt(t, "#{session_id}"+tmux.FieldSeparator+"#{pid}", 3, "echo check-failed\nexit 1\n")
+
+	out, err := e.stop(t, "--yes")
+	calls := e.race.CallLog(t)
+	// The fixture logs the interrupt key asynchronously.
+	for deadline := time.Now().Add(5 * time.Second); interruptCount(t, agentLog) == 0 && time.Now().Before(deadline); {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if _, hookLog := e.race.HookRan(); !strings.Contains(hookLog, "check-failed") || err == nil || interruptCount(t, agentLog) != 1 {
+		t.Fatalf("stop = %+v, %v (hook log %q); want the session check after the interrupt to fail:\n%s", out, err, hookLog, calls)
+	}
+	if errors.Is(err, tmux.ErrSessionIdentityChanged) || strings.Contains(err.Error(), "changed after interrupts") ||
+		!strings.Contains(err.Error(), "could not confirm") || !strings.Contains(err.Error(), "nothing was killed") {
+		t.Fatalf("a failed tmux check was reported as %q; want an unconfirmed session, not a changed one", err)
+	}
+	if out.Success || out.FinalStatus == ensemble.EnsembleStopped.String() || strings.Contains(calls, "kill-session") {
+		t.Fatalf("stop proceeded after an unconfirmed check: %+v\n%s", out, calls)
+	}
+	if !e.exists(e.session) || e.panePID(t, e.session) != agentPID || interruptCount(t, agentLog) != 1 {
+		t.Fatal("the ensemble session was not left running after the failed check")
+	}
+	if saved := e.loadState(t); saved.Status != ensemble.EnsembleActive {
+		t.Fatalf("durable status changed to %s after a failed check", saved.Status)
 	}
 }
 

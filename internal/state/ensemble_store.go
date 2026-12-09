@@ -5,10 +5,16 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
 	"time"
 )
 
 // EnsembleSession represents persisted ensemble state.
+//
+// StopBindingJSON is read back by GetEnsemble and ListEnsembles only.
+// SaveEnsemble never writes it: a caller saving a copy it loaded earlier would
+// otherwise overwrite a binding recorded since. It changes only through
+// SetEnsembleStopBinding and BindEnsembleStop.
 type EnsembleSession struct {
 	ID                  int64            `json:"id"`
 	SessionName         string           `json:"session_name"`
@@ -81,11 +87,13 @@ func (s *EnsembleStore) SaveEnsemble(e *EnsembleSession) error {
 	defer func() { _ = tx.Rollback() }() // no-op after Commit; guards against panics
 
 	if err := func() error {
+		// stop_binding_json is deliberately absent here and below; see
+		// EnsembleSession.StopBindingJSON.
 		result, err := tx.Exec(`
 			UPDATE ensemble_sessions
-			SET question = ?, preset_used = ?, status = ?, synthesis_strategy = ?, budget_json = ?, synthesis_config_json = ?, stop_binding_json = ?, synthesized_at = ?, synthesis_output = ?, error = ?
+			SET question = ?, preset_used = ?, status = ?, synthesis_strategy = ?, budget_json = ?, synthesis_config_json = ?, synthesized_at = ?, synthesis_output = ?, error = ?
 			WHERE session_name = ?`,
-			e.Question, e.PresetUsed, e.Status, e.SynthesisStrategy, e.BudgetJSON, e.SynthesisConfigJSON, e.StopBindingJSON, e.SynthesizedAt, e.SynthesisOutput, e.Error, e.SessionName,
+			e.Question, e.PresetUsed, e.Status, e.SynthesisStrategy, e.BudgetJSON, e.SynthesisConfigJSON, e.SynthesizedAt, e.SynthesisOutput, e.Error, e.SessionName,
 		)
 		if err != nil {
 			return fmt.Errorf("update ensemble session: %w", err)
@@ -98,9 +106,9 @@ func (s *EnsembleStore) SaveEnsemble(e *EnsembleSession) error {
 		if rows == 0 {
 			_, err := tx.Exec(`
 				INSERT INTO ensemble_sessions
-					(session_name, question, preset_used, status, synthesis_strategy, budget_json, synthesis_config_json, stop_binding_json, created_at, synthesized_at, synthesis_output, error)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-				e.SessionName, e.Question, e.PresetUsed, e.Status, e.SynthesisStrategy, e.BudgetJSON, e.SynthesisConfigJSON, e.StopBindingJSON, e.CreatedAt, e.SynthesizedAt, e.SynthesisOutput, e.Error,
+					(session_name, question, preset_used, status, synthesis_strategy, budget_json, synthesis_config_json, created_at, synthesized_at, synthesis_output, error)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				e.SessionName, e.Question, e.PresetUsed, e.Status, e.SynthesisStrategy, e.BudgetJSON, e.SynthesisConfigJSON, e.CreatedAt, e.SynthesizedAt, e.SynthesisOutput, e.Error,
 			)
 			if err != nil {
 				return fmt.Errorf("insert ensemble session: %w", err)
@@ -172,6 +180,84 @@ func (s *EnsembleStore) SaveEnsemble(e *EnsembleSession) error {
 	}
 
 	return tx.Commit()
+}
+
+// SetEnsembleStopBinding replaces the stop binding of the ensemble saved under
+// sessionName, whatever it was. It is for NTM's own creation of that
+// ensemble's tmux session, which makes the new session the only one later
+// stops may act on. It returns an error wrapping os.ErrNotExist if no ensemble
+// is saved under the name.
+func (s *EnsembleStore) SetEnsembleStopBinding(sessionName, binding string) error {
+	if s == nil || s.store == nil {
+		return errors.New("ensemble store is nil")
+	}
+	if sessionName == "" {
+		return errors.New("session name is required")
+	}
+
+	s.store.mu.Lock()
+	defer s.store.mu.Unlock()
+
+	result, err := s.store.db.Exec(`UPDATE ensemble_sessions SET stop_binding_json = ? WHERE session_name = ?`, binding, sessionName)
+	if err != nil {
+		return fmt.Errorf("set ensemble stop binding: %w", err)
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("rows affected: %w", err)
+	}
+	if rows == 0 {
+		return fmt.Errorf("ensemble session %q: %w", sessionName, os.ErrNotExist)
+	}
+	return nil
+}
+
+// BindEnsembleStop records binding for the ensemble saved under sessionName
+// only if no binding is stored yet or the stored one is the same, in a single
+// conditional UPDATE, so two stops racing to bind (possibly in different
+// processes, each holding a copy loaded earlier) cannot both succeed with
+// different sessions. It returns the binding stored once the statement ran:
+// binding itself, or the different one it left untouched. It returns an error
+// wrapping os.ErrNotExist if no ensemble is saved under the name.
+func (s *EnsembleStore) BindEnsembleStop(sessionName, binding string) (string, error) {
+	if s == nil || s.store == nil {
+		return "", errors.New("ensemble store is nil")
+	}
+	if sessionName == "" {
+		return "", errors.New("session name is required")
+	}
+	if binding == "" {
+		return "", errors.New("stop binding is required")
+	}
+
+	s.store.mu.Lock()
+	defer s.store.mu.Unlock()
+
+	tx, err := s.store.db.Begin()
+	if err != nil {
+		return "", fmt.Errorf("begin transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.Exec(`
+		UPDATE ensemble_sessions SET stop_binding_json = ?
+		WHERE session_name = ? AND COALESCE(stop_binding_json, '') IN ('', ?)`,
+		binding, sessionName, binding,
+	); err != nil {
+		return "", fmt.Errorf("bind ensemble stop: %w", err)
+	}
+	var stored sql.NullString
+	err = tx.QueryRow(`SELECT stop_binding_json FROM ensemble_sessions WHERE session_name = ?`, sessionName).Scan(&stored)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", fmt.Errorf("ensemble session %q: %w", sessionName, os.ErrNotExist)
+	}
+	if err != nil {
+		return "", fmt.Errorf("read ensemble stop binding: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return "", fmt.Errorf("commit ensemble stop binding: %w", err)
+	}
+	return stored.String, nil
 }
 
 // GetEnsemble retrieves an ensemble session and its assignments by session name.

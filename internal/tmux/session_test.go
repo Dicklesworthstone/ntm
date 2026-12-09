@@ -3993,6 +3993,13 @@ func TestSessionLifetimeFenceOnRealServer(t *testing.T) {
 	if err := client.RunSilent("new-session", "-d", "-s", session, "/bin/sleep", "600"); err != nil {
 		t.Fatal(err)
 	}
+	// The guarded kill below removes the server's last session. Keep the
+	// server running, so the second kill asks a live server about a vanished
+	// session instead of racing the server's own exit ("server exited
+	// unexpectedly" is not an answer about the session).
+	if err := client.RunSilent("set-option", "-s", "exit-empty", "off"); err != nil {
+		t.Fatal(err)
+	}
 
 	observed, err := client.ObserveSessionLifetimeContext(t.Context(), session)
 	if err != nil {

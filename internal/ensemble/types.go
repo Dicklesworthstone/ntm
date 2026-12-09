@@ -384,10 +384,14 @@ type EnsembleSession struct {
 	Error string `json:"error,omitempty"`
 
 	// StopBinding is the physical tmux session (session ID plus server
-	// identity) the first stop of this ensemble observed under SessionName,
-	// recorded before that stop acted on it. See BindStopToSession. Nil until
-	// a stop observes a session; a new spawn under the name starts unbound.
-	// Kept out of JSON surfaces: it names server internals (PID, socket).
+	// identity) stops of this ensemble may act on: the one NTM last created
+	// for it under SessionName (spawn, resume, rerun), or, for an ensemble
+	// saved before creation recorded it, the one its first stop observed. A
+	// binding with no session ID means NTM's creation of the session failed
+	// or did not finish. See BindStopToSession. It is only read from the
+	// state store: SaveSession never writes it, so a stale copy cannot undo
+	// a binding recorded after it was loaded. Kept out of JSON surfaces: it
+	// names server internals (PID, socket).
 	StopBinding *tmux.SessionLifetime `json:"-"`
 }
 

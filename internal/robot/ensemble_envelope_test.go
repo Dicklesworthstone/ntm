@@ -613,9 +613,18 @@ func TestGetEnsembleStopFinalCaptureFailureKeepsFirstSnapshot(t *testing.T) {
 	}
 }
 
+// wantSessionIdentityChangedCode is the wire value of
+// ErrCodeSessionIdentityChanged, spelled out so the tests pin the contract.
+const wantSessionIdentityChangedCode = "SESSION_IDENTITY_CHANGED"
+
 // TestGetEnsembleStopRefusesChangedSessionIdentity covers the robot stop's
 // reaction to a session whose identity changed: it neither waits out the
-// grace period nor records a stop, and only agent panes get interrupts.
+// grace period nor records a stop, and only agent panes get interrupts. A
+// refusal is reported as SESSION_IDENTITY_CHANGED, never SESSION_NOT_FOUND
+// (review R2 E2-3): a session may well hold the name, such as the
+// ensemble's own renamed session or other work. A session check that fails
+// for another reason (review A4: e.g. a tmux timeout) is an internal error
+// that must not claim the session was removed, renamed or replaced.
 func TestGetEnsembleStopRefusesChangedSessionIdentity(t *testing.T) {
 	if !isIsolatedRobotTestChild() {
 		t.Parallel()
@@ -627,6 +636,7 @@ func TestGetEnsembleStopRefusesChangedSessionIdentity(t *testing.T) {
 		wantKills  int
 	}{
 		{name: "after interrupts", changedAt: "check"},
+		{name: "check failed without an identity change", changedAt: "check-error"},
 		{name: "at the queued kill", changedAt: "kill", wantSleeps: 1, wantKills: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -666,8 +676,13 @@ func TestGetEnsembleStopRefusesChangedSessionIdentity(t *testing.T) {
 				return nil
 			}
 			changed := fmt.Errorf("session %s: %w", state.SessionName, tmux.ErrSessionIdentityChanged)
-			if tc.changedAt == "check" {
+			switch tc.changedAt {
+			case "check":
 				deps.CheckSession = func(context.Context, tmux.SessionLifetime) error { return changed }
+			case "check-error":
+				deps.CheckSession = func(context.Context, tmux.SessionLifetime) error {
+					return fmt.Errorf("tmux display-message: %w", context.DeadlineExceeded)
+				}
 			}
 			sleeps, kills := 0, 0
 			deps.Sleep = func(time.Duration) { sleeps++ }
@@ -683,7 +698,13 @@ func TestGetEnsembleStopRefusesChangedSessionIdentity(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if out.Success || out.ErrorCode != ErrCodeInternalError || !strings.Contains(out.Hint, "nothing was killed") {
+			if tc.changedAt == "check-error" {
+				if out.Success || out.ErrorCode != ErrCodeInternalError || !strings.Contains(out.Hint, "nothing was killed") ||
+					strings.Contains(out.Hint, "renamed or replaced") || strings.Contains(out.Error, "changed") ||
+					strings.Contains(out.Result.Message, "identity changed") {
+					t.Fatalf("a failed session check was reported as an identity change: %+v %+v", out.RobotResponse, out.Result)
+				}
+			} else if out.Success || out.ErrorCode != wantSessionIdentityChangedCode || !strings.Contains(out.Hint, "nothing was killed") {
 				t.Fatalf("changed identity was not reported as a refused stop: %+v", out.RobotResponse)
 			}
 			if len(interrupted) != 1 || interrupted[0] != "%2" {
@@ -819,7 +840,7 @@ func TestGetEnsembleStopKillsOnlyTheObservedSession(t *testing.T) {
 			if ran, hookLog := race.HookRan(); !ran {
 				t.Fatalf("session change never ran (hook log %q):\n%s", hookLog, race.CallLog(t))
 			}
-			if out.Success || !strings.Contains(out.Hint, "nothing was killed") || out.Result.FinalStatus != ensemble.EnsembleActive.String() {
+			if out.Success || out.ErrorCode != wantSessionIdentityChangedCode || !strings.Contains(out.Hint, "nothing was killed") || out.Result.FinalStatus != ensemble.EnsembleActive.String() {
 				t.Fatalf("stop of a changed session was not refused: %+v", out)
 			}
 			wantPID, err := os.ReadFile(pidFile)
@@ -847,7 +868,7 @@ func TestGetEnsembleStopKillsOnlyTheObservedSession(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if out.Success || !strings.Contains(out.Hint, "nothing was killed") || !strings.Contains(out.Error, tmux.ErrSessionIdentityChanged.Error()) ||
+			if out.Success || out.ErrorCode != wantSessionIdentityChangedCode || !strings.Contains(out.Hint, "nothing was killed") || !strings.Contains(out.Error, tmux.ErrSessionIdentityChanged.Error()) ||
 				out.Result.FinalStatus != ensemble.EnsembleActive.String() {
 				t.Fatalf("second stop of the replacement was not refused: %+v", out)
 			}

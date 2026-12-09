@@ -1,17 +1,23 @@
 package ensemble
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/Dicklesworthstone/ntm/internal/state"
+	"github.com/Dicklesworthstone/ntm/internal/swarm"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
+	"github.com/Dicklesworthstone/ntm/tests/testutil"
 )
 
 var (
@@ -403,10 +409,11 @@ func TestSessionStoreExecutionConfigLegacyAndCorruption(t *testing.T) {
 
 // bd-egla3: ensemble state is keyed by the session name, so after a stop was
 // refused because the session had been replaced, a second stop observed the
-// replacement under the same name and stopped it. The first stop now records
-// the session it observed; the binding survives a reopen of the store, a
-// different session under the name is refused, and a new spawn under the name
-// starts unbound.
+// replacement under the same name and stopped it. The first stop of an
+// ensemble saved without a binding now records the session it observed; the
+// binding survives a reopen of the store, a different session under the name
+// is refused, and a new creation of the ensemble's session under the name
+// (spawn, resume, rerun) rebinds it to the new session only.
 func TestBindStopToSessionSurvivesReopenAndRefusesAReplacement(t *testing.T) {
 	seedDefaultStateStoreHome(t)
 	const name = "bound-ensemble"
@@ -467,9 +474,394 @@ func TestBindStopToSessionSurvivesReopenAndRefusesAReplacement(t *testing.T) {
 		t.Fatalf("a load-modify-save dropped the binding: %+v", after.StopBinding)
 	}
 
-	// A new ensemble spawned under the name is a different run.
+	// A new ensemble spawned under the name is a different run: saving its
+	// fresh state leaves the binding alone, and creating its session binds
+	// the ensemble to that session, never to the old one.
 	spawn()
-	if respawned := reload(); respawned.StopBinding != nil {
-		t.Fatalf("a new spawn under the name inherited the old binding: %+v", respawned.StopBinding)
+	if err := recordSessionCreationPending(name); err != nil {
+		t.Fatal(err)
+	}
+	respawned := replacement
+	respawned.ID = "$7"
+	if err := recordCreatedSession(name, respawned); err != nil {
+		t.Fatal(err)
+	}
+	if after := reload(); after.StopBinding == nil || *after.StopBinding != respawned {
+		t.Fatalf("a new spawn under the name kept the old binding: %+v", after.StopBinding)
+	}
+	if err := BindStopToSession(name, reload(), original); !errors.Is(err, tmux.ErrSessionIdentityChanged) {
+		t.Fatalf("stop of the previous run's session after a respawn = %v, want a refusal", err)
+	}
+	if err := BindStopToSession(name, reload(), respawned); err != nil {
+		t.Fatalf("stop of the respawned session was refused: %v", err)
+	}
+}
+
+// Review A2: the stop binding was checked against the caller's in-memory
+// copy and then saved with the whole state, and every ordinary save wrote
+// the binding too. A stop that loaded the state before its confirmation
+// prompt could therefore bind a replacement after a concurrent stop had
+// bound (and refused) it, and any stale writer could erase or rewrite a
+// binding. The bind is now one conditional UPDATE, and saves never write it.
+func TestBindStopToSessionIsACompareAndSetThatStaleWritersCannotUndo(t *testing.T) {
+	seedDefaultStateStoreHome(t)
+	const name = "bound-race"
+	first := tmux.SessionLifetime{Name: name, ID: "$0", ServerPID: 100, ServerStart: 1700000000, SocketPath: "/tmp/tmux-501/default"}
+	// A replacement on a restarted server reusing the name and session ID.
+	second := first
+	second.ServerPID, second.ServerStart = 200, 1700000600
+	if err := SaveSession(name, &EnsembleSession{SessionName: name, Question: "Which stop wins?", Status: EnsembleActive, SynthesisStrategy: StrategyManual}); err != nil {
+		t.Fatal(err)
+	}
+	load := func() *EnsembleSession {
+		t.Helper()
+		state, err := LoadSession(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return state
+	}
+	durable := func() *tmux.SessionLifetime {
+		t.Helper()
+		CloseDefaultStateStore()
+		return load().StopBinding
+	}
+
+	// Both stops load the unbound state, e.g. one before its prompt.
+	interactive, robot := load(), load()
+	if err := BindStopToSession(name, robot, first); err != nil {
+		t.Fatalf("first bind: %v", err)
+	}
+	if interactive.StopBinding != nil {
+		t.Fatal("test setup: the stale copy already saw the binding")
+	}
+	err := BindStopToSession(name, interactive, second)
+	if !errors.Is(err, tmux.ErrSessionIdentityChanged) || !strings.Contains(err.Error(), "server pid 100") {
+		t.Fatalf("bind from a stale copy = %v, want a refusal naming the bound session", err)
+	}
+	if interactive.StopBinding == nil || *interactive.StopBinding != first {
+		t.Fatalf("refused bind did not refresh the caller's copy: %+v", interactive.StopBinding)
+	}
+	if got := durable(); got == nil || *got != first {
+		t.Fatalf("durable binding after a refused stale bind = %+v, want %+v", got, first)
+	}
+
+	// Stale whole-state saves: a copy loaded before the bind (as a spawn's or
+	// a resume's local state is), and a copy carrying a binding that has
+	// since been replaced.
+	stale := &EnsembleSession{SessionName: name, Question: "Which stop wins?", Status: EnsembleStopped, SynthesisStrategy: StrategyManual}
+	if err := SaveSession(name, stale); err != nil {
+		t.Fatal(err)
+	}
+	if got := durable(); got == nil || *got != first {
+		t.Fatalf("a save without a binding erased it: %+v", got)
+	}
+	stale.StopBinding = &second
+	if err := SaveSession(name, stale); err != nil {
+		t.Fatal(err)
+	}
+	if got := durable(); got == nil || *got != first {
+		t.Fatalf("a save carrying another binding overwrote the stored one: %+v", got)
+	}
+	if after := load(); after.Status != EnsembleStopped {
+		t.Fatalf("the rest of the stale save was not applied: %+v", after)
+	}
+}
+
+// Review A1 and A3: a binding recorded when NTM creates the ensemble's
+// session is what a stop is checked against. While the creation is pending,
+// or after it failed, no session under the name is the ensemble's.
+func TestCreatedSessionBindingGovernsEveryStop(t *testing.T) {
+	seedDefaultStateStoreHome(t)
+	const name = "created-binding"
+	created := tmux.SessionLifetime{Name: name, ID: "$4", ServerPID: 300, ServerStart: 1700001000, SocketPath: "/tmp/tmux-501/default"}
+	unrelated := created
+	unrelated.ID = "$5"
+	if err := SaveSession(name, &EnsembleSession{SessionName: name, Question: "Whose session is this?", Status: EnsembleSpawning, SynthesisStrategy: StrategyManual}); err != nil {
+		t.Fatal(err)
+	}
+	load := func() *EnsembleSession {
+		t.Helper()
+		CloseDefaultStateStore()
+		state, err := LoadSession(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return state
+	}
+
+	if err := recordSessionCreationPending(name); err != nil {
+		t.Fatal(err)
+	}
+	for _, observed := range []tmux.SessionLifetime{created, unrelated} {
+		err := BindStopToSession(name, load(), observed)
+		if !errors.Is(err, tmux.ErrSessionIdentityChanged) || !strings.Contains(err.Error(), "no record of the tmux session NTM created") {
+			t.Fatalf("stop of %s while creation is pending = %v, want a refusal", observed.ID, err)
+		}
+	}
+
+	if err := recordCreatedSession(name, created); err != nil {
+		t.Fatal(err)
+	}
+	if err := BindStopToSession(name, load(), unrelated); !errors.Is(err, tmux.ErrSessionIdentityChanged) {
+		t.Fatalf("first stop of unrelated work under the name = %v, want a refusal", err)
+	}
+	// A resume's load-modify-save of assignments keeps the binding.
+	NewEnsembleManager().syncSessionAssignments(name, "Whose session is this?", StrategyManual,
+		[]ModeAssignment{{ModeID: "deductive", PaneName: name + "__cc_1", AgentType: "cc", Status: AssignmentPending}})
+	if err := BindStopToSession(name, load(), created); err != nil {
+		t.Fatalf("stop of the session NTM created was refused: %v", err)
+	}
+
+	if err := recordCreatedSession("never-saved", created); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("recording a session for an ensemble with no state = %v, want os.ErrNotExist", err)
+	}
+	if err := BindStopToSession("never-saved", &EnsembleSession{}, created); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("binding a stop for an ensemble with no state = %v, want os.ErrNotExist", err)
+	}
+}
+
+// scriptedEnsembleTmux points m, and tmux.EnsureInstalled, at a stand-in tmux
+// that appends each command line to the returned log and then runs cases, the
+// body of a /bin/sh case statement on the subcommand ("$1").
+func scriptedEnsembleTmux(t *testing.T, m *EnsembleManager, cases string) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("fake tmux requires a POSIX shell")
+	}
+	dir := t.TempDir()
+	logPath, bin := filepath.Join(dir, "tmux.log"), filepath.Join(dir, "tmux")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + tmux.ShellQuote(logPath) + "\ncase \"$1\" in\n" + cases + "\nesac\n"
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("NTM_TMUX_BINARY", bin)
+	client := tmux.NewClient("")
+	client.Binary = bin
+	m.TmuxClient = client
+	return logPath
+}
+
+// Review R2 E2-1: every creation of an ensemble's session first replaced the
+// binding with the "creation pending" marker, and a creation that never ran
+// left the marker behind. A resume or rerun whose has-session check failed
+// transiently (SessionExists read the failure as "absent") attempted a
+// creation that tmux refused, and the ensemble's own live session could never
+// be stopped again. Now the existence check fails the run, and an ensemble's
+// binding is replaced only by recording a session NTM created.
+func TestFailedEnsembleSessionCreationKeepsTheEnsembleBound(t *testing.T) {
+	const name = "kept-binding"
+	bound := tmux.SessionLifetime{Name: name, ID: "$3", ServerPID: 4242, ServerStart: 1700000000, SocketPath: "/tmp/tmux-501/default"}
+	other := bound
+	other.ID = "$8"
+	setup := func(t *testing.T) {
+		t.Helper()
+		seedDefaultStateStoreHome(t)
+		if err := SaveSession(name, &EnsembleSession{SessionName: name, Question: "Is the session still ours?", Status: EnsembleActive, SynthesisStrategy: StrategyManual}); err != nil {
+			t.Fatal(err)
+		}
+		if err := recordCreatedSession(name, bound); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stillBound := func(t *testing.T) {
+		t.Helper()
+		CloseDefaultStateStore()
+		state, err := LoadSession(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := BindStopToSession(name, state, bound); err != nil {
+			t.Fatalf("the ensemble's own session can no longer be stopped (binding %+v): %v", state.StopBinding, err)
+		}
+		if err := BindStopToSession(name, state, other); !errors.Is(err, tmux.ErrSessionIdentityChanged) {
+			t.Fatalf("stop of another session under the name = %v, want a refusal", err)
+		}
+	}
+
+	t.Run("the name is already held", func(t *testing.T) {
+		setup(t)
+		m := NewEnsembleManager()
+		// has-session succeeds: the ensemble's session holds the name.
+		logPath := scriptedEnsembleTmux(t, m, "  *) exit 0 ;;")
+		orchestrator := swarm.NewSessionOrchestratorWithClient(m.TmuxClient)
+		plan := &swarm.SwarmPlan{Sessions: []swarm.SessionSpec{{Name: name, AgentType: "ensemble", PaneCount: 1, Panes: []swarm.PaneSpec{{Index: 1, AgentType: "cc"}}}}}
+		result, err := m.createEnsembleSession(context.Background(), orchestrator, plan)
+		if err != nil || result == nil || len(result.Sessions) != 1 || result.Sessions[0].Created || result.Sessions[0].Error == nil {
+			t.Fatalf("creation under a held name = %+v, %v; want a refused, never-attempted creation", result, err)
+		}
+		if calls, _ := os.ReadFile(logPath); strings.Contains(string(calls), "new-session") {
+			t.Fatalf("a refused creation ran new-session:\n%s", calls)
+		}
+		stillBound(t)
+	})
+
+	t.Run("has-session fails", func(t *testing.T) {
+		setup(t)
+		m := NewEnsembleManager()
+		logPath := scriptedEnsembleTmux(t, m, strings.Join([]string{
+			"  has-session) echo 'server exited unexpectedly' >&2; exit 1 ;;",
+			"  *) exit 0 ;;",
+		}, "\n"))
+		_, _, err := m.ensureSessionPanesForModes(context.Background(), name, t.TempDir(), "Is the session still ours?", StrategyManual, []string{"deductive"}, "cc")
+		if err == nil || !strings.Contains(err.Error(), "server exited unexpectedly") {
+			t.Fatalf("resume after a failed has-session = %v, want that failure", err)
+		}
+		if calls, _ := os.ReadFile(logPath); strings.Contains(string(calls), "new-session") || strings.Contains(string(calls), "split-window") {
+			t.Fatalf("a failed existence check went on to create panes:\n%s", calls)
+		}
+		stillBound(t)
+	})
+
+	// Two creations under the name may overlap (spawn, resume and rerun run
+	// in separate processes): one that starts after another recorded its
+	// session must not unbind it.
+	t.Run("another creation recorded its session first", func(t *testing.T) {
+		setup(t)
+		if err := recordSessionCreationPending(name); err != nil {
+			t.Fatal(err)
+		}
+		stillBound(t)
+	})
+}
+
+// Review R2 E2-4: a resume or rerun without saved state saves an "active"
+// ensemble record before it creates the session, so the binding can be kept
+// with it. A creation that fails must not leave that record claiming an
+// active ensemble with no session.
+func TestFailedRecoveredRunIsNotLeftActive(t *testing.T) {
+	seedDefaultStateStoreHome(t)
+	const name = "recovered-run"
+	m := NewEnsembleManager()
+	scriptedEnsembleTmux(t, m, strings.Join([]string{
+		"  has-session) echo \"can't find session: " + name + "\" >&2; exit 1 ;;",
+		"  new-session) echo 'server exited unexpectedly' >&2; exit 1 ;;",
+		"  *) exit 0 ;;",
+	}, "\n"))
+	_, _, err := m.ensureSessionPanesForModes(context.Background(), name, t.TempDir(), "What failed?", StrategyManual, []string{"deductive"}, "cc")
+	if err == nil {
+		t.Fatal("a failed creation was reported as a success")
+	}
+	CloseDefaultStateStore()
+	state, loadErr := LoadSession(name)
+	if loadErr != nil {
+		t.Fatalf("the recovered run's state was not saved: %v", loadErr)
+	}
+	if state.Status != EnsembleError || !strings.Contains(state.Error, "server exited unexpectedly") {
+		t.Fatalf("failed recovered run left status %s (error %q), want error with the cause", state.Status, state.Error)
+	}
+}
+
+// Review R2 E2-2: the session created for an ensemble was bound by name only
+// after the whole creation (every pane split, the stagger, the layout), so a
+// session killed or renamed and replaced by other work in that time was bound
+// as the ensemble's, and its stops would act on that work. The binding is
+// now the session new-session created, observed right after it, and a
+// creation whose session no longer holds the name at the end fails without
+// binding the ensemble to what does.
+//
+// No-Claim: the replacement happens at the first pane split, inside the
+// window this closes; a replacement between new-session and the observation
+// right after it is not exercised.
+func TestEnsembleIsBoundToTheSessionNewSessionCreated(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("tmux test requires a POSIX shell")
+	}
+	realTmux := tmux.BinaryPath()
+	if _, err := exec.LookPath(realTmux); err != nil {
+		t.Skip("tmux not installed")
+	}
+	for _, tc := range []struct {
+		name    string
+		replace bool
+	}{
+		{name: "unchanged"},
+		{name: "renamed and replaced while its panes are split", replace: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			seedDefaultStateStoreHome(t)
+			const name = "created-lifetime"
+			// A private server: every command, the race hook's included,
+			// goes to its socket, and no user tmux.conf is read. Its pane
+			// shells get a home of their own, removed best-effort: a shell
+			// still exiting after kill-server may write its history there.
+			socket := filepath.Join(testutil.ShortTmuxTempDir(t), "s")
+			paneHome, err := os.MkdirTemp("", "ntm-ensemble-pane-home-")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(paneHome) })
+			privateTmux := filepath.Join(t.TempDir(), "tmux-private")
+			q := tmux.ShellQuote
+			wrapper := fmt.Sprintf("#!/bin/sh\nexec env HOME=%s SHELL=/bin/sh %s -f /dev/null -S %s \"$@\"\n", q(paneHome), q(realTmux), q(socket))
+			if err := os.WriteFile(privateTmux, []byte(wrapper), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = exec.Command(privateTmux, "kill-server").Run() })
+
+			trigger, hook := "", ""
+			if tc.replace {
+				trigger = "split-window"
+				hook = fmt.Sprintf("set -eu\n%s rename-session -t %s %s\n%s new-session -d -s %s /bin/sleep 600\n",
+					q(privateTmux), q("="+name), q(name+"-renamed"), q(privateTmux), q(name))
+			}
+			race := testutil.NewTmuxRace(t, t.TempDir(), privateTmux, trigger, 1, hook)
+			client := tmux.NewClient("")
+			client.Binary = race.Binary
+			m := NewEnsembleManager()
+			m.TmuxClient = client
+			orchestrator := swarm.NewSessionOrchestratorWithClient(client)
+			orchestrator.StaggerDelay = 0
+			project := t.TempDir()
+			plan := &swarm.SwarmPlan{Sessions: []swarm.SessionSpec{{Name: name, AgentType: "ensemble", PaneCount: 2, Panes: []swarm.PaneSpec{
+				{Index: 1, AgentType: "cc", Project: project},
+				{Index: 2, AgentType: "cc", Project: project},
+			}}}}
+			if err := SaveSession(name, &EnsembleSession{SessionName: name, Question: "Which session did NTM create?", Status: EnsembleSpawning, SynthesisStrategy: StrategyManual}); err != nil {
+				t.Fatal(err)
+			}
+
+			_, createErr := m.createEnsembleSession(context.Background(), orchestrator, plan)
+			holder, err := client.ObserveSessionLifetimeContext(context.Background(), name)
+			if err != nil {
+				t.Fatalf("observe what holds the name: %v", err)
+			}
+			CloseDefaultStateStore()
+			state, err := LoadSession(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if !tc.replace {
+				if createErr != nil {
+					t.Fatalf("createEnsembleSession: %v", createErr)
+				}
+				if state.StopBinding == nil || *state.StopBinding != holder {
+					t.Fatalf("binding %+v, want the created session %+v", state.StopBinding, holder)
+				}
+				if err := BindStopToSession(name, state, holder); err != nil {
+					t.Fatalf("stop of the created session was refused: %v", err)
+				}
+				return
+			}
+
+			if ran, hookLog := race.HookRan(); !ran {
+				t.Fatalf("the replacement never ran (hook log %q):\n%s", hookLog, race.CallLog(t))
+			}
+			out, err := exec.Command(privateTmux, "display-message", "-p", "-t", "="+name+"-renamed:", "#{session_id}").CombinedOutput()
+			if err != nil {
+				t.Fatalf("find the renamed session: %v: %s", err, out)
+			}
+			createdID := strings.TrimSpace(string(out))
+			if state.StopBinding != nil && *state.StopBinding == holder {
+				t.Fatalf("the ensemble was bound to the replacement %+v, not to the session it created (%s)", holder, createdID)
+			}
+			if err := BindStopToSession(name, state, holder); !errors.Is(err, tmux.ErrSessionIdentityChanged) {
+				t.Fatalf("stop of the replacement under the name = %v, want a refusal", err)
+			}
+			if createErr == nil || !errors.Is(createErr, tmux.ErrSessionIdentityChanged) || !strings.Contains(createErr.Error(), createdID) {
+				t.Fatalf("creation whose session %s was replaced = %v, want a refusal naming it", createdID, createErr)
+			}
+		})
 	}
 }

@@ -237,6 +237,10 @@ func ensembleRobotErrorStatus(code string) int {
 		return http.StatusBadRequest
 	case robot.ErrCodeSynthesisNotReady:
 		return http.StatusConflict
+	case robot.ErrCodeSessionIdentityChanged:
+		// A session may well hold the name; it is not the one the operation
+		// is bound to, so this is a conflict, not a missing resource.
+		return http.StatusConflict
 	case robot.ErrCodeOutputSchemaInvalid:
 		return http.StatusUnprocessableEntity
 	default:

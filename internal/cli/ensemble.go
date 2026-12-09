@@ -385,6 +385,13 @@ func runEnsembleStop(ctx context.Context, w io.Writer, session string, opts ense
 		if !confirmed {
 			return nil // User cancelled, no error
 		}
+		// The dialog can wait indefinitely while other writers (another
+		// stop, a resume, output capture) change the state; act on what is
+		// saved now, not on the copy loaded before the prompt.
+		state, err = ensemble.LoadSession(session)
+		if err != nil {
+			return fmt.Errorf("reload ensemble state after confirmation: %w", err)
+		}
 	}
 
 	// Every later read and mutation is bound to the physical session observed
@@ -403,10 +410,11 @@ func runEnsembleStop(ctx context.Context, w io.Writer, session string, opts ense
 	progress := ensembleStopOutput{Session: session, FinalStatus: state.Status.String()}
 
 	// The durable state is keyed by the name, which other work can take over.
-	// The first stop records the session it observed before acting; a later
-	// stop refuses a different session under the name, so a stop that was
-	// refused because the session was replaced cannot be re-run into the
-	// replacement.
+	// The ensemble is bound to the session NTM created for it (or, for state
+	// saved before creation recorded that, to the session its first stop
+	// observed); a stop refuses any other session under the name, so neither
+	// unrelated work that took the name nor a replacement that made an
+	// earlier stop fail can be stopped as the ensemble.
 	if err := ensemble.BindStopToSession(session, state, observed); err != nil {
 		return failEnsembleStop(w, progress, format, opts.Quiet,
 			fmt.Errorf("refusing to stop %q; nothing was stopped (if the session now under that name should go, kill it, then re-run the stop to mark the ensemble stopped): %w", session, err))
@@ -468,8 +476,12 @@ func runEnsembleStop(ctx context.Context, w io.Writer, session string, opts ense
 		}
 		// Do not wait out the grace period for a session that is gone.
 		if err := client.CheckSessionLifetimeContext(ctx, observed); err != nil {
+			if errors.Is(err, tmux.ErrSessionIdentityChanged) {
+				return failEnsembleStop(w, progress, format, opts.Quiet,
+					fmt.Errorf("ensemble session %q changed after interrupts; nothing was killed: %w", session, err))
+			}
 			return failEnsembleStop(w, progress, format, opts.Quiet,
-				fmt.Errorf("ensemble session %q changed after interrupts: %w", session, err))
+				fmt.Errorf("could not confirm ensemble session %q after interrupts; nothing was killed and it may still be running, so retry the stop once tmux responds: %w", session, err))
 		}
 
 		// Wait for graceful shutdown

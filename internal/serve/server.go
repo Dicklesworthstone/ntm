@@ -1328,7 +1328,7 @@ func robotErrorHTTPStatus(code string) int {
 		// A safety refusal of the caller's own message: not a server fault,
 		// and retrying the same body cannot succeed.
 		return http.StatusForbidden
-	case robot.ErrCodeResourceBusy, robot.ErrCodeStaleWorkCoordination:
+	case robot.ErrCodeResourceBusy, robot.ErrCodeStaleWorkCoordination, robot.ErrCodeSessionIdentityChanged:
 		return http.StatusConflict
 	case robot.ErrCodeIdempotencyConflict, robot.ErrCodeOperationInProgress, robot.ErrCodeOperationOutcomeUnknown,
 		robot.ErrCodeAmbiguousRequest, "REQUEST_IDENTITY_CHANGED", "REQUEST_ALREADY_DISPATCHED", "REQUEST_NOT_CANCELLABLE", "OPERATION_CANCELED":

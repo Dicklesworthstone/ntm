@@ -388,6 +388,8 @@ func buildRouterOperation(rt RouterRoute, components *OpenAPIComponents, reflect
 		delete(op.Responses, "200")
 		op.Responses["501"] = errorResponse("Job type not implemented")
 		op.Responses["503"] = errorResponse("Job admission closed, queue full, or receipt could not be checkpointed")
+	case "handleEnsembleStopV1":
+		op.Responses["409"] = errorResponse("SESSION_IDENTITY_CHANGED: the session name no longer resolves to the tmux session this ensemble ran in; nothing was killed")
 	case "handleCancelJob":
 		op.Responses["409"] = errorResponse("Job is not cancellable in its current state")
 		op.Responses["503"] = errorResponse("Cancellation signalled but its receipt could not be checkpointed")

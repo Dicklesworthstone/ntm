@@ -122,6 +122,51 @@ func (s *StateStore) List() ([]EnsembleSession, error) {
 	return out, nil
 }
 
+// bindStop records observed as the stop binding of the ensemble saved under
+// sessionName unless a different binding is already stored, and returns the
+// binding stored afterwards: observed, or the different one.
+func (s *StateStore) bindStop(sessionName string, observed tmux.SessionLifetime) (*tmux.SessionLifetime, error) {
+	if s == nil || s.ensembles == nil {
+		return nil, errors.New("ensemble state store is nil")
+	}
+	encoded, err := json.Marshal(observed)
+	if err != nil {
+		return nil, fmt.Errorf("encode ensemble stop binding: %w", err)
+	}
+	stored, err := s.ensembles.BindEnsembleStop(sessionName, string(encoded))
+	if err != nil {
+		return nil, err
+	}
+	return decodeStopBinding(stored)
+}
+
+// setStopBinding replaces the stop binding of the ensemble saved under
+// sessionName with binding.
+func (s *StateStore) setStopBinding(sessionName string, binding tmux.SessionLifetime) error {
+	if s == nil || s.ensembles == nil {
+		return errors.New("ensemble state store is nil")
+	}
+	encoded, err := json.Marshal(binding)
+	if err != nil {
+		return fmt.Errorf("encode ensemble stop binding: %w", err)
+	}
+	return s.ensembles.SetEnsembleStopBinding(sessionName, string(encoded))
+}
+
+func decodeStopBinding(encoded string) (*tmux.SessionLifetime, error) {
+	if encoded == "" {
+		return nil, nil
+	}
+	var binding *tmux.SessionLifetime
+	if err := json.Unmarshal([]byte(encoded), &binding); err != nil {
+		return nil, fmt.Errorf("decode ensemble stop binding: %w", err)
+	}
+	if binding == nil {
+		return nil, errors.New("decode ensemble stop binding: expected a session object")
+	}
+	return binding, nil
+}
+
 var defaultStateStore struct {
 	mu    sync.Mutex
 	store *StateStore
@@ -160,14 +205,9 @@ func toStateSession(session *EnsembleSession) (*state.EnsembleSession, error) {
 		return nil, nil
 	}
 
-	var budgetJSON, synthesisJSON, stopBindingJSON string
-	if session.StopBinding != nil {
-		encoded, err := json.Marshal(session.StopBinding)
-		if err != nil {
-			return nil, fmt.Errorf("encode ensemble stop binding: %w", err)
-		}
-		stopBindingJSON = string(encoded)
-	}
+	// StopBinding is not carried: a save never writes the binding (see
+	// state.EnsembleSession.StopBindingJSON); bindStop and setStopBinding do.
+	var budgetJSON, synthesisJSON string
 	if session.Budget != nil {
 		encoded, err := json.Marshal(session.Budget)
 		if err != nil {
@@ -209,7 +249,6 @@ func toStateSession(session *EnsembleSession) (*state.EnsembleSession, error) {
 		SynthesisStrategy:   session.SynthesisStrategy.String(),
 		BudgetJSON:          budgetJSON,
 		SynthesisConfigJSON: synthesisJSON,
-		StopBindingJSON:     stopBindingJSON,
 		CreatedAt:           session.CreatedAt,
 		SynthesizedAt:       session.SynthesizedAt,
 		SynthesisOutput:     session.SynthesisOutput,
@@ -242,14 +281,9 @@ func fromStateSession(session *state.EnsembleSession) (*EnsembleSession, error) 
 		}
 	}
 
-	var stopBinding *tmux.SessionLifetime
-	if session.StopBindingJSON != "" {
-		if err := json.Unmarshal([]byte(session.StopBindingJSON), &stopBinding); err != nil {
-			return nil, fmt.Errorf("decode ensemble stop binding: %w", err)
-		}
-		if stopBinding == nil {
-			return nil, errors.New("decode ensemble stop binding: expected a session object")
-		}
+	stopBinding, err := decodeStopBinding(session.StopBindingJSON)
+	if err != nil {
+		return nil, err
 	}
 
 	assignments := make([]ModeAssignment, 0, len(session.Assignments))

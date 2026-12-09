@@ -1447,6 +1447,104 @@ exit 0
 	}
 }
 
+// Review R2 E2-3: a stop refused because the name resolves to a session other
+// than the one the ensemble is bound to was answered 404 SESSION_NOT_FOUND,
+// although a session holds the name (other work, the ensemble's own renamed
+// session's replacement, a creation still running). It is 409
+// SESSION_IDENTITY_CHANGED, and nothing is captured, interrupted or killed.
+//
+// No-Claim: tmux is a stand-in that reports one fixed session; the binding
+// it is refused against is a real one in the state store. Real-tmux identity
+// changes are covered in internal/robot and internal/cli.
+func TestEnsembleStopHTTPRefusesASessionTheEnsembleIsNotBoundTo(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake tmux requires a POSIX shell")
+	}
+	if runIsolatedServeTest(t) {
+		return
+	}
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("NTM_CONFIG", "")
+	ensemble.CloseDefaultStateStore()
+	t.Cleanup(ensemble.CloseDefaultStateStore)
+	seedFastEnsembleStateStore(t)
+
+	const session = "rebound-ensemble-stop"
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "tmux.log")
+	t.Setenv("NTM_STOP_LOG", logPath)
+	// The name resolves to session $3; the ensemble is bound to $9.
+	script := `#!/bin/sh
+printf '%s\n' "$*" >> "$NTM_STOP_LOG"
+case "$1" in
+  -V) echo 'tmux 3.5a' ;;
+  has-session) exit 0 ;;
+  display-message) printf '%s\n' '$3_NTM_SEP_4242_NTM_SEP_1700000000_NTM_SEP_/tmp/ntm-fake-tmux/default' ;;
+  *) printf 'unexpected tmux command: %s\n' "$*" >&2; exit 1 ;;
+esac
+`
+	binPath := filepath.Join(dir, "tmux")
+	if err := os.WriteFile(binPath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("NTM_TMUX_BINARY", binPath)
+	oldClient := tmux.DefaultClient
+	tmux.DefaultClient = tmux.NewClient("")
+	t.Cleanup(func() { tmux.DefaultClient = oldClient })
+
+	now := time.Now().UTC()
+	state := &ensemble.EnsembleSession{
+		SessionName:       session,
+		Question:          "Which session is this ensemble's?",
+		Status:            ensemble.EnsembleActive,
+		SynthesisStrategy: ensemble.StrategyConsensus,
+		CreatedAt:         now,
+		Assignments: []ensemble.ModeAssignment{
+			{ModeID: "deductive", PaneName: session + "__cc_1", AgentType: "cc", Status: ensemble.AssignmentActive, AssignedAt: now},
+		},
+	}
+	if err := ensemble.SaveSession(session, state); err != nil {
+		t.Fatal(err)
+	}
+	bound := tmux.SessionLifetime{Name: session, ID: "$9", ServerPID: 4242, ServerStart: 1700000000, SocketPath: "/tmp/ntm-fake-tmux/default"}
+	if err := ensemble.BindStopToSession(session, state, bound); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewHermeticServer("ensemble-stop-identity-test")
+	t.Cleanup(srv.Stop)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/ensemble/sessions/"+session+"/stop", strings.NewReader("{\"force\":true}"))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	srv.Router().ServeHTTP(rec, req)
+
+	var response APIError
+	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode %s: %v", rec.Body.String(), err)
+	}
+	if rec.Code != http.StatusConflict || response.Success || response.ErrorCode != "SESSION_IDENTITY_CHANGED" {
+		t.Fatalf("stop of a session the ensemble is not bound to: status=%d body=%s; want 409 SESSION_IDENTITY_CHANGED", rec.Code, rec.Body.String())
+	}
+	calls, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, verb := range []string{"capture-pane", "send-keys", "list-panes", "if-shell", "kill-session"} {
+		if strings.Contains(string(calls), verb) {
+			t.Fatalf("refused stop ran %s:\n%s", verb, calls)
+		}
+	}
+	ensemble.CloseDefaultStateStore()
+	saved, err := ensemble.LoadSession(session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.Status != ensemble.EnsembleActive || saved.StopBinding == nil || *saved.StopBinding != bound {
+		t.Fatalf("refused stop changed durable state: status=%s binding=%+v", saved.Status, saved.StopBinding)
+	}
+}
+
 const standaloneHTTPModeOutput = "Analysis complete.\n" +
 	"```yaml\nmode_id: deductive\nthesis: Preserve member reasoning before lead synthesis.\n" +
 	"top_findings:\n  - finding: Durable capture must precede lead dispatch.\n" +
