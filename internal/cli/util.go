@@ -16,7 +16,6 @@ import (
 
 	"github.com/mattn/go-isatty"
 
-	"github.com/Dicklesworthstone/ntm/internal/agentmail"
 	"github.com/Dicklesworthstone/ntm/internal/cass"
 	"github.com/Dicklesworthstone/ntm/internal/config"
 	"github.com/Dicklesworthstone/ntm/internal/output"
@@ -702,45 +701,22 @@ func GetProjectRoot() string {
 	return utilpkg.ResolveProjectDir("")
 }
 
+// projectDirCandidatesForSession returns the caller's workspace project and
+// the session's configured and saved projects (robot.SessionProjectCandidates
+// with the CLI's configuration). includeCWDHint lets the workspace rank saved
+// records that would otherwise be ambiguous.
 func projectDirCandidatesForSession(session string, includeCWDHint bool) (string, string, string) {
 	cwdProject := utilpkg.ResolveProjectDir("")
-
-	activeCfg := cfg
-	if activeCfg == nil {
-		activeCfg = config.Default()
+	var hints []string
+	if includeCWDHint {
+		hints = append(hints, cwdProject)
 	}
-
-	sessionProject := ""
-	savedProject := ""
-	if session != "" && activeCfg != nil {
-		sessionProject = activeCfg.GetProjectDir(session)
-	}
-	if session != "" {
-		registryHints := []string{sessionProject}
-		if includeCWDHint {
-			registryHints = append(registryHints, cwdProject)
-		}
-		if registry, err := agentmail.LoadBestSessionAgentRegistry(session, registryHints...); err == nil && registry != nil {
-			savedProject = bestUsableProjectDir(savedProject, registry.ProjectKey)
-		}
-		infoHints := []string{savedProject, sessionProject}
-		if includeCWDHint {
-			infoHints = append(infoHints, cwdProject)
-		}
-		if info, err := agentmail.LoadBestSessionAgent(session, infoHints...); err == nil && info != nil {
-			savedProject = bestUsableProjectDir(savedProject, info.ProjectKey)
-		}
-	}
-
+	sessionProject, savedProject := robot.SessionProjectCandidates(session, cfg, hints...)
 	return cwdProject, sessionProject, savedProject
 }
 
 func bestUsableProjectDir(candidates ...string) string {
-	best := utilpkg.BestProjectDir(candidates...)
-	if utilpkg.ProjectDirScore(best) <= 0 {
-		return ""
-	}
-	return best
+	return robot.BestUsableProjectDir(candidates...)
 }
 
 // resolveProjectDirForSession chooses the project directory for a session-aware command.
@@ -785,83 +761,19 @@ func resolveExplicitProjectDirForSessionContext(parent context.Context, session 
 	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
 
-	return resolveExplicitProjectDirForSessionWithLookup(
-		ctx,
-		session,
-		tmux.GetPanesContext,
-		func(ctx context.Context, paneID string) (string, error) {
-			return tmux.DefaultClient.RunContext(ctx, "display-message", "-p", "-t", tmux.ExactTarget(paneID), "#{pane_current_path}")
-		},
-	)
+	return resolveExplicitProjectDirForSessionWithLookup(ctx, session, tmux.GetPanesContext, robot.PaneCurrentPathContext)
 }
 
+// resolveExplicitProjectDirForSessionWithLookup is
+// robot.ResolveSessionProjectContext with the CLI's configuration: the same
+// resolver the REST diff endpoint uses, so both agree on every session.
 func resolveExplicitProjectDirForSessionWithLookup(
 	ctx context.Context,
 	session string,
 	listPanes func(context.Context, string) ([]tmux.Pane, error),
 	paneCurrentPath func(context.Context, string) (string, error),
 ) (string, error) {
-	if ctx == nil {
-		return "", errors.New("session project resolution context is required")
-	}
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
-	session = strings.TrimSpace(session)
-	if session == "" {
-		return "", fmt.Errorf("session is required")
-	}
-	if err := tmux.ValidateSessionName(session); err != nil {
-		return "", err
-	}
-
-	var noLivePanesErr error
-	if listPanes != nil {
-		panes, err := listPanes(ctx, session)
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return "", ctxErr
-		}
-		if err != nil {
-			class := tmux.ClassifyCommandError(err)
-			switch class.Kind {
-			case tmux.CommandErrorSessionNotFound, tmux.CommandErrorPaneNotFound, tmux.CommandErrorNoServer:
-				// A missing live session is not evidence that its persisted
-				// project metadata is invalid. Continue to the saved/configured
-				// fallback below. At this boundary tmux may report a missing
-				// session as "can't find window", hence PaneNotFound is included.
-				panes = nil
-			default:
-				return "", fmt.Errorf("list panes for session %s: %w", session, err)
-			}
-		}
-		if len(panes) > 0 {
-			projectDir, err := robot.ResolveLiveSessionProjectContext(ctx, session, panes, paneCurrentPath)
-			switch {
-			case err == nil:
-				if projectDir != "" {
-					return projectDir, nil
-				}
-			case errors.Is(err, robot.ErrNoLivePanes):
-				// Every retained pane is dead (ntm#311). Like a missing live
-				// session, that says nothing about the persisted project
-				// metadata, so the validated saved/configured fallback below
-				// still applies; without it the dead-pane reason is the error.
-				noLivePanesErr = err
-			default:
-				return "", err
-			}
-		}
-	}
-
-	_, sessionProject, savedProject := projectDirCandidatesForSession(session, false)
-	if projectDir := bestUsableProjectDir(savedProject, sessionProject); projectDir != "" {
-		return projectDir, nil
-	}
-	if noLivePanesErr != nil {
-		return "", noLivePanesErr
-	}
-
-	return "", fmt.Errorf("getting project root failed")
+	return robot.ResolveSessionProjectContext(ctx, session, cfg, listPanes, paneCurrentPath)
 }
 
 // resolveWorkspaceProjectDirForExplicitSession keeps strict session/project

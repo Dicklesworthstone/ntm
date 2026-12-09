@@ -3881,6 +3881,55 @@ func TestResolveLiveSessionProjectAcceptsLinkedWorktrees(t *testing.T) {
 	}
 }
 
+// S1-F2: the resolver ran `git rev-parse --git-common-dir` once per live pane,
+// all inside the caller's 5s budget, so a 20-pane session on a loaded host
+// could exhaust it. It now asks git once per distinct project directory. git
+// is a passthrough on PATH that logs each call and runs the real git.
+func TestResolveLiveSessionProjectRunsGitOncePerProjectDirectory(t *testing.T) {
+	const session = "many-pane-session"
+	base, worktrees := setupResolverRepoWithWorktrees(t, session, 1)
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git not installed")
+	}
+	binDir := t.TempDir()
+	callLog := filepath.Join(binDir, "git.calls")
+	wrapper := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %s\nexec %s \"$@\"\n", tmux.ShellQuote(callLog), tmux.ShellQuote(realGit))
+	if err := os.WriteFile(filepath.Join(binDir, "git"), []byte(wrapper), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	// 12 live panes in the base checkout, 8 in its linked worktree, 1 dead.
+	paneDirs := make(map[string]string)
+	panes := []tmux.Pane{{ID: "%0", Dead: true}}
+	for i := 1; i <= 20; i++ {
+		paneID := fmt.Sprintf("%%%d", i)
+		paneDirs[paneID] = base
+		if i > 12 {
+			paneDirs[paneID] = worktrees[0]
+		}
+		panes = append(panes, tmux.Pane{ID: paneID})
+	}
+	got, err := ResolveLiveSessionProjectContext(t.Context(), session, panes, func(_ context.Context, paneID string) (string, error) {
+		return paneDirs[paneID], nil
+	})
+	if err != nil {
+		t.Fatalf("resolve a 20-pane session: %v", err)
+	}
+	if !sameResolverPath(t, got, base) {
+		t.Fatalf("resolved project = %q, want base checkout %q", got, base)
+	}
+	calls, err := os.ReadFile(callLog)
+	if err != nil {
+		t.Fatalf("read git call log: %v", err)
+	}
+	commonDirCalls := strings.Count(string(calls), "--git-common-dir")
+	if commonDirCalls != 2 {
+		t.Fatalf("git common-dir lookups = %d, want 2 (one per distinct directory, not one per pane):\n%s", commonDirCalls, calls)
+	}
+}
+
 // TestResolveLiveSessionProjectWorktreesOnlyResolveToBase — even when no pane
 // sits in the base checkout, panes that are all linked worktrees of one repo
 // must resolve to that repo's base checkout, not an arbitrary worker worktree.

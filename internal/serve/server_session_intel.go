@@ -20,9 +20,10 @@ import (
 
 const maxServeSessionIntelBodyBytes = 1 << 20 // 1 MiB
 
-// sessionProjectResolveTimeout bounds the tmux lookups that find a session's
-// project, the same bound the CLI's explicit-session resolution uses.
-const sessionProjectResolveTimeout = 5 * time.Second
+// sessionProjectResolveTimeout bounds the tmux and git lookups that find a
+// session's project, the same bound the CLI's explicit-session resolution
+// uses. A variable only so tests can make it independent of host load.
+var sessionProjectResolveTimeout = 5 * time.Second
 
 // SessionAdoptRequest is the JSON body for POST /api/v1/sessions/{id}/adopt.
 type SessionAdoptRequest struct {
@@ -282,7 +283,7 @@ func (s *Server) handleSessionDiffV1(w http.ResponseWriter, r *http.Request) {
 	}
 	// The session's own project, not the server's: its git state and its
 	// Agent Mail reservations are what this session's panes changed.
-	projectDir, ok := resolveSessionDiffProject(w, r.Context(), sessionID, reqID)
+	projectDir, ok := s.resolveSessionDiffProject(w, r.Context(), sessionID, reqID)
 	if !ok {
 		return
 	}
@@ -314,57 +315,69 @@ func (s *Server) handleSessionDiffV1(w http.ResponseWriter, r *http.Request) {
 	writeSuccessResponse(w, http.StatusOK, data, reqID)
 }
 
-// resolveSessionDiffProject returns the one project the session's live panes
-// work in, through robot.ResolveLiveSessionProjectContext (the resolver the
-// CLI's --robot-diff reaches). When that project cannot be determined it
-// writes the error and returns false. It never falls back to the server's
-// project: that repository's changes would be reported as this session's.
-func resolveSessionDiffProject(w http.ResponseWriter, parent context.Context, session, reqID string) (string, bool) {
-	fail := func(status int, code string, err error, hint string) (string, bool) {
-		var details map[string]interface{}
-		if hint != "" {
-			details = map[string]interface{}{"hint": hint}
-		}
+// resolveSessionDiffProject returns the session's one project through
+// robot.ResolveSessionProjectContext, the resolver the CLI's --robot-diff
+// uses: the project its live panes work in, or, when it has no live pane,
+// the project NTM recorded for it. When that project cannot be determined it
+// writes the error and returns false:
+//
+//   - 409 CONFLICT: the live panes name no one project, or every pane is dead
+//     and NTM recorded no project for the session;
+//   - 404 SESSION_NOT_FOUND: the session or one of its panes ended while the
+//     project was being resolved;
+//   - 504 TIMEOUT: the lookup was canceled or exceeded its budget;
+//   - 503 SERVICE_UNAVAILABLE: the panes are on a remote tmux host;
+//   - 500 INTERNAL_ERROR: tmux failed otherwise (details.tmux_error is
+//     tmux.ClassifyCommandError's kind).
+//
+// It never falls back to the server's project: that repository's changes
+// would be reported as this session's.
+func (s *Server) resolveSessionDiffProject(w http.ResponseWriter, parent context.Context, session, reqID string) (string, bool) {
+	fail := func(status int, code string, err error, details map[string]interface{}) (string, bool) {
 		writeErrorResponse(w, status, code, err.Error(), details, reqID)
 		return "", false
+	}
+	hint := func(text string) map[string]interface{} {
+		return map[string]interface{}{"hint": text}
 	}
 	// A remote pane's path names a directory on another host, not one this
 	// server can run git in.
 	if tmux.DefaultClient.Remote != "" {
 		return fail(http.StatusServiceUnavailable, ErrCodeServiceUnavail,
-			fmt.Errorf("cannot determine the project of session %q: its panes are on a remote tmux host", session), "")
+			fmt.Errorf("cannot determine the project of session %q: its panes are on a remote tmux host", session), nil)
 	}
 
 	ctx, cancel := context.WithTimeout(parent, sessionProjectResolveTimeout)
 	defer cancel()
-	interrupted := func(err error) bool {
-		return ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
-	}
 
-	panes, err := tmux.GetPanesContext(ctx, session)
-	if err != nil {
-		if interrupted(err) {
-			return fail(http.StatusGatewayTimeout, ErrCodeTimeout, fmt.Errorf("list panes for session %q: %w", session, err), "")
-		}
-		switch tmux.ClassifyCommandError(err).Kind {
-		case tmux.CommandErrorSessionNotFound, tmux.CommandErrorPaneNotFound, tmux.CommandErrorNoServer:
-			// The session ended after the existence check above.
-			return fail(http.StatusNotFound, robot.ErrCodeSessionNotFound, fmt.Errorf("session '%s' not found", session), "")
-		}
-		return fail(http.StatusInternalServerError, ErrCodeInternalError, fmt.Errorf("list panes for session %q: %w", session, err), "")
+	projectDir, err := robot.ResolveSessionProjectContext(ctx, session, s.loadEnsembleConfig(""), tmux.GetPanesContext, robot.PaneCurrentPathContext)
+	if err == nil {
+		return projectDir, true
 	}
-
-	projectDir, err := robot.ResolveLiveSessionProjectContext(ctx, session, panes, func(ctx context.Context, paneID string) (string, error) {
-		return tmux.DefaultClient.RunContext(ctx, "display-message", "-p", "-t", tmux.ExactTarget(paneID), "#{pane_current_path}")
-	})
-	if err != nil {
-		if interrupted(err) {
-			return fail(http.StatusGatewayTimeout, ErrCodeTimeout, fmt.Errorf("resolve project of session %q: %w", session, err), "")
-		}
-		return fail(http.StatusConflict, ErrCodeConflict, fmt.Errorf("cannot determine the project of session %q: %w", session, err),
-			"The diff needs one project: every live pane of the session must work in the same repository")
+	undetermined := fmt.Errorf("cannot determine the project of session %q: %w", session, err)
+	switch {
+	case ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled):
+		return fail(http.StatusGatewayTimeout, ErrCodeTimeout, undetermined, nil)
+	case errors.Is(err, robot.ErrMultipleProjectRoots):
+		return fail(http.StatusConflict, ErrCodeConflict, undetermined,
+			hint("The diff needs one project: every live pane of the session must work in the same repository"))
+	case errors.Is(err, robot.ErrPaneOutsideProject):
+		return fail(http.StatusConflict, ErrCodeConflict, undetermined,
+			hint("The diff needs one project: every live pane of the session must work in an existing project directory"))
+	case errors.Is(err, robot.ErrNoLivePanes):
+		return fail(http.StatusConflict, ErrCodeConflict, undetermined,
+			hint("Every pane of the session is dead and NTM recorded no project for it; respawn a pane in the session's project directory"))
 	}
-	return projectDir, true
+	class := tmux.ClassifyCommandError(err)
+	switch class.Kind {
+	case tmux.CommandErrorSessionNotFound, tmux.CommandErrorPaneNotFound, tmux.CommandErrorNoServer:
+		// The session, or a pane being asked for its directory, ended after
+		// the existence check above.
+		return fail(http.StatusNotFound, robot.ErrCodeSessionNotFound,
+			fmt.Errorf("session '%s' not found: it or one of its panes ended while its project was being resolved: %w", session, err), nil)
+	}
+	return fail(http.StatusInternalServerError, ErrCodeInternalError, undetermined,
+		map[string]interface{}{"tmux_error": string(class.Kind)})
 }
 
 // handleSessionFilesV1 handles GET /api/v1/sessions/{id}/files via robot.GetFiles.

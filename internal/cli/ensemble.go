@@ -27,6 +27,7 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/config"
 	"github.com/Dicklesworthstone/ntm/internal/ensemble"
 	"github.com/Dicklesworthstone/ntm/internal/output"
+	"github.com/Dicklesworthstone/ntm/internal/robot"
 	sessionPkg "github.com/Dicklesworthstone/ntm/internal/session"
 	"github.com/Dicklesworthstone/ntm/internal/status"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
@@ -742,15 +743,13 @@ func ensembleSessionRuntimeExists(session string) bool {
 }
 
 // ensembleSessionRuntimeExistsContext reports whether session is live, and a
-// failed tmux check as an error rather than as absence.
+// failed tmux check as an error rather than as absence: the check the robot
+// and REST ensemble stop make (robot.EnsembleSessionExistsContext).
 func ensembleSessionRuntimeExistsContext(ctx context.Context, session string) (bool, error) {
 	if strings.TrimSpace(session) == "" {
 		return false, nil
 	}
-	if !tmux.IsInstalled() {
-		return false, nil
-	}
-	return tmux.SessionExistsContext(ctx, session)
+	return robot.EnsembleSessionExistsContext(ctx, session)
 }
 
 func loadEnsembleStateWithRuntimePresence(session string) (*ensemble.EnsembleSession, bool, error) {

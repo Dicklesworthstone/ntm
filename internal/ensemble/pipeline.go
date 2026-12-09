@@ -1138,6 +1138,12 @@ func (m *EnsembleManager) ResumeRun(ctx context.Context, store *CheckpointStore,
 		sessionName = "ensemble-" + meta.RunID
 		meta.SessionName = sessionName
 	}
+	// As RerunMode does: refuse before anything saved for the run changes.
+	if len(canonicalToRun) > 0 {
+		if _, _, err := checkSessionForModes(ctx, m.tmuxClient(), sessionName); err != nil {
+			return nil, err
+		}
+	}
 
 	contextPack, err := m.loadOrBuildCheckpointContext(ctx, store, meta, orderedAll, opts.ProjectDir, opts.Synthesis, opts.Budget, opts.Cache)
 	if err != nil {
@@ -1458,6 +1464,12 @@ func (m *EnsembleManager) RerunMode(ctx context.Context, store *CheckpointStore,
 		sessionName = "ensemble-" + meta.RunID
 		meta.SessionName = sessionName
 	}
+	// Refuse before anything saved for the run changes: a rerun that may not
+	// add its pane (another session holds the name, say) leaves the run's
+	// status and synthesis as they were.
+	if _, _, err := checkSessionForModes(ctx, m.tmuxClient(), sessionName); err != nil {
+		return nil, err
+	}
 
 	agentType := strings.TrimSpace(opts.AgentType)
 	if agentType == "" {
@@ -1483,19 +1495,23 @@ func (m *EnsembleManager) RerunMode(ctx context.Context, store *CheckpointStore,
 		meta.ContextHash = contextPack.Hash
 	}
 
-	// Invalidate any stale synthesis report before updating the mode output.
-	if err := store.InvalidateSynthesis(meta.RunID); err != nil {
-		return nil, fmt.Errorf("invalidate synthesis: %w", err)
-	}
-
 	meta.Status = EnsembleActive
 	if err := store.SaveMetadata(*meta); err != nil {
 		return nil, fmt.Errorf("update metadata active: %w", err)
 	}
+	// From here the run is marked active; a rerun that fails marks it error,
+	// as ResumeRun does, rather than leaving it claiming work in progress.
+	failRerun := func(err error) (*RerunModeResult, error) {
+		meta.Status = EnsembleError
+		if saveErr := store.SaveMetadata(*meta); saveErr != nil {
+			err = errors.Join(err, fmt.Errorf("mark checkpoint metadata error: %w", saveErr))
+		}
+		return nil, err
+	}
 
 	assignments, targets, err := m.ensureSessionPanesForModes(ctx, sessionName, opts.ProjectDir, meta.Question, opts.Synthesis.Strategy, []string{mode.ID}, agentType)
 	if err != nil {
-		return nil, err
+		return failRerun(err)
 	}
 	assignment := assignments[0]
 	paneTarget := targets[assignment.PaneName]
@@ -1525,7 +1541,7 @@ func (m *EnsembleManager) RerunMode(ctx context.Context, store *CheckpointStore,
 		} else if injRes != nil && injRes.Error != "" {
 			errMsg = injRes.Error
 		}
-		return nil, fmt.Errorf("inject prompt for mode %s: %s", mode.ID, errMsg)
+		return failRerun(fmt.Errorf("inject prompt for mode %s: %s", mode.ID, errMsg))
 	}
 	assignment.Status = AssignmentActive
 
@@ -1540,7 +1556,13 @@ func (m *EnsembleManager) RerunMode(ctx context.Context, store *CheckpointStore,
 	_, byMode, _ := m.collectAssignedModeOutputs(ctx, sessionName, []ModeAssignment{assignment}, collectTimeout)
 	capturedOutput, ok := byMode[mode.ID]
 	if !ok {
-		return nil, fmt.Errorf("timed out after %s waiting for mode %q output", collectTimeout, mode.ID)
+		return failRerun(fmt.Errorf("timed out after %s waiting for mode %q output", collectTimeout, mode.ID))
+	}
+
+	// The synthesis is stale once this mode's output changes, and not before:
+	// a rerun that fails earlier leaves it valid.
+	if err := store.InvalidateSynthesis(meta.RunID); err != nil {
+		return failRerun(fmt.Errorf("invalidate synthesis: %w", err))
 	}
 
 	now := time.Now().UTC()
@@ -1557,7 +1579,7 @@ func (m *EnsembleManager) RerunMode(ctx context.Context, store *CheckpointStore,
 		TokensUsed:  tokensUsed,
 	}
 	if err := store.SaveCheckpoint(meta.RunID, cp); err != nil {
-		return nil, fmt.Errorf("save mode checkpoint %q: %w", mode.ID, err)
+		return failRerun(fmt.Errorf("save mode checkpoint %q: %w", mode.ID, err))
 	}
 
 	assignment.Status = AssignmentDone
@@ -1566,7 +1588,7 @@ func (m *EnsembleManager) RerunMode(ctx context.Context, store *CheckpointStore,
 
 	updateMetadataModeDone(meta, modeArg, mode.ID)
 	if err := store.SaveMetadata(*meta); err != nil {
-		return nil, fmt.Errorf("save updated metadata: %w", err)
+		return failRerun(fmt.Errorf("save updated metadata: %w", err))
 	}
 
 	result := &RerunModeResult{
@@ -1586,7 +1608,7 @@ func (m *EnsembleManager) RerunMode(ctx context.Context, store *CheckpointStore,
 	if shouldSynthesize {
 		completedPtrs, err := store.GetCompletedOutputs(meta.RunID)
 		if err != nil {
-			return nil, fmt.Errorf("load completed outputs: %w", err)
+			return failRerun(fmt.Errorf("load completed outputs: %w", err))
 		}
 		completedOutputs := derefModeOutputs(completedPtrs)
 		if len(completedOutputs) > 0 {
@@ -1609,11 +1631,11 @@ func (m *EnsembleManager) RerunMode(ctx context.Context, store *CheckpointStore,
 			}
 			stage3Res, err := m.RunStage3(ctx, stageCfg, completedOutputs)
 			if err != nil {
-				return nil, fmt.Errorf("stage3 synthesis: %w", err)
+				return failRerun(fmt.Errorf("stage3 synthesis: %w", err))
 			}
 			if stage3Res != nil && stage3Res.Report != nil {
 				if err := store.SaveSynthesisReport(meta.RunID, stage3Res.Report); err != nil {
-					return nil, fmt.Errorf("save synthesis report: %w", err)
+					return failRerun(fmt.Errorf("save synthesis report: %w", err))
 				}
 				result.Synthesized = true
 				result.SynthesisReport = stage3Res.Report
@@ -1628,7 +1650,7 @@ func (m *EnsembleManager) RerunMode(ctx context.Context, store *CheckpointStore,
 		meta.Status = EnsembleActive
 	}
 	if err := store.SaveMetadata(*meta); err != nil {
-		return nil, fmt.Errorf("save final metadata: %w", err)
+		return failRerun(fmt.Errorf("save final metadata: %w", err))
 	}
 
 	return result, nil
@@ -1788,6 +1810,42 @@ func boundSessionCheck(client *tmux.Client, sessionName string) (func(context.Co
 	}, nil
 }
 
+// checkSessionForModes makes the checks ensureSessionPanesForModes makes
+// before it adds anything to an ensemble's session: tmux is installed, the
+// name is valid, whether a session holds the name and, when one does, that it
+// is the session the ensemble is bound to (boundSessionCheck). exists reports
+// whether a session holds the name; requireBound, set only then, repeats the
+// binding check before each later pane. A resume or rerun also makes these
+// checks before it changes any saved state of the run, so a refusal leaves
+// the run as it was.
+func checkSessionForModes(ctx context.Context, client *tmux.Client, sessionName string) (exists bool, requireBound func(context.Context) error, err error) {
+	if err := tmux.EnsureInstalled(); err != nil {
+		return false, nil, err
+	}
+	if err := tmux.ValidateSessionName(sessionName); err != nil {
+		return false, nil, fmt.Errorf("invalid session name %q: %w", sessionName, err)
+	}
+	// A failed check is not an absent session: the ensemble's own session
+	// may hold the name, and creating one would only be refused.
+	exists, err = client.SessionExistsContext(ctx, sessionName)
+	if err != nil {
+		return false, nil, fmt.Errorf("check whether ensemble session %q exists: %w", sessionName, err)
+	}
+	if !exists {
+		return false, nil, nil
+	}
+	// The name is held: panes are added only if it is held by the ensemble's
+	// own session.
+	requireBound, err = boundSessionCheck(client, sessionName)
+	if err != nil {
+		return true, nil, err
+	}
+	if err := requireBound(ctx); err != nil {
+		return true, nil, err
+	}
+	return true, requireBound, nil
+}
+
 // newRecoveredSession is the state saved for an ensemble run that is resumed
 // or rerun under sessionName without saved state.
 func newRecoveredSession(sessionName, question string, strategy SynthesisStrategy) *EnsembleSession {
@@ -1812,17 +1870,15 @@ func (m *EnsembleManager) ensureSessionPanesForModes(
 	modeIDs []string,
 	agentType string,
 ) ([]ModeAssignment, map[string]string, error) {
-	if err := tmux.EnsureInstalled(); err != nil {
+	client := m.tmuxClient()
+	exists, requireBound, err := checkSessionForModes(ctx, client, sessionName)
+	if err != nil {
 		return nil, nil, err
-	}
-	if err := tmux.ValidateSessionName(sessionName); err != nil {
-		return nil, nil, fmt.Errorf("invalid session name %q: %w", sessionName, err)
 	}
 	if strings.TrimSpace(agentType) == "" {
 		agentType = string(tmux.AgentClaude)
 	}
 
-	client := m.tmuxClient()
 	orchestrator := m.sessionOrchestrator()
 	orchestrator.TmuxClient = client
 	launcher := m.paneLauncher()
@@ -1831,12 +1887,6 @@ func (m *EnsembleManager) ensureSessionPanesForModes(
 
 	now := time.Now().UTC()
 
-	// A failed check is not an absent session: the ensemble's own session
-	// may hold the name, and creating one would only be refused.
-	exists, err := client.SessionExistsContext(ctx, sessionName)
-	if err != nil {
-		return nil, nil, fmt.Errorf("check whether ensemble session %q exists: %w", sessionName, err)
-	}
 	if !exists {
 		// The binding to the session created below is kept with the
 		// ensemble's saved state, which a run that is resumed or rerun
@@ -1906,16 +1956,8 @@ func (m *EnsembleManager) ensureSessionPanesForModes(
 		return assignments, targets, nil
 	}
 
-	// The name is held: add panes only if it is held by the ensemble's own
-	// session, checked again before each pane.
-	requireBound, err := boundSessionCheck(client, sessionName)
-	if err != nil {
-		return nil, nil, err
-	}
-	if err := requireBound(ctx); err != nil {
-		return nil, nil, err
-	}
-
+	// The name is held by the ensemble's own session (checkSessionForModes);
+	// that is checked again before each pane.
 	if firstWin, winErr := client.GetFirstWindowContext(ctx, sessionName); winErr == nil {
 		_, _ = client.RunContext(ctx, "resize-window", "-t", tmux.ExactTarget(fmt.Sprintf("%s:%d", sessionName, firstWin)), "-x", "240", "-y", "80")
 	}

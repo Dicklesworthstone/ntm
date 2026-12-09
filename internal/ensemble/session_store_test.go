@@ -849,6 +849,138 @@ func TestEnsembleIsBoundToTheSessionNewSessionCreated(t *testing.T) {
 	}
 }
 
+// bd-7z9gi / S1-F4: a rerun invalidated the run's saved synthesis and marked
+// the run active before it checked the session it would add its pane to, so a
+// refused rerun (other work holds the ensemble's name) lost the synthesis and
+// left the run "active" with nothing running; a rerun that failed later did
+// the same. ResumeRun marked a refused resume as failed. Now both check the
+// session before changing anything saved; a rerun that fails after that marks
+// the run error, as ResumeRun does, and the synthesis is invalidated only
+// when the mode's output is replaced.
+//
+// The split-window that would add the pane is failed by the race hook, so no
+// agent is launched into the private server.
+func TestRefusedOrFailedRerunLeavesTheRunConsistent(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// binding is "ended" (the ensemble's session ended and other work
+		// took the name) or "holder" (the ensemble's session holds it).
+		binding string
+		resume  bool
+		// wantStatus is the run's status afterwards; it was complete.
+		wantStatus EnsembleStatus
+		wantErr    string
+	}{
+		{name: "rerun refused: another session holds the name", binding: "ended", wantStatus: EnsembleComplete, wantErr: "is bound to tmux session"},
+		{name: "resume refused: another session holds the name", binding: "ended", resume: true, wantStatus: EnsembleComplete, wantErr: "is bound to tmux session"},
+		{name: "rerun fails adding its pane", binding: "holder", wantStatus: EnsembleError, wantErr: "split pane"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			seedDefaultStateStoreHome(t)
+			const name = "rerun-bound"
+			const runID = "rerun-bound-run"
+			const question = "Is the rerun's state kept?"
+			privateTmux := privateEnsembleTmux(t)
+			run := func(args ...string) string {
+				t.Helper()
+				out, err := exec.Command(privateTmux, args...).CombinedOutput()
+				if err != nil {
+					t.Fatalf("tmux %s: %v: %s", strings.Join(args, " "), err, out)
+				}
+				return strings.TrimSpace(string(out))
+			}
+			direct := tmux.NewClient("")
+			direct.Binary = privateTmux
+			observe := func() tmux.SessionLifetime {
+				t.Helper()
+				lifetime, err := direct.ObserveSessionLifetimeContext(context.Background(), name)
+				if err != nil {
+					t.Fatalf("observe what holds %q: %v", name, err)
+				}
+				return lifetime
+			}
+			if err := SaveSession(name, &EnsembleSession{SessionName: name, Question: question, Status: EnsembleComplete, SynthesisStrategy: StrategyManual}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.binding == "ended" {
+				run("new-session", "-d", "-s", name, "/bin/sleep", "600")
+				run("set-option", "-s", "exit-empty", "off")
+				if err := recordCreatedSession(name, observe()); err != nil {
+					t.Fatal(err)
+				}
+				run("kill-session", "-t", "="+name)
+			}
+			run("new-session", "-d", "-s", name, "/bin/sleep", "600")
+			run("set-option", "-s", "exit-empty", "off")
+			holder := observe()
+			if tc.binding == "holder" {
+				if err := recordCreatedSession(name, holder); err != nil {
+					t.Fatal(err)
+				}
+			}
+			holderPanes := run("list-panes", "-s", "-t", "="+name, "-F", "#{pane_id} #{pane_pid}")
+			CloseDefaultStateStore()
+
+			// A completed run with a saved synthesis and context pack.
+			store, err := NewCheckpointStore(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now().UTC()
+			if err := store.SaveMetadata(CheckpointMetadata{SessionName: name, Question: question, RunID: runID, Status: EnsembleComplete,
+				CreatedAt: now, UpdatedAt: now, CompletedIDs: []string{"deductive"}, PendingIDs: []string{}, TotalModes: 1}); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.SaveCheckpoint(runID, ModeCheckpoint{ModeID: "deductive", Status: string(AssignmentDone), CapturedAt: now,
+				Output: &ModeOutput{ModeID: "deductive", Thesis: "The first answer.", GeneratedAt: now}}); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.SaveSynthesisReport(runID, &SynthesisReport{GeneratedAt: now, Strategy: string(StrategyManual), ConsolidatedThesis: "The saved synthesis."}); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.SaveContextPack(runID, &ContextPack{Hash: "saved-context", GeneratedAt: now}); err != nil {
+				t.Fatal(err)
+			}
+
+			race := testutil.NewTmuxRace(t, t.TempDir(), privateTmux, "split-window", 1, "echo split-failed-by-test\nexit 1\n")
+			client := tmux.NewClient("")
+			client.Binary = race.Binary
+			m := NewEnsembleManager()
+			m.TmuxClient = client
+			if tc.resume {
+				_, err = m.ResumeRun(context.Background(), store, runID, ResumeOptions{ProjectDir: t.TempDir(), AgentType: "cc", CollectTimeout: time.Second})
+			} else {
+				_, err = m.RerunMode(context.Background(), store, runID, "deductive", RerunModeOptions{ProjectDir: t.TempDir(), AgentType: "cc", CollectTimeout: time.Second})
+			}
+			calls := race.CallLog(t)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("run = %v, want an error naming %q:\n%s", err, tc.wantErr, calls)
+			}
+			if tc.binding == "ended" && strings.Contains(calls, "split-window") {
+				t.Fatalf("a refused run added a pane to unrelated work:\n%s", calls)
+			}
+			if tc.binding == "holder" && !strings.Contains(calls, "split-window") {
+				t.Fatalf("the rerun never tried to add its pane:\n%s", calls)
+			}
+
+			meta, err := store.LoadMetadata(runID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if meta.Status != tc.wantStatus {
+				t.Errorf("run status after %s = %s, want %s", tc.name, meta.Status, tc.wantStatus)
+			}
+			report, err := store.LoadSynthesisReport(runID)
+			if err != nil || report == nil || report.ConsolidatedThesis != "The saved synthesis." {
+				t.Fatalf("the saved synthesis was lost: %+v, %v", report, err)
+			}
+			if now := run("list-panes", "-s", "-t", "="+name, "-F", "#{pane_id} #{pane_pid}"); observe() != holder || now != holderPanes {
+				t.Fatalf("the session under the name changed: panes now %q, were %q", now, holderPanes)
+			}
+		})
+	}
+}
+
 // privateEnsembleTmux returns a tmux wrapper for a private server: every
 // command through it, race hooks' included, goes to its socket, and no user
 // tmux.conf is read. Its pane shells get a home of their own, removed

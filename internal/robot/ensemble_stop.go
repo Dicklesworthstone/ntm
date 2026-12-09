@@ -63,10 +63,21 @@ type ensembleStopDependencies struct {
 	Sleep          func(time.Duration)
 }
 
+// EnsembleSessionExistsContext reports whether an ensemble's tmux session is
+// live, for the CLI and robot/REST ensemble commands alike. A host without
+// tmux has no sessions, so a missing tmux reads as absent; any other failed
+// check is an error, never absence.
+func EnsembleSessionExistsContext(ctx context.Context, session string) (bool, error) {
+	if !tmux.IsInstalled() {
+		return false, nil
+	}
+	return tmux.SessionExistsContext(ctx, session)
+}
+
 func defaultEnsembleStopDependencies() ensembleStopDependencies {
 	client := tmux.DefaultClient
 	return ensembleStopDependencies{
-		SessionExists:  client.SessionExistsContext,
+		SessionExists:  EnsembleSessionExistsContext,
 		ObserveSession: client.ObserveSessionLifetimeContext,
 		CaptureAndSave: func(ctx context.Context, state *ensemble.EnsembleSession, observed tmux.SessionLifetime) ([]ensemble.CapturedOutput, error) {
 			return ensemble.NewOutputCapture(client).CaptureAndSaveContext(ctx, state, observed)

@@ -3,10 +3,18 @@ package swarm
 import (
 	"context"
 	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
+	"github.com/Dicklesworthstone/ntm/tests/testutil"
 )
 
 func TestNewSessionOrchestrator(t *testing.T) {
@@ -757,6 +765,76 @@ func TestRemoteConnectionInfo_Failed(t *testing.T) {
 
 	if info.Error == "" {
 		t.Error("expected non-empty Error for failed connection")
+	}
+}
+
+// bd-7z9gi / S1-F5: after new-session the orchestrator listed, split and laid
+// out the session by name, so when the created session was renamed right
+// after creation and other work took the name, the replacement received the
+// new session's panes and pane identities. Every step now addresses the
+// session new-session reported, by its ID. The rename and replacement run on
+// a private tmux server just before the first command after new-session.
+func TestCreateSessionsSetsUpOnlyTheSessionNewSessionCreated(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("tmux test requires a POSIX shell")
+	}
+	realTmux := tmux.BinaryPath()
+	if _, err := exec.LookPath(realTmux); err != nil {
+		t.Skip("tmux not installed")
+	}
+	q := tmux.ShellQuote
+	socket := filepath.Join(testutil.ShortTmuxTempDir(t), "s")
+	privateTmux := filepath.Join(t.TempDir(), "tmux-private")
+	wrapper := fmt.Sprintf("#!/bin/sh\nexec env SHELL=/bin/sh %s -f /dev/null -S %s \"$@\"\n", q(realTmux), q(socket))
+	if err := os.WriteFile(privateTmux, []byte(wrapper), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = exec.Command(privateTmux, "kill-server").Run() })
+
+	const name = "orchestrated"
+	hook := fmt.Sprintf("set -eu\n%s rename-session -t %s %s\n%s new-session -d -s %s /bin/sleep 600\n",
+		q(privateTmux), q("="+name), q(name+"-renamed"), q(privateTmux), q(name))
+	// new-session is followed directly by setting the history limit.
+	race := testutil.NewTmuxRace(t, t.TempDir(), privateTmux, "history-limit", 1, hook)
+	client := tmux.NewClient("")
+	client.Binary = race.Binary
+	o := NewSessionOrchestratorWithClient(client)
+	o.StaggerDelay = 0
+	project := t.TempDir()
+	spec := SessionSpec{Name: name, AgentType: "cc", PaneCount: 2, Panes: []PaneSpec{
+		{Index: 1, AgentType: "cc", Project: project},
+		{Index: 2, AgentType: "cc", Project: project},
+	}}
+
+	result, err := o.CreateSessionsContext(context.Background(), &SwarmPlan{Sessions: []SessionSpec{spec}})
+	if err != nil || result == nil || len(result.Sessions) != 1 {
+		t.Fatalf("CreateSessionsContext = %+v, %v", result, err)
+	}
+	created := result.Sessions[0]
+	if ran, hookLog := race.HookRan(); !ran {
+		t.Fatalf("the replacement never ran (hook log %q):\n%s", hookLog, race.CallLog(t))
+	}
+	if created.Error != nil || created.Lifetime == nil {
+		t.Fatalf("creation = error %v, lifetime %v (%v)", created.Error, created.Lifetime, created.LifetimeErr)
+	}
+
+	direct := tmux.NewClient("")
+	direct.Binary = privateTmux
+	paneTitles := func(target string) []string {
+		t.Helper()
+		out, err := direct.RunContext(context.Background(), "list-panes", "-s", "-t", target, "-F", "#{pane_title}")
+		if err != nil {
+			t.Fatalf("list panes of %s: %v", target, err)
+		}
+		return strings.Split(strings.TrimSpace(out), "\n")
+	}
+	want := []string{o.formatPaneTitle(name, spec.Panes[0]), o.formatPaneTitle(name, spec.Panes[1])}
+	if got := paneTitles(created.Lifetime.ID); !slices.Equal(got, want) {
+		t.Fatalf("panes of the created session %s = %q, want %q\n%s", created.Lifetime.ID, got, want, race.CallLog(t))
+	}
+	replacement := paneTitles(tmux.TargetSession(name))
+	if len(replacement) != 1 || slices.Contains(want, replacement[0]) {
+		t.Fatalf("the replacement now under %q received the created session's panes or identities: %q\n%s", name, replacement, race.CallLog(t))
 	}
 }
 

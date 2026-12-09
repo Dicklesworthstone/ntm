@@ -204,6 +204,63 @@ func TestGetEnsembleStop_MarksOfflineActiveStateStopped(t *testing.T) {
 	}
 }
 
+// S1-F3: the robot/REST stop asked tmux whether the session exists without
+// checking that tmux is installed, so on a host without tmux every stop
+// failed with INTERNAL_ERROR and the ensemble could never be marked stopped,
+// while the CLI reads a missing tmux as "no session". Both now share one
+// check (EnsembleSessionExistsContext).
+func TestGetEnsembleStop_WithoutTmuxMarksStateStopped(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
+	t.Setenv("NTM_CONFIG", "")
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	missingTmux := filepath.Join(t.TempDir(), "tmux-not-installed")
+	t.Setenv("NTM_TMUX_BINARY", missingTmux)
+	ensemble.CloseDefaultStateStore()
+	t.Cleanup(ensemble.CloseDefaultStateStore)
+	if tmux.IsInstalled() {
+		t.Fatalf("tmux at %s reads as installed", missingTmux)
+	}
+
+	state := &ensemble.EnsembleSession{
+		SessionName:       "no-tmux-ensemble-stop-robot",
+		Question:          "Stop this run on a host without tmux",
+		Status:            ensemble.EnsembleActive,
+		SynthesisStrategy: ensemble.StrategyConsensus,
+		CreatedAt:         time.Now().UTC(),
+	}
+	if err := ensemble.SaveSession("", state); err != nil {
+		t.Fatalf("SaveSession error: %v", err)
+	}
+
+	output, err := GetEnsembleStop(state.SessionName, EnsembleStopOptions{})
+	if err != nil {
+		t.Fatalf("GetEnsembleStop error: %v", err)
+	}
+	if !output.Success || output.Result.FinalStatus != ensemble.EnsembleStopped.String() {
+		t.Fatalf("stop without tmux = success %v code %q error %q final %q, want the state marked stopped",
+			output.Success, output.ErrorCode, output.Error, output.Result.FinalStatus)
+	}
+	saved, err := ensemble.LoadSession(state.SessionName)
+	if err != nil {
+		t.Fatalf("LoadSession after robot stop error: %v", err)
+	}
+	if saved.Status != ensemble.EnsembleStopped {
+		t.Fatalf("saved status = %q, want %q", saved.Status, ensemble.EnsembleStopped)
+	}
+
+	// No saved state either: the session is absent, not a failed check.
+	missing, err := GetEnsembleStop("no-tmux-no-state", EnsembleStopOptions{})
+	if err != nil {
+		t.Fatalf("GetEnsembleStop error: %v", err)
+	}
+	if missing.Success || missing.ErrorCode != ErrCodeSessionNotFound {
+		t.Fatalf("stop of an unknown session without tmux = code %q error %q, want %s", missing.ErrorCode, missing.Error, ErrCodeSessionNotFound)
+	}
+}
+
 // observedEnsembleStopDependencies reports a live session whose identity
 // never changes; tests replace the operations they exercise.
 func observedEnsembleStopDependencies(session string) ensembleStopDependencies {

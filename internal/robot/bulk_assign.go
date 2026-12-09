@@ -554,14 +554,12 @@ func bulkAssignDeps(custom *BulkAssignDependencies) BulkAssignDependencies {
 		FetchInProgress: func(ctx context.Context, dir string, limit int) ([]bv.BeadInProgress, error) {
 			return bv.ProjectBeadLists(dir).InProgress(ctx, limit)
 		},
-		ListPanes:        tmux.GetPanesContext,
-		ReadFile:         os.ReadFile,
-		FetchBeadTitle:   fetchBeadTitle,
-		FetchBeadDetails: fetchBeadDetails,
-		Cwd:              os.Getwd,
-		PaneCurrentPath: func(ctx context.Context, paneID string) (string, error) {
-			return tmux.DefaultClient.RunContext(ctx, "display-message", "-p", "-t", tmux.ExactTarget(paneID), "#{pane_current_path}")
-		},
+		ListPanes:                             tmux.GetPanesContext,
+		ReadFile:                              os.ReadFile,
+		FetchBeadTitle:                        fetchBeadTitle,
+		FetchBeadDetails:                      fetchBeadDetails,
+		Cwd:                                   os.Getwd,
+		PaneCurrentPath:                       PaneCurrentPathContext,
 		LoadStore:                             assignment.LoadStoreStrict,
 		ClaimBead:                             bv.ClaimBeadForAssignment,
 		ClaimStaleBead:                        bv.ClaimStaleBeadForAssignment,
@@ -827,6 +825,164 @@ func ResolveLiveSessionProject(session string, panes []tmux.Pane, paneCurrentPat
 // must not read it as a project-root disagreement.
 var ErrNoLivePanes = errors.New("no live panes")
 
+// ErrMultipleProjectRoots reports that the live panes of a session work in
+// more than one project (distinct repositories, or distinct non-git roots),
+// so no one project belongs to the session.
+var ErrMultipleProjectRoots = errors.New("panes span multiple project roots")
+
+// ErrPaneOutsideProject reports that a live pane's current directory is not a
+// usable project directory: tmux gave an empty or relative path, or the
+// directory no longer exists.
+var ErrPaneOutsideProject = errors.New("pane is not in a usable project directory")
+
+// ErrSessionProjectNotFound reports that a session has no live pane to take
+// its project from (it is not running, or has no panes) and NTM recorded no
+// usable project for it. When the session is not running, the error also
+// wraps tmux's answer, so tmux.ClassifyCommandError still reads it as a
+// missing session.
+var ErrSessionProjectNotFound = errors.New("getting project root failed")
+
+// PaneCurrentPathContext returns the current directory tmux reports for a
+// pane: the lookup the CLI, REST and bulk-assign callers of
+// ResolveLiveSessionProjectContext pass it. A pane that no longer exists is
+// tmux's "can't find pane" error, never an empty path: display-message
+// answers a missing pane ID with an empty line and exit 0 (tmux 3.6a), which
+// would read as a live pane working outside any project.
+func PaneCurrentPathContext(ctx context.Context, paneID string) (string, error) {
+	// list-panes takes the pane ID as its window and fails for a missing one.
+	out, err := tmux.DefaultClient.RunContext(ctx, "list-panes", "-t", tmux.ExactTarget(paneID), "-F", "#{pane_id}"+tmux.FieldSeparator+"#{pane_current_path}")
+	if err != nil {
+		return "", err
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if id, path, ok := strings.Cut(line, tmux.FieldSeparator); ok && id == paneID {
+			return path, nil
+		}
+	}
+	return "", fmt.Errorf("tmux did not list pane %s in its own window", paneID)
+}
+
+// BestUsableProjectDir returns the best-scoring candidate (util.BestProjectDir)
+// when it is a usable project directory, and "" when none is.
+func BestUsableProjectDir(candidates ...string) string {
+	best := util.BestProjectDir(candidates...)
+	if util.ProjectDirScore(best) <= 0 {
+		return ""
+	}
+	return best
+}
+
+// SessionProjectCandidates returns the project directories NTM recorded for a
+// session outside tmux: configured, the session's directory under cfg's
+// projects_base (config.Default() when cfg is nil), and saved, the project
+// key of the session's Agent Mail registry or agent identity. hints rank
+// saved records that would otherwise be ambiguous. Either result may be empty
+// or name a directory that no longer exists; callers validate them.
+func SessionProjectCandidates(session string, cfg *config.Config, hints ...string) (configured, saved string) {
+	if session == "" {
+		return "", ""
+	}
+	if cfg == nil {
+		cfg = config.Default()
+	}
+	configured = cfg.GetProjectDir(session)
+	registryHints := append([]string{configured}, hints...)
+	if registry, err := agentmail.LoadBestSessionAgentRegistry(session, registryHints...); err == nil && registry != nil {
+		saved = BestUsableProjectDir(saved, registry.ProjectKey)
+	}
+	infoHints := append([]string{saved, configured}, hints...)
+	if info, err := agentmail.LoadBestSessionAgent(session, infoHints...); err == nil && info != nil {
+		saved = BestUsableProjectDir(saved, info.ProjectKey)
+	}
+	return configured, saved
+}
+
+// ResolveSessionProjectContext resolves the one project directory of an
+// explicitly named session. The CLI's explicit-session commands and the REST
+// diff endpoint both use it, so they agree on every session.
+//
+// The session's live panes decide (ResolveLiveSessionProjectContext). When
+// the session is not running, or every pane is dead, nothing live disagrees
+// and the project NTM recorded for it (SessionProjectCandidates with cfg) is
+// used if it is a usable directory. Otherwise the error says why: it wraps
+// ErrMultipleProjectRoots or ErrPaneOutsideProject when the live panes do not
+// name one project, ErrNoLivePanes when every pane is dead,
+// ErrSessionProjectNotFound when there is no pane to ask, and tmux's error
+// (classify it with tmux.ClassifyCommandError) when tmux failed. It never
+// falls back to the caller's working directory.
+func ResolveSessionProjectContext(
+	ctx context.Context,
+	session string,
+	cfg *config.Config,
+	listPanes func(context.Context, string) ([]tmux.Pane, error),
+	paneCurrentPath func(context.Context, string) (string, error),
+) (string, error) {
+	if ctx == nil {
+		return "", errors.New("session project resolution context is required")
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	session = strings.TrimSpace(session)
+	if session == "" {
+		return "", fmt.Errorf("session is required")
+	}
+	if err := tmux.ValidateSessionName(session); err != nil {
+		return "", err
+	}
+
+	var noLivePanesErr, notRunningErr error
+	if listPanes != nil {
+		panes, err := listPanes(ctx, session)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", ctxErr
+		}
+		if err != nil {
+			class := tmux.ClassifyCommandError(err)
+			switch class.Kind {
+			case tmux.CommandErrorSessionNotFound, tmux.CommandErrorPaneNotFound, tmux.CommandErrorNoServer:
+				// A missing live session is not evidence that its persisted
+				// project metadata is invalid. Continue to the saved/configured
+				// fallback below. At this boundary tmux may report a missing
+				// session as "can't find window", hence PaneNotFound is included.
+				panes = nil
+				notRunningErr = err
+			default:
+				return "", fmt.Errorf("list panes for session %s: %w", session, err)
+			}
+		}
+		if len(panes) > 0 {
+			projectDir, err := ResolveLiveSessionProjectContext(ctx, session, panes, paneCurrentPath)
+			switch {
+			case err == nil:
+				if projectDir != "" {
+					return projectDir, nil
+				}
+			case errors.Is(err, ErrNoLivePanes):
+				// Every retained pane is dead (ntm#311). Like a missing live
+				// session, that says nothing about the persisted project
+				// metadata, so the validated saved/configured fallback below
+				// still applies; without it the dead-pane reason is the error.
+				noLivePanesErr = err
+			default:
+				return "", err
+			}
+		}
+	}
+
+	configured, saved := SessionProjectCandidates(session, cfg)
+	if projectDir := BestUsableProjectDir(saved, configured); projectDir != "" {
+		return projectDir, nil
+	}
+	if noLivePanesErr != nil {
+		return "", noLivePanesErr
+	}
+	if notRunningErr != nil {
+		return "", fmt.Errorf("%w: session %q is not running and has no saved project: %w", ErrSessionProjectNotFound, session, notRunningErr)
+	}
+	return "", ErrSessionProjectNotFound
+}
+
 // ResolveLiveSessionProjectContext derives one authoritative project root
 // while honoring cancellation of every pane current-directory lookup.
 //
@@ -852,6 +1008,11 @@ func ResolveLiveSessionProjectContext(ctx context.Context, session string, panes
 	// so genuinely distinct roots still fail closed below.
 	identities := make(map[string]*liveProjectIdentity)
 	roots := make(map[string][]string)
+	// The git common directory is looked up once per distinct project
+	// directory, not once per pane: a session's panes usually share one
+	// directory, and every git process spends the caller's lookup budget
+	// (a 20-pane session would otherwise run 20 identical git commands).
+	commonDirs := make(map[string]string)
 	for _, pane := range panes {
 		if err := ctx.Err(); err != nil {
 			return "", err
@@ -870,22 +1031,27 @@ func ResolveLiveSessionProjectContext(ctx context.Context, session string, panes
 		}
 		currentPath = strings.TrimSpace(currentPath)
 		if !filepath.IsAbs(currentPath) {
-			return "", fmt.Errorf("resolve live project for session %q pane %s: current path %q is not absolute", session, paneID, currentPath)
+			return "", fmt.Errorf("resolve live project for session %q pane %s: current path %q is not absolute: %w", session, paneID, currentPath, ErrPaneOutsideProject)
 		}
 		projectDir := util.ResolveProjectDir(currentPath)
 		if util.ProjectDirScore(projectDir) <= 0 {
-			return "", fmt.Errorf("resolve live project for session %q pane %s: current path %q is not usable", session, paneID, currentPath)
+			return "", fmt.Errorf("resolve live project for session %q pane %s: current path %q is not usable: %w", session, paneID, currentPath, ErrPaneOutsideProject)
 		}
 		projectDir = filepath.Clean(projectDir)
 		roots[projectDir] = append(roots[projectDir], paneID)
 
+		commonDir, looked := commonDirs[projectDir]
+		if !looked {
+			if resolved, commonErr := git.CommonDir(ctx, projectDir); commonErr == nil {
+				commonDir = resolved
+			} else if ctxErr := ctx.Err(); ctxErr != nil {
+				return "", ctxErr
+			}
+			commonDirs[projectDir] = commonDir
+		}
 		key := "path\x00" + projectDir
-		commonDir := ""
-		if resolved, commonErr := git.CommonDir(ctx, projectDir); commonErr == nil && resolved != "" {
-			commonDir = resolved
+		if commonDir != "" {
 			key = "git\x00" + commonDir
-		} else if ctxErr := ctx.Err(); ctxErr != nil {
-			return "", ctxErr
 		}
 		identity := identities[key]
 		if identity == nil {
@@ -916,7 +1082,7 @@ func ResolveLiveSessionProjectContext(ctx context.Context, session string, panes
 		sort.Strings(paneIDs)
 		parts = append(parts, fmt.Sprintf("%s (%s)", projectDir, strings.Join(paneIDs, ",")))
 	}
-	return "", fmt.Errorf("resolve live project for session %q: panes span multiple project roots: %s", session, strings.Join(parts, "; "))
+	return "", fmt.Errorf("resolve live project for session %q: %w: %s", session, ErrMultipleProjectRoots, strings.Join(parts, "; "))
 }
 
 // liveProjectIdentity groups the visible pane project roots that resolved to

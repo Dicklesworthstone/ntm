@@ -76,12 +76,13 @@ type CreateSessionResult struct {
 	// cancellation. The caller must inspect it rather than assuming no effect.
 	CreationUncertain bool
 	// Lifetime is the physical session new-session created, as new-session
-	// itself reported it (tmux.Client.CreateSessionLifetimeContext). Every
-	// later step (pane splits, staggers, layout) addresses the session by
-	// name, which other work can take over in the meantime, so a caller that
-	// must act only on the session it created binds to this rather than to
-	// whatever the name resolves to afterwards. Nil when the session was not
-	// created or new-session's report of it could not be read (LifetimeErr).
+	// itself reported it (tmux.Client.CreateSessionLifetimeContext). The
+	// orchestrator's later steps (pane splits, identities, layout) address
+	// that session by its ID, but the name can be taken over by other work in
+	// the meantime, so a caller that must act only on the session it created
+	// binds to this rather than to whatever the name resolves to afterwards.
+	// Nil when the session was not created or new-session's report of it
+	// could not be read (LifetimeErr); the steps then address the name.
 	Lifetime    *tmux.SessionLifetime
 	LifetimeErr error
 	PaneIDs     []string
@@ -195,8 +196,18 @@ func (o *SessionOrchestrator) createSession(ctx context.Context, client *tmux.Cl
 		result.Lifetime = &lifetime
 	}
 
+	// Every later step addresses the session new-session created by its ID,
+	// not by name: the name may already resolve to other work (the created
+	// session killed or renamed and the name taken), which must not receive
+	// this session's panes and pane identities. Only without a readable
+	// report of the creation is the name all there is.
+	target := spec.Name
+	if result.Lifetime != nil {
+		target = result.Lifetime.ID
+	}
+
 	// Get the initial pane ID
-	panes, err := client.GetPanesContext(ctx, spec.Name)
+	panes, err := client.GetPanesContext(ctx, target)
 	if err != nil || len(panes) == 0 {
 		result.Error = fmt.Errorf("failed to get initial pane for session %q: %v", spec.Name, err)
 		return result
@@ -240,7 +251,7 @@ func (o *SessionOrchestrator) createSession(ctx context.Context, client *tmux.Cl
 		}
 
 		// Split the window to create a new pane
-		paneID, err := client.SplitWindowContext(ctx, spec.Name, paneDir)
+		paneID, err := client.SplitWindowContext(ctx, target, paneDir)
 		if paneID != "" {
 			result.PaneIDs = append(result.PaneIDs, paneID)
 		}
@@ -263,7 +274,7 @@ func (o *SessionOrchestrator) createSession(ctx context.Context, client *tmux.Cl
 	}
 
 	// Apply tiled layout for even pane distribution
-	if err := client.ApplyTiledLayoutContext(ctx, spec.Name); err != nil {
+	if err := client.ApplyTiledLayoutContext(ctx, target); err != nil {
 		slog.Warn("[SessionOrchestrator] apply_tiled_layout_failed", "session", spec.Name, "error", err)
 	}
 

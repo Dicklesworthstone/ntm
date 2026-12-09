@@ -265,8 +265,13 @@ case "$1" in
   has-session) ;;
   list-sessions) printf 'demo_NTM_SEP_1_NTM_SEP_0_NTM_SEP_1700000000\n' ;;
   list-panes)
-    read -r current_pid < "$NTM_CONTEXT_GUARD_DIR/pid"
-    printf '%%41_NTM_SEP_1_NTM_SEP_demo__%s_1_NTM_SEP_agent_NTM_SEP_120_NTM_SEP_40_NTM_SEP_1_NTM_SEP_%s_NTM_SEP_0_NTM_SEP_%s_NTM_SEP__NTM_SEP__NTM_SEP_0\n' "$NTM_CONTEXT_GUARD_TYPE" "$current_pid" "$NTM_CONTEXT_GUARD_TYPE"
+    case "$*" in
+      *'pane_current_path'*) printf '%%41_NTM_SEP_%s\n' "$NTM_CONTEXT_GUARD_DIR" ;;
+      *)
+        read -r current_pid < "$NTM_CONTEXT_GUARD_DIR/pid"
+        printf '%%41_NTM_SEP_1_NTM_SEP_demo__%s_1_NTM_SEP_agent_NTM_SEP_120_NTM_SEP_40_NTM_SEP_1_NTM_SEP_%s_NTM_SEP_0_NTM_SEP_%s_NTM_SEP__NTM_SEP__NTM_SEP_0\n' "$NTM_CONTEXT_GUARD_TYPE" "$current_pid" "$NTM_CONTEXT_GUARD_TYPE"
+        ;;
+    esac
     ;;
   load-buffer)
     cat > "$NTM_CONTEXT_GUARD_DIR/payload"
@@ -467,8 +472,13 @@ record_input() {
 }
 case "$action" in
   list-panes)
-    read -r current_pid < "$pane_dir/pid"
-    printf '%s_NTM_SEP_1_NTM_SEP_demo__%s_1_NTM_SEP_agent_NTM_SEP_120_NTM_SEP_40_NTM_SEP_1_NTM_SEP_%s_NTM_SEP_0_NTM_SEP_%s_NTM_SEP__NTM_SEP__NTM_SEP_0\n' "$pane_id" "$kind" "$current_pid" "$kind"
+    case "$*" in
+      *'pane_current_path'*) printf '%s_NTM_SEP_%s\n' "$pane_id" "$pane_dir" ;;
+      *)
+        read -r current_pid < "$pane_dir/pid"
+        printf '%s_NTM_SEP_1_NTM_SEP_demo__%s_1_NTM_SEP_agent_NTM_SEP_120_NTM_SEP_40_NTM_SEP_1_NTM_SEP_%s_NTM_SEP_0_NTM_SEP_%s_NTM_SEP__NTM_SEP__NTM_SEP_0\n' "$pane_id" "$kind" "$current_pid" "$kind"
+        ;;
+    esac
     ;;
   display-message)
     case "$*" in

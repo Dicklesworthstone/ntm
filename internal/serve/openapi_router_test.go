@@ -64,6 +64,30 @@ func TestRouterSpecAgentMailProjectSelector(t *testing.T) {
 	}
 }
 
+// bd-rr3a5: the diff route resolves the session's own project and answers
+// 409, 503 and 504 when that fails (resolveSessionDiffProject); its contract
+// listed only the generic statuses.
+func TestRouterSpecSessionDiffDocumentsProjectResolutionStatuses(t *testing.T) {
+	t.Parallel()
+	spec := getSharedRouterOpenAPISpec(t)
+	item, ok := spec.Paths["/api/v1/sessions/{id}/diff"]
+	if !ok || item.Get == nil {
+		t.Fatal("served diff route is missing from the spec")
+	}
+	for status, mention := range map[string]string{
+		"404": "SESSION_NOT_FOUND",
+		"409": "CONFLICT",
+		"500": "details.tmux_error",
+		"503": "remote tmux host",
+		"504": "TIMEOUT",
+	} {
+		resp, ok := item.Get.Responses[status]
+		if !ok || !strings.Contains(resp.Description, mention) {
+			t.Errorf("diff contract HTTP %s = %+v (present %v), want a description naming %s", status, resp, ok, mention)
+		}
+	}
+}
+
 func TestRouterSpecPipelineDetachedResumeContract(t *testing.T) {
 	t.Parallel()
 	spec := getSharedRouterOpenAPISpec(t)

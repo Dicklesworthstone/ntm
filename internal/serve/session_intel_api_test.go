@@ -246,7 +246,15 @@ tags = ["wave14-rest"]
 // changedFile, has since been modified in the working tree.
 func sessionDiffTestRepo(t *testing.T, changedFile string) string {
 	t.Helper()
-	dir := t.TempDir()
+	return sessionDiffTestRepoAt(t, t.TempDir(), changedFile)
+}
+
+// sessionDiffTestRepoAt makes dir (created if missing) such a repository.
+func sessionDiffTestRepoAt(t *testing.T, dir, changedFile string) string {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("create repository directory: %v", err)
+	}
 	git := func(args ...string) {
 		t.Helper()
 		base := []string{"-C", dir, "-c", "user.name=ntm-test", "-c", "user.email=ntm-test@example.invalid",
@@ -279,29 +287,95 @@ func sessionDiffTestSession(t *testing.T, dirs ...string) string {
 		t.Fatalf("create tmux session: %v", err)
 	}
 	t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(session) })
+	panes, err := tmux.GetPanes(session)
+	if err != nil || len(panes) != 1 {
+		t.Fatalf("first pane of %s: %v, %v", session, panes, err)
+	}
+	paneDirs := map[string]string{panes[0].ID: dirs[0]}
 	for _, dir := range dirs[1:] {
-		if _, err := tmux.SplitWindow(session, dir); err != nil {
+		paneID, err := tmux.SplitWindow(session, dir)
+		if err != nil {
 			t.Fatalf("split tmux window into %s: %v", dir, err)
 		}
+		paneDirs[strings.TrimSpace(paneID)] = dir
 	}
-	return session
+	// tmux reads a pane's directory from its foreground process, and while a
+	// login shell runs its startup files that process can exit under the
+	// lookup, which reads as an empty path. Each pane runs one long-lived
+	// process in its directory instead, and the request waits until every
+	// pane reports a directory.
+	for paneID, dir := range paneDirs {
+		if _, err := tmux.DefaultClient.RunContext(t.Context(), "respawn-pane", "-k", "-t", paneID, "-c", dir, "/bin/sleep", "3600"); err != nil {
+			t.Fatalf("run a process in pane %s: %v", paneID, err)
+		}
+	}
+	deadline := time.Now().Add(2 * time.Minute)
+	for {
+		out, err := tmux.DefaultClient.RunContext(t.Context(), "list-panes", "-s", "-t", tmux.TargetSession(session), "-F", "#{pane_current_path}")
+		paths := strings.Split(strings.TrimSpace(out), "\n")
+		if err == nil && len(paths) == len(dirs) && !slices.Contains(paths, "") {
+			return session
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("panes of %s never reported their directories: %q, %v", session, out, err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }
 
 // sessionDiffTestGet serves GET /api/v1/sessions/{session}/diff through the
-// router of a server whose project is serverProject.
+// router of a server whose project is serverProject. Its ntm configuration
+// records no session projects (projects_base is a new empty directory).
 func sessionDiffTestGet(t *testing.T, serverProject, session string) *httptest.ResponseRecorder {
 	t.Helper()
+	return sessionDiffTestGetWithProjectsBase(t, serverProject, t.TempDir(), session)
+}
+
+// sessionDiffTestGetWithProjectsBase is sessionDiffTestGet for a server whose
+// ntm configuration sets projects_base to projectsBase, so a session's
+// configured project is projectsBase/<session>.
+func sessionDiffTestGetWithProjectsBase(t *testing.T, serverProject, projectsBase, session string) *httptest.ResponseRecorder {
+	t.Helper()
+	configPath := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(configPath, []byte(fmt.Sprintf("projects_base = %q\n", projectsBase)), 0o600); err != nil {
+		t.Fatalf("write ntm configuration: %v", err)
+	}
 	srv := New(Config{Port: 0, Version: "test-session-diff", EventBus: events.NewEventBus(16), ProjectDir: serverProject})
 	t.Cleanup(srv.Stop)
+	srv.mainConfigPath = configPath
 	rec := httptest.NewRecorder()
 	srv.Router().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/sessions/"+session+"/diff", nil))
 	return rec
 }
 
+// sessionDiffTestBudget sets the project-resolution budget for one test. A
+// test that calls it must not be parallel: the budget is package state.
+// bd-rr3a5: with the 5s production budget a loaded host turned the
+// project-refusal test into a 504; a generous budget keeps these tests about
+// the outcome, not about host load.
+func sessionDiffTestBudget(t *testing.T, budget time.Duration) {
+	t.Helper()
+	previous := sessionProjectResolveTimeout
+	sessionProjectResolveTimeout = budget
+	t.Cleanup(func() { sessionProjectResolveTimeout = previous })
+	// The configured project comes from the configuration file alone.
+	t.Setenv("NTM_PROJECTS_BASE", "")
+}
+
+// sessionDiffTestError decodes an error response.
+func sessionDiffTestError(t *testing.T, rec *httptest.ResponseRecorder) APIError {
+	t.Helper()
+	var resp APIError
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode diff error response: %v (%s)", err, rec.Body.String())
+	}
+	return resp
+}
+
 // bd-7in20: the diff endpoint reports the git state of the session's own
 // project, not that of the project the server was started in.
 func TestSessionDiffAPIReportsTheSessionsProjectNotTheServers(t *testing.T) {
-	t.Parallel()
+	sessionDiffTestBudget(t, 10*time.Minute)
 	serverRepo := sessionDiffTestRepo(t, "server-repo-change.txt")
 	sessionRepo := sessionDiffTestRepo(t, "session-repo-change.txt")
 	session := sessionDiffTestSession(t, sessionRepo)
@@ -337,25 +411,190 @@ func TestSessionDiffAPIReportsTheSessionsProjectNotTheServers(t *testing.T) {
 
 // bd-7in20: a session whose panes work in two repositories has no single
 // project to diff; the endpoint refuses rather than diffing the server's.
+// A recorded project does not override the live panes' disagreement.
 func TestSessionDiffAPIRefusesASessionWithoutOneProject(t *testing.T) {
-	t.Parallel()
+	sessionDiffTestBudget(t, 10*time.Minute)
 	serverRepo := sessionDiffTestRepo(t, "server-repo-change.txt")
 	firstRepo := sessionDiffTestRepo(t, "first-repo-change.txt")
 	secondRepo := sessionDiffTestRepo(t, "second-repo-change.txt")
 	session := sessionDiffTestSession(t, firstRepo, secondRepo)
+	projectsBase := t.TempDir()
+	sessionDiffTestRepoAt(t, filepath.Join(projectsBase, session), "recorded-repo-change.txt")
 
-	rec := sessionDiffTestGet(t, serverRepo, session)
-	var resp APIError
-	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
-		t.Fatalf("decode diff response: %v (%s)", err, rec.Body.String())
-	}
+	rec := sessionDiffTestGetWithProjectsBase(t, serverRepo, projectsBase, session)
+	resp := sessionDiffTestError(t, rec)
 	if rec.Code != http.StatusConflict || resp.ErrorCode != ErrCodeConflict {
 		t.Fatalf("GET diff status %d code %q, want 409 %s (%s)", rec.Code, resp.ErrorCode, ErrCodeConflict, rec.Body.String())
 	}
 	if !strings.Contains(resp.Error, "cannot determine the project of session") || !strings.Contains(resp.Error, "multiple project roots") {
 		t.Fatalf("error does not name the undetermined project: %q", resp.Error)
 	}
-	if strings.Contains(rec.Body.String(), "server-repo-change.txt") {
-		t.Fatalf("refusal still reported the server repository's changes: %s", rec.Body.String())
+	if !strings.Contains(resp.Hint, "same repository") {
+		t.Fatalf("refusal hint = %q, want the one-repository requirement", resp.Hint)
+	}
+	for _, other := range []string{"server-repo-change.txt", "recorded-repo-change.txt"} {
+		if strings.Contains(rec.Body.String(), other) {
+			t.Fatalf("refusal still reported another repository's changes (%s): %s", other, rec.Body.String())
+		}
+	}
+}
+
+// sessionDiffTestKillPanes leaves every pane of session dead but retained
+// (remain-on-exit), as when each agent's process has exited.
+func sessionDiffTestKillPanes(t *testing.T, session string) {
+	t.Helper()
+	ctx := t.Context()
+	if _, err := tmux.DefaultClient.RunContext(ctx, "set-option", "-w", "-t", tmux.SessionOptionTarget(session), "remain-on-exit", "on"); err != nil {
+		t.Fatalf("keep exited panes: %v", err)
+	}
+	panes, err := tmux.GetPanesContext(ctx, session)
+	if err != nil {
+		t.Fatalf("list panes: %v", err)
+	}
+	for _, pane := range panes {
+		if _, err := tmux.DefaultClient.RunContext(ctx, "respawn-pane", "-k", "-t", pane.ID, "/usr/bin/true"); err != nil {
+			t.Fatalf("end the process of pane %s: %v", pane.ID, err)
+		}
+	}
+	deadline := time.Now().Add(2 * time.Minute)
+	for {
+		out, err := tmux.DefaultClient.RunContext(ctx, "list-panes", "-s", "-t", tmux.TargetSession(session), "-F", "#{pane_dead}")
+		if err == nil && strings.Trim(strings.ReplaceAll(out, "\n", ""), "1") == "" && out != "" {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("panes of %s never all died: %q, %v", session, out, err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// bd-rr3a5 / S1-F1: when every pane of a session is dead, nothing live names
+// its project, and the endpoint answered 409 while the CLI's --robot-diff
+// diffed the project NTM recorded for the session. Both now share one
+// resolver: the recorded project is diffed, and only a session with no
+// recorded project is refused, with the dead-pane reason.
+func TestSessionDiffAPIUsesTheRecordedProjectWhenEveryPaneIsDead(t *testing.T) {
+	sessionDiffTestBudget(t, 10*time.Minute)
+	serverRepo := sessionDiffTestRepo(t, "server-repo-change.txt")
+	paneRepo := sessionDiffTestRepo(t, "pane-repo-change.txt")
+	session := sessionDiffTestSession(t, paneRepo, paneRepo)
+	sessionDiffTestKillPanes(t, session)
+
+	t.Run("a recorded project is diffed", func(t *testing.T) {
+		projectsBase := t.TempDir()
+		sessionDiffTestRepoAt(t, filepath.Join(projectsBase, session), "recorded-repo-change.txt")
+		rec := sessionDiffTestGetWithProjectsBase(t, serverRepo, projectsBase, session)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET diff of an all-dead session with a recorded project: status %d, body %s", rec.Code, rec.Body.String())
+		}
+		var resp SessionDiffEnvelopeResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode diff response: %v (%s)", err, rec.Body.String())
+		}
+		if !resp.Success || resp.Session != session || !slices.Contains(resp.Files.Modified, "recorded-repo-change.txt") {
+			t.Fatalf("diff did not report the recorded project's change; modified = %q (%s)", resp.Files.Modified, rec.Body.String())
+		}
+		for _, other := range []string{"server-repo-change.txt", "pane-repo-change.txt"} {
+			if slices.Contains(resp.Files.Modified, other) {
+				t.Fatalf("diff reported another repository's change %s; modified = %q", other, resp.Files.Modified)
+			}
+		}
+	})
+
+	t.Run("no recorded project is refused with the reason", func(t *testing.T) {
+		rec := sessionDiffTestGet(t, serverRepo, session)
+		resp := sessionDiffTestError(t, rec)
+		if rec.Code != http.StatusConflict || resp.ErrorCode != ErrCodeConflict {
+			t.Fatalf("GET diff status %d code %q, want 409 %s (%s)", rec.Code, resp.ErrorCode, ErrCodeConflict, rec.Body.String())
+		}
+		if !strings.Contains(resp.Error, "all 2 panes are dead") || strings.Contains(resp.Error, "multiple project roots") {
+			t.Fatalf("refusal of an all-dead session = %q, want the dead-pane reason", resp.Error)
+		}
+		if !strings.Contains(resp.Hint, "dead") {
+			t.Fatalf("refusal hint = %q, want the dead-pane advice", resp.Hint)
+		}
+	})
+}
+
+// S1-F1: every failure to resolve the session's project was a 409 "panes
+// must work in the same repository", including the session or a pane ending
+// mid-lookup and tmux failing. Each failure now has its own status. A pane
+// that ended used to read as an empty directory (display-message answers a
+// missing pane with an empty line), so it is now looked up with list-panes,
+// which fails for it. tmux is a passthrough to the package's isolated server;
+// a hook runs just before the first pane-directory lookup.
+func TestSessionDiffAPIStatusWhenProjectResolutionFails(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		panes      int    // panes in the session's project; 1 when 0
+		hook       string // /bin/sh; $REAL_TMUX is the real binary, $SESSION the session
+		budget     time.Duration
+		wantStatus int
+		wantCode   string
+		wantKind   tmux.CommandErrorKind // details.tmux_error, for a 500
+	}{
+		{name: "the session ended", hook: `"$REAL_TMUX" kill-session -t "=$SESSION"`,
+			wantStatus: http.StatusNotFound, wantCode: robot.ErrCodeSessionNotFound},
+		// The resolver asks the panes in list-panes order; the first one is
+		// gone when it is asked, while the session lives on.
+		{name: "a pane ended", panes: 2,
+			hook:       `"$REAL_TMUX" kill-pane -t "$("$REAL_TMUX" list-panes -s -t "=$SESSION" -F '#{pane_id}' | head -n 1)"`,
+			wantStatus: http.StatusNotFound, wantCode: robot.ErrCodeSessionNotFound},
+		{name: "tmux failed", hook: `echo 'tmux failed by test' >&2; exit 1`,
+			wantStatus: http.StatusInternalServerError, wantCode: ErrCodeInternalError, wantKind: tmux.CommandErrorCommandFailed},
+		{name: "the budget ran out", budget: time.Nanosecond,
+			wantStatus: http.StatusGatewayTimeout, wantCode: ErrCodeTimeout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			budget := tc.budget
+			if budget == 0 {
+				budget = 10 * time.Minute
+			}
+			sessionDiffTestBudget(t, budget)
+			serverRepo := sessionDiffTestRepo(t, "server-repo-change.txt")
+			paneRepo := sessionDiffTestRepo(t, "pane-repo-change.txt")
+			paneDirs := []string{paneRepo}
+			for len(paneDirs) < tc.panes {
+				paneDirs = append(paneDirs, paneRepo)
+			}
+			session := sessionDiffTestSession(t, paneDirs...)
+
+			realTmux := tmux.BinaryPath()
+			trigger, hook := "", ""
+			if tc.hook != "" {
+				trigger = "pane_current_path"
+				hook = fmt.Sprintf("REAL_TMUX=%s\nSESSION=%s\n%s\n", tmux.ShellQuote(realTmux), tmux.ShellQuote(session), tc.hook)
+			}
+			race := testutil.NewTmuxRace(t, t.TempDir(), realTmux, trigger, 1, hook)
+			t.Setenv("NTM_TMUX_BINARY", race.Binary)
+
+			rec := sessionDiffTestGet(t, serverRepo, session)
+			resp := sessionDiffTestError(t, rec)
+			if rec.Code != tc.wantStatus || resp.ErrorCode != tc.wantCode {
+				t.Fatalf("GET diff status %d code %q, want %d %s (%s)\ntmux calls:\n%s", rec.Code, resp.ErrorCode, tc.wantStatus, tc.wantCode, rec.Body.String(), race.CallLog(t))
+			}
+			if tc.panes > 1 {
+				if exists, err := tmux.SessionExistsContext(t.Context(), session); err != nil || !exists {
+					t.Fatalf("the session itself ended (exists %v, %v); the case is one pane ending", exists, err)
+				}
+			}
+			if tc.hook != "" {
+				// The failure is the hooked lookup's: the hook ran (a failing
+				// hook leaves only its log) before a pane-directory lookup.
+				ran, hookLog := race.HookRan()
+				if !strings.Contains(race.CallLog(t), "pane_current_path") || (!ran && !strings.Contains(hookLog, "tmux failed by test")) {
+					t.Fatalf("the hook did not run before a pane-directory lookup (ran %v, hook log %q):\n%s", ran, hookLog, race.CallLog(t))
+				}
+			}
+			if tc.wantKind != "" {
+				if kind, _ := resp.Details["tmux_error"].(string); kind != string(tc.wantKind) {
+					t.Fatalf("details.tmux_error = %q, want %q (%s)", kind, tc.wantKind, rec.Body.String())
+				}
+			}
+			if strings.Contains(resp.Error, "same repository") || strings.Contains(resp.Hint, "same repository") {
+				t.Fatalf("a %s failure was reported as a project disagreement: %s", tc.name, rec.Body.String())
+			}
+		})
 	}
 }

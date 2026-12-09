@@ -4135,3 +4135,79 @@ func TestCreateSessionLifetimeIsReportedByNewSession(t *testing.T) {
 		t.Fatalf("failed new-session = %v, want a creation error", err)
 	}
 }
+
+// bd-7z9gi / S1-F5: the history limit was set on whatever the name resolved
+// to after new-session, so when the created session was renamed (or killed)
+// right after creation and other work took the name, the replacement was
+// configured and the created session was not. It is now set on the session
+// new-session reported, by its ID. A passthrough to a private server renames
+// the created session and starts a replacement just before the set-option.
+func TestCreateSessionLifetimeConfiguresTheSessionItCreated(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires a POSIX shell")
+	}
+	realTmux := findInstalledTmuxBinaryPath()
+	if realTmux == "" {
+		t.Skip("tmux not installed")
+	}
+	root, err := os.MkdirTemp(tmuxTestTempBase(), "ntm-created-id-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	privateTmux := filepath.Join(root, "tmux-private")
+	wrapper := "#!/bin/sh\nexec env SHELL=/bin/sh " + ShellQuote(realTmux) + " -S " + ShellQuote(filepath.Join(root, "s")) + " -f /dev/null \"$@\"\n"
+	if err := os.WriteFile(privateTmux, []byte(wrapper), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = exec.Command(privateTmux, "kill-server").Run()
+		_ = os.RemoveAll(root)
+	})
+	const name = "created-by-id"
+	q := ShellQuote
+	race := filepath.Join(root, "tmux-race")
+	raceScript := "#!/bin/sh\n" +
+		"case \"$*\" in\n*history-limit*)\n" +
+		"  if [ ! -e " + q(filepath.Join(root, "fired")) + " ]; then\n" +
+		"    : > " + q(filepath.Join(root, "fired")) + "\n" +
+		"    " + q(privateTmux) + " rename-session -t " + q("="+name) + " " + q(name+"-renamed") + " || exit 97\n" +
+		"    " + q(privateTmux) + " new-session -d -s " + q(name) + " /bin/sleep 600 || exit 97\n" +
+		"  fi ;;\nesac\n" +
+		"exec " + q(privateTmux) + " \"$@\"\n"
+	if err := os.WriteFile(race, []byte(raceScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	client := NewClient("")
+	client.Binary = race
+
+	created, err := client.CreateSessionLifetimeContext(t.Context(), name, root)
+	if err != nil {
+		t.Fatalf("create %s: %v", name, err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "fired")); err != nil {
+		t.Fatalf("the replacement never ran: %v", err)
+	}
+	direct := NewClient("")
+	direct.Binary = privateTmux
+	renamedID, err := direct.RunContext(t.Context(), "display-message", "-p", "-t", SessionPaneTarget(name+"-renamed"), "#{session_id}")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created.ID != strings.TrimSpace(renamedID) {
+		t.Fatalf("new-session reported %s, but the created session (now %s-renamed) is %s", created.ID, name, renamedID)
+	}
+	historyOf := func(target string) string {
+		t.Helper()
+		out, err := direct.RunContext(t.Context(), "show-options", "-v", "-t", target, "history-limit")
+		if err != nil {
+			t.Fatalf("history limit of %s: %v", target, err)
+		}
+		return strings.TrimSpace(out)
+	}
+	if got := historyOf(created.ID); got != strconv.Itoa(DefaultHistoryLimit) {
+		t.Fatalf("history limit of the created session %s = %q, want %d", created.ID, got, DefaultHistoryLimit)
+	}
+	if got := historyOf(SessionOptionTarget(name)); got == strconv.Itoa(DefaultHistoryLimit) {
+		t.Fatalf("the replacement now under %q was configured as the created session (history limit %s)", name, got)
+	}
+}

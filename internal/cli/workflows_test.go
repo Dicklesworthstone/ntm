@@ -63,6 +63,19 @@ case "$1" in
   -V) echo 'tmux 3.4' ;;
   list-sessions) echo 'evidence-run_NTM_SEP_1_NTM_SEP_0_NTM_SEP_1700000000' ;;
   list-panes)
+    case "$*" in
+      *'pane_current_path'*)
+        # Send preparation reads the pane's directory here (it used to be a
+        # display-message), so a verdict arriving during preparation lands now.
+        if [ "$NTM_WORKFLOW_TEST_SCENARIO" = preparation-verdict ] && [ -f "$NTM_WORKFLOW_TEST_ROOT/captured" ] && [ ! -f "$NTM_WORKFLOW_TEST_ROOT/preparation-verdict" ]; then
+          printf 'ready\nSHIP-VERDICT\n❯\n' > "$NTM_WORKFLOW_TEST_ROOT/pane-output"
+          printf 'old-verdict-before-delivery\n' >> "$NTM_WORKFLOW_TEST_ROOT/tmux-calls"
+          : > "$NTM_WORKFLOW_TEST_ROOT/preparation-verdict"
+        fi
+        printf '%%91_NTM_SEP_%s\n%%92_NTM_SEP_%s\n' "$NTM_WORKFLOW_TEST_ROOT" "$NTM_WORKFLOW_TEST_ROOT"
+        exit 0
+        ;;
+    esac
     pane='%91'; pid=4242; dead=0
     IFS= read -r agent_kind < "$NTM_WORKFLOW_TEST_ROOT/pane-kind"
     IFS= read -r agent_command < "$NTM_WORKFLOW_TEST_ROOT/pane-command"

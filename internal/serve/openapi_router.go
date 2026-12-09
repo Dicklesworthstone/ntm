@@ -390,6 +390,13 @@ func buildRouterOperation(rt RouterRoute, components *OpenAPIComponents, reflect
 		op.Responses["503"] = errorResponse("Job admission closed, queue full, or receipt could not be checkpointed")
 	case "handleEnsembleStopV1":
 		op.Responses["409"] = errorResponse("SESSION_IDENTITY_CHANGED: the session name no longer resolves to the tmux session this ensemble ran in; nothing was killed")
+	case "handleSessionDiffV1":
+		// The diff is of the session's own project (resolveSessionDiffProject).
+		op.Responses["404"] = errorResponse("SESSION_NOT_FOUND: the session does not exist, or it or one of its panes ended while its project was being resolved")
+		op.Responses["409"] = errorResponse("CONFLICT: the session has no one project to diff: its live panes work in more than one project or outside any project directory, or every pane is dead and NTM recorded no project for it")
+		op.Responses["500"] = errorResponse("INTERNAL_ERROR: tmux failed while the session or its project was being looked up (for a failure during project resolution, details.tmux_error classifies it), or the diff itself failed")
+		op.Responses["503"] = errorResponse("SERVICE_UNAVAILABLE: the session's panes are on a remote tmux host, so its project is not a directory on this server")
+		op.Responses["504"] = errorResponse("TIMEOUT: resolving the session's project was canceled or exceeded its time budget")
 	case "handleCancelJob":
 		op.Responses["409"] = errorResponse("Job is not cancellable in its current state")
 		op.Responses["503"] = errorResponse("Cancellation signalled but its receipt could not be checkpointed")

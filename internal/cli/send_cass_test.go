@@ -322,8 +322,16 @@ case "$1" in
   -V) echo 'tmux 3.4' ;;
   list-sessions) echo 'evidence-run_NTM_SEP_1_NTM_SEP_0_NTM_SEP_1700000000' ;;
   list-panes)
-    echo '%91_NTM_SEP_1_NTM_SEP_evidence-run__gmi_1_NTM_SEP_gemini_NTM_SEP_120_NTM_SEP_40_NTM_SEP_1_NTM_SEP_4242_NTM_SEP_0_NTM_SEP_gmi_NTM_SEP__NTM_SEP__NTM_SEP_0'
-    echo '%92_NTM_SEP_1_NTM_SEP_evidence-run__gmi_2_NTM_SEP_gemini_NTM_SEP_120_NTM_SEP_40_NTM_SEP_0_NTM_SEP_4243_NTM_SEP_1_NTM_SEP_gmi_NTM_SEP__NTM_SEP__NTM_SEP_0'
+    case "$*" in
+      *'pane_current_path'*)
+        echo "%91_NTM_SEP_$NTM_WORKFLOW_TEST_ROOT"
+        echo "%92_NTM_SEP_$NTM_WORKFLOW_TEST_ROOT"
+        ;;
+      *)
+        echo '%91_NTM_SEP_1_NTM_SEP_evidence-run__gmi_1_NTM_SEP_gemini_NTM_SEP_120_NTM_SEP_40_NTM_SEP_1_NTM_SEP_4242_NTM_SEP_0_NTM_SEP_gmi_NTM_SEP__NTM_SEP__NTM_SEP_0'
+        echo '%92_NTM_SEP_1_NTM_SEP_evidence-run__gmi_2_NTM_SEP_gemini_NTM_SEP_120_NTM_SEP_40_NTM_SEP_0_NTM_SEP_4243_NTM_SEP_1_NTM_SEP_gmi_NTM_SEP__NTM_SEP__NTM_SEP_0'
+        ;;
+    esac
     ;;
   capture-pane)
     if [ "$NTM_SEND_CASS_CAPACITY_MODE" = wait ] && [ ! -f "$NTM_WORKFLOW_TEST_ROOT/capacity-started" ]; then
@@ -525,7 +533,9 @@ func TestSendCASSCommandUsesTargetProjectFromDifferentWorkspace(t *testing.T) {
 				t.Setenv("NTM_SEND_CASS_BASE_TMUX", os.Getenv("NTM_TMUX_BINARY"))
 				wrapper := filepath.Join(cassDir, "tmux")
 				const script = `#!/bin/sh
-case "$*" in *'#{pane_current_path}'*) printf 'relative-project\n' ;;
+case "$*" in
+*list-panes*'#{pane_current_path}'*) printf '%%91_NTM_SEP_relative-project\n%%92_NTM_SEP_relative-project\n' ;;
+*'#{pane_current_path}'*) printf 'relative-project\n' ;;
 *) exec "$NTM_SEND_CASS_BASE_TMUX" "$@" ;;
 esac
 `
