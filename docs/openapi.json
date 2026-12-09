@@ -17045,7 +17045,17 @@
             }
           },
           "404": {
-            "description": "Not found",
+            "description": "SESSION_NOT_FOUND: the session does not exist, or it or one of its panes ended while its project was being resolved",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "CONFLICT: the session has no one project to diff: its live panes work in more than one project or outside any project directory, or every pane is dead and NTM recorded no project for it",
             "content": {
               "application/json": {
                 "schema": {
@@ -17065,7 +17075,27 @@
             }
           },
           "500": {
-            "description": "Internal server error",
+            "description": "INTERNAL_ERROR: tmux failed while the session or its project was being looked up (for a failure during project resolution, details.tmux_error classifies it), or the diff itself failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "SERVICE_UNAVAILABLE: the session's panes are on a remote tmux host, so its project is not a directory on this server",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "TIMEOUT: resolving the session's project was canceled or exceeded its time budget",
             "content": {
               "application/json": {
                 "schema": {
@@ -50217,6 +50247,10 @@
           "mail_unread": {
             "type": "integer",
             "description": "Mail unread"
+          },
+          "mail_unread_lower_bound": {
+            "type": "boolean",
+            "description": "Mail unread lower bound"
           },
           "mail_urgent": {
             "type": "integer",

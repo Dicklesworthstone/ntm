@@ -397,7 +397,7 @@ type FetchInboxOptions struct {
 type InboxPage struct {
 	Messages []InboxMessage
 	// Truncated: more matching messages may exist. The page holds the
-	// limit's worth of matches, or ScanCapReached.
+	// limit's worth of matches, or ScanCapReached, or ScanTimedOut.
 	Truncated bool
 	// LocallyFiltered: the server lacks the read-state filters asked for, so
 	// the client read the newest Scanned messages and filtered them itself.
@@ -408,6 +408,29 @@ type InboxPage struct {
 	// than them was not read, because the server cannot filter by read state
 	// and no request returns more. Implies Truncated.
 	ScanCapReached bool
+	// ScanTimedOut: LocallyFiltered, and the wider scan of InboxScanLimit
+	// messages did not finish before the context's deadline (the Python
+	// server enriches each message with git lookups). Messages are the
+	// matches among the first Scanned messages. Implies Truncated.
+	ScanTimedOut bool
+	// AckStateUnavailable: the server's rows carry no acknowledgement state
+	// (the Python server's inbox resource), so an ack-required message's
+	// PendingAck reads true whether or not it was acknowledged. Acknowledging
+	// marks a message read (the Python server's acknowledge_message sets both
+	// read_ts and ack_ts), so an unread ack-required message is pending; a
+	// read one's acknowledgement is unknown.
+	AckStateUnavailable bool
+	// AckStateUnknownIDs lists the read ack-required messages that
+	// AckOverdueOnly set aside on such a server instead of returning them as
+	// pending: their acknowledgement is unknown.
+	AckStateUnknownIDs []int
+}
+
+// AckStateUnknown reports whether the page cannot say if the agent
+// acknowledged msg, one of its messages: AckStateUnavailable, and msg is ack
+// required and read.
+func (p *InboxPage) AckStateUnknown(msg InboxMessage) bool {
+	return p.AckStateUnavailable && msg.AckRequired && msg.ReadAt != nil && !msg.ReadAt.Time.IsZero()
 }
 
 // FileReservationOptions contains options for reserving file paths.

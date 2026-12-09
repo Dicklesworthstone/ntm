@@ -12,7 +12,6 @@ import (
 
 	"github.com/Dicklesworthstone/ntm/internal/agentmail"
 	"github.com/Dicklesworthstone/ntm/internal/events"
-	"github.com/Dicklesworthstone/ntm/internal/reservationpath"
 	"github.com/Dicklesworthstone/ntm/internal/robot"
 )
 
@@ -50,7 +49,7 @@ func (d *ConflictDetector) DetectConflicts(ctx context.Context) ([]Conflict, err
 		return nil, fmt.Errorf("listing reservations: %w", err)
 	}
 
-	conflicts := detectReservationConflictsAt(reservations, time.Now())
+	conflicts := detectProjectReservationConflicts(reservations, d.projectKey, time.Now())
 	d.mu.Lock()
 	// Prune old conflicts to prevent unbounded growth
 	now := time.Now()
@@ -72,7 +71,17 @@ func (d *ConflictDetector) DetectConflicts(ctx context.Context) ([]Conflict, err
 	return conflicts, nil
 }
 
+// detectReservationConflictsAt is detectProjectReservationConflicts for a
+// caller with no project key (WaitEdgesFromReservations): absolute
+// reservation spellings inside the project are then compared as written.
 func detectReservationConflictsAt(reservations []agentmail.FileReservation, now time.Time) []Conflict {
+	return detectProjectReservationConflicts(reservations, "", now)
+}
+
+// detectProjectReservationConflicts groups the active reservations of the
+// project projectKey that contend (agentmail.ReservationsConflict, the
+// overlap semantics every reservation surface shares).
+func detectProjectReservationConflicts(reservations []agentmail.FileReservation, projectKey string, now time.Time) []Conflict {
 	type aggregate struct {
 		conflict Conflict
 		seen     map[string]bool
@@ -91,7 +100,7 @@ func detectReservationConflictsAt(reservations []agentmail.FileReservation, now 
 		for j := i + 1; j < len(active); j++ {
 			a := active[i]
 			b := active[j]
-			if !reservationsConflict(a, b) {
+			if !agentmail.ReservationsConflict(a, b, projectKey) {
 				continue
 			}
 
@@ -137,41 +146,13 @@ func detectReservationConflictsAt(reservations []agentmail.FileReservation, now 
 	return conflicts
 }
 
+// reservationActiveAt is agentmail.FileReservation.ActiveAt, the liveness
+// rule of every reservation surface. A zero expiry means the server sent no
+// expires_ts, or one this client could not parse; reading it as expired made
+// DetectConflicts report "no conflict" for an exclusively held path, so a
+// reservation with unknown expiry is active (fail closed).
 func reservationActiveAt(r agentmail.FileReservation, now time.Time) bool {
-	if r.ReleasedTS != nil {
-		return false
-	}
-	// A zero expiry means the server sent no expires_ts, or sent one this
-	// client could not parse (agentmail.FlexTime maps "" to the zero time).
-	// Comparing against it made every such reservation look EXPIRED, so
-	// DetectConflicts skipped it entirely and reported "no conflict" for a
-	// path that is exclusively held — a fail-OPEN in the layer whose whole
-	// job is stopping two agents from editing the same file.
-	//
-	// Treat unknown as ACTIVE: an unexpired-looking lease we cannot date is a
-	// reason to coordinate, not to ignore. internal/assign/reservation.go
-	// already refuses a zero expiry outright ("has no future expiry"), so
-	// failing closed here is also the consistent choice.
-	if r.ExpiresTS.Time.IsZero() {
-		return true
-	}
-	return !now.After(r.ExpiresTS.Time)
-}
-
-func reservationsConflict(a, b agentmail.FileReservation) bool {
-	if a.AgentName == b.AgentName {
-		return false
-	}
-	if !a.Exclusive && !b.Exclusive {
-		return false
-	}
-	return reservationPatternsOverlap(a.PathPattern, b.PathPattern)
-}
-
-func reservationPatternsOverlap(a, b string) bool {
-	// Matching globs against one another as literal paths misses intersections
-	// such as src/*/main.go and src/service/*.go. Compare their path languages.
-	return reservationpath.MayOverlap(a, b)
+	return r.ActiveAt(now)
 }
 
 func conflictPatternLabel(a, b string) string {

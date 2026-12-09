@@ -1426,6 +1426,10 @@
             "description": "Mail unread",
             "type": "integer"
           },
+          "mail_unread_lower_bound": {
+            "description": "Mail unread lower bound",
+            "type": "boolean"
+          },
           "mail_urgent": {
             "description": "Mail urgent",
             "type": "integer"

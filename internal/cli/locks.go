@@ -99,12 +99,37 @@ type LocksCheckResult struct {
 // LocksCheckHolder identifies the agent currently holding the path
 // and the metadata downstream coordinators care about.
 type LocksCheckHolder struct {
-	Agent         string `json:"agent"`
-	Reason        string `json:"reason,omitempty"`
-	ExpiresAt     string `json:"expires_at"`
+	Agent  string `json:"agent"`
+	Reason string `json:"reason,omitempty"`
+	// ExpiresAt is omitted for a reservation listed with no expiry, which
+	// holds its path until released (agentmail FileReservation.ActiveAt).
+	ExpiresAt     string `json:"expires_at,omitempty"`
 	Exclusive     bool   `json:"exclusive"`
 	PathPattern   string `json:"path_pattern"`
 	ReservationID int    `json:"reservation_id"`
+}
+
+// newLocksCheckHolder describes the reservation that decides a check.
+func newLocksCheckHolder(r *agentmail.FileReservation) *LocksCheckHolder {
+	holder := &LocksCheckHolder{
+		Agent:         r.AgentName,
+		Reason:        r.Reason,
+		Exclusive:     r.Exclusive,
+		PathPattern:   r.PathPattern,
+		ReservationID: r.ID,
+	}
+	if !r.ExpiresTS.Time.IsZero() {
+		holder.ExpiresAt = r.ExpiresTS.Time.UTC().Format(time.RFC3339Nano)
+	}
+	return holder
+}
+
+// expiryText is the holder's expiry for the terminal summary.
+func (h *LocksCheckHolder) expiryText() string {
+	if h.ExpiresAt == "" {
+		return "no expiry"
+	}
+	return h.ExpiresAt
 }
 
 func newLocksCheckCmd() *cobra.Command {
@@ -245,14 +270,7 @@ func runLocksCheck(ctx context.Context, session, path string, pane int, taskID s
 		} else {
 			result.State = "blocked"
 		}
-		result.Holder = &LocksCheckHolder{
-			Agent:         holder.AgentName,
-			Reason:        holder.Reason,
-			ExpiresAt:     holder.ExpiresTS.Time.UTC().Format(time.RFC3339Nano),
-			Exclusive:     holder.Exclusive,
-			PathPattern:   holder.PathPattern,
-			ReservationID: holder.ID,
-		}
+		result.Holder = newLocksCheckHolder(holder)
 	}
 
 	if IsJSONOutput() {
@@ -272,14 +290,14 @@ func runLocksCheck(ctx context.Context, session, path string, pane int, taskID s
 			fmt.Printf("held: %s (no holder details available)\n", path)
 		} else {
 			fmt.Printf("held: %s is reserved by %s (you), pattern=%q, expires=%s\n",
-				path, result.Holder.Agent, result.Holder.PathPattern, result.Holder.ExpiresAt)
+				path, result.Holder.Agent, result.Holder.PathPattern, result.Holder.expiryText())
 		}
 	case "blocked":
 		if result.Holder == nil {
 			fmt.Printf("blocked: %s (no holder details available)\n", path)
 		} else {
 			fmt.Printf("blocked: %s is reserved by %s, pattern=%q, expires=%s\n",
-				path, result.Holder.Agent, result.Holder.PathPattern, result.Holder.ExpiresAt)
+				path, result.Holder.Agent, result.Holder.PathPattern, result.Holder.expiryText())
 		}
 	}
 	fmt.Printf("audit_token: %s\n", result.AuditToken)

@@ -13752,6 +13752,8 @@ export interface components {
             in_progress: number;
             /** @description Mail unread */
             mail_unread: number;
+            /** @description Mail unread lower bound */
+            mail_unread_lower_bound?: boolean;
             /** @description Mail urgent */
             mail_urgent: number;
             /** @description Ollama count */
@@ -28797,8 +28799,17 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Not found */
+            /** @description SESSION_NOT_FOUND: the session does not exist, or it or one of its panes ended while its project was being resolved */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description CONFLICT: the session has no one project to diff: its live panes work in more than one project or outside any project directory, or every pane is dead and NTM recorded no project for it */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -28815,8 +28826,26 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Internal server error */
+            /** @description INTERNAL_ERROR: tmux failed while the session or its project was being looked up (for a failure during project resolution, details.tmux_error classifies it), or the diff itself failed */
             500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description SERVICE_UNAVAILABLE: the session's panes are on a remote tmux host, so its project is not a directory on this server */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description TIMEOUT: resolving the session's project was canceled or exceeded its time budget */
+            504: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http/httptest"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -21,7 +22,7 @@ func TestReservationGlobOverlapAndConcreteMembership(t *testing.T) {
 		{"src/*.go", "src/deep/file.go", false},
 		{"src/**/test.go", "src/deep/mytest.go", true}, // A literal reservation also covers its subtree.
 	} {
-		if got := reservationPatternsOverlap(tc.a, tc.b); got != tc.want {
+		if got := ReservationPatternsOverlap(tc.a, tc.b, ""); got != tc.want {
 			t.Errorf("overlap(%q, %q) = %v, want %v", tc.a, tc.b, got, tc.want)
 		}
 	}
@@ -45,10 +46,12 @@ func TestStagedReservationGlobPolicy(t *testing.T) {
 		{"recursive exact basename", "src/**/test.go", "src/deep/test.go", true},
 		{"recursive wrong basename", "src/**/test.go", "src/deep/mytest.go", false},
 		{"qualified star", "src/*.go", "src/nested/file.go", false},
-		// Agent Mail compiles globs with literal_separator: a glob without
-		// '/' names root entries only, as when it grants reservations.
+		// The Python server's guard matches gitignore-style: a glob without
+		// '/' names basenames at any depth (the Rust server: root entries
+		// only). NTM covers what either server covers.
 		{"unqualified glob names root entries", "main*.go", "main_test.go", true},
-		{"unqualified glob stays at the root", "main*.go", "src/nested/main_test.go", false},
+		{"unqualified glob reaches any depth", "main*.go", "src/nested/main_test.go", true},
+		{"dot-slash glob stays at the root", "./main*.go", "src/nested/main_test.go", false},
 		{"bare recursive glob covers everything", "**", "src/nested/main_test.go", true},
 		// Committing src/file.go replaces the directory holding the
 		// reserved path; Agent Mail's own guard reports it.
@@ -58,10 +61,16 @@ func TestStagedReservationGlobPolicy(t *testing.T) {
 		{"glob characters in a reserved filename", "app/[slug]/page.tsx", "app/[slug]/page.tsx", true},
 		{"glob characters in a reserved directory", "app/[slug]", "app/[slug]/page.tsx", true},
 		// Agent Mail trims patterns when it grants them, so a reservation
-		// asked for with whitespace is stored without it.
-		{"leading space is not part of either", " src/*.go", " src/file.go", true},
-		{"trailing space is not part of either", "*.go ", "file.go ", true},
+		// asked for with whitespace is stored without it; a path is also
+		// checked without its surrounding whitespace.
+		{"leading space: trimmed pattern, path also trimmed", " src/*.go", " src/file.go", true},
+		{"trailing space: trimmed pattern, path also trimmed", "*.go ", "file.go ", true},
 		{"whitespace aliases as Agent Mail trims it", "src/file.go", " src/file.go ", true},
+		// Whitespace is part of a filename: the path as written is checked
+		// too (bd-m85oy S2-F7).
+		{"a blank filename is a root entry", "**", " ", true},
+		{"a leading-space directory stays relative", ".", " /x", true},
+		{"a class naming a space-led directory", "[ ]src/**", " src/file.go", true},
 		{"malformed is uncertain", "src/[", "unrelated/file.go", true},
 		{"absolute inside the project", "/project/src/*.go", "src/file.go", true},
 		{"absolute outside the project", "/elsewhere/src/*.go", "src/file.go", false},
@@ -141,8 +150,15 @@ func TestReservationCoversPathProjectSpellings(t *testing.T) {
 		{"different file", "src/ap?.go", "src/apps.go", false},
 		{"qualified star stays in one directory", "src/*.go", "src/nested/app.go", false},
 		{"unqualified glob names root entries", "*.go", "app.go", true},
-		{"unqualified glob stays at the root", "*.go", "src/app.go", false},
+		{"unqualified glob reaches any depth, as the Python server reads it", "*.go", "src/app.go", true},
 		{"absolute unqualified-looking glob is qualified", "/work/repo/*.go", "src/app.go", false},
+		{"absolute unqualified-looking glob names root entries", "/work/repo/*.go", "app.go", true},
+		{"dot-slash glob is qualified", "./*.go", "src/app.go", false},
+		{"trailing slash does not qualify a glob", "*.d/", "src/conf.d", true},
+		{"brace alternation", "src/{app,lib}.go", "src/lib.go", true},
+		{"brace alternation, other name", "src/{app,lib}.go", "src/main.go", false},
+		{"brace text read literally", "src/{app,lib}.go", "src/{app,lib}.go", true},
+		{"qualified brace alternation stays qualified", "{src,lib}/*.go", "deep/src/a.go", false},
 		{"bare recursive glob", "**", "src/nested/app.go", true},
 		{"recursive glob covers its directory", "src/**", "src", true},
 		{"surrounding whitespace is trimmed", "src/app.go", " src/app.go", true},
@@ -152,7 +168,12 @@ func TestReservationCoversPathProjectSpellings(t *testing.T) {
 		{"outside pattern does not cover the root query", "/other/repo/src/app.go", ".", false},
 		{"empty pattern", "", "src/app.go", false},
 		{"blank pattern", "   ", "src/app.go", false},
-		{"blank path", "**", "  ", false},
+		{"empty path", "**", "", false},
+		// A blank path is a filename, not an absent one (S2-F7).
+		{"blank path is a root entry", "**", "  ", true},
+		{"blank path under a dot reservation", ".", "  ", true},
+		{"leading-space path is relative, not absolute", "/work/repo", " /x", true},
+		{"leading-space path is not the absolute path", "/x", " /y", false},
 	} {
 		if got := ReservationCoversPath(tc.pattern, tc.file, project); got != tc.want {
 			t.Errorf("%s: ReservationCoversPath(%q, %q, %q) = %v, want %v", tc.name, tc.pattern, tc.file, project, got, tc.want)
@@ -161,6 +182,85 @@ func TestReservationCoversPathProjectSpellings(t *testing.T) {
 	// Without a project key an absolute reservation cannot be placed.
 	if ReservationCoversPath("/work/repo/src/app.go", "src/app.go", "") {
 		t.Error("an absolute pattern matched a relative file with no project to anchor it")
+	}
+}
+
+// bd-m85oy: CheckConflicts, behind `ntm serve`'s GET
+// /api/v1/reservations/conflicts, compared patterns with its own
+// reservationpath.MayOverlap call: a reservation spelled absolute inside the
+// project, or "./"-prefixed, did not match the relative path it holds, so
+// two agents contending for it were reported free. It now reads each pattern
+// as the pre-commit guard does.
+func TestCheckConflictsSharesTheGuardsSemantics(t *testing.T) {
+	t.Parallel()
+	const project = "/work/repo"
+	future := FlexTime{Time: time.Now().UTC().Add(time.Hour)}
+	for _, tc := range []struct {
+		name, a, b, path string
+		want             []string
+	}{
+		{"absolute spelling inside the project", "/work/repo/src/deep/a.go", "src/deep/*.go", "src/deep/a.go", []string{"Alpha", "Beta"}},
+		{"dot-slash spelling", "./src/deep/a.go", "src/**", "src/deep/a.go", []string{"Alpha", "Beta"}},
+		{"unqualified glob at any depth", "*.go", "src/deep/a.go", "src/deep/a.go", []string{"Alpha", "Beta"}},
+		{"brace alternation", "src/{a,b}.go", "src/b.go", "src/b.go", []string{"Alpha", "Beta"}},
+		{"rooted glob below the root", "./*.go", "src/deep/a.go", "src/deep/a.go", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			rows := []FileReservation{
+				{ID: 1, AgentName: "Alpha", PathPattern: tc.a, Exclusive: true, ExpiresTS: future},
+				{ID: 2, AgentName: "Beta", PathPattern: tc.b, Exclusive: true, ExpiresTS: future},
+			}
+			server := httptest.NewServer(mockMCPHandler(t, map[string]func(map[string]interface{}) (interface{}, *JSONRPCError){
+				"list_file_reservations": func(map[string]interface{}) (interface{}, *JSONRPCError) { return rows, nil },
+			}))
+			defer server.Close()
+			conflicts, err := NewClient(WithBaseURL(server.URL)).CheckConflicts(context.Background(), project, []string{tc.path})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var holders []string
+			if len(conflicts) == 1 {
+				holders = conflicts[0].Holders
+			}
+			if len(conflicts) > 1 || !reflect.DeepEqual(holders, tc.want) {
+				t.Fatalf("%q and %q on %q: conflicts %+v, want holders %v", tc.a, tc.b, tc.path, conflicts, tc.want)
+			}
+		})
+	}
+}
+
+// bd-m85oy: the holder check and the overlap check read patterns one way. On
+// macOS and Windows both Agent Mail servers compare case-insensitively, and
+// so does NTM there; a path a pattern covers always overlaps it as a pattern.
+func TestReservationSemanticsShareCaseAndCoverage(t *testing.T) {
+	t.Parallel()
+	const project = "/work/repo"
+	folds := runtime.GOOS == "darwin" || runtime.GOOS == "windows"
+	for _, tc := range []struct{ pattern, file string }{
+		{"src/Main.go", "src/main.go"},
+		{"SRC/**", "src/a/b.go"},
+		{"*.GO", "deep/x.go"},
+		{"/work/repo/Docs", "docs/a.md"},
+	} {
+		if got := ReservationCoversPath(tc.pattern, tc.file, project); got != folds {
+			t.Errorf("ReservationCoversPath(%q, %q) on %s = %v, want %v", tc.pattern, tc.file, runtime.GOOS, got, folds)
+		}
+		if got := ReservationPatternsOverlap(tc.pattern, tc.file, project); got != folds {
+			t.Errorf("ReservationPatternsOverlap(%q, %q) on %s = %v, want %v", tc.pattern, tc.file, runtime.GOOS, got, folds)
+		}
+	}
+	patterns := []string{"*.go", "./*.go", "src/*.go", "src/**", "src", "src/{a,b}.go", "app/[slug]", "/work/repo/*.md", "**", ".", " src/a.go ", "[bad", "main*.go"}
+	files := []string{"a.go", "src/a.go", "src/b.go", "src/deep/a.go", "src", "app/[slug]/page.tsx", "README.md", "docs/README.md", "main_test.go", "x/main_test.go", " ", " /x", "/work/repo/src/a.go"}
+	for _, pattern := range patterns {
+		for _, file := range files {
+			if strings.TrimSpace(file) != file {
+				continue // As a pattern, a path is trimmed; " " names no reservation.
+			}
+			if ReservationCoversPath(pattern, file, project) && !ReservationPatternsOverlap(pattern, file, project) {
+				t.Errorf("%q covers %q, but the overlap check calls them disjoint", pattern, file)
+			}
+		}
 	}
 }
 
@@ -225,8 +325,9 @@ func TestCheckStagedReservationsCoversProjectSpellings(t *testing.T) {
 		{"relative glob", "src/**", "src/deep/app.go", future, true},
 		{"no expiry is active", "src/app.go", "src/app.go", FlexTime{}, true},
 		{"absolute outside the project", "/other/repo/src/app.go", "src/app.go", future, false},
-		{"unqualified glob below the root", "*.go", "src/app.go", future, false},
+		{"unqualified glob below the root", "*.go", "src/app.go", future, true},
 		{"unqualified glob at the root", "*.go", "app.go", future, true},
+		{"dot-slash glob below the root", "./*.go", "src/app.go", future, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

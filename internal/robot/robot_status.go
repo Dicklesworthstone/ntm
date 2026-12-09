@@ -275,7 +275,14 @@ type StatusSummary struct {
 	HealthStatus     string         `json:"health_status,omitempty"`
 	AlertsActive     int            `json:"alerts_active"`
 	MailUnread       int            `json:"mail_unread"`
-	MailUrgent       int            `json:"mail_urgent"`
+	// MailUnreadLowerBound: some inbox's unread mail could not all be read,
+	// so MailUnread is a lower bound (the live mail sweep's
+	// MailSummary.UnreadLowerBound). Counts projected from runtime
+	// coordination rows cannot say: those rows store no such flag (adding a
+	// column needs a schema migration), so there its absence does not prove
+	// MailUnread exact.
+	MailUnreadLowerBound bool `json:"mail_unread_lower_bound,omitempty"`
+	MailUrgent           int  `json:"mail_urgent"`
 }
 
 // ProgressSummary provides bead completion metrics for status and dashboard (bd-1qct).
@@ -450,6 +457,8 @@ func buildProjectionBackedStatus(store *state.Store, cfg *config.Config, opts Pa
 		output.Summary.InProgress = work.Summary.InProgress
 	}
 
+	// The rows store no lower-bound flag (StatusSummary.MailUnreadLowerBound
+	// says why), so this path cannot set it.
 	for _, item := range coordinationRows {
 		output.Summary.MailUnread += item.UnreadCount
 		output.Summary.MailUrgent += item.UrgentCount
@@ -531,8 +540,7 @@ func buildLiveStatus(resolvedProjectDir string, cfg *config.Config, opts Paginat
 			}
 		}
 		if signals.Coordination != nil && signals.Coordination.Mail != nil {
-			output.Summary.MailUnread = signals.Coordination.Mail.TotalUnread
-			output.Summary.MailUrgent = signals.Coordination.Mail.UrgentUnread
+			statusApplyMailSummary(&output.Summary, signals.Coordination.Mail)
 		}
 		if signals.Coordination != nil && signals.Coordination.Handoff != nil {
 			output.Handoff = statusHandoffFromAdapter(signals.Coordination.Handoff)
@@ -561,6 +569,14 @@ func buildLiveStatus(resolvedProjectDir string, cfg *config.Config, opts Paginat
 
 	statusFinalize(output, opts)
 	return output, nil
+}
+
+// statusApplyMailSummary takes the status mail counts from the live mail
+// sweep, with whether the unread count is a lower bound.
+func statusApplyMailSummary(summary *StatusSummary, mail *adapters.MailSummary) {
+	summary.MailUnread = mail.TotalUnread
+	summary.MailUnreadLowerBound = mail.UnreadLowerBound
+	summary.MailUrgent = mail.UrgentUnread
 }
 
 func applyStatusTmuxCaptureFailures(output *StatusOutput, agents []state.RuntimeAgent) {

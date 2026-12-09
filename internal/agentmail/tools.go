@@ -379,8 +379,13 @@ func (c *Client) FetchInbox(ctx context.Context, opts FetchInboxOptions) ([]Inbo
 	if err != nil {
 		return nil, err
 	}
-	if page.ScanCapReached && len(page.Messages) < inboxPageLimit(opts) {
-		return nil, fmt.Errorf("fetch_inbox: the server cannot filter by read state, and the newest %d messages held only %d matches; older matching mail was not read", page.Scanned, len(page.Messages))
+	if len(page.Messages) < inboxPageLimit(opts) {
+		switch {
+		case page.ScanCapReached:
+			return nil, fmt.Errorf("fetch_inbox: the server cannot filter by read state, and the newest %d messages held only %d matches; older matching mail was not read", page.Scanned, len(page.Messages))
+		case page.ScanTimedOut:
+			return nil, fmt.Errorf("fetch_inbox: the server cannot filter by read state, and the scan of its newest %d messages did not finish in time; the newest %d held only %d matches", InboxScanLimit, page.Scanned, len(page.Messages))
+		}
 	}
 	return page.Messages, nil
 }
@@ -402,34 +407,50 @@ func inboxPageLimit(opts FetchInboxOptions) int {
 // page, and when it is full without enough matches reads the newest
 // InboxScanLimit messages, keeping the other options, and filters those. Only
 // a scan that reads InboxScanLimit messages without reaching the end of the
-// inbox leaves the result short of proof (ScanCapReached). A server that does
-// not report acknowledgements (the Python inbox resource) leaves every
-// ack-required message pending.
+// inbox (ScanCapReached), or that ctx's deadline cuts short (ScanTimedOut:
+// the first page's matches are returned, not an error), leaves the result
+// short of proof.
+//
+// A server that does not report acknowledgements (the Python inbox resource)
+// sets AckStateUnavailable. There AckOverdueOnly keeps only unread
+// ack-required messages, which cannot have been acknowledged, and sets the
+// read ones aside in AckStateUnknownIDs rather than call them pending: no
+// acknowledgement would ever clear them.
 func (c *Client) FetchInboxPage(ctx context.Context, opts FetchInboxOptions) (*InboxPage, error) {
 	limit := inboxPageLimit(opts)
-	rows, serverFiltered, err := c.fetchInboxRows(ctx, opts)
+	rows, source, err := c.fetchInboxRows(ctx, opts)
 	if err != nil {
 		return nil, err
 	}
-	if serverFiltered || (!opts.UnreadOnly && !opts.AckOverdueOnly) {
-		return &InboxPage{Messages: rows, Truncated: len(rows) >= limit}, nil
+	page := &InboxPage{AckStateUnavailable: !source.acksReported}
+	if source.serverFiltered || (!opts.UnreadOnly && !opts.AckOverdueOnly) {
+		page.Messages, page.Truncated = rows, len(rows) >= limit
+		return page, nil
 	}
 	now := time.Now()
 	read := limit
-	matches := inboxReadStateMatches(rows, opts, now)
+	matches, unknown := inboxReadStateMatches(rows, opts, page.AckStateUnavailable, now)
 	if len(matches) < limit && len(rows) >= read && read < InboxScanLimit {
 		scan := opts
 		scan.UnreadOnly, scan.AckOverdueOnly, scan.Limit = false, false, InboxScanLimit
-		if rows, _, err = c.fetchInboxRows(ctx, scan); err != nil {
+		scanned, scanSource, err := c.fetchInboxRows(ctx, scan)
+		switch {
+		case err == nil:
+			rows, read = scanned, InboxScanLimit
+			page.AckStateUnavailable = page.AckStateUnavailable || !scanSource.acksReported
+			matches, unknown = inboxReadStateMatches(rows, opts, page.AckStateUnavailable, now)
+		case errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) || IsTimeout(err):
+			page.ScanTimedOut = true
+		default:
 			return nil, err
 		}
-		read = InboxScanLimit
-		matches = inboxReadStateMatches(rows, opts, now)
 	}
-	page := &InboxPage{Messages: matches, LocallyFiltered: true, Scanned: len(rows)}
+	page.Messages, page.AckStateUnknownIDs, page.LocallyFiltered, page.Scanned = matches, unknown, true, len(rows)
 	switch {
 	case len(matches) >= limit:
 		page.Messages, page.Truncated = matches[:limit], true
+	case page.ScanTimedOut:
+		page.Truncated = true
 	case len(rows) >= read:
 		page.Truncated, page.ScanCapReached = true, true
 	}
@@ -439,26 +460,42 @@ func (c *Client) FetchInboxPage(ctx context.Context, opts FetchInboxOptions) (*I
 // inboxReadStateMatches applies the UnreadOnly and AckOverdueOnly filters to
 // rows a server returned without them, as the Rust server applies them: both
 // must hold. A message with no creation time is not shown to be younger than
-// the overdue age, so it stays.
-func inboxReadStateMatches(rows []InboxMessage, opts FetchInboxOptions, now time.Time) []InboxMessage {
+// the overdue age, so it stays. When the rows carry no acknowledgement state
+// (acksUnknown), AckOverdueOnly keeps unread messages only and returns the
+// IDs of the read ones it set aside (InboxPage.AckStateUnknownIDs).
+func inboxReadStateMatches(rows []InboxMessage, opts FetchInboxOptions, acksUnknown bool, now time.Time) ([]InboxMessage, []int) {
 	matches := make([]InboxMessage, 0, len(rows))
+	var unknown []int
 	for _, msg := range rows {
-		if opts.UnreadOnly && msg.ReadAt != nil && !msg.ReadAt.Time.IsZero() {
+		read := msg.ReadAt != nil && !msg.ReadAt.Time.IsZero()
+		if opts.UnreadOnly && read {
 			continue
 		}
 		if opts.AckOverdueOnly && (!msg.PendingAck() ||
 			(!msg.CreatedTS.Time.IsZero() && now.Sub(msg.CreatedTS.Time) <= inboxAckOverdueAfter)) {
 			continue
 		}
+		if opts.AckOverdueOnly && acksUnknown && read {
+			unknown = append(unknown, msg.ID)
+			continue
+		}
 		matches = append(matches, msg)
 	}
-	return matches
+	return matches, unknown
 }
 
-// fetchInboxRows reads one page of rows. serverFiltered reports whether the
-// server applied the read-state filters opts asks for; without them the rows
-// are the unfiltered page, a superset.
-func (c *Client) fetchInboxRows(ctx context.Context, opts FetchInboxOptions) ([]InboxMessage, bool, error) {
+// inboxRowSource says what a fetchInboxRows page can show.
+type inboxRowSource struct {
+	// serverFiltered: the server applied the read-state filters asked for;
+	// without them the rows are the unfiltered page, a superset.
+	serverFiltered bool
+	// acksReported: the rows carry acknowledgement state. The Python
+	// server's inbox resource reports read_at only.
+	acksReported bool
+}
+
+// fetchInboxRows reads one page of rows and says what they can show.
+func (c *Client) fetchInboxRows(ctx context.Context, opts FetchInboxOptions) ([]InboxMessage, inboxRowSource, error) {
 	args := map[string]interface{}{
 		"project_key": opts.ProjectKey,
 		"agent_name":  opts.AgentName,
@@ -484,7 +521,7 @@ func (c *Client) fetchInboxRows(ctx context.Context, opts FetchInboxOptions) ([]
 	}
 
 	c.attachRegistrationToken(args)
-	serverFiltered := true
+	source := inboxRowSource{serverFiltered: true, acksReported: true}
 	result, err := c.callTool(ctx, "fetch_inbox", args)
 	for _, filter := range []string{"unread_only", "ack_overdue_only"} {
 		if _, sent := args[filter]; sent && err != nil && toolArgumentUnsupported(err, filter) {
@@ -492,7 +529,7 @@ func (c *Client) fetchInboxRows(ctx context.Context, opts FetchInboxOptions) ([]
 			// unfiltered page, a superset; see FetchInboxPage.
 			delete(args, "unread_only")
 			delete(args, "ack_overdue_only")
-			serverFiltered = false
+			source.serverFiltered = false
 			result, err = c.callTool(ctx, "fetch_inbox", args)
 			break
 		}
@@ -500,20 +537,20 @@ func (c *Client) fetchInboxRows(ctx context.Context, opts FetchInboxOptions) ([]
 	if err != nil && toolArgumentUnsupported(err, "mark_read") {
 		// The Python server rejects the Rust peek option. Its inbox resource
 		// preserves read state and leaves notification signals in place, but
-		// has no read-state filters.
+		// has no read-state filters and reports no acknowledgements.
 		inbox, err := c.readInboxResource(ctx, opts)
 		if err != nil {
-			return nil, false, err
+			return nil, inboxRowSource{}, err
 		}
-		return inbox.Messages, false, nil
+		return inbox.Messages, inboxRowSource{}, nil
 	}
 	if err != nil {
-		return nil, false, err
+		return nil, inboxRowSource{}, err
 	}
 
 	trimmed := bytes.TrimSpace(result)
 	if bytes.Equal(trimmed, []byte("null")) {
-		return nil, false, NewAPIError("fetch_inbox", 0, fmt.Errorf("unexpected null response"))
+		return nil, inboxRowSource{}, NewAPIError("fetch_inbox", 0, fmt.Errorf("unexpected null response"))
 	}
 
 	var wrapper struct {
@@ -522,21 +559,21 @@ func (c *Client) fetchInboxRows(ctx context.Context, opts FetchInboxOptions) ([]
 	if err := json.Unmarshal(result, &wrapper); err == nil && len(bytes.TrimSpace(wrapper.Result)) > 0 {
 		rawMessages := bytes.TrimSpace(wrapper.Result)
 		if bytes.Equal(rawMessages, []byte("null")) {
-			return nil, false, NewAPIError("fetch_inbox", 0, fmt.Errorf("unexpected null result field"))
+			return nil, inboxRowSource{}, NewAPIError("fetch_inbox", 0, fmt.Errorf("unexpected null result field"))
 		}
 
 		var messages []InboxMessage
 		if err := json.Unmarshal(rawMessages, &messages); err != nil {
-			return nil, false, NewAPIError("fetch_inbox", 0, fmt.Errorf("parsing result field: %w", err))
+			return nil, inboxRowSource{}, NewAPIError("fetch_inbox", 0, fmt.Errorf("parsing result field: %w", err))
 		}
-		return messages, serverFiltered, nil
+		return messages, source, nil
 	}
 
 	var messages []InboxMessage
 	if err := json.Unmarshal(result, &messages); err != nil {
-		return nil, false, NewAPIError("fetch_inbox", 0, fmt.Errorf("unexpected response shape: %w", err))
+		return nil, inboxRowSource{}, NewAPIError("fetch_inbox", 0, fmt.Errorf("unexpected response shape: %w", err))
 	}
-	return messages, serverFiltered, nil
+	return messages, source, nil
 }
 
 type inboxResource struct {
@@ -1491,7 +1528,9 @@ func (c *Client) SetContactPolicy(ctx context.Context, projectKey, agentName, po
 	return &policyResult, nil
 }
 
-// CheckConflicts checks for file reservation conflicts on the given paths.
+// CheckConflicts checks for file reservation conflicts on the given paths:
+// for each, the holders of active reservations overlapping it that contend
+// with one another (ReservationsConflict).
 func (c *Client) CheckConflicts(ctx context.Context, projectKey string, paths []string) ([]ReservationConflict, error) {
 	reservations, err := c.ListReservations(ctx, projectKey, "", true)
 	if err != nil {
@@ -1511,7 +1550,7 @@ func (c *Client) CheckConflicts(ctx context.Context, projectKey string, paths []
 			if !reservation.ActiveAt(now) {
 				continue
 			}
-			if reservationPatternsOverlap(target, reservation.PathPattern) {
+			if ReservationPatternsOverlap(target, reservation.PathPattern, projectKey) {
 				matched = append(matched, reservation)
 			}
 		}
@@ -1519,7 +1558,7 @@ func (c *Client) CheckConflicts(ctx context.Context, projectKey string, paths []
 		holderSet := make(map[string]struct{})
 		for i := 0; i < len(matched); i++ {
 			for j := i + 1; j < len(matched); j++ {
-				if !reservationsConflict(matched[i], matched[j]) {
+				if !ReservationsConflict(matched[i], matched[j], projectKey) {
 					continue
 				}
 				if matched[i].AgentName != "" {
@@ -1554,87 +1593,161 @@ func (c *Client) CheckConflicts(ctx context.Context, projectKey string, paths []
 	return conflicts, nil
 }
 
-func reservationsConflict(a, b FileReservation) bool {
+// ReservationsConflict reports whether two reservations of the project
+// projectKey contend: different holders, at least one exclusive, and
+// patterns that may cover a common path (ReservationPatternsOverlap).
+// Whether each is still live is FileReservation.ActiveAt.
+func ReservationsConflict(a, b FileReservation, projectKey string) bool {
 	if a.AgentName == b.AgentName {
 		return false
 	}
 	if !a.Exclusive && !b.Exclusive {
 		return false
 	}
-	return reservationPatternsOverlap(a.PathPattern, b.PathPattern)
-}
-
-func reservationPatternsOverlap(a, b string) bool {
-	return reservationpath.MayOverlap(a, b)
+	return ReservationPatternsOverlap(a.PathPattern, b.PathPattern, projectKey)
 }
 
 // ReservationCoversPath reports whether a reservation pattern covers a path
-// of the project projectKey. It is the one matcher of every surface that
-// asks who holds a path: `ntm locks check`, the pre-commit guard
-// (CheckStagedReservations), robot-diff, robot routing and `ntm bugs watch`.
-// It follows what Agent Mail enforces when it grants conflicting
-// reservations (mcp_agent_mail_rust: core/src/pattern_overlap.rs,
-// tools/src/reservations.rs relativize_path, guard/src/lib.rs
-// check_path_conflicts):
+// of the project projectKey. With ReservationPatternsOverlap, its reading of
+// two patterns, it is the one reservation semantics of every surface: the
+// holder checks (`ntm locks check`, the pre-commit guard
+// CheckStagedReservations, robot-diff, robot routing, `ntm bugs watch`) and
+// the overlap checks (CheckConflicts and so `ntm serve`'s conflict endpoint,
+// the coordinator, robot-mail, the work coordination section).
 //
-//   - Spelling. Surrounding whitespace is not part of a pattern or a path:
-//     Agent Mail trims patterns when it grants and compares them, so a
-//     reservation asked for "a.go " is stored as "a.go" and must still cover
-//     the file "a.go ". Both sides are cleaned ("./x", "x//y", "x/../y"),
-//     and an absolute path inside projectKey is made project-relative.
+// NTM works with both Agent Mail servers, which read patterns differently:
+// the Rust server compiles globs with globset (literal_separator, {a,b}
+// alternation, case-insensitive on macOS and Windows; mcp_agent_mail_rust
+// core/src/pattern_overlap.rs), and the Python server, when it grants
+// reservations and in its pre-commit guard, matches them as gitignore lines
+// (an unqualified glob at any depth, braces literal, case folded under git's
+// core.ignorecase; mcp_agent_mail app.py _file_reservations_conflict,
+// guard.py). A path is covered when either server would treat it as covered,
+// so that, but for the differences listed last, NTM never reports a path free
+// that a server's guard blocks (fail closed):
+//
+//   - Spelling. A pattern is trimmed of surrounding whitespace, as both
+//     servers store it (ReservationPatternKey). A path is not: whitespace is
+//     part of a filename, so the path " " and the relative path " /x" are
+//     what they say (ReservationPathKey). A path with surrounding whitespace
+//     is also checked without it, so a reservation asked for "a.go "
+//     (stored "a.go") still covers the file "a.go ". Both sides are cleaned
+//     ("./x", "x//y", "x/../y"), and an absolute path inside projectKey is
+//     made project-relative.
 //   - A pattern naming the project root covers every path in the project.
-//   - Globs are reservationpath's: case-sensitive *, ?, [...] and \ escapes,
-//     where only ** crosses directories. A glob without '/'
-//     (such as "*.go") names entries of the project root only, as Agent Mail
-//     compiles globs with literal_separator; "**" alone covers everything.
+//   - Globs are reservationpath's: *, ?, [...], {a,b} alternation and \
+//     escapes, where only ** crosses directories. A glob written without
+//     '/' (such as "*.go") names basenames at any depth, as the Python
+//     server reads it; written with one ("./*.go", "src/*.go", an absolute
+//     path inside the project), it is anchored at the project root, as both
+//     servers read it.
+//   - On macOS and Windows letters match either case, as both servers do
+//     there; elsewhere matching is case-sensitive.
 //   - A literal pattern covers its path and everything under it. Any pattern
 //     also covers the path its text names literally, and that path's
-//     subtree, as the guard does for file names with glob characters such as
-//     app/[slug]/page.tsx.
+//     subtree, as the Python server does for braces and the guard for file
+//     names with glob characters such as app/[slug]/page.tsx.
 //   - A path naming a directory that contains the pattern (the project root,
 //     or "src" for "src/main.go" or "src/**") is covered: changing it
 //     changes reserved files.
 //
+// Not followed: both servers also read '\' as a directory separator, where
+// NTM reads it as an escape; the Python server also reads an unqualified
+// literal ("main.go") at any depth, and an absolute pattern outside the
+// project as project-relative. The project-root prefix of an absolute path
+// is compared case-sensitively everywhere.
+//
 // Whether the reservation is still live is FileReservation.ActiveAt.
 func ReservationCoversPath(pattern, file, projectKey string) bool {
-	pattern = ReservationPathKey(pattern, projectKey)
-	file = ReservationPathKey(file, projectKey)
-	if pattern == "" || file == "" {
+	key, glob := reservationPattern(pattern, projectKey)
+	if key == "" {
 		return false
 	}
-	if pattern == "." {
-		return projectRelativeKey(file)
-	}
-	if file == "." {
-		return projectRelativeKey(pattern)
-	}
-	if file == pattern || strings.HasPrefix(file, pattern+"/") || strings.HasPrefix(pattern, file+"/") {
+	if reservationCoversKey(key, glob, ReservationPathKey(file, projectKey)) {
 		return true
 	}
-	if !strings.Contains(pattern, "/") {
-		// reservationpath applies a glob without '/' to basenames at any
-		// depth. A leading separator on both sides anchors it at the root.
-		return reservationpath.Matches("/"+pattern, "/"+file)
-	}
-	return reservationpath.Matches(pattern, file)
+	trimmed := strings.TrimSpace(file)
+	return trimmed != file && reservationCoversKey(key, glob, ReservationPathKey(trimmed, projectKey))
 }
 
-// projectRelativeKey reports whether a ReservationPathKey names a path inside
+// ReservationPatternsOverlap reports whether two reservation patterns of the
+// project projectKey may cover a common path, each read as
+// ReservationCoversPath reads a pattern: as a glob, and as the path its text
+// names literally. Invalid or too complex patterns overlap
+// (reservationpath.MayOverlap): false is evidence of disjointness.
+func ReservationPatternsOverlap(a, b, projectKey string) bool {
+	keyA, globA := reservationPattern(a, projectKey)
+	keyB, globB := reservationPattern(b, projectKey)
+	switch {
+	case keyA == "" || keyB == "":
+		return false
+	case keyA == ".":
+		return projectRelativeKey(keyB)
+	case keyB == ".":
+		return projectRelativeKey(keyA)
+	}
+	literalA, literalB := reservationpath.Escape(keyA), reservationpath.Escape(keyB)
+	return reservationpath.MayOverlap(globA, globB) || reservationpath.MayOverlap(literalA, literalB) ||
+		reservationpath.MayOverlap(globA, literalB) || reservationpath.MayOverlap(literalA, globB)
+}
+
+// reservationCoversKey is ReservationCoversPath for one spelling of the path,
+// a ReservationPathKey, against a pattern read by reservationPattern.
+func reservationCoversKey(key, glob, file string) bool {
+	switch {
+	case file == "":
+		return false
+	case key == ".":
+		return projectRelativeKey(file)
+	case file == ".":
+		return projectRelativeKey(key)
+	}
+	return reservationpath.Matches(glob, file) ||
+		// The path the pattern's text names, and its subtree.
+		reservationpath.Matches(reservationpath.Escape(key), file) ||
+		// A directory holding that path.
+		reservationpath.Matches(reservationpath.Escape(file), key)
+}
+
+// reservationPattern reads a reservation pattern as ReservationCoversPath
+// documents. key is its ReservationPatternKey. glob is the reservationpath
+// pattern for it: "./"-rooted when the pattern was written with a directory
+// part that key no longer shows ("./*.go", "/project/*.go"), so a glob
+// without '/' stays at the root.
+func reservationPattern(pattern, projectKey string) (key, glob string) {
+	written := strings.TrimSpace(pattern)
+	key = ReservationPathKey(written, projectKey)
+	glob = key
+	if key != "" && !strings.Contains(key, "/") && strings.Contains(strings.TrimRight(filepath.ToSlash(written), "/"), "/") {
+		glob = "./" + key
+	}
+	return key, glob
+}
+
+// projectRelativeKey reports whether a reservation key names a path inside
 // its project.
 func projectRelativeKey(key string) bool {
 	return !pathpkg.IsAbs(key) && key != ".." && !strings.HasPrefix(key, "../")
 }
 
-// ReservationPathKey is the spelling ReservationCoversPath compares: value
-// without surrounding whitespace, cleaned, and project-relative when it is
-// absolute inside projectKey ("." for the project root itself). Spellings of
-// one reservation pattern or path share one key.
-func ReservationPathKey(value, projectKey string) string {
-	value = strings.TrimSpace(value)
-	if value == "" {
+// ReservationPatternKey is the spelling a reservation pattern is compared
+// in: without surrounding whitespace (Agent Mail trims patterns when it
+// grants them), cleaned, and project-relative when it is absolute inside
+// projectKey ("." for the project root itself). Spellings of one pattern
+// share one key.
+func ReservationPatternKey(pattern, projectKey string) string {
+	return ReservationPathKey(strings.TrimSpace(pattern), projectKey)
+}
+
+// ReservationPathKey is the spelling a path is compared in: cleaned, and
+// project-relative when it is absolute inside projectKey ("." for the project
+// root itself). It is not trimmed: whitespace is part of a filename, so " "
+// and " /x" are relative paths.
+func ReservationPathKey(path, projectKey string) string {
+	if path == "" {
 		return ""
 	}
-	value = pathpkg.Clean(filepath.ToSlash(value))
+	value := pathpkg.Clean(filepath.ToSlash(path))
 	projectKey = strings.TrimSpace(projectKey)
 	if projectKey == "" || !pathpkg.IsAbs(value) {
 		return value

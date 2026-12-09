@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1754,7 +1755,7 @@ func TestCommitReadyTextShowsATruncatedInboxFetch(t *testing.T) {
 // resource://inbox/{agent} answers the newest messages (urgent_only, since_ts,
 // limit clamped to 1000) in any read state, with read_at but no
 // acknowledgement field.
-func pythonAgentMailInboxServer(t *testing.T, inbox []map[string]any) *httptest.Server {
+func pythonAgentMailInboxServer(t *testing.T, inbox []map[string]any, stall ...func(limit int) bool) *httptest.Server {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
@@ -1785,6 +1786,14 @@ func pythonAgentMailInboxServer(t *testing.T, inbox []map[string]any) *httptest.
 			q := u.Query()
 			limit, _ := strconv.Atoi(q.Get("limit"))
 			limit = min(max(limit, 1), 1000)
+			for _, stalls := range stall {
+				// The Python server enriches each message with git lookups;
+				// a large page outlasts the caller's deadline.
+				if stalls(limit) {
+					<-r.Context().Done()
+					return
+				}
+			}
 			since, _ := time.Parse(time.RFC3339, q.Get("since_ts"))
 			messages := []map[string]any{}
 			for _, msg := range inbox {
@@ -1898,6 +1907,132 @@ func TestCommitReadyMailOnServerWithoutReadStateFilters(t *testing.T) {
 	serverURL = pythonAgentMailInboxServer(t, inbox(commitReadyInboxLimit+10, 0)).URL
 	if report := collectCommitReadyReport(projectDir, agent, now, time.Hour); !report.SafeToCommit || commitReadyHasFindingCode(report.Findings, "inbox_truncated") {
 		t.Fatalf("an agent that read its 60 urgent messages must not be blocked: safe=%v findings %+v", report.SafeToCommit, report.Findings)
+	}
+}
+
+// commitReadyGitFixture is a committed git worktree with no reservations
+// listed, for commit-ready reports whose only inputs are the inbox.
+func commitReadyGitFixture(t *testing.T) string {
+	t.Helper()
+	requireQueueDryGateCommand(t, "git")
+	projectDir := t.TempDir()
+	failurePath := filepath.Join(t.TempDir(), "failure.txt")
+	mustWriteFile(t, filepath.Join(projectDir, "README.md"), []byte("# commit-ready\n"))
+	for _, args := range [][]string{
+		{"init", "-q"}, {"config", "user.email", "commit-ready@example.test"}, {"config", "user.name", "Commit Ready Test"},
+		{"add", "-A"}, {"commit", "-q", "-m", "commit-ready fixture"},
+	} {
+		runQueueDryGateCommand(t, projectDir, failurePath, "git", args...)
+	}
+	oldFetchReservations := queueDryFetchActiveReservations
+	t.Cleanup(func() { queueDryFetchActiveReservations = oldFetchReservations })
+	queueDryFetchActiveReservations = func(context.Context, *agentmail.Client, string, string, bool) ([]agentmail.FileReservation, error) {
+		return nil, nil
+	}
+	return projectDir
+}
+
+// The Python server's inbox resource reports read_at but no acknowledgement,
+// so every read ack-required urgent message counted as pending forever and
+// commit-ready blocked on mail already acknowledged: no action could clear
+// it. Its acknowledgement is reported as unavailable instead, in the
+// evidence and as a warning; unread ack-required urgent mail (which
+// acknowledging would have marked read) still blocks.
+func TestCommitReadyAckStateUnavailableOnPythonServer(t *testing.T) {
+	const agent = "TopazDeer"
+	now := time.Now().UTC()
+	projectDir := commitReadyGitFixture(t)
+	var serverURL string
+	oldNewClient := queueDryNewAgentMailClient
+	t.Cleanup(func() { queueDryNewAgentMailClient = oldNewClient })
+	queueDryNewAgentMailClient = func(string) *agentmail.Client {
+		return agentmail.NewClient(agentmail.WithBaseURL(serverURL + "/"))
+	}
+	inbox := func(read, unread int, created time.Time) []map[string]any {
+		msgs := make([]map[string]any, 0, read+unread)
+		for i := range read + unread {
+			msg := map[string]any{"id": i + 1, "subject": "please ack", "from": "QuietSpire", "importance": "urgent",
+				"ack_required": true, "created_ts": created.Add(-time.Duration(i) * time.Second).Format(time.RFC3339), "read_at": nil}
+			if i < read {
+				msg["read_at"] = created.Add(time.Minute).Format(time.RFC3339)
+			}
+			msgs = append(msgs, msg)
+		}
+		return msgs
+	}
+
+	// Three read (in fact acknowledged) ack-required messages, overdue and
+	// recent: no block, a warning naming the server.
+	for _, created := range []time.Time{now.Add(-2 * time.Hour), now.Add(-5 * time.Minute)} {
+		serverURL = pythonAgentMailInboxServer(t, inbox(3, 0, created)).URL
+		_, evidence := collectCommitReadyMail(projectDir, agent, now)
+		if !evidence.Available || !evidence.AckStateUnavailable || evidence.AckRequiredCount != 0 ||
+			evidence.UnresolvedUrgentCount != 0 || evidence.AckStateUnknownCount != 3 {
+			t.Fatalf("read ack-required mail created %s: evidence %+v, want ack state unavailable for 3 and none pending", now.Sub(created), evidence)
+		}
+		report := collectCommitReadyReport(projectDir, agent, now, time.Hour)
+		if !report.SafeToCommit || commitReadyHasFindingCode(report.Findings, "urgent_unacked_mail") ||
+			!commitReadyHasFindingCode(report.Findings, "ack_state_unavailable") || !containsWarning(report.Warnings, "reports no acknowledgement state") {
+			t.Fatalf("read ack-required mail must warn, not block: safe=%v findings %+v warnings %v", report.SafeToCommit, report.Findings, report.Warnings)
+		}
+	}
+
+	// An unread ack-required message is pending: it still blocks.
+	serverURL = pythonAgentMailInboxServer(t, inbox(3, 1, now.Add(-2*time.Hour))).URL
+	_, evidence := collectCommitReadyMail(projectDir, agent, now)
+	if evidence.AckRequiredCount != 1 || evidence.UnresolvedUrgentCount != 1 || evidence.AckStateUnknownCount != 3 {
+		t.Fatalf("unread ack-required mail: evidence %+v, want it pending beside 3 of unknown state", evidence)
+	}
+	report := collectCommitReadyReport(projectDir, agent, now, time.Hour)
+	if report.SafeToCommit || !commitReadyHasFindingCode(report.Findings, "urgent_unacked_mail") {
+		t.Fatalf("unread ack-required urgent mail must still block: safe=%v findings %+v", report.SafeToCommit, report.Findings)
+	}
+
+	// queue-dry reads the same evidence: a warning and a gap, no pending acks.
+	serverURL = pythonAgentMailInboxServer(t, inbox(3, 0, now.Add(-2*time.Hour))).URL
+	dry := fixtureQueueDryDiagnostic(true)
+	dry.Evidence.Mail = CommitReadyMailEvidence{}
+	_, dry.Evidence.Mail = collectCommitReadyMail(projectDir, agent, now)
+	appendQueueDryGitMailWarnings(&dry)
+	gaps := queueDryQuiescenceGaps(dry.Evidence, agent, true)
+	if dry.Evidence.Mail.AckRequiredCount != 0 || !containsWarning(dry.Warnings, "ack_state_unavailable: agent=TopazDeer ack_state_unknown=3") ||
+		!containsWarning(gaps, "reports no acknowledgement state") {
+		t.Fatalf("queue-dry: pending=%d warnings %v gaps %v, want the unknown acknowledgements reported, not counted", dry.Evidence.Mail.AckRequiredCount, dry.Warnings, gaps)
+	}
+}
+
+// S2-F4: the Python server enriches each inbox message with git lookups, so
+// the 1000-message read-state scan outlasted the 2s per-fetch budget, and
+// commit-ready reported the inbox as unverifiable. The scan's deadline now
+// leaves what was read, a truncation that names the cause.
+func TestCommitReadyScanDeadlineIsATruncationNotAnOutage(t *testing.T) {
+	const agent = "TopazDeer"
+	now := time.Now().UTC()
+	msgs := make([]map[string]any, 0, commitReadyInboxLimit+12)
+	for i := range commitReadyInboxLimit + 12 {
+		msg := map[string]any{"id": i + 1, "subject": "status", "from": "QuietSpire", "importance": "urgent",
+			"ack_required": false, "created_ts": now.Add(-2*time.Hour - time.Duration(i)*time.Second).Format(time.RFC3339), "read_at": nil}
+		if i < commitReadyInboxLimit-1 {
+			msg["read_at"] = now.Format(time.RFC3339)
+		}
+		msgs = append(msgs, msg)
+	}
+	server := pythonAgentMailInboxServer(t, msgs, func(limit int) bool { return limit == agentmail.InboxScanLimit })
+	oldNewClient := queueDryNewAgentMailClient
+	t.Cleanup(func() { queueDryNewAgentMailClient = oldNewClient })
+	queueDryNewAgentMailClient = func(string) *agentmail.Client {
+		return agentmail.NewClient(agentmail.WithBaseURL(server.URL + "/"))
+	}
+	_, evidence := collectCommitReadyMail("/repo", agent, now)
+	if !evidence.Available || evidence.Error != "" {
+		t.Fatalf("evidence %+v: a scan cut short by its deadline is not an inbox outage", evidence)
+	}
+	if !evidence.Truncated || !slices.Contains(evidence.ReadStateScanTimedOut, commitReadyFetchUnread) ||
+		evidence.UnresolvedUrgentCount != 1 || !containsWarning(evidence.Diagnostics, "did not finish within") {
+		t.Fatalf("evidence %+v, want the unread fetch truncated by its scan's deadline with the 1 unread of its first page", evidence)
+	}
+	if action := commitReadyTruncationAction(evidence, commitReadyFetchUnread, agent); !strings.Contains(action, "reading mail does not shorten that scan") {
+		t.Fatalf("action %q must say what can clear the truncation", action)
 	}
 }
 

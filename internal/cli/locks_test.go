@@ -168,7 +168,10 @@ func TestLocksCheckPathMatches_ExactAndPrefixAndGlobs(t *testing.T) {
 		{"prefix_recursive_suffix", "internal/cli/locks.go", "**/*.go", true},
 		// Single-char wildcards
 		{"single_segment_glob", "auth.rs", "*.rs", true},
-		{"single_segment_glob_no_slash_crossing", "src/auth.rs", "*.rs", false},
+		// bd-m85oy: an unqualified glob names basenames at any depth (the
+		// Python server's reading), so it reaches src/auth.rs; a qualified
+		// one still stays in its directory (below).
+		{"single_segment_glob_any_depth", "src/auth.rs", "*.rs", true},
 		{"single_segment_subdir_glob", "src/auth.rs", "src/*.rs", true},
 		{"single_segment_subdir_glob_no_deep_crossing", "src/auth/handler.rs", "src/*.rs", false},
 		// Empty pattern shouldn't match anything
@@ -272,7 +275,7 @@ func TestLocksComparableReservationPath_ProjectRelativeMatching(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			gotPath := agentmail.ReservationPathKey(tc.path, projectKey)
-			gotPattern := agentmail.ReservationPathKey(tc.pattern, projectKey)
+			gotPattern := agentmail.ReservationPatternKey(tc.pattern, projectKey)
 			if gotPath != tc.wantPath {
 				t.Fatalf("comparable path = %q, want %q", gotPath, tc.wantPath)
 			}
@@ -306,7 +309,9 @@ func TestSelectLocksCheckHolderAgreesWithTheGuard(t *testing.T) {
 		{"dot-slash glob", "./internal/cli/*.go", "internal/cli/locks.go", agentmail.FlexTime{Time: now.Add(time.Hour)}, true},
 		{"project root", project, "internal/cli/locks.go", agentmail.FlexTime{Time: now.Add(time.Hour)}, true},
 		{"whitespace-padded reservation", " internal/cli/locks.go ", "internal/cli/locks.go", agentmail.FlexTime{Time: now.Add(time.Hour)}, true},
-		{"unqualified glob below the root", "*.go", "internal/cli/locks.go", agentmail.FlexTime{Time: now.Add(time.Hour)}, false},
+		// bd-m85oy: as the Python server's guard reads it, at any depth.
+		{"unqualified glob below the root", "*.go", "internal/cli/locks.go", agentmail.FlexTime{Time: now.Add(time.Hour)}, true},
+		{"dot-slash glob below the root", "./*.go", "internal/cli/locks.go", agentmail.FlexTime{Time: now.Add(time.Hour)}, false},
 	} {
 		reservations := []agentmail.FileReservation{{ID: 3, PathPattern: tc.pattern, AgentName: "OtherAgent", Exclusive: true, ExpiresTS: tc.expires}}
 		if locked := selectLocksCheckHolder(reservations, "BlueLake", tc.path, project, now) != nil; locked != tc.want {
@@ -483,6 +488,39 @@ func TestLocksCheckResult_HeldStatePopulatesHolder(t *testing.T) {
 	}
 	if !strings.Contains(out, "\"reservation_id\": 42") {
 		t.Fatalf("held state must serialize reservation_id; got:\n%s", out)
+	}
+}
+
+// S2-F6: a reservation listed with no expiry holds its path (ActiveAt), but
+// `ntm locks check` reported it as expiring at 0001-01-01T00:00:00Z in both
+// the JSON envelope and the terminal line. The JSON omits expires_at and the
+// text says "no expiry"; a dated reservation keeps its expiry.
+func TestLocksCheckHolderWithNoExpiry(t *testing.T) {
+	t.Parallel()
+	expires := time.Date(2026, 5, 12, 13, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name     string
+		expires  agentmail.FlexTime
+		wantJSON string
+		wantText string
+	}{
+		{"no expiry", agentmail.FlexTime{}, "", "no expiry"},
+		{"dated", agentmail.FlexTime{Time: expires}, `"expires_at": "2026-05-12T13:00:00Z"`, "2026-05-12T13:00:00Z"},
+	} {
+		reservation := agentmail.FileReservation{ID: 42, AgentName: "agent-alpha", PathPattern: "src/**", Exclusive: true, ExpiresTS: tc.expires}
+		result := LocksCheckResult{Success: true, Path: "src/auth.rs", State: "blocked", Holder: newLocksCheckHolder(&reservation)}
+		raw, err := jsonMarshalIndent(result)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := string(raw)
+		if strings.Contains(out, "0001-01-01") || (tc.wantJSON == "") == strings.Contains(out, "expires_at") ||
+			(tc.wantJSON != "" && !strings.Contains(out, tc.wantJSON)) || !strings.Contains(out, `"reservation_id": 42`) {
+			t.Fatalf("%s: envelope:\n%s\nwant expires_at %q", tc.name, out, tc.wantJSON)
+		}
+		if got := result.Holder.expiryText(); got != tc.wantText {
+			t.Fatalf("%s: terminal expiry = %q, want %q", tc.name, got, tc.wantText)
+		}
 	}
 }
 

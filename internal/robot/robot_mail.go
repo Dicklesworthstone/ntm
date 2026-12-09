@@ -10,7 +10,6 @@ import (
 
 	"github.com/Dicklesworthstone/ntm/internal/agentmail"
 	"github.com/Dicklesworthstone/ntm/internal/config"
-	"github.com/Dicklesworthstone/ntm/internal/reservationpath"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 	"github.com/Dicklesworthstone/ntm/internal/util"
 )
@@ -201,7 +200,7 @@ func GetMail(opts MailOptions) (*MailOutput, error) {
 	reservations, err := client.ListReservations(ctx, projectKey, "", true)
 	if err == nil {
 		output.FileReservations = summarizeReservations(reservations)
-		output.Conflicts = detectReservationConflicts(reservations)
+		output.Conflicts = detectReservationConflicts(reservations, projectKey, time.Now())
 	} else {
 		output.Warnings = append(output.Warnings, fmt.Sprintf("list_reservations failed: %v", err))
 	}
@@ -549,7 +548,11 @@ func summarizeReservations(reservations []agentmail.FileReservation) []AgentMail
 	return out
 }
 
-func detectReservationConflicts(reservations []agentmail.FileReservation) []AgentMailConflict {
+// detectReservationConflicts groups the reservations of the project
+// projectKey that are active at now and contend, with the liveness
+// (FileReservation.ActiveAt) and overlap (agentmail.ReservationsConflict)
+// rules every reservation surface shares.
+func detectReservationConflicts(reservations []agentmail.FileReservation, projectKey string, now time.Time) []AgentMailConflict {
 	type conflictState struct {
 		holders map[string]bool
 	}
@@ -558,13 +561,10 @@ func detectReservationConflicts(reservations []agentmail.FileReservation) []Agen
 		for j := i + 1; j < len(reservations); j++ {
 			a := reservations[i]
 			b := reservations[j]
-			if a.AgentName == b.AgentName {
+			if !a.ActiveAt(now) || !b.ActiveAt(now) {
 				continue
 			}
-			if !a.Exclusive && !b.Exclusive {
-				continue
-			}
-			if !reservationPatternsConflict(a.PathPattern, b.PathPattern) {
+			if !agentmail.ReservationsConflict(a, b, projectKey) {
 				continue
 			}
 
@@ -593,21 +593,6 @@ func detectReservationConflicts(reservations []agentmail.FileReservation) []Agen
 	}
 	sort.SliceStable(conflicts, func(i, j int) bool { return conflicts[i].Pattern < conflicts[j].Pattern })
 	return conflicts
-}
-
-func reservationPatternsConflict(a, b string) bool {
-	a = strings.TrimSpace(a)
-	b = strings.TrimSpace(b)
-	if a == "" || b == "" {
-		return false
-	}
-	if a == b {
-		return true
-	}
-	// Matching one glob against the other's literal spelling misses
-	// intersections such as src/*/main.go and src/service/*.go. Compare their
-	// path languages, as the coordinator does.
-	return reservationpath.MayOverlap(a, b)
 }
 
 func normalizeConflictPattern(a, b string) string {

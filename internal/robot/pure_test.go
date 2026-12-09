@@ -1,13 +1,50 @@
 package robot
 
 import (
+	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/Dicklesworthstone/ntm/internal/agentmail"
 	"github.com/Dicklesworthstone/ntm/internal/ensemble"
 	"github.com/Dicklesworthstone/ntm/internal/integrations/pt"
+	"github.com/Dicklesworthstone/ntm/internal/robot/adapters"
 )
+
+// S2-F5: the mail sweep marked an unread count it could not complete as a
+// lower bound, but --robot-status and the snapshot summary printed the count
+// alone. The flag now reaches the serialized summary wherever the count's
+// source carries it.
+func TestStatusMailUnreadLowerBoundIsSerialized(t *testing.T) {
+	now := time.Date(2026, 3, 22, 4, 0, 0, 0, time.UTC)
+	section := adapters.NormalizeCoordination(adapters.CoordinationInputs{
+		InboxByAgent: map[string][]agentmail.InboxMessage{
+			"BlueLake": {{ID: 1, Importance: "urgent", CreatedTS: agentmail.FlexTime{Time: now}}},
+		},
+		UnreadLowerBound: map[string]bool{"BlueLake": true},
+		MailComplete:     true,
+		Now:              now,
+	})
+	var summary StatusSummary
+	statusApplyMailSummary(&summary, section.Mail)
+	raw, err := json.Marshal(summary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.MailUnread != 1 || !strings.Contains(string(raw), `"mail_unread_lower_bound":true`) {
+		t.Fatalf("status summary %s, want mail_unread 1 marked a lower bound", raw)
+	}
+
+	// The snapshot's own inbox read counts the newest messages of each
+	// inbox: an incomplete read is a lower bound too.
+	for _, complete := range []bool{true, false} {
+		got := buildSnapshotSummary(&SnapshotOutput{AgentMail: &SnapshotAgentMail{Available: true, TotalUnread: 25, Complete: complete}})
+		if got.MailUnread != 25 || got.MailUnreadLowerBound == complete {
+			t.Fatalf("snapshot summary of a complete=%v read: %+v, want the lower bound set exactly when incomplete", complete, got)
+		}
+	}
+}
 
 func TestParseJFPIDs(t *testing.T) {
 	tests := []struct {
@@ -269,10 +306,44 @@ func TestDetectReservationConflicts(t *testing.T) {
 			},
 			wantCount: 0,
 		},
+		// bd-m85oy: robot-mail shares agentmail's overlap and liveness rules
+		// with the guard, the coordinator and the work section.
+		{
+			name: "an absolute spelling inside the project contends with its relative one",
+			reservations: []agentmail.FileReservation{
+				{PathPattern: "/work/repo/src/a.go", AgentName: "Alpha", Exclusive: true},
+				{PathPattern: "src/a.go", AgentName: "Beta", Exclusive: true},
+			},
+			wantCount: 1,
+		},
+		{
+			name: "a dot-slash spelling contends with its relative one",
+			reservations: []agentmail.FileReservation{
+				{PathPattern: "./src/*.go", AgentName: "Alpha", Exclusive: true},
+				{PathPattern: "src/a.go", AgentName: "Beta", Exclusive: true},
+			},
+			wantCount: 1,
+		},
+		{
+			name: "an expired reservation contends with nothing",
+			reservations: []agentmail.FileReservation{
+				{PathPattern: "src/a.go", AgentName: "Alpha", Exclusive: true, ExpiresTS: agentmail.FlexTime{Time: time.Now().Add(-time.Minute)}},
+				{PathPattern: "src/a.go", AgentName: "Beta", Exclusive: true},
+			},
+			wantCount: 0,
+		},
+		{
+			name: "brace alternation",
+			reservations: []agentmail.FileReservation{
+				{PathPattern: "src/{a,b}.go", AgentName: "Alpha", Exclusive: true},
+				{PathPattern: "src/b.go", AgentName: "Beta", Exclusive: true},
+			},
+			wantCount: 1,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := detectReservationConflicts(tt.reservations)
+			got := detectReservationConflicts(tt.reservations, "/work/repo", time.Now())
 			if len(got) != tt.wantCount {
 				t.Fatalf("detectReservationConflicts: got %d conflicts, want %d; conflicts=%+v", len(got), tt.wantCount, got)
 			}
@@ -286,7 +357,7 @@ func TestDetectReservationConflicts_HoldersSorted(t *testing.T) {
 		{PathPattern: "*.go", AgentName: "Alpha", Exclusive: false},
 		{PathPattern: "*.go", AgentName: "Mike", Exclusive: false},
 	}
-	got := detectReservationConflicts(reservations)
+	got := detectReservationConflicts(reservations, "", time.Now())
 	if len(got) != 1 {
 		t.Fatalf("expected 1 conflict, got %d", len(got))
 	}

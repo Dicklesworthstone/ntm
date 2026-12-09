@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -791,6 +792,29 @@ func TestSummarizeRouteReservations(t *testing.T) {
 	}
 	if !reflect.DeepEqual(summary.Patterns, []string{"internal/robot/*.go"}) {
 		t.Fatalf("summary.Patterns = %v, want [internal/robot/*.go]", summary.Patterns)
+	}
+}
+
+// S2-F3: the summary counted a reservation with no expiry as expired, while
+// the routing cache it summarizes (and the warning it accompanies) holds it
+// active, so --robot-route warned about a holder its summary left out.
+func TestSummarizeRouteReservationsAgreesWithTheCacheOnNoExpiry(t *testing.T) {
+	t.Parallel()
+	cfg := DefaultRoutingConfig()
+	cfg.AgentMail.Enabled = true
+	scorer := NewAgentScorer(cfg)
+	cache := NewReservationCache(nil, "/test", 30*time.Second)
+	cache.reservations = []agentmail.FileReservation{
+		{ID: 1, AgentName: "GreenCastle", PathPattern: "internal/robot/routing.go", Exclusive: true}, // no expiry
+	}
+	scorer.SetReservationCache(cache)
+	warning := scorer.CheckReservationWarning("Fix internal/robot/routing.go", "%9")
+	if warning == nil || !slices.Contains(warning.Holders, "GreenCastle") {
+		t.Fatalf("routing warning = %+v, want GreenCastle holding the named file", warning)
+	}
+	summary := summarizeRouteReservations(cache)
+	if summary == nil || summary.Active != 1 || !reflect.DeepEqual(summary.Holders, []string{"GreenCastle"}) {
+		t.Fatalf("summary = %+v, want the no-expiry reservation active, as the warning holds it", summary)
 	}
 }
 

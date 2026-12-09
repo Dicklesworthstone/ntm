@@ -1038,9 +1038,20 @@ type CommitReadyReservationEvidence struct {
 // inbox resource) answers the unread and ack_overdue fetches with its newest
 // urgent mail in any state. NTM then filters it itself
 // (ReadStateFilteredLocally), reading up to agentmail.InboxScanLimit messages:
-// a fetch is truncated only when those hold a full page of matches, or when
-// the scan reached that cap with older mail unread. ReadStateScanCapped names
-// the fetches cut short for the second reason, the server's missing filters.
+// a fetch is truncated only when those hold a full page of matches, when the
+// scan reached that cap with older mail unread (ReadStateScanCapped), or when
+// the scan did not finish within the fetch's time budget
+// (ReadStateScanTimedOut): the matches among the first page are kept, and
+// the evidence names the server's missing filters as the cause.
+//
+// A server that reports no acknowledgement state (the Python server's inbox
+// resource; AckStateUnavailable) cannot show that a read ack-required message
+// was acknowledged. Such messages are not counted as pending
+// acknowledgements: counting them blocked commit-ready and queue-dry on mail
+// already acknowledged, and no acknowledgement could ever clear the block.
+// AckStateUnknownCount counts them, and a warning names the server as the
+// reason. Acknowledging marks a message read on that server, so unread
+// ack-required urgent mail still counts, and blocks, as before.
 type CommitReadyMailEvidence struct {
 	Available                bool                        `json:"available"`
 	Agent                    string                      `json:"agent,omitempty"`
@@ -1049,9 +1060,12 @@ type CommitReadyMailEvidence struct {
 	TruncatedFetches         []string                    `json:"truncated_fetches,omitempty"`
 	ReadStateFilteredLocally bool                        `json:"read_state_filtered_locally,omitempty"`
 	ReadStateScanCapped      []string                    `json:"read_state_scan_capped,omitempty"`
+	ReadStateScanTimedOut    []string                    `json:"read_state_scan_timed_out,omitempty"`
 	UrgentCount              int                         `json:"urgent_count"`
 	AckRequiredCount         int                         `json:"ack_required_count"`
 	UnresolvedUrgentCount    int                         `json:"unresolved_urgent_count"`
+	AckStateUnavailable      bool                        `json:"ack_state_unavailable,omitempty"`
+	AckStateUnknownCount     int                         `json:"ack_state_unknown_count,omitempty"`
 	Error                    string                      `json:"error,omitempty"`
 	HealthReachable          bool                        `json:"health_reachable,omitempty"`
 	HealthStatus             string                      `json:"health_status,omitempty"`
@@ -1066,6 +1080,19 @@ type CommitReadyMailEvidence struct {
 // the Agent Mail server cannot filter by read state (ReadStateScanCapped).
 func (m CommitReadyMailEvidence) readStateScanCapped(fetch string) bool {
 	return slices.Contains(m.ReadStateScanCapped, fetch)
+}
+
+// readStateScanTimedOut reports whether the named fetch's local read-state
+// scan did not finish within its time budget (ReadStateScanTimedOut).
+func (m CommitReadyMailEvidence) readStateScanTimedOut(fetch string) bool {
+	return slices.Contains(m.ReadStateScanTimedOut, fetch)
+}
+
+// ackStateUnavailableSummary says why AckStateUnknownCount messages are not
+// counted as pending acknowledgements.
+func (m CommitReadyMailEvidence) ackStateUnavailableSummary() string {
+	return fmt.Sprintf("the Agent Mail server reports no acknowledgement state (the Python server's inbox resource), so %d read ack-required urgent message(s) of %s were not counted as pending acknowledgements; unread ones still are",
+		m.AckStateUnknownCount, m.Agent)
 }
 
 const (
@@ -1211,8 +1238,11 @@ func collectCommitReadyReport(dir string, agentName string, now time.Time, syncL
 			actions = append(actions, commitReadyTruncationAction(mailEvidence, fetch, agentName))
 		}
 		summary := "urgent mail past the inbox fetch limit was not read; unacknowledged urgent mail cannot be ruled out"
-		if len(mailEvidence.ReadStateScanCapped) > 0 {
+		switch {
+		case len(mailEvidence.ReadStateScanCapped) > 0:
 			summary = fmt.Sprintf("the Agent Mail server has no read-state filters, so urgent mail older than its newest %d urgent messages was not read; unacknowledged urgent mail cannot be ruled out", agentmail.InboxScanLimit)
+		case len(mailEvidence.ReadStateScanTimedOut) > 0:
+			summary = fmt.Sprintf("the Agent Mail server has no read-state filters, and NTM's scan of its newest %d urgent messages did not finish in time; unacknowledged urgent mail cannot be ruled out", agentmail.InboxScanLimit)
 		}
 		appendCommitReadyFinding(&report, commitlint.Finding{
 			Code:        "inbox_truncated",
@@ -1220,6 +1250,15 @@ func collectCommitReadyReport(dir string, agentName string, now time.Time, syncL
 			Summary:     summary,
 			Remediation: strings.Join(actions, "; ") + ", then rerun ntm work commit-ready",
 			Evidence:    mailEvidence.Diagnostics,
+		})
+	}
+	if mailEvidence.AckStateUnknownCount > 0 {
+		// A warning, not a block: no acknowledgement would ever clear it.
+		appendCommitReadyFinding(&report, commitlint.Finding{
+			Code:        "ack_state_unavailable",
+			Severity:    commitlint.SeverityWarning,
+			Summary:     mailEvidence.ackStateUnavailableSummary(),
+			Remediation: "acknowledge ack-required urgent mail in Agent Mail as usual; NTM can verify acknowledgements only on an Agent Mail server that reports them (the Rust server)",
 		})
 	}
 	return report
@@ -1322,7 +1361,9 @@ func collectCommitReadyReservations(projectDir string, needed bool) ([]commitlin
 // filters the client applies them itself (agentmail FetchInboxPage), and
 // each message's own state still decides. A fetch is truncated when its page
 // is full, or when that local filtering reached the scan cap with older mail
-// unread: the evidence names the server's missing filters as the cause.
+// unread or ran out of time: the evidence names the server's missing filters
+// as the cause. Against a server that reports no acknowledgement state, read
+// ack-required mail is not counted as pending (CommitReadyMailEvidence).
 func collectCommitReadyMail(projectDir string, agentName string, now time.Time) ([]commitlint.InboxView, CommitReadyMailEvidence) {
 	evidence := CommitReadyMailEvidence{
 		Agent: agentName,
@@ -1354,6 +1395,12 @@ func collectCommitReadyMail(projectDir string, agentName string, now time.Time) 
 
 	var messages []agentmail.InboxMessage
 	seen := make(map[int]bool)
+	// Messages whose acknowledgement the server cannot report (see
+	// CommitReadyMailEvidence) are never counted as pending
+	// acknowledgements: ackUnknown holds their IDs, including those the
+	// overdue filter set aside, and unknownAck flags each of messages.
+	ackUnknown := make(map[int]bool)
+	var unknownAck []bool
 	for _, fetch := range fetches {
 		ctx, cancel := context.WithTimeout(context.Background(), queueDryReservationTimeout)
 		page, err := commitReadyFetchInbox(ctx, client, fetch.opts)
@@ -1368,19 +1415,31 @@ func collectCommitReadyMail(projectDir string, agentName string, now time.Time) 
 			return nil, evidence
 		}
 		evidence.ReadStateFilteredLocally = evidence.ReadStateFilteredLocally || page.LocallyFiltered
+		evidence.AckStateUnavailable = evidence.AckStateUnavailable || page.AckStateUnavailable
+		for _, id := range page.AckStateUnknownIDs {
+			ackUnknown[id] = true
+		}
 		if page.Truncated {
 			if page.ScanCapReached {
 				evidence.ReadStateScanCapped = append(evidence.ReadStateScanCapped, fetch.name)
+			}
+			if page.ScanTimedOut {
+				evidence.ReadStateScanTimedOut = append(evidence.ReadStateScanTimedOut, fetch.name)
 			}
 			evidence.TruncatedFetches = append(evidence.TruncatedFetches, fetch.name)
 			evidence.Diagnostics = append(evidence.Diagnostics, commitReadyTruncationDiagnostic(evidence, fetch.name))
 		}
 		for _, msg := range page.Messages {
+			unknown := page.AckStateUnknown(msg)
+			if unknown {
+				ackUnknown[msg.ID] = true
+			}
 			if msg.ID != 0 && seen[msg.ID] {
 				continue
 			}
 			seen[msg.ID] = true
 			messages = append(messages, msg)
+			unknownAck = append(unknownAck, unknown)
 		}
 	}
 
@@ -1388,12 +1447,21 @@ func collectCommitReadyMail(projectDir string, agentName string, now time.Time) 
 	evidence.Coordination = agentMailCoordinationAvailable()
 	evidence.CheckedCount = len(messages)
 	evidence.Truncated = len(evidence.TruncatedFetches) > 0
+	evidence.AckStateUnknownCount = len(ackUnknown)
+	if evidence.AckStateUnknownCount > 0 {
+		evidence.Diagnostics = append(evidence.Diagnostics, evidence.ackStateUnavailableSummary())
+	}
 	views := make([]commitlint.InboxView, 0, len(messages))
-	for _, msg := range messages {
+	for i, msg := range messages {
 		importance := strings.ToLower(strings.TrimSpace(msg.Importance))
 		urgent := importance == "urgent" || importance == "high"
 		if urgent {
 			evidence.UrgentCount++
+		}
+		if unknownAck[i] {
+			// Read, ack required, acknowledgement not reported: neither a
+			// pending acknowledgement nor unread, so nothing to block on.
+			continue
 		}
 		if msg.PendingAck() {
 			evidence.AckRequiredCount++
@@ -1427,13 +1495,17 @@ func collectCommitReadyMail(projectDir string, agentName string, now time.Time) 
 // commitReadyTruncationDiagnostic says what a full page of the named fetch
 // left unread.
 func commitReadyTruncationDiagnostic(mail CommitReadyMailEvidence, fetch string) string {
+	kind := "unread"
+	if fetch == commitReadyFetchAckOverdue {
+		kind = "overdue unacknowledged"
+	}
 	if mail.readStateScanCapped(fetch) {
-		kind := "unread"
-		if fetch == commitReadyFetchAckOverdue {
-			kind = "overdue unacknowledged"
-		}
 		return fmt.Sprintf("the Agent Mail server has no read-state filters, so the %s fetch filtered the newest %d urgent messages itself; %s urgent mail older than them was not read",
 			fetch, agentmail.InboxScanLimit, kind)
+	}
+	if mail.readStateScanTimedOut(fetch) {
+		return fmt.Sprintf("the Agent Mail server has no read-state filters, and the %s fetch's scan of its newest %d urgent messages did not finish within %s; only the newest %d were filtered, and %s urgent mail older than them was not read",
+			fetch, agentmail.InboxScanLimit, queueDryReservationTimeout, commitReadyInboxLimit, kind)
 	}
 	switch fetch {
 	case commitReadyFetchUnread:
@@ -1456,6 +1528,10 @@ func commitReadyTruncationAction(mail CommitReadyMailEvidence, fetch, agent stri
 	if mail.readStateScanCapped(fetch) {
 		return fmt.Sprintf("the Agent Mail server has no read-state filters and NTM reads only the newest %d urgent messages: read and acknowledge %s's older urgent mail in Agent Mail directly, or use an Agent Mail server with unread_only and ack_overdue_only (the Rust server)",
 			agentmail.InboxScanLimit, agent)
+	}
+	if mail.readStateScanTimedOut(fetch) {
+		return fmt.Sprintf("the Agent Mail server has no read-state filters and could not return %s's newest %d urgent messages within %s (reading mail does not shorten that scan): use an Agent Mail server with unread_only and ack_overdue_only (the Rust server), or check %s's urgent mail in Agent Mail directly",
+			agent, agentmail.InboxScanLimit, queueDryReservationTimeout, agent)
 	}
 	switch fetch {
 	case commitReadyFetchUnread:
@@ -2076,9 +2152,12 @@ func queueDryUnmeasuredQuiescence(evidence QueueDryEvidence) (assurance.Quiescen
 			actions = append(actions, "restore Agent Mail inbox access for "+agent)
 		} else {
 			markers = append(markers, "mail_truncated")
-			if len(evidence.Mail.ReadStateScanCapped) > 0 {
+			switch {
+			case len(evidence.Mail.ReadStateScanCapped) > 0:
 				unread = append(unread, fmt.Sprintf("urgent mail older than the newest %d for %s (the Agent Mail server has no read-state filters)", agentmail.InboxScanLimit, agent))
-			} else {
+			case len(evidence.Mail.ReadStateScanTimedOut) > 0:
+				unread = append(unread, fmt.Sprintf("urgent mail older than the newest %d for %s (the Agent Mail server has no read-state filters, and its %d-message scan did not finish in time)", commitReadyInboxLimit, agent, agentmail.InboxScanLimit))
+			default:
 				unread = append(unread, fmt.Sprintf("urgent mail past the %d-message fetch limit for %s", commitReadyInboxLimit, agent))
 			}
 			for _, fetch := range evidence.Mail.TruncatedFetches {
@@ -2172,6 +2251,9 @@ func queueDryQuiescenceGaps(evidence QueueDryEvidence, agentName string, ownedMe
 		gaps = append(gaps, "pending_ack: only urgent and high-importance mail is fetched; normal-importance ack-required mail is not counted")
 		for _, fetch := range evidence.Mail.TruncatedFetches {
 			gaps = append(gaps, "urgent_mail, pending_ack: "+commitReadyTruncationDiagnostic(evidence.Mail, fetch))
+		}
+		if evidence.Mail.AckStateUnknownCount > 0 {
+			gaps = append(gaps, "pending_ack: "+evidence.Mail.ackStateUnavailableSummary())
 		}
 	} else {
 		gaps = append(gaps, "urgent_mail, pending_ack: Agent Mail inbox unavailable: "+evidence.Mail.Error)
@@ -2421,10 +2503,18 @@ func appendQueueDryGitMailWarnings(report *QueueDryResponse) {
 		report.Warnings = append(report.Warnings, fmt.Sprintf(
 			"mail_truncated: agent=%s full_fetches=%s read_state_scan_capped=%s; the Agent Mail server has no read-state filters, so urgent mail older than its newest %d was not read",
 			mail.Agent, strings.Join(mail.TruncatedFetches, ","), strings.Join(mail.ReadStateScanCapped, ","), agentmail.InboxScanLimit))
+	case mail.Truncated && len(mail.ReadStateScanTimedOut) > 0:
+		report.Warnings = append(report.Warnings, fmt.Sprintf(
+			"mail_truncated: agent=%s full_fetches=%s read_state_scan_timed_out=%s; the Agent Mail server has no read-state filters, and its %d-message scan did not finish within %s, so urgent mail older than the newest %d was not read",
+			mail.Agent, strings.Join(mail.TruncatedFetches, ","), strings.Join(mail.ReadStateScanTimedOut, ","), agentmail.InboxScanLimit, queueDryReservationTimeout, commitReadyInboxLimit))
 	case mail.Truncated:
 		report.Warnings = append(report.Warnings, fmt.Sprintf(
 			"mail_truncated: agent=%s full_fetches=%s; urgent mail past the %d-message limit was not read",
 			mail.Agent, strings.Join(mail.TruncatedFetches, ","), commitReadyInboxLimit))
+	}
+	if mail.Available && mail.AckStateUnknownCount > 0 {
+		report.Warnings = append(report.Warnings, fmt.Sprintf("ack_state_unavailable: agent=%s ack_state_unknown=%d; %s",
+			mail.Agent, mail.AckStateUnknownCount, mail.ackStateUnavailableSummary()))
 	}
 }
 
@@ -2587,6 +2677,9 @@ func renderCommitReady(report CommitReadyResponse) error {
 		fmt.Printf("  Agent Mail: checked=%d urgent=%d ack_required=%d\n", report.Evidence.Mail.CheckedCount, report.Evidence.Mail.UrgentCount, report.Evidence.Mail.AckRequiredCount)
 		for _, fetch := range report.Evidence.Mail.TruncatedFetches {
 			fmt.Printf("    %s\n", warnStyle.Render("inbox_truncated: "+commitReadyTruncationDiagnostic(report.Evidence.Mail, fetch)+"; the counts are lower bounds"))
+		}
+		if report.Evidence.Mail.AckStateUnknownCount > 0 {
+			fmt.Printf("    %s\n", warnStyle.Render("ack_state_unavailable: "+report.Evidence.Mail.ackStateUnavailableSummary()))
 		}
 	} else if report.Evidence.Mail.Error != "" {
 		fmt.Printf("  Agent Mail: %s\n", warnStyle.Render(report.Evidence.Mail.Error))

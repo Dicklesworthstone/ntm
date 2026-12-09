@@ -206,7 +206,10 @@ func TestBugsReservationHolderGlobMatching(t *testing.T) {
 		{"directory prefix", "internal/state/store.go", "RedFox"},
 		{"shared fallback", "internal/shared/util.go", "SharedOnly"},
 		{"single star stays in segment", "README.md", "TopGlob"},
-		{"single star does not span dirs", "sub/README.md", ""},
+		// bd-m85oy: a glob without '/' names basenames at any depth, as the
+		// Python Agent Mail server's guard blocks them; NTM covers what
+		// either server covers.
+		{"unqualified glob reaches nested basenames", "sub/README.md", "TopGlob"},
 		{"expired reservation ignored", "expired/x.go", ""},
 		{"no match", "cmd/main.go", ""},
 		{"absolute path under project", "/work/proj/internal/cli/x.go", "GreenLake"},

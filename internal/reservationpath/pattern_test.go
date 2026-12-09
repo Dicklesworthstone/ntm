@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math/rand"
 	"path"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -48,7 +49,7 @@ func TestMayOverlap(t *testing.T) {
 		{"src", "src-extra/main.go", false},
 		{"src", "other", false},
 		{"src/file.go", "src/file.go", true},
-		{"Src/*.go", "src/*.go", false},
+		{"Src/*.go", "src/*.go", foldCase}, // Case-insensitive on macOS and Windows only.
 		{`src/\*.go`, "src/?.go", true},
 		{`src/\*.go`, "src/a.go", false},
 		{`src/[\]\-].go`, `src/\].go`, true},
@@ -203,7 +204,9 @@ func TestMatchesAgreesWithPathMatchForQualifiedGlobs(t *testing.T) {
 		if err != nil {
 			t.Fatalf("invalid generated pattern %q: %v", pattern, err)
 		}
-		if got := Matches(pattern, name); got != want {
+		// path.Match is case-sensitive: compare without the macOS and
+		// Windows case folding.
+		if got := matches(pattern, name, false); got != want {
 			t.Fatalf("Matches(%q, %q) = %v, path.Match = %v", pattern, name, got, want)
 		}
 	}
@@ -246,7 +249,8 @@ func TestIntersectionAgainstExhaustiveFilenameOracle(t *testing.T) {
 					break
 				}
 			}
-			if got := MayOverlap(a, b); got != want {
+			// The oracle, path.Match, is case-sensitive.
+			if got := overlap(a, b, false); got != want {
 				t.Fatalf("intersection(%q, %q) = %v, exhaustive oracle = %v", a, b, got, want)
 			}
 		}
@@ -279,4 +283,138 @@ func TestConcurrentPatternComparisons(t *testing.T) {
 		}(n)
 	}
 	wg.Wait()
+}
+
+// The Rust Agent Mail server compiles reservation globs with {a,b}
+// alternation (globset); the Python server reads braces as filename
+// characters. A brace group reads as alternation, and an unbalanced brace
+// stays a filename character.
+func TestBraceAlternation(t *testing.T) {
+	for _, tc := range []struct {
+		pattern, name string
+		want          bool
+	}{
+		{"src/{a,b}.go", "src/a.go", true},
+		{"src/{a,b}.go", "src/b.go", true},
+		{"src/{a,b}.go", "src/c.go", false},
+		{"src/{a,b}.go", "src/{a,b}.go", false}, // The literal reading is agentmail's.
+		{"{src/lib,tests}/foo.rs", "src/lib/foo.rs", true},
+		{"{src/lib,tests}/foo.rs", "tests/foo.rs", true},
+		{"{src/lib,tests}/foo.rs", "src/foo.rs", false},
+		{"src/{a,{b,c}d}.go", "src/cd.go", true},
+		{"src/{a,{b,c}d}.go", "src/c.go", false},
+		{"src/{*.go,*.rs}", "src/x.rs", true},
+		{"src/{*.go,*.rs}", "src/x/y.rs", false},
+		{"src/{,x}main.go", "src/main.go", true},
+		{"src/{**/,}test.go", "src/test.go", true},
+		{"src/{**/,}test.go", "src/a/b/test.go", true},
+		{"{a,b}.go", "deep/b.go", true}, // A glob without '/' names basenames at any depth.
+		{"src/[{]a,b}.go", "src/{a,b}.go", true},
+		{`src/\{a,b}.go`, "src/{a,b}.go", true},
+		{`src/\{a,b}.go`, "src/a.go", false},
+		{"src/{a,b.go", "src/{a,b.go", true}, // Unbalanced: literal.
+		{"src/a,b}.go", "src/a,b}.go", true},
+		{"src/{a,[}.go", "unrelated", true}, // Invalid class inside: fail closed.
+	} {
+		if got := matches(tc.pattern, tc.name, false); got != tc.want {
+			t.Errorf("Matches(%q, %q) = %v, want %v", tc.pattern, tc.name, got, tc.want)
+		}
+	}
+	for _, tc := range []struct {
+		a, b string
+		want bool
+	}{
+		{"src/{a,b}.go", "src/b*", true},
+		{"src/{a,b}.go", "src/c*", false},
+		{"{src,lib}/**", "lib/x/y.go", true},
+		{"{src,lib}/**", "docs/**", false},
+		{"src/{a,b}/main.go", "src/*/main.go", true},
+	} {
+		if got := overlap(tc.a, tc.b, false); got != tc.want {
+			t.Errorf("MayOverlap(%q, %q) = %v, want %v", tc.a, tc.b, got, tc.want)
+		}
+		if got := overlap(tc.b, tc.a, false); got != tc.want {
+			t.Errorf("reverse MayOverlap(%q, %q) = %v, want %v", tc.b, tc.a, got, tc.want)
+		}
+	}
+}
+
+// On macOS and Windows both Agent Mail servers compare reservations
+// case-insensitively (Rust: globset case_insensitive and ASCII-folded
+// literals; Python's guard: core.ignorecase, which those filesystems default
+// to). Folding happens before a class is negated.
+func TestCaseFolding(t *testing.T) {
+	for _, tc := range []struct {
+		pattern, name     string
+		folded, sensitive bool
+	}{
+		{"src/Main.go", "src/main.go", true, false},
+		{"SRC", "src/a.go", true, false},
+		{"src/*.GO", "src/a.go", true, false},
+		{"src/[A-C].go", "src/b.go", true, false},
+		{"src/[^a].go", "src/A.go", false, true},
+		{"src/[^a].go", "src/b.go", true, true},
+		{"src/{Alpha,beta}.go", "src/ALPHA.go", true, false},
+		{"src/straße.go", "src/STRAẞE.go", true, false}, // ß and ẞ share an orbit.
+		{"src/k.go", "src/K.go", true, false},           // KELVIN SIGN folds to k.
+		{"*.GO", "deep/x.go", true, false},
+	} {
+		if got := matches(tc.pattern, tc.name, true); got != tc.folded {
+			t.Errorf("folded Matches(%q, %q) = %v, want %v", tc.pattern, tc.name, got, tc.folded)
+		}
+		if got := matches(tc.pattern, tc.name, false); got != tc.sensitive {
+			t.Errorf("case-sensitive Matches(%q, %q) = %v, want %v", tc.pattern, tc.name, got, tc.sensitive)
+		}
+	}
+	if !overlap("src/Main*.go", "src/main_test.go", true) {
+		t.Error("folded overlap missed a case alias")
+	}
+	if overlap("src/Main*.go", "src/main_test.go", false) {
+		t.Error("case-sensitive overlap matched a case alias")
+	}
+	// The public API folds exactly where the servers do.
+	if got := Matches("src/Main.go", "src/main.go"); got != foldCase {
+		t.Errorf("Matches on %s = %v, want %v", runtime.GOOS, got, foldCase)
+	}
+	if got := MayOverlap("Docs/**", "docs/a.md"); got != foldCase {
+		t.Errorf("MayOverlap on %s = %v, want %v", runtime.GOOS, got, foldCase)
+	}
+}
+
+// A leading "./" keeps a glob without '/' at the root; Escape reads glob
+// characters as filename characters, and the result covers the subtree.
+func TestRootedAndEscapedPatterns(t *testing.T) {
+	for _, tc := range []struct {
+		pattern, name string
+		want          bool
+	}{
+		{"*.go", "src/a.go", true},
+		{"./*.go", "src/a.go", false},
+		{"./*.go", "a.go", true},
+		{"././*.go", "a.go", true},
+		{"./src", "src/a.go", true},
+		{"./", "src/a.go", true},    // The root reservation.
+		{"./*.go", "./a.go", false}, // A name's "./" is a filename prefix, as before.
+		{Escape("app/[slug]"), "app/[slug]/page.tsx", true},
+		{Escape("app/[slug]"), "app/s", false},
+		{Escape("src/{a,b}.go"), "src/{a,b}.go", true},
+		{Escape("src/{a,b}.go"), "src/a.go", false},
+		{Escape("*.go"), "deep/x.go", false},
+		{Escape(`a\b?`), `a\b?`, true},
+		{Escape("./x"), "./x", true},
+		{Escape("./x"), "x", false},
+	} {
+		if got := matches(tc.pattern, tc.name, false); got != tc.want {
+			t.Errorf("Matches(%q, %q) = %v, want %v", tc.pattern, tc.name, got, tc.want)
+		}
+	}
+	if !overlap("app/*/page.tsx", Escape("app/[slug]"), false) {
+		t.Error("a glob lost its overlap with a literal path's subtree")
+	}
+	if overlap("./*.go", "src/*.go", false) {
+		t.Error("a rooted glob reached below the root")
+	}
+	if !overlap("./src/a.go", "src/a.go", false) {
+		t.Error("a ./ spelling did not overlap its plain spelling")
+	}
 }

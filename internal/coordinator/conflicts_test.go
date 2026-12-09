@@ -351,8 +351,8 @@ func TestReservationPatternsOverlap(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			if got := reservationPatternsOverlap(tt.a, tt.b); got != tt.want {
-				t.Fatalf("reservationPatternsOverlap(%q, %q) = %v, want %v", tt.a, tt.b, got, tt.want)
+			if got := agentmail.ReservationPatternsOverlap(tt.a, tt.b, ""); got != tt.want {
+				t.Fatalf("ReservationPatternsOverlap(%q, %q) = %v, want %v", tt.a, tt.b, got, tt.want)
 			}
 		})
 	}
@@ -436,6 +436,46 @@ func TestDetectReservationConflictsAt_ExclusiveOverlapsOnly(t *testing.T) {
 	}
 	if conflict.Holders[0].AgentName != "Alpha" || conflict.Holders[1].AgentName != "Beta" || conflict.Holders[2].AgentName != "Gamma" {
 		t.Fatalf("holders not sorted/deduped as expected: %+v", conflict.Holders)
+	}
+}
+
+// bd-m85oy: the conflict detector read reservations through its own
+// reservationpath.MayOverlap call, so a reservation spelled absolute inside
+// the project or "./"-prefixed never contended with its relative spelling,
+// while the guard (agentmail.ReservationCoversPath) blocked the same commit.
+// It now shares agentmail's semantics, with the detector's project key.
+func TestDetectProjectReservationConflictsSharesTheGuardsSemantics(t *testing.T) {
+	t.Parallel()
+	const project = "/work/repo"
+	now := time.Date(2026, time.March, 21, 12, 0, 0, 0, time.UTC)
+	future := agentmail.FlexTime{Time: now.Add(time.Hour)}
+	for _, tc := range []struct {
+		name, a, b string
+		want       int
+	}{
+		{"absolute spelling inside the project", "/work/repo/src/a.go", "src/a.go", 1},
+		{"dot-slash spelling", "./src/a.go", "src/*.go", 1},
+		{"project root", "/work/repo", "docs/x.md", 1},
+		{"unqualified glob at any depth", "*.go", "src/deep/a.go", 1},
+		{"dot-slash glob stays at the root", "./*.go", "src/deep/a.go", 0},
+		{"brace alternation", "src/{a,b}.go", "src/b.go", 1},
+		{"disjoint", "src/*.go", "docs/*.md", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			rows := []agentmail.FileReservation{
+				{ID: 1, AgentName: "A", PathPattern: tc.a, Exclusive: true, ExpiresTS: future},
+				{ID: 2, AgentName: "B", PathPattern: tc.b, Exclusive: true, ExpiresTS: future},
+			}
+			got := detectProjectReservationConflicts(rows, project, now)
+			if len(got) != tc.want {
+				t.Fatalf("conflicts = %+v, want %d", got, tc.want)
+			}
+			guardBlocks := agentmail.ReservationCoversPath(tc.a, tc.b, project) || agentmail.ReservationCoversPath(tc.b, tc.a, project)
+			if guardBlocks && len(got) == 0 {
+				t.Fatalf("the guard holds %q against %q but the detector reports no conflict", tc.a, tc.b)
+			}
+		})
 	}
 }
 

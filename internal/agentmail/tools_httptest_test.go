@@ -1341,13 +1341,13 @@ func TestCheckConflicts(t *testing.T) {
 func TestReservationPatternsOverlapKeepsQualifiedWildcardsWithinOneDirectory(t *testing.T) {
 	t.Parallel()
 
-	if reservationPatternsOverlap("internal/cli/subdir/file.go", "internal/cli/*.go") {
+	if ReservationPatternsOverlap("internal/cli/subdir/file.go", "internal/cli/*.go", "") {
 		t.Fatal("qualified wildcard matched a file in a nested directory")
 	}
-	if !reservationPatternsOverlap("internal/cli/file.go", "internal/cli/*.go") {
+	if !ReservationPatternsOverlap("internal/cli/file.go", "internal/cli/*.go", "") {
 		t.Fatal("qualified wildcard did not match a file in its directory")
 	}
-	if !reservationPatternsOverlap("internal/cli/subdir/file.go", "*.go") {
+	if !ReservationPatternsOverlap("internal/cli/subdir/file.go", "*.go", "") {
 		t.Fatal("basename wildcard did not match a nested Go file")
 	}
 }
@@ -1635,7 +1635,10 @@ func TestFetchInboxSendsReadStateFilters(t *testing.T) {
 // resource://inbox/{agent} answers the newest messages (urgent_only,
 // since_ts, limit defaulting to 20 and clamped to 1000) in any read state,
 // with read_at but no acknowledgement field. It records each read's limit.
-func resourceOnlyInboxServer(t *testing.T, project, agent string, inbox []map[string]any) (*httptest.Server, func() []int) {
+// A read whose limit stall reports true answers only when its request is
+// abandoned, as the Python server's per-message git enrichment outlasts a
+// short deadline on a large page.
+func resourceOnlyInboxServer(t *testing.T, project, agent string, inbox []map[string]any, stall ...func(limit int) bool) (*httptest.Server, func() []int) {
 	t.Helper()
 	var mu sync.Mutex
 	var limits []int
@@ -1672,6 +1675,12 @@ func resourceOnlyInboxServer(t *testing.T, project, agent string, inbox []map[st
 			mu.Lock()
 			limits = append(limits, limit)
 			mu.Unlock()
+			for _, stalls := range stall {
+				if stalls(limit) {
+					<-r.Context().Done()
+					return
+				}
+			}
 			var since time.Time
 			if v := q.Get("since_ts"); v != "" {
 				since, _ = time.Parse(time.RFC3339, v)
@@ -1799,6 +1808,87 @@ func TestFetchInboxAckOverdueOnResourceOnlyServer(t *testing.T) {
 	})
 	if err != nil || page.Truncated || len(page.Messages) != 2 || page.Messages[0].ID != 3 || page.Messages[1].ID != 4 {
 		t.Fatalf("page=%+v err=%v, want the two overdue ack-required messages 3 and 4", page, err)
+	}
+}
+
+// S2-F4: the Python server enriches each inbox message with git lookups, so
+// the 1000-message scan can outlast commit-ready's per-fetch deadline. That
+// made the whole fetch an error ("could not be verified"). What the first
+// page showed is returned instead, marked truncated by the deadline, and
+// FetchInbox still refuses to present the short page as the whole answer.
+func TestFetchInboxPageScanDeadlineReturnsWhatWasRead(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC()
+	inbox := resourceOnlyInbox(now, 48, 15, "urgent", false) // 2 unread among the newest 50
+	server, limits := resourceOnlyInboxServer(t, "/proj", "BlueLake", inbox, func(limit int) bool { return limit == InboxScanLimit })
+	client := NewClient(WithBaseURL(server.URL + "/"))
+	opts := FetchInboxOptions{ProjectKey: "/proj", AgentName: "BlueLake", UrgentOnly: true, UnreadOnly: true, Limit: 50}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	page, err := client.FetchInboxPage(ctx, opts)
+	if err != nil {
+		t.Fatalf("FetchInboxPage = %v; a scan cut short by the deadline must return what was read", err)
+	}
+	if !page.Truncated || !page.ScanTimedOut || page.ScanCapReached || !page.LocallyFiltered || page.Scanned != 50 ||
+		len(page.Messages) != 2 || page.Messages[0].ID != 49 || page.Messages[1].ID != 50 {
+		t.Fatalf("page = %+v, want the 2 unread of the first 50 read, truncated by the deadline", page)
+	}
+	if got := fmt.Sprint(limits()); got != "[50 1000]" {
+		t.Fatalf("resource limits = %s, want the page then the scan", got)
+	}
+
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel2()
+	if rows, err := client.FetchInbox(ctx2, opts); err == nil || !strings.Contains(err.Error(), "did not finish") {
+		t.Fatalf("FetchInbox = %v, %v; a short page cut by the deadline must be an error naming the cause", rows, err)
+	}
+}
+
+// The Python server's inbox resource reports read_at but no acknowledgement.
+// Counting every read ack-required message as unacknowledged made
+// commit-ready block forever on mail already acknowledged. Acknowledging
+// marks a message read there, so an unread one is pending and a read one is
+// set aside as unknown; a server that reports acknowledgements is unchanged.
+func TestFetchInboxPageAckStateOnResourceOnlyServer(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC()
+	inbox := resourceOnlyInbox(now, 2, 2, "urgent", true)
+	for _, msg := range inbox {
+		msg["created_ts"] = now.Add(-2 * time.Hour).Format(time.RFC3339) // all overdue
+	}
+	server, _ := resourceOnlyInboxServer(t, "/proj", "BlueLake", inbox)
+	client := NewClient(WithBaseURL(server.URL + "/"))
+	page, err := client.FetchInboxPage(context.Background(), FetchInboxOptions{
+		ProjectKey: "/proj", AgentName: "BlueLake", UrgentOnly: true, AckOverdueOnly: true, Limit: 50,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !page.AckStateUnavailable || page.Truncated || len(page.Messages) != 2 || page.Messages[0].ID != 3 || page.Messages[1].ID != 4 ||
+		fmt.Sprint(page.AckStateUnknownIDs) != "[1 2]" {
+		t.Fatalf("page = %+v, want unread 3 and 4 pending and read 1 and 2 of unknown acknowledgement", page)
+	}
+	all, err := client.FetchInboxPage(context.Background(), FetchInboxOptions{ProjectKey: "/proj", AgentName: "BlueLake", UrgentOnly: true, Limit: 50})
+	if err != nil || !all.AckStateUnavailable || len(all.Messages) != 4 {
+		t.Fatalf("unfiltered page = %+v, %v; want all 4 rows with the acknowledgement state marked unavailable", all, err)
+	}
+	if !all.AckStateUnknown(all.Messages[0]) || all.AckStateUnknown(all.Messages[3]) {
+		t.Fatalf("AckStateUnknown: read %+v must be unknown, unread %+v pending", all.Messages[0], all.Messages[3])
+	}
+
+	// The Rust server reports acknowledgements and filters itself.
+	rust := httptest.NewServer(mockMCPHandler(t, map[string]func(map[string]interface{}) (interface{}, *JSONRPCError){
+		"fetch_inbox": func(map[string]interface{}) (interface{}, *JSONRPCError) {
+			return []map[string]any{{"id": 7, "importance": "urgent", "ack_required": true, "read_ts": now.Format(time.RFC3339)}}, nil
+		},
+	}))
+	defer rust.Close()
+	rustPage, err := NewClient(WithBaseURL(rust.URL)).FetchInboxPage(context.Background(), FetchInboxOptions{
+		ProjectKey: "/proj", AgentName: "BlueLake", UrgentOnly: true, AckOverdueOnly: true, Limit: 50,
+	})
+	if err != nil || rustPage.AckStateUnavailable || len(rustPage.Messages) != 1 || rustPage.AckStateUnknown(rustPage.Messages[0]) {
+		t.Fatalf("Rust page = %+v, %v; a server that reports acknowledgements keeps its pending ack", rustPage, err)
 	}
 }
 

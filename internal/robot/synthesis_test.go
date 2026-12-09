@@ -150,8 +150,12 @@ func TestReservationCacheAndRobotDiffShareTheGuardMatcher(t *testing.T) {
 		// Glob patterns
 		{"file.go", "*.go", live, true},
 		{"file.txt", "*.go", live, false},
-		{"dir/file.go", "*.go", live, false}, // root entries only, as Agent Mail grants it
-		{"dir/sub/file.go", "*.go", live, false},
+		// bd-m85oy: a glob without '/' reaches any depth, as the Python
+		// server's guard reads it (the Rust server: root entries only);
+		// written "./*.go" it stays at the root, as both read it.
+		{"dir/file.go", "*.go", live, true},
+		{"dir/sub/file.go", "*.go", live, true},
+		{"dir/file.go", "./*.go", live, false},
 		{"dir/file.go", "dir/*.go", live, true},
 		{"dir/sub/file.go", "dir/*.go", live, false},
 		{"dir/sub/nested/file.go", "dir/*/*.go", live, false},
@@ -452,23 +456,23 @@ func TestConflictDetector_FindReservationHolders(t *testing.T) {
 		},
 	}
 
-	// *.go names Go files at the project root only, as Agent Mail grants it
-	// (bd-53mbl); it no longer makes AgentB a holder of internal/robot/file.go
-	// or cmd/app/main.go.
+	// *.go names Go files at any depth, as the Python server's guard reads
+	// it (bd-m85oy reversed bd-53mbl's root-only reading), so AgentB holds
+	// every Go file it covers.
 	tests := []struct {
 		filePath string
 		want     []string
 	}{
-		{"internal/robot/file.go", []string{"AgentA"}}, // internal/**
-		{"main.go", []string{"AgentB"}},                // *.go only
-		{"cmd/app/main.go", nil},                       // cmd/** expired
-		{"docs/readme.md", nil},                        // docs/** released
-		{"external/lib.c", nil},                        // only the shared ** hold
+		{"internal/robot/file.go", []string{"AgentA", "AgentB"}}, // internal/** and *.go
+		{"main.go", []string{"AgentB"}},                          // *.go only
+		{"cmd/app/main.go", []string{"AgentB"}},                  // cmd/** expired; *.go
+		{"docs/readme.md", nil},                                  // docs/** released
+		{"external/lib.c", nil},                                  // only the shared ** hold
 		{"web/app.ts", []string{"AgentE"}},
 		{"scripts/build.sh", []string{"AgentF"}},
 		{"lib/app.rs", []string{"AgentG"}},
 		{"notes.txt", nil},
-		{"vendor/mod/x.go", []string{"AgentI"}},
+		{"vendor/mod/x.go", []string{"AgentB", "AgentI"}}, // *.go and vendor/**
 	}
 
 	for _, tt := range tests {

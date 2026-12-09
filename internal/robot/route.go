@@ -854,7 +854,8 @@ func summarizeRouteReservations(cache *ReservationCache) *RouteReservationSummar
 	patternsSet := make(map[string]struct{})
 	active := 0
 	for _, r := range all {
-		if r.ReleasedTS != nil || now.After(r.ExpiresTS.Time) {
+		// The routing cache's liveness rule: no expiry is active.
+		if !r.ActiveAt(now) {
 			continue
 		}
 		active++

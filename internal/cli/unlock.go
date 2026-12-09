@@ -244,7 +244,7 @@ func receiptPatternKey(projectKey, raw string) (string, error) {
 		strings.Contains("/"+pattern+"/", "/../") {
 		return "", fmt.Errorf("cannot verify reservation pattern %q; use a project-relative pattern without parent traversal", raw)
 	}
-	key := agentmail.ReservationPathKey(pattern, projectKey)
+	key := agentmail.ReservationPatternKey(pattern, projectKey)
 	if key == "." || key == "" || filepath.IsAbs(key) || filepath.VolumeName(key) != "" ||
 		(len(key) >= 2 && key[1] == ':') {
 		return "", fmt.Errorf("reservation pattern %q must identify a path within project %q", raw, projectKey)

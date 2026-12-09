@@ -530,8 +530,64 @@ func TestMailBacklogAboveTheDefaultWindowFires(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if want := []string{"25", "30 unread_only", "25", "41 unread_only", "25", "25 unread_only"}; !slices.Equal(limits, want) {
-		t.Fatalf("fetch_inbox requests = %q, want the 25 newest, then each threshold's unread window (30, 41, default 25): %q", limits, want)
+	// S2-F8: the newest max(25, threshold) messages in any state, so pending
+	// acknowledgements up to the threshold are seen; then, when those fill
+	// the window, the unread window. 40 messages do not fill 41.
+	if want := []string{"30", "30 unread_only", "41", "25", "25 unread_only"}; !slices.Equal(limits, want) {
+		t.Fatalf("fetch_inbox requests = %q, want each threshold's window (30, 41, default 25) in any state, then its unread window when that is full: %q", limits, want)
+	}
+}
+
+// S2-F8: the sweep read only the newest 25 messages in any state, so with
+// mail_backlog_threshold above 25 a pending acknowledgement ranked 26th to
+// the threshold went uncounted. S2-F4: with the backlog check disabled, the
+// unread scan (up to 1000 messages per agent on the Python server) ran for a
+// count nothing compares; it is skipped, and the count says it is a lower
+// bound.
+func TestMailSweepWindowFollowsTheThresholdAndSkipsUnreadScanWhenDisabled(t *testing.T) {
+	t.Parallel()
+	project := t.TempDir()
+	now := time.Now().UTC()
+	inbox := coordinationInbox(now, 40, 0, 0)
+	inbox[34]["ack_required"] = true // 35th newest: read, unacknowledged
+	sweep := func(t *testing.T, threshold int) AgentMailStats {
+		t.Helper()
+		server := coordinationInboxServer(t, inbox, false)
+		adapter := NewWorkCoordinationAdapter(WorkCoordinationAdapterConfig{
+			ProjectDir: project, AgentMailEnabled: true, MailBacklogThreshold: threshold,
+			AgentMailClient: agentmail.NewClient(agentmail.WithBaseURL(server.URL+"/"), agentmail.WithProjectKey(project)),
+		})
+		section := adapter.collectCoordination(context.Background(), now)
+		if section.Mail == nil {
+			t.Fatalf("threshold %d: no mail summary: %q", threshold, section.Reason)
+		}
+		return section.Mail.ByAgent["BlueLake"]
+	}
+	if stats := sweep(t, 50); stats.Pending != 1 || !slices.Equal(stats.PendingMessageIDs, []string{"35"}) {
+		t.Fatalf("threshold 50: stats %+v, want the pending acknowledgement ranked 35th counted", stats)
+	}
+
+	// Disabled, on the Python server: one any-state read, no unread scan,
+	// and an honest bound.
+	var mu sync.Mutex
+	var reads []string
+	server := coordinationInboxServer(t, coordinationInbox(now, 30, 0, 0), true, func(uri string) {
+		mu.Lock()
+		defer mu.Unlock()
+		reads = append(reads, uri)
+	})
+	adapter := NewWorkCoordinationAdapter(WorkCoordinationAdapterConfig{
+		ProjectDir: project, AgentMailEnabled: true, MailBacklogThreshold: MailBacklogThreshold(&config.Config{Alerts: config.AlertsConfig{MailBacklogThreshold: 0}}),
+		AgentMailClient: agentmail.NewClient(agentmail.WithBaseURL(server.URL+"/"), agentmail.WithProjectKey(project)),
+	})
+	section := adapter.collectCoordination(context.Background(), now)
+	if section.Mail == nil || !section.Mail.ByAgent["BlueLake"].UnreadLowerBound || !section.Mail.UnreadLowerBound {
+		t.Fatalf("disabled backlog: mail %+v, want the unread count of a full window marked a lower bound", section.Mail)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(reads) != 1 || !strings.Contains(reads[0], "limit=25") {
+		t.Fatalf("disabled backlog: inbox resource reads %q, want only the 25-message any-state window (no unread scan)", reads)
 	}
 }
 
@@ -539,8 +595,9 @@ func TestMailBacklogAboveTheDefaultWindowFires(t *testing.T) {
 // (newest first) is inbox. Like the Rust Agent Mail server, fetch_inbox
 // applies unread_only and limit; with python set it stands in for the Python
 // server instead (mcp_agent_mail app.py): fetch_inbox rejects mark_read, and
-// resource://inbox answers the newest messages in any read state.
-func coordinationInboxServer(t *testing.T, inbox []map[string]any, python bool) *httptest.Server {
+// resource://inbox answers the newest messages in any read state. observe
+// sees each inbox resource URI read.
+func coordinationInboxServer(t *testing.T, inbox []map[string]any, python bool, observe ...func(uri string)) *httptest.Server {
 	t.Helper()
 	page := func(limit int, unreadOnly bool) []map[string]any {
 		if limit <= 0 {
@@ -596,6 +653,9 @@ func coordinationInboxServer(t *testing.T, inbox []map[string]any, python bool) 
 			limit, _ := req.Params.Arguments["limit"].(float64)
 			respond(map[string]any{"result": page(int(limit), req.Params.Arguments["unread_only"] == true)})
 		case python && req.Method == "resources/read" && strings.HasPrefix(req.Params.URI, "resource://inbox/BlueLake?"):
+			for _, see := range observe {
+				see(req.Params.URI)
+			}
 			u := req.Params.URI[strings.Index(req.Params.URI, "?")+1:]
 			var limit int
 			for _, kv := range strings.Split(u, "&") {
@@ -962,20 +1022,31 @@ func TestNormalizeCoordinationReservationOverlapUsesPathSemantics(t *testing.T) 
 	t.Parallel()
 
 	now := time.Date(2026, 3, 22, 4, 0, 0, 0, time.UTC)
+	later := agentmail.FlexTime{Time: now.Add(time.Hour)}
 	for _, tc := range []struct {
-		name          string
-		left, right   string
-		wantConflicts int
+		name              string
+		left, right       string
+		leftExp, rightExp agentmail.FlexTime
+		wantConflicts     int
 	}{
-		{name: "intersecting globs", left: "src/*/main.go", right: "src/service/*.go", wantConflicts: 1},
-		{name: "star stays within a directory", left: "src/*.go", right: "src/deep/main.go", wantConflicts: 0},
+		{name: "intersecting globs", left: "src/*/main.go", right: "src/service/*.go", leftExp: later, rightExp: later, wantConflicts: 1},
+		{name: "star stays within a directory", left: "src/*.go", right: "src/deep/main.go", leftExp: later, rightExp: later, wantConflicts: 0},
+		// bd-m85oy: the same semantics as the guard and the coordinator
+		// (agentmail.ReservationsConflict), with the section's project key.
+		{name: "absolute spelling inside the project", left: "/work/repo/src/a.go", right: "src/a.go", leftExp: later, rightExp: later, wantConflicts: 1},
+		{name: "unqualified glob at any depth", left: "*.go", right: "src/deep/main.go", leftExp: later, rightExp: later, wantConflicts: 1},
+		{name: "brace alternation", left: "src/{a,b}.go", right: "src/b.go", leftExp: later, rightExp: later, wantConflicts: 1},
+		// S2-F3: a reservation with no expiry is active (FileReservation.ActiveAt).
+		{name: "no expiry is active", left: "src/a.go", right: "src/a.go", rightExp: later, wantConflicts: 1},
+		{name: "expired is not", left: "src/a.go", right: "src/a.go", leftExp: agentmail.FlexTime{Time: now.Add(-time.Second)}, rightExp: later, wantConflicts: 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			section := NormalizeCoordination(CoordinationInputs{
+				ProjectDir: "/work/repo",
 				Reservations: []agentmail.FileReservation{
-					{ID: 1, PathPattern: tc.left, AgentName: "BlueLake", Exclusive: true, ExpiresTS: agentmail.FlexTime{Time: now.Add(time.Hour)}},
-					{ID: 2, PathPattern: tc.right, AgentName: "GreenStone", Exclusive: true, ExpiresTS: agentmail.FlexTime{Time: now.Add(time.Hour)}},
+					{ID: 1, PathPattern: tc.left, AgentName: "BlueLake", Exclusive: true, ExpiresTS: tc.leftExp},
+					{ID: 2, PathPattern: tc.right, AgentName: "GreenStone", Exclusive: true, ExpiresTS: tc.rightExp},
 				},
 				Now: now,
 			})

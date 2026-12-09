@@ -18,7 +18,6 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/config"
 	"github.com/Dicklesworthstone/ntm/internal/handoff"
 	"github.com/Dicklesworthstone/ntm/internal/redaction"
-	"github.com/Dicklesworthstone/ntm/internal/reservationpath"
 	"github.com/Dicklesworthstone/ntm/internal/tracker"
 	"github.com/Dicklesworthstone/ntm/internal/worksource"
 )
@@ -163,8 +162,9 @@ type MailSummary struct {
 // AgentMailStats captures per-agent inbox load.
 type AgentMailStats struct {
 	// Unread is exact unless UnreadLowerBound: then the agent's unread mail
-	// filled the unread page the sweep reads, or could not be read, and
-	// more may exist.
+	// filled the unread page the sweep reads, or could not all be read (the
+	// read failed or ran out of time, or mail_backlog_threshold is disabled
+	// and the sweep read only the newest messages), and more may exist.
 	Unread                  int                 `json:"unread"`
 	UnreadLowerBound        bool                `json:"unread_lower_bound,omitempty"`
 	Pending                 int                 `json:"pending"`
@@ -533,7 +533,7 @@ func (a *WorkCoordinationAdapter) collectCoordination(ctx context.Context, now t
 	// including legacy list tools, when the reservation resource is down.
 	if reservations, err := client.ReadActiveReservations(ctx, a.config.ProjectDir); err == nil {
 		inputs.Reservations = reservations
-		inputs.ReservationConflicts = deriveReservationConflicts(reservations, now)
+		inputs.ReservationConflicts = deriveReservationConflicts(reservations, a.config.ProjectDir, now)
 		inputs.ReservationsComplete = true
 	}
 
@@ -546,17 +546,20 @@ func (a *WorkCoordinationAdapter) collectCoordination(ctx context.Context, now t
 // routinely blew the shared collection deadline (#285).
 const statusInboxFetchConcurrency = 8
 
-// statusInboxFetchLimit is how many of an inbox's newest messages, in any
+// statusInboxFetchLimit is the fewest of an inbox's newest messages, in any
 // read state, the sweep reads for the mail summary.
 const statusInboxFetchLimit = 25
 
-// inboxFetchLimit is how many unread messages the sweep reads to count an
-// inbox's unread mail for mail_backlog_threshold. Agent Mail's fetch_inbox
-// reports no unread total, so the count is the length of an unread_only page
-// (agentmail FetchInboxPage, which filters locally on servers without
-// unread_only): exact when the page is not full, and a lower bound of at
-// least the threshold when it is. A window narrower than the threshold could
-// never reach it. It is never less than statusInboxFetchLimit.
+// inboxFetchLimit is the sweep's window for mail_backlog_threshold: how many
+// of an inbox's newest messages it reads in any read state (so pending
+// acknowledgements up to the threshold are seen), and how many unread
+// messages it reads to count an inbox's unread mail. Agent Mail's
+// fetch_inbox reports no unread total, so the count is the length of an
+// unread_only page (agentmail FetchInboxPage, which filters locally on
+// servers without unread_only): exact when the page is not full, and a lower
+// bound of at least the threshold when it is. A window narrower than the
+// threshold could never reach it. It is never less than
+// statusInboxFetchLimit.
 func inboxFetchLimit(mailBacklogThreshold int) int {
 	if mailBacklogThreshold > statusInboxFetchLimit && mailBacklogThreshold != mailBacklogDisabled {
 		return mailBacklogThreshold
@@ -570,11 +573,15 @@ func inboxFetchLimit(mailBacklogThreshold int) int {
 // per-inbox errors are skipped as before. No fetch outlives the call: the
 // worker pool drains before returning.
 //
-// Each inbox is its statusInboxFetchLimit newest messages. When those fill
-// the page, older unread mail may exist, so an unread_only page of
-// inboxFetchLimit messages is read too and merged in (summarizeMail counts
-// each message once). The unread count is then exact unless that page is
-// truncated or cannot be read: those agents are in lowerBound.
+// Each inbox is its inboxFetchLimit newest messages. When those fill the
+// page, older unread mail may exist. With mail_backlog_threshold enabled, an
+// unread_only page of inboxFetchLimit messages is read too and merged in
+// (summarizeMail counts each message once); the unread count is then exact
+// unless that page is truncated (on a server without unread_only, also when
+// its scan ran out of time) or cannot be read. With the check disabled that
+// read is skipped: on the Python server it scans up to
+// agentmail.InboxScanLimit messages per agent, for a count nothing then
+// compares. Either way an agent whose count is not exact is in lowerBound.
 func (a *WorkCoordinationAdapter) fetchInboxes(ctx context.Context, client *agentmail.Client, names []string) (inboxes map[string][]agentmail.InboxMessage, lowerBound map[string]bool, cutShort bool) {
 	inboxes = make(map[string][]agentmail.InboxMessage, len(names))
 	lowerBound = make(map[string]bool)
@@ -593,7 +600,8 @@ func (a *WorkCoordinationAdapter) fetchInboxes(ctx context.Context, client *agen
 	if workers > len(names) {
 		workers = len(names)
 	}
-	unreadLimit := inboxFetchLimit(a.config.MailBacklogThreshold)
+	window := inboxFetchLimit(a.config.MailBacklogThreshold)
+	backlogChecked := a.config.MailBacklogThreshold != mailBacklogDisabled
 	for range workers {
 		wg.Add(1)
 		go func() {
@@ -606,7 +614,7 @@ func (a *WorkCoordinationAdapter) fetchInboxes(ctx context.Context, client *agen
 				inbox, err := client.FetchInbox(ctx, agentmail.FetchInboxOptions{
 					ProjectKey:    a.config.ProjectDir,
 					AgentName:     name,
-					Limit:         statusInboxFetchLimit,
+					Limit:         window,
 					IncludeBodies: true,
 				})
 				if err != nil {
@@ -616,21 +624,26 @@ func (a *WorkCoordinationAdapter) fetchInboxes(ctx context.Context, client *agen
 					continue
 				}
 				partial := false
-				if len(inbox) >= statusInboxFetchLimit {
+				switch {
+				case len(inbox) < window:
+					// The whole inbox: the unread count is exact.
+				case !backlogChecked:
+					partial = true
+				default:
 					unread, err := client.FetchInboxPage(ctx, agentmail.FetchInboxOptions{
 						ProjectKey: a.config.ProjectDir,
 						AgentName:  name,
 						UnreadOnly: true,
-						Limit:      unreadLimit,
+						Limit:      window,
 					})
 					if err != nil {
-						if ctx.Err() != nil {
-							timedOut.Store(true)
-						}
 						partial = true
 					} else {
 						inbox = append(inbox, unread.Messages...)
 						partial = unread.Truncated
+					}
+					if ctx.Err() != nil {
+						timedOut.Store(true)
 					}
 				}
 				mu.Lock()
@@ -795,7 +808,7 @@ func NormalizeCoordination(inputs CoordinationInputs) *CoordinationSection {
 
 	reservationConflicts := inputs.ReservationConflicts
 	if len(reservationConflicts) == 0 && len(inputs.Reservations) > 0 {
-		reservationConflicts = deriveReservationConflicts(inputs.Reservations, now)
+		reservationConflicts = deriveReservationConflicts(inputs.Reservations, inputs.ProjectDir, now)
 	}
 	if inputs.ReservationsComplete || len(inputs.Reservations) > 0 || len(reservationConflicts) > 0 {
 		section.Reservations = summarizeReservations(inputs.Reservations, reservationConflicts, now, reservationExpiringWithin)
@@ -1217,7 +1230,11 @@ func graphMetricsForWork(triage *bv.TriageResponse) *WorkGraph {
 	}
 }
 
-func deriveReservationConflicts(reservations []agentmail.FileReservation, now time.Time) []ReservationConflict {
+// deriveReservationConflicts groups the reservations of the project
+// projectKey that are active at now and contend, with the liveness
+// (FileReservation.ActiveAt: no expiry is active) and overlap
+// (agentmail.ReservationsConflict) rules every reservation surface shares.
+func deriveReservationConflicts(reservations []agentmail.FileReservation, projectKey string, now time.Time) []ReservationConflict {
 	type aggregate struct {
 		pattern string
 		holders map[string]ReservationHolder
@@ -1228,19 +1245,10 @@ func deriveReservationConflicts(reservations []agentmail.FileReservation, now ti
 		for j := i + 1; j < len(reservations); j++ {
 			left := reservations[i]
 			right := reservations[j]
-			if left.ReleasedTS != nil || right.ReleasedTS != nil {
+			if !left.ActiveAt(now) || !right.ActiveAt(now) {
 				continue
 			}
-			if now.After(left.ExpiresTS.Time) || now.After(right.ExpiresTS.Time) {
-				continue
-			}
-			if left.AgentName == right.AgentName {
-				continue
-			}
-			if !left.Exclusive && !right.Exclusive {
-				continue
-			}
-			if !reservationPatternsConflict(left.PathPattern, right.PathPattern) {
+			if !agentmail.ReservationsConflict(left, right, projectKey) {
 				continue
 			}
 
@@ -1288,22 +1296,6 @@ func deriveReservationConflicts(reservations []agentmail.FileReservation, now ti
 		return conflicts[i].Pattern < conflicts[j].Pattern
 	})
 	return conflicts
-}
-
-func reservationPatternsConflict(a, b string) bool {
-	a = strings.TrimSpace(a)
-	b = strings.TrimSpace(b)
-	if a == "" || b == "" {
-		return false
-	}
-	if a == b {
-		return true
-	}
-	// Matching one glob against the other's literal spelling misses
-	// intersections such as src/*/main.go and src/service/*.go, and a plain
-	// string glob lets * cross directories. Compare their path languages, as
-	// the coordinator does.
-	return reservationpath.MayOverlap(a, b)
 }
 
 func normalizeConflictPattern(a, b string) string {

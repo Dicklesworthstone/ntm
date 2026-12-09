@@ -347,6 +347,13 @@ type SnapshotAgentMailStats struct {
 // SnapshotCoordinationSummary is the compact projection-backed coordination
 // section surfaced by snapshot. It intentionally summarizes the normalized
 // runtime coordination model rather than duplicating full Agent Mail details.
+//
+// MailUnread sums runtime_coordination rows, which do not record whether the
+// mail sweep's unread count was a lower bound (adapters
+// MailSummary.UnreadLowerBound): that table has no column for it, and adding
+// one needs a schema migration. So this section cannot say whether
+// MailUnread is exact; --robot-status run live (summary
+// mail_unread_lower_bound) can.
 type SnapshotCoordinationSummary struct {
 	Available      bool   `json:"available"`
 	MailUnread     int    `json:"mail_unread"`
@@ -818,6 +825,9 @@ func buildSnapshotSummary(output *SnapshotOutput) StatusSummary {
 		summary.MailUrgent = output.Coordination.MailUrgent
 	} else if output.AgentMail != nil {
 		summary.MailUnread = output.AgentMail.TotalUnread
+		// An incomplete read (a full inbox page, a failed or skipped inbox)
+		// counted only part of the unread mail.
+		summary.MailUnreadLowerBound = !output.AgentMail.Complete
 	} else if output.MailUnread > 0 {
 		summary.MailUnread = output.MailUnread
 	}
