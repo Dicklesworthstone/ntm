@@ -484,6 +484,9 @@ type assignAgentInfo struct {
 	rawOutput     string
 	contextUsage  float64 // Fraction of context used, from the same fresh observation.
 	relaxEligible bool
+	// contextUnknown reports that the pane's agent showed nothing about its
+	// context, so contextUsage is not a measurement (see PlanContextUsages).
+	contextUnknown bool
 }
 
 func observeAssignAgents(ctx context.Context, session string) ([]assignAgentInfo, []string, error) {
@@ -541,16 +544,18 @@ func assignAgentsFromObservation(observation statuspkg.SessionObservation, now t
 		}
 		isIdle := statuspkg.DispatchObservationIsCurrent(pane.Current.ObservedAt, now) && pane.SafeToDispatch()
 		relaxEligible := !isIdle && isRelaxEligibleAssignObservation(pane, agentType, now)
+		contextUsage, contextReported := pane.Current.Status.ContextUsageFraction()
 		agents = append(agents, assignAgentInfo{
-			paneID:        paneID,
-			paneIndex:     pane.Pane.PaneIndex,
-			paneTarget:    pane.Pane.Physical(),
-			agentType:     agentType,
-			model:         detectModel(agentType, pane.PaneName),
-			state:         string(pane.Current.Status.State),
-			rawOutput:     pane.RawOutput,
-			contextUsage:  pane.Current.Status.ContextUsage / 100,
-			relaxEligible: relaxEligible,
+			paneID:         paneID,
+			paneIndex:      pane.Pane.PaneIndex,
+			paneTarget:     pane.Pane.Physical(),
+			agentType:      agentType,
+			model:          detectModel(agentType, pane.PaneName),
+			state:          string(pane.Current.Status.State),
+			rawOutput:      pane.RawOutput,
+			contextUsage:   contextUsage,
+			relaxEligible:  relaxEligible,
+			contextUnknown: !contextReported,
 		})
 		if isIdle {
 			idleAgentPanes = append(idleAgentPanes, paneID)
@@ -1042,14 +1047,20 @@ func plannerAssignments(idleAgentDetails []assignAgentInfo, beads []bv.BeadPrevi
 
 	agentByID := make(map[string]assignAgentInfo, len(idleAgentDetails))
 	planAgents := make([]assign.Agent, 0, len(idleAgentDetails))
-	for _, a := range idleAgentDetails {
+	contextReadings := make([]assign.ContextReading, len(idleAgentDetails))
+	for i, a := range idleAgentDetails {
+		contextReadings[i] = assign.ContextReading{Usage: a.contextUsage, Unknown: a.contextUnknown}
+	}
+	contextUsages := assign.PlanContextUsages(contextReadings)
+	for i, a := range idleAgentDetails {
 		agentByID[a.paneID] = a
 		planAgents = append(planAgents, assign.Agent{
-			ID:           a.paneID,
-			AgentType:    assign.ParseAgentType(a.agentType),
-			Model:        a.model,
-			Idle:         true,
-			ContextUsage: a.contextUsage,
+			ID:             a.paneID,
+			AgentType:      assign.ParseAgentType(a.agentType),
+			Model:          a.model,
+			Idle:           true,
+			ContextUsage:   contextUsages[i],
+			ContextImputed: a.contextUnknown,
 		})
 	}
 

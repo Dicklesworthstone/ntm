@@ -67,6 +67,46 @@ func TestAllocationRelaxationRetainsHardGatesAndProvenance(t *testing.T) {
 	}
 }
 
+// An unknown context usage is scored at the mean of the plan's valid measured
+// readings, and only a measured usage can declare a pane full.
+func TestPlanContextUsagesImputesMeasuredMeanAndGatesMeasuredOnly(t *testing.T) {
+	got := PlanContextUsages([]ContextReading{
+		{Usage: 0.6}, {Unknown: true}, {Usage: 0.2}, {Usage: math.NaN()}, {Usage: 1.5}, {Usage: 0, Unknown: true},
+	})
+	if got[0] != 0.6 || got[1] != 0.4 || got[2] != 0.2 || !math.IsNaN(got[3]) || got[4] != 1.5 || got[5] != 0.4 {
+		t.Fatalf("PlanContextUsages = %v, want measured values kept (invalid ones for the context_invalid gate) and unknown at the valid mean 0.4", got)
+	}
+	if got := PlanContextUsages([]ContextReading{{Unknown: true}, {Usage: 0.7, Unknown: true}}); got[0] != 0 || got[1] != 0 {
+		t.Fatalf("all-unknown PlanContextUsages = %v, want no context for anyone", got)
+	}
+
+	plan := func(imputed bool) AllocationPlan {
+		return PlanAllocations(AllocationInput{
+			BVAvailable: true,
+			Pressure:    AllocationPressure{Available: true, Level: "normal", AgentHeadroom: 1},
+			ReadyBeads:  []AllocationReadyBead{{ID: "work", Priority: 1, TaskType: TaskFeature}},
+			Agents:      []AllocationAgent{{ID: "agent", Session: "proj", Idle: true, AgentType: tmux.AgentCodex, ContextUsage: 0.97, ContextImputed: imputed}},
+		})
+	}
+	if measured := plan(false); len(measured.Recommendations) != 0 {
+		t.Fatalf("measured 97%% context was recommended: %+v", measured)
+	}
+	if imputed := plan(true); len(imputed.Recommendations) != 1 {
+		t.Fatalf("imputed 97%% context tripped context_high: %+v", imputed)
+	}
+
+	// 0.90 capability x 0.40 free = 0.36 clears the 0.30 score floor, so only
+	// the 0.5 MaxContextUsage gate can keep the pane out.
+	matcher := &Matcher{matrix: GlobalMatrix(), config: MatcherConfig{MaxContextUsage: 0.5, MinConfidence: 0.3}}
+	beads := []Bead{{ID: "work", Priority: 1, TaskType: TaskFeature}}
+	if assigned := matcher.AssignTasks(beads, []Agent{{ID: "agent", AgentType: tmux.AgentCodex, Idle: true, ContextUsage: 0.6}}, StrategyBalanced); len(assigned) != 0 {
+		t.Fatalf("matcher assigned a pane measured above MaxContextUsage: %+v", assigned)
+	}
+	if assigned := matcher.AssignTasks(beads, []Agent{{ID: "agent", AgentType: tmux.AgentCodex, Idle: true, ContextUsage: 0.6, ContextImputed: true}}, StrategyBalanced); len(assigned) != 1 {
+		t.Fatalf("imputed usage was held to MaxContextUsage: %+v", assigned)
+	}
+}
+
 func TestAllocationRelaxationPreservesPartiallyFulfilledStrictPlan(t *testing.T) {
 	in := AllocationInput{
 		BVAvailable: true, MinScore: 0.6,

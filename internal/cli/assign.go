@@ -199,21 +199,26 @@ type assignAgentInfo struct {
 	scrollback   string
 	contextUsage float64
 	relaxed      bool
+	// contextUnknown reports that the pane's agent showed nothing about its
+	// context, so contextUsage is not a measurement (see PlanContextUsages).
+	contextUnknown bool
 }
 
 // newObservedAssignAgentInfo builds an assignment candidate from the pane
 // observation that admitted it, so every planner input that observation
-// carries reaches the planner. Status.ContextUsage is a 0-100 percentage; the
-// allocation planner (and its context_high gate) works in [0,1], as the robot
-// assign path does.
+// carries reaches the planner. Context usage is the [0,1] fraction the
+// allocation planner (and its context_high gate) works in, as on the robot
+// assign path, and stays marked unknown when the agent reported none.
 func newObservedAssignAgentInfo(pane tmux.Pane, agentType, state string, observed statuspkg.PaneObservation) assignAgentInfo {
+	usage, reported := observed.Current.Status.ContextUsageFraction()
 	return assignAgentInfo{
-		pane:         pane,
-		agentType:    agentType,
-		model:        detectModelFromTitle(agentType, pane.Title),
-		state:        state,
-		scrollback:   observed.RawOutput,
-		contextUsage: observed.Current.Status.ContextUsage / 100,
+		pane:           pane,
+		agentType:      agentType,
+		model:          detectModelFromTitle(agentType, pane.Title),
+		state:          state,
+		scrollback:     observed.RawOutput,
+		contextUsage:   usage,
+		contextUnknown: !reported,
 	}
 }
 
@@ -1834,11 +1839,16 @@ func buildAssignAllocationInput(ctx context.Context, agents []assignAgentInfo, b
 	allocationAgents := make([]assign.AllocationAgent, 0, len(agents))
 	totalActive := stats.totalActive
 	totalHeadroom := 0.0
+	contextReadings := make([]assign.ContextReading, len(agents))
+	for i, agentInfo := range agents {
+		contextReadings[i] = assign.ContextReading{Usage: agentInfo.contextUsage, Unknown: agentInfo.contextUnknown}
+	}
+	contextUsages := assign.PlanContextUsages(contextReadings)
 
-	for _, agentInfo := range agents {
+	for i, agentInfo := range agents {
 		agentID := assignAllocationAgentID(projectDir, session, agentInfo, multiWindow)
 		active := stats.activeByPane[assignmentPaneStableKey(agentInfo.pane)]
-		headroom := assign.EstimateAgentResourceHeadroom(agentInfo.contextUsage, agentInfo.scrollback, active)
+		headroom := assign.EstimateAgentResourceHeadroom(contextUsages[i], agentInfo.scrollback, active)
 		totalHeadroom += headroom
 		allocationAgents = append(allocationAgents, assign.AllocationAgent{
 			ID:                agentID,
@@ -1848,10 +1858,11 @@ func buildAssignAllocationInput(ctx context.Context, agents []assignAgentInfo, b
 			PaneID:            agentInfo.pane.ID,
 			AgentType:         tmux.AgentType(agentInfo.agentType).Canonical(),
 			Idle:              agentInfo.state == "" || agentInfo.state == "idle" || (opts != nil && opts.Relax && agentInfo.relaxed),
-			ContextUsage:      agentInfo.contextUsage,
+			ContextUsage:      contextUsages[i],
 			ActiveAssignments: active,
 			AssignmentLimit:   1,
 			ResourceHeadroom:  headroom,
+			ContextImputed:    agentInfo.contextUnknown,
 		})
 	}
 

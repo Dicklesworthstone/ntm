@@ -1204,3 +1204,90 @@ func TestAssignPlanningCandidatesAppliesSelectionAndRoutingBeforeWindow(t *testi
 		t.Fatalf("explicit selection beyond window: got ready %v, excluded %v", ready, excluded)
 	}
 }
+
+// Most agents print no context gauge (Claude Code never does), so the
+// observer cannot say how full their context is. The matcher scores
+// capability x (1 - context used); reading unknown as 0% used let an
+// unmeasured pane outscore every measured one. Panes here are classified by
+// the real observer and planned by the real matcher.
+func TestRobotAssignScoresUnknownContextAtMeasuredMean(t *testing.T) {
+	const (
+		codexComposer  = "› Ask Codex to do anything\n"
+		claudeComposer = "────────────\n❯ \n────────────\n"
+		claudeWarning  = "Tip: This conversation is getting long. Consider starting a new conversation to avoid context issues.\n"
+	)
+	type paneSpec struct {
+		id        string
+		agentType tmux.AgentType
+		output    string
+	}
+	// plan observes the panes and plans `beads` feature beads across them
+	// with the balanced strategy, returning the recommendation per pane.
+	plan := func(t *testing.T, beads int, specs ...paneSpec) map[string]AssignRecommend {
+		t.Helper()
+		observer := statuspkg.NewSessionObserver(statuspkg.NewDetector())
+		observed := make([]statuspkg.PaneObservation, 0, len(specs))
+		for i, spec := range specs {
+			pane := tmux.Pane{ID: spec.id, Index: i + 1, Type: spec.agentType, Height: 6, Width: 100}
+			activity := tmux.PaneActivity{Pane: pane, LastActivity: time.Now().Add(-time.Hour)}
+			observed = append(observed, observer.ObservePaneCapture("proj", activity, spec.output, nil))
+		}
+		now := time.Now().UTC()
+		agents, idle, err := assignAgentsFromObservation(statuspkg.SessionObservation{Session: "proj", ObservedAt: now, Complete: true, Panes: observed}, now)
+		if err != nil || len(idle) != len(specs) {
+			t.Fatalf("fixture premise: agents=%+v idle=%v err=%v, want every pane idle", agents, idle, err)
+		}
+		previews := make([]bv.BeadPreview, beads)
+		for i := range previews {
+			previews[i] = bv.BeadPreview{ID: fmt.Sprintf("bd-%d", i+1), Title: "Implement feature", Type: "feature", Priority: "P2"}
+		}
+		byPane := make(map[string]AssignRecommend)
+		for _, rec := range planAssignments(agents, previews, "balanced", idle, false, nil) {
+			byPane[rec.PaneID] = rec
+		}
+		return byPane
+	}
+	near := func(a, b float64) bool { return a-b < 1e-9 && b-a < 1e-9 }
+
+	t.Run("unknown panes score at the measured mean", func(t *testing.T) {
+		got := plan(t, 3,
+			paneSpec{"%51", tmux.AgentCodex, codexComposer + "40% context left\n"},
+			paneSpec{"%52", tmux.AgentClaude, claudeComposer},
+			paneSpec{"%53", tmux.AgentCodex, codexComposer}, // footer off screen: unknown
+		)
+		// Feature capability: codex 0.90, claude 0.85; every pane at 60% used.
+		for pane, want := range map[string]float64{"%51": 0.90 * 0.4, "%52": 0.85 * 0.4, "%53": 0.90 * 0.4} {
+			if rec, ok := got[pane]; !ok || !near(rec.Confidence, want) {
+				t.Fatalf("%s confidence = %v (recommendations %+v), want %.2f: unknown context scores at the measured 60%%", pane, rec.Confidence, got, want)
+			}
+		}
+		if !strings.Contains(got["%51"].Reasoning, "context 60% used") {
+			t.Fatalf("measured pane reasoning = %q, want its measured usage", got["%51"].Reasoning)
+		}
+		for _, pane := range []string{"%52", "%53"} {
+			if reasoning := got[pane].Reasoning; !strings.Contains(reasoning, "context unreported") || strings.Contains(reasoning, "% used") {
+				t.Fatalf("%s reasoning = %q, must say its usage was not reported, not claim a measurement", pane, reasoning)
+			}
+		}
+	})
+	t.Run("claude low-context warning costs score", func(t *testing.T) {
+		// The warning stands for at least 80% used: 0.85 x 0.2 = 0.17 is below
+		// the 0.30 score floor, so the warned pane takes no feature work.
+		got := plan(t, 2,
+			paneSpec{"%54", tmux.AgentCodex, codexComposer + "100% context left\n"},
+			paneSpec{"%55", tmux.AgentClaude, claudeWarning + claudeComposer},
+		)
+		if _, ok := got["%55"]; ok || len(got) != 1 || !near(got["%54"].Confidence, 0.90) {
+			t.Fatalf("recommendations = %+v, want only the fresh codex pane: the warned claude pane must not score as empty context", got)
+		}
+	})
+	t.Run("nothing measured leaves context out of the score", func(t *testing.T) {
+		got := plan(t, 2,
+			paneSpec{"%56", tmux.AgentCodex, codexComposer},
+			paneSpec{"%57", tmux.AgentClaude, claudeComposer},
+		)
+		if len(got) != 2 || !near(got["%56"].Confidence, 0.90) || !near(got["%57"].Confidence, 0.85) {
+			t.Fatalf("recommendations = %+v, want capability-only confidences 0.90 and 0.85", got)
+		}
+	})
+}

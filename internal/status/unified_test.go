@@ -1260,6 +1260,43 @@ codex> `
 	}
 }
 
+// Most agents print no context gauge, so a status must say whether its
+// context usage was measured: a 0 the agent never reported is not an empty
+// window. A Claude low-context warning stands for the parser's IsContextLow
+// threshold (remaining below 20%), so it reads as 80% used.
+func TestAnalyzeReportsWhereContextUsageCameFrom(t *testing.T) {
+	d := NewDetector()
+	idleSince := time.Now().Add(-time.Hour)
+	const (
+		codexComposer  = "› Ask Codex to do anything\n"
+		claudeComposer = "────────────\n❯ \n────────────\n"
+	)
+	for _, tc := range []struct {
+		name      string
+		agentType string
+		output    string
+		source    ContextSource
+		usage     float64
+		fraction  float64
+		reported  bool
+	}{
+		{"codex gauge", "codex", codexComposer + "40% context left\n", ContextSourceGauge, 60, 0.6, true},
+		{"codex gauge with a fresh window", "codex", codexComposer + "100% context left\n", ContextSourceGauge, 0, 0, true},
+		{"codex footer off screen", "codex", codexComposer, ContextSourceNone, 0, 0, false},
+		{"claude reports nothing", "claude", claudeComposer, ContextSourceNone, 0, 0, false},
+		{"claude low-context warning", "claude", "Tip: This conversation is getting long. Consider starting a new conversation.\n" + claudeComposer, ContextSourceWarning, 0, 0.8, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status := d.Analyze("%1", "pane", tc.agentType, tc.output, idleSince)
+			fraction, reported := status.ContextUsageFraction()
+			if status.ContextSource != tc.source || status.ContextUsage != tc.usage || fraction != tc.fraction || reported != tc.reported {
+				t.Fatalf("source=%q usage=%v fraction=%v reported=%v, want %q %v %v %v",
+					status.ContextSource, status.ContextUsage, fraction, reported, tc.source, tc.usage, tc.fraction, tc.reported)
+			}
+		})
+	}
+}
+
 func TestAnalyzeAtUsesInjectedObservationClock(t *testing.T) {
 	t.Parallel()
 

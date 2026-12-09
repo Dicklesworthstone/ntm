@@ -26,11 +26,12 @@ func TestRobotAssignRelaxationPreservesEligibilityAndProvenance(t *testing.T) {
 	for _, strategy := range []string{"balanced", "speed", "quality", "dependency"} {
 		t.Run(strategy, func(t *testing.T) {
 			now := time.Now().UTC()
+			// Each pane's usage is a reading from its codex context gauge.
 			pane := func(id string, index int, usage float64) statuspkg.PaneObservation {
 				return statuspkg.PaneObservation{
 					Pane: tmux.PaneRef{ID: id, WindowIndex: 1, PaneIndex: index}, AgentType: "codex",
 					Current: statuspkg.StateObservation{
-						Status:     statuspkg.AgentStatus{State: statuspkg.StateIdle, ContextUsage: usage},
+						Status:     statuspkg.AgentStatus{State: statuspkg.StateIdle, ContextUsage: usage, ContextSource: statuspkg.ContextSourceGauge},
 						ObservedAt: now, Freshness: statuspkg.FreshnessFresh, Confidence: 0.95,
 					},
 				}

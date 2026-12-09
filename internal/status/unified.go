@@ -105,6 +105,9 @@ func (d *UnifiedDetector) analyzeAt(paneID, paneName, agentType string, output s
 		if parsed, err := parser.ParseWithHint(output, agent.AgentType(normalizedAgentType)); err == nil {
 			if parsed.ContextRemaining != nil {
 				status.ContextUsage = 100.0 - *parsed.ContextRemaining
+				status.ContextSource = ContextSourceGauge
+			} else if parsed.IsContextLow {
+				status.ContextSource = ContextSourceWarning
 			}
 			if parsed.TokensUsed != nil {
 				status.TokensUsed = *parsed.TokensUsed
@@ -113,6 +116,48 @@ func (d *UnifiedDetector) analyzeAt(paneID, paneName, agentType string, output s
 	}
 
 	return status
+}
+
+// ContextSource says what an AgentStatus's ContextUsage rests on.
+type ContextSource string
+
+const (
+	// ContextSourceNone: the agent showed nothing about its context. Most
+	// agents print no gauge (Claude Code, Grok, Cursor, Windsurf, Aider,
+	// Ollama, Antigravity), and gauge agents only while their footer is on
+	// screen. ContextUsage is then 0 because usage is unknown, not because
+	// the window is empty.
+	ContextSourceNone ContextSource = ""
+	// ContextSourceGauge: ContextUsage was read from the agent's own context
+	// gauge (Codex "47% context left", Gemini, omp, pi, OpenCode).
+	ContextSourceGauge ContextSource = "gauge"
+	// ContextSourceWarning: the agent printed a low-context warning without
+	// a number (Claude Code). ContextUsage stays 0; ContextUsageFraction
+	// supplies the level the warning stands for.
+	ContextSourceWarning ContextSource = "warning"
+)
+
+// contextLowWarningUsage is the context usage, as a fraction, that a
+// low-context warning stands for. The parser raises IsContextLow for gauge
+// agents exactly when remaining context falls below ContextLowThreshold (20%),
+// and Claude Code's warning phrases set that same flag, so a warning certifies
+// at least 100-20 = 80% used. Its phrases run from "getting long" to "at its
+// limit" and the flag does not say which, so the lower bound is used: the
+// pane loses headroom but is not declared full (>= 95%) on a warning alone.
+var contextLowWarningUsage = (100 - agent.DefaultParserConfig().ContextLowThreshold) / 100
+
+// ContextUsageFraction returns the agent's context usage as a fraction [0,1]
+// of its window, and false when the agent reported nothing about its context.
+// Callers must not read an unreported usage as 0%.
+func (s AgentStatus) ContextUsageFraction() (float64, bool) {
+	switch s.ContextSource {
+	case ContextSourceGauge:
+		return s.ContextUsage / 100, true
+	case ContextSourceWarning:
+		return contextLowWarningUsage, true
+	default:
+		return 0, false
+	}
 }
 
 // determineStateAt calculates state based on output and activity, and returns

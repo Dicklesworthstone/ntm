@@ -2,6 +2,7 @@ package cli
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -540,4 +541,142 @@ func TestAssignContextHighGateReadsObservedContextUsage(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Most agents print no context gauge (Claude Code never does), so the
+// observer cannot say how full their context is. Before this fix that
+// unknown reached the planner as 0% used: an unmeasured pane got full context
+// headroom and outranked every measured pane for being unmeasured. Each pane
+// below is classified by the real observer, admitted by placeability, and
+// scored by the real allocation planner; nothing sets contextUsage by hand.
+func TestAssignAllocationScoresUnknownContextAtMeasuredMean(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	withAssignAllocationPressure(t, assign.AllocationPressure{Available: true, Level: "normal", AgentHeadroom: 8})
+	const (
+		codexComposer  = "› Ask Codex to do anything\n"
+		claudeComposer = "────────────\n❯ \n────────────\n"
+		claudeWarning  = "Tip: This conversation is getting long. Consider starting a new conversation to avoid context issues.\n"
+	)
+	type paneSpec struct {
+		id        string
+		agentType tmux.AgentType
+		output    string
+	}
+	// plan observes the panes, plans one feature bead across them, and
+	// returns each candidate pane's score components.
+	plan := func(t *testing.T, specs ...paneSpec) map[string]assign.AllocationScoreComponents {
+		t.Helper()
+		observer := statuspkg.NewSessionObserver(statuspkg.NewDetector())
+		panes := make([]tmux.Pane, 0, len(specs))
+		observed := make([]statuspkg.PaneObservation, 0, len(specs))
+		for i, spec := range specs {
+			pane := placeabilityPane(spec.id, i+1, spec.agentType)
+			pane.Height, pane.Width = 6, 100
+			activity := tmux.PaneActivity{Pane: pane, LastActivity: time.Now().Add(-time.Hour)}
+			panes = append(panes, pane)
+			observed = append(observed, observer.ObservePaneCapture("demo", activity, spec.output, nil))
+		}
+		now := time.Now().UTC()
+		idle, verdicts, err := evaluateAssignPanePlaceability(panes, nil, placeabilityObservation(now, observed...), "", now)
+		if err != nil {
+			t.Fatalf("evaluateAssignPanePlaceability: %v", err)
+		}
+		if len(idle) != len(specs) {
+			t.Fatalf("fixture premise: verdicts=%+v, want every pane placeable", verdicts)
+		}
+		beads := []bv.BeadPreview{{ID: "bd-ctx", Title: "Implement feature", Priority: "P1"}}
+		_, allocation := generateAssignmentsEnhancedWithPlan(t.Context(), idle, beads, &AssignCommandOptions{Strategy: "balanced"}, true)
+		if allocation == nil || len(allocation.Recommendations) != 1 {
+			t.Fatalf("plan = %+v, want bd-ctx recommended", allocation)
+		}
+		byPane := make(map[string]assign.AllocationScoreComponents, len(specs))
+		for _, recommendation := range allocation.Recommendations {
+			byPane[recommendation.PaneID] = recommendation.ScoreComponents
+			for _, alternative := range recommendation.Alternatives {
+				byPane[alternative.PaneID] = alternative.ScoreComponents
+			}
+		}
+		if len(byPane) != len(specs) {
+			t.Fatalf("plan = %+v, want every pane scored for bd-ctx", allocation)
+		}
+		return byPane
+	}
+	near := func(a, b float64) bool { return a-b < 0.01 && b-a < 0.01 }
+
+	t.Run("unknown claude scores like a measured codex at 60%", func(t *testing.T) {
+		got := plan(t,
+			paneSpec{"%71", tmux.AgentCodex, codexComposer + "40% context left\n"},
+			paneSpec{"%72", tmux.AgentClaude, claudeComposer},
+		)
+		if !near(got["%72"].ResourceFit, got["%71"].ResourceFit) {
+			t.Fatalf("resource fit: unknown claude %.3f, measured codex at 60%% %.3f; unknown context must score at the measured mean",
+				got["%72"].ResourceFit, got["%71"].ResourceFit)
+		}
+	})
+	t.Run("unknown pane does not outrank an equally good measured pane", func(t *testing.T) {
+		// Two codex panes; the second's footer is off screen, so its context is unknown.
+		got := plan(t,
+			paneSpec{"%71", tmux.AgentCodex, codexComposer + "40% context left\n"},
+			paneSpec{"%72", tmux.AgentCodex, codexComposer},
+		)
+		if !near(got["%72"].Total, got["%71"].Total) {
+			t.Fatalf("total score: unknown codex %.3f, measured codex at 60%% %.3f; the unknown pane must not win for being unmeasured",
+				got["%72"].Total, got["%71"].Total)
+		}
+	})
+	t.Run("claude low-context warning costs headroom", func(t *testing.T) {
+		got := plan(t,
+			paneSpec{"%71", tmux.AgentCodex, codexComposer + "100% context left\n"},
+			paneSpec{"%72", tmux.AgentClaude, claudeWarning + claudeComposer},
+		)
+		// The warning stands for at least 80% used: 0.35*0.80 headroom at
+		// the normal-pressure factor of 0.95 is 0.266 of resource fit.
+		if drop := got["%71"].ResourceFit - got["%72"].ResourceFit; !near(drop, 0.266) {
+			t.Fatalf("resource fit: fresh codex %.3f, warned claude %.3f (drop %.3f), want the warned pane scored at 80%% used",
+				got["%71"].ResourceFit, got["%72"].ResourceFit, drop)
+		}
+	})
+	t.Run("nothing measured leaves context out of the ranking", func(t *testing.T) {
+		got := plan(t,
+			paneSpec{"%71", tmux.AgentCodex, codexComposer},
+			paneSpec{"%72", tmux.AgentClaude, claudeComposer},
+		)
+		for _, pane := range []string{"%71", "%72"} {
+			if fit := got[pane].ResourceFit; fit < 0.89 {
+				t.Fatalf("%s resource fit %.3f, want no context penalty when no pane is measured (components %+v)", pane, fit, got)
+			}
+		}
+	})
+	t.Run("imputed usage cannot trip context_high", func(t *testing.T) {
+		// Only the measured pane may be declared full. The unknown pane is
+		// scored at the 97% mean but stays a candidate.
+		observer := statuspkg.NewSessionObserver(statuspkg.NewDetector())
+		full := placeabilityPane("%71", 1, tmux.AgentCodex)
+		unknown := placeabilityPane("%72", 2, tmux.AgentClaude)
+		full.Height, full.Width, unknown.Height, unknown.Width = 6, 100, 6, 100
+		idleSince := time.Now().Add(-time.Hour)
+		observed := []statuspkg.PaneObservation{
+			observer.ObservePaneCapture("demo", tmux.PaneActivity{Pane: full, LastActivity: idleSince}, codexComposer+"3% context left\n", nil),
+			observer.ObservePaneCapture("demo", tmux.PaneActivity{Pane: unknown, LastActivity: idleSince}, claudeComposer, nil),
+		}
+		now := time.Now().UTC()
+		idle, verdicts, err := evaluateAssignPanePlaceability([]tmux.Pane{full, unknown}, nil, placeabilityObservation(now, observed...), "", now)
+		if err != nil || len(idle) != 2 {
+			t.Fatalf("fixture premise: verdicts=%+v err=%v, want both panes placeable", verdicts, err)
+		}
+		beads := []bv.BeadPreview{{ID: "bd-ctx", Title: "Implement feature", Priority: "P1"}}
+		items, allocation := generateAssignmentsEnhancedWithPlan(t.Context(), idle, beads, &AssignCommandOptions{Strategy: "balanced"}, true)
+		if len(items) != 1 || items[0].PaneID != "%72" {
+			t.Fatalf("items=%+v plan=%+v, want bd-ctx on the unknown pane", items, allocation)
+		}
+		contextHigh := map[tmux.AgentType]bool{}
+		for _, row := range allocation.Logs {
+			if row.Decision == assign.AllocationDecisionReject && slices.Contains(row.ReasonCodes, assign.AllocationReasonContextHigh) {
+				contextHigh[row.AgentType] = true
+			}
+		}
+		if !contextHigh[tmux.AgentCodex] || contextHigh[tmux.AgentClaude] {
+			t.Fatalf("context_high rejections by agent type = %v, want the measured codex only (logs %+v)", contextHigh, allocation.Logs)
+		}
+	})
 }

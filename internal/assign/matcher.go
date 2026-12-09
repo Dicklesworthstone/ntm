@@ -67,6 +67,9 @@ type Agent struct {
 	Idle         bool           // Whether agent is idle and available
 	CurrentTask  string         // ID of current task if not idle
 	Assignments  int            // Number of tasks already assigned this session
+	// ContextImputed marks a ContextUsage the agent never reported, filled in
+	// by PlanContextUsages. It is scored, but not held to MaxContextUsage.
+	ContextImputed bool
 }
 
 // Assignment represents a recommended bead-to-agent assignment.
@@ -198,7 +201,7 @@ func (m *Matcher) AssignTasksWithRelaxation(beads []Bead, agents []Agent, strate
 func (m *Matcher) filterAvailableAgents(agents []Agent) []Agent {
 	var available []Agent
 	for _, agent := range agents {
-		if agent.Idle && agent.ContextUsage >= 0 && agent.ContextUsage <= m.config.MaxContextUsage {
+		if agent.Idle && agent.ContextUsage >= 0 && (agent.ContextImputed || agent.ContextUsage <= m.config.MaxContextUsage) {
 			available = append(available, agent)
 		}
 	}
@@ -446,7 +449,11 @@ func (m *Matcher) buildReason(agent *Agent, bead *Bead, strategyNote string) str
 
 	// Add context usage if significant
 	if agent.ContextUsage >= 0.5 {
-		parts = append(parts, fmt.Sprintf("context %.0f%% used", agent.ContextUsage*100))
+		if agent.ContextImputed {
+			parts = append(parts, fmt.Sprintf("context unreported, scored at the measured panes' mean %.0f%%", agent.ContextUsage*100))
+		} else {
+			parts = append(parts, fmt.Sprintf("context %.0f%% used", agent.ContextUsage*100))
+		}
 	}
 
 	// Add strategy note

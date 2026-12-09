@@ -103,6 +103,10 @@ type AgentStatus struct {
 	LastOutput string `json:"last_output,omitempty"`
 	// ContextUsage is the estimated context usage percentage (0-100)
 	ContextUsage float64 `json:"context_usage,omitempty"`
+	// ContextSource says what ContextUsage rests on: ContextSourceGauge,
+	// ContextSourceWarning, or ContextSourceNone when the agent reported
+	// nothing (usage unknown, not 0%).
+	ContextSource ContextSource `json:"context_source,omitempty"`
 	// TokensUsed is the estimated token count
 	TokensUsed int64 `json:"tokens_used,omitempty"`
 	// UpdatedAt is when this status was computed

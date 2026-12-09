@@ -109,6 +109,9 @@ type AllocationAgent struct {
 	AssignmentLimit   int            `json:"assignment_limit,omitempty"`
 	ResourceHeadroom  float64        `json:"resource_headroom,omitempty"`
 	CurrentBeadID     string         `json:"current_bead_id,omitempty"`
+	// ContextImputed marks a ContextUsage the agent never reported, filled in
+	// by PlanContextUsages. It is scored, but cannot trip context_high.
+	ContextImputed bool `json:"context_imputed,omitempty"`
 }
 
 // AllocationSession captures session-level capacity and fairness signals.
@@ -477,7 +480,7 @@ func (p *AllocationPlanner) scoreCandidate(
 		candidate.Reason = buildAllocationReason(candidate.ReasonCodes)
 		return candidate
 	}
-	if worker.ContextUsage >= 0.95 {
+	if !worker.ContextImputed && worker.ContextUsage >= 0.95 {
 		candidate.Decision = AllocationDecisionReject
 		candidate.ReasonCodes = []AllocationReasonCode{AllocationReasonContextHigh}
 		candidate.Reason = buildAllocationReason(candidate.ReasonCodes)

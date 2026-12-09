@@ -357,6 +357,51 @@ func EstimateAgentResourceHeadroom(contextUsage float64, scrollback string, acti
 	return ClampScore(1.0 - contextPenalty - backlogPenalty - activePenalty)
 }
 
+// ContextReading is one pane's context usage as its agent reported it.
+type ContextReading struct {
+	// Usage is the fraction [0,1] of the context window in use.
+	Usage float64
+	// Unknown reports that the agent showed nothing about its context, so
+	// Usage is not a measurement.
+	Unknown bool
+}
+
+// PlanContextUsages returns the context usage to score for each pane of one
+// plan, in reading order.
+//
+// Most agents print no context gauge (Claude Code, Grok, Cursor, ...), and
+// gauge agents only while their footer is on screen, so a plan routinely mixes
+// measured and unknown panes. Scoring unknown as 0% would give every such pane
+// full context headroom and let it take work from a measured pane only for
+// being unmeasured. An unknown pane is therefore scored at the mean of the
+// measured readings in the same plan, which leaves it neutral against them;
+// when nothing is measured every pane scores 0% and context does not move the
+// ranking. Callers mark imputed values so the planners' context-full gates
+// apply to measurements only. A measured value outside [0,1] (NaN included)
+// passes through for the planners' context_invalid gate but is left out of
+// the mean.
+func PlanContextUsages(readings []ContextReading) []float64 {
+	sum, measured := 0.0, 0
+	for _, reading := range readings {
+		if !reading.Unknown && reading.Usage >= 0 && reading.Usage <= 1 {
+			sum += reading.Usage
+			measured++
+		}
+	}
+	imputed := 0.0
+	if measured > 0 {
+		imputed = sum / float64(measured)
+	}
+	usages := make([]float64, len(readings))
+	for i, reading := range readings {
+		usages[i] = reading.Usage
+		if reading.Unknown {
+			usages[i] = imputed
+		}
+	}
+	return usages
+}
+
 // ScrollbackBacklog estimates normalized [0,1] pane scrollback pressure.
 func ScrollbackBacklog(scrollback string) float64 {
 	if scrollback == "" {
