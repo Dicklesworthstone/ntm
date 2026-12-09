@@ -91,8 +91,10 @@ func (p *RotationConfirmPanel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			}
 		case "c":
-			// Compact instead of rotating
-			if pending := p.SelectedPending(); pending != nil {
+			// Compact instead of rotating, offered only for a request
+			// compaction can resolve: confirmation refuses the rest (a
+			// request raised by session age), by the same rule.
+			if pending := p.SelectedPending(); pending != nil && pending.CompactionRefusal() == "" {
 				return p, func() tea.Msg {
 					return RotationConfirmActionMsg{
 						AgentID: pending.AgentID,
@@ -193,19 +195,32 @@ func (p *RotationConfirmPanel) clampSelection() {
 	}
 }
 
-// Keybindings returns rotation confirmation panel specific shortcuts.
+// compactOffered reports whether compaction is offered for the selected
+// request: there is none, or compaction may resolve it
+// (PendingRotation.CompactionRefusal, the rule confirmation applies).
+func (p *RotationConfirmPanel) compactOffered() bool {
+	pending := p.SelectedPending()
+	return pending == nil || pending.CompactionRefusal() == ""
+}
+
+// Keybindings returns rotation confirmation panel specific shortcuts. Compact
+// is left out while the selected request is one compaction cannot resolve.
 func (p *RotationConfirmPanel) Keybindings() []Keybinding {
-	return []Keybinding{
+	bindings := []Keybinding{
 		{
 			Key:         key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "rotate")),
 			Description: "Confirm rotation for selected agent",
 			Action:      "confirm_rotate",
 		},
-		{
+	}
+	if p.compactOffered() {
+		bindings = append(bindings, Keybinding{
 			Key:         key.NewBinding(key.WithKeys("c"), key.WithHelp("c", "compact")),
 			Description: "Compact context instead of rotating",
 			Action:      "confirm_compact",
-		},
+		})
+	}
+	return append(bindings, []Keybinding{
 		{
 			Key:         key.NewBinding(key.WithKeys("i"), key.WithHelp("i", "ignore")),
 			Description: "Cancel rotation and continue as-is",
@@ -226,7 +241,7 @@ func (p *RotationConfirmPanel) Keybindings() []Keybinding {
 			Description: "Select previous pending rotation",
 			Action:      "select_prev",
 		},
-	}
+	}...)
 }
 
 // View renders the panel.
@@ -397,6 +412,12 @@ func (p *RotationConfirmPanel) View() string {
 
 		content.WriteString(line1 + "\n")
 		content.WriteString(line2 + "\n")
+		// Confirmation refuses compaction for this request (it was raised
+		// by session age), so it is not offered.
+		if pending.CompactionRefusal() != "" {
+			content.WriteString("   " + lipgloss.NewStyle().Foreground(t.Overlay).Italic(true).
+				Render(truncateAgent("compaction cannot resolve it", w-7)) + "\n")
+		}
 	}
 
 	// Keyboard shortcuts hint
@@ -404,7 +425,11 @@ func (p *RotationConfirmPanel) View() string {
 		hintStyle := lipgloss.NewStyle().
 			Foreground(t.Overlay).
 			Italic(true)
-		content.WriteString("\n" + hintStyle.Render("[r]otate [c]ompact [i]gnore [p]ostpone"))
+		hint := "[r]otate [c]ompact [i]gnore [p]ostpone"
+		if !p.compactOffered() {
+			hint = "[r]otate [i]gnore [p]ostpone"
+		}
+		content.WriteString("\n" + hintStyle.Render(hint))
 	}
 
 	return boxStyle.Render(FitToHeight(content.String(), h-4))

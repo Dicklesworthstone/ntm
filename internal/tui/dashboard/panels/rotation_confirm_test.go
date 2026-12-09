@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	tea "github.com/charmbracelet/bubbletea"
+
 	"github.com/Dicklesworthstone/ntm/internal/context"
 )
 
@@ -295,6 +297,77 @@ func TestRotationConfirmPanel_Focus(t *testing.T) {
 
 	if !strings.Contains(viewFocused, "[r]otate") {
 		t.Errorf("expected keyboard hints when focused, got: %s", viewFocused)
+	}
+}
+
+// bd-ugapx: the panel offered compact for every request, but confirmation
+// refuses compaction for a request raised (even in part) by session age
+// (PendingRotation.CompactionRefusal), so pressing c there only produced a
+// refusal. For such a request compact is now left out of the hint and the
+// panel's help, and c sends nothing; a request compaction can resolve still
+// offers and sends it, and the other actions stay.
+func TestRotationConfirmPanelOffersCompactOnlyWhereCompactionCanResolve(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now()
+	usage := &context.PendingRotation{AgentID: "demo__cc_1", TimeoutAt: now.Add(5 * time.Minute),
+		Triggers: []context.RotationTriggerHit{{Trigger: context.RotationTriggerUsagePercent, Threshold: 80}}}
+	aged := &context.PendingRotation{AgentID: "demo__cc_2", TimeoutAt: now.Add(5 * time.Minute),
+		Triggers: []context.RotationTriggerHit{
+			{Trigger: context.RotationTriggerUsagePercent, Threshold: 80},
+			{Trigger: context.RotationTriggerSessionAge, Threshold: 12},
+		}}
+	panel := NewRotationConfirmPanel()
+	panel.now = func() time.Time { return now }
+	panel.SetSize(80, 30)
+	panel.SetData([]*context.PendingRotation{usage, aged}, nil)
+	panel.Focus()
+
+	press := func(k string) tea.Msg {
+		t.Helper()
+		_, cmd := panel.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(k)})
+		if cmd == nil {
+			return nil
+		}
+		return cmd()
+	}
+	helpOffersCompact := func() bool {
+		for _, binding := range panel.Keybindings() {
+			if binding.Action == "confirm_compact" {
+				return true
+			}
+		}
+		return false
+	}
+
+	view := panel.View()
+	if !strings.Contains(view, "[r]otate [c]ompact [i]gnore [p]ostpone") || !helpOffersCompact() {
+		t.Fatalf("a usage request does not offer compact (help %t):\n%s", helpOffersCompact(), view)
+	}
+	if msg, ok := press("c").(RotationConfirmActionMsg); !ok || msg.Action != context.ConfirmCompact || msg.AgentID != usage.AgentID {
+		t.Fatalf("c on a usage request sent %#v, want compact for %s", msg, usage.AgentID)
+	}
+
+	press("j")
+	if selected := panel.SelectedPending(); selected == nil || selected.AgentID != aged.AgentID {
+		t.Fatalf("selected %+v, want %s", selected, aged.AgentID)
+	}
+	view = panel.View()
+	if strings.Contains(view, "[c]ompact") || !strings.Contains(view, "[r]otate [i]gnore [p]ostpone") || helpOffersCompact() {
+		t.Fatalf("a session-age request still offers compact (help %t):\n%s", helpOffersCompact(), view)
+	}
+	if msg := press("c"); msg != nil {
+		t.Fatalf("c on a session-age request sent %#v, want nothing", msg)
+	}
+	for k, want := range map[string]context.ConfirmAction{"r": context.ConfirmRotate, "i": context.ConfirmIgnore, "p": context.ConfirmPostpone} {
+		if msg, ok := press(k).(RotationConfirmActionMsg); !ok || msg.Action != want || msg.AgentID != aged.AgentID {
+			t.Fatalf("%s on a session-age request sent %#v, want %s for %s", k, msg, want, aged.AgentID)
+		}
+	}
+	// The list says which request compaction cannot resolve, whichever is
+	// selected.
+	if n := strings.Count(view, "compaction cannot resolve it"); n != 1 {
+		t.Fatalf("%d requests are marked as unresolvable by compaction, want only the session-age one:\n%s", n, view)
 	}
 }
 

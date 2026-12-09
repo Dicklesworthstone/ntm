@@ -170,15 +170,17 @@ func (pl *PaneLauncher) sessionOrchestrator() *SessionOrchestrator {
 	return NewSessionOrchestrator()
 }
 
-func (pl *PaneLauncher) resolveSessionTargeting(ctx context.Context, sessionName string) (swarmSessionTargeting, bool) {
-	if sessionName == "" {
+// resolveSessionTargeting resolves the window and base pane index of target,
+// a session name or session ID.
+func (pl *PaneLauncher) resolveSessionTargeting(ctx context.Context, target string) (swarmSessionTargeting, bool) {
+	if target == "" {
 		return swarmSessionTargeting{}, false
 	}
 
-	targeting, err := pl.sessionOrchestrator().resolveTargeting(ctx, sessionName)
+	targeting, err := pl.sessionOrchestrator().resolveTargeting(ctx, target)
 	if err != nil {
 		pl.logger().Warn("[PaneLauncher] session_targeting_resolve_failed",
-			"session", sessionName,
+			"session", target,
 			"error", err)
 		return swarmSessionTargeting{}, false
 	}
@@ -199,11 +201,22 @@ type PaneLaunchResult struct {
 	Duration    time.Duration `json:"duration"`
 }
 
-// LaunchAgentInPane sets up and launches an agent in a specific pane.
+// LaunchAgentInPaneTarget sets up and launches an agent in a specific pane.
 // It changes to the project directory before launching the agent.
-func (pl *PaneLauncher) LaunchAgentInPane(ctx context.Context, sessionName string, paneSpec PaneSpec) (*PaneLaunchResult, error) {
+//
+// target is the tmux session the pane is looked up and revalidated in; an
+// empty target is sessionName. A caller that must act only on the session it
+// created or is bound to passes that session's ID (tmux.SessionLifetime.ID):
+// the name can be taken over by other work at any time, and a session that
+// took it, even one holding panes with the same titles, never receives the
+// launch. sessionName still names the pane (its title, as the session was
+// set up) and the launch spec.
+func (pl *PaneLauncher) LaunchAgentInPaneTarget(ctx context.Context, sessionName, target string, paneSpec PaneSpec) (*PaneLaunchResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if target == "" {
+		target = sessionName
 	}
 
 	start := time.Now()
@@ -245,14 +258,14 @@ func (pl *PaneLauncher) LaunchAgentInPane(ctx context.Context, sessionName strin
 		result.Duration = time.Since(start)
 		return result, err
 	}
-	targeting, ok := pl.resolveSessionTargeting(ctx, sessionName)
+	targeting, ok := pl.resolveSessionTargeting(ctx, target)
 	if !ok {
 		if err := ctx.Err(); err != nil {
 			return fail(err)
 		}
-		return fail(fmt.Errorf("cannot resolve launch session %q", sessionName))
+		return fail(fmt.Errorf("cannot resolve launch session %q (%s)", sessionName, target))
 	}
-	panes, err := client.GetPanesContext(ctx, sessionName)
+	panes, err := client.GetPanesContext(ctx, target)
 	if err != nil {
 		return fail(fmt.Errorf("resolve launch pane: %w", err))
 	}
@@ -271,7 +284,7 @@ func (pl *PaneLauncher) LaunchAgentInPane(ctx context.Context, sessionName strin
 		if pane.Dead || pane.IsServicePane() || pane.Type.Canonical() != tmux.AgentType(paneSpec.AgentType).Canonical() {
 			return fail(fmt.Errorf("pane %s no longer has the planned agent identity", pane.ID))
 		}
-		if err := client.ValidatePaneLaunchBaselineSettledContext(ctx, sessionName, pane); err != nil {
+		if err := client.ValidatePaneLaunchBaselineSettledContext(ctx, target, pane); err != nil {
 			return fail(err)
 		}
 		paneTarget = pane.ID
@@ -315,6 +328,7 @@ func (pl *PaneLauncher) LaunchAgentInPane(ctx context.Context, sessionName strin
 
 	pl.logger().Info("[PaneLauncher] launch_start",
 		"session", sessionName,
+		"session_target", target,
 		"pane_index", paneSpec.Index,
 		"pane_target", paneTarget,
 		"project", paneSpec.Project,
@@ -337,7 +351,7 @@ func (pl *PaneLauncher) LaunchAgentInPane(ctx context.Context, sessionName strin
 			return fail(err)
 		}
 	}
-	live, err := client.GetPanesContext(ctx, sessionName)
+	live, err := client.GetPanesContext(ctx, target)
 	if err != nil {
 		return fail(fmt.Errorf("revalidate launch pane: %w", err))
 	}
@@ -350,7 +364,7 @@ func (pl *PaneLauncher) LaunchAgentInPane(ctx context.Context, sessionName strin
 		if pane.Dead || pane.IsServicePane() || pane.Title != title || pane.Type.Canonical() != spec.AgentType.Canonical() {
 			return fail(fmt.Errorf("pane %s changed identity before launch", paneTarget))
 		}
-		if err := client.ValidatePaneLaunchBaselineSettledContext(ctx, sessionName, pane); err != nil {
+		if err := client.ValidatePaneLaunchBaselineSettledContext(ctx, target, pane); err != nil {
 			return fail(err)
 		}
 	}
@@ -404,9 +418,19 @@ type BatchLaunchResult struct {
 	Errors     []error            `json:"-"`
 }
 
-// LaunchSession launches agents in all panes of a session spec.
-// It handles staggered launching to avoid rate limits.
+// LaunchSession launches agents in all panes of a session spec, looking the
+// panes up under the session's name (LaunchSessionTarget with the name as the
+// target). It handles staggered launching to avoid rate limits.
 func (pl *PaneLauncher) LaunchSession(ctx context.Context, sessionSpec SessionSpec, staggerDelay time.Duration) (*BatchLaunchResult, error) {
+	return pl.LaunchSessionTarget(ctx, sessionSpec, sessionSpec.Name, staggerDelay)
+}
+
+// LaunchSessionTarget launches agents in all panes of a session spec, looking
+// the panes up in target (see LaunchAgentInPaneTarget): pass the session ID
+// of the session that was created for the spec so that other work taking its
+// name meanwhile receives no launch. It handles staggered launching to avoid
+// rate limits.
+func (pl *PaneLauncher) LaunchSessionTarget(ctx context.Context, sessionSpec SessionSpec, target string, staggerDelay time.Duration) (*BatchLaunchResult, error) {
 	start := time.Now()
 	result := &BatchLaunchResult{
 		TotalPanes: len(sessionSpec.Panes),
@@ -415,6 +439,7 @@ func (pl *PaneLauncher) LaunchSession(ctx context.Context, sessionSpec SessionSp
 
 	pl.logger().Info("[PaneLauncher] session_launch_start",
 		"session", sessionSpec.Name,
+		"session_target", target,
 		"pane_count", len(sessionSpec.Panes))
 
 	for i, paneSpec := range sessionSpec.Panes {
@@ -441,7 +466,7 @@ func (pl *PaneLauncher) LaunchSession(ctx context.Context, sessionSpec SessionSp
 			}
 		}
 
-		launchResult, err := pl.LaunchAgentInPane(ctx, sessionSpec.Name, paneSpec)
+		launchResult, err := pl.LaunchAgentInPaneTarget(ctx, sessionSpec.Name, target, paneSpec)
 		if err != nil {
 			result.Failed++
 			result.Errors = append(result.Errors, err)

@@ -279,7 +279,21 @@ func (m *EnsembleManager) SpawnEnsemble(ctx context.Context, cfg *EnsembleConfig
 		return state, err
 	}
 
-	panes, err := m.tmuxClient().GetPanesContext(ctx, cfg.SessionName)
+	// The ensemble is now bound to the session new-session created, which
+	// held the name when createEnsembleSession checked. Other work can take
+	// the name at any time after, so the session's panes are listed and its
+	// agents launched by its ID, as the orchestrator set it up: what holds
+	// the name then is neither launched into nor taken for the ensemble's
+	// panes. The listing also confirms the session still holds the name.
+	created := createResult.Sessions[0].Lifetime
+	if created == nil {
+		err := fmt.Errorf("create ensemble session %q: the created session was not identified", cfg.SessionName)
+		state.Status = EnsembleError
+		state.Error = err.Error()
+		_ = SaveSession(cfg.SessionName, state)
+		return state, err
+	}
+	panes, err := m.tmuxClient().ListSessionLifetimePanesContext(ctx, *created)
 	if err != nil {
 		if ctx.Err() != nil {
 			return interrupted(ctx.Err())
@@ -305,7 +319,10 @@ func (m *EnsembleManager) SpawnEnsemble(ctx context.Context, cfg *EnsembleConfig
 
 	launcher := m.paneLauncher()
 	launcher.TmuxClient = m.tmuxClient()
-	launchResult, launchErr := launcher.LaunchSession(ctx, sessionSpec, 300*time.Millisecond)
+	// The launcher resolves the session's window through this
+	// orchestrator, which must use the same tmux client (a remote one, say).
+	launcher.SessionOrchestrator = orchestrator
+	launchResult, launchErr := launcher.LaunchSessionTarget(ctx, sessionSpec, created.ID, 300*time.Millisecond)
 	if err := ctx.Err(); err != nil {
 		return interrupted(err)
 	}

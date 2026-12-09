@@ -1772,6 +1772,7 @@ func (m *EnsembleManager) createEnsembleSession(ctx context.Context, orchestrato
 
 // boundSessionCheck returns a check that a resume or rerun runs before it
 // adds panes to the tmux session that already holds sessionName. The check
+// returns that session, which the panes are then added to by its ID. It
 // fails, wrapping tmux.ErrSessionIdentityChanged and naming both sessions,
 // unless the name resolves to the session the ensemble saved under
 // sessionName is bound to (see BindStopToSession): the one NTM last created
@@ -1785,65 +1786,77 @@ func (m *EnsembleManager) createEnsembleSession(ctx context.Context, orchestrato
 // An ensemble that has no binding, because it was saved before NTM recorded
 // one or because the run is resumed without saved ensemble state, keeps the
 // behaviour from before bindings existed: nothing records which session it
-// ran in, so panes are added to whatever holds the name.
-func boundSessionCheck(client *tmux.Client, sessionName string) (func(context.Context) error, error) {
+// ran in, so panes are added to whatever holds the name when the check runs.
+func boundSessionCheck(client *tmux.Client, sessionName string) (func(context.Context) (tmux.SessionLifetime, error), error) {
+	var bound *tmux.SessionLifetime
 	state, err := LoadSession(sessionName)
-	if errors.Is(err, os.ErrNotExist) {
-		return func(context.Context) error { return nil }, nil
-	}
-	if err != nil {
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+	case err != nil:
 		return nil, fmt.Errorf("load the tmux session ensemble %q is bound to: %w", sessionName, err)
+	case state.StopBinding != nil:
+		binding := *state.StopBinding
+		bound = &binding
 	}
-	if state.StopBinding == nil {
-		return func(context.Context) error { return nil }, nil
-	}
-	bound := *state.StopBinding
-	return func(ctx context.Context) error {
+	return func(ctx context.Context) (tmux.SessionLifetime, error) {
 		current, err := client.ObserveSessionLifetimeContext(ctx, sessionName)
 		if err != nil {
-			return fmt.Errorf("identify the tmux session holding ensemble name %q: %w", sessionName, err)
+			return tmux.SessionLifetime{}, fmt.Errorf("identify the tmux session holding ensemble name %q: %w", sessionName, err)
 		}
-		if err := checkBoundSession(sessionName, bound, current); err != nil {
-			return fmt.Errorf("refusing to add the ensemble's panes to the tmux session now under %q; nothing was added to it (if that session is not needed, end it and retry, so NTM creates a session for the ensemble): %w", sessionName, err)
+		if bound == nil {
+			return current, nil
 		}
-		return nil
+		if err := checkBoundSession(sessionName, *bound, current); err != nil {
+			return tmux.SessionLifetime{}, fmt.Errorf("refusing to add the ensemble's panes to the tmux session now under %q; nothing was added to it (if that session is not needed, end it and retry, so NTM creates a session for the ensemble): %w", sessionName, err)
+		}
+		return current, nil
 	}, nil
 }
 
 // checkSessionForModes makes the checks ensureSessionPanesForModes makes
 // before it adds anything to an ensemble's session: tmux is installed, the
 // name is valid, whether a session holds the name and, when one does, that it
-// is the session the ensemble is bound to (boundSessionCheck). exists reports
-// whether a session holds the name; requireBound, set only then, repeats the
-// binding check before each later pane. A resume or rerun also makes these
-// checks before it changes any saved state of the run, so a refusal leaves
-// the run as it was.
-func checkSessionForModes(ctx context.Context, client *tmux.Client, sessionName string) (exists bool, requireBound func(context.Context) error, err error) {
+// is the session the ensemble is bound to (boundSessionCheck). held is the
+// session holding the name, nil when none does; requireBound, set only then,
+// repeats the binding check before each later pane. A resume or rerun also
+// makes these checks before it changes any saved state of the run, so a
+// refusal leaves the run as it was.
+func checkSessionForModes(ctx context.Context, client *tmux.Client, sessionName string) (held *tmux.SessionLifetime, requireBound func(context.Context) (tmux.SessionLifetime, error), err error) {
 	if err := tmux.EnsureInstalled(); err != nil {
-		return false, nil, err
+		return nil, nil, err
 	}
 	if err := tmux.ValidateSessionName(sessionName); err != nil {
-		return false, nil, fmt.Errorf("invalid session name %q: %w", sessionName, err)
+		return nil, nil, fmt.Errorf("invalid session name %q: %w", sessionName, err)
 	}
 	// A failed check is not an absent session: the ensemble's own session
 	// may hold the name, and creating one would only be refused.
-	exists, err = client.SessionExistsContext(ctx, sessionName)
+	exists, err := client.SessionExistsContext(ctx, sessionName)
 	if err != nil {
-		return false, nil, fmt.Errorf("check whether ensemble session %q exists: %w", sessionName, err)
+		return nil, nil, fmt.Errorf("check whether ensemble session %q exists: %w", sessionName, err)
 	}
 	if !exists {
-		return false, nil, nil
+		return nil, nil, nil
 	}
 	// The name is held: panes are added only if it is held by the ensemble's
 	// own session.
 	requireBound, err = boundSessionCheck(client, sessionName)
 	if err != nil {
-		return true, nil, err
+		return nil, nil, err
 	}
-	if err := requireBound(ctx); err != nil {
-		return true, nil, err
+	holder, err := requireBound(ctx)
+	if err != nil {
+		return nil, nil, err
 	}
-	return true, requireBound, nil
+	return &holder, requireBound, nil
+}
+
+// resizeEnsembleWindow widens the first window of the tmux session target
+// names (a session ID) for an ensemble's panes. A failure is ignored: the
+// panes still work in a smaller window.
+func resizeEnsembleWindow(ctx context.Context, client *tmux.Client, target string) {
+	if firstWin, err := client.GetFirstWindowContext(ctx, target); err == nil {
+		_, _ = client.RunContext(ctx, "resize-window", "-t", tmux.ExactTarget(fmt.Sprintf("%s:%d", target, firstWin)), "-x", "240", "-y", "80")
+	}
 }
 
 // newRecoveredSession is the state saved for an ensemble run that is resumed
@@ -1871,7 +1884,7 @@ func (m *EnsembleManager) ensureSessionPanesForModes(
 	agentType string,
 ) ([]ModeAssignment, map[string]string, error) {
 	client := m.tmuxClient()
-	exists, requireBound, err := checkSessionForModes(ctx, client, sessionName)
+	held, requireBound, err := checkSessionForModes(ctx, client, sessionName)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1887,7 +1900,7 @@ func (m *EnsembleManager) ensureSessionPanesForModes(
 
 	now := time.Now().UTC()
 
-	if !exists {
+	if held == nil {
 		// The binding to the session created below is kept with the
 		// ensemble's saved state, which a run that is resumed or rerun
 		// without one does not have yet. If no session comes of it, that
@@ -1931,15 +1944,23 @@ func (m *EnsembleManager) ensureSessionPanesForModes(
 			}
 			return fail(fmt.Errorf("create ensemble session %q: %w", sessionName, createErr))
 		}
-		if firstWin, winErr := client.GetFirstWindowContext(ctx, sessionName); winErr == nil {
-			_, _ = client.RunContext(ctx, "resize-window", "-t", tmux.ExactTarget(fmt.Sprintf("%s:%d", sessionName, firstWin)), "-x", "240", "-y", "80")
+		// The ensemble is now bound to the session new-session created,
+		// which held the name when createEnsembleSession checked. Other work
+		// can take the name at any time after, so the session is resized,
+		// its agents launched and its panes listed by its ID, as the
+		// orchestrator set it up: what holds the name then is neither
+		// resized nor launched into nor taken for the ensemble's panes.
+		created := createRes.Sessions[0].Lifetime
+		if created == nil {
+			return fail(fmt.Errorf("create ensemble session %q: the created session was not identified", sessionName))
 		}
-		if _, launchErr := launcher.LaunchSession(ctx, spec, 150*time.Millisecond); launchErr != nil {
+		resizeEnsembleWindow(ctx, client, created.ID)
+		if _, launchErr := launcher.LaunchSessionTarget(ctx, spec, created.ID, 150*time.Millisecond); launchErr != nil {
 			return fail(fmt.Errorf("launch agents in session %q: %w", sessionName, launchErr))
 		}
-		panes, err := client.GetPanesContext(ctx, sessionName)
+		panes, err := client.ListSessionLifetimePanesContext(ctx, *created)
 		if err != nil {
-			return fail(fmt.Errorf("get panes for session %q: %w", sessionName, err))
+			return fail(fmt.Errorf("get panes for session %q (%s): %w", sessionName, created.ID, err))
 		}
 		targets := buildPaneTargetMap(sessionName, panes)
 		assignments := make([]ModeAssignment, 0, len(modeIDs))
@@ -1956,21 +1977,21 @@ func (m *EnsembleManager) ensureSessionPanesForModes(
 		return assignments, targets, nil
 	}
 
-	// The name is held by the ensemble's own session (checkSessionForModes);
-	// that is checked again before each pane.
-	if firstWin, winErr := client.GetFirstWindowContext(ctx, sessionName); winErr == nil {
-		_, _ = client.RunContext(ctx, "resize-window", "-t", tmux.ExactTarget(fmt.Sprintf("%s:%d", sessionName, firstWin)), "-x", "240", "-y", "80")
-	}
+	// The name is held by the ensemble's own session (checkSessionForModes).
+	// It is resized, and its panes are listed, split and launched, by its ID,
+	// so other work that takes the name meanwhile is not resized and gets
+	// none of them; the name is checked again before each pane.
+	resizeEnsembleWindow(ctx, client, held.ID)
 
 	assignments := make([]ModeAssignment, 0, len(modeIDs))
 	targets := make(map[string]string, len(modeIDs)*2)
 	for i, modeID := range modeIDs {
 		if i > 0 {
-			if err := requireBound(ctx); err != nil {
+			if _, err := requireBound(ctx); err != nil {
 				return nil, nil, err
 			}
 		}
-		title, paneID, err := m.spawnIsolatedModePane(ctx, sessionName, projectDir, agentType)
+		title, paneID, err := m.spawnIsolatedModePane(ctx, sessionName, *held, projectDir, agentType)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1987,7 +2008,10 @@ func (m *EnsembleManager) ensureSessionPanesForModes(
 	return assignments, targets, nil
 }
 
-func (m *EnsembleManager) spawnIsolatedModePane(ctx context.Context, sessionName, projectDir, agentType string) (string, string, error) {
+// spawnIsolatedModePane adds a pane for one mode to session, the ensemble's
+// tmux session held under sessionName, addressing it by its ID, and launches
+// the mode's agent in it.
+func (m *EnsembleManager) spawnIsolatedModePane(ctx context.Context, sessionName string, session tmux.SessionLifetime, projectDir, agentType string) (string, string, error) {
 	client := m.tmuxClient()
 	orchestrator := m.sessionOrchestrator()
 	orchestrator.TmuxClient = client
@@ -1995,9 +2019,9 @@ func (m *EnsembleManager) spawnIsolatedModePane(ctx context.Context, sessionName
 	launcher.TmuxClient = client
 	launcher.SessionOrchestrator = orchestrator
 
-	existingPanes, err := client.GetPanesContext(ctx, sessionName)
+	existingPanes, err := client.ListSessionLifetimePanesContext(ctx, session)
 	if err != nil {
-		return "", "", fmt.Errorf("list panes in session %q: %w", sessionName, err)
+		return "", "", fmt.Errorf("list panes in session %q (%s): %w", sessionName, session.ID, err)
 	}
 	usedTitles := make(map[string]bool, len(existingPanes))
 	nextIdx := len(existingPanes) + 1
@@ -2020,9 +2044,9 @@ func (m *EnsembleManager) spawnIsolatedModePane(ctx context.Context, sessionName
 	if strings.TrimSpace(splitDir) == "" {
 		splitDir, _ = os.Getwd()
 	}
-	paneID, err := client.SplitWindowContext(ctx, sessionName, splitDir)
+	paneID, err := client.SplitWindowContext(ctx, session.ID, splitDir)
 	if err != nil {
-		return "", "", fmt.Errorf("split pane in session %q: %w", sessionName, err)
+		return "", "", fmt.Errorf("split pane in session %q (%s): %w", sessionName, session.ID, err)
 	}
 	paneID = strings.TrimSpace(paneID)
 
@@ -2046,7 +2070,7 @@ func (m *EnsembleManager) spawnIsolatedModePane(ctx context.Context, sessionName
 		AgentType: agentType,
 		Project:   projectDir,
 	}
-	launchRes, err := launcher.LaunchAgentInPane(ctx, sessionName, paneSpec)
+	launchRes, err := launcher.LaunchAgentInPaneTarget(ctx, sessionName, session.ID, paneSpec)
 	if err != nil || launchRes == nil || !launchRes.Success {
 		if err == nil && launchRes != nil {
 			err = errors.New(launchRes.Error)

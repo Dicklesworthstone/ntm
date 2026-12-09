@@ -411,15 +411,22 @@ type PendingRotationsResult struct {
 	Count   int                   `json:"count"`
 }
 
-// PendingRotationInfo contains info about a pending rotation for display
+// PendingRotationInfo contains info about a pending rotation for display.
+// Triggers are the checks recorded as raising the request
+// (PendingRotation.RecordedTriggers), empty for a request stored before
+// triggers were recorded. LastResult is the outcome of the last action taken
+// on the request, kept when that action left it open (compaction refused or
+// not resolving it) or failed; LastError repeats its error.
 type PendingRotationInfo struct {
 	AgentID            string                            `json:"agent_id"`
 	SessionName        string                            `json:"session_name"`
 	ContextPercent     float64                           `json:"context_percent"`
 	TimeoutSeconds     int                               `json:"timeout_seconds"`
 	CreatedAt          string                            `json:"created_at"`
+	Triggers           []ctxmon.RotationTriggerHit       `json:"triggers,omitempty"`
 	SelectedAction     string                            `json:"selected_action,omitempty"`
 	ExecutionState     string                            `json:"execution_state,omitempty"`
+	LastResult         *ctxmon.RotationResult            `json:"last_result,omitempty"`
 	LastError          string                            `json:"last_error,omitempty"`
 	ExecutionID        string                            `json:"execution_id,omitempty"`
 	ContinuationPhase  string                            `json:"continuation_phase,omitempty"`
@@ -457,6 +464,7 @@ func (r *PendingRotationsResult) Text(w io.Writer) error {
 		fmt.Fprintf(w, "  Context: %.1f%%\n", p.ContextPercent)
 		fmt.Fprintf(w, "  Timeout: %s%ds%s\n", colorize(timeoutColor), p.TimeoutSeconds, colorize(t.Text))
 		fmt.Fprintf(w, "  Created: %s\n", p.CreatedAt)
+		fmt.Fprintf(w, "  Triggers: %s\n", formatPendingRotationTriggers(p.Triggers))
 		if p.ExecutionState != "" {
 			fmt.Fprintf(w, "  Confirmation: %s (%s)\n", p.SelectedAction, p.ExecutionState)
 			fmt.Fprintf(w, "  Execution: %s\n", p.ExecutionID)
@@ -470,9 +478,14 @@ func (r *PendingRotationsResult) Text(w io.Writer) error {
 			if p.Resolution != nil {
 				fmt.Fprintf(w, "  Operator decision: %s (%q)\n", p.Resolution.Action, p.Resolution.Reason)
 			}
-			if p.LastError != "" {
-				fmt.Fprintf(w, "  Last error: %s\n", p.LastError)
-			}
+		}
+		// An action that left the request open (compaction refused, or one
+		// that did not resolve it) clears the confirmation but keeps its
+		// outcome, so the last result is shown whatever the state.
+		if p.LastResult != nil {
+			fmt.Fprintf(w, "  Last result: %s\n", formatPendingRotationResult(p.LastResult))
+		}
+		if p.ExecutionState != "" {
 			if len(p.RecoveryActions) > 0 {
 				actions := make([]string, len(p.RecoveryActions))
 				for i, action := range p.RecoveryActions {
@@ -494,6 +507,56 @@ func (r *PendingRotationsResult) Text(w io.Writer) error {
 
 func (r *PendingRotationsResult) JSON() interface{} {
 	return r
+}
+
+// formatPendingRotationTriggers describes the checks that raised a request,
+// each with the threshold it crossed in that check's units.
+func formatPendingRotationTriggers(triggers []ctxmon.RotationTriggerHit) string {
+	if len(triggers) == 0 {
+		return "not recorded"
+	}
+	parts := make([]string, len(triggers))
+	for i, hit := range triggers {
+		if hit.Threshold <= 0 {
+			parts[i] = string(hit.Trigger)
+			continue
+		}
+		switch hit.Trigger {
+		case ctxmon.RotationTriggerRotateThreshold:
+			parts[i] = fmt.Sprintf("%s (usage at or above %.4g%%)", hit.Trigger, hit.Threshold)
+		case ctxmon.RotationTriggerUsagePercent:
+			parts[i] = fmt.Sprintf("%s (usage above %.4g%%)", hit.Trigger, hit.Threshold)
+		case ctxmon.RotationTriggerTokensAbove:
+			parts[i] = fmt.Sprintf("%s (more than %.0f tokens)", hit.Trigger, hit.Threshold)
+		case ctxmon.RotationTriggerSessionAge:
+			parts[i] = fmt.Sprintf("%s (session older than %.4gh)", hit.Trigger, hit.Threshold)
+		default:
+			parts[i] = fmt.Sprintf("%s (threshold %.4g)", hit.Trigger, hit.Threshold)
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
+// formatPendingRotationResult describes the outcome of the last action taken
+// on a request: its state, whether the rotation is still due, when, and why.
+func formatPendingRotationResult(result *ctxmon.RotationResult) string {
+	outcome := string(result.State)
+	if outcome == "" {
+		outcome = "failed"
+		if result.Success {
+			outcome = "succeeded"
+		}
+	}
+	if result.RotationDue {
+		outcome += ", rotation still due"
+	}
+	if !result.Timestamp.IsZero() {
+		outcome += " at " + result.Timestamp.Local().Format("15:04:05")
+	}
+	if result.Error != "" {
+		outcome += ": " + result.Error
+	}
+	return outcome
 }
 
 func runContextRotationPending(ctx context.Context, sessionFilter string) error {
@@ -526,8 +589,10 @@ func runContextRotationPending(ctx context.Context, sessionFilter string) error 
 			ContextPercent:  p.ContextPercent,
 			TimeoutSeconds:  p.RemainingSeconds(),
 			CreatedAt:       p.CreatedAt.Local().Format("15:04:05"),
+			Triggers:        p.RecordedTriggers(),
 			SelectedAction:  string(p.SelectedAction),
 			ExecutionState:  string(p.ExecutionState),
+			LastResult:      p.Result,
 			LastError:       lastError,
 			ExecutionID:     p.ExecutionID,
 			RetryAllowed:    contextRotationRetryAllowed(p),

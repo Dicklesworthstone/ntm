@@ -547,3 +547,101 @@ func TestRotateContextHistorySeparatesAvertedRequests(t *testing.T) {
 		t.Fatalf("history footer does not label entries correctly:\n%s", rendered)
 	}
 }
+
+// bd-ugapx: `rotate context pending` (text) showed neither the checks that
+// raised a request nor the outcome of the last action taken on it. Confirming
+// a session-age request with compaction is refused and reopens the request
+// with that outcome kept as its last result, which only the JSON's
+// last_error carried; an operator reading the text saw a plain open request
+// and could only learn why by trying compaction again. Both are now shown,
+// for requests with recorded triggers and for one stored by a build that
+// recorded a single trigger.
+func TestRotateContextPendingTextShowsTriggersAndLastResult(t *testing.T) {
+	isolateContextRotationStores(t)
+	now := time.Now()
+	for _, pending := range []*ctxmon.PendingRotation{
+		{
+			AgentID: "demo__cc_1", SessionName: "demo", PaneID: "%1", ContextPercent: 42,
+			CreatedAt: now, TimeoutAt: now.Add(10 * time.Minute),
+			Triggers: []ctxmon.RotationTriggerHit{
+				{Trigger: ctxmon.RotationTriggerSessionAge, Threshold: 12},
+				{Trigger: ctxmon.RotationTriggerUsagePercent, Threshold: 80},
+			},
+		},
+		{
+			AgentID: "demo__cod_2", SessionName: "demo", PaneID: "%2", ContextPercent: 51,
+			CreatedAt: now, TimeoutAt: now.Add(10 * time.Minute),
+			Trigger: ctxmon.RotationTriggerTokensAbove, TriggerThreshold: 150000,
+		},
+	} {
+		if err := ctxmon.AddPendingRotation(pending); err != nil {
+			t.Fatalf("AddPendingRotation(%s): %v", pending.AgentID, err)
+		}
+	}
+
+	refused := ctxmon.ConfirmPendingRotationContext(t.Context(), "demo__cc_1", ctxmon.ConfirmCompact, 0, false, nil)
+	if refused.Success || !refused.RotationDue || !strings.Contains(refused.Error, "refusing to compact") {
+		t.Fatalf("compacting a session-age request = %+v, want a refusal that leaves it due", refused)
+	}
+
+	runPending := func() string {
+		t.Helper()
+		out, err := captureStdout(t, func() error {
+			cmd := newRotateContextCmd()
+			cmd.SetArgs([]string{"pending"})
+			return cmd.ExecuteContext(t.Context())
+		})
+		if err != nil {
+			t.Fatalf("rotate context pending: %v\n%s", err, out)
+		}
+		return out
+	}
+	text := runPending()
+	block := func(agentID string) string {
+		t.Helper()
+		_, rest, found := strings.Cut(text, " "+agentID+"\n")
+		if !found {
+			t.Fatalf("pending text has no entry for %s:\n%s", agentID, text)
+		}
+		entry, _, _ := strings.Cut(rest, "Agent:")
+		return entry
+	}
+
+	age := block("demo__cc_1")
+	if !strings.Contains(age, "  Triggers: session_age (session older than 12h), usage_percent (usage above 80%)\n") {
+		t.Fatalf("session-age request does not show what raised it:\n%s", age)
+	}
+	if !strings.Contains(age, "  Last result: pending, rotation still due at ") || !strings.Contains(age, ": "+refused.Error+"\n") {
+		t.Fatalf("session-age request does not show its refused compaction (%q) as its last result:\n%s", refused.Error, age)
+	}
+	legacy := block("demo__cod_2")
+	if !strings.Contains(legacy, "  Triggers: tokens_above (more than 150000 tokens)\n") {
+		t.Fatalf("single-trigger request does not show its recorded trigger:\n%s", legacy)
+	}
+	if strings.Contains(legacy, "Last result") {
+		t.Fatalf("a request no action was taken on shows a last result:\n%s", legacy)
+	}
+
+	// The JSON carries the same: the triggers and the whole last result.
+	jsonOutput = true
+	var decoded struct {
+		Pending []map[string]any `json:"pending"`
+	}
+	if raw := runPending(); json.Unmarshal([]byte(raw), &decoded) != nil || len(decoded.Pending) != 2 {
+		t.Fatalf("pending JSON = %q", raw)
+	}
+	for _, entry := range decoded.Pending {
+		triggers, _ := entry["triggers"].([]any)
+		result, _ := entry["last_result"].(map[string]any)
+		switch entry["agent_id"] {
+		case "demo__cc_1":
+			if len(triggers) != 2 || result == nil || result["rotation_due"] != true || result["error"] != refused.Error || entry["last_error"] != refused.Error {
+				t.Fatalf("session-age request JSON lacks its triggers or last result: %+v", entry)
+			}
+		case "demo__cod_2":
+			if len(triggers) != 1 || result != nil {
+				t.Fatalf("single-trigger request JSON = %+v, want its one trigger and no result", entry)
+			}
+		}
+	}
+}

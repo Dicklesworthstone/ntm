@@ -218,7 +218,7 @@ func TestLaunchAgentInPaneContextCancellation(t *testing.T) {
 		Project:   "/tmp",
 	}
 
-	result, err := launcher.LaunchAgentInPane(ctx, "test", paneSpec)
+	result, err := launcher.LaunchAgentInPaneTarget(ctx, "test", "", paneSpec)
 
 	if err == nil {
 		t.Error("expected error for cancelled context")
@@ -240,7 +240,7 @@ func TestLaunchAgentInPaneInvalidPath(t *testing.T) {
 		Project:   "/nonexistent/path/12345",
 	}
 
-	result, err := launcher.LaunchAgentInPane(context.Background(), "test", paneSpec)
+	result, err := launcher.LaunchAgentInPaneTarget(context.Background(), "test", "", paneSpec)
 
 	if err == nil {
 		t.Error("expected error for invalid path")
@@ -263,7 +263,7 @@ func TestLaunchAgentInPaneRejectsProjectFile(t *testing.T) {
 	}
 
 	launcher := NewPaneLauncher().WithValidatePaths(true)
-	result, err := launcher.LaunchAgentInPane(context.Background(), "test", PaneSpec{
+	result, err := launcher.LaunchAgentInPaneTarget(context.Background(), "test", "", PaneSpec{
 		Index:     1,
 		AgentType: "cc",
 		Project:   projectFile,

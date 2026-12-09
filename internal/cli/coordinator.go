@@ -189,11 +189,11 @@ func resolveCoordinatorIdentity(ctx context.Context, client *agentmail.Client, s
 }
 
 var (
-	coordinatorSessionExists  = tmux.SessionExists
-	coordinatorGetPanes       = tmux.GetPanes
-	coordinatorPaneCurrentDir = func(paneID string) (string, error) {
-		return tmux.DefaultClient.Run("display-message", "-p", "-t", tmux.ExactTarget(paneID), "#{pane_current_path}")
-	}
+	coordinatorSessionExists = tmux.SessionExists
+	coordinatorGetPanes      = tmux.GetPanes
+	// coordinatorPaneCurrentDir reads a pane's current directory. A pane
+	// that no longer exists is tmux's error, never an empty path.
+	coordinatorPaneCurrentDir = robot.PaneCurrentPathContext
 )
 
 func newCoordinatorCmd() *cobra.Command {
@@ -919,7 +919,11 @@ func resolveCoordinatorProjectKey(ctx context.Context, session string, inferred 
 	if session == "" {
 		return "", errors.New("session is required")
 	}
-	if coordinatorSessionExists(session) {
+	// A pane that ended after the panes were listed is reported missing by
+	// its directory lookup. The listing is then stale, not evidence about
+	// the project: the panes are listed once more, and a session that ended
+	// meanwhile resolves below like any session that is not running.
+	for attempt := 1; coordinatorSessionExists(session); attempt++ {
 		panes, err := coordinatorGetPanes(session)
 		if err != nil {
 			return "", fmt.Errorf("resolve live coordinator panes for %s: %w", session, err)
@@ -927,11 +931,16 @@ func resolveCoordinatorProjectKey(ctx context.Context, session string, inferred 
 		if len(panes) == 0 {
 			return "", fmt.Errorf("resolve live coordinator project for %s: session has no panes", session)
 		}
-		projectKey, err := robot.ResolveLiveSessionProject(session, panes, coordinatorPaneCurrentDir)
-		if err != nil {
-			return "", err
+		projectKey, err := robot.ResolveLiveSessionProject(session, panes, func(paneID string) (string, error) {
+			return coordinatorPaneCurrentDir(ctx, paneID)
+		})
+		if err == nil {
+			return projectKey, nil
 		}
-		return projectKey, nil
+		if attempt == 1 && coordinatorPaneEnded(err) {
+			continue
+		}
+		return "", err
 	}
 
 	var projectKey string
@@ -950,6 +959,17 @@ func resolveCoordinatorProjectKey(ctx context.Context, session string, inferred 
 		return "", errors.New("getting project root failed")
 	}
 	return projectKey, nil
+}
+
+// coordinatorPaneEnded reports whether resolving a session's project failed
+// because tmux no longer has a pane that was listed (or its session, or its
+// server).
+func coordinatorPaneEnded(err error) bool {
+	switch tmux.ClassifyCommandError(err).Kind {
+	case tmux.CommandErrorPaneNotFound, tmux.CommandErrorSessionNotFound, tmux.CommandErrorNoServer:
+		return true
+	}
+	return false
 }
 
 func loadCoordinatorRuntimeConfig() coordinator.CoordinatorConfig {

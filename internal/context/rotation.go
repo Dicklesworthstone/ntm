@@ -361,6 +361,23 @@ func (p *PendingRotation) IsExpired() bool {
 	return p.ExecutionState == "" && time.Now().After(p.TimeoutAt)
 }
 
+// RecordedTriggers returns every check recorded as raising the request, with
+// the threshold each crossed, in the units given at PendingRotation.Triggers:
+// its Triggers, or the single Trigger and TriggerThreshold recorded by a build
+// that predates them, or none for a request stored before triggers were
+// recorded.
+func (p *PendingRotation) RecordedTriggers() []RotationTriggerHit {
+	return slices.Clone(p.triggerHits())
+}
+
+// CompactionRefusal returns why confirming this request with compaction is
+// refused, or "" when compaction may resolve it. It is the rule confirmation
+// itself applies (a request raised, even in part, by session age is resolved
+// only by rotating), for callers that offer the actions.
+func (p *PendingRotation) CompactionRefusal() string {
+	return p.compactionRefusal()
+}
+
 func clonePendingRotation(p *PendingRotation) *PendingRotation {
 	if p == nil {
 		return nil

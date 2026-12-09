@@ -9,6 +9,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -1141,6 +1143,260 @@ func TestResumeAddsPanesOnlyToTheSessionTheEnsembleIsBoundTo(t *testing.T) {
 			}
 			if (before.StopBinding == nil) != (after.StopBinding == nil) || (after.StopBinding != nil && *after.StopBinding != *before.StopBinding) || after.Status != before.Status {
 				t.Fatalf("adding panes changed the ensemble's binding or status: %+v -> %+v", before, after)
+			}
+		})
+	}
+}
+
+// takeOverEnsembleName prepares the race of the bd-uinsg tests on the private
+// tmux server behind privateTmux. Immediately before the nth command
+// containing trigger, the ensemble's session is renamed from name to
+// name+"-renamed" and other work is created under the name: its one pane is
+// an idle shell titled title with the ensemble's agent type, which is what
+// another ensemble run under the same name holds. send-keys always fails, so
+// no agent command is typed anywhere. With remote, every command goes through
+// an ssh stand-in that runs it on this host, against the same server, and
+// sshCalls logs them. NTM_TMUX_BINARY is the race passthrough too, so a
+// default-client step reaches the same server.
+func takeOverEnsembleName(t *testing.T, privateTmux, name, title, trigger string, nth int, remote bool) (client *tmux.Client, race testutil.TmuxRace, sshCalls string) {
+	t.Helper()
+	q := tmux.ShellQuote
+	takeover := fmt.Sprintf("set -eu\nT=%s\n\"$T\" rename-session -t %s %s\n\"$T\" new-session -d -s %s\n"+
+		"\"$T\" select-pane -t %s -T %s\n\"$T\" set-option -p -t %s allow-set-title off\n\"$T\" set-option -p -t %s %s %s\n",
+		q(privateTmux), q("="+name), q(name+"-renamed"), q(name),
+		q("="+name+":"), q(title), q("="+name+":"), q("="+name+":"), tmux.PaneAgentTypeOption, q(string(tmux.ParsePaneAgentTypeOption("cc"))))
+	noLaunch := filepath.Join(t.TempDir(), "tmux-no-send-keys")
+	refuse := "#!/bin/sh\n[ \"$1\" = send-keys ] && { echo 'send-keys refused by the test' >&2; exit 1; }\nexec " + q(privateTmux) + " \"$@\"\n"
+	if err := os.WriteFile(noLaunch, []byte(refuse), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	race = testutil.NewTmuxRace(t, t.TempDir(), noLaunch, trigger, nth, takeover)
+	t.Setenv("NTM_TMUX_BINARY", race.Binary)
+	client = tmux.NewClient("")
+	client.Binary = race.Binary
+	if remote {
+		// ssh -- HOST COMMAND runs COMMAND here, as the remote host's shell
+		// would; its tmux is the race passthrough, first on PATH.
+		bin := t.TempDir()
+		sshCalls = filepath.Join(bin, "ssh.calls")
+		for file, script := range map[string]string{
+			"tmux": "#!/bin/sh\nexec " + q(race.Binary) + " \"$@\"\n",
+			"ssh":  "#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + q(sshCalls) + "\n[ \"$1\" = -- ] && shift\nshift\nexec /bin/sh -c \"$1\"\n",
+		} {
+			if err := os.WriteFile(filepath.Join(bin, file), []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+		client = tmux.NewClient("ensemble-host.invalid")
+	}
+	return client, race, sshCalls
+}
+
+// checkEnsembleNameTakeover fails t unless the work that took name over, its
+// one pane titled title, received nothing (no logged command named one of its
+// panes, it holds only that pane, its window kept its size) and the agent
+// launch was attempted in a pane of the ensemble's session, now under
+// name+"-renamed". It returns the panes of the ensemble's session.
+func checkEnsembleNameTakeover(t *testing.T, privateTmux, name, title, calls string) (ensemblePanes []string) {
+	t.Helper()
+	list := func(session, format string) []string {
+		t.Helper()
+		out, err := exec.Command(privateTmux, "list-panes", "-s", "-t", "="+session, "-F", format).CombinedOutput()
+		if err != nil {
+			t.Fatalf("list panes of %s: %v: %s", session, err, out)
+		}
+		return strings.Split(strings.TrimSpace(string(out)), "\n")
+	}
+	replacement := list(name, "#{pane_id}")
+	ensemblePanes = list(name+"-renamed", "#{pane_id}")
+	launchedInEnsemble := false
+	for _, line := range strings.Split(calls, "\n") {
+		fields := strings.Fields(line)
+		for _, field := range fields {
+			if slices.Contains(replacement, field) {
+				t.Fatalf("the work now under %q (panes %v) was addressed: %q\n%s", name, replacement, line, calls)
+			}
+		}
+		if len(fields) > 2 && fields[0] == "send-keys" && fields[1] == "-t" && slices.Contains(ensemblePanes, fields[2]) {
+			launchedInEnsemble = true
+		}
+	}
+	if len(replacement) != 1 {
+		t.Fatalf("the work now under %q received panes: %v\n%s", name, replacement, calls)
+	}
+	if titles := list(name, "#{pane_title}"); titles[0] != title {
+		t.Fatalf("the work now under %q does not hold a pane titled %q (titles %v); the takeover is not the one under test", name, title, titles)
+	}
+	if size := list(name, "#{window_width}x#{window_height}"); size[0] == "240x80" {
+		t.Fatalf("the work now under %q was resized to %s:\n%s", name, size[0], calls)
+	}
+	if !launchedInEnsemble {
+		t.Fatalf("no agent launch was attempted in the ensemble's session (panes %v):\n%s", ensemblePanes, calls)
+	}
+	return ensemblePanes
+}
+
+// bd-uinsg: once NTM had created the ensemble's session, or found the
+// session the ensemble is bound to under its name, ensureSessionPanesForModes
+// still resized the window, listed the panes, launched the agents and (on
+// resume or rerun) split new panes by the session's name. Work that took the
+// name in between (the ensemble's session renamed away and another created
+// under the name, holding a pane with the ensemble's title, as another
+// ensemble run would) had its window resized, received the ensemble's pane,
+// had the ensemble's agent launched into its own pane, or had its panes
+// returned as the ensemble's targets. Every step now addresses the ensemble's
+// session by its ID, so the launch goes to the ensemble's own pane, and a run
+// whose session no longer holds the name fails instead of returning another
+// session's panes. The takeover lands just before the named command, after
+// the last check of the binding. Each case also runs through the SSH
+// transport, where the session ID must survive the remote shell.
+//
+// No-Claim: a session ID names one session only within one tmux server; a
+// server restarted on the same socket between the check and the launch is
+// not exercised.
+func TestEnsembleSetupAddressesItsSessionByID(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// bound: the ensemble's session already holds the name and the
+		// ensemble is bound to it (resume or rerun); otherwise NTM creates it.
+		bound     bool
+		replaceAt string
+		remote    bool
+	}{
+		{name: "the session NTM created", replaceAt: "resize-window"},
+		{name: "the session the ensemble is bound to", bound: true, replaceAt: "split-window"},
+		{name: "the session NTM created, over ssh", replaceAt: "resize-window", remote: true},
+		{name: "the session the ensemble is bound to, over ssh", bound: true, replaceAt: "split-window", remote: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			seedDefaultStateStoreHome(t)
+			const name = "setup-by-id"
+			renamed := name + "-renamed"
+			privateTmux := privateEnsembleTmux(t)
+			run := func(args ...string) string {
+				t.Helper()
+				out, err := exec.Command(privateTmux, args...).CombinedOutput()
+				if err != nil {
+					t.Fatalf("tmux %s: %v: %s", strings.Join(args, " "), err, out)
+				}
+				return strings.TrimSpace(string(out))
+			}
+			if tc.bound {
+				if err := SaveSession(name, &EnsembleSession{SessionName: name, Question: "Which session is the ensemble's?", Status: EnsembleActive, SynthesisStrategy: StrategyManual}); err != nil {
+					t.Fatal(err)
+				}
+				run("new-session", "-d", "-s", name, "/bin/sleep", "600")
+				direct := tmux.NewClient("")
+				direct.Binary = privateTmux
+				bound, err := direct.ObserveSessionLifetimeContext(context.Background(), name)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := recordCreatedSession(name, bound); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// The mode's pane is the first of a created session, the second of
+			// a bound one (after the session's own pane).
+			title := tmux.FormatPaneName(name, "cc", 1, "")
+			if tc.bound {
+				title = tmux.FormatPaneName(name, "cc", 2, "")
+			}
+			client, race, sshCalls := takeOverEnsembleName(t, privateTmux, name, title, tc.replaceAt, 1, tc.remote)
+			m := NewEnsembleManager()
+			m.TmuxClient = client
+			_, targets, err := m.ensureSessionPanesForModes(context.Background(), name, t.TempDir(), "Which session is the ensemble's?", StrategyManual, []string{"deductive"}, "cc")
+			calls := race.CallLog(t)
+			if ran, hookLog := race.HookRan(); !ran {
+				t.Fatalf("the replacement never ran (hook log %q):\n%s", hookLog, calls)
+			}
+
+			ensemblePanes := checkEnsembleNameTakeover(t, privateTmux, name, title, calls)
+			if size := run("display-message", "-p", "-t", "="+renamed+":", "#{window_width}x#{window_height}"); size != "240x80" {
+				t.Fatalf("the ensemble's session was not resized (%s):\n%s", size, calls)
+			}
+			if tc.bound {
+				titles := run("list-panes", "-s", "-t", "="+renamed, "-F", "#{pane_title}")
+				if !slices.Contains(strings.Split(titles, "\n"), title) {
+					t.Fatalf("the ensemble's session did not receive the mode's pane %q (titles %q):\n%s", title, titles, calls)
+				}
+			}
+			for target, paneID := range targets {
+				if !slices.Contains(ensemblePanes, paneID) {
+					t.Fatalf("target %s is pane %s, not one of the ensemble's %v:\n%s", target, paneID, ensemblePanes, calls)
+				}
+			}
+			if err == nil || targets != nil {
+				t.Fatalf("setup whose session lost its name = %v (targets %v), want a failure:\n%s", err, targets, calls)
+			}
+			if !tc.bound && !errors.Is(err, tmux.ErrSessionIdentityChanged) {
+				t.Fatalf("setup of a created session that lost its name = %v, want tmux.ErrSessionIdentityChanged", err)
+			}
+			// The launch into the ensemble's own pane is what failed: the
+			// test's send-keys always fails.
+			if tc.bound && !strings.Contains(err.Error(), "launch agent in pane "+strconv.Quote(title)) {
+				t.Fatalf("setup of a bound session that lost its name failed before its launch: %v", err)
+			}
+			if tc.remote {
+				if transported, err := os.ReadFile(sshCalls); err != nil || !strings.Contains(string(transported), "resize-window") || !strings.Contains(string(transported), "send-keys") {
+					t.Fatalf("the setup did not run over ssh: %q, %v", transported, err)
+				}
+			}
+		})
+	}
+}
+
+// bd-uinsg: after createEnsembleSession bound the ensemble to the session
+// new-session created, SpawnEnsemble listed its panes and launched its agents
+// by the session's name, and the launcher resolved the session's window with
+// the default tmux client rather than the manager's. Work that took the name
+// in between, holding a pane with the ensemble's title as another ensemble run
+// under the name would, had the ensemble's agent launched into that pane. The
+// panes are now listed, and the agents launched, in the created session by its
+// ID, with the manager's client. The takeover lands just before the launcher
+// resolves the session's window, after the panes were listed (the first
+// list-windows is the creation's layout); send-keys always fails, so nothing
+// is typed and the spawn ends with that launch failure. It also runs through
+// the SSH transport.
+func TestSpawnEnsembleLaunchesOnlyIntoTheSessionItCreated(t *testing.T) {
+	for _, remote := range []bool{false, true} {
+		t.Run(fmt.Sprintf("remote=%t", remote), func(t *testing.T) {
+			seedDefaultStateStoreHome(t)
+			const name = "spawn-by-id"
+			privateTmux := privateEnsembleTmux(t)
+			title := tmux.FormatPaneName(name, "cc", 1, "")
+			// Creating two panes runs list-windows twice (the split and the
+			// layout); the third is the launcher's.
+			client, race, sshCalls := takeOverEnsembleName(t, privateTmux, name, title, "list-windows", 3, remote)
+			m := NewEnsembleManager()
+			m.TmuxClient = client
+			m.Catalog = testModeCatalog(t)
+			m.Registry = NewEnsembleRegistry(nil, m.Catalog)
+			_, err := m.SpawnEnsemble(context.Background(), &EnsembleConfig{
+				SessionName: name,
+				Question:    "Which session did NTM create?",
+				Modes:       []string{"deductive", "abductive"},
+				ProjectDir:  t.TempDir(),
+				SkipInject:  true,
+			})
+			if _, statErr := os.Stat(race.Calls); statErr != nil {
+				t.Fatalf("spawn ran no tmux command: %v", err)
+			}
+			calls := race.CallLog(t)
+			if ran, hookLog := race.HookRan(); !ran {
+				t.Fatalf("the replacement never ran (hook log %q); spawn = %v:\n%s", hookLog, err, calls)
+			}
+
+			checkEnsembleNameTakeover(t, privateTmux, name, title, calls)
+			if err == nil || !strings.Contains(err.Error(), "launch ensemble agents") {
+				t.Fatalf("spawn = %v, want the failure of its launch into its own pane (the test's send-keys always fails)", err)
+			}
+			if remote {
+				if transported, err := os.ReadFile(sshCalls); err != nil || !strings.Contains(string(transported), "send-keys") {
+					t.Fatalf("the spawn did not run over ssh: %q, %v", transported, err)
+				}
 			}
 		})
 	}

@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -27,6 +28,7 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/sqliteutil"
 	"github.com/Dicklesworthstone/ntm/internal/status"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
+	"github.com/Dicklesworthstone/ntm/tests/testutil"
 )
 
 func TestCoordinatorFeatureKeys(t *testing.T) {
@@ -523,7 +525,7 @@ exit 1
 		defer b.mu.RUnlock()
 		return append([]tmux.Pane(nil), b.panesBySession[session]...), nil
 	}
-	coordinatorPaneCurrentDir = func(paneID string) (string, error) {
+	coordinatorPaneCurrentDir = func(_ context.Context, paneID string) (string, error) {
 		b.mu.RLock()
 		defer b.mu.RUnlock()
 		path, ok := b.dirByPane[paneID]
@@ -1105,7 +1107,7 @@ func stubCoordinatorLiveTopology(t *testing.T, panes []tmux.Pane, paths map[stri
 	previousPath := coordinatorPaneCurrentDir
 	coordinatorSessionExists = func(string) bool { return true }
 	coordinatorGetPanes = func(string) ([]tmux.Pane, error) { return append([]tmux.Pane(nil), panes...), nil }
-	coordinatorPaneCurrentDir = func(paneID string) (string, error) {
+	coordinatorPaneCurrentDir = func(_ context.Context, paneID string) (string, error) {
 		path, ok := paths[paneID]
 		if !ok {
 			return "", errors.New("missing pane path")
@@ -1213,6 +1215,80 @@ func TestResolveCoordinatorProjectKeyRejectsMixedLiveRoots(t *testing.T) {
 	_, err := resolveCoordinatorProjectKey(t.Context(), session, false)
 	if err == nil || !strings.Contains(err.Error(), "multiple project roots") {
 		t.Fatalf("mixed live roots error = %v", err)
+	}
+}
+
+// bd-uinsg: the coordinator read each pane's directory with display-message,
+// which answers a pane that no longer exists with an empty line and exit 0
+// (tmux 3.6a). A pane that ended between the listing and the lookup read as
+// a live pane outside any project, so the session's project could not be
+// resolved. The lookup now reports the missing pane
+// (robot.PaneCurrentPathContext): the panes are listed again and resolve, and
+// a pane still missing fails with tmux's own error, not as a pane outside any
+// project. Runs on a private tmux server.
+func TestResolveCoordinatorProjectKeyWhenAListedPaneEnds(t *testing.T) {
+	realTmux, err := exec.LookPath("tmux")
+	if err != nil {
+		t.Skip("tmux not installed")
+	}
+	socket := filepath.Join(testutil.ShortTmuxTempDir(t), "s")
+	wrapper := filepath.Join(t.TempDir(), "tmux")
+	script := "#!/bin/sh\nexec " + tmux.ShellQuote(realTmux) + " -f /dev/null -S " + tmux.ShellQuote(socket) + " \"$@\"\n"
+	if err := os.WriteFile(wrapper, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	client := tmux.NewClient("")
+	client.Binary = wrapper
+	previousClient, previousPanes := tmux.DefaultClient, coordinatorGetPanes
+	tmux.DefaultClient = client
+	t.Cleanup(func() {
+		_ = exec.Command(wrapper, "kill-server").Run()
+		tmux.DefaultClient, coordinatorGetPanes = previousClient, previousPanes
+	})
+	run := func(args ...string) string {
+		t.Helper()
+		out, err := exec.Command(wrapper, args...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("tmux %s: %v: %s", strings.Join(args, " "), err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	project, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(project, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const session = "coordinator-pane-ends"
+	run("new-session", "-d", "-s", session, "-c", project, "/bin/sleep", "600")
+	ended := run("split-window", "-d", "-P", "-F", "#{pane_id}", "-t", "="+session+":", "-c", project, "/bin/sleep", "600")
+	listed, err := tmux.GetPanes(session)
+	if err != nil || len(listed) != 2 {
+		t.Fatalf("list the session's panes = %+v, %v", listed, err)
+	}
+	run("kill-pane", "-t", ended)
+
+	// The first listing was read before the pane ended; later ones are live.
+	listings := 0
+	coordinatorGetPanes = func(name string) ([]tmux.Pane, error) {
+		listings++
+		if listings == 1 {
+			return append([]tmux.Pane(nil), listed...), nil
+		}
+		return previousPanes(name)
+	}
+	got, err := resolveCoordinatorProjectKey(t.Context(), session, false)
+	if err != nil || got != project || listings != 2 {
+		t.Fatalf("resolve after pane %s ended = %q, %v after %d listings; want %q from a fresh listing", ended, got, err, listings, project)
+	}
+
+	// A pane that every listing still names fails as missing.
+	coordinatorGetPanes = func(string) ([]tmux.Pane, error) { return append([]tmux.Pane(nil), listed...), nil }
+	_, err = resolveCoordinatorProjectKey(t.Context(), session, false)
+	if err == nil || errors.Is(err, robot.ErrPaneOutsideProject) || tmux.ClassifyCommandError(err).Kind != tmux.CommandErrorPaneNotFound || !strings.Contains(err.Error(), ended) {
+		t.Fatalf("resolve while pane %s is still listed = %v; want tmux's missing-pane error, not a pane outside any project", ended, err)
 	}
 }
 
