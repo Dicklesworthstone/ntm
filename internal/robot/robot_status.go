@@ -904,10 +904,13 @@ func appendConflictsForProject(output *StatusOutput, projectDir string) {
 	output.Conflicts = conflicts
 }
 
-// AlertConfigForProject is the one alert-generator configuration for every
-// surface (robot status/snapshot/alerts, markdown, dashboard): the [alerts]
+// AlertConfigForProject is the alert-generator configuration every surface
+// shares (robot status/snapshot/alerts, markdown, dashboard): the [alerts]
 // thresholds plus the transcript-backed context usage source that turns
-// alerts.context_warning_threshold into per-pane context warnings.
+// alerts.context_warning_threshold into per-pane context warnings. It holds
+// no state store, so a generation run with it cannot judge
+// agent_stuck_minutes and leaves agent_stuck alerts as last judged; a
+// surface holding the store uses AlertConfigWithStore.
 func AlertConfigForProject(cfg *config.Config, projectDir string) alerts.Config {
 	resolvedProject := strings.TrimSpace(projectDir)
 	if resolvedProject == "" {
@@ -932,21 +935,36 @@ func AlertConfigForProject(cfg *config.Config, projectDir string) alerts.Config 
 	return alertCfg
 }
 
-// paneOutputQuietSince is the evidence behind alerts.agent_stuck_minutes: the
-// durable output-change sequence (#246) that status, tail and the projection
-// refresh already advance for every agent pane. It folds the generator's own
-// capture into that record, so a pane whose output moved since the last
-// observer reads as quiet since now, then reports the time the output last
-// changed, or, when it never has, the time it was first recorded unchanged.
-// Both bound the pane's real quiet time from below. A nil store yields no
-// source; the generator then leaves agent_stuck alerts as last judged.
+// AlertConfigWithStore is AlertConfigForProject plus the evidence only the
+// state store holds: each pane's durable output-change record, which lets a
+// generation judge alerts.agent_stuck_minutes. A nil store adds nothing.
+func AlertConfigWithStore(cfg *config.Config, projectDir string, store *state.Store) alerts.Config {
+	alertCfg := AlertConfigForProject(cfg, projectDir)
+	alertCfg.PaneOutputQuietSince = paneOutputQuietSince(store)
+	return alertCfg
+}
+
+// paneOutputQuietSince is the evidence behind alerts.agent_stuck_minutes: a
+// durable per-pane record of when the pane's output last changed, kept in the
+// output-sequence watermarks (#246) under the pane's quiet scope. Its hash
+// ignores the spinner glyph and elapsed-time counters a running Claude, Codex
+// or Gemini turn redraws on every frame on its turn-status line, the one
+// carrying the interrupt or cancel hint (outputQuietContentHash), so a turn
+// frozen on a stalled stream accrues quiet time while its timer still ticks.
+// A running tool's own timer is output: it keeps the pane from going quiet.
+// It folds the generator's capture into that record, so a pane whose output
+// moved since the last capture reads as quiet since now, then reports the
+// time the output last changed, or, when it never has, the time it was first
+// recorded unchanged. Both bound the pane's real quiet time from below. A nil
+// store yields no source; the generator then leaves agent_stuck alerts as
+// last judged.
 func paneOutputQuietSince(store *state.Store) func(session string, pane tmux.Pane, output string) (time.Time, bool) {
 	if store == nil {
 		return nil
 	}
 	return func(session string, pane tmux.Pane, output string) (time.Time, bool) {
-		scope := outputSeqScope(session, pane.ID)
-		info, err := advanceOutputSequence(store, scope, outputSeqContentHash(output), time.Now().UTC())
+		scope := outputQuietScope(session, pane.ID)
+		info, err := advanceOutputSequence(store, scope, outputQuietContentHash(output), time.Now().UTC())
 		if err != nil || info == nil {
 			return time.Time{}, false
 		}
@@ -983,10 +1001,10 @@ func GetAlertsDetailedForProject(includeResolved bool, projectDir string) (*Aler
 		cfg = config.Default()
 	}
 	alertCfg := AlertConfigForProject(cfg, wd)
-	tracker := alerts.GenerateAndTrack(alertCfg)
+	view := alerts.GenerateAndTrack(alertCfg)
 
-	active, resolved := tracker.GetAll()
-	summary := tracker.Summary()
+	active, resolved := view.Active, view.Resolved
+	summary := view.Summary()
 
 	output := &AlertsOutput{
 		RobotResponse: NewRobotResponse(true),

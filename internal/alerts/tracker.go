@@ -192,21 +192,22 @@ func (t *Tracker) GetAll() (active []Alert, resolved []Alert) {
 
 // Summary returns aggregate statistics about alerts
 func (t *Tracker) Summary() AlertSummary {
-	t.mu.RLock()
-	defer t.mu.RUnlock()
+	active, resolved := t.GetAll()
+	return summarizeAlerts(active, len(resolved))
+}
 
+// summarizeAlerts aggregates active alerts by severity and type.
+func summarizeAlerts(active []Alert, resolvedCount int) AlertSummary {
 	summary := AlertSummary{
-		TotalActive:   len(t.active),
-		TotalResolved: len(t.resolved),
+		TotalActive:   len(active),
+		TotalResolved: resolvedCount,
 		BySeverity:    make(map[string]int),
 		ByType:        make(map[string]int),
 	}
-
-	for _, alert := range t.active {
+	for _, alert := range active {
 		summary.BySeverity[string(alert.Severity)]++
 		summary.ByType[string(alert.Type)]++
 	}
-
 	return summary
 }
 

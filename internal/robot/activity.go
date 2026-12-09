@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -535,6 +536,54 @@ const outputSeqHashLines = 20
 func outputSeqContentHash(rawContent string) string {
 	clean := strings.TrimRight(status.StripANSI(rawContent), " \t\r\n")
 	return computeContentHash(lastNLines(clean, outputSeqHashLines))
+}
+
+// outputQuietScope is a pane's quiet-time record, the evidence behind
+// alerts.agent_stuck_minutes: the output-sequence watermark machinery (and
+// its GC) under a scope of its own, because its hash (outputQuietContentHash)
+// ignores changes the output sequence counts. tmux session names cannot
+// contain ':', so this scope never collides with an outputSeqScope.
+func outputQuietScope(sessionName, paneID string) string {
+	return "quiet:" + outputSeqScope(sessionName, paneID)
+}
+
+var (
+	// liveTurnLineRe matches the turn-status line a running agent turn
+	// redraws on every frame, by the in-flight hint only that line carries:
+	// Claude's and Codex's "esc to interrupt" / "ctrl+c to interrupt"
+	// (Codex's truncated "esc to i…"), and Gemini's "(esc to cancel, 12s)".
+	// A "<verb>… (" shape alone is not enough: a running tool's own line has
+	// it too ("⎿ Running… (2m 3s)"), and a tool whose timer still ticks is
+	// visible progress, so it must keep the pane from reading as quiet.
+	liveTurnLineRe = regexp.MustCompile(`(?i)\b(?:esc|ctrl\+c)\s+to\s+(?:i(?:nterrupt\b|\S*…|\S*\.\.\.)|cancel\b)`)
+	// liveTurnGlyphRe matches the animated spinner glyph leading such a line
+	// (Claude's ✻ ✶ ✳ ✢ · ✽, Codex's • and Codex's and Gemini's braille
+	// frames).
+	liveTurnGlyphRe = regexp.MustCompile(`^(\s*)[^\p{L}\p{N}\s(]`)
+	// liveTurnElapsedRe matches the elapsed-time counters on such a line
+	// ("12s", "4m 51s", "1h 2m", "thought for 3s").
+	liveTurnElapsedRe = regexp.MustCompile(`\b(?:\d+h(?:\s*\d+m)?(?:\s*\d+s)?|\d+m(?:\s*\d+s)?|\d+s)\b`)
+)
+
+// outputQuietContentHash is outputSeqContentHash with a running turn's
+// animation taken out: on each turn-status line (liveTurnLineRe), the spinner
+// glyph and the elapsed-time counters that change on every capture while
+// nothing else does. A turn frozen on a stalled stream then hashes the same
+// from capture to capture; new output, a moving token count, a running
+// tool's own ticking timer or the turn ending still change it. A turn-status
+// line drawn without its hint (a pane too narrow for it) is not recognized,
+// so its timer keeps the pane from reading as quiet.
+func outputQuietContentHash(rawContent string) string {
+	clean := strings.TrimRight(status.StripANSI(rawContent), " \t\r\n")
+	lines := strings.Split(lastNLines(clean, outputSeqHashLines), "\n")
+	for i, line := range lines {
+		if !liveTurnLineRe.MatchString(line) {
+			continue
+		}
+		line = liveTurnGlyphRe.ReplaceAllString(line, "${1}*")
+		lines[i] = liveTurnElapsedRe.ReplaceAllString(line, "<t>")
+	}
+	return computeContentHash(strings.Join(lines, "\n"))
 }
 
 // observeOutputSequenceWithStore hashes the normalized tail of raw pane content,

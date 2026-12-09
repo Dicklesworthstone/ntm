@@ -115,6 +115,66 @@ func TestGenerateSupportBundle_EncryptionPolicyAndCredentialScrubbing(t *testing
 	}
 }
 
+// D2: the serve export (GenerateSupportBundleArchive with the operator's
+// [redaction] rules) collected the loaded config with only the encryption
+// keyring removed, so credentials the regex detectors miss, or that only the
+// operator-disabled GENERIC_SECRET category catches, shipped in clear.
+func TestGenerateSupportBundleArchive_MasksConfigCredentialsByKey(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config.toml")
+	configText := "projects_base = \"/srv/KEEP-SERVE-BASE\"\n\n" +
+		"[agent_mail]\nurl = \"http://127.0.0.1:1/mcp/\"\ntoken = \"am.Zq3xY9.T7kP2mW8vR4n\"\n\n" +
+		"[notifications.webhook]\nenabled = true\nurl = \"https://hooks.slack.com/services/" + "T0ABCDEF1/B0ABCDEF2/WbHk9Zq3xY9T7kP2mW8vR4nL\"\n\n" +
+		"[notifications.webhook.headers]\nAuthorization = \"Basic YWRtaW46aHVudGVyMjIyMjI=\"\nX-API-Key = \"XkEy4Qm8Rt2Vw6Yz0Bn3Jc\"\n\n" +
+		"[[command_hooks]]\nevent = \"pre-send\"\ncommand = \"echo KEEP-SERVE-HOOK\"\nenv = { DEPLOY_KEY = \"dpl7Hq2Lm9Px4Rs8Tv3Wk5\" }\n"
+	if err := os.WriteFile(configPath, []byte(configText), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	operatorConfig := config.RedactionConfig{Mode: "redact", DisabledCategories: []string{"GENERIC_SECRET"}}
+	operatorRules := operatorConfig.ToRedactionLibConfig()
+	output, data, err := GenerateSupportBundleArchive(SupportBundleOptions{
+		Format:          "zip",
+		RedactMode:      "redact",
+		RedactionConfig: &operatorRules,
+		AllSessions:     true,
+		NTMVersion:      "test",
+		ConfigPath:      configPath,
+		ProjectDir:      dir,
+	}, 1<<24)
+	if err != nil || output == nil || !output.Success {
+		t.Fatalf("GenerateSupportBundleArchive: output=%+v error=%v", output, err)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var configEntry string
+	for _, entry := range zr.File {
+		r, err := entry.Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		content, err := io.ReadAll(r)
+		_ = r.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, credential := range []string{"am.Zq3xY9.T7kP2mW8vR4n", "WbHk9Zq3xY9T7kP2mW8vR4nL", "YWRtaW46aHVudGVyMjIyMjI=", "XkEy4Qm8Rt2Vw6Yz0Bn3Jc", "dpl7Hq2Lm9Px4Rs8Tv3Wk5"} {
+			if bytes.Contains(content, []byte(credential)) {
+				t.Errorf("bundle entry %s carries credential %q in clear:\n%s", entry.Name, credential, content)
+			}
+		}
+		if entry.Name == "config/config.toml" {
+			configEntry = string(content)
+		}
+	}
+	for _, readable := range []string{"/srv/KEEP-SERVE-BASE", "http://127.0.0.1:1/mcp/", "KEEP-SERVE-HOOK", "DEPLOY_KEY", "X-API-Key", "Authorization", bundle.ConfigCredentialMarker} {
+		if !strings.Contains(configEntry, readable) {
+			t.Errorf("config/config.toml lost the non-secret %q:\n%s", readable, configEntry)
+		}
+	}
+}
+
 // Helper to capture stdout
 func captureStdout(t *testing.T, f func() error) (string, error) {
 	t.Helper()
@@ -8188,13 +8248,13 @@ func TestConfirmedAlertClearsHonorsTrackerRecurrence(t *testing.T) {
 		t.Fatal("fixture alert was not active")
 	}
 	active, resolved := tracker.GetAll()
-	cleared := confirmedAlertClears(&adapters.AggregatedSignals{}, active, resolved)
+	cleared := confirmedAlertClears(&adapters.AggregatedSignals{}, active, resolved, nil)
 	if at := cleared[alert.ID]; at.IsZero() || !at.Equal(*resolved[0].ResolvedAt) {
 		t.Fatalf("missing original recovery time: %v", cleared)
 	}
 	tracker.AddAlert(alert)
 	active, resolved = tracker.GetAll()
-	if got := confirmedAlertClears(&adapters.AggregatedSignals{}, active, resolved); len(got) != 0 {
+	if got := confirmedAlertClears(&adapters.AggregatedSignals{}, active, resolved, nil); len(got) != 0 {
 		t.Fatalf("old recovery still applicable to recurrent alert: %v", got)
 	}
 }

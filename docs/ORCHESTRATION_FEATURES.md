@@ -323,9 +323,11 @@ The session monitor records each rate limit it detects in a pane in the
 project's `.ntm/rate_limits.json`, keyed by the pane's provider (not by pane
 or account):
 - Record the event and set a provider cooldown
-- `--robot-health-oauth` reports the cooldown on every pane of that provider,
-  and counts the provider's recorded limits in the last 5 minutes (3 or more
-  is a warning)
+- `--robot-health-oauth` reports the cooldown as `recorded_cooldown_remaining`
+  on every pane and pool of that provider, beside each pane's own status: it
+  does not mark a pane rate-limited or change the pool's counts and
+  recommendation, which come from what each pane shows. It also counts the
+  provider's recorded limits in the last 5 minutes (3 or more is a warning)
 - `ntm spawn`, `ntm add` and local swarm launches wait out an OpenAI cooldown
   before launching a Codex pane
 - Sends are not blocked during a cooldown
@@ -383,9 +385,9 @@ notify = true                # Send notification on rate limit
 
 [alerts]
 enabled = true                    # Top-level toggle for the alert system
-agent_stuck_minutes = 5           # Minutes a busy agent may go without new output before alerting (idle agents never alert)
+agent_stuck_minutes = 5           # Minutes a busy agent may go without new output before alerting; 0 disables (idle agents and agents waiting on a dialog never alert)
 disk_low_threshold_gb = 5.0       # Minimum free disk space (GB)
-mail_backlog_threshold = 10       # Unread messages before alerting
+mail_backlog_threshold = 10       # Unread messages in one agent's inbox that make a backlog; 0 disables
 bead_stale_hours = 24             # Hours before an in-progress bead is stale
 context_warning_threshold = 75.0  # Context usage % that triggers a warning
 resolved_prune_minutes = 60       # How long to keep resolved alerts
@@ -394,6 +396,16 @@ resolved_prune_minutes = 60       # How long to keep resolved alerts
 Crash/restart/rate-limit notifications are controlled by `[resilience]`
 (`notify_on_crash`, `notify_on_max_restarts`, `[resilience.rate_limit] notify`),
 not by `[alerts]`.
+
+"Without new output" ignores only the spinner glyph and elapsed timer on a
+Claude, Codex or Gemini turn-status line (the line showing "esc to
+interrupt", "ctrl+c to interrupt" or "esc to cancel"); a running tool's own
+timer counts as output. `mail_backlog_threshold` is counted among an inbox's
+newest 25 messages, or newest `mail_backlog_threshold` when that is larger,
+because Agent Mail reports no unread total. A project's `agent_stuck_minutes`
+and `context_warning_threshold` decide that project's `agent_stuck` and
+`context_warning` incidents only: another project's refresh, with its own
+settings, never resolves them.
 
 ### Bounded Background Archives
 

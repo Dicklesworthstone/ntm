@@ -2,10 +2,14 @@ package adapters
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Dicklesworthstone/ntm/internal/alerts"
 )
 
 // SignalAdapter normalizes a signal source to projection sections
@@ -83,9 +87,14 @@ type QuotaSummary struct {
 
 // AlertsSection normalized alerts
 type AlertsSection struct {
-	Active          []AlertItem    `json:"active"`
-	Summary         *AlertsSummary `json:"summary,omitempty"`
-	RecentlyCleared []string       `json:"recently_cleared,omitempty"`
+	Active  []AlertItem    `json:"active"`
+	Summary *AlertsSummary `json:"summary,omitempty"`
+	// RecentlyCleared names alerts whose absence this collection confirmed:
+	// their source was checked and they were not re-detected.
+	RecentlyCleared []string `json:"recently_cleared,omitempty"`
+	// Coverage is the producing generation's record of which alert sources
+	// it checked; nil when no generation completed in this collection.
+	Coverage *alerts.Coverage `json:"-"`
 }
 
 // AlertItem normalized alert
@@ -136,6 +145,13 @@ type SourceInfo struct {
 	DegradedReason string     `json:"degraded_reason,omitempty"`
 	LastError      string     `json:"last_error,omitempty"`
 	RetryingAt     string     `json:"retrying_at,omitempty"`
+	// TimedOut marks a source whose collection ran out of its budget this
+	// round: it was not refreshed, which is no reading of its health.
+	TimedOut bool `json:"-"`
+	// Kept marks a source this round reports from a previous round's stored
+	// reading rather than its own; the stored reading keeps its own
+	// freshness, so the round must not rewrite it.
+	Kept bool `json:"-"`
 }
 
 // HealthSource represents a source's health state for normalization
@@ -146,6 +162,8 @@ type HealthSource struct {
 	DegradedAt time.Time
 	Reason     string
 	LastError  string
+	// TimedOut: the collection ran out of its budget (SourceInfo.TimedOut).
+	TimedOut bool
 }
 
 // SourceHealthConfig controls staleness and degradation thresholds
@@ -204,6 +222,14 @@ func ComputeSourceHealth(results []AdapterResult, config SourceHealthConfig, now
 			source.Fresh = false
 			source.LastError = r.Error.Error()
 			source.Reason = "collection failed"
+			if errors.Is(r.Error, context.DeadlineExceeded) {
+				// Its sections were not refreshed this round; whatever a
+				// previous round stored keeps its own freshness deadline.
+				// So does its health: a stored success still fresh stands
+				// (the projection refresh keeps it).
+				source.Reason = "collection timed out"
+				source.TimedOut = true
+			}
 			source.DegradedAt = now
 		}
 
@@ -336,6 +362,7 @@ func NormalizeHealth(sources map[string]HealthSource) *SourceHealthSection {
 			Available:  source.Available,
 			Fresh:      source.Fresh,
 			ReasonCode: computeHealthReasonCode(source),
+			TimedOut:   source.TimedOut,
 		}
 
 		if source.LastUpdate != nil {
@@ -376,12 +403,17 @@ func computeHealthReasonCode(source HealthSource) ReasonCode {
 
 // SignalAggregator combines signals from multiple adapters
 type SignalAggregator struct {
-	adapters     []SignalAdapter
-	mu           sync.RWMutex
-	cache        map[string]*SignalBatch
-	cacheTTL     time.Duration
-	healthConfig SourceHealthConfig
+	adapters      []SignalAdapter
+	mu            sync.RWMutex
+	cache         map[string]*SignalBatch
+	cacheTTL      time.Duration
+	healthConfig  SourceHealthConfig
+	adapterBudget time.Duration
 }
+
+// adapterReturnGrace is how long Collect still waits, once an adapter's
+// collection context has ended, for the adapter to return what it has.
+const adapterReturnGrace = 250 * time.Millisecond
 
 // NewSignalAggregator creates a new aggregator
 func NewSignalAggregator(ttl time.Duration) *SignalAggregator {
@@ -400,6 +432,17 @@ func (a *SignalAggregator) RegisterAdapter(adapter SignalAdapter) {
 	a.adapters = append(a.adapters, adapter)
 }
 
+// SetAdapterBudget bounds each adapter's collection: it runs under a context
+// that ends after d (or with Collect's own context, if sooner). One slow
+// source then costs only its own sections, which ComputeSourceHealth reports
+// as timed out, instead of the whole round. Zero leaves only Collect's
+// context.
+func (a *SignalAggregator) SetAdapterBudget(d time.Duration) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.adapterBudget = d
+}
+
 // Collect aggregates signals from all adapters and computes deterministic source health
 func (a *SignalAggregator) Collect(ctx context.Context) (*AggregatedSignals, error) {
 	now := time.Now()
@@ -416,6 +459,7 @@ func (a *SignalAggregator) Collect(ctx context.Context) (*AggregatedSignals, err
 	a.mu.RLock()
 	adapters := a.adapters
 	healthConfig := a.healthConfig
+	budget := a.adapterBudget
 	a.mu.RUnlock()
 
 	// Collect from all adapters in parallel, capturing results for health computation
@@ -432,8 +476,30 @@ func (a *SignalAggregator) Collect(ctx context.Context) (*AggregatedSignals, err
 		wg.Add(1)
 		go func(idx int, ad SignalAdapter) {
 			defer wg.Done()
-			batch, err := ad.Collect(ctx)
-			outcomes[idx] = adapterOutcome{adapter: ad, batch: batch, err: err}
+			collectCtx, cancel := ctx, context.CancelFunc(func() {})
+			if budget > 0 {
+				collectCtx, cancel = context.WithTimeout(ctx, budget)
+			}
+			defer cancel()
+			done := make(chan adapterOutcome, 1)
+			go func() {
+				batch, err := ad.Collect(collectCtx)
+				done <- adapterOutcome{adapter: ad, batch: batch, err: err}
+			}()
+			select {
+			case outcomes[idx] = <-done:
+			case <-collectCtx.Done():
+				// An adapter that ignores its context must not hold the
+				// round: past a short grace it is recorded as timed out and
+				// its late result, if any, is dropped.
+				grace := time.NewTimer(adapterReturnGrace)
+				defer grace.Stop()
+				select {
+				case outcomes[idx] = <-done:
+				case <-grace.C:
+					outcomes[idx] = adapterOutcome{adapter: ad, err: fmt.Errorf("%s: no result within its collection budget: %w", ad.Name(), collectCtx.Err())}
+				}
+			}
 		}(i, adapter)
 	}
 
@@ -504,6 +570,9 @@ func mergeSignalBatch(target *AggregatedSignals, batch *SignalBatch) {
 	if batch.Alerts != nil {
 		target.Alerts.RecentlyCleared = append(target.Alerts.RecentlyCleared, batch.Alerts.RecentlyCleared...)
 		target.Alerts.Active = append(target.Alerts.Active, batch.Alerts.Active...)
+		if batch.Alerts.Coverage != nil {
+			target.Alerts.Coverage = batch.Alerts.Coverage
+		}
 		if batch.Alerts.Summary != nil {
 			target.Alerts.Summary.TotalActive += batch.Alerts.Summary.TotalActive
 			for k, v := range batch.Alerts.Summary.BySeverity {
@@ -513,22 +582,33 @@ func mergeSignalBatch(target *AggregatedSignals, batch *SignalBatch) {
 				target.Alerts.Summary.ByType[k] += v
 			}
 		}
-		for _, alert := range batch.Alerts.Active {
-			promote, reason := ShouldPromote(alert, nil)
-			if !promote {
-				continue
-			}
-			incident := PromoteToIncident(alert, reason)
-			if incident == nil {
-				continue
-			}
-			if agent := strings.TrimSpace(alert.Agent); agent != "" {
-				incident.Agents = append(incident.Agents, agent)
-			}
-			if beadID := strings.TrimSpace(alert.BeadID); beadID != "" {
-				incident.RelatedBeads = append(incident.RelatedBeads, beadID)
-			}
-			target.Incidents = append(target.Incidents, *incident)
-		}
+		target.Incidents = append(target.Incidents, PromoteAlerts(batch.Alerts.Active)...)
 	}
+}
+
+// PromoteAlerts returns the incidents the default promotion rules raise from
+// active alerts.
+func PromoteAlerts(active []AlertItem) []IncidentItem {
+	incidents := make([]IncidentItem, 0)
+	for _, alert := range active {
+		promote, reason := ShouldPromote(alert, nil)
+		if !promote {
+			continue
+		}
+		incidents = append(incidents, IncidentForAlert(alert, reason))
+	}
+	return incidents
+}
+
+// IncidentForAlert is the incident that promoting alert for reason yields,
+// with the alert's agent and bead attached.
+func IncidentForAlert(alert AlertItem, reason string) IncidentItem {
+	incident := PromoteToIncident(alert, reason)
+	if agent := strings.TrimSpace(alert.Agent); agent != "" {
+		incident.Agents = append(incident.Agents, agent)
+	}
+	if beadID := strings.TrimSpace(alert.BeadID); beadID != "" {
+		incident.RelatedBeads = append(incident.RelatedBeads, beadID)
+	}
+	return *incident
 }

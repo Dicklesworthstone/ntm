@@ -418,14 +418,23 @@ func TestNormalizedRecipientMailPreservesAggregateBacklogThreshold(t *testing.T)
 	if cursor := feed.CurrentCursor(); cursor != 0 {
 		t.Fatalf("below-threshold unread mail emitted attention at cursor %d", cursor)
 	}
+	// mail_backlog_threshold is per inbox: three unread across two inboxes,
+	// neither holding three, is no backlog.
 	publish(map[string][]agentmail.InboxMessage{"BlueLake": blue, "RedFox": red}, at.Add(time.Second))
+	if cursor := feed.CurrentCursor(); cursor != 0 {
+		t.Fatalf("a swarm total at the per-agent threshold emitted attention at cursor %d", cursor)
+	}
+	third := message
+	third.ID = 103
+	blue = append(blue, third)
 	publish(map[string][]agentmail.InboxMessage{"BlueLake": blue, "RedFox": red}, at.Add(2*time.Second))
+	publish(map[string][]agentmail.InboxMessage{"BlueLake": blue, "RedFox": red}, at.Add(3*time.Second))
 	rows, err := store.GetAttentionEventsSince(0, 100)
 	if err != nil || len(rows) != 1 || rows[0].ReasonCode != string(adapters.ReasonCoordinationMailBacklog) {
-		t.Fatalf("swarm-wide threshold should emit exactly one aggregate backlog: %+v err=%v", rows, err)
+		t.Fatalf("an inbox at the threshold should emit exactly one aggregate backlog: %+v err=%v", rows, err)
 	}
 	event := attentionEventFromStored(rows[0])
-	if agents := attentionStringSliceDetail(event.Details, "agents"); len(agents) != 2 || event.Summary != "3 unread message(s) across the swarm" {
+	if agents := attentionStringSliceDetail(event.Details, "agents"); len(agents) != 1 || agents[0] != "BlueLake" || event.Summary != "1 agent(s) with 3 or more unread message(s)" {
 		t.Fatalf("recipient observations changed aggregate backlog semantics: %+v", event)
 	}
 }

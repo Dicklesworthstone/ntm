@@ -116,7 +116,10 @@ type Config struct {
 	AgentStuckMinutes int `toml:"agent_stuck_minutes" json:"agent_stuck_minutes"`
 	// DiskLowThresholdGB is minimum free disk space before alerting
 	DiskLowThresholdGB float64 `toml:"disk_low_threshold_gb" json:"disk_low_threshold_gb"`
-	// MailBacklogThreshold is how many unread messages trigger an alert
+	// MailBacklogThreshold is the unread count at which one agent's inbox is
+	// a backlog; 0 disables the check. The generator raises no mail alert
+	// itself: the projection refresh's coordination problems and
+	// --robot-inspect-coordination apply it (adapters.MailBacklogThreshold).
 	MailBacklogThreshold int `toml:"mail_backlog_threshold" json:"mail_backlog_threshold"`
 	// BeadStaleHours is how long an in-progress bead can be inactive
 	BeadStaleHours int `toml:"bead_stale_hours" json:"bead_stale_hours"`

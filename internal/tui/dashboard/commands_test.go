@@ -97,6 +97,39 @@ func TestFetchAlertsCmd_WithConfig(t *testing.T) {
 	_ = alertsMsg.Alerts
 }
 
+// The dashboard runs no projection refresh, so its alert generations had no
+// per-pane output evidence and could never raise agent_stuck. Its alert
+// configuration must carry that evidence from the state store (isolated
+// under the package's temporary HOME), durably: a later fetch, with a store
+// opened afresh, reads the same record.
+func TestDashboardAlertConfigCarriesStuckEvidence(t *testing.T) {
+	cfg := config.Default()
+	project := t.TempDir()
+	pane := tmux.Pane{ID: "%41", Title: "proj__cc_1", Type: tmux.AgentClaude}
+	const frame = "✻ Thinking… (esc to interrupt · 12s)\n❯"
+
+	alertCfg, release := dashboardAlertConfig(cfg, project)
+	if alertCfg.PaneOutputQuietSince == nil {
+		release()
+		t.Fatal("the dashboard's alert config carries no output evidence, so it can never judge agent_stuck")
+	}
+	first, ok := alertCfg.PaneOutputQuietSince("dashproj", pane, frame)
+	release()
+	if !ok || first.IsZero() {
+		t.Fatalf("quiet-since = %v, %v", first, ok)
+	}
+
+	alertCfg, release = dashboardAlertConfig(cfg, project)
+	defer release()
+	again, ok := alertCfg.PaneOutputQuietSince("dashproj", pane, frame)
+	if !ok || !again.Equal(first) {
+		t.Fatalf("a later fetch read quiet-since %v (ok=%v), want the durable %v", again, ok, first)
+	}
+	if robot.AlertConfigForProject(cfg, project).PaneOutputQuietSince != nil {
+		t.Fatal("AlertConfigForProject is documented as holding no store")
+	}
+}
+
 func TestFetchAttentionCmd_FeedUnavailable(t *testing.T) {
 	lockAttentionFeedForTest(t)
 

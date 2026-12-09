@@ -40,10 +40,12 @@ func (a *AlertsAdapter) Available(ctx context.Context) bool {
 	return a.config.Enabled
 }
 
-// Collect generates alerts, updates the process's alert tracker, and returns
-// its active alerts. The generator takes no context, so a generation still
-// running when ctx ends finishes in the background (it is bounded by its own
-// tmux and tool timeouts) and only its tracker update survives.
+// Collect generates alerts under ctx, updates the process's alert tracker,
+// and returns its active alerts with the generation's coverage. A generation
+// that ctx cut short still returns what it judged (the checks it could not
+// finish are unchecked in its coverage) together with ctx's error; one that
+// could not start, because another generation that does not serve this
+// configuration ran until ctx ended, returns only the error.
 func (a *AlertsAdapter) Collect(ctx context.Context) (*SignalBatch, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -51,40 +53,31 @@ func (a *AlertsAdapter) Collect(ctx context.Context) (*SignalBatch, error) {
 	if !a.config.Enabled {
 		return nil, fmt.Errorf("alert generation disabled")
 	}
-	cfg := a.config
-	done := make(chan []alerts.Alert, 1)
-	go func() {
-		done <- alerts.GenerateAndTrack(cfg).GetActive()
-	}()
-	select {
-	case active := <-done:
-		now := time.Now()
-		return &SignalBatch{
-			Source:      a.Name(),
-			CollectedAt: now,
-			Alerts:      NormalizeAlerts(active, now),
-		}, nil
-	case <-ctx.Done():
-		return nil, fmt.Errorf("collect alerts: %w", ctx.Err())
+	generation, err := alerts.Generate(ctx, a.config)
+	if generation == nil {
+		return nil, fmt.Errorf("collect alerts: %w", err)
 	}
+	now := time.Now()
+	section := NormalizeAlerts(generation.Active, now)
+	section.Coverage = generation.Coverage
+	batch := &SignalBatch{Source: a.Name(), CollectedAt: now, Alerts: section}
+	if err != nil {
+		return batch, fmt.Errorf("collect alerts: generation cut short: %w", err)
+	}
+	return batch, nil
 }
 
 // NormalizeAlerts maps tracker alerts onto the projection's alert section.
 //
-// RecentlyCleared is deliberately left empty: the tracker's resolved alerts
-// carry their exact resolution times, which persistNormalizedIncidents reads
+// RecentlyCleared is left empty here: the tracker's resolved alerts carry
+// their exact resolution times, which persistNormalizedIncidents reads
 // directly. Restating them here would stamp each with this collection's time,
 // overstating how recently the clear was observed and letting it outrank a
 // newer active observation recorded by another process sharing the store.
+// Only the projection refresh's occurrence record fills it, with alerts whose
+// absence this very collection confirmed.
 func NormalizeAlerts(active []alerts.Alert, now time.Time) *AlertsSection {
-	section := &AlertsSection{
-		Active: make([]AlertItem, 0, len(active)),
-		Summary: &AlertsSummary{
-			BySeverity: make(map[string]int),
-			ByType:     make(map[string]int),
-		},
-	}
-	var oldest time.Time
+	section := &AlertsSection{Active: make([]AlertItem, 0, len(active))}
 	for _, alert := range active {
 		item := AlertItem{
 			ID:          alert.ID,
@@ -104,18 +97,35 @@ func NormalizeAlerts(active []alerts.Alert, now time.Time) *AlertsSection {
 		}
 		if !alert.CreatedAt.IsZero() {
 			item.DurationMs = now.Sub(alert.CreatedAt).Milliseconds()
-			if oldest.IsZero() || alert.CreatedAt.Before(oldest) {
-				oldest = alert.CreatedAt
-			}
 		}
 		section.Active = append(section.Active, item)
-		section.Summary.BySeverity[item.Severity]++
-		section.Summary.ByType[item.Type]++
+	}
+	SortAndSummarizeAlerts(section)
+	return section
+}
+
+// SortAndSummarizeAlerts orders the section's active alerts by ID and
+// recomputes its summary from them.
+func SortAndSummarizeAlerts(section *AlertsSection) {
+	if section == nil {
+		return
 	}
 	sort.SliceStable(section.Active, func(i, j int) bool { return section.Active[i].ID < section.Active[j].ID })
-	section.Summary.TotalActive = len(section.Active)
-	section.Summary.OldestAlert = FormatTimestamp(oldest)
-	return section
+	summary := &AlertsSummary{
+		TotalActive: len(section.Active),
+		BySeverity:  make(map[string]int),
+		ByType:      make(map[string]int),
+	}
+	var oldest time.Time
+	for _, item := range section.Active {
+		summary.BySeverity[item.Severity]++
+		summary.ByType[item.Type]++
+		if created, err := time.Parse(time.RFC3339, item.CreatedAt); err == nil && (oldest.IsZero() || created.Before(oldest)) {
+			oldest = created
+		}
+	}
+	summary.OldestAlert = FormatTimestamp(oldest)
+	section.Summary = summary
 }
 
 // alertReasonCode classifies a tracker alert type in the projection's

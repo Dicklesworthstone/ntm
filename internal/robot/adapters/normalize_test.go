@@ -6,7 +6,10 @@ package adapters
 // Bead: bd-j9jo3.9.8
 
 import (
+	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 )
@@ -313,4 +316,73 @@ func TestSourceHealthReasonCodes_CollectionError(t *testing.T) {
 	}
 	t.Logf("SOURCE_HEALTH_REASON collection_error reason_code=%s last_error=%s",
 		health.Sources["test"].ReasonCode, health.Sources["test"].LastError)
+}
+
+// budgetTestAdapter returns its batch after delay, or, when it honors its
+// context, as soon as the context ends.
+type budgetTestAdapter struct {
+	name         string
+	delay        time.Duration
+	honorsCancel bool
+	batch        *SignalBatch
+}
+
+func (a budgetTestAdapter) Name() string                   { return a.name }
+func (a budgetTestAdapter) Available(context.Context) bool { return true }
+func (a budgetTestAdapter) Collect(ctx context.Context) (*SignalBatch, error) {
+	timer := time.NewTimer(a.delay)
+	defer timer.Stop()
+	if a.honorsCancel {
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			return nil, fmt.Errorf("%s: %w", a.name, ctx.Err())
+		}
+	} else {
+		<-timer.C
+	}
+	return a.batch, nil
+}
+
+// TestAggregatorBudgetsEachAdapter: one slow source used to hold the whole
+// round (Collect waited for every adapter), and the refresh then dropped
+// every section. Under a budget, the finished source's sections come back
+// on time and the late ones, whether they honor their context or ignore it,
+// are reported as timed out in source health.
+func TestAggregatorBudgetsEachAdapter(t *testing.T) {
+	t.Parallel()
+	pct := 12.0
+	aggregator := NewSignalAggregator(0)
+	aggregator.SetAdapterBudget(200 * time.Millisecond)
+	aggregator.RegisterAdapter(budgetTestAdapter{name: "work_coordination", batch: &SignalBatch{
+		CollectedAt: time.Now(), Coordination: &CoordinationSection{Available: true},
+	}})
+	aggregator.RegisterAdapter(budgetTestAdapter{name: "caut", delay: time.Minute, honorsCancel: true, batch: &SignalBatch{
+		CollectedAt: time.Now(), Quota: &QuotaSection{Available: true, Accounts: []AccountQuota{{Provider: "claude", UsagePercent: &pct}}},
+	}})
+	aggregator.RegisterAdapter(budgetTestAdapter{name: "alerts", delay: time.Minute})
+
+	started := time.Now()
+	signals, err := aggregator.Collect(t.Context())
+	if elapsed := time.Since(started); elapsed > 10*time.Second {
+		t.Fatalf("Collect waited %v for sources a minute late", elapsed)
+	}
+	if err != nil || signals == nil {
+		t.Fatalf("Collect = %+v, %v", signals, err)
+	}
+	if signals.Coordination == nil || !signals.Coordination.Available {
+		t.Fatalf("the finished source's section was lost: %+v", signals.Coordination)
+	}
+	if signals.Quota.Available || len(signals.Quota.Accounts) != 0 {
+		t.Fatalf("a late source's section was merged: %+v", signals.Quota)
+	}
+	for _, name := range []string{"caut", "alerts"} {
+		info := signals.Health.Sources[name]
+		if info.Available || !info.Degraded || info.DegradedReason != "collection timed out" || !strings.Contains(info.LastError, "deadline exceeded") {
+			t.Errorf("late source %s health = %+v, want timed out", name, info)
+		}
+	}
+	if info := signals.Health.Sources["work_coordination"]; !info.Available || info.Degraded {
+		t.Errorf("finished source health = %+v", info)
+	}
 }

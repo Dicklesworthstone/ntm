@@ -78,9 +78,14 @@ func NewGenerator(cfg Config) *Generator {
 
 // GenerateAll analyzes the current system state and returns all detected alerts
 // plus a list of sources that failed to check (to prevent false resolution).
-func (g *Generator) GenerateAll() ([]Alert, []string) {
+// ctx bounds every tmux, br and bv call; a check that ctx cut short reports
+// its source failed rather than judging from the calls it refused.
+func (g *Generator) GenerateAll(ctx context.Context) ([]Alert, []string) {
 	if !g.config.Enabled {
 		return nil, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 
 	var alerts []Alert
@@ -94,7 +99,7 @@ func (g *Generator) GenerateAll() ([]Alert, []string) {
 	}
 
 	// Check agent states
-	if agentAlerts, failedSources, err := g.checkAgentStates(); err != nil {
+	if agentAlerts, failedSources, err := g.checkAgentStates(ctx); err != nil {
 		failed = append(failed, "agents", stuckAlertSourceRoot)
 	} else {
 		alerts = append(alerts, agentAlerts...)
@@ -111,7 +116,7 @@ func (g *Generator) GenerateAll() ([]Alert, []string) {
 	}
 
 	// Check bead state
-	beadAlerts, beadErr := g.checkBeadState()
+	beadAlerts, beadErr := g.checkBeadState(ctx)
 	alerts = append(alerts, beadAlerts...)
 	if beadErr != nil {
 		failed = append(failed, "beads")
@@ -120,14 +125,59 @@ func (g *Generator) GenerateAll() ([]Alert, []string) {
 	return alerts, failed
 }
 
+// DeadlineAsCancel derives a context for tmux calls made under ctx's
+// deadline when that deadline is NTM's own budget (a projection refresh's, a
+// collection share of it, an alert read's), not a verdict on tmux. It ends
+// when ctx ends, but as a cancellation: tmux's circuit breaker counts an
+// expired deadline as a sick server, so a budget that ended mid-scan, failing
+// every call in flight and every call still issued, opened the process-wide
+// breaker and refused the very command the refresh ran for. A deadline set on
+// the derived context itself (one call's own timeout) still expires as a
+// deadline, which the breaker counts. stop releases it.
+func DeadlineAsCancel(ctx context.Context) (derived context.Context, stop context.CancelFunc) {
+	derived, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	stopAfter := context.AfterFunc(ctx, cancel)
+	return derived, func() {
+		stopAfter()
+		cancel()
+	}
+}
+
 // checkAgentStates analyzes tmux panes for stuck, crashed, or error states
-func (g *Generator) checkAgentStates() ([]Alert, []string, error) {
-	sessions, err := tmux.ListSessions()
+func (g *Generator) checkAgentStates(ctx context.Context) ([]Alert, []string, error) {
+	// ctx's deadline is the caller's budget: tmux calls see its end as a
+	// cancellation, and none is issued once it has ended. A capture's own
+	// timeout still expires as a deadline.
+	tmuxCtx, stop := DeadlineAsCancel(ctx)
+	defer stop()
+	sessions, err := tmux.ListSessionsContext(tmuxCtx)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	alerts, failedSources := g.scanAgentSessions(sessions, tmux.GetPanes, tmux.CapturePaneOutput)
+	alerts, failedSources := g.scanAgentSessions(
+		sessions,
+		func(session string) ([]tmux.Pane, error) {
+			if err := tmuxCtx.Err(); err != nil {
+				return nil, err
+			}
+			return tmux.GetPanesContext(tmuxCtx, session)
+		},
+		func(target string, lines int) (string, error) {
+			if err := tmuxCtx.Err(); err != nil {
+				return "", err
+			}
+			captureCtx, cancel := context.WithTimeout(tmuxCtx, tmux.DefaultCommandTimeout)
+			defer cancel()
+			return tmux.CapturePaneOutputContext(captureCtx, target, lines)
+		},
+	)
+	// Once ctx ends every remaining listing and capture is refused, and a
+	// refused capture reads as a crashed pane. None of this scan's verdicts
+	// can be told apart from those, so the whole agent family is unchecked.
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	return alerts, failedSources, nil
 }
 
@@ -289,6 +339,46 @@ func stuckAlertSource(session string) string {
 	return stuckAlertSourceRoot + ":" + session
 }
 
+// alertScope is what a generation's verdict on one alert type depends on.
+type alertScope int
+
+const (
+	// scopeHost: read from the whole tmux server and judged by rules no
+	// setting changes (a failed capture, an error or rate-limit line), so
+	// every project's generation reaches the same verdict.
+	scopeHost alertScope = iota + 1
+	// scopeHostConfigured: read from the whole tmux server but judged
+	// against settings a project's [alerts] may override
+	// (agent_stuck_minutes, context_warning_threshold). A generation with
+	// another project's settings can miss an alert that still holds.
+	scopeHostConfigured
+	// scopeProject: read from the generation's own project directory (its
+	// disk, its tracker).
+	scopeProject
+)
+
+// periodicAlertSource names the source GenerateAll files an alert of
+// alertType for session under, for the types it re-checks on every run, and
+// what its verdict depends on. ok is false for types GenerateAll never raises
+// (rotation, compaction and robot-published alerts), whose absence from a run
+// proves nothing.
+func periodicAlertSource(alertType AlertType, session string) (source string, scope alertScope, ok bool) {
+	switch alertType {
+	case AlertAgentStuck:
+		return stuckAlertSource(session), scopeHostConfigured, true
+	case AlertContextWarning:
+		return agentAlertSource(session), scopeHostConfigured, true
+	case AlertAgentCrashed, AlertAgentError, AlertRateLimit:
+		return agentAlertSource(session), scopeHost, true
+	case AlertDiskLow:
+		return "disk", scopeProject, true
+	case AlertBeadStale, AlertDependencyCycle:
+		return "beads", scopeProject, true
+	default:
+		return "", 0, false
+	}
+}
+
 // judgesStuck reports whether this run decides agent_stuck: the check is on
 // (agent_stuck_minutes > 0) and output-change evidence was supplied.
 func (g *Generator) judgesStuck() bool {
@@ -304,9 +394,13 @@ func (g *Generator) judgesStuck() bool {
 // canonical detector the status observer behind --robot-is-working and
 // assignment uses, given that quiet time as the pane's activity clock. A pane
 // at its idle prompt is waiting for work, which is a normal state, not a stuck
-// one; a pane in error or rate-limited already has its own alert. A working
-// or unknown state with frozen output is what stuck means. observed is false
-// only when the output record could not be read for this pane.
+// one; a pane in error or rate-limited already has its own alert. A pane
+// parked on an interactive gate (a workspace trust dialog, Claude's /usage
+// overlay or LSP recommendation, a login or onboarding screen) is waiting for
+// a human answer, which a restart cannot give: the detector reads those as
+// unknown, but they are not stuck either. A working or unknown state with
+// frozen output is what stuck means. observed is false only when the output
+// record could not be read for this pane.
 func (g *Generator) detectStuck(session string, pane tmux.Pane, output string, now time.Time) (alert *Alert, observed bool) {
 	if !g.judgesStuck() {
 		return nil, true
@@ -318,6 +412,9 @@ func (g *Generator) detectStuck(session string, pane tmux.Pane, output string, n
 	}
 	quiet := now.Sub(since)
 	if quiet < time.Duration(minutes)*time.Minute {
+		return nil, true
+	}
+	if _, gated := agentpkg.DetectInteractiveGate(output, pane.Width); gated {
 		return nil, true
 	}
 	reading := status.NewDetector().AnalyzeAtWithGeometry(pane.ID, pane.Title, string(pane.Type), output, since, now, pane.Width, pane.Height)
@@ -493,21 +590,21 @@ func (g *Generator) buildDiskSpaceAlert(freeGB float64, checkPath string) *Alert
 }
 
 // checkBeadState analyzes beads for stale in-progress items and dependency cycles
-func (g *Generator) checkBeadState() ([]Alert, error) {
+func (g *Generator) checkBeadState(ctx context.Context) ([]Alert, error) {
 	var (
 		alerts []Alert
 		errs   []error
 	)
 
 	// Check for stale in-progress beads
-	staleAlerts, err := g.checkStaleBeads()
+	staleAlerts, err := g.checkStaleBeads(ctx)
 	alerts = append(alerts, staleAlerts...)
 	if err != nil {
 		errs = append(errs, err)
 	}
 
 	// Check for dependency cycles (use bv if available)
-	cycleAlert, err := g.checkDependencyCycles()
+	cycleAlert, err := g.checkDependencyCycles(ctx)
 	if cycleAlert != nil {
 		alerts = append(alerts, *cycleAlert)
 	}
@@ -533,7 +630,7 @@ func isBeadsToolUnavailableError(err error) bool {
 }
 
 // checkStaleBeads finds in-progress beads that haven't been updated recently
-func (g *Generator) checkStaleBeads() ([]Alert, error) {
+func (g *Generator) checkStaleBeads(ctx context.Context) ([]Alert, error) {
 	var alerts []Alert
 
 	wd := g.config.ProjectsDir
@@ -546,7 +643,7 @@ func (g *Generator) checkStaleBeads() ([]Alert, error) {
 		}
 	}
 	// Get all in-progress beads (limit 100)
-	beads, err := bv.GetInProgressListContext(context.Background(), wd, 100)
+	beads, err := bv.GetInProgressListContext(ctx, wd, 100)
 	if err != nil {
 		if isBeadsToolUnavailableError(err) {
 			return nil, nil
@@ -584,7 +681,7 @@ func (g *Generator) checkStaleBeads() ([]Alert, error) {
 }
 
 // checkDependencyCycles uses bv to detect cycles in the dependency graph
-func (g *Generator) checkDependencyCycles() (*Alert, error) {
+func (g *Generator) checkDependencyCycles(ctx context.Context) (*Alert, error) {
 	wd := g.config.ProjectsDir
 	if wd == "" {
 		var err error
@@ -595,7 +692,7 @@ func (g *Generator) checkDependencyCycles() (*Alert, error) {
 		}
 	}
 	// Run bv --robot-insights and check for cycles
-	insights, err := bv.GetInsights(wd)
+	insights, err := bv.GetInsightsContext(ctx, wd)
 	if err != nil {
 		// Silently skip when bv is not installed; propagate real errors so tracker
 		// treats "beads" as failed instead of falsely resolving active bead alerts.

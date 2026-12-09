@@ -17,6 +17,7 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/alerts"
 	"github.com/Dicklesworthstone/ntm/internal/bv"
 	"github.com/Dicklesworthstone/ntm/internal/cass"
+	"github.com/Dicklesworthstone/ntm/internal/config"
 	"github.com/Dicklesworthstone/ntm/internal/ensemble"
 	"github.com/Dicklesworthstone/ntm/internal/handoff"
 	"github.com/Dicklesworthstone/ntm/internal/history"
@@ -345,15 +346,33 @@ func (m *Model) fetchAlertsCmd() tea.Cmd {
 	cfg := m.cfg
 	session := m.session
 	return func() tea.Msg {
-		// The robot surfaces' builder: same thresholds, plus the transcript
-		// context-usage source behind context warnings.
-		alertCfg := robot.AlertConfigForProject(cfg, m.projectDir)
+		alertCfg, release := dashboardAlertConfig(cfg, m.projectDir)
+		defer release()
 
 		// Use GenerateAndTrack to benefit from lifecycle management and error handling
-		tracker := alerts.GenerateAndTrack(alertCfg)
-		activeAlerts := filterAlertsForSession(tracker.GetActive(), session)
+		activeAlerts := filterAlertsForSession(alerts.GenerateAndTrack(alertCfg).Active, session)
 		return AlertsUpdateMsg{Alerts: activeAlerts, Gen: gen}
 	}
+}
+
+// dashboardAlertConfig is the configuration the dashboard generates alerts
+// with: the robot surfaces' (thresholds plus the transcript context-usage
+// source behind context warnings) and, because the dashboard runs no
+// projection refresh, the state store's per-pane output records that let a
+// generation judge agent_stuck. Without the store it could never raise one.
+// release closes the store once the generation is done. When the store
+// cannot be opened the config judges no agent_stuck, which the generator
+// then leaves as last judged.
+func dashboardAlertConfig(cfg *config.Config, projectDir string) (alertCfg alerts.Config, release func()) {
+	store, err := state.Open("")
+	if err != nil {
+		return robot.AlertConfigForProject(cfg, projectDir), func() {}
+	}
+	if err := store.Migrate(); err != nil {
+		_ = store.Close()
+		return robot.AlertConfigForProject(cfg, projectDir), func() {}
+	}
+	return robot.AlertConfigWithStore(cfg, projectDir, store), func() { _ = store.Close() }
 }
 
 func filterAlertsForSession(active []alerts.Alert, session string) []alerts.Alert {

@@ -2,6 +2,7 @@ package alerts
 
 import (
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -479,7 +480,7 @@ func TestGeneratorDisabled(t *testing.T) {
 	cfg.Enabled = false
 
 	gen := NewGenerator(cfg)
-	alerts, _ := gen.GenerateAll()
+	alerts, _ := gen.GenerateAll(t.Context())
 
 	if len(alerts) != 0 {
 		t.Errorf("expected 0 alerts when disabled, got %d", len(alerts))
@@ -1142,8 +1143,8 @@ func TestGenerateAndTrack_DisabledResolvesExisting(t *testing.T) {
 	cfg.Enabled = false
 
 	got := GenerateAndTrack(cfg)
-	if got != tracker {
-		t.Error("expected GenerateAndTrack to return the global tracker instance")
+	if len(got.Active) != 0 || len(got.Resolved) != 1 || got.Resolved[0].ID != "seed" {
+		t.Errorf("GenerateAndTrack view = %+v, want no active alerts and the seed resolved", got)
 	}
 
 	active, resolved := tracker.GetAll()
@@ -1191,7 +1192,10 @@ func TestGenerateAndTrack_PreservesEventBasedAlerts(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.Enabled = true
 
-	GenerateAndTrack(cfg)
+	view := GenerateAndTrack(cfg)
+	if !slices.ContainsFunc(view.Active, func(alert Alert) bool { return alert.ID == "seed-event-alert" }) {
+		t.Errorf("GenerateAndTrack's view dropped the event-based alert: %+v", view.Active)
+	}
 
 	active, _ := tracker.GetAll()
 	for _, alert := range active {

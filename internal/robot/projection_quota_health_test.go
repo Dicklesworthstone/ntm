@@ -3,11 +3,114 @@ package robot
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/Dicklesworthstone/ntm/internal/integrations/caut"
 	"github.com/Dicklesworthstone/ntm/internal/robot/adapters"
+	"github.com/Dicklesworthstone/ntm/internal/tools"
 )
+
+// TestRefreshPersistsFinishedSectionsWhenASourceIsLate: the aggregator waited
+// for every adapter, caut's quota read only returns when its context ends
+// (its cache is cold in every CLI process), and the refresh then returned the
+// deadline before persisting anything: one slow source discarded the work,
+// coordination and source-health observations that had finished. With caut
+// answering only after the refresh's deadline, the refresh must still store
+// what finished and record caut as timed out.
+func TestRefreshPersistsFinishedSectionsWhenASourceIsLate(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("tool fixtures require /bin/sh")
+	}
+	if runIsolatedRobotTest(t) {
+		return
+	}
+	project, bin := t.TempDir(), t.TempDir()
+	projectionAdapterEnv(t, bin, "[alerts]\nenabled = false\n")
+	slowCaut := "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'caut 0.6.0'; exit 0; fi\nsleep 30\necho '{\"schemaVersion\":\"caut.v1\",\"data\":[],\"errors\":[]}'\n"
+	if err := os.WriteFile(filepath.Join(bin, "caut"), []byte(slowCaut), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oldQuotaAdapter := refreshQuotaAdapter
+	refreshQuotaAdapter = newQuotaProjectionAdapter
+	t.Cleanup(func() { refreshQuotaAdapter = oldQuotaAdapter })
+	caut.GetGlobalPoller().GetCache().Clear()
+	tools.NewCautAdapter().InvalidateAvailabilityCache()
+	store := newProjectionTestStore(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	started := time.Now()
+	err := RefreshNormalizedProjection(ctx, store, project, "")
+	elapsed := time.Since(started)
+	if err != nil && !strings.Contains(err.Error(), "collect tmux projection") {
+		t.Logf("refresh returned %v after %v", err, elapsed)
+	}
+	if elapsed > 20*time.Second {
+		t.Fatalf("refresh waited %v, for the late caut read", elapsed)
+	}
+	work, err := store.GetSourceHealth("work_coordination")
+	if err != nil || work == nil {
+		t.Fatalf("the finished work/coordination source was not persisted: %+v, %v", work, err)
+	}
+	quota, err := store.GetSourceHealth("caut")
+	if err != nil || quota == nil || quota.Healthy || quota.Reason != "collection timed out" || !strings.Contains(quota.LastError, "deadline exceeded") {
+		t.Fatalf("late caut source health = %+v, %v; want it recorded as timed out", quota, err)
+	}
+	if rows, err := store.ListFreshRuntimeQuota(""); err != nil || len(rows) != 0 {
+		t.Fatalf("a timed-out quota read stored rows: %+v, %v", rows, err)
+	}
+}
+
+// TestQuotaRuntimeRowKeepsNonOkGrades: the quota adapter grades a provider in
+// a recorded rate-limit cooldown, measured or not, warning
+// (quota:warning:rate_limit), but its runtime row was stored healthy and the
+// snapshot and --robot-inspect-quota, which regrade from the row, read it as
+// ok. Every surface must keep each account's grade, and nothing ungraded or
+// unmeasured may read as ok.
+func TestQuotaRuntimeRowKeepsNonOkGrades(t *testing.T) {
+	t.Parallel()
+	info := QuotaInfo{Providers: map[string]ProviderQuota{
+		"claude": {UsagePercent: 40, RateLimit: &ProviderRateLimitStatus{InCooldown: true}},
+		"codex":  {RateLimit: &ProviderRateLimitStatus{InCooldown: true}},
+		"gemini": {UsagePercent: 30},
+		"cursor": {},
+	}}
+	section := quotaSectionFromInfo(info, map[string]bool{"claude": true, "gemini": true})
+	now := time.Now().UTC()
+	rows := buildRuntimeQuotaRows(section, now, now.Add(time.Hour))
+	if len(rows) != len(section.Accounts) {
+		t.Fatalf("rows = %d for %d accounts", len(rows), len(section.Accounts))
+	}
+	graded := map[string]string{}
+	for _, account := range section.Accounts {
+		row := rows[runtimeQuotaKey(account.Provider, account.ID)]
+		if row == nil {
+			t.Fatalf("no row for %s", account.Provider)
+		}
+		graded[account.Provider] = account.Status
+		if row.Healthy != (account.Status == "ok") {
+			t.Errorf("%s graded %s (%s) stored healthy=%v", account.Provider, account.Status, account.ReasonCode, row.Healthy)
+		}
+		if got := snapshotQuotaReasonCode(*row); got != account.ReasonCode {
+			t.Errorf("%s: snapshot regrade %s, adapter graded %s", account.Provider, got, account.ReasonCode)
+		}
+		if got := snapshotQuotaStatus(*row); (got == "ok") != (account.Status == "ok") {
+			t.Errorf("%s: snapshot status %s, adapter graded %s", account.Provider, got, account.Status)
+		}
+		detail := inspectQuotaDetailFromRuntime(row)
+		if (detail.Health.Status == "healthy") != (account.Status == "ok") || detail.ReasonCode != account.ReasonCode {
+			t.Errorf("%s: --robot-inspect-quota health %s/%s, adapter graded %s/%s", account.Provider, detail.Health.Status, detail.ReasonCode, account.Status, account.ReasonCode)
+		}
+	}
+	if graded["claude"] != "warning" || graded["codex"] != "warning" || graded["gemini"] != "ok" || graded["cursor"] != "warning" {
+		t.Fatalf("fixture grades = %v; want the cooldown and unmeasured providers graded warning", graded)
+	}
+}
 
 type projectionQuotaFixture struct {
 	batch *adapters.SignalBatch

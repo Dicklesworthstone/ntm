@@ -109,7 +109,7 @@ Examples:
 
 | Code | Meaning | Severity | Auto-Clears |
 |------|---------|----------|-------------|
-| `alert:agent:stuck` | No output for configured duration | warning | Yes |
+| `alert:agent:stuck` | A pane reading as busy produced no new output for `agent_stuck_minutes` (the spinner glyph and elapsed timer on a Claude, Codex or Gemini turn-status line, the line carrying "esc to interrupt", "ctrl+c to interrupt" or "esc to cancel", are not output; a running tool's own timer is, and so is a turn-status line drawn without its hint; idle panes and panes waiting on a dialog never alert) | warning | Yes |
 | `alert:agent:crashed` | Agent process exited | error | No |
 | `alert:agent:error` | Error detected in output | warning | Yes |
 | `alert:agent:rate_limited` | Rate limit in output | warning | Yes |
@@ -117,7 +117,7 @@ Examples:
 | `alert:system:disk_low` | Disk space below threshold | warning | Yes |
 | `alert:system:cpu_high` | CPU usage sustained | warning | Yes |
 | `alert:bead:stale` | In-progress bead inactive | info | Yes |
-| `alert:mail:backlog` | Many unread messages | info | Yes |
+| `alert:mail:backlog` | One agent's inbox holds `mail_backlog_threshold` or more unread messages (0 disables). Agent Mail reports no unread total, so they are counted among the inbox's newest 25 messages, or newest `mail_backlog_threshold` when that is larger | info | Yes |
 | `alert:conflict:file` | File reservation conflict | warning | Yes |
 | `alert:rotation:started` | Context rotation begun | info | Yes |
 | `alert:rotation:complete` | Context rotation succeeded | info | Yes |
@@ -334,6 +334,47 @@ Alerts promote to incidents when:
 | Type | Type is `agent_crashed` or `rotation_failed` |
 | Persistence | Alert cleared and re-raised 3+ times |
 
+Duration and count are not the alert tracker's: that tracker lives in one
+process, and every CLI robot command starts with an empty one. The projection
+refresh keeps, per project, a durable occurrence record (watermark type
+`alert_occurrences`) shared by every process using the state store. Each
+refresh restates its active alerts' `count`, `created_at` and `duration_ms`
+from that record before promotion reads them, so `ntm serve` and CLI
+refreshes promote the same alerts, and warnings promote on hosts that never
+run serve.
+
+### 6.1.1 Inclusion and Resolution
+
+- **Inclusion**: an unresolved incident stays in a refresh's incident set for
+  as long as its alert is active, also when that refresh's own rules did not
+  restate it (for example a severity that dropped below `critical`). A
+  refresh whose alert generation did not complete publishes no incident set
+  at all. Either way the shared incident baseline is never wiped, so an
+  ongoing incident is announced once.
+- **Resolution**: an incident resolves when its alert's absence is
+  confirmed: the process tracker resolved it; or the project's occurrence
+  record held it and this refresh checked its source without re-detecting it;
+  or, for alerts every project's settings judge alike (`agent_crashed`,
+  `agent_error`, `rate_limit`, read from the whole tmux server), this refresh
+  checked that session's panes and the alert was not among them, whichever
+  process promoted it. `agent_stuck` and `context_warning` are read from the
+  whole server too, but judged against the project's `agent_stuck_minutes`
+  and `context_warning_threshold`; like `disk_low`, `bead_stale` and
+  `dependency_cycle` (read from the project's own disk and tracker), they
+  resolve only through the occurrence record of a project that raised them,
+  so a project whose settings never raise one cannot resolve another
+  project's. A source whose check failed or did not run proves nothing.
+- **Incidents older than the occurrence record**: an incident promoted before
+  the refresh kept occurrence records is in no project's record. Once its
+  own project's refresh sees the alert again, the record holds it and it
+  resolves as above (an `agent_crashed`, `agent_error` or `rate_limit`
+  incident also resolves once any refresh checks its session's panes without
+  re-detecting it). One whose
+  condition had already ended is never seen again, so it stays open until
+  it is resolved by hand (`ntm attention incidents resolve <id>`); seeding a
+  record from open incidents would let a project whose disk, tracker or
+  settings differ resolve another project's ongoing incident.
+
 ### 6.2 Promotion Transform
 
 ```go
@@ -469,56 +510,69 @@ type SignalBatch struct {
 
 ### 7.4 Aggregator
 
-```go
-// SignalAggregator combines signals from multiple adapters
-type SignalAggregator struct {
-    adapters []SignalAdapter
-    mu       sync.RWMutex
-    cache    map[string]*SignalBatch
-    cacheTTL time.Duration
-}
+`SignalAggregator.Collect` runs every adapter in parallel and merges each
+batch, including the completed sections of a batch returned alongside an
+error. With `SetAdapterBudget(d)`, each adapter collects under a context that
+ends after `d`; one still running once that context has ended (plus a short
+grace for it to return what it has) is recorded with a timeout error, which
+source health reports as `collection timed out`, and its late result is
+dropped.
 
-// Collect aggregates signals from all adapters
-func (a *SignalAggregator) Collect(ctx context.Context) (*AggregatedSignals, error) {
-    result := &AggregatedSignals{
-        CollectedAt: time.Now(),
-        Quota:       &QuotaSection{Accounts: []AccountQuota{}},
-        Alerts:      &AlertsSection{Active: []AlertItem{}},
-        Health:      &SourceHealthSection{Sources: make(map[string]SourceInfo)},
-    }
+The projection refresh (`RefreshNormalizedProjection`) gives each adapter,
+and the tmux census, three quarters of its remaining deadline (keeping
+between 250ms and 3s back) and then persists whatever finished. A slow source,
+such as a cold caut read or a busy tracker, therefore costs only its own
+sections; the rows a previous refresh stored for it keep their own freshness
+deadline. Its source-health row does too: when the stored row records a
+success still within its freshness window (45 seconds), the refresh leaves
+it unrewritten and reports the source from it, so the health attention group
+emits nothing for the timeout. Only without such a row is the source
+persisted as `collection timed out`, so a source that keeps timing out (a
+hung caut on a host that never runs serve) is still reported. A collection
+that fails rather than times out is reported degraded at once. Without this,
+a host running both serve (caut warm) and CLI robot commands (caut cold)
+recorded caut healthy and degraded in turn, and the health group alternated
+"degraded" and "healthy" events. The aggregator neither retries nor caches a
+late result. Whether
+the late work lands anywhere is up to the source: caut's read keeps running
+and fills caut's in-memory cache, which the next refresh of a long-lived
+`ntm serve` reads, but a CLI robot command's process normally exits first, so
+its late caut read is simply lost.
 
-    var wg sync.WaitGroup
-    var mu sync.Mutex
-    var errs []error
+Alert generation itself runs one at a time per process and takes its
+caller's context into every tmux, `br` and `bv` call: the refresh's
+deadline, or, for an alert read (`--robot-status`, `--robot-snapshot`,
+`--robot-alerts`, the dashboard, and their REST routes), 10 seconds. A caller
+that finds a generation running waits for it and takes its result when that
+generation was run with the caller's alert settings and project directory
+and at least the caller's evidence (a refresh's generation, which judges
+`agent_stuck` from the state store, serves a read that cannot; never the
+reverse); otherwise it runs its own once that one ends. The last generation
+run, when it completed, stands in with its own verdicts for the reads it
+serves that follow within 15 seconds (serve's refresh interval); once any
+later generation has run, a read runs its own, because the verdicts a
+generation carries over rather than judges (`agent_stuck` without the state
+store, a source whose check failed) may have been judged since. So a read
+never reports another configuration's verdicts. A refresh never reuses a
+complete generation, which the previous refresh may already have counted.
 
-    for _, adapter := range a.adapters {
-        wg.Add(1)
-        go func(ad SignalAdapter) {
-            defer wg.Done()
+The end of a refresh's or read's deadline (or a collection's share of it)
+reaches tmux calls as a cancellation, and no further tmux call is issued
+after it: tmux's circuit breaker counts an expired deadline as a wedged
+server, so a budget ending mid-scan used to open the process-wide breaker
+and refuse the command the refresh ran for. A tmux call's own timeout still
+expires as a deadline, which the breaker counts.
 
-            batch, err := ad.Collect(ctx)
-            if err != nil {
-                mu.Lock()
-                errs = append(errs, err)
-                mu.Unlock()
-                return
-            }
-
-            mu.Lock()
-            defer mu.Unlock()
-            mergeSignalBatch(result, batch)
-        }(adapter)
-    }
-
-    wg.Wait()
-
-    if len(errs) > 0 {
-        result.CollectionErrors = errs
-    }
-
-    return result, nil
-}
-```
+`--robot-status` resolves its project and loads that project's config the
+way the refresh does, so it reuses the refresh's generation.
+`--robot-snapshot` resolves its project the same way but judges with the
+command's loaded config (merged from the working directory, or `--config`),
+so it reuses the refresh's generation when those `[alerts]` settings agree.
+`--robot-alerts` also uses the command's loaded config, and resolves the
+project from the working directory (project config root, then `.beads` root,
+then git root, where the refresh takes the git root), so it reuses the
+refresh's generation only when both name the same directory and settings.
+Otherwise each runs its own, bounded as above.
 
 ---
 

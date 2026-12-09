@@ -35,6 +35,31 @@ const (
 // own test restores this production constructor.
 var refreshQuotaAdapter = newQuotaProjectionAdapter
 
+// projectionCensusReturnGrace is how long the refresh still waits, once the
+// tmux census's budget has ended, for it to return what it has.
+const projectionCensusReturnGrace = 250 * time.Millisecond
+
+// projectionCollectionBudget is the share of the refresh's deadline its
+// collections (each adapter, and the tmux census) may use. The rest, a
+// quarter of what remains (between 250ms and 3s), is kept for persisting and
+// publishing what they returned. Without a deadline the collections are
+// bounded only by their own timeouts.
+func projectionCollectionBudget(ctx context.Context) time.Duration {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return 0
+	}
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return 0
+	}
+	reserve := min(max(remaining/4, 250*time.Millisecond), 3*time.Second)
+	if reserve >= remaining {
+		return remaining / 2
+	}
+	return remaining - reserve
+}
+
 // RefreshNormalizedProjection collects normalized work/coordination state,
 // persists the current runtime projection slice atomically, and publishes
 // durable attention events derived from the normalized result.
@@ -56,15 +81,18 @@ func RefreshNormalizedProjection(ctx context.Context, store *state.Store, projec
 		cfg = config.Default()
 	}
 
+	// Every collection gets a share of the refresh's deadline and the rest is
+	// kept for persisting what they return, so one slow source (a cold caut
+	// read, a busy tracker) costs its own sections, not the whole refresh.
+	budget := projectionCollectionBudget(ctx)
 	aggregator := adapters.NewSignalAggregator(0)
+	aggregator.SetAdapterBudget(budget)
 	aggregator.RegisterAdapter(adapters.NewWorkCoordinationAdapter(
 		adapters.DefaultWorkCoordinationAdapterConfig(resolvedProjectDir),
 	))
-	// Active alerts are what the aggregator promotes to incidents. This is the
-	// one generation that holds the store, so it is the one that can judge
-	// agent_stuck_minutes from each pane's durable output-change record.
-	if alertCfg := AlertConfigForProject(cfg, resolvedProjectDir); alertCfg.Enabled {
-		alertCfg.PaneOutputQuietSince = paneOutputQuietSince(store)
+	// Active alerts are what the aggregator promotes to incidents. The store
+	// supplies the evidence that judges agent_stuck_minutes.
+	if alertCfg := AlertConfigWithStore(cfg, resolvedProjectDir, store); alertCfg.Enabled {
 		aggregator.RegisterAdapter(adapters.NewAlertsAdapter(alertCfg))
 	}
 	if quota := refreshQuotaAdapter(resolvedProjectDir); quota != nil {
@@ -73,29 +101,64 @@ func RefreshNormalizedProjection(ctx context.Context, store *state.Store, projec
 
 	// The work (bv/br) and tmux (capture, process) collections are
 	// independent and each takes seconds on a busy host; run them together.
-	var (
-		tmuxSnapshot *NormalizedSnapshot
-		tmuxErr      error
-		tmuxDone     = make(chan struct{})
-	)
+	type tmuxResult struct {
+		snapshot *NormalizedSnapshot
+		err      error
+	}
+	tmuxCtx, tmuxCancel := ctx, context.CancelFunc(func() {})
+	if budget > 0 {
+		tmuxCtx, tmuxCancel = context.WithTimeout(ctx, budget)
+	}
+	defer tmuxCancel()
+	tmuxDone := make(chan tmuxResult, 1)
 	go func() {
-		defer close(tmuxDone)
-		tmuxSnapshot, tmuxErr = collectNormalizedTmuxProjectionContext(ctx, store, resolvedProjectDir, normalizedProjectionStaleAfter)
+		snapshot, err := collectNormalizedTmuxProjectionContext(tmuxCtx, store, resolvedProjectDir, normalizedProjectionStaleAfter)
+		tmuxDone <- tmuxResult{snapshot: snapshot, err: err}
 	}()
 	signals, err := aggregator.Collect(ctx)
-	<-tmuxDone
+	var census tmuxResult
+	select {
+	case census = <-tmuxDone:
+	case <-tmuxCtx.Done():
+		// Past its budget the census is a failed one (no inventory is
+		// reconciled); a straggler's late result is dropped.
+		grace := time.NewTimer(projectionCensusReturnGrace)
+		select {
+		case census = <-tmuxDone:
+		case <-grace.C:
+			census = tmuxResult{err: fmt.Errorf("no result within its collection budget: %w", tmuxCtx.Err())}
+		}
+		grace.Stop()
+	}
+	tmuxSnapshot, tmuxErr := census.snapshot, census.err
 	if err != nil {
 		return fmt.Errorf("collect normalized projection: %w", err)
 	}
 	if signals == nil {
 		return nil
 	}
-	if err := ctx.Err(); err != nil {
+	// Persist what finished even when the deadline has passed (store writes
+	// take no context); only an explicit cancellation abandons the round.
+	if err := ctx.Err(); errors.Is(err, context.Canceled) {
 		return err
 	}
 
+	// Promotion counts an alert's occurrences across every process sharing
+	// the store, not within this process's tracker: fold this generation
+	// into the project's occurrence record, then promote from the restated
+	// alerts. Only a generation this round accepted is folded. If the record
+	// cannot be written, promotion keeps the tracker's counts.
+	var occurrenceErr error
+	if signals.Alerts != nil && signals.Alerts.Coverage != nil {
+		if occurrenceErr = recordAlertOccurrences(store, resolvedProjectDir, signals.Alerts, time.Now().UTC()); occurrenceErr == nil {
+			signals.Incidents = adapters.PromoteAlerts(signals.Alerts.Active)
+		} else {
+			occurrenceErr = fmt.Errorf("record alert occurrences: %w", occurrenceErr)
+		}
+	}
+
 	if err := persistNormalizedProjection(store, signals, tmuxSnapshot, normalizedProjectionStaleAfter); err != nil {
-		return err
+		return errors.Join(err, occurrenceErr)
 	}
 
 	if err := publishNormalizedAttentionSignals(ctx, GetAttentionFeed(), store, resolvedProjectDir, signals); err != nil {
@@ -118,9 +181,9 @@ func RefreshNormalizedProjection(ctx context.Context, store *state.Store, projec
 	}
 	err = RefreshTrackerAttention(ctx, GetAttentionFeed(), resolvedProjectDir)
 	if tmuxErr != nil {
-		return errors.Join(fmt.Errorf("collect tmux projection: %w", tmuxErr), err)
+		err = errors.Join(fmt.Errorf("collect tmux projection: %w", tmuxErr), err)
 	}
-	return err
+	return errors.Join(err, occurrenceErr)
 }
 
 // RefreshTrackerAttention publishes changes from the complete canonical
@@ -352,12 +415,21 @@ func collectNormalizedTmuxProjectionContext(ctx context.Context, store *state.St
 	if err != nil {
 		cfg = config.Default()
 	}
+	// ctx's deadline is the refresh's budget, not a verdict on tmux: tmux
+	// calls see its end as a cancellation (alerts.DeadlineAsCancel), so the
+	// captures in flight when it ends do not open tmux's circuit breaker for
+	// the command the refresh runs for.
+	tmuxCtx, stopTmux := alerts.DeadlineAsCancel(ctx)
+	defer stopTmux()
 
 	// Order inventories by when enumeration began. Pane enrichment can finish
 	// much later, after another process has already observed a replacement.
 	inventoryAt := time.Now().UTC()
-	sessions, err := tmux.ListSessionsContext(ctx)
+	sessions, err := tmux.ListSessionsContext(tmuxCtx)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			err = ctxErr
+		}
 		return nil, fmt.Errorf("list sessions: %w", err)
 	}
 	if len(sessions) == 0 {
@@ -369,8 +441,11 @@ func collectNormalizedTmuxProjectionContext(ctx context.Context, store *state.St
 	}
 
 	// Optimization: Get all panes across all sessions in one tmux call
-	allPanes, err := tmux.GetAllPanesContext(ctx)
+	allPanes, err := tmux.GetAllPanesContext(tmuxCtx)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			err = ctxErr
+		}
 		return nil, fmt.Errorf("list panes: %w", err)
 	}
 	// A tmux session always contains a pane. A session created or removed
@@ -419,13 +494,16 @@ func collectNormalizedTmuxProjectionContext(ctx context.Context, store *state.St
 		}
 	}
 	allCapturedContent, err := captureNormalizedTmuxPanes(
-		ctx,
+		tmuxCtx,
 		captureJobs,
 		10,
 		tmux.CaptureForStatusDetectionContext,
 		tmux.CaptureForFullContextContext,
 	)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		return nil, err
 	}
 
@@ -434,8 +512,11 @@ func collectNormalizedTmuxProjectionContext(ctx context.Context, store *state.St
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		paneTranscripts, err := resolvePaneTranscriptsContext(ctx, panes)
+		paneTranscripts, err := resolvePaneTranscriptsContext(tmuxCtx, panes)
 		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
 			return nil, err
 		}
 		// Ensure panes are associated with the session for the adapter
@@ -470,7 +551,7 @@ func collectNormalizedTmuxProjectionContext(ctx context.Context, store *state.St
 			captured := allCapturedContent[pane.ID]
 			content := captured.content
 			agent.CaptureError = captured.captureErr
-			modelName := paneLaunchModelContext(ctx, pane.ID)
+			modelName := paneLaunchModelContext(tmuxCtx, pane.ID)
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
@@ -628,6 +709,9 @@ func persistNormalizedProjection(store *state.Store, signals *adapters.Aggregate
 	coordinationRows := buildRuntimeCoordinationRows(signals.Coordination, collectedAt, expiresAt)
 	handoffRow := buildRuntimeHandoffRow(signals.Coordination, collectedAt, expiresAt)
 	quotaRows := buildRuntimeQuotaRows(signals.Quota, collectedAt, expiresAt)
+	if keepFreshSourceHealth(store, signals.Health, staleAfter) {
+		signals.DegradedFeatures = adapters.ComputeDegradedFeatures(signals.Health)
+	}
 	healthRows := buildSourceHealthRows(signals.Health, collectedAt)
 
 	existingWork, err := store.ListFreshRuntimeWork("", 0)
@@ -736,14 +820,23 @@ func persistNormalizedIncidents(store *state.Store, signals *adapters.Aggregated
 	}
 
 	var covering map[string]*state.Incident
+	loadCovering := func() error {
+		if covering != nil {
+			return nil
+		}
+		var err error
+		covering, err = unresolvedIncidentsByFingerprint(store)
+		return err
+	}
+	included := make(map[string]bool)
 	for i := range signals.Incidents {
+		for _, id := range signals.Incidents[i].RelatedAlerts {
+			included[strings.TrimSpace(id)] = true
+		}
 		draft := runtimeIncidentFromAdapter(signals.Incidents[i])
 		if len(signals.Incidents[i].RelatedAlerts) > 0 {
-			if covering == nil {
-				var err error
-				if covering, err = unresolvedIncidentsByFingerprint(store); err != nil {
-					return err
-				}
+			if err := loadCovering(); err != nil {
+				return err
 			}
 			// The aggregator restates every qualifying alert on every refresh.
 			// An unresolved incident with this fingerprint already covers it:
@@ -764,8 +857,38 @@ func persistNormalizedIncidents(store *state.Store, signals *adapters.Aggregated
 		}
 		signals.Incidents[i] = adapterIncidentFromState(signals.Incidents[i], persisted)
 	}
+	// Whether an alert is promoted is this process's judgement, but whether
+	// its incident is open is the store's. An unresolved incident stays in
+	// this run's set for as long as its alert is active, also when this run's
+	// rules did not restate it (a severity that dropped below critical, a
+	// process with less history). Leaving it out would wipe it from the
+	// shared incidents baseline, and the next run that does promote it
+	// would announce the same ongoing incident again.
+	if signals.Alerts != nil {
+		for _, alert := range signals.Alerts.Active {
+			id := strings.TrimSpace(alert.ID)
+			if id == "" || included[id] {
+				continue
+			}
+			if err := loadCovering(); err != nil {
+				return err
+			}
+			base := adapters.IncidentForAlert(alert, "")
+			if current := covering[normalizedIncidentFingerprint(base)]; current != nil {
+				signals.Incidents = append(signals.Incidents, adapterIncidentFromState(base, current))
+				included[id] = true
+			}
+		}
+	}
+	var open []state.Incident
+	if signals.Alerts != nil && signals.Alerts.Coverage != nil {
+		var err error
+		if open, err = store.ListIncidents(false, 0); err != nil {
+			return fmt.Errorf("list incidents for resolution: %w", err)
+		}
+	}
 	active, resolved := alerts.GetGlobalTracker().GetAll()
-	return store.ResolveIncidentsForClearedAlerts(confirmedAlertClears(signals, active, resolved))
+	return store.ResolveIncidentsForClearedAlerts(confirmedAlertClears(signals, active, resolved, open))
 }
 
 // unresolvedIncidentsByFingerprint indexes every incident that is not
@@ -929,7 +1052,21 @@ func normalizedIncidentStoreSeverity(raw string) state.Severity {
 
 // confirmedAlertClears combines explicit recovery evidence with the tracker's
 // event times. An active occurrence takes precedence over retained history.
-func confirmedAlertClears(signals *adapters.AggregatedSignals, active, resolved []alerts.Alert) map[string]time.Time {
+//
+// The tracker's resolved list only proves a clear to the process that saw the
+// alert active, and a short-lived CLI process never has. So a generation's
+// coverage is evidence too: an open incident promoted from a host-wide alert
+// (read from the whole tmux server and judged by rules no project setting
+// changes, alerts.HostWide) whose source this generation checked, and whose
+// alert it did not re-detect, has cleared, whichever process promoted it.
+// agent_stuck and context_warning are judged against a project's
+// agent_stuck_minutes and context_warning_threshold, and disk and tracker
+// alerts are read from a project's own filesystem and tracker, so another
+// project's run proves nothing about them: a run whose settings never raise
+// them would resolve an incident another project's settings still raise, and
+// that project would promote and announce it again. Their clears come from
+// the project's own occurrence record (RecentlyCleared).
+func confirmedAlertClears(signals *adapters.AggregatedSignals, active, resolved []alerts.Alert, open []state.Incident) map[string]time.Time {
 	cleared := make(map[string]time.Time)
 	for _, alert := range resolved {
 		if alert.ResolvedAt != nil && alert.ResolvedAt.After(cleared[alert.ID]) {
@@ -940,6 +1077,22 @@ func confirmedAlertClears(signals *adapters.AggregatedSignals, active, resolved 
 		for _, id := range signals.Alerts.RecentlyCleared {
 			if signals.CollectedAt.After(cleared[id]) {
 				cleared[id] = signals.CollectedAt
+			}
+		}
+		if coverage := signals.Alerts.Coverage; coverage != nil {
+			for _, incident := range open {
+				id, ok := promotedAlertID(incident.Notes)
+				alertType := alerts.AlertType(strings.TrimSpace(incident.Category))
+				if !ok || !alerts.HostWide(alertType) {
+					continue
+				}
+				session := ""
+				if sessions := decodeStringList(incident.SessionNames); len(sessions) > 0 {
+					session = sessions[0]
+				}
+				if coverage.Checked(alertType, session) && signals.CollectedAt.After(cleared[id]) {
+					cleared[id] = signals.CollectedAt
+				}
 			}
 		}
 		for _, alert := range signals.Alerts.Active {
@@ -955,6 +1108,176 @@ func confirmedAlertClears(signals *adapters.AggregatedSignals, active, resolved 
 		}
 	}
 	return cleared
+}
+
+// promotedAlertPrefix starts the notes of every incident promoted from an
+// alert ("Promoted from alert <id>: <reason>", adapters.PromoteToIncident),
+// the same prefix state.ResolveIncidentsForClearedAlerts matches.
+const promotedAlertPrefix = "Promoted from alert "
+
+// promotedAlertID returns the alert an incident was promoted from.
+func promotedAlertID(notes string) (string, bool) {
+	rest, ok := strings.CutPrefix(notes, promotedAlertPrefix)
+	if !ok {
+		return "", false
+	}
+	id, _, ok := strings.Cut(rest, ": ")
+	id = strings.TrimSpace(id)
+	return id, ok && id != ""
+}
+
+// watermarkTypeAlertOccurrences persists, per project, the alerts that
+// project's refreshes have seen, so that promotion counts an alert's
+// occurrences and duration across every process sharing the store instead of
+// within one process's tracker (a CLI process's starts empty every time). It
+// follows the output_seq / mail_nudge precedent of documenting per-type
+// column reuse instead of widening the schema. For rows of this type:
+//
+//	Scope        — the canonical project directory
+//	BaselineHash — JSON object: alert ID -> alertOccurrence
+//	LastTs       — when the row was last written; the compare-and-swap token
+//	               that serializes concurrent refreshes
+const watermarkTypeAlertOccurrences = "alert_occurrences"
+
+// alertOccurrenceWriteAttempts bounds the read-fold-claim retries when other
+// refreshes keep writing the same project's record.
+const alertOccurrenceWriteAttempts = 5
+
+// alertOccurrence is one alert's current occurrence: the alert as last
+// reported, when the occurrence began, and how many generations have
+// re-detected it.
+type alertOccurrence struct {
+	Alert     adapters.AlertItem `json:"alert"`
+	FirstSeen time.Time          `json:"first_seen"`
+	LastSeen  time.Time          `json:"last_seen"`
+	Count     int                `json:"count"`
+}
+
+// recordAlertOccurrences reconciles one generation's alert section with the
+// project's durable occurrence record. On success it restates the section's
+// active alerts (Count, CreatedAt and DurationMs from the record, plus the
+// recorded alerts whose source the generation could not check) and adds to
+// RecentlyCleared the recorded alerts it confirmed gone. On error the section
+// is unchanged. A nil store or an unresolvable project records nothing.
+func recordAlertOccurrences(store *state.Store, projectDir string, section *adapters.AlertsSection, observedAt time.Time) error {
+	project := canonicalAttentionProject(projectDir)
+	if store == nil || project == "" || section == nil {
+		return nil
+	}
+	observedAt = observedAt.UTC()
+	for range alertOccurrenceWriteAttempts {
+		record, err := store.GetWatermark(watermarkTypeAlertOccurrences, project)
+		if err != nil {
+			return err
+		}
+		previous := map[string]alertOccurrence{}
+		var expected *time.Time
+		if record != nil {
+			expected = record.LastTs
+			// An unreadable record restarts from this generation.
+			if err := json.Unmarshal([]byte(record.BaselineHash), &previous); err != nil {
+				previous = map[string]alertOccurrence{}
+			}
+		}
+		next, active, cleared := foldAlertOccurrences(previous, section, observedAt)
+		payload, err := json.Marshal(next)
+		if err != nil {
+			return fmt.Errorf("encode alert occurrences: %w", err)
+		}
+		written := time.Now().UTC()
+		if expected != nil && !written.After(*expected) {
+			written = expected.Add(time.Microsecond)
+		}
+		claimed, err := store.ClaimWatermark(&state.OutputWatermark{
+			WatermarkType: watermarkTypeAlertOccurrences,
+			Scope:         project,
+			LastTs:        &written,
+			BaselineHash:  string(payload),
+			CreatedAt:     written,
+			UpdatedAt:     written,
+		}, expected)
+		if err != nil {
+			return err
+		}
+		if claimed {
+			section.Active = active
+			section.RecentlyCleared = append(section.RecentlyCleared, cleared...)
+			adapters.SortAndSummarizeAlerts(section)
+			return nil
+		}
+	}
+	return errors.New("the record kept changing under concurrent refreshes")
+}
+
+// foldAlertOccurrences folds one generation's alert section into the
+// project's previous occurrences, the way the tracker folds a generation into
+// its own state, but across processes. It returns the next record, the
+// section's active alerts restated from it, and the recorded alerts this
+// generation confirmed gone.
+//
+//   - An alert the generation re-detected (its source checked) counts one
+//     more occurrence; a new one starts at the tracker's count. Its first
+//     sighting is the earliest any process recorded.
+//   - A recorded alert whose source this generation could not check is kept
+//     and restored to the section, as a long-lived tracker would keep it.
+//   - A recorded alert whose source was checked and that was not re-detected
+//     has cleared: it is dropped and reported.
+//   - Event alerts (rotation, compaction, robot-published) are raised and
+//     cleared by their publishers; only a process that holds one reports it,
+//     and its count is that process tracker's count of re-raises.
+func foldAlertOccurrences(previous map[string]alertOccurrence, section *adapters.AlertsSection, at time.Time) (next map[string]alertOccurrence, active []adapters.AlertItem, cleared []string) {
+	next = make(map[string]alertOccurrence, len(section.Active))
+	active = make([]adapters.AlertItem, 0, len(section.Active))
+	restate := func(item adapters.AlertItem, occurrence alertOccurrence) adapters.AlertItem {
+		item.Count = occurrence.Count
+		item.CreatedAt = adapters.FormatTimestamp(occurrence.FirstSeen)
+		item.DurationMs = at.Sub(occurrence.FirstSeen).Milliseconds()
+		return item
+	}
+	for _, item := range section.Active {
+		id := strings.TrimSpace(item.ID)
+		if id == "" {
+			active = append(active, item)
+			continue
+		}
+		alertType := alerts.AlertType(strings.TrimSpace(item.Type))
+		occurrence, seen := previous[id]
+		first := at
+		if created := parseRobotTimestamp(item.CreatedAt); created != nil && created.Before(first) {
+			first = *created
+		}
+		if seen && !occurrence.FirstSeen.IsZero() && occurrence.FirstSeen.Before(first) {
+			first = occurrence.FirstSeen
+		}
+		switch {
+		case !seen || !alerts.Rechecks(alertType):
+			occurrence.Count = max(item.Count, 1)
+		case section.Coverage.Checked(alertType, item.Session):
+			occurrence.Count++
+		}
+		occurrence.FirstSeen, occurrence.LastSeen = first, at
+		item = restate(item, occurrence)
+		occurrence.Alert = item
+		next[id] = occurrence
+		active = append(active, item)
+	}
+	for _, id := range sortedMapKeys(previous) {
+		if _, kept := next[id]; kept {
+			continue
+		}
+		occurrence := previous[id]
+		alertType := alerts.AlertType(strings.TrimSpace(occurrence.Alert.Type))
+		switch {
+		case !alerts.Rechecks(alertType):
+			// Absent from this process's tracker, which proves nothing.
+		case section.Coverage.Checked(alertType, occurrence.Alert.Session):
+			cleared = append(cleared, id)
+		default:
+			next[id] = occurrence
+			active = append(active, restate(occurrence.Alert, occurrence))
+		}
+	}
+	return next, active, cleared
 }
 
 func buildRuntimeSessionRows(snapshot *NormalizedSnapshot, collectedAt, staleAfter time.Time) map[string]*state.RuntimeSession {
@@ -1181,9 +1504,12 @@ func buildRuntimeQuotaRows(section *adapters.QuotaSection, collectedAt, staleAft
 		}
 
 		usedPct, usedPctKnown, usedPctSource := quotaUsedPercent(account)
-		// An account whose usage could not be read is not a healthy one.
-		healthy := !strings.EqualFold(account.Status, "critical") && !strings.EqualFold(account.Status, "exceeded") &&
-			account.ReasonCode != adapters.ReasonQuotaUnavailable
+		// Only an account graded ok is healthy. A warning (a recorded
+		// rate-limit cooldown, usage past 80%), an unreadable usage and an
+		// ungraded account are not: the snapshot and --robot-inspect-quota
+		// regrade from this row, and must never read any of them as ok.
+		healthy := strings.EqualFold(strings.TrimSpace(account.Status), "ok") ||
+			(strings.TrimSpace(account.Status) == "" && account.ReasonCode == adapters.ReasonQuotaOK)
 		row := &state.RuntimeQuota{
 			Provider:      provider,
 			Account:       id,
@@ -1204,6 +1530,50 @@ func buildRuntimeQuotaRows(section *adapters.QuotaSection, collectedAt, staleAft
 	return rows
 }
 
+// keepFreshSourceHealth applies a timed-out collection's meaning to source
+// health: the source was not refreshed this round, so whatever a previous
+// round stored keeps its own freshness. A timed-out source whose stored row
+// records a success still within staleAfter is reported from that row and
+// marked Kept, so it is neither rewritten (which would renew its freshness)
+// nor reported degraded; the health attention group, built from this section
+// next, then sees the state already published instead of a "degraded" event
+// that the next successful round reverses (caut is cold in CLI processes and
+// warm in serve, so on a host running both the group alternated). Without
+// such a row the timed-out reading stands, so a source that keeps timing out
+// is still reported; a collection that failed rather than timed out is never
+// kept. It reports whether it kept any source; the section's Degraded and
+// AllFresh then follow the kept rows.
+func keepFreshSourceHealth(store *state.Store, section *adapters.SourceHealthSection, staleAfter time.Duration) bool {
+	if store == nil || section == nil {
+		return false
+	}
+	kept := false
+	for _, name := range sortedMapKeys(section.Sources) {
+		if !section.Sources[name].TimedOut {
+			continue
+		}
+		row, err := store.GetSourceHealth(strings.TrimSpace(name))
+		if err != nil || row == nil || row.Status(staleAfter) != state.SourceStatusFresh {
+			continue
+		}
+		info := statusSourceHealthFromRows([]state.SourceHealth{*row}).Sources[row.SourceName]
+		info.Name = name
+		info.Kept = true
+		section.Sources[name] = info
+		kept = true
+	}
+	if kept {
+		section.Degraded = section.Degraded[:0]
+		for _, name := range sortedMapKeys(section.Sources) {
+			if section.Sources[name].Degraded {
+				section.Degraded = append(section.Degraded, name)
+			}
+		}
+		section.AllFresh = len(section.Degraded) == 0
+	}
+	return kept
+}
+
 func buildSourceHealthRows(section *adapters.SourceHealthSection, collectedAt time.Time) map[string]*state.SourceHealth {
 	rows := make(map[string]*state.SourceHealth)
 	if section == nil {
@@ -1212,7 +1582,8 @@ func buildSourceHealthRows(section *adapters.SourceHealthSection, collectedAt ti
 
 	for sourceName, info := range section.Sources {
 		trimmedSource := strings.TrimSpace(sourceName)
-		if trimmedSource == "" {
+		if trimmedSource == "" || info.Kept {
+			// A kept source's stored row keeps its own freshness.
 			continue
 		}
 
@@ -1267,7 +1638,11 @@ func publishNormalizedAttentionSignals(ctx context.Context, feed *AttentionFeed,
 		{name: "work", known: signals.Work != nil && signals.Work.Available && signals.Work.Triage != nil},
 		{name: "coordination", known: signals.Coordination != nil && signals.Coordination.Available},
 		{name: "health", known: signals.Health != nil, events: normalizedSourceHealthEvents(observedAt, "", signals.Health)},
-		{name: "incidents", known: signals.Incidents != nil, events: normalizedIncidentEvents(observedAt, "", signals.Incidents)},
+		// Incidents are known only from a round whose alert generation
+		// completed: without one, an empty set is no evidence that the open
+		// incidents ended, and publishing it would re-announce them all once
+		// alerts are read again.
+		{name: "incidents", known: signals.Incidents != nil && signals.Alerts != nil && signals.Alerts.Coverage != nil, events: normalizedIncidentEvents(observedAt, "", signals.Incidents)},
 		{name: "mail", known: signals.Coordination != nil && signals.Coordination.MailComplete},
 		{name: "reservations", known: signals.Coordination != nil && signals.Coordination.ReservationsComplete},
 	}

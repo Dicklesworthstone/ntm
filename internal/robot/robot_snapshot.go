@@ -590,7 +590,8 @@ func GetSnapshotWithOptions(cfg *config.Config, opts PaginationOptions) (*Snapsh
 
 	// Generate and add detailed alerts using the alerts package
 	alertCfg := AlertConfigForProject(cfg, projectKey)
-	activeAlerts := alerts.GetActiveAlerts(alertCfg)
+	alertView := alerts.GenerateAndTrack(alertCfg)
+	activeAlerts := alertView.Active
 
 	if len(activeAlerts) > 0 {
 		output.AlertsDetailed = make([]AlertInfo, len(activeAlerts))
@@ -621,8 +622,7 @@ func GetSnapshotWithOptions(cfg *config.Config, opts PaginationOptions) (*Snapsh
 		}
 
 		// Add summary
-		tracker := alerts.GetGlobalTracker()
-		summary := tracker.Summary()
+		summary := alertView.Summary()
 		output.AlertSummary = &AlertSummaryInfo{
 			TotalActive: summary.TotalActive,
 			BySeverity:  summary.BySeverity,
@@ -705,7 +705,8 @@ func buildProjectionBackedSnapshot(
 	output.Tools = collectSnapshotToolsSummary(toolCtx, DisabledTools(cfg))
 
 	alertCfg := AlertConfigForProject(cfg, projectKey)
-	activeAlerts := alerts.GetActiveAlerts(alertCfg)
+	alertView := alerts.GenerateAndTrack(alertCfg)
+	activeAlerts := alertView.Active
 	if len(activeAlerts) > 0 {
 		output.AlertsDetailed = make([]AlertInfo, len(activeAlerts))
 		for i, a := range activeAlerts {
@@ -732,8 +733,7 @@ func buildProjectionBackedSnapshot(
 			output.Alerts = append(output.Alerts, msg)
 		}
 
-		tracker := alerts.GetGlobalTracker()
-		summary := tracker.Summary()
+		summary := alertView.Summary()
 		output.AlertSummary = &AlertSummaryInfo{
 			TotalActive: summary.TotalActive,
 			BySeverity:  summary.BySeverity,
@@ -1042,6 +1042,11 @@ func snapshotQuotaFromRuntime(rows []state.RuntimeQuota) *adapters.QuotaSection 
 	return section
 }
 
+// snapshotQuotaReasonCode regrades a stored quota row. The usage thresholds
+// come first; below them the row keeps the non-ok grade its producer recorded
+// (a rate-limit cooldown, a rate-limited or unreadable reading), and an
+// unhealthy row without a recognized grade reads as unavailable. Nothing that
+// was not graded ok reads back as ok.
 func snapshotQuotaReasonCode(row state.RuntimeQuota) adapters.ReasonCode {
 	switch {
 	case row.LimitHit:
@@ -1059,11 +1064,18 @@ func snapshotQuotaReasonCode(row state.RuntimeQuota) adapters.ReasonCode {
 			return adapters.ReasonQuotaWarningRequests
 		}
 		return adapters.ReasonQuotaWarningTokens
-	case !row.Healthy:
-		return adapters.ReasonQuotaUnavailable
-	default:
-		return adapters.ReasonQuotaOK
 	}
+	switch recorded := adapters.ReasonCode(strings.TrimSpace(row.HealthReason)); recorded {
+	case adapters.ReasonQuotaWarningTokens, adapters.ReasonQuotaWarningRequests, adapters.ReasonQuotaWarningRateLimit,
+		adapters.ReasonQuotaCriticalTokens, adapters.ReasonQuotaCriticalRequests,
+		adapters.ReasonQuotaExceededTokens, adapters.ReasonQuotaExceededRequests, adapters.ReasonQuotaExceededCost,
+		adapters.ReasonQuotaSuspended, adapters.ReasonQuotaUnavailable:
+		return recorded
+	}
+	if !row.Healthy {
+		return adapters.ReasonQuotaUnavailable
+	}
+	return adapters.ReasonQuotaOK
 }
 
 func snapshotQuotaStatus(row state.RuntimeQuota) string {

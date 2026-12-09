@@ -1,7 +1,13 @@
 package alerts
 
 import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -465,6 +471,530 @@ func TestAgentStuckJudgement(t *testing.T) {
 	tracker.Update(nil, nil)
 	if active := tracker.GetActive(); len(active) != 0 {
 		t.Fatalf("a judging run that saw no stuck pane left %+v active", active)
+	}
+}
+
+// TestAgentStuckIgnoresPanesWaitingOnAGate: Claude's /usage overlay, its LSP
+// recommendation and the workspace trust dialog read as state "unknown", so a
+// pane parked on one for longer than agent_stuck_minutes raised agent_stuck,
+// though it is waiting for a human answer that a restart cannot give. The
+// captures are the live frames the dialog classifier's tests use
+// (internal/robot/dialogs_test.go). A frozen working turn still alerts.
+func TestAgentStuckIgnoresPanesWaitingOnAGate(t *testing.T) {
+	t.Parallel()
+	const (
+		// Live fixture captured 2026-08-04 from a real Claude Code first boot.
+		trustDialog  = "\n Quick safety check: Is this a project you created or one you trust? (Like your\n own code, a well-known open source project, or work from your team). If not,\n take a moment to review what's in this folder first.\n\n Claude Code'll be able to read, edit, and execute files here.\n\n Security guide\n\n ❯ 1. Yes, I trust this folder\n   2. No, exit\n\n Enter to confirm · Esc to cancel\n"
+		usageOverlay = "\n  Running tests on the rate limit handler.\n  Status · Config · Usage\n  Current week (all models)\n  ███░░ 42% used\n  Resets Dec 5 at 3pm (UTC)\n  Esc to cancel\n"
+		// Reported live Claude Code 2.1.333 menu in GH#404.
+		lspRecommendation = "Install this LSP plugin?\n1. Yes, install\n2. Not now\n3. Never for this plugin\n4. Disable all LSP recommendations"
+		frozenTurn        = "✻ Thinking… (esc to interrupt · 12s)\n❯\n⏵⏵ bypass permissions on"
+	)
+	output := map[string]string{"%1": trustDialog, "%2": usageOverlay, "%3": lspRecommendation, "%4": frozenTurn}
+	panes := []tmux.Pane{
+		{ID: "%1", Title: "proj__cc_1", Type: tmux.AgentClaude, Width: 120, Height: 30},
+		{ID: "%2", Title: "proj__cc_2", Type: tmux.AgentClaude, Width: 120, Height: 30},
+		{ID: "%3", Title: "proj__cc_3", Type: tmux.AgentClaude, Width: 120, Height: 30},
+		{ID: "%4", Title: "proj__cc_4", Type: tmux.AgentClaude, Width: 120, Height: 30},
+	}
+	quietSince := time.Now().Add(-30 * time.Minute)
+	g := &Generator{config: Config{
+		Enabled:           true,
+		AgentStuckMinutes: 5,
+		PaneOutputQuietSince: func(string, tmux.Pane, string) (time.Time, bool) {
+			return quietSince, true
+		},
+	}}
+	all, failed := g.scanAgentSessions(
+		[]tmux.Session{{Name: "proj"}},
+		func(string) ([]tmux.Pane, error) { return panes, nil },
+		func(paneID string, _ int) (string, error) { return output[paneID], nil },
+	)
+	if len(failed) != 0 {
+		t.Fatalf("failed sources = %v", failed)
+	}
+	stuck := map[string]Alert{}
+	for _, alert := range all {
+		if alert.Type == AlertAgentStuck {
+			stuck[alert.Pane] = alert
+		}
+	}
+	for pane, name := range map[string]string{"%1": "workspace trust dialog", "%2": "usage overlay", "%3": "LSP recommendation"} {
+		if alert, raised := stuck[pane]; raised {
+			t.Errorf("a pane waiting on its %s raised agent_stuck: %+v", name, alert)
+		}
+	}
+	if _, raised := stuck["%4"]; !raised {
+		t.Fatalf("the frozen working turn must still raise agent_stuck; stuck alerts = %+v", stuck)
+	}
+}
+
+// TestCoverageNamesOnlyTheSourcesAGenerationChecked: an alert's absence from
+// a generation proves it cleared only when the generation checked the source
+// it is filed under, so coverage must refuse event types, failed sources (a
+// session's own, or a family root), sessions outside the session filter, and
+// a disabled generation.
+func TestCoverageNamesOnlyTheSourcesAGenerationChecked(t *testing.T) {
+	t.Parallel()
+	cfg := Config{Enabled: true}
+	coverage := NewCoverage(cfg, []string{agentAlertSource("broken"), stuckAlertSourceRoot, "beads"})
+	for _, tc := range []struct {
+		alertType AlertType
+		session   string
+		want      bool
+	}{
+		{AlertAgentCrashed, "proj", true},
+		{AlertAgentError, "gone", true}, // a session no longer listed was still covered by the listing
+		{AlertAgentCrashed, "broken", false},
+		{AlertAgentStuck, "proj", false}, // the stuck family went unjudged
+		{AlertDiskLow, "", true},
+		{AlertBeadStale, "", false},
+		{AlertRotationFailed, "proj", false}, // event alerts are cleared by their publisher
+		{AlertType("quota_warning"), "", false},
+	} {
+		if got := coverage.Checked(tc.alertType, tc.session); got != tc.want {
+			t.Errorf("Checked(%s, %q) = %v, want %v", tc.alertType, tc.session, got, tc.want)
+		}
+	}
+	filtered := NewCoverage(Config{Enabled: true, SessionFilter: "proj"}, nil)
+	if !filtered.Checked(AlertAgentCrashed, "proj") || filtered.Checked(AlertAgentCrashed, "other") || !filtered.Checked(AlertDiskLow, "") {
+		t.Fatal("a session-filtered generation checked only its session's agent alerts (and the host's disk)")
+	}
+	if NewCoverage(Config{}, nil).Checked(AlertDiskLow, "") || (*Coverage)(nil).Checked(AlertDiskLow, "") {
+		t.Fatal("a disabled or absent generation checked nothing")
+	}
+	// Host-wide means every project's generation reaches the same verdict:
+	// read from the whole tmux server by rules no [alerts] override changes.
+	for alertType, want := range map[AlertType]bool{
+		AlertAgentCrashed:    true,
+		AlertAgentError:      true,
+		AlertRateLimit:       true,
+		AlertAgentStuck:      false, // judged against the project's agent_stuck_minutes
+		AlertContextWarning:  false, // judged against the project's context_warning_threshold
+		AlertDiskLow:         false,
+		AlertBeadStale:       false,
+		AlertDependencyCycle: false,
+		AlertRotationFailed:  false,
+	} {
+		if got := HostWide(alertType); got != want {
+			t.Errorf("HostWide(%s) = %v, want %v", alertType, got, want)
+		}
+	}
+	// A session filter still limits the tmux-read types that are not
+	// host-wide, and never the project's own disk and tracker checks.
+	if filtered.Checked(AlertAgentStuck, "other") || filtered.Checked(AlertContextWarning, "other") || !filtered.Checked(AlertBeadStale, "") {
+		t.Fatal("the session filter must limit agent_stuck and context_warning, and not the project's tracker check")
+	}
+	if !Rechecks(AlertDependencyCycle) || Rechecks(AlertCompactionFailed) {
+		t.Fatal("Rechecks must name exactly the types every generation re-checks")
+	}
+}
+
+// TestHostWideVerdictsDoNotDependOnProjectSettings: an incident promoted from
+// a host-wide alert is resolved by any project's generation that checked its
+// source without re-detecting it, which is sound only for verdicts every
+// project's [alerts] settings reach. Two projects scan the same panes: a
+// Claude turn frozen for 30 minutes at 80% context, and a Codex pane that
+// printed a fatal error. Project B (agent_stuck_minutes 5, threshold 75)
+// raises agent_stuck and context_warning; project A (agent_stuck_minutes 0,
+// threshold 90) raises neither, yet its coverage reports the panes' sources
+// checked. Both raise agent_error. So every type B raised and A did not must
+// not be host-wide, and the type both raised must be.
+func TestHostWideVerdictsDoNotDependOnProjectSettings(t *testing.T) {
+	t.Parallel()
+	panes := []tmux.Pane{
+		{ID: "%4", Title: "proj__cc_4", Type: tmux.AgentClaude, Width: 120, Height: 30},
+		{ID: "%5", Title: "proj__cod_5", Type: tmux.AgentCodex, Width: 120, Height: 30},
+	}
+	output := map[string]string{
+		"%4": "✻ Thinking… (esc to interrupt · 12s)\n❯\n⏵⏵ bypass permissions on",
+		"%5": "fatal: crashed badly\n$ ",
+	}
+	scan := func(stuckMinutes int, threshold float64) (map[AlertType]bool, *Coverage) {
+		t.Helper()
+		cfg := Config{
+			Enabled:                 true,
+			AgentStuckMinutes:       stuckMinutes,
+			ContextWarningThreshold: threshold,
+			PaneContextUsage: func(string, []tmux.Pane) map[string]float64 {
+				return map[string]float64{"%4": 80}
+			},
+			PaneOutputQuietSince: func(string, tmux.Pane, string) (time.Time, bool) {
+				return time.Now().Add(-30 * time.Minute), true
+			},
+		}
+		raised, failed := NewGenerator(cfg).scanAgentSessions(
+			[]tmux.Session{{Name: "proj"}},
+			func(string) ([]tmux.Pane, error) { return panes, nil },
+			func(paneID string, _ int) (string, error) { return output[paneID], nil },
+		)
+		types := map[AlertType]bool{}
+		for _, alert := range raised {
+			types[alert.Type] = true
+		}
+		return types, NewCoverage(cfg, failed)
+	}
+	projectB, _ := scan(5, 75)
+	projectA, coverageA := scan(0, 90)
+	for _, want := range []AlertType{AlertAgentStuck, AlertContextWarning, AlertAgentError} {
+		if !projectB[want] {
+			t.Fatalf("project B's settings must raise %s; raised %v", want, projectB)
+		}
+	}
+	if projectA[AlertAgentStuck] || projectA[AlertContextWarning] || !projectA[AlertAgentError] {
+		t.Fatalf("project A's settings must raise only agent_error; raised %v", projectA)
+	}
+	for alertType := range projectB {
+		if !coverageA.Checked(alertType, "proj") {
+			t.Fatalf("project A's generation checked the panes' %s source", alertType)
+		}
+		if got, want := HostWide(alertType), projectA[alertType]; got != want {
+			t.Errorf("HostWide(%s) = %v, but project A's generation re-detected it: %v. A host-wide clear from A would resolve B's ongoing incident", alertType, got, want)
+		}
+	}
+}
+
+// TestGenerateIsSharedAndSerialized: the refresh's generation (Generate)
+// stands in for the alert reads that follow it in the same process
+// (GetActiveAlerts / GenerateAndTrack) instead of each capturing every pane
+// and running br and bv again; a different configuration or a stale shared
+// generation regenerates; and a generation waits for the one in flight,
+// giving up with its context.
+func TestGenerateIsSharedAndSerialized(t *testing.T) {
+	// The session filter names no session, so no real pane is captured.
+	cfg := Config{Enabled: true, DiskLowThresholdGB: 1e9, ResolvedPruneMinutes: 60, ProjectsDir: t.TempDir(), SessionFilter: "ntm-alerts-test-no-such-session"}
+	tracker := GetGlobalTracker()
+	clearTracker(tracker)
+	diskCount := func() int {
+		t.Helper()
+		for _, alert := range tracker.GetActive() {
+			if alert.Type == AlertDiskLow {
+				return alert.Count
+			}
+		}
+		t.Fatal("no disk_low alert under a 1e9 GB threshold")
+		return 0
+	}
+
+	generation, err := Generate(t.Context(), cfg)
+	if err != nil || generation == nil || generation.Coverage == nil || !generation.Coverage.Checked(AlertDiskLow, "") {
+		t.Fatalf("Generate = %+v, %v", generation, err)
+	}
+	if got := diskCount(); got != 1 {
+		t.Fatalf("disk_low count after one generation = %d", got)
+	}
+	GetActiveAlerts(cfg)
+	GenerateAndTrack(cfg)
+	if got := diskCount(); got != 1 {
+		t.Fatalf("reads right after the shared generation generated again: disk_low count %d, want 1", got)
+	}
+	other := cfg
+	other.BeadStaleHours = 7
+	GetActiveAlerts(other)
+	if got := diskCount(); got != 2 {
+		t.Fatalf("a read with another configuration must generate: disk_low count %d, want 2", got)
+	}
+	// A refresh never takes a complete generation: the previous refresh may
+	// already have counted it.
+	if generation, err := Generate(t.Context(), cfg); err != nil || generation == nil {
+		t.Fatalf("second Generate = %+v, %v", generation, err)
+	}
+	if got := diskCount(); got != 3 {
+		t.Fatalf("a refresh right after another reused its generation: disk_low count %d, want 3", got)
+	}
+
+	// A generation in flight (here one for another configuration, which
+	// serves no other) makes the next wait, and give up with its context
+	// rather than run alongside it.
+	inFlight := &runningGeneration{key: generationKeyFor(other), done: make(chan struct{})}
+	generations.mu.Lock()
+	generations.running = inFlight
+	generations.mu.Unlock()
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	generation, err = Generate(ctx, cfg)
+	generations.mu.Lock()
+	generations.running = nil
+	generations.mu.Unlock()
+	close(inFlight.done)
+	if generation != nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Generate while another was running = %+v, %v; want no generation and the deadline", generation, err)
+	}
+	if got := diskCount(); got != 3 {
+		t.Fatalf("a refused generation still ran: disk_low count %d", got)
+	}
+	if ReadGenerationTimeout != 10*time.Second {
+		t.Fatalf("TestReadGenerationIsBounded assumes a 10s read bound, got %v", ReadGenerationTimeout)
+	}
+}
+
+// blockingBr installs a stand-in br, the only br on PATH (and no bv), whose
+// in-progress listing, which every generation runs once, records itself in
+// the returned log and blocks until release() (or the caller's context kills
+// it, or the test's directory is removed); it then lists no bead. tmux is a
+// stand-in that lists no session, so no real pane is read.
+func blockingBr(t *testing.T) (listings func() int, release func()) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("the br stand-in requires /bin/sh")
+	}
+	dir := t.TempDir()
+	logPath, releasePath := filepath.Join(dir, "listings.log"), filepath.Join(dir, "release")
+	brScript := "#!/bin/sh\ncase \"$*\" in\n  *in_progress*)\n    echo list >> '" + logPath + "'\n" +
+		"    while [ ! -e '" + releasePath + "' ] && [ -e '" + logPath + "' ]; do sleep 0.02; done ;;\nesac\necho '[]'\n"
+	for name, script := range map[string]string{"br": brScript, "tmux": "#!/bin/sh\nexit 0\n"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("NTM_TMUX_BINARY", filepath.Join(dir, "tmux"))
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+"/usr/bin"+string(os.PathListSeparator)+"/bin")
+	var once sync.Once
+	release = func() {
+		once.Do(func() {
+			if err := os.WriteFile(releasePath, nil, 0o600); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	t.Cleanup(release)
+	listings = func() int {
+		raw, err := os.ReadFile(logPath)
+		if err != nil {
+			return 0
+		}
+		return strings.Count(string(raw), "list\n")
+	}
+	return listings, release
+}
+
+func hasAlertType(active []Alert, alertType AlertType) bool {
+	for _, alert := range active {
+		if alert.Type == alertType {
+			return true
+		}
+	}
+	return false
+}
+
+// TestReadsTakeTheGenerationInFlight (R1-2): a read used to run its own full
+// generation whenever no refresh had just published one, queued behind every
+// other: after one cut-short refresh in serve, each status, snapshot,
+// dashboard and alerts read ran another, and the next refresh waited behind
+// all of them past its budget. Reads (and a refresh whose configuration the
+// running generation serves) arriving while one runs must take its result,
+// and the reads that follow must reuse it.
+func TestReadsTakeTheGenerationInFlight(t *testing.T) {
+	listings, release := blockingBr(t)
+	cfg := Config{Enabled: true, DiskLowThresholdGB: 1e9, ResolvedPruneMinutes: 60, ProjectsDir: t.TempDir()}
+	clearTracker(GetGlobalTracker())
+
+	var wg sync.WaitGroup
+	reads := make([][]Alert, 3)
+	read := func(i int) {
+		defer wg.Done()
+		reads[i] = GetActiveAlerts(cfg)
+	}
+	wg.Add(1)
+	go read(0)
+	deadline := time.Now().Add(30 * time.Second)
+	for listings() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the first read never started a generation")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	wg.Add(2)
+	go read(1)
+	go read(2)
+	var refresh *Generation
+	var refreshErr error
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		refresh, refreshErr = Generate(ctx, cfg)
+	}()
+	time.Sleep(time.Second) // the three arrive while the first read's generation runs
+	release()
+	wg.Wait()
+
+	if n := listings(); n != 1 {
+		t.Fatalf("three reads and a refresh arriving together ran %d generations, want the one in flight", n)
+	}
+	if refreshErr != nil || refresh == nil || !hasAlertType(refresh.Active, AlertDiskLow) {
+		t.Fatalf("the refresh took %+v, %v; want the running generation's result", refresh, refreshErr)
+	}
+	for i, active := range reads {
+		if !hasAlertType(active, AlertDiskLow) {
+			t.Errorf("read %d reported %+v, want the generation's disk_low", i, active)
+		}
+	}
+	if active := GetActiveAlerts(cfg); !hasAlertType(active, AlertDiskLow) || listings() != 1 {
+		t.Fatalf("a read right after a read's complete generation ran another (%d listings) or lost its verdicts: %+v", listings(), active)
+	}
+}
+
+// TestReadGenerationIsBounded (R1-2): a read ran its generation with no
+// deadline, so one wedged tmux or br call held the read, and every
+// generation queued behind it, forever.
+func TestReadGenerationIsBounded(t *testing.T) {
+	_, release := blockingBr(t)
+	cfg := Config{Enabled: true, DiskLowThresholdGB: 1e9, ResolvedPruneMinutes: 60, ProjectsDir: t.TempDir()}
+	clearTracker(GetGlobalTracker())
+
+	// The bound is ReadGenerationTimeout (10s); allow scheduling slack on a
+	// loaded host.
+	const bound, slack = 10 * time.Second, 10 * time.Second
+	done := make(chan []Alert, 1)
+	started := time.Now()
+	go func() { done <- GetActiveAlerts(cfg) }()
+	select {
+	case active := <-done:
+		if elapsed := time.Since(started); elapsed < bound/2 {
+			t.Fatalf("the read returned after %v while br was still wedged", elapsed)
+		}
+		// The cut-short run still reports what it judged.
+		if !hasAlertType(active, AlertDiskLow) {
+			t.Errorf("the bounded read reported %+v, want its disk_low verdict", active)
+		}
+	case <-time.After(bound + slack):
+		// Unwedge br so the unbounded read finishes before the next test.
+		release()
+		<-done
+		t.Fatalf("a read with br wedged did not return within %v", bound+slack)
+	}
+}
+
+// TestReadNeverServesAnotherConfigurationsVerdicts (R1-7): a read with one
+// configuration changes the shared process tracker. A read with the
+// configuration of the generation shared a moment earlier reused it by
+// returning that tracker, so it reported the other configuration's verdicts.
+func TestReadNeverServesAnotherConfigurationsVerdicts(t *testing.T) {
+	cfg := Config{Enabled: true, DiskLowThresholdGB: 1e9, ResolvedPruneMinutes: 60, ProjectsDir: t.TempDir(), SessionFilter: "ntm-alerts-test-no-such-session"}
+	clearTracker(GetGlobalTracker())
+	if generation, err := Generate(t.Context(), cfg); err != nil || !hasAlertType(generation.Active, AlertDiskLow) {
+		t.Fatalf("Generate = %+v, %v; want disk_low under a 1e9 GB threshold", generation, err)
+	}
+	other := cfg
+	other.DiskLowThresholdGB = 0 // no disk is below it
+	if active := GetActiveAlerts(other); hasAlertType(active, AlertDiskLow) {
+		t.Fatalf("the other configuration raised disk_low: %+v", active)
+	}
+	if active := GetActiveAlerts(cfg); !hasAlertType(active, AlertDiskLow) {
+		t.Fatalf("a read for the shared generation's configuration reported the other configuration's verdicts: %+v", active)
+	}
+	if summary := GenerateAndTrack(cfg).Summary(); summary.ByType[string(AlertDiskLow)] != 1 {
+		t.Fatalf("the read's summary = %+v, want its disk_low", summary)
+	}
+}
+
+// TestReadAfterANewerGenerationRunsItsOwn: a read whose own generation
+// cannot judge agent_stuck (no output records: the robot surfaces' config)
+// carries the tracker's earlier agent_stuck verdicts over. Once a refresh's
+// generation, which can judge it, raised agent_stuck for a frozen pane, a
+// read reusing its own earlier generation reported the stale verdicts, with
+// no agent_stuck, for up to 15s. Only the last generation run may stand in
+// for a read.
+func TestReadAfterANewerGenerationRunsItsOwn(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the tmux stand-in requires /bin/sh")
+	}
+	dir := t.TempDir()
+	const sep = tmux.FieldSeparator
+	script := "#!/bin/sh\ncase \"$1\" in\n" +
+		"  list-sessions) printf 'proj" + sep + "1" + sep + "0" + sep + "1700000000" + sep + "/tmp\\n' ;;\n" +
+		"  list-panes) printf '%%4" + sep + "0" + sep + "proj__cc_4" + sep + "claude" + sep + "120" + sep + "30" + sep + "1" + sep + "999999" + sep + "0" + sep + "cc" + sep + sep + sep + "0" + sep + "[]\\n' ;;\n" +
+		"  capture-pane) printf '%s\\n' '✻ Thinking… (esc to interrupt · 12s)' '❯' '⏵⏵ bypass permissions on' ;;\n" +
+		"esac\nexit 0\n"
+	if err := os.WriteFile(filepath.Join(dir, "tmux"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("NTM_TMUX_BINARY", filepath.Join(dir, "tmux"))
+	t.Setenv("PATH", "/usr/bin"+string(os.PathListSeparator)+"/bin")
+	clearTracker(GetGlobalTracker())
+
+	read := Config{Enabled: true, AgentStuckMinutes: 5, ResolvedPruneMinutes: 60, ProjectsDir: t.TempDir()}
+	if active := GetActiveAlerts(read); hasAlertType(active, AlertAgentStuck) {
+		t.Fatalf("no generation has judged agent_stuck yet, but the read reported %+v", active)
+	}
+	refresh := read
+	refresh.ProjectsDir = t.TempDir() // another project's refresh: it serves no read above
+	refresh.PaneOutputQuietSince = func(string, tmux.Pane, string) (time.Time, bool) {
+		return time.Now().Add(-30 * time.Minute), true
+	}
+	if generation, err := Generate(t.Context(), refresh); err != nil || !hasAlertType(generation.Active, AlertAgentStuck) {
+		t.Fatalf("the refresh's generation = %+v, %v; want agent_stuck for the frozen pane", generation, err)
+	}
+	if active := GetActiveAlerts(read); !hasAlertType(active, AlertAgentStuck) {
+		t.Fatalf("a read after the refresh judged agent_stuck reported its own earlier verdicts: %+v", active)
+	}
+}
+
+// TestDeadlineAsCancelEndsABudgetAsCancellation: tmux's circuit breaker
+// counts an expired deadline as a sick server and a cancellation as nothing.
+// The end of NTM's own budget must reach tmux calls as a cancellation; a
+// deadline set on the derived context (one call's own timeout) must still
+// expire as a deadline; an explicit cancellation stays one; and the derived
+// context keeps the parent's values.
+func TestDeadlineAsCancelEndsABudgetAsCancellation(t *testing.T) {
+	t.Parallel()
+	type key struct{}
+	budget, cancelBudget := context.WithTimeout(context.WithValue(context.Background(), key{}, "v"), 50*time.Millisecond)
+	defer cancelBudget()
+	derived, stop := DeadlineAsCancel(budget)
+	defer stop()
+	if _, has := derived.Deadline(); has || derived.Value(key{}) != "v" {
+		t.Fatalf("derived context: deadline set=%v, value=%v", has, derived.Value(key{}))
+	}
+	<-derived.Done()
+	if !errors.Is(budget.Err(), context.DeadlineExceeded) || !errors.Is(derived.Err(), context.Canceled) {
+		t.Fatalf("budget ended with %v, derived with %v; want the deadline read as a cancellation", budget.Err(), derived.Err())
+	}
+	if class := tmux.ClassifyCommandError(derived.Err()); class.Infrastructure {
+		t.Fatalf("the budget's end classifies as %+v, which the breaker counts", class)
+	}
+
+	long, cancelLong := context.WithTimeout(context.Background(), time.Hour)
+	defer cancelLong()
+	derived, stop = DeadlineAsCancel(long)
+	defer stop()
+	call, cancelCall := context.WithTimeout(derived, 20*time.Millisecond)
+	defer cancelCall()
+	<-call.Done()
+	if !errors.Is(call.Err(), context.DeadlineExceeded) || !tmux.ClassifyCommandError(call.Err()).Infrastructure {
+		t.Fatalf("a call's own timeout ended with %v (%+v), want a deadline the breaker counts", call.Err(), tmux.ClassifyCommandError(call.Err()))
+	}
+
+	parent, cancelParent := context.WithCancel(context.Background())
+	derived, stop = DeadlineAsCancel(parent)
+	defer stop()
+	cancelParent()
+	<-derived.Done()
+	if !errors.Is(derived.Err(), context.Canceled) {
+		t.Fatalf("an explicit cancellation ended the derived context with %v", derived.Err())
+	}
+}
+
+// TestGenerateAllCutShortChecksNothing: once its context has ended, a
+// generation's tmux, br and bv calls are refused, and a refused pane capture
+// would read as a crashed agent. GenerateAll must report those sources
+// unchecked instead of judging from the refusals.
+func TestGenerateAllCutShortChecksNothing(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	cfg := Config{Enabled: true, DiskLowThresholdGB: 1e9, AgentStuckMinutes: 5, ProjectsDir: t.TempDir()}
+	detected, failed := NewGenerator(cfg).GenerateAll(ctx)
+	for _, alert := range detected {
+		if alert.Type != AlertDiskLow {
+			t.Fatalf("a cancelled generation judged %+v from refused calls", alert)
+		}
+	}
+	coverage := NewCoverage(cfg, failed)
+	if coverage.Checked(AlertAgentCrashed, "proj") || coverage.Checked(AlertAgentStuck, "proj") {
+		t.Fatalf("failed sources %v leave the agent family checked", failed)
 	}
 }
 

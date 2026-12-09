@@ -3,6 +3,7 @@ package adapters
 import (
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -34,14 +35,25 @@ const (
 // for collections that run without a loaded config.
 var defaultMailBacklogThreshold = config.DefaultAlertsConfig().MailBacklogThreshold
 
+// mailBacklogDisabled is the threshold no inbox reaches: what
+// mail_backlog_threshold = 0 resolves to, so every `unread >= threshold`
+// comparison is false.
+const mailBacklogDisabled = math.MaxInt
+
 // MailBacklogThreshold resolves [alerts] mail_backlog_threshold, the unread
-// count at which mail is a backlog problem, for every surface that grades it.
-// A nil config or a non-positive value means the default.
+// count at which one agent's inbox is a backlog problem, for every surface
+// that grades it (each compares a single inbox, never a swarm-wide total).
+// 0 disables the check, as agent_stuck_minutes = 0 disables its own: it
+// resolves to a threshold no inbox reaches. A nil config, or a negative
+// value (which config validation rejects), means the default.
 func MailBacklogThreshold(cfg *config.Config) int {
-	if cfg != nil && cfg.Alerts.MailBacklogThreshold > 0 {
-		return cfg.Alerts.MailBacklogThreshold
+	if cfg == nil || cfg.Alerts.MailBacklogThreshold < 0 {
+		return defaultMailBacklogThreshold
 	}
-	return defaultMailBacklogThreshold
+	if cfg.Alerts.MailBacklogThreshold == 0 {
+		return mailBacklogDisabled
+	}
+	return cfg.Alerts.MailBacklogThreshold
 }
 
 // WorkSection normalizes beads and bv state into one stable projection shape.
@@ -255,9 +267,11 @@ type CoordinationInputs struct {
 	Handoff                   *handoff.Handoff
 	ThreadStaleAfter          time.Duration
 	ReservationExpiringWithin time.Duration
-	MailBacklogThreshold      int
-	Now                       time.Time
-	Reason                    string
+	// MailBacklogThreshold is MailBacklogThreshold's per-inbox threshold;
+	// the zero value means unset (the default), not disabled.
+	MailBacklogThreshold int
+	Now                  time.Time
+	Reason               string
 }
 
 // WorkCoordinationAdapterConfig controls live work/coordination collection.
@@ -268,11 +282,13 @@ type WorkCoordinationAdapterConfig struct {
 	ThreadStaleAfter          time.Duration
 	ReservationExpiringWithin time.Duration
 	ConflictWindow            time.Duration
-	MailBacklogThreshold      int
-	AgentMailEnabled          bool
-	AgentMailURL              string
-	AgentMailToken            string
-	AgentMailClient           *agentmail.Client
+	// MailBacklogThreshold is MailBacklogThreshold's per-inbox threshold;
+	// the zero value means unset (the default), not disabled.
+	MailBacklogThreshold int
+	AgentMailEnabled     bool
+	AgentMailURL         string
+	AgentMailToken       string
+	AgentMailClient      *agentmail.Client
 
 	VerificationPolicy WorkVerificationPolicy
 }
@@ -519,6 +535,22 @@ func (a *WorkCoordinationAdapter) collectCoordination(ctx context.Context, now t
 // routinely blew the shared collection deadline (#285).
 const statusInboxFetchConcurrency = 8
 
+// statusInboxFetchLimit is how many of an inbox's newest messages the sweep
+// reads when mail_backlog_threshold needs no more.
+const statusInboxFetchLimit = 25
+
+// inboxFetchLimit is how many of an inbox's newest messages the sweep reads
+// for mail_backlog_threshold. Agent Mail's fetch_inbox reports no unread
+// total, so an inbox's unread count is the unread among the messages read:
+// a window narrower than the threshold could never reach it, and a threshold
+// above 25 never fired. It is never less than statusInboxFetchLimit.
+func inboxFetchLimit(mailBacklogThreshold int) int {
+	if mailBacklogThreshold > statusInboxFetchLimit && mailBacklogThreshold != mailBacklogDisabled {
+		return mailBacklogThreshold
+	}
+	return statusInboxFetchLimit
+}
+
 // fetchInboxes reads the given agents' inboxes with bounded concurrency,
 // stopping as soon as ctx expires. It returns whatever completed plus whether
 // the sweep was cut short; per-inbox errors are skipped as before. No fetch
@@ -540,6 +572,7 @@ func (a *WorkCoordinationAdapter) fetchInboxes(ctx context.Context, client *agen
 	if workers > len(names) {
 		workers = len(names)
 	}
+	limit := inboxFetchLimit(a.config.MailBacklogThreshold)
 	for range workers {
 		wg.Add(1)
 		go func() {
@@ -552,7 +585,7 @@ func (a *WorkCoordinationAdapter) fetchInboxes(ctx context.Context, client *agen
 				inbox, err := client.FetchInbox(ctx, agentmail.FetchInboxOptions{
 					ProjectKey:    a.config.ProjectDir,
 					AgentName:     name,
-					Limit:         25,
+					Limit:         limit,
 					IncludeBodies: true,
 				})
 				if err != nil {
@@ -915,12 +948,16 @@ func collectCoordinationProblems(mail *MailSummary, threads *ThreadsSummary, res
 				Agents:   busyMailAgents(mail.ByAgent, func(stats AgentMailStats) bool { return stats.Pending > 0 }),
 			})
 		}
-		if mail.TotalUnread >= mailBacklogThreshold {
+		// mail_backlog_threshold is per agent: the swarm has a backlog when
+		// some inbox holds that many unread messages, not when many quiet
+		// inboxes add up to it (--robot-inspect-coordination compares the
+		// same way).
+		if backlogged := busyMailAgents(mail.ByAgent, func(stats AgentMailStats) bool { return stats.Unread >= mailBacklogThreshold }); len(backlogged) > 0 {
 			problems = append(problems, CoordinationProblem{
 				Kind:     "mail_backlog",
 				Severity: string(SeverityWarning),
-				Summary:  fmt.Sprintf("%d unread message(s) across the swarm", mail.TotalUnread),
-				Agents:   busyMailAgents(mail.ByAgent, func(stats AgentMailStats) bool { return stats.Unread > 0 }),
+				Summary:  fmt.Sprintf("%d agent(s) with %d or more unread message(s)", len(backlogged), mailBacklogThreshold),
+				Agents:   backlogged,
 			})
 		}
 	}

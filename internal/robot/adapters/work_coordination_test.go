@@ -1,16 +1,20 @@
 package adapters
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/Dicklesworthstone/ntm/internal/agentmail"
 	"github.com/Dicklesworthstone/ntm/internal/bv"
+	"github.com/Dicklesworthstone/ntm/internal/config"
 	"github.com/Dicklesworthstone/ntm/internal/handoff"
 	"github.com/Dicklesworthstone/ntm/internal/tracker"
 )
@@ -369,6 +373,164 @@ func TestNormalizeCoordinationRedactsHandoffFreeText(t *testing.T) {
 	}
 	if strings.Contains(section.Handoff.GoalDisclosure.Preview, goalSecret) {
 		t.Fatalf("expected redacted goal preview, got %q", section.Handoff.GoalDisclosure.Preview)
+	}
+}
+
+// TestMailBacklogThresholdIsPerAgentAndZeroDisables: [alerts]
+// mail_backlog_threshold is the unread count of one agent's inbox (that is how
+// --robot-inspect-coordination compares it), but the refresh's swarm problem
+// compared the total across every inbox, so many quiet inboxes added up to a
+// "backlog". And 0 passed validation but silently became 10, where
+// agent_stuck_minutes = 0 disables its check.
+func TestMailBacklogThresholdIsPerAgentAndZeroDisables(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 3, 22, 4, 0, 0, 0, time.UTC)
+	nextID := 0
+	unread := func(n int) []agentmail.InboxMessage {
+		messages := make([]agentmail.InboxMessage, 0, n)
+		for range n {
+			nextID++
+			messages = append(messages, agentmail.InboxMessage{ID: nextID, Subject: "update", Importance: "normal", CreatedTS: agentmail.FlexTime{Time: now}})
+		}
+		return messages
+	}
+	backlog := func(threshold int, inboxes map[string][]agentmail.InboxMessage) *CoordinationProblem {
+		section := NormalizeCoordination(CoordinationInputs{InboxByAgent: inboxes, MailComplete: true, Now: now, MailBacklogThreshold: threshold})
+		for _, problem := range section.Problems {
+			if problem.Kind == "mail_backlog" {
+				return &problem
+			}
+		}
+		return nil
+	}
+
+	// Twelve unread across four inboxes, none of which holds five.
+	inboxes := map[string][]agentmail.InboxMessage{"BlueLake": unread(3), "GreenStone": unread(3), "RedHill": unread(3), "WhiteFox": unread(3)}
+	if problem := backlog(5, inboxes); problem != nil {
+		t.Errorf("no inbox holds 5 unread, yet the swarm reported a backlog: %+v", problem)
+	}
+	// An inbox at the threshold is a backlog, naming only that agent.
+	inboxes["BlackOak"] = unread(5)
+	if problem := backlog(5, inboxes); problem == nil || !slices.Equal(problem.Agents, []string{"BlackOak"}) {
+		t.Errorf("backlog with BlackOak at the threshold = %+v, want exactly BlackOak", problem)
+	}
+
+	resolve := func(value int) int {
+		cfg := config.Default()
+		cfg.Alerts.MailBacklogThreshold = value
+		return MailBacklogThreshold(cfg)
+	}
+	if got := resolve(7); got != 7 {
+		t.Fatalf("mail_backlog_threshold = 7 resolved to %d", got)
+	}
+	if got := MailBacklogThreshold(nil); got != config.DefaultAlertsConfig().MailBacklogThreshold {
+		t.Fatalf("no config resolved to %d, want the default", got)
+	}
+	disabled := resolve(0)
+	if problem := backlog(disabled, map[string][]agentmail.InboxMessage{"BlueLake": unread(500)}); problem != nil {
+		t.Errorf("mail_backlog_threshold = 0 (resolved to %d) must disable the check, yet 500 unread reported %+v", disabled, problem)
+	}
+	// The adapter config keeps a resolved "disabled" rather than treating it
+	// as unset and restoring the default.
+	if got := NewWorkCoordinationAdapter(WorkCoordinationAdapterConfig{MailBacklogThreshold: disabled}).config.MailBacklogThreshold; got != disabled {
+		t.Fatalf("adapter replaced the disabled threshold with %d", got)
+	}
+}
+
+// R1-4: the coordination sweep read each inbox's 25 newest messages, so no
+// inbox could count more than 25 unread and a mail_backlog_threshold above 25
+// never fired, while the swarm-total check it replaced could. Agent Mail's
+// fetch_inbox reports no unread total; the sweep reads as many messages as
+// the threshold needs. The stand-in server honors fetch_inbox's limit over a
+// 40-message unread inbox, as Agent Mail does.
+func TestMailBacklogAboveTheDefaultWindowFires(t *testing.T) {
+	t.Parallel()
+	project := t.TempDir()
+	now := time.Now().UTC()
+	const unreadInInbox = 40
+	var limits []int
+	var mu sync.Mutex
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet {
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+			return
+		}
+		var req struct {
+			ID     any    `json:"id"`
+			Method string `json:"method"`
+			Params struct {
+				Name      string         `json:"name"`
+				URI       string         `json:"uri"`
+				Arguments map[string]any `json:"arguments"`
+			} `json:"params"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return
+		}
+		respond := func(result any) {
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
+		}
+		resource := func(result any) {
+			text, _ := json.Marshal(result)
+			respond(map[string]any{"contents": []map[string]any{{"text": string(text)}}})
+		}
+		switch {
+		case req.Params.Name == "health_check":
+			respond(map[string]any{"status": "ok"})
+		case req.Method == "resources/read" && strings.HasPrefix(req.Params.URI, "resource://agents/"):
+			resource(map[string]any{"agents": []map[string]any{{"id": 1, "name": "BlueLake", "last_active_ts": now.Format(time.RFC3339)}}})
+		case req.Params.Name == "fetch_inbox":
+			requested, _ := req.Params.Arguments["limit"].(float64)
+			mu.Lock()
+			limits = append(limits, int(requested))
+			mu.Unlock()
+			limit := min(int(requested), unreadInInbox)
+			messages := make([]map[string]any, 0, limit)
+			for i := range limit {
+				messages = append(messages, map[string]any{"id": i + 1, "from": "GreenStone", "subject": "status", "importance": "normal", "created_ts": now.Add(-time.Duration(i) * time.Minute).Format(time.RFC3339)})
+			}
+			respond(map[string]any{"result": messages})
+		case req.Method == "resources/read" && strings.HasPrefix(req.Params.URI, "resource://file_reservations/"):
+			resource([]any{})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32601, "message": "unexpected request"}})
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	backlog := func(threshold int) (*CoordinationProblem, *CoordinationSection) {
+		t.Helper()
+		adapter := NewWorkCoordinationAdapter(WorkCoordinationAdapterConfig{
+			ProjectDir: project, AgentMailEnabled: true, MailBacklogThreshold: threshold,
+			AgentMailClient: agentmail.NewClient(agentmail.WithBaseURL(server.URL+"/"), agentmail.WithProjectKey(project)),
+		})
+		section := adapter.collectCoordination(context.Background(), now)
+		if !section.MailComplete {
+			t.Fatalf("threshold %d: the inbox sweep did not complete: %q", threshold, section.Reason)
+		}
+		for _, problem := range section.Problems {
+			if problem.Kind == "mail_backlog" {
+				return &problem, section
+			}
+		}
+		return nil, section
+	}
+	if problem, section := backlog(30); problem == nil || !slices.Equal(problem.Agents, []string{"BlueLake"}) {
+		t.Fatalf("BlueLake holds %d unread messages, at or above mail_backlog_threshold = 30, yet the backlog problem is %+v (unread counted %d)", unreadInInbox, problem, section.Mail.ByAgent["BlueLake"].Unread)
+	}
+	if problem, _ := backlog(41); problem != nil {
+		t.Fatalf("40 unread messages are below mail_backlog_threshold = 41, yet %+v", problem)
+	}
+	// The default threshold keeps the default window.
+	if problem, _ := backlog(10); problem == nil {
+		t.Fatal("40 unread messages must be a backlog at the default threshold")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.Equal(limits, []int{30, 41, 25}) {
+		t.Fatalf("fetch_inbox limits = %v, want each threshold's window (30, 41), then the default 25", limits)
 	}
 }
 
