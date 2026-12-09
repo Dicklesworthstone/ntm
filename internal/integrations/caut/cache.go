@@ -7,18 +7,73 @@ import (
 	"sync"
 	"time"
 
+	cautcli "github.com/Dicklesworthstone/ntm/internal/caut"
 	"github.com/Dicklesworthstone/ntm/internal/tools"
 )
 
-// ProviderDetail captures rate-window and account metadata parsed from caut payloads.
+// ProviderDetail captures rate-window and account metadata parsed from caut
+// payloads. WindowMinutes, RateLimited, ResetAt and ResetDescription are the
+// binding window's (caut.ProviderPayload.QuotaWindow), the one the provider's
+// quota percentage is read from; WindowLabel names it.
 type ProviderDetail struct {
 	Provider         string `json:"provider"`
 	AccountEmail     string `json:"account_email,omitempty"`
+	WindowLabel      string `json:"window_label,omitempty"`
 	WindowMinutes    int    `json:"window_minutes,omitempty"`
 	HasUsageData     bool   `json:"has_usage_data"`
 	RateLimited      bool   `json:"rate_limited,omitempty"`
 	ResetAt          string `json:"reset_at,omitempty"`
 	ResetDescription string `json:"reset_description,omitempty"`
+	// ScopedWindows are the provider's model-scoped windows
+	// (caut.ProviderPayload.ScopedWindows): each binds one model, never the
+	// account, so none of them sets the quota percentage or RateLimited. A
+	// spent one still stops an agent pinned to that model.
+	ScopedWindows []WindowDetail `json:"scoped_windows,omitempty"`
+}
+
+// WindowDetail is one caut rate window as the quota surfaces report it.
+type WindowDetail struct {
+	// Label is caut's name for the window; for a model-scoped window, the
+	// model ("Opus", "gemini-2.5-flash-lite", or "Opus/Sonnet" for claude's
+	// tertiary slot when caut gave no scoped list).
+	Label            string  `json:"label"`
+	Kind             string  `json:"kind,omitempty"`
+	Severity         string  `json:"severity,omitempty"`
+	Active           bool    `json:"active,omitempty"`
+	UsedPercent      float64 `json:"used_percent"`
+	WindowMinutes    int     `json:"window_minutes,omitempty"`
+	ResetAt          string  `json:"reset_at,omitempty"`
+	ResetDescription string  `json:"reset_description,omitempty"`
+}
+
+// newWindowDetail reports window, which carries a used percentage.
+func newWindowDetail(window cautcli.NamedWindow) WindowDetail {
+	detail := WindowDetail{
+		Label:       window.Label,
+		Kind:        window.Kind,
+		Severity:    window.Severity,
+		Active:      window.IsActive,
+		UsedPercent: *window.Window.UsedPercent,
+	}
+	if window.Window.WindowMinutes != nil {
+		detail.WindowMinutes = *window.Window.WindowMinutes
+	}
+	if window.Window.ResetsAt != nil {
+		detail.ResetAt = window.Window.ResetsAt.UTC().Format(time.RFC3339)
+	}
+	if window.Window.ResetDescription != nil {
+		detail.ResetDescription = *window.Window.ResetDescription
+	}
+	return detail
+}
+
+// clone copies d, including its window list, so cache readers and writers
+// never share it.
+func (d ProviderDetail) clone() ProviderDetail {
+	if d.ScopedWindows != nil {
+		d.ScopedWindows = append([]WindowDetail(nil), d.ScopedWindows...)
+	}
+	return d
 }
 
 // UsageCache stores cached usage data for quick dashboard access.
@@ -195,7 +250,7 @@ func (c *UsageCache) UpdateProviderDetails(details []ProviderDetail) {
 
 	c.details = make(map[string]*ProviderDetail, len(details))
 	for i := range details {
-		detailCopy := details[i]
+		detailCopy := details[i].clone()
 		c.details[detailCopy.Provider] = &detailCopy
 	}
 }
@@ -215,7 +270,7 @@ func (c *UsageCache) GetProviderDetails() []ProviderDetail {
 	sort.Strings(providers)
 	out := make([]ProviderDetail, 0, len(providers))
 	for _, provider := range providers {
-		out = append(out, *c.details[provider])
+		out = append(out, c.details[provider].clone())
 	}
 	return out
 }
@@ -265,7 +320,7 @@ func (c *UsageCache) Snapshot() CacheSnapshot {
 		sort.Strings(detailKeys)
 		snapshot.ProviderDetails = make([]ProviderDetail, 0, len(detailKeys))
 		for _, provider := range detailKeys {
-			snapshot.ProviderDetails = append(snapshot.ProviderDetails, *c.details[provider])
+			snapshot.ProviderDetails = append(snapshot.ProviderDetails, c.details[provider].clone())
 		}
 	}
 

@@ -205,6 +205,15 @@ func (m *RateLimitPanel) formatAgentRow(agent robot.AgentOAuthHealth, width int,
 		sb.WriteString(countStyle.Render(fmt.Sprintf(" (%d limits)", agent.RateLimitCount)))
 	}
 
+	// The provider cooldown the session monitor recorded, after the pane's
+	// own status and in the neutral activity color: it is provider-wide and
+	// outlives the refusal that set it, so it never reads as this pane being
+	// limited (Rate= above is the pane's own reading).
+	if agent.RecordedCooldownRemaining > 0 {
+		recordedStyle := lipgloss.NewStyle().Foreground(t.Subtext)
+		sb.WriteString(recordedStyle.Render(fmt.Sprintf(" (recorded provider cooldown: %ds)", agent.RecordedCooldownRemaining)))
+	}
+
 	return layout.TruncateWidthDefault(sb.String(), max(1, width-2))
 }
 

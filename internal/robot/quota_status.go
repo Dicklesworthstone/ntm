@@ -57,19 +57,29 @@ type QuotaInfo struct {
 
 // ProviderQuota contains quota information for a single provider
 type ProviderQuota struct {
-	UsagePercent     float64                  `json:"usage_percent"`
-	RequestsUsed     int                      `json:"requests_used,omitempty"`
-	RequestsLimit    int                      `json:"requests_limit,omitempty"`
-	TokensUsed       int64                    `json:"tokens_used,omitempty"`
-	TokensLimit      int64                    `json:"tokens_limit,omitempty"`
-	CostUSD          float64                  `json:"cost_usd"`
-	ResetAt          string                   `json:"reset_at,omitempty"`
-	ResetDescription string                   `json:"reset_description,omitempty"`
-	AccountEmail     string                   `json:"account_email,omitempty"`
-	WindowMinutes    int                      `json:"window_minutes,omitempty"`
-	HasUsageData     bool                     `json:"has_usage_data,omitempty"`
-	RateLimited      bool                     `json:"rate_limited,omitempty"`
-	RateLimit        *ProviderRateLimitStatus `json:"rate_limit,omitempty"`
+	UsagePercent     float64 `json:"usage_percent"`
+	RequestsUsed     int     `json:"requests_used,omitempty"`
+	RequestsLimit    int     `json:"requests_limit,omitempty"`
+	TokensUsed       int64   `json:"tokens_used,omitempty"`
+	TokensLimit      int64   `json:"tokens_limit,omitempty"`
+	CostUSD          float64 `json:"cost_usd"`
+	ResetAt          string  `json:"reset_at,omitempty"`
+	ResetDescription string  `json:"reset_description,omitempty"`
+	AccountEmail     string  `json:"account_email,omitempty"`
+	// WindowLabel is caut's name for the window UsagePercent, WindowMinutes
+	// and the reset come from when caut measured it: the provider's binding,
+	// account-wide window ("Weekly", "Session", gemini's "Pro", cursor's
+	// "Total").
+	WindowLabel   string `json:"window_label,omitempty"`
+	WindowMinutes int    `json:"window_minutes,omitempty"`
+	HasUsageData  bool   `json:"has_usage_data,omitempty"`
+	RateLimited   bool   `json:"rate_limited,omitempty"`
+	// ScopedWindows are caut's model-scoped windows for the provider, each
+	// named by its model ("Opus", "gemini-2.5-flash-lite"). They bind one
+	// model, not the account: UsagePercent, Status and RateLimited ignore
+	// them, but an agent pinned to a model whose window is spent cannot work.
+	ScopedWindows []caut.WindowDetail      `json:"scoped_windows,omitempty"`
+	RateLimit     *ProviderRateLimitStatus `json:"rate_limit,omitempty"`
 	// Status grades UsagePercent: "ok", "warning" or "critical". It is
 	// "unknown" when neither caut nor caam measured a percentage for the
 	// provider; UsagePercent is then 0 because nothing was read, not because
@@ -608,8 +618,14 @@ func applyCautProviderDetail(pq *ProviderQuota, detail caut.ProviderDetail) {
 	if detail.AccountEmail != "" {
 		pq.AccountEmail = detail.AccountEmail
 	}
+	if detail.WindowLabel != "" {
+		pq.WindowLabel = detail.WindowLabel
+	}
 	if detail.WindowMinutes > 0 {
 		pq.WindowMinutes = detail.WindowMinutes
+	}
+	if len(detail.ScopedWindows) > 0 {
+		pq.ScopedWindows = detail.ScopedWindows
 	}
 	if detail.HasUsageData {
 		pq.HasUsageData = true

@@ -1,10 +1,12 @@
 package panels
 
 import (
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/Dicklesworthstone/ntm/internal/robot"
 	"github.com/Dicklesworthstone/ntm/internal/tui/theme"
@@ -254,5 +256,57 @@ func TestRateLimitPanel_HasError(t *testing.T) {
 	p.SetData(nil, nil)
 	if p.HasError() {
 		t.Error("panel with nil error should not report HasError")
+	}
+}
+
+// bd-phh00: --robot-health-oauth reports a recorded provider cooldown as
+// recorded_cooldown_remaining beside each pane's own status. The panel showed
+// only cooldown_remaining (the pane's own refusal), so recorded cooldowns
+// vanished from the TUI. It is shown on every pane of the provider, after the
+// pane's own reading, and a pane that shows no refusal still reads Rate=OK.
+func TestRateLimitPanel_ViewShowsRecordedProviderCooldownBesidePaneStatus(t *testing.T) {
+	t.Parallel()
+
+	p := NewRateLimitPanel()
+	p.SetSize(120, 8)
+	p.SetData([]robot.AgentOAuthHealth{
+		{AgentType: "claude", Pane: 1, OAuthStatus: robot.OAuthValid, RateLimitStatus: robot.RateLimitOK,
+			LastActivitySec: 5, RecordedCooldownRemaining: 120},
+		{AgentType: "claude", Pane: 2, OAuthStatus: robot.OAuthValid, RateLimitStatus: robot.RateLimitLimited,
+			LastActivitySec: 5, CooldownRemaining: 30, RateLimitCount: 1, RecordedCooldownRemaining: 120},
+		{AgentType: "codex", Pane: 3, OAuthStatus: robot.OAuthValid, RateLimitStatus: robot.RateLimitOK,
+			LastActivitySec: 5},
+	}, nil)
+
+	rows := map[string]string{}
+	for _, line := range strings.Split(ansi.Strip(p.View()), "\n") {
+		for _, id := range []string{"cc-1:", "cc-2:", "cod-3:"} {
+			if strings.Contains(line, id) {
+				rows[id] = line
+			}
+		}
+	}
+	const recorded = "(recorded provider cooldown: 120s)"
+
+	healthy := rows["cc-1:"]
+	if !strings.Contains(healthy, "Rate=OK") || !strings.Contains(healthy, recorded) {
+		t.Fatalf("pane 1 row = %q, want Rate=OK with %q beside it", healthy, recorded)
+	}
+	if strings.Contains(healthy, "LIM") || strings.Contains(healthy, " (120s)") || strings.Contains(healthy, "limits)") {
+		t.Fatalf("pane 1 row = %q presents the recorded cooldown as the pane's own limit", healthy)
+	}
+	if strings.Index(healthy, recorded) < strings.Index(healthy, "Last=") {
+		t.Fatalf("pane 1 row = %q, want the recorded cooldown after the pane's own status", healthy)
+	}
+
+	limited := rows["cc-2:"]
+	for _, want := range []string{"Rate=LIM", " (30s)", "(1 limits)", recorded} {
+		if !strings.Contains(limited, want) {
+			t.Fatalf("pane 2 row = %q, want %q (its own refusal and the recorded cooldown)", limited, want)
+		}
+	}
+
+	if other := rows["cod-3:"]; other == "" || strings.Contains(other, "recorded") {
+		t.Fatalf("pane 3 row = %q, want a row with no recorded cooldown (none recorded for codex)", other)
 	}
 }

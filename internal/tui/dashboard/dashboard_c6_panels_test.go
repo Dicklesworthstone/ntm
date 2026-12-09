@@ -10,12 +10,15 @@ package dashboard
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
+	"github.com/Dicklesworthstone/ntm/internal/integrations/caut"
 	"github.com/Dicklesworthstone/ntm/internal/robot"
 	"github.com/Dicklesworthstone/ntm/internal/status"
 	"github.com/Dicklesworthstone/ntm/internal/tools"
@@ -84,6 +87,80 @@ func TestDashboardQuotaToggleShowsPanelWithFixtureData(t *testing.T) {
 	}
 	if got := status.StripANSI(next.renderSidebar(90, 30)); strings.Contains(got, "Usage & Costs") {
 		t.Fatalf("quota panel still rendered after toggle off:\n%s", got)
+	}
+}
+
+// bd-b4p46: the quota panel showed one overall percentage, so a spent model
+// allowance (claude's Opus, a gemini model's bucket), which no longer counts
+// as the account's limit, appeared nowhere in the dashboard. The panel now
+// lists each provider's reading with caut's name for its window, then its
+// model-scoped windows by model. Driven through the real fetch (caut's
+// poller) with caut's payloads: claude's exhausted_fable_json shape with the
+// spent allowance on Opus, and tests/fixtures/gemini/quota.json.
+func TestDashboardQuotaPanelShowsModelScopedWindows(t *testing.T) {
+	binDir := t.TempDir()
+	script := `#!/bin/sh
+provider=
+while [ $# -gt 0 ]; do
+  case "$1" in --provider) provider=$2; shift 2 ;; *) shift ;; esac
+done
+case "$provider" in
+  claude) echo '{"schemaVersion":"caut.v1","generatedAt":"2030-01-01T00:00:00Z","command":"usage","data":[{"provider":"claude","source":"oauth","usage":{"primary":{"usedPercent":0.0,"windowMinutes":300,"resetsAt":"2030-01-01T05:00:00Z"},"secondary":{"usedPercent":56.0,"windowMinutes":10080,"resetsAt":"2030-01-04T00:00:00Z"},"tertiary":{"usedPercent":100.0,"windowMinutes":10080,"resetsAt":"2030-01-04T19:59:59Z"},"scoped":[{"label":"Opus","kind":"weekly_scoped","severity":"critical","isActive":true,"window":{"usedPercent":100.0,"windowMinutes":10080,"resetsAt":"2030-01-04T19:59:59Z"}}],"updatedAt":"2030-01-01T00:00:00Z"}}],"errors":[]}' ;;
+  gemini) echo '{"schemaVersion":"caut.v1","generatedAt":"2030-01-01T00:00:00Z","command":"usage","data":[{"provider":"gemini","source":"oauth","usage":{"primary":{"usedPercent":75.0,"resetsAt":"2030-01-02T04:04:05Z"},"secondary":{"usedPercent":0.0,"resetsAt":"2030-01-02T03:04:05Z"},"tertiary":{"usedPercent":100.0,"resetsAt":"2030-01-02T03:04:05Z"},"scoped":[{"label":"gemini-2.5-flash","kind":"REQUESTS","isActive":false,"window":{"usedPercent":0.0,"resetsAt":"2030-01-02T03:04:05Z"}},{"label":"gemini-2.5-flash-lite","kind":"REQUESTS","isActive":false,"window":{"usedPercent":100.0,"resetsAt":"2030-01-02T03:04:05Z"}},{"label":"gemini-2.5-pro","kind":"INPUT_TOKENS","isActive":false,"window":{"usedPercent":75.0,"resetsAt":"2030-01-02T04:04:05Z"}},{"label":"gemini-2.5-pro","kind":"REQUESTS","isActive":false,"window":{"usedPercent":25.0,"resetsAt":"2030-01-02T03:04:05Z"}}],"updatedAt":"2030-01-01T00:00:00Z"}}],"errors":[]}' ;;
+  *) printf '{"schemaVersion":"caut.v1","generatedAt":"2030-01-01T00:00:00Z","command":"usage","data":[],"errors":["%s: not configured"]}\n' "$provider" ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(binDir, "caut"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	cache := caut.GetGlobalPoller().GetCache()
+	cache.Clear()
+	t.Cleanup(cache.Clear)
+
+	m := newTestModel(140)
+	updated, cmd := m.Update(keyRune('$'))
+	next := updated.(Model)
+	if !next.showQuotaPanel || cmd == nil {
+		t.Fatal("expected '$' to show the quota panel and fetch its data")
+	}
+	quotaMsg, ok := cmd().(QuotaStatusMsg)
+	if !ok {
+		t.Fatal("quota fetch did not return a QuotaStatusMsg")
+	}
+	updated, _ = next.Update(quotaMsg)
+	next = updated.(Model)
+
+	rendered := status.StripANSI(next.renderSidebar(90, 60))
+	lines := strings.Split(rendered, "\n")
+	hasLine := func(parts ...string) bool {
+		for _, line := range lines {
+			matched := true
+			for _, part := range parts {
+				if !strings.Contains(line, part) {
+					matched = false
+					break
+				}
+			}
+			if matched {
+				return true
+			}
+		}
+		return false
+	}
+	// One line per provider (the sidebar gives this panel 12 rows): the
+	// reading with its window's name, then the model windows, most used
+	// first, so a spent one is never the one cut off.
+	for _, want := range [][]string{
+		{"claude", "Weekly 56%", "Opus 100%"},
+		{"gemini", "Pro 75%", "gemini-2.5-flash-lite 100%"},
+	} {
+		if !hasLine(want...) {
+			t.Errorf("quota panel has no line with %q:\n%s", want, rendered)
+		}
+	}
+	if !hasLine("75.0% used") {
+		t.Errorf("quota panel overall reading is not the account-wide 75%% (gemini Pro):\n%s", rendered)
 	}
 }
 

@@ -190,12 +190,6 @@ func (t *Tracker) GetAll() (active []Alert, resolved []Alert) {
 	return active, resolved
 }
 
-// Summary returns aggregate statistics about alerts
-func (t *Tracker) Summary() AlertSummary {
-	active, resolved := t.GetAll()
-	return summarizeAlerts(active, len(resolved))
-}
-
 // summarizeAlerts aggregates active alerts by severity and type.
 func summarizeAlerts(active []Alert, resolvedCount int) AlertSummary {
 	summary := AlertSummary{

@@ -51,7 +51,29 @@ type UsageSnapshot struct {
 	PrimaryRateWindow   *RateWindow `json:"primary,omitempty"`
 	SecondaryRateWindow *RateWindow `json:"secondary,omitempty"`
 	TertiaryRateWindow  *RateWindow `json:"tertiary,omitempty"`
-	Identity            *Identity   `json:"identity,omitempty"`
+	// Scoped is caut's list of model-scoped quotas (see ScopedWindow).
+	Scoped   []ScopedWindow `json:"scoped,omitempty"`
+	Identity *Identity      `json:"identity,omitempty"`
+}
+
+// ScopedWindow is one entry of caut's `scoped` list (UsageSnapshot::scoped,
+// ScopedWindow in coding_agent_usage_tracker src/core/models.rs): an
+// allowance that binds one model rather than the account as a whole, such as
+// claude's weekly Opus, Sonnet or Fable allowance, each gemini model's bucket
+// or a codex add-on model (Spark); caut also files cursor's shared team pool
+// here. It can be spent while the account's windows are idle.
+type ScopedWindow struct {
+	// Label is the model the quota is scoped to, as caut labels it ("Opus",
+	// "Fable", "gemini-2.5-flash-lite", "Codex Spark Weekly", "Team pool").
+	Label string `json:"label"`
+	// Kind is the provider's name for the window: weekly_scoped (claude),
+	// REQUESTS or INPUT_TOKENS (gemini), shared_pool (cursor).
+	Kind string `json:"kind,omitempty"`
+	// Severity is the provider's own grade: normal, warning or critical.
+	Severity string `json:"severity,omitempty"`
+	// IsActive marks the window the provider says binds the account now.
+	IsActive bool       `json:"isActive,omitempty"`
+	Window   RateWindow `json:"window"`
 }
 
 // RateWindow describes a usage rate limiting window
@@ -103,27 +125,131 @@ type UsageResult struct {
 // and codex's secondary is forecast as an account-wide allowance
 // (forecast_account_secondary), and gemini's slots as per-model summaries.
 func (p *ProviderPayload) QuotaWindow() *RateWindow {
-	var binding *RateWindow
-	for _, window := range p.accountWindows() {
-		if window == nil || window.UsedPercent == nil {
+	if binding := p.BindingWindow(); binding != nil {
+		return binding.Window
+	}
+	return nil
+}
+
+// NamedWindow is one of a provider's rate windows with caut's name for it.
+type NamedWindow struct {
+	// Label is caut's name for the window: its slot's label for the provider
+	// ("Session", "Weekly", "Pro", "Flash Lite", "Opus/Sonnet"; see
+	// windowSlotLabel), or a scoped window's own label ("Opus", "Fable").
+	Label string
+	// Kind, Severity and IsActive are a scoped window's (ScopedWindow).
+	Kind     string
+	Severity string
+	IsActive bool
+	Window   *RateWindow
+}
+
+// BindingWindow is the window QuotaWindow reads, named as caut names its
+// slot: the window an account-level quota reading (agent health's score, the
+// quota percentage) is based on. Nil when caut measured no account-wide
+// window.
+func (p *ProviderPayload) BindingWindow() *NamedWindow {
+	var binding *NamedWindow
+	slots := p.slotWindows()
+	for i, window := range slots[:p.accountWindowCount()] {
+		if window.Window == nil || window.Window.UsedPercent == nil {
 			continue
 		}
-		if binding == nil || *window.UsedPercent > *binding.UsedPercent {
-			binding = window
+		if binding == nil || *window.Window.UsedPercent > *binding.Window.UsedPercent {
+			binding = &slots[i]
 		}
 	}
 	return binding
 }
 
-// accountWindows lists, in slot order, the windows caut fills for p.Provider
-// that limit the account as a whole. See QuotaWindow.
-func (p *ProviderPayload) accountWindows() []*RateWindow {
-	switch strings.ToLower(strings.TrimSpace(p.Provider)) {
+// accountWindowCount is how many of p's slot windows, in slot order, limit
+// the account as a whole: primary and secondary for claude and codex, the
+// primary for everyone else (gemini's Pro, cursor's plan total, and the
+// providers NTM does not query). See QuotaWindow.
+func (p *ProviderPayload) accountWindowCount() int {
+	switch p.providerKey() {
 	case "claude", "codex":
-		return []*RateWindow{p.Usage.PrimaryRateWindow, p.Usage.SecondaryRateWindow}
-	default: // gemini (Pro), cursor (plan total), and providers NTM does not query
-		return []*RateWindow{p.Usage.PrimaryRateWindow}
+		return 2
+	default:
+		return 1
 	}
+}
+
+func (p *ProviderPayload) providerKey() string {
+	return strings.ToLower(strings.TrimSpace(p.Provider))
+}
+
+// slotWindows returns p's primary, secondary and tertiary windows, each
+// named by windowSlotLabel.
+func (p *ProviderPayload) slotWindows() [3]NamedWindow {
+	var slots [3]NamedWindow
+	for i, window := range []*RateWindow{p.Usage.PrimaryRateWindow, p.Usage.SecondaryRateWindow, p.Usage.TertiaryRateWindow} {
+		slots[i] = NamedWindow{Label: windowSlotLabel(p.providerKey(), i), Window: window}
+	}
+	return slots
+}
+
+// cautSlotLabels is caut's name for each slot (primary, secondary, tertiary)
+// of the providers NTM queries (SupportedProviders), from
+// coding_agent_usage_tracker src/core/provider.rs: Provider::session_label,
+// weekly_label and tertiary_label. codex has no tertiary.
+var cautSlotLabels = map[string][3]string{
+	"claude": {"Session", "Weekly", "Opus/Sonnet"},
+	"codex":  {"Session", "Weekly", ""},
+	"gemini": {"Pro", "Flash", "Flash Lite"},
+	"cursor": {"Total", "Cursor", "Third Party"},
+}
+
+// windowSlotLabel is caut's name for slot (0 primary, 1 secondary, 2
+// tertiary) of provider's usage (cautSlotLabels). Other providers, and a
+// slot caut does not name, get the slot's own name.
+func windowSlotLabel(provider string, slot int) string {
+	if label := cautSlotLabels[provider][slot]; label != "" {
+		return label
+	}
+	return [3]string{"primary", "secondary", "tertiary"}[slot]
+}
+
+// ScopedWindows lists p's model-scoped windows, the allowances QuotaWindow
+// does not read as the account's limit because each binds one model, named
+// by the model as caut labels it. They are caut's scoped list, in caut's
+// order. A caut that reported no scoped list still fills the slots that
+// hold one model's allowance, and those are listed by caut's slot labels:
+// claude's tertiary (Opus/Sonnet: the weekly Opus allowance, else Sonnet's)
+// and gemini's three buckets (Pro, Flash, Flash Lite). A window with no used
+// percentage is no reading and is left out.
+func (p *ProviderPayload) ScopedWindows() []NamedWindow {
+	var out []NamedWindow
+	if len(p.Usage.Scoped) > 0 {
+		for i := range p.Usage.Scoped {
+			scoped := p.Usage.Scoped[i]
+			if scoped.Window.UsedPercent == nil {
+				continue
+			}
+			out = append(out, NamedWindow{
+				Label:    strings.TrimSpace(scoped.Label),
+				Kind:     strings.TrimSpace(scoped.Kind),
+				Severity: strings.TrimSpace(scoped.Severity),
+				IsActive: scoped.IsActive,
+				Window:   &p.Usage.Scoped[i].Window,
+			})
+		}
+		return out
+	}
+	slots := p.slotWindows()
+	var modelSlots []NamedWindow
+	switch p.providerKey() {
+	case "claude":
+		modelSlots = slots[2:]
+	case "gemini":
+		modelSlots = slots[:]
+	}
+	for _, window := range modelSlots {
+		if window.Window != nil && window.Window.UsedPercent != nil {
+			out = append(out, window)
+		}
+	}
+	return out
 }
 
 // GetResetTime returns when the binding window (QuotaWindow) resets: nil when

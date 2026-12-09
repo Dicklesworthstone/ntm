@@ -2,6 +2,7 @@ package robot
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -505,6 +506,131 @@ esac
 	check, err := GetQuotaCheck("gemini")
 	if err != nil || !check.Success || check.Quota.UsagePercent != 75 || check.Quota.Status != "ok" || check.Quota.RateLimited {
 		t.Fatalf("GetQuotaCheck(gemini) = %+v, %v; want Pro's 75%% as ok", check, err)
+	}
+}
+
+// bd-b4p46: with the model-scoped windows no longer read as the account's
+// quota, --robot-quota-status reported them nowhere, so a claude account whose
+// Opus allowance is spent read 56% and ok with nothing saying an Opus-pinned
+// agent cannot work. Each provider now names the window its reading comes
+// from and lists its scoped windows by model, without grading them as the
+// account. The claude payload is caut's exhausted_fable_json shape with the
+// spent allowance on Opus (seven_day_opus, which caut also puts in tertiary);
+// gemini's is caut's tests/fixtures/gemini/quota.json.
+func TestGetQuotaStatusListsModelScopedWindows(t *testing.T) {
+	cache := caut.GetGlobalPoller().GetCache()
+	cache.Clear()
+	t.Cleanup(cache.Clear)
+	stubLimits(t, func(context.Context, string) (*tools.CAAMLimitsResult, error) {
+		return nil, errors.New("no caam seats")
+	})
+
+	binDir := t.TempDir()
+	script := `#!/bin/sh
+if [ "$1" = "--version" ]; then echo "caut 0.6.0"; exit 0; fi
+provider=
+while [ $# -gt 0 ]; do
+  case "$1" in --provider) provider=$2; shift 2 ;; *) shift ;; esac
+done
+case "$provider" in
+  claude) echo '{"schemaVersion":"caut.v1","generatedAt":"2030-01-01T00:00:00Z","command":"usage","data":[{"provider":"claude","source":"oauth","usage":{"primary":{"usedPercent":0.0,"windowMinutes":300,"resetsAt":"2030-01-01T05:00:00Z"},"secondary":{"usedPercent":56.0,"windowMinutes":10080,"resetsAt":"2030-01-04T00:00:00Z","resetDescription":"in 3 days"},"tertiary":{"usedPercent":100.0,"windowMinutes":10080,"resetsAt":"2030-01-04T19:59:59Z"},"scoped":[{"label":"Opus","kind":"weekly_scoped","severity":"critical","isActive":true,"window":{"usedPercent":100.0,"windowMinutes":10080,"resetsAt":"2030-01-04T19:59:59Z","resetDescription":"in 3 days"}}],"updatedAt":"2030-01-01T00:00:00Z"}}],"errors":[],"meta":{"format":"json","flags":[],"runtime":"cli"}}' ;;
+  gemini) echo '{"schemaVersion":"caut.v1","generatedAt":"2030-01-01T00:00:00Z","command":"usage","data":[{"provider":"gemini","source":"oauth","usage":{"primary":{"usedPercent":75.0,"resetsAt":"2030-01-02T04:04:05Z"},"secondary":{"usedPercent":0.0,"resetsAt":"2030-01-02T03:04:05Z"},"tertiary":{"usedPercent":100.0,"resetsAt":"2030-01-02T03:04:05Z"},"scoped":[{"label":"gemini-2.5-flash","kind":"REQUESTS","isActive":false,"window":{"usedPercent":0.0,"resetsAt":"2030-01-02T03:04:05Z"}},{"label":"gemini-2.5-flash-lite","kind":"REQUESTS","isActive":false,"window":{"usedPercent":100.0,"resetsAt":"2030-01-02T03:04:05Z"}},{"label":"gemini-2.5-pro","kind":"INPUT_TOKENS","isActive":false,"window":{"usedPercent":75.0,"resetsAt":"2030-01-02T04:04:05Z"}},{"label":"gemini-2.5-pro","kind":"REQUESTS","isActive":false,"window":{"usedPercent":25.0,"resetsAt":"2030-01-02T03:04:05Z"}},{"label":"gemini-future-model","kind":"REQUESTS","isActive":false,"window":{"usedPercent":50.0}}],"updatedAt":"2030-01-01T00:00:00Z"}}],"errors":[],"meta":{"format":"json","flags":[],"runtime":"cli"}}' ;;
+  *) printf '{"schemaVersion":"caut.v1","generatedAt":"2030-01-01T00:00:00Z","command":"usage","data":[],"errors":["%s: not configured"],"meta":{"format":"json","flags":[],"runtime":"cli"}}\n' "$provider" ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(binDir, "caut"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	adapter := tools.NewCautAdapter()
+	adapter.InvalidateAvailabilityCache()
+	t.Cleanup(adapter.InvalidateAvailabilityCache)
+	t.Chdir(t.TempDir()) // no rate-limit tracker overlay
+
+	type servedWindow struct {
+		Label       string   `json:"label"`
+		Kind        string   `json:"kind"`
+		Severity    string   `json:"severity"`
+		Active      bool     `json:"active"`
+		UsedPercent *float64 `json:"used_percent"`
+		ResetAt     string   `json:"reset_at"`
+	}
+	type servedQuota struct {
+		UsagePercent  float64        `json:"usage_percent"`
+		Status        string         `json:"status"`
+		RateLimited   bool           `json:"rate_limited"`
+		WindowLabel   string         `json:"window_label"`
+		ScopedWindows []servedWindow `json:"scoped_windows"`
+	}
+	encode := func(v any) []byte {
+		t.Helper()
+		raw, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+
+	output, err := GetQuotaStatus()
+	if err != nil || !output.Success {
+		t.Fatalf("GetQuotaStatus() = %+v, %v", output, err)
+	}
+	raw := encode(output)
+	var served struct {
+		Quota struct {
+			Providers   map[string]servedQuota `json:"providers"`
+			HasCritical bool                   `json:"has_critical"`
+		} `json:"quota"`
+	}
+	if err := json.Unmarshal(raw, &served); err != nil {
+		t.Fatal(err)
+	}
+
+	claude := served.Quota.Providers["claude"]
+	if claude.UsagePercent != 56 || claude.Status != "ok" || claude.RateLimited || claude.WindowLabel != "Weekly" {
+		t.Fatalf("claude quota = %+v, want the Weekly window's 56%%, ok and not rate limited", claude)
+	}
+	if len(claude.ScopedWindows) != 1 {
+		t.Fatalf("claude scoped windows = %+v, want the spent Opus allowance", claude.ScopedWindows)
+	}
+	if opus := claude.ScopedWindows[0]; opus.Label != "Opus" || opus.Kind != "weekly_scoped" || opus.Severity != "critical" ||
+		!opus.Active || opus.UsedPercent == nil || *opus.UsedPercent != 100 || opus.ResetAt != "2030-01-04T19:59:59Z" {
+		t.Fatalf("claude scoped window = %+v, want Opus at 100%% (critical, active) with its reset", opus)
+	}
+
+	gemini := served.Quota.Providers["gemini"]
+	if gemini.UsagePercent != 75 || gemini.Status != "ok" || gemini.RateLimited || gemini.WindowLabel != "Pro" {
+		t.Fatalf("gemini quota = %+v, want the Pro window's 75%%, ok", gemini)
+	}
+	var labels []string
+	for _, w := range gemini.ScopedWindows {
+		if w.UsedPercent == nil {
+			t.Fatalf("gemini scoped window %+v has no used_percent", w)
+		}
+		labels = append(labels, w.Label+" "+w.Kind)
+		if w.Label == "gemini-2.5-flash-lite" && *w.UsedPercent != 100 {
+			t.Fatalf("gemini Flash-Lite bucket = %+v, want 100%%", w)
+		}
+	}
+	if got, want := strings.Join(labels, ", "), "gemini-2.5-flash REQUESTS, gemini-2.5-flash-lite REQUESTS, gemini-2.5-pro INPUT_TOKENS, gemini-2.5-pro REQUESTS, gemini-future-model REQUESTS"; got != want {
+		t.Fatalf("gemini scoped windows = %q, want caut's buckets %q", got, want)
+	}
+	if served.Quota.HasCritical {
+		t.Fatal("has_critical set: a spent model window graded the account critical")
+	}
+
+	check, err := GetQuotaCheck("claude")
+	if err != nil || !check.Success {
+		t.Fatalf("GetQuotaCheck(claude) = %+v, %v", check, err)
+	}
+	var checked struct {
+		Quota servedQuota `json:"quota"`
+	}
+	if err := json.Unmarshal(encode(check), &checked); err != nil {
+		t.Fatal(err)
+	}
+	if checked.Quota.WindowLabel != "Weekly" || len(checked.Quota.ScopedWindows) != 1 || checked.Quota.ScopedWindows[0].Label != "Opus" {
+		t.Fatalf("GetQuotaCheck(claude) quota = %+v, want the Weekly reading and the Opus window", checked.Quota)
 	}
 }
 

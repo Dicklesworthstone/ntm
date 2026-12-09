@@ -210,6 +210,120 @@ func TestQuotaWindowPerProviderFromCautOutput(t *testing.T) {
 	}
 }
 
+// bd-b4p46: once QuotaWindow stopped reading one model's allowance as the
+// account's limit, nothing reported those allowances. BindingWindow names
+// the window QuotaWindow reads and ScopedWindows lists the model-scoped ones,
+// each with caut's own name for it: a scoped entry's label, or for a caut
+// that gave no scoped list, its slot label (Provider::session_label,
+// weekly_label, tertiary_label in coding_agent_usage_tracker). The payloads
+// are caut's: claude's exhausted_fable_json and parse_usage_response_full_data
+// fixtures, tests/fixtures/claude/rate_limit_full.json as caut printed it
+// before it had a scoped list, tests/fixtures/gemini/quota.json with and
+// without that list, the codex weekly-only shape live caut prints, and
+// cursor's modern_summary.
+func TestBindingAndScopedWindowsFromCautOutput(t *testing.T) {
+	t.Parallel()
+
+	type scoped struct {
+		label, kind, severity string
+		active                bool
+		pct                   float64
+	}
+	for _, tc := range []struct {
+		name         string
+		payload      string
+		bindingLabel string
+		bindingPct   float64
+		scoped       []scoped
+	}{
+		{
+			name:         "claude with its Fable allowance spent (caut exhausted_fable_json)",
+			payload:      `{"provider":"claude","source":"oauth","usage":{"primary":{"usedPercent":0.0,"windowMinutes":300,"resetsAt":"2030-01-01T05:00:00Z","resetDescription":"in 5h"},"secondary":{"usedPercent":56.0,"windowMinutes":10080,"resetsAt":"2030-01-04T00:00:00Z","resetDescription":"in 3 days"},"scoped":[{"label":"Fable","kind":"weekly_scoped","severity":"critical","isActive":true,"window":{"usedPercent":100.0,"windowMinutes":10080,"resetsAt":"2030-01-04T19:59:59Z","resetDescription":"in 3 days"}}],"updatedAt":"2030-01-01T00:00:00Z"}}`,
+			bindingLabel: "Weekly",
+			bindingPct:   56,
+			scoped:       []scoped{{label: "Fable", kind: "weekly_scoped", severity: "critical", active: true, pct: 100}},
+		},
+		{
+			name:         "claude session, weekly and both model allowances (caut full_data)",
+			payload:      `{"provider":"claude","source":"oauth","usage":{"primary":{"usedPercent":18.0,"windowMinutes":300,"resetsAt":"2030-01-01T05:00:00Z","resetDescription":"in 5h"},"secondary":{"usedPercent":42.0,"windowMinutes":10080,"resetsAt":"2030-01-04T00:00:00Z"},"tertiary":{"usedPercent":7.5,"windowMinutes":10080,"resetsAt":"2030-01-04T00:00:00Z"},"scoped":[{"label":"Sonnet","kind":"weekly_scoped","isActive":false,"window":{"usedPercent":12.0,"windowMinutes":10080,"resetsAt":"2030-01-04T00:00:00Z"}},{"label":"Opus","kind":"weekly_scoped","isActive":false,"window":{"usedPercent":7.5,"windowMinutes":10080,"resetsAt":"2030-01-04T00:00:00Z"}}],"updatedAt":"2030-01-01T00:00:00Z","identity":{"loginMethod":"oauth"}}}`,
+			bindingLabel: "Weekly",
+			bindingPct:   42,
+			scoped:       []scoped{{label: "Sonnet", kind: "weekly_scoped", pct: 12}, {label: "Opus", kind: "weekly_scoped", pct: 7.5}},
+		},
+		{
+			name:         "claude tertiary without a scoped list reads as Opus/Sonnet (caut rate_limit_full.json)",
+			payload:      `{"provider":"claude","source":"cli","usage":{"primary":{"usedPercent":30.0,"windowMinutes":180,"resetsAt":"2026-01-18T14:00:00Z","resetDescription":"resets in 2h"},"secondary":{"usedPercent":15.0,"windowMinutes":10080,"resetsAt":"2026-01-20T00:00:00Z","resetDescription":"resets Mon 12:00 AM"},"tertiary":{"usedPercent":8.0,"windowMinutes":10080,"resetsAt":"2026-01-20T00:00:00Z","resetDescription":"Opus/Sonnet tier"},"updatedAt":"2026-01-18T12:00:00Z","identity":{"accountEmail":"user@example.com","loginMethod":"oauth"}}}`,
+			bindingLabel: "Session",
+			bindingPct:   30,
+			scoped:       []scoped{{label: "Opus/Sonnet", pct: 8}},
+		},
+		{
+			name:         "gemini buckets (caut quota.json)",
+			payload:      `{"provider":"gemini","source":"oauth","usage":{"primary":{"usedPercent":75.0,"resetsAt":"2030-01-02T04:04:05Z"},"secondary":{"usedPercent":0.0,"resetsAt":"2030-01-02T03:04:05Z"},"tertiary":{"usedPercent":100.0,"resetsAt":"2030-01-02T03:04:05Z"},"scoped":[{"label":"gemini-2.5-flash","kind":"REQUESTS","isActive":false,"window":{"usedPercent":0.0,"resetsAt":"2030-01-02T03:04:05Z"}},{"label":"gemini-2.5-flash-lite","kind":"REQUESTS","isActive":false,"window":{"usedPercent":100.0,"resetsAt":"2030-01-02T03:04:05Z"}},{"label":"gemini-2.5-pro","kind":"INPUT_TOKENS","isActive":false,"window":{"usedPercent":75.0,"resetsAt":"2030-01-02T04:04:05Z"}},{"label":"gemini-2.5-pro","kind":"REQUESTS","isActive":false,"window":{"usedPercent":25.0,"resetsAt":"2030-01-02T03:04:05Z"}},{"label":"gemini-future-model","kind":"REQUESTS","isActive":false,"window":{"usedPercent":50.0}}],"updatedAt":"2030-01-01T00:00:00Z","identity":{"accountOrganization":"test-project","loginMethod":"oauth"}}}`,
+			bindingLabel: "Pro",
+			bindingPct:   75,
+			scoped: []scoped{
+				{label: "gemini-2.5-flash", kind: "REQUESTS", pct: 0},
+				{label: "gemini-2.5-flash-lite", kind: "REQUESTS", pct: 100},
+				{label: "gemini-2.5-pro", kind: "INPUT_TOKENS", pct: 75},
+				{label: "gemini-2.5-pro", kind: "REQUESTS", pct: 25},
+				{label: "gemini-future-model", kind: "REQUESTS", pct: 50},
+			},
+		},
+		{
+			name:         "gemini slots without a scoped list read as Pro, Flash and Flash Lite",
+			payload:      `{"provider":"gemini","source":"oauth","usage":{"primary":{"usedPercent":75.0,"resetsAt":"2030-01-02T04:04:05Z"},"secondary":{"usedPercent":0.0,"resetsAt":"2030-01-02T03:04:05Z"},"tertiary":{"usedPercent":100.0,"resetsAt":"2030-01-02T03:04:05Z"},"updatedAt":"2030-01-01T00:00:00Z"}}`,
+			bindingLabel: "Pro",
+			bindingPct:   75,
+			scoped:       []scoped{{label: "Pro", pct: 75}, {label: "Flash", pct: 0}, {label: "Flash Lite", pct: 100}},
+		},
+		{
+			name:         "codex weekly only (live shape)",
+			payload:      `{"provider":"codex","source":"oauth","usage":{"ordinaryUsageAllowed":true,"secondary":{"usedPercent":98.0,"windowMinutes":10080,"resetsAt":"2026-12-14T20:55:36Z"},"updatedAt":"2026-12-08T08:19:40Z","identity":{"loginMethod":"pro"}}}`,
+			bindingLabel: "Weekly",
+			bindingPct:   98,
+		},
+		{
+			name:         "cursor's Auto and API slices are plan slices, not model allowances (caut modern_summary)",
+			payload:      `{"provider":"cursor","source":"web","usage":{"primary":{"usedPercent":0.441025641025641,"windowMinutes":43200,"resetsAt":"2026-12-01T00:00:00Z"},"secondary":{"usedPercent":0.36,"windowMinutes":43200,"resetsAt":"2026-12-01T00:00:00Z"},"tertiary":{"usedPercent":0.7111111111111111,"windowMinutes":43200,"resetsAt":"2026-12-01T00:00:00Z"},"updatedAt":"2026-11-15T00:00:00Z","identity":{"loginMethod":"Cursor pro"}}}`,
+			bindingLabel: "Total",
+			bindingPct:   0.441025641025641,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var p ProviderPayload
+			if err := json.Unmarshal([]byte(tc.payload), &p); err != nil {
+				t.Fatalf("unmarshal caut payload: %v", err)
+			}
+			binding := p.BindingWindow()
+			if binding == nil || binding.Label != tc.bindingLabel || binding.Window.UsedPercent == nil || *binding.Window.UsedPercent != tc.bindingPct {
+				t.Fatalf("BindingWindow() = %+v (used %s), want %s at %v%%", binding, pctString(windowOf(binding)), tc.bindingLabel, tc.bindingPct)
+			}
+			if binding.Window != p.QuotaWindow() {
+				t.Fatalf("BindingWindow() is not the window QuotaWindow() reads")
+			}
+			got := p.ScopedWindows()
+			if len(got) != len(tc.scoped) {
+				t.Fatalf("ScopedWindows() = %d windows %+v, want %d", len(got), got, len(tc.scoped))
+			}
+			for i, want := range tc.scoped {
+				w := got[i]
+				if w.Label != want.label || w.Kind != want.kind || w.Severity != want.severity || w.IsActive != want.active ||
+					w.Window == nil || w.Window.UsedPercent == nil || *w.Window.UsedPercent != want.pct {
+					t.Fatalf("ScopedWindows()[%d] = %+v (used %s), want %+v", i, w, pctString(w.Window), want)
+				}
+			}
+		})
+	}
+}
+
+func windowOf(w *NamedWindow) *RateWindow {
+	if w == nil {
+		return nil
+	}
+	return w.Window
+}
+
 func float64Ptr(v float64) *float64 { return &v }
 
 // pctString renders a window's used percentage for failure messages.

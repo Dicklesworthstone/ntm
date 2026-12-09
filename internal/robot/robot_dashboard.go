@@ -53,7 +53,14 @@ func GetDashboardForProject(projectDir string, feed *AttentionFeed) (*DashboardO
 	if wd != "" {
 		fleet = filepath.Base(wd)
 	}
-	cfg, err := config.LoadMerged(wd, config.DefaultPath())
+	// The configuration and alert project resolve as --robot-status resolves
+	// them (the canonical path, or the repository root of the working
+	// directory), so the dashboard's alerts come from the same generation.
+	alertProject, err := resolveNormalizedProjectDir(projectDir)
+	if err != nil {
+		alertProject = wd
+	}
+	cfg, err := config.LoadMerged(alertProject, config.DefaultPath())
 	if err != nil {
 		cfg = config.Default()
 	}
@@ -151,11 +158,13 @@ func GetDashboardForProject(projectDir string, feed *AttentionFeed) (*DashboardO
 		output.Progress = ComputeProgress(output.Beads)
 	}
 
-	// Alerts (best-effort)
-	alertCfg := AlertConfigForProject(cfg, wd)
-	activeAlerts := alerts.GetActiveAlerts(alertCfg)
-	alertSummary := alerts.GetGlobalTracker().Summary()
-	for _, a := range activeAlerts {
+	// Alerts (best-effort). The list and the summary come from one alert
+	// view, the one --robot-status and --robot-snapshot read: the process
+	// tracker's own summary can disagree with that view (an alert dismissed
+	// or re-judged since the generation the view serves).
+	alertView := alerts.GenerateAndTrack(AlertConfigForProject(cfg, alertProject))
+	alertSummary := alertView.Summary()
+	for _, a := range alertView.Active {
 		output.Alerts = append(output.Alerts, AlertInfo{
 			ID:         a.ID,
 			Source:     a.Source,

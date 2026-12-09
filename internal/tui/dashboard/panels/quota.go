@@ -2,6 +2,7 @@ package panels
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -9,16 +10,21 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
+	"github.com/Dicklesworthstone/ntm/internal/integrations/caut"
 	"github.com/Dicklesworthstone/ntm/internal/tools"
 	"github.com/Dicklesworthstone/ntm/internal/tui/components"
+	"github.com/Dicklesworthstone/ntm/internal/tui/layout"
 	"github.com/Dicklesworthstone/ntm/internal/tui/styles"
 	"github.com/Dicklesworthstone/ntm/internal/tui/theme"
 )
 
 // QuotaData holds the data for the quota panel
 type QuotaData struct {
-	Status    *tools.CautStatus
-	Usages    []tools.CautUsage
+	Status *tools.CautStatus
+	Usages []tools.CautUsage
+	// Providers are caut's per-provider window details: the window each
+	// provider's quota reading comes from and its model-scoped windows.
+	Providers []caut.ProviderDetail
 	Available bool
 	Error     error
 }
@@ -162,15 +168,8 @@ func (q *QuotaPanel) View() string {
 			quotaPct = 1.0
 		}
 
-		statusKind := "success"
-		statusIcon := "●"
-		if q.data.Status.QuotaPercent >= 95 {
-			statusKind = "error"
-			statusIcon = "!"
-		} else if q.data.Status.QuotaPercent >= 80 {
-			statusKind = "warning"
-			statusIcon = "⚠"
-		}
+		statusKind := quotaStatusKind(q.data.Status.QuotaPercent)
+		statusIcon := map[string]string{"success": "●", "warning": "⚠", "error": "!"}[statusKind]
 		statusColor := sem.StatusColor(statusKind)
 		barColor := string(statusColor)
 
@@ -193,6 +192,20 @@ func (q *QuotaPanel) View() string {
 	availHeight := h - 10
 	if availHeight < 2 {
 		availHeight = 2
+	}
+
+	// Each provider's reading and its model-scoped windows, named as caut
+	// names them. A spent model window (claude's Opus allowance, one gemini
+	// model's bucket) does not raise the reading above, but it stops an agent
+	// pinned to that model.
+	windowLines := q.providerWindowLines(w - 6)
+	if len(windowLines) > availHeight {
+		hidden := len(windowLines) - (availHeight - 1)
+		windowLines = append(windowLines[:availHeight-1],
+			lipgloss.NewStyle().Foreground(t.Overlay).Render(fmt.Sprintf("+%d more", hidden)))
+	}
+	for _, line := range windowLines {
+		content.WriteString(line + "\n")
 	}
 
 	providerCount := 0
@@ -239,4 +252,90 @@ func (q *QuotaPanel) View() string {
 	}
 
 	return boxStyle.Render(FitToHeight(content.String(), h-4))
+}
+
+// quotaStatusKind grades a used percentage as the panel colors it.
+func quotaStatusKind(usedPercent float64) string {
+	switch {
+	case usedPercent >= 95:
+		return "error"
+	case usedPercent >= 80:
+		return "warning"
+	default:
+		return "success"
+	}
+}
+
+// providerWindowLines renders one line per provider, width cells wide: the
+// provider, its reading with caut's name for the window it comes from
+// ("Weekly 56%"), then its model-scoped windows, most used first ("Opus
+// 100%"), as many as fit, then how many did not. A label caut repeats for
+// one provider (gemini reports a model's REQUESTS and INPUT_TOKENS buckets)
+// carries its kind.
+func (q *QuotaPanel) providerWindowLines(width int) []string {
+	t := q.theme
+	sem := t.Semantic()
+	used := map[string]float64{}
+	if q.data.Status != nil {
+		for _, p := range q.data.Status.Providers {
+			if p.HasQuota {
+				used[p.Name] = p.QuotaUsed
+			}
+		}
+	}
+	labelStyle := lipgloss.NewStyle().Foreground(t.Subtext)
+	moreStyle := lipgloss.NewStyle().Foreground(t.Overlay)
+	segment := func(label string, usedPercent float64) string {
+		pct := lipgloss.NewStyle().Foreground(sem.StatusColor(quotaStatusKind(usedPercent))).Render(fmt.Sprintf("%.0f%%", usedPercent))
+		return "  " + labelStyle.Render(label+" ") + pct
+	}
+	more := func(n int) string { return fmt.Sprintf("  +%d more", n) }
+
+	var lines []string
+	for _, detail := range q.data.Providers {
+		reading, measured := used[detail.Provider]
+		measured = measured && detail.WindowLabel != ""
+		if !measured && len(detail.ScopedWindows) == 0 {
+			continue
+		}
+		providerColor := sem.AgentColor(semanticProviderAgentKey(detail.Provider))
+		if providerColor == sem.AgentUnknown {
+			providerColor = t.Green
+		}
+		line := lipgloss.NewStyle().Foreground(providerColor).Bold(true).Render(detail.Provider)
+		if measured {
+			line += segment(detail.WindowLabel, reading)
+		}
+
+		repeats := map[string]int{}
+		for _, scoped := range detail.ScopedWindows {
+			repeats[scoped.Label]++
+		}
+		scoped := append([]caut.WindowDetail(nil), detail.ScopedWindows...)
+		sort.SliceStable(scoped, func(i, j int) bool { return scoped[i].UsedPercent > scoped[j].UsedPercent })
+		for i, window := range scoped {
+			label := window.Label
+			if repeats[label] > 1 && window.Kind != "" {
+				label += " " + strings.ToLower(window.Kind)
+			}
+			next := line + segment(label, window.UsedPercent)
+			reserve := 0
+			if rest := len(scoped) - i - 1; rest > 0 {
+				reserve = lipgloss.Width(more(rest))
+			}
+			fits := lipgloss.Width(next)+reserve <= width
+			// The most-used window matters most: it is shown whenever it
+			// fits at all, even if the count of the rest is then cut short.
+			if i == 0 && lipgloss.Width(next) <= width {
+				fits = true
+			}
+			if !fits {
+				line += moreStyle.Render(more(len(scoped) - i))
+				break
+			}
+			line = next
+		}
+		lines = append(lines, layout.TruncateWidthDefault(line, max(1, width)))
+	}
+	return lines
 }

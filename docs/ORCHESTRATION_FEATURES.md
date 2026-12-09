@@ -328,6 +328,8 @@ or account):
   does not mark a pane rate-limited or change the pool's counts and
   recommendation, which come from what each pane shows. It also counts the
   provider's recorded limits in the last 5 minutes (3 or more is a warning)
+- The dashboard's OAuth/Rate panel shows it after each pane's own reading as
+  `(recorded provider cooldown: Ns)`; the pane's `Rate=` stays its own status
 - `ntm spawn`, `ntm add` and local swarm launches wait out an OpenAI cooldown
   before launching a Codex pane
 - Sends are not blocked during a cooldown

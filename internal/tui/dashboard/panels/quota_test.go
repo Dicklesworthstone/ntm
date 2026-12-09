@@ -1,8 +1,13 @@
 package panels
 
 import (
+	"strings"
 	"testing"
 
+	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
+
+	"github.com/Dicklesworthstone/ntm/internal/integrations/caut"
 	"github.com/Dicklesworthstone/ntm/internal/tools"
 )
 
@@ -192,6 +197,69 @@ func TestQuotaPanel_ViewCritical(t *testing.T) {
 	// Should contain critical indicator (red styling would be applied)
 	if view == "" {
 		t.Error("View should not be empty for critical state")
+	}
+}
+
+// bd-b4p46: each provider's line names its reading's window and lists its
+// model-scoped windows most used first, so at the sidebar's narrow widths
+// the spent one is the window kept, and gemini's two buckets for one model
+// (caut's tests/fixtures/gemini/quota.json) are told apart by kind.
+func TestQuotaPanel_ProviderLinesShowModelScopedWindowsMostUsedFirst(t *testing.T) {
+	data := QuotaData{
+		Status: &tools.CautStatus{
+			QuotaPercent: 75,
+			Providers: []tools.CautProvider{
+				{Name: "claude", Enabled: true, HasQuota: true, QuotaUsed: 56},
+				{Name: "gemini", Enabled: true, HasQuota: true, QuotaUsed: 75},
+			},
+		},
+		Providers: []caut.ProviderDetail{
+			{Provider: "claude", WindowLabel: "Weekly", ScopedWindows: []caut.WindowDetail{
+				{Label: "Opus", Kind: "weekly_scoped", Severity: "critical", Active: true, UsedPercent: 100},
+			}},
+			{Provider: "gemini", WindowLabel: "Pro", ScopedWindows: []caut.WindowDetail{
+				{Label: "gemini-2.5-flash", Kind: "REQUESTS", UsedPercent: 0},
+				{Label: "gemini-2.5-flash-lite", Kind: "REQUESTS", UsedPercent: 100},
+				{Label: "gemini-2.5-pro", Kind: "INPUT_TOKENS", UsedPercent: 75},
+				{Label: "gemini-2.5-pro", Kind: "REQUESTS", UsedPercent: 25},
+			}},
+		},
+		Available: true,
+	}
+	lineWith := func(view, prefix string) string {
+		for _, line := range strings.Split(view, "\n") {
+			if strings.Contains(line, prefix) {
+				return line
+			}
+		}
+		return ""
+	}
+
+	panel := NewQuotaPanel()
+	panel.SetSize(160, 12)
+	panel.SetData(data)
+	wide := ansi.Strip(panel.View())
+	if claude := lineWith(wide, "claude"); !strings.Contains(claude, "claude  Weekly 56%  Opus 100%") {
+		t.Fatalf("claude line = %q, want its Weekly reading and the spent Opus window", claude)
+	}
+	gemini := lineWith(wide, "gemini  Pro 75%")
+	want := "gemini  Pro 75%  gemini-2.5-flash-lite 100%  gemini-2.5-pro input_tokens 75%  gemini-2.5-pro requests 25%  gemini-2.5-flash 0%"
+	if !strings.Contains(gemini, want) {
+		t.Fatalf("gemini line = %q, want every bucket, most used first:\n%q", gemini, want)
+	}
+
+	panel.SetSize(50, 12)
+	narrow := ansi.Strip(panel.View())
+	for _, line := range strings.Split(narrow, "\n") {
+		if lipgloss.Width(line) > 50 {
+			t.Fatalf("line %q is wider than the 50-cell panel", line)
+		}
+	}
+	if gemini := lineWith(narrow, "gemini  Pro 75%"); !strings.Contains(gemini, "gemini-2.5-flash-lite 100%") {
+		t.Fatalf("narrow gemini line = %q, want the spent Flash-Lite bucket kept over the others", gemini)
+	}
+	if claude := lineWith(narrow, "claude"); !strings.Contains(claude, "Weekly 56%  Opus 100%") {
+		t.Fatalf("narrow claude line = %q, want the Weekly reading and Opus", claude)
 	}
 }
 

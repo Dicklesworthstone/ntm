@@ -32,7 +32,9 @@ type UsagePoller struct {
 // maxAge, and leaves it untouched when caut is not installed. Each provider's
 // binding window (ProviderPayload.QuotaWindow: its most-used account-wide
 // window) becomes its quota percentage, window, reset and rate-limited
-// reading, and the overall percentage is the most-used provider's. Reading
+// reading, and the overall percentage is the most-used provider's. Its
+// model-scoped windows are listed beside that reading, named as caut names
+// them, and never raise it. Reading
 // only the primary window reported an account caut measures at 85% weekly,
 // with no primary window, as 0% used and ok; reading every window reported
 // gemini as 100% and rate limited when only its Flash-Lite bucket was spent.
@@ -85,23 +87,22 @@ func (p *UsagePoller) RefreshIfStale(ctx context.Context, maxAge time.Duration) 
 			AccountEmail: payload.GetAccountEmail(),
 			HasUsageData: payload.HasUsageData(),
 		}
-		if window := payload.QuotaWindow(); window != nil {
-			used := *window.UsedPercent
+		if binding := payload.BindingWindow(); binding != nil {
+			window := newWindowDetail(*binding)
+			used := window.UsedPercent
 			entry.HasQuota = true
 			entry.QuotaUsed = used
 			if used > status.QuotaPercent {
 				status.QuotaPercent = used
 			}
 			detail.RateLimited = used >= 95.0
-			if window.WindowMinutes != nil {
-				detail.WindowMinutes = *window.WindowMinutes
-			}
-			if window.ResetsAt != nil {
-				detail.ResetAt = window.ResetsAt.UTC().Format(time.RFC3339)
-			}
-			if window.ResetDescription != nil {
-				detail.ResetDescription = *window.ResetDescription
-			}
+			detail.WindowLabel = window.Label
+			detail.WindowMinutes = window.WindowMinutes
+			detail.ResetAt = window.ResetAt
+			detail.ResetDescription = window.ResetDescription
+		}
+		for _, scoped := range payload.ScopedWindows() {
+			detail.ScopedWindows = append(detail.ScopedWindows, newWindowDetail(scoped))
 		}
 		status.Providers = append(status.Providers, entry)
 		details = append(details, detail)

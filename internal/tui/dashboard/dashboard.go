@@ -1539,6 +1539,7 @@ var dashboardFetchQuotaData = func() panels.QuotaData {
 	return panels.QuotaData{
 		Status:    quotaStatus,
 		Usages:    usages,
+		Providers: cache.GetProviderDetails(),
 		Available: quotaStatus != nil || len(usages) > 0,
 		Error:     err,
 	}

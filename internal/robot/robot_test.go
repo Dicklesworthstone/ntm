@@ -3809,6 +3809,155 @@ func TestGetDashboardRespectsDisabledAlertsConfig(t *testing.T) {
 	}
 }
 
+// writeDiskLowAlertProject gives dir a project config whose disk-low
+// threshold no disk meets, so every alert generation for the project raises a
+// real disk_low alert (source "disk", one the generator owns) for the
+// directory it checks.
+func writeDiskLowAlertProject(t *testing.T, dir string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(dir, ".ntm"), 0o755); err != nil {
+		t.Fatalf("mkdir .ntm: %v", err)
+	}
+	cfg := "[alerts]\nenabled = true\ndisk_low_threshold_gb = 1000000000\n"
+	if err := os.WriteFile(filepath.Join(dir, ".ntm", "config.toml"), []byte(cfg), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+}
+
+// assertDashboardAlertsMatchStatus checks that the dashboard's alert list and
+// summary are one view and that --robot-status counts the same alerts.
+func assertDashboardAlertsMatchStatus(t *testing.T, dashboard *DashboardOutput, status *StatusOutput) {
+	t.Helper()
+	if dashboard.AlertSummary == nil {
+		t.Fatal("dashboard AlertSummary = nil")
+	}
+	if dashboard.AlertSummary.TotalActive != len(dashboard.Alerts) {
+		t.Fatalf("dashboard summary counts %d active alerts but lists %d: %+v",
+			dashboard.AlertSummary.TotalActive, len(dashboard.Alerts), dashboard.Alerts)
+	}
+	nonZero := func(counts map[string]int) map[string]int {
+		out := map[string]int{}
+		for severity, n := range counts {
+			if n != 0 {
+				out[severity] = n
+			}
+		}
+		return out
+	}
+	got, want := nonZero(dashboard.AlertSummary.BySeverity), nonZero(status.AlertCounts)
+	if len(got) != len(want) {
+		t.Fatalf("dashboard alerts by severity = %v, --robot-status alert_counts = %v", got, want)
+	}
+	for severity, n := range want {
+		if got[severity] != n {
+			t.Fatalf("dashboard alerts by severity = %v, --robot-status alert_counts = %v", got, want)
+		}
+	}
+}
+
+// bd-03lpc: the dashboard summarised the process tracker while listing the
+// alert view --robot-status counts. Dismissing an alert removes it from the
+// tracker at once, while the reads that share the generation it came from
+// (status, snapshot, the dashboard's own list) keep reporting it until the
+// next generation re-judges it. The dashboard then listed the disk alert and
+// summarised zero active alerts, and disagreed with --robot-status.
+func TestGetDashboardAlertSummaryIsTheStatusAlertView(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
+	hermeticGlobalConfig(t)
+	tracker := alerts.GetGlobalTracker()
+	clearAlertTracker(tracker)
+	t.Cleanup(func() { clearAlertTracker(tracker) })
+	t.Cleanup(func() { alerts.SetGlobalTrackerConfig(alerts.DefaultConfig()) })
+
+	projectDir := t.TempDir()
+	writeDiskLowAlertProject(t, projectDir)
+	t.Chdir(projectDir)
+
+	before, err := GetStatusWithOptions(PaginationOptions{ExplicitStore: true})
+	if err != nil {
+		t.Fatalf("GetStatusWithOptions: %v", err)
+	}
+	var diskAlertID string
+	for _, alert := range tracker.GetActive() {
+		if alert.Type == alerts.AlertDiskLow {
+			diskAlertID = alert.ID
+		}
+	}
+	if diskAlertID == "" || len(before.AlertCounts) == 0 {
+		t.Fatalf("status raised no disk_low alert (alert_counts %v); the test needs one", before.AlertCounts)
+	}
+
+	dismissed, err := GetDismissAlert(nil, DismissAlertOptions{AlertID: diskAlertID})
+	if err != nil || dismissed == nil || !dismissed.Dismissed {
+		t.Fatalf("GetDismissAlert(%s) = %+v, %v; want it dismissed", diskAlertID, dismissed, err)
+	}
+
+	dashboard, err := GetDashboard()
+	if err != nil {
+		t.Fatalf("GetDashboard: %v", err)
+	}
+	status, err := GetStatusWithOptions(PaginationOptions{ExplicitStore: true})
+	if err != nil {
+		t.Fatalf("GetStatusWithOptions: %v", err)
+	}
+	assertDashboardAlertsMatchStatus(t, dashboard, status)
+}
+
+// bd-03lpc: run from a subdirectory of a repository, --robot-status judges
+// alerts for the repository root (resolveNormalizedProjectDir) while the
+// dashboard judged them for the working directory: a separate generation
+// with its own disk and bead checks. The dashboard's disk alert must be the
+// one judged for status's project.
+func TestGetDashboardResolvesTheAlertProjectLikeStatus(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
+	hermeticGlobalConfig(t)
+	tracker := alerts.GetGlobalTracker()
+	clearAlertTracker(tracker)
+	t.Cleanup(func() { clearAlertTracker(tracker) })
+	t.Cleanup(func() { alerts.SetGlobalTrackerConfig(alerts.DefaultConfig()) })
+
+	root := t.TempDir()
+	if out, err := exec.Command("git", "init", "-q", root).CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v\n%s", err, out)
+	}
+	writeDiskLowAlertProject(t, root)
+	sub := filepath.Join(root, "sub")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatalf("mkdir sub: %v", err)
+	}
+	t.Chdir(sub)
+	statusProject, err := resolveNormalizedProjectDir("")
+	if err != nil {
+		t.Fatalf("resolveNormalizedProjectDir: %v", err)
+	}
+	if filepath.Base(statusProject) == "sub" {
+		t.Fatalf("status project = %s, want the repository root", statusProject)
+	}
+
+	dashboard, err := GetDashboard()
+	if err != nil {
+		t.Fatalf("GetDashboard: %v", err)
+	}
+	status, err := GetStatusWithOptions(PaginationOptions{ExplicitStore: true})
+	if err != nil {
+		t.Fatalf("GetStatusWithOptions: %v", err)
+	}
+	var diskPath any
+	for _, alert := range dashboard.Alerts {
+		if alert.Type == string(alerts.AlertDiskLow) {
+			diskPath = alert.Context["path"]
+		}
+	}
+	if diskPath != statusProject {
+		t.Fatalf("dashboard disk_low alert checked %v, want status's project %s (alerts %+v)", diskPath, statusProject, dashboard.Alerts)
+	}
+	assertDashboardAlertsMatchStatus(t, dashboard, status)
+}
+
 func TestDashboardAgentTypeSkipsUserPane(t *testing.T) {
 	t.Parallel()
 	tests := []struct {

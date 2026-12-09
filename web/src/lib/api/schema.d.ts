@@ -7430,6 +7430,7 @@ export interface components {
         };
         CoordinatorAgentDigestStatus: {
             agent_type: string;
+            context_source?: string;
             context_usage: number;
             idle_for?: string;
             pane_id: string;
@@ -7441,6 +7442,7 @@ export interface components {
             agent_mail_name?: string;
             agent_type: string;
             assignments: number;
+            context_source?: string;
             context_usage: number;
             current_task?: string;
             healthy: boolean;
@@ -11140,12 +11142,14 @@ export interface components {
             requests_used?: number;
             reset_at?: string;
             reset_description?: string;
+            scoped_windows?: components["schemas"]["WindowDetail"][];
             status: string;
             /** Format: int64 */
             tokens_limit?: number;
             /** Format: int64 */
             tokens_used?: number;
             usage_percent: number;
+            window_label?: string;
             window_minutes?: number;
         };
         ProviderRateLimitStatus: {
@@ -14861,6 +14865,16 @@ export interface components {
         WebhookOutboxMutationRequest: {
             project_dir?: string;
             revision: string;
+        };
+        WindowDetail: {
+            active?: boolean;
+            kind?: string;
+            label: string;
+            reset_at?: string;
+            reset_description?: string;
+            severity?: string;
+            used_percent: number;
+            window_minutes?: number;
         };
         WindowState: {
             active?: boolean;

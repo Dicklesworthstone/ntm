@@ -30231,6 +30231,9 @@
           "agent_type": {
             "type": "string"
           },
+          "context_source": {
+            "type": "string"
+          },
           "context_usage": {
             "type": "number"
           },
@@ -30269,6 +30272,9 @@
           },
           "assignments": {
             "type": "integer"
+          },
+          "context_source": {
+            "type": "string"
           },
           "context_usage": {
             "type": "number"
@@ -42182,6 +42188,12 @@
           "reset_description": {
             "type": "string"
           },
+          "scoped_windows": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WindowDetail"
+            }
+          },
           "status": {
             "type": "string"
           },
@@ -42195,6 +42207,9 @@
           },
           "usage_percent": {
             "type": "number"
+          },
+          "window_label": {
+            "type": "string"
           },
           "window_minutes": {
             "type": "integer"
@@ -53727,6 +53742,39 @@
         },
         "required": [
           "revision"
+        ]
+      },
+      "WindowDetail": {
+        "type": "object",
+        "properties": {
+          "active": {
+            "type": "boolean"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "reset_at": {
+            "type": "string"
+          },
+          "reset_description": {
+            "type": "string"
+          },
+          "severity": {
+            "type": "string"
+          },
+          "used_percent": {
+            "type": "number"
+          },
+          "window_minutes": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "label",
+          "used_percent"
         ]
       },
       "WindowState": {

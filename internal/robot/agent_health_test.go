@@ -624,6 +624,69 @@ func TestConvertProviderUsage(t *testing.T) {
 	}
 }
 
+// bd-b4p46: agent health's provider_usage showed only primary_window, so a
+// score read from the weekly window (the binding one) had no visible basis,
+// and a spent model allowance appeared nowhere. primary_window stays as it
+// was; binding_window names the window the score reads, and scoped_windows
+// lists the model-scoped ones by model. The payload is caut's
+// exhausted_fable_json shape: session 10%, weekly 92%, Fable spent.
+func TestConvertProviderUsageNamesTheBindingAndScopedWindows(t *testing.T) {
+	payload := cautPayload(t, `{"provider":"claude","source":"oauth","usage":{"primary":{"usedPercent":10.0,"windowMinutes":300,"resetsAt":"2030-01-01T05:00:00Z","resetDescription":"in 5h"},"secondary":{"usedPercent":92.0,"windowMinutes":10080,"resetsAt":"2030-01-04T00:00:00Z","resetDescription":"in 3 days"},"scoped":[{"label":"Fable","kind":"weekly_scoped","severity":"critical","isActive":true,"window":{"usedPercent":100.0,"windowMinutes":10080,"resetsAt":"2030-01-04T19:59:59Z","resetDescription":"in 3 days"}}],"updatedAt":"2030-01-01T00:00:00Z"}}`)
+
+	raw, err := json.Marshal(convertProviderUsage(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	type window struct {
+		Label            string   `json:"label"`
+		Kind             string   `json:"kind"`
+		Severity         string   `json:"severity"`
+		Active           bool     `json:"active"`
+		UsedPercent      *float64 `json:"used_percent"`
+		WindowMinutes    *int     `json:"window_minutes"`
+		ResetsAt         string   `json:"resets_at"`
+		ResetDescription string   `json:"reset_description"`
+	}
+	var served struct {
+		PrimaryWindow *window  `json:"primary_window"`
+		BindingWindow *window  `json:"binding_window"`
+		ScopedWindows []window `json:"scoped_windows"`
+	}
+	if err := json.Unmarshal(raw, &served); err != nil {
+		t.Fatal(err)
+	}
+	pct := func(w *window) float64 {
+		if w == nil || w.UsedPercent == nil {
+			return -1
+		}
+		return *w.UsedPercent
+	}
+	minutes := func(w *window) int {
+		if w == nil || w.WindowMinutes == nil {
+			return -1
+		}
+		return *w.WindowMinutes
+	}
+
+	if p := served.PrimaryWindow; pct(p) != 10 || minutes(p) != 300 || p.ResetDescription != "in 5h" || p.Label != "" {
+		t.Fatalf("primary_window = %s, want the session window unchanged", raw)
+	}
+	if b := served.BindingWindow; b == nil || b.Label != "Weekly" || pct(b) != 92 || minutes(b) != 10080 ||
+		b.ResetsAt != "2030-01-04T00:00:00Z" || b.ResetDescription != "in 3 days" {
+		t.Fatalf("binding_window = %s, want the Weekly window at 92%% with its reset", raw)
+	}
+	if score := CalculateHealthScore(&PaneWorkStatus{AgentType: "claude", IsWorking: true, Confidence: 0.9}, payload); score != 85 {
+		t.Fatalf("CalculateHealthScore = %d, want 85: the score reads the 92%% binding window it names", score)
+	}
+	if len(served.ScopedWindows) != 1 {
+		t.Fatalf("scoped_windows = %s, want the Fable allowance", raw)
+	}
+	if f := served.ScopedWindows[0]; f.Label != "Fable" || f.Kind != "weekly_scoped" || f.Severity != "critical" || !f.Active ||
+		pct(&f) != 100 || minutes(&f) != 10080 || f.ResetsAt != "2030-01-04T19:59:59Z" {
+		t.Fatalf("scoped window = %+v, want caut's spent Fable allowance", f)
+	}
+}
+
 func TestUpdateProviderSummary(t *testing.T) {
 	summary := make(map[string]ProviderStats)
 

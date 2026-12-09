@@ -383,6 +383,27 @@ func TestUsageCache_ReturnsCopies(t *testing.T) {
 	}
 }
 
+// Provider details carry a scoped-window list; neither the caller that
+// stored it nor a reader shares it with the cache.
+func TestUsageCache_ProviderDetailWindowsAreCopies(t *testing.T) {
+	cache := NewUsageCache()
+	details := []ProviderDetail{{Provider: "claude", WindowLabel: "Weekly", ScopedWindows: []WindowDetail{{Label: "Opus", UsedPercent: 100}}}}
+	cache.UpdateProviderDetails(details)
+	details[0].ScopedWindows[0].Label = "changed by the writer"
+
+	read := cache.GetProviderDetails()
+	if got := read[0].ScopedWindows[0].Label; got != "Opus" {
+		t.Fatalf("cached scoped window label = %q after the writer changed its slice, want Opus", got)
+	}
+	read[0].ScopedWindows[0].Label = "changed by a reader"
+	if got := cache.Snapshot().ProviderDetails[0].ScopedWindows[0].Label; got != "Opus" {
+		t.Fatalf("snapshot scoped window label = %q after a reader changed its copy, want Opus", got)
+	}
+	if got := cache.GetProviderDetails()[0].ScopedWindows[0].Label; got != "Opus" {
+		t.Fatalf("scoped window label = %q after a reader changed its copy, want Opus", got)
+	}
+}
+
 func (c *UsageCache) GetLastUpdated() time.Time {
 	c.mu.RLock()
 	defer c.mu.RUnlock()

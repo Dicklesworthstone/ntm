@@ -69,19 +69,52 @@ type LocalStateInfo struct {
 
 // ProviderUsageInfo contains the caut provider usage data.
 type ProviderUsageInfo struct {
-	Provider      string              `json:"provider"`
-	Account       string              `json:"account,omitempty"`
-	Source        string              `json:"source,omitempty"`
-	PrimaryWindow *RateWindowInfo     `json:"primary_window,omitempty"`
+	Provider string `json:"provider"`
+	Account  string `json:"account,omitempty"`
+	Source   string `json:"source,omitempty"`
+	// PrimaryWindow is caut's primary slot, whatever binds the account.
+	PrimaryWindow *RateWindowInfo `json:"primary_window,omitempty"`
+	// BindingWindow is the window the health score and its quota issues
+	// read (caut.ProviderPayload.QuotaWindow): the most-used account-wide
+	// window, named as caut names it ("Weekly", "Session", gemini's "Pro").
+	BindingWindow *RateWindowInfo `json:"binding_window,omitempty"`
+	// ScopedWindows are the provider's model-scoped windows, each named by
+	// its model ("Opus", "gemini-2.5-flash-lite"). They bind one model, not
+	// the account, and do not enter the score.
+	ScopedWindows []RateWindowInfo    `json:"scoped_windows,omitempty"`
 	Status        *ProviderStatusInfo `json:"status,omitempty"`
 }
 
 // RateWindowInfo contains rate window details from caut.
 type RateWindowInfo struct {
+	// Label is caut's name for the window (binding and scoped windows only).
+	Label            string   `json:"label,omitempty"`
+	Kind             string   `json:"kind,omitempty"`
+	Severity         string   `json:"severity,omitempty"`
+	Active           bool     `json:"active,omitempty"`
 	UsedPercent      *float64 `json:"used_percent,omitempty"`
 	WindowMinutes    *int     `json:"window_minutes,omitempty"`
 	ResetsAt         string   `json:"resets_at,omitempty"`
 	ResetDescription string   `json:"reset_description,omitempty"`
+}
+
+// namedRateWindowInfo reports one of caut's named windows.
+func namedRateWindowInfo(window caut.NamedWindow) RateWindowInfo {
+	info := RateWindowInfo{
+		Label:         window.Label,
+		Kind:          window.Kind,
+		Severity:      window.Severity,
+		Active:        window.IsActive,
+		UsedPercent:   window.Window.UsedPercent,
+		WindowMinutes: window.Window.WindowMinutes,
+	}
+	if window.Window.ResetsAt != nil {
+		info.ResetsAt = window.Window.ResetsAt.Format(time.RFC3339)
+	}
+	if window.Window.ResetDescription != nil {
+		info.ResetDescription = *window.Window.ResetDescription
+	}
+	return info
 }
 
 // ProviderStatusInfo contains provider operational status.
@@ -549,6 +582,13 @@ func convertProviderUsage(payload *caut.ProviderPayload) *ProviderUsageInfo {
 		if window.ResetsAt != nil {
 			info.PrimaryWindow.ResetsAt = window.ResetsAt.Format(time.RFC3339)
 		}
+	}
+	if binding := payload.BindingWindow(); binding != nil {
+		window := namedRateWindowInfo(*binding)
+		info.BindingWindow = &window
+	}
+	for _, scoped := range payload.ScopedWindows() {
+		info.ScopedWindows = append(info.ScopedWindows, namedRateWindowInfo(scoped))
 	}
 
 	// Convert status

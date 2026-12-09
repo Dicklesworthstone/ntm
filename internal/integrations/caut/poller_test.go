@@ -2,6 +2,7 @@ package caut
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -155,6 +156,103 @@ esac`)
 	}
 	if d := details["cursor"]; d.RateLimited || d.WindowMinutes != 43200 || d.ResetAt != "2026-12-01T00:00:00Z" {
 		t.Fatalf("cursor detail = %+v, want the plan total's window, not rate limited by its API slice", d)
+	}
+}
+
+// bd-b4p46: the model-scoped windows QuotaWindow no longer reads as the
+// account's limit were reported nowhere, so a spent Fable or Opus allowance,
+// or a spent gemini bucket, was invisible. Each provider's detail names its
+// binding window and lists its scoped windows with caut's labels, and those
+// windows never raise the reading. The payloads are caut's: claude's
+// exhausted_fable_json fixture, tests/fixtures/gemini/quota.json, and the
+// codex weekly-only shape live caut prints. Read through the JSON the
+// details are served as.
+func TestRefreshIfStaleNamesBindingAndModelScopedWindows(t *testing.T) {
+	installFakeCaut(t, `case "$*" in
+  *"--provider claude"*) echo '{"schemaVersion":"caut.v1","generatedAt":"2030-01-01T00:00:00Z","command":"usage","data":[{"provider":"claude","source":"oauth","usage":{"primary":{"usedPercent":0.0,"windowMinutes":300,"resetsAt":"2030-01-01T05:00:00Z","resetDescription":"in 5h"},"secondary":{"usedPercent":56.0,"windowMinutes":10080,"resetsAt":"2030-01-04T00:00:00Z","resetDescription":"in 3 days"},"scoped":[{"label":"Fable","kind":"weekly_scoped","severity":"critical","isActive":true,"window":{"usedPercent":100.0,"windowMinutes":10080,"resetsAt":"2030-01-04T19:59:59Z","resetDescription":"in 3 days"}}],"updatedAt":"2030-01-01T00:00:00Z"}}],"errors":[]}' ;;
+  *"--provider gemini"*) echo '{"schemaVersion":"caut.v1","generatedAt":"2030-01-01T00:00:00Z","command":"usage","data":[{"provider":"gemini","source":"oauth","usage":{"primary":{"usedPercent":75.0,"resetsAt":"2030-01-02T04:04:05Z"},"secondary":{"usedPercent":0.0,"resetsAt":"2030-01-02T03:04:05Z"},"tertiary":{"usedPercent":100.0,"resetsAt":"2030-01-02T03:04:05Z"},"scoped":[{"label":"gemini-2.5-flash","kind":"REQUESTS","isActive":false,"window":{"usedPercent":0.0,"resetsAt":"2030-01-02T03:04:05Z"}},{"label":"gemini-2.5-flash-lite","kind":"REQUESTS","isActive":false,"window":{"usedPercent":100.0,"resetsAt":"2030-01-02T03:04:05Z"}},{"label":"gemini-2.5-pro","kind":"INPUT_TOKENS","isActive":false,"window":{"usedPercent":75.0,"resetsAt":"2030-01-02T04:04:05Z"}},{"label":"gemini-2.5-pro","kind":"REQUESTS","isActive":false,"window":{"usedPercent":25.0,"resetsAt":"2030-01-02T03:04:05Z"}},{"label":"gemini-future-model","kind":"REQUESTS","isActive":false,"window":{"usedPercent":50.0}}],"updatedAt":"2030-01-01T00:00:00Z"}}],"errors":[]}' ;;
+  *"--provider codex"*) echo '{"schemaVersion":"caut.v1","generatedAt":"2026-12-08T08:19:40Z","command":"usage","data":[{"provider":"codex","source":"oauth","usage":{"ordinaryUsageAllowed":true,"secondary":{"usedPercent":98.0,"windowMinutes":10080,"resetsAt":"2026-12-14T20:55:36Z"},"updatedAt":"2026-12-08T08:19:40Z"}}],"errors":[]}' ;;
+  *) echo '{"schemaVersion":"caut.v1","generatedAt":"2030-01-01T00:00:00Z","command":"usage","data":[],"errors":["not configured"]}' ;;
+esac`)
+	poller := NewUsagePoller()
+	poller.RefreshIfStale(context.Background(), time.Minute)
+
+	used := map[string]float64{}
+	if status := poller.GetCache().GetStatus(); status != nil {
+		for _, p := range status.Providers {
+			used[p.Name] = p.QuotaUsed
+		}
+	}
+	if used["claude"] != 56 || used["gemini"] != 75 || used["codex"] != 98 {
+		t.Fatalf("readings = %v, want claude 56, gemini 75, codex 98: a scoped window never raises one", used)
+	}
+
+	raw, err := json.Marshal(poller.GetCache().GetProviderDetails())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var served []struct {
+		Provider      string `json:"provider"`
+		WindowLabel   string `json:"window_label"`
+		RateLimited   bool   `json:"rate_limited"`
+		ScopedWindows []struct {
+			Label         string   `json:"label"`
+			Kind          string   `json:"kind"`
+			Severity      string   `json:"severity"`
+			Active        bool     `json:"active"`
+			UsedPercent   *float64 `json:"used_percent"`
+			WindowMinutes int      `json:"window_minutes"`
+			ResetAt       string   `json:"reset_at"`
+		} `json:"scoped_windows"`
+	}
+	if err := json.Unmarshal(raw, &served); err != nil {
+		t.Fatal(err)
+	}
+	details := map[string]int{}
+	for i, d := range served {
+		details[d.Provider] = i
+	}
+	if len(served) != 3 {
+		t.Fatalf("details = %s, want claude, codex and gemini", raw)
+	}
+
+	claude := served[details["claude"]]
+	if claude.WindowLabel != "Weekly" || claude.RateLimited || len(claude.ScopedWindows) != 1 {
+		t.Fatalf("claude detail = %s, want the Weekly window, not rate limited, and its one scoped window", raw)
+	}
+	if fable := claude.ScopedWindows[0]; fable.Label != "Fable" || fable.Kind != "weekly_scoped" || fable.Severity != "critical" ||
+		!fable.Active || fable.UsedPercent == nil || *fable.UsedPercent != 100 || fable.WindowMinutes != 10080 ||
+		fable.ResetAt != "2030-01-04T19:59:59Z" {
+		t.Fatalf("claude scoped window = %+v, want caut's spent Fable allowance", fable)
+	}
+
+	gemini := served[details["gemini"]]
+	if gemini.WindowLabel != "Pro" || gemini.RateLimited {
+		t.Fatalf("gemini detail = %s, want the Pro window, not rate limited", raw)
+	}
+	wantGemini := []struct {
+		label, kind string
+		pct         float64
+	}{
+		{"gemini-2.5-flash", "REQUESTS", 0},
+		{"gemini-2.5-flash-lite", "REQUESTS", 100},
+		{"gemini-2.5-pro", "INPUT_TOKENS", 75},
+		{"gemini-2.5-pro", "REQUESTS", 25},
+		{"gemini-future-model", "REQUESTS", 50},
+	}
+	if len(gemini.ScopedWindows) != len(wantGemini) {
+		t.Fatalf("gemini scoped windows = %+v, want caut's %d buckets", gemini.ScopedWindows, len(wantGemini))
+	}
+	for i, want := range wantGemini {
+		got := gemini.ScopedWindows[i]
+		if got.Label != want.label || got.Kind != want.kind || got.UsedPercent == nil || *got.UsedPercent != want.pct {
+			t.Fatalf("gemini scoped window %d = %+v, want %+v", i, got, want)
+		}
+	}
+
+	codex := served[details["codex"]]
+	if codex.WindowLabel != "Weekly" || !codex.RateLimited || len(codex.ScopedWindows) != 0 {
+		t.Fatalf("codex detail = %s, want the Weekly window at 98%% rate limited and no scoped windows", raw)
 	}
 }
 

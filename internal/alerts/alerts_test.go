@@ -116,8 +116,9 @@ func TestTrackerBasic(t *testing.T) {
 		t.Errorf("expected 2 active alerts, got %d", len(active))
 	}
 
-	// Check summary
-	summary := tracker.Summary()
+	// Check summary, aggregated the way alert reads report it (View.Summary)
+	trackedActive, trackedResolved := tracker.GetAll()
+	summary := View{Active: trackedActive, Resolved: trackedResolved}.Summary()
 	if summary.TotalActive != 2 {
 		t.Errorf("expected TotalActive=2, got %d", summary.TotalActive)
 	}
