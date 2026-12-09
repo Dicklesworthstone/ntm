@@ -57,11 +57,17 @@ type AgentOAuthHealth struct {
 	OAuthStatus       OAuthStatus     `json:"oauth_status"`
 	OAuthError        string          `json:"oauth_error,omitempty"`
 	RateLimitStatus   RateLimitStatus `json:"rate_limit_status"`
-	RateLimitCount    int             `json:"rate_limit_count"`     // current refusal or recorded total
-	CooldownRemaining int             `json:"cooldown_remaining"`   // seconds
+	RateLimitCount    int             `json:"rate_limit_count"`     // provider limits recorded in the last 5 minutes, at least 1 while this pane shows a refusal
+	CooldownRemaining int             `json:"cooldown_remaining"`   // seconds, from the refusal this pane shows
 	ResetHint         string          `json:"reset_hint,omitempty"` // provider text from the current refusal
 	LastActivitySec   int             `json:"last_activity_sec"`
 	ErrorCount        int             `json:"error_count"` // errors in last 5 minutes
+
+	// RecordedCooldownRemaining is the seconds left on the cooldown the session
+	// monitor recorded for this pane's provider in the project. It is
+	// provider-wide, outlives the refusal that set it, and does not by itself
+	// make this pane rate-limited.
+	RecordedCooldownRemaining int `json:"recorded_cooldown_remaining"`
 }
 
 // OAuthHealthOutput is the response format for --robot-health-oauth=SESSION.
@@ -87,6 +93,10 @@ type OAuthProviderPool struct {
 	AllRateLimited        bool   `json:"all_rate_limited"`
 	HealthyPanesRemaining int    `json:"healthy_panes_remaining"`
 	Recommendation        string `json:"recommendation"`
+	// RecordedCooldownRemaining is the longest recorded provider cooldown
+	// among the pool's panes (see AgentOAuthHealth). Spawn pacing waits it
+	// out; the counts and recommendation above come from the panes alone.
+	RecordedCooldownRemaining int `json:"recorded_cooldown_remaining"`
 }
 
 // OAuthHealthSummary contains aggregate OAuth/rate limit status.
@@ -201,6 +211,7 @@ func summarizeOAuthProviderPools(agents []AgentOAuthHealth) map[string]OAuthProv
 			pool.Panes = []int{}
 		}
 		pool.Panes = append(pool.Panes, agentHealth.Pane)
+		pool.RecordedCooldownRemaining = max(pool.RecordedCooldownRemaining, agentHealth.RecordedCooldownRemaining)
 		if agentHealth.RateLimitStatus == RateLimitLimited {
 			pool.RateLimitedCount++
 		}
@@ -290,14 +301,16 @@ func getAgentOAuthHealth(pane tmux.Pane, agentType string, recorded *ratelimit.R
 	}
 	health.observeVisibleRateLimit(visibleOutput, pane.Width)
 
-	// A recorded cooldown outlives the banner that caused it. The tracker is
-	// keyed by provider, not pane or account: a cooldown recorded from any
-	// pane of this provider in the project is reported on each of them.
+	// A recorded cooldown outlives the banner that caused it, and the tracker
+	// is keyed by provider, not pane or account: a cooldown recorded from any
+	// pane of this provider in the project is no evidence that this pane is
+	// refused now, and a pane's recovery does not end it (spawn pacing keeps
+	// waiting it out). Report it beside the pane's status, never as it, so
+	// one refused pane cannot mark its healthy siblings limited.
 	if recorded != nil {
 		provider := ratelimit.NormalizeProvider(agentType)
 		if remaining := recorded.CooldownRemaining(provider); remaining > 0 {
-			health.CooldownRemaining = max(health.CooldownRemaining, int(math.Ceil(remaining.Seconds())))
-			health.RateLimitStatus = RateLimitLimited
+			health.RecordedCooldownRemaining = int(math.Ceil(remaining.Seconds()))
 		}
 		since := time.Now().Add(-RateLimitWarningWindow)
 		recent := 0
@@ -426,6 +439,9 @@ func FormatOAuthHealthDisplay(output *OAuthHealthOutput) string {
 			ag.AgentType, ag.Pane, oauthIcon, rateLabel, lastAgo)
 		if ag.RateLimitStatus == RateLimitWarning || ag.RateLimitStatus == RateLimitLimited {
 			line += fmt.Sprintf(" (rate-limit count: %d)", ag.RateLimitCount)
+		}
+		if ag.RecordedCooldownRemaining > 0 {
+			line += fmt.Sprintf(" (recorded provider cooldown: %ds)", ag.RecordedCooldownRemaining)
 		}
 		b.WriteString(line)
 		b.WriteByte('\n')

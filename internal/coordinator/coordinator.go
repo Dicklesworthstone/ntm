@@ -929,8 +929,11 @@ func (c *SessionCoordinator) observePaneCurrentTasks() map[string]string {
 
 // observeAgentReservations returns the active file reservations in the project,
 // grouped by the Agent Mail identity holding them. It returns nil when Agent
-// Mail is not configured or cannot be read, so an unknown inventory is never
-// reported as an empty one.
+// Mail is not configured or cannot be read, and an empty map when it was read
+// and holds none. Observe does not carry that distinction onto agent records:
+// an agent's Reservations is nil, and omitted from JSON, both when its holder
+// has none and when the inventory could not be read, so the overlap penalty
+// scores an unread inventory as no reservations.
 func (c *SessionCoordinator) observeAgentReservations(ctx context.Context) map[string][]string {
 	if c.reservationClient == nil {
 		return nil

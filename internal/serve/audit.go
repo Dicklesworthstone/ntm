@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -165,7 +166,9 @@ func NewAuditStore(cfg AuditStoreConfig) (*AuditStore, error) {
 
 	// Initialize SQLite database
 	if cfg.DBPath != "" {
-		db, err := sql.Open(sqliteutil.DriverName, sqliteutil.FileDSN(
+		// Every transaction here writes (schema, repair), so each takes the
+		// write lock when it begins; see backfillApprovalDecisions.
+		db, err := sql.Open(sqliteutil.DriverName, sqliteutil.ImmediateTransactionFileDSN(
 			cfg.DBPath,
 			"journal_mode(WAL)",
 			"synchronous(NORMAL)",
@@ -222,8 +225,21 @@ func NewAuditStore(cfg AuditStoreConfig) (*AuditStore, error) {
 	return store, nil
 }
 
-// initSchema creates the audit table if it doesn't exist.
+// initSchema creates the audit table if it doesn't exist, then repairs rows
+// older binaries wrote (backfillApprovalDecisions).
 func (s *AuditStore) initSchema() error {
+	if err := s.createSchema(); err != nil {
+		return err
+	}
+	// The repair is idempotent and retried on the next open, so a busy
+	// database must not keep the audit trail from recording new requests.
+	if err := s.backfillApprovalDecisions(); err != nil {
+		log.Printf("audit: approval decision backfill deferred: %v", err)
+	}
+	return nil
+}
+
+func (s *AuditStore) createSchema() error {
 	// Fast path on restarts: skip write-lock DDL only when the table and all 7
 	// expected indexes already exist.
 	var existing int
@@ -271,6 +287,111 @@ func (s *AuditStore) initSchema() error {
 	if _, err := tx.Exec(schema); err != nil {
 		_ = tx.Rollback()
 		return err
+	}
+	return tx.Commit()
+}
+
+// auditDataVersion is the audit database's PRAGMA user_version once every data
+// repair below has run. Binaries before it never set user_version (0).
+//
+//	1: approve/deny rows carry their approval id and decision action.
+const auditDataVersion = 1
+
+// approvalDecisionActions maps the last segment of POST
+// /api/v1/approvals/{id}/<decision> to the action it records.
+var approvalDecisionActions = map[string]AuditAction{
+	"approve": AuditActionApprove,
+	"deny":    AuditActionDeny,
+}
+
+// approvalDecisionSQL reads approve and deny decisions back from the request
+// an audit row recorded. From v1.29.0 (670f6380 removed SetAuditApproval)
+// until bd-9uqso and bd-vl313, POST /api/v1/approvals/{id}/approve|deny was
+// stored with an empty approval_id and the POST default action "create", and
+// the 90-day retention keeps those rows. Every reader (Query, so also
+// QueryAuditDBFile behind `ntm audit http`) filters and reports a row's
+// approval id and action through these expressions, so it finds those
+// decisions whether or not backfillApprovalDecisions has repaired the
+// database, and whichever binary wrote the row.
+//
+// A row is a decision when it is a POST to /api/v1/approvals/{id}/<decision>,
+// <decision> a key of approvalDecisionActions, whose {id} is not empty and
+// has no "/" and no leading or trailing ASCII whitespace.
+var approvalDecisionSQL = newApprovalDecisionSQL()
+
+type approvalDecisionExprs struct {
+	// pathID is the {id} of a decision row, NULL for any other row.
+	pathID string
+	// approvalID is the stored approval id, or pathID when none is stored.
+	approvalID string
+	// action is the stored action, or the decision a decision row names
+	// when the stored action is the POST default.
+	action string
+}
+
+func newApprovalDecisionSQL() approvalDecisionExprs {
+	const prefix = "/api/v1/approvals/"
+	decisions := make([]string, 0, len(approvalDecisionActions))
+	for decision := range approvalDecisionActions {
+		decisions = append(decisions, decision)
+	}
+	sort.Strings(decisions)
+	var ids, actions []string
+	for _, decision := range decisions {
+		suffix := "/" + decision
+		idLen := fmt.Sprintf("(length(path) - %d)", len(prefix)+len(suffix))
+		id := fmt.Sprintf("substr(path, %d, %s)", len(prefix)+1, idLen)
+		when := fmt.Sprintf("WHEN substr(path, -%d) = '%s' AND %s > 0 AND instr(%s, '/') = 0 AND trim(%s, ' ' || char(9, 10, 11, 12, 13)) = %s",
+			len(suffix), suffix, idLen, id, id, id)
+		ids = append(ids, when+" THEN "+id)
+		actions = append(actions, when+" THEN '"+string(approvalDecisionActions[decision])+"'")
+	}
+	decisionRow := fmt.Sprintf("method = 'POST' AND substr(path, 1, %d) = '%s'", len(prefix), prefix)
+	pathID := "(CASE WHEN " + decisionRow + " THEN CASE " + strings.Join(ids, " ") + " END END)"
+	pathAction := "(CASE WHEN " + decisionRow + " THEN CASE " + strings.Join(actions, " ") + " END END)"
+	return approvalDecisionExprs{
+		pathID:     pathID,
+		approvalID: "(CASE WHEN COALESCE(approval_id, '') = '' THEN COALESCE(" + pathID + ", approval_id) ELSE approval_id END)",
+		action:     "(CASE WHEN action = '" + string(AuditActionCreate) + "' THEN COALESCE(" + pathAction + ", action) ELSE action END)",
+	}
+}
+
+// backfillApprovalDecisions stores the approval id and action that
+// approvalDecisionSQL reads back for rows older binaries wrote, so the
+// database itself (an export, an older reader) carries them too. It runs once
+// per database and is idempotent: an approval id already present and an
+// action other than the POST default are never overwritten. The audit DSN
+// begins every transaction IMMEDIATE, so a concurrent writer makes it wait
+// out busy_timeout instead of failing the read-to-write upgrade at once.
+func (s *AuditStore) backfillApprovalDecisions() error {
+	var version int
+	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		return fmt.Errorf("read audit data version: %w", err)
+	}
+	if version >= auditDataVersion {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("begin approval decision repair: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// Another process may have finished the repair while this one waited.
+	if err := tx.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		return fmt.Errorf("read audit data version: %w", err)
+	}
+	if version >= auditDataVersion {
+		return nil
+	}
+	expr := approvalDecisionSQL
+	repair := `UPDATE audit_records SET approval_id = ` + expr.approvalID + `, action = ` + expr.action + `
+		WHERE ` + expr.pathID + ` IS NOT NULL AND (COALESCE(approval_id, '') = '' OR action = ?)`
+	if _, err := tx.Exec(repair, string(AuditActionCreate)); err != nil {
+		return fmt.Errorf("repair approval decisions: %w", err)
+	}
+	if _, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, auditDataVersion)); err != nil {
+		return fmt.Errorf("record audit data version: %w", err)
 	}
 	return tx.Commit()
 }
@@ -416,9 +537,14 @@ func (s *AuditStore) Query(ctx context.Context, filter AuditFilter) ([]AuditReco
 		clauses = append(clauses, "user_id = ?")
 		args = append(args, filter.UserID)
 	}
+	// Approval id and action are matched as approvalDecisionSQL reads them
+	// back, so decisions older binaries stored without them are found.
+	decision := approvalDecisionSQL
 	if filter.Action != "" {
-		clauses = append(clauses, "action = ?")
-		args = append(args, string(filter.Action))
+		// The read-back action is the stored one or replaces the POST
+		// default; the IN keeps idx_audit_action usable.
+		clauses = append(clauses, "action IN (?, ?) AND "+decision.action+" = ?")
+		args = append(args, string(filter.Action), string(AuditActionCreate), string(filter.Action))
 	}
 	if filter.Resource != "" {
 		clauses = append(clauses, "resource = ?")
@@ -433,7 +559,7 @@ func (s *AuditStore) Query(ctx context.Context, filter AuditFilter) ([]AuditReco
 		args = append(args, filter.RequestID)
 	}
 	if filter.ApprovalID != "" {
-		clauses = append(clauses, "approval_id = ?")
+		clauses = append(clauses, decision.approvalID+" = ?")
 		args = append(args, filter.ApprovalID)
 	}
 	if !filter.Since.IsZero() {
@@ -464,9 +590,9 @@ func (s *AuditStore) Query(ctx context.Context, filter AuditFilter) ([]AuditReco
 
 	selectQuery := `
 		SELECT
-			id, timestamp, request_id, user_id, role, action, resource, resource_id,
+			id, timestamp, request_id, user_id, role, ` + decision.action + `, resource, resource_id,
 			method, path, status_code, duration_ms, session_id, pane_id, agent_id,
-			details, remote_addr, user_agent, approval_id
+			details, remote_addr, user_agent, ` + decision.approvalID + `
 		FROM audit_records` + whereSQL + `
 		ORDER BY datetime(timestamp) DESC, id DESC
 		LIMIT ? OFFSET ?`
@@ -1084,11 +1210,10 @@ func enrichAuditFromRoute(ac *AuditContext, r *http.Request) {
 	// and `ntm audit http --action` never found one (bd-vl313). Keyed on the
 	// matched route like the approval id, so refused attempts carry it too.
 	if ac.Action == "" {
-		switch rctx.RoutePattern() {
-		case "/api/v1/approvals/{id}/approve":
-			ac.Action = AuditActionApprove
-		case "/api/v1/approvals/{id}/deny":
-			ac.Action = AuditActionDeny
+		if decision, ok := strings.CutPrefix(rctx.RoutePattern(), "/api/v1/approvals/{id}/"); ok {
+			if action, known := approvalDecisionActions[decision]; known {
+				ac.Action = action
+			}
 		}
 	}
 }

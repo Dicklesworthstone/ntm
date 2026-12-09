@@ -114,7 +114,7 @@ type RequestParams struct {
 	CorrelationID       string        // Optional correlation ID for tracing
 	RequiresSLB         bool          // Whether two-person rule applies
 	ExpiresIn           time.Duration // Override default expiry (0 = use default)
-	ProjectDir          string        // SLB project directory (empty = current working directory)
+	ProjectDir          string        // SLB project directory (empty = current working directory; any spelling, see slbRequestDir)
 }
 
 type actorProvenanceContextKey struct{}
@@ -330,25 +330,10 @@ func (e *Engine) enqueueSLBRequest(ctx context.Context, params RequestParams) (*
 	if session.ID == "" {
 		return nil, nil
 	}
-	projectDir := params.ProjectDir
-	if projectDir == "" {
-		var err error
-		projectDir, err = os.Getwd()
-		if err != nil {
-			return nil, fmt.Errorf("resolve SLB working directory: %w", err)
-		}
-	}
-	runDir, err := filepath.Abs(projectDir)
+	runDir, identity, err := slbRequestDir(params.ProjectDir)
 	if err != nil {
-		return nil, fmt.Errorf("resolve SLB project: %w", err)
+		return nil, err
 	}
-	identity, err := filepath.EvalSymlinks(runDir)
-	if err != nil {
-		return nil, fmt.Errorf("resolve SLB project identity: %w", err)
-	}
-	// slb admits a requester session only from the project path spelling the
-	// session was started under, which is the agent shell's logical $PWD (a
-	// symlinked /dp/ntm, or macOS /tmp and /var), not the resolved directory.
 	// Request from the caller's own spelling; link the resolved directory, which
 	// Check re-verifies and from which `slb status` finds the request.
 	adapter.ProjectDir = runDir
@@ -368,6 +353,44 @@ func (e *Engine) enqueueSLBRequest(ctx context.Context, params RequestParams) (*
 		return nil, errors.New("SLB returned no exact request ID; native approval retained without automatic resubmission")
 	}
 	return &state.ApprovalSLBLink{RequestID: requestID, ProjectDir: identity}, nil
+}
+
+// slbRequestDir returns the directory `slb request` runs from and the resolved
+// project identity the link records. slb admits a requester session only from
+// the project path spelling the session was started under, which is the agent
+// shell's logical $PWD (a symlinked /dp/ntm, or macOS /tmp and /var), not the
+// resolved directory. Force-release passes the canonical (resolved) project
+// key, so when the caller's working directory lies in that project the request
+// runs from the caller's spelling of the project root, found the way slb finds
+// it: the nearest lexical ancestor of $PWD that resolves to the project. A
+// caller outside the project runs from projectDir as given.
+func slbRequestDir(projectDir string) (runDir, identity string, err error) {
+	cwd, cwdErr := os.Getwd()
+	if projectDir == "" {
+		if cwdErr != nil {
+			return "", "", fmt.Errorf("resolve SLB working directory: %w", cwdErr)
+		}
+		projectDir = cwd
+	}
+	runDir, err = filepath.Abs(projectDir)
+	if err != nil {
+		return "", "", fmt.Errorf("resolve SLB project: %w", err)
+	}
+	identity, err = filepath.EvalSymlinks(runDir)
+	if err != nil {
+		return "", "", fmt.Errorf("resolve SLB project identity: %w", err)
+	}
+	if cwdErr != nil {
+		return runDir, identity, nil
+	}
+	for candidate := filepath.Clean(cwd); ; candidate = filepath.Dir(candidate) {
+		if resolved, err := filepath.EvalSymlinks(candidate); err == nil && resolved == identity {
+			return candidate, identity, nil
+		}
+		if filepath.Dir(candidate) == candidate {
+			return runDir, identity, nil
+		}
+	}
 }
 
 func buildSLBCommand(action, resource string) string {

@@ -102,10 +102,37 @@ func TestProjectPolicyRegisteredThroughSymlinkReachesPlanner(t *testing.T) {
 // the caller's spelling and project-bound commands resolve symlinks, so the
 // workspace gate has to be keyed by the resolved directory.
 //
+// The overlap is observed on the gate itself while the project-bound command
+// is known to be running, not by waiting a fixed time for the read to start:
+// on a loaded host a read that has not yet reached br would look serialized.
+//
 // No-Claim: green proves in-process serialization across spellings. It says
 // nothing about other processes, which br's own --lock-timeout governs.
 func TestWorkspaceGateSerializesSymlinkedAndResolvedSpellings(t *testing.T) {
-	_, alias := symlinkedBeadsProject(t)
+	real, alias := symlinkedBeadsProject(t)
+	// The directory a generic read keys its gate by: the caller's spelling.
+	readDir, err := normalizeTriageDir(alias)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if readDir == real {
+		t.Fatalf("normalizeTriageDir(%s) resolved the alias to %s; the test needs a read keyed by the symlinked spelling", alias, real)
+	}
+	for _, spelling := range []string{alias, readDir} {
+		if workspaceBDMutex(spelling) != workspaceBDMutex(real) {
+			t.Fatalf("workspace gate for %s is not the gate for %s", spelling, real)
+		}
+	}
+	// gateTaken reports, without blocking, whether some command holds gate.
+	gateTaken := func(gate *workspaceBDGate) bool {
+		select {
+		case <-gate.token:
+			gate.token <- struct{}{}
+			return false
+		default:
+			return true
+		}
+	}
 	work := t.TempDir()
 	logPath := filepath.Join(work, "br.log")
 	release := filepath.Join(work, "release")
@@ -145,6 +172,9 @@ func TestWorkspaceGateSerializesSymlinkedAndResolvedSpellings(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+	// The held command is inside br, so it owns its gate until release. The
+	// gate a read through the alias would wait on must be that taken gate.
+	readGateTaken := gateTaken(workspaceBDMutex(readDir))
 	wg.Add(1)
 	go func() { // ubs:ignore — the error is sent on errs and checked after wg.Wait
 		defer wg.Done()
@@ -152,8 +182,6 @@ func TestWorkspaceGateSerializesSymlinkedAndResolvedSpellings(t *testing.T) {
 		_, err := RunBdContext(ctx, alias, "show", "read", "--json")
 		errs <- err
 	}()
-	time.Sleep(500 * time.Millisecond)
-	overlapped := readLog()
 	if err := os.WriteFile(release, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -164,8 +192,8 @@ func TestWorkspaceGateSerializesSymlinkedAndResolvedSpellings(t *testing.T) {
 			t.Fatalf("br command failed: %v", err)
 		}
 	}
-	if strings.Join(overlapped, ",") != "start_held" {
-		t.Fatalf("a read via %s started while a project-bound command held the same workspace: %v", alias, overlapped)
+	if !readGateTaken {
+		t.Fatalf("a read via %s found its workspace gate free while a project-bound command held %s", alias, real)
 	}
 	if got := strings.Join(readLog(), ","); got != "start_held,end_held,start_read,end_read" {
 		t.Fatalf("br order = %s, want the read serialized after the held command", got)

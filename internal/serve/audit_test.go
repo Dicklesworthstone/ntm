@@ -2,6 +2,7 @@ package serve
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/Dicklesworthstone/ntm/internal/events"
+	"github.com/Dicklesworthstone/ntm/internal/sqliteutil"
 )
 
 func TestAuditStore_Record(t *testing.T) {
@@ -1309,5 +1311,334 @@ func TestAuditActionRecordedForApprovalDecisionsThroughRouter(t *testing.T) {
 		if got := byAction(tc.action); strings.Join(got, "\n") != strings.Join(tc.want, "\n") {
 			t.Fatalf("audit trail for action=%s:\n got %q\nwant %q", tc.action, got, tc.want)
 		}
+	}
+}
+
+// From v1.29.0 until bd-9uqso and bd-vl313, approve and deny requests were
+// recorded with no approval_id and the POST default action "create", and the
+// 90-day retention keeps those rows. Opening the store must repair them, once,
+// so the approval-id and action filters find every decision, without touching
+// rows that were not decisions or values a handler chose.
+//
+// No-Claim: green proves the repair on rows in the shape those versions wrote
+// (the table has not changed since it gained approval_id). It does not repair
+// the JSONL log, and a row an older binary writes after the repair ran stays
+// as written.
+func TestAuditStoreBackfillsApprovalDecisionsFromOlderVersions(t *testing.T) {
+	cfg := AuditStoreConfig{DBPath: filepath.Join(t.TempDir(), "audit.db"), Retention: 90 * 24 * time.Hour, CleanupInterval: time.Hour}
+	type want struct {
+		action     AuditAction
+		approvalID string
+	}
+	rows := []struct {
+		rec  AuditRecord
+		want want
+	}{
+		// v1.29.0 until bd-9uqso: no approval id, POST default action.
+		{AuditRecord{RequestID: "approve-old", Action: AuditActionCreate, Method: "POST", Path: "/api/v1/approvals/appr-1/approve", StatusCode: 200}, want{AuditActionApprove, "appr-1"}},
+		{AuditRecord{RequestID: "deny-old", Action: AuditActionCreate, Method: "POST", Path: "/api/v1/approvals/appr-2/deny", StatusCode: 200}, want{AuditActionDeny, "appr-2"}},
+		// bd-9uqso until bd-vl313: approval id from the route, action still create.
+		{AuditRecord{RequestID: "deny-refused", Action: AuditActionCreate, Method: "POST", Path: "/api/v1/approvals/appr-3/deny", StatusCode: 403, ApprovalID: "appr-3"}, want{AuditActionDeny, "appr-3"}},
+		// A handler-chosen action stays; only the missing approval id is filled.
+		{AuditRecord{RequestID: "handler-action", Action: AuditActionExecute, Method: "POST", Path: "/api/v1/approvals/appr-4/approve", StatusCode: 200}, want{AuditActionExecute, "appr-4"}},
+		// Not decisions: left as recorded.
+		{AuditRecord{RequestID: "request", Action: AuditActionCreate, Method: "POST", Path: "/api/v1/approvals/request", StatusCode: 200}, want{AuditActionCreate, ""}},
+		{AuditRecord{RequestID: "nested", Action: AuditActionCreate, Method: "POST", Path: "/api/v1/approvals/appr-5/approve/extra", StatusCode: 404}, want{AuditActionCreate, ""}},
+		{AuditRecord{RequestID: "put", Action: AuditActionUpdate, Method: "PUT", Path: "/api/v1/approvals/appr-6/deny", StatusCode: 405}, want{AuditActionUpdate, ""}},
+		{AuditRecord{RequestID: "other-route", Action: AuditActionCreate, Method: "POST", Path: "/api/v1/sessions/appr-7/approve", StatusCode: 404}, want{AuditActionCreate, ""}},
+	}
+
+	legacy, err := NewAuditStore(cfg)
+	if err != nil {
+		t.Fatalf("NewAuditStore: %v", err)
+	}
+	for i := range rows {
+		rec := rows[i].rec
+		rec.UserID, rec.Role, rec.Resource, rec.RemoteAddr = "bob", RoleOperator, "approvals", "127.0.0.1"
+		if err := legacy.Record(&rec); err != nil {
+			t.Fatalf("Record(%s): %v", rec.RequestID, err)
+		}
+	}
+	// Binaries from those versions never set user_version.
+	if _, err := legacy.db.Exec(`PRAGMA user_version = 0`); err != nil {
+		t.Fatal(err)
+	}
+	if err := legacy.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	snapshot := func(store *AuditStore) map[string]want {
+		t.Helper()
+		got := map[string]want{}
+		records, total, err := store.Query(context.Background(), AuditFilter{Limit: 100})
+		if err != nil || total != len(rows) {
+			t.Fatalf("Query() = %d records (total %d), %v; want %d", len(records), total, err, len(rows))
+		}
+		for _, rec := range records {
+			got[rec.RequestID] = want{rec.Action, rec.ApprovalID}
+		}
+		return got
+	}
+	byFilter := func(store *AuditStore, filter AuditFilter) []string {
+		t.Helper()
+		records, _, err := store.Query(context.Background(), filter)
+		if err != nil {
+			t.Fatalf("Query(%+v): %v", filter, err)
+		}
+		ids := make([]string, 0, len(records))
+		for _, rec := range records {
+			ids = append(ids, rec.RequestID)
+		}
+		sort.Strings(ids)
+		return ids
+	}
+	check := func(store *AuditStore) {
+		t.Helper()
+		got := snapshot(store)
+		stored := storedApprovalColumns(t, store.db)
+		for _, row := range rows {
+			if got[row.rec.RequestID] != row.want {
+				t.Fatalf("row %s (%s %s) = %+v, want %+v", row.rec.RequestID, row.rec.Method, row.rec.Path, got[row.rec.RequestID], row.want)
+			}
+			// Readers derive these at query time too; the repair must
+			// also have written them.
+			if stored[row.rec.RequestID] != [2]string{string(row.want.action), row.want.approvalID} {
+				t.Fatalf("stored row %s = %v, want %+v", row.rec.RequestID, stored[row.rec.RequestID], row.want)
+			}
+		}
+		for _, tc := range []struct {
+			filter AuditFilter
+			want   string
+		}{
+			{AuditFilter{Action: AuditActionApprove}, "approve-old"},
+			{AuditFilter{Action: AuditActionDeny}, "deny-old,deny-refused"},
+			{AuditFilter{ApprovalID: "appr-2"}, "deny-old"},
+			{AuditFilter{ApprovalID: "appr-4"}, "handler-action"},
+		} {
+			if got := strings.Join(byFilter(store, tc.filter), ","); got != tc.want {
+				t.Fatalf("Query(%+v) = %s, want %s", tc.filter, got, tc.want)
+			}
+		}
+		// The repair is recorded so later opens skip the scan.
+		var version int
+		if err := store.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != 1 {
+			t.Fatalf("user_version = %d, %v; want 1 after the repair", version, err)
+		}
+	}
+
+	upgraded, err := NewAuditStore(cfg)
+	if err != nil {
+		t.Fatalf("NewAuditStore after upgrade: %v", err)
+	}
+	check(upgraded)
+
+	// Running the repair again changes nothing it already repaired.
+	if _, err := upgraded.db.Exec(`PRAGMA user_version = 0`); err != nil {
+		t.Fatal(err)
+	}
+	if err := upgraded.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := NewAuditStore(cfg)
+	if err != nil {
+		t.Fatalf("NewAuditStore again: %v", err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	check(reopened)
+}
+
+// storedApprovalColumns reads each row's action and approval id as stored,
+// keyed by request id, bypassing the read-back Query applies.
+func storedApprovalColumns(t *testing.T, db *sql.DB) map[string][2]string {
+	t.Helper()
+	rows, err := db.Query(`SELECT request_id, action, COALESCE(approval_id, '') FROM audit_records`)
+	if err != nil {
+		t.Fatalf("read stored audit rows: %v", err)
+	}
+	defer rows.Close()
+	stored := map[string][2]string{}
+	for rows.Next() {
+		var requestID, action, approvalID string
+		if err := rows.Scan(&requestID, &action, &approvalID); err != nil {
+			t.Fatalf("scan stored audit row: %v", err)
+		}
+		stored[requestID] = [2]string{action, approvalID}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate stored audit rows: %v", err)
+	}
+	return stored
+}
+
+// Review R2 E2-5: the repair of approve and deny rows older binaries stored
+// (no approval id, the POST default action) runs only when `ntm serve` opens
+// the database. `ntm audit http` reads through QueryAuditDBFile, which never
+// writes, and a row an older binary writes after the repair is never
+// repaired, so filtering by approval id or by approve|deny missed those
+// decisions. Every reader now reads the decision back from the recorded
+// request, exactly as the repair would store it.
+//
+// No-Claim: the rows are written by this binary's Record in the shape those
+// versions stored; no older binary runs here.
+func TestAuditQueryReadsBackApprovalDecisionsNoRepairStored(t *testing.T) {
+	t.Parallel()
+	dbPath := filepath.Join(t.TempDir(), "audit.db")
+	store, err := NewAuditStore(AuditStoreConfig{DBPath: dbPath, Retention: 90 * 24 * time.Hour, CleanupInterval: time.Hour})
+	if err != nil {
+		t.Fatalf("NewAuditStore: %v", err)
+	}
+	// The repair ran when the (empty) store opened; these rows arrive after
+	// it, as from an older binary still writing to the same database.
+	for _, rec := range []AuditRecord{
+		{RequestID: "approve-old", Action: AuditActionCreate, Method: "POST", Path: "/api/v1/approvals/appr-1/approve", StatusCode: 200},
+		{RequestID: "deny-old", Action: AuditActionCreate, Method: "POST", Path: "/api/v1/approvals/appr-2/deny", StatusCode: 403},
+		{RequestID: "handler-action", Action: AuditActionExecute, Method: "POST", Path: "/api/v1/approvals/appr-3/approve", StatusCode: 200},
+		// Not decisions, though each resembles one.
+		{RequestID: "nested", Action: AuditActionCreate, Method: "POST", Path: "/api/v1/approvals/appr-1/approve/extra", StatusCode: 404},
+		{RequestID: "put", Action: AuditActionUpdate, Method: "PUT", Path: "/api/v1/approvals/appr-1/deny", StatusCode: 405},
+		{RequestID: "spaced", Action: AuditActionCreate, Method: "POST", Path: "/api/v1/approvals/ appr-1/approve", StatusCode: 404},
+		{RequestID: "upper", Action: AuditActionCreate, Method: "POST", Path: "/API/v1/approvals/appr-1/approve", StatusCode: 404},
+		{RequestID: "empty-id", Action: AuditActionCreate, Method: "POST", Path: "/api/v1/approvals//deny", StatusCode: 404},
+	} {
+		rec.UserID, rec.Role, rec.Resource, rec.RemoteAddr = "bob", RoleOperator, "approvals", "127.0.0.1"
+		if err := store.Record(&rec); err != nil {
+			t.Fatalf("Record(%s): %v", rec.RequestID, err)
+		}
+	}
+
+	type want struct {
+		ids                string
+		action, approvalID string // of the first match
+	}
+	cases := []struct {
+		filter AuditFilter
+		want   want
+	}{
+		{AuditFilter{ApprovalID: "appr-1"}, want{"approve-old", "approve", "appr-1"}},
+		{AuditFilter{ApprovalID: "appr-2"}, want{"deny-old", "deny", "appr-2"}},
+		{AuditFilter{ApprovalID: "appr-3"}, want{"handler-action", "execute", "appr-3"}},
+		{AuditFilter{ApprovalID: " appr-1"}, want{}},
+		{AuditFilter{Action: AuditActionApprove}, want{"approve-old", "approve", "appr-1"}},
+		{AuditFilter{Action: AuditActionDeny}, want{"deny-old", "deny", "appr-2"}},
+		{AuditFilter{Action: AuditActionDeny, ApprovalID: "appr-1"}, want{}},
+		{AuditFilter{Action: AuditActionCreate}, want{"empty-id,nested,spaced,upper", "create", ""}},
+	}
+	checkReader := func(reader string, query func(AuditFilter) ([]AuditRecord, int, error)) {
+		t.Helper()
+		for _, tc := range cases {
+			records, total, err := query(tc.filter)
+			if err != nil {
+				t.Fatalf("%s(%+v): %v", reader, tc.filter, err)
+			}
+			ids := make([]string, 0, len(records))
+			for _, rec := range records {
+				ids = append(ids, rec.RequestID)
+			}
+			sort.Strings(ids)
+			if got := strings.Join(ids, ","); got != tc.want.ids || total != len(records) {
+				t.Fatalf("%s(%+v) = %q (total %d), want %q", reader, tc.filter, got, total, tc.want.ids)
+			}
+			for _, rec := range records {
+				if rec.RequestID == ids[0] && (string(rec.Action) != tc.want.action || rec.ApprovalID != tc.want.approvalID) {
+					t.Fatalf("%s(%+v) reported %s as %s/%q, want %s/%q", reader, tc.filter, rec.RequestID, rec.Action, rec.ApprovalID, tc.want.action, tc.want.approvalID)
+				}
+			}
+		}
+	}
+
+	checkReader("AuditStore.Query", func(filter AuditFilter) ([]AuditRecord, int, error) {
+		return store.Query(context.Background(), filter)
+	})
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	checkReader("QueryAuditDBFile", func(filter AuditFilter) ([]AuditRecord, int, error) {
+		return QueryAuditDBFile(context.Background(), dbPath, filter)
+	})
+
+	// Both read it back; neither wrote it.
+	raw, err := sql.Open(sqliteutil.DriverName, sqliteutil.FileDSN(dbPath, "query_only(1)"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if got := storedApprovalColumns(t, raw)["approve-old"]; got != [2]string{"create", ""} {
+		t.Fatalf("a reader rewrote the stored row: %v", got)
+	}
+}
+
+// Review R2 E2-5: the repair ran in a deferred transaction (the audit DSN
+// had no _txlock=immediate), so when another process was writing, its
+// read-to-write upgrade failed at once with SQLITE_BUSY instead of waiting
+// out busy_timeout, and the repair waited for the next start. Opening the
+// store while another connection holds the write lock for a moment must
+// still complete the repair.
+func TestAuditStoreRepairWaitsOutAConcurrentWriter(t *testing.T) {
+	t.Parallel()
+	cfg := AuditStoreConfig{DBPath: filepath.Join(t.TempDir(), "audit.db"), Retention: 90 * 24 * time.Hour, CleanupInterval: time.Hour}
+	legacy, err := NewAuditStore(cfg)
+	if err != nil {
+		t.Fatalf("NewAuditStore: %v", err)
+	}
+	old := AuditRecord{RequestID: "approve-old", UserID: "bob", Role: RoleOperator, Action: AuditActionCreate, Resource: "approvals",
+		Method: "POST", Path: "/api/v1/approvals/appr-1/approve", StatusCode: 200, RemoteAddr: "127.0.0.1"}
+	if err := legacy.Record(&old); err != nil {
+		t.Fatal(err)
+	}
+	// Binaries from before the repair never set user_version.
+	if _, err := legacy.db.Exec(`PRAGMA user_version = 0`); err != nil {
+		t.Fatal(err)
+	}
+	if err := legacy.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	other, err := sql.Open(sqliteutil.DriverName, sqliteutil.FileDSN(cfg.DBPath, "busy_timeout(5000)"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	writer, err := other.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	if _, err := writer.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.ExecContext(ctx, `INSERT INTO audit_records (timestamp, request_id, user_id, role, action, resource, method, path, status_code, duration_ms, remote_addr)
+		VALUES (?, 'concurrent', 'alice', 'operator', 'create', 'sessions', 'POST', '/api/v1/sessions', 201, 1, '127.0.0.1')`,
+		formatAuditTimestamp(time.Now())); err != nil {
+		t.Fatal(err)
+	}
+	// Well inside the 5s busy_timeout, and long enough that the store is
+	// open and repairing before the writer commits, even on a loaded host.
+	committed := make(chan error, 1)
+	go func() {
+		time.Sleep(time.Second)
+		_, err := writer.ExecContext(ctx, `COMMIT`)
+		committed <- err
+	}()
+
+	store, err := NewAuditStore(cfg)
+	if commitErr := <-committed; commitErr != nil {
+		t.Fatalf("concurrent writer commit: %v", commitErr)
+	}
+	if err != nil {
+		t.Fatalf("NewAuditStore while another connection writes: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	var version int
+	if err := store.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != auditDataVersion {
+		t.Fatalf("user_version = %d, %v; want %d: the repair gave up on the concurrent writer", version, err, auditDataVersion)
+	}
+	stored := storedApprovalColumns(t, store.db)
+	if got := stored["approve-old"]; got != [2]string{"approve", "appr-1"} {
+		t.Fatalf("stored decision = %v, want [approve appr-1]", got)
+	}
+	if got := stored["concurrent"]; got != [2]string{"create", ""} {
+		t.Fatalf("the concurrent writer's row = %v, want it kept as written", got)
 	}
 }

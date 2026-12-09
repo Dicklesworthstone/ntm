@@ -94,17 +94,22 @@ func TestHealthOAuthReportsCooldownRecordedBySessionMonitor(t *testing.T) {
 	}
 	monitor.Stop()
 
-	// The banner is gone; only the recorded cooldown can still report it.
+	// The banner is gone; only the recorded cooldown can still report it. It
+	// is provider-wide, so it is reported in its own field and does not mark
+	// the recovered pane limited.
 	t.Setenv("NTM_BACKOFF_TEST_FRAME", "• Working (esc to interrupt)\n›\n")
 	out, err := GetHealthOAuth(session)
 	if err != nil || out == nil || !out.Success || len(out.Agents) != 1 {
 		t.Fatalf("GetHealthOAuth() = %+v, %v", out, err)
 	}
 	health := out.Agents[0]
-	if health.RateLimitStatus != RateLimitLimited || health.CooldownRemaining <= 60 || health.CooldownRemaining > 120 || health.RateLimitCount != 1 {
+	if health.RecordedCooldownRemaining <= 60 || health.RecordedCooldownRemaining > 120 || health.RateLimitCount != 1 {
 		t.Fatalf("pane health = %+v, want the monitor's recorded 120s cooldown and one recorded limit", health)
 	}
-	if pool := out.Pools["openai"]; pool.RateLimitedCount != 1 || pool.Recommendation != "rotate_provider" {
-		t.Fatalf("openai pool = %+v, want the recorded cooldown to limit its only pane", pool)
+	if health.RateLimitStatus != RateLimitOK || health.CooldownRemaining != 0 {
+		t.Fatalf("pane health = %+v, want a working pane not limited by the recorded provider cooldown", health)
+	}
+	if pool := out.Pools["openai"]; pool.RecordedCooldownRemaining != health.RecordedCooldownRemaining || pool.RateLimitedCount != 0 || pool.Recommendation != "continue" {
+		t.Fatalf("openai pool = %+v, want the recorded cooldown reported beside a pool of working panes", pool)
 	}
 }

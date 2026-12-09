@@ -316,15 +316,17 @@ func TestGetHealthOAuthCurrentRateLimitEvidence(t *testing.T) {
 			frame: "● Ran 1 command\n" + strings.Repeat("  tool detail\n", 5) + "  Quota exceeded\n>\n? for shortcuts · 1 task(s) · /tasks\n",
 			width: 80, height: 3, wantStatus: RateLimitOK,
 		},
+		// A recorded cooldown is provider-wide and outlives recovery, so it is
+		// reported in its own field and does not make a working pane limited.
 		{
-			name: "recorded cooldown remains authoritative", kind: "cod", frame: working,
+			name: "recorded cooldown reported beside a working pane", kind: "cod", frame: working,
 			width: 80, height: 24, recordedCount: 1, cooldown: true,
-			wantStatus: RateLimitLimited, wantCount: 1,
+			wantStatus: RateLimitOK, wantCount: 1,
 		},
 		{
 			name: "capture failure retains recorded cooldown", kind: "cod",
 			width: 80, height: 24, recordedCount: 1, cooldown: true, captureFails: true,
-			wantStatus: RateLimitLimited, wantCount: 1,
+			wantStatus: RateLimitOK, wantCount: 1,
 		},
 		{
 			name: "recorded events retain warning", kind: "cod", frame: working,
@@ -378,8 +380,13 @@ func TestGetHealthOAuthCurrentRateLimitEvidence(t *testing.T) {
 				if health.ResetHint != tc.wantResetHint || (tc.wantResetSeconds != 0 && health.CooldownRemaining != tc.wantResetSeconds) {
 					t.Fatalf("visible reset = %q, cooldown = %d; want %q and %d seconds", health.ResetHint, health.CooldownRemaining, tc.wantResetHint, tc.wantResetSeconds)
 				}
-				if (health.CooldownRemaining > 0) != (tc.cooldown || tc.wantResetSeconds > 0) {
-					t.Fatalf("CooldownRemaining = %d, want active cooldown %t", health.CooldownRemaining, tc.cooldown)
+				// The pane's own cooldown comes only from the refusal it shows.
+				if (health.CooldownRemaining > 0) != (tc.wantResetSeconds > 0) {
+					t.Fatalf("CooldownRemaining = %d, want a pane cooldown only from a visible reset (%d)", health.CooldownRemaining, tc.wantResetSeconds)
+				}
+				// The recorded 120s provider cooldown is still reported, in its own field.
+				if recorded := recordedCooldownJSON(t, health); (recorded > 0 && recorded <= 120) != tc.cooldown || (!tc.cooldown && recorded != 0) {
+					t.Fatalf("recorded_cooldown_remaining = %d, want a recorded 120s cooldown %t", recorded, tc.cooldown)
 				}
 				wantOK, wantWarn, wantLimited := 0, 0, 0
 				recommendation := "continue"
@@ -399,8 +406,129 @@ func TestGetHealthOAuthCurrentRateLimitEvidence(t *testing.T) {
 				if !ok || pool.RateLimitedCount != wantLimited || pool.AllRateLimited != (wantLimited == 1) || pool.Recommendation != recommendation {
 					t.Fatalf("provider pool = %+v, want recommendation %s", pool, recommendation)
 				}
+				if got, want := recordedCooldownJSON(t, pool), recordedCooldownJSON(t, health); got != want {
+					t.Fatalf("pool recorded_cooldown_remaining = %d, want its only pane's %d", got, want)
+				}
 			}
 		})
+	}
+}
+
+// recordedCooldownJSON reads recorded_cooldown_remaining from v's robot JSON,
+// the contract agents consume. A missing field reads as -1.
+func recordedCooldownJSON(t *testing.T, v any) int {
+	t.Helper()
+	data, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(data, &fields); err != nil {
+		t.Fatal(err)
+	}
+	seconds, ok := fields["recorded_cooldown_remaining"].(float64)
+	if !ok {
+		return -1
+	}
+	return int(seconds)
+}
+
+// bd-o6mi7 follow-up: the recorded cooldown is keyed by provider, so treating
+// it as pane status marked every pane of the provider limited while one was
+// refused, and kept them limited after it recovered. Three Claude panes, one
+// showing a refusal, with the monitor's recorded cooldown: the pool must route
+// to the two working panes, then continue once the refusal clears, while the
+// recorded cooldown stays visible in its own field throughout.
+//
+// No-Claim: green proves the health aggregation and its JSON. Only the tmux
+// transport and the recorded tracker file are fixtures; it does not run the
+// session monitor (backoff_test.go does) or prove which account a pane uses.
+func TestGetHealthOAuthRecordedCooldownDoesNotLimitHealthyPanes(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("deterministic tmux transport requires a POSIX shell")
+	}
+	script := "#!/bin/sh\nset -eu\ncase \"$1\" in\n" +
+		"  -V) printf 'tmux 3.6a\\n' ;;\n" +
+		"  has-session) ;;\n" +
+		"  list-panes) printf '%s\\n' \"$NTM_OAUTH_TEST_PANES\" ;;\n" +
+		"  display-message) printf '%s\\n' \"$NTM_OAUTH_TEST_ACTIVITY\" ;;\n" +
+		"  capture-pane)\n" +
+		"    case \"$*\" in\n" +
+		"      *%7*) printf '%s' \"$NTM_OAUTH_TEST_REFUSED_FRAME\" ;;\n" +
+		"      *) printf '%s' \"$NTM_OAUTH_TEST_WORKING_FRAME\" ;;\n" +
+		"    esac ;;\n" +
+		"  *) exit 2 ;;\nesac\n"
+	client := tmux.NewClient("")
+	client.Binary = filepath.Join(t.TempDir(), "tmux")
+	if err := os.WriteFile(client.Binary, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	previousClient := tmux.DefaultClient
+	tmux.DefaultClient = client
+	t.Cleanup(func() { tmux.DefaultClient = previousClient })
+	t.Setenv("XDG_DATA_HOME", t.TempDir()) // resilience manifests
+
+	session := fmt.Sprintf("oauth-recorded-pool-%d", time.Now().UnixNano())
+	projectDir := t.TempDir()
+	tracker := ratelimit.NewRateLimitTracker(projectDir)
+	tracker.RecordRateLimitWithCooldown(ratelimit.NormalizeProvider("cc"), "send", 120)
+	if err := tracker.SaveToDir(projectDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := resilience.SaveManifest(&resilience.SpawnManifest{Session: session, ProjectDir: projectDir}); err != nil {
+		t.Fatal(err)
+	}
+	var panes []string
+	for i, id := range []string{"%7", "%8", "%9"} {
+		panes = append(panes, strings.Join([]string{
+			id, strconv.Itoa(i + 1), fmt.Sprintf("%s__cc_%d", session, i+1), "cc",
+			"80", "24", "1", strconv.Itoa(os.Getpid()), "0", "cc", "", "", "0",
+		}, tmux.FieldSeparator))
+	}
+	t.Setenv("NTM_OAUTH_TEST_PANES", strings.Join(panes, "\n"))
+	t.Setenv("NTM_OAUTH_TEST_ACTIVITY", strconv.FormatInt(time.Now().Unix(), 10))
+	const working = "✻ Working… (esc to interrupt · 12s)\n ❯\n"
+	t.Setenv("NTM_OAUTH_TEST_WORKING_FRAME", working)
+
+	for _, phase := range []struct {
+		name, refusedFrame string
+		limitedPanes       []int
+		rateLimited        int
+		healthy            int
+		recommendation     string
+	}{
+		{"one pane refused", "Rate limit exceeded (429), too many requests; retry in 60s\n ❯\n", []int{1}, 1, 2, "route_to_healthy_panes"},
+		{"refusal cleared", working, nil, 0, 3, "continue"},
+	} {
+		t.Setenv("NTM_OAUTH_TEST_REFUSED_FRAME", phase.refusedFrame)
+		out, err := GetHealthOAuth(session)
+		if err != nil || out == nil || !out.Success || len(out.Agents) != 3 {
+			t.Fatalf("%s: GetHealthOAuth() = %+v, %v", phase.name, out, err)
+		}
+		var limited []int
+		for _, health := range out.Agents {
+			if health.RateLimitStatus == RateLimitLimited {
+				limited = append(limited, health.Pane)
+			}
+		}
+		if fmt.Sprint(limited) != fmt.Sprint(phase.limitedPanes) || out.Summary.RateLimited != phase.rateLimited {
+			t.Fatalf("%s: limited panes = %v (summary %+v), want %v", phase.name, limited, out.Summary, phase.limitedPanes)
+		}
+		pool := out.Pools["claude"]
+		if pool.RateLimitedCount != phase.rateLimited || pool.AllRateLimited || pool.HealthyPanesRemaining != phase.healthy || pool.Recommendation != phase.recommendation {
+			t.Fatalf("%s: claude pool = %+v, want %d limited, %d healthy, %s", phase.name, pool, phase.rateLimited, phase.healthy, phase.recommendation)
+		}
+		for _, health := range out.Agents {
+			if recorded := recordedCooldownJSON(t, health); recorded <= 0 || recorded > 120 {
+				t.Fatalf("%s: pane %d recorded_cooldown_remaining = %d, want the recorded 120s provider cooldown", phase.name, health.Pane, recorded)
+			}
+		}
+		if got := strings.Count(out.Display, "(recorded provider cooldown: "); got != 3 {
+			t.Fatalf("%s: display names the recorded provider cooldown on %d panes, want 3:\n%s", phase.name, got, out.Display)
+		}
+		if recorded := recordedCooldownJSON(t, pool); recorded <= 0 || recorded > 120 {
+			t.Fatalf("%s: pool recorded_cooldown_remaining = %d, want the recorded 120s provider cooldown", phase.name, recorded)
+		}
 	}
 }
 
