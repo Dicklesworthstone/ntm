@@ -2,15 +2,22 @@ package serve
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/Dicklesworthstone/ntm/internal/events"
 	"github.com/Dicklesworthstone/ntm/internal/hooks"
+	"github.com/Dicklesworthstone/ntm/internal/robot"
+	"github.com/Dicklesworthstone/ntm/internal/tmux"
+	"github.com/Dicklesworthstone/ntm/tests/testutil"
 )
 
 func TestSessionIntelOpenAPISchemaContracts(t *testing.T) {
@@ -232,5 +239,123 @@ tags = ["wave14-rest"]
 
 	if emptyAdopt := doReq(http.MethodPost, "/api/v1/sessions/demo_wave14/adopt", `{}`); statusOf(emptyAdopt) != http.StatusBadRequest {
 		t.Fatalf("expected 400 for empty adopt body, got %d", statusOf(emptyAdopt))
+	}
+}
+
+// sessionDiffTestRepo returns a new git repository whose one committed file,
+// changedFile, has since been modified in the working tree.
+func sessionDiffTestRepo(t *testing.T, changedFile string) string {
+	t.Helper()
+	dir := t.TempDir()
+	git := func(args ...string) {
+		t.Helper()
+		base := []string{"-C", dir, "-c", "user.name=ntm-test", "-c", "user.email=ntm-test@example.invalid",
+			"-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"}
+		if out, err := exec.Command("git", append(base, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %s: %v (%s)", strings.Join(args, " "), err, out)
+		}
+	}
+	write := func(content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, changedFile), []byte(content), 0o644); err != nil {
+			t.Fatalf("write %s: %v", changedFile, err)
+		}
+	}
+	git("init", "-q")
+	write("base\n")
+	git("add", changedFile)
+	git("commit", "-q", "--no-verify", "-m", "base")
+	write("changed\n")
+	return dir
+}
+
+// sessionDiffTestSession starts a real tmux session (on the package's
+// isolated socket, see TestMain) with one pane working in each of dirs.
+func sessionDiffTestSession(t *testing.T, dirs ...string) string {
+	t.Helper()
+	testutil.RequireTmuxThrottled(t)
+	session := fmt.Sprintf("ntm-serve-diff-%d", time.Now().UnixNano())
+	if err := tmux.CreateSession(session, dirs[0]); err != nil {
+		t.Fatalf("create tmux session: %v", err)
+	}
+	t.Cleanup(func() { _ = tmux.DefaultClient.KillSession(session) })
+	for _, dir := range dirs[1:] {
+		if _, err := tmux.SplitWindow(session, dir); err != nil {
+			t.Fatalf("split tmux window into %s: %v", dir, err)
+		}
+	}
+	return session
+}
+
+// sessionDiffTestGet serves GET /api/v1/sessions/{session}/diff through the
+// router of a server whose project is serverProject.
+func sessionDiffTestGet(t *testing.T, serverProject, session string) *httptest.ResponseRecorder {
+	t.Helper()
+	srv := New(Config{Port: 0, Version: "test-session-diff", EventBus: events.NewEventBus(16), ProjectDir: serverProject})
+	t.Cleanup(srv.Stop)
+	rec := httptest.NewRecorder()
+	srv.Router().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/sessions/"+session+"/diff", nil))
+	return rec
+}
+
+// bd-7in20: the diff endpoint reports the git state of the session's own
+// project, not that of the project the server was started in.
+func TestSessionDiffAPIReportsTheSessionsProjectNotTheServers(t *testing.T) {
+	t.Parallel()
+	serverRepo := sessionDiffTestRepo(t, "server-repo-change.txt")
+	sessionRepo := sessionDiffTestRepo(t, "session-repo-change.txt")
+	session := sessionDiffTestSession(t, sessionRepo)
+
+	rec := sessionDiffTestGet(t, serverRepo, session)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET diff status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	var resp SessionDiffEnvelopeResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode diff response: %v (%s)", err, rec.Body.String())
+	}
+	if !resp.Success || resp.Session != session {
+		t.Fatalf("unexpected diff envelope: %s", rec.Body.String())
+	}
+	if !slices.Contains(resp.Files.Modified, "session-repo-change.txt") {
+		t.Fatalf("diff omitted the session repository's modified file; modified = %q", resp.Files.Modified)
+	}
+	if slices.Contains(resp.Files.Modified, "server-repo-change.txt") {
+		t.Fatalf("diff reported the server repository's modified file as the session's; modified = %q", resp.Files.Modified)
+	}
+
+	// A missing session is still SESSION_NOT_FOUND, not a project error.
+	missing := sessionDiffTestGet(t, serverRepo, session+"-absent")
+	var missingResp APIError
+	if err := json.Unmarshal(missing.Body.Bytes(), &missingResp); err != nil {
+		t.Fatalf("decode missing-session response: %v (%s)", err, missing.Body.String())
+	}
+	if missing.Code != http.StatusNotFound || missingResp.ErrorCode != robot.ErrCodeSessionNotFound {
+		t.Fatalf("missing session: status %d code %q, want 404 %s (%s)", missing.Code, missingResp.ErrorCode, robot.ErrCodeSessionNotFound, missing.Body.String())
+	}
+}
+
+// bd-7in20: a session whose panes work in two repositories has no single
+// project to diff; the endpoint refuses rather than diffing the server's.
+func TestSessionDiffAPIRefusesASessionWithoutOneProject(t *testing.T) {
+	t.Parallel()
+	serverRepo := sessionDiffTestRepo(t, "server-repo-change.txt")
+	firstRepo := sessionDiffTestRepo(t, "first-repo-change.txt")
+	secondRepo := sessionDiffTestRepo(t, "second-repo-change.txt")
+	session := sessionDiffTestSession(t, firstRepo, secondRepo)
+
+	rec := sessionDiffTestGet(t, serverRepo, session)
+	var resp APIError
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode diff response: %v (%s)", err, rec.Body.String())
+	}
+	if rec.Code != http.StatusConflict || resp.ErrorCode != ErrCodeConflict {
+		t.Fatalf("GET diff status %d code %q, want 409 %s (%s)", rec.Code, resp.ErrorCode, ErrCodeConflict, rec.Body.String())
+	}
+	if !strings.Contains(resp.Error, "cannot determine the project of session") || !strings.Contains(resp.Error, "multiple project roots") {
+		t.Fatalf("error does not name the undetermined project: %q", resp.Error)
+	}
+	if strings.Contains(rec.Body.String(), "server-repo-change.txt") {
+		t.Fatalf("refusal still reported the server repository's changes: %s", rec.Body.String())
 	}
 }
