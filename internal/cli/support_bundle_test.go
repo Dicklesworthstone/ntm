@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -787,4 +788,186 @@ func TestSupportBundleMasksConfigCredentials(t *testing.T) {
 			}
 		})
 	}
+}
+
+// runSupportBundleCommandEntries runs `ntm support-bundle` in process with
+// the package-level cfg set to loaded and returns the archive's entries.
+func runSupportBundleCommandEntries(t *testing.T, loaded *config.Config, noRedact bool) map[string]string {
+	t.Helper()
+	origCfg := cfg
+	cfg = loaded
+	t.Cleanup(func() { cfg = origCfg })
+	outputPath := filepath.Join(t.TempDir(), "diag-bundle.zip")
+	if err := runSupportBundle(t.Context(), supportBundleOptions{
+		Output:   outputPath,
+		Lines:    50,
+		MaxSize:  10 * 1024 * 1024,
+		NoRedact: noRedact,
+	}); err != nil {
+		t.Fatalf("runSupportBundle: %v", err)
+	}
+	archive, err := zip.OpenReader(outputPath)
+	if err != nil {
+		t.Fatalf("open bundle: %v", err)
+	}
+	defer archive.Close()
+	entries := map[string]string{}
+	for _, entry := range archive.File {
+		reader, err := entry.Open()
+		if err != nil {
+			t.Fatalf("open %s: %v", entry.Name, err)
+		}
+		content, err := io.ReadAll(reader)
+		_ = reader.Close()
+		if err != nil {
+			t.Fatalf("read %s: %v", entry.Name, err)
+		}
+		entries[entry.Name] = string(content)
+	}
+	return entries
+}
+
+// bd-ucwyq: a webhook payload template carrying a service's credentials (a
+// Pushover body) and credentials used as key names (a token-shaped header or
+// env variable name, a token as a model alias name) shipped in clear from
+// both the robot bundle (the raw config file) and `ntm support-bundle` (the
+// effective config). With redaction off, so only the by-key scrub stands
+// between them and the archive, each is masked while the template's summary
+// and the ordinary names next to them stay readable.
+const bundleTemplateKeyNameTOML = `[notifications.webhook]
+enabled = true
+template = '{"token":"aPoTk7Zq3xY9T7kP2mW8vR4nLqE5sB","user":"uPoUs3Hd8Jk2Lm9Qw4Er6Ty1Ui0OpZ","message":"{{.Message}}"}'
+
+[notifications.webhook.headers]
+"X-Token-Zq3xY9T7kP2mHd" = "1"
+Content-Type = "application/json"
+
+[[command_hooks]]
+event = "pre-send"
+name = "deploy-gate"
+command = "echo KEEP-HOOK-COMMAND"
+env = { "Ev7Zq3xY9T7kP2mW8vR4nLq" = "1", DEPLOY_KEY = "x" }
+
+[models.claude]
+"AlAbCdEfGhIjKlMnOpQrStUvWx1234" = "claude-opus-4-5"
+
+[models.context_limits]
+"claude-3-5-sonnet-20241022" = 200000
+`
+
+func assertBundleMasksTemplateAndKeyNames(t *testing.T, entries map[string]string, configEntry string) {
+	t.Helper()
+	for name, content := range entries {
+		for _, credential := range []string{
+			"aPoTk7Zq3xY9T7kP2mW8vR4nLqE5sB", "uPoUs3Hd8Jk2Lm9Qw4Er6Ty1Ui0OpZ", // template text
+			"Zq3xY9T7kP2mHd", "Ev7Zq3xY9T7kP2mW8vR4nLq", "AlAbCdEfGhIjKlMnOpQrStUvWx1234", // key names
+		} {
+			if strings.Contains(content, credential) {
+				t.Errorf("bundle entry %s carries credential %q in clear:\n%s", name, credential, content)
+			}
+		}
+	}
+	got, ok := entries[configEntry]
+	if !ok {
+		t.Fatalf("bundle omitted %s; entries %v", configEntry, mapKeys(entries))
+	}
+	var fixture struct {
+		Notifications struct {
+			Webhook struct {
+				Template string `toml:"template"`
+			} `toml:"webhook"`
+		} `toml:"notifications"`
+	}
+	if _, err := toml.Decode(bundleTemplateKeyNameTOML, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	summary := fmt.Sprintf("%s (%d-byte template; fields .Message)", bundle.ConfigCredentialMarker, len(fixture.Notifications.Webhook.Template))
+	for _, readable := range []string{summary, "Content-Type", "DEPLOY_KEY", "claude-3-5-sonnet-20241022", "KEEP-HOOK-COMMAND"} {
+		if !strings.Contains(got, readable) {
+			t.Errorf("%s lost the non-secret %q:\n%s", configEntry, readable, got)
+		}
+	}
+}
+
+func TestRobotSupportBundleMasksTemplateAndKeyNameCredentials(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	writeBundleFixtureFile(t, filepath.Join(root, "config", "ntm", "config.toml"), bundleTemplateKeyNameTOML)
+	out := runRobotSupportBundle(t, root, "", nil, "--bundle-redact=off")
+	assertBundleMasksTemplateAndKeyNames(t, out.entries, "config/config.toml")
+}
+
+func TestSupportBundleMasksTemplateAndKeyNameCredentials(t *testing.T) {
+	isolateSupportBundleToolPATH(t)
+	t.Setenv("HOME", t.TempDir())
+	loaded := config.Default()
+	if _, err := toml.Decode(bundleTemplateKeyNameTOML, loaded); err != nil {
+		t.Fatalf("fixture config: %v", err)
+	}
+	entries := runSupportBundleCommandEntries(t, loaded, true)
+	assertBundleMasksTemplateAndKeyNames(t, entries, "config_effective.toml")
+}
+
+// bd-ucwyq: bundle.ScrubConfigTOML scrubs TOML only, and no support bundle
+// collects a YAML config file today: .ntm.yaml/.ntm.yml (webhooks[].secret,
+// webhooks[].url), policy.yaml, or YAML beside config.toml. This holds both
+// bundles to that, run from a project holding each with redaction off so a
+// collected file would show as written. It must fail before any bundle
+// starts collecting YAML without a scrubber for it.
+func TestSupportBundlesCollectNoYAMLConfig(t *testing.T) {
+	isolateSupportBundleToolPATH(t)
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	project := filepath.Join(root, "work", "repo")
+	yamlFiles := map[string]string{
+		filepath.Join(project, ".ntm.yaml"):                "webhooks:\n  - name: ops\n    url: https://hooks.example.test/YamlHookPath-41Kd\n    events: [agent.error]\n    secret: YamlWebhookSecret-62Rv\n",
+		filepath.Join(project, ".ntm.yml"):                 "webhooks:\n  - name: ops\n    url: https://hooks.example.test/YmlHookPath-52Lf\n    secret: YmlWebhookSecret-73Sw\n",
+		filepath.Join(project, ".ntm", "policy.yaml"):      "# YamlProjectPolicy-84Tx\nversion: 1\n",
+		filepath.Join(home, ".ntm", "policy.yaml"):         "# YamlHomePolicy-95Uy\nversion: 1\n",
+		filepath.Join(root, "config", "ntm", "hooks.yaml"): "# YamlConfigDir-06Vz\n",
+	}
+	markers := []string{"YamlHookPath-41Kd", "YamlWebhookSecret-62Rv", "YmlHookPath-52Lf", "YmlWebhookSecret-73Sw",
+		"YamlProjectPolicy-84Tx", "YamlHomePolicy-95Uy", "YamlConfigDir-06Vz"}
+	for path, content := range yamlFiles {
+		writeBundleFixtureFile(t, path, content)
+	}
+	writeBundleFixtureFile(t, filepath.Join(root, "config", "ntm", "config.toml"), "projects_base = \"/srv/KEEP-YAML-GUARD\"\n")
+	writeBundleFixtureFile(t, filepath.Join(project, ".ntm", "config.toml"), "[project]\nname = \"KEEP-YAML-GUARD-OVERLAY\"\n")
+
+	assertNoYAML := func(t *testing.T, bundleName string, entries map[string]string) {
+		t.Helper()
+		for name, content := range entries {
+			lower := strings.ToLower(name)
+			if strings.HasSuffix(lower, ".yaml") || strings.HasSuffix(lower, ".yml") {
+				t.Errorf("%s collected the YAML file %s. bundle.ScrubConfigTOML scrubs TOML only: a bundle that collects YAML config (.ntm.yaml webhooks[].secret and url) needs a YAML scrubber with the same key rules first (bd-ucwyq)", bundleName, name)
+			}
+			for _, marker := range markers {
+				if strings.Contains(content, marker) {
+					t.Errorf("%s entry %s carries %q from a YAML config file. bundle.ScrubConfigTOML scrubs TOML only: a bundle that collects YAML config (.ntm.yaml webhooks[].secret and url) needs a YAML scrubber with the same key rules first (bd-ucwyq)", bundleName, name, marker)
+				}
+			}
+		}
+	}
+
+	t.Run("robot", func(t *testing.T) {
+		out := runRobotSupportBundle(t, root, project, nil, "--bundle-redact=off")
+		// Premise: the bundle read config from the same home, config dir and
+		// project that hold the YAML files.
+		if !strings.Contains(out.entries["config/config.toml"], "KEEP-YAML-GUARD") || !strings.Contains(out.entries["config/project.toml"], "KEEP-YAML-GUARD-OVERLAY") {
+			t.Fatalf("fixture premise: the robot bundle did not collect the config beside the YAML files; entries %v", mapKeys(out.entries))
+		}
+		assertNoYAML(t, "the robot support bundle", out.entries)
+	})
+	t.Run("support-bundle command", func(t *testing.T) {
+		t.Setenv("HOME", home)
+		t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "config"))
+		t.Chdir(project)
+		loaded := config.Default()
+		loaded.ProjectsBase = "/srv/KEEP-YAML-GUARD"
+		entries := runSupportBundleCommandEntries(t, loaded, true)
+		if !strings.Contains(entries["config_effective.toml"], "KEEP-YAML-GUARD") {
+			t.Fatalf("fixture premise: the bundle did not export the effective config; entries %v", mapKeys(entries))
+		}
+		assertNoYAML(t, "ntm support-bundle", entries)
+	})
 }

@@ -3,6 +3,7 @@ package bundle
 import (
 	"archive/zip"
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -1170,5 +1171,339 @@ func TestScrubConfigTOMLKeyRulesMatchConfigCredentialFields(t *testing.T) {
 	}
 	if !reflect.DeepEqual(masked, want) {
 		t.Fatalf("config fields masked by key = %v, want %v", masked, want)
+	}
+}
+
+// bd-ucwyq: notifications.webhook.template was kept as written, so a
+// payload that carries a service's credential in its text (a Pushover body
+// holds the application token and user key) shipped in clear. A template
+// whose literal text, comments or constants hold anything but plain words is
+// masked, with its length and the fields it uses kept for debugging.
+func TestScrubConfigTOMLMasksWebhookTemplateCredentials(t *testing.T) {
+	t.Parallel()
+	scrubTemplate := func(t *testing.T, tmpl string) string {
+		t.Helper()
+		var in bytes.Buffer
+		if err := toml.NewEncoder(&in).Encode(map[string]any{
+			"notifications": map[string]any{"webhook": map[string]any{"enabled": true, "template": tmpl}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		out, err := ScrubConfigTOML(in.Bytes())
+		if err != nil {
+			t.Fatalf("ScrubConfigTOML: %v", err)
+		}
+		var decoded struct {
+			Notifications struct {
+				Webhook struct {
+					Enabled  bool   `toml:"enabled"`
+					Template string `toml:"template"`
+				} `toml:"webhook"`
+			} `toml:"notifications"`
+		}
+		if _, err := toml.Decode(string(out), &decoded); err != nil {
+			t.Fatalf("scrubbed config is not valid TOML: %v\n%s", err, out)
+		}
+		if !decoded.Notifications.Webhook.Enabled {
+			t.Errorf("notifications.webhook.enabled lost:\n%s", out)
+		}
+		return decoded.Notifications.Webhook.Template
+	}
+
+	for _, tc := range []struct {
+		name, template string
+		secrets        []string
+		fields         string // the summary's field list; "" for none
+		unparsable     bool
+	}{
+		{
+			name:     "pushover body",
+			template: `{"token":"aPoTk7Zq3xY9T7kP2mW8vR4nLqE5sB","user":"uPoUs3Hd8Jk2Lm9Qw4Er6Ty1Ui0OpZ","title":"NTM {{.Type}}","message":"{{jsonEscape .Message}}"}`,
+			secrets:  []string{"aPoTk7Zq3xY9T7kP2mW8vR4nLqE5sB", "uPoUs3Hd8Jk2Lm9Qw4Er6Ty1Ui0OpZ"},
+			fields:   ".Message .Type",
+		},
+		{
+			// A lowercase value reads as a word; the credential name before it does not.
+			name:     "plain value after a credential name",
+			template: `{"api_key":"lowercasesecretvalue","text":"{{.Message}}"}`,
+			secrets:  []string{"lowercasesecretvalue"},
+			fields:   ".Message",
+		},
+		{
+			name:     "all-letter token",
+			template: `{"user":"xKqPzLmNwRtYvBcDfGhJ","text":"{{.Message}}"}`,
+			secrets:  []string{"xKqPzLmNwRtYvBcDfGhJ"},
+			fields:   ".Message",
+		},
+		{
+			name:     "basic credentials",
+			template: "Authorization: Basic YWRtaW46aHVudGVyMjIyMjI= {{.Message}}",
+			secrets:  []string{"YWRtaW46aHVudGVyMjIyMjI="},
+			fields:   ".Message",
+		},
+		{
+			name:     "token in a string constant",
+			template: `{{printf "%s %s" .Message "Zq3xY9T7kP2mW8vR4nLx"}}`,
+			secrets:  []string{"Zq3xY9T7kP2mW8vR4nLx"},
+			fields:   ".Message",
+		},
+		{
+			name:     "token in a number constant",
+			template: `{{.Message}} {{printf "%d" 4815162342}}`,
+			secrets:  []string{"4815162342"},
+			fields:   ".Message",
+		},
+		{
+			name:     "token in a comment",
+			template: `{{/* Zq3xY9T7kP2mW8vR4nLy */}}{{.Message}}`,
+			secrets:  []string{"Zq3xY9T7kP2mW8vR4nLy"},
+			fields:   ".Message",
+		},
+		{
+			name:     "token in a defined template",
+			template: `{{define "extra"}}Zq3xY9T7kP2mW8vR4nLz{{end}}{{template "extra" .}} {{.Message}}`,
+			secrets:  []string{"Zq3xY9T7kP2mW8vR4nLz"},
+			fields:   ".Message",
+		},
+		{
+			name:     "token as a field name",
+			template: `{{.Message}} {{.Zq3xY9T7kP2mW8vR4nLv}}`,
+			secrets:  []string{"Zq3xY9T7kP2mW8vR4nLv"},
+			fields:   ".Message",
+		},
+		{
+			name:       "template that does not parse",
+			template:   `{"token":"Zq3xY9T7kP2mW8vR4nLw","text":"{{.Message"}`,
+			secrets:    []string{"Zq3xY9T7kP2mW8vR4nLw"},
+			unparsable: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := scrubTemplate(t, tc.template)
+			for _, secret := range tc.secrets {
+				if strings.Contains(got, secret) {
+					t.Errorf("scrubbed template still contains %q: %q", secret, got)
+				}
+			}
+			want := fmt.Sprintf("%s (%d-byte template", ConfigCredentialMarker, len(tc.template))
+			switch {
+			case tc.unparsable:
+				want += " that does not parse)"
+			case tc.fields != "":
+				want += "; fields " + tc.fields + ")"
+			default:
+				want += ")"
+			}
+			if got != want {
+				t.Errorf("scrubbed template = %q, want %q", got, want)
+			}
+		})
+	}
+
+	// Templates of plain words and placeholders stay readable, the built-in
+	// default included (ntm support-bundle exports the effective config, so
+	// every bundle carries it).
+	for _, tmpl := range []string{
+		config.Default().Notifications.Webhook.Template,
+		`{"text":"NTM {{.Type}} in {{.Session}}: {{jsonEscape .Message}}"}`,
+		`{"content":"**{{.Type}}** {{.Message}}","username":"NTM Bot"}`,
+		`{{if .Session}}{{.Session}}: {{end}}{{.Message}}{{range $k, $v := .Details}} {{$k}}={{$v}}{{end}}`,
+		"{{.Message}} at {{.Timestamp}}",
+	} {
+		if tmpl == "" {
+			t.Fatal("config.Default() has no webhook template; the readable case needs one")
+		}
+		if got := scrubTemplate(t, tmpl); got != tmpl {
+			t.Errorf("plain template changed:\n got %q\nwant %q", got, tmpl)
+		}
+	}
+}
+
+// bd-ucwyq: table key names were always kept, so a credential used as a key
+// (a token as a table name, a webhook URL as a key, a token-shaped header or
+// variable name) shipped in clear. Such names are masked, numbered when a
+// table holds several, and their values are scrubbed as before; ordinary
+// names in the real config shapes (header and env names, model names as
+// context_limits keys, model aliases) stay.
+func TestScrubConfigTOMLMasksCredentialKeyNames(t *testing.T) {
+	t.Parallel()
+	input := `[legacy_integration."ghp_16C7e42F292c6912E7710c838347Ae178B4a"]
+label = "KEEP-LABEL"
+
+[legacy_integration.routes]
+"https://hooks.slack.com/services/` + `T0ABCDEF1/B0ABCDEF2/RtWbHk9Zq3xY9T7kP2mW8vRq" = "alerts"
+"https://example.test/keep/docs" = "KEEP-DOCS-ROUTE"
+
+[legacy_integration.tokens]
+"Hd8Jk2Lm9Qw4" = "github"
+prod = "TokTable-05Ck"
+
+[notifications.webhook.headers]
+Authorization = "Bearer HdrAuth-17Pq"
+"X-Token-Zq3xY9T7kP2mHd" = "1"
+Content-Type = "application/json"
+
+[[command_hooks]]
+event = "pre-send"
+command = "KEEP-HOOK-COMMAND"
+
+[command_hooks.env]
+"Ev7Zq3xY9T7kP2mW8vR4nLq" = "1"
+"sk-ant-api03-Ev8Zq3xY9T7kP2mW8vR4nLqAbCd" = "2"
+DEPLOY_KEY = "dpl7Hq2Lm9Px4Rs8Tv3Wk5"
+AWS_SECRET_ACCESS_KEY = "AwsSecret-28Fb"
+PYTHON3_PATH = "/keep/python3"
+S3_BUCKET = "keep-bucket"
+
+[models.claude]
+opus = "claude-opus-4-5"
+"AlAbCdEfGhIjKlMnOpQrStUvWx1234" = "leaked-alias"
+
+[models.context_limits]
+"claude-3-5-sonnet-20241022" = 200000
+"gpt-4o-mini" = 128000
+"qwen2.5-coder:32b-instruct-q4_K_M" = 32768
+"anthropic.claude-3-5-sonnet-20240620-v1:0" = 200000
+"gemini-2.5-pro" = 1000000
+`
+	out, err := ScrubConfigTOML([]byte(input))
+	if err != nil {
+		t.Fatalf("ScrubConfigTOML: %v", err)
+	}
+	got := string(out)
+	for _, secret := range []string{
+		"16C7e42F292c6912E7710c838347Ae178B4a", "RtWbHk9Zq3xY9T7kP2mW8vRq", "T0ABCDEF1",
+		"Hd8Jk2Lm9Qw4", "TokTable-05Ck", "HdrAuth-17Pq", "Zq3xY9T7kP2mHd",
+		"Ev7Zq3xY9T7kP2mW8vR4nLq", "Ev8Zq3xY9T7kP2mW8vR4nLqAbCd", "dpl7Hq2Lm9Px4Rs8Tv3Wk5", "AwsSecret-28Fb",
+		"AlAbCdEfGhIjKlMnOpQrStUvWx1234",
+	} {
+		if strings.Contains(got, secret) {
+			t.Errorf("scrubbed config still contains %q:\n%s", secret, got)
+		}
+	}
+
+	var decoded map[string]any
+	if _, err := toml.Decode(got, &decoded); err != nil {
+		t.Fatalf("scrubbed config is not valid TOML: %v\n%s", err, got)
+	}
+	table := func(path ...string) any {
+		var cur any = decoded
+		for _, key := range path {
+			m, ok := cur.(map[string]any)
+			if !ok {
+				return nil
+			}
+			cur = m[key]
+		}
+		return cur
+	}
+	hooks, _ := decoded["command_hooks"].([]map[string]any)
+	if len(hooks) != 1 {
+		t.Fatalf("command_hooks = %#v, want one hook", decoded["command_hooks"])
+	}
+	set := ConfigCredentialMarker
+	for _, tc := range []struct {
+		name string
+		got  any
+		want any
+	}{
+		{"legacy_integration", table("legacy_integration"), map[string]any{
+			set:      map[string]any{"label": "KEEP-LABEL"},
+			"routes": map[string]any{set: "alerts", "https://example.test/keep/docs": "KEEP-DOCS-ROUTE"},
+			"tokens": map[string]any{set: set, "prod": set},
+		}},
+		{"notifications.webhook.headers", table("notifications", "webhook", "headers"), map[string]any{
+			"Authorization": set, set: set, "Content-Type": set,
+		}},
+		{"command_hooks[0].env", hooks[0]["env"], map[string]any{
+			set: set, "<set-2>": set,
+			"DEPLOY_KEY": set, "AWS_SECRET_ACCESS_KEY": set, "PYTHON3_PATH": set, "S3_BUCKET": set,
+		}},
+		{"command_hooks[0].command", hooks[0]["command"], "KEEP-HOOK-COMMAND"},
+		{"models.claude", table("models", "claude"), map[string]any{"opus": "claude-opus-4-5", set: "leaked-alias"}},
+		{"models.context_limits", table("models", "context_limits"), map[string]any{
+			"claude-3-5-sonnet-20241022":                int64(200000),
+			"gpt-4o-mini":                               int64(128000),
+			"qwen2.5-coder:32b-instruct-q4_K_M":         int64(32768),
+			"anthropic.claude-3-5-sonnet-20240620-v1:0": int64(200000),
+			"gemini-2.5-pro":                            int64(1000000),
+		}},
+	} {
+		if !reflect.DeepEqual(tc.got, tc.want) {
+			t.Errorf("%s = %#v,\nwant %#v", tc.name, tc.got, tc.want)
+		}
+	}
+}
+
+// The key-name and template rules must not touch the real config: every key
+// path of the default effective config (ntm support-bundle exports it whole)
+// survives the scrub, and so does its webhook template.
+func TestScrubConfigTOMLKeepsDefaultConfigKeysAndTemplate(t *testing.T) {
+	t.Parallel()
+	var in bytes.Buffer
+	if err := toml.NewEncoder(&in).Encode(config.Default()); err != nil {
+		t.Fatal(err)
+	}
+	out, err := ScrubConfigTOML(in.Bytes())
+	if err != nil {
+		t.Fatalf("ScrubConfigTOML: %v", err)
+	}
+	keyPaths := func(data []byte) map[string]bool {
+		var decoded map[string]any
+		if _, err := toml.Decode(string(data), &decoded); err != nil {
+			t.Fatalf("decode: %v\n%s", err, data)
+		}
+		paths := map[string]bool{}
+		var walk func(prefix string, value any)
+		walk = func(prefix string, value any) {
+			switch v := value.(type) {
+			case map[string]any:
+				for key, elem := range v {
+					paths[prefix+"."+key] = true
+					walk(prefix+"."+key, elem)
+				}
+			case []map[string]any:
+				for _, elem := range v {
+					walk(prefix+"[]", elem)
+				}
+			case []any:
+				for _, elem := range v {
+					walk(prefix+"[]", elem)
+				}
+			}
+		}
+		walk("", decoded)
+		return paths
+	}
+	before, after := keyPaths(in.Bytes()), keyPaths(out)
+	// The scrubber drops these two by design.
+	delete(before, ".encryption.key_command")
+	delete(before, ".encryption.keyring")
+	if len(before) < 50 {
+		t.Fatalf("default config has only %d key paths; the walk is not seeing it", len(before))
+	}
+	for path := range before {
+		if !after[path] {
+			t.Errorf("scrub lost or renamed the default config key %s", path)
+		}
+	}
+	for path := range after {
+		if !before[path] {
+			t.Errorf("scrub added the key %s", path)
+		}
+	}
+	var decoded struct {
+		Notifications struct {
+			Webhook struct {
+				Template string `toml:"template"`
+			} `toml:"webhook"`
+		} `toml:"notifications"`
+	}
+	if _, err := toml.Decode(string(out), &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if want := config.Default().Notifications.Webhook.Template; want == "" || decoded.Notifications.Webhook.Template != want {
+		t.Errorf("default webhook template = %q, want it kept as %q", decoded.Notifications.Webhook.Template, want)
 	}
 }

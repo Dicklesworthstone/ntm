@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"text/template/parse"
 
 	"github.com/BurntSushi/toml"
 )
@@ -41,6 +42,18 @@ const ConfigCredentialMarker = "<set>"
 //     closed: under a URL-named key (url, uri, endpoint, address), or when
 //     it holds "://" or a user:password@ form, it becomes
 //     ConfigCredentialMarker whole.
+//   - A webhook payload template (notifications.webhook.template) stays
+//     readable only when its literal text and constants are plain words; a
+//     payload can carry a service's token in its text (a Pushover body), so
+//     any other template becomes ConfigCredentialMarker with its length and
+//     the fields it uses (scrubConfigTemplate).
+//   - A table key name that may itself be a credential (a token used as a
+//     table name, a webhook URL as a key) becomes ConfigCredentialMarker,
+//     numbered <set-2>, <set-3>... when a table holds several; under a
+//     credential table (headers, env, secrets) any name that is not plain
+//     words does. Header and variable names such as Authorization and
+//     DEPLOY_KEY, and model names such as claude-3-5-sonnet-20241022, stay
+//     (configNameMayHoldCredential).
 //
 // Everything else is kept readable. Callers still run regex redaction over
 // the result for secrets embedded in free-form values such as commands.
@@ -132,6 +145,7 @@ func isConfigCount(name string, value any) bool {
 }
 
 func scrubConfigTable(table map[string]any, inWebhook bool) {
+	var secretKeys []string
 	for key, value := range table {
 		name := normalizeConfigKey(key)
 		switch {
@@ -143,12 +157,235 @@ func scrubConfigTable(table map[string]any, inWebhook bool) {
 			} else {
 				table[key] = scrubConfigValue(value, true)
 			}
+		case inWebhook && strings.HasSuffix(name, "template"):
+			table[key] = scrubConfigTemplate(value)
 		case hasConfigKeySuffix(name, urlConfigKeySuffixes):
 			table[key] = scrubConfigAddress(value, inWebhook)
 		default:
 			table[key] = scrubConfigValue(value, inWebhook)
 		}
+		if configNameMayHoldCredential(key, inWebhook, false) {
+			secretKeys = append(secretKeys, key)
+		}
 	}
+	maskConfigKeys(table, secretKeys)
+}
+
+// configNameMayHoldCredential reports whether s, a table key name or text in
+// a webhook template, may carry a credential: the URL rules would change it
+// (a URL with a secret, a user:password@ form; with strict, any URL), or a
+// run of its letters and digits does not read as a word (plainConfigWord).
+// With strict, every run must be a word of at most 24 characters, the limit
+// for a plain URL path segment. Without it, only a run of 16 or more counts,
+// so model names (claude-3-5-sonnet-20241022, qwen2.5-coder:32b) and labels
+// stay while a token used as a name (a GitHub token, a Pushover key) does
+// not.
+func configNameMayHoldCredential(s string, inWebhook, strict bool) bool {
+	if scrubConfigURL(s, inWebhook || strict) != s {
+		return true
+	}
+	for _, run := range configWordRuns(s) {
+		if plainConfigWord(run) && (!strict || len(run) <= 24) {
+			continue
+		}
+		if strict || len(run) >= 16 {
+			return true
+		}
+	}
+	return false
+}
+
+// configWordRuns splits s into its runs of ASCII letters and digits.
+func configWordRuns(s string) []string {
+	return strings.FieldsFunc(s, func(r rune) bool {
+		return (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9')
+	})
+}
+
+// plainConfigWord reports whether run, letters and digits only, reads as a
+// word rather than a random token: its letters keep one case pattern (lower,
+// UPPER or Capitalized) and at most three digits follow them (S3, HTTP2,
+// SHA256, v1), or it is a number of at most four digits. A token mixes case
+// or interleaves digits (azGDORePK8gMaC0, 16C7e42F292c).
+func plainConfigWord(run string) bool {
+	letters := strings.TrimRight(run, "0123456789")
+	digits := len(run) - len(letters)
+	if letters == "" {
+		return digits <= 4
+	}
+	if digits > 3 || strings.ContainsAny(letters, "0123456789") {
+		return false
+	}
+	lower := strings.ToLower(letters)
+	return letters == lower || letters == strings.ToUpper(letters) || letters[1:] == lower[1:]
+}
+
+// maskConfigKeys renames each of keys in table to ConfigCredentialMarker,
+// numbered (<set-2>, <set-3>) when a table holds several, keeping its value.
+func maskConfigKeys(table map[string]any, keys []string) {
+	sort.Strings(keys)
+	n := 0
+	for _, key := range keys {
+		value := table[key]
+		delete(table, key)
+		masked := ConfigCredentialMarker
+		for {
+			n++
+			if n > 1 {
+				masked = fmt.Sprintf("<set-%d>", n)
+			}
+			if _, taken := table[masked]; !taken {
+				break
+			}
+		}
+		table[masked] = value
+	}
+}
+
+// scrubConfigTemplate keeps a webhook payload template readable when it
+// parses as a Go template and its literal text, comments and constants hold
+// only plain words (plainConfigTemplateText). Any other template may carry a
+// credential in its text (a Pushover body holds the application token and
+// user key) and becomes ConfigCredentialMarker with its length and the
+// fields it uses, so a bundle still shows what the payload draws on.
+func scrubConfigTemplate(value any) any {
+	s, ok := value.(string)
+	if !ok {
+		return maskConfigValue(value)
+	}
+	if s == "" {
+		return s
+	}
+	scan := configTemplateScan{fields: map[string]bool{}}
+	tree := parse.New("webhook")
+	tree.Mode = parse.ParseComments | parse.SkipFuncCheck
+	trees := map[string]*parse.Tree{}
+	if _, err := tree.Parse(s, "", "", trees); err != nil {
+		return fmt.Sprintf("%s (%d-byte template that does not parse)", ConfigCredentialMarker, len(s))
+	}
+	scan.node(tree.Root)
+	for _, defined := range trees {
+		scan.node(defined.Root)
+	}
+	if !scan.secret {
+		return s
+	}
+	summary := fmt.Sprintf("%s (%d-byte template", ConfigCredentialMarker, len(s))
+	if len(scan.fields) > 0 {
+		fields := make([]string, 0, len(scan.fields))
+		for field := range scan.fields {
+			fields = append(fields, field)
+		}
+		sort.Strings(fields)
+		summary += "; fields " + strings.Join(fields, " ")
+	}
+	return summary + ")"
+}
+
+// plainConfigTemplateText reports whether text, literal text or a constant
+// in a webhook template, holds only plain words: configNameMayHoldCredential
+// finds nothing in it in strict mode, and no word is credential-named (the
+// "token" of {"token":"..."}).
+func plainConfigTemplateText(text string) bool {
+	if configNameMayHoldCredential(text, true, true) {
+		return false
+	}
+	for _, run := range configWordRuns(text) {
+		if isCredentialConfigKey(strings.ToLower(run)) {
+			return false
+		}
+	}
+	return true
+}
+
+// configTemplateScan walks a parsed webhook template. Every piece of the
+// template a writer chooses is a node here (text, comments, string and number
+// constants, identifiers, template names); the rest is template grammar.
+type configTemplateScan struct {
+	secret bool
+	fields map[string]bool
+}
+
+func (s *configTemplateScan) text(text string) {
+	if !plainConfigTemplateText(text) {
+		s.secret = true
+	}
+}
+
+// idents checks names a template refers to (fields, variables, functions),
+// which a writer could also fill with a token.
+func (s *configTemplateScan) idents(idents ...string) bool {
+	for _, ident := range idents {
+		if configNameMayHoldCredential(ident, false, false) {
+			s.secret = true
+			return false
+		}
+	}
+	return true
+}
+
+func (s *configTemplateScan) node(node parse.Node) {
+	switch n := node.(type) {
+	case *parse.ListNode:
+		if n != nil {
+			for _, child := range n.Nodes {
+				s.node(child)
+			}
+		}
+	case *parse.TextNode:
+		s.text(string(n.Text))
+	case *parse.CommentNode:
+		s.text(n.Text)
+	case *parse.StringNode:
+		s.text(n.Text)
+	case *parse.NumberNode:
+		s.text(n.Text)
+	case *parse.ActionNode:
+		s.node(n.Pipe)
+	case *parse.PipeNode:
+		if n != nil {
+			for _, decl := range n.Decl {
+				s.node(decl)
+			}
+			for _, cmd := range n.Cmds {
+				s.node(cmd)
+			}
+		}
+	case *parse.CommandNode:
+		for _, arg := range n.Args {
+			s.node(arg)
+		}
+	case *parse.FieldNode:
+		if s.idents(n.Ident...) {
+			s.fields["."+strings.Join(n.Ident, ".")] = true
+		}
+	case *parse.VariableNode:
+		s.idents(n.Ident...)
+	case *parse.IdentifierNode:
+		s.idents(n.Ident)
+	case *parse.ChainNode:
+		s.idents(n.Field...)
+		s.node(n.Node)
+	case *parse.IfNode:
+		s.branch(&n.BranchNode)
+	case *parse.RangeNode:
+		s.branch(&n.BranchNode)
+	case *parse.WithNode:
+		s.branch(&n.BranchNode)
+	case *parse.TemplateNode:
+		s.text(n.Name)
+		s.node(n.Pipe)
+	case *parse.DotNode, *parse.NilNode, *parse.BoolNode, *parse.BreakNode, *parse.ContinueNode:
+	default:
+		// A node this walk does not know may hold anything.
+		s.secret = true
+	}
+}
+
+func (s *configTemplateScan) branch(n *parse.BranchNode) {
+	s.node(n.Pipe)
+	s.node(n.List)
+	s.node(n.ElseList)
 }
 
 // scrubConfigAddress scrubs the value of a URL-named key: a string, or a list
@@ -187,8 +424,10 @@ func scrubConfigValue(value any, inWebhook bool) any {
 	return value
 }
 
-// maskConfigValue replaces every leaf under a credential key, keeping table
-// keys and booleans (which only say whether something is on).
+// maskConfigValue replaces every leaf under a credential key, keeping
+// booleans (which only say whether something is on) and the table keys that
+// read as plain names (Authorization, DEPLOY_KEY); any other key under a
+// credential table may be the credential itself and is masked too.
 func maskConfigValue(value any) any {
 	switch v := value.(type) {
 	case string:
@@ -198,9 +437,14 @@ func maskConfigValue(value any) any {
 	case bool:
 		return v
 	case map[string]any:
+		var secretKeys []string
 		for key, elem := range v {
 			v[key] = maskConfigValue(elem)
+			if configNameMayHoldCredential(key, true, true) {
+				secretKeys = append(secretKeys, key)
+			}
 		}
+		maskConfigKeys(v, secretKeys)
 		return v
 	case []map[string]any:
 		for _, table := range v {
