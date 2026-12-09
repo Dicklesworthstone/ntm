@@ -53,13 +53,17 @@ type rotationDecision struct {
 	PaneID        string  // tmux pane ID (%N)
 	AgentID       string  // canonical agent ID (pane title, e.g. sess__cc_1)
 	Action        string  // "enqueued", "auto_confirmed", "auto_confirm_failed", "skipped"
-	TriggerReason string  // "usage_percent", "tokens_above", "session_age"
+	TriggerReason string  // the first trigger that fired: "usage_percent", "tokens_above", "session_age"
 	SkipReason    string  // populated when Action == "skipped"
 	UsagePct      float64 // transcript-sourced usage percentage
 	Tokens        int     // evidence: transcript context occupancy tokens
 	Limit         int     // evidence: context window (transcript-reported or models registry)
 	Source        string  // evidence: transcript file path
 	Confidence    string  // evidence: transcript freshness confidence ("high"/"medium")
+
+	// Triggers is every trigger that fired, in the order of TriggerReason's
+	// list, with the threshold each crossed; the request records all of them.
+	Triggers []ntmctx.RotationTriggerHit
 }
 
 // rotationChecker performs the per-tick transcript-usage rotation check. All
@@ -103,7 +107,7 @@ type rotationChecker struct {
 	contextLimit    func(model string) (int, bool)
 	sessionCreated  func(context.Context, string) (time.Time, bool)
 	storedPending   func(agentID string) (*ntmctx.PendingRotation, error)
-	enqueue         func(agentID, paneID string, usagePct float64, trigger ntmctx.RotationTrigger, threshold float64) *ntmctx.PendingRotation
+	enqueue         func(agentID, paneID string, usagePct float64, triggers []ntmctx.RotationTriggerHit) *ntmctx.PendingRotation
 	confirm         func(ctx context.Context, agentID string) ntmctx.RotationResult
 	publish         func(record robot.ActuationRecord)
 	publishForecast func(event robot.AttentionEvent)
@@ -210,8 +214,8 @@ func newRotationChecker(session, workDir string, coordCfg CoordinatorConfig, ntm
 		},
 		now: time.Now,
 	}
-	rc.enqueue = func(agentID, paneID string, usagePct float64, trigger ntmctx.RotationTrigger, threshold float64) *ntmctx.PendingRotation {
-		return rc.rotator.EnqueuePendingRotation(rc.session, agentID, paneID, usagePct, trigger, threshold, rc.workDir)
+	rc.enqueue = func(agentID, paneID string, usagePct float64, triggers []ntmctx.RotationTriggerHit) *ntmctx.PendingRotation {
+		return rc.rotator.EnqueuePendingRotation(rc.session, agentID, paneID, usagePct, triggers, rc.workDir)
 	}
 	rc.confirm = func(ctx context.Context, agentID string) ntmctx.RotationResult {
 		return rc.rotator.ConfirmRotationContext(ctx, agentID, ntmctx.ConfirmRotate, 0)
@@ -318,36 +322,39 @@ func (rc *rotationChecker) checkPane(ctx context.Context, pane tmux.Pane, usage 
 	// restart_if_tokens_above, and session age above
 	// restart_if_session_hours. Each individual trigger is disabled at zero.
 	//
-	// The request records its trigger and that trigger's threshold, so the
-	// rotator judges a compaction against what raised it rather than against
-	// context_rotation.rotate_threshold.
-	var trigger ntmctx.RotationTrigger
-	var triggerThreshold float64
-	switch {
-	case rc.threshold > 0 && pct > rc.threshold:
-		trigger, triggerThreshold = ntmctx.RotationTriggerUsagePercent, rc.threshold
-	case rc.restartTokensAbove > 0 && float64(usage.Tokens) > rc.restartTokensAbove:
-		trigger, triggerThreshold = ntmctx.RotationTriggerTokensAbove, rc.restartTokensAbove
-	case rc.restartSessionAge > 0 && rc.sessionCreated != nil:
+	// Every trigger is evaluated and the request records each one that fired
+	// with its threshold, so the rotator judges a compaction against all of
+	// them rather than against context_rotation.rotate_threshold or only the
+	// first. Recording only the first let a request raised by usage and by
+	// session age be compacted, which can never reset the session's age.
+	var triggers []ntmctx.RotationTriggerHit
+	if rc.threshold > 0 && pct > rc.threshold {
+		triggers = append(triggers, ntmctx.RotationTriggerHit{Trigger: ntmctx.RotationTriggerUsagePercent, Threshold: rc.threshold})
+	}
+	if rc.restartTokensAbove > 0 && float64(usage.Tokens) > rc.restartTokensAbove {
+		triggers = append(triggers, ntmctx.RotationTriggerHit{Trigger: ntmctx.RotationTriggerTokensAbove, Threshold: rc.restartTokensAbove})
+	}
+	if rc.restartSessionAge > 0 && rc.sessionCreated != nil {
 		if created, ok := rc.sessionCreated(ctx, rc.session); ok {
 			ageStart := created
 			if rotated := rc.effectivePaneRotatedAt(pane.ID, pane.Title); rotated.After(ageStart) {
 				ageStart = rotated
 			}
 			if now.Sub(ageStart) > rc.restartSessionAge {
-				trigger, triggerThreshold = ntmctx.RotationTriggerSessionAge, rc.restartSessionAge.Hours()
+				triggers = append(triggers, ntmctx.RotationTriggerHit{Trigger: ntmctx.RotationTriggerSessionAge, Threshold: rc.restartSessionAge.Hours()})
 			}
 		}
 	}
-	triggerReason := string(trigger)
-	if triggerReason == "" {
+	if len(triggers) == 0 {
 		return rotationDecision{}, false
 	}
+	triggerReason := string(triggers[0].Trigger)
 
 	decision := rotationDecision{
 		PaneID:        pane.ID,
 		AgentID:       pane.Title,
 		TriggerReason: triggerReason,
+		Triggers:      triggers,
 		UsagePct:      pct,
 		Tokens:        usage.Tokens,
 		Limit:         limit,
@@ -430,11 +437,11 @@ func (rc *rotationChecker) checkPane(ctx context.Context, pane tmux.Pane, usage 
 		}
 	}
 
-	pending := rc.enqueue(decision.AgentID, pane.ID, pct, trigger, triggerThreshold)
+	pending := rc.enqueue(decision.AgentID, pane.ID, pct, triggers)
 	decision.Action = "enqueued"
 	slog.Info("context rotation enqueued from transcript usage",
 		"session", rc.session, "pane", pane.ID, "agent", decision.AgentID,
-		"trigger", triggerReason,
+		"trigger", triggerReason, "triggers", rotationTriggerNames(triggers),
 		"usage_percent", pct, "threshold", rc.threshold,
 		"tokens", usage.Tokens, "limit", limit,
 		"source", usage.Path, "confidence", decision.Confidence,
@@ -461,7 +468,13 @@ func (rc *rotationChecker) checkPane(ctx context.Context, pane tmux.Pane, usage 
 	result := rc.confirm(ctx, decision.AgentID)
 	if result.Success {
 		decision.Action = "auto_confirmed"
-		rc.recordPaneRotation(pane.ID, decision.AgentID, result.NewPaneID, result.NewAgentID, rc.now())
+		// Only a replacement restarts the pane's session-age clock. A
+		// confirmation that compaction resolved (aborted, no new pane) kept
+		// the same conversation and process: restarting the clock there
+		// suppressed a due session_age trigger for another full period.
+		if strings.TrimSpace(result.NewPaneID) != "" {
+			rc.recordPaneRotation(pane.ID, decision.AgentID, result.NewPaneID, result.NewAgentID, rc.now())
+		}
 		slog.Info("context rotation auto-confirmed",
 			"session", rc.session, "agent", decision.AgentID,
 			"new_agent", result.NewAgentID, "new_pane", result.NewPaneID,
@@ -546,15 +559,29 @@ func (rc *rotationChecker) reportSkip(decision rotationDecision) {
 	})
 }
 
+// triggerSummary describes every trigger that fired for a decision.
 func (rc *rotationChecker) triggerSummary(decision rotationDecision) string {
-	switch decision.TriggerReason {
-	case "tokens_above":
-		return fmt.Sprintf("transcript tokens %d > threshold %.0f", decision.Tokens, rc.restartTokensAbove)
-	case "session_age":
-		return fmt.Sprintf("session age > threshold %s", rc.restartSessionAge)
-	default:
-		return fmt.Sprintf("transcript usage %.1f%% > threshold %.1f%%", decision.UsagePct, rc.threshold)
+	parts := make([]string, 0, len(decision.Triggers))
+	for _, hit := range decision.Triggers {
+		switch hit.Trigger {
+		case ntmctx.RotationTriggerTokensAbove:
+			parts = append(parts, fmt.Sprintf("transcript tokens %d > threshold %.0f", decision.Tokens, hit.Threshold))
+		case ntmctx.RotationTriggerSessionAge:
+			parts = append(parts, fmt.Sprintf("session age > threshold %s", time.Duration(hit.Threshold*float64(time.Hour))))
+		default:
+			parts = append(parts, fmt.Sprintf("transcript usage %.1f%% > threshold %.1f%%", decision.UsagePct, hit.Threshold))
+		}
 	}
+	return strings.Join(parts, "; ")
+}
+
+// rotationTriggerNames lists the triggers that fired, for logs.
+func rotationTriggerNames(triggers []ntmctx.RotationTriggerHit) []string {
+	names := make([]string, len(triggers))
+	for i, hit := range triggers {
+		names[i] = string(hit.Trigger)
+	}
+	return names
 }
 
 // publishDecision fills the shared actuation-record fields and publishes to
@@ -712,7 +739,7 @@ func (rc *rotationChecker) resolvePaneTranscriptsContext(ctx context.Context, pa
 	}
 	// The attribution budget is NTM's own, not a verdict on tmux: the
 	// production tmux probes it bounds see its end as a cancellation (see
-	// newRotationChecker and rotationFleetPanes).
+	// newRotationChecker and budgetedFleetPanes).
 	ctx, cancel := context.WithTimeout(ctx, rotationAttributionTimeout)
 	defer cancel()
 	refs := make([]ntmctx.PaneTranscriptRef, 0, len(panes))
@@ -808,10 +835,15 @@ func (rc *rotationChecker) resolvePaneTranscriptsContext(ctx context.Context, pa
 	return rc.resolveServerScopedTranscripts(ctx, refs, known)
 }
 
-// rotationFleetPanes is the production server-wide pane inventory for
-// attribution. ctx carries the attribution budget; tmux sees its end as a
-// cancellation, as the production cwd and capture probes do.
-func rotationFleetPanes(ctx context.Context) (map[string][]tmux.Pane, error) {
+// budgetedFleetPanes is the production server-wide pane inventory taken
+// under an NTM budget: rotation attribution's, and lost-owner recovery's
+// (verifyAssignmentOwnerLoss). ctx carries the budget; tmux sees its end as a
+// cancellation, as the production cwd and capture probes do, and no listing
+// is issued once it has ended.
+func budgetedFleetPanes(ctx context.Context) (map[string][]tmux.Pane, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	tmuxCtx, stop := alerts.DeadlineAsCancel(ctx)
 	defer stop()
 	return tmux.GetAllPanesContext(tmuxCtx)
@@ -836,7 +868,7 @@ func (rc *rotationChecker) resolveServerScopedTranscripts(ctx context.Context, t
 	defer cancel()
 	list := rc.allPanes
 	if list == nil {
-		list = rotationFleetPanes
+		list = budgetedFleetPanes
 	}
 	inventory, err := list(ctx)
 	if err != nil || ctx.Err() != nil {

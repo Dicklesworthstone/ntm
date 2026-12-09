@@ -2,6 +2,7 @@ package coordinator
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -129,8 +130,8 @@ func newRotationTestEnv(t *testing.T, threshold float64, autoConfirm bool, panes
 		},
 		now: time.Now,
 	}
-	rc.enqueue = func(agentID, paneID string, usagePct float64, trigger ntmctx.RotationTrigger, threshold float64) *ntmctx.PendingRotation {
-		return rc.rotator.EnqueuePendingRotation(rc.session, agentID, paneID, usagePct, trigger, threshold, rc.workDir)
+	rc.enqueue = func(agentID, paneID string, usagePct float64, triggers []ntmctx.RotationTriggerHit) *ntmctx.PendingRotation {
+		return rc.rotator.EnqueuePendingRotation(rc.session, agentID, paneID, usagePct, triggers, rc.workDir)
 	}
 	rc.confirm = func(_ context.Context, agentID string) ntmctx.RotationResult {
 		env.confirmed = append(env.confirmed, agentID)
@@ -1000,11 +1001,17 @@ func TestMaybeCheckContextRotation_DefaultOffBuildsNothing(t *testing.T) {
 	if checker == nil {
 		t.Fatal("expected rotation checker when Rotation.Enabled=true with threshold triggers")
 	}
-	if got := checker.triggerSummary(rotationDecision{TriggerReason: "tokens_above", Tokens: 120000}); !strings.Contains(got, "120000") || strings.Contains(got, "0.0%") {
+	tokensHit := ntmctx.RotationTriggerHit{Trigger: ntmctx.RotationTriggerTokensAbove, Threshold: checker.restartTokensAbove}
+	ageHit := ntmctx.RotationTriggerHit{Trigger: ntmctx.RotationTriggerSessionAge, Threshold: checker.restartSessionAge.Hours()}
+	if got := checker.triggerSummary(rotationDecision{TriggerReason: "tokens_above", Triggers: []ntmctx.RotationTriggerHit{tokensHit}, Tokens: 120000}); !strings.Contains(got, "120000") || strings.Contains(got, "0.0%") {
 		t.Fatalf("unexpected tokens_above summary: %q", got)
 	}
-	if got := checker.triggerSummary(rotationDecision{TriggerReason: "session_age"}); !strings.Contains(got, "session age") || strings.Contains(got, "0.0%") {
+	if got := checker.triggerSummary(rotationDecision{TriggerReason: "session_age", Triggers: []ntmctx.RotationTriggerHit{ageHit}}); !strings.Contains(got, "session age") || strings.Contains(got, "0.0%") {
 		t.Fatalf("unexpected session_age summary: %q", got)
+	}
+	// bd-1j9to: every trigger that fired is described.
+	if got := checker.triggerSummary(rotationDecision{TriggerReason: "tokens_above", Triggers: []ntmctx.RotationTriggerHit{tokensHit, ageHit}, Tokens: 120000}); !strings.Contains(got, "transcript tokens 120000 > threshold 100000") || !strings.Contains(got, "session age > threshold 8h0m0s") {
+		t.Fatalf("summary of two triggers = %q, want both described", got)
 	}
 }
 
@@ -1343,8 +1350,8 @@ func TestRotationChecker_UsageThresholdDoesNotLeakDisabledThresholdsAndSessionAg
 		},
 		capturePane:   func(context.Context, string, int) (string, error) { return "claude> ", nil },
 		storedPending: func(string) (*ntmctx.PendingRotation, error) { return nil, nil },
-		enqueue: func(agentID, paneID string, usagePct float64, trigger ntmctx.RotationTrigger, threshold float64) *ntmctx.PendingRotation {
-			return &ntmctx.PendingRotation{AgentID: agentID, PaneID: paneID, ContextPercent: usagePct, Trigger: trigger, TriggerThreshold: threshold}
+		enqueue: func(agentID, paneID string, usagePct float64, triggers []ntmctx.RotationTriggerHit) *ntmctx.PendingRotation {
+			return &ntmctx.PendingRotation{AgentID: agentID, PaneID: paneID, ContextPercent: usagePct, Triggers: triggers}
 		},
 		confirm: func(context.Context, string) ntmctx.RotationResult {
 			confirmCalls++
@@ -1363,5 +1370,151 @@ func TestRotationChecker_UsageThresholdDoesNotLeakDisabledThresholdsAndSessionAg
 	second := rc.runOnce(context.Background())
 	if len(second) != 0 || confirmCalls != 1 {
 		t.Fatalf("cycle 2 re-triggered session_age loop: decisions=%+v confirmCalls=%d", second, confirmCalls)
+	}
+}
+
+// S3-F1: an auto-confirmed request that compaction resolved (the rotator's
+// compaction-first path: aborted, no replacement pane) kept the same
+// conversation and process, but the checker recorded it as a pane rotation.
+// That restarted the pane's session-age clock, so a pane that reached
+// restart_if_session_hours an hour later went another full period without
+// its session_age trigger.
+func TestRotationCheckerCompactionResolvedAutoConfirmKeepsTheSessionAgeClock(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+	// 7.5h old: under the 8h restart_if_session_hours on the first cycle.
+	sessionCreated := now.Add(-7*time.Hour - 30*time.Minute)
+	tokens := 170000 // 85% of 200k: over the 80% usage threshold
+	session := testSessionName(t, "s3-age")
+	pane := ccPane(testPaneID(t), session+"__cc_1")
+	var enqueued [][]ntmctx.RotationTriggerHit
+	confirmCalls := 0
+	rc := &rotationChecker{
+		lifecycle:         rotation.NewLifecycleCoordinator(),
+		session:           session,
+		threshold:         80,
+		restartSessionAge: 8 * time.Hour,
+		autoConfirm:       true,
+		getPanes:          func(context.Context, string) ([]tmux.Pane, error) { return []tmux.Pane{pane}, nil },
+		paneCwd:           func(string) (string, bool) { return "/tmp/proj", true },
+		sessionCreated:    func(context.Context, string) (time.Time, bool) { return sessionCreated, true },
+		transcriptUsage: func(_, _ string) (*ntmctx.TranscriptUsage, bool) {
+			return &ntmctx.TranscriptUsage{Tokens: tokens, ContextWindow: 200000, UpdatedAt: now}, true
+		},
+		capturePane:   func(context.Context, string, int) (string, error) { return idleCapture, nil },
+		storedPending: func(string) (*ntmctx.PendingRotation, error) { return nil, nil },
+		enqueue: func(agentID, paneID string, usagePct float64, triggers []ntmctx.RotationTriggerHit) *ntmctx.PendingRotation {
+			enqueued = append(enqueued, triggers)
+			return &ntmctx.PendingRotation{AgentID: agentID, PaneID: paneID, ContextPercent: usagePct, Triggers: triggers}
+		},
+		confirm: func(context.Context, string) ntmctx.RotationResult {
+			confirmCalls++
+			if confirmCalls == 1 {
+				// rotateAgentContext's result when compaction-first resolved
+				// the request: no replacement.
+				tokens = 100000
+				return ntmctx.RotationResult{Success: true, State: ntmctx.RotationStateAborted, Error: "compaction succeeded, rotation not needed"}
+			}
+			return ntmctx.RotationResult{Success: true, State: ntmctx.RotationStateCompleted, NewAgentID: pane.Title, NewPaneID: pane.ID}
+		},
+		now: func() time.Time { return now },
+	}
+
+	first := rc.runOnce(context.Background())
+	if len(first) != 1 || first[0].TriggerReason != "usage_percent" || first[0].Action != "auto_confirmed" {
+		t.Fatalf("cycle 1 = %+v, want one auto-confirmed usage_percent request", first)
+	}
+	// An hour later the session is 8.5h old and compaction kept it.
+	now = now.Add(time.Hour)
+	second := rc.runOnce(context.Background())
+	if len(second) != 1 || second[0].TriggerReason != "session_age" || second[0].Action != "auto_confirmed" {
+		t.Fatalf("cycle 2 = %+v (pane rotated at %v), want session_age: compaction kept the 8.5h-old conversation",
+			second, rc.effectivePaneRotatedAt(pane.ID, pane.Title))
+	}
+	// A real replacement does restart the clock.
+	now = now.Add(5 * time.Minute)
+	if third := rc.runOnce(context.Background()); len(third) != 0 || confirmCalls != 2 {
+		t.Fatalf("cycle 3 = %+v (confirm calls %d), want nothing right after a replacement", third, confirmCalls)
+	}
+	want := [][]ntmctx.RotationTriggerHit{
+		{{Trigger: ntmctx.RotationTriggerUsagePercent, Threshold: 80}},
+		{{Trigger: ntmctx.RotationTriggerSessionAge, Threshold: 8}},
+	}
+	if fmt.Sprint(enqueued) != fmt.Sprint(want) {
+		t.Fatalf("requests raised by %v, want %v", enqueued, want)
+	}
+}
+
+// bd-1j9to: the checker evaluated usage, then tokens, then session age, and
+// recorded only the first that fired, so a request raised by usage and by
+// session age was judged as a usage request and compacted. It now records
+// every trigger that fired, with its threshold, through the production
+// enqueue path; the first remains the decision's reason and is repeated as
+// the stored single trigger for builds that read only that.
+func TestRotationCheckerRecordsEveryTriggerThatFired(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pending.jsonl")
+	original := ntmctx.DefaultPendingRotationStore
+	ntmctx.DefaultPendingRotationStore = ntmctx.NewPendingRotationStoreWithPath(path)
+	t.Cleanup(func() { ntmctx.DefaultPendingRotationStore = original })
+
+	now := time.Now()
+	cfg := config.Default()
+	cfg.Rotation.Enabled = true
+	cfg.Rotation.Thresholds.RestartIfTokensAbove = 120000
+	cfg.Rotation.Thresholds.RestartIfSessionHours = 8
+	session := testSessionName(t, "every-trigger")
+	rc := newRotationChecker(session, t.TempDir(), CoordinatorConfig{RotationUsageThreshold: 80}, cfg)
+	if rc == nil {
+		t.Fatal("rotation checker not built")
+	}
+	pane := ccPane(testPaneID(t), session+"__cc_1")
+	cwd := t.TempDir()
+	rc.lifecycle = rotation.NewLifecycleCoordinator()
+	rc.getPanes = func(context.Context, string) ([]tmux.Pane, error) { return []tmux.Pane{pane}, nil }
+	rc.paneCwdContext = func(context.Context, string) (string, bool) { return cwd, true }
+	rc.processUsageContext = func(context.Context, string, int) (*ntmctx.TranscriptUsage, bool) { return nil, false }
+	// 170k of 200k: 85% (over 80%) and over 120k tokens, in a 10h-old session.
+	rc.transcriptUsage = func(string, string) (*ntmctx.TranscriptUsage, bool) {
+		return &ntmctx.TranscriptUsage{Tokens: 170000, ContextWindow: 200000, UpdatedAt: now}, true
+	}
+	rc.capturePane = func(context.Context, string, int) (string, error) { return idleCapture, nil }
+	rc.sessionCreated = func(context.Context, string) (time.Time, bool) { return now.Add(-10 * time.Hour), true }
+	rc.lastPaneRotatedAt = func(string, string, string) (time.Time, bool) { return time.Time{}, false }
+	var published []robot.ActuationRecord
+	rc.publish = func(record robot.ActuationRecord) { published = append(published, record) }
+	rc.publishForecast = nil
+
+	decisions := rc.runOnce(t.Context())
+	if len(decisions) != 1 || decisions[0].Action != "enqueued" || decisions[0].TriggerReason != "usage_percent" {
+		t.Fatalf("decisions = %+v, want one request led by usage_percent", decisions)
+	}
+	stored, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var request struct {
+		Triggers []struct {
+			Trigger   string  `json:"trigger"`
+			Threshold float64 `json:"threshold"`
+		} `json:"triggers"`
+		Trigger          string  `json:"trigger"`
+		TriggerThreshold float64 `json:"trigger_threshold"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(string(stored))), &request); err != nil {
+		t.Fatalf("stored request %q: %v", stored, err)
+	}
+	got := make([]string, len(request.Triggers))
+	for i, hit := range request.Triggers {
+		got[i] = fmt.Sprintf("%s@%g", hit.Trigger, hit.Threshold)
+	}
+	if want := "usage_percent@80 tokens_above@120000 session_age@8"; strings.Join(got, " ") != want ||
+		request.Trigger != "usage_percent" || request.TriggerThreshold != 80 {
+		t.Fatalf("stored triggers = %v (single %s@%g), want %s with usage_percent@80 as the single trigger:\n%s",
+			got, request.Trigger, request.TriggerThreshold, want, stored)
+	}
+	if len(published) == 0 || !strings.Contains(published[0].Summary, "transcript usage 85.0% > threshold 80.0%") ||
+		!strings.Contains(published[0].Summary, "transcript tokens 170000 > threshold 120000") ||
+		!strings.Contains(published[0].Summary, "session age > threshold 8h0m0s") {
+		t.Fatalf("published request = %+v, want every trigger in its summary", published)
 	}
 }

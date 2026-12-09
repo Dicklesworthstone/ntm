@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Dicklesworthstone/ntm/internal/agentmail"
+	assignpkg "github.com/Dicklesworthstone/ntm/internal/assign"
 	assignmentstore "github.com/Dicklesworthstone/ntm/internal/assignment"
 	"github.com/Dicklesworthstone/ntm/internal/bv"
 	"github.com/Dicklesworthstone/ntm/internal/config"
@@ -5621,10 +5622,11 @@ func approxEqual(got, want float64) bool {
 // that printed no gauge and one that had printed its low-context warning both
 // scored as 0% used and took work from a measured Codex pane at 60%
 // (bd-c9zvh). Scoring now reads context the way the CLI and robot planners
-// do: the warning counts for the 80% it certifies, and the unreported pane is
-// scored at the measured panes' mean, 70%. A 50% threshold makes all three
-// readings visible; the production 80% threshold penalizes none of them
-// (TestAssignWorkScoresUnreportedContextAtMeasuredMean covers that config).
+// do: the warning counts for the 81% it certifies (usage strictly above 80%,
+// bd-1j9to), and the unreported pane is scored at the measured panes' mean,
+// 70.5%. A 50% threshold makes all three readings visible
+// (TestAssignWorkScoresUnreportedContextAtMeasuredMean covers the production
+// 80% threshold).
 func TestScoreAndSelectAssignmentsReadsUnreportedContextAtMeasuredMean(t *testing.T) {
 	t.Parallel()
 	c := New(testSessionName(t, "context-scoring"), t.TempDir(), nil, "Coordinator")
@@ -5645,8 +5647,8 @@ func TestScoreAndSelectAssignmentsReadsUnreportedContextAtMeasuredMean(t *testin
 		penalty    float64
 	}{
 		{swarm.codex, "codex gauge at 60%", 0.05},
-		{swarm.warned, "claude low-context warning (80%)", 0.15},
-		{swarm.unknown, "claude reporting nothing (measured mean 70%)", 0.10},
+		{swarm.warned, "claude low-context warning (81%)", 0.155},
+		{swarm.unknown, "claude reporting nothing (measured mean 70.5%)", 0.1025},
 	} {
 		if got, ok := penalties[want.pane]; !ok || !approxEqual(got, want.penalty) {
 			t.Errorf("%s: context penalty = %v (scored: %v), want %v", want.name, got, ok, want.penalty)
@@ -5661,8 +5663,10 @@ func TestScoreAndSelectAssignmentsReadsUnreportedContextAtMeasuredMean(t *testin
 
 // AssignWork, at the production score config, scored an unmeasured Claude
 // pane as 0% used beside a measured Codex pane at 90% (bd-c9zvh). It is now
-// scored at the measured panes' mean (90% and the warned pane's 80%: 85%), so
-// it carries the penalty of that reading instead of none.
+// scored at the measured panes' mean (90% and the warned pane's 81%: 85.5%),
+// so it carries the penalty of that reading instead of none. The warned pane
+// is penalized too: its warning certifies usage above the 80% threshold
+// (bd-1j9to); counted as exactly 80% it scored as if it had room.
 func TestAssignWorkScoresUnreportedContextAtMeasuredMean(t *testing.T) {
 	t.Parallel()
 	c := New(testSessionName(t, "context-assign"), t.TempDir(), nil, "Coordinator")
@@ -5708,11 +5712,78 @@ func TestAssignWorkScoresUnreportedContextAtMeasuredMean(t *testing.T) {
 		score      float64
 	}{
 		{swarm.codex, "codex gauge at 90%", 0.45},
-		{swarm.warned, "claude low-context warning (80%)", 0.5},
-		{swarm.unknown, "claude reporting nothing (measured mean 85%)", 0.475},
+		{swarm.warned, "claude low-context warning (81%)", 0.495},
+		{swarm.unknown, "claude reporting nothing (measured mean 85.5%)", 0.4725},
 	} {
 		if got, ok := scores[want.pane]; !ok || !approxEqual(got, want.score) {
 			t.Errorf("%s: assignment score = %v (assigned: %v), want %v", want.name, got, ok, want.score)
 		}
+	}
+}
+
+// bd-1j9to: a Claude low-context warning certifies usage strictly above 80%
+// (the parser raises the flag on remaining context below 20%), but it counted
+// as exactly 80%, which the coordinator's default 80% threshold does not
+// penalize: it penalizes usage above the threshold. Beside a Codex pane whose
+// gauge reads 80% and a Claude pane that reported nothing (scored at the
+// measured mean), the warned pane, certainly the fullest, took no penalty and
+// tied for work. It is penalized at the default threshold now, so it is the
+// last to get work. A warning alone must still never trip the assign
+// planners' availability gate (MaxContextUsage 90%) or context_high (95%).
+func TestWarnedPaneIsPenalizedAtTheDefaultThresholdButNeverGated(t *testing.T) {
+	t.Parallel()
+	c := New(testSessionName(t, "context-warning"), t.TempDir(), nil, "Coordinator")
+	swarm := observeMixedContextSwarm(t, c, 20)
+	candidates := c.getAssignmentCandidates()
+	if len(candidates) != 3 {
+		t.Fatalf("assignment candidates = %d, want the three idle panes: %+v", len(candidates), c.GetAgents())
+	}
+	cfg := DefaultScoreConfig()
+	if cfg.ContextThreshold != 80 || !cfg.BudgetAware {
+		t.Fatalf("default score config = %+v, want the budget-aware 80%% threshold this test is about", cfg)
+	}
+	penalties := make(map[string]float64)
+	for _, scored := range ScoreAndSelectAssignments(candidates, mixedContextSwarmWork("bd-a", "bd-b", "bd-c"), cfg, nil) {
+		penalties[scored.Agent.PaneID] = scored.ScoreBreakdown.ContextPenalty
+	}
+	if penalties[swarm.warned] <= 0 || penalties[swarm.warned] <= penalties[swarm.unknown] || penalties[swarm.unknown] <= penalties[swarm.codex] {
+		t.Fatalf("context penalties: warned %v, unknown %v, codex at 80%% %v; want the warned pane penalized above the threshold and most",
+			penalties[swarm.warned], penalties[swarm.unknown], penalties[swarm.codex])
+	}
+	selected := ScoreAndSelectAssignments(candidates, mixedContextSwarmWork("bd-one", "bd-two"), cfg, nil)
+	if len(selected) != 2 {
+		t.Fatalf("two tasks were assigned to %d panes: %+v", len(selected), selected)
+	}
+	for _, scored := range selected {
+		if scored.Agent.PaneID == swarm.warned {
+			t.Fatalf("two tasks went to %+v: the warned pane, certainly above 80%%, took work from panes that are not", selected)
+		}
+	}
+
+	var warned *AgentState
+	for _, agent := range candidates {
+		if agent.PaneID == swarm.warned {
+			warned = agent
+		}
+	}
+	fraction, reported := contextUsageFraction(warned.ContextUsage, warned.ContextSource)
+	if !reported || fraction <= 0.80 || fraction > assignpkg.DefaultMatcherConfig().MaxContextUsage {
+		t.Fatalf("warning reads as %v (reported %v), want above 80%% and within the matcher's %v availability gate",
+			fraction, reported, assignpkg.DefaultMatcherConfig().MaxContextUsage)
+	}
+	plan := assignpkg.PlanAllocations(assignpkg.AllocationInput{
+		ReadyBeads: []assignpkg.AllocationReadyBead{{ID: "bd-one", Title: "Fix bd-one", Priority: 2}},
+		Agents: []assignpkg.AllocationAgent{{ID: warned.PaneID, Session: c.session, PaneID: warned.PaneID,
+			AgentType: tmux.AgentClaude, Idle: true, ContextUsage: fraction}},
+	})
+	for _, row := range plan.Logs {
+		for _, reason := range row.ReasonCodes {
+			if reason == assignpkg.AllocationReasonContextHigh {
+				t.Fatalf("a warning alone tripped context_high: %+v", plan)
+			}
+		}
+	}
+	if len(plan.Recommendations) != 1 {
+		t.Fatalf("the warned pane was not placeable on its warning alone: %+v", plan)
 	}
 }

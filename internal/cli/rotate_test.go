@@ -28,6 +28,7 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/resilience"
 	"github.com/Dicklesworthstone/ntm/internal/rotation"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
+	"github.com/spf13/cobra"
 )
 
 // Exercise the public command against the actual rotation engine and recording
@@ -1009,6 +1010,41 @@ func TestContextConfirmCommandUsesBoundTranscriptSummary(t *testing.T) {
 				t.Fatalf("untrusted transcript affected original or replacement: %+v, %v; pending=%+v\n%s", result, err, stored, log)
 			}
 		})
+	}
+}
+
+// S3-F3: `rotate context confirm --action=compact` on a request raised by
+// session age sent /compact, rewrote the conversation and then reported the
+// rotation still due: compaction can never resolve session age. It is refused
+// before any pane is touched, with the actions that can resolve it, exits
+// non-zero, and leaves the request open for them. Not parallel: it redirects
+// the package-level pending store.
+func TestContextConfirmCompactRefusesASessionAgeRequest(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pending.jsonl")
+	original := ctxmon.DefaultPendingRotationStore
+	ctxmon.DefaultPendingRotationStore = ctxmon.NewPendingRotationStoreWithPath(path)
+	t.Cleanup(func() { ctxmon.DefaultPendingRotationStore = original })
+	timeout := time.Now().Add(time.Hour).UTC().Format(time.RFC3339Nano)
+	stored := `{"agent_id":"demo__cc_1","session_name":"demo","pane_id":"%1","context_percent":40,"created_at":"2026-12-01T00:00:00Z","timeout_at":"` + timeout + `","work_dir":"/work","trigger":"session_age","trigger_threshold":8}` + "\n"
+	if err := os.WriteFile(path, []byte(stored), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := &cobra.Command{}
+	cmd.SetContext(t.Context())
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+
+	err := runContextRotationConfirm(cmd, "demo__cc_1", "compact", 30, false)
+	if !errors.Is(err, errJSONFailure) {
+		t.Fatalf("confirm --action=compact of a session-age request returned %v, want the failure exit", err)
+	}
+	if text := out.String(); !strings.Contains(text, "refusing to compact") || !strings.Contains(text, "session age") ||
+		!strings.Contains(text, "choose rotate, postpone or ignore") {
+		t.Fatalf("output = %q, want the refusal and the actions that can resolve the request", text)
+	}
+	pending, err := ctxmon.DefaultPendingRotationStore.Get("demo__cc_1")
+	if err != nil || pending == nil || pending.SelectedAction != "" || pending.ExecutionState != "" {
+		t.Fatalf("request after the refusal = %+v (%v), want it open for another action", pending, err)
 	}
 }
 

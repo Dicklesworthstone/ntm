@@ -8,10 +8,10 @@ import (
 	"time"
 
 	"github.com/Dicklesworthstone/ntm/internal/agentmail"
+	"github.com/Dicklesworthstone/ntm/internal/alerts"
 	assignmentstore "github.com/Dicklesworthstone/ntm/internal/assignment"
 	"github.com/Dicklesworthstone/ntm/internal/bv"
 	"github.com/Dicklesworthstone/ntm/internal/status"
-	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
 
 // reconcileLostAssignments recovers delivered work whose bound physical pane
@@ -138,7 +138,17 @@ func (c *SessionCoordinator) verifyAssignmentOwnerLoss(ctx context.Context, curr
 	// Refresh after acquiring the cleanup lock and after the claim lookup. An
 	// unrelated capture failure may coexist with complete topology; a failed
 	// list must invalidate it. Never use eligible agents as a topology proxy.
-	observationErr := c.Observe(ctx)
+	//
+	// The 30-second budget is NTM's own, not a verdict on tmux: the
+	// observation's tmux calls see its end as a cancellation, which tmux's
+	// process-wide circuit breaker does not count (an expired deadline counts
+	// as a wedged server), and none is issued once it has ended.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	observeCtx, stopObserving := alerts.DeadlineAsCancel(ctx)
+	observationErr := c.Observe(observeCtx)
+	stopObserving()
 	if err := ctx.Err(); err != nil {
 		return errors.Join(observationErr, err)
 	}
@@ -175,7 +185,9 @@ func (c *SessionCoordinator) verifyAssignmentOwnerLoss(ctx context.Context, curr
 	// recipient rebound in another live session for this same project.
 	listAll := c.allPanesForRecoveryFn
 	if listAll == nil {
-		listAll = tmux.GetAllPanesContext
+		// The same budget: a cancellation to tmux, and no listing once it
+		// has ended.
+		listAll = budgetedFleetPanes
 	}
 	allObservedAt := time.Now()
 	allPanes, err := listAll(ctx)

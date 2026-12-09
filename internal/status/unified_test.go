@@ -1263,7 +1263,10 @@ codex> `
 // Most agents print no context gauge, so a status must say whether its
 // context usage was measured: a 0 the agent never reported is not an empty
 // window. A Claude low-context warning stands for the parser's IsContextLow
-// threshold (remaining below 20%), so it reads as 80% used.
+// flag, raised on remaining context strictly below 20%, so it certifies usage
+// strictly above 80%: it reads as 81% used, the least whole percentage above
+// that bound (bd-1j9to; at exactly 80% it tied the coordinator's default 80%
+// threshold and took no penalty).
 func TestAnalyzeReportsWhereContextUsageCameFrom(t *testing.T) {
 	d := NewDetector()
 	idleSince := time.Now().Add(-time.Hour)
@@ -1284,7 +1287,7 @@ func TestAnalyzeReportsWhereContextUsageCameFrom(t *testing.T) {
 		{"codex gauge with a fresh window", "codex", codexComposer + "100% context left\n", ContextSourceGauge, 0, 0, true},
 		{"codex footer off screen", "codex", codexComposer, ContextSourceNone, 0, 0, false},
 		{"claude reports nothing", "claude", claudeComposer, ContextSourceNone, 0, 0, false},
-		{"claude low-context warning", "claude", "Tip: This conversation is getting long. Consider starting a new conversation.\n" + claudeComposer, ContextSourceWarning, 0, 0.8, true},
+		{"claude low-context warning", "claude", "Tip: This conversation is getting long. Consider starting a new conversation.\n" + claudeComposer, ContextSourceWarning, 0, 0.81, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			status := d.Analyze("%1", "pane", tc.agentType, tc.output, idleSince)
@@ -1292,6 +1295,10 @@ func TestAnalyzeReportsWhereContextUsageCameFrom(t *testing.T) {
 			if status.ContextSource != tc.source || status.ContextUsage != tc.usage || fraction != tc.fraction || reported != tc.reported {
 				t.Fatalf("source=%q usage=%v fraction=%v reported=%v, want %q %v %v %v",
 					status.ContextSource, status.ContextUsage, fraction, reported, tc.source, tc.usage, tc.fraction, tc.reported)
+			}
+			// The warning is above the bound the parser's flag excludes.
+			if bound := (100 - agent.DefaultParserConfig().ContextLowThreshold) / 100; tc.source == ContextSourceWarning && fraction <= bound {
+				t.Fatalf("a warning reads as %v, which does not exceed the %v bound it certifies usage is above", fraction, bound)
 			}
 		})
 	}

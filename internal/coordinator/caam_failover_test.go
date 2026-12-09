@@ -1664,6 +1664,66 @@ func TestFailoverProviderKeepsAntigravityOnItsOwnCAAMTool(t *testing.T) {
 	}
 }
 
+// bd-0y8oj: after a verified native restart, failover waits up to ten
+// seconds, NTM's own budget, for proof that the replacement resumed the same
+// conversation. Its tmux reads ran with that budget's deadline, which tmux's
+// process-wide circuit breaker counts as a wedged server when it expires:
+// five recoveries whose confirmation ran out mid-read refused every tmux
+// command in the process. The production reads must see the budget's end as
+// a cancellation, none may be issued once it has ended, and the wait reports
+// its own outcome; a call's own timeout must still count. tmux here answers
+// its version, and logs and hangs on everything else.
+func TestFailoverConfirmationBudgetLeavesTheBreakerClosed(t *testing.T) {
+	dir := t.TempDir()
+	stub, calls := filepath.Join(dir, "tmux"), filepath.Join(dir, "calls")
+	script := "#!/bin/sh\ncase \"$1\" in\n  -V) echo 'tmux 3.4' ;;\n  *) echo \"$*\" >> '" + calls + "'; exec sleep 30 ;;\nesac\n"
+	if err := os.WriteFile(stub, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	originalClient := tmux.DefaultClient
+	t.Cleanup(func() { tmux.DefaultClient = originalClient })
+	client := tmux.NewClient("")
+	client.Binary = stub
+	tmux.DefaultClient = client
+
+	on := config.DefaultCAAMConfig()
+	on.AutoFailover = true
+	on.FailoverProviders = []string{"claude"}
+	session := testSessionName(t, "failover-budget")
+	fc := newFailoverChecker(session, dir, on)
+	if fc == nil {
+		t.Fatal("failover checker not built")
+	}
+	replacement := tmux.Pane{ID: testPaneID(t), Title: session + "__cc_1", Type: tmux.AgentClaude, PID: 4242}
+	before := agentsession.GlobalCredentialBinding{ProcessPID: 4141, ProcessStartedAt: 1, CredentialHome: "/home/test/.claude"}
+	// More budgets end mid-read than the breaker's failure threshold.
+	for range 6 {
+		err := fc.confirmRecoveredConversation(t.Context(), 50*time.Millisecond, replacement, tmux.AgentLaunchSpec{}, dir, before, "claude", "backup")
+		if !errors.Is(err, errRecoveredConversationUnconfirmed) {
+			t.Fatalf("confirmation whose budget ended mid-read = %v, want %v", err, errRecoveredConversationUnconfirmed)
+		}
+	}
+	logged, err := os.ReadFile(calls)
+	if err != nil || !strings.Contains(string(logged), "list-panes") {
+		t.Fatalf("no confirmation read was in flight when a budget ended (%v): the test exercised nothing\n%s", err, logged)
+	}
+	if _, err := client.RunContext(t.Context(), "-V"); err != nil {
+		t.Fatalf("after confirmation budgets ended mid-read, tmux was refused: %v", err)
+	}
+	// A call's own timeout is still evidence of a wedged server.
+	for range 6 {
+		call, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		_, err := client.RunContext(call, "list-panes")
+		cancel()
+		if errors.Is(err, tmux.ErrCircuitOpen) {
+			break
+		}
+	}
+	if _, err := client.RunContext(t.Context(), "-V"); !errors.Is(err, tmux.ErrCircuitOpen) {
+		t.Fatalf("timed-out calls left the breaker closed: %v", err)
+	}
+}
+
 func TestNewFailoverChecker_ConstructionGate(t *testing.T) {
 	t.Parallel()
 	off := config.DefaultCAAMConfig()

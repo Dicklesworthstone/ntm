@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -47,6 +48,7 @@ type StoredPendingRotation struct {
 	CreatedAt            time.Time               `json:"created_at"`
 	TimeoutAt            time.Time               `json:"timeout_at"`
 	WorkDir              string                  `json:"work_dir"`
+	Triggers             []RotationTriggerHit    `json:"triggers,omitempty"`
 	Trigger              RotationTrigger         `json:"trigger,omitempty"`
 	TriggerThreshold     float64                 `json:"trigger_threshold,omitempty"`
 	PanePID              int                     `json:"pane_pid,omitempty"`
@@ -75,6 +77,7 @@ func (s *StoredPendingRotation) ToPendingRotation() *PendingRotation {
 		CreatedAt:        s.CreatedAt,
 		TimeoutAt:        s.TimeoutAt,
 		WorkDir:          s.WorkDir,
+		Triggers:         slices.Clone(s.Triggers),
 		Trigger:          s.Trigger,
 		TriggerThreshold: s.TriggerThreshold,
 		PanePID:          s.PanePID,
@@ -98,6 +101,7 @@ func FromPendingRotation(p *PendingRotation) *StoredPendingRotation {
 		CreatedAt:        p.CreatedAt,
 		TimeoutAt:        p.TimeoutAt,
 		WorkDir:          p.WorkDir,
+		Triggers:         slices.Clone(p.Triggers),
 		Trigger:          p.Trigger,
 		TriggerThreshold: p.TriggerThreshold,
 		PanePID:          p.PanePID,

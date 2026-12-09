@@ -629,10 +629,11 @@ func TestAssignAllocationScoresUnknownContextAtMeasuredMean(t *testing.T) {
 			paneSpec{"%71", tmux.AgentCodex, codexComposer + "100% context left\n"},
 			paneSpec{"%72", tmux.AgentClaude, claudeWarning + claudeComposer},
 		)
-		// The warning stands for at least 80% used: 0.35*0.80 headroom at
-		// the normal-pressure factor of 0.95 is 0.266 of resource fit.
-		if drop := got["%71"].ResourceFit - got["%72"].ResourceFit; !near(drop, 0.266) {
-			t.Fatalf("resource fit: fresh codex %.3f, warned claude %.3f (drop %.3f), want the warned pane scored at 80%% used",
+		// The warning stands for usage above 80%, read as 81% (status
+		// contextLowWarningUsage): 0.35*0.81 headroom at the normal-pressure
+		// factor of 0.95 is 0.269 of resource fit.
+		if drop := got["%71"].ResourceFit - got["%72"].ResourceFit; !near(drop, 0.269) {
+			t.Fatalf("resource fit: fresh codex %.3f, warned claude %.3f (drop %.3f), want the warned pane scored at 81%% used",
 				got["%71"].ResourceFit, got["%72"].ResourceFit, drop)
 		}
 	})

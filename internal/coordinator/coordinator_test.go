@@ -865,7 +865,7 @@ func TestStopCancelsAutomaticActionTmuxProbes(t *testing.T) {
 			if strings.HasPrefix(probe, "rotation-") {
 				c.config.RotationUsageThreshold = 99
 				c.rotation = newRotationChecker(c.session, c.projectKey, c.config, nil)
-				c.rotation.enqueue = func(string, string, float64, ntmctx.RotationTrigger, float64) *ntmctx.PendingRotation {
+				c.rotation.enqueue = func(string, string, float64, []ntmctx.RotationTriggerHit) *ntmctx.PendingRotation {
 					mutations.Add(1)
 					return nil
 				}
@@ -1182,7 +1182,8 @@ func TestDigestDescribesContextByWhatTheAgentReported(t *testing.T) {
 	observeMixedContextSwarm(t, c, 40)
 	digest := c.GenerateDigest(t.Context())
 
-	wantAlert := "Agent 3 (cc) printed a low-context warning (no gauge; at least 80% used)"
+	// The warning certifies usage strictly above 80%: at least 81% (bd-1j9to).
+	wantAlert := "Agent 3 (cc) printed a low-context warning (no gauge; at least 81% used)"
 	if !slices.Contains(digest.Alerts, wantAlert) {
 		t.Errorf("alerts = %q, want %q", digest.Alerts, wantAlert)
 	}
@@ -1196,7 +1197,7 @@ func TestDigestDescribesContextByWhatTheAgentReported(t *testing.T) {
 	for _, row := range []string{
 		"| 1 | cod | WAITING | 60% |",
 		"| 2 | cc | WAITING | unknown |",
-		"| 3 | cc | WAITING | >=80% (warning) |",
+		"| 3 | cc | WAITING | >=81% (warning) |",
 	} {
 		if !strings.Contains(body, row) {
 			t.Errorf("digest markdown lacks row %q:\n%s", row, body)

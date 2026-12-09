@@ -570,10 +570,10 @@ func renderCoordinatorStatus(session string, agents map[string]*coordinator.Agen
 		})
 
 		fmt.Printf("  %sAgent Status%s\n", "\033[1m", "\033[0m")
-		fmt.Printf("  %s%s%s\n", "\033[2m", strings.Repeat("─", 60), "\033[0m")
-		fmt.Printf("  %-12s %-8s %-12s %-8s %s\n",
+		fmt.Printf("  %s%s%s\n", "\033[2m", strings.Repeat("─", 68), "\033[0m")
+		fmt.Printf("  %-12s %-8s %-12s %-16s %s\n",
 			"Pane", "Type", "Status", "Context", "Idle For")
-		fmt.Printf("  %s%s%s\n", "\033[2m", strings.Repeat("─", 60), "\033[0m")
+		fmt.Printf("  %s%s%s\n", "\033[2m", strings.Repeat("─", 68), "\033[0m")
 
 		for _, agent := range sortedAgents {
 			statusColor := "\033[32m" // green
@@ -589,10 +589,15 @@ func renderCoordinatorStatus(session string, agents map[string]*coordinator.Agen
 				idleFor = formatIdleDuration(time.Since(agent.LastActivity))
 			}
 
-			fmt.Printf("  %-12d %-8s %s%-12s%s %-8.0f%% %s\n",
+			// As in the digest: "unknown" for an agent that reported no
+			// context, never 0%.
+			contextText := coordinator.DigestContextText(coordinator.AgentDigestStatus{
+				ContextUsage: agent.ContextUsage, ContextSource: agent.ContextSource,
+			})
+			fmt.Printf("  %-12d %-8s %s%-12s%s %-16s %s\n",
 				agent.PaneIndex, agent.AgentType,
 				statusColor, string(agent.Status), "\033[0m",
-				agent.ContextUsage, idleFor)
+				contextText, idleFor)
 		}
 		fmt.Println()
 	}

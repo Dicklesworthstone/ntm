@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -479,41 +480,143 @@ func compactionUsageBefore(compaction *CompactionResult, contextBefore float64) 
 // (--if-needed) is due only if usage was at or above rotateThreshold; an
 // explicit request, a manual rotation that replaces the agent whatever its
 // usage, is due by itself. A pending request is judged against the trigger
-// that raised it instead (rotationBar.avertedBy).
+// that raised it instead (rotationBars.avertedBy).
 // rotateThreshold is a fraction (0.95 = 95%); usages are percentages, and
 // contextBefore stands in when the compaction measured no starting usage.
 func RotationAvertedByCompaction(compaction *CompactionResult, rotateThreshold, contextBefore float64, explicit bool) bool {
 	if rotateThreshold <= 0 {
 		return false
 	}
-	return rotationBar{RotationTriggerRotateThreshold, rotateThreshold * 100}.avertedBy(compaction, contextBefore, explicit)
+	return rotationBars{{RotationTriggerRotateThreshold, rotateThreshold * 100}}.avertedBy(compaction, contextBefore, explicit)
 }
 
-// rotationBar is what a rotation request is judged against: the check that
-// raised it and the threshold that check crossed, in the units of
-// PendingRotation.TriggerThreshold.
+// rotationBar is what a rotation request is judged against: a check that
+// raised it and the threshold that check crossed, in the units given at
+// PendingRotation.Triggers.
 type rotationBar struct {
 	trigger   RotationTrigger
 	threshold float64
 }
 
-// requestBar returns the bar a request is judged against: its recorded
-// trigger and threshold, or usage at or above rotateThreshold (a fraction)
-// for a request with no usable trigger: one stored before triggers were
-// recorded, one with no request at all (a manual rotation), or one written by
-// a newer build with a trigger this build does not know.
-func (p *PendingRotation) requestBar(rotateThreshold float64) rotationBar {
-	if p != nil {
-		switch p.Trigger {
+// rotationBars are all the bars one request is judged against, one per check
+// that raised it. Compaction resolves the request only if it resolves every
+// bar: a request raised by usage and by session age is still due after any
+// compaction, and one raised by usage and by tokens is still due while either
+// is still over its threshold.
+type rotationBars []rotationBar
+
+// triggerHits returns every check recorded as raising the request: its
+// Triggers, or the single Trigger recorded by a build that predates them, or
+// none for a request stored before triggers were recorded.
+func (p *PendingRotation) triggerHits() []RotationTriggerHit {
+	switch {
+	case p == nil:
+		return nil
+	case len(p.Triggers) > 0:
+		return p.Triggers
+	case p.Trigger != "":
+		return []RotationTriggerHit{{Trigger: p.Trigger, Threshold: p.TriggerThreshold}}
+	default:
+		return nil
+	}
+}
+
+// requestBars returns the bars a request is judged against: one per recorded
+// trigger. A recorded trigger with no usable threshold, or one written by a
+// newer build that this build does not know, is judged as usage at or above
+// rotateThreshold (a fraction), as is a request with no recorded trigger at
+// all: one stored before triggers were recorded, or no request at all (a
+// manual rotation).
+func (p *PendingRotation) requestBars(rotateThreshold float64) rotationBars {
+	fallback := rotationBar{RotationTriggerRotateThreshold, rotateThreshold * 100}
+	var bars rotationBars
+	for _, hit := range p.triggerHits() {
+		bar := fallback
+		switch hit.Trigger {
 		case RotationTriggerRotateThreshold, RotationTriggerUsagePercent, RotationTriggerTokensAbove:
-			if p.TriggerThreshold > 0 {
-				return rotationBar{p.Trigger, p.TriggerThreshold}
+			if hit.Threshold > 0 {
+				bar = rotationBar{hit.Trigger, hit.Threshold}
 			}
 		case RotationTriggerSessionAge:
-			return rotationBar{p.Trigger, p.TriggerThreshold}
+			bar = rotationBar{hit.Trigger, hit.Threshold}
+		}
+		// A fallback with no threshold judges nothing; only a request with
+		// no other bar is left with it (see ConfirmRotationContext).
+		if bar == fallback && fallback.threshold <= 0 || slices.Contains(bars, bar) {
+			continue
+		}
+		bars = append(bars, bar)
+	}
+	if len(bars) == 0 {
+		return rotationBars{fallback}
+	}
+	return bars
+}
+
+// judgeable reports whether the bars judge anything: a request with no
+// recorded trigger while rotate_threshold is zero has nothing to be judged
+// against.
+func (bs rotationBars) judgeable() bool {
+	return len(bs) != 1 || bs[0].trigger != RotationTriggerRotateThreshold || bs[0].threshold > 0
+}
+
+// compactionUnresolvable returns why compaction can never resolve a request
+// against these bars, or "" when it can. It depends only on the recorded
+// triggers.
+func (bs rotationBars) compactionUnresolvable() string {
+	for _, bar := range bs {
+		if why := bar.compactionUnresolvable(); why != "" {
+			return why
 		}
 	}
-	return rotationBar{RotationTriggerRotateThreshold, rotateThreshold * 100}
+	return ""
+}
+
+// compactionResolves reports whether compaction resolved the request: it
+// resolved every bar. why explains the first bar it left unresolved.
+func (bs rotationBars) compactionResolves(compaction *CompactionResult) (resolved bool, why string) {
+	for _, bar := range bs {
+		if resolved, why := bar.compactionResolves(compaction); !resolved {
+			return false, why
+		}
+	}
+	return true, ""
+}
+
+// avertedBy reports whether compaction is what resolved the request, the
+// condition for recording it as averted: compaction resolved every bar, and
+// the rotation was due when compaction began. An explicit request (a manual
+// rotation) is due by itself; any other is due only if the compaction's
+// starting measurement met one of its bars. contextBefore stands in when the
+// compaction measured no starting usage.
+func (bs rotationBars) avertedBy(compaction *CompactionResult, contextBefore float64, explicit bool) bool {
+	if resolved, _ := bs.compactionResolves(compaction); !resolved {
+		return false
+	}
+	if explicit {
+		return true
+	}
+	for _, bar := range bs {
+		if due, known := bar.met(compactionUsageBefore(compaction, contextBefore), compaction.TokensBefore); due && known {
+			return true
+		}
+	}
+	return false
+}
+
+// compactionRefusal returns why confirming this request with compaction is
+// refused, or "" when compaction may resolve it. A request raised (also) by
+// session age is resolved only by rotating: compaction keeps the same
+// conversation and process, so it would rewrite the conversation and still
+// leave the rotation due.
+func (p *PendingRotation) compactionRefusal() string {
+	// rotate_threshold only stands in for a request without a usable
+	// trigger, and compaction can resolve that; it plays no part here.
+	why := p.requestBars(0).compactionUnresolvable()
+	if why == "" {
+		return ""
+	}
+	return fmt.Sprintf("refusing to compact: %s, so the rotation is still due; choose rotate, postpone or ignore", why)
 }
 
 // met reports whether a measurement meets the bar, i.e. whether its trigger
@@ -542,10 +645,14 @@ func (b rotationBar) met(usagePercent float64, tokens int64) (met, known bool) {
 	}
 }
 
-// compactionCanResolve reports whether compaction can ever resolve a request
-// against this bar. A session-age request can only be resolved by rotation.
-func (b rotationBar) compactionCanResolve() bool {
-	return b.trigger != RotationTriggerSessionAge
+// compactionUnresolvable returns why compaction can never resolve a request
+// against this bar, or "" when it can. A session-age request can only be
+// resolved by rotation.
+func (b rotationBar) compactionUnresolvable() string {
+	if b.trigger == RotationTriggerSessionAge {
+		return fmt.Sprintf("compaction does not reset the session age that raised the request (restart_if_session_hours %.4g)", b.threshold)
+	}
+	return ""
 }
 
 // compactionResolves reports whether compaction resolved what raised a
@@ -565,8 +672,8 @@ func (b rotationBar) compactionResolves(compaction *CompactionResult) (resolved 
 	switch {
 	case known && !met:
 		return true, ""
-	case b.trigger == RotationTriggerSessionAge:
-		return false, fmt.Sprintf("compaction does not reset the session age that raised the request (restart_if_session_hours %.4g)", b.threshold)
+	case b.compactionUnresolvable() != "":
+		return false, b.compactionUnresolvable()
 	case b.trigger == RotationTriggerTokensAbove && !known:
 		return false, fmt.Sprintf("compaction reported no token count to compare with the %.0f-token threshold that raised the request", b.threshold)
 	case b.trigger == RotationTriggerTokensAbove:
@@ -576,23 +683,6 @@ func (b rotationBar) compactionResolves(compaction *CompactionResult) (resolved 
 	default:
 		return false, fmt.Sprintf("usage %.1f%% is still at or above the rotation threshold %.1f%%", compaction.UsageAfter, b.threshold)
 	}
-}
-
-// avertedBy reports whether compaction is what resolved a request against
-// this bar, the condition for recording it as averted: compaction resolved
-// it, and the rotation was due when compaction began. An explicit request
-// (a manual rotation) is due by itself; any other is due only if the
-// compaction's starting measurement met the bar. contextBefore stands in
-// when the compaction measured no starting usage.
-func (b rotationBar) avertedBy(compaction *CompactionResult, contextBefore float64, explicit bool) bool {
-	if resolved, _ := b.compactionResolves(compaction); !resolved {
-		return false
-	}
-	if explicit {
-		return true
-	}
-	due, known := b.met(compactionUsageBefore(compaction, contextBefore), compaction.TokensBefore)
-	return due && known
 }
 
 // NewAvertedRotationRecord builds the history record for a rotation request

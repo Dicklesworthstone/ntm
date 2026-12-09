@@ -41,6 +41,7 @@ import (
 
 	"github.com/Dicklesworthstone/ntm/internal/agent"
 	"github.com/Dicklesworthstone/ntm/internal/agentsession"
+	"github.com/Dicklesworthstone/ntm/internal/alerts"
 	"github.com/Dicklesworthstone/ntm/internal/models"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
@@ -982,8 +983,22 @@ func MaxPaneContextUsage(ctx stdcontext.Context, client *tmux.Client, panes []tm
 	}
 	probeCtx, cancel := stdcontext.WithTimeout(ctx, budget)
 	defer cancel()
+	// The budget is NTM's own, not a verdict on tmux. A capture in flight
+	// when it ends sees a cancellation, which tmux's process-wide circuit
+	// breaker does not count; an expired deadline counts as a wedged server,
+	// so measurements that kept running out of budget opened the breaker
+	// and refused every tmux command in the process. No capture is issued
+	// once the budget has ended.
+	capture := func(ctx stdcontext.Context, paneID string) (string, error) {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		tmuxCtx, stop := alerts.DeadlineAsCancel(ctx)
+		defer stop()
+		return client.CapturePaneVisibleContext(tmuxCtx, paneID)
+	}
 	percent, known = maxPaneContextUsage(probeCtx, panes, stopAt, client.Remote == "",
-		client.CapturePaneVisibleContext, ProcessTranscriptUsage, time.Now)
+		capture, ProcessTranscriptUsage, time.Now)
 	if err := ctx.Err(); err != nil {
 		return 0, false, err
 	}

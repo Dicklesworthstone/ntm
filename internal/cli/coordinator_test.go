@@ -1498,10 +1498,50 @@ func TestRenderDigestDoesNotShowUnreportedContextAsZero(t *testing.T) {
 	for pane, want := range map[string][]string{
 		"1": {"60%", "-"},
 		"2": {"unknown", "-"},
-		"3": {">=80%", "(warning)", "-"},
+		"3": {">=81%", "(warning)", "-"}, // usage strictly above 80% (bd-1j9to)
 	} {
 		if got := rows[pane]; !reflect.DeepEqual(got, want) {
 			t.Errorf("pane %s context and idle columns = %q, want %q; output:\n%s", pane, got, want, out)
+		}
+	}
+}
+
+// S3-F2: `ntm coordinator status` still printed every agent's context as a
+// percentage after the digest stopped doing so (bd-c9zvh), so a Claude Code
+// pane that reported nothing read "0%" there. It renders context with the
+// digest's helper, in a column wide enough for ">=81% (warning)". Not
+// parallel: captureStdout swaps the process stdout.
+func TestRenderCoordinatorStatusDoesNotShowUnreportedContextAsZero(t *testing.T) {
+	agents := map[string]*coordinator.AgentState{
+		"%1": {PaneID: "%1", PaneIndex: 1, AgentType: "cod", Status: robot.StateWaiting, ContextUsage: 60, ContextSource: status.ContextSourceGauge},
+		"%2": {PaneID: "%2", PaneIndex: 2, AgentType: "cc", Status: robot.StateWaiting},
+		"%3": {PaneID: "%3", PaneIndex: 3, AgentType: "cc", Status: robot.StateWaiting, ContextSource: status.ContextSourceWarning},
+	}
+	out, err := captureStdout(t, func() error {
+		return renderCoordinatorStatus("context-status", agents, nil, coordinator.DefaultCoordinatorConfig(), coordinatorRuntimeView{})
+	})
+	if err != nil {
+		t.Fatalf("renderCoordinatorStatus: %v", err)
+	}
+	rows := make(map[string]string)
+	for _, line := range strings.Split(out, "\n") {
+		if fields := strings.Fields(line); len(fields) > 2 && strings.Contains(line, string(robot.StateWaiting)) {
+			rows[fields[0]] = line
+		}
+	}
+	for pane, want := range map[string]string{"1": " 60% ", "2": " unknown ", "3": " >=81% (warning) "} {
+		row, ok := rows[pane]
+		if !ok || !strings.Contains(row, want) {
+			t.Errorf("pane %s row = %q, want context %q; output:\n%s", pane, row, want, out)
+		}
+		if pane != "1" && strings.Contains(row, "0%") && !strings.Contains(row, "81%") {
+			t.Errorf("pane %s row %q shows a context it never reported", pane, row)
+		}
+	}
+	// The idle column ("-") still lines up after the widest context cell.
+	for _, pane := range []string{"2", "3"} {
+		if row := rows[pane]; !strings.HasSuffix(row, " -") || len(row) != len(rows["1"]) {
+			t.Errorf("pane %s row %q is not aligned with pane 1's %q", pane, row, rows["1"])
 		}
 	}
 }

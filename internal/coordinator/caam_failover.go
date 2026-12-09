@@ -32,6 +32,7 @@ import (
 
 	"github.com/Dicklesworthstone/ntm/internal/agent"
 	"github.com/Dicklesworthstone/ntm/internal/agentsession"
+	"github.com/Dicklesworthstone/ntm/internal/alerts"
 	"github.com/Dicklesworthstone/ntm/internal/config"
 	"github.com/Dicklesworthstone/ntm/internal/policy"
 	"github.com/Dicklesworthstone/ntm/internal/ratelimit"
@@ -890,70 +891,136 @@ func (fc *failoverChecker) recoverLimitedPane(ctx context.Context, pane tmux.Pan
 	if !restarted.Success && (ctx.Err() == nil || restarted.ErrorCode != robot.ErrCodeTimeout) {
 		return out, errors.New("native pane restart did not complete")
 	}
-	// Startup readiness can precede opening the transcript. Wait a bounded
-	// interval for independent native-session proof, retaining the provider
-	// lock so a sibling cannot activate another account during verification.
-	// This is read-only completion of the owned recovery, so cancellation after
-	// the executor returns must not discard a verified conversation either.
-	verifyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	expected := pane
+	expected.PID = pids.After
+	if err := fc.confirmRecoveredConversation(ctx, failoverConfirmBudget, expected, resumedSpec, dir, before, provider, request.Account); err != nil {
+		return out, err
+	}
+	out.ConversationRecovered = true
+	return out, nil
+}
+
+// failoverConfirmBudget bounds the wait, after a verified native restart, for
+// independent proof that the replacement resumed the same native conversation
+// under the activated account.
+const failoverConfirmBudget = 10 * time.Second
+
+// errRecoveredConversationUnconfirmed is the confirmation wait's own outcome
+// when its budget ends first.
+var errRecoveredConversationUnconfirmed = errors.New("replacement native conversation could not be confirmed")
+
+// confirmRecoveredConversation waits up to budget for independent proof that
+// expected (the restarted pane, with its replacement PID) resumed the
+// conversation bound before the restart, under account, with its launch
+// settings and workspace unchanged. Startup readiness can precede opening
+// the transcript. The caller retains the provider lock, so a sibling cannot
+// activate another account during verification. This is read-only completion
+// of the owned recovery, so cancellation after the executor returns must not
+// discard a verified conversation either: the budget ignores ctx's end.
+//
+// The budget is NTM's own, not a verdict on tmux. Its tmux reads (pane list,
+// launch settings, cwd) see its end as a cancellation, which tmux's
+// process-wide circuit breaker does not count (an expired deadline counts as
+// a wedged server), and none is issued once it has ended. A read that the
+// budget's end refused or interrupted reports the wait's own outcome, not a
+// changed replacement.
+func (fc *failoverChecker) confirmRecoveredConversation(ctx context.Context, budget time.Duration, expected tmux.Pane,
+	resumedSpec tmux.AgentLaunchSpec, dir string, before agentsession.GlobalCredentialBinding, provider, account string) error {
+	verifyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), budget)
 	defer cancel()
+	tmuxCtx, stopTmux := alerts.DeadlineAsCancel(verifyCtx)
+	defer stopTmux()
+	observed := func(err error) error {
+		if verifyCtx.Err() != nil {
+			return errRecoveredConversationUnconfirmed
+		}
+		return err
+	}
+	listPanes := func() ([]tmux.Pane, error) {
+		if err := verifyCtx.Err(); err != nil {
+			return nil, err
+		}
+		return fc.getPanes(tmuxCtx, fc.session)
+	}
+	readSpec := func() (*tmux.AgentLaunchSpec, error) {
+		if err := verifyCtx.Err(); err != nil {
+			return nil, err
+		}
+		return fc.readSpec(tmuxCtx, expected.ID)
+	}
+	paneCwd := func() (string, error) {
+		if err := verifyCtx.Err(); err != nil {
+			return "", err
+		}
+		return fc.paneCwd(tmuxCtx, expected.ID)
+	}
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 	for {
 		if err := fc.validateRecoveryScope(verifyCtx); err != nil {
-			return out, err
+			return err
 		}
-		panes, err := fc.getPanes(verifyCtx, fc.session)
+		panes, err := listPanes()
 		if err != nil {
-			return out, err
+			return observed(err)
 		}
 		var current tmux.Pane
 		for _, candidate := range panes {
-			if candidate.ID == pane.ID {
+			if candidate.ID == expected.ID {
 				current = candidate
 				break
 			}
 		}
-		expected := pane
-		expected.PID = pids.After
 		if !sameRecoveryPane(expected, current) {
-			return out, errors.New("replacement pane identity changed")
+			return errors.New("replacement pane identity changed")
 		}
-		liveSpec, err := fc.readSpec(verifyCtx, pane.ID)
-		if err != nil || liveSpec == nil || !reflect.DeepEqual(*liveSpec, resumedSpec) {
-			return out, errors.New("replacement launch settings changed")
+		liveSpec, err := readSpec()
+		if err != nil {
+			return observed(errors.New("replacement launch settings changed"))
 		}
-		liveDir, err := fc.paneCwd(verifyCtx, pane.ID)
-		if err != nil || liveDir != dir {
-			return out, errors.New("replacement workspace changed")
+		if liveSpec == nil || !reflect.DeepEqual(*liveSpec, resumedSpec) {
+			return errors.New("replacement launch settings changed")
 		}
-		after, bindingErr := fc.observeBinding(verifyCtx, string(pane.Type), dir, pids.After)
+		liveDir, err := paneCwd()
+		if err != nil {
+			return observed(errors.New("replacement workspace changed"))
+		}
+		if liveDir != dir {
+			return errors.New("replacement workspace changed")
+		}
+		after, bindingErr := fc.observeBinding(verifyCtx, string(expected.Type), dir, expected.PID)
 		if bindingErr == nil && after.ProcessPID > 0 && after.ProcessPID != before.ProcessPID && after.ProcessStartedAt > before.ProcessStartedAt &&
 			after.CredentialHome == before.CredentialHome && after.Session.SessionID == before.Session.SessionID &&
 			after.Session.SourcePath == before.Session.SourcePath {
 			accounts, err := fc.listAccounts(verifyCtx, provider)
 			if err != nil {
-				return out, err
+				return err
 			}
 			active, _, err := verifiedFailoverAccounts(accounts, "", fc.now())
-			if err != nil || active.AccountName != request.Account {
-				return out, errors.New("active account changed while confirming recovery")
+			if err != nil || active.AccountName != account {
+				return errors.New("active account changed while confirming recovery")
 			}
-			finalSpec, err := fc.readSpec(verifyCtx, pane.ID)
-			if err != nil || finalSpec == nil || !reflect.DeepEqual(*finalSpec, resumedSpec) {
-				return out, errors.New("replacement launch settings changed during confirmation")
-			}
-			finalDir, err := fc.paneCwd(verifyCtx, pane.ID)
-			if err != nil || finalDir != dir {
-				return out, errors.New("replacement workspace changed during confirmation")
-			}
-			finalBinding, err := fc.observeBinding(verifyCtx, string(pane.Type), dir, pids.After)
-			if err != nil || !sameRecoveryBinding(after, finalBinding) {
-				return out, errors.New("replacement native conversation changed during account confirmation")
-			}
-			finalPanes, err := fc.getPanes(verifyCtx, fc.session)
+			finalSpec, err := readSpec()
 			if err != nil {
-				return out, err
+				return observed(errors.New("replacement launch settings changed during confirmation"))
+			}
+			if finalSpec == nil || !reflect.DeepEqual(*finalSpec, resumedSpec) {
+				return errors.New("replacement launch settings changed during confirmation")
+			}
+			finalDir, err := paneCwd()
+			if err != nil {
+				return observed(errors.New("replacement workspace changed during confirmation"))
+			}
+			if finalDir != dir {
+				return errors.New("replacement workspace changed during confirmation")
+			}
+			finalBinding, err := fc.observeBinding(verifyCtx, string(expected.Type), dir, expected.PID)
+			if err != nil || !sameRecoveryBinding(after, finalBinding) {
+				return errors.New("replacement native conversation changed during account confirmation")
+			}
+			finalPanes, err := listPanes()
+			if err != nil {
+				return observed(err)
 			}
 			confirmed := false
 			for _, final := range finalPanes {
@@ -963,17 +1030,13 @@ func (fc *failoverChecker) recoverLimitedPane(ctx context.Context, pane tmux.Pan
 				}
 			}
 			if !confirmed {
-				return out, errors.New("replacement pane changed during account confirmation")
+				return errors.New("replacement pane changed during account confirmation")
 			}
-			if err := fc.validateRecoveryScope(verifyCtx); err != nil {
-				return out, err
-			}
-			out.ConversationRecovered = true
-			return out, nil
+			return fc.validateRecoveryScope(verifyCtx)
 		}
 		select {
 		case <-verifyCtx.Done():
-			return out, errors.New("replacement native conversation could not be confirmed")
+			return errRecoveredConversationUnconfirmed
 		case <-ticker.C:
 		}
 	}

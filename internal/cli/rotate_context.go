@@ -578,7 +578,11 @@ func newRotateContextConfirmCmd() *cobra.Command {
 
 Actions:
   rotate    - Proceed with the rotation (default)
-  compact   - Try to compact the context instead of rotating
+  compact   - Try to compact the context instead of rotating. If compaction
+              leaves any trigger that raised the request in place, the request
+              stays pending and the command exits non-zero. Refused, before
+              anything is sent, for a request raised by session age, which
+              only a rotation resets
   ignore    - Cancel the rotation and continue as-is
   postpone  - Delay the rotation (use --minutes to specify duration)
 

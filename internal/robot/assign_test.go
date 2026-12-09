@@ -1271,8 +1271,9 @@ func TestRobotAssignScoresUnknownContextAtMeasuredMean(t *testing.T) {
 		}
 	})
 	t.Run("claude low-context warning costs score", func(t *testing.T) {
-		// The warning stands for at least 80% used: 0.85 x 0.2 = 0.17 is below
-		// the 0.30 score floor, so the warned pane takes no feature work.
+		// The warning stands for usage above 80%, read as 81%: 0.85 x 0.19 =
+		// 0.16 is below the 0.30 score floor, so the warned pane takes no
+		// feature work.
 		got := plan(t, 2,
 			paneSpec{"%54", tmux.AgentCodex, codexComposer + "100% context left\n"},
 			paneSpec{"%55", tmux.AgentClaude, claudeWarning + claudeComposer},

@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -119,13 +121,14 @@ func TestRotator_EnqueuePendingRotation(t *testing.T) {
 		ConfirmTimeoutSec: 300,
 	}})
 
-	p := r.EnqueuePendingRotation("sess", "sess__cc_1", "%3", 91.5, RotationTriggerUsagePercent, 85, "/work")
+	usage := []RotationTriggerHit{{Trigger: RotationTriggerUsagePercent, Threshold: 85}}
+	p := r.EnqueuePendingRotation("sess", "sess__cc_1", "%3", 91.5, usage, "/work")
 	if p == nil {
 		t.Fatal("EnqueuePendingRotation returned nil")
 	}
 	if p.AgentID != "sess__cc_1" || p.SessionName != "sess" || p.PaneID != "%3" ||
 		p.ContextPercent != 91.5 || p.WorkDir != "/work" ||
-		p.Trigger != RotationTriggerUsagePercent || p.TriggerThreshold != 85 {
+		p.Trigger != RotationTriggerUsagePercent || p.TriggerThreshold != 85 || !reflect.DeepEqual(p.Triggers, usage) {
 		t.Fatalf("pending = %+v", p)
 	}
 	if remaining := p.RemainingSeconds(); remaining < 290 || remaining > 300 {
@@ -140,12 +143,13 @@ func TestRotator_EnqueuePendingRotation(t *testing.T) {
 	}
 	// bd-e6a3z: the trigger and its threshold persist with the request, so a
 	// confirmation in another process judges it against what raised it.
-	if stored == nil || stored.ContextPercent != 91.5 || stored.Trigger != RotationTriggerUsagePercent || stored.TriggerThreshold != 85 {
+	if stored == nil || stored.ContextPercent != 91.5 || stored.Trigger != RotationTriggerUsagePercent || stored.TriggerThreshold != 85 ||
+		!reflect.DeepEqual(stored.Triggers, usage) {
 		t.Fatalf("stored pending = %+v, want persisted entry at 91.5%% raised by usage_percent at 85", stored)
 	}
 
 	// Re-enqueueing while pending returns the existing entry unchanged.
-	again := r.EnqueuePendingRotation("sess", "sess__cc_1", "%3", 95.0, RotationTriggerTokensAbove, 100000, "/work")
+	again := r.EnqueuePendingRotation("sess", "sess__cc_1", "%3", 95.0, []RotationTriggerHit{{Trigger: RotationTriggerTokensAbove, Threshold: 100000}}, "/work")
 	if again != p {
 		t.Error("re-enqueue created a new pending rotation instead of returning the existing one")
 	}
@@ -157,7 +161,7 @@ func TestRotator_EnqueuePendingRotation(t *testing.T) {
 	r.mu.Lock()
 	r.pending["sess__cc_1"].TimeoutAt = time.Now().Add(-time.Minute)
 	r.mu.Unlock()
-	replaced := r.EnqueuePendingRotation("sess", "sess__cc_1", "%3", 97.0, RotationTriggerSessionAge, 8, "/work")
+	replaced := r.EnqueuePendingRotation("sess", "sess__cc_1", "%3", 97.0, []RotationTriggerHit{{Trigger: RotationTriggerSessionAge, Threshold: 8}}, "/work")
 	if replaced == p {
 		t.Fatal("expired pending rotation was not replaced")
 	}
@@ -211,6 +215,47 @@ func TestFinishConfirmationReopensARequestLeftDue(t *testing.T) {
 	}
 }
 
+// S3-F3: the durable confirmation (the CLI and dashboard path) refuses
+// compaction of a request raised by session age before it observes or types
+// into any pane: compaction keeps the conversation, so it rewrote it and then
+// reported the rotation still due. The refusal leaves the stored request open
+// with the refusal as its last result, so rotate can be chosen without
+// --retry, and reports failure (a non-zero CLI exit).
+func TestConfirmCompactRefusesASessionAgeRequestAndKeepsItOpen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pending.jsonl")
+	original := DefaultPendingRotationStore
+	DefaultPendingRotationStore = NewPendingRotationStoreWithPath(path)
+	t.Cleanup(func() { DefaultPendingRotationStore = original })
+	timeout := time.Now().Add(time.Hour).UTC().Format(time.RFC3339Nano)
+	stored := `{"agent_id":"sess__cc_1","session_name":"sess","pane_id":"%3","context_percent":40,"created_at":"2026-12-01T00:00:00Z","timeout_at":"` + timeout + `","work_dir":"/work","trigger":"session_age","trigger_threshold":8}` + "\n"
+	if err := os.WriteFile(path, []byte(stored), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	result := ConfirmPendingRotationContext(t.Context(), "sess__cc_1", ConfirmCompact, 0, false, config.Default())
+	if result.Success || !result.RotationDue || result.State != RotationStatePending ||
+		!strings.Contains(result.Error, "refusing to compact") || !strings.Contains(result.Error, "session age") ||
+		!strings.Contains(result.Error, "choose rotate, postpone or ignore") {
+		t.Fatalf("compact of a session-age request = %+v, want it refused with the request still due", result)
+	}
+	open, err := DefaultPendingRotationStore.Get("sess__cc_1")
+	if err != nil || open == nil {
+		t.Fatalf("refused request is no longer pending: %+v, %v", open, err)
+	}
+	if open.SelectedAction != "" || open.ExecutionState != "" || open.ExecutionID != "" ||
+		open.Result == nil || !strings.Contains(open.Result.Error, "refusing to compact") {
+		t.Fatalf("refused request = %+v (result %+v), want it open with the refusal as its last result", open, open.Result)
+	}
+	again, release, err := DefaultPendingRotationStore.BeginConfirmation(t.Context(), "sess__cc_1", ConfirmRotate, false)
+	if err != nil {
+		t.Fatalf("rotate after a refused compaction: %v", err)
+	}
+	release()
+	if again.SelectedAction != ConfirmRotate {
+		t.Fatalf("new claim = %+v", again)
+	}
+}
+
 // bd-e6a3z: a request stored by a build that did not record triggers has no
 // trigger or threshold. It must still load, and be judged against
 // context_rotation.rotate_threshold, as it always was.
@@ -225,18 +270,86 @@ func TestPendingRotationWithoutTriggerLoadsAndUsesRotateThreshold(t *testing.T) 
 	if err != nil || loaded == nil {
 		t.Fatalf("legacy request did not load: %+v, %v", loaded, err)
 	}
-	if loaded.Trigger != "" || loaded.TriggerThreshold != 0 || loaded.ContextPercent != 96 || loaded.PanePID != 42 {
+	if loaded.Trigger != "" || loaded.TriggerThreshold != 0 || len(loaded.Triggers) != 0 || loaded.ContextPercent != 96 || loaded.PanePID != 42 {
 		t.Fatalf("legacy request = %+v", loaded)
 	}
-	if bar := loaded.requestBar(0.90); bar != (rotationBar{RotationTriggerRotateThreshold, 90}) {
-		t.Fatalf("legacy request judged against %+v, want rotate_threshold at 90%%", bar)
+	if bars := loaded.requestBars(0.90); !reflect.DeepEqual(bars, rotationBars{{RotationTriggerRotateThreshold, 90}}) {
+		t.Fatalf("legacy request judged against %+v, want rotate_threshold at 90%%", bars)
 	}
 	// 96% -> 88% under a 90% rotate_threshold resolves it, as before.
 	compaction := &CompactionResult{Success: true, UsageBefore: 96, UsageAfter: 88, TokensBefore: 192000, TokensAfter: 176000}
-	if resolved, why := loaded.requestBar(0.90).compactionResolves(compaction); !resolved {
+	if resolved, why := loaded.requestBars(0.90).compactionResolves(compaction); !resolved {
 		t.Fatalf("legacy request not resolved by 96%% -> 88%% under 90%%: %s", why)
 	}
-	if resolved, _ := loaded.requestBar(0.85).compactionResolves(compaction); resolved {
+	if resolved, _ := loaded.requestBars(0.85).compactionResolves(compaction); resolved {
 		t.Fatal("legacy request resolved by 88% under an 85% rotate_threshold")
+	}
+}
+
+// bd-1j9to: a request records every check that raised it. One stored by the
+// build that recorded a single trigger (trigger and trigger_threshold, no
+// triggers) still loads and is judged against that trigger; one stored with
+// several is judged against all of them, and writes the first back as its
+// single trigger for builds that read only that.
+func TestPendingRotationRecordsEveryTriggerAndLoadsSingleTriggerRequests(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pending.jsonl")
+	timeout := time.Now().Add(time.Hour).UTC().Format(time.RFC3339Nano)
+	single := `{"agent_id":"sess__cc_1","session_name":"sess","pane_id":"%3","context_percent":96,"created_at":"2026-12-01T00:00:00Z","timeout_at":"` + timeout + `","work_dir":"/work","trigger":"tokens_above","trigger_threshold":150000}` + "\n"
+	if err := os.WriteFile(path, []byte(single), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store := NewPendingRotationStoreWithPath(path)
+	loaded, err := store.Get("sess__cc_1")
+	if err != nil || loaded == nil {
+		t.Fatalf("single-trigger request did not load: %+v, %v", loaded, err)
+	}
+	if bars := loaded.requestBars(0.95); !reflect.DeepEqual(bars, rotationBars{{RotationTriggerTokensAbove, 150000}}) {
+		t.Fatalf("single-trigger request judged against %+v, want tokens_above at 150000", bars)
+	}
+
+	every := []RotationTriggerHit{
+		{Trigger: RotationTriggerUsagePercent, Threshold: 80},
+		{Trigger: RotationTriggerTokensAbove, Threshold: 150000},
+	}
+	if err := store.Add(&PendingRotation{AgentID: "sess__cc_2", SessionName: "sess", PaneID: "%4", ContextPercent: 85,
+		CreatedAt: time.Now(), TimeoutAt: time.Now().Add(time.Hour), Triggers: every,
+		Trigger: every[0].Trigger, TriggerThreshold: every[0].Threshold}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"triggers":[{"trigger":"usage_percent","threshold":80},{"trigger":"tokens_above","threshold":150000}],"trigger":"usage_percent","trigger_threshold":80`) {
+		t.Fatalf("stored request does not record every trigger and its first as the single trigger:\n%s", raw)
+	}
+	both, err := store.Get("sess__cc_2")
+	if err != nil || both == nil || !reflect.DeepEqual(both.Triggers, every) {
+		t.Fatalf("request with every trigger reloaded as %+v, %v", both, err)
+	}
+	bars := both.requestBars(0.95)
+	// Usage back under 80% but tokens still over 150k: not resolved.
+	usageOnly := &CompactionResult{Success: true, UsageBefore: 85, UsageAfter: 77.5, TokensBefore: 170000, TokensAfter: 155000}
+	if resolved, why := bars.compactionResolves(usageOnly); resolved || !strings.Contains(why, "155000 tokens are still above the 150000-token threshold") {
+		t.Fatalf("compaction leaving tokens over their threshold resolved = %v (%s)", resolved, why)
+	}
+	// Both back under their thresholds: resolved, and averted since it was due.
+	resolvedBoth := &CompactionResult{Success: true, UsageBefore: 85, UsageAfter: 60, TokensBefore: 170000, TokensAfter: 120000}
+	if resolved, why := bars.compactionResolves(resolvedBoth); !resolved {
+		t.Fatalf("compaction under both thresholds not resolved: %s", why)
+	}
+	if !bars.avertedBy(resolvedBoth, 85, false) {
+		t.Fatal("compaction that resolved a due request was not recorded as averting it")
+	}
+	// Any recorded session age: compaction cannot resolve it at all.
+	withAge := &PendingRotation{Triggers: append(slices.Clone(every), RotationTriggerHit{Trigger: RotationTriggerSessionAge, Threshold: 8})}
+	if resolved, _ := withAge.requestBars(0.95).compactionResolves(resolvedBoth); resolved {
+		t.Fatal("compaction resolved a request also raised by session age")
+	}
+	if refusal := withAge.compactionRefusal(); !strings.Contains(refusal, "session age") || !strings.Contains(refusal, "choose rotate, postpone or ignore") {
+		t.Fatalf("compaction refusal = %q", refusal)
+	}
+	if refusal := both.compactionRefusal(); refusal != "" {
+		t.Fatalf("a usage and tokens request was refused compaction: %q", refusal)
 	}
 }

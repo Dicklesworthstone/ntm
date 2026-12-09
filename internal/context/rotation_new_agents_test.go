@@ -488,7 +488,7 @@ func TestConfirmRotationDefaultTransportPreservesSourceOnSummaryEcho(t *testing.
 		Monitor: monitor, Spawner: NewDefaultPaneSpawner(config.Default()), Config: cfg,
 		Summary: NewSummaryGenerator(SummaryGeneratorConfig{PromptTimeout: 600 * time.Millisecond}),
 	})
-	r.EnqueuePendingRotation("test", agentID, "%1", 95, "", 0, workDir)
+	r.EnqueuePendingRotation("test", agentID, "%1", 95, nil, workDir)
 	result := r.ConfirmRotationContext(stdcontext.Background(), agentID, ConfirmRotate, 0)
 	if result.Success || !strings.Contains(result.Error, "complete handoff summary") || !strings.Contains(result.Error, "original agent preserved") {
 		t.Fatalf("summary echo result = %+v", result)
@@ -561,6 +561,72 @@ func TestRotationWaitsReportTheirBudgetWhenItEndsMidObservation(t *testing.T) {
 			}
 		})
 	}
+}
+
+// S3-F4: when a wait's budget ends, the wait reports its own outcome and its
+// own error (bd-3g318), but it dropped what it had found by then. A
+// compaction whose readiness wait ran out reported only "original agent did
+// not become ready for compaction: context deadline exceeded", without the
+// readiness wait's last reason (the pane was still at a shell), and a handoff
+// summary whose final readiness check ran out lost the reason the same way.
+// The reason is kept, and the error still ends in the wait's deadline.
+func TestRotationWaitsKeepWhatTheyFoundWhenTheBudgetEnds(t *testing.T) {
+	t.Run("compaction readiness", func(t *testing.T) {
+		atShell := tmux.Pane{ID: "%1", PID: 123, Type: tmux.AgentClaude, Command: "zsh"}
+		list := func(stdcontext.Context, string) ([]tmux.Pane, error) { return []tmux.Pane{atShell}, nil }
+		capture := func(stdcontext.Context, string) (string, error) { return rotationReadyClaudeScreen, nil }
+		send := func(stdcontext.Context, string, string, bool) error {
+			t.Fatal("compaction was submitted to a pane that never became ready")
+			return nil
+		}
+		usage := func(stdcontext.Context, string, *TranscriptUsage) (*TranscriptUsage, error) {
+			t.Fatal("usage read before the pane became ready")
+			return nil, nil
+		}
+		compactor := NewCompactor(NewContextMonitor(DefaultMonitorConfig()), CompactorConfig{})
+		result := runNativeCompaction(t.Context(), "test", atShell, CompactionCommand{Command: "/compact", Method: CompactionBuiltin}, compactor,
+			50*time.Millisecond, time.Millisecond, list, capture, send, usage)
+		if result == nil || result.Success || !strings.Contains(result.Error, "original agent did not become ready for compaction") ||
+			!strings.Contains(result.Error, "pane is still at a shell or has no foreground command") ||
+			!strings.HasSuffix(result.Error, stdcontext.DeadlineExceeded.Error()) {
+			t.Fatalf("compaction result = %+v, want the wait's outcome with the reason it was still waiting", result)
+		}
+	})
+	t.Run("handoff summary readiness", func(t *testing.T) {
+		expected := tmux.Pane{ID: "%1", PID: 123, Type: tmux.AgentClaude, Command: "node"}
+		list := func(stdcontext.Context, string) ([]tmux.Pane, error) { return []tmux.Pane{expected}, nil }
+		// The summary is complete, but the input prompt never returns.
+		output := func(stdcontext.Context, string, int) (string, error) {
+			return "NTM_START_x\n## CURRENT TASK\nrotate the agent\n## PROGRESS\nsummary written\nNTM_END_x\n", nil
+		}
+		visible := func(stdcontext.Context, string) (string, error) { return "", nil }
+		summary := NewSummaryGenerator(SummaryGeneratorConfig{PromptTimeout: 50 * time.Millisecond})
+		_, err := waitForRotationSummary(t.Context(), "test", "test__cc_1", expected, summary, "NTM_START_x", "NTM_END_x", time.Millisecond, list, output, visible, nil)
+		if err == nil || !strings.Contains(err.Error(), "original agent did not return a complete handoff summary") ||
+			!strings.Contains(err.Error(), "agent has not drawn its input prompt") || !errors.Is(err, stdcontext.DeadlineExceeded) {
+			t.Fatalf("summary wait error = %v, want the wait's outcome with the reason it was still waiting, ending in its deadline", err)
+		}
+	})
+	t.Run("readiness seen once", func(t *testing.T) {
+		// The prompt is ready on the first observation; the next one is
+		// interrupted by the budget. The reason read "" ("did not become
+		// ready: : context deadline exceeded").
+		expected := tmux.Pane{ID: "%1", PID: 123, Type: tmux.AgentClaude, Command: "node"}
+		lists := 0
+		list := func(ctx stdcontext.Context, _ string) ([]tmux.Pane, error) {
+			if lists++; lists > 1 {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			return []tmux.Pane{expected}, nil
+		}
+		visible := func(stdcontext.Context, string) (string, error) { return rotationReadyClaudeScreen, nil }
+		_, err := waitForRotationReady(t.Context(), "test", expected, 50*time.Millisecond, time.Millisecond, list, visible)
+		if err == nil || !strings.Contains(err.Error(), "did not become ready: the input prompt was observed but has not held across observations") ||
+			!errors.Is(err, stdcontext.DeadlineExceeded) {
+			t.Fatalf("readiness wait error = %v, want the reason it was still waiting, ending in its deadline", err)
+		}
+	})
 }
 
 func TestNativeCompactionRejectsProviderInAnotherSession(t *testing.T) {

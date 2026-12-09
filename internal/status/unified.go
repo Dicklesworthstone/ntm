@@ -139,12 +139,22 @@ const (
 
 // contextLowWarningUsage is the context usage, as a fraction, that a
 // low-context warning stands for. The parser raises IsContextLow for gauge
-// agents exactly when remaining context falls below ContextLowThreshold (20%),
-// and Claude Code's warning phrases set that same flag, so a warning certifies
-// at least 100-20 = 80% used. Its phrases run from "getting long" to "at its
-// limit" and the flag does not say which, so the lower bound is used: the
-// pane loses headroom but is not declared full (>= 95%) on a warning alone.
-var contextLowWarningUsage = (100 - agent.DefaultParserConfig().ContextLowThreshold) / 100
+// agents exactly when remaining context falls strictly below
+// ContextLowThreshold (20%), and Claude Code's warning phrases set that same
+// flag, so a warning certifies usage strictly above 100-20 = 80%: 80% itself
+// is the one level the flag excludes. The warning is therefore the least
+// whole percentage above that bound, 81%, the resolution context thresholds
+// are configured in. Standing for exactly 80%, a warned pane tied a threshold
+// set at the bound (the coordinator's default 80% context penalty threshold,
+// which penalizes usage above it) and took no penalty, so it could outrank an
+// unknown pane imputed just above 80% although it was itself certainly above.
+//
+// Its phrases run from "getting long" to "at its limit" and the flag does
+// not say which, so it is not read as any higher: the pane loses headroom but
+// stays well below the assign planners' availability gate
+// (MaxContextUsage 0.90) and context_high (>= 0.95), which a warning alone
+// must never trip.
+var contextLowWarningUsage = (100 - agent.DefaultParserConfig().ContextLowThreshold + 1) / 100
 
 // ContextUsageFraction returns the agent's context usage as a fraction [0,1]
 // of its window, and false when the agent reported nothing about its context.

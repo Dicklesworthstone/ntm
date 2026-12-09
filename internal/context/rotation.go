@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -71,9 +72,11 @@ type RotationResult struct {
 	Error            string                   `json:"error,omitempty"`
 	Timestamp        time.Time                `json:"timestamp"`
 	ResolutionAction RotationResolutionAction `json:"resolution_action,omitempty"`
-	// RotationDue reports an action that finished without resolving the
-	// request: compaction left what raised it in place. The request stays
-	// pending (State is pending, Success false) for rotate, postpone or ignore.
+	// RotationDue reports an action that ended without resolving the
+	// request: compaction left what raised it in place, or compaction was
+	// refused because it cannot resolve it (a session-age request). The
+	// request stays pending (State is pending, Success false) for rotate,
+	// postpone or ignore.
 	RotationDue bool `json:"rotation_due,omitempty"`
 }
 
@@ -144,6 +147,13 @@ const (
 	RotationTriggerSessionAge RotationTrigger = "session_age"
 )
 
+// RotationTriggerHit is one check that raised a rotation request and the
+// threshold it crossed, in the units given at PendingRotation.Triggers.
+type RotationTriggerHit struct {
+	Trigger   RotationTrigger `json:"trigger"`
+	Threshold float64         `json:"threshold"`
+}
+
 // PendingRotation represents a rotation awaiting user confirmation.
 type PendingRotation struct {
 	AgentID        string    `json:"agent_id"`
@@ -153,12 +163,19 @@ type PendingRotation struct {
 	CreatedAt      time.Time `json:"created_at"`
 	TimeoutAt      time.Time `json:"timeout_at"` // the request lapses here; nothing runs on its own
 	WorkDir        string    `json:"-"`          // Not serialized
-	// Trigger and TriggerThreshold record what raised the request and the
-	// threshold it crossed: a percentage (80 = 80%) for usage_percent and
+	// Triggers records every check that raised the request, with the
+	// threshold each crossed: a percentage (80 = 80%) for usage_percent and
 	// rotate_threshold, a token count for tokens_above, hours for
-	// session_age. Due and averted are judged against them. A request stored
-	// before they were recorded has neither and is judged against
+	// session_age. Due and averted are judged against all of them
+	// (PendingRotation.requestBars): compaction resolves the request only if
+	// it resolves every one.
+	//
+	// Trigger and TriggerThreshold repeat the first of them, for builds that
+	// recorded a single trigger. A request stored by such a build has only
+	// those two and is judged against that one trigger; a request stored
+	// before triggers were recorded has none and is judged against
 	// context_rotation.rotate_threshold, as it always was.
+	Triggers         []RotationTriggerHit  `json:"triggers,omitempty"`
 	Trigger          RotationTrigger       `json:"trigger,omitempty"`
 	TriggerThreshold float64               `json:"trigger_threshold,omitempty"`
 	PanePID          int                   `json:"pane_pid,omitempty"`
@@ -349,6 +366,7 @@ func clonePendingRotation(p *PendingRotation) *PendingRotation {
 		return nil
 	}
 	cloned := *p
+	cloned.Triggers = slices.Clone(p.Triggers)
 	if p.Result != nil {
 		result := *p.Result
 		cloned.Result = &result
@@ -892,7 +910,7 @@ func waitForRotationReady(ctx stdcontext.Context, session string, expected tmux.
 	lastReason := "agent startup has not been observed"
 	notReady := func(err error) error {
 		if rotationWaitEnded(waitCtx, err) {
-			return fmt.Errorf("replacement %s did not become ready: %s: %w", expected.ID, lastReason, waitCtx.Err())
+			return rotationWaitEndedError(waitCtx, fmt.Sprintf("replacement %s did not become ready: %s", expected.ID, lastReason), err)
 		}
 		return err
 	}
@@ -916,6 +934,9 @@ func waitForRotationReady(ctx stdcontext.Context, session string, expected tmux.
 			ready, lastReason = rotationPromptReady(captured, pane)
 		}
 		if ready {
+			// What the wait is still waiting for, should it end here: the
+			// ready prompt has to hold on the next observation too.
+			lastReason = "the input prompt was observed but has not held across observations"
 			command = strings.ToLower(filepath.Base(command))
 			if command != stableCommand {
 				stableCommand, stableObservations = command, 0
@@ -1030,7 +1051,7 @@ func waitForRotationSummary(ctx stdcontext.Context, session, agentID string, exp
 	defer stopObserving()
 	incomplete := func(err error) error {
 		if rotationWaitEnded(waitCtx, err) {
-			return fmt.Errorf("original agent did not return a complete handoff summary: %w", waitCtx.Err())
+			return rotationWaitEndedError(waitCtx, "original agent did not return a complete handoff summary", err)
 		}
 		return err
 	}
@@ -1100,10 +1121,25 @@ func waitForRotationSummary(ctx stdcontext.Context, session, agentID string, exp
 // so its observations run under alerts.DeadlineAsCancel: tmux's circuit
 // breaker counts an expired deadline as a wedged server, and a cancellation
 // as nothing. When the budget ends mid-observation the wait reports its own
-// outcome ("did not return a complete handoff summary"), not the tmux call it
-// interrupted ("observe pane %1: context canceled").
+// outcome ("did not return a complete handoff summary") and its own error,
+// not the tmux call it interrupted ("observe pane %1: context canceled"),
+// which follows only as detail (rotationWaitEndedError).
 func rotationWaitEnded(wait stdcontext.Context, err error) bool {
 	return wait.Err() != nil && (errors.Is(err, stdcontext.Canceled) || errors.Is(err, stdcontext.DeadlineExceeded))
+}
+
+// rotationWaitEndedError reports an observation that failed because its wait
+// ended (rotationWaitEnded): the wait's outcome, then what the observation
+// had found by then, which can be the reason the wait was still waiting
+// ("pane is still at a shell or has no foreground command"). The error wraps
+// the wait's own error, never the cancellation of the tmux call it
+// interrupted. An inner error that already ends in the wait's error (a nested
+// readiness wait's) is kept whole; any other is kept as text after it.
+func rotationWaitEndedError(wait stdcontext.Context, outcome string, err error) error {
+	if errors.Is(err, wait.Err()) {
+		return fmt.Errorf("%s: %w", outcome, err)
+	}
+	return fmt.Errorf("%s: %w (%v)", outcome, wait.Err(), err)
 }
 
 // MaxRotationDelay, when > 0, caps waitForRotationDelay waits (compaction
@@ -2313,8 +2349,8 @@ func NewRotator(cfg RotatorConfig) *Rotator {
 }
 
 // createPendingRotation creates a pending rotation entry for an agent, raised
-// by trigger at threshold (see PendingRotation.TriggerThreshold for units).
-func (r *Rotator) createPendingRotation(session, agentID, paneID string, contextPercent float64, trigger RotationTrigger, threshold float64, workDir string) *PendingRotation {
+// by every check in triggers (see PendingRotation.Triggers).
+func (r *Rotator) createPendingRotation(session, agentID, paneID string, contextPercent float64, triggers []RotationTriggerHit, workDir string) *PendingRotation {
 	now := time.Now()
 	// How long the request stays open. Nothing runs when it lapses: the
 	// coordinator re-requests if the agent is still over its threshold.
@@ -2324,15 +2360,17 @@ func (r *Rotator) createPendingRotation(session, agentID, paneID string, context
 	}
 
 	pending := &PendingRotation{
-		AgentID:          agentID,
-		SessionName:      session,
-		PaneID:           paneID,
-		ContextPercent:   contextPercent,
-		CreatedAt:        now,
-		TimeoutAt:        now.Add(time.Duration(timeoutSec) * time.Second),
-		WorkDir:          workDir,
-		Trigger:          trigger,
-		TriggerThreshold: threshold,
+		AgentID:        agentID,
+		SessionName:    session,
+		PaneID:         paneID,
+		ContextPercent: contextPercent,
+		CreatedAt:      now,
+		TimeoutAt:      now.Add(time.Duration(timeoutSec) * time.Second),
+		WorkDir:        workDir,
+		Triggers:       slices.Clone(triggers),
+	}
+	if len(triggers) > 0 {
+		pending.Trigger, pending.TriggerThreshold = triggers[0].Trigger, triggers[0].Threshold
 	}
 	if _, ok := r.spawner.(*DefaultPaneSpawner); ok {
 		pending.Remote = tmux.DefaultClient.Remote
@@ -2525,20 +2563,20 @@ func (r *Rotator) rotateAgentContext(ctx stdcontext.Context, session, agentID, w
 	}()
 
 	// Try compaction first if configured, unless it cannot resolve what raised
-	// the request: compaction keeps the conversation, so a session-age request
-	// is resolved only by rotating.
-	bar := request.requestBar(r.config.RotateThreshold)
-	if r.config.TryCompactFirst && r.compactor != nil && bar.compactionCanResolve() {
+	// the request: compaction keeps the conversation, so a request raised
+	// (also) by session age is resolved only by rotating.
+	bars := request.requestBars(r.config.RotateThreshold)
+	if r.config.TryCompactFirst && r.compactor != nil && bars.compactionUnresolvable() == "" {
 		compactResult := r.tryCompactionContext(ctx, session, agentID, oldPane.ID, oldPane.Type)
 		if compactResult != nil {
 			compaction = compactResult
 		}
-		// Rotation is no longer needed only if compaction resolved what
-		// raised the request, judged against that trigger's own threshold.
-		// Judging a coordinator request against rotate_threshold aborted
-		// rotations still over the coordinator's threshold, which raised the
-		// same request again on its next tick.
-		if resolved, _ := bar.compactionResolves(compactResult); resolved {
+		// Rotation is no longer needed only if compaction resolved every
+		// check that raised the request, each judged against its own
+		// threshold. Judging a coordinator request against rotate_threshold
+		// aborted rotations still over the coordinator's threshold, which
+		// raised the same request again on its next tick.
+		if resolved, _ := bars.compactionResolves(compactResult); resolved {
 			// Compaction worked, no rotation needed
 			result.Success = true
 			result.State = RotationStateAborted
@@ -2546,7 +2584,7 @@ func (r *Rotator) rotateAgentContext(ctx stdcontext.Context, session, agentID, w
 			result.Duration = time.Since(startTime)
 			// Usage already under the threshold before compaction means
 			// compaction averted nothing; such a request records nothing.
-			if bar.avertedBy(compactResult, contextUsage, m == RotationManual) {
+			if bars.avertedBy(compactResult, contextUsage, m == RotationManual) {
 				r.recordAvertedRotation(startTime, session, agentID, agentTypeLong(string(oldPane.Type)), m, contextUsage, compactResult)
 			}
 			return result
@@ -2993,10 +3031,11 @@ func runNativeCompaction(ctx stdcontext.Context, session string, expected tmux.P
 		if !rotationWaitEnded(waitCtx, err) {
 			return fail(err)
 		}
+		outcome := "original agent did not become ready for compaction"
 		if submitted {
-			return fail(fmt.Errorf("native compaction did not produce fresh completed usage: %w", waitCtx.Err()))
+			outcome = "native compaction did not produce fresh completed usage"
 		}
-		return fail(fmt.Errorf("original agent did not become ready for compaction: %w", waitCtx.Err()))
+		return fail(rotationWaitEndedError(waitCtx, outcome, err))
 	}
 	if _, err := waitForRotationReady(waitCtx, session, expected, timeout, poll, list, capture); err != nil {
 		return failObserving(err)
@@ -3272,11 +3311,11 @@ func (r *Rotator) HasPendingRotation(agentID string) bool {
 // the pending rotation store consumed by `ntm rotate context pending/confirm`.
 // It is used by external triggers — such as the coordinator's
 // transcript-usage threshold check (bd-rpmg8) — that decide eligibility
-// themselves. trigger and threshold record which check raised the request and
-// the threshold it crossed, the bar compaction is judged against when the
+// themselves. triggers records every check that raised the request and the
+// threshold each crossed, the bars compaction is judged against when the
 // request is confirmed. If a pending rotation already exists for the agent,
 // it is returned unchanged.
-func (r *Rotator) EnqueuePendingRotation(session, agentID, paneID string, contextPercent float64, trigger RotationTrigger, threshold float64, workDir string) *PendingRotation {
+func (r *Rotator) EnqueuePendingRotation(session, agentID, paneID string, contextPercent float64, triggers []RotationTriggerHit, workDir string) *PendingRotation {
 	r.mu.RLock()
 	existing := r.pending[agentID]
 	r.mu.RUnlock()
@@ -3286,7 +3325,7 @@ func (r *Rotator) EnqueuePendingRotation(session, agentID, paneID string, contex
 	// No pending rotation, or only an expired leftover: create a fresh one
 	// (createPendingRotation overwrites both the in-memory entry and the
 	// persisted store entry).
-	return r.createPendingRotation(session, agentID, paneID, contextPercent, trigger, threshold, workDir)
+	return r.createPendingRotation(session, agentID, paneID, contextPercent, triggers, workDir)
 }
 
 // ConfirmPendingRotationContext executes a persisted choice through the same
@@ -3440,6 +3479,15 @@ func confirmStoredRotation(ctx stdcontext.Context, agentID string, action Confir
 		result.Success, result.State = true, RotationStatePending
 		return result
 	}
+	if action == ConfirmCompact {
+		// Refused before any pane is observed or typed into. RotationDue
+		// reopens the stored request (FinishConfirmation), so rotate can
+		// be chosen without --retry.
+		if refusal := pending.compactionRefusal(); refusal != "" {
+			result.State, result.RotationDue, result.Error = RotationStatePending, true, refusal
+			return result
+		}
+	}
 	if pending.Remote != tmux.DefaultClient.Remote {
 		result.Error = "pending rotation belongs to a different tmux host; use the same --ssh target that enqueued it"
 		return result
@@ -3592,6 +3640,13 @@ func (r *Rotator) ConfirmRotationContext(ctx stdcontext.Context, agentID string,
 		return r.rotateAgentContext(ctx, pendingCopy.SessionName, agentID, pendingCopy.WorkDir, pendingCopy)
 
 	case ConfirmCompact:
+		if refusal := pendingCopy.compactionRefusal(); refusal != "" {
+			// Nothing is sent: compaction would rewrite the conversation and
+			// still leave the request due. It stays open for the actions
+			// that can resolve it.
+			result.State, result.RotationDue, result.Error = RotationStatePending, true, refusal
+			return result
+		}
 		// Try compaction first under the shared pane lifecycle lease so manual
 		// compaction cannot race with auth restart, forced rotation, or CAAM failover.
 		if pendingCopy.PaneID == "" {
@@ -3637,17 +3692,15 @@ func (r *Rotator) ConfirmRotationContext(ctx stdcontext.Context, agentID string,
 		compactionAttempted = true
 		compactResult := r.tryCompactionContext(ctx, pendingCopy.SessionName, agentID, pendingCopy.PaneID, agentType)
 		if compactResult != nil && compactResult.Success {
-			// Compaction resolved the request only if it resolved what raised
-			// it, judged against that trigger's own threshold
-			// (rotationBar.compactionResolves): usage or tokens back under
-			// the coordinator's threshold, usage under rotate_threshold for a
-			// request with no recorded trigger. Session age is never resolved
-			// by compaction. A request with no recorded trigger while
-			// rotate_threshold is zero has no bar to judge, and compaction
-			// resolves it as it always did.
-			bar := pendingCopy.requestBar(r.config.RotateThreshold)
-			noBar := bar.trigger == RotationTriggerRotateThreshold && bar.threshold <= 0
-			if resolved, why := bar.compactionResolves(compactResult); !resolved && !noBar {
+			// Compaction resolved the request only if it resolved every check
+			// that raised it, each judged against its own threshold
+			// (rotationBars.compactionResolves): usage and tokens back under
+			// the coordinator's thresholds, usage under rotate_threshold for a
+			// request with no recorded trigger. A request with no recorded
+			// trigger while rotate_threshold is zero has no bar to judge, and
+			// compaction resolves it as it always did.
+			bars := pendingCopy.requestBars(r.config.RotateThreshold)
+			if resolved, why := bars.compactionResolves(compactResult); !resolved && bars.judgeable() {
 				// Rotation is still due, so the request stays open for
 				// rotate, postpone or ignore. Clearing it as a success left
 				// the agent over its threshold, and the coordinator raised
@@ -3663,7 +3716,7 @@ func (r *Rotator) ConfirmRotationContext(ctx stdcontext.Context, agentID string,
 			// Recorded as averted only if the rotation was also due when
 			// compaction began; compacting an agent already under its
 			// threshold averted nothing.
-			if bar.avertedBy(compactResult, pendingCopy.ContextPercent, false) {
+			if bars.avertedBy(compactResult, pendingCopy.ContextPercent, false) {
 				r.recordAvertedRotation(result.Timestamp, pendingCopy.SessionName, agentID, agentTypeLong(string(agentType)), RotationThresholdExceeded, pendingCopy.ContextPercent, compactResult)
 			}
 		} else {

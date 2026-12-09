@@ -748,6 +748,75 @@ func TestCircuitBreaker_CancelledCallDoesNotFreeAnotherCallersProbe(t *testing.T
 	}
 }
 
+// S3-F6: the case probe tickets exist for (bd-b1b6m). Probe A holds an open
+// window's slot and is still running when the window retires; B wins the
+// transition and is re-granted the slot from A. When A is then cancelled it
+// still carries its own ticket, and handing that back must not free the slot
+// B now holds: the new window would otherwise admit a second probe. The test
+// above covers only a call admitted with ticket 0.
+func TestCircuitBreaker_CancelledStaleProbeLeavesTheNextWindowsProbeHeld(t *testing.T) {
+	t.Parallel()
+	c := NewClient("")
+	c.Binary = "/bin/sh"
+	for i := 0; i < cbMaxFailures; i++ {
+		c.cbRecordFailure()
+	}
+	if c.cbOpenUntil.Load() == 0 {
+		t.Fatal("breaker did not open after the failure threshold")
+	}
+
+	// A: admitted as the open window's probe, and still running.
+	started := filepath.Join(t.TempDir(), "started")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.RunContext(ctx, "-c", `: > "$1"; exec sleep 30`, "sh", started)
+		done <- err
+	}()
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		if _, err := os.Stat(started); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("probe A never started")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	probeA := c.cbProbe.Load()
+	if probeA == 0 {
+		t.Fatal("A runs without holding the window's probe slot")
+	}
+
+	// A's window retires while A runs; B wins the transition to the next
+	// window and is re-granted the slot from A.
+	c.cbOpenUntil.Store(time.Now().Add(-time.Millisecond).UnixNano())
+	probeB, err := c.cbAdmit()
+	if err != nil || probeB == 0 || probeB == probeA {
+		t.Fatalf("B at window expiry = (ticket %d, %v), want a fresh probe ticket (A holds %d)", probeB, err, probeA)
+	}
+	if held := c.cbProbe.Load(); held != probeB {
+		t.Fatalf("slot holder after B's admission = %d, want B's %d", held, probeB)
+	}
+	openUntil := c.cbOpenUntil.Load()
+
+	// A is cancelled and hands back the slot it held, which is now B's.
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("probe A = %v, want context.Canceled", err)
+	}
+	if held := c.cbProbe.Load(); held != probeB {
+		t.Fatalf("slot holder after A's cancellation = %d, want B's %d: a stale probe freed the next window's slot", held, probeB)
+	}
+	if got := c.cbOpenUntil.Load(); got != openUntil {
+		t.Fatalf("a cancelled stale probe changed B's window (%d -> %d)", openUntil, got)
+	}
+	if err := c.cbCheck(); !errors.Is(err, ErrCircuitOpen) {
+		t.Fatalf("a caller in B's window = %v, want ErrCircuitOpen: B still holds the window's one probe slot", err)
+	}
+}
+
 // bd-qs6rj: the pane title is the only record of a pane's launch spec that
 // survives into a respawn. Encoding only the model meant a session spawned with
 // `--cod=8:gpt-5.6-terra:high` came back on the config DEFAULT reasoning effort

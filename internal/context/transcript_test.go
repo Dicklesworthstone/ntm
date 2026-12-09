@@ -3,6 +3,7 @@ package context
 import (
 	stdcontext "context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -311,6 +312,53 @@ func TestMaxPaneContextUsageSelectedPhysicalPanesAndEarlyStop(t *testing.T) {
 		}, time.Now)
 	if used != 73 || !known || fmt.Sprint(captures) != "[%11]" || fmt.Sprint(transcripts) != "[200]" {
 		t.Fatalf("selected max = (%d, %t), captures=%v transcripts=%v", used, known, captures, transcripts)
+	}
+}
+
+// bd-0y8oj: MaxPaneContextUsage's two-second budget is NTM's own. A capture
+// in flight when it ended saw an expired deadline, which tmux's process-wide
+// circuit breaker counts as a wedged server: five sends whose measurement ran
+// out of budget refused every tmux command in the process. The capture must
+// see the budget's end as a cancellation; a call's own timeout must still
+// count. tmux here answers its version and hangs on everything else.
+func TestMaxPaneContextUsageBudgetLeavesTheBreakerClosed(t *testing.T) {
+	stub := filepath.Join(t.TempDir(), "tmux")
+	if err := os.WriteFile(stub, []byte("#!/bin/sh\ncase \"$1\" in\n  -V) echo 'tmux 3.4' ;;\n  *) exec sleep 30 ;;\nesac\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	client := tmux.NewClient("")
+	client.Binary = stub
+	saved := MaxPaneContextUsageTimeout
+	MaxPaneContextUsageTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { MaxPaneContextUsageTimeout = saved })
+
+	// A Gemini pane is measured from its visible gauge, so each call captures.
+	gemini := tmux.Pane{ID: "%7", Type: tmux.AgentGemini}
+	// More budgets end mid-capture than the breaker's failure threshold.
+	for range 6 {
+		started := time.Now()
+		used, known, err := MaxPaneContextUsage(t.Context(), client, []tmux.Pane{gemini}, 0)
+		if err != nil || known || used != 0 {
+			t.Fatalf("measurement whose budget ended = (%d, %t, %v), want unknown and no error", used, known, err)
+		}
+		if elapsed := time.Since(started); elapsed < MaxPaneContextUsageTimeout {
+			t.Fatalf("measurement returned after %s, before its %s budget: the capture was never in flight", elapsed, MaxPaneContextUsageTimeout)
+		}
+	}
+	if _, err := client.RunContext(t.Context(), "-V"); err != nil {
+		t.Fatalf("after measurement budgets ended mid-capture, tmux was refused: %v", err)
+	}
+	// A call's own timeout is still evidence of a wedged server.
+	for range 6 {
+		call, cancel := stdcontext.WithTimeout(t.Context(), 50*time.Millisecond)
+		_, err := client.RunContext(call, "list-panes")
+		cancel()
+		if errors.Is(err, tmux.ErrCircuitOpen) {
+			break
+		}
+	}
+	if _, err := client.RunContext(t.Context(), "-V"); !errors.Is(err, tmux.ErrCircuitOpen) {
+		t.Fatalf("timed-out calls left the breaker closed: %v", err)
 	}
 }
 

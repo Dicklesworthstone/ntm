@@ -309,8 +309,8 @@ func contextDigestAlert(agent *AgentState) string {
 // DigestContextText describes a digest row's context usage without
 // presenting an unreported usage as a measurement: a gauge reading as a
 // percentage, a low-context warning as the lower bound it certifies, and
-// "unknown" when the agent reported nothing (bd-c9zvh). The digest mail and
-// `ntm coordinator digest` both render it.
+// "unknown" when the agent reported nothing (bd-c9zvh). The digest mail,
+// `ntm coordinator digest` and `ntm coordinator status` all render it.
 func DigestContextText(agent AgentDigestStatus) string {
 	fraction, reported := contextUsageFraction(agent.ContextUsage, agent.ContextSource)
 	switch {
