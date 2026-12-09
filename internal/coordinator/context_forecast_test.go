@@ -97,7 +97,7 @@ func newForecastTickFixture() *forecastTickFixture {
 			return "✻ Simmering… (esc to interrupt · 12s)\n\n ❯\n", nil
 		},
 		contextLimit: func(string) (int, bool) { return 100000, true },
-		enqueue: func(string, string, float64) *ntmctx.PendingRotation {
+		enqueue: func(string, string, float64, ntmctx.RotationTrigger, float64) *ntmctx.PendingRotation {
 			f.mutations++
 			return nil
 		},

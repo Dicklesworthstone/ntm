@@ -129,8 +129,8 @@ func newRotationTestEnv(t *testing.T, threshold float64, autoConfirm bool, panes
 		},
 		now: time.Now,
 	}
-	rc.enqueue = func(agentID, paneID string, usagePct float64) *ntmctx.PendingRotation {
-		return rc.rotator.EnqueuePendingRotation(rc.session, agentID, paneID, usagePct, rc.workDir)
+	rc.enqueue = func(agentID, paneID string, usagePct float64, trigger ntmctx.RotationTrigger, threshold float64) *ntmctx.PendingRotation {
+		return rc.rotator.EnqueuePendingRotation(rc.session, agentID, paneID, usagePct, trigger, threshold, rc.workDir)
 	}
 	rc.confirm = func(_ context.Context, agentID string) ntmctx.RotationResult {
 		env.confirmed = append(env.confirmed, agentID)
@@ -1189,6 +1189,124 @@ func TestRotationTranscriptObservationsHonorCancellation(t *testing.T) {
 	}
 }
 
+// bd-e6a3z: a request records the check that raised it and that check's
+// threshold, so the rotator judges compaction against what raised it instead
+// of context_rotation.rotate_threshold. Exercises the production enqueue path
+// (newRotationChecker's rotator and the persistent pending store).
+func TestRotationCheckerRecordsTriggerAndThreshold(t *testing.T) {
+	now := time.Now()
+	for _, tc := range []struct {
+		name          string
+		tokens        int           // of a 200k window
+		age           time.Duration // since the tmux session was created
+		wantThreshold string
+	}{
+		{"usage_percent", 170000, time.Hour, `"trigger":"usage_percent","trigger_threshold":80`},
+		{"tokens_above", 150000, time.Hour, `"trigger":"tokens_above","trigger_threshold":120000`},
+		{"session_age", 50000, 10 * time.Hour, `"trigger":"session_age","trigger_threshold":8`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "pending.jsonl")
+			original := ntmctx.DefaultPendingRotationStore
+			ntmctx.DefaultPendingRotationStore = ntmctx.NewPendingRotationStoreWithPath(path)
+			t.Cleanup(func() { ntmctx.DefaultPendingRotationStore = original })
+
+			cfg := config.Default()
+			cfg.Rotation.Enabled = true
+			cfg.Rotation.Thresholds.RestartIfTokensAbove = 120000
+			cfg.Rotation.Thresholds.RestartIfSessionHours = 8
+			session := testSessionName(t, "trigger")
+			rc := newRotationChecker(session, t.TempDir(), CoordinatorConfig{RotationUsageThreshold: 80}, cfg)
+			if rc == nil {
+				t.Fatal("rotation checker not built")
+			}
+			pane := ccPane(testPaneID(t), session+"__cc_1")
+			cwd := t.TempDir()
+			rc.lifecycle = rotation.NewLifecycleCoordinator()
+			rc.getPanes = func(context.Context, string) ([]tmux.Pane, error) { return []tmux.Pane{pane}, nil }
+			rc.paneCwdContext = func(context.Context, string) (string, bool) { return cwd, true }
+			rc.processUsageContext = func(context.Context, string, int) (*ntmctx.TranscriptUsage, bool) { return nil, false }
+			rc.transcriptUsage = func(string, string) (*ntmctx.TranscriptUsage, bool) {
+				return &ntmctx.TranscriptUsage{Tokens: tc.tokens, ContextWindow: 200000, UpdatedAt: now}, true
+			}
+			rc.capturePane = func(context.Context, string, int) (string, error) { return idleCapture, nil }
+			rc.sessionCreated = func(context.Context, string) (time.Time, bool) { return now.Add(-tc.age), true }
+			rc.lastPaneRotatedAt = func(string, string, string) (time.Time, bool) { return time.Time{}, false }
+			rc.publish, rc.publishForecast = nil, nil
+
+			decisions := rc.runOnce(t.Context())
+			if len(decisions) != 1 || decisions[0].Action != "enqueued" || decisions[0].TriggerReason != tc.name {
+				t.Fatalf("decisions = %+v, want one %s request", decisions, tc.name)
+			}
+			stored, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(stored), tc.wantThreshold) {
+				t.Fatalf("stored request does not record %s:\n%s", tc.wantThreshold, stored)
+			}
+		})
+	}
+}
+
+// bd-b1b6m: the attribution budget is NTM's own. When it ended with a cwd
+// probe, capture or fleet listing in flight, tmux saw an expired deadline,
+// which its circuit breaker counts as a wedged server: five such ticks
+// refused every tmux command in the process. The production probes must hand
+// tmux the budget's end as a cancellation. A call's own timeout must still
+// count. tmux here answers its version and hangs on everything else.
+func TestRotationTmuxProbesDoNotTripTheBreakerWhenTheBudgetEnds(t *testing.T) {
+	stub := filepath.Join(t.TempDir(), "tmux")
+	if err := os.WriteFile(stub, []byte("#!/bin/sh\ncase \"$1\" in\n  -V) echo 'tmux 3.4' ;;\n  *) exec sleep 30 ;;\nesac\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	originalClient := tmux.DefaultClient
+	t.Cleanup(func() { tmux.DefaultClient = originalClient })
+	rc := newRotationChecker("budget-probe", t.TempDir(), CoordinatorConfig{RotationUsageThreshold: 80}, nil)
+	if rc == nil {
+		t.Fatal("rotation checker not built")
+	}
+	for _, probe := range []struct {
+		name string
+		run  func(context.Context)
+	}{
+		{"cwd", func(ctx context.Context) { rc.paneCwdContext(ctx, "%1") }},
+		{"capture", func(ctx context.Context) { _, _ = rc.capturePane(ctx, "%1", rotationCaptureLines) }},
+		{"fleet", func(ctx context.Context) {
+			// The production fleet listing, reached through attribution.
+			targets := []ntmctx.PaneTranscriptRef{{PaneID: "%1", AgentType: "claude", PID: 101, Cwd: t.TempDir()}}
+			rc.resolveServerScopedTranscripts(ctx, targets, map[string]*ntmctx.TranscriptUsage{})
+		}},
+	} {
+		t.Run(probe.name, func(t *testing.T) {
+			client := tmux.NewClient("")
+			client.Binary = stub
+			tmux.DefaultClient = client
+			// More budgets end mid-probe than the breaker's failure threshold.
+			for range 6 {
+				budget, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+				probe.run(budget)
+				cancel()
+			}
+			if _, err := client.RunContext(t.Context(), "-V"); err != nil {
+				t.Fatalf("after attribution budgets ended mid-probe, tmux was refused: %v", err)
+			}
+			// A call's own timeout is still evidence of a wedged server.
+			for range 6 {
+				call, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+				_, err := client.RunContext(call, "list-panes")
+				cancel()
+				if errors.Is(err, tmux.ErrCircuitOpen) {
+					break
+				}
+			}
+			if _, err := client.RunContext(t.Context(), "-V"); !errors.Is(err, tmux.ErrCircuitOpen) {
+				t.Fatalf("timed-out calls left the breaker closed: %v", err)
+			}
+		})
+	}
+}
+
 func TestRotationChecker_UsageThresholdDoesNotLeakDisabledThresholdsAndSessionAgeResetsAfterRotation(t *testing.T) {
 	t.Parallel()
 	// 1. Setting UsagePercentThreshold alone with Rotation.Enabled=false must NOT
@@ -1225,8 +1343,8 @@ func TestRotationChecker_UsageThresholdDoesNotLeakDisabledThresholdsAndSessionAg
 		},
 		capturePane:   func(context.Context, string, int) (string, error) { return "claude> ", nil },
 		storedPending: func(string) (*ntmctx.PendingRotation, error) { return nil, nil },
-		enqueue: func(agentID, paneID string, usagePct float64) *ntmctx.PendingRotation {
-			return &ntmctx.PendingRotation{AgentID: agentID, PaneID: paneID, ContextPercent: usagePct}
+		enqueue: func(agentID, paneID string, usagePct float64, trigger ntmctx.RotationTrigger, threshold float64) *ntmctx.PendingRotation {
+			return &ntmctx.PendingRotation{AgentID: agentID, PaneID: paneID, ContextPercent: usagePct, Trigger: trigger, TriggerThreshold: threshold}
 		},
 		confirm: func(context.Context, string) ntmctx.RotationResult {
 			confirmCalls++

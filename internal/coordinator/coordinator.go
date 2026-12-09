@@ -804,6 +804,7 @@ func (c *SessionCoordinator) updateAgentStatesContext(ctx context.Context) error
 		}
 		agent.Status = state.Status
 		agent.ContextUsage = state.ContextUsage
+		agent.ContextSource = state.ContextSource
 		agent.LastActivity = state.LastActivity
 		agent.ObservedAt = state.ObservedAt
 		agent.LastKnownStatus = state.LastKnownStatus

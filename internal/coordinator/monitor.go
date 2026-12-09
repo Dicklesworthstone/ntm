@@ -22,10 +22,14 @@ type AgentMonitor struct {
 }
 
 // AgentStatusResult holds the result of checking an agent's status.
+// ContextSource is the observed Status.ContextSource: what ContextUsage rests
+// on, and empty when the agent reported nothing about its context, so that a
+// ContextUsage of 0 is never read as an empty window (bd-c9zvh).
 type AgentStatusResult struct {
 	Status              robot.AgentState            `json:"status"`
 	LastKnownStatus     robot.AgentState            `json:"last_known_status,omitempty"`
 	ContextUsage        float64                     `json:"context_usage"`
+	ContextSource       status.ContextSource        `json:"context_source,omitempty"`
 	LastActivity        time.Time                   `json:"last_activity"`
 	ObservedAt          time.Time                   `json:"observed_at"`
 	LastKnownObservedAt time.Time                   `json:"last_known_observed_at,omitempty"`
@@ -76,6 +80,7 @@ func (m *AgentMonitor) resultFromPaneObservation(pane status.PaneObservation) Ag
 	result := AgentStatusResult{
 		Status:         mapStatusToRobotState(current.Status.State),
 		ContextUsage:   current.Status.ContextUsage,
+		ContextSource:  current.Status.ContextSource,
 		LastActivity:   current.Status.LastActive,
 		ObservedAt:     current.ObservedAt,
 		Freshness:      current.Freshness,

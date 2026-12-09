@@ -599,7 +599,7 @@ func TestConfirmRotationReadinessFailurePreservesOriginalMonitor(t *testing.T) {
 	cfg := config.DefaultContextRotationConfig()
 	cfg.TryCompactFirst = false
 	r := NewRotator(RotatorConfig{Monitor: monitor, Spawner: spawner, Config: cfg})
-	r.EnqueuePendingRotation("test", agentID, "%1", 95, workDir)
+	r.EnqueuePendingRotation("test", agentID, "%1", 95, "", 0, workDir)
 	result := r.ConfirmRotationContext(stdcontext.Background(), agentID, ConfirmRotate, 0)
 	if result.Success || result.State != RotationStateFailed || !spawner.delivered || !strings.Contains(result.Error, "original agent preserved") {
 		t.Fatalf("failed readiness result = %+v, delivered=%v", result, spawner.delivered)
@@ -620,7 +620,7 @@ func TestConfirmRotationCancellationPreservesPendingAndPredecessor(t *testing.T)
 	monitor.RegisterAgent("test__cc_1", "%1", "claude-opus-4")
 	spawner := NewMockPaneSpawner()
 	r := NewRotator(RotatorConfig{Monitor: monitor, Spawner: spawner})
-	r.EnqueuePendingRotation("test", "test__cc_1", "%1", 95, t.TempDir())
+	r.EnqueuePendingRotation("test", "test__cc_1", "%1", 95, "", 0, t.TempDir())
 	ctx, cancel := stdcontext.WithCancel(stdcontext.Background())
 	cancel()
 	result := r.ConfirmRotationContext(ctx, "test__cc_1", ConfirmRotate, 0)
@@ -639,7 +639,7 @@ func TestConfirmRotationContextCancelsCompactionBeforeFurtherCommands(t *testing
 			spawner.panes = []tmux.Pane{{ID: "%1", Title: "test__cc_1", Type: tmux.AgentClaude}}
 			r := NewRotator(RotatorConfig{Monitor: monitor, Spawner: spawner, Config: config.DefaultContextRotationConfig()})
 			r.lifecycle = rotation.NewLifecycleCoordinator()
-			r.EnqueuePendingRotation("test", "test__cc_1", "%1", 95, t.TempDir())
+			r.EnqueuePendingRotation("test", "test__cc_1", "%1", 95, "", 0, t.TempDir())
 			ctx, cancel := stdcontext.WithTimeout(stdcontext.Background(), 20*time.Millisecond)
 			defer cancel()
 			started := time.Now()
@@ -714,7 +714,7 @@ func TestConfirmRotationRecordsCompactionAndProfileInHistory(t *testing.T) {
 			compactor := NewCompactor(monitor, CompactorConfig{MinReduction: 0.10, BuiltinTimeout: time.Millisecond, SummarizeTimeout: time.Millisecond})
 			r := NewRotator(RotatorConfig{Monitor: monitor, Compactor: compactor, Spawner: spawner, Config: cfg, SourcePersona: "reviewer"})
 			r.lifecycle = rotation.NewLifecycleCoordinator()
-			r.EnqueuePendingRotation("test", agentID, "%1", 90, t.TempDir())
+			r.EnqueuePendingRotation("test", agentID, "%1", 90, "", 0, t.TempDir())
 
 			result := r.ConfirmRotationContext(stdcontext.Background(), agentID, ConfirmRotate, 0)
 			if got := spawner.sentKeys["%1"]; len(got) == 0 || got[0] != "/compact" {
@@ -771,11 +771,16 @@ func TestConfirmRotationRecordsCompactionAndProfileInHistory(t *testing.T) {
 
 // A compaction averts a rotation only if it takes usage from at or above the
 // rotate threshold to below it. Meeting the compactor's 10-point reduction
-// target is not enough: 95% -> 85% under an 80% threshold averts nothing (the
-// coordinator asks again next tick), and compacting an agent already under the
-// threshold averts a rotation that was never due. Neither may be recorded as
-// averted. Covers both compaction paths a pending request can take: confirm
-// --action=compact and the compaction-first preference of a confirmed rotate.
+// target is not enough: 95% -> 85% under an 80% threshold averts nothing, and
+// compacting an agent already under the threshold averts a rotation that was
+// never due. Neither may be recorded as averted. Covers both compaction paths
+// a pending request can take: confirm --action=compact and the
+// compaction-first preference of a confirmed rotate. These requests carry no
+// recorded trigger, so they are judged against rotate_threshold.
+//
+// bd-e6a3z: a compaction that leaves the rotation due no longer reports
+// success and clears the request (which the coordinator then raised again on
+// its next tick); the request stays pending and the result says so.
 func TestCompactionRecordsAvertedOnlyWhenUsageCrossesRotateThreshold(t *testing.T) {
 	savedDelay := MaxRotationDelay
 	MaxRotationDelay = 5 * time.Millisecond
@@ -789,25 +794,27 @@ func TestCompactionRecordsAvertedOnlyWhenUsageCrossesRotateThreshold(t *testing.
 		beforeStatus   string
 		afterStatus    string
 		wantAverted    bool
+		wantDue        bool
 		wantError      string
 	}{
 		{"compact leaves usage above threshold", ConfirmCompact, 95,
-			`{"context_used":190000,"context_limit":200000}`, `{"context_used":170000,"context_limit":200000}`, false,
-			"compaction succeeded but usage 85.0% is still at or above the rotation threshold 80.0%; rotation was not averted"},
+			`{"context_used":190000,"context_limit":200000}`, `{"context_used":170000,"context_limit":200000}`, false, true,
+			"compaction succeeded but usage 85.0% is still at or above the rotation threshold 80.0%; rotation is still due and the request remains pending"},
 		{"compact takes usage below threshold", ConfirmCompact, 95,
-			`{"context_used":190000,"context_limit":200000}`, `{"context_used":100000,"context_limit":200000}`, true,
+			`{"context_used":190000,"context_limit":200000}`, `{"context_used":100000,"context_limit":200000}`, true, false,
 			"compaction succeeded, rotation not needed"},
 		{"compact on a request that was not due", ConfirmCompact, 75,
-			`{"context_used":150000,"context_limit":200000}`, `{"context_used":60000,"context_limit":200000}`, false,
+			`{"context_used":150000,"context_limit":200000}`, `{"context_used":60000,"context_limit":200000}`, false, false,
 			"compaction succeeded, rotation not needed"},
 		{"compaction-first rotate on a request that was not due", ConfirmRotate, 75,
-			`{"context_used":150000,"context_limit":200000}`, `{"context_used":60000,"context_limit":200000}`, false,
+			`{"context_used":150000,"context_limit":200000}`, `{"context_used":60000,"context_limit":200000}`, false, false,
 			"compaction succeeded, rotation not needed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			originalHistory := DefaultRotationHistoryStore
+			originalHistory, originalPending := DefaultRotationHistoryStore, DefaultPendingRotationStore
 			DefaultRotationHistoryStore = NewRotationHistoryStoreWithPath(filepath.Join(t.TempDir(), "rotations.jsonl"))
-			t.Cleanup(func() { DefaultRotationHistoryStore = originalHistory })
+			DefaultPendingRotationStore = NewPendingRotationStoreWithPath(filepath.Join(t.TempDir(), "pending.jsonl"))
+			t.Cleanup(func() { DefaultRotationHistoryStore, DefaultPendingRotationStore = originalHistory, originalPending })
 
 			monitor := NewContextMonitor(DefaultMonitorConfig())
 			monitor.RegisterAgent(agentID, "%1", "claude-opus-4")
@@ -819,7 +826,7 @@ func TestCompactionRecordsAvertedOnlyWhenUsageCrossesRotateThreshold(t *testing.
 			compactor := NewCompactor(monitor, CompactorConfig{MinReduction: 0.10, BuiltinTimeout: time.Millisecond, SummarizeTimeout: time.Millisecond})
 			r := NewRotator(RotatorConfig{Monitor: monitor, Compactor: compactor, Spawner: spawner, Config: cfg})
 			r.lifecycle = rotation.NewLifecycleCoordinator()
-			r.EnqueuePendingRotation("test", agentID, "%1", tc.pendingPercent, t.TempDir())
+			r.EnqueuePendingRotation("test", agentID, "%1", tc.pendingPercent, "", 0, t.TempDir())
 
 			result := r.ConfirmRotationContext(stdcontext.Background(), agentID, tc.action, 0)
 			if got := spawner.sentKeys["%1"]; len(got) == 0 || got[0] != "/compact" {
@@ -827,8 +834,27 @@ func TestCompactionRecordsAvertedOnlyWhenUsageCrossesRotateThreshold(t *testing.
 			}
 			// Every case's compaction met the 10-point target and no
 			// replacement was started.
-			if !result.Success || result.State != RotationStateAborted || result.Error != tc.wantError || len(spawner.spawnedPanes) != 0 {
-				t.Fatalf("result = %+v spawned=%v, want aborted success with %q", result, spawner.spawnedPanes, tc.wantError)
+			if len(spawner.spawnedPanes) != 0 || result.Error != tc.wantError {
+				t.Fatalf("result = %+v spawned=%v, want %q and no replacement", result, spawner.spawnedPanes, tc.wantError)
+			}
+			stored, err := GetPendingRotationByID(agentID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantDue {
+				if result.Success || result.State != RotationStatePending || !result.RotationDue {
+					t.Fatalf("result = %+v, want the rotation reported still due", result)
+				}
+				if !r.HasPendingRotation(agentID) || stored == nil {
+					t.Fatalf("a request compaction did not resolve was cleared: memory=%v stored=%+v", r.HasPendingRotation(agentID), stored)
+				}
+			} else {
+				if !result.Success || result.State != RotationStateAborted || result.RotationDue {
+					t.Fatalf("result = %+v, want aborted success", result)
+				}
+				if r.HasPendingRotation(agentID) || stored != nil {
+					t.Fatalf("a resolved request stayed pending: memory=%v stored=%+v", r.HasPendingRotation(agentID), stored)
+				}
 			}
 
 			records, err := DefaultRotationHistoryStore.ReadAll()
@@ -862,6 +888,133 @@ func TestCompactionRecordsAvertedOnlyWhenUsageCrossesRotateThreshold(t *testing.
 			}
 			if stats.AvertedRotations != 1 || stats.CompactionAttempts != 1 || stats.CompactionSuccesses != 1 {
 				t.Fatalf("averted stats = %+v", stats)
+			}
+		})
+	}
+}
+
+// bd-e6a3z: the coordinator raises a request from usage_percent_threshold,
+// restart_if_tokens_above or restart_if_session_hours, but the rotator judged
+// every request against context_rotation.rotate_threshold (95% here). A
+// request now carries its trigger and threshold through the pending store,
+// and is judged against them:
+//
+//   - usage_percent: resolved once usage is no longer above the threshold.
+//   - tokens_above: resolved once tokens are no longer above the threshold.
+//   - session_age: never resolved by compaction, which keeps the same
+//     conversation; compaction-first is skipped and the agent is rotated.
+//
+// Unresolved, a confirm --action=compact leaves the request pending, and a
+// confirmed rotate goes ahead with the rotation. Averted is recorded only for
+// a request that was due when compaction began and that compaction resolved.
+func TestPendingRotationJudgedAgainstItsTrigger(t *testing.T) {
+	savedDelay := MaxRotationDelay
+	MaxRotationDelay = 5 * time.Millisecond
+	t.Cleanup(func() { MaxRotationDelay = savedDelay })
+
+	const agentID = "test__cc_1"
+	usage := func(tokens int) string {
+		return fmt.Sprintf(`{"context_used":%d,"context_limit":200000}`, tokens)
+	}
+	for _, tc := range []struct {
+		name          string
+		action        ConfirmAction
+		trigger       string
+		threshold     float64
+		before, after int // tokens of a 200k window
+		wantCompacted bool
+		want          string // "due", "resolved" or "rotated"
+		wantAverted   bool
+	}{
+		{"usage: compacting 95% to 85% under 80% leaves it due", ConfirmCompact, "usage_percent", 80, 190000, 170000, true, "due", false},
+		{"usage: compacting 85% to 70% under 80% averts it", ConfirmCompact, "usage_percent", 80, 170000, 140000, true, "resolved", true},
+		{"usage: compaction-first to 85% under 80% still rotates", ConfirmRotate, "usage_percent", 80, 190000, 170000, true, "rotated", false},
+		{"tokens: compacting to 170k over 150k leaves it due", ConfirmCompact, "tokens_above", 150000, 190000, 170000, true, "due", false},
+		{"tokens: compacting to 120k under 150k averts it", ConfirmCompact, "tokens_above", 150000, 190000, 120000, true, "resolved", true},
+		{"tokens: compaction-first to 170k over 150k still rotates", ConfirmRotate, "tokens_above", 150000, 190000, 170000, true, "rotated", false},
+		{"age: compaction leaves it due", ConfirmCompact, "session_age", 8, 190000, 100000, true, "due", false},
+		{"age: compaction-first is skipped and it rotates", ConfirmRotate, "session_age", 8, 190000, 100000, false, "rotated", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			originalHistory, originalPending := DefaultRotationHistoryStore, DefaultPendingRotationStore
+			DefaultRotationHistoryStore = NewRotationHistoryStoreWithPath(filepath.Join(dir, "rotations.jsonl"))
+			DefaultPendingRotationStore = NewPendingRotationStoreWithPath(filepath.Join(dir, "pending.jsonl"))
+			t.Cleanup(func() { DefaultRotationHistoryStore, DefaultPendingRotationStore = originalHistory, originalPending })
+			// The request as the coordinator's process stored it.
+			now := time.Now().UTC()
+			stored := fmt.Sprintf(`{"agent_id":%q,"session_name":"test","pane_id":"%%1","context_percent":%g,"created_at":%q,"timeout_at":%q,"work_dir":%q,"trigger":%q,"trigger_threshold":%g}`+"\n",
+				agentID, float64(tc.before)/2000, now.Format(time.RFC3339Nano), now.Add(time.Hour).Format(time.RFC3339Nano), dir, tc.trigger, tc.threshold)
+			if err := os.WriteFile(filepath.Join(dir, "pending.jsonl"), []byte(stored), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			monitor := NewContextMonitor(DefaultMonitorConfig())
+			monitor.RegisterAgent(agentID, "%1", "claude-opus-4")
+			monitor.UpdateFromRobotMode(agentID, usage(tc.before))
+			spawner := &compactingPaneSpawner{MockPaneSpawner: NewMockPaneSpawner(), monitor: monitor, agentID: agentID, afterStatus: usage(tc.after)}
+			spawner.panes = []tmux.Pane{{ID: "%1", Title: agentID, Type: tmux.AgentClaude}}
+			cfg := config.DefaultContextRotationConfig()
+			cfg.RotateThreshold = 0.95
+			if !cfg.TryCompactFirst {
+				t.Fatal("fixture must exercise the default compaction-first preference")
+			}
+			compactor := NewCompactor(monitor, CompactorConfig{MinReduction: 0.10, BuiltinTimeout: time.Millisecond, SummarizeTimeout: time.Millisecond})
+			r := NewRotator(RotatorConfig{Monitor: monitor, Compactor: compactor, Spawner: spawner, Config: cfg})
+			r.lifecycle = rotation.NewLifecycleCoordinator()
+			if err := r.LoadPendingFromStore(); err != nil || !r.HasPendingRotation(agentID) {
+				t.Fatalf("stored request did not load: %v", err)
+			}
+
+			result := r.ConfirmRotationContext(stdcontext.Background(), agentID, tc.action, 0)
+			keys := spawner.sentKeys["%1"]
+			if compacted := len(keys) > 0 && keys[0] == "/compact"; compacted != tc.wantCompacted {
+				t.Fatalf("compaction attempted = %v, want %v (keys=%v result=%+v)", compacted, tc.wantCompacted, keys, result)
+			}
+			remaining, err := GetPendingRotationByID(agentID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch tc.want {
+			case "due":
+				if result.Success || result.State != RotationStatePending || len(spawner.spawnedPanes) != 0 ||
+					!strings.Contains(result.Error, "rotation is still due") {
+					t.Fatalf("result = %+v spawned=%v, want the rotation reported still due", result, spawner.spawnedPanes)
+				}
+				if !r.HasPendingRotation(agentID) || remaining == nil {
+					t.Fatalf("unresolved request was cleared: memory=%v stored=%+v", r.HasPendingRotation(agentID), remaining)
+				}
+			case "resolved":
+				if !result.Success || result.State != RotationStateAborted || len(spawner.spawnedPanes) != 0 {
+					t.Fatalf("result = %+v spawned=%v, want compaction to resolve the request", result, spawner.spawnedPanes)
+				}
+				if r.HasPendingRotation(agentID) || remaining != nil {
+					t.Fatalf("resolved request stayed pending: %+v", remaining)
+				}
+			case "rotated":
+				if len(spawner.spawnedPanes) != 1 || result.State == RotationStateAborted {
+					t.Fatalf("result = %+v spawned=%v, want the rotation to go ahead", result, spawner.spawnedPanes)
+				}
+				if tc.wantCompacted && result.Method != RotationCompactionFailed {
+					t.Fatalf("method = %s, want %s after an unresolving compaction", result.Method, RotationCompactionFailed)
+				}
+			}
+
+			records, err := DefaultRotationHistoryStore.ReadAll()
+			if err != nil {
+				t.Fatal(err)
+			}
+			averted := 0
+			for _, rec := range records {
+				if rec.Averted {
+					averted++
+					if rec.ContextBefore != float64(tc.before)/2000 || rec.ContextAfter != float64(tc.after)/2000 {
+						t.Fatalf("averted record = %+v", rec)
+					}
+				}
+			}
+			if want := map[bool]int{true: 1, false: 0}[tc.wantAverted]; averted != want {
+				t.Fatalf("averted records = %d, want %d: %+v", averted, want, records)
 			}
 		})
 	}
@@ -1720,7 +1873,7 @@ func TestEnqueuePendingRotationRecordsSessionAndWorkDir(t *testing.T) {
 		Config:  config.DefaultContextRotationConfig(),
 	})
 
-	if enqueued := r.EnqueuePendingRotation("test-session", "test__cc_1", "%0", 96, "/tmp/project"); enqueued == nil {
+	if enqueued := r.EnqueuePendingRotation("test-session", "test__cc_1", "%0", 96, "", 0, "/tmp/project"); enqueued == nil {
 		t.Fatal("EnqueuePendingRotation returned nil")
 	}
 	if !r.HasPendingRotation("test__cc_1") {

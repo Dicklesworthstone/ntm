@@ -25,6 +25,7 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/coordinator"
 	"github.com/Dicklesworthstone/ntm/internal/robot"
 	"github.com/Dicklesworthstone/ntm/internal/sqliteutil"
+	"github.com/Dicklesworthstone/ntm/internal/status"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
 
@@ -1468,5 +1469,39 @@ func TestCoordinatorAssign_RejectsDryRunWithPane(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "--dry-run") || !strings.Contains(err.Error(), "--pane") {
 		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+// renderDigest printed every agent's context as a percentage, so a Claude
+// Code pane that reported nothing (it prints no gauge) read "0%", and so did
+// one that had printed its low-context warning (bd-c9zvh). Not parallel:
+// captureStdout swaps the process stdout.
+func TestRenderDigestDoesNotShowUnreportedContextAsZero(t *testing.T) {
+	digest := coordinator.DigestSummary{
+		Session: "context-render", AgentCount: 3, IdleCount: 3,
+		AgentStatuses: []coordinator.AgentDigestStatus{
+			{PaneIndex: 1, AgentType: "cod", Status: "WAITING", ContextUsage: 60, ContextSource: status.ContextSourceGauge},
+			{PaneIndex: 2, AgentType: "cc", Status: "WAITING"},
+			{PaneIndex: 3, AgentType: "cc", Status: "WAITING", ContextSource: status.ContextSourceWarning},
+		},
+	}
+	out, err := captureStdout(t, func() error { return renderDigest(digest) })
+	if err != nil {
+		t.Fatalf("renderDigest: %v", err)
+	}
+	rows := make(map[string][]string)
+	for _, line := range strings.Split(out, "\n") {
+		if fields := strings.Fields(line); len(fields) > 3 && fields[2] == "WAITING" {
+			rows[fields[0]] = fields[3:]
+		}
+	}
+	for pane, want := range map[string][]string{
+		"1": {"60%", "-"},
+		"2": {"unknown", "-"},
+		"3": {">=80%", "(warning)", "-"},
+	} {
+		if got := rows[pane]; !reflect.DeepEqual(got, want) {
+			t.Errorf("pane %s context and idle columns = %q, want %q; output:\n%s", pane, got, want, out)
+		}
 	}
 }

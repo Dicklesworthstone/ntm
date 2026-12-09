@@ -5385,8 +5385,9 @@ func TestScoreAssignmentWithProfile(t *testing.T) {
 		FocusPatternBoostWeight: 0.10,
 	}
 
-	testingResult := scoreAssignment(agent, testingTask, config, nil)
-	docResult := scoreAssignment(agent, docTask, config, nil)
+	// BudgetAware is off, so the planned context usage is not scored.
+	testingResult := scoreAssignment(agent, testingTask, config, nil, 0)
+	docResult := scoreAssignment(agent, docTask, config, nil, 0)
 
 	// Testing task should have higher profile bonuses
 	if testingResult.ScoreBreakdown.ProfileTagBonus <= docResult.ScoreBreakdown.ProfileTagBonus {
@@ -5427,7 +5428,7 @@ func TestScoreAssignmentWithNilProfile(t *testing.T) {
 		FocusPatternBoostWeight: 0.10,
 	}
 
-	result := scoreAssignment(agent, task, config, nil)
+	result := scoreAssignment(agent, task, config, nil, 0) // BudgetAware is off
 
 	if result.ScoreBreakdown.ProfileTagBonus != 0 {
 		t.Errorf("expected zero ProfileTagBonus with nil profile, got %f", result.ScoreBreakdown.ProfileTagBonus)
@@ -5542,5 +5543,176 @@ func TestCoordinatorDispatchRetryBackoff(t *testing.T) {
 	}
 	if !coordinatorDispatchRetryReady(nil, now) {
 		t.Fatal("a nil row must not be delayed")
+	}
+}
+
+// mixedContextSwarm names the panes of a swarm whose agents report their
+// context three different ways (bd-c9zvh).
+type mixedContextSwarm struct {
+	codex   string // Codex: its footer gauge is on screen
+	unknown string // Claude Code: prints no gauge, so nothing is reported
+	warned  string // Claude Code: shows its low-context warning
+}
+
+// observeMixedContextSwarm observes, through the coordinator's own session
+// observer and status detector, three idle panes: Codex with
+// "<codexLeft>% context left" on screen, a Claude Code pane that shows nothing
+// about its context, and a Claude Code pane showing its low-context warning.
+// The captures are the ones status.TestAnalyzeReportsWhereContextUsageCameFrom
+// classifies as gauge, none and warning.
+func observeMixedContextSwarm(t *testing.T, c *SessionCoordinator, codexLeft int) mixedContextSwarm {
+	t.Helper()
+	const (
+		codexComposer  = "› Ask Codex to do anything\n"
+		claudeComposer = "────────────\n❯ \n────────────\n"
+		claudeWarning  = "Tip: This conversation is getting long. Consider starting a new conversation.\n"
+	)
+	swarm := mixedContextSwarm{codex: testPaneID(t), unknown: testPaneID(t), warned: testPaneID(t)}
+	captures := map[string]string{
+		swarm.codex:   codexComposer + fmt.Sprintf("%d%% context left\n", codexLeft),
+		swarm.unknown: claudeComposer,
+		swarm.warned:  claudeWarning + claudeComposer,
+	}
+	titles := map[string]string{
+		swarm.codex:   c.session + "__cod_1",
+		swarm.unknown: c.session + "__cc_2",
+		swarm.warned:  c.session + "__cc_3",
+	}
+	registry := agentmail.NewSessionAgentRegistry(c.session, c.projectKey)
+	registry.AddAgent(titles[swarm.codex], swarm.codex, "BlueLake")
+	registry.AddAgent(titles[swarm.unknown], swarm.unknown, "GreenCastle")
+	registry.AddAgent(titles[swarm.warned], swarm.warned, "RedStone")
+	if err := agentmail.SaveSessionAgentRegistry(registry); err != nil {
+		t.Fatalf("save pane registry: %v", err)
+	}
+	setTestMonitorObserver(c, func(context.Context, string) ([]tmux.PaneActivity, error) {
+		idleSince := time.Now().Add(-time.Minute)
+		return []tmux.PaneActivity{
+			{Pane: tmux.Pane{ID: swarm.codex, Index: 1, Title: titles[swarm.codex], Type: tmux.AgentCodex}, LastActivity: idleSince},
+			{Pane: tmux.Pane{ID: swarm.unknown, Index: 2, Title: titles[swarm.unknown], Type: tmux.AgentClaude}, LastActivity: idleSince},
+			{Pane: tmux.Pane{ID: swarm.warned, Index: 3, Title: titles[swarm.warned], Type: tmux.AgentClaude}, LastActivity: idleSince},
+		}, nil
+	}, func(_ context.Context, paneID string) (string, error) { return captures[paneID], nil })
+	c.config.AssignOnlyIdle = true
+	c.config.IdleThreshold = 0
+	if err := c.Observe(t.Context()); err != nil {
+		t.Fatalf("Observe: %v", err)
+	}
+	return swarm
+}
+
+// mixedContextSwarmWork returns medium-complexity work (P2 bugs), which earns
+// neither a Claude nor a Codex affinity bonus, so the context penalty is the
+// only per-agent term in its scores.
+func mixedContextSwarmWork(ids ...string) []bv.TriageRecommendation {
+	recs := make([]bv.TriageRecommendation, 0, len(ids))
+	for _, id := range ids {
+		recs = append(recs, bv.TriageRecommendation{ID: id, Title: "Fix " + id, Type: "bug", Status: "open", Priority: 2, Score: 0.5})
+	}
+	return recs
+}
+
+func approxEqual(got, want float64) bool {
+	diff := got - want
+	return diff < 1e-9 && diff > -1e-9
+}
+
+// The coordinator scored Status.ContextUsage directly, so a Claude Code pane
+// that printed no gauge and one that had printed its low-context warning both
+// scored as 0% used and took work from a measured Codex pane at 60%
+// (bd-c9zvh). Scoring now reads context the way the CLI and robot planners
+// do: the warning counts for the 80% it certifies, and the unreported pane is
+// scored at the measured panes' mean, 70%. A 50% threshold makes all three
+// readings visible; the production 80% threshold penalizes none of them
+// (TestAssignWorkScoresUnreportedContextAtMeasuredMean covers that config).
+func TestScoreAndSelectAssignmentsReadsUnreportedContextAtMeasuredMean(t *testing.T) {
+	t.Parallel()
+	c := New(testSessionName(t, "context-scoring"), t.TempDir(), nil, "Coordinator")
+	swarm := observeMixedContextSwarm(t, c, 40)
+	candidates := c.getAssignmentCandidates()
+	if len(candidates) != 3 {
+		t.Fatalf("assignment candidates = %d, want the three idle panes: %+v", len(candidates), c.GetAgents())
+	}
+	cfg := DefaultScoreConfig()
+	cfg.ContextThreshold = 50
+
+	penalties := make(map[string]float64)
+	for _, scored := range ScoreAndSelectAssignments(candidates, mixedContextSwarmWork("bd-a", "bd-b", "bd-c"), cfg, nil) {
+		penalties[scored.Agent.PaneID] = scored.ScoreBreakdown.ContextPenalty
+	}
+	for _, want := range []struct {
+		pane, name string
+		penalty    float64
+	}{
+		{swarm.codex, "codex gauge at 60%", 0.05},
+		{swarm.warned, "claude low-context warning (80%)", 0.15},
+		{swarm.unknown, "claude reporting nothing (measured mean 70%)", 0.10},
+	} {
+		if got, ok := penalties[want.pane]; !ok || !approxEqual(got, want.penalty) {
+			t.Errorf("%s: context penalty = %v (scored: %v), want %v", want.name, got, ok, want.penalty)
+		}
+	}
+
+	selected := ScoreAndSelectAssignments(candidates, mixedContextSwarmWork("bd-one"), cfg, nil)
+	if len(selected) != 1 || selected[0].Agent.PaneID != swarm.codex {
+		t.Fatalf("single task went to %+v, want the measured Codex pane %s: the Claude panes are not emptier for printing no gauge", selected, swarm.codex)
+	}
+}
+
+// AssignWork, at the production score config, scored an unmeasured Claude
+// pane as 0% used beside a measured Codex pane at 90% (bd-c9zvh). It is now
+// scored at the measured panes' mean (90% and the warned pane's 80%: 85%), so
+// it carries the penalty of that reading instead of none.
+func TestAssignWorkScoresUnreportedContextAtMeasuredMean(t *testing.T) {
+	t.Parallel()
+	c := New(testSessionName(t, "context-assign"), t.TempDir(), nil, "Coordinator")
+	swarm := observeMixedContextSwarm(t, c, 10)
+	// Delivery goes through the fake atomic coordinator below; the client
+	// only has to exist. It is set after Observe, which would otherwise read
+	// reservations through it.
+	c.mailClient = &agentmail.Client{}
+	c.config.AutoAssign = true
+	work := mixedContextSwarmWork("bd-a", "bd-b", "bd-c")
+	c.workItemStatusFn = func(context.Context, string) (string, error) { return "open", nil }
+	c.workItemDetailsFn = func(_ context.Context, beadID string) (*bv.BeadAssignmentDetails, error) {
+		return &bv.BeadAssignmentDetails{ID: beadID, Title: "Fix " + beadID, IssueType: "bug", Status: "open", Priority: 2}, nil
+	}
+	c.actionableRecommendationsFn = func(context.Context, string, int) ([]bv.TriageRecommendation, error) {
+		return work, nil
+	}
+	c.atomicCoordinatorFactory = successfulCoordinatorAtomicFactory("mail-context-mean")
+
+	results, err := c.AssignWork(t.Context())
+	if err != nil {
+		t.Fatalf("AssignWork: %v", err)
+	}
+	if len(results) != 3 {
+		t.Fatalf("AssignWork made %d assignments, want one per idle pane: %+v", len(results), results)
+	}
+	for _, result := range results {
+		if !result.Success || result.Assignment == nil {
+			t.Fatalf("assignment failed: %+v", result)
+		}
+	}
+	// The work-assigned events carry each delivered assignment's planned score.
+	scores := make(map[string]float64)
+	for len(c.events) > 0 {
+		if event := <-c.events; event.Type == EventWorkAssigned {
+			score, _ := event.Details["score"].(float64)
+			scores[event.AgentID] = score
+		}
+	}
+	// Base 0.5 less computeContextPenalty above the default 80% threshold.
+	for _, want := range []struct {
+		pane, name string
+		score      float64
+	}{
+		{swarm.codex, "codex gauge at 90%", 0.45},
+		{swarm.warned, "claude low-context warning (80%)", 0.5},
+		{swarm.unknown, "claude reporting nothing (measured mean 85%)", 0.475},
+	} {
+		if got, ok := scores[want.pane]; !ok || !approxEqual(got, want.score) {
+			t.Errorf("%s: assignment score = %v (assigned: %v), want %v", want.name, got, ok, want.score)
+		}
 	}
 }

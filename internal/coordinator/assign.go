@@ -2129,11 +2129,16 @@ func ScoreAndSelectAssignments(
 	var candidates []ScoredAssignment
 	var edges []assignmentMatchEdge
 
-	// Score all eligible agent-task combinations before selecting a batch.
+	agents := make([]*AgentState, 0, len(idleAgents))
 	for _, agent := range idleAgents {
-		if agent == nil || strings.TrimSpace(agent.PaneID) == "" {
-			continue
+		if agent != nil && strings.TrimSpace(agent.PaneID) != "" {
+			agents = append(agents, agent)
 		}
+	}
+	contextUsages := planAgentContextUsages(agents)
+
+	// Score all eligible agent-task combinations before selecting a batch.
+	for agentIndex, agent := range agents {
 		for i := range recommendations {
 			rec := &recommendations[i]
 
@@ -2146,7 +2151,7 @@ func ScoreAndSelectAssignments(
 				continue
 			}
 
-			scored := scoreAssignment(agent, rec, config, existingReservations)
+			scored := scoreAssignment(agent, rec, config, existingReservations, contextUsages[agentIndex])
 			edge := assignmentMatchEdge{agentID: agent.PaneID, taskID: rec.ID, score: scored.TotalScore}
 			if validAssignmentMatchEdge(edge) {
 				candidates = append(candidates, scored)
@@ -2172,12 +2177,44 @@ func sortScoredAssignments(candidates []ScoredAssignment) {
 	})
 }
 
+// planAgentContextUsages returns the context usage, in percent, to score for
+// each agent of one assignment plan, in order. Each agent's reading goes
+// through status.AgentStatus.ContextUsageFraction, so an agent that reported
+// nothing about its context (Claude Code prints no gauge) is unknown rather
+// than 0% used, and a low-context warning counts for the level it certifies.
+// assign.PlanContextUsages then scores an unknown agent at the mean of the
+// plan's measured agents, so it can neither win work for being unmeasured nor
+// lose it, as on the CLI and robot assign paths (bd-c9zvh).
+func planAgentContextUsages(agents []*AgentState) []float64 {
+	readings := make([]assignpkg.ContextReading, len(agents))
+	for i, agent := range agents {
+		usage, reported := contextUsageFraction(agent.ContextUsage, agent.ContextSource)
+		readings[i] = assignpkg.ContextReading{Usage: usage, Unknown: !reported}
+	}
+	usages := assignpkg.PlanContextUsages(readings)
+	for i := range usages {
+		usages[i] *= 100
+	}
+	return usages
+}
+
+// contextUsageFraction reads a coordinator agent's observed context usage
+// (percent) and source with status.AgentStatus.ContextUsageFraction: the
+// fraction of the window in use, and false when the agent reported nothing.
+func contextUsageFraction(usage float64, source status.ContextSource) (float64, bool) {
+	return status.AgentStatus{ContextUsage: usage, ContextSource: source}.ContextUsageFraction()
+}
+
 // scoreAssignment computes the score for a single agent-task pairing.
+// contextUsage is the agent's planned context usage in percent, from
+// planAgentContextUsages, never its raw ContextUsage: that reads 0 when the
+// agent reported nothing about its context.
 func scoreAssignment(
 	agent *AgentState,
 	rec *bv.TriageRecommendation,
 	config ScoreConfig,
 	existingReservations map[string][]string,
+	contextUsage float64,
 ) ScoredAssignment {
 	breakdown := AssignmentScoreBreakdown{
 		BaseScore: rec.Score,
@@ -2223,13 +2260,13 @@ func scoreAssignment(
 	}
 
 	// Context/budget penalty
-	// Note: ContextUsage is in percentage scale (0-100), not ratio (0-1)
+	// Note: contextUsage is in percentage scale (0-100), not ratio (0-1)
 	if config.BudgetAware {
 		threshold := config.ContextThreshold
 		if threshold == 0 {
 			threshold = 80 // 80% threshold (percentage scale)
 		}
-		breakdown.ContextPenalty = computeContextPenalty(agent.ContextUsage, threshold)
+		breakdown.ContextPenalty = computeContextPenalty(contextUsage, threshold)
 	}
 
 	totalScore := breakdown.BaseScore +

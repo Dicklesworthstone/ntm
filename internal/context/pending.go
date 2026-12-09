@@ -47,6 +47,8 @@ type StoredPendingRotation struct {
 	CreatedAt            time.Time               `json:"created_at"`
 	TimeoutAt            time.Time               `json:"timeout_at"`
 	WorkDir              string                  `json:"work_dir"`
+	Trigger              RotationTrigger         `json:"trigger,omitempty"`
+	TriggerThreshold     float64                 `json:"trigger_threshold,omitempty"`
 	PanePID              int                     `json:"pane_pid,omitempty"`
 	PaneType             string                  `json:"pane_type,omitempty"`
 	Remote               string                  `json:"remote,omitempty"`
@@ -66,42 +68,46 @@ func (s *StoredPendingRotation) ToPendingRotation() *PendingRotation {
 		continuation.Manifest = &manifest
 	}
 	return &PendingRotation{
-		AgentID:        s.AgentID,
-		SessionName:    s.SessionName,
-		PaneID:         s.PaneID,
-		ContextPercent: s.ContextPercent,
-		CreatedAt:      s.CreatedAt,
-		TimeoutAt:      s.TimeoutAt,
-		WorkDir:        s.WorkDir,
-		PanePID:        s.PanePID,
-		PaneType:       s.PaneType,
-		Remote:         s.Remote,
-		SelectedAction: s.SelectedAction,
-		ExecutionState: s.ExecutionState,
-		ExecutionID:    s.ExecutionID,
-		Result:         s.Result,
-		Continuation:   continuation,
+		AgentID:          s.AgentID,
+		SessionName:      s.SessionName,
+		PaneID:           s.PaneID,
+		ContextPercent:   s.ContextPercent,
+		CreatedAt:        s.CreatedAt,
+		TimeoutAt:        s.TimeoutAt,
+		WorkDir:          s.WorkDir,
+		Trigger:          s.Trigger,
+		TriggerThreshold: s.TriggerThreshold,
+		PanePID:          s.PanePID,
+		PaneType:         s.PaneType,
+		Remote:           s.Remote,
+		SelectedAction:   s.SelectedAction,
+		ExecutionState:   s.ExecutionState,
+		ExecutionID:      s.ExecutionID,
+		Result:           s.Result,
+		Continuation:     continuation,
 	}
 }
 
 // FromPendingRotation creates a StoredPendingRotation from PendingRotation.
 func FromPendingRotation(p *PendingRotation) *StoredPendingRotation {
 	stored := &StoredPendingRotation{
-		AgentID:        p.AgentID,
-		SessionName:    p.SessionName,
-		PaneID:         p.PaneID,
-		ContextPercent: p.ContextPercent,
-		CreatedAt:      p.CreatedAt,
-		TimeoutAt:      p.TimeoutAt,
-		WorkDir:        p.WorkDir,
-		PanePID:        p.PanePID,
-		PaneType:       p.PaneType,
-		Remote:         p.Remote,
-		SelectedAction: p.SelectedAction,
-		ExecutionState: p.ExecutionState,
-		ExecutionID:    p.ExecutionID,
-		Result:         p.Result,
-		Continuation:   cloneRotationContinuation(p.Continuation),
+		AgentID:          p.AgentID,
+		SessionName:      p.SessionName,
+		PaneID:           p.PaneID,
+		ContextPercent:   p.ContextPercent,
+		CreatedAt:        p.CreatedAt,
+		TimeoutAt:        p.TimeoutAt,
+		WorkDir:          p.WorkDir,
+		Trigger:          p.Trigger,
+		TriggerThreshold: p.TriggerThreshold,
+		PanePID:          p.PanePID,
+		PaneType:         p.PaneType,
+		Remote:           p.Remote,
+		SelectedAction:   p.SelectedAction,
+		ExecutionState:   p.ExecutionState,
+		ExecutionID:      p.ExecutionID,
+		Result:           p.Result,
+		Continuation:     cloneRotationContinuation(p.Continuation),
 	}
 	if p.Continuation != nil && p.Continuation.Manifest != nil {
 		manifest := *p.Continuation.Manifest
@@ -649,6 +655,16 @@ func (s *PendingRotationStore) FinishConfirmation(ctx context.Context, pending *
 				entry.ExecutionID = ""
 				entry.Result = nil
 			}
+		} else if result.RotationDue {
+			// The action finished but left what raised the request in place
+			// (compaction did not resolve it), so the request is open again
+			// for any action, with this outcome kept as its last result.
+			// Clearing it let the coordinator raise the same request again on
+			// its next tick; a failed claim would demand a --retry of the
+			// same action.
+			entry.SelectedAction = ""
+			entry.ExecutionState = ""
+			entry.ExecutionID = ""
 		}
 		return s.writeAllLocked(entries)
 	}

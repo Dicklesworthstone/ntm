@@ -11,6 +11,7 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/agentmail"
 	"github.com/Dicklesworthstone/ntm/internal/bv"
 	"github.com/Dicklesworthstone/ntm/internal/robot"
+	"github.com/Dicklesworthstone/ntm/internal/status"
 )
 
 // DigestSummary contains a summary of session activity.
@@ -52,13 +53,14 @@ func (c *SessionCoordinator) generateAgentDigest() DigestSummary {
 	agentRows := make([]digestAgentRow, 0, len(c.agents))
 
 	for paneKey, agent := range c.agents {
-		status := AgentDigestStatus{
-			PaneID:       agent.PaneID,
-			PaneIndex:    agent.PaneIndex,
-			AgentType:    agent.AgentType,
-			Status:       string(agent.Status),
-			ContextUsage: agent.ContextUsage,
-			Task:         agent.CurrentTask,
+		agentStatus := AgentDigestStatus{
+			PaneID:        agent.PaneID,
+			PaneIndex:     agent.PaneIndex,
+			AgentType:     agent.AgentType,
+			Status:        string(agent.Status),
+			ContextUsage:  agent.ContextUsage,
+			ContextSource: agent.ContextSource,
+			Task:          agent.CurrentTask,
 		}
 
 		// Count by status
@@ -66,7 +68,7 @@ func (c *SessionCoordinator) generateAgentDigest() DigestSummary {
 		case robot.StateWaiting:
 			digest.IdleCount++
 			if !agent.LastActivity.IsZero() {
-				status.IdleFor = formatDuration(time.Since(agent.LastActivity))
+				agentStatus.IdleFor = formatDuration(time.Since(agent.LastActivity))
 			}
 		case robot.StateGenerating, robot.StateThinking:
 			digest.ActiveCount++
@@ -77,12 +79,11 @@ func (c *SessionCoordinator) generateAgentDigest() DigestSummary {
 			digest.Alerts = append(digest.Alerts, fmt.Sprintf("Agent %d (%s) appears stalled", agent.PaneIndex, agent.AgentType))
 		}
 
-		// Alert for high context usage
-		if agent.ContextUsage > 85 {
-			digest.Alerts = append(digest.Alerts, fmt.Sprintf("Agent %d (%s) context at %.0f%%", agent.PaneIndex, agent.AgentType, agent.ContextUsage))
+		if alert := contextDigestAlert(agent); alert != "" {
+			digest.Alerts = append(digest.Alerts, alert)
 		}
 
-		agentRows = append(agentRows, digestAgentRow{status: status, paneKey: paneKey})
+		agentRows = append(agentRows, digestAgentRow{status: agentStatus, paneKey: paneKey})
 	}
 
 	// bd-c9wr1: c.agents is a map and Go iterates maps in randomized
@@ -120,6 +121,9 @@ func (c *SessionCoordinator) generateAgentDigest() DigestSummary {
 			return true
 		case byContext > 0:
 			return false
+		}
+		if bySource := strings.Compare(string(as.ContextSource), string(bs.ContextSource)); bySource != 0 {
+			return bySource < 0
 		}
 		if byIdle := strings.Compare(as.IdleFor, bs.IdleFor); byIdle != 0 {
 			return byIdle < 0
@@ -267,8 +271,8 @@ func (c *SessionCoordinator) formatDigestMarkdown(digest DigestSummary) string {
 		if agent.IdleFor != "" {
 			idleFor = agent.IdleFor
 		}
-		sb.WriteString(fmt.Sprintf("| %d | %s | %s | %.0f%% | %s |\n",
-			agent.PaneIndex, agent.AgentType, agent.Status, agent.ContextUsage, idleFor))
+		sb.WriteString(fmt.Sprintf("| %d | %s | %s | %s | %s |\n",
+			agent.PaneIndex, agent.AgentType, agent.Status, DigestContextText(agent), idleFor))
 	}
 	sb.WriteString("\n")
 
@@ -277,6 +281,46 @@ func (c *SessionCoordinator) formatDigestMarkdown(digest DigestSummary) string {
 	sb.WriteString(fmt.Sprintf("*Coordinator: %s*\n", c.agentName))
 
 	return sb.String()
+}
+
+// contextHighAlertPercent is the gauge reading above which the digest raises
+// a context alert.
+const contextHighAlertPercent = 85
+
+// contextDigestAlert returns the digest alert for an agent's context, or ""
+// for none. Only what the agent reported can raise one: a gauge reading above
+// contextHighAlertPercent, or the agent's own low-context warning, which is
+// how Claude Code (no gauge) says its window is filling. An agent that
+// reported nothing is not 0% used and raises nothing (bd-c9zvh).
+func contextDigestAlert(agent *AgentState) string {
+	fraction, reported := contextUsageFraction(agent.ContextUsage, agent.ContextSource)
+	switch {
+	case !reported:
+		return ""
+	case agent.ContextSource == status.ContextSourceWarning:
+		return fmt.Sprintf("Agent %d (%s) printed a low-context warning (no gauge; at least %.0f%% used)", agent.PaneIndex, agent.AgentType, fraction*100)
+	case agent.ContextUsage > contextHighAlertPercent:
+		return fmt.Sprintf("Agent %d (%s) context at %.0f%%", agent.PaneIndex, agent.AgentType, agent.ContextUsage)
+	default:
+		return ""
+	}
+}
+
+// DigestContextText describes a digest row's context usage without
+// presenting an unreported usage as a measurement: a gauge reading as a
+// percentage, a low-context warning as the lower bound it certifies, and
+// "unknown" when the agent reported nothing (bd-c9zvh). The digest mail and
+// `ntm coordinator digest` both render it.
+func DigestContextText(agent AgentDigestStatus) string {
+	fraction, reported := contextUsageFraction(agent.ContextUsage, agent.ContextSource)
+	switch {
+	case !reported:
+		return "unknown"
+	case agent.ContextSource == status.ContextSourceWarning:
+		return fmt.Sprintf(">=%.0f%% (warning)", fraction*100)
+	default:
+		return fmt.Sprintf("%.0f%%", agent.ContextUsage)
+	}
 }
 
 // formatDuration formats a duration in human-readable form.

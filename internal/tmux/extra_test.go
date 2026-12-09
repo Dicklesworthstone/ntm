@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -605,7 +606,7 @@ func TestCircuitBreaker_ExpiryCannotClobberANewerDeadline(t *testing.T) {
 	// caller's Load and its transition attempt.
 	fresh := time.Now().Add(cbBackoffDuration).UnixNano()
 	c.cbOpenUntil.Store(fresh)
-	c.cbProbing.Store(true)
+	c.cbProbe.Store(c.cbTickets.Add(1))
 
 	// A caller acting on the stale value must not win the transition.
 	if c.cbOpenUntil.CompareAndSwap(stale, time.Now().UnixNano()) {
@@ -613,6 +614,137 @@ func TestCircuitBreaker_ExpiryCannotClobberANewerDeadline(t *testing.T) {
 	}
 	if got := c.cbOpenUntil.Load(); got != fresh {
 		t.Fatalf("deadline = %d, want the fresher %d", got, fresh)
+	}
+}
+
+// cbCheck is cbAdmit without the probe ticket, for tests that observe only
+// whether a caller is admitted.
+func (c *Client) cbCheck() error {
+	_, err := c.cbAdmit()
+	return err
+}
+
+// bd-b1b6m: a call the caller cancelled says nothing about tmux. runRawContext
+// recorded it as a success, which reset the consecutive-failure count, so a
+// stream of cancelled calls (a TUI's per-tick contexts, an operator's Ctrl+C)
+// kept a failing tmux from ever opening the breaker.
+func TestCircuitBreaker_CancelledCallKeepsTheFailureCount(t *testing.T) {
+	t.Parallel()
+	c := NewClient("")
+	c.Binary = "/bin/sleep"
+	for i := 0; i < cbMaxFailures-1; i++ {
+		c.cbRecordFailure()
+	}
+
+	// One call cancelled before it starts, one killed while running.
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := c.RunContext(canceled, "30"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("pre-cancelled call = %v, want context.Canceled", err)
+	}
+	running, cancelRunning := context.WithCancel(context.Background())
+	stop := time.AfterFunc(100*time.Millisecond, cancelRunning)
+	defer stop.Stop()
+	if _, err := c.RunContext(running, "30"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled running call = %v, want context.Canceled", err)
+	}
+	if got := c.cbFailures.Load(); got != cbMaxFailures-1 {
+		t.Fatalf("failure count after cancelled calls = %d, want %d (a cancellation is no verdict)", got, cbMaxFailures-1)
+	}
+	if c.cbOpenUntil.Load() != 0 {
+		t.Fatal("cancelled calls opened the breaker")
+	}
+
+	// The next infrastructure failure is still the fifth in a row.
+	c.cbRecordFailure()
+	if c.cbOpenUntil.Load() == 0 {
+		t.Fatal("the fifth consecutive failure did not open the breaker: a cancelled call reset the count")
+	}
+}
+
+// bd-b1b6m: a cancelled half-open probe closed an open breaker (it was
+// recorded as a success). It must leave the breaker open, and hand the probe
+// slot back so the next caller in the window probes instead of the window
+// shedding every caller with no probe in flight.
+func TestCircuitBreaker_CancelledProbeNeitherClosesNorHoldsTheSlot(t *testing.T) {
+	t.Parallel()
+	c := NewClient("")
+	c.Binary = "/bin/sleep"
+	for i := 0; i < cbMaxFailures; i++ {
+		c.cbRecordFailure()
+	}
+	openUntil := c.cbOpenUntil.Load()
+	if openUntil == 0 {
+		t.Fatal("breaker did not open after the failure threshold")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	stop := time.AfterFunc(100*time.Millisecond, cancel)
+	defer stop.Stop()
+	// Admitted as the window's probe (ErrCircuitOpen would mean it was shed),
+	// then cancelled.
+	if _, err := c.RunContext(ctx, "30"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("probe call = %v, want context.Canceled", err)
+	}
+	if got := c.cbOpenUntil.Load(); got != openUntil {
+		t.Fatalf("a cancelled probe changed the open window (%d -> %d); it must neither close nor re-arm it", openUntil, got)
+	}
+	if got := c.cbFailures.Load(); got != cbMaxFailures {
+		t.Fatalf("failure count = %d after a cancelled probe, want %d", got, cbMaxFailures)
+	}
+	if err := c.cbCheck(); err != nil {
+		t.Fatalf("the next caller in the window was shed (%v): the cancelled probe kept the slot", err)
+	}
+	if err := c.cbCheck(); !errors.Is(err, ErrCircuitOpen) {
+		t.Fatalf("a second caller in the window = %v, want ErrCircuitOpen (one probe per window)", err)
+	}
+}
+
+// bd-b1b6m: a call admitted while the circuit was closed and cancelled after
+// it opened must not touch the breaker: neither close it nor free the slot of
+// the probe that is in flight.
+func TestCircuitBreaker_CancelledCallDoesNotFreeAnotherCallersProbe(t *testing.T) {
+	t.Parallel()
+	c := NewClient("")
+	c.Binary = "/bin/sh"
+	started := filepath.Join(t.TempDir(), "started")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.RunContext(ctx, "-c", `: > "$1"; exec sleep 30`, "sh", started)
+		done <- err
+	}()
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		if _, err := os.Stat(started); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the long call never started")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// While it runs, tmux fails often enough to open the breaker, and another
+	// caller takes the window's probe slot.
+	for i := 0; i < cbMaxFailures; i++ {
+		c.cbRecordFailure()
+	}
+	openUntil := c.cbOpenUntil.Load()
+	if err := c.cbCheck(); err != nil {
+		t.Fatalf("probe not admitted: %v", err)
+	}
+
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("long call = %v, want context.Canceled", err)
+	}
+	if got := c.cbOpenUntil.Load(); got != openUntil {
+		t.Fatalf("a cancelled call changed the open window (%d -> %d)", openUntil, got)
+	}
+	if err := c.cbCheck(); !errors.Is(err, ErrCircuitOpen) {
+		t.Fatalf("caller after the cancellation = %v, want ErrCircuitOpen: the probe in flight still holds the slot", err)
 	}
 }
 

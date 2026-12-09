@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -487,7 +488,7 @@ func TestConfirmRotationDefaultTransportPreservesSourceOnSummaryEcho(t *testing.
 		Monitor: monitor, Spawner: NewDefaultPaneSpawner(config.Default()), Config: cfg,
 		Summary: NewSummaryGenerator(SummaryGeneratorConfig{PromptTimeout: 600 * time.Millisecond}),
 	})
-	r.EnqueuePendingRotation("test", agentID, "%1", 95, workDir)
+	r.EnqueuePendingRotation("test", agentID, "%1", 95, "", 0, workDir)
 	result := r.ConfirmRotationContext(stdcontext.Background(), agentID, ConfirmRotate, 0)
 	if result.Success || !strings.Contains(result.Error, "complete handoff summary") || !strings.Contains(result.Error, "original agent preserved") {
 		t.Fatalf("summary echo result = %+v", result)
@@ -501,6 +502,64 @@ func TestConfirmRotationDefaultTransportPreservesSourceOnSummaryEcho(t *testing.
 	}
 	if strings.Contains(string(commands), "split-window") || strings.Contains(string(commands), "kill-pane") {
 		t.Fatalf("summary echo replaced the source:\n%s", commands)
+	}
+}
+
+// bd-3g318: TestConfirmRotationDefaultTransportPreservesSourceOnSummaryEcho
+// failed on a loaded host with "observe pane %1: context deadline exceeded" or
+// "capture original agent handoff response: context deadline exceeded". The
+// summary wait's budget had ended while a tmux observation was in flight, and
+// the wait reported the interrupted observation instead of its own outcome
+// (no complete handoff summary arrived in time). The same budget reached tmux
+// as an expired deadline, which tmux's circuit breaker counts as a wedged
+// server (bd-b1b6m). Both waits must report their own end and hand tmux a
+// cancellation. Each observation here blocks until the budget ends, so the
+// interruption is certain rather than load-dependent.
+func TestRotationWaitsReportTheirBudgetWhenItEndsMidObservation(t *testing.T) {
+	expected := tmux.Pane{ID: "%1", PID: 123, Type: tmux.AgentClaude, Command: "node"}
+	for _, stage := range []string{"summary_list", "summary_capture", "ready_list", "ready_capture"} {
+		t.Run(stage, func(t *testing.T) {
+			var observed error
+			block := func(ctx stdcontext.Context) error {
+				<-ctx.Done()
+				observed = ctx.Err()
+				return ctx.Err()
+			}
+			list := func(ctx stdcontext.Context, _ string) ([]tmux.Pane, error) {
+				if strings.HasSuffix(stage, "_list") {
+					return nil, block(ctx)
+				}
+				return []tmux.Pane{expected}, nil
+			}
+			visible := func(ctx stdcontext.Context, _ string) (string, error) {
+				if stage == "ready_capture" {
+					return "", block(ctx)
+				}
+				return rotationReadyClaudeScreen, nil
+			}
+			output := func(ctx stdcontext.Context, _ string, _ int) (string, error) {
+				if stage == "summary_capture" {
+					return "", block(ctx)
+				}
+				return "", nil
+			}
+
+			var err error
+			want := "did not become ready"
+			if strings.HasPrefix(stage, "summary") {
+				summary := NewSummaryGenerator(SummaryGeneratorConfig{PromptTimeout: 50 * time.Millisecond})
+				_, err = waitForRotationSummary(t.Context(), "test", "test__cc_1", expected, summary, "NTM_START_x", "NTM_END_x", time.Millisecond, list, output, visible, nil)
+				want = "original agent did not return a complete handoff summary"
+			} else {
+				_, err = waitForRotationReady(t.Context(), "test", expected, 50*time.Millisecond, time.Millisecond, list, visible)
+			}
+			if err == nil || !strings.Contains(err.Error(), want) || !errors.Is(err, stdcontext.DeadlineExceeded) {
+				t.Fatalf("wait error = %v, want %q ending in the wait's deadline", err, want)
+			}
+			if !errors.Is(observed, stdcontext.Canceled) || tmux.ClassifyCommandError(observed).Infrastructure {
+				t.Fatalf("the wait's budget reached tmux as %v; want a cancellation the circuit breaker does not count", observed)
+			}
+		})
 	}
 }
 

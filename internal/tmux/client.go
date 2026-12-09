@@ -120,9 +120,10 @@ type Client struct {
 	captureBackpressure *captureBackpressureTracker
 
 	// Circuit breaker state
-	cbFailures  atomic.Int64 // consecutive failure count
-	cbOpenUntil atomic.Int64 // unix-nano timestamp when circuit closes (0 = closed)
-	cbProbing   atomic.Bool  // true when a half-open probe is in flight
+	cbFailures  atomic.Int64  // consecutive failure count
+	cbOpenUntil atomic.Int64  // unix-nano timestamp when circuit closes (0 = closed)
+	cbProbe     atomic.Uint64 // ticket of the half-open probe holding the slot (0 = none)
+	cbTickets   atomic.Uint64 // source of probe tickets
 }
 
 // NewClient creates a new tmux client
@@ -136,20 +137,24 @@ func NewClient(remote string) *Client {
 // DefaultClient is the default local client
 var DefaultClient = NewClient("")
 
-// cbCheck returns ErrCircuitOpen if the circuit breaker is open and no
+// cbAdmit returns ErrCircuitOpen if the circuit breaker is open and no
 // probe should be attempted.  In half-open state it allows exactly one
-// call through (the probe) and returns nil for that caller.
-func (c *Client) cbCheck() error {
+// call through (the probe) and returns that caller a nonzero probe ticket;
+// a call admitted through a closed circuit gets ticket 0. The ticket lets a
+// probe that ends without a verdict hand its slot back (cbReleaseProbe)
+// without freeing a slot another caller has since taken.
+func (c *Client) cbAdmit() (probe uint64, err error) {
 	openUntil := c.cbOpenUntil.Load()
 	if openUntil == 0 {
-		return nil // circuit closed
+		return 0, nil // circuit closed
 	}
+	ticket := c.cbTickets.Add(1)
 	if time.Now().UnixNano() < openUntil {
 		// Still in backoff window. Allow one probe through.
-		if c.cbProbing.CompareAndSwap(false, true) {
-			return nil // this caller is the half-open probe
+		if c.cbProbe.CompareAndSwap(0, ticket) {
+			return ticket, nil // this caller is the half-open probe
 		}
-		return ErrCircuitOpen
+		return 0, ErrCircuitOpen
 	}
 
 	// The backoff window retired. Transition to HALF-OPEN — admit exactly one
@@ -169,25 +174,41 @@ func (c *Client) cbCheck() error {
 	//
 	// Only cbRecordSuccess closes the circuit now, which is what "the probe
 	// proved tmux is healthy again" should mean.
+	//
+	// The winner re-grants the slot from the holder it observed (the previous
+	// window's probe, or nobody) to itself. If the slot changed hands in
+	// between — a caller that read the new deadline took a free slot, or the
+	// previous probe handed it back — the winner is not admitted, so the
+	// window still has exactly one probe.
+	held := c.cbProbe.Load()
 	next := time.Now().Add(cbBackoffDuration).UnixNano()
-	if c.cbOpenUntil.CompareAndSwap(openUntil, next) {
-		c.cbProbing.Store(true)
-		return nil // this caller is the half-open probe for the new window
+	if c.cbOpenUntil.CompareAndSwap(openUntil, next) && c.cbProbe.CompareAndSwap(held, ticket) {
+		return ticket, nil // this caller is the half-open probe for the new window
 	}
 
 	// Another caller won the transition, so a new window is already open and
 	// its probe is already designated. Reject rather than racing for the probe
-	// slot: attempting the CAS here could land between the winner's successful
-	// swap and its cbProbing.Store, admitting a SECOND probe for the same
-	// window. The next call re-reads the state and takes the in-window path.
-	return ErrCircuitOpen
+	// slot: the next call re-reads the state and takes the in-window path.
+	return 0, ErrCircuitOpen
 }
 
 // cbRecordSuccess resets the circuit breaker to a healthy state.
 func (c *Client) cbRecordSuccess() {
 	c.cbFailures.Store(0)
 	c.cbOpenUntil.Store(0)
-	c.cbProbing.Store(false)
+	c.cbProbe.Store(0)
+}
+
+// cbReleaseProbe records a call that ended without a verdict on tmux: the
+// caller withdrew (context.Canceled) before tmux answered. Such a call
+// neither counts as a failure nor closes the circuit, and leaves the failure
+// count alone. If it was this window's half-open probe it hands the slot
+// back, so the next caller can probe instead of every caller being shed
+// until the window retires; a slot another caller holds is left alone.
+func (c *Client) cbReleaseProbe(probe uint64) {
+	if probe != 0 {
+		c.cbProbe.CompareAndSwap(probe, 0)
+	}
 }
 
 // cbRecordFailure increments the consecutive failure count and opens
@@ -198,18 +219,19 @@ func (c *Client) cbRecordFailure() {
 		wasAlreadyOpen := c.cbOpenUntil.Load() != 0
 		deadline := time.Now().Add(cbBackoffDuration).UnixNano()
 		c.cbOpenUntil.Store(deadline)
-		// Deliberately does NOT clear cbProbing. Clearing it here meant a
+		// Deliberately does NOT clear cbProbe. Clearing it here meant a
 		// FAILED half-open probe immediately re-armed the gate, so the very
-		// next caller won the CompareAndSwap in cbCheck and was admitted as a
+		// next caller won the CompareAndSwap in cbAdmit and was admitted as a
 		// fresh probe — and so on, forever. Against a fast-failing tmux
 		// (missing binary, permission-denied socket) the breaker therefore
 		// shed no load at all: a 40-pane status sweep issued 40 exec attempts
 		// instead of failing fast after 5.
 		//
 		// The probe slot is re-granted only where a backoff window retires, by
-		// the single caller that wins the deadline CAS in cbCheck, and cleared
-		// outright on success (cbRecordSuccess). That is what "one probe per
-		// window" requires.
+		// the single caller that wins the deadline CAS in cbAdmit, cleared
+		// outright on success (cbRecordSuccess), and handed back by a probe
+		// that ended without a verdict (cbReleaseProbe). That is what "one
+		// probe per window" requires.
 		//
 		// Log only on the transition from closed to open, not on
 		// every subsequent failure or half-open probe failure.
@@ -321,12 +343,12 @@ func (c *Client) runRawContext(ctx context.Context, args ...string) (string, err
 	}
 
 	// Circuit breaker: reject early if tmux has been consistently failing.
-	if err := c.cbCheck(); err != nil {
+	probe, err := c.cbAdmit()
+	if err != nil {
 		return "", err
 	}
 
 	var out string
-	var err error
 	if c.Remote == "" {
 		out, err = c.runLocalContext(ctx, args...)
 	} else {
@@ -336,9 +358,16 @@ func (c *Client) runRawContext(ctx context.Context, args ...string) (string, err
 		out, err = runSSHContext(ctx, "--", c.Remote, remoteCmd)
 	}
 
-	if err != nil && ClassifyCommandError(err).Infrastructure {
+	switch class := ClassifyCommandError(err); {
+	case err != nil && class.Kind == CommandErrorCanceled:
+		// The caller withdrew before tmux answered, so this call says
+		// nothing about tmux's health: it must neither open the circuit nor
+		// close it. Recording success here reset the failure count and
+		// closed an open circuit, with no answer from tmux behind it.
+		c.cbReleaseProbe(probe)
+	case err != nil && class.Infrastructure:
 		c.cbRecordFailure()
-	} else {
+	default:
 		// Both success (err==nil) and application-level errors (tmux ran
 		// but returned non-zero) prove tmux is responsive.  Reset the
 		// consecutive infrastructure failure counter.

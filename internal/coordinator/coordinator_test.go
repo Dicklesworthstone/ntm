@@ -865,7 +865,7 @@ func TestStopCancelsAutomaticActionTmuxProbes(t *testing.T) {
 			if strings.HasPrefix(probe, "rotation-") {
 				c.config.RotationUsageThreshold = 99
 				c.rotation = newRotationChecker(c.session, c.projectKey, c.config, nil)
-				c.rotation.enqueue = func(string, string, float64) *ntmctx.PendingRotation {
+				c.rotation.enqueue = func(string, string, float64, ntmctx.RotationTrigger, float64) *ntmctx.PendingRotation {
 					mutations.Add(1)
 					return nil
 				}
@@ -1143,12 +1143,13 @@ func TestGenerateDigest(t *testing.T) {
 		Healthy:      true,
 	}
 	c.agents["%1"] = &AgentState{
-		PaneID:       "%1",
-		PaneIndex:    1,
-		AgentType:    "cod",
-		Status:       robot.StateError,
-		ContextUsage: 90,
-		Healthy:      false,
+		PaneID:        "%1",
+		PaneIndex:     1,
+		AgentType:     "cod",
+		Status:        robot.StateError,
+		ContextUsage:  90,
+		ContextSource: status.ContextSourceGauge,
+		Healthy:       false,
 	}
 	c.mu.Unlock()
 
@@ -1166,8 +1167,56 @@ func TestGenerateDigest(t *testing.T) {
 	if digest.ErrorCount != 1 {
 		t.Errorf("expected ErrorCount 1, got %d", digest.ErrorCount)
 	}
-	if len(digest.Alerts) == 0 {
-		t.Error("expected alerts for error state and high context")
+	if !slices.Contains(digest.Alerts, "Agent 1 (cod) in error state") || !slices.Contains(digest.Alerts, "Agent 1 (cod) context at 90%") {
+		t.Errorf("alerts = %q, want the error state and the 90%% gauge reading", digest.Alerts)
+	}
+}
+
+// The digest read Status.ContextUsage directly, so it listed a Claude Code
+// pane that reports nothing as "0%", and one that had printed its low-context
+// warning as "0%" with no alert (bd-c9zvh). It now says which is which, in the
+// alerts, the mailed markdown and the JSON agent statuses.
+func TestDigestDescribesContextByWhatTheAgentReported(t *testing.T) {
+	t.Parallel()
+	c := New(testSessionName(t, "context-digest"), t.TempDir(), nil, "Coordinator")
+	observeMixedContextSwarm(t, c, 40)
+	digest := c.GenerateDigest(t.Context())
+
+	wantAlert := "Agent 3 (cc) printed a low-context warning (no gauge; at least 80% used)"
+	if !slices.Contains(digest.Alerts, wantAlert) {
+		t.Errorf("alerts = %q, want %q", digest.Alerts, wantAlert)
+	}
+	for _, alert := range digest.Alerts {
+		if strings.HasPrefix(alert, "Agent 2 ") && strings.Contains(alert, "context") {
+			t.Errorf("alert %q describes the context of a pane that reported none", alert)
+		}
+	}
+
+	body := c.formatDigestMarkdown(digest)
+	for _, row := range []string{
+		"| 1 | cod | WAITING | 60% |",
+		"| 2 | cc | WAITING | unknown |",
+		"| 3 | cc | WAITING | >=80% (warning) |",
+	} {
+		if !strings.Contains(body, row) {
+			t.Errorf("digest markdown lacks row %q:\n%s", row, body)
+		}
+	}
+	if strings.Contains(body, "| 0% |") {
+		t.Errorf("digest markdown presents an unreported context as 0%%:\n%s", body)
+	}
+
+	encoded, err := json.Marshal(digest.AgentStatuses)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"context_source":"gauge"`, `"context_source":"warning"`} {
+		if !strings.Contains(string(encoded), want) {
+			t.Errorf("digest agent statuses %s lack %s", encoded, want)
+		}
+	}
+	if got := strings.Count(string(encoded), `"context_source"`); got != 2 {
+		t.Errorf("digest agent statuses carry %d context sources, want 2 (none for the pane that reported nothing): %s", got, encoded)
 	}
 }
 
@@ -1468,12 +1517,15 @@ func TestGenerateDigest_StableOrderingAcrossCalls(t *testing.T) {
 	c := New("s", "/tmp/test", nil, "Agent")
 	c.mu.Lock()
 	for i, paneID := range []string{"%0", "%1", "%2", "%3", "%4"} {
+		// A gauge reading, so each agent raises a context alert as well as
+		// an error alert and the Alerts ordering covers both.
 		c.agents[paneID] = &AgentState{
-			PaneID:       paneID,
-			PaneIndex:    i,
-			AgentType:    "cc",
-			Status:       robot.StateError,
-			ContextUsage: 90,
+			PaneID:        paneID,
+			PaneIndex:     i,
+			AgentType:     "cc",
+			Status:        robot.StateError,
+			ContextUsage:  90,
+			ContextSource: status.ContextSourceGauge,
 		}
 	}
 	c.mu.Unlock()
@@ -1718,8 +1770,9 @@ func TestObserveFeedsPersonaReservationsAndCurrentTaskIntoScoring(t *testing.T) 
 	cfg := DefaultScoreConfig()
 	cfg.LabelAgentTypes = c.labelAgentTypes
 	breakdowns := make(map[string]AssignmentScoreBreakdown, len(candidates))
-	for _, candidate := range candidates {
-		breakdowns[candidate.PaneID] = scoreAssignment(candidate, &rec, cfg, nil).ScoreBreakdown
+	contextUsages := planAgentContextUsages(candidates)
+	for i, candidate := range candidates {
+		breakdowns[candidate.PaneID] = scoreAssignment(candidate, &rec, cfg, nil, contextUsages[i]).ScoreBreakdown
 	}
 	if got := breakdowns[personaPane]; got.ProfileTagBonus <= 0 || got.FileOverlapPenalty != 0 {
 		t.Fatalf("persona pane breakdown = %+v, want a profile tag bonus and no reservation penalty", got)

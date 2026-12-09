@@ -190,6 +190,9 @@ type CoordinatorConfigView struct {
 }
 
 // CoordinatorAgentState tracks the current state of an agent pane observed by the coordinator.
+// ContextSource says what ContextUsage rests on (status.ContextSource): "gauge",
+// "warning", or empty when the agent reported nothing about its context, in
+// which case ContextUsage is 0 and is not a measurement.
 type CoordinatorAgentState struct {
 	PaneID                string                      `json:"pane_id"`
 	PaneIndex             int                         `json:"pane_index"`
@@ -198,6 +201,7 @@ type CoordinatorAgentState struct {
 	Status                AgentState                  `json:"status"`
 	LastKnownStatus       AgentState                  `json:"last_known_status,omitempty"`
 	ContextUsage          float64                     `json:"context_usage"`
+	ContextSource         status.ContextSource        `json:"context_source,omitempty"`
 	LastActivity          time.Time                   `json:"last_activity"`
 	ObservedAt            time.Time                   `json:"observed_at"`
 	LastKnownObservedAt   time.Time                   `json:"last_known_observed_at,omitempty"`
@@ -214,14 +218,17 @@ type CoordinatorAgentState struct {
 }
 
 // CoordinatorAgentDigestStatus summarizes a single agent's status in a coordinator digest.
+// ContextSource says what ContextUsage rests on, as on CoordinatorAgentState;
+// empty means the agent reported nothing and ContextUsage is not a measurement.
 type CoordinatorAgentDigestStatus struct {
-	PaneID       string  `json:"pane_id"`
-	PaneIndex    int     `json:"pane_index"`
-	AgentType    string  `json:"agent_type"`
-	Status       string  `json:"status"`
-	ContextUsage float64 `json:"context_usage"`
-	IdleFor      string  `json:"idle_for,omitempty"`
-	Task         string  `json:"task,omitempty"`
+	PaneID        string               `json:"pane_id"`
+	PaneIndex     int                  `json:"pane_index"`
+	AgentType     string               `json:"agent_type"`
+	Status        string               `json:"status"`
+	ContextUsage  float64              `json:"context_usage"`
+	ContextSource status.ContextSource `json:"context_source,omitempty"`
+	IdleFor       string               `json:"idle_for,omitempty"`
+	Task          string               `json:"task,omitempty"`
 }
 
 // CoordinatorWorkDigestSummary summarizes work queue status in a coordinator digest.

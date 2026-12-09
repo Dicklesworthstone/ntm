@@ -94,7 +94,7 @@ func TestGeminiNativeAccountingCoordinatorTick(t *testing.T) {
 					}
 					return 1000, true
 				},
-				enqueue: func(agentID, paneID string, usage float64) *ntmctx.PendingRotation {
+				enqueue: func(agentID, paneID string, usage float64, _ ntmctx.RotationTrigger, _ float64) *ntmctx.PendingRotation {
 					queued++
 					if agentID != "test__gmi_1" || paneID != "%1" || usage != 95 {
 						t.Errorf("enqueue = %s %s %.1f", agentID, paneID, usage)
@@ -262,7 +262,7 @@ func TestRotationServerScopedNativeAccounting(t *testing.T) {
 			rc.now = func() time.Time { return now }
 			rc.publish = nil
 			queued := 0
-			rc.enqueue = func(id, pane string, pct float64) *ntmctx.PendingRotation {
+			rc.enqueue = func(id, pane string, pct float64, _ ntmctx.RotationTrigger, _ float64) *ntmctx.PendingRotation {
 				queued++
 				if id != target.Title || pane != target.ID || pct != 95 {
 					t.Errorf("wrong target/accounting: %s %s %v", id, pane, pct)
@@ -329,7 +329,7 @@ func TestRotationTranscriptAttributionBoundsInitialLookup(t *testing.T) {
 					t.Error("expired attribution continued into fleet discovery")
 					return nil, errors.New("unexpected fleet discovery")
 				},
-				enqueue: func(string, string, float64) *ntmctx.PendingRotation {
+				enqueue: func(string, string, float64, ntmctx.RotationTrigger, float64) *ntmctx.PendingRotation {
 					t.Error("timed-out attribution authorized rotation")
 					return nil
 				},

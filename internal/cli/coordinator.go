@@ -1019,7 +1019,7 @@ func renderDigest(digest coordinator.DigestSummary) error {
 	if len(digest.AgentStatuses) > 0 {
 		fmt.Printf("  %sAgent Status%s\n", "\033[1m", "\033[0m")
 		fmt.Printf("  %s%s%s\n", "\033[2m", strings.Repeat("─", 50), "\033[0m")
-		fmt.Printf("  %-6s %-8s %-12s %-8s %s\n",
+		fmt.Printf("  %-6s %-8s %-12s %-16s %s\n",
 			"Pane", "Type", "Status", "Context", "Idle")
 		fmt.Printf("  %s%s%s\n", "\033[2m", strings.Repeat("─", 50), "\033[0m")
 
@@ -1028,9 +1028,10 @@ func renderDigest(digest coordinator.DigestSummary) error {
 			if agent.IdleFor != "" {
 				idleFor = agent.IdleFor
 			}
-			fmt.Printf("  %-6d %-8s %-12s %-8.0f%% %s\n",
+			// "unknown" for an agent that reported no context, never 0%.
+			fmt.Printf("  %-6d %-8s %-12s %-16s %s\n",
 				agent.PaneIndex, agent.AgentType, agent.Status,
-				agent.ContextUsage, idleFor)
+				coordinator.DigestContextText(agent), idleFor)
 		}
 		fmt.Println()
 	}

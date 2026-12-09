@@ -71,6 +71,10 @@ type RotationResult struct {
 	Error            string                   `json:"error,omitempty"`
 	Timestamp        time.Time                `json:"timestamp"`
 	ResolutionAction RotationResolutionAction `json:"resolution_action,omitempty"`
+	// RotationDue reports an action that finished without resolving the
+	// request: compaction left what raised it in place. The request stays
+	// pending (State is pending, Success false) for rotate, postpone or ignore.
+	RotationDue bool `json:"rotation_due,omitempty"`
 }
 
 // RotationEvent represents a rotation for audit/history purposes.
@@ -119,23 +123,52 @@ type RotationResolution struct {
 	RecordedAt time.Time                `json:"recorded_at"`
 }
 
+// RotationTrigger names the check that raised a rotation request. Whether
+// compaction resolved a request is judged against the check that raised it
+// (rotationBar).
+type RotationTrigger string
+
+const (
+	// RotationTriggerRotateThreshold: context usage at or above
+	// context_rotation.rotate_threshold, the rotator's own threshold. Requests
+	// stored without a trigger are judged as this, as they always were.
+	RotationTriggerRotateThreshold RotationTrigger = "rotate_threshold"
+	// RotationTriggerUsagePercent: transcript usage above the coordinator's
+	// rotation.usage_percent_threshold.
+	RotationTriggerUsagePercent RotationTrigger = "usage_percent"
+	// RotationTriggerTokensAbove: transcript tokens above
+	// rotation.thresholds.restart_if_tokens_above.
+	RotationTriggerTokensAbove RotationTrigger = "tokens_above"
+	// RotationTriggerSessionAge: the pane's session (since its last rotation)
+	// is older than rotation.thresholds.restart_if_session_hours.
+	RotationTriggerSessionAge RotationTrigger = "session_age"
+)
+
 // PendingRotation represents a rotation awaiting user confirmation.
 type PendingRotation struct {
-	AgentID        string                `json:"agent_id"`
-	SessionName    string                `json:"session_name"`
-	PaneID         string                `json:"pane_id"`
-	ContextPercent float64               `json:"context_percent"`
-	CreatedAt      time.Time             `json:"created_at"`
-	TimeoutAt      time.Time             `json:"timeout_at"` // the request lapses here; nothing runs on its own
-	WorkDir        string                `json:"-"`          // Not serialized
-	PanePID        int                   `json:"pane_pid,omitempty"`
-	PaneType       string                `json:"pane_type,omitempty"`
-	Remote         string                `json:"remote,omitempty"`
-	SelectedAction ConfirmAction         `json:"selected_action,omitempty"`
-	ExecutionState RotationState         `json:"execution_state,omitempty"`
-	ExecutionID    string                `json:"execution_id,omitempty"`
-	Result         *RotationResult       `json:"result,omitempty"`
-	Continuation   *RotationContinuation `json:"continuation,omitempty"`
+	AgentID        string    `json:"agent_id"`
+	SessionName    string    `json:"session_name"`
+	PaneID         string    `json:"pane_id"`
+	ContextPercent float64   `json:"context_percent"`
+	CreatedAt      time.Time `json:"created_at"`
+	TimeoutAt      time.Time `json:"timeout_at"` // the request lapses here; nothing runs on its own
+	WorkDir        string    `json:"-"`          // Not serialized
+	// Trigger and TriggerThreshold record what raised the request and the
+	// threshold it crossed: a percentage (80 = 80%) for usage_percent and
+	// rotate_threshold, a token count for tokens_above, hours for
+	// session_age. Due and averted are judged against them. A request stored
+	// before they were recorded has neither and is judged against
+	// context_rotation.rotate_threshold, as it always was.
+	Trigger          RotationTrigger       `json:"trigger,omitempty"`
+	TriggerThreshold float64               `json:"trigger_threshold,omitempty"`
+	PanePID          int                   `json:"pane_pid,omitempty"`
+	PaneType         string                `json:"pane_type,omitempty"`
+	Remote           string                `json:"remote,omitempty"`
+	SelectedAction   ConfirmAction         `json:"selected_action,omitempty"`
+	ExecutionState   RotationState         `json:"execution_state,omitempty"`
+	ExecutionID      string                `json:"execution_id,omitempty"`
+	Result           *RotationResult       `json:"result,omitempty"`
+	Continuation     *RotationContinuation `json:"continuation,omitempty"`
 }
 
 // RotationContinuation records the physical ownership boundary separately
@@ -850,25 +883,35 @@ func waitForRotationReady(ctx stdcontext.Context, session string, expected tmux.
 	poll = effectiveRotationPoll(poll)
 	waitCtx, cancel := stdcontext.WithTimeout(ctx, timeout)
 	defer cancel()
+	// The wait's deadline is NTM's budget, not a verdict on tmux; see
+	// rotationWaitEnded.
+	observeCtx, stopObserving := alerts.DeadlineAsCancel(waitCtx)
+	defer stopObserving()
 	stableCommand := ""
 	stableObservations := 0
 	lastReason := "agent startup has not been observed"
+	notReady := func(err error) error {
+		if rotationWaitEnded(waitCtx, err) {
+			return fmt.Errorf("replacement %s did not become ready: %s: %w", expected.ID, lastReason, waitCtx.Err())
+		}
+		return err
+	}
 	for {
 		if err := waitCtx.Err(); err != nil {
 			return tmux.Pane{}, fmt.Errorf("replacement %s did not become ready: %s: %w", expected.ID, lastReason, err)
 		}
-		pane, err := currentRotationPane(waitCtx, session, expected, list)
+		pane, err := currentRotationPane(observeCtx, session, expected, list)
 		if err != nil {
-			return tmux.Pane{}, err
+			return tmux.Pane{}, notReady(err)
 		}
 		ready := false
 		command := strings.TrimSpace(pane.Command)
 		if !rotationProcessRunning(pane) {
 			lastReason = "pane is still at a shell or has no foreground command"
 		} else {
-			captured, err := capture(waitCtx, expected.ID)
+			captured, err := capture(observeCtx, expected.ID)
 			if err != nil {
-				return tmux.Pane{}, fmt.Errorf("observe replacement input prompt: %w", err)
+				return tmux.Pane{}, notReady(fmt.Errorf("observe replacement input prompt: %w", err))
 			}
 			ready, lastReason = rotationPromptReady(captured, pane)
 		}
@@ -881,9 +924,9 @@ func waitForRotationReady(ctx stdcontext.Context, session string, expected tmux.
 			if stableObservations >= 2 {
 				// Capture is a subprocess too. Recheck the pinned identity and
 				// foreground command after it, immediately before handoff.
-				latest, err := currentRotationPane(waitCtx, session, expected, list)
+				latest, err := currentRotationPane(observeCtx, session, expected, list)
 				if err != nil {
-					return tmux.Pane{}, err
+					return tmux.Pane{}, notReady(err)
 				}
 				if rotationProcessRunning(latest) && strings.ToLower(filepath.Base(strings.TrimSpace(latest.Command))) == command {
 					return latest, nil
@@ -981,6 +1024,16 @@ func waitForRotationSummary(ctx stdcontext.Context, session, agentID string, exp
 	}
 	waitCtx, cancel := stdcontext.WithTimeout(ctx, timeout)
 	defer cancel()
+	// The summary budget reaches the tmux observations (list, capture) as a
+	// cancellation; see rotationWaitEnded.
+	observeCtx, stopObserving := alerts.DeadlineAsCancel(waitCtx)
+	defer stopObserving()
+	incomplete := func(err error) error {
+		if rotationWaitEnded(waitCtx, err) {
+			return fmt.Errorf("original agent did not return a complete handoff summary: %w", waitCtx.Err())
+		}
+		return err
+	}
 	started := time.Now()
 	parse := func(body string) *HandoffSummary {
 		if body == "" || strings.Contains(body, "What task are you currently working on?") ||
@@ -997,16 +1050,16 @@ func waitForRotationSummary(ctx stdcontext.Context, session, agentID string, exp
 		if err := waitCtx.Err(); err != nil {
 			return nil, fmt.Errorf("original agent did not return a complete handoff summary: %w", err)
 		}
-		pane, err := currentRotationPane(waitCtx, session, expected, list)
+		pane, err := currentRotationPane(observeCtx, session, expected, list)
 		if err != nil {
-			return nil, err
+			return nil, incomplete(err)
 		}
 		if !rotationProcessRunning(pane) {
 			return nil, errors.New("original agent exited while generating its handoff summary")
 		}
-		captured, err := capture(waitCtx, expected.ID, 500)
+		captured, err := capture(observeCtx, expected.ID, 500)
 		if err != nil {
-			return nil, fmt.Errorf("capture original agent handoff response: %w", err)
+			return nil, incomplete(fmt.Errorf("capture original agent handoff response: %w", err))
 		}
 		// Independently reject the echoed template even when a narrow terminal
 		// wraps request markers onto their own lines. Both channels require the
@@ -1019,7 +1072,7 @@ func waitForRotationSummary(ctx stdcontext.Context, session, agentID string, exp
 		}
 		if parsed != nil {
 			if _, err := waitForRotationReady(waitCtx, session, expected, timeout, poll, list, visible); err != nil {
-				return nil, fmt.Errorf("original agent has not finished its handoff response: %w", err)
+				return nil, incomplete(fmt.Errorf("original agent has not finished its handoff response: %w", err))
 			}
 			if channel == "transcript" {
 				// Readiness can wait across more streamed output. Require the
@@ -1039,6 +1092,18 @@ func waitForRotationSummary(ctx stdcontext.Context, session, agentID string, exp
 			return nil, fmt.Errorf("original agent did not return a complete handoff summary: %w", err)
 		}
 	}
+}
+
+// rotationWaitEnded reports whether an observation made during a rotation
+// wait failed because the wait itself ended. A wait's deadline is NTM's own
+// budget (readiness, the handoff summary, compaction), not a verdict on tmux,
+// so its observations run under alerts.DeadlineAsCancel: tmux's circuit
+// breaker counts an expired deadline as a wedged server, and a cancellation
+// as nothing. When the budget ends mid-observation the wait reports its own
+// outcome ("did not return a complete handoff summary"), not the tmux call it
+// interrupted ("observe pane %1: context canceled").
+func rotationWaitEnded(wait stdcontext.Context, err error) bool {
+	return wait.Err() != nil && (errors.Is(err, stdcontext.Canceled) || errors.Is(err, stdcontext.DeadlineExceeded))
 }
 
 // MaxRotationDelay, when > 0, caps waitForRotationDelay waits (compaction
@@ -2247,8 +2312,9 @@ func NewRotator(cfg RotatorConfig) *Rotator {
 	}
 }
 
-// createPendingRotation creates a pending rotation entry for an agent.
-func (r *Rotator) createPendingRotation(session, agentID, paneID string, contextPercent float64, workDir string) *PendingRotation {
+// createPendingRotation creates a pending rotation entry for an agent, raised
+// by trigger at threshold (see PendingRotation.TriggerThreshold for units).
+func (r *Rotator) createPendingRotation(session, agentID, paneID string, contextPercent float64, trigger RotationTrigger, threshold float64, workDir string) *PendingRotation {
 	now := time.Now()
 	// How long the request stays open. Nothing runs when it lapses: the
 	// coordinator re-requests if the agent is still over its threshold.
@@ -2258,13 +2324,15 @@ func (r *Rotator) createPendingRotation(session, agentID, paneID string, context
 	}
 
 	pending := &PendingRotation{
-		AgentID:        agentID,
-		SessionName:    session,
-		PaneID:         paneID,
-		ContextPercent: contextPercent,
-		CreatedAt:      now,
-		TimeoutAt:      now.Add(time.Duration(timeoutSec) * time.Second),
-		WorkDir:        workDir,
+		AgentID:          agentID,
+		SessionName:      session,
+		PaneID:           paneID,
+		ContextPercent:   contextPercent,
+		CreatedAt:        now,
+		TimeoutAt:        now.Add(time.Duration(timeoutSec) * time.Second),
+		WorkDir:          workDir,
+		Trigger:          trigger,
+		TriggerThreshold: threshold,
 	}
 	if _, ok := r.spawner.(*DefaultPaneSpawner); ok {
 		pending.Remote = tmux.DefaultClient.Remote
@@ -2293,10 +2361,12 @@ func (r *Rotator) createPendingRotation(session, agentID, paneID string, context
 // rotateAgent performs the full rotation flow for a single agent.
 // method specifies why the rotation was triggered (threshold, manual, etc.).
 func (r *Rotator) rotateAgent(session, agentID, workDir string, method ...RotationMethod) (result RotationResult) {
-	return r.rotateAgentContext(stdcontext.Background(), session, agentID, workDir, method...)
+	return r.rotateAgentContext(stdcontext.Background(), session, agentID, workDir, nil, method...)
 }
 
-func (r *Rotator) rotateAgentContext(ctx stdcontext.Context, session, agentID, workDir string, method ...RotationMethod) (result RotationResult) {
+// rotateAgentContext rotates agentID. request is the pending request being
+// confirmed, if any: compaction-first is judged against what raised it.
+func (r *Rotator) rotateAgentContext(ctx stdcontext.Context, session, agentID, workDir string, request *PendingRotation, method ...RotationMethod) (result RotationResult) {
 	startTime := time.Now()
 	m := RotationThresholdExceeded
 	if len(method) > 0 {
@@ -2454,27 +2524,32 @@ func (r *Rotator) rotateAgentContext(ctx stdcontext.Context, session, agentID, w
 		}
 	}()
 
-	// Try compaction first if configured
-	if r.config.TryCompactFirst && r.compactor != nil {
+	// Try compaction first if configured, unless it cannot resolve what raised
+	// the request: compaction keeps the conversation, so a session-age request
+	// is resolved only by rotating.
+	bar := request.requestBar(r.config.RotateThreshold)
+	if r.config.TryCompactFirst && r.compactor != nil && bar.compactionCanResolve() {
 		compactResult := r.tryCompactionContext(ctx, session, agentID, oldPane.ID, oldPane.Type)
 		if compactResult != nil {
 			compaction = compactResult
 		}
-		if compactResult != nil && compactResult.Success {
-			// Check if we're now below threshold
-			if compactResult.UsageAfter < r.config.RotateThreshold*100 {
-				// Compaction worked, no rotation needed
-				result.Success = true
-				result.State = RotationStateAborted
-				result.Error = "compaction succeeded, rotation not needed"
-				result.Duration = time.Since(startTime)
-				// Usage already under the threshold before compaction means
-				// compaction averted nothing; such a request records nothing.
-				if RotationAvertedByCompaction(compactResult, r.config.RotateThreshold, contextUsage, m == RotationManual) {
-					r.recordAvertedRotation(startTime, session, agentID, agentTypeLong(string(oldPane.Type)), m, contextUsage, compactResult)
-				}
-				return result
+		// Rotation is no longer needed only if compaction resolved what
+		// raised the request, judged against that trigger's own threshold.
+		// Judging a coordinator request against rotate_threshold aborted
+		// rotations still over the coordinator's threshold, which raised the
+		// same request again on its next tick.
+		if resolved, _ := bar.compactionResolves(compactResult); resolved {
+			// Compaction worked, no rotation needed
+			result.Success = true
+			result.State = RotationStateAborted
+			result.Error = "compaction succeeded, rotation not needed"
+			result.Duration = time.Since(startTime)
+			// Usage already under the threshold before compaction means
+			// compaction averted nothing; such a request records nothing.
+			if bar.avertedBy(compactResult, contextUsage, m == RotationManual) {
+				r.recordAvertedRotation(startTime, session, agentID, agentTypeLong(string(oldPane.Type)), m, contextUsage, compactResult)
 			}
+			return result
 		}
 		// Compaction didn't help enough, proceed with rotation
 		result.Method = RotationCompactionFailed
@@ -2838,14 +2913,18 @@ func (r *Rotator) compactLivePane(ctx stdcontext.Context, session, agentID, pane
 			}
 			return reading, nil
 		}
-		cwd, err := tmux.DefaultClient.RunContext(ctx, "display-message", "-p", "-t", tmux.ExactTarget(pane.ID), "#{pane_current_path}")
+		// ctx carries the compaction budget; tmux sees its end as a
+		// cancellation (see rotationWaitEnded).
+		tmuxCtx, stop := alerts.DeadlineAsCancel(ctx)
+		defer stop()
+		cwd, err := tmux.DefaultClient.RunContext(tmuxCtx, "display-message", "-p", "-t", tmux.ExactTarget(pane.ID), "#{pane_current_path}")
 		cwd = strings.TrimSpace(cwd)
 		if err != nil || !filepath.IsAbs(cwd) {
 			return nil, errors.New("original agent working directory is unavailable")
 		}
 		// The provider's project transcript directory spans every tmux session.
 		// A session-local pane list cannot rule out another conversation in it.
-		allPanes, err := tmux.GetAllPanesContext(ctx)
+		allPanes, err := tmux.GetAllPanesContext(tmuxCtx)
 		if err != nil {
 			return nil, fmt.Errorf("cannot establish server-wide transcript attribution: %w", err)
 		}
@@ -2862,7 +2941,7 @@ func (r *Rotator) compactLivePane(ctx stdcontext.Context, session, agentID, pane
 				if sibling.Type.Canonical() != pane.Type.Canonical() || sibling.IsServicePane() {
 					continue
 				}
-				other, err := tmux.DefaultClient.RunContext(ctx, "display-message", "-p", "-t", tmux.ExactTarget(sibling.ID), "#{pane_current_path}")
+				other, err := tmux.DefaultClient.RunContext(tmuxCtx, "display-message", "-p", "-t", tmux.ExactTarget(sibling.ID), "#{pane_current_path}")
 				other = strings.TrimSpace(other)
 				if err != nil || !filepath.IsAbs(other) || MungeProjectPath(other) == MungeProjectPath(cwd) {
 					return nil, errors.New("provider transcript attribution is ambiguous across tmux sessions; use rotate")
@@ -2903,12 +2982,28 @@ func runNativeCompaction(ctx stdcontext.Context, session string, expected tmux.P
 	}
 	waitCtx, cancel := stdcontext.WithTimeout(ctx, timeout)
 	defer cancel()
-	if _, err := waitForRotationReady(waitCtx, session, expected, timeout, poll, list, capture); err != nil {
-		return fail(err)
+	// The compaction budget reaches the tmux observations and the submission
+	// as a cancellation; see rotationWaitEnded. The usage reader keeps the
+	// budget's deadline for its own non-tmux discovery and converts it for
+	// its tmux calls itself (compactLivePane).
+	observeCtx, stopObserving := alerts.DeadlineAsCancel(waitCtx)
+	defer stopObserving()
+	submitted := false
+	failObserving := func(err error) *CompactionResult {
+		if !rotationWaitEnded(waitCtx, err) {
+			return fail(err)
+		}
+		if submitted {
+			return fail(fmt.Errorf("native compaction did not produce fresh completed usage: %w", waitCtx.Err()))
+		}
+		return fail(fmt.Errorf("original agent did not become ready for compaction: %w", waitCtx.Err()))
 	}
-	captured, err := capture(waitCtx, expected.ID)
+	if _, err := waitForRotationReady(waitCtx, session, expected, timeout, poll, list, capture); err != nil {
+		return failObserving(err)
+	}
+	captured, err := capture(observeCtx, expected.ID)
 	if err != nil {
-		return fail(err)
+		return failObserving(err)
 	}
 	before, err := usage(waitCtx, captured, nil)
 	if err != nil || before == nil {
@@ -2922,38 +3017,39 @@ func runNativeCompaction(ctx stdcontext.Context, session string, expected tmux.P
 		return fail(errors.New("provider did not report usable context accounting"))
 	}
 	// Reobserve immediately before typing: usage discovery can take time.
-	pane, err := currentRotationPane(waitCtx, session, expected, list)
+	pane, err := currentRotationPane(observeCtx, session, expected, list)
 	if err != nil {
-		return fail(err)
+		return failObserving(err)
 	}
-	captured, err = capture(waitCtx, expected.ID)
+	captured, err = capture(observeCtx, expected.ID)
 	if err != nil {
-		return fail(err)
+		return failObserving(err)
 	}
 	if ready, reason := rotationPromptReady(captured, pane); !ready || !rotationProcessRunning(pane) {
 		return fail(fmt.Errorf("original agent is not ready for compaction: %s", reason))
 	}
-	if _, err := currentRotationPane(waitCtx, session, expected, list); err != nil {
-		return fail(err)
+	if _, err := currentRotationPane(observeCtx, session, expected, list); err != nil {
+		return failObserving(err)
 	}
-	if err := send(waitCtx, expected.ID, command.Command, true); err != nil {
+	if err := send(observeCtx, expected.ID, command.Command, true); err != nil {
 		return fail(fmt.Errorf("native compaction submission failed: %w", err))
 	}
+	submitted = true
 	stable := 0
 	for {
 		if err := waitCtx.Err(); err != nil {
 			return fail(fmt.Errorf("native compaction did not produce fresh completed usage: %w", err))
 		}
-		pane, err := currentRotationPane(waitCtx, session, expected, list)
+		pane, err := currentRotationPane(observeCtx, session, expected, list)
 		if err != nil {
-			return fail(err)
+			return failObserving(err)
 		}
 		if !rotationProcessRunning(pane) {
 			return fail(errors.New("original agent exited during compaction"))
 		}
-		captured, err := capture(waitCtx, expected.ID)
+		captured, err := capture(observeCtx, expected.ID)
 		if err != nil {
-			return fail(err)
+			return failObserving(err)
 		}
 		ready, _ := rotationPromptReady(captured, pane)
 		after, readErr := usage(waitCtx, captured, before)
@@ -2962,8 +3058,8 @@ func runNativeCompaction(ctx stdcontext.Context, session string, expected tmux.P
 		if ready && fresh {
 			stable++
 			if stable >= 2 {
-				if _, err := currentRotationPane(waitCtx, session, expected, list); err != nil {
-					return fail(err)
+				if _, err := currentRotationPane(observeCtx, session, expected, list); err != nil {
+					return failObserving(err)
 				}
 				result := compactor.EvaluateCompactionResult(
 					&ContextEstimate{TokensUsed: int64(before.Tokens), UsagePercent: float64(before.Tokens) / float64(limit) * 100},
@@ -3176,9 +3272,11 @@ func (r *Rotator) HasPendingRotation(agentID string) bool {
 // the pending rotation store consumed by `ntm rotate context pending/confirm`.
 // It is used by external triggers — such as the coordinator's
 // transcript-usage threshold check (bd-rpmg8) — that decide eligibility
-// themselves. If a pending rotation already exists for the agent, it is
-// returned unchanged.
-func (r *Rotator) EnqueuePendingRotation(session, agentID, paneID string, contextPercent float64, workDir string) *PendingRotation {
+// themselves. trigger and threshold record which check raised the request and
+// the threshold it crossed, the bar compaction is judged against when the
+// request is confirmed. If a pending rotation already exists for the agent,
+// it is returned unchanged.
+func (r *Rotator) EnqueuePendingRotation(session, agentID, paneID string, contextPercent float64, trigger RotationTrigger, threshold float64, workDir string) *PendingRotation {
 	r.mu.RLock()
 	existing := r.pending[agentID]
 	r.mu.RUnlock()
@@ -3188,7 +3286,7 @@ func (r *Rotator) EnqueuePendingRotation(session, agentID, paneID string, contex
 	// No pending rotation, or only an expired leftover: create a fresh one
 	// (createPendingRotation overwrites both the in-memory entry and the
 	// persisted store entry).
-	return r.createPendingRotation(session, agentID, paneID, contextPercent, workDir)
+	return r.createPendingRotation(session, agentID, paneID, contextPercent, trigger, threshold, workDir)
 }
 
 // ConfirmPendingRotationContext executes a persisted choice through the same
@@ -3314,6 +3412,10 @@ func confirmStoredRotation(ctx stdcontext.Context, agentID string, action Confir
 				retained := clonePendingRotation(pending)
 				if action == ConfirmPostpone && result.Success {
 					retained.SelectedAction, retained.ExecutionState, retained.ExecutionID, retained.Result = "", "", "", nil
+				} else if result.RotationDue {
+					// Open again, as FinishConfirmation stored it.
+					copyResult := result
+					retained.SelectedAction, retained.ExecutionState, retained.ExecutionID, retained.Result = "", "", "", &copyResult
 				} else {
 					retained.ExecutionState = RotationStateFailed
 					copyResult := result
@@ -3487,7 +3589,7 @@ func (r *Rotator) ConfirmRotationContext(ctx stdcontext.Context, agentID string,
 			result.Error = err.Error()
 			return result
 		}
-		return r.rotateAgentContext(ctx, pendingCopy.SessionName, agentID, pendingCopy.WorkDir)
+		return r.rotateAgentContext(ctx, pendingCopy.SessionName, agentID, pendingCopy.WorkDir, pendingCopy)
 
 	case ConfirmCompact:
 		// Try compaction first under the shared pane lifecycle lease so manual
@@ -3509,7 +3611,9 @@ func (r *Rotator) ConfirmRotationContext(ctx stdcontext.Context, agentID string,
 		}
 		compactionAttempted := false
 		defer func() {
-			if result.Success || !compactionAttempted {
+			// A compaction that left the rotation due finished cleanly; the
+			// pane is free for the rotation the open request still asks for.
+			if result.Success || result.RotationDue || !compactionAttempted {
 				reason := result.Error
 				if reason == "" {
 					reason = "compaction_finished"
@@ -3533,18 +3637,34 @@ func (r *Rotator) ConfirmRotationContext(ctx stdcontext.Context, agentID string,
 		compactionAttempted = true
 		compactResult := r.tryCompactionContext(ctx, pendingCopy.SessionName, agentID, pendingCopy.PaneID, agentType)
 		if compactResult != nil && compactResult.Success {
+			// Compaction resolved the request only if it resolved what raised
+			// it, judged against that trigger's own threshold
+			// (rotationBar.compactionResolves): usage or tokens back under
+			// the coordinator's threshold, usage under rotate_threshold for a
+			// request with no recorded trigger. Session age is never resolved
+			// by compaction. A request with no recorded trigger while
+			// rotate_threshold is zero has no bar to judge, and compaction
+			// resolves it as it always did.
+			bar := pendingCopy.requestBar(r.config.RotateThreshold)
+			noBar := bar.trigger == RotationTriggerRotateThreshold && bar.threshold <= 0
+			if resolved, why := bar.compactionResolves(compactResult); !resolved && !noBar {
+				// Rotation is still due, so the request stays open for
+				// rotate, postpone or ignore. Clearing it as a success left
+				// the agent over its threshold, and the coordinator raised
+				// the same request again on its next tick.
+				result.State = RotationStatePending
+				result.RotationDue = true
+				result.Error = fmt.Sprintf("compaction succeeded but %s; rotation is still due and the request remains pending", why)
+				return result
+			}
 			result.Success = true
 			result.State = RotationStateAborted
 			result.Error = "compaction succeeded, rotation not needed"
-			// A pending request is a threshold rotation. Compaction resolved
-			// it only if it took usage from at or above the rotation
-			// threshold to below it; a reduction that met the compactor's
-			// target but left usage over the threshold averted nothing.
-			if RotationAvertedByCompaction(compactResult, r.config.RotateThreshold, pendingCopy.ContextPercent, false) {
+			// Recorded as averted only if the rotation was also due when
+			// compaction began; compacting an agent already under its
+			// threshold averted nothing.
+			if bar.avertedBy(compactResult, pendingCopy.ContextPercent, false) {
 				r.recordAvertedRotation(result.Timestamp, pendingCopy.SessionName, agentID, agentTypeLong(string(agentType)), RotationThresholdExceeded, pendingCopy.ContextPercent, compactResult)
-			} else if thresholdPercent := r.config.RotateThreshold * 100; r.config.RotateThreshold > 0 && compactResult.UsageAfter >= thresholdPercent {
-				result.Error = fmt.Sprintf("compaction succeeded but usage %.1f%% is still at or above the rotation threshold %.1f%%; rotation was not averted",
-					compactResult.UsageAfter, thresholdPercent)
 			}
 		} else {
 			result.State = RotationStateFailed

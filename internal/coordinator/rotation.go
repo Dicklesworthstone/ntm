@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/Dicklesworthstone/ntm/internal/agent"
+	"github.com/Dicklesworthstone/ntm/internal/alerts"
 	"github.com/Dicklesworthstone/ntm/internal/config"
 	ntmctx "github.com/Dicklesworthstone/ntm/internal/context"
 	"github.com/Dicklesworthstone/ntm/internal/models"
@@ -102,7 +103,7 @@ type rotationChecker struct {
 	contextLimit    func(model string) (int, bool)
 	sessionCreated  func(context.Context, string) (time.Time, bool)
 	storedPending   func(agentID string) (*ntmctx.PendingRotation, error)
-	enqueue         func(agentID, paneID string, usagePct float64) *ntmctx.PendingRotation
+	enqueue         func(agentID, paneID string, usagePct float64, trigger ntmctx.RotationTrigger, threshold float64) *ntmctx.PendingRotation
 	confirm         func(ctx context.Context, agentID string) ntmctx.RotationResult
 	publish         func(record robot.ActuationRecord)
 	publishForecast func(event robot.AttentionEvent)
@@ -180,15 +181,24 @@ func newRotationChecker(session, workDir string, coordCfg CoordinatorConfig, ntm
 			return latest, !latest.IsZero()
 		},
 		processUsageContext: ntmctx.ProcessTranscriptUsage,
+		// ctx carries the attribution budget, NTM's own deadline. tmux sees
+		// its end as a cancellation: its process-wide circuit breaker counts
+		// an expired deadline as a wedged server, so a fleet too large to
+		// measure in time failed the probe in flight and, five ticks later,
+		// refused every tmux command in the process.
 		paneCwdContext: func(ctx context.Context, paneID string) (string, bool) {
-			cwd, err := tmux.DefaultClient.RunContext(ctx, "display-message", "-p", "-t", tmux.ExactTarget(paneID), "#{pane_current_path}")
+			tmuxCtx, stop := alerts.DeadlineAsCancel(ctx)
+			defer stop()
+			cwd, err := tmux.DefaultClient.RunContext(tmuxCtx, "display-message", "-p", "-t", tmux.ExactTarget(paneID), "#{pane_current_path}")
 			cwd = strings.TrimSpace(cwd)
 			return cwd, err == nil && cwd != ""
 		},
 		capturePane: func(ctx context.Context, paneID string, _ int) (string, error) {
+			tmuxCtx, stop := alerts.DeadlineAsCancel(ctx)
+			defer stop()
 			// A historical composer or sidebar in scrollback is not a live
 			// readiness signal or a current native context measurement.
-			return tmux.CapturePaneVisibleContext(ctx, paneID)
+			return tmux.CapturePaneVisibleContext(tmuxCtx, paneID)
 		},
 		contextLimit:  models.LookupContextLimit,
 		storedPending: ntmctx.GetPendingRotationByID,
@@ -200,8 +210,8 @@ func newRotationChecker(session, workDir string, coordCfg CoordinatorConfig, ntm
 		},
 		now: time.Now,
 	}
-	rc.enqueue = func(agentID, paneID string, usagePct float64) *ntmctx.PendingRotation {
-		return rc.rotator.EnqueuePendingRotation(rc.session, agentID, paneID, usagePct, rc.workDir)
+	rc.enqueue = func(agentID, paneID string, usagePct float64, trigger ntmctx.RotationTrigger, threshold float64) *ntmctx.PendingRotation {
+		return rc.rotator.EnqueuePendingRotation(rc.session, agentID, paneID, usagePct, trigger, threshold, rc.workDir)
 	}
 	rc.confirm = func(ctx context.Context, agentID string) ntmctx.RotationResult {
 		return rc.rotator.ConfirmRotationContext(ctx, agentID, ntmctx.ConfirmRotate, 0)
@@ -307,12 +317,17 @@ func (rc *rotationChecker) checkPane(ctx context.Context, pane tmux.Pane, usage 
 	// bd-ws6-config-truth-ienmd.1): absolute transcript tokens above
 	// restart_if_tokens_above, and session age above
 	// restart_if_session_hours. Each individual trigger is disabled at zero.
-	triggerReason := ""
+	//
+	// The request records its trigger and that trigger's threshold, so the
+	// rotator judges a compaction against what raised it rather than against
+	// context_rotation.rotate_threshold.
+	var trigger ntmctx.RotationTrigger
+	var triggerThreshold float64
 	switch {
 	case rc.threshold > 0 && pct > rc.threshold:
-		triggerReason = "usage_percent"
+		trigger, triggerThreshold = ntmctx.RotationTriggerUsagePercent, rc.threshold
 	case rc.restartTokensAbove > 0 && float64(usage.Tokens) > rc.restartTokensAbove:
-		triggerReason = "tokens_above"
+		trigger, triggerThreshold = ntmctx.RotationTriggerTokensAbove, rc.restartTokensAbove
 	case rc.restartSessionAge > 0 && rc.sessionCreated != nil:
 		if created, ok := rc.sessionCreated(ctx, rc.session); ok {
 			ageStart := created
@@ -320,10 +335,11 @@ func (rc *rotationChecker) checkPane(ctx context.Context, pane tmux.Pane, usage 
 				ageStart = rotated
 			}
 			if now.Sub(ageStart) > rc.restartSessionAge {
-				triggerReason = "session_age"
+				trigger, triggerThreshold = ntmctx.RotationTriggerSessionAge, rc.restartSessionAge.Hours()
 			}
 		}
 	}
+	triggerReason := string(trigger)
 	if triggerReason == "" {
 		return rotationDecision{}, false
 	}
@@ -414,7 +430,7 @@ func (rc *rotationChecker) checkPane(ctx context.Context, pane tmux.Pane, usage 
 		}
 	}
 
-	pending := rc.enqueue(decision.AgentID, pane.ID, pct)
+	pending := rc.enqueue(decision.AgentID, pane.ID, pct, trigger, triggerThreshold)
 	decision.Action = "enqueued"
 	slog.Info("context rotation enqueued from transcript usage",
 		"session", rc.session, "pane", pane.ID, "agent", decision.AgentID,
@@ -694,6 +710,9 @@ func (rc *rotationChecker) resolvePaneTranscriptsContext(ctx context.Context, pa
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	// The attribution budget is NTM's own, not a verdict on tmux: the
+	// production tmux probes it bounds see its end as a cancellation (see
+	// newRotationChecker and rotationFleetPanes).
 	ctx, cancel := context.WithTimeout(ctx, rotationAttributionTimeout)
 	defer cancel()
 	refs := make([]ntmctx.PaneTranscriptRef, 0, len(panes))
@@ -789,6 +808,15 @@ func (rc *rotationChecker) resolvePaneTranscriptsContext(ctx context.Context, pa
 	return rc.resolveServerScopedTranscripts(ctx, refs, known)
 }
 
+// rotationFleetPanes is the production server-wide pane inventory for
+// attribution. ctx carries the attribution budget; tmux sees its end as a
+// cancellation, as the production cwd and capture probes do.
+func rotationFleetPanes(ctx context.Context) (map[string][]tmux.Pane, error) {
+	tmuxCtx, stop := alerts.DeadlineAsCancel(ctx)
+	defer stop()
+	return tmux.GetAllPanesContext(tmuxCtx)
+}
+
 // resolveServerScopedTranscripts adds only workspace readings proven unique in
 // a complete, fresh server inventory. A different session shares the same native
 // transcript store; a local-session count cannot prove ownership. Exact process
@@ -808,7 +836,7 @@ func (rc *rotationChecker) resolveServerScopedTranscripts(ctx context.Context, t
 	defer cancel()
 	list := rc.allPanes
 	if list == nil {
-		list = tmux.GetAllPanesContext
+		list = rotationFleetPanes
 	}
 	inventory, err := list(ctx)
 	if err != nil || ctx.Err() != nil {
