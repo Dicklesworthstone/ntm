@@ -666,7 +666,7 @@ func IsTemplateCommand(cmd string) bool {
 func DefaultAgentTemplates() AgentConfig {
 	return AgentConfig{
 		Claude: `{{memLimitPrefix}} claude --dangerously-skip-permissions{{if .Model}} --model {{shellQuote .Model}}{{end}} --effort {{shellQuote (.ReasoningEffort | default "` + DefaultClaudeReasoningEffort + `")}}{{if .SystemPromptFile}} --system-prompt-file {{shellQuote .SystemPromptFile}}{{end}}`,
-		Codex:  `{{if .SystemPromptFile}}CODEX_SYSTEM_PROMPT="$(/bin/cat {{shellQuote .SystemPromptFile}})" {{end}}codex --dangerously-bypass-approvals-and-sandbox -m {{shellQuote (.Model | default "` + DefaultCodexModel + `")}} -c model_reasoning_effort={{shellQuote (.ReasoningEffort | default "` + DefaultCodexReasoningEffort + `")}} -c model_reasoning_summary_format=experimental --search`,
+		Codex:  `{{if .SystemPromptFile}}CODEX_SYSTEM_PROMPT="$(/bin/cat {{shellQuote .SystemPromptFile}})" {{end}}codex --dangerously-bypass-approvals-and-sandbox -m {{shellQuote (.Model | default "` + DefaultCodexModel + `")}} -c model_reasoning_effort={{shellQuote (.ReasoningEffort | default "` + DefaultCodexReasoningEffort + `")}} --search`,
 		// Gemini has no --system-prompt flag; the CLI's documented persona
 		// mechanism is the GEMINI_SYSTEM_MD env var, a path whose file contents
 		// REPLACE the core system prompt (getCoreSystemPrompt resolves it via
