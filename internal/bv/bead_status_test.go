@@ -1385,6 +1385,24 @@ func TestReleaseBeadClaimLeavesDifferentOwnerAndPreservesTerminalStatus(t *testi
 		assertRealBRStatusAndAssignee(t, dir, beadID, "in_progress", actor)
 	})
 
+	for _, status := range []string{"blocked", "deferred"} {
+		t.Run(status, func(t *testing.T) {
+			t.Parallel()
+			defer acquireLightRealBRSlot()()
+			dir := t.TempDir()
+			materializeRealBRDirTree(t, dir, claimedEntries)
+			runRealBR(t, dir, "update", beadID, "--status", status, "--no-auto-import", "--no-auto-flush", "--json")
+			assertRealBRStatusAndAssignee(t, dir, beadID, status, actor)
+			if released, err := ReleaseBeadClaim(t.Context(), dir, beadID, "DifferentActor"); err != nil || released {
+				t.Fatalf("different-owner release=%v error=%v", released, err)
+			}
+			if released, err := ReleaseBeadClaim(t.Context(), dir, beadID, actor); err != nil || !released {
+				t.Fatalf("held release=%v error=%v", released, err)
+			}
+			assertRealBRStatusAndAssignee(t, dir, beadID, status, "")
+		})
+	}
+
 	t.Run("terminal status", func(t *testing.T) {
 		t.Parallel()
 		defer acquireLightRealBRSlot()()

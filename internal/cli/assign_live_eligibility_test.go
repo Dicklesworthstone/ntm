@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Dicklesworthstone/ntm/internal/assignment"
 	"github.com/Dicklesworthstone/ntm/internal/bv"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
@@ -62,5 +63,42 @@ func TestNewlyUnblockedStillHasInheritedBlocker(t *testing.T) {
 	candidate, reason, blockers := newlyUnblockedCandidateWithGate("direct", bv.BeadDependentState{ID: "child"}, details, nil)
 	if candidate != nil || reason != "blocked_by_dependency" || len(blockers) != 1 || blockers[0] != "ancestor-gate" {
 		t.Fatalf("candidate=%v reason=%s blockers=%v", candidate, reason, blockers)
+	}
+}
+
+func TestWatchIdleHoldReasonUsesLiveOwnershipAndGates(t *testing.T) {
+	original := getBeadAssignmentDetailsForAssignment
+	t.Cleanup(func() { getBeadAssignmentDetailsForAssignment = original })
+	project := t.TempDir()
+	current := &assignment.Assignment{BeadID: "task", ClaimActor: "Owner"}
+	later := time.Now().Add(time.Hour)
+	for _, tc := range []struct {
+		name string
+		row  bv.BeadAssignmentDetails
+		held bool
+	}{
+		{"normal", bv.BeadAssignmentDetails{Status: "in_progress"}, false},
+		{"closed", bv.BeadAssignmentDetails{Status: "closed"}, false},
+		{"held", bv.BeadAssignmentDetails{Status: "open", Labels: []string{"operator-gated"}}, true},
+		{"blocked", bv.BeadAssignmentDetails{Status: "blocked"}, true},
+		{"deferred", bv.BeadAssignmentDetails{Status: "deferred"}, true},
+		{"scheduled", bv.BeadAssignmentDetails{Status: "in_progress", DeferUntil: &later}, true},
+		{"dependency", bv.BeadAssignmentDetails{Status: "in_progress", BlockedBy: []string{"gate"}, Assignee: "Owner"}, true},
+		{"other owner", bv.BeadAssignmentDetails{Status: "blocked", Assignee: "Other"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			getBeadAssignmentDetailsForAssignment = func(_ context.Context, dir, id string) (*bv.BeadAssignmentDetails, error) {
+				if dir != project || id != current.BeadID {
+					t.Fatalf("wrong tracker or bead: %q %q", dir, id)
+				}
+				row := tc.row
+				row.ID = id
+				return &row, nil
+			}
+			reason, err := watchIdleHoldReason(t.Context(), project, current)
+			if err != nil || (reason != "") != tc.held {
+				t.Fatalf("hold reason = %q, err = %v, want held = %v", reason, err, tc.held)
+			}
+		})
 	}
 }

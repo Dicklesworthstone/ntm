@@ -2095,8 +2095,8 @@ func claimBeadForAssignmentAttempt(ctx context.Context, normalizedDir, beadID, a
 
 // ReleaseBeadClaim clears the exact claim owned by actor. It is intentionally
 // compare-and-set: a claim now owned by a different actor is left untouched.
-// Open and in-progress issues become open; closed and tombstoned issues keep
-// their terminal status while only the matching actor is cleared.
+// Open and in-progress issues become open. Blocked, deferred, closed and
+// tombstoned issues keep their status while the matching actor is cleared.
 func ReleaseBeadClaim(ctx context.Context, dir, beadID, actor string) (bool, error) {
 	if err := requireBeadsMutationContext(ctx); err != nil {
 		return false, err
@@ -2712,8 +2712,8 @@ func releaseBeadClaimTransaction(ctx context.Context, databasePath, beadID, acto
 	switch status {
 	case "open", "in_progress":
 		targetStatus = "open"
-	case "closed", "tombstone":
-		// Preserve terminal status while clearing the exact NTM claim actor.
+	case "blocked", "deferred", "closed", "tombstone":
+		// Preserve tracker holds and terminal states while clearing the exact actor.
 	default:
 		if err := tx.Commit(); err != nil {
 			return releaseBeadClaimResult{}, fmt.Errorf("commit unsupported-status Beads claim release: %w", err)

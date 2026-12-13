@@ -1302,6 +1302,9 @@ func (w *WatchLoop) Run(ctx context.Context) error {
 	}
 	if w.opts != nil {
 		detectorCfg.ProjectDir = w.opts.ProjectDir
+		if !w.opts.DryRun {
+			detectorCfg.IdleHoldReason = watchIdleHoldReason
+		}
 	}
 	w.detector = completion.NewWithConfig(w.session, w.store, detectorCfg)
 	if err := w.detector.InitializationError(); err != nil {
@@ -1529,6 +1532,38 @@ func (w *WatchLoop) reportAssignmentMaintenance(err error) {
 	} else {
 		w.logf("Assignment reservation maintenance recovered")
 	}
+}
+
+func watchIdleHoldReason(ctx context.Context, project string, current *assignment.Assignment) (string, error) {
+	details, err := readBeadAssignmentDetailsForMutation(ctx, project, current.BeadID)
+	if err != nil {
+		return "", err
+	}
+	if details.ID != current.BeadID || strings.TrimSpace(current.ClaimActor) == "" ||
+		(strings.TrimSpace(details.Assignee) != "" && details.Assignee != current.ClaimActor) {
+		return "", nil
+	}
+	switch assign.NormalizeBeadStatus(details.Status) {
+	case "blocked", "deferred", "tombstone":
+		return "tracker work item is " + assign.NormalizeBeadStatus(details.Status), nil
+	case "open", "in_progress":
+		// A newly added dependency, deferral or operator hold need not
+		// change the status. Closure and handoff have separate protocols.
+	default:
+		return "", nil
+	}
+	if len(details.BlockedBy) != 0 {
+		return "tracker work item has unresolved dependencies", nil
+	}
+	if details.DeferUntil != nil && details.DeferUntil.After(time.Now()) {
+		return "tracker work item is deferred", nil
+	}
+	for _, label := range details.Labels {
+		if bv.IsOperatorGatedLabelForProject(project, label) {
+			return "tracker work item requires operator action", nil
+		}
+	}
+	return "", nil
 }
 
 func (w *WatchLoop) scanReadyWork(ctx context.Context) error {

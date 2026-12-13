@@ -28,6 +28,8 @@ type DetectionMethod string
 const (
 	// MethodBeadClosed indicates the bead was detected as closed in br
 	MethodBeadClosed DetectionMethod = "bead_closed"
+	// MethodTrackerHold means a delivered assignment is now gated while its pane is idle.
+	MethodTrackerHold DetectionMethod = "tracker_hold"
 	// MethodPatternMatch indicates completion phrase was found in output
 	MethodPatternMatch DetectionMethod = "pattern_match"
 	// MethodIdle indicates no activity for threshold duration
@@ -76,6 +78,9 @@ type DetectionConfig struct {
 	GracefulDegrading       bool          // Fall back to lesser methods (default true)
 	CaptureLines            int           // Lines to capture for pattern matching (default 50)
 	consumerTokenFactory    func() (string, error)
+	// IdleHoldReason lets assign --watch recheck tracker eligibility for
+	// delivered work. A failed read never establishes a hold.
+	IdleHoldReason func(context.Context, string, *assignment.Assignment) (string, error)
 }
 
 // DefaultConfig returns sensible default configuration
@@ -694,6 +699,12 @@ func (d *CompletionDetector) checkAssignment(ctx context.Context, a *assignment.
 		}
 	}
 
+	if event := d.checkIdleHold(ctx, a, startTime, paneObservation); event != nil {
+		event.PaneID = pane.ID
+		event.PaneTarget = pane.Ref().Physical()
+		return event, nil
+	}
+
 	// 4. Failure wording is diagnostic, not proof that the current turn has
 	// stopped. Prompts and old tool output routinely contain phrases such as
 	// "blocked by" and "failed to" while the agent is still working. Only a
@@ -770,6 +781,35 @@ func (d *CompletionDetector) checkAssignment(ctx context.Context, a *assignment.
 	}
 
 	return nil, nil
+}
+
+// A tracker gate by itself cannot prove that an agent stopped working.
+// Only the canonical idle observation permits early retirement. Use the
+// ordinary failed-event path so the durable ledger still checks the exact
+// generation and reconciles its leases and claim before freeing the pane.
+func (d *CompletionDetector) checkIdleHold(ctx context.Context, a *assignment.Assignment, start time.Time, observation statuspkg.PaneObservation) *CompletionEvent {
+	if d.Config.IdleHoldReason == nil || !filepath.IsAbs(d.Config.ProjectDir) ||
+		!assignmentEligibleForCompletionScan(a) || a.DispatchState != assignment.DispatchSent ||
+		strings.TrimSpace(a.ClaimActor) == "" || !observation.SafeToDispatch() {
+		return nil
+	}
+	observed := observation.Current.ObservedAt
+	deadline := observed.Add(statuspkg.DispatchObservationMaxAge)
+	now := time.Now()
+	if observed.After(now) || !now.Before(deadline) {
+		return nil
+	}
+	checkCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	reason, err := d.Config.IdleHoldReason(checkCtx, d.Config.ProjectDir, a)
+	if err != nil || reason == "" || checkCtx.Err() != nil || !time.Now().Before(deadline) {
+		return nil
+	}
+	return &CompletionEvent{
+		Pane: a.Pane, AgentType: a.AgentType, BeadID: a.BeadID,
+		Method: MethodTrackerHold, Timestamp: time.Now(), Duration: time.Since(start),
+		IsFailed: true, FailReason: reason,
+	}
 }
 
 func assignmentObservationShowsWorking(a *assignment.Assignment, observation statuspkg.PaneObservation) bool {
