@@ -226,6 +226,34 @@ func directAssignmentActor(session, paneID string) string {
 	return fmt.Sprintf("%s-pane-%s", session, strings.TrimPrefix(strings.TrimSpace(paneID), "%"))
 }
 
+// hasUnsentDirectPrompt diagnoses a refused send, without authorizing a
+// replacement. Use the coordinator's refreshed row and require the tracker
+// to confirm the previous generation's actor before suggesting a clear.
+func hasUnsentDirectPrompt(ctx context.Context, projectDir string, req assignment.AtomicRequest, row *assignment.Assignment) bool {
+	if row == nil || row.BeadID != req.BeadID || row.IdempotencyKey == "" || row.IdempotencyKey == req.IdempotencyKey ||
+		row.Status != assignment.StatusClaimed || row.ClaimState != assignment.ClaimClaimed ||
+		row.ClearState != assignment.ClearStateNone || assignmentHasPendingTerminalReconciliation(row) ||
+		row.DispatchState != assignment.DispatchPending || row.DispatchAttempts == 0 ||
+		row.DispatchedAt != nil || row.DispatchReceiptID != "" || row.PromptSent != "" ||
+		row.OccupancyKey != req.Target || row.DispatchTarget != req.Target ||
+		row.ClaimActor != assignment.StableClaimActor(req.Actor, row.IdempotencyKey) ||
+		row.ReservationRequired != req.RequireReservation {
+		return false
+	}
+
+	// Compare before enrichment so a flag-only change cannot be mistaken for
+	// a new prompt on a CASS- or memory-enriched assignment.
+	original := row.BaseIntentSHA256
+	if original == "" {
+		original = row.IntentSHA256
+	}
+	if original == "" || assignment.PromptSHA256(req.Prompt) == original {
+		return false
+	}
+	details, err := readBeadAssignmentDetailsForMutation(ctx, projectDir, req.BeadID)
+	return err == nil && details.ID == req.BeadID && details.Status == "in_progress" && details.Assignee == row.ClaimActor
+}
+
 // runDirectPaneAssignment handles the --pane flag for direct bead-to-pane assignment.
 func runDirectPaneAssignment(ctx context.Context, opts *AssignCommandOptions) error {
 	if ctx == nil {
@@ -539,6 +567,7 @@ func runDirectPaneAssignment(ctx context.Context, opts *AssignCommandOptions) er
 	}
 	atomicCoordinator := newCLIAtomicAssignmentCoordinator(store, projectDir, reservationMgr, opts.Force || opts.Relax)
 	assignmentCtx, cancel := context.WithTimeout(ctx, resolveAssignTimeout(opts.Timeout))
+	defer cancel()
 	atomicResult, assignErr := atomicCoordinator.Execute(assignmentCtx, request)
 	if occupant := atomicResult.Assignment; errors.Is(assignErr, assignment.ErrTargetOccupied) && occupant != nil && occupant.DispatchState == assignment.DispatchSending {
 		// Execute has released the target lock. Clear only the exact closed
@@ -552,7 +581,6 @@ func runDirectPaneAssignment(ctx context.Context, opts *AssignCommandOptions) er
 			atomicResult, assignErr = atomicCoordinator.Execute(assignmentCtx, request)
 		}
 	}
-	cancel()
 	if err := ctx.Err(); err != nil {
 		cancelErr := fmt.Errorf("direct assignment canceled while assigning %s: %w", beadID, err)
 		if IsJSONOutput() {
@@ -626,6 +654,11 @@ func runDirectPaneAssignment(ctx context.Context, opts *AssignCommandOptions) er
 			code = "BEAD_INELIGIBLE"
 		case errors.Is(assignErr, assignment.ErrClaimConflict):
 			code = "CLAIM_CONFLICT"
+			if hasUnsentDirectPrompt(assignmentCtx, projectDir, request, atomicResult.Assignment) {
+				code = "UNSENT_ASSIGNMENT"
+				assignErr = fmt.Errorf("a previous prompt for %s on pane %s was not sent and its claim is still active. Retry the original command or, after confirming it is still pending, run ntm assign %s --clear %s --repo %s before changing the prompt",
+					beadID, targetPane.ID, tmux.ShellQuote(opts.Session), tmux.ShellQuote(beadID), tmux.ShellQuote(projectDir))
+			}
 		case errors.Is(assignErr, assignment.ErrPaneIdentityMigrationRequired):
 			code = "PANE_IDENTITY_MIGRATION_REQUIRED"
 		case errors.Is(assignErr, assignment.ErrTargetOccupied):

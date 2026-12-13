@@ -1624,6 +1624,75 @@ func TestDirectPaneAssignReservationReplay(t *testing.T) {
 	}
 }
 
+// A refused direct assignment stays retryable. Changing its prompt must
+// explain how to start over without dispatching or releasing it (ntm#435).
+func TestDirectPaneAssignChangedUnsentPrompt(t *testing.T) {
+	f := newUndeliveredAssignFixture(t, func(call int32) bool { return call > 1 })
+	jsonOutput = true
+	const beadID = "ntm-435-unsent"
+	opts := &AssignCommandOptions{
+		Session: f.session, ProjectDir: f.projectDir, BeadIDs: []string{beadID}, PaneSelector: f.pane.ID,
+		Prompt: "Alpha", IgnoreDeps: true, Quiet: true, Timeout: 10 * time.Second, NoCASS: true, policyProject: f.projectDir,
+	}
+	run := func(code string) AssignEnvelope[DirectAssignData] {
+		t.Helper()
+		output, err := captureStdout(t, func() error { return runDirectPaneAssignment(t.Context(), opts) })
+		var envelope AssignEnvelope[DirectAssignData]
+		if decodeErr := json.Unmarshal([]byte(output), &envelope); decodeErr != nil {
+			t.Fatalf("decode assignment: %v\n%s", decodeErr, output)
+		}
+		if !errors.Is(err, errJSONFailure) || envelope.Success || envelope.Error == nil || envelope.Error.Code != code {
+			t.Fatalf("got %s (err %v), want %s", output, err, code)
+		}
+		return envelope
+	}
+
+	run("SEND_ERROR")
+	run("SEND_ERROR")
+	pending := assignContextLedgerRow(t, f.session, beadID)
+	opts.Prompt = "Beta"
+	conflict := run("UNSENT_ASSIGNMENT")
+	wantClear := fmt.Sprintf("ntm assign '%s' --clear '%s' --repo '%s'", f.session, beadID, f.projectDir)
+	if !strings.Contains(conflict.Error.Message, wantClear) || strings.Contains(conflict.Error.Message, "another actor") ||
+		conflict.Data == nil || conflict.Data.Receipt != nil || conflict.Data.Assignment == nil ||
+		conflict.Data.Assignment.PromptSent || conflict.Data.Assignment.Prompt != "" {
+		t.Fatalf("unexpected recovery guidance or delivery evidence: %+v data=%+v", conflict.Error, conflict.Data)
+	}
+	jsonOutput = false
+	if err := runDirectPaneAssignment(t.Context(), opts); err == nil || err.Error() != conflict.Error.Message {
+		t.Fatalf("plain error = %v, want %q", err, conflict.Error.Message)
+	}
+	jsonOutput = true
+	row := assignContextLedgerRow(t, f.session, beadID)
+	if row.IdempotencyKey != pending.IdempotencyKey || row.PendingPrompt != "Alpha" || row.DispatchAttempts != 2 ||
+		row.DispatchState != assignment.DispatchPending || row.ClaimActor != pending.ClaimActor {
+		t.Fatalf("changed prompt disturbed the original assignment: %+v", row)
+	}
+	f.mu.Lock()
+	owner, claims, releases := f.owners[beadID], len(f.claimed), len(f.released)
+	f.owners[beadID] = "OtherWorker"
+	f.mu.Unlock()
+	if owner != pending.ClaimActor || claims != 1 || releases != 0 {
+		t.Fatalf("owner=%q claims=%d releases=%d, want one unchanged claim", owner, claims, releases)
+	}
+	if foreign := run("CLAIM_CONFLICT"); strings.Contains(foreign.Error.Message, "--clear") {
+		t.Fatalf("suggested clearing a competing claim: %+v", foreign.Error)
+	}
+	f.mu.Lock()
+	owner = f.owners[beadID]
+	f.owners[beadID] = pending.ClaimActor
+	f.mu.Unlock()
+	if owner != "OtherWorker" {
+		t.Fatalf("competing claim replaced by %q", owner)
+	}
+	cmd := &cobra.Command{}
+	cmd.SetContext(t.Context())
+	if output, err := captureStdout(t, func() error { return runClearSpecificBeads(cmd, f.session, beadID) }); err != nil {
+		t.Fatalf("explicit clear: %v\n%s", err, output)
+	}
+	f.assertReleased(t, beadID)
+}
+
 // TestResolvePromptContextOptionsMirrorsSendPrecedence pins the flag/config
 // precedence the assignment surfaces share with --robot-send, and that every
 // assignment command registers the flags.
