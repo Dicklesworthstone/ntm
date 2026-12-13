@@ -1869,6 +1869,21 @@ func relatedIncidentIDsForCoordination(incidents []state.Incident, row state.Run
 	return related
 }
 
+// An incomplete inbox can establish a backlog but cannot establish its
+// absence. Keep the health explanation and the problem list in agreement.
+func inspectMailBacklog(row state.RuntimeCoordination, threshold int) (kind, summary string) {
+	if row.UnreadCount >= threshold {
+		if row.UnreadLowerBound {
+			return "mail_backlog", fmt.Sprintf("Unread mail backlog is at least %d messages", row.UnreadCount)
+		}
+		return "mail_backlog", fmt.Sprintf("Unread mail backlog is %d messages", row.UnreadCount)
+	}
+	if inspectCoordinationMailFromRuntime(row).BacklogUnverified(threshold) {
+		return "mail_backlog_unverified", fmt.Sprintf("Inbox scan incomplete. At least %d messages are unread and a backlog of %d or more is possible", row.UnreadCount, threshold)
+	}
+	return "", ""
+}
+
 func inspectCoordinationProblems(row state.RuntimeCoordination, handoff *state.RuntimeHandoff, incidentIDs []string, mailBacklogThreshold int) []adapters.CoordinationProblem {
 	problems := make([]adapters.CoordinationProblem, 0)
 	agentName := strings.TrimSpace(row.AgentName)
@@ -1888,11 +1903,11 @@ func inspectCoordinationProblems(row state.RuntimeCoordination, handoff *state.R
 			Agents:   []string{agentName},
 		})
 	}
-	if row.UnreadCount >= mailBacklogThreshold {
+	if kind, summary := inspectMailBacklog(row, mailBacklogThreshold); kind != "" {
 		problems = append(problems, adapters.CoordinationProblem{
-			Kind:     "mail_backlog",
+			Kind:     kind,
 			Severity: "warning",
-			Summary:  fmt.Sprintf("Unread mail backlog is %d messages", row.UnreadCount),
+			Summary:  summary,
 			Agents:   []string{agentName},
 		})
 	}
@@ -1921,6 +1936,7 @@ func inspectCoordinationProblems(row state.RuntimeCoordination, handoff *state.R
 }
 
 func inspectCoordinationHealth(row state.RuntimeCoordination, handoff *state.RuntimeHandoff, incidentIDs []string, mailBacklogThreshold int) InspectHealth {
+	_, backlog := inspectMailBacklog(row, mailBacklogThreshold)
 	switch {
 	case !row.IsFresh():
 		return InspectHealth{
@@ -1942,10 +1958,10 @@ func inspectCoordinationHealth(row state.RuntimeCoordination, handoff *state.Run
 			Status: "warning",
 			Reason: fmt.Sprintf("%d acknowledgement(s) are still pending", row.PendingAckCount),
 		}
-	case row.UnreadCount >= mailBacklogThreshold:
+	case backlog != "":
 		return InspectHealth{
 			Status: "warning",
-			Reason: fmt.Sprintf("Unread mail backlog is %d messages", row.UnreadCount),
+			Reason: backlog,
 		}
 	case handoff != nil && strings.TrimSpace(handoff.SessionName) == strings.TrimSpace(row.SessionName) && len(decodeStringList(handoff.Blockers)) > 0:
 		return InspectHealth{

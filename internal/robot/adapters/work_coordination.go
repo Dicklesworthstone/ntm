@@ -55,6 +55,12 @@ func MailBacklogThreshold(cfg *config.Config) int {
 	return cfg.Alerts.MailBacklogThreshold
 }
 
+// BacklogUnverified reports whether an incomplete inbox could still meet
+// the configured threshold. Use the resolved MailBacklogThreshold value.
+func (s AgentMailStats) BacklogUnverified(threshold int) bool {
+	return s.UnreadLowerBound && s.Unread < threshold && threshold != mailBacklogDisabled
+}
+
 // WorkSection normalizes beads and bv state into one stable projection shape.
 type WorkSection struct {
 	Ready      []WorkItem   `json:"ready"`
@@ -806,7 +812,7 @@ func NormalizeCoordination(inputs CoordinationInputs) *CoordinationSection {
 		// A lower bound below the threshold cannot rule a backlog out, so
 		// the sweep cannot prove an earlier backlog cleared.
 		for agent, stats := range section.Mail.ByAgent {
-			if stats.UnreadLowerBound && stats.Unread < mailBacklogThreshold && mailBacklogThreshold != mailBacklogDisabled {
+			if stats.BacklogUnverified(mailBacklogThreshold) {
 				backlogUnknown = append(backlogUnknown, agent)
 			}
 		}

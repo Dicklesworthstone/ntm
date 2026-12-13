@@ -2116,6 +2116,47 @@ func TestGetInspectWorkUsesVerifiedProjectAndExactBead(t *testing.T) {
 	}
 }
 
+func TestInspectCoordinationIncompleteInbox(t *testing.T) {
+	t.Parallel()
+	cfg := config.Default()
+	cfg.Alerts.MailBacklogThreshold = 0
+	disabled := adapters.MailBacklogThreshold(cfg)
+	for _, tc := range []struct {
+		name      string
+		lower     bool
+		threshold int
+		status    string
+		kind      string
+	}{
+		{"exact below", false, 6, "healthy", ""},
+		{"lower bound below", true, 6, "warning", "mail_backlog_unverified"},
+		{"lower bound at threshold", true, 5, "warning", "mail_backlog"},
+		{"exact above", false, 4, "warning", "mail_backlog"},
+		{"disabled", true, disabled, "healthy", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now()
+			row := state.RuntimeCoordination{
+				AgentName: "BlueLake", UnreadCount: 5, UnreadLowerBound: tc.lower,
+				CollectedAt: now, StaleAfter: now.Add(time.Hour),
+			}
+			detail := inspectCoordinationDetailFromRuntime(&row, nil, nil, tc.threshold)
+			if detail.Health.Status != tc.status || detail.Mail.UnreadLowerBound != tc.lower {
+				t.Fatalf("health=%+v mail=%+v", detail.Health, detail.Mail)
+			}
+			if tc.kind == "" {
+				if len(detail.Problems) != 0 {
+					t.Fatalf("unexpected problems: %+v", detail.Problems)
+				}
+				return
+			}
+			if len(detail.Problems) != 1 || detail.Problems[0].Kind != tc.kind || detail.Problems[0].Summary != detail.Health.Reason {
+				t.Fatalf("health=%+v problems=%+v", detail.Health, detail.Problems)
+			}
+		})
+	}
+}
+
 func TestGetInspectCoordinationUsesProjectionStore(t *testing.T) {
 	t.Parallel()
 	tmpDir := t.TempDir()
