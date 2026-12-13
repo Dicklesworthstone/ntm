@@ -272,7 +272,11 @@ For Claude Code, Codex, and Antigravity, a live job count keeps
 `background_job_count` totals the jobs listed by the CLI. For example,
 Claude's `1 shell, 2 monitors · ↓ to manage` reports three jobs.
 `waiting_on_own_job: true` identifies a pane with jobs and no foreground
-work indicator. The activity classifier reports `WAITING_ON_JOB` for a quiet
+work indicator. For Claude Code with an empty, visible prompt and no queued
+input, `recommendation: "WAITING_ON_JOB"` distinguishes that state from
+a live turn. The `is_working` flag includes background work so automated
+restarts stay blocked. A prompt containing a draft retains
+`DO_NOT_INTERRUPT`. The activity classifier reports `WAITING_ON_JOB` for a quiet
 turn with outstanding jobs. Idle and completion waits stay pending while
 jobs run, and assignment skips the pane, including with `--watch` or
 `--relax`. Once the job evidence clears, normal idle detection resumes.

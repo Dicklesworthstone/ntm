@@ -421,6 +421,19 @@ func TestDecideRestart(t *testing.T) {
 		wantReasonContains string
 		wantWarning        bool
 	}{
+		{
+			name:               "quiet foreground with background jobs",
+			status:             PaneWorkStatus{IsWorking: true, WaitingOnOwnJob: true, Recommendation: "WAITING_ON_JOB"},
+			wantReasonContains: "background jobs",
+		},
+		{
+			name:               "explicit force with background jobs",
+			status:             PaneWorkStatus{IsWorking: true, WaitingOnOwnJob: true, Recommendation: "WAITING_ON_JOB"},
+			force:              true,
+			wantRestart:        true,
+			wantReasonContains: "background jobs",
+			wantWarning:        true,
+		},
 		// Working agent scenarios
 		{
 			name: "working agent without force - skip",

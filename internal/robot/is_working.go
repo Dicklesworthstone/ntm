@@ -539,6 +539,15 @@ func GetIsWorking(ctx context.Context, opts IsWorkingOptions) (*IsWorkingOutput,
 		}
 		parsedStatus := status
 		applyCanonicalWorkSafety(&status, paneObservation, liveBusy)
+		// Claude accepts input while its own shells run. Distinguish that
+		// prompt from a live turn without clearing the occupancy used by
+		// restart, completion and unattended dispatch (#432).
+		if state.Type.Canonical() == agent.AgentTypeClaudeCode && status.WaitingOnOwnJob &&
+			composer.MarkerVisible && !composer.HoldsText && !composer.QueuedMessages &&
+			status.Recommendation == string(agent.RecommendDoNotInterrupt) {
+			status.Recommendation = string(StateWaitingOnJob)
+			status.RecommendationReason = "Claude Code is at an empty prompt with background work still running"
+		}
 		status.IndicatorBasis = workIndicatorBasis(state, liveBusy, parsedStatus, status, paneObservation)
 		applyInteractiveGateOverride(&status, state.Type, content, paneObservation.Metadata.Width)
 		applyProviderErrorOverride(&status, state.Type, content)

@@ -259,21 +259,31 @@ esac
 		{
 			name: "Claude permissions footer counts shells and monitors", agentType: "cc", height: 20,
 			capture:  "✻ Churned for 6s\n───────\n❯\n───────\n⏵⏵ bypass permissions on · 1 shell, 2 monitors · ↓ to manage",
-			wantJobs: 3, wantJobWait: true, wantWorking: true, wantObservation: "working", wantRecommend: string(agent.RecommendDoNotInterrupt), wantBasis: "background_job_footer",
+			wantJobs: 3, wantJobWait: true, wantWorking: true, wantObservation: "working", wantRecommend: string(StateWaitingOnJob), wantBasis: "background_job_footer",
 		},
 		{
 			name: "Claude mixed jobs in completion suffix", agentType: "cc", height: 20,
 			capture:  "✻ Worked for 5s · done 9:44 AM · 1 shell, 1 monitor still running\n────\n❯",
-			wantJobs: 2, wantJobWait: true, wantWorking: true, wantObservation: "working", wantRecommend: string(agent.RecommendDoNotInterrupt), wantBasis: "background_job_footer",
+			wantJobs: 2, wantJobWait: true, wantWorking: true, wantObservation: "working", wantRecommend: string(StateWaitingOnJob), wantBasis: "background_job_footer",
 		},
 		{
 			name: "Claude background tasks in completion suffix", agentType: "cc", height: 20,
 			capture:  "✻ Worked for 5s · done 9:44 AM · 2 background tasks still running\n❯",
-			wantJobs: 2, wantJobWait: true, wantWorking: true, wantObservation: "working", wantRecommend: string(agent.RecommendDoNotInterrupt), wantBasis: "background_job_footer",
+			wantJobs: 2, wantJobWait: true, wantWorking: true, wantObservation: "working", wantRecommend: string(StateWaitingOnJob), wantBasis: "background_job_footer",
 		},
 		{
 			name: "Claude wrapped mixed completion suffix", agentType: "cc", height: 20,
 			capture:  "✻ Worked for 5s · done 9:44 AM\n· 1 shell, 1 monitor still running\n❯",
+			wantJobs: 2, wantJobWait: true, wantWorking: true, wantObservation: "working", wantRecommend: string(StateWaitingOnJob), wantBasis: "background_job_footer",
+		},
+		{
+			name: "Claude prompt with background shells", agentType: "cc", height: 20,
+			capture:  "❯\n  ⏵⏵ bypass permissions on · 2 shells · ↓ to manage",
+			wantJobs: 2, wantJobWait: true, wantWorking: true, wantObservation: "working", wantRecommend: string(StateWaitingOnJob), wantBasis: "background_job_footer",
+		},
+		{
+			name: "Claude draft with background shells", agentType: "cc", height: 20,
+			capture:  "❯ my unsent prompt\n  ⏵⏵ bypass permissions on · 2 shells · ↓ to manage",
 			wantJobs: 2, wantJobWait: true, wantWorking: true, wantObservation: "working", wantRecommend: string(agent.RecommendDoNotInterrupt), wantBasis: "background_job_footer",
 		},
 		{

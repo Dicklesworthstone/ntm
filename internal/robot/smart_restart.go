@@ -728,6 +728,13 @@ func decideRestart(status *PaneWorkStatus, force bool) (bool, string, string) {
 	rec := status.Recommendation
 	var warning string
 
+	if rec == string(StateWaitingOnJob) {
+		if force {
+			return true, "FORCED restart while waiting on background jobs", "Running background jobs may be lost!"
+		}
+		return false, "Agent is waiting on background jobs", ""
+	}
+
 	// CRITICAL: Never restart working agents unless forced
 	if status.IsWorking && !force {
 		return false, "Agent is actively working", ""
