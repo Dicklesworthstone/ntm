@@ -2025,6 +2025,9 @@ func TestAttentionFeed_StoreWriteFailureRetriesWithoutPoisoningDurableCursors(t 
 	if _, err := feed.PublishObservation(t.Context(), observation, diff); !errors.Is(err, ErrAttentionPersistencePending) || diffCalls != 0 {
 		t.Fatalf("source baseline advanced ahead of pending events: calls=%d err=%v", diffCalls, err)
 	}
+	if matched, err := feed.refreshObservation(t.Context(), observation); matched || !errors.Is(err, ErrAttentionPersistencePending) {
+		t.Fatalf("unchanged source refresh overtook pending events: matched=%t err=%v", matched, err)
+	}
 	if stats := feed.Stats(); stats.PendingWrites != 2 {
 		t.Fatalf("strict rejection also enqueued its event: %+v", stats)
 	}
@@ -2350,6 +2353,11 @@ func TestAttentionFeed_StopFlushesPendingAndRejectsNewWrites(t *testing.T) {
 	}); !errors.Is(err, ErrAttentionFeedStopped) || called {
 		t.Fatalf("stopped feed accepted a source baseline: called=%t err=%v", called, err)
 	}
+	if matched, err := feed.refreshObservation(t.Context(), &state.AttentionObservation{
+		Scope: "after-stop", Revision: "one", ObservedAt: time.Now().UTC(),
+	}); matched || !errors.Is(err, ErrAttentionFeedStopped) {
+		t.Fatalf("stopped feed accepted a source refresh: matched=%t err=%v", matched, err)
+	}
 	rows, err = outside.GetAttentionEventsSince(0, 10)
 	if err != nil || len(rows) != 1 || rows[0].Cursor != cursor {
 		t.Fatalf("append after stop changed durable history: rows=%+v err=%v", rows, err)
@@ -2617,6 +2625,11 @@ func TestAttentionFeed_ReplayRejectsConflictingEphemeralTail(t *testing.T) {
 	if events, head, err := feed.replayRecentMatching(10, EventsOptions{}); !errors.Is(err, ErrAttentionDurabilityLost) || len(events) != 0 || head != 0 {
 		t.Fatalf("recent replay merged conflicting cursor spaces: %+v head=%d err=%v", events, head, err)
 	}
+	if matched, err := feed.refreshObservation(t.Context(), &state.AttentionObservation{
+		Scope: "diverged", Revision: "one", ObservedAt: time.Now().UTC(),
+	}); matched || !errors.Is(err, ErrAttentionDurabilityLost) {
+		t.Fatalf("source refresh ignored conflicting cursor spaces: matched=%t err=%v", matched, err)
+	}
 }
 
 func TestAttentionFeed_ReplayRecentDoesNotFallBackOnReadFailure(t *testing.T) {
@@ -2879,6 +2892,92 @@ func newTestAttentionStore(t *testing.T) *state.Store {
 	store := openFastRobotMemoryStore(t)
 	t.Cleanup(func() { _ = store.Close() })
 	return store
+}
+
+func TestAttentionObservationRefreshPreservesBaselineAndFence(t *testing.T) {
+	t.Parallel()
+	for _, durable := range []bool{false, true} {
+		t.Run(fmt.Sprintf("durable=%t", durable), func(t *testing.T) {
+			t.Parallel()
+			var options []AttentionFeedOption
+			if durable {
+				options = append(options, WithAttentionStore(newTestAttentionStore(t)))
+			}
+			feed := NewAttentionFeed(AttentionFeedConfig{JournalSize: 100, RetentionPeriod: time.Hour}, options...)
+			t.Cleanup(feed.Stop)
+			at := time.Now().UTC()
+			observation := state.AttentionObservation{
+				Scope: "tracker:/project", ProjectDir: "/project", SourcePath: "/project/.beads/issues.jsonl",
+				Revision: "current", ObservedAt: at, Payload: []byte("original baseline"),
+			}
+			if matched, err := feed.refreshObservation(t.Context(), &observation); err != nil || matched {
+				t.Fatalf("missing baseline matched: matched=%t err=%v", matched, err)
+			}
+			if _, err := feed.PublishObservation(t.Context(), &observation, func(previous []byte) ([]state.StoredAttentionEvent, error) {
+				if previous != nil {
+					t.Fatalf("refresh created a baseline: %q", previous)
+				}
+				return nil, nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			for _, field := range []string{"scope", "project", "path", "revision"} {
+				mismatch := observation
+				mismatch.ObservedAt = at.Add(time.Hour)
+				mismatch.Payload = nil
+				switch field {
+				case "scope":
+					mismatch.Scope = "other"
+				case "project":
+					mismatch.ProjectDir = "/other"
+				case "path":
+					mismatch.SourcePath = "/other/.beads/issues.jsonl"
+				case "revision":
+					mismatch.Revision = "other"
+				}
+				if matched, err := feed.refreshObservation(t.Context(), &mismatch); err != nil || matched {
+					t.Fatalf("mismatched %s refreshed baseline: matched=%t err=%v", field, matched, err)
+				}
+			}
+			refresh := observation
+			refresh.Payload = nil // Fast refreshes never supply a replacement payload.
+			for _, delay := range []time.Duration{3 * time.Second, time.Second} {
+				refresh.ObservedAt = at.Add(delay)
+				if matched, err := feed.refreshObservation(t.Context(), &refresh); err != nil || !matched {
+					t.Fatalf("unchanged source was not refreshed: matched=%t err=%v", matched, err)
+				}
+			}
+			older := observation
+			older.Revision, older.Payload, older.ObservedAt = "stale", []byte("stale baseline"), at.Add(2*time.Second)
+			if _, err := feed.PublishObservation(t.Context(), &older, func([]byte) ([]state.StoredAttentionEvent, error) {
+				t.Fatal("unchanged refresh allowed an older reverse delta")
+				return nil, nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			canceled, cancel := context.WithCancel(t.Context())
+			cancel()
+			refresh.ObservedAt = at.Add(time.Hour)
+			if matched, err := feed.refreshObservation(canceled, &refresh); matched || !errors.Is(err, context.Canceled) {
+				t.Fatalf("canceled refresh advanced baseline: matched=%t err=%v", matched, err)
+			}
+			changed := observation
+			changed.Revision, changed.Payload, changed.ObservedAt = "next", []byte("next baseline"), at.Add(4*time.Second)
+			called := false
+			if _, err := feed.PublishObservation(t.Context(), &changed, func(previous []byte) ([]state.StoredAttentionEvent, error) {
+				called = true
+				if string(previous) != "original baseline" {
+					t.Fatalf("refresh replaced baseline payload: %q", previous)
+				}
+				return nil, nil
+			}); err != nil || !called {
+				t.Fatalf("refresh consumed a later change: called=%t err=%v", called, err)
+			}
+			if events, _, err := feed.Replay(0, 100); err != nil || len(events) != 0 {
+				t.Fatalf("quiet refreshes emitted events: %+v err=%v", events, err)
+			}
+		})
+	}
 }
 
 func normalizedAttentionFixture(at time.Time, bead string, pending int) *adapters.AggregatedSignals {

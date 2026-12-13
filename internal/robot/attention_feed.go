@@ -903,6 +903,67 @@ func (f *AttentionFeed) recordCooldownResultLocked(key string, ts time.Time, app
 	f.recentDedup[key] = entry
 }
 
+// observationWriteErrorLocked keeps unchanged refreshes subject to the same
+// persistence and ordering gates as new observations. appendMu must be held.
+func (f *AttentionFeed) observationWriteErrorLocked(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if f.stopped.Load() {
+		return ErrAttentionFeedStopped
+	}
+	if f.store != nil && f.ephemeralFromCursor.Load() != 0 {
+		return ErrAttentionDurabilityLost
+	}
+	if f.store != nil && len(f.pendingWrites) != 0 {
+		return ErrAttentionPersistencePending
+	}
+	return nil
+}
+
+// refreshObservation advances the collection fence only if this exact source
+// revision already has a baseline. It neither loads nor replaces the payload.
+// A miss requires a complete observation; a match must still advance the fence
+// so a slower, older collection cannot subsequently publish a reverse delta.
+func (f *AttentionFeed) refreshObservation(ctx context.Context, observation *state.AttentionObservation) (bool, error) {
+	if ctx == nil || observation == nil || observation.Scope == "" || observation.Revision == "" || observation.ObservedAt.IsZero() {
+		return false, fmt.Errorf("invalid attention observation")
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	f.appendMu.Lock()
+	defer f.appendMu.Unlock()
+	if err := f.observationWriteErrorLocked(ctx); err != nil {
+		return false, err
+	}
+	if f.store != nil {
+		type observationRefresher interface {
+			RefreshAttentionObservation(context.Context, *state.AttentionObservation) (bool, error)
+		}
+		store, ok := f.store.(observationRefresher)
+		if !ok {
+			return false, nil
+		}
+		matched, err := store.RefreshAttentionObservation(ctx, observation)
+		if err != nil {
+			f.recordPersistenceErrorLocked(err)
+		} else {
+			f.lastPersistenceError = ""
+		}
+		return matched, err
+	}
+	previous, exists := f.observations[observation.Scope]
+	if !exists || previous.ProjectDir != observation.ProjectDir || previous.SourcePath != observation.SourcePath || previous.Revision != observation.Revision {
+		return false, nil
+	}
+	if observation.ObservedAt.After(previous.ObservedAt) {
+		previous.ObservedAt = observation.ObservedAt
+		f.observations[observation.Scope] = previous
+	}
+	return true, nil
+}
+
 // PublishObservation publishes a source delta and its new baseline as one
 // durable operation. Keeping the feed lock across the commit and notification
 // prevents a concurrent local append from delivering a later cursor first.
@@ -914,17 +975,9 @@ func (f *AttentionFeed) PublishObservation(ctx context.Context, observation *sta
 		return nil, err
 	}
 	f.appendMu.Lock()
-	if f.stopped.Load() {
+	if err := f.observationWriteErrorLocked(ctx); err != nil {
 		f.appendMu.Unlock()
-		return nil, ErrAttentionFeedStopped
-	}
-	if f.store != nil && f.ephemeralFromCursor.Load() != 0 {
-		f.appendMu.Unlock()
-		return nil, ErrAttentionDurabilityLost
-	}
-	if f.store != nil && len(f.pendingWrites) != 0 {
-		f.appendMu.Unlock()
-		return nil, ErrAttentionPersistencePending
+		return nil, err
 	}
 	var stored []state.StoredAttentionEvent
 	var err error

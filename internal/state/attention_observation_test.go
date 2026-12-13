@@ -173,3 +173,188 @@ func TestAttentionObservationCancellationDoesNotConsumeChange(t *testing.T) {
 		t.Fatalf("retry events=%+v err=%v", events, err)
 	}
 }
+
+func TestRefreshAttentionObservationRequiresMatchingBaseline(t *testing.T) {
+	store := testStore(t)
+	at := time.Now().UTC()
+	observation := attentionObservationFixture("tracker", "before", at)
+	observation.Payload = nil
+	if matched, err := store.RefreshAttentionObservation(t.Context(), observation); err != nil || matched {
+		t.Fatalf("missing baseline refresh: matched=%t err=%v", matched, err)
+	}
+	if _, err := store.PublishAttentionObservation(t.Context(), attentionObservationFixture("tracker", "before", at), func(previous []byte) ([]StoredAttentionEvent, error) {
+		if previous != nil {
+			t.Fatalf("refresh created a baseline: %q", previous)
+		}
+		return nil, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*AttentionObservation)
+	}{
+		{"scope", func(o *AttentionObservation) { o.Scope = "other-tracker" }},
+		{"project", func(o *AttentionObservation) { o.ProjectDir = "/other-project" }},
+		{"source", func(o *AttentionObservation) { o.SourcePath = "/other/.beads/issues.jsonl" }},
+		{"revision", func(o *AttentionObservation) { o.Revision = "other-revision" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			candidate := attentionObservationFixture("tracker", "before", at.Add(3*time.Second))
+			candidate.Payload = nil
+			tc.change(candidate)
+			if matched, err := store.RefreshAttentionObservation(t.Context(), candidate); err != nil || matched {
+				t.Fatalf("different %s matched: matched=%t err=%v", tc.name, matched, err)
+			}
+		})
+	}
+	var count int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM attention_observations`).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("unmatched refresh created an observation: count=%d err=%v", count, err)
+	}
+	called := false
+	_, err := store.PublishAttentionObservation(t.Context(), attentionObservationFixture("tracker", "after", at.Add(time.Second)), func(previous []byte) ([]StoredAttentionEvent, error) {
+		called = true
+		if string(previous) != "before" {
+			t.Fatalf("unmatched refresh changed the baseline: %q", previous)
+		}
+		return []StoredAttentionEvent{attentionObservationEvent("bead.closed")}, nil
+	})
+	if err != nil || !called {
+		t.Fatalf("unmatched refresh fenced off a valid change: called=%t err=%v", called, err)
+	}
+}
+
+func TestRefreshAttentionObservationPreservesPayloadAndCollectionFence(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.db")
+	store, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	if err := store.Migrate(); err != nil {
+		t.Fatal(err)
+	}
+	other, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = other.Close() })
+	at := time.Now().UTC()
+	if _, err := store.PublishAttentionObservation(t.Context(), attentionObservationFixture("tracker", "before", at), func([]byte) ([]StoredAttentionEvent, error) {
+		return nil, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, offset := range []time.Duration{3 * time.Second, time.Second, 3 * time.Second} {
+		observation := attentionObservationFixture("tracker", "before", at.Add(offset))
+		observation.Payload = nil
+		if matched, err := other.RefreshAttentionObservation(t.Context(), observation); err != nil || !matched {
+			t.Fatalf("unchanged refresh at %s: matched=%t err=%v", offset, matched, err)
+		}
+	}
+	if _, err := store.PublishAttentionObservation(t.Context(), attentionObservationFixture("tracker", "stale", at.Add(2*time.Second)), func([]byte) ([]StoredAttentionEvent, error) {
+		t.Fatal("late older collection passed the refreshed fence")
+		return nil, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	committed, err := store.PublishAttentionObservation(t.Context(), attentionObservationFixture("tracker", "after", at.Add(4*time.Second)), func(previous []byte) ([]StoredAttentionEvent, error) {
+		if string(previous) != "before" {
+			t.Fatalf("refresh replaced the baseline payload: %q", previous)
+		}
+		return []StoredAttentionEvent{attentionObservationEvent("bead.closed")}, nil
+	})
+	if err != nil || len(committed) != 1 {
+		t.Fatalf("new collection after refresh: events=%+v err=%v", committed, err)
+	}
+	// A second process may have published since the caller captured its
+	// source. Refresh must compare the durable revision, not a local cache.
+	if matched, err := other.RefreshAttentionObservation(t.Context(), attentionObservationFixture("tracker", "before", at.Add(5*time.Second))); err != nil || matched {
+		t.Fatalf("superseded revision matched: matched=%t err=%v", matched, err)
+	}
+	events, err := store.GetAttentionEventsSince(0, 10)
+	if err != nil || len(events) != 1 {
+		t.Fatalf("refresh emitted or lost events: events=%+v err=%v", events, err)
+	}
+}
+
+func TestRefreshAttentionObservationFailureCanRetry(t *testing.T) {
+	for _, failure := range []string{"canceled", "write-failure"} {
+		t.Run(failure, func(t *testing.T) {
+			store := testStore(t)
+			at := time.Now().UTC()
+			if _, err := store.PublishAttentionObservation(t.Context(), attentionObservationFixture("tracker", "before", at), func([]byte) ([]StoredAttentionEvent, error) {
+				return nil, nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			ctx := t.Context()
+			if failure == "canceled" {
+				canceled, cancel := context.WithCancel(ctx)
+				cancel()
+				ctx = canceled
+			} else {
+				// Fail after the UPDATE has run to prove its fence change rolls
+				// back with the failed SQL statement.
+				if _, err := store.db.Exec(`CREATE TRIGGER reject_attention_refresh AFTER UPDATE OF observed_at_ns ON attention_observations
+					BEGIN SELECT RAISE(ABORT, 'injected fence failure'); END`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			observation := attentionObservationFixture("tracker", "before", at.Add(3*time.Second))
+			observation.Payload = nil
+			matched, err := store.RefreshAttentionObservation(ctx, observation)
+			if err == nil || matched {
+				t.Fatalf("failed refresh reported success: matched=%t err=%v", matched, err)
+			}
+			if failure == "canceled" && !errors.Is(err, context.Canceled) {
+				t.Fatalf("cancellation error = %v", err)
+			}
+			var observedAt int64
+			if err := store.db.QueryRow(`SELECT observed_at_ns FROM attention_observations WHERE scope = 'tracker'`).Scan(&observedAt); err != nil || observedAt != at.UnixNano() {
+				t.Fatalf("failed refresh changed the fence: observed_at=%d want=%d err=%v", observedAt, at.UnixNano(), err)
+			}
+			if failure == "write-failure" {
+				if _, err := store.db.Exec(`DROP TRIGGER reject_attention_refresh`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if matched, err := store.RefreshAttentionObservation(t.Context(), observation); err != nil || !matched {
+				t.Fatalf("refresh retry: matched=%t err=%v", matched, err)
+			}
+			if _, err := store.PublishAttentionObservation(t.Context(), attentionObservationFixture("tracker", "stale", at.Add(time.Second)), func([]byte) ([]StoredAttentionEvent, error) {
+				t.Fatal("successful retry did not establish the collection fence")
+				return nil, nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestRefreshAttentionObservationRejectsInvalidInput(t *testing.T) {
+	store := testStore(t)
+	for _, tc := range []struct {
+		name   string
+		change func(*AttentionObservation)
+	}{
+		{"scope", func(o *AttentionObservation) { o.Scope = " " }},
+		{"revision", func(o *AttentionObservation) { o.Revision = " " }},
+		{"collection-time", func(o *AttentionObservation) { o.ObservedAt = time.Time{} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			observation := attentionObservationFixture("tracker", "current", time.Now().UTC())
+			tc.change(observation)
+			if matched, err := store.RefreshAttentionObservation(t.Context(), observation); err == nil || matched {
+				t.Fatalf("invalid %s accepted: matched=%t err=%v", tc.name, matched, err)
+			}
+		})
+	}
+	if matched, err := store.RefreshAttentionObservation(nil, attentionObservationFixture("tracker", "current", time.Now().UTC())); err == nil || matched {
+		t.Fatalf("nil context accepted: matched=%t err=%v", matched, err)
+	}
+	if matched, err := store.RefreshAttentionObservation(t.Context(), nil); err == nil || matched {
+		t.Fatalf("nil observation accepted: matched=%t err=%v", matched, err)
+	}
+}

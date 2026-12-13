@@ -206,6 +206,21 @@ func RefreshTrackerAttention(ctx context.Context, feed *AttentionFeed, projectDi
 	if !identity.Bound() {
 		return nil // A project without a Beads export has no tracker to watch.
 	}
+	observation := &state.AttentionObservation{
+		Scope:      "tracker:" + identity.ProjectDir,
+		ProjectDir: identity.ProjectDir,
+		SourcePath: identity.JSONLPath,
+		Revision:   identity.JSONLSHA256,
+		ObservedAt: started,
+	}
+	// Capture has already verified the current bytes. An unchanged revision
+	// needs only a collection fence update, not Read's three additional reads,
+	// lifecycle decoding, or baseline serialization on every monitor tick.
+	if unchanged, err := feed.refreshObservation(ctx, observation); err != nil {
+		return fmt.Errorf("refresh tracker attention observation: %w", err)
+	} else if unchanged {
+		return nil
+	}
 	snapshot, err := worksource.Read(ctx, identity.ProjectDir, worksource.Policy{Expected: &identity, IncludeLifecycle: true})
 	if err != nil {
 		return fmt.Errorf("read tracker attention source: %w", err)
@@ -222,14 +237,8 @@ func RefreshTrackerAttention(ctx context.Context, feed *AttentionFeed, projectDi
 	if err != nil {
 		return fmt.Errorf("encode tracker attention baseline: %w", err)
 	}
-	_, err = feed.PublishObservation(ctx, &state.AttentionObservation{
-		Scope:      "tracker:" + identity.ProjectDir,
-		ProjectDir: identity.ProjectDir,
-		SourcePath: identity.JSONLPath,
-		Revision:   identity.JSONLSHA256,
-		ObservedAt: started,
-		Payload:    payload,
-	}, func(previous []byte) ([]state.StoredAttentionEvent, error) {
+	observation.Payload = payload
+	_, err = feed.PublishObservation(ctx, observation, func(previous []byte) ([]state.StoredAttentionEvent, error) {
 		if len(previous) == 0 {
 			return nil, nil
 		}

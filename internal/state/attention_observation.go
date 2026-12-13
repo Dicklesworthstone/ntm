@@ -26,6 +26,40 @@ type AttentionObservation struct {
 	Payload    []byte
 }
 
+// RefreshAttentionObservation advances the collection fence for an already
+// published source revision without loading or replacing its baseline payload.
+// The source comparison and fence update are atomic across stores/processes.
+// A false result requires collecting and publishing a complete observation.
+func (s *Store) RefreshAttentionObservation(ctx context.Context, observation *AttentionObservation) (bool, error) {
+	if ctx == nil || observation == nil {
+		return false, errors.New("attention observation requires a context and observation")
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if strings.TrimSpace(observation.Scope) == "" || strings.TrimSpace(observation.Revision) == "" || observation.ObservedAt.IsZero() {
+		return false, errors.New("attention observation requires scope, revision, and collection time")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	// An unchanged collection must fence off a late older one. MAX also
+	// preserves that fence when refreshes arrive out of collection order.
+	result, err := s.db.ExecContext(ctx, `
+		UPDATE attention_observations SET observed_at_ns = MAX(observed_at_ns, ?)
+		WHERE scope = ? AND project_dir = ? AND source_path = ? AND revision = ?`,
+		observation.ObservedAt.UnixNano(), observation.Scope, observation.ProjectDir,
+		observation.SourcePath, observation.Revision)
+	if err != nil {
+		return false, fmt.Errorf("refresh attention observation: %w", err)
+	}
+	matched, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("read attention observation refresh: %w", err)
+	}
+	return matched != 0, nil
+}
+
 // PublishAttentionObservation commits source deltas and their baseline
 // atomically. diff receives nil for the first observation or a changed source
 // identity, and decides whether that baseline warrants any events. It must be
