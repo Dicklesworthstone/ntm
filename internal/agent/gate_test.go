@@ -5,6 +5,45 @@ import (
 	"testing"
 )
 
+func TestAntigravityFeedbackSurveyRequiresLiveQuietFrame(t *testing.T) {
+	t.Parallel()
+	const question = "How's the CLI experience so far? Help us improve:"
+	const keys = "[1] Good  [2] Fine  [3] Bad  [0] Skip"
+	const survey = question + "\n" + keys
+	for _, tc := range []struct {
+		name, capture string
+		want          bool
+	}{
+		{"completed turn", "The tests passed.\n " + survey + "\n\n", true},
+		{"wrapped ANSI", " How’s the CLI experience\r\n so far? Help us improve:\r\n \x1b[32m[1] Good\x1b[0m  [2] Fine\r\n [3] Bad  [0] Skip", true},
+		{"only question", question, false},
+		{"only choices", keys, false},
+		{"wrong hotkey", strings.Replace(survey, "[0]", "[4]", 1), false},
+		{"missing option", strings.Replace(survey, "[2] Fine", "", 1), false},
+		{"quoted", "```text\n" + survey + "\n```", false},
+		{"new composer", survey + "\n>\n? for shortcuts", false},
+		{"new response", survey + "\nFinished", false},
+		{"foreground", survey + "\nesc to cancel", false},
+		{"background", survey + "\n? for shortcuts · 1 task(s) · /tasks", false},
+		{"task above menu", "? for shortcuts · 1 task(s) · /tasks\n" + survey, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, blocked := LiveDecisionModal(tc.capture, AgentTypeAntigravity, 28); blocked != tc.want {
+				t.Fatalf("survey blocked=%v, want %v", blocked, tc.want)
+			}
+			if _, blocked := LiveDecisionModal(tc.capture, AgentTypeGemini, 28); blocked {
+				t.Fatal("survey gated the wrong provider")
+			}
+			if tc.want {
+				state, err := NewParser().ParseWithHint(tc.capture, AgentTypeAntigravity)
+				if err != nil || state.IsWorking || state.IsIdle {
+					t.Fatalf("survey state=%+v err=%v", state, err)
+				}
+			}
+		})
+	}
+}
+
 // Reported live Claude Code 2.1.333 menu in GH#404.
 const claudeLSPRecommendationFixture = `Install this LSP plugin?
 1. Yes, install

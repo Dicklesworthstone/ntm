@@ -2238,7 +2238,8 @@ func stripANSICodes(text string) string {
 		if newlineIdx == -1 {
 			line = clean[start:]
 		} else {
-			line = clean[start : start+newlineIdx]
+			// CRLF ends a row. Only a CR inside the row overwrites it.
+			line = strings.TrimSuffix(clean[start:start+newlineIdx], "\r")
 		}
 
 		if lastCR := strings.LastIndex(line, "\r"); lastCR != -1 {

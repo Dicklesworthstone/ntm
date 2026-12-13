@@ -129,6 +129,7 @@ func TestTMUXDelivererTrustMenuRefusalIsPreActuationAndRetrySafe(t *testing.T) {
 		{"claude usage overlay", "❯\nStatus · Config · Usage\nCurrent session\n███░░░░░ 40% used\nResets in 2 hours\nEsc to cancel", tmux.AgentClaude, 120},
 		{"claude narrow lsp modal", "❯\nInstall\nthis\nLSP\nplugin?\n\n1.\nYes,\ninstall\n\n2.\nNot\nnow\n\n3.\nNever\nfor\nthis\nplugin\n\n4.\nDisable\nall\nLSP\nrecommendations\n\nEnter\nto\nconfirm\n·\nEsc\nto\ncancel", tmux.AgentClaude, 28},
 		{"antigravity", "Do you trust the contents of this project?\n> Yes, I trust this folder\n  No, exit\n↑/↓ Navigate · enter Confirm", tmux.AgentAntigravity, 120},
+		{"antigravity survey", "Done.\nHow's the CLI experience so far? Help us improve:\n[1] Good  [2] Fine  [3] Bad  [0] Skip", tmux.AgentAntigravity, 120},
 		{"grok hotkeys", "Grok Build may run or modify contents in this directory,\nposing security risks.\nYes, proceed  y\nNo, quit  n", tmux.AgentGrok, 120},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

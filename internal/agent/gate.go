@@ -99,6 +99,9 @@ func DetectInteractiveGate(content string, paneWidth int) (gate string, found bo
 	if ClaudeLSPRecommendation(content, paneWidth) != "" {
 		return "lsp recommendation", true
 	}
+	if AntigravityFeedbackSurvey(content, paneWidth) != "" {
+		return "Antigravity feedback survey", true
+	}
 	if ClaudeActivelyWorking(content, paneWidth) || CodexActivelyWorking(content, paneWidth) {
 		return "", false
 	}
@@ -122,15 +125,16 @@ func DetectInteractiveGate(content string, paneWidth int) (gate string, found bo
 }
 
 // LiveDecisionModal reports whether content ends on a live, structurally
-// verified interactive modal that owns keyboard input (workspace trust dialog,
-// or for Claude/unknown agents a Claude /usage overlay or LSP recommendation
-// modal — matching --robot-dialogs scoping so non-Claude panes never deadlock
-// on Claude-only modal heuristics).
+// verified interactive modal that owns keyboard input. Restrict provider
+// menus to their own CLI so quoted output cannot block a different harness.
 func LiveDecisionModal(content string, agentType AgentType, paneWidth int) (modal string, active bool) {
 	if strings.TrimSpace(content) == "" {
 		return "", false
 	}
 	canonical := agentType.Canonical()
+	if canonical == AgentTypeAntigravity && AntigravityFeedbackSurvey(content, paneWidth) != "" {
+		return "feedback survey", true
+	}
 	if canonical == AgentTypeClaudeCode || canonical == "" || canonical == AgentTypeUnknown {
 		if ClaudeUsageOverlay(content, paneWidth) != "" {
 			return "usage overlay", true
@@ -313,6 +317,24 @@ func claudeSettingsFooter(row string) bool {
 // claudeEscapeHint matches a standalone Escape footer row of any modal.
 func claudeEscapeHint(row string) bool {
 	return strings.EqualFold(row, "Esc to cancel") || strings.EqualFold(row, "Esc to close")
+}
+
+var antigravitySurveyFrame = regexp.MustCompile(`(?:^|\n)[ \t]*(How['’]s\s+the\s+CLI\s+experience\s+so\s+far\?\s+Help\s+us\s+improve:)\s+` +
+	`(\[1\]\s+Good\s+\[2\]\s+Fine\s+\[3\]\s+Bad\s+\[0\]\s+Skip)\s*$`)
+
+// AntigravityFeedbackSurvey returns the question and its displayed hotkeys
+// as two normalized rows. The same text appears during running commands
+// (#389): only the complete menu at the end of a quiet frame owns input.
+func AntigravityFeedbackSurvey(content string, paneWidth int) string {
+	tail := util.GetLastNLines(trimTrailingBlankLines(content), util.WidthAdaptiveTailLines(paneWidth, gateTailBaseLines))
+	if !strings.Contains(tail, "Skip") {
+		return ""
+	}
+	match := antigravitySurveyFrame.FindStringSubmatch(strings.ReplaceAll(stripANSICodes(tail), "\u00a0", " "))
+	if match == nil || AntigravityActivelyWorking(tail, paneWidth) || BackgroundJobCount(tail, AgentTypeAntigravity, paneWidth) > 0 {
+		return ""
+	}
+	return strings.Join(strings.Fields(match[1]), " ") + "\n" + strings.Join(strings.Fields(match[2]), " ")
 }
 
 var claudeLSPRecommendationFrame = regexp.MustCompile(`(?i)(?:^|\n)(install\s+this\s+lsp\s+plugin\?)\s+` +

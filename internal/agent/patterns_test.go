@@ -388,6 +388,11 @@ func TestStripANSICodes(t *testing.T) {
 			text: "\x1b[2J\x1b[HClear screen",
 			want: "Clear screen",
 		},
+		{
+			name: "CRLF keeps rows after in-place updates",
+			text: "old\r\x1b[32mnew\x1b[0m\r\nsecond\r\nthird\rlast",
+			want: "new\nsecond\nlast",
+		},
 	}
 
 	for _, tt := range tests {

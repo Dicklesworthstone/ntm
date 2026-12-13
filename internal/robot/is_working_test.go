@@ -307,6 +307,21 @@ esac
 			wantIdle: true, wantDispatch: true, wantObservation: "idle", wantRecommend: string(agent.RecommendSafeToRestart),
 		},
 		{
+			name: "Antigravity feedback survey owns input", agentType: "agy", height: 8,
+			capture:         agyIdle + "\nFinished the changes.\n" + antigravitySurveyFixture,
+			wantObservation: "unknown", wantRecommend: "MANUAL_INTERVENTION", wantBasis: "interactive_gate",
+		},
+		{
+			name: "Antigravity composer replaces feedback survey", agentType: "agy", height: 8,
+			capture:  antigravitySurveyFixture + "\n" + agyIdle,
+			wantIdle: true, wantDispatch: true, wantObservation: "idle", wantRecommend: string(agent.RecommendSafeToRestart),
+		},
+		{
+			name: "Antigravity background work with feedback survey", agentType: "agy", height: 8,
+			capture:  antigravitySurveyFixture + "\n" + agyModelFooter + " · 1 task(s) · /tasks",
+			wantJobs: 1, wantJobWait: true, wantWorking: true, wantObservation: "working", wantRecommend: string(agent.RecommendDoNotInterrupt), wantBasis: "background_job_footer",
+		},
+		{
 			name: "Antigravity task at prompt", agentType: "agy", height: 4,
 			capture:  agyIdle + "\n2 task(s) · /tasks",
 			wantJobs: 2, wantJobWait: true, wantWorking: true, wantObservation: "working", wantRecommend: string(agent.RecommendDoNotInterrupt), wantBasis: "background_job_footer",

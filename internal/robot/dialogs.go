@@ -28,6 +28,7 @@ const (
 	DialogRateLimitOptions   = "rate_limit_options"
 	DialogUsageOverlay       = "usage_overlay"
 	DialogLSPRecommendation  = "lsp_recommendation"
+	DialogFeedbackSurvey     = "feedback_survey"
 	DialogPasteLimbo         = "paste_limbo"
 	DialogDestructiveConfirm = "destructive_confirm"
 	DialogUnknown            = "unknown_dialog"
@@ -300,6 +301,23 @@ func classifyDialog(capture string, agentType string, paneWidth ...int) DialogSt
 			return state
 		}
 	}
+	if agentpkg.AgentType(agentType).Canonical() == agentpkg.AgentTypeAntigravity {
+		if frame := agentpkg.AntigravityFeedbackSurvey(capture, width); frame != "" {
+			question, row, _ := strings.Cut(frame, "\n")
+			state := DialogState{Class: DialogFeedbackSurvey, Evidence: question, InputMode: "hotkey"}
+			// The fourth displayed option uses [0]. Never translate display
+			// order into a numeric selection followed by Enter.
+			fields := strings.Fields(row)
+			for i := 0; i+1 < len(fields); i += 2 {
+				state.Options = append(state.Options, DialogOption{
+					Number: len(state.Options) + 1,
+					Key:    strings.Trim(fields[i], "[]"),
+					Label:  fields[i+1],
+				})
+			}
+			return state
+		}
+	}
 	if agentType == "claude" {
 		if panel := agentpkg.ClaudeUsageOverlay(capture, width); panel != "" {
 			return DialogState{Class: DialogUsageOverlay, Evidence: strings.TrimSpace(strings.SplitN(panel, "\n", 2)[0])}
@@ -463,7 +481,11 @@ func dialogOptionKeys(state DialogState, number int) ([]string, error) {
 	case "", "numbered":
 		return []string{fmt.Sprintf("%d", number), "Enter"}, nil
 	case "hotkey":
-		if len(option.Key) != 1 || !strings.ContainsAny(option.Key, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ") {
+		allowed := "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+		if state.Class == DialogFeedbackSurvey {
+			allowed = "1230"
+		}
+		if len(option.Key) != 1 || !strings.ContainsAny(option.Key, allowed) {
 			return nil, fmt.Errorf("option %d has no usable displayed hotkey", number)
 		}
 		for i, other := range state.Options {
@@ -497,6 +519,9 @@ func resolveDialogAnswer(state DialogState, choice string) ([]string, error) {
 	choice = strings.TrimSpace(strings.ToLower(choice))
 	if state.Class == DialogNone {
 		return nil, fmt.Errorf("no dialog detected on the pane")
+	}
+	if state.Class == DialogFeedbackSurvey && choice == "dismiss" {
+		choice = "decline" // Use the displayed Skip hotkey.
 	}
 	if m := optionChoicePattern.FindStringSubmatch(choice); m != nil {
 		num := 0
@@ -634,15 +659,14 @@ func AnswerDialog(ctx context.Context, opts AnswerDialogOptions) (*AnswerDialogO
 			case <-time.After(150 * time.Millisecond):
 			}
 		}
-		// The LSP recommendation may disappear when the agent resumes or another
-		// client answers it. Recheck before its choice and before Enter so a stale
-		// option cannot be submitted to the composer or a replacement dialog.
+		// Transient menus may disappear when the agent resumes or another
+		// client answers. Recheck before sending a choice or confirming it.
 		verifyCursor := output.Before.InputMode == "cursor" && key == "Enter"
 		verifyLSP := output.Before.Class == DialogLSPRecommendation && (i == 0 || key == "Enter")
-		if verifyCursor || verifyLSP {
+		if verifyCursor || verifyLSP || output.Before.Class == DialogFeedbackSurvey {
 			current, captureErr := tmux.CapturePaneVisibleContext(ctx, pane.ID)
 			if captureErr != nil {
-				output.RobotResponse = NewErrorResponse(captureErr, ErrCodeInternalError, "Could not verify the selected option; Enter was not sent")
+				output.RobotResponse = NewErrorResponse(captureErr, ErrCodeInternalError, "Could not verify the selected option; no further keys were sent")
 				return output, nil
 			}
 			output.After = classifyDialog(current, restartPaneAgentType(pane), pane.Width)

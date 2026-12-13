@@ -11,6 +11,34 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
 
+const antigravitySurveyFixture = " How's the CLI experience so far? Help us improve:\n [1] Good  [2] Fine  [3] Bad  [0] Skip"
+
+func TestAntigravitySurveyDialog(t *testing.T) {
+	t.Parallel()
+	state := classifyDialog("Completed the requested change.\n"+antigravitySurveyFixture, "antigravity")
+	if state.Class != "feedback_survey" || state.InputMode != "hotkey" || len(state.Options) != 4 || !strings.Contains(state.Evidence, "Help us improve") {
+		t.Fatalf("survey = %+v", state)
+	}
+	for i, label := range []string{"Good", "Fine", "Bad", "Skip"} {
+		if state.Options[i].Label != label || state.Options[i].Number != i+1 {
+			t.Fatalf("survey choice %d = %+v", i, state.Options[i])
+		}
+	}
+	for choice, key := range map[string]string{"option-1": "1", "option-2": "2", "option-3": "3", "option-4": "0", "decline": "0", "dismiss": "0"} {
+		if keys, err := resolveDialogAnswer(state, choice); err != nil || !reflect.DeepEqual(keys, []string{key}) {
+			t.Errorf("%s = %v, %v, want only %q", choice, keys, err, key)
+		}
+	}
+	if got := classifyDialog(antigravitySurveyFixture, "gemini"); got.Class != DialogNone {
+		t.Fatalf("survey matched another provider: %+v", got)
+	}
+	for _, suffix := range []string{"\n>\n? for shortcuts", "\nesc to cancel", "\n? for shortcuts · 1 task(s) · /tasks"} {
+		if got := classifyDialog(antigravitySurveyFixture+suffix, "agy"); got.Class != DialogNone {
+			t.Fatalf("survey above %q is not actionable: %+v", suffix, got)
+		}
+	}
+}
+
 // Reported live Claude Code 2.1.333 menu in GH#404.
 const claudeLSPRecommendationFixture = `Install this LSP plugin?
 1. Yes, install
