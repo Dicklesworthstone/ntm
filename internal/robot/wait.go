@@ -345,6 +345,15 @@ func GetWaitContext(ctx context.Context, opts WaitOptions) (*WaitResponse, int) 
 	sawTransition := make(map[string]bool)
 	initiallyInTarget := make(map[string]bool)
 	var attentionState attentionWaitState
+	if strings.TrimSpace(opts.Session) != "" && attentionWaitNeedsProjectScope(attentionConditions) {
+		attentionState.resolveProject = func() (string, error) {
+			panes, err := tmux.GetPanesContext(waitCtx, opts.Session)
+			if err != nil {
+				return "", err
+			}
+			return ResolveLiveSessionProjectContext(waitCtx, opts.Session, panes, PaneCurrentPathContext)
+		}
+	}
 
 	for {
 		if response := interruptionResponse(); response != nil {
@@ -1016,6 +1025,20 @@ func checkAttentionConditionsWithState(conditions []string, sinceCursor int64, s
 	return checkAttentionConditionsWithFeedAndState(GetAttentionFeed(), conditions, sinceCursor, session, profile, waitState)
 }
 
+// Only predicates that can consume project-wide events need live project
+// resolution when the durable runtime inventory has not observed the session.
+func attentionWaitNeedsProjectScope(conditions []string) bool {
+	for _, condition := range conditions {
+		switch strings.TrimSpace(condition) {
+		case WaitConditionAttention, WaitConditionActionRequired,
+			WaitConditionMailPending, WaitConditionMailAckRequired,
+			WaitConditionReservationConflict, WaitConditionFileConflict:
+			return true
+		}
+	}
+	return false
+}
+
 func checkAttentionConditionsWithFeedAndState(feed *AttentionFeed, conditions []string, sinceCursor int64, session, profile string, waitState *attentionWaitState) *AttentionConditionResult {
 	if waitState != nil && waitState.completed != nil {
 		// Preserve the original cursor handoff while a mixed wait is still
@@ -1036,6 +1059,21 @@ func checkAttentionConditionsWithFeedAndState(feed *AttentionFeed, conditions []
 	if err != nil {
 		result.ReplayError = err
 		return result
+	}
+	if scope.Session != "" && scope.ProjectDir == "" && waitState != nil && waitState.resolveProject != nil {
+		if waitState.verifiedProjectDir == "" {
+			project, err := waitState.resolveProject()
+			if err != nil {
+				result.ReplayError = fmt.Errorf("resolve attention project for session %q: %w", scope.Session, err)
+				return result
+			}
+			waitState.verifiedProjectDir = canonicalAttentionProject(project)
+			if waitState.verifiedProjectDir == "" {
+				result.ReplayError = fmt.Errorf("resolve attention project for session %q: %w", scope.Session, ErrSessionProjectNotFound)
+				return result
+			}
+		}
+		scope.ProjectDir = waitState.verifiedProjectDir
 	}
 
 	// A failed read consumes nothing. In particular, the oldest retained

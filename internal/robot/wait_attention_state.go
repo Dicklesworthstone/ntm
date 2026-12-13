@@ -13,6 +13,11 @@ import "strings"
 type attentionWaitState struct {
 	matches   map[string]singleAttentionConditionMatch
 	completed *AttentionConditionResult
+	// A cold or failed runtime projection must not hide project-wide events.
+	// The live wait supplies this resolver after validating its session; other
+	// readers retain their existing durable-store scope semantics.
+	resolveProject     func() (string, error)
+	verifiedProjectDir string
 }
 
 // observe consumes an already session/profile/visibility-filtered replay page.

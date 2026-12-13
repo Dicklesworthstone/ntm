@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Dicklesworthstone/ntm/internal/agentmail"
 	"github.com/Dicklesworthstone/ntm/internal/config"
 	"github.com/Dicklesworthstone/ntm/internal/robot/adapters"
 	"github.com/Dicklesworthstone/ntm/internal/state"
@@ -59,6 +60,204 @@ func TestGetWaitContextSurfacesTmuxLookupFailure(t *testing.T) {
 	}
 	if response.Success || response.ErrorCode != ErrCodeInternalError {
 		t.Fatalf("GetWaitContext() response = %+v, want INTERNAL_ERROR failure", response.RobotResponse)
+	}
+}
+
+func useColdStartWaitTmux(t *testing.T, project string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "tmux")
+	script := `#!/bin/sh
+case "$1" in
+has-session) exit 0 ;;
+list-panes)
+  if [ "$2" = "-s" ]; then
+    if [ "$NTM_WAIT_SCOPE_FAILURE" = "unavailable" ]; then
+      echo 'permission denied while listing panes' >&2
+      exit 1
+    fi
+    printf '%s\n' "$NTM_WAIT_SCOPE_PANES"
+  elif [ "$2" = "-t" ]; then
+    case "$3" in
+    %1) printf '%%1_NTM_SEP_%s\n' "$NTM_WAIT_SCOPE_PROJECT" ;;
+    %2) printf '%%2_NTM_SEP_%s\n' "$NTM_WAIT_SCOPE_OTHER_PROJECT" ;;
+    *) exit 2 ;;
+    esac
+  else
+    exit 2
+  fi
+  ;;
+*) echo 'unexpected tmux command' >&2; exit 2 ;;
+esac
+`
+	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("NTM_WAIT_SCOPE_PROJECT", project)
+	t.Setenv("NTM_WAIT_SCOPE_OTHER_PROJECT", "")
+	t.Setenv("NTM_WAIT_SCOPE_FAILURE", "")
+	t.Setenv("NTM_WAIT_SCOPE_PANES", coldStartWaitPane("%1", "1", false))
+	previous := tmux.DefaultClient
+	tmux.DefaultClient = tmux.NewClient("")
+	tmux.DefaultClient.Binary = path
+	t.Cleanup(func() { tmux.DefaultClient = previous })
+}
+
+func coldStartWaitPane(id, index string, dead bool) string {
+	deadFlag := "0"
+	if dead {
+		deadFlag = "1"
+	}
+	return strings.Join([]string{id, index, "cold-wait__cod_" + index, "codex", "120", "40", "0", "101", "0", "", "", "", deadFlag, "[]"}, tmux.FieldSeparator)
+}
+
+func TestGetWaitColdStartResolvesProjectScopedAttention(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
+	isolateSpawnIdentityStorage(t)
+	project, unrelated := tempDirCanonical(t), tempDirCanonical(t)
+	useColdStartWaitTmux(t, project)
+	for _, condition := range []string{
+		WaitConditionMailPending, WaitConditionMailAckRequired,
+		WaitConditionAttention, WaitConditionActionRequired,
+		WaitConditionReservationConflict, WaitConditionFileConflict,
+		WaitConditionMailPending + "," + WaitConditionMailAckRequired,
+	} {
+		t.Run(condition, func(t *testing.T) {
+			store := newTestAttentionStore(t)
+			if row, err := store.GetRuntimeSession("cold-wait"); err != nil || row != nil {
+				t.Fatalf("expected an unobserved runtime session: row=%+v err=%v", row, err)
+			}
+			feed := NewAttentionFeed(AttentionFeedConfig{JournalSize: 100, RetentionPeriod: time.Hour}, WithAttentionStore(store))
+			SetAttentionFeed(feed)
+			t.Cleanup(func() { SetAttentionFeed(nil) })
+			// Earlier events from another project must not satisfy this session's
+			// wait, including broad attention/action_required predicates.
+			for _, dir := range []string{unrelated, project} {
+				feed.PublishMailPending(dir, "GreenStone", "BlueLake", "New work", 1, "")
+				feed.PublishMailAckRequired(dir, "GreenStone", "BlueLake", "Please acknowledge", 2, "")
+				for _, kind := range []string{"reservation_conflict", "file_conflict"} {
+					event, ok := normalizedCoordinationProblemEvent(time.Now().UTC(), "", adapters.CoordinationProblem{
+						Kind: kind, Severity: "warning", Summary: kind + " needs attention",
+						Agents: []string{"BlueLake", "GreenStone"}, Paths: []string{"main.go"},
+					})
+					if !ok {
+						t.Fatalf("unsupported coordination problem fixture %q", kind)
+					}
+					event.Details["project_dir"] = dir
+					feed.Append(event)
+				}
+			}
+			response, code := GetWaitContext(t.Context(), WaitOptions{
+				Session: "cold-wait", Condition: condition, Timeout: 2 * time.Second,
+				PollInterval: time.Millisecond, SinceCursor: 0, SinceCursorSet: true,
+			})
+			if code != 0 || !response.Success || response.WakePayload == nil || response.WakePayload.TriggerEvent == nil {
+				t.Fatalf("cold-start wait did not wake: code=%d response=%+v", code, response)
+			}
+			trigger := response.WakePayload.TriggerEvent
+			if trigger.Session != "" || trigger.Details["project_dir"] != canonicalAttentionProject(project) {
+				t.Fatalf("wait accepted another project's event or required a session-tagged event: %+v", trigger)
+			}
+		})
+	}
+}
+
+func TestGetWaitProjectScopeFailurePreservesCursor(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
+	isolateSpawnIdentityStorage(t)
+	project, unrelated := tempDirCanonical(t), tempDirCanonical(t)
+	useColdStartWaitTmux(t, project)
+	// Saved metadata cannot stand in for live project authority when the
+	// current runtime inventory has never observed this session.
+	if err := agentmail.SaveSessionAgent("cold-wait", project, &agentmail.SessionAgentInfo{AgentName: "BlueLake", ProjectKey: project}); err != nil {
+		t.Fatal(err)
+	}
+	for _, failure := range []string{"unavailable", "ambiguous", "no_panes", "dead_panes"} {
+		t.Run(failure, func(t *testing.T) {
+			t.Setenv("NTM_WAIT_SCOPE_FAILURE", failure)
+			switch failure {
+			case "ambiguous":
+				t.Setenv("NTM_WAIT_SCOPE_OTHER_PROJECT", unrelated)
+				t.Setenv("NTM_WAIT_SCOPE_PANES", coldStartWaitPane("%1", "1", false)+"\n"+coldStartWaitPane("%2", "2", false))
+			case "no_panes":
+				t.Setenv("NTM_WAIT_SCOPE_PANES", "")
+			case "dead_panes":
+				t.Setenv("NTM_WAIT_SCOPE_PANES", coldStartWaitPane("%1", "1", true))
+			}
+			store := newTestAttentionStore(t)
+			feed := NewAttentionFeed(AttentionFeedConfig{JournalSize: 100, RetentionPeriod: time.Hour}, WithAttentionStore(store))
+			SetAttentionFeed(feed)
+			t.Cleanup(func() { SetAttentionFeed(nil) })
+			start := feed.PublishMailPending(unrelated, "GreenStone", "BlueLake", "Before wait", 1, "").Cursor
+			feed.PublishMailPending(unrelated, "GreenStone", "BlueLake", "Unrelated new work", 2, "")
+			wanted := feed.PublishMailPending(project, "GreenStone", "BlueLake", "Target new work", 3, "")
+			opts := WaitOptions{
+				Session: "cold-wait", Condition: WaitConditionMailPending, Timeout: 2 * time.Second,
+				PollInterval: time.Millisecond, SinceCursor: start, SinceCursorSet: true,
+			}
+			response, code := GetWaitContext(t.Context(), opts)
+			if code != 1 || response.Success || response.TimedOut || response.ErrorCode != ErrCodeInternalError ||
+				response.CursorInfo == nil || response.CursorInfo.ObservedCursor != start || response.CursorInfo.NextCursor != start {
+				t.Fatalf("unresolved project consumed mail: code=%d response=%+v", code, response)
+			}
+			// Repair the live observation without creating a runtime projection.
+			// Retrying the returned cursor must still deliver the original mail.
+			t.Setenv("NTM_WAIT_SCOPE_FAILURE", "")
+			t.Setenv("NTM_WAIT_SCOPE_PANES", coldStartWaitPane("%1", "1", false))
+			opts.SinceCursor = response.CursorInfo.NextCursor
+			retried, code := GetWaitContext(t.Context(), opts)
+			if code != 0 || !retried.Success || retried.WakePayload == nil || retried.WakePayload.TriggerEvent == nil || retried.WakePayload.TriggerEvent.Cursor != wanted.Cursor {
+				t.Fatalf("retry lost the pending mail or admitted another project: code=%d response=%+v", code, retried)
+			}
+		})
+	}
+}
+
+func TestGetWaitProjectScopePreservesExistingAndSessionOnlyWaits(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
+	isolateSpawnIdentityStorage(t)
+	project := tempDirCanonical(t)
+	useColdStartWaitTmux(t, project)
+	// Every case must succeed without inspecting the live project.
+	t.Setenv("NTM_WAIT_SCOPE_FAILURE", "unavailable")
+	for _, mode := range []string{"mapped_mail", "global_mail", WaitConditionContextHot, WaitConditionSessionChanged, WaitConditionPaneChanged} {
+		t.Run(mode, func(t *testing.T) {
+			store := newTestAttentionStore(t)
+			feed := NewAttentionFeed(AttentionFeedConfig{JournalSize: 100, RetentionPeriod: time.Hour}, WithAttentionStore(store))
+			SetAttentionFeed(feed)
+			t.Cleanup(func() { SetAttentionFeed(nil) })
+			session, condition := "cold-wait", mode
+			switch mode {
+			case "mapped_mail":
+				now := time.Now().UTC()
+				if err := store.UpsertRuntimeSession(&state.RuntimeSession{Name: session, ProjectPath: project, CollectedAt: now, StaleAfter: now.Add(time.Minute)}); err != nil {
+					t.Fatal(err)
+				}
+				condition = WaitConditionMailPending
+				feed.PublishMailPending(project, "GreenStone", "BlueLake", "New work", 1, "")
+			case "global_mail":
+				session, condition = "", WaitConditionMailPending
+				feed.PublishMailPending(project, "GreenStone", "BlueLake", "New work", 1, "")
+			case WaitConditionContextHot:
+				feed.Append(NewContextPressureAttentionEvent(session, tmux.Pane{ID: "%1", Index: 1}, 95, 75))
+			case WaitConditionSessionChanged:
+				feed.Append(AttentionEvent{Session: session, Type: EventTypeSessionCreated, Actionability: ActionabilityInteresting, Severity: SeverityInfo, Summary: "Session created"})
+			case WaitConditionPaneChanged:
+				feed.Append(AttentionEvent{Session: session, Type: EventTypePaneResized, Actionability: ActionabilityInteresting, Severity: SeverityInfo, Summary: "Pane resized"})
+			}
+			response, code := GetWaitContext(t.Context(), WaitOptions{
+				Session: session, Condition: condition, Timeout: time.Second,
+				PollInterval: time.Millisecond, SinceCursor: 0, SinceCursorSet: true,
+			})
+			if code != 0 || !response.Success {
+				t.Fatalf("existing scope or session-only wait required live project resolution: code=%d response=%+v", code, response)
+			}
+		})
 	}
 }
 
@@ -1160,6 +1359,10 @@ func TestGetWaitReadFailurePreservesUnreturnedWitnesses(t *testing.T) {
 	for _, mode := range []string{"explicit", "omitted", "start_from_now"} {
 		t.Run(mode, func(t *testing.T) {
 			store, outside := openAttentionReplayReadStores(t)
+			now := time.Now().UTC()
+			if err := store.UpsertRuntimeSession(&state.RuntimeSession{Name: "proj", ProjectPath: t.TempDir(), CollectedAt: now, StaleAfter: now.Add(time.Minute)}); err != nil {
+				t.Fatal(err)
+			}
 			start := appendAttentionReplayReadEvent(t, outside, attentionReplayReadEvent("before wait", ActionabilityBackground))
 			mail := AttentionEvent{
 				Session:       "proj",
