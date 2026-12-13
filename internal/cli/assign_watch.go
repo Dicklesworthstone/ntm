@@ -438,7 +438,7 @@ func newlyUnblockedCandidateWithGate(completedBeadID string, dependent bv.BeadDe
 		return nil, "live_details_mismatch", nil
 	}
 	if skip := classifyLiveAssignmentDetailsWithGate(details, nil, operatorGated); skip != nil {
-		return nil, skip.Reason, nil
+		return nil, skip.Reason, skip.BlockedByIDs
 	}
 	return &UnblockedBead{
 		ID: dependent.ID, Title: details.Title, Priority: details.Priority,

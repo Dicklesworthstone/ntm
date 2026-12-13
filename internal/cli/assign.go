@@ -1659,12 +1659,17 @@ func planLiveAssignments(ctx context.Context, projectDir string, agents []assign
 			if details == nil || details.ID != item.BeadID {
 				return liveAssignmentPlan{}, fmt.Errorf("tracker did not identify proposed assignment %s", item.BeadID)
 			}
-			if len(details.BlockedBy) > 0 {
-				plan.skipped = append(plan.skipped, SkippedItem{
-					BeadID:       item.BeadID,
-					Reason:       "blocked_by_dependency",
-					BlockedByIDs: append([]string(nil), details.BlockedBy...),
-				})
+			// The ranked snapshot may predate a hold, deferral, claim or
+			// newly added child. Use the same live gates as dispatch so a
+			// stale recommendation cannot occupy the pane for this scan.
+			skip := classifyLiveAssignmentDetailsForProject(projectDir, details, nil)
+			if skip == nil && strings.TrimSpace(details.Assignee) != "" {
+				skip = &SkippedItem{BeadID: item.BeadID, Reason: "already_assigned"}
+			}
+			if skip != nil {
+				// Keep the live tracker text out of the planning diagnostics.
+				skip.BeadTitle = ""
+				plan.skipped = append(plan.skipped, *skip)
 				refused[item.BeadID] = true
 			}
 			verified[item.BeadID] = true
