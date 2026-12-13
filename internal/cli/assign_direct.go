@@ -493,6 +493,12 @@ func runDirectPaneAssignment(ctx context.Context, opts *AssignCommandOptions) er
 		ReservationTTL:            time.Hour,
 	}
 	if sameIntent {
+		// Retry the original reservation inputs, just as we replay the saved
+		// prompt. Fresh discovery is skipped above, and a partial grant is not
+		// a replacement for the full requested scope.
+		request.RequireReservation = prior.ReservationRequired
+		request.AllowReservationDiscovery = prior.ReservationDiscovery
+		request.RequestedPaths = append([]string(nil), prior.ReservationInputPaths...)
 		request.Pane = prior.Pane
 		request.RecoveredIntentSHA256 = strings.TrimSpace(prior.IntentSHA256)
 		if request.RecoveredIntentSHA256 == "" {

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1384,7 +1385,7 @@ func TestExecuteAssignmentsEnhancedEnrichesPromptBeforeRecordingIntent(t *testin
 // `ntm assign --pane --with-cass`: the first attempt enriches and records the
 // prompt, but the dispatch-time re-observation refuses before any keystroke;
 // the same-intent re-run recovers that claim and delivers exactly the
-// recorded enriched prompt without querying cass again.
+// recorded enriched prompt and reservation inputs without querying cass again.
 func TestDirectPaneAssignWithCASSRecoveryReplaysRecordedPrompt(t *testing.T) {
 	snapshot := captureAssignGlobals()
 	defer snapshot.restore()
@@ -1396,13 +1397,36 @@ func TestDirectPaneAssignWithCASSRecoveryReplaysRecordedPrompt(t *testing.T) {
 	cassBin, cassLog := writeAssignContextStubCass(t)
 	cfg.CASS.BinaryPath = cassBin // [cass.context] stays disabled: --with-cass alone drives injection
 	jsonOutput = true
+	am := newPartialGrantAgentMail(t)
+	am.grantAll = true
+	t.Setenv("AGENT_MAIL_URL", am.server.URL+"/mcp/")
+	paths := []string{"internal/gateway/limit.go", "internal/gateway/limit_test.go"}
+	readDetails := getBeadAssignmentDetailsForAssignment
+	metadataChanged := false
+	getBeadAssignmentDetailsForAssignment = func(ctx context.Context, projectDir, beadID string) (*bv.BeadAssignmentDetails, error) {
+		details, err := readDetails(ctx, projectDir, beadID)
+		if details != nil {
+			details.Description += " Edit `internal/gateway/limit.go` and `internal/gateway/limit_test.go`."
+			if metadataChanged {
+				details.Title = "Later task metadata"
+				details.Description = "Edit `internal/gateway/unrelated.go`."
+			}
+		}
+		return details, err
+	}
+	claim := claimBeadForAssignmentWithPolicy
+	var claimCalls atomic.Int32
+	claimBeadForAssignmentWithPolicy = func(ctx context.Context, projectDir, beadID, actor string, labels []string) (bv.BeadClaimResult, error) {
+		claimCalls.Add(1)
+		return claim(ctx, projectDir, beadID, actor, labels)
+	}
 
 	const beadID = "ntm-ctx-direct"
 	run := func() (AssignEnvelope[DirectAssignData], error) {
 		t.Helper()
 		opts := &AssignCommandOptions{
 			Session: session, ProjectDir: projectDir, BeadIDs: []string{beadID}, PaneSelector: codexPane.ID,
-			Template: "impl", IgnoreDeps: true, Quiet: true, Timeout: 15 * time.Second, WithCASS: true,
+			Template: "impl", IgnoreDeps: true, Quiet: true, Timeout: 15 * time.Second, WithCASS: true, ReserveFiles: true,
 			policyProject: projectDir,
 		}
 		output, runErr := captureStdout(t, func() error { return runDirectPaneAssignment(t.Context(), opts) })
@@ -1428,7 +1452,12 @@ func TestDirectPaneAssignWithCASSRecoveryReplaysRecordedPrompt(t *testing.T) {
 		pending.BaseIntentSHA256 != assignment.PromptSHA256(expandPromptTemplate(beadID, assignContextTitle, "impl", "")) {
 		t.Fatalf("pending ledger row = %+v, want a claimed, undelivered, enriched intent", pending)
 	}
+	if !pending.ReservationRequired || !pending.ReservationDiscovery || !pending.ReservationCompleted ||
+		!slices.Equal(pending.ReservationInputPaths, paths) || len(pending.ReservationIDs) != 2 {
+		t.Fatalf("pending reservation = %+v, want both original input paths and grant handles", pending)
+	}
 
+	metadataChanged = true
 	second, err := run()
 	if err != nil || !second.Success || second.Data == nil || second.Data.Assignment == nil || !second.Data.Assignment.PromptSent {
 		t.Fatalf("recovery = %+v (err %v), want the recorded intent delivered", second, err)
@@ -1440,9 +1469,158 @@ func TestDirectPaneAssignWithCASSRecoveryReplaysRecordedPrompt(t *testing.T) {
 		t.Fatalf("recovery queried cass again: %q", calls)
 	}
 	waitForAssignContextPaneText(t, codexPane.ID, assignContextCASSMarker)
-	if row := assignContextLedgerRow(t, session, beadID); row.PromptSent != pending.PendingPrompt || row.DispatchState != assignment.DispatchSent ||
-		row.IdempotencyKey != pending.IdempotencyKey {
+	delivered := assignContextLedgerRow(t, session, beadID)
+	if delivered.PromptSent != pending.PendingPrompt || delivered.DispatchState != assignment.DispatchSent ||
+		delivered.IdempotencyKey != pending.IdempotencyKey || !slices.Equal(delivered.ReservationInputPaths, paths) ||
+		!slices.Equal(delivered.ReservationIDs, pending.ReservationIDs) {
+		t.Fatalf("recovered ledger row = %+v, want the recorded prompt and reservations under key %s", delivered, pending.IdempotencyKey)
+	}
+	third, err := run()
+	if err != nil || !third.Success || third.Data == nil || third.Data.Assignment == nil ||
+		third.Data.Receipt == nil || second.Data.Receipt == nil ||
+		third.Data.Receipt.Transport.DeliveryID != second.Data.Receipt.Transport.DeliveryID {
+		t.Fatalf("sent replay = %+v (err %v), want the original delivery receipt", third, err)
+	}
+	if row := assignContextLedgerRow(t, session, beadID); row.DispatchAttempts != delivered.DispatchAttempts ||
+		row.ReservationAttempts != delivered.ReservationAttempts || row.ClaimAttempts != delivered.ClaimAttempts ||
+		row.DispatchReceiptID != delivered.DispatchReceiptID || row.PromptSent != pending.PendingPrompt {
 		t.Fatalf("recovered ledger row = %+v, want the recorded prompt sent under key %s", row, pending.IdempotencyKey)
+	}
+	am.mu.Lock()
+	defer am.mu.Unlock()
+	if claimCalls.Load() != 1 || len(am.reservationRequests) != 1 || !slices.Equal(am.reservationRequests[0], paths) ||
+		len(am.active) != 2 || len(am.releasedIDs) != 0 {
+		t.Fatalf("recovery duplicated side effects: claims=%d reservation requests=%v active=%v released=%v",
+			claimCalls.Load(), am.reservationRequests, am.active, am.releasedIDs)
+	}
+}
+
+// TestDirectPaneAssignReservationReplay covers ntm#434 through the direct
+// assignment surface: a saved reservation must not turn an identical retry
+// into an idempotency conflict, including after a partial grant.
+func TestDirectPaneAssignReservationReplay(t *testing.T) {
+	for _, grantAll := range []bool{true, false} {
+		t.Run(fmt.Sprintf("full_grant=%t", grantAll), func(t *testing.T) {
+			var observations atomic.Int32
+			f := newUndeliveredAssignFixture(t, func(call int32) bool {
+				observations.Store(call)
+				return call > 1
+			})
+			am := newPartialGrantAgentMail(t)
+			am.grantAll = grantAll
+			t.Setenv("AGENT_MAIL_URL", am.server.URL+"/mcp/")
+			jsonOutput = true
+			const beadID = "ntm-434-replay"
+			paths := []string{"internal/gateway/limit.go", "internal/gateway/limit_test.go"}
+			opts := &AssignCommandOptions{
+				Session: f.session, ProjectDir: f.projectDir, BeadIDs: []string{beadID}, PaneSelector: f.pane.ID,
+				Template: "impl", IgnoreDeps: true, Quiet: true, Timeout: 10 * time.Second,
+				NoCASS: true, ReserveFiles: true, policyProject: f.projectDir,
+			}
+			run := func(wantCode, wantMessage string) AssignEnvelope[DirectAssignData] {
+				t.Helper()
+				output, runErr := captureStdout(t, func() error { return runDirectPaneAssignment(t.Context(), opts) })
+				var envelope AssignEnvelope[DirectAssignData]
+				if err := json.Unmarshal([]byte(output), &envelope); err != nil {
+					t.Fatalf("decode assignment JSON: %v\n%s", err, output)
+				}
+				if !errors.Is(runErr, errJSONFailure) || envelope.Success || envelope.Error == nil ||
+					envelope.Error.Code != wantCode || !strings.Contains(envelope.Error.Message, wantMessage) {
+					t.Fatalf("assignment = %+v (err %v), want %s containing %q", envelope, runErr, wantCode, wantMessage)
+				}
+				return envelope
+			}
+			wantCode, wantMessage, grants := "ASSIGN_ERROR", assignment.ErrReservationReleaseRequired.Error(), 1
+			if grantAll {
+				wantCode, wantMessage, grants = "SEND_ERROR", "pane became busy", 2
+			}
+			run(wantCode, wantMessage)
+			pending := assignContextLedgerRow(t, f.session, beadID)
+			if pending.Status != assignment.StatusClaimed || pending.DispatchState != assignment.DispatchPending ||
+				!pending.ReservationRequired || !pending.ReservationDiscovery ||
+				!slices.Equal(pending.ReservationInputPaths, paths) || !slices.Equal(pending.ReservationRequested, paths) ||
+				len(pending.ReservationIDs) != grants || pending.ReservationCompleted != grantAll {
+				t.Fatalf("first attempt lost claim or reservation inputs: %+v", pending)
+			}
+			am.mu.Lock()
+			readsBeforeRetry := am.reservationReads
+			// The partial-grant scenario's foreign conflict is now gone, but
+			// our own partial lease still requires explicit reconciliation.
+			am.grantAll = true
+			am.mu.Unlock()
+
+			retried := run(wantCode, wantMessage)
+			row := assignContextLedgerRow(t, f.session, beadID)
+			if row.IdempotencyKey != pending.IdempotencyKey || row.ClaimActor != pending.ClaimActor ||
+				!slices.Equal(row.ReservationInputPaths, paths) || !slices.Equal(row.ReservationIDs, pending.ReservationIDs) ||
+				row.ReservationAttempts != 1 || row.ClaimAttempts != 1 {
+				t.Fatalf("retry changed the original claim or reservation: %+v", row)
+			}
+			if retried.Data == nil || retried.Data.FileReservations == nil ||
+				!slices.Equal(retried.Data.FileReservations.Requested, paths) || len(retried.Data.FileReservations.Granted) != grants {
+				t.Fatalf("retry lost the original requested/granted scope: %+v", retried.Data)
+			}
+			am.mu.Lock()
+			readsAfterRetry, requestsAfterRetry, activeAfterRetry := am.reservationReads, len(am.reservationRequests), len(am.active)
+			am.mu.Unlock()
+			if requestsAfterRetry != 1 || activeAfterRetry != grants {
+				t.Fatalf("retry acquired duplicate leases: requests=%d active=%d", requestsAfterRetry, activeAfterRetry)
+			}
+			if grantAll {
+				if observations.Load() != 3 || row.DispatchAttempts != pending.DispatchAttempts+1 || readsAfterRetry <= readsBeforeRetry {
+					t.Fatalf("retry did not recheck the lease and readiness: observations=%d attempts=%d reads=%d->%d",
+						observations.Load(), row.DispatchAttempts, readsBeforeRetry, readsAfterRetry)
+				}
+				// External lease loss must reacquire the persisted input scope,
+				// even if the bead now mentions a completely different file.
+				readDetails := getBeadAssignmentDetailsForAssignment
+				getBeadAssignmentDetailsForAssignment = func(ctx context.Context, projectDir, id string) (*bv.BeadAssignmentDetails, error) {
+					details, err := readDetails(ctx, projectDir, id)
+					if details != nil {
+						details.Title = "Changed metadata"
+						details.Description = "Edit `internal/gateway/unrelated.go`."
+					}
+					return details, err
+				}
+				am.mu.Lock()
+				am.active = map[int]agentmail.FileReservation{}
+				am.mu.Unlock()
+				run(wantCode, wantMessage)
+				row = assignContextLedgerRow(t, f.session, beadID)
+				if row.ReservationAttempts != 2 || !slices.Equal(row.ReservationInputPaths, paths) ||
+					!slices.Equal(row.ReservedPaths, paths) || slices.Equal(row.ReservationIDs, pending.ReservationIDs) {
+					t.Fatalf("reacquisition changed the original reservation scope or reused missing handles: %+v", row)
+				}
+			} else if observations.Load() != 1 || row.DispatchAttempts != 0 || row.ReservationError == "" {
+				t.Fatalf("partial lease bypassed its dispatch barrier: observations=%d row=%+v", observations.Load(), row)
+			}
+
+			// A changed command remains a conflicting intent; restoration is
+			// valid only for the original idempotency key.
+			opts.ReserveFiles = false
+			run("CLAIM_CONFLICT", assignment.ErrClaimConflict.Error())
+			unchanged := assignContextLedgerRow(t, f.session, beadID)
+			if unchanged.IdempotencyKey != row.IdempotencyKey || unchanged.DispatchAttempts != row.DispatchAttempts ||
+				!unchanged.ReservationRequired || !slices.Equal(unchanged.ReservationIDs, row.ReservationIDs) {
+				t.Fatalf("changed reservation policy replaced the active intent: %+v", unchanged)
+			}
+			f.mu.Lock()
+			owner, claims, releases := f.owners[beadID], len(f.claimed), len(f.released)
+			f.mu.Unlock()
+			if owner != pending.ClaimActor || claims != 1 || releases != 0 {
+				t.Fatalf("retries changed tracker ownership: owner=%q claims=%d releases=%d", owner, claims, releases)
+			}
+			am.mu.Lock()
+			defer am.mu.Unlock()
+			if len(am.reservationRequests) != row.ReservationAttempts || len(am.releasedIDs) != 0 {
+				t.Fatalf("unexpected reservation effects: requests=%v released=%v", am.reservationRequests, am.releasedIDs)
+			}
+			for _, requested := range am.reservationRequests {
+				if !slices.Equal(requested, paths) {
+					t.Fatalf("reservation request = %v, want original paths %v", requested, paths)
+				}
+			}
+		})
 	}
 }
 
@@ -1905,14 +2083,16 @@ func TestRollbackUndeliveredAssignmentKeepsOutcomeUnknownSends(t *testing.T) {
 // the first requested path (or all paths when grantAll is set), reports any
 // remaining paths as held by another agent, and records releases.
 type partialGrantAgentMail struct {
-	server             *httptest.Server
-	mu                 sync.Mutex
-	grantAll           bool
-	projectKey         string
-	lastReleaseProject string
-	nextID             int
-	active             map[int]agentmail.FileReservation
-	releasedIDs        []int
+	server              *httptest.Server
+	mu                  sync.Mutex
+	grantAll            bool
+	projectKey          string
+	lastReleaseProject  string
+	nextID              int
+	active              map[int]agentmail.FileReservation
+	releasedIDs         []int
+	reservationRequests [][]string
+	reservationReads    int
 }
 
 func newPartialGrantAgentMail(t *testing.T) *partialGrantAgentMail {
@@ -1953,10 +2133,12 @@ func (am *partialGrantAgentMail) serve(w http.ResponseWriter, r *http.Request) {
 			agentName, _ := args["agent_name"].(string)
 			reason, _ := args["reason"].(string)
 			paths, _ := args["paths"].([]any)
+			requested := make([]string, 0, len(paths))
 			granted := []agentmail.FileReservation{}
 			conflicts := []agentmail.ReservationConflict{}
 			for i, raw := range paths {
 				path, _ := raw.(string)
+				requested = append(requested, path)
 				if !am.grantAll && i > 0 {
 					conflicts = append(conflicts, agentmail.ReservationConflict{Path: path, Holders: []string{"OtherAgent"}})
 					continue
@@ -1970,6 +2152,7 @@ func (am *partialGrantAgentMail) serve(w http.ResponseWriter, r *http.Request) {
 				am.active[grant.ID] = grant
 				granted = append(granted, grant)
 			}
+			am.reservationRequests = append(am.reservationRequests, requested)
 			result = agentmail.ReservationResult{Granted: granted, Conflicts: conflicts}
 		case "release_file_reservations":
 			am.lastReleaseProject, _ = args["project_key"].(string)
@@ -2002,6 +2185,7 @@ func (am *partialGrantAgentMail) serve(w http.ResponseWriter, r *http.Request) {
 		case strings.HasPrefix(uri, "resource://project/"):
 			data = agentmail.Project{ID: 1, Slug: "project", HumanKey: am.projectKey}
 		case strings.HasPrefix(uri, "resource://file_reservations/"):
+			am.reservationReads++
 			rows := []agentmail.FileReservation{}
 			for _, row := range am.active {
 				rows = append(rows, row)
