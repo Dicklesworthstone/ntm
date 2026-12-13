@@ -601,6 +601,100 @@ func acquireLightRealBRSlot() func() {
 	return func() { <-lightRealBRTestSem }
 }
 
+func TestReadAssignmentLineage(t *testing.T) {
+	t.Parallel()
+	shows := map[string]string{
+		"child":  `{"id":"child","status":"open","dependencies":[{"id":"parent","dependency_type":"parent-child"},{"id":"done","status":"closed","dependency_type":"blocks"}]}`,
+		"parent": `{"id":"parent","status":"blocked","dependencies":[{"id":"root","dependency_type":"parent-child"},{"id":"gate","status":"open","dependency_type":"blocks"}]}`,
+		"root":   `{"id":"root","status":"open","dependencies":[{"id":"parent","dependency_type":"parent-child"},{"id":"gate","status":"open","dependency_type":"waits-for"},{"id":"a","status":"open","dependency_type":"conditional-blocks"}]}`,
+	}
+	seen := map[string]int{}
+	got, err := readAssignmentLineage("child", func(id string) (string, error) {
+		seen[id]++
+		if seen[id] > 1 {
+			t.Fatalf("revisited %q", id)
+		}
+		return shows[id], nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ID != "child" || !reflect.DeepEqual(got.BlockedBy, []string{"a", "gate", "parent"}) ||
+		!reflect.DeepEqual(got.BlockingDependencies, []BeadDependencyState{{ID: "done", Status: "closed"}}) {
+		t.Fatalf("wrong lineage or direct dependency state: %+v", got)
+	}
+	shows["parent"] = shows["root"]
+	if _, err := readAssignmentLineage("child", func(id string) (string, error) { return shows[id], nil }); err == nil {
+		t.Fatal("accepted mismatched parent response")
+	}
+}
+
+func TestClaimBlockersTraverseParentGraph(t *testing.T) {
+	t.Parallel()
+	db, err := sql.Open(sqliteutil.DriverName, sqliteutil.FileDSN(filepath.Join(t.TempDir(), "graph.db")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	tx, err := db.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	for _, stmt := range []string{
+		`CREATE TABLE issues(id TEXT PRIMARY KEY, status TEXT, is_template INTEGER)`,
+		`CREATE TABLE dependencies(issue_id TEXT, depends_on_id TEXT, type TEXT)`,
+		`INSERT INTO issues VALUES ('child','open',0), ('p','blocked',0), ('root','open',0),
+			('gate','open',0), ('done','closed',0), ('template','open',1)`,
+		`INSERT INTO dependencies VALUES ('child','p','parent-child'), ('p','root','parent-child'),
+			('root','p','parent-child'), ('p','gate','conditional-blocks'), ('root','gate','blocks'),
+			('root','missing','waits-for'), ('root','done','blocks'), ('root','template','blocks')`,
+	} {
+		if _, err := tx.ExecContext(t.Context(), stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := loadUnresolvedAssignmentBlockers(t.Context(), tx, "child")
+	if err != nil || !reflect.DeepEqual(got, []string{"gate", "missing", "p"}) {
+		t.Fatalf("ancestor blockers = %v, err = %v", got, err)
+	}
+	if _, err := tx.ExecContext(t.Context(), `UPDATE issues SET status = 'open' WHERE id = 'p'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(t.Context(), `INSERT INTO issues VALUES ('missing','tombstone',0)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(t.Context(), `UPDATE issues SET status = 'closed' WHERE id = 'gate'`); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := loadUnresolvedAssignmentBlockers(t.Context(), tx, "child"); err != nil || len(got) != 0 {
+		t.Fatalf("cleared graph blockers = %v, err = %v", got, err)
+	}
+}
+
+func TestClaimAndLiveDetailsInheritParentBlocker(t *testing.T) {
+	t.Parallel()
+	requireRealBR(t)
+	defer acquireLightRealBRSlot()()
+	dir, ids := seedRealBRDirWithOpenBeads(t, 2)
+	child, parent := ids[0], ids[1]
+	root := createRealBRBeadWithArgs(t, dir, "root", "--no-auto-import", "--no-auto-flush")
+	gate := createRealBRBeadWithArgs(t, dir, "gate", "--no-auto-import", "--no-auto-flush")
+	for _, edge := range [][3]string{{child, parent, "parent-child"}, {parent, root, "parent-child"}, {root, gate, "blocks"}} {
+		runRealBR(t, dir, "dep", "add", edge[0], edge[1], "--type", edge[2], "--no-auto-import", "--no-auto-flush", "--json")
+	}
+	details, err := GetBeadAssignmentDetailsContext(t.Context(), dir, child)
+	if err != nil || !reflect.DeepEqual(details.BlockedBy, []string{gate}) {
+		t.Fatalf("live details = %+v, err = %v", details, err)
+	}
+	_, changed, err := claimBeadForAssignmentTransaction(t.Context(), realBRDatabasePath(t, dir), child, "AtomicActor", OperatorGatedLabels())
+	var refusal *AssignmentEligibilityError
+	if changed || !errors.As(err, &refusal) || !reflect.DeepEqual(refusal.UnresolvedBlockers, []string{gate}) {
+		t.Fatalf("claim changed = %v, err = %v", changed, err)
+	}
+	assertRealBRStatusAndAssignee(t, dir, child, "open", "")
+}
+
 func TestClaimBeadForAssignmentTransactionRejectsDirectStartBlockers(t *testing.T) {
 	t.Parallel()
 	requireRealBR(t)

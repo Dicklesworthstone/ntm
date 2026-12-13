@@ -402,6 +402,32 @@ func fmtIssueDependency(kind, status string) string {
 	return string(data) + "\n" + string(other)
 }
 
+func TestFilterInheritsAncestorBlockers(t *testing.T) {
+	rows, err := decodeIssues(t.Context(), []byte(`
+{"id":"task","status":"open","dependencies":[{"depends_on_id":"parent","type":"parent-child"},{"depends_on_id":"other","type":"parent-child"}]}
+{"id":"parent","status":"open","dependencies":[{"depends_on_id":"root","type":"parent-child"}]}
+{"id":"other","status":"blocked","dependencies":[{"depends_on_id":"root","type":"parent-child"}]}
+{"id":"root","status":"open","dependencies":[{"depends_on_id":"parent","type":"parent-child"},{"depends_on_id":"gate","type":"waits-for"},{"depends_on_id":"closed","type":"blocks"}]}
+{"id":"gate","status":"open"}
+{"id":"closed","status":"closed"}`), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Snapshot{issues: rows}
+	got := s.Filter([]string{"task", "gate"}, EligibilityPolicy{})
+	if !reflect.DeepEqual(got.EligibleIDs, []string{"gate"}) || len(got.Excluded) != 1 ||
+		!reflect.DeepEqual(got.Excluded[0].BlockedBy, []string{"gate", "other"}) {
+		t.Fatalf("inherited blocks: %+v", got)
+	}
+	other := rows["other"]
+	other.Status = "open"
+	rows["other"] = other
+	rows["gate"] = issue{ID: "gate", Status: "tombstone"}
+	if got := s.Filter([]string{"task"}, EligibilityPolicy{}); !reflect.DeepEqual(got.EligibleIDs, []string{"task"}) {
+		t.Fatalf("cleared ancestry: %+v", got)
+	}
+}
+
 func TestMetadataDependenciesDoNotBlockAndExpiredDeferralIsReady(t *testing.T) {
 	rows, err := decodeIssues(context.Background(), []byte(`{"id":"task","status":" OPEN ","defer_until":"2000-01-01T00:00:00Z","dependencies":[{"depends_on_id":"parent","type":"parent-child"},{"depends_on_id":"related","type":"related"}]}`), false)
 	if err != nil {

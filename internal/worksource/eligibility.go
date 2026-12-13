@@ -157,15 +157,33 @@ func (s *Snapshot) Filter(candidates []string, policy EligibilityPolicy) Eligibi
 	return result
 }
 
+// A parent-child edge isn't a prerequisite itself. Walk towards the
+// ancestors to inherit their unresolved prerequisites and explicit blocks.
+// Visit each node once, including in diamonds and malformed cycles.
 func (s *Snapshot) unresolvedBlockers(row issue) []string {
 	var ids []string
-	for _, dep := range row.Dependencies {
-		switch normalized(dep.Type) {
-		case "blocks", "conditional-blocks", "waits-for", "":
+	seen := map[string]bool{row.ID: true}
+	pending := []issue{row}
+	for len(pending) > 0 {
+		current := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		for _, dep := range current.Dependencies {
 			id := strings.TrimSpace(dep.ID)
-			blocker, exists := s.issues[id]
-			if !exists || (blocker.Status != "closed" && blocker.Status != "tombstone") {
-				ids = append(ids, id)
+			target, exists := s.issues[id]
+			switch normalized(dep.Type) {
+			case "parent-child":
+				if !exists || seen[id] {
+					continue
+				}
+				seen[id] = true
+				if target.Status == "blocked" {
+					ids = append(ids, id)
+				}
+				pending = append(pending, target)
+			case "blocks", "conditional-blocks", "waits-for", "":
+				if !exists || (target.Status != "closed" && target.Status != "tombstone") {
+					ids = append(ids, id)
+				}
 			}
 		}
 	}

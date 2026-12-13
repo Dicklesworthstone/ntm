@@ -20,6 +20,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -2436,15 +2437,28 @@ func claimBeadForAssignmentTransaction(ctx context.Context, databasePath, beadID
 }
 
 func loadUnresolvedAssignmentBlockers(ctx context.Context, tx *sql.Tx, beadID string) ([]string, error) {
+	// UNION (not UNION ALL) bounds recursion to distinct issue IDs, even
+	// with shared ancestors or cycles. Inspect the graph in the claim's
+	// transaction, since a parent can acquire a blocker after planning.
 	rows, err := tx.QueryContext(ctx, `
-		SELECT DISTINCT d.depends_on_id
-		FROM dependencies d
+		WITH RECURSIVE lineage(id) AS (
+			SELECT ?1
+			UNION
+			SELECT d.depends_on_id FROM dependencies d
+			JOIN lineage l ON l.id = d.issue_id
+			WHERE LOWER(TRIM(d.type)) = 'parent-child'
+		)
+		SELECT d.depends_on_id AS blocker_id
+		FROM lineage l
+		JOIN dependencies d ON d.issue_id = l.id
 		LEFT JOIN issues blocker ON blocker.id = d.depends_on_id
-		WHERE d.issue_id = ?
-		  AND LOWER(TRIM(d.type)) IN ('blocks', 'conditional-blocks', 'waits-for')
+		WHERE LOWER(TRIM(d.type)) IN ('blocks', 'conditional-blocks', 'waits-for')
 		  AND (blocker.id IS NULL OR LOWER(TRIM(blocker.status)) NOT IN ('closed', 'tombstone'))
 		  AND (blocker.id IS NULL OR blocker.is_template IS NULL OR blocker.is_template = 0)
-		ORDER BY d.depends_on_id`, beadID)
+		UNION
+		SELECT p.id FROM lineage l JOIN issues p ON p.id = l.id
+		WHERE p.id <> ?1 AND LOWER(TRIM(p.status)) = 'blocked'
+		ORDER BY blocker_id`, beadID)
 	if err != nil {
 		return nil, fmt.Errorf("inspect assignment blockers for %s: %w", beadID, err)
 	}
@@ -3283,6 +3297,9 @@ type BeadAssignmentDetails struct {
 	// OpenChildren lists the bead's parent-child children that are neither
 	// closed nor tombstoned. While any remain, the bead's work lives in them.
 	OpenChildren []string
+	// Keep ancestry separate from direct dependencies. An inherited gate
+	// must not make a child look like a direct dependent on completion.
+	parentIDs []string
 }
 
 // BeadAssignmentAuthorization defines the tracker ownership states an atomic
@@ -3459,18 +3476,56 @@ func GetBeadAssignmentDetailsContext(ctx context.Context, dir, beadID string) (*
 	if beadID == "" {
 		return nil, errors.New("bead ID is required")
 	}
-	output, err := RunProjectBdContext(ctx, dir, "show", beadID, "--json")
-	if err != nil {
-		return nil, err
+	return readAssignmentLineage(beadID, func(id string) (string, error) {
+		return RunProjectBdContext(ctx, dir, "show", id, "--json")
+	})
+}
+
+// readAssignmentLineage follows only parent-child links in the same live
+// tracker. A missing or mismatched response cannot establish readiness.
+// Bound the number of subprocesses independently of the caller's deadline.
+func readAssignmentLineage(beadID string, show func(string) (string, error)) (*BeadAssignmentDetails, error) {
+	const maxAncestors = 64
+	pending := []string{beadID}
+	seen := make(map[string]bool)
+	var root *BeadAssignmentDetails
+	for len(pending) > 0 {
+		id := pending[0]
+		pending = pending[1:]
+		if seen[id] {
+			continue
+		}
+		if id == "" || strings.HasPrefix(id, "-") {
+			return nil, fmt.Errorf("invalid assignment lineage ID %q", id)
+		}
+		if len(seen) > maxAncestors {
+			return nil, fmt.Errorf("assignment %s exceeds %d ancestors", beadID, maxAncestors)
+		}
+		seen[id] = true
+		output, err := show(id)
+		if err != nil {
+			return nil, err
+		}
+		details, err := parseBeadAssignmentDetailsOutput(output)
+		if err != nil {
+			return nil, err
+		}
+		if details.ID != id {
+			return nil, fmt.Errorf("br show returned bead %q, want %q", details.ID, id)
+		}
+		if root == nil {
+			root = details
+		} else {
+			if strings.EqualFold(details.Status, "blocked") {
+				root.BlockedBy = append(root.BlockedBy, id)
+			}
+			root.BlockedBy = append(root.BlockedBy, details.BlockedBy...)
+		}
+		pending = append(pending, details.parentIDs...)
 	}
-	details, err := parseBeadAssignmentDetailsOutput(output)
-	if err != nil {
-		return nil, err
-	}
-	if details.ID != beadID {
-		return nil, fmt.Errorf("br show returned bead %q, want %q", details.ID, beadID)
-	}
-	return details, nil
+	sort.Strings(root.BlockedBy)
+	root.BlockedBy = slices.Compact(root.BlockedBy)
+	return root, nil
 }
 
 // BeadTextReader narrows a live assignment-details reader to a bead's title
@@ -3525,6 +3580,12 @@ func parseBeadAssignmentDetailsOutput(output string) (*BeadAssignmentDetails, er
 	if err != nil {
 		return nil, err
 	}
+	var parentIDs []string
+	for _, dep := range row.Dependencies {
+		if strings.EqualFold(strings.TrimSpace(dep.DependencyType), "parent-child") {
+			parentIDs = append(parentIDs, strings.TrimSpace(dep.ID))
+		}
+	}
 	blockedBy := make([]string, 0, len(dependencyStates))
 	for _, dependency := range dependencyStates {
 		status := strings.ToLower(strings.TrimSpace(dependency.Status))
@@ -3554,6 +3615,7 @@ func parseBeadAssignmentDetailsOutput(output string) (*BeadAssignmentDetails, er
 		Assignee: row.Assignee, DeferUntil: row.DeferUntil, Pinned: row.Pinned, Ephemeral: row.Ephemeral,
 		Template: row.Template, Wisp: strings.Contains(strings.ToLower(row.ID), "-wisp-"), Labels: labels,
 		BlockedBy: blockedBy, BlockingDependencies: dependencyStates, OpenChildren: openChildIDs(row.Dependents),
+		parentIDs: parentIDs,
 	}, nil
 }
 
