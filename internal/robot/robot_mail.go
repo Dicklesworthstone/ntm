@@ -2,10 +2,13 @@ package robot
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Dicklesworthstone/ntm/internal/agentmail"
@@ -906,4 +909,273 @@ func inboxThreadKey(msg agentmail.InboxMessage) string {
 		}
 	}
 	return fmt.Sprintf("%d", msg.ID)
+}
+
+const (
+	mailAttentionInboxLimit   = 100
+	mailAttentionConcurrency  = 4
+	mailAttentionInboxTimeout = 5 * time.Second
+)
+
+// RefreshMailAttention observes the resident session's inboxes without a TUI,
+// coordinator action, or read receipt. Saved identities are reloaded each
+// round so replacement panes and rotated registration tokens take effect.
+func RefreshMailAttention(ctx context.Context, feed *AttentionFeed, projectDir, sessionName, globalConfigPath string) error {
+	if ctx == nil || feed == nil {
+		return errors.New("mail attention requires a context and attention feed")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	project := canonicalAttentionProject(projectDir)
+	if project == "" || strings.TrimSpace(sessionName) == "" {
+		return errors.New("mail attention requires a project and session")
+	}
+
+	mailCfg, err := config.LoadMerged(project, globalConfigPath)
+	if err != nil {
+		return fmt.Errorf("load mail attention configuration: %w", err)
+	}
+	if !mailCfg.AgentMail.Enabled {
+		return nil
+	}
+
+	registry, err := agentmail.LoadSessionAgentRegistry(sessionName, project)
+	if err != nil {
+		return fmt.Errorf("load mail attention registry: %w", err)
+	}
+	if registry != nil && registry.SessionName != sessionName {
+		return errors.New("mail attention registry belongs to a different session")
+	}
+	sessionAgent, err := agentmail.LoadSessionAgent(sessionName, project)
+	if err != nil {
+		return fmt.Errorf("load mail attention coordinator: %w", err)
+	}
+
+	names := make(map[string]struct{})
+	if registry != nil {
+		topologyCtx, cancel := context.WithTimeout(ctx, mailAttentionInboxTimeout)
+		panes, err := tmux.GetPanesContext(topologyCtx, sessionName)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("observe mail attention panes: %w", err)
+		}
+		for _, pane := range panes {
+			name, ok := registry.GetAgentByID(pane.ID)
+			name = strings.TrimSpace(name)
+			if !ok || name == "" || pane.IsServicePane() {
+				continue
+			}
+			pid := registry.PanePID(pane.ID)
+			if pid > 0 && pid == pane.PID {
+				names[name] = struct{}{}
+			} else if pid == 0 {
+				// An older registry needs a process-bound identity receipt;
+				// a recycled physical pane ID alone does not prove ownership.
+				observation := agentmail.ObservePaneIdentity([]string{project}, pane.ID)
+				state, verified, _ := observation.Compare(name, agentmail.PaneBindingFacts{
+					SessionName: sessionName, PaneID: pane.ID, PanePID: pane.PID,
+				})
+				if state == agentmail.PaneObservationMatched && verified {
+					names[name] = struct{}{}
+				}
+			}
+		}
+	}
+	if sessionAgent != nil {
+		if name := strings.TrimSpace(sessionAgent.AgentName); name != "" {
+			names[name] = struct{}{}
+		}
+	}
+	if len(names) == 0 {
+		return nil
+	}
+
+	options := []agentmail.Option{agentmail.WithProjectKey(project)}
+	// Clear launch-directory defaults before applying the target project's
+	// settings; explicit environment overrides retain their usual precedence.
+	if os.Getenv("AGENT_MAIL_URL") == "" {
+		options = append(options, agentmail.WithBaseURL(agentmail.DefaultBaseURL))
+	}
+	if os.Getenv("AGENT_MAIL_TOKEN") == "" {
+		options = append(options, agentmail.WithToken(""))
+	}
+	options = append(options, agentmail.ConfigOptions(mailCfg.AgentMail.URL, mailCfg.AgentMail.Token)...)
+	client := agentmail.NewClient(options...)
+	if registry != nil {
+		registry.HydrateClientTokens(client)
+	}
+	if sessionAgent != nil {
+		client.SetRegistrationToken(project, sessionAgent.AgentName, sessionAgent.RegistrationToken)
+	}
+	recipients := make([]string, 0, len(names))
+	for name := range names {
+		recipients = append(recipients, name)
+	}
+	sort.Strings(recipients)
+
+	return refreshMailAttentionInboxes(ctx, feed, project, recipients, client.FetchInboxPage)
+}
+
+// refreshMailAttentionInboxes publishes only positively observed unread or
+// unacknowledged messages. A failed inbox does not silence other recipients,
+// and a bounded page never asserts that unseen mail was read or acknowledged.
+func refreshMailAttentionInboxes(
+	ctx context.Context,
+	feed *AttentionFeed,
+	project string,
+	recipients []string,
+	fetch func(context.Context, agentmail.FetchInboxOptions) (*agentmail.InboxPage, error),
+) error {
+	if ctx == nil || feed == nil || fetch == nil {
+		return errors.New("mail attention requires a context, feed, and inbox reader")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	jobs := make(chan string, len(recipients))
+	for _, name := range recipients {
+		jobs <- name
+	}
+	close(jobs)
+	failures := make(chan error, len(recipients))
+	var workers sync.WaitGroup
+	for i := 0; i < min(mailAttentionConcurrency, len(recipients)); i++ {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			for name := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				inboxCtx, cancel := context.WithTimeout(ctx, mailAttentionInboxTimeout)
+				messages, err := readMailAttentionInbox(inboxCtx, project, name, fetch)
+				cancel()
+
+				// A bounded read may time out after returning useful headers.
+				// Parent cancellation alone abandons their publication.
+				if ctx.Err() != nil {
+					return
+				}
+				for _, observed := range messages {
+					if ctx.Err() != nil {
+						return
+					}
+					msg := observed.message
+					thread := ""
+					if msg.ThreadID != nil {
+						thread = *msg.ThreadID
+					}
+					if observed.unread {
+						feed.PublishMailPending(project, msg.From, name, msg.Subject, msg.ID, thread)
+					}
+					if observed.ackPending {
+						feed.PublishMailAckRequired(project, msg.From, name, msg.Subject, msg.ID, thread)
+					}
+				}
+				if err != nil {
+					failures <- fmt.Errorf("observe inbox %s: %w", name, err)
+				}
+			}
+		}()
+	}
+	workers.Wait()
+	close(failures)
+
+	var errs []error
+	for err := range failures {
+		errs = append(errs, err)
+	}
+	errs = append(errs, ctx.Err())
+	return errors.Join(errs...)
+}
+
+// Ack-only views may omit read receipts even for already-read messages.
+// Preserve the source's evidence instead of interpreting that omission as unread.
+type mailAttentionMessage struct {
+	message    agentmail.InboxMessage
+	unread     bool
+	ackPending bool
+}
+
+func readMailAttentionInbox(
+	ctx context.Context,
+	project, recipient string,
+	fetch func(context.Context, agentmail.FetchInboxOptions) (*agentmail.InboxPage, error),
+) ([]mailAttentionMessage, error) {
+	opts := agentmail.FetchInboxOptions{
+		ProjectKey: project, AgentName: recipient,
+		Limit: mailAttentionInboxLimit, IncludeBodies: false,
+	}
+	recent, err := fetch(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	messages := make(map[int]mailAttentionMessage)
+	addPage := func(page *agentmail.InboxPage, readStateKnown bool) error {
+		if page == nil || len(page.Messages) > mailAttentionInboxLimit {
+			return errors.New("mail attention inbox returned an invalid page")
+		}
+		seen := make(map[int]bool, len(page.Messages))
+		for _, msg := range page.Messages {
+			if msg.ID <= 0 || seen[msg.ID] {
+				return fmt.Errorf("mail attention inbox has missing or repeated message ID %d", msg.ID)
+			}
+			seen[msg.ID] = true
+		}
+		for _, msg := range page.Messages {
+			observed, exists := messages[msg.ID]
+			if readStateKnown || !exists {
+				observed.message = msg
+			} else {
+				if observed.message.From == "" {
+					observed.message.From = msg.From
+				}
+				if observed.message.Subject == "" {
+					observed.message.Subject = msg.Subject
+				}
+				if observed.message.ThreadID == nil {
+					observed.message.ThreadID = msg.ThreadID
+				}
+			}
+			if readStateKnown {
+				observed.unread = msg.ReadAt == nil || msg.ReadAt.Time.IsZero()
+			} else if msg.ReadAt != nil && !msg.ReadAt.Time.IsZero() {
+				observed.unread = false
+				observed.message.ReadAt = msg.ReadAt
+			}
+			observed.ackPending = msg.PendingAck() && !msg.AckStateUnknown()
+			messages[msg.ID] = observed
+		}
+		return nil
+	}
+	if err := addPage(recent, true); err != nil {
+		return nil, err
+	}
+
+	var failures []error
+	if recent.Truncated {
+		// Recent headers include immediately pending acknowledgements even
+		// after reading. Filtered pages also expose older unread mail and
+		// overdue acknowledgements hidden behind a large handled history.
+		for _, overdue := range []bool{false, true} {
+			filtered := opts
+			filtered.UnreadOnly = !overdue
+			filtered.AckOverdueOnly = overdue
+			page, err := fetch(ctx, filtered)
+			if err == nil {
+				err = addPage(page, !overdue)
+			}
+			if err != nil {
+				failures = append(failures, err)
+			}
+		}
+	}
+	result := make([]mailAttentionMessage, 0, len(messages))
+	for _, msg := range messages {
+		result = append(result, msg)
+	}
+	sort.Slice(result, func(i, j int) bool { return result[i].message.ID < result[j].message.ID })
+	return result, errors.Join(failures...)
 }

@@ -33,6 +33,188 @@ func newTestAttentionFeed(t *testing.T) *AttentionFeed {
 	return feed
 }
 
+func TestRefreshMailAttentionHeadlessWakesMailWaits(t *testing.T) {
+	t.Parallel()
+	project := t.TempDir()
+	store := newTestAttentionStore(t)
+	feed := NewAttentionFeed(AttentionFeedConfig{JournalSize: 100, RetentionPeriod: time.Hour}, WithAttentionStore(store))
+	t.Cleanup(feed.Stop)
+	at := time.Now().UTC()
+	if err := store.UpsertRuntimeSession(&state.RuntimeSession{Name: "headless", ProjectPath: project, HealthStatus: state.HealthStatusHealthy, CollectedAt: at, StaleAfter: at.Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	read := agentmail.FlexTime{Time: at}
+	fetch := func(ctx context.Context, opts agentmail.FetchInboxOptions) (*agentmail.InboxPage, error) {
+		if opts.ProjectKey != project || opts.AgentName != "BlueLake" || opts.IncludeBodies || opts.Limit != mailAttentionInboxLimit {
+			return nil, fmt.Errorf("unexpected inbox options: %+v", opts)
+		}
+		return &agentmail.InboxPage{Messages: []agentmail.InboxMessage{
+			{ID: 11, From: "GreenStone", Subject: "New work", BodyMD: "private body must not enter attention"},
+			{ID: 12, From: "GreenStone", Subject: "Please acknowledge", AckRequired: true},
+			{ID: 13, From: "GreenStone", Subject: "Read but unacknowledged", AckRequired: true, ReadAt: &read},
+			{ID: 14, From: "GreenStone", Subject: "Already handled", AckRequired: true, ReadAt: &read, AcknowledgedAt: &read},
+		}}, nil
+	}
+	if err := refreshMailAttentionInboxes(context.Background(), feed, project, []string{"BlueLake"}, fetch); err != nil {
+		t.Fatal(err)
+	}
+	out, code := BuildEventsOutput(EventsOptions{Feed: feed, Session: "headless", Limit: 100})
+	if code != 200 || len(out.Events) != 4 {
+		t.Fatalf("headless inbox events: code=%d events=%+v", code, out.Events)
+	}
+	received, acknowledgements := 0, 0
+	for _, event := range out.Events {
+		if strings.Contains(fmt.Sprint(event), "private body must not enter attention") {
+			t.Fatal("inbox body leaked into attention")
+		}
+		switch event.Type {
+		case EventTypeMailReceived:
+			received++
+		case EventTypeMailAckRequired:
+			acknowledgements++
+		}
+	}
+	if received != 2 || acknowledgements != 2 {
+		t.Fatalf("received=%d acknowledgements=%d, want 2 each", received, acknowledgements)
+	}
+	for _, condition := range []string{WaitConditionMailPending, WaitConditionMailAckRequired} {
+		got := checkAttentionConditionsWithFeedAndState(feed, []string{condition}, 0, "headless", "operator", nil)
+		if got == nil || !got.Met || got.TriggerEvent == nil {
+			t.Fatalf("%s did not wake headless operator: %+v", condition, got)
+		}
+	}
+	before := feed.Stats().NewestCursor
+	// A new feed has no process-local deduplication history. The durable journal
+	// still prevents the resident monitor from replaying an unchanged inbox.
+	restarted := NewAttentionFeed(AttentionFeedConfig{JournalSize: 100, RetentionPeriod: time.Hour}, WithAttentionStore(store))
+	t.Cleanup(restarted.Stop)
+	if err := refreshMailAttentionInboxes(context.Background(), restarted, project, []string{"BlueLake"}, fetch); err != nil {
+		t.Fatal(err)
+	}
+	// The dashboard uses these same publishers and must not duplicate the
+	// headless monitor's notifications.
+	restarted.PublishMailPending(project, "GreenStone", "BlueLake", "New work", 11, "")
+	restarted.PublishMailAckRequired(project, "GreenStone", "BlueLake", "Please acknowledge", 12, "")
+	if after, err := store.GetLatestEventCursor(); err != nil || after != before {
+		t.Fatalf("unchanged inbox republished after restart: before=%d after=%d err=%v", before, after, err)
+	}
+}
+
+func TestMailAttentionDedupIsolatesProjectRecipientAndSignal(t *testing.T) {
+	t.Parallel()
+	feed := newTestAttentionFeed(t)
+	project, other := t.TempDir(), t.TempDir()
+	first := feed.PublishMailPending(project, "GreenStone", "BlueLake", "Review", 42, "")
+	if first.Cursor == 0 {
+		t.Fatal("first mail notification was not published")
+	}
+	feed.PublishMailPending(project, "GreenStone", "bluelake", "Review", 42, "")
+	if feed.Stats().NewestCursor != first.Cursor {
+		t.Fatal("recipient casing changed delivery identity")
+	}
+	feed.PublishMailPending(project, "GreenStone", "RedHill", "Review", 42, "")
+	feed.PublishMailPending(other, "GreenStone", "BlueLake", "Review", 42, "")
+	feed.PublishMailAckRequired(project, "GreenStone", "BlueLake", "Review", 42, "")
+	events, _, err := feed.Replay(0, 100)
+	if err != nil || len(events) != 4 {
+		t.Fatalf("distinct project, recipient, or signal was suppressed: events=%+v err=%v", events, err)
+	}
+}
+
+func TestRefreshMailAttentionFindsPendingMailBeyondRecentPage(t *testing.T) {
+	t.Parallel()
+	feed := newTestAttentionFeed(t)
+	project := t.TempDir()
+	read := agentmail.FlexTime{Time: time.Now().UTC()}
+	var calls atomic.Int32
+	fetch := func(ctx context.Context, opts agentmail.FetchInboxOptions) (*agentmail.InboxPage, error) {
+		calls.Add(1)
+		if opts.IncludeBodies || opts.ProjectKey != project || opts.AgentName != "BlueLake" {
+			return nil, fmt.Errorf("unexpected inbox options: %+v", opts)
+		}
+		switch {
+		case opts.UnreadOnly:
+			return &agentmail.InboxPage{Messages: []agentmail.InboxMessage{{ID: 1, From: "GreenStone", Subject: "Older unread"}}}, nil
+		case opts.AckOverdueOnly:
+			// The Python server's sparse overdue view can omit sender and read_at
+			// for already-read messages. This is acknowledgement evidence only.
+			return &agentmail.InboxPage{Messages: []agentmail.InboxMessage{{ID: 2, Subject: "Older unacknowledged", AckRequired: true}}}, nil
+		default:
+			return &agentmail.InboxPage{Truncated: true, Messages: []agentmail.InboxMessage{{ID: 3, From: "GreenStone", Subject: "Recent handled", ReadAt: &read}}}, nil
+		}
+	}
+	if err := refreshMailAttentionInboxes(context.Background(), feed, project, []string{"BlueLake"}, fetch); err != nil {
+		t.Fatal(err)
+	}
+	events, _, err := feed.Replay(0, 100)
+	if err != nil || len(events) != 2 || calls.Load() != 3 {
+		t.Fatalf("older pending mail missing: calls=%d events=%+v err=%v", calls.Load(), events, err)
+	}
+	if events[0].Type != EventTypeMailReceived || events[1].Type != EventTypeMailAckRequired {
+		t.Fatalf("unexpected pending-mail signals: %+v", events)
+	}
+}
+
+func TestRefreshMailAttentionSparseAcknowledgementPreservesObservedHeaders(t *testing.T) {
+	t.Parallel()
+	feed := newTestAttentionFeed(t)
+	project := t.TempDir()
+	read := agentmail.FlexTime{Time: time.Now().UTC()}
+	thread := "thread-7"
+	fetch := func(ctx context.Context, opts agentmail.FetchInboxOptions) (*agentmail.InboxPage, error) {
+		switch {
+		case opts.UnreadOnly:
+			return &agentmail.InboxPage{}, nil
+		case opts.AckOverdueOnly:
+			return &agentmail.InboxPage{Messages: []agentmail.InboxMessage{{ID: 7, AckRequired: true}}}, nil
+		default:
+			return &agentmail.InboxPage{Truncated: true, Messages: []agentmail.InboxMessage{{ID: 7, From: "GreenStone", Subject: "Keep this subject", ThreadID: &thread, ReadAt: &read}}}, nil
+		}
+	}
+	if err := refreshMailAttentionInboxes(context.Background(), feed, project, []string{"BlueLake"}, fetch); err != nil {
+		t.Fatal(err)
+	}
+	events, _, err := feed.Replay(0, 100)
+	if err != nil || len(events) != 1 {
+		t.Fatalf("expected only pending acknowledgement: events=%+v err=%v", events, err)
+	}
+	event := events[0]
+	if event.Type != EventTypeMailAckRequired || event.Details["from"] != "GreenStone" || event.Details["subject"] != "Keep this subject" || event.Details["thread_id"] != "thread-7" {
+		t.Fatalf("sparse acknowledgement erased observed headers or invented unread mail: %+v", event)
+	}
+}
+
+func TestRefreshMailAttentionKeepsHealthyInboxesOnPartialFailure(t *testing.T) {
+	t.Parallel()
+	feed := newTestAttentionFeed(t)
+	project := t.TempDir()
+	unavailable := errors.New("injected inbox outage")
+	fetch := func(ctx context.Context, opts agentmail.FetchInboxOptions) (*agentmail.InboxPage, error) {
+		if opts.AgentName == "Broken" {
+			return nil, unavailable
+		}
+		return &agentmail.InboxPage{Messages: []agentmail.InboxMessage{{ID: 1, From: "GreenStone", Subject: "Available inbox"}}}, nil
+	}
+	err := refreshMailAttentionInboxes(context.Background(), feed, project, []string{"Broken", "Healthy"}, fetch)
+	if !errors.Is(err, unavailable) {
+		t.Fatalf("inbox failure was hidden: %v", err)
+	}
+	events, _, replayErr := feed.Replay(0, 100)
+	if replayErr != nil || len(events) != 1 || events[0].Details["to"] != "Healthy" {
+		t.Fatalf("failed inbox silenced healthy recipient: events=%+v err=%v", events, replayErr)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var reads atomic.Int32
+	err = refreshMailAttentionInboxes(ctx, feed, project, []string{"Healthy"}, func(context.Context, agentmail.FetchInboxOptions) (*agentmail.InboxPage, error) {
+		reads.Add(1)
+		return nil, errors.New("must not read after cancellation")
+	})
+	if !errors.Is(err, context.Canceled) || reads.Load() != 0 {
+		t.Fatalf("cancellation did not stop inbox reads: reads=%d err=%v", reads.Load(), err)
+	}
+}
+
 func digestTestEvent(cursor int64, category EventCategory, eventType EventType, actionability Actionability, severity Severity, summary string) AttentionEvent {
 	return AttentionEvent{
 		Cursor:        cursor,

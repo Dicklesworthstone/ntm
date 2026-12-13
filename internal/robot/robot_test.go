@@ -8632,6 +8632,269 @@ func TestGetSnapshotDeltaHandlesLegacyPayloadsAndReplayBounds(t *testing.T) {
 	}
 }
 
+func TestRefreshMailAttentionPublicEntryUsesLiveScopedIdentities(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture tmux uses a POSIX shell")
+	}
+	if runIsolatedRobotTest(t) {
+		return
+	}
+	isolateSpawnIdentityStorage(t)
+	const session = "headless-mail"
+	project, otherProject := tempDirCanonical(t), tempDirCanonical(t)
+	fixtures := t.TempDir()
+	defaultConfigPath := filepath.Join(fixtures, "default.toml")
+	if err := os.WriteFile(defaultConfigPath, []byte("[agent_mail]\nenabled = false\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("NTM_CONFIG", defaultConfigPath)
+	t.Setenv("AGENT_MAIL_URL", "")
+	t.Setenv("AGENT_MAIL_TOKEN", "")
+
+	registry := agentmail.NewSessionAgentRegistry(session, project)
+	registry.AddAgent(session+"__cod_1", "%1", "BlueLake")
+	registry.SetPanePID("%1", 101)
+	registry.SetRegistrationToken("BlueLake", "pane-token-1")
+	registry.AddAgent(session+"__cod_2", "%2", "RecycledFox")
+	registry.SetPanePID("%2", 202)
+	registry.AddAgent(session+"__cod_3", "%3", "UnknownFox")
+	registry.AddAgent(session+"__cod_4", "%4", "ServiceFox")
+	registry.SetPanePID("%4", 404)
+	registry.AddAgent(session+"__cod_9", "%9", "GoneFox")
+	registry.SetPanePID("%9", 909)
+	if err := agentmail.SaveSessionAgentRegistry(registry); err != nil {
+		t.Fatal(err)
+	}
+	coordinator := &agentmail.SessionAgentInfo{
+		AgentName: "RedStone", ProjectKey: project, RegistrationToken: "coordinator-token-1",
+		RegisteredAt: time.Now(), LastActiveAt: time.Now(),
+	}
+	if err := agentmail.SaveSessionAgent(session, project, coordinator); err != nil {
+		t.Fatal(err)
+	}
+	foreign := agentmail.NewSessionAgentRegistry(session, otherProject)
+	foreign.AddAgent(session+"__cod_1", "%1", "ForeignFox")
+	foreign.SetPanePID("%1", 101)
+	foreign.SetRegistrationToken("ForeignFox", "foreign-token")
+	if err := agentmail.SaveSessionAgentRegistry(foreign); err != nil {
+		t.Fatal(err)
+	}
+	if err := agentmail.SaveSessionAgent(session, otherProject, &agentmail.SessionAgentInfo{
+		AgentName: "ForeignCoordinator", ProjectKey: otherProject, RegistrationToken: "foreign-coordinator-token",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	unrelated := agentmail.NewSessionAgentRegistry("other-session", project)
+	unrelated.AddAgent("other-session__cod_1", "%8", "OtherFox")
+	unrelated.SetPanePID("%8", 808)
+	if err := agentmail.SaveSessionAgentRegistry(unrelated); err != nil {
+		t.Fatal(err)
+	}
+
+	paneLine := func(id, index, title, pid, service string) string {
+		return strings.Join([]string{id, index, title, "codex", "120", "40", "0", pid, "0", "", "", service, "0", "[]"}, tmux.FieldSeparator)
+	}
+	t.Setenv("NTM_MAIL_TEST_PANES", strings.Join([]string{
+		paneLine("%1", "1", "renamed-live-agent", "101", ""),
+		paneLine("%2", "2", session+"__cod_2", "999", ""),
+		paneLine("%3", "3", session+"__cod_3", "303", ""),
+		paneLine("%4", "4", session+"__cod_4", "404", "cm"),
+	}, "\n"))
+	tmuxCallsPath := filepath.Join(fixtures, "tmux-calls")
+	t.Setenv("NTM_MAIL_TEST_TMUX_CALLS", tmuxCallsPath)
+	tmuxPath := filepath.Join(fixtures, "tmux")
+	script := `#!/bin/sh
+[ "$1" = "list-panes" ] || exit 91
+[ "$2" = "-s" ] || exit 92
+[ "$3" = "-t" ] || exit 93
+[ "$4" = "=headless-mail" ] || exit 94
+printf 'probe\n' >> "$NTM_MAIL_TEST_TMUX_CALLS"
+printf '%s\n' "$NTM_MAIL_TEST_PANES"
+`
+	if err := os.WriteFile(tmuxPath, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	previousClient := tmux.DefaultClient
+	tmux.DefaultClient = tmux.NewClient("")
+	tmux.DefaultClient.Binary = tmuxPath
+	t.Cleanup(func() { tmux.DefaultClient = previousClient })
+
+	type inboxCall struct{ agent, token, project string }
+	var mu sync.Mutex
+	var calls []inboxCall
+	generation := 1
+	expectedTokens := map[string]string{"BlueLake": "pane-token-1", "RedStone": "coordinator-token-1"}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+			Params struct {
+				Name      string `json:"name"`
+				Arguments struct {
+					ProjectKey        string `json:"project_key"`
+					AgentName         string `json:"agent_name"`
+					RegistrationToken string `json:"registration_token"`
+					MarkRead          *bool  `json:"mark_read"`
+					IncludeBodies     bool   `json:"include_bodies"`
+					Limit             int    `json:"limit"`
+				} `json:"arguments"`
+			} `json:"params"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Errorf("decode inbox request: %v", err)
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return
+		}
+		args := request.Params.Arguments
+		mu.Lock()
+		calls = append(calls, inboxCall{args.AgentName, args.RegistrationToken, args.ProjectKey})
+		wantToken, allowed := expectedTokens[args.AgentName]
+		round := generation
+		mu.Unlock()
+		if r.Header.Get("Authorization") != "Bearer configured-bearer" ||
+			request.Method != "tools/call" || request.Params.Name != "fetch_inbox" ||
+			args.ProjectKey != project || !allowed || args.RegistrationToken != wantToken ||
+			args.MarkRead == nil || *args.MarkRead || args.IncludeBodies || args.Limit != mailAttentionInboxLimit {
+			t.Errorf("unexpected or consuming inbox request: method=%q tool=%q args=%+v", request.Method, request.Params.Name, args)
+			http.Error(w, "unexpected inbox request", http.StatusBadRequest)
+			return
+		}
+		message := map[string]any{"id": round*100 + 1, "from": "GreenStone", "subject": fmt.Sprintf("Round %d for %s", round, args.AgentName)}
+		if args.AgentName == "RedStone" {
+			message["id"] = round*100 + 2
+			message["ack_required"] = true
+			message["read_at"] = time.Now().UTC().Format(time.RFC3339Nano)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": request.ID, "result": []any{message}}); err != nil {
+			t.Errorf("encode inbox response: %v", err)
+		}
+	}))
+	t.Cleanup(server.Close)
+	configPath := filepath.Join(fixtures, "selected.toml")
+	configText := fmt.Sprintf("[agent_mail]\nenabled = true\nurl = %q\ntoken = %q\n", server.URL+"/", "configured-bearer")
+	if err := os.WriteFile(configPath, []byte(configText), 0600); err != nil {
+		t.Fatal(err)
+	}
+	store := newTestAttentionStore(t)
+	feed := NewAttentionFeed(AttentionFeedConfig{JournalSize: 100, RetentionPeriod: time.Hour}, WithAttentionStore(store))
+	t.Cleanup(feed.Stop)
+	now := time.Now().UTC()
+	if err := store.UpsertRuntimeSession(&state.RuntimeSession{
+		Name: session, ProjectPath: project, HealthStatus: state.HealthStatusHealthy, CollectedAt: now, StaleAfter: now.Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := RefreshMailAttention(context.Background(), feed, project, session, configPath); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	firstCalls := append([]inboxCall(nil), calls...)
+	mu.Unlock()
+	if len(firstCalls) != 2 {
+		t.Fatalf("expected only the live pane and scoped coordinator, got %+v", firstCalls)
+	}
+	for _, condition := range []string{WaitConditionMailPending, WaitConditionMailAckRequired} {
+		result := checkAttentionConditionsWithFeedAndState(feed, []string{condition}, 0, session, "operator", nil)
+		if result == nil || !result.Met || result.TriggerEvent == nil {
+			t.Fatalf("public headless refresh did not wake %s: %+v", condition, result)
+		}
+	}
+
+	// A resident process must reload credentials after registration rotates them.
+	registry.SetRegistrationToken("BlueLake", "pane-token-2")
+	if err := agentmail.SaveSessionAgentRegistry(registry); err != nil {
+		t.Fatal(err)
+	}
+	coordinator.RegistrationToken = "coordinator-token-2"
+	if err := agentmail.SaveSessionAgent(session, project, coordinator); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	generation = 2
+	expectedTokens["BlueLake"] = "pane-token-2"
+	expectedTokens["RedStone"] = "coordinator-token-2"
+	mu.Unlock()
+	if err := RefreshMailAttention(context.Background(), feed, project, session, configPath); err != nil {
+		t.Fatal(err)
+	}
+	out, code := BuildEventsOutput(EventsOptions{Feed: feed, Session: session, Limit: 100})
+	if code != 200 || len(out.Events) != 4 {
+		t.Fatalf("expected both rounds of live scoped mail, code=%d events=%+v", code, out.Events)
+	}
+	beforeTmux, err := os.ReadFile(tmuxCallsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	beforeHTTP := len(calls)
+	mu.Unlock()
+	beforeCursor := feed.Stats().NewestCursor
+	configDir, err := os.UserConfigDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	corrupted := false
+	err = filepath.Walk(filepath.Join(configDir, "ntm", "sessions", session), func(path string, info os.FileInfo, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if info.IsDir() || filepath.Base(path) != "agent_registry.json" {
+			return nil
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		var saved agentmail.SessionAgentRegistry
+		if err := json.Unmarshal(raw, &saved); err != nil {
+			return err
+		}
+		if !agentmail.ProjectKeysEquivalent(saved.ProjectKey, project) {
+			return nil
+		}
+		saved.SessionName = "wrong-session"
+		raw, err = json.Marshal(saved)
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(path, raw, 0600); err != nil {
+			return err
+		}
+		corrupted = true
+		return nil
+	})
+	if err != nil || !corrupted {
+		t.Fatalf("could not prepare mismatched session identity: corrupted=%v err=%v", corrupted, err)
+	}
+	if err := RefreshMailAttention(context.Background(), feed, project, session, configPath); err == nil {
+		t.Fatal("mismatched saved session identity was accepted")
+	}
+	assertNoObservation := func() {
+		t.Helper()
+		afterTmux, err := os.ReadFile(tmuxCallsPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		afterHTTP := len(calls)
+		mu.Unlock()
+		if string(afterTmux) != string(beforeTmux) || afterHTTP != beforeHTTP || feed.Stats().NewestCursor != beforeCursor {
+			t.Fatalf("inactive or invalid refresh performed observations: tmux=%q HTTP=%d cursor=%d", afterTmux, afterHTTP, feed.Stats().NewestCursor)
+		}
+	}
+	assertNoObservation()
+	// The selected configuration wins over NTM_CONFIG and its opt-out is checked
+	// before invalid registry data or any topology/network observation.
+	if err := os.WriteFile(configPath, []byte("[agent_mail]\nenabled = false\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := RefreshMailAttention(context.Background(), feed, project, session, configPath); err != nil {
+		t.Fatal(err)
+	}
+	assertNoObservation()
+}
+
 func TestConfirmedAlertClearsHonorsTrackerRecurrence(t *testing.T) {
 	t.Parallel()
 	tracker := alerts.NewTracker(alerts.DefaultConfig())

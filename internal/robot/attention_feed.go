@@ -2888,6 +2888,16 @@ func ptAttentionSession(session, pane string) string {
 	return ""
 }
 
+func mailAttentionDedupKey(projectKey, recipient string, messageID int, kind EventType) string {
+	project := canonicalAttentionProject(projectKey)
+	recipient = strings.ToLower(strings.TrimSpace(recipient))
+	if project == "" || recipient == "" || messageID <= 0 {
+		return ""
+	}
+	key, _ := json.Marshal([]string{"mail", project, recipient, strconv.Itoa(messageID), string(kind)})
+	return string(key)
+}
+
 // PublishMailPending creates and appends a mail_pending signal for unread mail.
 func (f *AttentionFeed) PublishMailPending(projectKey, from, to, subject string, messageID int, threadID string) AttentionEvent {
 	event := AttentionEvent{
@@ -2895,6 +2905,7 @@ func (f *AttentionFeed) PublishMailPending(projectKey, from, to, subject string,
 		Category:      EventCategoryMail,
 		Type:          EventTypeMailReceived,
 		Source:        "agent_mail",
+		DedupKey:      mailAttentionDedupKey(projectKey, to, messageID, EventTypeMailReceived),
 		Actionability: ActionabilityInteresting,
 		Severity:      SeverityInfo,
 		Summary:       fmt.Sprintf("New mail from %s: %s", from, subject),
@@ -2909,7 +2920,8 @@ func (f *AttentionFeed) PublishMailPending(projectKey, from, to, subject string,
 		},
 		NextActions: attentionMailCheckActions(projectKey, to, threadID, true, "Inspect the unread message"),
 	}
-	return f.Append(annotateAttentionSignal(event))
+	published, _ := f.AppendDeduplicated(annotateAttentionSignal(event), f.config.RetentionPeriod)
+	return published
 }
 
 // PublishMailAckRequired creates and appends a mail_ack_required signal for messages needing acknowledgment.
@@ -2919,6 +2931,7 @@ func (f *AttentionFeed) PublishMailAckRequired(projectKey, from, to, subject str
 		Category:      EventCategoryMail,
 		Type:          EventTypeMailAckRequired,
 		Source:        "agent_mail",
+		DedupKey:      mailAttentionDedupKey(projectKey, to, messageID, EventTypeMailAckRequired),
 		Actionability: ActionabilityActionRequired,
 		Severity:      SeverityWarning,
 		Summary:       fmt.Sprintf("Ack required from %s: %s", from, subject),
@@ -2934,7 +2947,8 @@ func (f *AttentionFeed) PublishMailAckRequired(projectKey, from, to, subject str
 		},
 		NextActions: attentionMailCheckActions(projectKey, to, threadID, false, "Inspect the message before acknowledging it"),
 	}
-	return f.Append(annotateAttentionSignal(event))
+	published, _ := f.AppendDeduplicated(annotateAttentionSignal(event), f.config.RetentionPeriod)
+	return published
 }
 
 // PublishActuation appends a first-class actuation event to the durable feed.
