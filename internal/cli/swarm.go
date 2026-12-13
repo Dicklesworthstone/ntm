@@ -659,17 +659,21 @@ func runSwarm(ctx context.Context, opts swarmOptions) (runErr error) {
 	if opts.VerifyGeometry && execResult != nil && execResult.Sessions != nil && out.Execution != nil {
 		tolerance := opts.GeometryTolerance
 		for _, createdSess := range execResult.Sessions.Sessions {
-			if createdSess.Error != nil || !createdSess.Created {
+			if createdSess.Error != nil || !createdSess.Created || createdSess.Lifetime == nil {
 				continue
 			}
 			geomEntry := SwarmGeometryOutput{Session: createdSess.SessionName}
-			geomRes, geomErr := sessOrch.EnsureUniformGeometry(createdSess.SessionName, tolerance)
+			// Geometry checks can rebalance panes. Keep them on the same
+			// session as the launch even if its name has since changed.
+			target := createdSess.Lifetime.ID
+			geomRes, geomErr := sessOrch.EnsureUniformGeometry(target, tolerance)
 			if geomErr != nil {
 				geomEntry.Error = geomErr.Error()
 			} else {
+				geomRes.SessionName = createdSess.SessionName
 				geomEntry.Result = geomRes
 			}
-			if avg, avgErr := sessOrch.GetAverageGeometry(createdSess.SessionName); avgErr == nil {
+			if avg, avgErr := sessOrch.GetAverageGeometry(target); avgErr == nil {
 				geomEntry.Average = avg
 			}
 			out.Execution.Geometry = append(out.Execution.Geometry, geomEntry)

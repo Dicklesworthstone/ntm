@@ -45,6 +45,7 @@ func swarmCommandFixture(t *testing.T) (string, string) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("NTM_SWARM_FIXTURE", dir)
 	t.Setenv("NTM_SWARM_FAIL_CREATE", "")
+	t.Setenv("NTM_SWARM_MISSING_ID", "")
 	t.Setenv("NTM_SWARM_FAIL_LAUNCH", "")
 	t.Setenv("NTM_SWARM_FAIL_METADATA", "")
 	t.Setenv("NTM_SWARM_BLOCK", "")
@@ -70,8 +71,8 @@ done
 target=${target#=}
 session=${target%%:*}
 case "$session" in
-  cc_agents_1|%41) pane=%41; session=cc_agents_1 ;;
-  cod_agents_1|%42) pane=%42; session=cod_agents_1 ;;
+  cc_agents_1|'$11'|%41) pane=%41; session=cc_agents_1 ;;
+  cod_agents_1|'$12'|%42) pane=%42; session=cod_agents_1 ;;
   *) pane=%0 ;;
 esac
 if [ "$action" = "$NTM_SWARM_BLOCK" ]; then
@@ -93,6 +94,13 @@ case "$action" in
   new-session)
     if [ "$name" = "$NTM_SWARM_FAIL_CREATE" ]; then echo 'creation refused' >&2; exit 1; fi
     echo created > "$NTM_SWARM_FIXTURE/$name"
+    if [ "$name" != "$NTM_SWARM_MISSING_ID" ]; then
+      case "$name" in
+        cc_agents_1) id='$11' ;;
+        cod_agents_1) id='$12' ;;
+      esac
+      printf '%s_NTM_SEP_700_NTM_SEP_1770000000_NTM_SEP_/tmp/swarm.sock\n' "$id"
+    fi
     ;;
   list-windows) echo 4 ;;
   list-panes)
@@ -309,7 +317,7 @@ func TestSwarmCommandJSONPartialFailurePreservesActualLaunches(t *testing.T) {
 	if !isIsolatedCLITestChild() {
 		t.Parallel()
 	}
-	for _, failure := range []string{"creation", "launch", "metadata"} {
+	for _, failure := range []string{"creation", "identity", "launch", "metadata"} {
 		t.Run(failure, func(t *testing.T) {
 			if runIsolatedCLITest(t) {
 				return
@@ -318,6 +326,8 @@ func TestSwarmCommandJSONPartialFailurePreservesActualLaunches(t *testing.T) {
 			switch failure {
 			case "creation":
 				t.Setenv("NTM_SWARM_FAIL_CREATE", "cod_agents_1")
+			case "identity":
+				t.Setenv("NTM_SWARM_MISSING_ID", "cod_agents_1")
 			case "launch":
 				t.Setenv("NTM_SWARM_FAIL_LAUNCH", "cod")
 			case "metadata":
@@ -330,12 +340,20 @@ func TestSwarmCommandJSONPartialFailurePreservesActualLaunches(t *testing.T) {
 			if out.Execution.Launch == nil || out.Execution.Launch.Successful != 1 || out.Execution.Injection == nil || out.Execution.Injection.Successful != 1 {
 				t.Fatalf("successful launch lost or failed launch received prompt: %+v", out.Execution)
 			}
-			if failure == "creation" && out.Execution.FailedPanes != 1 {
+			if (failure == "creation" || failure == "identity") && out.Execution.FailedPanes != 1 {
 				t.Fatalf("missing creation failure: %+v", out.Execution)
 			}
 			calls, err := os.ReadFile(filepath.Join(dir, "calls"))
 			if err != nil {
 				t.Fatal(err)
+			}
+			if failure == "identity" {
+				if len(out.Execution.Sessions) != 2 || !out.Execution.Sessions[1].Created || out.Execution.Sessions[1].Error == "" {
+					t.Fatalf("lost created session with unreadable identity: %+v", out.Execution.Sessions)
+				}
+				if strings.Contains(string(calls), "list-panes -s -t =cod_agents_1") || strings.Contains(string(calls), "send-keys -t %42 ") {
+					t.Fatalf("used a session without its creation ID:\n%s", calls)
+				}
 			}
 			if strings.Contains(string(calls), "kill-") || strings.Contains(string(calls), "send-keys -t %42 -l -- implement the feature") {
 				t.Fatalf("partial failure destroyed state or sent prompt to failed agent:\n%s", calls)
@@ -784,7 +802,7 @@ func TestSwarmCommandVerifyGeometryAndTemplate(t *testing.T) {
 		t.Fatalf("Geometry entries = %d, want 2 (%+v)", len(out.Execution.Geometry), out.Execution.Geometry)
 	}
 	for _, g := range out.Execution.Geometry {
-		if g.Error != "" || g.Result == nil || !g.Result.IsUniform {
+		if g.Error != "" || g.Result == nil || g.Result.SessionName != g.Session || !g.Result.IsUniform {
 			t.Fatalf("unexpected geometry result for %s: %+v", g.Session, g)
 		}
 		if g.Average == nil || g.Average.Width != 80 || g.Average.Height != 24 {

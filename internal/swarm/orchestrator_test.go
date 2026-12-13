@@ -289,7 +289,7 @@ func TestSwarmOrchestrator_Execute_SkipsInjectionWhenPromptEmpty(t *testing.T) {
 		Sessions: []SessionSpec{{Name: "cc_agents_1", AgentType: "cc", PaneCount: 1, Panes: []PaneSpec{{Index: 1, AgentType: "cc"}}}},
 	}
 	sessionRes := &OrchestrationResult{
-		Sessions: []CreateSessionResult{{SessionName: "cc_agents_1"}},
+		Sessions: []CreateSessionResult{{SessionName: "cc_agents_1", Lifetime: &tmux.SessionLifetime{ID: "$1"}}},
 	}
 
 	sess := &fakeSessionCreator{result: sessionRes}
@@ -327,7 +327,7 @@ func TestSwarmOrchestrator_Execute_FiltersFailedSessions(t *testing.T) {
 	}
 	sessionRes := &OrchestrationResult{
 		Sessions: []CreateSessionResult{
-			{SessionName: "cc_agents_1"},
+			{SessionName: "cc_agents_1", Lifetime: &tmux.SessionLifetime{ID: "$23"}},
 			{SessionName: "cod_agents_1", Error: errors.New("boom")},
 		},
 	}
@@ -353,6 +353,10 @@ func TestSwarmOrchestrator_Execute_FiltersFailedSessions(t *testing.T) {
 
 	if launcher.lastPlan == nil || len(launcher.lastPlan.Sessions) != 1 || launcher.lastPlan.Sessions[0].Name != "cc_agents_1" {
 		t.Fatalf("expected launcher plan filtered to only cc_agents_1, got %+v", launcher.lastPlan)
+	}
+
+	if launcher.lastPlan.Sessions[0].launchID != "$23" || plan.Sessions[0].launchID != "" {
+		t.Fatalf("expected creation ID on execution copy only: %+v, original %+v", launcher.lastPlan.Sessions, plan.Sessions)
 	}
 
 	if len(injector.lastTargets) != 1 || injector.lastTargets[0].SessionPane != "%1" {
@@ -768,13 +772,8 @@ func TestRemoteConnectionInfo_Failed(t *testing.T) {
 	}
 }
 
-// bd-7z9gi / S1-F5: after new-session the orchestrator listed, split and laid
-// out the session by name, so when the created session was renamed right
-// after creation and other work took the name, the replacement received the
-// new session's panes and pane identities. Every step now addresses the
-// session new-session reported, by its ID. The rename and replacement run on
-// a private tmux server just before the first command after new-session.
-func TestCreateSessionsSetsUpOnlyTheSessionNewSessionCreated(t *testing.T) {
+func privateSwarmTmux(t *testing.T) string {
+	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("tmux test requires a POSIX shell")
 	}
@@ -790,7 +789,18 @@ func TestCreateSessionsSetsUpOnlyTheSessionNewSessionCreated(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = exec.Command(privateTmux, "kill-server").Run() })
+	return privateTmux
+}
 
+// bd-7z9gi / S1-F5: after new-session the orchestrator listed, split and laid
+// out the session by name, so when the created session was renamed right
+// after creation and other work took the name, the replacement received the
+// new session's panes and pane identities. Every step now addresses the
+// session new-session reported, by its ID. The rename and replacement run on
+// a private tmux server just before the first command after new-session.
+func TestCreateSessionsSetsUpOnlyTheSessionNewSessionCreated(t *testing.T) {
+	privateTmux := privateSwarmTmux(t)
+	q := tmux.ShellQuote
 	const name = "orchestrated"
 	hook := fmt.Sprintf("set -eu\n%s rename-session -t %s %s\n%s new-session -d -s %s /bin/sleep 600\n",
 		q(privateTmux), q("="+name), q(name+"-renamed"), q(privateTmux), q(name))
@@ -835,6 +845,65 @@ func TestCreateSessionsSetsUpOnlyTheSessionNewSessionCreated(t *testing.T) {
 	replacement := paneTitles(tmux.TargetSession(name))
 	if len(replacement) != 1 || slices.Contains(want, replacement[0]) {
 		t.Fatalf("the replacement now under %q received the created session's panes or identities: %q\n%s", name, replacement, race.CallLog(t))
+	}
+}
+
+// bd-58ghg: the name can change hands between pane setup and launch. Both
+// sessions have identical pane titles, agent types and ready shells.
+func TestSwarmLaunchUsesCreatedSessionAfterNameReuse(t *testing.T) {
+	client := tmux.NewClient("")
+	client.Binary = privateSwarmTmux(t)
+	creator := NewSessionOrchestratorWithClient(client)
+	ctx := context.Background()
+	const name = "launch"
+	plan := &SwarmPlan{TotalAgents: 1, Sessions: []SessionSpec{{
+		Name: name, AgentType: "cc", PaneCount: 1,
+		Panes: []PaneSpec{{Index: 1, AgentType: "cc", Project: t.TempDir()}},
+	}}}
+	create := func() *OrchestrationResult {
+		t.Helper()
+		result, err := creator.CreateSessionsContext(ctx, plan)
+		if err != nil || result == nil || len(result.Sessions) != 1 || len(result.Errors) != 0 || len(result.Sessions[0].PaneIDs) != 1 {
+			t.Fatalf("CreateSessionsContext = %+v, %v", result, err)
+		}
+		return result
+	}
+	original := create()
+	if _, err := client.RunContext(ctx, "rename-session", "-t", tmux.TargetSession(name), "renamed"); err != nil {
+		t.Fatal(err)
+	}
+	replacement := create()
+	want := original.Sessions[0].PaneIDs[0]
+	other := replacement.Sessions[0].PaneIDs[0]
+
+	launcher := NewPaneLauncherWithClient(client)
+	launcher.BuildLaunchSpec = func(session string, pane PaneSpec) (*tmux.AgentLaunchSpec, error) {
+		if session != name {
+			t.Fatalf("launch spec session = %q, want %q", session, name)
+		}
+		return &tmux.AgentLaunchSpec{Version: tmux.AgentLaunchSpecVersion, AgentType: tmux.AgentClaude, Command: "true"}, nil
+	}
+	injector := &fakePromptInjector{result: &BatchInjectionResult{}}
+	orch := &SwarmOrchestrator{
+		SessionOrchestrator: &fakeSessionCreator{result: original},
+		PaneLauncher:        launcher,
+		PromptInjector:      injector,
+	}
+	got, err := orch.Execute(ctx, plan, "work")
+	if err != nil || got == nil || got.Launch == nil || len(got.Errors) != 0 || got.Launch.Successful != 1 || len(got.Launch.Results) != 1 {
+		t.Fatalf("Execute = %+v, %v", got, err)
+	}
+	if receipt := got.Launch.Results[0]; receipt.PaneTarget != want || receipt.SessionName != name {
+		t.Fatalf("launch = %+v, want original %s (%s), replacement %s", receipt, name, want, other)
+	}
+	if len(injector.lastTargets) != 1 || injector.lastTargets[0].SessionPane != want {
+		t.Fatalf("prompt targets = %+v, want %s", injector.lastTargets, want)
+	}
+	if spec, err := client.ReadPaneLaunchSpecContext(ctx, want); err != nil || spec == nil || spec.Command != "true" {
+		t.Fatalf("original pane launch record = %+v, %v", spec, err)
+	}
+	if spec, err := client.ReadPaneLaunchSpecContext(ctx, other); err != nil || spec != nil {
+		t.Fatalf("replacement pane launch record = %+v, %v", spec, err)
 	}
 }
 

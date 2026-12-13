@@ -73,6 +73,10 @@ type SessionSpec struct {
 	AgentType string     `json:"agent_type"` // "cc", "cod", or "gmi"
 	PaneCount int        `json:"pane_count"`
 	Panes     []PaneSpec `json:"panes"`
+
+	// Set only on the execution copy after creation. A stored plan must
+	// never carry a tmux ID from a previous run.
+	launchID string
 }
 
 // PaneSpec describes a pane within a session.

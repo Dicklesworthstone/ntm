@@ -418,11 +418,10 @@ type BatchLaunchResult struct {
 	Errors     []error            `json:"-"`
 }
 
-// LaunchSession launches agents in all panes of a session spec, looking the
-// panes up under the session's name (LaunchSessionTarget with the name as the
-// target). It handles staggered launching to avoid rate limits.
+// LaunchSession uses the physical session ID bound during swarm creation.
+// The original name still identifies the planned pane titles and receipts.
 func (pl *PaneLauncher) LaunchSession(ctx context.Context, sessionSpec SessionSpec, staggerDelay time.Duration) (*BatchLaunchResult, error) {
-	return pl.LaunchSessionTarget(ctx, sessionSpec, sessionSpec.Name, staggerDelay)
+	return pl.LaunchSessionTarget(ctx, sessionSpec, sessionSpec.launchID, staggerDelay)
 }
 
 // LaunchSessionTarget launches agents in all panes of a session spec, looking

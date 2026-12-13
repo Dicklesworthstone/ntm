@@ -82,7 +82,7 @@ type CreateSessionResult struct {
 	// the meantime, so a caller that must act only on the session it created
 	// binds to this rather than to whatever the name resolves to afterwards.
 	// Nil when the session was not created or new-session's report of it
-	// could not be read (LifetimeErr); the steps then address the name.
+	// could not be read (LifetimeErr). Neither case permits setup or launch.
 	Lifetime    *tmux.SessionLifetime
 	LifetimeErr error
 	PaneIDs     []string
@@ -192,19 +192,14 @@ func (o *SessionOrchestrator) createSession(ctx context.Context, client *tmux.Cl
 	result.Created = true
 	if err != nil {
 		result.LifetimeErr = fmt.Errorf("identify the session created as %q: %w", spec.Name, err)
-	} else {
-		result.Lifetime = &lifetime
+		result.Error = result.LifetimeErr
+		return result
 	}
+	result.Lifetime = &lifetime
 
-	// Every later step addresses the session new-session created by its ID,
-	// not by name: the name may already resolve to other work (the created
-	// session killed or renamed and the name taken), which must not receive
-	// this session's panes and pane identities. Only without a readable
-	// report of the creation is the name all there is.
-	target := spec.Name
-	if result.Lifetime != nil {
-		target = result.Lifetime.ID
-	}
+	// Even the first pane lookup must address the session new-session
+	// reported. Other work may already have taken the requested name.
+	target := lifetime.ID
 
 	// Get the initial pane ID
 	panes, err := client.GetPanesContext(ctx, target)
@@ -711,13 +706,6 @@ func planWithSuccessfulSessions(plan *SwarmPlan, result *OrchestrationResult) *S
 		return plan
 	}
 
-	ok := make(map[string]struct{}, len(result.Sessions))
-	for _, sess := range result.Sessions {
-		if sess.Error == nil {
-			ok[sess.SessionName] = struct{}{}
-		}
-	}
-
 	filtered := &SwarmPlan{
 		CreatedAt:          plan.CreatedAt,
 		ScanDir:            plan.ScanDir,
@@ -728,10 +716,17 @@ func planWithSuccessfulSessions(plan *SwarmPlan, result *OrchestrationResult) *S
 		Ensemble:           plan.Ensemble,
 	}
 
-	for _, sess := range plan.Sessions {
-		if _, keep := ok[sess.Name]; !keep {
+	// CreateSessionsContext returns one receipt per attempted session in
+	// plan order. A failed duplicate must not inherit another attempt's ID.
+	for i, sess := range plan.Sessions {
+		if i >= len(result.Sessions) {
+			break
+		}
+		created := result.Sessions[i]
+		if created.Error != nil || created.SessionName != sess.Name || created.Lifetime == nil || created.Lifetime.ID == "" {
 			continue
 		}
+		sess.launchID = created.Lifetime.ID
 		filtered.Sessions = append(filtered.Sessions, sess)
 		filtered.TotalAgents += sess.PaneCount
 		switch sess.AgentType {

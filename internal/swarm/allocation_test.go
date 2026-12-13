@@ -1,9 +1,11 @@
 package swarm
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/Dicklesworthstone/ntm/internal/config"
+	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
 
 func testSwarmConfig() *config.SwarmConfig {
@@ -458,8 +460,8 @@ func TestAllocationCalculator_NilConfigAndAgyAllocation(t *testing.T) {
 		t.Fatalf("TotalAgy=%d TotalAgents=%d, want 3 and 7", plan.TotalAgy, plan.TotalAgents)
 	}
 	results := make([]CreateSessionResult, 0, len(plan.Sessions))
-	for _, s := range plan.Sessions {
-		results = append(results, CreateSessionResult{SessionName: s.Name})
+	for i, s := range plan.Sessions {
+		results = append(results, CreateSessionResult{SessionName: s.Name, Lifetime: &tmux.SessionLifetime{ID: fmt.Sprintf("$%d", i)}})
 	}
 	filtered := planWithSuccessfulSessions(plan, &OrchestrationResult{Sessions: results})
 	if filtered.TotalAgy != 3 || filtered.TotalAgents != 7 {
