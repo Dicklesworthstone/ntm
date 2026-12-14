@@ -1,6 +1,7 @@
 package robot
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -158,6 +159,94 @@ func TestRobotContextDistinguishesEstimatedWindows(t *testing.T) {
 		if len(usage) != 1 || usage["%51"] != 90 {
 			t.Fatalf("%s readings = %v, want only the configured window", source, usage)
 		}
+	}
+}
+
+func TestRoutePreservesUnknownContext(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
+	installRouteIdentityTmux(t)
+	prevProcess, prevCwd, prevPath := transcriptUsageForProcess, transcriptUsageForCwd, paneCurrentPath
+	t.Cleanup(func() {
+		transcriptUsageForProcess, transcriptUsageForCwd, paneCurrentPath = prevProcess, prevCwd, prevPath
+	})
+	paneCurrentPath = func(string) (string, bool) { return "", false }
+	transcriptUsageForCwd = func(string, string) (*ntmctx.TranscriptUsage, bool) { return nil, false }
+
+	tests := []struct {
+		name           string
+		unknownSource  string
+		measuredUsage  int
+		allUnknown     bool
+		excludeKnown   bool
+		contextOnly    bool
+		firstMeasured  bool
+		wantPane       string
+		wantUsage      float64
+		wantCandidates int
+	}{
+		{name: "provisional window is neutral", unknownSource: "estimated", measuredUsage: 40, wantPane: "%51", wantUsage: 40, wantCandidates: 2},
+		{name: "context-only ranking keeps unknown neutral", unknownSource: "estimated", measuredUsage: 40, contextOnly: true, wantPane: "%51", wantUsage: 40, wantCandidates: 2},
+		{name: "scrollback estimate is not measured capacity", unknownSource: "missing", measuredUsage: 40, wantPane: "%51", wantUsage: 40, wantCandidates: 2},
+		{name: "idle process-bound occupancy remains measured", unknownSource: "stale", firstMeasured: true, measuredUsage: 40, wantPane: "%51", wantUsage: 40, wantCandidates: 1},
+		{name: "measured zero remains known", unknownSource: "missing", measuredUsage: 0, wantPane: "%51", wantUsage: 0, wantCandidates: 2},
+		{name: "no measurements still permits routing", unknownSource: "missing", allUnknown: true, wantPane: "%41", wantUsage: 0, wantCandidates: 2},
+		{name: "imputed fullness does not exclude unknown", unknownSource: "estimated", measuredUsage: 95, wantPane: "%41", wantUsage: 95, wantCandidates: 1},
+		{name: "explicit filters define the scoring cohort", unknownSource: "estimated", measuredUsage: 40, excludeKnown: true, wantPane: "%41", wantUsage: 0, wantCandidates: 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			transcriptUsageForProcess = func(_ string, pid int) (*ntmctx.TranscriptUsage, bool) {
+				usage := &ntmctx.TranscriptUsage{ContextWindow: 200000, UpdatedAt: time.Now()}
+				if pid == 1051 {
+					usage.Tokens = tt.measuredUsage * 2000
+					return usage, !tt.allUnknown
+				}
+				if pid != 1041 || tt.unknownSource == "missing" {
+					return nil, false
+				}
+				if tt.unknownSource == "estimated" {
+					usage.WindowEstimated = true
+				} else {
+					usage.Tokens = 190000
+					usage.UpdatedAt = time.Now().Add(-ntmctx.TranscriptFreshness - time.Minute)
+				}
+				return usage, true
+			}
+			cfg := config.Default()
+			if tt.contextOnly {
+				cfg.Routing.ContextWeight, cfg.Routing.StateWeight, cfg.Routing.RecencyWeight = 1, 0, 0
+			}
+			opts := RouteOptions{Session: "route-identity", Strategy: StrategyLeastLoaded, Config: cfg, NoPersist: true}
+			if tt.excludeKnown {
+				opts.ExcludePaneIDs = []string{"%51"}
+			}
+
+			output, code := GetRoute(opts)
+			if code != 0 || !output.Success || len(output.Candidates) != tt.wantCandidates {
+				t.Fatalf("route = %+v, code %d; want %d candidates", output, code, tt.wantCandidates)
+			}
+			for _, candidate := range output.Candidates {
+				wantImputed := (candidate.PaneID == "%41" && !tt.firstMeasured) || tt.allUnknown
+				if candidate.ContextUsage != tt.wantUsage || candidate.ContextImputed != wantImputed {
+					t.Errorf("candidate = %+v, want context %v imputed=%t", candidate, tt.wantUsage, wantImputed)
+				}
+			}
+			recommendation, err := GetRouteRecommendation(opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for surface, rec := range map[string]*RouteRecommendation{"robot": output.Recommendation, "send": recommendation} {
+				if rec == nil || rec.PaneID != tt.wantPane || rec.ContextUsage != tt.wantUsage || rec.ContextImputed != (tt.wantPane == "%41") {
+					t.Errorf("%s recommendation = %+v, want %s with context %v imputed=%t", surface, rec, tt.wantPane, tt.wantUsage, tt.wantPane == "%41")
+				}
+			}
+			encoded, err := json.Marshal(output)
+			if err != nil || strings.Contains(string(encoded), `"context_imputed":true`) == tt.firstMeasured {
+				t.Errorf("robot JSON must identify scoring estimates: %s, %v", encoded, err)
+			}
+		})
 	}
 }
 

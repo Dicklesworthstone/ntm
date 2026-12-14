@@ -278,13 +278,14 @@ type RouteReservationSummary struct {
 
 // RouteRecommendation contains the recommended agent for routing.
 type RouteRecommendation struct {
-	PaneID       string  `json:"pane_id"`
-	PaneIndex    int     `json:"pane_index"`
-	AgentType    string  `json:"agent_type"`
-	Score        float64 `json:"score"`
-	Reason       string  `json:"reason"`
-	ContextUsage float64 `json:"context_usage"`
-	State        string  `json:"state"`
+	PaneID         string  `json:"pane_id"`
+	PaneIndex      int     `json:"pane_index"`
+	AgentType      string  `json:"agent_type"`
+	Score          float64 `json:"score"`
+	Reason         string  `json:"reason"`
+	ContextUsage   float64 `json:"context_usage"`
+	ContextImputed bool    `json:"context_imputed,omitempty"`
+	State          string  `json:"state"`
 	// ReservationWarning names files in the routed message that other agents
 	// hold live Agent Mail reservations for; absent when there are none or
 	// reservations are not wired (affinity off).
@@ -293,14 +294,15 @@ type RouteRecommendation struct {
 
 // RouteCandidate represents an agent that was considered for routing.
 type RouteCandidate struct {
-	PaneID       string  `json:"pane_id"`
-	PaneIndex    int     `json:"pane_index"`
-	AgentType    string  `json:"agent_type"`
-	Score        float64 `json:"score"`
-	ContextUsage float64 `json:"context_usage"`
-	State        string  `json:"state"`
-	StateScore   float64 `json:"state_score"`
-	RecencyScore float64 `json:"recency_score"`
+	PaneID         string  `json:"pane_id"`
+	PaneIndex      int     `json:"pane_index"`
+	AgentType      string  `json:"agent_type"`
+	Score          float64 `json:"score"`
+	ContextUsage   float64 `json:"context_usage"`
+	ContextImputed bool    `json:"context_imputed,omitempty"`
+	State          string  `json:"state"`
+	StateScore     float64 `json:"state_score"`
+	RecencyScore   float64 `json:"recency_score"`
 	// AffinityMatch is the fraction (0-1) of files named in the routed
 	// message that this agent holds live Agent Mail reservations for;
 	// absent when the agent holds none (or reservations are not wired).
@@ -443,17 +445,11 @@ func GetRoute(opts RouteOptions) (*RouteOutput, int) {
 		// Build scored agent from the activity classifier's authoritative state.
 		agent := scoredAgentForRouting(pane, agentType, activity, contextUsage)
 
-		// Calculate score components
-		agent.ScoreDetail = scorer.calculateScoreComponents(&agent, opts.Prompt)
-
 		// Check exclusion rules
 		excluded, reason := excludeRouteAgent(scorer, &agent, pane, opts.Prompt)
 		if excluded {
 			agent.Excluded = true
 			agent.ExcludeReason = reason
-			agent.Score = 0
-		} else {
-			agent.Score = scorer.calculateFinalScore(&agent)
 		}
 
 		agents = append(agents, agent)
@@ -464,6 +460,7 @@ func GetRoute(opts RouteOptions) (*RouteOutput, int) {
 	if len(opts.ExcludePanes) > 0 || len(opts.ExcludePaneIDs) > 0 {
 		agents = ExcludePanes(agents, opts.ExcludePanes, opts.ExcludePaneIDs)
 	}
+	scorer.scoreRoutingAgents(agents, opts.Prompt)
 
 	// Build candidates and excluded lists
 	for _, agent := range agents {
@@ -477,15 +474,16 @@ func GetRoute(opts RouteOptions) (*RouteOutput, int) {
 			})
 		} else {
 			output.Candidates = append(output.Candidates, RouteCandidate{
-				PaneID:        agent.PaneID,
-				PaneIndex:     agent.PaneIndex,
-				AgentType:     agent.AgentType,
-				Score:         agent.Score,
-				ContextUsage:  agent.ContextUsage,
-				State:         string(agent.State),
-				StateScore:    agent.ScoreDetail.StateScore,
-				RecencyScore:  agent.ScoreDetail.RecencyScore,
-				AffinityMatch: agent.ScoreDetail.AffinityMatch,
+				PaneID:         agent.PaneID,
+				PaneIndex:      agent.PaneIndex,
+				AgentType:      agent.AgentType,
+				Score:          agent.Score,
+				ContextUsage:   agent.ContextUsage,
+				ContextImputed: agent.ContextImputed,
+				State:          string(agent.State),
+				StateScore:     agent.ScoreDetail.StateScore,
+				RecencyScore:   agent.ScoreDetail.RecencyScore,
+				AffinityMatch:  agent.ScoreDetail.AffinityMatch,
 			})
 		}
 	}
@@ -518,6 +516,7 @@ func GetRoute(opts RouteOptions) (*RouteOutput, int) {
 			Score:              result.Selected.Score,
 			Reason:             result.Reason,
 			ContextUsage:       result.Selected.ContextUsage,
+			ContextImputed:     result.Selected.ContextImputed,
 			State:              string(result.Selected.State),
 			ReservationWarning: routeReservationWarning(scorer, opts.Prompt, result.Selected.PaneID),
 		}
@@ -781,6 +780,7 @@ func GetRouteRecommendation(opts RouteOptions) (*RouteRecommendation, error) {
 	if len(opts.ExcludePanes) > 0 || len(opts.ExcludePaneIDs) > 0 {
 		agents = ExcludePanes(agents, opts.ExcludePanes, opts.ExcludePaneIDs)
 	}
+	scorer.scoreRoutingAgents(agents, opts.Prompt)
 
 	// Route with persisted per-session state, ADVANCING it on selection: this
 	// is the send path, so sticky and round-robin must be real across
@@ -825,6 +825,7 @@ func GetRouteRecommendation(opts RouteOptions) (*RouteRecommendation, error) {
 		Score:              result.Selected.Score,
 		Reason:             result.Reason,
 		ContextUsage:       result.Selected.ContextUsage,
+		ContextImputed:     result.Selected.ContextImputed,
 		State:              string(result.Selected.State),
 		ReservationWarning: routeReservationWarning(scorer, opts.Prompt, result.Selected.PaneID),
 	}, nil

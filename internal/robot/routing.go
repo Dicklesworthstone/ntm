@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Dicklesworthstone/ntm/internal/agentmail"
+	"github.com/Dicklesworthstone/ntm/internal/assign"
 	"github.com/Dicklesworthstone/ntm/internal/config"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 	"github.com/Dicklesworthstone/ntm/internal/util"
@@ -89,26 +90,30 @@ func getContextUsageByPane(session string) map[string]float64 {
 
 	usage := make(map[string]float64, len(output.Agents))
 	for _, agent := range output.Agents {
-		if agent.PaneID != "" && !agent.WindowEstimated {
+		// An idle session may retain its measured occupancy beyond the
+		// freshness interval. Medium confidence alone does not make it an
+		// estimate; provisional windows and scrollback heuristics do.
+		if agent.PaneID != "" && !agent.WindowEstimated &&
+			(agent.Confidence == "high" || agent.Confidence == "medium") &&
+			(agent.Source == "transcript" || agent.Source == "status_bar") {
 			usage[agent.PaneID] = agent.UsagePercent
 		}
 	}
 	return usage
 }
 
-func contextUsageForPane(usage map[string]float64, paneID string) float64 {
-	if usage == nil {
-		return 0
+func contextUsageForPane(usage map[string]float64, paneID string) (float64, bool) {
+	value, ok := usage[paneID]
+	if !ok || paneID == "" || math.IsNaN(value) || math.IsInf(value, 0) || value < 0 || value > 100 {
+		return 0, false
 	}
-	if value, ok := usage[paneID]; ok {
-		return value
-	}
-	return 0
+	return value, true
 }
 
 // scoredAgentForRouting keeps every route surface aligned with the activity
 // classifier's authoritative pane state, including live rate-limit evidence.
 func scoredAgentForRouting(pane tmux.Pane, agentType string, activity *AgentActivity, contextUsage map[string]float64) ScoredAgent {
+	usage, known := contextUsageForPane(contextUsage, pane.ID)
 	return ScoredAgent{
 		PaneID:             pane.ID,
 		AgentType:          agentType,
@@ -117,7 +122,8 @@ func scoredAgentForRouting(pane tmux.Pane, agentType string, activity *AgentActi
 		State:              activity.State,
 		Confidence:         activity.Confidence,
 		Velocity:           activity.Velocity,
-		ContextUsage:       contextUsageForPane(contextUsage, pane.ID),
+		ContextUsage:       usage,
+		ContextImputed:     !known,
 		LastActivity:       activity.LastOutput,
 		HealthState:        deriveHealthState(activity.State),
 		RateLimited:        activity.RateLimited,
@@ -142,6 +148,10 @@ type ScoredAgent struct {
 
 	// Context usage (from robot-context, 0-100)
 	ContextUsage float64 `json:"context_usage"`
+	// ContextImputed marks a scoring estimate, not a measured capacity.
+	// Unknown readings use the targeted cohort's measured mean and cannot
+	// trigger context exclusion thresholds.
+	ContextImputed bool `json:"context_imputed,omitempty"`
 
 	// Last activity timestamp
 	LastActivity time.Time `json:"last_activity"`
@@ -756,24 +766,40 @@ func (s *AgentScorer) ScoreAgents(session string, prompt string) ([]ScoredAgent,
 		// Build scored agent from the same classification used by route APIs.
 		agent := scoredAgentForRouting(pane, agentType, activity, contextUsage)
 
-		// Calculate score components
-		agent.ScoreDetail = s.calculateScoreComponents(&agent, prompt)
-
 		// Check exclusion rules first
 		excluded, reason := excludeRouteAgent(s, &agent, pane, prompt)
 		if excluded {
 			agent.Excluded = true
 			agent.ExcludeReason = reason
-			agent.Score = 0
-		} else {
-			// Calculate final score
-			agent.Score = s.calculateFinalScore(&agent)
 		}
 
 		scored = append(scored, agent)
 	}
 
+	s.scoreRoutingAgents(scored, prompt)
 	return scored, nil
+}
+
+// scoreRoutingAgents keeps unknown context neutral against the measured panes
+// in this routing cohort. Recompute after explicit filters so previews and real
+// sends score the same targets, even when every remaining reading is unknown.
+func (s *AgentScorer) scoreRoutingAgents(agents []ScoredAgent, prompt string) {
+	readings := make([]assign.ContextReading, len(agents))
+	for i, agent := range agents {
+		readings[i] = assign.ContextReading{Usage: agent.ContextUsage / 100, Unknown: agent.ContextImputed}
+	}
+	usages := assign.PlanContextUsages(readings)
+	for i := range agents {
+		agent := &agents[i]
+		if agent.ContextImputed {
+			agent.ContextUsage = usages[i] * 100
+		}
+		agent.ScoreDetail = s.calculateScoreComponents(agent, prompt)
+		agent.Score = 0
+		if !agent.Excluded {
+			agent.Score = s.calculateFinalScore(agent)
+		}
+	}
 }
 
 // calculateScoreComponents computes individual score components.
@@ -933,7 +959,7 @@ func (s *AgentScorer) checkExclusion(agent *ScoredAgent) (bool, string) {
 	}
 
 	// High context usage
-	if agent.ContextUsage > s.config.ExcludeContextAbove {
+	if !agent.ContextImputed && agent.ContextUsage > s.config.ExcludeContextAbove {
 		return true, "context usage above threshold"
 	}
 
@@ -1157,7 +1183,8 @@ func (s *LeastLoadedStrategy) Select(agents []ScoredAgent, ctx RoutingContext) *
 		if agents[i].Excluded {
 			continue
 		}
-		if best == nil || agents[i].Score > best.Score {
+		if best == nil || agents[i].Score > best.Score ||
+			(agents[i].Score == best.Score && best.ContextImputed && !agents[i].ContextImputed) {
 			best = &agents[i]
 		}
 	}
@@ -1450,7 +1477,8 @@ func (s *AffinityStrategy) Select(agents []ScoredAgent, ctx RoutingContext) *Sco
 			continue
 		}
 		bestMatch := best.ScoreDetail.AffinityMatch
-		if match > bestMatch || (match == bestMatch && candidate.Score > best.Score) {
+		if match > bestMatch || (match == bestMatch && (candidate.Score > best.Score ||
+			(candidate.Score == best.Score && best.ContextImputed && !candidate.ContextImputed))) {
 			best = candidate
 		}
 	}
@@ -1585,7 +1613,7 @@ func hasHardRoutingBlock(a ScoredAgent) bool {
 	case excludeReasonPaneDead, excludeReasonAgentCLIDead, excludeReasonProcessUnavailable, excludeReasonRotationPending, excludeReasonServicePane, excludeReasonReservedByAnother:
 		return true
 	}
-	if a.ContextUsage >= maxRelaxedContextUsage {
+	if !a.ContextImputed && a.ContextUsage >= maxRelaxedContextUsage {
 		return true
 	}
 	return false
