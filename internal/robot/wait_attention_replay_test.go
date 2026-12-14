@@ -224,6 +224,13 @@ func TestAttentionMultiWindowDigestKeysAndStoredRoundTrip(t *testing.T) {
 	}
 }
 
+// checkAttentionConditionsWithFeed is a test-only convenience wrapper for
+// one-shot attention checks against an explicit feed (falling back to
+// GetAttentionFeed when nil).
+func checkAttentionConditionsWithFeed(feed *AttentionFeed, conditions []string, sinceCursor int64, session, profile string) *AttentionConditionResult {
+	return checkAttentionConditionsWithFeedAndState(feed, conditions, sinceCursor, session, profile, &attentionWaitState{})
+}
+
 // checkAttentionConditions is a test-only convenience wrapper for one-shot
 // attention checks against the global attention feed.
 func checkAttentionConditions(conditions []string, sinceCursor int64, session, profile string) *AttentionConditionResult {

@@ -1013,12 +1013,6 @@ func newAttentionConditionResult(condition string, observedCursor, nextCursor, o
 	}
 }
 
-// checkAttentionConditionsWithFeed checks attention conditions against an explicit
-// feed (falling back to GetAttentionFeed when nil).
-func checkAttentionConditionsWithFeed(feed *AttentionFeed, conditions []string, sinceCursor int64, session, profile string) *AttentionConditionResult {
-	return checkAttentionConditionsWithFeedAndState(feed, conditions, sinceCursor, session, profile, &attentionWaitState{})
-}
-
 // checkAttentionConditionsWithState preserves witnesses across bounded replay
 // pages for a single wait. The stateless wrapper keeps one-shot checks isolated.
 func checkAttentionConditionsWithState(conditions []string, sinceCursor int64, session, profile string, waitState *attentionWaitState) *AttentionConditionResult {
