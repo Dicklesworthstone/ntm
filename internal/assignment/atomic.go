@@ -24,6 +24,19 @@ const (
 	DispatchSent    DispatchState = "sent"
 )
 
+// LastOperationAt includes retries of the same generation. An old creation
+// time alone says nothing about how long a dispatch or clear has stalled.
+func (a *Assignment) LastOperationAt() time.Time {
+	last := a.AssignedAt
+	for _, at := range []*time.Time{a.ClaimStartedAt, a.ClaimedAt, a.ReservationStartedAt,
+		a.DispatchStartedAt, a.DispatchedAt, a.StartedAt, a.ClearStartedAt} {
+		if at != nil && at.After(last) {
+			last = *at
+		}
+	}
+	return last
+}
+
 // ClaimState records the crash-recovery state of the external Beads claim.
 type ClaimState string
 

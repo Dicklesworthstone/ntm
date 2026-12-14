@@ -81,6 +81,9 @@ type DetectionConfig struct {
 	// IdleHoldReason lets assign --watch recheck tracker eligibility for
 	// delivered work. A failed read never establishes a hold.
 	IdleHoldReason func(context.Context, string, *assignment.Assignment) (string, error)
+	// ReportProblem surfaces stalled holds and rejected checks to the watch
+	// operator. Messages never include captured pane output or prompt text.
+	ReportProblem func(*assignment.Assignment, string)
 }
 
 // DefaultConfig returns sensible default configuration
@@ -109,7 +112,8 @@ type CompletionDetector struct {
 	mu                 sync.RWMutex
 	activityTracker    map[string]*activityState // durable pane target -> activity state
 	recentEvents       map[string]time.Time      // assignment attempt key -> last event time (for dedup)
-	brAvailable        *bool                     // nil = unknown, cached after first check
+	recentProblems     map[string]time.Time
+	brAvailable        *bool // nil = unknown, cached after first check
 	observer           *statuspkg.SessionObserver
 	terminalReconciler TerminalReconciler
 	consumerToken      string
@@ -328,6 +332,7 @@ func (d *CompletionDetector) checkAll(ctx context.Context, events chan<- Complet
 			applied, reconcileErr := d.reconcileTerminalBarrier(ctx, a)
 			if reconcileErr != nil {
 				slog.Warn("failed to resume assignment terminal reconciliation", "bead", a.BeadID, "error", reconcileErr)
+				d.reportProblem(a, "terminal cleanup failed; inspect the claim and reservations", time.Now())
 				if ctx.Err() != nil {
 					return
 				}
@@ -347,6 +352,7 @@ func (d *CompletionDetector) checkAll(ctx context.Context, events chan<- Complet
 			continue
 		}
 		if !assignmentEligibleForCompletionScan(a) {
+			d.reportUnscannedHold(a, time.Now())
 			continue
 		}
 		select {
@@ -362,12 +368,14 @@ func (d *CompletionDetector) checkAll(ctx context.Context, events chan<- Complet
 					return
 				}
 				slog.Warn("completion detector rejected assignment", "bead", a.BeadID, "error", checkErr)
+				d.reportProblem(a, "cannot verify the assigned pane; check its identity and session", time.Now())
 				continue
 			}
 			if event != nil {
 				applied, persistErr := d.persistCompletionEvent(ctx, a, event)
 				if persistErr != nil {
 					slog.Warn("failed to persist assignment completion", "bead", a.BeadID, "error", persistErr)
+					d.reportProblem(a, "could not record completion; check the ledger, claim and reservations", time.Now())
 					if ctx.Err() != nil {
 						return
 					}
@@ -388,6 +396,47 @@ func (d *CompletionDetector) checkAll(ctx context.Context, events chan<- Complet
 				}
 			}
 		}
+	}
+}
+
+// Report each distinct condition once per minute per attempt. A new owner
+// of the same physical pane must not inherit a previous owner's silence.
+func (d *CompletionDetector) reportProblem(a *assignment.Assignment, reason string, now time.Time) {
+	if d.Config.ReportProblem == nil || a == nil {
+		return
+	}
+	key := assignmentAttemptKey(a) + ":" + reason
+	d.mu.Lock()
+	if until, exists := d.recentProblems[key]; exists && now.Before(until) {
+		d.mu.Unlock()
+		return
+	}
+	if d.recentProblems == nil {
+		d.recentProblems = make(map[string]time.Time)
+	}
+	for k, until := range d.recentProblems {
+		if !now.Before(until) {
+			delete(d.recentProblems, k)
+		}
+	}
+	d.recentProblems[key] = now.Add(time.Minute)
+	d.mu.Unlock()
+	d.Config.ReportProblem(a, reason)
+}
+
+func (d *CompletionDetector) reportUnscannedHold(a *assignment.Assignment, now time.Time) {
+	if a == nil || d.Config.ReportProblem == nil || now.Sub(a.LastOperationAt()) < d.Config.IdleThreshold {
+		return
+	}
+	switch {
+	case a.DispatchState == assignment.DispatchSending:
+		d.reportProblem(a, "delivery outcome unknown; verify receipt in the pane before clearing or retrying", now)
+	case a.ClearState != assignment.ClearStateNone:
+		d.reportProblem(a, "unfinished cleanup; inspect reservations and resume the original clear or handoff", now)
+	case a.DispatchState == assignment.DispatchPending:
+		d.reportProblem(a, "delivery pending; inspect the claim and retry the original assignment or clear it", now)
+	default:
+		d.reportProblem(a, "delivery state unverified; inspect the assignment before clearing it", now)
 	}
 }
 
@@ -1104,9 +1153,9 @@ func (d *CompletionDetector) checkIdle(a *assignment.Assignment, output string, 
 
 	// Output unchanged - check for idle timeout after burst
 	if state.burstActive && time.Since(state.lastOutputTime) >= d.Config.IdleThreshold {
-		// Reset state
-		state.burstActive = false
-
+		// Keep this attempt armed until emitCompletionEvent has claimed
+		// the durable event. A failed write must not require new output
+		// from the very pane that has stopped producing it.
 		return &CompletionEvent{
 			Pane:       a.Pane,
 			PaneTarget: strings.TrimSpace(a.DispatchTarget),

@@ -1291,6 +1291,9 @@ func (w *WatchLoop) Run(ctx context.Context) error {
 		idleThreshold = config.DefaultAssignIdleThreshold
 	}
 	detectorCfg := completion.DetectionConfig{
+		ReportProblem: func(a *assignment.Assignment, reason string) {
+			w.logf("Assignment %s on pane %d (%s/%s): %s", a.BeadID, a.Pane, a.Status, a.DispatchState, reason)
+		},
 		PollInterval:      assignWatchInterval,
 		IdleThreshold:     idleThreshold,
 		RetryOnError:      true,

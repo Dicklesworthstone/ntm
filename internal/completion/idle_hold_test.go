@@ -3,12 +3,80 @@ package completion
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/Dicklesworthstone/ntm/internal/assignment"
 	statuspkg "github.com/Dicklesworthstone/ntm/internal/status"
 )
+
+func TestIdleTimeoutRetriesUntilDurable(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	const session = "idle-retry"
+	store := assignment.NewStore(session)
+	a, err := store.Assign("bd-stalled", "Task", 1, "codex", "CodexOne", "work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := DefaultConfig()
+	d := NewWithConfig(session, store, cfg)
+	if d.checkIdle(a, "silent", a.AssignedAt) != nil {
+		t.Fatal("timed out on first observation")
+	}
+	target := assignmentTargetKey(a)
+	d.activityTracker[target].lastOutputTime = time.Now().Add(-2 * cfg.IdleThreshold)
+	first := d.checkIdle(a, "silent", a.AssignedAt)
+	if first == nil {
+		t.Fatal("expected idle timeout")
+	}
+	// Model a failed write with no change to the underlying assignment.
+	d.Store = assignment.NewStore("no-such-generation")
+	if applied, _ := d.persistCompletionEvent(t.Context(), a, first); applied {
+		t.Fatal("persisted to a ledger without this generation")
+	}
+	d.Store = store
+	retry := d.checkIdle(a, "silent", a.AssignedAt)
+	if retry == nil || retry.Method != MethodIdle {
+		t.Fatal("lost the idle event while the pane remained silent")
+	}
+	retry.IsFailed, retry.FailReason = true, "stalled"
+	if ok, err := d.persistCompletionEvent(t.Context(), a, retry); err != nil || !ok {
+		t.Fatalf("retry applied=%v err=%v", ok, err)
+	}
+	if row := store.Get(a.BeadID); row.Status != assignment.StatusFailed || row.PendingCompletionEventID == "" {
+		t.Fatalf("missing durable failure: %+v", row)
+	}
+}
+
+func TestUnscannedHoldReportsByAttemptAndCondition(t *testing.T) {
+	now := time.Now()
+	old := now.Add(-time.Hour)
+	var warnings []string
+	cfg := DefaultConfig()
+	cfg.ReportProblem = func(_ *assignment.Assignment, message string) { warnings = append(warnings, message) }
+	d := NewWithConfig("held", assignment.NewStore("held"), cfg)
+	a := &assignment.Assignment{BeadID: "bd-held", OccupancyKey: "%8", Status: assignment.StatusClaimed,
+		DispatchState: assignment.DispatchSending, AssignedAt: old, DispatchStartedAt: &now, IdempotencyKey: "one"}
+	d.reportUnscannedHold(a, now)
+	if len(warnings) != 0 {
+		t.Fatal("warned about a just-started retry")
+	}
+	a.DispatchStartedAt = &old
+	d.reportUnscannedHold(a, now)
+	d.reportUnscannedHold(a, now.Add(time.Second))
+	d.reportUnscannedHold(a, now.Add(time.Minute))
+	a.IdempotencyKey = "two"
+	d.reportUnscannedHold(a, now.Add(time.Minute))
+	a.DispatchState = assignment.DispatchPending
+	d.reportUnscannedHold(a, now.Add(time.Minute))
+	a.ClearState = assignment.ClearStateLeasesReleased
+	d.reportUnscannedHold(a, now.Add(time.Minute))
+	if len(warnings) != 5 || !strings.Contains(warnings[0], "outcome unknown") ||
+		!strings.Contains(warnings[3], "delivery pending") || !strings.Contains(warnings[4], "cleanup") {
+		t.Fatalf("warnings = %q", warnings)
+	}
+}
 
 func TestIdleHoldRequiresSafePaneAndSentAssignment(t *testing.T) {
 	cfg := DefaultConfig()
