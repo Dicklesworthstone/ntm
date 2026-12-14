@@ -143,7 +143,7 @@ func LiveDecisionModal(content string, agentType AgentType, paneWidth int) (moda
 			return "lsp recommendation", true
 		}
 	}
-	if TrustDialogVisible(trimTrailingBlankLines(content)) {
+	if TrustDialogVisible(trimTrailingBlankLines(content), canonical) {
 		return "workspace trust dialog", true
 	}
 	return "", false
@@ -372,72 +372,74 @@ func ClaudeLSPRecommendation(content string, paneWidth int) string {
 }
 
 var (
-	trustDialogChoicePattern = regexp.MustCompile(`(?i)^\s*([❯›>]\s*)?(?:[1-9]\.\s+)?(yes|no|trust and continue|back to agent command center)\b.*$`)
+	trustDialogChoicePattern = regexp.MustCompile(`(?i)^\s*([❯›>]\s*)?(?:([1-9])\.\s+)?(yes\b.*|no\b.*|trust and continue|back to agent command center)\s*$`)
 	trustDialogHotkeyPattern = regexp.MustCompile(`(?i)[\t ]{2,}([yn])\s*$`)
-	trustDialogStatusPattern = regexp.MustCompile(`(?i)^auto\s*·\s*[^·\r\n]+\s*·\s*(?:minimal|low|medium|high|xhigh|max|auto)$`)
+	dialogControlFooter      = regexp.MustCompile(`(?i)^(?:press\s+)?` + dialogControlHint + `(?:\s*(?:[·•]|\bor\b)\s*` + dialogControlHint + `)*$`)
+	// Provider chrome observed in GH#437. Match complete rows so ordinary
+	// response text cannot keep an old menu actionable.
+	codexDialogFooterPattern       = regexp.MustCompile(`^enter\s+continue\s*·\s*esc\s+back\s*·\s*⌃c\s+quit$`)
+	antigravityDialogStatusPattern = regexp.MustCompile(`^auto\s*·\s*gemini\s+[\p{L}\p{N}][\p{L}\p{N} ._-]*\s*·\s*(?:minimal|low|medium|high|xhigh)$`)
 )
 
-// TrustDialogVisible reports a live workspace-trust decision frame, not just
-// a trust phrase in a transcript. Unlike the advisory health detector above,
-// this predicate is strict enough to gate prompt delivery: a current yes/no
-// menu must end the capture and show confirmation chrome or explicit y/n
-// hotkeys. A new composer, a response, or a closing Markdown fence below the
-// menu proves it is history and never blocks delivery.
-//
-// No choice is made here. A menu without a selected cursor still owns input,
-// and therefore still blocks a normal send, even if it cannot yet be answered
-// safely by --robot-answer-dialog. This also covers agent families for which
-// the generic composer readiness check has no known composer glyph.
-func TrustDialogVisible(content string) bool {
-	// A completed tool may print an entire trust screen. Its indented output
-	// does not own input, even when it is the last text in the viewport.
-	lines := strings.Split(strings.TrimSpace(AntigravityOutputOutsideToolResults(content)), "\n")
-	confirm, yes, no := false, false, false
-	status, codexChoices := false, false
-	choices, hotkeys := 0, 0
-	first := len(lines)
-	for i := len(lines) - 1; i >= 0; i-- {
-		line := strings.TrimSpace(lines[i])
-		if line == "" {
+const dialogControlHint = `(?:enter(?:\s+to)?\s+(?:confirm|continue)|esc(?:ape)?(?:\s+to)?\s+(?:cancel|(?:go\s+)?back)|↑/↓(?:\s+to)?\s+navigate)`
+
+// ValidateDialogFooter checks every visible row after an option block. It is
+// shared by delivery guards and robot dialog inspection so both require the
+// same live controls. Provider status chrome is unique and terminal; it never
+// substitutes for controls or validates another provider's menu.
+func ValidateDialogFooter(lines []string, provider AgentType, inputMode string) (found, valid bool) {
+	navigationFooter, terminalChromeSeen := false, false
+	provider = provider.Canonical()
+	for _, line := range lines {
+		text := strings.ToLower(strings.TrimSpace(stripANSICodes(line)))
+		if text == "" {
 			continue
 		}
-		lower := strings.ToLower(line)
-		if choices == 0 && !status && trustDialogStatusPattern.MatchString(line) {
-			status = true
+		if terminalChromeSeen {
+			return false, false
+		}
+		controlText := text
+		if strings.HasPrefix(controlText, "·") || strings.HasPrefix(controlText, "•") {
+			// Narrow panes may wrap a separator onto the next control row.
+			// It cannot begin a footer, repeat, or prefix provider status.
+			if !found {
+				return false, false
+			}
+			if strings.HasPrefix(controlText, "·") {
+				controlText = strings.TrimPrefix(controlText, "·")
+			} else {
+				controlText = strings.TrimPrefix(controlText, "•")
+			}
+			controlText = strings.TrimSpace(controlText)
+		}
+		navigation := strings.Contains(controlText, "↑/↓") && strings.Contains(controlText, "navigate")
+		legacyControl := (strings.Contains(controlText, "enter") && strings.Contains(controlText, "confirm")) ||
+			(strings.Contains(controlText, "esc") && strings.Contains(controlText, "cancel")) || navigation
+		if legacyControl && dialogControlFooter.MatchString(controlText) {
+			found = true
+			navigationFooter = navigationFooter || navigation
 			continue
 		}
-		if choices == 0 && !strings.HasPrefix(lower, ">") &&
-			((strings.Contains(lower, "enter") && strings.Contains(lower, "confirm")) ||
-				(strings.Contains(lower, "esc") && strings.Contains(lower, "cancel")) ||
-				strings.Join(strings.Fields(lower), " ") == "enter continue · esc back · ⌃c quit") {
-			confirm = true
+		if provider == AgentTypeCodex && codexDialogFooterPattern.MatchString(text) {
+			found, terminalChromeSeen = true, true
 			continue
 		}
-		match := trustDialogChoicePattern.FindStringSubmatch(line)
-		if match == nil {
-			break
+		if provider == AgentTypeAntigravity && inputMode == "cursor" && navigationFooter &&
+			antigravityDialogStatusPattern.MatchString(text) {
+			terminalChromeSeen = true
+			continue
 		}
-		first = i
-		choices++
-		if choices > 9 {
-			return false
-		}
-		decision := strings.ToLower(match[2])
-		yes = yes || decision == "yes" || decision == "trust and continue"
-		no = no || decision == "no" || decision == "back to agent command center"
-		codexChoices = codexChoices || decision == "trust and continue" || decision == "back to agent command center"
-		if key := trustDialogHotkeyPattern.FindStringSubmatch(line); key != nil &&
-			strings.EqualFold(key[1], decision[:1]) {
-			hotkeys++
-		}
+		return false, false
 	}
-	if !yes || !no || (!confirm && hotkeys != choices) {
-		return false
-	}
-	// A still-open code fence makes this quoted output, not a live modal.
-	// Closed fences above the current dialog are ordinary transcript history.
+	return found, true
+}
+
+// DialogPrefixHasOpenFence reports whether the rows before an option block
+// leave a Markdown code fence open. Quoted terminal output cannot own input;
+// closed historical fences above a new menu are allowed.
+func DialogPrefixHasOpenFence(lines []string) bool {
 	fence := ""
-	for _, row := range lines[:first] {
+	for _, row := range lines {
 		row = strings.TrimSpace(row)
 		for _, marker := range []string{"```", "~~~"} {
 			if strings.HasPrefix(row, marker) {
@@ -450,18 +452,107 @@ func TrustDialogVisible(content string) bool {
 			}
 		}
 	}
-	if fence != "" {
+	return fence != ""
+}
+
+// TrustDialogVisible reports a live workspace-trust decision frame, not just
+// a trust phrase in a transcript. Unlike the advisory health detector above,
+// this predicate is strict enough to gate prompt delivery: a current yes/no
+// menu must end the capture and show confirmation chrome or explicit y/n
+// hotkeys. A new composer, a response, or a closing Markdown fence below the
+// menu proves it is history and never blocks delivery.
+//
+// No choice is made here. A menu without a selected cursor still owns input,
+// and therefore still blocks a normal send, even if it cannot yet be answered
+// safely by --robot-answer-dialog. This also covers agent families for which
+// the generic composer readiness check has no known composer glyph.
+func TrustDialogVisible(content string, providers ...AgentType) bool {
+	// A completed tool may print an entire trust screen. Its indented output
+	// does not own input, even when it is the last text in the viewport.
+	lines := strings.Split(strings.TrimSpace(AntigravityOutputOutsideToolResults(content)), "\n")
+	last := -1
+	for i := len(lines) - 1; i >= 0; i-- {
+		if trustDialogChoicePattern.MatchString(lines[i]) {
+			last = i
+			break
+		}
+	}
+	if last < 0 {
+		return false
+	}
+	yes, no, trustContinue, commandCenter := false, false, false, false
+	numbered, unnumbered, firstNumber := false, false, 0
+	choices, hotkeys := 0, 0
+	first := len(lines)
+	for i := last; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line == "" {
+			continue
+		}
+		match := trustDialogChoicePattern.FindStringSubmatch(line)
+		if match == nil {
+			break
+		}
+		first = i
+		choices++
+		if choices > 9 {
+			return false
+		}
+		if match[2] != "" {
+			number := int(match[2][0] - '0')
+			if unnumbered || (numbered && number != firstNumber-1) {
+				return false
+			}
+			numbered, firstNumber = true, number
+		} else {
+			if numbered {
+				return false
+			}
+			unnumbered = true
+		}
+		decision := strings.ToLower(strings.TrimSpace(match[3]))
+		yes = yes || strings.HasPrefix(decision, "yes")
+		no = no || strings.HasPrefix(decision, "no")
+		trustContinue = trustContinue || decision == "trust and continue"
+		commandCenter = commandCenter || decision == "back to agent command center"
+		if key := trustDialogHotkeyPattern.FindStringSubmatch(line); key != nil &&
+			strings.EqualFold(key[1], decision[:1]) {
+			hotkeys++
+		}
+	}
+	if (!yes || !no) && (!trustContinue || !commandCenter) {
+		return false
+	}
+	// A still-open code fence makes this quoted output, not a live modal.
+	// Closed fences above the current dialog are ordinary transcript history.
+	if DialogPrefixHasOpenFence(lines[:first]) {
 		return false
 	}
 	// Collapse hard wraps in the explanatory text, so narrow panes retain
 	// the same trust evidence as a full-width capture. Never match arbitrary
 	// "trust" or "security" words from source code or agent discussion.
 	header := strings.ToLower(strings.Join(strings.Fields(strings.Join(lines[:first], "\n")), " "))
-	if status && !strings.Contains(header, "antigravity cli requires permission to read, edit, and execute files here") {
+	provider := AgentTypeUnknown
+	if len(providers) > 0 {
+		provider = providers[0].Canonical()
+	} else if trustContinue && commandCenter && strings.Contains(header, "folder access") {
+		provider = AgentTypeCodex
+	} else if strings.Contains(header, "antigravity cli requires permission") {
+		provider = AgentTypeAntigravity
+	}
+	mode := "cursor"
+	if numbered {
+		mode = "numbered"
+	} else if hotkeys == choices {
+		mode = "hotkey"
+	}
+	confirm, valid := ValidateDialogFooter(lines[last+1:], provider, mode)
+	if !valid || (!confirm && hotkeys != choices) || (numbered && firstNumber != 1) {
 		return false
 	}
-	if codexChoices {
-		return confirm && strings.Contains(header, "folder access") && strings.Contains(header, "trust this folder?")
+	if trustContinue || commandCenter {
+		return choices == 2 && trustContinue && commandCenter &&
+			strings.Contains(header, "folder access") && strings.Contains(header, "trust this folder?")
 	}
 	for _, marker := range []string{
 		"is this a project you created or one you trust",

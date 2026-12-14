@@ -50,6 +50,10 @@ type DialogState struct {
 	Options   []DialogOption `json:"options,omitempty"`
 	Evidence  string         `json:"evidence,omitempty"`
 	InputMode string         `json:"input_mode,omitempty"` // numbered | cursor | hotkey
+	// Preserve the workspace and explanation when verifying a trust answer.
+	// Selection may move, but an identical option list in a different folder
+	// is a different decision. This identity is internal, not response data.
+	frame string
 }
 
 // PaneDialog pairs a pane identity with its dialog state.
@@ -140,15 +144,20 @@ func declineSideLabel(label string) bool {
 }
 
 var (
-	dialogOptionPattern = regexp.MustCompile(`^\s*([❯>›]\s*)?(\d+)\.\s+(.+?)\s*$`)
-	// Provider chrome observed in GH#437. Match complete rows so ordinary
-	// response text cannot keep an old menu actionable.
-	codexDialogFooterPattern       = regexp.MustCompile(`^enter\s+continue\s*·\s*esc\s+back\s*·\s*⌃c\s+quit$`)
-	antigravityDialogStatusPattern = regexp.MustCompile(`^auto\s*·\s*gemini\s+[\p{L}\p{N}][\p{L}\p{N} ._-]*\s*·\s*(?:minimal|low|medium|high|xhigh)$`)
+	dialogOptionPattern = regexp.MustCompile(`^\s*([❯›>]\s*)?(\d+)\.\s+(.+?)\s*$`)
 	// A hotkey must be a separate column, not the last letter of a label.
 	dialogHotkeyPattern = regexp.MustCompile(`^(.+?\S)[\t ]{2,}([a-zA-Z])\s*$`)
-	dialogPlainLabel    = regexp.MustCompile(`(?i)^(yes\b|no\b|allow\b|proceed\b|accept\b|trust\b|continue\b|confirm\b|run\b|don't\b|dont\b|cancel\b|decline\b|stop\b|exit\b|skip\b|wait for\b|use extra\b|upgrade\b)`)
+	dialogPlainLabel    = regexp.MustCompile(`(?i)^(yes\b|no\b|allow\b|proceed\b|accept\b|trust\b|continue\b|confirm\b|run\b|don't\b|dont\b|cancel\b|decline\b|stop\b|exit\b|skip\b|wait for\b|use extra\b|upgrade\b|back to agent command center$)`)
 )
+
+func trimDialogCursor(text string) (string, bool) {
+	for _, marker := range []string{"❯", "›", ">"} {
+		if strings.HasPrefix(text, marker+" ") || strings.HasPrefix(text, marker+"\t") {
+			return strings.TrimSpace(strings.TrimPrefix(text, marker)), true
+		}
+	}
+	return text, false
+}
 
 // extractDialogOptions accepts only the LAST compact option block. Requiring
 // a live footer (or a displayed hotkey pair) for unnumbered menus prevents
@@ -159,7 +168,7 @@ func extractDialogOptions(capture, agentType string) ([]DialogOption, string) {
 	var options, candidate []DialogOption
 	mode, candidateMode := "", ""
 	needsFooter, candidateNeedsFooter := false, false
-	end := -1
+	start, end, candidateStart := -1, -1, -1
 	for i, line := range lines {
 		text := strings.TrimSpace(line)
 		if text == "" {
@@ -175,13 +184,7 @@ func extractDialogOptions(capture, agentType string) ([]DialogOption, string) {
 			codexMarker = strings.TrimSpace(match[1]) == "›"
 			kind = "numbered"
 		} else {
-			for _, marker := range []string{"❯", ">", "›"} {
-				if strings.HasPrefix(text, marker+" ") || strings.HasPrefix(text, marker+"\t") {
-					option.Selected = true
-					text = strings.TrimSpace(strings.TrimPrefix(text, marker))
-					break
-				}
-			}
+			text, option.Selected = trimDialogCursor(text)
 			option.Label = text
 			kind = "cursor"
 			if match := dialogHotkeyPattern.FindStringSubmatch(text); match != nil {
@@ -197,11 +200,13 @@ func extractDialogOptions(capture, agentType string) ([]DialogOption, string) {
 			candidate = nil
 			candidateMode = ""
 			candidateNeedsFooter = false
+			candidateStart = -1
 			continue
 		}
 		if candidateMode != kind || (kind == "numbered" && option.Number == 1) {
 			candidate = nil
 			candidateNeedsFooter = false
+			candidateStart = i
 		}
 		candidateMode = kind
 		if kind != "numbered" {
@@ -209,10 +214,15 @@ func extractDialogOptions(capture, agentType string) ([]DialogOption, string) {
 		}
 		candidate = append(candidate, option)
 		candidateNeedsFooter = candidateNeedsFooter || codexMarker
-		options, mode, end = candidate, kind, i
+		options, mode, start, end = candidate, kind, candidateStart, i
 		needsFooter = candidateNeedsFooter
 	}
 	if len(options) == 0 || len(options) > 9 {
+		return nil, ""
+	}
+	// The final candidate may be printed inside a still-open Markdown fence.
+	// Use the same quote boundary as delivery guards before allowing input.
+	if agentpkg.DialogPrefixHasOpenFence(lines[:start]) {
 		return nil, ""
 	}
 	for i, option := range options {
@@ -222,36 +232,8 @@ func extractDialogOptions(capture, agentType string) ([]DialogOption, string) {
 	}
 	// Only known dialog chrome may follow a menu. In particular, a new
 	// composer, agent response, or closing Markdown fence invalidates it.
-	footer, navigationFooter, terminalChromeSeen := false, false, false
-	provider := agentpkg.AgentType(agentType).Canonical()
-	for _, line := range lines[end+1:] {
-		text := strings.ToLower(strings.TrimSpace(line))
-		if text == "" {
-			continue
-		}
-		if terminalChromeSeen {
-			return nil, ""
-		}
-		navigation := strings.Contains(text, "↑/↓") && strings.Contains(text, "navigate")
-		if (strings.Contains(text, "enter") && strings.Contains(text, "confirm")) ||
-			(strings.Contains(text, "esc") && strings.Contains(text, "cancel")) ||
-			navigation {
-			footer = true
-			navigationFooter = navigationFooter || navigation
-			continue
-		}
-		if provider == agentpkg.AgentTypeCodex && codexDialogFooterPattern.MatchString(text) {
-			footer, terminalChromeSeen = true, true
-			continue
-		}
-		// Antigravity places its model/effort row below the trust menu's
-		// navigation hints. It is optional, unique, and the final visible row;
-		// it cannot substitute for the hints or validate another provider.
-		if provider == agentpkg.AgentTypeAntigravity && mode == "cursor" && navigationFooter &&
-			antigravityDialogStatusPattern.MatchString(text) {
-			terminalChromeSeen = true
-			continue
-		}
+	footer, valid := agentpkg.ValidateDialogFooter(lines[end+1:], agentpkg.AgentType(agentType), mode)
+	if !valid {
 		return nil, ""
 	}
 	if mode == "numbered" {
@@ -329,6 +311,8 @@ func adaptDialogKeysForAgent(keys []string, state DialogState, agentType string)
 // Callers with live tmux pane geometry should pass pane.Width so narrow-pane
 // wrapped overlays/modals are not clipped out of the inspection window.
 func classifyDialog(capture string, agentType string, paneWidth ...int) DialogState {
+	// Completed tools can print entire menus without owning keyboard input.
+	capture = agentpkg.AntigravityOutputOutsideToolResults(capture)
 	width := 0
 	if len(paneWidth) > 0 && paneWidth[0] > 0 {
 		width = paneWidth[0]
@@ -412,6 +396,9 @@ func classifyDialog(capture string, agentType string, paneWidth ...int) DialogSt
 		if destructiveEvidence.MatchString(capture) {
 			state.Class = DialogDestructiveConfirm
 		}
+		if state.Class == DialogTrustPrompt {
+			state.frame = dialogFrameIdentity(capture)
+		}
 		return state
 	}
 
@@ -446,6 +433,23 @@ func firstDialogEvidenceLine(capture string, patterns []string) string {
 		}
 	}
 	return ""
+}
+
+// dialogFrameIdentity preserves the full decision, including the path, while
+// ignoring menu selection. Identical labels cannot authorize a new workspace.
+func dialogFrameIdentity(capture string) string {
+	lines := strings.Split(stripANSI(capture), "\n")
+	for i, line := range lines {
+		if match := dialogOptionPattern.FindStringSubmatch(line); match != nil {
+			lines[i] = match[2] + ". " + strings.TrimSpace(match[3])
+			continue
+		}
+		text, _ := trimDialogCursor(strings.TrimSpace(line))
+		if dialogPlainLabel.MatchString(text) {
+			lines[i] = text
+		}
+	}
+	return strings.TrimSpace(strings.Join(lines, "\n"))
 }
 
 // GetDialogs classifies the dialog state of every selected pane.
@@ -609,7 +613,7 @@ func describeOptions(options []DialogOption) string {
 // Selection may change while navigating the same menu.
 func verifyDialogFrame(before, current DialogState) error {
 	if before.Class != current.Class || before.InputMode != current.InputMode ||
-		before.Evidence != current.Evidence || len(before.Options) != len(current.Options) {
+		before.Evidence != current.Evidence || before.frame != current.frame || len(before.Options) != len(current.Options) {
 		return fmt.Errorf("dialog changed; re-inspect before answering")
 	}
 	for i, option := range before.Options {
@@ -700,7 +704,7 @@ func AnswerDialog(ctx context.Context, opts AnswerDialogOptions) (*AnswerDialogO
 		// client answers. Recheck before sending a choice or confirming it.
 		verifyCursor := output.Before.InputMode == "cursor" && key == "Enter"
 		verifyLSP := output.Before.Class == DialogLSPRecommendation && (i == 0 || key == "Enter")
-		if verifyCursor || verifyLSP || output.Before.Class == DialogFeedbackSurvey {
+		if verifyCursor || verifyLSP || output.Before.Class == DialogTrustPrompt || output.Before.Class == DialogFeedbackSurvey {
 			current, captureErr := tmux.CapturePaneVisibleContext(ctx, pane.ID)
 			if captureErr != nil {
 				output.RobotResponse = NewErrorResponse(captureErr, ErrCodeInternalError, "Could not verify the selected option; no further keys were sent")

@@ -242,6 +242,16 @@ func TestTrustDialogVisibleRequiresLiveDecisionFrame(t *testing.T) {
 	}{
 		{"antigravity", gateTrustDialogFixture, true},
 		{"claude", claude, true},
+		{"bullet-separated controls", strings.ReplaceAll(claude, "·", "•"), true},
+		{"Escape spelling", strings.ReplaceAll(claude, "Esc", "Escape"), true},
+		{"controls on separate rows", strings.ReplaceAll(claude, " · ", "\n"), true},
+		{"wrapped middle-dot controls", strings.ReplaceAll(claude, " · ", "\n· "), true},
+		{"wrapped bullet controls", strings.ReplaceAll(claude, " · ", "\n• "), true},
+		{"separator cannot start controls", strings.Replace(claude, "Enter to confirm · Esc to cancel", "· Esc to cancel", 1), false},
+		{"repeated continuation separator", strings.ReplaceAll(claude, " · ", "\n·· "), false},
+		{"mixed continuation separators", strings.ReplaceAll(claude, " · ", "\n·• "), false},
+		{"continuation must remain controls", strings.Replace(claude, " · Esc to cancel", "\n· We can press Esc to cancel after review.", 1), false},
+		{"legacy Codex controls", strings.Replace(claude, "Enter to confirm · Esc to cancel", "Press enter to confirm or esc to go back", 1), true},
 		{"grok hotkeys", grok, true},
 		{"no visible cursor still owns input", strings.Replace(claude, "❯", " ", 1), true},
 		{"numbered", strings.Replace(claude, "❯ No, exit\n  Yes", "❯ 1. No, exit\n  2. Yes", 1), true},
@@ -263,6 +273,78 @@ func TestTrustDialogVisibleRequiresLiveDecisionFrame(t *testing.T) {
 				t.Errorf("TrustDialogVisible = %v, want %v for %q", got, tc.want, tc.capture)
 			}
 		})
+	}
+}
+
+// Current provider frames reported in GH#437. Codex uses U+203A for the
+// selected row; Antigravity keeps its model status below the menu controls.
+const codexFolderTrustGateFixture = `  Folder access
+  /path/to/project
+
+  Trust this folder? Codex can read, edit, and run files here, subject to your permission settings. Folder settings
+  can run code automatically, even without a model request. Continue only if you trust these files. Your trust
+  decision will be saved.
+
+› 1. Trust and continue
+  2. Back to Agent Command Center
+
+  enter continue · esc back · ⌃c quit
+`
+
+const antigravityFolderTrustGateFixture = `Accessing workspace:
+
+/path/to/project
+
+Do you trust the contents of this project?
+
+Antigravity CLI requires permission to read, edit, and execute files here.
+
+> Yes, I trust this folder
+  No, exit
+
+  ↑/↓ Navigate · enter Confirm
+                                                                                             auto · Gemini 4 Neon · high
+`
+
+func TestTrustDialogCurrentProviderFrames(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, capture string
+		kind          AgentType
+	}{
+		{"codex", codexFolderTrustGateFixture, AgentTypeCodex},
+		{"antigravity", antigravityFolderTrustGateFixture, AgentTypeAntigravity},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, capture := range []string{tc.capture, "Earlier transcript\n" + tc.capture, "\x1b[32m" + tc.capture + "\x1b[0m\n\n"} {
+				if !TrustDialogVisible(capture) {
+					t.Fatalf("current trust menu was not recognized: %q", capture)
+				}
+				if modal, active := LiveDecisionModal(capture, tc.kind, 120); !active || modal != "workspace trust dialog" {
+					t.Fatalf("live modal = %q, %v", modal, active)
+				}
+			}
+			for _, suffix := range []string{"\n› Explain this trust prompt\n? for shortcuts", "\n>\n? for shortcuts", "\nThe workspace is ready.", "\n```"} {
+				if TrustDialogVisible(tc.capture + suffix) {
+					t.Errorf("historical menu remained active below %q", suffix)
+				}
+			}
+		})
+	}
+	for _, capture := range []string{
+		codexFolderTrustGateFixture + "\n· Esc to cancel",
+		antigravityFolderTrustGateFixture + "\n• Esc to cancel",
+		strings.Replace(antigravityFolderTrustGateFixture, "auto · Gemini 4 Neon · high", "· auto · Gemini 4 Neon · high", 1),
+		strings.Replace(antigravityFolderTrustGateFixture, "↑/↓ Navigate · enter Confirm", "", 1),
+		strings.Replace(antigravityFolderTrustGateFixture, "↑/↓ Navigate · enter Confirm", "We can press enter to confirm after review.", 1),
+		strings.Replace(codexFolderTrustGateFixture, "1. Trust", "2. Trust", 1),
+		strings.Replace(codexFolderTrustGateFixture, "Folder access", "Here are the docs", 1),
+		"› Trust this folder? Explain what this prompt means.\n? for shortcuts",
+		"We discussed trust.\nYes, keep reviewing\nNo, the review is not complete\nauto · Gemini 4 Neon · high",
+	} {
+		if TrustDialogVisible(capture) {
+			t.Errorf("incomplete menu or user draft became a trust decision: %q", capture)
+		}
 	}
 }
 

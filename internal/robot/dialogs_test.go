@@ -1,6 +1,7 @@
 package robot
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -8,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	agentpkg "github.com/Dicklesworthstone/ntm/internal/agent"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
 
@@ -50,6 +52,13 @@ func TestClassifyDialogClaudeLSPRecommendation(t *testing.T) {
 	state := classifyDialog(claudeLSPRecommendationFixture, "claude")
 	if state.Class != "lsp_recommendation" || len(state.Options) != 4 || state.InputMode != "numbered" {
 		t.Fatalf("LSP recommendation = %+v, want four actionable numbered choices", state)
+	}
+	for _, footer := range []string{"Enter to confirm · Esc to cancel", "Enter to confirm • Esc to cancel", "Enter to confirm\n· Esc to cancel"} {
+		current := classifyDialog(claudeLSPRecommendationFixture+"\n"+footer, "claude")
+		keys, err := resolveDialogAnswer(current, "option-4")
+		if current.Class != DialogLSPRecommendation || len(current.Options) != 4 || err != nil || !reflect.DeepEqual(keys, []string{"4", "Enter"}) {
+			t.Errorf("LSP choices with footer %q = %+v, keys=%v err=%v", footer, current, keys, err)
+		}
 	}
 	for _, choice := range []string{"option-1", "option-2", "option-3", "option-4", "decline"} {
 		want := strings.TrimPrefix(choice, "option-")
@@ -508,6 +517,297 @@ Antigravity CLI requires permission to read, edit, and execute files here.
   ↑/↓ Navigate · enter Confirm
 `
 
+// Captures from Codex 0.177.4 and Antigravity 1.5.30 in GH#437.
+const codexFolderTrustFixture = `  Folder access
+  /path/to/project
+
+  Trust this folder? Codex can read, edit, and run files here, subject to your permission settings. Folder settings
+  can run code automatically, even without a model request. Continue only if you trust these files. Your trust
+  decision will be saved.
+
+› 1. Trust and continue
+  2. Back to Agent Command Center
+
+  enter continue · esc back · ⌃c quit
+`
+
+const antigravityFolderTrustFixture = `Accessing workspace:
+
+/path/to/project
+
+Do you trust the contents of this project?
+
+Antigravity CLI requires permission to read, edit, and execute files here.
+
+> Yes, I trust this folder
+  No, exit
+
+  ↑/↓ Navigate · enter Confirm
+                                                                                             auto · Gemini 4 Neon · high
+`
+
+func TestDialogCurrentFolderTrustFormats(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, capture, kind, mode string
+		labels                    []string
+		decline                   []string
+	}{
+		{"codex", codexFolderTrustFixture, "codex", "numbered", []string{"Trust and continue", "Back to Agent Command Center"}, []string{"2", "Enter"}},
+		{"antigravity", antigravityFolderTrustFixture, "antigravity", "cursor", []string{"Yes, I trust this folder", "No, exit"}, []string{"Down", "Enter"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := classifyDialog(tc.capture, tc.kind, 120)
+			if state.Class != DialogTrustPrompt || state.InputMode != tc.mode || len(state.Options) != 2 || !state.Options[0].Selected || state.Options[1].Selected {
+				t.Fatalf("current folder-trust menu = %+v", state)
+			}
+			for i, label := range tc.labels {
+				if state.Options[i].Number != i+1 || state.Options[i].Label != label {
+					t.Fatalf("option %d = %+v, want %q", i+1, state.Options[i], label)
+				}
+			}
+			if keys, err := resolveDialogAnswer(state, "decline"); err != nil || !reflect.DeepEqual(keys, tc.decline) {
+				t.Fatalf("decline = %v, %v, want %v", keys, err, tc.decline)
+			}
+			changed := strings.Replace(tc.capture, "/path/to/project", "/path/to/different-project", 1)
+			if err := verifyDialogFrame(state, classifyDialog(changed, tc.kind, 120)); err == nil {
+				t.Fatal("identical choices in a different workspace must require a fresh decision")
+			}
+			moved := strings.Replace(tc.capture, "› 1. Trust and continue\n  2. Back", "  1. Trust and continue\n› 2. Back", 1)
+			if tc.kind == "antigravity" {
+				moved = strings.Replace(tc.capture, "> Yes, I trust this folder\n  No, exit", "  Yes, I trust this folder\n> No, exit", 1)
+			}
+			if err := verifyDialogFrame(state, classifyDialog(moved, tc.kind, 120)); err != nil {
+				t.Fatalf("moving the selected option changed the decision identity: %v", err)
+			}
+			for _, suffix := range []string{"\n› Explain this trust prompt\n? for shortcuts", "\n>\n? for shortcuts", "\nThe workspace is ready.", "\n```"} {
+				if got := classifyDialog(tc.capture+suffix, tc.kind, 120); got.Class != DialogNone {
+					t.Errorf("stale menu below %q became actionable: %+v", suffix, got)
+				}
+			}
+		})
+	}
+	if state := classifyDialog(strings.Replace(antigravityFolderTrustFixture, "↑/↓ Navigate · enter Confirm", "", 1), "antigravity"); state.Class != DialogNone {
+		t.Fatalf("a model status row cannot authorize a cursor menu by itself: %+v", state)
+	}
+}
+
+func setupFolderTrustDialogTransport(t *testing.T, provider, mode string) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("recording tmux fixture requires a POSIX shell")
+	}
+	capture, kind, command, ready := codexFolderTrustFixture, "cod", "codex", "›\n? for shortcuts\n"
+	selected := strings.Replace(capture, "› 1. Trust and continue\n  2. Back", "  1. Trust and continue\n› 2. Back", 1)
+	if provider == "antigravity" {
+		capture, kind, command, ready = antigravityFolderTrustFixture, "agy", "agy", ">\n? for shortcuts\n"
+		selected = strings.Replace(capture, "> Yes, I trust this folder\n  No, exit", "  Yes, I trust this folder\n> No, exit", 1)
+	}
+	dir := t.TempDir()
+	const script = `#!/bin/sh
+set -eu
+root="$NTM_TRUST_DIALOG_ROOT"
+mode="$NTM_TRUST_DIALOG_MODE"
+printf '%s\n' "$*" >> "$root/calls"
+case "$1" in
+  has-session) [ "$3" = '=proj' ] || exit 90 ;;
+  list-panes) cat "$root/panes" ;;
+  capture-pane)
+    [ "$*" = 'capture-pane -t %42 -p -S 0' ] || exit 91
+    if [ -f "$root/answered" ] ||
+       { [ "$mode" = stale-before-input ] && [ -f "$root/captured" ]; } ||
+       { [ "$mode" = stale-before-enter ] && [ -f "$root/choice" ]; }; then
+      cat "$root/ready"
+    else
+      frame=before
+      if [ -f "$root/choice" ]; then frame="option-$(cat "$root/choice")"; fi
+      if { [ "$mode" = workspace-before-input ] && [ -f "$root/captured" ]; } ||
+         { [ "$mode" = workspace-before-enter ] && [ -f "$root/choice" ]; }; then
+        frame="changed-$frame"
+      fi
+      cat "$root/$frame"
+    fi
+    : > "$root/captured"
+    ;;
+  send-keys)
+    [ "$#" -eq 4 ] && [ "$2" = -t ] && [ "$3" = %42 ] || exit 92
+    case "$4" in
+      1|Up) printf '1' > "$root/choice" ;;
+      2|Down) if [ "$mode" != dropped-navigation ]; then printf '2' > "$root/choice"; fi ;;
+      Enter|Escape) : > "$root/answered" ;;
+      *) exit 93 ;;
+    esac
+    ;;
+  *) exit 94 ;;
+esac
+`
+	for name, content := range map[string]string{
+		"before": capture, "option-1": capture, "option-2": selected, "ready": ready,
+		"changed-before":   strings.Replace(capture, "/path/to/project", "/path/to/different-project", 1),
+		"changed-option-1": strings.Replace(capture, "/path/to/project", "/path/to/different-project", 1),
+		"changed-option-2": strings.Replace(selected, "/path/to/project", "/path/to/different-project", 1),
+		"panes":            fmt.Sprintf("%%42_NTM_SEP_1_NTM_SEP_proj__%s_1_NTM_SEP_%s_NTM_SEP_120_NTM_SEP_40_NTM_SEP_1_NTM_SEP_123_NTM_SEP_0_NTM_SEP_%s_NTM_SEP__NTM_SEP__NTM_SEP_0_NTM_SEP_[]\n", kind, command, kind),
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := filepath.Join(dir, "tmux")
+	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("NTM_TRUST_DIALOG_ROOT", dir)
+	t.Setenv("NTM_TRUST_DIALOG_MODE", mode)
+	previous := tmux.DefaultClient
+	client := tmux.NewClient("")
+	client.Binary = path
+	tmux.DefaultClient = client
+	t.Cleanup(func() { tmux.DefaultClient = previous })
+	return filepath.Join(dir, "calls")
+}
+
+func TestCurrentFolderTrustDialogSurfaces(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
+	for _, provider := range []string{"codex", "antigravity"} {
+		t.Run(provider+"/inspect", func(t *testing.T) {
+			logPath := setupFolderTrustDialogTransport(t, provider, "")
+			out, err := GetDialogs(t.Context(), "proj", []string{"%42"})
+			if err != nil || out == nil || !out.Success || len(out.Panes) != 1 || out.Panes[0].Target != "%42" || out.Panes[0].Dialog.Class != DialogTrustPrompt {
+				t.Fatalf("GetDialogs = %+v, %v", out, err)
+			}
+			if ready, reason := tmux.ComposerReadyForDelivery(t.Context(), "%42", tmux.AgentType(provider), 120); ready || reason == "" {
+				t.Fatalf("trust menu permitted prompt delivery: ready=%v reason=%q", ready, reason)
+			}
+			capture := codexFolderTrustFixture
+			if provider == "antigravity" {
+				capture = antigravityFolderTrustFixture
+			}
+			classifier := NewStateClassifier("%42", &ClassifierConfig{AgentType: provider})
+			classifier.currentState = StateWaiting
+			activity, err := classifier.ClassifyWithOutput(capture)
+			if err != nil || activity == nil || activity.State == StateWaiting {
+				t.Fatalf("new trust menu retained a dispatchable activity state: %+v, %v", activity, err)
+			}
+			calls, err := os.ReadFile(logPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, line := range strings.Split(strings.TrimSpace(string(calls)), "\n") {
+				if !strings.HasPrefix(line, "has-session ") && !strings.HasPrefix(line, "list-panes ") && line != "capture-pane -t %42 -p -S 0" {
+					t.Fatalf("inspection or readiness sent input without a choice: %q", line)
+				}
+			}
+		})
+		for _, tc := range []struct {
+			name, choice, mode string
+			dryRun, success    bool
+			partial            bool
+		}{
+			{name: "decline", choice: "decline", success: true},
+			{name: "explicit trust", choice: "option-1", success: true},
+			{name: "preview trust", choice: "option-1", dryRun: true, success: true},
+			{name: "missing choice"},
+			{name: "dialog gone before input", choice: "decline", mode: "stale-before-input"},
+			{name: "different workspace before input", choice: "option-1", mode: "workspace-before-input"},
+			{name: "dialog gone before enter", choice: "decline", mode: "stale-before-enter", partial: true},
+			{name: "different workspace before enter", choice: "decline", mode: "workspace-before-enter", partial: true},
+			{name: "lost cursor navigation", choice: "decline", mode: "dropped-navigation", partial: true},
+		} {
+			if tc.mode == "dropped-navigation" && provider != "antigravity" {
+				continue
+			}
+			t.Run(provider+"/"+tc.name, func(t *testing.T) {
+				logPath := setupFolderTrustDialogTransport(t, provider, tc.mode)
+				planned := []string{"2", "Enter"}
+				if tc.choice == "option-1" {
+					planned = []string{"1", "Enter"}
+				}
+				if provider == "antigravity" {
+					planned = []string{"Down", "Enter"}
+					if tc.choice == "option-1" {
+						planned = []string{"Enter"}
+					}
+				}
+				var wantKeys []string
+				if tc.success && !tc.dryRun {
+					wantKeys = planned
+				} else if tc.partial {
+					wantKeys = planned[:1]
+				}
+				out, err := AnswerDialog(t.Context(), AnswerDialogOptions{Session: "proj", Panes: []string{"%42"}, Choice: tc.choice, DryRun: tc.dryRun})
+				if err != nil || out == nil || out.Success != tc.success || out.Before.Class != DialogTrustPrompt || out.Target != "%42" {
+					t.Fatalf("AnswerDialog = %+v, %v, want success=%v", out, err, tc.success)
+				}
+				if !reflect.DeepEqual(out.KeysSent, wantKeys) || out.Resolved != (tc.success && !tc.dryRun) {
+					t.Fatalf("answer = %+v, want keys %v", out, wantKeys)
+				}
+				if tc.dryRun && (!reflect.DeepEqual(out.PlannedKeys, planned) || out.After.Class != DialogTrustPrompt) {
+					t.Fatalf("dry run failed to preserve the trust gate: %+v", out)
+				}
+				calls, err := os.ReadFile(logPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var sent []string
+				for _, line := range strings.Split(strings.TrimSpace(string(calls)), "\n") {
+					if strings.HasPrefix(line, "send-keys -t %42 ") {
+						sent = append(sent, strings.TrimPrefix(line, "send-keys -t %42 "))
+					} else if !strings.HasPrefix(line, "has-session ") && !strings.HasPrefix(line, "list-panes ") && line != "capture-pane -t %42 -p -S 0" {
+						t.Fatalf("unexpected dialog command: %q", line)
+					}
+				}
+				if !reflect.DeepEqual(sent, wantKeys) {
+					t.Fatalf("transport sent %v, want %v; trace:\n%s", sent, wantKeys, calls)
+				}
+			})
+		}
+	}
+}
+
+const grokHotkeyTrustFixture = `
+/tmp/project
+Grok Build may run or modify contents in this directory,
+posing security risks.
+Yes, proceed                 y
+No, quit                     n
+`
+
+func TestDialogUnnumberedProviderProtocols(t *testing.T) {
+	for _, tc := range []struct {
+		name, capture, agent, mode, choice string
+		keys                               []string
+	}{
+		{"claude accept is second", claudeCursorTrustFixture, "claude", "cursor", "option-2", []string{"Down", "Enter"}},
+		{"claude decline is selected", claudeCursorTrustFixture, "claude", "cursor", "decline", []string{"Enter"}},
+		{"bullet-separated controls", strings.ReplaceAll(claudeCursorTrustFixture, "·", "•"), "claude", "cursor", "decline", []string{"Enter"}},
+		{"Escape spelling", strings.ReplaceAll(claudeCursorTrustFixture, "Esc", "Escape"), "claude", "cursor", "decline", []string{"Enter"}},
+		{"controls on separate rows", strings.ReplaceAll(claudeCursorTrustFixture, " · ", "\n"), "claude", "cursor", "decline", []string{"Enter"}},
+		{"antigravity decline is second", antigravityCursorTrustFixture, "antigravity", "cursor", "decline", []string{"Down", "Enter"}},
+		{"antigravity accept is selected", antigravityCursorTrustFixture, "antigravity", "cursor", "option-1", []string{"Enter"}},
+		{"grok accept is immediate", grokHotkeyTrustFixture, "grok", "hotkey", "option-1", []string{"y"}},
+		{"grok decline is immediate", grokHotkeyTrustFixture, "grok", "hotkey", "decline", []string{"n"}},
+		{"numbered still works", trustPromptFixture, "claude", "numbered", "decline", []string{"2", "Enter"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := classifyDialog(tc.capture, tc.agent)
+			if state.Class != DialogTrustPrompt || state.InputMode != tc.mode || len(state.Options) != 2 {
+				t.Fatalf("unexpected classification: %+v", state)
+			}
+			for i, option := range state.Options {
+				if option.Number != i+1 {
+					t.Fatalf("unstable display order: %+v", state.Options)
+				}
+			}
+			keys, err := resolveDialogAnswer(state, tc.choice)
+			if err != nil || !reflect.DeepEqual(keys, tc.keys) {
+				t.Fatalf("answer = %v, %v; want %v", keys, err, tc.keys)
+			}
+		})
+	}
+}
+
 // Live captures from GH#437: Codex 0.177.4 and Antigravity CLI 1.5.30.
 const codexCurrentTrustFixture = `  Folder access
   /path/to/project
@@ -537,45 +837,6 @@ Antigravity CLI requires permission to read, edit, and execute files here.
                                                                                              auto · Gemini 4 Neon · high
 `
 
-const grokHotkeyTrustFixture = `
-/tmp/project
-Grok Build may run or modify contents in this directory,
-posing security risks.
-Yes, proceed                 y
-No, quit                     n
-`
-
-func TestDialogUnnumberedProviderProtocols(t *testing.T) {
-	for _, tc := range []struct {
-		name, capture, agent, mode, choice string
-		keys                               []string
-	}{
-		{"claude accept is second", claudeCursorTrustFixture, "claude", "cursor", "option-2", []string{"Down", "Enter"}},
-		{"claude decline is selected", claudeCursorTrustFixture, "claude", "cursor", "decline", []string{"Enter"}},
-		{"antigravity decline is second", antigravityCursorTrustFixture, "antigravity", "cursor", "decline", []string{"Down", "Enter"}},
-		{"antigravity accept is selected", antigravityCursorTrustFixture, "antigravity", "cursor", "option-1", []string{"Enter"}},
-		{"grok accept is immediate", grokHotkeyTrustFixture, "grok", "hotkey", "option-1", []string{"y"}},
-		{"grok decline is immediate", grokHotkeyTrustFixture, "grok", "hotkey", "decline", []string{"n"}},
-		{"numbered still works", trustPromptFixture, "claude", "numbered", "decline", []string{"2", "Enter"}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			state := classifyDialog(tc.capture, tc.agent)
-			if state.Class != DialogTrustPrompt || state.InputMode != tc.mode || len(state.Options) != 2 {
-				t.Fatalf("unexpected classification: %+v", state)
-			}
-			for i, option := range state.Options {
-				if option.Number != i+1 {
-					t.Fatalf("unstable display order: %+v", state.Options)
-				}
-			}
-			keys, err := resolveDialogAnswer(state, tc.choice)
-			if err != nil || !reflect.DeepEqual(keys, tc.keys) {
-				t.Fatalf("answer = %v, %v; want %v", keys, err, tc.keys)
-			}
-		})
-	}
-}
-
 func TestDialogCurrentProviderTrustPrompts(t *testing.T) {
 	for _, tc := range []struct {
 		name, capture, agent, mode string
@@ -584,9 +845,11 @@ func TestDialogCurrentProviderTrustPrompts(t *testing.T) {
 	}{
 		{"codex", codexCurrentTrustFixture, "codex", "numbered", []string{"Trust and continue", "Back to Agent Command Center"}, []string{"1", "Enter"}, []string{"2", "Enter"}},
 		{"codex alias", codexCurrentTrustFixture, "cod", "numbered", []string{"Trust and continue", "Back to Agent Command Center"}, []string{"1", "Enter"}, []string{"2", "Enter"}},
+		{"codex after closed historical menu", "```text\n" + codexCurrentTrustFixture + "```\n" + codexCurrentTrustFixture, "codex", "numbered", []string{"Trust and continue", "Back to Agent Command Center"}, []string{"1", "Enter"}, []string{"2", "Enter"}},
 		{"later ordinary numbered menu", codexCurrentTrustFixture + "\nThe dialog changed.\n❯ 1. Trust the new folder\n  2. No, exit", "codex", "numbered", []string{"Trust the new folder", "No, exit"}, []string{"1", "Enter"}, []string{"2", "Enter"}},
 		{"antigravity", antigravityCurrentTrustFixture, "antigravity", "cursor", []string{"Yes, I trust this folder", "No, exit"}, []string{"Enter"}, []string{"Down", "Enter"}},
 		{"antigravity alias", antigravityCurrentTrustFixture, "agy", "cursor", []string{"Yes, I trust this folder", "No, exit"}, []string{"Enter"}, []string{"Down", "Enter"}},
+		{"antigravity after closed historical menu", "~~~text\n" + antigravityCurrentTrustFixture + "~~~\n" + antigravityCurrentTrustFixture, "antigravity", "cursor", []string{"Yes, I trust this folder", "No, exit"}, []string{"Enter"}, []string{"Down", "Enter"}},
 		{"cursor chevron", strings.Replace(antigravityCurrentTrustFixture, "> Yes", "› Yes", 1), "antigravity", "cursor", []string{"Yes, I trust this folder", "No, exit"}, []string{"Enter"}, []string{"Down", "Enter"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -617,6 +880,8 @@ func TestDialogCurrentProviderChromeRejectsNonLiveMenus(t *testing.T) {
 		{"codex old menu above numbered composer", codexCurrentTrustFixture + "\n› 1. Trust this output", "codex"},
 		{"codex old menu above numbered draft", codexCurrentTrustFixture + "\n› 1. Trust this output\n  2. No, inspect it", "codex"},
 		{"codex markdown fence", "```text\n" + codexCurrentTrustFixture + "```", "codex"},
+		{"codex unclosed markdown fence", "```text\n" + codexCurrentTrustFixture, "codex"},
+		{"codex unclosed tilde fence", "~~~text\n" + codexCurrentTrustFixture, "codex"},
 		{"codex response text", codexCurrentTrustFixture + "\nThe workspace is ready.", "codex"},
 		{"codex duplicate footer", codexCurrentTrustFixture + codexFooter, "codex"},
 		{"codex malformed footer", strings.Replace(codexCurrentTrustFixture, "⌃c quit", "⌃c close", 1), "codex"},
@@ -625,6 +890,9 @@ func TestDialogCurrentProviderChromeRejectsNonLiveMenus(t *testing.T) {
 		{"codex footer in antigravity", codexCurrentTrustFixture, "antigravity"},
 		{"antigravity stale composer", antigravityCurrentTrustFixture + "\n> Describe your task", "antigravity"},
 		{"antigravity markdown fence", "```text\n" + antigravityCurrentTrustFixture + "```", "antigravity"},
+		{"antigravity unclosed markdown fence", "```text\n" + antigravityCurrentTrustFixture, "antigravity"},
+		{"antigravity unclosed tilde fence", "~~~text\n" + antigravityCurrentTrustFixture, "antigravity"},
+		{"antigravity tool result", "● Ran cat screen.txt\n  " + strings.ReplaceAll(antigravityCurrentTrustFixture, "\n", "\n  "), "antigravity"},
 		{"antigravity response text", antigravityCurrentTrustFixture + "\nThe workspace is ready.", "antigravity"},
 		{"antigravity status before navigation", agyMenu + status + "\n" + navigation, "antigravity"},
 		{"antigravity status without navigation", agyMenu + status, "antigravity"},
@@ -640,6 +908,9 @@ func TestDialogCurrentProviderChromeRejectsNonLiveMenus(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if state := classifyDialog(tc.capture, tc.agent); state.Class != DialogNone {
 				t.Fatalf("non-live or invalid menu is actionable: %+v", state)
+			}
+			if modal, active := agentpkg.LiveDecisionModal(tc.capture, agentpkg.AgentType(tc.agent), 120); active {
+				t.Fatalf("non-live or invalid menu blocked delivery as %q", modal)
 			}
 		})
 	}
@@ -740,6 +1011,34 @@ func TestAnswerCurrentTrustDialogsUsesProviderProtocol(t *testing.T) {
 						t.Fatalf("cursor Enter was not preceded by a fresh visible capture: %v", trace)
 					}
 				}
+			}
+		})
+	}
+}
+
+func TestQuotedTrustDialogsNeverReceiveInput(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
+	for _, tc := range []struct{ name, agent, capture string }{
+		{"codex backticks", "codex", "```text\n" + codexCurrentTrustFixture},
+		{"codex tildes", "codex", "~~~text\n" + codexCurrentTrustFixture},
+		{"antigravity backticks", "antigravity", "```text\n" + antigravityCurrentTrustFixture},
+		{"antigravity tildes", "antigravity", "~~~text\n" + antigravityCurrentTrustFixture},
+		{"antigravity tool result", "antigravity", "● Ran cat screen.txt\n  " + strings.ReplaceAll(antigravityCurrentTrustFixture, "\n", "\n  ")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logPath := setupDialogTransport(t, tc.capture, tc.agent, "")
+			out, err := GetDialogs(t.Context(), "proj", []string{"%42"})
+			if err != nil || out == nil || !out.Success || len(out.Panes) != 1 || out.Panes[0].Target != "%42" || out.Panes[0].Dialog.Class != DialogNone {
+				t.Fatalf("quoted output became an actionable dialog: out=%+v err=%v", out, err)
+			}
+			answer, err := AnswerDialog(t.Context(), AnswerDialogOptions{Session: "proj", Panes: []string{"%42"}, Choice: "option-1"})
+			if err != nil || answer == nil || answer.Success || answer.Resolved || answer.Before.Class != DialogNone || len(answer.KeysSent) != 0 {
+				t.Fatalf("quoted output received an answer: out=%+v err=%v", answer, err)
+			}
+			if trace, sent := readDialogTransportCalls(t, logPath); len(sent) != 0 {
+				t.Fatalf("quoted output sent %v; trace: %v", sent, trace)
 			}
 		})
 	}
