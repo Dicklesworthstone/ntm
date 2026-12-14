@@ -18,18 +18,21 @@ import (
 func TestSendSessionMessageRecoversOnlyRotatedSessionSender(t *testing.T) {
 	const project, session, sender = "/project/session-mail", "coord", "PurpleFinch"
 	mismatch := MCPToolResult{IsError: true, Content: []MCPContentBlock{{Type: "text", Text: `{"error":{"code":"SENDER_TOKEN_MISMATCH"}}`}}}
+	mismatchByType := MCPToolResult{IsError: true, Content: []MCPContentBlock{{Type: "text", Text: `{"error":{"type":"SENDER_TOKEN_MISMATCH","message":"sender_token does not match the registered token for agent 'PurpleFinch'."}}`}}}
 	for _, tc := range []struct {
 		name, savedSession, savedProject, savedName, savedToken string
 		firstResult                                             any
 		wantRetry, wantSuccess                                  bool
 	}{
 		{"rotated token", session, project, sender, "new", mismatch, true, true},
+		{"rotated token error type", session, project, sender, "new", mismatchByType, true, true},
 		{"still rejected", session, project, sender, "also-stale", mismatch, true, false},
 		{"same token", session, project, sender, "old", mismatch, false, false},
 		{"different session", "other", project, sender, "new", mismatch, false, false},
 		{"different project", session, "/project/other", sender, "new", mismatch, false, false},
 		{"different sender", session, project, "GoldFox", "new", mismatch, false, false},
 		{"other rejection", session, project, sender, "new", MCPToolResult{IsError: true, Content: []MCPContentBlock{{Text: `{"error":{"code":"OTHER","message":"SENDER_TOKEN_MISMATCH"}}`}}}, false, false},
+		{"other rejection type", session, project, sender, "new", MCPToolResult{IsError: true, Content: []MCPContentBlock{{Text: `{"error":{"type":"OTHER","message":"SENDER_TOKEN_MISMATCH"}}`}}}, false, false},
 		{"unreadable receipt", session, project, sender, "new", "malformed receipt", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

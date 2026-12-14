@@ -797,9 +797,11 @@ func extractMCPContent(result json.RawMessage) (json.RawMessage, error) {
 		var rejection struct {
 			Error struct {
 				Code string `json:"code"`
+				Type string `json:"type"`
 			} `json:"error"`
 		}
-		if json.Unmarshal(detail, &rejection) == nil && rejection.Error.Code == "SENDER_TOKEN_MISMATCH" {
+		if json.Unmarshal(detail, &rejection) == nil &&
+			(rejection.Error.Code == "SENDER_TOKEN_MISMATCH" || rejection.Error.Type == "SENDER_TOKEN_MISMATCH") {
 			return nil, &ToolRejectionError{Err: errSenderTokenMismatch}
 		}
 		// Extract error message from content if available
