@@ -235,6 +235,41 @@ func TestPendingLegacyFailedRotationAbortRejectsUnprovenRecords(t *testing.T) {
 	}
 }
 
+func TestLegacyRotationAbortRefreshesRunningRotator(t *testing.T) {
+	root := t.TempDir()
+	store := NewPendingRotationStoreWithPath(filepath.Join(root, "pending.jsonl"))
+	oldStore := DefaultPendingRotationStore
+	DefaultPendingRotationStore = store
+	t.Cleanup(func() { DefaultPendingRotationStore = oldStore })
+	pending := makeLegacyFailedRotation(root)
+	if err := store.Add(pending); err != nil {
+		t.Fatal(err)
+	}
+	running := NewRotator(RotatorConfig{})
+	if err := running.LoadPendingFromStore(); err != nil {
+		t.Fatal(err)
+	}
+	if !running.HasPendingRotation(pending.AgentID) {
+		t.Fatal("unresolved legacy execution was dropped")
+	}
+	result := ResolvePendingRotationContext(t.Context(), pending.AgentID, pending.ExecutionID, RotationResolutionAbort, "inspected old replacement", nil)
+	if !result.Success || !result.RecordOnly {
+		t.Fatalf("legacy abort failed: %+v", result)
+	}
+	if running.HasPendingRotation(pending.AgentID) || running.GetPendingRotation(pending.AgentID) != nil {
+		t.Fatal("external recovery left the running coordinator blocked by cached state")
+	}
+	fresh := running.EnqueuePendingRotation(pending.SessionName, pending.AgentID, pending.PaneID, 95, nil, root)
+	stored, err := store.Get(pending.AgentID)
+	if err != nil || stored == nil || fresh == nil || stored.ExecutionID != "" || stored.ExecutionState != "" || stored.Result != nil || stored.LegacyAbort != nil {
+		t.Fatalf("next eligible rotation remained blocked: %+v, %v", stored, err)
+	}
+	if _, release, err := store.BeginResolution(t.Context(), pending.AgentID, pending.ExecutionID, RotationResolutionAbort, "inspected old replacement"); err == nil {
+		release()
+		t.Fatal("old execution ID consumed the next eligible rotation")
+	}
+}
+
 func TestPendingResolutionKeepsExecutionAndImmutableDecision(t *testing.T) {
 	root := t.TempDir()
 	store := NewPendingRotationStoreWithPath(filepath.Join(root, "pending.jsonl"))

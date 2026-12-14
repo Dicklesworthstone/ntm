@@ -302,6 +302,27 @@ func (s *PendingRotationStore) Get(agentID string) (*PendingRotation, error) {
 	return nil, nil
 }
 
+// legacyAbortCompleted reads the atomically published journal without waiting
+// on a writer's mutex. A concurrent rename can yield an older snapshot, which
+// simply retains the cached request until the next coordinator pass.
+func (s *PendingRotationStore) legacyAbortCompleted(agentID, executionID string) bool {
+	if scoped, ok := s.agentStores.Load(agentID); ok {
+		if target := scoped.(*PendingRotationStore); target != nil && target != s {
+			return target.legacyAbortCompleted(agentID, executionID)
+		}
+	}
+	entries, err := s.readAllContext(context.Background())
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		if entry.AgentID == agentID && entry.ExecutionID == executionID && entry.LegacyAbort != nil {
+			return validateLegacyRotationAbortRecord(entry.ToPendingRotation()) == nil
+		}
+	}
+	return false
+}
+
 // GetAll retrieves all non-expired pending rotations.
 func (s *PendingRotationStore) GetAll() ([]*PendingRotation, error) {
 	mu := s.pathMu()

@@ -3417,16 +3417,26 @@ func (r *Rotator) GetPendingRotations() []*PendingRotation {
 // GetPendingRotation returns a specific pending rotation by agent ID.
 func (r *Rotator) GetPendingRotation(agentID string) *PendingRotation {
 	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return r.pending[agentID]
+	pending := r.pending[agentID]
+	r.mu.RUnlock()
+	// Recovery can run in another CLI process while this coordinator stays
+	// alive. Evict a failed legacy request only with a durable receipt for
+	// that exact execution; missing or unreadable state is not an abort.
+	if pending != nil && pending.LegacyAbort == nil && validateLegacyRotationAbortRecord(pending) == nil &&
+		DefaultPendingRotationStore.legacyAbortCompleted(pending.AgentID, pending.ExecutionID) {
+		r.mu.Lock()
+		if r.pending[agentID] == pending {
+			delete(r.pending, agentID)
+		}
+		pending = r.pending[agentID]
+		r.mu.Unlock()
+	}
+	return pending
 }
 
 // HasPendingRotation returns true if there is a pending rotation for the agent.
 func (r *Rotator) HasPendingRotation(agentID string) bool {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	_, exists := r.pending[agentID]
-	return exists
+	return r.GetPendingRotation(agentID) != nil
 }
 
 // EnqueuePendingRotation registers a pending rotation for an agent through the
@@ -3440,9 +3450,7 @@ func (r *Rotator) HasPendingRotation(agentID string) bool {
 // request is confirmed. If a pending rotation already exists for the agent,
 // it is returned unchanged.
 func (r *Rotator) EnqueuePendingRotation(session, agentID, paneID string, contextPercent float64, triggers []RotationTriggerHit, workDir string) *PendingRotation {
-	r.mu.RLock()
-	existing := r.pending[agentID]
-	r.mu.RUnlock()
+	existing := r.GetPendingRotation(agentID)
 	if existing != nil && !existing.IsExpired() {
 		return existing
 	}
