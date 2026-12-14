@@ -1,6 +1,8 @@
 package config
 
 import (
+	"bytes"
+	"strings"
 	"testing"
 	"time"
 )
@@ -59,5 +61,53 @@ func TestValidateAssignConfigIdleThreshold(t *testing.T) {
 	}
 	if err := ValidateAssignConfig(nil); err != nil {
 		t.Errorf("nil config must validate, got %v", err)
+	}
+}
+
+func TestAssignIdleThresholdConfigShowGetDiff(t *testing.T) {
+	t.Parallel()
+
+	cfg := Default()
+	cfg.Assign.IdleThreshold = "20m"
+
+	var buf bytes.Buffer
+	if err := Print(cfg, &buf); err != nil {
+		t.Fatalf("Print(cfg): %v", err)
+	}
+	rendered := buf.String()
+	assignIdx := strings.Index(rendered, "\n[assign]\n")
+	if assignIdx < 0 {
+		t.Fatalf("Print output missing [assign] section:\n%s", rendered)
+	}
+	rest := rendered[assignIdx+len("\n[assign]\n"):]
+	nextSection := strings.Index(rest, "\n[")
+	assignSection := rest
+	if nextSection >= 0 {
+		assignSection = rest[:nextSection]
+	}
+	if !strings.Contains(assignSection, `idle_threshold = "20m"`) {
+		t.Fatalf("[assign] section in config show omitted idle_threshold:\n%s", assignSection)
+	}
+
+	got, err := GetValue(cfg, "assign.idle_threshold")
+	if err != nil {
+		t.Fatalf("GetValue(assign.idle_threshold): %v", err)
+	}
+	if got != "20m" {
+		t.Fatalf("GetValue(assign.idle_threshold) = %#v, want %q", got, "20m")
+	}
+
+	diffs := Diff(cfg)
+	foundDiff := false
+	for _, d := range diffs {
+		if d.Key == "assign.idle_threshold" {
+			foundDiff = true
+			if d.Current != "20m" {
+				t.Fatalf("Diff assign.idle_threshold current = %#v, want %q", d.Current, "20m")
+			}
+		}
+	}
+	if !foundDiff {
+		t.Fatalf("Diff(cfg) omitted assign.idle_threshold: %+v", diffs)
 	}
 }

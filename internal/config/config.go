@@ -4493,6 +4493,8 @@ func Print(cfg *Config, w io.Writer) error {
 	fmt.Fprintf(w, "prompt_template = %q\n", cfg.Assign.PromptTemplate)
 	fmt.Fprintln(w, "# File holding the default bulk-assign dispatch prompt (takes precedence over prompt_template).")
 	fmt.Fprintf(w, "prompt_template_file = %q\n", cfg.Assign.PromptTemplateFile)
+	fmt.Fprintln(w, "# Watch-loop inactivity threshold before failing a stalled assignment. Empty = 15m default.")
+	fmt.Fprintf(w, "idle_threshold = %q\n", cfg.Assign.IdleThreshold)
 	fmt.Fprintln(w, "# Extra labels (merged with the built-in operator-gate vocabulary) that block automated assignment.")
 	fmt.Fprintf(w, "operator_gated_labels = %s\n", renderTOMLStringArray(cfg.Assign.OperatorGatedLabels))
 	fmt.Fprintln(w, "# Send beads with a mapped label only to panes of the listed agent types,")
@@ -5355,6 +5357,8 @@ func GetValue(cfg *Config, path string) (interface{}, error) {
 			return cfg.Assign.PromptTemplate, nil
 		case "prompt_template_file":
 			return cfg.Assign.PromptTemplateFile, nil
+		case "idle_threshold":
+			return cfg.Assign.IdleThreshold, nil
 		case "operator_gated_labels":
 			return append([]string(nil), cfg.Assign.OperatorGatedLabels...), nil
 		case "label_agent_types":
@@ -6109,6 +6113,7 @@ func Diff(cfg *Config) []ConfigDiff {
 	addDiff("assign.strategy", defaults.Assign.Strategy, cfg.Assign.Strategy)
 	addDiff("assign.prompt_template", defaults.Assign.PromptTemplate, cfg.Assign.PromptTemplate)
 	addDiff("assign.prompt_template_file", defaults.Assign.PromptTemplateFile, cfg.Assign.PromptTemplateFile)
+	addDiff("assign.idle_threshold", defaults.Assign.IdleThreshold, cfg.Assign.IdleThreshold)
 	addDiff("assign.operator_gated_labels", defaults.Assign.OperatorGatedLabels, cfg.Assign.OperatorGatedLabels)
 	if len(cfg.Assign.LabelAgentTypes) > 0 {
 		addDiff("assign.label_agent_types", defaults.Assign.LabelAgentTypes, cfg.Assign.LabelAgentTypes)
