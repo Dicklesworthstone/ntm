@@ -273,7 +273,7 @@ func runWatchMode(cmd *cobra.Command, session, projectDir, policyProject string)
 				watchLoop.logf("  Would assign %s -> pane %d (%s)", assigned.BeadID, assigned.Pane, assigned.AgentType)
 			}
 		} else {
-			execErr := executeAssignmentsEnhanced(ctx, session, initialOutput, assignOpts)
+			execErr := executeAssignmentsWithConflictFallback(ctx, session, initialOutput, assignOpts)
 			if execErr != nil {
 				watchLoop.logf("Warning: Failed to execute initial assignments: %v", execErr)
 			}
@@ -1733,7 +1733,7 @@ func (w *WatchLoop) scanReadyWork(ctx context.Context) error {
 		return nil
 	}
 
-	execErr := executeAssignmentsEnhanced(ctx, w.session, out, w.scanOpts)
+	execErr := executeAssignmentsWithConflictFallback(ctx, w.session, out, w.scanOpts)
 	for _, detail := range out.Errors {
 		w.logf("Ready-work scan error: %s", detail)
 	}

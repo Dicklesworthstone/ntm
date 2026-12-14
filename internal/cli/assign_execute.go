@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Dicklesworthstone/ntm/internal/agent"
+	"github.com/Dicklesworthstone/ntm/internal/agentmail"
 	"github.com/Dicklesworthstone/ntm/internal/assign"
 	"github.com/Dicklesworthstone/ntm/internal/assignment"
 	"github.com/Dicklesworthstone/ntm/internal/bv"
@@ -136,6 +137,8 @@ func executeAssignmentsEnhanced(ctx context.Context, session string, out *Assign
 
 	var successCount, failCount, reservedCount int
 	out.Summary.AssignedCount = 0
+	out.conflictRolledBackBeads = nil
+	out.nonConflictFailureCount = 0
 
 	panes, err := tmux.GetPanesContext(ctx, session)
 	if err != nil {
@@ -155,6 +158,7 @@ func executeAssignmentsEnhanced(ctx context.Context, session string, out *Assign
 		}
 		if detailsErr != nil {
 			out.Errors = append(out.Errors, fmt.Sprintf("%s: live bead validation: %v", item.BeadID, detailsErr))
+			out.nonConflictFailureCount++
 			failCount++
 			continue
 		}
@@ -166,6 +170,7 @@ func executeAssignmentsEnhanced(ctx context.Context, session string, out *Assign
 				}
 				deferRefusedBead(opts, item, skip.Reason)
 			}
+			out.nonConflictFailureCount++
 			failCount++
 			continue
 		}
@@ -183,6 +188,7 @@ func executeAssignmentsEnhanced(ctx context.Context, session string, out *Assign
 					fmt.Printf("  Not assigning %s: %v\n", item.BeadID, reservationErr)
 				}
 				deferRefusedBead(opts, item, SkipReasonNoReservablePaths)
+				out.nonConflictFailureCount++
 				failCount++
 				continue
 			}
@@ -197,6 +203,7 @@ func executeAssignmentsEnhanced(ctx context.Context, session string, out *Assign
 			if !opts.Quiet {
 				fmt.Printf("  Failed to assign %s to pane %s: %v\n", item.BeadID, item.PaneTarget, resolveErr)
 			}
+			out.nonConflictFailureCount++
 			failCount++
 			continue
 		}
@@ -221,6 +228,7 @@ func executeAssignmentsEnhanced(ctx context.Context, session string, out *Assign
 			if !opts.Quiet {
 				fmt.Printf("  Failed to assign %s to pane %s: %v\n", item.BeadID, item.PaneTarget, observeErr)
 			}
+			out.nonConflictFailureCount++
 			failCount++
 			continue
 		}
@@ -249,6 +257,7 @@ func executeAssignmentsEnhanced(ctx context.Context, session string, out *Assign
 			if !opts.Quiet {
 				fmt.Printf("  ✗ Failed to prepare assignment %s: %v\n", item.BeadID, keyErr)
 			}
+			out.nonConflictFailureCount++
 			failCount++
 			continue
 		}
@@ -257,6 +266,7 @@ func executeAssignmentsEnhanced(ctx context.Context, session string, out *Assign
 			if !opts.Quiet {
 				fmt.Printf("  Not assigning %s: its previous assignment still holds file reservations that could not be released: %v\n", item.BeadID, leftoverErr)
 			}
+			out.nonConflictFailureCount++
 			failCount++
 			continue
 		} else if released && !opts.Quiet {
@@ -308,6 +318,11 @@ func executeAssignmentsEnhanced(ctx context.Context, session string, out *Assign
 				}
 			} else if rolledBack && !opts.Quiet {
 				fmt.Printf("  Released %s and pane %s: nothing was delivered\n", item.BeadID, item.PaneTarget)
+			}
+			if rolledBack && rollbackErr == nil && isReservationConflictError(assignErr) {
+				out.conflictRolledBackBeads = append(out.conflictRolledBackBeads, item.BeadID)
+			} else {
+				out.nonConflictFailureCount++
 			}
 			failCount++
 			if err := ctx.Err(); err != nil {
@@ -366,6 +381,135 @@ func executeAssignmentsEnhanced(ctx context.Context, session string, out *Assign
 		return fmt.Errorf("%d of %d assignments failed", failCount, successCount+failCount)
 	}
 
+	return nil
+}
+
+const maxReservationConflictRefillPasses = 3
+
+func isReservationConflictError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, agentmail.ErrReservationUnverified) ||
+		errors.Is(err, assignment.ErrReservationOutcomeUnknown) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if agentmail.IsReservationConflict(err) {
+		return true
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "file reservation conflict")
+}
+
+// executeAssignmentsWithConflictFallback executes the planned batch and, when a
+// TOCTOU runtime reservation conflict occurs and rolls back cleanly (with no
+// explicit --beads filter), excludes the conflicted bead(s) for this scan only
+// and immediately refills remaining idle panes with the next eligible work.
+// Non-conflict failures, unverified/failed rollbacks, and explicit --beads
+// selections stay fail-closed.
+func executeAssignmentsWithConflictFallback(ctx context.Context, session string, out *AssignOutputEnhanced, opts *AssignCommandOptions) error {
+	execErr := executeAssignmentsEnhanced(ctx, session, out, opts)
+	if out == nil || opts == nil || !opts.ReserveFiles || len(opts.BeadIDs) > 0 || ctx.Err() != nil {
+		return execErr
+	}
+	if len(out.conflictRolledBackBeads) == 0 {
+		return execErr
+	}
+
+	excluded := make(map[string]string, len(opts.excludeBeadIDs)+len(out.conflictRolledBackBeads))
+	for id, reason := range opts.excludeBeadIDs {
+		excluded[id] = reason
+	}
+	var allAssignments []AssignmentItem
+	var allErrors []string
+	allSkipped := append([]SkippedItem(nil), out.Skipped...)
+	skippedKeys := make(map[string]struct{}, len(allSkipped))
+	for _, skip := range allSkipped {
+		skippedKeys[skip.BeadID+"\x00"+skip.Reason] = struct{}{}
+	}
+	addSkip := func(skip SkippedItem) {
+		key := skip.BeadID + "\x00" + skip.Reason
+		if _, exists := skippedKeys[key]; exists {
+			return
+		}
+		skippedKeys[key] = struct{}{}
+		allSkipped = append(allSkipped, skip)
+	}
+
+	nonConflictFailures := out.nonConflictFailureCount
+	for _, item := range out.Assignments {
+		if item.PromptSent {
+			allAssignments = append(allAssignments, item)
+		}
+	}
+	allErrors = append(allErrors, out.Errors...)
+	for _, beadID := range out.conflictRolledBackBeads {
+		excluded[beadID] = SkipReasonReservationConflict
+		addSkip(SkippedItem{BeadID: beadID, Reason: SkipReasonReservationConflict})
+	}
+
+	for pass := 0; pass < maxReservationConflictRefillPasses; pass++ {
+		if ctx.Err() != nil {
+			break
+		}
+		retryOpts := *opts
+		retryOpts.excludeBeadIDs = excluded
+		if opts.Limit > 0 {
+			remaining := opts.Limit - len(allAssignments)
+			if remaining <= 0 {
+				break
+			}
+			retryOpts.Limit = remaining
+		}
+		retryOut, planErr := getAssignOutputEnhanced(ctx, &retryOpts)
+		if planErr != nil {
+			allErrors = append(allErrors, fmt.Sprintf("conflict refill plan: %v", planErr))
+			nonConflictFailures++
+			break
+		}
+		if retryOut == nil {
+			break
+		}
+		for _, skip := range retryOut.Skipped {
+			addSkip(skip)
+		}
+		if len(retryOut.Assignments) == 0 {
+			break
+		}
+		retryExecErr := executeAssignmentsEnhanced(ctx, session, retryOut, &retryOpts)
+		nonConflictFailures += retryOut.nonConflictFailureCount
+		for _, item := range retryOut.Assignments {
+			if item.PromptSent {
+				allAssignments = append(allAssignments, item)
+			}
+		}
+		allErrors = append(allErrors, retryOut.Errors...)
+		if retryExecErr != nil && ctx.Err() != nil {
+			execErr = retryExecErr
+			break
+		}
+		if len(retryOut.conflictRolledBackBeads) == 0 {
+			break
+		}
+		for _, beadID := range retryOut.conflictRolledBackBeads {
+			excluded[beadID] = SkipReasonReservationConflict
+			addSkip(SkippedItem{BeadID: beadID, Reason: SkipReasonReservationConflict})
+		}
+	}
+
+	out.Assignments = allAssignments
+	out.Skipped = allSkipped
+	out.Errors = allErrors
+	out.Summary.AssignedCount = len(allAssignments)
+	out.Summary.SkippedCount = len(allSkipped)
+
+	if ctx.Err() != nil {
+		return execErr
+	}
+	if nonConflictFailures > 0 {
+		return fmt.Errorf("%d of %d assignments failed", nonConflictFailures, len(allAssignments)+nonConflictFailures)
+	}
 	return nil
 }
 

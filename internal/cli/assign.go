@@ -27,6 +27,7 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/persona"
 	"github.com/Dicklesworthstone/ntm/internal/pressure"
 	"github.com/Dicklesworthstone/ntm/internal/redaction"
+	"github.com/Dicklesworthstone/ntm/internal/reservationpath"
 	"github.com/Dicklesworthstone/ntm/internal/robot"
 	statuspkg "github.com/Dicklesworthstone/ntm/internal/status"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
@@ -111,6 +112,7 @@ var (
 	getActionableRecommendationsForWatch  = bv.GetActionableRecommendationsContext
 	checkAssignCycles                     = CheckCycles
 	getIdleAgentsForWatchStop             = getIdleAgents
+	listActiveProjectReservations         = defaultListActiveProjectReservations
 	startAssignWebhookForCommand          = func(projectDir, session string) (func() error, error) {
 		if cfg == nil {
 			return nil, nil
@@ -809,7 +811,7 @@ func runAssign(cmd *cobra.Command, args []string) error {
 	}
 
 	if assignAuto {
-		return executeAssignmentsEnhanced(cmd.Context(), session, assignOutput, assignOpts)
+		return executeAssignmentsWithConflictFallback(cmd.Context(), session, assignOutput, assignOpts)
 	}
 
 	if !assignQuiet {
@@ -1054,11 +1056,21 @@ type AssignCommandOptions struct {
 	// beadDeferrals carries watch-mode memory of beads refused for a reason
 	// that only the bead's own text can fix. Nil outside watch mode.
 	beadDeferrals *assignBeadDeferrals
+	// excludeBeadIDs carries scan-local exclusions (e.g., beads that hit a
+	// runtime reservation conflict on this scan and rolled back cleanly) so
+	// remaining idle panes can refill without sticky deferral across scans.
+	excludeBeadIDs map[string]string
 }
 
 // SkipReasonNoReservablePaths marks a ready bead that watch mode set aside
 // because the last attempt to assign it found no file paths to reserve.
 const SkipReasonNoReservablePaths = "no_reservable_paths"
+
+// SkipReasonReservationConflict marks a ready bead skipped on this scan because
+// its file paths overlap an active exclusive Agent Mail lease held by another
+// agent or an earlier bead in the same scan batch. Unlike SkipReasonNoReservablePaths,
+// it is not deferred across scans so released leases are retried immediately.
+const SkipReasonReservationConflict = "reservation_conflict"
 
 // assignBeadDeferral is how long watch mode keeps planning around a bead that
 // execution refused for a reason in the bead itself before reading it again.
@@ -1138,17 +1150,19 @@ func withoutDeferredBeads(beads []bv.BeadPreview, deferrals *assignBeadDeferrals
 
 // AssignOutputEnhanced is the enhanced output structure matching the spec.
 type AssignOutputEnhanced struct {
-	Strategy           string                   `json:"strategy"`
-	Relaxed            bool                     `json:"relaxed"`
-	RelaxedConstraints []string                 `json:"relaxed_constraints"`
-	OriginalScore      float64                  `json:"original_score"`
-	RelaxedScore       float64                  `json:"relaxed_score"`
-	Assignments        []AssignmentItem         `json:"assignments"`
-	Skipped            []SkippedItem            `json:"skipped"`
-	Panes              []AssignPanePlaceability `json:"pane_placeability,omitempty"`
-	Summary            AssignSummaryEnhanced    `json:"summary"`
-	Allocation         *AssignAllocationView    `json:"allocation,omitempty"`
-	Errors             []string                 `json:"-"`
+	Strategy                string                   `json:"strategy"`
+	Relaxed                 bool                     `json:"relaxed"`
+	RelaxedConstraints      []string                 `json:"relaxed_constraints"`
+	OriginalScore           float64                  `json:"original_score"`
+	RelaxedScore            float64                  `json:"relaxed_score"`
+	Assignments             []AssignmentItem         `json:"assignments"`
+	Skipped                 []SkippedItem            `json:"skipped"`
+	Panes                   []AssignPanePlaceability `json:"pane_placeability,omitempty"`
+	Summary                 AssignSummaryEnhanced    `json:"summary"`
+	Allocation              *AssignAllocationView    `json:"allocation,omitempty"`
+	Errors                  []string                 `json:"-"`
+	conflictRolledBackBeads []string
+	nonConflictFailureCount int
 }
 
 // AssignmentItem represents a single assignment in JSON output.
@@ -1311,7 +1325,7 @@ func runAssignJSON(ctx context.Context, opts *AssignCommandOptions) error {
 	if opts.Auto && len(assignOutput.Assignments) > 0 {
 		executionOpts := *opts
 		executionOpts.Quiet = true
-		if executionErr := executeAssignmentsEnhanced(ctx, opts.Session, assignOutput, &executionOpts); executionErr != nil {
+		if executionErr := executeAssignmentsWithConflictFallback(ctx, opts.Session, assignOutput, &executionOpts); executionErr != nil {
 			code := "ASSIGNMENT_FAILED"
 			if errors.Is(executionErr, errCLIInvalidInput) {
 				code = robot.ErrCodeInvalidFlag
@@ -1490,7 +1504,10 @@ func getAssignOutputEnhanced(ctx context.Context, opts *AssignCommandOptions) (*
 	var deferredBeads []SkippedItem
 	readyBeads, deferredBeads = withoutDeferredBeads(readyBeads, opts.beadDeferrals, time.Now())
 
-	allSkipped := append(append(blockedBeads, cyclicBeads...), deferredBeads...)
+	var excludedBeads []SkippedItem
+	readyBeads, excludedBeads = withoutExcludedBeads(readyBeads, opts.excludeBeadIDs)
+
+	allSkipped := append(append(append(blockedBeads, cyclicBeads...), deferredBeads...), excludedBeads...)
 
 	idleAgents, err = assignRoleEligibleAgents(idleAgents, projectDir, opts.Template)
 	if err != nil {
@@ -1531,7 +1548,7 @@ func getAssignOutputEnhanced(ctx context.Context, opts *AssignCommandOptions) (*
 		Skipped:            allSkipped,
 		Panes:              paneVerdicts,
 		Summary: AssignSummaryEnhanced{
-			TotalBeadCount:     len(readyBeads) + len(blockedBeads) + cycleWarnings + len(deferredBeads) + len(unroutableBeads),
+			TotalBeadCount:     len(readyBeads) + len(blockedBeads) + cycleWarnings + len(deferredBeads) + len(excludedBeads) + len(unroutableBeads),
 			ActionableCount:    len(readyBeads),
 			BlockedCount:       countSkippedByReason(blockedBeads, "blocked_by_dependency"),
 			IdleAgents:         len(idleAgents),
@@ -1634,45 +1651,176 @@ type liveAssignmentPlan struct {
 	skipped     []SkippedItem
 }
 
-// Recheck the proposed batch against br before presenting or dispatching it.
-// A stale candidate should free its seat for another recommendation in this
-// scan. The guarded claim still checks for changes after this read.
+func defaultListActiveProjectReservations(ctx context.Context, projectDir string) ([]agentmail.FileReservation, error) {
+	projectDir = strings.TrimSpace(projectDir)
+	if projectDir == "" {
+		return nil, nil
+	}
+	projectKey := agentmail.CanonicalProjectKey(projectDir)
+	listCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	amClient := newAgentMailClient(projectKey)
+	if !amClient.IsAvailableContext(listCtx) {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, nil
+	}
+	reservations, err := fetchActiveReservations(listCtx, amClient, projectKey, "", true)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, nil
+	}
+	return reservations, nil
+}
+
+func withoutExcludedBeads(beads []bv.BeadPreview, excluded map[string]string) ([]bv.BeadPreview, []SkippedItem) {
+	if len(excluded) == 0 || len(beads) == 0 {
+		return beads, nil
+	}
+	kept := make([]bv.BeadPreview, 0, len(beads))
+	var skipped []SkippedItem
+	for _, bead := range beads {
+		if reason, ok := excluded[bead.ID]; ok {
+			if strings.TrimSpace(reason) == "" {
+				reason = SkipReasonReservationConflict
+			}
+			skipped = append(skipped, SkippedItem{BeadID: bead.ID, BeadTitle: bead.Title, Reason: reason})
+			continue
+		}
+		kept = append(kept, bead)
+	}
+	return kept, skipped
+}
+
+func sameReservationHolder(a, b string) bool {
+	a = strings.TrimSpace(a)
+	b = strings.TrimSpace(b)
+	return a != "" && b != "" && strings.EqualFold(a, b)
+}
+
+type plannedBatchReservation struct {
+	beadID    string
+	agentName string
+	path      string
+}
+
+func findReservationConflict(
+	agentName string,
+	paths []string,
+	activeReservations []agentmail.FileReservation,
+	batchReservations []plannedBatchReservation,
+	now time.Time,
+) string {
+	for _, p := range paths {
+		for _, res := range activeReservations {
+			if !res.Exclusive || !res.ActiveAt(now) {
+				continue
+			}
+			pattern := strings.TrimSpace(res.PathPattern)
+			if pattern == "" || sameReservationHolder(agentName, res.AgentName) {
+				continue
+			}
+			if reservationpath.MayOverlap(p, pattern) {
+				holder := strings.TrimSpace(res.AgentName)
+				if holder == "" {
+					holder = "another agent"
+				}
+				return fmt.Sprintf("%s overlaps active reservation %s held by %s", p, pattern, holder)
+			}
+		}
+		for _, planned := range batchReservations {
+			if sameReservationHolder(agentName, planned.agentName) {
+				continue
+			}
+			if reservationpath.MayOverlap(p, planned.path) {
+				return fmt.Sprintf("%s overlaps planned bead %s (%s)", p, planned.beadID, planned.path)
+			}
+		}
+	}
+	return ""
+}
+
+// Recheck the proposed batch against br (and active Agent Mail reservations
+// when file reservations are enabled) before presenting or dispatching it.
+// A stale or conflicting candidate should free its seat for another
+// recommendation in this scan. The guarded claim still checks for changes
+// after this read.
 func planLiveAssignments(ctx context.Context, projectDir string, agents []assignAgentInfo, candidates []bv.BeadPreview, opts *AssignCommandOptions) (liveAssignmentPlan, error) {
 	var plan liveAssignmentPlan
+	checkReservations := opts != nil && opts.ReserveFiles && len(opts.BeadIDs) == 0
+	var activeReservations []agentmail.FileReservation
+	var reservationsCheckedAt time.Time
+	if checkReservations {
+		var err error
+		activeReservations, err = listActiveProjectReservations(ctx, projectDir)
+		if err != nil {
+			return liveAssignmentPlan{}, fmt.Errorf("list active file reservations: %w", err)
+		}
+		reservationsCheckedAt = time.Now()
+	}
+
 	verified := make(map[string]bool)
+	pathsByID := make(map[string][]string)
 	for len(candidates) > 0 {
 		plan.candidates = candidates[:min(len(candidates), assignPlanningWindow)]
 		plan.assignments, plan.allocation = generateAssignmentsEnhancedWithPlan(ctx, agents, plan.candidates, opts, true)
 		batch := plan.assignments
-		if opts.Limit > 0 && opts.Limit < len(batch) {
+		if opts != nil && opts.Limit > 0 && opts.Limit < len(batch) {
 			batch = batch[:opts.Limit]
 		}
 		refused := make(map[string]bool)
+		var batchReservations []plannedBatchReservation
 		for _, item := range batch {
-			if verified[item.BeadID] {
-				continue
+			if !verified[item.BeadID] {
+				details, err := getBeadAssignmentDetailsForAssignment(ctx, projectDir, item.BeadID)
+				if err != nil {
+					return liveAssignmentPlan{}, fmt.Errorf("verify proposed assignment %s: %w", item.BeadID, err)
+				}
+				if details == nil || details.ID != item.BeadID {
+					return liveAssignmentPlan{}, fmt.Errorf("tracker did not identify proposed assignment %s", item.BeadID)
+				}
+				// The ranked snapshot may predate a hold, deferral, claim or
+				// newly added child. Use the same live gates as dispatch so a
+				// stale recommendation cannot occupy the pane for this scan.
+				skip := classifyLiveAssignmentDetailsForProject(projectDir, details, nil)
+				if skip == nil && strings.TrimSpace(details.Assignee) != "" {
+					skip = &SkippedItem{BeadID: item.BeadID, Reason: "already_assigned"}
+				}
+				if skip != nil {
+					// Keep the live tracker text out of the planning diagnostics.
+					skip.BeadTitle = ""
+					plan.skipped = append(plan.skipped, *skip)
+					refused[item.BeadID] = true
+					verified[item.BeadID] = true
+					continue
+				}
+				if checkReservations {
+					pathsByID[item.BeadID] = assign.ReservationPathsForBead(details.Title, details.Description)
+				}
+				verified[item.BeadID] = true
 			}
-			details, err := getBeadAssignmentDetailsForAssignment(ctx, projectDir, item.BeadID)
-			if err != nil {
-				return liveAssignmentPlan{}, fmt.Errorf("verify proposed assignment %s: %w", item.BeadID, err)
+			if checkReservations {
+				paths := pathsByID[item.BeadID]
+				if detail := findReservationConflict(item.AgentName, paths, activeReservations, batchReservations, reservationsCheckedAt); detail != "" {
+					plan.skipped = append(plan.skipped, SkippedItem{
+						BeadID: item.BeadID,
+						Reason: SkipReasonReservationConflict,
+						Detail: detail,
+					})
+					refused[item.BeadID] = true
+					continue
+				}
+				for _, p := range paths {
+					batchReservations = append(batchReservations, plannedBatchReservation{
+						beadID:    item.BeadID,
+						agentName: item.AgentName,
+						path:      p,
+					})
+				}
 			}
-			if details == nil || details.ID != item.BeadID {
-				return liveAssignmentPlan{}, fmt.Errorf("tracker did not identify proposed assignment %s", item.BeadID)
-			}
-			// The ranked snapshot may predate a hold, deferral, claim or
-			// newly added child. Use the same live gates as dispatch so a
-			// stale recommendation cannot occupy the pane for this scan.
-			skip := classifyLiveAssignmentDetailsForProject(projectDir, details, nil)
-			if skip == nil && strings.TrimSpace(details.Assignee) != "" {
-				skip = &SkippedItem{BeadID: item.BeadID, Reason: "already_assigned"}
-			}
-			if skip != nil {
-				// Keep the live tracker text out of the planning diagnostics.
-				skip.BeadTitle = ""
-				plan.skipped = append(plan.skipped, *skip)
-				refused[item.BeadID] = true
-			}
-			verified[item.BeadID] = true
 		}
 		if len(refused) == 0 {
 			return plan, nil
