@@ -372,8 +372,9 @@ func ClaudeLSPRecommendation(content string, paneWidth int) string {
 }
 
 var (
-	trustDialogChoicePattern = regexp.MustCompile(`(?i)^\s*([❯>]\s*)?(?:[1-9]\.\s+)?(yes|no)\b.*$`)
+	trustDialogChoicePattern = regexp.MustCompile(`(?i)^\s*([❯›>]\s*)?(?:[1-9]\.\s+)?(yes|no|trust and continue|back to agent command center)\b.*$`)
 	trustDialogHotkeyPattern = regexp.MustCompile(`(?i)[\t ]{2,}([yn])\s*$`)
+	trustDialogStatusPattern = regexp.MustCompile(`(?i)^auto\s*·\s*[^·\r\n]+\s*·\s*(?:minimal|low|medium|high|xhigh|max|auto)$`)
 )
 
 // TrustDialogVisible reports a live workspace-trust decision frame, not just
@@ -388,8 +389,11 @@ var (
 // safely by --robot-answer-dialog. This also covers agent families for which
 // the generic composer readiness check has no known composer glyph.
 func TrustDialogVisible(content string) bool {
-	lines := strings.Split(strings.TrimSpace(stripANSICodes(content)), "\n")
+	// A completed tool may print an entire trust screen. Its indented output
+	// does not own input, even when it is the last text in the viewport.
+	lines := strings.Split(strings.TrimSpace(AntigravityOutputOutsideToolResults(content)), "\n")
 	confirm, yes, no := false, false, false
+	status, codexChoices := false, false
 	choices, hotkeys := 0, 0
 	first := len(lines)
 	for i := len(lines) - 1; i >= 0; i-- {
@@ -398,8 +402,14 @@ func TrustDialogVisible(content string) bool {
 			continue
 		}
 		lower := strings.ToLower(line)
-		if choices == 0 && ((strings.Contains(lower, "enter") && strings.Contains(lower, "confirm")) ||
-			(strings.Contains(lower, "esc") && strings.Contains(lower, "cancel"))) {
+		if choices == 0 && !status && trustDialogStatusPattern.MatchString(line) {
+			status = true
+			continue
+		}
+		if choices == 0 && !strings.HasPrefix(lower, ">") &&
+			((strings.Contains(lower, "enter") && strings.Contains(lower, "confirm")) ||
+				(strings.Contains(lower, "esc") && strings.Contains(lower, "cancel")) ||
+				strings.Join(strings.Fields(lower), " ") == "enter continue · esc back · ⌃c quit") {
 			confirm = true
 			continue
 		}
@@ -413,8 +423,9 @@ func TrustDialogVisible(content string) bool {
 			return false
 		}
 		decision := strings.ToLower(match[2])
-		yes = yes || decision == "yes"
-		no = no || decision == "no"
+		yes = yes || decision == "yes" || decision == "trust and continue"
+		no = no || decision == "no" || decision == "back to agent command center"
+		codexChoices = codexChoices || decision == "trust and continue" || decision == "back to agent command center"
 		if key := trustDialogHotkeyPattern.FindStringSubmatch(line); key != nil &&
 			strings.EqualFold(key[1], decision[:1]) {
 			hotkeys++
@@ -423,10 +434,35 @@ func TrustDialogVisible(content string) bool {
 	if !yes || !no || (!confirm && hotkeys != choices) {
 		return false
 	}
+	// A still-open code fence makes this quoted output, not a live modal.
+	// Closed fences above the current dialog are ordinary transcript history.
+	fence := ""
+	for _, row := range lines[:first] {
+		row = strings.TrimSpace(row)
+		for _, marker := range []string{"```", "~~~"} {
+			if strings.HasPrefix(row, marker) {
+				if fence == marker {
+					fence = ""
+				} else if fence == "" {
+					fence = marker
+				}
+				break
+			}
+		}
+	}
+	if fence != "" {
+		return false
+	}
 	// Collapse hard wraps in the explanatory text, so narrow panes retain
 	// the same trust evidence as a full-width capture. Never match arbitrary
 	// "trust" or "security" words from source code or agent discussion.
 	header := strings.ToLower(strings.Join(strings.Fields(strings.Join(lines[:first], "\n")), " "))
+	if status && !strings.Contains(header, "antigravity cli requires permission to read, edit, and execute files here") {
+		return false
+	}
+	if codexChoices {
+		return confirm && strings.Contains(header, "folder access") && strings.Contains(header, "trust this folder?")
+	}
 	for _, marker := range []string{
 		"is this a project you created or one you trust",
 		"do you trust the contents of this project",

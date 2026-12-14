@@ -266,6 +266,66 @@ func TestTrustDialogVisibleRequiresLiveDecisionFrame(t *testing.T) {
 	}
 }
 
+func TestFolderTrustFramesBlockPromptDelivery(t *testing.T) {
+	t.Parallel()
+	// Reported startup screens in GH#437. The generic delivery gate must
+	// agree with robot dialog inspection, before any task text can be sent.
+	const codex = `  Folder access
+  /path/to/project
+
+  Trust this folder? Codex can read, edit, and run files here, subject to your permission settings. Folder settings
+  can run code automatically, even without a model request. Continue only if you trust these files. Your trust
+  decision will be saved.
+
+› 1. Trust and continue
+  2. Back to Agent Command Center
+
+  enter continue · esc back · ⌃c quit
+`
+	const antigravity = `Accessing workspace:
+
+/path/to/project
+
+Do you trust the contents of this project?
+
+Antigravity CLI requires permission to read, edit, and execute files here.
+
+> Yes, I trust this folder
+  No, exit
+
+  ↑/↓ Navigate · enter Confirm
+                                                                                             auto · Gemini 4 Neon · high
+`
+	for _, tc := range []struct {
+		name, capture string
+		agent         AgentType
+		blocked       bool
+	}{
+		{"Codex 0.177.4", codex, AgentTypeCodex, true},
+		{"Codex selected decline", strings.Replace(codex, "› 1. Trust and continue\n  2. Back", "  1. Trust and continue\n› 2. Back", 1), AgentTypeCodex, true},
+		{"Antigravity 1.5.30", antigravity, AgentTypeAntigravity, true},
+		{"Antigravity ANSI", strings.Replace(antigravity, "auto ·", "\x1b[2mauto\x1b[0m ·", 1), AgentTypeAntigravity, true},
+		{"Codex resumed", codex + "\n› Ask Codex", AgentTypeCodex, false},
+		{"Codex unclosed quote", "```text\n" + codex, AgentTypeCodex, false},
+		{"Codex closed quote", "```text\n" + codex + "```", AgentTypeCodex, false},
+		{"Antigravity resumed", antigravity + "\n>\n? for shortcuts", AgentTypeAntigravity, false},
+		{"Antigravity unclosed quote", "```text\n" + antigravity, AgentTypeAntigravity, false},
+		{"Antigravity tool result", "● Ran cat screen.txt\n  " + strings.ReplaceAll(antigravity, "\n", "\n  "), AgentTypeAntigravity, false},
+		{"unrecognized footer", antigravity + "The model is ready.", AgentTypeAntigravity, false},
+		{"missing confirmation chrome", strings.Replace(codex, "enter continue · esc back · ⌃c quit", "", 1), AgentTypeCodex, false},
+		{"missing workspace heading", strings.Replace(codex, "Folder access", "Example of a menu", 1), AgentTypeCodex, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := TrustDialogVisible(tc.capture); got != tc.blocked {
+				t.Errorf("TrustDialogVisible = %v, want %v", got, tc.blocked)
+			}
+			if modal, blocked := LiveDecisionModal(tc.capture, tc.agent, 120); blocked != tc.blocked || (blocked && modal != "workspace trust dialog") {
+				t.Errorf("LiveDecisionModal = (%q, %v), want blocked=%v", modal, blocked, tc.blocked)
+			}
+		})
+	}
+}
+
 func TestDetectInteractiveGateGrokTrustMenu(t *testing.T) {
 	t.Parallel()
 	fixture := "Grok Build may run or modify contents in this directory,\nposing security risks.\nYes, proceed  y\nNo, quit  n"
