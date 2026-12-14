@@ -9,10 +9,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Dicklesworthstone/ntm/internal/resilience"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
 
@@ -25,6 +27,211 @@ func makeRecoveryPending(projectDir string) *PendingRotation {
 		CreatedAt: time.Now(), TimeoutAt: time.Now().Add(time.Hour), WorkDir: projectDir,
 		SelectedAction: ConfirmRotate, ExecutionID: token, ExecutionState: RotationStateFailed,
 		Continuation: &RotationContinuation{Token: token, Phase: rotationHandoffStarted, Source: source, Replacement: replacement, ProjectDir: projectDir, Method: RotationManual},
+	}
+}
+
+func makeLegacyFailedRotation(projectDir string) *PendingRotation {
+	pending := makeRecoveryPending(projectDir)
+	pending.Continuation = nil
+	pending.Result = &RotationResult{
+		OldAgentID: pending.AgentID, OldPaneID: pending.PaneID, NewPaneID: "%99",
+		Method: RotationThresholdExceeded, State: RotationStateFailed,
+		Error:     "replacement launch failed: new pane was no longer an idle shell",
+		Timestamp: time.Now().UTC().Add(-time.Hour),
+	}
+	return pending
+}
+
+func writePendingJournalFixture(t *testing.T, store *PendingRotationStore, entries ...StoredPendingRotation) []byte {
+	t.Helper()
+	var data []byte
+	for _, entry := range entries {
+		encoded, err := json.Marshal(entry)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data = append(data, append(encoded, '\n')...)
+	}
+	if err := os.WriteFile(store.storagePath, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func TestPendingLegacyFailedRotationAbortIsAtomicAndFenced(t *testing.T) {
+	root := t.TempDir()
+	store := NewPendingRotationStoreWithPath(filepath.Join(root, "pending.jsonl"))
+	pending := makeLegacyFailedRotation(root)
+	// Older records need not identify a currently live process. This path has
+	// no authority to inspect or mutate either historical pane.
+	pending.PanePID, pending.PaneType = 0, ""
+	other := makeLegacyFailedRotation(root)
+	other.AgentID, other.ExecutionID = "test__cc_2", "other-execution"
+	other.Result.OldAgentID = other.AgentID
+	queued := makePending("test__cc_3", "test", "%3", time.Now().Add(time.Hour))
+	before := writePendingJournalFixture(t, store, *FromPendingRotation(pending), *FromPendingRotation(other), *FromPendingRotation(queued))
+	if bytes.Contains(before, []byte("continuation")) || bytes.Contains(before, []byte("legacy_abort")) {
+		t.Fatal("fixture is not a pre-continuation journal")
+	}
+	originalEntries, err := store.readAllContext(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if actions := RotationRecoveryActions(pending); !reflect.DeepEqual(actions, []RotationResolutionAction{RotationResolutionAbort}) {
+		t.Fatalf("legacy failure advertised unsafe recovery: %v", actions)
+	}
+	for _, request := range []struct {
+		token  string
+		action RotationResolutionAction
+		reason string
+	}{
+		{"stale-execution", RotationResolutionAbort, "inspected workers"},
+		{pending.ExecutionID, RotationResolutionAccept, "accept unverified replacement"},
+		{pending.ExecutionID, RotationResolutionAbort, "  "},
+	} {
+		if _, release, err := store.BeginResolution(t.Context(), pending.AgentID, request.token, request.action, request.reason); err == nil {
+			release()
+			t.Fatalf("invalid legacy recovery succeeded: %+v", request)
+		}
+	}
+	after, err := os.ReadFile(store.storagePath)
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("invalid recovery changed the journal: %v", err)
+	}
+	const reason = "inspected original worker and historical replacement; retain existing ownership"
+	completed, release, err := store.BeginResolution(t.Context(), pending.AgentID, pending.ExecutionID, RotationResolutionAbort, "  "+reason+"  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
+	if completed.ExecutionID != pending.ExecutionID || completed.ExecutionState != RotationStateCompleted || completed.Continuation != nil ||
+		completed.LegacyAbort == nil || completed.LegacyAbort.FailedResult != *pending.Result ||
+		completed.LegacyAbort.Resolution.Action != RotationResolutionAbort || completed.LegacyAbort.Resolution.Reason != reason ||
+		completed.LegacyAbort.Resolution.RecordedAt.IsZero() || completed.Result == nil || !completed.Result.Success ||
+		!completed.Result.RecordOnly || completed.Result.State != RotationStateAborted || completed.Result.NewPaneID != "" ||
+		completed.Result.OldPaneID != pending.PaneID {
+		t.Fatalf("legacy failure was not atomically retained and resolved: %+v", completed)
+	}
+	if actions := RotationRecoveryActions(completed); len(actions) != 0 {
+		t.Fatalf("completed legacy abort is still actionable: %v", actions)
+	}
+	committed, err := os.ReadFile(store.storagePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A same-token stale executor cannot resurrect the attempt after its
+	// administrative resolution, even though no continuation was fabricated.
+	if err := store.FinishConfirmation(t.Context(), pending, *pending.Result); err == nil {
+		t.Fatal("stale completion overwrote the legacy abort")
+	}
+	if err := store.SaveContinuation(t.Context(), pending, makeRecoveryPending(root).Continuation); err == nil {
+		t.Fatal("stale continuation overwrote the legacy abort")
+	}
+	blocked, cancel := context.WithTimeout(t.Context(), 25*time.Millisecond)
+	defer cancel()
+	if _, unlock, err := store.BeginResolution(blocked, pending.AgentID, pending.ExecutionID, RotationResolutionAbort, reason); !errors.Is(err, context.DeadlineExceeded) {
+		if unlock != nil {
+			unlock()
+		}
+		t.Fatalf("legacy abort bypassed the confirmation execution fence: %v", err)
+	}
+	release()
+	release = nil
+	after, err = os.ReadFile(store.storagePath)
+	if err != nil || !bytes.Equal(committed, after) {
+		t.Fatalf("stale writer or canceled recovery changed the committed receipt: %v", err)
+	}
+	reloaded := NewPendingRotationStoreWithPath(store.storagePath)
+	ctx := context.WithValue(t.Context(), PendingRotationStoreContextKey{}, reloaded)
+	replayed := ResolvePendingRotationContext(ctx, pending.AgentID, pending.ExecutionID, RotationResolutionAbort, reason, nil)
+	if replayed != *completed.Result {
+		t.Fatalf("restarted recovery did not replay its saved outcome: %+v", replayed)
+	}
+	for _, decision := range []struct {
+		action RotationResolutionAction
+		reason string
+	}{{RotationResolutionAccept, reason}, {RotationResolutionAbort, "changed explanation"}} {
+		if _, unlock, err := reloaded.BeginResolution(t.Context(), pending.AgentID, pending.ExecutionID, decision.action, decision.reason); err == nil {
+			unlock()
+			t.Fatalf("legacy decision was reversible: %+v", decision)
+		}
+	}
+	entries, err := reloaded.readAllContext(t.Context())
+	if err != nil || len(entries) != 3 || !reflect.DeepEqual(entries[1:], originalEntries[1:]) {
+		t.Fatalf("legacy abort changed unrelated entries: %v, %+v", err, entries)
+	}
+	if visible, err := reloaded.Get(pending.AgentID); err != nil || visible != nil {
+		t.Fatalf("resolved legacy failure still blocks rotation: %+v, %v", visible, err)
+	}
+	fresh := makePending(pending.AgentID, pending.SessionName, pending.PaneID, time.Now().Add(time.Hour))
+	if err := reloaded.Add(fresh); err != nil {
+		t.Fatalf("legacy result pane blocked a new rotation of the original worker: %v", err)
+	}
+	newAttempt, unlock, err := reloaded.BeginConfirmation(t.Context(), fresh.AgentID, ConfirmRotate, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+	if newAttempt.ExecutionID == pending.ExecutionID || newAttempt.LegacyAbort != nil {
+		t.Fatalf("new rotation reused retired execution evidence: %+v", newAttempt)
+	}
+	newJournal, _ := os.ReadFile(store.storagePath)
+	if _, unlock, err := reloaded.BeginResolution(t.Context(), pending.AgentID, pending.ExecutionID, RotationResolutionAbort, reason); err == nil {
+		unlock()
+		t.Fatal("stale execution ID resolved a newer rotation")
+	}
+	after, _ = os.ReadFile(store.storagePath)
+	if !bytes.Equal(newJournal, after) {
+		t.Fatal("stale operator decision changed the new execution")
+	}
+}
+
+func TestPendingLegacyFailedRotationAbortRejectsUnprovenRecords(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*StoredPendingRotation)
+	}{
+		{"active execution", func(e *StoredPendingRotation) { e.ExecutionState = RotationStateInProgress }},
+		{"queued request", func(e *StoredPendingRotation) { e.ExecutionState = "" }},
+		{"completed execution", func(e *StoredPendingRotation) { e.ExecutionState = RotationStateCompleted }},
+		{"different action", func(e *StoredPendingRotation) { e.SelectedAction = ConfirmCompact }},
+		{"missing failure result", func(e *StoredPendingRotation) { e.Result = nil }},
+		{"successful result", func(e *StoredPendingRotation) { e.Result.Success = true }},
+		{"ambiguous result", func(e *StoredPendingRotation) { e.Result.State = RotationStateInProgress }},
+		{"different original agent", func(e *StoredPendingRotation) { e.Result.OldAgentID = "other-worker" }},
+		{"different original pane", func(e *StoredPendingRotation) { e.Result.OldPaneID = "%555" }},
+		{"existing resolution", func(e *StoredPendingRotation) { e.Result.ResolutionAction = RotationResolutionAccept }},
+		{"partial continuation", func(e *StoredPendingRotation) { e.Continuation = &RotationContinuation{Token: e.ExecutionID} }},
+		{"orphan continuation manifest", func(e *StoredPendingRotation) {
+			e.ContinuationManifest = &resilience.AgentConfig{PaneID: e.PaneID, Command: "private original command"}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			store := NewPendingRotationStoreWithPath(filepath.Join(root, "pending.jsonl"))
+			entry := FromPendingRotation(makeLegacyFailedRotation(root))
+			tc.change(entry)
+			before := writePendingJournalFixture(t, store, *entry)
+			projected := entry.ToPendingRotation()
+			if actions := RotationRecoveryActions(projected); len(actions) != 0 {
+				t.Fatalf("ambiguous journal advertised recovery: %v", actions)
+			}
+			if !reflect.DeepEqual(FromPendingRotation(clonePendingRotation(projected)).ContinuationManifest, entry.ContinuationManifest) {
+				t.Fatal("pending projection discarded recovery manifest evidence")
+			}
+			if _, release, err := store.BeginResolution(t.Context(), entry.AgentID, entry.ExecutionID, RotationResolutionAbort, "operator inspection"); err == nil {
+				release()
+				t.Fatal("unproven record was retired as a legacy failure")
+			}
+			after, err := os.ReadFile(store.storagePath)
+			if err != nil || !bytes.Equal(before, after) {
+				t.Fatalf("refused legacy abort rewrote the journal: %v", err)
+			}
+		})
 	}
 }
 

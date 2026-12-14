@@ -60,14 +60,20 @@ type StoredPendingRotation struct {
 	Result               *RotationResult         `json:"result,omitempty"`
 	Continuation         *RotationContinuation   `json:"continuation,omitempty"`
 	ContinuationManifest *resilience.AgentConfig `json:"continuation_manifest,omitempty"`
+	LegacyAbort          *LegacyRotationAbort    `json:"legacy_abort,omitempty"`
 }
 
 // ToPendingRotation converts a StoredPendingRotation to PendingRotation.
 func (s *StoredPendingRotation) ToPendingRotation() *PendingRotation {
 	continuation := cloneRotationContinuation(s.Continuation)
-	if continuation != nil && s.ContinuationManifest != nil {
+	var continuationManifest *resilience.AgentConfig
+	if s.ContinuationManifest != nil {
 		manifest := *s.ContinuationManifest
-		continuation.Manifest = &manifest
+		manifest.LaunchBinding = resilience.CloneLaunchBinding(manifest.LaunchBinding)
+		continuationManifest = &manifest
+		if continuation != nil {
+			continuation.Manifest = continuationManifest
+		}
 	}
 	return &PendingRotation{
 		AgentID:          s.AgentID,
@@ -88,6 +94,9 @@ func (s *StoredPendingRotation) ToPendingRotation() *PendingRotation {
 		ExecutionID:      s.ExecutionID,
 		Result:           s.Result,
 		Continuation:     continuation,
+		LegacyAbort:      cloneLegacyRotationAbort(s.LegacyAbort),
+
+		continuationManifest: continuationManifest,
 	}
 }
 
@@ -112,6 +121,12 @@ func FromPendingRotation(p *PendingRotation) *StoredPendingRotation {
 		ExecutionID:      p.ExecutionID,
 		Result:           p.Result,
 		Continuation:     cloneRotationContinuation(p.Continuation),
+		LegacyAbort:      cloneLegacyRotationAbort(p.LegacyAbort),
+	}
+	if p.continuationManifest != nil {
+		manifest := *p.continuationManifest
+		manifest.LaunchBinding = resilience.CloneLaunchBinding(manifest.LaunchBinding)
+		stored.ContinuationManifest = &manifest
 	}
 	if p.Continuation != nil && p.Continuation.Manifest != nil {
 		manifest := *p.Continuation.Manifest
@@ -539,6 +554,42 @@ func (s *PendingRotationStore) BeginResolution(ctx context.Context, agentID, exe
 			return nil, nil, errors.New("rotation execution changed; inspect the current pending request before resolving it")
 		}
 		pending := entry.ToPendingRotation()
+		if pending.Continuation == nil || pending.LegacyAbort != nil {
+			if err := validateLegacyRotationAbortRecord(pending); err != nil {
+				return nil, nil, err
+			}
+			if action != RotationResolutionAbort {
+				return nil, nil, errors.New("a failed legacy rotation without a continuation can only be aborted as a record; acceptance requires durable handoff evidence")
+			}
+			if abort := pending.LegacyAbort; abort != nil {
+				if abort.Resolution.Reason != reason {
+					return nil, nil, errors.New("rotation recovery already has a different recorded reason; retry the original decision and reason")
+				}
+				claimed = true
+				return pending, release, nil
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, nil, err
+			}
+			now := time.Now().UTC()
+			entry.LegacyAbort = &LegacyRotationAbort{
+				Resolution:   RotationResolution{Action: action, Reason: reason, RecordedAt: now},
+				FailedResult: *entry.Result,
+			}
+			entry.Result = &RotationResult{
+				Success: true, OldAgentID: entry.AgentID, OldPaneID: entry.PaneID,
+				Method: entry.Result.Method, State: RotationStateAborted, Timestamp: now,
+				ResolutionAction: RotationResolutionAbort, RecordOnly: true,
+			}
+			entry.ExecutionState = RotationStateCompleted
+			// There are no external effects to resume. Preserve the failure and
+			// publish its administrative outcome in the same atomic store write.
+			if err := s.writeAllLocked(entries); err != nil {
+				return nil, nil, fmt.Errorf("persist legacy rotation abort: %w", err)
+			}
+			claimed = true
+			return entry.ToPendingRotation(), release, nil
+		}
 		if err := validateRotationRecoveryRecord(pending); err != nil {
 			return nil, nil, err
 		}
@@ -596,6 +647,9 @@ func (s *PendingRotationStore) SaveContinuation(ctx context.Context, pending *Pe
 		if entry.ExecutionID != pending.ExecutionID || entry.SelectedAction != pending.SelectedAction {
 			return errors.New("confirmation ownership changed before saving continuation")
 		}
+		if entry.LegacyAbort != nil {
+			return errors.New("a completed legacy rotation abort cannot acquire a continuation")
+		}
 		if entry.Continuation != nil && entry.Continuation.Resolution != nil {
 			decision := entry.Continuation.Resolution
 			if continuation == nil || continuation.Resolution == nil || continuation.Resolution.Action != decision.Action ||
@@ -647,6 +701,9 @@ func (s *PendingRotationStore) FinishConfirmation(ctx context.Context, pending *
 		}
 		if entry.ExecutionID != pending.ExecutionID || entry.SelectedAction != pending.SelectedAction {
 			return errors.New("confirmation ownership changed before recording outcome")
+		}
+		if entry.LegacyAbort != nil {
+			return errors.New("the recorded legacy rotation abort outcome cannot be overwritten")
 		}
 		entry.Result = &result
 		entry.ExecutionState = RotationStateFailed

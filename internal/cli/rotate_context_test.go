@@ -7,10 +7,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Dicklesworthstone/ntm/internal/assignment"
 	"github.com/Dicklesworthstone/ntm/internal/config"
 	ctxmon "github.com/Dicklesworthstone/ntm/internal/context"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
@@ -79,6 +81,178 @@ func isolateContextRotationStores(t *testing.T) string {
 	})
 
 	return pendingPath
+}
+
+func TestRotateContextRecoverLegacyFailedRecord(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
+	pendingPath := isolateContextRotationStores(t)
+	root := filepath.Dir(pendingPath)
+	jsonOutput = true
+	const agentID, executionID, reason = "demo__cod_1", "legacy-execution-1", "inspected original worker and historical replacement; keep current ownership"
+	// These records intentionally omit continuation and continuation_manifest,
+	// as the pre-upgrade journal in #439 did. The old replacement ID may now
+	// identify an unrelated process; it is not a usable ownership receipt.
+	const legacyJournal = `{"agent_id":"demo__cod_1","session_name":"demo","pane_id":"%1","pane_pid":123,"pane_type":"codex","context_percent":71.11,"created_at":"2026-12-02T20:59:40Z","timeout_at":"2026-12-02T21:00:40Z","selected_action":"rotate","execution_state":"failed","execution_id":"legacy-execution-1","result":{"success":false,"old_agent_id":"demo__cod_1","old_pane_id":"%1","new_pane_id":"%99","method":"threshold_exceeded","state":"failed","duration":1000000000,"error":"replacement launch failed: new pane was no longer an idle shell","timestamp":"2026-12-02T20:59:41Z"}}
+{"agent_id":"demo__cod_2","session_name":"demo","pane_id":"%2","context_percent":70.11,"created_at":"2026-12-02T20:59:40Z","timeout_at":"2026-12-02T21:00:40Z","selected_action":"rotate","execution_state":"failed","execution_id":"legacy-execution-2","result":{"success":false,"old_agent_id":"demo__cod_2","old_pane_id":"%2","new_pane_id":"%100","method":"threshold_exceeded","state":"failed","duration":1000000000,"error":"assignment ownership could not be verified","timestamp":"2026-12-02T20:59:41Z"}}
+{"agent_id":"other__cc_1","session_name":"other","pane_id":"%3","context_percent":90,"created_at":"2026-12-02T20:59:40Z","timeout_at":"2026-12-02T21:00:40Z","selected_action":"rotate","execution_state":"failed","execution_id":"legacy-execution-3","result":{"success":false,"old_agent_id":"other__cc_1","old_pane_id":"%3","new_pane_id":"%101","method":"threshold_exceeded","state":"failed","duration":1000000000,"error":"replacement failed","timestamp":"2026-12-02T20:59:41Z"}}
+`
+	if err := os.WriteFile(pendingPath, []byte(legacyJournal), 0600); err != nil {
+		t.Fatal(err)
+	}
+	readJournal := func() map[string]ctxmon.StoredPendingRotation {
+		t.Helper()
+		data, err := os.ReadFile(pendingPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries := make(map[string]ctxmon.StoredPendingRotation)
+		for _, line := range bytes.Split(bytes.TrimSpace(data), []byte("\n")) {
+			var entry ctxmon.StoredPendingRotation
+			if err := json.Unmarshal(line, &entry); err != nil {
+				t.Fatal(err)
+			}
+			entries[entry.AgentID] = entry
+		}
+		return entries
+	}
+	originalEntries := readJournal()
+	stub := filepath.Join(root, "tmux")
+	if err := os.WriteFile(stub, []byte(contextConfirmTmuxFixture), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("NTM_CONFIRM_ROOT", root)
+	t.Setenv("NTM_CONFIRM_REPLACEMENT_PID", "987")
+	oldClient := tmux.DefaultClient
+	tmux.DefaultClient = tmux.NewClient("")
+	tmux.DefaultClient.Binary = stub
+	t.Cleanup(func() { tmux.DefaultClient = oldClient })
+	assignmentStore := assignment.NewStore("demo")
+	assignmentStore.Assignments["bd-current"] = &assignment.Assignment{
+		BeadID: "bd-current", AgentName: "BlueLake", AgentType: "codex", Pane: 1,
+		Status: assignment.StatusWorking, AssignedAt: time.Now().UTC(), IdempotencyKey: "original-assignment",
+		ClaimState: assignment.ClaimClaimed, ClaimActor: "BlueLake/ntm-original", OccupancyKey: "%1",
+		DispatchTarget: "%1", DispatchState: assignment.DispatchSent, DispatchReceiptID: "original-delivery",
+		ReservationRequired: true, ReservationCompleted: true, ReservationState: assignment.ReservationReserved,
+		ReservationIDs: []int{71}, ReservedPaths: []string{"internal/auth/**"},
+	}
+	if err := assignmentStore.Save(); err != nil {
+		t.Fatal(err)
+	}
+	assignmentPath := filepath.Join(assignment.StorageDir(), "demo", "assignments.json")
+	claimPath := filepath.Join(root, "project", ".beads", "issues.jsonl")
+	if err := os.MkdirAll(filepath.Dir(claimPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for path, data := range map[string]string{
+		claimPath:                       "{\"id\":\"bd-current\",\"status\":\"in_progress\",\"assignee\":\"BlueLake/ntm-original\"}\n",
+		filepath.Join(root, "token.1"):  "current-original-worker",
+		filepath.Join(root, "token.99"): "unrelated-live-worker",
+	} {
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	preserved := make(map[string][]byte)
+	for _, path := range []string{assignmentPath, claimPath, filepath.Join(root, "token.1"), filepath.Join(root, "token.99")} {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		preserved[path] = data
+	}
+	for _, args := range [][]string{{"cancel", agentID}, {"clear", "--pending", "--force"}} {
+		command := newRotateContextCmd()
+		command.SetOut(new(bytes.Buffer))
+		command.SetErr(new(bytes.Buffer))
+		command.SetArgs(args)
+		if err := command.ExecuteContext(t.Context()); err == nil {
+			t.Fatalf("ordinary command bypassed unresolved execution: %v", args)
+		}
+	}
+	pendingOutput, err := captureStdout(t, func() error {
+		command := newRotateContextCmd()
+		command.SetArgs([]string{"pending"})
+		return command.ExecuteContext(t.Context())
+	})
+	var visible PendingRotationsResult
+	if err != nil || json.Unmarshal([]byte(pendingOutput), &visible) != nil || visible.Count != 3 {
+		t.Fatalf("pending command did not expose legacy failures: %v, %s", err, pendingOutput)
+	}
+	for _, entry := range visible.Pending {
+		if !entry.RecoveryRecordOnly || !reflect.DeepEqual(entry.RecoveryActions, []ctxmon.RotationResolutionAction{ctxmon.RotationResolutionAbort}) ||
+			entry.ContinuationPhase != "" || entry.ReplacementPaneID != "" {
+			t.Fatalf("pending output invented a verified continuation: %+v", entry)
+		}
+	}
+	run := func(token, action, explanation string) (RecoverRotationResult, error) {
+		t.Helper()
+		command := newRotateContextCmd()
+		command.SilenceUsage, command.SilenceErrors = true, true
+		var out bytes.Buffer
+		command.SetOut(&out)
+		command.SetErr(new(bytes.Buffer))
+		command.SetArgs([]string{"recover", agentID, "--execution-id=" + token, "--action=" + action, "--reason=" + explanation})
+		err := command.ExecuteContext(t.Context())
+		var result RecoverRotationResult
+		if decodeErr := json.Unmarshal(out.Bytes(), &result); decodeErr != nil {
+			t.Fatalf("recover did not emit one structured result: %v, command=%v, output=%s", decodeErr, err, out.String())
+		}
+		return result, err
+	}
+	if result, err := run("stale-execution", "abort", reason); err == nil || result.Success {
+		t.Fatalf("stale execution ID was accepted: %+v, %v", result, err)
+	}
+	result, err := run(executionID, "abort", reason)
+	if err != nil || !result.Success || result.Rotation == nil || !result.Rotation.RecordOnly || result.Rotation.State != ctxmon.RotationStateAborted ||
+		result.Rotation.NewPaneID != "" || result.Rotation.OldPaneID != "%1" ||
+		!strings.Contains(result.Message, "no pane or claim was verified or changed") {
+		t.Fatalf("legacy abort did not report its exact effects: %+v, %v", result, err)
+	}
+	entries := readJournal()
+	resolved := entries[agentID]
+	original := originalEntries[agentID]
+	if len(entries) != 3 || resolved.ExecutionState != ctxmon.RotationStateCompleted || resolved.ExecutionID != executionID ||
+		resolved.Continuation != nil || resolved.ContinuationManifest != nil || resolved.LegacyAbort == nil ||
+		resolved.LegacyAbort.Resolution.Reason != reason || resolved.LegacyAbort.FailedResult != *original.Result {
+		t.Fatalf("legacy abort lost its original failure or explicit decision: %+v", resolved)
+	}
+	for id, entry := range originalEntries {
+		if id != agentID && !reflect.DeepEqual(entries[id], entry) {
+			t.Fatalf("legacy abort changed unrelated pending rotation %s", id)
+		}
+	}
+	if replayed, err := run(executionID, "abort", reason); err != nil || !reflect.DeepEqual(replayed.Rotation, result.Rotation) {
+		t.Fatalf("same decision did not replay the saved legacy outcome: %+v, %v", replayed, err)
+	}
+	spawner := &fakeContextPaneSpawner{panes: []tmux.Pane{{ID: "%1", PID: 123, Index: 1, Title: agentID, Type: tmux.AgentCodex}}}
+	rotator := ctxmon.NewRotator(ctxmon.RotatorConfig{Spawner: spawner})
+	if err := rotator.LoadPendingFromStore(); err != nil || rotator.HasPendingRotation(agentID) {
+		t.Fatalf("resolved legacy entry still occupies its worker: %v", err)
+	}
+	fresh := rotator.EnqueuePendingRotation("demo", agentID, "%1", 92, nil, filepath.Join(root, "project"))
+	stored, err := ctxmon.GetPendingRotationByID(agentID)
+	if err != nil || fresh == nil || stored == nil || stored.ExecutionID != "" || stored.Result != nil || stored.LegacyAbort != nil || stored.PanePID != 123 {
+		t.Fatalf("original worker is not eligible for its next rotation: %+v, %v", stored, err)
+	}
+	newJournal, _ := os.ReadFile(pendingPath)
+	if result, err := run(executionID, "abort", reason); err == nil || result.Success {
+		t.Fatalf("old execution ID retired a new request: %+v, %v", result, err)
+	}
+	after, _ := os.ReadFile(pendingPath)
+	if !bytes.Equal(newJournal, after) {
+		t.Fatal("stale recovery changed the new pending request")
+	}
+	for path, before := range preserved {
+		after, err := os.ReadFile(path)
+		if err != nil || !bytes.Equal(before, after) {
+			t.Fatalf("record-only abort changed worker, claim, or reservation state at %s: %v", path, err)
+		}
+	}
+	if commands, err := os.ReadFile(filepath.Join(root, "commands")); err == nil && len(commands) != 0 || err != nil && !os.IsNotExist(err) {
+		t.Fatalf("legacy recovery acted on historical pane IDs: %q, %v", commands, err)
+	}
 }
 
 func TestRotateContextClearPending_ClearsAndRefusesUnresolved(t *testing.T) {

@@ -72,6 +72,9 @@ type RotationResult struct {
 	Error            string                   `json:"error,omitempty"`
 	Timestamp        time.Time                `json:"timestamp"`
 	ResolutionAction RotationResolutionAction `json:"resolution_action,omitempty"`
+	// RecordOnly identifies an operator's retirement of a legacy failed
+	// execution record. No pane or assignment ownership was inspected or changed.
+	RecordOnly bool `json:"record_only,omitempty"`
 	// RotationDue reports an action that ended without resolving the
 	// request: compaction left what raised it in place, or compaction was
 	// refused because it cannot resolve it (a session-age request). The
@@ -124,6 +127,14 @@ type RotationResolution struct {
 	Action     RotationResolutionAction `json:"action"`
 	Reason     string                   `json:"reason"`
 	RecordedAt time.Time                `json:"recorded_at"`
+}
+
+// LegacyRotationAbort retains the original failure and the operator's decision
+// when an older execution has no durable continuation. It grants no authority
+// over the historical pane IDs in FailedResult.
+type LegacyRotationAbort struct {
+	Resolution   RotationResolution `json:"resolution"`
+	FailedResult RotationResult     `json:"failed_result"`
 }
 
 // RotationTrigger names the check that raised a rotation request. Whether
@@ -186,6 +197,10 @@ type PendingRotation struct {
 	ExecutionID      string                `json:"execution_id,omitempty"`
 	Result           *RotationResult       `json:"result,omitempty"`
 	Continuation     *RotationContinuation `json:"continuation,omitempty"`
+	LegacyAbort      *LegacyRotationAbort  `json:"legacy_abort,omitempty"`
+	// Retain separately persisted recovery material even if its continuation
+	// is missing. A partial journal must not qualify for a legacy record-only abort.
+	continuationManifest *resilience.AgentConfig
 }
 
 // RotationContinuation records the physical ownership boundary separately
@@ -240,11 +255,57 @@ func cloneRotationContinuation(continuation *RotationContinuation) *RotationCont
 	return &cloned
 }
 
+func cloneLegacyRotationAbort(abort *LegacyRotationAbort) *LegacyRotationAbort {
+	if abort == nil {
+		return nil
+	}
+	cloned := *abort
+	return &cloned
+}
+
+// validateLegacyRotationAbortRecord recognizes only a recorded failed rotation
+// without any continuation material, or the completed record-only decision
+// that retired it. Missing process metadata is allowed because this recovery
+// never observes, stops, unfences, or transfers a worker.
+func validateLegacyRotationAbortRecord(pending *PendingRotation) error {
+	if pending == nil || pending.SelectedAction != ConfirmRotate || strings.TrimSpace(pending.ExecutionID) == "" ||
+		strings.TrimSpace(pending.AgentID) == "" || strings.TrimSpace(pending.PaneID) == "" ||
+		pending.Continuation != nil || pending.continuationManifest != nil {
+		return errors.New("record-only abort requires a failed rotation with no durable continuation or continuation manifest")
+	}
+	failed := pending.Result
+	if abort := pending.LegacyAbort; abort != nil {
+		resolution := abort.Resolution
+		result := pending.Result
+		if resolution.Action != RotationResolutionAbort || strings.TrimSpace(resolution.Reason) == "" || resolution.RecordedAt.IsZero() ||
+			pending.ExecutionState != RotationStateCompleted || result == nil || !result.Success || result.State != RotationStateAborted ||
+			result.ResolutionAction != RotationResolutionAbort || !result.RecordOnly || result.RotationDue ||
+			result.OldAgentID != pending.AgentID || result.OldPaneID != pending.PaneID || result.NewAgentID != "" || result.NewPaneID != "" ||
+			!result.Timestamp.Equal(resolution.RecordedAt) {
+			return errors.New("legacy rotation abort has an inconsistent decision or outcome")
+		}
+		failed = &abort.FailedResult
+	} else if pending.ExecutionState != RotationStateFailed {
+		return errors.New("record-only abort requires an explicitly failed rotation execution")
+	}
+	if failed == nil || failed.Success || failed.State != RotationStateFailed || failed.RotationDue || failed.RecordOnly ||
+		failed.ResolutionAction != "" || failed.OldAgentID != pending.AgentID || failed.OldPaneID != pending.PaneID {
+		return errors.New("record-only abort requires the matching unsuccessful failed rotation result")
+	}
+	return nil
+}
+
 // RotationRecoveryActions reports decisions permitted by the durable journal.
-// The recovery service still verifies current processes and ownership before
-// applying any decision; this projection is not permission to mutate a pane.
+// Recovery verifies current processes and ownership before mutating a pane.
+// A legacy record-only abort changes only the journal and verifies neither.
 func RotationRecoveryActions(pending *PendingRotation) []RotationResolutionAction {
 	actions := make([]RotationResolutionAction, 0, 2)
+	if pending != nil && pending.Continuation == nil {
+		if pending.ExecutionState == RotationStateFailed && validateLegacyRotationAbortRecord(pending) == nil {
+			return append(actions, RotationResolutionAbort)
+		}
+		return actions
+	}
 	if validateRotationRecoveryRecord(pending) != nil || pending.ExecutionState == RotationStateCompleted {
 		return actions
 	}
@@ -280,7 +341,7 @@ func rotationResolutionAllowed(receipt *RotationContinuation, action RotationRes
 }
 
 func validateRotationRecoveryRecord(pending *PendingRotation) error {
-	if pending == nil || pending.SelectedAction != ConfirmRotate || pending.ExecutionID == "" || pending.Continuation == nil {
+	if pending == nil || pending.SelectedAction != ConfirmRotate || pending.ExecutionID == "" || pending.Continuation == nil || pending.LegacyAbort != nil {
 		return errors.New("an existing durable rotation continuation is required")
 	}
 	receipt := pending.Continuation
@@ -389,6 +450,12 @@ func clonePendingRotation(p *PendingRotation) *PendingRotation {
 		cloned.Result = &result
 	}
 	cloned.Continuation = cloneRotationContinuation(p.Continuation)
+	cloned.LegacyAbort = cloneLegacyRotationAbort(p.LegacyAbort)
+	if p.continuationManifest != nil {
+		manifest := *p.continuationManifest
+		manifest.LaunchBinding = resilience.CloneLaunchBinding(manifest.LaunchBinding)
+		cloned.continuationManifest = &manifest
+	}
 	return &cloned
 }
 
@@ -3361,7 +3428,8 @@ func ConfirmPendingRotationContext(ctx stdcontext.Context, agentID string, actio
 
 // ResolvePendingRotationContext records an operator's decision for one exact
 // interrupted execution. Acceptance finalizes its existing handoff; abort
-// explicitly abandons its replacement. Neither path starts or sends work.
+// explicitly abandons its replacement. A legacy failed execution without a
+// continuation is retired as a record-only abort. No path starts or sends work.
 func ResolvePendingRotationContext(ctx stdcontext.Context, agentID, executionID string, action RotationResolutionAction, reason string, cfg *config.Config) (result RotationResult) {
 	started := time.Now()
 	result = RotationResult{OldAgentID: agentID, State: RotationStateFailed, ResolutionAction: action, Timestamp: started}

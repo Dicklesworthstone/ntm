@@ -436,6 +436,7 @@ type PendingRotationInfo struct {
 	ReplacementPanePID int                               `json:"replacement_pane_pid,omitempty"`
 	RetryAllowed       bool                              `json:"retry_allowed"`
 	RecoveryActions    []ctxmon.RotationResolutionAction `json:"recovery_actions,omitempty"`
+	RecoveryRecordOnly bool                              `json:"recovery_record_only,omitempty"`
 	Resolution         *ctxmon.RotationResolution        `json:"resolution,omitempty"`
 }
 
@@ -491,7 +492,12 @@ func (r *PendingRotationsResult) Text(w io.Writer) error {
 				for i, action := range p.RecoveryActions {
 					actions[i] = string(action)
 				}
-				fmt.Fprintf(w, "  Inspect both panes, then use recover %s --execution-id=%s --action=<%s> --reason=<operator-note>.\n", p.AgentID, p.ExecutionID, strings.Join(actions, "|"))
+				if p.RecoveryRecordOnly {
+					fmt.Fprintln(w, "  Legacy failed execution: abort retires this record only; no pane or claim is verified or changed.")
+					fmt.Fprintf(w, "  After inspecting the original worker and any historical replacement, use recover %s --execution-id=%s --action=abort --reason=<operator-note>.\n", p.AgentID, p.ExecutionID)
+				} else {
+					fmt.Fprintf(w, "  Inspect both panes, then use recover %s --execution-id=%s --action=<%s> --reason=<operator-note>.\n", p.AgentID, p.ExecutionID, strings.Join(actions, "|"))
+				}
 			} else if p.RetryAllowed {
 				fmt.Fprintf(w, "  Inspect the pane before explicitly retrying with --action=%s --retry.\n", p.SelectedAction)
 			}
@@ -603,6 +609,8 @@ func runContextRotationPending(ctx context.Context, sessionFilter string) error 
 			info.SourcePaneID, info.SourcePanePID = p.Continuation.Source.ID, p.Continuation.Source.PID
 			info.ReplacementPaneID, info.ReplacementPanePID = p.Continuation.Replacement.ID, p.Continuation.Replacement.PID
 			info.Resolution = p.Continuation.Resolution
+		} else if len(info.RecoveryActions) == 1 && info.RecoveryActions[0] == ctxmon.RotationResolutionAbort {
+			info.RecoveryRecordOnly = true
 		}
 		infos = append(infos, info)
 	}
@@ -722,7 +730,9 @@ func runContextRotationConfirm(cmd *cobra.Command, agentID, action string, postp
 	if rotation.Success {
 		switch confirmAction {
 		case ctxmon.ConfirmRotate:
-			if rotation.ResolutionAction == ctxmon.RotationResolutionAbort {
+			if rotation.RecordOnly {
+				message = fmt.Sprintf("Legacy failed rotation record aborted for %s; no pane or claim was verified or changed", agentID)
+			} else if rotation.ResolutionAction == ctxmon.RotationResolutionAbort {
 				message = fmt.Sprintf("Rotation aborted for %s; ownership remains with %s", agentID, rotation.OldPaneID)
 			} else if rotation.State == ctxmon.RotationStateAborted && rotation.NewPaneID == "" {
 				// A coordinator may have already satisfied this request through
@@ -780,6 +790,11 @@ Inspect the original and replacement panes before choosing an action:
   abort  - Stop the recorded replacement and retain ownership with the original
            agent. Work already performed by the replacement is not undone.
 
+For an older failed execution with no durable continuation, abort instead retires
+only that execution record after your inspection. Its historical replacement pane
+ID is not proof of a current worker: no pane is stopped, no claim is changed, and
+no current pane or ownership identity is verified. Acceptance is unavailable.
+
 The execution ID prevents resolving a newer rotation by mistake. The action and
 operator reason are saved before recovery effects. Repeating the same decision
 resumes interrupted recovery or returns its saved result. Conflicting decisions
@@ -815,7 +830,9 @@ func runContextRotationRecover(cmd *cobra.Command, agentID, executionID, action,
 	rotation := ctxmon.ResolvePendingRotationContext(cmd.Context(), agentID, executionID, ctxmon.RotationResolutionAction(action), reason, cfg)
 	message := rotation.Error
 	if rotation.Success {
-		if action == string(ctxmon.RotationResolutionAbort) {
+		if rotation.RecordOnly {
+			message = fmt.Sprintf("Legacy failed rotation record aborted for %s; no pane or claim was verified or changed", agentID)
+		} else if action == string(ctxmon.RotationResolutionAbort) {
 			message = fmt.Sprintf("Rotation aborted for %s; ownership remains with %s", agentID, rotation.OldPaneID)
 		} else {
 			message = fmt.Sprintf("Rotation recovered for %s (%s → %s)", agentID, rotation.OldPaneID, rotation.NewPaneID)
