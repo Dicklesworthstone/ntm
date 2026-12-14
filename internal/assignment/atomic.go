@@ -895,10 +895,10 @@ func (c *AtomicCoordinator) Execute(ctx context.Context, req AtomicRequest) (Ato
 				result.Assignment = prior
 				return result, fmt.Errorf("%w: bead %s tracker status is %q", ErrTerminalAssignmentAttempt, req.BeadID, trackerStatus)
 			}
-			// `br reopen` retains the assignee. Reuse that actor for the new
-			// generation so the atomic claim remains valid, while the new key and
-			// ledger record still distinguish the new dispatch attempt.
-			if strings.TrimSpace(prior.ClaimActor) != "" {
+			// An explicit reopen can retain the previous tracker assignee.
+			// The pane planner only picks unassigned work, so keep its fresh
+			// actor bound to this attempt's key for watch crash recovery.
+			if req.RollbackProject == "" && strings.TrimSpace(prior.ClaimActor) != "" {
 				actor = prior.ClaimActor
 			}
 			req.claimRequiresNonTerminal = true
@@ -1058,8 +1058,8 @@ func assignmentEligibilityAuthorizationRequest(prior *Assignment, req AtomicRequ
 		authorization.AllowUnassignedOpen = true
 	case isTerminalAssignmentStatus(prior.Status) && prior.IdempotencyKey != req.IdempotencyKey:
 		authorization.AllowUnassignedOpen = true
-		authorization.AllowOwnedOpen = true
-		authorization.AllowOwnedInProgress = true
+		authorization.AllowOwnedOpen = req.RollbackProject == ""
+		authorization.AllowOwnedInProgress = req.RollbackProject == ""
 	case prior.IdempotencyKey == req.IdempotencyKey:
 		authorization.AllowOwnedInProgress = true
 		switch effectiveClaimState(prior) {

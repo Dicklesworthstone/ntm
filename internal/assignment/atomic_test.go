@@ -1579,6 +1579,54 @@ func TestAtomicAssignmentTerminalGenerationRequiresNewKeyAndReusesClaimActor(t *
 	}
 }
 
+func TestAtomicAutomaticReplanUsesFreshRecoverableClaim(t *testing.T) {
+	t.Parallel()
+	session := testSessionName(t, "atomic-watch-replan")
+	store := NewStore(session)
+	req := atomicTestRequest("new-attempt", "%75")
+	req.AgentName, req.Actor = "BlueLake", "BlueLake"
+	req.RollbackProject = t.TempDir()
+	// A failed watch assignment retains its historical actor in the ledger
+	// even after terminal cleanup has released the tracker claim.
+	store.Assignments[req.BeadID] = &Assignment{
+		BeadID: req.BeadID, AgentType: req.AgentType, AgentName: "GreenHill",
+		Status: StatusFailed, AssignedAt: time.Now().Add(-time.Hour),
+		IdempotencyKey: "old-attempt", ClaimActor: StableClaimActor("GreenHill", "old-attempt"),
+		DispatchTarget: "%74", OccupancyKey: "%74", DispatchState: DispatchSent,
+		DispatchReceiptID: "previous-delivery", ReservationState: ReservationReleased,
+	}
+	if err := store.Save(); err != nil {
+		t.Fatal(err)
+	}
+	claimer := &atomicClaimLedger{}
+	dispatcher := &atomicDispatchRecorder{}
+	dispatcher.failFirst.Store(true)
+	eligibility := &atomicEligibilityRecorder{}
+	coordinator := withOpenWorkStatus(NewAtomicCoordinator(store, claimer, nil, dispatcher)).
+		WithAssignmentEligibilityAuthorizationPort(eligibility)
+	result, err := coordinator.Execute(t.Context(), req)
+	if !IsGuaranteedNoActuation(err) || result.Sent {
+		t.Fatalf("expected known non-delivery, result=%+v err=%v", result, err)
+	}
+	want := StableClaimActor(req.AgentName, req.IdempotencyKey)
+	checks := eligibility.snapshot()
+	if len(checks) != 1 || checks[0].ClaimActor != want || !checks[0].AllowUnassignedOpen ||
+		checks[0].AllowOwnedOpen || checks[0].AllowOwnedInProgress {
+		t.Fatalf("automatic replan authorization = %+v", checks)
+	}
+	// Simulate a restart before the caller rolls back the undelivered work.
+	reloaded, err := LoadStoreStrict(session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending := reloaded.Get(req.BeadID)
+	if pending == nil || pending.Status != StatusClaimed || pending.DispatchState != DispatchPending ||
+		pending.RollbackProject != req.RollbackProject || pending.IdempotencyKey != req.IdempotencyKey ||
+		pending.ClaimActor != want || claimer.owner[req.BeadID] != want {
+		t.Fatalf("pending replan=%+v tracker owner=%q, want %q", pending, claimer.owner[req.BeadID], want)
+	}
+}
+
 func TestAtomicReopenedGenerationWaitsForExactCompletionEventAcknowledgement(t *testing.T) {
 	t.Parallel()
 	store := NewStore(testSessionName(t, "atomic-completion-event-reopen"))
