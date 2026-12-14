@@ -462,6 +462,48 @@ func (c *legacyReservationClient) ReleaseReservations(_ context.Context, key, ag
 	return nil, errors.New("lost release reply")
 }
 
+type abandonedReservationClient struct{ legacyReservationClient }
+
+func (c *abandonedReservationClient) ListReservations(ctx context.Context, project, agent string, includeReleased bool) ([]agentmail.FileReservation, error) {
+	if agent != "BlueLake" || includeReleased {
+		return nil, errors.New("wrong abandoned lease scope")
+	}
+	return c.ReadActiveReservations(ctx, project)
+}
+
+func TestReleaseAbandonedForBeadRejectsReplacementLease(t *testing.T) {
+	const project = "/test/project"
+	saved := reconcileReservation(71, "BlueLake", "pkg/only.go", "bead assignment: bd-watch")
+	other := saved
+	other.ID = 72
+	for _, tc := range []struct {
+		name      string
+		ids       []int
+		inventory [][]agentmail.FileReservation
+		releases  [][]int
+		wantError bool
+	}{
+		{"already absent", []int{71}, [][]agentmail.FileReservation{{}}, nil, false},
+		{"exact receipt", []int{71}, [][]agentmail.FileReservation{{saved}, {}}, [][]int{{71}}, false},
+		{"new owner", []int{71}, [][]agentmail.FileReservation{{other}}, nil, true},
+		{"no saved receipt", nil, [][]agentmail.FileReservation{{saved}}, nil, true},
+		{"new owner during verification", []int{71}, [][]agentmail.FileReservation{{saved}, {other}}, [][]int{{71}}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &abandonedReservationClient{}
+			client.projectKey, client.inventory = project, tc.inventory
+			client.project = &agentmail.Project{ID: 1, HumanKey: project}
+			barrier := exactReleaseBarrier("bd-watch", "BlueLake")
+			barrier.RollbackProject, barrier.DispatchState = project, assignmentstore.DispatchPending
+			barrier.ReservationIDs, barrier.ReservationRequested = tc.ids, []string{"pkg/only.go"}
+			_, err := NewFileReservationManager(client, project).ReleaseAbandonedForBead(t.Context(), barrier)
+			if (err != nil) != tc.wantError || !reflect.DeepEqual(client.releases, tc.releases) {
+				t.Fatalf("release calls=%v error=%v", client.releases, err)
+			}
+		})
+	}
+}
+
 func TestReleaseByBeadIdentityUsesOnlyOriginalIDsAndVerifiesTheInventory(t *testing.T) {
 	const project = "/test/project"
 	startedAt := time.Now().UTC()

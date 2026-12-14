@@ -17,6 +17,7 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/output"
 	"github.com/Dicklesworthstone/ntm/internal/robot"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
+	"github.com/Dicklesworthstone/ntm/internal/worksource"
 )
 
 // ============================================================================
@@ -233,6 +234,17 @@ func assignmentStatusAllowed(status assignment.AssignmentStatus, expected []assi
 	return false
 }
 
+func watchMayHaveReservations(a *assignment.Assignment) bool {
+	if a.ClearState == assignment.ClearStateLeasesReleased || a.ReservationState == assignment.ReservationReleased {
+		return false
+	}
+	if len(a.ReservationIDs) > 0 || len(a.ReservedPaths) > 0 || assignment.ReservationOutcomeNeedsReconciliation(a) {
+		return true
+	}
+	return a.ReservationRequired && a.ReservationState == assignment.ReservationReserved &&
+		(len(a.ReservationRequested) != 0 || len(a.ReservationInputPaths) != 0)
+}
+
 func clearStoredAssignmentWithOptions(ctx context.Context, store *assignment.AssignmentStore, session string, current *assignment.Assignment, opts assignmentClearOptions) ([]string, error) {
 	if current == nil {
 		return nil, errors.New("assignment is required")
@@ -249,6 +261,7 @@ func clearStoredAssignmentWithOptions(ctx context.Context, store *assignment.Ass
 		return nil, fmt.Errorf("refresh assignment external cleanup %s: %w", current.BeadID, err)
 	}
 	refreshed := store.Get(current.BeadID)
+	recoverLeases := false
 	if refreshed == nil {
 		if opts.undeliveredOnly {
 			return nil, errAssignmentRollbackSkipped
@@ -263,8 +276,25 @@ func clearStoredAssignmentWithOptions(ctx context.Context, store *assignment.Ass
 			return nil, errAssignmentRollbackSkipped
 		}
 		if !opts.abandonedBefore.IsZero() {
-			if !watchRollbackEligible(refreshed, opts.projectDir, opts.abandonedBefore) {
+			project, err := worksource.ResolveBeadsProjectDir(opts.projectDir)
+			if err != nil {
+				return nil, fmt.Errorf("verify abandoned assignment project: %w", err)
+			}
+			if !watchRollbackEligible(refreshed, project, opts.abandonedBefore) {
 				return nil, errAssignmentRollbackSkipped
+			}
+			opts.projectDir = project
+			// The ledger lock is session-local. A second session can have
+			// claimed the same bead and reserved the same paths in the meantime.
+			recoverLeases = watchMayHaveReservations(refreshed)
+			if recoverLeases {
+				details, err := readBeadAssignmentDetailsForMutation(ctx, project, refreshed.BeadID)
+				if err != nil {
+					return nil, fmt.Errorf("verify owner before reservation recovery: %w", err)
+				}
+				if details.ID != refreshed.BeadID || details.Assignee != refreshed.ClaimActor {
+					return nil, errors.New("tracker owner changed; inspect the original reservations before clearing")
+				}
 			}
 		} else if refreshed.ClearState != assignment.ClearStateNone {
 			return nil, errAssignmentRollbackSkipped
@@ -328,7 +358,12 @@ func clearStoredAssignmentWithOptions(ctx context.Context, store *assignment.Ass
 	if clearing.ClearState != assignment.ClearStateLeasesReleased {
 		leaseCtx := withAssignClearTimeout(withAssignClearProjectDir(ctx, projectDir), opts.timeout)
 		var releaseErr error
-		released, releaseErr = releaseAssignmentLeases(leaseCtx, session, clearing)
+		if recoverLeases {
+			manager := assign.NewFileReservationManager(newAgentMailClient(projectDir), projectDir)
+			released, releaseErr = manager.ReleaseAbandonedForBead(leaseCtx, clearing)
+		} else if opts.abandonedBefore.IsZero() {
+			released, releaseErr = releaseAssignmentLeases(leaseCtx, session, clearing)
+		}
 		if releaseErr != nil {
 			if persistErr := persistReleaseFailed(releaseErr); persistErr != nil {
 				return nil, errors.Join(releaseErr, fmt.Errorf("persist clear failure: %w", persistErr))

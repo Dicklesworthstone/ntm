@@ -708,6 +708,27 @@ func recordGrantedReservation(result *FileReservationResult, granted agentmail.F
 // recover a unique exact-binding lease whose Agent Mail ID drifted; ambiguous
 // matches fail closed. Post-release active listings are authoritative.
 func (m *FileReservationManager) ReleaseExactForBead(ctx context.Context, barrier *assignmentstore.Assignment, reservationIDs []int, paths []string) ([]string, error) {
+	return m.releaseExactForBead(ctx, barrier, reservationIDs, paths, false)
+}
+
+// ReleaseAbandonedForBead is for unattended crash recovery. Another session
+// may already own an otherwise identical reservation. Never adopt a different
+// ID, even if it first appears while verifying a successful release.
+func (m *FileReservationManager) ReleaseAbandonedForBead(ctx context.Context, barrier *assignmentstore.Assignment) ([]string, error) {
+	if m == nil || barrier == nil || barrier.RollbackProject == "" || barrier.RollbackProject != m.projectKey ||
+		barrier.DispatchState != assignmentstore.DispatchPending || barrier.ClearState != assignmentstore.ClearStateReservationReleasing {
+		return nil, errors.New("missing project-bound abandoned assignment barrier")
+	}
+	paths := append([]string(nil), barrier.ReservedPaths...)
+	paths = append(paths, barrier.ReservationRequested...)
+	paths = append(paths, barrier.ReservationInputPaths...)
+	if len(normalizeReservationPathSet(paths)) == 0 && len(barrier.ReservationIDs) == 0 {
+		return nil, errors.New("cannot verify abandoned reservation without saved paths or IDs")
+	}
+	return m.releaseExactForBead(ctx, barrier, barrier.ReservationIDs, paths, true)
+}
+
+func (m *FileReservationManager) releaseExactForBead(ctx context.Context, barrier *assignmentstore.Assignment, reservationIDs []int, paths []string, savedOnly bool) ([]string, error) {
 	if m == nil || m.client == nil {
 		return nil, errors.New("agent mail client not configured")
 	}
@@ -757,6 +778,13 @@ func (m *FileReservationManager) ReleaseExactForBead(ctx context.Context, barrie
 		}
 		if len(selectedIDs) == 0 {
 			return mapKeysSorted(releasedPaths), nil
+		}
+		if savedOnly {
+			for id := range selectedIDs {
+				if _, ok := savedIDs[id]; !ok {
+					return nil, fmt.Errorf("reservation %d for %s is outside the abandoned attempt's receipt; inspect the current owner", id, beadID)
+				}
+			}
 		}
 		for path := range selectedPaths {
 			releasedPaths[path] = struct{}{}

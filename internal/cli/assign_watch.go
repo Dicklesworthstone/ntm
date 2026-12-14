@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -1114,9 +1115,10 @@ type WatchLoop struct {
 	verbose       bool
 	idleThreshold time.Duration
 
-	scanInterval time.Duration
-	scanOpts     *AssignCommandOptions
-	scanFn       func(context.Context) error
+	scanInterval   time.Duration
+	scanOpts       *AssignCommandOptions
+	scanFn         func(context.Context) error
+	nextClaimCheck time.Time // owned by the single ready-work scan
 
 	maintenanceInterval time.Duration
 	maintenanceTimeout  time.Duration
@@ -1591,11 +1593,85 @@ func watchRollbackEligible(a *assignment.Assignment, project string, cutoff time
 	return err == nil && a.DispatchTarget == target && a.OccupancyKey == target
 }
 
+// A busy pane can be working on another bead. Output changes alone can't
+// establish progress on this assignment, and tracker activity alone can't
+// authorize interrupting the pane or releasing its leases.
+func watchClaimConflict(a *assignment.Assignment, rows []bv.BeadInProgress, cutoff, now time.Time) string {
+	var current, other bv.BeadInProgress
+	for _, row := range rows {
+		if row.ID == a.BeadID {
+			current = row
+			continue
+		}
+		if row.ID == "" || row.UpdatedAt.After(now) || !row.UpdatedAt.After(a.LastOperationAt()) {
+			continue
+		}
+		// Recognize the plain Agent Mail name and NTM's per-attempt actor,
+		// never a prefix match against another worker's name.
+		if row.Assignee != a.AgentName && row.Assignee != a.ClaimActor {
+			key, ok := strings.CutPrefix(row.Assignee, a.AgentName+"/ntm-")
+			if !ok || len(key) != 12 {
+				continue
+			}
+			if _, err := hex.DecodeString(key); err != nil {
+				continue
+			}
+		}
+		if row.UpdatedAt.After(other.UpdatedAt) || (row.UpdatedAt.Equal(other.UpdatedAt) && row.ID < other.ID) {
+			other = row
+		}
+	}
+	if current.ID == "" || current.UpdatedAt.IsZero() || current.UpdatedAt.After(cutoff) {
+		return ""
+	}
+	if current.Assignee != a.ClaimActor && current.Assignee != a.AgentName {
+		return "the tracker no longer shows this assignment's owner"
+	}
+	if other.UpdatedAt.After(current.UpdatedAt) {
+		return fmt.Sprintf("the assigned bead is unchanged and %s has a more recently updated claim on %s", a.AgentName, other.ID)
+	}
+	return ""
+}
+
+func (w *WatchLoop) checkWorkingClaims(ctx context.Context, active []*assignment.Assignment, cutoff, now time.Time) {
+	if w.quiet || now.Before(w.nextClaimCheck) || ctx.Err() != nil {
+		return
+	}
+	// One project-bound read for all stale workers, even when the watch
+	// polls every second. Bound the time spent waiting on a slow br.
+	var rows []bv.BeadInProgress
+	for _, a := range active {
+		if a.Status != assignment.StatusWorking || a.DispatchState != assignment.DispatchSent ||
+			a.AgentName == "" || a.ClaimActor == "" || a.ClearState != assignment.ClearStateNone ||
+			a.HasPendingPaneContinuation() || a.LastOperationAt().IsZero() || a.LastOperationAt().After(cutoff) {
+			continue
+		}
+		if rows == nil {
+			w.nextClaimCheck = now.Add(time.Minute)
+			check, cancel := context.WithTimeout(ctx, 2*time.Second)
+			var err error
+			rows, err = bv.ProjectBeadLists(w.opts.ProjectDir).InProgress(check, 0)
+			cancel()
+			if err != nil || len(rows) == 0 {
+				return
+			}
+		}
+		if reason := watchClaimConflict(a, rows, cutoff, now); reason != "" {
+			w.logf("Check assignment %s on pane %d: %s. Verify the pane's task before clearing or reassigning it.", a.BeadID, a.Pane, reason)
+		}
+	}
+}
+
 // Use a separate store so the detector can keep consuming completion events
 // while a reservation release is pending. Bound the whole pass, including
 // contention with a live dispatch. One blocked row cannot stop new work.
 func (w *WatchLoop) recoverUndelivered(ctx context.Context, now time.Time) {
 	if w.opts == nil || w.opts.DryRun || !filepath.IsAbs(w.opts.ProjectDir) || ctx.Err() != nil {
+		return
+	}
+	project, err := worksource.ResolveBeadsProjectDir(w.opts.ProjectDir)
+	if err != nil {
+		w.logf("Cannot verify pending assignment project: %v", err)
 		return
 	}
 	threshold := w.idleThreshold
@@ -1611,17 +1687,18 @@ func (w *WatchLoop) recoverUndelivered(ctx context.Context, now time.Time) {
 	timeout := min(resolveAssignTimeout(w.opts.Timeout), 5*time.Second)
 	pass, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	for _, a := range store.ListActive() {
+	active := store.ListActive()
+	for _, a := range active {
 		if pass.Err() != nil {
 			return
 		}
-		if !watchRollbackEligible(a, w.opts.ProjectDir, cutoff) {
+		if !watchRollbackEligible(a, project, cutoff) {
 			continue
 		}
 		_, err := clearStoredAssignmentWithOptions(pass, store, w.session, a, assignmentClearOptions{
 			expected:        []assignment.AssignmentStatus{assignment.StatusClaiming, assignment.StatusClaimed},
 			undeliveredOnly: true, expectedIdempotencyKey: a.IdempotencyKey, abandonedBefore: cutoff,
-			projectDir: w.opts.ProjectDir, timeout: timeout,
+			projectDir: project, timeout: timeout,
 		})
 		if err == nil {
 			w.logf("Released undelivered assignment %s on pane %s", a.BeadID, a.OccupancyKey)
@@ -1629,6 +1706,7 @@ func (w *WatchLoop) recoverUndelivered(ctx context.Context, now time.Time) {
 			w.logf("Pending assignment %s still holds pane %s: %v", a.BeadID, a.OccupancyKey, err)
 		}
 	}
+	w.checkWorkingClaims(pass, active, cutoff, now)
 }
 
 func (w *WatchLoop) scanReadyWork(ctx context.Context) error {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -81,6 +82,16 @@ func executeAssignmentsEnhanced(ctx context.Context, session string, out *Assign
 			return fmt.Errorf("resolve bead project for atomic claim: %w", err)
 		}
 		opts.ProjectDir = projectDir
+	}
+	// Use the same physical directory for the claim and its recovery record.
+	// An alias such as --repo=current can point elsewhere after a crash.
+	projectRoot, err := filepath.Abs(projectDir)
+	if err != nil {
+		return fmt.Errorf("resolve assignment project: %w", err)
+	}
+	projectDir, err = filepath.EvalSymlinks(projectRoot)
+	if err != nil {
+		return fmt.Errorf("pin assignment project: %w", err)
 	}
 	if err := ensureAuthoritativeAssignmentPolicy(projectDir, &opts.policyProject); err != nil {
 		return err

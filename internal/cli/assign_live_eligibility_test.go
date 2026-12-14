@@ -3,6 +3,9 @@ package cli
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -11,17 +14,101 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
 
+func TestWatchClaimConflictTracksOtherWorkWithoutRetiringThePane(t *testing.T) {
+	now := time.Now().UTC()
+	old := now.Add(-time.Hour)
+	a := &assignment.Assignment{BeadID: "bd-first", AgentName: "BlueLake", ClaimActor: "BlueLake/ntm-111111111111",
+		AssignedAt: old, Status: assignment.StatusWorking, DispatchState: assignment.DispatchSent}
+	current := bv.BeadInProgress{ID: a.BeadID, UpdatedAt: old, Assignee: a.ClaimActor}
+	for _, tc := range []struct {
+		other   string
+		updated time.Time
+		want    bool
+	}{
+		{"BlueLake", now, true},
+		{"BlueLake/ntm-222222222222", now, true},
+		{"BlueLakeTwo", now, false},
+		{"BlueLake/ntm-not-an-actor", now, false},
+		{"BlueLake", old.Add(-time.Minute), false},
+		{"BlueLake", now.Add(time.Minute), false},
+	} {
+		other := bv.BeadInProgress{ID: "bd-second", Assignee: tc.other, UpdatedAt: tc.updated}
+		reason := watchClaimConflict(a, []bv.BeadInProgress{other, current}, now.Add(-time.Minute), now)
+		if strings.Contains(reason, other.ID) != tc.want || a.Status != assignment.StatusWorking {
+			t.Fatalf("other=%+v reason=%q status=%s", other, reason, a.Status)
+		}
+	}
+	other := bv.BeadInProgress{ID: "bd-second", Assignee: a.AgentName, UpdatedAt: now}
+	for _, rows := range [][]bv.BeadInProgress{
+		{other},
+		{other, {ID: a.BeadID, UpdatedAt: now.Add(-time.Second), Assignee: a.ClaimActor}},
+		{other, {ID: a.BeadID, Assignee: a.ClaimActor}},
+	} {
+		if reason := watchClaimConflict(a, rows, now.Add(-time.Minute), now); reason != "" {
+			t.Fatalf("unexpected conflict without a stale current claim: %s", reason)
+		}
+	}
+}
+
+func TestWatchRollbackProtectsReboundProjectAndClaim(t *testing.T) {
+	f := newUndeliveredAssignFixture(t, nil)
+	project, err := filepath.EvalSymlinks(f.projectDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	actor := assignment.StableClaimActor("BlueLake", "old-attempt")
+	a := &assignment.Assignment{
+		BeadID: "bd-reused", AgentName: "BlueLake", IdempotencyKey: "old-attempt", ClaimActor: actor,
+		AssignedAt: now.Add(-time.Hour), Status: assignment.StatusClaimed, RollbackProject: project,
+		DispatchTarget: f.pane.ID, OccupancyKey: f.pane.ID, DispatchState: assignment.DispatchPending,
+		ReservationRequired: true, ReservationState: assignment.ReservationReserved, ReservationCompleted: true,
+		ReservationIDs: []int{71}, ReservedPaths: []string{"pkg/only.go"},
+	}
+	store := assignment.NewStore(f.session)
+	store.Assignments[a.BeadID] = a
+	if err := store.Save(); err != nil {
+		t.Fatal(err)
+	}
+	other := t.TempDir()
+	if err := os.Mkdir(filepath.Join(other, ".beads"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(t.TempDir(), "current")
+	if err := os.Symlink(other, alias); err != nil {
+		t.Fatal(err)
+	}
+	f.owners[a.BeadID] = actor
+	opts := assignmentClearOptions{expected: []assignment.AssignmentStatus{assignment.StatusClaimed},
+		undeliveredOnly: true, abandonedBefore: now.Add(-time.Minute), expectedIdempotencyKey: a.IdempotencyKey, projectDir: alias}
+	if _, err := clearStoredAssignmentWithOptions(t.Context(), store, f.session, a, opts); !errors.Is(err, errAssignmentRollbackSkipped) {
+		t.Fatalf("wrong project allowed: %v", err)
+	}
+	f.owners[a.BeadID] = assignment.StableClaimActor("BlueLake", "new-attempt")
+	opts.projectDir = project
+	if _, err := clearStoredAssignmentWithOptions(t.Context(), store, f.session, a, opts); err == nil || !strings.Contains(err.Error(), "tracker owner changed") {
+		t.Fatalf("wrong claim allowed: %v", err)
+	}
+	if row := store.Get(a.BeadID); row == nil || row.ClearState != assignment.ClearStateNone || len(f.released) > 0 {
+		t.Fatalf("changed ownership entered cleanup: row=%+v released=%v", row, f.released)
+	}
+}
+
 func TestWatchRecoversOnlyAbandonedAutomaticAttempts(t *testing.T) {
 	for _, phase := range []string{"claiming", "claimed", "releasing", "released"} {
 		t.Run(phase, func(t *testing.T) {
 			f := newUndeliveredAssignFixture(t, nil)
 			store := assignment.NewStore(f.session)
+			project, err := filepath.EvalSymlinks(f.projectDir)
+			if err != nil {
+				t.Fatal(err)
+			}
 			now := time.Now().UTC()
 			old := now.Add(-time.Hour)
 			req := assignment.AtomicRequest{
 				BeadID: "bd-abandoned", IdempotencyKey: "auto-key", AgentName: "BlueLake",
 				AgentType: "codex", Target: f.pane.ID, OccupancyKey: f.pane.ID, Pane: f.pane.Index,
-				Prompt: "work", IntentSHA256: assignment.PromptSHA256("work"), RollbackProject: f.projectDir,
+				Prompt: "work", IntentSHA256: assignment.PromptSHA256("work"), RollbackProject: project,
 			}
 			actor := assignment.StableClaimActor(req.AgentName, req.IdempotencyKey)
 			if _, err := store.RecordAtomicIntent(req, actor, old); err != nil {
