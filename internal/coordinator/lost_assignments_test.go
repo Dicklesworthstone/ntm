@@ -49,6 +49,189 @@ func lostAssignmentCoordinator(t *testing.T) (*SessionCoordinator, *assignmentst
 	return c, store, client, claims
 }
 
+// pendingLostAssignmentCoordinator records the crash window after the exact
+// claim and leases were saved but before transport delivery. The retained
+// intent could be retried only on its original, now missing physical pane.
+func pendingLostAssignmentCoordinator(t *testing.T) (*SessionCoordinator, *assignmentstore.AssignmentStore, *fakeCoordinatorReservationClient, *int) {
+	t.Helper()
+	c, store, client, claims := lostAssignmentCoordinator(t)
+	current := store.Assignments["ntm-heartbeat"]
+	claimedAt := time.Now().UTC().Add(-time.Minute)
+	current.Status = assignmentstore.StatusClaimed
+	current.ClaimState = assignmentstore.ClaimClaimed
+	current.ClaimStatus = "in_progress"
+	current.ClaimedAt = &claimedAt
+	current.DispatchState = assignmentstore.DispatchPending
+	current.DispatchReceiptID = ""
+	current.DispatchedAt = nil
+	current.PromptSent = ""
+	current.PendingPrompt = "durable work that never reached its owner"
+	current.PromptSHA256 = assignmentstore.PromptSHA256(current.PendingPrompt)
+	current.IntentSHA256 = current.PromptSHA256
+	current.ReservationInputPaths = append([]string(nil), current.ReservationRequested...)
+	current.ReservationAttempts = 1
+	current.ReservationStartedAt = &claimedAt
+	if err := store.Save(); err != nil {
+		t.Fatal(err)
+	}
+	return c, store, client, claims
+}
+
+func TestRunCycleRetiresPendingAssignmentWhenOwnerDisappears(t *testing.T) {
+	t.Parallel()
+	for _, phase := range []assignmentstore.AssignmentStatus{assignmentstore.StatusClaiming, assignmentstore.StatusClaimed} {
+		t.Run(string(phase), func(t *testing.T) {
+			t.Parallel()
+			c, store, client, claims := pendingLostAssignmentCoordinator(t)
+			current := store.Assignments["ntm-heartbeat"]
+			current.Status = phase
+			if phase == assignmentstore.StatusClaiming {
+				// A lost claim response still requires the live exact actor proof.
+				current.ClaimState = assignmentstore.ClaimUnknown
+				current.ClaimedAt = nil
+			}
+			if err := store.Save(); err != nil {
+				t.Fatal(err)
+			}
+			before := store.Get(current.BeadID)
+			results, err := c.RunCycle(t.Context())
+			if err != nil || len(results) != 0 {
+				t.Fatalf("pending-owner maintenance results=%+v error=%v", results, err)
+			}
+			if err := store.LoadStrict(); err != nil {
+				t.Fatal(err)
+			}
+			after := store.Get(before.BeadID)
+			if after.Status != assignmentstore.StatusFailed || !strings.Contains(after.FailReason, "undelivered assignment owner") ||
+				after.DispatchState != assignmentstore.DispatchPending || after.DispatchReceiptID != "" || after.DispatchedAt != nil || after.PromptSent != "" ||
+				after.IdempotencyKey != before.IdempotencyKey || after.ClaimActor != before.ClaimActor ||
+				after.ClearState != assignmentstore.ClearStateNone || len(store.ListActive()) != 0 {
+				t.Fatalf("pending recovery fabricated delivery or retained stranded work: %+v", after)
+			}
+			if *claims != 1 || !reflect.DeepEqual(client.releaseIDs, [][]int{{941, 942}}) ||
+				len(client.reservations) != 1 || client.reservations[0].ID != 999 || len(client.renewRequests) != 0 {
+				t.Fatalf("pending cleanup widened scope: claims=%d releases=%v remaining=%v", *claims, client.releaseIDs, client.reservations)
+			}
+			if _, err := c.RunCycle(t.Context()); err != nil || *claims != 1 || len(client.releaseIDs) != 1 {
+				t.Fatalf("retired pending generation repeated cleanup: claims=%d releases=%v error=%v", *claims, client.releaseIDs, err)
+			}
+		})
+	}
+}
+
+func TestPendingAssignmentRecoveryRecognizesKnownAbsenceOfLeases(t *testing.T) {
+	t.Parallel()
+	for _, phase := range []string{"not started", "known failed", "completed empty optional"} {
+		t.Run(phase, func(t *testing.T) {
+			t.Parallel()
+			c, store, client, claims := pendingLostAssignmentCoordinator(t)
+			current := store.Assignments["ntm-heartbeat"]
+			current.ReservationIDs, current.ReservedPaths, current.ReservationExpiresAt = nil, nil, nil
+			client.reservations = client.reservations[2:] // Only the unrelated task has a lease.
+			switch phase {
+			case "not started":
+				current.ReservationState = assignmentstore.ReservationPending
+				current.ReservationAttempts, current.ReservationStartedAt, current.ReservationCompleted = 0, nil, false
+			case "known failed":
+				current.ReservationState = assignmentstore.ReservationFailed
+				current.ReservationCompleted = false
+				current.ReservationError = "reservation rejected before acquisition"
+			case "completed empty optional":
+				current.ReservationRequired = false
+				current.ReservationInputPaths, current.ReservationRequested = nil, nil
+			}
+			if err := store.Save(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := c.RunCycle(t.Context()); err != nil {
+				t.Fatalf("retire pending intent with known absent lease: %v", err)
+			}
+			if err := store.LoadStrict(); err != nil {
+				t.Fatal(err)
+			}
+			if after := store.Get(current.BeadID); after.Status != assignmentstore.StatusFailed || after.DispatchState != assignmentstore.DispatchPending ||
+				*claims != 1 || len(client.releaseIDs) != 0 || len(client.reservations) != 1 || client.reservations[0].ID != 999 {
+				t.Fatalf("no-lease recovery changed unrelated protection: assignment=%+v claims=%d releases=%v remaining=%v", after, *claims, client.releaseIDs, client.reservations)
+			}
+		})
+	}
+}
+
+func TestPendingAssignmentRecoveryPreservesUnknownExternalOutcomes(t *testing.T) {
+	t.Parallel()
+	for _, failure := range []string{"unknown send", "missing dispatch state", "sent timestamp", "sent prompt", "unknown reservation", "acquiring reservation", "partial reservation", "inconsistent completed reservation", "unrecorded optional reservation", "inconsistent pending reservation"} {
+		t.Run(failure, func(t *testing.T) {
+			t.Parallel()
+			c, store, client, claims := pendingLostAssignmentCoordinator(t)
+			current := store.Assignments["ntm-heartbeat"]
+			switch failure {
+			case "unknown send":
+				current.DispatchState = assignmentstore.DispatchSending
+			case "missing dispatch state":
+				current.DispatchState = ""
+			case "sent timestamp":
+				at := time.Now().UTC()
+				current.DispatchedAt = &at
+			case "sent prompt":
+				current.PromptSent = current.PendingPrompt
+			case "unknown reservation", "unrecorded optional reservation":
+				current.ReservationState, current.ReservationCompleted = assignmentstore.ReservationUnknown, false
+				if failure == "unrecorded optional reservation" {
+					current.ReservationRequired = false
+					current.ReservationIDs, current.ReservedPaths, current.ReservationExpiresAt = nil, nil, nil
+				}
+			case "acquiring reservation":
+				current.ReservationState, current.ReservationCompleted = assignmentstore.ReservationReserving, false
+			case "partial reservation":
+				current.ReservationCompleted = false
+				current.ReservationError = "partial grant requires reconciliation"
+			case "inconsistent completed reservation":
+				current.ReservationError = "partial grant contradicts completion"
+			case "inconsistent pending reservation":
+				current.ReservationState, current.ReservationCompleted = assignmentstore.ReservationPending, false
+				current.ReservationIDs, current.ReservedPaths, current.ReservationExpiresAt = nil, nil, nil
+			}
+			if err := store.Save(); err != nil {
+				t.Fatal(err)
+			}
+			before := store.Get(current.BeadID)
+			_, _ = c.RunCycle(t.Context())
+			if err := store.LoadStrict(); err != nil {
+				t.Fatal(err)
+			}
+			if after := store.Get(current.BeadID); !reflect.DeepEqual(before, after) || *claims != 0 || len(client.releaseIDs) != 0 || len(client.renewRequests) != 0 {
+				t.Fatalf("uncertain pending work was retired: before=%+v after=%+v claims=%d releases=%v", before, after, *claims, client.releaseIDs)
+			}
+		})
+	}
+}
+
+func TestPendingAssignmentOwnerRecoveryWaitsForActiveSender(t *testing.T) {
+	t.Parallel()
+	c, store, client, claims := pendingLostAssignmentCoordinator(t)
+	before := store.Get("ntm-heartbeat")
+	unlock, err := store.AcquireExternalCleanupLock(t.Context(), before.BeadID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	c.workItemDetailsFn = func(context.Context, string) (*bv.BeadAssignmentDetails, error) {
+		t.Fatal("owner-loss proof ran before waiting for the sender's cleanup lock")
+		return nil, nil
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	if _, err := c.RunCycle(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("active sender did not fence pending cleanup: %v", err)
+	}
+	if err := store.LoadStrict(); err != nil {
+		t.Fatal(err)
+	}
+	if after := store.Get(before.BeadID); !reflect.DeepEqual(before, after) || *claims != 0 || len(client.releaseIDs) != 0 {
+		t.Fatalf("pending recovery raced active dispatch: before=%+v after=%+v claims=%d releases=%v", before, after, *claims, client.releaseIDs)
+	}
+}
+
 func setLostAssignmentObservation(c *SessionCoordinator, list func(context.Context, string) ([]tmux.PaneActivity, error), captureErr error) {
 	c.monitor.observer = status.NewSessionObserverWithDependencies(status.NewDetector(), status.SessionObserverConfig{}, status.SessionObserverDependencies{
 		ListPanes: list,
@@ -252,16 +435,30 @@ func TestRunCycleRecoversDeliveredAssignmentFromProvenLostOwner(t *testing.T) {
 
 func TestLostAssignmentRecoveryRequiresCompleteOwnershipProof(t *testing.T) {
 	t.Parallel()
+	testLostAssignmentRecoveryRequiresCompleteOwnershipProof(t, false)
+}
+
+func TestPendingAssignmentRecoveryRequiresCompleteOwnershipProof(t *testing.T) {
+	t.Parallel()
+	testLostAssignmentRecoveryRequiresCompleteOwnershipProof(t, true)
+}
+
+func testLostAssignmentRecoveryRequiresCompleteOwnershipProof(t *testing.T, pending bool) {
+	t.Helper()
 	for _, failure := range []string{
 		"topology unavailable", "empty pane identity", "repeated pane identity", "unreadable live owner", "unrecognized live owner",
 		"owner returned during proof", "recipient rebound", "registry owner changed", "claim owner changed", "claim unreadable",
 		"pane moved to another session", "recipient rebound in another session", "server topology unavailable", "server topology incomplete",
 		"recipient rebound during server query", "recipient rebound to existing pane during server query",
-		"delivery receipt missing", "reservation target changed", "reservation owner changed", "reservation IDs missing",
+		"inconsistent delivery evidence", "reservation target changed", "reservation owner changed", "reservation IDs missing",
 	} {
 		t.Run(failure, func(t *testing.T) {
 			t.Parallel()
-			c, store, client, claims := lostAssignmentCoordinator(t)
+			fixture := lostAssignmentCoordinator
+			if pending {
+				fixture = pendingLostAssignmentCoordinator
+			}
+			c, store, client, claims := fixture(t)
 			current := store.Assignments["ntm-heartbeat"]
 			switch failure {
 			case "topology unavailable":
@@ -363,8 +560,11 @@ func TestLostAssignmentRecoveryRequiresCompleteOwnershipProof(t *testing.T) {
 					}
 					return map[string][]tmux.Pane{c.session: panes}, nil
 				}
-			case "delivery receipt missing":
+			case "inconsistent delivery evidence":
 				current.DispatchReceiptID = ""
+				if pending {
+					current.DispatchReceiptID = "delivery-despite-pending-state"
+				}
 			case "reservation target changed":
 				current.ReservationTarget = "%98"
 			case "reservation owner changed":
@@ -389,7 +589,21 @@ func TestLostAssignmentRecoveryRequiresCompleteOwnershipProof(t *testing.T) {
 
 func TestLostAssignmentCleanupRetryPreservesOutboxAndBlocksNewWork(t *testing.T) {
 	t.Parallel()
-	c, store, client, claims := lostAssignmentCoordinator(t)
+	testLostAssignmentCleanupRetryPreservesOutboxAndBlocksNewWork(t, false)
+}
+
+func TestPendingAssignmentCleanupRetryPreservesOutboxAndBlocksNewWork(t *testing.T) {
+	t.Parallel()
+	testLostAssignmentCleanupRetryPreservesOutboxAndBlocksNewWork(t, true)
+}
+
+func testLostAssignmentCleanupRetryPreservesOutboxAndBlocksNewWork(t *testing.T, pending bool) {
+	t.Helper()
+	fixture := lostAssignmentCoordinator
+	if pending {
+		fixture = pendingLostAssignmentCoordinator
+	}
+	c, store, client, claims := fixture(t)
 	c.WithCompletionEvents()
 	c.config.AutoAssign = true
 	client.releaseErr = errors.New("lease server unavailable")
@@ -453,17 +667,35 @@ func TestLostAssignmentCleanupRetryPreservesOutboxAndBlocksNewWork(t *testing.T)
 
 func TestLostAssignmentRecoveryAllowsOrdinaryAdmissionAfterCleanup(t *testing.T) {
 	t.Parallel()
-	testAssignmentOwnerRecoveryAllowsOrdinaryAdmission(t, false)
+	testAssignmentOwnerRecoveryAllowsOrdinaryAdmission(t, false, false)
 }
 
 func TestRetainedDeadAssignmentRecoveryAllowsOrdinaryAdmissionAfterCleanup(t *testing.T) {
 	t.Parallel()
-	testAssignmentOwnerRecoveryAllowsOrdinaryAdmission(t, true)
+	testAssignmentOwnerRecoveryAllowsOrdinaryAdmission(t, true, false)
 }
 
-func testAssignmentOwnerRecoveryAllowsOrdinaryAdmission(t *testing.T, retainedDead bool) {
+func TestPendingAssignmentRecoveryAllowsOrdinaryAdmissionAfterCleanup(t *testing.T) {
+	t.Parallel()
+	for _, retainedDead := range []bool{false, true} {
+		name := "missing owner"
+		if retainedDead {
+			name = "retained dead owner"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			testAssignmentOwnerRecoveryAllowsOrdinaryAdmission(t, retainedDead, true)
+		})
+	}
+}
+
+func testAssignmentOwnerRecoveryAllowsOrdinaryAdmission(t *testing.T, retainedDead, pending bool) {
 	t.Helper()
-	c, store, client, claims := lostAssignmentCoordinator(t)
+	fixture := lostAssignmentCoordinator
+	if pending {
+		fixture = pendingLostAssignmentCoordinator
+	}
+	c, store, client, claims := fixture(t)
 	if retainedDead {
 		setRetainedDeadAssignmentOwner(c)
 	}

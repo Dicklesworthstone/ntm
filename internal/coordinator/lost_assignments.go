@@ -14,20 +14,27 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/status"
 )
 
-// reconcileLostAssignments recovers delivered work whose bound physical pane
-// has disappeared or is explicitly dead in a successful complete topology.
-// A busy, stalled, unhealthy, or unreadable live pane is still an owner.
-// Delivery remains recorded as sent; this is task failure, never evidence that
-// the old prompt may be replayed. Normal admission can claim the reopened task
-// only after the existing exact-lease and exact-claim cleanup barrier finishes.
+// reconcileLostAssignments recovers work whose bound physical pane has
+// disappeared or is explicitly dead in a successful complete topology. This
+// includes a claimed intent that never reached delivery: retrying that intent
+// on its vanished target cannot make progress. A busy, stalled, unhealthy, or
+// unreadable live pane is still an owner, and an unknown send remains held.
+// Delivered work keeps its receipt; pending work never acquires one. Normal
+// admission can claim the reopened task only after the existing exact-lease
+// and exact-claim cleanup barrier finishes.
 func (c *SessionCoordinator) reconcileLostAssignments(ctx context.Context, store *assignmentstore.AssignmentStore) error {
 	var failures []error
 	for _, current := range store.ListActive() {
 		if err := ctx.Err(); err != nil {
 			return errors.Join(append(failures, err)...)
 		}
-		if current == nil || current.ClearState != assignmentstore.ClearStateNone ||
-			current.DispatchState != assignmentstore.DispatchSent ||
+		if current == nil || current.ClearState != assignmentstore.ClearStateNone {
+			continue
+		}
+		delivery := "delivered"
+		if coordinatorAssignmentIsRecoverable(current) {
+			delivery = "undelivered"
+		} else if current.DispatchState != assignmentstore.DispatchSent ||
 			(current.Status != assignmentstore.StatusAssigned && current.Status != assignmentstore.StatusWorking) {
 			continue
 		}
@@ -49,8 +56,14 @@ func (c *SessionCoordinator) reconcileLostAssignments(ctx context.Context, store
 		if panes[target] {
 			ownerLoss = "has retained dead physical pane"
 		}
-		reason := fmt.Sprintf("delivered assignment owner %s %s %s; exact ownership verified before recovery", current.AgentName, ownerLoss, target)
+		reason := fmt.Sprintf("%s assignment owner %s %s %s; exact ownership verified before recovery", delivery, current.AgentName, ownerLoss, target)
 		retired, err := c.reconcileTerminalAssignmentWith(ctx, store, current, func(owner *assignmentstore.Assignment) (*assignmentstore.Assignment, bool, error) {
+			// The external cleanup lock is also held by Execute. A sender
+			// finishing while we waited must be considered from its new state
+			// on a later cycle, never from this pre-delivery observation.
+			if owner.DispatchState != current.DispatchState {
+				return nil, false, nil
+			}
 			if err := c.verifyLostAssignmentOwner(ctx, owner); err != nil {
 				return nil, false, fmt.Errorf("authorize terminal assignment %s: %w", owner.BeadID, err)
 			}
@@ -85,15 +98,46 @@ func (c *SessionCoordinator) assignmentOwnerTopology() (map[string]bool, time.Ti
 }
 
 func (c *SessionCoordinator) verifyLostAssignmentOwner(ctx context.Context, current *assignmentstore.Assignment) error {
-	if current.DispatchState != assignmentstore.DispatchSent || strings.TrimSpace(current.DispatchReceiptID) == "" ||
+	if coordinatorAssignmentIsRecoverable(current) {
+		// DispatchPending is the durable pre-actuation state, including a
+		// failed transport that guaranteed no actuation. Contradictory sent
+		// evidence cannot authorize treating a row as undelivered.
+		if strings.TrimSpace(current.DispatchReceiptID) != "" || current.DispatchedAt != nil || strings.TrimSpace(current.PromptSent) != "" {
+			return errors.New("pending owner recovery conflicts with recorded delivery evidence")
+		}
+	} else if current == nil || current.DispatchState != assignmentstore.DispatchSent || strings.TrimSpace(current.DispatchReceiptID) == "" ||
 		strings.TrimSpace(current.IdempotencyKey) == "" || strings.TrimSpace(current.ClaimActor) == "" || strings.TrimSpace(current.AgentName) == "" {
 		return errors.New("lost owner recovery requires a durable delivery receipt, generation, recipient, and claim actor")
 	}
 	return c.verifyAssignmentOwnerLoss(ctx, current)
 }
 
-// verifyAssignmentOwnerLoss is shared by delivered-owner recovery and a
-// stranded dispatch whose mailbox probe found no delivery. Neither path may
+// pendingAssignmentHasNoLease recognizes only durable evidence that no lease
+// needs release. Unknown/partial acquisition is not absence, even if its IDs
+// never reached the ledger. The normal exact-lease proof applies otherwise.
+func pendingAssignmentHasNoLease(current *assignmentstore.Assignment, target string) bool {
+	if len(current.ReservationIDs) != 0 || len(current.ReservedPaths) != 0 || current.ReservationExpiresAt != nil {
+		return false
+	}
+	switch current.ReservationState {
+	case assignmentstore.ReservationPending:
+		return current.ReservationAttempts == 0 && current.ReservationStartedAt == nil && !current.ReservationCompleted
+	case assignmentstore.ReservationFailed:
+		// This state is persisted only for a known no-reservation failure;
+		// uncertain failures use ReservationUnknown or retain partial handles.
+		return !current.ReservationCompleted
+	case assignmentstore.ReservationReserved:
+		return !current.ReservationRequired && !current.ReservationDiscovery && current.ReservationCompleted && current.ReservationError == "" &&
+			len(current.ReservationInputPaths) == 0 && len(current.ReservationRequested) == 0 &&
+			current.ReservationAttempts > 0 && current.ReservationStartedAt != nil && !current.ReservationStartedAt.IsZero() &&
+			current.ReservationAgent == current.AgentName && current.ReservationTarget == target
+	default:
+		return false
+	}
+}
+
+// verifyAssignmentOwnerLoss is shared by pending or delivered owner recovery
+// and a stranded dispatch whose mailbox probe found no delivery. No path may
 // release ownership based only on a missing pane in this session: tmux moves
 // retain physical pane identities, and an Agent Mail name can be rebound.
 // Callers hold the assignment's external cleanup lock while obtaining this
@@ -109,8 +153,13 @@ func (c *SessionCoordinator) verifyAssignmentOwnerLoss(ctx context.Context, curr
 	if err != nil {
 		return err
 	}
-	if current.ReservationRequired || len(current.ReservationIDs) > 0 || len(current.ReservedPaths) > 0 {
+	needsLeaseProof := current.ReservationRequired || len(current.ReservationIDs) > 0 || len(current.ReservedPaths) > 0
+	if current.DispatchState == assignmentstore.DispatchPending {
+		needsLeaseProof = !pendingAssignmentHasNoLease(current, target)
+	}
+	if needsLeaseProof {
 		if current.ReservationState != assignmentstore.ReservationReserved || !current.ReservationCompleted ||
+			current.DispatchState == assignmentstore.DispatchPending && current.ReservationError != "" ||
 			current.ReservationAgent != current.AgentName || current.ReservationTarget != target ||
 			len(current.ReservationIDs) == 0 || len(current.ReservedPaths) == 0 {
 			return errors.New("lost owner recovery requires the assignment's exact reservation owner, target, IDs, and paths")
