@@ -974,7 +974,7 @@ func reconcilePendingTerminalAssignment(ctx context.Context, store *assignment.A
 				}
 				return false, claimErr
 			}
-			_, err = releaseBeadClaimForAssignment(ctx, projectDir, current.BeadID, current.ClaimActor)
+			_, err = releaseCurrentAssignmentBeadClaim(ctx, projectDir, current)
 			if err = bv.CheckAssignmentClaimRelease(current, err); err != nil {
 				claimErr := fmt.Errorf("release terminal Beads claim for %s: %w", current.BeadID, err)
 				if persistErr := persistReleaseFailed(claimErr); persistErr != nil {
@@ -1011,6 +1011,28 @@ func terminalReconciliationAlreadyCompleted(current *assignment.Assignment, stat
 		return current.FailReason == reason
 	}
 	return status == assignment.StatusCompleted
+}
+
+func releaseCurrentAssignmentBeadClaim(ctx context.Context, project string, current *assignment.Assignment) (bool, error) {
+	released, err := releaseBeadClaimForAssignment(ctx, project, current.BeadID, current.ClaimActor)
+	blocked, refused := err.(*bv.BeadClaimReleaseBlockedError)
+	if !refused || blocked == nil || blocked.BeadID != current.BeadID || blocked.ExpectedActor != current.ClaimActor ||
+		blocked.CurrentActor != current.AgentName || strings.TrimSpace(current.AgentName) == "" ||
+		current.ClaimState != assignment.ClaimClaimed || strings.TrimSpace(current.IdempotencyKey) == "" ||
+		current.DispatchState != assignment.DispatchSent || strings.TrimSpace(current.DispatchReceiptID) == "" {
+		return released, err
+	}
+	// A worker may have renamed its unique NTM claim to its Agent Mail
+	// name. The tracker must prove that transition in the release transaction.
+	released, verificationErr := bv.ReleaseAssignmentBeadClaim(ctx, project, current)
+	if verificationErr != nil {
+		if _, blockedAgain := verificationErr.(*bv.BeadClaimReleaseBlockedError); !blockedAgain {
+			// Keep the unresolved claim's typed refusal while retaining the
+			// verification failure. A joined error never authorizes retirement.
+			return released, errors.Join(err, fmt.Errorf("verify recipient claim ownership: %w", verificationErr))
+		}
+	}
+	return released, verificationErr
 }
 
 // assignWatchMaintainer runs one session-coordination pass while watch mode
@@ -1545,9 +1567,14 @@ func watchIdleHoldReason(ctx context.Context, project string, current *assignmen
 	if err != nil {
 		return "", err
 	}
-	if details.ID != current.BeadID || strings.TrimSpace(current.ClaimActor) == "" ||
-		(strings.TrimSpace(details.Assignee) != "" && details.Assignee != current.ClaimActor) {
+	if details.ID != current.BeadID || strings.TrimSpace(current.ClaimActor) == "" {
 		return "", nil
+	}
+	if strings.TrimSpace(details.Assignee) != "" {
+		owned, err := bv.AssignmentOwnsBeadClaim(ctx, project, current, details.Assignee)
+		if err != nil || !owned {
+			return "", err
+		}
 	}
 	switch assign.NormalizeBeadStatus(details.Status) {
 	case "blocked", "deferred", "tombstone":

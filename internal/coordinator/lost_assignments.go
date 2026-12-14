@@ -175,7 +175,14 @@ func (c *SessionCoordinator) verifyAssignmentOwnerLoss(ctx context.Context, curr
 	if err != nil {
 		return fmt.Errorf("read lost assignment claim: %w", err)
 	}
-	if details == nil || details.ID != current.BeadID || strings.TrimSpace(details.Assignee) != current.ClaimActor {
+	if details == nil || details.ID != current.BeadID {
+		return errors.New("lost assignment claim did not identify the assigned bead")
+	}
+	owned, err := bv.AssignmentOwnsBeadClaim(ctx, c.projectKey, current, details.Assignee)
+	if err != nil {
+		return fmt.Errorf("verify lost assignment claim: %w", err)
+	}
+	if !owned {
 		return errors.New("lost assignment no longer has its exact Beads claim owner")
 	}
 	switch strings.ToLower(strings.TrimSpace(details.Status)) {

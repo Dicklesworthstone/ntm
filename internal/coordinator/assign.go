@@ -305,7 +305,11 @@ func (c *SessionCoordinator) refreshAssignmentReservation(ctx context.Context, c
 	default:
 		return time.Time{}, fmt.Errorf("live work status %q does not authorize renewal", details.Status)
 	}
-	if current.ClaimActor == "" || strings.TrimSpace(details.Assignee) != current.ClaimActor {
+	owned, err := bv.AssignmentOwnsBeadClaim(ctx, c.projectKey, current, details.Assignee)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("verify live claim before renewal: %w", err)
+	}
+	if !owned {
 		return time.Time{}, fmt.Errorf("live claim owner %q differs from assignment owner %q", details.Assignee, current.ClaimActor)
 	}
 	target, err := assignmentstore.CanonicalPaneIdentity(current)
@@ -1241,7 +1245,9 @@ func (c *SessionCoordinator) reconcileTerminalAssignmentWith(ctx context.Context
 		if claimActor != "" {
 			releaseClaim := c.releaseWorkItemClaimFn
 			if releaseClaim == nil {
-				releaseClaim = bv.ReleaseBeadClaim
+				releaseClaim = func(ctx context.Context, project, _, _ string) (bool, error) {
+					return bv.ReleaseAssignmentBeadClaim(ctx, project, leasesReleased)
+				}
 			}
 			_, err := releaseClaim(ctx, c.assignmentCleanupProject(leasesReleased), observed.BeadID, claimActor)
 			if err = bv.CheckAssignmentClaimRelease(leasesReleased, err); err != nil {

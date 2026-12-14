@@ -536,12 +536,23 @@ func TestSubreaperSettlementRejectsMismatchedOutcome(t *testing.T) {
 
 func TestPIDFDObservationRejectsInvalidDescriptor(t *testing.T) {
 	t.Parallel()
+	if fd, err := unix.Eventfd(0, unix.EFD_CLOEXEC|unix.EFD_NONBLOCK); err != nil {
+		if errors.Is(err, syscall.ENOSYS) || errors.Is(err, syscall.EPERM) {
+			t.Skipf("eventfd observation unavailable on host: %v", err)
+		}
+		t.Fatal(err)
+	} else {
+		_ = unix.Close(fd)
+	}
+	// Supply a real owned child even if a later eventfd allocation fails and
+	// the observer falls back to waitid instead of reaching poll's Revents.
+	cmd := startGroupTestCommand(t, t.TempDir(), "exec sleep 30")
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	// poll reports invalid descriptors in Revents, not its syscall error.
 	// An invalid handle must not spin until cancellation and masquerade as a
 	// healthy event watch, which would discard the actual observation failure.
-	err := observePIDFDOrLeaderExit(ctx, 1<<30, nil)
+	err := observePIDFDOrLeaderExit(ctx, 1<<30, cmd.Process)
 	if !errors.Is(err, syscall.EBADF) || ctx.Err() != nil {
 		t.Fatalf("invalid pidfd was not rejected promptly: %v context=%v", err, ctx.Err())
 	}
@@ -616,6 +627,24 @@ func TestSubreaperObservationFailureKeepsHealthyCommandAndOutput(t *testing.T) {
 
 func TestSubreaperObservationFailurePreservesGraceAndSettlementReceipt(t *testing.T) {
 	t.Parallel()
+	// This fixture ignores TERM and needs the native pidfd SIGUSR1 request
+	// to make its subreaper kill descendants and publish settlement proof.
+	// Hosts using the existing pidfd-less fallback cannot certify that case.
+	probeFD, err := unix.PidfdOpen(os.Getpid(), 0)
+	if errors.Is(err, syscall.ENOSYS) || errors.Is(err, syscall.EPERM) {
+		t.Skipf("real pidfd delivery unavailable on host: %v", err)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	probeErr := unix.PidfdSendSignal(probeFD, 0, nil, 0)
+	_ = unix.Close(probeFD)
+	if errors.Is(probeErr, syscall.ENOSYS) || errors.Is(probeErr, syscall.EPERM) {
+		t.Skipf("real pidfd delivery unavailable on host: %v", probeErr)
+	}
+	if probeErr != nil {
+		t.Fatal(probeErr)
+	}
 	for _, recover := range []bool{true, false} {
 		t.Run(fmt.Sprintf("settlement_recovers_%t", recover), func(t *testing.T) {
 			t.Parallel()

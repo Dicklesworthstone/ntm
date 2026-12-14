@@ -348,14 +348,14 @@ func TestAssignmentMutexExactRetryReleaseAndIndependentWork(t *testing.T) {
 	if _, _, err := claimBeadForAssignmentTransaction(ctx, path, "first", "same-actor", nil); err != nil {
 		t.Fatal(err)
 	}
-	released, err := releaseBeadClaimTransaction(ctx, path, "first", "wrong-owner")
+	released, err := releaseBeadClaimTransaction(ctx, path, "first", "wrong-owner", nil)
 	if !errors.Is(err, ErrBeadClaimReleaseBlocked) || released.Released {
 		t.Fatalf("wrong owner released group: %+v %v", released, err)
 	}
 	_, _, err = claimBeadForAssignmentTransaction(ctx, path, "second", "same-actor", nil)
 	mutexRefusal(t, err, "db", "docs")
 	for _, pair := range [][2]string{{"first", "same-actor"}, {"independent", "other-actor"}} {
-		released, err = releaseBeadClaimTransaction(ctx, path, pair[0], pair[1])
+		released, err = releaseBeadClaimTransaction(ctx, path, pair[0], pair[1], nil)
 		if err != nil || !released.Released {
 			t.Fatalf("owner release failed: %+v %v", released, err)
 		}

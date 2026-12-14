@@ -391,7 +391,7 @@ func clearStoredAssignmentWithOptions(ctx context.Context, store *assignment.Ass
 			}
 			return released, claimErr
 		}
-		_, claimErr := releaseBeadClaimForAssignment(ctx, projectDir, clearing.BeadID, clearing.ClaimActor)
+		_, claimErr := releaseCurrentAssignmentBeadClaim(ctx, projectDir, clearing)
 		if claimErr = bv.CheckAssignmentClaimRelease(clearing, claimErr); claimErr != nil {
 			claimErr = fmt.Errorf("release Beads claim for %s: %w", clearing.BeadID, claimErr)
 			if persistErr := persistReleaseFailed(claimErr); persistErr != nil {

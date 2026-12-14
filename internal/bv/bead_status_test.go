@@ -1252,7 +1252,7 @@ func TestReleaseBeadClaimTransactionOutcomes(t *testing.T) {
 			t.Parallel()
 			path, db := assignmentMutexFixture(t)
 			mutexTx(t, db, func(tx *sql.Tx) { mutexIssueTx(t, tx, beadID, tc.status, tc.owner) })
-			result, err := releaseBeadClaimTransaction(t.Context(), path, beadID, actor)
+			result, err := releaseBeadClaimTransaction(t.Context(), path, beadID, actor, nil)
 			if result.Released != tc.released || errors.Is(err, ErrBeadClaimReleaseBlocked) != tc.blocked || (!tc.blocked && err != nil) {
 				t.Fatalf("release result=%+v error=%v", result, err)
 			}
@@ -1436,7 +1436,7 @@ func TestReleaseBeadClaimRetryFinalizesCommittedSQLiteMutation(t *testing.T) {
 
 	// Simulate a process loss after the SQLite CAS commits but before `br sync`
 	// and content-hash repair complete.
-	txnResult, err := releaseBeadClaimTransaction(t.Context(), databasePath, beadID, actor)
+	txnResult, err := releaseBeadClaimTransaction(t.Context(), databasePath, beadID, actor, nil)
 	if err != nil || !txnResult.Released || !txnResult.NeedsFinalization || txnResult.Status != "open" {
 		t.Fatalf("release transaction result=%+v error=%v", txnResult, err)
 	}

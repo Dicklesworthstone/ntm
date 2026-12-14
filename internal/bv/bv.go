@@ -2116,8 +2116,9 @@ func (e *BeadClaimReleaseBlockedError) Unwrap() error { return ErrBeadClaimRelea
 
 // CheckAssignmentClaimRelease permits local retirement after a proven tracker
 // closure or a delivered, completed handoff. It never clears another actor's
-// claim. An in-progress claim, or a worker that adopted its plain Agent Mail
-// name, keeps the cleanup barrier until ownership is resolved explicitly.
+// claim. An in-progress foreign claim or an unproven Agent Mail name keeps
+// the cleanup barrier. Recipient renames require the transactional ownership
+// proof in ReleaseAssignmentBeadClaim before reaching this retirement check.
 // Callers hold the generation's external cleanup lock and have released its
 // leases before checking the result of the exact-actor release transaction.
 func CheckAssignmentClaimRelease(current *assignmentstore.Assignment, releaseErr error) error {
@@ -2158,6 +2159,10 @@ func CheckAssignmentClaimRelease(current *assignmentstore.Assignment, releaseErr
 // Open and in-progress issues become open. Blocked, deferred, closed and
 // tombstoned issues keep their status while the matching actor is cleared.
 func ReleaseBeadClaim(ctx context.Context, dir, beadID, actor string) (bool, error) {
+	return releaseBeadClaim(ctx, dir, beadID, actor, nil)
+}
+
+func releaseBeadClaim(ctx context.Context, dir, beadID, actor string, owner *assignmentstore.Assignment) (bool, error) {
 	if err := requireBeadsMutationContext(ctx); err != nil {
 		return false, err
 	}
@@ -2174,14 +2179,14 @@ func ReleaseBeadClaim(ctx context.Context, dir, beadID, actor string) (bool, err
 		return false, err
 	}
 	return withBeadsCorruptionRecovery(ctx, normalizedDir, func() (bool, error) {
-		return releaseBeadClaimAttempt(ctx, normalizedDir, beadID, actor)
+		return releaseBeadClaimAttempt(ctx, normalizedDir, beadID, actor, owner)
 	})
 }
 
 // releaseBeadClaimAttempt is a single guarded claim-release attempt;
 // ReleaseBeadClaim wraps it with the bounded corruption rebuild-and-retry
 // (#227).
-func releaseBeadClaimAttempt(ctx context.Context, normalizedDir, beadID, actor string) (bool, error) {
+func releaseBeadClaimAttempt(ctx context.Context, normalizedDir, beadID, actor string, owner *assignmentstore.Assignment) (bool, error) {
 	infoOutput, err := runBdContext(ctx, normalizedDir, false, "info", "--json", "--no-auto-import", "--no-auto-flush")
 	if err != nil {
 		return false, fmt.Errorf("resolve Beads database for claim release: %w", err)
@@ -2199,7 +2204,7 @@ func releaseBeadClaimAttempt(ctx context.Context, normalizedDir, beadID, actor s
 	if err := mu.LockContext(ctx); err != nil {
 		return false, err
 	}
-	releaseResult, releaseErr := releaseBeadClaimTransaction(ctx, databasePath, beadID, actor)
+	releaseResult, releaseErr := releaseBeadClaimTransaction(ctx, databasePath, beadID, actor, owner)
 	mu.Unlock()
 	if releaseErr != nil || !releaseResult.NeedsFinalization {
 		return releaseResult.Released, releaseErr
@@ -2719,7 +2724,7 @@ type releaseBeadClaimResult struct {
 	Status            string
 }
 
-func releaseBeadClaimTransaction(ctx context.Context, databasePath, beadID, actor string) (releaseBeadClaimResult, error) {
+func releaseBeadClaimTransaction(ctx context.Context, databasePath, beadID, actor string, owner *assignmentstore.Assignment) (releaseBeadClaimResult, error) {
 	dsn := sqliteutil.FileDSN(databasePath, "busy_timeout(5000)", "foreign_keys(ON)")
 	database, err := sql.Open(sqliteutil.DriverName, dsn)
 	if err != nil {
@@ -2761,7 +2766,14 @@ func releaseBeadClaimTransaction(ctx context.Context, databasePath, beadID, acto
 		committed = true
 		return result, nil
 	}
-	if currentAssignee != actor {
+	ownsClaim := currentAssignee == actor
+	if !ownsClaim && assignmentClaimRecipient(owner) == currentAssignee {
+		ownsClaim, err = assignmentRecipientOwnsClaim(ctx, tx, owner)
+		if err != nil {
+			return releaseBeadClaimResult{}, err
+		}
+	}
+	if !ownsClaim {
 		return result, &BeadClaimReleaseBlockedError{
 			BeadID: beadID, ExpectedActor: actor, CurrentActor: currentAssignee, Status: status,
 		}
@@ -2783,7 +2795,7 @@ func releaseBeadClaimTransaction(ctx context.Context, databasePath, beadID, acto
 			UPDATE issues
 			SET status = ?, assignee = NULL, updated_at = ?, content_hash = NULL
 			WHERE id = ? AND status = ? AND assignee = ?`,
-		targetStatus, releasedAt.Format(time.RFC3339Nano), beadID, status, actor)
+		targetStatus, releasedAt.Format(time.RFC3339Nano), beadID, status, currentAssignee)
 	if err != nil {
 		return releaseBeadClaimResult{}, fmt.Errorf("compare-and-set Beads claim release: %w", err)
 	}
