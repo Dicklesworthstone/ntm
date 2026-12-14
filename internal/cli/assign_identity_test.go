@@ -246,8 +246,12 @@ func TestDirectPaneAssignReopenedGenerationRetry(t *testing.T) {
 	// recovering any of the previous terminal generations.
 	cmd := &cobra.Command{}
 	cmd.SetContext(t.Context())
-	if output, err := captureStdout(t, func() error { return runClearSpecificBeads(cmd, f.session, beadID) }); err != nil {
-		t.Fatalf("clear terminal assignment: %v\n%s", err, output)
+	prevForce := assignForce
+	assignForce = true
+	output, clearErr := captureStdout(t, func() error { return runClearSpecificBeads(cmd, f.session, beadID) })
+	assignForce = prevForce
+	if clearErr != nil {
+		t.Fatalf("clear terminal assignment: %v\n%s", clearErr, output)
 	}
 	installAssignContextObserver(t, f.session, f.pane, func(call int32) bool { return call > 1 })
 	run("SEND_ERROR")
