@@ -101,8 +101,9 @@ type rotationChecker struct {
 	paneCwdContext      func(context.Context, string) (string, bool)
 	processUsage        func(agentType string, panePID int) (*ntmctx.TranscriptUsage, bool)
 	processUsageContext func(context.Context, string, int) (*ntmctx.TranscriptUsage, bool)
-	// An injected reader owns workspace attribution in its observation domain.
-	// Production leaves this nil and checks the entire tmux server below.
+	// An injected reader owns workspace attribution for providers that permit
+	// it. Claude always requires process binding, including with an injected
+	// reader. Production checks the entire tmux server for other providers.
 	transcriptUsage func(agentType, cwd string) (*ntmctx.TranscriptUsage, bool)
 	capturePane     func(context.Context, string, int) (string, error)
 	contextLimit    func(model string) (int, bool)
@@ -436,6 +437,23 @@ func (rc *rotationChecker) checkPane(ctx context.Context, pane tmux.Pane, usage 
 			return decision, true
 		}
 	}
+	if pane.Type.Canonical() == agent.AgentTypeClaudeCode {
+		// A directory, even one with only one managed Claude pane, cannot
+		// establish which conversation owns its newest transcript (#440).
+		// Revalidate the worker's process binding after the fresh idle capture
+		// so a session switch or compaction cannot authorize a stale request.
+		probe, cancel := context.WithTimeout(ctx, rotationAttributionTimeout)
+		fresh, ok := rc.processTranscriptUsage(probe, "claude", pane.PID)
+		cancel()
+		if !ok || fresh.Path == "" || fresh.Path != usage.Path || fresh.ProviderSessionID != usage.ProviderSessionID ||
+			fresh.Tokens != usage.Tokens || fresh.Model != usage.Model || fresh.ContextWindow != usage.ContextWindow ||
+			fresh.WindowEstimated != usage.WindowEstimated || !fresh.UpdatedAt.Equal(usage.UpdatedAt) {
+			decision.Action = "skipped"
+			decision.SkipReason = "context_usage_changed"
+			rc.reportSkip(decision)
+			return decision, true
+		}
+	}
 
 	if pane.Type.Canonical() == agent.AgentTypeAntigravity {
 		// A checkpoint or conversation switch between the first reading
@@ -749,36 +767,44 @@ func rotationSafetySkipReason(captured string, pane tmux.Pane) string {
 	return ""
 }
 
-// Antigravity has no workspace fallback. Only its running process can
-// identify the conversation, and its provisional model budget cannot justify
-// replacing it. A positive [models.context_limits] override supplies capacity.
-func (rc *rotationChecker) antigravityUsage(ctx context.Context, pane tmux.Pane) *ntmctx.TranscriptUsage {
-	if pane.PID <= 0 || ctx.Err() != nil || (tmux.DefaultClient != nil && tmux.DefaultClient.Remote != "") {
-		return nil
+// processTranscriptUsage reads only the session identified by this pane's
+// local process tree. The same deadline and remote-host checks apply during
+// initial attribution and the final check before creating a rotation request.
+func (rc *rotationChecker) processTranscriptUsage(ctx context.Context, agentType string, panePID int) (*ntmctx.TranscriptUsage, bool) {
+	if panePID <= 0 || ctx.Err() != nil || (tmux.DefaultClient != nil && tmux.DefaultClient.Remote != "") {
+		return nil, false
 	}
 	var usage *ntmctx.TranscriptUsage
 	var ok bool
 	if rc.processUsage != nil {
-		usage, ok = rc.processUsage("antigravity", pane.PID)
+		usage, ok = rc.processUsage(agentType, panePID)
 	} else if rc.processUsageContext != nil {
-		usage, ok = rc.processUsageContext(ctx, "antigravity", pane.PID)
+		usage, ok = rc.processUsageContext(ctx, agentType, panePID)
 	}
-	if !ok || usage == nil || ctx.Err() != nil || usage.ProviderSessionID == "" || usage.Path == "" || usage.WindowEstimated {
+	return usage, ok && usage != nil && ctx.Err() == nil
+}
+
+// Antigravity has no workspace fallback. Only its running process can
+// identify the conversation, and its provisional model budget cannot justify
+// replacing it. A positive [models.context_limits] override supplies capacity.
+func (rc *rotationChecker) antigravityUsage(ctx context.Context, pane tmux.Pane) *ntmctx.TranscriptUsage {
+	usage, ok := rc.processTranscriptUsage(ctx, "antigravity", pane.PID)
+	if !ok || usage.ProviderSessionID == "" || usage.Path == "" || usage.WindowEstimated {
 		return nil
 	}
 	return usage
 }
 
 // resolvePaneTranscriptsContext correlates panes with their agent CLI's own session
-// transcripts, returning usage keyed by pane ID, under the same attribution
-// rule as robot's context and snapshot views (ntmctx.AttributePaneTranscripts).
+// transcripts, returning usage keyed by pane ID. Automatic Claude rotation
+// requires stronger attribution than an advisory workspace reading.
 //
 // A pane whose agent process names its session (Claude Code's per-process
 // session record, a resumed session id) reads exactly that transcript, even
 // when several panes of its type share one directory — the normal NTM swarm
-// layout. Otherwise correlation is by (agent type, cwd) and only for a pane
-// that is the sole pane of its type there; panes left ambiguous get NO reading
-// (the check simply does not fire for them) rather than another pane's.
+// layout. Claude without this binding gets no reading: unmanaged processes
+// can share the directory even when only one managed pane is visible. Other
+// providers may use unique (agent type, cwd) correlation across the server.
 //
 // Oh My Pi panes are read from their own composer-border context gauge first
 // (ntmctx.OmpStatusBarUsage, the same reading robot's snapshot and context
@@ -879,17 +905,17 @@ func (rc *rotationChecker) resolvePaneTranscriptsContext(ctx context.Context, pa
 	if ctx.Err() != nil {
 		return gauges
 	}
-	var processLookup func(agentType string, panePID int) (*ntmctx.TranscriptUsage, bool)
-	if rc.processUsage != nil {
-		processLookup = rc.processUsage
-	} else if rc.processUsageContext != nil {
-		processLookup = func(agentType string, panePID int) (*ntmctx.TranscriptUsage, bool) {
-			return rc.processUsageContext(ctx, agentType, panePID)
-		}
+	processLookup := func(agentType string, panePID int) (*ntmctx.TranscriptUsage, bool) {
+		return rc.processTranscriptUsage(ctx, agentType, panePID)
 	}
 	known := ntmctx.AttributePaneTranscripts(refs, gauges, processLookup, nil)
 	if rc.transcriptUsage != nil {
-		return ntmctx.AttributePaneTranscripts(refs, known, nil, rc.transcriptUsage)
+		return ntmctx.AttributePaneTranscripts(refs, known, nil, func(agentType, cwd string) (*ntmctx.TranscriptUsage, bool) {
+			if agentType == "claude" {
+				return nil, false
+			}
+			return rc.transcriptUsage(agentType, cwd)
+		})
 	}
 	return rc.resolveServerScopedTranscripts(ctx, refs, known)
 }
@@ -913,10 +939,12 @@ func budgetedFleetPanes(ctx context.Context) (map[string][]tmux.Pane, error) {
 // transcript store; a local-session count cannot prove ownership. Exact process
 // readings and pane-local gauges survive an unavailable inventory, but never
 // remove a peer from the ambiguity count. No other session's transcript is read.
+// Claude is excluded: a tmux inventory cannot rule out unmanaged Claude
+// processes sharing the same transcript store, so it cannot prove ownership.
 func (rc *rotationChecker) resolveServerScopedTranscripts(ctx context.Context, targets []ntmctx.PaneTranscriptRef, known map[string]*ntmctx.TranscriptUsage) map[string]*ntmctx.TranscriptUsage {
 	needed := make(map[string]bool)
 	for _, target := range targets {
-		if known[target.PaneID] == nil {
+		if target.AgentType != "claude" && known[target.PaneID] == nil {
 			needed[target.AgentType] = true
 		}
 	}
@@ -955,7 +983,6 @@ func (rc *rotationChecker) resolveServerScopedTranscripts(ctx context.Context, t
 	type scopeKey struct{ provider, cwd string }
 	refs := make([]ntmctx.PaneTranscriptRef, 0, len(physical))
 	uncertain := make(map[string]bool)
-	claudeStores := make(map[string]int)
 	eligible := make(map[scopeKey]string) // canonical group -> original target cwd
 	targetByID := make(map[string]ntmctx.PaneTranscriptRef, len(targets))
 	for _, target := range targets {
@@ -971,8 +998,6 @@ func (rc *rotationChecker) resolveServerScopedTranscripts(ctx context.Context, t
 		}
 		provider := ""
 		switch pane.Type.Canonical() {
-		case agent.AgentTypeClaudeCode:
-			provider = "claude"
 		case agent.AgentTypeCodex:
 			provider = "codex"
 		case agent.AgentTypeGemini:
@@ -999,9 +1024,6 @@ func (rc *rotationChecker) resolveServerScopedTranscripts(ctx context.Context, t
 		}
 		canonical = filepath.Clean(canonical)
 		refs = append(refs, ntmctx.PaneTranscriptRef{PaneID: id, AgentType: provider, PID: pane.PID, Cwd: canonical})
-		if provider == "claude" {
-			claudeStores[ntmctx.MungeProjectPath(cwd)]++
-		}
 		target, isTarget := targetByID[id]
 		targetCwd, targetErr := filepath.EvalSymlinks(target.Cwd)
 		if isTarget && target.PID == pane.PID && target.AgentType == provider && targetErr == nil && filepath.Clean(targetCwd) == canonical {
@@ -1010,8 +1032,7 @@ func (rc *rotationChecker) resolveServerScopedTranscripts(ctx context.Context, t
 	}
 	result := ntmctx.AttributePaneTranscripts(refs, known, nil, func(provider, cwd string) (*ntmctx.TranscriptUsage, bool) {
 		original, ok := eligible[scopeKey{provider, cwd}]
-		if !ok || uncertain[provider] || ctx.Err() != nil ||
-			(provider == "claude" && claudeStores[ntmctx.MungeProjectPath(original)] != 1) {
+		if !ok || uncertain[provider] || ctx.Err() != nil {
 			return nil, false
 		}
 		return ntmctx.LatestAgentTranscriptUsage(provider, original, time.Time{})

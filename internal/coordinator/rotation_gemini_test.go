@@ -533,8 +533,16 @@ func TestRotationScopeRejectsCollidingClaudeStoreNames(t *testing.T) {
 		t.Fatalf("different cwd names share one Claude store: %+v", got)
 	}
 	withPeer = false
-	if got := rc.resolveServerScopedTranscripts(t.Context(), refs, nil); len(got) != 1 || got["%1"].Tokens != 900 {
-		t.Fatalf("non-colliding native reading lost: %+v", got)
+	if got := rc.resolveServerScopedTranscripts(t.Context(), refs, nil); len(got) != 0 {
+		t.Fatalf("a single managed pane cannot prove Claude transcript ownership: %+v", got)
+	}
+	bound, err := ntmctx.ReadLatestTranscriptUsage(filepath.Join(store, "session.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	known := map[string]*ntmctx.TranscriptUsage{"%1": bound}
+	if got := rc.resolveServerScopedTranscripts(t.Context(), refs, known); len(got) != 1 || got["%1"] != bound {
+		t.Fatalf("exact process-bound reading lost: %+v", got)
 	}
 }
 

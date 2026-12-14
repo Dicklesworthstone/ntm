@@ -6,7 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -37,6 +40,94 @@ func seedClaudeTranscript(t *testing.T, home, cwd string, lines ...string) strin
 	}
 	path := filepath.Join(dir, "session.jsonl")
 	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// Start an actual Claude-named process so the production process-tree reader
+// verifies the session record against a live PID and its OS start time.
+func startRotationClaudeProcess(t *testing.T) (int, string) {
+	t.Helper()
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("Claude process records require Linux or macOS start times")
+	}
+	sleepPath, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Skip("sleep unavailable")
+	}
+	path := filepath.Join(t.TempDir(), "claude")
+	if runtime.GOOS == "darwin" {
+		// Preserve the platform binary's signature while naming argv[0].
+		if err := os.Symlink(sleepPath, path); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		data, err := os.ReadFile(sleepPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, data, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cmd := exec.Command(path, "60")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+	pid := cmd.Process.Pid
+	if runtime.GOOS == "linux" {
+		data, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+		if err != nil {
+			t.Fatal(err)
+		}
+		fields := strings.Fields(string(data[strings.LastIndexByte(string(data), ')')+1:]))
+		if len(fields) < 20 {
+			t.Fatalf("incomplete process stat for %d", pid)
+		}
+		return pid, fields[19] // Linux stat field 22, after the process name.
+	}
+	ps := exec.Command("ps", "-o", "lstart=", "-p", strconv.Itoa(pid))
+	ps.Env = append(os.Environ(), "TZ=UTC", "LC_ALL=C")
+	started, err := ps.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pid, strings.TrimSpace(string(started))
+}
+
+func writeRotationClaudeRecord(t *testing.T, home, cwd string, pid int, sessionID, procStart string) {
+	t.Helper()
+	dir := filepath.Join(home, ".claude", "sessions")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(map[string]any{"pid": pid, "sessionId": sessionID, "cwd": cwd, "procStart": procStart})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, strconv.Itoa(pid)+".json"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func seedRotationClaudeSession(t *testing.T, home, cwd, sessionID string, tokens int, updated time.Time) string {
+	t.Helper()
+	dir := filepath.Join(home, ".claude", "projects", ntmctx.MungeProjectPath(cwd))
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, sessionID+".jsonl")
+	line := fmt.Sprintf("{\"type\":\"assistant\",\"cwd\":%q,\"sessionId\":%q,\"timestamp\":%q,\"message\":{\"role\":\"assistant\",\"model\":\"claude-opus-4-6\",\"usage\":{\"input_tokens\":%d}}}\n",
+		cwd, sessionID, updated.UTC().Format(time.RFC3339Nano), tokens)
+	if err := os.WriteFile(path, []byte(line), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, updated, updated); err != nil {
 		t.Fatal(err)
 	}
 	return path
@@ -75,8 +166,8 @@ func redirectPendingStore(t *testing.T) *ntmctx.PendingRotationStore {
 // rotationTestEnv wires a rotationChecker with a real Rotator (real
 // pending/confirm storage machinery) plus fake tmux collaborators: fake pane
 // lists, fake pane cwds, and fake capture strings for the safety gates.
-// Transcript usage flows through the REAL LatestAgentTranscriptUsage against
-// fixtures seeded under a temp HOME.
+// Claude process bindings point to an explicit fixture path; other providers
+// use LatestAgentTranscriptUsage against fixtures seeded under a temp HOME.
 type rotationTestEnv struct {
 	rc        *rotationChecker
 	published []robot.ActuationRecord
@@ -85,6 +176,18 @@ type rotationTestEnv struct {
 
 func newRotationTestEnv(t *testing.T, threshold float64, autoConfirm bool, panes []tmux.Pane, cwds map[string]string, captures map[string]string, captureErrs map[string]error) *rotationTestEnv {
 	t.Helper()
+	boundClaudePaths := make(map[int]string)
+	for i := range panes {
+		if panes[i].Type != tmux.AgentClaude {
+			continue
+		}
+		if panes[i].PID <= 0 {
+			panes[i].PID = 100000 + i
+		}
+		if cwd := cwds[panes[i].ID]; cwd != "" {
+			boundClaudePaths[panes[i].PID] = filepath.Join(os.Getenv("HOME"), ".claude", "projects", ntmctx.MungeProjectPath(cwd), "session.jsonl")
+		}
+	}
 
 	rotCfg := config.DefaultContextRotationConfig()
 	rotCfg.ConfirmTimeoutSec = 300
@@ -110,6 +213,14 @@ func newRotationTestEnv(t *testing.T, threshold float64, autoConfirm bool, panes
 		paneCwd: func(paneID string) (string, bool) {
 			cwd, ok := cwds[paneID]
 			return cwd, ok
+		},
+		processUsage: func(agentType string, pid int) (*ntmctx.TranscriptUsage, bool) {
+			path := boundClaudePaths[pid]
+			if agentType != "claude" || path == "" {
+				return nil, false
+			}
+			usage, err := ntmctx.ReadLatestTranscriptUsage(path)
+			return usage, err == nil && usage != nil
 		},
 		transcriptUsage: func(agentType, cwd string) (*ntmctx.TranscriptUsage, bool) {
 			return ntmctx.LatestAgentTranscriptUsage(agentType, cwd, time.Time{})
@@ -456,6 +567,7 @@ func TestRotationChecker_AmbiguousCwdIsIgnored(t *testing.T) {
 		map[string]string{"%1": idleCapture, "%2": idleCapture},
 		nil,
 	)
+	env.rc.processUsage = nil // Neither worker has a proven session binding.
 
 	decisions := env.rc.runOnce(t.Context())
 	if len(decisions) != 0 {
@@ -513,6 +625,126 @@ func TestRotationChecker_SharedCwdPanesBindThroughTheirProcess(t *testing.T) {
 	prod := newRotationChecker("rotsess", t.TempDir(), CoordinatorConfig{RotationUsageThreshold: 50}, nil)
 	if prod == nil || (prod.processUsage == nil && prod.processUsageContext == nil) {
 		t.Fatal("production rotation checker has no process-session binding")
+	}
+}
+
+// #440: the only managed Claude pane does not own the shared directory's
+// newest transcript. A standalone supervisor in a user pane can write it.
+// Exercise the production PID/start-time binding, native reader and durable
+// enqueue path, including the reverse usage readings that must still rotate
+// the worker when its own conversation is full.
+func TestRotationCheckerClaudeRequiresOwnProcessSession(t *testing.T) {
+	for _, tc := range []struct {
+		name                           string
+		workerTokens, supervisorTokens int
+		binding                        string
+		peer                           bool
+		wantAction, wantSkip           string
+	}{
+		{name: "newer full supervisor cannot rotate low worker", workerTokens: 20000, supervisorTokens: 900000},
+		{name: "full worker rotates despite newer low supervisor", workerTokens: 900000, supervisorTokens: 20000, wantAction: "auto_confirmed"},
+		{name: "bound worker with managed and unmanaged peers", workerTokens: 900000, supervisorTokens: 20000, peer: true, wantAction: "auto_confirmed"},
+		{name: "unbound worker with standalone supervisor", workerTokens: 20000, supervisorTokens: 900000, binding: "missing"},
+		{name: "injected workspace reader cannot authorize unbound worker", workerTokens: 20000, supervisorTokens: 900000, binding: "injected"},
+		{name: "reused pid record cannot authorize worker", workerTokens: 20000, supervisorTokens: 900000, binding: "stale"},
+		{name: "bound transcript has not been created", supervisorTokens: 900000, binding: "no transcript"},
+		{name: "session switches before enqueue", workerTokens: 900000, supervisorTokens: 20000, binding: "switch", wantAction: "skipped", wantSkip: "context_usage_changed"},
+		{name: "binding disappears before enqueue", workerTokens: 900000, supervisorTokens: 20000, binding: "invalidated", wantAction: "skipped", wantSkip: "context_usage_changed"},
+		{name: "compaction changes accounting before enqueue", workerTokens: 900000, supervisorTokens: 20000, binding: "compacted", wantAction: "skipped", wantSkip: "context_usage_changed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home, cwd := t.TempDir(), t.TempDir()
+			t.Setenv("HOME", home)
+			store := redirectPendingStore(t)
+			workerPID, workerStart := startRotationClaudeProcess(t)
+			supervisorPID, supervisorStart := startRotationClaudeProcess(t)
+			const workerSession = "11111111-1111-4111-8111-111111111111"
+			const supervisorSession = "22222222-2222-4222-8222-222222222222"
+			const nextSession = "33333333-3333-4333-8333-333333333333"
+			now := time.Now()
+			workerPath := filepath.Join(home, ".claude", "projects", ntmctx.MungeProjectPath(cwd), workerSession+".jsonl")
+			if tc.binding != "no transcript" {
+				workerPath = seedRotationClaudeSession(t, home, cwd, workerSession, tc.workerTokens, now.Add(-2*time.Minute))
+			}
+			supervisorPath := seedRotationClaudeSession(t, home, cwd, supervisorSession, tc.supervisorTokens, now.Add(-time.Minute))
+			writeRotationClaudeRecord(t, home, cwd, supervisorPID, supervisorSession, supervisorStart)
+			if tc.binding != "missing" && tc.binding != "injected" {
+				start := workerStart
+				if tc.binding == "stale" {
+					start += "0"
+				}
+				writeRotationClaudeRecord(t, home, cwd, workerPID, workerSession, start)
+			}
+			// Verify the misleading directory heuristic is actually reachable.
+			if latest, ok := ntmctx.LatestAgentTranscriptUsage("claude", cwd, time.Time{}); !ok || latest.Path != supervisorPath {
+				t.Fatalf("fixture did not make the standalone supervisor newest: %+v, %t", latest, ok)
+			}
+			worker := ccPane("%1", "bound-session__cc_1")
+			worker.PID = workerPID
+			panes := []tmux.Pane{worker}
+			if tc.peer {
+				peerPID, peerStart := startRotationClaudeProcess(t)
+				seedRotationClaudeSession(t, home, cwd, nextSession, 10000, now.Add(-3*time.Minute))
+				writeRotationClaudeRecord(t, home, cwd, peerPID, nextSession, peerStart)
+				peer := ccPane("%3", "bound-session__cc_2")
+				peer.PID = peerPID
+				panes = append(panes, peer)
+			}
+			rc := newRotationChecker("bound-session", cwd, CoordinatorConfig{RotationUsageThreshold: 80, RotationAutoConfirm: true}, nil)
+			rc.lifecycle = rotation.NewLifecycleCoordinator()
+			rc.getPanes = func(context.Context, string) ([]tmux.Pane, error) { return panes, nil }
+			rc.paneCwdContext = func(context.Context, string) (string, bool) { return cwd, true }
+			rc.allPanes = func(context.Context) (map[string][]tmux.Pane, error) {
+				return map[string][]tmux.Pane{
+					"bound-session":      panes,
+					"supervisor-session": {{ID: "%2", PID: supervisorPID, Type: tmux.AgentUser}},
+				}, nil
+			}
+			if tc.binding == "injected" {
+				rc.transcriptUsage = func(string, string) (*ntmctx.TranscriptUsage, bool) {
+					t.Error("unbound Claude reached a workspace-only reader")
+					return ntmctx.LatestAgentTranscriptUsage("claude", cwd, time.Time{})
+				}
+			}
+			rc.capturePane = func(context.Context, string, int) (string, error) {
+				switch tc.binding {
+				case "switch":
+					seedRotationClaudeSession(t, home, cwd, nextSession, tc.workerTokens, now)
+					writeRotationClaudeRecord(t, home, cwd, workerPID, nextSession, workerStart)
+				case "invalidated":
+					writeRotationClaudeRecord(t, home, cwd, workerPID, workerSession, workerStart+"0")
+				case "compacted":
+					seedRotationClaudeSession(t, home, cwd, workerSession, 20000, now)
+				}
+				return idleCapture, nil
+			}
+			confirmed := 0
+			rc.confirm = func(context.Context, string) ntmctx.RotationResult {
+				confirmed++
+				return ntmctx.RotationResult{Success: true, State: ntmctx.RotationStateCompleted}
+			}
+			rc.publish, rc.publishForecast = nil, nil
+			decisions := rc.runOnce(t.Context())
+			if tc.wantAction == "" {
+				if len(decisions) != 0 {
+					t.Fatalf("unproven or low worker usage triggered rotation: %+v", decisions)
+				}
+			} else if len(decisions) != 1 || decisions[0].Action != tc.wantAction || decisions[0].SkipReason != tc.wantSkip ||
+				decisions[0].PaneID != worker.ID || decisions[0].Source != workerPath || decisions[0].Tokens != tc.workerTokens || decisions[0].Limit != 1000000 {
+				t.Fatalf("decisions = %+v, want only worker's own %s reading (%d tokens), action=%s skip=%s", decisions, workerPath, tc.workerTokens, tc.wantAction, tc.wantSkip)
+			}
+			pending, err := store.Get(worker.Title)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantAction == "auto_confirmed" {
+				if pending == nil || confirmed != 1 {
+					t.Fatalf("bound worker did not reach durable enqueue and confirmation: pending=%+v confirms=%d", pending, confirmed)
+				}
+			} else if pending != nil || confirmed != 0 {
+				t.Fatalf("unsafe worker rotation persisted: pending=%+v confirms=%d", pending, confirmed)
+			}
+		})
 	}
 }
 
@@ -1188,8 +1420,12 @@ func TestRotationCheckerProductionCapacityEvidence(t *testing.T) {
 			}
 
 			decisions := env.rc.runOnce(t.Context())
-			if reads != 1 {
-				t.Fatalf("native process accounting reads = %d, want 1", reads)
+			wantReads := 1
+			if tc.kind != "codex" && tc.wantLimit != 0 {
+				wantReads++ // Claude binding is checked again before enqueue.
+			}
+			if reads != wantReads {
+				t.Fatalf("native process accounting reads = %d, want %d", reads, wantReads)
 			}
 			pending, err := store.Get(pane.Title)
 			if err != nil {
@@ -1259,7 +1495,7 @@ func TestRotationTranscriptObservationsHonorCancellation(t *testing.T) {
 			entered := make(chan struct{})
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			pane := ccPane("%5", "cancel-observation__cc_1")
+			pane := codPane("%5", "cancel-observation__cod_1")
 			pane.PID = 101
 			rc := &rotationChecker{
 				lifecycle: rotation.NewLifecycleCoordinator(),
@@ -1343,13 +1579,13 @@ func TestRotationCheckerRecordsTriggerAndThreshold(t *testing.T) {
 				t.Fatal("rotation checker not built")
 			}
 			pane := ccPane(testPaneID(t), session+"__cc_1")
+			pane.PID = 101
 			cwd := t.TempDir()
 			rc.lifecycle = rotation.NewLifecycleCoordinator()
 			rc.getPanes = func(context.Context, string) ([]tmux.Pane, error) { return []tmux.Pane{pane}, nil }
 			rc.paneCwdContext = func(context.Context, string) (string, bool) { return cwd, true }
-			rc.processUsageContext = func(context.Context, string, int) (*ntmctx.TranscriptUsage, bool) { return nil, false }
-			rc.transcriptUsage = func(string, string) (*ntmctx.TranscriptUsage, bool) {
-				return &ntmctx.TranscriptUsage{Tokens: tc.tokens, ContextWindow: 200000, UpdatedAt: now}, true
+			rc.processUsageContext = func(context.Context, string, int) (*ntmctx.TranscriptUsage, bool) {
+				return &ntmctx.TranscriptUsage{Path: "/transcripts/session.jsonl", Tokens: tc.tokens, ContextWindow: 200000, UpdatedAt: now}, true
 			}
 			rc.capturePane = func(context.Context, string, int) (string, error) { return idleCapture, nil }
 			rc.sessionCreated = func(context.Context, string) (time.Time, bool) { return now.Add(-tc.age), true }
@@ -1395,8 +1631,9 @@ func TestRotationTmuxProbesDoNotTripTheBreakerWhenTheBudgetEnds(t *testing.T) {
 		{"cwd", func(ctx context.Context) { rc.paneCwdContext(ctx, "%1") }},
 		{"capture", func(ctx context.Context) { _, _ = rc.capturePane(ctx, "%1", rotationCaptureLines) }},
 		{"fleet", func(ctx context.Context) {
-			// The production fleet listing, reached through attribution.
-			targets := []ntmctx.PaneTranscriptRef{{PaneID: "%1", AgentType: "claude", PID: 101, Cwd: t.TempDir()}}
+			// The production fleet listing, reached through a provider that
+			// permits server-scoped workspace attribution.
+			targets := []ntmctx.PaneTranscriptRef{{PaneID: "%1", AgentType: "codex", PID: 101, Cwd: t.TempDir()}}
 			rc.resolveServerScopedTranscripts(ctx, targets, map[string]*ntmctx.TranscriptUsage{})
 		}},
 	} {
@@ -1452,6 +1689,7 @@ func TestRotationChecker_UsageThresholdDoesNotLeakDisabledThresholdsAndSessionAg
 	confirmCalls := 0
 	session := testSessionName(t, "sess-age")
 	pane := ccPane(testPaneID(t), session+"__cc_1")
+	pane.PID = 101
 	rc := &rotationChecker{
 		lifecycle:         rotation.NewLifecycleCoordinator(),
 		session:           session,
@@ -1460,8 +1698,8 @@ func TestRotationChecker_UsageThresholdDoesNotLeakDisabledThresholdsAndSessionAg
 		getPanes:          func(context.Context, string) ([]tmux.Pane, error) { return []tmux.Pane{pane}, nil },
 		paneCwd:           func(string) (string, bool) { return "/tmp/proj", true },
 		sessionCreated:    func(context.Context, string) (time.Time, bool) { return sessionCreated, true },
-		transcriptUsage: func(_, _ string) (*ntmctx.TranscriptUsage, bool) {
-			return &ntmctx.TranscriptUsage{Tokens: 1000, ContextWindow: 200000, UpdatedAt: now}, true
+		processUsage: func(string, int) (*ntmctx.TranscriptUsage, bool) {
+			return &ntmctx.TranscriptUsage{Path: "/transcripts/session.jsonl", Tokens: 1000, ContextWindow: 200000, UpdatedAt: now}, true
 		},
 		capturePane:   func(context.Context, string, int) (string, error) { return "claude> ", nil },
 		storedPending: func(string) (*ntmctx.PendingRotation, error) { return nil, nil },
@@ -1502,6 +1740,7 @@ func TestRotationCheckerCompactionResolvedAutoConfirmKeepsTheSessionAgeClock(t *
 	tokens := 170000 // 85% of 200k: over the 80% usage threshold
 	session := testSessionName(t, "s3-age")
 	pane := ccPane(testPaneID(t), session+"__cc_1")
+	pane.PID = 101
 	var enqueued [][]ntmctx.RotationTriggerHit
 	confirmCalls := 0
 	rc := &rotationChecker{
@@ -1513,8 +1752,8 @@ func TestRotationCheckerCompactionResolvedAutoConfirmKeepsTheSessionAgeClock(t *
 		getPanes:          func(context.Context, string) ([]tmux.Pane, error) { return []tmux.Pane{pane}, nil },
 		paneCwd:           func(string) (string, bool) { return "/tmp/proj", true },
 		sessionCreated:    func(context.Context, string) (time.Time, bool) { return sessionCreated, true },
-		transcriptUsage: func(_, _ string) (*ntmctx.TranscriptUsage, bool) {
-			return &ntmctx.TranscriptUsage{Tokens: tokens, ContextWindow: 200000, UpdatedAt: now}, true
+		processUsage: func(string, int) (*ntmctx.TranscriptUsage, bool) {
+			return &ntmctx.TranscriptUsage{Path: "/transcripts/session.jsonl", Tokens: tokens, ContextWindow: 200000, UpdatedAt: now}, true
 		},
 		capturePane:   func(context.Context, string, int) (string, error) { return idleCapture, nil },
 		storedPending: func(string) (*ntmctx.PendingRotation, error) { return nil, nil },
@@ -1583,14 +1822,14 @@ func TestRotationCheckerRecordsEveryTriggerThatFired(t *testing.T) {
 		t.Fatal("rotation checker not built")
 	}
 	pane := ccPane(testPaneID(t), session+"__cc_1")
+	pane.PID = 101
 	cwd := t.TempDir()
 	rc.lifecycle = rotation.NewLifecycleCoordinator()
 	rc.getPanes = func(context.Context, string) ([]tmux.Pane, error) { return []tmux.Pane{pane}, nil }
 	rc.paneCwdContext = func(context.Context, string) (string, bool) { return cwd, true }
-	rc.processUsageContext = func(context.Context, string, int) (*ntmctx.TranscriptUsage, bool) { return nil, false }
 	// 170k of 200k: 85% (over 80%) and over 120k tokens, in a 10h-old session.
-	rc.transcriptUsage = func(string, string) (*ntmctx.TranscriptUsage, bool) {
-		return &ntmctx.TranscriptUsage{Tokens: 170000, ContextWindow: 200000, UpdatedAt: now}, true
+	rc.processUsageContext = func(context.Context, string, int) (*ntmctx.TranscriptUsage, bool) {
+		return &ntmctx.TranscriptUsage{Path: "/transcripts/session.jsonl", Tokens: 170000, ContextWindow: 200000, UpdatedAt: now}, true
 	}
 	rc.capturePane = func(context.Context, string, int) (string, error) { return idleCapture, nil }
 	rc.sessionCreated = func(context.Context, string) (time.Time, bool) { return now.Add(-10 * time.Hour), true }
