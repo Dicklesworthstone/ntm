@@ -539,7 +539,13 @@ func (c *SessionCoordinator) RunCycle(ctx context.Context) ([]AssignmentResult, 
 		return nil, errors.Join(maintenanceErr, err)
 	}
 	if maintenanceErr != nil {
-		return nil, maintenanceErr
+		// A rate-limited owner cannot renew a due lease while its health is
+		// unverified. Let configured account recovery restore its native
+		// conversation instead of making renewal and recovery wait for each
+		// other. The checker revalidates its own pane/account evidence; new
+		// work and the other automatic actions stay behind maintenance.
+		c.maybeCheckCaamFailover(ctx)
+		return nil, errors.Join(maintenanceErr, ctx.Err())
 	}
 	c.maybeCheckContextRotation(ctx)
 	if err := ctx.Err(); err != nil {
