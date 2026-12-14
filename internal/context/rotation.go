@@ -592,25 +592,26 @@ func (s *DefaultPaneSpawner) spawnAgentWithSpec(ctx stdcontext.Context, session 
 		return fail("pinning new pane", err)
 	}
 	pane = observed
-	if pane.PID <= 0 || pane.Dead || pane.IsServicePane() || pane.Type.Canonical() != spec.AgentType.Canonical() || !pane.IdleShell() {
-		return fail("checking new pane", errors.New("expected a live, unoccupied agent-tagged shell with a known process identity"))
+	if pane.PID <= 0 || pane.Dead || pane.IsServicePane() || pane.Type.Canonical() != spec.AgentType.Canonical() {
+		return fail("checking new pane", errors.New("expected a live agent-tagged pane with a known process identity"))
 	}
-	if predecessor != nil && pane.RotationToken != predecessor.RotationToken {
-		return fail("checking replacement fence", errors.New("replacement ownership token changed"))
+	if predecessor != nil && (pane.RotationToken != predecessor.RotationToken || pane.WindowIndex != predecessor.WindowIndex) {
+		return fail("checking replacement fence", errors.New("replacement ownership token or window changed"))
 	}
 	if prepare != nil {
+		if !pane.IdleShell() {
+			if err := waitForReplacementShell(ctx, session, pane, rotationReadyPoll, tmux.GetPanesContext); err != nil {
+				return fail("waiting for new shell", err)
+			}
+		}
 		if err := prepare(ctx, pane); err != nil {
 			return fail("preparing durable replacement ownership", err)
 		}
 	}
 	// Ownership preparation can wait on durable stores. Do not launch into
 	// a different process or a now-occupied shell after that boundary.
-	ready, err := currentRotationPane(ctx, session, pane, tmux.GetPanesContext)
-	if err != nil {
+	if err := waitForReplacementShell(ctx, session, pane, rotationReadyPoll, tmux.GetPanesContext); err != nil {
 		return fail("rechecking replacement before launch", err)
-	}
-	if !ready.IdleShell() {
-		return fail("rechecking replacement before launch", errors.New("replacement is no longer an idle shell"))
 	}
 
 	// Launch the agent
@@ -821,6 +822,39 @@ func currentRotationPane(ctx stdcontext.Context, session string, expected tmux.P
 		return tmux.Pane{}, fmt.Errorf("pane %s process exited", expected.ID)
 	}
 	return pane, nil
+}
+
+// A newly split shell can start foreground jobs while loading its profile,
+// even after an initial idle observation. Only retry observations, never the
+// launch. A changed pane or binding invalidates the prepared continuation.
+func waitForReplacementShell(ctx stdcontext.Context, session string, expected tmux.Pane, poll time.Duration, list rotationPaneLister) error {
+	observeCtx, cancel := stdcontext.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	tick := time.NewTicker(effectiveRotationPoll(poll))
+	defer tick.Stop()
+	idle := false
+	for {
+		if err := observeCtx.Err(); err != nil {
+			return fmt.Errorf("waiting for a stable idle replacement shell: %w", err)
+		}
+		pane, err := currentRotationPane(observeCtx, session, expected, list)
+		if err != nil {
+			return err
+		}
+		if pane.WindowIndex != expected.WindowIndex || pane.Index != expected.Index {
+			return fmt.Errorf("replacement pane %s changed window or index before launch", expected.ID)
+		}
+		ready := pane.IdleShell()
+		if ready && idle {
+			return observeCtx.Err()
+		}
+		idle = ready
+		select {
+		case <-observeCtx.Done():
+			return fmt.Errorf("waiting for a stable idle replacement shell: %w", observeCtx.Err())
+		case <-tick.C:
+		}
+	}
 }
 
 // rotationPromptReady is stricter than ordinary best-effort prompt delivery.
@@ -2434,9 +2468,21 @@ func (r *Rotator) rotateAgentContext(ctx stdcontext.Context, session, agentID, w
 		return result
 	}
 	contextUsage := 0.0
+	// A confirmation can run in a fresh process with no monitor samples yet.
+	// Retain the triggering observation until a live estimate supersedes it.
+	if request != nil && request.SessionName == session && request.AgentID == agentID {
+		contextUsage = request.ContextPercent
+	}
+	historyAgentType := deriveAgentTypeFromID(agentID)
 	// The compaction attempt (if any) this rotation's history record reports.
 	compaction := r.priorCompaction
 	defer func() {
+		// Record the final failure once, after ownership cleanup has had an
+		// opportunity to report any remaining fences and recovery requirements.
+		if result.State == RotationStateFailed {
+			result.Duration = time.Since(startTime)
+			r.recordRotationToHistory(result, session, historyAgentType, contextUsage, compaction)
+		}
 		data := alerts.RotationAlertData{
 			AgentID:       result.OldAgentID,
 			OldAgentID:    result.OldAgentID,
@@ -2464,7 +2510,6 @@ func (r *Rotator) rotateAgentContext(ctx stdcontext.Context, session, agentID, w
 		result.State = RotationStateFailed
 		result.Error = "agent not found in monitor"
 		result.Duration = time.Since(startTime)
-		r.recordRotationToHistory(result, session, deriveAgentTypeFromID(agentID), 0, compaction)
 		return result
 	}
 	if est := r.monitor.GetEstimate(agentID); est != nil {
@@ -2486,11 +2531,6 @@ func (r *Rotator) rotateAgentContext(ctx stdcontext.Context, session, agentID, w
 		result.State = RotationStateFailed
 		result.Error = fmt.Sprintf("failed to get panes: %v", err)
 		result.Duration = time.Since(startTime)
-		contextBefore := float64(0)
-		if state.Estimate != nil {
-			contextBefore = state.Estimate.UsagePercent
-		}
-		r.recordRotationToHistory(result, session, deriveAgentTypeFromID(agentID), contextBefore, compaction)
 		return result
 	}
 
@@ -2500,14 +2540,10 @@ func (r *Rotator) rotateAgentContext(ctx stdcontext.Context, session, agentID, w
 		result.State = RotationStateFailed
 		result.Error = "pane not found for agent"
 		result.Duration = time.Since(startTime)
-		contextBefore := float64(0)
-		if state.Estimate != nil {
-			contextBefore = state.Estimate.UsagePercent
-		}
-		r.recordRotationToHistory(result, session, deriveAgentTypeFromID(agentID), contextBefore, compaction)
 		return result
 	}
 	oldPane := &oldPaneValue
+	historyAgentType = agentTypeLong(string(oldPane.Type))
 	result.OldPaneID = oldPane.ID
 	if r.expectedSource != nil && (oldPane.ID != r.expectedSource.ID || oldPane.PID != r.expectedSource.PID || oldPane.Type.Canonical() != r.expectedSource.Type.Canonical()) {
 		result.State = RotationStateFailed
@@ -2520,7 +2556,6 @@ func (r *Rotator) rotateAgentContext(ctx stdcontext.Context, session, agentID, w
 		result.State = RotationStateFailed
 		result.Error = "original agent is not a live agent process; refusing to type a summary request"
 		result.Duration = time.Since(startTime)
-		r.recordRotationToHistory(result, session, agentTypeLong(string(oldPane.Type)), contextUsage, compaction)
 		return result
 	}
 	if err := validateAutomatedRotation(oldPane.Type); err != nil {
@@ -2528,11 +2563,6 @@ func (r *Rotator) rotateAgentContext(ctx stdcontext.Context, session, agentID, w
 		result.State = RotationStateFailed
 		result.Error = fmt.Sprintf("rotation is unavailable for %s: %v", oldPane.Type.Canonical(), err)
 		result.Duration = time.Since(startTime)
-		contextBefore := float64(0)
-		if state.Estimate != nil {
-			contextBefore = state.Estimate.UsagePercent
-		}
-		r.recordRotationToHistory(result, session, agentTypeLong(string(oldPane.Type)), contextBefore, compaction)
 		return result
 	}
 
@@ -2666,11 +2696,6 @@ func (r *Rotator) rotateAgentContext(ctx stdcontext.Context, session, agentID, w
 		result.State = RotationStateFailed
 		result.Error = fmt.Sprintf("failed to request summary: %v", err)
 		result.Duration = time.Since(startTime)
-		contextBefore := float64(0)
-		if state.Estimate != nil {
-			contextBefore = state.Estimate.UsagePercent
-		}
-		r.recordRotationToHistory(result, session, agentTypeLong(string(oldPane.Type)), contextBefore, compaction)
 		return result
 	}
 
@@ -2683,7 +2708,6 @@ func (r *Rotator) rotateAgentContext(ctx stdcontext.Context, session, agentID, w
 			result.State = RotationStateFailed
 			result.Error = fmt.Sprintf("waiting for handoff summary; original agent preserved: %v", err)
 			result.Duration = time.Since(startTime)
-			r.recordRotationToHistory(result, session, agentTypeName, contextUsage, compaction)
 			return result
 		}
 	} else {
@@ -2693,7 +2717,6 @@ func (r *Rotator) rotateAgentContext(ctx stdcontext.Context, session, agentID, w
 			result.State = RotationStateFailed
 			result.Error = fmt.Sprintf("waiting for handoff summary; original agent preserved: %v", err)
 			result.Duration = time.Since(startTime)
-			r.recordRotationToHistory(result, session, agentTypeName, contextUsage, compaction)
 			return result
 		}
 		summaryText, captureErr := tmux.CapturePaneOutputContext(ctx, oldPane.ID, 100)
@@ -2746,11 +2769,6 @@ func (r *Rotator) rotateAgentContext(ctx stdcontext.Context, session, agentID, w
 			cancel()
 		}
 		result.Duration = time.Since(startTime)
-		contextBefore := float64(0)
-		if state.Estimate != nil {
-			contextBefore = state.Estimate.UsagePercent
-		}
-		r.recordRotationToHistory(result, session, agentType, contextBefore, compaction)
 		return result
 	}
 	result.NewAgentID = tmux.FormatPaneName(session, agentTypeShort(agentType), newIndex, oldPane.Variant)
@@ -2795,7 +2813,6 @@ func (r *Rotator) rotateAgentContext(ctx stdcontext.Context, session, agentID, w
 				result.Error += "; handoff outcome is uncertain, replacement pane preserved"
 			}
 			result.Duration = time.Since(startTime)
-			r.recordRotationToHistory(result, session, agentType, contextUsage, compaction)
 			return result
 		}
 	}

@@ -396,6 +396,107 @@ func TestRotationSummaryRejectsEchoPartialAndUnrelatedResponses(t *testing.T) {
 	}
 }
 
+func TestReplacementShellWaitsForStableIdleAndRejectsRebinding(t *testing.T) {
+	// An unused PID keeps the command fixture independent of the test runner's argv.
+	expected := tmux.Pane{ID: "%99", PID: 99999999, Type: tmux.AgentCodex, WindowIndex: 2, Index: 3, RotationToken: "attempt", Command: "bash"}
+	commands := []string{"git", "bash", "direnv", "bash", "bash"}
+	calls := 0
+	list := func(ctx stdcontext.Context, session string) ([]tmux.Pane, error) {
+		if session != "project" || calls >= len(commands) {
+			t.Fatalf("unexpected observation %q #%d", session, calls)
+		}
+		p := expected
+		p.Command = commands[calls]
+		calls++
+		return []tmux.Pane{p}, nil
+	}
+	if err := waitForReplacementShell(t.Context(), "project", expected, time.Millisecond, list); err != nil || calls != len(commands) {
+		t.Fatalf("shell became ready after %d observations: %v", calls, err)
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*tmux.Pane)
+	}{
+		{"respawn", func(p *tmux.Pane) { p.PID++ }},
+		{"replaced", func(p *tmux.Pane) { p.ID = "%11" }},
+		{"fence", func(p *tmux.Pane) { p.RotationToken = "" }},
+		{"provider", func(p *tmux.Pane) { p.Type = tmux.AgentClaude }},
+		{"window", func(p *tmux.Pane) { p.WindowIndex++ }},
+		{"index", func(p *tmux.Pane) { p.Index++ }},
+		{"exited", func(p *tmux.Pane) { p.Dead = true }},
+		{"service", func(p *tmux.Pane) { p.Service = "cm" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n := 0
+			err := waitForReplacementShell(t.Context(), "project", expected, time.Millisecond, func(stdcontext.Context, string) ([]tmux.Pane, error) {
+				n++
+				p := expected
+				if n == 2 {
+					tc.change(&p)
+				}
+				return []tmux.Pane{p}, nil
+			})
+			if err == nil || n != 2 {
+				t.Fatalf("continued through changed binding: observations=%d err=%v", n, err)
+			}
+		})
+	}
+	ctx, cancel := stdcontext.WithCancel(t.Context())
+	defer cancel()
+	err := waitForReplacementShell(ctx, "project", expected, time.Second, func(stdcontext.Context, string) ([]tmux.Pane, error) {
+		cancel()
+		p := expected
+		p.Command = "node"
+		return []tmux.Pane{p}, nil
+	})
+	if !errors.Is(err, stdcontext.Canceled) {
+		t.Fatalf("busy shell ignored cancellation: %v", err)
+	}
+}
+
+func TestRotationFailureHistoryUsesConfirmedUsage(t *testing.T) {
+	const agentID = "test__cc_1"
+	for _, tc := range []struct {
+		name                string
+		live, leaseConflict bool
+		want                float64
+	}{
+		{"before handoff", false, false, 71.11},
+		{"ownership contested", false, true, 71.11},
+		{"fresh estimate", true, false, 80},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			original := DefaultRotationHistoryStore
+			DefaultRotationHistoryStore = NewRotationHistoryStoreWithPath(filepath.Join(t.TempDir(), "history.jsonl"))
+			t.Cleanup(func() { DefaultRotationHistoryStore = original })
+			monitor := NewContextMonitor(DefaultMonitorConfig())
+			monitor.RegisterAgent(agentID, "%1", "claude-opus-4")
+			if tc.live {
+				monitor.UpdateFromRobotMode(agentID, `{"context_used":160000,"context_limit":200000}`)
+			}
+			spawner := NewMockPaneSpawner()
+			spawner.panes = []tmux.Pane{{ID: "%1", Title: agentID, Type: tmux.AgentClaude}}
+			spawner.sendError = errors.New("summary request failed")
+			cfg := config.DefaultContextRotationConfig()
+			cfg.TryCompactFirst = false
+			r := NewRotator(RotatorConfig{Monitor: monitor, Spawner: spawner, Config: cfg})
+			r.lifecycle = rotation.NewLifecycleCoordinator()
+			if tc.leaseConflict {
+				if _, err := r.lifecycle.Acquire("%1", "other", "", "restart"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			r.pending[agentID] = &PendingRotation{SessionName: "test", AgentID: agentID, PaneID: "%1", ContextPercent: 71.11}
+			result := r.ConfirmRotationContext(t.Context(), agentID, ConfirmRotate, 0)
+			records, err := DefaultRotationHistoryStore.ReadAll()
+			if result.State != RotationStateFailed || err != nil || len(records) != 1 || records[0].Success ||
+				records[0].ContextBefore != tc.want || records[0].FailureReason != result.Error || len(spawner.killAttempts) != 0 {
+				t.Fatalf("history=%+v err=%v result=%+v kills=%v", records, err, result, spawner.killAttempts)
+			}
+		})
+	}
+}
+
 func TestRotationReadinessRequiresStableLivePrompt(t *testing.T) {
 	for _, initial := range []struct {
 		name    string
