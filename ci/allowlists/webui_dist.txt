@@ -5,3 +5,5 @@
 # tracked in internal/webui/dist/_next/static/ were removed on 2026-12-08 with the
 # operator's written Rule-1 approval (bd-rc-track-d-release-docs-3ho85.2). No
 # entries remain: any stale buildId or surface lockstep violation fails WS0-G8.
+stale_build_id:Tx5DjdciILjBxpPOW3aBU	bd-rc-track-d-release-docs-3ho85.2	v1.41.0 buildId retained non-destructively (Rule 1) after v1.42.0 static export rebuild
+

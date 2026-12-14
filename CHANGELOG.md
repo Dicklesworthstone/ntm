@@ -13,11 +13,32 @@ NTM is a tmux session management tool for orchestrating multiple AI coding agent
 
 ## [Unreleased]
 
+---
+
+## [1.42.0] - 2026-12-14 [GitHub Release]
+
+Everything on `main` since v1.41.0: full Antigravity (`agy`) context accounting and feedback-survey dialog guards, recipient-specific (`--attention-mail-to`) and cold-start session Agent Mail attention in `--robot-wait` and `--robot-attention`, reservation-conflict skipping with same-scan TOCTOU refill, inherited ancestor blocker enforcement, abandoned pre-delivery watch recovery, live coordinator rotation resumption after legacy abort recovery, worker-owned Claude context gating for smart routing, `--refresh-launch` respawn/restart, `WAITING_ON_JOB` detection, and fixes for GH #410, #416, #417, #418, #419, #420 (git refs), #421, #422, #423, #424 (config), #425, #426, #430, #431, #432, #433, #434, #435, #436, and #439. Built with Go 1.26.11.
+
 ### Upgrade notes
 
 - **`[rotation] auto_initiate` now fails to load.** It only logged and never started a rotation, because `ntm rotate` stops an agent only after an operator confirms the browser account. Config files written by `ntm config init` before this change contain `auto_initiate = false`, so most existing configs are affected: robot commands exit with the key named, and human commands fall back to defaults with a warning. `ntm doctor` lists the key and `ntm config migrate` deletes it, keeping a backup. For unattended account switching, set `[integrations.caam] auto_failover = true` and list the providers in `failover_providers` ([9ba775b9](https://github.com/Dicklesworthstone/ntm/commit/9ba775b9)).
 - **Pending context rotations record what raised them, and an older `ntm` drops it.** Each request in `rotation_history/pending.jsonl` lists every trigger that fired (`triggers`), repeats the first as `trigger` and `trigger_threshold`, and keeps `rotation_due` on its last result. A build from before [0f663da9](https://github.com/Dicklesworthstone/ntm/commit/0f663da9) that rewrites the file (any confirm, postpone, ignore or new request) removes all of these, so the requests are judged against `context_rotation.rotate_threshold` again; 0f663da9 itself keeps only the first trigger, so a request also raised by session age can be compacted. Confirm pending requests with the newer binary, or do not run two versions against the same state.
 - **`ntm rotate context confirm --action=compact` exits non-zero when the rotation is still due.** It used to report success whenever compaction ran. Now, if compaction leaves any trigger that raised the request in place, the request stays pending and the JSON result has `"rotation_due": true`; a request raised by session age is refused before anything is sent to the pane, since only a rotation resets it. Scripts that treated exit 0 from `--action=compact` as "handled" should follow a non-zero exit with `--action=rotate`, `postpone` or `ignore`.
+
+### Added
+
+- **Recipient-specific Agent Mail attention waits (`--attention-mail-to`, GH #416, `ce8d66887`).** Standalone supervisors can now poll one existing recipient via `--robot-attention` / `--robot-wait` without a live tmux session or full roster sweep, with unread-mail baselines, replay cursors, and bounded deadline polling.
+- **Refresh pane launch command from current template on respawn/restart (GH #431, `46587004e`).** Added `ntm respawn --refresh-launch` and `ntm --robot-restart-pane --restart-refresh-launch` with `--dry-run` preview and preflight confirmation fencing.
+- **`WAITING_ON_JOB` state in `--robot-is-working` (GH #432, `306165097`).** Idle Claude Code panes with background shell jobs now report `WAITING_ON_JOB` (`is_working: true`, `safe_to_dispatch: false`).
+- **Antigravity (`agy`) transcript context accounting and feedback survey dialog detection (GH #410, #433, `16450df4e`, `8b1e66db9`, `2c0474704`, `7a3f714cd`).**
+
+### Fixed
+
+- **Headless Agent Mail attention, cursor eviction, and 10x faster unchanged tracker refreshes (GH #416, #423, #436, `6d85b1903`, `1a220728c`, `9d7e8837b`, `031b87298`, `807dd501d`).** Cold-start `GetWaitContext` and `PrintAttention` resolve the live session project, preserve evicted triggers during no-deadline waits, and skip redundant full `issues.jsonl` reads when the revision is unchanged.
+- **`SENDER_TOKEN_MISMATCH` recovery for `error.type` responses (GH #417, `88a4c254a`).**
+- **Watch/assign reliability: reservation conflict skipping & same-scan TOCTOU refill, inherited parent blockers, abandoned pre-delivery recovery, coordinator priority tiers, git-ref filtering, and `[assign] idle_threshold` config visibility (GH #419, #420, #421, #422, #424, #426, `2966f69e9`, `eb6d93edf`, `a94c24e79`, `12f23240b`, `8f7c8d562`, `bf54ec62a`, `074b59fda`, `21ec66e9e`, `f8d863209`, `5883eb60a`, `387ebfd54`).**
+- **Unknown context neutrality, rotation deferral during active dispatch, worker-owned Claude context gating for smart routing, live coordinator rotation resumption after legacy abort recovery, and stable replacement shell handoff (GH #425, #439, `0f663da94`, `8083c076b`, `9446f4b00`, `0b45b026a`, `509ca6783`, `2a6fcf30d`).**
+- **Recovery bead project scoping, direct-pane reservation replay, and changed-prompt retry recovery guidance (GH #430, #434, #435, `21a9e8acf`, `4b319babf`, `198f44807`, `2963c79c1`, `88b4f2897`).**
 
 ---
 

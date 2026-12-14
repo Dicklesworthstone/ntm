@@ -1,0 +1,208 @@
+# Vision Checklist — v1.42.0
+
+generated: 2026-12-14T19:45:49Z by scripts/reality_audit.sh (seed 4199806198)
+
+- README.md:29 TL;DR
+- README.md:31 The Problem
+- README.md:38 The Solution
+- README.md:50 Why NTM
+- README.md:61 Quick Start
+- README.md:63 Requirements
+- README.md:72 First Session
+- README.md:108 Core Workflows
+- README.md:110 1. Multi-Agent Session Orchestration
+- README.md:134 Grok Build
+- README.md:167 Oh My Pi (`omp`)
+- README.md:247 OpenCode (`oc`)
+- README.md:315 Staggered prompts (thundering-herd prevention)
+- README.md:341 Worktree isolation and reservations
+- README.md:368 2. Dispatch, Monitoring, and Recovery
+- README.md:441 3. Work Graph Triage and Assignment
+- README.md:567 4. Coordination, Reservations, and Human Oversight
+- README.md:595 Pane identity badges
+- README.md:688 5. Safety Policy and Approvals
+- README.md:732 6. Pipelines, Templates, Recipes, and Workflow Assets
+- README.md:1332 7. Durable State, Audit, and Recovery
+- README.md:1432 8. Multi-Project Swarm Execution
+- README.md:1483 Robot Mode and Local API
+- README.md:1490 Canonical Robot Surfaces
+- README.md:1529 REST, SSE, WebSocket, and OpenAPI
+- README.md:1589 Pipeline recovery
+- README.md:1633 Embedded Web Dashboard (`ntm web`)
+- README.md:1695 Command Map
+- README.md:1713 Configuration and Project Assets
+- README.md:1717 User-Level
+- README.md:1740 Project-Level
+- README.md:1770 CAAM Seat Selection (opt-in, default off)
+- README.md:1826 Rano Network Activity
+- README.md:1844 Agent Plugins
+- README.md:1862 Pi coding agent (`pi`)
+- README.md:1941 Design Principles
+- README.md:1943 No Silent Data Loss
+- README.md:1948 Graceful Degradation
+- README.md:1953 Idempotent Orchestration
+- README.md:1958 Recoverable State
+- README.md:1962 Auditable Actions
+- README.md:1966 Safe by Default
+- README.md:1971 Architecture
+- README.md:2010 Installation
+- README.md:2012 Install Script
+- README.md:2018 Homebrew
+- README.md:2024 Docker
+- README.md:2043 From Source
+- README.md:2051 Troubleshooting
+- README.md:2053 `tmux not found`
+- README.md:2061 Agent panes start empty or an agent CLI fails immediately
+- README.md:2066 `claude`, `codex`, `agy`, `grok`, or `gemini` not detected over SSH / tmux / non-login shells
+- README.md:2101 A work command has nothing useful to say
+- README.md:2106 Mail, locks, or overseer commands say the server is unavailable
+- README.md:2111 Pipeline resume or cleanup does not see the state you expect
+- README.md:2116 FAQ
+- README.md:2118 Does NTM replace tmux?
+- README.md:2122 Can I use it with one agent instead of a swarm?
+- README.md:2126 Do I need every optional integration?
+- README.md:2131 Is robot mode the preferred automation surface?
+- README.md:2136 Can multiple swarms work on the same project?
+- README.md:2140 Does NTM preserve history and state?
+- README.md:2145 Limitations
+- README.md:2153 Development
+- README.md:2169 About Contributions
+- README.md:2173 License
+- docs/ORCHESTRATION_FEATURES.md:16 Revision History
+- docs/ORCHESTRATION_FEATURES.md:28 Key Improvements in v2.0
+- docs/ORCHESTRATION_FEATURES.md:30 Activity Detection
+- docs/ORCHESTRATION_FEATURES.md:35 Health & Resilience
+- docs/ORCHESTRATION_FEATURES.md:40 Smart Routing
+- docs/ORCHESTRATION_FEATURES.md:45 Output Synthesis
+- docs/ORCHESTRATION_FEATURES.md:49 CASS Injection
+- docs/ORCHESTRATION_FEATURES.md:53 Workflow Pipelines (Major Enhancements)
+- docs/ORCHESTRATION_FEATURES.md:60 Executive Summary
+- docs/ORCHESTRATION_FEATURES.md:69 The Vision
+- docs/ORCHESTRATION_FEATURES.md:86 Feature 1: Agent Activity Detection
+- docs/ORCHESTRATION_FEATURES.md:90 Problem Statement
+- docs/ORCHESTRATION_FEATURES.md:100 Solution Overview
+- docs/ORCHESTRATION_FEATURES.md:104 Core Concepts
+- docs/ORCHESTRATION_FEATURES.md:170 API Design
+- docs/ORCHESTRATION_FEATURES.md:248 Implementation Considerations
+- docs/ORCHESTRATION_FEATURES.md:260 Why This is Foundational
+- docs/ORCHESTRATION_FEATURES.md:270 Feature 2: Agent Health & Resilience
+- docs/ORCHESTRATION_FEATURES.md:274 Problem Statement
+- docs/ORCHESTRATION_FEATURES.md:285 Solution Overview
+- docs/ORCHESTRATION_FEATURES.md:289 Health States
+- docs/ORCHESTRATION_FEATURES.md:302 Health Check Components
+- docs/ORCHESTRATION_FEATURES.md:337 Automatic Recovery
+- docs/ORCHESTRATION_FEATURES.md:368 Configuration
+- docs/ORCHESTRATION_FEATURES.md:412 Bounded Background Archives
+- docs/ORCHESTRATION_FEATURES.md:434 API Design
+- docs/ORCHESTRATION_FEATURES.md:503 Implementation Notes
+- docs/ORCHESTRATION_FEATURES.md:515 Feature 3: Smart Work Distribution
+- docs/ORCHESTRATION_FEATURES.md:519 Problem Statement
+- docs/ORCHESTRATION_FEATURES.md:526 Solution Overview
+- docs/ORCHESTRATION_FEATURES.md:530 Scoring System
+- docs/ORCHESTRATION_FEATURES.md:551 Routing Strategies
+- docs/ORCHESTRATION_FEATURES.md:581 API Design
+- docs/ORCHESTRATION_FEATURES.md:651 Integration with Health
+- docs/ORCHESTRATION_FEATURES.md:661 Feature 4: Output Synthesis
+- docs/ORCHESTRATION_FEATURES.md:665 Problem Statement
+- docs/ORCHESTRATION_FEATURES.md:672 Solution Overview
+- docs/ORCHESTRATION_FEATURES.md:676 Scope (Phase 1)
+- docs/ORCHESTRATION_FEATURES.md:684 File Conflict Detection
+- docs/ORCHESTRATION_FEATURES.md:700 API Design
+- docs/ORCHESTRATION_FEATURES.md:753 Feature 5: CASS Auto-Injection
+- docs/ORCHESTRATION_FEATURES.md:757 Problem Statement
+- docs/ORCHESTRATION_FEATURES.md:764 Solution Overview
+- docs/ORCHESTRATION_FEATURES.md:768 How It Works
+- docs/ORCHESTRATION_FEATURES.md:795 Configuration
+- docs/ORCHESTRATION_FEATURES.md:813 API Integration
+- docs/ORCHESTRATION_FEATURES.md:846 Assignment-time injection
+- docs/ORCHESTRATION_FEATURES.md:878 Feature 6: Workflow Pipelines
+- docs/ORCHESTRATION_FEATURES.md:882 Problem Statement
+- docs/ORCHESTRATION_FEATURES.md:886 Solution Overview
+- docs/ORCHESTRATION_FEATURES.md:890 Workflow Schema (v2.0)
+- docs/ORCHESTRATION_FEATURES.md:952 Parallel Steps
+- docs/ORCHESTRATION_FEATURES.md:979 Conditional Execution
+- docs/ORCHESTRATION_FEATURES.md:1000 Loop Constructs
+- docs/ORCHESTRATION_FEATURES.md:1028 Output Parsing
+- docs/ORCHESTRATION_FEATURES.md:1044 Execution Model
+- docs/ORCHESTRATION_FEATURES.md:1061 Variable Substitution
+- docs/ORCHESTRATION_FEATURES.md:1075 Error Handling
+- docs/ORCHESTRATION_FEATURES.md:1082 State Persistence
+- docs/ORCHESTRATION_FEATURES.md:1089 API Design
+- docs/ORCHESTRATION_FEATURES.md:1152 Dependency Graph
+- docs/ORCHESTRATION_FEATURES.md:1188 Feature 7: Thundering Herd Prevention
+- docs/ORCHESTRATION_FEATURES.md:1192 Problem Statement
+- docs/ORCHESTRATION_FEATURES.md:1207 Solution: Staggered Spawn
+- docs/ORCHESTRATION_FEATURES.md:1234 Why 90 Seconds Default?
+- docs/ORCHESTRATION_FEATURES.md:1244 Spawn Order Awareness
+- docs/ORCHESTRATION_FEATURES.md:1260 Alternative: Orchestrator Work Assignment
+- docs/ORCHESTRATION_FEATURES.md:1319 Historical Proposal: Soft-Claim Files
+- docs/ORCHESTRATION_FEATURES.md:1325 Coordinator Toggle Persistence
+- docs/ORCHESTRATION_FEATURES.md:1349 Session Coordinator Runtime
+- docs/ORCHESTRATION_FEATURES.md:1411 API Design
+- docs/ORCHESTRATION_FEATURES.md:1480 Session handoff recovery
+- docs/ORCHESTRATION_FEATURES.md:1517 Configuration
+- docs/ORCHESTRATION_FEATURES.md:1537 Implementation Order
+- docs/ORCHESTRATION_FEATURES.md:1552 Success Criteria
+- SKILL.md:27 Quick Start
+- SKILL.md:48 Session Orchestration
+- SKILL.md:89 Dispatch and Reusable Assets
+- SKILL.md:117 Reasoning Ensembles
+- SKILL.md:131 Work Intelligence
+- SKILL.md:151 Coordination and Recovery
+- SKILL.md:198 Safety and Approvals
+- SKILL.md:221 Canonical Robot Mode
+- SKILL.md:307 Serve API and Pipeline Surfaces
+- SKILL.md:324 Project Resolution
+- SKILL.md:337 Reference Index
+- SKILL.md:348 Related Skills
+- command_palette.md:27 Analysis & Review
+- command_palette.md:29 fresh_review | Fresh Review
+- command_palette.md:32 check_other_agents_work | Check Other Agents Work
+- command_palette.md:35 randomly_inspect_code | Randomly Inspect Code
+- command_palette.md:38 analyze_beads_and_allocate | Analyze Beads and Allocate
+- command_palette.md:41 check_orm_and_schemas | Check ORM and Schemas
+- command_palette.md:44 scrutinize_and_improve_workflow_and_ui | Scrutinize and Improve Workflow and UI
+- command_palette.md:47 apply_ubs | Apply UBS
+- command_palette.md:50 Coding & Development
+- command_palette.md:52 fix_bug | Fix Bug
+- command_palette.md:55 create_tests | Create Tests
+- command_palette.md:58 leverage_tanstack_libraries | Leverage TanStack Libraries
+- command_palette.md:61 build_ui_ux | Build UI/UX
+- command_palette.md:64 Ensemble
+- command_palette.md:66 ensemble_suggest | Ensemble Suggest Preset
+- command_palette.md:69 ensemble_list | Ensemble Presets (Core)
+- command_palette.md:72 ensemble_run | Ensemble Run (Pick Preset + Prompt)
+- command_palette.md:77 ensemble_status | Ensemble Status
+- command_palette.md:80 ensemble_synthesize | Ensemble Synthesize
+- command_palette.md:83 ensemble_modes_core | Ensemble Modes (Core)
+- command_palette.md:86 ensemble_modes_advanced | Ensemble Modes (Advanced)
+- command_palette.md:89 Documentation
+- command_palette.md:91 complete_docusaurus_site | Complete Docusaurus Site
+- command_palette.md:94 improve_readme | Improve README
+- command_palette.md:97 revise_readme | Revise README
+- command_palette.md:100 add_missing_features_to_readme | Add Missing Features to README
+- command_palette.md:103 Planning & Workflow
+- command_palette.md:105 combine_plans_into_hybrid | Combine Plans Into Hybrid
+- command_palette.md:108 improve_beads | Improve Beads
+- command_palette.md:111 turn_plan_into_beads | Turn Plan Into Beads
+- command_palette.md:114 use_bv | Use BV
+- command_palette.md:117 next_bead | Next Bead
+- command_palette.md:120 work_on_your_beads | Work on Your Beads
+- command_palette.md:123 do_all_of_it | Do All Of It
+- command_palette.md:126 Git & Operations
+- command_palette.md:128 git_commit | Git Commit
+- command_palette.md:131 do_gh_flow | Commit, Preflight & DSR Release
+- command_palette.md:134 Swarm Triage & Diagnostics
+- command_palette.md:136 attention_triage | Attention Triage
+- command_palette.md:139 backpressure_heatmap | Swarm Backpressure & Heatmap
+- command_palette.md:142 Agent Coordination
+- command_palette.md:144 default_new_agent | Default New Agent
+- command_palette.md:147 check_and_respond_to_mail | Check and Respond to Mail
+- command_palette.md:150 introduce_to_fellow_agents | Introduce to Fellow Agents
+- command_palette.md:153 check_project_inbox | Check Project Inbox
+- command_palette.md:157 start_out_with_agent_mail | Start Out With Agent Mail
+- command_palette.md:159 Investigation
+- command_palette.md:161 read_agents_and_investigate | Read Agents and Investigate
+- command_palette.md:164 reread_agents_md | Reread AGENTS.md
+- command_palette.md:167 Quick Commands
+- command_palette.md:169 ultrathink | Ultrathink

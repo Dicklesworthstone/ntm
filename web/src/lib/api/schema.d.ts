@@ -5447,6 +5447,7 @@ export interface components {
             transcript_updated_at?: string;
             usage_level: string;
             usage_percent: number;
+            window_estimated?: boolean;
             with_overhead: number;
         };
         AgentCountsResponse: {
@@ -7399,6 +7400,7 @@ export interface components {
         };
         ContextSummary: {
             avg_usage: number;
+            estimated_window_count?: number;
             high_usage_count: number;
             total_agents: number;
         };
@@ -11870,6 +11872,7 @@ export interface components {
         RouteCandidate: {
             affinity_match?: number;
             agent_type: string;
+            context_imputed?: boolean;
             context_usage: number;
             pane_id: string;
             pane_index: number;
@@ -11904,6 +11907,7 @@ export interface components {
         };
         RouteRecommendation: {
             agent_type: string;
+            context_imputed?: boolean;
             context_usage: number;
             pane_id: string;
             pane_index: number;
