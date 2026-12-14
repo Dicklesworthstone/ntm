@@ -101,7 +101,7 @@ type dialogSignature struct {
 }
 
 var dialogSignatures = []dialogSignature{
-	// Claude and Antigravity folder trust gates, numbered or cursor-driven.
+	// Claude, Codex, and Antigravity folder trust gates, numbered or cursor-driven.
 	{class: DialogTrustPrompt, agent: "*", patterns: []string{"trust"}},
 	// Grok's workspace gate does not contain the word "trust" (GH#325).
 	{class: DialogTrustPrompt, agent: "grok", patterns: []string{"may run or modify contents", "security risks"}},
@@ -128,6 +128,9 @@ func acceptSideLabel(label string) bool {
 // declineSideLabel reports whether an option label declines/cancels.
 func declineSideLabel(label string) bool {
 	l := strings.ToLower(strings.TrimSpace(label))
+	if l == "back to agent command center" {
+		return true
+	}
 	for _, prefix := range []string{"no", "don't", "dont", "cancel", "decline", "stop", "exit", "skip"} {
 		if strings.HasPrefix(l, prefix) {
 			return true
@@ -137,7 +140,11 @@ func declineSideLabel(label string) bool {
 }
 
 var (
-	dialogOptionPattern = regexp.MustCompile(`^\s*([❯>]\s*)?(\d+)\.\s+(.+?)\s*$`)
+	dialogOptionPattern = regexp.MustCompile(`^\s*([❯>›]\s*)?(\d+)\.\s+(.+?)\s*$`)
+	// Provider chrome observed in GH#437. Match complete rows so ordinary
+	// response text cannot keep an old menu actionable.
+	codexDialogFooterPattern       = regexp.MustCompile(`^enter\s+continue\s*·\s*esc\s+back\s*·\s*⌃c\s+quit$`)
+	antigravityDialogStatusPattern = regexp.MustCompile(`^auto\s*·\s*gemini\s+[\p{L}\p{N}][\p{L}\p{N} ._-]*\s*·\s*(?:minimal|low|medium|high|xhigh)$`)
 	// A hotkey must be a separate column, not the last letter of a label.
 	dialogHotkeyPattern = regexp.MustCompile(`^(.+?\S)[\t ]{2,}([a-zA-Z])\s*$`)
 	dialogPlainLabel    = regexp.MustCompile(`(?i)^(yes\b|no\b|allow\b|proceed\b|accept\b|trust\b|continue\b|confirm\b|run\b|don't\b|dont\b|cancel\b|decline\b|stop\b|exit\b|skip\b|wait for\b|use extra\b|upgrade\b)`)
@@ -147,10 +154,11 @@ var (
 // a live footer (or a displayed hotkey pair) for unnumbered menus prevents
 // arbitrary yes/no prose, quoted dialogs, and old menus above a live composer
 // from being treated as actionable. A numbered block must still run 1..n.
-func extractDialogOptions(capture string) ([]DialogOption, string) {
+func extractDialogOptions(capture, agentType string) ([]DialogOption, string) {
 	lines := strings.Split(strings.TrimRight(capture, "\r\n \t"), "\n")
 	var options, candidate []DialogOption
 	mode, candidateMode := "", ""
+	needsFooter, candidateNeedsFooter := false, false
 	end := -1
 	for i, line := range lines {
 		text := strings.TrimSpace(line)
@@ -159,13 +167,15 @@ func extractDialogOptions(capture string) ([]DialogOption, string) {
 		}
 		var option DialogOption
 		kind := ""
+		codexMarker := false
 		if match := dialogOptionPattern.FindStringSubmatch(line); match != nil {
 			fmt.Sscanf(match[2], "%d", &option.Number)
 			option.Label = strings.TrimSpace(match[3])
 			option.Selected = strings.TrimSpace(match[1]) != ""
+			codexMarker = strings.TrimSpace(match[1]) == "›"
 			kind = "numbered"
 		} else {
-			for _, marker := range []string{"❯", ">"} {
+			for _, marker := range []string{"❯", ">", "›"} {
 				if strings.HasPrefix(text, marker+" ") || strings.HasPrefix(text, marker+"\t") {
 					option.Selected = true
 					text = strings.TrimSpace(strings.TrimPrefix(text, marker))
@@ -186,17 +196,21 @@ func extractDialogOptions(capture string) ([]DialogOption, string) {
 		if kind == "" {
 			candidate = nil
 			candidateMode = ""
+			candidateNeedsFooter = false
 			continue
 		}
 		if candidateMode != kind || (kind == "numbered" && option.Number == 1) {
 			candidate = nil
+			candidateNeedsFooter = false
 		}
 		candidateMode = kind
 		if kind != "numbered" {
 			option.Number = len(candidate) + 1
 		}
 		candidate = append(candidate, option)
+		candidateNeedsFooter = candidateNeedsFooter || codexMarker
 		options, mode, end = candidate, kind, i
+		needsFooter = candidateNeedsFooter
 	}
 	if len(options) == 0 || len(options) > 9 {
 		return nil, ""
@@ -208,21 +222,44 @@ func extractDialogOptions(capture string) ([]DialogOption, string) {
 	}
 	// Only known dialog chrome may follow a menu. In particular, a new
 	// composer, agent response, or closing Markdown fence invalidates it.
-	footer := false
+	footer, navigationFooter, terminalChromeSeen := false, false, false
+	provider := agentpkg.AgentType(agentType).Canonical()
 	for _, line := range lines[end+1:] {
 		text := strings.ToLower(strings.TrimSpace(line))
 		if text == "" {
 			continue
 		}
+		if terminalChromeSeen {
+			return nil, ""
+		}
+		navigation := strings.Contains(text, "↑/↓") && strings.Contains(text, "navigate")
 		if (strings.Contains(text, "enter") && strings.Contains(text, "confirm")) ||
 			(strings.Contains(text, "esc") && strings.Contains(text, "cancel")) ||
-			(strings.Contains(text, "↑/↓") && strings.Contains(text, "navigate")) {
+			navigation {
 			footer = true
+			navigationFooter = navigationFooter || navigation
+			continue
+		}
+		if provider == agentpkg.AgentTypeCodex && codexDialogFooterPattern.MatchString(text) {
+			footer, terminalChromeSeen = true, true
+			continue
+		}
+		// Antigravity places its model/effort row below the trust menu's
+		// navigation hints. It is optional, unique, and the final visible row;
+		// it cannot substitute for the hints or validate another provider.
+		if provider == agentpkg.AgentTypeAntigravity && mode == "cursor" && navigationFooter &&
+			antigravityDialogStatusPattern.MatchString(text) {
+			terminalChromeSeen = true
 			continue
 		}
 		return nil, ""
 	}
 	if mode == "numbered" {
+		// Codex also uses › for its ordinary composer. A numbered draft
+		// under that marker is not a menu without live dialog key hints.
+		if needsFooter && !footer {
+			return nil, ""
+		}
 		return options, mode
 	}
 	if len(options) < 2 || (mode == "cursor" && !footer) {
@@ -323,7 +360,7 @@ func classifyDialog(capture string, agentType string, paneWidth ...int) DialogSt
 			return DialogState{Class: DialogUsageOverlay, Evidence: strings.TrimSpace(strings.SplitN(panel, "\n", 2)[0])}
 		}
 		if frame := agentpkg.ClaudeLSPRecommendation(capture, width); frame != "" {
-			options, inputMode := extractDialogOptions(frame)
+			options, inputMode := extractDialogOptions(frame, agentType)
 			return DialogState{
 				Class: DialogLSPRecommendation, Options: options, InputMode: inputMode,
 				Evidence: strings.SplitN(frame, "\n", 2)[0],
@@ -332,7 +369,7 @@ func classifyDialog(capture string, agentType string, paneWidth ...int) DialogSt
 	}
 
 	lower := strings.ToLower(capture)
-	options, inputMode := extractDialogOptions(capture)
+	options, inputMode := extractDialogOptions(capture, agentType)
 
 	// codex paste limbo: staged "[Pasted text ...]" sitting in the live
 	// composer with no working footer — Enter was consumed by the paste.
