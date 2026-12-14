@@ -775,6 +775,7 @@ func linuxProcessStartTicks(pid int) (string, bool) {
 // record: an argv selector can outlive /clear, and an open file may belong to a
 // transcript the agent is merely inspecting. Unlike Discoverer.DiscoverContext
 // this never falls back to a workspace or open-file heuristic for Claude.
+// Multiple Claude roots and ambiguous interpreter invocations are unbound.
 func DiscoverProcessSession(ctx context.Context, agentType string, panePID int) *Info {
 	provider := ResumeProvider(agentType)
 	if ctx == nil || ctx.Err() != nil || provider == "" || panePID <= 0 {
@@ -801,8 +802,87 @@ func discoverProcessSession(ctx context.Context, agentType, provider, home strin
 	return discoverProcessSessionWithPolicy(ctx, agentType, provider, home, panePID, false)
 }
 
-// Session capture retains its best-effort process heuristics. Automatic
-// transcript consumers use the stricter Claude record requirement instead.
+// claudeProcessCommand recognizes an actual Claude entry point, not a shell,
+// editor or tool whose arguments merely mention Claude. The second result is
+// false when an interpreter invocation is ambiguous: traversing that process
+// could mistake a main Claude agent's child for the pane's agent.
+func claudeProcessCommand(argv []string) (claude, understood bool) {
+	if len(argv) == 0 {
+		return false, false
+	}
+	command := strings.TrimSpace(argv[0])
+	binary := filepath.Base(command)
+	switch binary {
+	case "claude", "claude-code":
+		return true, true
+	case "node", "nodejs", "bun":
+	default:
+		return strings.HasSuffix(filepath.ToSlash(filepath.Dir(command)), "/claude/versions"), true
+	}
+	// Only skip explicit, non-executing runtime options. Evaluation, preload,
+	// loader and unknown modes can run Claude without naming its entry script,
+	// so they must stop strict traversal instead of exposing a child session.
+	bunRun := false
+	for i := 1; i < len(argv); i++ {
+		arg := strings.TrimSpace(argv[i])
+		if arg == "--" {
+			i++
+			if i >= len(argv) {
+				return false, false
+			}
+			arg = strings.TrimSpace(argv[i])
+		} else if strings.HasPrefix(arg, "-") {
+			option, value, hasValue := strings.Cut(arg, "=")
+			switch option {
+			case "--no-warnings", "--enable-source-maps", "--trace-warnings", "--no-deprecation":
+				if hasValue {
+					return false, false
+				}
+				continue
+			case "--smol":
+				if binary != "bun" || hasValue {
+					return false, false
+				}
+				continue
+			case "--max-old-space-size", "--max-semi-space-size", "--stack-size":
+				if binary == "bun" {
+					return false, false
+				}
+			case "--cwd":
+				if binary != "bun" {
+					return false, false
+				}
+			default:
+				return false, false
+			}
+			if !hasValue {
+				i++
+				if i >= len(argv) {
+					return false, false
+				}
+				value = strings.TrimSpace(argv[i])
+			}
+			if value == "" || strings.HasPrefix(value, "-") {
+				return false, false
+			}
+			continue
+		} else if binary == "bun" && arg == "run" && !bunRun {
+			bunRun = true
+			continue
+		}
+		// npm's executable symlink may remain in argv after its shebang
+		// launches Node. Only this script position can identify Claude;
+		// unfamiliar scripts and their arguments cannot prove a safe wrapper.
+		matches := filepath.Base(arg) == "claude" || filepath.Base(arg) == "claude-code" ||
+			strings.HasSuffix(filepath.ToSlash(arg), "/@anthropic-ai/claude-code/cli.js")
+		return matches, matches
+	}
+	return false, false
+}
+
+// Capture/restore may retain best-effort process discovery; automatic usage
+// consumers require authoritative Claude session metadata. Both use the same
+// bounded traversal, with stricter evidence and ambiguity handling here.
 func discoverProcessSessionWithPolicy(ctx context.Context, agentType, provider, home string, panePID int, requireClaudeRecord bool) *Info {
 	if ctx == nil || ctx.Err() != nil || (runtime.GOOS != "linux" && runtime.GOOS != "darwin") || panePID <= 0 {
 		return nil
@@ -814,6 +894,8 @@ func discoverProcessSessionWithPolicy(ctx context.Context, agentType, provider, 
 	}
 	queue := []processNode{{pid: panePID}}
 	seen := map[int]bool{panePID: true}
+	var claudeBinding *Info
+	var claudePID int
 	for len(queue) > 0 {
 		if ctx.Err() != nil {
 			return nil
@@ -821,33 +903,81 @@ func discoverProcessSessionWithPolicy(ctx context.Context, agentType, provider, 
 		node := queue[0]
 		queue = queue[1:]
 		argv := processutil.GetCmdlineContext(ctx, node.pid)
-		if provider == "pi" && argvMatchesProvider(provider, argv) {
-			return discoverPiProcess(ctx, agentType, home, node.pid, argv)
-		}
-		// Claude Code's own session record names the session the process is
-		// writing now, which outlives a --resume argument after /clear.
-		if provider == "claude" && argvMatchesProvider(provider, argv) {
-			if info := claudeProcessSession(agentType, home, node.pid); info != nil {
-				return info
+		if requireClaudeRecord {
+			if len(argv) == 0 {
+				return nil // An unreadable/exited branch cannot prove uniqueness.
 			}
-		}
-		if !requireClaudeRecord {
+			isClaude, understood := claudeProcessCommand(argv)
+			if !understood {
+				return nil // An unknown interpreter may itself be the main agent.
+			}
+			if isClaude {
+				if claudeBinding != nil {
+					return nil // More than one main Claude process under this pane.
+				}
+				claudeBinding = claudeProcessSession(agentType, home, node.pid)
+				if claudeBinding == nil {
+					return nil // Never substitute a descendant or an open foreign file.
+				}
+				claudePID = node.pid
+				// Tool-launched Claude children are not the pane's conversation.
+				// Continue inspecting siblings, without entering this subtree.
+				continue
+			}
+		} else {
+			if provider == "pi" && argvMatchesProvider(provider, argv) {
+				return discoverPiProcess(ctx, agentType, home, node.pid, argv)
+			}
+			// Native metadata follows /clear, unlike an old --resume argument.
+			if provider == "claude" && argvMatchesProvider(provider, argv) {
+				if info := claudeProcessSession(agentType, home, node.pid); info != nil {
+					return info
+				}
+			}
 			if info := processNodeSession(agentType, provider, argv, func() []string {
 				return openSessionFiles(ctx, node.pid, provider)
 			}); info != nil {
 				return info
 			}
 		}
+		if !requireClaudeRecord && node.depth >= processTreeMaxDepth {
+			continue
+		}
+		limit := processTreeFanout
+		if requireClaudeRecord {
+			limit++ // Observe truncation instead of accepting a partial tree.
+		}
+		children := processutil.GetChildPIDsContext(ctx, node.pid, limit)
+		if requireClaudeRecord && (len(children) > processTreeFanout ||
+			(node.depth >= processTreeMaxDepth && len(children) > 0)) {
+			return nil
+		}
 		if node.depth >= processTreeMaxDepth {
 			continue
 		}
-		for _, child := range processutil.GetChildPIDsContext(ctx, node.pid, processTreeFanout) {
+		for _, child := range children {
 			if child <= 0 || seen[child] || len(seen) >= processTreeMaxNodes {
+				if requireClaudeRecord {
+					return nil
+				}
 				continue
 			}
 			seen[child] = true
 			queue = append(queue, processNode{pid: child, depth: node.depth + 1})
 		}
+	}
+	if claudeBinding != nil {
+		// Reject /clear, exit or exec while sibling roots were being checked.
+		current := claudeProcessSession(agentType, home, claudePID)
+		if current == nil || current.SessionID != claudeBinding.SessionID ||
+			current.SourcePath != claudeBinding.SourcePath {
+			return nil
+		}
+		isClaude, _ := claudeProcessCommand(processutil.GetCmdlineContext(ctx, claudePID))
+		if !isClaude || ctx.Err() != nil {
+			return nil
+		}
+		return current
 	}
 	return nil
 }

@@ -1747,6 +1747,60 @@ func TestDiscoverProcessSessionClaudeRejectsMetadataFailureDespiteReadableTransc
 	}
 }
 
+func writeClaudeBindingTranscript(t *testing.T, home, cwd, id string) string {
+	t.Helper()
+	dir := filepath.Join(home, ".claude", "projects", encodeClaudeProjectDir(cwd))
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, id+".jsonl")
+	if err := os.WriteFile(path, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestClaudeProcessCommandRecognizesLaunchers(t *testing.T) {
+	t.Parallel()
+	const cli = "/usr/local/lib/node_modules/@anthropic-ai/claude-code/cli.js"
+	for _, tc := range []struct {
+		name           string
+		argv           []string
+		wantClaude     bool
+		wantUnderstood bool
+	}{
+		{"native", []string{"/usr/local/bin/claude"}, true, true},
+		{"native version", []string{"/home/user/.local/share/claude/versions/2.1.346"}, true, true},
+		{"node package", []string{"node", cli}, true, true},
+		{"node executable symlink", []string{"node", "/usr/local/bin/claude"}, true, true},
+		{"node flags", []string{"node", "--no-warnings", "--max-old-space-size=4096", cli}, true, true},
+		{"node separate flag value", []string{"nodejs", "--max-old-space-size", "4096", cli}, true, true},
+		{"node separator", []string{"node", "--", cli}, true, true},
+		{"bun executable symlink", []string{"bun", "/usr/local/bin/claude-code"}, true, true},
+		{"bun flags", []string{"bun", "--smol", "--cwd", "/work", cli}, true, true},
+		{"bun run", []string{"bun", "run", "--smol", cli}, true, true},
+		{"unknown node option", []string{"node", "--unfamiliar-option", cli}, false, false},
+		{"unknown bun option", []string{"bun", "--unfamiliar-option", cli}, false, false},
+		{"evaluation mode", []string{"node", "-e", "require(" + strconv.Quote(cli) + ")"}, false, false},
+		{"preload mode", []string{"node", "--require", cli, "/tools/inspect.js"}, false, false},
+		{"missing option value", []string{"node", "--max-old-space-size"}, false, false},
+		{"empty option value", []string{"node", "--max-old-space-size=", cli}, false, false},
+		{"option instead of value", []string{"node", "--max-old-space-size", "--no-warnings", cli}, false, false},
+		{"shell wrapper", []string{"sh", "-c", "exec claude --resume worker-session"}, false, true},
+		{"unrelated node tool", []string{"node", "/tools/inspect.js", "/logs/claude.jsonl"}, false, false},
+		{"other script mentions cli", []string{"node", "/tools/inspect.js", cli}, false, false},
+		{"unrelated executable path", []string{"/tmp/claude-fixture/pane-shell"}, false, true},
+		{"missing script", []string{"node"}, false, false},
+		{"missing argv", nil, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if gotClaude, gotUnderstood := claudeProcessCommand(tc.argv); gotClaude != tc.wantClaude || gotUnderstood != tc.wantUnderstood {
+				t.Fatalf("claudeProcessCommand(%q) = (%v, %v), want (%v, %v)", tc.argv, gotClaude, gotUnderstood, tc.wantClaude, tc.wantUnderstood)
+			}
+		})
+	}
+}
+
 func TestDiscoverProcessSessionClaudeProofCannotBeRestoredOrRebound(t *testing.T) {
 	pid := startFakeClaude(t)
 	home, cwd := t.TempDir(), "/data/projects/demo"
@@ -1793,6 +1847,236 @@ func TestDiscoverProcessSessionClaudeProofCannotBeRestoredOrRebound(t *testing.T
 	replaced := DiscoverProcessSession(t.Context(), "cc", pid)
 	if !SameProcessSession(replaced, replaced) || SameProcessSession(before, replaced) || SameProcessSession(before, before) {
 		t.Fatal("replacement transcript inode retained the original proof")
+	}
+}
+
+// The foreign file is genuinely open in the live Claude-shaped process. This
+// exercises the old fd fallback instead of mocking an already-proven binding.
+func TestDiscoverProcessSessionClaudeRequiresOwnRecord(t *testing.T) {
+	home, cwd := t.TempDir(), t.TempDir()
+	t.Setenv("HOME", home)
+	const mine = "11111111-1111-4111-8111-111111111111"
+	const foreign = "22222222-2222-4222-8222-222222222222"
+	const cleared = "33333333-3333-4333-8333-333333333333"
+	minePath := writeClaudeBindingTranscript(t, home, cwd, mine)
+	foreignPath := writeClaudeBindingTranscript(t, home, cwd, foreign)
+	file, err := os.Open(foreignPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	pid := startFakeClaude(t, file)
+	start := recordedClaudeProcStart(t, pid)
+
+	// Best-effort save/restore discovery still has access to its old fallback.
+	if info := discoverProcessSession(t.Context(), "cc", "claude", home, pid); info == nil || info.SourcePath != foreignPath {
+		t.Fatalf("fixture did not expose the foreign open transcript: %+v", info)
+	}
+	if info := DiscoverProcessSession(t.Context(), "cc", pid); info != nil {
+		t.Fatalf("missing own record borrowed a foreign transcript: %+v", info)
+	}
+	writeClaudeSessionRecord(t, home, pid, mine, cwd, start+"0")
+	if info := DiscoverProcessSession(t.Context(), "cc", pid); info != nil {
+		t.Fatalf("stale own record borrowed a foreign transcript: %+v", info)
+	}
+	writeClaudeSessionRecord(t, home, pid, mine, cwd, start)
+	if info := DiscoverProcessSession(t.Context(), "cc", pid); info == nil || info.SessionID != mine || info.SourcePath != minePath || info.Source != DiscoverySourceProcessTree || !SameProcessSession(info, info) {
+		t.Fatalf("valid own record = %+v, want %s", info, minePath)
+	}
+
+	// /clear changes the native session while keeping the same live PID.
+	clearedPath := writeClaudeBindingTranscript(t, home, cwd, cleared)
+	writeClaudeSessionRecord(t, home, pid, cleared, cwd, start)
+	if info := DiscoverProcessSession(t.Context(), "cc", pid); info == nil || info.SessionID != cleared || info.SourcePath != clearedPath || !SameProcessSession(info, info) {
+		t.Fatalf("changed own session = %+v, want %s", info, clearedPath)
+	}
+}
+
+// startClaudeProcessTree runs a real shell parent and Claude-named sleep
+// children. parentArgv gives the parent's command name and optional interpreter
+// flags; the shell can model `node -- <claude cli.js>` without requiring Node.
+func startClaudeProcessTree(t *testing.T, parentArgv []string, count int) (int, []int) {
+	t.Helper()
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("Claude process records are supported on Linux and macOS")
+	}
+	shell, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh unavailable")
+	}
+	sleep, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Skip("sleep unavailable")
+	}
+	parentPath := filepath.Join(t.TempDir(), parentArgv[0])
+	childPath := filepath.Join(t.TempDir(), "claude")
+	if err := os.Symlink(shell, parentPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(sleep, childPath); err != nil {
+		t.Fatal(err)
+	}
+	readyPath := filepath.Join(t.TempDir(), "children")
+	ready, err := os.Create(readyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ready.Close()
+	const script = `for command in "$@"; do
+  "$command" 60 &
+  printf '%s\n' "$!"
+done
+wait`
+	args := []string{"-c", script, "ntm-process-fixture"}
+	if len(parentArgv) > 1 {
+		cli := filepath.Join(t.TempDir(), "@anthropic-ai", "claude-code", "cli.js")
+		if err := os.MkdirAll(filepath.Dir(cli), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(cli, []byte(script), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		args = append(append([]string(nil), parentArgv[1:]...), cli)
+	}
+	for range count {
+		args = append(args, childPath)
+	}
+	cmd := exec.Command(parentPath, args...)
+	cmd.Stdout = ready
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		for _, pid := range processutil.GetChildPIDs(cmd.Process.Pid, count+1) {
+			if process, err := os.FindProcess(pid); err == nil {
+				_ = process.Kill()
+			}
+		}
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		data, _ := os.ReadFile(readyPath)
+		fields := strings.Fields(string(data))
+		if len(data) > 0 && data[len(data)-1] == '\n' && len(fields) == count {
+			pids := make([]int, 0, count)
+			for _, value := range fields {
+				pid, err := strconv.Atoi(value)
+				if err != nil || pid <= 0 {
+					t.Fatalf("invalid child PID %q", value)
+				}
+				for {
+					argv := processutil.GetCmdlineContext(t.Context(), pid)
+					if len(argv) > 0 && filepath.Base(argv[0]) == "claude" {
+						break
+					}
+					if time.Now().After(deadline) {
+						t.Fatalf("child %d did not exec its Claude fixture", pid)
+					}
+					time.Sleep(time.Millisecond)
+				}
+				pids = append(pids, pid)
+			}
+			return cmd.Process.Pid, pids
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("process tree did not report %d children: %q", count, data)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestDiscoverProcessSessionClaudeDoesNotBorrowChild(t *testing.T) {
+	home, cwd := t.TempDir(), t.TempDir()
+	t.Setenv("HOME", home)
+	parent, children := startClaudeProcessTree(t, []string{"claude"}, 1)
+	const parentID = "11111111-1111-4111-8111-111111111111"
+	const childID = "22222222-2222-4222-8222-222222222222"
+	parentPath := writeClaudeBindingTranscript(t, home, cwd, parentID)
+	writeClaudeBindingTranscript(t, home, cwd, childID)
+	writeClaudeSessionRecord(t, home, children[0], childID, cwd, recordedClaudeProcStart(t, children[0]))
+	if info := DiscoverProcessSession(t.Context(), "cc", parent); info != nil {
+		t.Fatalf("unbound main process borrowed its child's session: %+v", info)
+	}
+	start := recordedClaudeProcStart(t, parent)
+	writeClaudeSessionRecord(t, home, parent, parentID, cwd, start+"0")
+	if info := DiscoverProcessSession(t.Context(), "cc", parent); info != nil {
+		t.Fatalf("stale main record borrowed its child's session: %+v", info)
+	}
+	writeClaudeSessionRecord(t, home, parent, parentID, cwd, start)
+	if info := DiscoverProcessSession(t.Context(), "cc", parent); info == nil || info.SessionID != parentID || info.SourcePath != parentPath || !SameProcessSession(info, info) {
+		t.Fatalf("main process binding = %+v, want %s", info, parentPath)
+	}
+}
+
+func TestDiscoverProcessSessionClaudeInterpreterDoesNotBorrowChild(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		argv       []string
+		wantParent bool
+	}{
+		{"node separator", []string{"node", "--"}, true},
+		{"bun separator", []string{"bun", "--"}, true},
+		// -f is accepted by the shell fixture but is an unknown runtime
+		// option to this reader. It must never expose the child as a root.
+		{"unknown node option", []string{"node", "-f"}, false},
+		{"unknown bun option", []string{"bun", "-f"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home, cwd := t.TempDir(), t.TempDir()
+			t.Setenv("HOME", home)
+			parent, children := startClaudeProcessTree(t, tc.argv, 1)
+			const parentID = "11111111-1111-4111-8111-111111111111"
+			const childID = "22222222-2222-4222-8222-222222222222"
+			parentPath := writeClaudeBindingTranscript(t, home, cwd, parentID)
+			writeClaudeBindingTranscript(t, home, cwd, childID)
+			writeClaudeSessionRecord(t, home, children[0], childID, cwd, recordedClaudeProcStart(t, children[0]))
+			if info := DiscoverProcessSession(t.Context(), "cc", parent); info != nil {
+				t.Fatalf("unbound interpreter borrowed its child's session: %+v", info)
+			}
+			start := recordedClaudeProcStart(t, parent)
+			writeClaudeSessionRecord(t, home, parent, parentID, cwd, start+"0")
+			if info := DiscoverProcessSession(t.Context(), "cc", parent); info != nil {
+				t.Fatalf("stale interpreter record borrowed its child's session: %+v", info)
+			}
+			writeClaudeSessionRecord(t, home, parent, parentID, cwd, start)
+			info := DiscoverProcessSession(t.Context(), "cc", parent)
+			if tc.wantParent {
+				if info == nil || info.SessionID != parentID || info.SourcePath != parentPath || !SameProcessSession(info, info) {
+					t.Fatalf("interpreter binding = %+v, want parent %s", info, parentPath)
+				}
+			} else if info != nil {
+				t.Fatalf("unknown interpreter invocation authorized a session: %+v", info)
+			}
+		})
+	}
+}
+
+func TestDiscoverProcessSessionClaudeRequiresOneRoot(t *testing.T) {
+	for _, count := range []int{1, 2} {
+		t.Run(strconv.Itoa(count), func(t *testing.T) {
+			home, cwd := t.TempDir(), t.TempDir()
+			t.Setenv("HOME", home)
+			parent, children := startClaudeProcessTree(t, []string{"pane-shell"}, count)
+			var expected string
+			for i, pid := range children {
+				id := "worker-session-" + strconv.Itoa(i)
+				path := writeClaudeBindingTranscript(t, home, cwd, id)
+				writeClaudeSessionRecord(t, home, pid, id, cwd, recordedClaudeProcStart(t, pid))
+				if i == 0 {
+					expected = path
+				}
+			}
+			info := DiscoverProcessSession(t.Context(), "cc", parent)
+			if count == 1 {
+				if info == nil || info.SourcePath != expected || !SameProcessSession(info, info) {
+					t.Fatalf("one root binding = %+v, want %s", info, expected)
+				}
+			} else if info != nil {
+				t.Fatalf("multiple Claude roots were arbitrarily attributed: %+v", info)
+			}
+		})
 	}
 }
 
