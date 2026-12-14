@@ -89,7 +89,7 @@ func getContextUsageByPane(session string) map[string]float64 {
 
 	usage := make(map[string]float64, len(output.Agents))
 	for _, agent := range output.Agents {
-		if agent.PaneID != "" {
+		if agent.PaneID != "" && !agent.WindowEstimated {
 			usage[agent.PaneID] = agent.UsagePercent
 		}
 	}

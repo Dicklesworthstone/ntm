@@ -631,6 +631,7 @@ type AgentContextInfo struct {
 	EstimatedTokens int     `json:"estimated_tokens"`
 	WithOverhead    int     `json:"with_overhead"`
 	ContextLimit    int     `json:"context_limit"`
+	WindowEstimated bool    `json:"window_estimated,omitempty"`
 	UsagePercent    float64 `json:"usage_percent"`
 	UsageLevel      string  `json:"usage_level"`
 	Confidence      string  `json:"confidence"`
@@ -650,9 +651,10 @@ type AgentContextInfo struct {
 
 // ContextSummary aggregates context usage across all agents
 type ContextSummary struct {
-	TotalAgents    int     `json:"total_agents"`
-	HighUsageCount int     `json:"high_usage_count"`
-	AvgUsage       float64 `json:"avg_usage"`
+	TotalAgents          int     `json:"total_agents"`
+	HighUsageCount       int     `json:"high_usage_count"`
+	EstimatedWindowCount int     `json:"estimated_window_count,omitempty"`
+	AvgUsage             float64 `json:"avg_usage"`
 }
 
 // ContextAgentHints provides agent guidance for context output
@@ -859,7 +861,7 @@ func paneContextUsagePercents(_ string, panes []tmux.Pane) map[string]float64 {
 	usage := make(map[string]float64, len(transcripts))
 	for _, pane := range panes {
 		tu, ok := transcripts[pane.ID]
-		if !ok {
+		if !ok || tu.WindowEstimated {
 			continue
 		}
 		if pct, limit, _ := transcriptUsagePercent(tu, detectModel(paneAgentType(pane), pane.Title)); limit > 0 {
@@ -924,7 +926,7 @@ func GetContext(session string, lines int) (*ContextOutput, error) {
 		Agents:        make([]AgentContextInfo, 0, len(panes)),
 	}
 
-	var lowUsage, highUsage []string
+	var lowUsage, highUsage, estimatedWindows []string
 	var totalUsage float64
 
 	// Topology-aware key (#172): emit a round-trippable "window.pane" address on
@@ -1020,6 +1022,7 @@ func GetContext(session string, lines int) (*ContextOutput, error) {
 			agentInfo.Confidence = "high"
 		} else if usage, ok := paneTranscripts[pane.ID]; ok {
 			agentInfo.Source = "transcript"
+			agentInfo.WindowEstimated = usage.WindowEstimated
 			agentInfo.TranscriptTokens = usage.Tokens
 			agentInfo.TranscriptModel = usage.Model
 			agentInfo.TranscriptPath = usage.Path
@@ -1033,17 +1036,19 @@ func GetContext(session string, lines int) (*ContextOutput, error) {
 			agentInfo.Confidence = ntmctx.TranscriptConfidence(usage.UpdatedAt, time.Now())
 			if limit > 0 {
 				agentInfo.UsagePercent = pct
-				if capped {
-					// The limit, not the tokens, is suspect: say so.
-					agentInfo.Confidence = "low"
-				}
+			}
+			if capped || usage.WindowEstimated {
+				// A fresh count cannot establish a provisional denominator.
+				agentInfo.Confidence = "low"
 			}
 		}
 
 		agentInfo.UsageLevel = getUsageLevel(agentInfo.UsagePercent)
 
 		// Align thresholds with getUsageLevel: <40% is Low, >=70% is High/Critical
-		if agentInfo.UsagePercent < 40 {
+		if agentInfo.WindowEstimated {
+			estimatedWindows = append(estimatedWindows, paneKey)
+		} else if agentInfo.UsagePercent < 40 {
 			lowUsage = append(lowUsage, paneKey)
 		} else if agentInfo.UsagePercent >= 70 {
 			highUsage = append(highUsage, paneKey)
@@ -1055,6 +1060,7 @@ func GetContext(session string, lines int) (*ContextOutput, error) {
 
 	output.Summary.TotalAgents = len(output.Agents)
 	output.Summary.HighUsageCount = len(highUsage)
+	output.Summary.EstimatedWindowCount = len(estimatedWindows)
 	if len(output.Agents) > 0 {
 		output.Summary.AvgUsage = totalUsage / float64(len(output.Agents))
 	}
@@ -1074,6 +1080,16 @@ func GetContext(session string, lines int) (*ContextOutput, error) {
 	}
 
 	output.AgentHints = generateContextHints(lowUsage, highUsage, len(highUsage), len(output.Agents))
+	if len(estimatedWindows) > 0 {
+		// Avoid fleet-wide claims such as "all agents healthy" while a
+		// pane's available context is unknown.
+		if len(highUsage) == 0 {
+			output.AgentHints.Suggestions = nil
+		}
+		output.AgentHints.Suggestions = append(output.AgentHints.Suggestions, fmt.Sprintf(
+			"Pane(s) %s have measured token counts but estimated windows. Set models.context_limits for their models to enable capacity decisions.",
+			strings.Join(estimatedWindows, ", ")))
+	}
 
 	return output, nil
 }

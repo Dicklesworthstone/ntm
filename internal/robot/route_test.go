@@ -118,6 +118,49 @@ esac
 	t.Cleanup(func() { tmux.DefaultClient = previous })
 }
 
+func TestRobotContextDistinguishesEstimatedWindows(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
+	installRouteIdentityTmux(t)
+	prevProcess, prevPath := transcriptUsageForProcess, paneCurrentPath
+	t.Cleanup(func() { transcriptUsageForProcess, paneCurrentPath = prevProcess, prevPath })
+	paneCurrentPath = func(string) (string, bool) { return "", false }
+	transcriptUsageForProcess = func(_ string, pid int) (*ntmctx.TranscriptUsage, bool) {
+		return &ntmctx.TranscriptUsage{
+			Model: "gemini-4-neon-xhigh", Tokens: 900000, UpdatedAt: time.Now(),
+			WindowEstimated: pid == 1041,
+		}, true
+	}
+
+	output, err := GetContext("route-identity", 1000)
+	if err != nil || !output.Success || len(output.Agents) != 2 {
+		t.Fatalf("context = %+v, %v", output, err)
+	}
+	for _, row := range output.Agents {
+		estimated := row.PaneID == "%41"
+		if row.Source != "transcript" || row.TranscriptTokens != 900000 ||
+			row.WindowEstimated != estimated || (row.Confidence == "low") != estimated {
+			t.Fatalf("incorrect transcript confidence: %+v", row)
+		}
+	}
+	if output.Summary.EstimatedWindowCount != 1 || output.Summary.HighUsageCount != 1 ||
+		output.AgentHints == nil || !slices.Equal(output.AgentHints.HighUsageAgents, []string{"1.1"}) ||
+		!strings.Contains(strings.Join(output.AgentHints.Suggestions, " "), "high context usage") ||
+		!strings.Contains(strings.Join(output.AgentHints.Suggestions, " "), "estimated windows") {
+		t.Fatalf("context hints treated an estimate as evidence: %+v", output.AgentHints)
+	}
+	panes := []tmux.Pane{{ID: "%41", Type: tmux.AgentAntigravity, PID: 1041}, {ID: "%51", Type: tmux.AgentAntigravity, PID: 1051}}
+	for source, usage := range map[string]map[string]float64{
+		"routing": getContextUsageByPane("route-identity"),
+		"alerts":  paneContextUsagePercents("route-identity", panes),
+	} {
+		if len(usage) != 1 || usage["%51"] != 90 {
+			t.Fatalf("%s readings = %v, want only the configured window", source, usage)
+		}
+	}
+}
+
 func TestRouteKeepsContextAndExclusionsWithPhysicalPane(t *testing.T) {
 	if !isIsolatedRobotTestChild() {
 		t.Parallel()
