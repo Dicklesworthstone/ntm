@@ -20,16 +20,18 @@ func TestCoordinatorRotationAndFailoverShareLifecycleFSMFence(t *testing.T) {
 
 	paneID := testPaneID(t)
 	workDir := "/tmp/fsm-fence-proj"
-	seedClaudeTranscript(t, home, workDir, claudeUsageLine("claude-sonnet-4-6", 170000, 0, 0, 0))
+	transcript := seedClaudeTranscript(t, home, workDir, claudeUsageLine("claude-sonnet-4-6", 170000, 0, 0, 0))
 
 	panes := []tmux.Pane{{
 		ID:    paneID,
+		PID:   101,
 		Index: 1,
 		Title: "fsmsess__cc_1",
 		Type:  tmux.AgentClaude,
 		Width: 120,
 	}}
 	rotEnv := newRotationTestEnv(t, 80.0, true, panes, map[string]string{paneID: workDir}, map[string]string{paneID: failoverIdleCapture}, nil)
+	rotEnv.bindTranscript(panes[0].PID, transcript)
 	foEnv := newFailoverTestEnv(t, []string{"claude"}, 30, panes, map[string]string{paneID: limitedCapture})
 
 	fsm := rotation.NewLifecycleCoordinator()

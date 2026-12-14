@@ -13,6 +13,10 @@ NTM is a tmux session management tool for orchestrating multiple AI coding agent
 
 ## [Unreleased]
 
+### Fixed
+
+- **Claude context rotation requires the worker's own live session** ([GH #440](https://github.com/Dicklesworthstone/ntm/issues/440)). A standalone Claude session sharing the working directory can no longer trigger a managed worker's rotation. Automatic rotation requires PID and process-start-validated session metadata, skips missing or ambiguous bindings, and rechecks the transcript after capturing the current composer. A newer project transcript, an open foreign transcript, or a nested child agent cannot substitute for the worker's session.
+
 ---
 
 ## [1.42.0] - 2026-12-14 [GitHub Release]

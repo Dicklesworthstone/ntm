@@ -22,7 +22,7 @@ func TestRotationChecker_RestartThresholdTriggers(t *testing.T) {
 	// Claude fixture: 172841 tokens against the fixed 200000 registry window
 	// = 86.4% usage. The percent trigger is parked at 95 so only the restart
 	// knobs under test can fire.
-	seedClaudeTranscript(t, home, cwd,
+	transcript := seedClaudeTranscript(t, home, cwd,
 		claudeUsageLine("claude-opus-4-6", 1, 1312, 170000, 1528))
 
 	sessionStart := time.Now().Add(-2 * time.Hour)
@@ -44,12 +44,14 @@ func TestRotationChecker_RestartThresholdTriggers(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			redirectPendingStore(t)
 			pane := ccPane("%9", "rotsess__cc_1")
+			pane.PID = 101
 			env := newRotationTestEnv(t, 95, false,
 				[]tmux.Pane{pane},
 				map[string]string{"%9": cwd},
 				map[string]string{"%9": idleCapture},
 				map[string]error{},
 			)
+			env.bindTranscript(pane.PID, transcript)
 			env.rc.restartTokensAbove = tc.tokensAbove
 			env.rc.restartSessionAge = tc.sessionAge
 			env.rc.sessionCreated = func(context.Context, string) (time.Time, bool) {

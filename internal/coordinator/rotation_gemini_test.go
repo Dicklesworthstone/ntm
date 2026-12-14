@@ -493,7 +493,7 @@ func TestRotationPiGaugeAndServerScopedTranscript(t *testing.T) {
 	}
 }
 
-func TestRotationScopeRejectsCollidingClaudeStoreNames(t *testing.T) {
+func TestRotationScopeRejectsUnboundClaudeTranscripts(t *testing.T) {
 	home, root := t.TempDir(), t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
@@ -507,7 +507,8 @@ func TestRotationScopeRejectsCollidingClaudeStoreNames(t *testing.T) {
 	if err := os.MkdirAll(store, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(store, "session.jsonl"), []byte("{\"type\":\"assistant\",\"message\":{\"model\":\"claude-test\",\"usage\":{\"input_tokens\":900}}}\n"), 0600); err != nil {
+	transcript := filepath.Join(store, "session.jsonl")
+	if err := os.WriteFile(transcript, []byte("{\"type\":\"assistant\",\"message\":{\"model\":\"claude-test\",\"usage\":{\"input_tokens\":900}}}\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	target := tmux.Pane{ID: "%1", PID: 101, Type: agent.AgentTypeClaudeCode}
@@ -534,15 +535,15 @@ func TestRotationScopeRejectsCollidingClaudeStoreNames(t *testing.T) {
 	}
 	withPeer = false
 	if got := rc.resolveServerScopedTranscripts(t.Context(), refs, nil); len(got) != 0 {
-		t.Fatalf("a single managed pane cannot prove Claude transcript ownership: %+v", got)
+		t.Fatalf("unique managed pane borrowed an unbound Claude transcript: %+v", got)
 	}
-	bound, err := ntmctx.ReadLatestTranscriptUsage(filepath.Join(store, "session.jsonl"))
-	if err != nil {
-		t.Fatal(err)
+	usage, err := ntmctx.ReadLatestTranscriptUsage(transcript)
+	if err != nil || usage == nil {
+		t.Fatalf("read bound transcript fixture: usage=%+v err=%v", usage, err)
 	}
-	known := map[string]*ntmctx.TranscriptUsage{"%1": bound}
-	if got := rc.resolveServerScopedTranscripts(t.Context(), refs, known); len(got) != 1 || got["%1"] != bound {
-		t.Fatalf("exact process-bound reading lost: %+v", got)
+	known := map[string]*ntmctx.TranscriptUsage{"%1": usage}
+	if got := rc.resolveServerScopedTranscripts(t.Context(), refs, known); len(got) != 1 || got["%1"] != usage {
+		t.Fatalf("workspace guard discarded exact process evidence: %+v", got)
 	}
 }
 
