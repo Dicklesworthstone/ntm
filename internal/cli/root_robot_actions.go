@@ -789,6 +789,7 @@ func dispatchRobotActionsAndParity(cmd *cobra.Command, robotDryRunEffective bool
 			Prompt:        robotRestartPanePrompt,
 			Model:         robotRestartPaneModel,
 			AgentArgs:     robotRestartPaneArgs,
+			RefreshLaunch: robotRestartRefreshLaunch,
 			Environment:   environment,
 			Config:        cfg,
 			ProjectDir:    projectDir,

@@ -207,6 +207,7 @@ func getCommandsContent() *DocsContent {
 				Body: `--robot-send=SESSION: Send message to panes
 --robot-interrupt=SESSION: Send Ctrl+C to agents
 --robot-restart-pane=SESSION: Preflighted tmux respawn-pane -k restart with optional prompt/bead follow-up and --restart-model/--restart-agent-args relaunch overrides; --restart-env-file supplies omitted environment from a private JSON file for one explicit --panes target; --dry-run checks the same launch requirements
+  --restart-refresh-launch replaces one selected pane's saved command using its current template. Old command-only arguments are discarded. Use --panes=%7 --dry-run to inspect launch_refresh.command_changed before restarting.
 --robot-exit-cli=SESSION: Graceful agent-CLI exit (double Ctrl+C choreography) preserving the pane and shell; optional --relaunch
 --robot-kill-agent=SESSION: SIGTERM/SIGKILL the agent process tree, pane and shell preserved; optional --relaunch
 --robot-kill-pane=SESSION: Remove specific panes (--panes required); session and sibling panes survive

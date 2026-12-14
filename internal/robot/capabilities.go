@@ -1304,6 +1304,7 @@ func buildCommandRegistry() []RobotCommandInfo {
 				{Name: "restart-model", Flag: "--restart-model", Type: "string", Required: false, Description: "Relaunch with a model override using the spawn variant grammar (model or model@effort); claude/codex/gemini panes only, validated before any respawn"},
 				{Name: "restart-agent-args", Flag: "--restart-agent-args", Type: "string", Required: false, Description: "Raw arguments appended to the relaunch command after configured args (last-flag-wins)"},
 				{Name: "restart-env-file", Flag: "--restart-env-file", Type: "string", Required: false, Description: "Private JSON file supplying exactly the saved launch's omitted environment names for one explicitly selected agent pane; values are never persisted or inferred from ambient environment"},
+				{Name: "restart-refresh-launch", Flag: "--restart-refresh-launch", Type: "bool", Required: false, Description: "Render one explicitly selected agent pane's saved launch from its current template, dropping old command-only arguments. Dry-run reports launch_refresh.command_changed without revealing either command."},
 			},
 			Examples: []string{
 				"ntm --robot-restart-pane=proj --panes=1,2",
@@ -1311,6 +1312,7 @@ func buildCommandRegistry() []RobotCommandInfo {
 				"ntm --robot-restart-pane=proj --panes=2 --restart-bead=bd-abc12",
 				"ntm --robot-restart-pane=proj --panes=2 --restart-model=gpt-5.6-terra@high",
 				"ntm --robot-restart-pane=proj --panes=%7 --restart-env-file=/private/recovery.json --dry-run",
+				"ntm --robot-restart-pane=proj --panes=%7 --restart-refresh-launch --dry-run",
 			},
 		},
 		{

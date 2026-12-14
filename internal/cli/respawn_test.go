@@ -229,7 +229,7 @@ func TestRestartEnvironmentCLIRecoveryPreflight(t *testing.T) {
 	}
 	const secret = "ntm-cli-recovery-secret-marker"
 	for _, surface := range []string{"human", "robot"} {
-		for _, mode := range []string{"ordinary-dry", "missing-dry", "missing-real", "partial-dry", "complete-dry", "complete-real"} {
+		for _, mode := range []string{"ordinary-dry", "missing-dry", "missing-real", "partial-dry", "complete-dry", "complete-real", "refresh-dry", "refresh-real"} {
 			surface, mode := surface, mode
 			t.Run(surface+"/"+mode, func(t *testing.T) {
 				t.Parallel()
@@ -272,7 +272,8 @@ esac
 					t.Fatal(err)
 				}
 				spec := tmux.AgentLaunchSpec{Version: tmux.AgentLaunchSpecVersion, AgentType: tmux.AgentCodex, Command: "codex --model saved/model", Model: "saved/model"}
-				if mode != "ordinary-dry" {
+				refresh := strings.HasPrefix(mode, "refresh-")
+				if mode != "ordinary-dry" && !refresh {
 					spec.OmittedEnv = []string{"AGENT_MAIL_AGENT", "BEADS_DIR", "BV_ROBOT_NOT_READY_LABELS", "PATH", "ZAI_SEAT_ROLE"}
 				}
 				record, err := json.Marshal(map[string]any{"pane_id": "%7", "spec": spec})
@@ -289,8 +290,14 @@ esac
 				args := []string{"--config=" + configPath}
 				if surface == "human" {
 					args = append(args, "respawn", "recovery", "--force")
+					if refresh {
+						args = append(args, "--refresh-launch")
+					}
 				} else {
 					args = append(args, "--robot-restart-pane=recovery")
+					if refresh {
+						args = append(args, "--restart-refresh-launch")
+					}
 				}
 				if mode != "ordinary-dry" {
 					args = append(args, "--panes=%7")
@@ -331,7 +338,7 @@ esac
 				var stdout, stderr bytes.Buffer
 				cmd.Stdout, cmd.Stderr = &stdout, &stderr
 				runErr := cmd.Run()
-				wantSuccess := mode == "ordinary-dry" || mode == "complete-dry"
+				wantSuccess := mode == "ordinary-dry" || mode == "complete-dry" || mode == "refresh-dry"
 				if (runErr == nil) != wantSuccess {
 					t.Fatalf("success=%t want=%t error=%v stdout=%s stderr=%s", runErr == nil, wantSuccess, runErr, stdout.String(), stderr.String())
 				}
@@ -340,14 +347,14 @@ esac
 					t.Fatal(err)
 				}
 				mutated := strings.Contains(string(calls), "respawn-pane")
-				if mutated != (mode == "complete-real") {
+				if mutated != (mode == "complete-real" || mode == "refresh-real") {
 					t.Fatalf("mutation=%t mode=%s calls=%s", mutated, mode, calls)
 				}
 				combined := stdout.String() + stderr.String() + string(calls)
 				if strings.Contains(combined, secret) {
 					t.Fatal("recovery value leaked to output or tmux argv")
 				}
-				if mode == "complete-real" {
+				if mode == "complete-real" || mode == "refresh-real" {
 					if _, err := os.Stat(filepath.Join(root, "mutation-boundary")); err != nil {
 						t.Fatal("valid recovery request did not reach intended mutation boundary")
 					}
@@ -363,6 +370,11 @@ esac
 					if wantSuccess && !reflect.DeepEqual(output.WouldAffect, []string{"2.0"}) {
 						t.Fatalf("wrong preview targets: %v", output.WouldAffect)
 					}
+					if refresh && (output.LaunchRefresh == nil || output.LaunchRefresh.PaneID != "%7" || !output.LaunchRefresh.CommandChanged || output.LaunchRefresh.Persisted) {
+						t.Fatalf("unexpected launch refresh report: %s", stdout.String())
+					}
+				} else if refresh && !strings.Contains(stdout.String(), "Launch refresh for %7 (codex)") {
+					t.Fatalf("human preview omitted launch refresh: %s", stdout.String())
 				} else if wantSuccess && !strings.Contains(stdout.String(), "Would restart 1 pane(s)") {
 					t.Fatalf("human preview omitted successful preflight: %s", stdout.String())
 				}
@@ -666,7 +678,7 @@ func TestRespawnRequiresSession(t *testing.T) {
 	testutil.RequireTmuxThrottled(t)
 
 	// Test respawning a non-existent session should fail
-	err := runRespawn(t.Context(), "nonexistent-session-12345", true, "", "", false, false, "")
+	err := runRespawn(t.Context(), "nonexistent-session-12345", true, "", "", false, false, false, "")
 	if err == nil {
 		t.Error("expected error for non-existent session")
 	}
@@ -727,7 +739,7 @@ func TestRespawnDryRun(t *testing.T) {
 	time.Sleep(500 * time.Millisecond)
 
 	// Test dry-run mode (should not error and not actually restart)
-	err = runRespawn(t.Context(), sessionName, true, "", "", false, true, "")
+	err = runRespawn(t.Context(), sessionName, true, "", "", false, true, false, "")
 	if err != nil {
 		t.Errorf("dry-run respawn failed: %v", err)
 	}
@@ -789,7 +801,7 @@ func TestRespawnWithPaneFilter(t *testing.T) {
 	time.Sleep(500 * time.Millisecond)
 
 	// Test respawning specific pane with force flag
-	err = runRespawn(t.Context(), sessionName, true, "1", "", false, false, "")
+	err = runRespawn(t.Context(), sessionName, true, "1", "", false, false, false, "")
 	if err != nil {
 		t.Errorf("respawn with pane filter failed: %v", err)
 	}
@@ -807,7 +819,7 @@ func TestRespawnRejectsMalformedPaneSelector(t *testing.T) {
 	defer func() { _ = tmux.DefaultClient.KillSession(sessionName) }()
 
 	for _, panes := range []string{"0,0.x", "all", "0,"} {
-		err := runRespawn(t.Context(), sessionName, true, panes, "", false, true, "")
+		err := runRespawn(t.Context(), sessionName, true, panes, "", false, true, false, "")
 		if err == nil || !strings.Contains(err.Error(), "invalid pane selector") {
 			t.Fatalf("runRespawn(--panes=%q) error = %v, want an invalid pane selector error", panes, err)
 		}

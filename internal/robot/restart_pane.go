@@ -82,6 +82,7 @@ type RestartPaneOutput struct {
 	AgentRelaunched     map[string]bool                       `json:"agent_relaunched,omitempty"`
 	AgentRelaunchStatus map[string]RestartAgentRelaunchStatus `json:"agent_relaunch_status,omitempty"`
 	LaunchAffinity      map[string]resilience.LaunchAffinity  `json:"launch_affinity,omitempty"`
+	LaunchRefresh       *RestartLaunchRefresh                 `json:"launch_refresh,omitempty"`
 
 	// PaneShellPIDs is the per-pane respawn evidence (ntm-tgkb): a real
 	// respawn replaces the pane's shell, so after MUST differ from before.
@@ -92,6 +93,15 @@ type RestartPaneOutput struct {
 	// Preflight is an opaque, ephemeral confirmation token. It carries no
 	// runtime environment values and is never part of robot JSON output.
 	Preflight *RestartPanePreflight `json:"-"`
+}
+
+// RestartLaunchRefresh distinguishes a preview from a durable update. Launch
+// commands can contain private arguments and never belong in this report.
+type RestartLaunchRefresh struct {
+	PaneID         string `json:"pane_id"`
+	AgentType      string `json:"agent_type"`
+	CommandChanged bool   `json:"command_changed"`
+	Persisted      bool   `json:"persisted"`
 }
 
 // RestartPanePIDs carries the shell PID before and after a pane respawn.
@@ -158,6 +168,9 @@ type RestartPaneOptions struct {
 	// AgentArgs are literal arguments appended after the relaunch command for
 	// options the model grammar cannot express. Model/effort use Model above.
 	AgentArgs string
+	// RefreshLaunch replaces the saved command from the current template
+	// for one explicitly selected pane. Ordinary restarts replay it verbatim.
+	RefreshLaunch bool
 	// Environment explicitly supplies the saved launch's omitted environment
 	// for one selected agent pane. Values are runtime-only: never serialize
 	// them, put them in a launch command, or infer them from ambient state.
@@ -174,13 +187,14 @@ type RestartPaneOptions struct {
 
 // restartLaunchOverride is the parsed relaunch override (ntm-yusj).
 type restartLaunchOverride struct {
-	Model  string
-	Effort string
-	Args   string
+	Model         string
+	Effort        string
+	Args          string
+	RefreshLaunch bool
 }
 
 func (o restartLaunchOverride) empty() bool {
-	return o.Model == "" && o.Effort == "" && o.Args == ""
+	return !o.RefreshLaunch && o.Model == "" && o.Effort == "" && o.Args == ""
 }
 
 // restartOverrideModelPattern / restartOverrideEffortPattern mirror the spawn
@@ -524,6 +538,10 @@ func GetRestartPaneContext(ctx context.Context, opts RestartPaneOptions) (*Resta
 			return output, nil
 		}
 	}
+	if opts.RefreshLaunch && (len(opts.Panes) != 1 || opts.All || opts.Recovery != nil) {
+		output.RobotResponse = NewErrorResponse(errors.New("launch refresh requires one explicit agent pane and cannot be combined with --all or native recovery"), ErrCodeInvalidFlag, "Select the saved launch to replace with --panes=%N")
+		return output, nil
+	}
 	if opts.Environment != nil {
 		if len(opts.Panes) != 1 || opts.All || opts.Recovery != nil {
 			output.RobotResponse = NewErrorResponse(
@@ -594,9 +612,9 @@ func GetRestartPaneContext(ctx context.Context, opts RestartPaneOptions) (*Resta
 			return output, nil
 		}
 	}
-	if opts.Environment != nil && (len(targetPanes) != 1 || !restartTargetIsAgent(restartPaneAgentType(targetPanes[0]))) {
+	if (opts.Environment != nil || opts.RefreshLaunch) && (len(targetPanes) != 1 || !restartTargetIsAgent(restartPaneAgentType(targetPanes[0]))) {
 		output.RobotResponse = NewErrorResponse(
-			errors.New("restart environment recovery must resolve to exactly one agent pane"),
+			errors.New("restart recovery must resolve to exactly one agent pane"),
 			ErrCodeInvalidFlag,
 			"Use --panes with the intended physical pane ID or an unambiguous pane selector",
 		)
@@ -625,6 +643,7 @@ func GetRestartPaneContext(ctx context.Context, opts RestartPaneOptions) (*Resta
 		output.RobotResponse = NewErrorResponse(err, ErrCodeInvalidFlag, "Use --restart-model=model or model@effort, e.g. --restart-model=gpt-5.6-terra@high")
 		return output, nil
 	}
+	launchOverride.RefreshLaunch = opts.RefreshLaunch
 	if !launchOverride.empty() {
 		for _, pane := range targetPanes {
 			resolvedType := restartPaneAgentType(pane)
@@ -683,6 +702,18 @@ func GetRestartPaneContext(ctx context.Context, opts RestartPaneOptions) (*Resta
 	restartCfg := opts.Config
 	if beadPreflight != nil && beadPreflight.Policy != nil {
 		restartCfg = beadPreflight.Policy
+	} else if opts.RefreshLaunch && (opts.ConfigPath != "" || restartCfg == nil) {
+		// A malformed or missing explicitly selected config must not cause
+		// a destructive refresh with the built-in defaults.
+		path := opts.ConfigPath
+		if path == "" {
+			path = config.DefaultPath()
+		}
+		restartCfg, err = config.LoadAssignmentPolicyStrict(mustGetwd(), path, opts.RequireConfig)
+		if err != nil {
+			output.RobotResponse = NewErrorResponse(errors.New("could not load the selected launch configuration"), ErrCodeInvalidFlag, "Check --config and the project configuration before retrying")
+			return output, nil
+		}
 	}
 	if restartCfg == nil {
 		var cfgErr error
@@ -736,6 +767,13 @@ func GetRestartPaneContext(ctx context.Context, opts RestartPaneOptions) (*Resta
 		return output, nil
 	}
 	output.Preflight = launchPlan.Preflight
+	if opts.RefreshLaunch {
+		target := launchPlan.Preflight.targets[0]
+		output.LaunchRefresh = &RestartLaunchRefresh{
+			PaneID: target.pane.ID, AgentType: restartPaneAgentType(target.pane),
+			CommandChanged: target.launchSpec.Command != target.refreshedSpec.Command,
+		}
+	}
 
 	// Dry-run mode
 	if opts.DryRun {
@@ -1089,6 +1127,9 @@ func completeRestartedPaneContext(ctx context.Context, session string, pane tmux
 	if err := deps.SetLaunchSpec(ctx, info.Target, pids.After, launchPlan.Specs[paneKey]); err != nil {
 		appendRestartFailureOnce(output, paneKey, fmt.Sprintf("record launch specification after respawn: %v", err))
 		return false
+	}
+	if output.LaunchRefresh != nil {
+		output.LaunchRefresh.Persisted = true
 	}
 	sendLaunch := func(sendCtx context.Context, target, command string, enter bool, agentType tmux.AgentType) error {
 		spec := launchPlan.Specs[paneKey]
@@ -2367,22 +2408,7 @@ func sortedRestartEnvKeys(env map[string]string) []string {
 	return keys
 }
 
-// restartAgentLaunchCommandWithOverride resolves the command used to relaunch
-// an agent CLI in a respawned pane. It prefers the configured
-// (template-rendered) agent command — the same command robot-spawn delivers by
-// keystroke — rendered with the pane's recovered model pin (#223), and falls
-// back to the canonical launch alias (cc/cod/gmi/...) when no usable command
-// is configured (#187). It honors an explicit model/effort/args override
-// (ntm-yusj). Without an override it preserves the historical
-// silent-fallback-to-alias behavior and never returns an error; with one,
-// every failure that would drop the override is a loud error.
-func restartAgentLaunchCommandWithOverride(cfg *config.Config, agentType, variant string, override restartLaunchOverride) (string, error) {
-	alias := restartLaunchAlias(agentType)
-	resolved := ResolveAgentType(agentType)
-	if err := validateRestartExtraArguments(override.Args, resolved); err != nil {
-		return "", err
-	}
-
+func configuredRestartTemplate(cfg *config.Config, resolved string) string {
 	var tmpl string
 	if cfg != nil {
 		switch resolved {
@@ -2410,6 +2436,26 @@ func restartAgentLaunchCommandWithOverride(cfg *config.Config, agentType, varian
 			tmpl = cfg.Agents.Ollama
 		}
 	}
+	return tmpl
+}
+
+// restartAgentLaunchCommandWithOverride resolves the command used to relaunch
+// an agent CLI in a respawned pane. It prefers the configured
+// (template-rendered) agent command — the same command robot-spawn delivers by
+// keystroke — rendered with the pane's recovered model pin (#223), and falls
+// back to the canonical launch alias (cc/cod/gmi/...) when no usable command
+// is configured (#187). It honors an explicit model/effort/args override
+// (ntm-yusj). Without an override it preserves the historical
+// silent-fallback-to-alias behavior and never returns an error; with one,
+// every failure that would drop the override is a loud error.
+func restartAgentLaunchCommandWithOverride(cfg *config.Config, agentType, variant string, override restartLaunchOverride) (string, error) {
+	alias := restartLaunchAlias(agentType)
+	resolved := ResolveAgentType(agentType)
+	if err := validateRestartExtraArguments(override.Args, resolved); err != nil {
+		return "", err
+	}
+
+	tmpl := configuredRestartTemplate(cfg, resolved)
 	// Apply safe default templates even when cfg is nil or the section is unset.
 	if strings.TrimSpace(tmpl) == "" {
 		switch resolved {

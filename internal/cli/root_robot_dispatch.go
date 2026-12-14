@@ -26,6 +26,10 @@ func runRootCommand(cmd *cobra.Command, args []string) {
 	formatErr := resolveRobotFormat(cfg)
 	verbosityErr := resolveRobotVerbosity(cfg)
 	if robotInvocation, robotCommand := robotInvocationFromArgs(os.Args[1:]); robotInvocation {
+		if cmd.Flags().Changed("restart-refresh-launch") && robotCommand != "robot-restart-pane" {
+			failRobotCommand(errors.New("--restart-refresh-launch is only supported with --robot-restart-pane"), robot.ErrCodeInvalidFlag, "Select one agent pane with --robot-restart-pane and --panes", robotCommand)
+			return
+		}
 		if cmd.Flags().Changed("restart-env-file") && robotCommand != "robot-restart-pane" {
 			failRobotCommand(errors.New("--restart-env-file is only supported with --robot-restart-pane"), robot.ErrCodeInvalidFlag, "Select one agent pane with --robot-restart-pane and --panes", robotCommand)
 			return

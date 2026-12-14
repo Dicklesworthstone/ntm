@@ -22,6 +22,7 @@ func newRespawnCmd() *cobra.Command {
 	var agentType string
 	var all bool
 	var dryRun bool
+	var refreshLaunch bool
 	var environmentFile string
 
 	cmd := &cobra.Command{
@@ -45,6 +46,11 @@ JSON object of the required environment names and string values. Values
 are read once, used only for this restart, and never saved in launch metadata.
 Dry-run performs the same recovery preflight without restarting any pane.
 
+Use --refresh-launch with one --panes selector to replace the saved command
+from the current agent template. This drops old command-only arguments and
+keeps the recorded model, effort, persona and launch bindings. Preview with
+--dry-run to see whether the command would change. Neither command is printed.
+
 Examples:
   ntm respawn myproject              # Restart all agent panes (prompts for confirmation)
   ntm respawn myproject --force      # No confirmation
@@ -52,10 +58,11 @@ Examples:
   ntm respawn myproject --type=cc    # Restart only Claude agents
   ntm respawn myproject --all        # Include user pane (index 0)
   ntm respawn myproject --dry-run    # Check recovery and preview affected panes
+  ntm respawn myproject --panes=%7 --refresh-launch --dry-run
   ntm respawn myproject --panes=%7 --restart-env-file=/private/recovery.json --dry-run`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runRespawn(cmd.Context(), args[0], force, panes, agentType, all, dryRun, environmentFile)
+			return runRespawn(cmd.Context(), args[0], force, panes, agentType, all, dryRun, refreshLaunch, environmentFile)
 		},
 	}
 
@@ -64,12 +71,13 @@ Examples:
 	cmd.Flags().StringVarP(&agentType, "type", "t", "", "filter by agent type (cc, claude, cod, codex, gmi, gemini, agy, antigravity, grok, grok-build, omp, oh-my-pi)")
 	cmd.Flags().BoolVarP(&all, "all", "a", false, "include all panes (including user pane)")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "validate recovery and preview which panes would be restarted")
+	cmd.Flags().BoolVar(&refreshLaunch, "refresh-launch", false, "replace one selected pane's saved command from its current agent template")
 	cmd.Flags().StringVar(&environmentFile, "restart-env-file", "", "private JSON file supplying omitted launch environment for one explicitly selected agent pane")
 
 	return cmd
 }
 
-func runRespawn(ctx context.Context, session string, force bool, panesFlag string, agentType string, all bool, dryRun bool, environmentFile string) error {
+func runRespawn(ctx context.Context, session string, force bool, panesFlag string, agentType string, all bool, dryRun bool, refreshLaunch bool, environmentFile string) error {
 	if ctx == nil {
 		return fmt.Errorf("respawn context is required")
 	}
@@ -124,6 +132,7 @@ func runRespawn(ctx context.Context, session string, force bool, panesFlag strin
 		Type:          agentType,
 		All:           all,
 		DryRun:        true,
+		RefreshLaunch: refreshLaunch,
 		Environment:   environment,
 		Config:        cfg,
 		ConfigPath:    selectedConfigPath(),
@@ -142,6 +151,13 @@ func runRespawn(ctx context.Context, session string, force bool, panesFlag strin
 	}
 
 	// Dry-run mode
+	if refresh := preflight.LaunchRefresh; refresh != nil {
+		change := "unchanged"
+		if refresh.CommandChanged {
+			change = "changed"
+		}
+		fmt.Printf("Launch refresh for %s (%s): saved command %s by the current template.\n", refresh.PaneID, refresh.AgentType, change)
+	}
 	if dryRun {
 		fmt.Printf("Would restart %d pane(s) in session '%s':\n", len(preflight.WouldAffect), session)
 		for _, pane := range preflight.WouldAffect {

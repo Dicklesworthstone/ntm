@@ -41,9 +41,10 @@ type RestartPanePreflight struct {
 }
 
 type restartPaneSnapshot struct {
-	pane       tmux.Pane
-	launchSpec *tmux.AgentLaunchSpec
-	workingDir string
+	pane          tmux.Pane
+	launchSpec    *tmux.AgentLaunchSpec
+	refreshedSpec *tmux.AgentLaunchSpec
+	workingDir    string
 }
 
 func (*RestartPanePreflight) String() string   { return "RestartPanePreflight{redacted}" }
@@ -118,6 +119,9 @@ func (preflight *RestartPanePreflight) compare(current *RestartPanePreflight) er
 		}
 		if !reflect.DeepEqual(expected.launchSpec, observed.launchSpec) {
 			return fmt.Errorf("restart pane %s launch specification changed since preflight", expected.pane.ID)
+		}
+		if !reflect.DeepEqual(expected.refreshedSpec, observed.refreshedSpec) {
+			return fmt.Errorf("restart pane %s template result changed since preflight", expected.pane.ID)
 		}
 		if expected.workingDir != observed.workingDir {
 			return fmt.Errorf("restart pane %s working directory changed since preflight", expected.pane.ID)
@@ -346,16 +350,12 @@ func prepareRestartLaunchPlan(
 			return plan, fmt.Errorf("read pane %s launch specification: %w", key, err)
 		}
 		plan.Preflight.targets[paneIndex].launchSpec = cloneRestartLaunchSpec(saved)
+		if override.RefreshLaunch && saved == nil {
+			return plan, fmt.Errorf("pane %s has no saved launch specification to refresh", key)
+		}
 		if saved != nil {
 			if err := saved.Validate(tmux.AgentType(resolvedType)); err != nil {
 				return plan, fmt.Errorf("validate pane %s launch specification: %w", key, err)
-			}
-			spec, err := restartSavedLaunchSpec(cfg, *saved, resolvedType, override)
-			if err != nil {
-				return plan, fmt.Errorf("compose saved launch for pane %s: %w", key, err)
-			}
-			if err := spec.ValidateReplayWithEnvironment(tmux.AgentType(resolvedType), environment); err != nil {
-				return plan, fmt.Errorf("preflight pane %s saved launch: %w", key, err)
 			}
 			dir, err := deps.PaneWorkingDir(ctx, pane.ID)
 			if err != nil {
@@ -365,6 +365,42 @@ func prepareRestartLaunchPlan(
 				return plan, fmt.Errorf("pane %s has no absolute working directory for saved launch replay", key)
 			}
 			plan.Preflight.targets[paneIndex].workingDir = dir
+			index := pane.NTMIndex
+			if index <= 0 {
+				index = pane.Index
+			}
+			base := *saved
+			scalars := override
+			if override.RefreshLaunch {
+				// Never splice the obsolete command into a new template. Render
+				// the same slot as spawn using durable metadata, not the mutable
+				// title. The original record remains the pre-respawn fence.
+				if strings.TrimSpace(configuredRestartTemplate(cfg, resolvedType)) == "" {
+					return plan, fmt.Errorf("pane %s has no configured %s launch template", key, resolvedType)
+				}
+				model := spawnLaunchModel{Model: saved.Model, ModelAlias: saved.ModelAlias, ReasoningEffort: saved.ReasoningEffort}
+				if model.Model == "" {
+					model.Model = cfg.Models.GetModelName(resolvedType, model.ModelAlias)
+				}
+				command, err := renderAgentCommandForSlot(cfg, SpawnOptions{Session: session}, resolvedType, index, dir,
+					model, saved.Model != "" || saved.ModelAlias != "", saved.Persona, saved.SystemPromptFile)
+				if err != nil || strings.TrimSpace(command) == "" {
+					// Renderer errors may quote the entire configured command.
+					return plan, fmt.Errorf("cannot refresh pane %s from the %s template; check syntax and support for the saved model, effort and persona", key, resolvedType)
+				}
+				base.Command = command
+				scalars.RefreshLaunch = false
+			}
+			spec, err := restartSavedLaunchSpec(cfg, base, resolvedType, scalars)
+			if err != nil {
+				return plan, fmt.Errorf("compose saved launch for pane %s: %w", key, err)
+			}
+			if err := spec.ValidateReplayWithEnvironment(tmux.AgentType(resolvedType), environment); err != nil {
+				return plan, fmt.Errorf("preflight pane %s saved launch: %w", key, err)
+			}
+			if override.RefreshLaunch {
+				plan.Preflight.targets[paneIndex].refreshedSpec = cloneRestartLaunchSpec(&spec)
+			}
 			// Only this execution copy may omit the markers, after the explicit
 			// values have satisfied every saved requirement. Specs retains the
 			// original markers for durable publication; automatic replay still
@@ -379,10 +415,7 @@ func prepareRestartLaunchPlan(
 			plan.Specs[key] = spec
 			plan.Replay[key] = replay
 			plan.Directories[key] = dir
-			plan.Indices[key] = pane.NTMIndex
-			if pane.NTMIndex <= 0 {
-				plan.Indices[key] = pane.Index
-			}
+			plan.Indices[key] = index
 			plan.Commands[key] = spec.Command
 			plan.Affinity[key] = resilience.LaunchAffinityUnknown
 			if spec.CAAMProfile != "" {

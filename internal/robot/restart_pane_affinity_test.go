@@ -540,6 +540,56 @@ func TestPrepareRestartLaunchPlanUsesSavedCommandAfterConfigAndTitleChange(t *te
 	}
 }
 
+func TestRestartRefreshLaunchUsesCurrentTemplateAndBindsConfirmation(t *testing.T) {
+	dir := t.TempDir()
+	pane := tmux.Pane{ID: "%7", PID: 123, Index: 2, NTMIndex: 4, Type: tmux.AgentCodex, Variant: "wrong-model"}
+	saved := tmux.AgentLaunchSpec{
+		Version: tmux.AgentLaunchSpecVersion, AgentType: tmux.AgentCodex,
+		Command: "codex --obsolete private-old", Model: "saved/model", ModelAlias: "pin",
+		ReasoningEffort: "high", Persona: "reviewer", AgentMailProject: dir, OmittedEnv: []string{"REQUIRED"},
+	}
+	deps := restartPaneDeps(&RestartPaneDependencies{
+		LoadManifest:   func(string) (*resilience.SpawnManifest, error) { return nil, os.ErrNotExist },
+		ReadLaunchSpec: func(context.Context, string) (*tmux.AgentLaunchSpec, error) { return &saved, nil },
+		PaneWorkingDir: func(context.Context, string) (string, error) { return dir, nil },
+	})
+	cfg := config.Default()
+	cfg.Agents.Codex = "codex -m {{shellQuote .Model}} -c model_reasoning_effort={{shellQuote .ReasoningEffort}} --slot {{.SessionName}}-{{.PaneIndex}}-{{.PersonaName}} --dir {{shellQuote .ProjectDir}}"
+	prepare := func(env map[string]string) (restartLaunchPlan, error) {
+		return prepareRestartLaunchPlan(t.Context(), "session", []tmux.Pane{pane}, false, cfg, restartLaunchOverride{RefreshLaunch: true}, deps, env)
+	}
+	if _, err := prepare(nil); err == nil {
+		t.Fatal("refresh lost the saved environment requirement")
+	}
+	env := map[string]string{"REQUIRED": "runtime-only"}
+	plan, err := prepare(env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := saved
+	want.Command = "codex -m 'saved/model' -c model_reasoning_effort='high' --slot session-4-reviewer --dir " + tmux.ShellQuote(dir)
+	if !reflect.DeepEqual(plan.Specs["2"], want) || plan.Commands["2"] != want.Command ||
+		!reflect.DeepEqual(plan.Preflight.targets[0].launchSpec, &saved) || saved.Command != "codex --obsolete private-old" {
+		t.Fatalf("refresh lost launch inputs or mutated original: %+v", plan.Specs["2"])
+	}
+	cfg.Agents.Codex += " --different"
+	changed, err := prepare(env)
+	if err != nil || plan.Preflight.compare(changed.Preflight) == nil {
+		t.Fatalf("updated template was not fenced at confirmation: %v", err)
+	}
+	for _, invalid := range []string{"", "codex --private private-value {{", "codex --private private-value"} {
+		cfg.Agents.Codex = invalid
+		if _, err := prepare(env); err == nil || strings.Contains(err.Error(), "private-value") {
+			t.Fatalf("invalid or lossy template accepted or exposed: %v", err)
+		}
+	}
+	cfg.Agents.Codex = config.DefaultAgentTemplates().Codex
+	deps.ReadLaunchSpec = func(context.Context, string) (*tmux.AgentLaunchSpec, error) { return nil, nil }
+	if _, err := prepare(nil); err == nil {
+		t.Fatal("refresh silently fell back to a legacy launch")
+	}
+}
+
 func TestRestartSavedLaunchSpecOverridesPreserveExistingFlagsAndPersona(t *testing.T) {
 	saved := tmux.AgentLaunchSpec{
 		Version: tmux.AgentLaunchSpecVersion, AgentType: tmux.AgentClaude,
@@ -789,7 +839,7 @@ func TestGetRestartPaneExplicitEnvironmentRecovery(t *testing.T) {
 	}
 	sem := make(chan struct{}, 8)
 	for _, mode := range []string{
-		"reported", "empty-value", "model-override", "ordinary", "missing", "partial", "unknown",
+		"reported", "empty-value", "model-override", "refresh-launch", "ordinary", "missing", "partial", "unknown",
 		"invalid-name", "nul-value", "multiline-value", "implicit", "multiple-targets", "native-recovery",
 		"non-agent", "missing-spec", "invalid-directory", "delivery-failure",
 		"stale-before-respawn", "stale-after-respawn", "stale-after-identity", "stale-after-metadata", "stale-spec-after-metadata", "stale-after-readiness",
@@ -959,7 +1009,7 @@ pwd -P > "$root/agent-working-directory"
 	opts := RestartPaneOptions{Session: "session", Panes: []string{"%7"}, DryRun: dryRun,
 		Config: config.Default(), ProjectDir: root, Environment: environment}
 	ordinary := mode == "ordinary" || mode == "long-command" || mode == "long-managed-command" || mode == "cwd-whitespace-ordinary"
-	wantPreflight := mode == "reported" || mode == "empty-value" || mode == "model-override" || ordinary || exactDirectoryCase || mode == "delivery-failure" || strings.HasPrefix(mode, "stale-after-") || mode == "stale-spec-after-metadata"
+	wantPreflight := mode == "reported" || mode == "empty-value" || mode == "model-override" || mode == "refresh-launch" || ordinary || exactDirectoryCase || mode == "delivery-failure" || strings.HasPrefix(mode, "stale-after-") || mode == "stale-spec-after-metadata"
 	panes := []tmux.Pane{pane}
 	switch mode {
 	case "empty-value":
@@ -967,6 +1017,9 @@ pwd -P > "$root/agent-working-directory"
 		wantEnvironment[4] = ""
 	case "model-override":
 		opts.Model = "replacement/model@low"
+	case "refresh-launch":
+		opts.RefreshLaunch = true
+		opts.Config.Agents.Codex = tmux.ShellQuote(agentPath) + " -m {{shellQuote .Model}} -c model_reasoning_effort={{shellQuote .ReasoningEffort}} --fresh {{shellQuote .PersonaName}}"
 	case "profile-provider-mismatch":
 		// The saved Codex profile name now resolves to a Claude profile.
 		// CAAM accepts an unconstrained name, but --tool must reject this
@@ -1155,6 +1208,12 @@ exec "$@"
 	if err != nil {
 		t.Fatal(err)
 	}
+	if mode == "refresh-launch" {
+		if out.LaunchRefresh == nil || !out.LaunchRefresh.CommandChanged || out.LaunchRefresh.Persisted == dryRun ||
+			strings.Contains(string(responseJSON), "--custom") || strings.Contains(string(responseJSON), "--fresh") {
+			t.Fatalf("unexpected refresh preview or persistence: %s", responseJSON)
+		}
+	}
 	serializableOpts := opts
 	serializableOpts.Deps, serializableOpts.Recovery = nil, nil
 	optsJSON, err := json.Marshal(serializableOpts)
@@ -1252,6 +1311,12 @@ exec "$@"
 		args := string(read("agent-argv"))
 		if recorded.Model != "replacement/model" || recorded.ReasoningEffort != "low" || !strings.Contains(args, "replacement/model\x00") || !strings.Contains(args, "model_reasoning_effort=low\x00") || strings.Contains(args, "saved/model") {
 			t.Fatal("environment recovery lost the explicit model or effort override")
+		}
+	} else if mode == "refresh-launch" {
+		want := saved
+		want.Command = tmux.ShellQuote(agentPath) + " -m 'saved/model' -c model_reasoning_effort='high' --fresh 'reviewer'"
+		if !reflect.DeepEqual(*recorded, want) || string(read("agent-argv")) != "-m\x00saved/model\x00-c\x00model_reasoning_effort=high\x00--fresh\x00reviewer\x00" {
+			t.Fatal("replacement did not record and run the refreshed command")
 		}
 	} else if recorded.Command != saved.Command || recorded.Persona != saved.Persona || recorded.Model != saved.Model || recorded.ReasoningEffort != saved.ReasoningEffort {
 		t.Fatal("environment recovery changed the saved launch command or persona")
