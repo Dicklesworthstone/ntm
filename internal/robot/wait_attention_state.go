@@ -1,6 +1,11 @@
 package robot
 
-import "strings"
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+)
 
 // attentionWaitState retains positive event evidence for one wait. Pane and
 // convergence predicates describe current state; attention predicates describe
@@ -18,6 +23,34 @@ type attentionWaitState struct {
 	// readers retain their existing durable-store scope semantics.
 	resolveProject     func() (string, error)
 	verifiedProjectDir string
+	mailTo             string
+}
+
+func (s *attentionWaitState) refreshMail(ctx context.Context, feed *AttentionFeed, refresh AttentionMailRefresher) error {
+	if refresh == nil {
+		return nil
+	}
+	if ctx == nil || feed == nil {
+		return errors.New("recipient mail refresh requires a context and attention feed")
+	}
+	refreshCtx, cancel := context.WithTimeout(ctx, mailAttentionInboxTimeout)
+	defer cancel()
+	project, err := refresh(refreshCtx, feed)
+	if err != nil {
+		return fmt.Errorf("refresh recipient mail: %w", err)
+	}
+	if err := refreshCtx.Err(); err != nil {
+		return err
+	}
+	project = canonicalAttentionProject(project)
+	if project == "" {
+		return errors.New("recipient mail refresh did not establish its project")
+	}
+	if s.verifiedProjectDir != "" && s.verifiedProjectDir != project {
+		return errors.New("recipient mail project changed during the wait")
+	}
+	s.verifiedProjectDir = project
+	return nil
 }
 
 // observe consumes an already session/profile/visibility-filtered replay page.

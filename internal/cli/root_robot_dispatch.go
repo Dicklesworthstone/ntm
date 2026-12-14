@@ -25,7 +25,12 @@ func runRootCommand(cmd *cobra.Command, args []string) {
 	// before dispatch so stdout contains exactly one JSON error document.
 	formatErr := resolveRobotFormat(cfg)
 	verbosityErr := resolveRobotVerbosity(cfg)
-	if robotInvocation, robotCommand := robotInvocationFromArgs(os.Args[1:]); robotInvocation {
+	robotInvocation, robotCommand := robotInvocationFromArgs(os.Args[1:])
+	if err := validateRobotAttentionMailFlags(cmd, robotCommand); err != nil {
+		failRobotCommand(err, robot.ErrCodeInvalidFlag, "Use --attention-mail-to=Agent with --robot-attention or --robot-wait --wait-until=mail_pending", robotCommand)
+		return
+	}
+	if robotInvocation {
 		if cmd.Flags().Changed("restart-refresh-launch") && robotCommand != "robot-restart-pane" {
 			failRobotCommand(errors.New("--restart-refresh-launch is only supported with --robot-restart-pane"), robot.ErrCodeInvalidFlag, "Select one agent pane with --robot-restart-pane and --panes", robotCommand)
 			return
@@ -256,6 +261,7 @@ func dispatchRobotInspectionAndOps(cmd *cobra.Command, args []string) bool {
 			Condition:    robotAttentionCondition,
 			Profile:      robotProfile,
 		}
+		opts.MailTo, opts.RefreshMail = robotAttentionMailOptions(cmd, session)
 		if session != "" {
 			baseCtx := cmd.Context()
 			if baseCtx == nil {
@@ -1073,6 +1079,7 @@ func dispatchRobotInspectionAndOps(cmd *cobra.Command, args []string) bool {
 			ProductivityWindow: productivityWindow,
 			ConvergedStreak:    robotConvergedStreak,
 		}
+		opts.MailTo, opts.RefreshMail = robotAttentionMailOptions(cmd, session)
 		exitCode := robot.PrintWaitContext(cmd.Context(), opts)
 		recordLegacyRobotExit(exitCode)
 		return true

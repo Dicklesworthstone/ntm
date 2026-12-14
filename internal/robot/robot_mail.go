@@ -917,6 +917,64 @@ const (
 	mailAttentionInboxTimeout = 5 * time.Second
 )
 
+// AttentionMailRefresher observes a selected inbox and returns the verified
+// project used for that read. Waiters use the same scope for replay and digest.
+type AttentionMailRefresher func(context.Context, *AttentionFeed) (string, error)
+
+// RefreshMailRecipientAttention observes an explicitly selected recipient,
+// including standalone operators that are not bound to a managed tmux pane.
+// It never registers identities, enumerates a roster, or marks messages read.
+func RefreshMailRecipientAttention(ctx context.Context, feed *AttentionFeed, projectDir, recipient, globalConfigPath string) error {
+	if ctx == nil || feed == nil {
+		return errors.New("mail attention requires a context and attention feed")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	project := canonicalAttentionProject(projectDir)
+	recipient = strings.TrimSpace(recipient)
+	if project == "" || recipient == "" {
+		return errors.New("recipient mail attention requires a project and recipient")
+	}
+	mailCfg, err := config.LoadMerged(project, globalConfigPath)
+	if err != nil {
+		return fmt.Errorf("load mail attention configuration: %w", err)
+	}
+	if !mailCfg.AgentMail.Enabled {
+		return nil
+	}
+	client := newMailAttentionClient(project, mailCfg)
+	agentmail.HydrateClientTokensForProject(client, project)
+	if err := agentmail.HydrateSessionAgentTokenForProject(ctx, client, project, recipient); err != nil {
+		return fmt.Errorf("hydrate recipient mail identity: %w", err)
+	}
+	return refreshMailAttentionInboxes(ctx, feed, project, []string{recipient}, client.FetchInboxPage)
+}
+
+func newMailAttentionClient(project string, mailCfg *config.Config) *agentmail.Client {
+	options := []agentmail.Option{agentmail.WithProjectKey(project)}
+	// Project settings replace launch-directory defaults. Explicit environment
+	// overrides retain the same precedence as other Agent Mail commands.
+	if os.Getenv("AGENT_MAIL_URL") == "" {
+		options = append(options, agentmail.WithBaseURL(agentmail.DefaultBaseURL))
+	}
+	if os.Getenv("AGENT_MAIL_TOKEN") == "" {
+		options = append(options, agentmail.WithToken(""))
+	}
+	options = append(options, agentmail.ConfigOptions(mailCfg.AgentMail.URL, mailCfg.AgentMail.Token)...)
+	return agentmail.NewClient(options...)
+}
+
+func attentionEventMatchesMailRecipient(event AttentionEvent, recipient, project string) bool {
+	if recipient == "" || event.Category != EventCategoryMail {
+		return true
+	}
+	project = canonicalAttentionProject(project)
+	return project != "" &&
+		strings.EqualFold(strings.TrimSpace(attentionStringDetail(event.Details, "to")), strings.TrimSpace(recipient)) &&
+		canonicalAttentionProject(attentionStringDetail(event.Details, "project_dir")) == project
+}
+
 // RefreshMailAttention observes the resident session's inboxes without a TUI,
 // coordinator action, or read receipt. Saved identities are reloaded each
 // round so replacement panes and rotated registration tokens take effect.
@@ -991,17 +1049,7 @@ func RefreshMailAttention(ctx context.Context, feed *AttentionFeed, projectDir, 
 		return nil
 	}
 
-	options := []agentmail.Option{agentmail.WithProjectKey(project)}
-	// Clear launch-directory defaults before applying the target project's
-	// settings; explicit environment overrides retain their usual precedence.
-	if os.Getenv("AGENT_MAIL_URL") == "" {
-		options = append(options, agentmail.WithBaseURL(agentmail.DefaultBaseURL))
-	}
-	if os.Getenv("AGENT_MAIL_TOKEN") == "" {
-		options = append(options, agentmail.WithToken(""))
-	}
-	options = append(options, agentmail.ConfigOptions(mailCfg.AgentMail.URL, mailCfg.AgentMail.Token)...)
-	client := agentmail.NewClient(options...)
+	client := newMailAttentionClient(project, mailCfg)
 	if registry != nil {
 		registry.HydrateClientTokens(client)
 	}
@@ -1058,6 +1106,10 @@ func refreshMailAttentionInboxes(
 				if ctx.Err() != nil {
 					return
 				}
+				var inboxErrors []error
+				if err != nil {
+					inboxErrors = append(inboxErrors, err)
+				}
 				for _, observed := range messages {
 					if ctx.Err() != nil {
 						return
@@ -1068,13 +1120,17 @@ func refreshMailAttentionInboxes(
 						thread = *msg.ThreadID
 					}
 					if observed.unread {
-						feed.PublishMailPending(project, msg.From, name, msg.Subject, msg.ID, thread)
+						if _, err := feed.publishMailPending(project, msg.From, name, msg.Subject, msg.ID, thread); err != nil {
+							inboxErrors = append(inboxErrors, fmt.Errorf("publish unread message %d: %w", msg.ID, err))
+						}
 					}
 					if observed.ackPending {
-						feed.PublishMailAckRequired(project, msg.From, name, msg.Subject, msg.ID, thread)
+						if _, err := feed.publishMailAckRequired(project, msg.From, name, msg.Subject, msg.ID, thread); err != nil {
+							inboxErrors = append(inboxErrors, fmt.Errorf("publish acknowledgment for message %d: %w", msg.ID, err))
+						}
 					}
 				}
-				if err != nil {
+				if err := errors.Join(inboxErrors...); err != nil {
 					failures <- fmt.Errorf("observe inbox %s: %w", name, err)
 				}
 			}

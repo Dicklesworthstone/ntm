@@ -1125,6 +1125,7 @@ func buildCommandRegistry() []RobotCommandInfo {
 			Parameters: []RobotParameter{
 				{Name: "attention-cursor", Flag: "--attention-cursor", Type: "int", Required: false, Default: "0", Description: "Wait for attention after this cursor"},
 				{Name: "attention-session", Flag: "--attention-session", Type: "string", Required: false, Description: "Filter to a specific session"},
+				{Name: "attention-mail-to", Flag: "--attention-mail-to", Type: "string", Required: false, Description: "Observe one Agent Mail recipient directly and filter mail events to that recipient in the verified session project, or current project for standalone attention"},
 				{Name: "attention-timeout", Flag: "--attention-timeout", Type: "string", Required: false, Default: "5m", Description: "Maximum wait time before returning"},
 				{Name: "attention-poll", Flag: "--attention-poll", Type: "string", Required: false, Default: "1s", Description: "Polling interval"},
 				{Name: "profile", Flag: "--profile", Type: "string", Required: false, Default: "operator", Description: "Attention profile: operator, debug, minimal, alerts"},
@@ -1134,6 +1135,7 @@ func buildCommandRegistry() []RobotCommandInfo {
 				"ntm --robot-attention",
 				"ntm --robot-attention --attention-cursor=42 --attention-timeout=2m",
 				"ntm --robot-attention --attention-session=proj --profile=debug --attention-condition=action_required",
+				"ntm --robot-attention --attention-mail-to=BlueLake --attention-condition=mail_pending --attention-cursor=-1",
 			},
 		},
 
@@ -1424,6 +1426,7 @@ func buildCommandRegistry() []RobotCommandInfo {
 				{Name: "panes", Flag: "--panes", Type: "string", Required: false, Description: "Filter by N, W.P, or %N pane selectors"},
 				{Name: "type", Flag: "--type", Type: "string", Required: false, Description: "Filter by agent type"},
 				{Name: "attention-cursor", Flag: "--attention-cursor", Type: "int", Required: false, Default: "0", Description: "Cursor handoff for attention-feed wait conditions"},
+				{Name: "attention-mail-to", Flag: "--attention-mail-to", Type: "string", Required: false, Description: "Observe one Agent Mail recipient directly and limit mail events to that recipient in the verified session project"},
 				{Name: "profile", Flag: "--profile", Type: "string", Required: false, Default: "operator", Description: "Attention profile for attention-feed wait conditions"},
 				{Name: "any", Flag: "--any", Type: "bool", Required: false, Description: "Wait for ANY agent instead of ALL"},
 				{Name: "wait-exit-on-error", Flag: "--wait-exit-on-error", Type: "bool", Required: false, Description: "Exit immediately if ERROR state detected"},

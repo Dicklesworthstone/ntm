@@ -1148,11 +1148,22 @@ func (f *AttentionFeed) PublishEphemeral(event AttentionEvent) AttentionEvent {
 }
 
 func (f *AttentionFeed) appendDeduplicated(event AttentionEvent, window time.Duration) (AttentionEvent, bool) {
+	appended, fresh, _ := f.appendDeduplicatedWithError(event, window)
+	return appended, fresh
+}
+
+// appendDeduplicatedWithError distinguishes a committed duplicate from a
+// write still awaiting persistence. Queued events retain their original
+// deduplication identity, so a caller can retry without duplicating delivery.
+func (f *AttentionFeed) appendDeduplicatedWithError(event AttentionEvent, window time.Duration) (AttentionEvent, bool, error) {
 	event = normalizeAttentionEventProject(event)
 	key := strings.TrimSpace(event.DedupKey)
 	if key == "" || window <= 0 {
-		appended := f.Append(event)
-		return appended, appended.Cursor > 0
+		appended, err := f.appendEvent(event, false)
+		if err == nil && appended.Cursor == 0 {
+			err = ErrAttentionPersistencePending
+		}
+		return appended, appended.Cursor > 0, err
 	}
 	event.DedupKey = key
 	event.Cursor = 0
@@ -1170,12 +1181,12 @@ func (f *AttentionFeed) appendDeduplicated(event AttentionEvent, window time.Dur
 	if f.stopped.Load() {
 		f.rejectPersistenceWriteLocked(ErrAttentionFeedStopped)
 		f.appendMu.Unlock()
-		return AttentionEvent{}, false
+		return AttentionEvent{}, false, ErrAttentionFeedStopped
 	}
 	if f.store != nil && f.ephemeralFromCursor.Load() != 0 {
 		f.rejectPersistenceWriteLocked(ErrAttentionDurabilityLost)
 		f.appendMu.Unlock()
-		return AttentionEvent{}, false
+		return AttentionEvent{}, false, ErrAttentionDurabilityLost
 	}
 	for existingKey, entry := range f.recentDedup {
 		lastSeen := entry.surfacedAt
@@ -1189,7 +1200,7 @@ func (f *AttentionFeed) appendDeduplicated(event AttentionEvent, window time.Dur
 	if entry, ok := f.recentDedup[key]; ok && !entry.surfacedAt.Before(cutoff) {
 		f.recordCooldownResultLocked(key, ts, false)
 		f.appendMu.Unlock()
-		return AttentionEvent{}, false
+		return AttentionEvent{}, false, nil
 	}
 	// Repeated threshold samples during an outage need only one queued
 	// representative per cooldown window. Admission is not a surfaced
@@ -1198,7 +1209,7 @@ func (f *AttentionFeed) appendDeduplicated(event AttentionEvent, window time.Dur
 		pending := f.pendingWrites[i]
 		if pending.window == window && pending.event.DedupKey == key && !pending.event.Ts.Before(cutoff) {
 			f.appendMu.Unlock()
-			return AttentionEvent{}, false
+			return AttentionEvent{}, false, ErrAttentionPersistencePending
 		}
 	}
 	if entry, ok := f.recentDedup[key]; ok && entry.suppressedCount > 0 {
@@ -1212,7 +1223,7 @@ func (f *AttentionFeed) appendDeduplicated(event AttentionEvent, window time.Dur
 		if startDrain {
 			f.drainPendingEvents()
 		}
-		return event, true
+		return event, true, nil
 	}
 
 	type deduplicatingStore interface {
@@ -1225,23 +1236,23 @@ func (f *AttentionFeed) appendDeduplicated(event AttentionEvent, window time.Dur
 		transactionalDedup: transactional,
 	}
 	if len(f.pendingWrites) != 0 {
-		_ = f.queuePersistenceWriteLocked(write)
+		err := f.queuePersistenceWriteLocked(write)
 		f.appendMu.Unlock()
-		return AttentionEvent{}, false
+		return AttentionEvent{}, false, errors.Join(ErrAttentionPersistencePending, err)
 	}
 
 	cursor, appended, err := f.persistWriteLocked(write)
 	if err != nil {
 		f.recordPersistenceErrorLocked(err)
-		_ = f.queuePersistenceWriteLocked(write)
+		queueErr := f.queuePersistenceWriteLocked(write)
 		f.appendMu.Unlock()
-		return AttentionEvent{}, false
+		return AttentionEvent{}, false, errors.Join(fmt.Errorf("persist deduplicated attention event: %w", err), queueErr)
 	}
 	f.lastPersistenceError = ""
 	f.recordCooldownResultLocked(key, ts, appended)
 	if !appended {
 		f.appendMu.Unlock()
-		return AttentionEvent{}, false
+		return AttentionEvent{}, false, nil
 	}
 	event.Cursor = cursor
 	startDrain := f.recordCommittedEventLocked(event)
@@ -1249,7 +1260,7 @@ func (f *AttentionFeed) appendDeduplicated(event AttentionEvent, window time.Dur
 	if startDrain {
 		f.drainPendingEvents()
 	}
-	return event, true
+	return event, true, nil
 }
 
 const (
@@ -1915,6 +1926,7 @@ func (f *AttentionFeed) Stats() JournalStats {
 type AttentionDigestOptions struct {
 	Session             string
 	ProjectDir          string
+	MailTo              string
 	Categories          []EventCategory
 	Types               []EventType
 	ExcludeTypes        []EventType
@@ -2024,6 +2036,15 @@ func (f *AttentionFeed) Digest(sinceCursor int64, opts AttentionDigestOptions) (
 	scope, err := f.Scope(opts.Session)
 	if err != nil {
 		return nil, err
+	}
+	if strings.TrimSpace(opts.MailTo) != "" {
+		project := canonicalAttentionProject(opts.ProjectDir)
+		if project == "" && scope.ProjectDir == "" {
+			return nil, errors.New("recipient mail digest requires a verified project directory")
+		}
+		if project != "" && scope.ProjectDir != "" && project != scope.ProjectDir {
+			return nil, errors.New("recipient mail project changed before digest")
+		}
 	}
 	if scope.ProjectDir != "" {
 		opts.ProjectDir = scope.ProjectDir
@@ -2135,6 +2156,9 @@ func normalizeAttentionDigestOptions(opts AttentionDigestOptions) AttentionDiges
 
 func matchesAttentionDigestFilters(event AttentionEvent, opts AttentionDigestOptions) bool {
 	if !(AttentionScope{Session: opts.Session, ProjectDir: opts.ProjectDir}).Matches(event) {
+		return false
+	}
+	if !attentionEventMatchesMailRecipient(event, opts.MailTo, opts.ProjectDir) {
 		return false
 	}
 	if len(opts.Categories) > 0 {
@@ -2904,6 +2928,13 @@ func mailAttentionDedupKey(projectKey, recipient string, messageID int, kind Eve
 
 // PublishMailPending creates and appends a mail_pending signal for unread mail.
 func (f *AttentionFeed) PublishMailPending(projectKey, from, to, subject string, messageID int, threadID string) AttentionEvent {
+	published, _ := f.publishMailPending(projectKey, from, to, subject, messageID, threadID)
+	return published
+}
+
+// publishMailPending reports when an observed inbox cannot yet establish a
+// replayable baseline. An already committed duplicate is a successful read.
+func (f *AttentionFeed) publishMailPending(projectKey, from, to, subject string, messageID int, threadID string) (AttentionEvent, error) {
 	event := AttentionEvent{
 		Ts:            time.Now().UTC().Format(time.RFC3339Nano),
 		Category:      EventCategoryMail,
@@ -2924,12 +2955,17 @@ func (f *AttentionFeed) PublishMailPending(projectKey, from, to, subject string,
 		},
 		NextActions: attentionMailCheckActions(projectKey, to, threadID, true, "Inspect the unread message"),
 	}
-	published, _ := f.AppendDeduplicated(annotateAttentionSignal(event), f.config.RetentionPeriod)
-	return published
+	published, _, err := f.appendDeduplicatedWithError(annotateAttentionSignal(event), f.config.RetentionPeriod)
+	return published, err
 }
 
 // PublishMailAckRequired creates and appends a mail_ack_required signal for messages needing acknowledgment.
 func (f *AttentionFeed) PublishMailAckRequired(projectKey, from, to, subject string, messageID int, threadID string) AttentionEvent {
+	published, _ := f.publishMailAckRequired(projectKey, from, to, subject, messageID, threadID)
+	return published
+}
+
+func (f *AttentionFeed) publishMailAckRequired(projectKey, from, to, subject string, messageID int, threadID string) (AttentionEvent, error) {
 	event := AttentionEvent{
 		Ts:            time.Now().UTC().Format(time.RFC3339Nano),
 		Category:      EventCategoryMail,
@@ -2951,8 +2987,8 @@ func (f *AttentionFeed) PublishMailAckRequired(projectKey, from, to, subject str
 		},
 		NextActions: attentionMailCheckActions(projectKey, to, threadID, false, "Inspect the message before acknowledging it"),
 	}
-	published, _ := f.AppendDeduplicated(annotateAttentionSignal(event), f.config.RetentionPeriod)
-	return published
+	published, _, err := f.appendDeduplicatedWithError(annotateAttentionSignal(event), f.config.RetentionPeriod)
+	return published, err
 }
 
 // PublishActuation appends a first-class actuation event to the durable feed.

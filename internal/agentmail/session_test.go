@@ -1137,6 +1137,57 @@ func TestRegisterSessionAgentFailsClosedWhenProjectEnsureFails(t *testing.T) {
 	}
 }
 
+func TestHydrateSessionAgentTokenForProjectUsesOnlyNamedIdentity(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "config"))
+	project, foreign := filepath.Join(root, "project"), filepath.Join(root, "foreign")
+	at := time.Now().UTC()
+	save := func(session, projectKey, name, token string, active time.Time) {
+		t.Helper()
+		if err := SaveSessionAgent(session, projectKey, &SessionAgentInfo{
+			AgentName: name, ProjectKey: projectKey, RegistrationToken: token,
+			RegisteredAt: active, LastActiveAt: active,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	save("old-operator", project, "BlueLake", "old-operator-token", at.Add(-time.Hour))
+	save("current-operator", project, "BlueLake", "current-operator-token", at)
+	save("foreign-operator", foreign, "BlueLake", "foreign-token", at.Add(time.Hour))
+	save("other-recipient", project, "RedStone", "other-recipient-token", at.Add(time.Hour))
+	client := NewClient(WithProjectKey(project))
+	if err := HydrateSessionAgentTokenForProject(t.Context(), client, project, "BlueLake"); err != nil {
+		t.Fatal(err)
+	}
+	if got := client.RegistrationToken(project, "BlueLake"); got != "current-operator-token" {
+		t.Fatalf("standalone session identity was not hydrated: %q", got)
+	}
+	if client.RegistrationToken(foreign, "BlueLake") != "" || client.RegistrationToken(project, "RedStone") != "" {
+		t.Fatal("targeted hydration included another project or recipient")
+	}
+	client.SetRegistrationToken(project, "BlueLake", "registry-token")
+	if err := HydrateSessionAgentTokenForProject(t.Context(), client, project, "BlueLake"); err != nil || client.RegistrationToken(project, "BlueLake") != "registry-token" {
+		t.Fatalf("session fallback replaced an existing registry token: %v", err)
+	}
+	// An explicitly cleared current identity must not resurrect an older
+	// session's credential, and subsequent processes must see token rotation.
+	save("current-operator", project, "BlueLake", "", at.Add(2*time.Hour))
+	cleared := NewClient(WithProjectKey(project))
+	if err := HydrateSessionAgentTokenForProject(t.Context(), cleared, project, "BlueLake"); err != nil || cleared.RegistrationToken(project, "BlueLake") != "" {
+		t.Fatalf("cleared session credential resurrected an older token: %v", err)
+	}
+	save("current-operator", project, "BlueLake", "rotated-token", at.Add(3*time.Hour))
+	rotated := NewClient(WithProjectKey(project))
+	if err := HydrateSessionAgentTokenForProject(t.Context(), rotated, project, "BlueLake"); err != nil || rotated.RegistrationToken(project, "BlueLake") != "rotated-token" {
+		t.Fatalf("new process missed saved token rotation: %v", err)
+	}
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := HydrateSessionAgentTokenForProject(canceled, NewClient(), project, "BlueLake"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled identity lookup continued: %v", err)
+	}
+}
+
 func TestHydrateClientTokensForProjectLargeDirSlugPrecedenceAndCrossProcessFreshness(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)

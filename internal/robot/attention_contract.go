@@ -459,6 +459,7 @@ var AttentionCommands = []AttentionCommand{
 			{Name: "--panes", Type: "string", Required: false, Description: "Scope to pane indices"},
 			{Name: "--type", Type: "string", Required: false, Description: "Filter by agent type"},
 			{Name: "--attention-cursor", Type: "cursor", Required: false, Description: "Cursor handoff for attention-feed waits"},
+			{Name: "--attention-mail-to", Type: "string", Required: false, Description: "Directly observe and filter to one mail recipient in the session project"},
 			{Name: "--profile", Type: "string", Required: false, Description: "Attention profile for attention-feed waits"},
 		},
 		Returns: "WaitOutput with condition, waited_seconds, and matched agents",
@@ -470,6 +471,7 @@ var AttentionCommands = []AttentionCommand{
 		Args: []CommandArg{
 			{Name: "--attention-cursor", Type: "cursor", Required: false, Description: "Continue from a previous attention cursor"},
 			{Name: "--attention-session", Type: "string", Required: false, Description: "Scope to session"},
+			{Name: "--attention-mail-to", Type: "string", Required: false, Description: "Directly observe one recipient in the verified session project, or current project when standalone"},
 			{Name: "--attention-timeout", Type: "duration", Required: false, Description: "Max wait time (default: 5m)"},
 			{Name: "--attention-condition", Type: "string", Required: false, Description: "Condition to wait for: attention, action_required, mail_pending"},
 		},

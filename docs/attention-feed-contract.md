@@ -182,6 +182,36 @@ the project membership resolved when the subscription starts.
 
 ---
 
+### 2.5 Recipient-specific mail waits
+
+`--attention-mail-to=<agent>` selects one existing Agent Mail recipient for
+`--robot-attention` or an attention-based `--robot-wait`. The CLI polls that
+inbox directly within the wait's deadline, so a standalone supervisor can
+receive mail without a resident monitor or a managed worker registration.
+
+```bash
+# From the supervisor's project, wait for new unread mail.
+ntm --robot-attention --attention-mail-to=BlueLake \
+  --attention-condition=mail_pending --attention-cursor=-1
+
+# Combine a session's live pane condition with mail to one recipient.
+ntm --robot-wait=myproject --wait-until=idle,mail_pending \
+  --attention-mail-to=BlueLake --attention-cursor=42
+```
+
+A named session supplies its verified live project; standalone attention uses
+the current project. Recipient matching is case-insensitive and project-scoped.
+Both the wake event and returned digest apply this selector, and the next
+attention command retains it. Other event categories keep their session and
+profile filters. Startup skips the broad project inbox sweep for these waits.
+
+Inbox polling reads bounded headers without marking messages read, sending
+acknowledgements, or registering identities. A start-from-now cursor (`-1`, or
+an omitted cursor for `--robot-wait`) first publishes existing unread mail and
+then establishes its baseline. An explicit cursor, including `0`, replays from
+that cursor and observes newly fetched mail without rebasing. Inbox or durable
+publication failures preserve the undelivered starting cursor for retry.
+
 ## 3. Event Envelope
 
 All events share a normalized envelope:

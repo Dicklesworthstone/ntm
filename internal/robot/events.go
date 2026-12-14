@@ -1,6 +1,7 @@
 package robot
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -553,6 +554,9 @@ func buildAttentionNextCommand(opts AttentionOptions, cursor int64) string {
 	}
 	if opts.Condition != "" && opts.Condition != WaitConditionAttention {
 		parts = append(parts, fmt.Sprintf("--attention-condition=%s", opts.Condition))
+	}
+	if opts.MailTo != "" {
+		parts = append(parts, "--attention-mail-to="+tmux.ShellQuote(opts.MailTo))
 	}
 	return strings.Join(parts, " ")
 }
@@ -1113,6 +1117,11 @@ type AttentionOptions struct {
 	// Session filters attention to a specific session.
 	Session string
 
+	// MailTo limits mail events to one recipient in the verified project.
+	// RefreshMail reads that inbox even when no resident publisher is running.
+	MailTo      string
+	RefreshMail AttentionMailRefresher `json:"-"`
+
 	// Timeout defaults to five minutes. An explicitly set zero waits indefinitely.
 	Timeout    time.Duration
 	TimeoutSet bool
@@ -1253,11 +1262,21 @@ func PrintAttention(opts AttentionOptions) int {
 
 	startTime := time.Now()
 	deadline := startTime.Add(opts.Timeout)
+	refreshCtx := context.Background()
+	if opts.Timeout > 0 {
+		var cancel context.CancelFunc
+		refreshCtx, cancel = context.WithDeadline(refreshCtx, deadline)
+		defer cancel()
+	}
 	readFailure := func(err error) int {
 		nextCommand := buildAttentionNextCommand(opts, opts.SinceCursor)
+		code, reason := ErrCodeInternalError, "error"
+		if opts.Timeout > 0 && !time.Now().Before(deadline) && errors.Is(err, context.DeadlineExceeded) {
+			code, reason = ErrCodeTimeout, "timeout"
+		}
 		return printAttentionResponse(AttentionResponse{
-			RobotResponse: NewErrorResponse(err, ErrCodeInternalError, nextCommand),
-			WakeReason:    "error",
+			RobotResponse: NewErrorResponse(err, code, nextCommand),
+			WakeReason:    reason,
 			WaitedSeconds: time.Since(startTime).Seconds(),
 			Digest:        &AttentionDigest{},
 			CursorInfo: AttentionCursorInfo{
@@ -1267,10 +1286,21 @@ func PrintAttention(opts AttentionOptions) int {
 			},
 		}, 1)
 	}
+	attentionState := attentionWaitState{mailTo: strings.TrimSpace(opts.MailTo)}
+	if opts.ResolveProject != nil && (attentionState.mailTo != "" || (strings.TrimSpace(opts.Session) != "" && attentionWaitNeedsProjectScope([]string{opts.Condition}))) {
+		attentionState.resolveProject = opts.ResolveProject
+	}
+	mailRefreshed := false
 
 	// Resolve start-from-now once. Reusing -1 for the final digest would
 	// discard the events that arrived while this call was waiting.
 	if opts.SinceCursor == -1 {
+		// Existing unread messages establish the baseline; only mail arriving
+		// after it should wake a start-from-now wait.
+		if err := attentionState.refreshMail(refreshCtx, feed, opts.RefreshMail); err != nil {
+			return readFailure(err)
+		}
+		mailRefreshed = true
 		_, cursor, err := feed.Replay(-1, 1)
 		if err != nil {
 			return readFailure(err)
@@ -1283,10 +1313,6 @@ func PrintAttention(opts AttentionOptions) int {
 	var triggerEvent *AttentionEvent
 	var finalCursor = opts.SinceCursor
 	attentionCursor := opts.SinceCursor
-	var attentionState attentionWaitState
-	if strings.TrimSpace(opts.Session) != "" && opts.ResolveProject != nil && attentionWaitNeedsProjectScope([]string{opts.Condition}) {
-		attentionState.resolveProject = opts.ResolveProject
-	}
 
 	// Polling loop for attention conditions
 	for {
@@ -1294,6 +1320,12 @@ func PrintAttention(opts AttentionOptions) int {
 			wakeReason = "timeout"
 			break
 		}
+		if !mailRefreshed {
+			if err := attentionState.refreshMail(refreshCtx, feed, opts.RefreshMail); err != nil {
+				return readFailure(err)
+			}
+		}
+		mailRefreshed = false
 
 		// Check for attention events since our cursor against the same feed we digest.
 		result := checkAttentionConditionsWithFeedAndState(
@@ -1358,6 +1390,7 @@ func PrintAttention(opts AttentionOptions) int {
 	digestOpts := AttentionDigestOptions{
 		Session:             opts.Session,
 		ProjectDir:          attentionState.verifiedProjectDir,
+		MailTo:              attentionState.mailTo,
 		ActionRequiredLimit: opts.ActionRequiredLimit,
 		InterestingLimit:    opts.InterestingLimit,
 		BackgroundLimit:     opts.BackgroundLimit,

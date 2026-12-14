@@ -44,6 +44,7 @@ var (
 	robotDigest                bool   // non-blocking digest of attention state (br-rkh17)
 	robotAttentionSinceCursor  int64  // cursor for --robot-attention
 	robotAttentionSession      string // session filter for --robot-attention
+	robotAttentionMailTo       string // explicit recipient inbox for attention waits
 	robotAttentionTimeout      string // timeout for --robot-attention
 	robotAttentionPoll         string // poll interval for --robot-attention
 	robotAttentionCondition    string // attention condition to wait for
@@ -726,6 +727,7 @@ func registerRobotFlags() {
 	rootCmd.Flags().BoolVar(&robotDigest, "robot-digest", false, "Non-blocking attention digest. Returns counts and top items without waiting. Example: ntm --robot-digest --profile=minimal")
 	rootCmd.Flags().Int64Var(&robotAttentionSinceCursor, "attention-cursor", 0, "Cursor position to wait/digest from. Optional with --robot-attention. Example: --attention-cursor=42")
 	rootCmd.Flags().StringVar(&robotAttentionSession, "attention-session", "", "Filter to specific session. Optional with --robot-attention. Example: --attention-session=myproject")
+	rootCmd.Flags().StringVar(&robotAttentionMailTo, "attention-mail-to", "", "Observe one Agent Mail recipient's inbox without a resident publisher. Use with --robot-attention or attention-feed conditions of --robot-wait. Example: --attention-mail-to=BlueLake --attention-condition=mail_pending")
 	rootCmd.Flags().StringVar(&robotAttentionTimeout, "attention-timeout", "5m", "Maximum wait time. Use 0 to wait indefinitely. Optional with --robot-attention. Example: --attention-timeout=10m")
 	rootCmd.Flags().StringVar(&robotAttentionPoll, "attention-poll", "1s", "Polling interval. Optional with --robot-attention. Example: --attention-poll=500ms")
 	rootCmd.Flags().StringVar(&robotAttentionCondition, "attention-condition", "attention", "Which condition to wait for. Optional with --robot-attention. Values: attention, action_required, mail_pending")

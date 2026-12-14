@@ -21,17 +21,19 @@ type WaitOptions struct {
 	Condition          string // idle, complete, generating, healthy, attention, action_required, etc.
 	Timeout            time.Duration
 	PollInterval       time.Duration
-	PaneSelectors      []string // N, W.P, or %N selectors; empty = all agent panes
-	PaneIndices        []int    // Legacy bare pane indices for internal callers
-	AgentType          string   // Empty = all types
-	WaitForAny         bool     // If true, wait for ANY; otherwise wait for ALL
-	ExitOnError        bool     // If true, exit immediately on ERROR state
-	CountN             int      // With WaitForAny, wait for at least N agents (default 1)
-	RequireTransition  bool     // If true, agents must leave and return to target state
-	SinceCursor        int64    // Attention-based conditions only fire for events after this cursor
-	SinceCursorSet     bool     // True when the caller explicitly supplied SinceCursor, including zero
-	Profile            string   // Filter profile for attention-based conditions (operator, debug, minimal, alerts)
-	WaitID             string   // Optional durable handle that another CLI process can cancel
+	PaneSelectors      []string               // N, W.P, or %N selectors; empty = all agent panes
+	PaneIndices        []int                  // Legacy bare pane indices for internal callers
+	AgentType          string                 // Empty = all types
+	WaitForAny         bool                   // If true, wait for ANY; otherwise wait for ALL
+	ExitOnError        bool                   // If true, exit immediately on ERROR state
+	CountN             int                    // With WaitForAny, wait for at least N agents (default 1)
+	RequireTransition  bool                   // If true, agents must leave and return to target state
+	SinceCursor        int64                  // Attention-based conditions only fire for events after this cursor
+	SinceCursorSet     bool                   // True when the caller explicitly supplied SinceCursor, including zero
+	Profile            string                 // Filter profile for attention-based conditions (operator, debug, minimal, alerts)
+	MailTo             string                 // Optional mail recipient within this session's verified project
+	RefreshMail        AttentionMailRefresher `json:"-"`
+	WaitID             string                 // Optional durable handle that another CLI process can cancel
 	ProductivityWindow time.Duration
 	ConvergedStreak    int
 }
@@ -184,6 +186,10 @@ func GetWaitContext(ctx context.Context, opts WaitOptions) (*WaitResponse, int) 
 
 	var hasAttention, hasConvergence bool
 	var attentionCursor int64
+	attentionStartCursor := opts.SinceCursor
+	if !opts.SinceCursorSet {
+		attentionStartCursor = -1
+	}
 	var convergenceState ConvergenceState
 	var lastProductivity *ProductivityOutput
 	var lastPending []string
@@ -193,7 +199,11 @@ func GetWaitContext(ctx context.Context, opts WaitOptions) (*WaitResponse, int) 
 	// path, so a late observation cannot turn a timeout into success.
 	interruptionResponse := func() *WaitResponse {
 		if err := ctx.Err(); err != nil {
-			return waitContextCanceledResponse(opts, startTime, err)
+			resp := waitContextCanceledResponse(opts, startTime, err)
+			if hasAttention {
+				resp.CursorInfo = &WaitCursorInfo{ObservedCursor: attentionStartCursor, NextCursor: attentionStartCursor}
+			}
+			return resp
 		}
 		if time.Now().Before(deadline) {
 			return nil
@@ -212,10 +222,12 @@ func GetWaitContext(ctx context.Context, opts WaitOptions) (*WaitResponse, int) 
 			AgentsPending: append([]string(nil), lastPending...),
 		}
 		if hasAttention {
-			if lastAttentionResult == nil {
-				lastAttentionResult = newAttentionConditionResult("", attentionCursor, attentionCursor, 0)
+			// No wake payload was delivered. A composed wait may have retained
+			// only some of its witnesses; retry must be able to recover them.
+			resp.CursorInfo = &WaitCursorInfo{ObservedCursor: attentionStartCursor, NextCursor: attentionStartCursor}
+			if lastAttentionResult != nil {
+				resp.CursorInfo.OldestCursor = lastAttentionResult.OldestCursor
 			}
-			resp.CursorInfo = buildWaitCursorInfo(lastAttentionResult)
 		}
 		if hasConvergence {
 			resp.Productivity = lastProductivity
@@ -307,6 +319,41 @@ func GetWaitContext(ctx context.Context, opts WaitOptions) (*WaitResponse, int) 
 	paneConditions, attentionConditions, convergenceConditions := splitWaitConditions(conditions)
 	hasAttention = len(attentionConditions) > 0
 	hasConvergence = len(convergenceConditions) > 0
+	attentionState := attentionWaitState{mailTo: strings.TrimSpace(opts.MailTo)}
+	if strings.TrimSpace(opts.Session) != "" && (attentionState.mailTo != "" || attentionWaitNeedsProjectScope(attentionConditions)) {
+		attentionState.resolveProject = func() (string, error) {
+			panes, err := tmux.GetPanesContext(waitCtx, opts.Session)
+			if err != nil {
+				return "", err
+			}
+			return ResolveLiveSessionProjectContext(waitCtx, opts.Session, panes, PaneCurrentPathContext)
+		}
+	}
+	mailReadFailure := func(err error, cursor int64) *WaitResponse {
+		return &WaitResponse{
+			RobotResponse: NewErrorResponse(err, ErrCodeInternalError, "Retry from the returned attention cursor after Agent Mail is available"),
+			Session:       opts.Session,
+			Condition:     opts.Condition,
+			WaitedSeconds: time.Since(startTime).Seconds(),
+			WaitID:        waitID,
+			Agents:        []WaitAgentInfo{},
+			CursorInfo:    &WaitCursorInfo{ObservedCursor: cursor, NextCursor: cursor},
+		}
+	}
+	mailRefreshed := false
+	if hasAttention && opts.RefreshMail != nil && (!opts.SinceCursorSet || opts.SinceCursor == -1) {
+		// A start-from-now wait must publish existing unread mail before
+		// taking its baseline, including when no resident monitor has run.
+		attentionCursor = opts.SinceCursor
+		err := attentionState.refreshMail(waitCtx, GetAttentionFeed(), opts.RefreshMail)
+		if response := interruptionResponse(); response != nil {
+			return response, 1
+		}
+		if err != nil {
+			return mailReadFailure(err, attentionStartCursor), 1
+		}
+		mailRefreshed = true
+	}
 	attentionCursor, err = initialAttentionWaitCursor(opts, hasAttention)
 	if response := interruptionResponse(); response != nil {
 		return response, 1
@@ -324,7 +371,7 @@ func GetWaitContext(ctx context.Context, opts WaitOptions) (*WaitResponse, int) 
 	}
 	// A failed wait has not delivered its partial witnesses. Retrying from
 	// this resolved start lets composed conditions rebuild that evidence.
-	attentionStartCursor := attentionCursor
+	attentionStartCursor = attentionCursor
 
 	// Set default count for --any mode
 	if opts.WaitForAny && opts.CountN <= 0 {
@@ -344,16 +391,6 @@ func GetWaitContext(ctx context.Context, opts WaitOptions) (*WaitResponse, int) 
 	// Key: paneID, Value: true if agent was in target state at start AND has since left it
 	sawTransition := make(map[string]bool)
 	initiallyInTarget := make(map[string]bool)
-	var attentionState attentionWaitState
-	if strings.TrimSpace(opts.Session) != "" && attentionWaitNeedsProjectScope(attentionConditions) {
-		attentionState.resolveProject = func() (string, error) {
-			panes, err := tmux.GetPanesContext(waitCtx, opts.Session)
-			if err != nil {
-				return "", err
-			}
-			return ResolveLiveSessionProjectContext(waitCtx, opts.Session, panes, PaneCurrentPathContext)
-		}
-	}
 
 	for {
 		if response := interruptionResponse(); response != nil {
@@ -515,6 +552,16 @@ func GetWaitContext(ctx context.Context, opts WaitOptions) (*WaitResponse, int) 
 
 		attentionMet := !hasAttention
 		if hasAttention {
+			if !mailRefreshed && attentionState.completed == nil {
+				err := attentionState.refreshMail(waitCtx, GetAttentionFeed(), opts.RefreshMail)
+				if response := interruptionResponse(); response != nil {
+					return response, 1
+				}
+				if err != nil {
+					return mailReadFailure(err, attentionStartCursor), 1
+				}
+			}
+			mailRefreshed = false
 			// Event predicates latch once witnessed; pane and convergence
 			// predicates below must still hold in the current poll. Do not
 			// consume later events while waiting for those live predicates.
@@ -1069,6 +1116,32 @@ func checkAttentionConditionsWithFeedAndState(feed *AttentionFeed, conditions []
 		}
 		scope.ProjectDir = waitState.verifiedProjectDir
 	}
+	mailTo := ""
+	if waitState != nil {
+		mailTo = strings.TrimSpace(waitState.mailTo)
+		if mailTo != "" {
+			if waitState.verifiedProjectDir == "" && waitState.resolveProject != nil {
+				project, err := waitState.resolveProject()
+				if err != nil {
+					result.ReplayError = fmt.Errorf("resolve recipient mail project: %w", err)
+					return result
+				}
+				waitState.verifiedProjectDir = canonicalAttentionProject(project)
+			}
+			if project := waitState.verifiedProjectDir; project != "" {
+				if scope.ProjectDir != "" && scope.ProjectDir != project {
+					result.ReplayError = errors.New("recipient mail project disagrees with session inventory")
+					return result
+				}
+				scope.ProjectDir = project
+			}
+			if scope.ProjectDir == "" {
+				result.ReplayError = errors.New("recipient mail requires a verified project directory")
+				return result
+			}
+			waitState.verifiedProjectDir = scope.ProjectDir
+		}
+	}
 
 	// A failed read consumes nothing. In particular, the oldest retained
 	// cursor is resync metadata, not an event the caller has inspected.
@@ -1093,11 +1166,12 @@ func checkAttentionConditionsWithFeedAndState(feed *AttentionFeed, conditions []
 
 	result.Details["raw_event_count"] = len(events)
 
-	// Filter by session if specified
-	if session != "" {
+	// Recipient names are project-local. A same-named recipient in another
+	// project must never wake this wait, including a standalone supervisor.
+	if session != "" || mailTo != "" {
 		filtered := make([]AttentionEvent, 0)
 		for _, ev := range events {
-			if scope.Matches(ev) {
+			if scope.Matches(ev) && attentionEventMatchesMailRecipient(ev, mailTo, scope.ProjectDir) {
 				filtered = append(filtered, ev)
 			}
 		}
@@ -1112,6 +1186,10 @@ func checkAttentionConditionsWithFeedAndState(feed *AttentionFeed, conditions []
 	}
 	if profile != "" {
 		result.Details["profile"] = profile
+	}
+	if mailTo != "" {
+		result.Details["mail_to"] = mailTo
+		result.Details["project_dir"] = scope.ProjectDir
 	}
 
 	if waitState == nil {

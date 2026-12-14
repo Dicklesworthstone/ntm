@@ -28,6 +28,7 @@ func TestRobotWaitStartupProjectionSelection(t *testing.T) {
 	tests := []struct {
 		name        string
 		conditions  string
+		mailTo      string
 		withStatus  bool
 		wantRefresh bool
 	}{
@@ -36,6 +37,9 @@ func TestRobotWaitStartupProjectionSelection(t *testing.T) {
 		{name: "pane mixture", conditions: "stalled,rate_limit_lifted"},
 		{name: "convergence", conditions: "converged"},
 		{name: "attention", conditions: "mail_pending", wantRefresh: true},
+		{name: "selected recipient", conditions: "mail_pending", mailTo: "BlueLake"},
+		{name: "selected recipient mixed wait", conditions: "idle,mail_pending", mailTo: "BlueLake"},
+		{name: "selected recipient with status", conditions: "mail_pending", mailTo: "BlueLake", withStatus: true, wantRefresh: true},
 		{name: "mixed attention", conditions: "stalled,mail_pending", wantRefresh: true},
 		{name: "invalid", conditions: "stalled,unknown", wantRefresh: true},
 		{name: "other projection surface", conditions: "stalled", withStatus: true, wantRefresh: true},
@@ -45,12 +49,18 @@ func TestRobotWaitStartupProjectionSelection(t *testing.T) {
 			cmd := &cobra.Command{Use: "ntm"}
 			cmd.Flags().String("robot-wait", "", "")
 			cmd.Flags().String("wait-until", "idle", "")
+			cmd.Flags().String("attention-mail-to", "", "")
 			cmd.Flags().Bool("robot-status", false, "")
 			if err := cmd.Flags().Set("robot-wait", "session"); err != nil {
 				t.Fatal(err)
 			}
 			if err := cmd.Flags().Set("wait-until", tt.conditions); err != nil {
 				t.Fatal(err)
+			}
+			if tt.mailTo != "" {
+				if err := cmd.Flags().Set("attention-mail-to", tt.mailTo); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if tt.withStatus {
 				if err := cmd.Flags().Set("robot-status", "true"); err != nil {

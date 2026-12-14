@@ -744,6 +744,55 @@ func HydrateClientTokensForProject(c *Client, projectKey string) {
 	}
 }
 
+// HydrateSessionAgentTokenForProject supplements registry hydration for a
+// named recipient saved only as a session identity. It does not need a live
+// tmux session or create a remote identity. Existing registry tokens win;
+// otherwise the most recently active matching project/recipient record wins,
+// including an empty token that supersedes an older saved credential.
+func HydrateSessionAgentTokenForProject(ctx context.Context, c *Client, projectKey, agentName string) error {
+	if ctx == nil {
+		return errors.New("session identity hydration requires a context")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	projectKey, agentName = canonicalCleanProjectKey(projectKey), strings.TrimSpace(agentName)
+	if c == nil || projectKey == "" || agentName == "" || c.RegistrationToken(projectKey, agentName) != "" {
+		return nil
+	}
+	entries, err := os.ReadDir(getSessionsBaseDir())
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("read saved mail session identities: %w", err)
+	}
+	var best *SessionAgentInfo
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !entry.IsDir() {
+			continue
+		}
+		info, err := LoadSessionAgent(entry.Name(), projectKey)
+		if err != nil || info == nil || info.AgentName != agentName || !ProjectKeysEquivalent(info.ProjectKey, projectKey) {
+			continue
+		}
+		if best == nil || info.LastActiveAt.After(best.LastActiveAt) ||
+			(info.LastActiveAt.Equal(best.LastActiveAt) && info.RegisteredAt.After(best.RegisteredAt)) {
+			best = info
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if best != nil && best.RegistrationToken != "" {
+		c.SetRegistrationToken(projectKey, agentName, best.RegistrationToken)
+	}
+	return nil
+}
+
 // SetRegistrationToken stores the token for an agent on the registry
 // (in-memory). Callers must Save() afterwards to persist.
 func (r *SessionAgentRegistry) SetRegistrationToken(agentName, token string) {

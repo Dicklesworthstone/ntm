@@ -1259,6 +1259,13 @@ func robotPersistenceRefreshesProjection(cmd *cobra.Command) bool {
 			return
 		}
 		surfaces++
+		if cmd.Flags().Changed("attention-mail-to") && (f.Name == "robot-attention" || f.Name == "robot-wait") {
+			// The selected inbox is refreshed under the wait's own deadline.
+			// A startup projection would sweep unrelated recipients first and
+			// can spend the entire wait budget before scoped polling begins.
+			exempt++
+			return
+		}
 		if f.Name == "robot-wait" {
 			conditions, err := cmd.Flags().GetString("wait-until")
 			if err == nil && robotWaitCanSkipProjection(conditions) {
