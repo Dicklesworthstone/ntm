@@ -256,6 +256,21 @@ func dispatchRobotInspectionAndOps(cmd *cobra.Command, args []string) bool {
 			Condition:    robotAttentionCondition,
 			Profile:      robotProfile,
 		}
+		if session != "" {
+			baseCtx := cmd.Context()
+			if baseCtx == nil {
+				baseCtx = context.Background()
+			}
+			opts.ResolveProject = func() (string, error) {
+				resolveCtx, cancel := context.WithTimeout(baseCtx, 5*time.Second)
+				defer cancel()
+				panes, err := tmux.GetPanesContext(resolveCtx, session)
+				if err != nil {
+					return "", err
+				}
+				return robot.ResolveLiveSessionProjectContext(resolveCtx, session, panes, robot.PaneCurrentPathContext)
+			}
+		}
 		exitCode := robot.PrintAttention(opts)
 		recordLegacyRobotExit(exitCode)
 		return true

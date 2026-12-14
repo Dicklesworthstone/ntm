@@ -2,6 +2,7 @@ package robot
 
 import (
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -607,5 +608,64 @@ func TestAttentionRejectsNegativeTimeout(t *testing.T) {
 	}
 	if code != 1 || out.Success || out.ErrorCode != ErrCodeInvalidFlag {
 		t.Fatalf("exit=%d, response=%s", code, stdout)
+	}
+}
+
+func TestPrintAttentionColdStartResolvesProjectScopedMailAndPreservesCursorOnFailure(t *testing.T) {
+	store := newTestAttentionStore(t)
+	if row, err := store.GetRuntimeSession("cold-attn"); err != nil || row != nil {
+		t.Fatalf("expected unobserved runtime session: row=%+v err=%v", row, err)
+	}
+	feed := NewAttentionFeed(AttentionFeedConfig{JournalSize: 100, RetentionPeriod: time.Hour}, WithAttentionStore(store))
+	t.Cleanup(feed.Stop)
+
+	project, unrelated := t.TempDir(), t.TempDir()
+	start := feed.Append(waitStateActionEvent(0))
+	feed.PublishMailPending(unrelated, "OtherSender", "OtherAgent", "Wrong project", 1, "")
+	want := feed.PublishMailPending(project, "GreenStone", "BlueLake", "Headless mail", 2, "")
+
+	// When project resolution fails on cold start, cursor must stay at start.Cursor.
+	failedResp, failedCode := captureAttentionReplayResponse(t, AttentionOptions{
+		Feed:         feed,
+		SinceCursor:  start.Cursor,
+		Session:      "cold-attn",
+		Condition:    WaitConditionMailPending,
+		Timeout:      time.Second,
+		PollInterval: time.Millisecond,
+		ResolveProject: func() (string, error) {
+			return "", errors.New("tmux unavailable")
+		},
+	})
+	if failedCode != 1 || failedResp.Success || failedResp.WakeReason != "error" ||
+		failedResp.CursorInfo.StartCursor != start.Cursor || failedResp.CursorInfo.EndCursor != start.Cursor {
+		t.Fatalf("cold-start failure did not preserve cursor: code=%d resp=%+v", failedCode, failedResp)
+	}
+
+	// Retrying from the preserved cursor once project resolves must wake on the project's mail
+	// and keep the matched event in the digest while excluding the unrelated project's mail.
+	resolveCalls := 0
+	okResp, okCode := captureAttentionReplayResponse(t, AttentionOptions{
+		Feed:         feed,
+		SinceCursor:  failedResp.CursorInfo.EndCursor,
+		Session:      "cold-attn",
+		Condition:    WaitConditionMailPending,
+		Timeout:      time.Second,
+		PollInterval: time.Millisecond,
+		ResolveProject: func() (string, error) {
+			resolveCalls++
+			return project, nil
+		},
+	})
+	if okCode != 0 || !okResp.Success || okResp.WakeReason != "attention" || okResp.MatchedCondition != WaitConditionMailPending {
+		t.Fatalf("cold-start PrintAttention did not wake: code=%d resp=%+v", okCode, okResp)
+	}
+	if okResp.TriggerEvent == nil || okResp.TriggerEvent.Cursor != want.Cursor {
+		t.Fatalf("trigger_event = %+v, want cursor %d", okResp.TriggerEvent, want.Cursor)
+	}
+	if okResp.Digest == nil || okResp.Digest.EventCount != 1 {
+		t.Fatalf("digest = %+v, want exactly 1 event from matching project", okResp.Digest)
+	}
+	if resolveCalls != 1 {
+		t.Fatalf("ResolveProject called %d times, want 1", resolveCalls)
 	}
 }

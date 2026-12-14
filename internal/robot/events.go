@@ -68,6 +68,10 @@ type EventsOptions struct {
 	// Store overrides the process-global projection store when ExplicitStore is true.
 	Store         *state.Store `json:"-"`
 	ExplicitStore bool         `json:"-"`
+
+	// ResolveProject optionally resolves a validated live session's project
+	// directory when the durable runtime inventory has not observed it yet.
+	ResolveProject func() (string, error) `json:"-"`
 }
 
 // EventsOutput is the JSON response for --robot-events.
@@ -779,6 +783,10 @@ type DigestOptions struct {
 	// Store overrides the process-global projection store when ExplicitStore is true.
 	Store         *state.Store `json:"-"`
 	ExplicitStore bool         `json:"-"`
+
+	// ResolveProject optionally resolves a validated live session's project
+	// directory when the durable runtime inventory has not observed it yet.
+	ResolveProject func() (string, error) `json:"-"`
 }
 
 // DigestResponse is the JSON response for --robot-digest.
@@ -1140,6 +1148,10 @@ type AttentionOptions struct {
 	// Store overrides the process-global projection store when ExplicitStore is true.
 	Store         *state.Store `json:"-"`
 	ExplicitStore bool         `json:"-"`
+
+	// ResolveProject optionally resolves a validated live session's project
+	// directory when the durable runtime inventory has not observed it yet.
+	ResolveProject func() (string, error) `json:"-"`
 }
 
 // AttentionResponse is the JSON response for --robot-attention.
@@ -1271,6 +1283,10 @@ func PrintAttention(opts AttentionOptions) int {
 	var triggerEvent *AttentionEvent
 	var finalCursor = opts.SinceCursor
 	attentionCursor := opts.SinceCursor
+	var attentionState attentionWaitState
+	if strings.TrimSpace(opts.Session) != "" && opts.ResolveProject != nil && attentionWaitNeedsProjectScope([]string{opts.Condition}) {
+		attentionState.resolveProject = opts.ResolveProject
+	}
 
 	// Polling loop for attention conditions
 	for {
@@ -1280,12 +1296,13 @@ func PrintAttention(opts AttentionOptions) int {
 		}
 
 		// Check for attention events since our cursor against the same feed we digest.
-		result := checkAttentionConditionsWithFeed(
+		result := checkAttentionConditionsWithFeedAndState(
 			feed,
 			[]string{opts.Condition},
 			attentionCursor,
 			opts.Session,
 			opts.Profile,
+			&attentionState,
 		)
 		if result != nil && result.CursorExpired != nil {
 			cursorErr := result.CursorExpired
@@ -1340,6 +1357,7 @@ func PrintAttention(opts AttentionOptions) int {
 	// Build digest from the cursor window
 	digestOpts := AttentionDigestOptions{
 		Session:             opts.Session,
+		ProjectDir:          attentionState.verifiedProjectDir,
 		ActionRequiredLimit: opts.ActionRequiredLimit,
 		InterestingLimit:    opts.InterestingLimit,
 		BackgroundLimit:     opts.BackgroundLimit,

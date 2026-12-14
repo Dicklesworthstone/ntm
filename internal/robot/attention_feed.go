@@ -2025,7 +2025,11 @@ func (f *AttentionFeed) Digest(sinceCursor int64, opts AttentionDigestOptions) (
 	if err != nil {
 		return nil, err
 	}
-	opts.ProjectDir = scope.ProjectDir
+	if scope.ProjectDir != "" {
+		opts.ProjectDir = scope.ProjectDir
+	} else {
+		opts.ProjectDir = canonicalAttentionProject(opts.ProjectDir)
+	}
 	limit := f.Stats().Count
 	if limit < 1 {
 		limit = 1
