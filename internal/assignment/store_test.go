@@ -91,6 +91,48 @@ func seedPaneContinuation(t *testing.T) (*AssignmentStore, *Assignment) {
 	return store, original
 }
 
+func TestPaneContinuationPreflight(t *testing.T) {
+	t.Parallel()
+	store, original := seedPaneContinuation(t)
+	owner, err := store.PreflightPaneContinuation("%7")
+	if err != nil || !reflect.DeepEqual(owner, original) {
+		t.Fatalf("preflight lost the delivered owner: %+v, %v", owner, err)
+	}
+	owner.ReservationIDs[0] = 999
+	if !reflect.DeepEqual(store.Get(original.BeadID), original) {
+		t.Fatal("preflight modified the assignment or exposed live reservation handles")
+	}
+	for _, tc := range []struct {
+		name string
+		edit func(*Assignment)
+	}{
+		{"unknown claim", func(a *Assignment) { a.ClaimState = ClaimUnknown }},
+		{"missing receipt", func(a *Assignment) { a.DispatchReceiptID = "" }},
+		{"releasing", func(a *Assignment) { a.ClearState = ClearStateReservationReleasing }},
+		{"partial lease", func(a *Assignment) { a.ReservationCompleted = false }},
+		{"changed agent", func(a *Assignment) { a.ReservationAgent = "GreenRiver" }},
+		{"unknown delivery after failure", func(a *Assignment) { a.Status, a.DispatchState = StatusFailed, DispatchSending }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			row := cloneAssignment(original)
+			tc.edit(row)
+			store.Assignments[row.BeadID] = row
+			if _, err := store.PreflightPaneContinuation("%7"); err == nil {
+				t.Fatal("admitted an unresolved owner")
+			}
+			if other, err := store.PreflightPaneContinuation("%8"); err != nil || other != nil {
+				t.Fatalf("unrelated unassigned pane blocked: %+v, %v", other, err)
+			}
+		})
+	}
+	other := cloneAssignment(original)
+	other.BeadID = "bd-other"
+	store.Assignments[original.BeadID], store.Assignments[other.BeadID] = original, other
+	if _, err := store.PreflightPaneContinuation("%7"); err == nil {
+		t.Fatal("two active assignments cannot share a continuation")
+	}
+}
+
 func TestPaneContinuationPreservesDeliveredOwnershipAcrossReload(t *testing.T) {
 	t.Parallel()
 	store, original := seedPaneContinuation(t)
@@ -114,6 +156,9 @@ func TestPaneContinuationPreservesDeliveredOwnershipAcrossReload(t *testing.T) {
 	}
 	current = store.Get(original.BeadID)
 	for _, target := range []string{"%7", "%19"} {
+		if _, err := store.PreflightPaneContinuation(target); !errors.Is(err, ErrPaneContinuationPending) {
+			t.Fatalf("pending target %s preflight = %v", target, err)
+		}
 		occupied, err := activeAssignmentForTarget(store.List(), "another-bead", target)
 		if err != nil || occupied == nil || occupied.BeadID != original.BeadID {
 			t.Fatalf("pending target %s = %+v, %v", target, occupied, err)

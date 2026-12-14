@@ -2616,6 +2616,55 @@ func validatePaneContinuation(a *Assignment) error {
 	return nil
 }
 
+// PreflightPaneContinuation returns the sole transferable owner of a physical
+// pane, or nil for an unassigned pane. It never fences the pane or changes the
+// ledger. BeginPaneContinuation must still revalidate the owner under lock.
+func (s *AssignmentStore) PreflightPaneContinuation(source string) (*Assignment, error) {
+	if !isPhysicalPaneOccupancyKey(source) {
+		return nil, errors.New("pane continuation requires a physical source pane")
+	}
+	var owned *Assignment
+	// Include terminal rows still occupying a pane after an uncertain send,
+	// and both endpoints of a handoff in progress.
+	for _, candidate := range s.ListForTerminalReconciliation() {
+		occupied, err := assignmentOccupiesTarget(candidate, source)
+		if err != nil {
+			return nil, fmt.Errorf("cannot verify active assignment %s physical owner: %w", candidate.BeadID, err)
+		}
+		if !occupied {
+			continue
+		}
+		if owned != nil {
+			return nil, errors.New("source pane has multiple active assignments")
+		}
+		if candidate.HasPendingPaneContinuation() {
+			return nil, ErrPaneContinuationPending
+		}
+		if err := validatePaneContinuationOwner(candidate, source); err != nil {
+			return nil, err
+		}
+		owned = candidate
+	}
+	return owned, nil
+}
+
+func validatePaneContinuationOwner(current *Assignment, source string) error {
+	if current.ClearState != ClearStateNone || current.PendingCompletionEventID != "" ||
+		(current.Status != StatusAssigned && current.Status != StatusWorking) || current.DispatchState != DispatchSent ||
+		current.DispatchTarget != source || current.OccupancyKey != source || strings.TrimSpace(current.IdempotencyKey) == "" ||
+		strings.TrimSpace(current.ClaimActor) == "" || strings.TrimSpace(current.DispatchReceiptID) == "" ||
+		effectiveClaimState(current) != ClaimClaimed || current.ReservationState == ReservationReserving || current.ReservationState == ReservationUnknown {
+		return errors.New("pane continuation requires an unambiguous active delivered assignment with no cleanup or unresolved claim/reservation")
+	}
+	if current.ReservationRequired || assignmentHasReservationHandles(current) {
+		if strings.TrimSpace(current.AgentName) == "" || current.ReservationState != ReservationReserved || !current.ReservationCompleted || current.ReservationAgent != current.AgentName ||
+			current.ReservationTarget != source || len(current.ReservationIDs) == 0 || len(current.ReservedPaths) == 0 {
+			return errors.New("pane continuation requires exact completed reservation ownership")
+		}
+	}
+	return nil
+}
+
 // BeginPaneContinuation fences a delivered generation before replacement
 // creation. token is the caller's durable rotation execution identity. The
 // returned applied flag also acknowledges an identical already-durable phase.
@@ -2719,18 +2768,8 @@ func (s *AssignmentStore) mutatePaneContinuation(ctx context.Context, observed *
 	if source != currentSource || current.ReservationTarget != observed.ReservationTarget {
 		return nil, false, nil
 	}
-	if current.ClearState != ClearStateNone || current.PendingCompletionEventID != "" ||
-		(current.Status != StatusAssigned && current.Status != StatusWorking) || current.DispatchState != DispatchSent ||
-		current.DispatchTarget != source || current.OccupancyKey != source || strings.TrimSpace(current.IdempotencyKey) == "" ||
-		strings.TrimSpace(current.ClaimActor) == "" || strings.TrimSpace(current.DispatchReceiptID) == "" ||
-		effectiveClaimState(current) != ClaimClaimed || current.ReservationState == ReservationReserving || current.ReservationState == ReservationUnknown {
-		return nil, false, errors.New("pane continuation requires an unambiguous active delivered assignment with no cleanup or unresolved claim/reservation")
-	}
-	if current.ReservationRequired || assignmentHasReservationHandles(current) {
-		if strings.TrimSpace(current.AgentName) == "" || current.ReservationState != ReservationReserved || !current.ReservationCompleted || current.ReservationAgent != current.AgentName ||
-			current.ReservationTarget != source || len(current.ReservationIDs) == 0 || len(current.ReservedPaths) == 0 {
-			return nil, false, errors.New("pane continuation requires exact completed reservation ownership")
-		}
+	if err := validatePaneContinuationOwner(current, source); err != nil {
+		return nil, false, err
 	}
 	if current.HasPendingPaneContinuation() && current.PaneContinuation.Token != token {
 		return nil, false, fmt.Errorf("%w: %s belongs to another rotation", ErrPaneContinuationPending, current.BeadID)

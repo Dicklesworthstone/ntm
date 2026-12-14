@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Dicklesworthstone/ntm/internal/assignment"
 	"github.com/Dicklesworthstone/ntm/internal/config"
 	ntmctx "github.com/Dicklesworthstone/ntm/internal/context"
 	"github.com/Dicklesworthstone/ntm/internal/robot"
@@ -158,6 +159,54 @@ func codPane(id, title string) tmux.Pane {
 // idleCapture is a fresh capture of an idle agent pane: no live spinner, no
 // rate limit chatter, no interactive gate, empty composer.
 const idleCapture = "● Done. All tests pass.\n\n❯ \n"
+
+func TestRotationCheckerDefersUntilAssignmentDelivery(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	pending := redirectPendingStore(t)
+	cwd := "/Users/x/rotation"
+	seedCodexTranscript(t, home, cwd, 240000, 258400)
+	pane := codPane(testPaneID(t), "rotsess__cod_1")
+	panes := []tmux.Pane{pane}
+	env := newRotationTestEnv(t, 80, true, panes, map[string]string{pane.ID: cwd}, map[string]string{pane.ID: "› \n"}, nil)
+	ledger := assignment.NewStore(env.rc.session)
+	row := &assignment.Assignment{
+		BeadID: "bd-rotation", AgentType: "codex", AgentName: "BlueLake", AssignedAt: time.Now().UTC(),
+		Status: assignment.StatusClaimed, IdempotencyKey: "generation", ClaimState: assignment.ClaimClaimed,
+		ClaimActor: "BlueLake/ntm-generation", OccupancyKey: pane.ID, DispatchTarget: pane.ID,
+		DispatchState: assignment.DispatchPending, PendingPrompt: "continue",
+	}
+	ledger.Assignments[row.BeadID] = row
+	if err := ledger.Save(); err != nil {
+		t.Fatal(err)
+	}
+	checkDeferred := func(reason string) {
+		t.Helper()
+		decisions := env.rc.runOnce(t.Context())
+		if len(decisions) != 1 || decisions[0].Action != "skipped" || decisions[0].SkipReason != reason || len(env.confirmed) != 0 {
+			t.Fatalf("wanted %s before enqueue, got decisions=%+v confirmed=%v", reason, decisions, env.confirmed)
+		}
+		if got, err := pending.Get(pane.Title); err != nil || got != nil || env.rc.rotator.HasPendingRotation(pane.Title) {
+			t.Fatalf("deferred rotation left pending state: %+v, %v", got, err)
+		}
+	}
+	checkDeferred("assignment_not_ready")
+	if err := ledger.RecordAtomicDispatchStarted(assignment.DispatchRequest{
+		BeadID: row.BeadID, IdempotencyKey: row.IdempotencyKey, Target: pane.ID,
+	}, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	checkDeferred("assignment_not_ready")
+	if err := ledger.RecordAtomicDispatchSent(row.BeadID, row.IdempotencyKey, "continue", assignment.DispatchReceipt{DeliveryID: "delivered"}, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	panes[0].RotationToken = "other-rotation"
+	checkDeferred("rotation_fenced")
+	panes[0].RotationToken = ""
+	if got := env.rc.runOnce(t.Context()); len(got) != 1 || got[0].Action != "auto_confirmed" || len(env.confirmed) != 1 {
+		t.Fatalf("delivery did not release the rotation: %+v, confirmations=%v", got, env.confirmed)
+	}
+}
 
 func TestRotationCheckerDefersOwnedJobsUntilNewestFooterClears(t *testing.T) {
 	for _, tc := range []struct {

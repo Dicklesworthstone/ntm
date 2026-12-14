@@ -1625,19 +1625,9 @@ func (r *Rotator) beginRotationOwnership(ctx stdcontext.Context, session string,
 	if err := store.LoadStrict(); err != nil {
 		return nil, err
 	}
-	var owned *assignment.Assignment
-	for _, candidate := range store.ListActive() {
-		paneID, err := assignment.CanonicalPaneIdentity(candidate)
-		if err != nil {
-			return nil, fmt.Errorf("cannot verify active assignment %s physical owner: %w", candidate.BeadID, err)
-		}
-		if paneID != source.ID {
-			continue
-		}
-		if owned != nil {
-			return nil, errors.New("source pane has multiple active assignments")
-		}
-		owned = candidate
+	owned, err := store.PreflightPaneContinuation(source.ID)
+	if err != nil {
+		return nil, err
 	}
 	registry, err := agentmail.LoadBestSessionAgentRegistry(session, workDir, observedDir)
 	if err != nil {

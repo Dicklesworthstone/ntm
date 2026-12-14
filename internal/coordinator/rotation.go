@@ -29,6 +29,7 @@ import (
 
 	"github.com/Dicklesworthstone/ntm/internal/agent"
 	"github.com/Dicklesworthstone/ntm/internal/alerts"
+	"github.com/Dicklesworthstone/ntm/internal/assignment"
 	"github.com/Dicklesworthstone/ntm/internal/config"
 	ntmctx "github.com/Dicklesworthstone/ntm/internal/context"
 	"github.com/Dicklesworthstone/ntm/internal/models"
@@ -435,6 +436,26 @@ func (rc *rotationChecker) checkPane(ctx context.Context, pane tmux.Pane, usage 
 			rc.reportSkip(decision)
 			return decision, true
 		}
+	}
+
+	// An idle composer can coincide with a claim, dispatch or cleanup in
+	// progress. Defer before creating a durable request: a failed confirmation
+	// would otherwise require an explicit retry even after delivery (#425).
+	// The rotator rechecks ownership under the target lock at execution time.
+	if pane.RotationToken != "" {
+		decision.SkipReason = "rotation_fenced"
+	} else if ledger, err := assignment.LoadStoreStrictReadOnly(rc.session); err != nil {
+		decision.SkipReason = "assignment_ledger_unavailable"
+	} else if _, err := ledger.PreflightPaneContinuation(pane.ID); err != nil {
+		decision.SkipReason = "assignment_not_ready"
+	}
+	if ctx.Err() != nil {
+		return rotationDecision{}, false
+	}
+	if decision.SkipReason != "" {
+		decision.Action = "skipped"
+		rc.reportSkip(decision)
+		return decision, true
 	}
 
 	pending := rc.enqueue(decision.AgentID, pane.ID, pct, triggers)
