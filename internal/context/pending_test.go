@@ -151,6 +151,18 @@ func TestPendingLegacyFailedRotationAbortIsAtomicAndFenced(t *testing.T) {
 	if replayed != *completed.Result {
 		t.Fatalf("restarted recovery did not replay its saved outcome: %+v", replayed)
 	}
+	confirmed, unlock, err := reloaded.BeginConfirmation(t.Context(), pending.AgentID, ConfirmRotate, true)
+	if err != nil {
+		t.Fatalf("confirmation could not replay a valid legacy abort: %v", err)
+	}
+	unlock()
+	if confirmed.Result == nil || *confirmed.Result != *completed.Result || confirmed.ExecutionID != pending.ExecutionID {
+		t.Fatalf("confirmation replaced the legacy abort receipt: %+v", confirmed)
+	}
+	after, err = os.ReadFile(store.storagePath)
+	if err != nil || !bytes.Equal(committed, after) {
+		t.Fatalf("legacy abort replay changed the committed receipt: %v", err)
+	}
 	for _, decision := range []struct {
 		action RotationResolutionAction
 		reason string
@@ -199,9 +211,13 @@ func TestPendingLegacyFailedRotationAbortRejectsUnprovenRecords(t *testing.T) {
 		{"queued request", func(e *StoredPendingRotation) { e.ExecutionState = "" }},
 		{"completed execution", func(e *StoredPendingRotation) { e.ExecutionState = RotationStateCompleted }},
 		{"different action", func(e *StoredPendingRotation) { e.SelectedAction = ConfirmCompact }},
+		{"missing action", func(e *StoredPendingRotation) { e.SelectedAction = "" }},
+		{"missing execution", func(e *StoredPendingRotation) { e.ExecutionID = "" }},
 		{"missing failure result", func(e *StoredPendingRotation) { e.Result = nil }},
 		{"successful result", func(e *StoredPendingRotation) { e.Result.Success = true }},
 		{"ambiguous result", func(e *StoredPendingRotation) { e.Result.State = RotationStateInProgress }},
+		{"rotation still due", func(e *StoredPendingRotation) { e.Result.RotationDue = true }},
+		{"record-only result", func(e *StoredPendingRotation) { e.Result.RecordOnly = true }},
 		{"different original agent", func(e *StoredPendingRotation) { e.Result.OldAgentID = "other-worker" }},
 		{"different original pane", func(e *StoredPendingRotation) { e.Result.OldPaneID = "%555" }},
 		{"existing resolution", func(e *StoredPendingRotation) { e.Result.ResolutionAction = RotationResolutionAccept }},
@@ -209,6 +225,7 @@ func TestPendingLegacyFailedRotationAbortRejectsUnprovenRecords(t *testing.T) {
 		{"orphan continuation manifest", func(e *StoredPendingRotation) {
 			e.ContinuationManifest = &resilience.AgentConfig{PaneID: e.PaneID, Command: "private original command"}
 		}},
+		{"incomplete abort", func(e *StoredPendingRotation) { e.LegacyAbort = &LegacyRotationAbort{} }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -267,6 +284,113 @@ func TestLegacyRotationAbortRefreshesRunningRotator(t *testing.T) {
 	if _, release, err := store.BeginResolution(t.Context(), pending.AgentID, pending.ExecutionID, RotationResolutionAbort, "inspected old replacement"); err == nil {
 		release()
 		t.Fatal("old execution ID consumed the next eligible rotation")
+	}
+}
+
+func TestLegacyRotationAbortCacheRequiresMatchingReceipt(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		missingJournal bool
+		change         func(*StoredPendingRotation)
+	}{
+		{name: "missing journal", missingJournal: true},
+		{name: "missing abort receipt", change: func(e *StoredPendingRotation) { e.LegacyAbort = nil }},
+		{name: "different execution", change: func(e *StoredPendingRotation) { e.ExecutionID = "different-execution" }},
+		{name: "inconsistent abort receipt", change: func(e *StoredPendingRotation) { e.LegacyAbort.FailedResult.OldPaneID = "%2" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			store := NewPendingRotationStoreWithPath(filepath.Join(root, "pending.jsonl"))
+			oldStore := DefaultPendingRotationStore
+			DefaultPendingRotationStore = store
+			t.Cleanup(func() { DefaultPendingRotationStore = oldStore })
+			pending := makeLegacyFailedRotation(root)
+			if err := store.Add(pending); err != nil {
+				t.Fatal(err)
+			}
+			running := NewRotator(RotatorConfig{})
+			if err := running.LoadPendingFromStore(); err != nil {
+				t.Fatal(err)
+			}
+			cached := running.GetPendingRotation(pending.AgentID)
+			if cached == nil {
+				t.Fatal("failed execution was not cached")
+			}
+			completed, release, err := store.BeginResolution(t.Context(), pending.AgentID, pending.ExecutionID, RotationResolutionAbort, "inspected old replacement")
+			if err != nil {
+				t.Fatal(err)
+			}
+			release()
+			if tc.missingJournal {
+				store.storagePath = filepath.Join(root, "missing.jsonl")
+			} else {
+				entry := FromPendingRotation(completed)
+				tc.change(entry)
+				writePendingJournalFixture(t, store, *entry)
+			}
+			before, beforeErr := os.ReadFile(store.storagePath)
+			if beforeErr != nil && !os.IsNotExist(beforeErr) {
+				t.Fatal(beforeErr)
+			}
+			if got := running.GetPendingRotation(pending.AgentID); got != cached || !running.HasPendingRotation(pending.AgentID) {
+				t.Fatalf("unverified recovery evicted the cached failure: %+v", got)
+			}
+			if running.ReconcilePendingRotation(pending.AgentID, cached, nil) {
+				t.Fatal("absence from visible pending state was treated as a completed recovery")
+			}
+			if got := running.EnqueuePendingRotation(pending.SessionName, pending.AgentID, pending.PaneID, 95, nil, root); got != cached {
+				t.Fatalf("unverified recovery allowed a new rotation: %+v", got)
+			}
+			after, err := os.ReadFile(store.storagePath)
+			if !bytes.Equal(before, after) || os.IsNotExist(err) != os.IsNotExist(beforeErr) || err != nil && !os.IsNotExist(err) {
+				t.Fatalf("cache refresh changed the durable evidence: %v", err)
+			}
+		})
+	}
+}
+
+func TestLegacyRotationAbortCacheRefreshDefersWhileConfirming(t *testing.T) {
+	root := t.TempDir()
+	store := NewPendingRotationStoreWithPath(filepath.Join(root, "pending.jsonl"))
+	oldStore := DefaultPendingRotationStore
+	DefaultPendingRotationStore = store
+	t.Cleanup(func() { DefaultPendingRotationStore = oldStore })
+	pending := makeLegacyFailedRotation(root)
+	if err := store.Add(pending); err != nil {
+		t.Fatal(err)
+	}
+	running := NewRotator(RotatorConfig{})
+	if err := running.LoadPendingFromStore(); err != nil {
+		t.Fatal(err)
+	}
+	cached := running.GetPendingRotation(pending.AgentID)
+	running.mu.Lock()
+	running.confirming[pending.AgentID] = true
+	running.mu.Unlock()
+	completed, release, err := store.BeginResolution(t.Context(), pending.AgentID, pending.ExecutionID, RotationResolutionAbort, "inspected old replacement")
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+	before, err := os.ReadFile(store.storagePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cached == nil || completed.LegacyAbort == nil || running.GetPendingRotation(pending.AgentID) != cached || !running.HasPendingRotation(pending.AgentID) {
+		t.Fatal("receipt-based eviction interfered with an active local confirmation")
+	}
+	if running.ReconcilePendingRotation(pending.AgentID, cached, nil) {
+		t.Fatal("reconciliation interfered with an active local confirmation")
+	}
+	running.mu.Lock()
+	delete(running.confirming, pending.AgentID)
+	running.mu.Unlock()
+	if running.GetPendingRotation(pending.AgentID) != nil || running.HasPendingRotation(pending.AgentID) {
+		t.Fatal("completed recovery remained fenced after the local confirmation released")
+	}
+	after, err := os.ReadFile(store.storagePath)
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("cache eviction changed the completed recovery receipt: %v", err)
 	}
 }
 
@@ -431,6 +555,83 @@ func TestPendingResolutionRejectsAmbiguousOrCorruptJournal(t *testing.T) {
 			after, _ := os.ReadFile(store.storagePath)
 			if !bytes.Equal(data, after) {
 				t.Fatal("recovery rewrote corrupt evidence")
+			}
+		})
+	}
+}
+
+func TestPendingLegacyFailedRotationAbortRejectsCorruptReplay(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*StoredPendingRotation)
+	}{
+		{"different original failure", func(e *StoredPendingRotation) { e.LegacyAbort.FailedResult.OldPaneID = "%2" }},
+		{"replacement in terminal outcome", func(e *StoredPendingRotation) { e.Result.NewPaneID = "%99" }},
+		{"missing operator reason", func(e *StoredPendingRotation) { e.LegacyAbort.Resolution.Reason = "" }},
+		{"continuation added after abort", func(e *StoredPendingRotation) { e.Continuation = &RotationContinuation{Token: e.ExecutionID} }},
+		{"orphan manifest added after abort", func(e *StoredPendingRotation) { e.ContinuationManifest = &resilience.AgentConfig{PaneID: e.PaneID} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			store := NewPendingRotationStoreWithPath(filepath.Join(root, "pending.jsonl"))
+			pending := makeLegacyFailedRotation(root)
+			if err := store.Add(pending); err != nil {
+				t.Fatal(err)
+			}
+			const reason = "inspected workers; retain original ownership"
+			completed, release, err := store.BeginResolution(t.Context(), pending.AgentID, pending.ExecutionID, RotationResolutionAbort, reason)
+			if err != nil {
+				t.Fatal(err)
+			}
+			release()
+			entry := FromPendingRotation(completed)
+			tc.change(entry)
+			before := writePendingJournalFixture(t, store, *entry)
+			if _, release, err := store.BeginResolution(t.Context(), entry.AgentID, entry.ExecutionID, RotationResolutionAbort, reason); err == nil {
+				release()
+				t.Fatal("recovery replay trusted an inconsistent legacy abort")
+			}
+			if _, release, err := store.BeginConfirmation(t.Context(), entry.AgentID, ConfirmRotate, true); err == nil {
+				release()
+				t.Fatal("confirmation replay trusted an inconsistent legacy abort")
+			}
+			after, err := os.ReadFile(store.storagePath)
+			if err != nil || !bytes.Equal(before, after) {
+				t.Fatalf("rejected replay changed the corrupt journal: %v", err)
+			}
+		})
+	}
+}
+
+func TestLegacyRotationFailureCannotBeRetriedOrIgnoredWithUnverifiedReplacement(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*StoredPendingRotation)
+	}{
+		{"historical pane", func(e *StoredPendingRotation) { e.Result.NewPaneID = "%99" }},
+		{"historical agent without pane", func(e *StoredPendingRotation) {
+			e.Result.NewPaneID, e.Result.NewAgentID = "", "test__cc_2"
+		}},
+		{"orphan manifest without replacement", func(e *StoredPendingRotation) {
+			e.Result.NewPaneID = ""
+			e.ContinuationManifest = &resilience.AgentConfig{PaneID: e.PaneID}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			store := NewPendingRotationStoreWithPath(filepath.Join(root, "pending.jsonl"))
+			entry := FromPendingRotation(makeLegacyFailedRotation(root))
+			tc.change(entry)
+			before := writePendingJournalFixture(t, store, *entry)
+			for _, action := range []ConfirmAction{ConfirmRotate, ConfirmIgnore} {
+				if _, release, err := store.BeginConfirmation(t.Context(), entry.AgentID, action, true); err == nil {
+					release()
+					t.Fatalf("unverified replacement could be discarded with action %s", action)
+				}
+			}
+			after, err := os.ReadFile(store.storagePath)
+			if err != nil || !bytes.Equal(before, after) {
+				t.Fatalf("retry changed legacy evidence: %v", err)
 			}
 		})
 	}

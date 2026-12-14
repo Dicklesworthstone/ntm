@@ -494,6 +494,9 @@ func (r *PendingRotationsResult) Text(w io.Writer) error {
 				}
 				if p.RecoveryRecordOnly {
 					fmt.Fprintln(w, "  Legacy failed execution: abort retires this record only; no pane or claim is verified or changed.")
+					if p.LastResult != nil && p.LastResult.NewPaneID != "" {
+						fmt.Fprintf(w, "  Recorded replacement ID: %s (unverified; may have been reused).\n", p.LastResult.NewPaneID)
+					}
 					fmt.Fprintf(w, "  After inspecting the original worker and any historical replacement, use recover %s --execution-id=%s --action=abort --reason=<operator-note>.\n", p.AgentID, p.ExecutionID)
 				} else {
 					fmt.Fprintf(w, "  Inspect both panes, then use recover %s --execution-id=%s --action=<%s> --reason=<operator-note>.\n", p.AgentID, p.ExecutionID, strings.Join(actions, "|"))
@@ -629,7 +632,7 @@ func contextRotationRetryAllowed(pending *ctxmon.PendingRotation) bool {
 		return false
 	}
 	if pending.Continuation == nil {
-		return true
+		return (pending.Result == nil || pending.Result.NewPaneID == "" && pending.Result.NewAgentID == "") && ctxmon.FromPendingRotation(pending).ContinuationManifest == nil
 	}
 	switch pending.Continuation.Phase {
 	case "handoff_accepted", "ownership_committed", "retirement_attempted":

@@ -379,17 +379,34 @@ func (rc *rotationChecker) checkPane(ctx context.Context, pane tmux.Pane, usage 
 		return decision, true
 	}
 
-	// Already pending (in this rotator or in the persistent store another
-	// process wrote): do not re-enqueue or republish every tick.
-	if rc.rotator != nil && rc.rotator.HasPendingRotation(decision.AgentID) {
-		if pending := rc.rotator.GetPendingRotation(decision.AgentID); pending != nil && !pending.IsExpired() {
-			return rotationDecision{}, false
-		}
+	// Recovery in another process may have completed a request cached by this
+	// checker. Reconcile against the durable journal before honoring the cache,
+	// retaining completed receipts and all other agents' pending requests.
+	var cached *ntmctx.PendingRotation
+	if rc.rotator != nil {
+		cached = rc.rotator.GetPendingRotation(decision.AgentID)
 	}
 	if rc.storedPending != nil {
-		if stored, err := rc.storedPending(decision.AgentID); err == nil && stored != nil {
+		stored, err := rc.storedPending(decision.AgentID)
+		if ctx.Err() != nil {
 			return rotationDecision{}, false
 		}
+		if err != nil {
+			decision.Action = "skipped"
+			decision.SkipReason = "pending_rotation_unavailable"
+			rc.reportSkip(decision)
+			return decision, true
+		}
+		if rc.rotator != nil && !rc.rotator.ReconcilePendingRotation(decision.AgentID, cached, stored) {
+			// A local confirmation changed the cache during the read. Leave
+			// that owner's state alone and observe it on the next cycle.
+			return rotationDecision{}, false
+		}
+		if stored != nil {
+			return rotationDecision{}, false
+		}
+	} else if cached != nil && !cached.IsExpired() {
+		return rotationDecision{}, false
 	}
 	fsm := rc.lifecycle
 	if fsm == nil {

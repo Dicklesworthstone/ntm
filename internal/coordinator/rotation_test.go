@@ -178,7 +178,7 @@ func newRotationTestEnv(t *testing.T, threshold float64, autoConfirm bool, panes
 	t.Helper()
 	boundClaudePaths := make(map[int]string)
 	for i := range panes {
-		if panes[i].Type != tmux.AgentClaude {
+		if panes[i].Type.Canonical() != tmux.AgentClaude {
 			continue
 		}
 		if panes[i].PID <= 0 {
@@ -270,6 +270,231 @@ func codPane(id, title string) tmux.Pane {
 // idleCapture is a fresh capture of an idle agent pane: no live spinner, no
 // rate limit chatter, no interactive gate, empty composer.
 const idleCapture = "● Done. All tests pass.\n\n❯ \n"
+
+func TestRotationCheckerContinuesAfterExternalLegacyAbort(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	store := redirectPendingStore(t)
+	cwd := "/Users/x/legacy-rotation"
+	seedCodexTranscript(t, home, cwd, 240000, 258400)
+	pane := codPane(testPaneID(t), "rotsess__cod_1")
+	pane.PID = 123
+	captures := map[string]string{pane.ID: "› \n"}
+	env := newRotationTestEnv(t, 80, true, []tmux.Pane{pane},
+		map[string]string{pane.ID: cwd}, captures, nil)
+	now := time.Now().UTC()
+	failed := &ntmctx.PendingRotation{
+		AgentID: pane.Title, SessionName: env.rc.session, PaneID: pane.ID,
+		PanePID: pane.PID, PaneType: string(pane.Type), WorkDir: cwd,
+		ContextPercent: 95, CreatedAt: now.Add(-2 * time.Hour), TimeoutAt: now.Add(-time.Hour),
+		SelectedAction: ntmctx.ConfirmRotate, ExecutionState: ntmctx.RotationStateFailed,
+		ExecutionID: "legacy-failed-execution",
+		Result: &ntmctx.RotationResult{
+			OldAgentID: pane.Title, OldPaneID: pane.ID, NewPaneID: "%999",
+			Method: ntmctx.RotationThresholdExceeded, State: ntmctx.RotationStateFailed,
+			Error: "legacy handoff failed", Timestamp: now.Add(-time.Hour),
+		},
+	}
+	unrelated := &ntmctx.PendingRotation{
+		AgentID: "rotsess__cod_9", SessionName: env.rc.session, PaneID: "%888",
+		CreatedAt: now, TimeoutAt: now.Add(time.Hour),
+		SelectedAction: ntmctx.ConfirmRotate, ExecutionState: ntmctx.RotationStateFailed,
+		ExecutionID: "unrelated-failed-execution",
+		Result: &ntmctx.RotationResult{
+			OldAgentID: "rotsess__cod_9", OldPaneID: "%888",
+			State: ntmctx.RotationStateFailed, Error: "unrelated failure",
+		},
+	}
+	for _, pending := range []*ntmctx.PendingRotation{failed, unrelated} {
+		if err := store.Add(pending); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := env.rc.rotator.LoadPendingFromStore(); err != nil {
+		t.Fatal(err)
+	}
+	otherCached := env.rc.rotator.GetPendingRotation(unrelated.AgentID)
+	otherBefore, err := json.Marshal(ntmctx.FromPendingRotation(otherCached))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decisions := env.rc.runOnce(t.Context()); len(decisions) != 0 || len(env.confirmed) != 0 {
+		t.Fatalf("failed legacy request did not fence rotation: %+v, confirmations=%v", decisions, env.confirmed)
+	}
+
+	const reason = "inspected historical replacement; retain the original worker"
+	resolved := ntmctx.ResolvePendingRotationContext(t.Context(), failed.AgentID, failed.ExecutionID,
+		ntmctx.RotationResolutionAbort, reason, config.Default())
+	if !resolved.Success || resolved.State != ntmctx.RotationStateAborted || resolved.NewPaneID != "" {
+		t.Fatalf("legacy recovery failed: %+v", resolved)
+	}
+
+	// Refresh the stale cache while a draft prevents a fresh enqueue. The
+	// completed receipt must remain available for an idempotent recovery retry.
+	captures[pane.ID] = "› inspect before resuming\n"
+	decisions := env.rc.runOnce(t.Context())
+	if len(decisions) != 1 || decisions[0].Action != "skipped" || decisions[0].SkipReason != "unsubmitted_input" {
+		t.Fatalf("recovered request still blocked the next safety check: %+v", decisions)
+	}
+	if env.rc.rotator.HasPendingRotation(failed.AgentID) || len(env.confirmed) != 0 {
+		t.Fatalf("stale cache survived recovery or bypassed the draft gate: confirmations=%v", env.confirmed)
+	}
+	replayed, release, err := store.BeginResolution(t.Context(), failed.AgentID, failed.ExecutionID,
+		ntmctx.RotationResolutionAbort, reason)
+	if err != nil {
+		t.Fatalf("cache refresh removed the durable recovery receipt: %v", err)
+	}
+	release()
+	if replayed.ExecutionState != ntmctx.RotationStateCompleted || replayed.Result == nil ||
+		!replayed.Result.Success || replayed.Result.State != ntmctx.RotationStateAborted {
+		t.Fatalf("completed recovery receipt changed: %+v", replayed)
+	}
+	if env.rc.rotator.GetPendingRotation(unrelated.AgentID) != otherCached {
+		t.Fatal("refresh changed another agent's cached request")
+	}
+	otherStored, err := store.Get(unrelated.AgentID)
+	if err != nil || otherStored == nil {
+		t.Fatalf("refresh lost another agent's durable request: %+v, %v", otherStored, err)
+	}
+	otherAfter, err := json.Marshal(ntmctx.FromPendingRotation(otherStored))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(otherAfter) != string(otherBefore) {
+		t.Fatalf("recovery or refresh changed an unrelated request:\n got %s\nwant %s", otherAfter, otherBefore)
+	}
+
+	captures[pane.ID] = "› \n"
+	decisions = env.rc.runOnce(t.Context())
+	if len(decisions) != 1 || decisions[0].Action != "auto_confirmed" || len(env.confirmed) != 1 {
+		t.Fatalf("next eligible rotation did not run: %+v, confirmations=%v", decisions, env.confirmed)
+	}
+	fresh, err := store.Get(failed.AgentID)
+	if err != nil || fresh == nil || fresh.ExecutionID != "" || fresh.ExecutionState != "" ||
+		!fresh.CreatedAt.After(failed.CreatedAt) {
+		t.Fatalf("next rotation reused the retired execution: %+v, %v", fresh, err)
+	}
+}
+
+func TestRotationCheckerDefersWhenPendingJournalCannotBeRead(t *testing.T) {
+	for _, cached := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cached=%t", cached), func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			store := redirectPendingStore(t)
+			cwd := "/Users/x/unreadable-rotation"
+			seedCodexTranscript(t, home, cwd, 240000, 258400)
+			pane := codPane(testPaneID(t), "rotsess__cod_1")
+			env := newRotationTestEnv(t, 80, true, []tmux.Pane{pane},
+				map[string]string{pane.ID: cwd}, map[string]string{pane.ID: "› \n"}, nil)
+			if cached {
+				pending := &ntmctx.PendingRotation{
+					AgentID: pane.Title, SessionName: env.rc.session, PaneID: pane.ID,
+					CreatedAt: time.Now(), TimeoutAt: time.Now().Add(time.Hour),
+					SelectedAction: ntmctx.ConfirmRotate, ExecutionState: ntmctx.RotationStateFailed,
+					ExecutionID: "cached-failed-execution",
+					Result: &ntmctx.RotationResult{
+						OldAgentID: pane.Title, OldPaneID: pane.ID, State: ntmctx.RotationStateFailed,
+					},
+				}
+				if err := store.Add(pending); err != nil {
+					t.Fatal(err)
+				}
+				if err := env.rc.rotator.LoadPendingFromStore(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := env.rc.rotator.GetPendingRotation(pane.Title)
+			env.rc.storedPending = func(string) (*ntmctx.PendingRotation, error) {
+				return nil, errors.New("pending journal unavailable")
+			}
+			captures := 0
+			env.rc.capturePane = func(context.Context, string, int) (string, error) {
+				captures++
+				return "› \n", nil
+			}
+			decisions := env.rc.runOnce(t.Context())
+			if len(decisions) != 1 || decisions[0].Action != "skipped" ||
+				decisions[0].SkipReason != "pending_rotation_unavailable" {
+				t.Fatalf("unreadable journal did not stop rotation: %+v", decisions)
+			}
+			if captures != 0 || len(env.confirmed) != 0 {
+				t.Fatalf("unreadable journal reached actuation checks: captures=%d, confirmations=%v", captures, env.confirmed)
+			}
+			if env.rc.rotator.GetPendingRotation(pane.Title) != before {
+				t.Fatal("read failure erased or replaced cached recovery evidence")
+			}
+			persisted, err := store.Get(pane.Title)
+			if err != nil || cached && persisted == nil || !cached && persisted != nil {
+				t.Fatalf("read failure changed durable pending state: %+v, %v", persisted, err)
+			}
+		})
+	}
+}
+
+func TestRotationCheckerPreservesNewerPendingExecution(t *testing.T) {
+	for _, cacheChangesDuringRead := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cache_changes_during_read=%t", cacheChangesDuringRead), func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			store := redirectPendingStore(t)
+			cwd := "/Users/x/newer-rotation"
+			seedCodexTranscript(t, home, cwd, 240000, 258400)
+			pane := codPane(testPaneID(t), "rotsess__cod_1")
+			env := newRotationTestEnv(t, 80, true, []tmux.Pane{pane},
+				map[string]string{pane.ID: cwd}, map[string]string{pane.ID: "› \n"}, nil)
+			older := &ntmctx.PendingRotation{
+				AgentID: pane.Title, SessionName: env.rc.session, PaneID: pane.ID,
+				CreatedAt: time.Now(), TimeoutAt: time.Now().Add(time.Hour),
+				SelectedAction: ntmctx.ConfirmRotate, ExecutionState: ntmctx.RotationStateFailed,
+				ExecutionID: "older-execution",
+				Result: &ntmctx.RotationResult{
+					OldAgentID: pane.Title, OldPaneID: pane.ID, State: ntmctx.RotationStateFailed,
+				},
+			}
+			if err := store.Add(older); err != nil {
+				t.Fatal(err)
+			}
+			if err := env.rc.rotator.LoadPendingFromStore(); err != nil {
+				t.Fatal(err)
+			}
+			// Another process completes the old request and starts a new one.
+			// The checker deliberately retains its older cached execution.
+			if err := store.FinishConfirmation(t.Context(), older, ntmctx.RotationResult{
+				Success: true, OldAgentID: pane.Title, OldPaneID: pane.ID, State: ntmctx.RotationStateAborted,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			newer := *older
+			newer.ExecutionID = "newer-execution"
+			if err := store.Add(&newer); err != nil {
+				t.Fatal(err)
+			}
+			if cacheChangesDuringRead {
+				env.rc.storedPending = func(string) (*ntmctx.PendingRotation, error) {
+					// Model a local owner publishing the new cache entry after
+					// the checker observed the old one, while its read returns
+					// an older snapshot in which the request had completed.
+					if err := env.rc.rotator.LoadPendingFromStore(); err != nil {
+						return nil, err
+					}
+					return nil, nil
+				}
+			}
+			if decisions := env.rc.runOnce(t.Context()); len(decisions) != 0 || len(env.confirmed) != 0 {
+				t.Fatalf("newer execution was overwritten or confirmed: %+v, confirmations=%v", decisions, env.confirmed)
+			}
+			current := env.rc.rotator.GetPendingRotation(pane.Title)
+			if current == nil || current.ExecutionID != newer.ExecutionID {
+				t.Fatalf("cache refresh lost the newer execution: %+v", current)
+			}
+			persisted, err := store.Get(pane.Title)
+			if err != nil || persisted == nil || persisted.ExecutionID != newer.ExecutionID {
+				t.Fatalf("cache refresh changed the durable execution: %+v, %v", persisted, err)
+			}
+		})
+	}
+}
 
 func TestRotationCheckerDefersUntilAssignmentDelivery(t *testing.T) {
 	home := t.TempDir()

@@ -430,6 +430,17 @@ same command can resume recovery after another interruption. Changed process
 identities, foreign ownership, and unaccounted-for panes keep the recovery fenced
 for further inspection.
 
+Older versions may have left failed pending executions with a recorded
+replacement pane ID but no durable continuation. `pending` offers only `abort`
+for these entries. After inspecting the session and original worker, use the same
+execution-scoped `recover --action=abort --reason=...` command. This clears only
+the selected pending fence and keeps the original failed result and operator
+decision in the completed receipt until the next request replaces it. It leaves
+panes, task claims, and reservations unchanged: the old replacement ID is
+unverified and may now belong to a different process, so recovery never uses it
+to stop a pane. The next eligible rotation can proceed; stale execution IDs and
+conflicting recovery decisions are still refused.
+
 Native compaction preserves the conversation and requires fresh provider context
 accounting to prove a reduction; it does not automatically clear history. Claude
 compaction reads the transcript the pane's own Claude process names in its

@@ -468,6 +468,15 @@ func (s *PendingRotationStore) BeginConfirmation(ctx context.Context, agentID st
 		if entry.SelectedAction != "" && entry.SelectedAction != action && !(action == ConfirmIgnore && retry && entry.ExecutionState != RotationStateCompleted) {
 			return nil, nil, fmt.Errorf("confirmation for %s already selected %s; cannot change it to %s", agentID, entry.SelectedAction, action)
 		}
+		if entry.LegacyAbort != nil {
+			if err := validateLegacyRotationAbortRecord(entry.ToPendingRotation()); err != nil {
+				return nil, nil, err
+			}
+		}
+		if entry.Continuation == nil && (entry.ContinuationManifest != nil ||
+			entry.ExecutionState != RotationStateCompleted && entry.Result != nil && (entry.Result.NewPaneID != "" || entry.Result.NewAgentID != "")) {
+			return nil, nil, fmt.Errorf("rotation for %s has unverified replacement evidence; inspect it and use 'ntm rotate context recover' with its exact execution ID", agentID)
+		}
 		if entry.ExecutionState == RotationStateCompleted && entry.Result != nil {
 			claimed = true
 			return entry.ToPendingRotation(), release, nil

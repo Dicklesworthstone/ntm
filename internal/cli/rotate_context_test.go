@@ -182,8 +182,21 @@ func TestRotateContextRecoverLegacyFailedRecord(t *testing.T) {
 	}
 	for _, entry := range visible.Pending {
 		if !entry.RecoveryRecordOnly || !reflect.DeepEqual(entry.RecoveryActions, []ctxmon.RotationResolutionAction{ctxmon.RotationResolutionAbort}) ||
-			entry.ContinuationPhase != "" || entry.ReplacementPaneID != "" {
+			entry.RetryAllowed || entry.ContinuationPhase != "" || entry.ReplacementPaneID != "" {
 			t.Fatalf("pending output invented a verified continuation: %+v", entry)
+		}
+	}
+	var pendingText bytes.Buffer
+	if err := visible.Text(&pendingText); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"Legacy failed execution: abort retires this record only; no pane or claim is verified or changed.",
+		"Recorded replacement ID: %99 (unverified; may have been reused).",
+		"recover " + agentID + " --execution-id=" + executionID + " --action=abort --reason=<operator-note>",
+	} {
+		if !strings.Contains(pendingText.String(), want) {
+			t.Fatalf("pending text lacks %q:\n%s", want, pendingText.String())
 		}
 	}
 	run := func(token, action, explanation string) (RecoverRotationResult, error) {
@@ -201,8 +214,30 @@ func TestRotateContextRecoverLegacyFailedRecord(t *testing.T) {
 		}
 		return result, err
 	}
-	if result, err := run("stale-execution", "abort", reason); err == nil || result.Success {
-		t.Fatalf("stale execution ID was accepted: %+v, %v", result, err)
+	for _, request := range []struct {
+		token, action, reason string
+	}{
+		{"stale-execution", "abort", reason},
+		{executionID, "accept", reason},
+		{executionID, "abort", "  "},
+	} {
+		if result, err := run(request.token, request.action, request.reason); err == nil || result.Success {
+			t.Fatalf("invalid recovery was accepted: request=%+v result=%+v, %v", request, result, err)
+		}
+		if after, err := os.ReadFile(pendingPath); err != nil || !bytes.Equal(after, []byte(legacyJournal)) {
+			t.Fatalf("invalid recovery changed the pending journal: %v", err)
+		}
+	}
+	missingReason := newRotateContextCmd()
+	missingReason.SilenceUsage, missingReason.SilenceErrors = true, true
+	missingReason.SetOut(new(bytes.Buffer))
+	missingReason.SetErr(new(bytes.Buffer))
+	missingReason.SetArgs([]string{"recover", agentID, "--execution-id=" + executionID, "--action=abort"})
+	if err := missingReason.ExecuteContext(t.Context()); err == nil {
+		t.Fatal("recovery accepted a missing operator reason")
+	}
+	if after, err := os.ReadFile(pendingPath); err != nil || !bytes.Equal(after, []byte(legacyJournal)) {
+		t.Fatalf("recovery with missing reason changed the pending journal: %v", err)
 	}
 	result, err := run(executionID, "abort", reason)
 	if err != nil || !result.Success || result.Rotation == nil || !result.Rotation.RecordOnly || result.Rotation.State != ctxmon.RotationStateAborted ||
@@ -223,8 +258,39 @@ func TestRotateContextRecoverLegacyFailedRecord(t *testing.T) {
 			t.Fatalf("legacy abort changed unrelated pending rotation %s", id)
 		}
 	}
+	completedJournal, err := os.ReadFile(pendingPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctxmon.DefaultPendingRotationStore = ctxmon.NewPendingRotationStoreWithPath(pendingPath)
 	if replayed, err := run(executionID, "abort", reason); err != nil || !reflect.DeepEqual(replayed.Rotation, result.Rotation) {
 		t.Fatalf("same decision did not replay the saved legacy outcome: %+v, %v", replayed, err)
+	}
+	for _, request := range []struct {
+		action, reason string
+	}{{"accept", reason}, {"abort", "changed reason"}} {
+		if replayed, err := run(executionID, request.action, request.reason); err == nil || replayed.Success {
+			t.Fatalf("completed recovery decision could be changed: %+v, %v", replayed, err)
+		}
+	}
+	jsonOutput = false
+	for _, args := range [][]string{
+		{"recover", agentID, "--execution-id=" + executionID, "--action=abort", "--reason=" + reason},
+		{"confirm", agentID, "--action=rotate"},
+	} {
+		command := newRotateContextCmd()
+		command.SilenceUsage, command.SilenceErrors = true, true
+		var out bytes.Buffer
+		command.SetOut(&out)
+		command.SetErr(new(bytes.Buffer))
+		command.SetArgs(args)
+		if err := command.ExecuteContext(t.Context()); err != nil || !strings.Contains(out.String(), result.Message) {
+			t.Fatalf("completed recovery text misreported the saved outcome: args=%v err=%v\n%s", args, err, out.String())
+		}
+	}
+	jsonOutput = true
+	if after, err := os.ReadFile(pendingPath); err != nil || !bytes.Equal(after, completedJournal) {
+		t.Fatalf("replay or a conflicting decision changed the completed recovery: %v", err)
 	}
 	spawner := &fakeContextPaneSpawner{panes: []tmux.Pane{{ID: "%1", PID: 123, Index: 1, Title: agentID, Type: tmux.AgentCodex}}}
 	rotator := ctxmon.NewRotator(ctxmon.RotatorConfig{Spawner: spawner})

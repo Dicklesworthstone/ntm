@@ -22,6 +22,72 @@ import (
 
 const rotationReadyClaudeScreen = "Welcome to Claude Code\n────────────────────────\n❯ \n────────────────────────\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n"
 
+func TestResolveLegacyRotationAbortPreservesClaimsAndReusedPane(t *testing.T) {
+	project, commands := setupRotationTmux(t)
+	t.Setenv("NTM_DIR", filepath.Join(project, ".ntm"))
+	t.Setenv("ROTATION_ORIGINAL_PRESENT", "1")
+	pending := makeLegacyFailedRotation(project)
+	// The recorded replacement ID now belongs to a different live worker.
+	// Recovery cannot infer anything about that process from the old result.
+	for suffix, contents := range map[string]string{
+		".type": "cod", ".title": "legacy__cod_99", ".launched": "1",
+	} {
+		if err := os.WriteFile(commands+suffix, []byte(contents), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.Now().UTC()
+	expires := now.Add(time.Hour)
+	ledger := assignment.NewStore(pending.SessionName)
+	for _, owner := range []*assignment.Assignment{
+		{
+			BeadID: "bd-original", Pane: 1, AgentType: "claude", AgentName: "OriginalWorker",
+			Status: assignment.StatusWorking, AssignedAt: now, IdempotencyKey: "original-generation",
+			ClaimActor: "original-claim", ClaimState: assignment.ClaimClaimed, ClaimedAt: &now,
+			DispatchState: assignment.DispatchSent, DispatchReceiptID: "original-delivery", DispatchTarget: "%1", OccupancyKey: "%1",
+			ReservationRequired: true, ReservationState: assignment.ReservationReserved, ReservationCompleted: true,
+			ReservationAgent: "OriginalWorker", ReservationTarget: "%1", ReservationIDs: []int{41},
+			ReservedPaths: []string{"internal/original.go"}, ReservationExpiresAt: &expires,
+		},
+		{
+			BeadID: "bd-unrelated", Pane: 0, AgentType: "codex", AgentName: "UnrelatedWorker",
+			Status: assignment.StatusWorking, AssignedAt: now, IdempotencyKey: "unrelated-generation",
+			ClaimActor: "unrelated-claim", ClaimState: assignment.ClaimClaimed, ClaimedAt: &now,
+			DispatchState: assignment.DispatchSent, DispatchReceiptID: "unrelated-delivery", DispatchTarget: "%99", OccupancyKey: "%99",
+			ReservationRequired: true, ReservationState: assignment.ReservationReserved, ReservationCompleted: true,
+			ReservationAgent: "UnrelatedWorker", ReservationTarget: "%99", ReservationIDs: []int{42},
+			ReservedPaths: []string{"internal/unrelated.go"}, ReservationExpiresAt: &expires,
+		},
+	} {
+		ledger.Assignments[owner.BeadID] = owner
+	}
+	if err := ledger.Save(); err != nil {
+		t.Fatal(err)
+	}
+	ledgerPath := filepath.Join(assignment.StorageDir(), pending.SessionName, "assignments.json")
+	before, err := os.ReadFile(ledgerPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := DefaultPendingRotationStore.Add(pending); err != nil {
+		t.Fatal(err)
+	}
+	result := ResolvePendingRotationContext(t.Context(), pending.AgentID, pending.ExecutionID, RotationResolutionAbort, "inspected legacy failure; preserve existing workers", config.Default())
+	if !result.Success || !result.RecordOnly || result.State != RotationStateAborted || result.NewPaneID != "" {
+		t.Fatalf("legacy abort did not settle without a replacement owner: %+v", result)
+	}
+	after, err := os.ReadFile(ledgerPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != string(before) {
+		t.Fatalf("legacy abort rewrote original or unrelated claims/reservations:\n before %s\n after %s", before, after)
+	}
+	if calls, err := os.ReadFile(commands); err != nil && !os.IsNotExist(err) || len(calls) != 0 {
+		t.Fatalf("legacy abort inspected or changed live panes: %q, %v", calls, err)
+	}
+}
+
 func TestResolveRotationAbortResumesCrashBoundaries(t *testing.T) {
 	for _, boundary := range []string{
 		"replacement-already-absent", "barrier-already-aborted", "same-generation-terminal",

@@ -3425,13 +3425,36 @@ func (r *Rotator) GetPendingRotation(agentID string) *PendingRotation {
 	if pending != nil && pending.LegacyAbort == nil && validateLegacyRotationAbortRecord(pending) == nil &&
 		DefaultPendingRotationStore.legacyAbortCompleted(pending.AgentID, pending.ExecutionID) {
 		r.mu.Lock()
-		if r.pending[agentID] == pending {
+		if r.pending[agentID] == pending && !r.confirming[agentID] {
 			delete(r.pending, agentID)
 		}
 		pending = r.pending[agentID]
 		r.mu.Unlock()
 	}
 	return pending
+}
+
+// ReconcilePendingRotation refreshes only the in-memory cache from a durable
+// read. expected is the cache entry observed before that read; a concurrent
+// confirmation or cache update must be observed again instead of overwritten.
+// A nil stored entry can retire an expired queued request, but cannot prove
+// that an unresolved execution completed. GetPendingRotation handles legacy
+// aborts only after verifying their exact durable receipt.
+func (r *Rotator) ReconcilePendingRotation(agentID string, expected, stored *PendingRotation) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.confirming[agentID] || r.pending[agentID] != expected || stored != nil && stored.AgentID != agentID {
+		return false
+	}
+	if stored == nil && expected != nil && !expected.IsExpired() {
+		return false
+	}
+	if stored == nil {
+		delete(r.pending, agentID)
+	} else {
+		r.pending[agentID] = clonePendingRotation(stored)
+	}
+	return true
 }
 
 // HasPendingRotation returns true if there is a pending rotation for the agent.
