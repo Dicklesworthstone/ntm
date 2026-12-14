@@ -513,7 +513,10 @@ type AtomicRequest struct {
 	Actor          string
 	Prompt         string
 	IdempotencyKey string
-	MailThread     string // Transport evidence to persist at the start of this dispatch attempt.
+	// RollbackProject opts an automatically planned pane assignment into
+	// crash recovery before delivery. Direct prompts remain retryable.
+	RollbackProject string
+	MailThread      string // Transport evidence to persist at the start of this dispatch attempt.
 	// IntentSHA256 is populated by AtomicCoordinator from the original prompt
 	// before preflight. Callers must not use it to bypass that calculation.
 	IntentSHA256 string
@@ -1995,6 +1998,7 @@ func (s *AssignmentStore) RecordAtomicIntent(req AtomicRequest, actor string, cr
 		Status:                   StatusClaiming,
 		AssignedAt:               createdAt,
 		IdempotencyKey:           req.IdempotencyKey,
+		RollbackProject:          req.RollbackProject,
 		ClaimActor:               actor,
 		ClaimState:               ClaimPending,
 		ClaimRequiresNonTerminal: req.claimRequiresNonTerminal,
@@ -2238,6 +2242,7 @@ func (s *AssignmentStore) RecordAtomicDispatchSent(beadID, idempotencyKey, promp
 	a.Status = StatusAssigned
 	a.PromptSent = prompt
 	a.PendingPrompt = ""
+	a.RollbackProject = ""
 	a.DispatchState = DispatchSent
 	a.DispatchedAt = cloneTimePtr(&dispatchedAt)
 	a.DispatchReceiptID = receipt.DeliveryID

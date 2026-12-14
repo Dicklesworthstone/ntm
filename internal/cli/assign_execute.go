@@ -263,6 +263,7 @@ func executeAssignmentsEnhanced(ctx context.Context, session string, out *Assign
 			Actor:              actor,
 			Prompt:             promptForPane,
 			IdempotencyKey:     idempotencyKey,
+			RollbackProject:    projectDir,
 			BaseIntentSHA256:   baseIntentSHA256,
 			RequireReservation: opts.ReserveFiles,
 			RequestedPaths:     requestedPaths,

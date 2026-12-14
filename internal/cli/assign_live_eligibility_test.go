@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -9,6 +10,104 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/bv"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
+
+func TestWatchRecoversOnlyAbandonedAutomaticAttempts(t *testing.T) {
+	for _, phase := range []string{"claiming", "claimed", "releasing", "released"} {
+		t.Run(phase, func(t *testing.T) {
+			f := newUndeliveredAssignFixture(t, nil)
+			store := assignment.NewStore(f.session)
+			now := time.Now().UTC()
+			old := now.Add(-time.Hour)
+			req := assignment.AtomicRequest{
+				BeadID: "bd-abandoned", IdempotencyKey: "auto-key", AgentName: "BlueLake",
+				AgentType: "codex", Target: f.pane.ID, OccupancyKey: f.pane.ID, Pane: f.pane.Index,
+				Prompt: "work", IntentSHA256: assignment.PromptSHA256("work"), RollbackProject: f.projectDir,
+			}
+			actor := assignment.StableClaimActor(req.AgentName, req.IdempotencyKey)
+			if _, err := store.RecordAtomicIntent(req, actor, old); err != nil {
+				t.Fatal(err)
+			}
+			f.owners[req.BeadID] = actor
+			if phase != "claiming" {
+				if _, err := store.RecordAtomicClaim(req, assignment.ClaimReceipt{
+					BeadID: req.BeadID, Actor: actor, Status: "in_progress", ClaimedAt: old,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if phase == "releasing" || phase == "released" {
+				if _, err := store.BeginClear(t.Context(), req.BeadID, old); err != nil {
+					t.Fatal(err)
+				}
+				if phase == "released" {
+					if _, err := store.RecordClearLeasesReleased(t.Context(), req.BeadID); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			w := NewWatchLoop(f.session, store, &AutoReassignOptions{
+				ProjectDir: f.projectDir, IdleThreshold: time.Minute, DryRun: true, Quiet: true,
+			})
+			w.recoverUndelivered(t.Context(), now)
+			w.opts.DryRun = false
+			w.recoverUndelivered(t.Context(), old.Add(time.Second))
+			if len(f.released) != 0 {
+				t.Fatal("dry run or fresh attempt released a claim")
+			}
+			w.recoverUndelivered(t.Context(), now)
+			w.recoverUndelivered(t.Context(), now)
+			f.assertReleased(t, req.BeadID)
+			if len(f.released) != 1 {
+				t.Fatalf("claim releases = %v", f.released)
+			}
+		})
+	}
+}
+
+func TestWatchRollbackRevalidatesBeforeRelease(t *testing.T) {
+	f := newUndeliveredAssignFixture(t, nil)
+	now := time.Now().UTC()
+	cutoff := now.Add(-time.Minute)
+	a := &assignment.Assignment{
+		BeadID: "bd-stale", AgentName: "BlueLake", IdempotencyKey: "generation",
+		ClaimActor: assignment.StableClaimActor("BlueLake", "generation"),
+		AssignedAt: now.Add(-time.Hour), Status: assignment.StatusClaimed, RollbackProject: f.projectDir,
+		DispatchTarget: f.pane.ID, OccupancyKey: f.pane.ID, DispatchState: assignment.DispatchPending,
+	}
+	if !watchRollbackEligible(a, f.projectDir, cutoff) {
+		t.Fatal("expected stale pending row")
+	}
+	for _, change := range []func(*assignment.Assignment){
+		func(r *assignment.Assignment) { r.DispatchState = assignment.DispatchSending },
+		func(r *assignment.Assignment) { r.DispatchState = "" },
+		func(r *assignment.Assignment) { r.DispatchReceiptID = "receipt" },
+		func(r *assignment.Assignment) { r.RollbackProject = "" },
+		func(r *assignment.Assignment) { r.RollbackProject = t.TempDir() },
+		func(r *assignment.Assignment) { r.ClaimActor = "AnotherWorker" },
+		func(r *assignment.Assignment) { r.PendingCompletionEventID = "pending" },
+		func(r *assignment.Assignment) { r.ReservationStartedAt = &now },
+	} {
+		changed := *a
+		change(&changed)
+		if watchRollbackEligible(&changed, f.projectDir, cutoff) {
+			t.Fatalf("accepted protected attempt: %+v", changed)
+		}
+	}
+	store := assignment.NewStore(f.session)
+	retried := *a
+	retried.DispatchStartedAt = &now
+	store.Assignments[a.BeadID] = &retried
+	if err := store.Save(); err != nil {
+		t.Fatal(err)
+	}
+	_, err := clearStoredAssignmentWithOptions(t.Context(), store, f.session, a, assignmentClearOptions{
+		expected: []assignment.AssignmentStatus{assignment.StatusClaimed}, undeliveredOnly: true,
+		expectedIdempotencyKey: a.IdempotencyKey, projectDir: f.projectDir, abandonedBefore: cutoff,
+	})
+	if !errors.Is(err, errAssignmentRollbackSkipped) || len(f.released) != 0 || store.Get(a.BeadID) == nil {
+		t.Fatalf("fresh retry lost its ownership: err=%v released=%v", err, f.released)
+	}
+}
 
 func TestPlanLiveAssignmentsRefillsAfterEligibilityChanges(t *testing.T) {
 	original := getBeadAssignmentDetailsForAssignment

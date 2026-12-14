@@ -1569,6 +1569,68 @@ func watchIdleHoldReason(ctx context.Context, project string, current *assignmen
 	return "", nil
 }
 
+// watchRollbackEligible identifies attempts whose caller would have undone
+// them on an ordinary refusal (#426). Never infer non-delivery from an idle
+// pane, or adopt direct, mail, legacy, or other projects' pending intents.
+func watchRollbackEligible(a *assignment.Assignment, project string, cutoff time.Time) bool {
+	if a == nil || !filepath.IsAbs(project) || a.RollbackProject != project ||
+		(a.Status != assignment.StatusClaiming && a.Status != assignment.StatusClaimed) ||
+		a.DispatchState != assignment.DispatchPending || a.DispatchMailThread != "" ||
+		a.DispatchedAt != nil || a.DispatchReceiptID != "" || a.PromptSent != "" ||
+		a.IdempotencyKey == "" || a.AgentName == "" || a.ClaimActor != assignment.StableClaimActor(a.AgentName, a.IdempotencyKey) ||
+		a.PendingTerminalStatus != "" || a.PendingCompletionEventID != "" || a.HasPendingPaneContinuation() ||
+		a.ClosedCleanupProject() != "" || a.StrandedDispatchReason != "" || a.AssignedAt.IsZero() ||
+		a.LastOperationAt().After(cutoff) {
+		return false
+	}
+	if a.ClearState != assignment.ClearStateNone &&
+		(a.ClearStartedAt == nil || (a.ClearState != assignment.ClearStateReservationReleasing && a.ClearState != assignment.ClearStateLeasesReleased)) {
+		return false
+	}
+	target, err := assignment.CanonicalPaneIdentity(a)
+	return err == nil && a.DispatchTarget == target && a.OccupancyKey == target
+}
+
+// Use a separate store so the detector can keep consuming completion events
+// while a reservation release is pending. Bound the whole pass, including
+// contention with a live dispatch. One blocked row cannot stop new work.
+func (w *WatchLoop) recoverUndelivered(ctx context.Context, now time.Time) {
+	if w.opts == nil || w.opts.DryRun || !filepath.IsAbs(w.opts.ProjectDir) || ctx.Err() != nil {
+		return
+	}
+	threshold := w.idleThreshold
+	if threshold <= 0 {
+		threshold = config.DefaultAssignIdleThreshold
+	}
+	cutoff := now.Add(-threshold)
+	store, err := assignment.LoadStoreStrict(w.session)
+	if err != nil {
+		w.logf("Cannot check pending assignments: %v", err)
+		return
+	}
+	timeout := min(resolveAssignTimeout(w.opts.Timeout), 5*time.Second)
+	pass, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	for _, a := range store.ListActive() {
+		if pass.Err() != nil {
+			return
+		}
+		if !watchRollbackEligible(a, w.opts.ProjectDir, cutoff) {
+			continue
+		}
+		_, err := clearStoredAssignmentWithOptions(pass, store, w.session, a, assignmentClearOptions{
+			expected:        []assignment.AssignmentStatus{assignment.StatusClaiming, assignment.StatusClaimed},
+			undeliveredOnly: true, expectedIdempotencyKey: a.IdempotencyKey, abandonedBefore: cutoff,
+			projectDir: w.opts.ProjectDir, timeout: timeout,
+		})
+		if err == nil {
+			w.logf("Released undelivered assignment %s on pane %s", a.BeadID, a.OccupancyKey)
+		} else if !errors.Is(err, errAssignmentRollbackSkipped) {
+			w.logf("Pending assignment %s still holds pane %s: %v", a.BeadID, a.OccupancyKey, err)
+		}
+	}
+}
+
 func (w *WatchLoop) scanReadyWork(ctx context.Context) error {
 	if w.scanOpts == nil {
 		return nil
@@ -1576,6 +1638,7 @@ func (w *WatchLoop) scanReadyWork(ctx context.Context) error {
 
 	dryRun := w.opts != nil && w.opts.DryRun
 
+	w.recoverUndelivered(ctx, time.Now())
 	out, err := getAssignOutputEnhanced(ctx, w.scanOpts)
 	if err != nil {
 		return err

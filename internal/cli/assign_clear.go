@@ -174,7 +174,10 @@ type assignmentClearOptions struct {
 	// generation verified under AcquireExternalCleanupLock. If another actor
 	// already cleared, replaced, or began dispatching the row, clear returns
 	// errAssignmentRollbackSkipped instead of mutating or failing noisily.
-	undeliveredOnly        bool
+	undeliveredOnly bool
+	// A watch may also resume an interrupted rollback, but only after
+	// rechecking the age and project of the locked, current generation.
+	abandonedBefore        time.Time
 	expectedIdempotencyKey string
 	projectDir             string
 	timeout                time.Duration
@@ -255,10 +258,15 @@ func clearStoredAssignmentWithOptions(ctx context.Context, store *assignment.Ass
 	if opts.undeliveredOnly {
 		if (opts.expectedIdempotencyKey != "" && refreshed.IdempotencyKey != opts.expectedIdempotencyKey) ||
 			!assignment.SameAssignmentOwner(current, refreshed) ||
-			refreshed.ClearState != assignment.ClearStateNone ||
-			refreshed.DispatchState == assignment.DispatchSending ||
-			refreshed.DispatchState == assignment.DispatchSent ||
+			refreshed.DispatchState != assignment.DispatchPending ||
 			!assignmentStatusAllowed(refreshed.Status, opts.expected) {
+			return nil, errAssignmentRollbackSkipped
+		}
+		if !opts.abandonedBefore.IsZero() {
+			if !watchRollbackEligible(refreshed, opts.projectDir, opts.abandonedBefore) {
+				return nil, errAssignmentRollbackSkipped
+			}
+		} else if refreshed.ClearState != assignment.ClearStateNone {
 			return nil, errAssignmentRollbackSkipped
 		}
 	}

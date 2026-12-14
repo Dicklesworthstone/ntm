@@ -97,6 +97,7 @@ type Assignment struct {
 	// Atomic assignment metadata is persisted before each external boundary so
 	// retries can distinguish completed, recoverable, and outcome-unknown work.
 	IdempotencyKey           string               `json:"idempotency_key,omitempty"`
+	RollbackProject          string               `json:"rollback_project,omitempty"`
 	ClaimActor               string               `json:"claim_actor,omitempty"`
 	ClaimState               ClaimState           `json:"claim_state,omitempty"`
 	ClaimStatus              string               `json:"claim_status,omitempty"`
@@ -1647,6 +1648,7 @@ func (s *AssignmentStore) beginClearWithOperationLock(beadID string, startedAt t
 			assignment.recordClosedDispatchEvidence(startedAt)
 		} else if assignment.DispatchState == DispatchSending {
 			assignment.DispatchState = DispatchPending
+			assignment.RollbackProject = ""
 			assignment.LastDispatchError = "force-cleared after dispatch outcome became unknown"
 		}
 		assignment.ClearState = ClearStateReservationReleasing
