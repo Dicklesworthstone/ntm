@@ -2050,6 +2050,20 @@ func TestE2EAtomicAssignmentTerminalGenerationBuiltProcess(t *testing.T) {
 		t.Fatalf("terminal generation reused delivery receipt: first=%+v second=%+v", firstRecord, secondRecord)
 	}
 	fixture.assertBead(t, beadID, "in_progress", firstRecord.ClaimActor)
+
+	// Reopened generations must remain recoverable by an identical command
+	// in a new process, even though their nonce differs from the initial key.
+	replayResult := fixture.runNTM(t, nil, args...)
+	if replayResult.exitCode != 0 || len(bytes.TrimSpace(replayResult.stderr)) != 0 {
+		t.Fatalf("reopened generation replay exit=%d stdout=%s stderr=%s", replayResult.exitCode, replayResult.stdout, replayResult.stderr)
+	}
+	var replay atomicAssignmentDirectEnvelope
+	decodeAtomicAssignmentJSON(t, replayResult.stdout, &replay)
+	assertDirectAssignmentEnvelope(t, replay, fixture.session, beadID, prompt, fixture.panes[0])
+	assertSameDirectReceipt(t, second, replay)
+	assertAtomicAssignmentReceiptUnchanged(t, secondRecord, fixture.readLedgerAssignment(t, beadID))
+	fixture.assertMarkerCounts(t, prompt, map[int]int{0: 2, 1: 0})
+	fixture.assertBead(t, beadID, "in_progress", firstRecord.ClaimActor)
 }
 
 func TestE2EAtomicAssignmentFreshTerminalBeadsAreGuarded(t *testing.T) {
@@ -10630,9 +10644,19 @@ func assertAtomicAssignmentRecordWithClaimIdentity(t *testing.T, record *atomicA
 	if record.AgentName == "" || record.IdempotencyKey == "" || record.ClaimActor == "" || record.ClaimStatus != "in_progress" {
 		t.Fatalf("claim metadata incomplete: %+v", record)
 	}
-	decodedKey, err := hex.DecodeString(record.IdempotencyKey)
-	if err != nil || len(decodedKey) != sha256.Size {
-		t.Fatalf("idempotency key %q is not a 256-bit hex key: decoded=%d err=%v", record.IdempotencyKey, len(decodedKey), err)
+	generationKey := record.IdempotencyKey
+	if prefix, fingerprint, ok := strings.Cut(generationKey, ":ntm-direct-v1:"); ok {
+		// Direct assignments retain the command fingerprint alongside the
+		// generation so later processes can recover a reopened attempt.
+		decodedFingerprint, fingerprintErr := hex.DecodeString(fingerprint)
+		if fingerprintErr != nil || len(decodedFingerprint) != sha256.Size || fingerprint != strings.ToLower(fingerprint) {
+			t.Fatalf("invalid direct assignment request fingerprint in %q: decoded=%d err=%v", record.IdempotencyKey, len(decodedFingerprint), fingerprintErr)
+		}
+		generationKey = prefix
+	}
+	decodedKey, err := hex.DecodeString(generationKey)
+	if err != nil || len(decodedKey) != sha256.Size || generationKey != strings.ToLower(generationKey) {
+		t.Fatalf("idempotency key %q has no 256-bit hex generation: decoded=%d err=%v", record.IdempotencyKey, len(decodedKey), err)
 	}
 	if requireKeyedClaimActor && !strings.HasSuffix(record.ClaimActor, "/ntm-"+record.IdempotencyKey[:12]) {
 		t.Fatalf("claim actor %q does not carry idempotency identity %q", record.ClaimActor, record.IdempotencyKey[:12])

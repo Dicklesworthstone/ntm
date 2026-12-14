@@ -2,13 +2,16 @@ package cli
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/Dicklesworthstone/ntm/internal/agentmail"
 	"github.com/Dicklesworthstone/ntm/internal/assign"
 	"github.com/Dicklesworthstone/ntm/internal/assignment"
 	"github.com/Dicklesworthstone/ntm/internal/bv"
@@ -163,9 +166,10 @@ func directPaneSelectorErrorCode(err error) string {
 }
 
 type directAssignmentIntent struct {
-	idempotencyKey string
-	promptSource   string
-	explicitPrompt bool
+	idempotencyKey     string
+	requestFingerprint string
+	promptSource       string
+	explicitPrompt     bool
 }
 
 func snapshotDirectAssignmentIntent(opts *AssignCommandOptions, beadID, paneID string, clearedGeneration ...uint64) directAssignmentIntent {
@@ -192,7 +196,45 @@ func snapshotDirectAssignmentIntent(opts *AssignCommandOptions, beadID, paneID s
 		keyParts = append(keyParts, fmt.Sprintf("cleared-generation=%d", clearedGeneration[0]))
 	}
 	intent.idempotencyKey = assignment.AssignmentIdempotencyKey(keyParts...)
+	projectKey := strings.TrimSpace(opts.ProjectDir)
+	if projectKey != "" {
+		if absolute, err := filepath.Abs(projectKey); err == nil {
+			projectKey = absolute
+		}
+		projectKey = agentmail.CanonicalProjectKey(projectKey)
+	}
+	intent.requestFingerprint = assignment.AssignmentIdempotencyKey(
+		"ntm/direct-assign/request/v1", intent.idempotencyKey, projectKey,
+		fmt.Sprintf("relax=%t", opts.Relax),
+		fmt.Sprintf("with-cass=%t", opts.WithCASS),
+		fmt.Sprintf("no-cass=%t", opts.NoCASS),
+		fmt.Sprintf("with-memory=%t", opts.WithMemory),
+	)
 	return intent
+}
+
+const directAssignmentKeyMarker = ":ntm-direct-v1:"
+
+// generationKey preserves both identities in the existing durable key: a
+// unique generation prefix and the command fingerprint needed to find it on
+// a retry. The prefix stays first because StableClaimActor uses its first 12
+// characters. A reopened generation must never replay the terminal receipt.
+func (intent directAssignmentIntent) generationKey(prefix string) string {
+	return prefix + directAssignmentKeyMarker + intent.requestFingerprint
+}
+
+func (intent directAssignmentIntent) matchesGeneration(key string) bool {
+	// Older first-generation direct assignments used the deterministic command
+	// key itself. An unrelated legacy random key carries no recovery evidence.
+	if key == intent.idempotencyKey {
+		return true
+	}
+	prefix, fingerprint, ok := strings.Cut(key, directAssignmentKeyMarker)
+	if !ok || fingerprint != intent.requestFingerprint || len(prefix) != 64 || prefix != strings.ToLower(prefix) {
+		return false
+	}
+	_, err := hex.DecodeString(prefix)
+	return err == nil
 }
 
 func (intent directAssignmentIntent) prompt(beadID, beadTitle string) string {
@@ -226,6 +268,15 @@ func directAssignmentActor(session, paneID string) string {
 	return fmt.Sprintf("%s-pane-%s", session, strings.TrimPrefix(strings.TrimSpace(paneID), "%"))
 }
 
+func isDirectAssignmentClaimActor(actor, baseActor string) bool {
+	suffix, ok := strings.CutPrefix(actor, baseActor+"/ntm-")
+	if !ok || len(suffix) != 12 || suffix != strings.ToLower(suffix) {
+		return false
+	}
+	_, err := hex.DecodeString(suffix)
+	return err == nil
+}
+
 // hasUnsentDirectPrompt diagnoses a refused send, without authorizing a
 // replacement. Use the coordinator's refreshed row and require the tracker
 // to confirm the previous generation's actor before suggesting a clear.
@@ -236,7 +287,7 @@ func hasUnsentDirectPrompt(ctx context.Context, projectDir string, req assignmen
 		row.DispatchState != assignment.DispatchPending || row.DispatchAttempts == 0 ||
 		row.DispatchedAt != nil || row.DispatchReceiptID != "" || row.PromptSent != "" ||
 		row.OccupancyKey != req.Target || row.DispatchTarget != req.Target ||
-		row.ClaimActor != assignment.StableClaimActor(req.Actor, row.IdempotencyKey) ||
+		!isDirectAssignmentClaimActor(row.ClaimActor, req.Actor) ||
 		row.ReservationRequired != req.RequireReservation {
 		return false
 	}
@@ -330,12 +381,17 @@ func runDirectPaneAssignment(ctx context.Context, opts *AssignCommandOptions) er
 		return err
 	}
 	intent := snapshotDirectAssignmentIntent(opts, beadID, targetPane.ID, store.ClearedGeneration(beadID))
-	idempotencyKey := intent.idempotencyKey
+	idempotencyKey := intent.generationKey(intent.idempotencyKey)
 
 	prior := store.Get(beadID)
-	if prior != nil && prior.IdempotencyKey == idempotencyKey {
+	if prior != nil {
+		if intent.matchesGeneration(prior.IdempotencyKey) {
+			idempotencyKey = prior.IdempotencyKey
+		}
 		switch prior.Status {
 		case assignment.StatusCompleted, assignment.StatusFailed, assignment.StatusReassigned:
+			// Every terminal predecessor needs a fresh generation, including
+			// changed commands that later return to an earlier prompt.
 			idempotencyKey, err = assignment.NewAssignmentIdempotencyKey()
 			if err != nil {
 				err = fmt.Errorf("generate reopened assignment identity: %w", err)
@@ -344,7 +400,7 @@ func runDirectPaneAssignment(ctx context.Context, opts *AssignCommandOptions) er
 				}
 				return err
 			}
-			intent.idempotencyKey = idempotencyKey
+			idempotencyKey = intent.generationKey(idempotencyKey)
 		}
 	}
 	sameIntent := prior != nil && prior.IdempotencyKey == idempotencyKey
