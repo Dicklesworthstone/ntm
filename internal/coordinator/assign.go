@@ -239,6 +239,12 @@ func (c *SessionCoordinator) maintainAssignments(ctx context.Context) error {
 	if err := c.reconcileTerminalAssignments(ctx, store); err != nil {
 		failures = append(failures, fmt.Errorf("reconciling assignment ledger: %w", err))
 	}
+	// Resolving an existing Agent Mail send is maintenance, not admission.
+	// Recover its durable receipt before lost-owner cleanup and lease renewal,
+	// including while automatic assignment is paused or the planner is down.
+	if err := c.reconcileStrandedDispatches(ctx, store); err != nil {
+		failures = append(failures, fmt.Errorf("recovering assignment delivery evidence: %w", err))
+	}
 	if err := c.reconcileLostAssignments(ctx, store); err != nil {
 		failures = append(failures, fmt.Errorf("recovering lost assignment owners: %w", err))
 	}

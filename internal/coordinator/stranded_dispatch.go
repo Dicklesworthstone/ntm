@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -192,6 +193,48 @@ func coordinatorProbeMessageIsRecentEnough(recorded *assignmentstore.Assignment,
 	return !created.Before(recorded.DispatchStartedAt.Add(-coordinatorDispatchProbeSkew))
 }
 
+// reconcileStrandedDispatches repairs recorded Agent Mail sends without
+// admitting work. A recovered receipt lets this same maintenance pass renew
+// the original leases; verified non-delivery and owner loss retire the old
+// generation through its normal exact-ownership cleanup. Neither path sends
+// a prompt or requires an actionable recommendation.
+//
+// Inconclusive evidence keeps only that generation blocked, as it does during
+// assignment recovery. It must not turn an unavailable mailbox into a new
+// session-wide admission barrier. Cancellation and interrupted retirement
+// still propagate to the maintenance caller.
+func (c *SessionCoordinator) reconcileStrandedDispatches(ctx context.Context, store *assignmentstore.AssignmentStore) error {
+	var failures []error
+	for _, recorded := range store.ListActive() {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(append(failures, err)...)
+		}
+		if recorded == nil || recorded.ClearState != assignmentstore.ClearStateNone ||
+			recorded.DispatchState != assignmentstore.DispatchSending || strings.TrimSpace(recorded.DispatchMailThread) == "" {
+			continue
+		}
+		resolved, landed, err := c.recoverStrandedDispatchEvidence(ctx, store, recorded)
+		if err != nil {
+			if ctx.Err() != nil {
+				return errors.Join(append(failures, ctx.Err(), err)...)
+			}
+			if resolved != nil && resolved.DispatchState != assignmentstore.DispatchSending {
+				failures = append(failures, fmt.Errorf("retire resolved assignment %s: %w", recorded.BeadID, err))
+			} else {
+				slog.Warn("coordinator assignment delivery remains unknown", "session", c.session, "bead_id", recorded.BeadID, "error", err)
+			}
+			continue
+		}
+		if landed {
+			continue
+		}
+		if err := c.retireResolvedStrandedDispatch(ctx, store, resolved); err != nil {
+			failures = append(failures, fmt.Errorf("retire resolved assignment %s: %w", recorded.BeadID, err))
+		}
+	}
+	return errors.Join(failures...)
+}
+
 // resolveStrandedDispatch handles one dispatch_state="sending" row. It returns
 // the AssignmentResult to report for that row this cycle and never dispatches
 // anything itself.
@@ -230,26 +273,30 @@ func (c *SessionCoordinator) resolveStrandedDispatch(
 		return result
 	}
 
-	evidence := resolved.StrandedDispatchReason
-	completed, err := c.reconcileTerminalAssignment(ctx, store, resolved, assignmentstore.StatusFailed, evidence)
-	if err != nil {
+	if err := c.retireResolvedStrandedDispatch(ctx, store, resolved); err != nil {
 		result := base
-		result.Error = fmt.Sprintf("retiring the stranded assignment failed: %v", err)
+		result.Error = err.Error()
 		return result
+	}
+	result := base
+	result.Error = resolved.StrandedDispatchReason
+	return result
+}
+
+func (c *SessionCoordinator) retireResolvedStrandedDispatch(ctx context.Context, store *assignmentstore.AssignmentStore, resolved *assignmentstore.Assignment) error {
+	completed, err := c.reconcileTerminalAssignment(ctx, store, resolved, assignmentstore.StatusFailed, resolved.StrandedDispatchReason)
+	if err != nil {
+		return fmt.Errorf("retiring the stranded assignment failed: %w", err)
 	}
 	if !completed {
 		// The barrier is gone but the row was not retired (its generation moved
 		// under us). It is no longer outcome-unknown, so do not say it is.
-		result := base
-		result.Error = "the stranded dispatch was resolved but its assignment was not retired this cycle"
-		return result
+		return errors.New("the stranded dispatch was resolved but its assignment was not retired this cycle")
 	}
 	// The pane and the bead are free again; the cached recommendation set must
 	// be able to observe that within this same cycle.
 	bv.InvalidateTriageCache()
-	result := base
-	result.Error = evidence
-	return result
+	return nil
 }
 
 // recoverStrandedDispatchEvidence serializes observation with active dispatch,
