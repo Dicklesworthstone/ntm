@@ -250,6 +250,168 @@ func TestRoutePreservesUnknownContext(t *testing.T) {
 	}
 }
 
+func TestRouteIgnoresUnboundClaudeWorkspaceTranscript(t *testing.T) {
+	if runIsolatedRobotTest(t) {
+		return
+	}
+	installRouteIdentityTmux(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	workspace, peerWorkspace := filepath.Join(home, "workspace"), filepath.Join(home, "peer-workspace")
+	transcriptPath := func(cwd, sessionID string) string {
+		t.Helper()
+		dir := filepath.Join(home, ".claude", "projects", ntmctx.MungeProjectPath(cwd))
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		return filepath.Join(dir, sessionID+".jsonl")
+	}
+	supervisorPath := transcriptPath(workspace, "standalone-supervisor")
+	workerPath := transcriptPath(workspace, "managed-worker")
+	peerPath := transcriptPath(peerWorkspace, "managed-peer")
+	writeUsage := func(path, sessionID string, tokens int) {
+		t.Helper()
+		record := fmt.Sprintf("{\"type\":\"assistant\",\"sessionId\":%q,\"timestamp\":%q,\"message\":{\"role\":\"assistant\",\"model\":\"claude-opus-4\",\"usage\":{\"input_tokens\":%d}}}\n",
+			sessionID, time.Now().UTC().Format(time.RFC3339Nano), tokens)
+		if err := os.WriteFile(path, []byte(record), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeUsage(peerPath, "managed-peer", 80000)
+	previousProcess, previousCwd, previousPath := transcriptUsageForProcess, transcriptUsageForCwd, paneCurrentPath
+	t.Cleanup(func() {
+		transcriptUsageForProcess, transcriptUsageForCwd, paneCurrentPath = previousProcess, previousCwd, previousPath
+	})
+	paneCurrentPath = func(paneID string) (string, bool) {
+		switch paneID {
+		case "%41":
+			return workspace, true
+		case "%51":
+			return peerWorkspace, true
+		default:
+			return "", false
+		}
+	}
+	cwdLookups := 0
+	transcriptUsageForCwd = func(provider, cwd string) (*ntmctx.TranscriptUsage, bool) {
+		cwdLookups++
+		return ntmctx.LatestAgentTranscriptUsage(provider, cwd, time.Time{})
+	}
+	workerBound := false
+	// Only the process-binding boundary is controlled. JSONL accounting,
+	// GetContext, the real scorer, and the send recommendation all run normally.
+	transcriptUsageForProcess = func(provider string, pid int) (*ntmctx.TranscriptUsage, bool) {
+		if provider != "claude" {
+			t.Fatalf("unexpected provider %q", provider)
+		}
+		path := peerPath
+		switch pid {
+		case 1041:
+			if !workerBound {
+				return nil, false
+			}
+			path = workerPath
+		case 1051:
+		default:
+			t.Fatalf("unexpected process %d", pid)
+		}
+		usage, err := ntmctx.ReadLatestTranscriptUsage(path)
+		return usage, err == nil && usage != nil
+	}
+	for _, tc := range []struct {
+		name             string
+		bound            bool
+		workerTokens     int
+		supervisorTokens int
+		wantUsage        float64
+		wantExcluded     bool
+		wantPane         string
+	}{
+		{"unbound worker ignores hot supervisor", false, 10000, 190000, 40, false, "%51"},
+		{"unbound worker ignores cool supervisor", false, 190000, 10000, 40, false, "%51"},
+		{"bound cool worker keeps its capacity", true, 10000, 190000, 5, false, "%41"},
+		{"bound hot worker remains excluded", true, 190000, 10000, 95, true, "%51"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			workerBound = tc.bound
+			cwdLookups = 0
+			writeUsage(workerPath, "managed-worker", tc.workerTokens)
+			writeUsage(supervisorPath, "standalone-supervisor", tc.supervisorTokens)
+			now := time.Now()
+			if err := os.Chtimes(workerPath, now.Add(-time.Minute), now.Add(-time.Minute)); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chtimes(supervisorPath, now, now); err != nil {
+				t.Fatal(err)
+			}
+			latest, ok := ntmctx.LatestAgentTranscriptUsage("claude", workspace, time.Time{})
+			if !ok || latest.Path != supervisorPath || latest.Tokens != tc.supervisorTokens {
+				t.Fatalf("fixture did not expose the unrelated supervisor as newest: %+v", latest)
+			}
+			output, err := GetContext("route-identity", 1000)
+			if err != nil || output == nil || !output.Success || len(output.Agents) != 2 {
+				t.Fatalf("context = %+v, %v; want both workers", output, err)
+			}
+			for _, row := range output.Agents {
+				if row.PaneID == "%41" && !tc.bound {
+					if row.Source != "scrollback_estimate" || row.Confidence != "low" || row.TranscriptPath != "" || row.TranscriptTokens != 0 {
+						t.Fatalf("unbound worker inherited supervisor accounting: %+v", row)
+					}
+					continue
+				}
+				wantPath, wantUsage := peerPath, 40.0
+				if row.PaneID == "%41" {
+					wantPath, wantUsage = workerPath, tc.wantUsage
+				}
+				if row.Source != "transcript" || row.TranscriptPath != wantPath || row.UsagePercent != wantUsage {
+					t.Fatalf("process-bound worker lost its own accounting: %+v", row)
+				}
+			}
+			routingConfig := DefaultRoutingConfig()
+			routingConfig.ContextWeight, routingConfig.StateWeight, routingConfig.RecencyWeight = 1, 0, 0
+			scored, err := NewAgentScorer(routingConfig).ScoreAgents("route-identity", "")
+			if err != nil || len(scored) != 2 {
+				t.Fatalf("scoring = %+v, %v; want both workers", scored, err)
+			}
+			for _, candidate := range scored {
+				if candidate.PaneID != "%41" {
+					continue
+				}
+				if candidate.ContextImputed == tc.bound || candidate.ContextUsage != tc.wantUsage || candidate.Excluded != tc.wantExcluded ||
+					candidate.ScoreDetail.ContextScore != 100-tc.wantUsage {
+					t.Fatalf("routing treated workspace correlation as worker capacity: %+v", candidate)
+				}
+				if tc.wantExcluded && candidate.ExcludeReason != "context usage above threshold" {
+					t.Fatalf("bound hot worker was excluded for an unrelated reason: %+v", candidate)
+				}
+			}
+			cfg := config.Default()
+			cfg.Routing.ContextWeight, cfg.Routing.StateWeight, cfg.Routing.RecencyWeight = 1, 0, 0
+			opts := RouteOptions{Session: "route-identity", Strategy: StrategyLeastLoaded, Config: cfg, NoPersist: true}
+			route, code := GetRoute(opts)
+			wantCandidates := 2
+			if tc.wantExcluded {
+				wantCandidates = 1
+			}
+			if code != 0 || route == nil || !route.Success || len(route.Candidates) != wantCandidates {
+				t.Fatalf("robot route = %+v, code %d; want %d candidates", route, code, wantCandidates)
+			}
+			recommendation, err := GetRouteRecommendation(opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for surface, selected := range map[string]*RouteRecommendation{"robot": route.Recommendation, "send": recommendation} {
+				if selected == nil || selected.PaneID != tc.wantPane || selected.ContextImputed {
+					t.Fatalf("%s selected %+v, want measured worker %s", surface, selected, tc.wantPane)
+				}
+			}
+			if cwdLookups != 0 {
+				t.Fatalf("Claude routing consulted workspace transcripts %d times", cwdLookups)
+			}
+		})
+	}
+}
+
 func TestRouteKeepsContextAndExclusionsWithPhysicalPane(t *testing.T) {
 	if !isIsolatedRobotTestChild() {
 		t.Parallel()

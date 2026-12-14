@@ -4787,16 +4787,15 @@ esac
 	}
 }
 
-// GH #338: an exact process binding attributes a transcript even where panes
-// of one agent type share a directory. The (type, cwd) fallback serves only a
-// pane alone in its directory, never one whose neighbour may own the newest
-// transcript there.
+// GH #338 and #440: exact process bindings survive shared directories. Claude
+// never receives a cwd-only reading; other providers retain the sole-pane
+// fallback without assigning a neighbour's transcript to an ambiguous pane.
 func TestResolvePaneTranscriptsPrefersExactBindingAndKeepsAmbiguityRule(t *testing.T) {
 	prevProcess, prevCwd, prevPath := transcriptUsageForProcess, transcriptUsageForCwd, paneCurrentPath
 	t.Cleanup(func() {
 		transcriptUsageForProcess, transcriptUsageForCwd, paneCurrentPath = prevProcess, prevCwd, prevPath
 	})
-	cwds := map[string]string{"%1": "/shared", "%2": "/shared", "%3": "/alone", "%4": "/pair", "%5": "/pair"}
+	cwds := map[string]string{"%1": "/shared", "%2": "/shared", "%3": "/alone", "%4": "/pair", "%5": "/pair", "%6": "/alone"}
 	paneCurrentPath = func(id string) (string, bool) { cwd, ok := cwds[id]; return cwd, ok }
 	bound := map[int]*ntmctx.TranscriptUsage{101: {Tokens: 101}, 104: {Tokens: 104}}
 	transcriptUsageForProcess = func(_ string, pid int) (*ntmctx.TranscriptUsage, bool) { usage, ok := bound[pid]; return usage, ok }
@@ -4810,6 +4809,7 @@ func TestResolvePaneTranscriptsPrefersExactBindingAndKeepsAmbiguityRule(t *testi
 		{ID: "%3", PID: 103, Type: tmux.AgentClaude}, // unbound, alone in /alone
 		{ID: "%4", PID: 104, Type: tmux.AgentClaude}, // bound, /pair
 		{ID: "%5", PID: 105, Type: tmux.AgentClaude}, // unbound, /pair with a bound neighbour
+		{ID: "%6", PID: 106, Type: tmux.AgentCodex},  // sole Codex pane retains cwd fallback
 	})
 	tokensOf := func(id string) int {
 		if usage := got[id]; usage != nil {
@@ -4817,7 +4817,7 @@ func TestResolvePaneTranscriptsPrefersExactBindingAndKeepsAmbiguityRule(t *testi
 		}
 		return 0
 	}
-	for id, want := range map[string]int{"%1": 101, "%2": 0, "%3": 999, "%4": 104, "%5": 0} {
+	for id, want := range map[string]int{"%1": 101, "%2": 0, "%3": 0, "%4": 104, "%5": 0, "%6": 999} {
 		if have := tokensOf(id); have != want {
 			t.Errorf("pane %s transcript tokens = %d, want %d", id, have, want)
 		}
@@ -8227,8 +8227,9 @@ func TestGetSnapshotPreservesCollectedTranscriptContext(t *testing.T) {
 	t.Cleanup(mail.Close)
 	t.Setenv("AGENT_MAIL_URL", mail.URL)
 
-	// The collection phase reads three empty panes. Only attributed
-	// transcripts can supply their usage; the snapshot phase forbids capture.
+	// The collection phase reads three empty Codex panes. Its supported cwd
+	// attribution supplies the provider-neutral persistence fixture's usage;
+	// Claude requires a process record. The snapshot phase forbids capture.
 	tmuxPath := filepath.Join(dir, "tmux")
 	script := `#!/bin/sh
 if [ "$NTM_TEST_PROJECTION_ONLY" = 1 ]; then
@@ -8242,9 +8243,9 @@ case "$1" in
   list-panes)
     if [ "$2" = -a ]; then
       printf '%s\n' \
-        'projected_NTM_SEP_%1_NTM_SEP_1_NTM_SEP_claude_NTM_SEP_claude_NTM_SEP_100_NTM_SEP_30_NTM_SEP_1_NTM_SEP_0_NTM_SEP_0_NTM_SEP_claude' \
-        'projected_NTM_SEP_%2_NTM_SEP_2_NTM_SEP_claude_NTM_SEP_claude_NTM_SEP_100_NTM_SEP_30_NTM_SEP_0_NTM_SEP_0_NTM_SEP_0_NTM_SEP_claude' \
-        'projected_NTM_SEP_%3_NTM_SEP_3_NTM_SEP_claude_NTM_SEP_claude_NTM_SEP_100_NTM_SEP_30_NTM_SEP_0_NTM_SEP_0_NTM_SEP_0_NTM_SEP_claude'
+        'projected_NTM_SEP_%1_NTM_SEP_1_NTM_SEP_codex_NTM_SEP_codex_NTM_SEP_100_NTM_SEP_30_NTM_SEP_1_NTM_SEP_0_NTM_SEP_0_NTM_SEP_codex' \
+        'projected_NTM_SEP_%2_NTM_SEP_2_NTM_SEP_codex_NTM_SEP_codex_NTM_SEP_100_NTM_SEP_30_NTM_SEP_0_NTM_SEP_0_NTM_SEP_0_NTM_SEP_codex' \
+        'projected_NTM_SEP_%3_NTM_SEP_3_NTM_SEP_codex_NTM_SEP_codex_NTM_SEP_100_NTM_SEP_30_NTM_SEP_0_NTM_SEP_0_NTM_SEP_0_NTM_SEP_codex'
     fi
     ;;
   display-message)

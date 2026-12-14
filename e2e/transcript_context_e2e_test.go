@@ -5,9 +5,9 @@ package e2e
 
 // transcript_context_e2e_test.go proves transcript-sourced context accuracy
 // (bd-2dqv5, v1.23.0 fiqe4) end-to-end: fixture Claude/Codex transcripts under
-// a hermetic temp HOME, real fakeagent panes cwd'd to the correlated project
-// directory, and the real ntm binary reading them through
-// --robot-context / --robot-snapshot.
+// a hermetic temp HOME, real fakeagent panes with native Claude process
+// bindings or Codex project correlation, and the real ntm binary reading them
+// through --robot-context / --robot-snapshot.
 //
 // The robot binary locates transcripts via DefaultClaudeProjectsDir() /
 // DefaultCodexSessionsDir(), both derived from HOME, so every scenario runs
@@ -19,7 +19,8 @@ package e2e
 // internal/context/transcript.go:
 //
 //	Claude (~/.claude/projects/<munged-cwd>/<session>.jsonl):
-//	  {"type":"assistant","message":{"model":"claude-fable-5","usage":{
+//	  {"type":"assistant","sessionId":"<session>","cwd":"<dir>",
+//	   "message":{"model":"claude-opus-4","usage":{
 //	    "input_tokens":N,"cache_read_input_tokens":N,
 //	    "cache_creation_input_tokens":N,"output_tokens":N}}}
 //	Codex (~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl):
@@ -46,9 +47,12 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
 
-// claudeFable5Window is the registry context window for claude-fable-5
-// (internal/models/registry.go). The Claude fixtures are sized against it.
-const claudeFable5Window = 200000
+// The Claude fixtures exercise occupancy and overflow against a known 200K
+// model; the generator checks the registry so model changes cannot hide drift.
+const (
+	transcriptClaudeModel  = "claude-opus-4"
+	transcriptClaudeWindow = 200000
+)
 
 // transcriptContextAgent mirrors robot.AgentContextInfo's JSON encoding.
 type transcriptContextAgent struct {
@@ -156,18 +160,24 @@ func logTranscriptFixture(t *testing.T, logger *TestLogger, path string) {
 
 // writeClaudeTranscriptFixture writes a Claude Code style JSONL transcript for
 // projDir under home and returns its path. usage maps 1:1 onto the assistant
-// entry's message.usage fields.
-func writeClaudeTranscriptFixture(t *testing.T, logger *TestLogger, home, projDir, name, model string, input, cacheRead, cacheCreation, output int) string {
+// entry's message.usage fields; updated is the native accounting timestamp.
+func writeClaudeTranscriptFixture(t *testing.T, logger *TestLogger, home, projDir, name, model string, updated time.Time, input, cacheRead, cacheCreation, output int) string {
 	t.Helper()
+	if limit := ntmctx.GetContextLimit(model); limit != transcriptClaudeWindow {
+		t.Fatalf("Claude fixture model %s has context window %d, want %d", model, limit, transcriptClaudeWindow)
+	}
 	dir := filepath.Join(home, ".claude", "projects", ntmctx.MungeProjectPath(projDir))
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatalf("mkdir claude projects dir: %v", err)
 	}
 	path := filepath.Join(dir, name)
+	sessionID := strings.TrimSuffix(name, ".jsonl")
+	timestamp := updated.UTC().Format(time.RFC3339Nano)
 	lines := []string{
-		`{"parentUuid":null,"sessionId":"e2e-fixture","type":"user","message":{"role":"user","content":"seed prompt"},"timestamp":"2026-08-14T10:00:00.000Z"}`,
-		fmt.Sprintf(`{"parentUuid":"u1","sessionId":"e2e-fixture","type":"assistant","message":{"id":"msg_01","type":"message","role":"assistant","model":%q,"usage":{"input_tokens":%d,"cache_read_input_tokens":%d,"cache_creation_input_tokens":%d,"output_tokens":%d}},"timestamp":"2026-08-14T10:00:05.000Z"}`,
-			model, input, cacheRead, cacheCreation, output),
+		fmt.Sprintf(`{"parentUuid":null,"sessionId":%q,"cwd":%q,"type":"user","message":{"role":"user","content":"seed prompt"},"timestamp":%q}`,
+			sessionID, projDir, timestamp),
+		fmt.Sprintf(`{"parentUuid":"u1","sessionId":%q,"cwd":%q,"type":"assistant","message":{"id":"msg_01","type":"message","role":"assistant","model":%q,"usage":{"input_tokens":%d,"cache_read_input_tokens":%d,"cache_creation_input_tokens":%d,"output_tokens":%d}},"timestamp":%q}`,
+			sessionID, projDir, model, input, cacheRead, cacheCreation, output, timestamp),
 	}
 	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
 		t.Fatalf("write claude fixture: %v", err)
@@ -195,12 +205,13 @@ func writeCodexRolloutFixture(t *testing.T, logger *TestLogger, home, projDir, n
 	cachedTokens := totalTokens / 2
 	outputTokens := totalTokens / 10
 	inputTokens := totalTokens - outputTokens
+	updated := now.UTC().Format(time.RFC3339Nano)
 	lines := []string{
-		fmt.Sprintf(`{"timestamp":"2026-08-14T10:00:00.000Z","type":"session_meta","payload":{"session_id":"e2e-rollout","originator":"codex_cli_rs",%s"cwd":%q,"model_provider":"openai"}}`,
-			threadSource, projDir),
-		fmt.Sprintf(`{"timestamp":"2026-08-14T10:00:01.000Z","type":"turn_context","payload":{"model":%q}}`, model),
-		fmt.Sprintf(`{"timestamp":"2026-08-14T10:00:05.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":%d,"cached_input_tokens":%d,"cache_write_input_tokens":0,"output_tokens":%d,"reasoning_output_tokens":0,"total_tokens":%d},"last_token_usage":{"input_tokens":%d,"cached_input_tokens":%d,"cache_write_input_tokens":0,"output_tokens":%d,"reasoning_output_tokens":0,"total_tokens":%d},"model_context_window":%d},"rate_limits":{"primary":{"used_percent":9.0}}}}`,
-			inputTokens, cachedTokens, outputTokens, totalTokens,
+		fmt.Sprintf(`{"timestamp":%q,"type":"session_meta","payload":{"session_id":"e2e-rollout","originator":"codex_cli_rs",%s"cwd":%q,"model_provider":"openai"}}`,
+			updated, threadSource, projDir),
+		fmt.Sprintf(`{"timestamp":%q,"type":"turn_context","payload":{"model":%q}}`, updated, model),
+		fmt.Sprintf(`{"timestamp":%q,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":%d,"cached_input_tokens":%d,"cache_write_input_tokens":0,"output_tokens":%d,"reasoning_output_tokens":0,"total_tokens":%d},"last_token_usage":{"input_tokens":%d,"cached_input_tokens":%d,"cache_write_input_tokens":0,"output_tokens":%d,"reasoning_output_tokens":0,"total_tokens":%d},"model_context_window":%d},"rate_limits":{"primary":{"used_percent":9.0}}}}`,
+			updated, inputTokens, cachedTokens, outputTokens, totalTokens,
 			inputTokens, cachedTokens, outputTokens, totalTokens, window),
 	}
 	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
@@ -335,7 +346,7 @@ func assertPercent(t *testing.T, got, want float64, label string) {
 }
 
 // Scenario 1a (Claude, within window): a fixture transcript totalling 120000
-// tokens against claude-fable-5's 200000 window must surface verbatim through
+// tokens against claude-opus-4's 200000 window must surface verbatim through
 // --robot-context: source=transcript, exact token count, model string
 // untouched, 60%% usage, confidence high.
 func TestTranscriptContextClaudeWithinWindow(t *testing.T) {
@@ -349,9 +360,9 @@ func TestTranscriptContextClaudeWithinWindow(t *testing.T) {
 	projDir := resolvedTempDir(t)
 	// 1 + 119000 + 500 + 499 = 120000 tokens = 60% of 200000.
 	fixture := writeClaudeTranscriptFixture(t, logger, home, projDir, "session-1.jsonl",
-		"claude-fable-5", 1, 119000, 500, 499)
+		transcriptClaudeModel, time.Now(), 1, 119000, 500, 499)
 
-	session, panes := startFakeagentPanesInDir(t, "claude", projDir, 1)
+	session, panes := crotStartPanes(t, home, projDir, "session-1", 1)
 	registerTranscriptFailureDump(t, logger, home, panes)
 	logger.Log("[SETUP] session=%s pane=%s projDir=%s", session, panes[0].PaneID, projDir)
 
@@ -364,11 +375,11 @@ func TestTranscriptContextClaudeWithinWindow(t *testing.T) {
 	if agent.TranscriptTokens != 120000 {
 		t.Fatalf("transcript_tokens=%d want 120000", agent.TranscriptTokens)
 	}
-	if agent.Model != "claude-fable-5" || agent.TranscriptModel != "claude-fable-5" {
-		t.Fatalf("model=%q transcript_model=%q want claude-fable-5 verbatim", agent.Model, agent.TranscriptModel)
+	if agent.Model != transcriptClaudeModel || agent.TranscriptModel != transcriptClaudeModel {
+		t.Fatalf("model=%q transcript_model=%q want %s verbatim", agent.Model, agent.TranscriptModel, transcriptClaudeModel)
 	}
-	if agent.ContextLimit != claudeFable5Window {
-		t.Fatalf("context_limit=%d want %d", agent.ContextLimit, claudeFable5Window)
+	if agent.ContextLimit != transcriptClaudeWindow {
+		t.Fatalf("context_limit=%d want %d", agent.ContextLimit, transcriptClaudeWindow)
 	}
 	assertPercent(t, agent.UsagePercent, 60, "within-window")
 	if agent.Confidence != "high" {
@@ -381,7 +392,7 @@ func TestTranscriptContextClaudeWithinWindow(t *testing.T) {
 }
 
 // Scenario 1b + 5 of the bead (overflow clamp): a fixture totalling 660000
-// tokens exceeds claude-fable-5's 200000 window (330%%). Real usage cannot
+// tokens exceeds claude-opus-4's 200000 window (330%%). Real usage cannot
 // exceed the real window, so the registry limit is suspect: usage_percent must
 // clamp to exactly 100 and confidence must drop to low.
 func TestTranscriptContextClaudeOverflowClamp(t *testing.T) {
@@ -395,9 +406,9 @@ func TestTranscriptContextClaudeOverflowClamp(t *testing.T) {
 	projDir := resolvedTempDir(t)
 	// 5000 + 650000 + 4000 + 1000 = 660000 tokens > 200000 window.
 	writeClaudeTranscriptFixture(t, logger, home, projDir, "session-overflow.jsonl",
-		"claude-fable-5", 5000, 650000, 4000, 1000)
+		transcriptClaudeModel, time.Now(), 5000, 650000, 4000, 1000)
 
-	session, panes := startFakeagentPanesInDir(t, "claude", projDir, 1)
+	session, panes := crotStartPanes(t, home, projDir, "session-overflow", 1)
 	registerTranscriptFailureDump(t, logger, home, panes)
 	logger.Log("[SETUP] session=%s pane=%s projDir=%s", session, panes[0].PaneID, projDir)
 
@@ -465,10 +476,9 @@ func TestTranscriptContextCodexRolloutWindow(t *testing.T) {
 	logger.Log("[PASS] codex limit taken from transcript: 129200/258400 = 50%%")
 }
 
-// Scenario 3 (ambiguity honesty): TWO same-persona panes cwd'd to one project
-// directory cannot be told apart by (agent type, cwd) correlation. BOTH must
-// fall back to source=scrollback_estimate — no shared attribution of one
-// session's numbers — even though a perfectly valid transcript exists.
+// Scenario 3 (ownership honesty): TWO Claude panes share one project without
+// native session records. BOTH must fall back to source=scrollback_estimate:
+// the shared directory cannot prove either worker owns the valid transcript.
 func TestTranscriptContextAmbiguousPanesFallBack(t *testing.T) {
 	if testing.Short() {
 		t.Skip("live tmux E2E skipped in -short")
@@ -479,9 +489,9 @@ func TestTranscriptContextAmbiguousPanesFallBack(t *testing.T) {
 	home := t.TempDir()
 	projDir := resolvedTempDir(t)
 	writeClaudeTranscriptFixture(t, logger, home, projDir, "session-ambiguous.jsonl",
-		"claude-fable-5", 1, 119000, 500, 499)
+		transcriptClaudeModel, time.Now(), 1, 119000, 500, 499)
 
-	session, panes := startFakeagentPanesInDir(t, "claude", projDir, 2)
+	session, panes := crotStartPanes(t, home, projDir, "", 2)
 	registerTranscriptFailureDump(t, logger, home, panes)
 	logger.Log("[SETUP] session=%s panes=%s,%s projDir=%s", session, panes[0].PaneID, panes[1].PaneID, projDir)
 
@@ -564,14 +574,14 @@ func TestTranscriptContextStaleTranscriptMediumConfidence(t *testing.T) {
 
 	home := t.TempDir()
 	projDir := resolvedTempDir(t)
-	fixture := writeClaudeTranscriptFixture(t, logger, home, projDir, "session-stale.jsonl",
-		"claude-fable-5", 1, 119000, 500, 499)
 	stale := time.Now().Add(-15 * time.Minute)
+	fixture := writeClaudeTranscriptFixture(t, logger, home, projDir, "session-stale.jsonl",
+		transcriptClaudeModel, stale, 1, 119000, 500, 499)
 	if err := os.Chtimes(fixture, stale, stale); err != nil {
 		t.Fatalf("age fixture mtime: %v", err)
 	}
 
-	session, panes := startFakeagentPanesInDir(t, "claude", projDir, 1)
+	session, panes := crotStartPanes(t, home, projDir, "session-stale", 1)
 	registerTranscriptFailureDump(t, logger, home, panes)
 	logger.Log("[SETUP] session=%s pane=%s fixture aged to %s", session, panes[0].PaneID, stale.Format(time.RFC3339))
 
@@ -603,9 +613,9 @@ func TestTranscriptContextSnapshotParity(t *testing.T) {
 	home := t.TempDir()
 	projDir := resolvedTempDir(t)
 	writeClaudeTranscriptFixture(t, logger, home, projDir, "session-snapshot.jsonl",
-		"claude-fable-5", 1, 119000, 500, 499)
+		transcriptClaudeModel, time.Now(), 1, 119000, 500, 499)
 
-	session, panes := startFakeagentPanesInDir(t, "claude", projDir, 1)
+	session, panes := crotStartPanes(t, home, projDir, "session-snapshot", 1)
 	registerTranscriptFailureDump(t, logger, home, panes)
 	logger.Log("[SETUP] session=%s pane=%s projDir=%s", session, panes[0].PaneID, projDir)
 
@@ -650,10 +660,10 @@ func TestTranscriptContextSnapshotParity(t *testing.T) {
 	logger.Log("[PASS] projected snapshot matches transcript context")
 }
 
-// Scenario 7 (perf guard): four same-persona panes sharing one cwd form a
-// single ambiguous (type,cwd) group — correlation performs at most one
-// resolution attempt per group (here: zero, the group is skipped), never one
-// per pane. Asserted via a wall-clock budget plus fallback correctness.
+// Scenario 7 (perf guard): four unbound Claude panes sharing one cwd must
+// not trigger per-pane scans of the project transcript store. Native process
+// lookup cannot authorize a cwd fallback. Asserted via a wall-clock budget
+// plus fallback correctness.
 // NOTE: the timing half is deliberately soft — a generous 30s ceiling chosen
 // to catch per-pane filesystem scans regressing into O(panes) work, not to
 // measure precise latency. Every robot invocation already pays a FIXED ~10s
@@ -670,9 +680,9 @@ func TestTranscriptContextPerfGuardAmbiguousGroup(t *testing.T) {
 	home := t.TempDir()
 	projDir := resolvedTempDir(t)
 	writeClaudeTranscriptFixture(t, logger, home, projDir, "session-perf.jsonl",
-		"claude-fable-5", 1, 119000, 500, 499)
+		transcriptClaudeModel, time.Now(), 1, 119000, 500, 499)
 
-	session, panes := startFakeagentPanesInDir(t, "claude", projDir, 4)
+	session, panes := crotStartPanes(t, home, projDir, "", 4)
 	registerTranscriptFailureDump(t, logger, home, panes)
 	logger.Log("[SETUP] session=%s panes=%d sharing cwd=%s", session, len(panes), projDir)
 

@@ -1272,11 +1272,11 @@ type PaneTranscriptRef struct {
 //
 // known holds readings already attributed to a pane by other means (omp's own
 // context gauge). byProcess binds a pane through its agent process's session
-// (exact per pane; may be nil). byCwd finds the newest transcript for an agent
-// type in a directory, which is only trustworthy for a pane that is the sole
-// pane of its type there: with several, it may belong to any of them, so those
-// panes get no reading rather than another pane's. Panes resolved through
-// known or byProcess still count toward their directory for that rule.
+// (exact per pane; may be nil). Claude requires that exact binding: even a sole
+// managed pane can share its directory with an unmanaged Claude conversation.
+// Other providers may use byCwd to find the newest transcript for a sole pane
+// of that type in a directory. Panes resolved through known or byProcess still
+// count toward their directory for that ambiguity rule.
 func AttributePaneTranscripts(panes []PaneTranscriptRef, known map[string]*TranscriptUsage, byProcess func(agentType string, pid int) (*TranscriptUsage, bool), byCwd func(agentType, cwd string) (*TranscriptUsage, bool)) map[string]*TranscriptUsage {
 	type group struct{ agentType, cwd string }
 	groups := make(map[group][]string)
@@ -1292,7 +1292,7 @@ func AttributePaneTranscripts(panes []PaneTranscriptRef, known map[string]*Trans
 				result[pane.PaneID] = usage
 			}
 		}
-		if pane.Cwd != "" {
+		if pane.Cwd != "" && agent.AgentType(pane.AgentType).Canonical() != agent.AgentTypeClaudeCode {
 			key := group{agentType: pane.AgentType, cwd: pane.Cwd}
 			groups[key] = append(groups[key], pane.PaneID)
 		}

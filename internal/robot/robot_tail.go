@@ -746,11 +746,10 @@ var transcriptUsageForProcess = func(agentType string, panePID int) (*ntmctx.Tra
 //
 // A pane whose agent process names its session (agentsession process-tree
 // binding: Claude Code's per-process session record, a resumed session id)
-// reads that transcript: exact per pane even where several panes of one agent
-// type share a directory, the normal NTM swarm layout. Otherwise correlation
-// falls back to (agent type, cwd) under ntmctx.AttributePaneTranscripts'
-// sole-pane rule, so a pane never shows another pane's numbers (scrollback
-// estimation stands instead).
+// reads that transcript even where several panes share a directory. Claude
+// without a process binding stays unmeasured: unmanaged conversations may share
+// its cwd. Other providers retain ntmctx.AttributePaneTranscripts' sole-pane
+// cwd fallback. Scrollback estimates are kept distinct from these readings.
 func ResolvePaneTranscripts(panes []tmux.Pane) map[string]*ntmctx.TranscriptUsage {
 	return resolvePaneTranscripts(context.Background(), panes, paneCurrentPath, transcriptUsageForProcess, transcriptUsageForCwd)
 }
@@ -994,9 +993,9 @@ func GetContext(session string, lines int) (*ContextOutput, error) {
 		// Ground truth beats scrollback heuristics. omp renders its own
 		// context gauge in the composer border: that reading belongs to this
 		// pane, so it wins even where several omp panes share a directory.
-		// Otherwise read the agent CLI's own session transcript (Claude Code
-		// / Codex / omp usage records) when one is unambiguously correlated
-		// to this pane via its working directory.
+		// Otherwise read the attributed session transcript. Claude requires
+		// its live process binding; other providers may use the shared
+		// sole-pane cwd rule.
 		if gauge, ok := ompStatusBarUsage(agentType, cleanText, output.CapturedAt); ok {
 			agentInfo.Source = "status_bar"
 			agentInfo.EstimatedTokens = gauge.Tokens

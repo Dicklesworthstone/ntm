@@ -1135,6 +1135,8 @@ func TestAttributePaneTranscripts(t *testing.T) {
 		{PaneID: "%3", AgentType: "claude", PID: 13, Cwd: "/swarm"},
 		// Sole pane of its type in a directory: the cwd rule applies.
 		{PaneID: "%4", AgentType: "codex", Cwd: "/swarm"},
+		// A sole Claude pane cannot claim an unmanaged conversation in its cwd.
+		{PaneID: "%6", AgentType: "claude", PID: 16, Cwd: "/unmanaged"},
 		// A bound pane alone in its directory keeps its exact reading; the
 		// cwd fallback is neither consulted nor allowed to override it.
 		{PaneID: "%5", AgentType: "claude", PID: 11, Cwd: "/solo"},
@@ -1162,7 +1164,7 @@ func TestAttributePaneTranscripts(t *testing.T) {
 			t.Errorf("pane %s = %+v, want reading %q", paneID, got[paneID], path)
 		}
 	}
-	for _, paneID := range []string{"%2", "%3", "%10", "%11"} {
+	for _, paneID := range []string{"%2", "%3", "%6", "%10", "%11"} {
 		if got[paneID] != nil {
 			t.Errorf("pane %s was handed %q; an ambiguous or unlocatable pane must get no reading", paneID, got[paneID].Path)
 		}
@@ -1176,6 +1178,47 @@ func TestAttributePaneTranscripts(t *testing.T) {
 	got = AttributePaneTranscripts(panes, nil, byProcess, nil)
 	if len(got) != 2 || got["%1"] == nil || got["%5"] == nil {
 		t.Errorf("process-only attribution = %+v, want %%1 and %%5", got)
+	}
+}
+
+func TestAttributePaneTranscriptsRequiresClaudeProcessIdentity(t *testing.T) {
+	for _, agentType := range []string{"claude", "cc", "claude-code", "claude_code", "claudecode", " CLAUDE ", " CC "} {
+		t.Run(agentType, func(t *testing.T) {
+			for _, evidence := range []string{"missing", "process", "known"} {
+				t.Run(evidence, func(t *testing.T) {
+					reading := &TranscriptUsage{
+						Path: "/project/worker-session.jsonl", ProviderSessionID: "worker-session", Tokens: 123,
+					}
+					known := make(map[string]*TranscriptUsage)
+					if evidence == "known" {
+						known["%1"] = reading
+					}
+					panes := []PaneTranscriptRef{{PaneID: "%1", AgentType: agentType, PID: 41, Cwd: "/project"}}
+					got := AttributePaneTranscripts(panes, known,
+						func(provider string, pid int) (*TranscriptUsage, bool) {
+							if provider != agentType || pid != 41 {
+								t.Fatalf("process lookup changed the target: %q, %d", provider, pid)
+							}
+							if evidence == "process" {
+								return reading, true
+							}
+							return nil, false
+						},
+						func(string, string) (*TranscriptUsage, bool) {
+							t.Fatal("Claude attribution consulted an unmanaged workspace transcript")
+							return nil, false
+						},
+					)
+					if evidence == "missing" {
+						if len(got) != 0 {
+							t.Fatalf("unbound Claude pane received accounting: %+v", got)
+						}
+					} else if len(got) != 1 || got["%1"] != reading {
+						t.Fatalf("exact %s accounting was lost: %+v", evidence, got)
+					}
+				})
+			}
+		})
 	}
 }
 

@@ -44,6 +44,8 @@ func TestContextConfirmCommandExecutesPersistedChoice(t *testing.T) {
 	runSingleMode := func(t *testing.T, mode string, parallel bool, sharedRoot string, idx int) {
 		t.Helper()
 		recovery := strings.HasPrefix(mode, "recover-")
+		const transcriptSessionID = "confirm-session"
+		sourcePID := 123
 		var root, stageDir, workDir, session, agentID, oldPane, newPane, oldNumStr, newNumStr, pendingPath string
 		if !parallel {
 			root = t.TempDir()
@@ -75,7 +77,7 @@ func TestContextConfirmCommandExecutesPersistedChoice(t *testing.T) {
 			// Recovery must use the original execution without resending work.
 			effectiveMode = "handoff-unknown"
 		}
-		transcript := filepath.Join(os.Getenv("HOME"), ".claude", "projects", ctxmon.MungeProjectPath(workDir), "agent.jsonl")
+		transcript := filepath.Join(os.Getenv("HOME"), ".claude", "projects", ctxmon.MungeProjectPath(workDir), transcriptSessionID+".jsonl")
 		if !parallel {
 			t.Setenv("HOME", root)
 			t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "config"))
@@ -89,7 +91,7 @@ func TestContextConfirmCommandExecutesPersistedChoice(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Setenv("NTM_TMUX_BINARY", stub)
-			transcript = filepath.Join(root, ".claude", "projects", ctxmon.MungeProjectPath(workDir), "agent.jsonl")
+			transcript = filepath.Join(root, ".claude", "projects", ctxmon.MungeProjectPath(workDir), transcriptSessionID+".jsonl")
 			if mode == "compact" {
 				// The source pane was launched with a persona, recorded the
 				// way spawn records it: the pane-bound launch specification.
@@ -105,14 +107,21 @@ func TestContextConfirmCommandExecutesPersistedChoice(t *testing.T) {
 		// Provider accounting timestamps establish freshness; file mtimes
 		// alone must not make old token usage authorize compaction.
 		past := time.Now().Add(-time.Second)
-		baseline := `{"timestamp":"` + past.UTC().Format(time.RFC3339Nano) + `","type":"assistant","message":{"model":"claude-opus-4","usage":{"input_tokens":150000}}}`
+		baseline := `{"sessionId":"` + transcriptSessionID + `","timestamp":"` + past.UTC().Format(time.RFC3339Nano) + `","type":"assistant","message":{"model":"claude-opus-4","usage":{"input_tokens":150000}}}`
 		if err := os.WriteFile(transcript, []byte(baseline+"\n"), 0600); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.Chtimes(transcript, past, past); err != nil {
 			t.Fatal(err)
 		}
-		compactedLine := `{"timestamp":"` + time.Now().UTC().Format(time.RFC3339Nano) + `","type":"assistant","message":{"model":"claude-opus-4","usage":{"input_tokens":30000}}}`
+		compactedLine := `{"sessionId":"` + transcriptSessionID + `","timestamp":"` + time.Now().UTC().Format(time.RFC3339Nano) + `","type":"assistant","message":{"model":"claude-opus-4","usage":{"input_tokens":30000}}}`
+		if mode == "compact" {
+			sourcePID = startConfirmClaudeSession(t, root, workDir, transcriptSessionID)
+			usage, ok := ctxmon.ProcessTranscriptUsage(t.Context(), "cc", sourcePID)
+			if !ok || usage.Path != transcript || usage.ProviderSessionID != transcriptSessionID || usage.Tokens != 150000 {
+				t.Fatalf("compaction fixture has no exact native baseline: %+v", usage)
+			}
+		}
 		writeCaseFile := func(name, content string) {
 			t.Helper()
 			if err := os.WriteFile(filepath.Join(root, name), []byte(content), 0600); err != nil {
@@ -120,6 +129,7 @@ func TestContextConfirmCommandExecutesPersistedChoice(t *testing.T) {
 			}
 		}
 		if !parallel {
+			t.Setenv("NTM_CONFIRM_SOURCE_PID", strconv.Itoa(sourcePID))
 			t.Setenv("NTM_CONFIRM_TRANSCRIPT", transcript)
 			t.Setenv("NTM_CONFIRM_COMPACTED_LINE", compactedLine)
 			oldCfg, oldJSON, oldClient := cfg, jsonOutput, tmux.DefaultClient
@@ -156,6 +166,7 @@ func TestContextConfirmCommandExecutesPersistedChoice(t *testing.T) {
 				"agent_id":   agentID,
 				"oldnum":     oldNumStr,
 				"newnum":     newNumStr,
+				"source-pid": strconv.Itoa(sourcePID),
 				"transcript": transcript,
 				"compacted":  compactedLine,
 			} {
@@ -188,7 +199,7 @@ func TestContextConfirmCommandExecutesPersistedChoice(t *testing.T) {
 			}
 			return context.WithValue(ctx, ctxmon.PendingRotationStoreContextKey{}, caseStore)
 		}
-		pending := &ctxmon.PendingRotation{AgentID: agentID, SessionName: session, PaneID: oldPane, PanePID: 123, PaneType: "cc", WorkDir: workDir, ContextPercent: 75, CreatedAt: time.Now(), TimeoutAt: time.Now().Add(time.Hour)}
+		pending := &ctxmon.PendingRotation{AgentID: agentID, SessionName: session, PaneID: oldPane, PanePID: sourcePID, PaneType: "cc", WorkDir: workDir, ContextPercent: 75, CreatedAt: time.Now(), TimeoutAt: time.Now().Add(time.Hour)}
 		if err := caseStore.Add(pending); err != nil {
 			t.Fatal(err)
 		}
@@ -376,6 +387,10 @@ func TestContextConfirmCommandExecutesPersistedChoice(t *testing.T) {
 				t.Fatalf("repeated confirmation executed again: %+v, %v\n%s", replayed, replayErr, after)
 			}
 			if mode == "compact" {
+				usage, ok := ctxmon.ProcessTranscriptUsage(t.Context(), "cc", sourcePID)
+				if !ok || usage.Path != transcript || usage.ProviderSessionID != transcriptSessionID || usage.Tokens != 30000 {
+					t.Fatalf("successful compaction did not reduce the same native session: %+v", usage)
+				}
 				assertCompactionAvertedInStats(t, session, pending.AgentID, confirmCompactPersona)
 			}
 		} else {
@@ -1046,6 +1061,80 @@ func TestContextConfirmCompactRefusesASessionAgeRequest(t *testing.T) {
 	if err != nil || pending == nil || pending.SelectedAction != "" || pending.ExecutionState != "" {
 		t.Fatalf("request after the refusal = %+v (%v), want it open for another action", pending, err)
 	}
+}
+
+// startConfirmClaudeSession reuses the transcript agent subprocess so the
+// public compaction command observes a real PID, lifetime, and native session.
+func startConfirmClaudeSession(t *testing.T, home, workDir, sessionID string) int {
+	t.Helper()
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("Claude native session records require Linux or macOS process identity")
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	process := exec.CommandContext(t.Context(), exe, "-test.run=^TestContextConfirmTranscriptAgentProcess$")
+	process.Args[0] = "claude"
+	process.Dir = workDir
+	process.WaitDelay = 5 * time.Second
+	process.Env = append(os.Environ(), "NTM_CONFIRM_AGENT_HELPER=1")
+	var helperStderr bytes.Buffer
+	process.Stderr = &helperStderr
+	readyPipe, err := process.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := process.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = process.Process.Kill()
+		_ = process.Wait()
+	})
+	var ready [1]byte
+	if _, err := io.ReadFull(readyPipe, ready[:]); err != nil || ready[0] != 'R' {
+		t.Fatalf("wait for native Claude fixture: err=%v byte=%q stderr=%s", err, ready[0], helperStderr.String())
+	}
+	pid := process.Process.Pid
+	var procStart string
+	if runtime.GOOS == "linux" {
+		stat, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+		if err != nil {
+			t.Fatal(err)
+		}
+		end := bytes.LastIndexByte(stat, ')')
+		if end < 0 {
+			t.Fatalf("missing process command in stat: %q", stat)
+		}
+		fields := strings.Fields(string(stat[end+1:]))
+		if len(fields) < 20 {
+			t.Fatalf("missing process start time in stat: %q", stat)
+		}
+		procStart = fields[19]
+	} else {
+		probe := exec.CommandContext(t.Context(), "ps", "-o", "lstart=", "-p", strconv.Itoa(pid))
+		probe.Env = append(os.Environ(), "TZ=UTC", "LC_ALL=C")
+		started, err := probe.Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		procStart = strings.TrimSpace(string(started))
+	}
+	record, err := json.Marshal(map[string]any{
+		"pid": pid, "sessionId": sessionID, "cwd": workDir, "procStart": procStart,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessions := filepath.Join(home, ".claude", "sessions")
+	if err := os.MkdirAll(sessions, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sessions, strconv.Itoa(pid)+".json"), record, 0600); err != nil {
+		t.Fatal(err)
+	}
+	return pid
 }
 
 func TestContextConfirmTranscriptAgentProcess(t *testing.T) {
