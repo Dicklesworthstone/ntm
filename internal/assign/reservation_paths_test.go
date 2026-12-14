@@ -26,6 +26,27 @@ func sortedPaths(paths []string) []string {
 	return out
 }
 
+func TestReservationPathsExcludeGitRefsBeforeClaimAndRecovery(t *testing.T) {
+	const refs = "Compare origin/main against work/task-456.r1 and ./refs/heads/main. " +
+		"Check `origin/work/task-123`, ./work/feature, ././origin/next and refs/tags/v1.2."
+	const edits = "Edit docs/specification/work/inventory.md, pkg/refs/reader.go and originator/api."
+	want := []string{"docs/specification/work/inventory.md", "pkg/refs/reader.go", "originator/api/**/*"}
+	if got := ExtractFilePaths(refs, edits); !reflect.DeepEqual(got, want) {
+		t.Fatalf("reservation scope = %q, want %q", got, want)
+	}
+	if _, err := ReservationPathsForAssignment(refs, ""); !errors.Is(err, ErrNoReservationPaths) {
+		t.Fatalf("ref-only task would be claimed: %v", err)
+	}
+	if _, err := ReservationPathsForAssignment(edits, "## Owned files\n"+refs); !errors.Is(err, ErrOwnedSectionHasNoPaths) {
+		t.Fatalf("ref-only ownership section authorized a lease: %v", err)
+	}
+	got := DiscoverReservationPaths(t.Context(), t.TempDir(), assignment.ReservationRequest{BeadID: "bd-refs", BeadTitle: refs},
+		func(context.Context, string, string) (string, string, error) { return refs, edits, nil })
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("recovered reservation scope = %q, want %q", got, want)
+	}
+}
+
 func TestReservationPathsForBeadUsesDeclaredOutputs(t *testing.T) {
 	got := ReservationPathsForBead("Inventory modules and entry points", issue336Description)
 	want := []string{"docs/evidence/inventory.md", "docs/specification/work/inventory.md"}

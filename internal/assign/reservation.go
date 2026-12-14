@@ -131,6 +131,19 @@ func isReservablePattern(path string) bool {
 	if strings.HasPrefix(path, "/") || strings.Contains(path, "..") {
 		return false
 	}
+	// Discard Git refs before widening directory names to recursive leases
+	// (#420). Only the first component denotes a ref namespace; an interior
+	// work/ or refs/ directory is a normal part of a project path.
+	relative := path
+	for strings.HasPrefix(relative, "./") {
+		relative = relative[2:]
+	}
+	if root, _, ok := strings.Cut(relative, "/"); ok {
+		switch root {
+		case "origin", "refs", "work":
+			return false
+		}
+	}
 	if len(path) <= 2 && strings.Contains(path, "*") {
 		return false
 	}
