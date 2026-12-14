@@ -1061,6 +1061,9 @@ func renderContextStatusText(w io.Writer, result ContextStatusResult) {
 		if a.Estimate != nil {
 			fmt.Fprintf(w, "%.1f%% (%d/%d tokens, %s)",
 				a.Estimate.UsagePercent, a.Estimate.TokensUsed, a.Estimate.ContextLimit, a.Estimate.Method)
+			if a.Estimate.WindowEstimated {
+				fmt.Fprint(w, " [estimated window]")
+			}
 			if a.Estimate.TokenVelocity > 0 {
 				fmt.Fprintf(w, ", velocity=%.0f tpm", a.Estimate.TokenVelocity)
 				if a.Estimate.VelocityTrend != "" {

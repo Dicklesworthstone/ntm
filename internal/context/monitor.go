@@ -36,6 +36,7 @@ const (
 type ContextEstimate struct {
 	TokensUsed          int64            `json:"tokens_used"`
 	ContextLimit        int64            `json:"context_limit"`
+	WindowEstimated     bool             `json:"window_estimated,omitempty"`
 	UsagePercent        float64          `json:"usage_percent"` // 0.0-100.0
 	Confidence          float64          `json:"confidence"`    // 0.0-1.0
 	Method              EstimationMethod `json:"method"`
@@ -509,18 +510,19 @@ func (m *ContextMonitor) RecordTranscriptUsage(agentID string, usage *Transcript
 	state.transcriptReadAt = time.Now()
 	confidence := 0.70
 	fresh := TranscriptConfidence(usage.UpdatedAt, state.transcriptReadAt) == "high"
-	if fresh && (usage.ContextWindow > 0 || models.KnownModel(state.Model)) {
+	if fresh && !usage.WindowEstimated && (usage.ContextWindow > 0 || models.KnownModel(state.Model)) {
 		confidence = 0.95
 	}
 	previous := state.Estimate
 	state.Estimate = &ContextEstimate{
-		TokensUsed:   int64(usage.Tokens),
-		ContextLimit: limit,
-		UsagePercent: min(100, 100*float64(usage.Tokens)/float64(limit)),
-		Confidence:   confidence,
-		Method:       MethodTranscript,
-		Model:        state.Model,
-		UpdatedAt:    usage.UpdatedAt,
+		TokensUsed:      int64(usage.Tokens),
+		ContextLimit:    limit,
+		WindowEstimated: usage.WindowEstimated,
+		UsagePercent:    min(100, 100*float64(usage.Tokens)/float64(limit)),
+		Confidence:      confidence,
+		Method:          MethodTranscript,
+		Model:           state.Model,
+		UpdatedAt:       usage.UpdatedAt,
 	}
 	if !usage.UpdatedAt.IsZero() {
 		state.LastActivity = usage.UpdatedAt
@@ -578,7 +580,7 @@ func (m *ContextMonitor) AgentsAboveThreshold(threshold float64) []AgentContextI
 				SessionStart: state.SessionStart,
 				Estimate:     estimate,
 				NeedsWarn:    estimate.UsagePercent >= m.warningThreshold,
-				NeedsRotate:  estimate.UsagePercent >= m.rotateThreshold,
+				NeedsRotate:  !estimate.WindowEstimated && estimate.UsagePercent >= m.rotateThreshold,
 			})
 		}
 	}
@@ -781,6 +783,11 @@ func (m *ContextMonitor) ShouldTriggerHandoff(agentID string, predictor *Context
 
 	rec := &HandoffRecommendation{
 		UsagePercent: estimate.UsagePercent,
+	}
+	if estimate.WindowEstimated {
+		rec.ShouldWarn = estimate.UsagePercent >= m.warningThreshold
+		rec.Reason = "estimated model window; configure models.context_limits to enable rotation"
+		return rec
 	}
 
 	// Rotate threshold check

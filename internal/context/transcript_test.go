@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Dicklesworthstone/ntm/internal/agentsession"
+	"github.com/Dicklesworthstone/ntm/internal/models"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
 
@@ -471,6 +472,108 @@ func writeTranscript(t *testing.T, dir, name string, lines ...string) string {
 		t.Fatal(err)
 	}
 	return path
+}
+
+func TestAntigravityTranscriptAccounting(t *testing.T) {
+	t.Parallel()
+	const id = "11111111-1111-4111-8111-111111111111"
+	root := filepath.Join(t.TempDir(), "antigravity-cli")
+	brain := filepath.Join(root, "brain", id)
+	dir := filepath.Join(brain, ".system_generated", "logs")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	const name = "transcript.jsonl"
+	const turn = `{"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","created_at":"2026-01-02T03:04:05Z","model":"gemini-4-neon-xhigh","input_tokens":2700,"cache_read_tokens":325000,"output_tokens":108}`
+	const checkpoint = `{"type":"CHECKPOINT","source":"SYSTEM","status":"DONE","input_tokens":9999,"cache_read_tokens":895000}`
+	const progress = `{"type":"TOOL_RESULT","content":"CHECKPOINT"}`
+	for _, barrier := range []string{
+		checkpoint, `{"type":`, strings.Replace(turn, "DONE", "RUNNING", 1),
+		strings.Replace(turn, "325000", "-1", 1), strings.Replace(turn, "MODEL", "USER", 1),
+		strings.Replace(turn, "325000", "9223372036854775807", 1),
+	} {
+		path := writeTranscript(t, dir, name, turn, barrier, progress)
+		if got, err := ReadLatestTranscriptUsage(path); err != nil || got != nil {
+			t.Fatalf("reading after %s = %+v, %v", barrier, got, err)
+		}
+	}
+	path := writeTranscript(t, dir, name, checkpoint, turn, progress)
+	for _, source := range []string{brain, filepath.Join(root, "conversations", id+".db")} {
+		binding := &agentsession.Info{Provider: "antigravity", SessionID: id, SourcePath: source, Source: agentsession.DiscoverySourceProcessTree}
+		u, ok := readBoundTranscriptUsage(binding)
+		if !ok || u.Path != path || u.ProviderSessionID != id || u.Tokens != 327808 || u.Model != "gemini-4-neon-xhigh" ||
+			u.CacheReadTokens != 325000 || u.ContextWindow != 0 || u.UpdatedAt.Format(time.RFC3339) != "2026-01-02T03:04:05Z" {
+			t.Fatalf("bound usage = %+v, found %v for %q", u, ok, source)
+		}
+		binding.SessionID = "22222222-2222-4222-8222-222222222222"
+		if _, ok := readBoundTranscriptUsage(binding); ok {
+			t.Fatal("accepted a mismatched session")
+		}
+	}
+	if _, ok := readBoundTranscriptUsage(&agentsession.Info{Provider: "gemini", SourcePath: path, SessionID: id}); ok {
+		t.Fatal("legacy Gemini acquired Antigravity accounting")
+	}
+	if runtime.GOOS != "windows" {
+		peer := filepath.Join(root, "brain", "22222222-2222-4222-8222-222222222222")
+		if err := os.Symlink(brain, peer); err != nil {
+			t.Fatal(err)
+		}
+		if usage, err := ReadLatestTranscriptUsage(filepath.Join(peer, ".system_generated", "logs", name)); err == nil || usage != nil {
+			t.Fatalf("accepted a link to another conversation: %+v (%v)", usage, err)
+		}
+	}
+}
+
+func TestAntigravityConfiguredCapacity(t *testing.T) {
+	model := fmt.Sprintf("test-agy-window-%d", time.Now().UnixNano())
+	dir := filepath.Join(t.TempDir(), "brain", "11111111-1111-4111-8111-111111111111", ".system_generated", "logs")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().UTC()
+	path := writeTranscript(t, dir, "transcript.jsonl",
+		fmt.Sprintf(`{"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","created_at":%q,"model":%q,"input_tokens":164000}`, at.Format(time.RFC3339Nano), model))
+	m := NewContextMonitor(MonitorConfig{WarningThreshold: 70, RotateThreshold: 80})
+	m.RegisterAgent("worker", "%7", model)
+	usage, err := ReadLatestTranscriptUsage(path)
+	if err != nil || !m.RecordTranscriptUsage("worker", usage) || !m.GetEstimate("worker").WindowEstimated ||
+		m.ShouldTriggerHandoff("worker", nil).ShouldTrigger {
+		t.Fatalf("unverified capacity must stay advisory: %+v, %v", usage, err)
+	}
+	models.ApplyOverrides(map[string]int{model: 200000})
+	usage, err = ReadLatestTranscriptUsage(path)
+	if err != nil || !m.RecordTranscriptUsage("worker", usage) || m.GetEstimate("worker").WindowEstimated ||
+		m.GetEstimate("worker").UsagePercent != 82 || !m.ShouldTriggerHandoff("worker", nil).ShouldTrigger {
+		t.Fatalf("configured capacity not used: %+v, %v", usage, err)
+	}
+}
+
+func TestAntigravityBrainDirectoryBindsExactProcess(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("exercises /proc open descriptor discovery")
+	}
+	brain := filepath.Join(t.TempDir(), "antigravity-cli", "brain", "33333333-3333-4333-8333-333333333333")
+	dir := filepath.Join(brain, ".system_generated", "logs")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := writeTranscript(t, dir, "transcript.jsonl",
+		`{"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","created_at":"2026-01-02T03:04:05Z","model":"gemini-4-neon-xhigh","input_tokens":100,"output_tokens":7}`)
+	open, err := os.Open(brain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer open.Close()
+	cmd := exec.Command("sleep", "60")
+	cmd.Args[0], cmd.ExtraFiles = "agy", []*os.File{open}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	usage, ok := ProcessTranscriptUsage(t.Context(), "agy", cmd.Process.Pid)
+	if !ok || usage.Path != path || usage.Tokens != 107 {
+		t.Fatalf("open brain directory returned usage=%+v, ok=%v", usage, ok)
+	}
 }
 
 func TestReadLatestTranscriptUsage_Claude(t *testing.T) {

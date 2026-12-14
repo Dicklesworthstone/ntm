@@ -14,6 +14,10 @@
 // turn_context entries carry payload.model. The first line is a session_meta
 // entry whose payload.cwd identifies the working directory.
 //
+// Antigravity planner responses record the input, cache read and output for
+// one turn in brain/<uuid>/.system_generated/logs/transcript.jsonl. A
+// checkpoint ends the usefulness of all earlier counts for this session.
+//
 // Oh My Pi (omp) writes pi-family JSONL under
 // ~/.omp/agent/sessions/<safe-path>/<timestamp>_<uuid>.jsonl (profile, XDG,
 // and PI_CODING_AGENT_* overrides relocate the store). A padded "title" line
@@ -52,7 +56,7 @@ import (
 // last_token_usage.total_tokens for Codex; native total for Gemini).
 type TranscriptUsage struct {
 	Path                string    // transcript file the record came from
-	ProviderSessionID   string    // native Gemini identity; empty for other formats
+	ProviderSessionID   string    // native Gemini or Antigravity identity
 	Model               string    // model reported by the transcript, verbatim
 	Tokens              int       // effective context occupancy (tokens)
 	InputTokens         int       // uncached input tokens of the last turn
@@ -60,6 +64,7 @@ type TranscriptUsage struct {
 	CacheCreationTokens int       // cache creation tokens of the last turn
 	OutputTokens        int       // output tokens of the last turn
 	ContextWindow       int       // model context window if the transcript reports one (Codex), else 0
+	WindowEstimated     bool      // display-only model budget, never authorizes an automatic action
 	UpdatedAt           time.Time // native accounting timestamp, capped by the file snapshot; zero when unknown
 }
 
@@ -334,6 +339,13 @@ type transcriptEntry struct {
 // unchanged snapshots are cached without retaining conversation content.
 // Returns (nil, nil) when there is no attributable usage record.
 func ReadLatestTranscriptUsage(path string) (*TranscriptUsage, error) {
+	// A provider log, unlike the open directory or database, is a second
+	// lookup by name. Do not follow a link to a sibling conversation or
+	// open a special file when resolving that log.
+	agyID := antigravityLogID(path)
+	if agyID != "" && !regularAntigravityLog(path) {
+		return nil, fmt.Errorf("invalid Antigravity transcript path")
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -347,13 +359,28 @@ func ReadLatestTranscriptUsage(path string) (*TranscriptUsage, error) {
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("transcript must be a regular file")
 	}
-	if usage, handled, err := readGeminiTranscriptUsage(f, info, path); handled || err != nil {
-		return usage, err
+	var usage *TranscriptUsage
+	if agyID != "" {
+		usage, err = readTranscriptTail(f, info.Size(), parseAntigravityUsage)
+		if usage != nil {
+			usage.ProviderSessionID = agyID
+			// Antigravity does not report a model window. The registry's
+			// provisional Neon budget is useful for display only.
+			usage.WindowEstimated = !models.HasConfiguredLimit(usage.Model)
+		}
+	} else if gemini, handled, geminiErr := readGeminiTranscriptUsage(f, info, path); handled || geminiErr != nil {
+		return gemini, geminiErr
+	} else {
+		usage, err = readNativeTranscriptTail(f, info.Size())
 	}
-
-	usage, err := readNativeTranscriptTail(f, info.Size())
 	if err != nil {
 		return nil, err
+	}
+	if agyID != "" {
+		current, statErr := os.Lstat(path)
+		if statErr != nil || !os.SameFile(info, current) || !regularAntigravityLog(path) {
+			return nil, fmt.Errorf("Antigravity transcript changed during accounting read")
+		}
 	}
 	after, err := f.Stat()
 	if err != nil {
@@ -380,6 +407,10 @@ func ReadLatestTranscriptUsage(path string) (*TranscriptUsage, error) {
 // declaration can precede a large tool result, so expand until both the latest
 // usage and its preceding model are found, or the bounded history is exhausted.
 func readNativeTranscriptTail(src io.ReaderAt, size int64) (*TranscriptUsage, error) {
+	return readTranscriptTail(src, size, parseLastUsage)
+}
+
+func readTranscriptTail(src io.ReaderAt, size int64, parse func([]byte) (*TranscriptUsage, bool)) (*TranscriptUsage, error) {
 	if size < 0 {
 		return nil, fmt.Errorf("invalid transcript snapshot size")
 	}
@@ -404,11 +435,86 @@ func readNativeTranscriptTail(src io.ReaderAt, size int64) (*TranscriptUsage, er
 				complete = nil
 			}
 		}
-		usage, mayLookBack := parseLastUsage(complete)
+		usage, mayLookBack := parse(complete)
 		if !mayLookBack || (usage != nil && usage.Model != "") || offset == 0 || window == transcriptScanLimit {
 			return usage, nil
 		}
 	}
+}
+
+func antigravityLogID(path string) string {
+	if filepath.Base(path) != "transcript.jsonl" {
+		return ""
+	}
+	dir := filepath.Dir(path)
+	for _, component := range []string{"logs", ".system_generated"} {
+		if filepath.Base(dir) != component {
+			return ""
+		}
+		dir = filepath.Dir(dir)
+	}
+	if filepath.Base(filepath.Dir(dir)) != "brain" {
+		return ""
+	}
+	return filepath.Base(dir)
+}
+
+func regularAntigravityLog(path string) bool {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	// logs, .system_generated, the conversation UUID, and brain.
+	for range 4 {
+		path = filepath.Dir(path)
+		info, err = os.Lstat(path)
+		if err != nil || !info.IsDir() {
+			return false
+		}
+	}
+	return true
+}
+
+// Only the newest completed model turn can describe occupancy. In particular
+// CHECKPOINT can itself carry nonzero counters from before compaction.
+func parseAntigravityUsage(buf []byte) (*TranscriptUsage, bool) {
+	for len(buf) > 0 {
+		i := bytes.LastIndexByte(buf, '\n')
+		line := bytes.TrimSpace(buf[i+1:])
+		buf = buf[:max(i, 0)]
+		if len(line) == 0 {
+			continue
+		}
+		var record struct {
+			Type      string `json:"type"`
+			Source    string `json:"source"`
+			Status    string `json:"status"`
+			Model     string `json:"model"`
+			CreatedAt string `json:"created_at"`
+			Input     *int   `json:"input_tokens"`
+			CacheRead int    `json:"cache_read_tokens"`
+			Output    int    `json:"output_tokens"`
+		}
+		if json.Unmarshal(line, &record) != nil || record.Type == "" || record.Type == "CHECKPOINT" {
+			return nil, false
+		}
+		if record.Type != "PLANNER_RESPONSE" {
+			continue
+		}
+		if record.Source != "MODEL" || record.Status != "DONE" || record.Input == nil || strings.TrimSpace(record.Model) == "" {
+			return nil, false
+		}
+		at, err := time.Parse(time.RFC3339Nano, record.CreatedAt)
+		total, ok := transcriptTokenTotal(0, *record.Input, record.CacheRead, record.Output)
+		if err != nil || !ok || total == 0 {
+			return nil, false
+		}
+		return &TranscriptUsage{
+			Model: record.Model, UpdatedAt: at, Tokens: total,
+			InputTokens: *record.Input, CacheReadTokens: record.CacheRead, OutputTokens: record.Output,
+		}, false
+	}
+	return nil, true
 }
 
 // parseLastUsage scans JSONL content and returns the last usage-bearing
@@ -1024,7 +1130,7 @@ func maxPaneContextUsage(ctx stdcontext.Context, panes []tmux.Pane, stopAt int, 
 		seen[pane.ID] = true
 		agentType := agent.AgentType(pane.Type).Canonical()
 		switch agentType {
-		case agent.AgentTypeClaudeCode, agent.AgentTypeCodex, agent.AgentTypeGemini, agent.AgentTypeOmp, agent.AgentTypePi, agent.AgentTypeOpencode:
+		case agent.AgentTypeClaudeCode, agent.AgentTypeCodex, agent.AgentTypeGemini, agent.AgentTypeAntigravity, agent.AgentTypeOmp, agent.AgentTypePi, agent.AgentTypeOpencode:
 		default:
 			continue
 		}
@@ -1071,7 +1177,7 @@ func maxPaneContextUsage(ctx stdcontext.Context, panes []tmux.Pane, stopAt int, 
 }
 
 func freshTranscriptUsagePercent(usage *TranscriptUsage, now time.Time) (float64, bool) {
-	if usage == nil || usage.Tokens < 0 || usage.ContextWindow < 0 || TranscriptConfidence(usage.UpdatedAt, now) != "high" {
+	if usage == nil || usage.WindowEstimated || usage.Tokens < 0 || usage.ContextWindow < 0 || TranscriptConfidence(usage.UpdatedAt, now) != "high" {
 		return 0, false
 	}
 	limit := usage.ContextWindow
@@ -1089,9 +1195,22 @@ func readBoundTranscriptUsage(info *agentsession.Info) (*TranscriptUsage, bool) 
 	if info == nil || info.SourcePath == "" {
 		return nil, false
 	}
-	usage, err := ReadLatestTranscriptUsage(info.SourcePath)
+	path := info.SourcePath
+	if info.Provider == "antigravity" {
+		path = agentsession.AntigravityTranscriptPath(info)
+		if path == "" {
+			return nil, false
+		}
+	}
+	usage, err := ReadLatestTranscriptUsage(path)
 	if err != nil || usage == nil {
 		return nil, false
+	}
+	if info.Provider == "antigravity" || antigravityLogID(path) != "" {
+		if info.Provider != "antigravity" || usage.ProviderSessionID != info.SessionID {
+			return nil, false
+		}
+		return usage, true
 	}
 	if info.Provider == "gemini" || usage.ProviderSessionID != "" {
 		// Reopening a discovered pathname must not silently bind a replaced

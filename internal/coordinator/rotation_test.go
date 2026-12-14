@@ -726,9 +726,8 @@ func TestRotationChecker_OpenCodeAutoConfirm(t *testing.T) {
 
 // Pi renders its own context gauge in the footer ("90%/200k" in the fixture),
 // so that reading is measured, pane-attributed evidence and may rotate the
-// pane (see TestRotationPiGaugeAndServerScopedTranscript). Antigravity has no
-// native context accounting: it must produce no decision, and neither pane
-// may borrow a reading from process transcripts.
+// pane (see TestRotationPiGaugeAndServerScopedTranscript). Without a bound
+// planner log, Antigravity cannot borrow a workspace reading.
 func TestRotationChecker_NoInventedAntigravityUsage(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	redirectPendingStore(t)
@@ -741,9 +740,17 @@ func TestRotationChecker_NoInventedAntigravityUsage(t *testing.T) {
 		"%30": piNudgeCapture("", false),
 		"%31": antigravityNudgeCapture("", false),
 	}, nil)
-	env.rc.processUsage = func(string, int) (*ntmctx.TranscriptUsage, bool) {
-		t.Fatal("a pane consulted process transcripts instead of its own evidence")
+	env.rc.processUsage = func(provider string, pid int) (*ntmctx.TranscriptUsage, bool) {
+		if provider != "antigravity" || pid != 102 {
+			t.Fatalf("unexpected process lookup for %s/%d", provider, pid)
+		}
 		return nil, false
+	}
+	env.rc.paneCwd = func(id string) (string, bool) {
+		if id == "%31" {
+			t.Fatal("Antigravity attempted cwd attribution")
+		}
+		return "", false
 	}
 	decisions := env.rc.runOnce(t.Context())
 	if len(decisions) != 1 || decisions[0].PaneID != "%30" || decisions[0].Source != "status_bar" {
@@ -760,6 +767,65 @@ func TestRotationChecker_NoInventedAntigravityUsage(t *testing.T) {
 				t.Fatalf("unknown native usage triggered rotation: published=%+v", env.published)
 			}
 		}
+	}
+}
+
+func TestRotationCheckerAntigravityRequiresStableAccounting(t *testing.T) {
+	for _, tc := range []struct{ name, action, reason string }{
+		{"bound", "enqueued", ""},
+		{"no identity", "", ""},
+		{"estimated window", "", ""},
+		{"stale", "skipped", "stale_transcript"},
+		{"checkpoint", "skipped", "context_usage_changed"},
+		{"changed conversation", "skipped", "context_usage_changed"},
+		{"working", "skipped", "working"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			redirectPendingStore(t)
+			pane := tmux.Pane{ID: "%31", Title: "rotsess__agy_1", Type: tmux.AgentAntigravity, PID: 102, Width: 120}
+			env := newRotationTestEnv(t, 80, false, []tmux.Pane{pane}, nil, map[string]string{
+				"%31": antigravityNudgeCapture("", tc.name == "working"),
+			}, nil)
+			now := time.Now().UTC()
+			reads := 0
+			env.rc.processUsage = func(provider string, pid int) (*ntmctx.TranscriptUsage, bool) {
+				if provider != "antigravity" || pid != pane.PID {
+					t.Fatalf("unexpected process lookup %s/%d", provider, pid)
+				}
+				reads++
+				u := &ntmctx.TranscriptUsage{
+					Path: "/store/brain/active/.system_generated/logs/transcript.jsonl", ProviderSessionID: "active",
+					Model: "gemini-4-neon-xhigh", Tokens: 164000, UpdatedAt: now,
+				}
+				switch tc.name {
+				case "no identity":
+					u.ProviderSessionID = ""
+				case "estimated window":
+					u.WindowEstimated = true
+				case "stale":
+					u.UpdatedAt = now.Add(-time.Hour)
+				case "checkpoint":
+					if reads > 1 {
+						return nil, false
+					}
+				case "changed conversation":
+					if reads > 1 {
+						u.ProviderSessionID = "other"
+					}
+				}
+				return u, true
+			}
+			decisions := env.rc.runOnce(t.Context())
+			if tc.action == "" {
+				if len(decisions) != 0 {
+					t.Fatalf("invented rotation: %+v", decisions)
+				}
+			} else if len(decisions) != 1 || decisions[0].Action != tc.action || decisions[0].SkipReason != tc.reason ||
+				decisions[0].UsagePct != 82 {
+				t.Fatalf("rotation decisions = %+v, want %s/%s at 82%%", decisions, tc.action, tc.reason)
+			}
+		})
 	}
 }
 

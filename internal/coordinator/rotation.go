@@ -283,7 +283,7 @@ func (rc *rotationChecker) runOnce(ctx context.Context) []rotationDecision {
 // consumer policy: an idle, process-bound transcript may retain valid occupancy
 // even when it is too old to establish a growth trend.
 func (rc *rotationChecker) contextWindow(usage *ntmctx.TranscriptUsage) (int, bool) {
-	if usage == nil || usage.Tokens < 0 || usage.ContextWindow < 0 {
+	if usage == nil || usage.WindowEstimated || usage.Tokens < 0 || usage.ContextWindow < 0 {
 		return 0, false
 	}
 	if usage.ContextWindow > 0 {
@@ -362,10 +362,9 @@ func (rc *rotationChecker) checkPane(ctx context.Context, pane tmux.Pane, usage 
 		Source:        rotationUsageSource(usage),
 		Confidence:    ntmctx.TranscriptConfidence(usage.UpdatedAt, now),
 	}
-	if pane.Type.Canonical() == agent.AgentTypeGemini &&
+	if (pane.Type.Canonical() == agent.AgentTypeGemini || pane.Type.Canonical() == agent.AgentTypeAntigravity) &&
 		(usage.UpdatedAt.IsZero() || usage.UpdatedAt.After(now) || decision.Confidence != "high") {
-		// Gemini metadata writes and rewinds do not refresh the accounting
-		// timestamp. An old conversation must not trigger a fresh rotation.
+		// Metadata writes do not refresh an earlier accounting timestamp.
 		decision.Action = "skipped"
 		decision.SkipReason = "stale_transcript"
 		rc.reportSkip(decision)
@@ -431,6 +430,22 @@ func (rc *rotationChecker) checkPane(ctx context.Context, pane tmux.Pane, usage 
 		// native accounting to agree before replacing this conversation.
 		fresh, ok := ntmctx.OpencodeStatusBarUsage(captured, 0, rc.now())
 		if !ok || fresh.Tokens != usage.Tokens || fresh.ContextWindow != usage.ContextWindow {
+			decision.Action = "skipped"
+			decision.SkipReason = "context_usage_changed"
+			rc.reportSkip(decision)
+			return decision, true
+		}
+	}
+
+	if pane.Type.Canonical() == agent.AgentTypeAntigravity {
+		// A checkpoint or conversation switch between the first reading
+		// and the idle composer invalidates the proposed rotation.
+		probe, cancel := context.WithTimeout(ctx, rotationAttributionTimeout)
+		fresh := rc.antigravityUsage(probe, pane)
+		cancel()
+		if fresh == nil || fresh.Path != usage.Path || fresh.ProviderSessionID != usage.ProviderSessionID ||
+			fresh.Tokens != usage.Tokens || fresh.Model != usage.Model || fresh.ContextWindow != usage.ContextWindow ||
+			!fresh.UpdatedAt.Equal(usage.UpdatedAt) || ntmctx.TranscriptConfidence(fresh.UpdatedAt, rc.now()) != "high" {
 			decision.Action = "skipped"
 			decision.SkipReason = "context_usage_changed"
 			rc.reportSkip(decision)
@@ -648,10 +663,8 @@ func rotationEvidence(d rotationDecision) string {
 // This gate admits only agent types with an authoritative live working
 // detector; every other type is refused outright rather than typed into while
 // its state is unknown. Context rotation itself reaches this gate for Claude
-// Code, Codex, Gemini, Oh My Pi, and OpenCode panes (the types that can produce
-// a native usage trigger). The mail nudge loop also uses the capture-based
-// working detectors and composer inspection for Grok Build, Pi, and
-// Antigravity; accepting their idle frames does not invent context accounting.
+// Code, Codex, Gemini, Antigravity, Pi, Oh My Pi, and OpenCode panes.
+// The mail nudge loop also uses the capture-based detectors for Grok Build.
 func rotationSafetySkipReason(captured string, pane tmux.Pane) string {
 	canonical := pane.Type.Canonical()
 	if agent.BackgroundJobCount(captured, canonical, pane.Width) > 0 {
@@ -736,6 +749,26 @@ func rotationSafetySkipReason(captured string, pane tmux.Pane) string {
 	return ""
 }
 
+// Antigravity has no workspace fallback. Only its running process can
+// identify the conversation, and its provisional model budget cannot justify
+// replacing it. A positive [models.context_limits] override supplies capacity.
+func (rc *rotationChecker) antigravityUsage(ctx context.Context, pane tmux.Pane) *ntmctx.TranscriptUsage {
+	if pane.PID <= 0 || ctx.Err() != nil || (tmux.DefaultClient != nil && tmux.DefaultClient.Remote != "") {
+		return nil
+	}
+	var usage *ntmctx.TranscriptUsage
+	var ok bool
+	if rc.processUsage != nil {
+		usage, ok = rc.processUsage("antigravity", pane.PID)
+	} else if rc.processUsageContext != nil {
+		usage, ok = rc.processUsageContext(ctx, "antigravity", pane.PID)
+	}
+	if !ok || usage == nil || ctx.Err() != nil || usage.ProviderSessionID == "" || usage.Path == "" || usage.WindowEstimated {
+		return nil
+	}
+	return usage
+}
+
 // resolvePaneTranscriptsContext correlates panes with their agent CLI's own session
 // transcripts, returning usage keyed by pane ID, under the same attribution
 // rule as robot's context and snapshot views (ntmctx.AttributePaneTranscripts).
@@ -781,6 +814,11 @@ func (rc *rotationChecker) resolvePaneTranscriptsContext(ctx context.Context, pa
 			agentType = "codex"
 		case agent.AgentTypeGemini:
 			agentType = "gemini"
+		case agent.AgentTypeAntigravity:
+			if usage := rc.antigravityUsage(ctx, pane); usage != nil {
+				gauges[pane.ID] = usage
+			}
+			continue
 		case agent.AgentTypeOmp:
 			// omp renders its own context accounting in the composer border.
 			// That reading is attributed to this pane by construction, so it

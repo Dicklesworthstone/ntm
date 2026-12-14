@@ -1215,6 +1215,38 @@ func writeAgyConversation(t *testing.T, dir, uuid, cwd string, modAge time.Durat
 	return path
 }
 
+func TestAntigravityProcessBinding(t *testing.T) {
+	t.Parallel()
+	const id = "11111111-1111-4111-8111-111111111111"
+	root := filepath.Join(t.TempDir(), "antigravity-cli")
+	brain := filepath.Join(root, "brain", id)
+	db := filepath.Join(root, "conversations", id+".db")
+	log := filepath.Join(brain, ".system_generated", "logs", "transcript.jsonl")
+	for _, files := range [][]string{{brain}, {db}, {brain, db}} {
+		info := processNodeSession("agy", "antigravity", []string{"agy", "--conversation", id}, func() []string { return files })
+		if info == nil || info.SessionID != id {
+			t.Fatalf("open files %v resolved to %+v", files, info)
+		}
+		info.Source = DiscoverySourceProcessTree
+		if got := AntigravityTranscriptPath(info); got != log {
+			t.Fatalf("log for %v = %q, want %q", files, got, log)
+		}
+		info.Source = DiscoverySourceNativeStore
+		if AntigravityTranscriptPath(info) != "" {
+			t.Fatal("cwd discovery is not a process binding")
+		}
+	}
+	for _, bad := range []string{db + "-wal", brain + "-other", filepath.Dir(brain), filepath.Join(t.TempDir(), "brain", id)} {
+		if isProviderSessionFile("antigravity", bad) {
+			t.Fatalf("accepted invalid conversation path %q", bad)
+		}
+	}
+	peer := filepath.Join(root, "brain", "22222222-2222-4222-8222-222222222222")
+	if got := processNodeSession("agy", "antigravity", []string{"agy"}, func() []string { return []string{peer, db} }); got != nil {
+		t.Fatalf("picked one of two open conversations: %+v", got)
+	}
+}
+
 func TestDiscoverAntigravity(t *testing.T) {
 	t.Parallel()
 	home := t.TempDir()

@@ -808,6 +808,35 @@ func processNodeSession(agentType, provider string, argv []string, openFiles fun
 	if !argvMatchesProvider(provider, argv) {
 		return nil
 	}
+	if provider == "antigravity" && openFiles != nil {
+		// A resumed conversation still needs its open descriptor to identify
+		// the store. A process may have both the database and its brain open.
+		// Do not arbitrarily pick one if they name different conversations.
+		resumed := resumedSessionID(provider, argv)
+		var bound *Info
+		var boundRoot string
+		for _, path := range openFiles() {
+			id := antigravitySessionID(path)
+			if id == "" {
+				continue
+			}
+			root := filepath.Dir(filepath.Dir(path))
+			if (resumed != "" && resumed != id) || (bound != nil && (bound.SessionID != id || boundRoot != root)) {
+				return nil
+			}
+			boundRoot = root
+			bound = infoFromSessionFile(agentType, provider, path)
+		}
+		if bound != nil {
+			return bound
+		}
+		// A resume flag without an open descriptor still identifies the
+		// session for resume, but cannot supply transcript evidence.
+		if resumed != "" {
+			return &Info{AgentType: "agy", Provider: provider, SessionID: resumed}
+		}
+		return nil
+	}
 	if provider == "pi" {
 		selection, ok := piProcessSelection(argv)
 		if !ok {
@@ -1010,7 +1039,7 @@ func isProviderSessionFile(provider, path string) bool {
 			strings.HasPrefix(base, "session-") &&
 			(strings.HasSuffix(base, ".json") || strings.HasSuffix(base, ".jsonl"))
 	case "antigravity":
-		return strings.HasSuffix(base, ".db") && filepath.Base(filepath.Dir(path)) == "conversations"
+		return antigravitySessionID(path) != ""
 	case "omp":
 		// omp holds its main transcript open for append; sub-agent
 		// transcripts (<AgentName>.jsonl) are open too but never match.
@@ -1021,6 +1050,42 @@ func isProviderSessionFile(provider, path string) bool {
 	default:
 		return false
 	}
+}
+
+// Antigravity closes the conversation database between turns but can keep
+// the matching brain directory open (#410). Require a whole UUID and the
+// native store layout, not a similarly named project file or a WAL sidecar.
+func antigravitySessionID(path string) string {
+	parent := filepath.Dir(path)
+	if !filepath.IsAbs(path) || filepath.Base(filepath.Dir(parent)) != "antigravity-cli" {
+		return ""
+	}
+	id := filepath.Base(path)
+	switch filepath.Base(parent) {
+	case "conversations":
+		var ok bool
+		if id, ok = strings.CutSuffix(id, ".db"); !ok {
+			return ""
+		}
+	case "brain":
+	default:
+		return ""
+	}
+	if len(id) != 36 || !codexUUIDAtEndPattern.MatchString(id) {
+		return ""
+	}
+	return id
+}
+
+// AntigravityTranscriptPath resolves the planner log for an exact process
+// binding. A cwd match or an argv-only conversation ID has no bound store.
+func AntigravityTranscriptPath(info *Info) string {
+	if info == nil || info.Provider != "antigravity" || info.Source != DiscoverySourceProcessTree ||
+		info.SessionID == "" || antigravitySessionID(info.SourcePath) != info.SessionID {
+		return ""
+	}
+	root := filepath.Dir(filepath.Dir(info.SourcePath))
+	return filepath.Join(root, "brain", info.SessionID, ".system_generated", "logs", "transcript.jsonl")
 }
 
 func hasAncestor(path, name string, maxDepth int) bool {
@@ -1047,7 +1112,7 @@ func infoFromSessionFile(agentType, provider, path string) *Info {
 	case "gemini":
 		id = geminiSessionID(path)
 	case "antigravity":
-		id = strings.TrimSuffix(filepath.Base(path), ".db")
+		id = antigravitySessionID(path)
 	case "omp":
 		id = OmpSessionID(path)
 	case "pi":

@@ -651,6 +651,10 @@ func contextCapacityForPane(pane tmux.Pane, usage *ntmctx.TranscriptUsage, remot
 		updated := usage.UpdatedAt
 		capacity.UpdatedAt = &updated
 	}
+	if usage.WindowEstimated {
+		capacity.Reason = "native token count has only an estimated window; configure models.context_limits for this model"
+		return capacity, nil
+	}
 	if usage.Tokens < 0 || usage.ContextWindow < 0 {
 		capacity.Reason = "native context accounting contains invalid counters"
 		return capacity, nil

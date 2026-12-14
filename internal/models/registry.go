@@ -152,8 +152,9 @@ var Aliases = map[string]string{
 }
 
 var (
-	registryMu sync.RWMutex
-	sortedKeys []string
+	registryMu       sync.RWMutex
+	sortedKeys       []string
+	configuredLimits = make(map[string]bool)
 )
 
 // rebuildSortedKeysLocked rebuilds the sortedKeys slice.
@@ -195,10 +196,24 @@ func ApplyOverrides(overrides map[string]int) {
 			continue
 		}
 		ContextLimits[model] = limit
+		configuredLimits[model] = true
 	}
 
 	// Force rebuild of sorted keys cache
 	rebuildSortedKeysLocked()
+}
+
+// HasConfiguredLimit distinguishes an operator-supplied window from the
+// provisional budget used for display on models such as Gemini 4 Neon.
+// Only the model itself or its canonical alias is explicit enough here.
+func HasConfiguredLimit(model string) bool {
+	model = strings.ToLower(strings.TrimSpace(model))
+	registryMu.RLock()
+	defer registryMu.RUnlock()
+	if _, exact := ContextLimits[model]; !exact {
+		model = Aliases[model]
+	}
+	return configuredLimits[model] && ContextLimits[model] > 0
 }
 
 // GetContextLimit returns the context window limit for a model identifier.
