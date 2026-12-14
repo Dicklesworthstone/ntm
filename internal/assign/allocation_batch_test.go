@@ -1,10 +1,48 @@
 package assign
 
 import (
+	"math"
 	"reflect"
 	"slices"
 	"testing"
 )
+
+func TestSelectPriorityTierBatchRejectsAmbiguousAndInvalidCandidates(t *testing.T) {
+	t.Parallel()
+	candidates := []PriorityTierCandidate{
+		{TaskID: "safe", AgentID: "a", Priority: 2, Score: 0.4},
+		{TaskID: "ambiguous", AgentID: "a", Priority: 0, Score: 10},
+		{TaskID: "ambiguous", AgentID: "b", Priority: 4, Score: 10},
+		{TaskID: "nan", AgentID: "b", Priority: 0, Score: math.NaN()},
+		{TaskID: "infinite", AgentID: "b", Priority: 0, Score: math.Inf(1)},
+		{TaskID: "zero", AgentID: "b", Priority: 0},
+		{TaskID: "negative", AgentID: "b", Priority: 0, Score: -1},
+		{TaskID: " ", AgentID: "b", Priority: 0, Score: 10},
+		{TaskID: "no-agent", AgentID: " ", Priority: 0, Score: 10},
+	}
+	if got := SelectPriorityTierBatch(candidates); !reflect.DeepEqual(got, []int{0}) {
+		t.Fatalf("invalid evidence displaced the eligible candidate: %v", got)
+	}
+	if got := SelectPriorityTierBatch(nil); len(got) != 0 {
+		t.Fatalf("empty batch selected %v", got)
+	}
+}
+
+func TestSelectPriorityTierBatchPreservesFineScoresAndOriginalIndexes(t *testing.T) {
+	t.Parallel()
+	candidates := []PriorityTierCandidate{
+		{TaskID: "work", AgentID: "b", Priority: 2, Score: 0.5002},
+		{TaskID: "work", AgentID: "a", Priority: 2, Score: 0.5001},
+		{TaskID: "work", AgentID: "b", Priority: 2, Score: 0.5003},
+	}
+	before := append([]PriorityTierCandidate(nil), candidates...)
+	if got := SelectPriorityTierBatch(candidates); !reflect.DeepEqual(got, []int{2}) {
+		t.Fatalf("normalization lost the highest score or returned a sorted index: %v", got)
+	}
+	if !reflect.DeepEqual(candidates, before) {
+		t.Fatal("selection changed caller-owned candidates")
+	}
+}
 
 func batchTestEdge(bead, session, worker string, score int) allocationBatchEdge {
 	return allocationBatchEdge{bead: bead, worker: allocationBatchWorker{session: session, id: worker}, score: score}

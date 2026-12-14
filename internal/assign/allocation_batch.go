@@ -1,6 +1,87 @@
 package assign
 
-import "container/heap"
+import (
+	"container/heap"
+	"math"
+	"sort"
+	"strings"
+)
+
+// PriorityTierCandidate is an eligible scored pairing for a single-session
+// assignment batch. AgentID is the physical worker identity, not its display
+// name. A task's priority must be consistent across its candidate pairings.
+type PriorityTierCandidate struct {
+	TaskID   string
+	AgentID  string
+	Priority int
+	Score    float64
+}
+
+// SelectPriorityTierBatch maximizes the number of feasible P0 assignments,
+// then P1 through P4, then the total score at 1e-9 normalized precision. It uses
+// the same capacity-constrained flow solver as PlanAllocations. Hard eligibility
+// gates belong to the caller; empty identities, nonpositive/nonfinite scores,
+// and tasks with inconsistent priorities are excluded here.
+//
+// Returned indexes identify the caller's original candidates in input order.
+// Inputs are never changed. Canonical identity order breaks score ties, so map
+// iteration order cannot change which physical agent receives a task.
+func SelectPriorityTierBatch(candidates []PriorityTierCandidate) []int {
+	priorities := make(map[string]int)
+	inconsistent := make(map[string]bool)
+	for _, candidate := range candidates {
+		if strings.TrimSpace(candidate.TaskID) == "" || strings.TrimSpace(candidate.AgentID) == "" ||
+			candidate.Score <= 0 || math.IsNaN(candidate.Score) || math.IsInf(candidate.Score, 0) {
+			continue
+		}
+		priority := min(4, max(0, candidate.Priority))
+		if previous, seen := priorities[candidate.TaskID]; seen && previous != priority {
+			inconsistent[candidate.TaskID] = true
+		}
+		priorities[candidate.TaskID] = priority
+	}
+
+	indexes := make([]int, 0, len(candidates))
+	maxScore := 0.0
+	for i, candidate := range candidates {
+		if strings.TrimSpace(candidate.TaskID) == "" || strings.TrimSpace(candidate.AgentID) == "" ||
+			candidate.Score <= 0 || math.IsNaN(candidate.Score) || math.IsInf(candidate.Score, 0) || inconsistent[candidate.TaskID] {
+			continue
+		}
+		indexes = append(indexes, i)
+		maxScore = max(maxScore, candidate.Score)
+	}
+	if len(indexes) == 0 {
+		return nil
+	}
+	sort.SliceStable(indexes, func(i, j int) bool {
+		a, b := candidates[indexes[i]], candidates[indexes[j]]
+		if a.AgentID != b.AgentID {
+			return a.AgentID < b.AgentID
+		}
+		if a.TaskID != b.TaskID {
+			return a.TaskID < b.TaskID
+		}
+		return a.Score > b.Score
+	})
+
+	const scoreScale int64 = 1_000_000_000
+	edges := make([]allocationBatchEdge, len(indexes))
+	for i, index := range indexes {
+		candidate := candidates[index]
+		edges[i] = allocationBatchEdge{
+			bead: candidate.TaskID, priority: priorities[candidate.TaskID],
+			worker: allocationBatchWorker{id: candidate.AgentID},
+			score:  int(math.Round(candidate.Score / maxScore * float64(scoreScale))),
+		}
+	}
+	selected := selectScaledAllocationBatch(edges, nil, len(edges), scoreScale)
+	for i, index := range selected {
+		selected[i] = indexes[index]
+	}
+	sort.Ints(selected)
+	return selected
+}
 
 // allocationBatchWorker scopes an identity to its session. Display names can
 // recur across sessions; treating them as global wastes independent capacity.
@@ -32,6 +113,10 @@ type allocationBatchEdge struct {
 // Successive shortest paths with potentials take O(F E log V), where F is at
 // most the number of workers and E is the number of feasible candidates.
 func selectAllocationBatch(edges []allocationBatchEdge, slots map[string]int, limit int) []int {
+	return selectScaledAllocationBatch(edges, slots, limit, 1000)
+}
+
+func selectScaledAllocationBatch(edges []allocationBatchEdge, slots map[string]int, limit int, scoreScale int64) []int {
 	selected := make([]int, 0)
 	if limit <= 0 || len(edges) == 0 {
 		return selected
@@ -76,7 +161,7 @@ func selectAllocationBatch(edges []allocationBatchEdge, slots map[string]int, li
 		refs[i] = edgeRef{node: bead, edge: len(graph[bead])}
 		// Nonnegative initial costs allow zero initial potentials. A constant
 		// per assignment preserves maximum total score at every flow value.
-		graph.addEdge(bead, worker, 1, int64(1000-min(1000, max(0, candidate.score))))
+		graph.addEdge(bead, worker, 1, scoreScale-min(scoreScale, max(0, int64(candidate.score))))
 	}
 
 	potential := make([]int64, len(graph))

@@ -1,10 +1,13 @@
 package coordinator
 
 import (
+	"context"
 	"math"
 	"reflect"
 	"testing"
 
+	"github.com/Dicklesworthstone/ntm/internal/agentmail"
+	assignmentstore "github.com/Dicklesworthstone/ntm/internal/assignment"
 	"github.com/Dicklesworthstone/ntm/internal/bv"
 	"github.com/Dicklesworthstone/ntm/internal/persona"
 )
@@ -71,5 +74,83 @@ func TestScoreAndSelectAssignmentsMatchingRetainsSemanticGates(t *testing.T) {
 	selected := ScoreAndSelectAssignments(agents, recommendations, ScoreConfig{}, nil)
 	if len(selected) != 1 || selected[0].Recommendation.ID != "ntm-open" {
 		t.Fatalf("matching admitted gated or malformed work: %+v", selected)
+	}
+}
+
+func TestScoreAndSelectAssignmentsPriorityTiersPreserveRouting(t *testing.T) {
+	t.Parallel()
+	agents := []*AgentState{
+		{PaneID: "%1", AgentType: "cc"},
+		{PaneID: "%2", AgentType: "cod"},
+	}
+	recommendations := []bv.TriageRecommendation{
+		{ID: "backlog", Type: "task", Status: "open", Priority: 4, Score: 1000},
+		{ID: "unrunnable", Type: "task", Status: "open", Priority: 0, Score: 100, Labels: []string{"fam:grok"}},
+		{ID: "next", Type: "task", Status: "open", Priority: 1, Score: 0.6, Labels: []string{"fam:codex"}},
+		{ID: "urgent", Type: "task", Status: "open", Priority: 0, Score: 0.05, Labels: []string{"fam:claude"}},
+	}
+	config := ScoreConfig{
+		LabelAgentTypes: assignmentstore.NewLabelAgentTypes(map[string][]string{
+			"fam:claude": {"cc"},
+			"fam:codex":  {"cod"},
+			"fam:grok":   {"grok"},
+		}),
+	}
+	selected := ScoreAndSelectAssignments(agents, recommendations, config, nil)
+	if len(selected) != 2 || selected[0].Assignment.BeadID != "urgent" || selected[0].Assignment.AgentPaneID != "%1" ||
+		selected[1].Assignment.BeadID != "next" || selected[1].Assignment.AgentPaneID != "%2" {
+		t.Fatalf("priority-tier admission or dispatch order lost hard routing: %+v", selected)
+	}
+	if selected[0].TotalScore >= selected[1].TotalScore {
+		t.Fatal("fixture must put higher-priority work ahead of the higher scoring lower tier")
+	}
+}
+
+// Exercise the actual coordinator assignment surface with a stale triage
+// ranking. The tracker promoted one bead and demoted the graph-score leader:
+// live priority must determine which work is claimed, reserved and delivered.
+func TestAssignWorkUsesLivePrioritiesBeforeScoring(t *testing.T) {
+	t.Parallel()
+	c := New(testSessionName(t, "coordinator-live-priority"), t.TempDir(), &agentmail.Client{}, "CoordinatorAgent")
+	addEligibleCoordinatorAgent(c, "%1", "BlueLake")
+	recommendations := []bv.TriageRecommendation{
+		{ID: "was-urgent", Title: "Previously urgent", Type: "task", Status: "open", Priority: 0, Score: 100},
+		{ID: "normal", Title: "Ordinary work", Type: "task", Status: "open", Priority: 1, Score: 1},
+		{ID: "now-urgent", Title: "Newly urgent", Type: "task", Status: "open", Priority: 4, Score: 0.1},
+	}
+	before := append([]bv.TriageRecommendation(nil), recommendations...)
+	livePriorities := map[string]int{"was-urgent": 4, "normal": 1, "now-urgent": 0}
+	c.workItemDetailsFn = func(_ context.Context, beadID string) (*bv.BeadAssignmentDetails, error) {
+		priority, ok := livePriorities[beadID]
+		if !ok {
+			t.Fatalf("unexpected work item %q", beadID)
+		}
+		return &bv.BeadAssignmentDetails{
+			ID: beadID, Title: "Live " + beadID, IssueType: "task", Status: "open", Priority: priority,
+		}, nil
+	}
+	c.actionableRecommendationsFn = func(context.Context, string, int) ([]bv.TriageRecommendation, error) {
+		return recommendations, nil
+	}
+	c.atomicCoordinatorFactory = successfulCoordinatorAtomicFactory("mail-live-priority")
+
+	results, err := c.AssignWork(t.Context())
+	if err != nil || len(results) != 1 || !results[0].Success || !results[0].MessageSent {
+		t.Fatalf("AssignWork results=%+v error=%v", results, err)
+	}
+	work := results[0].Assignment
+	if work == nil || work.BeadID != "now-urgent" || work.Priority != 0 || work.AgentPaneID != "%1" {
+		t.Fatalf("stale triage priority or score displaced live P0: %+v", work)
+	}
+	store, err := assignmentstore.LoadStoreStrictReadOnly(c.session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	active := store.ListActive()
+	if len(active) != 1 || active[0].BeadID != "now-urgent" || active[0].DispatchState != assignmentstore.DispatchSent {
+		t.Fatalf("durable dispatch disagrees with the priority decision: %+v", active)
+	}
+	if !reflect.DeepEqual(recommendations, before) {
+		t.Fatal("coordinator changed the shared triage snapshot")
 	}
 }

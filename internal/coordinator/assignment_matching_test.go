@@ -5,6 +5,7 @@ import (
 	"math"
 	"math/rand"
 	"reflect"
+	"slices"
 	"sort"
 	"testing"
 )
@@ -15,7 +16,7 @@ func TestMaximumWeightAssignmentBeatsGreedy(t *testing.T) {
 		{"a", "critical", 0.90}, {"a", "specialist", 0.80},
 		{"b", "critical", 0.85}, {"b", "specialist", 0.10},
 	}
-	got := maximumWeightAssignment(edges)
+	got := maximumWeightAssignment(edges, nil)
 	assertAssignmentMatching(t, edges, got, 1.65)
 	if pairs := assignmentMatchingPairs(edges, got); !reflect.DeepEqual(pairs, []string{"a:specialist", "b:critical"}) {
 		t.Fatalf("pairings = %v", pairs)
@@ -41,14 +42,14 @@ func TestMaximumWeightAssignmentSparseAndRectangular(t *testing.T) {
 		{"more agents", []assignmentMatchEdge{{"a", "x", 1}, {"b", "x", 3}, {"c", "x", 2}}, 3},
 		{"disconnected", []assignmentMatchEdge{{"a", "x", 1}, {"b", "y", 2}, {"c", "z", 3}}, 6},
 		{"augmenting path", []assignmentMatchEdge{{"a", "x", 4}, {"a", "y", 3}, {"b", "x", 3}}, 6},
-		{"do not maximize count instead of value", []assignmentMatchEdge{{"a", "x", 100}, {"a", "y", 1}, {"b", "x", 1}}, 100},
+		{"fill feasible tier before optimizing value", []assignmentMatchEdge{{"a", "x", 100}, {"a", "y", 1}, {"b", "x", 1}}, 2},
 		{"duplicate pair", []assignmentMatchEdge{{"a", "x", 1}, {"a", "x", 4}, {"a", "y", 3}, {"b", "x", 3}}, 6},
 		{"all invalid", []assignmentMatchEdge{{"a", "x", -1}, {"b", "x", 0}, {"", "x", 3}, {"a", " ", 4}}, 0},
 		{"nonfinite", []assignmentMatchEdge{{"a", "x", math.NaN()}, {"a", "y", math.Inf(1)}, {"b", "x", math.Inf(-1)}, {"b", "y", 2}}, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			assertAssignmentMatching(t, tc.edges, maximumWeightAssignment(tc.edges), tc.want)
+			assertAssignmentMatching(t, tc.edges, maximumWeightAssignment(tc.edges, nil), tc.want)
 		})
 	}
 }
@@ -59,11 +60,11 @@ func TestMaximumWeightAssignmentInputOrderDoesNotBreakTies(t *testing.T) {
 		{"b", "y", 1}, {"a", "y", 1}, {"c", "x", 1},
 		{"b", "x", 1}, {"c", "y", 1}, {"a", "x", 1},
 	}
-	want := assignmentMatchingPairs(edges, maximumWeightAssignment(edges))
+	want := assignmentMatchingPairs(edges, maximumWeightAssignment(edges, nil))
 	rng := rand.New(rand.NewSource(73))
 	for i := 0; i < 100; i++ {
 		rng.Shuffle(len(edges), func(i, j int) { edges[i], edges[j] = edges[j], edges[i] })
-		got := assignmentMatchingPairs(edges, maximumWeightAssignment(edges))
+		got := assignmentMatchingPairs(edges, maximumWeightAssignment(edges, nil))
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("shuffle %d: pairings %v, want %v", i, got, want)
 		}
@@ -74,7 +75,7 @@ func TestMaximumWeightAssignmentPreservesInput(t *testing.T) {
 	t.Parallel()
 	edges := []assignmentMatchEdge{{"b", "x", 2}, {"a", "x", 1}}
 	before := append([]assignmentMatchEdge(nil), edges...)
-	maximumWeightAssignment(edges)
+	maximumWeightAssignment(edges, nil)
 	if !reflect.DeepEqual(edges, before) {
 		t.Fatal("solver mutated caller's candidates")
 	}
@@ -86,10 +87,58 @@ func TestMaximumWeightAssignmentFiniteExtremeScores(t *testing.T) {
 		edges := []assignmentMatchEdge{
 			{"a", "x", 4 * scale}, {"a", "y", 3 * scale}, {"b", "x", 3 * scale},
 		}
-		pairs := assignmentMatchingPairs(edges, maximumWeightAssignment(edges))
+		pairs := assignmentMatchingPairs(edges, maximumWeightAssignment(edges, nil))
 		if !reflect.DeepEqual(pairs, []string{"a:y", "b:x"}) {
 			t.Fatalf("scale %v: %v", scale, pairs)
 		}
+	}
+}
+
+func TestMaximumWeightAssignmentRespectsPriorityTiers(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name       string
+		edges      []assignmentMatchEdge
+		priorities map[string]int
+		want       []string
+	}{
+		{
+			name:       "urgent work cannot be outweighed",
+			edges:      []assignmentMatchEdge{{"a", "polish", 1e300}, {"a", "urgent", 0.1}},
+			priorities: map[string]int{"urgent": 0, "polish": 4},
+			want:       []string{"a:urgent"},
+		},
+		{
+			name:       "every tier precedes lower-priority score",
+			edges:      []assignmentMatchEdge{{"a", "backlog", 100}, {"a", "soon", 0.1}},
+			priorities: map[string]int{"soon": 2, "backlog": 3},
+			want:       []string{"a:soon"},
+		},
+		{
+			name: "move urgent work to admit a constrained lower tier",
+			edges: []assignmentMatchEdge{
+				{"a", "urgent", 100}, {"b", "urgent", 0.1}, {"a", "next", 1},
+			},
+			priorities: map[string]int{"urgent": 0, "next": 1},
+			want:       []string{"a:next", "b:urgent"},
+		},
+		{
+			name: "fill urgent tier before a more valuable lower tier",
+			edges: []assignmentMatchEdge{
+				{"a", "urgent", 0.2}, {"b", "urgent", 0.1},
+				{"a", "also-urgent", 0.3}, {"b", "polish", 100},
+			},
+			priorities: map[string]int{"urgent": 0, "also-urgent": 0, "polish": 2},
+			want:       []string{"a:also-urgent", "b:urgent"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := assignmentMatchingPairs(tc.edges, maximumWeightAssignment(tc.edges, tc.priorities))
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("priority matching = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -98,6 +147,10 @@ func TestMaximumWeightAssignmentMatchesExhaustiveOracle(t *testing.T) {
 	rng := rand.New(rand.NewSource(8247))
 	for trial := 0; trial < 600; trial++ {
 		agents, tasks := 1+rng.Intn(5), 1+rng.Intn(5)
+		priorities := make(map[string]int, tasks)
+		for task := 0; task < tasks; task++ {
+			priorities[fmt.Sprintf("t%d", task)] = rng.Intn(5)
+		}
 		var edges []assignmentMatchEdge
 		for a := 0; a < agents; a++ {
 			for b := 0; b < tasks; b++ {
@@ -110,10 +163,17 @@ func TestMaximumWeightAssignmentMatchesExhaustiveOracle(t *testing.T) {
 				})
 			}
 		}
-		got := maximumWeightAssignment(edges)
-		want := exhaustiveAssignmentScore(edges)
+		got := maximumWeightAssignment(edges, priorities)
+		wantTiers, want := exhaustiveAssignmentObjective(edges, priorities)
 		t.Run(fmt.Sprintf("graph_%03d", trial), func(t *testing.T) {
 			assertAssignmentMatching(t, edges, got, want)
+			var gotTiers [5]int
+			for _, index := range got {
+				gotTiers[priorities[edges[index].taskID]]++
+			}
+			if gotTiers != wantTiers {
+				t.Fatalf("priority counts = %v, want %v; edges=%+v, priorities=%v, selected=%v", gotTiers, wantTiers, edges, priorities, got)
+			}
 		})
 	}
 }
@@ -156,9 +216,10 @@ func assignmentMatchingPairs(edges []assignmentMatchEdge, selected []int) []stri
 	return pairs
 }
 
-// Enumerate all legal matchings, including leaving each agent idle. This oracle
-// shares neither the Hungarian algorithm nor its cost normalization.
-func exhaustiveAssignmentScore(edges []assignmentMatchEdge) float64 {
+// Enumerate all legal matchings, including leaving each agent idle. Feasible
+// tier counts precede score. This oracle shares neither the flow solver nor
+// its cost normalization.
+func exhaustiveAssignmentObjective(edges []assignmentMatchEdge, priorities map[string]int) ([5]int, float64) {
 	byAgent := make(map[string][]assignmentMatchEdge)
 	for _, edge := range edges {
 		byAgent[edge.agentID] = append(byAgent[edge.agentID], edge)
@@ -169,24 +230,26 @@ func exhaustiveAssignmentScore(edges []assignmentMatchEdge) float64 {
 	}
 	sort.Strings(agents)
 	used := make(map[string]bool)
-	var visit func(int) float64
-	visit = func(row int) float64 {
+	var visit func(int) ([5]int, float64)
+	visit = func(row int) ([5]int, float64) {
 		if row == len(agents) {
-			return 0
+			return [5]int{}, 0
 		}
-		best := visit(row + 1)
+		bestTiers, best := visit(row + 1)
 		for _, edge := range byAgent[agents[row]] {
 			if used[edge.taskID] {
 				continue
 			}
 			used[edge.taskID] = true
-			candidate := edge.score + visit(row+1)
+			tiers, candidate := visit(row + 1)
+			tiers[priorities[edge.taskID]]++
+			candidate += edge.score
 			used[edge.taskID] = false
-			if candidate > best {
-				best = candidate
+			if order := slices.Compare(tiers[:], bestTiers[:]); order > 0 || order == 0 && candidate > best {
+				bestTiers, best = tiers, candidate
 			}
 		}
-		return best
+		return bestTiers, best
 	}
 	return visit(0)
 }
@@ -234,7 +297,7 @@ func BenchmarkAssignmentMatchingComparison(b *testing.B) {
 	b.Run("maximum_weight", func(b *testing.B) {
 		b.ReportAllocs()
 		for i := 0; i < b.N; i++ {
-			maximumWeightAssignment(edges)
+			maximumWeightAssignment(edges, nil)
 		}
 	})
 }

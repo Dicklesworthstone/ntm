@@ -168,14 +168,12 @@ func (c *SessionCoordinator) AssignWork(ctx context.Context) ([]AssignmentResult
 		return results, nil
 	}
 
-	// Score every agent-task pairing and select the globally best
-	// non-conflicting set (bd-v394r). Multi-factor scoring — agent/task
-	// affinity, persona tag and focus-pattern routing, critical-path bonus,
-	// reservation-load and context-headroom penalties — replaces the previous
-	// first-fit match, which handed each agent the first gate-passing
-	// recommendation regardless of fit. A failed attempt is not retried with
-	// another agent this cycle; the next RunCycle tick re-plans from a fresh
-	// snapshot.
+	// Score every eligible pairing, maximize admission by priority tier, then
+	// optimize the selected batch's agent/task affinity, persona routing,
+	// critical-path value, reservation load and context headroom (bd-v394r).
+	// These preferences cannot displace feasible higher-priority work. A failed
+	// attempt is not retried with another agent this cycle; the next RunCycle
+	// tick re-plans from a fresh snapshot.
 	scoreConfig := DefaultScoreConfig()
 	scoreConfig.LabelAgentTypes = c.labelAgentTypes
 	for _, scored := range ScoreAndSelectAssignments(assignmentCandidates, recommendations, scoreConfig, nil) {
@@ -717,6 +715,7 @@ func (c *SessionCoordinator) filterActionableRecommendations(ctx context.Context
 				trackerStatus = details.Status
 				live.Title = details.Title
 				live.Status = details.Status
+				live.Priority = details.Priority
 				live.Labels = append([]string(nil), details.Labels...)
 				live.BlockedBy = append([]string(nil), details.BlockedBy...)
 				live.Type = liveIssueType(details.IssueType, recommendation.Type)
@@ -736,6 +735,7 @@ func (c *SessionCoordinator) filterActionableRecommendations(ctx context.Context
 				trackerStatus = details.Status
 				live.Title = details.Title
 				live.Status = details.Status
+				live.Priority = details.Priority
 				live.Labels = append([]string(nil), details.Labels...)
 				live.BlockedBy = append([]string(nil), details.BlockedBy...)
 				live.Type = liveIssueType(details.IssueType, recommendation.Type)
@@ -2112,10 +2112,10 @@ func (c *SessionCoordinator) formatAssignmentMessage(assignment *WorkAssignment,
 	return sb.String()
 }
 
-// ScoreAndSelectAssignments maximizes total score across eligible agent-task
-// pairings, with each agent and each task used at most once. Semantic gates
-// remain in force, and the original scored records carry all dispatch metadata.
-// AssignWork calls this planner every auto-assignment cycle (bd-v394r).
+// ScoreAndSelectAssignments fills the most feasible higher-priority work before
+// optimizing total score, with each agent and task used at most once. Semantic
+// gates remain in force, and the original scored records carry all dispatch
+// metadata. AssignWork calls this planner every auto-assignment cycle (bd-v394r).
 func ScoreAndSelectAssignments(
 	idleAgents []*AgentState,
 	recommendations []bv.TriageRecommendation,
@@ -2128,6 +2128,7 @@ func ScoreAndSelectAssignments(
 
 	var candidates []ScoredAssignment
 	var edges []assignmentMatchEdge
+	priorities := make(map[string]int, len(recommendations))
 
 	agents := make([]*AgentState, 0, len(idleAgents))
 	for _, agent := range idleAgents {
@@ -2156,12 +2157,13 @@ func ScoreAndSelectAssignments(
 			if validAssignmentMatchEdge(edge) {
 				candidates = append(candidates, scored)
 				edges = append(edges, edge)
+				priorities[rec.ID] = rec.Priority
 			}
 		}
 	}
 
 	var selected []ScoredAssignment
-	for _, index := range maximumWeightAssignment(edges) {
+	for _, index := range maximumWeightAssignment(edges, priorities) {
 		selected = append(selected, candidates[index])
 	}
 	// Only the selected batch needs ordering, not every A*T candidate.
@@ -2170,9 +2172,13 @@ func ScoreAndSelectAssignments(
 	return selected
 }
 
-// sortScoredAssignments sorts assignments by total score (highest first).
+// sortScoredAssignments dispatches higher-priority work first, retaining score
+// and canonical identity order within each priority tier.
 func sortScoredAssignments(candidates []ScoredAssignment) {
 	sort.SliceStable(candidates, func(i, j int) bool {
+		if candidates[i].Assignment.Priority != candidates[j].Assignment.Priority {
+			return candidates[i].Assignment.Priority < candidates[j].Assignment.Priority
+		}
 		return candidates[i].TotalScore > candidates[j].TotalScore
 	})
 }
