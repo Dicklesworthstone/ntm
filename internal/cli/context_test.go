@@ -74,6 +74,35 @@ func TestContextStatusUsesTranscriptReportedWindow(t *testing.T) {
 	}
 }
 
+func TestContextStatusUsesMeasuredOccupancyWithoutCompactionDiscount(t *testing.T) {
+	now := time.Now().UTC().Add(-time.Minute)
+	deps := contextStatusDeps{
+		resolve: func(_ context.Context, name string) (string, error) { return name, nil },
+		panes: func(string) ([]tmux.Pane, error) {
+			return []tmux.Pane{{ID: "%7", Title: "demo__cod_1", Type: tmux.AgentCodex, PID: 701, Variant: "gpt-4"}}, nil
+		},
+		capture: func(context.Context, string, int) (string, error) {
+			t.Fatal("scrollback must not override a native reading")
+			return "", nil
+		},
+		usage: func(context.Context, tmux.Pane) (*ntmctx.TranscriptUsage, bool) {
+			return &ntmctx.TranscriptUsage{
+				Model: "gpt-6.2-astra", ContextWindow: 258400, UpdatedAt: now, Tokens: 206720,
+				InputTokens: 6000, CacheReadTokens: 200000, OutputTokens: 720,
+			}, true
+		},
+	}
+	result, err := runContextStatus(t.Context(), contextStatusOptions{Session: "demo", WarnThreshold: 70, RotateThreshold: 75}, deps)
+	if err != nil || len(result.Agents) != 1 || len(result.AboveThreshold) != 1 {
+		t.Fatalf("context status = %+v, err = %v", result, err)
+	}
+	a := result.Agents[0]
+	if a.Model != "gpt-6.2-astra" || a.Estimate == nil || a.Estimate.Method != ntmctx.MethodTranscript ||
+		a.Estimate.TokensUsed != 206720 || a.Estimate.UsagePercent != 80 || a.Handoff == nil || !a.Handoff.ShouldTrigger {
+		t.Fatalf("want native 80%% occupancy and handoff recommendation, got %+v, estimate %+v", a, a.Estimate)
+	}
+}
+
 func TestContextStatusCmd_EstimatesRobotAndTranscriptAndStatus(t *testing.T) {
 	transcriptPath := filepath.Join(t.TempDir(), "gemini-session.jsonl")
 	if err := os.WriteFile(transcriptPath, []byte(strings.Repeat("transcript line payload\n", 1500)), 0o600); err != nil {

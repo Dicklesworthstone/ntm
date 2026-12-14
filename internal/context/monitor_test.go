@@ -265,6 +265,35 @@ func TestContextMonitor_RecordMessage(t *testing.T) {
 	}
 }
 
+func TestRecordTranscriptUsageReplacesPreviousSnapshot(t *testing.T) {
+	t.Parallel()
+	monitor := NewContextMonitor(DefaultMonitorConfig())
+	monitor.RegisterAgent("worker", "%7", "gpt-4")
+	at := time.Now().Add(-time.Minute)
+	usage := &TranscriptUsage{Model: "gpt-6.2-astra", Tokens: 206720, ContextWindow: 258400, UpdatedAt: at}
+	for range 2 {
+		if !monitor.RecordTranscriptUsage("worker", usage) {
+			t.Fatal("native snapshot rejected")
+		}
+		got := monitor.GetEstimate("worker")
+		if got == nil || got.Method != MethodTranscript || got.Model != usage.Model ||
+			got.TokensUsed != 206720 || got.UsagePercent != 80 || got.SampleCount != 1 || !got.UpdatedAt.Equal(at) {
+			t.Fatalf("first turn or duplicate = %+v", got)
+		}
+	}
+	usage.Tokens = 25840
+	usage.UpdatedAt = at.Add(time.Second)
+	monitor.RecordTranscriptUsage("worker", usage)
+	if got := monitor.GetEstimate("worker"); got == nil || got.TokensUsed != 25840 || got.UsagePercent != 10 || got.SampleCount != 2 {
+		t.Fatalf("after compaction = %+v, want current 10%% snapshot", got)
+	}
+	usage.Model, usage.ContextWindow, usage.UpdatedAt = "claude-opus-4", 0, time.Time{}
+	monitor.RecordTranscriptUsage("worker", usage)
+	if got := monitor.GetEstimate("worker"); got == nil || got.ContextLimit != 200000 || !got.UpdatedAt.IsZero() {
+		t.Fatalf("model switch borrowed a previous window or timestamp: %+v", got)
+	}
+}
+
 func TestContextMonitor_GetEstimate(t *testing.T) {
 	t.Parallel()
 

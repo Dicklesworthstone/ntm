@@ -25,6 +25,7 @@ type EstimationMethod string
 
 const (
 	MethodRobotMode        EstimationMethod = "robot_mode"        // Direct report from agent
+	MethodTranscript       EstimationMethod = "transcript"        // Current occupancy from the provider
 	MethodMessageCount     EstimationMethod = "message_count"     // Estimated from message count
 	MethodCumulativeTokens EstimationMethod = "cumulative_tokens" // Sum of input+output tokens
 	MethodDurationActivity EstimationMethod = "duration_activity" // Time + activity heuristic
@@ -68,6 +69,9 @@ type ContextState struct {
 	// contextWindow is the window the agent itself reported (Codex writes
 	// model_context_window into its rollout); it wins over the model table.
 	contextWindow int64
+	// A fresh read can describe an old turn. Expire the cached observation
+	// independently of the native timestamp we report to the user.
+	transcriptReadAt time.Time
 }
 
 // contextLimit is the window token estimates are measured against: the one the
@@ -104,7 +108,14 @@ func (e *RobotModeEstimator) Confidence() float64 { return 0.95 }
 
 // Estimate extracts a fresh direct context report when one was recorded recently.
 func (e *RobotModeEstimator) Estimate(state *ContextState) (*ContextEstimate, error) {
-	if state == nil || state.Estimate == nil || time.Since(state.Estimate.UpdatedAt) >= 30*time.Second {
+	if state == nil || state.Estimate == nil {
+		return nil, nil
+	}
+	observed := state.Estimate.UpdatedAt
+	if state.Estimate.Method == MethodTranscript {
+		observed = state.transcriptReadAt
+	}
+	if time.Since(observed) >= 30*time.Second {
 		return nil, nil
 	}
 	est := *state.Estimate
@@ -409,7 +420,7 @@ func enrichEstimateWithPredictor(estimate *ContextEstimate, predictor *ContextPr
 	if estimate.SampleCount == 0 {
 		return
 	}
-	if latest := predictor.LatestSample(); latest != nil && estimate.UpdatedAt.IsZero() {
+	if latest := predictor.LatestSample(); latest != nil && estimate.UpdatedAt.IsZero() && estimate.Method != MethodTranscript {
 		estimate.UpdatedAt = latest.Timestamp
 	}
 	const minForecastWindowMinutes = 1.0 / 60.0
@@ -474,6 +485,50 @@ func (m *ContextMonitor) RecordMessage(agentID string, inputTokens, outputTokens
 	state.LastActivity = time.Now()
 	estimated := int64(float64(state.cumulativeInputTokens+state.cumulativeOutputTokens) * 0.7)
 	recordPredictorSampleLocked(state, estimated)
+}
+
+// RecordTranscriptUsage replaces the last snapshot with the provider's current
+// occupancy. Unlike message deltas, a native total already accounts for cache
+// and compaction. Discounting understates pressure and summing snapshots
+// double-counts earlier turns when re-probing after compaction.
+func (m *ContextMonitor) RecordTranscriptUsage(agentID string, usage *TranscriptUsage) bool {
+	if usage == nil || usage.Tokens <= 0 || usage.ContextWindow < 0 {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	state := m.states[agentID]
+	if state == nil {
+		return false
+	}
+	if usage.Model != "" {
+		state.Model = usage.Model
+	}
+	state.contextWindow = int64(usage.ContextWindow)
+	limit := state.contextLimit()
+	state.transcriptReadAt = time.Now()
+	confidence := 0.70
+	fresh := TranscriptConfidence(usage.UpdatedAt, state.transcriptReadAt) == "high"
+	if fresh && (usage.ContextWindow > 0 || models.KnownModel(state.Model)) {
+		confidence = 0.95
+	}
+	previous := state.Estimate
+	state.Estimate = &ContextEstimate{
+		TokensUsed:   int64(usage.Tokens),
+		ContextLimit: limit,
+		UsagePercent: min(100, 100*float64(usage.Tokens)/float64(limit)),
+		Confidence:   confidence,
+		Method:       MethodTranscript,
+		Model:        state.Model,
+		UpdatedAt:    usage.UpdatedAt,
+	}
+	if !usage.UpdatedAt.IsZero() {
+		state.LastActivity = usage.UpdatedAt
+	}
+	if fresh && state.predictor != nil && (previous == nil || previous.Method != MethodTranscript || usage.UpdatedAt.After(previous.UpdatedAt)) {
+		state.predictor.AddSampleAt(int64(usage.Tokens), usage.UpdatedAt)
+	}
+	return true
 }
 
 // UpdateFromRobotMode updates context estimate from robot mode output.
@@ -608,6 +663,8 @@ func (m *ContextMonitor) ResetAgent(agentID string) {
 		state.cumulativeOutputTokens = 0
 		state.SessionStart = time.Now()
 		state.Estimate = nil
+		state.transcriptReadAt = time.Time{}
+		state.contextWindow = 0
 		if state.predictor != nil {
 			state.predictor.Reset()
 		}

@@ -1127,7 +1127,7 @@ func defaultRotateContextManualDeps(w io.Writer) rotateContextManualDeps {
 			}
 
 			monitor.RegisterAgentWithTranscript(agentID, matched.ID, model, agentType, session, transcriptPath)
-			probeAgentMonitorUsage(ctx, monitor, agentID, matched.ID, usage, transcriptPath)
+			probeAgentMonitorUsage(ctx, monitor, agentID, matched.ID, usage, tmux.CapturePaneOutputContext)
 			return matched.ID, agentType, nil
 		},
 		refreshAfterCompact: func(ctx context.Context, monitor *ctxmon.ContextMonitor, session, agentID, paneID string) {
@@ -1141,14 +1141,12 @@ func defaultRotateContextManualDeps(w io.Writer) rotateContextManualDeps {
 				}
 				agentType := string(agent.AgentType(p.Type).Canonical())
 				var usage *ctxmon.TranscriptUsage
-				var transcriptPath string
 				if tmux.DefaultClient.Remote == "" && p.PID > 0 {
 					if u, ok := ctxmon.ProcessTranscriptUsage(ctx, agentType, p.PID); ok && u != nil {
 						usage = u
-						transcriptPath = u.Path
 					}
 				}
-				probeAgentMonitorUsage(ctx, monitor, agentID, p.ID, usage, transcriptPath)
+				probeAgentMonitorUsage(ctx, monitor, agentID, p.ID, usage, tmux.CapturePaneOutputContext)
 				return
 			}
 		},
@@ -1162,26 +1160,27 @@ func defaultRotateContextManualDeps(w io.Writer) rotateContextManualDeps {
 	}
 }
 
-func probeAgentMonitorUsage(ctx context.Context, monitor *ctxmon.ContextMonitor, agentID, paneID string, usage *ctxmon.TranscriptUsage, transcriptPath string) {
+func probeAgentMonitorUsage(ctx context.Context, monitor *ctxmon.ContextMonitor, agentID, paneID string, usage *ctxmon.TranscriptUsage, capture func(context.Context, string, int) (string, error)) {
+	// A pane's native snapshot wins over any JSON example in its scrollback.
+	if monitor.RecordTranscriptUsage(agentID, usage) {
+		return
+	}
 	if usage != nil && usage.ContextWindow > 0 {
 		monitor.SetContextWindow(agentID, int64(usage.ContextWindow))
 	}
-	if paneID != "" {
-		if captured, err := tmux.CapturePaneOutputContext(ctx, paneID, 60); err == nil && captured != "" && ctxmon.ParseRobotModeContext(captured) != nil {
+	if paneID != "" && capture != nil {
+		if captured, err := capture(ctx, paneID, 60); err == nil && captured != "" && ctxmon.ParseRobotModeContext(captured) != nil {
 			monitor.UpdateFromRobotMode(agentID, captured)
 			return
 		}
 	}
-	if usage != nil && (usage.InputTokens > 0 || usage.OutputTokens > 0 || usage.Tokens > 0) {
+	if usage != nil && (usage.InputTokens > 0 || usage.OutputTokens > 0) {
 		inTokens := int64(usage.InputTokens + usage.CacheReadTokens + usage.CacheCreationTokens)
 		outTokens := int64(usage.OutputTokens)
-		if inTokens == 0 && outTokens == 0 && usage.Tokens > 0 {
-			inTokens = int64(usage.Tokens)
-		}
 		monitor.RecordMessage(agentID, inTokens, outTokens)
 		return
 	}
-	if transcriptPath != "" {
+	if usage != nil && usage.Path != "" {
 		_, _ = monitor.UpdateFromTranscript(agentID)
 	}
 }

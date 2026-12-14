@@ -969,34 +969,14 @@ func runContextStatus(ctx context.Context, opts contextStatusOptions, deps conte
 			if u, ok := deps.usage(ctx, pane); ok && u != nil {
 				transcriptUsage = u
 				transcriptPath = u.Path
-				if model == "" && u.Model != "" {
+				if u.Model != "" && (model == "" || u.Tokens > 0) {
 					model = u.Model
 				}
 			}
 		}
 
 		monitor.RegisterAgentWithTranscript(monitorKey, pane.ID, model, agentType, session, transcriptPath)
-		if transcriptUsage != nil && transcriptUsage.ContextWindow > 0 {
-			monitor.SetContextWindow(monitorKey, int64(transcriptUsage.ContextWindow))
-		}
-
-		var captured string
-		if deps.capture != nil && pane.ID != "" {
-			captured, _ = deps.capture(ctx, pane.ID, 60)
-		}
-
-		if captured != "" && ntmctx.ParseRobotModeContext(captured) != nil {
-			monitor.UpdateFromRobotMode(monitorKey, captured)
-		} else if transcriptUsage != nil && (transcriptUsage.InputTokens > 0 || transcriptUsage.OutputTokens > 0 || transcriptUsage.Tokens > 0) {
-			inTokens := int64(transcriptUsage.InputTokens + transcriptUsage.CacheReadTokens + transcriptUsage.CacheCreationTokens)
-			outTokens := int64(transcriptUsage.OutputTokens)
-			if inTokens == 0 && outTokens == 0 && transcriptUsage.Tokens > 0 {
-				inTokens = int64(transcriptUsage.Tokens)
-			}
-			monitor.RecordMessage(monitorKey, inTokens, outTokens)
-		} else if transcriptPath != "" {
-			_, _ = monitor.UpdateFromTranscript(monitorKey)
-		}
+		probeAgentMonitorUsage(ctx, monitor, monitorKey, pane.ID, transcriptUsage, deps.capture)
 
 		agentIDByKey[monitorKey] = agentID
 		refs = append(refs, paneRef{
