@@ -26,6 +26,23 @@ description: >-
 
 ## Quick Start
 
+### Reviewable Install (Recommended for Verification)
+
+Download the installer from a pinned release tag (or inspect `main`), read it locally before executing, or verify a release archive against `SHA256SUMS` (also available via Homebrew `brew install dicklesworthstone/tap/ntm` or source `go install ./cmd/ntm`):
+
+```bash
+# Pin a release tag, inspect install.sh, then run
+NTM_TAG="v1.42.0"
+curl -fsSL "https://raw.githubusercontent.com/Dicklesworthstone/ntm/${NTM_TAG}/install.sh" -o install.sh
+less install.sh
+bash install.sh --version="${NTM_TAG}" --easy-mode
+
+# Or download a release archive + SHA256SUMS from GitHub Releases and verify checksums:
+# curl -fsSLO "https://github.com/Dicklesworthstone/ntm/releases/download/${NTM_TAG}/SHA256SUMS"
+```
+
+### Convenience One-Liner
+
 ```bash
 # Install / sanity check
 curl -fsSL "https://raw.githubusercontent.com/Dicklesworthstone/ntm/main/install.sh?$(date +%s)" | bash -s -- --easy-mode
