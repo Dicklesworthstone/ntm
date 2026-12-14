@@ -1750,11 +1750,13 @@ func retireClosedRestartOccupant(
 	if !applied {
 		return false, nil
 	}
-	if _, err := store.RecordClearLeasesReleased(ctx, beadID); err != nil {
+	barrier, err = store.RecordClearLeasesReleased(ctx, beadID)
+	if err != nil {
 		return false, fmt.Errorf("record %s holds no reservations: %w", beadID, err)
 	}
 	if actor := strings.TrimSpace(barrier.ClaimActor); actor != "" && !barrier.TerminalClaimReleased {
-		if _, err := releaseClaim(ctx, projectDir, beadID, actor); err != nil {
+		_, err := releaseClaim(ctx, projectDir, beadID, actor)
+		if err = bv.CheckAssignmentClaimRelease(barrier, err); err != nil {
 			if persistErr := store.RecordClearReleaseFailed(ctx, beadID, err); persistErr != nil {
 				err = errors.Join(err, persistErr)
 			}

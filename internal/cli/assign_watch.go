@@ -974,7 +974,8 @@ func reconcilePendingTerminalAssignment(ctx context.Context, store *assignment.A
 				}
 				return false, claimErr
 			}
-			if _, err := releaseBeadClaimForAssignment(ctx, projectDir, current.BeadID, current.ClaimActor); err != nil {
+			_, err = releaseBeadClaimForAssignment(ctx, projectDir, current.BeadID, current.ClaimActor)
+			if err = bv.CheckAssignmentClaimRelease(current, err); err != nil {
 				claimErr := fmt.Errorf("release terminal Beads claim for %s: %w", current.BeadID, err)
 				if persistErr := persistReleaseFailed(claimErr); persistErr != nil {
 					return false, errors.Join(claimErr, fmt.Errorf("persist terminal claim-release failure: %w", persistErr))

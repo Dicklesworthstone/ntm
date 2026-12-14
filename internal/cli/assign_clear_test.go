@@ -14,6 +14,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/Dicklesworthstone/ntm/internal/assignment"
+	"github.com/Dicklesworthstone/ntm/internal/bv"
 	"github.com/Dicklesworthstone/ntm/internal/robot"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
@@ -1483,6 +1484,106 @@ func TestWatchResumesTerminalDispatchCleanupOnlyInOriginalProject(t *testing.T) 
 	if row := store.Get(bead); claimCalls != 1 || row.Status != assignment.StatusFailed || row.FailReason != "original failure" ||
 		row.ClearState != assignment.ClearStateNone || row.PendingCompletionEventID != "" {
 		t.Fatalf("unexpected terminal result: calls=%d row=%+v", claimCalls, row)
+	}
+}
+
+func TestAssignmentCleanupRetainsChangedClaimAcrossRetry(t *testing.T) {
+	if runIsolatedCLITest(t) {
+		return
+	}
+	for _, mode := range []string{"watch", "clear"} {
+		for _, owner := range []string{"BlueLake", "BlueLake/ntm-222222222222"} {
+			t.Run(mode+"/"+owner, func(t *testing.T) {
+				f := newUndeliveredAssignFixture(t, nil)
+				jsonOutput = true
+				const beadID, actor = "bd-changed-claim", "BlueLake/ntm-111111111111"
+				store := assignment.NewStore(f.session)
+				store.Assignments[beadID] = &assignment.Assignment{
+					BeadID: beadID, AgentName: "BlueLake", ClaimActor: actor, IdempotencyKey: "original-generation",
+					Pane: f.pane.Index, AgentType: "codex", Status: assignment.StatusWorking, AssignedAt: time.Now().UTC(),
+					OccupancyKey: f.pane.ID, DispatchTarget: f.pane.ID, DispatchState: assignment.DispatchSent,
+					DispatchReceiptID: "original-delivery", ClaimState: assignment.ClaimClaimed,
+				}
+				if err := store.Save(); err != nil {
+					t.Fatal(err)
+				}
+				f.owners[beadID] = owner
+				if mode == "watch" {
+					if _, applied, err := store.BeginTerminalReconciliationWithCompletionEventIfCurrent(t.Context(), store.Get(beadID), assignment.StatusFailed, "pane disappeared"); err != nil || !applied {
+						t.Fatalf("begin lost-pane cleanup: applied=%t err=%v", applied, err)
+					}
+				}
+				run := func(blocked bool) {
+					t.Helper()
+					if mode == "watch" {
+						reloaded, err := assignment.LoadStoreStrict(f.session)
+						if err != nil {
+							t.Fatal(err)
+						}
+						applied, err := reconcilePendingTerminalAssignment(t.Context(), reloaded, f.session, reloaded.Get(beadID))
+						if blocked {
+							if applied || !errors.Is(err, bv.ErrBeadClaimReleaseBlocked) {
+								t.Fatalf("watch discarded a live claim: applied=%t err=%v", applied, err)
+							}
+						} else if err != nil || !applied {
+							t.Fatalf("watch could not resume cleanup: applied=%t err=%v", applied, err)
+						}
+						return
+					}
+					cmd := &cobra.Command{}
+					cmd.SetContext(t.Context())
+					output, err := captureStdout(t, func() error { return runClearSpecificBeads(cmd, f.session, beadID) })
+					var envelope ClearAssignmentsEnvelope
+					if decodeErr := json.Unmarshal([]byte(output), &envelope); decodeErr != nil {
+						t.Fatalf("decode clear output: %v\n%s", decodeErr, output)
+					}
+					if blocked {
+						if !errors.Is(err, bv.ErrBeadClaimReleaseBlocked) || envelope.Success || envelope.Error == nil || envelope.Error.Code != clearErrClaimReleaseBlocked ||
+							!strings.Contains(envelope.Error.Message, owner) || !strings.Contains(envelope.Error.Message, actor) {
+							t.Fatalf("clear concealed the changed claim: %s (err=%v)", output, err)
+						}
+					} else if err != nil || !envelope.Success {
+						t.Fatalf("clear could not resume cleanup: %s (err=%v)", output, err)
+					}
+				}
+				for attempt := range 2 {
+					assignForce = attempt != 0 // Force never substitutes a different claim owner.
+					run(true)
+					if err := store.LoadStrict(); err != nil {
+						t.Fatal(err)
+					}
+					row := store.Get(beadID)
+					if row == nil || row.ClearState != assignment.ClearStateLeasesReleased || row.TerminalClaimReleased || row.Status != assignment.StatusWorking ||
+						row.ClaimActor != actor || !strings.Contains(row.ClearError, owner) || len(store.ListActive()) != 1 || len(store.ListPendingCompletionEvents()) != 0 {
+						t.Fatalf("cleanup lost its durable claim barrier: %+v", row)
+					}
+					if f.owners[beadID] != owner || len(f.released) != 0 {
+						t.Fatalf("cleanup changed another owner's claim: owners=%v releases=%v", f.owners, f.released)
+					}
+				}
+				// An operator resolves the owner explicitly. Both restoration of
+				// this generation's actor and an already-unowned retry are safe.
+				if owner == "BlueLake" {
+					f.owners[beadID] = actor
+				} else {
+					delete(f.owners, beadID)
+				}
+				run(false)
+				if err := store.LoadStrict(); err != nil {
+					t.Fatal(err)
+				}
+				if len(store.ListActive()) != 0 || f.owners[beadID] != "" {
+					t.Fatalf("resolved cleanup retained ownership: rows=%v owners=%v", store.ListActive(), f.owners)
+				}
+				if mode == "clear" {
+					if store.Get(beadID) != nil || store.ClearedGeneration(beadID) != 1 {
+						t.Fatalf("clear lost its generation tombstone: %+v", store.Get(beadID))
+					}
+				} else if row := store.Get(beadID); row == nil || row.Status != assignment.StatusFailed || len(store.ListPendingCompletionEvents()) != 1 {
+					t.Fatalf("watch did not publish the resolved terminal outcome: %+v", row)
+				}
+			})
+		}
 	}
 }
 

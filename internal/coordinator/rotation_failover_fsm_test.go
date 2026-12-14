@@ -18,7 +18,7 @@ func TestCoordinatorRotationAndFailoverShareLifecycleFSMFence(t *testing.T) {
 	t.Setenv("HOME", home)
 	redirectPendingStore(t)
 
-	const paneID = "%fsm-fence-901"
+	paneID := testPaneID(t)
 	workDir := "/tmp/fsm-fence-proj"
 	seedClaudeTranscript(t, home, workDir, claudeUsageLine("claude-sonnet-4-6", 170000, 0, 0, 0))
 

@@ -349,7 +349,7 @@ func TestAssignmentMutexExactRetryReleaseAndIndependentWork(t *testing.T) {
 		t.Fatal(err)
 	}
 	released, err := releaseBeadClaimTransaction(ctx, path, "first", "wrong-owner")
-	if err != nil || released.Released {
+	if !errors.Is(err, ErrBeadClaimReleaseBlocked) || released.Released {
 		t.Fatalf("wrong owner released group: %+v %v", released, err)
 	}
 	_, _, err = claimBeadForAssignmentTransaction(ctx, path, "second", "same-actor", nil)

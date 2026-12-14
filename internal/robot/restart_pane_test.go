@@ -806,6 +806,68 @@ func TestPreflightRestartBeadRetiresOccupantWhoseBeadIsClosed(t *testing.T) {
 		})
 	}
 
+	t.Run("closed bead owned by someone else preserves that claim", func(t *testing.T) {
+		if runIsolatedRobotTest(t) {
+			return
+		}
+		blocked := &bv.BeadClaimReleaseBlockedError{BeadID: oldBead, ExpectedActor: actor, CurrentActor: "Reviewer", Status: "closed"}
+		h := setup(t, occupant(), "closed", nil, blocked)
+		got, err := preflight(h, false)
+		if err != nil || got == nil {
+			t.Fatalf("closed foreign claim prevented local retirement: got=%+v err=%v", got, err)
+		}
+		if row := ledgerRow(t); row == nil || row.Status != assignment.StatusCompleted || row.ClearState != assignment.ClearStateNone {
+			t.Fatalf("closed occupant not retired: %+v", row)
+		}
+		if !slices.Equal(h.claimReleases, wantRelease) {
+			t.Fatalf("cleanup attempted another actor's claim: %v", h.claimReleases)
+		}
+	})
+
+	for _, owner := range []string{"BlueLake", "OtherWorker/ntm-new-generation"} {
+		t.Run("reopened claim blocks restart for "+owner, func(t *testing.T) {
+			if runIsolatedRobotTest(t) {
+				return
+			}
+			seeded := occupant()
+			seeded.AgentName = "BlueLake"
+			blocked := &bv.BeadClaimReleaseBlockedError{BeadID: oldBead, ExpectedActor: actor, CurrentActor: owner, Status: "in_progress"}
+			h := setup(t, seeded, "closed", nil, blocked)
+			for range 2 {
+				got, err := preflight(h, false)
+				if got != nil || err == nil || !strings.Contains(err.Error(), owner) {
+					t.Fatalf("reopened live claim allowed a restart: got=%+v err=%v", got, err)
+				}
+				row := ledgerRow(t)
+				if row == nil || row.Status != assignment.StatusAssigned || row.ClearState != assignment.ClearStateLeasesReleased || row.TerminalClaimReleased ||
+					row.PendingTerminalStatus != assignment.StatusCompleted || !strings.Contains(row.ClearError, owner) {
+					t.Fatalf("restart lost the blocked retirement: %+v", row)
+				}
+			}
+			// An operator has removed the claim. The new process resumes the
+			// same barrier; no actor substitution or new closure proof is needed.
+			h.deps.ReleaseBeadClaim = func(_ context.Context, dir, id, claimActor string) (bool, error) {
+				h.claimReleases = append(h.claimReleases, dir+":"+id+":"+claimActor)
+				return false, nil
+			}
+			got, err := preflight(h, false)
+			if err != nil || got == nil {
+				t.Fatalf("resolved ownership did not unblock restart: got=%+v err=%v", got, err)
+			}
+			if row := ledgerRow(t); row == nil || row.Status != assignment.StatusCompleted || row.ClearState != assignment.ClearStateNone {
+				t.Fatalf("resolved restart retained its cleanup barrier: %+v", row)
+			}
+			if len(h.claimReleases) != 3 {
+				t.Fatalf("cleanup attempts=%v, want exactly three", h.claimReleases)
+			}
+			for _, release := range h.claimReleases {
+				if release != wantRelease[0] {
+					t.Fatalf("cleanup substituted another owner's authority: %v", h.claimReleases)
+				}
+			}
+		})
+	}
+
 	t.Run("dry run reports a free pane without changing ledger or tracker", func(t *testing.T) {
 		if runIsolatedRobotTest(t) {
 			return

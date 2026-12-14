@@ -25,12 +25,13 @@ import (
 // ============================================================================
 
 const (
-	clearErrNotAssigned       = "NOT_ASSIGNED"
-	clearErrAlreadyCompleted  = "ALREADY_COMPLETED"
-	clearErrPaneNotFound      = "PANE_NOT_FOUND"
-	clearErrInvalidFlag       = "INVALID_FLAG"
-	clearErrInternal          = "INTERNAL_ERROR"
-	clearErrCompletionPending = "COMPLETION_EVENT_PENDING"
+	clearErrNotAssigned         = "NOT_ASSIGNED"
+	clearErrAlreadyCompleted    = "ALREADY_COMPLETED"
+	clearErrPaneNotFound        = "PANE_NOT_FOUND"
+	clearErrInvalidFlag         = "INVALID_FLAG"
+	clearErrInternal            = "INTERNAL_ERROR"
+	clearErrCompletionPending   = "COMPLETION_EVENT_PENDING"
+	clearErrClaimReleaseBlocked = "CLAIM_RELEASE_BLOCKED"
 )
 
 func clearAssignmentFailureCode(err error) string {
@@ -39,6 +40,8 @@ func clearAssignmentFailureCode(err error) string {
 		return robot.ErrCodeTimeout
 	case errors.Is(err, assignment.ErrCompletionEventPending):
 		return clearErrCompletionPending
+	case errors.Is(err, bv.ErrBeadClaimReleaseBlocked):
+		return clearErrClaimReleaseBlocked
 	default:
 		return ""
 	}
@@ -388,7 +391,8 @@ func clearStoredAssignmentWithOptions(ctx context.Context, store *assignment.Ass
 			}
 			return released, claimErr
 		}
-		if _, claimErr := releaseBeadClaimForAssignment(ctx, projectDir, clearing.BeadID, clearing.ClaimActor); claimErr != nil {
+		_, claimErr := releaseBeadClaimForAssignment(ctx, projectDir, clearing.BeadID, clearing.ClaimActor)
+		if claimErr = bv.CheckAssignmentClaimRelease(clearing, claimErr); claimErr != nil {
 			claimErr = fmt.Errorf("release Beads claim for %s: %w", clearing.BeadID, claimErr)
 			if persistErr := persistReleaseFailed(claimErr); persistErr != nil {
 				return released, errors.Join(claimErr, fmt.Errorf("persist clear failure: %w", persistErr))

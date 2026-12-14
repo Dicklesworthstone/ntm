@@ -1842,8 +1842,12 @@ func newUndeliveredAssignFixture(t *testing.T, refuseObservation func(call int32
 	releaseBeadClaimForAssignment = func(_ context.Context, _ string, beadID, actor string) (bool, error) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		if f.owners[beadID] != actor {
+		owner := f.owners[beadID]
+		if owner == "" {
 			return false, nil
+		}
+		if owner != actor {
+			return false, &bv.BeadClaimReleaseBlockedError{BeadID: beadID, ExpectedActor: actor, CurrentActor: owner, Status: "in_progress"}
 		}
 		delete(f.owners, beadID)
 		f.released = append(f.released, beadID)

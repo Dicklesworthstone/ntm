@@ -1228,6 +1228,120 @@ func TestClaimBeadNonTerminalGuardPreservesBeadsMutationInvariants(t *testing.T)
 	}
 }
 
+func TestReleaseBeadClaimTransactionOutcomes(t *testing.T) {
+	t.Parallel()
+	const beadID, actor = "bd-release", "BlueLake/ntm-111111111111"
+	for _, tc := range []struct {
+		name       string
+		status     string
+		owner      string
+		wantStatus string
+		released   bool
+		blocked    bool
+	}{
+		{"already unowned", "open", "", "open", false, false},
+		{"owned work", "in_progress", actor, "open", true, false},
+		{"held work", "blocked", actor, "blocked", true, false},
+		{"closed work", "closed", actor, "closed", true, false},
+		{"plain agent name", "in_progress", "BlueLake", "in_progress", false, true},
+		{"new generation", "in_progress", "BlueLake/ntm-222222222222", "in_progress", false, true},
+		{"foreign closed owner", "closed", "OtherAgent", "closed", false, true},
+		{"unsupported owned status", "batch_pending", actor, "batch_pending", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			path, db := assignmentMutexFixture(t)
+			mutexTx(t, db, func(tx *sql.Tx) { mutexIssueTx(t, tx, beadID, tc.status, tc.owner) })
+			result, err := releaseBeadClaimTransaction(t.Context(), path, beadID, actor)
+			if result.Released != tc.released || errors.Is(err, ErrBeadClaimReleaseBlocked) != tc.blocked || (!tc.blocked && err != nil) {
+				t.Fatalf("release result=%+v error=%v", result, err)
+			}
+			if tc.blocked {
+				var blocked *BeadClaimReleaseBlockedError
+				if !errors.As(err, &blocked) || blocked.BeadID != beadID || blocked.ExpectedActor != actor ||
+					blocked.CurrentActor != tc.owner || blocked.Status != tc.status {
+					t.Fatalf("release lost the transaction's ownership evidence: %v", err)
+				}
+			}
+			var status string
+			var owner sql.NullString
+			if err := db.QueryRow("SELECT status, assignee FROM issues WHERE id = ?", beadID).Scan(&status, &owner); err != nil {
+				t.Fatal(err)
+			}
+			wantOwner := tc.owner
+			if tc.released {
+				wantOwner = ""
+			}
+			if status != tc.wantStatus || owner.String != wantOwner {
+				t.Fatalf("release changed the wrong state: %q/%q, want %q/%q", status, owner.String, tc.wantStatus, wantOwner)
+			}
+			if !tc.released {
+				var events, dirty int
+				if err := db.QueryRow("SELECT (SELECT COUNT(*) FROM events), (SELECT COUNT(*) FROM dirty_issues)").Scan(&events, &dirty); err != nil {
+					t.Fatal(err)
+				}
+				if events != 0 || dirty != 0 || result.NeedsFinalization {
+					t.Fatalf("refused/no-op release mutated tracker: events=%d dirty=%d result=%+v", events, dirty, result)
+				}
+			}
+		})
+	}
+}
+
+func TestCheckAssignmentClaimReleaseRequiresRetirementProof(t *testing.T) {
+	t.Parallel()
+	const beadID, actor = "bd-release", "BlueLake/ntm-111111111111"
+	for _, tc := range []struct {
+		name   string
+		status string
+		owner  string
+		change func(*assignmentstore.Assignment)
+		allow  bool
+	}{
+		{name: "live foreign owner", status: "in_progress", owner: "OtherAgent"},
+		{name: "live plain agent name", status: "in_progress", owner: "BlueLake"},
+		{name: "held plain agent name", status: "blocked", owner: "BlueLake"},
+		{name: "held case-variant plain agent name", status: "blocked", owner: " bluelake "},
+		{name: "held exact claim", status: "batch_pending", owner: actor},
+		{name: "unknown status cannot prove a handoff", status: "batch_pending", owner: "Reviewer"},
+		{name: "missing tracker status", owner: "OtherAgent"},
+		{name: "closed foreign claim", status: "closed", owner: "OtherAgent", allow: true},
+		{name: "tombstoned foreign claim", status: "tombstone", owner: "OtherAgent", allow: true},
+		{name: "delivered handoff", status: "blocked", owner: "Reviewer", allow: true},
+		{name: "deferred handoff", status: "deferred", owner: "Reviewer", allow: true},
+		{name: "reopened handoff", status: "open", owner: "Reviewer", allow: true},
+		{name: "failed work is not a handoff", status: "open", owner: "Reviewer", change: func(a *assignmentstore.Assignment) { a.PendingTerminalStatus = assignmentstore.StatusFailed }},
+		{name: "unsent work is not a handoff", status: "blocked", owner: "Reviewer", change: func(a *assignmentstore.Assignment) { a.DispatchState = assignmentstore.DispatchPending }},
+		{name: "unknown delivery is not a handoff", status: "blocked", owner: "Reviewer", change: func(a *assignmentstore.Assignment) { a.DispatchState = assignmentstore.DispatchSending }},
+		{name: "manual clear is not a handoff", status: "open", owner: "Reviewer", change: func(a *assignmentstore.Assignment) { a.PendingTerminalStatus = "" }},
+		{name: "unverified recipient", status: "blocked", owner: "Reviewer", change: func(a *assignmentstore.Assignment) { a.AgentName = "" }},
+		{name: "different bead", status: "closed", owner: "OtherAgent", change: func(a *assignmentstore.Assignment) { a.BeadID = "bd-other" }},
+		{name: "different generation", status: "closed", owner: "OtherAgent", change: func(a *assignmentstore.Assignment) { a.ClaimActor = "BlueLake/ntm-222222222222" }},
+		{name: "leases not released", status: "closed", owner: "OtherAgent", change: func(a *assignmentstore.Assignment) { a.ClearState = assignmentstore.ClearStateReservationReleasing }},
+		{name: "missing barrier", status: "closed", owner: "OtherAgent", change: func(a *assignmentstore.Assignment) { a.ClearStartedAt = nil }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			now := time.Now().UTC()
+			barrier := &assignmentstore.Assignment{
+				BeadID: beadID, AgentName: "BlueLake", ClaimActor: actor, DispatchState: assignmentstore.DispatchSent,
+				ClearState: assignmentstore.ClearStateLeasesReleased, ClearStartedAt: &now,
+				PendingTerminalStatus: assignmentstore.StatusCompleted,
+			}
+			if tc.change != nil {
+				tc.change(barrier)
+			}
+			blocked := &BeadClaimReleaseBlockedError{BeadID: beadID, ExpectedActor: actor, CurrentActor: tc.owner, Status: tc.status}
+			if err := CheckAssignmentClaimRelease(barrier, blocked); (err == nil) != tc.allow {
+				t.Fatalf("retirement allowed=%t, want %t: %v", err == nil, tc.allow, err)
+			}
+			if err := CheckAssignmentClaimRelease(barrier, errors.Join(blocked, context.Canceled)); !errors.Is(err, context.Canceled) {
+				t.Fatalf("ownership evidence swallowed a concurrent failure: %v", err)
+			}
+		})
+	}
+}
+
 func TestReleaseBeadClaimPreservesBeadsMutationInvariants(t *testing.T) {
 	t.Parallel()
 	requireRealBR(t)
@@ -1379,7 +1493,7 @@ func TestReleaseBeadClaimLeavesDifferentOwnerAndPreservesTerminalStatus(t *testi
 		defer acquireLightRealBRSlot()()
 		dir := t.TempDir()
 		materializeRealBRDirTree(t, dir, claimedEntries)
-		if released, err := ReleaseBeadClaim(t.Context(), dir, beadID, "DifferentActor"); err != nil || released {
+		if released, err := ReleaseBeadClaim(t.Context(), dir, beadID, "DifferentActor"); !errors.Is(err, ErrBeadClaimReleaseBlocked) || released {
 			t.Fatalf("different-owner release=%v error=%v", released, err)
 		}
 		assertRealBRStatusAndAssignee(t, dir, beadID, "in_progress", actor)
@@ -1393,7 +1507,7 @@ func TestReleaseBeadClaimLeavesDifferentOwnerAndPreservesTerminalStatus(t *testi
 			materializeRealBRDirTree(t, dir, claimedEntries)
 			runRealBR(t, dir, "update", beadID, "--status", status, "--no-auto-import", "--no-auto-flush", "--json")
 			assertRealBRStatusAndAssignee(t, dir, beadID, status, actor)
-			if released, err := ReleaseBeadClaim(t.Context(), dir, beadID, "DifferentActor"); err != nil || released {
+			if released, err := ReleaseBeadClaim(t.Context(), dir, beadID, "DifferentActor"); !errors.Is(err, ErrBeadClaimReleaseBlocked) || released {
 				t.Fatalf("different-owner release=%v error=%v", released, err)
 			}
 			if released, err := ReleaseBeadClaim(t.Context(), dir, beadID, actor); err != nil || !released {
@@ -1605,7 +1719,7 @@ func runForeignTrackerOverrideHelper() int {
 	if err := checkDBState(foreignDatabase, claimID, "open", ""); err != nil {
 		return fail("%v", err)
 	}
-	if released, err := ReleaseBeadClaim(ctx, target, releaseID, "DifferentOwner"); err != nil || released {
+	if released, err := ReleaseBeadClaim(ctx, target, releaseID, "DifferentOwner"); !errors.Is(err, ErrBeadClaimReleaseBlocked) || released {
 		return fail("different-owner cleanup released=%v err=%v", released, err)
 	}
 	if err := checkDBState(targetDatabase, releaseID, "closed", actor); err != nil {
@@ -1793,7 +1907,7 @@ func TestGuardedClaimRebuildsAndRetriesOnCorruption(t *testing.T) {
 		dir := seedRealBRDir(t, "")
 		beadID := createRealBRBeadWithArgs(t, dir, "different owner across corruption", "--status", "in_progress", "--assignee", "OriginalActor", "--no-auto-import")
 		corruptRealBRIssuesRootPage(t, realBRDatabasePath(t, dir))
-		if released, err := ReleaseBeadClaim(t.Context(), dir, beadID, "OtherActor"); err != nil || released {
+		if released, err := ReleaseBeadClaim(t.Context(), dir, beadID, "OtherActor"); !errors.Is(err, ErrBeadClaimReleaseBlocked) || released {
 			t.Fatalf("different-owner release=%v error=%v", released, err)
 		}
 		assertRealBRStatusAndAssignee(t, dir, beadID, "in_progress", "OriginalActor")
@@ -1842,7 +1956,7 @@ func TestGuardedClaimCorruptionRecoveryPreservesJSONLAndGuards(t *testing.T) {
 			assertAssignmentClaimDatabaseState(t, databasePath, test.id, test.status, test.assignee)
 		})
 	}
-	if released, err := ReleaseBeadClaim(t.Context(), dir, ownedID, "RecoveryActor"); err != nil || released {
+	if released, err := ReleaseBeadClaim(t.Context(), dir, ownedID, "RecoveryActor"); !errors.Is(err, ErrBeadClaimReleaseBlocked) || released {
 		t.Fatalf("different-owner release after recovery=%v error=%v", released, err)
 	}
 	assertAssignmentClaimDatabaseState(t, databasePath, ownedID, "in_progress", "OriginalOwner")

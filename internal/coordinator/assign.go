@@ -1139,8 +1139,22 @@ func (c *SessionCoordinator) reconcileHandedOffAssignment(ctx context.Context, s
 			return nil, false, fmt.Errorf("read %s claim: tracker did not identify the assigned bead", current.BeadID)
 		}
 		status := strings.ToLower(strings.TrimSpace(details.Status))
-		if !assignmentMayHaveBeenHandedOff(current, status) || strings.TrimSpace(details.Assignee) == strings.TrimSpace(current.ClaimActor) {
+		assignee := strings.TrimSpace(details.Assignee)
+		if !assignmentMayHaveBeenHandedOff(current, status) || assignee == strings.TrimSpace(current.ClaimActor) ||
+			(strings.TrimSpace(current.AgentName) != "" && strings.EqualFold(assignee, strings.TrimSpace(current.AgentName))) {
+			// A worker adopting its registered name is not proof of a handoff.
+			// Keep the generation and its leases until ownership is resolved.
 			return nil, false, nil
+		}
+		if assignee != "" {
+			switch status {
+			case "open", "blocked", "deferred":
+				// Known nonterminal states may carry a completed handoff.
+			default:
+				// A custom workflow status is safe only after the claim was
+				// relinquished. An unknown foreign-owner state is not proof.
+				return nil, false, nil
+			}
 		}
 		return c.beginTerminalReconciliation(ctx, store, current, assignmentstore.StatusCompleted, "")
 	})
@@ -1229,7 +1243,8 @@ func (c *SessionCoordinator) reconcileTerminalAssignmentWith(ctx context.Context
 			if releaseClaim == nil {
 				releaseClaim = bv.ReleaseBeadClaim
 			}
-			if _, err := releaseClaim(ctx, c.assignmentCleanupProject(leasesReleased), observed.BeadID, claimActor); err != nil {
+			_, err := releaseClaim(ctx, c.assignmentCleanupProject(leasesReleased), observed.BeadID, claimActor)
+			if err = bv.CheckAssignmentClaimRelease(leasesReleased, err); err != nil {
 				if persistErr := store.RecordClearReleaseFailed(ctx, observed.BeadID, err); persistErr != nil {
 					err = errors.Join(err, persistErr)
 				}

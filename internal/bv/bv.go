@@ -2093,8 +2093,68 @@ func claimBeadForAssignmentAttempt(ctx context.Context, normalizedDir, beadID, a
 	return result, nil
 }
 
+// ErrBeadClaimReleaseBlocked means the claim still exists and cannot be
+// released with the supplied generation's authority.
+var ErrBeadClaimReleaseBlocked = errors.New("Beads claim release is blocked")
+
+// BeadClaimReleaseBlockedError preserves the owner and status observed in the
+// release transaction. A caller must not mistake this no-op for an unowned
+// bead or substitute the current actor for its own generation's claim actor.
+type BeadClaimReleaseBlockedError struct {
+	BeadID        string
+	ExpectedActor string
+	CurrentActor  string
+	Status        string
+}
+
+func (e *BeadClaimReleaseBlockedError) Error() string {
+	return fmt.Sprintf("%s for %s: tracker status %q is owned by %q, expected %q; verify the current owner before retrying cleanup",
+		ErrBeadClaimReleaseBlocked, e.BeadID, e.Status, e.CurrentActor, e.ExpectedActor)
+}
+
+func (e *BeadClaimReleaseBlockedError) Unwrap() error { return ErrBeadClaimReleaseBlocked }
+
+// CheckAssignmentClaimRelease permits local retirement after a proven tracker
+// closure or a delivered, completed handoff. It never clears another actor's
+// claim. An in-progress claim, or a worker that adopted its plain Agent Mail
+// name, keeps the cleanup barrier until ownership is resolved explicitly.
+// Callers hold the generation's external cleanup lock and have released its
+// leases before checking the result of the exact-actor release transaction.
+func CheckAssignmentClaimRelease(current *assignmentstore.Assignment, releaseErr error) error {
+	if releaseErr == nil {
+		return nil
+	}
+	// A joined transport or persistence failure is not a retirement proof.
+	blocked, isBlocked := releaseErr.(*BeadClaimReleaseBlockedError)
+	if current == nil || !isBlocked || blocked == nil ||
+		current.ClearState != assignmentstore.ClearStateLeasesReleased || current.ClearStartedAt == nil ||
+		blocked.BeadID != current.BeadID || blocked.ExpectedActor == "" || blocked.ExpectedActor != current.ClaimActor ||
+		blocked.CurrentActor == "" || blocked.CurrentActor == blocked.ExpectedActor {
+		return releaseErr
+	}
+	switch blocked.Status {
+	case "closed", "tombstone":
+		// The tracker is terminal. Retire only our local generation while
+		// preserving the other actor and the tracker's terminal status.
+		return nil
+	case "open", "blocked", "deferred":
+		// Only known nonterminal tracker states can prove a handoff.
+	default:
+		return releaseErr
+	}
+	if current.PendingTerminalStatus == assignmentstore.StatusCompleted && current.DispatchState == assignmentstore.DispatchSent &&
+		strings.TrimSpace(current.AgentName) != "" && !strings.EqualFold(strings.TrimSpace(blocked.CurrentActor), strings.TrimSpace(current.AgentName)) {
+		// Both lifecycle changes are required: delivered work was retired as
+		// completed, and the tracker left in_progress under a different owner.
+		return nil
+	}
+	return releaseErr
+}
+
 // ReleaseBeadClaim clears the exact claim owned by actor. It is intentionally
-// compare-and-set: a claim now owned by a different actor is left untouched.
+// compare-and-set: a claim now owned by a different actor is left untouched
+// and reported as BeadClaimReleaseBlockedError. false,nil means that the
+// transaction verified the bead was already unowned, never an owned no-op.
 // Open and in-progress issues become open. Blocked, deferred, closed and
 // tombstoned issues keep their status while the matching actor is cleared.
 func ReleaseBeadClaim(ctx context.Context, dir, beadID, actor string) (bool, error) {
@@ -2702,11 +2762,9 @@ func releaseBeadClaimTransaction(ctx context.Context, databasePath, beadID, acto
 		return result, nil
 	}
 	if currentAssignee != actor {
-		if err := tx.Commit(); err != nil {
-			return releaseBeadClaimResult{}, fmt.Errorf("commit different-owner Beads claim release: %w", err)
+		return result, &BeadClaimReleaseBlockedError{
+			BeadID: beadID, ExpectedActor: actor, CurrentActor: currentAssignee, Status: status,
 		}
-		committed = true
-		return result, nil
 	}
 	targetStatus := status
 	switch status {
@@ -2715,11 +2773,9 @@ func releaseBeadClaimTransaction(ctx context.Context, databasePath, beadID, acto
 	case "blocked", "deferred", "closed", "tombstone":
 		// Preserve tracker holds and terminal states while clearing the exact actor.
 	default:
-		if err := tx.Commit(); err != nil {
-			return releaseBeadClaimResult{}, fmt.Errorf("commit unsupported-status Beads claim release: %w", err)
+		return result, &BeadClaimReleaseBlockedError{
+			BeadID: beadID, ExpectedActor: actor, CurrentActor: currentAssignee, Status: status,
 		}
-		committed = true
-		return result, nil
 	}
 
 	releasedAt := time.Now().UTC()

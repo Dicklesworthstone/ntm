@@ -3437,8 +3437,8 @@ func TestMaintainAssignmentsSettlesClosedClaimWithMissingLeaseScope(t *testing.T
 }
 
 // TestMaintainAssignmentsRetiresHandedOffAssignment covers ntm#407: a worker
-// that passes its finished bead on (to a review or batch status, clearing or
-// changing the assignee) instead of closing it must not keep its pane, leases
+// that passes its finished bead on (clearing the assignee, or handing it to a
+// different owner in a supported state) must not keep its pane, leases
 // and claim until the bead eventually closes. Leaving in_progress alone, or
 // a cleared assignee alone, is not enough evidence.
 func TestMaintainAssignmentsRetiresHandedOffAssignment(t *testing.T) {
@@ -3453,7 +3453,11 @@ func TestMaintainAssignmentsRetiresHandedOffAssignment(t *testing.T) {
 		{name: "custom status, assignee cleared", status: "batch_pending", assignee: "", retire: true},
 		{name: "back to open, assignee cleared", status: "open", assignee: "", retire: true},
 		{name: "blocked, taken by someone else", status: "blocked", assignee: "OtherAgent", retire: true},
+		{name: "deferred, taken by someone else", status: "deferred", assignee: "OtherAgent", retire: true},
 		{name: "custom status, still ntm's claim", status: "batch_pending", assignee: actor, retire: false},
+		{name: "custom status, taken by someone else", status: "batch_pending", assignee: "OtherAgent", retire: false},
+		{name: "blocked, worker's registered name", status: "blocked", assignee: "BlueLake", retire: false},
+		{name: "blocked, worker's case-variant registered name", status: "blocked", assignee: " bluelake ", retire: false},
 		{name: "in progress, assignee cleared", status: "in_progress", assignee: "", retire: false},
 		{name: "in progress, taken by someone else", status: "in_progress", assignee: "OtherAgent", retire: false},
 	} {
@@ -3471,7 +3475,10 @@ func TestMaintainAssignmentsRetiresHandedOffAssignment(t *testing.T) {
 			var claimReleases []string
 			c.releaseWorkItemClaimFn = func(_ context.Context, _ string, _ string, claimActor string) (bool, error) {
 				claimReleases = append(claimReleases, claimActor)
-				return false, nil // owner-guarded: the claim is not ntm's any more
+				if tc.assignee == "" {
+					return false, nil // The transaction verified an already-unowned bead.
+				}
+				return false, &bv.BeadClaimReleaseBlockedError{BeadID: beadID, ExpectedActor: claimActor, CurrentActor: tc.assignee, Status: tc.status}
 			}
 
 			err := c.MaintainAssignments(t.Context())
@@ -3482,8 +3489,11 @@ func TestMaintainAssignmentsRetiresHandedOffAssignment(t *testing.T) {
 			if !tc.retire {
 				// The lease is not renewed for a custom status, so maintenance may
 				// report degraded protection; it must not retire the assignment.
-				if got.Status != assignmentstore.StatusWorking || len(client.releaseIDs) != 0 || len(claimReleases) != 0 {
-					t.Fatalf("retired without proof (err=%v): status=%s release=%v claims=%v", err, got.Status, client.releaseIDs, claimReleases)
+				if got == nil || got.Status != assignmentstore.StatusWorking || got.ClearState != assignmentstore.ClearStateNone ||
+					got.PendingTerminalStatus != "" || got.PendingCompletionEventID != "" || got.ClaimActor != actor ||
+					!reflect.DeepEqual(got.ReservationIDs, []int{941, 942}) || len(store.ListActive()) != 1 ||
+					len(client.releaseIDs) != 0 || len(claimReleases) != 0 {
+					t.Fatalf("retired without proof (err=%v): row=%+v release=%v claims=%v", err, got, client.releaseIDs, claimReleases)
 				}
 				return
 			}
@@ -3505,6 +3515,74 @@ func TestMaintainAssignmentsRetiresHandedOffAssignment(t *testing.T) {
 			}
 			if len(store.ListPendingCompletionEvents()) != 1 {
 				t.Fatalf("watch was not told the pane is free: events=%v", store.ListPendingCompletionEvents())
+			}
+		})
+	}
+}
+
+func TestMaintainAssignmentsRetainsChangedClaimDuringTerminalCleanup(t *testing.T) {
+	t.Parallel()
+	for _, recovery := range []string{"restored actor", "already unowned"} {
+		t.Run(recovery, func(t *testing.T) {
+			t.Parallel()
+			c, store, client := newAssignmentHeartbeatTestCoordinator(t)
+			c.WithCompletionEvents()
+			if err := os.Mkdir(filepath.Join(c.projectKey, ".beads"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			const beadID = "ntm-heartbeat"
+			original := store.Get(beadID)
+			if _, applied, err := store.BeginTerminalReconciliationWithCompletionEventIfCurrent(t.Context(), original, assignmentstore.StatusFailed, "lost physical pane"); err != nil || !applied {
+				t.Fatalf("begin cleanup: applied=%t err=%v", applied, err)
+			}
+			owner := original.AgentName
+			calls := 0
+			c.releaseWorkItemClaimFn = func(_ context.Context, dir, id, actor string) (bool, error) {
+				calls++
+				if dir != c.projectKey || id != beadID || actor != original.ClaimActor {
+					t.Fatalf("cleanup substituted claim authority: project=%q bead=%q actor=%q", dir, id, actor)
+				}
+				if owner == "" {
+					return false, nil
+				}
+				if owner != actor {
+					return false, &bv.BeadClaimReleaseBlockedError{BeadID: id, ExpectedActor: actor, CurrentActor: owner, Status: "in_progress"}
+				}
+				owner = ""
+				return true, nil
+			}
+			for range 2 {
+				if err := c.MaintainAssignments(t.Context()); !errors.Is(err, bv.ErrBeadClaimReleaseBlocked) {
+					t.Fatalf("maintenance hid an unresolved claim: %v", err)
+				}
+				if err := store.LoadStrict(); err != nil {
+					t.Fatal(err)
+				}
+				row := store.Get(beadID)
+				if row == nil || row.Status != assignmentstore.StatusWorking || row.ClearState != assignmentstore.ClearStateLeasesReleased ||
+					row.TerminalClaimReleased || !strings.Contains(row.ClearError, original.AgentName) || len(store.ListActive()) != 1 ||
+					len(store.ListPendingCompletionEvents()) != 0 || owner != original.AgentName {
+					t.Fatalf("maintenance abandoned a changed claim: owner=%q row=%+v", owner, row)
+				}
+			}
+			if !reflect.DeepEqual(client.releaseIDs, [][]int{{941, 942}}) || len(client.reservations) != 1 || client.reservations[0].ID != 999 {
+				t.Fatalf("retry repeated lease cleanup or touched unrelated work: releases=%v remaining=%v", client.releaseIDs, client.reservations)
+			}
+			if recovery == "restored actor" {
+				owner = original.ClaimActor
+			} else {
+				owner = ""
+			}
+			if err := c.MaintainAssignments(t.Context()); err != nil {
+				t.Fatalf("resolved claim could not resume: %v", err)
+			}
+			if err := store.LoadStrict(); err != nil {
+				t.Fatal(err)
+			}
+			row := store.Get(beadID)
+			if row == nil || row.Status != assignmentstore.StatusFailed || row.ClearState != assignmentstore.ClearStateNone ||
+				len(store.ListActive()) != 0 || len(store.ListPendingCompletionEvents()) != 1 || calls != 3 || owner != "" {
+				t.Fatalf("resolved terminal cleanup incomplete: calls=%d owner=%q row=%+v", calls, owner, row)
 			}
 		})
 	}
