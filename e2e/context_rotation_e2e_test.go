@@ -13,7 +13,8 @@ package e2e
 // against a real tmux session holding cwd-pinned fakeagent panes, with a
 // hermetic temp HOME carrying:
 //   - the Claude transcript fixture (~/.claude/projects/<munged-cwd>/*.jsonl)
-//     that supplies the transcript-sourced usage reading,
+//     and native PID/start/session record (~/.claude/sessions/<pid>.json)
+//     that bind the usage reading to this worker,
 //   - the pending-rotation store the trigger writes
 //     (~/.ntm/rotation_history/pending.jsonl) and the rotation audit log
 //     (~/.ntm/rotation_history/rotations.jsonl),
@@ -21,7 +22,7 @@ package e2e
 // and NTM_CONFIG pointing at a per-scenario config file.
 //
 // Scenario -> ground truth map:
-//  1. Threshold trigger: 150k-token fixture vs claude-fable-5's 200k window
+//  1. Threshold trigger: 150k-token fixture vs claude-opus-4's 200k window
 //     (75%) with usage_percent_threshold=60 -> `ntm rotate context pending`
 //     and --robot-context pending_rotations both show the pending rotation;
 //     evidence (tokens/limit/source path/confidence) is asserted from the
@@ -42,10 +43,9 @@ package e2e
 //     ID runs the wrapper's fakeagent, the handoff context is delivered to
 //     it, the pending entry is consumed, and a success record lands in the
 //     rotation audit log. A follow-up cycle with the replacement's fresh
-//     transcript (the newest for the cwd, exactly what a real relaunched CLI
-//     writes) produces NO new rotation.
-//  5. Ambiguity: two same-persona panes sharing one cwd get no transcript
-//     reading at all -> no pending, no skip, nothing.
+//     transcript and native process record produces NO new rotation.
+//  5. Unbound workers: two same-persona panes sharing one cwd have no native
+//     session records -> no transcript reading, pending rotation, or skip.
 //
 // KNOWN DELTA vs the original bead text (asserting what the machinery
 // actually does):
@@ -59,10 +59,9 @@ package e2e
 //     regression (covered by internal/coordinator's
 //     TestRotationChecker_AutoConfirm unit test). Across `--once` processes
 //     the checker is stateless by design and transcript-driven: protection
-//     against immediate re-rotation comes from the replacement agent's fresh
-//     transcript becoming the newest for the cwd. Scenario 4 proves exactly
-//     that; it also documents (without executing) that a stale over-threshold
-//     transcript that never gets superseded WOULD legitimately re-trigger.
+//     against immediate re-rotation comes from the replacement agent's own
+//     native session reporting lower usage. An unrelated transcript's mtime
+//     cannot establish that worker's context consumption.
 
 import (
 	"bytes"
@@ -73,6 +72,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -81,9 +82,12 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
 
-// crotClaudeWindow is the registry context window for claude-fable-5
-// (internal/models/registry.go); the fixtures are sized against it.
-const crotClaudeWindow = 200000
+// The fixture model and its expected window keep the token totals and
+// threshold assertions tied to the same registry capacity.
+const (
+	crotClaudeModel  = "claude-opus-4"
+	crotClaudeWindow = 200000
+)
 
 // Structured slog markers emitted by internal/coordinator/rotation.go. The
 // assertions below key on these exact strings; if they change, the trigger's
@@ -284,15 +288,20 @@ func crotConfigBody(threshold float64, autoConfirm bool, claudeCommand string) s
 // frozen).
 func crotWriteClaudeTranscript(t *testing.T, logger *TestLogger, home, projDir, name string, input, cacheRead, cacheCreation, output int) string {
 	t.Helper()
+	if limit := ntmctx.GetContextLimit(crotClaudeModel); limit != crotClaudeWindow {
+		t.Fatalf("rotation fixture model %s has context window %d, want %d", crotClaudeModel, limit, crotClaudeWindow)
+	}
 	dir := filepath.Join(home, ".claude", "projects", ntmctx.MungeProjectPath(projDir))
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatalf("mkdir claude projects dir: %v", err)
 	}
 	path := filepath.Join(dir, name)
+	sessionID := strings.TrimSuffix(name, ".jsonl")
+	updated := time.Now().UTC().Format(time.RFC3339Nano)
 	lines := []string{
-		`{"parentUuid":null,"sessionId":"crot-fixture","type":"user","message":{"role":"user","content":"seed prompt"},"timestamp":"2026-08-15T10:00:00.000Z"}`,
-		fmt.Sprintf(`{"parentUuid":"u1","sessionId":"crot-fixture","type":"assistant","message":{"id":"msg_01","type":"message","role":"assistant","model":"claude-fable-5","usage":{"input_tokens":%d,"cache_read_input_tokens":%d,"cache_creation_input_tokens":%d,"output_tokens":%d}},"timestamp":"2026-08-15T10:00:05.000Z"}`,
-			input, cacheRead, cacheCreation, output),
+		fmt.Sprintf(`{"parentUuid":null,"sessionId":%q,"cwd":%q,"type":"user","message":{"role":"user","content":"seed prompt"},"timestamp":%q}`, sessionID, projDir, updated),
+		fmt.Sprintf(`{"parentUuid":"u1","sessionId":%q,"cwd":%q,"type":"assistant","message":{"id":"msg_01","type":"message","role":"assistant","model":%q,"usage":{"input_tokens":%d,"cache_read_input_tokens":%d,"cache_creation_input_tokens":%d,"output_tokens":%d}},"timestamp":%q}`,
+			sessionID, projDir, crotClaudeModel, input, cacheRead, cacheCreation, output, updated),
 	}
 	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
 		t.Fatalf("write claude fixture: %v", err)
@@ -314,17 +323,88 @@ func crotResolvedTempDir(t *testing.T) string {
 	return dir
 }
 
-// crotStartPanes creates one tmux session with count fakeagent panes, all
-// cwd'd to dir via `-c` (the rotation checker correlates transcripts by
-// #{pane_current_path}). Titles follow NTM's "<session>__cc_<n>" contract so
-// the panes read as Claude agents. Local copy of the transcript suite's
-// helper with a suite-specific session prefix.
-func crotStartPanes(t *testing.T, dir string, count int) (string, []*fakeagentPane) {
+// crotClaudeBinary gives the fixture a real Claude executable identity.
+// Metadata alone cannot make an unrelated process a native Claude session.
+func crotClaudeBinary(t *testing.T) string {
 	t.Helper()
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("Claude process records require Linux or macOS start times")
+	}
 	bin, err := ensureFakeagentBin()
 	if err != nil {
 		t.Fatalf("build fakeagent: %v", err)
 	}
+	path := filepath.Join(t.TempDir(), "claude")
+	if runtime.GOOS == "darwin" {
+		if err := os.Symlink(bin, path); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		data, err := os.ReadFile(bin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, data, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return path
+}
+
+// crotBindClaudePane records the actual fixture PID and OS start identity,
+// independent of whether tmux retains a parent shell for this pane.
+func crotBindClaudePane(t *testing.T, home, dir, sessionID string, pane *fakeagentPane) {
+	t.Helper()
+	started, ok := pane.WaitForEvent("start", "", 10*time.Second)
+	if !ok || started.N <= 0 {
+		t.Fatalf("fixture %s has no live native PID: %+v", pane.PaneID, started)
+	}
+	pid := started.N
+	var procStart string
+	if runtime.GOOS == "linux" {
+		data, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "stat"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		end := strings.LastIndexByte(string(data), ')')
+		if end < 0 {
+			t.Fatalf("invalid process stat for %d", pid)
+		}
+		fields := strings.Fields(string(data[end+1:]))
+		if len(fields) < 20 {
+			t.Fatalf("incomplete process stat for %d", pid)
+		}
+		procStart = fields[19]
+	} else {
+		cmd := exec.Command("ps", "-o", "lstart=", "-p", strconv.Itoa(pid))
+		cmd.Env = append(os.Environ(), "TZ=UTC", "LC_ALL=C")
+		data, err := cmd.Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		procStart = strings.TrimSpace(string(data))
+	}
+	path := filepath.Join(home, ".claude", "sessions", strconv.Itoa(pid)+".json")
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(map[string]any{
+		"pid": pid, "procStart": procStart, "sessionId": sessionID, "cwd": dir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// crotStartPanes creates Claude-named fakeagent panes in a real tmux session.
+// A nonempty sessionID supplies native process records for the named fixture;
+// an empty ID deliberately leaves the panes unbound.
+func crotStartPanes(t *testing.T, home, dir, sessionID string, count int) (string, []*fakeagentPane) {
+	t.Helper()
+	bin := crotClaudeBinary(t)
 	if !tmux.DefaultClient.IsInstalled() {
 		t.Skip("tmux not available")
 	}
@@ -375,6 +455,9 @@ func crotStartPanes(t *testing.T, dir string, count int) (string, []*fakeagentPa
 		if _, ok := p.WaitForEvent("start", "", 10*time.Second); !ok {
 			capture, _ := tmux.CapturePaneOutput(p.PaneID, 40)
 			t.Fatalf("fakeagent pane %s did not start; pane shows:\n%s", p.PaneID, capture)
+		}
+		if sessionID != "" {
+			crotBindClaudePane(t, home, dir, sessionID, p)
 		}
 	}
 	return session, panes
@@ -444,7 +527,7 @@ func TestContextRotationE2EThresholdEnqueuesPending(t *testing.T) {
 	fixture := crotOverThresholdFixture(t, logger, home, projDir, "session-hot.jsonl")
 	cfgPath := crotWriteConfig(t, logger, t.TempDir(), crotConfigBody(60, false, ""))
 
-	session, panes := crotStartPanes(t, projDir, 1)
+	session, panes := crotStartPanes(t, home, projDir, "session-hot", 1)
 	crotRegisterFailureDump(t, logger, home, panes)
 	agentID := crotAgentID(session, 1)
 	logger.Log("[SETUP] session=%s pane=%s agent=%s projDir=%s", session, panes[0].PaneID, agentID, projDir)
@@ -608,7 +691,7 @@ func TestContextRotationE2ESafetyGatesBlockRotation(t *testing.T) {
 			crotOverThresholdFixture(t, logger, home, projDir, "session-gated.jsonl")
 			cfgPath := crotWriteConfig(t, logger, t.TempDir(), crotConfigBody(60, false, ""))
 
-			session, panes := crotStartPanes(t, projDir, 1)
+			session, panes := crotStartPanes(t, home, projDir, "session-gated", 1)
 			crotRegisterFailureDump(t, logger, home, panes)
 			logger.Log("[SETUP] session=%s pane=%s gate=%s", session, panes[0].PaneID, tc.name)
 
@@ -657,7 +740,7 @@ func TestContextRotationE2EDefaultOffAndBelowThreshold(t *testing.T) {
 		// maybeCheckContextRotation must return before building the checker.
 		cfgPath := crotWriteConfig(t, logger, t.TempDir(), crotConfigBody(0, false, ""))
 
-		session, panes := crotStartPanes(t, projDir, 1)
+		session, panes := crotStartPanes(t, home, projDir, "session-defaultoff", 1)
 		crotRegisterFailureDump(t, logger, home, panes)
 		logger.Log("[SETUP] session=%s pane=%s (threshold unset)", session, panes[0].PaneID)
 
@@ -681,7 +764,7 @@ func TestContextRotationE2EDefaultOffAndBelowThreshold(t *testing.T) {
 		crotWriteClaudeTranscript(t, logger, home, projDir, "session-cool.jsonl", 1, 99000, 500, 499)
 		cfgPath := crotWriteConfig(t, logger, t.TempDir(), crotConfigBody(60, false, ""))
 
-		session, panes := crotStartPanes(t, projDir, 1)
+		session, panes := crotStartPanes(t, home, projDir, "session-cool", 1)
 		crotRegisterFailureDump(t, logger, home, panes)
 		logger.Log("[SETUP] session=%s pane=%s usage=50%% threshold=60%%", session, panes[0].PaneID)
 
@@ -723,16 +806,13 @@ func TestContextRotationE2EAutoConfirmExecutesRotation(t *testing.T) {
 	logger := NewTestLogger(t, "context-rotation-auto-confirm")
 	t.Cleanup(logger.Close)
 
-	fakeagentBin, err := ensureFakeagentBin()
-	if err != nil {
-		t.Fatalf("build fakeagent: %v", err)
-	}
+	fakeagentBin := crotClaudeBinary(t)
 
 	home := t.TempDir()
 	projDir := crotResolvedTempDir(t)
 	fixture := crotOverThresholdFixture(t, logger, home, projDir, "session-hot.jsonl")
-	// Age the hot fixture slightly (still "high" confidence, < 10min) so the
-	// post-rotation fresh transcript is unambiguously newest by mtime.
+	// Retain an older high-usage transcript beside the replacement's reading;
+	// only the replacement's native process binding may identify its session.
 	aged := time.Now().Add(-5 * time.Minute)
 	if err := os.Chtimes(fixture, aged, aged); err != nil {
 		t.Fatalf("age hot fixture: %v", err)
@@ -752,7 +832,7 @@ func TestContextRotationE2EAutoConfirmExecutesRotation(t *testing.T) {
 	}
 	cfgPath := crotWriteConfig(t, logger, t.TempDir(), crotConfigBody(60, true, wrapper))
 
-	session, panes := crotStartPanes(t, projDir, 1)
+	session, panes := crotStartPanes(t, home, projDir, "session-hot", 1)
 	crotRegisterFailureDump(t, logger, home, panes)
 	oldPane := panes[0]
 	agentID := crotAgentID(session, 1)
@@ -871,13 +951,11 @@ func TestContextRotationE2EAutoConfirmExecutesRotation(t *testing.T) {
 		t.Fatalf("no successful rotation record for %s/%s in %s:\n%s", session, agentID, historyPath, historyData)
 	}
 
-	// NEXT cycle: the replacement agent's own fresh transcript is now the
-	// newest for the cwd (exactly what a relaunched CLI produces), so the
-	// trigger must see 5% usage and do nothing — no immediate re-rotation.
-	// (Had the stale 75% transcript remained newest, a re-trigger would be the
-	// CORRECT transcript-driven behavior; the in-process monitor rebind
-	// regression (0484af4b) is pinned by the coordinator unit tests.)
+	// NEXT cycle: bind the replacement to its own 5% usage transcript.
+	// The old worker's 75% transcript remains in the same directory and must
+	// never be attributed to this replacement, regardless of file mtimes.
 	crotWriteClaudeTranscript(t, logger, home, projDir, "session-fresh.jsonl", 1, 9000, 500, 499)
+	crotBindClaudePane(t, home, projDir, "session-fresh", replacementPane)
 	_, stderr2 := crotRunCoordinatorOnce(t, logger, home, cfgPath, session)
 	for _, marker := range []string{crotLogEnqueued, crotLogAutoConfirmed, crotLogSkipped} {
 		if strings.Contains(stderr2, marker) {
@@ -896,10 +974,9 @@ func TestContextRotationE2EAutoConfirmExecutesRotation(t *testing.T) {
 }
 
 // =============================================================================
-// Scenario 5 — ambiguity: two same-persona panes in one cwd cannot be told
-// apart by (agent type, cwd) correlation, so NEITHER gets a transcript
-// reading and the trigger never fires — even with a valid over-threshold
-// transcript present.
+// Scenario 5 — unbound workers: a shared directory cannot prove ownership
+// of a Claude transcript. Neither pane has a native process record, so the
+// trigger never fires despite a valid over-threshold transcript.
 // =============================================================================
 
 func TestContextRotationE2EAmbiguousCwdNoReading(t *testing.T) {
@@ -914,7 +991,7 @@ func TestContextRotationE2EAmbiguousCwdNoReading(t *testing.T) {
 	crotOverThresholdFixture(t, logger, home, projDir, "session-ambiguous.jsonl")
 	cfgPath := crotWriteConfig(t, logger, t.TempDir(), crotConfigBody(60, false, ""))
 
-	session, panes := crotStartPanes(t, projDir, 2)
+	session, panes := crotStartPanes(t, home, projDir, "", 2)
 	crotRegisterFailureDump(t, logger, home, panes)
 	logger.Log("[SETUP] session=%s panes=%s,%s sharing cwd=%s", session, panes[0].PaneID, panes[1].PaneID, projDir)
 

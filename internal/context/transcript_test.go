@@ -9,12 +9,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Dicklesworthstone/ntm/internal/agentsession"
 	"github.com/Dicklesworthstone/ntm/internal/models"
+	processutil "github.com/Dicklesworthstone/ntm/internal/process"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
 
@@ -443,6 +445,242 @@ func TestMaxPaneContextUsageExactProcessTranscripts(t *testing.T) {
 	cancel()
 	if usage, ok := ProcessTranscriptUsage(ctx, "codex", hotPID); ok || usage != nil {
 		t.Fatalf("canceled discovery returned %+v", usage)
+	}
+}
+
+type claudeUsageProcessFixture struct {
+	pid      int
+	home     string
+	cwd      string
+	start    string
+	id       string
+	path     string
+	peerID   string
+	peerPath string
+}
+
+func newClaudeUsageProcessFixture(t *testing.T) *claudeUsageProcessFixture {
+	t.Helper()
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("Claude process records require Linux or macOS start-time proof")
+	}
+	f := &claudeUsageProcessFixture{
+		home: t.TempDir(),
+		id:   "11111111-1111-4111-8111-111111111111", peerID: "22222222-2222-4222-8222-222222222222",
+	}
+	t.Setenv("HOME", f.home)
+	f.cwd = filepath.Join(f.home, "project")
+	store := filepath.Join(f.home, ".claude", "projects", MungeProjectPath(f.cwd))
+	for _, dir := range []string{f.cwd, store, filepath.Join(f.home, ".claude", "sessions")} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.path, f.peerPath = filepath.Join(store, f.id+".jsonl"), filepath.Join(store, f.peerID+".jsonl")
+	sleep, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Skip("sleep unavailable")
+	}
+	executable := filepath.Join(t.TempDir(), "claude")
+	if runtime.GOOS == "darwin" {
+		if err := os.Symlink(sleep, executable); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		data, err := os.ReadFile(sleep)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(executable, data, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cmd := exec.Command(executable, "60")
+	cmd.Dir = f.cwd
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	f.pid = cmd.Process.Pid
+	deadline := time.Now().Add(5 * time.Second)
+	for len(processutil.GetCmdlineContext(t.Context(), f.pid)) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("fake Claude process never exposed its argv")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if runtime.GOOS == "linux" {
+		stat, err := os.ReadFile("/proc/" + strconv.Itoa(f.pid) + "/stat")
+		if err != nil {
+			t.Fatal(err)
+		}
+		end := strings.LastIndexByte(string(stat), ')')
+		if end < 0 {
+			t.Fatal("process stat has no command boundary")
+		}
+		fields := strings.Fields(string(stat[end+1:]))
+		if len(fields) < 20 {
+			t.Fatal("process stat has no start time")
+		}
+		f.start = fields[19]
+	} else {
+		probe := exec.Command("ps", "-o", "lstart=", "-p", strconv.Itoa(f.pid))
+		probe.Env = append(os.Environ(), "TZ=UTC", "LC_ALL=C")
+		start, err := probe.Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.start = strings.TrimSpace(string(start))
+	}
+	f.writeRecord(t, f.id)
+	f.writeUsage(t, f.path, f.id, 10, false)
+	f.writeUsage(t, f.peerPath, f.peerID, 900, false)
+	return f
+}
+
+func (f *claudeUsageProcessFixture) writeRecord(t *testing.T, id string) {
+	t.Helper()
+	record, err := json.Marshal(map[string]any{
+		"pid": f.pid, "procStart": f.start, "sessionId": id, "cwd": f.cwd, "kind": "interactive",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(f.home, ".claude", "sessions", strconv.Itoa(f.pid)+".json")
+	if err := os.WriteFile(path, record, 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (f *claudeUsageProcessFixture) writeUsage(t *testing.T, path, id string, tokens int, sidechain bool) {
+	t.Helper()
+	record, err := json.Marshal(map[string]any{
+		"type": "assistant", "sessionId": id, "cwd": f.cwd, "isSidechain": sidechain,
+		"timestamp": time.Now().UTC().Format(time.RFC3339Nano),
+		"message": map[string]any{
+			"role": "assistant", "model": "claude-opus-4",
+			"usage": map[string]int{"input_tokens": tokens},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, append(record, '\n'), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestProcessTranscriptUsageClaudeReadsOnlyRecordedSession(t *testing.T) {
+	f := newClaudeUsageProcessFixture(t)
+	for _, counts := range []struct{ mine, other int }{{10, 900}, {900, 10}} {
+		f.writeUsage(t, f.path, f.id, counts.mine, false)
+		f.writeUsage(t, f.peerPath, f.peerID, counts.other, false)
+		now := time.Now()
+		if err := os.Chtimes(f.path, now.Add(-time.Minute), now.Add(-time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(f.peerPath, now, now); err != nil {
+			t.Fatal(err)
+		}
+		latest, ok := LatestAgentTranscriptUsage("claude", f.cwd, time.Time{})
+		if !ok || latest.Path != f.peerPath || latest.Tokens != counts.other {
+			t.Fatalf("fixture did not make the unrelated session newest: %+v", latest)
+		}
+		usage, ok := ProcessTranscriptUsage(t.Context(), "cc", f.pid)
+		if !ok || usage.Path != f.path || usage.ProviderSessionID != f.id || usage.Tokens != counts.mine {
+			t.Fatalf("worker inherited peer usage: got=%+v ok=%t want session=%s tokens=%d", usage, ok, f.id, counts.mine)
+		}
+	}
+}
+
+func TestReadBoundClaudeTranscriptRejectsUnprovenOrForeignAccounting(t *testing.T) {
+	for _, mode := range []string{"no process proof", "different session", "missing session", "sidechain only", "replaced path", "symlinked path"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newClaudeUsageProcessFixture(t)
+			binding := agentsession.DiscoverProcessSession(t.Context(), "cc", f.pid)
+			if binding == nil || !agentsession.SameProcessSession(binding, binding) {
+				t.Fatal("fixture has no initial exact process proof")
+			}
+			switch mode {
+			case "no process proof":
+				binding = &agentsession.Info{
+					AgentType: "cc", Provider: "claude", SessionID: f.id,
+					SourcePath: f.path, Source: agentsession.DiscoverySourceProcessTree,
+				}
+			case "different session":
+				f.writeUsage(t, f.path, f.peerID, 900, false)
+			case "missing session":
+				f.writeUsage(t, f.path, "", 900, false)
+			case "sidechain only":
+				f.writeUsage(t, f.path, f.id, 900, true)
+			case "replaced path", "symlinked path":
+				if err := os.Rename(f.path, f.path+".previous"); err != nil {
+					t.Fatal(err)
+				}
+				if mode == "symlinked path" {
+					if err := os.Symlink(f.peerPath, f.path); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					f.writeUsage(t, f.path, f.id, 900, false)
+				}
+			}
+			if usage, ok := readBoundTranscriptUsage(binding); ok || usage != nil {
+				t.Fatalf("unproven Claude accounting was accepted: %+v", usage)
+			}
+		})
+	}
+}
+
+func TestProcessTranscriptUsageClaudeRevalidatesBindingAfterRead(t *testing.T) {
+	for _, mode := range []string{"unchanged", "session switched", "metadata invalidated", "process lifetime changed", "transcript replaced", "canceled"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newClaudeUsageProcessFixture(t)
+			ctx, cancel := stdcontext.WithCancel(t.Context())
+			defer cancel()
+			discoveries := 0
+			discover := func(ctx stdcontext.Context, provider string, pid int) *agentsession.Info {
+				discoveries++
+				return agentsession.DiscoverProcessSession(ctx, provider, pid)
+			}
+			usage, ok := processTranscriptUsage(ctx, "cc", f.pid, discover, func(binding *agentsession.Info) (*TranscriptUsage, bool) {
+				measured, found := readBoundTranscriptUsage(binding)
+				if !found {
+					t.Fatal("fixture did not produce exact accounting before the identity change")
+				}
+				switch mode {
+				case "session switched":
+					f.writeRecord(t, f.peerID)
+				case "metadata invalidated":
+					path := filepath.Join(f.home, ".claude", "sessions", strconv.Itoa(f.pid)+".json")
+					if err := os.WriteFile(path, []byte("{"), 0600); err != nil {
+						t.Fatal(err)
+					}
+				case "process lifetime changed":
+					f.start += "0"
+					f.writeRecord(t, f.id)
+				case "transcript replaced":
+					if err := os.Rename(f.path, f.path+".previous"); err != nil {
+						t.Fatal(err)
+					}
+					f.writeUsage(t, f.path, f.id, 10, false)
+				case "canceled":
+					cancel()
+				}
+				return measured, found
+			})
+			want := mode == "unchanged"
+			if ok != want || (want && (usage == nil || usage.ProviderSessionID != f.id || usage.Tokens != 10)) || (!want && usage != nil) {
+				t.Fatalf("post-read identity result: usage=%+v ok=%t want=%t", usage, ok, want)
+			}
+			wantDiscoveries := 2
+			if mode == "canceled" {
+				wantDiscoveries = 1
+			}
+			if discoveries != wantDiscoveries {
+				t.Fatalf("discovery calls=%d want=%d", discoveries, wantDiscoveries)
+			}
+		})
 	}
 }
 

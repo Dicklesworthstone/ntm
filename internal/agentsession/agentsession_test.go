@@ -1582,7 +1582,7 @@ func recordedClaudeProcStart(t *testing.T, pid int) string {
 	}
 }
 
-func startFakeClaude(t *testing.T) int {
+func startFakeClaude(t *testing.T, files ...*os.File) int {
 	t.Helper()
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		t.Skip("Claude session records are verified against process start times on Linux and macOS")
@@ -1608,6 +1608,7 @@ func startFakeClaude(t *testing.T) int {
 		}
 	}
 	cmd := exec.Command(claude, "60")
+	cmd.ExtraFiles = files
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -1685,6 +1686,113 @@ func TestClaudeProcessSessionRejectsRecordsItCannotTrust(t *testing.T) {
 				t.Fatalf("binding = %+v, want none", info)
 			}
 		})
+	}
+}
+
+func TestDiscoverProcessSessionClaudeRejectsMetadataFailureDespiteReadableTranscript(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("Claude process records require Linux or macOS start-time proof")
+	}
+	if runtime.GOOS == "darwin" {
+		if _, err := exec.LookPath("lsof"); err != nil {
+			t.Skip("lsof is needed to verify the generic discovery fallback")
+		}
+	}
+	const other = "22222222-2222-4222-8222-222222222222"
+	dir := filepath.Join(t.TempDir(), ".claude", "projects", "-shared-project")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, other+".jsonl")
+	if err := os.WriteFile(path, []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	opened, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer opened.Close()
+	pid := startFakeClaude(t, opened)
+	start := recordedClaudeProcStart(t, pid)
+	for _, mode := range []string{"missing record", "reused pid", "different pid"} {
+		t.Run(mode, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			switch mode {
+			case "reused pid":
+				writeClaudeSessionRecord(t, home, pid, other, "/shared/project", start+"0")
+			case "different pid":
+				writeClaudeSessionRecord(t, home, pid, other, "/shared/project", start)
+				record, err := json.Marshal(map[string]any{"pid": pid + 1, "sessionId": other, "cwd": "/shared/project", "procStart": start})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(home, ".claude", "sessions", strconv.Itoa(pid)+".json"), record, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// The process really holds this unrelated transcript open. Preserve
+			// generic save/restore's heuristic while refusing it for automation.
+			generic := discoverProcessSession(t.Context(), "cc", "claude", home, pid)
+			if generic == nil || generic.SessionID != other || generic.SourcePath != path {
+				t.Fatalf("fixture did not retain readable generic discovery: %+v", generic)
+			}
+			if SameProcessSession(generic, generic) {
+				t.Fatal("an open descriptor fabricated verified process-record provenance")
+			}
+			if exact := DiscoverProcessSession(t.Context(), "cc", pid); exact != nil {
+				t.Fatalf("invalid process metadata borrowed the open transcript: %+v", exact)
+			}
+		})
+	}
+}
+
+func TestDiscoverProcessSessionClaudeProofCannotBeRestoredOrRebound(t *testing.T) {
+	pid := startFakeClaude(t)
+	home, cwd := t.TempDir(), "/data/projects/demo"
+	t.Setenv("HOME", home)
+	const id = "11111111-1111-4111-8111-111111111111"
+	dir := filepath.Join(home, ".claude", "projects", encodeClaudeProjectDir(cwd))
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, id+".jsonl")
+	if err := os.WriteFile(path, []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	writeClaudeSessionRecord(t, home, pid, id, cwd, recordedClaudeProcStart(t, pid))
+	before := DiscoverProcessSession(t.Context(), "claude", pid)
+	after := DiscoverProcessSession(t.Context(), "cc", pid)
+	if !SameProcessSession(before, after) {
+		t.Fatalf("unchanged live Claude record lost its exact proof: before=%+v after=%+v", before, after)
+	}
+	encoded, err := json.Marshal(before)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var restored Info
+	if err := json.Unmarshal(encoded, &restored); err != nil {
+		t.Fatal(err)
+	}
+	restored.SourcePath = path
+	if SameProcessSession(before, &restored) || SameProcessSession(&restored, &restored) {
+		t.Fatal("serialized provider metadata became a live process proof")
+	}
+	otherPID := startFakeClaude(t)
+	writeClaudeSessionRecord(t, home, otherPID, id, cwd, recordedClaudeProcStart(t, otherPID))
+	otherProcess := DiscoverProcessSession(t.Context(), "cc", otherPID)
+	if !SameProcessSession(otherProcess, otherProcess) || SameProcessSession(before, otherProcess) {
+		t.Fatal("another native process was treated as the original session owner")
+	}
+	if err := os.Rename(path, path+".previous"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	replaced := DiscoverProcessSession(t.Context(), "cc", pid)
+	if !SameProcessSession(replaced, replaced) || SameProcessSession(before, replaced) || SameProcessSession(before, before) {
+		t.Fatal("replacement transcript inode retained the original proof")
 	}
 }
 

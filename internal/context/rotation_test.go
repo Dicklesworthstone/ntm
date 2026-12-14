@@ -204,13 +204,13 @@ func TestResolveRotationAbortRejectsForeignOwnersAndUnrecordedReplacement(t *tes
 }
 
 func TestNativeCompactionRequiresFreshAccountingAndCompletedInputState(t *testing.T) {
-	for _, mode := range []string{"reduced", "busy_then_reduced", "stale", "same_usage", "different_transcript", "identity_changed", "canceled", "missing_baseline"} {
+	for _, mode := range []string{"reduced", "busy_then_reduced", "stale", "same_usage", "different_transcript", "identity_changed", "canceled", "missing_baseline", "session_changed_before_input"} {
 		t.Run(mode, func(t *testing.T) {
 			expected := tmux.Pane{ID: "%1", PID: 123, Type: tmux.AgentClaude, Command: "node", Width: 120}
 			ctx, cancel := stdcontext.WithCancel(stdcontext.Background())
 			defer cancel()
 			sent, afterCaptures := 0, 0
-			before := &TranscriptUsage{Path: "/project/session.jsonl", Model: "claude-opus-4", Tokens: 150000, ContextWindow: 200000, UpdatedAt: time.Now().Add(-time.Second)}
+			before := &TranscriptUsage{Path: "/project/session.jsonl", ProviderSessionID: "session", Model: "claude-opus-4", Tokens: 150000, ContextWindow: 200000, UpdatedAt: time.Now().Add(-time.Second)}
 			list := func(stdcontext.Context, string) ([]tmux.Pane, error) {
 				pane := expected
 				if sent > 0 && mode == "identity_changed" {
@@ -239,6 +239,12 @@ func TestNativeCompactionRequiresFreshAccountingAndCompletedInputState(t *testin
 					t.Fatalf("lost original transcript identity: %+v", prior)
 				}
 				after := *before
+				if sent == 0 {
+					if mode == "session_changed_before_input" {
+						after.ProviderSessionID = "another-session"
+					}
+					return &after, nil
+				}
 				after.Tokens, after.UpdatedAt = 30000, time.Now()
 				switch mode {
 				case "stale":
@@ -279,7 +285,7 @@ func TestNativeCompactionRequiresFreshAccountingAndCompletedInputState(t *testin
 				t.Fatalf("accepted compaction before stable idle observations: %d", afterCaptures)
 			}
 			wantSends := 1
-			if mode == "missing_baseline" {
+			if mode == "missing_baseline" || mode == "session_changed_before_input" {
 				wantSends = 0
 			}
 			if sent != wantSends {

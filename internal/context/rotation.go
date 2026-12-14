@@ -3027,6 +3027,28 @@ func (r *Rotator) compactLivePane(ctx stdcontext.Context, session, agentID, pane
 		if tmux.DefaultClient.Remote != "" {
 			return nil, errors.New("local transcript cannot verify a remote agent's compaction")
 		}
+		if pane.Type.Canonical() == agent.AgentTypeClaudeCode {
+			// A standalone Claude session can share this workspace. Every
+			// accounting read must still belong to this worker's live session.
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			reading, ok := paneProcessTranscriptUsage(ctx, "claude", pane.PID)
+			if pane.PID <= 0 || !ok || reading == nil || reading.Path == "" || reading.ProviderSessionID == "" || reading.WindowEstimated {
+				return nil, errors.New("Claude process session accounting is unavailable; compaction requires a proven worker binding")
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if before != nil {
+				if reading.Path != before.Path || reading.ProviderSessionID != before.ProviderSessionID {
+					return nil, errors.New("Claude process session changed during compaction")
+				}
+			} else if time.Since(reading.UpdatedAt) > TranscriptFreshness {
+				return nil, errors.New("fresh provider context accounting is unavailable; use rotate")
+			}
+			return reading, nil
+		}
 		if before != nil {
 			reading, err := ReadLatestTranscriptUsage(before.Path)
 			if err != nil || reading == nil {
@@ -3157,6 +3179,17 @@ func runNativeCompaction(ctx stdcontext.Context, session string, expected tmux.P
 	}
 	if ready, reason := rotationPromptReady(captured, pane); !ready || !rotationProcessRunning(pane) {
 		return fail(fmt.Errorf("original agent is not ready for compaction: %s", reason))
+	}
+	if pane.Type.Canonical() == agent.AgentTypeClaudeCode {
+		// A native conversation can change while the tmux shell PID stays
+		// fixed. Rebind after readiness inspection, before typing /compact.
+		bound, bindErr := usage(waitCtx, captured, before)
+		if bindErr != nil {
+			return fail(fmt.Errorf("cannot verify Claude process session before compaction submission: %w", bindErr))
+		}
+		if bound == nil || bound.Path != before.Path || bound.ProviderSessionID != before.ProviderSessionID {
+			return fail(errors.New("Claude process session changed before compaction submission"))
+		}
 	}
 	if _, err := currentRotationPane(observeCtx, session, expected, list); err != nil {
 		return failObserving(err)

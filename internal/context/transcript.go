@@ -56,7 +56,7 @@ import (
 // last_token_usage.total_tokens for Codex; native total for Gemini).
 type TranscriptUsage struct {
 	Path                string    // transcript file the record came from
-	ProviderSessionID   string    // native Gemini or Antigravity identity
+	ProviderSessionID   string    // native provider conversation identity
 	Model               string    // model reported by the transcript, verbatim
 	Tokens              int       // effective context occupancy (tokens)
 	InputTokens         int       // uncached input tokens of the last turn
@@ -291,8 +291,10 @@ const TranscriptFreshness = 10 * time.Minute
 // transcriptEntry is a permissive union of the Claude, Codex, and omp line
 // shapes.
 type transcriptEntry struct {
-	Type      string `json:"type"`
-	Timestamp string `json:"timestamp"`
+	Type        string `json:"type"`
+	Timestamp   string `json:"timestamp"`
+	SessionID   string `json:"sessionId"` // Claude Code's native conversation ID
+	IsSidechain bool   `json:"isSidechain"`
 	// Model is top-level on omp "model_change" lines; Provider and ModelID are
 	// top-level on Pi "model_change" lines.
 	Provider string `json:"provider"`
@@ -581,6 +583,9 @@ func parseLastUsage(buf []byte) (*TranscriptUsage, bool) {
 			invalidate()
 			continue
 		}
+		if e.Type == "assistant" && e.IsSidechain {
+			continue // A subagent's accounting does not measure the main conversation.
+		}
 
 		declaredModel := ""
 		if (e.Type == "assistant" || (e.Type == "message" && e.Message.Role == "assistant")) && e.Message.Model != "" {
@@ -641,6 +646,7 @@ func parseLastUsage(buf []byte) (*TranscriptUsage, bool) {
 				continue
 			}
 			last = &TranscriptUsage{
+				ProviderSessionID:   e.SessionID,
 				Model:               e.Message.Model,
 				Tokens:              total,
 				InputTokens:         u.InputTokens,
@@ -1044,16 +1050,31 @@ func LatestAgentTranscriptUsage(agentType, cwd string, newerThan time.Time) (*Tr
 // transcript: several panes of one agent type sharing a directory, the normal
 // NTM swarm layout. It reports false when there is no exact binding.
 func ProcessTranscriptUsage(ctx stdcontext.Context, agentType string, panePID int) (*TranscriptUsage, bool) {
-	if ctx == nil || ctx.Err() != nil {
+	return processTranscriptUsage(ctx, agentType, panePID, agentsession.DiscoverProcessSession, readBoundTranscriptUsage)
+}
+
+func processTranscriptUsage(ctx stdcontext.Context, agentType string, panePID int,
+	discover func(stdcontext.Context, string, int) *agentsession.Info,
+	read func(*agentsession.Info) (*TranscriptUsage, bool)) (*TranscriptUsage, bool) {
+	if ctx == nil || ctx.Err() != nil || discover == nil || read == nil {
 		return nil, false
 	}
-	info := agentsession.DiscoverProcessSession(ctx, agentType, panePID)
+	info := discover(ctx, agentType, panePID)
 	if ctx.Err() != nil {
 		return nil, false
 	}
-	usage, ok := readBoundTranscriptUsage(info)
-	if ctx.Err() != nil {
+	usage, ok := read(info)
+	if !ok || usage == nil || ctx.Err() != nil {
 		return nil, false
+	}
+	if info != nil && info.Provider == "claude" {
+		// /clear, a replaced native child, or a transcript replacement can
+		// occur while accounting is read. Reobserve the live process record;
+		// a pathname and a still-running pane shell are insufficient.
+		current := discover(ctx, agentType, panePID)
+		if ctx.Err() != nil || !agentsession.SameProcessSession(info, current) {
+			return nil, false
+		}
 	}
 	return usage, ok
 }
@@ -1196,6 +1217,10 @@ func readBoundTranscriptUsage(info *agentsession.Info) (*TranscriptUsage, bool) 
 		return nil, false
 	}
 	path := info.SourcePath
+	if info.Provider == "claude" && (!agentsession.SameProcessSession(info, info) ||
+		filepath.Base(path) != info.SessionID+".jsonl") {
+		return nil, false
+	}
 	if info.Provider == "antigravity" {
 		path = agentsession.AntigravityTranscriptPath(info)
 		if path == "" {
@@ -1205,6 +1230,16 @@ func readBoundTranscriptUsage(info *agentsession.Info) (*TranscriptUsage, bool) 
 	usage, err := ReadLatestTranscriptUsage(path)
 	if err != nil || usage == nil {
 		return nil, false
+	}
+	if info.Provider == "claude" {
+		// Native accounting must identify the record's exact main session.
+		// A readable sibling file, a copied session ID, or a replaced path
+		// cannot turn generic discovery into automatic rotation evidence.
+		if usage.ProviderSessionID == "" || usage.ProviderSessionID != info.SessionID ||
+			!agentsession.SameProcessSession(info, info) {
+			return nil, false
+		}
+		return usage, true
 	}
 	if info.Provider == "antigravity" || antigravityLogID(path) != "" {
 		if info.Provider != "antigravity" || usage.ProviderSessionID != info.SessionID {

@@ -646,15 +646,15 @@ func TestNativeCompactionRejectsProviderInAnotherSession(t *testing.T) {
 	monitor.RegisterAgent("test__cc_1_architect", "%1", "claude-opus-4")
 	r := NewRotator(RotatorConfig{Monitor: monitor, Spawner: NewDefaultPaneSpawner(config.Default()), Config: config.DefaultContextRotationConfig()})
 	result := r.tryCompactionContext(t.Context(), "test", "test__cc_1_architect", "%1", tmux.AgentClaude)
-	if result == nil || result.Success || !strings.Contains(result.Error, "ambiguous across tmux sessions") {
-		t.Fatalf("cross-session attribution = %+v", result)
+	if result == nil || result.Success || !strings.Contains(result.Error, "compaction requires a proven worker binding") {
+		t.Fatalf("unbound Claude attribution = %+v", result)
 	}
 	commands, err := os.ReadFile(logPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(commands), "list-panes -a") || strings.Contains(string(commands), "send-keys") || strings.Contains(string(commands), "paste-buffer") {
-		t.Fatalf("ambiguous transcript allowed compaction input:\n%s", commands)
+	if strings.Contains(string(commands), "list-panes -a") || strings.Contains(string(commands), "send-keys") || strings.Contains(string(commands), "paste-buffer") {
+		t.Fatalf("unbound transcript allowed attribution or compaction input:\n%s", commands)
 	}
 }
 
@@ -675,7 +675,7 @@ func TestNativeCompactionBindsThroughTheAgentProcess(t *testing.T) {
 	}
 	// Native accounting timestamps, rather than file mtimes, establish freshness.
 	written := time.Now().Add(-5 * time.Second)
-	if err := os.WriteFile(transcript, []byte(`{"timestamp":"`+written.UTC().Format(time.RFC3339Nano)+`","type":"assistant","message":{"model":"claude-opus-4","usage":{"input_tokens":150000}}}`+"\n"), 0600); err != nil {
+	if err := os.WriteFile(transcript, []byte(`{"timestamp":"`+written.UTC().Format(time.RFC3339Nano)+`","sessionId":"bound-session","type":"assistant","message":{"model":"claude-opus-4","usage":{"input_tokens":150000}}}`+"\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	// The baseline must predate the compaction's own write.
@@ -683,10 +683,11 @@ func TestNativeCompactionBindsThroughTheAgentProcess(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("ROTATION_COMPACTED_TRANSCRIPT", transcript)
-	t.Setenv("ROTATION_COMPACTED_LINE", `{"timestamp":"`+time.Now().UTC().Format(time.RFC3339Nano)+`","type":"assistant","message":{"model":"claude-opus-4","usage":{"input_tokens":30000}}}`)
+	t.Setenv("ROTATION_COMPACTED_LINE", `{"timestamp":"`+time.Now().UTC().Format(time.RFC3339Nano)+`","sessionId":"bound-session","type":"assistant","message":{"model":"claude-opus-4","usage":{"input_tokens":30000}}}`)
 
 	original := paneProcessTranscriptUsage
 	t.Cleanup(func() { paneProcessTranscriptUsage = original })
+	reads := 0
 	paneProcessTranscriptUsage = func(ctx stdcontext.Context, agentType string, panePID int) (*TranscriptUsage, bool) {
 		if _, ok := ctx.Deadline(); !ok {
 			t.Fatal("process transcript discovery lost the compaction deadline")
@@ -694,7 +695,11 @@ func TestNativeCompactionBindsThroughTheAgentProcess(t *testing.T) {
 		if agentType != "claude" || panePID != 123 {
 			return nil, false
 		}
+		reads++
 		usage, err := ReadLatestTranscriptUsage(transcript)
+		if usage != nil {
+			usage.ProviderSessionID = "bound-session"
+		}
 		return usage, err == nil && usage != nil
 	}
 
@@ -707,12 +712,86 @@ func TestNativeCompactionBindsThroughTheAgentProcess(t *testing.T) {
 	if result == nil || !result.Success || result.Method != CompactionBuiltin || result.TokensBefore != 150000 || result.TokensAfter != 30000 {
 		t.Fatalf("process-bound compaction = %+v, want builtin success 150000 -> 30000", result)
 	}
+	if reads < 4 {
+		t.Fatalf("compaction did not rebind before input and both stable outcome reads: %d", reads)
+	}
 	commands, err := os.ReadFile(logPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(string(commands), "list-panes -a") {
 		t.Fatalf("an exact process binding still fell back to directory attribution:\n%s", commands)
+	}
+}
+
+func TestNativeCompactionRejectsChangedClaudeBinding(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		changeAfter int
+		missing     bool
+		wantSubmit  bool
+	}{
+		{name: "session changes before input", changeAfter: 1},
+		{name: "session changes after input", changeAfter: 2, wantSubmit: true},
+		{name: "binding disappears after input", changeAfter: 2, missing: true, wantSubmit: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			workDir, logPath := setupRotationTmux(t)
+			t.Setenv("ROTATION_ORIGINAL_PRESENT", "1")
+			t.Setenv("ROTATION_CAPTURE", rotationReadyClaudeScreen)
+			transcript := filepath.Join(workDir, "bound-session.jsonl")
+			before := fmt.Sprintf(`{"timestamp":%q,"sessionId":"bound-session","type":"assistant","message":{"model":"claude-opus-4","usage":{"input_tokens":150000}}}`,
+				time.Now().Add(-5*time.Second).UTC().Format(time.RFC3339Nano))
+			if err := os.WriteFile(transcript, []byte(before+"\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("ROTATION_COMPACTED_TRANSCRIPT", transcript)
+			t.Setenv("ROTATION_COMPACTED_LINE", fmt.Sprintf(`{"timestamp":%q,"sessionId":"bound-session","type":"assistant","message":{"model":"claude-opus-4","usage":{"input_tokens":30000}}}`,
+				time.Now().UTC().Format(time.RFC3339Nano)))
+
+			original := paneProcessTranscriptUsage
+			t.Cleanup(func() { paneProcessTranscriptUsage = original })
+			reads := 0
+			paneProcessTranscriptUsage = func(ctx stdcontext.Context, agentType string, panePID int) (*TranscriptUsage, bool) {
+				if agentType != "claude" || panePID != 123 {
+					t.Fatalf("unexpected compaction attribution: %s pid=%d", agentType, panePID)
+				}
+				reads++
+				if reads > tc.changeAfter && tc.missing {
+					return nil, false
+				}
+				reading, err := ReadLatestTranscriptUsage(transcript)
+				if reading != nil {
+					reading.ProviderSessionID = "bound-session"
+					if reads > tc.changeAfter {
+						// The physical pane and transcript pathname stay fixed.
+						reading.ProviderSessionID = "another-session"
+					}
+				}
+				return reading, err == nil && reading != nil
+			}
+
+			monitor := NewContextMonitor(DefaultMonitorConfig())
+			monitor.RegisterAgent("test__cc_1_architect", "%1", "claude-opus-4")
+			r := NewRotator(RotatorConfig{Monitor: monitor, Spawner: NewDefaultPaneSpawner(config.Default()), Config: config.DefaultContextRotationConfig()})
+			ctx, cancel := stdcontext.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			result := r.tryCompactionContext(ctx, "test", "test__cc_1_architect", "%1", tmux.AgentClaude)
+			if result == nil || result.Success || reads <= tc.changeAfter {
+				t.Fatalf("changed native binding accepted: result=%+v reads=%d", result, reads)
+			}
+			if !tc.wantSubmit && !strings.Contains(result.Error, "session changed") {
+				t.Fatalf("pre-input failure did not identify the session change: %+v", result)
+			}
+			commands, err := os.ReadFile(logPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			submitted := strings.Contains(string(commands), "/compact")
+			if submitted != tc.wantSubmit || strings.Contains(string(commands), "list-panes -a") {
+				t.Fatalf("compaction input=%v, want %v; commands:\n%s", submitted, tc.wantSubmit, commands)
+			}
+		})
 	}
 }
 

@@ -86,6 +86,37 @@ type Info struct {
 	UpdatedAt time.Time `json:"updated_at,omitempty"`
 	// Source identifies the discovery mechanism that produced this binding.
 	Source DiscoverySource `json:"source,omitempty"`
+	// Exact process proof is deliberately not serializable or reconstructible
+	// from a saved session ID. Automatic consumers must observe it live.
+	processProof *processSessionProof
+}
+
+type processSessionProof struct {
+	pid       int
+	start     string
+	sessionID string
+	path      string
+	file      os.FileInfo
+}
+
+// SameProcessSession compares live Claude process-record evidence and checks
+// that its transcript path still names the observed regular file. A saved
+// binding, argv-only ID or open-file heuristic cannot supply this proof.
+func SameProcessSession(before, after *Info) bool {
+	verified := func(info *Info) bool {
+		return info != nil && info.Provider == "claude" && info.Source == DiscoverySourceProcessTree &&
+			info.processProof != nil && info.processProof.pid > 0 && info.processProof.start != "" &&
+			info.SessionID != "" && info.SessionID == info.processProof.sessionID &&
+			info.SourcePath != "" && info.SourcePath == info.processProof.path &&
+			info.processProof.file != nil && info.processProof.file.Mode().IsRegular()
+	}
+	if !verified(before) || !verified(after) || before.SessionID != after.SessionID || before.SourcePath != after.SourcePath ||
+		before.processProof.pid != after.processProof.pid || before.processProof.start != after.processProof.start ||
+		!os.SameFile(before.processProof.file, after.processProof.file) {
+		return false
+	}
+	current, err := os.Lstat(after.SourcePath)
+	return err == nil && current.Mode().IsRegular() && os.SameFile(after.processProof.file, current)
 }
 
 // BindingObservation is a bounded, point-in-time provider-session sample.
@@ -668,12 +699,21 @@ func claudeProcessSession(agentType, home string, pid int) *Info {
 		SessionID: id,
 		Provider:  "claude",
 		Source:    DiscoverySourceProcessTree,
+		processProof: &processSessionProof{
+			pid: pid, start: start, sessionID: id,
+		},
 	}
 	if cwd := strings.TrimSpace(record.Cwd); filepath.IsAbs(cwd) {
 		path := filepath.Join(home, ".claude", "projects", encodeClaudeProjectDir(cwd), id+".jsonl")
 		if st, err := os.Stat(path); err == nil && st.Mode().IsRegular() {
 			info.SourcePath, info.UpdatedAt = path, st.ModTime()
+			info.processProof.path, info.processProof.file = path, st
 		}
+	}
+	// The PID can exit or be reused while its record and transcript are read.
+	// A fresh start-time observation must still identify the same lifetime.
+	if current, ok := claudeProcessStart(pid); !ok || current != start {
+		return nil
 	}
 	return info
 }
@@ -731,17 +771,17 @@ func linuxProcessStartTicks(pid int) (string, bool) {
 }
 
 // DiscoverProcessSession binds a pane to its agent's session through the
-// pane's process tree only: a session record or resumed session id of the
-// agent process itself. Unlike Discoverer.DiscoverContext it never falls back
-// to the newest session in the working directory, so a nil result means "no
-// exact binding", never another pane's session.
+// pane's process tree only. Claude requires its own live per-process session
+// record: an argv selector can outlive /clear, and an open file may belong to a
+// transcript the agent is merely inspecting. Unlike Discoverer.DiscoverContext
+// this never falls back to a workspace or open-file heuristic for Claude.
 func DiscoverProcessSession(ctx context.Context, agentType string, panePID int) *Info {
 	provider := ResumeProvider(agentType)
 	if ctx == nil || ctx.Err() != nil || provider == "" || panePID <= 0 {
 		return nil
 	}
 	home, _ := os.UserHomeDir()
-	info := discoverProcessSession(ctx, agentType, provider, home, panePID)
+	info := discoverProcessSessionWithPolicy(ctx, agentType, provider, home, panePID, provider == "claude")
 	if ctx.Err() != nil {
 		return nil
 	}
@@ -758,6 +798,12 @@ func DiscoverProcessSession(ctx context.Context, agentType string, panePID int) 
 }
 
 func discoverProcessSession(ctx context.Context, agentType, provider, home string, panePID int) *Info {
+	return discoverProcessSessionWithPolicy(ctx, agentType, provider, home, panePID, false)
+}
+
+// Session capture retains its best-effort process heuristics. Automatic
+// transcript consumers use the stricter Claude record requirement instead.
+func discoverProcessSessionWithPolicy(ctx context.Context, agentType, provider, home string, panePID int, requireClaudeRecord bool) *Info {
 	if ctx == nil || ctx.Err() != nil || (runtime.GOOS != "linux" && runtime.GOOS != "darwin") || panePID <= 0 {
 		return nil
 	}
@@ -785,10 +831,12 @@ func discoverProcessSession(ctx context.Context, agentType, provider, home strin
 				return info
 			}
 		}
-		if info := processNodeSession(agentType, provider, argv, func() []string {
-			return openSessionFiles(ctx, node.pid, provider)
-		}); info != nil {
-			return info
+		if !requireClaudeRecord {
+			if info := processNodeSession(agentType, provider, argv, func() []string {
+				return openSessionFiles(ctx, node.pid, provider)
+			}); info != nil {
+				return info
+			}
 		}
 		if node.depth >= processTreeMaxDepth {
 			continue
