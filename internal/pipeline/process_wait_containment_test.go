@@ -534,6 +534,199 @@ func TestSubreaperSettlementRejectsMismatchedOutcome(t *testing.T) {
 	}
 }
 
+func TestPIDFDObservationRejectsInvalidDescriptor(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	// poll reports invalid descriptors in Revents, not its syscall error.
+	// An invalid handle must not spin until cancellation and masquerade as a
+	// healthy event watch, which would discard the actual observation failure.
+	err := observePIDFDOrLeaderExit(ctx, 1<<30, nil)
+	if !errors.Is(err, syscall.EBADF) || ctx.Err() != nil {
+		t.Fatalf("invalid pidfd was not rejected promptly: %v context=%v", err, ctx.Err())
+	}
+}
+
+func TestPIDFDObservationFailureWithoutDeadlineIsBounded(t *testing.T) {
+	t.Parallel()
+	const recovery = 60 * time.Millisecond
+	ctx := context.WithValue(context.Background(), commandTimingTestOverrideKey{}, commandTimingOverride{
+		groupPoll: 5 * time.Millisecond, settlementRecovery: recovery,
+	})
+	calls := 0
+	ctx = context.WithValue(ctx, commandPIDFDObservationTestHookKey{}, func(context.Context, int, *os.Process) error {
+		calls++
+		return syscall.EMFILE
+	})
+	started := time.Now()
+	err := waitPIDFDOrLeaderExit(ctx, -1, nil)
+	elapsed := time.Since(started)
+	if !errors.Is(err, syscall.EMFILE) || !strings.Contains(err.Error(), "observation recovery exhausted") ||
+		calls < 2 || elapsed < recovery || elapsed > recovery+time.Second {
+		t.Fatalf("unbounded caller lost bounded observation recovery: calls=%d elapsed=%v err=%v", calls, elapsed, err)
+	}
+}
+
+func TestSubreaperObservationFailureKeepsHealthyCommandAndOutput(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	waitRelease, release := newShellGate(t, dir, "release")
+	ctx, cancel := context.WithTimeout(context.WithValue(context.Background(), commandContainmentTierTestKey{}, ContainmentTierSubreaperPIDFD), 5*time.Second)
+	defer cancel()
+	cmd := exec.Command("/bin/sh", "-c", "trap 'printf interrupted; exit 1' TERM\nprintf ready > ready\n"+waitRelease+"\nprintf completed\nprintf effect > effect\n")
+	capture := newCappedWriter(128)
+	cmd.Dir, cmd.Stdout, cmd.Stderr = dir, capture, capture
+	configureCommandProcessGroup(cmd)
+	if _, err := startCommandWithContainment(ctx, cmd, commandStartOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		release()
+		if cmd.ProcessState == nil {
+			cancel()
+			_ = waitCommandWithProcessGroupCleanup(ctx, cmd)
+		}
+	})
+	awaitGroupTestFile(t, filepath.Join(dir, "ready"))
+	calls := 0
+	ctx = context.WithValue(ctx, commandPIDFDObservationTestHookKey{}, func(observationCtx context.Context, pidfd int, process *os.Process) error {
+		calls++
+		if calls <= 4 {
+			if err := observeCommandExit(process.Pid, syscall.WNOHANG); err != errCommandLeaderRunning {
+				t.Errorf("observation failure stopped healthy work: %v", err)
+			}
+			if calls == 2 {
+				// A failed observer's own context is not caller cancellation.
+				return context.Canceled
+			}
+			return syscall.ENOMEM
+		}
+		release()
+		return observePIDFDOrLeaderExit(observationCtx, pidfd, process)
+	})
+	result := waitCommandWithProcessGroupCleanup(ctx, cmd)
+	if !result.Settled || result.Cancelled || result.SignalSent != "" || result.Err != nil || calls < 5 ||
+		capture.String() != "completed" || !capture.outputCaptureComplete() {
+		t.Fatalf("observation failure disrupted healthy work: result=%+v calls=%d output=%q", result, calls, capture.String())
+	}
+	if data, err := os.ReadFile(filepath.Join(dir, "effect")); err != nil || string(data) != "effect" {
+		t.Fatalf("healthy command did not finish its side effect: %q %v", data, err)
+	}
+}
+
+func TestSubreaperObservationFailurePreservesGraceAndSettlementReceipt(t *testing.T) {
+	t.Parallel()
+	for _, recover := range []bool{true, false} {
+		t.Run(fmt.Sprintf("settlement_recovers_%t", recover), func(t *testing.T) {
+			t.Parallel()
+			root := t.TempDir()
+			cfg := DefaultExecutorConfig("subreaper-observation")
+			cfg.ProjectDir, cfg.RunID = root, "run-subreaper-observation"
+			workflow := &Workflow{
+				SchemaVersion: SchemaVersion,
+				Name:          "subreaper-observation",
+				Settings:      DefaultWorkflowSettings(),
+				Steps: []Step{
+					{
+						ID: "produce",
+						Command: `printf 'once\n' >> launches
+trap '' TERM
+printf ready > ready
+exec sleep 30`,
+						OnError: ErrorActionRetry, RetryCount: 2,
+						RetryDelay: Duration{Duration: time.Millisecond},
+					},
+					{ID: "consume", DependsOn: []string{"produce"}, Command: "printf unsafe > downstream"},
+				},
+			}
+			const grace, drain, recovery = 250 * time.Millisecond, 250 * time.Millisecond, 350 * time.Millisecond
+			baseCtx := context.WithValue(context.Background(), commandContainmentTierTestKey{}, ContainmentTierSubreaperPIDFD)
+			baseCtx = context.WithValue(baseCtx, commandTimingTestOverrideKey{}, commandTimingOverride{
+				cancelGrace: grace, pipeDrain: drain, groupPoll: 5 * time.Millisecond, settlementRecovery: recovery,
+			})
+			ctx, cancel := context.WithTimeout(baseCtx, 15*time.Second)
+			fault := errors.New("injected subreaper event observation failure")
+			var firstSettlementContext context.Context
+			recoveryObserved := false
+			ctx = context.WithValue(ctx, commandPIDFDObservationTestHookKey{}, func(observationCtx context.Context, pidfd int, process *os.Process) error {
+				if settling, _ := observationCtx.Value(commandSettlementBudgetContextKey{}).(bool); settling {
+					if firstSettlementContext == nil {
+						firstSettlementContext = observationCtx
+					} else if firstSettlementContext != observationCtx {
+						recoveryObserved = true
+						if recover {
+							return observePIDFDOrLeaderExit(observationCtx, pidfd, process)
+						}
+					}
+				}
+				return fault
+			})
+			var state *ExecutionState
+			var runErr error
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				state, runErr = NewExecutor(cfg).Run(ctx, workflow, nil, nil)
+			}()
+			t.Cleanup(func() {
+				cancel()
+				select {
+				case <-done:
+				case <-time.After(5 * time.Second):
+					t.Error("subreaper observation failure left supervision running")
+				}
+			})
+			awaitGroupTestFile(t, filepath.Join(root, "ready"))
+			started := time.Now()
+			cancel()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("subreaper observation failure exceeded cleanup budgets")
+			}
+			elapsed := time.Since(started)
+			if elapsed < grace+drain || elapsed > grace+3*drain+recovery+3*time.Second {
+				t.Fatalf("failed observation changed grace/settlement budgets: elapsed=%v err=%v", elapsed, runErr)
+			}
+			if runErr == nil || state == nil || state.Status == StatusCompleted || !recoveryObserved {
+				t.Fatalf("failed observation lost cancellation or recovery: state=%+v recovery=%t err=%v", state, recoveryObserved, runErr)
+			}
+			prior, err := LoadState(root, cfg.RunID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			receipt := prior.CommandExecutions["produce"]
+			wantStatus := commandExecutionUnresolved
+			if recover {
+				wantStatus = commandExecutionSettled
+			}
+			if receipt.Status != wantStatus || receipt.SettledAt.IsZero() == recover || receipt.Result.Error == nil ||
+				!strings.Contains(receipt.Result.Error.Details, fault.Error()) ||
+				!strings.Contains(receipt.Result.Error.Details, "SIGTERM grace period") {
+				t.Fatalf("subreaper lost its settlement evidence or grace failure: %+v", receipt)
+			}
+			if !recover {
+				if receipt.Result.RerunOnResume || !strings.Contains(receipt.Result.Error.Details, "subreaper settlement recovery exhausted") {
+					t.Fatalf("uncertain subreaper granted replay or lost recovery failure: %+v", receipt)
+				}
+				before := commandOperatorRecoveryBytes(t, cfg)
+				if _, err := NewExecutor(cfg).Resume(baseCtx, workflow, prior, nil); err == nil || !strings.Contains(err.Error(), "unresolved launch") {
+					t.Fatalf("resume allowed work without subreaper settlement: %v", err)
+				}
+				if !bytes.Equal(before, commandOperatorRecoveryBytes(t, cfg)) {
+					t.Fatal("rejected resume rewrote unresolved command evidence")
+				}
+			}
+			if launches, err := os.ReadFile(filepath.Join(root, "launches")); err != nil || string(launches) != "once\n" {
+				t.Fatalf("observation failure replayed the command: launches=%q err=%v", launches, err)
+			}
+			if _, err := os.Stat(filepath.Join(root, "downstream")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("cancelled command released downstream work: %v", err)
+			}
+		})
+	}
+}
+
 func TestSubreaperChildOwnershipCannotOutliveReaping(t *testing.T) {
 	t.Parallel()
 	cmd := exec.Command("sleep", "30")

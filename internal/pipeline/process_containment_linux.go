@@ -935,7 +935,66 @@ func removeCgroupLeaf(leafDir string) {
 	}
 }
 
+type commandPIDFDObservationTestHookKey struct{}
+
+// Failed event observation is not a command exit or a request to stop work.
+// Retain the wrapper and its private settlement pipe while retrying, including
+// throughout SIGTERM's grace period. A caller without a deadline gets a bounded
+// recovery window for repeated failures instead of an unbounded error loop.
 func waitPIDFDOrLeaderExit(ctx context.Context, pidfd int, process *os.Process) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	observe := observePIDFDOrLeaderExit
+	if hook, ok := ctx.Value(commandPIDFDObservationTestHookKey{}).(func(context.Context, int, *os.Process) error); ok && hook != nil {
+		observe = hook
+	}
+	var observationErr error
+	var retryDeadline time.Time
+	interrupted := func() error {
+		if observationErr != nil {
+			return errors.Join(ctx.Err(), fmt.Errorf("subreaper observation failed: %w", observationErr))
+		}
+		return ctx.Err()
+	}
+	for {
+		if ctx.Err() != nil {
+			return interrupted()
+		}
+		err := observe(ctx, pidfd, process)
+		if err == nil {
+			settlementBudget, _ := ctx.Value(commandSettlementBudgetContextKey{}).(bool)
+			if settlementBudget || ctx.Err() == nil {
+				return nil
+			}
+			return ctx.Err()
+		}
+		observationErr = err
+		if err == ctx.Err() {
+			// A working event watch replaced any earlier observation failure.
+			observationErr = nil
+		}
+		if ctx.Err() != nil {
+			return interrupted()
+		}
+		if _, bounded := ctx.Deadline(); !bounded {
+			if retryDeadline.IsZero() {
+				retryDeadline = time.Now().Add(effectiveCommandSettlementRecoveryTimeoutCtx(ctx))
+			} else if !time.Now().Before(retryDeadline) {
+				return fmt.Errorf("subreaper observation recovery exhausted: %w", observationErr)
+			}
+		}
+		retry := time.NewTimer(effectiveCommandGroupPollIntervalCtx(ctx))
+		select {
+		case <-ctx.Done():
+			retry.Stop()
+			return interrupted()
+		case <-retry.C:
+		}
+	}
+}
+
+func observePIDFDOrLeaderExit(ctx context.Context, pidfd int, process *os.Process) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -990,10 +1049,36 @@ func waitPIDFDOrLeaderExit(ctx context.Context, pidfd int, process *os.Process) 
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		for _, descriptor := range pfds {
+			if descriptor.Revents&unix.POLLNVAL != 0 {
+				return fmt.Errorf("poll subreaper descriptor %d: %w", descriptor.Fd, syscall.EBADF)
+			}
+			if descriptor.Revents&unix.POLLERR != 0 {
+				return fmt.Errorf("poll subreaper descriptor %d: %w", descriptor.Fd, syscall.EIO)
+			}
+		}
+		if pfds[0].Revents&unix.POLLHUP != 0 {
+			return fmt.Errorf("subreaper pidfd no longer waitable: %w", syscall.ECHILD)
+		}
+		if pfds[1].Revents&unix.POLLHUP != 0 {
+			return fmt.Errorf("subreaper cancellation descriptor closed: %w", syscall.EPIPE)
+		}
 		if pfds[0].Revents&unix.POLLIN != 0 {
 			return nil
 		}
 	}
+}
+
+func reconcileSubreaperSettlement(ctx context.Context, pidfd int, process *os.Process, observationErr error) error {
+	if observationErr == nil || observationErr == context.DeadlineExceeded {
+		return observationErr
+	}
+	recovery, cancel := withCommandSettlementBudget(ctx, effectiveCommandSettlementRecoveryTimeoutCtx(ctx))
+	defer cancel()
+	if err := waitPIDFDOrLeaderExit(recovery, pidfd, process); err != nil {
+		return errors.Join(observationErr, fmt.Errorf("subreaper settlement recovery exhausted: %w", err))
+	}
+	return nil
 }
 
 func waitCommandWithSubreaperPIDFD(ctx context.Context, cmd *exec.Cmd, handle *linuxContainmentHandle) (result commandCleanupResult) {
@@ -1034,6 +1119,7 @@ func waitCommandWithSubreaperPIDFD(ctx context.Context, cmd *exec.Cmd, handle *l
 
 	leaderExitedBeforeSignal = leaderExitedBeforeSignal || leaderExitedFast(handle.pidfd, cmd.Process.Pid)
 	result = commandCleanupResult{
+		Err:                      waitErr,
 		Cancelled:                true,
 		SignalSent:               "SIGTERM",
 		leaderExitedBeforeSignal: leaderExitedBeforeSignal,
@@ -1060,7 +1146,7 @@ func waitCommandWithSubreaperPIDFD(ctx context.Context, cmd *exec.Cmd, handle *l
 	graceCtx, graceCancel := context.WithTimeout(context.WithoutCancel(ctx), effectiveCommandCancelGracePeriodCtx(ctx))
 	graceErr := waitPIDFDOrLeaderExit(graceCtx, handle.pidfd, cmd.Process)
 	graceCancel()
-	if graceErr != nil && !errors.Is(graceErr, context.DeadlineExceeded) {
+	if graceErr != nil && graceErr != context.DeadlineExceeded {
 		result.Err = errors.Join(result.Err, fmt.Errorf("observe subreaper during SIGTERM grace period: %w", graceErr))
 	}
 
@@ -1090,9 +1176,12 @@ func waitCommandWithSubreaperPIDFD(ctx context.Context, cmd *exec.Cmd, handle *l
 		}
 	}
 
-	settleCtx, settleCancel := context.WithTimeout(context.WithoutCancel(ctx), effectiveCommandPipeDrainTimeoutCtx(ctx))
+	settleCtx, settleCancel := withCommandSettlementBudget(ctx, effectiveCommandPipeDrainTimeoutCtx(ctx))
 	quietErr := waitPIDFDOrLeaderExit(settleCtx, handle.pidfd, cmd.Process)
 	settleCancel()
+	if killErr == nil {
+		quietErr = reconcileSubreaperSettlement(ctx, handle.pidfd, cmd.Process, quietErr)
+	}
 
 	if killErr != nil {
 		result.Err = errors.Join(result.Err, fmt.Errorf("kill subreaper command group: %w", killErr))
