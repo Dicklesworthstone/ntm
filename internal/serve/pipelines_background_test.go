@@ -235,7 +235,10 @@ func registerAPIDetachedCleanup(t *testing.T, root, runID string) {
 			return
 		}
 
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		// Allow enough headroom for a detached worker's SIGTERM grace period plus
+		// final progress/owner fsyncs under Linux disk I/O contention before
+		// TempDir runs RemoveAll.
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 
 		var (
