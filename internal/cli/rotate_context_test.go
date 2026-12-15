@@ -294,7 +294,7 @@ func TestRotateContextRecoverLegacyFailedRecord(t *testing.T) {
 	}
 	spawner := &fakeContextPaneSpawner{panes: []tmux.Pane{{ID: "%1", PID: 123, Index: 1, Title: agentID, Type: tmux.AgentCodex}}}
 	rotator := ctxmon.NewRotator(ctxmon.RotatorConfig{Spawner: spawner})
-	if err := rotator.LoadPendingFromStore(); err != nil || rotator.HasPendingRotation(agentID) {
+	if err := rotator.LoadPendingFromStore(); err != nil || rotator.GetPendingRotation(agentID) != nil {
 		t.Fatalf("resolved legacy entry still occupies its worker: %v", err)
 	}
 	fresh := rotator.EnqueuePendingRotation("demo", agentID, "%1", 92, nil, filepath.Join(root, "project"))

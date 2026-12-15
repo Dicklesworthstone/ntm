@@ -334,7 +334,7 @@ func TestRotationCheckerContinuesAfterExternalLegacyAbort(t *testing.T) {
 	if len(decisions) != 1 || decisions[0].Action != "skipped" || decisions[0].SkipReason != "unsubmitted_input" {
 		t.Fatalf("recovered request still blocked the next safety check: %+v", decisions)
 	}
-	if env.rc.rotator.HasPendingRotation(failed.AgentID) || len(env.confirmed) != 0 {
+	if env.rc.rotator.GetPendingRotation(failed.AgentID) != nil || len(env.confirmed) != 0 {
 		t.Fatalf("stale cache survived recovery or bypassed the draft gate: confirmations=%v", env.confirmed)
 	}
 	replayed, release, err := store.BeginResolution(t.Context(), failed.AgentID, failed.ExecutionID,
@@ -520,7 +520,7 @@ func TestRotationCheckerDefersUntilAssignmentDelivery(t *testing.T) {
 		if len(decisions) != 1 || decisions[0].Action != "skipped" || decisions[0].SkipReason != reason || len(env.confirmed) != 0 {
 			t.Fatalf("wanted %s before enqueue, got decisions=%+v confirmed=%v", reason, decisions, env.confirmed)
 		}
-		if got, err := pending.Get(pane.Title); err != nil || got != nil || env.rc.rotator.HasPendingRotation(pane.Title) {
+		if got, err := pending.Get(pane.Title); err != nil || got != nil || env.rc.rotator.GetPendingRotation(pane.Title) != nil {
 			t.Fatalf("deferred rotation left pending state: %+v, %v", got, err)
 		}
 	}
@@ -727,7 +727,7 @@ func TestRotationChecker_DecisionTable(t *testing.T) {
 				if stored.PaneID != "%7" || stored.SessionName != "rotsess" {
 					t.Errorf("stored pending = %+v", stored)
 				}
-				if !env.rc.rotator.HasPendingRotation("rotsess__cc_1") {
+				if env.rc.rotator.GetPendingRotation("rotsess__cc_1") == nil {
 					t.Error("rotator lost in-memory pending rotation")
 				}
 			} else if stored != nil {
@@ -1150,7 +1150,7 @@ func TestRotationCheckerClaudeSessionBinding(t *testing.T) {
 						t.Fatalf("rotation used another session's evidence: %+v, want %s", d, workerPath)
 					}
 					if tc.wantAction == "skipped" {
-						if decisions[0].SkipReason != "context_usage_changed" || stored != nil || len(env.confirmed) != 0 || env.rc.rotator.HasPendingRotation(pane.Title) {
+						if decisions[0].SkipReason != "context_usage_changed" || stored != nil || len(env.confirmed) != 0 || env.rc.rotator.GetPendingRotation(pane.Title) != nil {
 							t.Fatalf("changed session authorized rotation: decisions=%+v confirmed=%v pending=%+v", decisions, env.confirmed, stored)
 						}
 						return

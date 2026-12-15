@@ -84,6 +84,11 @@ func TestRotator_GetPendingRotation_Missing(t *testing.T) {
 	}
 }
 
+// HasPendingRotation returns true if there is a pending rotation for the agent.
+func (r *Rotator) HasPendingRotation(agentID string) bool {
+	return r.GetPendingRotation(agentID) != nil
+}
+
 func TestRotator_HasPendingRotation(t *testing.T) {
 	t.Parallel()
 	r := NewRotator(RotatorConfig{})

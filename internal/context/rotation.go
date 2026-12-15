@@ -3457,11 +3457,6 @@ func (r *Rotator) ReconcilePendingRotation(agentID string, expected, stored *Pen
 	return true
 }
 
-// HasPendingRotation returns true if there is a pending rotation for the agent.
-func (r *Rotator) HasPendingRotation(agentID string) bool {
-	return r.GetPendingRotation(agentID) != nil
-}
-
 // EnqueuePendingRotation registers a pending rotation for an agent through the
 // same machinery CheckAndRotate uses when RequireConfirm is set: the rotation
 // is tracked in-memory (so ConfirmRotation can execute it) and persisted to
