@@ -24,6 +24,7 @@ func newRespawnCmd() *cobra.Command {
 	var dryRun bool
 	var refreshLaunch bool
 	var environmentFile string
+	var replacementWorkingDir string
 
 	cmd := &cobra.Command{
 		Use:     "respawn <session>",
@@ -51,6 +52,11 @@ from the current agent template. This drops old command-only arguments and
 keeps the recorded model, effort, persona and launch bindings. Preview with
 --dry-run to see whether the command would change. Neither command is printed.
 
+Use --restart-working-dir with one --panes selector when the configured
+launcher intentionally creates or enters a new working directory on restart.
+Pre-respawn and pre-launch checks still require the original directory; after
+relaunch, identity verification checks against the declared destination.
+
 Examples:
   ntm respawn myproject              # Restart all agent panes (prompts for confirmation)
   ntm respawn myproject --force      # No confirmation
@@ -59,10 +65,14 @@ Examples:
   ntm respawn myproject --all        # Include user pane (index 0)
   ntm respawn myproject --dry-run    # Check recovery and preview affected panes
   ntm respawn myproject --panes=%7 --refresh-launch --dry-run
+  ntm respawn myproject --panes=%7 --restart-working-dir=/path/to/next-run --dry-run
   ntm respawn myproject --panes=%7 --restart-env-file=/private/recovery.json --dry-run`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runRespawn(cmd.Context(), args[0], force, panes, agentType, all, dryRun, refreshLaunch, environmentFile)
+			if cmd.Flags().Changed("restart-working-dir") && replacementWorkingDir == "" {
+				return fmt.Errorf("--restart-working-dir cannot be empty")
+			}
+			return runRespawn(cmd.Context(), args[0], force, panes, agentType, all, dryRun, refreshLaunch, environmentFile, replacementWorkingDir)
 		},
 	}
 
@@ -73,11 +83,12 @@ Examples:
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "validate recovery and preview which panes would be restarted")
 	cmd.Flags().BoolVar(&refreshLaunch, "refresh-launch", false, "replace one selected pane's saved command from its current agent template")
 	cmd.Flags().StringVar(&environmentFile, "restart-env-file", "", "private JSON file supplying omitted launch environment for one explicitly selected agent pane")
+	cmd.Flags().StringVar(&replacementWorkingDir, "restart-working-dir", "", "expected absolute working directory of the replacement process after relaunch for one explicitly selected agent pane")
 
 	return cmd
 }
 
-func runRespawn(ctx context.Context, session string, force bool, panesFlag string, agentType string, all bool, dryRun bool, refreshLaunch bool, environmentFile string) error {
+func runRespawn(ctx context.Context, session string, force bool, panesFlag string, agentType string, all bool, dryRun bool, refreshLaunch bool, environmentFile string, replacementWorkingDir string) error {
 	if ctx == nil {
 		return fmt.Errorf("respawn context is required")
 	}
@@ -127,16 +138,17 @@ func runRespawn(ctx context.Context, session string, force bool, panesFlag strin
 	// previewing or requesting confirmation. In particular, omitted environment
 	// must never make a dry-run promise a restart that execution would refuse.
 	opts := robot.RestartPaneOptions{
-		Session:       session,
-		Panes:         paneFilter,
-		Type:          agentType,
-		All:           all,
-		DryRun:        true,
-		RefreshLaunch: refreshLaunch,
-		Environment:   environment,
-		Config:        cfg,
-		ConfigPath:    selectedConfigPath(),
-		RequireConfig: selectedConfigIsExplicit(),
+		Session:               session,
+		Panes:                 paneFilter,
+		Type:                  agentType,
+		All:                   all,
+		DryRun:                true,
+		RefreshLaunch:         refreshLaunch,
+		ReplacementWorkingDir: replacementWorkingDir,
+		Environment:           environment,
+		Config:                cfg,
+		ConfigPath:            selectedConfigPath(),
+		RequireConfig:         selectedConfigIsExplicit(),
 	}
 	preflight, err := robot.GetRestartPaneContext(ctx, opts)
 	if err != nil {

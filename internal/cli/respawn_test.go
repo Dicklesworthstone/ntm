@@ -96,6 +96,14 @@ func TestRestartEnvironmentFlagsAvailableOnBothSurfaces(t *testing.T) {
 			t.Fatalf("%s recovery input flag missing or does not describe private file input", name)
 		}
 	}
+	for name, flag := range map[string]*pflag.Flag{
+		"respawn": newRespawnCmd().Flags().Lookup("restart-working-dir"),
+		"robot":   liveRootFlag("restart-working-dir"),
+	} {
+		if flag == nil || flag.Value.Type() != "string" || !strings.Contains(strings.ToLower(flag.Usage), "working directory") {
+			t.Fatalf("%s replacement working directory flag missing or unclear", name)
+		}
+	}
 }
 
 func TestReadRestartEnvironmentPrivateSnapshot(t *testing.T) {
@@ -148,6 +156,60 @@ func TestRestartEnvironmentRejectsOtherRobotSurface(t *testing.T) {
 	}
 	if response.Success || response.ErrorCode != robot.ErrCodeInvalidFlag || !strings.Contains(response.Error, "--restart-env-file is only supported") {
 		t.Fatalf("unused recovery input was not rejected: %s", output)
+	}
+}
+
+func TestRestartWorkingDirRejectsOtherRobotSurfaceAndEmptyFlag(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		argv    []string
+		wantErr string
+	}{
+		{
+			name:    "other-robot-surface",
+			argv:    []string{"--robot-version", "--restart-working-dir=/tmp/next-run"},
+			wantErr: "--restart-working-dir is only supported",
+		},
+		{
+			name:    "empty-value",
+			argv:    []string{"--robot-restart-pane=recovery", "--panes=%7", "--restart-working-dir="},
+			wantErr: "--restart-working-dir cannot be empty",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			root := t.TempDir()
+			args, err := json.Marshal(tc.argv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestRobotProcessContractHelper$")
+			cmd.Dir = root
+			cmd.Env = envWithOverrides(os.Environ(), "HOME="+root, "XDG_CONFIG_HOME="+root,
+				"NTM_CONFIG=", "NTM_NO_COLOR=1", "NTM_ROBOT_FORMAT=", "NTM_OUTPUT_FORMAT=", "TOON_DEFAULT_FORMAT=", "NTM_ROBOT_VERBOSITY=",
+				"NTM_ROBOT_CONTRACT_ARGS="+string(args))
+			output, err := cmd.CombinedOutput()
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+				t.Fatalf("exit=%v output=%s", err, output)
+			}
+			var response robot.RobotResponse
+			if err := json.Unmarshal(output, &response); err != nil {
+				t.Fatalf("invalid robot error: %v; output=%s", err, output)
+			}
+			if response.Success || response.ErrorCode != robot.ErrCodeInvalidFlag || !strings.Contains(response.Error, tc.wantErr) {
+				t.Fatalf("unexpected response: %s", output)
+			}
+		})
+	}
+	cmd := newRespawnCmd()
+	cmd.SilenceErrors = true
+	cmd.SilenceUsage = true
+	cmd.SetContext(t.Context())
+	cmd.SetArgs([]string{"recovery", "--panes=%7", "--restart-working-dir=", "--dry-run"})
+	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "--restart-working-dir cannot be empty") {
+		t.Fatalf("empty respawn --restart-working-dir error=%v, want empty refusal", err)
 	}
 }
 
@@ -229,7 +291,7 @@ func TestRestartEnvironmentCLIRecoveryPreflight(t *testing.T) {
 	}
 	const secret = "ntm-cli-recovery-secret-marker"
 	for _, surface := range []string{"human", "robot"} {
-		for _, mode := range []string{"ordinary-dry", "missing-dry", "missing-real", "partial-dry", "complete-dry", "complete-real", "refresh-dry", "refresh-real"} {
+		for _, mode := range []string{"ordinary-dry", "missing-dry", "missing-real", "partial-dry", "complete-dry", "complete-real", "refresh-dry", "refresh-real", "working-dir-dry", "working-dir-real", "working-dir-relative-dry"} {
 			surface, mode := surface, mode
 			t.Run(surface+"/"+mode, func(t *testing.T) {
 				t.Parallel()
@@ -273,7 +335,8 @@ esac
 				}
 				spec := tmux.AgentLaunchSpec{Version: tmux.AgentLaunchSpecVersion, AgentType: tmux.AgentCodex, Command: "codex --model saved/model", Model: "saved/model"}
 				refresh := strings.HasPrefix(mode, "refresh-")
-				if mode != "ordinary-dry" && !refresh {
+				workingDirMode := strings.HasPrefix(mode, "working-dir-")
+				if mode != "ordinary-dry" && !refresh && !workingDirMode {
 					spec.OmittedEnv = []string{"AGENT_MAIL_AGENT", "BEADS_DIR", "BV_ROBOT_NOT_READY_LABELS", "PATH", "ZAI_SEAT_ROLE"}
 				}
 				record, err := json.Marshal(map[string]any{"pane_id": "%7", "spec": spec})
@@ -304,6 +367,13 @@ esac
 				}
 				if strings.HasSuffix(mode, "-dry") {
 					args = append(args, "--dry-run")
+				}
+				if workingDirMode {
+					if mode == "working-dir-relative-dry" {
+						args = append(args, "--restart-working-dir=relative/dest")
+					} else {
+						args = append(args, "--restart-working-dir="+filepath.Join(root, "declared-next-run"))
+					}
 				}
 				if strings.HasPrefix(mode, "complete-") || mode == "partial-dry" {
 					environment := map[string]string{"AGENT_MAIL_AGENT": "BlueLake", "BEADS_DIR": filepath.Join(root, ".beads"), "BV_ROBOT_NOT_READY_LABELS": "not-ready", "PATH": "/usr/bin:/bin", "ZAI_SEAT_ROLE": secret}
@@ -338,23 +408,23 @@ esac
 				var stdout, stderr bytes.Buffer
 				cmd.Stdout, cmd.Stderr = &stdout, &stderr
 				runErr := cmd.Run()
-				wantSuccess := mode == "ordinary-dry" || mode == "complete-dry" || mode == "refresh-dry"
+				wantSuccess := mode == "ordinary-dry" || mode == "complete-dry" || mode == "refresh-dry" || mode == "working-dir-dry"
 				if (runErr == nil) != wantSuccess {
 					t.Fatalf("success=%t want=%t error=%v stdout=%s stderr=%s", runErr == nil, wantSuccess, runErr, stdout.String(), stderr.String())
 				}
 				calls, err := os.ReadFile(filepath.Join(root, "calls"))
-				if err != nil {
+				if err != nil && mode != "working-dir-relative-dry" {
 					t.Fatal(err)
 				}
 				mutated := strings.Contains(string(calls), "respawn-pane")
-				if mutated != (mode == "complete-real" || mode == "refresh-real") {
+				if mutated != (mode == "complete-real" || mode == "refresh-real" || mode == "working-dir-real") {
 					t.Fatalf("mutation=%t mode=%s calls=%s", mutated, mode, calls)
 				}
 				combined := stdout.String() + stderr.String() + string(calls)
 				if strings.Contains(combined, secret) {
 					t.Fatal("recovery value leaked to output or tmux argv")
 				}
-				if mode == "complete-real" || mode == "refresh-real" {
+				if mode == "complete-real" || mode == "refresh-real" || mode == "working-dir-real" {
 					if _, err := os.Stat(filepath.Join(root, "mutation-boundary")); err != nil {
 						t.Fatal("valid recovery request did not reach intended mutation boundary")
 					}
@@ -678,7 +748,7 @@ func TestRespawnRequiresSession(t *testing.T) {
 	testutil.RequireTmuxThrottled(t)
 
 	// Test respawning a non-existent session should fail
-	err := runRespawn(t.Context(), "nonexistent-session-12345", true, "", "", false, false, false, "")
+	err := runRespawn(t.Context(), "nonexistent-session-12345", true, "", "", false, false, false, "", "")
 	if err == nil {
 		t.Error("expected error for non-existent session")
 	}
@@ -739,7 +809,7 @@ func TestRespawnDryRun(t *testing.T) {
 	time.Sleep(500 * time.Millisecond)
 
 	// Test dry-run mode (should not error and not actually restart)
-	err = runRespawn(t.Context(), sessionName, true, "", "", false, true, false, "")
+	err = runRespawn(t.Context(), sessionName, true, "", "", false, true, false, "", "")
 	if err != nil {
 		t.Errorf("dry-run respawn failed: %v", err)
 	}
@@ -801,7 +871,7 @@ func TestRespawnWithPaneFilter(t *testing.T) {
 	time.Sleep(500 * time.Millisecond)
 
 	// Test respawning specific pane with force flag
-	err = runRespawn(t.Context(), sessionName, true, "1", "", false, false, false, "")
+	err = runRespawn(t.Context(), sessionName, true, "1", "", false, false, false, "", "")
 	if err != nil {
 		t.Errorf("respawn with pane filter failed: %v", err)
 	}
@@ -819,7 +889,7 @@ func TestRespawnRejectsMalformedPaneSelector(t *testing.T) {
 	defer func() { _ = tmux.DefaultClient.KillSession(sessionName) }()
 
 	for _, panes := range []string{"0,0.x", "all", "0,"} {
-		err := runRespawn(t.Context(), sessionName, true, panes, "", false, true, false, "")
+		err := runRespawn(t.Context(), sessionName, true, panes, "", false, true, false, "", "")
 		if err == nil || !strings.Contains(err.Error(), "invalid pane selector") {
 			t.Fatalf("runRespawn(--panes=%q) error = %v, want an invalid pane selector error", panes, err)
 		}

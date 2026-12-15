@@ -678,7 +678,7 @@ func prepareLifecycleRelaunch(ctx context.Context, session string, panes []tmux.
 	if err != nil {
 		return restartLaunchPlan{}, fmt.Errorf("load relaunch configuration: %w", err)
 	}
-	plan, err := prepareRestartLaunchPlan(ctx, session, panes, multiWindow, cfg, restartLaunchOverride{}, restartPaneDeps(nil), nil)
+	plan, err := prepareRestartLaunchPlan(ctx, session, panes, multiWindow, cfg, restartLaunchOverride{}, restartPaneDeps(nil), nil, "")
 	if err != nil {
 		return restartLaunchPlan{}, err
 	}

@@ -2892,7 +2892,7 @@ PI_CUSTOM_FLAG = "secret-token-value"
 			return command, resilience.LaunchAffinityUnknown, nil
 		},
 	}
-	if _, err := prepareRestartLaunchPlan(t.Context(), "sess", []tmux.Pane{legacyPiPane}, false, cfg, restartLaunchOverride{}, deps, nil); err == nil || !strings.Contains(err.Error(), "PI_CUSTOM_FLAG") {
+	if _, err := prepareRestartLaunchPlan(t.Context(), "sess", []tmux.Pane{legacyPiPane}, false, cfg, restartLaunchOverride{}, deps, nil, ""); err == nil || !strings.Contains(err.Error(), "PI_CUSTOM_FLAG") {
 		t.Fatalf("prepareRestartLaunchPlan(legacy pi with plugin env) err = %v, want ValidateReplay refusal citing PI_CUSTOM_FLAG", err)
 	}
 

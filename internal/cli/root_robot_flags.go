@@ -555,6 +555,7 @@ var (
 	robotRestartPaneArgs        string // raw args appended to the relaunch command (ntm-yusj)
 	robotRestartEnvironmentFile string // private file supplying explicit omitted launch environment
 	robotRestartRefreshLaunch   bool   // render the current template in place of one saved command
+	robotRestartWorkingDir      string // declared expected working directory of replacement after relaunch (#442)
 
 	// Robot-probe flags for active pane responsiveness testing (bd-1cu1f)
 	robotProbe           string // session name to probe
@@ -999,8 +1000,9 @@ func registerRobotFlags() {
 	rootCmd.Flags().StringVar(&robotInterruptTimeout, "interrupt-timeout", "10s", "Max wait for ready state after interrupt (e.g., 10s, 5000ms). Ignored with --no-wait")
 
 	// Robot-restart-pane flag
-	rootCmd.Flags().StringVar(&robotRestartPane, "robot-restart-pane", "", "Restart pane processes with tmux respawn-pane -k. Required: SESSION. Optional: --panes, --type, --all, --dry-run, --restart-bead, --restart-prompt, --restart-model, --restart-agent-args, --restart-env-file, --restart-refresh-launch. Example: ntm --robot-restart-pane=proj --type=claude")
+	rootCmd.Flags().StringVar(&robotRestartPane, "robot-restart-pane", "", "Restart pane processes with tmux respawn-pane -k. Required: SESSION. Optional: --panes, --type, --all, --dry-run, --restart-bead, --restart-prompt, --restart-model, --restart-agent-args, --restart-env-file, --restart-refresh-launch, --restart-working-dir. Example: ntm --robot-restart-pane=proj --type=claude")
 	rootCmd.Flags().BoolVar(&robotRestartRefreshLaunch, "restart-refresh-launch", false, "Replace one selected pane's saved command from its current agent template. Use with --robot-restart-pane and --panes. Preview with --dry-run")
+	rootCmd.Flags().StringVar(&robotRestartWorkingDir, "restart-working-dir", "", "Expected absolute working directory of the replacement process after relaunch for one explicitly selected agent pane whose launcher changes directories. Use with --robot-restart-pane and --panes")
 	rootCmd.Flags().StringVar(&robotRestartPaneBead, "restart-bead", "", "Assign bead to agent after restart. Fetches info via br show --json, sends prompt. Use with --robot-restart-pane. Example: --restart-bead=bd-abc12")
 	rootCmd.Flags().StringVar(&robotRestartPanePrompt, "restart-prompt", "", "Custom prompt to send after restart. Overrides --restart-bead template. Use with --robot-restart-pane")
 	rootCmd.Flags().StringVar(&robotRestartPaneModel, "restart-model", "", "Relaunch with a model override using the spawn variant grammar (model or model@effort). Use with --robot-restart-pane. Example: --restart-model=gpt-5.6-terra@high")

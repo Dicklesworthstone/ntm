@@ -171,6 +171,12 @@ type RestartPaneOptions struct {
 	// RefreshLaunch replaces the saved command from the current template
 	// for one explicitly selected pane. Ordinary restarts replay it verbatim.
 	RefreshLaunch bool
+	// ReplacementWorkingDir optionally declares the exact absolute working
+	// directory the replacement agent is expected to occupy after relaunch,
+	// for one explicitly selected agent pane whose launcher intentionally
+	// creates or switches into a new directory (#442). Pre-respawn and
+	// pre-launch checks still require the original observed directory.
+	ReplacementWorkingDir string
 	// Environment explicitly supplies the saved launch's omitted environment
 	// for one selected agent pane. Values are runtime-only: never serialize
 	// them, put them in a launch command, or infer them from ambient state.
@@ -542,6 +548,24 @@ func GetRestartPaneContext(ctx context.Context, opts RestartPaneOptions) (*Resta
 		output.RobotResponse = NewErrorResponse(errors.New("launch refresh requires one explicit agent pane and cannot be combined with --all or native recovery"), ErrCodeInvalidFlag, "Select the saved launch to replace with --panes=%N")
 		return output, nil
 	}
+	if opts.ReplacementWorkingDir != "" {
+		if len(opts.Panes) != 1 || opts.All || opts.Recovery != nil {
+			output.RobotResponse = NewErrorResponse(
+				errors.New("replacement working directory requires one explicit agent pane and cannot be combined with --all or native recovery"),
+				ErrCodeInvalidFlag,
+				"Select the pane whose launcher changes working directory with --panes=%N",
+			)
+			return output, nil
+		}
+		if _, err := validateRestartReplacementWorkingDir(opts.ReplacementWorkingDir); err != nil {
+			output.RobotResponse = NewErrorResponse(
+				err,
+				ErrCodeInvalidFlag,
+				"Supply an absolute destination directory without control characters or relative segments via --restart-working-dir",
+			)
+			return output, nil
+		}
+	}
 	if opts.Environment != nil {
 		if len(opts.Panes) != 1 || opts.All || opts.Recovery != nil {
 			output.RobotResponse = NewErrorResponse(
@@ -612,7 +636,7 @@ func GetRestartPaneContext(ctx context.Context, opts RestartPaneOptions) (*Resta
 			return output, nil
 		}
 	}
-	if (opts.Environment != nil || opts.RefreshLaunch) && (len(targetPanes) != 1 || !restartTargetIsAgent(restartPaneAgentType(targetPanes[0]))) {
+	if (opts.Environment != nil || opts.RefreshLaunch || opts.ReplacementWorkingDir != "") && (len(targetPanes) != 1 || !restartTargetIsAgent(restartPaneAgentType(targetPanes[0]))) {
 		output.RobotResponse = NewErrorResponse(
 			errors.New("restart recovery must resolve to exactly one agent pane"),
 			ErrCodeInvalidFlag,
@@ -742,7 +766,7 @@ func GetRestartPaneContext(ctx context.Context, opts RestartPaneOptions) (*Resta
 			return output, nil
 		}
 	}
-	launchPlan, err := prepareRestartLaunchPlan(ctx, opts.Session, targetPanes, multiWindow, restartCfg, launchOverride, deps, opts.Environment)
+	launchPlan, err := prepareRestartLaunchPlan(ctx, opts.Session, targetPanes, multiWindow, restartCfg, launchOverride, deps, opts.Environment, opts.ReplacementWorkingDir)
 	defer launchPlan.close()
 	if err == nil && opts.Preflight != nil {
 		err = opts.Preflight.compare(launchPlan.Preflight)

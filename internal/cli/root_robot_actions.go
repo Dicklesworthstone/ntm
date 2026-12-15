@@ -749,6 +749,10 @@ func dispatchRobotActionsAndParity(cmd *cobra.Command, robotDryRunEffective bool
 		return true
 	}
 	if robotRestartPane != "" {
+		if cmd.Flags().Changed("restart-working-dir") && robotRestartWorkingDir == "" {
+			failRobotCommand(errors.New("--restart-working-dir cannot be empty"), robot.ErrCodeInvalidFlag, "Supply an absolute destination directory path", "robot-restart-pane")
+			return true
+		}
 		environment, err := readRestartEnvironment(robotRestartEnvironmentFile)
 		if err != nil {
 			failRobotCommand(err, robot.ErrCodeInvalidFlag, "Use --restart-env-file with a private JSON object of required environment names and string values", "robot-restart-pane")
@@ -780,21 +784,22 @@ func dispatchRobotActionsAndParity(cmd *cobra.Command, robotDryRunEffective bool
 			}
 		}
 		opts := robot.RestartPaneOptions{
-			Session:       session,
-			Panes:         paneFilter,
-			Type:          robotSendType,
-			All:           robotSendAll,
-			DryRun:        robotDryRunEffective,
-			Bead:          robotRestartPaneBead,
-			Prompt:        robotRestartPanePrompt,
-			Model:         robotRestartPaneModel,
-			AgentArgs:     robotRestartPaneArgs,
-			RefreshLaunch: robotRestartRefreshLaunch,
-			Environment:   environment,
-			Config:        cfg,
-			ProjectDir:    projectDir,
-			ConfigPath:    selectedConfigPath(),
-			RequireConfig: selectedConfigIsExplicit(),
+			Session:               session,
+			Panes:                 paneFilter,
+			Type:                  robotSendType,
+			All:                   robotSendAll,
+			DryRun:                robotDryRunEffective,
+			Bead:                  robotRestartPaneBead,
+			Prompt:                robotRestartPanePrompt,
+			Model:                 robotRestartPaneModel,
+			AgentArgs:             robotRestartPaneArgs,
+			RefreshLaunch:         robotRestartRefreshLaunch,
+			ReplacementWorkingDir: robotRestartWorkingDir,
+			Environment:           environment,
+			Config:                cfg,
+			ProjectDir:            projectDir,
+			ConfigPath:            selectedConfigPath(),
+			RequireConfig:         selectedConfigIsExplicit(),
 		}
 		if err := robot.PrintRestartPaneContext(cmd.Context(), opts); err != nil {
 			recordRobotProcessExit(err)

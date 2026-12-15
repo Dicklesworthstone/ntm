@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"unicode"
 
 	agentpkg "github.com/Dicklesworthstone/ntm/internal/agent"
 	"github.com/Dicklesworthstone/ntm/internal/config"
@@ -41,10 +42,11 @@ type RestartPanePreflight struct {
 }
 
 type restartPaneSnapshot struct {
-	pane          tmux.Pane
-	launchSpec    *tmux.AgentLaunchSpec
-	refreshedSpec *tmux.AgentLaunchSpec
-	workingDir    string
+	pane                  tmux.Pane
+	launchSpec            *tmux.AgentLaunchSpec
+	refreshedSpec         *tmux.AgentLaunchSpec
+	workingDir            string
+	replacementWorkingDir string
 }
 
 func (*RestartPanePreflight) String() string   { return "RestartPanePreflight{redacted}" }
@@ -126,6 +128,9 @@ func (preflight *RestartPanePreflight) compare(current *RestartPanePreflight) er
 		if expected.workingDir != observed.workingDir {
 			return fmt.Errorf("restart pane %s working directory changed since preflight", expected.pane.ID)
 		}
+		if expected.replacementWorkingDir != observed.replacementWorkingDir {
+			return fmt.Errorf("restart pane %s replacement working directory changed since preflight", expected.pane.ID)
+		}
 	}
 	return nil
 }
@@ -139,7 +144,7 @@ func (preflight *RestartPanePreflight) observe(ctx context.Context, deps Restart
 		return err
 	}
 	for _, expected := range preflight.targets {
-		if err := expected.observeLaunch(ctx, deps); err != nil {
+		if err := expected.observeLaunch(ctx, deps, false); err != nil {
 			return err
 		}
 	}
@@ -209,12 +214,12 @@ func (preflight *RestartPanePreflight) observeReplacementPanes(ctx context.Conte
 		if requireShell && !current.RunsBareShell() {
 			return fmt.Errorf("restart pane %s is no longer at the replacement shell; launch was withheld", paneID)
 		}
-		return expected.observeLaunch(ctx, deps)
+		return expected.observeLaunch(ctx, deps, !requireShell)
 	}
 	return fmt.Errorf("restart pane %s replacement is no longer present in the selected session", paneID)
 }
 
-func (expected restartPaneSnapshot) observeLaunch(ctx context.Context, deps RestartPaneDependencies) error {
+func (expected restartPaneSnapshot) observeLaunch(ctx context.Context, deps RestartPaneDependencies, postLaunch bool) error {
 	if !restartTargetIsAgent(restartPaneAgentType(expected.pane)) {
 		return nil
 	}
@@ -224,6 +229,16 @@ func (expected restartPaneSnapshot) observeLaunch(ctx context.Context, deps Rest
 	}
 	if !reflect.DeepEqual(expected.launchSpec, spec) {
 		return fmt.Errorf("restart pane %s launch specification changed since preflight", expected.pane.ID)
+	}
+	if postLaunch && expected.replacementWorkingDir != "" {
+		dir, err := deps.PaneWorkingDir(ctx, expected.pane.ID)
+		if err != nil {
+			return fmt.Errorf("recheck restart pane %s working directory: %w", expected.pane.ID, err)
+		}
+		if !restartReplacementWorkingDirMatches(dir, expected.replacementWorkingDir) {
+			return fmt.Errorf("restart pane %s working directory does not match declared replacement working directory", expected.pane.ID)
+		}
+		return ctx.Err()
 	}
 	if expected.workingDir != "" {
 		dir, err := deps.PaneWorkingDir(ctx, expected.pane.ID)
@@ -235,6 +250,44 @@ func (expected restartPaneSnapshot) observeLaunch(ctx context.Context, deps Rest
 		}
 	}
 	return ctx.Err()
+}
+
+func validateRestartReplacementWorkingDir(dir string) (string, error) {
+	if dir == "" {
+		return "", nil
+	}
+	if !filepath.IsAbs(dir) {
+		return "", errors.New("replacement working directory must be an absolute path")
+	}
+	for _, r := range dir {
+		if unicode.IsControl(r) {
+			return "", errors.New("replacement working directory contains control characters")
+		}
+	}
+	for _, segment := range strings.Split(dir, string(filepath.Separator)) {
+		if segment == "." || segment == ".." {
+			return "", errors.New("replacement working directory must not contain relative path segments")
+		}
+	}
+	return filepath.Clean(dir), nil
+}
+
+func restartReplacementWorkingDirMatches(observed, declared string) bool {
+	if observed == declared {
+		return true
+	}
+	if observed == "" || declared == "" {
+		return false
+	}
+	observedInfo, err := os.Stat(observed)
+	if err != nil || !observedInfo.IsDir() {
+		return false
+	}
+	declaredInfo, err := os.Stat(declared)
+	if err != nil || !declaredInfo.IsDir() {
+		return false
+	}
+	return os.SameFile(observedInfo, declaredInfo)
 }
 
 func (plan *restartLaunchPlan) close() {
@@ -309,6 +362,7 @@ func prepareRestartLaunchPlan(
 	override restartLaunchOverride,
 	deps RestartPaneDependencies,
 	environment map[string]string,
+	replacementWorkingDir string,
 ) (restartLaunchPlan, error) {
 	plan := restartLaunchPlan{
 		Commands:    make(map[string]string),
@@ -318,6 +372,16 @@ func prepareRestartLaunchPlan(
 		Directories: make(map[string]string),
 		Indices:     make(map[string]int),
 		Preflight:   &RestartPanePreflight{session: session, targets: make([]restartPaneSnapshot, len(panes))},
+	}
+	var err error
+	if replacementWorkingDir != "" {
+		if len(panes) != 1 || !restartTargetIsAgent(restartPaneAgentType(panes[0])) {
+			return plan, errors.New("replacement working directory requires exactly one agent pane")
+		}
+		replacementWorkingDir, err = validateRestartReplacementWorkingDir(replacementWorkingDir)
+		if err != nil {
+			return plan, err
+		}
 	}
 	if environment != nil {
 		if len(panes) != 1 || !restartTargetIsAgent(restartPaneAgentType(panes[0])) {
@@ -365,6 +429,7 @@ func prepareRestartLaunchPlan(
 				return plan, fmt.Errorf("pane %s has no absolute working directory for saved launch replay", key)
 			}
 			plan.Preflight.targets[paneIndex].workingDir = dir
+			plan.Preflight.targets[paneIndex].replacementWorkingDir = replacementWorkingDir
 			index := pane.NTMIndex
 			if index <= 0 {
 				index = pane.Index
@@ -425,6 +490,22 @@ func prepareRestartLaunchPlan(
 		}
 		if environment != nil {
 			return plan, fmt.Errorf("pane %s has no saved launch specification to validate recovery environment against", key)
+		}
+		if replacementWorkingDir != "" {
+			dir, err := deps.PaneWorkingDir(ctx, pane.ID)
+			if err != nil {
+				return plan, fmt.Errorf("observe pane %s working directory: %w", key, err)
+			}
+			if !filepath.IsAbs(dir) {
+				return plan, fmt.Errorf("pane %s has no absolute working directory for replacement verification", key)
+			}
+			for _, r := range dir {
+				if unicode.IsControl(r) {
+					return plan, fmt.Errorf("pane %s working directory contains control characters", key)
+				}
+			}
+			plan.Preflight.targets[paneIndex].workingDir = dir
+			plan.Preflight.targets[paneIndex].replacementWorkingDir = replacementWorkingDir
 		}
 		command, err := restartAgentLaunchCommandWithOverride(cfg, resolvedType, pane.Variant, override)
 		if err != nil {

@@ -201,7 +201,7 @@ func TestRestartPanePreflightDoesNotAliasOrExposeLaunchInputs(t *testing.T) {
 		ReadLaunchSpec: func(context.Context, string) (*tmux.AgentLaunchSpec, error) { return &spec, nil },
 		PaneWorkingDir: func(context.Context, string) (string, error) { return t.TempDir(), nil },
 	})
-	plan, err := prepareRestartLaunchPlan(t.Context(), "session", []tmux.Pane{pane}, false, config.Default(), restartLaunchOverride{}, deps, map[string]string{"REQUIRED_KEY": "private-runtime-value"})
+	plan, err := prepareRestartLaunchPlan(t.Context(), "session", []tmux.Pane{pane}, false, config.Default(), restartLaunchOverride{}, deps, map[string]string{"REQUIRED_KEY": "private-runtime-value"}, "")
 	defer plan.close()
 	if err != nil {
 		t.Fatal(err)
@@ -379,7 +379,7 @@ func TestPrepareRestartLaunchPlanPreservesBoundProfile(t *testing.T) {
 	cfg.Integrations.CAAM.BinaryPath = "/opt/caam"
 
 	plan, err := prepareRestartLaunchPlan(
-		context.Background(), "session", []tmux.Pane{pane}, false, cfg, restartLaunchOverride{}, deps, nil,
+		context.Background(), "session", []tmux.Pane{pane}, false, cfg, restartLaunchOverride{}, deps, nil, "",
 	)
 	if err != nil {
 		t.Fatalf("prepareRestartLaunchPlan: %v", err)
@@ -417,7 +417,7 @@ func TestPrepareRestartLaunchPlanFallsBackToLogicalPaneIdentityAfterRecovery(t *
 	})
 
 	if _, err := prepareRestartLaunchPlan(
-		context.Background(), "session", []tmux.Pane{pane}, false, config.Default(), restartLaunchOverride{}, deps, nil,
+		context.Background(), "session", []tmux.Pane{pane}, false, config.Default(), restartLaunchOverride{}, deps, nil, "",
 	); err != nil {
 		t.Fatalf("prepareRestartLaunchPlan: %v", err)
 	}
@@ -449,7 +449,7 @@ func TestPrepareRestartLaunchPlanLegacyAffinityIsExplicit(t *testing.T) {
 	})
 
 	plan, err := prepareRestartLaunchPlan(
-		context.Background(), "session", []tmux.Pane{pane}, false, config.Default(), restartLaunchOverride{}, deps, nil,
+		context.Background(), "session", []tmux.Pane{pane}, false, config.Default(), restartLaunchOverride{}, deps, nil, "",
 	)
 	if err != nil {
 		t.Fatalf("prepareRestartLaunchPlan: %v", err)
@@ -482,7 +482,7 @@ func TestPrepareRestartLaunchPlanResolutionFailureStopsBeforeMutationBoundary(t 
 	})
 
 	_, err := prepareRestartLaunchPlan(
-		context.Background(), "session", []tmux.Pane{pane}, false, config.Default(), restartLaunchOverride{}, deps, nil,
+		context.Background(), "session", []tmux.Pane{pane}, false, config.Default(), restartLaunchOverride{}, deps, nil, "",
 	)
 	if err == nil || !strings.Contains(err.Error(), "missing-profile") {
 		t.Fatalf("error = %v, want named unresolved binding", err)
@@ -511,7 +511,7 @@ func TestPrepareRestartLaunchPlanUsesSavedCommandAfterConfigAndTitleChange(t *te
 	cfg := config.Default()
 	cfg.Agents.Codex = "codex --unrelated-current-config"
 	pane := tmux.Pane{ID: "%7", Index: 2, NTMIndex: 4, Type: tmux.AgentCodex, Title: "rewritten by agent", Variant: "wrong-title-model"}
-	plan, err := prepareRestartLaunchPlan(t.Context(), "session", []tmux.Pane{pane}, false, cfg, restartLaunchOverride{}, deps, nil)
+	plan, err := prepareRestartLaunchPlan(t.Context(), "session", []tmux.Pane{pane}, false, cfg, restartLaunchOverride{}, deps, nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -533,7 +533,7 @@ func TestPrepareRestartLaunchPlanUsesSavedCommandAfterConfigAndTitleChange(t *te
 				}
 				return &copy, nil
 			}
-			if _, err := prepareRestartLaunchPlan(t.Context(), "session", []tmux.Pane{pane}, false, cfg, restartLaunchOverride{}, brokenDeps, nil); err == nil {
+			if _, err := prepareRestartLaunchPlan(t.Context(), "session", []tmux.Pane{pane}, false, cfg, restartLaunchOverride{}, brokenDeps, nil, ""); err == nil {
 				t.Fatal("unreplayable saved launch was silently reconstructed")
 			}
 		})
@@ -556,7 +556,7 @@ func TestRestartRefreshLaunchUsesCurrentTemplateAndBindsConfirmation(t *testing.
 	cfg := config.Default()
 	cfg.Agents.Codex = "codex -m {{shellQuote .Model}} -c model_reasoning_effort={{shellQuote .ReasoningEffort}} --slot {{.SessionName}}-{{.PaneIndex}}-{{.PersonaName}} --dir {{shellQuote .ProjectDir}}"
 	prepare := func(env map[string]string) (restartLaunchPlan, error) {
-		return prepareRestartLaunchPlan(t.Context(), "session", []tmux.Pane{pane}, false, cfg, restartLaunchOverride{RefreshLaunch: true}, deps, env)
+		return prepareRestartLaunchPlan(t.Context(), "session", []tmux.Pane{pane}, false, cfg, restartLaunchOverride{RefreshLaunch: true}, deps, env, "")
 	}
 	if _, err := prepare(nil); err == nil {
 		t.Fatal("refresh lost the saved environment requirement")
@@ -1174,7 +1174,7 @@ exec "$@"
 		},
 	}
 	if exactDirectoryCase {
-		plan, err := prepareRestartLaunchPlan(t.Context(), opts.Session, panes, false, opts.Config, restartLaunchOverride{}, restartPaneDeps(opts.Deps), opts.Environment)
+		plan, err := prepareRestartLaunchPlan(t.Context(), opts.Session, panes, false, opts.Config, restartLaunchOverride{}, restartPaneDeps(opts.Deps), opts.Environment, opts.ReplacementWorkingDir)
 		defer plan.close()
 		if err != nil {
 			t.Fatal(err)
@@ -1320,5 +1320,352 @@ exec "$@"
 		}
 	} else if recorded.Command != saved.Command || recorded.Persona != saved.Persona || recorded.Model != saved.Model || recorded.ReasoningEffort != saved.ReasoningEffort {
 		t.Fatal("environment recovery changed the saved launch command or persona")
+	}
+}
+
+func TestRestartPaneDeclaredReplacementWorkingDirLifecycle(t *testing.T) {
+	root := t.TempDir()
+	originalDir := filepath.Join(root, "run-1")
+	declaredDir := filepath.Join(root, "run-2")
+	unexpectedDir := filepath.Join(root, "run-unexpected")
+	trailingSpaceDir := filepath.Join(root, "run-2 ")
+	symlinkedParent := filepath.Join(root, "symlink-parent")
+	for _, dir := range []string{originalDir, declaredDir, unexpectedDir, trailingSpaceDir} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(root, symlinkedParent); err != nil {
+		t.Fatal(err)
+	}
+	declaredViaSymlink := filepath.Join(symlinkedParent, "run-2")
+	physicalDeclared, err := filepath.EvalSymlinks(declaredDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	original := tmux.Pane{ID: "%7", PID: 111, Index: 1, NTMIndex: 1, Type: tmux.AgentClaude, Title: "session__cc_1", Command: "claude"}
+	spec := tmux.AgentLaunchSpec{Version: tmux.AgentLaunchSpecVersion, AgentType: tmux.AgentClaude, Command: "launcher"}
+
+	for _, tc := range []struct {
+		name         string
+		declared     string
+		observedPre  string
+		observedPost string
+		requireShell bool
+		checkPre     bool
+		wantOK       bool
+	}{
+		{name: "pre-respawn-original-ok", declared: declaredDir, observedPre: originalDir, checkPre: true, wantOK: true},
+		{name: "pre-respawn-rejects-declared-early", declared: declaredDir, observedPre: declaredDir, checkPre: true, wantOK: false},
+		{name: "pre-respawn-rejects-unexpected", declared: declaredDir, observedPre: unexpectedDir, checkPre: true, wantOK: false},
+		{name: "pre-launch-shell-requires-original", declared: declaredDir, observedPost: originalDir, requireShell: true, wantOK: true},
+		{name: "pre-launch-shell-rejects-declared-early", declared: declaredDir, observedPost: declaredDir, requireShell: true, wantOK: false},
+		{name: "post-launch-declared-exact-ok", declared: declaredDir, observedPost: declaredDir, requireShell: false, wantOK: true},
+		{name: "post-launch-declared-symlink-parent-ok", declared: declaredViaSymlink, observedPost: physicalDeclared, requireShell: false, wantOK: true},
+		{name: "post-launch-rejects-unchanged-original", declared: declaredDir, observedPost: originalDir, requireShell: false, wantOK: false},
+		{name: "post-launch-rejects-unexpected", declared: declaredDir, observedPost: unexpectedDir, requireShell: false, wantOK: false},
+		{name: "post-launch-rejects-trailing-space-mismatch", declared: declaredDir, observedPost: trailingSpaceDir, requireShell: false, wantOK: false},
+		{name: "undeclared-still-rejects-change", declared: "", observedPost: declaredDir, requireShell: false, wantOK: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			preflight := &RestartPanePreflight{
+				session: "session",
+				targets: []restartPaneSnapshot{{
+					pane:                  original,
+					launchSpec:            cloneRestartLaunchSpec(&spec),
+					workingDir:            originalDir,
+					replacementWorkingDir: tc.declared,
+				}},
+			}
+			if tc.checkPre {
+				deps := RestartPaneDependencies{
+					ListPanes:      func(context.Context, string) ([]tmux.Pane, error) { return []tmux.Pane{original}, nil },
+					ReadLaunchSpec: func(context.Context, string) (*tmux.AgentLaunchSpec, error) { return &spec, nil },
+					PaneWorkingDir: func(context.Context, string) (string, error) { return tc.observedPre, nil },
+				}
+				err := preflight.observe(t.Context(), deps)
+				if (err == nil) != tc.wantOK {
+					t.Fatalf("preflight.observe error=%v, wantOK=%t", err, tc.wantOK)
+				}
+				if err != nil && (strings.Contains(err.Error(), unexpectedDir) || strings.Contains(err.Error(), declaredDir)) {
+					t.Fatalf("private directory leaked in pre-respawn error: %v", err)
+				}
+				return
+			}
+			replacement := original
+			replacement.PID = 222
+			if tc.requireShell {
+				replacement.Command = "sh"
+			} else {
+				replacement.Command = "claude"
+			}
+			deps := RestartPaneDependencies{
+				ListPanes:      func(context.Context, string) ([]tmux.Pane, error) { return []tmux.Pane{replacement}, nil },
+				ReadLaunchSpec: func(context.Context, string) (*tmux.AgentLaunchSpec, error) { return &spec, nil },
+				PaneWorkingDir: func(context.Context, string) (string, error) { return tc.observedPost, nil },
+			}
+			err := preflight.observeReplacement(t.Context(), deps, "%7", 222, tc.requireShell, &spec)
+			if (err == nil) != tc.wantOK {
+				t.Fatalf("observeReplacement(requireShell=%t) error=%v, wantOK=%t", tc.requireShell, err, tc.wantOK)
+			}
+			if err != nil && (strings.Contains(err.Error(), unexpectedDir) || strings.Contains(err.Error(), declaredDir) || strings.Contains(err.Error(), originalDir)) {
+				t.Fatalf("private directory leaked in replacement error: %v", err)
+			}
+		})
+	}
+}
+
+func TestRestartPaneDeclaredReplacementWorkingDirValidationAndFence(t *testing.T) {
+	original := tmux.Pane{ID: "%7", PID: 111, Index: 1, NTMIndex: 1, Type: tmux.AgentClaude, Command: "claude"}
+	spec := tmux.AgentLaunchSpec{Version: tmux.AgentLaunchSpecVersion, AgentType: tmux.AgentClaude, Command: "claude"}
+	dir := t.TempDir()
+	deps := restartPaneDeps(&RestartPaneDependencies{
+		LoadManifest:   func(string) (*resilience.SpawnManifest, error) { return nil, os.ErrNotExist },
+		ReadLaunchSpec: func(context.Context, string) (*tmux.AgentLaunchSpec, error) { return &spec, nil },
+		PaneWorkingDir: func(context.Context, string) (string, error) { return dir, nil },
+	})
+	for _, invalid := range []string{"relative/path", "./next", "/private/bad\npath", "/private/bad\tpath", "/private/bad\x00path", "/tmp/../escape", "/tmp/./dot"} {
+		if _, err := prepareRestartLaunchPlan(t.Context(), "session", []tmux.Pane{original}, false, config.Default(), restartLaunchOverride{}, deps, nil, invalid); err == nil {
+			t.Fatalf("invalid replacementWorkingDir %q was accepted", invalid)
+		} else if strings.Contains(err.Error(), "private") || strings.Contains(err.Error(), "escape") {
+			t.Fatalf("invalid replacementWorkingDir leaked input path: %v", err)
+		}
+	}
+	planA, err := prepareRestartLaunchPlan(t.Context(), "session", []tmux.Pane{original}, false, config.Default(), restartLaunchOverride{}, deps, nil, filepath.Join(dir, "dest-a")+"/")
+	if err != nil {
+		t.Fatalf("valid replacementWorkingDir rejected: %v", err)
+	}
+	defer planA.close()
+	if planA.Preflight.targets[0].replacementWorkingDir != filepath.Join(dir, "dest-a") {
+		t.Fatalf("trailing slash not normalized: %q", planA.Preflight.targets[0].replacementWorkingDir)
+	}
+	planSpace, err := prepareRestartLaunchPlan(t.Context(), "session", []tmux.Pane{original}, false, config.Default(), restartLaunchOverride{}, deps, nil, filepath.Join(dir, "dest "))
+	if err != nil {
+		t.Fatalf("trailing-space replacementWorkingDir rejected: %v", err)
+	}
+	defer planSpace.close()
+	if planSpace.Preflight.targets[0].replacementWorkingDir != filepath.Join(dir, "dest ") {
+		t.Fatalf("trailing space was trimmed: %q", planSpace.Preflight.targets[0].replacementWorkingDir)
+	}
+	planB, err := prepareRestartLaunchPlan(t.Context(), "session", []tmux.Pane{original}, false, config.Default(), restartLaunchOverride{}, deps, nil, filepath.Join(dir, "dest-b"))
+	if err != nil {
+		t.Fatalf("second plan failed: %v", err)
+	}
+	defer planB.close()
+	if err := planA.Preflight.compare(planB.Preflight); err == nil {
+		t.Fatal("preflight.compare accepted a changed replacementWorkingDir")
+	}
+
+	// Assignment fence must verify against declared replacement working directory
+	// after launch and withhold delivery if the replacement drifts elsewhere.
+	destDir := filepath.Join(dir, "assigned-dest")
+	driftDir := filepath.Join(dir, "assigned-drift")
+	for _, d := range []string{destDir, driftDir} {
+		if err := os.MkdirAll(d, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, observedDir := range []string{destDir, driftDir} {
+		current := original
+		current.PID = 222
+		deliveries := 0
+		fence := &restartAssignmentFence{
+			preflight: &RestartPanePreflight{
+				session: "session",
+				targets: []restartPaneSnapshot{{
+					pane:                  original,
+					launchSpec:            cloneRestartLaunchSpec(&spec),
+					workingDir:            dir,
+					replacementWorkingDir: destDir,
+				}},
+			},
+			target: "%7",
+			pid:    222,
+			spec:   spec,
+			deps: RestartPaneDependencies{
+				ListPanes:      func(context.Context, string) ([]tmux.Pane, error) { return []tmux.Pane{current}, nil },
+				ReadLaunchSpec: func(context.Context, string) (*tmux.AgentLaunchSpec, error) { return &spec, nil },
+				PaneWorkingDir: func(context.Context, string) (string, error) { return observedDir, nil },
+				DispatchDeliverer: dispatchsvc.DelivererFunc(func(context.Context, dispatchsvc.Delivery) error {
+					deliveries++
+					return nil
+				}),
+			},
+		}
+		err := fence.Deliver(t.Context(), dispatchsvc.Delivery{
+			Session: "session",
+			Target:  dispatchsvc.Target{Ref: current.Ref(), Pane: current, AgentType: current.Type},
+		})
+		wantOK := observedDir == destDir
+		if (err == nil) != wantOK || deliveries != map[bool]int{true: 1, false: 0}[wantOK] {
+			t.Fatalf("assignment fence observedDir=%q err=%v deliveries=%d wantOK=%t", observedDir, err, deliveries, wantOK)
+		}
+	}
+}
+
+func TestGetRestartPaneLauncherDirectoryChangeEndToEnd(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("real tmux socket test requires POSIX")
+	}
+	if !tmux.IsInstalled() {
+		t.Skip("tmux not installed")
+	}
+	origClient := tmux.DefaultClient
+	origSocket := os.Getenv("TMUX_TMPDIR")
+	socketDir, err := os.MkdirTemp("", "ntm442-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.RemoveAll(socketDir)
+	})
+	t.Setenv("TMUX_TMPDIR", socketDir)
+	t.Setenv("TMUX", "")
+	_ = origSocket
+	tmux.DefaultClient = tmux.NewClient("")
+	t.Cleanup(func() { tmux.DefaultClient = origClient })
+
+	root := t.TempDir()
+	initialDir := filepath.Join(root, "initial")
+	declaredDir := filepath.Join(root, "next-run")
+	unexpectedDir := filepath.Join(root, "unexpected-run")
+	if err := os.MkdirAll(initialDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	// Fake stand-in agent prints a Claude ready prompt and waits for input.
+	standInPath := filepath.Join(root, "fake-claude")
+	const standInScript = `#!/bin/sh
+printf 'Claude Code v2.1\n> \n'
+exec sleep 300
+`
+	if err := os.WriteFile(standInPath, []byte(standInScript), 0700); err != nil {
+		t.Fatal(err)
+	}
+	// Launcher reads destination path from a state file, creates it, cds into it, and execs the stand-in.
+	targetFile := filepath.Join(root, "next-target")
+	launcherPath := filepath.Join(root, "launcher.sh")
+	launcherScript := fmt.Sprintf(`#!/bin/sh
+set -eu
+dest="$(cat %s)"
+mkdir -p "$dest"
+cd "$dest"
+exec %s "$@"
+`, tmux.ShellQuote(targetFile), tmux.ShellQuote(standInPath))
+	if err := os.WriteFile(launcherPath, []byte(launcherScript), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(targetFile, []byte(initialDir), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	session := fmt.Sprintf("ntm442_%d", time.Now().UnixNano())
+	if err := tmux.CreateSession(session, initialDir); err != nil {
+		t.Fatalf("create private tmux session: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = tmux.DefaultClient.KillSession(session)
+		_ = tmux.DefaultClient.RunSilent("kill-server")
+	})
+
+	panes, err := tmux.GetPanesContext(t.Context(), session)
+	if err != nil || len(panes) != 1 {
+		t.Fatalf("list initial panes: panes=%d err=%v", len(panes), err)
+	}
+	paneID := panes[0].ID
+	if err := tmux.DefaultClient.RunSilent("set-option", "-p", "-t", paneID, "@ntm_agent_type", "cc"); err != nil {
+		t.Fatalf("set agent type: %v", err)
+	}
+	spec := tmux.AgentLaunchSpec{
+		Version:   tmux.AgentLaunchSpecVersion,
+		AgentType: tmux.AgentClaude,
+		Command:   tmux.ShellQuote(launcherPath),
+	}
+	if err := tmux.DefaultClient.SetPaneLaunchSpecIfCurrentContext(t.Context(), paneID, panes[0].PID, spec); err != nil {
+		t.Fatalf("set launch spec: %v", err)
+	}
+	cfg := config.Default()
+	cfg.Agents.Claude = tmux.ShellQuote(launcherPath)
+
+	// 1. Without --restart-working-dir, moving into a new directory must still fail identity verification.
+	if err := os.WriteFile(targetFile, []byte(unexpectedDir), 0600); err != nil {
+		t.Fatal(err)
+	}
+	outFail, err := GetRestartPaneContext(t.Context(), RestartPaneOptions{
+		Session: session,
+		Panes:   []string{paneID},
+		Config:  cfg,
+	})
+	if err != nil {
+		t.Fatalf("undeclared restart returned err: %v", err)
+	}
+	if outFail.Success || outFail.AgentRelaunched[paneTargetKey(panes[0], false)] {
+		t.Fatalf("undeclared directory change unexpectedly succeeded: %+v", outFail)
+	}
+
+	// 2. With --restart-working-dir matching where the launcher creates & enters, restart must succeed
+	// (including when the destination does not exist yet before launch AND across macOS /var -> /private/var symlinks).
+	if err := os.WriteFile(targetFile, []byte(declaredDir), 0600); err != nil {
+		t.Fatal(err)
+	}
+	outOK, err := GetRestartPaneContext(t.Context(), RestartPaneOptions{
+		Session:               session,
+		Panes:                 []string{paneID},
+		Config:                cfg,
+		ReplacementWorkingDir: declaredDir,
+	})
+	if err != nil {
+		t.Fatalf("declared restart returned err: %v", err)
+	}
+	key := paneTargetKey(panes[0], false)
+	if !outOK.Success || !outOK.AgentRelaunched[key] || !outOK.ProcessAlive[key] || len(outOK.Failed) != 0 {
+		t.Fatalf("declared replacement working directory restart failed: %+v", outOK)
+	}
+	observedDir, err := restartPaneWorkingDirectory(t.Context(), paneID)
+	if err != nil {
+		t.Fatalf("observe post-restart cwd: %v", err)
+	}
+	if !restartReplacementWorkingDirMatches(observedDir, declaredDir) {
+		t.Fatalf("post-restart cwd=%q does not match declared=%q", observedDir, declaredDir)
+	}
+
+	// 3. Combining --restart-refresh-launch with --restart-working-dir also succeeds when the launcher enters the declared destination.
+	declaredRefreshDir := filepath.Join(root, "next-refresh-run")
+	if err := os.WriteFile(targetFile, []byte(declaredRefreshDir), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Agents.Claude = tmux.ShellQuote(launcherPath) + " --refreshed"
+	outRefresh, err := GetRestartPaneContext(t.Context(), RestartPaneOptions{
+		Session:               session,
+		Panes:                 []string{paneID},
+		Config:                cfg,
+		RefreshLaunch:         true,
+		ReplacementWorkingDir: declaredRefreshDir,
+	})
+	if err != nil {
+		t.Fatalf("declared refresh restart returned err: %v", err)
+	}
+	if !outRefresh.Success || !outRefresh.AgentRelaunched[key] || !outRefresh.ProcessAlive[key] || outRefresh.LaunchRefresh == nil || !outRefresh.LaunchRefresh.Persisted {
+		t.Fatalf("declared refresh restart failed: %+v", outRefresh)
+	}
+
+	// 4. Declaring one directory while the launcher enters a different directory must still fail.
+	declaredWrongDir := filepath.Join(root, "expected-elsewhere")
+	actualOtherDir := filepath.Join(root, "actual-other")
+	if err := os.WriteFile(targetFile, []byte(actualOtherDir), 0600); err != nil {
+		t.Fatal(err)
+	}
+	outMismatch, err := GetRestartPaneContext(t.Context(), RestartPaneOptions{
+		Session:               session,
+		Panes:                 []string{paneID},
+		Config:                cfg,
+		ReplacementWorkingDir: declaredWrongDir,
+	})
+	if err != nil {
+		t.Fatalf("mismatched restart returned err: %v", err)
+	}
+	if outMismatch.Success || outMismatch.AgentRelaunched[key] || len(outMismatch.Failed) == 0 ||
+		!strings.Contains(outMismatch.Failed[0].Reason, "does not match declared replacement working directory") {
+		t.Fatalf("mismatched replacement working directory did not fail as expected: %+v", outMismatch)
 	}
 }
