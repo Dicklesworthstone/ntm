@@ -81,6 +81,12 @@ type Options struct {
 	// The batch path (add/adopt/relaunch) reconciles once at the end
 	// instead, because its agents are already running.
 	PreLaunch bool
+	// ForceRebind asks PrepareAgent to refresh the server registration even
+	// when a pane keeps its recorded pane ID and PID. Only relaunch paths
+	// (respawn/restart-pane) set this so explicitly restarted panes re-bind
+	// cleanly while untouched live roster panes in adopt/add batches never
+	// rotate their active Agent Mail sender tokens (ntm#443).
+	ForceRebind bool
 	// Reporter receives diagnostics; nil discards them.
 	Reporter Reporter
 	// ListPanes lists a session's panes for liveness judgement; nil uses
@@ -339,6 +345,23 @@ func (c *Coordinator) PrepareAgent(parentCtx context.Context, agent Agent) {
 	// recorded pane is still live means the slot is occupied and the running
 	// agent keeps its name, so this pane gets a fresh identity (ntm#256).
 	if existingName, recoveredFrom, ok := c.registry.ResolveForPane(agent.PaneTitle, agent.PaneID, c.liveness); ok && existingName != "" {
+		// An already-live pane keeping its exact pane ID and shell PID in a
+		// post-launch batch (e.g. `ntm adopt` over a running session) must NOT
+		// re-call register_agent: mcp-agent-mail rotates the registration_token
+		// on every register_agent call, which would silently strand the running
+		// pane's active `am` identity with SENDER_TOKEN_MISMATCH (ntm#443).
+		if !c.opts.PreLaunch && !c.opts.ForceRebind && recoveredFrom == "" && c.isSameLivePaneBinding(agent.PaneID) {
+			c.status.AgentsRegistered++
+			c.status.AgentMap[agent.PaneID] = existingName
+			c.infof("Preserved live identity for pane %d: %s", agent.PaneIndex, existingName)
+			c.publishIdentity(agent, existingName)
+			c.publishSenderToken(agent, c.registry.RegistrationToken(existingName))
+			c.registry.AddAgent(agent.PaneTitle, agent.PaneID, existingName)
+			c.persistRegistry()
+			c.publishStartingBadge(parentCtx, agent)
+			return
+		}
+
 		// Best-effort: re-register the reused name bound to THIS pane so the
 		// server's pane-binding generation receipt follows the new pane
 		// instead of the dead one it recovered from. Reuse deliberately does
@@ -398,6 +421,7 @@ func (c *Coordinator) PrepareAgent(parentCtx context.Context, agent Agent) {
 			}
 		}
 		c.publishIdentity(agent, existingName)
+		c.publishSenderToken(agent, c.registry.RegistrationToken(existingName))
 		c.registry.AddAgent(agent.PaneTitle, agent.PaneID, existingName)
 		c.recordPanePID(parentCtx, agent.PaneID)
 		c.persistRegistry()
@@ -456,6 +480,7 @@ func (c *Coordinator) PrepareAgent(parentCtx context.Context, agent Agent) {
 	// mcp-agent-mail >=2.13 (ntm#146).
 	if registered.RegistrationToken != "" {
 		c.registry.SetRegistrationToken(registered.Name, registered.RegistrationToken)
+		c.publishSenderToken(agent, registered.RegistrationToken)
 	}
 	c.persistRegistry()
 	c.publishStartingBadge(parentCtx, agent)
@@ -500,6 +525,32 @@ func (c *Coordinator) observeLivePanes(ctx context.Context) {
 	}
 	c.livePanes = live
 	c.liveness = LivenessFromPanes(panes)
+}
+
+// isSameLivePaneBinding reports whether paneID is still running the exact same
+// tmux pane process recorded in the session registry (non-zero matching PID).
+func (c *Coordinator) isSameLivePaneBinding(paneID string) bool {
+	if paneID == "" || c.registry == nil || c.livePanes == nil {
+		return false
+	}
+	recordedPID := c.registry.PanePID(paneID)
+	livePID := c.livePanes[paneID]
+	return recordedPID > 0 && livePID > 0 && recordedPID == livePID
+}
+
+// publishSenderToken writes the pane's current Agent Mail sender token to a
+// private 0600 per-pane file under each project key the pane may resolve from
+// (session key, canonical alias, and worktree dir), so panes can authenticate
+// via `--sender-token-file` without sharing the whole session registry (ntm#443).
+func (c *Coordinator) publishSenderToken(agent Agent, token string) {
+	if strings.TrimSpace(token) == "" || strings.TrimSpace(agent.PaneID) == "" {
+		return
+	}
+	for i, key := range publishKeys(c.projectKey, agent.PaneDir) {
+		if _, err := agentmail.WriteSenderToken(key, agent.PaneID, token); err != nil && i == 0 {
+			c.warnf("Failed to write sender token file for pane %d: %v", agent.PaneIndex, err)
+		}
+	}
 }
 
 // recordPanePID stores the registering pane's current #{pane_pid} beside its

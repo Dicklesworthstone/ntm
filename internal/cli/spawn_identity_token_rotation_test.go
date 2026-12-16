@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -37,6 +38,8 @@ import (
 type rotationMailServer struct {
 	// registerToken is returned as registration_token by register_agent.
 	registerToken string
+	// createToken is returned as registration_token by create_agent_identity.
+	createToken string
 	// registerName overrides the name in the register_agent response ("" ->
 	// echo the requested name).
 	registerName string
@@ -136,11 +139,15 @@ func (s *rotationMailServer) start(t *testing.T) string {
 				writeErr("server temporarily busy")
 				return
 			}
-			result = map[string]interface{}{
+			agent := map[string]interface{}{
 				"id": 43, "name": "FreshMintedAgent",
 				"program": req.Params.Arguments["program"],
 				"model":   req.Params.Arguments["model"],
 			}
+			if s.createToken != "" {
+				agent["registration_token"] = s.createToken
+			}
+			result = agent
 		default:
 			writeErr("unknown tool: " + req.Params.Name)
 			return
@@ -374,5 +381,132 @@ func TestFormatAgentMailSpawnWarningSurfacesLocalIdentities(t *testing.T) {
 	})
 	if !strings.Contains(got, "unconfirmed for 2 agent(s)") || !strings.Contains(got, "%2=CoralBay, %9=OldTenant") {
 		t.Fatalf("formatAgentMailSpawnWarning(local) = %q, want deterministic pane=name list", got)
+	}
+}
+
+func readPaneSenderToken(t *testing.T, projectKey, paneID string) string {
+	t.Helper()
+	raw, err := os.ReadFile(agentmail.CanonicalSenderTokenPath(projectKey, paneID))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(raw))
+}
+
+// TestRegisterBatchPreservesLivePaneTokensWithoutRotating is the ntm#443
+// regression: a post-launch batch (such as `ntm adopt`) over a session that
+// already has live bound panes must NOT re-call register_agent for those
+// unchanged panes (which would rotate their tokens and strand `am mail send`
+// with SENDER_TOKEN_MISMATCH). New panes still mint fresh identities and
+// private 0600 per-pane token files, and an explicit relaunch (ForceRebind)
+// still refreshes only the restarted pane and updates its token file in place.
+func TestRegisterBatchPreservesLivePaneTokensWithoutRotating(t *testing.T) {
+	isolateIdentityDirs(t)
+	t.Setenv("AGENT_MAIL_URL", "")
+
+	srv := &rotationMailServer{
+		registerToken: "TOK-ROTATED-RESPAWN",
+		createToken:   "TOK-FRESH-PANE9",
+	}
+	url := srv.start(t)
+
+	oldCfg := cfg
+	t.Cleanup(func() { cfg = oldCfg })
+	cfg = config.Default()
+	cfg.AgentMail.Enabled = true
+	cfg.AgentMail.AutoRegister = true
+	cfg.AgentMail.URL = url
+
+	projectKey := t.TempDir()
+	worktreeDir := t.TempDir()
+	session := "ntm_443_live_roster"
+
+	registry := agentmail.NewSessionAgentRegistry(session, projectKey)
+	registry.AddAgent(session+"__cc_1", "%5", "OldTenant")
+	registry.SetPanePID("%5", 111)
+	registry.SetRegistrationToken("OldTenant", "TOK-OLD-5")
+	registry.AddAgent(session+"__cod_2", "%6", "CalmOwl")
+	registry.SetPanePID("%6", 222)
+	registry.SetRegistrationToken("CalmOwl", "TOK-OLD-6")
+	if err := agentmail.SaveSessionAgentRegistry(registry); err != nil {
+		t.Fatalf("seed registry: %v", err)
+	}
+
+	oldProbe := spawnIdentityPaneProbe
+	t.Cleanup(func() { spawnIdentityPaneProbe = oldProbe })
+	spawnIdentityPaneProbe = func(context.Context, string) ([]tmux.Pane, error) {
+		return []tmux.Pane{
+			{ID: "%5", PID: 111, Title: session + "__cc_1"},
+			{ID: "%6", PID: 222, Title: session + "__cod_2"},
+			{ID: "%9", PID: 999, Title: session + "__cc_3"},
+		}, nil
+	}
+
+	// Post-launch batch across 2 already-live panes + 1 new pane (adopt shape).
+	status := registerSpawnedAgents(context.Background(), projectKey, session, []spawnidentity.Agent{
+		{PaneIndex: 1, PaneID: "%5", PaneTitle: session + "__cc_1", AgentType: "cc", Model: "opus"},
+		{PaneIndex: 2, PaneID: "%6", PaneTitle: session + "__cod_2", AgentType: "cod", Model: "gpt5"},
+		{PaneIndex: 3, PaneID: "%9", PaneTitle: session + "__cc_3", PaneDir: worktreeDir, AgentType: "cc", Model: "opus"},
+	})
+	if status == nil || status.AgentsRegistered != 3 || status.AgentsFailed != 0 {
+		t.Fatalf("batch status = %+v, want 3 registered / 0 failed", status)
+	}
+	if got := srv.callCount("register_agent"); got != 0 {
+		t.Fatalf("register_agent calls = %d, want 0 (already-live unchanged panes must not rotate tokens, #443)", got)
+	}
+	if got := srv.callCount("create_agent_identity"); got != 1 {
+		t.Fatalf("create_agent_identity calls = %d, want 1 (only new pane %%9)", got)
+	}
+
+	reloaded := reloadRegistry(t, session, projectKey)
+	if got := reloaded.RegistrationToken("OldTenant"); got != "TOK-OLD-5" {
+		t.Errorf("OldTenant registry token = %q, want TOK-OLD-5 untouched", got)
+	}
+	if got := reloaded.RegistrationToken("CalmOwl"); got != "TOK-OLD-6" {
+		t.Errorf("CalmOwl registry token = %q, want TOK-OLD-6 untouched", got)
+	}
+	if got := reloaded.RegistrationToken("FreshMintedAgent"); got != "TOK-FRESH-PANE9" {
+		t.Errorf("FreshMintedAgent registry token = %q, want TOK-FRESH-PANE9", got)
+	}
+
+	// Per-pane private 0600 token files are published for all panes + worktree mirror.
+	if got := readPaneSenderToken(t, projectKey, "%5"); got != "TOK-OLD-5" {
+		t.Errorf("pane %%5 token file = %q, want TOK-OLD-5", got)
+	}
+	if got := readPaneSenderToken(t, projectKey, "%6"); got != "TOK-OLD-6" {
+		t.Errorf("pane %%6 token file = %q, want TOK-OLD-6", got)
+	}
+	if got := readPaneSenderToken(t, projectKey, "%9"); got != "TOK-FRESH-PANE9" {
+		t.Errorf("pane %%9 token file = %q, want TOK-FRESH-PANE9", got)
+	}
+	if got := readPaneSenderToken(t, worktreeDir, "%9"); got != "TOK-FRESH-PANE9" {
+		t.Errorf("pane %%9 worktree token file = %q, want TOK-FRESH-PANE9", got)
+	}
+
+	// Explicit relaunch (ForceRebind) refreshes ONLY the restarted pane (%5)
+	// and updates %5's per-pane token file without touching %6 or %9.
+	relaunchOpts := spawnIdentityOptionsForContext(context.Background())
+	relaunchOpts.ForceRebind = true
+	relaunchStatus := spawnidentity.RegisterBatch(context.Background(), projectKey, session, []spawnidentity.Agent{
+		{PaneIndex: 1, PaneID: "%5", PaneTitle: session + "__cc_1", AgentType: "cc", Model: "opus"},
+	}, relaunchOpts)
+	if relaunchStatus == nil || relaunchStatus.AgentsRegistered != 1 {
+		t.Fatalf("relaunch status = %+v, want 1 registered", relaunchStatus)
+	}
+	if got := srv.callCount("register_agent"); got != 1 {
+		t.Fatalf("register_agent calls after single-pane relaunch = %d, want 1", got)
+	}
+	reloaded = reloadRegistry(t, session, projectKey)
+	if got := reloaded.RegistrationToken("OldTenant"); got != "TOK-ROTATED-RESPAWN" {
+		t.Errorf("restarted OldTenant registry token = %q, want TOK-ROTATED-RESPAWN", got)
+	}
+	if got := readPaneSenderToken(t, projectKey, "%5"); got != "TOK-ROTATED-RESPAWN" {
+		t.Errorf("restarted pane %%5 token file = %q, want TOK-ROTATED-RESPAWN", got)
+	}
+	if got := reloaded.RegistrationToken("CalmOwl"); got != "TOK-OLD-6" {
+		t.Errorf("untouched CalmOwl registry token = %q, want TOK-OLD-6", got)
+	}
+	if got := readPaneSenderToken(t, projectKey, "%6"); got != "TOK-OLD-6" {
+		t.Errorf("untouched pane %%6 token file = %q, want TOK-OLD-6", got)
 	}
 }

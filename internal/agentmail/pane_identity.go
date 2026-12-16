@@ -37,6 +37,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode"
 )
 
 const (
@@ -57,6 +58,35 @@ func CanonicalIdentityPath(projectKey, paneID string) string {
 	hash := projectSha1Short(projectKey)
 	sanitized := sanitizePaneID(paneID)
 	return filepath.Join(base, identityDirName, hash, sanitized)
+}
+
+// CanonicalSenderTokenPath returns the private per-pane sender token file path
+// for a given project and tmux pane. It mirrors CanonicalIdentityPath's
+// namespace under `agent-mail/tokens` so a pane can pass `--sender-token-file`
+// without reading the whole session registry or sharing other panes' secrets.
+func CanonicalSenderTokenPath(projectKey, paneID string) string {
+	base := configBaseDir()
+	hash := projectSha1Short(projectKey)
+	sanitized := sanitizePaneID(paneID)
+	return filepath.Join(base, "agent-mail", "tokens", hash, sanitized)
+}
+
+// WriteSenderToken atomically writes a pane's current Agent Mail sender token
+// to its private canonical token file (0700 dirs, 0600 file). Unlike identity
+// files, tokens are never mirrored to /tmp and existing symlinks are refused.
+func WriteSenderToken(projectKey, paneID, token string) (string, error) {
+	trimmed := strings.TrimSpace(token)
+	if trimmed == "" {
+		return "", fmt.Errorf("sender token must not be empty")
+	}
+	if strings.IndexFunc(trimmed, unicode.IsControl) >= 0 {
+		return "", fmt.Errorf("sender token must not contain control characters")
+	}
+	path := CanonicalSenderTokenPath(projectKey, paneID)
+	if err := writePrivateFileNoSymlink(path, ".token-*", trimmed+"\n"); err != nil {
+		return "", err
+	}
+	return path, nil
 }
 
 // WriteIdentity writes the agent name to the canonical identity file for a
@@ -171,6 +201,65 @@ func writeIdentityFile(path, content string) error {
 	if err := os.Rename(tmpPath, path); err != nil {
 		cleanup()
 		return fmt.Errorf("rename temp identity file: %w", err)
+	}
+	return nil
+}
+
+// writePrivateFileNoSymlink atomically writes a 0600 secret file inside 0700
+// directories, refusing if the target path or its immediate token directories
+// are symlinks.
+func writePrivateFileNoSymlink(path, tempPattern, content string) error {
+	projectDir := filepath.Dir(path)
+	tokensRoot := filepath.Dir(projectDir)
+	for _, checkDir := range []string{tokensRoot, projectDir} {
+		if info, err := os.Lstat(checkDir); err == nil {
+			if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+				return fmt.Errorf("refusing non-directory or symlink token dir %s", checkDir)
+			}
+		} else if !os.IsNotExist(err) {
+			return fmt.Errorf("stat token dir %s: %w", checkDir, err)
+		}
+	}
+	if info, err := os.Lstat(path); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || info.IsDir() {
+			return fmt.Errorf("refusing symlink or directory token path %s", path)
+		}
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("stat token file %s: %w", path, err)
+	}
+	if err := os.MkdirAll(projectDir, 0o700); err != nil {
+		return fmt.Errorf("create token dir %s: %w", projectDir, err)
+	}
+	_ = os.Chmod(tokensRoot, 0o700)
+	_ = os.Chmod(projectDir, 0o700)
+	tmp, err := os.CreateTemp(projectDir, tempPattern)
+	if err != nil {
+		return fmt.Errorf("create temp token file: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := func() { _ = os.Remove(tmpPath) }
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return fmt.Errorf("chmod temp token file: %w", err)
+	}
+	if _, err := tmp.WriteString(content); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return fmt.Errorf("write temp token file: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return fmt.Errorf("sync temp token file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		cleanup()
+		return fmt.Errorf("close temp token file: %w", err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		cleanup()
+		return fmt.Errorf("rename temp token file: %w", err)
 	}
 	return nil
 }

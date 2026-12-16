@@ -434,3 +434,91 @@ func TestPaneIdentityReceiptRejectsPlainAndMalformed(t *testing.T) {
 		}
 	}
 }
+
+func TestWriteSenderTokenAtomicPermissionsAndSymlinkRefusal(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", tmp)
+	t.Setenv("HOME", tmp)
+
+	projectKey := "/workspace/ntm-443"
+	paneID := "%7"
+	gotPath := CanonicalSenderTokenPath(projectKey, paneID)
+	h := sha1.Sum([]byte(projectKey))
+	wantSuffix := filepath.Join("agent-mail", "tokens", hex.EncodeToString(h[:])[:12], "7")
+	if !strings.HasSuffix(gotPath, wantSuffix) {
+		t.Fatalf("CanonicalSenderTokenPath = %q, want suffix %q", gotPath, wantSuffix)
+	}
+
+	// Reject empty or control-character tokens before touching disk.
+	for _, bad := range []string{"", "   \n", "tok\nwith-newline", "tok\x00nul"} {
+		if _, err := WriteSenderToken(projectKey, paneID, bad); err == nil {
+			t.Fatalf("WriteSenderToken(%q) succeeded, want validation error", bad)
+		}
+	}
+	if _, err := os.Stat(gotPath); !os.IsNotExist(err) {
+		t.Fatalf("invalid token write created %s", gotPath)
+	}
+
+	written, err := WriteSenderToken(projectKey, paneID, "  TOK-FIRST  ")
+	if err != nil {
+		t.Fatalf("WriteSenderToken(first): %v", err)
+	}
+	if written != gotPath {
+		t.Fatalf("written path = %q, want %q", written, gotPath)
+	}
+	info, err := os.Lstat(written)
+	if err != nil {
+		t.Fatalf("Lstat token file: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("token file perm = %o, want 0600", perm)
+	}
+	dirInfo, err := os.Lstat(filepath.Dir(written))
+	if err != nil {
+		t.Fatalf("Lstat token dir: %v", err)
+	}
+	if perm := dirInfo.Mode().Perm(); perm != 0o700 {
+		t.Fatalf("token dir perm = %o, want 0700", perm)
+	}
+	data, err := os.ReadFile(written)
+	if err != nil || string(data) != "TOK-FIRST\n" {
+		t.Fatalf("token file content = %q err=%v, want TOK-FIRST\\n", data, err)
+	}
+
+	// Atomic replacement updates the file in place with 0600 permissions.
+	if _, err := WriteSenderToken(projectKey, paneID, "TOK-ROTATED"); err != nil {
+		t.Fatalf("WriteSenderToken(rotated): %v", err)
+	}
+	data, err = os.ReadFile(written)
+	if err != nil || string(data) != "TOK-ROTATED\n" {
+		t.Fatalf("rotated token content = %q err=%v, want TOK-ROTATED\\n", data, err)
+	}
+
+	// Refuse symlink at the target token file without modifying its target.
+	victim := filepath.Join(tmp, "victim.txt")
+	if err := os.WriteFile(victim, []byte("original"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	symlinkPane := "%88"
+	symlinkPath := CanonicalSenderTokenPath(projectKey, symlinkPane)
+	if err := os.Symlink(victim, symlinkPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := WriteSenderToken(projectKey, symlinkPane, "TOK-SYMLINK"); err == nil {
+		t.Fatal("WriteSenderToken overwrote symlink target, want refusal")
+	}
+	victimData, err := os.ReadFile(victim)
+	if err != nil || string(victimData) != "original" {
+		t.Fatalf("symlink victim modified: %q err=%v", victimData, err)
+	}
+
+	// Refuse symlinked token project directory.
+	linkProj := "/workspace/symlink-dir"
+	linkProjPath := CanonicalSenderTokenPath(linkProj, "%1")
+	if err := os.Symlink(tmp, filepath.Dir(linkProjPath)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := WriteSenderToken(linkProj, "%1", "TOK-DIR-SYMLINK"); err == nil {
+		t.Fatal("WriteSenderToken wrote through symlinked token dir, want refusal")
+	}
+}

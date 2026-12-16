@@ -50,7 +50,9 @@ func registerRelaunchedPanes(ctx context.Context, session string, panes []robot.
 		return collector.list()
 	}
 	registerSessionAgent(ctx, session, dir)
-	status := registerSpawnedAgents(ctx, dir, session, relaunchRegistrationInputs(panes))
+	relaunchOpts := spawnIdentityOptionsForContext(ctx)
+	relaunchOpts.ForceRebind = true
+	status := spawnidentity.RegisterBatch(ctx, dir, session, relaunchRegistrationInputs(panes), relaunchOpts)
 	if msg := formatAgentMailSpawnWarning(status); msg != "" {
 		if collector != nil {
 			collector.add(msg)
