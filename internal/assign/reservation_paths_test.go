@@ -28,6 +28,14 @@ func sortedPaths(paths []string) []string {
 	return out
 }
 
+func ReservationPathsForBead(title, description string) []string {
+	return ReservationPathsForProjectBead("", title, description)
+}
+
+func ReservationPathsForAssignment(title, description string) ([]string, error) {
+	return ReservationPathsForProjectAssignment("", title, description)
+}
+
 func TestReservationPathsExcludeGitRefsBeforeClaimAndRecovery(t *testing.T) {
 	const refs = "Compare origin/main against work/task-456.r1 and ./refs/heads/main. " +
 		"Check `origin/work/task-123`, ./work/feature, ././origin/next and refs/tags/v1.2."

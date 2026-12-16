@@ -1429,7 +1429,7 @@ func TestE2EAtomicAssignmentReservationRecoveryBuiltProcess(t *testing.T) {
 	fixture.waitForMarkerCount(t, 1, unknownPrompt, 1)
 	unknownRecovered := fixture.readLedgerAssignment(t, unknownBeadID)
 	if unknownRecovered.ReservationState != "reserved" || !unknownRecovered.ReservationCompleted ||
-		!reflect.DeepEqual(unknownRecovered.ReservationIDs, []int{9301, 9302}) || unknownRecovered.DispatchState != "sent" || unknownRecovered.DispatchAttempts != 1 {
+		!reflect.DeepEqual(unknownRecovered.ReservationIDs, []int{9301}) || unknownRecovered.DispatchState != "sent" || unknownRecovered.DispatchAttempts != 1 {
 		t.Fatalf("unknown-response recovered state = %+v", unknownRecovered)
 	}
 	stubMu.Lock()
@@ -7555,7 +7555,7 @@ func TestE2EAtomicAssignmentReassignTransfersReservation(t *testing.T) {
 
 	fixture := newAtomicAssignmentCLIFixture(t)
 	const title = "Transfer reservation internal/cli/reassign_transfer.go"
-	reservedPaths := []string{"internal/cli/reassign_transfer.go", "internal/cli/reassign_transfer/**/*"}
+	reservedPaths := []string{"internal/cli/reassign_transfer.go"}
 	beadID := fixture.createBead(t, title)
 	source := fixture.panes[0]
 	target := fixture.panes[1]

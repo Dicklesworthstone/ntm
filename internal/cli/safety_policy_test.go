@@ -172,8 +172,14 @@ exit 0
 // refuses (exit 2) instead of letting the command run unchecked.
 func TestClaudeHookScriptDelegatesStdinAndFailsClosed(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("sh"); err != nil {
-		t.Skip("sh not available")
+	if runtime.GOOS == "windows" {
+		if _, err := exec.LookPath("sh"); err != nil {
+			t.Skip("sh not available")
+		}
+	} else {
+		if _, err := os.Stat("/bin/sh"); err != nil {
+			t.Skip("/bin/sh not available")
+		}
 	}
 	dir := t.TempDir()
 	hookPath := filepath.Join(dir, "ntm-safety.sh")

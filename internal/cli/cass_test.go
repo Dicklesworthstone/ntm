@@ -172,6 +172,9 @@ func TestSessionWorkspaceMatchesCassWorkspaceFilter(t *testing.T) {
 
 func TestSessionWorkspaceMatchesCassWorkspaceFilterLive(t *testing.T) {
 	t.Parallel()
+	if os.Getenv("NTM_LIVE_CASS_TESTS") != "1" {
+		t.Skip("set NTM_LIVE_CASS_TESTS=1 to run against the host cass index")
+	}
 	client := casspkg.NewClient()
 	if !client.IsInstalled() {
 		t.Skip("cass not installed")

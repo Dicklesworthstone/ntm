@@ -77,6 +77,9 @@ func TestClient_TimelineDecodesCassEnvelope(t *testing.T) {
 // TestTimelineReadsInstalledCass checks the installed cass's timeline against
 // its own invariants, whatever sessions this machine has indexed.
 func TestTimelineReadsInstalledCass(t *testing.T) {
+	if os.Getenv("NTM_LIVE_CASS_TESTS") != "1" {
+		t.Skip("set NTM_LIVE_CASS_TESTS=1 to run against the host cass index")
+	}
 	client := NewClient()
 	if !client.IsInstalled() {
 		t.Skip("cass not installed")
@@ -114,6 +117,9 @@ func TestTimelineReadsInstalledCass(t *testing.T) {
 // database size as database.db_bytes and has no version, which comes from
 // `cass --version`.
 func TestStatusAndVersionReadInstalledCass(t *testing.T) {
+	if os.Getenv("NTM_LIVE_CASS_TESTS") != "1" {
+		t.Skip("set NTM_LIVE_CASS_TESTS=1 to run against the host cass index")
+	}
 	client := NewClient()
 	if !client.IsInstalled() {
 		t.Skip("cass not installed")

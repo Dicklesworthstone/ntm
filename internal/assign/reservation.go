@@ -283,23 +283,17 @@ var (
 	ownedSectionTitleRegex = regexp.MustCompile(`(?i)^(?:owned\b.*|.*\bowned (?:outputs?|files|paths)\b.*|outputs?|output files|deliverables|files to (?:edit|change|modify|create|touch|write)|write set|edit surface)$`)
 )
 
-// ReservationPathsForBead returns the paths an assignment should reserve for
-// a bead. When the description declares the bead's owned files under a
-// heading such as "## Owned outputs" (or a "Files to modify:" label line),
-// only the paths in that section are returned: inputs the bead merely reads
-// must not become exclusive reservations. Otherwise every path in the title
-// and description is returned, as ExtractFilePaths finds them. A declared
-// section that names no path yields nil, so a reservation-required
-// assignment fails closed instead of reserving the wrong files (ntm#336);
-// DeclaresOwnedPaths tells that case apart from a bead that names no files.
-func ReservationPathsForBead(title, description string) []string {
-	return ReservationPathsForProjectBead("", title, description)
-}
-
-// ReservationPathsForProjectBead is the project-aware variant of
-// ReservationPathsForBead: explicit owned-output sections may declare broader
-// globs, while extensionless slash paths are kept verbatim only when they
-// resolve to existing regular files under projectDir (ntm#420).
+// ReservationPathsForProjectBead returns the paths an assignment should
+// reserve for a bead. When the description declares the bead's owned files
+// under a heading such as "## Owned outputs" (or a "Files to modify:" label
+// line), only the paths in that section are returned: inputs the bead merely
+// reads must not become exclusive reservations. Otherwise every path in the
+// title and description is returned, as ExtractFilePathsForProject finds them,
+// keeping extensionless slash paths verbatim only when they resolve to
+// existing regular files under projectDir (ntm#420). A declared section that
+// names no path yields nil, so a reservation-required assignment fails closed
+// instead of reserving the wrong files (ntm#336); DeclaresOwnedPaths tells
+// that case apart from a bead that names no files.
 func ReservationPathsForProjectBead(projectDir, title, description string) []string {
 	if section, declared := ownedPathsSection(description); declared {
 		return extractFilePaths(projectDir, "", section, true)
@@ -308,7 +302,7 @@ func ReservationPathsForProjectBead(projectDir, title, description string) []str
 }
 
 // DeclaresOwnedPaths reports whether a bead description has an owned-files
-// section, whose paths ReservationPathsForBead then reserves exclusively.
+// section, whose paths ReservationPathsForProjectBead then reserves exclusively.
 func DeclaresOwnedPaths(description string) bool {
 	_, declared := ownedPathsSection(description)
 	return declared
@@ -329,22 +323,15 @@ var ErrOwnedSectionHasNoPaths = errors.New("the bead description has an owned-fi
 	"paths elsewhere in the description are treated as inputs and are not reserved. " +
 	"List the files it will change in that section or pass --reserve-files=false")
 
-// ReservationPathsForAssignment resolves the files a reservation-required
-// assignment must reserve from the live bead's title and description, before
-// anything is claimed. It fails with ErrOwnedSectionHasNoPaths when an
-// owned-files section is declared but empty, and with ErrNoReservationPaths
-// when the bead names no files, so such a bead is refused unclaimed instead of
-// being claimed and then failing its reservation (ntm#336). Every assignment
-// surface that reserves by default (`ntm assign`, `--robot-bulk-assign`) uses
-// it so they agree on what a bead's file scope is.
-func ReservationPathsForAssignment(title, description string) ([]string, error) {
-	return ReservationPathsForProjectAssignment("", title, description)
-}
-
-// ReservationPathsForProjectAssignment resolves reservation paths for a
-// reservation-required assignment using projectDir to distinguish existing
-// extensionless regular files from directories and slash-separated prose
-// tokens (ntm#420).
+// ReservationPathsForProjectAssignment resolves the files a
+// reservation-required assignment must reserve from the live bead's title and
+// description before anything is claimed, using projectDir to distinguish
+// existing extensionless regular files from directories and slash-separated
+// prose tokens (ntm#336, ntm#420). It fails with ErrOwnedSectionHasNoPaths
+// when an owned-files section is declared but empty, and with
+// ErrNoReservationPaths when the bead names no files. Every assignment surface
+// that reserves by default (`ntm assign`, `--robot-bulk-assign`) uses it so
+// they agree on what a bead's file scope is.
 func ReservationPathsForProjectAssignment(projectDir, title, description string) ([]string, error) {
 	paths := ReservationPathsForProjectBead(projectDir, title, description)
 	if len(paths) == 0 {
