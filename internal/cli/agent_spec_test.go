@@ -9,6 +9,7 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/config"
 	"github.com/Dicklesworthstone/ntm/internal/persona"
 	"github.com/Dicklesworthstone/ntm/internal/plugins"
+	"github.com/Dicklesworthstone/ntm/internal/startup"
 )
 
 func TestParseAgentSpec_ModelValidation(t *testing.T) {
@@ -687,5 +688,43 @@ func TestEffortAtSuffixOnlyForEffortCapableTypes(t *testing.T) {
 	}
 	if got := codSpecs[len(codSpecs)-1]; got.Model != "gpt-5.6-terra" || got.ReasoningEffort != "high" {
 		t.Fatalf("cod spec did not split @ as effort: %+v", got)
+	}
+}
+
+func TestAgyModelOverrideReportsLoadedConfigDefault(t *testing.T) {
+	// GH#441: --agy=1:<model> must validate after PersistentPreRunE loads --config
+	// so the error reports the configured [models] default_antigravity rather than
+	// the compiled fallback "Gemini 4 Neon (XHigh)".
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	cfgContent := "[models]\ndefault_antigravity = \"Gemini 4 Neon (High)\"\n"
+	if err := os.WriteFile(cfgPath, []byte(cfgContent), 0600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	oldCfg, oldCfgFile := cfg, cfgFile
+	t.Cleanup(func() {
+		resetFlags()
+		cfg, cfgFile = oldCfg, oldCfgFile
+		startup.ResetConfig()
+	})
+
+	for _, subcmd := range []string{"add", "spawn"} {
+		t.Run(subcmd, func(t *testing.T) {
+			resetFlags()
+			cfg, cfgFile = nil, ""
+			startup.ResetConfig()
+			rootCmd.SetArgs([]string{"--config=" + cfgPath, subcmd, "testproj", "--agy=1:Gemini 4 Neon (High)"})
+			err := rootCmd.Execute()
+			if err == nil {
+				t.Fatalf("%s --agy=1:<model> unexpectedly succeeded", subcmd)
+			}
+			msg := err.Error()
+			if !strings.Contains(msg, `model is pinned to "Gemini 4 Neon (High)"`) {
+				t.Fatalf("%s error = %q, want loaded default_antigravity \"Gemini 4 Neon (High)\"", subcmd, msg)
+			}
+			if strings.Contains(msg, "Gemini 4 Neon (XHigh)") {
+				t.Fatalf("%s error = %q, leaked stale compiled default XHigh", subcmd, msg)
+			}
+		})
 	}
 }

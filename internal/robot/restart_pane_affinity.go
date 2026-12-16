@@ -444,11 +444,18 @@ func prepareRestartLaunchPlan(
 					return plan, fmt.Errorf("pane %s has no configured %s launch template", key, resolvedType)
 				}
 				model := spawnLaunchModel{Model: saved.Model, ModelAlias: saved.ModelAlias, ReasoningEffort: saved.ReasoningEffort}
-				if model.Model == "" {
+				if resolvedType == "antigravity" && saved.ModelAlias == "" {
+					if cfg != nil {
+						if configured := strings.TrimSpace(cfg.Models.GetModelName(resolvedType, "")); configured != "" {
+							model.Model = configured
+							base.Model = configured
+						}
+					}
+				} else if model.Model == "" && cfg != nil {
 					model.Model = cfg.Models.GetModelName(resolvedType, model.ModelAlias)
 				}
 				command, err := renderAgentCommandForSlot(cfg, SpawnOptions{Session: session}, resolvedType, index, dir,
-					model, saved.Model != "" || saved.ModelAlias != "", saved.Persona, saved.SystemPromptFile)
+					model, model.Model != "" || saved.ModelAlias != "", saved.Persona, saved.SystemPromptFile)
 				if err != nil || strings.TrimSpace(command) == "" {
 					// Renderer errors may quote the entire configured command.
 					return plan, fmt.Errorf("cannot refresh pane %s from the %s template; check syntax and support for the saved model, effort and persona", key, resolvedType)

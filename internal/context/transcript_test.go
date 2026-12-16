@@ -786,6 +786,36 @@ func TestAntigravityConfiguredCapacity(t *testing.T) {
 	}
 }
 
+func TestAntigravityConfiguredCapacityGemini4NeonTiers(t *testing.T) {
+	// GH#441: configuring "gemini-4-neon" under [models.context_limits] must clear
+	// WindowEstimated for non-XHigh Antigravity transcript models (e.g. gemini-4-neon-high).
+	dir := filepath.Join(t.TempDir(), "brain", "22222222-2222-4222-8222-222222222222", ".system_generated", "logs")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().UTC()
+	models.ApplyOverrides(map[string]int{"gemini-4-neon": 1000000})
+	for _, transcriptModel := range []string{"gemini-4-neon-high", "gemini-4-neon-medium", "gemini-4-neon-low"} {
+		t.Run(transcriptModel, func(t *testing.T) {
+			path := writeTranscript(t, dir, "transcript.jsonl",
+				fmt.Sprintf(`{"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","created_at":%q,"model":%q,"input_tokens":820000}`, at.Format(time.RFC3339Nano), transcriptModel))
+			usage, err := ReadLatestTranscriptUsage(path)
+			if err != nil {
+				t.Fatalf("ReadLatestTranscriptUsage(%s): %v", transcriptModel, err)
+			}
+			if usage.WindowEstimated {
+				t.Fatalf("WindowEstimated = true for %s with configured gemini-4-neon limit", transcriptModel)
+			}
+			m := NewContextMonitor(MonitorConfig{WarningThreshold: 70, RotateThreshold: 80})
+			m.RegisterAgent("worker", "%8", transcriptModel)
+			if !m.RecordTranscriptUsage("worker", usage) || m.GetEstimate("worker").WindowEstimated ||
+				m.GetEstimate("worker").UsagePercent != 82 {
+				t.Fatalf("configured gemini-4-neon limit not applied to %s: %+v", transcriptModel, m.GetEstimate("worker"))
+			}
+		})
+	}
+}
+
 func TestAntigravityBrainDirectoryBindsExactProcess(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("exercises /proc open descriptor discovery")

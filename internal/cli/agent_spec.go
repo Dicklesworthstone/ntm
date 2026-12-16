@@ -404,7 +404,7 @@ func validateAgentSpecModelOverrides(specs AgentSpecs, personaMap map[string]*pe
 	return nil
 }
 
-func parseTypedAgentSpec(value string, agentType AgentType) (AgentSpec, error) {
+func parseTypedAgentSpecSyntax(value string, agentType AgentType) (AgentSpec, error) {
 	maxColonParts := 3
 	if agentType == AgentTypeOllama {
 		// Ollama model identifiers routinely carry a `:tag` suffix (e.g.
@@ -416,6 +416,14 @@ func parseTypedAgentSpec(value string, agentType AgentType) (AgentSpec, error) {
 		return AgentSpec{}, err
 	}
 	spec.Type = agentType
+	return spec, nil
+}
+
+func parseTypedAgentSpec(value string, agentType AgentType) (AgentSpec, error) {
+	spec, err := parseTypedAgentSpecSyntax(value, agentType)
+	if err != nil {
+		return AgentSpec{}, err
+	}
 	if err := validateAgentModelOverride(spec.Type, spec.Model); err != nil {
 		return AgentSpec{}, err
 	}
@@ -431,10 +439,23 @@ func NewAgentSpecsValue(agentType AgentType, specs *AgentSpecs) *agentSpecsValue
 	}
 }
 
+// newDeferredAgentSpecsValue parses flag syntax during pflag parsing while
+// deferring config-dependent model-override checks (such as reporting the
+// loaded [models] default_antigravity on --agy=N:model) until after
+// PersistentPreRunE loads cfg (GH#441).
+func newDeferredAgentSpecsValue(agentType AgentType, specs *AgentSpecs) *agentSpecsValue {
+	return &agentSpecsValue{
+		agentType:               agentType,
+		specs:                   specs,
+		deferModelOverrideCheck: true,
+	}
+}
+
 // agentSpecsValue wraps AgentSpecs with a specific type for flag parsing
 type agentSpecsValue struct {
-	agentType AgentType
-	specs     *AgentSpecs
+	agentType               AgentType
+	specs                   *AgentSpecs
+	deferModelOverrideCheck bool
 }
 
 func (v *agentSpecsValue) String() string {
@@ -444,7 +465,15 @@ func (v *agentSpecsValue) String() string {
 func (v *agentSpecsValue) Set(value string) error {
 	// Parse with the provider's grammar and enforce provider-specific launch
 	// constraints before appending anything to the accumulated flag value.
-	spec, err := parseTypedAgentSpec(value, v.agentType)
+	var (
+		spec AgentSpec
+		err  error
+	)
+	if v.deferModelOverrideCheck {
+		spec, err = parseTypedAgentSpecSyntax(value, v.agentType)
+	} else {
+		spec, err = parseTypedAgentSpec(value, v.agentType)
+	}
 	if err != nil {
 		return err
 	}

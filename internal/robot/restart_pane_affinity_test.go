@@ -1669,3 +1669,171 @@ exec %s "$@"
 		t.Fatalf("mismatched replacement working directory did not fail as expected: %+v", outMismatch)
 	}
 }
+
+func TestRestartRefreshLaunchReResolvesAntigravityDefaultModel(t *testing.T) {
+	dir := t.TempDir()
+	pane := tmux.Pane{ID: "%9", PID: 321, Index: 1, NTMIndex: 1, Type: tmux.AgentAntigravity}
+	saved := tmux.AgentLaunchSpec{
+		Version:   tmux.AgentLaunchSpecVersion,
+		AgentType: tmux.AgentAntigravity,
+		Command:   "agy --model 'Gemini 4 Neon (XHigh)'",
+		Model:     "Gemini 4 Neon (XHigh)",
+	}
+	deps := restartPaneDeps(&RestartPaneDependencies{
+		LoadManifest:   func(string) (*resilience.SpawnManifest, error) { return nil, os.ErrNotExist },
+		ReadLaunchSpec: func(context.Context, string) (*tmux.AgentLaunchSpec, error) { return &saved, nil },
+		PaneWorkingDir: func(context.Context, string) (string, error) { return dir, nil },
+	})
+
+	// 1. Unchanged default_antigravity keeps command and saved model unchanged.
+	cfgUnchanged := config.Default()
+	cfgUnchanged.Agents.Antigravity = "agy --model {{shellQuote .Model}}"
+	cfgUnchanged.Models.DefaultAntigravity = "Gemini 4 Neon (XHigh)"
+	planSame, err := prepareRestartLaunchPlan(t.Context(), "session", []tmux.Pane{pane}, false, cfgUnchanged, restartLaunchOverride{RefreshLaunch: true}, deps, nil, "")
+	if err != nil {
+		t.Fatalf("unchanged antigravity refresh failed: %v", err)
+	}
+	if planSame.Specs["1"].Command != saved.Command || planSame.Specs["1"].Model != "Gemini 4 Neon (XHigh)" {
+		t.Fatalf("unchanged refresh altered spec: %+v", planSame.Specs["1"])
+	}
+
+	// 2. Updating [models] default_antigravity re-resolves both rendered command and saved model (GH#441).
+	cfgUpdated := config.Default()
+	cfgUpdated.Agents.Antigravity = "agy --model {{shellQuote .Model}}"
+	cfgUpdated.Models.DefaultAntigravity = "Gemini 4 Neon (High)"
+	planUpdated, err := prepareRestartLaunchPlan(t.Context(), "session", []tmux.Pane{pane}, false, cfgUpdated, restartLaunchOverride{RefreshLaunch: true}, deps, nil, "")
+	if err != nil {
+		t.Fatalf("updated antigravity refresh failed: %v", err)
+	}
+	wantCmd := "agy --model 'Gemini 4 Neon (High)'"
+	if planUpdated.Specs["1"].Command != wantCmd || planUpdated.Commands["1"] != wantCmd {
+		t.Fatalf("updated refresh command = %q (spec %q), want %q", planUpdated.Commands["1"], planUpdated.Specs["1"].Command, wantCmd)
+	}
+	if planUpdated.Specs["1"].Model != "Gemini 4 Neon (High)" {
+		t.Fatalf("updated refresh saved model = %q, want %q", planUpdated.Specs["1"].Model, "Gemini 4 Neon (High)")
+	}
+	if planUpdated.Preflight.targets[0].refreshedSpec == nil || planUpdated.Preflight.targets[0].refreshedSpec.Command != wantCmd {
+		t.Fatalf("refreshedSpec not updated for dry-run / confirmation fence: %+v", planUpdated.Preflight.targets[0].refreshedSpec)
+	}
+	if planSame.Preflight.compare(planUpdated.Preflight) == nil {
+		t.Fatal("changing default_antigravity was not fenced in preflight confirmation")
+	}
+}
+
+func TestGetRestartPaneAntigravityRefreshLaunchEndToEnd(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux not installed")
+	}
+
+	origClient := tmux.DefaultClient
+	socketDir, err := os.MkdirTemp("", "ntm441-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.RemoveAll(socketDir)
+	})
+	t.Setenv("TMUX_TMPDIR", socketDir)
+	t.Setenv("TMUX", "")
+	tmux.DefaultClient = tmux.NewClient("")
+	t.Cleanup(func() { tmux.DefaultClient = origClient })
+
+	root := t.TempDir()
+	workDir := filepath.Join(root, "proj")
+	if err := os.MkdirAll(workDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	argsLog := filepath.Join(root, "launched-args.txt")
+	launcherPath := filepath.Join(root, "fake-agy.sh")
+	launcherScript := "#!/bin/sh\n" +
+		"printf '%s\\n' \"$*\" > " + tmux.ShellQuote(argsLog) + "\n" +
+		"printf 'Antigravity\\n\\n  >\\n\\n  ? for shortcuts\\n  Gemini 4 Neon\\n'\n" +
+		"exec sleep 300\n"
+	if err := os.WriteFile(launcherPath, []byte(launcherScript), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	session := fmt.Sprintf("ntm441_%d", time.Now().UnixNano())
+	initialCmd := tmux.ShellQuote(launcherPath) + " --model 'Gemini 4 Neon (XHigh)'"
+	if err := tmux.CreateSession(session, workDir); err != nil {
+		t.Fatalf("create private tmux session: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = tmux.DefaultClient.KillSession(session)
+		_ = tmux.DefaultClient.RunSilent("kill-server")
+	})
+
+	panes, err := tmux.GetPanesContext(t.Context(), session)
+	if err != nil || len(panes) != 1 {
+		t.Fatalf("GetPanesContext: %v (%d)", err, len(panes))
+	}
+	paneID := panes[0].ID
+	if err := tmux.DefaultClient.RunSilent("set-option", "-p", "-t", paneID, "@ntm_agent_type", "agy"); err != nil {
+		t.Fatalf("set agent type: %v", err)
+	}
+	savedSpec := tmux.AgentLaunchSpec{
+		Version:   tmux.AgentLaunchSpecVersion,
+		AgentType: tmux.AgentAntigravity,
+		Command:   initialCmd,
+		Model:     "Gemini 4 Neon (XHigh)",
+	}
+	if err := tmux.DefaultClient.SetPaneLaunchSpecIfCurrentContext(t.Context(), paneID, panes[0].PID, savedSpec); err != nil {
+		t.Fatalf("SetPaneLaunchSpecIfCurrentContext: %v", err)
+	}
+
+	waitForArgs := func(want string) {
+		t.Helper()
+		deadline := time.Now().Add(8 * time.Second)
+		for time.Now().Before(deadline) {
+			if raw, err := os.ReadFile(argsLog); err == nil && strings.TrimSpace(string(raw)) == want {
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		raw, _ := os.ReadFile(argsLog)
+		t.Fatalf("timed out waiting for launcher args %q; last saw %q", want, strings.TrimSpace(string(raw)))
+	}
+
+	// Update config default_antigravity from XHigh to High.
+	cfg := config.Default()
+	cfg.Agents.Antigravity = tmux.ShellQuote(launcherPath) + " --model {{shellQuote .Model}}"
+	cfg.Models.DefaultAntigravity = "Gemini 4 Neon (High)"
+
+	// 1. Dry-run must report command_changed: true and not persist yet.
+	dryOut, err := GetRestartPaneContext(t.Context(), RestartPaneOptions{
+		Session:       session,
+		Panes:         []string{paneID},
+		Config:        cfg,
+		RefreshLaunch: true,
+		DryRun:        true,
+	})
+	if err != nil {
+		t.Fatalf("dry-run GetRestartPaneContext: %v", err)
+	}
+	if !dryOut.Success || dryOut.LaunchRefresh == nil || !dryOut.LaunchRefresh.CommandChanged || dryOut.LaunchRefresh.Persisted {
+		t.Fatalf("dry-run launch_refresh mismatch: %+v", dryOut.LaunchRefresh)
+	}
+
+	// 2. Real restart with RefreshLaunch must relaunch with High and persist updated @ntm_agent_launch.
+	runOut, err := GetRestartPaneContext(t.Context(), RestartPaneOptions{
+		Session:       session,
+		Panes:         []string{paneID},
+		Config:        cfg,
+		RefreshLaunch: true,
+	})
+	if err != nil {
+		t.Fatalf("live GetRestartPaneContext: %v", err)
+	}
+	if !runOut.Success || runOut.LaunchRefresh == nil || !runOut.LaunchRefresh.CommandChanged || !runOut.LaunchRefresh.Persisted {
+		t.Fatalf("live refresh restart failed: success=%v failed=%+v refresh=%+v", runOut.Success, runOut.Failed, runOut.LaunchRefresh)
+	}
+	waitForArgs("--model Gemini 4 Neon (High)")
+
+	persisted, err := tmux.ReadPaneLaunchSpecContext(t.Context(), paneID)
+	if err != nil || persisted == nil {
+		t.Fatalf("GetPaneLaunchSpecContext after refresh: %v (%+v)", err, persisted)
+	}
+	if persisted.Model != "Gemini 4 Neon (High)" || !strings.Contains(persisted.Command, "'Gemini 4 Neon (High)'") {
+		t.Fatalf("persisted launch spec did not update model/command: %+v", persisted)
+	}
+}

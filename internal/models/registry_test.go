@@ -375,3 +375,49 @@ func TestLookupContextLimitDistinguishesKnownCapacityFromDefault(t *testing.T) {
 		})
 	}
 }
+
+func TestGemini4NeonTierAliasesResolveAndHonorConfiguredLimit(t *testing.T) {
+	// Ensure operator-configured "gemini-4-neon" propagates through HasConfiguredLimit
+	// and LookupContextLimit for all Gemini 4 Neon effort tiers (GH#441).
+	registryMu.Lock()
+	origLimit, hadLimit := ContextLimits["gemini-4-neon"]
+	origConfigured := configuredLimits["gemini-4-neon"]
+	registryMu.Unlock()
+	t.Cleanup(func() {
+		registryMu.Lock()
+		if hadLimit {
+			ContextLimits["gemini-4-neon"] = origLimit
+		} else {
+			delete(ContextLimits, "gemini-4-neon")
+		}
+		if origConfigured {
+			configuredLimits["gemini-4-neon"] = true
+		} else {
+			delete(configuredLimits, "gemini-4-neon")
+		}
+		rebuildSortedKeysLocked()
+		registryMu.Unlock()
+	})
+	ApplyOverrides(map[string]int{"gemini-4-neon": 1000000})
+
+	for _, variant := range []string{
+		"Gemini 4 Neon (XHigh)",
+		"gemini-4-neon-xhigh",
+		"Gemini 4 Neon (High)",
+		"gemini-4-neon-high",
+		"Gemini 4 Neon (Medium)",
+		"gemini-4-neon-medium",
+		"Gemini 4 Neon (Low)",
+		"gemini-4-neon-low",
+	} {
+		t.Run(variant, func(t *testing.T) {
+			limit, known := LookupContextLimit(variant)
+			if !known || limit != 1000000 {
+				t.Fatalf("LookupContextLimit(%q) = (%d, %t), want (1000000, true)", variant, limit, known)
+			}
+			if !HasConfiguredLimit(variant) {
+				t.Fatalf("HasConfiguredLimit(%q) = false, want true when gemini-4-neon is configured", variant)
+			}
+		})
+	}
+}
