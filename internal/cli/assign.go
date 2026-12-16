@@ -1798,7 +1798,7 @@ func planLiveAssignments(ctx context.Context, projectDir string, agents []assign
 					continue
 				}
 				if checkReservations {
-					pathsByID[item.BeadID] = assign.ReservationPathsForBead(details.Title, details.Description)
+					pathsByID[item.BeadID] = assign.ReservationPathsForProjectBead(projectDir, details.Title, details.Description)
 				}
 				verified[item.BeadID] = true
 			}

@@ -5,7 +5,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -78,13 +80,27 @@ var (
 )
 
 // ExtractFilePaths extracts project-relative file paths from a bead title and
-// description. Absolute references (including URL endpoint paths) are ignored:
-// without a project root they cannot safely be mapped to reservation patterns.
+// description. Absolute references (including URL endpoint paths), git ref
+// tokens, trailing-slash directory mentions, broad recursive tree globs in
+// prose, and unverified extensionless slash-separated tokens are ignored so
+// prose mentions never become whole-tree exclusive leases (ntm#420).
 // Patterns detected:
-// - Explicit paths: src/api/handler.go, lib/utils.ts
-// - Glob patterns: internal/**/*.go, *.json
-// - Package references: internal/cli, pkg/api
+// - Explicit file paths: src/api/handler.go, lib/utils.ts, .env.local
+// - Filename-scoped glob patterns: fixtures/*.json, **/*.test.go
 func ExtractFilePaths(title, description string) []string {
+	return extractFilePaths("", title, description, false)
+}
+
+// ExtractFilePathsForProject extracts project-relative file paths from a bead
+// title and description using projectDir to verify extensionless slash paths.
+// Existing extensionless regular files (e.g. scripts/lint-check) are kept
+// verbatim, while existing directories (e.g. Sources/AppCore) and non-existent
+// slash-prose tokens (e.g. app/engine, dry-run/real) are dropped (ntm#420).
+func ExtractFilePathsForProject(projectDir, title, description string) []string {
+	return extractFilePaths(projectDir, title, description, false)
+}
+
+func extractFilePaths(projectDir, title, description string, allowBroadGlobs bool) []string {
 	combined := title + "\n" + description
 
 	var paths []string
@@ -107,11 +123,31 @@ func ExtractFilePaths(title, description string) []string {
 		}
 		switch {
 		case strings.Contains(candidate, "*"):
-			// A glob already specifies its complete scope.
+			// Drop broad recursive tree globs quoted in prose (e.g. Sources/**/*,
+			// Sources/AppCore/**/*.swift, Sources/*) while preserving
+			// filename-scoped globs (fixtures/*.json, **/*.test.go). Explicit
+			// owned-output sections may still declare broader globs (ntm#420).
+			if !allowBroadGlobs && isBroadTreeGlob(candidate) {
+				continue
+			}
 		case !isValidPath(candidate) && !dotfileRegex.MatchString(candidate):
 			continue
-		case strings.Contains(candidate, "/") && !strings.ContainsAny(candidate, "?[") && path.Ext(candidate) == "":
-			candidate = strings.TrimRight(candidate, "/") + "/**/*"
+		case hasExplicitFileBase(candidate):
+			// Explicit file path (with valid extension or dotfile basename).
+			// If projectDir is known and this exact path is an existing
+			// directory (e.g. AppCore.framework), drop it so a directory name
+			// cannot become a subtree-prefix reservation.
+			if isExistingDirUnder(projectDir, candidate) {
+				continue
+			}
+		case strings.Contains(candidate, "/") && !strings.ContainsAny(candidate, "?["):
+			// Extensionless slash-separated token (e.g. Sources/AppCore,
+			// app/engine, dry-run/real, scripts/lint-check): never widen to
+			// "/**/*". Only keep verbatim when verified as an existing regular
+			// file under projectDir (ntm#420).
+			if !isExistingRegularFileUnder(projectDir, candidate) {
+				continue
+			}
 		}
 		if !seen[candidate] {
 			paths = append(paths, candidate)
@@ -121,14 +157,98 @@ func ExtractFilePaths(title, description string) []string {
 	return paths
 }
 
+// isBroadTreeGlob reports whether a glob pattern matches an entire directory
+// subtree rather than a filename-scoped set of files (ntm#420).
+// Broad patterns include **, **/*, <dir>/**, <dir>/**/*, <dir>/*, and
+// <dir>/**/*.ext, whereas fixtures/*.json, internal/cli/*.go, and **/*.test.go
+// remain filename-scoped.
+func isBroadTreeGlob(pattern string) bool {
+	rel := pattern
+	for strings.HasPrefix(rel, "./") {
+		rel = rel[2:]
+	}
+	if rel == "**" || rel == "**/*" {
+		return true
+	}
+	if strings.HasSuffix(rel, "/**") || strings.HasSuffix(rel, "/**/*") || strings.HasSuffix(rel, "/*") {
+		return true
+	}
+	// <dir>/**/*.ext or <dir>/**/anything locks an entire recursive subtree.
+	if strings.Contains(rel, "/**/") {
+		return true
+	}
+	return false
+}
+
+// hasExplicitFileBase reports whether candidate names a file by extension or
+// dotfile basename (e.g. Package.swift, .env.local, configs/env/.env-local).
+func hasExplicitFileBase(candidate string) bool {
+	base := path.Base(candidate)
+	if base == "" || base == "." || base == "/" {
+		return false
+	}
+	if dotfileRegex.MatchString(base) {
+		return true
+	}
+	dot := strings.LastIndexByte(base, '.')
+	if dot <= 0 || dot >= len(base)-1 {
+		return false
+	}
+	return validExtRegex.MatchString(base[dot+1:])
+}
+
+func resolveProjectRelativePath(projectDir, candidate string) (string, bool) {
+	root := filepath.Clean(strings.TrimSpace(projectDir))
+	if root == "" || root == "." {
+		return "", false
+	}
+	rel := filepath.Clean(filepath.FromSlash(strings.TrimSpace(candidate)))
+	if rel == "" || rel == "." || rel == ".." || filepath.IsAbs(rel) || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", false
+	}
+	full := filepath.Join(root, rel)
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return full, true
+	}
+	realFull, err := filepath.EvalSymlinks(full)
+	if err != nil {
+		return full, true
+	}
+	within, err := filepath.Rel(realRoot, realFull)
+	if err != nil || within == ".." || strings.HasPrefix(within, ".."+string(filepath.Separator)) {
+		return "", false
+	}
+	return realFull, true
+}
+
+func isExistingRegularFileUnder(projectDir, candidate string) bool {
+	full, ok := resolveProjectRelativePath(projectDir, candidate)
+	if !ok {
+		return false
+	}
+	info, err := os.Stat(full)
+	return err == nil && info.Mode().IsRegular()
+}
+
+func isExistingDirUnder(projectDir, candidate string) bool {
+	full, ok := resolveProjectRelativePath(projectDir, candidate)
+	if !ok {
+		return false
+	}
+	info, err := os.Stat(full)
+	return err == nil && info.IsDir()
+}
+
 // isReservablePattern drops candidates Agent Mail refuses outright: an
 // absolute path (often a URL path such as the endpoint `/IRRIS.asmx`), a
+// trailing-slash directory token (`Sources/`, `Tools/ResearchApp/`), a
 // pattern containing "..", a wildcard pattern of two characters or fewer
 // (`A*` from "A* search", `.*` from a regex), or a glob of nothing but
 // wildcards once "./" segments are dropped (`./*`). One refused pattern fails
-// the whole reservation request, and the assignment with it (#371).
+// the whole reservation request, and the assignment with it (#371, #420).
 func isReservablePattern(path string) bool {
-	if strings.HasPrefix(path, "/") || strings.Contains(path, "..") {
+	if strings.HasPrefix(path, "/") || strings.HasSuffix(path, "/") || strings.Contains(path, "..") {
 		return false
 	}
 	// Discard Git refs before widening directory names to recursive leases
@@ -173,10 +293,18 @@ var (
 // assignment fails closed instead of reserving the wrong files (ntm#336);
 // DeclaresOwnedPaths tells that case apart from a bead that names no files.
 func ReservationPathsForBead(title, description string) []string {
+	return ReservationPathsForProjectBead("", title, description)
+}
+
+// ReservationPathsForProjectBead is the project-aware variant of
+// ReservationPathsForBead: explicit owned-output sections may declare broader
+// globs, while extensionless slash paths are kept verbatim only when they
+// resolve to existing regular files under projectDir (ntm#420).
+func ReservationPathsForProjectBead(projectDir, title, description string) []string {
 	if section, declared := ownedPathsSection(description); declared {
-		return ExtractFilePaths("", section)
+		return extractFilePaths(projectDir, "", section, true)
 	}
-	return ExtractFilePaths(title, description)
+	return extractFilePaths(projectDir, title, description, false)
 }
 
 // DeclaresOwnedPaths reports whether a bead description has an owned-files
@@ -210,7 +338,15 @@ var ErrOwnedSectionHasNoPaths = errors.New("the bead description has an owned-fi
 // surface that reserves by default (`ntm assign`, `--robot-bulk-assign`) uses
 // it so they agree on what a bead's file scope is.
 func ReservationPathsForAssignment(title, description string) ([]string, error) {
-	paths := ReservationPathsForBead(title, description)
+	return ReservationPathsForProjectAssignment("", title, description)
+}
+
+// ReservationPathsForProjectAssignment resolves reservation paths for a
+// reservation-required assignment using projectDir to distinguish existing
+// extensionless regular files from directories and slash-separated prose
+// tokens (ntm#420).
+func ReservationPathsForProjectAssignment(projectDir, title, description string) ([]string, error) {
+	paths := ReservationPathsForProjectBead(projectDir, title, description)
 	if len(paths) == 0 {
 		if DeclaresOwnedPaths(description) {
 			return nil, ErrOwnedSectionHasNoPaths
@@ -241,7 +377,7 @@ func DiscoverReservationPaths(ctx context.Context, projectDir string, req assign
 			description = liveDescription
 		}
 	}
-	return ReservationPathsForBead(title, description)
+	return ReservationPathsForProjectBead(projectDir, title, description)
 }
 
 // ownedPathsSection returns the text of every owned-files section in a
@@ -409,7 +545,7 @@ func isValidPath(path string) bool {
 
 // ReserveForBead reserves file paths mentioned in a bead for an agent.
 func (m *FileReservationManager) ReserveForBead(ctx context.Context, beadID, beadTitle, beadDescription, agentName string) (*FileReservationResult, error) {
-	return m.reservePathsForBead(ctx, beadID, agentName, ExtractFilePaths(beadTitle, beadDescription))
+	return m.reservePathsForBead(ctx, beadID, agentName, ExtractFilePathsForProject(m.projectKey, beadTitle, beadDescription))
 }
 
 // ReservePathsForBead reserves the caller's exact durable path set. Assignment

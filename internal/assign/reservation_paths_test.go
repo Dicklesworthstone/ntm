@@ -3,6 +3,8 @@ package assign
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"reflect"
 	"sort"
 	"strings"
@@ -29,8 +31,8 @@ func sortedPaths(paths []string) []string {
 func TestReservationPathsExcludeGitRefsBeforeClaimAndRecovery(t *testing.T) {
 	const refs = "Compare origin/main against work/task-456.r1 and ./refs/heads/main. " +
 		"Check `origin/work/task-123`, ./work/feature, ././origin/next and refs/tags/v1.2."
-	const edits = "Edit docs/specification/work/inventory.md, pkg/refs/reader.go and originator/api."
-	want := []string{"docs/specification/work/inventory.md", "pkg/refs/reader.go", "originator/api/**/*"}
+	const edits = "Edit docs/specification/work/inventory.md, pkg/refs/reader.go and originator/api.go."
+	want := []string{"docs/specification/work/inventory.md", "pkg/refs/reader.go", "originator/api.go"}
 	if got := ExtractFilePaths(refs, edits); !reflect.DeepEqual(got, want) {
 		t.Fatalf("reservation scope = %q, want %q", got, want)
 	}
@@ -40,10 +42,20 @@ func TestReservationPathsExcludeGitRefsBeforeClaimAndRecovery(t *testing.T) {
 	if _, err := ReservationPathsForAssignment(edits, "## Owned files\n"+refs); !errors.Is(err, ErrOwnedSectionHasNoPaths) {
 		t.Fatalf("ref-only ownership section authorized a lease: %v", err)
 	}
-	got := DiscoverReservationPaths(t.Context(), t.TempDir(), assignment.ReservationRequest{BeadID: "bd-refs", BeadTitle: refs},
-		func(context.Context, string, string) (string, string, error) { return refs, edits, nil })
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("recovered reservation scope = %q, want %q", got, want)
+	projectDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(projectDir, "originator"), 0o755); err != nil {
+		t.Fatalf("mkdir originator: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(projectDir, "originator", "lint"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatalf("write originator/lint: %v", err)
+	}
+	got := DiscoverReservationPaths(t.Context(), projectDir, assignment.ReservationRequest{BeadID: "task-refs", BeadTitle: refs},
+		func(context.Context, string, string) (string, string, error) {
+			return refs, edits + " Run originator/lint.", nil
+		})
+	wantWithScript := append(append([]string(nil), want...), "originator/lint")
+	if !reflect.DeepEqual(got, wantWithScript) {
+		t.Fatalf("recovered reservation scope = %q, want %q", got, wantWithScript)
 	}
 }
 
@@ -136,19 +148,86 @@ func TestExtractFilePathsBacktickedAndNoFilenamePrefixGlobs(t *testing.T) {
 		}
 	}
 
-	// A directory named on its own still widens to a glob, including at the
-	// end of a sentence and inside backticks.
-	dirs := ExtractFilePaths("", "Move commands to internal/cli. Touch `pkg/api` too.")
-	for _, want := range []string{"internal/cli/**/*", "pkg/api/**/*"} {
-		found := false
-		for _, p := range dirs {
-			if p == want {
-				found = true
-			}
+	// Bare directory names and slash-prose must NOT widen into recursive tree globs (#420).
+	dirs := ExtractFilePaths("", "Move commands to internal/cli. Touch `pkg/api` and `internal/cli/` too.")
+	if len(dirs) != 0 {
+		t.Errorf("bare directory mentions widened into reservation globs: %v", dirs)
+	}
+}
+
+// ntm#420 follow-up: trailing-slash directories, bare directory names, prose
+// slash pairs, and broad recursive tree globs quoted in prose must not become
+// whole-tree exclusive leases, while explicit files, filename-scoped globs,
+// verified extensionless regular files, and explicit owned-output globs stay intact.
+func TestReservationPathsAvoidDirectoryWideningAndProseGlobs(t *testing.T) {
+	t.Parallel()
+	const repro = "Move files from `Sources/CaptureApp/` to `Tools/ResearchApp/`. " +
+		"Check `Sources/AppCore`, `app/engine`, `dry-run/real`, `read/write`, `fleet/skill`, `gate/destructive`, " +
+		"`Sources/*`, `Sources/**`, `Sources/**/*`, and `Sources/AppCore/**/*.swift`. " +
+		"Edit `Package.swift`, `Sources/Engine/Kernel.swift`, `fixtures/*.json`, and `**/*.test.go`."
+
+	wantWithoutProject := []string{
+		"**/*.test.go",
+		"Package.swift",
+		"Sources/Engine/Kernel.swift",
+		"fixtures/*.json",
+	}
+	if got := sortedPaths(ExtractFilePaths("", repro)); !reflect.DeepEqual(got, wantWithoutProject) {
+		t.Fatalf("ExtractFilePaths(repro) = %v, want %v", got, wantWithoutProject)
+	}
+
+	projectDir := t.TempDir()
+	for _, dir := range []string{
+		"Sources/AppCore",
+		"Sources/CaptureApp",
+		"Sources/AppCore.framework",
+		"scripts",
+	} {
+		if err := os.MkdirAll(filepath.Join(projectDir, dir), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
 		}
-		if !found {
-			t.Errorf("missing directory glob %q in %v", want, dirs)
-		}
+	}
+	if err := os.WriteFile(filepath.Join(projectDir, "scripts", "lint-check"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatalf("write scripts/lint-check: %v", err)
+	}
+
+	withScript := repro + " Run `scripts/lint-check` and inspect `Sources/AppCore.framework`."
+	got, err := ReservationPathsForProjectAssignment(projectDir, "", withScript)
+	if err != nil {
+		t.Fatalf("ReservationPathsForProjectAssignment() unexpected error: %v", err)
+	}
+	wantWithProject := []string{
+		"**/*.test.go",
+		"Package.swift",
+		"Sources/Engine/Kernel.swift",
+		"fixtures/*.json",
+		"scripts/lint-check",
+	}
+	if !reflect.DeepEqual(sortedPaths(got), wantWithProject) {
+		t.Fatalf("ReservationPathsForProjectAssignment() = %v, want %v", got, wantWithProject)
+	}
+
+	// Directories and prose slash pairs alone must refuse assignment unclaimed.
+	if paths, err := ReservationPathsForProjectAssignment(projectDir, "Move Sources/CaptureApp/ to Tools/ResearchApp/",
+		"Review Sources/AppCore, app/engine, dry-run/real, Sources/**/*, and Sources/AppCore/**/*.swift."); !errors.Is(err, ErrNoReservationPaths) || len(paths) != 0 {
+		t.Fatalf("directory/prose-only bead: got paths=%v err=%v, want ErrNoReservationPaths", paths, err)
+	}
+
+	// Explicit ## Owned outputs sections may still declare scoped recursive globs
+	// while still refusing bare directories and non-existent slash-prose.
+	ownedDesc := "Context mentions Sources/**/* and dry-run/real.\n\n" +
+		"## Owned outputs\n" +
+		"- `Sources/AppCore/**/*.swift`\n" +
+		"- `scripts/lint-check`\n" +
+		"- `Sources/AppCore`\n" +
+		"- `Sources/CaptureApp/`\n"
+	ownedGot, err := ReservationPathsForProjectAssignment(projectDir, "Update AppCore", ownedDesc)
+	if err != nil {
+		t.Fatalf("ReservationPathsForProjectAssignment(owned) error: %v", err)
+	}
+	wantOwned := []string{"Sources/AppCore/**/*.swift", "scripts/lint-check"}
+	if !reflect.DeepEqual(sortedPaths(ownedGot), wantOwned) {
+		t.Fatalf("owned section scope = %v, want %v", ownedGot, wantOwned)
 	}
 }
 
@@ -217,7 +296,7 @@ func TestExtractFilePathsRejectsAbsoluteReferences(t *testing.T) {
 		{
 			name: "mixed endpoints and project files",
 			text: "For `/IRRIS.asmx` and `/api/v1/foo.json`, update `src/soap/client.go`, fixtures/*.json, .env.local, and internal/api.",
-			want: []string{".env.local", "fixtures/*.json", "internal/api/**/*", "src/soap/client.go"},
+			want: []string{".env.local", "fixtures/*.json", "src/soap/client.go"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

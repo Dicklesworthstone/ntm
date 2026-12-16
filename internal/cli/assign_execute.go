@@ -181,7 +181,7 @@ func executeAssignmentsEnhanced(ctx context.Context, session string, out *Assign
 		var requestedPaths []string
 		if opts.ReserveFiles {
 			var reservationErr error
-			requestedPaths, reservationErr = assign.ReservationPathsForAssignment(liveDetails.Title, liveDetails.Description)
+			requestedPaths, reservationErr = assign.ReservationPathsForProjectAssignment(projectDir, liveDetails.Title, liveDetails.Description)
 			if reservationErr != nil {
 				out.Errors = append(out.Errors, fmt.Sprintf("%s: reserve files: %v", item.BeadID, reservationErr))
 				if !opts.Quiet {

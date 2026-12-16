@@ -63,7 +63,7 @@ func (p *AtomicReservationPort) ReconcileReservation(ctx context.Context, req as
 		requested = p.discoverPaths(ctx, req)
 	}
 	if len(requested) == 0 {
-		requested = ExtractFilePaths(req.BeadTitle, "")
+		requested = ExtractFilePathsForProject(p.projectDir, req.BeadTitle, "")
 	}
 	result, err := p.manager.ReconcileForBead(ctx, req.BeadID, req.AgentName, requested)
 	lease, _ := ClassifyReservationAttempt(req, result, err)

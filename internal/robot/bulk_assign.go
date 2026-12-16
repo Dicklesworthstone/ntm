@@ -2069,7 +2069,7 @@ func resolveBulkAssignReservation(ctx context.Context, opts BulkAssignOptions, d
 		failBulkReservation(planned, fmt.Errorf("read bead %s to discover its reservation paths: %w", planned.Bead, err), "")
 		return
 	}
-	paths, err := assign.ReservationPathsForAssignment(details.Title, details.Description)
+	paths, err := assign.ReservationPathsForProjectAssignment(opts.projectDir, details.Title, details.Description)
 	if err != nil {
 		failBulkReservation(planned, err, ErrCodeReservationRequired)
 		return

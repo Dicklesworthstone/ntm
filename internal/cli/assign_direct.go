@@ -537,7 +537,7 @@ func runDirectPaneAssignment(ctx context.Context, opts *AssignCommandOptions) er
 			}
 			if details != nil {
 				liveDetails = details
-				paths, pathsErr := assign.ReservationPathsForAssignment(details.Title, details.Description)
+				paths, pathsErr := assign.ReservationPathsForProjectAssignment(projectDir, details.Title, details.Description)
 				if pathsErr != nil {
 					errMsg := fmt.Sprintf("not assigning %s: %v", beadID, pathsErr)
 					if IsJSONOutput() {

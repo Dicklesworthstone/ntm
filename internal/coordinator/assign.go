@@ -1471,7 +1471,7 @@ func (c *SessionCoordinator) attemptAssignment(ctx context.Context, assignment *
 	if strings.TrimSpace(live.Type) == "" || !recommendationPassesSemanticGatesWithOperatorLabels(live, c.operatorGatedLabels) {
 		return AssignmentResult{Assignment: safeCoordinatorWorkProjection(assignment), Error: "live assignment no longer identifies eligible implementation work"}
 	}
-	requestedPaths := assignpkg.ReservationPathsForBead(details.Title, details.Description)
+	requestedPaths := assignpkg.ReservationPathsForProjectBead(c.projectKey, details.Title, details.Description)
 	if assignpkg.DeclaresOwnedPaths(details.Description) {
 		if len(requestedPaths) == 0 {
 			return AssignmentResult{Assignment: safeCoordinatorWorkProjection(assignment), Error: assignpkg.ErrOwnedSectionHasNoPaths.Error()}

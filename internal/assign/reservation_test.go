@@ -142,10 +142,11 @@ the authentication bug.`,
 			wantMin:     1,
 		},
 		{
-			name:        "directory reference",
+			name:        "bare directory reference is not widened",
 			title:       "Refactor internal/cli package",
 			description: `Move commands to internal/cli for better organization.`,
-			wantMin:     1,
+			wantPaths:   []string{},
+			wantMin:     0,
 		},
 		{
 			name:        "no paths",
