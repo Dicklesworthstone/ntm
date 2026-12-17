@@ -1,5 +1,19 @@
 # Dependency Upgrade Log
 
+**Date:** 2026-12-17  |  **Project:** ntm  |  **Language:** Go
+
+## Summary (2026-12-17, GH #347)
+
+- **Go toolchain:** `go.mod` and `website/engine/go.mod` `go 1.26.11` -> `go 1.26.12`, with `Dockerfile` (`golang:1.26.12-alpine3.24` digest-pinned), `.github/workflows/{ci,e2e-tests,release}.yml`, `AGENTS.md`, `README.md`, and `CONTRIBUTING.md` kept in sync.
+- **Updated (`golang.org/x/*` security bump):** `golang.org/x/net` v0.63.0 -> v0.65.0 (plus required sibling upgrades `golang.org/x/sys` v0.50.0 -> v0.51.0, `golang.org/x/term` v0.48.0 -> v0.49.0, `golang.org/x/text` v0.44.0 -> v0.45.0). All held modules (`chromedp/chromedp` v0.16.0, `chromedp/cdproto`, `alecthomas/chroma/v2` v2.24.1, `modernc.org/sqlite` v1.60.1, `modernc.org/libc` v1.77.1, local `third_party/bubbletea`, `lipgloss` pseudo-version) remained untouched.
+- **Vulnerability audit (`govulncheck`):**
+  - Baseline (`c49d8b091`, `go1.26.11` + `x/net v0.63.0`): 5 reachable advisories in both source (`govulncheck ./...`) and binary (`govulncheck -mode=binary`) modes (`GO-2026-7052`, `GO-2026-7051`, `GO-2026-7049`, `GO-2026-7039`, `GO-2026-7037`).
+  - After (`go1.26.12` + `x/net v0.65.0`): **0 vulnerabilities** in both source and binary modes on macOS `darwin/arm64` and Linux `linux/amd64`.
+- **Go 1.27.5 separate qualification:** Verified `GOTOOLCHAIN=go1.27.5` independently on both macOS `darwin/arm64` and Linux `linux/amd64` (`go build ./...`, `go vet ./...`, `scripts/guards/tagged_vet.sh`, `govulncheck` source + binary = 0 vulnerabilities, plus `-race` WebUI/mTLS/headless-Chrome qualification). The repo pin remains on the minimal patched `1.26.12` line while `1.27.5` shows zero code or test blockers (note: prebuilt `govulncheck` binaries compiled with Go 1.26 cannot load Go 1.27 stdlib source in source mode; binary mode and Go 1.27-built `govulncheck` work cleanly).
+- **Browser & mTLS E2E qualification:** Executed real TLS 1.3 + HTTP/2 (`alpn=h2`) mTLS positive and negative-control checks (`TestServerMTLSAndHTTP2Qualification`), WebUI auth + single-use WebSocket ticket checks (`TestWebUIMountedAuthAndSingleUseWSTickets`, fixing a test log-buffer data race), and real headless Google Chrome 159 E2E checks across all 16 embedded Web UI routes (`TestWebUIHeadlessChromeBrowserQualification`, adding `CHROME_BIN` / macOS `.app` discovery and fixing Linux profile teardown / load timeouts) with `-race` on both macOS `darwin/arm64` and Linux `linux/amd64`.
+
+---
+
 **Date:** 2026-11-22  |  **Project:** ntm  |  **Language:** Go
 
 ## Summary (2026-11-22)

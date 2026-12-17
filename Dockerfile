@@ -3,7 +3,7 @@
 # Build stage
 # Must satisfy go.mod's `go` line: the official image sets GOTOOLCHAIN=local,
 # so an older Go refuses `go mod download` outright.
-FROM golang:1.26.11-alpine3.24@sha256:ecb67f987aa1a57794c91d19ade7ae0209f2f0f5496aaef9e6ae85ddf92d02ab AS builder
+FROM golang:1.26.12-alpine3.24@sha256:331a6c8bb44067c328e5bf9b1dece056b1583432ece8f14fd160166c12fc98ef AS builder
 
 WORKDIR /app
 

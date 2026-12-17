@@ -208,6 +208,23 @@ func TestLocalModeSecurityLockdown(t *testing.T) {
 	}
 }
 
+type syncLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 func TestWebUIMountedAuthAndSingleUseWSTickets(t *testing.T) {
 	mockUI := fstest.MapFS{
 		"index.html":          {Data: []byte("<!doctype html><html><body>NTM Dashboard</body></html>")},
@@ -216,7 +233,7 @@ func TestWebUIMountedAuthAndSingleUseWSTickets(t *testing.T) {
 		"404.html":            {Data: []byte("<!doctype html><html><body>Not Found</body></html>")},
 	}
 
-	var logBuf bytes.Buffer
+	var logBuf syncLogBuffer
 	prevLogger := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, nil)))
 	t.Cleanup(func() { slog.SetDefault(prevLogger) })

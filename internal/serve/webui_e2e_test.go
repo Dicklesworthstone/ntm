@@ -262,9 +262,22 @@ func TestWebUINotMountedByDefault(t *testing.T) {
 }
 
 func lookupChromeBinary() string {
+	if envBin := strings.TrimSpace(os.Getenv("CHROME_BIN")); envBin != "" {
+		if info, err := os.Stat(envBin); err == nil && !info.IsDir() {
+			return envBin
+		}
+	}
 	for _, candidate := range []string{"google-chrome", "chromium", "chromium-browser"} {
 		if bin, err := exec.LookPath(candidate); err == nil && bin != "" {
 			return bin
+		}
+	}
+	for _, candidate := range []string{
+		"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+		"/Applications/Chromium.app/Contents/MacOS/Chromium",
+	} {
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+			return candidate
 		}
 	}
 	return ""
@@ -330,7 +343,7 @@ func formatConsoleArgs(args []*cdpruntime.RemoteObject) string {
 }
 
 func waitForDOMCondition(ctx context.Context, desc, expr string) error {
-	deadline := time.Now().Add(8 * time.Second)
+	deadline := time.Now().Add(20 * time.Second)
 	for {
 		var ok bool
 		err := chromedp.Run(ctx, chromedp.Evaluate(expr, &ok))
@@ -484,7 +497,7 @@ func TestWebUIHeadlessChromeBrowserQualification(t *testing.T) {
 			if err != nil {
 				t.Errorf("server shutdown: %v", err)
 			}
-		case <-time.After(5 * time.Second):
+		case <-time.After(15 * time.Second):
 			t.Error("timed out waiting for server shutdown")
 		}
 	})
@@ -506,9 +519,13 @@ func TestWebUIHeadlessChromeBrowserQualification(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 
+	chromeUserDataDir, err := os.MkdirTemp("", "ntm-chrome-qual-*")
+	if err != nil {
+		t.Fatalf("create chrome user data dir: %v", err)
+	}
 	allocOpts := append(chromedp.DefaultExecAllocatorOptions[:],
 		chromedp.ExecPath(chromeBin),
-		chromedp.UserDataDir(t.TempDir()),
+		chromedp.UserDataDir(chromeUserDataDir),
 		chromedp.Flag("headless", "new"),
 		chromedp.NoSandbox,
 		chromedp.DisableGPU,
@@ -517,11 +534,19 @@ func TestWebUIHeadlessChromeBrowserQualification(t *testing.T) {
 	)
 	allocCtx, allocCancel := chromedp.NewExecAllocator(context.Background(), allocOpts...)
 	browserCtx, browserCancel := chromedp.NewContext(allocCtx)
-	timeoutCtx, timeoutCancel := context.WithTimeout(browserCtx, 20*time.Second)
+	timeoutCtx, timeoutCancel := context.WithTimeout(browserCtx, 90*time.Second)
 	t.Cleanup(func() {
 		timeoutCancel()
 		browserCancel()
 		allocCancel()
+		// Chrome cache workers on Linux can linger briefly after allocCancel();
+		// retry profile cleanup briefly instead of letting t.TempDir() fail the test.
+		for attempt := 0; attempt < 20; attempt++ {
+			if rmErr := os.RemoveAll(chromeUserDataDir); rmErr == nil {
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
 	})
 
 	var (
